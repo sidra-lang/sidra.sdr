@@ -20096,6 +20096,68 @@ if [ "$IS_WIN" -eq 0 ] && command -v nm >/dev/null 2>&1; then
     fi
 fi
 
+# 82h. Nested module path containing `.inner.closure.` is not truncated into `$entry` (neither for isolation nor module count)
+T82_IC="$TMP_DIR/t82_inner_closure_mod"
+rm -rf "$T82_IC"
+mkdir -p "$T82_IC/src/alpha/inner/closure"
+cat > "$T82_IC/sidra.toml" << 'EOF'
+name = "t82_inner_closure_mod"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+T82_IC_USES="use alpha.inner.closure.large.big_ic
+"
+T82_IC_SUM="big_ic(1) + entryHelper(1) + __inst_entryHelper(1)"
+for T82_I in 1 2 3 4 5 6 7 8 9 10 11; do
+    cat > "$T82_IC/src/s${T82_I}.sdr" << EOF
+pub def sf${T82_I}(x: Int): Int = x + ${T82_I}
+pub def sg${T82_I}(x: Int): Int = sf${T82_I}(x) * 2
+EOF
+    T82_IC_USES="${T82_IC_USES}use s${T82_I}.sg${T82_I}
+"
+    T82_IC_SUM="${T82_IC_SUM} + sg${T82_I}(1)"
+done
+{
+    printf 'pub def big_ic(x: Int): Int = {\n    let f = (v: Int) -> v + 1;\n    let acc = cell f(x);\n'
+    T82_K=0
+    while [ "$T82_K" -lt 1600 ]; do
+        printf '    acc <- @acc + 1;\n'
+        T82_K=$((T82_K + 1))
+    done
+    printf '    @acc\n}\n'
+} > "$T82_IC/src/alpha/inner/closure/large.sdr"
+cat > "$T82_IC/src/main.sdr" << EOF
+use std.str.intToStr
+${T82_IC_USES}
+def entryHelper(x: Int): Int = x + 3
+def __inst_entryHelper(x: Int): Int = x + 4
+def main(): Void = printLn(intToStr(${T82_IC_SUM}))
+EOF
+T82_IC_COLD="$(cd "$T82_IC" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+assert_eq "p22_inner_closure_mod_out" "1765" "$("$T82_IC/build/t82_inner_closure_mod")"
+T82_IC_TOT="$(printf '%s\n' "$T82_IC_COLD" | sed -n 's/.*cgu_total=\([0-9]*\).*/\1/p' | tail -n 1)"
+if [ -z "$T82_IC_TOT" ] || [ "$T82_IC_TOT" -ge 13 ]; then
+    echo "FAIL [p22_inner_closure_coalesce_count]: expected 11 small + 1 nested + entry (13 user keys) to coalesce (< 13 CGUs), got '$T82_IC_TOT' ($T82_IC_COLD)" >&2
+    exit 1
+fi
+if [ "$IS_WIN" -eq 0 ] && command -v nm >/dev/null 2>&1; then
+    T82_IC_OBJ=""
+    for T82_O in "$T82_IC/build/cache/cgu"/*.o; do
+        if nm -g "$T82_O" 2>/dev/null | grep -E " [Tt] .*alpha\.inner\.closure\.large\.big_ic" >/dev/null 2>&1; then
+            T82_IC_OBJ="$T82_O"
+            break
+        fi
+    done
+    if [ -z "$T82_IC_OBJ" ]; then
+        echo "FAIL [p22_inner_closure_dedicated_obj]: could not locate object defining alpha.inner.closure.large.big_ic" >&2
+        exit 1
+    fi
+    if nm -g "$T82_IC_OBJ" 2>/dev/null | grep -E " [Tt] .*(entryHelper|__inst_entryHelper)" >/dev/null 2>&1; then
+        echo "FAIL [p22_inner_closure_dedicated_obj]: alpha.inner.closure.large collided with entry helpers in $T82_IC_OBJ" >&2
+        exit 1
+    fi
+fi
+
 # 82f. Weight threshold promotion (mw < 8000 -> >= 8000) re-buckets cleanly, then steady-state edit yields cgu_miss=1
 {
     printf 'pub def f3(x: Int): Int = {\n    let acc = cell (x + 13);\n'
