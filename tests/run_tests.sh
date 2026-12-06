@@ -21473,6 +21473,112 @@ if [ "$T86_PUR_RC" -eq 0 ] || ! printf '%s' "$T86_PUR_ERR" | grep -q "Purity err
     exit 1
 fi
 
+# 86f. R2 Blocker 1 regression: forward-referenced private helper backfilling constraint onto pub def
+mkdir -p "$T86_ROOT/fwd_proj/src" "$T86_ROOT/fwd_home"
+cat > "$T86_ROOT/fwd_proj/sidra.toml" << 'EOF'
+name = "p33_fwd_backfill"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/fwd_proj/src/ops.sdr" << 'EOF'
+pub def ident(x: a): a = helper(x)
+def helper(x: a): a = x
+EOF
+cat > "$T86_ROOT/fwd_proj/src/caller.sdr" << 'EOF'
+use ops.ident
+pub def callBool(): Bool = ident(true)
+EOF
+cat > "$T86_ROOT/fwd_proj/src/main.sdr" << 'EOF'
+use caller.callBool
+def main(): Void = if (callBool()) printLn("yes") else printLn("no")
+EOF
+(cd "$T86_ROOT/fwd_proj" && SIDRA_HOME="$T86_ROOT/fwd_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fwd_bin")
+assert_eq "p33_fwd_backfill_init" "yes" "$("$T86_ROOT/fwd_bin")"
+cat > "$T86_ROOT/fwd_proj/src/ops.sdr" << 'EOF'
+pub def ident(x: a): a = helper(x)
+def helper(x: a): a = x + x
+EOF
+set +e
+T86_FWD_ERR="$(cd "$T86_ROOT/fwd_proj" && SIDRA_HOME="$T86_ROOT/fwd_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fwd_bin" 2>&1)"
+T86_FWD_RC=$?
+set -e
+if [ "$T86_FWD_RC" -eq 0 ] || ! printf '%s' "$T86_FWD_ERR" | grep -q "No instance of 'Add'"; then
+    echo "FAIL [p33_fwd_backfill_invalidation]: expected Add constraint error on warm build, got rc=$T86_FWD_RC err=$T86_FWD_ERR" >&2
+    exit 1
+fi
+
+# 86g. R2 Blocker 2 regression: instanceless concept default method containing assert(forall ...)
+mkdir -p "$T86_ROOT/cdef_proj/src" "$T86_ROOT/cdef_home"
+cat > "$T86_ROOT/cdef_proj/sidra.toml" << 'EOF'
+name = "p33_concept_default_quant"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/cdef_proj/src/pred.sdr" << 'EOF'
+pub def good(x: Int): Bool = x >= 0 || x < 0
+EOF
+cat > "$T86_ROOT/cdef_proj/src/law.sdr" << 'EOF'
+use pred.good
+pub concept Law a {
+    def check(_: a): Void = {
+        assert(forall (i: Int) -> good(i));
+        ()
+    }
+}
+EOF
+cat > "$T86_ROOT/cdef_proj/src/main.sdr" << 'EOF'
+use law.Law
+def main(): Void = printLn("ok")
+EOF
+(cd "$T86_ROOT/cdef_proj" && SIDRA_HOME="$T86_ROOT/cdef_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/cdef_bin")
+assert_eq "p33_concept_default_quant_init" "ok" "$("$T86_ROOT/cdef_bin")"
+cat > "$T86_ROOT/cdef_proj/src/pred.sdr" << 'EOF'
+pub def good(x: Int): Bool = { printLn("impure"); x >= 0 || x < 0 }
+EOF
+set +e
+T86_CDEF_ERR="$(cd "$T86_ROOT/cdef_proj" && SIDRA_HOME="$T86_ROOT/cdef_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/cdef_bin" 2>&1)"
+T86_CDEF_RC=$?
+set -e
+if [ "$T86_CDEF_RC" -eq 0 ] || ! printf '%s' "$T86_CDEF_ERR" | grep -q "Purity error"; then
+    echo "FAIL [p33_concept_default_quant_invalidation]: expected Purity error on warm build, got rc=$T86_CDEF_RC err=$T86_CDEF_ERR" >&2
+    exit 1
+fi
+
+# 86h. R2 Blocker 3 regression: ExAbs -> non-ExAbs topVal reclassification invalidating wrapper purity summary
+mkdir -p "$T86_ROOT/tval_proj/src" "$T86_ROOT/tval_home"
+cat > "$T86_ROOT/tval_proj/sidra.toml" << 'EOF'
+name = "p33_topval_purity"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/tval_proj/src/pred.sdr" << 'EOF'
+pub def good: Int -> Bool = x -> x >= 0 || x < 0
+EOF
+cat > "$T86_ROOT/tval_proj/src/api.sdr" << 'EOF'
+use pred.good
+pub def wrapper(x: Int): Bool = good(x)
+EOF
+cat > "$T86_ROOT/tval_proj/src/main.sdr" << 'EOF'
+use api.wrapper
+def main(): Void = {
+    assert(forall (i: Int) -> wrapper(i));
+    printLn("ok")
+}
+EOF
+(cd "$T86_ROOT/tval_proj" && SIDRA_HOME="$T86_ROOT/tval_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/tval_bin")
+assert_eq "p33_topval_purity_init" "ok" "$("$T86_ROOT/tval_bin")"
+cat > "$T86_ROOT/tval_proj/src/pred.sdr" << 'EOF'
+pub def good: Int -> Bool = if (true) (x -> x >= 0 || x < 0) else (x -> x >= 0 || x < 0)
+EOF
+set +e
+T86_TVAL_ERR="$(cd "$T86_ROOT/tval_proj" && SIDRA_HOME="$T86_ROOT/tval_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/tval_bin" 2>&1)"
+T86_TVAL_RC=$?
+set -e
+if [ "$T86_TVAL_RC" -eq 0 ] || ! printf '%s' "$T86_TVAL_ERR" | grep -q "Purity error"; then
+    echo "FAIL [p33_topval_purity_invalidation]: expected Purity error on warm build, got rc=$T86_TVAL_RC err=$T86_TVAL_ERR" >&2
+    exit 1
+fi
+
 # --no-cache writes zero new .sdrbuild or .ref files into a fresh cache dir
 mkdir -p "$T86_ROOT/nocache_proj/src" "$T86_ROOT/nocache_home"
 cp "$T86_ROOT/app/sidra.toml" "$T86_ROOT/nocache_proj/sidra.toml"
