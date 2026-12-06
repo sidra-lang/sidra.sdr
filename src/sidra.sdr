@@ -47,7 +47,7 @@ use core.CoreProgram
 use core.pipeline.{lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreForCheck, prepareVerifiedOptCore}
 use core.dump.{dumpCoreProgramSExpr, dumpCoreProgramSExprWithRoots}
 use codegen.ir.{optimizeNativeScopeRegions, setVerifiedSafeFns, clearVerifiedSafeFns, setPortableSimd}
-use codegen.{CguIr, MkCguIr, emitProgramLlvmIrForTargetDebug, emitProgramLlvmIrCgusForTargetDebug}
+use codegen.{CguIr, MkCguIr, emitProgramLlvmIrForTargetDebug, emitProgramLlvmIrCgusForTargetDebug, emitProgramLlvmIrCgusStream}
 use codegen.js.{emitProgramJs, emitProgramDts, collectRootPubFnNames}
 use codegen.wasmgc.{emitProgramWasmGc, writeWasmGcBinary, emitProgramWasmGcGlue, emitProgramWasmGcDts}
 use doc.{cmdDoc, lstatKind}
@@ -620,8 +620,10 @@ def lowerDefsToOptCore(
             lowerToCoreOptMode(inf, true, doOpt, @gContractMode)?
         };
     let coreProg = if (doOpt) optimizeNativeScopeRegions(optimizeUniqueContainers(lowered)) else lowered;
-    maybeDumpCoreIr(coreProg, dumpCoreOpt)?;
-    Ok(coreProg)
+    match maybeDumpCoreIr(coreProg, dumpCoreOpt) {
+        Ok(()) -> Ok(coreProg),
+        Err(e) -> { clearVerifiedSafeFns(); Err(e) },
+    }
 }
 
 def compileLoadedDefsToIrForArchDebug(
@@ -1848,6 +1850,22 @@ def compileLoadedDefsToCgusForArchDebug(
     Ok(res)
 }
 
+def lowerWithPkgSpecsToOptCore(
+    entryFile: String,
+    useProjectLoader: Bool,
+    rootSpec: PkgSpec,
+    extSpecs: List PkgSpec,
+    libPaths: List String,
+    dumpCoreOpt: Option String,
+    exports: List String,
+    noMain: Bool,
+    debugInfo: Bool,
+    runOpt: Bool
+): Result CoreProgram String = {
+    let rawDefs = loadEntryProgramDefs(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths)?;
+    lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && runOpt)
+}
+
 def compileWithPkgSpecsToCgusForArchDebug(
     entryFile: String,
     useProjectLoader: Bool,
@@ -2284,6 +2302,169 @@ def sha256PairPrefix24(prefix: String, body: String): String = {
     strSlice(sha256FinishHex(hctx), 0, 24)
 }
 
+def compileCoreProgToCachedObjs(
+    coreProg: CoreProgram,
+    targetArch: String,
+    exports: List String,
+    noMain: Bool,
+    bootSymOpt: Option String,
+    singleCgu: Bool,
+    cacheDir: String,
+    noCache: Bool,
+    target: String,
+    optLevel: String,
+    optDebug: Bool,
+    minOs: String,
+    isExt: Bool
+): Result (List String, Int, Int, Int) String = {
+    let cguDir = pathJoin(cacheDir, "cgu");
+    match mkdirAll(cguDir) {
+        Err(e) -> {
+            clearVerifiedSafeFns();
+            Err(e)
+        },
+        Ok(_) -> {
+            let ccBin = resolveNativeCcBin();
+            let hostOsStr = hostOs();
+            let hostArchStr = resolveNativeTargetArch();
+            let ccFp = ccBin + "|" + fileIdentityOrEmpty(ccBin) + "|" + hostOsStr + "|" + hostArchStr;
+            let voptTag = if (@gVerifiedOpt) "1" else "0";
+            let keyPrefix = "cgu-v6|" + target + "|O" + optLevel + "|dbg" + (if (optDebug) "1" else "0") + "|contracts:" + @gContractMode + "|vopt:" + voptTag + "|" + minOs + "|" + (if (isExt) "ext" else "app") + "|" + ccFp + "\n";
+            let pidStr = intToStr(currentPid());
+            let maxJobs = resolveMaxJobs();
+
+            let objsRev: Cell (List String) = cell Nil;
+            let hits = cell 0;
+            let misses = cell 0;
+            let totalEmitted = cell 0;
+            let idx = cell 0;
+            let writeErrOpt: Cell (Option String) = cell None;
+            let serialErrOpt: Cell (Option String) = cell None;
+
+            let failed = atomicNew(0);
+            let errBox = mvarNew(None);
+            let chOpt: Cell (Option (Chan PendingCcJob)) = cell None;
+            let spawnedWorkers = cell 0;
+            let tasksRev: Cell (List (Task Void)) = cell Nil;
+            let pinsRev = cell Nil;
+
+            let ensureWorker = (totalCgus: Int) -> {
+                let ch = match @chOpt {
+                    Some(c) -> c,
+                    None -> {
+                        let c = chanUnbounded();
+                        chOpt <- Some(c);
+                        c
+                    },
+                };
+                let maxPool = if (maxJobs > totalCgus) totalCgus else maxJobs;
+                if (@spawnedWorkers < maxPool) {
+                    spawnedWorkers <- @spawnedWorkers + 1;
+                    let t = spawn(() -> {
+                        let keepGoing = cell true;
+                        while (@keepGoing) {
+                            match chanRecv(ch) {
+                                None -> keepGoing <- false,
+                                Some(j) ->
+                                    if (atomicLoad(failed) != 0) {
+                                        let _ = removeFile(j.pjTmpLl);
+                                        let _ = removeFile(j.pjTmpObj);
+                                        ()
+                                    } else match runOnePendingCcJob(j) {
+                                        None -> (),
+                                        Some(emsg) -> {
+                                            atomicStore(failed, 1);
+                                            let prev = mvarTake(errBox);
+                                            mvarPut(errBox, match prev { Some(_) -> prev, None -> Some(emsg) })
+                                        },
+                                    },
+                            }
+                        }
+                    });
+                    let tp = gcPin(t);
+                    pinsRev <- Cons(tp, @pinsRev);
+                    tasksRev <- Cons(t, @tasksRev)
+                };
+                ch
+            };
+
+            emitProgramLlvmIrCgusStream(
+                coreProg, targetArch, hostOsStr, exports, noMain, bootSymOpt, optDebug, singleCgu,
+                (cgu: CguIr, _estW: Int, totalCgus: Int) -> {
+                    if (atomicLoad(failed) != 0 || match @writeErrOpt { Some(_) -> true, None -> false } || match @serialErrOpt { Some(_) -> true, None -> false }) {
+                        false
+                    } else {
+                        let i = @idx;
+                        idx <- i + 1;
+                        totalEmitted <- @totalEmitted + 1;
+                        let h = sha256PairPrefix24(keyPrefix, cgu.cguIr);
+                        let objPath = pathJoin(cguDir, "cgu_" + h + ".o");
+                        objsRev <- Cons(objPath, @objsRev);
+                        if (!noCache && fileExists(objPath)) {
+                            hits <- @hits + 1;
+                            true
+                        } else {
+                            let tmpLl = objPath + ".tmp." + pidStr + "." + intToStr(i) + ".ll";
+                            let tmpObj = objPath + ".tmp." + pidStr + "." + intToStr(i) + ".o";
+                            match writeFile(tmpLl, cgu.cguIr) {
+                                Err(we) -> {
+                                    let _ = removeFile(tmpLl);
+                                    writeErrOpt <- Some(we);
+                                    atomicStore(failed, 1);
+                                    false
+                                },
+                                Ok(_) -> {
+                                    let job = makeCompileIrJobWithHost(
+                                        tmpLl, tmpObj, objPath, target, optLevel, optDebug, minOs, isExt,
+                                        strLen(cgu.cguIr), ccBin, hostOsStr, hostArchStr
+                                    );
+                                    misses <- @misses + 1;
+                                    if (maxJobs > 1 && totalCgus > 1) {
+                                        let ch = ensureWorker(totalCgus);
+                                        let _ = chanSend(ch, job);
+                                        true
+                                    } else {
+                                        match runOnePendingCcJob(job) {
+                                            None -> true,
+                                            Some(se) -> {
+                                                serialErrOpt <- Some(se);
+                                                atomicStore(failed, 1);
+                                                false
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            );
+            clearVerifiedSafeFns();
+
+            match @chOpt {
+                Some(ch) -> {
+                    chanClose(ch);
+                    let tasks = listRev(@tasksRev);
+                    let _ = waitAll(tasks);
+                    forEach(@pinsRev, p -> gcUnpin(p))
+                },
+                None -> (),
+            };
+
+            match @writeErrOpt {
+                Some(e) -> Err(e),
+                None -> match @serialErrOpt {
+                    Some(e) -> Err(e),
+                    None -> match mvarTake(errBox) {
+                        Some(e) -> Err(e),
+                        None -> Ok((listRev(@objsRev), @hits, @misses, @totalEmitted)),
+                    },
+                },
+            }
+        },
+    }
+}
+
 def compileCgusToCachedObjs(
     cgus: List CguIr,
     cacheDir: String,
@@ -2533,26 +2714,25 @@ def maybePrintCacheStats(cguTotal: Int, cguHit: Int, cguMiss: Int, natHit: Int, 
         _ -> (),
     }
 
-def emitNativeExecutableFromCgus(
-    cgus: List CguIr,
+def linkNativeExecutableFromObjs(
+    cguCount: Int,
+    cguObjs: List String,
+    cguHit: Int,
+    cguMiss: Int,
     outBin: String,
     tc: TargetCfg,
-    rtOverrideOpt: Option String,
+    rtArchive: String,
     cacheDir: String,
     optLevel: String,
     optDebug: Bool,
     noCache: Bool
 ): Result (Bool, List String) String = {
-    let rtArchive = resolveRuntimeArchive(rtOverrideOpt)?;
     let ccBin = resolveNativeCcBin();
     let envPfx = nativeEnvPrefix();
     let optFlag = optFlagForLevel(optLevel);
-    let minOs = "14.0";
-
-    let (cguObjs, cguHit, cguMiss) = compileCgusToCachedObjs(cgus, cacheDir, noCache, "native", optLevel, optDebug, minOs, false)?;
     let targetArgs = nativeTargetArgs();
     let (natObjs, natHit, natMiss, natCacheable, natDepPaths) = compileTargetNativeSourcesCached(cacheDir, noCache, tc, ccBin, envPfx, targetArgs, optFlag, optDebug)?;
-    maybePrintCacheStats(listLen(cgus), cguHit, cguMiss, natHit, natMiss, optLevel);
+    maybePrintCacheStats(cguCount, cguHit, cguMiss, natHit, natMiss, optLevel);
 
     let dbgArgs = if (optDebug) ["-g"] else Nil;
     let linkArgs = concatArgLists([
@@ -2578,6 +2758,85 @@ def emitNativeExecutableFromCgus(
     if (rc != 0) Err("C/LLVM backend failed while linking executable '" + outBin + "'")
     else if (rcDsym != 0) Err("dsymutil failed while generating dSYM bundle for '" + outBin + "'")
     else Ok((natCacheable, natDepPaths))
+}
+
+def emitNativeExecutableFromCoreProg(
+    coreProg: CoreProgram,
+    targetArch: String,
+    exports: List String,
+    noMain: Bool,
+    bootSymOpt: Option String,
+    singleCgu: Bool,
+    outBin: String,
+    tc: TargetCfg,
+    rtOverrideOpt: Option String,
+    cacheDir: String,
+    optLevel: String,
+    optDebug: Bool,
+    noCache: Bool
+): Result (Bool, List String) String = {
+    match resolveRuntimeArchive(rtOverrideOpt) {
+        Err(e) -> {
+            clearVerifiedSafeFns();
+            Err(e)
+        },
+        Ok(rtArchive) -> {
+            let (cguObjs, cguHit, cguMiss, cguCount) = compileCoreProgToCachedObjs(
+                coreProg, targetArch, exports, noMain, bootSymOpt, singleCgu, cacheDir, noCache, "native", optLevel, optDebug, "14.0", false
+            )?;
+            linkNativeExecutableFromObjs(cguCount, cguObjs, cguHit, cguMiss, outBin, tc, rtArchive, cacheDir, optLevel, optDebug, noCache)
+        },
+    }
+}
+
+def emitNativeExecutableFromCgus(
+    cgus: List CguIr,
+    outBin: String,
+    tc: TargetCfg,
+    rtOverrideOpt: Option String,
+    cacheDir: String,
+    optLevel: String,
+    optDebug: Bool,
+    noCache: Bool
+): Result (Bool, List String) String = {
+    let rtArchive = resolveRuntimeArchive(rtOverrideOpt)?;
+    let (cguObjs, cguHit, cguMiss) = compileCgusToCachedObjs(cgus, cacheDir, noCache, "native", optLevel, optDebug, "14.0", false)?;
+    linkNativeExecutableFromObjs(listLen(cgus), cguObjs, cguHit, cguMiss, outBin, tc, rtArchive, cacheDir, optLevel, optDebug, noCache)
+}
+
+def emitAppleBundleFromCoreProg(
+    target: String,
+    coreProg: CoreProgram,
+    targetArch: String,
+    exports: List String,
+    noMain: Bool,
+    bootSymOpt: Option String,
+    singleCgu: Bool,
+    tc: TargetCfg,
+    ab: AppleBundleCfg,
+    pkgName: String,
+    pkgVersion: String,
+    outDirOrBundleOpt: Option String,
+    rtOverrideOpt: Option String,
+    cacheDir: String,
+    optLevel: String,
+    optDebug: Bool,
+    noCache: Bool
+): Result String String = {
+    match prepareAppleBundleLayout(target, ab, pkgName, pkgVersion, outDirOrBundleOpt, rtOverrideOpt) {
+        Err(e) -> {
+            clearVerifiedSafeFns();
+            Err(e)
+        },
+        Ok(lay) -> {
+            let optFlag = optFlagForLevel(optLevel);
+            let (cguObjs, cguHit, cguMiss, cguCount) = compileCoreProgToCachedObjs(
+                coreProg, targetArch, exports, noMain, bootSymOpt, singleCgu, cacheDir, noCache, target, optLevel, optDebug, lay.ablMinOs, lay.ablIsExt
+            )?;
+            maybePrintCacheStats(cguCount, cguHit, cguMiss, 0, 0, optLevel);
+            finalizeAppleBundle(lay, tc, ab, cguObjs, " " + optFlag, optDebug, false)
+        },
+    }
 }
 
 def emitAppleBundleFromCgus(
@@ -2682,11 +2941,14 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
             Ok(())
         } else {
             diagReset();
-            let cgus = compileWithPkgSpecsToCgusForArchDebug(
+            let coreProg = lowerWithPkgSpecsToOptCore(
                 entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-                resolveNativeTargetArch(), tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo, effOpt != "0", singleCgu
+                tc.tcExports, tc.tcOwnsMain, debugInfo, effOpt != "0"
             )?;
-            let (natCacheable, natDepPaths) = emitNativeExecutableFromCgus(cgus, outBin, tc, rtOpt, cacheDir, effOpt, debugInfo, noCache)?;
+            let (natCacheable, natDepPaths) = emitNativeExecutableFromCoreProg(
+                coreProg, resolveNativeTargetArch(), tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, singleCgu,
+                outBin, tc, rtOpt, cacheDir, effOpt, debugInfo, noCache
+            )?;
             if (!noCache && natCacheable && match dumpCoreOpt { None -> true, Some(_) -> false }) {
                 mkdirAll(projCacheDir)?;
                 let _ = writeProjectDeps(projDepsPath, projKey, outBin, tc, natDepPaths);
@@ -2738,11 +3000,14 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         let noMainFlag = tc.tcOwnsMain || (target != "macos-app" && ab.abIsExtension);
         let arch = resolveTargetArch(target);
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
-        let cgus = compileWithPkgSpecsToCgusForArchDebug(
+        let coreProg = lowerWithPkgSpecsToOptCore(
             entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-            arch, tc.tcExports, noMainFlag, tc.tcBootSymbol, debugInfo, effOpt != "0", singleCgu
+            tc.tcExports, noMainFlag, debugInfo, effOpt != "0"
         )?;
-        emitAppleBundleFromCgus(target, cgus, tc, ab, pkgName, pkgVersion, outOpt, rtOpt, effectiveCacheDir(cacheDirOpt), effOpt, debugInfo, noCache)
+        emitAppleBundleFromCoreProg(
+            target, coreProg, arch, tc.tcExports, noMainFlag, tc.tcBootSymbol, singleCgu,
+            tc, ab, pkgName, pkgVersion, outOpt, rtOpt, effectiveCacheDir(cacheDirOpt), effOpt, debugInfo, noCache
+        )
     },
     cbCompileTargetArchive: (target, entryFile, rootSpec, extSpecs, tc, outArc, dumpCoreOpt, rtOpt) -> {
         diagReset();
@@ -4649,8 +4914,15 @@ def runDriver(): Result Int String = {
                             emitStaticLibFromIrOpt(llText, outOr("lib" + pathStem(inputFile) + ".a"), opts.optTarget, opts.optRuntime, optFlag)?;
                             Ok(0)
                         } else {
-                            let cgus = compileCgus(arch)?;
-                            let _ = emitNativeExecutableFromCgus(cgus, outOr(pathStem(inputFile) + hostExeExt()), plainTc, opts.optRuntime, defaultGlobalCacheDir(), effOptLevel, opts.optDebug, opts.optNoCache)?;
+                            let coreProg = lowerWithPkgSpecsToOptCore(
+                                inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
+                                opts.optDumpCore, opts.optExports, opts.optNoMain, opts.optDebug, effOptLevel != "0"
+                            )?;
+                            let _ = emitNativeExecutableFromCoreProg(
+                                coreProg, arch, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optSingleCgu,
+                                outOr(pathStem(inputFile) + hostExeExt()), plainTc, opts.optRuntime,
+                                defaultGlobalCacheDir(), effOptLevel, opts.optDebug, opts.optNoCache
+                            )?;
                             Ok(0)
                         }
                     }
