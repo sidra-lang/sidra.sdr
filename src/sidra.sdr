@@ -8,7 +8,7 @@ use std.control.{forEach, foldl, any, all, findMap}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
-use std.vec.vecToList
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{isDigitByte, isIdentContByte, isSpaceByte}
 use std.str.{strStartsWith, strEndsWith, strContains, strIndexOfByte, strSplitChar, strJoin, intToStr, parseInt}
@@ -23,7 +23,7 @@ use std.path.{pathStem, pathJoin, pathDirname, pathBasename}
 use std.codec.{VBool, VStr, VArr, VObj}
 use json.{stringify as jsonStringify}
 use sys.env.{argCount, argAt, getEnv, hostOs, hostArch, exePath}
-use sys.fs.{readFile, writeFile, removeFile, removeDirAll, fileExists, mkdirAll, isDir, readDir, withMmap, Mmap, mmapLen, mmapByteAt, fileSize, renameFile}
+use sys.fs.{readFile, writeFile, writeFileAtomic, writeFileAtomicMode, removeFile, removeDirAll, fileExists, mkdir, mkdirAll, chmod, isDir, readDir, withMmap, Mmap, mmapLen, mmapByteAt, fileSize, renameFile}
 use sys.gc.{pin as gcPin, unpin as gcUnpin}
 use sys.ffi.{allocBytes as ptrAllocBytes, byteAt as ptrByteAt, toString as ptrToString}
 use sys.io.{eprintLn, readStdinAll}
@@ -1346,32 +1346,441 @@ def wasmReadUleb32(s: String, start: Int, endPos: Int): Option (Int, Int) = {
     if (@bad) None else Some((@res, @pos))
 }
 
-def parseWasmExportSection(s: String, start: Int, endPos: Int): Option (List (String, Int)) =
+def wasmReadSleb33(s: String, start: Int, endPos: Int): Option (Int, Int) = {
+    let pos = cell start;
+    let res = cell 0;
+    let shift = cell 0;
+    let done = cell false;
+    let bad = cell false;
+    let lastByte = cell 0;
+    while (!@done && !@bad) {
+        let p = @pos;
+        if (p >= endPos || @shift >= 35) {
+            bad <- true
+        } else {
+            let b = strByteAt(s, p) & 255;
+            pos <- p + 1;
+            lastByte <- b;
+            res <- @res | ((b & 127) << @shift);
+            shift <- @shift + 7;
+            if ((b & 128) == 0) done <- true
+        }
+    };
+    if (@bad) None
+    else {
+        let v = if (@shift < 64 && (@lastByte & 64) != 0) @res | ((-1) << @shift) else @res;
+        Some((v, @pos))
+    }
+}
+
+// Raw WasmGC value type token:
+//   WValPrim(code)          - primitive or abstract ref opcode byte
+//   WValRef(nullable, ht)   - (ref null? ht) where ht < 0 is abstract, ht >= 0 is type index
+data WasmValTok {
+    WValPrim(Int),
+    WValRef(Bool, Int),
+}
+
+data WasmTypeDef {
+    WTypeFunc(List WasmValTok, List WasmValTok),
+    WTypeStruct,
+    WTypeArray,
+}
+
+data WasmAbiInfo {
+    WasmAbiInfo {
+        waHasCode: Bool,
+        waImports: List (String, String, Int, String),
+        waExports: List (String, Int, String),
+    },
+}
+
+def wasmReadValTok(s: String, start: Int, endPos: Int): Option (WasmValTok, Int) =
+    if (start >= endPos) None
+    else {
+        let b = strByteAt(s, start) & 255;
+        if (b == 99 || b == 100) {
+            // 0x63 (ref null ht) or 0x64 (ref ht)
+            match wasmReadSleb33(s, start + 1, endPos) {
+                Some((ht, p1)) -> Some((WValRef(b == 99, ht), p1)),
+                None -> None,
+            }
+        } else if (
+            b == 127 || b == 126 || b == 125 || b == 124 || b == 123
+            || (b >= 105 && b <= 115)
+        ) {
+            Some((WValPrim(b), start + 1))
+        } else None
+    }
+
+def wasmReadStorageType(s: String, start: Int, endPos: Int): Option Int =
+    if (start >= endPos) None
+    else {
+        let b = strByteAt(s, start) & 255;
+        if (b == 120 || b == 119) Some(start + 1) // i8 (0x78) or i16 (0x77)
+        else match wasmReadValTok(s, start, endPos) {
+            Some((_, p1)) -> Some(p1),
+            None -> None,
+        }
+    }
+
+def wasmReadValTokVec(s: String, start: Int, endPos: Int): Option (List WasmValTok, Int) =
+    match wasmReadUleb32(s, start, endPos) {
+        None -> None,
+        Some((cnt, p0)) -> {
+            let pos = cell p0;
+            let i = cell 0;
+            let bad = cell false;
+            let accRev: Cell (List WasmValTok) = cell Nil;
+            while (!@bad && @i < cnt) {
+                match wasmReadValTok(s, @pos, endPos) {
+                    Some((vt, p1)) -> {
+                        accRev <- Cons(vt, @accRev);
+                        pos <- p1;
+                        i <- @i + 1
+                    },
+                    None -> bad <- true,
+                }
+            };
+            if (@bad) None else Some((listRev(@accRev), @pos))
+        },
+    }
+
+def wasmReadCompType(s: String, start: Int, endPos: Int): Option (WasmTypeDef, Int) =
+    if (start >= endPos) None
+    else {
+        let tag = strByteAt(s, start) & 255;
+        let p0 = start + 1;
+        if (tag == 96) {
+            // 0x60 func
+            match wasmReadValTokVec(s, p0, endPos) {
+                None -> None,
+                Some((ps, p1)) -> match wasmReadValTokVec(s, p1, endPos) {
+                    None -> None,
+                    Some((rs, p2)) -> Some((WTypeFunc(ps, rs), p2)),
+                },
+            }
+        } else if (tag == 95) {
+            // 0x5f struct
+            match wasmReadUleb32(s, p0, endPos) {
+                None -> None,
+                Some((fcnt, p1)) -> {
+                    let pos = cell p1;
+                    let i = cell 0;
+                    let bad = cell false;
+                    while (!@bad && @i < fcnt) {
+                        match wasmReadStorageType(s, @pos, endPos) {
+                            Some(p2) if (p2 < endPos) -> {
+                                let mutFlag = strByteAt(s, p2) & 255;
+                                if (mutFlag > 1) bad <- true
+                                else {
+                                    pos <- p2 + 1;
+                                    i <- @i + 1
+                                }
+                            },
+                            _ -> bad <- true,
+                        }
+                    };
+                    if (@bad) None else Some((WTypeStruct, @pos))
+                },
+            }
+        } else if (tag == 94) {
+            // 0x5e array
+            match wasmReadStorageType(s, p0, endPos) {
+                Some(p1) if (p1 < endPos) -> {
+                    let mutFlag = strByteAt(s, p1) & 255;
+                    if (mutFlag > 1) None else Some((WTypeArray, p1 + 1))
+                },
+                _ -> None,
+            }
+        } else None
+    }
+
+def wasmReadSubType(s: String, start: Int, endPos: Int): Option (WasmTypeDef, Int) =
+    if (start >= endPos) None
+    else {
+        let tag = strByteAt(s, start) & 255;
+        if (tag == 80 || tag == 79) {
+            // 0x50 sub / 0x4f sub final
+            match wasmReadUleb32(s, start + 1, endPos) {
+                None -> None,
+                Some((scnt, p0)) -> {
+                    let pos = cell p0;
+                    let i = cell 0;
+                    let bad = cell false;
+                    while (!@bad && @i < scnt) {
+                        match wasmReadUleb32(s, @pos, endPos) {
+                            Some((_, p1)) -> { pos <- p1; i <- @i + 1 },
+                            None -> bad <- true,
+                        }
+                    };
+                    if (@bad) None else wasmReadCompType(s, @pos, endPos)
+                },
+            }
+        } else wasmReadCompType(s, start, endPos)
+    }
+
+def parseWasmTypeSection(s: String, start: Int, endPos: Int, typesOut: Vec WasmTypeDef): Bool =
+    match wasmReadUleb32(s, start, endPos) {
+        None -> false,
+        Some((cnt, p0)) -> {
+            let pos = cell p0;
+            let i = cell 0;
+            let bad = cell false;
+            while (!@bad && @i < cnt) {
+                if (@pos >= endPos) {
+                    bad <- true
+                } else {
+                    let b = strByteAt(s, @pos) & 255;
+                    if (b == 78) {
+                        // 0x4e rec group
+                        match wasmReadUleb32(s, @pos + 1, endPos) {
+                            None -> bad <- true,
+                            Some((rcnt, rp0)) -> {
+                                let rpos = cell rp0;
+                                let ri = cell 0;
+                                while (!@bad && @ri < rcnt) {
+                                    match wasmReadSubType(s, @rpos, endPos) {
+                                        Some((td, rp1)) -> {
+                                            vecPush(typesOut, td);
+                                            rpos <- rp1;
+                                            ri <- @ri + 1
+                                        },
+                                        None -> bad <- true,
+                                    }
+                                };
+                                pos <- @rpos;
+                                i <- @i + 1
+                            },
+                        }
+                    } else {
+                        match wasmReadSubType(s, @pos, endPos) {
+                            Some((td, p1)) -> {
+                                vecPush(typesOut, td);
+                                pos <- p1;
+                                i <- @i + 1
+                            },
+                            None -> bad <- true,
+                        }
+                    }
+                }
+            };
+            !@bad && @pos == endPos
+        },
+    }
+
+def wasmNormValTok(vt: WasmValTok, types: Vec WasmTypeDef): Option String = match vt {
+    WValPrim(code) -> Some("p" + intToStr(code)),
+    WValRef(nullable, ht) -> {
+        let ntag = if (nullable) "n" else "c";
+        if (ht < 0) Some("r" + ntag + "a" + intToStr(ht))
+        else if (ht >= vecLen(types)) None
+        else match vecGetOr(types, ht, WTypeStruct) {
+            WTypeFunc(_, _) -> Some("r" + ntag + "fn"),
+            WTypeStruct -> Some("r" + ntag + "st"),
+            WTypeArray -> Some("r" + ntag + "ar"),
+        }
+    },
+}
+
+def wasmNormValTokList(vts: List WasmValTok, types: Vec WasmTypeDef): Option String = {
+    let partsRev: Cell (List String) = cell Nil;
+    let bad = cell false;
+    forEach(vts, vt -> if (!@bad) match wasmNormValTok(vt, types) {
+        Some(ns) -> partsRev <- Cons(ns, @partsRev),
+        None -> bad <- true,
+    });
+    if (@bad) None else Some(strJoin(listRev(@partsRev), ","))
+}
+
+def wasmNormFuncType(tidx: Int, types: Vec WasmTypeDef): Option String =
+    if (tidx < 0 || tidx >= vecLen(types)) None
+    else match vecGetOr(types, tidx, WTypeStruct) {
+        WTypeFunc(ps, rs) -> match (wasmNormValTokList(ps, types), wasmNormValTokList(rs, types)) {
+            (Some(psStr), Some(rsStr)) -> Some("(" + psStr + ")->(" + rsStr + ")"),
+            _ -> None,
+        },
+        _ -> None,
+    }
+
+def wasmSkipLimits(s: String, start: Int, endPos: Int): Option Int =
+    if (start >= endPos) None
+    else {
+        let flags = strByteAt(s, start) & 255;
+        if (flags > 7) None
+        else match wasmReadUleb32(s, start + 1, endPos) {
+            None -> None,
+            Some((_, p1)) ->
+                if ((flags & 1) != 0) match wasmReadUleb32(s, p1, endPos) {
+                    Some((_, p2)) -> Some(p2),
+                    None -> None,
+                } else Some(p1),
+        }
+    }
+
+def wasmReadName(s: String, start: Int, endPos: Int): Option (String, Int) =
+    match wasmReadUleb32(s, start, endPos) {
+        None -> None,
+        Some((nlen, p0)) ->
+            if (nlen < 0 || nlen > endPos - p0) None
+            else Some((strSlice(s, p0, p0 + nlen), p0 + nlen)),
+    }
+
+def parseWasmImportSection(
+    s: String,
+    start: Int,
+    endPos: Int,
+    types: Vec WasmTypeDef,
+    importFuncSigs: Vec String
+): Option (List (String, String, Int, String)) =
+    match wasmReadUleb32(s, start, endPos) {
+        None -> None,
+        Some((cnt, p0)) -> {
+            let pos = cell p0;
+            let i = cell 0;
+            let bad = cell false;
+            let outRev: Cell (List (String, String, Int, String)) = cell Nil;
+            while (!@bad && @i < cnt) {
+                match wasmReadName(s, @pos, endPos) {
+                    None -> bad <- true,
+                    Some((modNm, p1)) -> match wasmReadName(s, p1, endPos) {
+                        None -> bad <- true,
+                        Some((itemNm, p2)) ->
+                            if (p2 >= endPos) {
+                                bad <- true
+                            } else {
+                                let kind = strByteAt(s, p2) & 255;
+                                let p3 = p2 + 1;
+                                if (kind == 0) {
+                                    match wasmReadUleb32(s, p3, endPos) {
+                                        Some((tidx, p4)) -> match wasmNormFuncType(tidx, types) {
+                                            Some(sig) -> {
+                                                vecPush(importFuncSigs, sig);
+                                                outRev <- Cons((modNm, itemNm, 0, sig), @outRev);
+                                                pos <- p4;
+                                                i <- @i + 1
+                                            },
+                                            None -> bad <- true,
+                                        },
+                                        None -> bad <- true,
+                                    }
+                                } else if (kind == 1) {
+                                    match wasmReadValTok(s, p3, endPos) {
+                                        Some((rt, p4)) -> match (wasmNormValTok(rt, types), wasmSkipLimits(s, p4, endPos)) {
+                                            (Some(rts), Some(p5)) -> {
+                                                outRev <- Cons((modNm, itemNm, 1, rts), @outRev);
+                                                pos <- p5;
+                                                i <- @i + 1
+                                            },
+                                            _ -> bad <- true,
+                                        },
+                                        None -> bad <- true,
+                                    }
+                                } else if (kind == 2) {
+                                    match wasmSkipLimits(s, p3, endPos) {
+                                        Some(p4) -> {
+                                            outRev <- Cons((modNm, itemNm, 2, "mem"), @outRev);
+                                            pos <- p4;
+                                            i <- @i + 1
+                                        },
+                                        None -> bad <- true,
+                                    }
+                                } else if (kind == 3) {
+                                    match wasmReadValTok(s, p3, endPos) {
+                                        Some((gt, p4)) if (p4 < endPos) -> {
+                                            let mutFlag = strByteAt(s, p4) & 255;
+                                            if (mutFlag > 1) bad <- true
+                                            else match wasmNormValTok(gt, types) {
+                                                Some(gts) -> {
+                                                    outRev <- Cons((modNm, itemNm, 3, gts + ":" + intToStr(mutFlag)), @outRev);
+                                                    pos <- p4 + 1;
+                                                    i <- @i + 1
+                                                },
+                                                None -> bad <- true,
+                                            }
+                                        },
+                                        _ -> bad <- true,
+                                    }
+                                } else {
+                                    bad <- true
+                                }
+                            },
+                    },
+                }
+            };
+            if (@bad || @pos != endPos) None else Some(listRev(@outRev))
+        },
+    }
+
+def parseWasmFuncSection(s: String, start: Int, endPos: Int, types: Vec WasmTypeDef, defFuncSigs: Vec String): Bool =
+    match wasmReadUleb32(s, start, endPos) {
+        None -> false,
+        Some((cnt, p0)) -> {
+            let pos = cell p0;
+            let i = cell 0;
+            let bad = cell false;
+            while (!@bad && @i < cnt) {
+                match wasmReadUleb32(s, @pos, endPos) {
+                    Some((tidx, p1)) -> match wasmNormFuncType(tidx, types) {
+                        Some(sig) -> {
+                            vecPush(defFuncSigs, sig);
+                            pos <- p1;
+                            i <- @i + 1
+                        },
+                        None -> bad <- true,
+                    },
+                    None -> bad <- true,
+                }
+            };
+            !@bad && @pos == endPos
+        },
+    }
+
+def parseWasmExportSectionWithSigs(
+    s: String,
+    start: Int,
+    endPos: Int,
+    importFuncSigs: Vec String,
+    defFuncSigs: Vec String
+): Option (List (String, Int, String)) =
     match wasmReadUleb32(s, start, endPos) {
         None -> None,
         Some((count, p0)) -> {
             let pos = cell p0;
             let i = cell 0;
             let bad = cell false;
-            let outRev: Cell (List (String, Int)) = cell Nil;
+            let outRev: Cell (List (String, Int, String)) = cell Nil;
+            let nImpFns = vecLen(importFuncSigs);
+            let nDefFns = vecLen(defFuncSigs);
             while (!@bad && @i < count) {
-                match wasmReadUleb32(s, @pos, endPos) {
+                match wasmReadName(s, @pos, endPos) {
                     None -> bad <- true,
-                    Some((nlen, p1)) ->
-                        if (nlen < 0 || p1 + nlen >= endPos) {
+                    Some((nm, p1)) ->
+                        if (p1 >= endPos) {
                             bad <- true
                         } else {
-                            let nm = strSlice(s, p1, p1 + nlen);
-                            let kind = strByteAt(s, p1 + nlen) & 255;
-                            if (kind > 4) {
+                            let kind = strByteAt(s, p1) & 255;
+                            if (kind > 3) {
                                 bad <- true
-                            } else match wasmReadUleb32(s, p1 + nlen + 1, endPos) {
+                            } else match wasmReadUleb32(s, p1 + 1, endPos) {
                                 None -> bad <- true,
-                                Some((_, p2)) -> {
-                                    outRev <- Cons((nm, kind), @outRev);
-                                    pos <- p2;
-                                    i <- @i + 1
-                                },
+                                Some((idx, p2)) ->
+                                    if (kind == 0) {
+                                        if (idx < 0 || idx >= nImpFns + nDefFns) {
+                                            bad <- true
+                                        } else {
+                                            let sig =
+                                                if (idx < nImpFns) vecGetOr(importFuncSigs, idx, "")
+                                                else vecGetOr(defFuncSigs, idx - nImpFns, "");
+                                            outRev <- Cons((nm, 0, sig), @outRev);
+                                            pos <- p2;
+                                            i <- @i + 1
+                                        }
+                                    } else {
+                                        outRev <- Cons((nm, kind, ""), @outRev);
+                                        pos <- p2;
+                                        i <- @i + 1
+                                    },
                             }
                         },
                 }
@@ -1386,7 +1795,7 @@ def wasmSectionOrderRank(sid: Int): Int =
     else if (sid == 11) 12
     else sid
 
-def parseWasmBinaryExports(s: String): Option (Bool, List (String, Int)) = {
+def parseWasmAbi(s: String): Option WasmAbiInfo = {
     let n = strLen(s);
     let headerOk =
         n >= 8
@@ -1404,7 +1813,11 @@ def parseWasmBinaryExports(s: String): Option (Bool, List (String, Int)) = {
         let lastRank = cell 0;
         let bad = cell false;
         let hasCode = cell false;
-        let exportsAcc: Cell (List (String, Int)) = cell Nil;
+        let types: Vec WasmTypeDef = vecNew();
+        let importFuncSigs: Vec String = vecNew();
+        let defFuncSigs: Vec String = vecNew();
+        let importsAcc: Cell (List (String, String, Int, String)) = cell Nil;
+        let exportsAcc: Cell (List (String, Int, String)) = cell Nil;
         while (!@bad && @pos < n) {
             let sid = strByteAt(s, @pos) & 255;
             pos <- @pos + 1;
@@ -1424,9 +1837,18 @@ def parseWasmBinaryExports(s: String): Option (Bool, List (String, Int)) = {
                                 bad <- true
                             } else {
                                 let secEnd = secStart + slen;
-                                if (sid == 7) {
-                                    match parseWasmExportSection(s, secStart, secEnd) {
-                                        Some(es) -> exportsAcc <- es,
+                                if (sid == 1) {
+                                    if (!parseWasmTypeSection(s, secStart, secEnd, types)) bad <- true
+                                } else if (sid == 2) {
+                                    match parseWasmImportSection(s, secStart, secEnd, types, importFuncSigs) {
+                                        Some(imps) -> importsAcc <- imps,
+                                        None -> bad <- true,
+                                    }
+                                } else if (sid == 3) {
+                                    if (!parseWasmFuncSection(s, secStart, secEnd, types, defFuncSigs)) bad <- true
+                                } else if (sid == 7) {
+                                    match parseWasmExportSectionWithSigs(s, secStart, secEnd, importFuncSigs, defFuncSigs) {
+                                        Some(exps) -> exportsAcc <- exps,
                                         None -> bad <- true,
                                     }
                                 } else if (sid == 10) {
@@ -1438,69 +1860,110 @@ def parseWasmBinaryExports(s: String): Option (Bool, List (String, Int)) = {
                 }
             }
         };
-        if (@bad || @pos != n) None else Some((@hasCode, @exportsAcc))
+        if (@bad || @pos != n) None
+        else Some(WasmAbiInfo {
+            waHasCode: @hasCode,
+            waImports: @importsAcc,
+            waExports: @exportsAcc,
+        })
     }
 }
 
-def validateOptimizedWasm(origBuf: std.bytes.Bytes, optBytes: String): Bool =
-    match (parseWasmBinaryExports(bytesToString(origBuf)), parseWasmBinaryExports(optBytes)) {
-        (Some((origHasCode, origExps)), Some((optHasCode, optExps))) ->
-            (!origHasCode || optHasCode)
-            && all(origExps, ((nm, kind)) ->
-                any(optExps, ((nm2, kind2)) -> nm2 == nm && kind2 == kind)
-            ),
+def validateWasmWithNode(wasmPath: String): Bool =
+    match searchPathForExec("node") {
+        None -> false,
+        Some(nodeBin) ->
+            match procRun(command(nodeBin, ["-e", "const fs=require('fs'); new WebAssembly.Module(fs.readFileSync(process.argv[1]));", wasmPath])) {
+                Ok(res) -> match res.status { Exited(0) -> true, _ -> false },
+                Err(_) -> false,
+            },
+    }
+
+def validateOptimizedWasm(origStr: String, optBytes: String, tmpOptPath: String): Bool =
+    match (parseWasmAbi(origStr), parseWasmAbi(optBytes)) {
+        (Some(origAbi), Some(optAbi)) -> {
+            let codeOk = !origAbi.waHasCode || optAbi.waHasCode;
+            let expsOk = all(origAbi.waExports, ((nm, kind, sig)) ->
+                any(optAbi.waExports, ((nm2, kind2, sig2)) -> nm2 == nm && kind2 == kind && sig2 == sig)
+            );
+            let impsOk = all(optAbi.waImports, ((m, nm, kind, sig)) ->
+                any(origAbi.waImports, ((m2, nm2, kind2, sig2)) -> m2 == m && nm2 == nm && kind2 == kind && sig2 == sig)
+            );
+            codeOk && expsOk && impsOk && validateWasmWithNode(tmpOptPath)
+        },
         _ -> false,
     }
 
-def maybeOptimizeWasmBuf(wasmBuf: std.bytes.Bytes, outWasmPath: String, effOpt: String): Option String =
+def createExclusiveWoptDir(parentDir: String): Option String = {
+    let baseTag = ".sidra_wopt_" + intToStr(currentPid()) + "_" + intToStr(nowMs()) + "_";
+    let attempt = cell 0;
+    let found: Cell (Option String) = cell None;
+    while (@attempt < 32 && match @found { None -> true, Some(_) -> false }) {
+        let cand = pathJoin(parentDir, baseTag + intToStr(@attempt));
+        match mkdir(cand) {
+            Ok(_) -> {
+                if (hostOs() != "windows") {
+                    let _ = chmod(cand, 448); // 0o700 private staging dir
+                    ()
+                };
+                found <- Some(cand)
+            },
+            Err(_) -> (),
+        };
+        attempt <- @attempt + 1
+    };
+    @found
+}
+
+def maybeOptimizeWasmBuf(origStr: String, destAbsPath: String, effOpt: String): Option String =
     if (effOpt == "0") None
     else match searchPathForExec("wasm-opt") {
         None -> None,
-        Some(wopt) -> {
-            let inAbs = absPath(outWasmPath);
-            let uniq = intToStr(currentPid()) + "_" + intToStr(nowMs());
-            let tmpIn = inAbs + ".in." + uniq + ".wasm";
-            let tmpOpt = inAbs + ".opt." + uniq + ".wasm";
-            match writeWasmGcBinary(tmpIn, wasmBuf) {
-                Err(_) -> {
-                    let _ = removeFile(tmpIn);
-                    None
-                },
-                Ok(_) -> {
-                    let optFlag = if (effOpt == "s" || effOpt == "z") "-Oz" else "-Os";
-                    let args = [
-                        optFlag,
-                        "--enable-gc",
-                        "--enable-reference-types",
-                        "--enable-tail-call",
-                        "--enable-simd",
-                        "--enable-multivalue",
-                        "--enable-sign-ext",
-                        "--enable-bulk-memory",
-                        "--enable-nontrapping-float-to-int",
-                        tmpIn,
-                        "-o",
-                        tmpOpt
-                    ];
-                    let ok = match procRun(command(wopt, args)) {
-                        Ok(res) -> match res.status { Exited(0) -> true, _ -> false },
-                        Err(_) -> false,
+        Some(wopt) ->
+            match createExclusiveWoptDir(pathDirname(destAbsPath)) {
+                None -> None,
+                Some(workDir) -> {
+                    let tmpIn = pathJoin(workDir, "in.wasm");
+                    let tmpOpt = pathJoin(workDir, "out.wasm");
+                    let writeInRes =
+                        if (hostOs() != "windows") writeFileAtomicMode(tmpIn, origStr, 384) // 0o600
+                        else writeFileAtomic(tmpIn, origStr);
+                    let resOpt = match writeInRes {
+                        Err(_) -> None,
+                        Ok(_) -> {
+                            let optFlag = if (effOpt == "s" || effOpt == "z") "-Oz" else "-Os";
+                            let args = [
+                                optFlag,
+                                "--enable-gc",
+                                "--enable-reference-types",
+                                "--enable-tail-call",
+                                "--enable-simd",
+                                "--enable-multivalue",
+                                "--enable-sign-ext",
+                                "--enable-bulk-memory",
+                                "--enable-nontrapping-float-to-int",
+                                tmpIn,
+                                "-o",
+                                tmpOpt
+                            ];
+                            let ok = match procRun(command(wopt, args)) {
+                                Ok(res) -> match res.status { Exited(0) -> true, _ -> false },
+                                Err(_) -> false,
+                            };
+                            if (ok && fileExists(tmpOpt)) {
+                                match readFile(tmpOpt) {
+                                    Ok(optBytes) ->
+                                        if (validateOptimizedWasm(origStr, optBytes, tmpOpt)) Some(optBytes)
+                                        else None,
+                                    Err(_) -> None,
+                                }
+                            } else None
+                        },
                     };
-                    let resOpt =
-                        if (ok && fileExists(tmpOpt)) {
-                            match readFile(tmpOpt) {
-                                Ok(optBytes) ->
-                                    if (validateOptimizedWasm(wasmBuf, optBytes)) Some(optBytes)
-                                    else None,
-                                Err(_) -> None,
-                            }
-                        } else None;
-                    let _ = removeFile(tmpIn);
-                    let _ = removeFile(tmpOpt);
+                    let _ = removeDirAll(workDir);
                     resOpt
                 },
-            }
-        },
+            },
     }
 
 def compileWithPkgSpecsToWasmGc(
@@ -1515,10 +1978,13 @@ def compileWithPkgSpecsToWasmGc(
 ): Result Void String = {
     let (coreProg, effExports, effOpt) = lowerTargetCoreForEmit(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths, dumpCoreOpt, tc, true)?;
     let wasmBuf = emitProgramWasmGc(coreProg, effExports, tc.tcOwnsMain)?;
-    match maybeOptimizeWasmBuf(wasmBuf, outWasmPath, effOpt) {
-        Some(optBytes) -> writeFile(outWasmPath, optBytes)?,
-        None -> writeWasmGcBinary(outWasmPath, wasmBuf)?,
+    let origStr = bytesToString(wasmBuf);
+    let destAbs = absPath(outWasmPath);
+    let finalBytes = match maybeOptimizeWasmBuf(origStr, destAbs, effOpt) {
+        Some(optBytes) -> optBytes,
+        None -> origStr,
     };
+    writeFileAtomic(destAbs, finalBytes)?;
     let glueJs = emitProgramWasmGcGlue(coreProg, pathBasename(outWasmPath), effExports, tc.tcOwnsMain);
     writeFile(gluePathForWasmOut(outWasmPath, ".mjs"), glueJs)?;
     if (tc.tcEmitDts) {

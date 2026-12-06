@@ -19932,13 +19932,25 @@ if [ "$IS_WIN" -eq 0 ]; then
     # (a) failing wasm-opt falls back silently with no stray temp files
     # (b) valid magic + truncated section is rejected
     # (c) valid empty Wasm module missing exports is rejected
-    # (d) valid wasm-opt appends a real custom section (proving replacement), receives --enable-tail-call + --enable-simd + -Os/-Oz,
-    #     is skipped for --dev, and preserves existing 0600 output permissions
+    # (d) valid section lengths + corrupt function body opcode is rejected by full WasmGC validator
+    # (e) valid WasmGC module with same export name `evalUi` but different signature (Float->Float vs Int->Int) is rejected by ABI validator
+    # (f) valid wasm-opt appends a real custom section (proving replacement), receives --enable-tail-call + --enable-simd + -Os/-Oz,
+    #     is skipped for --dev, preserves existing 0600 output permissions, and atomic publish failure leaves old output intact
     T81_BIN_FAIL="$TMP_DIR/t81_bin_fail"
     T81_BIN_TRUNC="$TMP_DIR/t81_bin_trunc"
     T81_BIN_EMPTY="$TMP_DIR/t81_bin_empty"
+    T81_BIN_BADBODY="$TMP_DIR/t81_bin_badbody"
+    T81_BIN_WRONGABI="$TMP_DIR/t81_bin_wrongabi"
     T81_BIN_OK="$TMP_DIR/t81_bin_ok"
-    mkdir -p "$T81_BIN_FAIL" "$T81_BIN_TRUNC" "$T81_BIN_EMPTY" "$T81_BIN_OK"
+    mkdir -p "$T81_BIN_FAIL" "$T81_BIN_TRUNC" "$T81_BIN_EMPTY" "$T81_BIN_BADBODY" "$T81_BIN_WRONGABI" "$T81_BIN_OK"
+
+    # Compile a valid WasmGC module with same export names (`evalUi` + `main`) but Float->Float signature
+    cat > "$TMP_DIR/t81_wrong_abi.sdr" << 'EOF'
+pub def evalUi(x: Float): Float = x + 1.0
+def main(): Void = ()
+EOF
+    "$SIDRA_BIN" --target wasm-gc --dev -o "$TMP_DIR/t81_wrong_abi.wasm" "$TMP_DIR/t81_wrong_abi.sdr"
+
     cat > "$T81_BIN_FAIL/wasm-opt" << 'EOF'
 #!/bin/sh
 echo "simulated old wasm-opt error" >&2
@@ -19968,6 +19980,60 @@ done
 printf '\000asm\001\000\000\000' > "$out"
 exit 0
 EOF
+    cat > "$T81_BIN_BADBODY/wasm-opt" << 'EOF'
+#!/bin/sh
+in=""
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"
+    elif [ "$a" != "-o" ]; then
+        case "$a" in
+            -*) ;;
+            *) in="$a" ;;
+        esac
+    fi
+    prev="$a"
+done
+# Copy valid module and corrupt the last byte of the Code section body (invalid opcode 0xFF) while keeping section lengths exact
+node -e '
+const fs = require("fs");
+const buf = Buffer.from(fs.readFileSync(process.argv[1]));
+let pos = 8;
+const uleb = () => {
+    let res = 0, shift = 0;
+    while (true) {
+        const b = buf[pos++];
+        res |= (b & 0x7f) << shift;
+        if ((b & 0x80) === 0) return res;
+        shift += 7;
+    }
+};
+while (pos < buf.length) {
+    const sid = buf[pos++];
+    const slen = uleb();
+    const secStart = pos;
+    const secEnd = pos + slen;
+    if (sid === 10 && slen > 2) {
+        buf[secEnd - 1] = 0xff;
+    }
+    pos = secEnd;
+}
+fs.writeFileSync(process.argv[2], buf);
+' "$in" "$out"
+exit 0
+EOF
+    cat > "$T81_BIN_WRONGABI/wasm-opt" << EOF
+#!/bin/sh
+out=""
+prev=""
+for a in "\$@"; do
+    if [ "\$prev" = "-o" ]; then out="\$a"; fi
+    prev="\$a"
+done
+cp "$TMP_DIR/t81_wrong_abi.wasm" "\$out"
+exit 0
+EOF
     cat > "$T81_BIN_OK/wasm-opt" << EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$TMP_DIR/t81_wopt.log"
@@ -19989,15 +20055,17 @@ cp "\$in" "\$out"
 printf '\000\010\004soptOK!' >> "\$out"
 exit 0
 EOF
-    chmod +x "$T81_BIN_FAIL/wasm-opt" "$T81_BIN_TRUNC/wasm-opt" "$T81_BIN_EMPTY/wasm-opt" "$T81_BIN_OK/wasm-opt"
+    chmod +x "$T81_BIN_FAIL/wasm-opt" "$T81_BIN_TRUNC/wasm-opt" "$T81_BIN_EMPTY/wasm-opt" "$T81_BIN_BADBODY/wasm-opt" "$T81_BIN_WRONGABI/wasm-opt" "$T81_BIN_OK/wasm-opt"
 
     T81_ERR_OUT="$(PATH="$T81_BIN_FAIL:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_fail.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr" 2>&1)"
     assert_eq "p24_wasm_opt_fail_silent" "" "$T81_ERR_OUT"
     PATH="$T81_BIN_TRUNC:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_trunc.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
     PATH="$T81_BIN_EMPTY:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_empty.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+    PATH="$T81_BIN_BADBODY:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_badbody.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+    PATH="$T81_BIN_WRONGABI:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_wrongabi.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
     PATH="$T81_BIN_OK:$PATH" "$SIDRA_BIN" --target wasm-gc --dev -o "$TMP_DIR/t81_ok_dev.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
 
-    # Pre-create 0600 output file to verify permissions are preserved across wasm-opt replacement
+    # Pre-create 0600 output file to verify permissions are preserved across atomic wasm-opt publish
     : > "$TMP_DIR/t81_ok_rel.wasm"
     chmod 600 "$TMP_DIR/t81_ok_rel.wasm"
     PATH="$T81_BIN_OK:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_ok_rel.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
@@ -20006,17 +20074,39 @@ EOF
     T81_HOOK_CHECK="$(node --input-type=module -e '
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-const [m1, m2, m3, m4, wOkRel] = process.argv.slice(1);
+const [m1, m2, m3, m4, m5, m6, wOkRel] = process.argv.slice(1);
 const a = await import(pathToFileURL(m1).href);
 const b = await import(pathToFileURL(m2).href);
 const c = await import(pathToFileURL(m3).href);
 const d = await import(pathToFileURL(m4).href);
+const e = await import(pathToFileURL(m5).href);
+const f = await import(pathToFileURL(m6).href);
 const raw = fs.readFileSync(wOkRel);
 const hasMarker = raw.includes(Buffer.from("soptOK!"));
 const modeOct = (fs.statSync(wOkRel).mode & 0o777).toString(8);
-console.log(`${a.evalUi(5n)}|${b.evalUi(5n)}|${c.evalUi(5n)}|${d.evalUi(5n)}|${hasMarker}|${modeOct}`);
-' "$TMP_DIR/t81_fail.mjs" "$TMP_DIR/t81_trunc.mjs" "$TMP_DIR/t81_empty.mjs" "$TMP_DIR/t81_ok_rel.mjs" "$TMP_DIR/t81_ok_rel.wasm")"
-    assert_eq "p24_wasm_opt_fallback_and_perms" "1750|1750|1750|1750|true|600" "$(printf '%s\n' "$T81_HOOK_CHECK" | tail -n 1)"
+console.log(`${a.evalUi(5n)}|${b.evalUi(5n)}|${c.evalUi(5n)}|${d.evalUi(5n)}|${e.evalUi(5n)}|${f.evalUi(5n)}|${hasMarker}|${modeOct}`);
+' "$TMP_DIR/t81_fail.mjs" "$TMP_DIR/t81_trunc.mjs" "$TMP_DIR/t81_empty.mjs" "$TMP_DIR/t81_badbody.mjs" "$TMP_DIR/t81_wrongabi.mjs" "$TMP_DIR/t81_ok_rel.mjs" "$TMP_DIR/t81_ok_rel.wasm")"
+    assert_eq "p24_wasm_opt_fallback_and_perms" "1750|1750|1750|1750|1750|1750|true|600" "$(printf '%s\n' "$T81_HOOK_CHECK" | tail -n 1)"
+
+    # Verify atomic publish failure (read-only parent dir) preserves previous valid output byte-for-byte
+    if [ "$(id -u)" -ne 0 ]; then
+        T81_RO_DIR="$TMP_DIR/t81_ro_dir"
+        mkdir -p "$T81_RO_DIR"
+        cp "$TMP_DIR/t81_rel.wasm" "$T81_RO_DIR/prev.wasm"
+        chmod 600 "$T81_RO_DIR/prev.wasm"
+        chmod 500 "$T81_RO_DIR"
+        if "$SIDRA_BIN" --target wasm-gc --release -o "$T81_RO_DIR/prev.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr" >/dev/null 2>&1; then
+            chmod 700 "$T81_RO_DIR"
+            echo "FAIL [p24_atomic_ro_should_fail]: expected atomic write into read-only dir to fail" >&2
+            exit 1
+        fi
+        chmod 700 "$T81_RO_DIR"
+        if ! cmp -s "$TMP_DIR/t81_rel.wasm" "$T81_RO_DIR/prev.wasm"; then
+            echo "FAIL [p24_atomic_ro_preserved]: pre-existing .wasm was altered on publish failure" >&2
+            exit 1
+        fi
+    fi
+
     T81_LOG_LINES="$(wc -l < "$TMP_DIR/t81_wopt.log" | tr -d ' ')"
     assert_eq "p24_wasm_opt_call_count" "2" "$T81_LOG_LINES"
     T81_LOG_1="$(sed -n '1p' "$TMP_DIR/t81_wopt.log")"
@@ -20029,10 +20119,12 @@ console.log(`${a.evalUi(5n)}|${b.evalUi(5n)}|${c.evalUi(5n)}|${d.evalUi(5n)}|${h
         -Oz*"--enable-gc"*"--enable-tail-call"*"--enable-simd"*) ;;
         *) echo "FAIL [p24_wasm_opt_oz_flags]: unexpected args: $T81_LOG_2" >&2; exit 1 ;;
     esac
-    if ls "$TMP_DIR"/t81_*.opt.*.wasm "$TMP_DIR"/t81_*.in.*.wasm >/dev/null 2>&1; then
-        echo "FAIL [p24_wasm_opt_tmp_cleanup]: leftover .in/.opt temp files found" >&2
-        exit 1
-    fi
+    for T81_LEFTOVER in "$TMP_DIR"/.sidra_wopt_* "$TMP_DIR"/t81_*.opt.*.wasm "$TMP_DIR"/t81_*.in.*.wasm; do
+        if [ -e "$T81_LEFTOVER" ]; then
+            echo "FAIL [p24_wasm_opt_tmp_cleanup]: leftover temp path found: $T81_LEFTOVER" >&2
+            exit 1
+        fi
+    done
 fi
 echo "PASS [p24_wasmgc_compact_and_opt]: WasmGC compact release budget, escape-skip, and optional wasm-opt safety verified"
 PASS=$((PASS + 1))
