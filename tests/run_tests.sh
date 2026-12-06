@@ -20238,5 +20238,226 @@ fi
 echo "PASS [p22_cgu_stream_and_coalesce]: streaming pipelined CGU emit/clang, disjoint keys, threshold transition, cgu_miss=1 & failure cleanup verified"
 PASS=$((PASS + 1))
 
+# 83. P2.3 Content-addressed `.sdrmeta` check & upstream package interface cache
+T83_ROOT="$TMP_DIR/t83_sdrmeta"
+rm -rf "$T83_ROOT"
+mkdir -p "$T83_ROOT/shome" "$T83_ROOT/dep/src" "$T83_ROOT/app/src"
+ABS_SIDRA_83="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+T83_HOME="$T83_ROOT/shome"
+
+cat > "$T83_ROOT/dep/sidra.toml" << 'EOF'
+name = "dep"
+version = "0.1.0"
+EOF
+cat > "$T83_ROOT/dep/src/lib.sdr" << 'EOF'
+use std.list.{listMap, listFold}
+
+pub concept PureTag a {
+    def tagVal(x: a): Int
+}
+
+pub def addSum(x: Int): Int = {
+    let xs = listMap([1, 2, 3], v -> v + x);
+    listFold(xs, 0, (a, b) -> a + b)
+}
+
+pub def implicitEq(x: a, y: a): Bool = x == y
+
+pub def idClosure(f: Int -> Int): Int -> Int = f
+
+pub def (PureTag a) => checkedTag(x: a): Int
+    requires tagVal(x) >= 0
+= tagVal(x)
+
+pub def warnsDeprecated(x: Int): Int = intToI64(x) + 1
+EOF
+
+cat > "$T83_ROOT/app/sidra.toml" << 'EOF'
+name = "app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+dep = { path = "../dep" }
+EOF
+cat > "$T83_ROOT/app/src/main.sdr" << 'EOF'
+use dep.lib.{addSum, implicitEq, idClosure, warnsDeprecated}
+
+def main(): Void = {
+    let a = addSum(10);
+    let _ = implicitEq(a, 36);
+    let f = idClosure(x -> x + 1);
+    let _ = warnsDeprecated(f(1));
+    ()
+}
+EOF
+
+# 83a. Cold check populates Layer 1 + Layer 2 .sdrmeta; repeat check hits Layer 1 and replays warnings verbatim in text & --json
+T83_COLD_ERR="$T83_ROOT/cold.err"
+T83_HIT_ERR="$T83_ROOT/hit.err"
+T83_COLD_OUT="$(cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_83" check 2>"$T83_COLD_ERR")"
+case "$T83_COLD_OUT" in
+    "OK: "*"main.sdr") ;;
+    *) echo "FAIL [p23_cold_ok]: unexpected output '$T83_COLD_OUT'" >&2; exit 1 ;;
+esac
+if ! grep -q "check=miss " "$T83_COLD_ERR"; then
+    echo "FAIL [p23_cold_miss]: expected check=miss on cold run, got: $(cat "$T83_COLD_ERR")" >&2
+    exit 1
+fi
+if ! grep -q "warning\[deprecated\]" "$T83_COLD_ERR"; then
+    echo "FAIL [p23_cold_warn]: expected deprecated warning on cold run, got: $(cat "$T83_COLD_ERR")" >&2
+    exit 1
+fi
+T83_HIT_OUT="$(cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_83" check 2>"$T83_HIT_ERR")"
+assert_eq "p23_hit_ok" "$T83_COLD_OUT" "$T83_HIT_OUT"
+if ! grep -q "check=hit" "$T83_HIT_ERR"; then
+    echo "FAIL [p23_warm_hit]: expected check=hit on repeat run, got: $(cat "$T83_HIT_ERR")" >&2
+    exit 1
+fi
+# Exact warning parity between cold miss and warm hit (excluding [sidra-cache] stats line)
+grep -v "^\[sidra-cache\]" "$T83_COLD_ERR" > "$T83_ROOT/cold.warn"
+grep -v "^\[sidra-cache\]" "$T83_HIT_ERR" > "$T83_ROOT/hit.warn"
+if ! cmp -s "$T83_ROOT/cold.warn" "$T83_ROOT/hit.warn"; then
+    echo "FAIL [p23_warn_replay_text]: text warnings differed between cold and cached hit" >&2
+    diff -u "$T83_ROOT/cold.warn" "$T83_ROOT/hit.warn" >&2 || true
+    exit 1
+fi
+# JSON parity between --no-cache and warm hit
+T83_JSON_NOCACHE="$(cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check --json --no-cache)"
+T83_JSON_HIT="$(cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check --json)"
+assert_eq "p23_json_warn_parity" "$T83_JSON_NOCACHE" "$T83_JSON_HIT"
+
+# 83b. --no-cache bypasses Layer 1 and Layer 2
+T83_NC_ERR="$T83_ROOT/nc.err"
+(cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_83" check --no-cache >/dev/null 2>"$T83_NC_ERR")
+if grep -q "check=hit" "$T83_NC_ERR"; then
+    echo "FAIL [p23_nocache_bypass]: --no-cache should never hit check cache" >&2
+    exit 1
+fi
+
+# 83c. Warm-edit root file misses Layer 1, hits Layer 2 (meta_pkg_hit >= 2), and STILL emits upstream warnings
+cat > "$T83_ROOT/app/src/main.sdr" << 'EOF'
+use dep.lib.{addSum, implicitEq, idClosure, warnsDeprecated}
+
+def main(): Void = {
+    let a = addSum(20);
+    let _ = implicitEq(a, 66);
+    let f = idClosure(x -> x + 2);
+    let _ = warnsDeprecated(f(1));
+    ()
+}
+EOF
+T83_EDIT_ERR="$T83_ROOT/edit.err"
+(cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_83" check >/dev/null 2>"$T83_EDIT_ERR")
+if ! grep -q "meta_pkg_hit=2 meta_pkg_miss=0" "$T83_EDIT_ERR"; then
+    echo "FAIL [p23_layer2_warm_edit]: expected meta_pkg_hit=2 meta_pkg_miss=0 on root edit, got: $(cat "$T83_EDIT_ERR")" >&2
+    exit 1
+fi
+if ! grep -q "warning\[deprecated\]" "$T83_EDIT_ERR"; then
+    echo "FAIL [p23_layer2_preserves_warn]: expected upstream deprecated warning on warm-edit check" >&2
+    exit 1
+fi
+
+# 83d. Soundness on warm-edit: (1) type error, (2) inferred constraint on upstream fn, (3) mode coupling + spawn, (4) impure instance vs upstream contract
+cat > "$T83_ROOT/app/src/main.sdr" << 'EOF'
+use dep.lib.addSum
+def main(): Void = { let _ = addSum("bad"); () }
+EOF
+if (cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1); then
+    echo "FAIL [p23_sound_type_err]: expected warm-edit type error to fail" >&2
+    exit 1
+fi
+
+cat > "$T83_ROOT/app/src/main.sdr" << 'EOF'
+use dep.lib.implicitEq
+data NoEq { x: Int }
+def main(): Void = { let _ = implicitEq(NoEq { x: 1 }, NoEq { x: 2 }); () }
+EOF
+if (cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1); then
+    echo "FAIL [p23_sound_inferred_constraint]: expected missing Eq constraint on upstream implicitEq to fail" >&2
+    exit 1
+fi
+
+cat > "$T83_ROOT/app/src/main.sdr" << 'EOF'
+use dep.lib.idClosure
+use std.conc.{spawn, await}
+def main(): Void = {
+    let c = cell 1;
+    let g = idClosure(x -> { c <- @c + x; @c });
+    let t = spawn(() -> g(1));
+    let _ = await(t);
+    ()
+}
+EOF
+if (cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1); then
+    echo "FAIL [p23_sound_local_closure_spawn]: expected non-Send closure through upstream idClosure to fail" >&2
+    exit 1
+fi
+
+cat > "$T83_ROOT/app/src/main.sdr" << 'EOF'
+use dep.lib.{PureTag, checkedTag}
+data BadTag { n: Int }
+instance PureTag BadTag {
+    def tagVal(b) = {
+        let c = cell b.n;
+        c <- @c + 1;
+        @c
+    }
+}
+def main(): Void = { let _ = checkedTag(BadTag { n: 1 }); () }
+EOF
+if (cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1); then
+    echo "FAIL [p23_sound_impure_instance_contract]: expected impure instance for upstream contract concept to fail" >&2
+    exit 1
+fi
+
+# 83e. Corrupt .sdrmeta cache files recover gracefully; upstream dep edit & shadowing file invalidate immediately
+cat > "$T83_ROOT/app/src/main.sdr" << 'EOF'
+use dep.lib.addSum
+def main(): Void = { let _ = addSum(1); () }
+EOF
+(cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
+for T83_CF in "$T83_HOME/cache/proj/sdrmeta"/*.sdrmeta; do
+    printf '#sdrmeta-corrupt\tbroken\n' > "$T83_CF"
+done
+(cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
+# Upstream dep edit introducing an error must invalidate immediately
+printf '\npub def brokenDep(): Int = "oops"\n' >> "$T83_ROOT/dep/src/lib.sdr"
+if (cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1); then
+    echo "FAIL [p23_dep_edit_invalidation]: expected upstream dep edit to invalidate cache and fail" >&2
+    exit 1
+fi
+# Multi-module library package: dropping a newly added broken module in src/ invalidates Layer 1 immediately
+T83_LIB="$T83_ROOT/multimod_lib"
+mkdir -p "$T83_LIB/src"
+cat > "$T83_LIB/sidra.toml" << 'EOF'
+name = "multimod_lib"
+version = "0.1.0"
+EOF
+cat > "$T83_LIB/src/ok_mod.sdr" << 'EOF'
+pub def val(): Int = 42
+EOF
+(cd "$T83_LIB" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
+(cd "$T83_LIB" && SIDRA_HOME="$T83_HOME" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_83" check >/dev/null 2>"$T83_ROOT/lib_hit.err")
+if ! grep -q "check=hit" "$T83_ROOT/lib_hit.err"; then
+    echo "FAIL [p23_multimod_hit]: expected check=hit on multi-module library repeat check" >&2
+    exit 1
+fi
+cat > "$T83_LIB/src/newly_added_bad.sdr" << 'EOF'
+pub def badNew(): Int = "broken"
+EOF
+if (cd "$T83_LIB" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1); then
+    echo "FAIL [p23_multimod_new_file_invalidation]: adding src/newly_added_bad.sdr must invalidate check cache" >&2
+    exit 1
+fi
+# sidra cache clean --proj cleans sdrmeta cache cleanly
+T83_CLEAN="$(SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" cache clean --proj)"
+if ! printf '%s\n' "$T83_CLEAN" | grep -q "Cleaned "; then
+    echo "FAIL [p23_cache_clean]: expected sidra cache clean --proj to clean sdrmeta files, got: $T83_CLEAN" >&2
+    exit 1
+fi
+echo "PASS [p23_sdrmeta_cache]: Layer 1/2 .sdrmeta cache, warning replay parity, warm-edit soundness & invalidation verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
