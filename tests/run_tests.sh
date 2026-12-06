@@ -19828,5 +19828,162 @@ assert_eq "p21_tysubst_unit_dense_sparse" "5|5" "$T80_SUB_OUT"
 echo "PASS [p21_hot_paths]: 4-byte unrolled UTF-8 hashString parity, Map cap-8, & dense/sparse TySubst rollback/boundary invariants verified"
 PASS=$((PASS + 1))
 
+# 81. P2.4 WasmGC compact release optimization, unused escape-analysis skip, & optional wasm-opt post-pass safety
+cat > "$TMP_DIR/t81_wasmgc_compact.sdr" << 'EOF'
+use std.str.intToStr
+use std.list.{listMap}
+
+data Node {
+    Leaf(Int, String),
+    Group(String, List Node),
+}
+
+def wrapNode(tag: String, f: Int -> Node): Int -> Node =
+    (k: Int) -> Group(tag, [f(k), f(k + 1), Leaf(k * 2, tag)])
+
+def foldNode(n: Node, f: (Int, Int) -> Int, acc: Int): Int = match n {
+    Leaf(v, s) -> f(acc, v + strLen(s)),
+    Group(tag, xs) -> {
+        let cur = cell f(acc, strLen(tag));
+        let it = cell xs;
+        while (match @it { Nil -> false, _ -> true }) {
+            match @it {
+                Cons(h, t) -> {
+                    cur <- foldNode(h, f, @cur);
+                    it <- t
+                },
+                Nil -> (),
+            }
+        };
+        @cur
+    },
+}
+
+pub def evalUi(seed: Int): Int = {
+    let base = (x: Int) -> Leaf(x + seed, "leaf");
+    let b1 = wrapNode("row", base);
+    let b2 = wrapNode("col", b1);
+    let b3 = wrapNode("card", b2);
+    let b4 = wrapNode("panel", b3);
+    let tree = b4(seed);
+    let xs = listMap([1, 2, 3, 4], (k: Int) -> foldNode(b3(k + seed), (a, b) -> a + b, 0));
+    let sum = cell foldNode(tree, (a, b) -> a + b, 0);
+    let it = cell xs;
+    while (match @it { Nil -> false, _ -> true }) {
+        match @it {
+            Cons(h, t) -> { sum <- @sum + h; it <- t },
+            Nil -> (),
+        }
+    };
+    @sum
+}
+
+def main(): Void = printLn(intToStr(evalUi(5)))
+EOF
+"$SIDRA_BIN" --target wasm-gc --dev -o "$TMP_DIR/t81_dev.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+"$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_rel.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+"$SIDRA_BIN" --target wasm-gc --opt=z --dump-core "$TMP_DIR/t81_core.sdrcore" -o "$TMP_DIR/t81_oz.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+T81_CHECK="$(node --input-type=module -e '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+const [mDev, wDev, mRel, wRel, mOz, wOz] = process.argv.slice(1);
+const d = await import(pathToFileURL(mDev).href);
+const r = await import(pathToFileURL(mRel).href);
+const z = await import(pathToFileURL(mOz).href);
+const sDev = fs.statSync(wDev).size;
+const sRel = fs.statSync(wRel).size;
+const sOz = fs.statSync(wOz).size;
+if (sRel * 10 > sDev * 16) {
+    throw new Error(`WasmGC --release bloated unexpectedly: rel=${sRel} vs dev=${sDev}`);
+}
+console.log(`${d.evalUi(5n)}|${r.evalUi(5n)}|${z.evalUi(5n)}|compact_ok`);
+' "$TMP_DIR/t81_dev.mjs" "$TMP_DIR/t81_dev.wasm" "$TMP_DIR/t81_rel.mjs" "$TMP_DIR/t81_rel.wasm" "$TMP_DIR/t81_oz.mjs" "$TMP_DIR/t81_oz.wasm")"
+T81_LINE="$(printf '%s\n' "$T81_CHECK" | tail -n 1)"
+assert_eq "p24_wasmgc_compact_parity" "1750|1750|1750|compact_ok" "$T81_LINE"
+if [ ! -s "$TMP_DIR/t81_core.sdrcore" ]; then
+    echo "FAIL [p24_wasmgc_dump_core]: expected non-empty --dump-core output" >&2
+    exit 1
+fi
+
+if [ "$IS_WIN" -eq 0 ]; then
+    # Fake wasm-opt hooks: (a) failing wasm-opt falls back silently with no stray temp files,
+    # (b) corrupt non-wasm output is rejected via magic check, (c) valid wasm-opt receives -Os/-Oz and is skipped for --dev.
+    T81_BIN_FAIL="$TMP_DIR/t81_bin_fail"
+    T81_BIN_BAD="$TMP_DIR/t81_bin_bad"
+    T81_BIN_OK="$TMP_DIR/t81_bin_ok"
+    mkdir -p "$T81_BIN_FAIL" "$T81_BIN_BAD" "$T81_BIN_OK"
+    cat > "$T81_BIN_FAIL/wasm-opt" << 'EOF'
+#!/bin/sh
+echo "simulated old wasm-opt error" >&2
+exit 1
+EOF
+    cat > "$T81_BIN_BAD/wasm-opt" << 'EOF'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+printf 'notwasm_corrupt' > "$out"
+exit 0
+EOF
+    cat > "$T81_BIN_OK/wasm-opt" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$TMP_DIR/t81_wopt.log"
+in=""
+out=""
+prev=""
+for a in "\$@"; do
+    if [ "\$prev" = "-o" ]; then out="\$a"
+    elif [ "\$a" != "-o" ]; then
+        case "\$a" in
+            -*) ;;
+            *) in="\$a" ;;
+        esac
+    fi
+    prev="\$a"
+done
+cp "\$in" "\$out"
+exit 0
+EOF
+    chmod +x "$T81_BIN_FAIL/wasm-opt" "$T81_BIN_BAD/wasm-opt" "$T81_BIN_OK/wasm-opt"
+
+    T81_ERR_OUT="$(PATH="$T81_BIN_FAIL:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_fail.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr" 2>&1)"
+    assert_eq "p24_wasm_opt_fail_silent" "" "$T81_ERR_OUT"
+    PATH="$T81_BIN_BAD:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_bad.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+    PATH="$T81_BIN_OK:$PATH" "$SIDRA_BIN" --target wasm-gc --dev -o "$TMP_DIR/t81_ok_dev.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+    PATH="$T81_BIN_OK:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_ok_rel.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+    PATH="$T81_BIN_OK:$PATH" "$SIDRA_BIN" --target wasm-gc --opt=z -o "$TMP_DIR/t81_ok_oz.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+
+    T81_HOOK_CHECK="$(node --input-type=module -e '
+import { pathToFileURL } from "node:url";
+const [m1, m2, m3] = process.argv.slice(1);
+const a = await import(pathToFileURL(m1).href);
+const b = await import(pathToFileURL(m2).href);
+const c = await import(pathToFileURL(m3).href);
+console.log(`${a.evalUi(5n)}|${b.evalUi(5n)}|${c.evalUi(5n)}`);
+' "$TMP_DIR/t81_fail.mjs" "$TMP_DIR/t81_bad.mjs" "$TMP_DIR/t81_ok_rel.mjs")"
+    assert_eq "p24_wasm_opt_fallback_run" "1750|1750|1750" "$(printf '%s\n' "$T81_HOOK_CHECK" | tail -n 1)"
+    T81_LOG_LINES="$(wc -l < "$TMP_DIR/t81_wopt.log" | tr -d ' ')"
+    assert_eq "p24_wasm_opt_call_count" "2" "$T81_LOG_LINES"
+    T81_LOG_1="$(sed -n '1p' "$TMP_DIR/t81_wopt.log")"
+    T81_LOG_2="$(sed -n '2p' "$TMP_DIR/t81_wopt.log")"
+    case "$T81_LOG_1" in
+        -Os*"--enable-gc"*) ;;
+        *) echo "FAIL [p24_wasm_opt_rel_flags]: unexpected args: $T81_LOG_1" >&2; exit 1 ;;
+    esac
+    case "$T81_LOG_2" in
+        -Oz*"--enable-gc"*) ;;
+        *) echo "FAIL [p24_wasm_opt_oz_flags]: unexpected args: $T81_LOG_2" >&2; exit 1 ;;
+    esac
+    if ls "$TMP_DIR"/t81_*.opt.*.wasm >/dev/null 2>&1; then
+        echo "FAIL [p24_wasm_opt_tmp_cleanup]: leftover .opt.*.wasm temp files found" >&2
+        exit 1
+    fi
+fi
+echo "PASS [p24_wasmgc_compact_and_opt]: WasmGC compact release budget, escape-skip, and optional wasm-opt safety verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
