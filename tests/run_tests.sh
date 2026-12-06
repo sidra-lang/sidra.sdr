@@ -19928,5 +19928,81 @@ fi
 echo "PASS [p24_wasmgc_compact]: WasmGC compact release budget, escape-skip, and --dump-core invariance verified"
 PASS=$((PASS + 1))
 
+# 82. P2.2 streaming pipelined CGU emit/clang & deterministic small-module coalescing
+T82_PROJ="$TMP_DIR/t82_cgu_stream"
+rm -rf "$T82_PROJ"
+mkdir -p "$T82_PROJ/src"
+cat > "$T82_PROJ/sidra.toml" << 'EOF'
+name = "t82_cgu_stream"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+T82_USES=""
+T82_SUM="0"
+for T82_I in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+    cat > "$T82_PROJ/src/m${T82_I}.sdr" << EOF
+pub def f${T82_I}(x: Int): Int = x + ${T82_I}
+pub def g${T82_I}(x: Int): Int = f${T82_I}(x) * 2
+EOF
+    T82_USES="${T82_USES}use m${T82_I}.g${T82_I}
+"
+    T82_SUM="${T82_SUM} + g${T82_I}(1)"
+done
+cat > "$T82_PROJ/src/main.sdr" << EOF
+use std.str.intToStr
+${T82_USES}
+def main(): Void = printLn(intToStr(${T82_SUM}))
+EOF
+ABS_SIDRA_82="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_82="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+
+# 82a. Cold build coalesces 16 tiny modules into <= 10 CGUs instead of 18+
+T82_COLD="$(cd "$T82_PROJ" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+assert_eq "p22_cold_dev_output" "304" "$("$T82_PROJ/build/t82_cgu_stream")"
+T82_TOTAL="$(printf '%s\n' "$T82_COLD" | sed -n 's/.*cgu_total=\([0-9]*\).*/\1/p' | tail -n 1)"
+if [ -z "$T82_TOTAL" ] || [ "$T82_TOTAL" -ge 14 ]; then
+    echo "FAIL [p22_small_mod_coalesce]: expected cgu_total < 14 for 16 tiny modules, got '$T82_TOTAL' ($T82_COLD)" >&2
+    exit 1
+fi
+
+# 82b. Editing 1 small module still yields cgu_miss=1 incremental hit
+cat > "$T82_PROJ/src/m3.sdr" << 'EOF'
+pub def f3(x: Int): Int = x + 13
+pub def g3(x: Int): Int = f3(x) * 2
+EOF
+T82_WARM="$(cd "$T82_PROJ" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+assert_eq "p22_warm_edit_output" "324" "$("$T82_PROJ/build/t82_cgu_stream")"
+if ! printf '%s\n' "$T82_WARM" | grep -q "cgu_miss=1 "; then
+    echo "FAIL [p22_warm_cgu_miss1]: expected cgu_miss=1 after single small-module edit, got: $T82_WARM" >&2
+    exit 1
+fi
+
+# 82c. Serial (SIDRA_JOBS=1) vs parallel (SIDRA_JOBS=4) streaming parity under --release --no-cache
+(cd "$T82_PROJ" && SIDRA_JOBS=1 "$ABS_SIDRA_82" build --release --no-cache --runtime "$ABS_RT_82" -o "$T82_PROJ/build/bin_j1")
+(cd "$T82_PROJ" && SIDRA_JOBS=4 "$ABS_SIDRA_82" build --release --no-cache --runtime "$ABS_RT_82" -o "$T82_PROJ/build/bin_j4")
+assert_eq "p22_serial_parallel_parity" "324|324" "$("$T82_PROJ/build/bin_j1")|$("$T82_PROJ/build/bin_j4")"
+
+# 82d. Failing clang worker cleans up all .tmp.*.ll and .tmp.*.o files
+if [ "$IS_WIN" -eq 0 ]; then
+    T82_BADCC="$TMP_DIR/t82_bad_cc"
+    cat > "$T82_BADCC" << 'EOF'
+#!/bin/sh
+exit 1
+EOF
+    chmod +x "$T82_BADCC"
+    if (cd "$T82_PROJ" && CC="$T82_BADCC" SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --no-cache --runtime "$ABS_RT_82" -o "$T82_PROJ/build/bin_fail" >/dev/null 2>&1); then
+        echo "FAIL [p22_bad_cc_should_fail]: expected build with failing CC to fail" >&2
+        exit 1
+    fi
+    for T82_TMP in "$T82_PROJ/build/cache/cgu"/*.tmp.*.ll "$T82_PROJ/build/cache/cgu"/*.tmp.*.o; do
+        if [ -e "$T82_TMP" ]; then
+            echo "FAIL [p22_fail_cleanup]: leftover CGU temp file found: $T82_TMP" >&2
+            exit 1
+        fi
+    done
+fi
+echo "PASS [p22_cgu_stream_and_coalesce]: streaming pipelined CGU emit/clang, small-module coalescing, cgu_miss=1 & failure cleanup verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

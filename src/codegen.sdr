@@ -4,7 +4,7 @@ use std.control.{Foldable, forEach, any, all, findMap}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen, listMap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
 use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushStr, bytesPushByte, bytesPushBytes, bytesToString}
 use std.str.{intToStr, strJoin, strIndexOfByte, strStartsWith}
 use ast.{
@@ -1926,7 +1926,21 @@ def cguMonoShardName(fnName: String, shards: Int): String =
     if (shards <= 1) "__mono"
     else "__mono_" + intToStr(cguHashStr(fnName) % shards)
 
-def cguBucketForFn(fnName: String, monoShards: Int): String =
+def cguUserModKey(fnName: String): Option String =
+    match strIndexOfByte(fnName, 36, 0) {
+        Some(_) -> None,
+        None ->
+            if (strStartsWith(fnName, "__inst_")) None
+            else {
+                let base = stripInnerClosureMarker(fnName);
+                let dot = strLastIndexOfByte(base, 46);
+                let modName = if (dot > 0) strSlice(base, 0, dot) else "__root";
+                if (strStartsWith(modName, "std.") || strStartsWith(modName, "sys.")) None
+                else Some(modName)
+            },
+    }
+
+def cguBucketForFn(fnName: String, monoShards: Int, userModShards: Int): String =
     match strIndexOfByte(fnName, 36, 0) {
         Some(_) -> cguMonoShardName(fnName, monoShards),
         None ->
@@ -1937,9 +1951,114 @@ def cguBucketForFn(fnName: String, monoShards: Int): String =
                 let modName = if (dot > 0) strSlice(base, 0, dot) else "__root";
                 if (strStartsWith(modName, "std.") || strStartsWith(modName, "sys.")) {
                     "__stdlib_" + intToStr(cguHashStr(modName) % 2)
+                } else if (userModShards > 0) {
+                    "__mod_" + intToStr(cguHashStr(modName) % userModShards)
                 } else modName
             },
     }
+
+def estimateTermWeight(tm: TaggedTerm): Int = match tm.tnode {
+    TmLit(_) -> 1,
+    TmVar(_) -> 1,
+    TmGlobalVar(_) -> 1,
+    TmGetTag(e) -> 1 + estimateTermWeight(e),
+    TmUn(_, e) -> 1 + estimateTermWeight(e),
+    TmBin(_, l, r) -> 1 + estimateTermWeight(l) + estimateTermWeight(r),
+    TmTuple(es) -> {
+        let sum = cell 1;
+        forEach(es, e -> sum <- @sum + estimateTermWeight(e));
+        @sum
+    },
+    TmBlock(es) -> {
+        let sum = cell 1;
+        forEach(es, e -> sum <- @sum + estimateTermWeight(e));
+        @sum
+    },
+    TmMakeData(_, _, es, _, _) -> {
+        let sum = cell 2;
+        forEach(es, e -> sum <- @sum + estimateTermWeight(e));
+        @sum
+    },
+    TmApplyDir(_, es) -> {
+        let sum = cell 2;
+        forEach(es, e -> sum <- @sum + estimateTermWeight(e));
+        @sum
+    },
+    TmApplyCls(c, es) -> {
+        let sum = cell (2 + estimateTermWeight(c));
+        forEach(es, e -> sum <- @sum + estimateTermWeight(e));
+        @sum
+    },
+    TmLet(_, v, b) -> 1 + estimateTermWeight(v) + estimateTermWeight(b),
+    TmMakeCls(_, _, b) -> 3 + estimateTermWeight(b),
+    TmIf(c, t, e) -> 2 + estimateTermWeight(c) + estimateTermWeight(t) + estimateTermWeight(e),
+    TmWhile(c, b) -> 3 + estimateTermWeight(c) + estimateTermWeight(b),
+    TmMatch(s, arms) -> {
+        let sum = cell (2 + estimateTermWeight(s));
+        forEach(arms, (a: CoreArm) -> {
+            forEach(a.caGuard, g -> sum <- @sum + estimateTermWeight(g));
+            sum <- @sum + 1 + estimateTermWeight(a.caBody)
+        });
+        @sum
+    },
+}
+
+data CguPlanBucket {
+    CguPlanBucket {
+        cpbName: String,
+        cpbFns: List String,
+        cpbWeight: Int,
+    },
+}
+
+def splitCguPlanBuckets(xs: List CguPlanBucket): (List CguPlanBucket, List CguPlanBucket) = {
+    let leftRev = cell Nil;
+    let rightRev = cell Nil;
+    let cur = cell xs;
+    let toLeft = cell true;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(h, t) -> {
+                if (@toLeft) leftRev <- Cons(h, @leftRev) else rightRev <- Cons(h, @rightRev);
+                toLeft <- !@toLeft;
+                cur <- t
+            },
+            Nil -> (),
+        }
+    };
+    (listRev(@leftRev), listRev(@rightRev))
+}
+
+def mergeCguPlanBucketsDesc(a: List CguPlanBucket, b: List CguPlanBucket): List CguPlanBucket = {
+    let rev = cell Nil;
+    let la = cell a;
+    let lb = cell b;
+    while (match (@la, @lb) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+        match (@la, @lb) {
+            (Cons(ha, ta), Cons(hb, tb)) ->
+                if (ha.cpbWeight > hb.cpbWeight || (ha.cpbWeight == hb.cpbWeight && ha.cpbName <= hb.cpbName)) {
+                    rev <- Cons(ha, @rev);
+                    la <- ta
+                } else {
+                    rev <- Cons(hb, @rev);
+                    lb <- tb
+                },
+            _ -> (),
+        }
+    };
+    forEach(@la, x -> rev <- Cons(x, @rev));
+    forEach(@lb, x -> rev <- Cons(x, @rev));
+    listRev(@rev)
+}
+
+def sortCguPlanBucketsDesc(xs: List CguPlanBucket): List CguPlanBucket = match xs {
+    Nil -> Nil,
+    Cons(_, Nil) -> xs,
+    _ -> {
+        let (l, r) = splitCguPlanBuckets(xs);
+        mergeCguPlanBucketsDesc(sortCguPlanBucketsDesc(l), sortCguPlanBucketsDesc(r))
+    },
+}
 
 def emitSidraFnDeclare(out: Bytes, fd: FunDef, symName: String): Void = {
     let retSidraTy = match schemeBody(fd.fnScm) {
@@ -2046,33 +2165,66 @@ def emitSingleCguUnit(cguName: String, isBoot: Bool, cguFnNames: List String, en
     MkCguIr { cguName: cguName, cguIr: finalizeModuleIr(out, mctx, fnsBuf) }
 }
 
-pub def emitProgramLlvmIrCgusForTargetDebug(
+pub def emitProgramLlvmIrCgusStream(
     prog: CoreProgram,
     targetArch: String,
     targetOs: String,
     exports: List String,
     noMain: Bool,
     bootSymOpt: Option String,
-    debugInfo: Bool
-): List CguIr = {
-    let singleUnit = () -> [MkCguIr {
-        cguName: "all",
-        cguIr: emitProgramLlvmIrForTargetDebug(prog, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo),
-    }];
+    debugInfo: Bool,
+    singleCgu: Bool,
+    onCgu: (CguIr, Int, Int) -> Bool
+): Void = {
+    let emitSingle = () -> {
+        let ir = emitProgramLlvmIrForTargetDebug(prog, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo);
+        let _ = onCgu(MkCguIr { cguName: "all", cguIr: ir }, strLen(ir), 1);
+        ()
+    };
     let fnCount = listLen(prog.coreFnNames);
-    if (fnCount <= 16) singleUnit()
+    if (singleCgu || fnCount <= 16) emitSingle()
     else {
         let monoShards =
             if (fnCount >= 2400) 12
             else if (fnCount >= 800) 8
             else if (fnCount >= 250) 4
             else 1;
-        // Partition non-main functions into deterministic module buckets
+        // Pass 1: estimate per-user-module weight so large modules keep dedicated CGUs (avoiding
+        // `-O2` straggler collisions) while tiny modules coalesce deterministically into 6 buckets
+        // (cutting cold `clang` spawn overhead while preserving single-module `cgu_miss=1`).
+        let userModWeights: Map String Int = mapNew();
+        let fnWeights: Map String Int = mapNew();
+        forEach(prog.coreFnNames, fnm -> {
+            if (fnm != "main") {
+                let fw = match mapGet(prog.coreFns, fnm) {
+                    Some(fd) -> 4 + estimateTermWeight(fd.fnBody),
+                    None -> 4,
+                };
+                mapInsert(fnWeights, fnm, fw);
+                forEach(cguUserModKey(fnm), m -> {
+                    let prev = match mapGet(userModWeights, m) { Some(v) -> v, None -> 0 };
+                    mapInsert(userModWeights, m, prev + fw)
+                })
+            }
+        });
+        let coalesceSmallMods = mapLen(userModWeights) > 12;
         let bucketFnsRev: Map String (List String) = mapNew();
+        let bucketWeight: Map String Int = mapNew();
         let bucketNamesRev = cell Nil;
         forEach(prog.coreFnNames, fnm -> {
             if (fnm != "main") {
-                let b = cguBucketForFn(fnm, monoShards);
+                let b = match cguUserModKey(fnm) {
+                    Some(m) ->
+                        if (coalesceSmallMods) {
+                            let mw = match mapGet(userModWeights, m) { Some(v) -> v, None -> 0 };
+                            if (mw < 8000) "__small_" + intToStr(cguHashStr(m) % 6)
+                            else m
+                        } else m,
+                    None -> cguBucketForFn(fnm, monoShards, 0),
+                };
+                let fw = match mapGet(fnWeights, fnm) { Some(v) -> v, None -> 4 };
+                let prevW = match mapGet(bucketWeight, b) { Some(v) -> v, None -> 0 };
+                mapInsert(bucketWeight, b, prevW + fw);
                 match mapGet(bucketFnsRev, b) {
                     Some(xs) -> mapInsert(bucketFnsRev, b, Cons(fnm, xs)),
                     None -> {
@@ -2082,20 +2234,52 @@ pub def emitProgramLlvmIrCgusForTargetDebug(
                 }
             }
         });
-        let sortedBuckets = sortUniqueStrings(@bucketNamesRev);
-        if (listLen(sortedBuckets) <= 1) singleUnit()
+        let sortedBucketNames = sortUniqueStrings(@bucketNamesRev);
+        if (listLen(sortedBucketNames) <= 1) emitSingle()
         else {
-            let env = initCodegenModuleEnv(prog, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo);
-            let outCgusRev = cell Nil;
-            forEach(sortedBuckets, bName -> {
+            let rawBuckets = listMap(sortedBucketNames, bName -> {
                 let fnsInBucket = match mapGet(bucketFnsRev, bName) {
                     Some(xs) -> listRev(xs),
                     None -> Nil,
                 };
-                outCgusRev <- Cons(emitSingleCguUnit(bName, false, fnsInBucket, env), @outCgusRev)
+                let bw = match mapGet(bucketWeight, bName) { Some(v) -> v, None -> 4 };
+                CguPlanBucket { cpbName: bName, cpbFns: fnsInBucket, cpbWeight: bw }
             });
-            outCgusRev <- Cons(emitSingleCguUnit("__boot", true, Nil, env), @outCgusRev);
-            listRev(@outCgusRev)
+            let workBuckets = sortCguPlanBucketsDesc(rawBuckets);
+            let totalCgus = listLen(workBuckets) + 1;
+            let env = initCodegenModuleEnv(prog, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo);
+            let keepGoing = cell true;
+            forEach(workBuckets, (b: CguPlanBucket) ->
+                if (@keepGoing) {
+                    let cgu = emitSingleCguUnit(b.cpbName, false, b.cpbFns, env);
+                    keepGoing <- onCgu(cgu, b.cpbWeight, totalCgus)
+                }
+            );
+            if (@keepGoing) {
+                let bootCgu = emitSingleCguUnit("__boot", true, Nil, env);
+                let _ = onCgu(bootCgu, 1 + listLen(prog.coreGlobals) * 4, totalCgus);
+                ()
+            }
         }
     }
+}
+
+pub def emitProgramLlvmIrCgusForTargetDebug(
+    prog: CoreProgram,
+    targetArch: String,
+    targetOs: String,
+    exports: List String,
+    noMain: Bool,
+    bootSymOpt: Option String,
+    debugInfo: Bool
+): List CguIr = {
+    let outCgusRev = cell Nil;
+    emitProgramLlvmIrCgusStream(
+        prog, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo, false,
+        (cgu, _, _) -> {
+            outCgusRev <- Cons(cgu, @outCgusRev);
+            true
+        }
+    );
+    listRev(@outCgusRev)
 }
