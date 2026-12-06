@@ -18942,5 +18942,249 @@ T77_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DI
 assert_eq "tcp_socket_cloexec" "tcp_cloexec_ok" "$T77_OUT"
 fi
 
+# 78. Blocking-aware elastic pool, Policy I safe await/waitAny, fragmented short-wait rescue, and actor-only await
+cat > "$TMP_DIR/t78_conc_elastic_and_safe_await.sdr" << 'EOF'
+use std.conc.{
+    Task, spawn, await, par, waitAny,
+    atomicNew, atomicAdd, atomicLoad,
+    mvarEmpty, mvarPut, mvarTake,
+    actorSpawn, actorCall, actorAsk, actorStop
+}
+use std.list.listLen
+use std.str.intToStr
+use sys.time.sleepMs
+
+extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
+extern "gc_collect_major" def gcCollectMajor(): Void
+
+def parFib(n: Int): Int =
+    if (n <= 1) n
+    else {
+        let (a, b) = par(() -> parFib(n - 1), () -> parFib(n - 2));
+        a + b
+    }
+
+def deepSpawnChain(depth: Int): Int =
+    if (depth <= 0) 1
+    else await(spawn(() -> deepSpawnChain(depth - 1) + 1))
+
+def main(): Void = {
+    // 1. Starvation recovery: block 4 workers (> P=2) on MVar gate, then spawn unblocker
+    let gate = mvarEmpty();
+    let entered = atomicNew(0);
+    let b1 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    let b2 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    let b3 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    let b4 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    while (atomicLoad(entered) < 2) {
+        sleepMs(1)
+    };
+    let unblocker = spawn(() -> {
+        mvarPut(gate, 10);
+        mvarPut(gate, 20);
+        mvarPut(gate, 30);
+        mvarPut(gate, 40);
+        100
+    });
+    let sum1 = await(unblocker) + await(b1) + await(b2) + await(b3) + await(b4);
+    if (sum1 != 200) panic("bad starvation sum: " + intToStr(sum1));
+
+    // 2. Deterministic Router Actor non-hijack proof (await AND untimed waitAny)
+    let poisonGate = mvarEmpty();
+    let fastGate = mvarEmpty();
+    let poisonTask = spawn(() -> {
+        let v = mvarTake(poisonGate);
+        v + 1
+    });
+    let helper = actorSpawn(() -> 0);
+    let router = actorSpawn(() -> 0);
+
+    // Ask router to await an actorCall reply while poisonTask is queued/blocked on poisonGate.
+    // main ONLY releases poisonGate AFTER router finishes! If router hijacked poisonTask, this deadlocks.
+    let fastReply = actorCall(helper, (_) -> mvarTake(fastGate));
+    let routerDone = actorCall(router, (_) -> {
+        let r1 = await(fastReply);
+        let fastReply2 = actorCall(helper, (_) -> 55);
+        let (ready, _) = waitAny([fastReply2], 1, -1);
+        r1 + listLen(ready) + await(fastReply2)
+    });
+    mvarPut(fastGate, 44);
+    let routerRes = await(routerDone);
+    if (routerRes != 100) panic("bad router non-hijack res: " + intToStr(routerRes));
+    mvarPut(poisonGate, 9);
+    if (await(poisonTask) != 10) panic("bad poisonTask res");
+    actorStop(router);
+    actorStop(helper);
+
+    // 3. Nested par & deep spawn chain (> self-help depth cap 32)
+    let fibRes = parFib(10);
+    if (fibRes != 55) panic("bad parFib: " + intToStr(fibRes));
+    let deepRes = deepSpawnChain(40);
+    if (deepRes != 41) panic("bad deepSpawnChain: " + intToStr(deepRes));
+
+    // 4. Last-reference await + concurrent Major GC & sleepMs single-publisher test
+    let gcRunner = spawn(() -> {
+        let i = cell 0;
+        while (@i < 8) {
+            gcCollectMajor();
+            sleepMs(2);
+            i <- @i + 1
+        };
+        1
+    });
+    let acc = cell 0;
+    let j = cell 0;
+    while (@j < 20) {
+        let k = @j;
+        // Intentionally drop Task handle immediately inside await(...)
+        let s = await(spawn(() -> {
+            sleepMs(1);
+            "ok-" + intToStr(k)
+        }));
+        acc <- @acc + strLen(s);
+        j <- k + 1
+    };
+    let _ = await(gcRunner);
+    if (@acc <= 0) panic("bad last-ref acc");
+
+    // 5. Idle worker retirement (SIDRA_POOL_IDLE_MS=60 -> shrinks back to core P=2)
+    let waited = cell 0;
+    while (@waited < 40 && i32ToInt(poolWorkerCount()) > 2) {
+        sleepMs(25);
+        waited <- @waited + 1
+    };
+    if (i32ToInt(poolWorkerCount()) != 2) {
+        panic("excess workers did not retire: " + intToStr(i32ToInt(poolWorkerCount())))
+    };
+
+    printLn("conc_elastic_safe_await_ok")
+}
+EOF
+T78_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 SIDRA_POOL_IDLE_MS=60 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78_conc_elastic_and_safe_await.sdr")"
+assert_eq "conc_elastic_and_safe_await" "conc_elastic_safe_await_ok" "$T78_OUT"
+
+# 78b. Fragmented 1ms waitAny rescue (P=1, W_max=4) & strict P=W_max=1 nested par self-help
+cat > "$TMP_DIR/t78b_conc_fragmented_and_p1.sdr" << 'EOF'
+use std.conc.{spawn, await, par, waitAny}
+use std.list.listLen
+use std.str.intToStr
+
+def parFib(n: Int): Int =
+    if (n <= 1) n
+    else {
+        let (a, b) = par(() -> parFib(n - 1), () -> parFib(n - 2));
+        a + b
+    }
+
+def main(): Void = {
+    let fibRes = parFib(10);
+    if (fibRes != 55) panic("bad p1 parFib: " + intToStr(fibRes));
+
+    let outer = spawn(() -> {
+        let inner = spawn(() -> 777);
+        let done = cell false;
+        while (!@done) {
+            let (ready, _) = waitAny([inner], 1, 1);
+            if (listLen(ready) >= 1) done <- true else ()
+        };
+        await(inner)
+    });
+    if (await(outer) != 777) panic("bad fragmented waitAny rescue");
+    printLn("conc_p1_fragmented_ok")
+}
+EOF
+T78B_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=4 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78b_conc_fragmented_and_p1.sdr")"
+assert_eq "conc_fragmented_short_wait_rescue" "conc_p1_fragmented_ok" "$T78B_OUT"
+
+cat > "$TMP_DIR/t78c_p1_wmax1_par.sdr" << 'EOF'
+use std.conc.{par}
+use std.str.intToStr
+
+def parFib(n: Int): Int =
+    if (n <= 1) n
+    else {
+        let (a, b) = par(() -> parFib(n - 1), () -> parFib(n - 2));
+        a + b
+    }
+
+def main(): Void = {
+    if (parFib(12) != 144) panic("bad wmax1 parFib");
+    printLn("conc_p1_wmax1_par_ok")
+}
+EOF
+T78C_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c_p1_wmax1_par.sdr")"
+assert_eq "conc_p1_wmax1_self_help" "conc_p1_wmax1_par_ok" "$T78C_OUT"
+
+# 78d. Pure Actor-only process (never calls spawn / pool_init_once)
+cat > "$TMP_DIR/t78d_actor_only_await.sdr" << 'EOF'
+use std.conc.{actorSpawn, actorCall, await, actorStop}
+use std.str.intToStr
+
+def main(): Void = {
+    let a = actorSpawn(() -> cell 40);
+    let t = actorCall(a, (st) -> {
+        st <- @st + 2;
+        @st
+    });
+    let v = await(t);
+    actorStop(a);
+    if (v != 42) panic("bad actor-only await: " + intToStr(v));
+    printLn("actor_only_await_ok")
+}
+EOF
+T78D_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78d_actor_only_await.sdr")"
+assert_eq "actor_only_await_no_pool_init" "actor_only_await_ok" "$T78D_OUT"
+
+# 78e. POSIX real subprocess pipe starvation scenario (blocked pipeRead + stdin writer task under P=2)
+if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "Linux" ]; then
+cat > "$TMP_DIR/t78e_proc_pipe_starvation.sdr" << 'EOF'
+use std.conc.{spawn, await, atomicNew, atomicAdd, atomicLoad}
+use std.option.{Some, None}
+use sys.proc.{Piped, Null, command, cmdStdio, spawn as procSpawn, childStdin, childStdout, childStderr, childWait, pipeWrite, pipeReadAll, pipeClose}
+use sys.time.sleepMs
+
+def main(): Void = {
+    let cmd = cmdStdio(command("/bin/cat", []), Piped, Piped, Piped);
+    let child = match procSpawn(cmd) {
+        Ok(c) -> c,
+        Err(e) -> panic("procSpawn cat failed: " + e),
+    };
+    let inPipe = match childStdin(child) { Some(p) -> p, None -> panic("missing stdin") };
+    let outPipe = match childStdout(child) { Some(p) -> p, None -> panic("missing stdout") };
+    let errPipe = match childStderr(child) { Some(p) -> p, None -> panic("missing stderr") };
+
+    // Occupy BOTH P=2 core workers with blocking stdout/stderr pipeReadAll BEFORE spawning stdin writer!
+    let readersStarted = atomicNew(0);
+    let outTask = spawn(() -> {
+        let _ = atomicAdd(readersStarted, 1);
+        pipeReadAll(outPipe)
+    });
+    let errTask = spawn(() -> {
+        let _ = atomicAdd(readersStarted, 1);
+        pipeReadAll(errPipe)
+    });
+    while (atomicLoad(readersStarted) < 2) {
+        sleepMs(1)
+    };
+    sleepMs(10);
+
+    // With fixed P=2, this inTask would starve permanently and deadlock with cat!
+    let inTask = spawn(() -> {
+        let _ = pipeWrite(inPipe, "hello-from-inTask");
+        pipeClose(inPipe);
+        1
+    });
+    let _ = await(inTask);
+    let outStr = match await(outTask) { Ok(s) -> s, Err(e) -> panic("out err: " + e) };
+    let _ = await(errTask);
+    let _ = childWait(child);
+    if (outStr != "hello-from-inTask") panic("unexpected cat output: " + outStr);
+    printLn("proc_pipe_starvation_ok")
+}
+EOF
+T78E_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78e_proc_pipe_starvation.sdr")"
+assert_eq "proc_pipe_starvation_p2" "proc_pipe_starvation_ok" "$T78E_OUT"
+fi
+
 echo "All $PASS end-to-end test suites passed!"
 

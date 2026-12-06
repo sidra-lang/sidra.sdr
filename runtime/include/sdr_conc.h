@@ -8,6 +8,7 @@
 /* Traced & swept by `gc_bitmap.c` during stop-the-world collection */
 void sdr_conc_mark_roots(void);
 void sdr_conc_sweep_unreachable(void);
+void sdr_conc_on_shutdown(void);
 
 /* Type-specialized LLVM trampolines:
  * - `sdr_thunk_runner_fn(cls_ptr)` invokes `() -> T` and returns a GC-allocated box holding `T`
@@ -44,6 +45,9 @@ void *sdr_task_await(void *task_handle);
 int32_t sdr_task_is_ready(void *task_handle);
 void sdr_task_wait_any64(void *mut_arr_ptr, int64_t count, int64_t timeout_ms);
 int32_t sdr_conc_num_cpu(void);
+int32_t sdr_conc_pool_worker_count(void);
+uint64_t sdr_conc_pool_cap_hits(void);
+uint64_t sdr_conc_pool_spawn_failures(void);
 void sdr_conc_sleep_ms(int32_t ms);
 void sdr_conc_sleep_ms64(int64_t ms);
 

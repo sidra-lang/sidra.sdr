@@ -700,6 +700,25 @@ int64_t sdr_sys_time_mono_ns(void)
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
+void sdr_sys_sleep_ms(int64_t ms)
+{
+    if (ms <= 0) return;
+    while (ms > 0) {
+        int64_t chunk_ms = (ms > 86400000LL) ? 86400000LL : ms;
+        int64_t target_ns = sdr_sys_time_mono_ns() + chunk_ms * 1000000LL;
+        for (;;) {
+            int64_t rem_ns = target_ns - sdr_sys_time_mono_ns();
+            if (rem_ns <= 0) break;
+            struct timespec req;
+            req.tv_sec = (time_t)(rem_ns / 1000000000LL);
+            req.tv_nsec = (long)(rem_ns % 1000000000LL);
+            if (nanosleep(&req, NULL) == 0) break;
+            if (errno != EINTR) break;
+        }
+        ms -= chunk_ms;
+    }
+}
+
 /* ---- OS entropy seed (`std.rand`) ---- */
 
 int64_t sdr_sys_rand_seed(void)

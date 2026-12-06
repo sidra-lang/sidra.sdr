@@ -58,8 +58,12 @@ int32_t san_sum_i32(const int32_t *buf, int32_t n) {
     }
     return acc;
 }
+int64_t san_call_cb_i64(int64_t (*cb)(int64_t), int64_t x) {
+    return cb(x) + cb(x + 1);
+}
 EOF
 "$CC" $RT_CFLAGS $ASAN_FLAGS -c "$TMP_DIR/ffi_helper.c" -o "$TMP_DIR/asan_ffi_helper.o"
+"$CC" $RT_CFLAGS $TSAN_FLAGS -c "$TMP_DIR/ffi_helper.c" -o "$TMP_DIR/tsan_ffi_helper.o"
 
 # Workload A: Heap + Generational Write Barrier + Large Object + ForeignPtr + Arena + ADT/Closure GC Stress
 cat > "$TMP_DIR/san_heap_stress.sdr" << 'EOF'
@@ -607,5 +611,102 @@ for program in scope_alloc owned_container container_cert_edges guarded_containe
     fi
     echo "PASS [asan_gc_stress_$program]: $OUT_SP (SIDRA_GC_STRESS=1)"
 done
+
+# Workload D: Elastic pool scale-up + idle retirement + Policy I non-hijack + C->Sidra->C callback STW stress
+cat > "$TMP_DIR/san_conc_elastic.sdr" << 'EOF'
+use std.conc.{
+    spawn, await, par, waitAny,
+    atomicNew, atomicAdd, atomicLoad,
+    mvarEmpty, mvarPut, mvarTake,
+    actorSpawn, actorCall, actorStop
+}
+use std.list.listLen
+use std.str.intToStr
+use sys.ffi.{fnPtrRaw, fnPtrTyped}
+use sys.time.sleepMs
+
+extern "gc_collect_major" def gcCollectMajor(): Void
+extern "san_call_cb_i64" def c_call_cb(cb: Ptr, x: Int): Int
+
+pub extern "san_sidra_cb" def sidraCb(x: Int): Int = {
+    let s = "cb-" + intToStr(x);
+    sleepMs(1);
+    strLen(s) + x
+}
+
+def main(): Void = {
+    // 1. Scale up beyond P=2 via MVar blockers and unblock from queued task
+    let gate = mvarEmpty();
+    let entered = atomicNew(0);
+    let b1 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    let b2 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    let b3 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    while (atomicLoad(entered) < 2) { sleepMs(1) };
+    let u = spawn(() -> { mvarPut(gate, 1); mvarPut(gate, 2); mvarPut(gate, 3); 4 });
+    let s1 = await(u) + await(b1) + await(b2) + await(b3);
+    if (s1 != 10) panic("bad elastic sum");
+
+    // 2. C->Sidra->C callback (token 2 gc_host_leave) under concurrent Major GC
+    let gcTask = spawn(() -> {
+        let i = cell 0;
+        while (@i < 6) {
+            gcCollectMajor();
+            sleepMs(2);
+            i <- @i + 1
+        };
+        1
+    });
+    let cbPtr = fnPtrRaw(fnPtrTyped(sidraCb));
+    let cbAcc = cell 0;
+    let k = cell 0;
+    while (@k < 10) {
+        cbAcc <- @cbAcc + c_call_cb(cbPtr, @k);
+        k <- @k + 1
+    };
+    let _ = await(gcTask);
+    if (@cbAcc <= 0) panic("bad cbAcc");
+
+    // 3. Fragmented 1ms waitAny + Actor non-hijack + last-ref await under GC
+    let router = actorSpawn(() -> 0);
+    let fast = spawn(() -> { sleepMs(2); 42 });
+    let r = await(actorCall(router, (_) -> {
+        let done = cell false;
+        while (!@done) {
+            let (rd, _) = waitAny([fast], 1, 1);
+            if (listLen(rd) >= 1) done <- true else ()
+        };
+        await(fast)
+    }));
+    actorStop(router);
+    if (r != 42) panic("bad router r");
+
+    // 4. Let excess elastic workers retire cleanly via gc_thread_detach under ASan/TSan
+    sleepMs(120);
+    printLn("SAN_CONC_ELASTIC_OK")
+}
+EOF
+"$SIDRA_BIN" -e -O1 -o "$TMP_DIR/san_conc_elastic.ll" "$TMP_DIR/san_conc_elastic.sdr"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_conc_elastic.ll" -x none \
+    "$TMP_DIR/asan_ffi_helper.o" "$TMP_DIR/libsidra_rt_asan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_conc_elastic_asan"
+"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_conc_elastic.ll" -x none \
+    "$TMP_DIR/tsan_ffi_helper.o" "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_conc_elastic_tsan"
+
+OUT_EL_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
+    SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 SIDRA_POOL_IDLE_MS=40 \
+    "$TMP_DIR/san_conc_elastic_asan")"
+if [ "$OUT_EL_ASAN" != "SAN_CONC_ELASTIC_OK" ]; then
+    echo "FAIL [asan_conc_elastic]: expected SAN_CONC_ELASTIC_OK, got '$OUT_EL_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_conc_elastic]: $OUT_EL_ASAN (ASan+UBSan elastic pool + idle detach + callback STW)"
+
+OUT_EL_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" \
+    SIDRA_GC_VERIFY_WB=1 SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 SIDRA_POOL_IDLE_MS=40 \
+    "$TMP_DIR/san_conc_elastic_tsan")"
+if [ "$OUT_EL_TSAN" != "SAN_CONC_ELASTIC_OK" ]; then
+    echo "FAIL [tsan_conc_elastic]: expected SAN_CONC_ELASTIC_OK, got '$OUT_EL_TSAN'" >&2
+    exit 1
+fi
+echo "PASS [tsan_conc_elastic]: $OUT_EL_TSAN (TSan elastic pool + idle detach + callback STW)"
 
 echo "All ASan + UBSan + TSan runtime & LLVM IR stress checks passed with zero diagnostics!"

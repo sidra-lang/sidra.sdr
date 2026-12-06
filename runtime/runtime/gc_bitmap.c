@@ -154,6 +154,12 @@ GC_NO_SANITIZE_STACK static uintptr_t current_stack_sp(void)
 #define THR_PARKED       2
 #define THR_IDLE         3
 
+_Static_assert(THR_RUNNING == GC_SCHED_STATE_RUNNING &&
+               THR_BLOCKED == GC_SCHED_STATE_BLOCKED &&
+               THR_PARKED  == GC_SCHED_STATE_PARKED  &&
+               THR_IDLE    == GC_SCHED_STATE_IDLE,
+               "GC_SCHED_STATE_* must match THR_*");
+
 #define GC_NURSERY_SIZE            (256u * 1024u)
 #define GC_NURSERY_DATA_OFF        (9u * 1024u) /* 9 KB: holds inline gc_nursery_t (~8.6 KB) cleanly */
 #define GC_NURSERY_DATA_BYTES      (GC_NURSERY_SIZE - GC_NURSERY_DATA_OFF) /* 247 KB */
@@ -272,6 +278,12 @@ struct sdr_scanned_region_slab {
 _Static_assert(sizeof(sdr_scanned_region_t) == 5 * sizeof(uint64_t),
                "LLVM scanned-region frame layout");
 
+typedef struct gc_host_saved_block_t {
+    uintptr_t safepoint_sp;
+    jmp_buf safepoint_regs;
+    struct gc_host_saved_block_t *prev;
+} gc_host_saved_block_t;
+
 typedef struct gc_thread_t {
     /* Offset 0: thread-local 256 KB pointer-bearing bump-pointer nursery (ABI-pinned for inline TLAB) */
     gc_nursery_t *nursery;
@@ -280,6 +292,9 @@ typedef struct gc_thread_t {
     uintptr_t safepoint_sp;
     jmp_buf safepoint_regs;
     int32_t state; /* atomic: THR_RUNNING / THR_BLOCKED / THR_PARKED / THR_IDLE */
+    /* Packed scheduler observation word: low 2 bits = THR_*, high 62 bits = monotonic transition epoch */
+    uint64_t sched_word;
+    gc_host_saved_block_t *saved_blocks;
 
     /* Thread-local active slab page per (size class, noscan) bucket (100% lock-free fast path) */
     gc_page_t *local_pages[GC_SLAB_BUCKETS];
@@ -322,6 +337,7 @@ static sdr_mutex_t _gc_mu = SDR_MUTEX_INIT;
 static sdr_cond_t _stw_park_cv = SDR_COND_INIT;
 static sdr_cond_t _stw_resume_cv = SDR_COND_INIT;
 static bool _stw_in_progress = false;
+static uint64_t _gc_stw_epoch = 0;
 
 _Thread_local gc_thread_t *__sdr_tls_thread = NULL;
 #define _tls_thread __sdr_tls_thread
@@ -1803,6 +1819,15 @@ static inline gc_large_t *find_large_obj(uintptr_t payload_ptr)
 }
 
 /* ---- Thread Registry & Lock-Free Safepoint / Blocking Protocol ---- */
+static inline void gc_set_thread_state(gc_thread_t *t, int32_t new_state, int memorder)
+{
+    uint64_t prev = __atomic_load_n(&t->sched_word, __ATOMIC_RELAXED);
+    uint64_t next_epoch = (prev >> 2) + 1u;
+    uint64_t packed = (next_epoch << 2) | ((uint64_t)new_state & 3u);
+    __atomic_store_n(&t->sched_word, packed, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->state, new_state, memorder);
+}
+
 static bool all_threads_parked_locked(void)
 {
     for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
@@ -2183,12 +2208,12 @@ void gc_init_with_stack(size_t init_size_words, void *stack_anchor)
             abort();
         }
         main_thr->root_start = (uintptr_t)stack_anchor;
-        __atomic_store_n(&main_thr->state, THR_RUNNING, __ATOMIC_SEQ_CST);
+        gc_set_thread_state(main_thr, THR_RUNNING, __ATOMIC_SEQ_CST);
         link_thread_locked(main_thr);
         _tls_thread = main_thr;
     } else {
         _tls_thread->root_start = (uintptr_t)stack_anchor;
-        __atomic_store_n(&_tls_thread->state, THR_RUNNING, __ATOMIC_SEQ_CST);
+        gc_set_thread_state(_tls_thread, THR_RUNNING, __ATOMIC_SEQ_CST);
     }
     sdr_mutex_unlock(&_gc_mu);
 }
@@ -2210,7 +2235,7 @@ void gc_thread_attach(void *stack_anchor)
         abort();
     }
     thr->root_start = (uintptr_t)stack_anchor;
-    __atomic_store_n(&thr->state, THR_RUNNING, __ATOMIC_RELEASE);
+    gc_set_thread_state(thr, THR_RUNNING, __ATOMIC_RELEASE);
 
     sdr_mutex_lock(&_gc_mu);
     while (_stw_in_progress) {
@@ -2265,6 +2290,11 @@ void gc_thread_detach(void)
         thr->scoped_ptr_arrays = array->next;
         free(array);
     }
+    while (thr->saved_blocks != NULL) {
+        gc_host_saved_block_t *sb = thr->saved_blocks;
+        thr->saved_blocks = sb->prev;
+        free(sb);
+    }
     free(thr->remset);
     free(thr);
 }
@@ -2287,14 +2317,14 @@ __attribute__((noinline)) void gc_safepoint_slow(void)
     if (_stw_in_progress) {
         memcpy(&self->safepoint_regs, &regs, sizeof(jmp_buf));
         self->safepoint_sp = sp_here;
-        __atomic_store_n(&self->state, THR_PARKED, __ATOMIC_SEQ_CST);
+        gc_set_thread_state(self, THR_PARKED, __ATOMIC_SEQ_CST);
         if (all_threads_parked_locked()) {
             sdr_cond_signal(&_stw_park_cv);
         }
         while (_stw_in_progress) {
             sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
         }
-        __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
+        gc_set_thread_state(self, THR_RUNNING, __ATOMIC_SEQ_CST);
     }
     sdr_mutex_unlock(&_gc_mu);
 }
@@ -2311,7 +2341,7 @@ void gc_enter_blocking(void *jmp_buf_on_stack)
         memcpy(&self->safepoint_regs, jmp_buf_on_stack, sizeof(jmp_buf));
     }
     self->safepoint_sp = sp_here;
-    __atomic_store_n(&self->state, THR_BLOCKED, __ATOMIC_SEQ_CST);
+    gc_set_thread_state(self, THR_BLOCKED, __ATOMIC_SEQ_CST);
     if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
         sdr_mutex_lock(&_gc_mu);
         if (_stw_in_progress && all_threads_parked_locked()) {
@@ -2338,7 +2368,7 @@ __attribute__((used)) void __sdr_enter_blocking_regs(
         memcpy(&self->safepoint_regs, regs, copy_words * sizeof(uintptr_t));
     }
     self->safepoint_sp = caller_sp;
-    __atomic_store_n(&self->state, THR_BLOCKED, __ATOMIC_SEQ_CST);
+    gc_set_thread_state(self, THR_BLOCKED, __ATOMIC_SEQ_CST);
     if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
         sdr_mutex_lock(&_gc_mu);
         if (_stw_in_progress && all_threads_parked_locked()) {
@@ -2440,18 +2470,18 @@ void gc_leave_blocking(void)
     if (self == NULL) {
         return;
     }
-    __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
+    gc_set_thread_state(self, THR_RUNNING, __ATOMIC_SEQ_CST);
     if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
         sdr_mutex_lock(&_gc_mu);
         if (_stw_in_progress) {
-            __atomic_store_n(&self->state, THR_PARKED, __ATOMIC_SEQ_CST);
+            gc_set_thread_state(self, THR_PARKED, __ATOMIC_SEQ_CST);
             if (all_threads_parked_locked()) {
                 sdr_cond_signal(&_stw_park_cv);
             }
             while (_stw_in_progress) {
                 sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
             }
-            __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
+            gc_set_thread_state(self, THR_RUNNING, __ATOMIC_SEQ_CST);
         }
         sdr_mutex_unlock(&_gc_mu);
     }
@@ -2466,7 +2496,7 @@ void gc_enter_idle(void)
         return;
     }
     self->safepoint_sp = 0;
-    __atomic_store_n(&self->state, THR_IDLE, __ATOMIC_SEQ_CST);
+    gc_set_thread_state(self, THR_IDLE, __ATOMIC_SEQ_CST);
     if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
         sdr_mutex_lock(&_gc_mu);
         if (_stw_in_progress && all_threads_parked_locked()) {
@@ -2488,8 +2518,24 @@ void gc_leave_idle(void)
     while (_stw_in_progress) {
         sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
     }
-    __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
+    gc_set_thread_state(self, THR_RUNNING, __ATOMIC_SEQ_CST);
     sdr_mutex_unlock(&_gc_mu);
+}
+
+const uint64_t *gc_thread_sched_word_ptr(void)
+{
+    gc_thread_t *self = _tls_thread;
+    return (self != NULL) ? &self->sched_word : NULL;
+}
+
+uint64_t gc_stw_epoch(void)
+{
+    return __atomic_load_n(&_gc_stw_epoch, __ATOMIC_ACQUIRE);
+}
+
+bool gc_stw_is_requested(void)
+{
+    return __atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_ACQUIRE) != 0;
 }
 
 static inline void remset_append_self(gc_thread_t *self, uintptr_t addr)
@@ -2729,11 +2775,11 @@ static inline void init_payload(
     while (_stw_in_progress) {                                                         \
         if ((self_ptr) != NULL) {                                                      \
             GC_SAVE_REGS_ONCE((self_ptr), (regs_buf), (regs_saved_lval), (sp_val));    \
-            __atomic_store_n(&(self_ptr)->state, THR_PARKED, __ATOMIC_SEQ_CST);        \
+            gc_set_thread_state((self_ptr), THR_PARKED, __ATOMIC_SEQ_CST);             \
             if (all_threads_parked_locked()) sdr_cond_signal(&_stw_park_cv);            \
         }                                                                              \
         sdr_cond_wait(&_stw_resume_cv, &_gc_mu);                                        \
-        if ((self_ptr) != NULL) __atomic_store_n(&(self_ptr)->state, THR_RUNNING, __ATOMIC_SEQ_CST); \
+        if ((self_ptr) != NULL) gc_set_thread_state((self_ptr), THR_RUNNING, __ATOMIC_SEQ_CST); \
     }                                                                                  \
 } while (0)
 
@@ -4830,6 +4876,7 @@ static void cmark_stop_and_join_locked(void)
 
 static void gc_atexit_shutdown(void)
 {
+    sdr_conc_on_shutdown();
     sdr_mutex_lock(&_gc_mu);
     _gc_shutting_down = true;
     if (_conc_mark_running || _inc_mark_active) {
@@ -6726,8 +6773,9 @@ static inline void gc_resume_mutators_locked(gc_thread_t *collector, uint64_t st
         }
     }
     if (collector != NULL) {
-        __atomic_store_n(&collector->state, THR_RUNNING, __ATOMIC_SEQ_CST);
+        gc_set_thread_state(collector, THR_RUNNING, __ATOMIC_SEQ_CST);
     }
+    __atomic_store_n(&_gc_stw_epoch, _gc_stw_epoch + 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&__sdr_gc_stw_requested, 0, __ATOMIC_SEQ_CST);
     _stw_in_progress = false;
     sdr_cond_broadcast(&_stw_resume_cv);
@@ -6934,11 +6982,12 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     size_t prev_live_before_gc = _last_live_bytes;
 
     _stw_in_progress = true;
+    __atomic_store_n(&_gc_stw_epoch, _gc_stw_epoch + 1u, __ATOMIC_RELEASE);
     _large_ranges_ready = false;
     __atomic_store_n(&__sdr_gc_stw_requested, 1, __ATOMIC_SEQ_CST);
 
     if (collector != NULL) {
-        __atomic_store_n(&collector->state, THR_PARKED, __ATOMIC_SEQ_CST);
+        gc_set_thread_state(collector, THR_PARKED, __ATOMIC_SEQ_CST);
     }
 
     while (!all_threads_parked_locked()) {
@@ -7922,7 +7971,7 @@ void gc_collect_major(void)
     /* An earlier collector releases the mutex while waiting for us to
      * park. Join its safepoint instead of starting a second STW epoch. */
     if (_stw_in_progress && self != NULL) {
-        __atomic_store_n(&self->state, THR_PARKED, __ATOMIC_SEQ_CST);
+        gc_set_thread_state(self, THR_PARKED, __ATOMIC_SEQ_CST);
         if (all_threads_parked_locked()) sdr_cond_signal(&_stw_park_cv);
     }
     while (_stw_in_progress) {
@@ -7986,12 +8035,12 @@ static int64_t gc_host_enter_impl(void *stack_anchor)
                     sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
                 }
                 self->root_start = (uintptr_t)stack_anchor;
-                __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
+                gc_set_thread_state(self, THR_RUNNING, __ATOMIC_SEQ_CST);
                 sdr_mutex_unlock(&_gc_mu);
                 return 3;
             }
             self->root_start = (uintptr_t)stack_anchor;
-            __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
+            gc_set_thread_state(self, THR_RUNNING, __ATOMIC_SEQ_CST);
             if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
                 gc_safepoint_slow();
             }
@@ -7999,6 +8048,15 @@ static int64_t gc_host_enter_impl(void *stack_anchor)
         }
         if (prev == THR_BLOCKED) {
             gc_leave_blocking();
+            gc_host_saved_block_t *sb = (gc_host_saved_block_t *)malloc(sizeof(gc_host_saved_block_t));
+            if (sb == NULL) {
+                fprintf(stderr, "GC failed to allocate host callback snapshot\n");
+                abort();
+            }
+            sb->safepoint_sp = self->safepoint_sp;
+            memcpy(&sb->safepoint_regs, &self->safepoint_regs, sizeof(jmp_buf));
+            sb->prev = self->saved_blocks;
+            self->saved_blocks = sb;
             return 2;
         }
         return 1;
@@ -8038,7 +8096,7 @@ void gc_host_leave(int64_t token)
         if (self != NULL) {
             self->root_start = 0;
             self->safepoint_sp = 0;
-            __atomic_store_n(&self->state, THR_IDLE, __ATOMIC_SEQ_CST);
+            gc_set_thread_state(self, THR_IDLE, __ATOMIC_SEQ_CST);
             if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_ACQUIRE) != 0, 0)) {
                 sdr_mutex_lock(&_gc_mu);
                 if (_stw_in_progress && all_threads_parked_locked()) {
@@ -8052,7 +8110,21 @@ void gc_host_leave(int64_t token)
     } else if (token == 2) {
         gc_thread_t *self = _tls_thread;
         if (self != NULL) {
-            __atomic_store_n(&self->state, THR_BLOCKED, __ATOMIC_RELEASE);
+            gc_host_saved_block_t *sb = self->saved_blocks;
+            if (sb != NULL) {
+                self->saved_blocks = sb->prev;
+                self->safepoint_sp = sb->safepoint_sp;
+                memcpy(&self->safepoint_regs, &sb->safepoint_regs, sizeof(jmp_buf));
+                free(sb);
+            }
+            gc_set_thread_state(self, THR_BLOCKED, __ATOMIC_SEQ_CST);
+            if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
+                sdr_mutex_lock(&_gc_mu);
+                if (_stw_in_progress && all_threads_parked_locked()) {
+                    sdr_cond_signal(&_stw_park_cv);
+                }
+                sdr_mutex_unlock(&_gc_mu);
+            }
         }
     }
 }
