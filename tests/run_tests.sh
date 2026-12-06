@@ -22055,6 +22055,57 @@ assert_eq "p33_named_tyvar_mod_init" "32" "$("$T86_ROOT/ntvm_bin")"
 (cd "$T86_ROOT/ntvm_app" && SIDRA_HOME="$T86_ROOT/ntvm_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/ntvm_bin")
 assert_eq "p33_named_tyvar_mod_warm" "64" "$("$T86_ROOT/ntvm_bin")"
 
+# 86t. R8 Major regression: warm `check` with cached dep package falls back to full inference when a new named-tyvar binding is introduced
+mkdir -p "$T86_ROOT/chkntv_pkg/src" "$T86_ROOT/chkntv_app/src" "$T86_ROOT/chkntv_home"
+cat > "$T86_ROOT/chkntv_pkg/sidra.toml" << 'EOF'
+name = "chkntvpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/chkntv_pkg/src/lib.sdr" << 'EOF'
+pub def run(): Bool = {
+    let id = (x: pinTy) -> x;
+    id(true)
+}
+EOF
+cat > "$T86_ROOT/chkntv_app/sidra.toml" << 'EOF'
+name = "chkntv_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+chkntvpkg = { path = "../chkntv_pkg" }
+EOF
+cat > "$T86_ROOT/chkntv_app/src/seed.sdr" << 'EOF'
+pub def seed(): Int = {
+    let _pin: Int = 1;
+    0
+}
+EOF
+cat > "$T86_ROOT/chkntv_app/src/main.sdr" << 'EOF'
+use seed.seed
+use chkntvpkg.lib.run
+def main(): Void = {
+    let _ = seed();
+    if (run()) printLn("ok") else printLn("no")
+}
+EOF
+(cd "$T86_ROOT/chkntv_app" && SIDRA_HOME="$T86_ROOT/chkntv_home" "$ABS_SIDRA_86" check >/dev/null)
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("let _pin: Int = 1;", "let _pin: pinTy = 1;"))' "$T86_ROOT/chkntv_app/src/seed.sdr"
+set +e
+T86_CHKNTV_WARM1="$(cd "$T86_ROOT/chkntv_app" && SIDRA_HOME="$T86_ROOT/chkntv_home" "$ABS_SIDRA_86" check 2>&1)"
+T86_CHKNTV_WARM1_RC=$?
+T86_CHKNTV_WARM2="$(cd "$T86_ROOT/chkntv_app" && SIDRA_HOME="$T86_ROOT/chkntv_home" "$ABS_SIDRA_86" check 2>&1)"
+T86_CHKNTV_WARM2_RC=$?
+T86_CHKNTV_COLD="$(cd "$T86_ROOT/chkntv_app" && SIDRA_HOME="$T86_ROOT/chkntv_home" "$ABS_SIDRA_86" check --no-cache 2>&1)"
+T86_CHKNTV_COLD_RC=$?
+set -e
+if [ "$T86_CHKNTV_WARM1_RC" -eq 0 ] || [ "$T86_CHKNTV_WARM2_RC" -eq 0 ] || [ "$T86_CHKNTV_WARM1" != "$T86_CHKNTV_COLD" ] || [ "$T86_CHKNTV_WARM2" != "$T86_CHKNTV_COLD" ]; then
+    echo "FAIL [p33_check_named_tyvar_fallback]: expected warm check 1 & 2 to fail identically to --no-cache! rc1=$T86_CHKNTV_WARM1_RC rc2=$T86_CHKNTV_WARM2_RC cold_rc=$T86_CHKNTV_COLD_RC" >&2
+    echo "WARM1: $T86_CHKNTV_WARM1" >&2
+    echo "COLD: $T86_CHKNTV_COLD" >&2
+    exit 1
+fi
+
 # --no-cache writes zero new .sdrbuild or .ref files into a fresh cache dir
 mkdir -p "$T86_ROOT/nocache_proj/src" "$T86_ROOT/nocache_home"
 cp "$T86_ROOT/app/sidra.toml" "$T86_ROOT/nocache_proj/sidra.toml"
