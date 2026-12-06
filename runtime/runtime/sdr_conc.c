@@ -392,6 +392,7 @@ typedef struct sdr_task_t {
 #define SDR_POOL_DEFAULT_CAP       512
 #define SDR_POOL_HARD_CAP          4096
 #define SDR_MAX_SELF_HELP_DEPTH    32u
+#define SDR_HARD_SELF_HELP_DEPTH   256u
 #define SDR_MON_GRACE_NS           2000000LL      /* 2 ms persistent-block confirmation */
 #define SDR_MON_STALL_NS           25000000LL     /* 25 ms fragmented short-wait rescue */
 #define SDR_MON_MAX_BATCH          4
@@ -416,10 +417,12 @@ typedef struct {
 
 static sdr_once_t _pool_once = SDR_ONCE_INIT;
 static sdr_mutex_t _pool_mu = SDR_MUTEX_INIT;
-static sdr_cond_t _pool_work_cv = SDR_COND_INIT;
+/* Initialized once dynamically via sdr_mono_cond_init() inside pool_init_once() (no POSIX double-init). */
+static sdr_mono_cond_t _pool_work_cv;
+static sdr_mono_cond_t _mon_cv;
+/* Statically initialized so actorCall-only processes can await without pool_init_once(). */
 static sdr_cond_t _task_done_cv = SDR_COND_INIT;
 static sdr_cond_t _wait_any_cv = SDR_COND_INIT;
-static sdr_cond_t _mon_cv = SDR_COND_INIT;
 
 static sdr_task_t *_pool_q_head = NULL;
 static sdr_task_t *_pool_q_tail = NULL;
@@ -427,6 +430,7 @@ static size_t _pool_q_len = 0;
 static int64_t _pool_last_pop_ns = 0;
 static uint64_t _pool_pop_seq = 0;
 static uint32_t _wait_any_waiters = 0;
+static uint32_t _pool_active_waiters = 0;
 
 static int32_t _pool_core_workers = 0;
 static int32_t _pool_max_workers = 0;
@@ -441,6 +445,8 @@ static bool _mon_awake = false;
 static int32_t _pool_shutting_down = 0; /* atomic: set by sdr_conc_on_shutdown() */
 static uint64_t _pool_stat_cap_hits = 0;
 static uint64_t _pool_stat_spawn_failures = 0;
+static uint64_t _pool_stat_stall_rescues = 0;
+static uint64_t _pool_stat_retire_completed = 0; /* atomic: incremented AFTER gc_thread_detach() */
 
 static _Thread_local bool _tls_is_pool_worker = false;
 static _Thread_local uint32_t _tls_self_help_depth = 0;
@@ -476,6 +482,27 @@ uint64_t sdr_conc_pool_spawn_failures(void)
     return v;
 }
 
+uint64_t sdr_conc_pool_stall_rescues(void)
+{
+    sdr_mutex_lock(&_pool_mu);
+    uint64_t v = _pool_stat_stall_rescues;
+    sdr_mutex_unlock(&_pool_mu);
+    return v;
+}
+
+uint64_t sdr_conc_pool_retire_completed(void)
+{
+    return __atomic_load_n(&_pool_stat_retire_completed, __ATOMIC_ACQUIRE);
+}
+
+uint32_t sdr_conc_pool_active_waiters(void)
+{
+    sdr_mutex_lock(&_pool_mu);
+    uint32_t v = _pool_active_waiters;
+    sdr_mutex_unlock(&_pool_mu);
+    return v;
+}
+
 int32_t sdr_conc_num_cpu(void)
 {
     const char *env_t = getenv("SIDRA_THREADS");
@@ -501,7 +528,7 @@ static inline void pool_wake_monitor_locked(void)
 {
     if (_mon_started && !_mon_awake) {
         _mon_awake = true;
-        sdr_cond_signal(&_mon_cv);
+        sdr_mono_cond_signal(&_mon_cv);
     }
 }
 
@@ -604,10 +631,10 @@ static void execute_task(sdr_task_t *t)
     task_complete(t, res_box);
 }
 
-static void cond_wait_idle_slot_gc_safe(sdr_cond_t *cv, sdr_mutex_t *mu, pool_worker_slot_t *slot)
+static void cond_wait_idle_slot_gc_safe(sdr_mono_cond_t *cv, sdr_mutex_t *mu, pool_worker_slot_t *slot)
 {
     gc_enter_idle();
-    sdr_cond_wait(cv, mu);
+    sdr_mono_cond_wait(cv, mu);
     slot->idle = false;
     if (_pool_idle_count > 0) _pool_idle_count--;
     sdr_mutex_unlock(mu);
@@ -616,10 +643,10 @@ static void cond_wait_idle_slot_gc_safe(sdr_cond_t *cv, sdr_mutex_t *mu, pool_wo
 }
 
 static void cond_timedwait_idle_slot_gc_safe(
-    sdr_cond_t *cv, sdr_mutex_t *mu, pool_worker_slot_t *slot, uint32_t timeout_ms)
+    sdr_mono_cond_t *cv, sdr_mutex_t *mu, pool_worker_slot_t *slot, uint32_t timeout_ms)
 {
     gc_enter_idle();
-    (void)sdr_cond_timedwait_mono_ms(cv, mu, timeout_ms);
+    (void)sdr_mono_cond_timedwait_ms(cv, mu, timeout_ms);
     slot->idle = false;
     if (_pool_idle_count > 0) _pool_idle_count--;
     sdr_mutex_unlock(mu);
@@ -668,6 +695,7 @@ static void *pool_worker_main(void *arg)
                 sdr_mutex_unlock(&_pool_mu);
                 _tls_is_pool_worker = false;
                 gc_thread_detach();
+                __atomic_fetch_add(&_pool_stat_retire_completed, 1u, __ATOMIC_RELEASE);
                 return NULL;
             }
         } else {
@@ -721,7 +749,7 @@ static void *pool_monitor_main(void *arg)
                 _pool_stat_cap_hits++;
             }
             _mon_awake = false;
-            sdr_cond_wait(&_mon_cv, &_pool_mu);
+            sdr_mono_cond_wait(&_mon_cv, &_pool_mu);
             _mon_awake = true;
             poll_ms = 2u;
             prev_stw_epoch = gc_stw_epoch();
@@ -737,7 +765,7 @@ static void *pool_monitor_main(void *arg)
             prev_stw_epoch = cur_stw_epoch;
             pool_reset_monitor_samples_locked(sdr_sys_time_mono_ns());
             poll_ms = 2u;
-            (void)sdr_cond_timedwait_mono_ms(&_mon_cv, &_pool_mu, poll_ms);
+            (void)sdr_mono_cond_timedwait_ms(&_mon_cv, &_pool_mu, poll_ms);
             continue;
         }
 
@@ -764,6 +792,14 @@ static void *pool_monitor_main(void *arg)
             uint64_t sw = __atomic_load_n(s->gc_sched_word, __ATOMIC_ACQUIRE);
             uint32_t st = (uint32_t)(sw & 3u);
             uint64_t ep = sw >> 2;
+
+            /* Discard recovering STW-PARKED samples so post-STW resume is never mistaken for I/O */
+            if (st == GC_SCHED_STATE_PARKED) {
+                s->mon_has_sample = false;
+                s->mon_pop_seq_seen = 0;
+                effective_active++;
+                continue;
+            }
 
             if (s->mon_pop_seq_seen != _pool_pop_seq) {
                 s->mon_pop_seq_seen = _pool_pop_seq;
@@ -803,7 +839,7 @@ static void *pool_monitor_main(void *arg)
             prev_stw_epoch = post_stw_epoch;
             pool_reset_monitor_samples_locked(sdr_sys_time_mono_ns());
             poll_ms = 2u;
-            (void)sdr_cond_timedwait_mono_ms(&_mon_cv, &_pool_mu, poll_ms);
+            (void)sdr_mono_cond_timedwait_ms(&_mon_cv, &_pool_mu, poll_ms);
             continue;
         }
 
@@ -811,7 +847,7 @@ static void *pool_monitor_main(void *arg)
 
         int32_t to_spawn = 0;
         if (_pool_idle_count > 0) {
-            sdr_cond_broadcast(&_pool_work_cv);
+            sdr_mono_cond_broadcast(&_pool_work_cv);
         } else if (confirmed_blocked > 0 && effective_active < _pool_core_workers) {
             int32_t deficit = _pool_core_workers - effective_active;
             if ((size_t)deficit > _pool_q_len) deficit = (int32_t)_pool_q_len;
@@ -826,6 +862,7 @@ static void *pool_monitor_main(void *arg)
             /* Rescue fragmented short-wait loops (e.g. repeated 1ms waitAny/sleepMs) */
             to_spawn = 1;
             _pool_last_pop_ns = now_ns;
+            _pool_stat_stall_rescues++;
         }
 
         if (to_spawn > 0) {
@@ -861,7 +898,7 @@ static void *pool_monitor_main(void *arg)
         if (__atomic_load_n(&_pool_shutting_down, __ATOMIC_ACQUIRE) == 0 &&
             _pool_q_head != NULL &&
             _pool_workers_total < _pool_max_workers) {
-            (void)sdr_cond_timedwait_mono_ms(&_mon_cv, &_pool_mu, poll_ms);
+            (void)sdr_mono_cond_timedwait_ms(&_mon_cv, &_pool_mu, poll_ms);
         }
     }
     sdr_mutex_unlock(&_pool_mu);
@@ -901,8 +938,10 @@ static void pool_init_once(void)
         abort();
     }
 
-    sdr_cond_init_monotonic(&_pool_work_cv);
-    sdr_cond_init_monotonic(&_mon_cv);
+    if (!sdr_mono_cond_init(&_pool_work_cv) || !sdr_mono_cond_init(&_mon_cv)) {
+        fprintf(stderr, "Failed to initialize Sidra pool condition variables\n");
+        abort();
+    }
 
     sdr_mutex_lock(&_pool_mu);
     _pool_core_workers = core;
@@ -964,7 +1003,7 @@ void *sdr_task_spawn(sdr_thunk_runner_fn runner, void *cls_ptr)
     sdr_mutex_lock(&_pool_mu);
     pool_push_locked(t);
     if (_pool_idle_count > 0) {
-        sdr_cond_signal(&_pool_work_cv);
+        sdr_mono_cond_signal(&_pool_work_cv);
     }
     if (_pool_q_len > (size_t)_pool_idle_count &&
         _pool_workers_total < _pool_max_workers) {
@@ -994,34 +1033,48 @@ void *sdr_task_await(void *task_handle)
     }
 
     /* Policy I: ONLY compute pool workers may self-help `t` itself if `t` is still TASK_QUEUED.
-     * Cap inline self-help depth when additional workers exist; if strictly single-threaded
-     * (`_pool_max_workers <= 1`), continue inline so deep fork-join chains cannot deadlock. */
-    if (_tls_is_pool_worker &&
-        t->state == TASK_QUEUED &&
-        (_pool_max_workers <= 1 || _tls_self_help_depth < SDR_MAX_SELF_HELP_DEPTH)) {
-        pool_unlink_locked(t);
-        t->state = TASK_RUNNING;
-        t->active_refs++;
-        sdr_mutex_unlock(&_pool_mu);
+     * Prefer yielding to a fresh worker stack beyond SDR_MAX_SELF_HELP_DEPTH (32) whenever the
+     * pool still has headroom to spawn workers; once at hard cap (`_pool_workers_total >= _pool_max_workers`),
+     * continue self-helping up to SDR_HARD_SELF_HELP_DEPTH (256) to prevent deadlock. */
+    if (_tls_is_pool_worker && t->state == TASK_QUEUED) {
+        bool pool_at_cap = (_pool_workers_total >= _pool_max_workers);
+        if (_tls_self_help_depth < SDR_MAX_SELF_HELP_DEPTH ||
+            (pool_at_cap && _tls_self_help_depth < SDR_HARD_SELF_HELP_DEPTH)) {
+            pool_unlink_locked(t);
+            t->state = TASK_RUNNING;
+            t->active_refs++;
+            sdr_mutex_unlock(&_pool_mu);
 
-        _tls_self_help_depth++;
-        execute_task(t);
-        _tls_self_help_depth--;
+            _tls_self_help_depth++;
+            execute_task(t);
+            _tls_self_help_depth--;
 
-        sdr_mutex_lock(&_pool_mu);
-        void *res = t->res_box;
-        t->active_refs--;
-        sdr_mutex_unlock(&_pool_mu);
-        conc_keep_alive(keep_handle);
-        return res;
+            sdr_mutex_lock(&_pool_mu);
+            void *res = t->res_box;
+            t->active_refs--;
+            sdr_mutex_unlock(&_pool_mu);
+            conc_keep_alive(keep_handle);
+            return res;
+        }
+        if (pool_at_cap) {
+            int32_t cap = _pool_max_workers;
+            sdr_mutex_unlock(&_pool_mu);
+            fprintf(stderr,
+                    "Sidra runtime error: nested task self-help depth limit (%u) exceeded at max thread cap (%d)\n",
+                    SDR_HARD_SELF_HELP_DEPTH, cap);
+            abort();
+        }
+        pool_wake_monitor_locked();
     }
 
     t->active_refs++;
     t->waiting_readers++;
+    _pool_active_waiters++;
     while (__atomic_load_n(&t->done, __ATOMIC_ACQUIRE) == 0) {
         cond_wait_gc_safe(&_task_done_cv, &_pool_mu);
     }
     void *res = t->res_box;
+    _pool_active_waiters--;
     t->waiting_readers--;
     t->active_refs--;
     sdr_mutex_unlock(&_pool_mu);
@@ -1059,6 +1112,7 @@ void sdr_task_wait_any64(void *mut_arr_ptr, int64_t count, int64_t timeout_ms)
 
     sdr_mutex_lock(&_pool_mu);
     _wait_any_waiters++;
+    _pool_active_waiters++;
     for (;;) {
         int32_t ready_cnt = 0;
         for (int32_t i = 0; i < n; i++) {
@@ -1083,6 +1137,7 @@ void sdr_task_wait_any64(void *mut_arr_ptr, int64_t count, int64_t timeout_ms)
             }
         }
     }
+    _pool_active_waiters--;
     _wait_any_waiters--;
     sdr_mutex_unlock(&_pool_mu);
     conc_keep_alive(keep_arr);

@@ -48,6 +48,9 @@ int32_t sdr_conc_num_cpu(void);
 int32_t sdr_conc_pool_worker_count(void);
 uint64_t sdr_conc_pool_cap_hits(void);
 uint64_t sdr_conc_pool_spawn_failures(void);
+uint64_t sdr_conc_pool_stall_rescues(void);
+uint64_t sdr_conc_pool_retire_completed(void);
+uint32_t sdr_conc_pool_active_waiters(void);
 void sdr_conc_sleep_ms(int32_t ms);
 void sdr_conc_sleep_ms64(int64_t ms);
 

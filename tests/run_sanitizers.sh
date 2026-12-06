@@ -627,6 +627,7 @@ use sys.time.sleepMs
 
 extern "gc_collect_major" def gcCollectMajor(): Void
 extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
+extern "sdr_conc_pool_retire_completed" def poolRetireCompleted(): Int
 extern "san_call_cb_i64" def c_call_cb(cb: Ptr, x: Int): Int
 
 pub extern "san_sidra_cb" def sidraCb(x: Int): Int = {
@@ -643,10 +644,16 @@ def main(): Void = {
     let b2 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
     let b3 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
     while (atomicLoad(entered) < 2) { sleepMs(1) };
-    let u = spawn(() -> { mvarPut(gate, 1); mvarPut(gate, 2); mvarPut(gate, 3); 4 });
+    let u = spawn(() -> {
+        // Observe scaled-up worker count WHILE gate is still closed (zero chance of premature retire!)
+        let peak = i32ToInt(poolWorkerCount());
+        mvarPut(gate, 1);
+        mvarPut(gate, 2);
+        mvarPut(gate, 3);
+        if (peak <= 2) -1000 else 4
+    });
     let s1 = await(u) + await(b1) + await(b2) + await(b3);
-    if (s1 != 10) panic("bad elastic sum");
-    if (i32ToInt(poolWorkerCount()) <= 2) panic("expected elastic scale-up > 2");
+    if (s1 != 10) panic("bad elastic sum or missing scale-up: " + intToStr(s1));
 
     // 2. C->Sidra->C callback (token 2 gc_host_leave + saved_blocks root scan) under concurrent Major GC
     let gcTask = spawn(() -> {
@@ -682,14 +689,14 @@ def main(): Void = {
     actorStop(router);
     if (r != 42) panic("bad router r");
 
-    // 4. Verify excess elastic workers actually retire via gc_thread_detach back to core P=2
+    // 4. Verify excess elastic workers actually retire AND finish gc_thread_detach() back to core P=2
     let waits = cell 0;
-    while (@waits < 60 && i32ToInt(poolWorkerCount()) > 2) {
+    while (@waits < 80 && (i32ToInt(poolWorkerCount()) > 2 || poolRetireCompleted() < 1)) {
         sleepMs(20);
         waits <- @waits + 1
     };
-    if (i32ToInt(poolWorkerCount()) != 2) {
-        panic("excess elastic workers failed to retire under sanitizer: " + intToStr(i32ToInt(poolWorkerCount())))
+    if (i32ToInt(poolWorkerCount()) != 2 || poolRetireCompleted() < 1) {
+        panic("excess elastic workers failed to retire/detach under sanitizer: count=" + intToStr(i32ToInt(poolWorkerCount())) + " retired=" + intToStr(poolRetireCompleted()))
     };
     printLn("SAN_CONC_ELASTIC_OK")
 }

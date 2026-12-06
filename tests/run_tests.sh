@@ -18955,6 +18955,7 @@ use std.str.intToStr
 use sys.time.sleepMs
 
 extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
+extern "sdr_conc_pool_retire_completed" def poolRetireCompleted(): Int
 extern "gc_collect_major" def gcCollectMajor(): Void
 
 def parFib(n: Int): Int =
@@ -18989,60 +18990,13 @@ def main(): Void = {
     let sum1 = await(unblocker) + await(b1) + await(b2) + await(b3) + await(b4);
     if (sum1 != 200) panic("bad starvation sum: " + intToStr(sum1));
 
-    // 2. Deterministic Router Actor non-hijack proof (await AND untimed waitAny slow paths)
-    // First saturate ALL P=2 workers in a strictly bounded check, then enqueue poisonTask so it is
-    // guaranteed to sit in _pool_q while Router awaits fastReply / fastReply2!
-    let satGate = mvarEmpty();
-    let satEntered = atomicNew(0);
-    let s1 = spawn(() -> { let _ = atomicAdd(satEntered, 1); mvarTake(satGate) });
-    let s2 = spawn(() -> { let _ = atomicAdd(satEntered, 1); mvarTake(satGate) });
-    while (atomicLoad(satEntered) < 2) {
-        sleepMs(1)
-    };
-    let poisonGate = mvarEmpty();
-    let fastGate1 = mvarEmpty();
-    let fastGate2 = mvarEmpty();
-    let routerReady1 = mvarEmpty();
-    let routerReady2 = mvarEmpty();
-    let poisonTask = spawn(() -> {
-        let v = mvarTake(poisonGate);
-        v + 1
-    });
-    let helper = actorSpawn(() -> 0);
-    let router = actorSpawn(() -> 0);
-
-    let fastReply1 = actorCall(helper, (_) -> mvarTake(fastGate1));
-    let fastReply2 = actorCall(helper, (_) -> mvarTake(fastGate2));
-    let routerDone = actorCall(router, (_) -> {
-        mvarPut(routerReady1, 1);
-        let r1 = await(fastReply1);
-        mvarPut(routerReady2, 1);
-        let (ready, _) = waitAny([fastReply2], 1, -1);
-        r1 + listLen(ready) + await(fastReply2)
-    });
-    let _ = mvarTake(routerReady1);
-    sleepMs(5);
-    mvarPut(fastGate1, 44);
-    let _ = mvarTake(routerReady2);
-    sleepMs(5);
-    mvarPut(fastGate2, 55);
-    let routerRes = await(routerDone);
-    if (routerRes != 100) panic("bad router non-hijack res: " + intToStr(routerRes));
-    mvarPut(poisonGate, 9);
-    mvarPut(satGate, 1);
-    mvarPut(satGate, 2);
-    if (await(poisonTask) != 10) panic("bad poisonTask res");
-    let _ = await(s1) + await(s2);
-    actorStop(router);
-    actorStop(helper);
-
-    // 3. Nested par & deep spawn chain (> self-help depth cap 32)
+    // 2. Nested par & deep spawn chain (> soft self-help depth cap 32, handing off to elastic pool)
     let fibRes = parFib(10);
     if (fibRes != 55) panic("bad parFib: " + intToStr(fibRes));
     let deepRes = deepSpawnChain(40);
     if (deepRes != 41) panic("bad deepSpawnChain: " + intToStr(deepRes));
 
-    // 4. Last-reference await + concurrent Major GC & sleepMs single-publisher test
+    // 3. Last-reference await + concurrent Major GC & sleepMs single-publisher test
     let gcRunner = spawn(() -> {
         let i = cell 0;
         while (@i < 8) {
@@ -19067,14 +19021,14 @@ def main(): Void = {
     let _ = await(gcRunner);
     if (@acc <= 0) panic("bad last-ref acc");
 
-    // 5. Idle worker retirement (SIDRA_POOL_IDLE_MS=60 -> shrinks back to core P=2)
+    // 4. Idle worker retirement (SIDRA_POOL_IDLE_MS=60 -> shrinks back to core P=2 and completes detach)
     let waited = cell 0;
-    while (@waited < 40 && i32ToInt(poolWorkerCount()) > 2) {
+    while (@waited < 60 && (i32ToInt(poolWorkerCount()) > 2 || poolRetireCompleted() < 1)) {
         sleepMs(25);
         waited <- @waited + 1
     };
-    if (i32ToInt(poolWorkerCount()) != 2) {
-        panic("excess workers did not retire: " + intToStr(i32ToInt(poolWorkerCount())))
+    if (i32ToInt(poolWorkerCount()) != 2 || poolRetireCompleted() < 1) {
+        panic("excess workers did not retire/detach: count=" + intToStr(i32ToInt(poolWorkerCount())) + " retired=" + intToStr(poolRetireCompleted()))
     };
 
     printLn("conc_elastic_safe_await_ok")
@@ -19083,13 +19037,88 @@ EOF
 T78_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 SIDRA_POOL_IDLE_MS=60 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78_conc_elastic_and_safe_await.sdr")"
 assert_eq "conc_elastic_and_safe_await" "conc_elastic_safe_await_ok" "$T78_OUT"
 
-# 78b. Fragmented 1ms waitAny rescue in a fresh cold process (P=1, W_max=4)
+# 78f. Strict P=W_max=2 Router Actor non-hijack proof (poisonTask guaranteed queued; deterministic waiter handshake)
+cat > "$TMP_DIR/t78f_router_no_hijack.sdr" << 'EOF'
+use std.conc.{
+    spawn, await, waitAny,
+    atomicNew, atomicAdd, atomicLoad,
+    mvarEmpty, mvarPut, mvarTake,
+    actorSpawn, actorCall, actorStop
+}
+use std.list.listLen
+use std.str.intToStr
+use sys.time.sleepMs
+
+extern "sdr_conc_pool_active_waiters" def poolActiveWaiters(): Int32
+
+def main(): Void = {
+    // Strictly P=W_max=2 (zero elastic workers possible). Saturate BOTH workers first!
+    let satGate = mvarEmpty();
+    let satEntered = atomicNew(0);
+    let s1 = spawn(() -> { let _ = atomicAdd(satEntered, 1); mvarTake(satGate) });
+    let s2 = spawn(() -> { let _ = atomicAdd(satEntered, 1); mvarTake(satGate) });
+    while (atomicLoad(satEntered) < 2) {
+        sleepMs(1)
+    };
+
+    // Enqueue poisonTask while BOTH workers are occupied: poisonTask is GUARANTEED in _pool_q!
+    let poisonGate = mvarEmpty();
+    let poisonTask = spawn(() -> {
+        let v = mvarTake(poisonGate);
+        v + 1
+    });
+
+    let helper = actorSpawn(() -> 0);
+    let router = actorSpawn(() -> 0);
+    let fastGate1 = mvarEmpty();
+    let fastGate2 = mvarEmpty();
+    let fastReply1 = actorCall(helper, (_) -> mvarTake(fastGate1));
+    let fastReply2 = actorCall(helper, (_) -> mvarTake(fastGate2));
+
+    let routerStage = atomicNew(0);
+    let routerDone = actorCall(router, (_) -> {
+        let r1 = await(fastReply1);
+        let _ = atomicAdd(routerStage, 1);
+        let (ready, _) = waitAny([fastReply2], 1, -1);
+        r1 + listLen(ready) + await(fastReply2)
+    });
+
+    // Wait until router is ACTUALLY registered inside await(fastReply1) slow path!
+    while (i32ToInt(poolActiveWaiters()) < 1) {
+        sleepMs(1)
+    };
+    mvarPut(fastGate1, 44);
+
+    // Wait until router passed await(fastReply1) AND registered inside untimed waitAny([fastReply2], 1, -1)!
+    while (atomicLoad(routerStage) < 1 || i32ToInt(poolActiveWaiters()) < 1) {
+        sleepMs(1)
+    };
+    mvarPut(fastGate2, 55);
+
+    // main ONLY releases poisonGate/satGate AFTER router finishes!
+    let routerRes = await(routerDone);
+    if (routerRes != 100) panic("bad router non-hijack res: " + intToStr(routerRes));
+    mvarPut(poisonGate, 9);
+    mvarPut(satGate, 1);
+    mvarPut(satGate, 2);
+    if (await(poisonTask) != 10) panic("bad poisonTask res");
+    let _ = await(s1) + await(s2);
+    actorStop(router);
+    actorStop(helper);
+    printLn("router_no_hijack_ok")
+}
+EOF
+T78F_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78f_router_no_hijack.sdr")"
+assert_eq "conc_router_no_hijack_strict_wmax2" "router_no_hijack_ok" "$T78F_OUT"
+
+# 78b. Fragmented 1ms waitAny rescue in a fresh cold process (P=1, W_max=4), asserting stall-rescue counter
 cat > "$TMP_DIR/t78b_conc_fragmented_and_p1.sdr" << 'EOF'
 use std.conc.{spawn, await, waitAny}
 use std.list.listLen
 use std.str.intToStr
 
 extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
+extern "sdr_conc_pool_stall_rescues" def poolStallRescues(): Int
 
 def main(): Void = {
     let outer = spawn(() -> {
@@ -19102,8 +19131,8 @@ def main(): Void = {
         await(inner)
     });
     if (await(outer) != 777) panic("bad fragmented waitAny rescue");
-    if (i32ToInt(poolWorkerCount()) < 2) {
-        panic("expected stall-rescue compensation worker, got count=" + intToStr(i32ToInt(poolWorkerCount())))
+    if (i32ToInt(poolWorkerCount()) < 2 || poolStallRescues() < 1) {
+        panic("expected stall-rescue compensation worker, count=" + intToStr(i32ToInt(poolWorkerCount())) + " rescues=" + intToStr(poolStallRescues()))
     };
     printLn("conc_p1_fragmented_ok")
 }
@@ -19129,11 +19158,15 @@ def deepSpawnChain(depth: Int): Int =
 def main(): Void = {
     if (parFib(12) != 144) panic("bad wmax1 parFib");
     if (deepSpawnChain(40) != 41) panic("bad wmax1 deepSpawnChain");
+    let (c1, c2) = par(() -> deepSpawnChain(40), () -> deepSpawnChain(40));
+    if (c1 != 41 || c2 != 41) panic("bad dual deepSpawnChain");
     printLn("conc_p1_wmax1_par_ok")
 }
 EOF
 T78C_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c_p1_wmax1_par.sdr")"
 assert_eq "conc_p1_wmax1_self_help" "conc_p1_wmax1_par_ok" "$T78C_OUT"
+T78C2_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c_p1_wmax1_par.sdr")"
+assert_eq "conc_p2_wmax2_deep_self_help" "conc_p1_wmax1_par_ok" "$T78C2_OUT"
 
 # 78d. Pure Actor-only process (never calls spawn / pool_init_once)
 cat > "$TMP_DIR/t78d_actor_only_await.sdr" << 'EOF'

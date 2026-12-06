@@ -1822,8 +1822,14 @@ static inline gc_large_t *find_large_obj(uintptr_t payload_ptr)
 static inline void gc_set_thread_state(gc_thread_t *t, int32_t new_state, int memorder)
 {
     uint64_t prev = __atomic_load_n(&t->sched_word, __ATOMIC_RELAXED);
-    uint64_t next_epoch = (prev >> 2) + 1u;
-    uint64_t packed = (next_epoch << 2) | ((uint64_t)new_state & 3u);
+    uint32_t prev_state = (uint32_t)(prev & 3u);
+    uint64_t epoch = prev >> 2;
+    /* Advance blocking epoch ONLY on transitions into or out of THR_BLOCKED so STW
+     * RUNNING <-> PARKED transitions never masquerade as blocking I/O activity. */
+    if (new_state == THR_BLOCKED || prev_state == THR_BLOCKED) {
+        epoch++;
+    }
+    uint64_t packed = (epoch << 2) | ((uint64_t)new_state & 3u);
     __atomic_store_n(&t->sched_word, packed, __ATOMIC_RELEASE);
     __atomic_store_n(&t->state, new_state, memorder);
 }
