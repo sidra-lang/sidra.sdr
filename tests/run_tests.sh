@@ -19399,5 +19399,280 @@ T78E_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 "$SIDRA_BIN" run --dev --no-cac
 assert_eq "proc_pipe_starvation_p2" "proc_pipe_starvation_ok" "$T78E_OUT"
 fi
 
+# 79. P0/P1 compiler performance invariants: HOF DCE & alias-only non-clone, fast `sidra check` soundness, & parallel multi-target `sidra test`
+cat > "$TMP_DIR/t79_hof_dce.sdr" << 'EOF'
+use std.str.intToStr
+
+data SmallBox {
+    SmallBox(Int),
+}
+
+def aliasOnlyCapture(n: Int): Int = {
+    let a = n + 1;
+    let b = a;
+    let f = (x: Int) -> b + x;
+    f(10) + f(20)
+}
+
+def cpropPrunesOriginal(n: Int): Int = {
+    let bx = SmallBox(n);
+    let run = (k: Int) -> match bx {
+        SmallBox(v) -> v * 3 + k,
+    };
+    run(4)
+}
+
+def main(): Void = {
+    printLn(intToStr(aliasOnlyCapture(5)) + "|" + intToStr(cpropPrunesOriginal(7)))
+}
+EOF
+"$SIDRA_BIN" -e -o "$TMP_DIR/t79_hof_dce.ll" "$TMP_DIR/t79_hof_dce.sdr"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t79_hof_dce$EXE_EXT" "$TMP_DIR/t79_hof_dce.sdr"
+assert_eq "p0_hof_dce_output" "42|25" "$("$TMP_DIR/t79_hof_dce$EXE_EXT")"
+if grep -qE '^define .*@"?aliasOnlyCapture\.inner\.closure\..*\$cprop\$' "$TMP_DIR/t79_hof_dce.ll"; then
+    echo "FAIL [p0_hof_alias_no_cprop]: plain alias capture should not synthesize \$cprop\$ clone" >&2
+    exit 1
+fi
+if grep -qE '^define .*@"?cpropPrunesOriginal\.inner\.closure\..*\(' "$TMP_DIR/t79_hof_dce.ll"; then
+    echo "FAIL [p0_hof_dead_closure_pruned]: dead pre-inlined closure should be pruned from IR" >&2
+    exit 1
+fi
+
+# 79a2. User-defined module named `foo.inner.closure` must NEVER be misclassified as a lifted closure by DCE
+ABS_SIDRA_79="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_79="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+T79_EXP_PROJ="$TMP_DIR/t79_inner_closure_mod"
+mkdir -p "$T79_EXP_PROJ/src/foo/inner"
+cat > "$T79_EXP_PROJ/sidra.toml" << 'EOF'
+name = "t79_inner_closure_mod"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T79_EXP_PROJ/src/foo/inner/closure.sdr" << 'EOF'
+pub def add(x: Int): Int = x + 1
+pub def f1(x: Int): Int = x + 99
+EOF
+cat > "$T79_EXP_PROJ/src/main.sdr" << 'EOF'
+use foo.inner.closure
+def foo(n: Int): Int = {
+    let f = (x: Int) -> n + x;
+    n
+}
+def main(): Void = ()
+EOF
+(cd "$T79_EXP_PROJ" && "$ABS_SIDRA_79" build -O2 --export foo.inner.closure.add --export foo.inner.closure.f1 -e -o "$TMP_DIR/t79_inner_closure_mod.ll")
+if ! grep -qE '^define .*@"?foo\.inner\.closure\.add"?' "$TMP_DIR/t79_inner_closure_mod.ll"; then
+    echo "FAIL [p0_dce_user_inner_closure_export]: user function foo.inner.closure.add was pruned despite --export" >&2
+    exit 1
+fi
+if ! grep -qE '^define .*@"?foo\.inner\.closure\.f1"?' "$TMP_DIR/t79_inner_closure_mod.ll"; then
+    echo "FAIL [p0_dce_user_inner_closure_f1_collision]: user function foo.inner.closure.f1 was collided/pruned by lifted closure" >&2
+    exit 1
+fi
+(cd "$T79_EXP_PROJ" && "$ABS_SIDRA_79" build -O2 --verified-opt --export foo.inner.closure.add --export foo.inner.closure.f1 -e -o "$TMP_DIR/t79_inner_closure_mod_vopt.ll")
+if ! grep -qE '^define .*@"?foo\.inner\.closure\.add"?' "$TMP_DIR/t79_inner_closure_mod_vopt.ll"; then
+    echo "FAIL [p0_dce_user_inner_closure_vopt_export]: user function foo.inner.closure.add was pruned under --verified-opt despite --export" >&2
+    exit 1
+fi
+if ! grep -qE '^define .*@"?foo\.inner\.closure\.f1"?' "$TMP_DIR/t79_inner_closure_mod_vopt.ll"; then
+    echo "FAIL [p0_dce_user_inner_closure_f1_vopt_collision]: user function foo.inner.closure.f1 was collided/pruned under --verified-opt" >&2
+    exit 1
+fi
+
+# 79b. Fast `sidra check` must still reject local/extern-ptr/recursive-shadow fnPtrTyped, accept shadowed cFnPtrTyped, and reach Core concurrency check
+cat > "$TMP_DIR/t79_bad_local_fp.sdr" << 'EOF'
+use sys.ffi.fnPtrTyped
+def main(): Void = {
+    let f = (x: Int) -> x + 1;
+    let _ = fnPtrTyped(f);
+    ()
+}
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t79_bad_local_fp.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p0_check_local_fnptr]: sidra check must reject fnPtrTyped on local closure" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t79_bad_rec_shadow_fp.sdr" << 'EOF'
+use sys.ffi.fnPtrTyped
+def f(x: Int): Int = x
+def main(): Void = {
+    let f = (x: Int) -> {
+        let r: Int = if (x > 0) f(x - 1) else 0;
+        let _ = fnPtrTyped(f);
+        r
+    };
+    let _ = f(0);
+    ()
+}
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t79_bad_rec_shadow_fp.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p0_check_rec_shadow_fnptr]: sidra check must reject fnPtrTyped on recursive local function shadowing top-level f" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t79_ok_rec_local_cfnptr_name.sdr" << 'EOF'
+def main(): Void = {
+    let cFnPtrTyped = (v: Int) -> if (v <= 0) 0 else { let x = v - 1; cFnPtrTyped(x) };
+    let _ = cFnPtrTyped(2);
+    ()
+}
+EOF
+if ! "$SIDRA_BIN" check "$TMP_DIR/t79_ok_rec_local_cfnptr_name.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p0_check_rec_local_cfnptr_name]: sidra check must accept recursive local function named cFnPtrTyped" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t79_bad_ext_fp.sdr" << 'EOF'
+use sys.ffi.fnPtrTyped
+extern ptr def dynCb(fp: Ptr, x: Int): Int
+def main(): Void = {
+    let _ = fnPtrTyped(dynCb);
+    ()
+}
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t79_bad_ext_fp.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p0_check_extern_ptr_fnptr]: sidra check must reject fnPtrTyped on extern ptr" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t79_bad_partab_core.sdr" << 'EOF'
+def state = cell 1
+concept ReadG a {
+    def readG(x: a): Int
+}
+instance ReadG Int {
+    def readG(x: Int): Int = @state + x
+}
+def main(): Void = {
+    let _ = parTabulate(2, (x: Int) -> readG(x));
+    ()
+}
+EOF
+T79_CORE_CONC_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t79_bad_partab_core.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" check "$TMP_DIR/t79_bad_partab_core.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p0_check_partab_core_nonsend]: sidra check must reject parTabulate accessing non-Send global via concept method" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$T79_CORE_CONC_ERR" | grep -q "Concurrent closure accesses non-Send global"; then
+    echo "FAIL [p0_check_partab_core_diag]: expected Core concurrency diagnostic, got: $T79_CORE_CONC_ERR" >&2
+    exit 1
+fi
+
+# 79c. Loader wave dedup must NOT spuriously initialize a shadowed root module
+T79_MOD_PROJ="$TMP_DIR/t79_shadow_mod"
+mkdir -p "$T79_MOD_PROJ/src/mid"
+cat > "$T79_MOD_PROJ/sidra.toml" << 'EOF'
+name = "t79_shadow_mod"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T79_MOD_PROJ/src/inner.sdr" << 'EOF'
+def _rootInit = { printLn("ROOT_SHADOW_INIT"); 1 }
+pub def pick(): String = "root"
+EOF
+cat > "$T79_MOD_PROJ/src/mid/inner.sdr" << 'EOF'
+pub def pick(): String = "child"
+EOF
+cat > "$T79_MOD_PROJ/src/mid.sdr" << 'EOF'
+use inner.pick
+pub def runMid(): String = pick()
+EOF
+cat > "$T79_MOD_PROJ/src/main.sdr" << 'EOF'
+use mid.runMid
+def main(): Void = printLn(runMid())
+EOF
+T79_MOD_OUT="$(cd "$T79_MOD_PROJ" && "$ABS_SIDRA_79" run --dev --no-cache --runtime "$ABS_RT_79")"
+assert_eq "p1_loader_no_spurious_shadow_init" "child" "$T79_MOD_OUT"
+
+# 79d. Parallel multi-target `sidra test`: deterministic order, duplicate basenames in nested dirs, SIDRA_JOBS=1 sequential mode, and detached descendant non-hang
+T79_PROJ="$TMP_DIR/t79_par_tests"
+mkdir -p "$T79_PROJ/src" "$T79_PROJ/tests/a" "$T79_PROJ/tests/b"
+cat > "$T79_PROJ/sidra.toml" << 'EOF'
+name = "t79_par_tests"
+version = "0.1.0"
+tests = ["tests/t1.sdr", "tests/t2.sdr", "tests/t3.sdr", "tests/t4.sdr"]
+EOF
+cat > "$T79_PROJ/src/lib.sdr" << 'EOF'
+pub def addOne(x: Int): Int = x + 1
+EOF
+for ti in 1 2 3 4; do
+cat > "$T79_PROJ/tests/t${ti}.sdr" << EOF
+use std.str.intToStr
+use t79_par_tests.lib.addOne
+def main(): Void = printLn("T${ti}:" + intToStr(addOne(${ti})))
+EOF
+done
+T79_PAR_OUT="$(cd "$T79_PROJ" && "$ABS_SIDRA_79" test --dev --runtime "$ABS_RT_79")"
+T79_PAR_LINES="$(printf '%s\n' "$T79_PAR_OUT" | grep '^T[1-4]:' | tr '\n' '|')"
+assert_eq "p1_parallel_cmd_test_order" "T1:2|T2:3|T3:4|T4:5|" "$T79_PAR_LINES"
+
+# Duplicate basenames in nested dirs: first fails, second passes -> must fail!
+cat > "$T79_PROJ/sidra.toml" << 'EOF'
+name = "t79_par_tests"
+version = "0.1.0"
+tests = ["tests/a/spec.sdr", "tests/b/spec.sdr"]
+EOF
+cat > "$T79_PROJ/tests/a/spec.sdr" << 'EOF'
+def main(): Void = panic("a_spec_fail")
+EOF
+cat > "$T79_PROJ/tests/b/spec.sdr" << 'EOF'
+def main(): Void = printLn("B_SPEC_OK")
+EOF
+if (cd "$T79_PROJ" && "$ABS_SIDRA_79" test --dev --runtime "$ABS_RT_79" >/dev/null 2>&1); then
+    echo "FAIL [p1_parallel_cmd_test_dup_basename]: failing tests/a/spec.sdr must not be overwritten by tests/b/spec.sdr" >&2
+    exit 1
+fi
+
+# SIDRA_JOBS=1 restores sequential manifest-order execution for shared-cwd tests
+cat > "$T79_PROJ/tests/a/spec.sdr" << 'EOF'
+use sys.fs.writeFile
+def main(): Void = {
+    let _ = writeFile("seq_marker.txt", "ready");
+    printLn("SEQ_A")
+}
+EOF
+cat > "$T79_PROJ/tests/b/spec.sdr" << 'EOF'
+use sys.fs.readFile
+def main(): Void = match readFile("seq_marker.txt") {
+    Ok(s) if (s == "ready") -> printLn("SEQ_B_OK"),
+    _ -> panic("missing seq_marker.txt"),
+}
+EOF
+T79_SEQ_OUT="$(cd "$T79_PROJ" && SIDRA_JOBS=1 "$ABS_SIDRA_79" test --dev --runtime "$ABS_RT_79")"
+T79_SEQ_LINES="$(printf '%s\n' "$T79_SEQ_OUT" | grep '^SEQ_' | tr '\n' '|')"
+assert_eq "p1_cmd_test_sidra_jobs_1" "SEQ_A|SEQ_B_OK|" "$T79_SEQ_LINES"
+
+# On POSIX, a test that spawns a detached descendant inheriting stdout must not block parallel test completion
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *)
+        if [ -x /bin/sleep ]; then
+            cat > "$T79_PROJ/tests/a/spec.sdr" << 'EOF'
+use sys.proc.{command, spawn}
+def main(): Void = {
+    let _ = spawn(command("/bin/sleep", ["4"]));
+    printLn("DETACH_A")
+}
+EOF
+            cat > "$T79_PROJ/tests/b/spec.sdr" << 'EOF'
+def main(): Void = printLn("DETACH_B")
+EOF
+            T79_DET_START="$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || echo 0)"
+            T79_DET_OUT="$(cd "$T79_PROJ" && SIDRA_JOBS=2 "$ABS_SIDRA_79" test --dev --runtime "$ABS_RT_79")"
+            T79_DET_END="$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || echo 0)"
+            T79_DET_LINES="$(printf '%s\n' "$T79_DET_OUT" | grep '^DETACH_' | tr '\n' '|')"
+            assert_eq "p1_cmd_test_detached_descendant_out" "DETACH_A|DETACH_B|" "$T79_DET_LINES"
+            if [ "$T79_DET_START" -gt 0 ] && [ "$((T79_DET_END - T79_DET_START))" -ge 3500 ]; then
+                echo "FAIL [p1_cmd_test_detached_descendant_fast]: parallel sidra test waited on detached sleep descendant ($((T79_DET_END - T79_DET_START))ms)" >&2
+                exit 1
+            fi
+        fi
+        ;;
+esac
+
+echo "PASS [compiler_p0_p1_invariants]: HOF DCE/alias-no-clone, user .inner.closure export, fast sidra check soundness, loader wave dedup, and parallel multi-target sidra test verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

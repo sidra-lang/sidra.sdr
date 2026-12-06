@@ -17,14 +17,17 @@ use std.str.{
 use std.str.{isAlphaNumByte, isIdentContByte, isSpaceByte}
 use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushStr, bytesPushBytes, bytesToString}
 use std.path.{isAbsPath, pathJoin, pathDirname, pathBasename, pathStem}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.sha256.{sha256New, sha256Update, sha256FinishHex, sha256Hex}
+use std.conc.{spawn, waitAll, numCpu, chanUnbounded, chanSend, chanRecv, chanClose}
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use toml.{parse as tomlParse, stringify as tomlStringify}
 use sys.env.{getEnv, hostOs}
 use sys.ffi.{allocBytes as ptrAllocBytes, byteAt as ptrByteAt, toString as ptrToString}
 use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, readFileBytes, writeFile, removeFile, renameFile, removeDirAll}
-use sys.proc.{ExitStatus, Exited, Signaled, command, cmdCwd, cmdEnv, run as procRun, spawn as procSpawn, childWait}
+use sys.gc.{pin as gcPin, unpin as gcUnpin}
+use sys.io.{print as ioPrint, eprint as ioEprint}
+use sys.proc.{ExitStatus, Exited, Signaled, Stdio, Inherit, Null, Output, command, cmdCwd, cmdEnv, cmdStdio, run as procRun, spawn as procSpawn, childWait}
 use ast.{
     sortUniqueStrings, listContainsStr, addUniqueStr
 }
@@ -2785,6 +2788,149 @@ pub def buildSelfHarnessEnv(
     (harnessRootSpec, allExtSpecs, harnessTc)
 }
 
+data TestExecItem {
+    teiIdx: Int,
+    teiFile: String,
+    teiBin: String,
+    teiOutLog: String,
+    teiErrLog: String,
+}
+
+data TestExecResult {
+    terIdx: Int,
+    terFile: String,
+    terOk: Bool,
+    terUseFiles: Bool,
+    terOut: String,
+    terErr: String,
+}
+
+def resolveTestJobs(): Int =
+    match getEnv("SIDRA_JOBS") {
+        Some(s) -> match parseInt(s) {
+            Ok(n) if (n >= 1 && n <= 16) -> n,
+            Ok(n) if (n > 16) -> 16,
+            _ -> {
+                let rawCpu = numCpu();
+                if (rawCpu < 1) 4 else if (rawCpu > 16) 16 else rawCpu
+            },
+        },
+        None -> {
+            let rawCpu = numCpu();
+            if (rawCpu < 1) 4 else if (rawCpu > 16) 16 else rawCpu
+        },
+    }
+
+def replayTestLogFile(path: String, isStderr: Bool): Void = {
+    match readFile(path) {
+        Ok(content) ->
+            if (strLen(content) > 0) {
+                if (isStderr) ioEprint(content) else ioPrint(content)
+            },
+        Err(_) -> (),
+    };
+    let _ = removeFile(path);
+    ()
+}
+
+def runOneTestItem(it: TestExecItem, projDir: String): TestExecResult = {
+    // Redirect stdout/stderr to per-target temp files via `/bin/sh -c exec` with no pipes,
+    // so `childWait` returns as soon as the direct test process exits (even if a background
+    // descendant inherited stdout/stderr) and never creates concurrent pipes.
+    let c0 = command("/bin/sh", ["-c", "exec \"$1\" >\"$2\" 2>\"$3\"", "_", it.teiBin, it.teiOutLog, it.teiErrLog]);
+    let c1 = cmdStdio(cmdCwd(c0, projDir), Inherit, Null, Null);
+    match procSpawn(c1) {
+        Err(e) ->
+            TestExecResult { terIdx: it.teiIdx, terFile: it.teiFile, terOk: false, terUseFiles: false, terOut: "", terErr: e + "\n" },
+        Ok(child) -> match childWait(child) {
+            Ok(Exited(0)) ->
+                TestExecResult { terIdx: it.teiIdx, terFile: it.teiFile, terOk: true, terUseFiles: true, terOut: it.teiOutLog, terErr: it.teiErrLog },
+            Ok(_) ->
+                TestExecResult { terIdx: it.teiIdx, terFile: it.teiFile, terOk: false, terUseFiles: true, terOut: it.teiOutLog, terErr: it.teiErrLog },
+            Err(_) ->
+                TestExecResult { terIdx: it.teiIdx, terFile: it.teiFile, terOk: false, terUseFiles: true, terOut: it.teiOutLog, terErr: it.teiErrLog },
+        },
+    }
+}
+
+def replayOneTestResult(r: TestExecResult, firstFail: Cell (Option String)): Void = {
+    if (r.terUseFiles) {
+        replayTestLogFile(r.terOut, false);
+        replayTestLogFile(r.terErr, true)
+    } else {
+        if (strLen(r.terOut) > 0) ioPrint(r.terOut);
+        if (strLen(r.terErr) > 0) ioEprint(r.terErr)
+    };
+    if (!r.terOk) {
+        match @firstFail {
+            None -> firstFail <- Some("test suite failed: " + r.terFile),
+            Some(_) -> (),
+        }
+    }
+}
+
+def runTestTargetsParallel(items: List TestExecItem, projDir: String, maxW: Int): Result Void String = {
+    let total = listLen(items);
+    let workers = if (total < maxW) total else maxW;
+    let inCh = chanUnbounded();
+    forEach(items, (it: TestExecItem) -> { let _ = chanSend(inCh, it); () });
+    chanClose(inCh);
+    let outCh = chanUnbounded();
+    let tasksRev = cell Nil;
+    let w = cell 0;
+    while (@w < workers) {
+        let t = spawn(() -> {
+            let keepGoing = cell true;
+            while (@keepGoing) {
+                match chanRecv(inCh) {
+                    None -> keepGoing <- false,
+                    Some(it) -> {
+                        let res = runOneTestItem(it, projDir);
+                        let _ = chanSend(outCh, res);
+                        ()
+                    },
+                }
+            }
+        });
+        tasksRev <- Cons(t, @tasksRev);
+        w <- @w + 1
+    };
+    let tasks = listRev(@tasksRev);
+    let tasksPin = gcPin(tasks);
+    let doneMap: Map String TestExecResult = mapNew();
+    let firstFail: Cell (Option String) = cell None;
+    let nextReplay = cell 0;
+    let received = cell 0;
+    while (@received < total) {
+        match chanRecv(outCh) {
+            None -> received <- total,
+            Some(r) -> {
+                received <- @received + 1;
+                mapInsert(doneMap, intToStr(r.terIdx), r);
+                let flushing = cell true;
+                while (@flushing) {
+                    let key = intToStr(@nextReplay);
+                    match mapGet(doneMap, key) {
+                        Some(ready) -> {
+                            let _ = mapRemove(doneMap, key);
+                            replayOneTestResult(ready, firstFail);
+                            nextReplay <- @nextReplay + 1
+                        },
+                        None -> flushing <- false,
+                    }
+                }
+            },
+        }
+    };
+    let _ = waitAll(tasks);
+    gcUnpin(tasksPin);
+    chanClose(outCh);
+    match @firstFail {
+        Some(emsg) -> Err(emsg),
+        None -> Ok(()),
+    }
+}
+
 pub def cmdTest(rtOverrideOpt: Option String, cbs: CompileCallbacks): Result Void String = {
     let projDir = requireProjectRoot("no sidra.toml found in current or parent directories")?;
     let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
@@ -2799,13 +2945,35 @@ pub def cmdTest(rtOverrideOpt: Option String, cbs: CompileCallbacks): Result Voi
     let buildDir = pathJoin(projDir, "build/tests");
     mkdirAll(buildDir)?;
     let cacheDirOpt = Some(pathJoin(projDir, "build/cache"));
+    let testJobs = resolveTestJobs();
+    let pidStr = intToStr(currentPid());
 
-    tryForEach(testFiles, tf -> {
-        let outBin = pathJoin(buildDir, "test_" + pathStem(tf) + pkgExeExt());
-        cbs.cbCompileNativeExe(tf, testRootSpec, allExtSpecs, testTc, Some(outBin), None, rtOverrideOpt, cacheDirOpt)?;
-        if (runCmdStatus(outBin, Nil, Some(projDir)) != 0) Err("test suite failed: " + tf)
-        else Ok(())
-    })?;
+    if (listLen(testFiles) <= 1 || testJobs <= 1 || hostOs() == "windows") {
+        let idx = cell 0;
+        tryForEach(testFiles, tf -> {
+            let i = @idx;
+            idx <- i + 1;
+            let outBin = pathJoin(buildDir, "test_" + intToStr(i) + "_" + pathStem(tf) + pkgExeExt());
+            cbs.cbCompileNativeExe(tf, testRootSpec, allExtSpecs, testTc, Some(outBin), None, rtOverrideOpt, cacheDirOpt)?;
+            if (runCmdStatus(outBin, Nil, Some(projDir)) != 0) Err("test suite failed: " + tf)
+            else Ok(())
+        })?
+    } else {
+        let itemsRev: Cell (List TestExecItem) = cell Nil;
+        let idx = cell 0;
+        tryForEach(testFiles, tf -> {
+            let i = @idx;
+            idx <- i + 1;
+            let base = "test_" + intToStr(i) + "_" + pathStem(tf);
+            let outBin = pathJoin(buildDir, base + pkgExeExt());
+            let outLog = pathJoin(buildDir, base + ".pid" + pidStr + ".out.log");
+            let errLog = pathJoin(buildDir, base + ".pid" + pidStr + ".err.log");
+            cbs.cbCompileNativeExe(tf, testRootSpec, allExtSpecs, testTc, Some(outBin), None, rtOverrideOpt, cacheDirOpt)?;
+            itemsRev <- Cons(TestExecItem { teiIdx: i, teiFile: tf, teiBin: outBin, teiOutLog: outLog, teiErrLog: errLog }, @itemsRev);
+            Ok(())
+        })?;
+        runTestTargetsParallel(listRev(@itemsRev), projDir, testJobs)?
+    };
     printLn("All " + intToStr(listLen(testFiles)) + " test target(s) passed.");
     Ok(())
 }

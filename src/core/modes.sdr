@@ -2,15 +2,17 @@
 
 use std.control.{Foldable, forEach, any}
 use std.option.{Option, Some, None, unwrapOr}
-use std.list.listRev
+use std.list.{listRev, listMap}
 use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use ast.{
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    VarDecl, ScmSlot, schemeBody, listContainsStr, forEachZip, emptySpan, patBoundNames,
+    Scheme, ScmMono, ScmSlot,
+    VarDecl, schemeBody, listContainsStr, forEachZip, emptySpan, patBoundNames,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     Plate, eachChild
 }
-use infer.{VariantInfo, AdtInfo, mangleType, applyExplicitSubst, buildPairMap}
+use infer.{VariantInfo, AdtInfo, mangleType, applyExplicitSubst, buildPairMap, findVariantByName}
 use core.{
     ClosureSpec, TaggedTerm, MkTerm, CoreArm,
     TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
@@ -331,6 +333,124 @@ def typeHasIntrinsicNonSend(prog: CoreProgram, adtLocal: Map String Bool, ty: Ty
 pub def isTypeNonSendInDump(prog: CoreProgram, adtLocal: Map String Bool, ty: Type, fnMode: String): Bool =
     checkTypeNonSend(prog, adtLocal, ty, mapNew(), Some(fnMode))
 
+def adtCanBeLocal(
+    prog: CoreProgram,
+    adtLocal: Map String Bool,
+    baseName: String,
+    targs: List Type,
+    visiting: Map String Bool
+): Bool = {
+    let mangled = mangleCoreAdt(baseName, targs);
+    if (mapContains(adtLocal, mangled) || mapContains(adtLocal, baseName)) true
+    else if (mapContains(visiting, mangled)) false
+    else {
+        mapInsert(visiting, mangled, true);
+        match mapGet(prog.coreAdtReg, baseName) {
+            None -> false,
+            Some(ainfo) -> {
+                let sub = buildPairMap(ainfo.typeParams, targs);
+                any(ainfo.variants, (vi: VariantInfo) ->
+                    any(vi.fieldTypes, ft ->
+                        typeCanBeLocal(prog, adtLocal, applyExplicitSubst(ft, sub), visiting)
+                    )
+                )
+            },
+        }
+    }
+}
+
+def typeCanBeLocal(
+    prog: CoreProgram,
+    adtLocal: Map String Bool,
+    ty: Type,
+    visiting: Map String Bool
+): Bool = match ty {
+    TyVoid -> false,
+    TyVar(_) -> true,
+    TyArr(_, _, _) -> true,
+    TyTuple(es) -> any(es, t -> typeCanBeLocal(prog, adtLocal, t, visiting)),
+    TyCon(n) ->
+        if (n == "Cell" || n == "MutArray" || n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr") true
+        else if (n == "Void" || n == "Int" || n == "Int32" || n == "Int64"
+            || n == "Float" || n == "Float32" || n == "Bool" || n == "Char"
+            || n == "String" || n == "AtomicInt") false
+        else if (mapContains(prog.coreAdtReg, n)) adtCanBeLocal(prog, adtLocal, n, Nil, visiting)
+        else mapContains(adtLocal, n),
+    TyComp(_, _) -> {
+        let base = compBaseName(ty);
+        let targs = extractTypeArgs(ty);
+        if (base == "Cell" || base == "MutArray") true
+        else if (base == "Actor" || base == "Simd") false
+        else if (mapContains(prog.coreAdtReg, base)) adtCanBeLocal(prog, adtLocal, base, targs, visiting)
+        else any(targs, t -> typeCanBeLocal(prog, adtLocal, t, visiting))
+    },
+}
+
+def schemeCanBeLocal(prog: CoreProgram, adtLocal: Map String Bool, scm: Scheme): Bool = match scm {
+    ScmSlot -> true,
+    _ -> typeCanBeLocal(prog, adtLocal, schemeBody(scm), mapNew()),
+}
+
+def markPatListBoundLocal(
+    prog: CoreProgram,
+    adtLocal: Map String Bool,
+    pats: List Pattern,
+    tys: List Type,
+    nonSendVars: Map String Bool
+): Void = {
+    let remTys = cell tys;
+    forEach(pats, (p: Pattern) -> {
+        let pScm = match @remTys {
+            Cons(t, rest) -> { remTys <- rest; ScmMono(t) },
+            Nil -> ScmSlot,
+        };
+        markPatBoundLocal(prog, adtLocal, p, pScm, nonSendVars)
+    })
+}
+
+def markPatBoundLocal(
+    prog: CoreProgram,
+    adtLocal: Map String Bool,
+    pat: Pattern,
+    patScm: Scheme,
+    nonSendVars: Map String Bool
+): Void = match pat {
+    PatWild -> (),
+    PatLit(_) -> (),
+    PatVar(x, _) ->
+        if (schemeCanBeLocal(prog, adtLocal, patScm)) {
+            mapInsert(nonSendVars, x, true)
+        },
+    PatTuple(ps) -> match patScm {
+        ScmSlot -> forEach(ps, p -> markPatBoundLocal(prog, adtLocal, p, ScmSlot, nonSendVars)),
+        _ -> match schemeBody(patScm) {
+            TyTuple(ts) -> markPatListBoundLocal(prog, adtLocal, ps, ts, nonSendVars),
+            _ -> forEach(ps, p -> markPatBoundLocal(prog, adtLocal, p, ScmSlot, nonSendVars)),
+        },
+    },
+    PatCtor(cname, ps) -> match patScm {
+        ScmSlot -> forEach(ps, p -> markPatBoundLocal(prog, adtLocal, p, ScmSlot, nonSendVars)),
+        _ -> {
+            let scrutTy = schemeBody(patScm);
+            let baseName = compBaseName(scrutTy);
+            let targs = extractTypeArgs(scrutTy);
+            match mapGet(prog.coreAdtReg, baseName) {
+                Some(ainfo) -> match findVariantByName(ainfo.variants, cname) {
+                    Some(vi) -> {
+                        let sub = buildPairMap(ainfo.typeParams, targs);
+                        let fldTys = listMap(vi.fieldTypes, ft -> applyExplicitSubst(ft, sub));
+                        markPatListBoundLocal(prog, adtLocal, ps, fldTys, nonSendVars)
+                    },
+                    None -> forEach(ps, p -> markPatBoundLocal(prog, adtLocal, p, ScmSlot, nonSendVars)),
+                },
+                None -> forEach(ps, p -> markPatBoundLocal(prog, adtLocal, p, ScmSlot, nonSendVars)),
+            }
+        },
+    },
+    PatStruct(_, _) ->
+        forEach(patBoundNames(pat, Nil), x -> mapInsert(nonSendVars, x, true)),
+}
+
 def clsUsesNonSendGlobal(
     prog: CoreProgram,
     clsEntry: String,
@@ -392,7 +512,7 @@ def propagateLocalInTerm(
     let changed = st.msChanged;
     match tm.tnode {
     TmVar(x) ->
-        mapContains(nonSendVars, x)
+        (mapContains(nonSendVars, x) && schemeCanBeLocal(prog, adtLocal, tm.tscm))
         || isTypeNonSendInDump(prog, adtLocal, schemeBody(tm.tscm), "shared"),
     TmGlobalVar(g) -> match mapGet(globTypes, g) {
         Some(gty) -> isTypeNonSendInDump(prog, adtLocal, gty, "local"),
@@ -462,7 +582,8 @@ def propagateLocalInTerm(
     },
     TmLet(vd, e1, e2) -> {
         let v1Local = propagateLocalInTerm(st, e1, nonSendVars, localCls);
-        if (v1Local || isTypeNonSendInDump(prog, adtLocal, schemeBody(vd.vscm), "shared")) {
+        if ((v1Local && schemeCanBeLocal(prog, adtLocal, vd.vscm))
+            || isTypeNonSendInDump(prog, adtLocal, schemeBody(vd.vscm), "shared")) {
             mapInsert(nonSendVars, vd.vname, true)
         };
         propagateLocalInTerm(st, e2, nonSendVars, localCls)
@@ -477,7 +598,7 @@ def propagateLocalInTerm(
         let sLoc = propagateLocalInTerm(st, s, nonSendVars, localCls);
         let anyArmLoc = cell false;
         forEach(arms, (arm: CoreArm) -> {
-            if (sLoc) forEach(patBoundNames(arm.caPat, Nil), x -> mapInsert(nonSendVars, x, true));
+            if (sLoc) markPatBoundLocal(prog, adtLocal, arm.caPat, s.tscm, nonSendVars);
             forEach(arm.caGuard, g -> { let _ = propagateLocalInTerm(st, g, nonSendVars, localCls); () });
             if (propagateLocalInTerm(st, arm.caBody, nonSendVars, localCls)) anyArmLoc <- true
         });
@@ -487,15 +608,18 @@ def propagateLocalInTerm(
         let mangled = mangleCoreAdt(adtName, targs);
         let anyArgLoc = cell false;
         forEach(args, a -> if (propagateLocalInTerm(st, a, nonSendVars, localCls)) anyArgLoc <- true);
-        let hardNonSend = adtHasIntrinsicNonSend(prog, mapNew(), adtName, targs, mapNew());
-        if (!hardNonSend && mapContains(st.msAdtReqShared, mangled)) {
-            if (@anyArgLoc) markStrMap(st.msAdtDualMode, mangled, changed);
-            @anyArgLoc
-        } else {
-            if (@anyArgLoc || adtHasIntrinsicNonSend(prog, adtLocal, adtName, targs, mapNew())) {
-                markStrMap(adtLocal, mangled, changed)
-            };
-            mapContains(adtLocal, mangled) || @anyArgLoc
+        if (!adtCanBeLocal(prog, mapNew(), adtName, targs, mapNew())) false
+        else {
+            let hardNonSend = adtHasIntrinsicNonSend(prog, mapNew(), adtName, targs, mapNew());
+            if (!hardNonSend && mapContains(st.msAdtReqShared, mangled)) {
+                if (@anyArgLoc) markStrMap(st.msAdtDualMode, mangled, changed);
+                @anyArgLoc
+            } else {
+                if (@anyArgLoc || adtHasIntrinsicNonSend(prog, adtLocal, adtName, targs, mapNew())) {
+                    markStrMap(adtLocal, mangled, changed)
+                };
+                mapContains(adtLocal, mangled) || @anyArgLoc
+            }
         }
     },
     _ -> {
@@ -580,7 +704,7 @@ pub def analyzeCoreModes(
                     }
                 });
                 forEach(fd.fnFvs, (fvd: VarDecl) ->
-                    if (mapContains(fvNonSend, fnName + ":" + fvd.vname)
+                    if ((mapContains(fvNonSend, fnName + ":" + fvd.vname) && schemeCanBeLocal(prog, adtLocal, fvd.vscm))
                         || isTypeNonSendInDump(prog, adtLocal, schemeBody(fvd.vscm), "shared")) {
                         mapInsert(nonSendVars, fvd.vname, true)
                     }

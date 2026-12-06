@@ -1,28 +1,109 @@
 // Top-Level Core Lowering & Optimization Pipeline (`core_pipeline`)
 
 use std.control.{Foldable, forEach}
-use std.option.{Some, None}
+use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listMap}
+use std.list.{listRev, listMap, listFilter, listAppend}
 use std.vec.{Vec, vecNew, vecPush}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
+use std.str.{strContains}
+use builtins.{isCFnPtrTypedIntrinsic}
 use ast.{
     TyArr,
     ScmMono, ScmPoly, ScmPolyConstrained,
-    schemeBody, sortUniqueStrings,
-    ItForm, ItExtern, Def, Form, ExAbs, ExVar, AttrExport, AttrCtor, AttrVerified,
-    MkVarDecl
+    schemeBody, sortUniqueStrings, listContainsStr, patBoundNames,
+    LitStr,
+    ItForm, ItExtern, Def, Form, MatchArm, ExAbs, ExVar, ExApply, ExLet, ExMatch, ExContract, EnsuresClause,
+    AttrExport, AttrCtor, AttrVerified,
+    VarDecl, MkVarDecl,
+    Plate, eachChild
 }
 use diag.diagGetFile
 use infer.{InferOutput, VariantInfo}
-use core.ir.{MkTerm, TmApplyDir, TmApplyCls}
+use core.ir.{TaggedTerm, MkTerm, TmLit, TmVar, TmMakeCls, TmApplyDir, TmApplyCls}
 use core.{
     ContractKeep, ContractErase, ContractCheck, parseContractMode,
-    CoreProgram, FunDef, GlobalValDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkGlobalValDef, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures
+    CoreProgram, FunDef, GlobalValDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkGlobalValDef, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures, intrinsicSendClosureArg
 }
 use core.contracts.{lowerContractsInProgramFns, lowerTailRecInProgramFns, tryLowerTailRecFn}
 use core.escape.runEscapeAnalysis
 use core.hof.optimizeCoreCombinators
+
+def isPrunableOptimizedFn(fnName: String, fd: FunDef, liftedFns: Map String Bool): Bool =
+    match fd.fnFvs {
+        Cons(_, _) -> true,
+        Nil ->
+            mapContains(liftedFns, fnName)
+            || strContains(fnName, "$icls$")
+            || strContains(fnName, "$cprop$")
+            || strContains(fnName, "$spec$")
+            || strContains(fnName, "$flat$"),
+    }
+
+def scanLiveRefsInTerm(tm: TaggedTerm, fns: Map String FunDef, live: Map String Bool, wl: Cell (List String)): Void = {
+    let mark = (nm: String) ->
+        if (!mapContains(live, nm) && mapContains(fns, nm)) {
+            mapInsert(live, nm, true);
+            wl <- Cons(nm, @wl)
+        };
+    match tm.tnode {
+        TmApplyDir(vd, args) -> {
+            mark(vd.vname);
+            if (vd.vname == "cFnPtrTyped") {
+                match args {
+                    Cons(a0, _) -> match a0.tnode {
+                        TmLit(LitStr(targetFn)) -> mark(targetFn),
+                        _ -> (),
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+        TmMakeCls(_, cls, _) -> mark(cls.clsEntry),
+        TmVar(v) -> if (mapContains(fns, v)) mark(v),
+        _ -> (),
+    };
+    eachChild(tm, c -> scanLiveRefsInTerm(c, fns, live, wl))
+}
+
+def pruneDeadOptimizedFns(
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    cExports: List (String, String),
+    ctors: List (String, Int),
+    verifiedFns: Map String Bool,
+    liftedFns: Map String Bool
+): List String = {
+    let live: Map String Bool = mapNew();
+    let wl: Cell (List String) = cell Nil;
+    let mark = (nm: String) ->
+        if (!mapContains(live, nm) && mapContains(fns, nm)) {
+            mapInsert(live, nm, true);
+            wl <- Cons(nm, @wl)
+        };
+    forEach(cExports, entry -> { let (fnm, _) = entry; mark(fnm) });
+    forEach(ctors, entry -> { let (fnm, _) = entry; mark(fnm) });
+    forEach(fnNames, fnm -> {
+        if (mapContains(verifiedFns, fnm)) mark(fnm)
+        else forEach(mapGet(fns, fnm), (fd: FunDef) ->
+            if (!isPrunableOptimizedFn(fnm, fd, liftedFns)) mark(fnm)
+        )
+    });
+    forEach(globals, (gv: GlobalValDef) -> scanLiveRefsInTerm(gv.gvInit, fns, live, wl));
+    while (match @wl { Nil -> false, _ -> true }) {
+        match @wl {
+            Cons(cur, rest) -> {
+                wl <- rest;
+                forEach(mapGet(fns, cur), (fd: FunDef) -> scanLiveRefsInTerm(fd.fnBody, fns, live, wl))
+            },
+            Nil -> (),
+        }
+    };
+    let liveNames = listFilter(fnNames, fnm -> mapContains(live, fnm));
+    forEach(fnNames, fnm -> if (!mapContains(live, fnm)) { let _ = mapRemove(fns, fnm); () });
+    liveNames
+}
 
 pub def prepareVerifiedOptCore(
     prog: CoreProgram,
@@ -86,9 +167,12 @@ pub def prepareVerifiedOptCore(
                     None -> (),
                 }
             });
-            let (nsOpt, sdrOpt) = optimizeCoreCombinators(
+            let (nsOpt0, sdrOpt) = optimizeCoreCombinators(
                 fns2, prog.coreFnNames, @curGlobals, prog.coreExterns,
                 voptCtorMap, prog.coreCExports, safeFns, nextBinderId
+            );
+            let nsOpt = pruneDeadOptimizedFns(
+                fns2, nsOpt0, sdrOpt, prog.coreCExports, prog.coreCtors, prog.coreVerifiedFns, prog.coreLiftedFns
             );
             let escOpt = runEscapeAnalysis(fns2, nsOpt, prog.coreExterns, prog.coreAdtReg, adtVec);
             (nsOpt, sdrOpt, escOpt)
@@ -106,6 +190,7 @@ pub def prepareVerifiedOptCore(
         coreEscape: finalEscape,
         coreVerifiedFns: prog.coreVerifiedFns,
         coreOrigFnNames: prog.coreOrigFnNames,
+        coreLiftedFns: prog.coreLiftedFns,
         coreUnseededPolyFns: prog.coreUnseededPolyFns,
     }
 }
@@ -184,6 +269,7 @@ pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, c
         kExternNamesRev: cell Nil,
         kTopDirect: mapNew(),
         kLiftedClosures: mapNew(),
+        kLiftedFnSet: mapNew(),
         kAdtReg: inf.adtReg,
         kAdtNames: inf.adtNames,
         kCtorMap: ctorMap,
@@ -275,6 +361,7 @@ pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, c
                         None -> {
                             verifyConcurrentClosures(concreteFns, concreteNames1, concreteGlobals1, inf.adtReg)?;
                             let cExportList = listRev(@cExportsRev);
+                            let ctorList = listRev(@ctorsRev);
                             let (concreteNames, concreteGlobals) =
                                 if (runInline && match parsedContractMode { ContractKeep -> false, _ -> true }) {
                                     let nextBinderId = cell 0;
@@ -284,7 +371,10 @@ pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, c
                                         concreteFns, concreteNames1, g2, ctx.kExterns, ctorMap, cExportList, emptySkip, nextBinderId
                                     );
                                     let g4 = inlineTinyLeafFns(concreteFns, ns3, g3, ctx.kExterns, nextBinderId);
-                                    (ns3, g4)
+                                    let nsLive = pruneDeadOptimizedFns(
+                                        concreteFns, ns3, g4, cExportList, ctorList, ctx.kVerifiedFns, ctx.kLiftedFnSet
+                                    );
+                                    (nsLive, g4)
                                 } else (concreteNames1, concreteGlobals1);
                             if (!runInline) {
                                 match parsedContractMode {
@@ -293,7 +383,9 @@ pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, c
                                     ContractErase -> lowerTailRecInProgramFns(ctx, concreteFns, concreteNames, false),
                                 }
                             };
-                            verifyConcurrentClosures(concreteFns, concreteNames, concreteGlobals, inf.adtReg)?;
+                            if (runInline) {
+                                verifyConcurrentClosures(concreteFns, concreteNames, concreteGlobals, inf.adtReg)?
+                            };
                             let escapeInfo0 =
                                 if (runEscape) runEscapeAnalysis(concreteFns, concreteNames, ctx.kExterns, inf.adtReg, inf.adtNames)
                                 else MkEscapeInfo {
@@ -340,12 +432,13 @@ pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, c
                                 coreExterns: ctx.kExterns,
                                 coreExternNames: sortUniqueStrings(@ctx.kExternNamesRev),
                                 coreCExports: cExportList,
-                                coreCtors: listRev(@ctorsRev),
+                                coreCtors: ctorList,
                                 coreAdtReg: inf.adtReg,
                                 coreAdtNames: listRev(@adtNamesListRev),
                                 coreEscape: escapeInfo,
                                 coreVerifiedFns: ctx.kVerifiedFns,
                                 coreOrigFnNames: ctx.kOrigFnNames,
+                                coreLiftedFns: ctx.kLiftedFnSet,
                                 coreUnseededPolyFns: listRev(@ctx.kUnseededPolyRev),
                             })
                         },
@@ -367,7 +460,120 @@ pub def lowerToCoreMode(inf: InferOutput, contractMode: String): Result CoreProg
     lowerToCoreOptMode(inf, true, runInline, contractMode)
 }
 
+def checkFormFastScan(
+    form: Form,
+    locals: List String,
+    topDirect: Map String Bool,
+    extFnPtrs: Map String Bool,
+    hasConcSink: Cell Bool,
+    errOut: Cell (Option String)
+): Void =
+    match @errOut {
+        Some(_) -> (),
+        None -> match form.node {
+            ExApply(callee, args) -> {
+                match callee.node {
+                    ExVar(directName) -> {
+                        if (!listContainsStr(locals, directName)) {
+                            if (match intrinsicSendClosureArg(directName) { Some(_) -> true, None -> false }) {
+                                hasConcSink <- true
+                            };
+                            if (isCFnPtrTypedIntrinsic(directName)) {
+                                match args {
+                                    Cons(argF, Nil) -> match argF.node {
+                                        ExVar(fnNm) -> {
+                                            let isLocal = listContainsStr(locals, fnNm);
+                                            let isTop = mapContains(topDirect, fnNm);
+                                            let isExtFp = mapContains(extFnPtrs, fnNm);
+                                            if (isLocal || !isTop) {
+                                                errOut <- Some(directName + " requires a top-level or extern function (got local/non-top-level '" + fnNm + "')")
+                                            } else if (isExtFp) {
+                                                errOut <- Some(directName + " cannot take an 'extern ptr' declaration ('" + fnNm + "')")
+                                            }
+                                        },
+                                        _ -> (),
+                                    },
+                                    _ -> (),
+                                }
+                            }
+                        }
+                    },
+                    _ -> (),
+                };
+                checkFormFastScan(callee, locals, topDirect, extFnPtrs, hasConcSink, errOut);
+                forEach(args, a -> checkFormFastScan(a, locals, topDirect, extFnPtrs, hasConcSink, errOut))
+            },
+            ExAbs(ps, _, bd) -> {
+                let nextLocals = listAppend(listMap(ps, (p: VarDecl) -> p.vname), locals);
+                checkFormFastScan(bd, nextLocals, topDirect, extFnPtrs, hasConcSink, errOut)
+            },
+            ExLet(vd, val, body) -> {
+                let nextLocals = Cons(vd.vname, locals);
+                let valLocals = match val.node {
+                    ExAbs(_, _, _) -> nextLocals,
+                    _ -> locals,
+                };
+                checkFormFastScan(val, valLocals, topDirect, extFnPtrs, hasConcSink, errOut);
+                checkFormFastScan(body, nextLocals, topDirect, extFnPtrs, hasConcSink, errOut)
+            },
+            ExContract(fc, bd) -> {
+                forEach(fc.fcRequires, entry -> { let (_, e) = entry; checkFormFastScan(e, locals, topDirect, extFnPtrs, hasConcSink, errOut) });
+                forEach(fc.fcDecreases, entry -> { let (_, e) = entry; checkFormFastScan(e, locals, topDirect, extFnPtrs, hasConcSink, errOut) });
+                forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
+                    let eLocals = match ec.ecBind { Some(bn) -> Cons(bn, locals), None -> locals };
+                    checkFormFastScan(ec.ecExpr, eLocals, topDirect, extFnPtrs, hasConcSink, errOut)
+                });
+                checkFormFastScan(bd, locals, topDirect, extFnPtrs, hasConcSink, errOut)
+            },
+            ExMatch(scrut, arms) -> {
+                checkFormFastScan(scrut, locals, topDirect, extFnPtrs, hasConcSink, errOut);
+                forEach(arms, (arm: MatchArm) -> {
+                    let armLocals = patBoundNames(arm.pat, locals);
+                    match arm.guard {
+                        Some(g) -> checkFormFastScan(g, armLocals, topDirect, extFnPtrs, hasConcSink, errOut),
+                        None -> (),
+                    };
+                    checkFormFastScan(arm.body, armLocals, topDirect, extFnPtrs, hasConcSink, errOut)
+                })
+            },
+            _ -> eachChild(form, c -> checkFormFastScan(c, locals, topDirect, extFnPtrs, hasConcSink, errOut)),
+        },
+    }
+
 pub def lowerToCoreForCheck(inf: InferOutput): Result Void String = {
-    let _ = lowerToCoreOptMode(inf, false, false, "erase")?;
-    Ok(())
+    let topDirect: Map String Bool = mapNew();
+    let extFnPtrs: Map String Bool = mapNew();
+    forEach(inf.defs, (d: Def) -> match d.item {
+        ItForm(f) -> match f.node {
+            ExAbs(_, _, _) -> mapInsert(topDirect, d.ident, true),
+            _ -> if (isPolyFnAliasForm(f)) mapInsert(topDirect, d.ident, true),
+        },
+        ItExtern(_, _, _, isFnPtr) -> {
+            mapInsert(topDirect, d.ident, true);
+            if (isFnPtr) mapInsert(extFnPtrs, d.ident, true)
+        },
+        _ -> (),
+    });
+    let hasConcSink = cell false;
+    let errOut: Cell (Option String) = cell None;
+    forEach(inf.defs, (d: Def) -> match d.item {
+        ItForm(f) -> {
+            let isStdlibDef = match diagGetFile(d.dpos.fileId) {
+                Some(sf) -> sf.sfIsBuiltinStdlib,
+                None -> false,
+            };
+            let sinkCell = if (isStdlibDef) cell false else hasConcSink;
+            checkFormFastScan(f, Nil, topDirect, extFnPtrs, sinkCell, errOut)
+        },
+        _ -> (),
+    });
+    match @errOut {
+        Some(emsg) -> Err(emsg),
+        None ->
+            if (!@hasConcSink) Ok(())
+            else {
+                let _ = lowerToCoreOptMode(inf, false, false, "erase")?;
+                Ok(())
+            },
+    }
 }
