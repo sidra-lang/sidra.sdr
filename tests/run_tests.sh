@@ -21823,6 +21823,114 @@ if [ "$T86_FWDPH_WARM_RC" -eq 0 ] || [ "$T86_FWDPH_WARM" != "$T86_FWDPH_COLD" ];
     exit 1
 fi
 
+# 86o. R5 Blocker 1a regression: external ADT field type change reachable via FunDep (`Fetch Int Payload`) invalidates bpkg
+mkdir -p "$T86_ROOT/fd_pkg/src" "$T86_ROOT/fd_app/src" "$T86_ROOT/fd_home"
+cat > "$T86_ROOT/fd_pkg/sidra.toml" << 'EOF'
+name = "fdpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/fd_pkg/src/lib.sdr" << 'EOF'
+pub data One { One }
+pub data Two { Two }
+pub concept Fetch a b | a -> b {
+    def get(k: a): b
+}
+pub concept Rank a {
+    def rank(x: a): Int
+}
+instance Rank One {
+    def rank(_) = 11
+}
+instance Rank Two {
+    def rank(_) = 22
+}
+pub def run(): Int = rank(get(0).amount)
+EOF
+cat > "$T86_ROOT/fd_app/sidra.toml" << 'EOF'
+name = "fd_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+fdpkg = { path = "../fd_pkg" }
+EOF
+cat > "$T86_ROOT/fd_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use fdpkg.lib.{One, Two, Fetch, run}
+pub data Payload { amount: One }
+instance Fetch Int Payload {
+    def get(_) = Payload { amount: One }
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/fd_app" && SIDRA_HOME="$T86_ROOT/fd_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fd_bin")
+assert_eq "p33_fundep_adt_field_init" "11" "$("$T86_ROOT/fd_bin")"
+cat > "$T86_ROOT/fd_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use fdpkg.lib.{One, Two, Fetch, run}
+pub data Payload { amount: Two }
+instance Fetch Int Payload {
+    def get(_) = Payload { amount: Two }
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/fd_app" && SIDRA_HOME="$T86_ROOT/fd_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fd_bin")
+assert_eq "p33_fundep_adt_field_edit" "22" "$("$T86_ROOT/fd_bin")"
+
+# 86p. R5 Blocker 1b regression: external ADT field changing from Int to Cell Int invalidates bpkg Send constraint check
+mkdir -p "$T86_ROOT/snd_pkg/src" "$T86_ROOT/snd_app/src" "$T86_ROOT/snd_home"
+cat > "$T86_ROOT/snd_pkg/sidra.toml" << 'EOF'
+name = "sndpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/snd_pkg/src/lib.sdr" << 'EOF'
+pub concept Fetch a b | a -> b {
+    def get(k: a): b
+}
+pub def (Send a) => label: a -> Int = _ -> 11
+pub def run(): Int = label(get(0))
+EOF
+cat > "$T86_ROOT/snd_app/sidra.toml" << 'EOF'
+name = "snd_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+sndpkg = { path = "../snd_pkg" }
+EOF
+cat > "$T86_ROOT/snd_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use sndpkg.lib.{Fetch, run}
+pub data Payload { value: Int }
+instance Fetch Int Payload {
+    def get(_) = Payload { value: 1 }
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/snd_app" && SIDRA_HOME="$T86_ROOT/snd_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/snd_bin")
+assert_eq "p33_fundep_adt_send_init" "11" "$("$T86_ROOT/snd_bin")"
+cat > "$T86_ROOT/snd_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use sndpkg.lib.{Fetch, run}
+pub data Payload { value: Cell Int }
+instance Fetch Int Payload {
+    def get(_) = Payload { value: cell 1 }
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+set +e
+T86_SND_WARM="$(cd "$T86_ROOT/snd_app" && SIDRA_HOME="$T86_ROOT/snd_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/snd_bin" 2>&1)"
+T86_SND_WARM_RC=$?
+T86_SND_COLD="$(cd "$T86_ROOT/snd_app" && SIDRA_HOME="$T86_ROOT/snd_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/snd_bin" 2>&1)"
+T86_SND_COLD_RC=$?
+set -e
+if [ "$T86_SND_WARM_RC" -eq 0 ] || [ "$T86_SND_WARM" != "$T86_SND_COLD" ]; then
+    echo "FAIL [p33_fundep_adt_send_invalidation]: expected Send error matching cold build! warm_rc=$T86_SND_WARM_RC cold_rc=$T86_SND_COLD_RC" >&2
+    echo "WARM: $T86_SND_WARM" >&2
+    echo "COLD: $T86_SND_COLD" >&2
+    exit 1
+fi
+
 # --no-cache writes zero new .sdrbuild or .ref files into a fresh cache dir
 mkdir -p "$T86_ROOT/nocache_proj/src" "$T86_ROOT/nocache_home"
 cp "$T86_ROOT/app/sidra.toml" "$T86_ROOT/nocache_proj/sidra.toml"
