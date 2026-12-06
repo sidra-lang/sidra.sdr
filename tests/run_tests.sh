@@ -20001,7 +20001,7 @@ EOF
         fi
     done
 fi
-# 82e. Disjoint keys: large user module named `__small_0` gets its own dedicated CGU (no collision with synthetic `$small_0`)
+# 82e. Disjoint keys: large user modules named `__small_0`, `__root`, and `__inst_a` each get dedicated CGUs
 T82_COL="$TMP_DIR/t82_small0_col"
 rm -rf "$T82_COL"
 mkdir -p "$T82_COL/src"
@@ -20011,9 +20011,12 @@ version = "0.1.0"
 entry = "src/main.sdr"
 EOF
 T82_COL_USES="use __small_0.big_fn
+use __root.big_root
+use __inst_a.big_inst_a
+use __inst_b.small_inst_b
 "
-T82_COL_SUM="big_fn(1)"
-for T82_I in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+T82_COL_SUM="big_fn(1) + big_root(1) + big_inst_a(1) + small_inst_b(1) + entryHelper(1)"
+for T82_I in 1 2 3 4 5 6 7 8 9 10 11 12; do
     cat > "$T82_COL/src/m${T82_I}.sdr" << EOF
 pub def f${T82_I}(x: Int): Int = x + ${T82_I}
 pub def g${T82_I}(x: Int): Int = f${T82_I}(x) * 2
@@ -20031,27 +20034,64 @@ done
     done
     printf '    @acc\n}\n'
 } > "$T82_COL/src/__small_0.sdr"
+{
+    printf 'pub def big_root(x: Int): Int = {\n    let acc = cell x;\n'
+    T82_K=0
+    while [ "$T82_K" -lt 1600 ]; do
+        printf '    acc <- @acc + 1;\n'
+        T82_K=$((T82_K + 1))
+    done
+    printf '    @acc\n}\n'
+} > "$T82_COL/src/__root.sdr"
+{
+    printf 'pub def big_inst_a(x: Int): Int = {\n    let acc = cell x;\n'
+    T82_K=0
+    while [ "$T82_K" -lt 1600 ]; do
+        printf '    acc <- @acc + 1;\n'
+        T82_K=$((T82_K + 1))
+    done
+    printf '    @acc\n}\n'
+} > "$T82_COL/src/__inst_a.sdr"
+cat > "$T82_COL/src/__inst_b.sdr" << 'EOF'
+pub def small_inst_b(x: Int): Int = x + 7
+EOF
 cat > "$T82_COL/src/main.sdr" << EOF
 use std.str.intToStr
 ${T82_COL_USES}
+def entryHelper(x: Int): Int = x + 5
 def main(): Void = printLn(intToStr(${T82_COL_SUM}))
 EOF
 T82_COL_BUILD="$(cd "$T82_COL" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
-assert_eq "p22_small0_collision_out" "1871" "$("$T82_COL/build/t82_small0_col")"
+assert_eq "p22_small0_collision_out" "4997" "$("$T82_COL/build/t82_small0_col")"
 if [ "$IS_WIN" -eq 0 ] && command -v nm >/dev/null 2>&1; then
     T82_BIG_OBJ=""
+    T82_ROOT_OBJ=""
+    T82_INSTA_OBJ=""
     for T82_O in "$T82_COL/build/cache/cgu"/*.o; do
         if nm -g "$T82_O" 2>/dev/null | grep -E " [Tt] .*__small_0\.big_fn" >/dev/null 2>&1; then
             T82_BIG_OBJ="$T82_O"
-            break
+        fi
+        if nm -g "$T82_O" 2>/dev/null | grep -E " [Tt] .*__root\.big_root" >/dev/null 2>&1; then
+            T82_ROOT_OBJ="$T82_O"
+        fi
+        if nm -g "$T82_O" 2>/dev/null | grep -E " [Tt] .*__inst_a\.big_inst_a" >/dev/null 2>&1; then
+            T82_INSTA_OBJ="$T82_O"
         fi
     done
-    if [ -z "$T82_BIG_OBJ" ]; then
-        echo "FAIL [p22_small0_dedicated_obj]: could not locate object defining __small_0.big_fn" >&2
+    if [ -z "$T82_BIG_OBJ" ] || [ -z "$T82_ROOT_OBJ" ] || [ -z "$T82_INSTA_OBJ" ]; then
+        echo "FAIL [p22_disjoint_dedicated_objs]: missing dedicated object (small0='$T82_BIG_OBJ' root='$T82_ROOT_OBJ' insta='$T82_INSTA_OBJ')" >&2
         exit 1
     fi
     if nm -g "$T82_BIG_OBJ" 2>/dev/null | grep -E " [Tt] .*(m[0-9]+\.f[0-9]+|m[0-9]+\.g[0-9]+)" >/dev/null 2>&1; then
         echo "FAIL [p22_small0_dedicated_obj]: large module __small_0 collided with small modules in $T82_BIG_OBJ" >&2
+        exit 1
+    fi
+    if nm -g "$T82_ROOT_OBJ" 2>/dev/null | grep -E " [Tt] .*entryHelper" >/dev/null 2>&1; then
+        echo "FAIL [p22_root_dedicated_obj]: large module __root collided with entryHelper in $T82_ROOT_OBJ" >&2
+        exit 1
+    fi
+    if nm -g "$T82_INSTA_OBJ" 2>/dev/null | grep -E " [Tt] .*__inst_b\.small_inst_b" >/dev/null 2>&1; then
+        echo "FAIL [p22_insta_dedicated_obj]: large module __inst_a collided with __inst_b in $T82_INSTA_OBJ" >&2
         exit 1
     fi
 fi
