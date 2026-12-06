@@ -21974,6 +21974,87 @@ if [ "$T86_TNT_WARM_RC" -eq 0 ] || [ "$T86_TNT_WARM" != "$T86_TNT_COLD" ]; then
     exit 1
 fi
 
+# 86r. R7 Blocker 1 regression: package leaking named type var into ctx.subst.tsNamed (`let _pin: a = 1i32`) must not cache/lose binding
+mkdir -p "$T86_ROOT/ntv_pkg/src" "$T86_ROOT/ntv_app/src" "$T86_ROOT/ntv_home"
+cat > "$T86_ROOT/ntv_pkg/sidra.toml" << 'EOF'
+name = "ntvpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/ntv_pkg/src/lib.sdr" << 'EOF'
+pub def seedType(): Int = {
+    let _pin: pinTy = 1i32;
+    0
+}
+EOF
+cat > "$T86_ROOT/ntv_app/sidra.toml" << 'EOF'
+name = "ntv_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+ntvpkg = { path = "../ntv_pkg" }
+EOF
+cat > "$T86_ROOT/ntv_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use ntvpkg.lib.seedType
+pub concept Rank r {
+    def rank(x: r): Int
+}
+instance Rank Int32 {
+    def rank(_) = 32
+}
+instance Rank Int {
+    def rank(_) = 64
+}
+def main(): Void = {
+    let _ = seedType();
+    let stamp: pinTy = 7;
+    printLn(intToStr(rank(stamp)))
+}
+EOF
+(cd "$T86_ROOT/ntv_app" && SIDRA_HOME="$T86_ROOT/ntv_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/ntv_bin")
+assert_eq "p33_named_tyvar_pkg_init" "32" "$("$T86_ROOT/ntv_bin")"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("= 7;", "= 8;"))' "$T86_ROOT/ntv_app/src/main.sdr"
+(cd "$T86_ROOT/ntv_app" && SIDRA_HOME="$T86_ROOT/ntv_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/ntv_bin")
+assert_eq "p33_named_tyvar_pkg_warm" "32" "$("$T86_ROOT/ntv_bin")"
+
+# 86s. R7 Blocker 2 regression: same-package module changing leaked named tyvar (`1i32` -> `1i64`) invalidates entry module
+mkdir -p "$T86_ROOT/ntvm_app/src" "$T86_ROOT/ntvm_home"
+cat > "$T86_ROOT/ntvm_app/sidra.toml" << 'EOF'
+name = "ntvm_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/ntvm_app/src/seed.sdr" << 'EOF'
+pub def seedType(): Int = {
+    let _pin: pinTy = 1i32;
+    0
+}
+EOF
+cat > "$T86_ROOT/ntvm_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use seed.seedType
+pub concept Rank r {
+    def rank(x: r): Int
+}
+instance Rank Int32 {
+    def rank(_) = 32
+}
+instance Rank Int {
+    def rank(_) = 64
+}
+def main(): Void = {
+    let _ = seedType();
+    let stamp: pinTy = 8;
+    printLn(intToStr(rank(stamp)))
+}
+EOF
+(cd "$T86_ROOT/ntvm_app" && SIDRA_HOME="$T86_ROOT/ntvm_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/ntvm_bin")
+assert_eq "p33_named_tyvar_mod_init" "32" "$("$T86_ROOT/ntvm_bin")"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("1i32", "1i64"))' "$T86_ROOT/ntvm_app/src/seed.sdr"
+(cd "$T86_ROOT/ntvm_app" && SIDRA_HOME="$T86_ROOT/ntvm_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/ntvm_bin")
+assert_eq "p33_named_tyvar_mod_warm" "64" "$("$T86_ROOT/ntvm_bin")"
+
 # --no-cache writes zero new .sdrbuild or .ref files into a fresh cache dir
 mkdir -p "$T86_ROOT/nocache_proj/src" "$T86_ROOT/nocache_home"
 cp "$T86_ROOT/app/sidra.toml" "$T86_ROOT/nocache_proj/sidra.toml"
