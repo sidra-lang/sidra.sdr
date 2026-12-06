@@ -19399,5 +19399,133 @@ T78E_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 "$SIDRA_BIN" run --dev --no-cac
 assert_eq "proc_pipe_starvation_p2" "proc_pipe_starvation_ok" "$T78E_OUT"
 fi
 
+# 79. P0/P1 compiler performance invariants: HOF DCE & alias-only non-clone, fast `sidra check` soundness, & parallel multi-target `sidra test`
+cat > "$TMP_DIR/t78_hof_dce.sdr" << 'EOF'
+use std.str.intToStr
+
+data SmallBox {
+    SmallBox(Int),
+}
+
+def aliasOnlyCapture(n: Int): Int = {
+    let a = n + 1;
+    let b = a;
+    let f = (x: Int) -> b + x;
+    f(10) + f(20)
+}
+
+def cpropPrunesOriginal(n: Int): Int = {
+    let bx = SmallBox(n);
+    let run = (k: Int) -> match bx {
+        SmallBox(v) -> v * 3 + k,
+    };
+    run(4)
+}
+
+def main(): Void = {
+    printLn(intToStr(aliasOnlyCapture(5)) + "|" + intToStr(cpropPrunesOriginal(7)))
+}
+EOF
+"$SIDRA_BIN" -e -o "$TMP_DIR/t78_hof_dce.ll" "$TMP_DIR/t78_hof_dce.sdr"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t78_hof_dce$EXE_EXT" "$TMP_DIR/t78_hof_dce.sdr"
+assert_eq "p0_hof_dce_output" "42|25" "$("$TMP_DIR/t78_hof_dce$EXE_EXT")"
+if grep -qE '^define .*@"?aliasOnlyCapture\.inner\.closure\..*\$cprop\$' "$TMP_DIR/t78_hof_dce.ll"; then
+    echo "FAIL [p0_hof_alias_no_cprop]: plain alias capture should not synthesize \$cprop\$ clone" >&2
+    exit 1
+fi
+if grep -qE '^define .*@"?cpropPrunesOriginal\.inner\.closure\..*\(' "$TMP_DIR/t78_hof_dce.ll"; then
+    echo "FAIL [p0_hof_dead_closure_pruned]: dead pre-inlined closure should be pruned from IR" >&2
+    exit 1
+fi
+
+# 78b. Fast `sidra check` must still reject local/extern-ptr fnPtrTyped and unannotated non-Send global in spawn
+cat > "$TMP_DIR/t78_bad_local_fp.sdr" << 'EOF'
+use sys.ffi.fnPtrTyped
+def main(): Void = {
+    let f = (x: Int) -> x + 1;
+    let _ = fnPtrTyped(f);
+    ()
+}
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t78_bad_local_fp.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p0_check_local_fnptr]: sidra check must reject fnPtrTyped on local closure" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t78_bad_ext_fp.sdr" << 'EOF'
+use sys.ffi.fnPtrTyped
+extern ptr def dynCb(fp: Ptr, x: Int): Int
+def main(): Void = {
+    let _ = fnPtrTyped(dynCb);
+    ()
+}
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t78_bad_ext_fp.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p0_check_extern_ptr_fnptr]: sidra check must reject fnPtrTyped on extern ptr" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t78_bad_spawn_global.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def gMut = cell 1
+def touchG1(): Int = @gMut
+def touchG2(): Int = touchG1()
+def main(): Void = {
+    let t = spawn(() -> touchG2());
+    let _ = await(t);
+    ()
+}
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t78_bad_spawn_global.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p0_check_spawn_nonsend_global]: sidra check must reject spawn accessing transitive non-Send global" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t78_bad_partab.sdr" << 'EOF'
+def main(): Void = {
+    let c = cell 1;
+    let _ = parTabulate(4, (i) -> @c + i);
+    ()
+}
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t78_bad_partab.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p0_check_partab_nonsend]: sidra check must reject parTabulate capturing non-Send cell" >&2
+    exit 1
+fi
+
+# 78c. Parallel multi-target `sidra test` (deterministic ordered stdout + failure propagation)
+T78_PROJ="$TMP_DIR/t78_par_tests"
+mkdir -p "$T78_PROJ/src" "$T78_PROJ/tests"
+cat > "$T78_PROJ/sidra.toml" << 'EOF'
+name = "t78_par_tests"
+version = "0.1.0"
+tests = ["tests/t1.sdr", "tests/t2.sdr", "tests/t3.sdr", "tests/t4.sdr"]
+EOF
+cat > "$T78_PROJ/src/lib.sdr" << 'EOF'
+pub def addOne(x: Int): Int = x + 1
+EOF
+for ti in 1 2 3 4; do
+cat > "$T78_PROJ/tests/t${ti}.sdr" << EOF
+use std.str.intToStr
+use t78_par_tests.lib.addOne
+def main(): Void = printLn("T${ti}:" + intToStr(addOne(${ti})))
+EOF
+done
+ABS_SIDRA_78="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_78="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+T78_PAR_OUT="$(cd "$T78_PROJ" && "$ABS_SIDRA_78" test --dev --runtime "$ABS_RT_78")"
+T78_PAR_LINES="$(printf '%s\n' "$T78_PAR_OUT" | grep '^T[1-4]:' | tr '\n' '|')"
+assert_eq "p1_parallel_cmd_test_order" "T1:2|T2:3|T3:4|T4:5|" "$T78_PAR_LINES"
+
+cat > "$T78_PROJ/tests/t3.sdr" << 'EOF'
+def main(): Void = panic("intentional t3 failure")
+EOF
+if (cd "$T78_PROJ" && "$ABS_SIDRA_78" test --dev --runtime "$ABS_RT_78" >/dev/null 2>&1); then
+    echo "FAIL [p1_parallel_cmd_test_fail_prop]: expected failing test target t3 to fail sidra test" >&2
+    exit 1
+fi
+echo "PASS [compiler_p0_p1_invariants]: HOF DCE/alias-no-clone, fast sidra check soundness, and parallel multi-target sidra test verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
