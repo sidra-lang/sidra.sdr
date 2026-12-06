@@ -1284,9 +1284,9 @@ def lowerTargetCoreForEmit(
     let inf = inferProgram(rawDefs)?;
     let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> @gOptLevel };
     let cm = @gContractMode;
-    // WasmGC and JS do not consume native stack/region escape plans; only run escape analysis when dumping Core IR.
-    let needEscape = match dumpCoreOpt { Some(_) -> true, None -> false };
-    let coreProg = lowerToCoreOptModeCompact(inf, needEscape, effOpt != "0" && cm != "keep", compactOpt, cm)?;
+    // WasmGC and JS do not consume native stack/region escape plans (and skipping escape keeps
+    // `--dump-core` faithful to the exact lowered Core program without altering tail-rec lowering).
+    let coreProg = lowerToCoreOptModeCompact(inf, false, effOpt != "0" && cm != "keep", compactOpt, cm)?;
     maybeDumpCoreIr(coreProg, dumpCoreOpt)?;
     let effExports = match tc.tcExports {
         Nil -> collectRootPubFnNames(rawDefs, coreProg),
@@ -1321,51 +1321,186 @@ def gluePathForWasmOut(outWasm: String, ext: String): String = {
     else outWasm + ext
 }
 
-def hasWasmMagic(path: String): Bool = match readFile(path) {
-    Ok(b) ->
-        strLen(b) >= 8
-        && strByteAt(b, 0) == 0
-        && strByteAt(b, 1) == 97
-        && strByteAt(b, 2) == 115
-        && strByteAt(b, 3) == 109,
-    Err(_) -> false,
+def wasmReadUleb32(s: String, start: Int, endPos: Int): Option (Int, Int) = {
+    let pos = cell start;
+    let res = cell 0;
+    let shift = cell 0;
+    let done = cell false;
+    let bad = cell false;
+    while (!@done && !@bad) {
+        let p = @pos;
+        if (p >= endPos || @shift >= 35) {
+            bad <- true
+        } else {
+            let b = strByteAt(s, p) & 255;
+            pos <- p + 1;
+            if (@shift == 28 && (b & 240) != 0) {
+                bad <- true
+            } else {
+                res <- @res | ((b & 127) << @shift);
+                if ((b & 128) == 0) done <- true
+                else shift <- @shift + 7
+            }
+        }
+    };
+    if (@bad) None else Some((@res, @pos))
 }
 
-def maybeOptimizeWasmBinary(outWasmPath: String, effOpt: String): Void =
-    if (effOpt != "0") {
-        match searchPathForExec("wasm-opt") {
-            None -> (),
-            Some(wopt) -> {
-                let inAbs = absPath(outWasmPath);
-                let tmpOpt = inAbs + ".opt." + intToStr(currentPid()) + ".wasm";
-                let optFlag = if (effOpt == "s" || effOpt == "z") "-Oz" else "-Os";
-                let args = [
-                    optFlag,
-                    "--enable-gc",
-                    "--enable-reference-types",
-                    "--enable-multivalue",
-                    "--enable-sign-ext",
-                    "--enable-bulk-memory",
-                    "--enable-nontrapping-float-to-int",
-                    inAbs,
-                    "-o",
-                    tmpOpt
-                ];
-                let ok = match procRun(command(wopt, args)) {
-                    Ok(res) -> match res.status { Exited(0) -> true, _ -> false },
-                    Err(_) -> false,
-                };
-                if (ok && fileExists(tmpOpt) && hasWasmMagic(tmpOpt)) {
-                    if (!renameOk(tmpOpt, inAbs)) {
-                        let _ = removeFile(tmpOpt);
-                        ()
-                    }
-                } else {
-                    let _ = removeFile(tmpOpt);
-                    ()
+def parseWasmExportSection(s: String, start: Int, endPos: Int): Option (List (String, Int)) =
+    match wasmReadUleb32(s, start, endPos) {
+        None -> None,
+        Some((count, p0)) -> {
+            let pos = cell p0;
+            let i = cell 0;
+            let bad = cell false;
+            let outRev: Cell (List (String, Int)) = cell Nil;
+            while (!@bad && @i < count) {
+                match wasmReadUleb32(s, @pos, endPos) {
+                    None -> bad <- true,
+                    Some((nlen, p1)) ->
+                        if (nlen < 0 || p1 + nlen >= endPos) {
+                            bad <- true
+                        } else {
+                            let nm = strSlice(s, p1, p1 + nlen);
+                            let kind = strByteAt(s, p1 + nlen) & 255;
+                            if (kind > 4) {
+                                bad <- true
+                            } else match wasmReadUleb32(s, p1 + nlen + 1, endPos) {
+                                None -> bad <- true,
+                                Some((_, p2)) -> {
+                                    outRev <- Cons((nm, kind), @outRev);
+                                    pos <- p2;
+                                    i <- @i + 1
+                                },
+                            }
+                        },
                 }
-            },
-        }
+            };
+            if (@bad || @pos != endPos) None else Some(listRev(@outRev))
+        },
+    }
+
+def wasmSectionOrderRank(sid: Int): Int =
+    if (sid == 12) 10
+    else if (sid == 10) 11
+    else if (sid == 11) 12
+    else sid
+
+def parseWasmBinaryExports(s: String): Option (Bool, List (String, Int)) = {
+    let n = strLen(s);
+    let headerOk =
+        n >= 8
+        && strByteAt(s, 0) == 0
+        && strByteAt(s, 1) == 97
+        && strByteAt(s, 2) == 115
+        && strByteAt(s, 3) == 109
+        && strByteAt(s, 4) == 1
+        && strByteAt(s, 5) == 0
+        && strByteAt(s, 6) == 0
+        && strByteAt(s, 7) == 0;
+    if (!headerOk) None
+    else {
+        let pos = cell 8;
+        let lastRank = cell 0;
+        let bad = cell false;
+        let hasCode = cell false;
+        let exportsAcc: Cell (List (String, Int)) = cell Nil;
+        while (!@bad && @pos < n) {
+            let sid = strByteAt(s, @pos) & 255;
+            pos <- @pos + 1;
+            if (sid > 12) {
+                bad <- true
+            } else {
+                if (sid != 0) {
+                    let rank = wasmSectionOrderRank(sid);
+                    if (rank <= @lastRank) bad <- true
+                    else lastRank <- rank
+                };
+                if (!@bad) {
+                    match wasmReadUleb32(s, @pos, n) {
+                        None -> bad <- true,
+                        Some((slen, secStart)) ->
+                            if (slen < 0 || slen > n - secStart) {
+                                bad <- true
+                            } else {
+                                let secEnd = secStart + slen;
+                                if (sid == 7) {
+                                    match parseWasmExportSection(s, secStart, secEnd) {
+                                        Some(es) -> exportsAcc <- es,
+                                        None -> bad <- true,
+                                    }
+                                } else if (sid == 10) {
+                                    hasCode <- true
+                                };
+                                pos <- secEnd
+                            },
+                    }
+                }
+            }
+        };
+        if (@bad || @pos != n) None else Some((@hasCode, @exportsAcc))
+    }
+}
+
+def validateOptimizedWasm(origBuf: std.bytes.Bytes, optBytes: String): Bool =
+    match (parseWasmBinaryExports(bytesToString(origBuf)), parseWasmBinaryExports(optBytes)) {
+        (Some((origHasCode, origExps)), Some((optHasCode, optExps))) ->
+            (!origHasCode || optHasCode)
+            && all(origExps, ((nm, kind)) ->
+                any(optExps, ((nm2, kind2)) -> nm2 == nm && kind2 == kind)
+            ),
+        _ -> false,
+    }
+
+def maybeOptimizeWasmBuf(wasmBuf: std.bytes.Bytes, outWasmPath: String, effOpt: String): Option String =
+    if (effOpt == "0") None
+    else match searchPathForExec("wasm-opt") {
+        None -> None,
+        Some(wopt) -> {
+            let inAbs = absPath(outWasmPath);
+            let uniq = intToStr(currentPid()) + "_" + intToStr(nowMs());
+            let tmpIn = inAbs + ".in." + uniq + ".wasm";
+            let tmpOpt = inAbs + ".opt." + uniq + ".wasm";
+            match writeWasmGcBinary(tmpIn, wasmBuf) {
+                Err(_) -> {
+                    let _ = removeFile(tmpIn);
+                    None
+                },
+                Ok(_) -> {
+                    let optFlag = if (effOpt == "s" || effOpt == "z") "-Oz" else "-Os";
+                    let args = [
+                        optFlag,
+                        "--enable-gc",
+                        "--enable-reference-types",
+                        "--enable-tail-call",
+                        "--enable-simd",
+                        "--enable-multivalue",
+                        "--enable-sign-ext",
+                        "--enable-bulk-memory",
+                        "--enable-nontrapping-float-to-int",
+                        tmpIn,
+                        "-o",
+                        tmpOpt
+                    ];
+                    let ok = match procRun(command(wopt, args)) {
+                        Ok(res) -> match res.status { Exited(0) -> true, _ -> false },
+                        Err(_) -> false,
+                    };
+                    let resOpt =
+                        if (ok && fileExists(tmpOpt)) {
+                            match readFile(tmpOpt) {
+                                Ok(optBytes) ->
+                                    if (validateOptimizedWasm(wasmBuf, optBytes)) Some(optBytes)
+                                    else None,
+                                Err(_) -> None,
+                            }
+                        } else None;
+                    let _ = removeFile(tmpIn);
+                    let _ = removeFile(tmpOpt);
+                    resOpt
+                },
+            }
+        },
     }
 
 def compileWithPkgSpecsToWasmGc(
@@ -1380,8 +1515,10 @@ def compileWithPkgSpecsToWasmGc(
 ): Result Void String = {
     let (coreProg, effExports, effOpt) = lowerTargetCoreForEmit(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths, dumpCoreOpt, tc, true)?;
     let wasmBuf = emitProgramWasmGc(coreProg, effExports, tc.tcOwnsMain)?;
-    writeWasmGcBinary(outWasmPath, wasmBuf)?;
-    maybeOptimizeWasmBinary(outWasmPath, effOpt);
+    match maybeOptimizeWasmBuf(wasmBuf, outWasmPath, effOpt) {
+        Some(optBytes) -> writeFile(outWasmPath, optBytes)?,
+        None -> writeWasmGcBinary(outWasmPath, wasmBuf)?,
+    };
     let glueJs = emitProgramWasmGcGlue(coreProg, pathBasename(outWasmPath), effExports, tc.tcOwnsMain);
     writeFile(gluePathForWasmOut(outWasmPath, ".mjs"), glueJs)?;
     if (tc.tcEmitDts) {
