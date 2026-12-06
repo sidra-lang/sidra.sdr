@@ -19709,7 +19709,8 @@ def main(): Void = {
     let samples = [
         "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh",
         "abcdefghi", "0123456789abcdef", "0123456789abcdefg",
-        "codegen.wasmgc.glue.emitProgramWasmGcDts"
+        "codegen.wasmgc.glue.emitProgramWasmGcDts",
+        "abc💡X", "💡", "a💡bc💡d", "中文测试12345"
     ];
     let cur = cell samples;
     while (match @cur { Nil -> false, _ -> true }) {
@@ -19737,7 +19738,94 @@ T80_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DI
 assert_eq "p21_hash_map_tysubst_dev" "39|36|-1|42|1" "$T80_OUT"
 T80_OPT_OUT="$("$SIDRA_BIN" run --release --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t80_hash_and_subst.sdr")"
 assert_eq "p21_hash_map_tysubst_rel" "39|36|-1|42|1" "$T80_OPT_OUT"
-echo "PASS [p21_hot_paths]: 4-byte unrolled hashString exact FNV-1a parity, Map cap-8, & TySubst UIP/FunDep verified"
+
+T80_UNIT="$TMP_DIR/t80_tysubst_unit"
+rm -rf "$T80_UNIT"
+mkdir -p "$T80_UNIT/src/infer"
+cp src/ast.sdr "$T80_UNIT/src/ast.sdr"
+cp src/diag.sdr "$T80_UNIT/src/diag.sdr"
+cp src/infer/unify.sdr "$T80_UNIT/src/infer/unify.sdr"
+cat > "$T80_UNIT/src/parser.sdr" << 'EOF'
+use ast.{Scheme, ScmMono, TyVoid}
+pub def parseTypeSchemeFromStr(_: String): Scheme = ScmMono(TyVoid)
+EOF
+cat > "$T80_UNIT/sidra.toml" << 'EOF'
+name = "t80_unit"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T80_UNIT/src/main.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.list.{listMap}
+use std.control.forEach
+use std.str.intToStr
+use ast.{Type, TyVoid, TyCon}
+use infer.unify.{TySubst, tySubstNew, tySubstWithCap, substGet, substInsert, substRemove, substLen}
+
+def tyTag(opt: Option Type): String = match opt {
+    None -> "None",
+    Some(TyVoid) -> "Void",
+    Some(TyCon(n)) -> n,
+    Some(_) -> "Other",
+}
+
+def checkMode(sub: TySubst): String = {
+    // Non-collision between canonical `.1` and leading-zero `.01`, plus `.0`, `.$m0`, `.$m1`, and boundary `2000000`/`2000001`.
+    substInsert(sub, ".1", TyCon("Int"));
+    substInsert(sub, ".01", TyCon("String"));
+    substInsert(sub, ".0", TyCon("Bool"));
+    substInsert(sub, ".$m0", TyCon("Local"));
+    substInsert(sub, ".$m1", TyCon("Shared"));
+    substInsert(sub, ".2000000", TyCon("MaxFlat"));
+    substInsert(sub, ".2000001", TyCon("Fallback"));
+    if (substLen(sub) != 7) panic("len after 7 inserts");
+
+    // Overwrite does not double-count
+    substInsert(sub, ".1", TyCon("Float"));
+    if (substLen(sub) != 7) panic("len after overwrite");
+
+    // Duplicate remove only decrements once
+    substRemove(sub, ".2000000");
+    substRemove(sub, ".2000000");
+    substRemove(sub, ".2000001");
+    substRemove(sub, ".2000001");
+    if (substLen(sub) != 5) panic("len after dup remove");
+
+    // Snapshot & double-restore
+    let tracked = [".1", ".01", ".$m1", ".99"];
+    let snap = listMap(tracked, v -> (v, substGet(sub, v)));
+    substInsert(sub, ".1", TyVoid);
+    substInsert(sub, ".99", TyCon("Temp"));
+    substRemove(sub, ".01");
+    if (substLen(sub) != 5) panic("len after mutate");
+
+    let restore = () -> forEach(snap, ((v, oldOpt)) -> match oldOpt {
+        Some(t) -> substInsert(sub, v, t),
+        None -> substRemove(sub, v),
+    });
+    restore();
+    restore();
+    if (substLen(sub) != 5) panic("len after double restore");
+    if (tyTag(substGet(sub, ".1")) != "Float") panic("restore .1");
+    if (tyTag(substGet(sub, ".01")) != "String") panic("restore .01");
+    if (tyTag(substGet(sub, ".$m1")) != "Shared") panic("restore .$m1");
+    if (tyTag(substGet(sub, ".99")) != "None") panic("restore .99");
+    if (tyTag(substGet(sub, ".0")) != "Bool") panic("keep .0");
+    if (tyTag(substGet(sub, ".$m0")) != "Local") panic("keep .$m0");
+    intToStr(substLen(sub))
+}
+
+def main(): Void = {
+    let d = checkMode(tySubstWithCap(8));
+    let s = checkMode(tySubstNew());
+    printLn(d + "|" + s)
+}
+EOF
+ABS_SIDRA_80="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_80="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+T80_SUB_OUT="$(cd "$T80_UNIT" && "$ABS_SIDRA_80" run --dev --no-cache --runtime "$ABS_RT_80")"
+assert_eq "p21_tysubst_unit_dense_sparse" "5|5" "$T80_SUB_OUT"
+echo "PASS [p21_hot_paths]: 4-byte unrolled UTF-8 hashString parity, Map cap-8, & dense/sparse TySubst rollback/boundary invariants verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
