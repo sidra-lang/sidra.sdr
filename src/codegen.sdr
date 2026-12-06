@@ -2008,6 +2008,7 @@ data CguPlanBucket {
         cpbName: String,
         cpbFns: List String,
         cpbWeight: Int,
+        cpbIsBoot: Bool,
     },
 }
 
@@ -2191,7 +2192,8 @@ pub def emitProgramLlvmIrCgusStream(
             else 1;
         // Pass 1: estimate per-user-module weight so large modules keep dedicated CGUs (avoiding
         // `-O2` straggler collisions) while tiny modules coalesce deterministically into 6 buckets
-        // (cutting cold `clang` spawn overhead while preserving single-module `cgu_miss=1`).
+        // (cutting cold `clang` spawn overhead; steady-state edits that keep bucket assignment
+        // unchanged yield `cgu_miss=1`).
         let userModWeights: Map String Int = mapNew();
         let fnWeights: Map String Int = mapNew();
         forEach(prog.coreFnNames, fnm -> {
@@ -2213,13 +2215,15 @@ pub def emitProgramLlvmIrCgusStream(
         let bucketNamesRev = cell Nil;
         forEach(prog.coreFnNames, fnm -> {
             if (fnm != "main") {
+                // Keep user module keys (`mod:<name>`) strictly disjoint from synthetic shard keys
+                // (`$small_<n>`, `__mono_*`, `__stdlib_*`, `__inst`, `__root`, `__boot`).
                 let b = match cguUserModKey(fnm) {
                     Some(m) ->
                         if (coalesceSmallMods) {
                             let mw = match mapGet(userModWeights, m) { Some(v) -> v, None -> 0 };
-                            if (mw < 8000) "__small_" + intToStr(cguHashStr(m) % 6)
-                            else m
-                        } else m,
+                            if (mw < 8000) "$small_" + intToStr(cguHashStr(m) % 6)
+                            else "mod:" + m
+                        } else "mod:" + m,
                     None -> cguBucketForFn(fnm, monoShards, 0),
                 };
                 let fw = match mapGet(fnWeights, fnm) { Some(v) -> v, None -> 4 };
@@ -2237,29 +2241,38 @@ pub def emitProgramLlvmIrCgusStream(
         let sortedBucketNames = sortUniqueStrings(@bucketNamesRev);
         if (listLen(sortedBucketNames) <= 1) emitSingle()
         else {
-            let rawBuckets = listMap(sortedBucketNames, bName -> {
+            let bootMainW = match mapGet(prog.coreFns, "main") {
+                Some(fd) -> 4 + estimateTermWeight(fd.fnBody),
+                None -> 0,
+            };
+            let bootGlobW = cell 1;
+            forEach(prog.coreGlobals, (g: GlobalValDef) ->
+                bootGlobW <- @bootGlobW + 4 + estimateTermWeight(g.gvInit)
+            );
+            let bootBucket = CguPlanBucket {
+                cpbName: "__boot",
+                cpbFns: Nil,
+                cpbWeight: bootMainW + @bootGlobW,
+                cpbIsBoot: true,
+            };
+            let rawNonBoot = listMap(sortedBucketNames, bName -> {
                 let fnsInBucket = match mapGet(bucketFnsRev, bName) {
                     Some(xs) -> listRev(xs),
                     None -> Nil,
                 };
                 let bw = match mapGet(bucketWeight, bName) { Some(v) -> v, None -> 4 };
-                CguPlanBucket { cpbName: bName, cpbFns: fnsInBucket, cpbWeight: bw }
+                CguPlanBucket { cpbName: bName, cpbFns: fnsInBucket, cpbWeight: bw, cpbIsBoot: false }
             });
-            let workBuckets = sortCguPlanBucketsDesc(rawBuckets);
-            let totalCgus = listLen(workBuckets) + 1;
+            let workBuckets = sortCguPlanBucketsDesc(Cons(bootBucket, rawNonBoot));
+            let totalCgus = listLen(workBuckets);
             let env = initCodegenModuleEnv(prog, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo);
             let keepGoing = cell true;
             forEach(workBuckets, (b: CguPlanBucket) ->
                 if (@keepGoing) {
-                    let cgu = emitSingleCguUnit(b.cpbName, false, b.cpbFns, env);
+                    let cgu = emitSingleCguUnit(b.cpbName, b.cpbIsBoot, b.cpbFns, env);
                     keepGoing <- onCgu(cgu, b.cpbWeight, totalCgus)
                 }
-            );
-            if (@keepGoing) {
-                let bootCgu = emitSingleCguUnit("__boot", true, Nil, env);
-                let _ = onCgu(bootCgu, 1 + listLen(prog.coreGlobals) * 4, totalCgus);
-                ()
-            }
+            )
         }
     }
 }
@@ -2273,13 +2286,18 @@ pub def emitProgramLlvmIrCgusForTargetDebug(
     bootSymOpt: Option String,
     debugInfo: Bool
 ): List CguIr = {
-    let outCgusRev = cell Nil;
+    let nonBootRev = cell Nil;
+    let bootOpt: Cell (Option CguIr) = cell None;
     emitProgramLlvmIrCgusStream(
         prog, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo, false,
         (cgu, _, _) -> {
-            outCgusRev <- Cons(cgu, @outCgusRev);
+            if (cgu.cguName == "__boot") bootOpt <- Some(cgu)
+            else nonBootRev <- Cons(cgu, @nonBootRev);
             true
         }
     );
-    listRev(@outCgusRev)
+    match @bootOpt {
+        Some(bc) -> listRev(Cons(bc, @nonBootRev)),
+        None -> listRev(@nonBootRev),
+    }
 }

@@ -20001,7 +20001,139 @@ EOF
         fi
     done
 fi
-echo "PASS [p22_cgu_stream_and_coalesce]: streaming pipelined CGU emit/clang, small-module coalescing, cgu_miss=1 & failure cleanup verified"
+# 82e. Disjoint keys: large user module named `__small_0` gets its own dedicated CGU (no collision with synthetic `$small_0`)
+T82_COL="$TMP_DIR/t82_small0_col"
+rm -rf "$T82_COL"
+mkdir -p "$T82_COL/src"
+cat > "$T82_COL/sidra.toml" << 'EOF'
+name = "t82_small0_col"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+T82_COL_USES="use __small_0.big_fn
+"
+T82_COL_SUM="big_fn(1)"
+for T82_I in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    cat > "$T82_COL/src/m${T82_I}.sdr" << EOF
+pub def f${T82_I}(x: Int): Int = x + ${T82_I}
+pub def g${T82_I}(x: Int): Int = f${T82_I}(x) * 2
+EOF
+    T82_COL_USES="${T82_COL_USES}use m${T82_I}.g${T82_I}
+"
+    T82_COL_SUM="${T82_COL_SUM} + g${T82_I}(1)"
+done
+{
+    printf 'pub def big_fn(x: Int): Int = {\n    let acc = cell x;\n'
+    T82_K=0
+    while [ "$T82_K" -lt 1600 ]; do
+        printf '    acc <- @acc + 1;\n'
+        T82_K=$((T82_K + 1))
+    done
+    printf '    @acc\n}\n'
+} > "$T82_COL/src/__small_0.sdr"
+cat > "$T82_COL/src/main.sdr" << EOF
+use std.str.intToStr
+${T82_COL_USES}
+def main(): Void = printLn(intToStr(${T82_COL_SUM}))
+EOF
+T82_COL_BUILD="$(cd "$T82_COL" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+assert_eq "p22_small0_collision_out" "1871" "$("$T82_COL/build/t82_small0_col")"
+if [ "$IS_WIN" -eq 0 ] && command -v nm >/dev/null 2>&1; then
+    T82_BIG_OBJ=""
+    for T82_O in "$T82_COL/build/cache/cgu"/*.o; do
+        if nm -g "$T82_O" 2>/dev/null | grep -E " [Tt] .*__small_0\.big_fn" >/dev/null 2>&1; then
+            T82_BIG_OBJ="$T82_O"
+            break
+        fi
+    done
+    if [ -z "$T82_BIG_OBJ" ]; then
+        echo "FAIL [p22_small0_dedicated_obj]: could not locate object defining __small_0.big_fn" >&2
+        exit 1
+    fi
+    if nm -g "$T82_BIG_OBJ" 2>/dev/null | grep -E " [Tt] .*(m[0-9]+\.f[0-9]+|m[0-9]+\.g[0-9]+)" >/dev/null 2>&1; then
+        echo "FAIL [p22_small0_dedicated_obj]: large module __small_0 collided with small modules in $T82_BIG_OBJ" >&2
+        exit 1
+    fi
+fi
+
+# 82f. Weight threshold promotion (mw < 8000 -> >= 8000) re-buckets cleanly, then steady-state edit yields cgu_miss=1
+{
+    printf 'pub def f3(x: Int): Int = {\n    let acc = cell (x + 13);\n'
+    T82_K=0
+    while [ "$T82_K" -lt 1600 ]; do
+        printf '    acc <- @acc + 0;\n'
+        T82_K=$((T82_K + 1))
+    done
+    printf '    @acc\n}\n'
+    printf 'pub def g3(x: Int): Int = f3(x) * 2\n'
+} > "$T82_PROJ/src/m3.sdr"
+T82_PROMO="$(cd "$T82_PROJ" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+assert_eq "p22_promo_output" "324" "$("$T82_PROJ/build/t82_cgu_stream")"
+if ! printf '%s\n' "$T82_PROMO" | grep -q "cgu_miss=2 "; then
+    echo "FAIL [p22_promo_miss2]: expected cgu_miss=2 when m3 crosses weight threshold, got: $T82_PROMO" >&2
+    exit 1
+fi
+{
+    printf 'pub def f3(x: Int): Int = {\n    let acc = cell (x + 14);\n'
+    T82_K=0
+    while [ "$T82_K" -lt 1600 ]; do
+        printf '    acc <- @acc + 0;\n'
+        T82_K=$((T82_K + 1))
+    done
+    printf '    @acc\n}\n'
+    printf 'pub def g3(x: Int): Int = f3(x) * 2\n'
+} > "$T82_PROJ/src/m3.sdr"
+T82_STEADY="$(cd "$T82_PROJ" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+assert_eq "p22_promo_steady_output" "326" "$("$T82_PROJ/build/t82_cgu_stream")"
+if ! printf '%s\n' "$T82_STEADY" | grep -q "cgu_miss=1 "; then
+    echo "FAIL [p22_promo_steady_miss1]: expected cgu_miss=1 on steady-state large module edit, got: $T82_STEADY" >&2
+    exit 1
+fi
+
+# 82g. Crossing the 12 -> 13 module coalescing threshold transitions cleanly with exact output
+T82_THR="$TMP_DIR/t82_mod13_thr"
+rm -rf "$T82_THR"
+mkdir -p "$T82_THR/src"
+cat > "$T82_THR/sidra.toml" << 'EOF'
+name = "t82_mod13_thr"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+T82_T12_USES=""
+T82_T12_SUM="0"
+for T82_I in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
+    cat > "$T82_THR/src/k${T82_I}.sdr" << EOF
+pub def h${T82_I}(x: Int): Int = x + ${T82_I}
+pub def j${T82_I}(x: Int): Int = h${T82_I}(x) * 2
+EOF
+    if [ "$T82_I" -le 12 ]; then
+        T82_T12_USES="${T82_T12_USES}use k${T82_I}.j${T82_I}
+"
+        T82_T12_SUM="${T82_T12_SUM} + j${T82_I}(1)"
+    fi
+done
+cat > "$T82_THR/src/main.sdr" << EOF
+use std.str.intToStr
+${T82_T12_USES}
+def main(): Void = printLn(intToStr(${T82_T12_SUM}))
+EOF
+T82_12_OUT="$(cd "$T82_THR" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+assert_eq "p22_mod12_output" "180" "$("$T82_THR/build/t82_mod13_thr")"
+T82_12_TOT="$(printf '%s\n' "$T82_12_OUT" | sed -n 's/.*cgu_total=\([0-9]*\).*/\1/p' | tail -n 1)"
+cat > "$T82_THR/src/main.sdr" << EOF
+use std.str.intToStr
+${T82_T12_USES}
+use k13.j13
+def main(): Void = printLn(intToStr(${T82_T12_SUM} + j13(1)))
+EOF
+T82_13_OUT="$(cd "$T82_THR" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+assert_eq "p22_mod13_output" "208" "$("$T82_THR/build/t82_mod13_thr")"
+T82_13_TOT="$(printf '%s\n' "$T82_13_OUT" | sed -n 's/.*cgu_total=\([0-9]*\).*/\1/p' | tail -n 1)"
+if [ -z "$T82_12_TOT" ] || [ -z "$T82_13_TOT" ] || [ "$T82_13_TOT" -ge "$T82_12_TOT" ]; then
+    echo "FAIL [p22_mod13_coalesce_transition]: expected cgu_total to drop when crossing 12->13 modules ($T82_12_TOT -> $T82_13_TOT)" >&2
+    exit 1
+fi
+echo "PASS [p22_cgu_stream_and_coalesce]: streaming pipelined CGU emit/clang, disjoint keys, threshold transition, cgu_miss=1 & failure cleanup verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
