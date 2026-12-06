@@ -5,13 +5,14 @@ use std.option.{Option, Some, None, mapOption, unwrapOr}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.control.{Foldable, Lookup, lookup, forEach, tryForEach, tryMap, foldl, any, all, findMap}
-use std.vec.{Vec, vecNew, vecLen, vecPush, vecGetOr}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGetOr, vecToList}
+use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
 use std.str.{intToStr, strJoin, strStartsWith, strContains}
 use ast.{
-    Span,
+    Span, MkSpan,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    isModeVarName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, assocLookup, findStrIndex, forEachZip, tryZipForEach, typeToString, prettySymbolName, typesEqual,
+    isModeVarName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, sortUniqueStrings, assocLookup, findStrIndex, forEachZip, tryZipForEach, typeToString, prettySymbolName, typesEqual,
     ConstraintSpec, MkConstraint,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
@@ -36,7 +37,7 @@ use ast.{
     Plate, eachChild, anyChild, tryEachChild, mapChildren
 }
 use diag.{
-    formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagGetFile, diagEmitWarn, diagWarnSeq,
+    formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagGetFile, diagEmitWarn, diagWarnSeq, diagRestoreWarnSeq,
     diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings
 }
 use builtins.{isImpureContractPrim, isMutableAllocCallee, isCFnPtrTypedIntrinsic}
@@ -2099,22 +2100,51 @@ def collectDirectImpurityAndCalls(
     _ -> eachChild(f, c -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, c, bound, isImpure, callees)),
 }
 
-def buildImpureFnSet(ctx: InferCtx, userDefs: Map String Bool, valMethods: Map String Bool, topVals: Map String Bool, defs: List Def): Map String Bool = {
+def buildImpureFnSetWithCache(
+    ctx: InferCtx,
+    userDefs: Map String Bool,
+    valMethods: Map String Bool,
+    topVals: Map String Bool,
+    defs: List Def,
+    skipDefs: Map String Bool,
+    ccOpt: Option CheckCacheCtx
+): Map String Bool = {
     let impure: Map String Bool = mapNew();
     let fnNamesRev: Cell (List String) = cell Nil;
     let callGraph: Map String (List String) = mapNew();
     forEach(defs, (d: Def) -> match d.item {
         ItExtern(_, _, _, _) -> mapInsert(impure, d.ident, true),
         ItForm(f) -> {
-            let imp = cell false;
-            let cs: Cell (List String) = cell Nil;
-            match f.node {
-                ExAbs(ps, _, bd) -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, bd, extendBoundWithVarDecls(ps, Nil), imp, cs),
-                _ -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, f, Nil, imp, cs),
-            };
-            if (@imp) { mapInsert(impure, d.ident, true) };
-            mapInsert(callGraph, d.ident, @cs);
-            fnNamesRev <- Cons(d.ident, @fnNamesRev)
+            let cachedOpt =
+                if (mapContains(skipDefs, d.ident)) match ccOpt {
+                    Some(cc) -> mapGet(cc.ccSkipPurity, d.ident),
+                    None -> None,
+                } else None;
+            match cachedOpt {
+                Some((cImp, cCallees)) -> {
+                    if (cImp) { mapInsert(impure, d.ident, true) };
+                    mapInsert(callGraph, d.ident, cCallees);
+                    fnNamesRev <- Cons(d.ident, @fnNamesRev)
+                },
+                None -> {
+                    let imp = cell false;
+                    let cs: Cell (List String) = cell Nil;
+                    match f.node {
+                        ExAbs(ps, _, bd) -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, bd, extendBoundWithVarDecls(ps, Nil), imp, cs),
+                        _ -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, f, Nil, imp, cs),
+                    };
+                    if (@imp) { mapInsert(impure, d.ident, true) };
+                    mapInsert(callGraph, d.ident, @cs);
+                    fnNamesRev <- Cons(d.ident, @fnNamesRev);
+                    forEach(ccOpt, (cc: CheckCacheCtx) ->
+                        forEach(mapGet(cc.ccFilePkgTags, d.dpos.fileId), pt ->
+                            if (mapContains(cc.ccWatchPkgs, pt)) {
+                                mapInsert(cc.ccRecordedPurity, d.ident, (@imp, sortUniqueStrings(@cs)))
+                            }
+                        )
+                    )
+                },
+            }
         },
         _ -> (),
     });
@@ -2494,7 +2524,7 @@ def checkContractExprCtx(
     _ -> tryEachChild(f, c -> checkContractExprCtx(env, entryVars, mode, bound, c)),
 }
 
-def checkAllContractPurityWithSkip(ctx: InferCtx, defs: List Def, skipDefs: Map String Bool): Result Void String = {
+def checkAllContractPurityWithCache(ctx: InferCtx, defs: List Def, skipDefs: Map String Bool, ccOpt: Option CheckCacheCtx): Result Void String = {
     let userDefs: Map String Bool = mapNew();
     let topVals: Map String Bool = mapNew();
     forEach(defs, (d: Def) -> match d.item {
@@ -2509,7 +2539,7 @@ def checkAllContractPurityWithSkip(ctx: InferCtx, defs: List Def, skipDefs: Map 
         _ -> (),
     });
     let valMethods = buildConceptValueMethodSet(ctx, userDefs);
-    let impure = buildImpureFnSet(ctx, userDefs, valMethods, topVals, defs);
+    let impure = buildImpureFnSetWithCache(ctx, userDefs, valMethods, topVals, defs, skipDefs, ccOpt);
     tryForEach(defs, (d: Def) -> match d.item {
         ItForm(f) if (!mapContains(skipDefs, d.ident)) -> {
             let env = PurityEnv {
@@ -3290,13 +3320,92 @@ def rewriteDefsScriptMainResToOpt(defs: List Def): List Def =
 pub data CheckCacheCtx {
     MkCheckCacheCtx {
         ccFilePkgTags: Map Int String,
+        ccOnInstancesReady: String -> Void,
         ccSkipDefs: Map String Bool,
+        ccSkipPurity: Map String (Bool, List String),
         ccSkipConceptFiles: Map Int Bool,
         ccWatchPkgs: Map String Bool,
         ccPkgHasUnann: Map String Bool,
         ccRecordedDefs: Map String (Cell (List String)),
+        ccRecordedPurity: Map String (Bool, List String),
         ccConceptClean: Map String (Cell Bool),
+        ccDidObserve: Cell Bool,
     },
+}
+
+def pushLenTagged(b: std.bytes.Bytes, s: String): Void = {
+    bytesPushStr(b, intToStr(strLen(s)));
+    bytesPushByte(b, 58);
+    bytesPushStr(b, s);
+    bytesPushByte(b, 59)
+}
+
+def encodeTypeStruct(b: std.bytes.Bytes, ty: Type): Void = match ty {
+    TyVoid -> bytesPushStr(b, "V;"),
+    TyVar(v) -> { bytesPushStr(b, "X"); pushLenTagged(b, v) },
+    TyCon(n) -> { bytesPushStr(b, "C"); pushLenTagged(b, n) },
+    TyArr(mo, ps, r) -> {
+        bytesPushStr(b, "A(");
+        encodeTypeStruct(b, mo);
+        bytesPushStr(b, intToStr(listLen(ps)));
+        bytesPushByte(b, 91);
+        forEach(ps, p -> encodeTypeStruct(b, p));
+        bytesPushByte(b, 93);
+        encodeTypeStruct(b, r);
+        bytesPushByte(b, 41)
+    },
+    TyTuple(ts) -> {
+        bytesPushStr(b, "T");
+        bytesPushStr(b, intToStr(listLen(ts)));
+        bytesPushByte(b, 91);
+        forEach(ts, t -> encodeTypeStruct(b, t));
+        bytesPushByte(b, 93)
+    },
+    TyComp(f, a) -> {
+        bytesPushStr(b, "P(");
+        encodeTypeStruct(b, f);
+        encodeTypeStruct(b, a);
+        bytesPushByte(b, 41)
+    },
+}
+
+def encodeInstanceRegStruct(insts: List InstanceInfo): String = {
+    let encodedRev: Cell (List String) = cell Nil;
+    forEach(insts, (inst: InstanceInfo) -> {
+        let b = bytesNew();
+        pushLenTagged(b, inst.conceptName);
+        bytesPushStr(b, intToStr(listLen(inst.typeParams)));
+        bytesPushByte(b, 91);
+        forEach(inst.typeParams, tp -> pushLenTagged(b, tp));
+        bytesPushByte(b, 93);
+        bytesPushStr(b, intToStr(listLen(inst.constraints)));
+        bytesPushByte(b, 91);
+        forEach(inst.constraints, (c: ConstraintSpec) -> {
+            pushLenTagged(b, c.conceptName);
+            bytesPushStr(b, intToStr(listLen(c.typeArgs)));
+            bytesPushByte(b, 91);
+            forEach(c.typeArgs, a -> encodeTypeStruct(b, a));
+            bytesPushByte(b, 93)
+        });
+        bytesPushByte(b, 93);
+        bytesPushStr(b, intToStr(listLen(inst.targetTypes)));
+        bytesPushByte(b, 91);
+        forEach(inst.targetTypes, t -> encodeTypeStruct(b, t));
+        bytesPushByte(b, 93);
+        let mNames = sortUniqueStrings(vecToList(mapKeys(inst.methodImpls)));
+        bytesPushStr(b, intToStr(listLen(mNames)));
+        bytesPushByte(b, 91);
+        forEach(mNames, mn -> {
+            pushLenTagged(b, mn);
+            match mapGet(inst.methodImpls, mn) {
+                Some(implNm) -> pushLenTagged(b, implNm),
+                None -> pushLenTagged(b, ""),
+            }
+        });
+        bytesPushByte(b, 93);
+        encodedRev <- Cons(bytesToString(b), @encodedRev)
+    });
+    strJoin(sortUniqueStrings(@encodedRev), "\n")
 }
 
 def explicitFnSigFromAbs(f: Form): Option Scheme = match f.node {
@@ -3320,12 +3429,20 @@ def explicitFnSigFromAbs(f: Form): Option Scheme = match f.node {
     _ -> None,
 }
 
-def typesAlphaEqModModes(a: Type, b: Type, m12: Map String String, m21: Map String String): Bool = match (a, b) {
+def typesAlphaEqModModes(
+    a: Type,
+    b: Type,
+    boundA: List String,
+    boundB: List String,
+    m12: Map String String,
+    m21: Map String String
+): Bool = match (a, b) {
     (TyVoid, TyVoid) -> true,
     (TyCon(n1), TyCon(n2)) -> n1 == n2,
     (TyVar(v1), TyVar(v2)) ->
         if (isModeVarName(v1) && isModeVarName(v2)) {
-            match (mapGet(m12, v1), mapGet(m21, v2)) {
+            if (listContainsStr(boundA, v1) != listContainsStr(boundB, v2)) false
+            else match (mapGet(m12, v1), mapGet(m21, v2)) {
                 (Some(mapped2), Some(mapped1)) -> mapped2 == v2 && mapped1 == v1,
                 (None, None) -> {
                     mapInsert(m12, v1, v2);
@@ -3335,40 +3452,58 @@ def typesAlphaEqModModes(a: Type, b: Type, m12: Map String String, m21: Map Stri
                 _ -> false,
             }
         } else if (!isModeVarName(v1) && !isModeVarName(v2)) {
-            v1 == v2
+            v1 == v2 && listContainsStr(boundA, v1) == listContainsStr(boundB, v2)
         } else false,
     (TyArr(mo1, ps1, r1), TyArr(mo2, ps2, r2)) ->
-        typesAlphaEqModModes(mo1, mo2, m12, m21)
-        && typeListsAlphaEqModModes(ps1, ps2, m12, m21)
-        && typesAlphaEqModModes(r1, r2, m12, m21),
-    (TyTuple(ts1), TyTuple(ts2)) -> typeListsAlphaEqModModes(ts1, ts2, m12, m21),
+        typesAlphaEqModModes(mo1, mo2, boundA, boundB, m12, m21)
+        && typeListsAlphaEqModModes(ps1, ps2, boundA, boundB, m12, m21)
+        && typesAlphaEqModModes(r1, r2, boundA, boundB, m12, m21),
+    (TyTuple(ts1), TyTuple(ts2)) -> typeListsAlphaEqModModes(ts1, ts2, boundA, boundB, m12, m21),
     (TyComp(f1, a1), TyComp(f2, a2)) ->
-        typesAlphaEqModModes(f1, f2, m12, m21)
-        && typesAlphaEqModModes(a1, a2, m12, m21),
+        typesAlphaEqModModes(f1, f2, boundA, boundB, m12, m21)
+        && typesAlphaEqModModes(a1, a2, boundA, boundB, m12, m21),
     _ -> false,
 }
 
-def typeListsAlphaEqModModes(a: List Type, b: List Type, m12: Map String String, m21: Map String String): Bool = match (a, b) {
+def typeListsAlphaEqModModes(
+    a: List Type,
+    b: List Type,
+    boundA: List String,
+    boundB: List String,
+    m12: Map String String,
+    m21: Map String String
+): Bool = match (a, b) {
     (Nil, Nil) -> true,
-    (Cons(ha, ta), Cons(hb, tb)) -> typesAlphaEqModModes(ha, hb, m12, m21) && typeListsAlphaEqModModes(ta, tb, m12, m21),
+    (Cons(ha, ta), Cons(hb, tb)) ->
+        typesAlphaEqModModes(ha, hb, boundA, boundB, m12, m21)
+        && typeListsAlphaEqModModes(ta, tb, boundA, boundB, m12, m21),
     _ -> false,
 }
 
-def constraintsAlphaEqModModes(a: List ConstraintSpec, b: List ConstraintSpec, m12: Map String String, m21: Map String String): Bool = match (a, b) {
+def constraintsAlphaEqModModes(
+    a: List ConstraintSpec,
+    b: List ConstraintSpec,
+    boundA: List String,
+    boundB: List String,
+    m12: Map String String,
+    m21: Map String String
+): Bool = match (a, b) {
     (Nil, Nil) -> true,
     (Cons(ha, ta), Cons(hb, tb)) ->
         ha.conceptName == hb.conceptName
-        && typeListsAlphaEqModModes(ha.typeArgs, hb.typeArgs, m12, m21)
-        && constraintsAlphaEqModModes(ta, tb, m12, m21),
+        && typeListsAlphaEqModModes(ha.typeArgs, hb.typeArgs, boundA, boundB, m12, m21)
+        && constraintsAlphaEqModModes(ta, tb, boundA, boundB, m12, m21),
     _ -> false,
 }
 
 def schemesAlphaEqModModes(a: Scheme, b: Scheme): Bool = {
     let m12: Map String String = mapNew();
     let m21: Map String String = mapNew();
-    strListsExactEqual(filterNonModeStrings(schemeTypeParams(a)), filterNonModeStrings(schemeTypeParams(b)))
-    && typesAlphaEqModModes(schemeBody(a), schemeBody(b), m12, m21)
-    && constraintsAlphaEqModModes(schemeConstraints(a), schemeConstraints(b), m12, m21)
+    let tpsA = schemeTypeParams(a);
+    let tpsB = schemeTypeParams(b);
+    strListsExactEqual(filterNonModeStrings(tpsA), filterNonModeStrings(tpsB))
+    && typesAlphaEqModModes(schemeBody(a), schemeBody(b), tpsA, tpsB, m12, m21)
+    && constraintsAlphaEqModModes(schemeConstraints(a), schemeConstraints(b), tpsA, tpsB, m12, m21)
 }
 
 def formHasContractSpec(f: Form): Bool = match f.node {
@@ -3517,6 +3652,9 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
     let synth = inferPass4Instances(ctx, rawDefs)?;
     let allDefs = listAppend(rawDefs, synth);
 
+    // Notify CheckCacheCtx with the exact expanded instance environment (after Pass 1-4 alias/mode expansion)
+    forEach(ccOpt, (cc: CheckCacheCtx) -> cc.ccOnInstancesReady(encodeInstanceRegStruct(@ctx.instanceReg)));
+
     // Pass 5: Expand annotations on rawDefs (synth instance defs already hold expanded schemes),
     // precompute transitive `!Send` global taint, and seed `baseMap`
     let expandedAnnots: Map String Scheme = mapNew();
@@ -3546,24 +3684,35 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
     })?;
     precomputeTopTaint(ctx, allDefs, expandedAnnots);
 
-    // Precompute explicit-signature schemes for normal `def f(x: T): R` forms (used ONLY by CheckCacheCtx)
-    let explicitAbsAnnots: Map String Scheme = mapNew();
+    // Expand explicit-signature schemes ONLY for defs already verified skippable in ccSkipDefs,
+    // using a synthetic builtin span (`fileId: 0`) so `warnDeprecatedOnce` is a pure no-op and
+    // can never emit warnings early or consume `ctx.warnedDep` dedup keys for non-skipped defs.
+    let noDiagSpan = MkSpan { fileId: 0, start: 0, end: 0 };
+    let explicitSkipAnnots: Map String Scheme = mapNew();
     forEach(ccOpt, (cc: CheckCacheCtx) ->
         forEach(allDefs, (d: Def) -> match d.item {
-            ItForm(f) if (!mapContains(expandedAnnots, d.ident)) ->
+            ItForm(f) if (!mapContains(expandedAnnots, d.ident) && mapContains(cc.ccSkipDefs, d.ident)) ->
                 if (mapContains(cc.ccFilePkgTags, d.dpos.fileId)) {
-                    forEach(explicitFnSigFromAbs(f), rawSig ->
-                        match expandPolyScheme(ctx, rawSig, d.dpos) {
-                            Ok(exp0) -> match checkSchemeKinds(ctx, exp0, d.dpos) {
-                                Ok(()) -> {
-                                    let exp1 = if (mapContains(ctx.taintedTopSet, d.ident)) pinOuterSchemeLocal(exp0) else exp0;
-                                    mapInsert(explicitAbsAnnots, d.ident, exp1)
-                                },
-                                Err(_) -> (),
+                    forEach(explicitFnSigFromAbs(f), rawSig -> {
+                        let wBefore = diagWarnSeq();
+                        diagBeginSpeculativeWarnings();
+                        let expRes = match expandPolyScheme(ctx, rawSig, noDiagSpan) {
+                            Ok(exp0) -> match checkSchemeKinds(ctx, exp0, noDiagSpan) {
+                                Ok(()) -> Some(exp0),
+                                Err(_) -> None,
                             },
-                            Err(_) -> (),
+                            Err(_) -> None,
+                        };
+                        diagDiscardSpeculativeWarnings();
+                        let emittedWarn = diagWarnSeq() != wBefore;
+                        diagRestoreWarnSeq(wBefore);
+                        if (!emittedWarn) {
+                            forEach(expRes, exp0 -> {
+                                let exp1 = if (mapContains(ctx.taintedTopSet, d.ident)) pinOuterSchemeLocal(exp0) else exp0;
+                                mapInsert(explicitSkipAnnots, d.ident, exp1)
+                            })
                         }
-                    )
+                    })
                 },
             _ -> (),
         })
@@ -3584,7 +3733,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                 },
                 None -> {
                     let skipSeedOpt = match ccOpt {
-                        Some(cc) if (mapContains(cc.ccSkipDefs, d.ident)) -> mapGet(explicitAbsAnnots, d.ident),
+                        Some(cc) if (mapContains(cc.ccSkipDefs, d.ident)) -> mapGet(explicitSkipAnnots, d.ident),
                         _ -> None,
                     };
                     match skipSeedOpt {
@@ -3609,11 +3758,14 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
         _ -> Ok(()),
     })?;
 
-    // Record packages that contain any truly unannotated top-level ItForm (soundness guard for CheckCacheCtx)
+    // Pure syntactic unannotated-def check (zero calls to expandPolyScheme -> zero warning side effects)
     forEach(ccOpt, (cc: CheckCacheCtx) ->
         forEach(allDefs, (d: Def) -> match d.item {
-            ItForm(_) if (mapContains(placeholders, d.ident) && !mapContains(explicitAbsAnnots, d.ident)) ->
-                forEach(mapGet(cc.ccFilePkgTags, d.dpos.fileId), pt -> mapInsert(cc.ccPkgHasUnann, pt, true)),
+            ItForm(f) if (mapContains(placeholders, d.ident)) ->
+                match explicitFnSigFromAbs(f) {
+                    None -> forEach(mapGet(cc.ccFilePkgTags, d.dpos.fileId), pt -> mapInsert(cc.ccPkgHasUnann, pt, true)),
+                    Some(_) -> (),
+                },
             _ -> (),
         })
     );
@@ -3629,7 +3781,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
             let expAnnot = mapGet(expandedAnnots, d.ident);
             let expSkipSig = match expAnnot {
                 Some(escm) -> Some(escm),
-                None -> mapGet(explicitAbsAnnots, d.ident),
+                None -> mapGet(explicitSkipAnnots, d.ident),
             };
             let skipHitOpt = match (ccOpt, expSkipSig) {
                 (Some(cc), Some(escm)) if (mapContains(cc.ccSkipDefs, d.ident) && !mapContains(placeholders, d.ident)) -> {
@@ -3807,17 +3959,38 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                     let infZonked = zonkForm(ctx.subst, inf0);
                     forEach(userAnnotVs, uv -> if (!isModeVarName(uv)) substRemove(ctx.subst, uv));
                     mapInsert(baseMap, d.ident, generalScm);
-                    let sigMatchesExplicit =
-                        if (@annotSchemeUnchanged) true
-                        else match mapGet(explicitAbsAnnots, d.ident) {
-                            Some(expSig) -> !listContainsStr(@delayedUnann, d.ident) && schemesAlphaEqModModes(generalScm, expSig),
-                            None -> false,
-                        };
-                    if (sigMatchesExplicit && diagWarnSeq() == warnSeqBefore && !formHasContractSpec(f)) {
+                    if (diagWarnSeq() == warnSeqBefore && !formHasContractSpec(f)) {
                         forEach(ccOpt, (cc: CheckCacheCtx) ->
                             forEach(mapGet(cc.ccFilePkgTags, d.dpos.fileId), pt ->
                                 if (mapContains(cc.ccWatchPkgs, pt) && !mapContains(cc.ccPkgHasUnann, pt)) {
-                                    mapInsert(candidateRecPkgs, d.ident, pt)
+                                    let sigMatchesExplicit =
+                                        if (@annotSchemeUnchanged) true
+                                        else if (listContainsStr(@delayedUnann, d.ident)) false
+                                        else match explicitFnSigFromAbs(f) {
+                                            None -> false,
+                                            Some(rawSig) -> {
+                                                let wSave = diagWarnSeq();
+                                                diagBeginSpeculativeWarnings();
+                                                let expOpt = match expandPolyScheme(ctx, rawSig, noDiagSpan) {
+                                                    Ok(exp0) -> match checkSchemeKinds(ctx, exp0, noDiagSpan) {
+                                                        Ok(()) -> Some(if (mapContains(ctx.taintedTopSet, d.ident)) pinOuterSchemeLocal(exp0) else exp0),
+                                                        Err(_) -> None,
+                                                    },
+                                                    Err(_) -> None,
+                                                };
+                                                diagDiscardSpeculativeWarnings();
+                                                let warnDuringExpand = diagWarnSeq() != wSave;
+                                                diagRestoreWarnSeq(wSave);
+                                                if (warnDuringExpand) false
+                                                else match expOpt {
+                                                    Some(expSig) -> schemesAlphaEqModModes(generalScm, expSig),
+                                                    None -> false,
+                                                }
+                                            },
+                                        };
+                                    if (sigMatchesExplicit) {
+                                        mapInsert(candidateRecPkgs, d.ident, pt)
+                                    }
                                 }
                             )
                         )
@@ -3942,7 +4115,8 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
     })?;
 
     let validatedDefaultDefs = validateConceptDefaultMethodsWithCache(ctx, baseMap, finalDefs, ccOpt)?;
-    checkAllContractPurityWithSkip(ctx, listAppend(finalDefs, validatedDefaultDefs), actuallySkipped)?;
+    checkAllContractPurityWithCache(ctx, listAppend(finalDefs, validatedDefaultDefs), actuallySkipped, ccOpt)?;
+    forEach(ccOpt, (cc: CheckCacheCtx) -> { cc.ccDidObserve <- true });
     Ok(eraseInferOutputWithSkip(ctx, finalDefs, actuallySkipped))
 }
 

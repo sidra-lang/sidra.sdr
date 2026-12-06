@@ -20450,13 +20450,248 @@ if (cd "$T83_LIB" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&
     echo "FAIL [p23_multimod_new_file_invalidation]: adding src/newly_added_bad.sdr must invalidate check cache" >&2
     exit 1
 fi
+# 83f. Multi-srcRoot shadowing precedence invalidates Layer 1 (negative probe tracking)
+T83_SH="$T83_ROOT/shadow_roots"
+mkdir -p "$T83_SH/entry" "$T83_SH/src"
+cat > "$T83_SH/src/util.sdr" << 'EOF'
+pub def val(): Int = 1
+EOF
+cat > "$T83_SH/entry/main.sdr" << 'EOF'
+use util.val
+def main(): Void = { let _ = val(); () }
+EOF
+(cd "$T83_SH" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check entry/main.sdr --src-root src >/dev/null 2>&1)
+cat > "$T83_SH/entry/util.sdr" << 'EOF'
+pub def val(): Int = intToI64(2)
+EOF
+T83_SH_WARM="$T83_ROOT/shadow_warm.err"
+T83_SH_NC="$T83_ROOT/shadow_nc.err"
+(cd "$T83_SH" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check entry/main.sdr --src-root src >/dev/null 2>"$T83_SH_WARM")
+(cd "$T83_SH" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check --no-cache entry/main.sdr --src-root src >/dev/null 2>"$T83_SH_NC")
+if ! grep -q "warning\[deprecated\]" "$T83_SH_WARM" || ! cmp -s "$T83_SH_WARM" "$T83_SH_NC"; then
+    echo "FAIL [p23_srcroot_shadow]: higher-priority srcRoot shadowing file must invalidate Layer 1" >&2
+    exit 1
+fi
+
+# 83g. Changing sidra.toml pkgName (uno -> dos) invalidates Layer 1
+T83_PN="$T83_ROOT/pkgname_change"
+mkdir -p "$T83_PN/src/uno" "$T83_PN/src/dos"
+cat > "$T83_PN/sidra.toml" << 'EOF'
+name = "uno"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T83_PN/src/uno/util.sdr" << 'EOF'
+pub def pick(): Int = 1
+EOF
+cat > "$T83_PN/src/dos/util.sdr" << 'EOF'
+pub def pick(): Int = intToI64(2)
+EOF
+cat > "$T83_PN/src/main.sdr" << 'EOF'
+use util.pick
+def main(): Void = { let _ = pick(); () }
+EOF
+(cd "$T83_PN" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
+cat > "$T83_PN/sidra.toml" << 'EOF'
+name = "dos"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+T83_PN_WARM="$T83_ROOT/pn_warm.err"
+T83_PN_NC="$T83_ROOT/pn_nc.err"
+(cd "$T83_PN" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>"$T83_PN_WARM")
+(cd "$T83_PN" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check --no-cache >/dev/null 2>"$T83_PN_NC")
+if ! grep -q "warning\[deprecated\]" "$T83_PN_WARM" || ! cmp -s "$T83_PN_WARM" "$T83_PN_NC"; then
+    echo "FAIL [p23_pkgname_key]: changing sidra.toml package name must invalidate Layer 1" >&2
+    exit 1
+fi
+
+# 83h. Layer 2 preserves exact purity for skipped upstream polymorphic-op fns (`same(x: Int) = x == x`)
+T83_PUR="$T83_ROOT/purity_l2"
+mkdir -p "$T83_PUR/dep/src" "$T83_PUR/app/src"
+cat > "$T83_PUR/dep/sidra.toml" << 'EOF'
+name = "pdep"
+version = "0.1.0"
+EOF
+cat > "$T83_PUR/dep/src/lib.sdr" << 'EOF'
+pub def same(x: Int): Bool = x == x
+EOF
+cat > "$T83_PUR/app/sidra.toml" << 'EOF'
+name = "papp"
+version = "0.1.0"
+entry = "src/main.sdr"
+[deps]
+pdep = { path = "../dep" }
+EOF
+cat > "$T83_PUR/app/src/main.sdr" << 'EOF'
+use pdep.lib.same
+data Counter { n: Int }
+instance Eq Counter {
+    def (==)(a, b) = {
+        let c = cell a.n;
+        c <- @c + b.n;
+        @c > 0
+    }
+}
+def okFn(x: Int): Int
+    requires same(x)
+= x + 1
+def main(): Void = { let _ = okFn(1); () }
+EOF
+(cd "$T83_PUR/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
+printf '\n// harmless comment edit\n' >> "$T83_PUR/app/src/main.sdr"
+T83_PUR_ERR="$T83_ROOT/pur.err"
+if ! (cd "$T83_PUR/app" && SIDRA_HOME="$T83_HOME" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_83" check >/dev/null 2>"$T83_PUR_ERR"); then
+    echo "FAIL [p23_l2_purity_false_positive]: warm-edit check falsely rejected pure contract calling skipped upstream same(x)" >&2
+    cat "$T83_PUR_ERR" >&2
+    exit 1
+fi
+if ! grep -q "meta_pkg_hit=1 " "$T83_PUR_ERR"; then
+    echo "FAIL [p23_l2_purity_hit]: expected meta_pkg_hit=1 on purity warm-edit, got: $(cat "$T83_PUR_ERR")" >&2
+    exit 1
+fi
+
+# 83i. Script `?` fallback must not publish un-observed conceptClean=1 hiding concept default warnings
+T83_SCR="$T83_ROOT/script_fallback"
+mkdir -p "$T83_SCR/dep/src" "$T83_SCR/app/src"
+cat > "$T83_SCR/dep/sidra.toml" << 'EOF'
+name = "sdep"
+version = "0.1.0"
+EOF
+cat > "$T83_SCR/dep/src/lib.sdr" << 'EOF'
+pub concept Tag a {
+    def tag(x: a): Int = intToI64(1)
+}
+pub instance Tag Int {}
+EOF
+cat > "$T83_SCR/app/sidra.toml" << 'EOF'
+name = "sapp"
+version = "0.1.0"
+entry = "src/main.sdr"
+[deps]
+sdep = { path = "../dep" }
+EOF
+cat > "$T83_SCR/app/src/main.sdr" << 'EOF'
+use std.option.{Option, Some}
+use std.result.{Result}
+use sdep.lib.{Tag, tag}
+let _ = Some(tag(1))?;
+()
+EOF
+(cd "$T83_SCR/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
+cat > "$T83_SCR/app/src/main.sdr" << 'EOF'
+use std.option.{Option, Some}
+use std.result.{Result}
+use sdep.lib.{Tag, tag}
+def main(): Void = { let _ = tag(1); () }
+EOF
+T83_SCR_WARM="$T83_ROOT/scr_warm.err"
+T83_SCR_NC="$T83_ROOT/scr_nc.err"
+(cd "$T83_SCR/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>"$T83_SCR_WARM")
+(cd "$T83_SCR/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check --no-cache >/dev/null 2>"$T83_SCR_NC")
+if ! grep -q "warning\[deprecated\]" "$T83_SCR_WARM" || ! cmp -s "$T83_SCR_WARM" "$T83_SCR_NC"; then
+    echo "FAIL [p23_script_fallback_concept_warn]: script ? fallback lost concept default warning on subsequent main check" >&2
+    exit 1
+fi
+
+# 83j. Cold check with cache enabled preserves exact warning order and column numbers vs --no-cache
+T83_ORD="$T83_ROOT/warn_order"
+mkdir -p "$T83_ORD/dep/src" "$T83_ORD/app/src"
+cat > "$T83_ORD/dep/sidra.toml" << 'EOF'
+name = "odep"
+version = "0.1.0"
+EOF
+cat > "$T83_ORD/dep/src/lib.sdr" << 'EOF'
+use std.buf.StringBuf
+pub def f1(x: Int): Int = intToI64(x)
+pub def f2(b: StringBuf): StringBuf = b
+EOF
+cat > "$T83_ORD/app/sidra.toml" << 'EOF'
+name = "oapp"
+version = "0.1.0"
+entry = "src/main.sdr"
+[deps]
+odep = { path = "../dep" }
+EOF
+cat > "$T83_ORD/app/src/main.sdr" << 'EOF'
+use odep.lib.{f1, f2}
+def main(): Void = { let _ = f1(1); () }
+EOF
+T83_ORD_HOME="$T83_ROOT/ord_home"
+mkdir -p "$T83_ORD_HOME"
+T83_ORD_COLD="$T83_ROOT/ord_cold.err"
+T83_ORD_NC="$T83_ROOT/ord_nc.err"
+(cd "$T83_ORD/app" && SIDRA_HOME="$T83_ORD_HOME" "$ABS_SIDRA_83" check >/dev/null 2>"$T83_ORD_COLD")
+(cd "$T83_ORD/app" && SIDRA_HOME="$T83_ORD_HOME" "$ABS_SIDRA_83" check --no-cache >/dev/null 2>"$T83_ORD_NC")
+if ! cmp -s "$T83_ORD_COLD" "$T83_ORD_NC"; then
+    echo "FAIL [p23_cold_warn_order]: cold check warning order/columns differed from --no-cache" >&2
+    diff -u "$T83_ORD_NC" "$T83_ORD_COLD" >&2 || true
+    exit 1
+fi
+
+# 83k. Root type-alias change altering expanded instance target invalidates Layer 2 package hash
+T83_ALI="$T83_ROOT/alias_inst"
+mkdir -p "$T83_ALI/dep/src" "$T83_ALI/app/src"
+cat > "$T83_ALI/dep/sidra.toml" << 'EOF'
+name = "adep"
+version = "0.1.0"
+EOF
+cat > "$T83_ALI/dep/src/lib.sdr" << 'EOF'
+pub concept Marker a { def mark(x: a): Int }
+pub def idInt(x: Int): Int = x
+EOF
+cat > "$T83_ALI/app/sidra.toml" << 'EOF'
+name = "aapp"
+version = "0.1.0"
+entry = "src/main.sdr"
+[deps]
+adep = { path = "../dep" }
+EOF
+cat > "$T83_ALI/app/src/main.sdr" << 'EOF'
+use adep.lib.{Marker, mark, idInt}
+data First { v: Int }
+data Second { v: Int }
+type Chosen = First
+instance Marker Chosen { def mark(_x) = 1 }
+def main(): Void = { let _ = idInt(mark(First { v: 1 })); () }
+EOF
+(cd "$T83_ALI/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
+cat > "$T83_ALI/app/src/main.sdr" << 'EOF'
+use adep.lib.{Marker, mark, idInt}
+data First { v: Int }
+data Second { v: Int }
+type Chosen = Second
+instance Marker Chosen { def mark(_x) = 1 }
+def main(): Void = { let _ = idInt(mark(Second { v: 2 })); () }
+EOF
+T83_ALI_ERR="$T83_ROOT/ali.err"
+(cd "$T83_ALI/app" && SIDRA_HOME="$T83_HOME" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_83" check >/dev/null 2>"$T83_ALI_ERR")
+if ! grep -q "meta_pkg_hit=0 " "$T83_ALI_ERR"; then
+    echo "FAIL [p23_alias_instance_fp]: changing type alias target of instance must invalidate Layer 2, got: $(cat "$T83_ALI_ERR")" >&2
+    exit 1
+fi
+
+# 83l. 1-byte payload corruption inside cached warning text fails SHA-256 integrity check and recomputes
+T83_COR_HOME="$T83_ROOT/cor_home"
+mkdir -p "$T83_COR_HOME"
+(cd "$T83_ORD/app" && SIDRA_HOME="$T83_COR_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
+for T83_CF in "$T83_COR_HOME/cache/proj/sdrmeta"/chk_*.sdrmeta; do
+    sed 's/deprecated/deprecateX/' "$T83_CF" > "$T83_CF.mut" && mv "$T83_CF.mut" "$T83_CF"
+done
+T83_COR_ERR="$T83_ROOT/cor.err"
+(cd "$T83_ORD/app" && SIDRA_HOME="$T83_COR_HOME" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_83" check >/dev/null 2>"$T83_COR_ERR")
+if grep -q "deprecateX" "$T83_COR_ERR" || ! grep -q "check=miss " "$T83_COR_ERR"; then
+    echo "FAIL [p23_payload_sha256_integrity]: 1-byte payload corruption was not rejected: $(cat "$T83_COR_ERR")" >&2
+    exit 1
+fi
+
 # sidra cache clean --proj cleans sdrmeta cache cleanly
 T83_CLEAN="$(SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" cache clean --proj)"
 if ! printf '%s\n' "$T83_CLEAN" | grep -q "Cleaned "; then
     echo "FAIL [p23_cache_clean]: expected sidra cache clean --proj to clean sdrmeta files, got: $T83_CLEAN" >&2
     exit 1
 fi
-echo "PASS [p23_sdrmeta_cache]: Layer 1/2 .sdrmeta cache, warning replay parity, warm-edit soundness & invalidation verified"
+echo "PASS [p23_sdrmeta_cache]: Layer 1/2 .sdrmeta cache, negative probes, pkgName key, purity preservation, warning order parity, expanded instance fp & integrity checksum verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
