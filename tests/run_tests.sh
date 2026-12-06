@@ -19241,10 +19241,12 @@ EOF
 T78H_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78h_hard_depth_handoff.sdr")"
 assert_eq "conc_hard_depth_handoff_wmax2" "hard_depth_handoff_ok" "$T78H_OUT"
 
-# 78i. True hard-depth exhaustion (all workers blocked at depth 256 on W_max=1 and dual W_max=2) aborts cleanly
+# 78i. True hard-depth exhaustion (single W_max=1, barrier-synchronized dual W_max=2, and mixed
+# external+pool untimed waitAny on W_max=2) aborts cleanly within a single timed run per mode.
 cat > "$TMP_DIR/t78i_hard_depth_exhausted.sdr" << 'EOF'
-use std.conc.{spawn, await}
+use std.conc.{spawn, await, waitAny, actorSpawn, actorCall, actorStop, atomicNew, atomicAdd, atomicLoad, mvarEmpty, mvarPut, mvarTake}
 use sys.env.args
+use sys.time.sleepMs
 
 def deepSpawnChain(depth: Int): Int =
     if (depth <= 0) 1
@@ -19257,10 +19259,40 @@ def main(): Void = {
         _ -> "single",
     };
     if (mode == "dual") {
-        let t1 = spawn(() -> deepSpawnChain(270));
-        let t2 = spawn(() -> deepSpawnChain(270));
+        let entered = atomicNew(0);
+        let t1 = spawn(() -> {
+            let _ = atomicAdd(entered, 1);
+            while (atomicLoad(entered) < 2) { sleepMs(1) };
+            deepSpawnChain(270)
+        });
+        let t2 = spawn(() -> {
+            let _ = atomicAdd(entered, 1);
+            while (atomicLoad(entered) < 2) { sleepMs(1) };
+            deepSpawnChain(270)
+        });
         let _ = await(t1) + await(t2);
         ()
+    } else if (mode == "mixed") {
+        let act = actorSpawn(() -> 0);
+        let doneActorReply = actorCall(act, (_) -> 1);
+        let _ = await(doneActorReply);
+        let entered = atomicNew(0);
+        let taskAMv = mvarEmpty();
+        let tA = spawn(() -> {
+            let _ = atomicAdd(entered, 1);
+            while (atomicLoad(entered) < 2) { sleepMs(1) };
+            deepSpawnChain(270)
+        });
+        mvarPut(taskAMv, tA);
+        let tB = spawn(() -> {
+            let _ = atomicAdd(entered, 1);
+            while (atomicLoad(entered) < 2) { sleepMs(1) };
+            let targetA = mvarTake(taskAMv);
+            let _ = waitAny([doneActorReply, targetA], 2, -1);
+            1
+        });
+        let _ = await(tA) + await(tB);
+        actorStop(act)
     } else {
         let _ = await(spawn(() -> deepSpawnChain(270)));
         ()
@@ -19268,20 +19300,33 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" "$TMP_DIR/t78i_hard_depth_exhausted.sdr"
-T78I1_ERR="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" single 2>&1 || true)"
-if SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" single >/dev/null 2>&1 || ! echo "$T78I1_ERR" | grep -q "nested task self-help depth limit"; then
-    echo "FAIL [conc_hard_depth_exhausted_wmax1]: expected deterministic depth-limit abort, got: $T78I1_ERR" >&2
-    exit 1
-fi
-echo "PASS [conc_hard_depth_exhausted_wmax1]: deterministic depth-limit abort verified"
-PASS=$((PASS + 1))
-T78I2_ERR="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" dual 2>&1 || true)"
-if SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" dual >/dev/null 2>&1 || ! echo "$T78I2_ERR" | grep -q "nested task self-help depth limit"; then
-    echo "FAIL [conc_hard_depth_exhausted_wmax2]: expected deterministic dual depth-limit abort, got: $T78I2_ERR" >&2
-    exit 1
-fi
-echo "PASS [conc_hard_depth_exhausted_wmax2]: deterministic dual depth-limit abort verified"
-PASS=$((PASS + 1))
+"$SIDRA_TEST_PYTHON" - "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" << 'PY'
+import os, subprocess, sys
+
+exe = sys.argv[1]
+cases = [
+    ("conc_hard_depth_exhausted_wmax1", "1", "1", "single"),
+    ("conc_hard_depth_exhausted_wmax2_dual", "2", "2", "dual"),
+    ("conc_hard_depth_exhausted_wmax2_mixed_waitany", "2", "2", "mixed"),
+]
+for label, threads, max_threads, mode in cases:
+    env = os.environ.copy()
+    env["SIDRA_THREADS"] = threads
+    env["SIDRA_MAX_THREADS"] = max_threads
+    try:
+        proc = subprocess.run([exe, mode], env=env, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        sys.stderr.write(f"FAIL [{label}]: timed out after 15s (expected deterministic depth-limit abort)\n")
+        sys.exit(1)
+    combined = (proc.stderr or "") + (proc.stdout or "")
+    if proc.returncode == 0 or "nested task self-help depth limit" not in combined:
+        sys.stderr.write(
+            f"FAIL [{label}]: expected non-zero exit with depth-limit diagnostic, rc={proc.returncode}, out={combined!r}\n"
+        )
+        sys.exit(1)
+    print(f"PASS [{label}]: deterministic depth-limit abort verified (rc={proc.returncode})")
+PY
+PASS=$((PASS + 3))
 
 # 78d. Pure Actor-only process (never calls spawn / pool_init_once)
 cat > "$TMP_DIR/t78d_actor_only_await.sdr" << 'EOF'

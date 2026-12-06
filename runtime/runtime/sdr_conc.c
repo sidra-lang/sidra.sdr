@@ -401,6 +401,27 @@ typedef struct sdr_task_t {
 
 typedef sdr_conc_mon_slot_t pool_worker_slot_t;
 
+typedef enum {
+    WAIT_KIND_NONE = 0,
+    WAIT_KIND_AWAIT = 1,
+    WAIT_KIND_WAIT_ANY_UNTIMED = 2
+} pool_wait_kind_t;
+
+typedef struct {
+    pool_wait_kind_t kind;
+    sdr_task_t *await_task;
+    uint32_t self_help_depth;
+    sdr_task_t **wait_any_tasks;
+    int32_t wait_any_n;
+    int32_t wait_any_target;
+} pool_worker_wait_t;
+
+typedef enum {
+    EXHAUST_NO = 0,
+    EXHAUST_WAKE_SOFT = 1,
+    EXHAUST_CONFIRMED = 2
+} pool_exhaust_t;
+
 static sdr_once_t _pool_once = SDR_ONCE_INIT;
 static sdr_mutex_t _pool_mu = SDR_MUTEX_INIT;
 /* Initialized once dynamically via sdr_mono_cond_init() inside pool_init_once() (no POSIX double-init). */
@@ -417,7 +438,6 @@ static int64_t _pool_last_pop_ns = 0;
 static uint64_t _pool_pop_seq = 0;
 static uint32_t _wait_any_waiters = 0;
 static uint32_t _pool_active_waiters = 0;
-static uint32_t _pool_worker_awaiters = 0;    /* pool workers blocked in await / untimed waitAny on pool tasks */
 static uint32_t _pool_soft_depth_waiters = 0; /* pool workers >= soft cap waiting on a queued target (< hard cap) */
 static uint32_t _pool_hard_depth_waiters = 0; /* pool workers >= hard cap waiting on a queued target */
 
@@ -428,6 +448,7 @@ static int32_t _pool_workers_starting = 0;
 static int32_t _pool_idle_count = 0;
 static int64_t _pool_idle_retire_ns = SDR_POOL_DEFAULT_IDLE_MS * 1000000LL;
 static pool_worker_slot_t *_worker_slots = NULL;
+static pool_worker_wait_t *_worker_waits = NULL;
 
 static bool _mon_started = false;
 static bool _mon_awake = false;
@@ -439,6 +460,7 @@ static uint64_t _pool_stat_retire_completed = 0; /* atomic: incremented AFTER gc
 
 static _Thread_local bool _tls_is_pool_worker = false;
 static _Thread_local uint32_t _tls_self_help_depth = 0;
+static _Thread_local pool_worker_wait_t *_tls_worker_wait = NULL;
 
 static int32_t _cached_hw_cpus = 0;
 
@@ -579,6 +601,9 @@ static pool_worker_slot_t *pool_reserve_slot_locked(void)
             s->idle = false;
             s->generation++;
             s->gc_sched_word = NULL;
+            if (_worker_waits != NULL) {
+                memset(&_worker_waits[i], 0, sizeof(_worker_waits[i]));
+            }
             _pool_workers_total++;
             _pool_workers_starting++;
             return s;
@@ -593,8 +618,77 @@ static void pool_release_starting_slot_locked(pool_worker_slot_t *s)
     s->active = false;
     s->idle = false;
     s->gc_sched_word = NULL;
+    if (_worker_waits != NULL && _worker_slots != NULL) {
+        memset(&_worker_waits[s - _worker_slots], 0, sizeof(_worker_waits[0]));
+    }
     if (_pool_workers_starting > 0) _pool_workers_starting--;
     if (_pool_workers_total > 0) _pool_workers_total--;
+}
+
+/* Called only on the rare hard-depth-256 path under _pool_mu.
+ * Re-evaluates every worker's live wait predicate directly under _pool_mu so neither
+ * already-woken workers nor mixed external/pool waitAny calls can be misclassified. */
+static pool_exhaust_t pool_check_hard_depth_exhausted_locked(void)
+{
+    if (_pool_workers_total <= 0 ||
+        _pool_workers_total < _pool_max_workers ||
+        _pool_idle_count > 0 ||
+        _pool_workers_starting > 0 ||
+        _worker_slots == NULL ||
+        _worker_waits == NULL) {
+        return EXHAUST_NO;
+    }
+
+    int32_t active_seen = 0;
+    bool any_hard_queued = false;
+    bool any_soft_queued = false;
+
+    for (int32_t i = 0; i < _pool_max_workers; i++) {
+        if (!_worker_slots[i].in_use) continue;
+        if (!_worker_slots[i].active || _worker_slots[i].idle) {
+            return EXHAUST_NO;
+        }
+        active_seen++;
+        pool_worker_wait_t *w = &_worker_waits[i];
+        if (w->kind == WAIT_KIND_NONE) {
+            return EXHAUST_NO;
+        }
+        if (w->kind == WAIT_KIND_AWAIT) {
+            sdr_task_t *tw = w->await_task;
+            if (tw == NULL ||
+                __atomic_load_n(&tw->done, __ATOMIC_ACQUIRE) != 0 ||
+                !tw->is_pool_task) {
+                return EXHAUST_NO;
+            }
+            if (tw->state == TASK_QUEUED) {
+                if (w->self_help_depth < SDR_HARD_SELF_HELP_DEPTH) {
+                    any_soft_queued = true;
+                } else {
+                    any_hard_queued = true;
+                }
+            }
+        } else if (w->kind == WAIT_KIND_WAIT_ANY_UNTIMED) {
+            int32_t ready_cnt = 0;
+            int32_t pending_external = 0;
+            for (int32_t j = 0; j < w->wait_any_n; j++) {
+                sdr_task_t *ti = w->wait_any_tasks[j];
+                if (__atomic_load_n(&ti->done, __ATOMIC_ACQUIRE) != 0) {
+                    ready_cnt++;
+                } else if (!ti->is_pool_task) {
+                    pending_external++;
+                }
+            }
+            if (ready_cnt >= w->wait_any_target ||
+                ready_cnt + pending_external >= w->wait_any_target) {
+                return EXHAUST_NO;
+            }
+        }
+    }
+
+    if (active_seen < _pool_workers_total || !any_hard_queued) {
+        return EXHAUST_NO;
+    }
+    return any_soft_queued ? EXHAUST_WAKE_SOFT : EXHAUST_CONFIRMED;
 }
 
 static void task_complete(sdr_task_t *t, void *res_box)
@@ -653,6 +747,8 @@ static void *pool_worker_main(void *arg)
     sdr_mutex_lock(&_pool_mu);
     slot->gc_sched_word = sched_word;
     slot->active = true;
+    _tls_worker_wait = &_worker_waits[slot - _worker_slots];
+    memset(_tls_worker_wait, 0, sizeof(*_tls_worker_wait));
     if (_pool_workers_starting > 0) _pool_workers_starting--;
 
     int64_t idle_since_ns = 0;
@@ -682,6 +778,8 @@ static void *pool_worker_main(void *arg)
                 slot->in_use = false;
                 slot->idle = false;
                 slot->gc_sched_word = NULL;
+                memset(_tls_worker_wait, 0, sizeof(*_tls_worker_wait));
+                _tls_worker_wait = NULL;
                 _pool_workers_total--;
                 sdr_mutex_unlock(&_pool_mu);
                 _tls_is_pool_worker = false;
@@ -966,7 +1064,8 @@ static void pool_init_once(void)
     }
 
     pool_worker_slot_t *slots = (pool_worker_slot_t *)calloc((size_t)max_w, sizeof(pool_worker_slot_t));
-    if (slots == NULL) {
+    pool_worker_wait_t *waits = (pool_worker_wait_t *)calloc((size_t)max_w, sizeof(pool_worker_wait_t));
+    if (slots == NULL || waits == NULL) {
         fprintf(stderr, "Failed to allocate Sidra worker pool slots\n");
         abort();
     }
@@ -981,6 +1080,7 @@ static void pool_init_once(void)
     _pool_max_workers = max_w;
     _pool_idle_retire_ns = idle_ms * 1000000LL;
     _worker_slots = slots;
+    _worker_waits = waits;
 
     pool_worker_slot_t **core_slots = (pool_worker_slot_t **)calloc((size_t)core, sizeof(pool_worker_slot_t *));
     if (core_slots == NULL) {
@@ -1091,9 +1191,10 @@ void *sdr_task_await(void *task_handle)
     t->active_refs++;
     t->waiting_readers++;
     _pool_active_waiters++;
-    bool counted_worker_awaiter = (_tls_is_pool_worker && t->is_pool_task);
-    if (counted_worker_awaiter) {
-        _pool_worker_awaiters++;
+    if (_tls_worker_wait != NULL) {
+        _tls_worker_wait->kind = WAIT_KIND_AWAIT;
+        _tls_worker_wait->await_task = t;
+        _tls_worker_wait->self_help_depth = _tls_self_help_depth;
     }
     bool counted_soft = false;
     bool counted_hard = false;
@@ -1111,7 +1212,10 @@ void *sdr_task_await(void *task_handle)
             _tls_self_help_depth < SDR_HARD_SELF_HELP_DEPTH) {
             if (counted_soft) _pool_soft_depth_waiters--;
             if (counted_hard) _pool_hard_depth_waiters--;
-            if (counted_worker_awaiter) _pool_worker_awaiters--;
+            if (_tls_worker_wait != NULL) {
+                _tls_worker_wait->kind = WAIT_KIND_NONE;
+                _tls_worker_wait->await_task = NULL;
+            }
             _pool_active_waiters--;
             t->waiting_readers--;
             pool_unlink_locked(t);
@@ -1147,21 +1251,21 @@ void *sdr_task_await(void *task_handle)
             counted_hard = want_hard;
         }
 
-        /* Only abort for hard depth exhaustion when proven that no worker can pick up `t`:
-         * pool is at hard cap, zero idle/starting workers, and EVERY pool worker is blocked
-         * waiting exclusively on pool tasks. If a soft-depth waiter is still registered, wake
-         * it first so it can either self-help its queued target or clear a stale soft flag. */
-        if (_pool_hard_depth_waiters > 0 &&
-            at_cap_no_spare &&
-            _pool_workers_total > 0 &&
-            _pool_worker_awaiters >= (uint32_t)_pool_workers_total) {
-            if (_pool_soft_depth_waiters > 0) {
+        /* Only abort for hard depth exhaustion after re-evaluating every pool worker's live
+         * wait predicate directly under _pool_mu (no stale counts, no missed completions, and
+         * exact handling of mixed external/pool untimed waitAny). */
+        if (_pool_hard_depth_waiters > 0 && at_cap_no_spare) {
+            pool_exhaust_t ex = pool_check_hard_depth_exhausted_locked();
+            if (ex == EXHAUST_WAKE_SOFT) {
                 sdr_cond_broadcast(&_task_done_cv);
-            } else {
+            } else if (ex == EXHAUST_CONFIRMED) {
                 int32_t cap = _pool_max_workers;
                 if (counted_soft) _pool_soft_depth_waiters--;
                 if (counted_hard) _pool_hard_depth_waiters--;
-                if (counted_worker_awaiter) _pool_worker_awaiters--;
+                if (_tls_worker_wait != NULL) {
+                    _tls_worker_wait->kind = WAIT_KIND_NONE;
+                    _tls_worker_wait->await_task = NULL;
+                }
                 _pool_active_waiters--;
                 t->waiting_readers--;
                 t->active_refs--;
@@ -1187,8 +1291,9 @@ void *sdr_task_await(void *task_handle)
     void *res = t->res_box;
     if (counted_soft) _pool_soft_depth_waiters--;
     if (counted_hard) _pool_hard_depth_waiters--;
-    if (counted_worker_awaiter) {
-        _pool_worker_awaiters--;
+    if (_tls_worker_wait != NULL) {
+        _tls_worker_wait->kind = WAIT_KIND_NONE;
+        _tls_worker_wait->await_task = NULL;
     }
     _pool_active_waiters--;
     t->waiting_readers--;
@@ -1226,26 +1331,43 @@ void sdr_task_wait_any64(void *mut_arr_ptr, int64_t count, int64_t timeout_ms)
         ? (sdr_sys_time_mono_ns() + (int64_t)t32 * 1000000LL)
         : 0;
 
-    bool all_pool_tasks = true;
-    for (int32_t i = 0; i < n; i++) {
-        sdr_task_t *ti = *(sdr_task_t **)(handles[i]);
-        if (!ti->is_pool_task) {
-            all_pool_tasks = false;
-            break;
+    bool register_worker_wait = (_tls_worker_wait != NULL && !has_deadline);
+    sdr_task_t *stack_tasks[16];
+    sdr_task_t **heap_tasks = NULL;
+    sdr_task_t **wait_tasks = NULL;
+    if (register_worker_wait) {
+        if (n <= 16) {
+            wait_tasks = stack_tasks;
+        } else {
+            heap_tasks = (sdr_task_t **)malloc((size_t)n * sizeof(sdr_task_t *));
+            if (heap_tasks == NULL) {
+                fprintf(stderr, "Sidra runtime error: failed to allocate waitAny task snapshot\n");
+                fflush(stderr);
+                abort();
+            }
+            wait_tasks = heap_tasks;
+        }
+        for (int32_t i = 0; i < n; i++) {
+            wait_tasks[i] = *(sdr_task_t **)(handles[i]);
         }
     }
-    bool counted_worker_awaiter = (_tls_is_pool_worker && !has_deadline && all_pool_tasks);
 
     sdr_mutex_lock(&_pool_mu);
     _wait_any_waiters++;
     _pool_active_waiters++;
-    if (counted_worker_awaiter) {
-        _pool_worker_awaiters++;
+    if (register_worker_wait) {
+        for (int32_t i = 0; i < n; i++) {
+            wait_tasks[i]->active_refs++;
+        }
+        _tls_worker_wait->kind = WAIT_KIND_WAIT_ANY_UNTIMED;
+        _tls_worker_wait->wait_any_tasks = wait_tasks;
+        _tls_worker_wait->wait_any_n = n;
+        _tls_worker_wait->wait_any_target = target;
     }
     for (;;) {
         int32_t ready_cnt = 0;
         for (int32_t i = 0; i < n; i++) {
-            sdr_task_t *ti = *(sdr_task_t **)(handles[i]);
+            sdr_task_t *ti = register_worker_wait ? wait_tasks[i] : *(sdr_task_t **)(handles[i]);
             if (__atomic_load_n(&ti->done, __ATOMIC_ACQUIRE) != 0) {
                 ready_cnt++;
             }
@@ -1254,14 +1376,29 @@ void sdr_task_wait_any64(void *mut_arr_ptr, int64_t count, int64_t timeout_ms)
             break;
         }
         if (!has_deadline) {
-            if (counted_worker_awaiter &&
-                _pool_hard_depth_waiters > 0 &&
-                _pool_workers_total >= _pool_max_workers &&
-                _pool_idle_count == 0 &&
-                _pool_workers_starting == 0 &&
-                _pool_workers_total > 0 &&
-                _pool_worker_awaiters >= (uint32_t)_pool_workers_total) {
-                sdr_cond_broadcast(&_task_done_cv);
+            if (register_worker_wait && _pool_hard_depth_waiters > 0) {
+                pool_exhaust_t ex = pool_check_hard_depth_exhausted_locked();
+                if (ex == EXHAUST_WAKE_SOFT) {
+                    sdr_cond_broadcast(&_task_done_cv);
+                } else if (ex == EXHAUST_CONFIRMED) {
+                    int32_t cap = _pool_max_workers;
+                    _tls_worker_wait->kind = WAIT_KIND_NONE;
+                    _tls_worker_wait->wait_any_tasks = NULL;
+                    _tls_worker_wait->wait_any_n = 0;
+                    _tls_worker_wait->wait_any_target = 0;
+                    for (int32_t i = 0; i < n; i++) {
+                        wait_tasks[i]->active_refs--;
+                    }
+                    _pool_active_waiters--;
+                    _wait_any_waiters--;
+                    sdr_mutex_unlock(&_pool_mu);
+                    free(heap_tasks);
+                    fprintf(stderr,
+                            "Sidra runtime error: nested task self-help depth limit (%u) exceeded at max thread cap (%d) with all workers blocked\n",
+                            SDR_HARD_SELF_HELP_DEPTH, cap);
+                    fflush(stderr);
+                    abort();
+                }
             }
             cond_wait_gc_safe(&_wait_any_cv, &_pool_mu);
         } else {
@@ -1275,12 +1412,19 @@ void sdr_task_wait_any64(void *mut_arr_ptr, int64_t count, int64_t timeout_ms)
             }
         }
     }
-    if (counted_worker_awaiter) {
-        _pool_worker_awaiters--;
+    if (register_worker_wait) {
+        _tls_worker_wait->kind = WAIT_KIND_NONE;
+        _tls_worker_wait->wait_any_tasks = NULL;
+        _tls_worker_wait->wait_any_n = 0;
+        _tls_worker_wait->wait_any_target = 0;
+        for (int32_t i = 0; i < n; i++) {
+            wait_tasks[i]->active_refs--;
+        }
     }
     _pool_active_waiters--;
     _wait_any_waiters--;
     sdr_mutex_unlock(&_pool_mu);
+    free(heap_tasks);
     conc_keep_alive(keep_arr);
 }
 
