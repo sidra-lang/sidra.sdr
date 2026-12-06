@@ -377,10 +377,11 @@ done
 
 for sanitizer in asan tsan; do
     if [ "$sanitizer" = asan ]; then flags="$ASAN_FLAGS"; else flags="$TSAN_FLAGS"; fi
-    for program in scoped_pointer_registry scanned_region_registry; do
+    for program in scoped_pointer_registry scanned_region_registry conc_monitor_eval; do
         case "$program" in
             scoped_pointer_registry) expected=SCOPED_POINTER_REGISTRY_OK ;;
             scanned_region_registry) expected=SCANNED_REGION_REGISTRY_OK ;;
+            conc_monitor_eval) expected=CONC_MONITOR_EVAL_OK ;;
         esac
         "$CC" $RT_CFLAGS $flags -pthread "tests/$program.c" \
             "$TMP_DIR/libsidra_rt_$sanitizer.a" $HOST_CC_LIBS -o "$TMP_DIR/${program}_$sanitizer"

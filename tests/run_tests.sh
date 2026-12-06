@@ -19111,14 +19111,16 @@ EOF
 T78F_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78f_router_no_hijack.sdr")"
 assert_eq "conc_router_no_hijack_strict_wmax2" "router_no_hijack_ok" "$T78F_OUT"
 
-# 78b. Fragmented 1ms waitAny rescue in a fresh cold process (P=1, W_max=4), asserting stall-rescue counter
+# 78b. Fragmented 1ms waitAny rescue in a fresh cold process (P=1, W_max=4)
+# Note: real-clock 1ms waitAny may expand via either the 2ms grace path (e.g. OS timer slack on Windows)
+# or the 25ms stall-rescue path; the 25ms stall-rescue branch & counter are deterministically unit-tested
+# in tests/conc_monitor_eval.c under controlled timestamps.
 cat > "$TMP_DIR/t78b_conc_fragmented_and_p1.sdr" << 'EOF'
 use std.conc.{spawn, await, waitAny}
 use std.list.listLen
 use std.str.intToStr
 
 extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
-extern "sdr_conc_pool_stall_rescues" def poolStallRescues(): Int
 
 def main(): Void = {
     let outer = spawn(() -> {
@@ -19131,8 +19133,8 @@ def main(): Void = {
         await(inner)
     });
     if (await(outer) != 777) panic("bad fragmented waitAny rescue");
-    if (i32ToInt(poolWorkerCount()) < 2 || poolStallRescues() < 1) {
-        panic("expected stall-rescue compensation worker, count=" + intToStr(i32ToInt(poolWorkerCount())) + " rescues=" + intToStr(poolStallRescues()))
+    if (i32ToInt(poolWorkerCount()) < 2) {
+        panic("expected compensation worker, count=" + intToStr(i32ToInt(poolWorkerCount())))
     };
     printLn("conc_p1_fragmented_ok")
 }
@@ -19167,6 +19169,119 @@ T78C_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$SIDRA_BIN" run --dev --no-cach
 assert_eq "conc_p1_wmax1_self_help" "conc_p1_wmax1_par_ok" "$T78C_OUT"
 T78C2_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c_p1_wmax1_par.sdr")"
 assert_eq "conc_p2_wmax2_deep_self_help" "conc_p1_wmax1_par_ok" "$T78C2_OUT"
+
+# 78g. Soft-depth cap transition (P=1 -> W_max=2) with mixed queue [B, T] where B waits on MVar filled by T
+cat > "$TMP_DIR/t78g_soft_depth_cap_transition.sdr" << 'EOF'
+use std.conc.{spawn, await, mvarEmpty, mvarPut, mvarTake}
+use std.str.intToStr
+
+def mixedCapAtDepth(depth: Int): Int =
+    if (depth <= 0) {
+        let mv = mvarEmpty();
+        let b = spawn(() -> mvarTake(mv) + 1);
+        let t = spawn(() -> {
+            mvarPut(mv, 41);
+            41
+        });
+        let rt = await(t);
+        let rb = await(b);
+        rt + rb
+    } else {
+        await(spawn(() -> mixedCapAtDepth(depth - 1)))
+    }
+
+def main(): Void = {
+    let r = await(spawn(() -> mixedCapAtDepth(32)));
+    if (r != 83) panic("bad soft-cap transition res: " + intToStr(r));
+    printLn("soft_depth_cap_transition_ok")
+}
+EOF
+T78G_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78g_soft_depth_cap_transition.sdr")"
+assert_eq "conc_soft_depth_cap_transition" "soft_depth_cap_transition_ok" "$T78G_OUT"
+
+# 78h. Hard-depth (256) handoff at P=W_max=2: worker A reaches depth 256 while worker B is busy,
+# parks without aborting, and worker B takes over frame 257 on a fresh stack once released.
+cat > "$TMP_DIR/t78h_hard_depth_handoff.sdr" << 'EOF'
+use std.conc.{spawn, await, mvarEmpty, mvarPut, mvarTake, atomicNew, atomicAdd, atomicLoad, atomicStore}
+use std.str.intToStr
+use sys.time.sleepMs
+
+extern "sdr_conc_pool_active_waiters" def poolActiveWaiters(): Int32
+
+def deepChainNotify(rem: Int, reached256: AtomicInt): Int =
+    if (rem <= 0) 1
+    else {
+        if (rem == 14) atomicStore(reached256, 1) else ();
+        await(spawn(() -> deepChainNotify(rem - 1, reached256) + 1))
+    }
+
+def main(): Void = {
+    let blockerEntered = atomicNew(0);
+    let gate = mvarEmpty();
+    let blocker = spawn(() -> {
+        let _ = atomicAdd(blockerEntered, 1);
+        mvarTake(gate)
+    });
+    while (atomicLoad(blockerEntered) < 1) {
+        sleepMs(1)
+    };
+
+    let reached256 = atomicNew(0);
+    let chain = spawn(() -> deepChainNotify(270, reached256));
+    while (atomicLoad(reached256) < 1 || i32ToInt(poolActiveWaiters()) < 1) {
+        sleepMs(1)
+    };
+    mvarPut(gate, 99);
+    let r = await(chain);
+    let b = await(blocker);
+    if (r != 271 || b != 99) panic("bad hard-depth handoff: " + intToStr(r) + "/" + intToStr(b));
+    printLn("hard_depth_handoff_ok")
+}
+EOF
+T78H_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78h_hard_depth_handoff.sdr")"
+assert_eq "conc_hard_depth_handoff_wmax2" "hard_depth_handoff_ok" "$T78H_OUT"
+
+# 78i. True hard-depth exhaustion (all workers blocked at depth 256 on W_max=1 and dual W_max=2) aborts cleanly
+cat > "$TMP_DIR/t78i_hard_depth_exhausted.sdr" << 'EOF'
+use std.conc.{spawn, await}
+use sys.env.args
+
+def deepSpawnChain(depth: Int): Int =
+    if (depth <= 0) 1
+    else await(spawn(() -> deepSpawnChain(depth - 1) + 1))
+
+def main(): Void = {
+    let argv = args();
+    let mode = match argv {
+        Cons(_, Cons(m, _)) -> m,
+        _ -> "single",
+    };
+    if (mode == "dual") {
+        let t1 = spawn(() -> deepSpawnChain(270));
+        let t2 = spawn(() -> deepSpawnChain(270));
+        let _ = await(t1) + await(t2);
+        ()
+    } else {
+        let _ = await(spawn(() -> deepSpawnChain(270)));
+        ()
+    }
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" "$TMP_DIR/t78i_hard_depth_exhausted.sdr"
+T78I1_ERR="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" single 2>&1 || true)"
+if SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" single >/dev/null 2>&1 || ! echo "$T78I1_ERR" | grep -q "nested task self-help depth limit"; then
+    echo "FAIL [conc_hard_depth_exhausted_wmax1]: expected deterministic depth-limit abort, got: $T78I1_ERR" >&2
+    exit 1
+fi
+echo "PASS [conc_hard_depth_exhausted_wmax1]: deterministic depth-limit abort verified"
+PASS=$((PASS + 1))
+T78I2_ERR="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" dual 2>&1 || true)"
+if SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" dual >/dev/null 2>&1 || ! echo "$T78I2_ERR" | grep -q "nested task self-help depth limit"; then
+    echo "FAIL [conc_hard_depth_exhausted_wmax2]: expected deterministic dual depth-limit abort, got: $T78I2_ERR" >&2
+    exit 1
+fi
+echo "PASS [conc_hard_depth_exhausted_wmax2]: deterministic dual depth-limit abort verified"
+PASS=$((PASS + 1))
 
 # 78d. Pure Actor-only process (never calls spawn / pool_init_once)
 cat > "$TMP_DIR/t78d_actor_only_await.sdr" << 'EOF'
