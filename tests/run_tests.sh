@@ -21931,6 +21931,49 @@ if [ "$T86_SND_WARM_RC" -eq 0 ] || [ "$T86_SND_WARM" != "$T86_SND_COLD" ]; then
     exit 1
 fi
 
+# 86q. R6 Blocker regression: entry-module taintedTopSet change (`def n: Int = 0` -> `{ let tmp = cell 0; @tmp }`) invalidates bpkg
+mkdir -p "$T86_ROOT/tnt_pkg/src" "$T86_ROOT/tnt_app/src" "$T86_ROOT/tnt_home"
+cat > "$T86_ROOT/tnt_pkg/sidra.toml" << 'EOF'
+name = "tntpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/tnt_pkg/src/lib.sdr" << 'EOF'
+pub def (Send a) => label: a -> Int = _ -> 1
+pub def run(n: Int): Int = label(() -> n)
+EOF
+cat > "$T86_ROOT/tnt_app/sidra.toml" << 'EOF'
+name = "tnt_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+tntpkg = { path = "../tnt_pkg" }
+EOF
+cat > "$T86_ROOT/tnt_app/src/main.sdr" << 'EOF'
+use tntpkg.lib.run
+def n: Int = 0
+def main(): Void = if (run(n) == 1) printLn("ok") else printLn("no")
+EOF
+(cd "$T86_ROOT/tnt_app" && SIDRA_HOME="$T86_ROOT/tnt_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/tnt_bin")
+assert_eq "p33_pkg_taint_init" "ok" "$("$T86_ROOT/tnt_bin")"
+cat > "$T86_ROOT/tnt_app/src/main.sdr" << 'EOF'
+use tntpkg.lib.run
+def n: Int = { let tmp = cell 0; @tmp }
+def main(): Void = if (run(n) == 1) printLn("ok") else printLn("no")
+EOF
+set +e
+T86_TNT_WARM="$(cd "$T86_ROOT/tnt_app" && SIDRA_HOME="$T86_ROOT/tnt_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/tnt_bin" 2>&1)"
+T86_TNT_WARM_RC=$?
+T86_TNT_COLD="$(cd "$T86_ROOT/tnt_app" && SIDRA_HOME="$T86_ROOT/tnt_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/tnt_bin" 2>&1)"
+T86_TNT_COLD_RC=$?
+set -e
+if [ "$T86_TNT_WARM_RC" -eq 0 ] || [ "$T86_TNT_WARM" != "$T86_TNT_COLD" ]; then
+    echo "FAIL [p33_pkg_taint_invalidation]: expected non-Send error matching cold build! warm_rc=$T86_TNT_WARM_RC cold_rc=$T86_TNT_COLD_RC" >&2
+    echo "WARM: $T86_TNT_WARM" >&2
+    echo "COLD: $T86_TNT_COLD" >&2
+    exit 1
+fi
+
 # --no-cache writes zero new .sdrbuild or .ref files into a fresh cache dir
 mkdir -p "$T86_ROOT/nocache_proj/src" "$T86_ROOT/nocache_home"
 cp "$T86_ROOT/app/sidra.toml" "$T86_ROOT/nocache_proj/sidra.toml"
