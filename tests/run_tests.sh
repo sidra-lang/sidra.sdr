@@ -21366,16 +21366,112 @@ assert_eq "p33_reexport_invalidation" "37|1|10|201|12|22" "$("$T86_ROOT/app_dev_
 (cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin")
 assert_eq "p33_upstream_pkg_invalidation" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
 
-# 86c. Resilience: corrupt .sdrbuild, corrupt cgu_s_*.ref, and delete cached cgu_*.o -> rebuild recovers cleanly
-for bf in "$T86_ROOT/app/build/cache/proj/sdrbuild/"*.sdrbuild; do
+# 86c. Resilience (split per fallback path):
+# Reset cgu cache dir and do one clean --dev build so every .ref/.o belongs to this exact build.
+rm -rf "$T86_ROOT/app/build/cache/cgu" "$T86_ROOT/app_dev_bin"
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin")
+assert_eq "p33_clean_cgu_seed" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+# (1) Corrupt ONLY 1 active cgu_s_*.ref -> rebuild misses pre-emit for 1 CGU but reuses existing .o (cgu_miss=0)
+T86_ONE_REF="$(ls "$T86_ROOT/app/build/cache/cgu/"cgu_s_*.ref 2>/dev/null | head -n1)"
+if [ -z "$T86_ONE_REF" ]; then
+    echo "FAIL [p33_ref_exists]: expected at least one cgu_s_*.ref file" >&2
+    exit 1
+fi
+T86_ONE_OBJ="$(awk -F '\t' '{print $3}' "$T86_ONE_REF")"
+if [ -z "$T86_ONE_OBJ" ] || [ ! -f "$T86_ROOT/app/build/cache/cgu/$T86_ONE_OBJ" ]; then
+    echo "FAIL [p33_ref_obj_exists]: expected valid .o referenced by $T86_ONE_REF, got '$T86_ONE_OBJ'" >&2
+    exit 1
+fi
+printf '#cgu-ref-v1\tbad\t../escape.o\t0000\n' > "$T86_ONE_REF"
+rm -f "$T86_ROOT/app_dev_bin"
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin" 2>"$T86_ROOT/corrupt_ref.stats")
+assert_eq "p33_corrupt_ref_recovery" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+if ! grep -q "cgu_miss=0" "$T86_ROOT/corrupt_ref.stats"; then
+    echo "FAIL [p33_corrupt_ref_reuses_obj]: expected cgu_miss=0 after corrupting only .ref, got: $(cat "$T86_ROOT/corrupt_ref.stats")" >&2
+    exit 1
+fi
+# (2) Delete ONLY 1 active .o referenced by that .ref -> rebuild recompiles exactly 1 CGU (cgu_miss=1)
+rm -f "$T86_ROOT/app/build/cache/cgu/$T86_ONE_OBJ" "$T86_ROOT/app_dev_bin"
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin" 2>"$T86_ROOT/missing_obj.stats")
+assert_eq "p33_missing_obj_recovery" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+if ! grep -q "cgu_miss=1" "$T86_ROOT/missing_obj.stats"; then
+    echo "FAIL [p33_missing_obj_recompiles_one]: expected cgu_miss=1 after deleting one .o, got: $(cat "$T86_ROOT/missing_obj.stats")" >&2
+    exit 1
+fi
+# (3) Corrupt .sdrbuild and .sdrpub with truncated / malformed payload -> rebuild recovers cleanly
+for bf in "$T86_ROOT/app/build/cache/proj/sdrbuild/"*.sdrbuild "$T86_ROOT/app/build/cache/proj/sdrbuild/"*.sdrpub; do
     [ -f "$bf" ] && printf 'CORRUPTED_TRUNCATED' > "$bf"
 done
-for rf in "$T86_ROOT/app/build/cache/cgu/"cgu_s_*.ref; do
-    [ -f "$rf" ] && printf '#cgu-ref-v1\tbad\t../escape.o\t0000\n' > "$rf"
-done
-rm -f "$T86_ROOT/app/build/cache/cgu/"cgu_*.o "$T86_ROOT/app_dev_bin"
+rm -f "$T86_ROOT/app_dev_bin"
 (cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin")
-assert_eq "p33_corrupt_cache_recovery" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+assert_eq "p33_corrupt_sdrbuild_recovery" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+
+# 86d. Blocker 1 regression: newly inferred generic constraint (`x + x` on `pub def ident(x: a): a`) invalidates sibling caller
+mkdir -p "$T86_ROOT/gen_proj/src" "$T86_ROOT/gen_home"
+cat > "$T86_ROOT/gen_proj/sidra.toml" << 'EOF'
+name = "p33_gen_constraint"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/gen_proj/src/mod_a.sdr" << 'EOF'
+pub def ident(x: a): a = x
+EOF
+cat > "$T86_ROOT/gen_proj/src/mod_b.sdr" << 'EOF'
+use mod_a.ident
+pub def callBool(): Bool = ident(true)
+EOF
+cat > "$T86_ROOT/gen_proj/src/main.sdr" << 'EOF'
+use mod_b.callBool
+def main(): Void = if (callBool()) printLn("ok") else printLn("no")
+EOF
+(cd "$T86_ROOT/gen_proj" && SIDRA_HOME="$T86_ROOT/gen_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/gen_bin")
+assert_eq "p33_gen_constraint_init" "ok" "$("$T86_ROOT/gen_bin")"
+cat > "$T86_ROOT/gen_proj/src/mod_a.sdr" << 'EOF'
+pub def ident(x: a): a = x + x
+EOF
+set +e
+T86_GEN_ERR="$(cd "$T86_ROOT/gen_proj" && SIDRA_HOME="$T86_ROOT/gen_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/gen_bin" 2>&1)"
+T86_GEN_RC=$?
+set -e
+if [ "$T86_GEN_RC" -eq 0 ] || ! printf '%s' "$T86_GEN_ERR" | grep -q "No instance of 'Add'"; then
+    echo "FAIL [p33_gen_constraint_invalidation]: expected Add constraint error on warm build, got rc=$T86_GEN_RC err=$T86_GEN_ERR" >&2
+    exit 1
+fi
+
+# 86e. Blocker 2 regression: `assert(forall ...)` purity error when callee becomes impure on warm build
+mkdir -p "$T86_ROOT/pur_proj/src" "$T86_ROOT/pur_home"
+cat > "$T86_ROOT/pur_proj/sidra.toml" << 'EOF'
+name = "p33_quant_purity"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/pur_proj/src/mod_a.sdr" << 'EOF'
+pub def good(x: Int): Bool = x >= 0 || x < 0
+EOF
+cat > "$T86_ROOT/pur_proj/src/mod_b.sdr" << 'EOF'
+use mod_a.good
+pub def checkProp(): Void = {
+    assert(forall (i: Int) -> good(i));
+    ()
+}
+EOF
+cat > "$T86_ROOT/pur_proj/src/main.sdr" << 'EOF'
+use mod_b.checkProp
+def main(): Void = { checkProp(); printLn("pure") }
+EOF
+(cd "$T86_ROOT/pur_proj" && SIDRA_HOME="$T86_ROOT/pur_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/pur_bin")
+assert_eq "p33_quant_purity_init" "pure" "$("$T86_ROOT/pur_bin")"
+cat > "$T86_ROOT/pur_proj/src/mod_a.sdr" << 'EOF'
+pub def good(x: Int): Bool = { printLn("impure"); x >= 0 || x < 0 }
+EOF
+set +e
+T86_PUR_ERR="$(cd "$T86_ROOT/pur_proj" && SIDRA_HOME="$T86_ROOT/pur_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/pur_bin" 2>&1)"
+T86_PUR_RC=$?
+set -e
+if [ "$T86_PUR_RC" -eq 0 ] || ! printf '%s' "$T86_PUR_ERR" | grep -q "Purity error"; then
+    echo "FAIL [p33_quant_purity_invalidation]: expected Purity error on warm build, got rc=$T86_PUR_RC err=$T86_PUR_ERR" >&2
+    exit 1
+fi
 
 # --no-cache writes zero new .sdrbuild or .ref files into a fresh cache dir
 mkdir -p "$T86_ROOT/nocache_proj/src" "$T86_ROOT/nocache_home"
@@ -21383,7 +21479,7 @@ cp "$T86_ROOT/app/sidra.toml" "$T86_ROOT/nocache_proj/sidra.toml"
 cp "$T86_ROOT/app/src/"*.sdr "$T86_ROOT/nocache_proj/src/"
 (cd "$T86_ROOT/nocache_proj" && SIDRA_HOME="$T86_ROOT/nocache_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/nocache_bin")
 assert_eq "p33_nocache_run" "57|1|10|201|12|22" "$("$T86_ROOT/nocache_bin")"
-T86_NC_FILES="$(find "$T86_ROOT/nocache_proj" "$T86_ROOT/nocache_home" \( -name '*.sdrbuild' -o -name 'cgu_s_*.ref' \) 2>/dev/null || true)"
+T86_NC_FILES="$(find "$T86_ROOT/nocache_proj" "$T86_ROOT/nocache_home" \( -name '*.sdrbuild' -o -name '*.sdrpub' -o -name 'cgu_s_*.ref' \) 2>/dev/null || true)"
 if [ -n "$T86_NC_FILES" ]; then
     echo "FAIL [p33_nocache_no_write]: --no-cache wrote cache files: $T86_NC_FILES" >&2
     exit 1

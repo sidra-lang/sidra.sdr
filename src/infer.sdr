@@ -10,7 +10,7 @@ use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
 use std.str.{intToStr, strJoin, strStartsWith, strContains}
 use ast.{
-    Span, MkSpan,
+    Span, MkSpan, Visibility, VisPublic,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
     isModeVarName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, sortUniqueStrings, assocLookup, findStrIndex, forEachZip, tryZipForEach, typeToString, prettySymbolName, typesEqual,
     ConstraintSpec, MkConstraint,
@@ -3351,6 +3351,11 @@ pub data CheckCacheCtx {
         ccOnErasedDefs: List Def -> Void,
         ccRequireCachedForm: Bool,
         ccCachedForms: Map String Form,
+        ccRootFiles: Map Int Bool,
+        ccHasExpectedPubSigs: Cell Bool,
+        ccExpectedPubSigs: Map String String,
+        ccActualPubSigs: Map String String,
+        ccRootSigDiverged: Cell Bool,
         ccSkipDefs: Map String Bool,
         ccSkipPurity: Map String (Bool, List String),
         ccSkipConceptFiles: Map Int Bool,
@@ -3534,6 +3539,88 @@ def schemesAlphaEqModModes(a: Scheme, b: Scheme): Bool = {
     strListsExactEqual(filterNonModeStrings(tpsA), filterNonModeStrings(tpsB))
     && typesAlphaEqModModes(schemeBody(a), schemeBody(b), tpsA, tpsB, m12, m21)
     && constraintsAlphaEqModModes(schemeConstraints(a), schemeConstraints(b), tpsA, tpsB, m12, m21)
+}
+
+def canonNormTypeRec(
+    ty: Type,
+    boundSet: Map String Bool,
+    ren: Map String String,
+    freeRen: Map String String,
+    nextM: Cell Int,
+    nextT: Cell Int,
+    nextFreeT: Cell Int
+): Type = match ty {
+    TyVoid -> TyVoid,
+    TyCon(n) -> TyCon(n),
+    TyVar(v) ->
+        if (isModeVarName(v)) match mapGet(ren, v) {
+            Some(nm) -> TyVar(nm),
+            None -> {
+                let i = @nextM;
+                nextM <- i + 1;
+                let nm = "$m" + intToStr(i);
+                mapInsert(ren, v, nm);
+                TyVar(nm)
+            },
+        } else if (mapContains(boundSet, v)) match mapGet(ren, v) {
+            Some(nm) -> TyVar(nm),
+            None -> {
+                let i = @nextT;
+                nextT <- i + 1;
+                let nm = "$t" + intToStr(i);
+                mapInsert(ren, v, nm);
+                TyVar(nm)
+            },
+        } else if (strStartsWith(v, ".")) match mapGet(freeRen, v) {
+            Some(nm) -> TyVar(nm),
+            None -> {
+                let i = @nextFreeT;
+                nextFreeT <- i + 1;
+                let nm = "!t" + intToStr(i);
+                mapInsert(freeRen, v, nm);
+                TyVar(nm)
+            },
+        } else TyVar("!" + v),
+    TyArr(mo, ps, r) -> TyArr(
+        canonNormTypeRec(mo, boundSet, ren, freeRen, nextM, nextT, nextFreeT),
+        listMap(ps, p -> canonNormTypeRec(p, boundSet, ren, freeRen, nextM, nextT, nextFreeT)),
+        canonNormTypeRec(r, boundSet, ren, freeRen, nextM, nextT, nextFreeT)
+    ),
+    TyTuple(ts) -> TyTuple(listMap(ts, t -> canonNormTypeRec(t, boundSet, ren, freeRen, nextM, nextT, nextFreeT))),
+    TyComp(f, a) -> TyComp(
+        canonNormTypeRec(f, boundSet, ren, freeRen, nextM, nextT, nextFreeT),
+        canonNormTypeRec(a, boundSet, ren, freeRen, nextM, nextT, nextFreeT)
+    ),
+}
+
+def canonicalSchemeEncoding(scm: Scheme): String = {
+    let boundSet: Map String Bool = mapNew();
+    forEach(schemeTypeParams(scm), tp -> mapInsert(boundSet, tp, true));
+    let ren: Map String String = mapNew();
+    let freeRen: Map String String = mapNew();
+    let nextM = cell 0;
+    let nextT = cell 0;
+    let nextFreeT = cell 0;
+    let normBody = canonNormTypeRec(schemeBody(scm), boundSet, ren, freeRen, nextM, nextT, nextFreeT);
+    let b = bytesNew();
+    encodeTypeStruct(b, normBody);
+    let csEncRev: Cell (List String) = cell Nil;
+    forEach(schemeConstraints(scm), (c: ConstraintSpec) -> {
+        let cb = bytesNew();
+        pushLenTagged(cb, c.conceptName);
+        bytesPushStr(cb, intToStr(listLen(c.typeArgs)));
+        bytesPushByte(cb, 91);
+        forEach(c.typeArgs, a -> encodeTypeStruct(cb, canonNormTypeRec(a, boundSet, ren, freeRen, nextM, nextT, nextFreeT)));
+        bytesPushByte(cb, 93);
+        csEncRev <- Cons(bytesToString(cb), @csEncRev)
+    });
+    let csSorted = sortUniqueStrings(@csEncRev);
+    bytesPushByte(b, 124);
+    bytesPushStr(b, intToStr(listLen(csSorted)));
+    bytesPushByte(b, 91);
+    forEach(csSorted, ce -> pushLenTagged(b, ce));
+    bytesPushByte(b, 93);
+    bytesToString(b)
 }
 
 def normalizeDiagTypeVarsRec(ty: Type, ren: Map String String, nextIdx: Cell Int): Type = match ty {
@@ -3843,7 +3930,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                 None -> mapGet(explicitSkipAnnots, d.ident),
             };
             let skipHitOpt = match (ccOpt, expSkipSig) {
-                (Some(cc), Some(escm)) if (mapContains(cc.ccSkipDefs, d.ident) && !mapContains(placeholders, d.ident)) -> {
+                (Some(cc), Some(escm)) if (mapContains(cc.ccSkipDefs, d.ident) && !mapContains(placeholders, d.ident) && !formHasContractOrAssert(f)) -> {
                     let blockedByUnann = match mapGet(cc.ccFilePkgTags, d.dpos.fileId) {
                         Some(pt) -> mapContains(cc.ccPkgHasUnann, pt),
                         None -> true,
@@ -4027,39 +4114,66 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                     let infZonked = zonkForm(ctx.subst, inf0);
                     forEach(userAnnotVs, uv -> if (!isModeVarName(uv)) substRemove(ctx.subst, uv));
                     mapInsert(baseMap, d.ident, generalScm);
-                    if (diagWarnSeq() == warnSeqBefore && !formHasContractSpec(f)) {
+                    let checkSigMatchesExplicit = () ->
+                        if (@annotSchemeUnchanged) true
+                        else if (listContainsStr(@delayedUnann, d.ident)) false
+                        else {
+                            let rawSigOpt = match f.node {
+                                ExContract(_, inner) -> explicitFnSigFromAbs(inner),
+                                _ -> explicitFnSigFromAbs(f),
+                            };
+                            match rawSigOpt {
+                                None -> false,
+                                Some(rawSig) -> {
+                                    let wSave = diagWarnSeq();
+                                    let prevSuppress = @ctx.suppressWarnDep;
+                                    ctx.suppressWarnDep <- true;
+                                    diagBeginSpeculativeWarnings();
+                                    let expOpt = match expandPolyScheme(ctx, rawSig, d.dpos) {
+                                        Ok(exp0) -> match checkSchemeKinds(ctx, exp0, d.dpos) {
+                                            Ok(()) -> Some(if (mapContains(ctx.taintedTopSet, d.ident)) pinOuterSchemeLocal(exp0) else exp0),
+                                            Err(_) -> None,
+                                        },
+                                        Err(_) -> None,
+                                    };
+                                    diagDiscardSpeculativeWarnings();
+                                    ctx.suppressWarnDep <- prevSuppress;
+                                    let warnDuringExpand = diagWarnSeq() != wSave;
+                                    diagRestoreWarnSeq(wSave);
+                                    if (warnDuringExpand) false
+                                    else match expOpt {
+                                        Some(expSig) -> schemesAlphaEqModModes(generalScm, expSig),
+                                        None -> false,
+                                    }
+                                },
+                            }
+                        };
+                    // Soundness guard for intra-package module cache: record canonical post-Pass-6 scheme
+                    // (including inferred generic constraints & mode relations) for every non-skipped public
+                    // root def; on a warm build, any divergence from the snapshot cached sibling modules were
+                    // compiled against triggers a clean uncached fallback.
+                    forEach(ccOpt, (cc: CheckCacheCtx) ->
+                        if (cc.ccRequireCachedForm && mapContains(cc.ccRootFiles, d.dpos.fileId)) {
+                            match d.vis {
+                                VisPublic -> {
+                                    let enc = canonicalSchemeEncoding(generalScm);
+                                    mapInsert(cc.ccActualPubSigs, d.ident, enc);
+                                    if (@cc.ccHasExpectedPubSigs && !@cc.ccRootSigDiverged) {
+                                        match mapGet(cc.ccExpectedPubSigs, d.ident) {
+                                            Some(expEnc) if (expEnc == enc) -> (),
+                                            _ -> { cc.ccRootSigDiverged <- true },
+                                        }
+                                    }
+                                },
+                                _ -> (),
+                            }
+                        }
+                    );
+                    if (diagWarnSeq() == warnSeqBefore && !formHasContractOrAssert(f)) {
                         forEach(ccOpt, (cc: CheckCacheCtx) ->
                             forEach(mapGet(cc.ccFilePkgTags, d.dpos.fileId), pt ->
                                 if (mapContains(cc.ccWatchPkgs, pt) && !mapContains(cc.ccPkgHasUnann, pt)) {
-                                    let sigMatchesExplicit =
-                                        if (@annotSchemeUnchanged) true
-                                        else if (listContainsStr(@delayedUnann, d.ident)) false
-                                        else match explicitFnSigFromAbs(f) {
-                                            None -> false,
-                                            Some(rawSig) -> {
-                                                let wSave = diagWarnSeq();
-                                                let prevSuppress = @ctx.suppressWarnDep;
-                                                ctx.suppressWarnDep <- true;
-                                                diagBeginSpeculativeWarnings();
-                                                let expOpt = match expandPolyScheme(ctx, rawSig, d.dpos) {
-                                                    Ok(exp0) -> match checkSchemeKinds(ctx, exp0, d.dpos) {
-                                                        Ok(()) -> Some(if (mapContains(ctx.taintedTopSet, d.ident)) pinOuterSchemeLocal(exp0) else exp0),
-                                                        Err(_) -> None,
-                                                    },
-                                                    Err(_) -> None,
-                                                };
-                                                diagDiscardSpeculativeWarnings();
-                                                ctx.suppressWarnDep <- prevSuppress;
-                                                let warnDuringExpand = diagWarnSeq() != wSave;
-                                                diagRestoreWarnSeq(wSave);
-                                                if (warnDuringExpand) false
-                                                else match expOpt {
-                                                    Some(expSig) -> schemesAlphaEqModModes(generalScm, expSig),
-                                                    None -> false,
-                                                }
-                                            },
-                                        };
-                                    if (sigMatchesExplicit) {
+                                    if (checkSigMatchesExplicit()) {
                                         mapInsert(candidateRecPkgs, d.ident, pt)
                                     }
                                 }
