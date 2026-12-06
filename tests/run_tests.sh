@@ -20792,5 +20792,247 @@ fi
 echo "PASS [p23_sdrmeta_cache]: Layer 1/2 .sdrmeta cache, negative probes, pkgName key, purity preservation, warning order parity, expanded instance fp & integrity checksum verified"
 PASS=$((PASS + 1))
 
+# 84. P3.1 parallel wave frontend determinism, fast string equality (`@__sdr_str_eq_len`), memcmp collision guard & leaf-loop hashString parity
+T84_ROOT="$TMP_DIR/p31_parallel_frontend"
+rm -rf "$T84_ROOT"
+mkdir -p "$T84_ROOT/proj/src" "$T84_ROOT/errproj/src" "$T84_ROOT/memcmp_proj/src"
+ABS_SIDRA_84="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_84="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+
+# 84a. Multi-module wave determinism: SIDRA_JOBS=1 vs SIDRA_JOBS=4 must emit byte-for-byte identical LLVM IR & check output
+cat > "$T84_ROOT/proj/sidra.toml" << 'EOF'
+name = "p31_det"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+for k in 1 2 3 4 5 6 7 8; do
+cat > "$T84_ROOT/proj/src/m${k}.sdr" << EOF
+use std.hash.hash
+use std.map.{Map, mapNew, mapInsert, mapGet}
+use std.option.{Option, Some, None}
+pub def f${k}(s: String): Int = {
+    let m: Map String Int = mapNew();
+    mapInsert(m, "alpha", ${k});
+    mapInsert(m, "beta_${k}", hash(s) & 1023);
+    match mapGet(m, s) {
+        Some(v) -> v,
+        None -> if (s == "alpha") 99 else if (s != "") ${k} + 1 else 0,
+    }
+}
+EOF
+done
+cat > "$T84_ROOT/proj/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use m1.f1
+use m2.f2
+use m3.f3
+use m4.f4
+use m5.f5
+use m6.f6
+use m7.f7
+use m8.f8
+def main(): Void = {
+    let s1 = "alpha";
+    let s2 = "al" + "pha";
+    let ok = (s1 == s1) && (s1 == s2) && !(s1 != s2) && ("" == "") && !("" == s1) && !("ab" == "abc");
+    if (!ok) panic("string eq failed");
+    let total = f1(s2) + f2("beta_2") + f3("missing") + f4("") + f5("alpha") + f6("x") + f7("y") + f8("z");
+    printLn(intToStr(total))
+}
+EOF
+(cd "$T84_ROOT/proj" && SIDRA_JOBS=1 "$ABS_SIDRA_84" build --emit-llvm --release --no-cache -o "$T84_ROOT/ir_j1.ll")
+(cd "$T84_ROOT/proj" && SIDRA_JOBS=4 "$ABS_SIDRA_84" build --emit-llvm --release --no-cache -o "$T84_ROOT/ir_j4.ll")
+if ! cmp -s "$T84_ROOT/ir_j1.ll" "$T84_ROOT/ir_j4.ll"; then
+    echo "FAIL [p31_wave_ir_determinism]: SIDRA_JOBS=1 and SIDRA_JOBS=4 produced different LLVM IR" >&2
+    diff -u "$T84_ROOT/ir_j1.ll" "$T84_ROOT/ir_j4.ll" | head -n 40 >&2 || true
+    exit 1
+fi
+if ! grep -q "define internal i1 @__sdr_str_eq_len" "$T84_ROOT/ir_j4.ll"; then
+    echo "FAIL [p31_str_eq_helper]: expected internal @__sdr_str_eq_len helper in emitted IR" >&2
+    exit 1
+fi
+(cd "$T84_ROOT/proj" && SIDRA_JOBS=4 "$ABS_SIDRA_84" build --release --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/p31_det_bin")
+T84_OUT="$("$T84_ROOT/p31_det_bin")"
+if [ -z "$T84_OUT" ]; then
+    echo "FAIL [p31_det_run]: empty output from p31_det_bin" >&2
+    exit 1
+fi
+
+# 84b. Deterministic parse-error ordering under parallel wave parsing (multiple broken files in same wave)
+cat > "$T84_ROOT/errproj/sidra.toml" << 'EOF'
+name = "p31_err"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T84_ROOT/errproj/src/a_bad.sdr" << 'EOF'
+pub def brokenA(): Int = 1 +
+EOF
+cat > "$T84_ROOT/errproj/src/b_bad.sdr" << 'EOF'
+pub def brokenB(): Int = @@@
+EOF
+cat > "$T84_ROOT/errproj/src/main.sdr" << 'EOF'
+use a_bad.brokenA
+use b_bad.brokenB
+def main(): Void = { let _ = brokenA() + brokenB(); () }
+EOF
+set +e
+(cd "$T84_ROOT/errproj" && SIDRA_JOBS=1 "$ABS_SIDRA_84" check --no-cache >"$T84_ROOT/err_j1.out" 2>"$T84_ROOT/err_j1.err")
+RC_E1=$?
+(cd "$T84_ROOT/errproj" && SIDRA_JOBS=4 "$ABS_SIDRA_84" check --no-cache >"$T84_ROOT/err_j4.out" 2>"$T84_ROOT/err_j4.err")
+RC_E4=$?
+set -e
+if [ "$RC_E1" -eq 0 ] || [ "$RC_E4" -eq 0 ] || ! cmp -s "$T84_ROOT/err_j1.err" "$T84_ROOT/err_j4.err"; then
+    echo "FAIL [p31_wave_err_determinism]: parallel wave error differed from SIDRA_JOBS=1" >&2
+    diff -u "$T84_ROOT/err_j1.err" "$T84_ROOT/err_j4.err" >&2 || true
+    exit 1
+fi
+
+# 84c. User `extern "memcmp"` import AND `pub extern "memcmp"` C-export collision guards (multi-CGU & --single-cgu)
+cat > "$T84_ROOT/memcmp_proj/src/main.sdr" << 'EOF'
+extern "memcmp" def rawMemcmp(a: Ptr, b: Ptr, n: Int): Int32
+def main(): Void = {
+    let a = "hello";
+    let b = "hel" + "lo";
+    if (!(a == b) || a == "world") panic("memcmp guard eq failed");
+    printLn("1")
+}
+EOF
+"$ABS_SIDRA_84" "$T84_ROOT/memcmp_proj/src/main.sdr" --release --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/p31_memcmp_bin"
+T84_MC_OUT="$("$T84_ROOT/p31_memcmp_bin")"
+if [ "$T84_MC_OUT" != "1" ]; then
+    echo "FAIL [p31_memcmp_guard]: expected 1, got '$T84_MC_OUT'" >&2
+    exit 1
+fi
+mkdir -p "$T84_ROOT/memcmp_exp/src"
+cat > "$T84_ROOT/memcmp_exp/sidra.toml" << 'EOF'
+name = "p31_memcmp_exp"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T84_ROOT/memcmp_exp/src/capi.sdr" << 'EOF'
+pub extern "memcmp" def compareViaC(a: Int, b: Int): Int = a - b
+EOF
+cat > "$T84_ROOT/memcmp_exp/src/main.sdr" << 'EOF'
+use capi.compareViaC
+def main(): Void = {
+    if (compareViaC(7, 3) != 4) panic("c export failed");
+    printLn("ok")
+}
+EOF
+(cd "$T84_ROOT/memcmp_exp" && "$ABS_SIDRA_84" build --release --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/p31_mcexp_multi")
+(cd "$T84_ROOT/memcmp_exp" && "$ABS_SIDRA_84" build --release --single-cgu --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/p31_mcexp_single")
+
+# 84e. Arbitrary user while loop with strLen/strByteAt retains GC safepoint poll, and >4096B hashString matches FNV-1a across chunks
+cat > "$T84_ROOT/str_loop_sp.sdr" << 'EOF'
+use std.hash.hash
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+def countA(s: String, limit: Int): Int = {
+    let i = cell 0;
+    let c = cell 0;
+    while (@i < limit && @i < strLen(s)) {
+        if (strByteAt(s, @i) == 97) c <- @c + 1;
+        i <- @i + 1
+    };
+    @c
+}
+def refHash(s: String): Int = {
+    let n = strLen(s);
+    let h = cell (-2128831035);
+    let i = cell 0;
+    while (@i < n) {
+        h <- (@h ^ strByteAt(s, @i)) * 16777619;
+        i <- @i + 1
+    };
+    let h1 = (@h ^ (@h >>> 16)) * 73244475;
+    let h2 = (h1 ^ (h1 >>> 16)) * 73244475;
+    (h2 ^ (h2 >>> 16)) & 2147483647
+}
+def main(): Void = {
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < 5000) {
+        bytesPushByte(b, 97 + (@i % 26));
+        i <- @i + 1
+    };
+    let big = bytesToString(b);
+    if (hash(big) != refHash(big)) panic("big string hash mismatch");
+    if (hash("") != refHash("")) panic("empty hash mismatch");
+    if (countA("abaca", 5) != 3) panic("countA mismatch");
+    printLn("ok")
+}
+EOF
+"$ABS_SIDRA_84" "$T84_ROOT/str_loop_sp.sdr" --emit-llvm --release --no-cache -o "$T84_ROOT/str_loop_sp.ll"
+if ! awk '/^define .*@countA\(/{f=1} f{print} f && /^}$/{exit}' "$T84_ROOT/str_loop_sp.ll" | grep -q "gc_safepoint_slow"; then
+    echo "FAIL [p31_str_loop_safepoint]: countA while loop lost GC safepoint poll" >&2
+    exit 1
+fi
+if ! grep -q "call i64 @__sdr_str_hash_len(" "$T84_ROOT/str_loop_sp.ll"; then
+    echo "FAIL [p31_builtin_hash_callsite]: expected genuine builtin std.hash.hashString to lower to @__sdr_str_hash_len" >&2
+    exit 1
+fi
+"$ABS_SIDRA_84" "$T84_ROOT/str_loop_sp.sdr" --release --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/str_loop_sp_bin"
+if [ "$("$T84_ROOT/str_loop_sp_bin")" != "ok" ]; then
+    echo "FAIL [p31_big_hash_run]: unexpected output from str_loop_sp_bin" >&2
+    exit 1
+fi
+
+# 84f. User package named `std` defining `hash.hashString` must NOT be mis-specialized to builtin `@__sdr_str_hash_len`
+mkdir -p "$T84_ROOT/custom_std/hash" "$T84_ROOT/custom_app"
+cat > "$T84_ROOT/custom_std/hash.sdr" << 'EOF'
+pub def hashString(s: String): Int = 12345 + strLen(s)
+EOF
+cat > "$T84_ROOT/custom_app/main.sdr" << 'EOF'
+use std.str.intToStr
+use custom.hash.hashString
+def main(): Void = printLn(intToStr(hashString("abc")))
+EOF
+for mode in "--dev" "--release"; do
+    for cgu in "" "--single-cgu"; do
+        "$ABS_SIDRA_84" "$T84_ROOT/custom_app/main.sdr" --pkg "std=$T84_ROOT/custom_std" --dep "custom=std" $mode $cgu --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/custom_std_bin"
+        T84_CS_OUT="$("$T84_ROOT/custom_std_bin")"
+        if [ "$T84_CS_OUT" != "12348" ]; then
+            echo "FAIL [p31_custom_std_hash_provenance] ($mode $cgu): expected 12348, got '$T84_CS_OUT'" >&2
+            exit 1
+        fi
+    done
+done
+
+# 84d. Purity check fast-path guard: bare `old(x)`, first-class `old`, bare `forall`, and impure `requires` must all still be rejected
+cat > "$T84_ROOT/bare_old.sdr" << 'EOF'
+def badOld(x: Int): Int = old(x)
+def main(): Void = { let _ = badOld(1); () }
+EOF
+if "$ABS_SIDRA_84" check --no-cache "$T84_ROOT/bare_old.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p31_purity_old_guard]: bare old(x) outside ensures should fail check" >&2
+    exit 1
+fi
+cat > "$T84_ROOT/bare_old_val.sdr" << 'EOF'
+def badOldVal(): Void = { let _ = old; () }
+def main(): Void = badOldVal()
+EOF
+if "$ABS_SIDRA_84" check --no-cache "$T84_ROOT/bare_old_val.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p31_purity_old_val_guard]: first-class old outside ensures should fail check" >&2
+    exit 1
+fi
+cat > "$T84_ROOT/bare_forall.sdr" << 'EOF'
+def badForall(): Bool = forall (x: Int) -> x == x
+def main(): Void = { let _ = badForall(); () }
+EOF
+if "$ABS_SIDRA_84" check --no-cache "$T84_ROOT/bare_forall.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p31_purity_forall_guard]: bare forall outside spec should fail check" >&2
+    exit 1
+fi
+cat > "$T84_ROOT/impure_req.sdr" << 'EOF'
+def sideEffect(): Bool = { printLn("hi"); true }
+def badReq(x: Int): Int requires sideEffect() = x
+def main(): Void = { let _ = badReq(1); () }
+EOF
+if "$ABS_SIDRA_84" check --no-cache "$T84_ROOT/impure_req.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p31_purity_impure_req_guard]: impure function in requires should fail check" >&2
+    exit 1
+fi
+echo "PASS [p31_parallel_frontend_intern]: wave-parallel IR/error determinism, internal @__sdr_str_eq_len, memcmp collision guard, purity fast-path guard & leaf-loop string hashing verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

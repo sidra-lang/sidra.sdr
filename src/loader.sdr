@@ -11,11 +11,14 @@ use std.option.{Option, Some, None, mapOption}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap}
 use std.control.{Foldable, forEach, foldl, any, findMap, tryForEach}
-use std.str.{strJoin, strSplitChar, strStartsWith}
+use std.str.{strJoin, strSplitChar, strStartsWith, parseInt}
 use std.path.{pathJoin, pathDirname, pathBasename}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
 use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.conc.{Task, spawn, chanUnbounded, chanSend, chanRecv, chanClose, waitAll, numCpu}
+use sys.env.getEnv
+use sys.gc.{pin as gcPin, unpin as gcUnpin}
 use sys.fs.{fileExists, readFile}
 use sys.ffi.{toString as ptrToString}
 use std.str.isUpperByte
@@ -36,14 +39,14 @@ use ast.{
     Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
     Def, MkDef, AttrExport, hasAttrOpaque, UseSpec, useSpecLocalName,
     UseItem, UseSingle, UseMulti, UseGlob, UseAlias,
-    ModuleItem, ModDef, ModUse,
+    ModuleItem, ModDef, ModUse, FileModule,
     listContainsStr, addUniqueStr, assocLookup,
     patBoundNames,
     Plate, eachChild, anyChild, anyNode, mapChildren
 }
-use parser.{parseFileModuleInFile, defContainsTry, desugarTryInDef}
+use parser.{parseFileModuleInFile, parseFileModuleInFileRaw, formatRawParseFailure, RawParseFailure, defContainsTry, desugarTryInDef}
 use infer.preludePrimSpecs
-use diag.{diagRegisterFile, diagRegisterBuiltinStdlibFile, diagEmitWarn, diagGetFile, formatSpanWarnHint}
+use diag.{diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitWarn, diagGetFile, formatSpanWarnHint}
 use stdlib_bundle.builtinModuleSource
 
 pub data PkgSpec {
@@ -85,6 +88,7 @@ extern "sdr_sys_realpath" def c_loader_realpath(path: String): Option Ptr
 extern "free" def c_loader_free(p: Ptr): Void
 
 def gLoaderOverlays: Cell (Map String String) = cell mapNew()
+def gLoaderHasOverlays: Cell Bool = cell false
 def gLoaderLastExports: Cell (Map String NameInfo) = cell mapNew()
 def gLoaderFilePkgOwners: Cell (Map Int String) = cell mapNew()
 def gLoaderNegativeProbes: Cell (List String) = cell Nil
@@ -92,7 +96,7 @@ def gLoaderNegativeProbeSeen: Cell (Map String Bool) = cell mapNew()
 
 pub def loaderLastPublicExports(): Map String NameInfo = @gLoaderLastExports
 
-pub def loaderHasOverlays(): Bool = vecLen(mapKeys(@gLoaderOverlays)) > 0
+pub def loaderHasOverlays(): Bool = @gLoaderHasOverlays
 
 pub def loaderFilePkgOwner(fileId: Int): String = match mapGet(@gLoaderFilePkgOwners, fileId) {
     Some(p) -> p,
@@ -166,22 +170,28 @@ def resolveRealPathRec(p: String): String = match c_loader_realpath(p) {
 pub def loaderCanonicalPath(path: String): String =
     normalizeOverlayPath(resolveRealPathRec(path))
 
-pub def loaderClearOverlays(): Void =
-    gLoaderOverlays <- mapNew()
+pub def loaderClearOverlays(): Void = {
+    gLoaderOverlays <- mapNew();
+    gLoaderHasOverlays <- false
+}
 
-pub def loaderSetOverlay(path: String, src: String): Void =
-    mapInsert(@gLoaderOverlays, loaderCanonicalPath(path), src)
+pub def loaderSetOverlay(path: String, src: String): Void = {
+    mapInsert(@gLoaderOverlays, loaderCanonicalPath(path), src);
+    gLoaderHasOverlays <- true
+}
 
 pub def loaderRemoveOverlay(path: String): Void = {
     let _ = mapRemove(@gLoaderOverlays, loaderCanonicalPath(path));
-    ()
+    gLoaderHasOverlays <- vecLen(mapKeys(@gLoaderOverlays)) > 0
 }
 
 def overlayFileExists(path: String): Bool =
-    mapContains(@gLoaderOverlays, loaderCanonicalPath(path)) || fileExists(path)
+    if (!@gLoaderHasOverlays) fileExists(path)
+    else mapContains(@gLoaderOverlays, loaderCanonicalPath(path)) || fileExists(path)
 
 def overlayReadFile(path: String): Result String String =
-    match mapGet(@gLoaderOverlays, loaderCanonicalPath(path)) {
+    if (!@gLoaderHasOverlays) readFile(path)
+    else match mapGet(@gLoaderOverlays, loaderCanonicalPath(path)) {
         Some(src) -> Ok(src),
         None -> readFile(path),
     }
@@ -616,6 +626,101 @@ def resolveDemandImportForPkg(
     },
 }
 
+data WaveParseReq {
+    WaveParseReq {
+        wprIdx: Int,
+        wprSrc: String,
+        wprSegs: List String,
+        wprFileId: Int,
+    },
+}
+
+data WaveParseDone {
+    WaveParseDone {
+        wpdIdx: Int,
+        wpdRes: Result FileModule RawParseFailure,
+    },
+}
+
+data PreparedWaveItem {
+    PwiBuiltin(String, List String, Int, String),
+    PwiFile(PkgSpec, String, String, List String, Int, String),
+    PwiReadErr(String),
+}
+
+def resolveLoaderMaxJobs(): Int =
+    match getEnv("SIDRA_JOBS") {
+        Some(raw) -> match parseInt(raw) {
+            Ok(n) if (n >= 1 && n <= 64) -> n,
+            _ -> {
+                let c = numCpu();
+                if (c < 1) 1 else if (c > 8) 8 else c
+            },
+        },
+        None -> {
+            let c = numCpu();
+            if (c < 1) 1 else if (c > 8) 8 else c
+        },
+    }
+
+def internLoaderStr(tbl: Map String String, s: String): String =
+    match mapGet(tbl, s) {
+        Some(existing) -> existing,
+        None -> {
+            mapInsert(tbl, s, s);
+            s
+        },
+    }
+
+def parseWaveParallel(
+    reqs: List WaveParseReq,
+    nReqs: Int,
+    maxJobs: Int
+): MutArray (Option (Result FileModule RawParseFailure)) = {
+    let results: MutArray (Option (Result FileModule RawParseFailure)) = arrayNew(nReqs, None);
+    let workers = if (maxJobs > nReqs) nReqs else maxJobs;
+    let reqCh = chanUnbounded();
+    let resCh = chanUnbounded();
+    forEach(reqs, req -> { let _ = chanSend(reqCh, req); () });
+    chanClose(reqCh);
+    let tasksRev: Cell (List (Task Void)) = cell Nil;
+    let pinsRev = cell Nil;
+    let wi = cell 0;
+    while (@wi < workers) {
+        let t = spawn(() -> {
+            let running = cell true;
+            while (@running) {
+                match chanRecv(reqCh) {
+                    None -> running <- false,
+                    Some(req) -> {
+                        let parsed = parseFileModuleInFileRaw(req.wprSrc, req.wprSegs, req.wprFileId);
+                        let _ = chanSend(resCh, WaveParseDone { wpdIdx: req.wprIdx, wpdRes: parsed });
+                        ()
+                    },
+                }
+            }
+        });
+        let tp = gcPin(t);
+        pinsRev <- Cons(tp, @pinsRev);
+        tasksRev <- Cons(t, @tasksRev);
+        wi <- @wi + 1
+    };
+    let doneCount = cell 0;
+    while (@doneCount < nReqs) {
+        match chanRecv(resCh) {
+            Some(done) -> {
+                arraySet(results, done.wpdIdx, Some(done.wpdRes));
+                doneCount <- @doneCount + 1
+            },
+            None -> doneCount <- nReqs,
+        }
+    };
+    let _ = waitAll(listRev(@tasksRev));
+    forEach(@pinsRev, p -> gcUnpin(p));
+    chanClose(resCh);
+    results
+}
+
 def loadAllReachableModules(
     pkgMap: Map String PkgSpec,
     cache: Map String LoadedMod,
@@ -626,6 +731,7 @@ def loadAllReachableModules(
     let keepGoing = cell true;
     let errCell: Cell (Option String) = cell None;
     let scannedIdx = cell 0;
+    let maxJobs = resolveLoaderMaxJobs();
     let fallbackRoot = match mapGet(pkgMap, "") {
         Some(rp) -> rp,
         None -> defaultRootPkg(Nil),
@@ -689,37 +795,139 @@ def loadAllReachableModules(
         let pending = listRev(@pendingRev);
         match pending {
             Nil -> keepGoing <- false,
-            _ -> match tryForEach(pending, item -> match item {
-                LoadBuiltin(bkey) ->
-                    if (mapContains(cache, bkey)) Ok(())
-                    else match builtinModuleSource(bkey) {
-                        None -> Ok(()),
-                        Some(bsrc) -> {
-                            let bfid = diagRegisterBuiltinStdlibFile("<builtin>/" + bkey, bsrc);
-                            let bsegs = strSplitChar(bkey, '.');
-                            match parseFileModuleInFile(bsrc, bsegs, bfid) {
-                                Ok(fm) -> {
-                                    let _ = registerParsedModule("__stdlib", bkey, bsegs, fm.items, cache, orderKeys);
-                                    Ok(())
-                                },
-                                Err(e) -> Err("Stdlib '" + bkey + "': " + e),
+            _ -> {
+                let pendingLen = listLen(pending);
+                if (maxJobs > 1 && pendingLen >= 2) {
+                    let preparedRev: Cell (List PreparedWaveItem) = cell Nil;
+                    let parseReqsRev: Cell (List WaveParseReq) = cell Nil;
+                    let baseFid = diagFileCount();
+                    let reqIdx = cell 0;
+                    forEach(pending, item -> match item {
+                        LoadBuiltin(bkey) ->
+                            if (!mapContains(cache, bkey)) {
+                                match builtinModuleSource(bkey) {
+                                    None -> (),
+                                    Some(bsrc) -> {
+                                        let idx = @reqIdx;
+                                        let bfid = baseFid + idx + 1;
+                                        let bsegs = strSplitChar(bkey, '.');
+                                        reqIdx <- idx + 1;
+                                        parseReqsRev <- Cons(WaveParseReq { wprIdx: idx, wprSrc: bsrc, wprSegs: bsegs, wprFileId: bfid }, @parseReqsRev);
+                                        preparedRev <- Cons(PwiBuiltin(bkey, bsegs, idx, bsrc), @preparedRev)
+                                    },
+                                }
+                            },
+                        LoadPkgFile(tpkg, tkey, fp) ->
+                            if (!mapContains(cache, tkey)) {
+                                match overlayReadFile(fp) {
+                                    Err(e) -> preparedRev <- Cons(PwiReadErr(e), @preparedRev),
+                                    Ok(src) -> {
+                                        let idx = @reqIdx;
+                                        let fid = baseFid + idx + 1;
+                                        let keySegs = if (tkey == "") Nil else strSplitChar(tkey, '.');
+                                        reqIdx <- idx + 1;
+                                        parseReqsRev <- Cons(WaveParseReq { wprIdx: idx, wprSrc: src, wprSegs: keySegs, wprFileId: fid }, @parseReqsRev);
+                                        preparedRev <- Cons(PwiFile(tpkg, tkey, fp, keySegs, idx, src), @preparedRev)
+                                    },
+                                }
+                            },
+                        LoadLegacyLib(lkey, lsegs, lroot) -> {
+                            let rootSeg = match lsegs { Cons(h, _) -> h, Nil -> lkey };
+                            mapInsert(legacyLibRoots, rootSeg, true);
+                            if (!mapContains(cache, lkey)) {
+                                let legacyPkg = defaultRootPkg([lroot]);
+                                match resolveModFilePathInDir(lroot, lsegs) {
+                                    None -> (),
+                                    Some(fp) -> match overlayReadFile(fp) {
+                                        Err(e) -> preparedRev <- Cons(PwiReadErr(e), @preparedRev),
+                                        Ok(src) -> {
+                                            let idx = @reqIdx;
+                                            let fid = baseFid + idx + 1;
+                                            let keySegs = if (lkey == "") Nil else strSplitChar(lkey, '.');
+                                            reqIdx <- idx + 1;
+                                            parseReqsRev <- Cons(WaveParseReq { wprIdx: idx, wprSrc: src, wprSegs: keySegs, wprFileId: fid }, @parseReqsRev);
+                                            preparedRev <- Cons(PwiFile(legacyPkg, lkey, fp, keySegs, idx, src), @preparedRev)
+                                        },
+                                    },
+                                }
                             }
                         },
-                    },
-                LoadPkgFile(tpkg, tkey, fp) ->
-                    loadCanonicalFileModRec(tpkg, tkey, fp, pkgMap, cache, orderKeys, Nil),
-                LoadLegacyLib(lkey, lsegs, lroot) -> {
-                    let rootSeg = match lsegs { Cons(h, _) -> h, Nil -> lkey };
-                    mapInsert(legacyLibRoots, rootSeg, true);
-                    let legacyPkg = defaultRootPkg([lroot]);
-                    match resolveModFilePathInDir(lroot, lsegs) {
-                        Some(fp) -> loadCanonicalFileModRec(legacyPkg, lkey, fp, pkgMap, cache, orderKeys, Nil),
-                        None -> Ok(()),
+                    });
+                    let nReqs = @reqIdx;
+                    let parsedArr =
+                        if (nReqs >= 2) parseWaveParallel(listRev(@parseReqsRev), nReqs, maxJobs)
+                        else {
+                            let arr: MutArray (Option (Result FileModule RawParseFailure)) = arrayNew(nReqs, None);
+                            forEach(listRev(@parseReqsRev), req -> {
+                                arraySet(arr, req.wprIdx, Some(parseFileModuleInFileRaw(req.wprSrc, req.wprSegs, req.wprFileId)))
+                            });
+                            arr
+                        };
+                    match tryForEach(listRev(@preparedRev), pwi -> match pwi {
+                        PwiReadErr(e) -> Err(e),
+                        PwiBuiltin(bkey, bsegs, idx, bsrc) ->
+                            if (mapContains(cache, bkey)) Ok(())
+                            else {
+                                let _ = diagRegisterBuiltinStdlibFile("<builtin>/" + bkey, bsrc);
+                                match arrayGet(parsedArr, idx) {
+                                    Some(Ok(fm)) -> {
+                                        let _ = registerParsedModule("__stdlib", bkey, bsegs, fm.items, cache, orderKeys);
+                                        Ok(())
+                                    },
+                                    Some(Err(rpf)) -> Err("Stdlib '" + bkey + "': " + formatRawParseFailure(rpf)),
+                                    None -> Err("Stdlib '" + bkey + "': internal parallel parse missing result"),
+                                }
+                            },
+                        PwiFile(tpkg, tkey, fp, keySegs, idx, src) ->
+                            if (mapContains(cache, tkey)) Ok(())
+                            else {
+                                let fid = diagRegisterFile(fp, src);
+                                mapInsert(@gLoaderFilePkgOwners, fid, tpkg.pkgId);
+                                match arrayGet(parsedArr, idx) {
+                                    Some(Ok(fm)) -> {
+                                        let subs = registerParsedModule(tpkg.pkgId, tkey, keySegs, fm.items, cache, orderKeys);
+                                        loadExplicitSubmodules(tpkg, subs, pkgMap, cache, orderKeys, [tkey])
+                                    },
+                                    Some(Err(rpf)) -> Err(formatRawParseFailure(rpf)),
+                                    None -> Err("Internal parallel parse missing result for module '" + tkey + "'"),
+                                }
+                            },
+                    }) {
+                        Ok(_) -> (),
+                        Err(e) -> errCell <- Some(e),
                     }
-                },
-            }) {
-                Ok(_) -> (),
-                Err(e) -> errCell <- Some(e),
+                } else match tryForEach(pending, item -> match item {
+                    LoadBuiltin(bkey) ->
+                        if (mapContains(cache, bkey)) Ok(())
+                        else match builtinModuleSource(bkey) {
+                            None -> Ok(()),
+                            Some(bsrc) -> {
+                                let bfid = diagRegisterBuiltinStdlibFile("<builtin>/" + bkey, bsrc);
+                                let bsegs = strSplitChar(bkey, '.');
+                                match parseFileModuleInFile(bsrc, bsegs, bfid) {
+                                    Ok(fm) -> {
+                                        let _ = registerParsedModule("__stdlib", bkey, bsegs, fm.items, cache, orderKeys);
+                                        Ok(())
+                                    },
+                                    Err(e) -> Err("Stdlib '" + bkey + "': " + e),
+                                }
+                            },
+                        },
+                    LoadPkgFile(tpkg, tkey, fp) ->
+                        loadCanonicalFileModRec(tpkg, tkey, fp, pkgMap, cache, orderKeys, Nil),
+                    LoadLegacyLib(lkey, lsegs, lroot) -> {
+                        let rootSeg = match lsegs { Cons(h, _) -> h, Nil -> lkey };
+                        mapInsert(legacyLibRoots, rootSeg, true);
+                        let legacyPkg = defaultRootPkg([lroot]);
+                        match resolveModFilePathInDir(lroot, lsegs) {
+                            Some(fp) -> loadCanonicalFileModRec(legacyPkg, lkey, fp, pkgMap, cache, orderKeys, Nil),
+                            None -> Ok(()),
+                        }
+                    },
+                }) {
+                    Ok(_) -> (),
+                    Err(e) -> errCell <- Some(e),
+                }
             },
         }
     };
@@ -1579,6 +1787,7 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
         registerExport(avail, allExportKeys, "std.actor.Actor", MkNameInfo { qualifiedName: "Actor", isPublic: true, definedInMod: "std.actor", viaExplicitAlias: false })
     };
 
+    let symIntern: Map String String = mapWithCapacity(2048);
     let outDefsRev: Cell (List Def) = cell Nil;
     let errFinal: Cell (Option String) = cell None;
 
@@ -1592,7 +1801,7 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
             };
             let (impPairs, modAliasPairs) = resolveModuleImports(m.imports, curPkg, m.pkgOwner, pref, cache, legacyLibRoots, avail, allExportKeys)?;
             let imapLookup: Map String (String, Bool) = mapNew();
-            forEach(impPairs, entry -> { let (ln, qn, viaAl) = entry; mapInsert(imapLookup, ln, (qn, viaAl)) });
+            forEach(impPairs, entry -> { let (ln, qn, viaAl) = entry; mapInsert(imapLookup, ln, (internLoaderStr(symIntern, qn), viaAl)) });
 
             forEach(m.imports, entry -> match entry {
                 (VisPublic, u) -> match u {
@@ -1635,27 +1844,29 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
 
             forEach(modAliasPairs, entry -> { let (al, cm) = entry; mapInsert(modAliasMap, al, cm) });
             forEach(impPairs, entry -> {
-                let (ln, qn, _) = entry;
+                let (ln, qn0, _) = entry;
+                let qn = internLoaderStr(symIntern, qn0);
                 mapInsert(valMap, ln, qn);
                 if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
                     mapInsert(tyMap, ln, qn);
                     mapInsert(ctorMap, ln, qn)
                 }
             });
-            forEach(mapGet(modOwnVals, mk), ovs -> forEach(ovs, entry -> { let (k, v) = entry; mapInsert(valMap, k, v) }));
-            forEach(mapGet(modOwnTys, mk), ots -> forEach(ots, entry -> { let (k, v) = entry; mapInsert(tyMap, k, v) }));
-            forEach(mapGet(modOwnCtors, mk), ocs -> forEach(ocs, entry -> { let (k, v) = entry; mapInsert(ctorMap, k, v) }));
+            forEach(mapGet(modOwnVals, mk), ovs -> forEach(ovs, entry -> { let (k, v) = entry; mapInsert(valMap, k, internLoaderStr(symIntern, v)) }));
+            forEach(mapGet(modOwnTys, mk), ots -> forEach(ots, entry -> { let (k, v) = entry; mapInsert(tyMap, k, internLoaderStr(symIntern, v)) }));
+            forEach(mapGet(modOwnCtors, mk), ocs -> forEach(ocs, entry -> { let (k, v) = entry; mapInsert(ctorMap, k, internLoaderStr(symIntern, v)) }));
 
             // Prelude defaults for `Option`/`Some`/`None` and `Result`/`Ok`/`Err`
             // (lowest precedence: never override explicit `use` or local/root definitions).
             let seedPreludeAdt = (modKey: String, tyName: String, ctors: List String) ->
                 if (mk != modKey && mapContains(cache, modKey)) {
+                    let qty = internLoaderStr(symIntern, modKey + "." + tyName);
                     if (!(pref == "" && mapContains(avail, tyName)) && !mapContains(tyMap, tyName)) {
-                        mapInsert(tyMap, tyName, modKey + "." + tyName)
+                        mapInsert(tyMap, tyName, qty)
                     };
                     forEach(ctors, cn -> {
                         let rootHas = pref == "" && mapContains(avail, cn);
-                        let qcn = modKey + "." + cn;
+                        let qcn = internLoaderStr(symIntern, modKey + "." + cn);
                         if (!rootHas && !mapContains(valMap, cn)) mapInsert(valMap, cn, qcn);
                         if (!rootHas && !mapContains(ctorMap, cn)) mapInsert(ctorMap, cn, qcn)
                     })
