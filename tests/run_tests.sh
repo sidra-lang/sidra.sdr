@@ -21118,7 +21118,16 @@ for mode in "--dev" "--release" "--dev -g"; do
     fi
 done
 
-# 85b. Zero-disk pipe-to-clang: multi-CGU build leaves zero .tmp.ll / .tmp.*.o files and handles early-exit CC without SIGPIPE
+# 85c. --release -g preserves Phase 2 escape analysis (fn-stack / scope-let) while --dev uses layout-only escape
+if [ -f "tests/scope_alloc.sdr" ]; then
+    "$ABS_SIDRA_85" tests/scope_alloc.sdr --release -g --dump-core "$T85_ROOT/scope_rel_g.core" -e -o "$T85_ROOT/scope_rel_g.ll"
+    if ! grep -q "fn-stack" "$T85_ROOT/scope_rel_g.core" || ! grep -q "scope-let" "$T85_ROOT/scope_rel_g.core"; then
+        echo "FAIL [p32_release_debug_keeps_escape]: expected --release -g to preserve Phase 2 escape metadata" >&2
+        exit 1
+    fi
+fi
+
+# 85b. Zero-disk pipe-to-clang: verify stdin IR delivery via CC wrapper, zero temp files, and early-exit EPIPE cleanup
 cat > "$T85_ROOT/proj/sidra.toml" << 'EOF'
 name = "p32_pipe"
 version = "0.1.0"
@@ -21141,38 +21150,92 @@ use m3.f3e
 use m4.f4e
 def main(): Void = printLn(intToStr(f1e(10) + f2e(10) + f3e(10) + f4e(10)))
 EOF
-(cd "$T85_ROOT/proj" && SIDRA_HOME="$T85_ROOT/home" "$ABS_SIDRA_85" build --dev --runtime "$ABS_RT_85" -o "$T85_ROOT/pipe_dev_bin")
-if [ "$("$T85_ROOT/pipe_dev_bin")" != "118" ]; then
-    echo "FAIL [p32_pipe_dev_run]: expected 118" >&2
-    exit 1
+if [ -z "$EXE_EXT" ]; then
+    T85_PIPE_LOG="$T85_ROOT/pipe_hits.log"
+    cat > "$T85_ROOT/check_pipe_cc.sh" << EOF
+#!/bin/sh
+prev=""
+saw_xir=0
+saw_stdin=0
+for arg in "\$@"; do
+    case "\$arg" in
+        *.ll) echo "UNEXPECTED_LL_FILE:\$arg" >&2; exit 99 ;;
+    esac
+    if [ "\$prev" = "-x" ] && [ "\$arg" = "ir" ]; then saw_xir=1; fi
+    if [ "\$saw_xir" = "1" ] && [ "\$arg" = "-" ]; then saw_stdin=1; fi
+    prev="\$arg"
+done
+if [ "\$saw_xir" = "1" ]; then
+    if [ "\$saw_stdin" != "1" ]; then
+        echo "MISSING_STDIN_DASH" >&2
+        exit 98
+    fi
+    ir_tmp="$T85_ROOT/stdin_\$\$.ll"
+    cat > "\$ir_tmp"
+    if ! grep -q "define " "\$ir_tmp"; then
+        rm -f "\$ir_tmp"
+        echo "EMPTY_STDIN_IR" >&2
+        exit 97
+    fi
+    echo "STDIN_OK" >> "$T85_PIPE_LOG"
+    "$CC" "\$@" < "\$ir_tmp"
+    rc=\$?
+    rm -f "\$ir_tmp"
+    exit \$rc
+fi
+exec "$CC" "\$@"
+EOF
+    chmod +x "$T85_ROOT/check_pipe_cc.sh"
+    (cd "$T85_ROOT/proj" && SIDRA_HOME="$T85_ROOT/home" CC="$T85_ROOT/check_pipe_cc.sh" "$ABS_SIDRA_85" build --dev --runtime "$ABS_RT_85" -o "$T85_ROOT/pipe_dev_bin")
+    if [ "$("$T85_ROOT/pipe_dev_bin")" != "118" ]; then
+        echo "FAIL [p32_pipe_dev_run]: expected 118" >&2
+        exit 1
+    fi
+    if [ ! -s "$T85_PIPE_LOG" ]; then
+        echo "FAIL [p32_pipe_stdin_proof]: CC wrapper never observed '-x ir -' with stdin IR" >&2
+        exit 1
+    fi
+else
+    (cd "$T85_ROOT/proj" && SIDRA_HOME="$T85_ROOT/home" "$ABS_SIDRA_85" build --dev --runtime "$ABS_RT_85" -o "$T85_ROOT/pipe_dev_bin")
+    if [ "$("$T85_ROOT/pipe_dev_bin")" != "118" ]; then
+        echo "FAIL [p32_pipe_dev_run]: expected 118" >&2
+        exit 1
+    fi
 fi
 (cd "$T85_ROOT/proj" && SIDRA_HOME="$T85_ROOT/home" "$ABS_SIDRA_85" build --release --runtime "$ABS_RT_85" -o "$T85_ROOT/pipe_rel_bin")
 if [ "$("$T85_ROOT/pipe_rel_bin")" != "118" ]; then
     echo "FAIL [p32_pipe_rel_run]: expected 118" >&2
     exit 1
 fi
-T85_LEFTOVER="$(find "$T85_ROOT/home" "$T85_ROOT/proj" \( -name '*.tmp.ll' -o -name '*.tmp.*.o' \) 2>/dev/null || true)"
+T85_LEFTOVER="$(find "$T85_ROOT/home" "$T85_ROOT/proj" \( -name '*.tmp*.ll' -o -name '*.tmp.*.o' \) 2>/dev/null || true)"
 if [ -n "$T85_LEFTOVER" ]; then
     echo "FAIL [p32_pipe_zero_tmp]: unexpected temp files left in cache: $T85_LEFTOVER" >&2
     exit 1
 fi
-# Early-exit CC wrapper (does not read stdin; verifies EPIPE handling & temp .o cleanup on Unix)
+# Early-exit CC wrapper: writes partial .o and exits 23 without reading stdin; verifies EPIPE handling, exit code relay & cleanup
 if [ -z "$EXE_EXT" ]; then
     cat > "$T85_ROOT/fail_cc.sh" << 'EOF'
 #!/bin/sh
-exit 1
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "-o" ]; then
+        printf 'partial' > "$arg"
+    fi
+    prev="$arg"
+done
+exit 23
 EOF
     chmod +x "$T85_ROOT/fail_cc.sh"
     mkdir -p "$T85_ROOT/fail_home"
     set +e
-    (cd "$T85_ROOT/proj" && SIDRA_HOME="$T85_ROOT/fail_home" CC="$T85_ROOT/fail_cc.sh" "$ABS_SIDRA_85" build --dev --no-cache --runtime "$ABS_RT_85" -o "$T85_ROOT/pipe_fail_bin" >/dev/null 2>&1)
+    T85_FAIL_ERR="$(cd "$T85_ROOT/proj" && SIDRA_HOME="$T85_ROOT/fail_home" CC="$T85_ROOT/fail_cc.sh" "$ABS_SIDRA_85" build --dev --no-cache --runtime "$ABS_RT_85" -o "$T85_ROOT/pipe_fail_bin" 2>&1)"
     T85_FAIL_RC=$?
     set -e
-    if [ "$T85_FAIL_RC" -eq 0 ] || [ "$T85_FAIL_RC" -eq 141 ]; then
-        echo "FAIL [p32_pipe_epipe]: expected non-zero non-SIGPIPE exit, got $T85_FAIL_RC" >&2
+    if [ "$T85_FAIL_RC" -eq 0 ] || [ "$T85_FAIL_RC" -eq 141 ] || ! printf '%s' "$T85_FAIL_ERR" | grep -q "exit 23"; then
+        echo "FAIL [p32_pipe_epipe]: expected non-zero failure reporting 'exit 23', got rc=$T85_FAIL_RC err=$T85_FAIL_ERR" >&2
         exit 1
     fi
-    T85_FAIL_LEFTOVER="$(find "$T85_ROOT/fail_home" "$T85_ROOT/proj" \( -name '*.tmp.ll' -o -name '*.tmp.*.o' \) 2>/dev/null || true)"
+    T85_FAIL_LEFTOVER="$(find "$T85_ROOT/fail_home" "$T85_ROOT/proj" \( -name '*.tmp*.ll' -o -name '*.tmp.*.o' \) 2>/dev/null || true)"
     if [ -n "$T85_FAIL_LEFTOVER" ]; then
         echo "FAIL [p32_pipe_fail_cleanup]: temp files left after CC failure: $T85_FAIL_LEFTOVER" >&2
         exit 1

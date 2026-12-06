@@ -15,10 +15,10 @@ use std.str.{isDigitByte, isIdentContByte, isSpaceByte}
 use std.str.{strStartsWith, strEndsWith, strContains, strIndexOfByte, strSplitChar, strJoin, intToStr, parseInt}
 use std.sha256.{sha256Hex, sha256New, sha256Update, sha256UpdateByte, sha256FinishHex}
 use std.conc.{
-    spawn, waitAll, numCpu,
+    MVar, spawn, waitAll, numCpu,
     atomicNew, atomicLoad, atomicStore,
     mvarNew, mvarTake, mvarPut,
-    chanUnbounded, chanSend, chanRecv, chanClose
+    chanNew, chanUnbounded, chanSend, chanRecv, chanClose
 }
 use std.path.{pathStem, pathJoin, pathDirname, pathBasename}
 use std.codec.{VBool, VStr, VArr, VObj}
@@ -606,7 +606,8 @@ def lowerDefsToOptCore(
     dumpCoreOpt: Option String,
     exports: List String,
     noMain: Bool,
-    doOpt: Bool
+    doOpt: Bool,
+    layoutOnlyEscape: Bool
 ): Result CoreProgram String = {
     let inf = inferProgram(rawDefs)?;
     let lowered =
@@ -619,7 +620,8 @@ def lowerDefsToOptCore(
         } else {
             clearVerifiedSafeFns();
             if (doOpt) lowerToCoreOptMode(inf, true, true, @gContractMode)?
-            else lowerToCoreNativeDevMode(inf, @gContractMode)?
+            else if (layoutOnlyEscape) lowerToCoreNativeDevMode(inf, @gContractMode)?
+            else lowerToCoreOptMode(inf, true, false, @gContractMode)?
         };
     let coreProg = if (doOpt) optimizeNativeScopeRegions(optimizeUniqueContainers(lowered)) else lowered;
     match maybeDumpCoreIr(coreProg, dumpCoreOpt) {
@@ -637,7 +639,7 @@ def compileLoadedDefsToIrForArchDebug(
     bootSymOpt: Option String,
     debugInfo: Bool
 ): Result String String = {
-    let coreProg = lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && @gOptLevel != "0")?;
+    let coreProg = lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && @gOptLevel != "0", @gOptLevel == "0")?;
     let ir = emitProgramLlvmIrForTargetDebug(
         coreProg, targetArch, hostOs(), exports, noMain, bootSymOpt, debugInfo
     );
@@ -2516,7 +2518,7 @@ def compileLoadedDefsToCgusForArchDebug(
     runOpt: Bool,
     singleCgu: Bool
 ): Result (List CguIr) String = {
-    let coreProg = lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && runOpt)?;
+    let coreProg = lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && runOpt, !runOpt)?;
     let targetOs = hostOs();
     let res =
         if (singleCgu) {
@@ -2544,7 +2546,7 @@ def lowerWithPkgSpecsToOptCore(
     runOpt: Bool
 ): Result CoreProgram String = {
     let rawDefs = loadEntryProgramDefs(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths)?;
-    lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && runOpt)
+    lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && runOpt, !runOpt)
 }
 
 def compileWithPkgSpecsToCgusForArchDebug(
@@ -2869,10 +2871,21 @@ def sortPendingCcJobsDesc(jobs: List PendingCcJob): List PendingCcJob = match jo
     },
 }
 
-def runOnePendingCcJob(j: PendingCcJob): Option String = {
+def runOnePendingCcJob(j: PendingCcJob, spawnLockOpt: Option (MVar Void)): Option String = {
     let c0 = cmdStdio(command(j.pjProg, j.pjArgs), Piped, Inherit, Inherit);
     let c1 = match j.pjEnv { Nil -> c0, evs -> cmdEnv(c0, evs) };
-    match procSpawn(c1) {
+    // Serialize pipe creation + FD_CLOEXEC + spawn across workers so no sibling spawn on Darwin
+    // can inherit another worker's pipe write FD before FD_CLOEXEC is applied.
+    let spawnRes = match spawnLockOpt {
+        Some(mu) -> {
+            let _ = mvarTake(mu);
+            let r = procSpawn(c1);
+            mvarPut(mu, ());
+            r
+        },
+        None -> procSpawn(c1),
+    };
+    match spawnRes {
         Err(e) -> {
             let _ = removeFile(j.pjTmpObj);
             Some("Failed to spawn LLVM backend '" + j.pjProg + "': " + e)
@@ -2931,7 +2944,7 @@ def runPendingCcJobsParallel(jobs: List PendingCcJob, maxJobs: Int): Result Void
                 let _ = removeFile(j.pjTmpObj);
                 ()
             },
-            None -> match runOnePendingCcJob(j) {
+            None -> match runOnePendingCcJob(j, None) {
                 Some(e) -> errOpt <- Some(e),
                 None -> (),
             },
@@ -2947,6 +2960,7 @@ def runPendingCcJobsParallel(jobs: List PendingCcJob, maxJobs: Int): Result Void
         chanClose(ch);
         let failed = atomicNew(0);
         let errBox = mvarNew(None);
+        let spawnLock = mvarNew(());
         let tasksRev = cell Nil;
         let w = cell 0;
         while (@w < effWorkers) {
@@ -2959,7 +2973,7 @@ def runPendingCcJobsParallel(jobs: List PendingCcJob, maxJobs: Int): Result Void
                             if (atomicLoad(failed) != 0) {
                                 let _ = removeFile(j.pjTmpObj);
                                 ()
-                            } else match runOnePendingCcJob(j) {
+                            } else match runOnePendingCcJob(j, Some(spawnLock)) {
                                 None -> (),
                                 Some(emsg) -> {
                                     atomicStore(failed, 1);
@@ -3032,21 +3046,23 @@ def compileCoreProgToCachedObjs(
 
             let failed = atomicNew(0);
             let errBox = mvarNew(None);
+            let spawnLock = mvarNew(());
             let chOpt: Cell (Option (Chan PendingCcJob)) = cell None;
             let spawnedWorkers = cell 0;
             let tasksRev: Cell (List (Task Void)) = cell Nil;
             let pinsRev = cell Nil;
 
             let ensureWorker = (totalCgus: Int) -> {
+                let maxPool = if (maxJobs > totalCgus) totalCgus else maxJobs;
                 let ch = match @chOpt {
                     Some(c) -> c,
                     None -> {
-                        let c = chanUnbounded();
+                        let cap = if (maxPool < 1) 2 else maxPool * 2;
+                        let c = chanNew(cap);
                         chOpt <- Some(c);
                         c
                     },
                 };
-                let maxPool = if (maxJobs > totalCgus) totalCgus else maxJobs;
                 if (@spawnedWorkers < maxPool) {
                     spawnedWorkers <- @spawnedWorkers + 1;
                     let t = spawn(() -> {
@@ -3058,7 +3074,7 @@ def compileCoreProgToCachedObjs(
                                     if (atomicLoad(failed) != 0) {
                                         let _ = removeFile(j.pjTmpObj);
                                         ()
-                                    } else match runOnePendingCcJob(j) {
+                                    } else match runOnePendingCcJob(j, Some(spawnLock)) {
                                         None -> (),
                                         Some(emsg) -> {
                                             atomicStore(failed, 1);
@@ -3103,7 +3119,7 @@ def compileCoreProgToCachedObjs(
                                 let _ = chanSend(ch, job);
                                 true
                             } else {
-                                match runOnePendingCcJob(job) {
+                                match runOnePendingCcJob(job, None) {
                                     None -> true,
                                     Some(se) -> {
                                         serialErrOpt <- Some(se);
@@ -3358,10 +3374,13 @@ def linkNativeExecutableFromObjs(
     maybePrintCacheStats(cguCount, cguHit, cguMiss, natHit, natMiss, optLevel);
 
     let dbgArgs = if (optDebug) ["-g"] else Nil;
-    let ccBase = pathBasename(ccBin);
+    let hasCustomCc = match getEnv("CC") {
+        Some(c) if (strLen(c) > 0) -> true,
+        _ -> false,
+    };
     let fastLdArgs =
         if (hostOs() == "linux"
-            && strStartsWith(ccBase, "clang")
+            && !hasCustomCc
             && !any(tc.tcLinkFlags, f -> strStartsWith(f, "-fuse-ld="))
             && (fileExists("/usr/bin/ld.lld") || fileExists("/usr/local/bin/ld.lld"))) {
             ["-fuse-ld=lld"]
