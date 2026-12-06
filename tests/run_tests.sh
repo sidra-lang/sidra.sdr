@@ -21125,6 +21125,11 @@ if [ -f "tests/scope_alloc.sdr" ]; then
         echo "FAIL [p32_release_debug_keeps_escape]: expected --release -g to preserve Phase 2 escape metadata" >&2
         exit 1
     fi
+    "$ABS_SIDRA_85" tests/scope_alloc.sdr --dev --dump-core "$T85_ROOT/scope_dev.core" -e -o "$T85_ROOT/scope_dev.ll"
+    if grep -q "fn-stack" "$T85_ROOT/scope_dev.core" || grep -q "scope-let" "$T85_ROOT/scope_dev.core"; then
+        echo "FAIL [p32_dev_layout_only_escape]: expected --dev to skip Phase 2 fn-stack/scope-let metadata" >&2
+        exit 1
+    fi
 fi
 
 # 85b. Zero-disk pipe-to-clang: verify stdin IR delivery via CC wrapper, zero temp files, and early-exit EPIPE cleanup
@@ -21242,6 +21247,877 @@ EOF
     fi
 fi
 echo "PASS [p32_direct_ssa_pipe_dev_escape]: Direct-SSA IR compaction, -g debug allocas, zero-disk pipe-to-clang & --dev layout-only escape verified"
+PASS=$((PASS + 1))
+
+# 86. P3.3: Build-path typed-def `.sdrbuild` cache (package + intra-package module) & pre-emit structural CGU `.ref` cache
+T86_ROOT="$TMP_DIR/t86_p33"
+mkdir -p "$T86_ROOT/pkgA/src" "$T86_ROOT/pkgB/src" "$T86_ROOT/app/src" "$T86_ROOT/home"
+ABS_SIDRA_86="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_86="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+
+cat > "$T86_ROOT/pkgA/sidra.toml" << 'EOF'
+name = "pkga"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/pkgA/src/lib.sdr" << 'EOF'
+pub data CellBox a { slot: Cell a, bias: Int }
+pub verified def readBox(b: CellBox a): a = @b.slot
+pub def boxVal(b: CellBox Int): Int = readBox(b) + b.bias
+pub def negZeroSign(): Int = {
+    let nz: Float = -0.0;
+    if (floatToBits64(nz) < 0) 1 else 0
+}
+pub def f32Val(): Int = f32ToInt(2.5f32 * 4.0f32)
+EOF
+
+cat > "$T86_ROOT/pkgB/sidra.toml" << 'EOF'
+name = "pkgb"
+version = "0.1.0"
+[deps]
+pkga = { path = "../pkgA" }
+EOF
+cat > "$T86_ROOT/pkgB/src/mid.sdr" << 'EOF'
+use pkga.lib.{CellBox, boxVal}
+pub def computeB(x: Int): Int = {
+    let b = CellBox { slot: cell x, bias: 10 };
+    boxVal(b) * 2
+}
+EOF
+
+cat > "$T86_ROOT/app/sidra.toml" << 'EOF'
+name = "p33_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+[deps]
+pkga = { path = "../pkgA" }
+pkgb = { path = "../pkgB" }
+EOF
+cat > "$T86_ROOT/app/src/target1.sdr" << 'EOF'
+pub def pickVal(): Int = 100
+EOF
+cat > "$T86_ROOT/app/src/target2.sdr" << 'EOF'
+pub def pickVal(): Int = 200
+EOF
+cat > "$T86_ROOT/app/src/reexp.sdr" << 'EOF'
+pub use target1.pickVal
+EOF
+cat > "$T86_ROOT/app/src/consumer.sdr" << 'EOF'
+use reexp.pickVal
+pub def readPicked(): Int = pickVal() + 1
+pub def padC1(x: Int): Int = x + 1
+pub def padC2(x: Int): Int = padC1(x) + 2
+pub def padC3(x: Int): Int = padC2(x) + 3
+pub def padC4(x: Int): Int = padC3(x) + 4
+EOF
+cat > "$T86_ROOT/app/src/priv_unann.sdr" << 'EOF'
+def helperPriv(x) = x + 5
+pub def fromPrivUnann(n: Int): Int = helperPriv(n)
+pub def padP1(x: Int): Int = x + 1
+pub def padP2(x: Int): Int = padP1(x) + 2
+pub def padP3(x: Int): Int = padP2(x) + 3
+pub def padP4(x: Int): Int = padP3(x) + 4
+EOF
+cat > "$T86_ROOT/app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use pkga.lib.{negZeroSign, f32Val}
+use pkgb.mid.computeB
+use consumer.{readPicked, padC4}
+use priv_unann.{fromPrivUnann, padP4}
+def main(): Void = {
+    let bump = 0;
+    printLn(
+        intToStr(computeB(5) + bump) + "|" + intToStr(negZeroSign()) + "|" + intToStr(f32Val())
+        + "|" + intToStr(readPicked()) + "|" + intToStr(fromPrivUnann(7))
+        + "|" + intToStr(padC4(1) + padP4(1))
+    )
+}
+EOF
+
+# 86a. Cold build populates .sdrbuild & cgu_s_*.ref; 1-line edit hits pkg + sibling mods + pre-emit CGUs
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin" 2>"$T86_ROOT/cold_dev.stats")
+assert_eq "p33_cold_dev_run" "30|1|10|101|12|22" "$("$T86_ROOT/app_dev_bin")"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("let bump = 0;", "let bump = 7;"))' "$T86_ROOT/app/src/main.sdr"
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin" 2>"$T86_ROOT/warm_dev.stats")
+assert_eq "p33_warm_dev_run" "37|1|10|101|12|22" "$("$T86_ROOT/app_dev_bin")"
+if ! grep -q "build_pkg_hit=3 build_pkg_miss=0" "$T86_ROOT/warm_dev.stats"; then
+    echo "FAIL [p33_pkg_cache_hit]: expected build_pkg_hit=3, got: $(cat "$T86_ROOT/warm_dev.stats")" >&2
+    exit 1
+fi
+if ! grep -q "build_mod_hit=3 build_mod_miss=1" "$T86_ROOT/warm_dev.stats"; then
+    echo "FAIL [p33_mod_cache_hit]: expected build_mod_hit=3 build_mod_miss=1, got: $(cat "$T86_ROOT/warm_dev.stats")" >&2
+    exit 1
+fi
+if ! grep -Eq "cgu_pre_hit=[1-9]" "$T86_ROOT/warm_dev.stats"; then
+    echo "FAIL [p33_cgu_pre_hit]: expected cgu_pre_hit>=1, got: $(cat "$T86_ROOT/warm_dev.stats")" >&2
+    exit 1
+fi
+# Release parity using warm build cache
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --release --runtime "$ABS_RT_86" -o "$T86_ROOT/app_rel_bin")
+assert_eq "p33_warm_rel_run" "37|1|10|101|12|22" "$("$T86_ROOT/app_rel_bin")"
+
+# 86b. Soundness invalidation: re-export swap in reexp.sdr (without touching consumer.sdr) & upstream pkgA edit
+cat > "$T86_ROOT/app/src/reexp.sdr" << 'EOF'
+pub use target2.pickVal
+EOF
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin")
+assert_eq "p33_reexport_invalidation" "37|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("bias: 10", "bias: 20"))' "$T86_ROOT/pkgB/src/mid.sdr"
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin")
+assert_eq "p33_upstream_pkg_invalidation" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+
+# 86c. Resilience (split per fallback path):
+# Reset cgu cache dir and do one clean --dev build so every .ref/.o belongs to this exact build.
+rm -rf "$T86_ROOT/app/build/cache/cgu" "$T86_ROOT/app_dev_bin"
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin")
+assert_eq "p33_clean_cgu_seed" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+# (1) Corrupt ONLY 1 active cgu_s_*.ref -> rebuild misses pre-emit for 1 CGU but reuses existing .o (cgu_miss=0)
+T86_ONE_REF="$(ls "$T86_ROOT/app/build/cache/cgu/"cgu_s_*.ref 2>/dev/null | head -n1)"
+if [ -z "$T86_ONE_REF" ]; then
+    echo "FAIL [p33_ref_exists]: expected at least one cgu_s_*.ref file" >&2
+    exit 1
+fi
+T86_ONE_OBJ="$(awk -F '\t' '{print $3}' "$T86_ONE_REF")"
+if [ -z "$T86_ONE_OBJ" ] || [ ! -f "$T86_ROOT/app/build/cache/cgu/$T86_ONE_OBJ" ]; then
+    echo "FAIL [p33_ref_obj_exists]: expected valid .o referenced by $T86_ONE_REF, got '$T86_ONE_OBJ'" >&2
+    exit 1
+fi
+printf '#cgu-ref-v1\tbad\t../escape.o\t0000\n' > "$T86_ONE_REF"
+rm -f "$T86_ROOT/app_dev_bin"
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin" 2>"$T86_ROOT/corrupt_ref.stats")
+assert_eq "p33_corrupt_ref_recovery" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+if ! grep -q "cgu_miss=0" "$T86_ROOT/corrupt_ref.stats"; then
+    echo "FAIL [p33_corrupt_ref_reuses_obj]: expected cgu_miss=0 after corrupting only .ref, got: $(cat "$T86_ROOT/corrupt_ref.stats")" >&2
+    exit 1
+fi
+# (2) Delete ONLY 1 active .o referenced by that .ref -> rebuild recompiles exactly 1 CGU (cgu_miss=1)
+rm -f "$T86_ROOT/app/build/cache/cgu/$T86_ONE_OBJ" "$T86_ROOT/app_dev_bin"
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin" 2>"$T86_ROOT/missing_obj.stats")
+assert_eq "p33_missing_obj_recovery" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+if ! grep -q "cgu_miss=1" "$T86_ROOT/missing_obj.stats"; then
+    echo "FAIL [p33_missing_obj_recompiles_one]: expected cgu_miss=1 after deleting one .o, got: $(cat "$T86_ROOT/missing_obj.stats")" >&2
+    exit 1
+fi
+# (3) Corrupt .sdrbuild and .sdrpub with truncated / malformed payload -> rebuild recovers cleanly
+for bf in "$T86_ROOT/app/build/cache/proj/sdrbuild/"*.sdrbuild "$T86_ROOT/app/build/cache/proj/sdrbuild/"*.sdrpub; do
+    [ -f "$bf" ] && printf 'CORRUPTED_TRUNCATED' > "$bf"
+done
+rm -f "$T86_ROOT/app_dev_bin"
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin")
+assert_eq "p33_corrupt_sdrbuild_recovery" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+
+# 86d. Blocker 1 regression: newly inferred generic constraint (`x + x` on `pub def ident(x: a): a`) invalidates sibling caller
+mkdir -p "$T86_ROOT/gen_proj/src" "$T86_ROOT/gen_home"
+cat > "$T86_ROOT/gen_proj/sidra.toml" << 'EOF'
+name = "p33_gen_constraint"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/gen_proj/src/mod_a.sdr" << 'EOF'
+pub def ident(x: a): a = x
+EOF
+cat > "$T86_ROOT/gen_proj/src/mod_b.sdr" << 'EOF'
+use mod_a.ident
+pub def callBool(): Bool = ident(true)
+EOF
+cat > "$T86_ROOT/gen_proj/src/main.sdr" << 'EOF'
+use mod_b.callBool
+def main(): Void = if (callBool()) printLn("ok") else printLn("no")
+EOF
+(cd "$T86_ROOT/gen_proj" && SIDRA_HOME="$T86_ROOT/gen_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/gen_bin")
+assert_eq "p33_gen_constraint_init" "ok" "$("$T86_ROOT/gen_bin")"
+cat > "$T86_ROOT/gen_proj/src/mod_a.sdr" << 'EOF'
+pub def ident(x: a): a = x + x
+EOF
+set +e
+T86_GEN_ERR="$(cd "$T86_ROOT/gen_proj" && SIDRA_HOME="$T86_ROOT/gen_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/gen_bin" 2>&1)"
+T86_GEN_RC=$?
+set -e
+if [ "$T86_GEN_RC" -eq 0 ] || ! printf '%s' "$T86_GEN_ERR" | grep -q "No instance of 'Add'"; then
+    echo "FAIL [p33_gen_constraint_invalidation]: expected Add constraint error on warm build, got rc=$T86_GEN_RC err=$T86_GEN_ERR" >&2
+    exit 1
+fi
+
+# 86e. Blocker 2 regression: `assert(forall ...)` purity error when callee becomes impure on warm build
+mkdir -p "$T86_ROOT/pur_proj/src" "$T86_ROOT/pur_home"
+cat > "$T86_ROOT/pur_proj/sidra.toml" << 'EOF'
+name = "p33_quant_purity"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/pur_proj/src/mod_a.sdr" << 'EOF'
+pub def good(x: Int): Bool = x >= 0 || x < 0
+EOF
+cat > "$T86_ROOT/pur_proj/src/mod_b.sdr" << 'EOF'
+use mod_a.good
+pub def checkProp(): Void = {
+    assert(forall (i: Int) -> good(i));
+    ()
+}
+EOF
+cat > "$T86_ROOT/pur_proj/src/main.sdr" << 'EOF'
+use mod_b.checkProp
+def main(): Void = { checkProp(); printLn("pure") }
+EOF
+(cd "$T86_ROOT/pur_proj" && SIDRA_HOME="$T86_ROOT/pur_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/pur_bin")
+assert_eq "p33_quant_purity_init" "pure" "$("$T86_ROOT/pur_bin")"
+cat > "$T86_ROOT/pur_proj/src/mod_a.sdr" << 'EOF'
+pub def good(x: Int): Bool = { printLn("impure"); x >= 0 || x < 0 }
+EOF
+set +e
+T86_PUR_ERR="$(cd "$T86_ROOT/pur_proj" && SIDRA_HOME="$T86_ROOT/pur_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/pur_bin" 2>&1)"
+T86_PUR_RC=$?
+set -e
+if [ "$T86_PUR_RC" -eq 0 ] || ! printf '%s' "$T86_PUR_ERR" | grep -q "Purity error"; then
+    echo "FAIL [p33_quant_purity_invalidation]: expected Purity error on warm build, got rc=$T86_PUR_RC err=$T86_PUR_ERR" >&2
+    exit 1
+fi
+
+# 86f. R2 Blocker 1 regression: forward-referenced private helper backfilling constraint onto pub def
+mkdir -p "$T86_ROOT/fwd_proj/src" "$T86_ROOT/fwd_home"
+cat > "$T86_ROOT/fwd_proj/sidra.toml" << 'EOF'
+name = "p33_fwd_backfill"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/fwd_proj/src/ops.sdr" << 'EOF'
+pub def ident(x: a): a = helper(x)
+def helper(x: a): a = x
+EOF
+cat > "$T86_ROOT/fwd_proj/src/caller.sdr" << 'EOF'
+use ops.ident
+pub def callBool(): Bool = ident(true)
+EOF
+cat > "$T86_ROOT/fwd_proj/src/main.sdr" << 'EOF'
+use caller.callBool
+def main(): Void = if (callBool()) printLn("yes") else printLn("no")
+EOF
+(cd "$T86_ROOT/fwd_proj" && SIDRA_HOME="$T86_ROOT/fwd_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fwd_bin")
+assert_eq "p33_fwd_backfill_init" "yes" "$("$T86_ROOT/fwd_bin")"
+cat > "$T86_ROOT/fwd_proj/src/ops.sdr" << 'EOF'
+pub def ident(x: a): a = helper(x)
+def helper(x: a): a = x + x
+EOF
+set +e
+T86_FWD_ERR="$(cd "$T86_ROOT/fwd_proj" && SIDRA_HOME="$T86_ROOT/fwd_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fwd_bin" 2>&1)"
+T86_FWD_RC=$?
+set -e
+if [ "$T86_FWD_RC" -eq 0 ] || ! printf '%s' "$T86_FWD_ERR" | grep -q "No instance of 'Add'"; then
+    echo "FAIL [p33_fwd_backfill_invalidation]: expected Add constraint error on warm build, got rc=$T86_FWD_RC err=$T86_FWD_ERR" >&2
+    exit 1
+fi
+
+# 86g. R2 Blocker 2 regression: instanceless concept default method containing assert(forall ...)
+mkdir -p "$T86_ROOT/cdef_proj/src" "$T86_ROOT/cdef_home"
+cat > "$T86_ROOT/cdef_proj/sidra.toml" << 'EOF'
+name = "p33_concept_default_quant"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/cdef_proj/src/pred.sdr" << 'EOF'
+pub def good(x: Int): Bool = x >= 0 || x < 0
+EOF
+cat > "$T86_ROOT/cdef_proj/src/law.sdr" << 'EOF'
+use pred.good
+pub concept Law a {
+    def check(_: a): Void = {
+        assert(forall (i: Int) -> good(i));
+        ()
+    }
+}
+EOF
+cat > "$T86_ROOT/cdef_proj/src/main.sdr" << 'EOF'
+use law.Law
+def main(): Void = printLn("ok")
+EOF
+(cd "$T86_ROOT/cdef_proj" && SIDRA_HOME="$T86_ROOT/cdef_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/cdef_bin")
+assert_eq "p33_concept_default_quant_init" "ok" "$("$T86_ROOT/cdef_bin")"
+cat > "$T86_ROOT/cdef_proj/src/pred.sdr" << 'EOF'
+pub def good(x: Int): Bool = { printLn("impure"); x >= 0 || x < 0 }
+EOF
+set +e
+T86_CDEF_ERR="$(cd "$T86_ROOT/cdef_proj" && SIDRA_HOME="$T86_ROOT/cdef_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/cdef_bin" 2>&1)"
+T86_CDEF_RC=$?
+set -e
+if [ "$T86_CDEF_RC" -eq 0 ] || ! printf '%s' "$T86_CDEF_ERR" | grep -q "Purity error"; then
+    echo "FAIL [p33_concept_default_quant_invalidation]: expected Purity error on warm build, got rc=$T86_CDEF_RC err=$T86_CDEF_ERR" >&2
+    exit 1
+fi
+
+# 86h. R2 Blocker 3 regression: ExAbs -> non-ExAbs topVal reclassification invalidating wrapper purity summary
+mkdir -p "$T86_ROOT/tval_proj/src" "$T86_ROOT/tval_home"
+cat > "$T86_ROOT/tval_proj/sidra.toml" << 'EOF'
+name = "p33_topval_purity"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/tval_proj/src/pred.sdr" << 'EOF'
+pub def good: Int -> Bool = x -> x >= 0 || x < 0
+EOF
+cat > "$T86_ROOT/tval_proj/src/api.sdr" << 'EOF'
+use pred.good
+pub def wrapper(x: Int): Bool = good(x)
+EOF
+cat > "$T86_ROOT/tval_proj/src/main.sdr" << 'EOF'
+use api.wrapper
+def main(): Void = {
+    assert(forall (i: Int) -> wrapper(i));
+    printLn("ok")
+}
+EOF
+(cd "$T86_ROOT/tval_proj" && SIDRA_HOME="$T86_ROOT/tval_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/tval_bin")
+assert_eq "p33_topval_purity_init" "ok" "$("$T86_ROOT/tval_bin")"
+cat > "$T86_ROOT/tval_proj/src/pred.sdr" << 'EOF'
+pub def good: Int -> Bool = if (true) (x -> x >= 0 || x < 0) else (x -> x >= 0 || x < 0)
+EOF
+set +e
+T86_TVAL_ERR="$(cd "$T86_ROOT/tval_proj" && SIDRA_HOME="$T86_ROOT/tval_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/tval_bin" 2>&1)"
+T86_TVAL_RC=$?
+set -e
+if [ "$T86_TVAL_RC" -eq 0 ] || ! printf '%s' "$T86_TVAL_ERR" | grep -q "Purity error"; then
+    echo "FAIL [p33_topval_purity_invalidation]: expected Purity error on warm build, got rc=$T86_TVAL_RC err=$T86_TVAL_ERR" >&2
+    exit 1
+fi
+
+# 86i. R3 Blocker 1 regression: external package referencing bare entry-module def (`hidden()`) must not reuse stale .sdrbuild
+mkdir -p "$T86_ROOT/bare_pkg/src" "$T86_ROOT/bare_app/src" "$T86_ROOT/bare_home"
+cat > "$T86_ROOT/bare_pkg/sidra.toml" << 'EOF'
+name = "barepkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/bare_pkg/src/lib.sdr" << 'EOF'
+pub data One { One }
+pub data Two { Two }
+pub concept Num a {
+    def num(x: a): Int
+}
+instance Num One {
+    def num(_) = 11
+}
+instance Num Two {
+    def num(_) = 22
+}
+pub def run(): Int = num(hidden())
+EOF
+cat > "$T86_ROOT/bare_app/sidra.toml" << 'EOF'
+name = "bare_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+barepkg = { path = "../bare_pkg" }
+EOF
+cat > "$T86_ROOT/bare_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use barepkg.lib.{One, Two, run}
+def hidden(): One = One
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/bare_app" && SIDRA_HOME="$T86_ROOT/bare_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/bare_bin")
+assert_eq "p33_bare_pkg_extref_init" "11" "$("$T86_ROOT/bare_bin")"
+cat > "$T86_ROOT/bare_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use barepkg.lib.{One, Two, run}
+def hidden(): Two = Two
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/bare_app" && SIDRA_HOME="$T86_ROOT/bare_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/bare_bin")
+assert_eq "p33_bare_pkg_extref_edit" "22" "$("$T86_ROOT/bare_bin")"
+
+# 86j. R3 Blocker 2 regression: private entry-module def (`def hidden`) gaining implicit constraint invalidates sibling module
+mkdir -p "$T86_ROOT/priv_proj/src" "$T86_ROOT/priv_home"
+cat > "$T86_ROOT/priv_proj/sidra.toml" << 'EOF'
+name = "p33_priv_entry"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/priv_proj/src/client.sdr" << 'EOF'
+pub def run(x: Bool): Bool = hidden(x)
+EOF
+cat > "$T86_ROOT/priv_proj/src/main.sdr" << 'EOF'
+use client.run
+def hidden(x: a): a = x
+def main(): Void = if (run(true)) printLn("yes") else printLn("no")
+EOF
+(cd "$T86_ROOT/priv_proj" && SIDRA_HOME="$T86_ROOT/priv_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/priv_bin")
+assert_eq "p33_priv_entry_init" "yes" "$("$T86_ROOT/priv_bin")"
+cat > "$T86_ROOT/priv_proj/src/main.sdr" << 'EOF'
+use client.run
+def hidden(x: a): a = x + x
+def main(): Void = if (run(true)) printLn("yes") else printLn("no")
+EOF
+set +e
+T86_PRIV_ERR="$(cd "$T86_ROOT/priv_proj" && SIDRA_HOME="$T86_ROOT/priv_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/priv_bin" 2>&1)"
+T86_PRIV_RC=$?
+set -e
+if [ "$T86_PRIV_RC" -eq 0 ] || ! printf '%s' "$T86_PRIV_ERR" | grep -q "No instance of 'Add'"; then
+    echo "FAIL [p33_priv_entry_invalidation]: expected Add constraint error on warm build, got rc=$T86_PRIV_RC err=$T86_PRIV_ERR" >&2
+    exit 1
+fi
+
+# 86k. R3 Major regression: partial-hit error falls back to full uncached inference so diagnostic matches cold build
+mkdir -p "$T86_ROOT/diag_proj/src" "$T86_ROOT/diag_home"
+cat > "$T86_ROOT/diag_proj/sidra.toml" << 'EOF'
+name = "p33_diag_parity"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/diag_proj/src/prov.sdr" << 'EOF'
+pub def ident(x: a): a = x
+EOF
+cat > "$T86_ROOT/diag_proj/src/use_prov.sdr" << 'EOF'
+use prov.ident
+pub def firstCall(): Bool = ident(true)
+pub def secondCall(): Void = { assert(true); ident(()) }
+EOF
+cat > "$T86_ROOT/diag_proj/src/main.sdr" << 'EOF'
+use use_prov.{firstCall, secondCall}
+def main(): Void = { secondCall(); if (firstCall()) printLn("ok") else printLn("no") }
+EOF
+(cd "$T86_ROOT/diag_proj" && SIDRA_HOME="$T86_ROOT/diag_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/diag_bin")
+assert_eq "p33_diag_parity_init" "ok" "$("$T86_ROOT/diag_bin")"
+cat > "$T86_ROOT/diag_proj/src/prov.sdr" << 'EOF'
+pub def ident(x: a): a = x + x
+EOF
+set +e
+T86_DIAG_WARM="$(cd "$T86_ROOT/diag_proj" && SIDRA_HOME="$T86_ROOT/diag_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/diag_bin" 2>&1)"
+T86_DIAG_WARM_RC=$?
+T86_DIAG_COLD="$(cd "$T86_ROOT/diag_proj" && SIDRA_HOME="$T86_ROOT/diag_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/diag_bin" 2>&1)"
+T86_DIAG_COLD_RC=$?
+set -e
+if [ "$T86_DIAG_WARM_RC" -eq 0 ] || [ "$T86_DIAG_WARM" != "$T86_DIAG_COLD" ]; then
+    echo "FAIL [p33_diag_parity]: expected warm diagnostic to match cold diagnostic exactly! warm_rc=$T86_DIAG_WARM_RC cold_rc=$T86_DIAG_COLD_RC" >&2
+    echo "WARM: $T86_DIAG_WARM" >&2
+    echo "COLD: $T86_DIAG_COLD" >&2
+    exit 1
+fi
+
+# 86l. R4 Blocker 1a regression: package using untyped field inference (`x -> x.amount`) must not reuse stale bpkg when field moves across entry structs
+mkdir -p "$T86_ROOT/fld_pkg/src" "$T86_ROOT/fld_app/src" "$T86_ROOT/fld_home"
+cat > "$T86_ROOT/fld_pkg/sidra.toml" << 'EOF'
+name = "fldpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/fld_pkg/src/lib.sdr" << 'EOF'
+pub concept Select a {
+    def pick(f: a -> Int): Int
+}
+pub def run(): Int = pick(x -> x.amount)
+EOF
+cat > "$T86_ROOT/fld_app/sidra.toml" << 'EOF'
+name = "fld_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+fldpkg = { path = "../fld_pkg" }
+EOF
+cat > "$T86_ROOT/fld_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use fldpkg.lib.{Select, run}
+pub data A { amount: Int }
+pub data B { other: Int }
+instance Select A {
+    def pick(_) = 11
+}
+instance Select B {
+    def pick(_) = 22
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/fld_app" && SIDRA_HOME="$T86_ROOT/fld_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fld_bin")
+assert_eq "p33_field_infer_pkg_init" "11" "$("$T86_ROOT/fld_bin")"
+cat > "$T86_ROOT/fld_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use fldpkg.lib.{Select, run}
+pub data A { other: Int }
+pub data B { amount: Int }
+instance Select A {
+    def pick(_) = 11
+}
+instance Select B {
+    def pick(_) = 22
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/fld_app" && SIDRA_HOME="$T86_ROOT/fld_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fld_bin")
+assert_eq "p33_field_infer_pkg_moved" "22" "$("$T86_ROOT/fld_bin")"
+
+# 86m. R4 Blocker 1b regression: adding a colliding struct field in entry module triggers ambiguity error on warm build
+mkdir -p "$T86_ROOT/amb_pkg/src" "$T86_ROOT/amb_app/src" "$T86_ROOT/amb_home"
+cat > "$T86_ROOT/amb_pkg/sidra.toml" << 'EOF'
+name = "ambpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/amb_pkg/src/lib.sdr" << 'EOF'
+pub data P { amount: Int }
+pub def run(): Int = {
+    let f = (x -> x.amount);
+    f(P { amount: 7 })
+}
+EOF
+cat > "$T86_ROOT/amb_app/sidra.toml" << 'EOF'
+name = "amb_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+ambpkg = { path = "../amb_pkg" }
+EOF
+cat > "$T86_ROOT/amb_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use ambpkg.lib.run
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/amb_app" && SIDRA_HOME="$T86_ROOT/amb_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/amb_bin")
+assert_eq "p33_field_ambig_pkg_init" "7" "$("$T86_ROOT/amb_bin")"
+cat > "$T86_ROOT/amb_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use ambpkg.lib.run
+pub data M { amount: Int }
+def main(): Void = printLn(intToStr(run()))
+EOF
+set +e
+T86_AMB_WARM="$(cd "$T86_ROOT/amb_app" && SIDRA_HOME="$T86_ROOT/amb_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/amb_bin" 2>&1)"
+T86_AMB_WARM_RC=$?
+T86_AMB_COLD="$(cd "$T86_ROOT/amb_app" && SIDRA_HOME="$T86_ROOT/amb_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/amb_bin" 2>&1)"
+T86_AMB_COLD_RC=$?
+set -e
+if [ "$T86_AMB_WARM_RC" -eq 0 ] || [ "$T86_AMB_WARM" != "$T86_AMB_COLD" ]; then
+    echo "FAIL [p33_field_ambig_pkg_parity]: expected non-zero field ambiguity matching cold build! warm_rc=$T86_AMB_WARM_RC cold_rc=$T86_AMB_COLD_RC" >&2
+    echo "WARM: $T86_AMB_WARM" >&2
+    echo "COLD: $T86_AMB_COLD" >&2
+    exit 1
+fi
+
+# 86n. R4 Blocker 2 regression: skipped forward-referenced def keeps cold-build monomorphic placeholder timing
+mkdir -p "$T86_ROOT/fwdph_proj/src" "$T86_ROOT/fwdph_home"
+cat > "$T86_ROOT/fwdph_proj/sidra.toml" << 'EOF'
+name = "p33_fwd_ph"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/fwdph_proj/src/client.sdr" << 'EOF'
+pub def run(): Bool = true
+EOF
+cat > "$T86_ROOT/fwdph_proj/src/main.sdr" << 'EOF'
+use client.run
+def hidden(x: a): a = x
+def main(): Void = if (run()) printLn("yes") else printLn("no")
+EOF
+(cd "$T86_ROOT/fwdph_proj" && SIDRA_HOME="$T86_ROOT/fwdph_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fwdph_bin")
+assert_eq "p33_fwd_ph_init" "yes" "$("$T86_ROOT/fwdph_bin")"
+cat > "$T86_ROOT/fwdph_proj/src/client.sdr" << 'EOF'
+pub def run(): Bool = { let _ = hidden(1); hidden(true) }
+EOF
+set +e
+T86_FWDPH_WARM="$(cd "$T86_ROOT/fwdph_proj" && SIDRA_HOME="$T86_ROOT/fwdph_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fwdph_bin" 2>&1)"
+T86_FWDPH_WARM_RC=$?
+T86_FWDPH_COLD="$(cd "$T86_ROOT/fwdph_proj" && SIDRA_HOME="$T86_ROOT/fwdph_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/fwdph_bin" 2>&1)"
+T86_FWDPH_COLD_RC=$?
+set -e
+if [ "$T86_FWDPH_WARM_RC" -eq 0 ] || [ "$T86_FWDPH_WARM" != "$T86_FWDPH_COLD" ]; then
+    echo "FAIL [p33_fwd_ph_invalidation]: expected warm error to match cold error! warm_rc=$T86_FWDPH_WARM_RC cold_rc=$T86_FWDPH_COLD_RC" >&2
+    echo "WARM: $T86_FWDPH_WARM" >&2
+    echo "COLD: $T86_FWDPH_COLD" >&2
+    exit 1
+fi
+
+# 86o. R5 Blocker 1a regression: external ADT field type change reachable via FunDep (`Fetch Int Payload`) invalidates bpkg
+mkdir -p "$T86_ROOT/fd_pkg/src" "$T86_ROOT/fd_app/src" "$T86_ROOT/fd_home"
+cat > "$T86_ROOT/fd_pkg/sidra.toml" << 'EOF'
+name = "fdpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/fd_pkg/src/lib.sdr" << 'EOF'
+pub data One { One }
+pub data Two { Two }
+pub concept Fetch a b | a -> b {
+    def get(k: a): b
+}
+pub concept Rank a {
+    def rank(x: a): Int
+}
+instance Rank One {
+    def rank(_) = 11
+}
+instance Rank Two {
+    def rank(_) = 22
+}
+pub def run(): Int = rank(get(0).amount)
+EOF
+cat > "$T86_ROOT/fd_app/sidra.toml" << 'EOF'
+name = "fd_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+fdpkg = { path = "../fd_pkg" }
+EOF
+cat > "$T86_ROOT/fd_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use fdpkg.lib.{One, Two, Fetch, run}
+pub data Payload { amount: One }
+instance Fetch Int Payload {
+    def get(_) = Payload { amount: One }
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/fd_app" && SIDRA_HOME="$T86_ROOT/fd_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fd_bin")
+assert_eq "p33_fundep_adt_field_init" "11" "$("$T86_ROOT/fd_bin")"
+cat > "$T86_ROOT/fd_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use fdpkg.lib.{One, Two, Fetch, run}
+pub data Payload { amount: Two }
+instance Fetch Int Payload {
+    def get(_) = Payload { amount: Two }
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/fd_app" && SIDRA_HOME="$T86_ROOT/fd_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fd_bin")
+assert_eq "p33_fundep_adt_field_edit" "22" "$("$T86_ROOT/fd_bin")"
+
+# 86p. R5 Blocker 1b regression: external ADT field changing from Int to Cell Int invalidates bpkg Send constraint check
+mkdir -p "$T86_ROOT/snd_pkg/src" "$T86_ROOT/snd_app/src" "$T86_ROOT/snd_home"
+cat > "$T86_ROOT/snd_pkg/sidra.toml" << 'EOF'
+name = "sndpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/snd_pkg/src/lib.sdr" << 'EOF'
+pub concept Fetch a b | a -> b {
+    def get(k: a): b
+}
+pub def (Send a) => label: a -> Int = _ -> 11
+pub def run(): Int = label(get(0))
+EOF
+cat > "$T86_ROOT/snd_app/sidra.toml" << 'EOF'
+name = "snd_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+sndpkg = { path = "../snd_pkg" }
+EOF
+cat > "$T86_ROOT/snd_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use sndpkg.lib.{Fetch, run}
+pub data Payload { value: Int }
+instance Fetch Int Payload {
+    def get(_) = Payload { value: 1 }
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/snd_app" && SIDRA_HOME="$T86_ROOT/snd_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/snd_bin")
+assert_eq "p33_fundep_adt_send_init" "11" "$("$T86_ROOT/snd_bin")"
+cat > "$T86_ROOT/snd_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use sndpkg.lib.{Fetch, run}
+pub data Payload { value: Cell Int }
+instance Fetch Int Payload {
+    def get(_) = Payload { value: cell 1 }
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+set +e
+T86_SND_WARM="$(cd "$T86_ROOT/snd_app" && SIDRA_HOME="$T86_ROOT/snd_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/snd_bin" 2>&1)"
+T86_SND_WARM_RC=$?
+T86_SND_COLD="$(cd "$T86_ROOT/snd_app" && SIDRA_HOME="$T86_ROOT/snd_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/snd_bin" 2>&1)"
+T86_SND_COLD_RC=$?
+set -e
+if [ "$T86_SND_WARM_RC" -eq 0 ] || [ "$T86_SND_WARM" != "$T86_SND_COLD" ]; then
+    echo "FAIL [p33_fundep_adt_send_invalidation]: expected Send error matching cold build! warm_rc=$T86_SND_WARM_RC cold_rc=$T86_SND_COLD_RC" >&2
+    echo "WARM: $T86_SND_WARM" >&2
+    echo "COLD: $T86_SND_COLD" >&2
+    exit 1
+fi
+
+# 86q. R6 Blocker regression: entry-module taintedTopSet change (`def n: Int = 0` -> `{ let tmp = cell 0; @tmp }`) invalidates bpkg
+mkdir -p "$T86_ROOT/tnt_pkg/src" "$T86_ROOT/tnt_app/src" "$T86_ROOT/tnt_home"
+cat > "$T86_ROOT/tnt_pkg/sidra.toml" << 'EOF'
+name = "tntpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/tnt_pkg/src/lib.sdr" << 'EOF'
+pub def (Send a) => label: a -> Int = _ -> 1
+pub def run(n: Int): Int = label(() -> n)
+EOF
+cat > "$T86_ROOT/tnt_app/sidra.toml" << 'EOF'
+name = "tnt_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+tntpkg = { path = "../tnt_pkg" }
+EOF
+cat > "$T86_ROOT/tnt_app/src/main.sdr" << 'EOF'
+use tntpkg.lib.run
+def n: Int = 0
+def main(): Void = if (run(n) == 1) printLn("ok") else printLn("no")
+EOF
+(cd "$T86_ROOT/tnt_app" && SIDRA_HOME="$T86_ROOT/tnt_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/tnt_bin")
+assert_eq "p33_pkg_taint_init" "ok" "$("$T86_ROOT/tnt_bin")"
+cat > "$T86_ROOT/tnt_app/src/main.sdr" << 'EOF'
+use tntpkg.lib.run
+def n: Int = { let tmp = cell 0; @tmp }
+def main(): Void = if (run(n) == 1) printLn("ok") else printLn("no")
+EOF
+set +e
+T86_TNT_WARM="$(cd "$T86_ROOT/tnt_app" && SIDRA_HOME="$T86_ROOT/tnt_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/tnt_bin" 2>&1)"
+T86_TNT_WARM_RC=$?
+T86_TNT_COLD="$(cd "$T86_ROOT/tnt_app" && SIDRA_HOME="$T86_ROOT/tnt_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/tnt_bin" 2>&1)"
+T86_TNT_COLD_RC=$?
+set -e
+if [ "$T86_TNT_WARM_RC" -eq 0 ] || [ "$T86_TNT_WARM" != "$T86_TNT_COLD" ]; then
+    echo "FAIL [p33_pkg_taint_invalidation]: expected non-Send error matching cold build! warm_rc=$T86_TNT_WARM_RC cold_rc=$T86_TNT_COLD_RC" >&2
+    echo "WARM: $T86_TNT_WARM" >&2
+    echo "COLD: $T86_TNT_COLD" >&2
+    exit 1
+fi
+
+# 86r. R7 Blocker 1 regression: package leaking named type var into ctx.subst.tsNamed (`let _pin: a = 1i32`) must not cache/lose binding
+mkdir -p "$T86_ROOT/ntv_pkg/src" "$T86_ROOT/ntv_app/src" "$T86_ROOT/ntv_home"
+cat > "$T86_ROOT/ntv_pkg/sidra.toml" << 'EOF'
+name = "ntvpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/ntv_pkg/src/lib.sdr" << 'EOF'
+pub def seedType(): Int = {
+    let _pin: pinTy = 1i32;
+    0
+}
+EOF
+cat > "$T86_ROOT/ntv_app/sidra.toml" << 'EOF'
+name = "ntv_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+ntvpkg = { path = "../ntv_pkg" }
+EOF
+cat > "$T86_ROOT/ntv_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use ntvpkg.lib.seedType
+pub concept Rank r {
+    def rank(x: r): Int
+}
+instance Rank Int32 {
+    def rank(_) = 32
+}
+instance Rank Int {
+    def rank(_) = 64
+}
+def main(): Void = {
+    let _ = seedType();
+    let stamp: pinTy = 7;
+    printLn(intToStr(rank(stamp)))
+}
+EOF
+(cd "$T86_ROOT/ntv_app" && SIDRA_HOME="$T86_ROOT/ntv_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/ntv_bin")
+assert_eq "p33_named_tyvar_pkg_init" "32" "$("$T86_ROOT/ntv_bin")"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("= 7;", "= 8;"))' "$T86_ROOT/ntv_app/src/main.sdr"
+(cd "$T86_ROOT/ntv_app" && SIDRA_HOME="$T86_ROOT/ntv_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/ntv_bin")
+assert_eq "p33_named_tyvar_pkg_warm" "32" "$("$T86_ROOT/ntv_bin")"
+
+# 86s. R7 Blocker 2 regression: same-package module changing leaked named tyvar (`1i32` -> `1i64`) invalidates entry module
+mkdir -p "$T86_ROOT/ntvm_app/src" "$T86_ROOT/ntvm_home"
+cat > "$T86_ROOT/ntvm_app/sidra.toml" << 'EOF'
+name = "ntvm_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/ntvm_app/src/seed.sdr" << 'EOF'
+pub def seedType(): Int = {
+    let _pin: pinTy = 1i32;
+    0
+}
+EOF
+cat > "$T86_ROOT/ntvm_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use seed.seedType
+pub concept Rank r {
+    def rank(x: r): Int
+}
+instance Rank Int32 {
+    def rank(_) = 32
+}
+instance Rank Int {
+    def rank(_) = 64
+}
+def main(): Void = {
+    let _ = seedType();
+    let stamp: pinTy = 8;
+    printLn(intToStr(rank(stamp)))
+}
+EOF
+(cd "$T86_ROOT/ntvm_app" && SIDRA_HOME="$T86_ROOT/ntvm_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/ntvm_bin")
+assert_eq "p33_named_tyvar_mod_init" "32" "$("$T86_ROOT/ntvm_bin")"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("1i32", "1i64"))' "$T86_ROOT/ntvm_app/src/seed.sdr"
+(cd "$T86_ROOT/ntvm_app" && SIDRA_HOME="$T86_ROOT/ntvm_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/ntvm_bin")
+assert_eq "p33_named_tyvar_mod_warm" "64" "$("$T86_ROOT/ntvm_bin")"
+
+# 86t. R8 Major regression: warm `check` with cached dep package falls back to full inference when a new named-tyvar binding is introduced
+mkdir -p "$T86_ROOT/chkntv_pkg/src" "$T86_ROOT/chkntv_app/src" "$T86_ROOT/chkntv_home"
+cat > "$T86_ROOT/chkntv_pkg/sidra.toml" << 'EOF'
+name = "chkntvpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/chkntv_pkg/src/lib.sdr" << 'EOF'
+pub def run(): Bool = {
+    let id = (x: pinTy) -> x;
+    id(true)
+}
+EOF
+cat > "$T86_ROOT/chkntv_app/sidra.toml" << 'EOF'
+name = "chkntv_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+chkntvpkg = { path = "../chkntv_pkg" }
+EOF
+cat > "$T86_ROOT/chkntv_app/src/seed.sdr" << 'EOF'
+pub def seed(): Int = {
+    let _pin: Int = 1;
+    0
+}
+EOF
+cat > "$T86_ROOT/chkntv_app/src/main.sdr" << 'EOF'
+use seed.seed
+use chkntvpkg.lib.run
+def main(): Void = {
+    let _ = seed();
+    if (run()) printLn("ok") else printLn("no")
+}
+EOF
+(cd "$T86_ROOT/chkntv_app" && SIDRA_HOME="$T86_ROOT/chkntv_home" "$ABS_SIDRA_86" check >/dev/null)
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("let _pin: Int = 1;", "let _pin: pinTy = 1;"))' "$T86_ROOT/chkntv_app/src/seed.sdr"
+set +e
+T86_CHKNTV_WARM1="$(cd "$T86_ROOT/chkntv_app" && SIDRA_HOME="$T86_ROOT/chkntv_home" "$ABS_SIDRA_86" check 2>&1)"
+T86_CHKNTV_WARM1_RC=$?
+T86_CHKNTV_WARM2="$(cd "$T86_ROOT/chkntv_app" && SIDRA_HOME="$T86_ROOT/chkntv_home" "$ABS_SIDRA_86" check 2>&1)"
+T86_CHKNTV_WARM2_RC=$?
+T86_CHKNTV_COLD="$(cd "$T86_ROOT/chkntv_app" && SIDRA_HOME="$T86_ROOT/chkntv_home" "$ABS_SIDRA_86" check --no-cache 2>&1)"
+T86_CHKNTV_COLD_RC=$?
+set -e
+if [ "$T86_CHKNTV_WARM1_RC" -eq 0 ] || [ "$T86_CHKNTV_WARM2_RC" -eq 0 ] || [ "$T86_CHKNTV_WARM1" != "$T86_CHKNTV_COLD" ] || [ "$T86_CHKNTV_WARM2" != "$T86_CHKNTV_COLD" ]; then
+    echo "FAIL [p33_check_named_tyvar_fallback]: expected warm check 1 & 2 to fail identically to --no-cache! rc1=$T86_CHKNTV_WARM1_RC rc2=$T86_CHKNTV_WARM2_RC cold_rc=$T86_CHKNTV_COLD_RC" >&2
+    echo "WARM1: $T86_CHKNTV_WARM1" >&2
+    echo "COLD: $T86_CHKNTV_COLD" >&2
+    exit 1
+fi
+
+# --no-cache writes zero new .sdrbuild or .ref files into a fresh cache dir
+mkdir -p "$T86_ROOT/nocache_proj/src" "$T86_ROOT/nocache_home"
+cp "$T86_ROOT/app/sidra.toml" "$T86_ROOT/nocache_proj/sidra.toml"
+cp "$T86_ROOT/app/src/"*.sdr "$T86_ROOT/nocache_proj/src/"
+(cd "$T86_ROOT/nocache_proj" && SIDRA_HOME="$T86_ROOT/nocache_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/nocache_bin")
+assert_eq "p33_nocache_run" "57|1|10|201|12|22" "$("$T86_ROOT/nocache_bin")"
+T86_NC_FILES="$(find "$T86_ROOT/nocache_proj" "$T86_ROOT/nocache_home" \( -name '*.sdrbuild' -o -name '*.sdrpub' -o -name 'cgu_s_*.ref' \) 2>/dev/null || true)"
+if [ -n "$T86_NC_FILES" ]; then
+    echo "FAIL [p33_nocache_no_write]: --no-cache wrote cache files: $T86_NC_FILES" >&2
+    exit 1
+fi
+echo "PASS [p33_build_incremental_cache]: package & per-module .sdrbuild cache, pre-emit CGU .ref cache, re-export/upstream invalidation & corruption recovery verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
