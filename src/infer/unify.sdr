@@ -5,8 +5,8 @@ use std.option.{Option, Some, None, mapOption}
 use std.result.{Result, Ok, Err}
 use std.list.{listAppend, listLen, listMap}
 use std.control.{Foldable, forEach, foldl, tryForEach, tryMap}
-use std.vec.{Vec, vecNew, vecPush}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecGetOr, vecSet}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapLen}
 use std.str.{intToStr, strJoin, strStartsWith, strContains}
 use std.bytes.{bytesNew, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
 use std.path.{pathJoin, pathDirname, pathBasename}
@@ -20,8 +20,11 @@ use ast.{
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeConstraints,
     VarDecl, MkVarDecl,
+    MatchArm, MkMatchArm, EnsuresClause, MkEnsuresClause, MkFnContract,
     Form, MkForm,
-    ExAbs, ExLet,
+    ExTuple, ExStructInit, ExList, ExBlock, ExApply,
+    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry,
+    ExContract, ExLoopContract,
     Def,
     Plate, anyChild, mapChildren
 }
@@ -91,10 +94,139 @@ pub data InferOutput {
     },
 }
 
+pub data TySubst {
+    TySubst {
+        tsUseFlat: Bool,
+        tsFresh: Cell (MutArray (Option Type)),
+        tsFreshLen: Cell Int,
+        tsNamed: Map String Type,
+    },
+}
+
+// Sparse map-backed substitution for small temporary trials (UIP / FunDep closure),
+// avoiding large flat arrays when high-numbered fresh tyvars are unified.
+pub def tySubstNew(): TySubst = TySubst {
+    tsUseFlat: false,
+    tsFresh: cell arrayNew(0, None),
+    tsFreshLen: cell 0,
+    tsNamed: mapNew(),
+}
+
+// Dense flat-array-backed substitution for `InferCtx.subst`, where fresh tyvar IDs grow
+// monotonically from 1 (`freshVar` / `freshModeVar`).
+pub def tySubstWithCap(cap: Int): TySubst = TySubst {
+    tsUseFlat: true,
+    tsFresh: cell arrayNew(if (cap < 256) 256 else cap, None),
+    tsFreshLen: cell 0,
+    tsNamed: mapNew(),
+}
+
+// Fast bijection for canonical fresh tyvars `.<N>` -> `2*N` and `.$m<N>` -> `2*N + 1` (N in 1..2000000).
+// Any non-canonical or out-of-range name returns `-1` and falls back to `tsNamed`.
+def parseFreshTyVarSlot(name: String): Int = {
+    let n = strLen(name);
+    if (n < 2 || strByteAt(name, 0) != 46) -1
+    else {
+        let isMode = n >= 4 && strByteAt(name, 1) == 36 && strByteAt(name, 2) == 109;
+        let start = if (isMode) 3 else 1;
+        if (start >= n) -1
+        else {
+            let d0 = strByteAt(name, start);
+            if (d0 < 49 || d0 > 57) -1
+            else {
+                let acc = cell (d0 - 48);
+                let i = cell (start + 1);
+                let ok = cell true;
+                while (@ok && @i < n) {
+                    let b = strByteAt(name, @i);
+                    if (b < 48 || b > 57) { ok <- false }
+                    else {
+                        let nxt = @acc * 10 + (b - 48);
+                        if (nxt > 2000000) { ok <- false }
+                        else {
+                            acc <- nxt;
+                            i <- @i + 1
+                        }
+                    }
+                };
+                if (@ok) (@acc * 2) + (if (isMode) 1 else 0) else -1
+            }
+        }
+    }
+}
+
+def growTySubstFlat(arrCell: Cell (MutArray (Option Type)), needSlot: Int): MutArray (Option Type) = {
+    let old = @arrCell;
+    let oldLen = arrayLen(old);
+    let newCap = cell (if (oldLen < 256) 256 else oldLen * 2);
+    while (@newCap <= needSlot) {
+        newCap <- @newCap * 2
+    };
+    let next = arrayNew(@newCap, None);
+    let i = cell 0;
+    while (@i < oldLen) {
+        let idx = @i;
+        arraySet(next, idx, arrayGet(old, idx));
+        i <- idx + 1
+    };
+    arrCell <- next;
+    next
+}
+
+pub def substGet(sub: TySubst, v: String): Option Type =
+    if (!sub.tsUseFlat) mapGet(sub.tsNamed, v)
+    else {
+        let slot = parseFreshTyVarSlot(v);
+        if (slot >= 0) {
+            let arr = @sub.tsFresh;
+            if (slot < arrayLen(arr)) arrayGet(arr, slot) else None
+        } else mapGet(sub.tsNamed, v)
+    }
+
+pub def substInsert(sub: TySubst, v: String, ty: Type): Void =
+    if (!sub.tsUseFlat) mapInsert(sub.tsNamed, v, ty)
+    else {
+        let slot = parseFreshTyVarSlot(v);
+        if (slot >= 0) {
+            let arr0 = @sub.tsFresh;
+            let arr = if (slot < arrayLen(arr0)) arr0 else growTySubstFlat(sub.tsFresh, slot);
+            match arrayGet(arr, slot) {
+                None -> sub.tsFreshLen <- @sub.tsFreshLen + 1,
+                Some(_) -> (),
+            };
+            arraySet(arr, slot, Some(ty))
+        } else {
+            mapInsert(sub.tsNamed, v, ty)
+        }
+    }
+
+pub def substRemove(sub: TySubst, v: String): Void =
+    if (!sub.tsUseFlat) { let _ = mapRemove(sub.tsNamed, v); () }
+    else {
+        let slot = parseFreshTyVarSlot(v);
+        if (slot >= 0) {
+            let arr = @sub.tsFresh;
+            if (slot < arrayLen(arr)) {
+                match arrayGet(arr, slot) {
+                    Some(_) -> {
+                        arraySet(arr, slot, None);
+                        sub.tsFreshLen <- @sub.tsFreshLen - 1
+                    },
+                    None -> (),
+                }
+            }
+        } else {
+            let _ = mapRemove(sub.tsNamed, v);
+            ()
+        }
+    }
+
+pub def substLen(sub: TySubst): Int = @sub.tsFreshLen + mapLen(sub.tsNamed)
+
 pub data InferCtx {
     MkInferCtx {
         unique: Cell Int,
-        subst: Map String Type,
+        subst: TySubst,
         kindUnique: Cell Int,
         kindSubst: Map String Kind,
         tyConKinds: Map String Kind,
@@ -298,14 +430,18 @@ pub def applyExplicitSubst(ty: Type, map: Map String Type): Type = match ty {
 pub def applyExplicitSubstList(ts: List Type, map: Map String Type): List Type =
     listMap(ts, t -> applyExplicitSubst(t, map))
 
-pub def zonkType(subst: Map String Type, ty: Type): Type = match ty {
+pub def zonkType(subst: TySubst, ty: Type): Type = match ty {
     TyVoid -> ty,
     TyCon(_) -> ty,
-    TyVar(v) -> match mapGet(subst, v) {
-        Some(next) -> {
-            let resolved = zonkType(subst, next);
-            mapInsert(subst, v, resolved);
-            resolved
+    TyVar(v) -> match substGet(subst, v) {
+        Some(next) -> match next {
+            TyVoid -> next,
+            TyCon(_) -> next,
+            _ -> {
+                let resolved = zonkType(subst, next);
+                substInsert(subst, v, resolved);
+                resolved
+            },
         },
         None -> ty,
     },
@@ -314,23 +450,23 @@ pub def zonkType(subst: Map String Type, ty: Type): Type = match ty {
     TyArr(m, ps, r) -> TyArr(zonkType(subst, m), zonkTypeList(subst, ps), zonkType(subst, r)),
 }
 
-pub def zonkTypeList(subst: Map String Type, ts: List Type): List Type =
+pub def zonkTypeList(subst: TySubst, ts: List Type): List Type =
     listMap(ts, t -> zonkType(subst, t))
 
-pub def zonkConstraintsExcept(subst: Map String Type, bound: List String, cs: List ConstraintSpec): List ConstraintSpec =
+pub def zonkConstraintsExcept(subst: TySubst, bound: List String, cs: List ConstraintSpec): List ConstraintSpec =
     listMap(cs, (c: ConstraintSpec) -> MkConstraint {
         conceptName: c.conceptName,
         typeArgs: zonkTypeListExcept(subst, bound, c.typeArgs),
     })
 
-pub def zonkScheme(subst: Map String Type, scm: Scheme): Scheme = match scm {
+pub def zonkScheme(subst: TySubst, scm: Scheme): Scheme = match scm {
     ScmMono(t) -> ScmMono(zonkType(subst, t)),
     ScmPoly(vs, t) -> ScmPoly(vs, zonkTypeExcept(subst, vs, t)),
     ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(vs, zonkConstraintsExcept(subst, vs, cs), zonkTypeExcept(subst, vs, t)),
     ScmSlot -> ScmSlot,
 }
 
-def zonkTypeExcept(subst: Map String Type, bound: List String, ty: Type): Type = match ty {
+def zonkTypeExcept(subst: TySubst, bound: List String, ty: Type): Type = match ty {
     TyVoid -> ty,
     TyCon(_) -> ty,
     TyVar(v) ->
@@ -341,19 +477,47 @@ def zonkTypeExcept(subst: Map String Type, bound: List String, ty: Type): Type =
     TyArr(m, ps, r) -> TyArr(zonkTypeExcept(subst, bound, m), zonkTypeListExcept(subst, bound, ps), zonkTypeExcept(subst, bound, r)),
 }
 
-def zonkTypeListExcept(subst: Map String Type, bound: List String, ts: List Type): List Type =
+def zonkTypeListExcept(subst: TySubst, bound: List String, ts: List Type): List Type =
     listMap(ts, t -> zonkTypeExcept(subst, bound, t))
 
-pub def zonkForm(subst: Map String Type, f: Form): Form = {
-    let mapped = mapChildren(f, c -> zonkForm(subst, c));
-    let nnode = match mapped.node {
+def zonkFormList(subst: TySubst, fs: List Form): List Form =
+    listMap(fs, f -> zonkForm(subst, f))
+
+pub def zonkForm(subst: TySubst, f: Form): Form = {
+    let nnode = match f.node {
+        ExTuple(es) -> ExTuple(zonkFormList(subst, es)),
+        ExStructInit(nm, fs) -> ExStructInit(nm, listMap(fs, entry -> { let (k, e) = entry; (k, zonkForm(subst, e)) })),
+        ExList(es) -> ExList(zonkFormList(subst, es)),
+        ExBlock(es) -> ExBlock(zonkFormList(subst, es)),
+        ExApply(fnF, args) -> ExApply(zonkForm(subst, fnF), zonkFormList(subst, args)),
         ExAbs(ps, rt, body) -> ExAbs(
             listMap(ps, (vd: VarDecl) -> MkVarDecl { vname: vd.vname, vscm: zonkScheme(subst, vd.vscm) }),
             mapOption(rt, t -> zonkType(subst, t)),
-            body
+            zonkForm(subst, body)
         ),
+        ExBin(op, l, r) -> ExBin(op, zonkForm(subst, l), zonkForm(subst, r)),
+        ExUn(op, e) -> ExUn(op, zonkForm(subst, e)),
         ExLet(vd, val, body) ->
-            ExLet(MkVarDecl { vname: vd.vname, vscm: zonkScheme(subst, vd.vscm) }, val, body),
+            ExLet(MkVarDecl { vname: vd.vname, vscm: zonkScheme(subst, vd.vscm) }, zonkForm(subst, val), zonkForm(subst, body)),
+        ExIf(c, t, e) -> ExIf(zonkForm(subst, c), zonkForm(subst, t), zonkForm(subst, e)),
+        ExWhile(c, b) -> ExWhile(zonkForm(subst, c), zonkForm(subst, b)),
+        ExMatch(s, arms) -> ExMatch(zonkForm(subst, s), listMap(arms, (a: MatchArm) ->
+            MkMatchArm { pat: a.pat, guard: mapOption(a.guard, g -> zonkForm(subst, g)), body: zonkForm(subst, a.body) }
+        )),
+        ExField(e, fld) -> ExField(zonkForm(subst, e), fld),
+        ExTry(e) -> ExTry(zonkForm(subst, e)),
+        ExContract(fc, body) -> ExContract(MkFnContract {
+            fcRequires: listMap(fc.fcRequires, entry -> { let (sp, e) = entry; (sp, zonkForm(subst, e)) }),
+            fcEnsures: listMap(fc.fcEnsures, (ec: EnsuresClause) ->
+                MkEnsuresClause { ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: zonkForm(subst, ec.ecExpr) }
+            ),
+            fcDecreases: listMap(fc.fcDecreases, entry -> { let (sp, e) = entry; (sp, zonkForm(subst, e)) }),
+        }, zonkForm(subst, body)),
+        ExLoopContract(invs, decs, body) -> ExLoopContract(
+            listMap(invs, entry -> { let (sp, e) = entry; (sp, zonkForm(subst, e)) }),
+            listMap(decs, entry -> { let (sp, e) = entry; (sp, zonkForm(subst, e)) }),
+            zonkForm(subst, body)
+        ),
         other -> other,
     };
     MkForm { pos: f.pos, ty: zonkScheme(subst, f.ty), annot: f.annot, node: nnode }
@@ -373,20 +537,20 @@ def occursIn(v: String, ty: Type): Bool = match ty {
     TyArr(m, ps, r) -> occursIn(v, m) || occursInList(v, ps) || occursIn(v, r),
 }
 
-def bindTypeVar(subst: Map String Type, v: String, ty: Type, sp: Span): Result Void String = {
+def bindTypeVar(subst: TySubst, v: String, ty: Type, sp: Span): Result Void String = {
     let z = zonkType(subst, ty);
     match z {
-        TyVar(v2) -> if (v == v2) Ok(()) else { mapInsert(subst, v, z); Ok(()) },
+        TyVar(v2) -> if (v == v2) Ok(()) else { substInsert(subst, v, z); Ok(()) },
         _ ->
             if (occursIn(v, z)) Err(typeErr(sp, "Infinite type: '" + v + "' occurs in '" + typeToString(z) + "'"))
             else {
-                mapInsert(subst, v, z);
+                substInsert(subst, v, z);
                 Ok(())
             },
     }
 }
 
-pub def unifyTypeLists(subst: Map String Type, xs: List Type, ys: List Type, sp: Span): Result Void String
+pub def unifyTypeLists(subst: TySubst, xs: List Type, ys: List Type, sp: Span): Result Void String
     ensures res -> match res { Ok(_) -> listLen(xs) == listLen(ys), Err(_) -> true }
 = match (xs, ys) {
     (Nil, Nil) -> Ok(()),
@@ -397,7 +561,7 @@ pub def unifyTypeLists(subst: Map String Type, xs: List Type, ys: List Type, sp:
     _ -> Err(typeErr(sp, "Arity mismatch in function or tuple types")),
 }
 
-pub def unifyTypes(subst: Map String Type, a0: Type, b0: Type, sp: Span): Result Void String = {
+pub def unifyTypes(subst: TySubst, a0: Type, b0: Type, sp: Span): Result Void String = {
     let a = zonkType(subst, a0);
     let b = zonkType(subst, b0);
     match (a, b) {
@@ -1231,28 +1395,28 @@ def registerBuiltinAdt(ctx: InferCtx, adtName: String, typeParams: List String, 
 pub def initInferCtx(): InferCtx = {
     let ctx = MkInferCtx {
         unique: cell 0,
-        subst: mapNew(),
+        subst: tySubstWithCap(256),
         kindUnique: cell 0,
         kindSubst: mapNew(),
-        tyConKinds: mapNew(),
+        tyConKinds: mapWithCapacity(64),
         wanted: cell Nil,
         aliasReg: mapNew(),
-        adtReg: mapNew(),
-        adtNames: vecNew(),
-        ctorToAdt: mapNew(),
+        adtReg: mapWithCapacity(128),
+        adtNames: vecWithCap(128),
+        ctorToAdt: mapWithCapacity(256),
         modeAdtSet: mapNew(),
         taintedTopSet: mapNew(),
         globalValSet: mapNew(),
         externSet: mapNew(),
-        conceptReg: mapNew(),
+        conceptReg: mapWithCapacity(32),
         instanceReg: cell Nil,
-        conceptMethods: mapNew(),
+        conceptMethods: mapWithCapacity(64),
         warnedDep: mapNew(),
         curMod: cell "",
         curGiven: cell Nil,
         curAnnotVs: cell Nil,
-        defModOwner: mapNew(),
-        scopedCache: mapNew(),
+        defModOwner: mapWithCapacity(512),
+        scopedCache: mapWithCapacity(64),
     };
     let kStarNames = ["Int", "Int32", "Int64", "Float", "Float32", "Char", "String", "Bool", "Void", "Ptr", "ForeignPtr", "ScopedPtr", "AtomicInt", "$Local", "$Shared", "$Scoped"];
     forEach(kStarNames, n -> mapInsert(ctx.tyConKinds, n, KStar));

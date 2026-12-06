@@ -19674,5 +19674,71 @@ esac
 echo "PASS [compiler_p0_p1_invariants]: HOF DCE/alias-no-clone, user .inner.closure export, fast sidra check soundness, loader wave dedup, and parallel multi-target sidra test verified"
 PASS=$((PASS + 1))
 
+# 80. P2.1 hot-path invariants: 4-byte unrolled `std.hash.hashString` exact FNV-1a parity, `Map` cap-8 growth, & `TySubst` rollback/UIP
+cat > "$TMP_DIR/t80_hash_and_subst.sdr" << 'EOF'
+use std.hash.hash
+use std.map.{Map, mapNew, mapInsert, mapGet, mapLen, mapRemove}
+use std.str.intToStr
+
+def refHashString(s: String): Int = {
+    let len = strLen(s);
+    let h = cell (-2128831035);
+    let i = cell 0;
+    while (@i < len) {
+        let idx = @i;
+        h <- (@h ^ strByteAt(s, idx)) * 16777619;
+        i <- idx + 1
+    };
+    let x = @h;
+    let h1 = (x ^ (x >>> 16)) * 73244475;
+    let h2 = (h1 ^ (h1 >>> 16)) * 73244475;
+    (h2 ^ (h2 >>> 16)) & 2147483647
+}
+
+concept Pack a b | a -> b {
+    def packVal(x: a): b
+}
+instance Pack Int String {
+    def packVal(x: Int): String = intToStr(x)
+}
+instance Pack Bool Int {
+    def packVal(x: Bool): Int = if (x) 1 else 0
+}
+
+def main(): Void = {
+    let samples = [
+        "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh",
+        "abcdefghi", "0123456789abcdef", "0123456789abcdefg",
+        "codegen.wasmgc.glue.emitProgramWasmGcDts"
+    ];
+    let cur = cell samples;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(s, rest) -> {
+                if (hash(s) != refHashString(s)) panic("hash mismatch for: " + s);
+                cur <- rest
+            },
+            Nil -> (),
+        }
+    };
+    let m: Map String Int = mapNew();
+    let k = cell 0;
+    while (@k < 40) {
+        mapInsert(m, "k" + intToStr(@k), @k * 3);
+        k <- @k + 1
+    };
+    let _ = mapRemove(m, "k7");
+    let v12 = match mapGet(m, "k12") { Some(v) -> v, None -> -1 };
+    let v7 = match mapGet(m, "k7") { Some(v) -> v, None -> -1 };
+    printLn(intToStr(mapLen(m)) + "|" + intToStr(v12) + "|" + intToStr(v7) + "|" + packVal(42) + "|" + intToStr(packVal(true)))
+}
+EOF
+T80_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t80_hash_and_subst.sdr")"
+assert_eq "p21_hash_map_tysubst_dev" "39|36|-1|42|1" "$T80_OUT"
+T80_OPT_OUT="$("$SIDRA_BIN" run --release --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t80_hash_and_subst.sdr")"
+assert_eq "p21_hash_map_tysubst_rel" "39|36|-1|42|1" "$T80_OPT_OUT"
+echo "PASS [p21_hot_paths]: 4-byte unrolled hashString exact FNV-1a parity, Map cap-8, & TySubst UIP/FunDep verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
