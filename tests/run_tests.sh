@@ -21585,31 +21585,31 @@ cat > "$T86_ROOT/bare_pkg/sidra.toml" << 'EOF'
 name = "barepkg"
 version = "0.1.0"
 EOF
-cat > "$T86_ROOT/bare_pkg/src/barepkg.sdr" << 'EOF'
+cat > "$T86_ROOT/bare_pkg/src/lib.sdr" << 'EOF'
 pub data One { One }
 pub data Two { Two }
 pub concept Num a {
-    num: a -> Int
+    def num(x: a): Int
 }
-pub instance Num One {
+instance Num One {
     def num(_) = 11
 }
-pub instance Num Two {
+instance Num Two {
     def num(_) = 22
 }
 pub def run(): Int = num(hidden())
 EOF
-cat > "$T86_ROOT/bare_app/sidra.toml" << EOF
+cat > "$T86_ROOT/bare_app/sidra.toml" << 'EOF'
 name = "bare_app"
 version = "0.1.0"
 entry = "src/main.sdr"
 
-[dependencies]
-barepkg = { path = "$T86_ROOT/bare_pkg" }
+[deps]
+barepkg = { path = "../bare_pkg" }
 EOF
 cat > "$T86_ROOT/bare_app/src/main.sdr" << 'EOF'
 use std.str.intToStr
-use barepkg.{One, Two, run}
+use barepkg.lib.{One, Two, run}
 def hidden(): One = One
 def main(): Void = printLn(intToStr(run()))
 EOF
@@ -21617,7 +21617,7 @@ EOF
 assert_eq "p33_bare_pkg_extref_init" "11" "$("$T86_ROOT/bare_bin")"
 cat > "$T86_ROOT/bare_app/src/main.sdr" << 'EOF'
 use std.str.intToStr
-use barepkg.{One, Two, run}
+use barepkg.lib.{One, Two, run}
 def hidden(): Two = Two
 def main(): Void = printLn(intToStr(run()))
 EOF
@@ -21689,6 +21689,137 @@ if [ "$T86_DIAG_WARM_RC" -eq 0 ] || [ "$T86_DIAG_WARM" != "$T86_DIAG_COLD" ]; th
     echo "FAIL [p33_diag_parity]: expected warm diagnostic to match cold diagnostic exactly! warm_rc=$T86_DIAG_WARM_RC cold_rc=$T86_DIAG_COLD_RC" >&2
     echo "WARM: $T86_DIAG_WARM" >&2
     echo "COLD: $T86_DIAG_COLD" >&2
+    exit 1
+fi
+
+# 86l. R4 Blocker 1a regression: package using untyped field inference (`x -> x.amount`) must not reuse stale bpkg when field moves across entry structs
+mkdir -p "$T86_ROOT/fld_pkg/src" "$T86_ROOT/fld_app/src" "$T86_ROOT/fld_home"
+cat > "$T86_ROOT/fld_pkg/sidra.toml" << 'EOF'
+name = "fldpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/fld_pkg/src/lib.sdr" << 'EOF'
+pub concept Select a {
+    def pick(f: a -> Int): Int
+}
+pub def run(): Int = pick(x -> x.amount)
+EOF
+cat > "$T86_ROOT/fld_app/sidra.toml" << 'EOF'
+name = "fld_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+fldpkg = { path = "../fld_pkg" }
+EOF
+cat > "$T86_ROOT/fld_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use fldpkg.lib.{Select, run}
+pub data A { amount: Int }
+pub data B { other: Int }
+instance Select A {
+    def pick(_) = 11
+}
+instance Select B {
+    def pick(_) = 22
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/fld_app" && SIDRA_HOME="$T86_ROOT/fld_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fld_bin")
+assert_eq "p33_field_infer_pkg_init" "11" "$("$T86_ROOT/fld_bin")"
+cat > "$T86_ROOT/fld_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use fldpkg.lib.{Select, run}
+pub data A { other: Int }
+pub data B { amount: Int }
+instance Select A {
+    def pick(_) = 11
+}
+instance Select B {
+    def pick(_) = 22
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/fld_app" && SIDRA_HOME="$T86_ROOT/fld_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fld_bin")
+assert_eq "p33_field_infer_pkg_moved" "22" "$("$T86_ROOT/fld_bin")"
+
+# 86m. R4 Blocker 1b regression: adding a colliding struct field in entry module triggers ambiguity error on warm build
+mkdir -p "$T86_ROOT/amb_pkg/src" "$T86_ROOT/amb_app/src" "$T86_ROOT/amb_home"
+cat > "$T86_ROOT/amb_pkg/sidra.toml" << 'EOF'
+name = "ambpkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/amb_pkg/src/lib.sdr" << 'EOF'
+pub data P { amount: Int }
+pub def run(): Int = {
+    let f = (x -> x.amount);
+    f(P { amount: 7 })
+}
+EOF
+cat > "$T86_ROOT/amb_app/sidra.toml" << 'EOF'
+name = "amb_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+ambpkg = { path = "../amb_pkg" }
+EOF
+cat > "$T86_ROOT/amb_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use ambpkg.lib.run
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/amb_app" && SIDRA_HOME="$T86_ROOT/amb_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/amb_bin")
+assert_eq "p33_field_ambig_pkg_init" "7" "$("$T86_ROOT/amb_bin")"
+cat > "$T86_ROOT/amb_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use ambpkg.lib.run
+pub data M { amount: Int }
+def main(): Void = printLn(intToStr(run()))
+EOF
+set +e
+T86_AMB_WARM="$(cd "$T86_ROOT/amb_app" && SIDRA_HOME="$T86_ROOT/amb_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/amb_bin" 2>&1)"
+T86_AMB_WARM_RC=$?
+T86_AMB_COLD="$(cd "$T86_ROOT/amb_app" && SIDRA_HOME="$T86_ROOT/amb_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/amb_bin" 2>&1)"
+T86_AMB_COLD_RC=$?
+set -e
+if [ "$T86_AMB_WARM_RC" -eq 0 ] || [ "$T86_AMB_WARM" != "$T86_AMB_COLD" ]; then
+    echo "FAIL [p33_field_ambig_pkg_parity]: expected non-zero field ambiguity matching cold build! warm_rc=$T86_AMB_WARM_RC cold_rc=$T86_AMB_COLD_RC" >&2
+    echo "WARM: $T86_AMB_WARM" >&2
+    echo "COLD: $T86_AMB_COLD" >&2
+    exit 1
+fi
+
+# 86n. R4 Blocker 2 regression: skipped forward-referenced def keeps cold-build monomorphic placeholder timing
+mkdir -p "$T86_ROOT/fwdph_proj/src" "$T86_ROOT/fwdph_home"
+cat > "$T86_ROOT/fwdph_proj/sidra.toml" << 'EOF'
+name = "p33_fwd_ph"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/fwdph_proj/src/client.sdr" << 'EOF'
+pub def run(): Bool = true
+EOF
+cat > "$T86_ROOT/fwdph_proj/src/main.sdr" << 'EOF'
+use client.run
+def hidden(x: a): a = x
+def main(): Void = if (run()) printLn("yes") else printLn("no")
+EOF
+(cd "$T86_ROOT/fwdph_proj" && SIDRA_HOME="$T86_ROOT/fwdph_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fwdph_bin")
+assert_eq "p33_fwd_ph_init" "yes" "$("$T86_ROOT/fwdph_bin")"
+cat > "$T86_ROOT/fwdph_proj/src/client.sdr" << 'EOF'
+pub def run(): Bool = { let _ = hidden(1); hidden(true) }
+EOF
+set +e
+T86_FWDPH_WARM="$(cd "$T86_ROOT/fwdph_proj" && SIDRA_HOME="$T86_ROOT/fwdph_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/fwdph_bin" 2>&1)"
+T86_FWDPH_WARM_RC=$?
+T86_FWDPH_COLD="$(cd "$T86_ROOT/fwdph_proj" && SIDRA_HOME="$T86_ROOT/fwdph_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/fwdph_bin" 2>&1)"
+T86_FWDPH_COLD_RC=$?
+set -e
+if [ "$T86_FWDPH_WARM_RC" -eq 0 ] || [ "$T86_FWDPH_WARM" != "$T86_FWDPH_COLD" ]; then
+    echo "FAIL [p33_fwd_ph_invalidation]: expected warm error to match cold error! warm_rc=$T86_FWDPH_WARM_RC cold_rc=$T86_FWDPH_COLD_RC" >&2
+    echo "WARM: $T86_FWDPH_WARM" >&2
+    echo "COLD: $T86_FWDPH_COLD" >&2
     exit 1
 fi
 
