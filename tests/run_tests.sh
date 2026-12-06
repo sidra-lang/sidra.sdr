@@ -20966,11 +20966,36 @@ if ! awk '/^define .*@countA\(/{f=1} f{print} f && /^}$/{exit}' "$T84_ROOT/str_l
     echo "FAIL [p31_str_loop_safepoint]: countA while loop lost GC safepoint poll" >&2
     exit 1
 fi
+if ! grep -q "call i64 @__sdr_str_hash_len(" "$T84_ROOT/str_loop_sp.ll"; then
+    echo "FAIL [p31_builtin_hash_callsite]: expected genuine builtin std.hash.hashString to lower to @__sdr_str_hash_len" >&2
+    exit 1
+fi
 "$ABS_SIDRA_84" "$T84_ROOT/str_loop_sp.sdr" --release --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/str_loop_sp_bin"
 if [ "$("$T84_ROOT/str_loop_sp_bin")" != "ok" ]; then
     echo "FAIL [p31_big_hash_run]: unexpected output from str_loop_sp_bin" >&2
     exit 1
 fi
+
+# 84f. User package named `std` defining `hash.hashString` must NOT be mis-specialized to builtin `@__sdr_str_hash_len`
+mkdir -p "$T84_ROOT/custom_std/hash" "$T84_ROOT/custom_app"
+cat > "$T84_ROOT/custom_std/hash.sdr" << 'EOF'
+pub def hashString(s: String): Int = 12345 + strLen(s)
+EOF
+cat > "$T84_ROOT/custom_app/main.sdr" << 'EOF'
+use std.str.intToStr
+use custom.hash.hashString
+def main(): Void = printLn(intToStr(hashString("abc")))
+EOF
+for mode in "--dev" "--release"; do
+    for cgu in "" "--single-cgu"; do
+        "$ABS_SIDRA_84" "$T84_ROOT/custom_app/main.sdr" --pkg "std=$T84_ROOT/custom_std" --dep "custom=std" $mode $cgu --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/custom_std_bin"
+        T84_CS_OUT="$("$T84_ROOT/custom_std_bin")"
+        if [ "$T84_CS_OUT" != "12348" ]; then
+            echo "FAIL [p31_custom_std_hash_provenance] ($mode $cgu): expected 12348, got '$T84_CS_OUT'" >&2
+            exit 1
+        fi
+    done
+done
 
 # 84d. Purity check fast-path guard: bare `old(x)`, first-class `old`, bare `forall`, and impure `requires` must all still be rejected
 cat > "$T84_ROOT/bare_old.sdr" << 'EOF'
