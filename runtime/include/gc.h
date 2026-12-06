@@ -29,6 +29,16 @@ void gc_leave_blocking(void);
 void gc_enter_idle(void);
 void gc_leave_idle(void);
 
+/* Internal scheduler observation hooks used by `sdr_conc.c` */
+#define GC_SCHED_STATE_RUNNING 0u
+#define GC_SCHED_STATE_BLOCKED 1u
+#define GC_SCHED_STATE_PARKED  2u
+#define GC_SCHED_STATE_IDLE    3u
+const uint64_t *gc_thread_sched_word_ptr(void);
+bool gc_thread_is_blocking(void);
+uint64_t gc_stw_epoch(void);
+bool gc_stw_is_requested(void);
+
 /* Allocation APIs */
 /* Exact pointer-bitmap descriptor for >40-word objects and pointer-bearing arrays.
  * Contract: `desc` must have static/process lifetime, be writable (for lazy atomic

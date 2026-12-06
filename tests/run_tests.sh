@@ -18942,5 +18942,462 @@ T77_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DI
 assert_eq "tcp_socket_cloexec" "tcp_cloexec_ok" "$T77_OUT"
 fi
 
+# 78. Blocking-aware elastic pool, Policy I safe await/waitAny, fragmented short-wait rescue, and actor-only await
+cat > "$TMP_DIR/t78_conc_elastic_and_safe_await.sdr" << 'EOF'
+use std.conc.{
+    Task, spawn, await, par, waitAny,
+    atomicNew, atomicAdd, atomicLoad,
+    mvarEmpty, mvarPut, mvarTake,
+    actorSpawn, actorCall, actorAsk, actorStop
+}
+use std.list.listLen
+use std.str.intToStr
+use sys.time.sleepMs
+
+extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
+extern "sdr_conc_pool_retire_completed" def poolRetireCompleted(): Int
+extern "gc_collect_major" def gcCollectMajor(): Void
+
+def parFib(n: Int): Int =
+    if (n <= 1) n
+    else {
+        let (a, b) = par(() -> parFib(n - 1), () -> parFib(n - 2));
+        a + b
+    }
+
+def deepSpawnChain(depth: Int): Int =
+    if (depth <= 0) 1
+    else await(spawn(() -> deepSpawnChain(depth - 1) + 1))
+
+def main(): Void = {
+    // 1. Starvation recovery: block 4 workers (> P=2) on MVar gate, then spawn unblocker
+    let gate = mvarEmpty();
+    let entered = atomicNew(0);
+    let b1 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    let b2 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    let b3 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    let b4 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    while (atomicLoad(entered) < 2) {
+        sleepMs(1)
+    };
+    let unblocker = spawn(() -> {
+        mvarPut(gate, 10);
+        mvarPut(gate, 20);
+        mvarPut(gate, 30);
+        mvarPut(gate, 40);
+        100
+    });
+    let sum1 = await(unblocker) + await(b1) + await(b2) + await(b3) + await(b4);
+    if (sum1 != 200) panic("bad starvation sum: " + intToStr(sum1));
+
+    // 2. Nested par & deep spawn chain (> soft self-help depth cap 32, handing off to elastic pool)
+    let fibRes = parFib(10);
+    if (fibRes != 55) panic("bad parFib: " + intToStr(fibRes));
+    let deepRes = deepSpawnChain(40);
+    if (deepRes != 41) panic("bad deepSpawnChain: " + intToStr(deepRes));
+
+    // 3. Last-reference await + concurrent Major GC & sleepMs single-publisher test
+    let gcRunner = spawn(() -> {
+        let i = cell 0;
+        while (@i < 8) {
+            gcCollectMajor();
+            sleepMs(2);
+            i <- @i + 1
+        };
+        1
+    });
+    let acc = cell 0;
+    let j = cell 0;
+    while (@j < 20) {
+        let k = @j;
+        // Intentionally drop Task handle immediately inside await(...)
+        let s = await(spawn(() -> {
+            sleepMs(1);
+            "ok-" + intToStr(k)
+        }));
+        acc <- @acc + strLen(s);
+        j <- k + 1
+    };
+    let _ = await(gcRunner);
+    if (@acc <= 0) panic("bad last-ref acc");
+
+    // 4. Idle worker retirement (SIDRA_POOL_IDLE_MS=60 -> shrinks back to core P=2 and completes detach)
+    let waited = cell 0;
+    while (@waited < 60 && (i32ToInt(poolWorkerCount()) > 2 || poolRetireCompleted() < 1)) {
+        sleepMs(25);
+        waited <- @waited + 1
+    };
+    if (i32ToInt(poolWorkerCount()) != 2 || poolRetireCompleted() < 1) {
+        panic("excess workers did not retire/detach: count=" + intToStr(i32ToInt(poolWorkerCount())) + " retired=" + intToStr(poolRetireCompleted()))
+    };
+
+    printLn("conc_elastic_safe_await_ok")
+}
+EOF
+T78_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 SIDRA_POOL_IDLE_MS=60 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78_conc_elastic_and_safe_await.sdr")"
+assert_eq "conc_elastic_and_safe_await" "conc_elastic_safe_await_ok" "$T78_OUT"
+
+# 78f. Strict P=W_max=2 Router Actor non-hijack proof (poisonTask guaranteed queued; deterministic waiter handshake)
+cat > "$TMP_DIR/t78f_router_no_hijack.sdr" << 'EOF'
+use std.conc.{
+    spawn, await, waitAny,
+    atomicNew, atomicAdd, atomicLoad,
+    mvarEmpty, mvarPut, mvarTake,
+    actorSpawn, actorCall, actorStop
+}
+use std.list.listLen
+use std.str.intToStr
+use sys.time.sleepMs
+
+extern "sdr_conc_pool_active_waiters" def poolActiveWaiters(): Int32
+
+def main(): Void = {
+    // Strictly P=W_max=2 (zero elastic workers possible). Saturate BOTH workers first!
+    let satGate = mvarEmpty();
+    let satEntered = atomicNew(0);
+    let s1 = spawn(() -> { let _ = atomicAdd(satEntered, 1); mvarTake(satGate) });
+    let s2 = spawn(() -> { let _ = atomicAdd(satEntered, 1); mvarTake(satGate) });
+    while (atomicLoad(satEntered) < 2) {
+        sleepMs(1)
+    };
+
+    // Enqueue poisonTask while BOTH workers are occupied: poisonTask is GUARANTEED in _pool_q!
+    let poisonGate = mvarEmpty();
+    let poisonTask = spawn(() -> {
+        let v = mvarTake(poisonGate);
+        v + 1
+    });
+
+    let helper = actorSpawn(() -> 0);
+    let router = actorSpawn(() -> 0);
+    let fastGate1 = mvarEmpty();
+    let fastGate2 = mvarEmpty();
+    let fastReply1 = actorCall(helper, (_) -> mvarTake(fastGate1));
+    let fastReply2 = actorCall(helper, (_) -> mvarTake(fastGate2));
+
+    let routerStage = atomicNew(0);
+    let routerDone = actorCall(router, (_) -> {
+        let r1 = await(fastReply1);
+        let _ = atomicAdd(routerStage, 1);
+        let (ready, _) = waitAny([fastReply2], 1, -1);
+        r1 + listLen(ready) + await(fastReply2)
+    });
+
+    // Wait until router is ACTUALLY registered inside await(fastReply1) slow path!
+    while (i32ToInt(poolActiveWaiters()) < 1) {
+        sleepMs(1)
+    };
+    mvarPut(fastGate1, 44);
+
+    // Wait until router passed await(fastReply1) AND registered inside untimed waitAny([fastReply2], 1, -1)!
+    while (atomicLoad(routerStage) < 1 || i32ToInt(poolActiveWaiters()) < 1) {
+        sleepMs(1)
+    };
+    mvarPut(fastGate2, 55);
+
+    // main ONLY releases poisonGate/satGate AFTER router finishes!
+    let routerRes = await(routerDone);
+    if (routerRes != 100) panic("bad router non-hijack res: " + intToStr(routerRes));
+    mvarPut(poisonGate, 9);
+    mvarPut(satGate, 1);
+    mvarPut(satGate, 2);
+    if (await(poisonTask) != 10) panic("bad poisonTask res");
+    let _ = await(s1) + await(s2);
+    actorStop(router);
+    actorStop(helper);
+    printLn("router_no_hijack_ok")
+}
+EOF
+T78F_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78f_router_no_hijack.sdr")"
+assert_eq "conc_router_no_hijack_strict_wmax2" "router_no_hijack_ok" "$T78F_OUT"
+
+# 78b. Fragmented 1ms waitAny rescue in a fresh cold process (P=1, W_max=4)
+# Note: real-clock 1ms waitAny may expand via either the 2ms grace path (e.g. OS timer slack on Windows)
+# or the 25ms stall-rescue path; the 25ms stall-rescue branch & counter are deterministically unit-tested
+# in tests/conc_monitor_eval.c under controlled timestamps.
+cat > "$TMP_DIR/t78b_conc_fragmented_and_p1.sdr" << 'EOF'
+use std.conc.{spawn, await, waitAny}
+use std.list.listLen
+use std.str.intToStr
+
+extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
+
+def main(): Void = {
+    let outer = spawn(() -> {
+        let inner = spawn(() -> 777);
+        let done = cell false;
+        while (!@done) {
+            let (ready, _) = waitAny([inner], 1, 1);
+            if (listLen(ready) >= 1) done <- true else ()
+        };
+        await(inner)
+    });
+    if (await(outer) != 777) panic("bad fragmented waitAny rescue");
+    if (i32ToInt(poolWorkerCount()) < 2) {
+        panic("expected compensation worker, count=" + intToStr(i32ToInt(poolWorkerCount())))
+    };
+    printLn("conc_p1_fragmented_ok")
+}
+EOF
+T78B_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=4 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78b_conc_fragmented_and_p1.sdr")"
+assert_eq "conc_fragmented_short_wait_rescue" "conc_p1_fragmented_ok" "$T78B_OUT"
+
+cat > "$TMP_DIR/t78c_p1_wmax1_par.sdr" << 'EOF'
+use std.conc.{spawn, await, par}
+use std.str.intToStr
+
+def parFib(n: Int): Int =
+    if (n <= 1) n
+    else {
+        let (a, b) = par(() -> parFib(n - 1), () -> parFib(n - 2));
+        a + b
+    }
+
+def deepSpawnChain(depth: Int): Int =
+    if (depth <= 0) 1
+    else await(spawn(() -> deepSpawnChain(depth - 1) + 1))
+
+def main(): Void = {
+    if (parFib(12) != 144) panic("bad wmax1 parFib");
+    if (deepSpawnChain(40) != 41) panic("bad wmax1 deepSpawnChain");
+    let (c1, c2) = par(() -> deepSpawnChain(40), () -> deepSpawnChain(40));
+    if (c1 != 41 || c2 != 41) panic("bad dual deepSpawnChain");
+    printLn("conc_p1_wmax1_par_ok")
+}
+EOF
+T78C_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c_p1_wmax1_par.sdr")"
+assert_eq "conc_p1_wmax1_self_help" "conc_p1_wmax1_par_ok" "$T78C_OUT"
+T78C2_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c_p1_wmax1_par.sdr")"
+assert_eq "conc_p2_wmax2_deep_self_help" "conc_p1_wmax1_par_ok" "$T78C2_OUT"
+
+# 78g. Soft-depth cap transition (P=1 -> W_max=2) with mixed queue [B, T] where B waits on MVar filled by T
+cat > "$TMP_DIR/t78g_soft_depth_cap_transition.sdr" << 'EOF'
+use std.conc.{spawn, await, mvarEmpty, mvarPut, mvarTake}
+use std.str.intToStr
+
+def mixedCapAtDepth(depth: Int): Int =
+    if (depth <= 0) {
+        let mv = mvarEmpty();
+        let b = spawn(() -> mvarTake(mv) + 1);
+        let t = spawn(() -> {
+            mvarPut(mv, 41);
+            41
+        });
+        let rt = await(t);
+        let rb = await(b);
+        rt + rb
+    } else {
+        await(spawn(() -> mixedCapAtDepth(depth - 1)))
+    }
+
+def main(): Void = {
+    let r = await(spawn(() -> mixedCapAtDepth(32)));
+    if (r != 83) panic("bad soft-cap transition res: " + intToStr(r));
+    printLn("soft_depth_cap_transition_ok")
+}
+EOF
+T78G_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78g_soft_depth_cap_transition.sdr")"
+assert_eq "conc_soft_depth_cap_transition" "soft_depth_cap_transition_ok" "$T78G_OUT"
+
+# 78h. Hard-depth (256) handoff at P=W_max=2: worker A reaches depth 256 while worker B is busy,
+# parks without aborting, and worker B takes over frame 257 on a fresh stack once released.
+cat > "$TMP_DIR/t78h_hard_depth_handoff.sdr" << 'EOF'
+use std.conc.{spawn, await, mvarEmpty, mvarPut, mvarTake, atomicNew, atomicAdd, atomicLoad, atomicStore}
+use std.str.intToStr
+use sys.time.sleepMs
+
+extern "sdr_conc_pool_active_waiters" def poolActiveWaiters(): Int32
+
+def deepChainNotify(rem: Int, reached256: AtomicInt): Int =
+    if (rem <= 0) 1
+    else {
+        if (rem == 14) atomicStore(reached256, 1) else ();
+        await(spawn(() -> deepChainNotify(rem - 1, reached256) + 1))
+    }
+
+def main(): Void = {
+    let blockerEntered = atomicNew(0);
+    let gate = mvarEmpty();
+    let blocker = spawn(() -> {
+        let _ = atomicAdd(blockerEntered, 1);
+        mvarTake(gate)
+    });
+    while (atomicLoad(blockerEntered) < 1) {
+        sleepMs(1)
+    };
+
+    let reached256 = atomicNew(0);
+    let chain = spawn(() -> deepChainNotify(270, reached256));
+    while (atomicLoad(reached256) < 1 || i32ToInt(poolActiveWaiters()) < 1) {
+        sleepMs(1)
+    };
+    mvarPut(gate, 99);
+    let r = await(chain);
+    let b = await(blocker);
+    if (r != 271 || b != 99) panic("bad hard-depth handoff: " + intToStr(r) + "/" + intToStr(b));
+    printLn("hard_depth_handoff_ok")
+}
+EOF
+T78H_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78h_hard_depth_handoff.sdr")"
+assert_eq "conc_hard_depth_handoff_wmax2" "hard_depth_handoff_ok" "$T78H_OUT"
+
+# 78i. True hard-depth exhaustion (single W_max=1, barrier-synchronized dual W_max=2, and mixed
+# external+pool untimed waitAny on W_max=2) aborts cleanly within a single timed run per mode.
+cat > "$TMP_DIR/t78i_hard_depth_exhausted.sdr" << 'EOF'
+use std.conc.{spawn, await, waitAny, actorSpawn, actorCall, actorStop, atomicNew, atomicAdd, atomicLoad, mvarEmpty, mvarPut, mvarTake}
+use sys.env.args
+use sys.time.sleepMs
+
+def deepSpawnChain(depth: Int): Int =
+    if (depth <= 0) 1
+    else await(spawn(() -> deepSpawnChain(depth - 1) + 1))
+
+def main(): Void = {
+    let argv = args();
+    let mode = match argv {
+        Cons(_, Cons(m, _)) -> m,
+        _ -> "single",
+    };
+    if (mode == "dual") {
+        let entered = atomicNew(0);
+        let t1 = spawn(() -> {
+            let _ = atomicAdd(entered, 1);
+            while (atomicLoad(entered) < 2) { sleepMs(1) };
+            deepSpawnChain(270)
+        });
+        let t2 = spawn(() -> {
+            let _ = atomicAdd(entered, 1);
+            while (atomicLoad(entered) < 2) { sleepMs(1) };
+            deepSpawnChain(270)
+        });
+        let _ = await(t1) + await(t2);
+        ()
+    } else if (mode == "mixed") {
+        let act = actorSpawn(() -> 0);
+        let doneActorReply = actorCall(act, (_) -> 1);
+        let _ = await(doneActorReply);
+        let entered = atomicNew(0);
+        let taskAMv = mvarEmpty();
+        let tA = spawn(() -> {
+            let _ = atomicAdd(entered, 1);
+            while (atomicLoad(entered) < 2) { sleepMs(1) };
+            deepSpawnChain(270)
+        });
+        mvarPut(taskAMv, tA);
+        let tB = spawn(() -> {
+            let _ = atomicAdd(entered, 1);
+            while (atomicLoad(entered) < 2) { sleepMs(1) };
+            let targetA = mvarTake(taskAMv);
+            let _ = waitAny([doneActorReply, targetA], 2, -1);
+            1
+        });
+        let _ = await(tA) + await(tB);
+        actorStop(act)
+    } else {
+        let _ = await(spawn(() -> deepSpawnChain(270)));
+        ()
+    }
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" "$TMP_DIR/t78i_hard_depth_exhausted.sdr"
+"$SIDRA_TEST_PYTHON" - "$TMP_DIR/t78i_hard_depth_exhausted$EXE_EXT" << 'PY'
+import os, subprocess, sys
+
+exe = sys.argv[1]
+cases = [
+    ("conc_hard_depth_exhausted_wmax1", "1", "1", "single"),
+    ("conc_hard_depth_exhausted_wmax2_dual", "2", "2", "dual"),
+    ("conc_hard_depth_exhausted_wmax2_mixed_waitany", "2", "2", "mixed"),
+]
+for label, threads, max_threads, mode in cases:
+    env = os.environ.copy()
+    env["SIDRA_THREADS"] = threads
+    env["SIDRA_MAX_THREADS"] = max_threads
+    try:
+        proc = subprocess.run([exe, mode], env=env, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        sys.stderr.write(f"FAIL [{label}]: timed out after 15s (expected deterministic depth-limit abort)\n")
+        sys.exit(1)
+    combined = (proc.stderr or "") + (proc.stdout or "")
+    if proc.returncode == 0 or "nested task self-help depth limit" not in combined:
+        sys.stderr.write(
+            f"FAIL [{label}]: expected non-zero exit with depth-limit diagnostic, rc={proc.returncode}, out={combined!r}\n"
+        )
+        sys.exit(1)
+    print(f"PASS [{label}]: deterministic depth-limit abort verified (rc={proc.returncode})")
+PY
+PASS=$((PASS + 3))
+
+# 78d. Pure Actor-only process (never calls spawn / pool_init_once)
+cat > "$TMP_DIR/t78d_actor_only_await.sdr" << 'EOF'
+use std.conc.{actorSpawn, actorCall, await, actorStop}
+use std.str.intToStr
+
+def main(): Void = {
+    let a = actorSpawn(() -> cell 40);
+    let t = actorCall(a, (st) -> {
+        st <- @st + 2;
+        @st
+    });
+    let v = await(t);
+    actorStop(a);
+    if (v != 42) panic("bad actor-only await: " + intToStr(v));
+    printLn("actor_only_await_ok")
+}
+EOF
+T78D_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78d_actor_only_await.sdr")"
+assert_eq "actor_only_await_no_pool_init" "actor_only_await_ok" "$T78D_OUT"
+
+# 78e. POSIX real subprocess pipe starvation scenario (blocked pipeRead + stdin writer task under P=2)
+if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "Linux" ]; then
+cat > "$TMP_DIR/t78e_proc_pipe_starvation.sdr" << 'EOF'
+use std.conc.{spawn, await, atomicNew, atomicAdd, atomicLoad}
+use std.option.{Some, None}
+use sys.proc.{Piped, Null, command, cmdStdio, spawn as procSpawn, childStdin, childStdout, childStderr, childWait, pipeWrite, pipeReadAll, pipeClose}
+use sys.time.sleepMs
+
+def main(): Void = {
+    let cmd = cmdStdio(command("/bin/cat", []), Piped, Piped, Piped);
+    let child = match procSpawn(cmd) {
+        Ok(c) -> c,
+        Err(e) -> panic("procSpawn cat failed: " + e),
+    };
+    let inPipe = match childStdin(child) { Some(p) -> p, None -> panic("missing stdin") };
+    let outPipe = match childStdout(child) { Some(p) -> p, None -> panic("missing stdout") };
+    let errPipe = match childStderr(child) { Some(p) -> p, None -> panic("missing stderr") };
+
+    // Occupy BOTH P=2 core workers with blocking stdout/stderr pipeReadAll BEFORE spawning stdin writer!
+    let readersStarted = atomicNew(0);
+    let outTask = spawn(() -> {
+        let _ = atomicAdd(readersStarted, 1);
+        pipeReadAll(outPipe)
+    });
+    let errTask = spawn(() -> {
+        let _ = atomicAdd(readersStarted, 1);
+        pipeReadAll(errPipe)
+    });
+    while (atomicLoad(readersStarted) < 2) {
+        sleepMs(1)
+    };
+    sleepMs(10);
+
+    // With fixed P=2, this inTask would starve permanently and deadlock with cat!
+    let inTask = spawn(() -> {
+        let _ = pipeWrite(inPipe, "hello-from-inTask");
+        pipeClose(inPipe);
+        1
+    });
+    let _ = await(inTask);
+    let outStr = match await(outTask) { Ok(s) -> s, Err(e) -> panic("out err: " + e) };
+    let _ = await(errTask);
+    let _ = childWait(child);
+    if (outStr != "hello-from-inTask") panic("unexpected cat output: " + outStr);
+    printLn("proc_pipe_starvation_ok")
+}
+EOF
+T78E_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78e_proc_pipe_starvation.sdr")"
+assert_eq "proc_pipe_starvation_p2" "proc_pipe_starvation_ok" "$T78E_OUT"
+fi
+
 echo "All $PASS end-to-end test suites passed!"
 

@@ -1243,6 +1243,16 @@ int64_t sdr_sys_time_mono_ms(void)
     return sdr_sys_time_mono_ns() / 1000000LL;
 }
 
+void sdr_sys_sleep_ms(int64_t ms)
+{
+    if (ms <= 0) return;
+    while (ms > 0x7FFFFFFFLL) {
+        Sleep((DWORD)0x7FFFFFFFu);
+        ms -= 0x7FFFFFFFLL;
+    }
+    Sleep((DWORD)ms);
+}
+
 /* ---- OS entropy seed (`std.rand`) ---- */
 
 int64_t sdr_sys_rand_seed(void)
