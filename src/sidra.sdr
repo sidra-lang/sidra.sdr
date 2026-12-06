@@ -15,10 +15,10 @@ use std.str.{isDigitByte, isIdentContByte, isSpaceByte}
 use std.str.{strStartsWith, strEndsWith, strContains, strIndexOfByte, strSplitChar, strJoin, intToStr, parseInt}
 use std.sha256.{sha256Hex, sha256New, sha256Update, sha256UpdateByte, sha256FinishHex}
 use std.conc.{
-    spawn, waitAll, numCpu,
+    MVar, spawn, waitAll, numCpu,
     atomicNew, atomicLoad, atomicStore,
     mvarNew, mvarTake, mvarPut,
-    chanUnbounded, chanSend, chanRecv, chanClose
+    chanNew, chanUnbounded, chanSend, chanRecv, chanClose
 }
 use std.path.{pathStem, pathJoin, pathDirname, pathBasename}
 use std.codec.{VBool, VStr, VArr, VObj}
@@ -30,9 +30,9 @@ use sys.ffi.{allocBytes as ptrAllocBytes, byteAt as ptrByteAt, toString as ptrTo
 use sys.io.{eprintLn, readStdinAll}
 use sys.time.{nowMs, sleepMs}
 use sys.proc.{
-    Child, Exited, Signaled,
-    exit, shell, command, cmdCwd, cmdEnv, cmdOwnGroup, run as procRun,
-    spawn as procSpawn, childWait, childPid
+    Child, Exited, Signaled, Inherit, Piped,
+    exit, shell, command, cmdCwd, cmdEnv, cmdOwnGroup, cmdStdio, run as procRun,
+    spawn as procSpawn, childWait, childPid, childStdin, pipeWrite, pipeClose
 }
 use ast.{
     addUniqueStr, sortUniqueStrings, TyVoid, TyCon, TyComp
@@ -45,7 +45,7 @@ use stdlib_bundle.builtinModuleSource
 use infer.{inferProgram, inferProgramForCheck, CheckCacheCtx, MkCheckCacheCtx, canonicalUnifyPath, cachedPkgPrefix}
 use unique_container.optimizeUniqueContainers
 use core.CoreProgram
-use core.pipeline.{lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreForCheck, defsHaveConcSink, prepareVerifiedOptCore}
+use core.pipeline.{lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreNativeDevMode, lowerToCoreForCheck, defsHaveConcSink, prepareVerifiedOptCore}
 use core.dump.{dumpCoreProgramSExpr, dumpCoreProgramSExprWithRoots}
 use codegen.ir.{optimizeNativeScopeRegions, setVerifiedSafeFns, clearVerifiedSafeFns, setPortableSimd}
 use codegen.{CguIr, MkCguIr, emitProgramLlvmIrForTargetDebug, emitProgramLlvmIrCgusForTargetDebug, emitProgramLlvmIrCgusStream}
@@ -606,7 +606,8 @@ def lowerDefsToOptCore(
     dumpCoreOpt: Option String,
     exports: List String,
     noMain: Bool,
-    doOpt: Bool
+    doOpt: Bool,
+    layoutOnlyEscape: Bool
 ): Result CoreProgram String = {
     let inf = inferProgram(rawDefs)?;
     let lowered =
@@ -618,7 +619,9 @@ def lowerDefsToOptCore(
             prepareVerifiedOptCore(keepProg, safeFns, doOpt)
         } else {
             clearVerifiedSafeFns();
-            lowerToCoreOptMode(inf, true, doOpt, @gContractMode)?
+            if (doOpt) lowerToCoreOptMode(inf, true, true, @gContractMode)?
+            else if (layoutOnlyEscape) lowerToCoreNativeDevMode(inf, @gContractMode)?
+            else lowerToCoreOptMode(inf, true, false, @gContractMode)?
         };
     let coreProg = if (doOpt) optimizeNativeScopeRegions(optimizeUniqueContainers(lowered)) else lowered;
     match maybeDumpCoreIr(coreProg, dumpCoreOpt) {
@@ -636,7 +639,7 @@ def compileLoadedDefsToIrForArchDebug(
     bootSymOpt: Option String,
     debugInfo: Bool
 ): Result String String = {
-    let coreProg = lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && @gOptLevel != "0")?;
+    let coreProg = lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && @gOptLevel != "0", @gOptLevel == "0")?;
     let ir = emitProgramLlvmIrForTargetDebug(
         coreProg, targetArch, hostOs(), exports, noMain, bootSymOpt, debugInfo
     );
@@ -2515,7 +2518,7 @@ def compileLoadedDefsToCgusForArchDebug(
     runOpt: Bool,
     singleCgu: Bool
 ): Result (List CguIr) String = {
-    let coreProg = lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && runOpt)?;
+    let coreProg = lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && runOpt, !runOpt)?;
     let targetOs = hostOs();
     let res =
         if (singleCgu) {
@@ -2543,7 +2546,7 @@ def lowerWithPkgSpecsToOptCore(
     runOpt: Bool
 ): Result CoreProgram String = {
     let rawDefs = loadEntryProgramDefs(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths)?;
-    lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && runOpt)
+    lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && runOpt, !runOpt)
 }
 
 def compileWithPkgSpecsToCgusForArchDebug(
@@ -2756,7 +2759,7 @@ def writeNativeDepManifest(depsPath: String, depPaths: List String): Result Bool
     }
 
 data PendingCcJob {
-    pjTmpLl: String,
+    pjIr: String,
     pjTmpObj: String,
     pjDstObj: String,
     pjProg: String,
@@ -2766,7 +2769,7 @@ data PendingCcJob {
 }
 
 def makeCompileIrJobWithHost(
-    cguLlPath: String,
+    cguIr: String,
     tmpObjPath: String,
     dstObjPath: String,
     target: String,
@@ -2782,7 +2785,7 @@ def makeCompileIrJobWithHost(
     let optFlag = optFlagForLevel(optLevel);
     let dbgArgs = if (optDebug) ["-g"] else Nil;
     let mkJob = (prog: String, args: List String, env: List (String, String)) -> PendingCcJob {
-        pjTmpLl: cguLlPath,
+        pjIr: cguIr,
         pjTmpObj: tmpObjPath,
         pjDstObj: dstObjPath,
         pjProg: prog,
@@ -2790,7 +2793,7 @@ def makeCompileIrJobWithHost(
         pjEnv: env,
         pjWeight: irWeight,
     };
-    let irTail = ["-Wno-override-module", "-x", "ir", "-c", cguLlPath, "-o", tmpObjPath];
+    let irTail = ["-Wno-override-module", "-x", "ir", "-", "-c", "-o", tmpObjPath];
     if (target == "ios" || target == "ios-app" || target == "ios-sim" || target == "ios-sim-app") {
         let isSim = target == "ios-sim" || target == "ios-sim-app";
         let sdk = if (isSim) "iphonesimulator" else "iphoneos";
@@ -2808,7 +2811,7 @@ def makeCompileIrJobWithHost(
         if (hasSpace && !fileExists(ccBin) && hostOsStr != "windows") {
             let tgtFlag = if (isMac && (hostArchStr == "arm64" || hostArchStr == "x86_64")) " -target " + hostArchStr + "-apple-macosx" + minOs else "";
             let dbgStr = if (optDebug) " -g" else "";
-            let shCmd = ccBin + tgtFlag + " " + optFlag + dbgStr + " -Wno-override-module -x ir -c " + shellQuote(cguLlPath) + " -o " + shellQuote(tmpObjPath);
+            let shCmd = ccBin + tgtFlag + " " + optFlag + dbgStr + " -Wno-override-module -x ir - -c -o " + shellQuote(tmpObjPath);
             mkJob("/bin/sh", ["-c", shCmd], macEnv)
         } else {
             let macPrefix =
@@ -2868,26 +2871,52 @@ def sortPendingCcJobsDesc(jobs: List PendingCcJob): List PendingCcJob = match jo
     },
 }
 
-def runOnePendingCcJob(j: PendingCcJob): Option String = {
-    let c0 = command(j.pjProg, j.pjArgs);
+def runOnePendingCcJob(j: PendingCcJob, spawnLockOpt: Option (MVar Void)): Option String = {
+    let c0 = cmdStdio(command(j.pjProg, j.pjArgs), Piped, Inherit, Inherit);
     let c1 = match j.pjEnv { Nil -> c0, evs -> cmdEnv(c0, evs) };
-    match procSpawn(c1) {
+    // Serialize pipe creation + FD_CLOEXEC + spawn across workers so no sibling spawn on Darwin
+    // can inherit another worker's pipe write FD before FD_CLOEXEC is applied.
+    let spawnRes = match spawnLockOpt {
+        Some(mu) -> {
+            let _ = mvarTake(mu);
+            let r = procSpawn(c1);
+            mvarPut(mu, ());
+            r
+        },
+        None -> procSpawn(c1),
+    };
+    match spawnRes {
         Err(e) -> {
-            let _ = removeFile(j.pjTmpLl);
             let _ = removeFile(j.pjTmpObj);
             Some("Failed to spawn LLVM backend '" + j.pjProg + "': " + e)
         },
         Ok(child) -> {
+            let writeErrOpt = match childStdin(child) {
+                Some(inPipe) -> {
+                    let wr = pipeWrite(inPipe, j.pjIr);
+                    pipeClose(inPipe);
+                    match wr {
+                        Ok(()) -> None,
+                        Err(we) -> Some(we),
+                    }
+                },
+                None -> Some("Failed to open stdin pipe for LLVM backend"),
+            };
             let waitRes = childWait(child);
-            let _ = removeFile(j.pjTmpLl);
             match waitRes {
-                Ok(Exited(0)) ->
-                    if (!renameOk(j.pjTmpObj, j.pjDstObj)) {
+                Ok(Exited(0)) -> match writeErrOpt {
+                    Some(we) -> {
                         let _ = removeFile(j.pjTmpObj);
-                        if (!fileExists(j.pjDstObj)) {
-                            Some("Failed to commit cached object '" + j.pjDstObj + "'")
-                        } else None
-                    } else None,
+                        Some("C/LLVM backend stdin pipe failed while compiling CGU object: " + we)
+                    },
+                    None ->
+                        if (!renameOk(j.pjTmpObj, j.pjDstObj)) {
+                            let _ = removeFile(j.pjTmpObj);
+                            if (!fileExists(j.pjDstObj)) {
+                                Some("Failed to commit cached object '" + j.pjDstObj + "'")
+                            } else None
+                        } else None,
+                },
                 Ok(Exited(code)) -> {
                     let _ = removeFile(j.pjTmpObj);
                     Some("C/LLVM backend failed (exit " + intToStr(code) + ") while compiling CGU object")
@@ -2912,11 +2941,10 @@ def runPendingCcJobsParallel(jobs: List PendingCcJob, maxJobs: Int): Result Void
         let errOpt: Cell (Option String) = cell None;
         forEach(jobs, (j: PendingCcJob) -> match @errOpt {
             Some(_) -> {
-                let _ = removeFile(j.pjTmpLl);
                 let _ = removeFile(j.pjTmpObj);
                 ()
             },
-            None -> match runOnePendingCcJob(j) {
+            None -> match runOnePendingCcJob(j, None) {
                 Some(e) -> errOpt <- Some(e),
                 None -> (),
             },
@@ -2932,6 +2960,7 @@ def runPendingCcJobsParallel(jobs: List PendingCcJob, maxJobs: Int): Result Void
         chanClose(ch);
         let failed = atomicNew(0);
         let errBox = mvarNew(None);
+        let spawnLock = mvarNew(());
         let tasksRev = cell Nil;
         let w = cell 0;
         while (@w < effWorkers) {
@@ -2942,10 +2971,9 @@ def runPendingCcJobsParallel(jobs: List PendingCcJob, maxJobs: Int): Result Void
                         None -> keepGoing <- false,
                         Some(j) ->
                             if (atomicLoad(failed) != 0) {
-                                let _ = removeFile(j.pjTmpLl);
                                 let _ = removeFile(j.pjTmpObj);
                                 ()
-                            } else match runOnePendingCcJob(j) {
+                            } else match runOnePendingCcJob(j, Some(spawnLock)) {
                                 None -> (),
                                 Some(emsg) -> {
                                     atomicStore(failed, 1);
@@ -2968,11 +2996,6 @@ def runPendingCcJobsParallel(jobs: List PendingCcJob, maxJobs: Int): Result Void
             None -> Ok(()),
         }
     }
-}
-
-data CguWriteItem {
-    cwiPath: String,
-    cwiIr: String,
 }
 
 def sha256PairPrefix24(prefix: String, body: String): String = {
@@ -3023,21 +3046,23 @@ def compileCoreProgToCachedObjs(
 
             let failed = atomicNew(0);
             let errBox = mvarNew(None);
+            let spawnLock = mvarNew(());
             let chOpt: Cell (Option (Chan PendingCcJob)) = cell None;
             let spawnedWorkers = cell 0;
             let tasksRev: Cell (List (Task Void)) = cell Nil;
             let pinsRev = cell Nil;
 
             let ensureWorker = (totalCgus: Int) -> {
+                let maxPool = if (maxJobs > totalCgus) totalCgus else maxJobs;
                 let ch = match @chOpt {
                     Some(c) -> c,
                     None -> {
-                        let c = chanUnbounded();
+                        let cap = if (maxPool < 1) 2 else maxPool * 2;
+                        let c = chanNew(cap);
                         chOpt <- Some(c);
                         c
                     },
                 };
-                let maxPool = if (maxJobs > totalCgus) totalCgus else maxJobs;
                 if (@spawnedWorkers < maxPool) {
                     spawnedWorkers <- @spawnedWorkers + 1;
                     let t = spawn(() -> {
@@ -3047,10 +3072,9 @@ def compileCoreProgToCachedObjs(
                                 None -> keepGoing <- false,
                                 Some(j) ->
                                     if (atomicLoad(failed) != 0) {
-                                        let _ = removeFile(j.pjTmpLl);
                                         let _ = removeFile(j.pjTmpObj);
                                         ()
-                                    } else match runOnePendingCcJob(j) {
+                                    } else match runOnePendingCcJob(j, Some(spawnLock)) {
                                         None -> (),
                                         Some(emsg) -> {
                                             atomicStore(failed, 1);
@@ -3084,36 +3108,25 @@ def compileCoreProgToCachedObjs(
                             hits <- @hits + 1;
                             true
                         } else {
-                            let tmpLl = objPath + ".tmp." + pidStr + "." + intToStr(i) + ".ll";
                             let tmpObj = objPath + ".tmp." + pidStr + "." + intToStr(i) + ".o";
-                            match writeFile(tmpLl, cgu.cguIr) {
-                                Err(we) -> {
-                                    let _ = removeFile(tmpLl);
-                                    writeErrOpt <- Some(we);
-                                    atomicStore(failed, 1);
-                                    false
-                                },
-                                Ok(_) -> {
-                                    let job = makeCompileIrJobWithHost(
-                                        tmpLl, tmpObj, objPath, target, optLevel, optDebug, minOs, isExt,
-                                        strLen(cgu.cguIr), ccBin, hostOsStr, hostArchStr
-                                    );
-                                    misses <- @misses + 1;
-                                    if (maxJobs > 1 && totalCgus > 1) {
-                                        let ch = ensureWorker(totalCgus);
-                                        let _ = chanSend(ch, job);
-                                        true
-                                    } else {
-                                        match runOnePendingCcJob(job) {
-                                            None -> true,
-                                            Some(se) -> {
-                                                serialErrOpt <- Some(se);
-                                                atomicStore(failed, 1);
-                                                false
-                                            },
-                                        }
-                                    }
-                                },
+                            let job = makeCompileIrJobWithHost(
+                                cgu.cguIr, tmpObj, objPath, target, optLevel, optDebug, minOs, isExt,
+                                strLen(cgu.cguIr), ccBin, hostOsStr, hostArchStr
+                            );
+                            misses <- @misses + 1;
+                            if (maxJobs > 1 && totalCgus > 1) {
+                                let ch = ensureWorker(totalCgus);
+                                let _ = chanSend(ch, job);
+                                true
+                            } else {
+                                match runOnePendingCcJob(job, None) {
+                                    None -> true,
+                                    Some(se) -> {
+                                        serialErrOpt <- Some(se);
+                                        atomicStore(failed, 1);
+                                        false
+                                    },
+                                }
                             }
                         }
                     }
@@ -3168,7 +3181,6 @@ def compileCgusToCachedObjs(
 
     let objsRev = cell Nil;
     let jobsRev = cell Nil;
-    let writesRev: Cell (List CguWriteItem) = cell Nil;
     let hits = cell 0;
     let misses = cell 0;
     let idx = cell 0;
@@ -3181,74 +3193,21 @@ def compileCgusToCachedObjs(
         if (!noCache && fileExists(objPath)) {
             hits <- @hits + 1
         } else {
-            let tmpLl = objPath + ".tmp." + pidStr + "." + intToStr(i) + ".ll";
             let tmpObj = objPath + ".tmp." + pidStr + "." + intToStr(i) + ".o";
-            writesRev <- Cons(CguWriteItem { cwiPath: tmpLl, cwiIr: cgu.cguIr }, @writesRev);
             jobsRev <- Cons(
-                makeCompileIrJobWithHost(tmpLl, tmpObj, objPath, target, optLevel, optDebug, minOs, isExt, strLen(cgu.cguIr), ccBin, hostOsStr, hostArchStr),
+                makeCompileIrJobWithHost(cgu.cguIr, tmpObj, objPath, target, optLevel, optDebug, minOs, isExt, strLen(cgu.cguIr), ccBin, hostOsStr, hostArchStr),
                 @jobsRev
             );
             misses <- @misses + 1
         }
     });
 
-    let writes = listRev(@writesRev);
-    let nWrites = listLen(writes);
-    let firstWriteErr: Option String =
-        if (nWrites >= 4 && maxJobs > 1) {
-            let wWorkers = if (maxJobs > nWrites) nWrites else maxJobs;
-            let wCh = chanUnbounded();
-            forEach(writes, (w: CguWriteItem) -> { let _ = chanSend(wCh, w); () });
-            chanClose(wCh);
-            let wErrBox = mvarNew(None);
-            let wTasksRev = cell Nil;
-            let wi = cell 0;
-            while (@wi < wWorkers) {
-                let wt = spawn(() -> {
-                    let keepGoing = cell true;
-                    while (@keepGoing) {
-                        match chanRecv(wCh) {
-                            None -> keepGoing <- false,
-                            Some(w) -> match writeFile(w.cwiPath, w.cwiIr) {
-                                Ok(_) -> (),
-                                Err(e) -> {
-                                    let prev = mvarTake(wErrBox);
-                                    mvarPut(wErrBox, match prev { Some(_) -> prev, None -> Some(e) })
-                                },
-                            },
-                        }
-                    }
-                });
-                wTasksRev <- Cons(wt, @wTasksRev);
-                wi <- @wi + 1
-            };
-            let wTasks = listRev(@wTasksRev);
-            let wPin = gcPin(wTasks);
-            let _ = waitAll(wTasks);
-            gcUnpin(wPin);
-            mvarTake(wErrBox)
-        } else {
-            let writeErrs = listMap(writes, (w: CguWriteItem) -> match writeFile(w.cwiPath, w.cwiIr) { Ok(_) -> None, Err(e) -> Some(e) });
-            findMap(writeErrs, (eo: Option String) -> eo)
-        };
-    match firstWriteErr {
-        Some(e) -> {
-            forEach(@jobsRev, (j: PendingCcJob) -> {
-                let _ = removeFile(j.pjTmpLl);
-                let _ = removeFile(j.pjTmpObj);
-                ()
-            });
-            Err(e)
-        },
-        None -> {
-            let jobs = listRev(@jobsRev);
-            match jobs {
-                Nil -> (),
-                _ -> runPendingCcJobsParallel(jobs, maxJobs)?,
-            };
-            Ok((listRev(@objsRev), @hits, @misses))
-        },
-    }
+    let jobs = listRev(@jobsRev);
+    match jobs {
+        Nil -> (),
+        _ -> runPendingCcJobsParallel(jobs, maxJobs)?,
+    };
+    Ok((listRev(@objsRev), @hits, @misses))
 }
 
 def compileNativeUnitCached(
@@ -3415,10 +3374,22 @@ def linkNativeExecutableFromObjs(
     maybePrintCacheStats(cguCount, cguHit, cguMiss, natHit, natMiss, optLevel);
 
     let dbgArgs = if (optDebug) ["-g"] else Nil;
+    let hasCustomCc = match getEnv("CC") {
+        Some(c) if (strLen(c) > 0) -> true,
+        _ -> false,
+    };
+    let fastLdArgs =
+        if (hostOs() == "linux"
+            && !hasCustomCc
+            && !any(tc.tcLinkFlags, f -> strStartsWith(f, "-fuse-ld="))
+            && (fileExists("/usr/bin/ld.lld") || fileExists("/usr/local/bin/ld.lld"))) {
+            ["-fuse-ld=lld"]
+        } else Nil;
     let linkArgs = concatArgLists([
         targetArgs,
         [optFlag],
         dbgArgs,
+        fastLdArgs,
         nativePthreadArgs(),
         natObjs,
         cguObjs,

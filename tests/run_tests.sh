@@ -20979,7 +20979,15 @@ fi
 # 84f. User package named `std` defining `hash.hashString` must NOT be mis-specialized to builtin `@__sdr_str_hash_len`
 mkdir -p "$T84_ROOT/custom_std/hash" "$T84_ROOT/custom_app"
 cat > "$T84_ROOT/custom_std/hash.sdr" << 'EOF'
-pub def hashString(s: String): Int = 12345 + strLen(s)
+pub def hashString(s: String): Int = {
+    let i = cell 0;
+    let n = cell 0;
+    while (@i < strLen(s)) {
+        if (strByteAt(s, @i) >= 0) n <- @n + 1;
+        i <- @i + 1
+    };
+    12345 + @n
+}
 EOF
 cat > "$T84_ROOT/custom_app/main.sdr" << 'EOF'
 use std.str.intToStr
@@ -21032,6 +21040,208 @@ if "$ABS_SIDRA_84" check --no-cache "$T84_ROOT/impure_req.sdr" >/dev/null 2>&1; 
     exit 1
 fi
 echo "PASS [p31_parallel_frontend_intern]: wave-parallel IR/error determinism, internal @__sdr_str_eq_len, memcmp collision guard, purity fast-path guard & leaf-loop string hashing verified"
+PASS=$((PASS + 1))
+
+# 85. P3.2: Direct-SSA IR compaction, zero-disk pipe-to-clang, and --dev layout-only escape parity
+T85_ROOT="$TMP_DIR/t85_p32"
+mkdir -p "$T85_ROOT/proj/src" "$T85_ROOT/cache"
+ABS_SIDRA_85="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_85="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+
+# 85a. Direct-SSA omits entry allocas when !debug, preserves allocas + DILocalVariable under -g,
+# and preserves exact semantics for params, lets, pattern bindings, closures & self-recursive closures
+cat > "$T85_ROOT/ssa_prog.sdr" << 'EOF'
+use std.str.intToStr
+use std.option.{Option, Some, None}
+
+data PairBox { PairBox(Int, Int) }
+data Tree { Leaf(Int), Branch(Tree, Tree) }
+data Cyc { Cyc(Cyc) }
+
+def ssaLeaf(a: Int, b: Int): Int = {
+    let x = a + b;
+    let y = x * 3;
+    match PairBox(x, y) {
+        PairBox(p, q) -> p + q,
+    }
+}
+
+def makeRecAdder(base: Int): (Int -> Int) = {
+    let go = (n: Int) -> if (n <= 0) base else n + go(n - 1);
+    go
+}
+
+def sumTree(t: Tree): Int = match t {
+    Leaf(v) -> v,
+    Branch(l, r) -> sumTree(l) + sumTree(r),
+}
+
+def optVal(o: Option Int): Int = match o {
+    Some(v) -> v,
+    None -> -1,
+}
+
+def main(): Void = {
+    let r1 = ssaLeaf(4, 5);
+    let f = makeRecAdder(10);
+    let r2 = f(5);
+    let g = (k: Int) -> {
+        let h = (m: Int) -> if (m <= 0) k else m * 2 + h(m - 1);
+        h(4)
+    };
+    let r3 = g(7);
+    let t = Branch(Branch(Leaf(3), Leaf(4)), Leaf(5));
+    let r4 = sumTree(t) + optVal(Some(8)) + optVal(None);
+    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4))
+}
+EOF
+"$ABS_SIDRA_85" "$T85_ROOT/ssa_prog.sdr" --emit-llvm --dev --no-cache -o "$T85_ROOT/ssa_nodbg.ll"
+"$ABS_SIDRA_85" "$T85_ROOT/ssa_prog.sdr" --emit-llvm --dev -g --no-cache -o "$T85_ROOT/ssa_dbg.ll"
+if awk '/^define .*@ssaLeaf\(/{f=1} f{print} f && /^}$/{exit}' "$T85_ROOT/ssa_nodbg.ll" | grep -q "alloca "; then
+    echo "FAIL [p32_direct_ssa_no_alloca]: expected @ssaLeaf without -g to emit zero allocas" >&2
+    exit 1
+fi
+if ! awk '/^define .*@ssaLeaf\(/{f=1} f{print} f && /^}$/{exit}' "$T85_ROOT/ssa_dbg.ll" | grep -q "alloca "; then
+    echo "FAIL [p32_debug_keeps_alloca]: expected @ssaLeaf with -g to preserve entry allocas for LLDB" >&2
+    exit 1
+fi
+if ! grep -q "DILocalVariable(" "$T85_ROOT/ssa_dbg.ll"; then
+    echo "FAIL [p32_debug_metadata]: expected DILocalVariable metadata under -g" >&2
+    exit 1
+fi
+for mode in "--dev" "--release" "--dev -g"; do
+    "$ABS_SIDRA_85" "$T85_ROOT/ssa_prog.sdr" $mode --no-cache --runtime "$ABS_RT_85" -o "$T85_ROOT/ssa_bin"
+    T85_OUT="$("$T85_ROOT/ssa_bin")"
+    if [ "$T85_OUT" != "36|25|27|19" ]; then
+        echo "FAIL [p32_ssa_parity] ($mode): expected 36|25|27|19, got '$T85_OUT'" >&2
+        exit 1
+    fi
+done
+
+# 85c. --release -g preserves Phase 2 escape analysis (fn-stack / scope-let) while --dev uses layout-only escape
+if [ -f "tests/scope_alloc.sdr" ]; then
+    "$ABS_SIDRA_85" tests/scope_alloc.sdr --release -g --dump-core "$T85_ROOT/scope_rel_g.core" -e -o "$T85_ROOT/scope_rel_g.ll"
+    if ! grep -q "fn-stack" "$T85_ROOT/scope_rel_g.core" || ! grep -q "scope-let" "$T85_ROOT/scope_rel_g.core"; then
+        echo "FAIL [p32_release_debug_keeps_escape]: expected --release -g to preserve Phase 2 escape metadata" >&2
+        exit 1
+    fi
+fi
+
+# 85b. Zero-disk pipe-to-clang: verify stdin IR delivery via CC wrapper, zero temp files, and early-exit EPIPE cleanup
+cat > "$T85_ROOT/proj/sidra.toml" << 'EOF'
+name = "p32_pipe"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+for k in 1 2 3 4; do
+    cat > "$T85_ROOT/proj/src/m${k}.sdr" << EOF
+pub def f${k}a(x: Int): Int = x + ${k}
+pub def f${k}b(x: Int): Int = f${k}a(x) * 2
+pub def f${k}c(x: Int): Int = f${k}b(x) + 3
+pub def f${k}d(x: Int): Int = f${k}c(x) - 1
+pub def f${k}e(x: Int): Int = f${k}d(x) + ${k}
+EOF
+done
+cat > "$T85_ROOT/proj/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use m1.f1e
+use m2.f2e
+use m3.f3e
+use m4.f4e
+def main(): Void = printLn(intToStr(f1e(10) + f2e(10) + f3e(10) + f4e(10)))
+EOF
+if [ -z "$EXE_EXT" ]; then
+    T85_PIPE_LOG="$T85_ROOT/pipe_hits.log"
+    cat > "$T85_ROOT/check_pipe_cc.sh" << EOF
+#!/bin/sh
+prev=""
+saw_xir=0
+saw_stdin=0
+for arg in "\$@"; do
+    case "\$arg" in
+        *.ll) echo "UNEXPECTED_LL_FILE:\$arg" >&2; exit 99 ;;
+    esac
+    if [ "\$prev" = "-x" ] && [ "\$arg" = "ir" ]; then saw_xir=1; fi
+    if [ "\$saw_xir" = "1" ] && [ "\$arg" = "-" ]; then saw_stdin=1; fi
+    prev="\$arg"
+done
+if [ "\$saw_xir" = "1" ]; then
+    if [ "\$saw_stdin" != "1" ]; then
+        echo "MISSING_STDIN_DASH" >&2
+        exit 98
+    fi
+    ir_tmp="$T85_ROOT/stdin_\$\$.ll"
+    cat > "\$ir_tmp"
+    if ! grep -q "define " "\$ir_tmp"; then
+        rm -f "\$ir_tmp"
+        echo "EMPTY_STDIN_IR" >&2
+        exit 97
+    fi
+    echo "STDIN_OK" >> "$T85_PIPE_LOG"
+    "$CC" "\$@" < "\$ir_tmp"
+    rc=\$?
+    rm -f "\$ir_tmp"
+    exit \$rc
+fi
+exec "$CC" "\$@"
+EOF
+    chmod +x "$T85_ROOT/check_pipe_cc.sh"
+    (cd "$T85_ROOT/proj" && SIDRA_HOME="$T85_ROOT/home" CC="$T85_ROOT/check_pipe_cc.sh" "$ABS_SIDRA_85" build --dev --runtime "$ABS_RT_85" -o "$T85_ROOT/pipe_dev_bin")
+    if [ "$("$T85_ROOT/pipe_dev_bin")" != "118" ]; then
+        echo "FAIL [p32_pipe_dev_run]: expected 118" >&2
+        exit 1
+    fi
+    if [ ! -s "$T85_PIPE_LOG" ]; then
+        echo "FAIL [p32_pipe_stdin_proof]: CC wrapper never observed '-x ir -' with stdin IR" >&2
+        exit 1
+    fi
+else
+    (cd "$T85_ROOT/proj" && SIDRA_HOME="$T85_ROOT/home" "$ABS_SIDRA_85" build --dev --runtime "$ABS_RT_85" -o "$T85_ROOT/pipe_dev_bin")
+    if [ "$("$T85_ROOT/pipe_dev_bin")" != "118" ]; then
+        echo "FAIL [p32_pipe_dev_run]: expected 118" >&2
+        exit 1
+    fi
+fi
+(cd "$T85_ROOT/proj" && SIDRA_HOME="$T85_ROOT/home" "$ABS_SIDRA_85" build --release --runtime "$ABS_RT_85" -o "$T85_ROOT/pipe_rel_bin")
+if [ "$("$T85_ROOT/pipe_rel_bin")" != "118" ]; then
+    echo "FAIL [p32_pipe_rel_run]: expected 118" >&2
+    exit 1
+fi
+T85_LEFTOVER="$(find "$T85_ROOT/home" "$T85_ROOT/proj" \( -name '*.tmp*.ll' -o -name '*.tmp.*.o' \) 2>/dev/null || true)"
+if [ -n "$T85_LEFTOVER" ]; then
+    echo "FAIL [p32_pipe_zero_tmp]: unexpected temp files left in cache: $T85_LEFTOVER" >&2
+    exit 1
+fi
+# Early-exit CC wrapper: writes partial .o and exits 23 without reading stdin; verifies EPIPE handling, exit code relay & cleanup
+if [ -z "$EXE_EXT" ]; then
+    cat > "$T85_ROOT/fail_cc.sh" << 'EOF'
+#!/bin/sh
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "-o" ]; then
+        printf 'partial' > "$arg"
+    fi
+    prev="$arg"
+done
+exit 23
+EOF
+    chmod +x "$T85_ROOT/fail_cc.sh"
+    mkdir -p "$T85_ROOT/fail_home"
+    set +e
+    T85_FAIL_ERR="$(cd "$T85_ROOT/proj" && SIDRA_HOME="$T85_ROOT/fail_home" CC="$T85_ROOT/fail_cc.sh" "$ABS_SIDRA_85" build --dev --no-cache --runtime "$ABS_RT_85" -o "$T85_ROOT/pipe_fail_bin" 2>&1)"
+    T85_FAIL_RC=$?
+    set -e
+    if [ "$T85_FAIL_RC" -eq 0 ] || [ "$T85_FAIL_RC" -eq 141 ] || ! printf '%s' "$T85_FAIL_ERR" | grep -q "exit 23"; then
+        echo "FAIL [p32_pipe_epipe]: expected non-zero failure reporting 'exit 23', got rc=$T85_FAIL_RC err=$T85_FAIL_ERR" >&2
+        exit 1
+    fi
+    T85_FAIL_LEFTOVER="$(find "$T85_ROOT/fail_home" "$T85_ROOT/proj" \( -name '*.tmp*.ll' -o -name '*.tmp.*.o' \) 2>/dev/null || true)"
+    if [ -n "$T85_FAIL_LEFTOVER" ]; then
+        echo "FAIL [p32_pipe_fail_cleanup]: temp files left after CC failure: $T85_FAIL_LEFTOVER" >&2
+        exit 1
+    fi
+fi
+echo "PASS [p32_direct_ssa_pipe_dev_escape]: Direct-SSA IR compaction, -g debug allocas, zero-disk pipe-to-clang & --dev layout-only escape verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
