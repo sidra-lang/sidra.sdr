@@ -46,7 +46,7 @@ use infer.{inferProgram, inferProgramForCheck, InferOutput, CheckCacheCtx, MkChe
 use build_cache.{
     CachedBuildDef, formAllSpansAllowed, writeBuildCacheFile, tryReadBuildCacheFile,
     writeRootPubSigs, tryReadRootPubSigs,
-    computeProgramIfaceFp, hashQualifiedDefsForFile, tryReadCguRef, writeCguRef
+    computeProgramIfaceFp, pkgHasExternalRef, hashQualifiedDefsForFile, tryReadCguRef, writeCguRef
 }
 use unique_container.optimizeUniqueContainers
 use core.CoreProgram
@@ -1225,6 +1225,25 @@ def computeDepClosureHashRec(
             },
     }
 
+def collectPkgClosureFidsRec(
+    pid: String,
+    specById: Map String PkgSpec,
+    pkgFileIds: Map String (Cell (List Int)),
+    out: Map Int Bool,
+    visited: Map String Bool
+): Void =
+    if (mapContains(visited, pid)) ()
+    else {
+        mapInsert(visited, pid, true);
+        forEach(mapGet(pkgFileIds, pid), fc -> forEach(@fc, fid -> mapInsert(out, fid, true)));
+        forEach(mapGet(specById, pid), (ep: PkgSpec) ->
+            forEach(ep.deps, entry -> {
+                let (_, tid) = entry;
+                collectPkgClosureFidsRec(tid, specById, pkgFileIds, out, visited)
+            })
+        )
+    }
+
 def checkPkgUnannClosureRec(
     pid: String,
     specById: Map String PkgSpec,
@@ -1583,36 +1602,64 @@ def inferLoadedDefsWithBuildCache(
                 }
             });
             let tags = listRev(@pkgTagsRev);
-            pkgTagsCell <- tags;
-            forEach(tags, pt -> match mapGet(pkgClosureHashes, pt) {
-                Some(ch) -> {
-                    let sFids = sortedPkgFidsFor(pt);
-                    let pPath = pathJoin(cacheBase, "bpkg_" + strSlice(ch, 0, 24) + ".sdrbuild");
-                    match tryReadBuildCacheFile(pPath, ch, sFids) {
-                        Some((cClean, cdefs)) -> {
-                            pkgHits <- @pkgHits + 1;
-                            forEach(cdefs, (cd: CachedBuildDef) -> {
-                                mapInsert(skipDefs, cd.cbdIdent, true);
-                                mapInsert(skipPurity, cd.cbdIdent, (cd.cbdIsImpure, cd.cbdCallees));
-                                mapInsert(cachedForms, cd.cbdIdent, cd.cbdForm)
-                            });
-                            if (cClean) {
-                                forEach(sFids, fid -> mapInsert(skipConceptFiles, fid, true))
-                            }
-                        },
-                        None -> {
-                            pkgMisses <- @pkgMisses + 1;
-                            mapInsert(watchPkgs, pt, true);
-                            mapInsert(recordedDefs, pt, cell Nil);
-                            mapInsert(conceptClean, pt, cell true)
-                        },
-                    }
-                },
-                None -> (),
-            })
+            pkgTagsCell <- tags
         };
 
         let onPass5Ready = (allDefs, expandedAnnots, taintedTopSet, adtReg, adtNamesVec, conceptReg) -> {
+            // Detect upstream packages that reference symbols outside their declared dependency
+            // closure (e.g., bare unqualified entry-module defs left as `ExVar` by the loader)
+            // and exclude them (and their dependents) from package `.sdrbuild` read/write.
+            let pkgHasExtRef: Map String Bool = mapNew();
+            forEach(@pkgTagsCell, pt -> {
+                let ownFids: Map Int Bool = mapNew();
+                forEach(mapGet(pkgFileIds, pt), fc -> forEach(@fc, fid -> mapInsert(ownFids, fid, true)));
+                let closureFids: Map Int Bool = mapNew();
+                forEach(mapGet(pkgFileIds, "$builtin"), fc -> forEach(@fc, fid -> mapInsert(closureFids, fid, true)));
+                let visited: Map String Bool = mapNew();
+                if (pt != "$builtin") {
+                    collectPkgClosureFidsRec(pt, specById, pkgFileIds, closureFids, visited)
+                };
+                if (pkgHasExternalRef(allDefs, ownFids, closureFids)) {
+                    mapInsert(pkgHasExtRef, pt, true)
+                }
+            });
+            let extRefMemo: Map String Bool = mapNew();
+            forEach(@pkgTagsCell, pt -> match mapGet(pkgClosureHashes, pt) {
+                Some(ch) -> {
+                    let extBlocked =
+                        if (pt == "$builtin") mapContains(pkgHasExtRef, "$builtin")
+                        else checkPkgUnannClosureRec(pt, specById, pkgHasExtRef, extRefMemo, Nil);
+                    if (extBlocked) {
+                        pkgMisses <- @pkgMisses + 1;
+                        // Include this non-cacheable package's files in rootFidSet so its cross-file-visible
+                        // post-Pass-6 schemes are tracked by the `bpub` soundness guard too.
+                        forEach(mapGet(pkgFileIds, pt), fc -> forEach(@fc, fid -> mapInsert(rootFidSet, fid, true)))
+                    } else {
+                        let sFids = sortedPkgFidsFor(pt);
+                        let pPath = pathJoin(cacheBase, "bpkg_" + strSlice(ch, 0, 24) + ".sdrbuild");
+                        match tryReadBuildCacheFile(pPath, ch, sFids) {
+                            Some((cClean, cdefs)) -> {
+                                pkgHits <- @pkgHits + 1;
+                                forEach(cdefs, (cd: CachedBuildDef) -> {
+                                    mapInsert(skipDefs, cd.cbdIdent, true);
+                                    mapInsert(skipPurity, cd.cbdIdent, (cd.cbdIsImpure, cd.cbdCallees));
+                                    mapInsert(cachedForms, cd.cbdIdent, cd.cbdForm)
+                                });
+                                if (cClean) {
+                                    forEach(sFids, fid -> mapInsert(skipConceptFiles, fid, true))
+                                }
+                            },
+                            None -> {
+                                pkgMisses <- @pkgMisses + 1;
+                                mapInsert(watchPkgs, pt, true);
+                                mapInsert(recordedDefs, pt, cell Nil);
+                                mapInsert(conceptClean, pt, cell true)
+                            },
+                        }
+                    }
+                },
+                None -> (),
+            });
             match rootFiles {
                 Nil -> (),
                 _ -> {
@@ -1718,7 +1765,11 @@ def inferLoadedDefsWithBuildCache(
         };
         diagBeginSpeculativeWarnings();
         let infRes = inferProgramForCheck(rawDefs, Some(cc));
-        if (@rootSigDiverged && @modHits > 0) {
+        let infErrored = match infRes { Err(_) -> true, Ok(_) -> false };
+        let needUncachedFallback =
+            (@rootSigDiverged && @modHits > 0)
+            || (infErrored && (@pkgHits > 0 || @modHits > 0));
+        if (needUncachedFallback) {
             diagDiscardSpeculativeWarnings();
             match getEnv("SIDRA_CACHE_STATS") {
                 Some("1") -> eprintLn(
@@ -1730,7 +1781,7 @@ def inferLoadedDefsWithBuildCache(
                 _ -> (),
             };
             let inf = inferProgram(rawDefs)?;
-            if (@ifaceFpCell != "") {
+            if ((@rootSigDiverged || infErrored) && @ifaceFpCell != "") {
                 let pubPath = pathJoin(cacheBase, "bpub_" + strSlice(@ifaceFpCell, 0, 24) + ".sdrpub");
                 let _ = removeFile(pubPath);
                 ()

@@ -21579,6 +21579,119 @@ if [ "$T86_TVAL_RC" -eq 0 ] || ! printf '%s' "$T86_TVAL_ERR" | grep -q "Purity e
     exit 1
 fi
 
+# 86i. R3 Blocker 1 regression: external package referencing bare entry-module def (`hidden()`) must not reuse stale .sdrbuild
+mkdir -p "$T86_ROOT/bare_pkg/src" "$T86_ROOT/bare_app/src" "$T86_ROOT/bare_home"
+cat > "$T86_ROOT/bare_pkg/sidra.toml" << 'EOF'
+name = "barepkg"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/bare_pkg/src/barepkg.sdr" << 'EOF'
+pub data One { One }
+pub data Two { Two }
+pub concept Num a {
+    num: a -> Int
+}
+pub instance Num One {
+    def num(_) = 11
+}
+pub instance Num Two {
+    def num(_) = 22
+}
+pub def run(): Int = num(hidden())
+EOF
+cat > "$T86_ROOT/bare_app/sidra.toml" << EOF
+name = "bare_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[dependencies]
+barepkg = { path = "$T86_ROOT/bare_pkg" }
+EOF
+cat > "$T86_ROOT/bare_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use barepkg.{One, Two, run}
+def hidden(): One = One
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/bare_app" && SIDRA_HOME="$T86_ROOT/bare_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/bare_bin")
+assert_eq "p33_bare_pkg_extref_init" "11" "$("$T86_ROOT/bare_bin")"
+cat > "$T86_ROOT/bare_app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use barepkg.{One, Two, run}
+def hidden(): Two = Two
+def main(): Void = printLn(intToStr(run()))
+EOF
+(cd "$T86_ROOT/bare_app" && SIDRA_HOME="$T86_ROOT/bare_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/bare_bin")
+assert_eq "p33_bare_pkg_extref_edit" "22" "$("$T86_ROOT/bare_bin")"
+
+# 86j. R3 Blocker 2 regression: private entry-module def (`def hidden`) gaining implicit constraint invalidates sibling module
+mkdir -p "$T86_ROOT/priv_proj/src" "$T86_ROOT/priv_home"
+cat > "$T86_ROOT/priv_proj/sidra.toml" << 'EOF'
+name = "p33_priv_entry"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/priv_proj/src/client.sdr" << 'EOF'
+pub def run(x: Bool): Bool = hidden(x)
+EOF
+cat > "$T86_ROOT/priv_proj/src/main.sdr" << 'EOF'
+use client.run
+def hidden(x: a): a = x
+def main(): Void = if (run(true)) printLn("yes") else printLn("no")
+EOF
+(cd "$T86_ROOT/priv_proj" && SIDRA_HOME="$T86_ROOT/priv_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/priv_bin")
+assert_eq "p33_priv_entry_init" "yes" "$("$T86_ROOT/priv_bin")"
+cat > "$T86_ROOT/priv_proj/src/main.sdr" << 'EOF'
+use client.run
+def hidden(x: a): a = x + x
+def main(): Void = if (run(true)) printLn("yes") else printLn("no")
+EOF
+set +e
+T86_PRIV_ERR="$(cd "$T86_ROOT/priv_proj" && SIDRA_HOME="$T86_ROOT/priv_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/priv_bin" 2>&1)"
+T86_PRIV_RC=$?
+set -e
+if [ "$T86_PRIV_RC" -eq 0 ] || ! printf '%s' "$T86_PRIV_ERR" | grep -q "No instance of 'Add'"; then
+    echo "FAIL [p33_priv_entry_invalidation]: expected Add constraint error on warm build, got rc=$T86_PRIV_RC err=$T86_PRIV_ERR" >&2
+    exit 1
+fi
+
+# 86k. R3 Major regression: partial-hit error falls back to full uncached inference so diagnostic matches cold build
+mkdir -p "$T86_ROOT/diag_proj/src" "$T86_ROOT/diag_home"
+cat > "$T86_ROOT/diag_proj/sidra.toml" << 'EOF'
+name = "p33_diag_parity"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T86_ROOT/diag_proj/src/prov.sdr" << 'EOF'
+pub def ident(x: a): a = x
+EOF
+cat > "$T86_ROOT/diag_proj/src/use_prov.sdr" << 'EOF'
+use prov.ident
+pub def firstCall(): Bool = ident(true)
+pub def secondCall(): Void = { assert(true); ident(()) }
+EOF
+cat > "$T86_ROOT/diag_proj/src/main.sdr" << 'EOF'
+use use_prov.{firstCall, secondCall}
+def main(): Void = { secondCall(); if (firstCall()) printLn("ok") else printLn("no") }
+EOF
+(cd "$T86_ROOT/diag_proj" && SIDRA_HOME="$T86_ROOT/diag_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/diag_bin")
+assert_eq "p33_diag_parity_init" "ok" "$("$T86_ROOT/diag_bin")"
+cat > "$T86_ROOT/diag_proj/src/prov.sdr" << 'EOF'
+pub def ident(x: a): a = x + x
+EOF
+set +e
+T86_DIAG_WARM="$(cd "$T86_ROOT/diag_proj" && SIDRA_HOME="$T86_ROOT/diag_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/diag_bin" 2>&1)"
+T86_DIAG_WARM_RC=$?
+T86_DIAG_COLD="$(cd "$T86_ROOT/diag_proj" && SIDRA_HOME="$T86_ROOT/diag_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/diag_bin" 2>&1)"
+T86_DIAG_COLD_RC=$?
+set -e
+if [ "$T86_DIAG_WARM_RC" -eq 0 ] || [ "$T86_DIAG_WARM" != "$T86_DIAG_COLD" ]; then
+    echo "FAIL [p33_diag_parity]: expected warm diagnostic to match cold diagnostic exactly! warm_rc=$T86_DIAG_WARM_RC cold_rc=$T86_DIAG_COLD_RC" >&2
+    echo "WARM: $T86_DIAG_WARM" >&2
+    echo "COLD: $T86_DIAG_COLD" >&2
+    exit 1
+fi
+
 # --no-cache writes zero new .sdrbuild or .ref files into a fresh cache dir
 mkdir -p "$T86_ROOT/nocache_proj/src" "$T86_ROOT/nocache_home"
 cp "$T86_ROOT/app/sidra.toml" "$T86_ROOT/nocache_proj/sidra.toml"

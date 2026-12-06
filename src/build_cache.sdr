@@ -12,7 +12,7 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
 use std.bytes.{
     Bytes, bytesNew, bytesWithCap, bytesLen, bytesPushByte, bytesPushStr, bytesToString
 }
-use std.str.{intToStr, strJoin, strStartsWith, strEndsWith}
+use std.str.{intToStr, strJoin, strStartsWith, strEndsWith, strContains}
 use std.sha256.sha256Hex
 use sys.fs.{readFile, writeFile, removeFile, mkdirAll, fileExists, fileSize, renameFile}
 use pkg.currentPid
@@ -34,7 +34,8 @@ use ast.{
     ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry, ExContract, ExLoopContract,
     DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDepWarn,
     Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
-    Def, sortUniqueStrings
+    VariantDef, VariantBody, VarUnit, VarTuple, VarStruct, FieldDecl, MethodDecl, MethodImpl,
+    Def, sortUniqueStrings, listContainsStr, patBoundNames
 }
 use diag.{SourceFile, MkSourceFile, diagGetFile}
 use infer.{AdtInfo, VariantInfo, ConceptInfo, explicitFnSigFromAbs, formHasContractOrAssert}
@@ -1228,10 +1229,10 @@ pub def computeProgramIfaceFp(
     adtNamesVec: Vec String,
     conceptReg: Map String ConceptInfo
 ): Option (String, Map Int Bool) = {
-    // Eligible for intra-package per-file caching when EVERY root-package `pub` ItForm
-    // (and every synthetic fid==0 ItForm) has an explicit signature. Files that contain
-    // a private unannotated helper are tracked in `unannRootFids` and excluded individually
-    // while all other modules remain cacheable (private defs cannot be imported across files).
+    // Eligible for intra-package per-file caching when EVERY cross-file-visible root ItForm
+    // (`VisPublic`, unqualified entry-module def, or synthetic fid==0 def) has an explicit
+    // signature. Files that contain only a module-qualified private unannotated helper are
+    // tracked in `unannRootFids` and excluded individually while sibling modules remain cacheable.
     let unannRootFids: Map Int Bool = mapNew();
     let pubAllAnnotated = all(allDefs, (d: Def) -> match d.item {
         ItForm(f) ->
@@ -1334,6 +1335,136 @@ pub def computeProgramIfaceFp(
         });
         Some((sha256Hex(bytesToString(b)), unannRootFids))
     }
+}
+
+def typeRefsAnySym(ty: Type, syms: Map String Bool): Bool = match ty {
+    TyVoid -> false,
+    TyVar(_) -> false,
+    TyCon(n) -> mapContains(syms, n),
+    TyArr(m, ps, r) -> typeRefsAnySym(m, syms) || any(ps, p -> typeRefsAnySym(p, syms)) || typeRefsAnySym(r, syms),
+    TyTuple(es) -> any(es, e -> typeRefsAnySym(e, syms)),
+    TyComp(x, y) -> typeRefsAnySym(x, syms) || typeRefsAnySym(y, syms),
+}
+
+def constraintRefsAnySym(c: ConstraintSpec, syms: Map String Bool): Bool =
+    mapContains(syms, c.conceptName) || any(c.typeArgs, t -> typeRefsAnySym(t, syms))
+
+def schemeRefsAnySym(scm: Scheme, syms: Map String Bool): Bool = match scm {
+    ScmSlot -> false,
+    ScmMono(t) -> typeRefsAnySym(t, syms),
+    ScmPoly(_, t) -> typeRefsAnySym(t, syms),
+    ScmPolyConstrained(_, cs, t) -> any(cs, c -> constraintRefsAnySym(c, syms)) || typeRefsAnySym(t, syms),
+}
+
+def patRefsAnySym(p: Pattern, syms: Map String Bool): Bool = match p {
+    PatVar(_, _) -> false,
+    PatWild -> false,
+    PatLit(_) -> false,
+    PatTuple(ps) -> any(ps, x -> patRefsAnySym(x, syms)),
+    PatCtor(n, ps) -> mapContains(syms, n) || any(ps, x -> patRefsAnySym(x, syms)),
+    PatStruct(n, fs) -> mapContains(syms, n) || any(fs, ((_, fp, _, _)) -> patRefsAnySym(fp, syms)),
+}
+
+def extendBoundVarDecls(ps: List VarDecl, bound: List String): List String = match ps {
+    Nil -> bound,
+    Cons(vd, rest) -> extendBoundVarDecls(rest, Cons(vd.vname, bound)),
+}
+
+def formRefsAnySym(f: Form, bound: List String, syms: Map String Bool): Bool = {
+    let annHit = match f.annot {
+        Some(s) -> schemeRefsAnySym(s, syms),
+        None -> false,
+    };
+    annHit || match f.node {
+        ExLit(_) -> false,
+        ExVar(nm) -> !listContainsStr(bound, nm) && mapContains(syms, nm),
+        ExTuple(es) -> any(es, e -> formRefsAnySym(e, bound, syms)),
+        ExStructInit(n, fs) -> mapContains(syms, n) || any(fs, ((_, e)) -> formRefsAnySym(e, bound, syms)),
+        ExList(es) -> any(es, e -> formRefsAnySym(e, bound, syms)),
+        ExBlock(es) -> any(es, e -> formRefsAnySym(e, bound, syms)),
+        ExApply(fnE, args) -> formRefsAnySym(fnE, bound, syms) || any(args, a -> formRefsAnySym(a, bound, syms)),
+        ExAbs(ps, rt, bd) ->
+            any(ps, p -> schemeRefsAnySym(p.vscm, syms))
+            || match rt { Some(t) -> typeRefsAnySym(t, syms), None -> false }
+            || formRefsAnySym(bd, extendBoundVarDecls(ps, bound), syms),
+        ExBin(_, l, r) -> formRefsAnySym(l, bound, syms) || formRefsAnySym(r, bound, syms),
+        ExUn(_, e) -> formRefsAnySym(e, bound, syms),
+        ExLet(vd, v, bd) ->
+            schemeRefsAnySym(vd.vscm, syms)
+            || formRefsAnySym(v, bound, syms)
+            || formRefsAnySym(bd, Cons(vd.vname, bound), syms),
+        ExIf(c, t, e) -> formRefsAnySym(c, bound, syms) || formRefsAnySym(t, bound, syms) || formRefsAnySym(e, bound, syms),
+        ExWhile(c, bd) -> formRefsAnySym(c, bound, syms) || formRefsAnySym(bd, bound, syms),
+        ExMatch(sc, arms) ->
+            formRefsAnySym(sc, bound, syms)
+            || any(arms, (a: MatchArm) -> {
+                let ab = patBoundNames(a.pat, bound);
+                patRefsAnySym(a.pat, syms)
+                || match a.guard { Some(g) -> formRefsAnySym(g, ab, syms), None -> false }
+                || formRefsAnySym(a.body, ab, syms)
+            }),
+        ExField(e, _) -> formRefsAnySym(e, bound, syms),
+        ExTry(e) -> formRefsAnySym(e, bound, syms),
+        ExContract(fc, bd) ->
+            any(fc.fcRequires, ((_, x)) -> formRefsAnySym(x, bound, syms))
+            || any(fc.fcEnsures, (ec: EnsuresClause) -> {
+                let eb = match ec.ecBind { Some(bn) -> Cons(bn, bound), None -> bound };
+                formRefsAnySym(ec.ecExpr, eb, syms)
+            })
+            || any(fc.fcDecreases, ((_, x)) -> formRefsAnySym(x, bound, syms))
+            || formRefsAnySym(bd, bound, syms),
+        ExLoopContract(invs, decs, bd) ->
+            any(invs, ((_, x)) -> formRefsAnySym(x, bound, syms))
+            || any(decs, ((_, x)) -> formRefsAnySym(x, bound, syms))
+            || formRefsAnySym(bd, bound, syms),
+    }
+}
+
+def variantRefsAnySym(v: VariantDef, syms: Map String Bool): Bool = match v.vbody {
+    VarUnit -> false,
+    VarTuple(fs) -> any(fs, (fd: FieldDecl) -> typeRefsAnySym(fd.fty, syms)),
+    VarStruct(fs) -> any(fs, (fd: FieldDecl) -> typeRefsAnySym(fd.fty, syms)),
+}
+
+def defRefsAnySym(d: Def, syms: Map String Bool): Bool = match d.item {
+    ItForm(f) -> formRefsAnySym(f, Nil, syms),
+    ItExtern(_, scm, _, _) -> schemeRefsAnySym(scm, syms),
+    ItAlias(_, scm) -> schemeRefsAnySym(scm, syms),
+    ItAlg(_, vs) -> any(vs, v -> variantRefsAnySym(v, syms)),
+    ItConcept(_, supers, _, ms) ->
+        any(supers, c -> constraintRefsAnySym(c, syms))
+        || any(ms, (m: MethodDecl) ->
+            schemeRefsAnySym(m.mty, syms)
+            || match m.mdefault { Some(df) -> formRefsAnySym(df, Nil, syms), None -> false }
+        ),
+    ItInstance(cn, ts, cs, mis) ->
+        mapContains(syms, cn)
+        || any(ts, t -> typeRefsAnySym(t, syms))
+        || any(cs, c -> constraintRefsAnySym(c, syms))
+        || any(mis, (mi: MethodImpl) -> formRefsAnySym(mi.implBody, Nil, syms)),
+}
+
+// Returns true if any definition in `ownFids` directly references a symbol defined outside
+// `closureFids` (for example an unqualified entry-module definition left as bare `ExVar` by loader).
+pub def pkgHasExternalRef(
+    allDefs: List Def,
+    ownFids: Map Int Bool,
+    closureFids: Map Int Bool
+): Bool = {
+    let extSyms: Map String Bool = mapNew();
+    forEach(allDefs, (d: Def) ->
+        if (!mapContains(closureFids, d.dpos.fileId)) {
+            mapInsert(extSyms, d.ident, true);
+            match d.item {
+                ItAlg(_, vs) -> forEach(vs, (v: VariantDef) -> mapInsert(extSyms, v.vname, true)),
+                ItConcept(_, _, _, ms) -> forEach(ms, (m: MethodDecl) -> mapInsert(extSyms, m.mname, true)),
+                _ -> (),
+            }
+        }
+    );
+    any(allDefs, (d: Def) ->
+        mapContains(ownFids, d.dpos.fileId) && defRefsAnySym(d, extSyms)
+    )
 }
 
 pub def hashQualifiedDefsForFile(allDefs: List Def, targetFid: Int): String = {
