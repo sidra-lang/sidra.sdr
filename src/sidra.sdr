@@ -42,7 +42,7 @@ use loader.{
     loadSingleSourceProgramWithPkgsNamed, loadBuiltinStdlibProgram, loadProjectProgramWithPkgs
 }
 use stdlib_bundle.builtinModuleSource
-use infer.{inferProgram, inferProgramForCheck, CheckCacheCtx, MkCheckCacheCtx}
+use infer.{inferProgram, inferProgramForCheck, CheckCacheCtx, MkCheckCacheCtx, canonicalUnifyPath, cachedPkgPrefix}
 use unique_container.optimizeUniqueContainers
 use core.CoreProgram
 use core.pipeline.{lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreForCheck, defsHaveConcSink, prepareVerifiedOptCore}
@@ -787,7 +787,7 @@ def sdrmetaCacheDir(): String =
 
 def sdrmetaCompilerFingerprint(): String = {
     let exeP = match exePath() { Some(p) -> p, None -> argAt(0) };
-    "sdrmeta-v2|" + exeP + "|" + intToStr(fileSizeOrNeg(exeP)) + "|" + intToStr(fileMtimeOrNeg(exeP)) + "|" + fileIdentityOrEmpty(exeP)
+    "sdrmeta-v3|" + exeP + "|" + intToStr(fileSizeOrNeg(exeP)) + "|" + intToStr(fileMtimeOrNeg(exeP)) + "|" + fileIdentityOrEmpty(exeP)
 }
 
 def sdrmetaBadLineField(s: String): Bool = {
@@ -879,8 +879,9 @@ def computeCheckCacheKey(
     libPaths: List String
 ): String = {
     let b = bytesNew();
-    pushLenStr(b, "sdrmeta-check-v2");
+    pushLenStr(b, "sdrmeta-check-v3");
     pushLenStr(b, sdrmetaCompilerFingerprint());
+    pushLenStr(b, cachedPkgPrefix());
     pushLenStr(b, absPath("."));
     pushLenStr(b, modeTag);
     pushLenStr(b, entryLabel);
@@ -918,14 +919,17 @@ def splitHeaderAndBody(raw: String): Option (String, String) =
         None -> None,
     }
 
+def checkSdrmetaPayloadSha(chkKey: String, fCntStr: String, nCntStr: String, wCntStr: String, body: String): String =
+    sha256Hex("sdrmeta-check-v3\t" + chkKey + "\t" + fCntStr + "\t" + nCntStr + "\t" + wCntStr + "\n" + body)
+
 def tryReadCheckSdrmeta(cachePath: String, expectedKey: String): Option (List String) =
     match readFile(cachePath) {
         Err(_) -> None,
         Ok(raw) -> match splitHeaderAndBody(raw) {
             None -> None,
             Some((hdr, body)) -> match splitTabFields(hdr) {
-                Cons("#sdrmeta-check-v2", Cons(keyGot, Cons(bodySha, Cons(fCntStr, Cons(nCntStr, Cons(wCntStr, Nil))))))
-                    if (keyGot == expectedKey && strLen(bodySha) == 64 && sha256Hex(body) == bodySha) ->
+                Cons("#sdrmeta-check-v3", Cons(keyGot, Cons(payloadSha, Cons(fCntStr, Cons(nCntStr, Cons(wCntStr, Nil))))))
+                    if (keyGot == expectedKey && strLen(payloadSha) == 64 && checkSdrmetaPayloadSha(keyGot, fCntStr, nCntStr, wCntStr, body) == payloadSha) ->
                     match (parseNonNegInt(fCntStr), parseNonNegInt(nCntStr), parseNonNegInt(wCntStr)) {
                         (Some(fCnt), Some(nCnt), Some(wCnt)) -> {
                             let cur = cell (if (strLen(body) == 0) Nil else strSplitChar(body, '\n'));
@@ -936,9 +940,11 @@ def tryReadCheckSdrmeta(cachePath: String, expectedKey: String): Option (List St
                                     Cons(ln, tl) -> {
                                         cur <- tl;
                                         match splitTabFields(ln) {
-                                            Cons("F", Cons(expSha, Cons(fpath, Nil)))
-                                                if (strLen(expSha) == 64 && strLen(fpath) > 0) ->
-                                                match readFile(fpath) {
+                                            Cons("F", Cons(expSha, Cons(expCanon, Cons(fpath, Nil))))
+                                                if (strLen(expSha) == 64 && strLen(expCanon) > 0 && strLen(fpath) > 0) ->
+                                                if (canonicalUnifyPath(fpath) != expCanon) {
+                                                    ok <- false
+                                                } else match readFile(fpath) {
                                                     Ok(bytes) if (sha256Hex(bytes) == expSha) -> (),
                                                     _ -> ok <- false,
                                                 },
@@ -998,29 +1004,41 @@ def tryReadCheckSdrmeta(cachePath: String, expectedKey: String): Option (List St
         },
     }
 
-def writeCheckSdrmeta(cachePath: String, chkKey: String, postWarns: List String): Void = {
+def writeCheckSdrmeta(cachePath: String, chkKey: String, skipSyntheticRootFid: Bool, postWarns: List String): Void = {
     let seenFiles: Map String Bool = mapNew();
-    let filesRev: Cell (List (String, String)) = cell Nil;
+    let filesRev: Cell (List (String, String, String)) = cell Nil;
     let canCache = cell true;
-    forEach(vecToList(diagRegisteredFiles()), (sf: SourceFile) ->
-        if (@canCache && !sf.sfIsBuiltinStdlib && sf.sfPath != "<check-pkg>") {
-            if (sdrmetaBadLineField(sf.sfPath) || !fileExists(sf.sfPath)) {
+    let regFiles = diagRegisteredFiles();
+    let nReg = vecLen(regFiles);
+    let ri = cell 0;
+    while (@ri < nReg && @canCache) {
+        let sf = vecGetOr(regFiles, @ri, MkSourceFile { sfPath: "", sfContent: "", sfIsBuiltinStdlib: false });
+        let fid = @ri + 1;
+        let isSyntheticMultiRoot = skipSyntheticRootFid && fid == 1;
+        if (!sf.sfIsBuiltinStdlib && !isSyntheticMultiRoot) {
+            let canon = canonicalUnifyPath(sf.sfPath);
+            if (sdrmetaBadLineField(sf.sfPath) || sdrmetaBadLineField(canon) || !fileExists(sf.sfPath)) {
                 canCache <- false
             } else if (!mapContains(seenFiles, sf.sfPath)) {
                 mapInsert(seenFiles, sf.sfPath, true);
-                filesRev <- Cons((sha256Hex(sf.sfContent), sf.sfPath), @filesRev)
+                filesRev <- Cons((sha256Hex(sf.sfContent), canon, sf.sfPath), @filesRev)
             }
-        }
-    );
+        };
+        ri <- @ri + 1
+    };
     let negProbes = sortUniqueStrings(loaderNegativeProbes());
     forEach(negProbes, np -> if (sdrmetaBadLineField(np)) { canCache <- false });
+    let fileList = listRev(@filesRev);
+    // File-entry checks must always record at least one verified source file
+    if (!skipSyntheticRootFid && listLen(fileList) == 0) { canCache <- false };
     if (@canCache) {
-        let fileList = listRev(@filesRev);
         let bodyBuf = bytesNew();
         forEach(fileList, entry -> {
-            let (sha, fp) = entry;
+            let (sha, canon, fp) = entry;
             bytesPushStr(bodyBuf, "F\t");
             bytesPushStr(bodyBuf, sha);
+            bytesPushByte(bodyBuf, 9);
+            bytesPushStr(bodyBuf, canon);
             bytesPushByte(bodyBuf, 9);
             bytesPushStr(bodyBuf, fp);
             bytesPushByte(bodyBuf, 10)
@@ -1036,14 +1054,18 @@ def writeCheckSdrmeta(cachePath: String, chkKey: String, postWarns: List String)
             bytesPushByte(bodyBuf, 10)
         });
         let body = bytesToString(bodyBuf);
-        let bodySha = sha256Hex(body);
-        let hdr = "#sdrmeta-check-v2\t" + chkKey + "\t" + bodySha + "\t"
-            + intToStr(listLen(fileList)) + "\t"
-            + intToStr(listLen(negProbes)) + "\t"
-            + intToStr(listLen(postWarns)) + "\n";
+        let fCntStr = intToStr(listLen(fileList));
+        let nCntStr = intToStr(listLen(negProbes));
+        let wCntStr = intToStr(listLen(postWarns));
+        let payloadSha = checkSdrmetaPayloadSha(chkKey, fCntStr, nCntStr, wCntStr, body);
+        let hdr = "#sdrmeta-check-v3\t" + chkKey + "\t" + payloadSha + "\t"
+            + fCntStr + "\t" + nCntStr + "\t" + wCntStr + "\n";
         writeFileAtomicQuiet(cachePath, hdr + body)
     }
 }
+
+def pkgSdrmetaPayloadSha(pkgHash: String, cCleanStr: String, defCntStr: String, body: String): String =
+    sha256Hex("sdrmeta-pkg-v3\t" + pkgHash + "\t" + cCleanStr + "\t" + defCntStr + "\n" + body)
 
 def parseJsonStringList(jtxt: String): Option (List String) = match jsonParse(jtxt) {
     Ok(VArr(items)) -> {
@@ -1064,8 +1086,8 @@ def tryReadPkgSdrmeta(cachePath: String, expectedHash: String): Option (Bool, Li
         Ok(raw) -> match splitHeaderAndBody(raw) {
             None -> None,
             Some((hdr, body)) -> match splitTabFields(hdr) {
-                Cons("#sdrmeta-pkg-v2", Cons(hashGot, Cons(bodySha, Cons(cCleanStr, Cons(defCntStr, Nil)))))
-                    if (hashGot == expectedHash && strLen(bodySha) == 64 && sha256Hex(body) == bodySha && (cCleanStr == "0" || cCleanStr == "1")) ->
+                Cons("#sdrmeta-pkg-v3", Cons(hashGot, Cons(payloadSha, Cons(cCleanStr, Cons(defCntStr, Nil)))))
+                    if (hashGot == expectedHash && strLen(payloadSha) == 64 && (cCleanStr == "0" || cCleanStr == "1") && pkgSdrmetaPayloadSha(hashGot, cCleanStr, defCntStr, body) == payloadSha) ->
                     match parseNonNegInt(defCntStr) {
                         Some(defCnt) -> {
                             let cur = cell (if (strLen(body) == 0) Nil else strSplitChar(body, '\n'));
@@ -1128,10 +1150,11 @@ def writePkgSdrmeta(
             None -> (),
         });
         let body = bytesToString(bodyBuf);
-        let bodySha = sha256Hex(body);
-        let hdr = "#sdrmeta-pkg-v2\t" + pkgHash + "\t" + bodySha + "\t"
-            + (if (conceptClean) "1" else "0") + "\t"
-            + intToStr(listLen(sortedDefs)) + "\n";
+        let cCleanStr = if (conceptClean) "1" else "0";
+        let defCntStr = intToStr(listLen(sortedDefs));
+        let payloadSha = pkgSdrmetaPayloadSha(pkgHash, cCleanStr, defCntStr, body);
+        let hdr = "#sdrmeta-pkg-v3\t" + pkgHash + "\t" + payloadSha + "\t"
+            + cCleanStr + "\t" + defCntStr + "\n";
         writeFileAtomicQuiet(cachePath, hdr + body)
     }
 }
@@ -1243,7 +1266,9 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
                     Some(c) -> c,
                     None -> { let c = cell Nil; mapInsert(pkgFileHashes, ptag, c); c },
                 };
-                hCell <- Cons(sf.sfPath + "=" + sha256Hex(sf.sfContent), @hCell)
+                let canonPath = if (sf.sfIsBuiltinStdlib) sf.sfPath else canonicalUnifyPath(sf.sfPath);
+                let isCachedPkg = if (sf.sfIsBuiltinStdlib) "B" else if (strStartsWith(canonPath, cachedPkgPrefix())) "C" else "L";
+                hCell <- Cons(isCachedPkg + ":" + sf.sfPath + "|" + canonPath + "=" + sha256Hex(sf.sfContent), @hCell)
             };
             fi <- @fi + 1
         };
@@ -1490,7 +1515,7 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                         forEach(postW, w -> eprintLn(w))
                     };
                     if (useCache) match r {
-                        Ok(()) -> writeCheckSdrmeta(chkPath, chkKey, postW),
+                        Ok(()) -> writeCheckSdrmeta(chkPath, chkKey, false, postW),
                         Err(_) -> (),
                     };
                     (entryFile, r, listAppend(preW, postW), false)
@@ -1522,7 +1547,7 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                         forEach(postW, w -> eprintLn(w))
                     };
                     if (useCache) match r {
-                        Ok(()) -> writeCheckSdrmeta(chkPath, chkKey, postW),
+                        Ok(()) -> writeCheckSdrmeta(chkPath, chkKey, true, postW),
                         Err(_) -> (),
                     };
                     (scopeDir, r, listAppend(preW, postW), false)

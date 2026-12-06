@@ -48,7 +48,8 @@ pub use infer.unify.{
     InstanceInfo, MkInstanceInfo,
     InferOutput, MkInferOutput,
     mangleType, applyExplicitSubst, buildPairMap, preludePrimSpecs,
-    unwrapTransparentNewtype, findVariantByName
+    unwrapTransparentNewtype, findVariantByName,
+    canonicalUnifyPath, cachedPkgPrefix
 }
 use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, TySubst, substGet, substInsert, substRemove, InferCtx, modulePrefixOf, TypeEnv, MkTypeEnv, envLookup, envExtend, envExtendMany, freshVar, freshModeVar, typeErr, typeErrHint, pitfallNameHint, applyExplicitSubstList, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkForm, unifyTypes, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, buildPreludeBaseMap, returnPatErr, unrollTyComp, peelTransparentNewtypeStep}
 pub use infer.concepts.{
@@ -1444,7 +1445,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                             diagEmitWarn(formatSpanWarnHint(
                                 "unused-result",
                                 sp,
-                                "unused 'Result' binding '" + vd.vname + "' of type '" + typeToString(monoTy) + "'",
+                                "unused 'Result' binding '" + vd.vname + "' of type '" + typeToString(normalizeDiagTypeVars(monoTy)) + "'",
                                 "handle the error with '?' / 'match', or rename to '_" + vd.vname + "' / 'let _ = ...' to discard intentionally"
                             ))
                         }
@@ -3506,6 +3507,30 @@ def schemesAlphaEqModModes(a: Scheme, b: Scheme): Bool = {
     && constraintsAlphaEqModModes(schemeConstraints(a), schemeConstraints(b), tpsA, tpsB, m12, m21)
 }
 
+def normalizeDiagTypeVarsRec(ty: Type, ren: Map String String, nextIdx: Cell Int): Type = match ty {
+    TyVar(v) if (strStartsWith(v, ".")) -> match mapGet(ren, v) {
+        Some(nm) -> TyVar(nm),
+        None -> {
+            let idx = @nextIdx;
+            nextIdx <- idx + 1;
+            let nm = ".t" + intToStr(idx);
+            mapInsert(ren, v, nm);
+            TyVar(nm)
+        },
+    },
+    TyArr(mo, ps, r) -> TyArr(
+        normalizeDiagTypeVarsRec(mo, ren, nextIdx),
+        listMap(ps, p -> normalizeDiagTypeVarsRec(p, ren, nextIdx)),
+        normalizeDiagTypeVarsRec(r, ren, nextIdx)
+    ),
+    TyTuple(ts) -> TyTuple(listMap(ts, t -> normalizeDiagTypeVarsRec(t, ren, nextIdx))),
+    TyComp(f, a) -> TyComp(normalizeDiagTypeVarsRec(f, ren, nextIdx), normalizeDiagTypeVarsRec(a, ren, nextIdx)),
+    _ -> ty,
+}
+
+def normalizeDiagTypeVars(ty: Type): Type =
+    normalizeDiagTypeVarsRec(ty, mapNew(), cell 0)
+
 def formHasContractSpec(f: Form): Bool = match f.node {
     ExContract(_, _) -> true,
     ExLoopContract(_, _, _) -> true,
@@ -3685,9 +3710,8 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
     precomputeTopTaint(ctx, allDefs, expandedAnnots);
 
     // Expand explicit-signature schemes ONLY for defs already verified skippable in ccSkipDefs,
-    // using a synthetic builtin span (`fileId: 0`) so `warnDeprecatedOnce` is a pure no-op and
-    // can never emit warnings early or consume `ctx.warnedDep` dedup keys for non-skipped defs.
-    let noDiagSpan = MkSpan { fileId: 0, start: 0, end: 0 };
+    // with `ctx.suppressWarnDep <- true` so `warnDeprecatedOnce` is a pure no-op and can never
+    // emit warnings early or write `ctx.warnedDep` dedup keys for non-skipped defs.
     let explicitSkipAnnots: Map String Scheme = mapNew();
     forEach(ccOpt, (cc: CheckCacheCtx) ->
         forEach(allDefs, (d: Def) -> match d.item {
@@ -3695,15 +3719,18 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                 if (mapContains(cc.ccFilePkgTags, d.dpos.fileId)) {
                     forEach(explicitFnSigFromAbs(f), rawSig -> {
                         let wBefore = diagWarnSeq();
+                        let prevSuppress = @ctx.suppressWarnDep;
+                        ctx.suppressWarnDep <- true;
                         diagBeginSpeculativeWarnings();
-                        let expRes = match expandPolyScheme(ctx, rawSig, noDiagSpan) {
-                            Ok(exp0) -> match checkSchemeKinds(ctx, exp0, noDiagSpan) {
+                        let expRes = match expandPolyScheme(ctx, rawSig, d.dpos) {
+                            Ok(exp0) -> match checkSchemeKinds(ctx, exp0, d.dpos) {
                                 Ok(()) -> Some(exp0),
                                 Err(_) -> None,
                             },
                             Err(_) -> None,
                         };
                         diagDiscardSpeculativeWarnings();
+                        ctx.suppressWarnDep <- prevSuppress;
                         let emittedWarn = diagWarnSeq() != wBefore;
                         diagRestoreWarnSeq(wBefore);
                         if (!emittedWarn) {
@@ -3970,15 +3997,18 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                                             None -> false,
                                             Some(rawSig) -> {
                                                 let wSave = diagWarnSeq();
+                                                let prevSuppress = @ctx.suppressWarnDep;
+                                                ctx.suppressWarnDep <- true;
                                                 diagBeginSpeculativeWarnings();
-                                                let expOpt = match expandPolyScheme(ctx, rawSig, noDiagSpan) {
-                                                    Ok(exp0) -> match checkSchemeKinds(ctx, exp0, noDiagSpan) {
+                                                let expOpt = match expandPolyScheme(ctx, rawSig, d.dpos) {
+                                                    Ok(exp0) -> match checkSchemeKinds(ctx, exp0, d.dpos) {
                                                         Ok(()) -> Some(if (mapContains(ctx.taintedTopSet, d.ident)) pinOuterSchemeLocal(exp0) else exp0),
                                                         Err(_) -> None,
                                                     },
                                                     Err(_) -> None,
                                                 };
                                                 diagDiscardSpeculativeWarnings();
+                                                ctx.suppressWarnDep <- prevSuppress;
                                                 let warnDuringExpand = diagWarnSeq() != wSave;
                                                 diagRestoreWarnSeq(wSave);
                                                 if (warnDuringExpand) false

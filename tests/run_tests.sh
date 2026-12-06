@@ -20685,6 +20685,104 @@ if grep -q "deprecateX" "$T83_COR_ERR" || ! grep -q "check=miss " "$T83_COR_ERR"
     exit 1
 fi
 
+# 83m. Real entry file literally named `<check-pkg>` must still be hashed and invalidated on edit
+if [ "$IS_WIN" -eq 0 ]; then
+    T83_SYN="$T83_ROOT/syn_name"
+    mkdir -p "$T83_SYN"
+    cat > "$T83_SYN/<check-pkg>" << 'EOF'
+def main(): Void = ()
+EOF
+    (cd "$T83_SYN" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check "<check-pkg>" >/dev/null 2>&1)
+    cat > "$T83_SYN/<check-pkg>" << 'EOF'
+def main(): Int = "broken"
+EOF
+    if (cd "$T83_SYN" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check "<check-pkg>" >/dev/null 2>&1); then
+        echo "FAIL [p23_literal_check_pkg_filename]: real file named <check-pkg> must not bypass content hashing" >&2
+        exit 1
+    fi
+fi
+
+# 83n. Mutating conceptClean header flag in pkg_*.sdrmeta fails payload SHA-256 integrity check
+T83_HDR_HOME="$T83_ROOT/hdr_home"
+mkdir -p "$T83_HDR_HOME"
+(cd "$T83_PUR/app" && SIDRA_HOME="$T83_HDR_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
+for T83_PF in "$T83_HDR_HOME/cache/proj/sdrmeta"/pkg_*.sdrmeta; do
+    awk -F '\t' 'BEGIN{OFS="\t"} NR==1{$4=($4=="1"?"0":"1")} {print}' "$T83_PF" > "$T83_PF.mut" && mv "$T83_PF.mut" "$T83_PF"
+done
+printf '\n// trigger layer2 lookup\n' >> "$T83_PUR/app/src/main.sdr"
+T83_HDR_ERR="$T83_ROOT/hdr.err"
+(cd "$T83_PUR/app" && SIDRA_HOME="$T83_HDR_HOME" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_83" check >/dev/null 2>"$T83_HDR_ERR")
+if ! grep -q "meta_pkg_hit=0 " "$T83_HDR_ERR"; then
+    echo "FAIL [p23_pkg_header_sha256]: mutating conceptClean header flag must fail integrity check: $(cat "$T83_HDR_ERR")" >&2
+    exit 1
+fi
+
+# 83o. Symlink retargeting to SIDRA_HOME/cache/p with identical bytes invalidates Layer 1 diagnostic classification
+if [ "$IS_WIN" -eq 0 ]; then
+    T83_SYM="$T83_ROOT/sym_diag"
+    T83_SYM_HOME="$T83_ROOT/sym_home"
+    mkdir -p "$T83_SYM/local_dir" "$T83_SYM_HOME/cache/p/fake_pkg"
+    cat > "$T83_SYM/local_dir/entry.sdr" << 'EOF'
+def main(): Void = { let _ = intToI64(1); () }
+EOF
+    cp "$T83_SYM/local_dir/entry.sdr" "$T83_SYM_HOME/cache/p/fake_pkg/entry.sdr"
+    ln -s "$T83_SYM/local_dir/entry.sdr" "$T83_SYM/link.sdr"
+    T83_SYM1="$T83_ROOT/sym1.err"
+    (cd "$T83_SYM" && SIDRA_HOME="$T83_SYM_HOME" "$ABS_SIDRA_83" check link.sdr >/dev/null 2>"$T83_SYM1")
+    if ! grep -q "warning\[deprecated\]" "$T83_SYM1"; then
+        echo "FAIL [p23_sym_initial_warn]: expected deprecation warning for local symlink target" >&2
+        exit 1
+    fi
+    ln -sf "$T83_SYM_HOME/cache/p/fake_pkg/entry.sdr" "$T83_SYM/link.sdr"
+    T83_SYM2="$T83_ROOT/sym2.err"
+    T83_SYM2_NC="$T83_ROOT/sym2_nc.err"
+    (cd "$T83_SYM" && SIDRA_HOME="$T83_SYM_HOME" "$ABS_SIDRA_83" check link.sdr >/dev/null 2>"$T83_SYM2")
+    (cd "$T83_SYM" && SIDRA_HOME="$T83_SYM_HOME" "$ABS_SIDRA_83" check --no-cache link.sdr >/dev/null 2>"$T83_SYM2_NC")
+    if ! cmp -s "$T83_SYM2" "$T83_SYM2_NC"; then
+        echo "FAIL [p23_sym_cache_p_retarget]: symlink retargeting to cache/p with identical bytes must match --no-cache" >&2
+        diff -u "$T83_SYM2_NC" "$T83_SYM2" >&2 || true
+        exit 1
+    fi
+fi
+
+# 83p. Unused-result warning type variable naming is deterministic across cold, Layer 2 warm-edit, and --no-cache
+T83_UR="$T83_ROOT/unused_res_var"
+T83_UR_HOME="$T83_ROOT/ur_home"
+mkdir -p "$T83_UR/dep/src" "$T83_UR/app/src" "$T83_UR_HOME"
+cat > "$T83_UR/dep/sidra.toml" << 'EOF'
+name = "urdep"
+version = "0.1.0"
+EOF
+cat > "$T83_UR/dep/src/lib.sdr" << 'EOF'
+pub def inc(x: Int): Int = x + 1
+EOF
+cat > "$T83_UR/app/sidra.toml" << 'EOF'
+name = "urapp"
+version = "0.1.0"
+entry = "src/main.sdr"
+[deps]
+urdep = { path = "../dep" }
+EOF
+cat > "$T83_UR/app/src/main.sdr" << 'EOF'
+use std.result.Ok
+use urdep.lib.inc
+def main(): Void = {
+    let res = Ok(inc(1));
+    ()
+}
+EOF
+(cd "$T83_UR/app" && SIDRA_HOME="$T83_UR_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
+printf '\n// warm edit\n' >> "$T83_UR/app/src/main.sdr"
+T83_UR_WARM="$T83_ROOT/ur_warm.err"
+T83_UR_NC="$T83_ROOT/ur_nc.err"
+(cd "$T83_UR/app" && SIDRA_HOME="$T83_UR_HOME" "$ABS_SIDRA_83" check >/dev/null 2>"$T83_UR_WARM")
+(cd "$T83_UR/app" && SIDRA_HOME="$T83_UR_HOME" "$ABS_SIDRA_83" check --no-cache >/dev/null 2>"$T83_UR_NC")
+if ! grep -q "warning\[unused-result\]" "$T83_UR_WARM" || ! cmp -s "$T83_UR_WARM" "$T83_UR_NC"; then
+    echo "FAIL [p23_unused_result_stable_tvar]: unused-result warning differed between Layer 2 warm-edit and --no-cache" >&2
+    diff -u "$T83_UR_NC" "$T83_UR_WARM" >&2 || true
+    exit 1
+fi
+
 # sidra cache clean --proj cleans sdrmeta cache cleanly
 T83_CLEAN="$(SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" cache clean --proj)"
 if ! printf '%s\n' "$T83_CLEAN" | grep -q "Cleaned "; then
