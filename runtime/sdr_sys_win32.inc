@@ -653,6 +653,22 @@ int32_t sdr_sys_mkdir(const char *path)
     return -1;
 }
 
+int32_t sdr_sys_mkdir_private_exclusive(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return -1;
+    wchar_t *wp = sdr_utf8_to_wide(path);
+    if (wp == NULL) return -1;
+    BOOL ok = CreateDirectoryW(wp, NULL);
+    free(wp);
+    return ok ? 0 : -1;
+}
+
+char *sdr_sys_readlink(const char *path)
+{
+    (void)path;
+    return NULL;
+}
+
 typedef struct {
     HANDLE hFind;
     WIN32_FIND_DATAW ffd;

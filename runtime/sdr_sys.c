@@ -221,6 +221,34 @@ int32_t sdr_sys_mkdir(const char *path)
     return -1;
 }
 
+int32_t sdr_sys_mkdir_private_exclusive(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return -1;
+    return (mkdir(path, 0700) == 0) ? 0 : -1;
+}
+
+char *sdr_sys_readlink(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return NULL;
+    size_t cap = 256;
+    for (int iter = 0; iter < 8; iter++) {
+        char *buf = (char *)malloc(cap);
+        if (buf == NULL) return NULL;
+        ssize_t n = readlink(path, buf, cap - 1);
+        if (n < 0) {
+            free(buf);
+            return NULL;
+        }
+        if ((size_t)n < cap - 1) {
+            buf[n] = '\0';
+            return buf;
+        }
+        free(buf);
+        cap *= 2;
+    }
+    return NULL;
+}
+
 void *sdr_sys_dir_open(const char *path)
 {
     if (path == NULL) return NULL;

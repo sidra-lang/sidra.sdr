@@ -19944,12 +19944,29 @@ if [ "$IS_WIN" -eq 0 ]; then
     T81_BIN_OK="$TMP_DIR/t81_bin_ok"
     mkdir -p "$T81_BIN_FAIL" "$T81_BIN_TRUNC" "$T81_BIN_EMPTY" "$T81_BIN_BADBODY" "$T81_BIN_WRONGABI" "$T81_BIN_OK"
 
-    # Compile a valid WasmGC module with same export names (`evalUi` + `main`) but Float->Float signature
-    cat > "$TMP_DIR/t81_wrong_abi.sdr" << 'EOF'
-pub def evalUi(x: Float): Float = x + 1.0
-def main(): Void = ()
+    # Compile two valid WasmGC modules with IDENTICAL export & import names/kinds (`pass` + `main`),
+    # differing ONLY in GC struct field type (`Cell Int` = mut i64 vs `Cell Float` = mut f64),
+    # plus an `Int -> Int` vs `Float -> Float` pair, and assert export/import name+kind identity first!
+    cat > "$TMP_DIR/t81_pass_int.sdr" << 'EOF'
+pub def pass(c: Cell Int): Cell Int = c
+pub def main(): Void = ()
 EOF
-    "$SIDRA_BIN" --target wasm-gc --dev -o "$TMP_DIR/t81_wrong_abi.wasm" "$TMP_DIR/t81_wrong_abi.sdr"
+    cat > "$TMP_DIR/t81_pass_float.sdr" << 'EOF'
+pub def pass(c: Cell Float): Cell Float = c
+pub def main(): Void = ()
+EOF
+    "$SIDRA_BIN" --target wasm-gc --dev -o "$TMP_DIR/t81_pass_int.wasm" "$TMP_DIR/t81_pass_int.sdr"
+    "$SIDRA_BIN" --target wasm-gc --dev -o "$TMP_DIR/t81_pass_float.wasm" "$TMP_DIR/t81_pass_float.sdr"
+    node -e '
+const fs = require("fs");
+const m1 = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+const m2 = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const e1 = JSON.stringify(WebAssembly.Module.exports(m1));
+const e2 = JSON.stringify(WebAssembly.Module.exports(m2));
+const i1 = JSON.stringify(WebAssembly.Module.imports(m1));
+const i2 = JSON.stringify(WebAssembly.Module.imports(m2));
+if (e1 !== e2 || i1 !== i2) throw new Error(`Fixture mismatch: ${e1} vs ${e2} / ${i1} vs ${i2}`);
+' "$TMP_DIR/t81_pass_int.wasm" "$TMP_DIR/t81_pass_float.wasm"
 
     cat > "$T81_BIN_FAIL/wasm-opt" << 'EOF'
 #!/bin/sh
@@ -20031,7 +20048,7 @@ for a in "\$@"; do
     if [ "\$prev" = "-o" ]; then out="\$a"; fi
     prev="\$a"
 done
-cp "$TMP_DIR/t81_wrong_abi.wasm" "\$out"
+cp "$TMP_DIR/t81_pass_float.wasm" "\$out"
 exit 0
 EOF
     cat > "$T81_BIN_OK/wasm-opt" << EOF
@@ -20062,7 +20079,11 @@ EOF
     PATH="$T81_BIN_TRUNC:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_trunc.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
     PATH="$T81_BIN_EMPTY:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_empty.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
     PATH="$T81_BIN_BADBODY:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_badbody.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
-    PATH="$T81_BIN_WRONGABI:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_wrongabi.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+    PATH="$T81_BIN_WRONGABI:$PATH" "$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_wrongabi.wasm" "$TMP_DIR/t81_pass_int.sdr"
+    if cmp -s "$TMP_DIR/t81_wrongabi.wasm" "$TMP_DIR/t81_pass_float.wasm"; then
+        echo "FAIL [p24_wasm_opt_gc_struct_abi]: GC struct field mismatch (Cell Float vs Cell Int) was wrongly accepted" >&2
+        exit 1
+    fi
     PATH="$T81_BIN_OK:$PATH" "$SIDRA_BIN" --target wasm-gc --dev -o "$TMP_DIR/t81_ok_dev.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
 
     # Pre-create 0600 output file to verify permissions are preserved across atomic wasm-opt publish
@@ -20074,19 +20095,58 @@ EOF
     T81_HOOK_CHECK="$(node --input-type=module -e '
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-const [m1, m2, m3, m4, m5, m6, wOkRel] = process.argv.slice(1);
+const [m1, m2, m3, m4, m6, wOkRel] = process.argv.slice(1);
 const a = await import(pathToFileURL(m1).href);
 const b = await import(pathToFileURL(m2).href);
 const c = await import(pathToFileURL(m3).href);
 const d = await import(pathToFileURL(m4).href);
-const e = await import(pathToFileURL(m5).href);
 const f = await import(pathToFileURL(m6).href);
 const raw = fs.readFileSync(wOkRel);
 const hasMarker = raw.includes(Buffer.from("soptOK!"));
 const modeOct = (fs.statSync(wOkRel).mode & 0o777).toString(8);
-console.log(`${a.evalUi(5n)}|${b.evalUi(5n)}|${c.evalUi(5n)}|${d.evalUi(5n)}|${e.evalUi(5n)}|${f.evalUi(5n)}|${hasMarker}|${modeOct}`);
-' "$TMP_DIR/t81_fail.mjs" "$TMP_DIR/t81_trunc.mjs" "$TMP_DIR/t81_empty.mjs" "$TMP_DIR/t81_badbody.mjs" "$TMP_DIR/t81_wrongabi.mjs" "$TMP_DIR/t81_ok_rel.mjs" "$TMP_DIR/t81_ok_rel.wasm")"
-    assert_eq "p24_wasm_opt_fallback_and_perms" "1750|1750|1750|1750|1750|1750|true|600" "$(printf '%s\n' "$T81_HOOK_CHECK" | tail -n 1)"
+console.log(`${a.evalUi(5n)}|${b.evalUi(5n)}|${c.evalUi(5n)}|${d.evalUi(5n)}|${f.evalUi(5n)}|${hasMarker}|${modeOct}`);
+' "$TMP_DIR/t81_fail.mjs" "$TMP_DIR/t81_trunc.mjs" "$TMP_DIR/t81_empty.mjs" "$TMP_DIR/t81_badbody.mjs" "$TMP_DIR/t81_ok_rel.mjs" "$TMP_DIR/t81_ok_rel.wasm")"
+    assert_eq "p24_wasm_opt_fallback_and_perms" "1750|1750|1750|1750|1750|true|600" "$(printf '%s\n' "$T81_HOOK_CHECK" | tail -n 1)"
+
+    # Verify dangling relative symlink output preserves the symlink and writes the target file,
+    # and a symlink loop fails cleanly without replacing the symlink.
+    T81_SYM_DIR="$TMP_DIR/t81_sym_dir"
+    mkdir -p "$T81_SYM_DIR"
+    ln -s "artifact.wasm" "$T81_SYM_DIR/alias.wasm"
+    "$SIDRA_BIN" --target wasm-gc --dev -o "$T81_SYM_DIR/alias.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+    if [ ! -L "$T81_SYM_DIR/alias.wasm" ] || [ ! -s "$T81_SYM_DIR/artifact.wasm" ]; then
+        echo "FAIL [p24_dangling_symlink_preserved]: expected alias.wasm symlink preserved and artifact.wasm created" >&2
+        exit 1
+    fi
+    ln -s "loop_b.wasm" "$T81_SYM_DIR/loop_a.wasm"
+    ln -s "loop_a.wasm" "$T81_SYM_DIR/loop_b.wasm"
+    if "$SIDRA_BIN" --target wasm-gc --dev -o "$T81_SYM_DIR/loop_a.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr" >/dev/null 2>&1; then
+        echo "FAIL [p24_symlink_loop_rejected]: expected symlink loop output to fail" >&2
+        exit 1
+    fi
+    if [ ! -L "$T81_SYM_DIR/loop_a.wasm" ]; then
+        echo "FAIL [p24_symlink_loop_preserved]: symlink loop was overwritten" >&2
+        exit 1
+    fi
+
+    # Verify exclusive private mkdir primitive rejects existing directory without adopting or deleting its contents
+    cat > "$TMP_DIR/t81_excl_dir.sdr" << 'EOF'
+extern "sdr_sys_mkdir_private_exclusive" def c_mkdir_excl(path: String): Int32
+use std.str.intToStr
+use sys.env.argAt
+def main(): Void = {
+    let dir = argAt(1);
+    let r1 = i32ToInt(c_mkdir_excl(dir));
+    let r2 = i32ToInt(c_mkdir_excl(dir));
+    printLn(intToStr(r1) + "|" + intToStr(r2))
+}
+EOF
+    T81_EXCL_TARGET="$TMP_DIR/t81_excl_probe"
+    T81_EXCL_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t81_excl_dir.sdr" -- "$T81_EXCL_TARGET")"
+    assert_eq "p24_mkdir_private_exclusive" "0|-1" "$T81_EXCL_OUT"
+    T81_EXCL_MODE="$(node -e 'const fs=require("fs"); console.log((fs.statSync(process.argv[1]).mode & 0o777).toString(8));' "$T81_EXCL_TARGET")"
+    assert_eq "p24_mkdir_private_exclusive_mode" "700" "$T81_EXCL_MODE"
+    rmdir "$T81_EXCL_TARGET"
 
     # Verify atomic publish failure (read-only parent dir) preserves previous valid output byte-for-byte
     if [ "$(id -u)" -ne 0 ]; then
