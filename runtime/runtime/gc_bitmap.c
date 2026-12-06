@@ -2528,6 +2528,13 @@ const uint64_t *gc_thread_sched_word_ptr(void)
     return (self != NULL) ? &self->sched_word : NULL;
 }
 
+bool gc_thread_is_blocking(void)
+{
+    gc_thread_t *self = _tls_thread;
+    if (self == NULL) return false;
+    return __atomic_load_n(&self->state, __ATOMIC_RELAXED) == THR_BLOCKED;
+}
+
 uint64_t gc_stw_epoch(void)
 {
     return __atomic_load_n(&_gc_stw_epoch, __ATOMIC_ACQUIRE);
@@ -6678,6 +6685,15 @@ static void mark_all_roots_locked(bool is_major)
             uintptr_t rw = load_raw_stack_word(reg_base + i * sizeof(uintptr_t));
             if (rw != 0) {
                 try_mark_root_ptr_push(rw, &sp);
+            }
+        }
+        for (gc_host_saved_block_t *sb = t->saved_blocks; sb != NULL; sb = sb->prev) {
+            uintptr_t sb_reg_base = (uintptr_t)&sb->safepoint_regs;
+            for (size_t i = 0; i < reg_count; i++) {
+                uintptr_t rw = load_raw_stack_word(sb_reg_base + i * sizeof(uintptr_t));
+                if (rw != 0) {
+                    try_mark_root_ptr_push(rw, &sp);
+                }
             }
         }
         if (sp > 0) drain_mark_stack(&sp);

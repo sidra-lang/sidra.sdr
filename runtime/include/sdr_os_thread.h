@@ -36,6 +36,7 @@ static inline void sdr_mutex_lock(sdr_mutex_t *m) { AcquireSRWLockExclusive(m); 
 static inline void sdr_mutex_unlock(sdr_mutex_t *m) { ReleaseSRWLockExclusive(m); }
 
 static inline void sdr_cond_init(sdr_cond_t *c) { InitializeConditionVariable(c); }
+static inline void sdr_cond_init_monotonic(sdr_cond_t *c) { InitializeConditionVariable(c); }
 static inline void sdr_cond_destroy(sdr_cond_t *c) { (void)c; }
 static inline void sdr_cond_wait(sdr_cond_t *c, sdr_mutex_t *m)
 {
@@ -45,6 +46,10 @@ static inline bool sdr_cond_timedwait_ms(sdr_cond_t *c, sdr_mutex_t *m, uint32_t
 {
     BOOL ok = SleepConditionVariableSRW(c, m, (DWORD)timeout_ms, 0);
     return (!ok && GetLastError() == ERROR_TIMEOUT);
+}
+static inline bool sdr_cond_timedwait_mono_ms(sdr_cond_t *c, sdr_mutex_t *m, uint32_t timeout_ms)
+{
+    return sdr_cond_timedwait_ms(c, m, timeout_ms);
 }
 static inline void sdr_cond_signal(sdr_cond_t *c) { WakeConditionVariable(c); }
 static inline void sdr_cond_broadcast(sdr_cond_t *c) { WakeAllConditionVariable(c); }
@@ -172,16 +177,57 @@ static inline void sdr_mutex_lock(sdr_mutex_t *m) { pthread_mutex_lock(m); }
 static inline void sdr_mutex_unlock(sdr_mutex_t *m) { pthread_mutex_unlock(m); }
 
 static inline void sdr_cond_init(sdr_cond_t *c) { pthread_cond_init(c, NULL); }
+static inline void sdr_cond_init_monotonic(sdr_cond_t *c)
+{
+#if defined(__APPLE__)
+    pthread_cond_init(c, NULL);
+#else
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) == 0) {
+        (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        if (pthread_cond_init(c, &attr) != 0) {
+            pthread_cond_init(c, NULL);
+        }
+        pthread_condattr_destroy(&attr);
+    } else {
+        pthread_cond_init(c, NULL);
+    }
+#endif
+}
 static inline void sdr_cond_destroy(sdr_cond_t *c) { pthread_cond_destroy(c); }
 static inline void sdr_cond_wait(sdr_cond_t *c, sdr_mutex_t *m) { pthread_cond_wait(c, m); }
 static inline bool sdr_cond_timedwait_ms(sdr_cond_t *c, sdr_mutex_t *m, uint32_t timeout_ms)
 {
+#if defined(__APPLE__)
+    struct timespec rel;
+    rel.tv_sec = (time_t)(timeout_ms / 1000u);
+    rel.tv_nsec = (long)((timeout_ms % 1000u) * 1000000u);
+    return pthread_cond_timedwait_relative_np(c, m, &rel) == ETIMEDOUT;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     int64_t total_ns = (int64_t)ts.tv_nsec + (int64_t)timeout_ms * 1000000LL;
     ts.tv_sec += (time_t)(total_ns / 1000000000LL);
     ts.tv_nsec = (long)(total_ns % 1000000000LL);
     return pthread_cond_timedwait(c, m, &ts) == ETIMEDOUT;
+#endif
+}
+/* Must only be called on a condition variable initialized via sdr_cond_init_monotonic(). */
+static inline bool sdr_cond_timedwait_mono_ms(sdr_cond_t *c, sdr_mutex_t *m, uint32_t timeout_ms)
+{
+#if defined(__APPLE__)
+    struct timespec rel;
+    rel.tv_sec = (time_t)(timeout_ms / 1000u);
+    rel.tv_nsec = (long)((timeout_ms % 1000u) * 1000000u);
+    return pthread_cond_timedwait_relative_np(c, m, &rel) == ETIMEDOUT;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t total_ns = (int64_t)ts.tv_nsec + (int64_t)timeout_ms * 1000000LL;
+    ts.tv_sec += (time_t)(total_ns / 1000000000LL);
+    ts.tv_nsec = (long)(total_ns % 1000000000LL);
+    return pthread_cond_timedwait(c, m, &ts) == ETIMEDOUT;
+#endif
 }
 static inline void sdr_cond_signal(sdr_cond_t *c) { pthread_cond_signal(c); }
 static inline void sdr_cond_broadcast(sdr_cond_t *c) { pthread_cond_broadcast(c); }

@@ -254,10 +254,10 @@ def main(): Void = {
         () -> await(t0) + await(t1),
         () -> await(t2) + await(t3)
     );
-    chanClose(ch);
-    let closedNone = match chanRecv(ch) { Some(_) -> false, None -> true };
     let consVal = await(consumer);
     let mvVal = mvarTake(mv);
+    chanClose(ch);
+    let closedNone = match chanRecv(ch) { Some(_) -> false, None -> true };
     let actCount = await(actorCall(act, (st) -> {
         let n = cellNew(0);
         let cur = cellNew(cellGet(st));
@@ -626,6 +626,7 @@ use sys.ffi.{fnPtrRaw, fnPtrTyped}
 use sys.time.sleepMs
 
 extern "gc_collect_major" def gcCollectMajor(): Void
+extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
 extern "san_call_cb_i64" def c_call_cb(cb: Ptr, x: Int): Int
 
 pub extern "san_sidra_cb" def sidraCb(x: Int): Int = {
@@ -645,8 +646,9 @@ def main(): Void = {
     let u = spawn(() -> { mvarPut(gate, 1); mvarPut(gate, 2); mvarPut(gate, 3); 4 });
     let s1 = await(u) + await(b1) + await(b2) + await(b3);
     if (s1 != 10) panic("bad elastic sum");
+    if (i32ToInt(poolWorkerCount()) <= 2) panic("expected elastic scale-up > 2");
 
-    // 2. C->Sidra->C callback (token 2 gc_host_leave) under concurrent Major GC
+    // 2. C->Sidra->C callback (token 2 gc_host_leave + saved_blocks root scan) under concurrent Major GC
     let gcTask = spawn(() -> {
         let i = cell 0;
         while (@i < 6) {
@@ -680,15 +682,26 @@ def main(): Void = {
     actorStop(router);
     if (r != 42) panic("bad router r");
 
-    // 4. Let excess elastic workers retire cleanly via gc_thread_detach under ASan/TSan
-    sleepMs(120);
+    // 4. Verify excess elastic workers actually retire via gc_thread_detach back to core P=2
+    let waits = cell 0;
+    while (@waits < 60 && i32ToInt(poolWorkerCount()) > 2) {
+        sleepMs(20);
+        waits <- @waits + 1
+    };
+    if (i32ToInt(poolWorkerCount()) != 2) {
+        panic("excess elastic workers failed to retire under sanitizer: " + intToStr(i32ToInt(poolWorkerCount())))
+    };
     printLn("SAN_CONC_ELASTIC_OK")
 }
 EOF
 "$SIDRA_BIN" -e -O1 -o "$TMP_DIR/san_conc_elastic.ll" "$TMP_DIR/san_conc_elastic.sdr"
-"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_conc_elastic.ll" -x none \
+sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/" "$TMP_DIR/san_conc_elastic.ll" \
+    > "$TMP_DIR/san_conc_elastic_asan.ll"
+sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_conc_elastic.ll" \
+    > "$TMP_DIR/san_conc_elastic_tsan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_conc_elastic_asan.ll" -x none \
     "$TMP_DIR/asan_ffi_helper.o" "$TMP_DIR/libsidra_rt_asan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_conc_elastic_asan"
-"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_conc_elastic.ll" -x none \
+"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_conc_elastic_tsan.ll" -x none \
     "$TMP_DIR/tsan_ffi_helper.o" "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_conc_elastic_tsan"
 
 OUT_EL_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \

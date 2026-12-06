@@ -35,6 +35,7 @@ void gc_leave_idle(void);
 #define GC_SCHED_STATE_PARKED  2u
 #define GC_SCHED_STATE_IDLE    3u
 const uint64_t *gc_thread_sched_word_ptr(void);
+bool gc_thread_is_blocking(void);
 uint64_t gc_stw_epoch(void);
 bool gc_stw_is_requested(void);
 

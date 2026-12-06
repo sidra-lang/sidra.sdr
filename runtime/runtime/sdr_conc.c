@@ -619,7 +619,7 @@ static void cond_timedwait_idle_slot_gc_safe(
     sdr_cond_t *cv, sdr_mutex_t *mu, pool_worker_slot_t *slot, uint32_t timeout_ms)
 {
     gc_enter_idle();
-    (void)sdr_cond_timedwait_ms(cv, mu, timeout_ms);
+    (void)sdr_cond_timedwait_mono_ms(cv, mu, timeout_ms);
     slot->idle = false;
     if (_pool_idle_count > 0) _pool_idle_count--;
     sdr_mutex_unlock(mu);
@@ -691,6 +691,16 @@ static void *pool_worker_main(void *arg)
     return NULL;
 }
 
+static void pool_reset_monitor_samples_locked(int64_t now_ns)
+{
+    for (int32_t i = 0; i < _pool_max_workers; i++) {
+        _worker_slots[i].mon_has_sample = false;
+        _worker_slots[i].mon_pop_seq_seen = 0;
+        _worker_slots[i].mon_saw_block_in_stall = false;
+    }
+    _pool_last_pop_ns = now_ns;
+}
+
 /* Detached, non-GC-attached starvation monitor: never touches GC heap or task roots. */
 static void *pool_monitor_main(void *arg)
 {
@@ -715,6 +725,7 @@ static void *pool_monitor_main(void *arg)
             _mon_awake = true;
             poll_ms = 2u;
             prev_stw_epoch = gc_stw_epoch();
+            pool_reset_monitor_samples_locked(sdr_sys_time_mono_ns());
         }
         if (__atomic_load_n(&_pool_shutting_down, __ATOMIC_ACQUIRE) != 0) {
             _mon_awake = false;
@@ -724,11 +735,9 @@ static void *pool_monitor_main(void *arg)
         uint64_t cur_stw_epoch = gc_stw_epoch();
         if (gc_stw_is_requested() || cur_stw_epoch != prev_stw_epoch) {
             prev_stw_epoch = cur_stw_epoch;
-            for (int32_t i = 0; i < _pool_max_workers; i++) {
-                _worker_slots[i].mon_has_sample = false;
-            }
+            pool_reset_monitor_samples_locked(sdr_sys_time_mono_ns());
             poll_ms = 2u;
-            (void)sdr_cond_timedwait_ms(&_mon_cv, &_pool_mu, poll_ms);
+            (void)sdr_cond_timedwait_mono_ms(&_mon_cv, &_pool_mu, poll_ms);
             continue;
         }
 
@@ -788,6 +797,16 @@ static void *pool_monitor_main(void *arg)
             }
         }
 
+        /* Re-verify no STW started during the slot scan before acting on observed epochs */
+        uint64_t post_stw_epoch = gc_stw_epoch();
+        if (gc_stw_is_requested() || post_stw_epoch != cur_stw_epoch) {
+            prev_stw_epoch = post_stw_epoch;
+            pool_reset_monitor_samples_locked(sdr_sys_time_mono_ns());
+            poll_ms = 2u;
+            (void)sdr_cond_timedwait_mono_ms(&_mon_cv, &_pool_mu, poll_ms);
+            continue;
+        }
+
         effective_active += _pool_idle_count;
 
         int32_t to_spawn = 0;
@@ -842,7 +861,7 @@ static void *pool_monitor_main(void *arg)
         if (__atomic_load_n(&_pool_shutting_down, __ATOMIC_ACQUIRE) == 0 &&
             _pool_q_head != NULL &&
             _pool_workers_total < _pool_max_workers) {
-            (void)sdr_cond_timedwait_ms(&_mon_cv, &_pool_mu, poll_ms);
+            (void)sdr_cond_timedwait_mono_ms(&_mon_cv, &_pool_mu, poll_ms);
         }
     }
     sdr_mutex_unlock(&_pool_mu);
@@ -882,6 +901,9 @@ static void pool_init_once(void)
         abort();
     }
 
+    sdr_cond_init_monotonic(&_pool_work_cv);
+    sdr_cond_init_monotonic(&_mon_cv);
+
     sdr_mutex_lock(&_pool_mu);
     _pool_core_workers = core;
     _pool_max_workers = max_w;
@@ -898,24 +920,15 @@ static void pool_init_once(void)
     }
     sdr_mutex_unlock(&_pool_mu);
 
-    int32_t started = 0;
     for (int32_t i = 0; i < core; i++) {
-        if (core_slots[i] != NULL &&
-            sdr_thread_create(NULL, pool_worker_main, core_slots[i], true) == 0) {
-            started++;
-        } else if (core_slots[i] != NULL) {
-            sdr_mutex_lock(&_pool_mu);
-            pool_release_starting_slot_locked(core_slots[i]);
-            _pool_stat_spawn_failures++;
-            sdr_mutex_unlock(&_pool_mu);
+        if (core_slots[i] == NULL ||
+            sdr_thread_create(NULL, pool_worker_main, core_slots[i], true) != 0) {
+            free(core_slots);
+            fprintf(stderr, "Failed to spawn Sidra core worker thread\n");
+            abort();
         }
     }
     free(core_slots);
-
-    if (started == 0) {
-        fprintf(stderr, "Failed to spawn Sidra worker thread\n");
-        abort();
-    }
 
     if (max_w > core) {
         sdr_mutex_lock(&_pool_mu);
@@ -923,11 +936,8 @@ static void pool_init_once(void)
         _mon_awake = true;
         sdr_mutex_unlock(&_pool_mu);
         if (sdr_thread_create(NULL, pool_monitor_main, NULL, true) != 0) {
-            sdr_mutex_lock(&_pool_mu);
-            _mon_started = false;
-            _mon_awake = false;
-            _pool_stat_spawn_failures++;
-            sdr_mutex_unlock(&_pool_mu);
+            fprintf(stderr, "Failed to spawn Sidra pool monitor thread\n");
+            abort();
         }
     }
 }
@@ -983,11 +993,12 @@ void *sdr_task_await(void *task_handle)
         return res;
     }
 
-    /* Policy I: ONLY compute pool workers may self-help `t` itself if `t` is still TASK_QUEUED
-     * and within recursion depth budget. Non-pool threads (main, Actor, host) never run tasks inline. */
+    /* Policy I: ONLY compute pool workers may self-help `t` itself if `t` is still TASK_QUEUED.
+     * Cap inline self-help depth when additional workers exist; if strictly single-threaded
+     * (`_pool_max_workers <= 1`), continue inline so deep fork-join chains cannot deadlock. */
     if (_tls_is_pool_worker &&
         t->state == TASK_QUEUED &&
-        _tls_self_help_depth < SDR_MAX_SELF_HELP_DEPTH) {
+        (_pool_max_workers <= 1 || _tls_self_help_depth < SDR_MAX_SELF_HELP_DEPTH)) {
         pool_unlink_locked(t);
         t->state = TASK_RUNNING;
         t->active_refs++;
@@ -1079,7 +1090,12 @@ void sdr_task_wait_any64(void *mut_arr_ptr, int64_t count, int64_t timeout_ms)
 
 void sdr_conc_sleep_ms(int32_t ms)
 {
-    sdr_conc_sleep_ms64((int64_t)ms);
+    if (ms <= 0) return;
+    if (gc_thread_is_blocking()) {
+        sdr_sys_sleep_ms((int64_t)ms);
+    } else {
+        sdr_conc_sleep_ms64((int64_t)ms);
+    }
 }
 
 /* ============================================================================

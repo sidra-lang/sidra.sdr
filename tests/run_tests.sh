@@ -18989,9 +18989,21 @@ def main(): Void = {
     let sum1 = await(unblocker) + await(b1) + await(b2) + await(b3) + await(b4);
     if (sum1 != 200) panic("bad starvation sum: " + intToStr(sum1));
 
-    // 2. Deterministic Router Actor non-hijack proof (await AND untimed waitAny)
+    // 2. Deterministic Router Actor non-hijack proof (await AND untimed waitAny slow paths)
+    // First saturate ALL P=2 workers in a strictly bounded check, then enqueue poisonTask so it is
+    // guaranteed to sit in _pool_q while Router awaits fastReply / fastReply2!
+    let satGate = mvarEmpty();
+    let satEntered = atomicNew(0);
+    let s1 = spawn(() -> { let _ = atomicAdd(satEntered, 1); mvarTake(satGate) });
+    let s2 = spawn(() -> { let _ = atomicAdd(satEntered, 1); mvarTake(satGate) });
+    while (atomicLoad(satEntered) < 2) {
+        sleepMs(1)
+    };
     let poisonGate = mvarEmpty();
-    let fastGate = mvarEmpty();
+    let fastGate1 = mvarEmpty();
+    let fastGate2 = mvarEmpty();
+    let routerReady1 = mvarEmpty();
+    let routerReady2 = mvarEmpty();
     let poisonTask = spawn(() -> {
         let v = mvarTake(poisonGate);
         v + 1
@@ -18999,20 +19011,28 @@ def main(): Void = {
     let helper = actorSpawn(() -> 0);
     let router = actorSpawn(() -> 0);
 
-    // Ask router to await an actorCall reply while poisonTask is queued/blocked on poisonGate.
-    // main ONLY releases poisonGate AFTER router finishes! If router hijacked poisonTask, this deadlocks.
-    let fastReply = actorCall(helper, (_) -> mvarTake(fastGate));
+    let fastReply1 = actorCall(helper, (_) -> mvarTake(fastGate1));
+    let fastReply2 = actorCall(helper, (_) -> mvarTake(fastGate2));
     let routerDone = actorCall(router, (_) -> {
-        let r1 = await(fastReply);
-        let fastReply2 = actorCall(helper, (_) -> 55);
+        mvarPut(routerReady1, 1);
+        let r1 = await(fastReply1);
+        mvarPut(routerReady2, 1);
         let (ready, _) = waitAny([fastReply2], 1, -1);
         r1 + listLen(ready) + await(fastReply2)
     });
-    mvarPut(fastGate, 44);
+    let _ = mvarTake(routerReady1);
+    sleepMs(5);
+    mvarPut(fastGate1, 44);
+    let _ = mvarTake(routerReady2);
+    sleepMs(5);
+    mvarPut(fastGate2, 55);
     let routerRes = await(routerDone);
     if (routerRes != 100) panic("bad router non-hijack res: " + intToStr(routerRes));
     mvarPut(poisonGate, 9);
+    mvarPut(satGate, 1);
+    mvarPut(satGate, 2);
     if (await(poisonTask) != 10) panic("bad poisonTask res");
+    let _ = await(s1) + await(s2);
     actorStop(router);
     actorStop(helper);
 
@@ -19063,23 +19083,15 @@ EOF
 T78_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 SIDRA_POOL_IDLE_MS=60 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78_conc_elastic_and_safe_await.sdr")"
 assert_eq "conc_elastic_and_safe_await" "conc_elastic_safe_await_ok" "$T78_OUT"
 
-# 78b. Fragmented 1ms waitAny rescue (P=1, W_max=4) & strict P=W_max=1 nested par self-help
+# 78b. Fragmented 1ms waitAny rescue in a fresh cold process (P=1, W_max=4)
 cat > "$TMP_DIR/t78b_conc_fragmented_and_p1.sdr" << 'EOF'
-use std.conc.{spawn, await, par, waitAny}
+use std.conc.{spawn, await, waitAny}
 use std.list.listLen
 use std.str.intToStr
 
-def parFib(n: Int): Int =
-    if (n <= 1) n
-    else {
-        let (a, b) = par(() -> parFib(n - 1), () -> parFib(n - 2));
-        a + b
-    }
+extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
 
 def main(): Void = {
-    let fibRes = parFib(10);
-    if (fibRes != 55) panic("bad p1 parFib: " + intToStr(fibRes));
-
     let outer = spawn(() -> {
         let inner = spawn(() -> 777);
         let done = cell false;
@@ -19090,6 +19102,9 @@ def main(): Void = {
         await(inner)
     });
     if (await(outer) != 777) panic("bad fragmented waitAny rescue");
+    if (i32ToInt(poolWorkerCount()) < 2) {
+        panic("expected stall-rescue compensation worker, got count=" + intToStr(i32ToInt(poolWorkerCount())))
+    };
     printLn("conc_p1_fragmented_ok")
 }
 EOF
@@ -19097,7 +19112,7 @@ T78B_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=4 "$SIDRA_BIN" run --dev --no-cach
 assert_eq "conc_fragmented_short_wait_rescue" "conc_p1_fragmented_ok" "$T78B_OUT"
 
 cat > "$TMP_DIR/t78c_p1_wmax1_par.sdr" << 'EOF'
-use std.conc.{par}
+use std.conc.{spawn, await, par}
 use std.str.intToStr
 
 def parFib(n: Int): Int =
@@ -19107,8 +19122,13 @@ def parFib(n: Int): Int =
         a + b
     }
 
+def deepSpawnChain(depth: Int): Int =
+    if (depth <= 0) 1
+    else await(spawn(() -> deepSpawnChain(depth - 1) + 1))
+
 def main(): Void = {
     if (parFib(12) != 144) panic("bad wmax1 parFib");
+    if (deepSpawnChain(40) != 41) panic("bad wmax1 deepSpawnChain");
     printLn("conc_p1_wmax1_par_ok")
 }
 EOF
