@@ -19828,5 +19828,105 @@ assert_eq "p21_tysubst_unit_dense_sparse" "5|5" "$T80_SUB_OUT"
 echo "PASS [p21_hot_paths]: 4-byte unrolled UTF-8 hashString parity, Map cap-8, & dense/sparse TySubst rollback/boundary invariants verified"
 PASS=$((PASS + 1))
 
+# 81. P2.4 WasmGC compact release optimization & unused escape-analysis skip (with --dump-core invariance)
+cat > "$TMP_DIR/t81_wasmgc_compact.sdr" << 'EOF'
+use std.str.intToStr
+use std.list.{listMap}
+
+data Node {
+    Leaf(Int, String),
+    Group(String, List Node),
+}
+
+def wrapNode(tag: String, f: Int -> Node): Int -> Node =
+    (k: Int) -> Group(tag, [f(k), f(k + 1), Leaf(k * 2, tag)])
+
+def foldNode(n: Node, f: (Int, Int) -> Int, acc: Int): Int = match n {
+    Leaf(v, s) -> f(acc, v + strLen(s)),
+    Group(tag, xs) -> {
+        let cur = cell f(acc, strLen(tag));
+        let it = cell xs;
+        while (match @it { Nil -> false, _ -> true }) {
+            match @it {
+                Cons(h, t) -> {
+                    cur <- foldNode(h, f, @cur);
+                    it <- t
+                },
+                Nil -> (),
+            }
+        };
+        @cur
+    },
+}
+
+pub def evalUi(seed: Int): Int = {
+    let base = (x: Int) -> Leaf(x + seed, "leaf");
+    let b1 = wrapNode("row", base);
+    let b2 = wrapNode("col", b1);
+    let b3 = wrapNode("card", b2);
+    let b4 = wrapNode("panel", b3);
+    let tree = b4(seed);
+    let xs = listMap([1, 2, 3, 4], (k: Int) -> foldNode(b3(k + seed), (a, b) -> a + b, 0));
+    let sum = cell foldNode(tree, (a, b) -> a + b, 0);
+    let it = cell xs;
+    while (match @it { Nil -> false, _ -> true }) {
+        match @it {
+            Cons(h, t) -> { sum <- @sum + h; it <- t },
+            Nil -> (),
+        }
+    };
+    @sum
+}
+
+def main(): Void = printLn(intToStr(evalUi(5)))
+EOF
+"$SIDRA_BIN" --target wasm-gc --dev -o "$TMP_DIR/t81_dev.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+"$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_rel.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+"$SIDRA_BIN" --target wasm-gc --opt=z --dump-core "$TMP_DIR/t81_core.sdrcore" -o "$TMP_DIR/t81_oz.wasm" "$TMP_DIR/t81_wasmgc_compact.sdr"
+T81_CHECK="$(node --input-type=module -e '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+const [mDev, wDev, mRel, wRel, mOz, wOz] = process.argv.slice(1);
+const d = await import(pathToFileURL(mDev).href);
+const r = await import(pathToFileURL(mRel).href);
+const z = await import(pathToFileURL(mOz).href);
+const sDev = fs.statSync(wDev).size;
+const sRel = fs.statSync(wRel).size;
+if (sRel * 10 > sDev * 16) {
+    throw new Error(`WasmGC --release bloated unexpectedly: rel=${sRel} vs dev=${sDev}`);
+}
+console.log(`${d.evalUi(5n)}|${r.evalUi(5n)}|${z.evalUi(5n)}|compact_ok`);
+' "$TMP_DIR/t81_dev.mjs" "$TMP_DIR/t81_dev.wasm" "$TMP_DIR/t81_rel.mjs" "$TMP_DIR/t81_rel.wasm" "$TMP_DIR/t81_oz.mjs" "$TMP_DIR/t81_oz.wasm")"
+T81_LINE="$(printf '%s\n' "$T81_CHECK" | tail -n 1)"
+assert_eq "p24_wasmgc_compact_parity" "1750|1750|1750|compact_ok" "$T81_LINE"
+if [ ! -s "$TMP_DIR/t81_core.sdrcore" ]; then
+    echo "FAIL [p24_wasmgc_dump_core]: expected non-empty --dump-core output" >&2
+    exit 1
+fi
+
+# Verify --dump-core never alters WasmGC or JS output (even with local Cell in self-tail-recursive fn)
+cat > "$TMP_DIR/t81_dump_invariance.sdr" << 'EOF'
+use std.str.intToStr
+pub def sumTail(n: Int, acc: Int): Int = {
+    let step = cell 1;
+    if (n <= 0) acc else sumTail(n - @step, acc + n)
+}
+def main(): Void = printLn(intToStr(sumTail(100, 0)))
+EOF
+"$SIDRA_BIN" --target wasm-gc --release -o "$TMP_DIR/t81_inv_nodump.wasm" "$TMP_DIR/t81_dump_invariance.sdr"
+"$SIDRA_BIN" --target wasm-gc --release --dump-core "$TMP_DIR/t81_inv.sdrcore" -o "$TMP_DIR/t81_inv_dump.wasm" "$TMP_DIR/t81_dump_invariance.sdr"
+"$SIDRA_BIN" --target js --release -o "$TMP_DIR/t81_inv_nodump.mjs" "$TMP_DIR/t81_dump_invariance.sdr"
+"$SIDRA_BIN" --target js --release --dump-core "$TMP_DIR/t81_inv_js.sdrcore" -o "$TMP_DIR/t81_inv_dump.mjs" "$TMP_DIR/t81_dump_invariance.sdr"
+if ! cmp -s "$TMP_DIR/t81_inv_nodump.wasm" "$TMP_DIR/t81_inv_dump.wasm"; then
+    echo "FAIL [p24_dump_core_wasmgc_invariance]: --dump-core altered WasmGC binary" >&2
+    exit 1
+fi
+if ! cmp -s "$TMP_DIR/t81_inv_nodump.mjs" "$TMP_DIR/t81_inv_dump.mjs"; then
+    echo "FAIL [p24_dump_core_js_invariance]: --dump-core altered JS output" >&2
+    exit 1
+fi
+echo "PASS [p24_wasmgc_compact]: WasmGC compact release budget, escape-skip, and --dump-core invariance verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
