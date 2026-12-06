@@ -1,0 +1,1640 @@
+// Build-path incremental caching (`build_cache`):
+// 1. Compact string-pooled binary codec for mode-erased typed `Form`s & purity summaries (`#sdrbuild-v1`).
+// 2. Program interface & qualified-file fingerprinters for intra-package per-module build caching.
+// 3. Structural Core CGU bucket fingerprinter & `.ref` mapping for pre-emit CGU `.o` reuse.
+
+use std.control.{forEach, any, all}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listLen, listMap}
+use std.vec.{Vec, vecLen, vecGetOr, vecToList}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
+use std.bytes.{
+    Bytes, bytesNew, bytesWithCap, bytesLen, bytesPushByte, bytesPushStr, bytesToString
+}
+use std.str.{intToStr, strJoin, strStartsWith, strEndsWith}
+use std.sha256.sha256Hex
+use sys.fs.{readFile, writeFile, removeFile, mkdirAll, fileExists, renameFile}
+use pkg.currentPid
+use std.path.{pathDirname, pathJoin}
+use ast.{
+    Span, MkSpan, Visibility, VisPublic, VisPrivate,
+    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
+    ConstraintSpec, MkConstraint, Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    UnOp, UnNot, UnNeg, UnBitNot,
+    VarDecl, MkVarDecl,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    MatchArm, MkMatchArm, EnsuresClause, MkEnsuresClause, FnContract, MkFnContract,
+    Form, MkForm, Expr,
+    ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply, ExAbs,
+    ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry, ExContract, ExLoopContract,
+    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDepWarn,
+    Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
+    Def, sortUniqueStrings
+}
+use diag.{SourceFile, MkSourceFile, diagGetFile}
+use infer.{AdtInfo, VariantInfo, ConceptInfo, explicitFnSigFromAbs, formHasContractSpec}
+use core.ir.{
+    CoreProgram, FunDef, GlobalValDef, ExternDef, ClosureSpec, TaggedTerm, CoreArm,
+    Term, TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
+    TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
+    TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    EscapeInfo, AllocStrategy, ScopeStack, ScopeScratch, ScopeFree,
+    ScopedAllocKind, ScalarArray, PointerArray, RawBytes, CopiedString,
+    ScopedAllocPlan, ContainerCell, ContainerGroup, ContainerPlan,
+    RegionVariantLayout, ScopeRegion
+}
+
+def gBuildCacheTmpSeq: Cell Int = cell 0
+
+def writeFileAtomicBuild(dstPath: String, content: String): Void = {
+    let dir = pathDirname(dstPath);
+    match mkdirAll(dir) {
+        Err(_) -> (),
+        Ok(()) -> {
+            let seq = @gBuildCacheTmpSeq;
+            gBuildCacheTmpSeq <- seq + 1;
+            let tmpPath = dstPath + ".tmp." + intToStr(currentPid()) + "." + intToStr(seq);
+            match writeFile(tmpPath, content) {
+                Err(_) -> { let _ = removeFile(tmpPath); () },
+                Ok(()) ->
+                    match renameFile(tmpPath, dstPath) {
+                        Ok(_) -> (),
+                        Err(_) -> { let _ = removeFile(tmpPath); () },
+                    },
+            }
+        },
+    }
+}
+
+// ============================================================================
+// Compact Binary Writer & Checked Reader (String-Pooled)
+// ============================================================================
+
+data BinWriter {
+    bwBuf: Bytes,
+    bwPool: Map String Int,
+    bwStrsRev: Cell (List String),
+    bwStrCnt: Cell Int,
+    bwFidMap: Map Int Int,
+    bwOk: Cell Bool,
+}
+
+def newBinWriter(fidMap: Map Int Int): BinWriter = BinWriter {
+    bwBuf: bytesWithCap(4096),
+    bwPool: mapNew(),
+    bwStrsRev: cell Nil,
+    bwStrCnt: cell 0,
+    bwFidMap: fidMap,
+    bwOk: cell true,
+}
+
+def putUvarintBytes(b: Bytes, v0: Int): Void = {
+    let v = cell v0;
+    let done = cell false;
+    while (!@done) {
+        let cur = @v;
+        let lo = cur & 127;
+        let hi = cur >>> 7;
+        if (hi == 0) {
+            bytesPushByte(b, lo);
+            done <- true
+        } else {
+            bytesPushByte(b, lo | 128);
+            v <- hi
+        }
+    }
+}
+
+def putI64Bytes(b: Bytes, v: Int): Void = {
+    bytesPushByte(b, v & 255);
+    bytesPushByte(b, (v >>> 8) & 255);
+    bytesPushByte(b, (v >>> 16) & 255);
+    bytesPushByte(b, (v >>> 24) & 255);
+    bytesPushByte(b, (v >>> 32) & 255);
+    bytesPushByte(b, (v >>> 40) & 255);
+    bytesPushByte(b, (v >>> 48) & 255);
+    bytesPushByte(b, (v >>> 56) & 255)
+}
+
+def putTag(w: BinWriter, tag: Int): Void = bytesPushByte(w.bwBuf, tag)
+def putBool(w: BinWriter, b: Bool): Void = bytesPushByte(w.bwBuf, if (b) 1 else 0)
+def putUvarint(w: BinWriter, v: Int): Void = putUvarintBytes(w.bwBuf, v)
+def putI64(w: BinWriter, v: Int): Void = putI64Bytes(w.bwBuf, v)
+
+def internStr(w: BinWriter, s: String): Int =
+    match mapGet(w.bwPool, s) {
+        Some(idx) -> idx,
+        None -> {
+            let idx = @w.bwStrCnt;
+            w.bwStrCnt <- idx + 1;
+            mapInsert(w.bwPool, s, idx);
+            w.bwStrsRev <- Cons(s, @w.bwStrsRev);
+            idx
+        },
+    }
+
+def putSym(w: BinWriter, s: String): Void = putUvarint(w, internStr(w, s))
+
+def putList(w: BinWriter, xs: List a, f: a -> Void): Void = {
+    putUvarint(w, listLen(xs));
+    forEach(xs, f)
+}
+
+def putOpt(w: BinWriter, o: Option a, f: a -> Void): Void = match o {
+    None -> putTag(w, 0),
+    Some(x) -> { putTag(w, 1); f(x) },
+}
+
+def putSpan(w: BinWriter, sp: Span): Void = {
+    let localFid =
+        if (sp.fileId == 0) 0
+        else match mapGet(w.bwFidMap, sp.fileId) {
+            Some(lf) -> lf,
+            None -> {
+                w.bwOk <- false;
+                0
+            },
+        };
+    putUvarint(w, localFid);
+    putUvarint(w, if (sp.start >= 0) sp.start else 0);
+    putUvarint(w, if (sp.end >= 0) sp.end else 0)
+}
+
+def putType(w: BinWriter, ty: Type): Void = match ty {
+    TyVoid -> putTag(w, 0),
+    TyVar(v) -> { putTag(w, 1); putSym(w, v) },
+    TyCon(c) -> { putTag(w, 2); putSym(w, c) },
+    TyArr(m, ps, r) -> { putTag(w, 3); putType(w, m); putList(w, ps, p -> putType(w, p)); putType(w, r) },
+    TyTuple(es) -> { putTag(w, 4); putList(w, es, e -> putType(w, e)) },
+    TyComp(b, a) -> { putTag(w, 5); putType(w, b); putType(w, a) },
+}
+
+def putConstraint(w: BinWriter, c: ConstraintSpec): Void = {
+    putSym(w, c.conceptName);
+    putList(w, c.typeArgs, t -> putType(w, t))
+}
+
+def putScheme(w: BinWriter, scm: Scheme): Void = match scm {
+    ScmMono(t) -> { putTag(w, 0); putType(w, t) },
+    ScmPoly(vs, t) -> { putTag(w, 1); putList(w, vs, v -> putSym(w, v)); putType(w, t) },
+    ScmPolyConstrained(vs, cs, t) -> {
+        putTag(w, 2);
+        putList(w, vs, v -> putSym(w, v));
+        putList(w, cs, c -> putConstraint(w, c));
+        putType(w, t)
+    },
+    ScmSlot -> putTag(w, 3),
+}
+
+def putVarDecl(w: BinWriter, vd: VarDecl): Void = {
+    putSym(w, vd.vname);
+    putScheme(w, vd.vscm)
+}
+
+def putLit(w: BinWriter, lit: Lit): Void = match lit {
+    LitInt(v) -> { putTag(w, 0); putI64(w, v) },
+    LitInt32(v) -> { putTag(w, 1); putI64(w, v) },
+    LitInt64(v) -> { putTag(w, 2); putI64(w, v) },
+    LitPendingInt(raw, v, o) -> {
+        putTag(w, 3);
+        putSym(w, raw);
+        putI64(w, v);
+        putOpt(w, o, n -> putI64(w, n))
+    },
+    LitFloat(f) -> { putTag(w, 4); putI64(w, floatToBits64(f)) },
+    LitFloat32(f) -> { putTag(w, 5); putI64(w, f32ToBits32(f)) },
+    LitChar(c) -> { putTag(w, 6); putI64(w, c) },
+    LitStr(s) -> { putTag(w, 7); putSym(w, s) },
+    LitBool(b) -> { putTag(w, 8); putBool(w, b) },
+    LitUnit -> putTag(w, 9),
+}
+
+def binOpCode(op: BinOp): Int = match op {
+    OpAdd -> 0, OpSub -> 1, OpMul -> 2, OpDiv -> 3, OpRem -> 4,
+    OpAnd -> 5, OpOr -> 6, OpBitAnd -> 7, OpBitOr -> 8, OpBitXor -> 9,
+    OpShl -> 10, OpShr -> 11, OpUshr -> 12,
+    OpEq -> 13, OpNe -> 14, OpLt -> 15, OpLe -> 16, OpGt -> 17, OpGe -> 18,
+}
+
+def unOpCode(op: UnOp): Int = match op {
+    UnNot -> 0, UnNeg -> 1, UnBitNot -> 2,
+}
+
+def putPattern(w: BinWriter, pat: Pattern): Void = match pat {
+    PatVar(nm, sp) -> { putTag(w, 0); putSym(w, nm); putSpan(w, sp) },
+    PatWild -> putTag(w, 1),
+    PatLit(l) -> { putTag(w, 2); putLit(w, l) },
+    PatTuple(ps) -> { putTag(w, 3); putList(w, ps, p -> putPattern(w, p)) },
+    PatCtor(cn, ps) -> { putTag(w, 4); putSym(w, cn); putList(w, ps, p -> putPattern(w, p)) },
+    PatStruct(sn, fs) -> {
+        putTag(w, 5);
+        putSym(w, sn);
+        putList(w, fs, ((fnm, fp, fsp, fpun)) -> {
+            putSym(w, fnm);
+            putPattern(w, fp);
+            putSpan(w, fsp);
+            putBool(w, fpun)
+        })
+    },
+}
+
+def putFnContract(w: BinWriter, fc: FnContract): Void = {
+    putList(w, fc.fcRequires, ((sp, f)) -> { putSpan(w, sp); putForm(w, f) });
+    putList(w, fc.fcEnsures, (ec: EnsuresClause) -> {
+        putOpt(w, ec.ecBind, b -> putSym(w, b));
+        putSpan(w, ec.ecBindSpan);
+        putSpan(w, ec.ecSpan);
+        putForm(w, ec.ecExpr)
+    });
+    putList(w, fc.fcDecreases, ((sp, f)) -> { putSpan(w, sp); putForm(w, f) })
+}
+
+def putForm(w: BinWriter, f: Form): Void = {
+    putSpan(w, f.pos);
+    putScheme(w, f.ty);
+    putOpt(w, f.annot, a -> putScheme(w, a));
+    match f.node {
+        ExLit(l) -> { putTag(w, 0); putLit(w, l) },
+        ExVar(nm) -> { putTag(w, 1); putSym(w, nm) },
+        ExTuple(es) -> { putTag(w, 2); putList(w, es, e -> putForm(w, e)) },
+        ExStructInit(sn, fs) -> {
+            putTag(w, 3);
+            putSym(w, sn);
+            putList(w, fs, ((fnm, fe)) -> { putSym(w, fnm); putForm(w, fe) })
+        },
+        ExList(es) -> { putTag(w, 4); putList(w, es, e -> putForm(w, e)) },
+        ExBlock(es) -> { putTag(w, 5); putList(w, es, e -> putForm(w, e)) },
+        ExApply(fnF, args) -> { putTag(w, 6); putForm(w, fnF); putList(w, args, a -> putForm(w, a)) },
+        ExAbs(ps, rt, body) -> {
+            putTag(w, 7);
+            putList(w, ps, p -> putVarDecl(w, p));
+            putOpt(w, rt, t -> putType(w, t));
+            putForm(w, body)
+        },
+        ExBin(op, l, r) -> { putTag(w, 8); putTag(w, binOpCode(op)); putForm(w, l); putForm(w, r) },
+        ExUn(op, e) -> { putTag(w, 9); putTag(w, unOpCode(op)); putForm(w, e) },
+        ExLet(vd, v, b) -> { putTag(w, 10); putVarDecl(w, vd); putForm(w, v); putForm(w, b) },
+        ExIf(c, t, e) -> { putTag(w, 11); putForm(w, c); putForm(w, t); putForm(w, e) },
+        ExWhile(c, b) -> { putTag(w, 12); putForm(w, c); putForm(w, b) },
+        ExMatch(sc, arms) -> {
+            putTag(w, 13);
+            putForm(w, sc);
+            putList(w, arms, (a: MatchArm) -> {
+                putPattern(w, a.pat);
+                putOpt(w, a.guard, g -> putForm(w, g));
+                putForm(w, a.body)
+            })
+        },
+        ExField(e, fld) -> { putTag(w, 14); putForm(w, e); putSym(w, fld) },
+        ExTry(e) -> { putTag(w, 15); putForm(w, e) },
+        ExContract(fc, b) -> { putTag(w, 16); putFnContract(w, fc); putForm(w, b) },
+        ExLoopContract(invs, decs, b) -> {
+            putTag(w, 17);
+            putList(w, invs, ((sp, x)) -> { putSpan(w, sp); putForm(w, x) });
+            putList(w, decs, ((sp, x)) -> { putSpan(w, sp); putForm(w, x) });
+            putForm(w, b)
+        },
+    }
+}
+
+data BinReader {
+    brData: String,
+    brLen: Int,
+    brPos: Cell Int,
+    brOk: Cell Bool,
+    brStrs: MutArray String,
+    brStrLen: Int,
+    brFidMap: MutArray Int,
+    brFidLen: Int,
+}
+
+def getByte(r: BinReader): Int = {
+    let p = @r.brPos;
+    if (p < r.brLen) {
+        r.brPos <- p + 1;
+        strByteAt(r.brData, p)
+    } else {
+        r.brOk <- false;
+        0
+    }
+}
+
+def getUvarint(r: BinReader): Int = {
+    let res = cell 0;
+    let shift = cell 0;
+    let done = cell false;
+    while (!@done && @r.brOk) {
+        let b = getByte(r);
+        let sh = @shift;
+        if (sh > 56) {
+            r.brOk <- false;
+            done <- true
+        } else {
+            res <- @res | ((b & 127) << sh);
+            if ((b & 128) == 0) done <- true
+            else shift <- sh + 7
+        }
+    };
+    @res
+}
+
+def getI64(r: BinReader): Int = {
+    let p = @r.brPos;
+    if (p + 8 <= r.brLen) {
+        let d = r.brData;
+        let b0 = strByteAt(d, p);
+        let b1 = strByteAt(d, p + 1);
+        let b2 = strByteAt(d, p + 2);
+        let b3 = strByteAt(d, p + 3);
+        let b4 = strByteAt(d, p + 4);
+        let b5 = strByteAt(d, p + 5);
+        let b6 = strByteAt(d, p + 6);
+        let b7 = strByteAt(d, p + 7);
+        r.brPos <- p + 8;
+        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+            | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+    } else {
+        r.brOk <- false;
+        0
+    }
+}
+
+def getBool(r: BinReader): Bool = {
+    let b = getByte(r);
+    if (b == 0) false
+    else if (b == 1) true
+    else { r.brOk <- false; false }
+}
+
+def getSym(r: BinReader): String = {
+    let idx = getUvarint(r);
+    if (idx >= 0 && idx < r.brStrLen) arrayGet(r.brStrs, idx)
+    else { r.brOk <- false; "" }
+}
+
+def getList(r: BinReader, f: () -> a): List a = {
+    let n = getUvarint(r);
+    if (n < 0 || n > 1000000) {
+        r.brOk <- false;
+        Nil
+    } else {
+        let rev = cell Nil;
+        let i = cell 0;
+        while (@i < n && @r.brOk) {
+            rev <- Cons(f(), @rev);
+            i <- @i + 1
+        };
+        listRev(@rev)
+    }
+}
+
+def getOpt(r: BinReader, f: () -> a): Option a = {
+    let tag = getByte(r);
+    if (tag == 0) None
+    else if (tag == 1) Some(f())
+    else { r.brOk <- false; None }
+}
+
+def getSpan(r: BinReader): Span = {
+    let localFid = getUvarint(r);
+    let st = getUvarint(r);
+    let en = getUvarint(r);
+    let fid =
+        if (localFid == 0) 0
+        else if (localFid > 0 && localFid <= r.brFidLen) arrayGet(r.brFidMap, localFid - 1)
+        else { r.brOk <- false; 0 };
+    MkSpan { fileId: fid, start: st, end: en }
+}
+
+def getType(r: BinReader): Type = {
+    let tag = getByte(r);
+    if (tag == 0) TyVoid
+    else if (tag == 1) TyVar(getSym(r))
+    else if (tag == 2) TyCon(getSym(r))
+    else if (tag == 3) {
+        let m = getType(r);
+        let ps = getList(r, () -> getType(r));
+        let ret = getType(r);
+        TyArr(m, ps, ret)
+    } else if (tag == 4) TyTuple(getList(r, () -> getType(r)))
+    else if (tag == 5) {
+        let b = getType(r);
+        let a = getType(r);
+        TyComp(b, a)
+    } else { r.brOk <- false; TyVoid }
+}
+
+def getConstraint(r: BinReader): ConstraintSpec = {
+    let cn = getSym(r);
+    let ts = getList(r, () -> getType(r));
+    MkConstraint { conceptName: cn, typeArgs: ts }
+}
+
+def getScheme(r: BinReader): Scheme = {
+    let tag = getByte(r);
+    if (tag == 0) ScmMono(getType(r))
+    else if (tag == 1) {
+        let vs = getList(r, () -> getSym(r));
+        let t = getType(r);
+        ScmPoly(vs, t)
+    } else if (tag == 2) {
+        let vs = getList(r, () -> getSym(r));
+        let cs = getList(r, () -> getConstraint(r));
+        let t = getType(r);
+        ScmPolyConstrained(vs, cs, t)
+    } else if (tag == 3) ScmSlot
+    else { r.brOk <- false; ScmSlot }
+}
+
+def getVarDecl(r: BinReader): VarDecl = {
+    let nm = getSym(r);
+    let scm = getScheme(r);
+    MkVarDecl { vname: nm, vscm: scm }
+}
+
+def getLit(r: BinReader): Lit = {
+    let tag = getByte(r);
+    if (tag == 0) LitInt(getI64(r))
+    else if (tag == 1) LitInt32(getI64(r))
+    else if (tag == 2) LitInt64(getI64(r))
+    else if (tag == 3) {
+        let raw = getSym(r);
+        let v = getI64(r);
+        let o = getOpt(r, () -> getI64(r));
+        LitPendingInt(raw, v, o)
+    } else if (tag == 4) LitFloat(bits64ToFloat(getI64(r)))
+    else if (tag == 5) LitFloat32(bits32ToF32(getI64(r)))
+    else if (tag == 6) LitChar(getI64(r))
+    else if (tag == 7) LitStr(getSym(r))
+    else if (tag == 8) LitBool(getBool(r))
+    else if (tag == 9) LitUnit
+    else { r.brOk <- false; LitUnit }
+}
+
+def decodeBinOp(r: BinReader, code: Int): BinOp =
+    if (code == 0) OpAdd else if (code == 1) OpSub else if (code == 2) OpMul
+    else if (code == 3) OpDiv else if (code == 4) OpRem else if (code == 5) OpAnd
+    else if (code == 6) OpOr else if (code == 7) OpBitAnd else if (code == 8) OpBitOr
+    else if (code == 9) OpBitXor else if (code == 10) OpShl else if (code == 11) OpShr
+    else if (code == 12) OpUshr else if (code == 13) OpEq else if (code == 14) OpNe
+    else if (code == 15) OpLt else if (code == 16) OpLe else if (code == 17) OpGt
+    else if (code == 18) OpGe else { r.brOk <- false; OpAdd }
+
+def decodeUnOp(r: BinReader, code: Int): UnOp =
+    if (code == 0) UnNot else if (code == 1) UnNeg else if (code == 2) UnBitNot
+    else { r.brOk <- false; UnNot }
+
+def getPattern(r: BinReader): Pattern = {
+    let tag = getByte(r);
+    if (tag == 0) {
+        let nm = getSym(r);
+        let sp = getSpan(r);
+        PatVar(nm, sp)
+    } else if (tag == 1) PatWild
+    else if (tag == 2) PatLit(getLit(r))
+    else if (tag == 3) PatTuple(getList(r, () -> getPattern(r)))
+    else if (tag == 4) {
+        let cn = getSym(r);
+        let ps = getList(r, () -> getPattern(r));
+        PatCtor(cn, ps)
+    } else if (tag == 5) {
+        let sn = getSym(r);
+        let fs = getList(r, () -> {
+            let fnm = getSym(r);
+            let fp = getPattern(r);
+            let fsp = getSpan(r);
+            let fpun = getBool(r);
+            (fnm, fp, fsp, fpun)
+        });
+        PatStruct(sn, fs)
+    } else { r.brOk <- false; PatWild }
+}
+
+def getFnContract(r: BinReader): FnContract = {
+    let reqs = getList(r, () -> { let sp = getSpan(r); let f = getForm(r); (sp, f) });
+    let enss = getList(r, () -> {
+        let b = getOpt(r, () -> getSym(r));
+        let bsp = getSpan(r);
+        let sp = getSpan(r);
+        let ex = getForm(r);
+        MkEnsuresClause { ecBind: b, ecBindSpan: bsp, ecSpan: sp, ecExpr: ex }
+    });
+    let decs = getList(r, () -> { let sp = getSpan(r); let f = getForm(r); (sp, f) });
+    MkFnContract { fcRequires: reqs, fcEnsures: enss, fcDecreases: decs }
+}
+
+def getForm(r: BinReader): Form = {
+    let sp = getSpan(r);
+    let ty = getScheme(r);
+    let ann = getOpt(r, () -> getScheme(r));
+    let tag = getByte(r);
+    let node =
+        if (tag == 0) ExLit(getLit(r))
+        else if (tag == 1) ExVar(getSym(r))
+        else if (tag == 2) ExTuple(getList(r, () -> getForm(r)))
+        else if (tag == 3) {
+            let sn = getSym(r);
+            let fs = getList(r, () -> { let fnm = getSym(r); let fe = getForm(r); (fnm, fe) });
+            ExStructInit(sn, fs)
+        } else if (tag == 4) ExList(getList(r, () -> getForm(r)))
+        else if (tag == 5) ExBlock(getList(r, () -> getForm(r)))
+        else if (tag == 6) {
+            let fnF = getForm(r);
+            let args = getList(r, () -> getForm(r));
+            ExApply(fnF, args)
+        } else if (tag == 7) {
+            let ps = getList(r, () -> getVarDecl(r));
+            let rt = getOpt(r, () -> getType(r));
+            let body = getForm(r);
+            ExAbs(ps, rt, body)
+        } else if (tag == 8) {
+            let op = decodeBinOp(r, getByte(r));
+            let l = getForm(r);
+            let rr = getForm(r);
+            ExBin(op, l, rr)
+        } else if (tag == 9) {
+            let op = decodeUnOp(r, getByte(r));
+            let e = getForm(r);
+            ExUn(op, e)
+        } else if (tag == 10) {
+            let vd = getVarDecl(r);
+            let v = getForm(r);
+            let b = getForm(r);
+            ExLet(vd, v, b)
+        } else if (tag == 11) {
+            let c = getForm(r);
+            let t = getForm(r);
+            let e = getForm(r);
+            ExIf(c, t, e)
+        } else if (tag == 12) {
+            let c = getForm(r);
+            let b = getForm(r);
+            ExWhile(c, b)
+        } else if (tag == 13) {
+            let sc = getForm(r);
+            let arms = getList(r, () -> {
+                let p = getPattern(r);
+                let g = getOpt(r, () -> getForm(r));
+                let b = getForm(r);
+                MkMatchArm { pat: p, guard: g, body: b }
+            });
+            ExMatch(sc, arms)
+        } else if (tag == 14) {
+            let e = getForm(r);
+            let fld = getSym(r);
+            ExField(e, fld)
+        } else if (tag == 15) ExTry(getForm(r))
+        else if (tag == 16) {
+            let fc = getFnContract(r);
+            let b = getForm(r);
+            ExContract(fc, b)
+        } else if (tag == 17) {
+            let invs = getList(r, () -> { let lsp = getSpan(r); let lf = getForm(r); (lsp, lf) });
+            let decs = getList(r, () -> { let lsp = getSpan(r); let lf = getForm(r); (lsp, lf) });
+            let b = getForm(r);
+            ExLoopContract(invs, decs, b)
+        } else {
+            r.brOk <- false;
+            ExLit(LitUnit)
+        };
+    MkForm { pos: sp, ty: ty, annot: ann, node: node }
+}
+
+// ============================================================================
+// Build-Path Typed-Def Cache File I/O (`#sdrbuild-v1`)
+// ============================================================================
+
+pub data CachedBuildDef {
+    cbdIdent: String,
+    cbdIsImpure: Bool,
+    cbdCallees: List String,
+    cbdForm: Form,
+}
+
+def splitHeaderAndBodyBc(raw: String): Option (String, String) = {
+    let n = strLen(raw);
+    let i = cell 0;
+    let found = cell (-1);
+    while (@i < n && @found < 0) {
+        if (strByteAt(raw, @i) == 10) found <- @i else i <- @i + 1
+    };
+    let nl = @found;
+    if (nl < 0) None
+    else Some((strSlice(raw, 0, nl), strSlice(raw, nl + 1, n)))
+}
+
+def splitTabFieldsBc(line: String): List String = {
+    let n = strLen(line);
+    let rev = cell Nil;
+    let start = cell 0;
+    let i = cell 0;
+    while (@i <= n) {
+        if (@i == n || strByteAt(line, @i) == 9) {
+            rev <- Cons(strSlice(line, @start, @i), @rev);
+            start <- @i + 1
+        };
+        i <- @i + 1
+    };
+    listRev(@rev)
+}
+
+def buildCachePayloadSha(keyHex: String, cCleanStr: String, payload: String): String =
+    sha256Hex("sdrbuild-v1\t" + keyHex + "\t" + cCleanStr + "\n" + payload)
+
+def spanAllowed(sp: Span, allowedFids: Map Int Bool): Bool =
+    sp.fileId == 0 || mapContains(allowedFids, sp.fileId)
+
+def patSpansAllowed(p: Pattern, allowedFids: Map Int Bool): Bool = match p {
+    PatVar(_, sp) -> spanAllowed(sp, allowedFids),
+    PatWild -> true,
+    PatLit(_) -> true,
+    PatTuple(ps) -> all(ps, x -> patSpansAllowed(x, allowedFids)),
+    PatCtor(_, ps) -> all(ps, x -> patSpansAllowed(x, allowedFids)),
+    PatStruct(_, fs) -> all(fs, ((_, fp, fsp, _)) -> spanAllowed(fsp, allowedFids) && patSpansAllowed(fp, allowedFids)),
+}
+
+pub def formAllSpansAllowed(f: Form, allowedFids: Map Int Bool): Bool =
+    spanAllowed(f.pos, allowedFids) && match f.node {
+        ExLit(_) -> true,
+        ExVar(_) -> true,
+        ExTuple(es) -> all(es, e -> formAllSpansAllowed(e, allowedFids)),
+        ExStructInit(_, fs) -> all(fs, ((_, fe)) -> formAllSpansAllowed(fe, allowedFids)),
+        ExList(es) -> all(es, e -> formAllSpansAllowed(e, allowedFids)),
+        ExBlock(es) -> all(es, e -> formAllSpansAllowed(e, allowedFids)),
+        ExApply(fnF, args) -> formAllSpansAllowed(fnF, allowedFids) && all(args, a -> formAllSpansAllowed(a, allowedFids)),
+        ExAbs(_, _, body) -> formAllSpansAllowed(body, allowedFids),
+        ExBin(_, l, r) -> formAllSpansAllowed(l, allowedFids) && formAllSpansAllowed(r, allowedFids),
+        ExUn(_, e) -> formAllSpansAllowed(e, allowedFids),
+        ExLet(_, v, b) -> formAllSpansAllowed(v, allowedFids) && formAllSpansAllowed(b, allowedFids),
+        ExIf(c, t, e) -> formAllSpansAllowed(c, allowedFids) && formAllSpansAllowed(t, allowedFids) && formAllSpansAllowed(e, allowedFids),
+        ExWhile(c, b) -> formAllSpansAllowed(c, allowedFids) && formAllSpansAllowed(b, allowedFids),
+        ExMatch(sc, arms) ->
+            formAllSpansAllowed(sc, allowedFids)
+            && all(arms, (a: MatchArm) ->
+                patSpansAllowed(a.pat, allowedFids)
+                && match a.guard { None -> true, Some(g) -> formAllSpansAllowed(g, allowedFids) }
+                && formAllSpansAllowed(a.body, allowedFids)
+            ),
+        ExField(e, _) -> formAllSpansAllowed(e, allowedFids),
+        ExTry(e) -> formAllSpansAllowed(e, allowedFids),
+        ExContract(fc, b) ->
+            all(fc.fcRequires, ((sp, x)) -> spanAllowed(sp, allowedFids) && formAllSpansAllowed(x, allowedFids))
+            && all(fc.fcEnsures, (ec: EnsuresClause) ->
+                spanAllowed(ec.ecBindSpan, allowedFids)
+                && spanAllowed(ec.ecSpan, allowedFids)
+                && formAllSpansAllowed(ec.ecExpr, allowedFids)
+            )
+            && all(fc.fcDecreases, ((sp, x)) -> spanAllowed(sp, allowedFids) && formAllSpansAllowed(x, allowedFids))
+            && formAllSpansAllowed(b, allowedFids),
+        ExLoopContract(invs, decs, b) ->
+            all(invs, ((sp, x)) -> spanAllowed(sp, allowedFids) && formAllSpansAllowed(x, allowedFids))
+            && all(decs, ((sp, x)) -> spanAllowed(sp, allowedFids) && formAllSpansAllowed(x, allowedFids))
+            && formAllSpansAllowed(b, allowedFids),
+    }
+
+pub def writeBuildCacheFile(
+    cachePath: String,
+    keyHex: String,
+    conceptClean: Bool,
+    sortedFids: List Int,
+    defs: List CachedBuildDef
+): Void = {
+    let fidMap: Map Int Int = mapNew();
+    let idx = cell 1;
+    forEach(sortedFids, fid -> {
+        mapInsert(fidMap, fid, @idx);
+        idx <- @idx + 1
+    });
+    let w = newBinWriter(fidMap);
+    putList(w, defs, (d: CachedBuildDef) -> {
+        putSym(w, d.cbdIdent);
+        putBool(w, d.cbdIsImpure);
+        putList(w, d.cbdCallees, c -> putSym(w, c));
+        putForm(w, d.cbdForm)
+    });
+    if (@w.bwOk) {
+        let poolBuf = bytesWithCap(1024);
+        let strs = listRev(@w.bwStrsRev);
+        putUvarintBytes(poolBuf, @w.bwStrCnt);
+        forEach(strs, s -> {
+            putUvarintBytes(poolBuf, strLen(s));
+            bytesPushStr(poolBuf, s)
+        });
+        bytesPushStr(poolBuf, bytesToString(w.bwBuf));
+        let payload = bytesToString(poolBuf);
+        let cCleanStr = if (conceptClean) "1" else "0";
+        let payloadSha = buildCachePayloadSha(keyHex, cCleanStr, payload);
+        let hdr = "#sdrbuild-v1\t" + keyHex + "\t" + payloadSha + "\t" + cCleanStr + "\n";
+        writeFileAtomicBuild(cachePath, hdr + payload)
+    }
+}
+
+pub def tryReadBuildCacheFile(
+    cachePath: String,
+    expectedKey: String,
+    sortedFids: List Int
+): Option (Bool, List CachedBuildDef) =
+    match readFile(cachePath) {
+        Err(_) -> None,
+        Ok(raw) -> match splitHeaderAndBodyBc(raw) {
+            None -> None,
+            Some((hdr, payload)) -> match splitTabFieldsBc(hdr) {
+                Cons("#sdrbuild-v1", Cons(keyGot, Cons(payloadSha, Cons(cCleanStr, Nil))))
+                    if (keyGot == expectedKey
+                        && strLen(payloadSha) == 64
+                        && (cCleanStr == "0" || cCleanStr == "1")
+                        && buildCachePayloadSha(keyGot, cCleanStr, payload) == payloadSha) -> {
+                    let nFids = listLen(sortedFids);
+                    let fidArr = arrayNew(nFids, 0);
+                    let fi = cell 0;
+                    forEach(sortedFids, fid -> {
+                        arraySet(fidArr, @fi, fid);
+                        fi <- @fi + 1
+                    });
+                    let r0 = BinReader {
+                        brData: payload,
+                        brLen: strLen(payload),
+                        brPos: cell 0,
+                        brOk: cell true,
+                        brStrs: arrayNew(0, ""),
+                        brStrLen: 0,
+                        brFidMap: fidArr,
+                        brFidLen: nFids,
+                    };
+                    let strCnt = getUvarint(r0);
+                    if (!@r0.brOk || strCnt < 0 || strCnt > 2000000) None
+                    else {
+                        let strs = arrayNew(strCnt, "");
+                        let si = cell 0;
+                        while (@si < strCnt && @r0.brOk) {
+                            let slen = getUvarint(r0);
+                            let p = @r0.brPos;
+                            if (slen < 0 || p + slen > r0.brLen) {
+                                r0.brOk <- false
+                            } else {
+                                arraySet(strs, @si, strSlice(payload, p, p + slen));
+                                r0.brPos <- p + slen
+                            };
+                            si <- @si + 1
+                        };
+                        if (!@r0.brOk) None
+                        else {
+                            let r = BinReader {
+                                brData: payload,
+                                brLen: r0.brLen,
+                                brPos: r0.brPos,
+                                brOk: r0.brOk,
+                                brStrs: strs,
+                                brStrLen: strCnt,
+                                brFidMap: fidArr,
+                                brFidLen: nFids,
+                            };
+                            let defs = getList(r, () -> {
+                                let id = getSym(r);
+                                let imp = getBool(r);
+                                let cs = getList(r, () -> getSym(r));
+                                let fm = getForm(r);
+                                CachedBuildDef { cbdIdent: id, cbdIsImpure: imp, cbdCallees: cs, cbdForm: fm }
+                            });
+                            if (@r.brOk && @r.brPos == r.brLen) Some((cCleanStr == "1", defs))
+                            else None
+                        }
+                    }
+                },
+                _ -> None,
+            },
+        },
+    }
+
+// ============================================================================
+// Program Interface & Qualified-File Fingerprinters (Intra-Package Cache)
+// ============================================================================
+
+def hashStr(b: Bytes, s: String): Void = {
+    putUvarintBytes(b, strLen(s));
+    bytesPushStr(b, s)
+}
+
+def hashType(b: Bytes, ty: Type): Void = match ty {
+    TyVoid -> bytesPushByte(b, 0),
+    TyVar(v) -> { bytesPushByte(b, 1); hashStr(b, v) },
+    TyCon(c) -> { bytesPushByte(b, 2); hashStr(b, c) },
+    TyArr(m, ps, r) -> {
+        bytesPushByte(b, 3);
+        hashType(b, m);
+        putUvarintBytes(b, listLen(ps));
+        forEach(ps, p -> hashType(b, p));
+        hashType(b, r)
+    },
+    TyTuple(es) -> {
+        bytesPushByte(b, 4);
+        putUvarintBytes(b, listLen(es));
+        forEach(es, e -> hashType(b, e))
+    },
+    TyComp(x, y) -> { bytesPushByte(b, 5); hashType(b, x); hashType(b, y) },
+}
+
+def hashConstraint(b: Bytes, c: ConstraintSpec): Void = {
+    hashStr(b, c.conceptName);
+    putUvarintBytes(b, listLen(c.typeArgs));
+    forEach(c.typeArgs, t -> hashType(b, t))
+}
+
+def hashScheme(b: Bytes, scm: Scheme): Void = match scm {
+    ScmMono(t) -> { bytesPushByte(b, 0); hashType(b, t) },
+    ScmPoly(vs, t) -> {
+        bytesPushByte(b, 1);
+        putUvarintBytes(b, listLen(vs));
+        forEach(vs, v -> hashStr(b, v));
+        hashType(b, t)
+    },
+    ScmPolyConstrained(vs, cs, t) -> {
+        bytesPushByte(b, 2);
+        putUvarintBytes(b, listLen(vs));
+        forEach(vs, v -> hashStr(b, v));
+        putUvarintBytes(b, listLen(cs));
+        forEach(cs, c -> hashConstraint(b, c));
+        hashType(b, t)
+    },
+    ScmSlot -> bytesPushByte(b, 3),
+}
+
+def hashVis(b: Bytes, v: Visibility): Void =
+    bytesPushByte(b, match v { VisPublic -> 1, VisPrivate -> 0 })
+
+def hashAttrs(b: Bytes, attrs: List DefAttr): Void = {
+    putUvarintBytes(b, listLen(attrs));
+    forEach(attrs, a -> match a {
+        AttrExport(o) -> {
+            bytesPushByte(b, 0);
+            match o {
+                None -> bytesPushByte(b, 0),
+                Some(s) -> { bytesPushByte(b, 1); hashStr(b, s) },
+            }
+        },
+        AttrCtor(p) -> { bytesPushByte(b, 1); putI64Bytes(b, p) },
+        AttrCStruct -> bytesPushByte(b, 2),
+        AttrVerified -> bytesPushByte(b, 3),
+        AttrOpaque -> bytesPushByte(b, 4),
+        AttrDepWarn(_, s1, s2, s3) -> {
+            bytesPushByte(b, 5);
+            hashStr(b, s1);
+            hashStr(b, s2);
+            hashStr(b, s3)
+        },
+    })
+}
+
+def hashLit(b: Bytes, lit: Lit): Void = match lit {
+    LitInt(v) -> { bytesPushByte(b, 0); putI64Bytes(b, v) },
+    LitInt32(v) -> { bytesPushByte(b, 1); putI64Bytes(b, v) },
+    LitInt64(v) -> { bytesPushByte(b, 2); putI64Bytes(b, v) },
+    LitPendingInt(raw, v, o) -> {
+        bytesPushByte(b, 3);
+        hashStr(b, raw);
+        putI64Bytes(b, v);
+        match o { None -> bytesPushByte(b, 0), Some(n) -> { bytesPushByte(b, 1); putI64Bytes(b, n) } }
+    },
+    LitFloat(f) -> { bytesPushByte(b, 4); putI64Bytes(b, floatToBits64(f)) },
+    LitFloat32(f) -> { bytesPushByte(b, 5); putI64Bytes(b, f32ToBits32(f)) },
+    LitChar(c) -> { bytesPushByte(b, 6); putI64Bytes(b, c) },
+    LitStr(s) -> { bytesPushByte(b, 7); hashStr(b, s) },
+    LitBool(x) -> { bytesPushByte(b, 8); bytesPushByte(b, if (x) 1 else 0) },
+    LitUnit -> bytesPushByte(b, 9),
+}
+
+def hashPatternNoSpan(b: Bytes, p: Pattern): Void = match p {
+    PatVar(nm, _) -> { bytesPushByte(b, 0); hashStr(b, nm) },
+    PatWild -> bytesPushByte(b, 1),
+    PatLit(l) -> { bytesPushByte(b, 2); hashLit(b, l) },
+    PatTuple(ps) -> { bytesPushByte(b, 3); putUvarintBytes(b, listLen(ps)); forEach(ps, x -> hashPatternNoSpan(b, x)) },
+    PatCtor(cn, ps) -> { bytesPushByte(b, 4); hashStr(b, cn); putUvarintBytes(b, listLen(ps)); forEach(ps, x -> hashPatternNoSpan(b, x)) },
+    PatStruct(sn, fs) -> {
+        bytesPushByte(b, 5);
+        hashStr(b, sn);
+        putUvarintBytes(b, listLen(fs));
+        forEach(fs, ((fnm, fp, _, fpun)) -> {
+            hashStr(b, fnm);
+            hashPatternNoSpan(b, fp);
+            bytesPushByte(b, if (fpun) 1 else 0)
+        })
+    },
+}
+
+def hashFormShape(b: Bytes, f: Form): Void = {
+    match f.annot {
+        None -> bytesPushByte(b, 0),
+        Some(a) -> { bytesPushByte(b, 1); hashScheme(b, a) },
+    };
+    match f.node {
+        ExLit(l) -> { bytesPushByte(b, 0); hashLit(b, l) },
+        ExVar(nm) -> { bytesPushByte(b, 1); hashStr(b, nm) },
+        ExTuple(es) -> { bytesPushByte(b, 2); putUvarintBytes(b, listLen(es)); forEach(es, e -> hashFormShape(b, e)) },
+        ExStructInit(sn, fs) -> {
+            bytesPushByte(b, 3);
+            hashStr(b, sn);
+            putUvarintBytes(b, listLen(fs));
+            forEach(fs, ((fnm, fe)) -> { hashStr(b, fnm); hashFormShape(b, fe) })
+        },
+        ExList(es) -> { bytesPushByte(b, 4); putUvarintBytes(b, listLen(es)); forEach(es, e -> hashFormShape(b, e)) },
+        ExBlock(es) -> { bytesPushByte(b, 5); putUvarintBytes(b, listLen(es)); forEach(es, e -> hashFormShape(b, e)) },
+        ExApply(fnF, args) -> {
+            bytesPushByte(b, 6);
+            hashFormShape(b, fnF);
+            putUvarintBytes(b, listLen(args));
+            forEach(args, a -> hashFormShape(b, a))
+        },
+        ExAbs(ps, rt, body) -> {
+            bytesPushByte(b, 7);
+            putUvarintBytes(b, listLen(ps));
+            forEach(ps, (vd: VarDecl) -> { hashStr(b, vd.vname); hashScheme(b, vd.vscm) });
+            match rt { None -> bytesPushByte(b, 0), Some(t) -> { bytesPushByte(b, 1); hashType(b, t) } };
+            hashFormShape(b, body)
+        },
+        ExBin(op, l, r) -> { bytesPushByte(b, 8); bytesPushByte(b, binOpCode(op)); hashFormShape(b, l); hashFormShape(b, r) },
+        ExUn(op, e) -> { bytesPushByte(b, 9); bytesPushByte(b, unOpCode(op)); hashFormShape(b, e) },
+        ExLet(vd, v, body) -> {
+            bytesPushByte(b, 10);
+            hashStr(b, vd.vname);
+            hashScheme(b, vd.vscm);
+            hashFormShape(b, v);
+            hashFormShape(b, body)
+        },
+        ExIf(c, t, e) -> { bytesPushByte(b, 11); hashFormShape(b, c); hashFormShape(b, t); hashFormShape(b, e) },
+        ExWhile(c, body) -> { bytesPushByte(b, 12); hashFormShape(b, c); hashFormShape(b, body) },
+        ExMatch(sc, arms) -> {
+            bytesPushByte(b, 13);
+            hashFormShape(b, sc);
+            putUvarintBytes(b, listLen(arms));
+            forEach(arms, (a: MatchArm) -> {
+                hashPatternNoSpan(b, a.pat);
+                match a.guard { None -> bytesPushByte(b, 0), Some(g) -> { bytesPushByte(b, 1); hashFormShape(b, g) } };
+                hashFormShape(b, a.body)
+            })
+        },
+        ExField(e, fld) -> { bytesPushByte(b, 14); hashFormShape(b, e); hashStr(b, fld) },
+        ExTry(e) -> { bytesPushByte(b, 15); hashFormShape(b, e) },
+        ExContract(fc, body) -> {
+            bytesPushByte(b, 16);
+            putUvarintBytes(b, listLen(fc.fcRequires));
+            forEach(fc.fcRequires, ((_, x)) -> hashFormShape(b, x));
+            putUvarintBytes(b, listLen(fc.fcEnsures));
+            forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
+                match ec.ecBind { None -> bytesPushByte(b, 0), Some(nm) -> { bytesPushByte(b, 1); hashStr(b, nm) } };
+                hashFormShape(b, ec.ecExpr)
+            });
+            putUvarintBytes(b, listLen(fc.fcDecreases));
+            forEach(fc.fcDecreases, ((_, x)) -> hashFormShape(b, x));
+            hashFormShape(b, body)
+        },
+        ExLoopContract(invs, decs, body) -> {
+            bytesPushByte(b, 17);
+            putUvarintBytes(b, listLen(invs));
+            forEach(invs, ((_, x)) -> hashFormShape(b, x));
+            putUvarintBytes(b, listLen(decs));
+            forEach(decs, ((_, x)) -> hashFormShape(b, x));
+            hashFormShape(b, body)
+        },
+    }
+}
+
+pub def hashAdtReg(b: Bytes, adtReg: Map String AdtInfo, adtNames: List String): Void = {
+    let sorted = sortUniqueStrings(adtNames);
+    putUvarintBytes(b, listLen(sorted));
+    forEach(sorted, anm -> match mapGet(adtReg, anm) {
+        Some(ai) -> {
+            hashStr(b, ai.adtName);
+            putUvarintBytes(b, listLen(ai.typeParams));
+            forEach(ai.typeParams, tp -> hashStr(b, tp));
+            bytesPushByte(b, if (ai.isCStruct) 1 else 0);
+            bytesPushByte(b, if (ai.isOpaque) 1 else 0);
+            putUvarintBytes(b, listLen(ai.variants));
+            forEach(ai.variants, (vi: VariantInfo) -> {
+                hashStr(b, vi.vname);
+                putI64Bytes(b, vi.tag);
+                match vi.fieldNames {
+                    None -> bytesPushByte(b, 0),
+                    Some(fns) -> {
+                        bytesPushByte(b, 1);
+                        putUvarintBytes(b, listLen(fns));
+                        forEach(fns, fnm -> hashStr(b, fnm))
+                    },
+                };
+                putUvarintBytes(b, listLen(vi.fieldTypes));
+                forEach(vi.fieldTypes, ft -> hashType(b, ft));
+                hashScheme(b, vi.ctorScm)
+            })
+        },
+        None -> (),
+    })
+}
+
+def sortedMapKeys(m: Map String a): List String = sortUniqueStrings(vecToList(mapKeys(m)))
+
+def explicitSigUnwrapped(f: Form): Option Scheme = match f.node {
+    ExContract(_, inner) -> explicitFnSigFromAbs(inner),
+    _ -> explicitFnSigFromAbs(f),
+}
+
+pub def computeProgramIfaceFp(
+    compilerFp: String,
+    instFp: String,
+    upstreamPkgHashes: List (String, String),
+    upstreamFidSet: Map Int Bool,
+    allDefs: List Def,
+    expandedAnnots: Map String Scheme,
+    taintedTopSet: Map String Bool,
+    adtReg: Map String AdtInfo,
+    adtNamesVec: Vec String,
+    conceptReg: Map String ConceptInfo
+): Option (String, Map Int Bool) = {
+    // Eligible for intra-package per-file caching when EVERY root-package `pub` ItForm
+    // (and every synthetic fid==0 ItForm) has an explicit signature. Files that contain
+    // a private unannotated helper are tracked in `unannRootFids` and excluded individually
+    // while all other modules remain cacheable (private defs cannot be imported across files).
+    let unannRootFids: Map Int Bool = mapNew();
+    let pubAllAnnotated = all(allDefs, (d: Def) -> match d.item {
+        ItForm(f) ->
+            if (mapContains(upstreamFidSet, d.dpos.fileId)) true
+            else if (mapContains(expandedAnnots, d.ident)) true
+            else match explicitSigUnwrapped(f) {
+                Some(_) -> true,
+                None -> match d.vis {
+                    VisPublic -> false,
+                    VisPrivate ->
+                        if (d.dpos.fileId <= 0) false
+                        else {
+                            mapInsert(unannRootFids, d.dpos.fileId, true);
+                            true
+                        },
+                },
+            },
+        _ -> true,
+    });
+    if (!pubAllAnnotated) None
+    else {
+        let b = bytesWithCap(8192);
+        hashStr(b, "sdrbuild-iface-v3");
+        hashStr(b, compilerFp);
+        hashStr(b, instFp);
+        putUvarintBytes(b, listLen(upstreamPkgHashes));
+        forEach(upstreamPkgHashes, ((pt, ch)) -> { hashStr(b, pt); hashStr(b, ch) });
+
+        let adtNamesRev = cell Nil;
+        let ai = cell 0;
+        let nAdts = vecLen(adtNamesVec);
+        while (@ai < nAdts) {
+            adtNamesRev <- Cons(vecGetOr(adtNamesVec, @ai, ""), @adtNamesRev);
+            ai <- @ai + 1
+        };
+        hashAdtReg(b, adtReg, listRev(@adtNamesRev));
+
+        let cNames = sortedMapKeys(conceptReg);
+        putUvarintBytes(b, listLen(cNames));
+        forEach(cNames, cn -> match mapGet(conceptReg, cn) {
+            Some(ci) -> {
+                hashStr(b, ci.conceptName);
+                putUvarintBytes(b, listLen(ci.typeParams));
+                forEach(ci.typeParams, tp -> hashStr(b, tp));
+                putUvarintBytes(b, listLen(ci.superclasses));
+                forEach(ci.superclasses, sc -> hashConstraint(b, sc));
+                putUvarintBytes(b, listLen(ci.fundeps));
+                forEach(ci.fundeps, fd -> {
+                    putUvarintBytes(b, listLen(fd.fdLhs));
+                    forEach(fd.fdLhs, s -> hashStr(b, s));
+                    putUvarintBytes(b, listLen(fd.fdRhs));
+                    forEach(fd.fdRhs, s -> hashStr(b, s))
+                });
+                putUvarintBytes(b, listLen(ci.methods));
+                forEach(ci.methods, ((mn, ms)) -> { hashStr(b, mn); hashScheme(b, ms) })
+            },
+            None -> (),
+        });
+
+        let taintKeys = sortedMapKeys(taintedTopSet);
+        putUvarintBytes(b, listLen(taintKeys));
+        forEach(taintKeys, tk -> hashStr(b, tk));
+
+        // Hash all top-level signatures, visibilities, attributes, externs, and aliases
+        putUvarintBytes(b, listLen(allDefs));
+        forEach(allDefs, (d: Def) -> {
+            hashStr(b, d.ident);
+            hashVis(b, d.vis);
+            hashAttrs(b, d.attrs);
+            match d.item {
+                ItForm(f) -> {
+                    bytesPushByte(b, 1);
+                    bytesPushByte(b, if (formHasContractSpec(f)) 1 else 0);
+                    match mapGet(expandedAnnots, d.ident) {
+                        Some(escm) -> { bytesPushByte(b, 1); hashScheme(b, escm) },
+                        None -> match explicitSigUnwrapped(f) {
+                            Some(rscm) -> { bytesPushByte(b, 2); hashScheme(b, rscm) },
+                            None -> bytesPushByte(b, 0),
+                        },
+                    }
+                },
+                ItExtern(lnk, scm, noAlloc, isFnPtr) -> {
+                    bytesPushByte(b, 2);
+                    hashStr(b, lnk);
+                    hashScheme(b, scm);
+                    bytesPushByte(b, if (noAlloc) 1 else 0);
+                    bytesPushByte(b, if (isFnPtr) 1 else 0)
+                },
+                ItAlias(tps, scm) -> {
+                    bytesPushByte(b, 3);
+                    putUvarintBytes(b, listLen(tps));
+                    forEach(tps, tp -> hashStr(b, tp));
+                    hashScheme(b, scm)
+                },
+                ItAlg(_, _) -> bytesPushByte(b, 4),
+                ItConcept(_, _, _, _) -> bytesPushByte(b, 5),
+                ItInstance(_, _, _, _) -> bytesPushByte(b, 6),
+            }
+        });
+        Some((sha256Hex(bytesToString(b)), unannRootFids))
+    }
+}
+
+pub def hashQualifiedDefsForFile(allDefs: List Def, targetFid: Int): String = {
+    let b = bytesWithCap(2048);
+    hashStr(b, "sdrbuild-qfile-v1");
+    forEach(allDefs, (d: Def) ->
+        if (d.dpos.fileId == targetFid) {
+            hashStr(b, d.ident);
+            hashVis(b, d.vis);
+            hashAttrs(b, d.attrs);
+            match d.item {
+                ItForm(f) -> { bytesPushByte(b, 1); hashFormShape(b, f) },
+                ItExtern(lnk, scm, noAlloc, isFnPtr) -> {
+                    bytesPushByte(b, 2);
+                    hashStr(b, lnk);
+                    hashScheme(b, scm);
+                    bytesPushByte(b, if (noAlloc) 1 else 0);
+                    bytesPushByte(b, if (isFnPtr) 1 else 0)
+                },
+                ItAlias(tps, scm) -> {
+                    bytesPushByte(b, 3);
+                    putUvarintBytes(b, listLen(tps));
+                    forEach(tps, tp -> hashStr(b, tp));
+                    hashScheme(b, scm)
+                },
+                ItConcept(_, _, _, mdecls) -> {
+                    bytesPushByte(b, 5);
+                    putUvarintBytes(b, listLen(mdecls));
+                    forEach(mdecls, md -> {
+                        hashStr(b, md.mname);
+                        match md.mdefault {
+                            None -> bytesPushByte(b, 0),
+                            Some(df) -> { bytesPushByte(b, 1); hashFormShape(b, df) },
+                        }
+                    })
+                },
+                _ -> bytesPushByte(b, 4),
+            }
+        }
+    );
+    sha256Hex(bytesToString(b))
+}
+
+// ============================================================================
+// Pre-Emit Structural Core CGU Bucket Fingerprinter & `.ref` Cache
+// ============================================================================
+
+def hashScopeRegion(b: Bytes, sr: ScopeRegion): Void = {
+    hashType(b, sr.srFamily);
+    putUvarintBytes(b, listLen(sr.srBindings));
+    forEach(sr.srBindings, nm -> hashStr(b, nm));
+    bytesPushByte(b, if (sr.srScanned) 1 else 0);
+    putUvarintBytes(b, listLen(sr.srLayouts));
+    forEach(sr.srLayouts, (l: RegionVariantLayout) -> {
+        putI64Bytes(b, l.rvlTag);
+        putI64Bytes(b, l.rvlWords);
+        putI64Bytes(b, l.rvlOutbound)
+    })
+}
+
+def hashContainerPlan(b: Bytes, cp: ContainerPlan): Void = {
+    putUvarintBytes(b, listLen(cp.cpGroups));
+    forEach(cp.cpGroups, (g: ContainerGroup) -> {
+        hashStr(b, g.cgOwner);
+        putUvarintBytes(b, listLen(g.cgCells));
+        forEach(g.cgCells, (c: ContainerCell) -> {
+            hashStr(b, c.ccName);
+            hashType(b, c.ccPayloadTy);
+            bytesPushByte(b, if (c.ccOwnedBuffer) 1 else 0)
+        })
+    });
+    match cp.cpBorrowParam {
+        None -> bytesPushByte(b, 0),
+        Some(i) -> { bytesPushByte(b, 1); putI64Bytes(b, i) },
+    };
+    let sck = sortedMapKeys(cp.cpStackCells);
+    putUvarintBytes(b, listLen(sck));
+    forEach(sck, s -> hashStr(b, s));
+    match cp.cpBufferField {
+        None -> bytesPushByte(b, 0),
+        Some(i) -> { bytesPushByte(b, 1); putI64Bytes(b, i) },
+    };
+    let ock = sortedMapKeys(cp.cpOwnedCells);
+    putUvarintBytes(b, listLen(ock));
+    forEach(ock, s -> hashStr(b, s));
+    let ovk = sortedMapKeys(cp.cpOwnedValues);
+    putUvarintBytes(b, listLen(ovk));
+    forEach(ovk, s -> hashStr(b, s));
+    putUvarintBytes(b, listLen(cp.cpStackNames));
+    forEach(cp.cpStackNames, s -> hashStr(b, s));
+    putUvarintBytes(b, listLen(cp.cpOwnedNames));
+    forEach(cp.cpOwnedNames, s -> hashStr(b, s));
+    putUvarintBytes(b, listLen(cp.cpMoveNames));
+    forEach(cp.cpMoveNames, s -> hashStr(b, s))
+}
+
+def hashScopedAllocPlan(b: Bytes, plan: ScopedAllocPlan): Void = {
+    bytesPushByte(b, match plan.sapKind {
+        ScalarArray -> 0, PointerArray -> 1, RawBytes -> 2, CopiedString -> 3,
+    });
+    match plan.sapStrategy {
+        ScopeStack(n) -> { bytesPushByte(b, 0); putI64Bytes(b, n) },
+        ScopeScratch -> bytesPushByte(b, 1),
+        ScopeFree -> bytesPushByte(b, 2),
+    }
+}
+
+def getFileFp(fid: Int, fileFpCache: Map Int String): String =
+    if (fid <= 0) ""
+    else match mapGet(fileFpCache, fid) {
+        Some(fp) -> fp,
+        None -> {
+            let fp = match diagGetFile(fid) {
+                Some(sf) ->
+                    (if (sf.sfIsBuiltinStdlib) "B:" else "U:") + sf.sfPath + ":" + sha256Hex(sf.sfContent),
+                None -> "",
+            };
+            mapInsert(fileFpCache, fid, fp);
+            fp
+        },
+    }
+
+def hashCoreSpan(b: Bytes, sp: Span, fileFpCache: Map Int String, usedFids: Map Int Bool): Void = {
+    let fid = sp.fileId;
+    if (fid > 0 && !mapContains(usedFids, fid)) {
+        mapInsert(usedFids, fid, true);
+        let _ = getFileFp(fid, fileFpCache);
+        ()
+    };
+    putUvarintBytes(b, if (fid >= 0) fid else 0);
+    putUvarintBytes(b, if (sp.start >= 0) sp.start else 0);
+    putUvarintBytes(b, if (sp.end >= 0) sp.end else 0)
+}
+
+def hashCorePattern(b: Bytes, p: Pattern, fileFpCache: Map Int String, usedFids: Map Int Bool): Void = match p {
+    PatVar(nm, sp) -> { bytesPushByte(b, 0); hashStr(b, nm); hashCoreSpan(b, sp, fileFpCache, usedFids) },
+    PatWild -> bytesPushByte(b, 1),
+    PatLit(l) -> { bytesPushByte(b, 2); hashLit(b, l) },
+    PatTuple(ps) -> {
+        bytesPushByte(b, 3);
+        putUvarintBytes(b, listLen(ps));
+        forEach(ps, x -> hashCorePattern(b, x, fileFpCache, usedFids))
+    },
+    PatCtor(cn, ps) -> {
+        bytesPushByte(b, 4);
+        hashStr(b, cn);
+        putUvarintBytes(b, listLen(ps));
+        forEach(ps, x -> hashCorePattern(b, x, fileFpCache, usedFids))
+    },
+    PatStruct(sn, fs) -> {
+        bytesPushByte(b, 5);
+        hashStr(b, sn);
+        putUvarintBytes(b, listLen(fs));
+        forEach(fs, ((fnm, fp, fsp, fpun)) -> {
+            hashStr(b, fnm);
+            hashCorePattern(b, fp, fileFpCache, usedFids);
+            hashCoreSpan(b, fsp, fileFpCache, usedFids);
+            bytesPushByte(b, if (fpun) 1 else 0)
+        })
+    },
+}
+
+def hashTaggedTerm(b: Bytes, tm: TaggedTerm, fileFpCache: Map Int String, usedFids: Map Int Bool): Void = {
+    hashCoreSpan(b, tm.tspan, fileFpCache, usedFids);
+    hashScheme(b, tm.tscm);
+    match tm.tnode {
+        TmLit(l) -> { bytesPushByte(b, 0); hashLit(b, l) },
+        TmVar(nm) -> { bytesPushByte(b, 1); hashStr(b, nm) },
+        TmGlobalVar(nm) -> { bytesPushByte(b, 2); hashStr(b, nm) },
+        TmTuple(es) -> {
+            bytesPushByte(b, 3);
+            putUvarintBytes(b, listLen(es));
+            forEach(es, e -> hashTaggedTerm(b, e, fileFpCache, usedFids))
+        },
+        TmBlock(es) -> {
+            bytesPushByte(b, 4);
+            putUvarintBytes(b, listLen(es));
+            forEach(es, e -> hashTaggedTerm(b, e, fileFpCache, usedFids))
+        },
+        TmMakeCls(vd, cls, body) -> {
+            bytesPushByte(b, 5);
+            hashStr(b, vd.vname);
+            hashScheme(b, vd.vscm);
+            hashStr(b, cls.clsEntry);
+            putUvarintBytes(b, listLen(cls.clsFvs));
+            forEach(cls.clsFvs, fv -> hashStr(b, fv));
+            hashTaggedTerm(b, body, fileFpCache, usedFids)
+        },
+        TmApplyCls(c, args) -> {
+            bytesPushByte(b, 6);
+            hashTaggedTerm(b, c, fileFpCache, usedFids);
+            putUvarintBytes(b, listLen(args));
+            forEach(args, a -> hashTaggedTerm(b, a, fileFpCache, usedFids))
+        },
+        TmApplyDir(vd, args) -> {
+            bytesPushByte(b, 7);
+            hashStr(b, vd.vname);
+            hashScheme(b, vd.vscm);
+            putUvarintBytes(b, listLen(args));
+            forEach(args, a -> hashTaggedTerm(b, a, fileFpCache, usedFids))
+        },
+        TmBin(op, l, r) -> {
+            bytesPushByte(b, 8);
+            bytesPushByte(b, binOpCode(op));
+            hashTaggedTerm(b, l, fileFpCache, usedFids);
+            hashTaggedTerm(b, r, fileFpCache, usedFids)
+        },
+        TmUn(op, e) -> {
+            bytesPushByte(b, 9);
+            bytesPushByte(b, unOpCode(op));
+            hashTaggedTerm(b, e, fileFpCache, usedFids)
+        },
+        TmLet(vd, v, body) -> {
+            bytesPushByte(b, 10);
+            hashStr(b, vd.vname);
+            hashScheme(b, vd.vscm);
+            hashTaggedTerm(b, v, fileFpCache, usedFids);
+            hashTaggedTerm(b, body, fileFpCache, usedFids)
+        },
+        TmIf(c, t, e) -> {
+            bytesPushByte(b, 11);
+            hashTaggedTerm(b, c, fileFpCache, usedFids);
+            hashTaggedTerm(b, t, fileFpCache, usedFids);
+            hashTaggedTerm(b, e, fileFpCache, usedFids)
+        },
+        TmWhile(c, body) -> {
+            bytesPushByte(b, 12);
+            hashTaggedTerm(b, c, fileFpCache, usedFids);
+            hashTaggedTerm(b, body, fileFpCache, usedFids)
+        },
+        TmMatch(sc, arms) -> {
+            bytesPushByte(b, 13);
+            hashTaggedTerm(b, sc, fileFpCache, usedFids);
+            putUvarintBytes(b, listLen(arms));
+            forEach(arms, (a: CoreArm) -> {
+                hashCorePattern(b, a.caPat, fileFpCache, usedFids);
+                match a.caGuard {
+                    None -> bytesPushByte(b, 0),
+                    Some(g) -> { bytesPushByte(b, 1); hashTaggedTerm(b, g, fileFpCache, usedFids) },
+                };
+                hashTaggedTerm(b, a.caBody, fileFpCache, usedFids)
+            })
+        },
+        TmMakeData(anm, tag, args, targs, ftys) -> {
+            bytesPushByte(b, 14);
+            hashStr(b, anm);
+            putI64Bytes(b, tag);
+            putUvarintBytes(b, listLen(args));
+            forEach(args, a -> hashTaggedTerm(b, a, fileFpCache, usedFids));
+            putUvarintBytes(b, listLen(targs));
+            forEach(targs, t -> hashType(b, t));
+            putUvarintBytes(b, listLen(ftys));
+            forEach(ftys, t -> hashType(b, t))
+        },
+        TmGetTag(e) -> {
+            bytesPushByte(b, 15);
+            hashTaggedTerm(b, e, fileFpCache, usedFids)
+        },
+    }
+}
+
+pub def computeCguEnvAbiFp(
+    prog: CoreProgram,
+    targetArch: String,
+    targetOs: String,
+    ptrSize: Int,
+    exports: List String,
+    noMain: Bool,
+    bootSymOpt: Option String,
+    debugInfo: Bool,
+    dbgCwd: String,
+    useGlobalsOnce: Bool,
+    directMemcmp: Bool,
+    portableSimd: Bool,
+    verifiedSafeFns: Map String Bool
+): String = {
+    let b = bytesWithCap(8192);
+    hashStr(b, "cgu-struct-env-v1");
+    hashStr(b, targetArch);
+    hashStr(b, targetOs);
+    putI64Bytes(b, ptrSize);
+    bytesPushByte(b, if (noMain) 1 else 0);
+    match bootSymOpt {
+        None -> bytesPushByte(b, 0),
+        Some(s) -> { bytesPushByte(b, 1); hashStr(b, s) },
+    };
+    bytesPushByte(b, if (debugInfo) 1 else 0);
+    if (debugInfo) {
+        hashStr(b, dbgCwd);
+        match diagGetFile(1) {
+            Some(sf) -> { hashStr(b, sf.sfPath); hashStr(b, sha256Hex(sf.sfContent)) },
+            None -> hashStr(b, ""),
+        }
+    };
+    bytesPushByte(b, if (useGlobalsOnce) 1 else 0);
+    bytesPushByte(b, if (directMemcmp) 1 else 0);
+    bytesPushByte(b, if (portableSimd) 1 else 0);
+
+    let sortedExp = sortUniqueStrings(exports);
+    putUvarintBytes(b, listLen(sortedExp));
+    forEach(sortedExp, e -> hashStr(b, e));
+
+    putUvarintBytes(b, listLen(prog.coreCExports));
+    forEach(prog.coreCExports, ((fnm, csym)) -> { hashStr(b, fnm); hashStr(b, csym) });
+
+    putUvarintBytes(b, listLen(prog.coreGlobals));
+    forEach(prog.coreGlobals, (g: GlobalValDef) -> { hashStr(b, g.gvName); hashType(b, g.gvTy) });
+
+    let extNames = sortUniqueStrings(prog.coreExternNames);
+    putUvarintBytes(b, listLen(extNames));
+    forEach(extNames, enm -> match mapGet(prog.coreExterns, enm) {
+        Some(ex) -> {
+            hashStr(b, ex.extName);
+            hashStr(b, ex.extLink);
+            hashType(b, ex.extTy);
+            bytesPushByte(b, if (ex.extNoAlloc) 1 else 0);
+            bytesPushByte(b, if (ex.extIsFnPtr) 1 else 0);
+            bytesPushByte(b, if (ex.extIsStdlib) 1 else 0)
+        },
+        None -> (),
+    });
+
+    hashAdtReg(b, prog.coreAdtReg, prog.coreAdtNames);
+
+    putUvarintBytes(b, listLen(prog.coreCtors));
+    forEach(prog.coreCtors, ((cn, tag)) -> { hashStr(b, cn); putI64Bytes(b, tag) });
+
+    let esc = prog.coreEscape;
+    let recKeys = sortedMapKeys(esc.escRecAdts);
+    putUvarintBytes(b, listLen(recKeys));
+    forEach(recKeys, k -> hashStr(b, k));
+
+    let cycKeys = sortedMapKeys(esc.escInlineCycleAdts);
+    putUvarintBytes(b, listLen(cycKeys));
+    forEach(cycKeys, k -> hashStr(b, k));
+
+    let regCalleeKeys = sortedMapKeys(esc.escRegionCallees);
+    putUvarintBytes(b, listLen(regCalleeKeys));
+    forEach(regCalleeKeys, k -> {
+        hashStr(b, k);
+        forEach(mapGet(esc.escRegionCallees, k), sr -> hashScopeRegion(b, sr))
+    });
+
+    let safeKeys = sortedMapKeys(verifiedSafeFns);
+    putUvarintBytes(b, listLen(safeKeys));
+    forEach(safeKeys, k -> hashStr(b, k));
+
+    // All Core function ABI signatures + builtin stdlib provenance (for @__sdr_str_hash_len & calls)
+    let fnNames = sortUniqueStrings(prog.coreFnNames);
+    putUvarintBytes(b, listLen(fnNames));
+    forEach(fnNames, fnm -> match mapGet(prog.coreFns, fnm) {
+        Some(fd) -> {
+            hashStr(b, fd.fnName);
+            hashScheme(b, fd.fnScm);
+            putUvarintBytes(b, listLen(fd.fnParams));
+            forEach(fd.fnParams, (p: VarDecl) -> { hashStr(b, p.vname); hashScheme(b, p.vscm) });
+            putUvarintBytes(b, listLen(fd.fnFvs));
+            forEach(fd.fnFvs, (v: VarDecl) -> { hashStr(b, v.vname); hashScheme(b, v.vscm) });
+            match diagGetFile(fd.fnSpan.fileId) {
+                Some(sf) if (sf.sfIsBuiltinStdlib) -> { bytesPushByte(b, 1); hashStr(b, sf.sfPath) },
+                _ -> bytesPushByte(b, 0),
+            }
+        },
+        None -> (),
+    });
+    sha256Hex(bytesToString(b))
+}
+
+pub def computeCguBucketFp(
+    envAbiFp: String,
+    cguName: String,
+    cguFnNames: List String,
+    prog: CoreProgram,
+    fileFpCache: Map Int String
+): String = {
+    let b = bytesWithCap(4096);
+    let usedFids: Map Int Bool = mapNew();
+    hashStr(b, "cgu-struct-bkt-v1");
+    hashStr(b, envAbiFp);
+    hashStr(b, cguName);
+    putUvarintBytes(b, listLen(cguFnNames));
+    let esc = prog.coreEscape;
+    forEach(cguFnNames, fnm -> {
+        hashStr(b, fnm);
+        match mapGet(prog.coreFns, fnm) {
+            Some(fd) -> {
+                hashCoreSpan(b, fd.fnSpan, fileFpCache, usedFids);
+                hashScheme(b, fd.fnScm);
+                putUvarintBytes(b, listLen(fd.fnParams));
+                forEach(fd.fnParams, (p: VarDecl) -> { hashStr(b, p.vname); hashScheme(b, p.vscm) });
+                putUvarintBytes(b, listLen(fd.fnFvs));
+                forEach(fd.fnFvs, (v: VarDecl) -> { hashStr(b, v.vname); hashScheme(b, v.vscm) });
+                hashTaggedTerm(b, fd.fnBody, fileFpCache, usedFids)
+            },
+            None -> bytesPushByte(b, 255),
+        };
+        bytesPushByte(b, if (mapContains(esc.escFnHasStack, fnm)) 1 else 0);
+        match mapGet(esc.escFnStackVars, fnm) {
+            Some(svMap) -> {
+                let svKeys = sortedMapKeys(svMap);
+                putUvarintBytes(b, listLen(svKeys));
+                forEach(svKeys, k -> hashStr(b, k))
+            },
+            None -> putUvarintBytes(b, 0),
+        };
+        match mapGet(esc.escFnScopedAllocs, fnm) {
+            Some(saMap) -> {
+                let saKeys = sortedMapKeys(saMap);
+                putUvarintBytes(b, listLen(saKeys));
+                forEach(saKeys, k -> {
+                    hashStr(b, k);
+                    forEach(mapGet(saMap, k), pl -> hashScopedAllocPlan(b, pl))
+                })
+            },
+            None -> putUvarintBytes(b, 0),
+        };
+        match mapGet(esc.escContainerPlans, fnm) {
+            Some(cp) -> { bytesPushByte(b, 1); hashContainerPlan(b, cp) },
+            None -> bytesPushByte(b, 0),
+        };
+        match mapGet(esc.escRegionScopes, fnm) {
+            Some(rscopes) -> {
+                putUvarintBytes(b, listLen(rscopes));
+                forEach(rscopes, ((rnm, sr)) -> { hashStr(b, rnm); hashScopeRegion(b, sr) })
+            },
+            None -> putUvarintBytes(b, 0),
+        }
+    });
+    // Bind exact (sfPath, sha256(sfContent)) for every fileId referenced by this bucket's spans
+    let usedFidKeys = vecToList(mapKeys(usedFids));
+    let fidStrs = sortUniqueStrings(listMap(usedFidKeys, fid -> intToStr(fid) + "=" + getFileFp(fid, fileFpCache)));
+    putUvarintBytes(b, listLen(fidStrs));
+    forEach(fidStrs, fs -> hashStr(b, fs));
+    sha256Hex(bytesToString(b))
+}
+
+def isHexLowerChar(c: Int): Bool =
+    (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+
+def isSafeCguObjBasename(base: String): Bool =
+    if (strLen(base) != 30 || !strStartsWith(base, "cgu_") || !strEndsWith(base, ".o")) false
+    else {
+        let ok = cell true;
+        let i = cell 4;
+        while (@i < 28 && @ok) {
+            if (!isHexLowerChar(strByteAt(base, @i))) ok <- false;
+            i <- @i + 1
+        };
+        @ok
+    }
+
+def cguRefPayloadSha(fullKey: String, objBase: String): String =
+    sha256Hex("cgu-ref-v1\t" + fullKey + "\t" + objBase)
+
+pub def tryReadCguRef(refPath: String, expectedFullKey: String, cguDir: String): Option String =
+    match readFile(refPath) {
+        Err(_) -> None,
+        Ok(raw) -> match splitHeaderAndBodyBc(raw) {
+            None -> None,
+            Some((hdr, body)) ->
+                if (strLen(body) != 0) None
+                else match splitTabFieldsBc(hdr) {
+                    Cons("#cgu-ref-v1", Cons(keyGot, Cons(objBase, Cons(shaGot, Nil))))
+                        if (keyGot == expectedFullKey
+                            && isSafeCguObjBasename(objBase)
+                            && shaGot == cguRefPayloadSha(keyGot, objBase)) -> {
+                        let objPath = pathJoin(cguDir, objBase);
+                        if (fileExists(objPath)) Some(objPath) else None
+                    },
+                    _ -> None,
+                },
+        },
+    }
+
+pub def writeCguRef(refPath: String, fullKey: String, objBase: String): Void =
+    if (isSafeCguObjBasename(objBase)) {
+        let sha = cguRefPayloadSha(fullKey, objBase);
+        let line = "#cgu-ref-v1\t" + fullKey + "\t" + objBase + "\t" + sha + "\n";
+        writeFileAtomicBuild(refPath, line)
+    }

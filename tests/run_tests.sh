@@ -21125,6 +21125,11 @@ if [ -f "tests/scope_alloc.sdr" ]; then
         echo "FAIL [p32_release_debug_keeps_escape]: expected --release -g to preserve Phase 2 escape metadata" >&2
         exit 1
     fi
+    "$ABS_SIDRA_85" tests/scope_alloc.sdr --dev --dump-core "$T85_ROOT/scope_dev.core" -e -o "$T85_ROOT/scope_dev.ll"
+    if grep -q "fn-stack" "$T85_ROOT/scope_dev.core" || grep -q "scope-let" "$T85_ROOT/scope_dev.core"; then
+        echo "FAIL [p32_dev_layout_only_escape]: expected --dev to skip Phase 2 fn-stack/scope-let metadata" >&2
+        exit 1
+    fi
 fi
 
 # 85b. Zero-disk pipe-to-clang: verify stdin IR delivery via CC wrapper, zero temp files, and early-exit EPIPE cleanup
@@ -21242,6 +21247,148 @@ EOF
     fi
 fi
 echo "PASS [p32_direct_ssa_pipe_dev_escape]: Direct-SSA IR compaction, -g debug allocas, zero-disk pipe-to-clang & --dev layout-only escape verified"
+PASS=$((PASS + 1))
+
+# 86. P3.3: Build-path typed-def `.sdrbuild` cache (package + intra-package module) & pre-emit structural CGU `.ref` cache
+T86_ROOT="$TMP_DIR/t86_p33"
+mkdir -p "$T86_ROOT/pkgA/src" "$T86_ROOT/pkgB/src" "$T86_ROOT/app/src" "$T86_ROOT/home"
+ABS_SIDRA_86="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_86="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+
+cat > "$T86_ROOT/pkgA/sidra.toml" << 'EOF'
+name = "pkga"
+version = "0.1.0"
+EOF
+cat > "$T86_ROOT/pkgA/src/lib.sdr" << 'EOF'
+pub data CellBox a { slot: Cell a, bias: Int }
+pub verified def readBox(b: CellBox a): a = @b.slot
+pub def boxVal(b: CellBox Int): Int = readBox(b) + b.bias
+pub def negZeroSign(): Int = {
+    let nz: Float = -0.0;
+    if (floatToBits64(nz) < 0) 1 else 0
+}
+pub def f32Val(): Int = f32ToInt(2.5f32 * 4.0f32)
+EOF
+
+cat > "$T86_ROOT/pkgB/sidra.toml" << 'EOF'
+name = "pkgb"
+version = "0.1.0"
+[deps]
+pkga = { path = "../pkgA" }
+EOF
+cat > "$T86_ROOT/pkgB/src/mid.sdr" << 'EOF'
+use pkga.lib.{CellBox, boxVal}
+pub def computeB(x: Int): Int = {
+    let b = CellBox { slot: cell x, bias: 10 };
+    boxVal(b) * 2
+}
+EOF
+
+cat > "$T86_ROOT/app/sidra.toml" << 'EOF'
+name = "p33_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+[deps]
+pkga = { path = "../pkgA" }
+pkgb = { path = "../pkgB" }
+EOF
+cat > "$T86_ROOT/app/src/target1.sdr" << 'EOF'
+pub def pickVal(): Int = 100
+EOF
+cat > "$T86_ROOT/app/src/target2.sdr" << 'EOF'
+pub def pickVal(): Int = 200
+EOF
+cat > "$T86_ROOT/app/src/reexp.sdr" << 'EOF'
+pub use target1.pickVal
+EOF
+cat > "$T86_ROOT/app/src/consumer.sdr" << 'EOF'
+use reexp.pickVal
+pub def readPicked(): Int = pickVal() + 1
+pub def padC1(x: Int): Int = x + 1
+pub def padC2(x: Int): Int = padC1(x) + 2
+pub def padC3(x: Int): Int = padC2(x) + 3
+pub def padC4(x: Int): Int = padC3(x) + 4
+EOF
+cat > "$T86_ROOT/app/src/priv_unann.sdr" << 'EOF'
+def helperPriv(x) = x + 5
+pub def fromPrivUnann(n: Int): Int = helperPriv(n)
+pub def padP1(x: Int): Int = x + 1
+pub def padP2(x: Int): Int = padP1(x) + 2
+pub def padP3(x: Int): Int = padP2(x) + 3
+pub def padP4(x: Int): Int = padP3(x) + 4
+EOF
+cat > "$T86_ROOT/app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use pkga.lib.{negZeroSign, f32Val}
+use pkgb.mid.computeB
+use consumer.{readPicked, padC4}
+use priv_unann.{fromPrivUnann, padP4}
+def main(): Void = {
+    let bump = 0;
+    printLn(
+        intToStr(computeB(5) + bump) + "|" + intToStr(negZeroSign()) + "|" + intToStr(f32Val())
+        + "|" + intToStr(readPicked()) + "|" + intToStr(fromPrivUnann(7))
+        + "|" + intToStr(padC4(1) + padP4(1))
+    )
+}
+EOF
+
+# 86a. Cold build populates .sdrbuild & cgu_s_*.ref; 1-line edit hits pkg + sibling mods + pre-emit CGUs
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin" 2>"$T86_ROOT/cold_dev.stats")
+assert_eq "p33_cold_dev_run" "30|1|10|101|12|22" "$("$T86_ROOT/app_dev_bin")"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("let bump = 0;", "let bump = 7;"))' "$T86_ROOT/app/src/main.sdr"
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin" 2>"$T86_ROOT/warm_dev.stats")
+assert_eq "p33_warm_dev_run" "37|1|10|101|12|22" "$("$T86_ROOT/app_dev_bin")"
+if ! grep -q "build_pkg_hit=3 build_pkg_miss=0" "$T86_ROOT/warm_dev.stats"; then
+    echo "FAIL [p33_pkg_cache_hit]: expected build_pkg_hit=3, got: $(cat "$T86_ROOT/warm_dev.stats")" >&2
+    exit 1
+fi
+if ! grep -q "build_mod_hit=3 build_mod_miss=1" "$T86_ROOT/warm_dev.stats"; then
+    echo "FAIL [p33_mod_cache_hit]: expected build_mod_hit=3 build_mod_miss=1, got: $(cat "$T86_ROOT/warm_dev.stats")" >&2
+    exit 1
+fi
+if ! grep -Eq "cgu_pre_hit=[1-9]" "$T86_ROOT/warm_dev.stats"; then
+    echo "FAIL [p33_cgu_pre_hit]: expected cgu_pre_hit>=1, got: $(cat "$T86_ROOT/warm_dev.stats")" >&2
+    exit 1
+fi
+# Release parity using warm build cache
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --release --runtime "$ABS_RT_86" -o "$T86_ROOT/app_rel_bin")
+assert_eq "p33_warm_rel_run" "37|1|10|101|12|22" "$("$T86_ROOT/app_rel_bin")"
+
+# 86b. Soundness invalidation: re-export swap in reexp.sdr (without touching consumer.sdr) & upstream pkgA edit
+cat > "$T86_ROOT/app/src/reexp.sdr" << 'EOF'
+pub use target2.pickVal
+EOF
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin")
+assert_eq "p33_reexport_invalidation" "37|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("bias: 10", "bias: 20"))' "$T86_ROOT/pkgB/src/mid.sdr"
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin")
+assert_eq "p33_upstream_pkg_invalidation" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+
+# 86c. Resilience: corrupt .sdrbuild, corrupt cgu_s_*.ref, and delete cached cgu_*.o -> rebuild recovers cleanly
+for bf in "$T86_ROOT/app/build/cache/proj/sdrbuild/"*.sdrbuild; do
+    [ -f "$bf" ] && printf 'CORRUPTED_TRUNCATED' > "$bf"
+done
+for rf in "$T86_ROOT/app/build/cache/cgu/"cgu_s_*.ref; do
+    [ -f "$rf" ] && printf '#cgu-ref-v1\tbad\t../escape.o\t0000\n' > "$rf"
+done
+rm -f "$T86_ROOT/app/build/cache/cgu/"cgu_*.o "$T86_ROOT/app_dev_bin"
+(cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin")
+assert_eq "p33_corrupt_cache_recovery" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
+
+# --no-cache writes zero new .sdrbuild or .ref files into a fresh cache dir
+mkdir -p "$T86_ROOT/nocache_proj/src" "$T86_ROOT/nocache_home"
+cp "$T86_ROOT/app/sidra.toml" "$T86_ROOT/nocache_proj/sidra.toml"
+cp "$T86_ROOT/app/src/"*.sdr "$T86_ROOT/nocache_proj/src/"
+(cd "$T86_ROOT/nocache_proj" && SIDRA_HOME="$T86_ROOT/nocache_home" "$ABS_SIDRA_86" build --dev --no-cache --runtime "$ABS_RT_86" -o "$T86_ROOT/nocache_bin")
+assert_eq "p33_nocache_run" "57|1|10|201|12|22" "$("$T86_ROOT/nocache_bin")"
+T86_NC_FILES="$(find "$T86_ROOT/nocache_proj" "$T86_ROOT/nocache_home" \( -name '*.sdrbuild' -o -name 'cgu_s_*.ref' \) 2>/dev/null || true)"
+if [ -n "$T86_NC_FILES" ]; then
+    echo "FAIL [p33_nocache_no_write]: --no-cache wrote cache files: $T86_NC_FILES" >&2
+    exit 1
+fi
+echo "PASS [p33_build_incremental_cache]: package & per-module .sdrbuild cache, pre-emit CGU .ref cache, re-export/upstream invalidation & corruption recovery verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
