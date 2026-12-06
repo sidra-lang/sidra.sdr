@@ -19450,19 +19450,32 @@ entry = "src/main.sdr"
 EOF
 cat > "$T79_EXP_PROJ/src/foo/inner/closure.sdr" << 'EOF'
 pub def add(x: Int): Int = x + 1
+pub def f1(x: Int): Int = x + 99
 EOF
 cat > "$T79_EXP_PROJ/src/main.sdr" << 'EOF'
 use foo.inner.closure
+def foo(n: Int): Int = {
+    let f = (x: Int) -> n + x;
+    n
+}
 def main(): Void = ()
 EOF
-(cd "$T79_EXP_PROJ" && "$ABS_SIDRA_79" build -O2 --export foo.inner.closure.add -e -o "$TMP_DIR/t79_inner_closure_mod.ll")
+(cd "$T79_EXP_PROJ" && "$ABS_SIDRA_79" build -O2 --export foo.inner.closure.add --export foo.inner.closure.f1 -e -o "$TMP_DIR/t79_inner_closure_mod.ll")
 if ! grep -qE '^define .*@"?foo\.inner\.closure\.add"?' "$TMP_DIR/t79_inner_closure_mod.ll"; then
     echo "FAIL [p0_dce_user_inner_closure_export]: user function foo.inner.closure.add was pruned despite --export" >&2
     exit 1
 fi
-(cd "$T79_EXP_PROJ" && "$ABS_SIDRA_79" build -O2 --verified-opt --export foo.inner.closure.add -e -o "$TMP_DIR/t79_inner_closure_mod_vopt.ll")
+if ! grep -qE '^define .*@"?foo\.inner\.closure\.f1"?' "$TMP_DIR/t79_inner_closure_mod.ll"; then
+    echo "FAIL [p0_dce_user_inner_closure_f1_collision]: user function foo.inner.closure.f1 was collided/pruned by lifted closure" >&2
+    exit 1
+fi
+(cd "$T79_EXP_PROJ" && "$ABS_SIDRA_79" build -O2 --verified-opt --export foo.inner.closure.add --export foo.inner.closure.f1 -e -o "$TMP_DIR/t79_inner_closure_mod_vopt.ll")
 if ! grep -qE '^define .*@"?foo\.inner\.closure\.add"?' "$TMP_DIR/t79_inner_closure_mod_vopt.ll"; then
     echo "FAIL [p0_dce_user_inner_closure_vopt_export]: user function foo.inner.closure.add was pruned under --verified-opt despite --export" >&2
+    exit 1
+fi
+if ! grep -qE '^define .*@"?foo\.inner\.closure\.f1"?' "$TMP_DIR/t79_inner_closure_mod_vopt.ll"; then
+    echo "FAIL [p0_dce_user_inner_closure_f1_vopt_collision]: user function foo.inner.closure.f1 was collided/pruned under --verified-opt" >&2
     exit 1
 fi
 
@@ -19646,7 +19659,7 @@ EOF
 def main(): Void = printLn("DETACH_B")
 EOF
             T79_DET_START="$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || echo 0)"
-            T79_DET_OUT="$(cd "$T79_PROJ" && "$ABS_SIDRA_79" test --dev --runtime "$ABS_RT_79")"
+            T79_DET_OUT="$(cd "$T79_PROJ" && SIDRA_JOBS=2 "$ABS_SIDRA_79" test --dev --runtime "$ABS_RT_79")"
             T79_DET_END="$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || echo 0)"
             T79_DET_LINES="$(printf '%s\n' "$T79_DET_OUT" | grep '^DETACH_' | tr '\n' '|')"
             assert_eq "p1_cmd_test_detached_descendant_out" "DETACH_A|DETACH_B|" "$T79_DET_LINES"
