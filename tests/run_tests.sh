@@ -20887,7 +20887,7 @@ if [ "$RC_E1" -eq 0 ] || [ "$RC_E4" -eq 0 ] || ! cmp -s "$T84_ROOT/err_j1.err" "
     exit 1
 fi
 
-# 84c. User `extern "memcmp"` collision guard: @__sdr_str_eq_len must fall back cleanly without duplicate/conflicting @memcmp declare
+# 84c. User `extern "memcmp"` import AND `pub extern "memcmp"` C-export collision guards (multi-CGU & --single-cgu)
 cat > "$T84_ROOT/memcmp_proj/src/main.sdr" << 'EOF'
 extern "memcmp" def rawMemcmp(a: Ptr, b: Ptr, n: Int): Int32
 def main(): Void = {
@@ -20901,6 +20901,74 @@ EOF
 T84_MC_OUT="$("$T84_ROOT/p31_memcmp_bin")"
 if [ "$T84_MC_OUT" != "1" ]; then
     echo "FAIL [p31_memcmp_guard]: expected 1, got '$T84_MC_OUT'" >&2
+    exit 1
+fi
+mkdir -p "$T84_ROOT/memcmp_exp/src"
+cat > "$T84_ROOT/memcmp_exp/sidra.toml" << 'EOF'
+name = "p31_memcmp_exp"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T84_ROOT/memcmp_exp/src/capi.sdr" << 'EOF'
+pub extern "memcmp" def compareViaC(a: Int, b: Int): Int = a - b
+EOF
+cat > "$T84_ROOT/memcmp_exp/src/main.sdr" << 'EOF'
+use capi.compareViaC
+def main(): Void = {
+    if (compareViaC(7, 3) != 4) panic("c export failed");
+    printLn("ok")
+}
+EOF
+(cd "$T84_ROOT/memcmp_exp" && "$ABS_SIDRA_84" build --release --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/p31_mcexp_multi")
+(cd "$T84_ROOT/memcmp_exp" && "$ABS_SIDRA_84" build --release --single-cgu --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/p31_mcexp_single")
+
+# 84e. Arbitrary user while loop with strLen/strByteAt retains GC safepoint poll, and >4096B hashString matches FNV-1a across chunks
+cat > "$T84_ROOT/str_loop_sp.sdr" << 'EOF'
+use std.hash.hash
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+def countA(s: String, limit: Int): Int = {
+    let i = cell 0;
+    let c = cell 0;
+    while (@i < limit && @i < strLen(s)) {
+        if (strByteAt(s, @i) == 97) c <- @c + 1;
+        i <- @i + 1
+    };
+    @c
+}
+def refHash(s: String): Int = {
+    let n = strLen(s);
+    let h = cell (-2128831035);
+    let i = cell 0;
+    while (@i < n) {
+        h <- (@h ^ strByteAt(s, @i)) * 16777619;
+        i <- @i + 1
+    };
+    let h1 = (@h ^ (@h >>> 16)) * 73244475;
+    let h2 = (h1 ^ (h1 >>> 16)) * 73244475;
+    (h2 ^ (h2 >>> 16)) & 2147483647
+}
+def main(): Void = {
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < 5000) {
+        bytesPushByte(b, 97 + (@i % 26));
+        i <- @i + 1
+    };
+    let big = bytesToString(b);
+    if (hash(big) != refHash(big)) panic("big string hash mismatch");
+    if (hash("") != refHash("")) panic("empty hash mismatch");
+    if (countA("abaca", 5) != 3) panic("countA mismatch");
+    printLn("ok")
+}
+EOF
+"$ABS_SIDRA_84" "$T84_ROOT/str_loop_sp.sdr" --emit-llvm --release --no-cache -o "$T84_ROOT/str_loop_sp.ll"
+if ! awk '/^define .*@countA\(/{f=1} f{print} f && /^}$/{exit}' "$T84_ROOT/str_loop_sp.ll" | grep -q "gc_safepoint_slow"; then
+    echo "FAIL [p31_str_loop_safepoint]: countA while loop lost GC safepoint poll" >&2
+    exit 1
+fi
+"$ABS_SIDRA_84" "$T84_ROOT/str_loop_sp.sdr" --release --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/str_loop_sp_bin"
+if [ "$("$T84_ROOT/str_loop_sp_bin")" != "ok" ]; then
+    echo "FAIL [p31_big_hash_run]: unexpected output from str_loop_sp_bin" >&2
     exit 1
 fi
 
