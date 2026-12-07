@@ -34,9 +34,6 @@ extern "gc_internal_register_atexit_hooks" def c_gc_register_atexit_hooks(statsE
 extern "gc_collect_major" def c_gc_collect_major(): Void
 
 // Auxiliary GC module (`runtime/gc_aux.sdr`) hooks
-extern "gc_aux_tls_thread_get" def c_tls_thread_get(): Option Ptr
-extern "gc_aux_tls_thread_set" def c_tls_thread_set(thr: Option Ptr): Void
-extern "gc_aux_stw_requested_ptr" def c_stw_requested_ptr(): Cell Int32
 extern "gc_aux_stw_is_in_progress_locked" def c_stw_in_progress_locked(): Int32
 extern "gc_aux_stw_set_in_progress_locked" def c_stw_set_in_progress_locked(v: Int32): Void
 extern "gc_aux_set_thread_state" def c_set_thread_state(thr: Ptr, newState: Int32, isSeqCst: Int32): Void
@@ -182,21 +179,51 @@ def uDivPos(u: Int, d: Int): Int =
         if (uGe(r, d)) qh * 2 + 1 else qh * 2
     }
 
+// Own `__sdr_tls_thread` and `__sdr_gc_stw_requested` directly in `runtime/gc.sdr` so
+// public `gc_alloc*` and `gc_write_barrier*` fast paths make zero cross-module calls.
+def tlsThread(): Cell (Option Ptr) = __rtTls("__sdr_tls_thread")
+def gStwRequested(): Cell Int32 = __rtGlobal("__sdr_gc_stw_requested")
+def gCoreCacheInt(): Cell Int = __rtGlobal("__sdr_gc_core_cache")
+
+pub extern "gc_core_tls_thread_ptr" def rt_gc_core_tls_thread_ptr(): Cell (Option Ptr) =
+    tlsThread()
+
+pub extern "gc_core_stw_requested_ptr" def rt_gc_core_stw_requested_ptr(): Cell Int32 =
+    gStwRequested()
+
+def gcCore(): Cell GcCoreState = {
+    let cached = __rtAtomicLoad(gCoreCacheInt(), ordRelaxed());
+    if (cached != 0) __rtPtrToCell(__rtIntToPtr(cached))
+    else {
+        let c = c_gc_core();
+        __rtAtomicStore(gCoreCacheInt(), __rtPtrToInt(__rtCellToPtr(c)), ordRelaxed());
+        c
+    }
+}
+
 def uBudgetAdd(a: Int, b: Int): Int =
     if (uGt(a, (-1) - b)) -1 else a + b
 
+// Exact saturating unsigned 64-bit `floor(base * pct / 100)` across the full `[0, UINT64_MAX]^2` domain.
+// Because `qb, qp <= UINT64_MAX / 100 < 2^58`, both quotients are non-negative signed 64-bit integers.
 def uBudgetMulPct(base: Int, pct: Int): Int =
     if (pct == 0 || base == 0) 0
     else {
-        let q = uDivPos(base, 100);
-        let r = base - q * 100;
-        if (pct < 0) -1
-        else if (uGt(q, uDivPos(-1, pct))) -1
-        else {
-            let hi = q * pct;
-            let lo = uDivPos(r * pct, 100);
-            uBudgetAdd(hi, lo)
-        }
+        let qb = uDivPos(base, 100);
+        let rb = base - qb * 100;
+        let qp = uDivPos(pct, 100);
+        let rp = pct - qp * 100;
+        let t0 = (rb * rp) / 100;
+        let t1 = qb * rp;
+        let t2 = qp * rb;
+        let t3 =
+            if (qb == 0 || qp == 0) 0
+            else if (uGt(qb, uDivPos(-1, qp))) -1
+            else {
+                let p = qb * qp;
+                if (uGt(p, uDivPos(-1, 100))) -1 else p * 100
+            };
+        uBudgetAdd(uBudgetAdd(t3, t1), uBudgetAdd(t2, t0))
     }
 
 def classSlotSize(cls: Int): Int =
@@ -2265,7 +2292,7 @@ def gcWriteBarrierImpl(
     hasSlot: Bool
 ): Void = match containerOpt {
     None -> (),
-    Some(containerPtr) -> match c_tls_thread_get() {
+    Some(containerPtr) -> match @tlsThread() {
         None -> (),
         Some(selfThr) -> {
             let addr = __rtPtrToInt(containerPtr);
@@ -2284,7 +2311,7 @@ def gcWriteBarrierImpl(
                         let _ = atomicFetchOrI64(hp, headerRememberedBit());
                         ()
                     } else {
-                        let core = c_gc_core();
+                        let core = gcCore();
                         if (__rtAtomicLoad(core.generational_enabled, ordRelaxed()) != 0i32) {
                             if ((prev & headerLargeCardBit()) != 0) {
                                 let lo: Cell GcLarge = __rtPtrToCell(__rtIntToPtr(addr - gcLargeHdrOffset()));
@@ -2406,9 +2433,14 @@ def zeroPayloadWords(payload: Ptr, payloadWords: Int): Void =
         ()
     }
 
-def zeroMaskedWords(payload: Ptr, mask0: Int): Void = {
+def safePtrMask(payloadWords: Int, hasMask: Bool, ptrMask: Int): Int =
+    if (!hasMask) 0
+    else if (uLt(payloadWords, 40)) ptrMask & ((1 << payloadWords) - 1)
+    else ptrMask & ((1 << 40) - 1)
+
+def zeroMaskedWords(payload: Ptr, payloadWords: Int, mask0: Int): Void = {
     let p: Cell Int = __rtPtrToCell(payload);
-    let m = cell mask0;
+    let m = cell (safePtrMask(payloadWords, true, mask0));
     while (@m != 0) {
         let cur = @m;
         let bit = bitCtz64(cur);
@@ -2419,7 +2451,7 @@ def zeroMaskedWords(payload: Ptr, mask0: Int): Void = {
 
 def initPayload(payload: Ptr, payloadWords: Int, zeroInit: Bool, hasMask: Bool, ptrMask: Int): Void =
     if (zeroInit) {
-        if (hasMask) zeroMaskedWords(payload, ptrMask)
+        if (hasMask) zeroMaskedWords(payload, payloadWords, ptrMask)
         else zeroPayloadWords(payload, payloadWords)
     }
 
@@ -2891,8 +2923,8 @@ def allocSmallSlow(
     hasMask: Bool,
     ptrMask: Int
 ): Ptr = {
-    let core = c_gc_core();
-    let selfOpt = c_tls_thread_get();
+    let core = gcCore();
+    let selfOpt = @tlsThread();
     let b = slabBucket(cls, noscan);
     let fastRes: Cell (Option Ptr) = __rtAlloca();
     fastRes <- None;
@@ -2900,7 +2932,7 @@ def allocSmallSlow(
     match selfOpt {
         Some(selfThr)
             if (@core.gc_stress_interval == 0
-                && __rtAtomicLoad(c_stw_requested_ptr(), ordRelaxed()) == 0i32) -> {
+                && __rtAtomicLoad(gStwRequested(), ordRelaxed()) == 0i32) -> {
             let localSlot = __rtIndex(threadLocalPages(selfThr), b);
             match @localSlot {
                 Some(oldP) ->
@@ -3113,7 +3145,7 @@ def allocNurserySlow(
     hasMask: Bool,
     ptrMask: Int
 ): Ptr = {
-    let selfOpt = c_tls_thread_get();
+    let selfOpt = @tlsThread();
     let totalBytes = (payloadWords + 1) * wordSize();
     let fastRes: Cell (Option Ptr) = __rtAlloca();
     fastRes <- None;
@@ -3121,7 +3153,7 @@ def allocNurserySlow(
     match selfOpt {
         Some(selfThr)
             if (uLt(@(threadMeta(selfThr).local_alloc_bytes), gcNurseryDataBytes())
-                && __rtAtomicLoad(c_stw_requested_ptr(), ordRelaxed()) == 0i32) ->
+                && __rtAtomicLoad(gStwRequested(), ordRelaxed()) == 0i32) ->
             match @(threadNurserySlot(selfThr)) {
                 Some(ownedN)
                     if (nursScanLine(nursTail(ownedN)) < gcNurseryLines()
@@ -3163,16 +3195,22 @@ def allocNurserySlow(
     }
 }
 
+// NOTE: Preserve baseline `gc_bitmap.c`'s `(size_bytes + WORD_SIZE - 1) / WORD_SIZE`
+// wrapping arithmetic (e.g. `size_bytes == (size_t)-1` -> `pw0 == 0` -> 1-word dummy)
+// because `src/codegen/ir.sdr` (`emitSignedRawBytes` `scope.legacy`) routes negative
+// `ptrAllocBytes(n)` (tested by `tests/scope_alloc.sdr` `dynamicBytes(-1) == 0`) directly
+// into `@gc_alloc_atomic_uninit`.
 def gcAllocInline(
     sizeBytes: Int,
     noscan: Bool,
     zeroInit: Bool,
     hasMask: Bool,
-    ptrMask: Int
+    ptrMaskIn: Int
 ): Ptr = {
     let pw0 = (sizeBytes + 7) >>> 3;
     let payloadWords = if (pw0 == 0) 1 else pw0;
     let totalWords = payloadWords + 1;
+    let ptrMask = safePtrMask(payloadWords, hasMask, ptrMaskIn);
 
     if (uGt(totalWords, 512)) {
         let ctx: Cell AllocSlowCtx = __rtAlloca();
@@ -3186,8 +3224,8 @@ def gcAllocInline(
         ctx.pad <- 0i32;
         c_gc_with_saved_regs(__rtFnPtr(allocLargeSlowCb), __rtCellToPtr(ctx))
     } else {
-        let selfOpt = c_tls_thread_get();
-        let stwZero = __rtAtomicLoad(c_stw_requested_ptr(), ordRelaxed()) == 0i32;
+        let selfOpt = @tlsThread();
+        let stwZero = __rtAtomicLoad(gStwRequested(), ordRelaxed()) == 0i32;
         if (!noscan && totalWords <= 64 && stwZero) {
             match selfOpt {
                 Some(selfThr) -> match @(threadNurserySlot(selfThr)) {
@@ -3214,13 +3252,13 @@ def gcAllocInline(
                     None -> allocNurserySlow(sizeBytes, payloadWords, noscan, zeroInit, hasMask, ptrMask),
                 },
                 None -> {
-                    let core = c_gc_core();
+                    let core = gcCore();
                     let cls = charToInt(@__rtIndex(@core.words_to_class, totalWords)) & 255;
                     allocSmallSlow(sizeBytes, payloadWords, cls, noscan, zeroInit, hasMask, ptrMask)
                 },
             }
         } else {
-            let core = c_gc_core();
+            let core = gcCore();
             let cls = charToInt(@__rtIndex(@core.words_to_class, totalWords)) & 255;
             let b = slabBucket(cls, noscan);
             if (stwZero) {
@@ -3332,7 +3370,7 @@ pub extern "gc_init_with_stack" def rt_gc_init_with_stack(
         core.consecutive_minors <- 0;
         core.bytes_alloc_since_gc <- 0;
         c_stw_set_in_progress_locked(0i32);
-        __rtAtomicStore(c_stw_requested_ptr(), 0i32, ordRelease());
+        __rtAtomicStore(gStwRequested(), 0i32, ordRelease());
         core.gc_heap_inited <- 1i32
     } else if (@core.thresholds_custom == 0i32
                && @core.minor_collections == 0
@@ -3346,7 +3384,7 @@ pub extern "gc_init_with_stack" def rt_gc_init_with_stack(
         Some(p) -> __rtPtrToInt(p),
         None -> 0,
     };
-    match c_tls_thread_get() {
+    match @tlsThread() {
         None -> match c_calloc(1, gcThreadTotalBytes()) {
             None -> {
                 c_gc_unlock();
@@ -3356,7 +3394,7 @@ pub extern "gc_init_with_stack" def rt_gc_init_with_stack(
                 threadMeta(mainThr).root_start <- anchorInt;
                 c_set_thread_state(mainThr, thrRunning(), 1i32);
                 c_link_thread_locked(mainThr);
-                c_tls_thread_set(Some(mainThr))
+                tlsThread() <- Some(mainThr)
             },
         },
         Some(curThr) -> {
@@ -3365,11 +3403,6 @@ pub extern "gc_init_with_stack" def rt_gc_init_with_stack(
         },
     };
     c_gc_unlock()
-}
-
-pub extern "gc_init" def rt_gc_init(initSizeWords: Int): Void = {
-    let frame = __rtFrameAddr();
-    rt_gc_init_with_stack(initSizeWords, Some(frame))
 }
 
 pub extern "sidra_rt_init" def rt_sidra_rt_init(): Void = {

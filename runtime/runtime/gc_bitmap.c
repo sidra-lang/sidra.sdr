@@ -5795,6 +5795,13 @@ void gc_collect_major(void)
     gc_drain_cleanups_unlocked();
 }
 
+/* Public C entry capturing the exact `gc_init` frame address even at `-O0` (no extra wrapper frame). */
+void gc_init(size_t init_size_words)
+{
+    void *frame = __builtin_frame_address(0);
+    gc_init_with_stack(init_size_words, frame);
+}
+
 /* Internal bridges for pure Sidra GC core (`runtime/gc.sdr`) & auxiliary (`runtime/gc_aux.sdr`) modules */
 gc_core_state_t *gc_internal_core_state(void)
 {

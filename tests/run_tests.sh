@@ -25568,6 +25568,46 @@ static void *p3c_worker_main(void *arg) {
     return NULL;
 }
 
+__attribute__((noinline)) static void p3c_scrub_stack(void) {
+    volatile uint64_t wipe[128];
+    for (int i = 0; i < 128; i++) wipe[i] = 0;
+}
+
+__attribute__((noinline)) static void p3c_store_young_targets(int64_t hn, int64_t hs, int64_t hl) {
+    void **old_nurs = (void **)gc_handle_get(hn);
+    void **old_slab = (void **)gc_handle_get(hs);
+    void **old_large = (void **)gc_handle_get(hl);
+    uint64_t *y0 = (uint64_t *)gc_alloc_atomic(32);
+    uint64_t *y1 = (uint64_t *)gc_alloc_atomic(32);
+    uint64_t *y2 = (uint64_t *)gc_alloc_atomic(32);
+    uint64_t *y3 = (uint64_t *)gc_alloc_atomic(32);
+    uint64_t *y4 = (uint64_t *)gc_alloc_atomic(32);
+    uint64_t *y5 = (uint64_t *)gc_alloc_atomic(32);
+    y0[0] = 0x10101010ULL;
+    y1[0] = 0x20202020ULL;
+    y2[0] = 0x30303030ULL;
+    y3[0] = 0x40404040ULL;
+    y4[0] = 0x50505050ULL;
+    y5[0] = 0x60606060ULL;
+    old_nurs[1] = y0;
+    gc_write_barrier(old_nurs);
+    old_slab[100] = y1;
+    gc_write_barrier_slot(old_slab, &old_slab[100], sizeof(void *));
+    old_large[1] = y2;
+    gc_write_barrier_slot(old_large, &old_large[1], sizeof(void *));
+    old_large[1900] = y3;
+    gc_write_barrier_slot(old_large, &old_large[1900], sizeof(void *));
+    /* Single slot-barrier spanning the 512 B card boundary (word 63 in card 0, word 64 in card 1) */
+    old_large[63] = y4;
+    old_large[64] = y5;
+    gc_write_barrier_slot(old_large, &old_large[63], 2u * sizeof(void *));
+}
+
+void p3c_store_young_and_scrub(int64_t hn, int64_t hs, int64_t hl) {
+    p3c_store_young_targets(hn, hs, hl);
+    p3c_scrub_stack();
+}
+
 __attribute__((noinline)) static void check_large_interior_heapsort(void) {
     /* Keep 24 large objects (> 8 threshold) alive ONLY through interior pointers on the stack */
     enum { N = 24 };
@@ -25606,9 +25646,9 @@ int main(void) {
     uint64_t *zs = (uint64_t *)gc_alloc_atomic_uninit_slab_v1(48);
     zs[0] = 0xAA55ULL;
     assert(zs[0] == 0xAA55ULL);
-    uint64_t *zm = (uint64_t *)gc_alloc_masked(48, 0x15ULL); /* words 0, 2, 4 are pointers */
+    uint64_t *zm = (uint64_t *)gc_alloc_masked(48, 0x15ULL | (1ULL << 50) | (1ULL << 63)); /* words 0, 2, 4 + OOB bits clipped */
     assert(zm[0] == 0 && zm[2] == 0 && zm[4] == 0);
-    uint64_t *zmu = (uint64_t *)gc_alloc_masked_uninit(48, 0x15ULL);
+    uint64_t *zmu = (uint64_t *)gc_alloc_masked_uninit(48, 0x15ULL | (1ULL << 50));
     zmu[0] = 0; zmu[1] = 111; zmu[2] = 0; zmu[3] = 222; zmu[4] = 0; zmu[5] = 333;
     assert(zmu[1] == 111 && zmu[3] == 222 && zmu[5] == 333);
 
@@ -25619,42 +25659,34 @@ int main(void) {
     uint64_t *zta = (uint64_t *)gc_alloc_typed_array(128, &arr_td);
     assert(zta[0] == 0 && zta[1] == 0);
 
-    /* 2. Write barrier across nursery, slab, and multi-card large containers */
+    /* 2. Deterministic write barrier across nursery, slab, two distinct large cards & cross-512B card span */
+    gc_set_thresholds(256u * 1024u, 8u * 1024u * 1024u);
     void **old_nurs = (void **)gc_alloc(64);
     void **old_slab = (void **)gc_alloc(2048);
-    void **old_large = (void **)gc_alloc(16384); /* 2048 words = 32 cards */
+    void **old_large = (void **)gc_alloc(16384); /* 2048 words = 32 cards (64 words/card) */
     int64_t h_nurs = gc_handle_new(old_nurs);
     int64_t h_slab = gc_handle_new(old_slab);
     int64_t h_large = gc_handle_new(old_large);
     gc_collect_major();
 
-    uint64_t *y0 = (uint64_t *)gc_alloc_atomic(32);
-    uint64_t *y1 = (uint64_t *)gc_alloc_atomic(32);
-    uint64_t *y2 = (uint64_t *)gc_alloc_atomic(32);
-    uint64_t *y3 = (uint64_t *)gc_alloc_atomic(32);
-    y0[0] = 0x10101010ULL;
-    y1[0] = 0x20202020ULL;
-    y2[0] = 0x30303030ULL;
-    y3[0] = 0x40404040ULL;
+    size_t minor_before = gc_minor_collection_count();
+    p3c_store_young_and_scrub(h_nurs, h_slab, h_large);
+    if (getenv("SIDRA_GC_STRESS") == NULL) {
+        assert(gc_minor_collection_count() == minor_before);
+    }
 
-    old_nurs[1] = y0;
-    gc_write_barrier(old_nurs);
-    old_slab[100] = y1;
-    gc_write_barrier_slot(old_slab, &old_slab[100], sizeof(void *));
-    old_large[1] = y2;
-    gc_write_barrier_slot(old_large, &old_large[1], sizeof(void *));
-    old_large[1900] = y3;
-    gc_write_barrier_slot(old_large, &old_large[1900], sizeof(void *));
-
-    /* Trigger minor/stress collections via fresh garbage */
-    for (int i = 0; i < 4000; i++) {
+    /* Allocate fresh young garbage until at least one real minor collection completes after the barriers */
+    for (int i = 0; i < 60000 && gc_minor_collection_count() == minor_before; i++) {
         uint64_t *g = (uint64_t *)gc_alloc_atomic(128);
         g[0] = (uint64_t)i;
     }
+    assert(gc_minor_collection_count() > minor_before);
     assert(((uint64_t *)((void **)gc_handle_get(h_nurs))[1])[0] == 0x10101010ULL);
     assert(((uint64_t *)((void **)gc_handle_get(h_slab))[100])[0] == 0x20202020ULL);
     assert(((uint64_t *)((void **)gc_handle_get(h_large))[1])[0] == 0x30303030ULL);
     assert(((uint64_t *)((void **)gc_handle_get(h_large))[1900])[0] == 0x40404040ULL);
+    assert(((uint64_t *)((void **)gc_handle_get(h_large))[63])[0] == 0x50505050ULL);
+    assert(((uint64_t *)((void **)gc_handle_get(h_large))[64])[0] == 0x60606060ULL);
     gc_handle_free(h_nurs);
     gc_handle_free(h_slab);
     gc_handle_free(h_large);
@@ -25704,6 +25736,46 @@ EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/gc_core_p3c.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_core_p3c$EXE_EXT"
 assert_eq "t89_gc_core_p3c" "GC_CORE_P3C_OK" "$("$T89_DIR/t89_gc_core_p3c$EXE_EXT")"
 assert_eq "t89_gc_core_p3c_stress" "GC_CORE_P3C_OK" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T89_DIR/t89_gc_core_p3c$EXE_EXT")"
+
+# Verify `-O0` `gc_init` captures its own public C frame directly without an extra wrapper frame
+cat > "$T89_DIR/gc_init_o0.c" << 'EOF'
+#include "gc.h"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+
+extern void *gc_aux_threads_head(void);
+
+__attribute__((noinline)) static uintptr_t probe_sibling_frame(void) {
+    return (uintptr_t)__builtin_frame_address(0);
+}
+
+__attribute__((noinline)) static void work_after_gc_init(void) {
+    uint64_t *keep = (uint64_t *)gc_alloc_atomic(64);
+    keep[0] = 0xFEEDFACE12345678ULL;
+    gc_collect_major();
+    assert(keep[0] == 0xFEEDFACE12345678ULL);
+}
+
+int main(void) {
+    uintptr_t sibling_fp = probe_sibling_frame();
+    gc_init(131072);
+    /* `root_start` is at fixed offset 504 of `gc_thread_t`; must match sibling direct-frame depth (no extra wrapper frame) */
+    uint8_t *thr = (uint8_t *)gc_aux_threads_head();
+    assert(thr != NULL);
+    uintptr_t root_start = *(uintptr_t *)(thr + 504);
+    uintptr_t diff = (root_start >= sibling_fp) ? (root_start - sibling_fp) : (sibling_fp - root_start);
+    assert(root_start != 0 && diff <= 32u);
+    work_after_gc_init();
+    puts("GC_INIT_O0_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O0 -Iruntime/include -c runtime/runtime/gc_bitmap.c -o "$T89_DIR/gc_bitmap_o0.o"
+"$SIDRA_BIN" --freestanding -e runtime/gc.sdr -o "$T89_DIR/gc_o0.ll"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir -c "$T89_DIR/gc_o0.ll" -o "$T89_DIR/gc_o0.o"
+"$CC" $HOST_CC_TARGET -O0 -Iruntime/include "$T89_DIR/gc_init_o0.c" "$T89_DIR/gc_bitmap_o0.o" "$T89_DIR/gc_o0.o" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_init_o0$EXE_EXT"
+assert_eq "t89_gc_init_o0" "GC_INIT_O0_OK" "$(SIDRA_GC_POISON=1 "$T89_DIR/t89_gc_init_o0$EXE_EXT")"
 
 # 89ag. `runtime/gc.sdr` compiles cleanly in `-g` freestanding mode
 "$SIDRA_BIN" --freestanding -g -e runtime/gc.sdr -o "$T89_DIR/gc_dbg.ll"
