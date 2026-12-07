@@ -27391,6 +27391,33 @@ def indirectWalk(n: Int): Int =
 def tailHopWalk(n: Int): Int =
     if (n <= 0) 7 else hopDispatch(i32ToInt(cAbs(intToI32(n - 1))))
 
+pub extern "p53_threshold_probe" def thresholdProbe(x: Int): Bool =
+    shortWrap(x) == 0
+
+def walkAnd(n: Int, enabled: Bool): Int =
+    if (n <= 0) 7 else {
+        let v = walkAnd(n - 1, enabled);
+        let selected = enabled && thresholdProbe(v);
+        shortWrap(v + (if (selected) 2 else n))
+    }
+
+def walkMatch(n: Int, tag: Int): Int =
+    if (n <= 0) 7 else {
+        let v = walkMatch(n - 1, tag);
+        let extra = match tag {
+            1 if (thresholdProbe(v)) -> 3,
+            _ -> n,
+        };
+        shortWrap(v + extra)
+    }
+
+def finishCell: Cell (Int -> Int) = cell ((x: Int) -> x)
+def walkClosure(n: Int): Int =
+    if (n <= 0) 7 else {
+        let v = walkClosure(n - 1);
+        (@finishCell)(v + n)
+    }
+
 pub extern "p53_named_adapter" def renamedAdapter(x: Int): Int = {
     let a = shortWrap(x);
     let b = shortWrap(x + 1);
@@ -27442,8 +27469,10 @@ def main(): Void = {
     nextDispatch <- tailHopWalk;
     altDispatch <- tailHopWalk;
     let r9 = tailHopWalk(4);
+    finishCell <- shortWrap;
+    let r10 = walkAnd(4, false) + walkMatch(4, 0) + walkClosure(4);
     let r7 = dag1(1) + unwindRec(4, 7);
-    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9))
+    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9) + "|" + intToStr(r10))
 }
 EOF
 "$SIDRA_BIN" -e "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag.ll"
@@ -27511,6 +27540,23 @@ abs_pos = tw_body.find('call i32 @abs(')
 thop_pos = tw_body.find('tail call i64 @hopDispatch(')
 assert abs_pos > 0 and thop_pos > abs_pos, f"tailHopWalk must preserve tail call @hopDispatch after @abs: {tw_body}"
 assert '@gc_safepoint_slow()' not in tw_body[thop_pos:], f"tailHopWalk must not emit exit poll after tail call @hopDispatch: {tw_body}"
+
+# (e2) Short-circuit &&/||, guarded match mismatch, and indirect closure continuations must NOT lose unwind polls
+for fn_nm in ['walkAnd', 'walkMatch']:
+    wb = fn_body(fn_nm)
+    assert has_entry_poll(wb), f"{fn_nm} must retain entry poll"
+    rpos = wb.find(f'call i64 @{fn_nm}(')
+    retp = wb.rfind('ret i64')
+    assert rpos > 0 and retp > rpos, f"expected recursive call in {fn_nm}: {wb}"
+    assert '@gc_safepoint_slow()' in wb[rpos:retp], f"{fn_nm} must retain unwind poll on skipped-RHS/mismatch path: {wb}"
+    assert 'tail call i64 @shortWrap(' not in wb, f"{fn_nm} must not bypass exit poll via tail call @shortWrap: {wb}"
+
+wc_body = fn_body('walkClosure')
+assert has_entry_poll(wc_body), "walkClosure must retain entry poll"
+wcr = wc_body.find('call i64 @walkClosure(')
+wct = wc_body.find('tail call i64 %')
+assert wcr > 0 and wct > wcr, f"walkClosure must preserve tail closure call after recursive call: {wc_body}"
+assert '@gc_safepoint_slow()' in wc_body[wcr:wct], f"walkClosure must poll after recursive return before tail closure call: {wc_body}"
 
 # (f) Renamed C export implementation (@renamedAdapter) MUST keep plain ptr %fvs and NO willreturn/memory
 ad_hdr = fn_body('renamedAdapter').splitlines()[0]

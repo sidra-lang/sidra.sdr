@@ -1775,9 +1775,14 @@ def scanTailAndUnwindCalls(
     TmGlobalVar(_) -> reentIn,
     TmGetTag(e) -> scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, e, false, reentIn, hasTailRec, needsUnwindPoll),
     TmUn(_, e) -> scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, e, false, reentIn, hasTailRec, needsUnwindPoll),
-    TmBin(_, l, r) -> {
+    TmBin(op, l, r) -> {
         let rl = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, l, false, reentIn, hasTailRec, needsUnwindPoll);
-        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, r, false, rl, hasTailRec, needsUnwindPoll)
+        let rr = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, r, false, rl, hasTailRec, needsUnwindPoll);
+        match op {
+            OpAnd -> rl || rr,
+            OpOr -> rl || rr,
+            _ -> rr,
+        }
     },
     TmTuple(es) -> {
         let cur = cell reentIn;
@@ -1815,19 +1820,29 @@ def scanTailAndUnwindCalls(
         rt || re
     },
     TmWhile(c, b) -> {
-        let rc = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, c, false, reentIn, hasTailRec, needsUnwindPoll);
-        let rb = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, b, false, rc, hasTailRec, needsUnwindPoll);
-        rc || rb
+        let rc1 = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, c, false, reentIn, hasTailRec, needsUnwindPoll);
+        let bodyIn = if (termNeedsSafepoint(c) || termNeedsSafepoint(b)) false else rc1;
+        let rb = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, b, false, bodyIn, hasTailRec, needsUnwindPoll);
+        let rc2 =
+            if (rb && !reentIn) scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, c, false, true, hasTailRec, needsUnwindPoll)
+            else rc1;
+        rc1 || rc2
     },
     TmMatch(s, arms) -> {
         let rs = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, s, false, reentIn, hasTailRec, needsUnwindPoll);
-        let guardReent = cell rs;
+        let curIn = cell rs;
         let anyArmOut = cell false;
         forEach(arms, (a: CoreArm) -> {
-            forEach(a.caGuard, g ->
-                guardReent <- scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, g, false, @guardReent, hasTailRec, needsUnwindPoll)
-            );
-            let ab = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, a.caBody, inTail, @guardReent, hasTailRec, needsUnwindPoll);
+            let armIn = match a.caGuard {
+                Some(g) -> {
+                    let rg = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, g, false, @curIn, hasTailRec, needsUnwindPoll);
+                    // Preserve pattern-mismatch edge (@curIn) merged with guard-false edge (rg) for later arms
+                    curIn <- @curIn || rg;
+                    rg
+                },
+                None -> @curIn,
+            };
+            let ab = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, a.caBody, inTail, armIn, hasTailRec, needsUnwindPoll);
             if (ab) anyArmOut <- true
         });
         @anyArmOut
@@ -1836,6 +1851,8 @@ def scanTailAndUnwindCalls(
         let rc = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, c, false, reentIn, hasTailRec, needsUnwindPoll);
         let cur = cell rc;
         forEach(args, a -> cur <- scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, a, false, @cur, hasTailRec, needsUnwindPoll));
+        // Unknown closure target may itself be a poll-elided wrapper (e.g. `shortWrap`)
+        if (@cur) needsUnwindPoll <- true;
         if (inTail) { hasTailRec <- true; false } else true
     },
     TmApplyDir(vd, args) -> {
@@ -1844,25 +1861,32 @@ def scanTailAndUnwindCalls(
         let reentAfterArgs = @cur;
         let isShadowed = isShadowedBuiltinCall(mctx, vd.vname);
         if (!isShadowed && (vd.vname == "withForeignPtr" || vd.vname == "withAlloca")) {
+            if (reentAfterArgs) needsUnwindPoll <- true;
             true
         } else if (!isShadowed && isPureBuiltinIntrinsic(vd.vname)) {
             reentAfterArgs
         } else if (mapContains(mctx.mcExterns, vd.vname)) {
+            if (reentAfterArgs) needsUnwindPoll <- true;
             if (inTail) false else true
         } else if (!isReservedIntrinsicName(vd.vname) && mapContains(mctx.mcFns, vd.vname)) {
-            let isElided = mapContains(elidedFnMap, vd.vname);
-            let isPolled = mapContains(keepSpMap, vd.vname);
-            let isReentCallee = isSameCyclicSccMap(cyclicSccMap, fnName, vd.vname) || mapContains(canReachCbMap, vd.vname);
-            if (isElided && reentAfterArgs) needsUnwindPoll <- true;
-            if (isReentCallee) {
-                if (inTail) { hasTailRec <- true; false } else true
-            } else if (isPolled) {
-                // Non-reentrant callee with its own entry safepoint poll resets any prior unwind debt
-                false
-            } else {
+            if (isBuiltinHashStringFastCall(mctx, vd.vname, args, schemeBody(tm.tscm))) {
                 reentAfterArgs
+            } else {
+                let isElided = mapContains(elidedFnMap, vd.vname);
+                let isPolled = mapContains(keepSpMap, vd.vname);
+                let isReentCallee = isSameCyclicSccMap(cyclicSccMap, fnName, vd.vname) || mapContains(canReachCbMap, vd.vname);
+                if (isElided && reentAfterArgs) needsUnwindPoll <- true;
+                if (isReentCallee) {
+                    if (inTail) { hasTailRec <- true; false } else true
+                } else if (isPolled) {
+                    // Non-reentrant callee with its own entry safepoint poll resets any prior unwind debt
+                    false
+                } else {
+                    reentAfterArgs
+                }
             }
         } else if (!isKnownNonCallbackRuntimeIntrinsic(vd.vname)) {
+            if (reentAfterArgs) needsUnwindPoll <- true;
             true
         } else {
             reentAfterArgs
