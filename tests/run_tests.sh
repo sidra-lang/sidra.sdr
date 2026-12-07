@@ -25969,16 +25969,18 @@ printf 'hello' > "$T89_DIR/stat_probe.txt"
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/t89_sys_fs_stdin.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_sys_fs_stdin$EXE_EXT"
 assert_eq "t89_sys_fs_stdin" "SYS_FS_STDIN_OK" "$(printf 'alpha\r\nbeta999\n' | "$T89_DIR/t89_sys_fs_stdin$EXE_EXT" "$T89_DIR" "$T89_DIR/stat_probe.txt")"
 
-# 89aj. Freestanding C99 bool (`i32` return / target-matched `i8` param) ABI, matching def/call attrs, widen(_Bool), & non-escaping Option/Ptr `cell` stack promotion
+# 89aj. Freestanding C99 bool (`i32` return / target-matched `i8`/`i32` param) ABI, matching def/call attrs, widen(_Bool), dirty inbound upper bits, 10-arg stack spill & non-escaping Option/Ptr `cell` stack promotion
 cat > "$T89_DIR/t89_bool_cell.sdr" << 'EOF'
 extern "c_bool_neg" def cBoolNeg(x: Bool): Bool
 extern "c_bool_widen" def cBoolWiden(x: Bool): Int32
+extern "c_bool_sum10" def cBoolSum10(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, g: Bool, h: Bool, i: Bool, j: Bool): Int32
 extern "asm_dirty_bool_ret" def asmDirtyBoolRet(flag: Int32): Bool
 extern "sdr_fs_bool_xor" def boolXorAlias(a: Bool, b: Bool): Bool
 extern ptr def callBoolCb(fn: CFnPtr (Bool -> Bool), x: Bool): Bool
 
 def localNegCb(x: Bool): Bool = !x
 
+pub extern "sdr_fs_bool_neg" def boolNeg(x: Bool): Bool = !x
 pub extern "sdr_fs_bool_xor" def boolXor(a: Bool, b: Bool): Bool = a != b
 pub extern "sdr_fs_alias_xor" def aliasXor(a: Bool, b: Bool): Bool = boolXorAlias(a, b)
 pub extern "sdr_fs_cb_neg" def cbNeg(x: Bool): Bool = callBoolCb(__rtFnPtr(localNegCb), x)
@@ -25988,6 +25990,22 @@ pub extern "sdr_fs_call_widen" def callWiden(word: Int): Int32 = {
     if (low < 2) cBoolWiden(low != 0) else -1i32
 }
 pub extern "sdr_fs_call_dirty_ret" def callDirtyRet(flag: Int32): Bool = asmDirtyBoolRet(flag)
+pub extern "sdr_fs_bool_sum10" def boolSum10(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, g: Bool, h: Bool, i: Bool, j: Bool): Int32 = {
+    let s = cell 0i32;
+    if (a) s <- @s + 1i32;
+    if (b) s <- @s + 1i32;
+    if (c) s <- @s + 1i32;
+    if (d) s <- @s + 1i32;
+    if (e) s <- @s + 1i32;
+    if (f) s <- @s + 1i32;
+    if (g) s <- @s + 1i32;
+    if (h) s <- @s + 1i32;
+    if (i) s <- @s + 1i32;
+    if (j) s <- @s + 1i32;
+    @s
+}
+pub extern "sdr_fs_call_c_sum10" def callCSum10(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, g: Bool, h: Bool, i: Bool, j: Bool): Int32 =
+    cBoolSum10(a, b, c, d, e, f, g, h, i, j)
 
 pub extern "sdr_fs_cell_escape" def cellEscape(arrPtr: Ptr, n: Int): Option Ptr = {
     let arr: Cell Ptr = __rtPtrToCell(arrPtr);
@@ -26025,16 +26043,24 @@ if grep -E '(zeroext|signext) i1' "$T89_DIR/t89_bool_cell.ll" >/dev/null 2>&1; t
     echo "FAIL [t89_freestanding_bool_abi]: emitted zeroext/signext i1 in freestanding IR" >&2
     exit 1
 fi
-if [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "aarch64" ]; then
-    T89_BP="i8"
-else
+if [ "$UNAME_S" = "Darwin" ] && [ "$UNAME_M" = "arm64" ]; then
+    T89_BT="i8"
     T89_BP="i8 zeroext"
+elif [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "x86_64" ]; then
+    T89_BT="i32"
+    T89_BP="i32"
+elif [ "$UNAME_S" = "Darwin" ] && [ "$UNAME_M" = "x86_64" ]; then
+    T89_BT="i32"
+    T89_BP="i32"
+else
+    T89_BT="i8"
+    T89_BP="i8"
 fi
 assert_eq "t89_bool_export_sig" "1" "$(grep -c "^define i32 @sdr_fs_bool_xor(${T89_BP} %carg0, ${T89_BP} %carg1)" "$T89_DIR/t89_bool_cell.ll")"
 assert_eq "t89_bool_import_sig" "1" "$(grep -c "^declare i32 @c_bool_neg(${T89_BP})" "$T89_DIR/t89_bool_cell.ll")"
 assert_eq "t89_bool_alias_call_sig" "1" "$(grep -c "call i32 @sdr_fs_bool_xor(${T89_BP} " "$T89_DIR/t89_bool_cell.ll")"
 assert_eq "t89_bool_cb_def_sig" "1" "$(grep -c "^define internal i32 @__sdr_cb_localNegCb(${T89_BP} %carg0)" "$T89_DIR/t89_bool_cell.ll")"
-assert_eq "t89_bool_cb_call_sig" "1" "$(grep -c "call i32 (i8) @__sdr_cb_localNegCb(${T89_BP} " "$T89_DIR/t89_bool_cell.ll")"
+assert_eq "t89_bool_cb_call_sig" "1" "$(grep -c "call i32 (${T89_BT}) @__sdr_cb_localNegCb(${T89_BP} " "$T89_DIR/t89_bool_cell.ll")"
 cat > "$T89_DIR/t89_bool_cell_asm.S" << 'EOF'
 #if defined(__APPLE__)
 #define SYM(name) _##name
@@ -26044,6 +26070,7 @@ cat > "$T89_DIR/t89_bool_cell_asm.S" << 'EOF'
 .text
 .globl SYM(asm_dirty_bool_ret)
 .globl SYM(asm_raw_u32_xor)
+.globl SYM(asm_raw_u32_neg)
 #if defined(__aarch64__)
 .p2align 2
 SYM(asm_dirty_bool_ret):
@@ -26063,6 +26090,9 @@ SYM(asm_raw_u32_xor):
     orr  w1, w1, w9
 #endif
     b SYM(sdr_fs_bool_xor)
+.p2align 2
+SYM(asm_raw_u32_neg):
+    b SYM(sdr_fs_bool_neg)
 #elif defined(__x86_64__) || defined(_M_X64)
 .p2align 4
 SYM(asm_dirty_bool_ret):
@@ -26079,7 +26109,17 @@ SYM(asm_dirty_bool_ret):
     ret
 .p2align 4
 SYM(asm_raw_u32_xor):
+#if defined(_WIN32)
+    orl $0x12340000, %ecx
+    orl $0x56780000, %edx
+#else
+    orl $0x12340000, %edi
+    orl $0x56780000, %esi
+#endif
     jmp SYM(sdr_fs_bool_xor)
+.p2align 4
+SYM(asm_raw_u32_neg):
+    jmp SYM(sdr_fs_bool_neg)
 #endif
 EOF
 cat > "$T89_DIR/t89_bool_cell_main.c" << 'EOF'
@@ -26090,17 +26130,27 @@ cat > "$T89_DIR/t89_bool_cell_main.c" << 'EOF'
 
 bool c_bool_neg(bool x) { return !x; }
 int32_t c_bool_widen(bool x) { return (int32_t)x; }
+int32_t c_bool_sum10(bool a, bool b, bool c, bool d, bool e, bool f, bool g, bool h, bool i, bool j) {
+    return (int32_t)a + (int32_t)b + (int32_t)c + (int32_t)d + (int32_t)e +
+           (int32_t)f + (int32_t)g + (int32_t)h + (int32_t)i + (int32_t)j;
+}
 
+extern bool sdr_fs_bool_neg(bool x);
 extern bool sdr_fs_bool_xor(bool a, bool b);
 extern bool sdr_fs_alias_xor(bool a, bool b);
 extern bool sdr_fs_cb_neg(bool x);
 extern bool sdr_fs_call_c_neg(bool x);
 extern int32_t sdr_fs_call_widen(int64_t word);
 extern bool sdr_fs_call_dirty_ret(int32_t flag);
+extern int32_t sdr_fs_bool_sum10(bool a, bool b, bool c, bool d, bool e, bool f, bool g, bool h, bool i, bool j);
+extern int32_t sdr_fs_call_c_sum10(bool a, bool b, bool c, bool d, bool e, bool f, bool g, bool h, bool i, bool j);
 extern uint32_t asm_raw_u32_xor(uint32_t a, uint32_t b);
+extern uint32_t asm_raw_u32_neg(uint32_t x);
 extern void *sdr_fs_cell_escape(void **arr, int64_t n);
 
 int main(void) {
+    assert(sdr_fs_bool_neg(false) == true);
+    assert(sdr_fs_bool_neg(true) == false);
     assert(sdr_fs_bool_xor(false, false) == false);
     assert(sdr_fs_bool_xor(true, false) == true);
     assert(sdr_fs_bool_xor(false, true) == true);
@@ -26112,19 +26162,32 @@ int main(void) {
     assert(sdr_fs_call_c_neg(false) == true);
     assert(sdr_fs_call_c_neg(true) == false);
 
-    /* Regression: caller must zero-extend Bool param on Darwin arm64 / x86_64 even when low byte is extracted from >255 word */
+    /* Regression: caller must zero-extend Bool param on Darwin arm64 / SysV x86_64 even when low byte is extracted from >255 word */
     assert(sdr_fs_call_widen(0) == 0);
     assert(sdr_fs_call_widen(1) == 1);
     assert(sdr_fs_call_widen(256) == 0);
     assert(sdr_fs_call_widen(257) == 1);
 
-    /* Target asm stubs verify dirty upper-bit returns and full 32-bit zero-extended export returns (plus dirty param bits on Linux arm64) */
+    /* 10-argument Bool stack-spill roundtrip in both directions */
+    assert(sdr_fs_bool_sum10(true, false, true, false, true, false, true, false, true, true) == 6);
+    assert(sdr_fs_call_c_sum10(false, true, false, true, false, true, false, true, false, true) == 5);
+
+    /* Target asm stubs verify dirty upper-bit returns, full 32-bit zero-extended export returns, and dirty param upper bits on non-Apple-ARM64 */
     assert(sdr_fs_call_dirty_ret(0) == false);
     assert(sdr_fs_call_dirty_ret(1) == true);
     assert(asm_raw_u32_xor(0u, 0u) == 0u);
     assert(asm_raw_u32_xor(1u, 0u) == 1u);
     assert(asm_raw_u32_xor(0u, 1u) == 1u);
     assert(asm_raw_u32_xor(1u, 1u) == 0u);
+#if !(defined(__APPLE__) && defined(__aarch64__))
+    assert(asm_raw_u32_neg(0x100u) == 1u);
+    assert(asm_raw_u32_neg(0x12340000u) == 1u);
+    assert(asm_raw_u32_neg(0x101u) == 0u);
+    assert(asm_raw_u32_neg(0x12340001u) == 0u);
+#else
+    assert(asm_raw_u32_neg(0u) == 1u);
+    assert(asm_raw_u32_neg(1u) == 0u);
+#endif
 
     int x = 99;
     void *arr[3] = { NULL, &x, NULL };
