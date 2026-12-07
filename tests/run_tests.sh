@@ -23791,6 +23791,43 @@ if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r14_structured_fd_escape_bad.sdr
     exit 1
 fi
 
+# Case R15a/b: Structural FunDep match `a = List b` vs `List c` WITHOUT passing `witness: b` to `later`
+# (both plain `second(x: c)` and constrained `(Eq c) => second(x: c)`), plus concrete escape negative.
+cat > "$T89_ROOT/p43_r15_witness.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (List Bool) { def out(key) = [true] }
+def (Out k a, Out k (List b)) => first(key: k, xs: a, witness: b): a = later(xs)
+def second(x: c): List c = later([x])
+def later(xs) = xs
+def main(): Void = printLn(match (first(0, [true], false), second(7)) { (Cons(true, _), Cons(7, _)) -> "ok", _ -> "bad" })
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r15_witness$EXE_EXT" "$T89_ROOT/p43_r15_witness.sdr"
+assert_eq "p43_r15_witness_native" "ok" "$("$T89_ROOT/p43_r15_witness$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r15_witness_eq.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (List Bool) { def out(key) = [true] }
+def (Out k a, Out k (List b)) => first(key: k, xs: a, witness: b): a = later(xs)
+def (Eq c) => second(x: c): List c = later([x])
+def later(xs) = xs
+def main(): Void = printLn(match (first(0, [true], false), second(7)) { (Cons(true, _), Cons(7, _)) -> "ok", _ -> "bad" })
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r15_witness_eq$EXE_EXT" "$T89_ROOT/p43_r15_witness_eq.sdr"
+assert_eq "p43_r15_witness_eq_native" "ok" "$("$T89_ROOT/p43_r15_witness_eq$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r15_witness_bool_bad.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (List Bool) { def out(key) = [true] }
+def (Out k a, Out k (List b)) => first(key: k, xs: a, witness: b): a = later(xs)
+def second(): List Bool = later([true])
+def later(xs) = xs
+def main(): Void = printLn("bad")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r15_witness_bool_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r15_witness_bool_bad]: expected concrete List Bool escape to be rejected" >&2
+    exit 1
+fi
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
