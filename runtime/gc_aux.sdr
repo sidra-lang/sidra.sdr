@@ -1,14 +1,14 @@
-// Sidra Freestanding GC Auxiliary Subsystems (`runtime/gc_aux.sdr`)
+// Sidra Freestanding GC Auxiliary & Thread/Root Runtime (`runtime/gc_aux.sdr`)
 //
 // Pure Sidra implementation of:
-// 1. Generational GCHandle table (`gc_handle_new`, `gc_handle_try_get`,
-//    `gc_handle_is_valid`, `gc_handle_get`, `gc_handle_free`)
-// 2. Two-phase non-resurrecting GC Cleanup & ForeignPtr
-//    (`gc_cleanup_register`, `gc_cleanup_cancel`, `gc_external_live_bytes`,
-//    `gc_foreign_ptr_new`, `gc_foreign_ptr_alloc`, `gc_foreign_ptr_get`)
+// 1. Generational GCHandle table (`gc_handle_*`)
+// 2. Two-phase non-resurrecting GC Cleanup & ForeignPtr (`gc_cleanup_*`, `gc_foreign_ptr_*`)
 // 3. Compiler-owned atomic scoped storage (`sdr_scoped_alloc`, `sdr_scoped_free`)
-// 4. NoScan bump-pointer region pool (`sdr_region_alloc`, `sdr_region_release`,
-//    `sdr_region_trim`)
+// 4. NoScan & Scanned bump-pointer region pools (`sdr_region_*`, `sdr_region_scanned_*`)
+// 5. Scoped pointer arrays (`sdr_scoped_ptr_alloc`, `sdr_scoped_ptr_free`)
+// 6. Global root & type-descriptor registries + `gc_run_globals_init_once`
+// 7. GC thread lifecycle, cooperative safepoints, lock-free blocking/idle
+//    sections, scheduler observation, and embedded host enter/leave protocol
 //
 // Compiled with `sidra --freestanding`.
 
@@ -21,36 +21,65 @@ extern "gc_internal_unlock" def c_gc_unlock(): Void
 extern "gc_internal_add_external_alloc_locked" def c_gc_add_external_alloc_locked(bytes: Int): Int32
 extern "gc_internal_pin_nursery_for_ptr" def c_gc_pin_nursery_for_ptr(addr: Int): Void
 extern "gc_internal_is_obj_marked" def c_gc_is_obj_marked(p: Ptr): Int32
+extern "gc_internal_stw_wait_resume_locked" def c_gc_stw_wait_resume_locked(): Void
+extern "gc_internal_stw_signal_park_locked" def c_gc_stw_signal_park_locked(): Void
+extern "gc_internal_retire_thread_on_detach_locked" def c_gc_retire_thread_on_detach_locked(thr: Ptr): Void
+extern "gc_internal_veto_conc_mark_for_legacy" def c_gc_veto_conc_mark_for_legacy(): Void
+extern "gc_internal_enable_conc_mark_fast" def c_gc_enable_conc_mark_fast(): Void
 extern "gc_alloc_atomic" def c_gc_alloc_atomic(sz: Int): Ptr
 extern "gc_collect_major" def c_gc_collect_major(): Void
+extern "gc_enter_blocking_capture" def c_gc_enter_blocking_capture(): Void
+extern "gc_safepoint_slow" def c_gc_safepoint_slow(): Void
+extern "sidra_rt_init" def c_sidra_rt_init(): Void
 
 extern "sdr_os_static_mutex" def c_static_mutex(id: Int32): Ptr
+extern "sdr_os_static_cond" def c_static_cond(id: Int32): Ptr
 extern "sdr_os_mutex_lock" def c_mutex_lock(m: Ptr): Void
 extern "sdr_os_mutex_unlock" def c_mutex_unlock(m: Ptr): Void
+extern "sdr_os_cond_wait" def c_cond_wait(c: Ptr, m: Ptr): Void
+extern "sdr_os_cond_broadcast" def c_cond_broadcast(c: Ptr): Void
 extern "sdr_os_aligned_alloc64" def c_aligned_alloc64(n: Int): Option Ptr
 extern "sdr_os_aligned_free_fn" def c_aligned_free_fn(): Ptr
+extern "sdr_os_current_stack_sp" def c_current_stack_sp(): Int
+extern "sdr_os_jmp_buf_size" def c_jmp_buf_size(): Int
+extern "sdr_os_host_tls_set" def c_host_tls_set(dtor: CFnPtr (Option Ptr -> Void), val: Ptr): Int32
+extern "sdr_os_host_tls_clear" def c_host_tls_clear(): Void
 
 extern "sdr_sys_fd_write" def c_fd_write(fd: Int32, buf: Ptr, len: Int): Int
 extern "sdr_sys_stdio_flush" def c_stdio_flush(fd: Int32): Void
 
 extern "malloc" def c_malloc(sz: Int): Option Ptr
+extern "calloc" def c_calloc(count: Int, sz: Int): Option Ptr
 extern "realloc" def c_realloc(p: Option Ptr, sz: Int): Option Ptr
 extern "free" def c_free(p: Option Ptr): Void
 extern "memset" def c_memset(p: Ptr, val: Int32, len: Int): Ptr
+extern "memcpy" def c_memcpy(dst: Ptr, src: Ptr, n: Int): Ptr
 extern "abort" def c_abort(): Void
 
 // Typed indirect C callback trampolines
 extern ptr def callCleanupFn(fn: Ptr, arg: Option Ptr): Void
 extern ptr def callHandleVisitor(fn: Ptr, slotIdx: Int, obj: Ptr, ctx: Option Ptr): Void
+extern ptr def callRootVisitor(fn: Ptr, idx: Int, slotPtr: Ptr, ctx: Option Ptr): Void
+extern ptr def callVoidFn(fn: Ptr): Void
 
 // ============================================================================
-// Constants, Static Mutex IDs & Unsigned 64-Bit Budget Arithmetic
+// Constants, Static Mutex/Cond IDs & Unsigned 64-Bit Arithmetic
 // ============================================================================
 
 def muRegionPool(): Ptr = c_static_mutex(2i32)
+def muScannedRegionPool(): Ptr = c_static_mutex(3i32)
+def muGinit(): Ptr = c_static_mutex(4i32)
+def cvGinit(): Ptr = c_static_cond(2i32)
 
+def ordRelaxed(): Int = 0
 def ordAcquire(): Int = 1
 def ordRelease(): Int = 2
+def ordSeqCst(): Int = 4
+
+def thrRunning(): Int32 = 0i32
+def thrBlocked(): Int32 = 1i32
+def thrParked(): Int32 = 2i32
+def thrIdle(): Int32 = 3i32
 
 def maskU32(): Int = 4294967295
 def handleGenLimit(): Int = 2147483648
@@ -60,10 +89,42 @@ def regionPoolLimit(): Int = 64
 def regionSlabHeaderBytes(): Int = 16
 def regionSlabBytes(): Int = 16400
 
+def scannedRegionNodeWords(): Int = 40
+def scannedRegionMaskShift(): Int = 8
+def scannedRegionSlabHeaderBytes(): Int = 24
+def scannedRegionSlabBytes(): Int = 16408
+
+def scopedPtrPrefixBytes(): Int = 56
+def scopedPtrArrayHeader(): Int = 16777216
+
+def gcThreadMetaOffset(): Int = 504
+def gcThreadRegsOffset(): Int = 640
+def gcThreadTotalBytes(): Int = 2144
+def gcSafepointRegsBytes(): Int = 512
+def gcSavedBlockRegsOffset(): Int = 16
+def gcSavedBlockTotalBytes(): Int = 528
+
 def signBit64(): Int = 1 << 63
+def maxI64(): Int = 9223372036854775807
 
 def uGt(a: Int, b: Int): Bool = (a ^ signBit64()) > (b ^ signBit64())
 def uGe(a: Int, b: Int): Bool = (a ^ signBit64()) >= (b ^ signBit64())
+
+def uShr(v: Int, shift: Int): Int =
+    if (shift <= 0) v
+    else if (shift >= 64) 0
+    else ((v >> 1) & maxI64()) >> (shift - 1)
+
+// Exact unsigned 64-bit floor(u / d) for any positive signed divisor d in [1, 2^63 - 1].
+def uDivPos(u: Int, d: Int): Int =
+    if (u >= 0) u / d
+    else {
+        let half = (u >> 1) & maxI64();
+        let qh = half / d;
+        let rh = half - qh * d;
+        let r = rh * 2 + (u & 1);
+        if (uGe(r, d)) qh * 2 + 1 else qh * 2
+    }
 
 def uBudgetAdd(a: Int, b: Int): Int =
     if (uGt(a, (-1) - b)) -1 else a + b
@@ -185,6 +246,74 @@ extern data RegionSlab {
     used: Int,
 }
 
+// Public ABI shared with LLVM codegen (`runtime/include/gc.h`: `sdr_scanned_region_t`)
+extern data ScannedRegion {
+    head: Option (Cell ScannedRegionSlab),
+    tail: Option (Cell ScannedRegionSlab),
+    next: Option (Cell ScannedRegion),
+    minor_boundary: Option (Cell ScannedRegionSlab),
+    slab_count: Int,
+}
+
+// Header followed inline by `uint64_t words[2048]` at byte offset 24.
+extern data ScannedRegionSlab {
+    next: Option (Cell ScannedRegionSlab),
+    used: Int,
+    scanned_used: Int,
+}
+
+// 56-byte prefix followed inline by `uint64_t payload[]` (word 0 = length).
+extern data ScopedPtrArray {
+    next: Option (Cell ScopedPtrArray),
+    link: Cell (Option (Cell ScopedPtrArray)),
+    offsets: Option Ptr,
+    slot_count: Int,
+    stride: Int,
+    alloc_bytes: Int,
+    barrier_word: Int,
+}
+
+// Exact >40-word object pointer-bitmap descriptor header (`gc_type_desc_t`)
+extern data TypeDescHeader {
+    desc_id: Int32,
+    bitmap_words: Int32,
+}
+
+// Stack-allocated per-thread active `gc_run_globals_init_once` state frame
+extern data GinitFrame {
+    state_ptr: Int,
+    prev: Option (Cell GinitFrame),
+}
+
+// 16-byte header followed inline by 512-byte register snapshot (`total = 528 B`).
+extern data HostSavedBlock {
+    safepoint_sp: Int,
+    prev: Option (Cell HostSavedBlock),
+}
+
+// Portable fixed-offset thread metadata starting at byte offset 504 of `gc_thread_t`.
+// Verified by `_Static_assert`s in `runtime/runtime/gc_bitmap.c`.
+extern data GcThreadMeta {
+    root_start: Int,
+    safepoint_sp: Int,
+    state: Int32,
+    pad_state: Int32,
+    sched_word: Int,
+    saved_blocks: Option (Cell HostSavedBlock),
+    remset: Option Ptr,
+    remset_len: Int,
+    remset_cap: Int,
+    local_alloc_bytes: Int,
+    scoped_ptr_arrays: Option (Cell ScopedPtrArray),
+    scoped_ptr_bytes: Int,
+    scanned_regions: Option (Cell ScannedRegion),
+    scanned_region_slabs: Int,
+    next: Option Ptr,
+    prev: Option Ptr,
+    stress_nursery: Option Ptr,
+    pad_regs_align: Int,
+}
+
 // ============================================================================
 // Global & Thread-Local Runtime State
 // ============================================================================
@@ -207,9 +336,29 @@ def gCleanupNextToken(): Cell Int = __rtGlobal("__sdr_gc_cleanup_next_token")
 def gExternalBytesLive(): Cell Int = __rtGlobal("__sdr_gc_external_bytes_live")
 def tlsDrainingCleanups(): Cell Bool = __rtTls("__sdr_gc_tls_draining_cleanups")
 
-// NoScan bump-pointer region slab pool
+// NoScan & Scanned bump-pointer region slab pools
 def gRegionPool(): Cell (Option (Cell RegionSlab)) = __rtGlobal("__sdr_gc_region_pool")
 def gRegionPoolCount(): Cell Int = __rtGlobal("__sdr_gc_region_pool_count")
+def gScannedRegionPool(): Cell (Option (Cell ScannedRegionSlab)) = __rtGlobal("__sdr_gc_scanned_region_pool")
+def gScannedRegionPoolCount(): Cell Int = __rtGlobal("__sdr_gc_scanned_region_pool_count")
+
+// Global root & type-descriptor registries + globals init once
+def gGlobalRoots(): Cell (Option (Cell Ptr)) = __rtGlobal("__sdr_gc_global_roots")
+def gGlobalRootsCount(): Cell Int = __rtGlobal("__sdr_gc_global_roots_count")
+def gGlobalRootsCap(): Cell Int = __rtGlobal("__sdr_gc_global_roots_cap")
+
+def gTypeDescs(): Cell (Option (Cell (Option Ptr))) = __rtGlobal("__sdr_gc_type_descs")
+def gTypeDescCount(): Cell Int32 = __rtGlobal("__sdr_gc_type_desc_count")
+def gTypeDescCap(): Cell Int32 = __rtGlobal("__sdr_gc_type_desc_cap")
+
+def tlsGinitActive(): Cell (Option (Cell GinitFrame)) = __rtTls("__sdr_gc_tls_ginit_active")
+
+// ABI-pinned thread-local handle, STW request flag, thread registry & STW state
+def tlsThread(): Cell (Option Ptr) = __rtTls("__sdr_tls_thread")
+def gStwRequested(): Cell Int32 = __rtGlobal("__sdr_gc_stw_requested")
+def gThreadsHead(): Cell (Option Ptr) = __rtGlobal("__sdr_gc_threads_head")
+def gStwInProgress(): Cell Int32 = __rtGlobal("__sdr_gc_stw_in_progress")
+def gStwEpoch(): Cell Int = __rtGlobal("__sdr_gc_stw_epoch")
 
 // ============================================================================
 // 1. Generational GCHandle Table
@@ -863,3 +1012,910 @@ pub extern "sdr_region_trim" def rt_sdr_region_trim(): Void = {
     c_mutex_unlock(muRegionPool());
     regionFreeSlabs(slab)
 }
+
+// ============================================================================
+// 5. Thread Metadata Accessors & Scoped Pointer Arrays
+// ============================================================================
+
+def threadMeta(thr: Ptr): Cell GcThreadMeta =
+    __rtPtrToCell(__rtIntToPtr(__rtPtrToInt(thr) + gcThreadMetaOffset()))
+
+def threadRegsPtr(thr: Ptr): Ptr =
+    __rtIntToPtr(__rtPtrToInt(thr) + gcThreadRegsOffset())
+
+def savedBlockRegsPtr(sb: Cell HostSavedBlock): Ptr =
+    __rtIntToPtr(__rtPtrToInt(__rtCellToPtr(sb)) + gcSavedBlockRegsOffset())
+
+def clampedJmpBufSize(): Int = {
+    let sz = c_jmp_buf_size();
+    if (uGt(sz, gcSafepointRegsBytes())) gcSafepointRegsBytes() else sz
+}
+
+pub extern "sdr_scoped_ptr_alloc" def rt_sdr_scoped_ptr_alloc(
+    length: Int,
+    stride: Int,
+    offsets: Option Ptr,
+    slotCount: Int
+): Ptr = match @tlsThread() {
+    None -> {
+        fatalMsg("Invalid Sidra scoped pointer array allocation\n");
+        __rtIntToPtr(0)
+    },
+    Some(selfThr) -> {
+        let offsetsInvalid = match offsets {
+            None -> slotCount != 1,
+            Some(_) -> false,
+        };
+        if (length < 0 || stride < 8 || slotCount <= 0 || offsetsInvalid
+            || uGt(length, uDivPos((-1) - 64, stride))) {
+            fatalMsg("Invalid Sidra scoped pointer array allocation\n")
+        };
+        let bytes = length * stride + 8;
+        match c_calloc(1, scopedPtrPrefixBytes() + bytes) {
+            None -> {
+                fatalMsg("Sidra scoped pointer array allocation failed\n");
+                __rtIntToPtr(0)
+            },
+            Some(raw) -> {
+                let arr: Cell ScopedPtrArray = __rtPtrToCell(raw);
+                arr.offsets <- offsets;
+                arr.slot_count <- slotCount;
+                arr.stride <- stride;
+                arr.alloc_bytes <- bytes;
+                let payloadPtr = __rtIntToPtr(__rtPtrToInt(raw) + scopedPtrPrefixBytes());
+                let payloadLen: Cell Int = __rtPtrToCell(payloadPtr);
+                payloadLen <- length;
+                arr.barrier_word <- scopedPtrArrayHeader();
+                let meta = threadMeta(selfThr);
+                meta.scoped_ptr_bytes <- @meta.scoped_ptr_bytes + bytes;
+                arr.link <- meta.scoped_ptr_arrays;
+                let oldHead = @meta.scoped_ptr_arrays;
+                arr.next <- oldHead;
+                match oldHead {
+                    Some(h) -> { h.link <- arr.next },
+                    None -> (),
+                };
+                meta.scoped_ptr_arrays <- Some(arr);
+                payloadPtr
+            },
+        }
+    },
+}
+
+pub extern "sdr_scoped_ptr_free" def rt_sdr_scoped_ptr_free(memory: Option Ptr): Void =
+    match memory {
+        None -> (),
+        Some(mem) -> match @tlsThread() {
+            None -> fatalMsg("Invalid Sidra scoped pointer array free outside GC thread\n"),
+            Some(selfThr) -> {
+                let arr: Cell ScopedPtrArray =
+                    __rtPtrToCell(__rtIntToPtr(__rtPtrToInt(mem) - scopedPtrPrefixBytes()));
+                let linkSlot = @arr.link;
+                let nextOpt = @arr.next;
+                linkSlot <- nextOpt;
+                match nextOpt {
+                    Some(nxt) -> { nxt.link <- linkSlot },
+                    None -> (),
+                };
+                let meta = threadMeta(selfThr);
+                meta.scoped_ptr_bytes <- @meta.scoped_ptr_bytes - @arr.alloc_bytes;
+                c_free(Some(__rtCellToPtr(arr)))
+            },
+        },
+    }
+
+// ============================================================================
+// 6. Scanned Bump-Pointer Region Pool
+// ============================================================================
+
+def scannedSlabWords(slab: Cell ScannedRegionSlab): Cell Int =
+    __rtPtrToCell(__rtIntToPtr(__rtPtrToInt(__rtCellToPtr(slab)) + scannedRegionSlabHeaderBytes()))
+
+def scannedRegionFreeSlabs(headOpt: Option (Cell ScannedRegionSlab)): Void = {
+    let cur: Cell (Option (Cell ScannedRegionSlab)) = __rtAlloca();
+    cur <- headOpt;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            None -> { done <- true },
+            Some(s) -> {
+                let nextOpt = @s.next;
+                c_free(Some(__rtCellToPtr(s)));
+                cur <- nextOpt
+            },
+        }
+    }
+}
+
+pub extern "sdr_region_scanned_enter" def rt_sdr_region_scanned_enter(region: Cell ScannedRegion): Void =
+    match @tlsThread() {
+        None -> c_abort(),
+        Some(selfThr) -> {
+            let meta = threadMeta(selfThr);
+            region.head <- None;
+            region.tail <- None;
+            region.next <- @meta.scanned_regions;
+            region.minor_boundary <- None;
+            region.slab_count <- 0;
+            meta.scanned_regions <- Some(region)
+        },
+    }
+
+def scannedRegionGrow(region: Cell ScannedRegion): Cell ScannedRegionSlab = {
+    c_mutex_lock(muScannedRegionPool());
+    let popped = @gScannedRegionPool();
+    match popped {
+        Some(s) -> {
+            gScannedRegionPool() <- @s.next;
+            gScannedRegionPoolCount() <- @gScannedRegionPoolCount() - 1
+        },
+        None -> (),
+    };
+    c_mutex_unlock(muScannedRegionPool());
+    let slab: Cell ScannedRegionSlab = match popped {
+        Some(s) -> s,
+        None -> match c_malloc(scannedRegionSlabBytes()) {
+            Some(raw) -> __rtPtrToCell(raw),
+            None -> { c_abort(); __rtPtrToCell(__rtIntToPtr(0)) },
+        },
+    };
+    slab.used <- 0;
+    slab.scanned_used <- 0;
+    let oldHead = @region.head;
+    slab.next <- oldHead;
+    match oldHead {
+        None -> { region.tail <- Some(slab) },
+        Some(_) -> (),
+    };
+    region.head <- Some(slab);
+    region.slab_count <- @region.slab_count + 1;
+    match @tlsThread() {
+        Some(selfThr) -> {
+            let meta = threadMeta(selfThr);
+            meta.scanned_region_slabs <- @meta.scanned_region_slabs + 1
+        },
+        None -> c_abort(),
+    };
+    slab
+}
+
+pub extern "sdr_region_scanned_alloc" def rt_sdr_region_scanned_alloc(
+    region: Cell ScannedRegion,
+    header: Int
+): Ptr = {
+    let words = header & 255;
+    if (words == 0 || words > scannedRegionNodeWords()
+        || uShr(uShr(header, scannedRegionMaskShift()), words) != 0) {
+        c_abort()
+    };
+    let slab = match @region.head {
+        Some(s) ->
+            if (words + 1 > regionWords() - @s.used) scannedRegionGrow(region)
+            else s,
+        None -> scannedRegionGrow(region),
+    };
+    let u = @slab.used;
+    let wordsArr = scannedSlabWords(slab);
+    __rtIndex(wordsArr, u) <- header;
+    slab.used <- u + words + 1;
+    __rtCellToPtr(__rtIndex(wordsArr, u + 1))
+}
+
+pub extern "sdr_region_scanned_release" def rt_sdr_region_scanned_release(region: Cell ScannedRegion): Void =
+    match @tlsThread() {
+        None -> c_abort(),
+        Some(selfThr) -> {
+            let meta = threadMeta(selfThr);
+            let regAddr = __rtPtrToInt(__rtCellToPtr(region));
+            let topAddr = match @meta.scanned_regions {
+                Some(r) -> __rtPtrToInt(__rtCellToPtr(r)),
+                None -> 0,
+            };
+            if (topAddr != regAddr) {
+                c_abort()
+            };
+            meta.scanned_regions <- @region.next;
+            match (@region.head, @region.tail) {
+                (Some(head), Some(tail)) -> {
+                    let count = @region.slab_count;
+                    meta.scanned_region_slabs <- @meta.scanned_region_slabs - count;
+                    c_mutex_lock(muScannedRegionPool());
+                    tail.next <- @gScannedRegionPool();
+                    gScannedRegionPool() <- Some(head);
+                    gScannedRegionPoolCount() <- @gScannedRegionPoolCount() + count;
+                    c_mutex_unlock(muScannedRegionPool())
+                },
+                _ -> (),
+            }
+        },
+    }
+
+pub extern "sdr_scanned_region_trim" def rt_sdr_scanned_region_trim(keep: Int): Void = {
+    let excess: Cell (Option (Cell ScannedRegionSlab)) = __rtAlloca();
+    excess <- None;
+    c_mutex_lock(muScannedRegionPool());
+    let poolCount = @gScannedRegionPoolCount();
+    if (uGt(poolCount, keep)) {
+        let last: Cell (Cell (Option (Cell ScannedRegionSlab))) = __rtAlloca();
+        last <- gScannedRegionPool();
+        let i = cell 0;
+        while (uGt(keep, @i)) {
+            let k = @i;
+            match @(@last) {
+                Some(s) -> { last <- s.next },
+                None -> (),
+            };
+            i <- k + 1
+        };
+        let slot = @last;
+        excess <- @slot;
+        slot <- None;
+        gScannedRegionPoolCount() <- keep
+    };
+    c_mutex_unlock(muScannedRegionPool());
+    scannedRegionFreeSlabs(@excess)
+}
+
+// ============================================================================
+// 7. Global Root Registry, Type Descriptor Registry & Globals Init Once
+// ============================================================================
+
+pub extern "gc_register_root" def rt_gc_register_root(slotOpt: Option Ptr): Void =
+    match slotOpt {
+        None -> (),
+        Some(slot) -> {
+            let slotAddr = __rtPtrToInt(slot);
+            c_gc_lock();
+            let cnt = @gGlobalRootsCount();
+            let dup = cell false;
+            match @gGlobalRoots() {
+                Some(arr) -> {
+                    let i = cell 0;
+                    while (@i < cnt && !@dup) {
+                        let k = @i;
+                        if (__rtPtrToInt(@__rtIndex(arr, k)) == slotAddr) {
+                            dup <- true
+                        };
+                        i <- k + 1
+                    }
+                },
+                None -> (),
+            };
+            if (!@dup) {
+                let cap = @gGlobalRootsCap();
+                if (cnt >= cap) {
+                    let ncap = if (cap == 0) 256 else cap * 2;
+                    let curPtr: Option Ptr = match @gGlobalRoots() {
+                        Some(a) -> Some(__rtCellToPtr(a)),
+                        None -> None,
+                    };
+                    match c_realloc(curPtr, ncap * 8) {
+                        None -> {
+                            c_gc_unlock();
+                            fatalMsg("GC fatal: global roots allocation failed\n")
+                        },
+                        Some(nbRaw) -> {
+                            gGlobalRoots() <- Some(__rtPtrToCell(nbRaw));
+                            gGlobalRootsCap() <- ncap
+                        },
+                    }
+                };
+                match @gGlobalRoots() {
+                    Some(arr) -> {
+                        __rtIndex(arr, cnt) <- slot;
+                        gGlobalRootsCount() <- cnt + 1
+                    },
+                    None -> { c_gc_unlock(); c_abort() },
+                }
+            };
+            c_gc_unlock()
+        },
+    }
+
+pub extern "gc_aux_for_each_global_root_locked" def rt_gc_aux_for_each_global_root_locked(
+    cb: Ptr,
+    ctx: Option Ptr
+): Void = {
+    let cnt = @gGlobalRootsCount();
+    if (cnt > 0) {
+        match @gGlobalRoots() {
+            Some(arr) -> {
+                let i = cell 0;
+                while (@i < cnt) {
+                    let k = @i;
+                    callRootVisitor(cb, k, @__rtIndex(arr, k), ctx);
+                    i <- k + 1
+                }
+            },
+            None -> (),
+        }
+    }
+}
+
+pub extern "gc_aux_ensure_type_desc_id" def rt_gc_aux_ensure_type_desc_id(
+    desc: Cell TypeDescHeader
+): Int32 = {
+    let fastId = __rtAtomicLoad(desc.desc_id, ordAcquire());
+    if (fastId != 0i32) fastId
+    else {
+        c_gc_lock();
+        let curId = __rtAtomicLoad(desc.desc_id, ordRelaxed());
+        let outId = cell curId;
+        if (curId == 0i32) {
+            let cnt = i32ToInt(@gTypeDescCount()) & maskU32();
+            let cap = i32ToInt(@gTypeDescCap()) & maskU32();
+            if (cnt + 1 >= cap) {
+                let ncap = if (cap == 0) 64 else cap * 2;
+                if (uGt(ncap, maskU32())) {
+                    c_gc_unlock();
+                    fatalMsg("GC type descriptor registry allocation failed\n")
+                };
+                let curPtr: Option Ptr = match @gTypeDescs() {
+                    Some(t) -> Some(__rtCellToPtr(t)),
+                    None -> None,
+                };
+                match c_realloc(curPtr, ncap * 8) {
+                    None -> {
+                        c_gc_unlock();
+                        fatalMsg("GC type descriptor registry allocation failed\n")
+                    },
+                    Some(ntRaw) -> {
+                        let nt: Cell (Option Ptr) = __rtPtrToCell(ntRaw);
+                        if (cap == 0) {
+                            __rtIndex(nt, 0) <- None
+                        };
+                        gTypeDescs() <- Some(nt);
+                        gTypeDescCap() <- intToI32(ncap)
+                    },
+                }
+            };
+            let newId = cnt + 1;
+            let newId32 = intToI32(newId);
+            gTypeDescCount() <- newId32;
+            match @gTypeDescs() {
+                Some(t) -> { __rtIndex(t, newId) <- Some(__rtCellToPtr(desc)) },
+                None -> { c_gc_unlock(); c_abort() },
+            };
+            __rtAtomicStore(desc.desc_id, newId32, ordRelease());
+            outId <- newId32
+        };
+        c_gc_unlock();
+        @outId
+    }
+}
+
+pub extern "gc_aux_get_type_desc" def rt_gc_aux_get_type_desc(id: Int32): Option Ptr = {
+    let idU = i32ToInt(id) & maskU32();
+    let cntU = i32ToInt(@gTypeDescCount()) & maskU32();
+    if (idU > 0 && idU <= cntU) {
+        match @gTypeDescs() {
+            Some(t) -> @__rtIndex(t, idU),
+            None -> None,
+        }
+    } else None
+}
+
+pub extern "gc_aux_snapshot_type_descs_locked" def rt_gc_aux_snapshot_type_descs_locked(
+    outCount: Cell Int32
+): Option Ptr = {
+    let cntU = i32ToInt(@gTypeDescCount()) & maskU32();
+    if (cntU == 0) {
+        outCount <- 0i32;
+        None
+    } else match @gTypeDescs() {
+        None -> {
+            outCount <- 0i32;
+            None
+        },
+        Some(descs) -> {
+            let bytes = (cntU + 1) * 8;
+            match c_malloc(bytes) {
+                None -> {
+                    outCount <- -1i32;
+                    None
+                },
+                Some(buf) -> {
+                    let _ = c_memcpy(buf, __rtCellToPtr(descs), bytes);
+                    outCount <- intToI32(cntU);
+                    Some(buf)
+                },
+            }
+        },
+    }
+}
+
+def isCurrentThreadIniting(stateAddr: Int): Bool = {
+    let cur: Cell (Option (Cell GinitFrame)) = __rtAlloca();
+    cur <- @tlsGinitActive();
+    let found = cell false;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            None -> { done <- true },
+            Some(f) ->
+                if (@f.state_ptr == stateAddr) {
+                    found <- true;
+                    done <- true
+                } else {
+                    cur <- @f.prev
+                },
+        }
+    };
+    @found
+}
+
+pub extern "gc_run_globals_init_once" def rt_gc_run_globals_init_once(
+    stateOpt: Option (Cell Int32),
+    initFnOpt: Option Ptr
+): Void = match (stateOpt, initFnOpt) {
+    (Some(state), Some(initFn)) ->
+        if (__rtAtomicLoad(state, ordAcquire()) == 2i32) ()
+        else {
+            let stateAddr = __rtPtrToInt(__rtCellToPtr(state));
+            c_mutex_lock(muGinit());
+            let cur = __rtAtomicLoad(state, ordRelaxed());
+            if (cur == 2i32) {
+                c_mutex_unlock(muGinit())
+            } else if (cur == 1i32) {
+                if (isCurrentThreadIniting(stateAddr)) {
+                    c_mutex_unlock(muGinit())
+                } else {
+                    c_mutex_unlock(muGinit());
+                    c_gc_enter_blocking_capture();
+                    c_mutex_lock(muGinit());
+                    while (__rtAtomicLoad(state, ordRelaxed()) == 1i32) {
+                        c_cond_wait(cvGinit(), muGinit())
+                    };
+                    c_mutex_unlock(muGinit());
+                    rt_gc_leave_blocking()
+                }
+            } else {
+                __rtAtomicStore(state, 1i32, ordRelaxed());
+                let frame: Cell GinitFrame = __rtAlloca();
+                let prevFrame = @tlsGinitActive();
+                frame.state_ptr <- stateAddr;
+                frame.prev <- prevFrame;
+                tlsGinitActive() <- Some(frame);
+                c_mutex_unlock(muGinit());
+                callVoidFn(initFn);
+                tlsGinitActive() <- prevFrame;
+                c_mutex_lock(muGinit());
+                __rtAtomicStore(state, 2i32, ordRelease());
+                c_cond_broadcast(cvGinit());
+                c_mutex_unlock(muGinit())
+            }
+        },
+    _ -> (),
+}
+
+// ============================================================================
+// 8. Thread Registry, Safepoints, Blocking/Idle & Embedded Host Protocol
+// ============================================================================
+
+def setThreadState(thr: Ptr, newState: Int32, isSeqCst: Bool): Void = {
+    let m = threadMeta(thr);
+    let prev = __rtAtomicLoad(m.sched_word, ordRelaxed());
+    let prevState = prev & 3;
+    let epoch0 = uShr(prev, 2);
+    let ns64 = i32ToInt(newState) & 3;
+    let epoch = if (ns64 == 1 || prevState == 1) epoch0 + 1 else epoch0;
+    let packed = (epoch << 2) | ns64;
+    __rtAtomicStore(m.sched_word, packed, ordRelease());
+    if (isSeqCst) __rtAtomicStore(m.state, newState, ordSeqCst())
+    else __rtAtomicStore(m.state, newState, ordRelease())
+}
+
+def allThreadsParkedLocked(): Bool = {
+    let cur: Cell (Option Ptr) = __rtAlloca();
+    cur <- @gThreadsHead();
+    let allParked = cell true;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            None -> { done <- true },
+            Some(t) -> {
+                let m = threadMeta(t);
+                if (__rtAtomicLoad(m.state, ordSeqCst()) == thrRunning()) {
+                    allParked <- false;
+                    done <- true
+                } else {
+                    cur <- @m.next
+                }
+            },
+        }
+    };
+    @allParked
+}
+
+def linkThreadLocked(thr: Ptr): Void = {
+    let m = threadMeta(thr);
+    let oldHead = @gThreadsHead();
+    m.prev <- None;
+    m.next <- oldHead;
+    match oldHead {
+        Some(h) -> { threadMeta(h).prev <- Some(thr) },
+        None -> (),
+    };
+    gThreadsHead() <- Some(thr)
+}
+
+def unlinkThreadLocked(thr: Ptr): Void = {
+    let m = threadMeta(thr);
+    let prevOpt = @m.prev;
+    let nextOpt = @m.next;
+    match prevOpt {
+        Some(p) -> { threadMeta(p).next <- nextOpt },
+        None -> { gThreadsHead() <- nextOpt },
+    };
+    match nextOpt {
+        Some(n) -> { threadMeta(n).prev <- prevOpt },
+        None -> (),
+    };
+    m.prev <- None;
+    m.next <- None
+}
+
+pub extern "gc_aux_threads_head" def rt_gc_aux_threads_head(): Option Ptr =
+    @gThreadsHead()
+
+pub extern "gc_aux_set_thread_state" def rt_gc_aux_set_thread_state(
+    thr: Ptr,
+    newState: Int32,
+    isSeqCst: Int32
+): Void = setThreadState(thr, newState, isSeqCst != 0i32)
+
+pub extern "gc_aux_all_threads_parked_locked" def rt_gc_aux_all_threads_parked_locked(): Int32 =
+    if (allThreadsParkedLocked()) 1i32 else 0i32
+
+pub extern "gc_aux_link_thread_locked" def rt_gc_aux_link_thread_locked(thr: Ptr): Void =
+    linkThreadLocked(thr)
+
+pub extern "gc_aux_stw_is_in_progress_locked" def rt_gc_aux_stw_is_in_progress_locked(): Int32 =
+    @gStwInProgress()
+
+pub extern "gc_aux_stw_set_in_progress_locked" def rt_gc_aux_stw_set_in_progress_locked(v: Int32): Void = {
+    gStwInProgress() <- v
+}
+
+pub extern "gc_aux_stw_bump_epoch_locked" def rt_gc_aux_stw_bump_epoch_locked(): Void = {
+    let next = __rtAtomicLoad(gStwEpoch(), ordRelaxed()) + 1;
+    __rtAtomicStore(gStwEpoch(), next, ordRelease())
+}
+
+pub extern "gc_thread_attach" def rt_gc_thread_attach(stackAnchor: Option Ptr): Void =
+    match @tlsThread() {
+        Some(_) -> (),
+        None -> match c_calloc(1, gcThreadTotalBytes()) {
+            None -> fatalMsg("GC failed to allocate thread context\n"),
+            Some(thr) -> {
+                let anchorInt = match stackAnchor {
+                    Some(p) -> __rtPtrToInt(p),
+                    None -> 0,
+                };
+                threadMeta(thr).root_start <- anchorInt;
+                setThreadState(thr, thrRunning(), false);
+                c_gc_lock();
+                while (@gStwInProgress() != 0i32) {
+                    c_gc_stw_wait_resume_locked()
+                };
+                linkThreadLocked(thr);
+                tlsThread() <- Some(thr);
+                c_gc_unlock()
+            },
+        },
+    }
+
+pub extern "gc_thread_detach" def rt_gc_thread_detach(): Void =
+    match @tlsThread() {
+        None -> (),
+        Some(thr) -> {
+            c_gc_lock();
+            c_gc_retire_thread_on_detach_locked(thr);
+            unlinkThreadLocked(thr);
+            if (@gStwInProgress() != 0i32 && allThreadsParkedLocked()) {
+                c_gc_stw_signal_park_locked()
+            };
+            c_gc_unlock();
+            tlsThread() <- None;
+            c_host_tls_clear();
+            let meta = threadMeta(thr);
+            let scCur: Cell (Option (Cell ScopedPtrArray)) = __rtAlloca();
+            scCur <- @meta.scoped_ptr_arrays;
+            let scDone = cell false;
+            while (!@scDone) {
+                match @scCur {
+                    None -> { scDone <- true },
+                    Some(arr) -> {
+                        let nxt = @arr.next;
+                        c_free(Some(__rtCellToPtr(arr)));
+                        scCur <- nxt
+                    },
+                }
+            };
+            let sbCur: Cell (Option (Cell HostSavedBlock)) = __rtAlloca();
+            sbCur <- @meta.saved_blocks;
+            let sbDone = cell false;
+            while (!@sbDone) {
+                match @sbCur {
+                    None -> { sbDone <- true },
+                    Some(sb) -> {
+                        let prev = @sb.prev;
+                        c_free(Some(__rtCellToPtr(sb)));
+                        sbCur <- prev
+                    },
+                }
+            };
+            c_free(@meta.remset);
+            c_free(Some(thr))
+        },
+    }
+
+pub extern "gc_aux_safepoint_park" def rt_gc_aux_safepoint_park(
+    selfThr: Ptr,
+    regs: Ptr,
+    spHere: Int
+): Void = {
+    c_gc_lock();
+    if (@gStwInProgress() != 0i32) {
+        let _ = c_memcpy(threadRegsPtr(selfThr), regs, clampedJmpBufSize());
+        threadMeta(selfThr).safepoint_sp <- spHere;
+        setThreadState(selfThr, thrParked(), true);
+        if (allThreadsParkedLocked()) {
+            c_gc_stw_signal_park_locked()
+        };
+        while (@gStwInProgress() != 0i32) {
+            c_gc_stw_wait_resume_locked()
+        };
+        setThreadState(selfThr, thrRunning(), true)
+    };
+    c_gc_unlock()
+}
+
+pub extern "gc_enter_blocking" def rt_gc_enter_blocking(jmpBufOpt: Option Ptr): Void =
+    match @tlsThread() {
+        None -> (),
+        Some(selfThr) -> {
+            let spHere = c_current_stack_sp();
+            match jmpBufOpt {
+                Some(jb) -> {
+                    let _ = c_memcpy(threadRegsPtr(selfThr), jb, clampedJmpBufSize());
+                    ()
+                },
+                None -> (),
+            };
+            threadMeta(selfThr).safepoint_sp <- spHere;
+            setThreadState(selfThr, thrBlocked(), true);
+            if (__rtAtomicLoad(gStwRequested(), ordSeqCst()) != 0i32) {
+                c_gc_lock();
+                if (@gStwInProgress() != 0i32 && allThreadsParkedLocked()) {
+                    c_gc_stw_signal_park_locked()
+                };
+                c_gc_unlock()
+            }
+        },
+    }
+
+pub extern "__sdr_enter_blocking_regs" def rt_sdr_enter_blocking_regs(
+    callerSp: Int,
+    regsOpt: Option Ptr,
+    nregs: Int
+): Void = match @tlsThread() {
+    None -> (),
+    Some(selfThr) -> {
+        let clearSz = clampedJmpBufSize();
+        let _ = c_memset(threadRegsPtr(selfThr), 0i32, clearSz);
+        let maxWords = uShr(clearSz, 3);
+        let copyWords = if (uGt(nregs, maxWords)) maxWords else nregs;
+        match regsOpt {
+            Some(r) if (uGt(copyWords, 0)) -> {
+                let _ = c_memcpy(threadRegsPtr(selfThr), r, copyWords * 8);
+                ()
+            },
+            _ -> (),
+        };
+        threadMeta(selfThr).safepoint_sp <- callerSp;
+        setThreadState(selfThr, thrBlocked(), true);
+        if (__rtAtomicLoad(gStwRequested(), ordSeqCst()) != 0i32) {
+            c_gc_lock();
+            if (@gStwInProgress() != 0i32 && allThreadsParkedLocked()) {
+                c_gc_stw_signal_park_locked()
+            };
+            c_gc_unlock()
+        }
+    },
+}
+
+pub extern "gc_leave_blocking" def rt_gc_leave_blocking(): Void =
+    match @tlsThread() {
+        None -> (),
+        Some(selfThr) -> {
+            setThreadState(selfThr, thrRunning(), true);
+            if (__rtAtomicLoad(gStwRequested(), ordSeqCst()) != 0i32) {
+                c_gc_lock();
+                if (@gStwInProgress() != 0i32) {
+                    setThreadState(selfThr, thrParked(), true);
+                    if (allThreadsParkedLocked()) {
+                        c_gc_stw_signal_park_locked()
+                    };
+                    while (@gStwInProgress() != 0i32) {
+                        c_gc_stw_wait_resume_locked()
+                    };
+                    setThreadState(selfThr, thrRunning(), true)
+                };
+                c_gc_unlock()
+            }
+        },
+    }
+
+pub extern "gc_enter_idle" def rt_gc_enter_idle(): Void =
+    match @tlsThread() {
+        None -> (),
+        Some(selfThr) -> {
+            threadMeta(selfThr).safepoint_sp <- 0;
+            setThreadState(selfThr, thrIdle(), true);
+            if (__rtAtomicLoad(gStwRequested(), ordSeqCst()) != 0i32) {
+                c_gc_lock();
+                if (@gStwInProgress() != 0i32 && allThreadsParkedLocked()) {
+                    c_gc_stw_signal_park_locked()
+                };
+                c_gc_unlock()
+            }
+        },
+    }
+
+pub extern "gc_leave_idle" def rt_gc_leave_idle(): Void =
+    match @tlsThread() {
+        None -> (),
+        Some(selfThr) -> {
+            c_gc_lock();
+            while (@gStwInProgress() != 0i32) {
+                c_gc_stw_wait_resume_locked()
+            };
+            setThreadState(selfThr, thrRunning(), true);
+            c_gc_unlock()
+        },
+    }
+
+pub extern "gc_thread_sched_word_ptr" def rt_gc_thread_sched_word_ptr(): Option Ptr =
+    match @tlsThread() {
+        None -> None,
+        Some(selfThr) -> Some(__rtCellToPtr(threadMeta(selfThr).sched_word)),
+    }
+
+pub extern "gc_aux_thread_is_blocking_i32" def rt_gc_aux_thread_is_blocking_i32(): Int32 =
+    match @tlsThread() {
+        None -> 0i32,
+        Some(selfThr) ->
+            if (__rtAtomicLoad(threadMeta(selfThr).state, ordRelaxed()) == thrBlocked()) 1i32 else 0i32,
+    }
+
+pub extern "gc_stw_epoch" def rt_gc_stw_epoch(): Int =
+    __rtAtomicLoad(gStwEpoch(), ordAcquire())
+
+pub extern "gc_aux_stw_is_requested_i32" def rt_gc_aux_stw_is_requested_i32(): Int32 =
+    if (__rtAtomicLoad(gStwRequested(), ordAcquire()) != 0i32) 1i32 else 0i32
+
+def hostThreadDestructor(ptrOpt: Option Ptr): Void =
+    match ptrOpt {
+        Some(thr) -> {
+            tlsThread() <- Some(thr);
+            rt_gc_thread_detach()
+        },
+        None -> (),
+    }
+
+def gcHostEnterImpl(stackAnchor: Option Ptr): Int = {
+    let anchorInt = match stackAnchor {
+        Some(p) -> __rtPtrToInt(p),
+        None -> 0,
+    };
+    match @tlsThread() {
+        Some(selfThr) -> {
+            let meta = threadMeta(selfThr);
+            let prev = __rtAtomicLoad(meta.state, ordAcquire());
+            if (prev == thrIdle()) {
+                if (__rtAtomicLoad(gStwRequested(), ordSeqCst()) != 0i32) {
+                    c_gc_lock();
+                    while (@gStwInProgress() != 0i32) {
+                        c_gc_stw_wait_resume_locked()
+                    };
+                    meta.root_start <- anchorInt;
+                    setThreadState(selfThr, thrRunning(), true);
+                    c_gc_unlock();
+                    3
+                } else {
+                    meta.root_start <- anchorInt;
+                    setThreadState(selfThr, thrRunning(), true);
+                    if (__rtAtomicLoad(gStwRequested(), ordSeqCst()) != 0i32) {
+                        c_gc_safepoint_slow()
+                    };
+                    3
+                }
+            } else if (prev == thrBlocked()) {
+                rt_gc_leave_blocking();
+                match c_calloc(1, gcSavedBlockTotalBytes()) {
+                    None -> {
+                        fatalMsg("GC failed to allocate host callback snapshot\n");
+                        0
+                    },
+                    Some(sbRaw) -> {
+                        let sb: Cell HostSavedBlock = __rtPtrToCell(sbRaw);
+                        sb.safepoint_sp <- @meta.safepoint_sp;
+                        let _ = c_memcpy(savedBlockRegsPtr(sb), threadRegsPtr(selfThr), clampedJmpBufSize());
+                        sb.prev <- @meta.saved_blocks;
+                        meta.saved_blocks <- Some(sb);
+                        2
+                    },
+                }
+            } else 1
+        },
+        None -> {
+            c_sidra_rt_init();
+            rt_gc_thread_attach(stackAnchor);
+            match @tlsThread() {
+                Some(thr) ->
+                    if (c_host_tls_set(__rtFnPtr(hostThreadDestructor), thr) == 0i32) 0
+                    else 3,
+                None -> 0,
+            }
+        },
+    }
+}
+
+pub extern "gc_host_enter" def rt_gc_host_enter(stackAnchor: Option Ptr): Int = {
+    let tok = gcHostEnterImpl(stackAnchor);
+    c_gc_veto_conc_mark_for_legacy();
+    tok
+}
+
+pub extern "gc_host_enter_atomic" def rt_gc_host_enter_atomic(stackAnchor: Option Ptr): Int = {
+    let tok = gcHostEnterImpl(stackAnchor);
+    c_gc_enable_conc_mark_fast();
+    tok
+}
+
+pub extern "gc_host_leave" def rt_gc_host_leave(token: Int): Void =
+    if (token == 3) {
+        match @tlsThread() {
+            None -> (),
+            Some(selfThr) -> {
+                let meta = threadMeta(selfThr);
+                meta.root_start <- 0;
+                meta.safepoint_sp <- 0;
+                setThreadState(selfThr, thrIdle(), true);
+                if (__rtAtomicLoad(gStwRequested(), ordAcquire()) != 0i32) {
+                    c_gc_lock();
+                    if (@gStwInProgress() != 0i32 && allThreadsParkedLocked()) {
+                        c_gc_stw_signal_park_locked()
+                    };
+                    c_gc_unlock()
+                }
+            },
+        }
+    } else if (token == 0) {
+        rt_gc_thread_detach()
+    } else if (token == 2) {
+        match @tlsThread() {
+            None -> (),
+            Some(selfThr) -> {
+                let meta = threadMeta(selfThr);
+                match @meta.saved_blocks {
+                    Some(sb) -> {
+                        meta.saved_blocks <- @sb.prev;
+                        meta.safepoint_sp <- @sb.safepoint_sp;
+                        let _ = c_memcpy(threadRegsPtr(selfThr), savedBlockRegsPtr(sb), clampedJmpBufSize());
+                        c_free(Some(__rtCellToPtr(sb)))
+                    },
+                    None -> (),
+                };
+                setThreadState(selfThr, thrBlocked(), true);
+                if (__rtAtomicLoad(gStwRequested(), ordSeqCst()) != 0i32) {
+                    c_gc_lock();
+                    if (@gStwInProgress() != 0i32 && allThreadsParkedLocked()) {
+                        c_gc_stw_signal_park_locked()
+                    };
+                    c_gc_unlock()
+                }
+            },
+        }
+    } else ()

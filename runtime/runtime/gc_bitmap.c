@@ -28,16 +28,22 @@
 #endif
 #endif
 
-/* Portable OS VM / yield wrappers provided by `runtime/sdr_sys.c` */
+/* Portable OS VM / yield / stack-probe wrappers provided by `runtime/sdr_sys.c` */
 extern void sdr_os_thread_yield(void);
 extern void *sdr_os_vm_alloc_pages(size_t size);
 extern void sdr_os_vm_free_pages(void *ptr, size_t size);
 extern void *sdr_os_vm_alloc_aligned(size_t size, size_t align, void **raw_out);
 extern void sdr_os_vm_free_aligned(void *aligned, void *raw_base, size_t size);
+extern uintptr_t sdr_os_current_stack_sp(void);
 
-/* Auxiliary GC subsystems implemented in pure Sidra (`runtime/gc_aux.sdr`) */
+/* Auxiliary & thread/root GC subsystems implemented in pure Sidra (`runtime/gc_aux.sdr`) */
 typedef void (*gc_aux_handle_visitor_fn)(size_t slot_idx, void *obj, void *ctx);
+typedef void (*gc_aux_root_visitor_fn)(size_t idx, void **slot, void *ctx);
 extern void gc_aux_for_each_handle_locked(gc_aux_handle_visitor_fn cb, void *ctx);
+extern void gc_aux_for_each_global_root_locked(gc_aux_root_visitor_fn cb, void *ctx);
+extern uint32_t gc_aux_ensure_type_desc_id(gc_type_desc_t *desc);
+extern const gc_type_desc_t *gc_aux_get_type_desc(uint32_t id);
+extern const gc_type_desc_t **gc_aux_snapshot_type_descs_locked(int32_t *out_count);
 extern size_t gc_aux_external_live_bytes_locked(void);
 extern int32_t gc_aux_has_active_cleanups_locked(void);
 extern int32_t gc_aux_has_pending_cleanups(void);
@@ -45,6 +51,17 @@ extern void gc_aux_sweep_cleanups_locked(int32_t is_major);
 extern void gc_aux_drain_cleanups_unlocked(void);
 extern int32_t gc_aux_cleanup_cancel_i32(int64_t token);
 extern void sdr_region_trim(void);
+extern void sdr_scanned_region_trim(size_t keep);
+extern void *gc_aux_threads_head(void);
+extern void gc_aux_set_thread_state(void *thr, int32_t new_state, int32_t is_seq_cst);
+extern int32_t gc_aux_all_threads_parked_locked(void);
+extern void gc_aux_link_thread_locked(void *thr);
+extern int32_t gc_aux_stw_is_in_progress_locked(void);
+extern void gc_aux_stw_set_in_progress_locked(int32_t v);
+extern void gc_aux_stw_bump_epoch_locked(void);
+extern void gc_aux_safepoint_park(void *self, void *regs, uintptr_t sp_here);
+extern int32_t gc_aux_thread_is_blocking_i32(void);
+extern int32_t gc_aux_stw_is_requested_i32(void);
 
 static inline void gc_thread_yield(void)
 {
@@ -96,12 +113,9 @@ static inline void gc_vm_free_aligned(void *aligned, void *raw_base, size_t size
 #define GC_NO_SANITIZE_STACK
 #endif
 
-GC_NO_SANITIZE_STACK static uintptr_t current_stack_sp(void)
+static inline uintptr_t current_stack_sp(void)
 {
-    volatile uintptr_t sp_probe = 0;
-    uintptr_t addr = (uintptr_t)&sp_probe;
-    __asm__ volatile("" : "+r"(addr) :: "memory");
-    return addr;
+    return sdr_os_current_stack_sp();
 }
 
 #define THR_RUNNING      0
@@ -145,8 +159,7 @@ _Static_assert(THR_RUNNING == GC_SCHED_STATE_RUNNING &&
 #define GC_NURSERY_RADIX_L1_SIZE   32768u /* covers 256 TB (full 48-bit user VA space) */
 #define GC_NURSERY_RADIX_L2_WORDS  512u
 
-/* Global safepoint flag polled by generated LLVM IR (`0` = normal, `1` = STW requested) */
-int32_t __sdr_gc_stw_requested = 0;
+/* Global safepoint flag (`__sdr_gc_stw_requested`) is defined in `runtime/gc_aux.sdr` and declared in `gc.h`. */
 
 /* 31 size classes from 16 B to 4096 B (slot size includes 8-byte object header) */
 static const uint16_t _class_slot_sizes[GC_NUM_CLASSES] = {
@@ -227,24 +240,34 @@ struct sdr_scanned_region_slab {
 _Static_assert(sizeof(sdr_scanned_region_t) == 5 * sizeof(uint64_t),
                "LLVM scanned-region frame layout");
 
+#define GC_SAFEPOINT_REGS_BYTES 512u
+#define GC_SAFEPOINT_REGS_WORDS (GC_SAFEPOINT_REGS_BYTES / sizeof(uint64_t))
+_Static_assert(sizeof(jmp_buf) >= 6 * sizeof(uintptr_t) && sizeof(jmp_buf) <= GC_SAFEPOINT_REGS_BYTES,
+               "platform jmp_buf must hold raw GPR snapshot and fit in portable 512-byte buffer");
+
 typedef struct gc_host_saved_block_t {
     uintptr_t safepoint_sp;
-    jmp_buf safepoint_regs;
     struct gc_host_saved_block_t *prev;
+    _Alignas(16) uint64_t safepoint_regs[GC_SAFEPOINT_REGS_WORDS];
 } gc_host_saved_block_t;
 
+_Static_assert(offsetof(gc_host_saved_block_t, safepoint_sp) == 0, "HostSavedBlock.safepoint_sp");
+_Static_assert(offsetof(gc_host_saved_block_t, prev) == 8, "HostSavedBlock.prev");
+_Static_assert(offsetof(gc_host_saved_block_t, safepoint_regs) == 16, "HostSavedBlock.safepoint_regs");
+_Static_assert(sizeof(gc_host_saved_block_t) == 528, "HostSavedBlock total size");
+
 typedef struct gc_thread_t {
-    /* ABI-pinned prefix (LP64, identical across all 64-bit OSes & arches):
+    /* ABI-pinned prefix (LP64/LLP64, identical across all 64-bit OSes & arches):
      *   offset 0: active 256 KB pointer-bearing nursery (also required by bootstrap/stage0.ll.xz)
      *   offset 8: active 16 KB slab page per (size class, noscan) bucket ([31..61] = noscan slabs) */
     gc_nursery_t *nursery;
     gc_page_t *local_pages[GC_SLAB_BUCKETS];
 
-    /* Platform-dependent fields strictly after ABI-pinned prefix */
+    /* Portable fixed-offset metadata shared with `runtime/gc_aux.sdr` (`GcThreadMeta` at offset 504) */
     uintptr_t root_start;
     uintptr_t safepoint_sp;
-    jmp_buf safepoint_regs;
     int32_t state; /* atomic: THR_RUNNING / THR_BLOCKED / THR_PARKED / THR_IDLE */
+    int32_t _pad_state;
     /* Packed scheduler observation word: low 2 bits = THR_*, high 62 bits = monotonic transition epoch */
     uint64_t sched_word;
     gc_host_saved_block_t *saved_blocks;
@@ -264,18 +287,42 @@ typedef struct gc_thread_t {
     struct gc_thread_t *next;
     struct gc_thread_t *prev;
 
-    /* Stress-mode private caches (keep `nursery` / `local_pages` NULL so inline TLAB
-     * and `gc_alloc_inline` fast paths always enter slow paths with zero normal-mode overhead) */
+    /* Stress-mode private nursery (keep `nursery` / `local_pages` NULL so inline fast paths hit slow paths) */
     gc_nursery_t *stress_nursery;
-    gc_page_t *stress_pages[GC_SLAB_BUCKETS];
+    uint64_t _pad_regs_align;
 
-    /* Per-thread spare slab pages popped in mini-batches so 16 KB noscan refills sweep &
-     * allocate completely outside `_gc_mu` (cleared at every STW). */
+    /* 16-byte aligned portable register snapshot buffer (offset 640..1152) */
+    _Alignas(16) uint64_t safepoint_regs[GC_SAFEPOINT_REGS_WORDS];
+
+    /* Stress-mode & spare per-thread slab caches (offsets 1152..2144) */
+    gc_page_t *stress_pages[GC_SLAB_BUCKETS];
     gc_page_t *local_spare_pages[GC_SLAB_BUCKETS];
 } gc_thread_t;
 
 _Static_assert(offsetof(gc_thread_t, nursery) == 0, "inline TLAB assumes nursery at offset 0 of gc_thread_t");
 _Static_assert(offsetof(gc_thread_t, local_pages) == 8, "inline noscan slab assumes local_pages at offset 8 of gc_thread_t");
+_Static_assert(offsetof(gc_thread_t, root_start) == 504, "GcThreadMeta.root_start");
+_Static_assert(offsetof(gc_thread_t, safepoint_sp) == 512, "GcThreadMeta.safepoint_sp");
+_Static_assert(offsetof(gc_thread_t, state) == 520, "GcThreadMeta.state");
+_Static_assert(offsetof(gc_thread_t, sched_word) == 528, "GcThreadMeta.sched_word");
+_Static_assert(offsetof(gc_thread_t, saved_blocks) == 536, "GcThreadMeta.saved_blocks");
+_Static_assert(offsetof(gc_thread_t, remset) == 544, "GcThreadMeta.remset");
+_Static_assert(offsetof(gc_thread_t, remset_len) == 552, "GcThreadMeta.remset_len");
+_Static_assert(offsetof(gc_thread_t, remset_cap) == 560, "GcThreadMeta.remset_cap");
+_Static_assert(offsetof(gc_thread_t, local_alloc_bytes) == 568, "GcThreadMeta.local_alloc_bytes");
+_Static_assert(offsetof(gc_thread_t, scoped_ptr_arrays) == 576, "GcThreadMeta.scoped_ptr_arrays");
+_Static_assert(offsetof(gc_thread_t, scoped_ptr_bytes) == 584, "GcThreadMeta.scoped_ptr_bytes");
+_Static_assert(offsetof(gc_thread_t, scanned_regions) == 592, "GcThreadMeta.scanned_regions");
+_Static_assert(offsetof(gc_thread_t, scanned_region_slabs) == 600, "GcThreadMeta.scanned_region_slabs");
+_Static_assert(offsetof(gc_thread_t, next) == 608, "GcThreadMeta.next");
+_Static_assert(offsetof(gc_thread_t, prev) == 616, "GcThreadMeta.prev");
+_Static_assert(offsetof(gc_thread_t, stress_nursery) == 624, "GcThreadMeta.stress_nursery");
+_Static_assert(offsetof(gc_thread_t, safepoint_regs) == 640, "gc_thread_t.safepoint_regs");
+_Static_assert(offsetof(gc_thread_t, stress_pages) == 1152, "gc_thread_t.stress_pages");
+_Static_assert(offsetof(gc_thread_t, local_spare_pages) == 1648, "gc_thread_t.local_spare_pages");
+_Static_assert(sizeof(gc_thread_t) == 2144, "gc_thread_t total size");
+_Static_assert(offsetof(gc_scoped_ptr_array, payload) == 56, "ScopedPtrArray prefix size");
+_Static_assert(sizeof(struct sdr_scanned_region_slab) == 16408, "ScannedRegionSlab total size");
 _Static_assert(GC_NUM_CLASSES == 31u, "inline noscan slab assumes noscan buckets start at index 31");
 _Static_assert(offsetof(gc_page_t, free_cache) == 16, "inline noscan slab assumes free_cache at offset 16 of gc_page_t");
 _Static_assert(offsetof(gc_page_t, base) == 24, "inline noscan slab assumes base at offset 24 of gc_page_t");
@@ -293,14 +340,11 @@ _Static_assert(SDR_REGION_NODE_WORDS == 40 && SDR_REGION_MASK_SHIFT == 8,
 static sdr_mutex_t _gc_mu = SDR_MUTEX_INIT;
 static sdr_cond_t _stw_park_cv = SDR_COND_INIT;
 static sdr_cond_t _stw_resume_cv = SDR_COND_INIT;
-static bool _stw_in_progress = false;
-static uint64_t _gc_stw_epoch = 0;
 
-_Thread_local gc_thread_t *__sdr_tls_thread = NULL;
+extern _Thread_local gc_thread_t *__sdr_tls_thread;
 #define _tls_thread __sdr_tls_thread
-static gc_thread_t *_threads_head = NULL;
-static sdr_tls_key_t _host_thr_key;
-static sdr_once_t _host_key_once = SDR_ONCE_INIT;
+#define _threads_head ((gc_thread_t *)gc_aux_threads_head())
+#define _stw_in_progress (gc_aux_stw_is_in_progress_locked() != 0)
 
 /* Non-moving 256 KB aligned bump-pointer nurseries + O(1) inline metadata & 2-level 256 TB radix */
 static gc_nursery_t *_nurseries_head = NULL;
@@ -573,46 +617,14 @@ static bool _gc_verify_wb = (SIDRA_GC_VERIFY_WB_DEFAULT != 0);
 static bool _gc_poison_reclaimed = (SIDRA_GC_POISON_DEFAULT != 0);
 static size_t _wb_verify_count = 0;
 
-static sdr_mutex_t _ginit_mu = SDR_MUTEX_INIT;
-static sdr_cond_t _ginit_cv = SDR_COND_INIT;
-static sdr_thread_id_t _ginit_owner;
-
-static void ***_global_roots = NULL;
-static size_t _global_roots_count = 0;
-static size_t _global_roots_cap = 0;
-
-/* Exact >40-word object pointer-bitmap descriptor registry (1-based IDs) */
-static const gc_type_desc_t **_type_descs = NULL;
-static uint32_t _type_desc_count = 0;
-static uint32_t _type_desc_cap = 0;
-
-static uint32_t gc_ensure_type_desc_id(gc_type_desc_t *desc)
+static inline uint32_t gc_ensure_type_desc_id(gc_type_desc_t *desc)
 {
-    uint32_t id = __atomic_load_n(&desc->desc_id, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(id != 0, 1)) return id;
+    return gc_aux_ensure_type_desc_id(desc);
+}
 
-    sdr_mutex_lock(&_gc_mu);
-    id = __atomic_load_n(&desc->desc_id, __ATOMIC_RELAXED);
-    if (id == 0) {
-        if (_type_desc_count + 1u >= _type_desc_cap) {
-            uint32_t ncap = (_type_desc_cap == 0) ? 64u : (_type_desc_cap * 2u);
-            const gc_type_desc_t **nt = (const gc_type_desc_t **)realloc(
-                _type_descs, (size_t)ncap * sizeof(const gc_type_desc_t *));
-            if (nt == NULL) {
-                sdr_mutex_unlock(&_gc_mu);
-                fprintf(stderr, "GC type descriptor registry allocation failed\n");
-                abort();
-            }
-            if (_type_desc_cap == 0) nt[0] = NULL;
-            _type_descs = nt;
-            _type_desc_cap = ncap;
-        }
-        id = ++_type_desc_count;
-        _type_descs[id] = desc;
-        __atomic_store_n(&desc->desc_id, id, __ATOMIC_RELEASE);
-    }
-    sdr_mutex_unlock(&_gc_mu);
-    return id;
+static inline const gc_type_desc_t *gc_get_type_desc(uint32_t did)
+{
+    return gc_aux_get_type_desc(did);
 }
 
 /* Orphaned remset entries from detached threads */
@@ -1697,54 +1709,20 @@ static inline gc_large_t *find_large_obj(uintptr_t payload_ptr)
     }
 }
 
-/* ---- Thread Registry & Lock-Free Safepoint / Blocking Protocol ---- */
+/* ---- Thread Registry & Lock-Free Safepoint / Blocking Protocol (delegated to `runtime/gc_aux.sdr`) ---- */
 static inline void gc_set_thread_state(gc_thread_t *t, int32_t new_state, int memorder)
 {
-    uint64_t prev = __atomic_load_n(&t->sched_word, __ATOMIC_RELAXED);
-    uint32_t prev_state = (uint32_t)(prev & 3u);
-    uint64_t epoch = prev >> 2;
-    /* Advance blocking epoch ONLY on transitions into or out of THR_BLOCKED so STW
-     * RUNNING <-> PARKED transitions never masquerade as blocking I/O activity. */
-    if (new_state == THR_BLOCKED || prev_state == THR_BLOCKED) {
-        epoch++;
-    }
-    uint64_t packed = (epoch << 2) | ((uint64_t)new_state & 3u);
-    __atomic_store_n(&t->sched_word, packed, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->state, new_state, memorder);
+    gc_aux_set_thread_state(t, new_state, memorder == __ATOMIC_SEQ_CST ? 1 : 0);
 }
 
-static bool all_threads_parked_locked(void)
+static inline bool all_threads_parked_locked(void)
 {
-    for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
-        if (__atomic_load_n(&t->state, __ATOMIC_SEQ_CST) == THR_RUNNING) {
-            return false;
-        }
-    }
-    return true;
+    return gc_aux_all_threads_parked_locked() != 0;
 }
 
-static void link_thread_locked(gc_thread_t *t)
+static inline void link_thread_locked(gc_thread_t *t)
 {
-    t->prev = NULL;
-    t->next = _threads_head;
-    if (_threads_head != NULL) {
-        _threads_head->prev = t;
-    }
-    _threads_head = t;
-}
-
-static void unlink_thread_locked(gc_thread_t *t)
-{
-    if (t->prev != NULL) {
-        t->prev->next = t->next;
-    } else {
-        _threads_head = t->next;
-    }
-    if (t->next != NULL) {
-        t->next->prev = t->prev;
-    }
-    t->prev = NULL;
-    t->next = NULL;
+    gc_aux_link_thread_locked(t);
 }
 
 static void retire_thread_local_pages_locked(gc_thread_t *t)
@@ -1954,78 +1932,6 @@ size_t gc_evac_async_unmaps(void)
     return __atomic_load_n(&_evac_async_unmaps, __ATOMIC_RELAXED);
 }
 
-void gc_register_root(void **slot)
-{
-    if (slot == NULL) return;
-    sdr_mutex_lock(&_gc_mu);
-    for (size_t i = 0; i < _global_roots_count; i++) {
-        if (_global_roots[i] == slot) {
-            sdr_mutex_unlock(&_gc_mu);
-            return;
-        }
-    }
-    if (_global_roots_count >= _global_roots_cap) {
-        size_t new_cap = (_global_roots_cap == 0) ? 256u : (_global_roots_cap * 2u);
-        void ***nb = (void ***)realloc(_global_roots, new_cap * sizeof(void **));
-        if (nb == NULL) {
-            sdr_mutex_unlock(&_gc_mu);
-            fprintf(stderr, "GC fatal: global roots allocation failed\n");
-            abort();
-        }
-        _global_roots = nb;
-        _global_roots_cap = new_cap;
-    }
-    _global_roots[_global_roots_count++] = slot;
-    sdr_mutex_unlock(&_gc_mu);
-}
-
-void gc_run_globals_init_once(int32_t *state, void (*init_fn)(void))
-{
-    if (state == NULL || init_fn == NULL) return;
-    if (__builtin_expect(__atomic_load_n(state, __ATOMIC_ACQUIRE) == 2, 1)) {
-        return;
-    }
-
-    sdr_mutex_lock(&_ginit_mu);
-    int32_t cur = __atomic_load_n(state, __ATOMIC_RELAXED);
-    if (cur == 2) {
-        sdr_mutex_unlock(&_ginit_mu);
-        return;
-    }
-    sdr_thread_id_t self = sdr_thread_self_id();
-    if (cur == 1) {
-        if (sdr_thread_id_equal(_ginit_owner, self)) {
-            /* Re-entrant entry on the initializing thread */
-            sdr_mutex_unlock(&_ginit_mu);
-            return;
-        }
-        sdr_mutex_unlock(&_ginit_mu);
-
-        /* Cooperate with STW GC while waiting for the initializing thread to finish */
-        jmp_buf regs;
-        SDR_SAVE_REGS(regs);
-        gc_enter_blocking(&regs);
-        sdr_mutex_lock(&_ginit_mu);
-        while (__atomic_load_n(state, __ATOMIC_RELAXED) == 1) {
-            sdr_cond_wait(&_ginit_cv, &_ginit_mu);
-        }
-        sdr_mutex_unlock(&_ginit_mu);
-        gc_leave_blocking();
-        return;
-    }
-
-    __atomic_store_n(state, 1, __ATOMIC_RELAXED);
-    _ginit_owner = self;
-    sdr_mutex_unlock(&_ginit_mu);
-
-    init_fn();
-
-    sdr_mutex_lock(&_ginit_mu);
-    __atomic_store_n(state, 2, __ATOMIC_RELEASE);
-    sdr_cond_broadcast(&_ginit_cv);
-    sdr_mutex_unlock(&_ginit_mu);
-}
-
 static void compute_default_thresholds(size_t init_size_words, size_t *minor_out, size_t *major_out)
 {
     const char *env_words = getenv("SIDRA_GC_HEAP_WORDS");
@@ -2077,7 +1983,7 @@ void gc_init_with_stack(size_t init_size_words, void *stack_anchor)
         _major_collections = 0;
         _consecutive_minors = 0;
         _bytes_alloc_since_gc = 0;
-        _stw_in_progress = false;
+        gc_aux_stw_set_in_progress_locked(0);
         __atomic_store_n(&__sdr_gc_stw_requested, 0, __ATOMIC_RELEASE);
         _gc_heap_inited = true;
     } else if (!_thresholds_custom && _minor_collections == 0 && _major_collections == 0) {
@@ -2109,35 +2015,8 @@ void gc_init(size_t init_size_words)
     gc_init_with_stack(init_size_words, frame);
 }
 
-void gc_thread_attach(void *stack_anchor)
+void gc_internal_retire_thread_on_detach_locked(gc_thread_t *thr)
 {
-    if (_tls_thread != NULL) {
-        return;
-    }
-    gc_thread_t *thr = (gc_thread_t *)calloc(1, sizeof(gc_thread_t));
-    if (thr == NULL) {
-        fprintf(stderr, "GC failed to allocate thread context\n");
-        abort();
-    }
-    thr->root_start = (uintptr_t)stack_anchor;
-    gc_set_thread_state(thr, THR_RUNNING, __ATOMIC_RELEASE);
-
-    sdr_mutex_lock(&_gc_mu);
-    while (_stw_in_progress) {
-        sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
-    }
-    link_thread_locked(thr);
-    _tls_thread = thr;
-    sdr_mutex_unlock(&_gc_mu);
-}
-
-void gc_thread_detach(void)
-{
-    gc_thread_t *thr = _tls_thread;
-    if (thr == NULL) {
-        return;
-    }
-    sdr_mutex_lock(&_gc_mu);
     if (thr->nursery != NULL) {
         thr->nursery->owned = false;
         thr->nursery = NULL;
@@ -2164,24 +2043,6 @@ void gc_thread_detach(void)
         memcpy(_orphan_remset + _orphan_remset_len, thr->remset, thr->remset_len * sizeof(uintptr_t));
         _orphan_remset_len = need;
     }
-    unlink_thread_locked(thr);
-    if (_stw_in_progress && all_threads_parked_locked()) {
-        sdr_cond_signal(&_stw_park_cv);
-    }
-    sdr_mutex_unlock(&_gc_mu);
-    _tls_thread = NULL;
-    while (thr->scoped_ptr_arrays != NULL) {
-        gc_scoped_ptr_array *array = thr->scoped_ptr_arrays;
-        thr->scoped_ptr_arrays = array->next;
-        free(array);
-    }
-    while (thr->saved_blocks != NULL) {
-        gc_host_saved_block_t *sb = thr->saved_blocks;
-        thr->saved_blocks = sb->prev;
-        free(sb);
-    }
-    free(thr->remset);
-    free(thr);
 }
 
 __attribute__((noinline)) void gc_safepoint_slow(void)
@@ -2197,71 +2058,10 @@ __attribute__((noinline)) void gc_safepoint_slow(void)
     jmp_buf regs;
     SDR_SAVE_REGS(regs);
     uintptr_t sp_here = current_stack_sp();
-
-    sdr_mutex_lock(&_gc_mu);
-    if (_stw_in_progress) {
-        memcpy(&self->safepoint_regs, &regs, sizeof(jmp_buf));
-        self->safepoint_sp = sp_here;
-        gc_set_thread_state(self, THR_PARKED, __ATOMIC_SEQ_CST);
-        if (all_threads_parked_locked()) {
-            sdr_cond_signal(&_stw_park_cv);
-        }
-        while (_stw_in_progress) {
-            sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
-        }
-        gc_set_thread_state(self, THR_RUNNING, __ATOMIC_SEQ_CST);
-    }
-    sdr_mutex_unlock(&_gc_mu);
+    gc_aux_safepoint_park(self, &regs, sp_here);
 }
 
-/* Lock-free fast path for entering C FFI / blocking syscalls */
-void gc_enter_blocking(void *jmp_buf_on_stack)
-{
-    gc_thread_t *self = _tls_thread;
-    if (self == NULL) {
-        return;
-    }
-    uintptr_t sp_here = current_stack_sp();
-    if (jmp_buf_on_stack != NULL) {
-        memcpy(&self->safepoint_regs, jmp_buf_on_stack, sizeof(jmp_buf));
-    }
-    self->safepoint_sp = sp_here;
-    gc_set_thread_state(self, THR_BLOCKED, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
-        sdr_mutex_lock(&_gc_mu);
-        if (_stw_in_progress && all_threads_parked_locked()) {
-            sdr_cond_signal(&_stw_park_cv);
-        }
-        sdr_mutex_unlock(&_gc_mu);
-    }
-}
-
-/* Helper invoked by the naked `gc_enter_blocking_capture` stub with the caller's exact
- * `caller_sp` (SP_F, strictly above any subsequent FFI call frame) and a snapshot of the
- * caller's untouched callee-saved GPRs. */
-__attribute__((used)) void __sdr_enter_blocking_regs(
-    uintptr_t caller_sp, const uintptr_t *regs, size_t nregs)
-{
-    gc_thread_t *self = _tls_thread;
-    if (self == NULL) {
-        return;
-    }
-    memset(&self->safepoint_regs, 0, sizeof(jmp_buf));
-    size_t max_words = sizeof(jmp_buf) / sizeof(uintptr_t);
-    size_t copy_words = (nregs < max_words) ? nregs : max_words;
-    if (regs != NULL && copy_words > 0) {
-        memcpy(&self->safepoint_regs, regs, copy_words * sizeof(uintptr_t));
-    }
-    self->safepoint_sp = caller_sp;
-    gc_set_thread_state(self, THR_BLOCKED, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
-        sdr_mutex_lock(&_gc_mu);
-        if (_stw_in_progress && all_threads_parked_locked()) {
-            sdr_cond_signal(&_stw_park_cv);
-        }
-        sdr_mutex_unlock(&_gc_mu);
-    }
-}
+extern void __sdr_enter_blocking_regs(uintptr_t caller_sp, const uintptr_t *regs, size_t nregs);
 
 #if defined(__APPLE__)
 #define SDR_ASM_SYM(name) "_" #name
@@ -2348,86 +2148,14 @@ __attribute__((noinline)) void gc_enter_blocking_capture(void)
 }
 #endif
 
-/* Lock-free fast path for leaving C FFI / blocking syscalls */
-void gc_leave_blocking(void)
-{
-    gc_thread_t *self = _tls_thread;
-    if (self == NULL) {
-        return;
-    }
-    gc_set_thread_state(self, THR_RUNNING, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
-        sdr_mutex_lock(&_gc_mu);
-        if (_stw_in_progress) {
-            gc_set_thread_state(self, THR_PARKED, __ATOMIC_SEQ_CST);
-            if (all_threads_parked_locked()) {
-                sdr_cond_signal(&_stw_park_cv);
-            }
-            while (_stw_in_progress) {
-                sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
-            }
-            gc_set_thread_state(self, THR_RUNNING, __ATOMIC_SEQ_CST);
-        }
-        sdr_mutex_unlock(&_gc_mu);
-    }
-}
-
-/* Mark a worker thread with ZERO live stack roots (e.g. idle pool worker) as THR_IDLE
- * so STW skips scanning its stack and accurately counts active mutator threads. */
-void gc_enter_idle(void)
-{
-    gc_thread_t *self = _tls_thread;
-    if (self == NULL) {
-        return;
-    }
-    self->safepoint_sp = 0;
-    gc_set_thread_state(self, THR_IDLE, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
-        sdr_mutex_lock(&_gc_mu);
-        if (_stw_in_progress && all_threads_parked_locked()) {
-            sdr_cond_signal(&_stw_park_cv);
-        }
-        sdr_mutex_unlock(&_gc_mu);
-    }
-}
-
-void gc_leave_idle(void)
-{
-    gc_thread_t *self = _tls_thread;
-    if (self == NULL) {
-        return;
-    }
-    /* Synchronize with _gc_mu so mark_all_roots_locked never observes a waking idle
-     * worker as THR_RUNNING before STW finishes. */
-    sdr_mutex_lock(&_gc_mu);
-    while (_stw_in_progress) {
-        sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
-    }
-    gc_set_thread_state(self, THR_RUNNING, __ATOMIC_SEQ_CST);
-    sdr_mutex_unlock(&_gc_mu);
-}
-
-const uint64_t *gc_thread_sched_word_ptr(void)
-{
-    gc_thread_t *self = _tls_thread;
-    return (self != NULL) ? &self->sched_word : NULL;
-}
-
 bool gc_thread_is_blocking(void)
 {
-    gc_thread_t *self = _tls_thread;
-    if (self == NULL) return false;
-    return __atomic_load_n(&self->state, __ATOMIC_RELAXED) == THR_BLOCKED;
-}
-
-uint64_t gc_stw_epoch(void)
-{
-    return __atomic_load_n(&_gc_stw_epoch, __ATOMIC_ACQUIRE);
+    return gc_aux_thread_is_blocking_i32() != 0;
 }
 
 bool gc_stw_is_requested(void)
 {
-    return __atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_ACQUIRE) != 0;
+    return gc_aux_stw_is_requested_i32() != 0;
 }
 
 static inline void remset_append_self(gc_thread_t *self, uintptr_t addr)
@@ -3779,7 +3507,7 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
                 }
             } else if (Is_typedesc_hdr(hdr_val)) {
                 uint32_t did = Get_typedesc_id_hdr(hdr_val);
-                const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
+                const gc_type_desc_t *desc = gc_get_type_desc(did);
                 if (desc != NULL) {
                     size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr_val);
                     GC_FOR_EACH_TYPEDESC_RANGE(desc, payload_words, 0u, payload_words, idx, {
@@ -4024,7 +3752,7 @@ static void pmark_drain_worker_minor(gc_mark_item_t **stack, size_t *cap)
                 }
             } else if (Is_typedesc_hdr(hdr_val)) {
                 uint32_t did = Get_typedesc_id_hdr(hdr_val);
-                const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
+                const gc_type_desc_t *desc = gc_get_type_desc(did);
                 if (desc != NULL) {
                     size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr_val);
                     GC_FOR_EACH_TYPEDESC_RANGE(desc, payload_words, 0u, payload_words, idx, {
@@ -4240,15 +3968,15 @@ static bool cmark_build_snapshot_locked(void)
     }
 
     /* 4. Snapshot registered type descriptors (immutable while mutators may realloc `_type_descs`) */
-    if (_type_desc_count > 0 && _type_descs != NULL) {
-        size_t td_n = (size_t)_type_desc_count + 1u;
-        _cmark_type_descs = (const gc_type_desc_t **)malloc(td_n * sizeof(const gc_type_desc_t *));
-        if (_cmark_type_descs == NULL) {
+    {
+        int32_t td_cnt = 0;
+        const gc_type_desc_t **snap = gc_aux_snapshot_type_descs_locked(&td_cnt);
+        if (td_cnt < 0) {
             cmark_free_snapshot_locked();
             return false;
         }
-        memcpy(_cmark_type_descs, _type_descs, td_n * sizeof(const gc_type_desc_t *));
-        _cmark_type_desc_count = _type_desc_count;
+        _cmark_type_descs = snap;
+        _cmark_type_desc_count = (uint32_t)td_cnt;
     }
 
     return true;
@@ -5053,7 +4781,7 @@ static inline void scan_fields_push(
         }
     } else if (Is_typedesc_hdr(hdr_val)) {
         uint32_t did = Get_typedesc_id_hdr(hdr_val);
-        const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
+        const gc_type_desc_t *desc = gc_get_type_desc(did);
         if (desc != NULL) {
             scan_typedesc_push(desc, fields, payload_words, sp);
         }
@@ -5119,7 +4847,7 @@ static void scan_object_children_only(uintptr_t payload_ptr)
         const gc_type_desc_t *tdesc = NULL;
         if (Is_typedesc_hdr(hdr_val)) {
             uint32_t did = Get_typedesc_id_hdr(hdr_val);
-            if (did > 0 && did <= _type_desc_count) tdesc = _type_descs[did];
+            tdesc = gc_get_type_desc(did);
         }
         if (lo->card_all_dirty || lo->cards == NULL) {
             lo->card_all_dirty = 0;
@@ -5420,7 +5148,7 @@ static void mark_scanned_regions(sdr_scanned_region_t *region, bool is_major)
     }
 }
 
-static void sdr_scanned_region_trim(size_t keep);
+/* `sdr_scanned_region_trim` is defined in `runtime/gc_aux.sdr`. */
 
 static size_t gc_budget_add(size_t a, size_t b)
 {
@@ -5570,7 +5298,7 @@ static void verify_old_object_locked(uintptr_t hdr_addr, size_t large_words, con
         }
     } else if (Is_typedesc_hdr(hdr)) {
         uint32_t did = Get_typedesc_id_hdr(hdr);
-        const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
+        const gc_type_desc_t *desc = gc_get_type_desc(did);
         if (desc != NULL) {
             size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr);
             GC_FOR_EACH_TYPEDESC_RANGE(desc, payload_words, 0u, payload_words, i, {
@@ -6056,7 +5784,7 @@ static inline void evac_fixup_object_fields(
         }
     } else if (Is_typedesc_hdr(hdr)) {
         uint32_t did = Get_typedesc_id_hdr(hdr);
-        const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
+        const gc_type_desc_t *desc = gc_get_type_desc(did);
         if (desc != NULL) {
             size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr);
             GC_FOR_EACH_TYPEDESC_RANGE(desc, payload_words, 0u, payload_words, idx, {
@@ -6144,6 +5872,20 @@ typedef struct {
     uintptr_t evac_base;
     uintptr_t evac_span;
 } gc_evac_verify_ctx_t;
+
+static void gc_evac_verify_global_root_cb(size_t idx, void **slot, void *ctx_raw)
+{
+    gc_evac_verify_ctx_t *ctx = (gc_evac_verify_ctx_t *)ctx_raw;
+    uintptr_t val = (uintptr_t)(*slot);
+    if ((uintptr_t)(val - ctx->evac_base) < ctx->evac_span) {
+        gc_nursery_t *en = find_nursery(val);
+        if (en != NULL && en->evacuating) {
+            fprintf(stderr, "GC EVAC VERIFIER ERROR: global root %zu (%p) points into evacuating nursery %p\n",
+                    idx, (void *)val, (void *)en);
+            abort();
+        }
+    }
+}
 
 static void gc_evac_verify_handle_cb(size_t slot_idx, void *obj, void *ctx_raw)
 {
@@ -6477,18 +6219,8 @@ static void evacuate_sparse_nurseries_locked(bool force_major)
 
     /* Defensive check in verifier mode: pinned roots/handles must never reference evacuating nurseries */
     if (__builtin_expect(_gc_verify_wb, 0)) {
-        for (size_t i = 0; i < _global_roots_count; i++) {
-            uintptr_t val = (uintptr_t)(*_global_roots[i]);
-            if ((uintptr_t)(val - evac_base) < evac_span) {
-                gc_nursery_t *en = find_nursery(val);
-                if (en != NULL && en->evacuating) {
-                    fprintf(stderr, "GC EVAC VERIFIER ERROR: global root %zu (%p) points into evacuating nursery %p\n",
-                            i, (void *)val, (void *)en);
-                    abort();
-                }
-            }
-        }
         gc_evac_verify_ctx_t evac_ctx = { evac_base, evac_span };
+        gc_aux_for_each_global_root_locked(gc_evac_verify_global_root_cb, &evac_ctx);
         gc_aux_for_each_handle_locked(gc_evac_verify_handle_cb, &evac_ctx);
     }
 
@@ -6519,6 +6251,17 @@ typedef struct {
     bool is_major;
     size_t *sp;
 } gc_mark_handle_ctx_t;
+
+static void gc_mark_global_root_cb(size_t idx, void **slot, void *ctx_raw)
+{
+    (void)idx;
+    gc_mark_handle_ctx_t *ctx = (gc_mark_handle_ctx_t *)ctx_raw;
+    uintptr_t candidate = (uintptr_t)(*slot);
+    if (candidate != 0) {
+        if (ctx->is_major) pin_nursery_for_ptr(candidate);
+        try_mark_ptr_push(candidate, ctx->sp);
+    }
+}
 
 static void gc_mark_handle_root_cb(size_t slot_idx, void *obj, void *ctx_raw)
 {
@@ -6633,14 +6376,8 @@ static void mark_all_roots_locked(bool is_major)
     /* 2. Mark registered global value slots & pinned StableHandles */
     {
         size_t sp = 0;
-        for (size_t i = 0; i < _global_roots_count; i++) {
-            uintptr_t candidate = (uintptr_t)(*_global_roots[i]);
-            if (candidate != 0) {
-                if (is_major) pin_nursery_for_ptr(candidate);
-                try_mark_ptr_push(candidate, &sp);
-            }
-        }
         gc_mark_handle_ctx_t hctx = { is_major, &sp };
+        gc_aux_for_each_global_root_locked(gc_mark_global_root_cb, &hctx);
         gc_aux_for_each_handle_locked(gc_mark_handle_root_cb, &hctx);
         if (sp > 0) drain_mark_stack(&sp);
     }
@@ -6711,9 +6448,9 @@ static inline void gc_resume_mutators_locked(gc_thread_t *collector, uint64_t st
     if (collector != NULL) {
         gc_set_thread_state(collector, THR_RUNNING, __ATOMIC_SEQ_CST);
     }
-    __atomic_store_n(&_gc_stw_epoch, _gc_stw_epoch + 1u, __ATOMIC_RELEASE);
+    gc_aux_stw_bump_epoch_locked();
     __atomic_store_n(&__sdr_gc_stw_requested, 0, __ATOMIC_SEQ_CST);
-    _stw_in_progress = false;
+    gc_aux_stw_set_in_progress_locked(0);
     sdr_cond_broadcast(&_stw_resume_cv);
 }
 
@@ -6779,7 +6516,7 @@ static void verify_major_mark_closure_locked(void)
                     }
                 } else if (Is_typedesc_hdr(hdr)) {
                     uint32_t did = Get_typedesc_id_hdr(hdr);
-                    const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
+                    const gc_type_desc_t *desc = gc_get_type_desc(did);
                     if (desc != NULL) {
                         size_t pw = Get_payload_words_hdr(hdr);
                         GC_FOR_EACH_TYPEDESC_RANGE(desc, pw, 0u, pw, idx, {
@@ -6825,7 +6562,7 @@ static void verify_major_mark_closure_locked(void)
                         }
                     } else if (Is_typedesc_hdr(hdr)) {
                         uint32_t did = Get_typedesc_id_hdr(hdr);
-                        const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
+                        const gc_type_desc_t *desc = gc_get_type_desc(did);
                         if (desc != NULL) {
                             size_t pw = Get_payload_words_hdr(hdr);
                             GC_FOR_EACH_TYPEDESC_RANGE(desc, pw, 0u, pw, idx, {
@@ -6864,7 +6601,7 @@ static void verify_major_mark_closure_locked(void)
             }
         } else if (Is_typedesc_hdr(hdr)) {
             uint32_t did = Get_typedesc_id_hdr(hdr);
-            const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
+            const gc_type_desc_t *desc = gc_get_type_desc(did);
             if (desc != NULL) {
                 GC_FOR_EACH_TYPEDESC_RANGE(desc, lo->payload_words, 0u, lo->payload_words, idx, {
                     uintptr_t val = fields[idx];
@@ -6917,8 +6654,8 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     uint64_t stw_start_ns = (_gc_stats_enabled || may_time_inc) ? gc_monotonic_ns() : 0u;
     size_t prev_live_before_gc = _last_live_bytes;
 
-    _stw_in_progress = true;
-    __atomic_store_n(&_gc_stw_epoch, _gc_stw_epoch + 1u, __ATOMIC_RELEASE);
+    gc_aux_stw_set_in_progress_locked(1);
+    gc_aux_stw_bump_epoch_locked();
     _large_ranges_ready = false;
     __atomic_store_n(&__sdr_gc_stw_requested, 1, __ATOMIC_SEQ_CST);
 
@@ -7921,129 +7658,7 @@ void sidra_rt_init(void)
     sdr_mutex_unlock(&_gc_mu);
 }
 
-static void SDR_TLS_DTOR_CC host_thread_destructor(void *ptr)
-{
-    gc_thread_t *thr = (gc_thread_t *)ptr;
-    if (thr != NULL) {
-        _tls_thread = thr;
-        gc_thread_detach();
-    }
-}
-
-static bool _host_thr_key_valid = false;
-
-static void init_host_thr_key(void)
-{
-    _host_thr_key_valid = sdr_tls_key_create(&_host_thr_key, host_thread_destructor);
-}
-
-static int64_t gc_host_enter_impl(void *stack_anchor)
-{
-    gc_thread_t *self = _tls_thread;
-    if (__builtin_expect(self != NULL, 1)) {
-        int32_t prev = __atomic_load_n(&self->state, __ATOMIC_ACQUIRE);
-        if (prev == THR_IDLE) {
-            if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
-                sdr_mutex_lock(&_gc_mu);
-                while (_stw_in_progress) {
-                    sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
-                }
-                self->root_start = (uintptr_t)stack_anchor;
-                gc_set_thread_state(self, THR_RUNNING, __ATOMIC_SEQ_CST);
-                sdr_mutex_unlock(&_gc_mu);
-                return 3;
-            }
-            self->root_start = (uintptr_t)stack_anchor;
-            gc_set_thread_state(self, THR_RUNNING, __ATOMIC_SEQ_CST);
-            if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
-                gc_safepoint_slow();
-            }
-            return 3;
-        }
-        if (prev == THR_BLOCKED) {
-            gc_leave_blocking();
-            gc_host_saved_block_t *sb = (gc_host_saved_block_t *)malloc(sizeof(gc_host_saved_block_t));
-            if (sb == NULL) {
-                fprintf(stderr, "GC failed to allocate host callback snapshot\n");
-                abort();
-            }
-            sb->safepoint_sp = self->safepoint_sp;
-            memcpy(&sb->safepoint_regs, &self->safepoint_regs, sizeof(jmp_buf));
-            sb->prev = self->saved_blocks;
-            self->saved_blocks = sb;
-            return 2;
-        }
-        return 1;
-    }
-    sdr_once_run(&_host_key_once, init_host_thr_key);
-    sidra_rt_init();
-    gc_thread_attach(stack_anchor);
-    if (!_host_thr_key_valid || !sdr_tls_set(_host_thr_key, _tls_thread)) {
-        /* Cannot register thread-exit destructor: return token 0 so gc_host_leave detaches immediately. */
-        return 0;
-    }
-    return 3;
-}
-
-int64_t gc_host_enter(void *stack_anchor)
-{
-    int64_t tok = gc_host_enter_impl(stack_anchor);
-    gc_veto_conc_mark_for_legacy();
-    return tok;
-}
-
-int64_t gc_host_enter_atomic(void *stack_anchor)
-{
-    int64_t tok = gc_host_enter_impl(stack_anchor);
-    if (__builtin_expect(!__atomic_load_n(&_gc_conc_mark_enabled, __ATOMIC_RELAXED), 0)) {
-        sdr_mutex_lock(&_gc_mu);
-        __atomic_store_n(&_gc_conc_mark_enabled, true, __ATOMIC_RELEASE);
-        sdr_mutex_unlock(&_gc_mu);
-    }
-    return tok;
-}
-
-void gc_host_leave(int64_t token)
-{
-    if (__builtin_expect(token == 3, 1)) {
-        gc_thread_t *self = _tls_thread;
-        if (self != NULL) {
-            self->root_start = 0;
-            self->safepoint_sp = 0;
-            gc_set_thread_state(self, THR_IDLE, __ATOMIC_SEQ_CST);
-            if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_ACQUIRE) != 0, 0)) {
-                sdr_mutex_lock(&_gc_mu);
-                if (_stw_in_progress && all_threads_parked_locked()) {
-                    sdr_cond_signal(&_stw_park_cv);
-                }
-                sdr_mutex_unlock(&_gc_mu);
-            }
-        }
-    } else if (token == 0) {
-        gc_thread_detach();
-    } else if (token == 2) {
-        gc_thread_t *self = _tls_thread;
-        if (self != NULL) {
-            gc_host_saved_block_t *sb = self->saved_blocks;
-            if (sb != NULL) {
-                self->saved_blocks = sb->prev;
-                self->safepoint_sp = sb->safepoint_sp;
-                memcpy(&self->safepoint_regs, &sb->safepoint_regs, sizeof(jmp_buf));
-                free(sb);
-            }
-            gc_set_thread_state(self, THR_BLOCKED, __ATOMIC_SEQ_CST);
-            if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
-                sdr_mutex_lock(&_gc_mu);
-                if (_stw_in_progress && all_threads_parked_locked()) {
-                    sdr_cond_signal(&_stw_park_cv);
-                }
-                sdr_mutex_unlock(&_gc_mu);
-            }
-        }
-    }
-}
-
-/* Internal bridges for pure Sidra GC auxiliary module (`runtime/gc_aux.sdr`) */
+/* Internal bridges for pure Sidra GC auxiliary/thread module (`runtime/gc_aux.sdr`) */
 void gc_internal_lock(void)
 {
     sdr_mutex_lock(&_gc_mu);
@@ -8052,6 +7667,30 @@ void gc_internal_lock(void)
 void gc_internal_unlock(void)
 {
     sdr_mutex_unlock(&_gc_mu);
+}
+
+void gc_internal_stw_wait_resume_locked(void)
+{
+    sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
+}
+
+void gc_internal_stw_signal_park_locked(void)
+{
+    sdr_cond_signal(&_stw_park_cv);
+}
+
+void gc_internal_veto_conc_mark_for_legacy(void)
+{
+    gc_veto_conc_mark_for_legacy();
+}
+
+void gc_internal_enable_conc_mark_fast(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&_gc_conc_mark_enabled, __ATOMIC_RELAXED), 0)) {
+        sdr_mutex_lock(&_gc_mu);
+        __atomic_store_n(&_gc_conc_mark_enabled, true, __ATOMIC_RELEASE);
+        sdr_mutex_unlock(&_gc_mu);
+    }
 }
 
 int32_t gc_internal_add_external_alloc_locked(size_t external_bytes)
@@ -8063,6 +7702,11 @@ int32_t gc_internal_add_external_alloc_locked(size_t external_bytes)
 void gc_internal_pin_nursery_for_ptr(uintptr_t addr)
 {
     pin_nursery_for_ptr(addr);
+}
+
+int32_t gc_internal_mark_ptr(const void *payload_ptr)
+{
+    return gc_mark_ptr(payload_ptr) ? 1 : 0;
 }
 
 int32_t gc_internal_is_obj_marked(const void *payload_ptr)
@@ -8152,144 +7796,4 @@ void gc_trim(void)
     gc_drain_cleanups_unlocked();
     sdr_region_trim();
     sdr_scanned_region_trim(0);
-}
-
-/* ============================================================================
- * Scoped Pointer Arrays & Scanned Regions
- * (GCHandle, Cleanup, ForeignPtr, sdr_scoped_alloc/free, NoScan sdr_region_*
- *  live in `runtime/gc_aux.sdr`.)
- * ============================================================================ */
-
-void *sdr_scoped_ptr_alloc(int64_t length, int64_t stride,
-                          const uint32_t *offsets, int64_t slot_count)
-{
-    gc_thread_t *self = _tls_thread;
-    const size_t prefix = offsetof(gc_scoped_ptr_array, payload);
-    if (self == NULL || length < 0 || stride < (int64_t)sizeof(uintptr_t) ||
-        slot_count <= 0 || (offsets == NULL && slot_count != 1) ||
-        (uint64_t)length > (SIZE_MAX - prefix - sizeof(uint64_t)) / (uint64_t)stride) {
-        fprintf(stderr, "Invalid Sidra scoped pointer array allocation\n");
-        abort();
-    }
-    size_t bytes = (size_t)length * (size_t)stride + sizeof(uint64_t);
-    gc_scoped_ptr_array *array = calloc(1, prefix + bytes);
-    if (array == NULL) {
-        fprintf(stderr, "Sidra scoped pointer array allocation failed\n");
-        abort();
-    }
-    array->offsets = offsets;
-    array->slot_count = (size_t)slot_count;
-    array->stride = (size_t)stride;
-    array->alloc_bytes = bytes;
-    array->payload[0] = (uint64_t)length;
-    /* New arrays start young and are scanned at the next collection. */
-    array->barrier_word = SCOPED_PTR_ARRAY_HEADER;
-    self->scoped_ptr_bytes += bytes;
-    array->link = &self->scoped_ptr_arrays;
-    array->next = self->scoped_ptr_arrays;
-    if (array->next != NULL) array->next->link = &array->next;
-    self->scoped_ptr_arrays = array;
-    return array->payload;
-}
-
-void sdr_scoped_ptr_free(void *memory)
-{
-    if (memory == NULL) return;
-    gc_thread_t *self = _tls_thread;
-    if (self == NULL) {
-        fprintf(stderr, "Invalid Sidra scoped pointer array free outside GC thread\n");
-        abort();
-    }
-    gc_scoped_ptr_array *array =
-        (gc_scoped_ptr_array *)((unsigned char *)memory - offsetof(gc_scoped_ptr_array, payload));
-    *array->link = array->next;
-    if (array->next != NULL) array->next->link = array->link;
-    self->scoped_ptr_bytes -= array->alloc_bytes;
-    free(array);
-}
-
-static sdr_mutex_t scanned_region_pool_mu = SDR_MUTEX_INIT;
-static sdr_scanned_region_slab *scanned_region_pool;
-static size_t scanned_region_pool_count;
-
-void sdr_region_scanned_enter(sdr_scanned_region_t *region)
-{
-    gc_thread_t *self = _tls_thread;
-    if (!self) abort();
-    *region = (sdr_scanned_region_t){ .next = self->scanned_regions };
-    self->scanned_regions = region;
-}
-
-static sdr_scanned_region_slab *sdr_region_scanned_grow(sdr_scanned_region_t *region)
-{
-    sdr_mutex_lock(&scanned_region_pool_mu);
-    sdr_scanned_region_slab *slab = scanned_region_pool;
-    if (slab) {
-        scanned_region_pool = slab->next;
-        --scanned_region_pool_count;
-    }
-    sdr_mutex_unlock(&scanned_region_pool_mu);
-    if (!slab) {
-        slab = malloc(sizeof(*slab));
-        if (!slab) abort();
-    }
-    slab->used = 0;
-    slab->scanned_used = 0;
-    slab->next = region->head;
-    if (!slab->next) region->tail = slab;
-    region->head = slab;
-    ++region->slab_count;
-    ++_tls_thread->scanned_region_slabs;
-    return slab;
-}
-
-/* The compiler evaluates all fields before this call and emits only stores
- * before the next safepoint. Allocation itself never parks the thread. */
-void *sdr_region_scanned_alloc(sdr_scanned_region_t *region, uint64_t header)
-{
-    size_t words = header & UINT64_C(255);
-    if (words == 0 || words > SDR_REGION_NODE_WORDS ||
-        ((header >> SDR_REGION_MASK_SHIFT) >> words) != 0) abort();
-    sdr_scanned_region_slab *slab = region->head;
-    if (!slab || words + 1 > SDR_REGION_WORDS - slab->used) slab = sdr_region_scanned_grow(region);
-    uint64_t *node = &slab->words[slab->used];
-    *node = header;
-    slab->used += words + 1;
-    return node + 1;
-}
-
-void sdr_region_scanned_release(sdr_scanned_region_t *region)
-{
-    gc_thread_t *self = _tls_thread;
-    if (self->scanned_regions != region) abort();
-    self->scanned_regions = region->next;
-    if (!region->head) return;
-
-    self->scanned_region_slabs -= region->slab_count;
-    /* Splice the entire chain in O(1). Major GC and gc_trim return surplus
-     * slabs to malloc outside the lexical exit path. */
-    sdr_mutex_lock(&scanned_region_pool_mu);
-    region->tail->next = scanned_region_pool;
-    scanned_region_pool = region->head;
-    scanned_region_pool_count += region->slab_count;
-    sdr_mutex_unlock(&scanned_region_pool_mu);
-}
-
-static void sdr_scanned_region_trim(size_t keep)
-{
-    sdr_mutex_lock(&scanned_region_pool_mu);
-    sdr_scanned_region_slab *excess = NULL;
-    if (scanned_region_pool_count > keep) {
-        sdr_scanned_region_slab **last = &scanned_region_pool;
-        for (size_t i = 0; i < keep; ++i) last = &(*last)->next;
-        excess = *last;
-        *last = NULL;
-        scanned_region_pool_count = keep;
-    }
-    sdr_mutex_unlock(&scanned_region_pool_mu);
-    while (excess) {
-        sdr_scanned_region_slab *next = excess->next;
-        free(excess);
-        excess = next;
-    }
 }

@@ -1942,3 +1942,60 @@ void (*sdr_os_aligned_free_fn(void))(void *)
 {
     return sdr_os_aligned_free;
 }
+
+/* ---- Portable Stack Probe, jmp_buf Size & Host TLS Destructor wrappers ---- */
+
+#if defined(__clang__)
+#define SDR_NO_SANITIZE_STACK __attribute__((no_sanitize("address", "thread"), noinline))
+#elif defined(__GNUC__)
+#define SDR_NO_SANITIZE_STACK __attribute__((no_sanitize_address, no_sanitize_thread, noinline))
+#else
+#define SDR_NO_SANITIZE_STACK
+#endif
+
+SDR_NO_SANITIZE_STACK uintptr_t sdr_os_current_stack_sp(void)
+{
+    volatile uintptr_t sp_probe = 0;
+    uintptr_t addr = (uintptr_t)&sp_probe;
+    __asm__ volatile("" : "+r"(addr) :: "memory");
+    return addr;
+}
+
+size_t sdr_os_jmp_buf_size(void)
+{
+    return sizeof(jmp_buf);
+}
+
+static sdr_tls_key_t _sdr_os_host_tls_key;
+static int32_t _sdr_os_host_tls_inited = 0;
+static int32_t _sdr_os_host_tls_valid = 0;
+static void (*_sdr_os_host_tls_dtor)(void *) = NULL;
+
+static void SDR_TLS_DTOR_CC _sdr_os_host_tls_trampoline(void *ptr)
+{
+    void (*fn)(void *) = __atomic_load_n(&_sdr_os_host_tls_dtor, __ATOMIC_ACQUIRE);
+    if (fn != NULL) fn(ptr);
+}
+
+int32_t sdr_os_host_tls_set(void (*dtor)(void *), void *val)
+{
+    if (__atomic_load_n(&_sdr_os_host_tls_inited, __ATOMIC_ACQUIRE) == 0) {
+        sdr_mutex_lock(&_sdr_os_static_mu[5]);
+        if (_sdr_os_host_tls_inited == 0) {
+            __atomic_store_n(&_sdr_os_host_tls_dtor, dtor, __ATOMIC_RELEASE);
+            _sdr_os_host_tls_valid =
+                sdr_tls_key_create(&_sdr_os_host_tls_key, _sdr_os_host_tls_trampoline) ? 1 : 0;
+            __atomic_store_n(&_sdr_os_host_tls_inited, 1, __ATOMIC_RELEASE);
+        }
+        sdr_mutex_unlock(&_sdr_os_static_mu[5]);
+    }
+    if (!_sdr_os_host_tls_valid) return 0;
+    return sdr_tls_set(_sdr_os_host_tls_key, val) ? 1 : 0;
+}
+
+void sdr_os_host_tls_clear(void)
+{
+    if (__atomic_load_n(&_sdr_os_host_tls_inited, __ATOMIC_ACQUIRE) != 0 && _sdr_os_host_tls_valid) {
+        (void)sdr_tls_set(_sdr_os_host_tls_key, NULL);
+    }
+}
