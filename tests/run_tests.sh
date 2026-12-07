@@ -25794,10 +25794,10 @@ T89_SYS_CFLAGS=""
 if [ "$IS_WIN" = "1" ]; then
     T89_SYS_CFLAGS="-D_CRT_SECURE_NO_WARNINGS"
 fi
-"$CC" $HOST_CC_TARGET $T89_SYS_CFLAGS -O0 -Iruntime/include -c runtime/sdr_sys.c -o "$T89_DIR/sdr_sys_o0.o"
+"$CC" $HOST_CC_TARGET $T89_SYS_CFLAGS -O0 -Iruntime/include -c runtime/sdr_pal.c -o "$T89_DIR/sdr_pal_o0.o"
 "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$T89_DIR/runtime_o0.ll"
 "$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir -c "$T89_DIR/runtime_o0.ll" -o "$T89_DIR/runtime_o0.o"
-"$CC" $HOST_CC_TARGET -O0 -Iruntime/include "$T89_DIR/gc_init_o0.c" "$T89_DIR/sdr_sys_o0.o" "$T89_DIR/runtime_o0.o" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_init_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O0 -Iruntime/include "$T89_DIR/gc_init_o0.c" "$T89_DIR/sdr_pal_o0.o" "$T89_DIR/runtime_o0.o" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_init_o0$EXE_EXT"
 assert_eq "t89_gc_init_o0" "GC_INIT_O0_OK" "$(SIDRA_GC_POISON=1 "$T89_DIR/t89_gc_init_o0$EXE_EXT")"
 
 # 89ag. Unified `runtime/src/runtime.sdr` package compiles cleanly in `-g` freestanding mode
@@ -25877,6 +25877,90 @@ assert_eq "t89_p3d_stats_summary" "1" "$(grep -c '\[sidra-gc\] minor=' "$T89_DIR
 assert_eq "t89_p3d_stats_phases" "1" "$(grep -c '\[sidra-gc-phases\] minor_ms=' "$T89_DIR/p3d_stats.err")"
 assert_eq "t89_p3d_collector_no_evac" "P3D_COLLECTOR_OK" "$(SIDRA_GC_NO_EVAC=1 "$T89_DIR/t89_p3d_collector$EXE_EXT")"
 assert_eq "t89_p3d_collector_stress" "P3D_COLLECTOR_OK" "$(SIDRA_GC_STRESS=3 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_EVAC_ALWAYS=1 "$T89_DIR/t89_p3d_collector$EXE_EXT")"
+
+# 89ai. Thin PAL & on-demand archive isolation: `sys_fs.sdr` builds standalone in -O0/-g, minimal binary omits fs/net/proc, and pure Sidra sys_fs/stdin/stat APIs work
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -g -e runtime/src/sys_fs.sdr -o "$T89_DIR/sys_fs_dbg.ll"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir -c "$T89_DIR/sys_fs_dbg.ll" -o "$T89_DIR/sys_fs_dbg.o"
+cat > "$T89_DIR/pal_only.sdr" << 'EOF'
+def main(): Void = printLn("PAL_ISOLATED_OK")
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$T89_DIR/t89_pal_only$EXE_EXT" "$T89_DIR/pal_only.sdr"
+assert_eq "t89_pal_only_run" "PAL_ISOLATED_OK" "$("$T89_DIR/t89_pal_only$EXE_EXT")"
+if [ "$IS_WIN" = "0" ]; then
+    if nm "$T89_DIR/t89_pal_only$EXE_EXT" 2>/dev/null | grep -E '(^|_)sdr_(os_stat|net_tcp_listen|proc_spawn)($| )' >/dev/null 2>&1; then
+        echo "FAIL [t89_pal_only_isolation]: minimal binary unexpectedly pulled in sdr_os_fs/net/proc" >&2
+        exit 1
+    fi
+fi
+cat > "$T89_DIR/t89_sys_fs_stdin.c" << 'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int32_t sdr_sys_file_exists(const char *path);
+extern int32_t sdr_sys_lstat_kind(const char *path);
+extern int32_t sdr_sys_is_dir(const char *path);
+extern int64_t sdr_sys_file_size(const char *path);
+extern int32_t sdr_sys_is_executable(const char *path);
+extern int64_t sdr_sys_file_mtime_ms(const char *path);
+extern char *sdr_sys_file_identity(const char *path);
+extern void *sdr_sys_mmap_open(const char *path);
+extern int32_t sdr_sys_mmap_close(void *ptr, int64_t len);
+extern int32_t sdr_sys_macho_uuid_match(const char *bin_path, const char *dwarf_path);
+extern int64_t sdr_sys_time_mono_ms(void);
+extern int32_t sdr_sys_stdin_read(void *buf, int32_t cap);
+extern void *sdr_sys_stdin_readline_alloc(void);
+extern void sdr_sys_stdin_free(void *p);
+
+int main(int argc, char **argv) {
+    assert(argc >= 3);
+    const char *dir = argv[1];
+    const char *fpath = argv[2];
+    assert(sdr_sys_file_exists(dir) == 1);
+    assert(sdr_sys_is_dir(dir) == 1);
+    assert(sdr_sys_lstat_kind(dir) == 2);
+    assert(sdr_sys_file_size(dir) == -1);
+    assert(sdr_sys_file_exists(fpath) == 1);
+    assert(sdr_sys_is_dir(fpath) == 0);
+    assert(sdr_sys_lstat_kind(fpath) == 1);
+    assert(sdr_sys_file_size(fpath) == 5);
+    assert(sdr_sys_file_mtime_ms(fpath) > 0);
+    char *id = sdr_sys_file_identity(fpath);
+    assert(id != NULL && strchr(id, ':') != NULL);
+    free(id);
+    assert(sdr_sys_file_exists("") == 0);
+    assert(sdr_sys_lstat_kind("") == -1);
+    void *mp = sdr_sys_mmap_open(fpath);
+    assert(mp != NULL && memcmp(mp, "hello", 5) == 0);
+    assert(sdr_sys_mmap_close(mp, 5) == 0);
+    assert(sdr_sys_time_mono_ms() >= 0);
+    (void)sdr_sys_is_executable(fpath);
+    (void)sdr_sys_macho_uuid_match(fpath, fpath);
+    void *line1 = sdr_sys_stdin_readline_alloc();
+    assert(line1 != NULL);
+    const unsigned char *u1 = (const unsigned char *)line1;
+    uint32_t len1 = (uint32_t)u1[0] | ((uint32_t)u1[1] << 8) | ((uint32_t)u1[2] << 16) | ((uint32_t)u1[3] << 24);
+    assert(len1 == 5 && memcmp(u1 + 4, "alpha", 5) == 0);
+    sdr_sys_stdin_free(line1);
+    char rest[16] = {0};
+    int32_t n = sdr_sys_stdin_read(rest, 4);
+    assert(n == 4 && memcmp(rest, "beta", 4) == 0);
+    void *line2 = sdr_sys_stdin_readline_alloc();
+    assert(line2 != NULL);
+    const unsigned char *u2 = (const unsigned char *)line2;
+    uint32_t len2 = (uint32_t)u2[0] | ((uint32_t)u2[1] << 8) | ((uint32_t)u2[2] << 16) | ((uint32_t)u2[3] << 24);
+    assert(len2 == 3 && memcmp(u2 + 4, "999", 3) == 0);
+    sdr_sys_stdin_free(line2);
+    assert(sdr_sys_stdin_readline_alloc() == NULL);
+    puts("SYS_FS_STDIN_OK");
+    return 0;
+}
+EOF
+printf 'hello' > "$T89_DIR/stat_probe.txt"
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/t89_sys_fs_stdin.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_sys_fs_stdin$EXE_EXT"
+assert_eq "t89_sys_fs_stdin" "SYS_FS_STDIN_OK" "$(printf 'alpha\r\nbeta999\n' | "$T89_DIR/t89_sys_fs_stdin$EXE_EXT" "$T89_DIR" "$T89_DIR/stat_probe.txt")"
 
 echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr/gc_aux.sdr/gc.sdr verified"
 PASS=$((PASS + 1))

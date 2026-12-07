@@ -125,18 +125,29 @@ if [ "${PACKAGE_DARWIN_X86_64:-0}" = "1" ] && [ "$OS_NAME" = "darwin" ] && [ "$A
     mkdir -p "$X64_DIR"
 
     "$PKG_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$X64_DIR/runtime.ll"
+    "$PKG_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/sys_fs.sdr -o "$X64_DIR/sys_fs.ll"
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wno-override-module -x ir -c "$X64_DIR/runtime.ll" -o "$X64_DIR/runtime.o" &
     p1=$!
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_sys.c -o "$X64_DIR/sdr_sys.o" &
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wno-override-module -x ir -c "$X64_DIR/sys_fs.ll" -o "$X64_DIR/sys_fs.o" &
     p2=$!
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_pal.c -o "$X64_DIR/sdr_pal.o" &
+    p3=$!
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_os_fs.c -o "$X64_DIR/sdr_os_fs.o" &
+    p4=$!
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_os_net.c -o "$X64_DIR/sdr_os_net.o" &
+    p5=$!
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_os_proc.c -o "$X64_DIR/sdr_os_proc.o" &
+    p6=$!
     wait_rc=0
-    for pid in "$p1" "$p2"; do
+    for pid in "$p1" "$p2" "$p3" "$p4" "$p5" "$p6"; do
         wait "$pid" || wait_rc=$?
     done
     if [ "$wait_rc" -ne 0 ]; then
         exit "$wait_rc"
     fi
-    ar rcs "$X64_DIR/libsidra_runtime.a" "$X64_DIR/runtime.o" "$X64_DIR/sdr_sys.o"
+    ar rcs "$X64_DIR/libsidra_runtime.a" \
+        "$X64_DIR/runtime.o" "$X64_DIR/sys_fs.o" \
+        "$X64_DIR/sdr_pal.o" "$X64_DIR/sdr_os_fs.o" "$X64_DIR/sdr_os_net.o" "$X64_DIR/sdr_os_proc.o"
 
     SIDRA_TARGET_ARCH=x86_64 CC="$CC" "$PKG_BIN" build --runtime "$X64_DIR/libsidra_runtime.a" -O2 -o "$X64_DIR/sidra"
     package_one "darwin" "x86_64" "$X64_DIR/sidra" "$X64_DIR/libsidra_runtime.a"

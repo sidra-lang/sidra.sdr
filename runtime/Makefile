@@ -8,12 +8,14 @@ IR_CFLAGS = -c -O2 -Wno-override-module -x ir
 DEBUG_FLAGS = -D__DEBUG
 SIDRA ?= ../build/sidra2
 RUNTIME_SEED ?= ../bootstrap/stage0_runtime.ll.xz
+SYS_FS_SEED ?= ../bootstrap/stage0_sys_fs.ll.xz
 RUNTIME_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(RUNTIME_SEED))
+SYS_FS_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(SYS_FS_SEED))
 RUNTIME_SRCS := $(wildcard src/*.sdr)
 
 # Source files
-SRCS = $(RUNTIME_SRCS) sdr_sys.c
-OBJS = runtime_sdr.o sdr_sys.o
+SRCS = $(RUNTIME_SRCS) sdr_pal.c sdr_os_fs.c sdr_os_net.c sdr_os_proc.c
+OBJS = runtime_sdr.o sys_fs_sdr.o sdr_pal.o sdr_os_fs.o sdr_os_net.o sdr_os_proc.o
 
 # Output directory (project root)
 OUT_DIR = ../..
@@ -30,11 +32,18 @@ runtime_sdr.ll: $(RUNTIME_SRCS) $(RUNTIME_DEP)
 		xz -dc "$(RUNTIME_SEED)" > $@; \
 	fi
 
+sys_fs_sdr.ll: src/sys_fs.sdr src/rt_externs.sdr $(SYS_FS_DEP)
+	@if [ -x "$(SIDRA)" ]; then \
+		"$(SIDRA)" --freestanding --no-project --src-root src -e src/sys_fs.sdr -o $@; \
+	else \
+		xz -dc "$(SYS_FS_SEED)" > $@; \
+	fi
+
 %.o: %.ll
 	$(CC) $(IR_CFLAGS) -o $@ $<
 
-sdr_sys.o: sdr_sys.c sdr_sys_win32.inc include/gc_bitmap.h include/gc.h include/sdrvalue.h include/sdr_os_thread.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ sdr_sys.c
+%.o: %.c include/*.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ $<
 
 # Combine into single runtime object using partial linking
 $(OUT_DIR)/runtime.o: $(OBJS)
@@ -45,4 +54,4 @@ debug: CFLAGS += $(DEBUG_FLAGS)
 debug: clean all
 
 clean:
-	rm -f runtime_sdr.ll $(OBJS) $(OUT_DIR)/runtime.o
+	rm -f runtime_sdr.ll sys_fs_sdr.ll $(OBJS) $(OUT_DIR)/runtime.o
