@@ -22,7 +22,10 @@ export SIDRA_RUNTIME="$repo/build/libsidra_runtime.a"
 } > "$out/toolchain.txt"
 python3 "$benchmark/instrument.py" runtime/runtime/gc_bitmap.c "$out/gc_measure.c"
 clang -target arm64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c "$out/gc_measure.c" -o "$out/gc_bitmap.o"
-ar rcs "$out/libsidra_runtime.a" build/base.o build/sdr_sys.o "$out/gc_bitmap.o" build/sdr_conc.o
+conc_obj=build/conc.o
+if [[ ! -f "$conc_obj" ]]; then conc_obj=build/sdr_conc.o; fi
+rm -f "$out/libsidra_runtime.a"
+ar rcs "$out/libsidra_runtime.a" build/base.o build/sdr_sys.o "$out/gc_bitmap.o" "$conc_obj"
 clang -target arm64-apple-macosx14.0 -O2 -Wno-override-module -pthread -x ir build/stage2.ll -x none "$out/libsidra_runtime.a" -o "$out/sidra2-measure"
 build/sidra2 -e -o "$out/micro.ll" "$benchmark/workload.sdr"
 for runtime in "$SIDRA_RUNTIME" "$out/libsidra_runtime.a"; do

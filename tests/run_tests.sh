@@ -23636,6 +23636,52 @@ if [ "$T89_NEG16_RC" -eq 0 ] || ! printf '%s' "$T89_NEG16" | grep -q "forbids he
     exit 1
 fi
 
+# 89x. Unused `extern "gc_alloc_atomic_uninit"` must NOT exempt implicit `arrayFreeze` GC allocation
+cat > "$T89_DIR/neg_freeze_with_extern.sdr" << 'EOF'
+extern "gc_alloc_atomic_uninit" def c_gc_alloc_atomic_uninit(sz: Int): Ptr
+pub extern "t89_bad_freeze" def t89_bad_freeze(a: MutArray Int): ImmArray Int = arrayFreeze(a)
+EOF
+set +e
+T89_NEG17="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_freeze_with_extern.sdr" -o "$T89_DIR/neg_freeze_with_extern.ll" 2>&1)"
+T89_NEG17_RC=$?
+set -e
+if [ "$T89_NEG17_RC" -eq 0 ] || ! printf '%s' "$T89_NEG17" | grep -q "forbidden GC/runtime call '@gc_alloc_atomic_uninit('"; then
+    echo "FAIL [t89_neg_freeze_with_extern]: implicit arrayFreeze must still be rejected even when gc_alloc_atomic_uninit extern is declared, got rc=$T89_NEG17_RC: $T89_NEG17" >&2
+    exit 1
+fi
+
+# 89y. `--dump-core` handles `__rtKeepAlive` cleanly (registered in `isRuntimeIntrinsic`)
+cat > "$T89_DIR/keep_dump.sdr" << 'EOF'
+pub extern "t89_keep_dump" def t89_keep_dump(p: Ptr): Void = __rtKeepAlive(p)
+EOF
+"$SIDRA_BIN" --freestanding --dump-core "$T89_DIR/keep_dump.core" -e "$T89_DIR/keep_dump.sdr" -o "$T89_DIR/keep_dump.ll"
+
+# 89z. `sdr_conc_mon_eval_step` treats `size_t q_len` as unsigned (e.g. `SIZE_MAX` yields `to_spawn == 1`, not `-1`)
+cat > "$T89_DIR/mon_size_max.c" << 'EOF'
+#include "gc.h"
+#include "sdr_conc.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+    sdr_conc_mon_slot_t slots[2];
+    memset(slots, 0, sizeof(slots));
+    uint64_t sw = (7ULL << 2) | (uint64_t)GC_SCHED_STATE_BLOCKED;
+    slots[0].in_use = true;
+    slots[0].active = true;
+    slots[0].generation = 1;
+    slots[0].gc_sched_word = &sw;
+    sdr_conc_mon_eval_t ev;
+    int64_t t0 = 1000000000LL;
+    sdr_conc_mon_eval_step(slots, 2, 1, 1, 0, 0, SIZE_MAX, 1, t0, t0, &ev);
+    sdr_conc_mon_eval_step(slots, 2, 1, 1, 0, 0, SIZE_MAX, 1, t0, t0 + 2000000LL, &ev);
+    printf("%d|%d\n", ev.confirmed_blocked, ev.to_spawn);
+    return (ev.confirmed_blocked == 1 && ev.to_spawn == 1) ? 0 : 1;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/mon_size_max.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_mon_sizemax$EXE_EXT"
+assert_eq "t89_mon_size_max" "1|1" "$("$T89_DIR/t89_mon_sizemax$EXE_EXT")"
+
 echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr verified"
 PASS=$((PASS + 1))
 
