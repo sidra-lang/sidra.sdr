@@ -705,12 +705,14 @@ def genExprWithOwnedResult(
             };
             let retLlvm = getFnRetLlvmType(retTy);
             let callPrefix = if (inTail && !@fctx.fcHasAllocaAddr) "tail call " else "call ";
-            if (retLlvm == "void") {
+            let clsRes = if (retLlvm == "void") {
                 emitLine(fctx, callPrefix + "void " + fnEntry + "(" + typedArgsStr + ")");
                 "0"
             } else {
                 emitAssign(fctx, callPrefix + retLlvm + " " + fnEntry + "(" + typedArgsStr + ")")
-            }
+            };
+            if (!inTail && !mctx.mcMultiCgu && mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName)) emitGcSafepointPoll(fctx);
+            clsRes
         },
 
         TmApplyDir(funDecl, args) -> {
@@ -854,7 +856,8 @@ def genExprWithOwnedResult(
                             } else {
                                 emitExternCallAssign(fctx, callHead, extTag)
                             };
-                        if (useBlocking) emitLine(fctx, "call void @gc_leave_blocking()");
+                        if (useBlocking) emitLine(fctx, "call void @gc_leave_blocking()")
+                        else if (!inTail && !mctx.mcMultiCgu && mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName)) emitGcSafepointPoll(fctx);
                         forEach(listRev(@keepAliveFpsRev), fpReg -> {
                             emitLine(fctx, "call void asm sideeffect \"\", \"r,~{memory}\"(ptr " + fpReg + ")")
                         });
@@ -915,12 +918,16 @@ def genExprWithOwnedResult(
                             };
                             let callPrefix = if (inTail && !isIoFn && !@fctx.fcHasAllocaAddr) "tail call " else "call ";
                             let targetSym = sidraFnSym(mctx, calleeName);
-                            if (retLlvm == "void") {
+                            let dirRes = if (retLlvm == "void") {
                                 emitLine(fctx, callPrefix + "void " + targetSym + "(" + typedArgsStr + ")");
                                 "0"
                             } else {
                                 emitAssign(fctx, callPrefix + retLlvm + " " + targetSym + "(" + typedArgsStr + ")")
-                            }
+                            };
+                            if (!inTail && !mctx.mcMultiCgu && mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName) && isSameCyclicScc(mctx, fctx.fcName, calleeName)) {
+                                emitGcSafepointPoll(fctx)
+                            };
+                            dirRes
                         },
                     },
                 },
@@ -1708,13 +1715,108 @@ def listCallSteps(mctx: ModEmitCtx, keepSpMap: Map String Bool, stepsMap: Map St
     @acc
 }
 
+def isSameCyclicSccMap(cyclicSccMap: Map String Int, callerName: String, calleeName: String): Bool =
+    match mapGet(cyclicSccMap, callerName) {
+        Some(cId) -> match mapGet(cyclicSccMap, calleeName) {
+            Some(tId) -> cId == tId,
+            None -> false,
+        },
+        None -> false,
+    }
+
+def isSameCyclicScc(mctx: ModEmitCtx, callerName: String, calleeName: String): Bool =
+    isSameCyclicSccMap(@mctx.mcCyclicScc, callerName, calleeName)
+
+// Scan a function body to classify whether it has:
+//  - `hasTailRec`: any tail-position call to the same cyclic SCC or indirect closure (`TmApplyCls`)
+//  - `hasNonTailUnwind`: any non-tail call that can participate in an input-dependent call stack
+//    (same cyclic SCC, `TmApplyCls`, C `extern`, `withForeignPtr`, or `withAlloca`)
+def scanTailAndUnwindCalls(
+    mctx: ModEmitCtx,
+    fnName: String,
+    cyclicSccMap: Map String Int,
+    tm: TaggedTerm,
+    inTail: Bool,
+    hasTailRec: Cell Bool,
+    hasNonTailUnwind: Cell Bool
+): Void = match tm.tnode {
+    TmLit(_) -> (),
+    TmVar(_) -> (),
+    TmGlobalVar(_) -> (),
+    TmGetTag(e) -> scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, e, false, hasTailRec, hasNonTailUnwind),
+    TmUn(_, e) -> scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, e, false, hasTailRec, hasNonTailUnwind),
+    TmBin(_, l, r) -> {
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, l, false, hasTailRec, hasNonTailUnwind);
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, r, false, hasTailRec, hasNonTailUnwind)
+    },
+    TmTuple(es) -> forEach(es, e -> scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, e, false, hasTailRec, hasNonTailUnwind)),
+    TmMakeData(_, _, es, _, _) -> forEach(es, e -> scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, e, false, hasTailRec, hasNonTailUnwind)),
+    TmBlock(items) -> {
+        let len = listLen(items);
+        eachListIndexed(items, (i: Int, it: TaggedTerm) ->
+            scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, it, inTail && (i + 1 == len), hasTailRec, hasNonTailUnwind)
+        )
+    },
+    TmLet(_, v, b) -> {
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, v, false, hasTailRec, hasNonTailUnwind);
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, b, inTail, hasTailRec, hasNonTailUnwind)
+    },
+    TmMakeCls(vd, cls, exp) -> {
+        let stackAlloc = match cls.clsFvs {
+            Nil -> false,
+            _ -> isStackAlloc(mctx.mcEscape, fnName, vd.vname),
+        };
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, exp, inTail && !stackAlloc, hasTailRec, hasNonTailUnwind)
+    },
+    TmIf(c, t, e) -> {
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, c, false, hasTailRec, hasNonTailUnwind);
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, t, inTail, hasTailRec, hasNonTailUnwind);
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, e, inTail, hasTailRec, hasNonTailUnwind)
+    },
+    TmWhile(c, b) -> {
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, c, false, hasTailRec, hasNonTailUnwind);
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, b, false, hasTailRec, hasNonTailUnwind)
+    },
+    TmMatch(s, arms) -> {
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, s, false, hasTailRec, hasNonTailUnwind);
+        forEach(arms, (a: CoreArm) -> {
+            forEach(a.caGuard, g -> scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, g, false, hasTailRec, hasNonTailUnwind));
+            scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, a.caBody, inTail, hasTailRec, hasNonTailUnwind)
+        })
+    },
+    TmApplyCls(c, args) -> {
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, c, false, hasTailRec, hasNonTailUnwind);
+        forEach(args, a -> scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, a, false, hasTailRec, hasNonTailUnwind));
+        if (inTail) hasTailRec <- true else hasNonTailUnwind <- true
+    },
+    TmApplyDir(vd, args) -> {
+        forEach(args, a -> scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, a, false, hasTailRec, hasNonTailUnwind));
+        let isShadowed = isShadowedBuiltinCall(mctx, vd.vname);
+        if (!isShadowed && (vd.vname == "withForeignPtr" || vd.vname == "withAlloca")) {
+            hasNonTailUnwind <- true
+        } else if (!isShadowed && isPureBuiltinIntrinsic(vd.vname)) {
+            ()
+        } else if (mapContains(mctx.mcExterns, vd.vname)) {
+            if (!inTail) hasNonTailUnwind <- true
+        } else if (!isReservedIntrinsicName(vd.vname) && mapContains(mctx.mcFns, vd.vname)) {
+            if (isSameCyclicSccMap(cyclicSccMap, fnName, vd.vname)) {
+                if (inTail) hasTailRec <- true else hasNonTailUnwind <- true
+            }
+        }
+    },
+}
+
 // Single-CGU bottom-up SCC analysis computing:
-//  1) Bounded-DAG entry GC safepoint set (every cycle/loop/indirect/extern/callback or >32-step
-//     chain keeps its entry poll; short acyclic wrappers safely omit redundant polls).
+//  1) Bounded-DAG entry GC safepoint set (every cycle/loop/indirect/extern/callback/export or
+//     >32-step call chain keeps its entry poll; call-free leaf loops record steps=1000 so callers
+//     keep their entry poll while preserving zero-safepoint SIMD leaf loops; cyclic SCC IDs are
+//     recorded so non-tail recursive calls also poll on unwind).
 //  2) Interprocedural `willreturn memory(none|read)` effects for acyclic safepoint-free functions.
 def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram): Void = {
     let keepSpMap: Map String Bool = mapNew();
     let effMap: Map String Int = mapNew();
+    let cyclicSccMap: Map String Int = mapNew();
+    let nextCyclicSccId = cell 0;
     let fnNamesVec: Vec String = vecNew();
     let fnIdMap: Map String Int = mapNew();
     forEach(prog.coreFnNames, fnm -> {
@@ -1740,7 +1842,10 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram): Void = {
                     let seenCallee: Map Int Bool = mapNew();
                     let hasSelf = cell false;
                     let hasCall = cell false;
-                    let forceSp = cell (fnm == "main" || mapContains(mctx.mcCExportSyms, fnm) || shouldExportSymbol(mctx, fnm));
+                    let forceSp = cell (fnm == "main"
+                        || mapContains(mctx.mcCExportSyms, fnm)
+                        || mapContains(mctx.mcCExportFns, fnm)
+                        || shouldExportSymbol(mctx, fnm));
                     collectSafepointInfo(mctx, idx, fnIdMap, calleesRev, seenCallee, hasSelf, hasCall, forceSp, fd.fnBody);
                     arraySet(adj, idx, listRev(@calleesRev));
                     if (@hasSelf) arraySet(hasSelfArr, idx, 1);
@@ -1766,8 +1871,11 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram): Void = {
                 _ -> true,
             };
             if (isCyclic) {
+                let sccId = @nextCyclicSccId;
+                nextCyclicSccId <- sccId + 1;
                 forEach(sccNodes, u -> {
                     let uName = vecGetOr(fnNamesVec, u, "");
+                    mapInsert(cyclicSccMap, uName, sccId);
                     if (arrayGet(hasCallArr, u) != 0) mapInsert(keepSpMap, uName, true);
                     mapInsert(stepsMap, uName, 0);
                     mapInsert(effMap, uName, 2)
@@ -1777,11 +1885,15 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram): Void = {
                     let uName = vecGetOr(fnNamesVec, u, "");
                     match mapGet(prog.coreFns, uName) {
                         Some(fd) -> {
-                            let isCExp = mapContains(mctx.mcCExportSyms, uName);
+                            let isCExp = mapContains(mctx.mcCExportSyms, uName) || mapContains(mctx.mcCExportFns, uName);
                             let isExp = !isCExp && shouldExportSymbol(mctx, uName);
                             let (needSp, stVal) =
-                                if (arrayGet(hasCallArr, u) == 0) (false, 0)
-                                else if (arrayGet(forceSpArr, u) != 0) (true, 0)
+                                if (arrayGet(hasCallArr, u) == 0) {
+                                    // Preserve zero-safepoint pure numerical leaf loops (`dotF32`/`sumAbsArr`),
+                                    // while recording saturated steps=1000 so any caller (e.g. `loopWrapper`)
+                                    // retains its entry safepoint poll.
+                                    if (arrayGet(forceSpArr, u) != 0) (false, 1000) else (false, 0)
+                                } else if (arrayGet(forceSpArr, u) != 0) (true, 0)
                                 else {
                                     let st = termCallSteps(mctx, keepSpMap, stepsMap, fd.fnBody);
                                     if (st > 32) (true, 0) else (false, st)
@@ -1866,8 +1978,30 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram): Void = {
             start <- s + 1
         }
     };
+    let exitSpMap: Map String Bool = mapNew();
+    let postCallSpMap: Map String Bool = mapNew();
+    forEach(prog.coreFnNames, fnm -> {
+        if (fnm != "main") {
+            match mapGet(prog.coreFns, fnm) {
+                Some(fd) -> {
+                    let allowT = !mctx.mcDebug && !fnHasStackAlloc(mctx.mcEscape, fnm);
+                    let hasTailRec = cell false;
+                    let hasNonTailUnwind = cell false;
+                    scanTailAndUnwindCalls(mctx, fnm, cyclicSccMap, fd.fnBody, allowT, hasTailRec, hasNonTailUnwind);
+                    if (@hasNonTailUnwind) {
+                        if (!@hasTailRec) mapInsert(exitSpMap, fnm, true)
+                        else mapInsert(postCallSpMap, fnm, true)
+                    }
+                },
+                None -> (),
+            }
+        }
+    });
     mctx.mcEntrySafepoints <- Some(keepSpMap);
-    mctx.mcInterprocEffects <- Some(effMap)
+    mctx.mcExitSafepoints <- exitSpMap;
+    mctx.mcPostCallSafepointFns <- postCallSpMap;
+    mctx.mcInterprocEffects <- Some(effMap);
+    mctx.mcCyclicScc <- cyclicSccMap
 }
 
 def buildExternLinkSet(prog: CoreProgram): Map String Bool = {
@@ -1903,7 +2037,9 @@ def emitTopLevelFunctionCore(
     dedupGuardOpt: Option (CoreProgram, Map String Bool)
 ): Option EmittedFn = {
     let isCExported = mapContains(mctx.mcCExportSyms, fd.fnName);
+    let isCExportImpl = mapContains(mctx.mcCExportFns, fd.fnName);
     let isExp = !isCExported && shouldExportSymbol(mctx, fd.fnName);
+    let isExportedFn = isCExported || isCExportImpl || isExp;
     let linkageName =
         if (isCExported) "__sdr_fn_" + fd.fnName
         else if (isExp) "__sdr_exp_" + fd.fnName
@@ -1936,7 +2072,7 @@ def emitTopLevelFunctionCore(
         localsRev <- Cons((vd.vname, slot), @localsRev)
     });
     let fnMemEff =
-        if (isCExported || isExp || mctx.mcDebug) 2
+        if (isExportedFn || mctx.mcDebug) 2
         else match @mctx.mcInterprocEffects {
             Some(effMap) -> match mapGet(effMap, fd.fnName) {
                 Some(e) -> e,
@@ -1945,7 +2081,7 @@ def emitTopLevelFunctionCore(
             None -> leafFnMemEffect(mctx, fd),
         };
     let fvsParam =
-        if (!isCExported && !isExp) {
+        if (!isExportedFn) {
             match fd.fnFvs {
                 Nil ->
                     if (!mapContains(mctx.mcEscape.escRegionCallees, fd.fnName)) "ptr readnone %fvs"
@@ -1982,7 +2118,8 @@ def emitTopLevelFunctionCore(
         },
     };
 
-    let allowTail = !mctx.mcDebug && !fnHasStackAlloc(mctx.mcEscape, fd.fnName);
+    let emitExitSp = !mctx.mcMultiCgu && mapContains(@mctx.mcExitSafepoints, fd.fnName);
+    let allowTail = !mctx.mcDebug && !fnHasStackAlloc(mctx.mcEscape, fd.fnName) && !emitExitSp;
     let emitEntrySp = match @mctx.mcEntrySafepoints {
         Some(spMap) -> mapContains(spMap, fd.fnName),
         None -> termHasCall(fd.fnBody),
@@ -1992,6 +2129,7 @@ def emitTopLevelFunctionCore(
     installRegionPlans(mctx, fctx, fd.fnName);
     let bodyVal = genExpr(mctx, fctx, fd.fnBody, listRev(@localsRev), allowTail);
     if (!curBlockHasTerm(fctx)) {
+        if (emitExitSp) emitGcSafepointPoll(fctx);
         if (retLlvm == "void") emitTermLine(fctx, "ret void")
         else emitTermLine(fctx, "ret " + retLlvm + " " + bodyVal)
     };
@@ -2368,6 +2506,7 @@ data CodegenModuleEnv {
     cmeMultiLinks: Map String Bool,
     cmeExportMap: Map String Bool,
     cmeCExportSyms: Map String Bool,
+    cmeCExportFns: Map String Bool,
     cmeTargetArch: String,
     cmeTargetOs: String,
     cmePtrSize: Int,
@@ -2407,7 +2546,11 @@ def initCodegenModuleEnv(
     });
     let multiLinks = computeMultiExternLinks(prog.coreExterns, prog.coreExternNames, targetArch, targetOs, ptrSize);
     let cExportSymMap: Map String Bool = mapNew();
-    forEach(prog.coreCExports, ((_, cSym)) -> mapInsert(cExportSymMap, cSym, true));
+    let cExportFnMap: Map String Bool = mapNew();
+    forEach(prog.coreCExports, ((fnm, cSym)) -> {
+        mapInsert(cExportSymMap, cSym, true);
+        mapInsert(cExportFnMap, fnm, true)
+    });
     let hasGlobals = match prog.coreGlobals { Nil -> false, _ -> true };
     CodegenModuleEnv {
         cmeProg: prog,
@@ -2415,6 +2558,7 @@ def initCodegenModuleEnv(
         cmeMultiLinks: multiLinks,
         cmeExportMap: exportMap,
         cmeCExportSyms: cExportSymMap,
+        cmeCExportFns: cExportFnMap,
         cmeTargetArch: targetArch,
         cmeTargetOs: targetOs,
         cmePtrSize: ptrSize,
@@ -2482,6 +2626,7 @@ def newModEmitCtx(env: CodegenModuleEnv, multiCgu: Bool, isBoot: Bool, definedIn
         mcPtrSize: env.cmePtrSize,
         mcExports: env.cmeExportMap,
         mcCExportSyms: env.cmeCExportSyms,
+        mcCExportFns: env.cmeCExportFns,
         mcUseGlobalsOnce: env.cmeUseGlobalsOnce,
         mcDebug: env.cmeDebug,
         mcDbgCwd: env.cmeDbgCwd,
@@ -2508,7 +2653,10 @@ def newModEmitCtx(env: CodegenModuleEnv, multiCgu: Bool, isBoot: Bool, definedIn
         mcStaticClosures: cell Nil,
         mcUseDirectMemcmp: canUseDirectMemcmp(env.cmeProg),
         mcEntrySafepoints: cell None,
+        mcExitSafepoints: cell mapNew(),
+        mcPostCallSafepointFns: cell mapNew(),
         mcInterprocEffects: cell None,
+        mcCyclicScc: cell mapNew(),
     }
 }
 

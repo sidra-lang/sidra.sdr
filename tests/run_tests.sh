@@ -27288,8 +27288,9 @@ T94_DIR="$TMP_DIR/t94_p53"
 mkdir -p "$T94_DIR"
 
 # 94a. Bounded-DAG entry GC safepoint elision: short acyclic wrappers omit @gc_safepoint_slow,
-#      while self-recursive, mutually-recursive, while-loop, indirect-closure, C-extern, and >32-step
-#      exponential diamond DAGs keep @gc_safepoint_slow.
+#      while self-recursive, mutually-recursive, non-tail unwind continuations, while-loop callers
+#      (incl. call-free numeric loops), indirect-closure, C-extern, renamed C-exports, and >32-step
+#      DAGs retain exact GC safepoint polls.
 cat > "$T94_DIR/safepoint_dag.sdr" << 'EOF'
 use std.str.intToStr
 
@@ -27313,17 +27314,41 @@ def shortWrap(x: Int): Int = {
     let a = bigLeaf(x);
     let b = bigLeaf(a + 1);
     let c = bigLeaf(b + 2);
-    a + b + c
+    let d = bigLeaf(c + 3);
+    let e = bigLeaf(d + 4);
+    let f = bigLeaf(e + 5);
+    let g = bigLeaf(f + 6);
+    let h = bigLeaf(g + 7);
+    a + b + c + h
 }
 
 def selfRec(n: Int, acc: Int): Int =
     if (n <= 0) acc else selfRec(n - 1, acc + bigLeaf(n))
+
+def unwindRec(n: Int, seed: Int): Int =
+    if (n <= 0) seed else shortWrap(unwindRec(n - 1, seed) + n)
 
 def mutA(n: Int): Int =
     if (n <= 0) 1 else mutB(n - 1) + 1
 
 def mutB(n: Int): Int =
     if (n <= 0) 2 else mutA(n - 1) + 2
+
+def numericLoop(n: Int): Int = {
+    let i = cell 0;
+    let s = cell n;
+    while (@i < n) {
+        s <- (@s ^ @i) * 13;
+        i <- @i + 1
+    };
+    @s
+}
+
+def loopWrapper(n: Int): Int = {
+    let a = numericLoop(n);
+    let b = numericLoop(n ^ 3);
+    a + b
+}
 
 def loopWithCall(n: Int): Int = {
     let i = cell 0;
@@ -27337,7 +27362,7 @@ def loopWithCall(n: Int): Int = {
 
 def indirectCaller(f: Int -> Int, x: Int): Int = {
     let a = f(x);
-    let b = f(a + 1);
+    let b = shortWrap(a + 1);
     let c = bigLeaf(b);
     a + b + c
 }
@@ -27349,7 +27374,13 @@ def externCaller(x: Int): Int = {
     a + b + c
 }
 
-// Diamond DAG of depth 6: 2^6 = 64 > 32 leaf steps; upper node must keep entry safepoint.
+pub extern "p53_named_adapter" def renamedAdapter(x: Int): Int = {
+    let a = shortWrap(x);
+    let b = shortWrap(x + 1);
+    a + b
+}
+
+// Diamond DAG of depth 6: dag2 reaches 32 calls (<= 32), dag1 reaches 64 (> 32) and keeps entry poll.
 def dag6(x: Int): Int = {
     let a = bigLeaf(x);
     let b = bigLeaf(a ^ 1);
@@ -27385,10 +27416,10 @@ def main(): Void = {
     let r1 = shortWrap(7);
     let r2 = selfRec(5, 0);
     let r3 = mutA(6);
-    let r4 = loopWithCall(4);
+    let r4 = loopWithCall(4) + loopWrapper(8);
     let r5 = indirectCaller((v: Int) -> v + 3, 10);
-    let r6 = externCaller(-9);
-    let r7 = dag1(1);
+    let r6 = externCaller(-9) + renamedAdapter(4);
+    let r7 = dag1(1) + unwindRec(4, 7);
     printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7))
 }
 EOF
@@ -27408,19 +27439,47 @@ def fn_body(name):
     assert m, f"missing function @{name}"
     return m.group(0)
 
+def has_entry_poll(body):
+    # Check specifically that entry: branches to a gc.sp.slow poll before any other work
+    m = re.search(r'^entry:\n(.*?)(?=^[A-Za-z0-9_.-]+:|\Z)', body, re.M | re.S)
+    assert m, f"missing entry block in:\n{body[:200]}"
+    return '@__sdr_gc_stw_requested' in m.group(1)
+
 # (a) Short acyclic wrapper omits entry @gc_safepoint_slow
 assert '@gc_safepoint_slow' not in fn_body('shortWrap'), "shortWrap should omit @gc_safepoint_slow"
 assert '@gc_safepoint_slow' not in fn_body('dag6'), "dag6 (2 steps) should omit @gc_safepoint_slow"
-assert '@gc_safepoint_slow' not in fn_body('dag5'), "dag5 (6 steps) should omit @gc_safepoint_slow"
+assert '@gc_safepoint_slow' not in fn_body('dag2'), "dag2 (32 steps) should omit @gc_safepoint_slow"
 
-# (b) Cycles, loops, indirect closures, and extern callers MUST keep @gc_safepoint_slow
-for keep_fn in ['selfRec', 'mutA', 'mutB', 'loopWithCall', 'indirectCaller', 'externCaller']:
-    assert '@gc_safepoint_slow' in fn_body(keep_fn), f"{keep_fn} MUST retain @gc_safepoint_slow"
+# (b) Cycles, loops with calls, wrappers around call-free numeric loops, indirect closures,
+#     extern callers, and renamed C exports MUST retain an entry safepoint poll specifically in entry:
+for keep_fn in ['selfRec', 'unwindRec', 'mutA', 'mutB', 'loopWithCall', 'loopWrapper', 'indirectCaller', 'externCaller', 'renamedAdapter']:
+    body = fn_body(keep_fn)
+    assert has_entry_poll(body), f"{keep_fn} MUST retain entry safepoint poll in entry: block"
 
-# (c) Diamond DAG exceeding 32 steps MUST insert a safepoint along the chain
-dag_sp = [fn for fn in ['dag4', 'dag3', 'dag2', 'dag1'] if '@gc_safepoint_slow' in fn_body(fn)]
-assert len(dag_sp) >= 1, "exponential diamond DAG (>32 steps) must retain at least one entry safepoint"
-print("OK: bounded-DAG safepoint elision invariants verified")
+# (c) Call-free numericLoop stays zero-safepoint (auto-vectorizable leaf loop), while loopWrapper polls on entry
+assert '@gc_safepoint_slow' not in fn_body('numericLoop'), "numericLoop should stay zero-safepoint leaf loop"
+
+# (d) Non-tail recursive unwindRec MUST emit BOTH an entry poll AND an unwind exit poll after the recursive call
+unwind_body = fn_body('unwindRec')
+assert unwind_body.count('@gc_safepoint_slow()') >= 2, f"unwindRec must poll on both descent and non-tail unwind: {unwind_body}"
+rec_pos = unwind_body.find('call i64 @unwindRec(')
+ret_pos = unwind_body.rfind('ret i64')
+assert rec_pos > 0 and ret_pos > rec_pos, "expected non-tail unwindRec call before ret"
+assert '@gc_safepoint_slow()' in unwind_body[rec_pos:ret_pos], "unwindRec must poll on unwind path before ret"
+assert 'tail call i64 @shortWrap(' not in unwind_body, "unwindRec must not bypass exit poll via tail call to poll-free shortWrap"
+
+# (e) Non-tail indirectCaller MUST poll after the indirect call before shortWrap
+ind_body = fn_body('indirectCaller')
+assert ind_body.count('@gc_safepoint_slow()') >= 2, f"indirectCaller must poll on entry and after non-tail indirect call: {ind_body}"
+
+# (f) Renamed C export implementation (@renamedAdapter) MUST keep plain ptr %fvs and NO willreturn/memory
+ad_hdr = fn_body('renamedAdapter').splitlines()[0]
+assert 'willreturn' not in ad_hdr and 'memory(' not in ad_hdr, f"renamedAdapter must NOT get willreturn/memory: {ad_hdr}"
+assert 'readnone %fvs' not in ad_hdr and 'readonly %fvs' not in ad_hdr, f"renamedAdapter must keep plain ptr %fvs: {ad_hdr}"
+
+# (g) dag1 exceeds 32 steps (64 calls) and MUST keep an entry safepoint poll
+assert has_entry_poll(fn_body('dag1')), "dag1 (>32 steps) must retain entry safepoint poll"
+print("OK: bounded-DAG, unwind, numericLoop wrapper & renamed C-export safepoint invariants verified")
 PYEOF
 
 # 94b. Interprocedural willreturn memory(none|read), ptr readnone/readonly %fvs,
