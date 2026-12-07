@@ -27293,6 +27293,7 @@ mkdir -p "$T94_DIR"
 #      DAGs retain exact GC safepoint polls.
 cat > "$T94_DIR/safepoint_dag.sdr" << 'EOF'
 use std.str.intToStr
+use sys.ffi.{fnPtrTyped, fnPtrRaw, toInt, copyBytes, byteAt, allocBytes, copyFromStr}
 
 extern "abs" def cAbs(x: Int32): Int32
 
@@ -27446,6 +27447,34 @@ def arrFilledTwice(n: Int, x: Int): Int = {
     k + h + a + b
 }
 
+def bulkCopied(dst: Ptr, src: Ptr, n: Int, value: Int): Int = {
+    let a = (value + 13) ^ (n & 7);
+    let b = (a * 3) ^ value;
+    let c = (b * 5) + (a & 31);
+    let d = (c - a) ^ (b >> 1);
+    let e = ((d + c) * 7) ^ (b + a);
+    let f = ((e * 3) ^ d) + c;
+    let g = (f + e) ^ (d * 5);
+    let h = (g * 7) ^ (f + e);
+    let k = (h + g) ^ (d * 7);
+    copyBytes(dst, 0, src, 0, n);
+    let last = byteAt(dst, n - 1);
+    k + last
+}
+
+def bulkCopiedTwice(dst: Ptr, src: Ptr, n: Int, x: Int): Int = {
+    let a = bulkCopied(dst, src, n, x);
+    let b = bulkCopied(src, dst, n, x + 1);
+    let c = (a ^ b) + n;
+    let d = (c * 3) ^ (a >> 1);
+    let e = (d - b) * (c | 1);
+    let f = (e ^ c) + d;
+    let g = (f * 5) - (e & 63);
+    let h = (g + f) ^ (a * 7);
+    let k = (h * 3) + (d ^ g);
+    k + h + a + b
+}
+
 def wlUsed: Cell Bool = cell false
 def wlVal: Cell Int = cell 7
 def walkLoopCond(n: Int, skip: Bool): Int =
@@ -27514,7 +27543,12 @@ def main(): Void = {
     altDispatch <- tailHopWalk;
     let r9 = tailHopWalk(4);
     finishCell <- shortWrap;
-    let r10 = walkAnd(4, false) + walkMatch(4, 0) + walkClosure(4) + arrFilledTwice(5, 12) + walkLoopCond(4, false);
+    let srcBuf = allocBytes(16);
+    let dstBuf = allocBytes(16);
+    copyFromStr(srcBuf, 0, "abcdefghijklmnop", 16);
+    let cbPtr = fnPtrTyped(shortWrap);
+    let cbOk = if (toInt(fnPtrRaw(cbPtr)) != 0) 1 else 0;
+    let r10 = walkAnd(4, false) + walkMatch(4, 0) + walkClosure(4) + arrFilledTwice(5, 12) + bulkCopiedTwice(dstBuf, srcBuf, 16, 3) + walkLoopCond(4, false) + cbOk;
     let r7 = dag1(1) + unwindRec(4, 7);
     printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9) + "|" + intToStr(r10))
 }
@@ -27602,9 +27636,14 @@ wct = wc_body.find('tail call i64 %')
 assert wcr > 0 and wct > wcr, f"walkClosure must preserve tail closure call after recursive call: {wc_body}"
 assert '@gc_safepoint_slow()' in wc_body[wcr:wct], f"walkClosure must poll after recursive return before tail closure call: {wc_body}"
 
-# (e3) arrayNew fill loop wrapper (arrFilledTwice) must retain entry poll, and walkLoopCond must poll
-#      between recursive call in while-condition and shortWrap in while-body while preserving tail call
+# (e3) arrayNew fill loop wrapper (arrFilledTwice) & bulk-copy wrapper (bulkCopiedTwice) must retain entry poll,
+#      fnPtrTyped C callback trampoline (@__sdr_cb_shortWrap) for poll-elided shortWrap must poll before calling @shortWrap,
+#      and walkLoopCond must poll between recursive call in while-condition and shortWrap in while-body while preserving tail call
 assert has_entry_poll(fn_body('arrFilledTwice')), "arrFilledTwice calling arrayNew fill loop must retain entry poll"
+assert has_entry_poll(fn_body('bulkCopiedTwice')), "bulkCopiedTwice calling copyBytes must retain entry poll"
+cb_body = fn_body('__sdr_cb_shortWrap')
+assert '@gc_safepoint_slow()' in cb_body, f"C callback trampoline for elided shortWrap must poll: {cb_body}"
+assert '@gc_safepoint_slow' not in fn_body('shortWrap'), "ordinary Sidra shortWrap stays poll-free"
 wlc_body = fn_body('walkLoopCond')
 assert has_entry_poll(wlc_body), "walkLoopCond must retain entry poll"
 assert 'tail call i64 @walkLoopCond(' in wlc_body, "walkLoopCond must preserve tail call on skip branch"
