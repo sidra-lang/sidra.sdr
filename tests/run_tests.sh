@@ -26768,7 +26768,48 @@ for fn_sub in ["safeDiv", "bumpGlobalCell", "twoSharedFail", "callShadowedStrLen
 print("OK: lean IR & leaf attributes verified")
 PYEOF
 
-# 92b. Multi-CGU warm cache soundness when a pure leaf flips to impure (cross-CGU declare stays plain nounwind)
+# 92b. Freestanding string-ordering comparator (`sdr_str_cmp_len`) must NOT get `willreturn memory(read)`
+#      so LLVM -O2 cannot eliminate observable writes inside a user-supplied comparator.
+cat > "$T92_DIR/str_order_freestanding.sdr" << 'EOF'
+pub extern "sdr_str_cmp_len" def cmp(a: Ptr, b: Ptr): Int32 = {
+    let n: Cell Int = __rtGlobal("p51_review_counter");
+    n <- @n + 1;
+    0i32
+}
+def lt(a: String, b: String): Bool =
+    (a < b) || (a < b) || (a < b) || (a < b)
+    || (a < b) || (a < b) || (a < b) || (a < b)
+pub extern "p51_run_probe" def runProbe(f: Bool): Int = {
+    let x = if (f) "alpha" else "gamma";
+    let _ = lt(x, "beta");
+    let n: Cell Int = __rtGlobal("p51_review_counter");
+    @n
+}
+EOF
+cat > "$T92_DIR/str_order_probe.c" << 'EOF'
+#include <stdio.h>
+#include <stdbool.h>
+#include <stdint.h>
+extern int64_t p51_run_probe(bool);
+int main(void) { printf("%lld\n", (long long)p51_run_probe(true)); return 0; }
+EOF
+"$SIDRA_BIN" --freestanding -e "$T92_DIR/str_order_freestanding.sdr" -o "$T92_DIR/str_order_freestanding.ll"
+python3 - "$T92_DIR/str_order_freestanding.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+m = re.search(r'^(define [^{]*@"?[^"\s(]*lt[^"\s(]*"?\([^{]*)\{', ir, re.M)
+assert m, "expected define for lt in str_order_freestanding.ll"
+hdr = m.group(1)
+assert "memory(" not in hdr and "willreturn" not in hdr, f"lt must NOT get leaf memory/willreturn attrs: {hdr}"
+PYEOF
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T92_DIR/str_order_freestanding.ll" -x c "$T92_DIR/str_order_probe.c" -o "$T92_DIR/str_order_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T92_DIR/str_order_freestanding.ll" -x c "$T92_DIR/str_order_probe.c" -o "$T92_DIR/str_order_o2$EXE_EXT"
+assert_eq "t92b_freestanding_str_order_o0" "8" "$("$T92_DIR/str_order_o0$EXE_EXT")"
+assert_eq "t92b_freestanding_str_order_o2" "8" "$("$T92_DIR/str_order_o2$EXE_EXT")"
+
+# 92c. Multi-CGU warm cache soundness when a pure leaf flips to impure (tested at -O2!):
+#      verify directly in caller CGU IR that cross-CGU `declare` stays plain `nounwind` (no `memory`/`willreturn`),
+#      verify caller CGU `.o` is reused on warm rebuild, and verify -O2 does NOT CSE calls across the edit.
 T92_MCGU="$T92_DIR/mcgu_cache"
 mkdir -p "$T92_MCGU/src"
 cat > "$T92_MCGU/sidra.toml" << 'EOF'
@@ -26779,7 +26820,18 @@ edition = "2026"
 EOF
 cat > "$T92_MCGU/src/leaf.sdr" << 'EOF'
 pub def counter: Cell Int = cell 0
-pub def helper(x: Int): Int = x + 1
+pub def helper(x: Int): Int = {
+    let a = x + 1;
+    let b = a + x;
+    let c = b - x;
+    let d = c + x;
+    let e = d - x;
+    let f = e + x;
+    let g = f - x;
+    let h = g + x;
+    let i = h - x;
+    i
+}
 EOF
 cat > "$T92_MCGU/src/main.sdr" << 'EOF'
 use std.str.intToStr
@@ -26792,22 +26844,108 @@ def main(): Void = {
 EOF
 T92_SIDRA_ABS="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 T92_RT_ABS="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
-(cd "$T92_MCGU" && "$T92_SIDRA_ABS" build --dev --runtime "$T92_RT_ABS" -o "$T92_MCGU/app")
-assert_eq "t92c_pure_leaf" "22" "$("$T92_MCGU/app")"
+if [ -z "$EXE_EXT" ]; then
+    cat > "$T92_MCGU/cc_wrap.sh" << 'EOF'
+#!/bin/sh
+is_ir=0
+ir_src=""
+for arg in "$@"; do
+    if [ "$is_ir" -eq 1 ]; then
+        ir_src="$arg"
+        is_ir=0
+    elif [ "$arg" = "ir" ]; then
+        is_ir=1
+    fi
+done
+if [ -n "$ir_src" ] && [ -n "${T92_IR_LOG_DIR:-}" ]; then
+    mkdir -p "$T92_IR_LOG_DIR"
+    tmp_ir="$T92_IR_LOG_DIR/cgu_$$_$(date +%s).ll"
+    if [ "$ir_src" = "-" ]; then
+        cat > "$tmp_ir"
+        exec "$REAL_CC" "$@" < "$tmp_ir"
+    elif [ -f "$ir_src" ]; then
+        cp "$ir_src" "$tmp_ir"
+    fi
+fi
+exec "$REAL_CC" "$@"
+EOF
+    chmod +x "$T92_MCGU/cc_wrap.sh"
+    (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" REAL_CC="$CC" T92_IR_LOG_DIR="$T92_MCGU/ir_cold" CC="$T92_MCGU/cc_wrap.sh" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
+    python3 - "$T92_MCGU/ir_cold" << 'PYEOF'
+import glob, os, re, sys
+files = sorted(glob.glob(os.path.join(sys.argv[1], "*.ll")))
+assert files, "expected captured multi-CGU .ll files during --dev --opt=2 build"
+all_ir = "\n".join(open(f).read() for f in files)
+defs = re.findall(r'^define\b[^\n]*leaf\.helper[^\n]*$', all_ir, re.M)
+decls = re.findall(r'^declare\b[^\n]*leaf\.helper[^\n]*$', all_ir, re.M)
+assert defs, "expected define for leaf.helper in its own CGU"
+assert any("willreturn memory(none)" in d for d in defs), f"expected leaf.helper define to carry willreturn memory(none): {defs}"
+assert decls, "expected cross-CGU declare for leaf.helper in caller CGU"
+for d in decls:
+    assert "nounwind" in d, f"expected nounwind on cross-CGU declare: {d}"
+    assert "memory(" not in d and "willreturn" not in d, f"cross-CGU declare must NOT carry leaf attrs: {d}"
+PYEOF
+else
+    (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
+fi
+assert_eq "t92c_pure_leaf" "22" "$("$T92_MCGU/app$EXE_EXT")"
+python3 - "$T92_MCGU" "$T92_MCGU/objs_before.txt" << 'PYEOF'
+import os, sys
+root, out = sys.argv[1], sys.argv[2]
+rows = []
+for dp, _, fns in os.walk(root):
+    for fn in sorted(fns):
+        if fn.startswith("cgu_") and fn.endswith(".o"):
+            p = os.path.join(dp, fn)
+            st = os.stat(p)
+            rows.append(f"{os.path.relpath(p, root)}|{st.st_ino}|{st.st_mtime_ns}")
+assert rows, "expected cached cgu_*.o files after --dev --opt=2 build"
+open(out, "w").write("\n".join(sorted(rows)) + "\n")
+PYEOF
 
 # Now mutate helper from pure leaf to impure side-effecting function with the SAME Sidra type signature
 cat > "$T92_MCGU/src/leaf.sdr" << 'EOF'
 pub def counter: Cell Int = cell 0
 pub def helper(x: Int): Int = {
     counter <- @counter + 1;
-    x + @counter
+    let a = x + @counter;
+    let b = a + x;
+    let c = b - x;
+    let d = c + x;
+    let e = d - x;
+    let f = e + x;
+    let g = f - x;
+    let h = g + x;
+    let i = h - x;
+    i
 }
 EOF
-(cd "$T92_MCGU" && "$T92_SIDRA_ABS" build --dev --runtime "$T92_RT_ABS" -o "$T92_MCGU/app")
-# First call: counter=1, a=11; second call: counter=2, b=12; total = 11+12+2 = 25
-assert_eq "t92c_impure_after_edit" "25" "$("$T92_MCGU/app")"
+if [ -z "$EXE_EXT" ]; then
+    (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" REAL_CC="$CC" T92_IR_LOG_DIR="$T92_MCGU/ir_warm" CC="$T92_MCGU/cc_wrap.sh" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
+else
+    (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
+fi
+python3 - "$T92_MCGU" "$T92_MCGU/objs_before.txt" "$T92_MCGU/ir_warm" "$EXE_EXT" << 'PYEOF'
+import glob, os, re, sys
+root, before_path, warm_dir, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+before = set(open(before_path).read().splitlines())
+after = set()
+for dp, _, fns in os.walk(root):
+    for fn in sorted(fns):
+        if fn.startswith("cgu_") and fn.endswith(".o"):
+            p = os.path.join(dp, fn)
+            st = os.stat(p)
+            after.add(f"{os.path.relpath(p, root)}|{st.st_ino}|{st.st_mtime_ns}")
+reused = before & after
+assert len(reused) >= 1, f"expected caller CGU .o reused on warm edit; before={len(before)} after={len(after)}"
+if not exe_ext:
+    warm_ir = "\n".join(open(f).read() for f in sorted(glob.glob(os.path.join(warm_dir, "*.ll"))))
+    assert not re.search(r'^define\b[^\n]*@"?(?:\$root\.)?main"?\(', warm_ir, re.M), "expected caller main CGU to be reused without recompiling"
+PYEOF
+# First call: counter=1, a=11; second call: counter=2, b=12; total = 11+12+2 = 25 (would be 23 if -O2 CSE'd caller!)
+assert_eq "t92c_impure_after_edit" "25" "$("$T92_MCGU/app$EXE_EXT")"
 
-echo "PASS [p51_lean_ir_and_leaf_codegen]: %st.N interning, zero-offset GEP elimination, exhaustive/infallible zero sdr_match_fail, leaf memory(none|read) & multi-CGU cache soundness verified"
+echo "PASS [p51_lean_ir_and_leaf_codegen]: %st.N interning, zero-offset GEP elimination, exhaustive/infallible zero sdr_match_fail, leaf memory(none|read), freestanding str_cmp & multi-CGU cache soundness verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
