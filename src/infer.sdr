@@ -53,7 +53,7 @@ pub use infer.unify.{
     unwrapTransparentNewtype, findVariantByName,
     canonicalUnifyPath, cachedPkgPrefix
 }
-use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, TySubst, substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstTakeTouchedSlots, InferCtx, modulePrefixOf, instancesForConcept, TypeEnv, MkTypeEnv, envLookup, envExtend, envExtendMany, freshVar, freshModeVar, typeErr, typeErrHint, pitfallNameHint, applyExplicitSubstList, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkForm, unifyTypes, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, buildPreludeBaseMap, returnPatErr, unrollTyComp, peelTransparentNewtypeStep}
+use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, TySubst, substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots, InferCtx, modulePrefixOf, instancesForConcept, TypeEnv, MkTypeEnv, envLookup, envExtend, envExtendMany, freshVar, freshModeVar, typeErr, typeErrHint, pitfallNameHint, applyExplicitSubstList, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkForm, unifyTypes, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, buildPreludeBaseMap, returnPatErr, unrollTyComp, peelTransparentNewtypeStep}
 pub use infer.concepts.{
     decomposeAdtType, canMatchInstancePattern, canMatchInstancePatList, matchInstancePattern, matchInstancePatList, isConcreteTypeSend
 }
@@ -78,6 +78,10 @@ def isFixedIntTy(ty: Type): Bool = match ty {
 
 def collectExpectedBindings(template: Type, actual: Type, out: Map String Type): Void = match (template, actual) {
     (TyVar(v), t) -> if (!mapContains(out, v)) { mapInsert(out, v, t) },
+    (TyFresh(slot), t) -> {
+        let v = freshSlotName(slot);
+        if (!mapContains(out, v)) { mapInsert(out, v, t) }
+    },
     (TyComp(b1, a1), TyComp(b2, a2)) -> {
         collectExpectedBindings(b1, b2, out);
         collectExpectedBindings(a1, a2, out)
@@ -3964,12 +3968,31 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
     let unannActive: Map String Bool = mapNew();
     let unannPhSlot: Map String Int = mapNew();
     let activePhOwner: Map Int String = mapNew();
-    let boundUnann: Cell (List String) = cell Nil;
-    let inBoundUnann: Map String Bool = mapNew();
-    let markBoundUnann = (nm: String) ->
-        if (mapContains(unannActive, nm) && !mapContains(inBoundUnann, nm)) {
-            mapInsert(inBoundUnann, nm, true);
-            boundUnann <- Cons(nm, @boundUnann)
+    let boundSlotOwners: Map Int (List String) = mapNew();
+    let boundNamedOwners: Map String (List String) = mapNew();
+    let indexBoundUnann = (nm: String) ->
+        if (mapContains(unannActive, nm)) {
+            forEach(mapGet(baseMap, nm), oscm -> {
+                let zos = zonkScheme(ctx.subst, oscm);
+                let obound = schemeTypeParams(zos);
+                forEach(ftvOrdered(schemeBody(zos)), fv ->
+                    if (!listContainsStr(obound, fv)) {
+                        let s = parseFreshTyVarSlot(fv);
+                        if (s >= 0) {
+                            tySubstWatchSlot(ctx.subst, s);
+                            let cur = match mapGet(boundSlotOwners, s) { Some(xs) -> xs, None -> Nil };
+                            if (!listContainsStr(cur, nm)) {
+                                mapInsert(boundSlotOwners, s, Cons(nm, cur))
+                            }
+                        } else {
+                            let cur = match mapGet(boundNamedOwners, fv) { Some(xs) -> xs, None -> Nil };
+                            if (!listContainsStr(cur, nm)) {
+                                mapInsert(boundNamedOwners, fv, Cons(nm, cur))
+                            }
+                        }
+                    }
+                )
+            })
         };
     tryForEach(allDefs, (d: Def) -> match d.item {
         ItForm(_) -> {
@@ -4036,10 +4059,39 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
             mapInsert(unannActive, nm, true);
             match mapGet(unannPhSlot, nm) {
                 Some(s) if (s >= 0) -> match substGetSlot(ctx.subst, s) {
-                    Some(_) -> markBoundUnann(nm),
-                    None -> if (s < arrayLen(watchedPhSlots)) arraySet(watchedPhSlots, s, true),
+                    Some(_) -> indexBoundUnann(nm),
+                    None -> tySubstWatchSlot(ctx.subst, s),
                 },
-                _ -> markBoundUnann(nm),
+                _ -> indexBoundUnann(nm),
+            }
+        }
+    };
+    let flushTouchedUnann = (actuallySkippedMap: Map String Bool) -> {
+        match @ctx.touchedSkipDefsRev {
+            Nil -> (),
+            touchedList -> {
+                ctx.touchedSkipDefsRev <- Nil;
+                forEach(touchedList, td ->
+                    if (!mapContains(actuallySkippedMap, td)) {
+                        activateUnannDef(td)
+                    }
+                )
+            },
+        };
+        let keepDraining = cell true;
+        while (@keepDraining) {
+            match tySubstTakeTouchedSlots(ctx.subst) {
+                Nil -> keepDraining <- false,
+                slots -> forEach(slots, slot -> {
+                    forEach(mapGet(activePhOwner, slot), owner -> indexBoundUnann(owner));
+                    match mapGet(boundSlotOwners, slot) {
+                        Some(owners) -> {
+                            let _ = mapRemove(boundSlotOwners, slot);
+                            forEach(owners, owner -> indexBoundUnann(owner))
+                        },
+                        None -> (),
+                    }
+                }),
             }
         }
     };
@@ -4156,6 +4208,9 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
 
                     let finalBodyTy0 = zonkType(ctx.subst, schemeBody(inf0.ty));
                     let defWanted = listRev(@ctx.wanted);
+                    // Always drain touched placeholder/free-var slots after inferring ANY def
+                    // (annotated or unannotated) before reading blocking sets or running backfill.
+                    flushTouchedUnann(actuallySkipped);
                     let annotSchemeUnchanged = cell false;
 
                     let generalScm = match annotBodyOpt {
@@ -4191,26 +4246,9 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                             }
                         },
                         None -> {
-                            // Promote any forward-referenced deferred skip placeholders into `unannActive`
-                            // before collecting `otherFtvs`, preserving exact cold-build generalization timing.
-                            match @ctx.touchedSkipDefsRev {
-                                Nil -> (),
-                                touchedList -> {
-                                    ctx.touchedSkipDefsRev <- Nil;
-                                    forEach(touchedList, td ->
-                                        if (!mapContains(actuallySkipped, td)) {
-                                            activateUnannDef(td)
-                                        }
-                                    )
-                                },
-                            };
-                            // Drain newly bound placeholder slots from `ctx.subst` in O(touched).
-                            forEach(tySubstTakeTouchedSlots(ctx.subst), slot ->
-                                forEach(mapGet(activePhOwner, slot), owner -> markBoundUnann(owner))
-                            );
-                            // Collect free type vars from other active unannotated defs in O(|candFtvs| + |boundUnann|):
-                            // - Untouched unbound placeholders `ph_other` can only intersect `d` if `ph_other` appears in `candFtvs`.
-                            // - Bound placeholders / unclosed top-level values are tracked in `boundUnann`.
+                            // Collect free type vars from other active unannotated defs in O(|candFtvs|):
+                            // - Untouched unbound placeholders `ph_other` live in `activePhOwner[s]`.
+                            // - Bound placeholders / unclosed top-level values are inverted-indexed in `boundSlotOwners[s]` / `boundNamedOwners[fv]`.
                             let candFtvs0 = ftvOrdered(finalBodyTy0);
                             let candFtvs = match defWanted {
                                 Nil -> candFtvs0,
@@ -4222,48 +4260,35 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                             };
                             let seenFtv: Map String Bool = mapNew();
                             let otherFtvs = cell Nil;
-                            forEach(candFtvs, fv -> {
+                            forEach(candFtvs, fv -> if (!mapContains(seenFtv, fv)) {
                                 let s = parseFreshTyVarSlot(fv);
-                                if (s >= 0) {
-                                    forEach(mapGet(activePhOwner, s), onm ->
-                                        if (onm != d.ident && mapContains(unannActive, onm) && !mapContains(seenFtv, fv)) {
-                                            match substGetSlot(ctx.subst, s) {
-                                                None -> {
-                                                    mapInsert(seenFtv, fv, true);
-                                                    otherFtvs <- Cons(fv, @otherFtvs)
-                                                },
-                                                Some(_) -> markBoundUnann(onm),
-                                            }
+                                let blockedByOther =
+                                    if (s >= 0) {
+                                        let hitPh = match mapGet(activePhOwner, s) {
+                                            Some(onm) ->
+                                                onm != d.ident
+                                                && mapContains(unannActive, onm)
+                                                && match substGetSlot(ctx.subst, s) { None -> true, Some(_) -> false },
+                                            None -> false,
+                                        };
+                                        hitPh || match mapGet(boundSlotOwners, s) {
+                                            Some(owners) -> any(owners, onm -> onm != d.ident && mapContains(unannActive, onm)),
+                                            None -> false,
                                         }
-                                    )
+                                    } else {
+                                        match mapGet(boundNamedOwners, fv) {
+                                            Some(owners) -> any(owners, onm -> onm != d.ident && mapContains(unannActive, onm)),
+                                            None -> false,
+                                        }
+                                    };
+                                if (blockedByOther) {
+                                    mapInsert(seenFtv, fv, true);
+                                    otherFtvs <- Cons(fv, @otherFtvs)
                                 }
                             });
-                            let nextBoundRev: Cell (List String) = cell Nil;
-                            forEach(@boundUnann, onm ->
-                                if (mapContains(unannActive, onm)) {
-                                    if (onm != d.ident) {
-                                        nextBoundRev <- Cons(onm, @nextBoundRev);
-                                        forEach(mapGet(baseMap, onm), oscm -> {
-                                            let zos = zonkScheme(ctx.subst, oscm);
-                                            let obound = schemeTypeParams(zos);
-                                            forEach(ftvOrdered(schemeBody(zos)), fv -> if (!listContainsStr(obound, fv) && !mapContains(seenFtv, fv)) {
-                                                mapInsert(seenFtv, fv, true);
-                                                otherFtvs <- Cons(fv, @otherFtvs)
-                                            })
-                                        })
-                                    } else {
-                                        nextBoundRev <- Cons(onm, @nextBoundRev)
-                                    }
-                                } else {
-                                    let _ = mapRemove(inBoundUnann, onm);
-                                    ()
-                                }
-                            );
-                            boundUnann <- listRev(@nextBoundRev);
                             match inf0.node {
                                 ExAbs(_, _, _) -> {
                                     let _ = mapRemove(unannActive, d.ident);
-                                    let _ = mapRemove(inBoundUnann, d.ident);
                                     let (gscm, ow) = generalizeType(ctx, @otherFtvs, finalBodyTy0, defWanted, Nil)?;
                                     deferredTopWanted <- listAppend(@deferredTopWanted, ow);
                                     match @otherFtvs {
@@ -4305,10 +4330,10 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                                             let hasUnboundFtv = any(mFree, fv -> !listContainsStr(mbound, fv));
                                             if (!hasUnboundFtv) {
                                                 let _ = mapRemove(unannActive, d.ident);
-                                                let _ = mapRemove(inBoundUnann, d.ident);
                                                 ()
                                             } else {
-                                                markBoundUnann(d.ident)
+                                                mapInsert(baseMap, d.ident, mscm);
+                                                indexBoundUnann(d.ident)
                                             };
                                             if (!mapContains(ctx.taintedTopSet, d.ident)) {
                                                 match @otherFtvs {
@@ -4382,7 +4407,8 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                         )
                     };
                     // Backfill any earlier unannotated forward-referencing defs once their shared
-                    // type vars are no longer in `unannotatedNames`, propagating constraints too.
+                    // type vars are no longer in `unannActive`, propagating constraints too.
+                    flushTouchedUnann(actuallySkipped);
                     match @delayedUnann {
                         Cons(_, _) -> {
                             let stillDelayedRev = cell Nil;
@@ -4394,31 +4420,31 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                                         let zbound = schemeTypeParams(zds);
                                         let zbody = schemeBody(zds);
                                         let dfvs = listFilter(ftvOrdered(zbody), fv -> !listContainsStr(zbound, fv));
-                                        let blocked =
-                                            any(dfvs, fv -> {
-                                                let s = parseFreshTyVarSlot(fv);
-                                                s >= 0 && match mapGet(activePhOwner, s) {
+                                        let blocked = any(dfvs, fv -> {
+                                            let s = parseFreshTyVarSlot(fv);
+                                            if (s >= 0) {
+                                                let hitPh = match mapGet(activePhOwner, s) {
                                                     Some(onm) ->
                                                         onm != dnm
                                                         && mapContains(unannActive, onm)
                                                         && !listContainsStr(@delayedUnann, onm)
                                                         && match substGetSlot(ctx.subst, s) { None -> true, Some(_) -> false },
                                                     None -> false,
-                                                }
-                                            }) || any(@boundUnann, unm ->
-                                                unm != dnm && mapContains(unannActive, unm) && !listContainsStr(@delayedUnann, unm) && match mapGet(baseMap, unm) {
-                                                    Some(uscm) -> {
-                                                        let zus = zonkScheme(ctx.subst, uscm);
-                                                        let ubound = schemeTypeParams(zus);
-                                                        any(ftvOrdered(schemeBody(zus)), fv -> !listContainsStr(ubound, fv) && listContainsStr(dfvs, fv))
-                                                    },
+                                                };
+                                                hitPh || match mapGet(boundSlotOwners, s) {
+                                                    Some(owners) -> any(owners, onm -> onm != dnm && mapContains(unannActive, onm) && !listContainsStr(@delayedUnann, onm)),
                                                     None -> false,
                                                 }
-                                            );
+                                            } else {
+                                                match mapGet(boundNamedOwners, fv) {
+                                                    Some(owners) -> any(owners, onm -> onm != dnm && mapContains(unannActive, onm) && !listContainsStr(@delayedUnann, onm)),
+                                                    None -> false,
+                                                }
+                                            }
+                                        });
                                         if (!blocked) {
                                             upgraded <- true;
                                             let _ = mapRemove(unannActive, dnm);
-                                            let _ = mapRemove(inBoundUnann, dnm);
                                             match dfvs {
                                                 Cons(_, _) -> {
                                                     let matchedCsRev = cell Nil;

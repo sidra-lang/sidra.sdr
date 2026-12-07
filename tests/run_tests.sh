@@ -22494,18 +22494,73 @@ if printf "%s\n" "$T89_DEP_OUT" | grep -q "'bitHelper'\|'stateVal'"; then
     exit 1
 fi
 
-# Case D: SymTable unit test + deterministic IR emission across repeated runs
+# Case D: Astra R1 regressions — Pass 6 explicit-annot between unannotated forward refs,
+# generic ADT constructor expected-type propagation (Int32/Float32), >2M slot identity & overlapUnify
+cat > "$T89_ROOT/p43_pass6_blocker.sdr" << 'EOF'
+def getter() = later
+def touch: Int -> Void = x -> { let _ = later(x); () }
+def consume(): Bool = getter()(1)
+def later(x) = 42
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_pass6_blocker.sdr" >"$T89_ROOT/p43_blocker.out" 2>&1; then
+    echo "FAIL [p43_pass6_premature_gen]: expected type error for contradictory forward-ref return type" >&2
+    exit 1
+fi
+if ! grep -q "Bool\|Int" "$T89_ROOT/p43_blocker.out"; then
+    echo "FAIL [p43_pass6_premature_gen]: unexpected error output:" >&2
+    cat "$T89_ROOT/p43_blocker.out" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_ctor_expected.sdr" << 'EOF'
+use std.str.{intToStr}
+
+data PosBox a { PosBox(a) }
+data RecBox a { RecBox { value: a } }
+
+def boxedPos(): PosBox Int32 = PosBox(1)
+def boxedRec(): RecBox Int32 = RecBox { value: 2 }
+def boxedF32(): PosBox Float32 = PosBox(1.5)
+
+def main(): Void = {
+    let a = match boxedPos() { PosBox(v) -> i32ToInt(v) };
+    let b = match boxedRec() { RecBox { value: v } -> i32ToInt(v) };
+    let c = match boxedF32() { PosBox(v) -> floatToInt(f32ToFloat(v) * 2.0) };
+    printLn(intToStr(a) + ":" + intToStr(b) + ":" + intToStr(c))
+}
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_ctor_expected$EXE_EXT" "$T89_ROOT/p43_ctor_expected.sdr"
+assert_eq "p43_ctor_expected_types" "1:2:3" "$("$T89_ROOT/p43_ctor_expected$EXE_EXT")"
+
+# Case E: SymTable + >2M fresh-slot identity + overlapUnify whitebox unit test
 T89_SYM="$T89_ROOT/sym_unit"
-mkdir -p "$T89_SYM/src"
+mkdir -p "$T89_SYM/src/infer"
 cp src/sym.sdr "$T89_SYM/src/sym.sdr"
+cp src/ast.sdr "$T89_SYM/src/ast.sdr"
+cp src/diag.sdr "$T89_SYM/src/diag.sdr"
+cp src/infer/unify.sdr "$T89_SYM/src/infer/unify.sdr"
+cat > "$T89_SYM/src/parser.sdr" << 'EOF'
+use ast.{Scheme, ScmMono, TyVoid}
+pub def parseTypeSchemeFromStr(_: String): Scheme = ScmMono(TyVoid)
+EOF
 cat > "$T89_SYM/sidra.toml" << 'EOF'
 name = "t89_sym_unit"
 version = "0.1.0"
 entry = "src/main.sdr"
 EOF
 cat > "$T89_SYM/src/main.sdr" << 'EOF'
+use std.option.{Some, None}
+use std.result.{Ok, Err}
+use std.map.{mapNew}
 use std.str.{intToStr}
+use ast.{emptySpan, TyVar, TyFresh, TyCon, TyTuple, typesEqual}
 use sym.{symTableNew, symIntern, symLookupOrNeg, symResolve, symCount}
+use infer.unify.{
+    initInferCtx, freshVar, freshModeVar,
+    tySubstNew, tySubstWithCap, substGet, substGetSlot, substInsertSlot, substRemove, substLen,
+    unifyTypes, overlapUnify
+}
 
 def main(): Void = {
     let st = symTableNew();
@@ -22514,13 +22569,46 @@ def main(): Void = {
     let a2 = symIntern(st, "Add");
     let miss = symLookupOrNeg(st, "Missing");
     let hit = symLookupOrNeg(st, "Eq");
-    printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(a2) + "|" + intToStr(miss) + "|" + intToStr(hit) + "|" + symResolve(st, b) + "|" + intToStr(symCount(st)))
+
+    // >2,000,000 fresh var & mode var identity parity across dense/sparse TySubst
+    let ctx = initInferCtx();
+    ctx.unique <- 2000000;
+    let fv = freshVar(ctx);
+    let fm = freshModeVar(ctx);
+    let eqHi = typesEqual(fv, TyVar(".2000001")) && typesEqual(fm, TyVar(".$m2000002"));
+    let denseSub = tySubstWithCap(8);
+    let sparseSub = tySubstNew();
+    let occursBad = match unifyTypes(denseSub, fv, TyTuple([TyVar(".2000001")]), emptySpan()) {
+        Err(_) -> true,
+        Ok(()) -> false,
+    };
+    substInsertSlot(denseSub, 4000002, TyCon("Int"));
+    substInsertSlot(sparseSub, 4000005, TyCon("$Local"));
+    let rdOk = match (substGet(denseSub, ".2000001"), substGet(sparseSub, ".$m2000002")) {
+        (Some(TyCon("Int")), Some(TyCon("$Local"))) -> true,
+        _ -> false,
+    };
+    substRemove(denseSub, ".2000001");
+    substRemove(sparseSub, ".$m2000002");
+    let rmOk = match (substGetSlot(denseSub, 4000002), substGetSlot(sparseSub, 4000005)) {
+        (None, None) -> substLen(denseSub) == 0 && substLen(sparseSub) == 0,
+        _ -> false,
+    };
+    let ovOk = overlapUnify(mapNew(), TyFresh(2), TyVar(".1")) && overlapUnify(mapNew(), TyVar(".1"), TyFresh(2));
+
+    let flags =
+        (if (eqHi) "1" else "0")
+        + (if (occursBad) "1" else "0")
+        + (if (rdOk) "1" else "0")
+        + (if (rmOk) "1" else "0")
+        + (if (ovOk) "1" else "0");
+    printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(a2) + "|" + intToStr(miss) + "|" + intToStr(hit) + "|" + symResolve(st, b) + "|" + intToStr(symCount(st)) + "|" + flags)
 }
 EOF
 ABS_SIDRA_89="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_89="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 (cd "$T89_SYM" && "$ABS_SIDRA_89" build --dev --runtime "$ABS_RT_89" -o "$T89_ROOT/t89_sym$EXE_EXT")
-assert_eq "p43_sym_table_unit" "0|1|0|-1|1|Eq|2" "$("$T89_ROOT/t89_sym$EXE_EXT")"
+assert_eq "p43_sym_table_unit" "0|1|0|-1|1|Eq|2|11111" "$("$T89_ROOT/t89_sym$EXE_EXT")"
 
 "$SIDRA_BIN" --dev -e -o "$T89_ROOT/det1.ll" "$T89_ROOT/p43_infer.sdr"
 "$SIDRA_BIN" --dev -e -o "$T89_ROOT/det2.ll" "$T89_ROOT/p43_infer.sdr"
