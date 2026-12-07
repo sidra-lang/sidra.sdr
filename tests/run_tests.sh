@@ -23854,16 +23854,68 @@ EOF
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r16_mode_adt$EXE_EXT" "$T89_ROOT/p43_r16_mode_adt.sdr"
 assert_eq "p43_r16_mode_adt_native" "ok" "$("$T89_ROOT/p43_r16_mode_adt$EXE_EXT")"
 
-cat > "$T89_ROOT/p43_r16_send_local_bad.sdr" << 'EOF'
-concept Out k v | k -> v { def out(key: k): v }
-instance Out Int (Send (Int -> Bool)) { def out(key) = n -> n == key }
-def (Out k a, Out k (Send (Int -> b))) => first(key: k, xs: a, witness: b): a = later(xs, witness)
-def second(x: c): Int -> c = { let r = cell 0; later(n -> { r <- @r + n; x }, x) }
-def later(xs, y) = xs
-def main(): Void = printLn("bad")
+# Case R17a/b/c/d: Valid `Send` constraint propagation & cross-leaf mode consistency in `matchGivenEqToZuv`.
+cat > "$T89_ROOT/p43_r17_single_send_bad.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool), Send a) => forward(key: k, xs: a): a = later(xs)
+def later(xs) = { let count = cell 0; (n: Int) -> { count <- @count + n; n == 0 } }
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let _ = requireSend(f);
+    ()
+}
 EOF
-if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r16_send_local_bad.sdr" >/dev/null 2>&1; then
-    echo "FAIL [p43_r16_send_local_bad]: expected Send vs Local closure mode mismatch to be rejected" >&2
+T89_R17_SERR="$("$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r17_single_send_bad.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r17_single_send_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r17_single_send_bad]: expected Send vs Local closure conflict to be rejected" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$T89_R17_SERR" | grep -q "cannot pass non-Send closure"; then
+    echo "FAIL [p43_r17_single_send_bad_diag]: expected non-Send error, got: $T89_R17_SERR" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r17_single_clean.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool), Send a) => forward(key: k, xs: a): a = later(xs)
+def later(xs) = (n: Int) -> n == 0
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let g = requireSend(f);
+    printLn(if (g(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r17_single_clean$EXE_EXT" "$T89_ROOT/p43_r17_single_clean.sdr"
+assert_eq "p43_r17_single_clean_native" "ok" "$("$T89_ROOT/p43_r17_single_clean$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r17_repeated_mode_bad.sdr" << 'EOF'
+concept PairOut k a | k -> a { def pairOut(key: k): a }
+concept ElemOut k b | k -> b { def elemOut(key: k): b }
+instance PairOut Int (Int -> Bool, Int -> Bool) {
+    def pairOut(k) = (n -> n == k, n -> n == k)
+}
+instance ElemOut Int (Int -> Bool) { def elemOut(k) = n -> n == k }
+def (Send f) => requireSend(x: f): f = x
+def (PairOut k a, PairOut k (b, b), ElemOut k b, ElemOut k (Int -> Bool)) => forward(key: k, xs: a): a = later(xs)
+def later(xs) = {
+    let count = cell 0;
+    (requireSend((n: Int) -> n == 0), (n: Int) -> { count <- @count + n; n == 0 })
+}
+def main(): Void = ()
+EOF
+T89_R17_RERR="$("$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r17_repeated_mode_bad.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r17_repeated_mode_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r17_repeated_mode_bad]: expected repeated mode var ($Shared vs $Local) conflict to be rejected" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$T89_R17_RERR" | grep -q "cannot pass non-Send closure"; then
+    echo "FAIL [p43_r17_repeated_mode_bad_diag]: expected non-Send error, got: $T89_R17_RERR" >&2
     exit 1
 fi
 
