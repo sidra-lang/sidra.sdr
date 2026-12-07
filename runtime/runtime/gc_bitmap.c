@@ -39,10 +39,11 @@ extern void sdr_os_vm_free_aligned(void *aligned, void *raw_base, size_t size);
 typedef void (*gc_aux_handle_visitor_fn)(size_t slot_idx, void *obj, void *ctx);
 extern void gc_aux_for_each_handle_locked(gc_aux_handle_visitor_fn cb, void *ctx);
 extern size_t gc_aux_external_live_bytes_locked(void);
-extern bool gc_aux_has_active_cleanups_locked(void);
-extern bool gc_aux_has_pending_cleanups(void);
-extern void gc_aux_sweep_cleanups_locked(bool is_major);
+extern int32_t gc_aux_has_active_cleanups_locked(void);
+extern int32_t gc_aux_has_pending_cleanups(void);
+extern void gc_aux_sweep_cleanups_locked(int32_t is_major);
 extern void gc_aux_drain_cleanups_unlocked(void);
+extern int32_t gc_aux_cleanup_cancel_i32(int64_t token);
 extern void sdr_region_trim(void);
 
 static inline void gc_thread_yield(void)
@@ -463,7 +464,7 @@ static size_t _evac_async_unmaps = 0;
 static inline bool gc_has_deferred_work_to_drain(void)
 {
     return __atomic_load_n(&_pending_unmap_nurseries, __ATOMIC_ACQUIRE) != NULL
-        || gc_aux_has_pending_cleanups();
+        || gc_aux_has_pending_cleanups() != 0;
 }
 
 static void drain_pending_unmap_nurseries_sync_locked(void)
@@ -7056,7 +7057,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     size_t eff_live_now = gc_budget_add(gc_budget_add(_last_live_bytes, scoped_live_bytes),
                                         gc_aux_external_live_bytes_locked());
     size_t projected_old = gc_budget_add(_last_major_live_bytes, _old_bytes_grown_since_major);
-    bool cleanup_major_due = gc_aux_has_active_cleanups_locked()
+    bool cleanup_major_due = (gc_aux_has_active_cleanups_locked() != 0)
                           && (_alloc_bytes_since_major >= _major_threshold_bytes);
     is_major = force_major
             || !gen_enabled
@@ -7284,7 +7285,7 @@ phase_conc_and_sweep:;
     if (_gc_stats_verbose) _stw_conc_ns += t_after_conc - t_before_conc;
 
     /* 5b. Phase 1 Cleanup: detach unreachable cleanup entries (ZERO user calls during STW!) */
-    gc_aux_sweep_cleanups_locked(is_major);
+    gc_aux_sweep_cleanups_locked(is_major ? 1 : 0);
 
     /* 6. Reclassify slab pages (ZERO per-object sweep during STW!) & release empty pages to OS */
     size_t total_live_bytes = 0;
@@ -8053,15 +8054,25 @@ void gc_internal_unlock(void)
     sdr_mutex_unlock(&_gc_mu);
 }
 
-bool gc_internal_add_external_alloc_locked(size_t external_bytes)
+int32_t gc_internal_add_external_alloc_locked(size_t external_bytes)
 {
     _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, external_bytes);
-    return _bytes_alloc_since_gc >= _gc_threshold_bytes && !_stw_in_progress;
+    return (_bytes_alloc_since_gc >= _gc_threshold_bytes && !_stw_in_progress) ? 1 : 0;
 }
 
 void gc_internal_pin_nursery_for_ptr(uintptr_t addr)
 {
     pin_nursery_for_ptr(addr);
+}
+
+int32_t gc_internal_is_obj_marked(const void *payload_ptr)
+{
+    return gc_is_obj_marked(payload_ptr) ? 1 : 0;
+}
+
+bool gc_cleanup_cancel(int64_t token)
+{
+    return gc_aux_cleanup_cancel_i32(token) != 0;
 }
 
 void gc_set_thresholds(size_t minor_bytes, size_t major_bytes)

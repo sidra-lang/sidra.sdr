@@ -23727,15 +23727,19 @@ static void on_cleanup_reentrant(void *arg) {
 
 __attribute__((noinline)) static void check_foreign_ptr_allocs(void) {
     void *fp = gc_foreign_ptr_alloc(100);
+    int64_t h1 = gc_handle_new(fp);
     void *fp_raw = gc_foreign_ptr_get(fp);
     assert(fp_raw != NULL);
     assert(((uintptr_t)fp_raw & 63u) == 0u);
     for (int i = 0; i < 128; i++) assert(((unsigned char *)fp_raw)[i] == 0);
 
     void *fp0 = gc_foreign_ptr_alloc(0);
+    int64_t h2 = gc_handle_new(fp0);
     assert(gc_foreign_ptr_get(fp0) != NULL);
     assert(((uintptr_t)gc_foreign_ptr_get(fp0) & 63u) == 0u);
     assert(gc_external_live_bytes() == 192u);
+    gc_handle_free(h2);
+    gc_handle_free(h1);
 }
 
 __attribute__((noinline)) static void make_dead_cleanups(int *c1, int *c2) {
@@ -23895,6 +23899,7 @@ int main(int argc, char **argv) {
 EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/gc_aux_cabi.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_aux_cabi$EXE_EXT"
 assert_eq "t89_gc_aux_cabi" "GC_AUX_CABI_OK" "$("$T89_DIR/t89_gc_aux_cabi$EXE_EXT")"
+assert_eq "t89_gc_aux_cabi_stress" "GC_AUX_CABI_OK" "$(SIDRA_GC_STRESS=1 "$T89_DIR/t89_gc_aux_cabi$EXE_EXT")"
 
 # 89ab. GCHandle abort diagnostics match exact runtime error strings
 for pair in \

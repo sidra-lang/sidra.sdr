@@ -746,6 +746,8 @@ static void test_exact_heap_live_bytes_after_major_and_trim(void)
     }
 }
 
+static void evac_scrub_stack(void);
+
 static void test_trim_cleanup_starts_incremental_slice(void)
 {
     pid_t pid = fork();
@@ -776,9 +778,8 @@ static void test_trim_cleanup_starts_incremental_slice(void)
 
         _trim_cb_ran = 0;
         register_trim_slice_foreign_ptr();
-        /* Clobber stack registers before trim so ephemeral ForeignPtr is unreachable */
-        volatile uintptr_t scrub[8] = {0};
-        (void)scrub;
+        /* Scrub dead stack frames below SP (not just caller locals) so ephemeral ForeignPtr is unreachable under ASan */
+        evac_scrub_stack();
 
         gc_trim();
         assert(_trim_cb_ran == 1);
