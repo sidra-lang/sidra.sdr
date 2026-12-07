@@ -3,9 +3,12 @@
 use std.control.{Foldable, forEach, foldl, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend, listLen, listFilter}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use std.map.{Map, mapNew, mapIsEmpty, mapGet, mapInsert, mapContains, mapRemove, mapLen}
-use std.str.{intToStr}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
+use std.map.{Map, mapNew, mapWithCapacity, mapIsEmpty, mapGet, mapInsert, mapContains, mapRemove, mapLen, mapKeys}
+use std.str.{intToStr, parseInt}
+use std.conc.{Task, spawn, waitAll, numCpu, chanUnbounded, chanSend, chanRecv, chanClose}
+use sys.env.getEnv
+use sys.gc.{pin as gcPin, unpin as gcUnpin}
 use ast.{
     Type, TyVar, TyCon, TyArr, TyTuple, TyComp,
     schemeBody, listContainsStr, patBindsName,
@@ -1001,6 +1004,29 @@ def scopePrimitives(): List (String, ScopePrimitive) = [
         spBorrowCount: 2, spArity: 2, spEscapingArg: None }),
 ]
 
+def lookupScopePrimitive(name: String): Option ScopePrimitive = match name {
+    "arrayNew" -> Some(ScopePrimitive { spAllocation: Some(ScalarArray), spBorrow: None,
+        spBorrowCount: 0, spArity: 2, spEscapingArg: Some((1, Unrestricted)) }),
+    "arrayNewZeroed" -> Some(allocationPrimitive(ScalarArray, 1)),
+    "ptrAllocBytes" -> Some(allocationPrimitive(RawBytes, 1)),
+    "arrayLen" -> Some(borrowingPrimitive(ScalarArray, 1)),
+    "arrayGet" -> Some(ScopePrimitive { spAllocation: None, spBorrow: Some(ScalarArray),
+        spBorrowCount: 1, spArity: 2, spEscapingArg: Some((0, Returned)) }),
+    "arraySet" -> Some(ScopePrimitive { spAllocation: None, spBorrow: Some(ScalarArray),
+        spBorrowCount: 1, spArity: 3, spEscapingArg: Some((2, Unrestricted)) }),
+    "__arrayClearSlot" -> Some(borrowingPrimitive(ScalarArray, 2)),
+    "ptrByteAt" -> Some(borrowingPrimitive(RawBytes, 2)),
+    "ptrSetByte" -> Some(borrowingPrimitive(RawBytes, 3)),
+    "strLen" -> Some(borrowingPrimitive(CopiedString, 1)),
+    "strByteAt" -> Some(borrowingPrimitive(CopiedString, 2)),
+    "printLn" -> Some(borrowingPrimitive(CopiedString, 1)),
+    "strSlice" -> Some(ScopePrimitive { spAllocation: Some(CopiedString), spBorrow: Some(CopiedString),
+        spBorrowCount: 1, spArity: 3, spEscapingArg: None }),
+    "strConcat" -> Some(ScopePrimitive { spAllocation: Some(CopiedString), spBorrow: Some(CopiedString),
+        spBorrowCount: 2, spArity: 2, spEscapingArg: None }),
+    _ -> None,
+}
+
 def allocationPrimitive(kind: ScopedAllocKind, arity: Int): ScopePrimitive =
     ScopePrimitive { spAllocation: Some(kind), spBorrow: None, spBorrowCount: 0,
         spArity: arity, spEscapingArg: None }
@@ -1009,21 +1035,14 @@ def borrowingPrimitive(kind: ScopedAllocKind, arity: Int): ScopePrimitive =
     ScopePrimitive { spAllocation: None, spBorrow: Some(kind), spBorrowCount: 1,
         spArity: arity, spEscapingArg: None }
 
-def registerScopePrimitives(map: Map String ScopePrimitive, specs: List (String, ScopePrimitive)): Void =
-    forEach(specs, entry -> { let (name, spec) = entry; mapInsert(map, name, spec) })
-
-def scopePrimitiveRegistry: Map String ScopePrimitive = {
-    let registry = mapNew();
-    registerScopePrimitives(registry, scopePrimitives());
-    registry
+pub def isScopePrimitive(name: String): Bool = match lookupScopePrimitive(name) {
+    Some(_) -> true,
+    None -> false,
 }
-
-pub def isScopePrimitive(name: String): Bool =
-    mapContains(scopePrimitiveRegistry, name)
 
 
 def scopedPrimitiveAllocation(name: String, fns: Map String FunDef, externs: Map String ExternDef): Option ScopedAllocKind =
-    match mapGet(scopePrimitiveRegistry, name) {
+    match lookupScopePrimitive(name) {
         Some(spec) if (!isShadowedBuiltin(name, fns, externs)) -> spec.spAllocation,
         _ -> None,
     }
@@ -1179,7 +1198,7 @@ data ScopeOperand { OrdinaryOperand, StringOperand, CallOperand(String, Int) }
 def isBorrowedOperand(kind: ScopedAllocKind, operand: ScopeOperand, uses: ScopeUses): Bool = match operand {
     OrdinaryOperand -> false,
     StringOperand -> match kind { CopiedString -> true, _ -> false },
-    CallOperand(name, index) -> match mapGet(scopePrimitiveRegistry, name) {
+    CallOperand(name, index) -> match lookupScopePrimitive(name) {
         Some(spec) -> isScopedBorrow(kind, spec, index)
             && !isShadowedBuiltin(name, uses.suCandidates.scFns, uses.suCandidates.scExterns),
         None -> false,
@@ -1380,6 +1399,276 @@ pub def runEscapeLayoutOnly(
     }
 }
 
+data ParEscapeSnapshot {
+    ParEscapeSnapshot {
+        pesFns: List (String, FunDef),
+        pesExterns: List (String, ExternDef),
+        pesRecAdts: List String,
+        pesParamEscapes: List (String, ImmArray Int),
+        pesAllowCellOps: Bool,
+    },
+}
+
+data ParEscapeFnResult {
+    ParEscapeFnResult {
+        pefIdx: Int,
+        pefName: String,
+        pefStackVars: List String,
+        pefHasStack: Bool,
+        pefScopedPlans: Option (List (String, ScopedAllocPlan)),
+    },
+}
+
+def resolveEscapeMaxJobs(): Int =
+    match getEnv("SIDRA_JOBS") {
+        Some(raw) -> match parseInt(raw) {
+            Ok(n) if (n >= 1 && n <= 64) -> n,
+            _ -> {
+                let c = numCpu();
+                if (c < 1) 1 else if (c > 8) 8 else c
+            },
+        },
+        None -> {
+            let c = numCpu();
+            if (c < 1) 1 else if (c > 8) 8 else c
+        },
+    }
+
+def analyzeOneFnEscape(
+    idx: Int,
+    fnm: String,
+    fd: FunDef,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    recAdts: Map String Bool,
+    paramEscapes: Map String EscapeTable,
+    allowCellOps: Bool
+): ParEscapeFnResult = {
+    let nonAlloc: Map String Bool = mapNew();
+    forEach(fd.fnParams, (pvd: VarDecl) -> mapInsert(nonAlloc, pvd.vname, true));
+    let scopedPlansOpt = match scopedPlansForFunction(fd, fns, externs, nonAlloc, allowCellOps) {
+        None -> None,
+        Some(plans) -> {
+            let pairsRev = cell Nil;
+            forEach(vecToList(mapKeys(plans)), k ->
+                forEach(mapGet(plans, k), p -> pairsRev <- Cons((k, p), @pairsRev))
+            );
+            Some(listRev(@pairsRev))
+        },
+    };
+
+    let allocMap: Map String (Bool, List String) = mapNew();
+    let allocKeys = cell Nil;
+    collectLocalAllocs(fd.fnBody, recAdts, allocMap, allocKeys, allowCellOps);
+    let origKeys = @allocKeys;
+    let cellAllocs: Map String Bool = mapNew();
+    if (allowCellOps) escCollectCellAllocs(fd.fnBody, cellAllocs);
+
+    let escaping: Map String Bool = mapNew();
+    let escList = cell Nil;
+    forEach(origKeys, aid -> {
+        if (mapContains(nonAlloc, aid)) markEscaping(aid, allocMap, escaping, escList);
+        if (mapContains(cellAllocs, aid) && (!allowCellOps || !isVerifiedStackCellInFn(fd, fns, aid))) {
+            markEscaping(aid, allocMap, escaping, escList)
+        };
+        match mapGet(allocMap, aid) {
+            Some((isRec, _)) -> if (isRec) markEscaping(aid, allocMap, escaping, escList),
+            None -> (),
+        }
+    });
+
+    analyzeAllocEscapes(fd.fnBody, allocMap, escaping, escList, paramEscapes, recAdts, true, allowCellOps);
+
+    // Containment fixed-point propagation
+    let propChanged = cell true;
+    while (@propChanged) {
+        propChanged <- false;
+        forEach(@escList, outerId ->
+            match mapGet(allocMap, outerId) {
+                Some((_, contained)) ->
+                    forEach(contained, innerId ->
+                        if (mapContains(allocMap, innerId) && !mapContains(escaping, innerId)) {
+                            mapInsert(escaping, innerId, true);
+                            escList <- Cons(innerId, @escList);
+                            propChanged <- true
+                        }
+                    ),
+                None -> (),
+            }
+        )
+    };
+
+    let stackVarsRev = cell Nil;
+    let hasStack = cell false;
+    forEach(origKeys, aid ->
+        if (!mapContains(escaping, aid)) {
+            stackVarsRev <- Cons(aid, @stackVarsRev);
+            hasStack <- true
+        }
+    );
+    ParEscapeFnResult {
+        pefIdx: idx,
+        pefName: fnm,
+        pefStackVars: listRev(@stackVarsRev),
+        pefHasStack: @hasStack,
+        pefScopedPlans: scopedPlansOpt,
+    }
+}
+
+def parEscapeSplitChunks(tasks: List (Int, String), chunkSz: Int): List (List (Int, String)) = {
+    let chunksRev: Cell (List (List (Int, String))) = cell Nil;
+    let curRev: Cell (List (Int, String)) = cell Nil;
+    let curLen = cell 0;
+    forEach(tasks, t -> {
+        curRev <- Cons(t, @curRev);
+        curLen <- @curLen + 1;
+        if (@curLen >= chunkSz) {
+            chunksRev <- Cons(listRev(@curRev), @chunksRev);
+            curRev <- Nil;
+            curLen <- 0
+        }
+    });
+    match @curRev {
+        Nil -> (),
+        xs -> chunksRev <- Cons(listRev(xs), @chunksRev),
+    };
+    listRev(@chunksRev)
+}
+
+def runEscapePhase2Parallel(
+    fns: Map String FunDef,
+    fnNames: List String,
+    externs: Map String ExternDef,
+    recAdts: Map String Bool,
+    paramEscapes: Map String EscapeTable,
+    allowCellOps: Bool,
+    maxJobs: Int,
+    fnStackVars: Map String (Map String Bool),
+    fnHasStack: Map String Bool,
+    fnScopedAllocs: Map String (Map String ScopedAllocPlan)
+): Void = {
+    let fnsRev = cell Nil;
+    forEach(vecToList(mapKeys(fns)), k ->
+        forEach(mapGet(fns, k), fd -> fnsRev <- Cons((k, fd), @fnsRev))
+    );
+    let extRev = cell Nil;
+    forEach(vecToList(mapKeys(externs)), k ->
+        forEach(mapGet(externs, k), ex -> extRev <- Cons((k, ex), @extRev))
+    );
+    let peRev = cell Nil;
+    forEach(vecToList(mapKeys(paramEscapes)), k ->
+        forEach(mapGet(paramEscapes, k), (et: EscapeTable) ->
+            peRev <- Cons((k, arrayFreeze(et.etRanks)), @peRev)
+        )
+    );
+    let snap = ParEscapeSnapshot {
+        pesFns: listRev(@fnsRev),
+        pesExterns: listRev(@extRev),
+        pesRecAdts: vecToList(mapKeys(recAdts)),
+        pesParamEscapes: listRev(@peRev),
+        pesAllowCellOps: allowCellOps,
+    };
+    let tasksRev = cell Nil;
+    let idxCell = cell 0;
+    forEach(fnNames, fnm -> {
+        let idx = @idxCell;
+        idxCell <- idx + 1;
+        tasksRev <- Cons((idx, fnm), @tasksRev)
+    });
+    let tasks = listRev(@tasksRev);
+    let nTasks = @idxCell;
+    let maxW = if (maxJobs > 8) 8 else maxJobs;
+    let byWork = (nTasks + 15) / 16;
+    let effWorkers = if (byWork < maxW) byWork else maxW;
+    let targetChunks = effWorkers * 6;
+    let rawChunkSz = nTasks / targetChunks;
+    let chunkSz = if (rawChunkSz < 16) 16 else if (rawChunkSz > 64) 64 else rawChunkSz;
+    let chunks = parEscapeSplitChunks(tasks, chunkSz);
+    let nChunks = listLen(chunks);
+    let workers = if (effWorkers > nChunks) nChunks else effWorkers;
+    let reqCh = chanUnbounded();
+    let resCh = chanUnbounded();
+    forEach(chunks, ch -> { let _ = chanSend(reqCh, ch); () });
+    chanClose(reqCh);
+    let workerTasksRev: Cell (List (Task Void)) = cell Nil;
+    let pinsRev = cell Nil;
+    let wi = cell 0;
+    while (@wi < workers) {
+        let t = spawn(() -> {
+            let wFns: Map String FunDef = mapWithCapacity(listLen(snap.pesFns) + 16);
+            forEach(snap.pesFns, kv -> { let (k, v) = kv; mapInsert(wFns, k, v) });
+            let wExt: Map String ExternDef = mapWithCapacity(listLen(snap.pesExterns) + 16);
+            forEach(snap.pesExterns, kv -> { let (k, v) = kv; mapInsert(wExt, k, v) });
+            let wRec: Map String Bool = mapWithCapacity(listLen(snap.pesRecAdts) + 16);
+            forEach(snap.pesRecAdts, k -> mapInsert(wRec, k, true));
+            let wPe: Map String EscapeTable = mapWithCapacity(listLen(snap.pesParamEscapes) + 16);
+            forEach(snap.pesParamEscapes, kv -> {
+                let (k, immArr) = kv;
+                let n = immArrayLen(immArr);
+                let mutArr = arrayNew(n, 0);
+                let j = cell 0;
+                while (@j < n) {
+                    let jj = @j;
+                    arraySet(mutArr, jj, immArrayGet(immArr, jj));
+                    j <- jj + 1
+                };
+                mapInsert(wPe, k, EscapeTable { etRanks: mutArr })
+            });
+            let running = cell true;
+            while (@running) {
+                match chanRecv(reqCh) {
+                    None -> running <- false,
+                    Some(chunk) -> {
+                        let outRev: Cell (List ParEscapeFnResult) = cell Nil;
+                        forEach(chunk, item -> {
+                            let (idx, fnm) = item;
+                            forEach(mapGet(wFns, fnm), (fd: FunDef) ->
+                                outRev <- Cons(analyzeOneFnEscape(idx, fnm, fd, wFns, wExt, wRec, wPe, snap.pesAllowCellOps), @outRev)
+                            )
+                        });
+                        let _ = chanSend(resCh, listRev(@outRev));
+                        ()
+                    },
+                }
+            }
+        });
+        let tp = gcPin(t);
+        pinsRev <- Cons(tp, @pinsRev);
+        workerTasksRev <- Cons(t, @workerTasksRev);
+        wi <- @wi + 1
+    };
+    let results: MutArray (Option ParEscapeFnResult) = arrayNew(nTasks, None);
+    let doneChunks = cell 0;
+    while (@doneChunks < nChunks) {
+        match chanRecv(resCh) {
+            Some(chunkRes) -> {
+                forEach(chunkRes, (r: ParEscapeFnResult) -> arraySet(results, r.pefIdx, Some(r)));
+                doneChunks <- @doneChunks + 1
+            },
+            None -> doneChunks <- nChunks,
+        }
+    };
+    let _ = waitAll(listRev(@workerTasksRev));
+    forEach(@pinsRev, p -> gcUnpin(p));
+    chanClose(resCh);
+    let i = cell 0;
+    while (@i < nTasks) {
+        let idx = @i;
+        forEach(arrayGet(results, idx), (r: ParEscapeFnResult) -> {
+            let stackSet: Map String Bool = mapNew();
+            forEach(r.pefStackVars, aid -> mapInsert(stackSet, aid, true));
+            mapInsert(fnStackVars, r.pefName, stackSet);
+            if (r.pefHasStack) mapInsert(fnHasStack, r.pefName, true);
+            forEach(r.pefScopedPlans, pairs -> {
+                let pm: Map String ScopedAllocPlan = mapNew();
+                forEach(pairs, kv -> { let (k, p) = kv; mapInsert(pm, k, p) });
+                mapInsert(fnScopedAllocs, r.pefName, pm)
+            })
+        });
+        i <- idx + 1
+    }
+}
+
 pub def runEscapeAnalysis(
     fns: Map String FunDef,
     fnNames: List String,
@@ -1400,67 +1689,72 @@ pub def runEscapeAnalysis(
     let fnStackVars: Map String (Map String Bool) = mapNew();
     let fnHasStack: Map String Bool = mapNew();
     let fnScopedAllocs: Map String (Map String ScopedAllocPlan) = mapNew();
-    forEach(fnNames, fnm ->
-        forEach(mapGet(fns, fnm), (fd: FunDef) -> {
-            let nonAlloc: Map String Bool = mapNew();
-            forEach(fd.fnParams, (pvd: VarDecl) -> mapInsert(nonAlloc, pvd.vname, true));
-            forEach(scopedPlansForFunction(fd, fns, externs, nonAlloc, allowCellOps), plans ->
-                mapInsert(fnScopedAllocs, fnm, plans)
-            );
+    let maxEscapeJobs = resolveEscapeMaxJobs();
+    if (maxEscapeJobs > 1 && listLen(fnNames) >= 64) {
+        runEscapePhase2Parallel(fns, fnNames, externs, recAdts, paramEscapes, allowCellOps, maxEscapeJobs, fnStackVars, fnHasStack, fnScopedAllocs)
+    } else {
+        forEach(fnNames, fnm ->
+            forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+                let nonAlloc: Map String Bool = mapNew();
+                forEach(fd.fnParams, (pvd: VarDecl) -> mapInsert(nonAlloc, pvd.vname, true));
+                forEach(scopedPlansForFunction(fd, fns, externs, nonAlloc, allowCellOps), plans ->
+                    mapInsert(fnScopedAllocs, fnm, plans)
+                );
 
-            let allocMap: Map String (Bool, List String) = mapNew();
-            let allocKeys = cell Nil;
-            collectLocalAllocs(fd.fnBody, recAdts, allocMap, allocKeys, allowCellOps);
-            let origKeys = @allocKeys;
-            let cellAllocs: Map String Bool = mapNew();
-            if (allowCellOps) escCollectCellAllocs(fd.fnBody, cellAllocs);
+                let allocMap: Map String (Bool, List String) = mapNew();
+                let allocKeys = cell Nil;
+                collectLocalAllocs(fd.fnBody, recAdts, allocMap, allocKeys, allowCellOps);
+                let origKeys = @allocKeys;
+                let cellAllocs: Map String Bool = mapNew();
+                if (allowCellOps) escCollectCellAllocs(fd.fnBody, cellAllocs);
 
-            let escaping: Map String Bool = mapNew();
-            let escList = cell Nil;
-            forEach(origKeys, aid -> {
-                if (mapContains(nonAlloc, aid)) markEscaping(aid, allocMap, escaping, escList);
-                if (mapContains(cellAllocs, aid) && (!allowCellOps || !isVerifiedStackCellInFn(fd, fns, aid))) {
-                    markEscaping(aid, allocMap, escaping, escList)
-                };
-                match mapGet(allocMap, aid) {
-                    Some((isRec, _)) -> if (isRec) markEscaping(aid, allocMap, escaping, escList),
-                    None -> (),
-                }
-            });
-
-            analyzeAllocEscapes(fd.fnBody, allocMap, escaping, escList, paramEscapes, recAdts, true, allowCellOps);
-
-            // Containment fixed-point propagation
-            let propChanged = cell true;
-            while (@propChanged) {
-                propChanged <- false;
-                forEach(@escList, outerId ->
-                    match mapGet(allocMap, outerId) {
-                        Some((_, contained)) ->
-                            forEach(contained, innerId ->
-                                if (mapContains(allocMap, innerId) && !mapContains(escaping, innerId)) {
-                                    mapInsert(escaping, innerId, true);
-                                    escList <- Cons(innerId, @escList);
-                                    propChanged <- true
-                                }
-                            ),
+                let escaping: Map String Bool = mapNew();
+                let escList = cell Nil;
+                forEach(origKeys, aid -> {
+                    if (mapContains(nonAlloc, aid)) markEscaping(aid, allocMap, escaping, escList);
+                    if (mapContains(cellAllocs, aid) && (!allowCellOps || !isVerifiedStackCellInFn(fd, fns, aid))) {
+                        markEscaping(aid, allocMap, escaping, escList)
+                    };
+                    match mapGet(allocMap, aid) {
+                        Some((isRec, _)) -> if (isRec) markEscaping(aid, allocMap, escaping, escList),
                         None -> (),
                     }
-                )
-            };
+                });
 
-            let stackSet: Map String Bool = mapNew();
-            let hasStack = cell false;
-            forEach(origKeys, aid ->
-                if (!mapContains(escaping, aid)) {
-                    mapInsert(stackSet, aid, true);
-                    hasStack <- true
-                }
-            );
-            mapInsert(fnStackVars, fnm, stackSet);
-            if (@hasStack) mapInsert(fnHasStack, fnm, true)
-        })
-    );
+                analyzeAllocEscapes(fd.fnBody, allocMap, escaping, escList, paramEscapes, recAdts, true, allowCellOps);
+
+                // Containment fixed-point propagation
+                let propChanged = cell true;
+                while (@propChanged) {
+                    propChanged <- false;
+                    forEach(@escList, outerId ->
+                        match mapGet(allocMap, outerId) {
+                            Some((_, contained)) ->
+                                forEach(contained, innerId ->
+                                    if (mapContains(allocMap, innerId) && !mapContains(escaping, innerId)) {
+                                        mapInsert(escaping, innerId, true);
+                                        escList <- Cons(innerId, @escList);
+                                        propChanged <- true
+                                    }
+                                ),
+                            None -> (),
+                        }
+                    )
+                };
+
+                let stackSet: Map String Bool = mapNew();
+                let hasStack = cell false;
+                forEach(origKeys, aid ->
+                    if (!mapContains(escaping, aid)) {
+                        mapInsert(stackSet, aid, true);
+                        hasStack <- true
+                    }
+                );
+                mapInsert(fnStackVars, fnm, stackSet);
+                if (@hasStack) mapInsert(fnHasStack, fnm, true)
+            })
+        )
+    };
 
     MkEscapeInfo {
         escRecAdts: recAdts,

@@ -4,9 +4,12 @@ use std.control.{Foldable, forEach}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listMap, listFilter, listAppend, listLen}
-use std.vec.{Vec, vecNew, vecPush}
+use std.vec.{Vec, vecNew, vecPush, vecToList}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
-use std.str.{strContains, strStartsWith}
+use std.str.{strContains, strStartsWith, parseInt}
+use std.conc.{Task, spawn, waitAll, numCpu, chanUnbounded, chanSend, chanRecv, chanClose}
+use sys.env.getEnv
+use sys.gc.{pin as gcPin, unpin as gcUnpin}
 use builtins.{isCFnPtrTypedIntrinsic}
 use ast.{
     MkSpan, TyVoid, TyArr,
@@ -19,9 +22,10 @@ use ast.{
     Plate, eachChild
 }
 use diag.diagGetFile
-use sym.{symTableNew, symIntern}
-use infer.{InferOutput, VariantInfo, InstanceInfo}
-use core.ir.{TaggedTerm, MkTerm, TmLit, TmVar, TmMakeCls, TmApplyDir, TmApplyCls}
+use sym.{SymTable, symTableNew, symIntern}
+use infer.{InferOutput, AdtInfo, VariantInfo, ConceptInfo, MkConceptInfo, InstanceInfo, MkInstanceInfo}
+use infer.unify.{ParConceptSnap, ParInstanceSnap}
+use core.ir.{TaggedTerm, MkTerm, TmLit, TmVar, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode}
 use core.{
     ContractKeep, ContractErase, ContractCheck, parseContractMode,
     CoreProgram, FunDef, MkFunDef, GlobalValDef, ExternDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkGlobalValDef, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures, intrinsicSendClosureArg
@@ -239,6 +243,382 @@ def lowerPolyFnAliasDef(ctx: KCtx, d: Def, f: Form, targetNm: String): Void = ma
     },
 }
 
+data ParLowerTask {
+    ParLowerTask {
+        pltIdx: Int,
+        pltDef: Def,
+        pltForm: Form,
+    },
+}
+
+data ParLowerSnapshot {
+    ParLowerSnapshot {
+        plsGlobalVals: List String,
+        plsExterns: List (String, ExternDef),
+        plsTopDirect: List (String, String),
+        plsAdtReg: List (String, AdtInfo),
+        plsAdtNames: List String,
+        plsConceptReg: List (String, ParConceptSnap),
+        plsInstanceReg: List ParInstanceSnap,
+        plsConceptMethods: List (String, (String, Int)),
+        plsContractMode: ContractMode,
+        plsVerifiedFns: List String,
+    },
+}
+
+data ParLowerWorkerEnv {
+    ParLowerWorkerEnv {
+        plwGlobalValSet: Map String Bool,
+        plwExterns: Map String ExternDef,
+        plwTopDirect: Map String String,
+        plwAdtReg: Map String AdtInfo,
+        plwAdtNames: Vec String,
+        plwCtorMap: Map String (String, VariantInfo),
+        plwConceptReg: Map String ConceptInfo,
+        plwInstanceReg: List InstanceInfo,
+        plwSyms: SymTable,
+        plwInstanceByConcept: Map Int (List InstanceInfo),
+        plwConceptMethods: Map String (String, Int),
+        plwContractMode: ContractMode,
+        plwVerifiedFns: Map String Bool,
+    },
+}
+
+data ParLowerDefResult {
+    ParLowerDefResult {
+        pldIdx: Int,
+        pldErr: Option String,
+        pldFns: List (String, FunDef),
+        pldLifted: List (String, List String),
+        pldLiftedNames: List String,
+        pldGlobalVals: List GlobalValDef,
+    },
+}
+
+def resolveLowerMaxJobs(): Int =
+    match getEnv("SIDRA_JOBS") {
+        Some(raw) -> match parseInt(raw) {
+            Ok(n) if (n >= 1 && n <= 64) -> n,
+            _ -> {
+                let c = numCpu();
+                if (c < 1) 1 else if (c > 8) 8 else c
+            },
+        },
+        None -> {
+            let c = numCpu();
+            if (c < 1) 1 else if (c > 8) 8 else c
+        },
+    }
+
+def buildParLowerSnapshot(ctx: KCtx): ParLowerSnapshot = {
+    let externsRev = cell Nil;
+    forEach(vecToList(mapKeys(ctx.kExterns)), k ->
+        forEach(mapGet(ctx.kExterns, k), v -> externsRev <- Cons((k, v), @externsRev))
+    );
+    let topDirRev = cell Nil;
+    forEach(vecToList(mapKeys(ctx.kTopDirect)), k ->
+        forEach(mapGet(ctx.kTopDirect, k), v -> topDirRev <- Cons((k, v), @topDirRev))
+    );
+    let adtRev = cell Nil;
+    forEach(vecToList(mapKeys(ctx.kAdtReg)), k ->
+        forEach(mapGet(ctx.kAdtReg, k), v -> adtRev <- Cons((k, v), @adtRev))
+    );
+    let conceptRev = cell Nil;
+    forEach(vecToList(mapKeys(ctx.kConceptReg)), k ->
+        forEach(mapGet(ctx.kConceptReg, k), (ci: ConceptInfo) -> {
+            let implsRev = cell Nil;
+            forEach(vecToList(mapKeys(ci.defaultImpls)), mk ->
+                forEach(mapGet(ci.defaultImpls, mk), mf -> implsRev <- Cons((mk, mf), @implsRev))
+            );
+            conceptRev <- Cons((k, ParConceptSnap {
+                pcsName: ci.conceptName,
+                pcsTypeParams: ci.typeParams,
+                pcsParamKinds: ci.paramKinds,
+                pcsSuperclasses: ci.superclasses,
+                pcsFundeps: ci.fundeps,
+                pcsMethods: ci.methods,
+                pcsDefaultImpls: listRev(@implsRev),
+            }), @conceptRev)
+        })
+    );
+    let instsRev = cell Nil;
+    forEach(ctx.kInstanceReg, (ii: InstanceInfo) -> {
+        let mRev = cell Nil;
+        forEach(vecToList(mapKeys(ii.methodImpls)), mk ->
+            forEach(mapGet(ii.methodImpls, mk), mv -> mRev <- Cons((mk, mv), @mRev))
+        );
+        instsRev <- Cons(ParInstanceSnap {
+            pinsConceptName: ii.conceptName,
+            pinsTypeParams: ii.typeParams,
+            pinsConstraints: ii.constraints,
+            pinsTargetTypes: ii.targetTypes,
+            pinsMethodImpls: listRev(@mRev),
+        }, @instsRev)
+    });
+    let cmRev = cell Nil;
+    forEach(vecToList(mapKeys(ctx.kConceptMethods)), k ->
+        forEach(mapGet(ctx.kConceptMethods, k), v -> cmRev <- Cons((k, v), @cmRev))
+    );
+    ParLowerSnapshot {
+        plsGlobalVals: vecToList(mapKeys(ctx.kGlobalValSet)),
+        plsExterns: listRev(@externsRev),
+        plsTopDirect: listRev(@topDirRev),
+        plsAdtReg: listRev(@adtRev),
+        plsAdtNames: vecToList(ctx.kAdtNames),
+        plsConceptReg: listRev(@conceptRev),
+        plsInstanceReg: listRev(@instsRev),
+        plsConceptMethods: listRev(@cmRev),
+        plsContractMode: ctx.kContractMode,
+        plsVerifiedFns: vecToList(mapKeys(ctx.kVerifiedFns)),
+    }
+}
+
+def initParLowerWorkerEnv(snap: ParLowerSnapshot): ParLowerWorkerEnv = {
+    let globalValSet: Map String Bool = mapWithCapacity(listLen(snap.plsGlobalVals) + 16);
+    forEach(snap.plsGlobalVals, k -> mapInsert(globalValSet, k, true));
+    let externs: Map String ExternDef = mapWithCapacity(listLen(snap.plsExterns) + 16);
+    forEach(snap.plsExterns, kv -> { let (k, v) = kv; mapInsert(externs, k, v) });
+    let topDirect: Map String String = mapWithCapacity(listLen(snap.plsTopDirect) + 16);
+    forEach(snap.plsTopDirect, kv -> { let (k, v) = kv; mapInsert(topDirect, k, v) });
+    let adtReg: Map String AdtInfo = mapWithCapacity(listLen(snap.plsAdtReg) + 16);
+    forEach(snap.plsAdtReg, kv -> { let (k, v) = kv; mapInsert(adtReg, k, v) });
+    let adtNames: Vec String = vecNew();
+    let ctorMap: Map String (String, VariantInfo) = mapWithCapacity(128);
+    forEach(snap.plsAdtNames, adtName -> {
+        vecPush(adtNames, adtName);
+        forEach(mapGet(adtReg, adtName), ainfo ->
+            forEach(ainfo.variants, (vi: VariantInfo) -> mapInsert(ctorMap, vi.vname, (adtName, vi)))
+        )
+    });
+    let conceptReg: Map String ConceptInfo = mapWithCapacity(listLen(snap.plsConceptReg) + 16);
+    forEach(snap.plsConceptReg, kv -> {
+        let (k, cs) = kv;
+        let dimpls: Map String Form = mapNew();
+        forEach(cs.pcsDefaultImpls, mv -> { let (mk, mf) = mv; mapInsert(dimpls, mk, mf) });
+        mapInsert(conceptReg, k, MkConceptInfo {
+            conceptName: cs.pcsName,
+            typeParams: cs.pcsTypeParams,
+            paramKinds: cs.pcsParamKinds,
+            superclasses: cs.pcsSuperclasses,
+            fundeps: cs.pcsFundeps,
+            methods: cs.pcsMethods,
+            defaultImpls: dimpls,
+        })
+    });
+    let instRegRev = cell Nil;
+    forEach(snap.plsInstanceReg, (isnap: ParInstanceSnap) -> {
+        let mimpls: Map String String = mapNew();
+        forEach(isnap.pinsMethodImpls, mv -> { let (mk, mn) = mv; mapInsert(mimpls, mk, mn) });
+        instRegRev <- Cons(MkInstanceInfo {
+            conceptName: isnap.pinsConceptName,
+            typeParams: isnap.pinsTypeParams,
+            constraints: isnap.pinsConstraints,
+            targetTypes: isnap.pinsTargetTypes,
+            methodImpls: mimpls,
+        }, @instRegRev)
+    });
+    let instReg = listRev(@instRegRev);
+    let syms = symTableNew();
+    let instByConcept: Map Int (List InstanceInfo) = mapWithCapacity(64);
+    forEach(listRev(instReg), (inst: InstanceInfo) -> {
+        let cid = symIntern(syms, inst.conceptName);
+        let existing = match mapGet(instByConcept, cid) {
+            Some(xs) -> xs,
+            None -> Nil,
+        };
+        mapInsert(instByConcept, cid, Cons(inst, existing))
+    });
+    let conceptMethods: Map String (String, Int) = mapWithCapacity(listLen(snap.plsConceptMethods) + 16);
+    forEach(snap.plsConceptMethods, kv -> { let (k, v) = kv; mapInsert(conceptMethods, k, v) });
+    let verifiedFns: Map String Bool = mapWithCapacity(listLen(snap.plsVerifiedFns) + 16);
+    forEach(snap.plsVerifiedFns, k -> mapInsert(verifiedFns, k, true));
+    ParLowerWorkerEnv {
+        plwGlobalValSet: globalValSet,
+        plwExterns: externs,
+        plwTopDirect: topDirect,
+        plwAdtReg: adtReg,
+        plwAdtNames: adtNames,
+        plwCtorMap: ctorMap,
+        plwConceptReg: conceptReg,
+        plwInstanceReg: instReg,
+        plwSyms: syms,
+        plwInstanceByConcept: instByConcept,
+        plwConceptMethods: conceptMethods,
+        plwContractMode: snap.plsContractMode,
+        plwVerifiedFns: verifiedFns,
+    }
+}
+
+def parLowerOneDef(wEnv: ParLowerWorkerEnv, task: ParLowerTask): ParLowerDefResult = {
+    let d = task.pltDef;
+    let f = task.pltForm;
+    let wCtx = MkKCtx {
+        kCount: cell 0,
+        kCurrentFn: cell d.ident,
+        kLocalEnv: cell Nil,
+        kLocalDirect: cell Nil,
+        kPolyLifted: cell Nil,
+        kLocalRenames: cell Nil,
+        kGlobalFns: mapNew(),
+        kAllFnNames: vecNew(),
+        kGlobalValsRev: cell Nil,
+        kGlobalValSet: wEnv.plwGlobalValSet,
+        kExterns: wEnv.plwExterns,
+        kExternNamesRev: cell Nil,
+        kTopDirect: wEnv.plwTopDirect,
+        kLiftedClosures: mapNew(),
+        kLiftedFnSet: mapNew(),
+        kAdtReg: wEnv.plwAdtReg,
+        kAdtNames: wEnv.plwAdtNames,
+        kCtorMap: wEnv.plwCtorMap,
+        kConceptReg: wEnv.plwConceptReg,
+        kInstanceReg: wEnv.plwInstanceReg,
+        kSyms: wEnv.plwSyms,
+        kInstanceByConcept: wEnv.plwInstanceByConcept,
+        kConceptMethods: wEnv.plwConceptMethods,
+        kContractMode: wEnv.plwContractMode,
+        kVerifiedFns: wEnv.plwVerifiedFns,
+        kOrigFnNames: mapNew(),
+        kInstantiatedPoly: mapNew(),
+        kUnseededPolyRev: cell Nil,
+        kErr: cell None,
+    };
+    match f.node {
+        ExAbs(ps, _, bd) -> {
+            let (lps, _, lbd) = transLambda(wCtx, ps, bd, false);
+            let _ = defineFn(wCtx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
+            ()
+        },
+        ExVar(targetNm) if (isPolyFnAliasForm(f)) ->
+            lowerPolyFnAliasDef(wCtx, d, f, targetNm),
+        _ -> {
+            let initTerm = transformForm(wCtx, f);
+            wCtx.kGlobalValsRev <- Cons(MkGlobalValDef {
+                gvName: d.ident,
+                gvSpan: d.dpos,
+                gvTy: schemeBody(f.ty),
+                gvInit: initTerm,
+            }, @wCtx.kGlobalValsRev)
+        },
+    };
+    let fnsRev = cell Nil;
+    forEach(wCtx.kAllFnNames, fnm ->
+        forEach(mapGet(wCtx.kGlobalFns, fnm), fd -> fnsRev <- Cons((fnm, fd), @fnsRev))
+    );
+    let liftedRev = cell Nil;
+    forEach(vecToList(mapKeys(wCtx.kLiftedClosures)), p ->
+        forEach(mapGet(wCtx.kLiftedClosures, p), cs -> liftedRev <- Cons((p, cs), @liftedRev))
+    );
+    ParLowerDefResult {
+        pldIdx: task.pltIdx,
+        pldErr: @wCtx.kErr,
+        pldFns: listRev(@fnsRev),
+        pldLifted: listRev(@liftedRev),
+        pldLiftedNames: vecToList(mapKeys(wCtx.kLiftedFnSet)),
+        pldGlobalVals: listRev(@wCtx.kGlobalValsRev),
+    }
+}
+
+def parLowerSplitChunks(tasks: List ParLowerTask, chunkSz: Int): List (List ParLowerTask) = {
+    let chunksRev: Cell (List (List ParLowerTask)) = cell Nil;
+    let curRev: Cell (List ParLowerTask) = cell Nil;
+    let curLen = cell 0;
+    forEach(tasks, t -> {
+        curRev <- Cons(t, @curRev);
+        curLen <- @curLen + 1;
+        if (@curLen >= chunkSz) {
+            chunksRev <- Cons(listRev(@curRev), @chunksRev);
+            curRev <- Nil;
+            curLen <- 0
+        }
+    });
+    match @curRev {
+        Nil -> (),
+        xs -> chunksRev <- Cons(listRev(xs), @chunksRev),
+    };
+    listRev(@chunksRev)
+}
+
+def parLowerTopForms(ctx: KCtx, tasks: List ParLowerTask, maxJobs: Int): Void = {
+    let nTasks = listLen(tasks);
+    let snap = buildParLowerSnapshot(ctx);
+    let maxW = if (maxJobs > 8) 8 else maxJobs;
+    let byWork = (nTasks + 15) / 16;
+    let effWorkers = if (byWork < maxW) byWork else maxW;
+    let targetChunks = effWorkers * 6;
+    let rawChunkSz = nTasks / targetChunks;
+    let chunkSz = if (rawChunkSz < 16) 16 else if (rawChunkSz > 64) 64 else rawChunkSz;
+    let chunks = parLowerSplitChunks(tasks, chunkSz);
+    let nChunks = listLen(chunks);
+    let workers = if (effWorkers > nChunks) nChunks else effWorkers;
+    let reqCh = chanUnbounded();
+    let resCh = chanUnbounded();
+    forEach(chunks, ch -> { let _ = chanSend(reqCh, ch); () });
+    chanClose(reqCh);
+    let workerTasksRev: Cell (List (Task Void)) = cell Nil;
+    let pinsRev = cell Nil;
+    let wi = cell 0;
+    while (@wi < workers) {
+        let t = spawn(() -> {
+            let wEnv = initParLowerWorkerEnv(snap);
+            let running = cell true;
+            while (@running) {
+                match chanRecv(reqCh) {
+                    None -> running <- false,
+                    Some(chunk) -> {
+                        let outRev: Cell (List ParLowerDefResult) = cell Nil;
+                        forEach(chunk, task -> outRev <- Cons(parLowerOneDef(wEnv, task), @outRev));
+                        let _ = chanSend(resCh, listRev(@outRev));
+                        ()
+                    },
+                }
+            }
+        });
+        let tp = gcPin(t);
+        pinsRev <- Cons(tp, @pinsRev);
+        workerTasksRev <- Cons(t, @workerTasksRev);
+        wi <- @wi + 1
+    };
+    let results: MutArray (Option ParLowerDefResult) = arrayNew(nTasks, None);
+    let doneChunks = cell 0;
+    while (@doneChunks < nChunks) {
+        match chanRecv(resCh) {
+            Some(chunkRes) -> {
+                forEach(chunkRes, (r: ParLowerDefResult) -> arraySet(results, r.pldIdx, Some(r)));
+                doneChunks <- @doneChunks + 1
+            },
+            None -> doneChunks <- nChunks,
+        }
+    };
+    let _ = waitAll(listRev(@workerTasksRev));
+    forEach(@pinsRev, p -> gcUnpin(p));
+    chanClose(resCh);
+    let i = cell 0;
+    while (@i < nTasks) {
+        let idx = @i;
+        forEach(arrayGet(results, idx), (r: ParLowerDefResult) -> {
+            match (@ctx.kErr, r.pldErr) {
+                (None, Some(e)) -> ctx.kErr <- Some(e),
+                _ -> (),
+            };
+            forEach(r.pldFns, pair -> {
+                let (fnm, fd) = pair;
+                if (!mapContains(ctx.kGlobalFns, fnm)) {
+                    mapInsert(ctx.kGlobalFns, fnm, fd);
+                    vecPush(ctx.kAllFnNames, fnm)
+                }
+            });
+            forEach(r.pldLifted, pair -> {
+                let (p, cs) = pair;
+                mapInsert(ctx.kLiftedClosures, p, cs)
+            });
+            forEach(r.pldLiftedNames, cn -> mapInsert(ctx.kLiftedFnSet, cn, true));
+            forEach(r.pldGlobalVals, gv -> ctx.kGlobalValsRev <- Cons(gv, @ctx.kGlobalValsRev))
+        });
+        i <- idx + 1
+    }
+}
+
 pub def lowerToCoreOptModeCompact(inf: InferOutput, runEscape: Bool, runInline: Bool, compactOpt: Bool, contractMode: String): Result CoreProgram String =
     lowerToCoreInternal(inf, if (runEscape) 2 else 0, runInline, compactOpt, contractMode, false)
 
@@ -344,32 +724,55 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: Int, runInline: Bool, comp
         _ -> (),
     });
 
-    // Convert each top-level `ItForm`
-    forEach(inf.defs, (d: Def) -> match d.item {
-        ItForm(f) -> {
-            ctx.kCurrentFn <- d.ident;
-            ctx.kCount <- 0;
-            match f.node {
-                ExAbs(ps, _, bd) -> {
-                    let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
-                    let _ = defineFn(ctx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
-                    ()
+    // Convert each top-level `ItForm` (parallel across workers when disjoint & multi-core)
+    let maxLowerJobs = resolveLowerMaxJobs();
+    let canParLower = cell (maxLowerJobs > 1);
+    let parLowerTasksRev: Cell (List ParLowerTask) = cell Nil;
+    let parLowerIdx = cell 0;
+    if (@canParLower) {
+        let seenIdent: Map String Bool = mapWithCapacity(nDefs + 16);
+        forEach(inf.defs, (d: Def) -> if (@canParLower) match d.item {
+            ItForm(f) ->
+                if (mapContains(seenIdent, d.ident) || strContains(d.ident, ".inner.closure.")) {
+                    canParLower <- false
+                } else {
+                    mapInsert(seenIdent, d.ident, true);
+                    let idx = @parLowerIdx;
+                    parLowerIdx <- idx + 1;
+                    parLowerTasksRev <- Cons(ParLowerTask { pltIdx: idx, pltDef: d, pltForm: f }, @parLowerTasksRev)
                 },
-                ExVar(targetNm) if (isPolyFnAliasForm(f)) ->
-                    lowerPolyFnAliasDef(ctx, d, f, targetNm),
-                _ -> {
-                    let initTerm = transformForm(ctx, f);
-                    ctx.kGlobalValsRev <- Cons(MkGlobalValDef {
-                        gvName: d.ident,
-                        gvSpan: d.dpos,
-                        gvTy: schemeBody(f.ty),
-                        gvInit: initTerm,
-                    }, @ctx.kGlobalValsRev)
-                },
-            }
-        },
-        _ -> (),
-    });
+            _ -> (),
+        })
+    };
+    if (@canParLower && @parLowerIdx >= 64) {
+        parLowerTopForms(ctx, listRev(@parLowerTasksRev), maxLowerJobs)
+    } else {
+        forEach(inf.defs, (d: Def) -> match d.item {
+            ItForm(f) -> {
+                ctx.kCurrentFn <- d.ident;
+                ctx.kCount <- 0;
+                match f.node {
+                    ExAbs(ps, _, bd) -> {
+                        let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
+                        let _ = defineFn(ctx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
+                        ()
+                    },
+                    ExVar(targetNm) if (isPolyFnAliasForm(f)) ->
+                        lowerPolyFnAliasDef(ctx, d, f, targetNm),
+                    _ -> {
+                        let initTerm = transformForm(ctx, f);
+                        ctx.kGlobalValsRev <- Cons(MkGlobalValDef {
+                            gvName: d.ident,
+                            gvSpan: d.dpos,
+                            gvTy: schemeBody(f.ty),
+                            gvInit: initTerm,
+                        }, @ctx.kGlobalValsRev)
+                    },
+                }
+            },
+            _ -> (),
+        })
+    };
 
     match @ctx.kErr {
         Some(emsg) -> Err(emsg),
