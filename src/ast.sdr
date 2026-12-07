@@ -5,7 +5,7 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap}
 use std.control.{Foldable, forEach, foldl, any}
 use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
-use std.str.strJoin
+use std.str.{strJoin, intToStr}
 
 pub data Span {
     MkSpan { fileId: Int, start: Int, end: Int },
@@ -33,6 +33,7 @@ pub def isPublicVis(v: Visibility): Bool = match v {
 pub data Type {
     TyVoid,
     TyVar(String),
+    TyFresh(Int),
     TyCon(String),
     TyArr(Type, List Type, Type),
     TyTuple(List Type),
@@ -41,6 +42,123 @@ pub data Type {
 
 pub def isModeVarName(v: String): Bool =
     strLen(v) >= 3 && strByteAt(v, 0) == 46 && strByteAt(v, 1) == 36 && strByteAt(v, 2) == 109
+
+pub def freshSlotIsMode(slot: Int): Bool = (slot & 1) != 0
+
+pub def freshSlotName(slot: Int): String =
+    if ((slot & 1) != 0) ".$m" + intToStr(slot >> 1)
+    else "." + intToStr(slot >> 1)
+
+def parseFreshDigitsLoop(name: String, n: Int, i: Int, acc: Int, modeBit: Int): Int =
+    if (i >= n) (acc * 2) + modeBit
+    else {
+        let b = strByteAt(name, i);
+        if (b < 48 || b > 57) -1
+        else {
+            let d = b - 48;
+            // Max safe N such that (N * 2) + 1 <= INT64_MAX (9223372036854775807) is 4611686018427387903.
+            if (acc > 461168601842738790 || (acc == 461168601842738790 && d > 3)) -1
+            else parseFreshDigitsLoop(name, n, i + 1, acc * 10 + d, modeBit)
+        }
+    }
+
+// Fast bijection for canonical fresh tyvars `.<N>` -> `2*N` and `.$m<N>` -> `2*N + 1`
+// across the full Int64-encodable range `1..4611686018427387903`.
+// Any non-canonical or out-of-range name returns `-1`.
+pub def parseFreshTyVarSlot(name: String): Int = {
+    let n = strLen(name);
+    if (n < 2 || strByteAt(name, 0) != 46) -1
+    else {
+        let isMode = n >= 4 && strByteAt(name, 1) == 36 && strByteAt(name, 2) == 109;
+        let start = if (isMode) 3 else 1;
+        if (start >= n) -1
+        else {
+            let d0 = strByteAt(name, start);
+            if (d0 < 49 || d0 > 57) -1
+            else parseFreshDigitsLoop(name, n, start + 1, d0 - 48, if (isMode) 1 else 0)
+        }
+    }
+}
+
+pub def hasAnyTypeVar(ty: Type): Bool = match ty {
+    TyVoid -> false,
+    TyCon(_) -> false,
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyComp(b, a) -> hasAnyTypeVar(b) || hasAnyTypeVar(a),
+    TyTuple(es) -> any(es, hasAnyTypeVar),
+    TyArr(m, ps, r) -> hasAnyTypeVar(m) || any(ps, hasAnyTypeVar) || hasAnyTypeVar(r),
+}
+
+def materializeFreshListOpt(tyList: List Type, bound: List String): Option (List Type) = {
+    let cur = cell tyList;
+    let rev: Cell (List Type) = cell Nil;
+    let changed = cell false;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(t, rest) -> {
+                cur <- rest;
+                match materializeFreshOpt(t, bound) {
+                    Some(t2) -> { changed <- true; rev <- Cons(t2, @rev) },
+                    None -> rev <- Cons(t, @rev),
+                }
+            },
+            Nil -> (),
+        }
+    };
+    if (@changed) Some(listRev(@rev)) else None
+}
+
+def materializeFreshOpt(ty: Type, bound: List String): Option Type = match ty {
+    TyVoid -> None,
+    TyCon(_) -> None,
+    TyVar(_) -> None,
+    TyFresh(slot) -> {
+        let nm = freshSlotName(slot);
+        if (listContainsStr(bound, nm)) Some(TyVar(nm)) else None
+    },
+    TyComp(b, a) -> match (materializeFreshOpt(b, bound), materializeFreshOpt(a, bound)) {
+        (None, None) -> None,
+        (Some(b2), None) -> Some(TyComp(b2, a)),
+        (None, Some(a2)) -> Some(TyComp(b, a2)),
+        (Some(b2), Some(a2)) -> Some(TyComp(b2, a2)),
+    },
+    TyTuple(es) -> match materializeFreshListOpt(es, bound) {
+        Some(es2) -> Some(TyTuple(es2)),
+        None -> None,
+    },
+    TyArr(m, ps, r) -> {
+        let mo = materializeFreshOpt(m, bound);
+        let pso = materializeFreshListOpt(ps, bound);
+        let ro = materializeFreshOpt(r, bound);
+        match (mo, pso, ro) {
+            (None, None, None) -> None,
+            _ -> Some(TyArr(
+                match mo { Some(x) -> x, None -> m },
+                match pso { Some(x) -> x, None -> ps },
+                match ro { Some(x) -> x, None -> r }
+            )),
+        }
+    },
+}
+
+// Convert any `TyFresh(slot)` quantified by `bound` into `TyVar(freshSlotName(slot))`
+// so `ScmPoly` / `ScmPolyConstrained` bound variables are always `TyVar(String)`.
+pub def materializeFreshVarsInType(bound: List String, ty: Type): Type = match bound {
+    Nil -> ty,
+    _ -> match materializeFreshOpt(ty, bound) {
+        Some(t2) -> t2,
+        None -> ty,
+    },
+}
+
+pub def materializeFreshVarsInConstraints(bound: List String, cs: List ConstraintSpec): List ConstraintSpec = match bound {
+    Nil -> cs,
+    _ -> listMap(cs, (c: ConstraintSpec) -> match materializeFreshListOpt(c.typeArgs, bound) {
+        Some(as2) -> MkConstraint { conceptName: c.conceptName, typeArgs: as2 },
+        None -> c,
+    }),
+}
 
 pub data ConstraintSpec {
     MkConstraint { conceptName: String, typeArgs: List Type },
@@ -139,6 +257,7 @@ def collectFtvOrderedList(ts: List Type, acc: List String): List String = match 
 
 pub def collectFtvOrdered(ty: Type, acc: List String): List String = match ty {
     TyVar(v) -> addUniqueStr(acc, v),
+    TyFresh(slot) -> addUniqueStr(acc, freshSlotName(slot)),
     TyArr(m, ps, r) -> collectFtvOrdered(r, collectFtvOrderedList(ps, collectFtvOrdered(m, acc))),
     TyTuple(es) -> collectFtvOrderedList(es, acc),
     TyComp(b, a) -> collectFtvOrdered(a, collectFtvOrdered(b, acc)),
@@ -206,6 +325,7 @@ pub def extractLabelTypeName(name: String): Option String =
 pub def typeToString(ty: Type): String = match ty {
     TyVoid -> "Void",
     TyVar(v) -> v,
+    TyFresh(slot) -> freshSlotName(slot),
     TyCon(n) -> match extractLabelTypeName(n) {
         Some(lbl) -> "\"" + lbl + "\"",
         None -> n,
@@ -297,11 +417,24 @@ def needsCompArgParens(ty: Type): Bool = match ty {
     _ -> false,
 }
 
+def stripRigDisplayPrefix(v: String): String = {
+    let n = strLen(v);
+    if (n > 6 && strByteAt(v, 0) == 36 && strByteAt(v, 1) == 114 && strByteAt(v, 2) == 105 && strByteAt(v, 3) == 103 && strByteAt(v, 4) == 95) {
+        let i = cell 5;
+        while (@i < n && strByteAt(v, @i) >= 48 && strByteAt(v, @i) <= 57) {
+            i <- @i + 1
+        };
+        if (@i > 5 && @i + 1 < n && strByteAt(v, @i) == 95) strSlice(v, @i + 1, n)
+        else v
+    } else v
+}
+
 pub def prettyType(ty: Type): String = match ty {
     TyVoid -> "Void",
     TyVar(v) ->
         if (strLen(v) > 0 && strByteAt(v, 0) == 46) "_"
-        else v,
+        else stripRigDisplayPrefix(v),
+    TyFresh(_) -> "_",
     TyCon(n) -> prettySymbolName(n),
     TyTuple(es) -> "(" + strJoin(listMap(es, prettyType), ", ") + ")",
     TyArr(_, ps, r) -> "(" + strJoin(listMap(ps, prettyType), ", ") + ") -> " + prettyType(r),
@@ -312,7 +445,10 @@ pub def prettyType(ty: Type): String = match ty {
 
 pub def typesEqual(a: Type, b: Type): Bool = match (a, b) {
     (TyVoid, TyVoid) -> true,
+    (TyFresh(x), TyFresh(y)) -> x == y,
     (TyVar(x), TyVar(y)) -> x == y,
+    (TyFresh(s), TyVar(v)) -> parseFreshTyVarSlot(v) == s,
+    (TyVar(v), TyFresh(s)) -> parseFreshTyVarSlot(v) == s,
     (TyCon(x), TyCon(y)) -> x == y,
     (TyComp(b1, a1), TyComp(b2, a2)) -> typesEqual(b1, b2) && typesEqual(a1, a2),
     (TyTuple(es1), TyTuple(es2)) -> typeListsEqual(es1, es2),

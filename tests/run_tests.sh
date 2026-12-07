@@ -19747,6 +19747,7 @@ rm -rf "$T80_UNIT"
 mkdir -p "$T80_UNIT/src/infer"
 cp src/ast.sdr "$T80_UNIT/src/ast.sdr"
 cp src/diag.sdr "$T80_UNIT/src/diag.sdr"
+cp src/sym.sdr "$T80_UNIT/src/sym.sdr"
 cp src/infer/unify.sdr "$T80_UNIT/src/infer/unify.sdr"
 cat > "$T80_UNIT/src/parser.sdr" << 'EOF'
 use ast.{Scheme, ScmMono, TyVoid}
@@ -23119,6 +23120,1248 @@ EOF
 fi
 
 echo "PASS [p42_incremental_sdri_and_crosswt]: .sdri per-module check, dev CGU fast-path, racy-mtime guard, soundness & cross-worktree cache verified"
+PASS=$((PASS + 1))
+
+# 90. P4.3 TyFresh(Int), O(N) Pass 6 Generalization & SymId Interning
+echo "=== Section 90: P4.3 TyFresh(Int), O(N) Pass 6 & SymId Interning ==="
+T89_ROOT="$TMP_DIR/t89_p43"
+mkdir -p "$T89_ROOT"
+
+# Case A: End-to-end semantic test (mode-polymorphic ADT instance, FunDeps, UIP,
+# nested ExLet/ExField deferred zonking, and chained/recursive unannotated defs)
+cat > "$T89_ROOT/p43_infer.sdr" << 'EOF'
+use std.str.{intToStr}
+
+data Wrap a { Wrap { unwrap: a, fnHold: Int -> a } }
+data Box { Box { inner: Inner } }
+data Inner { Inner { val: Int } }
+
+concept Extract c v | c -> v {
+    def extract(x: c): v
+}
+
+instance Extract (Wrap Int) Int {
+    def extract(w) = w.unwrap + w.fnHold(10)
+}
+
+concept Tag a b {
+    def tagVal(x: a): b
+}
+
+instance Tag Bool Int {
+    def tagVal(b) = if (b) 7 else 3
+}
+
+// Forward-referenced & mutually dependent unannotated defs (tests O(N) Pass 6 watched-slot tracker)
+def unannTop(x) = unannMid(x) + 1
+def unannMid(y) = unannLeaf(y) * 2
+def unannLeaf(z) = z + 5
+
+def nestedLetAndField(b: Box): Int = {
+    let a = b.inner;
+    let c = a.val;
+    let localPoly = x -> x;
+    let d = localPoly(c);
+    let e = localPoly(d + 1);
+    e
+}
+
+def main(): Void = {
+    let w = Wrap { unwrap: 12, fnHold: n -> n * 3 };
+    let r1 = extract(w);
+    let r2 = tagVal(true);
+    let r3 = unannTop(4);
+    let r4 = nestedLetAndField(Box { inner: Inner { val: 8 } });
+    printLn(intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3) + ":" + intToStr(r4))
+}
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_infer$EXE_EXT" "$T89_ROOT/p43_infer.sdr"
+assert_eq "p43_infer_semantics" "42:7:19:9" "$("$T89_ROOT/p43_infer$EXE_EXT")"
+
+# Case B: Occurs check (infinite type) with TyFresh(Int)
+cat > "$T89_ROOT/p43_occurs.sdr" << 'EOF'
+def bad(x) = x(x)
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_occurs.sdr" >"$T89_ROOT/occurs.out" 2>&1; then
+    echo "FAIL [p43_tyfresh_occurs_check]: expected occurs check error, but check succeeded" >&2
+    exit 1
+fi
+if ! grep -q "Infinite type" "$T89_ROOT/occurs.out"; then
+    echo "FAIL [p43_tyfresh_occurs_check]: expected 'Infinite type', got:" >&2
+    cat "$T89_ROOT/occurs.out" >&2
+    exit 1
+fi
+
+# Case C: Deprecated symbol fast-dispatch parity (deprecated symbols warn; non-deprecated with matching 2-char prefix don't)
+cat > "$T89_ROOT/p43_dep.sdr" << 'EOF'
+def bitHelper(x: Int): Int = x + 1
+def stateVal(x: Int): Int = bitHelper(x)
+def main(): Void = {
+    let _ = eq(stateVal(1), 2);
+    let _ = bitAnd(3, 1);
+    ()
+}
+EOF
+T89_DEP_OUT="$("$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_dep.sdr" 2>&1)"
+if ! printf "%s\n" "$T89_DEP_OUT" | grep -q "'eq' is deprecated" || ! printf "%s\n" "$T89_DEP_OUT" | grep -q "'bitAnd' is deprecated"; then
+    echo "FAIL [p43_deprecated_hint_parity]: missing expected deprecation warnings" >&2
+    printf "%s\n" "$T89_DEP_OUT" >&2
+    exit 1
+fi
+if printf "%s\n" "$T89_DEP_OUT" | grep -q "'bitHelper'\|'stateVal'"; then
+    echo "FAIL [p43_deprecated_hint_parity]: unexpected warning on non-deprecated symbol" >&2
+    printf "%s\n" "$T89_DEP_OUT" >&2
+    exit 1
+fi
+
+# Case D: Astra R1 regressions — Pass 6 explicit-annot between unannotated forward refs,
+# generic ADT constructor expected-type propagation (Int32/Float32), >2M slot identity & overlapUnify
+cat > "$T89_ROOT/p43_pass6_blocker.sdr" << 'EOF'
+def getter() = later
+def touch: Int -> Void = x -> { let _ = later(x); () }
+def consume(): Bool = getter()(1)
+def later(x) = 42
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_pass6_blocker.sdr" >"$T89_ROOT/p43_blocker.out" 2>&1; then
+    echo "FAIL [p43_pass6_premature_gen]: expected type error for contradictory forward-ref return type" >&2
+    exit 1
+fi
+if ! grep -q "Bool\|Int" "$T89_ROOT/p43_blocker.out"; then
+    echo "FAIL [p43_pass6_premature_gen]: unexpected error output:" >&2
+    cat "$T89_ROOT/p43_blocker.out" >&2
+    exit 1
+fi
+
+# Astra R2 regressions: named tyvar bridging active unannotated placeholder (both orders + Bool positive case)
+cat > "$T89_ROOT/p43_named_bridge_1.sdr" << 'EOF'
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def touch: Int -> Void = x -> { let _ = later(x); () }
+def getter() = later
+def consume(): Bool = getter()(1)
+def later(x) = 42
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_named_bridge_1.sdr" >"$T89_ROOT/p43_named_1.out" 2>&1; then
+    echo "FAIL [p43_named_bridge_1]: expected type error when named tyvar bridges active placeholder" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_named_bridge_2.sdr" << 'EOF'
+def getter() = later
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def touch: Int -> Void = x -> { let _ = later(x); () }
+def consume(): Bool = getter()(1)
+def later(x) = 42
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_named_bridge_2.sdr" >"$T89_ROOT/p43_named_2.out" 2>&1; then
+    echo "FAIL [p43_named_bridge_2]: expected type error with getter first" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_named_bridge_ok.sdr" << 'EOF'
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def touch: Int -> Void = x -> { let _ = later(x); () }
+def getter() = later
+def consume(): Bool = getter()(1)
+def later(x) = x == 1
+def main(): Void = ()
+EOF
+"$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_named_bridge_ok.sdr" >/dev/null
+
+# Astra R3 regressions: read-only FTV query must NOT path-compress temporary FunDep `tsNamed` bindings into placeholders
+cat > "$T89_ROOT/p43_fundep_readonly_unsafe.sdr" << 'EOF'
+concept Fd k v | k -> v { def proj(x: k): v }
+instance Fd Int Int { def proj(x) = x }
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def getter() = later
+def (Fd k a, Fd k Int) => castAt(key: k, x: a): Int = x
+def consume(): Bool = getter()
+def later = 42
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_fundep_readonly_unsafe.sdr" >"$T89_ROOT/p43_fd_unsafe.out" 2>&1; then
+    echo "FAIL [p43_fundep_readonly_unsafe]: expected type error (Int vs Bool)" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_fundep_readonly_ok.sdr" << 'EOF'
+concept Fd k v | k -> v { def proj(x: k): v }
+instance Fd Int Int { def proj(x) = x }
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def (Fd k a, Fd k Int) => castAt(key: k, x: a): Int = x
+def later = true
+def main(): Void = { pin(0); printLn(if (later && castAt(1, 7) == 7) "ok" else "bad") }
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_fd_ok$EXE_EXT" "$T89_ROOT/p43_fundep_readonly_ok.sdr"
+assert_eq "p43_fundep_readonly_ok" "ok" "$("$T89_ROOT/p43_fd_ok$EXE_EXT")"
+
+# Astra R4 regressions: annotated def rigid type param `a` must save/restore any outer `tsNamed["a"]`
+cat > "$T89_ROOT/p43_named_scope_bad.sdr" << 'EOF'
+concept Fd k v | k -> v { def proj(x: k): v }
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def getter() = later
+def observe(): Int = { let _tmp: a = 42; getter() }
+def (Fd k a, Fd k Int) => castAt(key: k, x: a): Int = x
+def later = true
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_named_scope_bad.sdr" >"$T89_ROOT/p43_named_scope_bad.out" 2>&1; then
+    echo "FAIL [p43_named_scope_bad]: expected type error (Bool vs Int)" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_named_scope_ok.sdr" << 'EOF'
+concept Fd k v | k -> v { def proj(x: k): v }
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def getter() = later
+def observe(): Int = { let _tmp: a = 42; getter() }
+def (Fd k a, Fd k Int) => castAt(key: k, x: a): Int = x
+def later = 42
+def main(): Void = ()
+EOF
+"$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_named_scope_ok.sdr" >/dev/null
+
+# Astra R5 regressions: simultaneous outer tsNamed["a"] and rigid quantified param `a` must have distinct scoped identities
+cat > "$T89_ROOT/p43_rigid_alpha_bad.sdr" << 'EOF'
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def lock: Int -> Void = x -> { let _tmp: a = 42; () }
+def (Eq a) => pick(x: a): a = later
+def later = 42
+def main(): Void = if (pick(true)) () else ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_rigid_alpha_bad.sdr" >"$T89_ROOT/p43_rigid_alpha_bad.out" 2>&1; then
+    echo "FAIL [p43_rigid_alpha_bad]: expected rigid type param error for pick(x: a): a = later" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_rigid_alpha_ok.sdr" << 'EOF'
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def lock: Int -> Void = x -> { let _tmp: a = 42; () }
+def (Eq a) => pick(x: a): a = x
+def later = 42
+def main(): Void = printLn(if (pick(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_rigid_alpha_ok$EXE_EXT" "$T89_ROOT/p43_rigid_alpha_ok.sdr"
+assert_eq "p43_rigid_alpha_native" "ok" "$("$T89_ROOT/p43_rigid_alpha_ok$EXE_EXT")"
+
+# Astra R6 regressions: skolem escape via forward placeholder, post-def outer `a`, legal polymorphic forward call, clean diagnostic name
+cat > "$T89_ROOT/p43_rigid_escape.sdr" << 'EOF'
+def seed: Int -> Void = x -> { let _t: z = 0; () }
+def (Eq a) => pick(x: a): a = later
+def bind: Int -> Void = x -> { let _t: a = 42; () }
+def later = true
+def useIt(): Int = pick(0)
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_rigid_escape.sdr" >"$T89_ROOT/p43_rigid_escape.out" 2>&1; then
+    echo "FAIL [p43_rigid_escape]: expected rigid type parameter escape error" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_post_a.sdr" << 'EOF'
+def (Eq a) => ident(x: a): a = x
+def seed: Int -> Void = x -> { let _t: a = 42; () }
+def main(): Void = printLn(if (ident(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_post_a$EXE_EXT" "$T89_ROOT/p43_post_a.sdr"
+assert_eq "p43_post_a_native" "ok" "$("$T89_ROOT/p43_post_a$EXE_EXT")"
+cat > "$T89_ROOT/p43_legal_fwd.sdr" << 'EOF'
+def seed: Int -> Void = x -> { let _t: z = 0; () }
+def (Eq a) => pick(x: a): a = later(x)
+def later(y) = y
+def main(): Void = printLn(if (pick(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_legal_fwd$EXE_EXT" "$T89_ROOT/p43_legal_fwd.sdr"
+assert_eq "p43_legal_fwd_native" "ok" "$("$T89_ROOT/p43_legal_fwd$EXE_EXT")"
+cat > "$T89_ROOT/p43_rig_diag_name.sdr" << 'EOF'
+def seed: Int -> Void = x -> { let _t: z = 0; () }
+def (Eq a) => bad(x: a): Int = [x]
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_rig_diag_name.sdr" >"$T89_ROOT/p43_rig_diag.out" 2>&1; then
+    echo "FAIL [p43_rig_diag_name]: expected type error" >&2
+    exit 1
+fi
+if grep -q '\$rig_' "$T89_ROOT/p43_rig_diag.out"; then
+    echo "FAIL [p43_rig_diag_name]: internal \$rig_ leaked into diagnostic:" >&2
+    cat "$T89_ROOT/p43_rig_diag.out" >&2
+    exit 1
+fi
+
+# Astra R7 regressions: two distinct polymorphic defs sharing an unannotated forward polymorphic identity
+# (both same-name a/a and distinct-name a/b), while still rejecting same-def rigid collapse through a forward def
+cat > "$T89_ROOT/p43_shared_fwd_aa.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = later(x)
+def (Eq a) => second(x: a): a = later(x)
+def later(y) = y
+def main(): Void = printLn(if (first(true) && second(1) == 1) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_shared_fwd_aa$EXE_EXT" "$T89_ROOT/p43_shared_fwd_aa.sdr"
+assert_eq "p43_shared_fwd_aa_native" "ok" "$("$T89_ROOT/p43_shared_fwd_aa$EXE_EXT")"
+cat > "$T89_ROOT/p43_shared_fwd_ab.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = later(x)
+def (Eq b) => second(x: b): b = later(x)
+def later(y) = y
+def main(): Void = printLn(if (first(true) && second(1) == 1) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_shared_fwd_ab$EXE_EXT" "$T89_ROOT/p43_shared_fwd_ab.sdr"
+assert_eq "p43_shared_fwd_ab_native" "ok" "$("$T89_ROOT/p43_shared_fwd_ab$EXE_EXT")"
+cat > "$T89_ROOT/p43_same_def_collapse.sdr" << 'EOF'
+def (Eq a, Eq b) => bad(x: a, y: b): a = later(x, y)
+def later(u, v) = v
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_same_def_collapse.sdr" >"$T89_ROOT/p43_collapse.out" 2>&1; then
+    echo "FAIL [p43_same_def_collapse]: expected rigid type param collapse error" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_ctor_expected.sdr" << 'EOF'
+use std.str.{intToStr}
+
+data PosBox a { PosBox(a) }
+data RecBox a { RecBox { value: a } }
+
+def boxedPos(): PosBox Int32 = PosBox(1)
+def boxedRec(): RecBox Int32 = RecBox { value: 2 }
+def boxedF32(): PosBox Float32 = PosBox(1.5)
+
+def main(): Void = {
+    let a = match boxedPos() { PosBox(v) -> i32ToInt(v) };
+    let b = match boxedRec() { RecBox { value: v } -> i32ToInt(v) };
+    let c = match boxedF32() { PosBox(v) -> floatToInt(f32ToFloat(v) * 2.0) };
+    printLn(intToStr(a) + ":" + intToStr(b) + ":" + intToStr(c))
+}
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_ctor_expected$EXE_EXT" "$T89_ROOT/p43_ctor_expected.sdr"
+assert_eq "p43_ctor_expected_types" "1:2:3" "$("$T89_ROOT/p43_ctor_expected$EXE_EXT")"
+
+# Case E: SymTable + >2M fresh-slot identity + overlapUnify whitebox unit test
+T89_SYM="$T89_ROOT/sym_unit"
+mkdir -p "$T89_SYM/src/infer"
+cp src/sym.sdr "$T89_SYM/src/sym.sdr"
+cp src/ast.sdr "$T89_SYM/src/ast.sdr"
+cp src/diag.sdr "$T89_SYM/src/diag.sdr"
+cp src/infer/unify.sdr "$T89_SYM/src/infer/unify.sdr"
+cat > "$T89_SYM/src/parser.sdr" << 'EOF'
+use ast.{Scheme, ScmMono, TyVoid}
+pub def parseTypeSchemeFromStr(_: String): Scheme = ScmMono(TyVoid)
+EOF
+cat > "$T89_SYM/sidra.toml" << 'EOF'
+name = "t89_sym_unit"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T89_SYM/src/main.sdr" << 'EOF'
+use std.option.{Some, None}
+use std.result.{Ok, Err}
+use std.map.{mapNew}
+use std.str.{intToStr}
+use ast.{emptySpan, TyVar, TyFresh, TyCon, TyTuple, typesEqual}
+use sym.{symTableNew, symIntern, symLookupOrNeg, symResolve, symCount}
+use infer.unify.{
+    initInferCtx, freshVar, freshModeVar,
+    tySubstNew, tySubstWithCap, substGet, substGetSlot, substInsertSlot, substRemove, substLen,
+    unifyTypes, overlapUnify
+}
+
+def main(): Void = {
+    let st = symTableNew();
+    let a = symIntern(st, "Add");
+    let b = symIntern(st, "Eq");
+    let a2 = symIntern(st, "Add");
+    let miss = symLookupOrNeg(st, "Missing");
+    let hit = symLookupOrNeg(st, "Eq");
+
+    // >2,000,000 and >2,000,000,000 fresh var & mode var identity parity across dense/sparse TySubst
+    let ctx = initInferCtx();
+    ctx.unique <- 2000000;
+    let fv = freshVar(ctx);
+    let fm = freshModeVar(ctx);
+    ctx.unique <- 2000000000;
+    let fv2b = freshVar(ctx);
+    let eqHi = typesEqual(fv, TyVar(".2000001")) && typesEqual(fm, TyVar(".$m2000002")) && typesEqual(fv2b, TyVar(".2000000001"));
+    let denseSub = tySubstWithCap(8);
+    let sparseSub = tySubstNew();
+    let occursBad = match (
+        unifyTypes(denseSub, fv, TyTuple([TyVar(".2000001")]), emptySpan()),
+        unifyTypes(denseSub, fv2b, TyTuple([TyVar(".2000000001")]), emptySpan())
+    ) {
+        (Err(_), Err(_)) -> true,
+        _ -> false,
+    };
+    substInsertSlot(denseSub, 4000002, TyCon("Int"));
+    substInsertSlot(sparseSub, 4000005, TyCon("$Local"));
+    let rdOk = match (substGet(denseSub, ".2000001"), substGet(sparseSub, ".$m2000002")) {
+        (Some(TyCon("Int")), Some(TyCon("$Local"))) -> true,
+        _ -> false,
+    };
+    substRemove(denseSub, ".2000001");
+    substRemove(sparseSub, ".$m2000002");
+    let rmOk = match (substGetSlot(denseSub, 4000002), substGetSlot(sparseSub, 4000005)) {
+        (None, None) -> substLen(denseSub) == 0 && substLen(sparseSub) == 0,
+        _ -> false,
+    };
+    let ovOk = overlapUnify(mapNew(), TyFresh(2), TyVar(".1")) && overlapUnify(mapNew(), TyVar(".1"), TyFresh(2));
+
+    let flags =
+        (if (eqHi) "1" else "0")
+        + (if (occursBad) "1" else "0")
+        + (if (rdOk) "1" else "0")
+        + (if (rmOk) "1" else "0")
+        + (if (ovOk) "1" else "0");
+    printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(a2) + "|" + intToStr(miss) + "|" + intToStr(hit) + "|" + symResolve(st, b) + "|" + intToStr(symCount(st)) + "|" + flags)
+}
+EOF
+ABS_SIDRA_89="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_89="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+(cd "$T89_SYM" && "$ABS_SIDRA_89" build --dev --runtime "$ABS_RT_89" -o "$T89_ROOT/t89_sym$EXE_EXT")
+assert_eq "p43_sym_table_unit" "0|1|0|-1|1|Eq|2|11111" "$("$T89_ROOT/t89_sym$EXE_EXT")"
+
+"$SIDRA_BIN" --dev -e -o "$T89_ROOT/det1.ll" "$T89_ROOT/p43_infer.sdr"
+"$SIDRA_BIN" --dev -e -o "$T89_ROOT/det2.ll" "$T89_ROOT/p43_infer.sdr"
+if ! diff -u "$T89_ROOT/det1.ll" "$T89_ROOT/det2.ll" >/dev/null; then
+    echo "FAIL [p43_ir_determinism]: repeated emit-llvm runs produced different IR" >&2
+    exit 1
+fi
+
+
+# Case R8a: Cross-def shared polymorphic placeholder returning tuple (distinct rigid names)
+# Must map the canonical shared root back to each caller's own rigid param in Pass 7 so
+# monomorphization never sees a free type var from another def (`extractvalue { i1, i8 }`).
+cat > "$T89_ROOT/p43_r8_tuple.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = { let (v, _) = later(x); v }
+def (Eq b) => second(x: b): b = { let (_, v) = later(x); v }
+def later(x) = (x, x)
+def main(): Void = printLn(if (first(true) && second(7) == 7) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r8_tuple$EXE_EXT" "$T89_ROOT/p43_r8_tuple.sdr"
+assert_eq "p43_r8_tuple_native" "ok" "$("$T89_ROOT/p43_r8_tuple$EXE_EXT")"
+
+# Case R8b: 3-def chain sharing an unannotated forward tuple helper
+cat > "$T89_ROOT/p43_r8_tuple3.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = { let (v, _) = later(x); v }
+def (Eq b) => second(x: b): b = { let (_, v) = later(x); v }
+def (Eq c) => third(x: c): c = { let (v, _) = later(x); v }
+def later(x) = (x, x)
+def main(): Void = printLn(if (first(true) && second(7) == 7 && third("x") == "x") "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r8_tuple3$EXE_EXT" "$T89_ROOT/p43_r8_tuple3.sdr"
+assert_eq "p43_r8_tuple3_native" "ok" "$("$T89_ROOT/p43_r8_tuple3$EXE_EXT")"
+
+# Case R8c: 2-param distinct-vars forward helper shared across two callers with distinct param names
+cat > "$T89_ROOT/p43_r8_pair2.sdr" << 'EOF'
+def (Eq a, Eq b) => first(x: a, y: b): a = { let (u, _) = later(x, y); u }
+def (Eq c, Eq d) => second(x: c, y: d): d = { let (_, v) = later(x, y); v }
+def later(x, y) = (x, y)
+def main(): Void = printLn(if (first(true, 1) && second("a", 7) == 7) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r8_pair2$EXE_EXT" "$T89_ROOT/p43_r8_pair2.sdr"
+assert_eq "p43_r8_pair2_native" "ok" "$("$T89_ROOT/p43_r8_pair2$EXE_EXT")"
+
+# Case R8d: FunDep givenEqSub proves `a = b` inside `first` while sharing forward `later` with `second`
+cat > "$T89_ROOT/p43_r8_fd_shared.sdr" << 'EOF'
+concept Out k v | k -> v { def out(x: k): v }
+instance Out Int Bool { def out(x) = x == 1 }
+def (Out k a, Out k b) => first(key: k, x: a, y: b): a = later(x, y)
+def (Eq c) => second(x: c): c = later(x, x)
+def later(x, y) = y
+def main(): Void = printLn(if (first(1, false, true) && second(7) == 7) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r8_fd_shared$EXE_EXT" "$T89_ROOT/p43_r8_fd_shared.sdr"
+assert_eq "p43_r8_fd_shared_native" "ok" "$("$T89_ROOT/p43_r8_fd_shared$EXE_EXT")"
+
+# Case R9a: Two callers both spell their independent rigid param `a` and each constrains
+# a distinct parameter of a forward unannotated `later(x, y)`. Unrenaming `later`'s
+# generalized scheme must disambiguate `$rig_1_a` and `$rig_2_a` instead of collapsing to `[a, a]`.
+cat > "$T89_ROOT/p43_r9_pair_aa.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = { let _f = y -> later(x, y); x }
+def (Eq a) => second(x: a): a = { let _g = y -> later(y, x); x }
+def later(x, y) = (x, y)
+def main(): Void = { let (b, n) = later(true, 7); printLn(if (first(b) && second(n) == 7) "ok" else "bad") }
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r9_pair_aa$EXE_EXT" "$T89_ROOT/p43_r9_pair_aa.sdr"
+assert_eq "p43_r9_pair_aa_native" "ok" "$("$T89_ROOT/p43_r9_pair_aa$EXE_EXT")"
+
+# Case R9b: 3 independent callers all spelling `a`, constraining 3 distinct params of `later3`
+cat > "$T89_ROOT/p43_r9_triple_aaa.sdr" << 'EOF'
+def (Eq a) => f1(x: a): a = { let _k = (y, z) -> later3(x, y, z); x }
+def (Eq a) => f2(x: a): a = { let _k = (y, z) -> later3(y, x, z); x }
+def (Eq a) => f3(x: a): a = { let _k = (y, z) -> later3(y, z, x); x }
+def later3(x, y, z) = (x, y, z)
+def main(): Void = { let (b, n, s) = later3(true, 7, "ok"); printLn(if (f1(b) && f2(n) == 7) f3(s) else "bad") }
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r9_triple_aaa$EXE_EXT" "$T89_ROOT/p43_r9_triple_aaa.sdr"
+assert_eq "p43_r9_triple_aaa_native" "ok" "$("$T89_ROOT/p43_r9_triple_aaa$EXE_EXT")"
+
+# Case R10a: Nested polymorphic `let pair = (x, y) -> later(x, y)` before `later` when two earlier
+# callers both spell their rigid param `a`. `ExLet` binder `vd.vscm` must share the exact same
+# globally-injective foreign unrenaming as its RHS `v`.
+cat > "$T89_ROOT/p43_r10_local_aa.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = { let _f = y -> later(x, y); x }
+def (Eq a) => second(x: a): a = { let _g = y -> later(y, x); x }
+def test(): Bool = { let pair = (x, y) -> later(x, y); let (b, n) = pair(true, 7); b && n == 7 }
+def later(x, y) = (x, y)
+def main(): Void = printLn(if (test() && first(true) && second(7) == 7) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r10_local_aa$EXE_EXT" "$T89_ROOT/p43_r10_local_aa.sdr"
+assert_eq "p43_r10_local_aa_native" "ok" "$("$T89_ROOT/p43_r10_local_aa$EXE_EXT")"
+
+# Case R10b: Nested polymorphic `let pair = y -> ...` capturing outer rigid `x: a` while quantifying
+# a foreign `$rig_1_a` (also originally spelled `a`). Foreign `$rig_1_a` must map to `a$1` instead
+# of capturing `test`'s own `a`.
+cat > "$T89_ROOT/p43_r10_capture_aa.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = { let _g = y -> later(y, x); x }
+def (Eq a) => test(x: a): Bool = {
+    let pair = y -> { let _ = later(x, y); (x, y) };
+    let (v, n) = pair(7);
+    v == x && n == 7
+}
+def later(x, y) = (x, y)
+def main(): Void = printLn(if (test(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r10_capture_aa$EXE_EXT" "$T89_ROOT/p43_r10_capture_aa.sdr"
+assert_eq "p43_r10_capture_aa_native" "ok" "$("$T89_ROOT/p43_r10_capture_aa$EXE_EXT")"
+
+# Case R10c: Nested polymorphic `let pair = y -> ...` where outer rigid `x: a` appears ONLY in the
+# captured closure body (NOT in `pair`'s scheme `forall a$1. a$1 -> a$1`).
+cat > "$T89_ROOT/p43_r10_env_aa.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = { let _g = y -> later(y, x); x }
+def (Eq a) => test(x: a): Bool = {
+    let pair = y -> { let _ = later(x, y); if (x == x) y else y };
+    let n = pair(7);
+    n == 7
+}
+def later(x, y) = (x, y)
+def main(): Void = printLn(if (test(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r10_env_aa$EXE_EXT" "$T89_ROOT/p43_r10_env_aa.sdr"
+assert_eq "p43_r10_env_aa_native" "ok" "$("$T89_ROOT/p43_r10_env_aa$EXE_EXT")"
+
+# Case R11a/b: Plain-annotated `first(x: a): a` (no constraint, raw `TyVar("a")`) alongside
+# constrained `(Eq a) => test(x: a): Bool` (`$rig_1_a`). Escaping pre-existing raw `a` in `test`
+# to `a$raw` before restoring `$rig_1_a -> a` prevents capture in both tuple-return and body-only env cases.
+cat > "$T89_ROOT/p43_r11_plain_capture_aa.sdr" << 'EOF'
+def first(x: a): a = { let _g = y -> later(y, x); x }
+def (Eq a) => test(x: a): Bool = {
+    let pair = y -> { let _ = later(x, y); (x, y) };
+    let (v, n) = pair(7);
+    v == x && n == 7
+}
+def later(x, y) = (x, y)
+def main(): Void = printLn(if (test(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r11_plain_capture_aa$EXE_EXT" "$T89_ROOT/p43_r11_plain_capture_aa.sdr"
+assert_eq "p43_r11_plain_capture_aa_native" "ok" "$("$T89_ROOT/p43_r11_plain_capture_aa$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r11_plain_env_aa.sdr" << 'EOF'
+def first(x: a): a = { let _g = y -> later(y, x); x }
+def (Eq a) => test(x: a): Bool = {
+    let pair = y -> { let _ = later(x, y); if (x == x) y else y };
+    let n = pair(7);
+    n == 7
+}
+def later(x, y) = (x, y)
+def main(): Void = printLn(if (test(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r11_plain_env_aa$EXE_EXT" "$T89_ROOT/p43_r11_plain_env_aa.sdr"
+assert_eq "p43_r11_plain_env_aa_native" "ok" "$("$T89_ROOT/p43_r11_plain_env_aa$EXE_EXT")"
+
+# Case R12a/b/c: Local polymorphic `let id = y -> laterA(y)` inside `second(x: b)` when `laterB(x)`
+# later unifies `second`'s rigid param with `first`'s `$rig_1_a` (cross-def mapping). Must alpha-avoid
+# `id`'s bound `$rig_1_a` before `zonkForm` and respect `ExLet` shadowing during `localSub`, both
+# without and with capturing outer `x: b` inside `id`.
+cat > "$T89_ROOT/p43_r12_short_ba.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = laterA(x)
+def (Eq b) => second(x: b): b = {
+    let id = y -> laterA(y);
+    let n: Int = id(7);
+    if (n == 7) laterB(x) else x
+}
+def laterB(y) = laterA(y)
+def laterA(y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r12_short_ba$EXE_EXT" "$T89_ROOT/p43_r12_short_ba.sdr"
+assert_eq "p43_r12_short_ba_native" "ok" "$("$T89_ROOT/p43_r12_short_ba$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r12_short_aa.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = laterA(x)
+def (Eq a) => second(x: a): a = {
+    let id = y -> laterA(y);
+    let n: Int = id(7);
+    if (n == 7) laterB(x) else x
+}
+def laterB(y) = laterA(y)
+def laterA(y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r12_short_aa$EXE_EXT" "$T89_ROOT/p43_r12_short_aa.sdr"
+assert_eq "p43_r12_short_aa_native" "ok" "$("$T89_ROOT/p43_r12_short_aa$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r12_short_ba_capture.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = laterA(x)
+def (Eq b) => second(x: b): b = {
+    let id = y -> (laterA(y), x);
+    let (n, v) = id(7);
+    if (n == 7) laterB(v) else x
+}
+def laterB(y) = laterA(y)
+def laterA(y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r12_short_ba_capture$EXE_EXT" "$T89_ROOT/p43_r12_short_ba_capture.sdr"
+assert_eq "p43_r12_short_ba_capture_native" "ok" "$("$T89_ROOT/p43_r12_short_ba_capture$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r12_unann_capture.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = laterA(x)
+def second(x) = {
+    let id = y -> (laterA(y), x);
+    let (n, v) = id(7);
+    let _ = laterA(x);
+    if (n == 7) v else x
+}
+def laterA(y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r12_unann_capture$EXE_EXT" "$T89_ROOT/p43_r12_unann_capture.sdr"
+assert_eq "p43_r12_unann_capture_native" "ok" "$("$T89_ROOT/p43_r12_unann_capture$EXE_EXT")"
+
+# Case R13a/b/c: Plain-annotated `first(x: a): a` (raw `TyVar("a")`) sharing forward `laterA`/`laterB`
+# with constrained `(Eq b) => second(x: b): b` (and same-name `(Eq a)` + local capture + invalid collapse).
+cat > "$T89_ROOT/p43_r13_plain_forward.sdr" << 'EOF'
+def first(x: a): a = laterA(x)
+def (Eq b) => second(x: b): b = laterB(x)
+def laterB(y) = laterA(y)
+def laterA(y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r13_plain_forward$EXE_EXT" "$T89_ROOT/p43_r13_plain_forward.sdr"
+assert_eq "p43_r13_plain_forward_native" "ok" "$("$T89_ROOT/p43_r13_plain_forward$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r13_plain_forward_aa_cap.sdr" << 'EOF'
+def first(x: a): a = laterA(x)
+def (Eq a) => second(x: a): a = {
+    let id = y -> (laterA(y), x);
+    let (n, v) = id(7);
+    if (n == 7) laterB(v) else x
+}
+def laterB(y) = laterA(y)
+def laterA(y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r13_plain_forward_aa_cap$EXE_EXT" "$T89_ROOT/p43_r13_plain_forward_aa_cap.sdr"
+assert_eq "p43_r13_plain_forward_aa_cap_native" "ok" "$("$T89_ROOT/p43_r13_plain_forward_aa_cap$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r13_plain_collapse_bad.sdr" << 'EOF'
+def first(x: a): a = later(x, x)
+def (Eq b, Eq c) => second(x: b, y: c): b = later(x, y)
+def later(x, y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true, 7)) "ok" else "bad")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r13_plain_collapse_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r13_plain_collapse_bad]: expected rigid param collapse to be rejected" >&2
+    exit 1
+fi
+
+# Case R14a/b: Structured FunDep equality `Out k a, Out k (List b)` (`a = List b`) with foreign `b -> c`
+# must accept valid forwarding (`a -> List c`) while still rejecting concrete escape (`b -> Int`).
+cat > "$T89_ROOT/p43_r14_structured_fd.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (List Bool) { def out(key) = [true] }
+def (Out k a, Out k (List b)) => first(key: k, xs: a, y: b): a = later(xs, y)
+def second(x: c): List c = later([x], x)
+def later(xs, y) = xs
+def main(): Void = {
+    let as1 = first(0, [true], false);
+    let as2 = second(7);
+    printLn(if (match (as1, as2) { (Cons(b, _), Cons(n, _)) -> b && n == 7, _ -> false }) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r14_structured_fd$EXE_EXT" "$T89_ROOT/p43_r14_structured_fd.sdr"
+assert_eq "p43_r14_structured_fd_native" "ok" "$("$T89_ROOT/p43_r14_structured_fd$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r14_structured_fd_escape_bad.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (List Bool) { def out(key) = [true] }
+def (Out k a, Out k (List b)) => first(key: k, xs: a, y: b): a = later(xs, y)
+def second(): List Int = later([1], 1)
+def later(xs, y) = xs
+def main(): Void = printLn("bad")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r14_structured_fd_escape_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r14_structured_fd_escape_bad]: expected concrete escape of b to Int to be rejected" >&2
+    exit 1
+fi
+
+# Case R15a/b: Structural FunDep match `a = List b` vs `List c` WITHOUT passing `witness: b` to `later`
+# (both plain `second(x: c)` and constrained `(Eq c) => second(x: c)`), plus concrete escape negative.
+cat > "$T89_ROOT/p43_r15_witness.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (List Bool) { def out(key) = [true] }
+def (Out k a, Out k (List b)) => first(key: k, xs: a, witness: b): a = later(xs)
+def second(x: c): List c = later([x])
+def later(xs) = xs
+def main(): Void = printLn(match (first(0, [true], false), second(7)) { (Cons(true, _), Cons(7, _)) -> "ok", _ -> "bad" })
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r15_witness$EXE_EXT" "$T89_ROOT/p43_r15_witness.sdr"
+assert_eq "p43_r15_witness_native" "ok" "$("$T89_ROOT/p43_r15_witness$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r15_witness_eq.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (List Bool) { def out(key) = [true] }
+def (Out k a, Out k (List b)) => first(key: k, xs: a, witness: b): a = later(xs)
+def (Eq c) => second(x: c): List c = later([x])
+def later(xs) = xs
+def main(): Void = printLn(match (first(0, [true], false), second(7)) { (Cons(true, _), Cons(7, _)) -> "ok", _ -> "bad" })
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r15_witness_eq$EXE_EXT" "$T89_ROOT/p43_r15_witness_eq.sdr"
+assert_eq "p43_r15_witness_eq_native" "ok" "$("$T89_ROOT/p43_r15_witness_eq$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r15_witness_bool_bad.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (List Bool) { def out(key) = [true] }
+def (Out k a, Out k (List b)) => first(key: k, xs: a, witness: b): a = later(xs)
+def second(): List Bool = later([true])
+def later(xs) = xs
+def main(): Void = printLn("bad")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r15_witness_bool_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r15_witness_bool_bad]: expected concrete List Bool escape to be rejected" >&2
+    exit 1
+fi
+
+# Case R16a/b/c: Structural FunDep match over arrow types (`Int -> b`) and mode-polymorphic ADTs
+# (`Wrap b` with hidden mode param) must accept compatible flexible mode vars while still rejecting
+# concrete mode conflicts (`Send` / `$Shared` vs `$Local`).
+cat > "$T89_ROOT/p43_r16_arrow.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (Int -> Bool) { def out(key) = n -> n == key }
+def (Out k a, Out k (Int -> b)) => first(key: k, xs: a, witness: b): a = later(xs, witness)
+def second(f: Int -> c, x: c): Int -> c = later(f, x)
+def later(xs, y) = xs
+def main(): Void = printLn(if (first(0, n -> n == 0, false)(0) && second(n -> n + 1, 7)(2) == 3) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r16_arrow$EXE_EXT" "$T89_ROOT/p43_r16_arrow.sdr"
+assert_eq "p43_r16_arrow_native" "ok" "$("$T89_ROOT/p43_r16_arrow$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r16_mode_adt.sdr" << 'EOF'
+data Wrap a { Wrap { value: a, run: Int -> a } }
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (Wrap Bool) { def out(key) = Wrap { value: true, run: n -> n == key } }
+def (Out k a, Out k (Wrap b)) => first(key: k, xs: a, witness: b): a = later(xs, witness)
+def second(x: c): Wrap c = later(Wrap { value: x, run: n -> x }, x)
+def later(xs, y) = xs
+def main(): Void = { let v = first(0, Wrap { value: true, run: n -> false }, false); printLn(if (v.value && second(7).value == 7) "ok" else "bad") }
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r16_mode_adt$EXE_EXT" "$T89_ROOT/p43_r16_mode_adt.sdr"
+assert_eq "p43_r16_mode_adt_native" "ok" "$("$T89_ROOT/p43_r16_mode_adt$EXE_EXT")"
+
+# Case R17a/b/c/d: Valid `Send` constraint propagation & cross-leaf mode consistency in `matchGivenEqToZuv`.
+cat > "$T89_ROOT/p43_r17_single_send_bad.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool), Send a) => forward(key: k, xs: a): a = later(xs)
+def later(xs) = { let count = cell 0; (n: Int) -> { count <- @count + n; n == 0 } }
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let _ = requireSend(f);
+    ()
+}
+EOF
+T89_R17_SERR="$("$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r17_single_send_bad.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r17_single_send_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r17_single_send_bad]: expected Send vs Local closure conflict to be rejected" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$T89_R17_SERR" | grep -q "cannot pass non-Send closure"; then
+    echo "FAIL [p43_r17_single_send_bad_diag]: expected non-Send error, got: $T89_R17_SERR" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r17_single_clean.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool), Send a) => forward(key: k, xs: a): a = later(xs)
+def later(xs) = (n: Int) -> n == 0
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let g = requireSend(f);
+    printLn(if (g(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r17_single_clean$EXE_EXT" "$T89_ROOT/p43_r17_single_clean.sdr"
+assert_eq "p43_r17_single_clean_native" "ok" "$("$T89_ROOT/p43_r17_single_clean$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r17_repeated_mode_bad.sdr" << 'EOF'
+concept PairOut k a | k -> a { def pairOut(key: k): a }
+concept ElemOut k b | k -> b { def elemOut(key: k): b }
+instance PairOut Int (Int -> Bool, Int -> Bool) {
+    def pairOut(k) = (n -> n == k, n -> n == k)
+}
+instance ElemOut Int (Int -> Bool) { def elemOut(k) = n -> n == k }
+def (Send f) => requireSend(x: f): f = x
+def (PairOut k a, PairOut k (b, b), ElemOut k b, ElemOut k (Int -> Bool)) => forward(key: k, xs: a): a = later(xs)
+def later(xs) = {
+    let count = cell 0;
+    (requireSend((n: Int) -> n == 0), (n: Int) -> { count <- @count + n; n == 0 })
+}
+def main(): Void = ()
+EOF
+T89_R17_RERR="$("$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r17_repeated_mode_bad.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r17_repeated_mode_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r17_repeated_mode_bad]: expected repeated mode var ($Shared vs $Local) conflict to be rejected" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$T89_R17_RERR" | grep -q "cannot pass non-Send closure"; then
+    echo "FAIL [p43_r17_repeated_mode_bad_diag]: expected non-Send error, got: $T89_R17_RERR" >&2
+    exit 1
+fi
+
+# Case R18a/b/c/d: Phantom ADT `Send (Phantom a)` must not constrain `a`'s mode; clean principal-type
+# recheck must distinguish true forwarding `later(xs) = xs` (accept) from cell-capturing `later` (reject),
+# both alone (`callsite.sdr`) and alongside a `$Local` sibling caller (`compare-forward` vs `compare-capture`).
+cat > "$T89_ROOT/p43_r18_phantom.sdr" << 'EOF'
+data Phantom t { Phantom }
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(key) = n -> n == key }
+def (Out k a, Out k (Int -> b), Send (Phantom a)) => first(key: k, xs: a, witness: b): a = later(xs, witness)
+def second(x: c): Int -> c = { let count = cell 0; later(n -> { count <- @count + n; x }, x) }
+def later(xs, y) = xs
+def main(): Void = printLn(if (first(0, n -> n == 0, false)(0) && second(7)(2) == 7) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r18_phantom$EXE_EXT" "$T89_ROOT/p43_r18_phantom.sdr"
+assert_eq "p43_r18_phantom_native" "ok" "$("$T89_ROOT/p43_r18_phantom$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r18_callsite_bad.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = later(xs)
+def later(xs) = { let count = cell 0; (n: Int) -> { count <- @count + n; n == 0 } }
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let _ = requireSend(f);
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r18_callsite_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r18_callsite_bad]: expected cell-capturing forward callee to be rejected even without Send a on forward" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r18_compare_forward.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = later(xs)
+def other(): Int -> Bool = { let r = cell 0; later((n: Int) -> { r <- n; n == 0 }) }
+def later(xs) = xs
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let g = requireSend(f);
+    printLn(if (g(0) && other()(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r18_compare_forward$EXE_EXT" "$T89_ROOT/p43_r18_compare_forward.sdr"
+assert_eq "p43_r18_compare_forward_native" "ok" "$("$T89_ROOT/p43_r18_compare_forward$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r18_compare_capture_bad.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = later(xs)
+def other(): Int -> Bool = { let r = cell 0; later((n: Int) -> { r <- n; n == 0 }) }
+def later(xs) = { let count = cell 0; (n: Int) -> { count <- @count + n; n == 0 } }
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let _ = requireSend(f);
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r18_compare_capture_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r18_compare_capture_bad]: expected cell-capturing later to be rejected despite sibling local caller" >&2
+    exit 1
+fi
+
+# Case R19a/b: Mutually recursive unannotated SCC (`start <-> relay`) in clean principal-type recheck
+# must solve the SCC monomorphically together before generalizing, rejecting cell-capturing `mutual.sdr`
+# while accepting clean mutually-recursive forwarding.
+cat > "$T89_ROOT/p43_r19_mutual_bad.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = start(false, xs)
+def start(done, x) = if (done) x else {
+    let count = cell 0;
+    relay((n: Int) -> { count <- @count + n; n == 0 })
+}
+def relay(y) = start(true, y)
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let _ = requireSend(forward(0, clean));
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r19_mutual_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r19_mutual_bad]: expected mutually recursive cell-capturing SCC to be rejected" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r19_mutual_clean.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = start(false, xs)
+def other(): Int -> Bool = { let r = cell 0; start(true, (n: Int) -> { r <- n; n == 0 }) }
+def start(done, x) = if (done) x else relay(x)
+def relay(y) = start(true, y)
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = requireSend(forward(0, clean));
+    printLn(if (f(0) && other()(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r19_mutual_clean$EXE_EXT" "$T89_ROOT/p43_r19_mutual_clean.sdr"
+assert_eq "p43_r19_mutual_clean_native" "ok" "$("$T89_ROOT/p43_r19_mutual_clean$EXE_EXT")"
+
+# Case R20: Local recursive lambda shadowing a top-level unannotated def name (`let later = n -> ... later(...)`)
+# must NOT create a spurious SCC cycle edge in `collectFormFreeVarNames`.
+cat > "$T89_ROOT/p43_r20_shadow.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = later(xs)
+def other(): Int -> Bool = { let r = cell 0; later((n: Int) -> { r <- n; n == 0 }) }
+def identity(x) = {
+    let later = (n: Int) -> if (n == 0) 0 else later(n - 1);
+    let _ = later(1);
+    x
+}
+def later(x) = { let _ = identity(7); identity(x) }
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let g = requireSend(f);
+    printLn(if (g(0) && other()(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r20_shadow$EXE_EXT" "$T89_ROOT/p43_r20_shadow.sdr"
+assert_eq "p43_r20_shadow_native" "ok" "$("$T89_ROOT/p43_r20_shadow$EXE_EXT")"
+
+# Case R20b: Nested `let bounce = z -> relay(z)` inside mutually-recursive SCC `[start, relay]`
+# must NOT prematurely generalize `relay`'s unsolved SCC placeholder.
+cat > "$T89_ROOT/p43_r20_mutual_local_bad.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = start(false, xs)
+def other(): Int -> Bool = { let c = cell 0; start(true, (n: Int) -> { c <- n; n == 0 }) }
+def start(done, x) = if (done) x else {
+    let count = cell 0;
+    let bounce = z -> relay(z);
+    bounce((n: Int) -> { count <- @count + n; n == 0 })
+}
+def relay(y) = start(true, y)
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let _ = requireSend(forward(0, clean));
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r20_mutual_local_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r20_mutual_local_bad]: expected nested let inside mutually-recursive SCC to keep placeholder mono and reject non-Send closure" >&2
+    exit 1
+fi
+
+# Case R20c: Same nested `let bounce = z -> relay(z)` WITHOUT sibling `other` caller, testing
+# main Pass 6 `ExLet` generalization against active unannotated placeholders.
+cat > "$T89_ROOT/p43_r20_mutual_local_no_other_bad.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = start(false, xs)
+def start(done, x) = if (done) x else {
+    let count = cell 0;
+    let bounce = z -> relay(z);
+    bounce((n: Int) -> { count <- @count + n; n == 0 })
+}
+def relay(y) = start(true, y)
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let _ = requireSend(forward(0, clean));
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r20_mutual_local_no_other_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r20_mutual_local_no_other_bad]: expected main Pass 6 nested let to keep active placeholder mono and reject non-Send closure" >&2
+    exit 1
+fi
+
+# Case R20d: Clean control for nested `let bounce = z -> relay(z)` with sibling `other` caller
+# must still compile and run natively.
+cat > "$T89_ROOT/p43_r20_mutual_local_clean.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = start(false, xs)
+def other(): Int -> Bool = { let c = cell 0; start(true, (n: Int) -> { c <- n; n == 0 }) }
+def start(done, x) = if (done) x else {
+    let bounce = z -> relay(z);
+    bounce((n: Int) -> n == 0)
+}
+def relay(y) = start(true, y)
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let g = requireSend(f);
+    printLn(if (g(0) && other()(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r20_mutual_local_clean$EXE_EXT" "$T89_ROOT/p43_r20_mutual_local_clean.sdr"
+assert_eq "p43_r20_mutual_local_clean_native" "ok" "$("$T89_ROOT/p43_r20_mutual_local_clean$EXE_EXT")"
+
+# Case R20e: Non-cyclic forward unannotated def referenced inside a local `let` must still be
+# re-verified against its clean principal scheme (rejecting Int-as-Bool cast & transitive Send leak).
+cat > "$T89_ROOT/p43_r20_fwd_let_cast_bad.sdr" << 'EOF'
+def test(): Bool = { let pair = (x, y) -> later(x, y); let (b, n) = pair(true, 7); b && n == 7 }
+def later(x, y) = (1, 2)
+def main(): Void = printLn(if (test()) "ok" else "bad")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r20_fwd_let_cast_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r20_fwd_let_cast_bad]: expected forward let generalization against Int-returning later to be rejected" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r20_fwd_let_helper_send_bad.sdr" << 'EOF'
+def (Send a) => requireSend(x: a): a = x
+def helper(x: Int -> Bool): Int -> Bool = {
+    let bounce = z -> later(z);
+    bounce(x)
+}
+def later(x) = { let count = cell 0; (n: Int) -> { count <- @count + n; n == 0 } }
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let _ = requireSend(helper(clean));
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r20_fwd_let_helper_send_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r20_fwd_let_helper_send_bad]: expected helper mode narrowing via forward let to propagate non-Send to caller" >&2
+    exit 1
+fi
+
+# Case R21: Mode-var aliasing (`(.$m1) -> (.$m2)` narrowing to `(.$m1) -> (.$m1)`) and mode-ADT
+# (`Job .$m` narrowing to `Job $Local`) through a forward `let` must update `cleanBase` and re-verify callers.
+cat > "$T89_ROOT/p43_r21_alias_bad.sdr" << 'EOF'
+def (Send a) => requireSend(x: a): a = x
+def helper: (Int -> Bool) -> (Int -> Bool) = x -> { let bounce = z -> later(z); bounce(x) }
+def later(x) = x
+def main(): Void = {
+    let c = cell 0;
+    let dirty = (n: Int) -> { c <- n; n == 0 };
+    let _ = requireSend(helper(dirty));
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r21_alias_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r21_alias_bad]: expected mode-var aliasing through forward let to reject non-Send closure at caller" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r21_alias_clean.sdr" << 'EOF'
+def (Send a) => requireSend(x: a): a = x
+def helper: (Int -> Bool) -> (Int -> Bool) = x -> { let bounce = z -> later(z); bounce(x) }
+def later(x) = x
+def main(): Void = {
+    let clean = (n: Int) -> n == 0;
+    let g = requireSend(helper(clean));
+    printLn(if (g(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r21_alias_clean$EXE_EXT" "$T89_ROOT/p43_r21_alias_clean.sdr"
+assert_eq "p43_r21_alias_clean_native" "ok" "$("$T89_ROOT/p43_r21_alias_clean$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r21_boxed_bad.sdr" << 'EOF'
+data Job { Job { run: Int -> Bool } }
+def (Send a) => requireSend(x: a): a = x
+def helper: Job -> Job = x -> { let bounce = z -> later(z); bounce(x) }
+def later(x) = { let c = cell 0; Job { run: n -> { c <- n; n == 0 } } }
+def main(): Void = {
+    let _ = requireSend(helper(Job { run: n -> n == 0 }));
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r21_boxed_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r21_boxed_bad]: expected mode-ADT narrowing through forward let to reject non-Send Job at caller" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r21_boxed_clean.sdr" << 'EOF'
+data Job { Job { run: Int -> Bool } }
+def (Send a) => requireSend(x: a): a = x
+def helper: Job -> Job = x -> { let bounce = z -> later(z); bounce(x) }
+def later(x) = Job { run: n -> n == 0 }
+def main(): Void = {
+    let j = requireSend(helper(Job { run: n -> n == 0 }));
+    printLn(if (j.run(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r21_boxed_clean$EXE_EXT" "$T89_ROOT/p43_r21_boxed_clean.sdr"
+assert_eq "p43_r21_boxed_clean_native" "ok" "$("$T89_ROOT/p43_r21_boxed_clean$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r21_plain_cast_bad.sdr" << 'EOF'
+def helper: a -> a = x -> { let bounce = z -> later(z); bounce(x) }
+def later(x) = 42
+def main(): Void = printLn(if (helper(true)) "yes" else "no")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r21_plain_cast_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r21_plain_cast_bad]: expected plain-annotated helper narrowing to Int -> Int to reject Bool argument at caller" >&2
+    exit 1
+fi
+
+# Case R21b: Independent defs in `recheckLetFwdDefsWithCleanUnann` must each get an isolated
+# TySubst so neither `$rig_chk_*` nor plain-annotated raw `a` bindings leak between siblings.
+cat > "$T89_ROOT/p43_r21_rigreuse.sdr" << 'EOF'
+concept Fd k a | k -> a { def proj(x: k): a }
+instance Fd Int Int { def proj(n) = n }
+def (Fd k a, Fd k Int) => castAt(key: k, x: a): Int = { let wrap = y -> later(y); let _ = wrap(1); x }
+def (Eq k, Eq a) => ident(key: k, x: a): a = { let wrap = y -> other(y); let _ = wrap(true); x }
+def later(x) = x
+def other(x) = x
+def main(): Void = printLn(if (castAt(1, 2) == 2 && ident(1, true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r21_rigreuse$EXE_EXT" "$T89_ROOT/p43_r21_rigreuse.sdr"
+assert_eq "p43_r21_rigreuse_native" "ok" "$("$T89_ROOT/p43_r21_rigreuse$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r21_plain_reuse.sdr" << 'EOF'
+def first: a -> a = x -> { let bounce = z -> laterInt(z); bounce(x) }
+def second(x: a): a = { let bounce = z -> laterId(z); bounce(x) }
+def laterInt(x) = 42
+def laterId(x) = x
+def main(): Void = printLn(if (first(1) == 42 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r21_plain_reuse$EXE_EXT" "$T89_ROOT/p43_r21_plain_reuse.sdr"
+assert_eq "p43_r21_plain_reuse_native" "ok" "$("$T89_ROOT/p43_r21_plain_reuse$EXE_EXT")"
+
+# Case R22: Fixed-point dirty-SCC propagation & unbounded multi-callee worklist re-verification.
+cat > "$T89_ROOT/p43_r22_stale_bad.sdr" << 'EOF'
+def helper: a -> a = x -> { let f = z -> later(z); f(x) }
+def wrapper(): Bool = { let g = z -> mid(z); g(true) }
+def mid(x) = helper(x)
+def later(x) = 42
+def main(): Void = printLn(if (wrapper()) "yes" else "no")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r22_stale_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r22_stale_bad]: expected dirty unannotated mid to re-infer after helper narrowed to Int -> Int" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r22_stale_mode_bad.sdr" << 'EOF'
+def (Send a) => requireSend(x: a): a = x
+def helper: (Int -> Bool) -> (Int -> Bool) = x -> { let f = z -> later(z); f(x) }
+def wrapper(): Int -> Bool = { let g = z -> mid(z); g((n: Int) -> n == 0) }
+def mid(x) = helper(x)
+def later(x) = { let c = cell 0; (n: Int) -> { c <- n; n == 0 } }
+def main(): Void = { let _ = requireSend(wrapper()); () }
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r22_stale_mode_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r22_stale_mode_bad]: expected dirty unannotated mid to propagate non-Send closure through wrapper" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r22_budget_bad.sdr" << 'EOF'
+def h1: a -> a = x -> { let f = y -> l1(y); f(x) }
+def h2: b -> b = x -> { let f = y -> l2(y); f(x) }
+def h3: c -> c = x -> { let f = y -> l3(y); f(x) }
+def wrapper: Int -> Void = n -> { let _ = h1(n); let _ = h2(n); let _ = h3(true); () }
+def l1(x) = 1
+def l2(x) = 2
+def l3(x) = 3
+def main(): Void = wrapper(0)
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r22_budget_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r22_budget_bad]: expected wrapper to be re-verified after all 3 callees h1/h2/h3 narrowed" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r22_plain_cast_good.sdr" << 'EOF'
+def helper: a -> a = x -> { let bounce = z -> later(z); bounce(x) }
+def later(x) = x
+def main(): Void = printLn(if (helper(true)) "yes" else "no")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r22_plain_cast_good$EXE_EXT" "$T89_ROOT/p43_r22_plain_cast_good.sdr"
+assert_eq "p43_r22_plain_cast_good_native" "yes" "$("$T89_ROOT/p43_r22_plain_cast_good$EXE_EXT")"
+
+# Case R23: Plain free type variable appearing ONLY inside a rechecked def's body (not in its
+# top-level signature) must still be resolved from `ctx.subst` during Pass 7 writeback.
+cat > "$T89_ROOT/p43_r23_body_only.sdr" << 'EOF'
+def give: Int -> a = x -> origin
+def take: a -> Bool = x -> true
+def runIt(): Bool = { let f = z -> later(z); let _ = f(0); take(give(1)) }
+def later(z) = z
+def origin = 42
+def main(): Void = printLn(if (runIt()) "yes" else "no")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r23_body_only$EXE_EXT" "$T89_ROOT/p43_r23_body_only.sdr"
+assert_eq "p43_r23_body_only_native" "yes" "$("$T89_ROOT/p43_r23_body_only$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r23_body_only_changed.sdr" << 'EOF'
+def give: Int -> a = x -> origin
+def take: a -> Bool = x -> true
+def runIt(): Bool = { let f = z -> later(z); let _ = f(0); take(give(1)) }
+def later(z) = z + 1
+def origin = 42
+def main(): Void = printLn(if (runIt()) "yes" else "no")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r23_body_only_changed$EXE_EXT" "$T89_ROOT/p43_r23_body_only_changed.sdr"
+assert_eq "p43_r23_body_only_changed_native" "yes" "$("$T89_ROOT/p43_r23_body_only_changed$EXE_EXT")"
+
+# Case R24: Capture-avoiding substitution in `resolveFreePlainVarsFromOuter` must alpha-rename
+# bound type parameters that collide with free vars on the RHS of `outerSubst` (`a -> b` under `forall b`),
+# producing identical runtime results whether `visit`'s binder is named `b` or `c`.
+cat > "$T89_ROOT/p43_r24_size.sdr" << 'EOF'
+def (Eq b) => visit(x: b): Int = {
+    let f = z -> later(z);
+    let _ = f(0);
+    let p: Cell a = __rtAllocaArray(1);
+    __rtSizeOf(p)
+}
+def later(z) = z
+def relate(y: b): a = y
+pub extern "review_size" def review_size(): Int = visit(true) * 100 + visit(7)
+EOF
+cat > "$T89_ROOT/p43_r24_size_renamed.sdr" << 'EOF'
+def (Eq c) => visit(x: c): Int = {
+    let f = z -> later(z);
+    let _ = f(0);
+    let p: Cell a = __rtAllocaArray(1);
+    __rtSizeOf(p)
+}
+def later(z) = z
+def relate(y: b): a = y
+pub extern "review_size" def review_size(): Int = visit(true) * 100 + visit(7)
+EOF
+cat > "$T89_ROOT/p43_r24_driver.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t review_size(void);
+int main(void) { printf("%lld\n", (long long)review_size()); return 0; }
+EOF
+"$SIDRA_BIN" --freestanding -e "$T89_ROOT/p43_r24_size.sdr" -o "$T89_ROOT/p43_r24_size.ll"
+"$SIDRA_BIN" --freestanding -e "$T89_ROOT/p43_r24_size_renamed.sdr" -o "$T89_ROOT/p43_r24_size_renamed.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T89_ROOT/p43_r24_size.ll" -x c "$T89_ROOT/p43_r24_driver.c" -o "$T89_ROOT/p43_r24_size$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T89_ROOT/p43_r24_size_renamed.ll" -x c "$T89_ROOT/p43_r24_driver.c" -o "$T89_ROOT/p43_r24_size_renamed$EXE_EXT"
+T90_SIZE_A="$("$T89_ROOT/p43_r24_size$EXE_EXT")"
+T90_SIZE_B="$("$T89_ROOT/p43_r24_size_renamed$EXE_EXT")"
+assert_eq "p43_r24_size_alpha_parity" "$T90_SIZE_B" "$T90_SIZE_A"
+assert_eq "p43_r24_size_expected_101" "101" "$T90_SIZE_A"
+
+echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
 # 89. Freestanding runtime mode (`--freestanding`), `Cell S` projection, `__rt*` intrinsics & pure Sidra `runtime/base.sdr`
