@@ -7,9 +7,11 @@
 //     hint: ...
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
+use std.list.{listRev}
+use std.vec.{Vec, vecNew, vecWithCap, vecPush, vecLen, vecGetOr}
 use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.intToStr
+use std.conc.{AtomicInt, atomicNew, atomicLoad, atomicStore, MVar, mvarNew, mvarTake, mvarPut, mvarRead}
 use sys.io.eprintLn
 use ast.Span
 
@@ -50,151 +52,470 @@ pub data DiagRecord {
     },
 }
 
-def gDiagFiles: Cell (Vec SourceFile) = cell vecNew()
-def gDiagLineTables: Cell (Vec (Option (Vec Int))) = cell vecNew()
-def gLastDiag: Cell (Option DiagRecord) = cell None
-def gDiagCaptureWarns: Cell Bool = cell false
-def gDiagWarns: Cell (Vec String) = cell vecNew()
-def gDiagWarnRecs: Cell (Vec DiagRecord) = cell vecNew()
-def gDiagLastWarnRec: Cell (Option DiagRecord) = cell None
-def gDiagSpecMarks: Cell (List Int) = cell Nil
-def gDiagSpecBuf: Cell (Vec (String, Option DiagRecord)) = cell vecNew()
-def gDiagWarnSeq: Cell Int = cell 0
-
-pub def diagReset(): Void = {
-    gDiagFiles <- vecNew();
-    gDiagLineTables <- vecNew();
-    gLastDiag <- None;
-    gDiagLastWarnRec <- None;
-    gDiagWarnRecs <- vecNew();
-    gDiagSpecMarks <- Nil;
-    gDiagSpecBuf <- vecNew();
-    gDiagWarnSeq <- 0
+data DiagState {
+    DiagState {
+        dsFiles: ImmArray SourceFile,
+        dsLineTables: ImmArray (Option (ImmArray Int)),
+        dsLastDiag: Option DiagRecord,
+        dsCaptureWarns: Bool,
+        dsWarnsRev: List String,
+        dsWarnRecsRev: List DiagRecord,
+        dsLastWarnRec: Option DiagRecord,
+        dsSpecMarks: List Int,
+        dsSpecBufRev: List (String, Option DiagRecord),
+        dsSpecBufLen: Int,
+        dsWarnSeq: Int,
+    },
 }
 
-pub def diagWarnSeq(): Int = @gDiagWarnSeq
+def emptyFilesArr(): ImmArray SourceFile = arrayFreeze(arrayNewZeroed(0))
+def emptyLineTablesArr(): ImmArray (Option (ImmArray Int)) = arrayFreeze(arrayNewZeroed(0))
+
+def emptyDiagState(): DiagState = DiagState {
+    dsFiles: emptyFilesArr(),
+    dsLineTables: emptyLineTablesArr(),
+    dsLastDiag: None,
+    dsCaptureWarns: false,
+    dsWarnsRev: Nil,
+    dsWarnRecsRev: Nil,
+    dsLastWarnRec: None,
+    dsSpecMarks: Nil,
+    dsSpecBufRev: Nil,
+    dsSpecBufLen: 0,
+    dsWarnSeq: 0,
+}
+
+def gDiagState: MVar DiagState = mvarNew(emptyDiagState())
+def gDiagParallelActive: AtomicInt = atomicNew(0)
+
+pub def diagSetParallelActive(active: Bool): Void =
+    atomicStore(gDiagParallelActive, if (active) 1 else 0)
+
+def dropListPrefix(xs: List a, n: Int): List a =
+    if (n <= 0) xs
+    else match xs {
+        Nil -> Nil,
+        Cons(_, rest) -> dropListPrefix(rest, n - 1),
+    }
+
+def immAppendFile(arr: ImmArray SourceFile, sf: SourceFile): ImmArray SourceFile = {
+    let n = immArrayLen(arr);
+    let out = arrayNewZeroed(n + 1);
+    let i = cell 0;
+    while (@i < n) {
+        let k = @i;
+        arraySet(out, k, immArrayGet(arr, k));
+        i <- k + 1
+    };
+    arraySet(out, n, sf);
+    arrayFreeze(out)
+}
+
+def immAppendLineTable(
+    arr: ImmArray (Option (ImmArray Int)),
+    entry: Option (ImmArray Int)
+): ImmArray (Option (ImmArray Int)) = {
+    let n = immArrayLen(arr);
+    let out = arrayNewZeroed(n + 1);
+    let i = cell 0;
+    while (@i < n) {
+        let k = @i;
+        arraySet(out, k, immArrayGet(arr, k));
+        i <- k + 1
+    };
+    arraySet(out, n, entry);
+    arrayFreeze(out)
+}
+
+def listToVecInOrder(xs: List a): Vec a = {
+    let out = vecNew();
+    let cur = cell xs;
+    let go = cell true;
+    while (@go) {
+        match @cur {
+            Nil -> go <- false,
+            Cons(x, rest) -> {
+                vecPush(out, x);
+                cur <- rest
+            },
+        }
+    };
+    out
+}
+
+pub def diagPrebuildLineTables(): Void = {
+    let st = mvarTake(gDiagState);
+    let n = immArrayLen(st.dsFiles);
+    let tbls = arrayNewZeroed(n);
+    let i = cell 0;
+    while (@i < n) {
+        let idx = @i;
+        let existing =
+            if (idx < immArrayLen(st.dsLineTables)) immArrayGet(st.dsLineTables, idx)
+            else None;
+        match existing {
+            Some(v) -> arraySet(tbls, idx, Some(v)),
+            None -> {
+                let sf = immArrayGet(st.dsFiles, idx);
+                arraySet(tbls, idx, Some(buildLineStarts(sf.sfContent)))
+            },
+        };
+        i <- idx + 1
+    };
+    mvarPut(gDiagState, DiagState {
+        dsFiles: st.dsFiles,
+        dsLineTables: arrayFreeze(tbls),
+        dsLastDiag: st.dsLastDiag,
+        dsCaptureWarns: st.dsCaptureWarns,
+        dsWarnsRev: st.dsWarnsRev,
+        dsWarnRecsRev: st.dsWarnRecsRev,
+        dsLastWarnRec: st.dsLastWarnRec,
+        dsSpecMarks: st.dsSpecMarks,
+        dsSpecBufRev: st.dsSpecBufRev,
+        dsSpecBufLen: st.dsSpecBufLen,
+        dsWarnSeq: st.dsWarnSeq,
+    })
+}
+
+pub def diagReset(): Void = {
+    let st = mvarTake(gDiagState);
+    mvarPut(gDiagState, DiagState {
+        dsFiles: emptyFilesArr(),
+        dsLineTables: emptyLineTablesArr(),
+        dsLastDiag: None,
+        dsCaptureWarns: st.dsCaptureWarns,
+        dsWarnsRev: st.dsWarnsRev,
+        dsWarnRecsRev: Nil,
+        dsLastWarnRec: None,
+        dsSpecMarks: Nil,
+        dsSpecBufRev: Nil,
+        dsSpecBufLen: 0,
+        dsWarnSeq: 0,
+    })
+}
+
+pub def diagWarnSeq(): Int = (mvarRead(gDiagState)).dsWarnSeq
 
 pub def diagRestoreWarnSeq(n: Int): Void = {
-    gDiagWarnSeq <- n
+    let st = mvarTake(gDiagState);
+    mvarPut(gDiagState, DiagState {
+        dsFiles: st.dsFiles,
+        dsLineTables: st.dsLineTables,
+        dsLastDiag: st.dsLastDiag,
+        dsCaptureWarns: st.dsCaptureWarns,
+        dsWarnsRev: st.dsWarnsRev,
+        dsWarnRecsRev: st.dsWarnRecsRev,
+        dsLastWarnRec: st.dsLastWarnRec,
+        dsSpecMarks: st.dsSpecMarks,
+        dsSpecBufRev: st.dsSpecBufRev,
+        dsSpecBufLen: st.dsSpecBufLen,
+        dsWarnSeq: n,
+    })
 }
 
 pub def diagSetCaptureWarnings(enable: Bool): Void = {
-    gDiagCaptureWarns <- enable;
-    gDiagWarns <- vecNew();
-    gDiagWarnRecs <- vecNew()
+    let st = mvarTake(gDiagState);
+    mvarPut(gDiagState, DiagState {
+        dsFiles: st.dsFiles,
+        dsLineTables: st.dsLineTables,
+        dsLastDiag: st.dsLastDiag,
+        dsCaptureWarns: enable,
+        dsWarnsRev: Nil,
+        dsWarnRecsRev: Nil,
+        dsLastWarnRec: st.dsLastWarnRec,
+        dsSpecMarks: st.dsSpecMarks,
+        dsSpecBufRev: st.dsSpecBufRev,
+        dsSpecBufLen: st.dsSpecBufLen,
+        dsWarnSeq: st.dsWarnSeq,
+    })
 }
 
 pub def diagTakeCapturedWarnings(): Vec String = {
-    let ws = @gDiagWarns;
-    gDiagWarns <- vecNew();
-    ws
+    let st = mvarTake(gDiagState);
+    let ws = listRev(st.dsWarnsRev);
+    mvarPut(gDiagState, DiagState {
+        dsFiles: st.dsFiles,
+        dsLineTables: st.dsLineTables,
+        dsLastDiag: st.dsLastDiag,
+        dsCaptureWarns: st.dsCaptureWarns,
+        dsWarnsRev: Nil,
+        dsWarnRecsRev: st.dsWarnRecsRev,
+        dsLastWarnRec: st.dsLastWarnRec,
+        dsSpecMarks: st.dsSpecMarks,
+        dsSpecBufRev: st.dsSpecBufRev,
+        dsSpecBufLen: st.dsSpecBufLen,
+        dsWarnSeq: st.dsWarnSeq,
+    });
+    listToVecInOrder(ws)
 }
 
 pub def diagTakeCapturedWarnRecs(): Vec DiagRecord = {
-    let rs = @gDiagWarnRecs;
-    gDiagWarnRecs <- vecNew();
-    rs
+    let st = mvarTake(gDiagState);
+    let rs = listRev(st.dsWarnRecsRev);
+    mvarPut(gDiagState, DiagState {
+        dsFiles: st.dsFiles,
+        dsLineTables: st.dsLineTables,
+        dsLastDiag: st.dsLastDiag,
+        dsCaptureWarns: st.dsCaptureWarns,
+        dsWarnsRev: st.dsWarnsRev,
+        dsWarnRecsRev: Nil,
+        dsLastWarnRec: st.dsLastWarnRec,
+        dsSpecMarks: st.dsSpecMarks,
+        dsSpecBufRev: st.dsSpecBufRev,
+        dsSpecBufLen: st.dsSpecBufLen,
+        dsWarnSeq: st.dsWarnSeq,
+    });
+    listToVecInOrder(rs)
 }
 
 pub def diagBeginSpeculativeWarnings(): Void = {
-    let mark = vecLen(@gDiagSpecBuf);
-    gDiagSpecMarks <- Cons(mark, @gDiagSpecMarks)
+    let st = mvarTake(gDiagState);
+    mvarPut(gDiagState, DiagState {
+        dsFiles: st.dsFiles,
+        dsLineTables: st.dsLineTables,
+        dsLastDiag: st.dsLastDiag,
+        dsCaptureWarns: st.dsCaptureWarns,
+        dsWarnsRev: st.dsWarnsRev,
+        dsWarnRecsRev: st.dsWarnRecsRev,
+        dsLastWarnRec: st.dsLastWarnRec,
+        dsSpecMarks: Cons(st.dsSpecBufLen, st.dsSpecMarks),
+        dsSpecBufRev: st.dsSpecBufRev,
+        dsSpecBufLen: st.dsSpecBufLen,
+        dsWarnSeq: st.dsWarnSeq,
+    })
 }
 
-pub def diagCommitSpeculativeWarnings(): Void =
-    match @gDiagSpecMarks {
-        Nil -> (),
-        Cons(_, rest) -> {
-            gDiagSpecMarks <- rest;
-            match rest {
-                Nil -> {
-                    let buf = @gDiagSpecBuf;
-                    gDiagSpecBuf <- vecNew();
-                    let n = vecLen(buf);
-                    let i = cell 0;
-                    while (@i < n) {
-                        let (msg, recOpt) = vecGetOr(buf, @i, ("", None));
-                        if (@gDiagCaptureWarns) {
-                            vecPush(@gDiagWarns, msg);
-                            match recOpt {
-                                Some(r) -> vecPush(@gDiagWarnRecs, r),
-                                None -> (),
-                            }
-                        } else {
-                            eprintLn(msg)
-                        };
-                        i <- @i + 1
+pub def diagCommitSpeculativeWarnings(): Void = {
+    let st = mvarTake(gDiagState);
+    let toPrint = cell Nil;
+    let nextSt = match st.dsSpecMarks {
+        Nil -> st,
+        Cons(_, rest) -> match rest {
+            Nil -> {
+                let ordered = listRev(st.dsSpecBufRev);
+                if (st.dsCaptureWarns) {
+                    let wsRev = cell st.dsWarnsRev;
+                    let rsRev = cell st.dsWarnRecsRev;
+                    let cur = cell ordered;
+                    let go = cell true;
+                    while (@go) {
+                        match @cur {
+                            Nil -> go <- false,
+                            Cons((msg, recOpt), tl) -> {
+                                wsRev <- Cons(msg, @wsRev);
+                                match recOpt {
+                                    Some(r) -> rsRev <- Cons(r, @rsRev),
+                                    None -> (),
+                                };
+                                cur <- tl
+                            },
+                        }
+                    };
+                    DiagState {
+                        dsFiles: st.dsFiles,
+                        dsLineTables: st.dsLineTables,
+                        dsLastDiag: st.dsLastDiag,
+                        dsCaptureWarns: st.dsCaptureWarns,
+                        dsWarnsRev: @wsRev,
+                        dsWarnRecsRev: @rsRev,
+                        dsLastWarnRec: st.dsLastWarnRec,
+                        dsSpecMarks: Nil,
+                        dsSpecBufRev: Nil,
+                        dsSpecBufLen: 0,
+                        dsWarnSeq: st.dsWarnSeq,
                     }
-                },
-                Cons(_, _) -> (),
+                } else {
+                    toPrint <- ordered;
+                    DiagState {
+                        dsFiles: st.dsFiles,
+                        dsLineTables: st.dsLineTables,
+                        dsLastDiag: st.dsLastDiag,
+                        dsCaptureWarns: st.dsCaptureWarns,
+                        dsWarnsRev: st.dsWarnsRev,
+                        dsWarnRecsRev: st.dsWarnRecsRev,
+                        dsLastWarnRec: st.dsLastWarnRec,
+                        dsSpecMarks: Nil,
+                        dsSpecBufRev: Nil,
+                        dsSpecBufLen: 0,
+                        dsWarnSeq: st.dsWarnSeq,
+                    }
+                }
+            },
+            Cons(_, _) -> DiagState {
+                dsFiles: st.dsFiles,
+                dsLineTables: st.dsLineTables,
+                dsLastDiag: st.dsLastDiag,
+                dsCaptureWarns: st.dsCaptureWarns,
+                dsWarnsRev: st.dsWarnsRev,
+                dsWarnRecsRev: st.dsWarnRecsRev,
+                dsLastWarnRec: st.dsLastWarnRec,
+                dsSpecMarks: rest,
+                dsSpecBufRev: st.dsSpecBufRev,
+                dsSpecBufLen: st.dsSpecBufLen,
+                dsWarnSeq: st.dsWarnSeq,
+            },
+        },
+    };
+    mvarPut(gDiagState, nextSt);
+    let cur = cell @toPrint;
+    let go = cell true;
+    while (@go) {
+        match @cur {
+            Nil -> go <- false,
+            Cons((msg, _), tl) -> {
+                eprintLn(msg);
+                cur <- tl
+            },
+        }
+    }
+}
+
+pub def diagDiscardSpeculativeWarnings(): Void = {
+    let st = mvarTake(gDiagState);
+    let nextSt = match st.dsSpecMarks {
+        Nil -> DiagState {
+            dsFiles: st.dsFiles,
+            dsLineTables: st.dsLineTables,
+            dsLastDiag: st.dsLastDiag,
+            dsCaptureWarns: st.dsCaptureWarns,
+            dsWarnsRev: st.dsWarnsRev,
+            dsWarnRecsRev: st.dsWarnRecsRev,
+            dsLastWarnRec: st.dsLastWarnRec,
+            dsSpecMarks: Nil,
+            dsSpecBufRev: Nil,
+            dsSpecBufLen: 0,
+            dsWarnSeq: st.dsWarnSeq,
+        },
+        Cons(mark, rest) -> {
+            let limit = if (mark < st.dsSpecBufLen) mark else st.dsSpecBufLen;
+            let dropN = st.dsSpecBufLen - limit;
+            DiagState {
+                dsFiles: st.dsFiles,
+                dsLineTables: st.dsLineTables,
+                dsLastDiag: st.dsLastDiag,
+                dsCaptureWarns: st.dsCaptureWarns,
+                dsWarnsRev: st.dsWarnsRev,
+                dsWarnRecsRev: st.dsWarnRecsRev,
+                dsLastWarnRec: st.dsLastWarnRec,
+                dsSpecMarks: rest,
+                dsSpecBufRev: dropListPrefix(st.dsSpecBufRev, dropN),
+                dsSpecBufLen: limit,
+                dsWarnSeq: st.dsWarnSeq,
             }
         },
-    }
-
-pub def diagDiscardSpeculativeWarnings(): Void =
-    match @gDiagSpecMarks {
-        Nil -> gDiagSpecBuf <- vecNew(),
-        Cons(mark, rest) -> {
-            gDiagSpecMarks <- rest;
-            let cur = @gDiagSpecBuf;
-            let kept = vecNew();
-            let n = vecLen(cur);
-            let limit = if (mark < n) mark else n;
-            let i = cell 0;
-            while (@i < limit) {
-                vecPush(kept, vecGetOr(cur, @i, ("", None)));
-                i <- @i + 1
-            };
-            gDiagSpecBuf <- kept
-        },
-    }
+    };
+    mvarPut(gDiagState, nextSt)
+}
 
 pub def diagEmitWarn(msg: String): Void = {
-    gDiagWarnSeq <- @gDiagWarnSeq + 1;
-    let recOpt = @gDiagLastWarnRec;
-    gDiagLastWarnRec <- None;
-    match @gDiagSpecMarks {
-        Cons(_, _) -> vecPush(@gDiagSpecBuf, (msg, recOpt)),
+    let st = mvarTake(gDiagState);
+    let recOpt = st.dsLastWarnRec;
+    let shouldPrint = cell false;
+    let nextSt = match st.dsSpecMarks {
+        Cons(_, _) -> DiagState {
+            dsFiles: st.dsFiles,
+            dsLineTables: st.dsLineTables,
+            dsLastDiag: st.dsLastDiag,
+            dsCaptureWarns: st.dsCaptureWarns,
+            dsWarnsRev: st.dsWarnsRev,
+            dsWarnRecsRev: st.dsWarnRecsRev,
+            dsLastWarnRec: None,
+            dsSpecMarks: st.dsSpecMarks,
+            dsSpecBufRev: Cons((msg, recOpt), st.dsSpecBufRev),
+            dsSpecBufLen: st.dsSpecBufLen + 1,
+            dsWarnSeq: st.dsWarnSeq + 1,
+        },
         Nil ->
-            if (@gDiagCaptureWarns) {
-                vecPush(@gDiagWarns, msg);
-                match recOpt {
-                    Some(r) -> vecPush(@gDiagWarnRecs, r),
-                    None -> (),
+            if (st.dsCaptureWarns) {
+                let nextRecs = match recOpt {
+                    Some(r) -> Cons(r, st.dsWarnRecsRev),
+                    None -> st.dsWarnRecsRev,
+                };
+                DiagState {
+                    dsFiles: st.dsFiles,
+                    dsLineTables: st.dsLineTables,
+                    dsLastDiag: st.dsLastDiag,
+                    dsCaptureWarns: st.dsCaptureWarns,
+                    dsWarnsRev: Cons(msg, st.dsWarnsRev),
+                    dsWarnRecsRev: nextRecs,
+                    dsLastWarnRec: None,
+                    dsSpecMarks: Nil,
+                    dsSpecBufRev: st.dsSpecBufRev,
+                    dsSpecBufLen: st.dsSpecBufLen,
+                    dsWarnSeq: st.dsWarnSeq + 1,
                 }
             } else {
-                eprintLn(msg)
+                shouldPrint <- true;
+                DiagState {
+                    dsFiles: st.dsFiles,
+                    dsLineTables: st.dsLineTables,
+                    dsLastDiag: st.dsLastDiag,
+                    dsCaptureWarns: st.dsCaptureWarns,
+                    dsWarnsRev: st.dsWarnsRev,
+                    dsWarnRecsRev: st.dsWarnRecsRev,
+                    dsLastWarnRec: None,
+                    dsSpecMarks: Nil,
+                    dsSpecBufRev: st.dsSpecBufRev,
+                    dsSpecBufLen: st.dsSpecBufLen,
+                    dsWarnSeq: st.dsWarnSeq + 1,
+                }
             },
-    }
+    };
+    mvarPut(gDiagState, nextSt);
+    if (@shouldPrint) eprintLn(msg) else ()
 }
 
-pub def diagLastError(): Option DiagRecord = @gLastDiag
+pub def diagLastError(): Option DiagRecord = (mvarRead(gDiagState)).dsLastDiag
 
-pub def diagRegisterFile(path: String, src: String): Int = {
-    let fs = @gDiagFiles;
-    vecPush(fs, MkSourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: false });
-    vecPush(@gDiagLineTables, None);
-    vecLen(fs)
+def registerFileInternal(sf: SourceFile): Int = {
+    let st = mvarTake(gDiagState);
+    let nextFiles = immAppendFile(st.dsFiles, sf);
+    let nextTables = immAppendLineTable(st.dsLineTables, None);
+    let count = immArrayLen(nextFiles);
+    mvarPut(gDiagState, DiagState {
+        dsFiles: nextFiles,
+        dsLineTables: nextTables,
+        dsLastDiag: st.dsLastDiag,
+        dsCaptureWarns: st.dsCaptureWarns,
+        dsWarnsRev: st.dsWarnsRev,
+        dsWarnRecsRev: st.dsWarnRecsRev,
+        dsLastWarnRec: st.dsLastWarnRec,
+        dsSpecMarks: st.dsSpecMarks,
+        dsSpecBufRev: st.dsSpecBufRev,
+        dsSpecBufLen: st.dsSpecBufLen,
+        dsWarnSeq: st.dsWarnSeq,
+    });
+    count
 }
 
-pub def diagRegisterBuiltinStdlibFile(path: String, src: String): Int = {
-    let fs = @gDiagFiles;
-    vecPush(fs, MkSourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: true });
-    vecPush(@gDiagLineTables, None);
-    vecLen(fs)
-}
+pub def diagRegisterFile(path: String, src: String): Int =
+    registerFileInternal(MkSourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: false })
+
+pub def diagRegisterBuiltinStdlibFile(path: String, src: String): Int =
+    registerFileInternal(MkSourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: true })
 
 pub def diagGetFile(fileId: Int): Option SourceFile = {
-    let fs = @gDiagFiles;
-    if (fileId <= 0 || fileId > vecLen(fs)) None
-    else Some(vecGetOr(fs, fileId - 1, MkSourceFile { sfPath: "", sfContent: "", sfIsBuiltinStdlib: false }))
+    let fs = (mvarRead(gDiagState)).dsFiles;
+    if (fileId <= 0 || fileId > immArrayLen(fs)) None
+    else Some(immArrayGet(fs, fileId - 1))
 }
 
-pub def diagRegisteredFiles(): Vec SourceFile = @gDiagFiles
+pub def diagRegisteredFiles(): Vec SourceFile = {
+    let fs = (mvarRead(gDiagState)).dsFiles;
+    let n = immArrayLen(fs);
+    let out = vecWithCap(n);
+    let i = cell 0;
+    while (@i < n) {
+        let k = @i;
+        vecPush(out, immArrayGet(fs, k));
+        i <- k + 1
+    };
+    out
+}
 
-pub def diagFileCount(): Int = vecLen(@gDiagFiles)
+pub def diagFileCount(): Int = immArrayLen((mvarRead(gDiagState)).dsFiles)
 
-def buildLineStarts(src: String): Vec Int = {
+def buildLineStarts(src: String): ImmArray Int = {
     let starts: Vec Int = vecNew();
     vecPush(starts, 0);
     let n = strLen(src);
@@ -204,33 +525,71 @@ def buildLineStarts(src: String): Vec Int = {
         if (strByteAt(src, idx) == 10) vecPush(starts, idx + 1) else ();
         i <- idx + 1
     };
-    starts
+    let m = vecLen(starts);
+    let arr = arrayNewZeroed(m);
+    let j = cell 0;
+    while (@j < m) {
+        let k = @j;
+        arraySet(arr, k, vecGetOr(starts, k, 0));
+        j <- k + 1
+    };
+    arrayFreeze(arr)
 }
 
-def getOrBuildLineStarts(fileId: Int, src: String): Vec Int = {
-    let tbls = @gDiagLineTables;
+def getOrBuildLineStarts(fileId: Int, src: String): ImmArray Int = {
+    let tbls = (mvarRead(gDiagState)).dsLineTables;
     let idx = fileId - 1;
-    match vecGetOr(tbls, idx, None) {
-        Some(v) -> v,
-        None -> {
-            let v = buildLineStarts(src);
-            vecSet(tbls, idx, Some(v));
-            v
-        },
-    }
+    if (idx >= 0 && idx < immArrayLen(tbls)) {
+        match immArrayGet(tbls, idx) {
+            Some(v) -> v,
+            None -> {
+                let v = buildLineStarts(src);
+                if (atomicLoad(gDiagParallelActive) == 0) {
+                    let st = mvarTake(gDiagState);
+                    let n = immArrayLen(st.dsLineTables);
+                    if (idx >= 0 && idx < n) {
+                        let arr = arrayNewZeroed(n);
+                        let i = cell 0;
+                        while (@i < n) {
+                            let k = @i;
+                            arraySet(arr, k, immArrayGet(st.dsLineTables, k));
+                            i <- k + 1
+                        };
+                        arraySet(arr, idx, Some(v));
+                        mvarPut(gDiagState, DiagState {
+                            dsFiles: st.dsFiles,
+                            dsLineTables: arrayFreeze(arr),
+                            dsLastDiag: st.dsLastDiag,
+                            dsCaptureWarns: st.dsCaptureWarns,
+                            dsWarnsRev: st.dsWarnsRev,
+                            dsWarnRecsRev: st.dsWarnRecsRev,
+                            dsLastWarnRec: st.dsLastWarnRec,
+                            dsSpecMarks: st.dsSpecMarks,
+                            dsSpecBufRev: st.dsSpecBufRev,
+                            dsSpecBufLen: st.dsSpecBufLen,
+                            dsWarnSeq: st.dsWarnSeq,
+                        })
+                    } else {
+                        mvarPut(gDiagState, st)
+                    }
+                };
+                v
+            },
+        }
+    } else buildLineStarts(src)
 }
 
 def lineColForFilePos(fileId: Int, src: String, pos: Int): (Int, Int) = {
     let starts = getOrBuildLineStarts(fileId, src);
     let lo = cell 0;
-    let hi = cell (vecLen(starts) - 1);
+    let hi = cell (immArrayLen(starts) - 1);
     while (@lo < @hi) {
         let mid = (@lo + @hi + 1) / 2;
-        if (vecGetOr(starts, mid, 0) <= pos) lo <- mid
+        if (immArrayGet(starts, mid) <= pos) lo <- mid
         else hi <- mid - 1
     };
     let lineIdx = @lo;
-    let lineStart = vecGetOr(starts, lineIdx, 0);
+    let lineStart = immArrayGet(starts, lineIdx);
     (lineIdx + 1, (pos - lineStart) + 1)
 }
 
@@ -371,14 +730,29 @@ def formatDiagCommon(
 
 def formatDiagInternal(kind: String, fileId: Int, startByte: Int, endByte: Int, msg: String, hintOpt: Option String, showNear: Bool): String = {
     let tag = shortDiagKind(kind);
-    gLastDiag <- Some(MkDiagRecord {
-        drKind: tag,
-        drFileId: fileId,
-        drStart: startByte,
-        drEnd: endByte,
-        drMsg: msg,
-        drHint: hintOpt,
-    });
+    if (atomicLoad(gDiagParallelActive) == 0) {
+        let st = mvarTake(gDiagState);
+        mvarPut(gDiagState, DiagState {
+            dsFiles: st.dsFiles,
+            dsLineTables: st.dsLineTables,
+            dsLastDiag: Some(MkDiagRecord {
+                drKind: tag,
+                drFileId: fileId,
+                drStart: startByte,
+                drEnd: endByte,
+                drMsg: msg,
+                drHint: hintOpt,
+            }),
+            dsCaptureWarns: st.dsCaptureWarns,
+            dsWarnsRev: st.dsWarnsRev,
+            dsWarnRecsRev: st.dsWarnRecsRev,
+            dsLastWarnRec: st.dsLastWarnRec,
+            dsSpecMarks: st.dsSpecMarks,
+            dsSpecBufRev: st.dsSpecBufRev,
+            dsSpecBufLen: st.dsSpecBufLen,
+            dsWarnSeq: st.dsWarnSeq,
+        })
+    };
     formatDiagCommon("error", tag, fileId, startByte, endByte, msg, hintOpt, showNear)
 }
 
@@ -390,14 +764,29 @@ pub def formatDiagAt(kind: String, fileId: Int, startByte: Int, endByte: Int, ms
 
 pub def formatSpanWarnHint(kind: String, sp: Span, msg: String, hint: String): String = {
     let hintOpt = if (strLen(hint) > 0) Some(hint) else None;
-    gDiagLastWarnRec <- Some(MkDiagRecord {
-        drKind: kind,
-        drFileId: sp.fileId,
-        drStart: sp.start,
-        drEnd: sp.end,
-        drMsg: msg,
-        drHint: hintOpt,
-    });
+    if (atomicLoad(gDiagParallelActive) == 0) {
+        let st = mvarTake(gDiagState);
+        mvarPut(gDiagState, DiagState {
+            dsFiles: st.dsFiles,
+            dsLineTables: st.dsLineTables,
+            dsLastDiag: st.dsLastDiag,
+            dsCaptureWarns: st.dsCaptureWarns,
+            dsWarnsRev: st.dsWarnsRev,
+            dsWarnRecsRev: st.dsWarnRecsRev,
+            dsLastWarnRec: Some(MkDiagRecord {
+                drKind: kind,
+                drFileId: sp.fileId,
+                drStart: sp.start,
+                drEnd: sp.end,
+                drMsg: msg,
+                drHint: hintOpt,
+            }),
+            dsSpecMarks: st.dsSpecMarks,
+            dsSpecBufRev: st.dsSpecBufRev,
+            dsSpecBufLen: st.dsSpecBufLen,
+            dsWarnSeq: st.dsWarnSeq,
+        })
+    };
     formatDiagCommon("warning", kind, sp.fileId, sp.start, sp.end, msg, hintOpt, false)
 }
 

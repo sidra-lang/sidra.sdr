@@ -25169,5 +25169,217 @@ done
 echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr/gc_aux.sdr verified"
 PASS=$((PASS + 1))
 
+# 91. P4.4 Multi-Core Parallel Infer, Core Lowering & Escape Analysis
+echo "=== Section 91: P4.4 Multi-Core Parallel Infer, Core Lowering & Escape Analysis ==="
+T91_DIR="$TMP_DIR/sec91_parallel"
+mkdir -p "$T91_DIR"
+
+# 91a. Byte-identical LLVM IR (--dev and -O2) + native parity across SIDRA_JOBS=1 vs SIDRA_JOBS=4
+python3 - "$T91_DIR/par_parity.sdr" << 'PYEOF'
+import sys
+out = [
+    "use std.vec.{Vec, vecNew, vecPush, vecLen}",
+    "use std.map.{Map, mapNew, mapInsert, mapGet}",
+    "use std.option.{Option, Some, None}",
+    "use std.list.{listMap, listLen}",
+    "use std.str.intToStr",
+    "data Pair a { Pair { px: a, py: a } }",
+    "def pairSum(p: Pair Int): Int = p.px + p.py",
+    "def idPoly(x: a): a = x",
+    "def mapPair(p: Pair a, f: a -> b): Pair b = Pair { px: f(p.px), py: f(p.py) }",
+]
+for i in range(72):
+    out.append(
+        f"def fn_{i}(x: Int): Int = {{\n"
+        f"    let c = cell (x + {i});\n"
+        f"    let v: Vec Int = vecNew();\n"
+        f"    vecPush(v, @c);\n"
+        f"    let p = mapPair(Pair {{ px: @c, py: vecLen(v) }}, (k: Int) -> k + 1);\n"
+        f"    pairSum(p) + idPoly({i % 7})\n"
+        f"}}"
+    )
+out.append(
+    "def main(): Void = {\n"
+    "    let m: Map Int Int = mapNew();\n"
+    "    mapInsert(m, 1, fn_0(10));\n"
+    "    mapInsert(m, 2, fn_71(20));\n"
+    "    let a = match mapGet(m, 1) { Some(v) -> v, None -> 0 };\n"
+    "    let b = match mapGet(m, 2) { Some(v) -> v, None -> 0 };\n"
+    "    printLn(intToStr(a + b + fn_35(5)))\n"
+    "}"
+)
+with open(sys.argv[1], "w") as f:
+    f.write("\n".join(out) + "\n")
+PYEOF
+
+SIDRA_JOBS=1 "$SIDRA_BIN" -e --dev --no-cache "$T91_DIR/par_parity.sdr" -o "$T91_DIR/parity_dev_j1.ll"
+SIDRA_JOBS=4 "$SIDRA_BIN" -e --dev --no-cache "$T91_DIR/par_parity.sdr" -o "$T91_DIR/parity_dev_j4.ll"
+if ! cmp -s "$T91_DIR/parity_dev_j1.ll" "$T91_DIR/parity_dev_j4.ll"; then
+    echo "FAIL [t91a_dev_ir_parity]: SIDRA_JOBS=1 and SIDRA_JOBS=4 produced different --dev LLVM IR" >&2
+    diff -u "$T91_DIR/parity_dev_j1.ll" "$T91_DIR/parity_dev_j4.ll" | head -n 40 >&2
+    exit 1
+fi
+
+SIDRA_JOBS=1 "$SIDRA_BIN" -e -O2 --no-cache "$T91_DIR/par_parity.sdr" -o "$T91_DIR/parity_o2_j1.ll"
+SIDRA_JOBS=4 "$SIDRA_BIN" -e -O2 --no-cache "$T91_DIR/par_parity.sdr" -o "$T91_DIR/parity_o2_j4.ll"
+if ! cmp -s "$T91_DIR/parity_o2_j1.ll" "$T91_DIR/parity_o2_j4.ll"; then
+    echo "FAIL [t91a_o2_ir_parity]: SIDRA_JOBS=1 and SIDRA_JOBS=4 produced different -O2 LLVM IR" >&2
+    diff -u "$T91_DIR/parity_o2_j1.ll" "$T91_DIR/parity_o2_j4.ll" | head -n 40 >&2
+    exit 1
+fi
+
+SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 --no-cache "$T91_DIR/par_parity.sdr" -o "$T91_DIR/parity_bin$EXE_EXT"
+T91A_OUT="$("$T91_DIR/parity_bin$EXE_EXT")"
+assert_eq "t91a_native_output" "151" "$T91A_OUT"
+
+# 91b. Deterministic warning order & warnedDep dedup across workers
+python3 - "$T91_DIR/par_warn.sdr" << 'PYEOF'
+import sys
+out = ["use std.str.intToStr"]
+for i in range(72):
+    if i in (5, 35, 70):
+        out.append(f"def wfn_{i}(x: Int): Int = {{ let h = gcPin(x); gcUnpin(h); x + {i} }}")
+    else:
+        out.append(f"def wfn_{i}(x: Int): Int = x + {i}")
+out.append("def main(): Void = printLn(intToStr(wfn_5(1) + wfn_35(2) + wfn_70(3)))")
+with open(sys.argv[1], "w") as f:
+    f.write("\n".join(out) + "\n")
+PYEOF
+
+T91B_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" check --no-cache "$T91_DIR/par_warn.sdr" 2>&1)"
+for run_i in 1 2 3; do
+    T91B_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" check --no-cache "$T91_DIR/par_warn.sdr" 2>&1)"
+    assert_eq "t91b_warn_parity_run_${run_i}" "$T91B_J1" "$T91B_J4"
+done
+
+# 91c. Deterministic first-error + --json DiagRecord parity (Pass 6 type error + Pass 7 exhaustiveness error)
+python3 - "$T91_DIR/par_err_p6.sdr" "$T91_DIR/par_err_p7.sdr" << 'PYEOF'
+import sys
+p6 = ["use std.str.intToStr"]
+for i in range(72):
+    if i == 12:
+        p6.append(f"def efn_{i}(x: Int): Int = \"bad_first\"")
+    elif i == 60:
+        p6.append(f"def efn_{i}(x: Int): Int = true")
+    elif i == 65:
+        p6.append(f"def efn_{i}(x: Int): Int = {{ let h = gcPin(x); gcUnpin(h); x }}")
+    else:
+        p6.append(f"def efn_{i}(x: Int): Int = x + {i}")
+p6.append("def main(): Void = printLn(intToStr(efn_0(1)))")
+with open(sys.argv[1], "w") as f:
+    f.write("\n".join(p6) + "\n")
+
+p7 = ["use std.str.intToStr", "data Tri { TA, TB, TC }"]
+for i in range(72):
+    if i == 15:
+        p7.append(f"def p7fn_{i}(t: Tri): Int = match t {{ TA -> 1, TB -> 2 }}")
+    elif i == 62:
+        p7.append(f"def p7fn_{i}(t: Tri): Int = match t {{ TA -> 1 }}")
+    else:
+        p7.append(f"def p7fn_{i}(x: Int): Int = x + {i}")
+p7.append("def main(): Void = printLn(intToStr(p7fn_15(TA)))")
+with open(sys.argv[2], "w") as f:
+    f.write("\n".join(p7) + "\n")
+PYEOF
+
+set +e
+T91C6_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/par_err_p6.sdr" 2>&1)"
+T91C6_J1_RC=$?
+T91C6_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/par_err_p6.sdr" 2>&1)"
+T91C6_J4_RC=$?
+T91C7_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/par_err_p7.sdr" 2>&1)"
+T91C7_J1_RC=$?
+T91C7_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/par_err_p7.sdr" 2>&1)"
+T91C7_J4_RC=$?
+set -e
+if [ "$T91C6_J1_RC" -eq 0 ] || [ "$T91C6_J4_RC" -eq 0 ]; then
+    echo "FAIL [t91c_p6_err]: expected failure" >&2
+    exit 1
+fi
+assert_eq "t91c_p6_json_parity" "$T91C6_J1" "$T91C6_J4"
+if [ "$T91C7_J1_RC" -eq 0 ] || [ "$T91C7_J4_RC" -eq 0 ]; then
+    echo "FAIL [t91c_p7_err]: expected failure" >&2
+    exit 1
+fi
+assert_eq "t91c_p7_json_parity" "$T91C7_J1" "$T91C7_J4"
+
+# 91d. Forward-call $Local closure mode-narrowing soundness under parallel Pass 6
+python3 - "$T91_DIR/par_fwd_local.sdr" << 'PYEOF'
+import sys
+out = [
+    "use std.conc.{spawn, await}",
+    "use std.str.intToStr",
+    "def earlyCaller(): Int = { let f = lateLocalMaker(10); let t = spawn(() -> f(5)); await(t) }",
+]
+for i in range(68):
+    out.append(f"def pad_{i}(x: Int): Int = x + {i}")
+out.append("def lateLocalMaker(x: Int): Int -> Int = { let c = cell x; (y: Int) -> @c + y }")
+out.append("def main(): Void = printLn(intToStr(earlyCaller()))")
+with open(sys.argv[1], "w") as f:
+    f.write("\n".join(out) + "\n")
+PYEOF
+
+set +e
+T91D_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" check --no-cache "$T91_DIR/par_fwd_local.sdr" 2>&1)"
+T91D_J1_RC=$?
+T91D_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" check --no-cache "$T91_DIR/par_fwd_local.sdr" 2>&1)"
+T91D_J4_RC=$?
+set -e
+if [ "$T91D_J1_RC" -eq 0 ] || [ "$T91D_J4_RC" -eq 0 ]; then
+    echo "FAIL [t91d_fwd_local]: forward call returning \$Local closure passed to spawn must be rejected (j1=$T91D_J1_RC, j4=$T91D_J4_RC)" >&2
+    exit 1
+fi
+assert_eq "t91d_fwd_local_parity" "$T91D_J1" "$T91D_J4"
+
+# 91e. Unannotated forward alias to explicit-signature def under parallel Pass 6
+python3 - "$T91_DIR/par_fwd_alias.sdr" << 'PYEOF'
+import sys
+out = ["use std.str.intToStr", "def earlyAlias = lateTarget"]
+for i in range(68):
+    out.append(f"def pad_{i}(x: Int): Int = x + {i}")
+out.append("def lateTarget(x: Int): Int = x * 3 + 1")
+out.append("def main(): Void = printLn(intToStr(earlyAlias(14)))")
+with open(sys.argv[1], "w") as f:
+    f.write("\n".join(out) + "\n")
+PYEOF
+
+SIDRA_JOBS=1 "$SIDRA_BIN" -e --dev --no-cache "$T91_DIR/par_fwd_alias.sdr" -o "$T91_DIR/alias_j1.ll"
+SIDRA_JOBS=4 "$SIDRA_BIN" -e --dev --no-cache "$T91_DIR/par_fwd_alias.sdr" -o "$T91_DIR/alias_j4.ll"
+if ! cmp -s "$T91_DIR/alias_j1.ll" "$T91_DIR/alias_j4.ll"; then
+    echo "FAIL [t91e_fwd_alias_ir]: SIDRA_JOBS=1 vs 4 diverged on unannotated forward alias" >&2
+    exit 1
+fi
+SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --dev --no-cache "$T91_DIR/par_fwd_alias.sdr" -o "$T91_DIR/alias_bin$EXE_EXT"
+assert_eq "t91e_fwd_alias_out" "43" "$("$T91_DIR/alias_bin$EXE_EXT")"
+
+# 91f. Rigid type parameter violation in annotated def under parallel Pass 6
+python3 - "$T91_DIR/par_rigid_err.sdr" << 'PYEOF'
+import sys
+out = ["use std.str.intToStr"]
+for i in range(70):
+    if i == 50:
+        out.append("def badRigid: forall a. a -> Int = (x) -> x + 1")
+    else:
+        out.append(f"def pad_{i}(x: Int): Int = x + {i}")
+out.append("def main(): Void = printLn(intToStr(badRigid(1)))")
+with open(sys.argv[1], "w") as f:
+    f.write("\n".join(out) + "\n")
+PYEOF
+
+set +e
+T91F_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" check --no-cache "$T91_DIR/par_rigid_err.sdr" 2>&1)"
+T91F_J1_RC=$?
+T91F_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" check --no-cache "$T91_DIR/par_rigid_err.sdr" 2>&1)"
+T91F_J4_RC=$?
+set -e
+if [ "$T91F_J1_RC" -eq 0 ] || [ "$T91F_J4_RC" -eq 0 ]; then
+    echo "FAIL [t91f_rigid_err]: rigid type parameter violation must be rejected (j1=$T91F_J1_RC, j4=$T91F_J4_RC)" >&2
+    exit 1
+fi
+assert_eq "t91f_rigid_err_parity" "$T91F_J1" "$T91F_J4"
+
+echo "PASS [p44_parallel_infer_core_escape]: byte-identical IR, deterministic warnings/errors, forward \$Local & rigid soundness verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
