@@ -23121,5 +23121,466 @@ fi
 echo "PASS [p42_incremental_sdri_and_crosswt]: .sdri per-module check, dev CGU fast-path, racy-mtime guard, soundness & cross-worktree cache verified"
 PASS=$((PASS + 1))
 
+# 89. Freestanding runtime mode (`--freestanding`), `Cell S` projection, `__rt*` intrinsics & pure Sidra `runtime/base.sdr`
+T89_DIR="$TMP_DIR/t89_freestanding"
+mkdir -p "$T89_DIR"
+
+# 89a. Positive E2E: extern data + Cell.field + Option(Cell) NULL niche + Concept intrusive list + atomics on unboxed enum + global/TLS/alloca/index
+cat > "$T89_DIR/rt_mod.sdr" << 'EOF'
+data SchedState { ThrRunning, ThrParked, ThrIdle }
+
+extern data NodeHdr {
+    next: Option (Cell Node),
+    prev: Option (Cell Node),
+}
+
+extern data Node {
+    hdr: NodeHdr,
+    val: Int,
+    state: SchedState,
+}
+
+concept IntrusiveNode a {
+    def nodeNext(p: Cell a): Cell (Option (Cell a)),
+    def nodePrev(p: Cell a): Cell (Option (Cell a)),
+}
+
+instance IntrusiveNode Node {
+    def nodeNext(p: Cell Node) = p.hdr.next
+    def nodePrev(p: Cell Node) = p.hdr.prev
+}
+
+def (IntrusiveNode a) => listPushFront(head: Cell (Option (Cell a)), node: Cell a): Void = {
+    let old = @head;
+    nodeNext(node) <- old;
+    nodePrev(node) <- None;
+    match old {
+        Some(h) -> nodePrev(h) <- Some(node),
+        None -> (),
+    };
+    head <- Some(node)
+}
+
+def (IntrusiveNode a) => listPopFront(head: Cell (Option (Cell a))): Option (Cell a) = {
+    let h = (@head)?;
+    let nxt = @nodeNext(h);
+    head <- nxt;
+    match nxt {
+        Some(n) -> nodePrev(n) <- None,
+        None -> (),
+    };
+    nodeNext(h) <- None;
+    Some(h)
+}
+
+def gCounter(): Cell Int = __rtGlobal("__t89_global_cnt")
+def tlsAcc(): Cell Int = __rtTls("__t89_tls_acc")
+def gHead(): Cell (Option (Cell Node)) = __rtGlobal("__t89_list_head")
+
+pub extern "t89_run_suite" def t89_run_suite(): Int = {
+    let nodes: Cell Node = __rtAllocaArray(2);
+    let n0 = __rtIndex(nodes, 0);
+    let n1 = __rtIndex(nodes, 1);
+    n0.val <- 10;
+    n0.state <- ThrRunning;
+    n1.val <- 32;
+    n1.state <- ThrRunning;
+
+    let head = gHead();
+    // Global zeroinitializer starts as NULL -> Option(Cell Node) None!
+    let initiallyNone = match @head { None -> 1, Some(_) -> 0 };
+    listPushFront(head, n0);
+    listPushFront(head, n1);
+
+    let casOk1 = __rtAtomicCas(n1.state, ThrRunning, ThrParked, 4, 0);
+    let casFail = __rtAtomicCas(n1.state, ThrRunning, ThrIdle, 4, 0);
+    let stScore = match __rtAtomicLoad(n1.state, 1) {
+        ThrParked -> 100,
+        _ -> 0,
+    };
+    __rtAtomicStore(gCounter(), 5, 2);
+    let prev = __rtAtomicFetchAdd(gCounter(), 7, 4);
+    __rtAtomicFence(4);
+    tlsAcc() <- prev + @gCounter();
+
+    let p1 = match listPopFront(head) { Some(p) -> @p.val, None -> -1000 };
+    let p2 = match listPopFront(head) { Some(p) -> @p.val, None -> -1000 };
+    let p3 = match listPopFront(head) { Some(_) -> -1000, None -> 1 };
+
+    let sz = __rtSizeOf(n0);
+    let fa = __rtPtrToInt(__rtFrameAddr());
+    __rtCompilerBarrier();
+    let ok = __rtExpect(casOk1 && !casFail && sz >= 24 && fa != 0, true);
+    (if (ok) 1000 else 0) + initiallyNone + stScore + @tlsAcc() + p1 + p2 + p3
+}
+EOF
+
+cat > "$T89_DIR/driver.sdr" << 'EOF'
+use std.str.intToStr
+extern "t89_run_suite" def t89_run_suite(): Int
+def main(): Void = printLn(intToStr(t89_run_suite()))
+EOF
+
+"$SIDRA_BIN" check --freestanding "$T89_DIR/rt_mod.sdr" >/dev/null
+"$SIDRA_BIN" --freestanding -e "$T89_DIR/rt_mod.sdr" -o "$T89_DIR/rt_mod.ll"
+"$SIDRA_BIN" -e "$T89_DIR/driver.sdr" -o "$T89_DIR/driver.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$T89_DIR/rt_mod.ll" -x ir "$T89_DIR/driver.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
+    -o "$T89_DIR/t89_app$EXE_EXT"
+# 1000 (ok) + 1 (initiallyNone) + 100 (ThrParked) + 17 (prev 5 + counter 12) + 32 (n1) + 10 (n0) + 1 (empty) = 1161
+assert_eq "t89_freestanding_e2e" "1161" "$("$T89_DIR/t89_app$EXE_EXT")"
+
+# 89b. Negative: `__rt*` intrinsic rejected outside `--freestanding`
+cat > "$T89_DIR/neg_rt_user.sdr" << 'EOF'
+def main(): Void = {
+    let g: Cell Int = __rtGlobal("__bad_sym");
+    let _ = @g;
+    ()
+}
+EOF
+set +e
+T89_NEG1="$("$SIDRA_BIN" check "$T89_DIR/neg_rt_user.sdr" 2>&1)"
+T89_NEG1_RC=$?
+set -e
+if [ "$T89_NEG1_RC" -eq 0 ] || ! printf '%s' "$T89_NEG1" | grep -q "restricted to '--freestanding' mode"; then
+    echo "FAIL [t89_neg_rt_user]: expected freestanding gate error, got rc=$T89_NEG1_RC: $T89_NEG1" >&2
+    exit 1
+fi
+
+# 89c. Negative: `Cell S` `.field` projection rejected outside `--freestanding`
+cat > "$T89_DIR/neg_cell_proj.sdr" << 'EOF'
+extern data Pair { a: Int, b: Int }
+def bad(p: Cell Pair): Int = @p.a
+def main(): Void = ()
+EOF
+set +e
+T89_NEG2="$("$SIDRA_BIN" check "$T89_DIR/neg_cell_proj.sdr" 2>&1)"
+T89_NEG2_RC=$?
+set -e
+if [ "$T89_NEG2_RC" -eq 0 ]; then
+    echo "FAIL [t89_neg_cell_proj]: expected Cell.field rejection outside --freestanding" >&2
+    exit 1
+fi
+
+# 89d. Negative: implicit GC allocation rejected inside `--freestanding`
+cat > "$T89_DIR/neg_gc_alloc.sdr" << 'EOF'
+pub extern "t89_bad_alloc" def t89_bad_alloc(x: Int): Cell Int = cell x
+EOF
+set +e
+T89_NEG3="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_gc_alloc.sdr" -o "$T89_DIR/neg_gc_alloc.ll" 2>&1)"
+T89_NEG3_RC=$?
+set -e
+if [ "$T89_NEG3_RC" -eq 0 ] || ! printf '%s' "$T89_NEG3" | grep -q "freestanding compilation failed"; then
+    echo "FAIL [t89_neg_gc_alloc]: expected freestanding no-GC error, got rc=$T89_NEG3_RC: $T89_NEG3" >&2
+    exit 1
+fi
+
+# 89e. Negative: `__rtAllocaArray` with non-literal or non-positive count rejected cleanly
+cat > "$T89_DIR/neg_alloca_dyn.sdr" << 'EOF'
+pub extern "t89_bad_alloca" def t89_bad_alloca(n: Int): Ptr = {
+    let a: Cell Int = __rtAllocaArray(n);
+    __rtCellToPtr(a)
+}
+EOF
+set +e
+T89_NEG4="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_alloca_dyn.sdr" -o "$T89_DIR/neg_alloca_dyn.ll" 2>&1)"
+T89_NEG4_RC=$?
+set -e
+if [ "$T89_NEG4_RC" -eq 0 ] || ! printf '%s' "$T89_NEG4" | grep -q "positive integer literal count"; then
+    echo "FAIL [t89_neg_alloca_dyn]: expected literal count error, got rc=$T89_NEG4_RC: $T89_NEG4" >&2
+    exit 1
+fi
+
+# 89f. Negative: conflicting `__rtGlobal` types / `__rtGlobal` vs `__rtTls` on same symbol rejected
+cat > "$T89_DIR/neg_global_conflict.sdr" << 'EOF'
+pub extern "t89_bad_glob" def t89_bad_glob(): Int = {
+    let g1: Cell Int32 = __rtGlobal("__t89_conflict_sym");
+    let g2: Cell Int = __rtGlobal("__t89_conflict_sym");
+    i32ToInt(@g1) + @g2
+}
+EOF
+set +e
+T89_NEG5="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_global_conflict.sdr" -o "$T89_DIR/neg_global_conflict.ll" 2>&1)"
+T89_NEG5_RC=$?
+set -e
+if [ "$T89_NEG5_RC" -eq 0 ] || ! printf '%s' "$T89_NEG5" | grep -q "conflicting declaration for runtime symbol"; then
+    echo "FAIL [t89_neg_global_conflict]: expected conflicting runtime symbol error, got rc=$T89_NEG5_RC: $T89_NEG5" >&2
+    exit 1
+fi
+
+# 89g. Negative: invalid atomic ordering (`release` on load) rejected before Clang
+cat > "$T89_DIR/neg_atomic_ord.sdr" << 'EOF'
+pub extern "t89_bad_ord" def t89_bad_ord(): Int = {
+    let g: Cell Int = __rtGlobal("__t89_ord_sym");
+    __rtAtomicLoad(g, 2)
+}
+EOF
+set +e
+T89_NEG6="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_atomic_ord.sdr" -o "$T89_DIR/neg_atomic_ord.ll" 2>&1)"
+T89_NEG6_RC=$?
+set -e
+if [ "$T89_NEG6_RC" -eq 0 ] || ! printf '%s' "$T89_NEG6" | grep -q "invalid '__rtAtomicLoad'"; then
+    echo "FAIL [t89_neg_atomic_ord]: expected invalid atomic ordering error, got rc=$T89_NEG6_RC: $T89_NEG6" >&2
+    exit 1
+fi
+
+# 89h. Negative: runtime-initialized top-level global rejected in `--freestanding`
+cat > "$T89_DIR/neg_top_global.sdr" << 'EOF'
+def gInit: Int = 42
+pub extern "t89_bad_top" def t89_bad_top(): Int = gInit
+EOF
+set +e
+T89_NEG7="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_top_global.sdr" -o "$T89_DIR/neg_top_global.ll" 2>&1)"
+T89_NEG7_RC=$?
+set -e
+if [ "$T89_NEG7_RC" -eq 0 ] || ! printf '%s' "$T89_NEG7" | grep -q "forbids runtime-initialized top-level global"; then
+    echo "FAIL [t89_neg_top_global]: expected top-level global error, got rc=$T89_NEG7_RC: $T89_NEG7" >&2
+    exit 1
+fi
+
+# 89i. Cache isolation: `check --freestanding` must NOT poison subsequent normal `check`
+mkdir -p "$T89_DIR/cache_proj/src"
+cat > "$T89_DIR/cache_proj/sidra.toml" << 'EOF'
+name = "t89_cache_proj"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T89_DIR/cache_proj/src/main.sdr" << 'EOF'
+pub extern "t89_cache_fn" def t89_cache_fn(): Int = {
+    let g: Cell Int = __rtGlobal("__t89_cache_g");
+    @g
+}
+EOF
+ABS_SIDRA_89="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+(cd "$T89_DIR/cache_proj" && SIDRA_CACHE_DIR="$T89_DIR/cache_dir" "$ABS_SIDRA_89" check --freestanding >/dev/null)
+set +e
+T89_NEG8="$(cd "$T89_DIR/cache_proj" && SIDRA_CACHE_DIR="$T89_DIR/cache_dir" "$ABS_SIDRA_89" check 2>&1)"
+T89_NEG8_RC=$?
+set -e
+if [ "$T89_NEG8_RC" -eq 0 ] || ! printf '%s' "$T89_NEG8" | grep -q "restricted to '--freestanding' mode"; then
+    echo "FAIL [t89_cache_isolation]: normal check should reject after check --freestanding, got rc=$T89_NEG8_RC: $T89_NEG8" >&2
+    exit 1
+fi
+
+# 89j. Native build path (non-`-e`) also runs freestanding IR validation
+cat > "$T89_DIR/neg_native_build.sdr" << 'EOF'
+pub extern "t89_bad_sym_dyn" def t89_bad_sym_dyn(s: String): Int = {
+    let g: Cell Int = __rtGlobal(s);
+    @g
+}
+EOF
+set +e
+T89_NEG9="$("$SIDRA_BIN" --freestanding --runtime "$SIDRA_RUNTIME" -o "$T89_DIR/neg_native_build$EXE_EXT" "$T89_DIR/neg_native_build.sdr" 2>&1)"
+T89_NEG9_RC=$?
+set -e
+if [ "$T89_NEG9_RC" -eq 0 ] || ! printf '%s' "$T89_NEG9" | grep -q "string literal symbol name"; then
+    echo "FAIL [t89_neg_native_build]: native build path should validate freestanding IR, got rc=$T89_NEG9_RC: $T89_NEG9" >&2
+    exit 1
+fi
+
+# 89k. Project mode `build --freestanding --target js` and `--target wasm-gc` both rejected
+set +e
+T89_PJS="$(cd "$T89_DIR/cache_proj" && "$ABS_SIDRA_89" build --freestanding --target js 2>&1)"
+T89_PJS_RC=$?
+T89_PWASM="$(cd "$T89_DIR/cache_proj" && "$ABS_SIDRA_89" build --freestanding --target wasm-gc 2>&1)"
+T89_PWASM_RC=$?
+set -e
+if [ "$T89_PJS_RC" -eq 0 ] || ! printf '%s' "$T89_PJS" | grep -q "cannot combine '--freestanding' with '--target js'"; then
+    echo "FAIL [t89_proj_js]: expected rejection, got rc=$T89_PJS_RC: $T89_PJS" >&2
+    exit 1
+fi
+if [ "$T89_PWASM_RC" -eq 0 ] || ! printf '%s' "$T89_PWASM" | grep -q "cannot combine '--freestanding' with '--target wasm-gc'"; then
+    echo "FAIL [t89_proj_wasmgc]: expected rejection, got rc=$T89_PWASM_RC: $T89_PWASM" >&2
+    exit 1
+fi
+
+# 89l. `--freestanding --target ios -e` folds `__rtTargetOs()` to 2 (iOS)
+cat > "$T89_DIR/ios_os.sdr" << 'EOF'
+pub extern "t89_target_os" def t89_target_os(): Int = __rtTargetOs()
+EOF
+"$SIDRA_BIN" --freestanding --target ios -e "$T89_DIR/ios_os.sdr" -o "$T89_DIR/ios_os.ll"
+if ! grep -q "ret i64 2" "$T89_DIR/ios_os.ll"; then
+    echo "FAIL [t89_ios_target_os]: expected 'ret i64 2' for --target ios, got:" >&2
+    cat "$T89_DIR/ios_os.ll" >&2
+    exit 1
+fi
+
+# 89m. C stdio interleaving (`printf` + `printLn`), unrelated FILE* isolation, & Windows body `\n` -> `\r\n` parity
+cat > "$T89_DIR/stdio_drv.c" << 'EOF'
+#include <stdio.h>
+#include <sys/stat.h>
+extern void printLn(const char *s, void *fv);
+int main(int argc, char **argv) {
+    if (argc <= 1) return 3;
+    FILE *fp = fopen(argv[1], "wb");
+    if (!fp) return 3;
+    char fbuf[4096];
+    setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
+    fputc('Z', fp);
+    printf("A");
+    printLn("B", NULL);
+    struct stat st;
+    if (stat(argv[1], &st) != 0) {
+        fclose(fp);
+        return 4;
+    }
+    if (st.st_size != 0) {
+        fprintf(stderr, "unexpected flush of unrelated FILE*: size=%lld\n", (long long)st.st_size);
+        fclose(fp);
+        return 2;
+    }
+    fclose(fp);
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 "$T89_DIR/stdio_drv.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_stdio$EXE_EXT"
+set +e
+"$T89_DIR/t89_stdio$EXE_EXT" "$T89_DIR/unflushed.bin" > "$T89_DIR/stdio_pipe.out"
+T89_STDIO_RC=$?
+set -e
+if [ "$T89_STDIO_RC" -ne 0 ]; then
+    echo "FAIL [t89_stdio_order]: driver failed with rc=$T89_STDIO_RC" >&2
+    exit 1
+fi
+assert_eq "t89_stdio_order" "AB" "$(cat "$T89_DIR/stdio_pipe.out")"
+
+# Mock Windows host OS against compiled base.ll to verify embedded `\n` -> `\r\n` on all platforms
+cat > "$T89_DIR/win_crlf_drv.c" << 'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+static unsigned char cap_buf[64];
+static size_t cap_len = 0;
+const char *sdr_sys_host_os(void) { return "windows"; }
+void sdr_sys_stdio_flush(int32_t fd) { (void)fd; }
+int64_t sdr_sys_fd_write(int32_t fd, const void *buf, int64_t len) {
+    (void)fd;
+    if (len > 0 && cap_len + (size_t)len <= sizeof(cap_buf)) {
+        memcpy(cap_buf + cap_len, buf, (size_t)len);
+        cap_len += (size_t)len;
+    }
+    return len;
+}
+extern void printLn(const char *s, void *fv);
+int main(void) {
+    printLn("a\nb", NULL);
+    for (size_t i = 0; i < cap_len; i++) printf("%02x", cap_buf[i]);
+    putchar('\n');
+    return 0;
+}
+EOF
+"$SIDRA_BIN" --freestanding -e runtime/base.sdr -o "$T89_DIR/base_win_test.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T89_DIR/base_win_test.ll" -x c "$T89_DIR/win_crlf_drv.c" -o "$T89_DIR/t89_win_crlf$EXE_EXT"
+assert_eq "t89_win_crlf_body" "610d0a620d0a" "$("$T89_DIR/t89_win_crlf$EXE_EXT")"
+
+# 89n. `panic("oops")` in `--freestanding -e` emits valid LLVM IR with `@sdr_panic_len` declaration
+cat > "$T89_DIR/panic_fs.sdr" << 'EOF'
+pub extern "t89_panic_fs" def t89_panic_fs(flag: Bool): Int =
+    if (flag) panic("oops") else 7
+EOF
+"$SIDRA_BIN" --freestanding -e "$T89_DIR/panic_fs.sdr" -o "$T89_DIR/panic_fs.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/panic_fs.ll" -o "$T89_DIR/panic_fs.o"
+
+# 89o. String literal containing `"@gc_alloc("` does NOT trigger false positive in freestanding IR validator
+cat > "$T89_DIR/strlit_ok.sdr" << 'EOF'
+extern "strlen" def c_strlen(p: Ptr): Int
+pub extern "t89_strlit_ok" def t89_strlit_ok(p: Ptr): Int = {
+    let s = "@gc_alloc(";
+    strLen(s) + c_strlen(p)
+}
+EOF
+"$SIDRA_BIN" --freestanding -e "$T89_DIR/strlit_ok.sdr" -o "$T89_DIR/strlit_ok.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/strlit_ok.ll" -o "$T89_DIR/strlit_ok.o"
+
+# 89p. `__rtGlobal` colliding with exported function symbol name rejected cleanly before Clang
+cat > "$T89_DIR/neg_sym_collide.sdr" << 'EOF'
+pub extern "t89_value" def t89_value(): Int = {
+    let g: Cell Int = __rtGlobal("t89_value");
+    @g
+}
+EOF
+set +e
+T89_NEG10="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_sym_collide.sdr" -o "$T89_DIR/neg_sym_collide.ll" 2>&1)"
+T89_NEG10_RC=$?
+set -e
+if [ "$T89_NEG10_RC" -eq 0 ] || ! printf '%s' "$T89_NEG10" | grep -q "conflicting declaration for runtime symbol"; then
+    echo "FAIL [t89_neg_sym_collide]: expected symbol conflict error, got rc=$T89_NEG10_RC: $T89_NEG10" >&2
+    exit 1
+fi
+
+# 89q. Non-`extern data` (e.g. 9-field boxed `data Big`) rejected for `Cell` field projection at `check` time
+cat > "$T89_DIR/neg_big_data.sdr" << 'EOF'
+data Big {
+    Big {
+        f0: Int, f1: Int, f2: Int, f3: Int, f4: Int,
+        f5: Int, f6: Int, f7: Int, f8: Int,
+    },
+}
+pub extern "t89_big_f8" def t89_big_f8(p: Cell Big): Int = @p.f8
+EOF
+set +e
+T89_NEG11="$("$SIDRA_BIN" check --freestanding "$T89_DIR/neg_big_data.sdr" 2>&1)"
+T89_NEG11_RC=$?
+set -e
+if [ "$T89_NEG11_RC" -eq 0 ] || ! printf '%s' "$T89_NEG11" | grep -q "requires an 'extern data' struct"; then
+    echo "FAIL [t89_neg_big_data]: expected extern data error at check time, got rc=$T89_NEG11_RC: $T89_NEG11" >&2
+    exit 1
+fi
+
+# 89r. String `==` and `<` work cleanly in `--freestanding -e` and compile with Clang
+cat > "$T89_DIR/str_cmp_fs.sdr" << 'EOF'
+pub extern "t89_str_eq_fs" def t89_str_eq_fs(f: Bool): Bool =
+    (if (f) "alpha" else "beta") == "alpha"
+pub extern "t89_str_lt_fs" def t89_str_lt_fs(f: Bool): Bool =
+    (if (f) "alpha" else "gamma") < "beta"
+EOF
+"$SIDRA_BIN" --freestanding -e "$T89_DIR/str_cmp_fs.sdr" -o "$T89_DIR/str_cmp_fs.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/str_cmp_fs.ll" -o "$T89_DIR/str_cmp_fs.o"
+
+# 89s. Reserved compiler/LLVM symbol names (`llvm.*`, `.*`) rejected in `__rtGlobal` before Clang
+cat > "$T89_DIR/neg_reserved_llvm.sdr" << 'EOF'
+pub extern "t89_bad_llvm" def t89_bad_llvm(): Int = {
+    let g: Cell Int = __rtGlobal("llvm.sqrt.f64");
+    @g
+}
+EOF
+cat > "$T89_DIR/neg_reserved_dot.sdr" << 'EOF'
+pub extern "t89_bad_dot" def t89_bad_dot(): Int = {
+    let s = "hello";
+    let g: Cell Int = __rtGlobal(".str.0");
+    strLen(s) + @g
+}
+EOF
+set +e
+T89_NEG12="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_reserved_llvm.sdr" -o "$T89_DIR/neg_reserved_llvm.ll" 2>&1)"
+T89_NEG12_RC=$?
+T89_NEG13="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_reserved_dot.sdr" -o "$T89_DIR/neg_reserved_dot.ll" 2>&1)"
+T89_NEG13_RC=$?
+set -e
+if [ "$T89_NEG12_RC" -eq 0 ] || ! printf '%s' "$T89_NEG12" | grep -q "reserved compiler/LLVM symbol name"; then
+    echo "FAIL [t89_neg_reserved_llvm]: expected reserved symbol error, got rc=$T89_NEG12_RC: $T89_NEG12" >&2
+    exit 1
+fi
+if [ "$T89_NEG13_RC" -eq 0 ] || ! printf '%s' "$T89_NEG13" | grep -q "reserved compiler/LLVM symbol name"; then
+    echo "FAIL [t89_neg_reserved_dot]: expected reserved symbol error, got rc=$T89_NEG13_RC: $T89_NEG13" >&2
+    exit 1
+fi
+
+# 89t. C export colliding with internal helper `__sdr_str_eq_len` rejected cleanly before Clang
+cat > "$T89_DIR/neg_export_helper.sdr" << 'EOF'
+pub extern "__sdr_str_eq_len" def custom_eq(): Int = 7
+EOF
+set +e
+T89_NEG14="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_export_helper.sdr" -o "$T89_DIR/neg_export_helper.ll" 2>&1)"
+T89_NEG14_RC=$?
+set -e
+if [ "$T89_NEG14_RC" -eq 0 ] || ! printf '%s' "$T89_NEG14" | grep -q "reserved compiler helper symbol '__sdr_str_eq_len'"; then
+    echo "FAIL [t89_neg_export_helper]: expected reserved helper error, got rc=$T89_NEG14_RC: $T89_NEG14" >&2
+    exit 1
+fi
+
+echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
