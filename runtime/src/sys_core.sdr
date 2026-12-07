@@ -1,0 +1,215 @@
+// Sidra Freestanding Portable Core Sys Helpers (`runtime/src/sys_core.sdr`)
+//
+// Platform-independent system helpers built directly on the minimal C PAL
+// (`runtime/sdr_pal.c`): monotonic milliseconds and thread-safe buffered stdin
+// reading/readline with zero dependency on `sdr_os_fs`, `sdr_os_net`, or `sdr_os_proc`.
+
+use rt_externs.{
+    c_static_mutex,
+    c_mutex_lock,
+    c_mutex_unlock,
+    c_time_mono_ns,
+    c_stdin_raw_read,
+    c_malloc,
+    c_realloc,
+    c_free,
+    c_memcpy,
+}
+
+def stdinMu(): Ptr = c_static_mutex(8i32)
+def gStdinBuf(): Cell (Option Ptr) = __rtGlobal("__sdr_stdin_buf")
+def gStdinPos(): Cell Int32 = __rtGlobal("__sdr_stdin_pos")
+def gStdinLen(): Cell Int32 = __rtGlobal("__sdr_stdin_len")
+def stdinBufCap(): Int32 = 4096i32
+
+def byteAt(p: Ptr, idx: Int): Int = {
+    let base: Cell Char = __rtPtrToCell(p);
+    charToInt(@__rtIndex(base, idx)) & 255
+}
+
+def setByteAt(p: Ptr, idx: Int, v: Int): Void = {
+    let base: Cell Char = __rtPtrToCell(p);
+    __rtIndex(base, idx) <- intToChar(v & 255)
+}
+
+def ptrOffset(p: Ptr, off: Int): Ptr = {
+    let base: Cell Char = __rtPtrToCell(p);
+    __rtCellToPtr(__rtIndex(base, off))
+}
+
+pub extern "sdr_sys_time_mono_ms" def rt_sdr_sys_time_mono_ms(): Int =
+    c_time_mono_ns() / 1000000
+
+pub extern "sdr_sys_stdin_read" def rt_sdr_sys_stdin_read(bufOpt: Option Ptr, cap: Int32): Int32 =
+    match bufOpt {
+        None -> 0i32,
+        Some(dst) ->
+            if (cap <= 0i32) 0i32
+            else {
+                let mu = stdinMu();
+                c_mutex_lock(mu);
+                let pos = @gStdinPos();
+                let slen = @gStdinLen();
+                let res =
+                    if (pos < slen) {
+                        match @gStdinBuf() {
+                            Some(sbuf) -> {
+                                let avail = slen - pos;
+                                let take = if (avail < cap) avail else cap;
+                                let _ = c_memcpy(dst, ptrOffset(sbuf, i32ToInt(pos)), i32ToInt(take));
+                                let npos = pos + take;
+                                if (npos >= slen) {
+                                    gStdinPos() <- 0i32;
+                                    gStdinLen() <- 0i32
+                                } else {
+                                    gStdinPos() <- npos
+                                };
+                                take
+                            },
+                            None -> {
+                                gStdinPos() <- 0i32;
+                                gStdinLen() <- 0i32;
+                                c_stdin_raw_read(dst, cap)
+                            },
+                        }
+                    } else {
+                        c_stdin_raw_read(dst, cap)
+                    };
+                c_mutex_unlock(mu);
+                res
+            },
+    }
+
+def ensureStdinBufLocked(): Option Ptr = match @gStdinBuf() {
+    Some(p) -> Some(p),
+    None -> match c_malloc(i32ToInt(stdinBufCap())) {
+        None -> None,
+        Some(p) -> {
+            gStdinBuf() <- Some(p);
+            Some(p)
+        },
+    },
+}
+
+// Atomically reads one complete line from fd 0 while holding `stdinMu()` until '\n' or EOF.
+// Returns NULL on immediate EOF or read error; otherwise returns a `malloc`'d buffer with
+// a 4-byte little-endian length header followed by the line bytes (trailing '\n' and
+// immediately preceding raw '\r' stripped) and a trailing NUL byte.
+pub extern "sdr_sys_stdin_readline_alloc" def rt_sdr_sys_stdin_readline_alloc(): Option Ptr = {
+    let mu = stdinMu();
+    c_mutex_lock(mu);
+    match ensureStdinBufLocked() {
+        None -> {
+            c_mutex_unlock(mu);
+            None
+        },
+        Some(sbuf) -> {
+            let cap = cell 4096;
+            let len = cell 0;
+            match c_malloc(4 + @cap + 1) {
+                None -> {
+                    c_mutex_unlock(mu);
+                    None
+                },
+                Some(initOut) -> {
+                    let outCell: Cell Ptr = __rtAlloca();
+                    outCell <- initOut;
+                    let gotAny = cell false;
+                    let sawLf = cell false;
+                    let sawErr = cell false;
+                    let oom = cell false;
+                    let running = cell true;
+                    while (@running) {
+                        if (@gStdinPos() >= @gStdinLen()) {
+                            let n = c_stdin_raw_read(sbuf, stdinBufCap());
+                            if (n < 0i32) {
+                                sawErr <- true;
+                                running <- false
+                            } else if (n == 0i32) {
+                                running <- false
+                            } else {
+                                gStdinPos() <- 0i32;
+                                gStdinLen() <- n
+                            }
+                        };
+                        if (@running) {
+                            let pos = i32ToInt(@gStdinPos());
+                            let slen = i32ToInt(@gStdinLen());
+                            let avail = slen - pos;
+                            let i = cell 0;
+                            while (@i < avail && byteAt(sbuf, pos + @i) != 10) {
+                                i <- @i + 1
+                            };
+                            let nbytes = @i;
+                            let foundLf = nbytes < avail;
+                            if (nbytes > 0 || foundLf) {
+                                gotAny <- true
+                            };
+                            if (nbytes > 0) {
+                                let curLen = @len;
+                                let need = curLen + nbytes;
+                                if (need > @cap) {
+                                    let ncap = cell @cap;
+                                    while (need > @ncap) {
+                                        ncap <- @ncap * 2
+                                    };
+                                    match c_realloc(Some(@outCell), 4 + @ncap + 1) {
+                                        None -> {
+                                            oom <- true;
+                                            running <- false
+                                        },
+                                        Some(nb) -> {
+                                            outCell <- nb;
+                                            cap <- @ncap
+                                        },
+                                    }
+                                };
+                                if (!@oom) {
+                                    let _ = c_memcpy(ptrOffset(@outCell, 4 + curLen), ptrOffset(sbuf, pos), nbytes);
+                                    len <- need
+                                }
+                            };
+                            if (!@oom) {
+                                let adv = nbytes + (if (foundLf) 1 else 0);
+                                let npos = pos + adv;
+                                if (npos >= slen) {
+                                    gStdinPos() <- 0i32;
+                                    gStdinLen() <- 0i32
+                                } else {
+                                    gStdinPos() <- intToI32(npos)
+                                };
+                                if (foundLf) {
+                                    sawLf <- true;
+                                    running <- false
+                                }
+                            }
+                        }
+                    };
+                    c_mutex_unlock(mu);
+                    let outPtr = @outCell;
+                    if (@oom || @sawErr || !@gotAny) {
+                        c_free(Some(outPtr));
+                        None
+                    } else {
+                        let finalLen0 = @len;
+                        let finalLen =
+                            if (@sawLf && finalLen0 > 0 && byteAt(outPtr, 4 + finalLen0 - 1) == 13)
+                                finalLen0 - 1
+                            else finalLen0;
+                        setByteAt(outPtr, 4 + finalLen, 0);
+                        setByteAt(outPtr, 0, finalLen & 255);
+                        setByteAt(outPtr, 1, (finalLen >>> 8) & 255);
+                        setByteAt(outPtr, 2, (finalLen >>> 16) & 255);
+                        setByteAt(outPtr, 3, (finalLen >>> 24) & 255);
+                        Some(outPtr)
+                    }
+                },
+            }
+        },
+    }
+}
+
+pub extern "sdr_sys_stdin_free" def rt_sdr_sys_stdin_free(p: Option Ptr): Void = match p {
+    Some(_) -> c_free(p),
+    None -> (),
+}

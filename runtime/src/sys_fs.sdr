@@ -1,0 +1,347 @@
+// Sidra Freestanding Portable Filesystem Helpers (`runtime/src/sys_fs.sdr`)
+//
+// Standalone on-demand module compiled to its own `sys_fs.o` archive member so
+// minimal/compute binaries never pull in filesystem syscalls (`sdr_os_fs.o`).
+// Implements all 7 `stat`-family queries, `file_identity` formatting, Mach-O 64-bit
+// UUID parsing, and `mmap_open` in pure Sidra on top of the single thin `sdr_os_stat`
+// OS syscall and `sdr_sys_fopen`/`fread`/`fclose`.
+
+use rt_externs.{
+    c_os_stat,
+    c_sys_fopen,
+    c_mmap_open_len,
+    c_host_os,
+    c_fread,
+    c_fclose,
+    c_malloc,
+    c_free,
+    c_memcpy,
+    c_memcmp,
+}
+
+// Mirrors `sdr_os_stat_t` in `runtime/include/sdr_os_stat.h` (80 bytes, verified by _Static_assert).
+extern data SdrOsStat {
+    kind: Int32,
+    is_reg: Int32,
+    is_exec: Int32,
+    pad0: Int32,
+    dev: Int,
+    ino: Int,
+    size: Int,
+    mtime_sec: Int,
+    mtime_nsec: Int,
+    ctime_sec: Int,
+    ctime_nsec: Int,
+    mtime_ms: Int,
+}
+
+def signBit64(): Int = 1 << 63
+def maxI64(): Int = 9223372036854775807
+def uGe(a: Int, b: Int): Bool = (a ^ signBit64()) >= (b ^ signBit64())
+def uLt(a: Int, b: Int): Bool = (a ^ signBit64()) < (b ^ signBit64())
+
+def uDivPos(u: Int, d: Int): Int =
+    if (u >= 0) u / d
+    else {
+        let half = (u >> 1) & maxI64();
+        let qh = half / d;
+        let rh = half - qh * d;
+        let r = rh * 2 + (u & 1);
+        if (uGe(r, d)) qh * 2 + 1 else qh * 2
+    }
+
+def byteAt(p: Ptr, idx: Int): Int = {
+    let base: Cell Char = __rtPtrToCell(p);
+    charToInt(@__rtIndex(base, idx)) & 255
+}
+
+def bufPushByte(buf: Cell Char, pos: Cell Int, b: Int): Void = {
+    let p = @pos;
+    __rtIndex(buf, p) <- intToChar(b & 255);
+    pos <- p + 1
+}
+
+def bufPushU64(buf: Cell Char, pos: Cell Int, u: Int): Void =
+    if (u == 0) {
+        bufPushByte(buf, pos, 48)
+    } else {
+        let tmp: Cell Char = __rtAllocaArray(24);
+        let n = cell 0;
+        let v = cell u;
+        while (@v != 0) {
+            let cur = @v;
+            let q = uDivPos(cur, 10);
+            let d = cur - q * 10;
+            __rtIndex(tmp, @n) <- intToChar(48 + d);
+            n <- @n + 1;
+            v <- q
+        };
+        let i = cell (@n - 1);
+        while (@i >= 0) {
+            bufPushByte(buf, pos, charToInt(@__rtIndex(tmp, @i)) & 255);
+            i <- @i - 1
+        }
+    }
+
+def bufPushI64(buf: Cell Char, pos: Cell Int, n: Int): Void =
+    if (n == 0) {
+        bufPushByte(buf, pos, 48)
+    } else if (n < 0) {
+        bufPushByte(buf, pos, 45);
+        let tmp: Cell Char = __rtAllocaArray(24);
+        let cnt = cell 0;
+        let v = cell n;
+        while (@v != 0) {
+            let cur = @v;
+            let q = cur / 10;
+            let rem = cur - q * 10;
+            let d = if (rem < 0) 0 - rem else rem;
+            __rtIndex(tmp, @cnt) <- intToChar(48 + d);
+            cnt <- @cnt + 1;
+            v <- q
+        };
+        let i = cell (@cnt - 1);
+        while (@i >= 0) {
+            bufPushByte(buf, pos, charToInt(@__rtIndex(tmp, @i)) & 255);
+            i <- @i - 1
+        }
+    } else {
+        bufPushU64(buf, pos, n)
+    }
+
+// Formats signed `nsec` with "%09lld" semantics (matches POSIX `snprintf("%09lld")`).
+def bufPushI64Pad9(buf: Cell Char, pos: Cell Int, n: Int): Void = {
+    let isNeg = n < 0;
+    let tmp: Cell Char = __rtAllocaArray(24);
+    let cnt = cell 0;
+    if (n == 0) {
+        __rtIndex(tmp, 0) <- intToChar(48);
+        cnt <- 1
+    } else {
+        let v = cell (if (isNeg) n else 0 - n);
+        while (@v != 0) {
+            let cur = @v;
+            let q = cur / 10;
+            let rem = cur - q * 10;
+            let d = if (rem < 0) 0 - rem else rem;
+            __rtIndex(tmp, @cnt) <- intToChar(48 + d);
+            cnt <- @cnt + 1;
+            v <- q
+        }
+    };
+    if (isNeg) {
+        bufPushByte(buf, pos, 45)
+    };
+    let width = if (isNeg) @cnt + 1 else @cnt;
+    let pad = cell (9 - width);
+    while (@pad > 0) {
+        bufPushByte(buf, pos, 48);
+        pad <- @pad - 1
+    };
+    let i = cell (@cnt - 1);
+    while (@i >= 0) {
+        bufPushByte(buf, pos, charToInt(@__rtIndex(tmp, @i)) & 255);
+        i <- @i - 1
+    }
+}
+
+// ============================================================================
+// 1. Unified `stat`-family Public APIs (7 functions over 1 `sdr_os_stat` syscall)
+// ============================================================================
+
+pub extern "sdr_sys_file_exists" def rt_sdr_sys_file_exists(pathOpt: Option Ptr): Int32 =
+    match pathOpt {
+        None -> 0i32,
+        Some(p) -> {
+            let st: Cell SdrOsStat = __rtAlloca();
+            if (c_os_stat(p, 4i32, __rtCellToPtr(st)) >= 0i32 && @st.kind > 0i32) 1i32 else 0i32
+        },
+    }
+
+pub extern "sdr_sys_lstat_kind" def rt_sdr_sys_lstat_kind(pathOpt: Option Ptr): Int32 =
+    match pathOpt {
+        None -> -1i32,
+        Some(p) -> {
+            let st: Cell SdrOsStat = __rtAlloca();
+            let _ = c_os_stat(p, 0i32, __rtCellToPtr(st));
+            @st.kind
+        },
+    }
+
+pub extern "sdr_sys_is_dir" def rt_sdr_sys_is_dir(pathOpt: Option Ptr): Int32 =
+    match pathOpt {
+        None -> 0i32,
+        Some(p) -> {
+            let st: Cell SdrOsStat = __rtAlloca();
+            if (c_os_stat(p, 1i32, __rtCellToPtr(st)) >= 0i32 && @st.kind == 2i32) 1i32 else 0i32
+        },
+    }
+
+pub extern "sdr_sys_file_size" def rt_sdr_sys_file_size(pathOpt: Option Ptr): Int =
+    match pathOpt {
+        None -> -1,
+        Some(p) -> {
+            let st: Cell SdrOsStat = __rtAlloca();
+            if (c_os_stat(p, 1i32, __rtCellToPtr(st)) >= 0i32 && @st.is_reg != 0i32) @st.size else -1
+        },
+    }
+
+pub extern "sdr_sys_is_executable" def rt_sdr_sys_is_executable(pathOpt: Option Ptr): Int32 =
+    match pathOpt {
+        None -> 0i32,
+        Some(p) -> {
+            let st: Cell SdrOsStat = __rtAlloca();
+            if (c_os_stat(p, 3i32, __rtCellToPtr(st)) >= 0i32 && @st.is_exec != 0i32) 1i32 else 0i32
+        },
+    }
+
+pub extern "sdr_sys_file_mtime_ms" def rt_sdr_sys_file_mtime_ms(pathOpt: Option Ptr): Int =
+    match pathOpt {
+        None -> -1,
+        Some(p) -> {
+            let st: Cell SdrOsStat = __rtAlloca();
+            if (c_os_stat(p, 1i32, __rtCellToPtr(st)) >= 0i32 && @st.kind > 0i32) @st.mtime_ms else -1
+        },
+    }
+
+pub extern "sdr_sys_file_identity" def rt_sdr_sys_file_identity(pathOpt: Option Ptr): Option Ptr =
+    match pathOpt {
+        None -> None,
+        Some(p) -> {
+            let st: Cell SdrOsStat = __rtAlloca();
+            if (c_os_stat(p, 2i32, __rtCellToPtr(st)) < 0i32 || @st.is_reg == 0i32) None
+            else {
+                let buf: Cell Char = __rtAllocaArray(192);
+                let pos: Cell Int = __rtAlloca();
+                pos <- 0;
+                bufPushU64(buf, pos, @st.dev);
+                bufPushByte(buf, pos, 58);
+                bufPushU64(buf, pos, @st.ino);
+                bufPushByte(buf, pos, 58);
+                if (@st.mtime_nsec < 0) {
+                    // Win32 raw FILETIME identity format: "%lu:%llu:%llu:%llu:%llu"
+                    bufPushU64(buf, pos, @st.size);
+                    bufPushByte(buf, pos, 58);
+                    bufPushU64(buf, pos, @st.mtime_sec);
+                    bufPushByte(buf, pos, 58);
+                    bufPushU64(buf, pos, @st.ctime_sec)
+                } else {
+                    // POSIX identity format: "%llu:%llu:%lld:%lld.%09lld:%lld.%09lld"
+                    bufPushI64(buf, pos, @st.size);
+                    bufPushByte(buf, pos, 58);
+                    bufPushI64(buf, pos, @st.mtime_sec);
+                    bufPushByte(buf, pos, 46);
+                    bufPushI64Pad9(buf, pos, @st.mtime_nsec);
+                    bufPushByte(buf, pos, 58);
+                    bufPushI64(buf, pos, @st.ctime_sec);
+                    bufPushByte(buf, pos, 46);
+                    bufPushI64Pad9(buf, pos, @st.ctime_nsec)
+                };
+                let n = @pos;
+                bufPushByte(buf, pos, 0);
+                match c_malloc(n + 1) {
+                    None -> None,
+                    Some(out) -> {
+                        let _ = c_memcpy(out, __rtCellToPtr(buf), n + 1);
+                        Some(out)
+                    },
+                }
+            }
+        },
+    }
+
+// ============================================================================
+// 2. Portable Mmap Wrapper & Mach-O 64-Bit LC_UUID Matcher
+// ============================================================================
+
+pub extern "sdr_sys_mmap_open" def rt_sdr_sys_mmap_open(pathOpt: Option Ptr): Option Ptr =
+    c_mmap_open_len(pathOpt, None)
+
+def readU32Le(p: Ptr, off: Int): Int =
+    byteAt(p, off)
+        | (byteAt(p, off + 1) << 8)
+        | (byteAt(p, off + 2) << 16)
+        | (byteAt(p, off + 3) << 24)
+
+def readMacho64Uuid(path: Ptr, outUuid: Ptr): Bool = {
+    let rb: Cell Char = __rtAllocaArray(4);
+    __rtIndex(rb, 0) <- intToChar(114); // 'r'
+    __rtIndex(rb, 1) <- intToChar(98);  // 'b'
+    __rtIndex(rb, 2) <- intToChar(0);
+    match c_sys_fopen(path, __rtCellToPtr(rb)) {
+        None -> false,
+        Some(fp) -> {
+            let hdr: Cell Char = __rtAllocaArray(32);
+            let hdrPtr = __rtCellToPtr(hdr);
+            let gotHdr = c_fread(hdrPtr, 1, 32, fp);
+            if (gotHdr != 32) {
+                let _ = c_fclose(fp);
+                false
+            } else {
+                let magic = readU32Le(hdrPtr, 0);
+                let ncmds = readU32Le(hdrPtr, 16);
+                let sizeofcmds = readU32Le(hdrPtr, 20);
+                // 0xfeedfacf = 4277009103 (MH_MAGIC_64)
+                if (magic != 4277009103 || ncmds == 0 || sizeofcmds == 0 || sizeofcmds > 1048576) {
+                    let _ = c_fclose(fp);
+                    false
+                } else {
+                    match c_malloc(sizeofcmds) {
+                        None -> {
+                            let _ = c_fclose(fp);
+                            false
+                        },
+                        Some(cmds) -> {
+                            let gotCmds = c_fread(cmds, 1, sizeofcmds, fp);
+                            let _ = c_fclose(fp);
+                            if (gotCmds != sizeofcmds) {
+                                c_free(Some(cmds));
+                                false
+                            } else {
+                                let found = cell false;
+                                let off = cell 0;
+                                let i = cell 0;
+                                let scanning = cell true;
+                                while (@scanning && uLt(@i, ncmds) && @off + 8 <= sizeofcmds) {
+                                    let curOff = @off;
+                                    let cmd = readU32Le(cmds, curOff);
+                                    let cmdsize = readU32Le(cmds, curOff + 4);
+                                    if (cmdsize < 8 || curOff + cmdsize > sizeofcmds) {
+                                        scanning <- false
+                                    } else if (cmd == 27 && cmdsize >= 24) {
+                                        let base: Cell Char = __rtPtrToCell(cmds);
+                                        let _ = c_memcpy(outUuid, __rtCellToPtr(__rtIndex(base, curOff + 8)), 16);
+                                        found <- true;
+                                        scanning <- false
+                                    } else {
+                                        off <- curOff + cmdsize;
+                                        i <- @i + 1
+                                    }
+                                };
+                                c_free(Some(cmds));
+                                @found
+                            }
+                        },
+                    }
+                }
+            }
+        },
+    }
+}
+
+pub extern "sdr_sys_macho_uuid_match" def rt_sdr_sys_macho_uuid_match(
+    binOpt: Option Ptr,
+    dwarfOpt: Option Ptr
+): Int32 =
+    if (byteAt(c_host_os(), 0) == 119) 1i32 // "windows"
+    else match (binOpt, dwarfOpt) {
+        (Some(binPath), Some(dwarfPath)) -> {
+            let u1: Cell Char = __rtAllocaArray(16);
+            let u2: Cell Char = __rtAllocaArray(16);
+            if (!readMacho64Uuid(binPath, __rtCellToPtr(u1))) 0i32
+            else if (!readMacho64Uuid(dwarfPath, __rtCellToPtr(u2))) 0i32
+            else if (c_memcmp(__rtCellToPtr(u1), __rtCellToPtr(u2), 16) == 0i32) 1i32
+            else 0i32
+        },
+        _ -> 0i32,
+    }
