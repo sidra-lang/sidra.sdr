@@ -25764,8 +25764,14 @@ cat > "$T89_DIR/gc_init_o0.c" << 'EOF'
 
 extern void *gc_aux_threads_head(void);
 
-__attribute__((noinline)) static uintptr_t probe_sibling_frame(void) {
-    return (uintptr_t)__builtin_frame_address(0);
+__attribute__((noinline)) static uintptr_t sink_sibling_fp(size_t w, void *fp) {
+    (void)w;
+    return (uintptr_t)fp;
+}
+
+__attribute__((noinline)) static uintptr_t probe_sibling_frame(size_t w) {
+    void *frame = __builtin_frame_address(0);
+    return sink_sibling_fp(w, frame);
 }
 
 __attribute__((noinline)) static void work_after_gc_init(void) {
@@ -25776,14 +25782,13 @@ __attribute__((noinline)) static void work_after_gc_init(void) {
 }
 
 int main(void) {
-    uintptr_t sibling_fp = probe_sibling_frame();
+    uintptr_t sibling_fp = probe_sibling_frame(131072);
     gc_init(131072);
-    /* `root_start` is at fixed offset 504 of `gc_thread_t`; must match sibling direct-frame depth (no extra wrapper frame) */
+    /* `root_start` is at fixed offset 504 of `gc_thread_t`; must match sibling non-leaf direct-frame depth (no extra wrapper frame) */
     uint8_t *thr = (uint8_t *)gc_aux_threads_head();
     assert(thr != NULL);
     uintptr_t root_start = *(uintptr_t *)(thr + 504);
-    uintptr_t diff = (root_start >= sibling_fp) ? (root_start - sibling_fp) : (sibling_fp - root_start);
-    assert(root_start != 0 && diff <= 32u);
+    assert(root_start != 0 && root_start == sibling_fp);
     work_after_gc_init();
     puts("GC_INIT_O0_OK");
     return 0;
