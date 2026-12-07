@@ -16463,23 +16463,23 @@ EOF
 EXPECTED_T67="0,1,30|N,SN,SS9|E,rev-42|22,15,14|3,5,-1,4|live-63,live-63,glob-77,none|pin-8,none,2|tsk,4"
 "$SIDRA_BIN" -e -o "$TMP_DIR/t67_niche.ll" "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr"
 for fn in optStrId optListId optFnId optArrId optNodeId; do
-    if ! grep -qE "^define .*@${fn}\(ptr %arg0, ptr %fvs\)" "$TMP_DIR/t67_niche.ll"; then
+    if ! grep -qE "^define .*@${fn}\(ptr %arg0, ptr (readnone )?%fvs\)" "$TMP_DIR/t67_niche.ll"; then
         echo "FAIL [t67_niche_ir_${fn}]: expected ${fn} to lower Option<non-null ptr> to ptr" >&2
         grep -E "^define .*@${fn}\(" "$TMP_DIR/t67_niche.ll" >&2 || true
         exit 1
     fi
 done
-if ! grep -qE "^define .*\{ i32, ptr \} @optOptStrId\(\{ i32, ptr \} %arg0, ptr %fvs\)" "$TMP_DIR/t67_niche.ll"; then
+if ! grep -qE "^define .*\{ i32, ptr \} @optOptStrId\(\{ i32, ptr \} %arg0, ptr (readnone )?%fvs\)" "$TMP_DIR/t67_niche.ll"; then
     echo "FAIL [t67_niche_ir_nested]: expected Option (Option String) to stay tagged { i32, ptr }" >&2
     grep -E "^define .*@optOptStrId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE "^define .*\{ i32 \} @colorId\(\{ i32 \} %arg0, ptr %fvs\)" "$TMP_DIR/t67_niche.ll"; then
+if ! grep -qE "^define .*\{ i32 \} @colorId\(\{ i32 \} %arg0, ptr (readnone )?%fvs\)" "$TMP_DIR/t67_niche.ll"; then
     echo "FAIL [t67_enum_ir_color]: expected 6-variant pure nullary enum Color6 to unbox to { i32 }" >&2
     grep -E "^define .*@colorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE "^define .*\{ i32, \{ i32 \} \} @optColorId\(\{ i32, \{ i32 \} \} %arg0, ptr %fvs\)" "$TMP_DIR/t67_niche.ll"; then
+if ! grep -qE "^define .*\{ i32, \{ i32 \} \} @optColorId\(\{ i32, \{ i32 \} \} %arg0, ptr (readnone )?%fvs\)" "$TMP_DIR/t67_niche.ll"; then
     echo "FAIL [t67_enum_ir_opt_color]: expected Option Color6 to stay tagged { i32, { i32 } }" >&2
     grep -E "^define .*@optColorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
@@ -18081,7 +18081,7 @@ EOF
 EXPECTED_T71="178|1|1|40|24|1|1|45|5|1|18|11"
 "$SIDRA_BIN" -e -o "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
 # Positive IR layout checks: unboxed 16B / 8B structs and 8B null-niche
-if ! grep -qE '^define .*\{ i64, ptr \} @makeRose\(i64 %arg0, ptr %arg1, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ i64, ptr \} @makeRose\(i64 %arg0, ptr %arg1, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_rose]: expected Rose Int to unbox to { i64, ptr }" >&2
     grep -E '^define .*@makeRose\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
@@ -18096,22 +18096,22 @@ if ! grep -qE '^define .*\{ i32, \{ i64, ptr \}, ptr \} @roseResId\(' "$TMP_DIR/
     grep -E '^define .*@roseResId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i64, ptr \} @makeLink\(i64 %arg0, ptr %arg1, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ i64, ptr \} @makeLink\(i64 %arg0, ptr %arg1, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_link]: expected Link to unbox to { i64, ptr }" >&2
     grep -E '^define .*@makeLink\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ ptr \} @makeWrap\(ptr %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ ptr \} @makeWrap\(ptr %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_wrap]: expected Wrap to unbox to { ptr } while Tree stays boxed ptr" >&2
     grep -E '^define .*@makeWrap\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ ptr \} @makeLazy\(ptr %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ ptr \} @makeLazy\(ptr %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_lazy]: expected Lazy to unbox to { ptr }" >&2
     grep -E '^define .*@makeLazy\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*ptr @maybeNodeId\(ptr %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*ptr @maybeNodeId\(ptr %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_maybe_node]: expected MaybeNode to unbox via null-niche to ptr" >&2
     grep -E '^define .*@maybeNodeId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
@@ -18126,17 +18126,17 @@ if awk '/^define .*@makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll
     awk '/^define .*@makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i64, ptr \} @ribbonId\(\{ i64, ptr \} %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ i64, ptr \} @ribbonId\(\{ i64, ptr \} %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_ribbon]: expected non-regular Ribbon Int to unbox to { i64, ptr }" >&2
     grep -E '^define .*@ribbonId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i64, ptr \} @nonRegId\(\{ i64, ptr \} %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ i64, ptr \} @nonRegId\(\{ i64, ptr \} %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_nonreg]: expected pointer-broken NonReg Int to unbox to { i64, ptr }" >&2
     grep -E '^define .*@nonRegId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i64 \} @boxIntId\(\{ i64 \} %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ i64 \} @boxIntId\(\{ i64 \} %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_box]: expected generic Box Int to stay unboxed { i64 } even though Bad uses Box Bad" >&2
     grep -E '^define .*@boxIntId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
@@ -18151,7 +18151,7 @@ for fn in makeRose makeLink makeWrap makeLazy makeMaybeNone makeMaybeSome; do
 done
 # Negative / over-cap IR checks: inline cycles and >16B recursive structs must remain boxed ptr
 for fn in treeId directId mutAId badId wrapOptId optWrapOptId fixId muId bigRecId bigRecSumId; do
-    if ! grep -qE "^define .*ptr @${fn}\\(ptr %arg0, ptr %fvs\\)" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    if ! grep -qE "^define .*ptr @${fn}\\(ptr %arg0, ptr (readnone )?%fvs\\)" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
         echo "FAIL [t71_ir_boxed_${fn}]: expected ${fn} to lower to boxed ptr" >&2
         grep -E "^define .*@${fn}\\(" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
         exit 1
@@ -18656,7 +18656,7 @@ if ! awk '/^define .*@isNilInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep 
     awk '/^define .*@isNilInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*ptr @optListId\(ptr %arg0, ptr %fvs\)' "$TMP_DIR/t72_nullable_boxed.ll"; then
+if ! grep -qE '^define .*ptr @optListId\(ptr %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t72_nullable_boxed.ll"; then
     echo "FAIL [t72_ir_opt_list]: expected Option (List Int) to stay 8B null-niched ptr" >&2
     grep -E '^define .*@optListId\(' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
@@ -27281,6 +27281,752 @@ assert re.search(r'^define internal [^\n]*@"\$root\.bitAnd"\(', ir, re.M), "miss
 PYEOF
 
 echo "PASS [p52_llvm_fn_and_closure_dedup]: pointer-generic & recursive transitive dedup, closure identity preservation, @<SELF> sentinel isolation, \$root.*/extern protection & -g preservation verified"
+PASS=$((PASS + 1))
+
+# 94. P5.3 Bounded-DAG entry GC safepoint elision, interprocedural willreturn/memory & %fvs parameter attributes, and freestanding str_eq fallback soundness
+T94_DIR="$TMP_DIR/t94_p53"
+mkdir -p "$T94_DIR"
+
+# 94a. Bounded-DAG entry GC safepoint elision: short acyclic wrappers omit @gc_safepoint_slow,
+#      while self-recursive, mutually-recursive, non-tail unwind continuations, while-loop callers
+#      (incl. call-free numeric loops), indirect-closure, C-extern, renamed C-exports, and >32-step
+#      DAGs retain exact GC safepoint polls.
+cat > "$T94_DIR/safepoint_dag.sdr" << 'EOF'
+use std.str.intToStr
+use sys.env.argAt
+use sys.ffi.{fnPtrTyped, fnPtrRaw, toInt, copyBytes, byteAt, allocBytes, copyFromStr}
+
+extern "abs" def cAbs(x: Int32): Int32
+
+def bigLeaf(x: Int): Int = {
+    let a = (x ^ 17) + 3;
+    let b = (a * 5) - (x & 7);
+    let c = (b ^ a) + (x >> 1);
+    let d = (c * 3) + (b & 15);
+    let e = (d ^ c) - (a & 31);
+    let f = (e + d) ^ (c * 2);
+    let g = (f - e) + (b ^ 9);
+    let h = (g ^ f) + (d - c);
+    let i = (h + g) ^ (e + 11);
+    let j = (i - h) + (f & 63);
+    j
+}
+
+def shortWrap(x: Int): Int = {
+    let a = bigLeaf(x);
+    let b = bigLeaf(a + 1);
+    let c = bigLeaf(b + 2);
+    let d = bigLeaf(c + 3);
+    let e = bigLeaf(d + 4);
+    let f = bigLeaf(e + 5);
+    let g = bigLeaf(f + 6);
+    let h = bigLeaf(g + 7);
+    a + b + c + h
+}
+
+def selfRec(n: Int, acc: Int): Int =
+    if (n <= 0) acc else selfRec(n - 1, acc + bigLeaf(n))
+
+def unwindRec(n: Int, seed: Int): Int =
+    if (n <= 0) seed else shortWrap(unwindRec(n - 1, seed) + n)
+
+def mutA(n: Int): Int =
+    if (n <= 0) 1 else mutB(n - 1) + 1
+
+def mutB(n: Int): Int =
+    if (n <= 0) 2 else mutA(n - 1) + 2
+
+def numericLoop(n: Int): Int = {
+    let i = cell 0;
+    let s = cell n;
+    while (@i < n) {
+        s <- (@s ^ @i) * 13;
+        i <- @i + 1
+    };
+    @s
+}
+
+def loopWrapper(n: Int): Int = {
+    let a = numericLoop(n);
+    let b = numericLoop(n ^ 3);
+    a + b
+}
+
+def loopWithCall(n: Int): Int = {
+    let i = cell 0;
+    let s = cell 0;
+    while (@i < n) {
+        s <- @s + bigLeaf(@i);
+        i <- @i + 1
+    };
+    @s
+}
+
+def indirectCaller(f: Int -> Int, x: Int): Int = {
+    let a = f(x);
+    let b = shortWrap(a + 1);
+    let c = bigLeaf(b);
+    a + b + c
+}
+
+def externCaller(x: Int): Int = {
+    let a = i32ToInt(cAbs(intToI32(x)));
+    let b = bigLeaf(a);
+    let c = bigLeaf(b);
+    a + b + c
+}
+
+def nextDispatch: Cell (Int -> Int) = cell ((n: Int) -> n)
+def altDispatch: Cell (Int -> Int) = cell ((n: Int) -> n)
+
+def hopDispatch(n: Int): Int = {
+    let x = shortWrap(n);
+    if (x < -100) (@nextDispatch)(n)
+    else if (x < 0) (@altDispatch)(n)
+    else if (x < 100) (@nextDispatch)(n)
+    else (@altDispatch)(n)
+}
+
+def indirectWalk(n: Int): Int =
+    if (n <= 0) 7 else shortWrap(hopDispatch(n - 1) + n)
+
+def tailHopWalk(n: Int): Int =
+    if (n <= 0) 7 else hopDispatch(i32ToInt(cAbs(intToI32(n - 1))))
+
+pub extern "p53_threshold_probe" def thresholdProbe(x: Int): Bool =
+    shortWrap(x) == 0
+
+def walkAnd(n: Int, enabled: Bool): Int =
+    if (n <= 0) 7 else {
+        let v = walkAnd(n - 1, enabled);
+        let selected = enabled && thresholdProbe(v);
+        shortWrap(v + (if (selected) 2 else n))
+    }
+
+def walkMatch(n: Int, tag: Int): Int =
+    if (n <= 0) 7 else {
+        let v = walkMatch(n - 1, tag);
+        let extra = match tag {
+            1 if (thresholdProbe(v)) -> 3,
+            _ -> n,
+        };
+        shortWrap(v + extra)
+    }
+
+def finishCell: Cell (Int -> Int) = cell ((x: Int) -> x)
+def walkClosure(n: Int): Int =
+    if (n <= 0) 7 else {
+        let v = walkClosure(n - 1);
+        (@finishCell)(v + n)
+    }
+
+def arrFilled(n: Int, value: Int): Int = {
+    let a = (value + 13) ^ (n & 7);
+    let b = (a * 3) ^ value;
+    let c = (b * 5) + (a & 31);
+    let d = (c - a) ^ (b >> 1);
+    let e = ((d + c) * 7) ^ (b + a);
+    let f = ((e * 3) ^ d) + c;
+    let g = (f + e) ^ (d * 5);
+    let h = (g * 7) ^ (f + e);
+    let k = (h + g) ^ (d * 7);
+    let buf = arrayNew(n, k);
+    arraySet(buf, 0, k + 33);
+    arrayGet(buf, k & 1)
+}
+
+def arrFilledTwice(n: Int, x: Int): Int = {
+    let a = arrFilled(n, x);
+    let b = arrFilled(n, x + 1);
+    let c = (a ^ b) + n;
+    let d = (c * 3) ^ (a >> 1);
+    let e = (d - b) * (c | 1);
+    let f = (e ^ c) + d;
+    let g = (f * 5) - (e & 63);
+    let h = (g + f) ^ (a * 7);
+    let k = (h * 3) + (d ^ g);
+    k + h + a + b
+}
+
+def bulkCopied(dst: Ptr, src: Ptr, n: Int, value: Int): Int = {
+    let a = (value + 13) ^ (n & 7);
+    let b = (a * 3) ^ value;
+    let c = (b * 5) + (a & 31);
+    let d = (c - a) ^ (b >> 1);
+    let e = ((d + c) * 7) ^ (b + a);
+    let f = ((e * 3) ^ d) + c;
+    let g = (f + e) ^ (d * 5);
+    let h = (g * 7) ^ (f + e);
+    let k = (h + g) ^ (d * 7);
+    copyBytes(dst, 0, src, 0, n);
+    let last = byteAt(dst, n - 1);
+    k + last
+}
+
+def bulkCopiedTwice(dst: Ptr, src: Ptr, n: Int, x: Int): Int = {
+    let a = bulkCopied(dst, src, n, x);
+    let b = bulkCopied(src, dst, n, x + 1);
+    let c = (a ^ b) + n;
+    let d = (c * 3) ^ (a >> 1);
+    let e = (d - b) * (c | 1);
+    let f = (e ^ c) + d;
+    let g = (f * 5) - (e & 63);
+    let h = (g + f) ^ (a * 7);
+    let k = (h * 3) + (d ^ g);
+    k + h + a + b
+}
+
+def compareInputs(aText: String, bText: String, n: Int, value: Int): Int = {
+    let a = (value + 13) ^ (n & 7);
+    let b = (a * 3) ^ value;
+    let c = (b * 5) + (a & 31);
+    let d = (c - a) ^ (b >> 1);
+    let e = ((d + c) * 7) ^ (b + a);
+    let f = ((e * 3) ^ d) + c;
+    let g = (f + e) ^ (d * 5);
+    let h = (g * 7) ^ (f + e);
+    let k = (h + g) ^ (d * 7);
+    if (aText == bText) k + 3 else if (aText < bText) k + 5 else k + 7
+}
+
+def compareTwice(aText: String, bText: String, n: Int, x: Int): Int = {
+    let a = compareInputs(aText, bText, n, x);
+    let b = compareInputs(bText, aText, n, x + 1);
+    let c = (a ^ b) + n;
+    let d = (c * 3) ^ (a >> 1);
+    let e = (d - b) * (c | 1);
+    let f = (e ^ c) + d;
+    let g = (f * 5) - (e & 63);
+    let h = (g + f) ^ (a * 7);
+    let k = (h * 3) + (d ^ g);
+    k + h + a + b
+}
+
+def readArgLen(idx: Int, n: Int, value: Int): Int = {
+    let a = (value + 13) ^ (n & 7);
+    let b = (a * 3) ^ value;
+    let c = (b * 5) + (a & 31);
+    let d = (c - a) ^ (b >> 1);
+    let e = ((d + c) * 7) ^ (b + a);
+    let f = ((e * 3) ^ d) + c;
+    let g = (f + e) ^ (d * 5);
+    let h = (g * 7) ^ (f + e);
+    let k = (h + g) ^ (d * 7);
+    k + strLen(argAt(idx))
+}
+
+def readArgTwice(n: Int, x: Int): Int = {
+    let a = readArgLen(1, n, x);
+    let b = readArgLen(1, n, x + 1);
+    let c = (a ^ b) + n;
+    let d = (c * 3) ^ (a >> 1);
+    let e = (d - b) * (c | 1);
+    let f = (e ^ c) + d;
+    let g = (f * 5) - (e & 63);
+    let h = (g + f) ^ (a * 7);
+    let k = (h * 3) + (d ^ g);
+    k + h + a + b
+}
+
+def wlUsed: Cell Bool = cell false
+def wlVal: Cell Int = cell 7
+def walkLoopCond(n: Int, skip: Bool): Int =
+    if (n <= 0) 7 else if (skip) walkLoopCond(n - 1, false) else {
+        while (if (@wlUsed) false else {
+            let v = walkLoopCond(n - 1, false);
+            wlVal <- v;
+            wlUsed <- true;
+            true
+        }) {
+            wlVal <- shortWrap(@wlVal + n)
+        };
+        wlUsed <- false;
+        @wlVal
+    }
+
+pub extern "p53_named_adapter" def renamedAdapter(x: Int): Int = {
+    let a = shortWrap(x);
+    let b = shortWrap(x + 1);
+    a + b
+}
+
+// Diamond DAG of depth 6: dag2 reaches 32 calls (<= 32), dag1 reaches 64 (> 32) and keeps entry poll.
+def dag6(x: Int): Int = {
+    let a = bigLeaf(x);
+    let b = bigLeaf(a ^ 1);
+    a + b
+}
+def dag5(x: Int): Int = {
+    let a = dag6(x);
+    let b = dag6(a ^ 2);
+    a + b
+}
+def dag4(x: Int): Int = {
+    let a = dag5(x);
+    let b = dag5(a ^ 3);
+    a + b
+}
+def dag3(x: Int): Int = {
+    let a = dag4(x);
+    let b = dag4(a ^ 4);
+    a + b
+}
+def dag2(x: Int): Int = {
+    let a = dag3(x);
+    let b = dag3(a ^ 5);
+    a + b
+}
+def dag1(x: Int): Int = {
+    let a = dag2(x);
+    let b = dag2(a ^ 6);
+    a + b
+}
+
+def main(): Void = {
+    let r1 = shortWrap(7);
+    let r2 = selfRec(5, 0);
+    let r3 = mutA(6);
+    let r4 = loopWithCall(4) + loopWrapper(8);
+    let r5 = indirectCaller((v: Int) -> v + 3, 10);
+    let r6 = externCaller(-9) + renamedAdapter(4);
+    nextDispatch <- indirectWalk;
+    altDispatch <- indirectWalk;
+    let r8 = indirectWalk(4);
+    nextDispatch <- tailHopWalk;
+    altDispatch <- tailHopWalk;
+    let r9 = tailHopWalk(4);
+    finishCell <- shortWrap;
+    let srcBuf = allocBytes(16);
+    let dstBuf = allocBytes(16);
+    copyFromStr(srcBuf, 0, "abcdefghijklmnop", 16);
+    let cbPtr = fnPtrTyped(shortWrap);
+    let cbOk = if (toInt(fnPtrRaw(cbPtr)) != 0) 1 else 0;
+    let r10 = walkAnd(4, false) + walkMatch(4, 0) + walkClosure(4) + arrFilledTwice(5, 12) + bulkCopiedTwice(dstBuf, srcBuf, 16, 3) + compareTwice("common-A", "common-B", 8, 12) + readArgTwice(8, 12) + walkLoopCond(4, false) + cbOk;
+    let r7 = dag1(1) + unwindRec(4, 7);
+    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9) + "|" + intToStr(r10))
+}
+EOF
+"$SIDRA_BIN" -e "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag.ll"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag_dev$EXE_EXT"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag_dbg$EXE_EXT"
+T94A_OUT_O2="$("$T94_DIR/safepoint_dag_o2$EXE_EXT" p53_arg)"
+assert_eq "t94a_dev_parity" "$T94A_OUT_O2" "$("$T94_DIR/safepoint_dag_dev$EXE_EXT" p53_arg)"
+assert_eq "t94a_dbg_parity" "$T94A_OUT_O2" "$("$T94_DIR/safepoint_dag_dbg$EXE_EXT" p53_arg)"
+python3 - "$T94_DIR/safepoint_dag.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+
+def fn_body(name):
+    m = re.search(r'^define [^\n]*@(?:"\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+    assert m, f"missing function @{name}"
+    return m.group(0)
+
+def has_entry_poll(body):
+    # Check specifically that entry: branches to a gc.sp.slow poll before any other work
+    m = re.search(r'^entry:\n(.*?)(?=^[A-Za-z0-9_.-]+:|\Z)', body, re.M | re.S)
+    assert m, f"missing entry block in:\n{body[:200]}"
+    return '@__sdr_gc_stw_requested' in m.group(1)
+
+# (a) Short acyclic wrapper omits entry @gc_safepoint_slow
+assert '@gc_safepoint_slow' not in fn_body('shortWrap'), "shortWrap should omit @gc_safepoint_slow"
+assert '@gc_safepoint_slow' not in fn_body('dag6'), "dag6 (2 steps) should omit @gc_safepoint_slow"
+assert '@gc_safepoint_slow' not in fn_body('dag2'), "dag2 (32 steps) should omit @gc_safepoint_slow"
+
+# (b) Cycles, loops with calls, wrappers around call-free numeric loops, indirect closures,
+#     extern callers, and renamed C exports MUST retain an entry safepoint poll specifically in entry:
+for keep_fn in ['selfRec', 'unwindRec', 'mutA', 'mutB', 'loopWithCall', 'loopWrapper', 'indirectCaller', 'externCaller', 'renamedAdapter']:
+    body = fn_body(keep_fn)
+    assert has_entry_poll(body), f"{keep_fn} MUST retain entry safepoint poll in entry: block"
+
+# (c) Call-free numericLoop stays zero-safepoint (auto-vectorizable leaf loop), while loopWrapper polls on entry
+assert '@gc_safepoint_slow' not in fn_body('numericLoop'), "numericLoop should stay zero-safepoint leaf loop"
+
+# (d) Non-tail recursive unwindRec MUST emit BOTH an entry poll AND an unwind exit poll after the recursive call
+unwind_body = fn_body('unwindRec')
+assert unwind_body.count('@gc_safepoint_slow()') >= 2, f"unwindRec must poll on both descent and non-tail unwind: {unwind_body}"
+rec_pos = unwind_body.find('call i64 @unwindRec(')
+ret_pos = unwind_body.rfind('ret i64')
+assert rec_pos > 0 and ret_pos > rec_pos, "expected non-tail unwindRec call before ret"
+assert '@gc_safepoint_slow()' in unwind_body[rec_pos:ret_pos], "unwindRec must poll on unwind path before ret"
+assert 'tail call i64 @shortWrap(' not in unwind_body, "unwindRec must not bypass exit poll via tail call to poll-free shortWrap"
+
+# (e) Non-tail indirectCaller MUST poll on entry and unwind; indirectWalk calling hopDispatch
+#     (which transitively reaches TmApplyCls) MUST poll on unwind; tailHopWalk calling cAbs
+#     before tail hopDispatch MUST poll after cAbs while preserving `tail call i64 @hopDispatch(`!
+ind_body = fn_body('indirectCaller')
+assert ind_body.count('@gc_safepoint_slow()') >= 2, f"indirectCaller must poll on entry and unwind: {ind_body}"
+
+walk_body = fn_body('indirectWalk')
+hop_pos = walk_body.find('call i64 @hopDispatch(')
+walk_ret_pos = walk_body.rfind('ret i64')
+assert hop_pos > 0 and walk_ret_pos > hop_pos, f"expected non-tail hopDispatch call in indirectWalk: {walk_body}"
+assert '@gc_safepoint_slow()' in walk_body[hop_pos:walk_ret_pos], f"indirectWalk must poll on unwind after hopDispatch: {walk_body}"
+assert 'tail call i64 @shortWrap(' not in walk_body, f"indirectWalk must not bypass exit poll via tail call @shortWrap: {walk_body}"
+
+tw_body = fn_body('tailHopWalk')
+assert has_entry_poll(tw_body), f"tailHopWalk must retain entry poll: {tw_body}"
+assert has_entry_poll(fn_body('hopDispatch')), "hopDispatch must retain entry poll"
+abs_pos = tw_body.find('call i32 @abs(')
+thop_pos = tw_body.find('tail call i64 @hopDispatch(')
+assert abs_pos > 0 and thop_pos > abs_pos, f"tailHopWalk must preserve tail call @hopDispatch after @abs: {tw_body}"
+assert '@gc_safepoint_slow()' not in tw_body[thop_pos:], f"tailHopWalk must not emit exit poll after tail call @hopDispatch: {tw_body}"
+
+# (e2) Short-circuit &&/||, guarded match mismatch, and indirect closure continuations must NOT lose unwind polls
+for fn_nm in ['walkAnd', 'walkMatch']:
+    wb = fn_body(fn_nm)
+    assert has_entry_poll(wb), f"{fn_nm} must retain entry poll"
+    rpos = wb.find(f'call i64 @{fn_nm}(')
+    retp = wb.rfind('ret i64')
+    assert rpos > 0 and retp > rpos, f"expected recursive call in {fn_nm}: {wb}"
+    assert '@gc_safepoint_slow()' in wb[rpos:retp], f"{fn_nm} must retain unwind poll on skipped-RHS/mismatch path: {wb}"
+    assert 'tail call i64 @shortWrap(' not in wb, f"{fn_nm} must not bypass exit poll via tail call @shortWrap: {wb}"
+
+wc_body = fn_body('walkClosure')
+assert has_entry_poll(wc_body), "walkClosure must retain entry poll"
+wcr = wc_body.find('call i64 @walkClosure(')
+wct = wc_body.find('tail call i64 %')
+assert wcr > 0 and wct > wcr, f"walkClosure must preserve tail closure call after recursive call: {wc_body}"
+assert '@gc_safepoint_slow()' in wc_body[wcr:wct], f"walkClosure must poll after recursive return before tail closure call: {wc_body}"
+
+# (e3) arrayNew fill loop wrapper (arrFilledTwice) & bulk-copy wrapper (bulkCopiedTwice) must retain entry poll,
+#      fnPtrTyped C callback trampoline (@__sdr_cb_shortWrap) for poll-elided shortWrap must poll before calling @shortWrap,
+#      and walkLoopCond must poll between recursive call in while-condition and shortWrap in while-body while preserving tail call
+assert has_entry_poll(fn_body('arrFilledTwice')), "arrFilledTwice calling arrayNew fill loop must retain entry poll"
+assert has_entry_poll(fn_body('bulkCopiedTwice')), "bulkCopiedTwice calling copyBytes must retain entry poll"
+assert has_entry_poll(fn_body('compareTwice')), "compareTwice calling runtime string comparisons must retain entry poll"
+assert has_entry_poll(fn_body('readArgTwice')), "readArgTwice calling sys.env.argAt/sysArgv must retain entry poll"
+cb_body = fn_body('__sdr_cb_shortWrap')
+assert '@gc_safepoint_slow()' in cb_body, f"C callback trampoline for elided shortWrap must poll: {cb_body}"
+assert '@gc_safepoint_slow' not in fn_body('shortWrap'), "ordinary Sidra shortWrap stays poll-free"
+wlc_body = fn_body('walkLoopCond')
+assert has_entry_poll(wlc_body), "walkLoopCond must retain entry poll"
+assert 'tail call i64 @walkLoopCond(' in wlc_body, "walkLoopCond must preserve tail call on skip branch"
+assert wlc_body.count('@gc_safepoint_slow()') >= 3, f"walkLoopCond must emit entry + while-header + post-recursive-call polls: {wlc_body}"
+assert re.search(r'call i64 @walkLoopCond\([^\n]*\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', wlc_body), f"walkLoopCond must poll immediately after non-tail recursive call in while-cond: {wlc_body}"
+
+# (f) Renamed C export implementation (@renamedAdapter) MUST keep plain ptr %fvs and NO willreturn/memory
+ad_hdr = fn_body('renamedAdapter').splitlines()[0]
+assert 'willreturn' not in ad_hdr and 'memory(' not in ad_hdr, f"renamedAdapter must NOT get willreturn/memory: {ad_hdr}"
+assert 'readnone %fvs' not in ad_hdr and 'readonly %fvs' not in ad_hdr, f"renamedAdapter must keep plain ptr %fvs: {ad_hdr}"
+
+# (g) dag1 exceeds 32 steps (64 calls) and MUST keep an entry safepoint poll
+assert has_entry_poll(fn_body('dag1')), "dag1 (>32 steps) must retain entry safepoint poll"
+print("OK: bounded-DAG, unwind, numericLoop/arrayNew wrapper & renamed C-export safepoint invariants verified")
+PYEOF
+
+# (94a2) User module prefixed with `__sdr_` must NOT be mistaken for a reserved intrinsic in SCC/unwind analysis
+T94_MOD="$T94_DIR/sdr_mod_prefix"
+mkdir -p "$T94_MOD/src"
+cat > "$T94_MOD/src/mathwork.sdr" << 'EOF'
+def bigLeaf(x: Int): Int = {
+    let a = (x ^ 17) + 3;
+    let b = (a * 5) - (x & 7);
+    let c = (b ^ a) + (x >> 1);
+    let d = (c * 3) + (b & 15);
+    let e = (d ^ c) - (a & 31);
+    let f = (e + d) ^ (c * 2);
+    let g = (f - e) + (b ^ 9);
+    let h = (g ^ f) + (d - c);
+    let i = (h + g) ^ (e + 11);
+    let j = (i - h) + (f & 63);
+    j
+}
+pub def shortWrap(x: Int): Int = {
+    let a = bigLeaf(x);
+    let b = bigLeaf(a + 1);
+    let c = bigLeaf(b + 2);
+    let d = bigLeaf(c + 3);
+    let e = bigLeaf(d + 4);
+    let f = bigLeaf(e + 5);
+    let g = bigLeaf(f + 6);
+    let h = bigLeaf(g + 7);
+    a + b + c + h
+}
+EOF
+cat > "$T94_MOD/src/__sdr_demo.sdr" << 'EOF'
+use mathwork.shortWrap
+pub def walk(n: Int): Int = if (n <= 0) 7 else shortWrap(walk(n - 1) + n)
+EOF
+cat > "$T94_MOD/src/main.sdr" << 'EOF'
+use __sdr_demo.walk
+use std.str.intToStr
+def main(): Void = printLn(intToStr(walk(4)))
+EOF
+"$SIDRA_BIN" --no-project --src-root "$T94_MOD/src" -e "$T94_MOD/src/main.sdr" -o "$T94_MOD/main.ll"
+python3 - "$T94_MOD/main.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+m = re.search(r'^define internal [^\n]*@__sdr_demo\.walk\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m, "missing @__sdr_demo.walk"
+body = m.group(0)
+assert body.count('@gc_safepoint_slow()') >= 2, f"__sdr_demo.walk must poll on both descent and unwind: {body}"
+assert 'tail call i64 @mathwork.shortWrap(' not in body, f"__sdr_demo.walk must not bypass exit poll via tail call: {body}"
+PYEOF
+
+# 94b. Interprocedural willreturn memory(none|read), ptr readnone/readonly %fvs,
+#      region callee (%fvs handle) exclusion, std.hash.hashString exclusion & -g/multi-CGU parity
+cat > "$T94_DIR/interproc_attrs.sdr" << 'EOF'
+use std.str.intToStr
+use std.hash.hash
+
+data BigBox { BigBox { v0: Int, v1: Int, v2: Int, v3: Int, v4: Int, v5: Int, v6: Int, v7: Int, v8: Int, v9: Int } }
+
+def pureLeaf(x: Int): Int = {
+    let a = (x ^ 31) + 7;
+    let b = (a * 3) - (x & 15);
+    let c = (b ^ a) + (x >> 2);
+    let d = (c * 5) + (b & 7);
+    let e = (d ^ c) - (a & 63);
+    let f = (e + d) ^ (c * 2);
+    let g = (f - e) + (b ^ 13);
+    let h = (g ^ f) + (d - c);
+    h + g + f
+}
+
+def pureMid(x: Int): Int = {
+    let a = pureLeaf(x);
+    let b = pureLeaf(a + 1);
+    let c = pureLeaf(b + 2);
+    a + b + c
+}
+
+def pureTop(x: Int): Int = {
+    let a = pureMid(x);
+    let b = pureMid(a ^ 5);
+    a + b
+}
+
+def readLeaf(c: Cell Int, s: String): Int = {
+    let v = @c;
+    let n = strLen(s);
+    let a = (v + n) ^ 19;
+    let b = (a * 3) + (v & 15);
+    let d = (b ^ a) + (n * 7);
+    let e = (d + b) ^ (v - n);
+    let f = (e * 5) + (d & 31);
+    let g = (f ^ e) + (a - b);
+    g + f + e
+}
+
+def readCaller(c: Cell Int, s: String): Int = {
+    let a = readLeaf(c, s);
+    let b = pureMid(a);
+    let d = readLeaf(c, s);
+    a + b + d
+}
+
+def divLeaf(x: Int, y: Int): Int = {
+    let q = x / y;
+    let a = (q * 3) + (x & 7);
+    let b = (a ^ q) + (y & 15);
+    let c = (b * 5) - (a & 31);
+    let d = (c ^ b) + (q * 7);
+    let e = (d + c) ^ (a + b);
+    e + d + c
+}
+
+def divCaller(x: Int, y: Int): Int = {
+    let a = divLeaf(x, y);
+    let b = pureLeaf(a);
+    a + b
+}
+
+def mutLeaf(c: Cell Int, x: Int): Int = {
+    let v = @c + x;
+    c <- v;
+    let a = (v * 3) ^ 11;
+    let b = (a + v) * 5;
+    let d = (b ^ a) + (v & 63);
+    let e = (d - b) ^ (a & 31);
+    e + d + v
+}
+
+def mutCaller(c: Cell Int, x: Int): Int = {
+    let a = mutLeaf(c, x);
+    let b = pureLeaf(a);
+    a + b
+}
+
+def allocLeaf(x: Int): BigBox = {
+    let a = pureLeaf(x);
+    let b = a ^ 17;
+    let c = (b * 3) + 1;
+    let d = (c ^ a) - 5;
+    let e = (d + c) * 7;
+    let f = (e ^ d) + b;
+    BigBox { v0: a, v1: b, v2: c, v3: d, v4: e, v5: f, v6: a + 1, v7: b + 2, v8: c + 3, v9: d + 4 }
+}
+
+def allocCaller(x: Int): BigBox = {
+    let b1 = allocLeaf(x);
+    let b2 = allocLeaf(x + 1);
+    if (b1.v0 + b2.v5 > 0) b1 else b2
+}
+
+def strEqLeaf(a: String, b: String): Int = {
+    let e1 = if (a == b) 1 else 0;
+    let e2 = if (a != "zz") 2 else 0;
+    let x = (e1 + e2) ^ 19;
+    let y = (x * 3) + (e1 & 7);
+    let z = (y ^ x) + (e2 * 5);
+    let w = (z + y) ^ (x + 11);
+    let u = (w * 7) - (z & 31);
+    let v = (u ^ w) + (y - x);
+    v + u + e1 + e2
+}
+
+def strEqCaller(a: String): Int = {
+    let e1 = if (a == "alpha") 1 else 0;
+    let e2 = if (a != "zz") 2 else 0;
+    let p = pureLeaf(e1 + e2);
+    p + e1 + e2
+}
+
+def hashCaller(s: String): Int = {
+    let h1 = hash(s);
+    let h2 = pureLeaf(h1);
+    h1 + h2
+}
+
+def applyTwice(f: Int -> Int, x: Int): Int = f(x) + f(x + 1)
+
+def makePureClosure(k: Int): Int -> Int = (x: Int) -> {
+    let a = (x + k) ^ 17;
+    let b = (a * 3) + (k & 7);
+    let c = (b ^ a) + (x & 31);
+    let d = (c * 5) - (b & 15);
+    let e = (d ^ c) + (a & 63);
+    let f = (e + d) ^ (c + k);
+    f + e + d
+}
+
+def makeMutClosure(c: Cell Int): Int -> Int = (x: Int) -> {
+    c <- @c + x;
+    let v = @c;
+    let a = (v * 3) ^ 11;
+    let b = (a + v) * 5;
+    let d = (b ^ a) + (v & 63);
+    d + b + v
+}
+
+def main(): Void = {
+    let c = cell 10;
+    let r1 = pureTop(5);
+    let r2 = readCaller(c, "sidra");
+    let r3 = divCaller(100, 3);
+    let r4 = mutCaller(c, 4);
+    let r5 = allocCaller(9).v0;
+    let r6 = hashCaller("alpha") + strEqLeaf("alpha", "alpha") + strEqCaller("alpha");
+    let r7 = applyTwice(makePureClosure(13), 4);
+    let r8 = applyTwice(makeMutClosure(c), 2);
+    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(@c))
+}
+EOF
+"$SIDRA_BIN" -e "$T94_DIR/interproc_attrs.sdr" -o "$T94_DIR/interproc_attrs.ll"
+"$SIDRA_BIN" -g -e "$T94_DIR/interproc_attrs.sdr" -o "$T94_DIR/interproc_attrs_dbg.ll"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T94_DIR/interproc_attrs.sdr" -o "$T94_DIR/interproc_attrs_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --opt=2 --no-cache --runtime "$SIDRA_RUNTIME" "$T94_DIR/interproc_attrs.sdr" -o "$T94_DIR/interproc_attrs_mc$EXE_EXT"
+T94B_OUT="$("$T94_DIR/interproc_attrs_o2$EXE_EXT")"
+assert_eq "t94b_multicgu_parity" "$T94B_OUT" "$("$T94_DIR/interproc_attrs_mc$EXE_EXT")"
+"$SIDRA_BIN" -e tests/scope_region.sdr -o "$T94_DIR/scope_region_p53.ll"
+python3 - "$T94_DIR/interproc_attrs.ll" "$T94_DIR/interproc_attrs_dbg.ll" "$T94_DIR/scope_region_p53.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+ir_dbg = open(sys.argv[2]).read()
+ir_reg = open(sys.argv[3]).read()
+
+def fn_header(text, pat):
+    m = re.search(r'^define internal [^\n]*' + pat + r'[^\n]*$', text, re.M)
+    assert m, f"missing function header matching {pat}"
+    return m.group(0)
+
+# (a) Interprocedural memory(none) across 3 levels + ptr readnone %fvs
+for nm in ['pureLeaf', 'pureMid', 'pureTop']:
+    hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
+    assert 'willreturn memory(none)' in hdr, f"{nm} expected willreturn memory(none): {hdr}"
+    assert 'ptr readnone %fvs' in hdr, f"{nm} expected ptr readnone %fvs: {hdr}"
+
+# (b) Interprocedural memory(read) across caller/callee (incl. direct-memcmp String ==/!=) + ptr readnone %fvs
+for nm in ['readLeaf', 'readCaller', 'strEqLeaf', 'strEqCaller']:
+    hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
+    assert 'willreturn memory(read)' in hdr, f"{nm} expected willreturn memory(read): {hdr}"
+    assert 'ptr readnone %fvs' in hdr, f"{nm} expected ptr readnone %fvs: {hdr}"
+
+# (c) Trapping / mutating / allocating / hashString callers must NOT get willreturn memory(...)
+for nm in ['divCaller', 'mutCaller', 'allocCaller', 'hashCaller']:
+    hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
+    assert 'willreturn' not in hdr and 'memory(' not in hdr, f"{nm} must NOT get willreturn/memory: {hdr}"
+    assert 'ptr readnone %fvs' in hdr, f"{nm} (fnFvs==Nil, non-region) should still get ptr readnone %fvs: {hdr}"
+
+# (d) GC-free captured closure gets ptr readonly %fvs + willreturn memory(read); mutating closure keeps plain ptr %fvs
+pure_cls_hdr = fn_header(ir, r'makePureClosure\.inner\.closure\.')
+assert 'willreturn memory(read)' in pure_cls_hdr, f"pure closure expected willreturn memory(read): {pure_cls_hdr}"
+assert 'ptr readonly %fvs' in pure_cls_hdr, f"pure closure expected ptr readonly %fvs: {pure_cls_hdr}"
+
+mut_cls_hdr = fn_header(ir, r'makeMutClosure\.inner\.closure\.')
+assert 'willreturn' not in mut_cls_hdr and 'memory(' not in mut_cls_hdr, f"mut closure must NOT get willreturn/memory: {mut_cls_hdr}"
+assert 'ptr %fvs)' in mut_cls_hdr and 'readonly %fvs' not in mut_cls_hdr and 'readnone %fvs' not in mut_cls_hdr, f"mut closure must keep plain ptr %fvs: {mut_cls_hdr}"
+
+# (e) Debug -g mode withholds willreturn/memory and ptr readonly %fvs
+for nm in ['pureTop', 'readCaller']:
+    dhdr = fn_header(ir_dbg, r'@(?:"\$root\.)?' + nm + r'"?\(')
+    assert 'willreturn' not in dhdr and 'memory(' not in dhdr, f"-g {nm} must withhold willreturn/memory: {dhdr}"
+dbg_pure_cls = fn_header(ir_dbg, r'makePureClosure\.inner\.closure\.')
+assert 'readonly %fvs' not in dbg_pure_cls and 'willreturn' not in dbg_pure_cls, f"-g closure must withhold readonly/willreturn: {dbg_pure_cls}"
+
+# (f) Region callees receiving a mutable region handle via %fvs MUST keep plain ptr %fvs (never readnone)
+reg_hdrs = re.findall(r'^define internal [^\n]*\$gs\$region\$[^\n]*$', ir_reg, re.M)
+assert len(reg_hdrs) >= 2, f"expected region callee defines in scope_region_p53.ll, got {len(reg_hdrs)}"
+for rh in reg_hdrs:
+    assert 'readnone %fvs' not in rh and 'readonly %fvs' not in rh, f"region callee MUST NOT mark %fvs readnone/readonly: {rh}"
+    assert 'willreturn' not in rh and 'memory(' not in rh, f"region callee MUST NOT get willreturn/memory: {rh}"
+
+print("OK: interprocedural memory attributes & %fvs parameter attributes verified")
+PYEOF
+
+# 94c. Freestanding @__sdr_str_eq_len fallback soundness when memcmp is shadowed/extern:
+#      fallback call to @sdr_str_cmp_len must NOT carry willreturn memory(argmem: read).
+cat > "$T94_DIR/str_eq_fallback_probe.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t p53_str_eq_probe(int8_t f);
+int main(void) { printf("%lld\n", (long long)p53_str_eq_probe(1)); return 0; }
+EOF
+
+cat > "$T94_DIR/str_eq_fallback.sdr" << 'EOF'
+extern "memcmp" def cMemcmp(a: Ptr, b: Ptr, n: Int): Int32
+pub extern "keep_memcmp" def keepMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = cMemcmp(a, b, n)
+pub extern "sdr_str_cmp_len" def cmp(a: Ptr, b: Ptr): Int32 = {
+    let n: Cell Int = __rtGlobal("review_counter");
+    n <- @n + 1;
+    0i32
+}
+def eq8(a: String, b: String): Bool =
+    (a == b) && (a == b) && (a == b) && (a == b)
+    && (a == b) && (a == b) && (a == b) && (a == b)
+pub extern "p53_str_eq_probe" def runProbe(f: Bool): Int = {
+    let x = if (f) "alpha" else "gamma";
+    let _ = eq8(x, "theta");
+    let n: Cell Int = __rtGlobal("review_counter");
+    @n
+}
+EOF
+"$SIDRA_BIN" --freestanding -e "$T94_DIR/str_eq_fallback.sdr" -o "$T94_DIR/str_eq_fallback.ll"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T94_DIR/str_eq_fallback.ll" -x c "$T94_DIR/str_eq_fallback_probe.c" -o "$T94_DIR/str_eq_fallback_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T94_DIR/str_eq_fallback.ll" -x c "$T94_DIR/str_eq_fallback_probe.c" -o "$T94_DIR/str_eq_fallback_o2$EXE_EXT"
+assert_eq "t94c_str_eq_fallback_o0" "8" "$("$T94_DIR/str_eq_fallback_o0$EXE_EXT")"
+assert_eq "t94c_str_eq_fallback_o2" "8" "$("$T94_DIR/str_eq_fallback_o2$EXE_EXT")"
+python3 - "$T94_DIR/str_eq_fallback.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+m = re.search(r'^define internal i1 @__sdr_str_eq_len\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m, "missing @__sdr_str_eq_len"
+fn_txt = m.group(0)
+assert 'willreturn' not in fn_txt and 'memory(' not in fn_txt, f"fallback @__sdr_str_eq_len must omit willreturn/memory: {fn_txt}"
+PYEOF
+
+echo "PASS [p53_safepoint_elision_and_interproc_attrs]: bounded-DAG entry safepoint elision, interprocedural willreturn/memory & %fvs attrs, region-callee guard & freestanding str_eq fallback verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
