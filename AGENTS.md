@@ -5,7 +5,7 @@ Because Sidra is a custom language not present in LLM pretraining corpora, **kee
 
 ## Branch, Worktree & Pull Request Workflow (No Direct Push to `main`)
 
-`main` is protected on GitHub and gated by 6 core CI checks: cross-platform bootstrap & test (`linux-x86_64`, `linux-arm64`, `darwin-arm64`, `windows-x86_64`), `Sanitizers (ASan+UBSan & TSan)`, and `Lean 4 Formal Proofs & Translation Validation` (plus `Ecosystem CI`).
+`main` is protected on GitHub and gated by 4 Linux core CI checks (`Bootstrap & Test (linux-x86_64)`, `Bootstrap & Test (linux-arm64)`, `Sanitizers (ASan+UBSan & TSan)`, and `Lean 4 Formal Proofs & Translation Validation`), alongside `SMT Static Verifier (sidra verify)`, `Bootstrap & Test (windows-x86_64)`, and Linux `Ecosystem CI`. `Bootstrap & Test (darwin-arm64)` runs automatically on `push` to `main`, `workflow_dispatch`, PRs touching `runtime/**` or `scripts/package_release.sh`, or PRs labeled `run-macos`; `Ecosystem (macos-arm64)` runs on the daily schedule, `workflow_dispatch`, or PRs labeled `run-macos`.
 
 1. **Never edit or commit on `main` in the shared `~/code/sidra.sdr` checkout**:
    - Keep `~/code/sidra.sdr` strictly on clean `main` (used only to `git pull --ff-only` and `make runtime bootstrap && make install` into `~/.sidra`).
