@@ -2063,6 +2063,29 @@ void sdr_os_atexit(void (*fn)(void))
     if (fn != NULL) (void)atexit(fn);
 }
 
+#ifndef SIDRA_GC_STRESS_DEFAULT
+#define SIDRA_GC_STRESS_DEFAULT 0u
+#endif
+#ifndef SIDRA_GC_STRESS_MAJOR_DEFAULT
+#define SIDRA_GC_STRESS_MAJOR_DEFAULT 5u
+#endif
+#ifndef SIDRA_GC_VERIFY_WB_DEFAULT
+#define SIDRA_GC_VERIFY_WB_DEFAULT 0
+#endif
+#ifndef SIDRA_GC_POISON_DEFAULT
+#define SIDRA_GC_POISON_DEFAULT 0
+#endif
+
+void sdr_os_gc_compile_defaults(
+    size_t *stress_interval, size_t *stress_major,
+    int32_t *verify_wb, int32_t *poison)
+{
+    if (stress_interval != NULL) *stress_interval = (size_t)(SIDRA_GC_STRESS_DEFAULT);
+    if (stress_major != NULL)    *stress_major    = (size_t)(SIDRA_GC_STRESS_MAJOR_DEFAULT);
+    if (verify_wb != NULL)       *verify_wb       = ((SIDRA_GC_VERIFY_WB_DEFAULT) != 0) ? 1 : 0;
+    if (poison != NULL)          *poison          = ((SIDRA_GC_POISON_DEFAULT) != 0) ? 1 : 0;
+}
+
 /* ---- Minimal GC Hardware / ABI Stubs (stack/register capture & C bool ABI) ---- */
 
 #include "include/gc_bitmap.h"

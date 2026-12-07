@@ -25808,6 +25808,7 @@ cat > "$T89_DIR/t89_p3d_collector.c" << 'EOF'
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct Node {
@@ -25840,6 +25841,17 @@ int main(void) {
     build_sparse_nurseries();
     gc_collect_major();
 
+    const char *no_evac = getenv("SIDRA_GC_NO_EVAC");
+    const char *evac_always = getenv("SIDRA_GC_EVAC_ALWAYS");
+    const char *stress = getenv("SIDRA_GC_STRESS");
+    if (no_evac != NULL && no_evac[0] == '1') {
+        assert(gc_evac_objects_moved() == 0u);
+        assert(gc_evac_nurseries_reclaimed() == 0u);
+    } else if ((stress == NULL || stress[0] == '0') && evac_always != NULL && evac_always[0] == '1') {
+        assert(gc_evac_objects_moved() > 0u);
+        assert(gc_evac_nurseries_reclaimed() > 0u);
+    }
+
     uint64_t count = 0;
     uint64_t sum = 0;
     for (Node *cur = g_keep_head; cur != NULL; cur = cur->next) {
@@ -25861,6 +25873,7 @@ T89_P3D_OUT="$(SIDRA_GC_STATS=2 SIDRA_GC_EVAC_ALWAYS=1 "$T89_DIR/t89_p3d_collect
 assert_eq "t89_p3d_collector_evac" "P3D_COLLECTOR_OK" "$T89_P3D_OUT"
 assert_eq "t89_p3d_stats_summary" "1" "$(grep -c '\[sidra-gc\] minor=' "$T89_DIR/p3d_stats.err")"
 assert_eq "t89_p3d_stats_phases" "1" "$(grep -c '\[sidra-gc-phases\] minor_ms=' "$T89_DIR/p3d_stats.err")"
+assert_eq "t89_p3d_collector_no_evac" "P3D_COLLECTOR_OK" "$(SIDRA_GC_NO_EVAC=1 "$T89_DIR/t89_p3d_collector$EXE_EXT")"
 assert_eq "t89_p3d_collector_stress" "P3D_COLLECTOR_OK" "$(SIDRA_GC_STRESS=3 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_EVAC_ALWAYS=1 "$T89_DIR/t89_p3d_collector$EXE_EXT")"
 
 echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr/gc_aux.sdr/gc.sdr verified"

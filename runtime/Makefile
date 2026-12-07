@@ -8,7 +8,13 @@ IR_CFLAGS = -c -O2 -Wno-override-module -x ir
 DEBUG_FLAGS = -D__DEBUG
 SIDRA ?= ../build/sidra2
 BASE_SEED ?= ../bootstrap/stage0_base.ll.xz
+CONC_SEED ?= ../bootstrap/stage0_conc.ll.xz
+GC_AUX_SEED ?= ../bootstrap/stage0_gc_aux.ll.xz
+GC_SEED ?= ../bootstrap/stage0_gc.ll.xz
 BASE_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(BASE_SEED))
+CONC_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(CONC_SEED))
+GC_AUX_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(GC_AUX_SEED))
+GC_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(GC_SEED))
 
 # Source files
 SRCS = base.sdr conc.sdr gc_aux.sdr gc.sdr sdr_sys.c
@@ -29,25 +35,25 @@ base.ll: base.sdr $(BASE_DEP)
 		xz -dc "$(BASE_SEED)" > $@; \
 	fi
 
-conc.ll: conc.sdr $(BASE_DEP)
+conc.ll: conc.sdr $(CONC_DEP)
 	@if [ -x "$(SIDRA)" ]; then \
 		"$(SIDRA)" --freestanding -e conc.sdr -o $@; \
 	else \
-		xz -dc ../bootstrap/stage0_conc.ll.xz > $@; \
+		xz -dc "$(CONC_SEED)" > $@; \
 	fi
 
-gc_aux.ll: gc_aux.sdr $(BASE_DEP)
+gc_aux.ll: gc_aux.sdr $(GC_AUX_DEP)
 	@if [ -x "$(SIDRA)" ]; then \
 		"$(SIDRA)" --freestanding -e gc_aux.sdr -o $@; \
 	else \
-		xz -dc ../bootstrap/stage0_gc_aux.ll.xz > $@; \
+		xz -dc "$(GC_AUX_SEED)" > $@; \
 	fi
 
-gc.ll: gc.sdr $(BASE_DEP)
+gc.ll: gc.sdr $(GC_DEP)
 	@if [ -x "$(SIDRA)" ]; then \
 		"$(SIDRA)" --freestanding -e gc.sdr -o $@; \
 	else \
-		xz -dc ../bootstrap/stage0_gc.ll.xz > $@; \
+		xz -dc "$(GC_SEED)" > $@; \
 	fi
 
 %.o: %.ll
