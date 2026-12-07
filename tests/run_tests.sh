@@ -23724,6 +23724,43 @@ EOF
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r12_unann_capture$EXE_EXT" "$T89_ROOT/p43_r12_unann_capture.sdr"
 assert_eq "p43_r12_unann_capture_native" "ok" "$("$T89_ROOT/p43_r12_unann_capture$EXE_EXT")"
 
+# Case R13a/b/c: Plain-annotated `first(x: a): a` (raw `TyVar("a")`) sharing forward `laterA`/`laterB`
+# with constrained `(Eq b) => second(x: b): b` (and same-name `(Eq a)` + local capture + invalid collapse).
+cat > "$T89_ROOT/p43_r13_plain_forward.sdr" << 'EOF'
+def first(x: a): a = laterA(x)
+def (Eq b) => second(x: b): b = laterB(x)
+def laterB(y) = laterA(y)
+def laterA(y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r13_plain_forward$EXE_EXT" "$T89_ROOT/p43_r13_plain_forward.sdr"
+assert_eq "p43_r13_plain_forward_native" "ok" "$("$T89_ROOT/p43_r13_plain_forward$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r13_plain_forward_aa_cap.sdr" << 'EOF'
+def first(x: a): a = laterA(x)
+def (Eq a) => second(x: a): a = {
+    let id = y -> (laterA(y), x);
+    let (n, v) = id(7);
+    if (n == 7) laterB(v) else x
+}
+def laterB(y) = laterA(y)
+def laterA(y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r13_plain_forward_aa_cap$EXE_EXT" "$T89_ROOT/p43_r13_plain_forward_aa_cap.sdr"
+assert_eq "p43_r13_plain_forward_aa_cap_native" "ok" "$("$T89_ROOT/p43_r13_plain_forward_aa_cap$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r13_plain_collapse_bad.sdr" << 'EOF'
+def first(x: a): a = later(x, x)
+def (Eq b, Eq c) => second(x: b, y: c): b = later(x, y)
+def later(x, y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true, 7)) "ok" else "bad")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r13_plain_collapse_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r13_plain_collapse_bad]: expected rigid param collapse to be rejected" >&2
+    exit 1
+fi
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
