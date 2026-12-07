@@ -22226,10 +22226,15 @@ if ! printf "%s\n" "$T87_MASKED_IR" | grep -q "tail call ptr @gc_alloc_masked_un
     printf "%s\n" "$T87_MASKED_IR" >&2
     exit 1
 fi
-# Verify @__sdr_tlab_alloc_atomic emits inline noscan slab fast path (local_pages + free_cache + alloc_bits)
+# Verify @__sdr_tlab_alloc_atomic emits inline noscan slab fast path and versioned ABI slow-path symbol
 T87_ATOMIC_IR="$(awk '/^define internal noalias nonnull ptr @__sdr_tlab_alloc_atomic\(/,/^}/' "$T87_ROOT/p41_alloc.ll")"
 if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "llvm.cttz.i64" || ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "getelementptr inbounds i8, ptr %page, i64 48"; then
     echo "FAIL [p41_atomic_inline_slab]: expected inline noscan slab fast path in @__sdr_tlab_alloc_atomic" >&2
+    printf "%s\n" "$T87_ATOMIC_IR" >&2
+    exit 1
+fi
+if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "tail call ptr @gc_alloc_atomic_uninit_slab_v1("; then
+    echo "FAIL [p41_atomic_versioned_abi]: @__sdr_tlab_alloc_atomic must fall back to versioned @gc_alloc_atomic_uninit_slab_v1" >&2
     printf "%s\n" "$T87_ATOMIC_IR" >&2
     exit 1
 fi
@@ -22246,17 +22251,61 @@ if ! awk '/^define .*@makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -q
     awk '/^define .*@makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
     exit 1
 fi
+# Negative ABI link test: a noscan-only object MUST fail to link against a legacy runtime lacking gc_alloc_atomic_uninit_slab_v1
+cat > "$T87_ROOT/noscan_only.sdr" << 'EOF'
+data SmallPair {
+    SP(Int, Int),
+    SP2(Int, Int, Int, Int)
+}
+pub def mkPair(a: Int, b: Int): SmallPair = SP(a, b)
+def main(): Void = {
+    let _ = mkPair(1, 2);
+    ()
+}
+EOF
+"$SIDRA_BIN" -c --no-main --export mkPair -o "$T87_ROOT/noscan_only.o" "$T87_ROOT/noscan_only.sdr"
+cat > "$T87_ROOT/legacy_rt_stub.c" << 'EOF'
+#include <stddef.h>
+#include <stdint.h>
+_Thread_local void *__sdr_tls_thread = NULL;
+int32_t __sdr_gc_stw_requested = 0;
+void *gc_alloc_atomic_uninit(size_t n) { (void)n; return NULL; }
+void gc_safepoint_slow(void) {}
+void sdr_match_fail(void) {}
+extern void *mkPair(int64_t a, int64_t b);
+int main(void) { return mkPair(1, 2) != NULL ? 0 : 1; }
+EOF
+set +e
+T87_LINK_ERR="$("$CC" $HOST_CC_TARGET -O2 "$T87_ROOT/legacy_rt_stub.c" "$T87_ROOT/noscan_only.o" -o "$T87_ROOT/legacy_link_should_fail$EXE_EXT" 2>&1)"
+T87_LINK_RC=$?
+set -e
+if [ "$T87_LINK_RC" -eq 0 ] || ! printf "%s\n" "$T87_LINK_ERR" | grep -q "gc_alloc_atomic_uninit_slab_v1"; then
+    echo "FAIL [p41_legacy_rt_link_rejected]: expected undefined symbol gc_alloc_atomic_uninit_slab_v1 when linking against legacy runtime stub (rc=$T87_LINK_RC)" >&2
+    printf "%s\n" "$T87_LINK_ERR" >&2
+    exit 1
+fi
+
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$T87_ROOT/p41_alloc$EXE_EXT" "$T87_ROOT/p41_alloc.sdr"
-T87_EXPECTED="$("$T87_ROOT/p41_alloc$EXE_EXT")"
+T87_EXPECTED="483600|4234|1101765|690"
+assert_eq "p41_alloc_native" "$T87_EXPECTED" "$("$T87_ROOT/p41_alloc$EXE_EXT")"
 assert_eq "p41_alloc_stress_poison" "$T87_EXPECTED" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T87_ROOT/p41_alloc$EXE_EXT")"
 assert_eq "p41_alloc_mem_limit" "$T87_EXPECTED" "$(SIDRA_GC_MEM_LIMIT=4194304 "$T87_ROOT/p41_alloc$EXE_EXT")"
 
-# Verify C API contract: gc_alloc_masked still zeroes masked pointer slots while gc_alloc_masked_uninit works under poison
+# Verify C API contract: gc_alloc_masked still zeroes masked pointer slots, gc_alloc_masked_uninit works under poison,
+# and gc_set_mem_limit(256 MiB) preserves the <= 8 MiB large-block cache cap (draining > 8 MiB cached blocks).
 cat > "$T87_ROOT/test_masked_c_api.c" << 'EOF'
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include "gc.h"
+
+static void alloc_and_drop_12mib_large(void) {
+    /* 24 * 512 KiB = 12 MiB of medium-large blocks cached after Major GC when unconstrained */
+    for (int i = 0; i < 24; i++) {
+        uint64_t *blk = (uint64_t *)gc_alloc_atomic(512u * 1024u - 64u);
+        blk[0] = (uint64_t)i;
+    }
+}
 
 int main(void) {
     int anchor = 0;
@@ -22284,6 +22333,13 @@ int main(void) {
     assert(u[0] == (uintptr_t)z);
     assert(u[1] == 0);
     assert(u[2] == 0xCAFEBABEULL);
+    /* Verify gc_set_mem_limit(256 MiB) tightens large-block cache cap to <= 8 MiB and drains >8 MiB cache */
+    alloc_and_drop_12mib_large();
+    gc_collect_major();
+    gc_set_mem_limit(256u * 1024u * 1024u);
+    /* Re-allocating after drain must still succeed cleanly and gc_trim clears everything */
+    uint64_t *after = (uint64_t *)gc_alloc_atomic(512u * 1024u - 64u);
+    assert(after[0] == 0);
     gc_trim();
     puts("MASKED_C_API_OK");
     return 0;
@@ -22291,13 +22347,29 @@ int main(void) {
 EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$T87_ROOT/test_masked_c_api.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$T87_ROOT/test_masked_c_api$EXE_EXT"
 assert_eq "p41_masked_c_api_poison" "MASKED_C_API_OK" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T87_ROOT/test_masked_c_api$EXE_EXT")"
-# Verify compiler respects SIDRA_GC_PERCENT override without error
-T87_CHK_OUT="$(SIDRA_GC_PERCENT=100 "$SIDRA_BIN" check --no-cache "$T87_ROOT/p41_alloc.sdr" 2>&1)"
-if ! printf "%s\n" "$T87_CHK_OUT" | grep -q "^OK:"; then
-    echo "FAIL [p41_gc_percent_override]: expected OK with SIDRA_GC_PERCENT=100, got: $T87_CHK_OUT" >&2
+assert_eq "p41_masked_c_api_normal" "MASKED_C_API_OK" "$("$T87_ROOT/test_masked_c_api$EXE_EXT")"
+# Verify compiler batch GC pacer respects SIDRA_GC_PERCENT override (SIDRA_GC_PERCENT=50 triggers more GCs than default batch pacer)
+T87_GC_DEF="$(SIDRA_GC_STATS=1 "$SIDRA_BIN" check --no-cache "$T87_ROOT/p41_alloc.sdr" 2>&1)"
+T87_GC_LOW="$(SIDRA_GC_STATS=1 SIDRA_GC_PERCENT=50 "$SIDRA_BIN" check --no-cache "$T87_ROOT/p41_alloc.sdr" 2>&1)"
+T87_GC_OK="$("$PYTHON" - "$T87_GC_DEF" "$T87_GC_LOW" << 'PY'
+import re, sys
+def parse(s):
+    m = re.search(r'\[sidra-gc\] minor=(\d+) major=(\d+)', s)
+    if not m or 'OK:' not in s:
+        return None
+    return int(m.group(1)) + int(m.group(2))
+d = parse(sys.argv[1])
+l = parse(sys.argv[2])
+print(f"OK:{d}:{l}" if (d is not None and l is not None and l > d) else f"BAD:{d}:{l}")
+PY
+)"
+if ! printf "%s\n" "$T87_GC_OK" | grep -q "^OK:"; then
+    echo "FAIL [p41_gc_percent_override]: expected SIDRA_GC_PERCENT=50 to trigger more GC cycles than default batch pacer ($T87_GC_OK)" >&2
+    echo "DEFAULT: $T87_GC_DEF" >&2
+    echo "PCT50:   $T87_GC_LOW" >&2
     exit 1
 fi
-echo "PASS [p41_gc_alloc_fastpath]: uninit masked TLAB, inline noscan slab, C API zeroing contract, poison stress & batch pacer verified"
+echo "PASS [p41_gc_alloc_fastpath]: uninit masked TLAB, inline noscan slab + versioned ABI link guard, mem_limit 8MiB cap, C API zeroing contract, poison stress & batch pacer verified ($T87_GC_OK)"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

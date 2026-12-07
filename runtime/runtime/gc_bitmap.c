@@ -485,10 +485,11 @@ static gc_large_t *find_large_obj_interior_locked(uintptr_t candidate)
     return NULL;
 }
 
-/* Size-classed span cache for medium-large blocks (<= 1 MB, default 16 MB cap; tightened by gc_set_mem_limit; drained by gc_trim) */
-#define LARGE_CACHE_MAX_BYTES           (1024u * 1024u)
-#define LARGE_CACHE_BUCKETS             (LARGE_CACHE_MAX_BYTES / GC_PAGE_SIZE)
-#define LARGE_CACHE_DEFAULT_TOTAL_BYTES (16u * 1024u * 1024u)
+/* Size-classed span cache for medium-large blocks (<= 1 MB, default 16 MB cap; tightened <= 8 MB by gc_set_mem_limit; drained by gc_trim) */
+#define LARGE_CACHE_MAX_BYTES            (1024u * 1024u)
+#define LARGE_CACHE_BUCKETS              (LARGE_CACHE_MAX_BYTES / GC_PAGE_SIZE)
+#define LARGE_CACHE_DEFAULT_TOTAL_BYTES  (16u * 1024u * 1024u)
+#define LARGE_CACHE_MEM_LIMIT_MAX_BYTES  (8u * 1024u * 1024u)
 static void *_large_cache_buckets[LARGE_CACHE_BUCKETS];
 static size_t _large_cache_bytes = 0;
 static size_t _large_cache_limit_bytes = LARGE_CACHE_DEFAULT_TOTAL_BYTES;
@@ -3408,6 +3409,13 @@ void *gc_alloc_atomic(size_t size_bytes)
 }
 
 void *gc_alloc_atomic_uninit(size_t size_bytes)
+{
+    return gc_alloc_inline(size_bytes, true, false, false, 0);
+}
+
+/* Versioned ABI entry point for compiler-emitted inline noscan slab fast path
+ * (`offsetof(gc_thread_t, local_pages) == 8`); prevents silent linking against older runtimes. */
+void *gc_alloc_atomic_uninit_slab_v1(size_t size_bytes)
 {
     return gc_alloc_inline(size_bytes, true, false, false, 0);
 }
@@ -8359,7 +8367,7 @@ void gc_set_mem_limit(size_t soft_limit_bytes)
         drain_free_nurseries_locked(0);
         size_t cache_cap = soft_limit_bytes / 16u;
         if (cache_cap < GC_NURSERY_SIZE) cache_cap = GC_NURSERY_SIZE;
-        if (cache_cap > LARGE_CACHE_DEFAULT_TOTAL_BYTES) cache_cap = LARGE_CACHE_DEFAULT_TOTAL_BYTES;
+        if (cache_cap > LARGE_CACHE_MEM_LIMIT_MAX_BYTES) cache_cap = LARGE_CACHE_MEM_LIMIT_MAX_BYTES;
         _large_cache_limit_bytes = cache_cap;
         if (_large_cache_bytes > _large_cache_limit_bytes) {
             drain_large_cache_locked();

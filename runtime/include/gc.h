@@ -62,6 +62,7 @@ typedef struct gc_type_desc_t {
 void *gc_alloc(size_t size_bytes);
 void *gc_alloc_atomic(size_t size_bytes);
 void *gc_alloc_atomic_uninit(size_t size_bytes);
+void *gc_alloc_atomic_uninit_slab_v1(size_t size_bytes);
 void *gc_alloc_masked(size_t size_bytes, uint64_t ptr_mask);
 void *gc_alloc_masked_uninit(size_t size_bytes, uint64_t ptr_mask);
 void *gc_alloc_typed(size_t size_bytes, gc_type_desc_t *desc);
