@@ -2062,3 +2062,255 @@ void sdr_os_atexit(void (*fn)(void))
 {
     if (fn != NULL) (void)atexit(fn);
 }
+
+#ifndef SIDRA_GC_STRESS_DEFAULT
+#define SIDRA_GC_STRESS_DEFAULT 0u
+#endif
+#ifndef SIDRA_GC_STRESS_MAJOR_DEFAULT
+#define SIDRA_GC_STRESS_MAJOR_DEFAULT 5u
+#endif
+#ifndef SIDRA_GC_VERIFY_WB_DEFAULT
+#define SIDRA_GC_VERIFY_WB_DEFAULT 0
+#endif
+#ifndef SIDRA_GC_POISON_DEFAULT
+#define SIDRA_GC_POISON_DEFAULT 0
+#endif
+
+void sdr_os_gc_compile_defaults(
+    size_t *stress_interval, size_t *stress_major,
+    int32_t *verify_wb, int32_t *poison)
+{
+    if (stress_interval != NULL) *stress_interval = (size_t)(SIDRA_GC_STRESS_DEFAULT);
+    if (stress_major != NULL)    *stress_major    = (size_t)(SIDRA_GC_STRESS_MAJOR_DEFAULT);
+    if (verify_wb != NULL)       *verify_wb       = ((SIDRA_GC_VERIFY_WB_DEFAULT) != 0) ? 1 : 0;
+    if (poison != NULL)          *poison          = ((SIDRA_GC_POISON_DEFAULT) != 0) ? 1 : 0;
+}
+
+/* ---- Minimal GC Hardware / ABI Stubs (stack/register capture & C bool ABI) ---- */
+
+#include "include/gc_bitmap.h"
+#if defined(_WIN32)
+#include <intrin.h>
+#endif
+
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+               "runtime/gc.sdr u16 byte-pair accessors require little-endian host");
+#endif
+_Static_assert(sizeof(bool) == 1, "runtime/gc.sdr assumes 1-byte C bool");
+_Static_assert(sizeof(jmp_buf) >= 6u * sizeof(uintptr_t) && sizeof(jmp_buf) <= 512u,
+               "jmp_buf must fit in gc_thread_t.safepoint_regs[512]");
+_Static_assert(GC_SCHED_STATE_RUNNING == 0 && GC_SCHED_STATE_BLOCKED == 1 &&
+               GC_SCHED_STATE_PARKED  == 2 && GC_SCHED_STATE_IDLE    == 3,
+               "GC_SCHED_STATE_* must match runtime/gc_aux.sdr");
+_Static_assert(offsetof(gc_page_t, next) == 0 && offsetof(gc_page_t, prev) == 8 &&
+               offsetof(gc_page_t, free_cache) == 16 && offsetof(gc_page_t, base) == 24 &&
+               offsetof(gc_page_t, sweep_gen) == 32 && offsetof(gc_page_t, slot_size) == 36 &&
+               offsetof(gc_page_t, num_slots) == 38 && offsetof(gc_page_t, free_word_idx) == 40 &&
+               offsetof(gc_page_t, live_count) == 42 && offsetof(gc_page_t, state) == 44 &&
+               offsetof(gc_page_t, size_class) == 45 && offsetof(gc_page_t, list_kind) == 46 &&
+               offsetof(gc_page_t, is_noscan) == 47 && offsetof(gc_page_t, alloc_bits) == 48 &&
+               offsetof(gc_page_t, mark_bits) == 176 && sizeof(gc_page_t) == 304,
+               "gc_page_t layout must match runtime/gc.sdr");
+_Static_assert(offsetof(gc_chunk_t, next) == 0 && offsetof(gc_chunk_t, base) == 8 &&
+               offsetof(gc_chunk_t, raw_base) == 16 && offsetof(gc_chunk_t, first_data_page) == 24 &&
+               offsetof(gc_chunk_t, pages) == 32 &&
+               ((sizeof(gc_chunk_t) + GC_PAGE_SIZE - 1u) >> GC_PAGE_SHIFT) == 5u,
+               "gc_chunk_t layout must match runtime/gc.sdr");
+_Static_assert(offsetof(gc_large_t, next) == 0 && offsetof(gc_large_t, prev) == 8 &&
+               offsetof(gc_large_t, map_size) == 16 && offsetof(gc_large_t, payload_words) == 24 &&
+               offsetof(gc_large_t, payload_ptr) == 32 && offsetof(gc_large_t, cards) == 40 &&
+               offsetof(gc_large_t, card_count) == 48 && offsetof(gc_large_t, card_queued) == 56 &&
+               offsetof(gc_large_t, card_all_dirty) == 57 && offsetof(gc_large_t, marked) == 58 &&
+               sizeof(gc_large_t) == 64,
+               "gc_large_t layout must match runtime/gc.sdr");
+_Static_assert(GC_NUM_CLASSES == 31u, "inline noscan slab assumes noscan buckets start at index 31");
+
+extern _Thread_local void *__sdr_tls_thread;
+extern int32_t __sdr_gc_stw_requested;
+extern void gc_aux_safepoint_park(void *self, void *regs, uintptr_t sp_here);
+extern void __sdr_enter_blocking_regs(uintptr_t caller_sp, const uintptr_t *regs, size_t nregs);
+extern void gc_core_collect_major_with_regs(void *self, void *regs, uintptr_t sp_here);
+extern int32_t gc_aux_cleanup_cancel_i32(int64_t token);
+extern int32_t gc_aux_thread_is_blocking_i32(void);
+extern int32_t gc_aux_stw_is_requested_i32(void);
+extern int32_t gc_core_conc_mark_is_active_i32(void);
+extern int32_t gc_internal_is_obj_marked(const void *payload_ptr);
+extern int32_t gc_internal_mark_ptr(const void *payload_ptr);
+
+SDR_NO_SANITIZE_STACK void sdr_os_scan_stack_words(
+    uintptr_t sp_low, uintptr_t sp_high,
+    void (*cb)(uintptr_t word, void *ctx), void *ctx)
+{
+    if (cb == NULL) return;
+    uintptr_t cur = sp_low & ~(uintptr_t)(sizeof(uintptr_t) - 1u);
+    for (; cur <= sp_high; cur += sizeof(uintptr_t)) {
+        uintptr_t w = *(const uintptr_t *)cur;
+        if (w != 0) cb(w, ctx);
+        if (cur > UINTPTR_MAX - sizeof(uintptr_t)) break;
+    }
+}
+
+__attribute__((noinline)) void gc_safepoint_slow(void)
+{
+    void *self = __sdr_tls_thread;
+    if (self == NULL) return;
+    if (__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_ACQUIRE) == 0) return;
+
+    jmp_buf regs;
+    SDR_SAVE_REGS(regs);
+    uintptr_t sp_here = sdr_os_current_stack_sp();
+    gc_aux_safepoint_park(self, &regs, sp_here);
+}
+
+#if defined(__APPLE__)
+#define SDR_ASM_SYM(name) "_" #name
+#else
+#define SDR_ASM_SYM(name) #name
+#endif
+
+/* Platform-agnostic zero-arg blocking-section entry: captures the caller's untouched
+ * callee-saved GPRs and exact `SP_F` without clobbering registers or exposing a dead
+ * callee frame to concurrent STW stack scanning. */
+#if defined(__aarch64__)
+__attribute__((naked, noinline)) void gc_enter_blocking_capture(void)
+{
+    __asm__ volatile(
+        "mov x0, sp\n\t"
+        "sub sp, sp, #112\n\t"
+        "stp x19, x20, [sp, #0]\n\t"
+        "stp x21, x22, [sp, #16]\n\t"
+        "stp x23, x24, [sp, #32]\n\t"
+        "stp x25, x26, [sp, #48]\n\t"
+        "stp x27, x28, [sp, #64]\n\t"
+        "str x29,      [sp, #80]\n\t"
+        "str x30,      [sp, #96]\n\t"
+        "mov x1, sp\n\t"
+        "mov x2, #11\n\t"
+        "bl " SDR_ASM_SYM(__sdr_enter_blocking_regs) "\n\t"
+        "ldr x30,      [sp, #96]\n\t"
+        "add sp, sp, #112\n\t"
+        "ret\n\t"
+    );
+}
+#elif defined(__x86_64__) && defined(_WIN32)
+__asm__(
+    ".text\n\t"
+    ".globl gc_enter_blocking_capture\n\t"
+    ".def gc_enter_blocking_capture; .scl 2; .type 32; .endef\n\t"
+    ".p2align 4\n\t"
+    "gc_enter_blocking_capture:\n\t"
+    ".seh_proc gc_enter_blocking_capture\n\t"
+    "subq $104, %rsp\n\t"
+    ".seh_stackalloc 104\n\t"
+    ".seh_endprologue\n\t"
+    "leaq 112(%rsp), %rcx\n\t"
+    "movq %rbx, 32(%rsp)\n\t"
+    "movq %rbp, 40(%rsp)\n\t"
+    "movq %rdi, 48(%rsp)\n\t"
+    "movq %rsi, 56(%rsp)\n\t"
+    "movq %r12, 64(%rsp)\n\t"
+    "movq %r13, 72(%rsp)\n\t"
+    "movq %r14, 80(%rsp)\n\t"
+    "movq %r15, 88(%rsp)\n\t"
+    "leaq 32(%rsp), %rdx\n\t"
+    "movl $8, %r8d\n\t"
+    "call " SDR_ASM_SYM(__sdr_enter_blocking_regs) "\n\t"
+    "addq $104, %rsp\n\t"
+    "ret\n\t"
+    ".seh_endproc\n"
+);
+#elif defined(__x86_64__)
+__attribute__((naked, noinline)) void gc_enter_blocking_capture(void)
+{
+    __asm__ volatile(
+        "leaq 8(%rsp), %rdi\n\t"
+        "subq $56, %rsp\n\t"
+        "movq %rbx,  0(%rsp)\n\t"
+        "movq %rbp,  8(%rsp)\n\t"
+        "movq %r12, 16(%rsp)\n\t"
+        "movq %r13, 24(%rsp)\n\t"
+        "movq %r14, 32(%rsp)\n\t"
+        "movq %r15, 40(%rsp)\n\t"
+        "movq %rsp, %rsi\n\t"
+        "movl $6, %edx\n\t"
+        "call " SDR_ASM_SYM(__sdr_enter_blocking_regs) "\n\t"
+        "addq $56, %rsp\n\t"
+        "ret\n\t"
+    );
+}
+#else
+__attribute__((noinline)) void gc_enter_blocking_capture(void)
+{
+    jmp_buf regs;
+    SDR_SAVE_REGS(regs);
+    gc_enter_blocking(&regs);
+}
+#endif
+
+typedef void *(*gc_alloc_slow_cb_t)(void *self, void *regs, uintptr_t sp_here, void *ctx);
+
+__attribute__((noinline)) void *gc_internal_with_saved_regs(gc_alloc_slow_cb_t cb, void *ctx)
+{
+    void *self = __sdr_tls_thread;
+    jmp_buf regs;
+    SDR_SAVE_REGS(regs);
+    uintptr_t sp_here = sdr_os_current_stack_sp();
+    void *res = cb(self, &regs, sp_here, ctx);
+    __asm__ volatile("" : : "r"(&regs) : "memory");
+    return res;
+}
+
+__attribute__((noinline)) void gc_collect_major(void)
+{
+    void *self = __sdr_tls_thread;
+    jmp_buf regs;
+    uintptr_t sp_here = sdr_os_current_stack_sp();
+    SDR_SAVE_REGS(regs);
+    gc_core_collect_major_with_regs(self, &regs, sp_here);
+    __asm__ volatile("" : : "r"(&regs) : "memory");
+}
+
+/* Public C entry capturing the exact `gc_init` frame address even at `-O0` (no extra wrapper frame). */
+void gc_init(size_t init_size_words)
+{
+#if defined(_WIN32)
+    /* On Win64 SEH, __builtin_frame_address(0) lowers to the bottom of gc_init's frame
+     * (excluding sibling callees' upper locals); _AddressOfReturnAddress() yields caller SP - 8. */
+    void *frame = _AddressOfReturnAddress();
+#else
+    void *frame = __builtin_frame_address(0);
+#endif
+    gc_init_with_stack(init_size_words, frame);
+}
+
+/* Public C `bool` ABI wrappers (pure Sidra modules return `int32_t`, avoiding `zeroext i1` ABI) */
+bool gc_cleanup_cancel(int64_t token)
+{
+    return gc_aux_cleanup_cancel_i32(token) != 0;
+}
+
+bool gc_thread_is_blocking(void)
+{
+    return gc_aux_thread_is_blocking_i32() != 0;
+}
+
+bool gc_stw_is_requested(void)
+{
+    return gc_aux_stw_is_requested_i32() != 0;
+}
+
+bool gc_conc_mark_is_active(void)
+{
+    return gc_core_conc_mark_is_active_i32() != 0;
+}
+
+bool gc_is_obj_marked(const void *payload_ptr)
+{
+    return gc_internal_is_obj_marked(payload_ptr) != 0;
+}
+
+bool gc_mark_ptr(const void *payload_ptr)
+{
+    return gc_internal_mark_ptr(payload_ptr) != 0;
+}
