@@ -25378,7 +25378,117 @@ if [ "$T91F_J1_RC" -eq 0 ] || [ "$T91F_J4_RC" -eq 0 ]; then
 fi
 assert_eq "t91f_rigid_err_parity" "$T91F_J1" "$T91F_J4"
 
-echo "PASS [p44_parallel_infer_core_escape]: byte-identical IR, deterministic warnings/errors, forward \$Local & rigid soundness verified"
+# 91g. Forward & self-recursive polymorphic placeholder soundness (Astra R1 Finding 1)
+cat > "$T91_DIR/par_fwd_poly.sdr" << 'EOF'
+use std.str.intToStr
+def early(): Bool = { let _ = later(1); later(true) }
+def later(x: a): a = x
+def main(): Void = printLn(if (early()) "yes" else intToStr(0))
+EOF
+set +e
+T91G1_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/par_fwd_poly.sdr" 2>&1)"
+T91G1_J1_RC=$?
+T91G1_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/par_fwd_poly.sdr" 2>&1)"
+T91G1_J4_RC=$?
+set -e
+if [ "$T91G1_J1_RC" -eq 0 ] || [ "$T91G1_J4_RC" -eq 0 ]; then
+    echo "FAIL [t91g_fwd_poly]: forward call to later polymorphic placeholder must fail identically (j1=$T91G1_J1_RC, j4=$T91G1_J4_RC)" >&2
+    exit 1
+fi
+assert_eq "t91g_fwd_poly_json_parity" "$T91G1_J1" "$T91G1_J4"
+
+cat > "$T91_DIR/par_fwd_poly_chain.sdr" << 'EOF'
+use std.str.intToStr
+def early(): Int = later(1)
+def later(x: a): a = x
+def evenLater(): Bool = later(true)
+def main(): Void = printLn(if (evenLater()) intToStr(early()) else "no")
+EOF
+set +e
+T91G2_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/par_fwd_poly_chain.sdr" 2>&1)"
+T91G2_J1_RC=$?
+T91G2_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/par_fwd_poly_chain.sdr" 2>&1)"
+T91G2_J4_RC=$?
+set -e
+if [ "$T91G2_J1_RC" -eq 0 ] || [ "$T91G2_J4_RC" -eq 0 ]; then
+    echo "FAIL [t91g_fwd_poly_chain]: later caller after monomorphic forward specialization must fail (j1=$T91G2_J1_RC, j4=$T91G2_J4_RC)" >&2
+    exit 1
+fi
+assert_eq "t91g_fwd_poly_chain_json_parity" "$T91G2_J1" "$T91G2_J4"
+
+cat > "$T91_DIR/par_self_poly_rec.sdr" << 'EOF'
+use std.str.intToStr
+def rec(x: a): a = { let _ = rec(1); rec(true); x }
+def main(): Void = printLn(intToStr(rec(1)))
+EOF
+set +e
+T91G3_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/par_self_poly_rec.sdr" 2>&1)"
+T91G3_J1_RC=$?
+T91G3_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/par_self_poly_rec.sdr" 2>&1)"
+T91G3_J4_RC=$?
+set -e
+if [ "$T91G3_J1_RC" -eq 0 ] || [ "$T91G3_J4_RC" -eq 0 ]; then
+    echo "FAIL [t91g_self_poly_rec]: polymorphic self-recursion without explicit annot must fail (j1=$T91G3_J1_RC, j4=$T91G3_J4_RC)" >&2
+    exit 1
+fi
+assert_eq "t91g_self_poly_rec_json_parity" "$T91G3_J1" "$T91G3_J4"
+
+# 91h. Cross-job warm .sdri cache consistency (SIDRA_JOBS=4 cold -> edit unrelated mod -> SIDRA_JOBS=1 warm)
+T91H_PROJ="$T91_DIR/warm_cache_proj"
+mkdir -p "$T91H_PROJ/src" "$T91_DIR/warm_home"
+cat > "$T91H_PROJ/sidra.toml" << 'EOF'
+name = "par_warm_cache_check"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T91H_PROJ/src/helper.sdr" << 'EOF'
+pub def tag(): String = "v1"
+EOF
+cat > "$T91H_PROJ/src/badfwd.sdr" << 'EOF'
+pub def early(): Bool = { let _ = later(1); later(true) }
+def later(x: a): a = x
+EOF
+cat > "$T91H_PROJ/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use helper.tag
+use badfwd.early
+def main(): Void = printLn(if (early()) tag() else intToStr(0))
+EOF
+ABS_SIDRA_91="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+set +e
+T91H_J4="$(cd "$T91H_PROJ" && SIDRA_HOME="$T91_DIR/warm_home" SIDRA_JOBS=4 "$ABS_SIDRA_91" check --json 2>&1)"
+T91H_J4_RC=$?
+cat > "$T91H_PROJ/src/helper.sdr" << 'EOF'
+pub def tag(): String = "v2"
+EOF
+T91H_J1="$(cd "$T91H_PROJ" && SIDRA_HOME="$T91_DIR/warm_home" SIDRA_JOBS=1 "$ABS_SIDRA_91" check --json 2>&1)"
+T91H_J1_RC=$?
+set -e
+if [ "$T91H_J4_RC" -eq 0 ] || [ "$T91H_J1_RC" -eq 0 ]; then
+    echo "FAIL [t91h_warm_cache]: forward poly placeholder error must fail in both j=4 and warm j=1 (j4=$T91H_J4_RC, j1=$T91H_J1_RC)" >&2
+    exit 1
+fi
+assert_eq "t91h_warm_cache_json_parity" "$T91H_J1" "$T91H_J4"
+
+# 91i. Deterministic occurs-check fresh type variable numbering in JSON across SIDRA_JOBS=1 vs 4 (Astra R1 Finding 2)
+cat > "$T91_DIR/par_occurs.sdr" << 'EOF'
+use std.str.intToStr
+def bad(x) = x(x)
+def main(): Void = printLn(intToStr(0))
+EOF
+set +e
+T91I_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/par_occurs.sdr" 2>&1)"
+T91I_J1_RC=$?
+T91I_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/par_occurs.sdr" 2>&1)"
+T91I_J4_RC=$?
+set -e
+if [ "$T91I_J1_RC" -eq 0 ] || [ "$T91I_J4_RC" -eq 0 ]; then
+    echo "FAIL [t91i_occurs]: expected infinite type error (j1=$T91I_J1_RC, j4=$T91I_J4_RC)" >&2
+    exit 1
+fi
+assert_eq "t91i_occurs_json_parity" "$T91I_J1" "$T91I_J4"
+
+echo "PASS [p44_parallel_infer_core_escape]: byte-identical IR, deterministic warnings/errors, forward \$Local/poly placeholder, warm cache, occurs-check & rigid soundness verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
