@@ -2745,6 +2745,82 @@ def validateCStructDef(d: Def, userTparams: List String, vinfos: List VariantInf
         },
     }
 
+def filterSubstExcluding(sub: Map String Type, bound: List String): Map String Type =
+    match bound {
+        Nil -> sub,
+        _ -> {
+            let filtered: Map String Type = mapNew();
+            forEach(vecToList(mapKeys(sub)), k ->
+                if (!listContainsStr(bound, k)) {
+                    forEach(mapGet(sub, k), v -> mapInsert(filtered, k, v))
+                }
+            );
+            filtered
+        },
+    }
+
+def substSchemeRespectBound(scm: Scheme, sub: Map String Type): Scheme =
+    if (mapLen(sub) == 0) scm
+    else match scm {
+        ScmSlot -> ScmSlot,
+        ScmMono(t) -> ScmMono(applyExplicitSubst(t, sub)),
+        ScmPoly(tvs, t) -> {
+            let inner = filterSubstExcluding(sub, tvs);
+            if (mapLen(inner) == 0) scm
+            else ScmPoly(tvs, applyExplicitSubst(t, inner))
+        },
+        ScmPolyConstrained(tvs, cs, t) -> {
+            let inner = filterSubstExcluding(sub, tvs);
+            if (mapLen(inner) == 0) scm
+            else ScmPolyConstrained(tvs, renameConstraintList(cs, inner), applyExplicitSubst(t, inner))
+        },
+    }
+
+def substFormTypeAnnotsRespectBound(f: Form, sub: Map String Type): Form =
+    if (mapLen(sub) == 0) f
+    else {
+        let mapped = mapChildren(f, c -> substFormTypeAnnotsRespectBound(c, sub));
+        let nNode = match mapped.node {
+            ExAbs(ps, rtOpt, body) -> ExAbs(
+                listMap(ps, (vd: VarDecl) -> MkVarDecl { vname: vd.vname, vscm: substSchemeRespectBound(vd.vscm, sub) }),
+                mapOption(rtOpt, rt -> applyExplicitSubst(rt, sub)),
+                body
+            ),
+            ExLet(vd, v, b) -> ExLet(MkVarDecl { vname: vd.vname, vscm: substSchemeRespectBound(vd.vscm, sub) }, v, b),
+            other -> other,
+        };
+        MkForm { pos: f.pos, ty: f.ty, annot: mapOption(f.annot, sc -> substSchemeRespectBound(sc, sub)), node: nNode }
+    }
+
+def unrenameFormTypes(f: Form, unrenSub: Map String Type, rigOrigName: Map String String): Form =
+    if (mapLen(unrenSub) == 0) f
+    else {
+        let unrenScm = (scm: Scheme) -> match scm {
+            ScmSlot -> ScmSlot,
+            ScmMono(t) -> ScmMono(applyExplicitSubst(t, unrenSub)),
+            ScmPoly(tvs, t) -> ScmPoly(
+                listMap(tvs, v -> unwrapOr(mapGet(rigOrigName, v), v)),
+                applyExplicitSubst(t, unrenSub)
+            ),
+            ScmPolyConstrained(tvs, cs, t) -> ScmPolyConstrained(
+                listMap(tvs, v -> unwrapOr(mapGet(rigOrigName, v), v)),
+                renameConstraintList(cs, unrenSub),
+                applyExplicitSubst(t, unrenSub)
+            ),
+        };
+        let mapped = mapChildren(f, c -> unrenameFormTypes(c, unrenSub, rigOrigName));
+        let nNode = match mapped.node {
+            ExAbs(ps, rtOpt, body) -> ExAbs(
+                listMap(ps, (vd: VarDecl) -> MkVarDecl { vname: vd.vname, vscm: unrenScm(vd.vscm) }),
+                mapOption(rtOpt, rt -> applyExplicitSubst(rt, unrenSub)),
+                body
+            ),
+            ExLet(vd, v, b) -> ExLet(MkVarDecl { vname: vd.vname, vscm: unrenScm(vd.vscm) }, v, b),
+            other -> other,
+        };
+        MkForm { pos: f.pos, ty: unrenScm(f.ty), annot: mapOption(f.annot, unrenScm), node: nNode }
+    }
+
 def inferPass2Adts(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def): Result Void String = {
     // Seed default built-in ADT constructors (`List`) in baseMap
     forEach(["List"], anm -> match mapGet(ctx.adtReg, anm) {
@@ -4138,6 +4214,9 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
     let candidateRecPkgs: Map String String = mapNew();
     let deferredTopWanted: Cell (List WantedConstraint) = cell Nil;
     let delayedUnann: Cell (List String) = cell Nil;
+    let rigCounter: Cell Int = cell 0;
+    let allRigUnren: Map String Type = mapNew();
+    let allRigOrig: Map String String = mapNew();
     let pass6Constraints: Cell (List ConstraintSpec) = cell Nil;
     let inferredDefs = tryMap(allDefs, (d: Def) -> match d.item {
         ItForm(f) -> {
@@ -4194,12 +4273,37 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                         activateUnannDef(d.ident)
                     });
                     let warnSeqBefore = diagWarnSeq();
-                    let (userAnnotVs, givenCs, annotBodyOpt) = match expAnnot {
+                    let (rawAnnotVs, rawGivenCs, rawAnnotBodyOpt) = match expAnnot {
                         Some(escm) -> {
                             let (uvs, gcs, abody) = instOnlyModeVars(ctx, escm);
                             (uvs, gcs, Some(abody))
                         },
                         None -> (Nil, Nil, None),
+                    };
+                    // Alpha-rename this annotated def's rigid type parameters to unique scoped
+                    // names whenever any outer `tsNamed` or active named-dependent placeholder
+                    // exists, isolating simultaneous same-named rigid and outer variables.
+                    let hasOuterNamed = substHasNamedLeak(ctx.subst) || match @boundNamedUsers { Cons(_, _) -> true, Nil -> false };
+                    let renSub: Map String Type = mapNew();
+                    let userAnnotVs =
+                        if (hasOuterNamed) {
+                            listMap(rawAnnotVs, uv ->
+                                if (isModeVarName(uv)) uv
+                                else {
+                                    let rid = @rigCounter + 1;
+                                    rigCounter <- rid;
+                                    let rnm = "$rig_" + intToStr(rid) + "_" + uv;
+                                    mapInsert(renSub, uv, TyVar(rnm));
+                                    mapInsert(allRigUnren, rnm, TyVar(uv));
+                                    mapInsert(allRigOrig, rnm, uv);
+                                    rnm
+                                }
+                            )
+                        } else rawAnnotVs;
+                    let givenCs = if (mapLen(renSub) > 0) renameConstraintList(rawGivenCs, renSub) else rawGivenCs;
+                    let annotBodyOpt = match rawAnnotBodyOpt {
+                        Some(abody) -> Some(if (mapLen(renSub) > 0) applyExplicitSubst(abody, renSub) else abody),
+                        None -> None,
                     };
                     let dMod = match mapGet(ctx.defModOwner, d.ident) {
                         Some(m) -> m,
@@ -4209,16 +4313,8 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                     ctx.curGiven <- givenCs;
                     ctx.curAnnotVs <- userAnnotVs;
                     ctx.wanted <- Nil;
-                    // Isolate this annotated def's rigid type parameters from any outer `tsNamed`
-                    // bindings of the same name; restore outer bindings upon exit.
-                    let savedAnnotNamed = listMap(userAnnotVs, uv ->
-                        if (!isModeVarName(uv)) {
-                            let prev = substGet(ctx.subst, uv);
-                            match prev { Some(_) -> substRemove(ctx.subst, uv), None -> () };
-                            (uv, prev)
-                        } else (uv, None)
-                    );
-                    let unannotatedForm = MkForm { pos: f.pos, ty: f.ty, annot: None, node: f.node };
+                    let unannotatedForm0 = MkForm { pos: f.pos, ty: f.ty, annot: None, node: f.node };
+                    let unannotatedForm = if (mapLen(renSub) > 0) substFormTypeAnnotsRespectBound(unannotatedForm0, renSub) else unannotatedForm0;
                     let env0 = MkTypeEnv { locals: Nil, base: baseMap };
                     let inf0 = inferFormExpected(ctx, env0, unannotatedForm, annotBodyOpt)?;
                     ctx.curGiven <- Nil;
@@ -4263,7 +4359,11 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                                     let eqL = zonkType(givenEqSub, TyVar(uv));
                                     let eqR = zonkType(givenEqSub, zuv);
                                     if (typesEqual(eqL, eqR)) Ok(())
-                                    else returnPatErr(d.dpos, "Cannot unify rigid type parameter '" + uv + "' with '" + typeToString(zuv) + "'")
+                                    else {
+                                        let dispUv = unwrapOr(mapGet(allRigOrig, uv), uv);
+                                        let dispZuv = if (mapLen(allRigUnren) > 0) applyExplicitSubst(zuv, allRigUnren) else zuv;
+                                        returnPatErr(d.dpos, "Cannot unify rigid type parameter '" + dispUv + "' with '" + typeToString(dispZuv) + "'")
+                                    }
                                 }
                             )?;
                             let zAbody = zonkType(ctx.subst, zAbody0);
@@ -4385,15 +4485,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                     };
 
                     let infZonked = zonkForm(ctx.subst, inf0);
-                    forEach(savedAnnotNamed, entry -> {
-                        let (uv, prevOpt) = entry;
-                        if (!isModeVarName(uv)) {
-                            match prevOpt {
-                                Some(oldTy) -> substInsert(ctx.subst, uv, oldTy),
-                                None -> substRemove(ctx.subst, uv),
-                            }
-                        }
-                    });
+                    forEach(userAnnotVs, uv -> if (!isModeVarName(uv)) substRemove(ctx.subst, uv));
                     forEach(ccOpt, (cc: CheckCacheCtx) ->
                         if (!@cc.ccRootSigDiverged && substHasNamedLeak(ctx.subst)) {
                             cc.ccRootSigDiverged <- true
@@ -4545,13 +4637,20 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
             else {
                 let warnSeqBefore = diagWarnSeq();
                 let zf0 = zonkForm(ctx.subst, f);
-                let zf = match mapGet(baseMap, d.ident) {
+                let zf1 = match mapGet(baseMap, d.ident) {
                     Some(bscm) ->
                         if (listLen(schemeTypeParams(bscm)) > listLen(schemeTypeParams(zf0.ty))) {
                             MkForm { pos: zf0.pos, ty: zonkScheme(ctx.subst, bscm), annot: zf0.annot, node: zf0.node }
                         } else zf0,
                     None -> zf0,
                 };
+                // Restore any scoped rigid type parameter names only AFTER all `zonkForm` passes
+                // have completed, so outer `tsNamed` bindings can never re-capture them.
+                let zf = if (mapLen(allRigUnren) > 0) {
+                    let ur = unrenameFormTypes(zf1, allRigUnren, allRigOrig);
+                    mapInsert(baseMap, d.ident, ur.ty);
+                    ur
+                } else zf1;
                 checkExhaustivenessInForm(ctx, zf)?;
                 validateExportOrCtorAttr(d, zf)?;
                 if (diagWarnSeq() == warnSeqBefore) {

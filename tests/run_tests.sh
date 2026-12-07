@@ -22599,6 +22599,28 @@ def main(): Void = ()
 EOF
 "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_named_scope_ok.sdr" >/dev/null
 
+# Astra R5 regressions: simultaneous outer tsNamed["a"] and rigid quantified param `a` must have distinct scoped identities
+cat > "$T89_ROOT/p43_rigid_alpha_bad.sdr" << 'EOF'
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def lock: Int -> Void = x -> { let _tmp: a = 42; () }
+def (Eq a) => pick(x: a): a = later
+def later = 42
+def main(): Void = if (pick(true)) () else ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_rigid_alpha_bad.sdr" >"$T89_ROOT/p43_rigid_alpha_bad.out" 2>&1; then
+    echo "FAIL [p43_rigid_alpha_bad]: expected rigid type param error for pick(x: a): a = later" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_rigid_alpha_ok.sdr" << 'EOF'
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def lock: Int -> Void = x -> { let _tmp: a = 42; () }
+def (Eq a) => pick(x: a): a = x
+def later = 42
+def main(): Void = printLn(if (pick(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_rigid_alpha_ok$EXE_EXT" "$T89_ROOT/p43_rigid_alpha_ok.sdr"
+assert_eq "p43_rigid_alpha_native" "ok" "$("$T89_ROOT/p43_rigid_alpha_ok$EXE_EXT")"
+
 cat > "$T89_ROOT/p43_ctor_expected.sdr" << 'EOF'
 use std.str.{intToStr}
 
