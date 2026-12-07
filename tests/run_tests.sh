@@ -22548,6 +22548,32 @@ def main(): Void = ()
 EOF
 "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_named_bridge_ok.sdr" >/dev/null
 
+# Astra R3 regressions: read-only FTV query must NOT path-compress temporary FunDep `tsNamed` bindings into placeholders
+cat > "$T89_ROOT/p43_fundep_readonly_unsafe.sdr" << 'EOF'
+concept Fd k v | k -> v { def proj(x: k): v }
+instance Fd Int Int { def proj(x) = x }
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def getter() = later
+def (Fd k a, Fd k Int) => castAt(key: k, x: a): Int = x
+def consume(): Bool = getter()
+def later = 42
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_fundep_readonly_unsafe.sdr" >"$T89_ROOT/p43_fd_unsafe.out" 2>&1; then
+    echo "FAIL [p43_fundep_readonly_unsafe]: expected type error (Int vs Bool)" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_fundep_readonly_ok.sdr" << 'EOF'
+concept Fd k v | k -> v { def proj(x: k): v }
+instance Fd Int Int { def proj(x) = x }
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def (Fd k a, Fd k Int) => castAt(key: k, x: a): Int = x
+def later = true
+def main(): Void = { pin(0); printLn(if (later && castAt(1, 7) == 7) "ok" else "bad") }
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_fd_ok$EXE_EXT" "$T89_ROOT/p43_fundep_readonly_ok.sdr"
+assert_eq "p43_fundep_readonly_ok" "ok" "$("$T89_ROOT/p43_fd_ok$EXE_EXT")"
+
 cat > "$T89_ROOT/p43_ctor_expected.sdr" << 'EOF'
 use std.str.{intToStr}
 
