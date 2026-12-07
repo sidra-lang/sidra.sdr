@@ -1677,3 +1677,166 @@ void sdr_sys_stdin_free(void *p)
 {
     if (p != NULL) free(p);
 }
+
+/* ---- Portable OS Thread / Mutex / Cond / Once wrappers for freestanding runtime ---- */
+
+static sdr_mutex_t _sdr_os_static_mu[4] = {
+    SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT
+};
+static sdr_cond_t _sdr_os_static_cv[4] = {
+    SDR_COND_INIT, SDR_COND_INIT, SDR_COND_INIT, SDR_COND_INIT
+};
+static sdr_once_t _sdr_os_static_once[4] = {
+    SDR_ONCE_INIT, SDR_ONCE_INIT, SDR_ONCE_INIT, SDR_ONCE_INIT
+};
+
+void *sdr_os_static_mutex(int32_t id)
+{
+    return (id >= 0 && id < 4) ? (void *)&_sdr_os_static_mu[id] : NULL;
+}
+
+void *sdr_os_static_cond(int32_t id)
+{
+    return (id >= 0 && id < 4) ? (void *)&_sdr_os_static_cv[id] : NULL;
+}
+
+void sdr_os_static_once(int32_t id, void (*fn)(void))
+{
+    if (id >= 0 && id < 4 && fn != NULL) {
+        sdr_once_run(&_sdr_os_static_once[id], fn);
+    }
+}
+
+void *sdr_os_mutex_new(void)
+{
+    sdr_mutex_t *m = (sdr_mutex_t *)calloc(1, sizeof(sdr_mutex_t));
+    if (m == NULL) abort();
+    sdr_mutex_init(m);
+    return (void *)m;
+}
+
+void sdr_os_mutex_free(void *m)
+{
+    if (m != NULL) {
+        sdr_mutex_destroy((sdr_mutex_t *)m);
+        free(m);
+    }
+}
+
+void sdr_os_mutex_lock(void *m)
+{
+    sdr_mutex_lock((sdr_mutex_t *)m);
+}
+
+void sdr_os_mutex_unlock(void *m)
+{
+    sdr_mutex_unlock((sdr_mutex_t *)m);
+}
+
+void *sdr_os_cond_new(void)
+{
+    sdr_cond_t *c = (sdr_cond_t *)calloc(1, sizeof(sdr_cond_t));
+    if (c == NULL) abort();
+    sdr_cond_init(c);
+    return (void *)c;
+}
+
+void sdr_os_cond_free(void *c)
+{
+    if (c != NULL) {
+        sdr_cond_destroy((sdr_cond_t *)c);
+        free(c);
+    }
+}
+
+void sdr_os_cond_wait(void *c, void *m)
+{
+    sdr_cond_wait((sdr_cond_t *)c, (sdr_mutex_t *)m);
+}
+
+int32_t sdr_os_cond_timedwait_ms(void *c, void *m, int32_t ms)
+{
+    return sdr_cond_timedwait_ms((sdr_cond_t *)c, (sdr_mutex_t *)m, (uint32_t)ms) ? 1 : 0;
+}
+
+void sdr_os_cond_signal(void *c)
+{
+    sdr_cond_signal((sdr_cond_t *)c);
+}
+
+void sdr_os_cond_broadcast(void *c)
+{
+    sdr_cond_broadcast((sdr_cond_t *)c);
+}
+
+void *sdr_os_mono_cond_new(void)
+{
+    sdr_mono_cond_t *mc = (sdr_mono_cond_t *)calloc(1, sizeof(sdr_mono_cond_t));
+    if (mc == NULL) return NULL;
+    if (!sdr_mono_cond_init(mc)) {
+        free(mc);
+        return NULL;
+    }
+    return (void *)mc;
+}
+
+void sdr_os_mono_cond_wait(void *mc, void *m)
+{
+    sdr_mono_cond_wait((sdr_mono_cond_t *)mc, (sdr_mutex_t *)m);
+}
+
+int32_t sdr_os_mono_cond_timedwait_ms(void *mc, void *m, int32_t ms)
+{
+    return sdr_mono_cond_timedwait_ms((sdr_mono_cond_t *)mc, (sdr_mutex_t *)m, (uint32_t)ms) ? 1 : 0;
+}
+
+void sdr_os_mono_cond_signal(void *mc)
+{
+    sdr_mono_cond_signal((sdr_mono_cond_t *)mc);
+}
+
+void sdr_os_mono_cond_broadcast(void *mc)
+{
+    sdr_mono_cond_broadcast((sdr_mono_cond_t *)mc);
+}
+
+void *sdr_os_thread_spawn(void *(*fn)(void *), void *arg, int32_t detached)
+{
+    if (detached != 0) {
+        return sdr_thread_create(NULL, fn, arg, true) == 0 ? (void *)(uintptr_t)1 : NULL;
+    }
+    sdr_thread_t *t = (sdr_thread_t *)calloc(1, sizeof(sdr_thread_t));
+    if (t == NULL) return NULL;
+    if (sdr_thread_create(t, fn, arg, false) != 0) {
+        free(t);
+        return NULL;
+    }
+    return (void *)t;
+}
+
+void sdr_os_thread_join(void *t)
+{
+    if (t != NULL) {
+        sdr_thread_join(*(sdr_thread_t *)t);
+        free(t);
+    }
+}
+
+void sdr_os_thread_detach(void *t)
+{
+    if (t != NULL) {
+        sdr_thread_detach(*(sdr_thread_t *)t);
+        free(t);
+    }
+}
+
+int32_t sdr_os_hw_cpus(void)
+{
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (int32_t)si.dwNumberOfProcessors;
+#else
+    return (int32_t)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+}

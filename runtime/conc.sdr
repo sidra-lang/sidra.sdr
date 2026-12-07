@@ -1,0 +1,2260 @@
+// Sidra Freestanding Concurrency Runtime (`runtime/conc.sdr`)
+//
+// Pure Sidra implementation of AtomicInt, MVar, Chan, Blocking-Aware Elastic
+// Thread Pool + Starvation Monitor, Safe Task self-help & waitAny,
+// Data-Parallel `parTabulate`, Thread-Pinned Actors, and STW GC root tracing.
+// Compiled with `sidra --freestanding`.
+
+// ============================================================================
+// External C Primitives (GC, Portable OS Sync/Thread Layer, Standard libc)
+// ============================================================================
+
+extern "gc_alloc_atomic" def c_gc_alloc_atomic(sz: Int): Ptr
+extern "gc_enter_blocking_capture" def c_gc_enter_blocking_capture(): Void
+extern "gc_leave_blocking" def c_gc_leave_blocking(): Void
+extern "gc_enter_idle" def c_gc_enter_idle(): Void
+extern "gc_leave_idle" def c_gc_leave_idle(): Void
+extern "gc_thread_attach" def c_gc_thread_attach(frame: Ptr): Void
+extern "gc_thread_detach" def c_gc_thread_detach(): Void
+extern "gc_thread_sched_word_ptr" def c_gc_thread_sched_word_ptr(): Option (Cell Int)
+extern "gc_thread_is_blocking" def c_gc_thread_is_blocking(): Bool
+extern "gc_stw_epoch" def c_gc_stw_epoch(): Int
+extern "gc_stw_is_requested" def c_gc_stw_is_requested(): Bool
+extern "gc_mark_ptr" def c_gc_mark_ptr(p: Ptr): Bool
+extern "gc_is_obj_marked" def c_gc_is_obj_marked(p: Ptr): Bool
+
+extern "sdr_sys_time_mono_ns" def c_time_mono_ns(): Int
+extern "sdr_sys_sleep_ms" def c_sys_sleep_ms(ms: Int): Void
+extern "sdr_sys_fd_write" def c_fd_write(fd: Int32, buf: Ptr, len: Int): Int
+extern "sdr_sys_stdio_flush" def c_stdio_flush(fd: Int32): Void
+
+extern "sdr_os_static_mutex" def c_static_mutex(id: Int32): Ptr
+extern "sdr_os_static_cond" def c_static_cond(id: Int32): Ptr
+extern "sdr_os_static_once" def c_static_once(id: Int32, fn: CFnPtr (() -> Void)): Void
+extern "sdr_os_mutex_new" def c_mutex_new(): Ptr
+extern "sdr_os_mutex_free" def c_mutex_free(m: Ptr): Void
+extern "sdr_os_mutex_lock" def c_mutex_lock(m: Ptr): Void
+extern "sdr_os_mutex_unlock" def c_mutex_unlock(m: Ptr): Void
+extern "sdr_os_cond_new" def c_cond_new(): Ptr
+extern "sdr_os_cond_free" def c_cond_free(c: Ptr): Void
+extern "sdr_os_cond_wait" def c_cond_wait(c: Ptr, m: Ptr): Void
+extern "sdr_os_cond_timedwait_ms" def c_cond_timedwait_ms(c: Ptr, m: Ptr, ms: Int32): Int32
+extern "sdr_os_cond_signal" def c_cond_signal(c: Ptr): Void
+extern "sdr_os_cond_broadcast" def c_cond_broadcast(c: Ptr): Void
+extern "sdr_os_mono_cond_new" def c_mono_cond_new(): Option Ptr
+extern "sdr_os_mono_cond_wait" def c_mono_cond_wait(mc: Ptr, m: Ptr): Void
+extern "sdr_os_mono_cond_timedwait_ms" def c_mono_cond_timedwait_ms(mc: Ptr, m: Ptr, ms: Int32): Int32
+extern "sdr_os_mono_cond_signal" def c_mono_cond_signal(mc: Ptr): Void
+extern "sdr_os_mono_cond_broadcast" def c_mono_cond_broadcast(mc: Ptr): Void
+extern "sdr_os_thread_spawn" def c_thread_spawn(
+    fn: CFnPtr (Option Ptr -> Option Ptr),
+    arg: Option Ptr,
+    detached: Int32
+): Option Ptr
+extern "sdr_os_thread_join" def c_thread_join(t: Ptr): Void
+extern "sdr_os_thread_detach" def c_thread_detach(t: Ptr): Void
+extern "sdr_os_hw_cpus" def c_hw_cpus(): Int32
+
+extern "calloc" def c_calloc(count: Int, size: Int): Option Ptr
+extern "malloc" def c_malloc(size: Int): Option Ptr
+extern "free" def c_free(p: Option Ptr): Void
+extern "memset" def c_memset(p: Ptr, val: Int32, len: Int): Ptr
+extern "getenv" def c_getenv(name: Ptr): Option Ptr
+extern "atoi" def c_atoi(s: Ptr): Int32
+extern "atoll" def c_atoll(s: Ptr): Int
+extern "abort" def c_abort(): Void
+
+// Typed indirect C callback trampolines
+extern ptr def callThunkRunner(fn: Ptr, cls: Option Ptr): Option Ptr
+extern ptr def callActorRunner(fn: Ptr, state: Option Ptr, cls: Option Ptr): Option Ptr
+extern ptr def callTabulateChunk(fn: Ptr, arr: Ptr, lo: Int, hi: Int, cls: Option Ptr): Void
+
+// ============================================================================
+// Constants & Static OS Sync IDs
+// ============================================================================
+
+def muReg(): Ptr = c_static_mutex(0i32)
+def muPool(): Ptr = c_static_mutex(1i32)
+def cvTaskDone(): Ptr = c_static_cond(0i32)
+def cvWaitAny(): Ptr = c_static_cond(1i32)
+
+def ordRelaxed(): Int = 0
+def ordAcquire(): Int = 1
+def ordRelease(): Int = 2
+def ordSeqCst(): Int = 4
+
+def gcSchedRunning(): Int = 0
+def gcSchedBlocked(): Int = 1
+def gcSchedParked(): Int = 2
+
+def poolMinMaxWorkers(): Int32 = 128i32
+def poolDefaultCap(): Int32 = 512i32
+def poolHardCap(): Int32 = 4096i32
+def maxSelfHelpDepth(): Int32 = 32i32
+def hardSelfHelpDepth(): Int32 = 256i32
+def monGraceNs(): Int = 2000000
+def monStallNs(): Int = 25000000
+def monMaxBatch(): Int32 = 4i32
+def poolDefaultIdleMs(): Int = 30000
+
+// ============================================================================
+// Low-Level Diagnostics & Memory Helpers
+// ============================================================================
+
+def writeStderrLit(s: String): Void = {
+    let n = strLen(s);
+    if (n > 0) {
+        let tmp: Cell Char = __rtAllocaArray(128);
+        let pos = cell 0;
+        while (@pos < n) {
+            let p = @pos;
+            let rem = n - p;
+            let chunk = if (rem > 128) 128 else rem;
+            let j = cell 0;
+            while (@j < chunk) {
+                let jj = @j;
+                __rtIndex(tmp, jj) <- intToChar(strByteAt(s, p + jj) & 255);
+                j <- jj + 1
+            };
+            let _ = c_fd_write(2i32, __rtCellToPtr(tmp), chunk);
+            pos <- p + chunk
+        }
+    }
+}
+
+def writeStderrI64(n: Int): Void = {
+    let buf: Cell Char = __rtAllocaArray(32);
+    let end = 32;
+    let pos = cell end;
+    if (n == 0) {
+        pos <- @pos - 1;
+        __rtIndex(buf, @pos) <- intToChar(48)
+    } else {
+        let isNeg = n < 0;
+        let v = cell (if (isNeg) n else 0 - n);
+        while (@v != 0) {
+            let cur = @v;
+            let q = cur / 10;
+            let rem = cur - q * 10;
+            let d = if (rem < 0) 0 - rem else rem;
+            pos <- @pos - 1;
+            __rtIndex(buf, @pos) <- intToChar(48 + d);
+            v <- q
+        };
+        if (isNeg) {
+            pos <- @pos - 1;
+            __rtIndex(buf, @pos) <- intToChar(45)
+        }
+    };
+    let start = @pos;
+    let _ = c_fd_write(2i32, __rtCellToPtr(__rtIndex(buf, start)), end - start);
+    ()
+}
+
+def fatalMsg(msg: String): Void = {
+    c_stdio_flush(2i32);
+    writeStderrLit(msg);
+    c_abort()
+}
+
+def getenvLit(name: String): Option Ptr = {
+    let n = strLen(name);
+    let buf: Cell Char = __rtAllocaArray(64);
+    let len = if (n < 63) n else 63;
+    let i = cell 0;
+    while (@i < len) {
+        let k = @i;
+        __rtIndex(buf, k) <- intToChar(strByteAt(name, k) & 255);
+        i <- k + 1
+    };
+    __rtIndex(buf, len) <- intToChar(0);
+    c_getenv(__rtCellToPtr(buf))
+}
+
+def cstrNonEmpty(p: Ptr): Bool = {
+    let c: Cell Char = __rtPtrToCell(p);
+    (charToInt(@c) & 255) != 0
+}
+
+def callocOrAbort(count: Int, size: Int, errMsg: String): Ptr = match c_calloc(count, size) {
+    Some(p) -> p,
+    None -> {
+        fatalMsg(errMsg);
+        __rtIntToPtr(0)
+    },
+}
+
+def derefHandle(handle: Ptr): Ptr = {
+    let slot: Cell Ptr = __rtPtrToCell(handle);
+    @slot
+}
+
+def keepOptPtr(p: Option Ptr): Void = match p {
+    Some(raw) -> __rtKeepAlive(raw),
+    None -> (),
+}
+
+// ============================================================================
+// Concept-Generic Intrusive Doubly-Linked List
+// ============================================================================
+
+concept IntrusiveNode a {
+    def nodeNext(n: Cell a): Cell (Option (Cell a)),
+    def nodePrev(n: Cell a): Cell (Option (Cell a)),
+}
+
+def dlistPushFront(head: Cell (Option (Cell a)), node: Cell a): Void = {
+    let oldHead = @head;
+    nodePrev(node) <- None;
+    nodeNext(node) <- oldHead;
+    match oldHead {
+        Some(h) -> nodePrev(h) <- Some(node),
+        None -> (),
+    };
+    head <- Some(node)
+}
+
+def dlistPushBack(head: Cell (Option (Cell a)), tail: Cell (Option (Cell a)), node: Cell a): Void = {
+    let oldTail = @tail;
+    nodePrev(node) <- oldTail;
+    nodeNext(node) <- None;
+    match oldTail {
+        Some(tl) -> {
+            nodeNext(tl) <- Some(node);
+            tail <- Some(node)
+        },
+        None -> {
+            head <- Some(node);
+            tail <- Some(node)
+        },
+    }
+}
+
+def dlistUnlink(head: Cell (Option (Cell a)), tailOpt: Option (Cell (Option (Cell a))), node: Cell a): Void = {
+    let prevOpt = @nodePrev(node);
+    let nextOpt = @nodeNext(node);
+    match prevOpt {
+        Some(p) -> nodeNext(p) <- nextOpt,
+        None -> head <- nextOpt,
+    };
+    match nextOpt {
+        Some(nx) -> nodePrev(nx) <- prevOpt,
+        None -> match tailOpt {
+            Some(tl) -> tl <- prevOpt,
+            None -> (),
+        },
+    };
+    nodePrev(node) <- None;
+    nodeNext(node) <- None
+}
+
+// ============================================================================
+// Core Concurrent Runtime Structs & Enums
+// ============================================================================
+
+data ConcKind {
+    KindMVar,
+    KindChan,
+    KindTask,
+    KindActor,
+}
+
+extern data ConcHdr {
+    kind: ConcKind,
+    gc_handle: Option Ptr,
+    pinned_active: Bool,
+    next: Option (Cell ConcHdr),
+    prev: Option (Cell ConcHdr),
+}
+
+instance IntrusiveNode ConcHdr {
+    def nodeNext(n: Cell ConcHdr) = n.next
+    def nodePrev(n: Cell ConcHdr) = n.prev
+}
+
+extern data SdrMVar {
+    hdr: ConcHdr,
+    mu: Ptr,
+    full_cv: Ptr,
+    empty_cv: Ptr,
+    is_full: Bool,
+    val_box: Option Ptr,
+}
+
+extern data SdrChan {
+    hdr: ConcHdr,
+    mu: Ptr,
+    not_empty_cv: Ptr,
+    not_full_cv: Ptr,
+    bounded: Bool,
+    closed: Bool,
+    max_cap: Int,
+    buf_cap: Int,
+    head: Int,
+    len: Int,
+    buf: Option (Cell (Option Ptr)),
+}
+
+data TaskState {
+    TaskExternal,
+    TaskQueued,
+    TaskRunning,
+    TaskDone,
+}
+
+extern data SdrTask {
+    hdr: ConcHdr,
+    runner: Option Ptr,
+    cls_ptr: Option Ptr,
+    res_box: Option Ptr,
+    done: Int32,
+    state: TaskState,
+    is_pool_task: Bool,
+    active_refs: Int32,
+    waiting_readers: Int32,
+    q_prev: Option (Cell SdrTask),
+    q_next: Option (Cell SdrTask),
+}
+
+instance IntrusiveNode SdrTask {
+    def nodeNext(n: Cell SdrTask) = n.q_next
+    def nodePrev(n: Cell SdrTask) = n.q_prev
+}
+
+// Public C ABI struct matching `sdr_conc_mon_slot_t` in `runtime/include/sdr_conc.h`
+extern data MonSlot {
+    in_use: Bool,
+    active: Bool,
+    idle: Bool,
+    generation: Int,
+    gc_sched_word: Option (Cell Int),
+    mon_gen: Int,
+    mon_has_sample: Bool,
+    mon_last_word: Int,
+    mon_blocked_since_ns: Int,
+    mon_pop_seq_seen: Int,
+    mon_epoch_at_pop: Int,
+    mon_saw_block_in_stall: Bool,
+}
+
+// Public C ABI struct matching `sdr_conc_mon_eval_t` in `runtime/include/sdr_conc.h`
+extern data MonEval {
+    to_spawn: Int32,
+    confirmed_blocked: Int32,
+    unconfirmed_blocked: Int32,
+    any_block_activity_in_stall: Bool,
+    stall_rescue: Bool,
+    wake_idle: Bool,
+}
+
+data WaitKind {
+    WaitNone,
+    WaitAwait,
+    WaitAnyUntimed,
+}
+
+extern data WorkerWait {
+    kind: WaitKind,
+    await_task: Option (Cell SdrTask),
+    self_help_depth: Int32,
+    wait_any_tasks: Option (Cell (Cell SdrTask)),
+    wait_any_n: Int32,
+    wait_any_target: Int32,
+}
+
+data PoolExhaust {
+    ExhaustNo,
+    ExhaustWakeSoft,
+    ExhaustConfirmed,
+}
+
+extern data ActorMsg {
+    runner: Option Ptr,
+    handler_cls: Option Ptr,
+    reply_task: Option (Cell SdrTask),
+    next: Option (Cell ActorMsg),
+}
+
+extern data SdrActor {
+    hdr: ConcHdr,
+    tid: Option Ptr,
+    mu: Ptr,
+    cv: Ptr,
+    init_runner: Option Ptr,
+    init_cls: Option Ptr,
+    state_box: Option Ptr,
+    q_head: Option (Cell ActorMsg),
+    q_tail: Option (Cell ActorMsg),
+    stop_requested: Bool,
+    joined: Bool,
+}
+
+extern data TabulateArg {
+    arr_ptr: Ptr,
+    lo: Int,
+    hi: Int,
+    chunk_fn: Ptr,
+    cls_ptr: Option Ptr,
+}
+
+extern data ArrLenHdr {
+    len: Int,
+}
+
+// ============================================================================
+// Runtime Globals & Thread-Local Storage
+// ============================================================================
+
+def gRegHead(): Cell (Option (Cell ConcHdr)) = __rtGlobal("__sdr_conc_reg_head")
+
+def gPoolWorkCv(): Cell (Option Ptr) = __rtGlobal("__sdr_conc_pool_work_cv")
+def gMonCv(): Cell (Option Ptr) = __rtGlobal("__sdr_conc_mon_cv")
+
+def gPoolQHead(): Cell (Option (Cell SdrTask)) = __rtGlobal("__sdr_conc_pool_q_head")
+def gPoolQTail(): Cell (Option (Cell SdrTask)) = __rtGlobal("__sdr_conc_pool_q_tail")
+def gPoolQLen(): Cell Int = __rtGlobal("__sdr_conc_pool_q_len")
+def gPoolLastPopNs(): Cell Int = __rtGlobal("__sdr_conc_pool_last_pop_ns")
+def gPoolPopSeq(): Cell Int = __rtGlobal("__sdr_conc_pool_pop_seq")
+def gWaitAnyWaiters(): Cell Int32 = __rtGlobal("__sdr_conc_wait_any_waiters")
+def gPoolActiveWaiters(): Cell Int32 = __rtGlobal("__sdr_conc_pool_active_waiters")
+def gPoolSoftDepthWaiters(): Cell Int32 = __rtGlobal("__sdr_conc_pool_soft_depth_waiters")
+def gPoolHardDepthWaiters(): Cell Int32 = __rtGlobal("__sdr_conc_pool_hard_depth_waiters")
+
+def gPoolCoreWorkers(): Cell Int32 = __rtGlobal("__sdr_conc_pool_core_workers")
+def gPoolMaxWorkers(): Cell Int32 = __rtGlobal("__sdr_conc_pool_max_workers")
+def gPoolWorkersTotal(): Cell Int32 = __rtGlobal("__sdr_conc_pool_workers_total")
+def gPoolWorkersStarting(): Cell Int32 = __rtGlobal("__sdr_conc_pool_workers_starting")
+def gPoolIdleCount(): Cell Int32 = __rtGlobal("__sdr_conc_pool_idle_count")
+def gPoolIdleRetireNs(): Cell Int = __rtGlobal("__sdr_conc_pool_idle_retire_ns")
+def gWorkerSlots(): Cell (Option (Cell MonSlot)) = __rtGlobal("__sdr_conc_worker_slots")
+def gWorkerWaits(): Cell (Option (Cell WorkerWait)) = __rtGlobal("__sdr_conc_worker_waits")
+
+def gMonStarted(): Cell Bool = __rtGlobal("__sdr_conc_mon_started")
+def gMonAwake(): Cell Bool = __rtGlobal("__sdr_conc_mon_awake")
+def gPoolShuttingDown(): Cell Int32 = __rtGlobal("__sdr_conc_pool_shutting_down")
+def gPoolStatCapHits(): Cell Int = __rtGlobal("__sdr_conc_pool_stat_cap_hits")
+def gPoolStatSpawnFailures(): Cell Int = __rtGlobal("__sdr_conc_pool_stat_spawn_failures")
+def gPoolStatStallRescues(): Cell Int = __rtGlobal("__sdr_conc_pool_stat_stall_rescues")
+def gPoolStatRetireCompleted(): Cell Int = __rtGlobal("__sdr_conc_pool_stat_retire_completed")
+def gCachedHwCpus(): Cell Int32 = __rtGlobal("__sdr_conc_cached_hw_cpus")
+
+def tlsIsPoolWorker(): Cell Bool = __rtTls("__sdr_conc_tls_is_pool_worker")
+def tlsSelfHelpDepth(): Cell Int32 = __rtTls("__sdr_conc_tls_self_help_depth")
+def tlsWorkerWait(): Cell (Option (Cell WorkerWait)) = __rtTls("__sdr_conc_tls_worker_wait")
+
+// ============================================================================
+// GC-Tracked Concurrent Object Registry & Safe Condvar Waits
+// ============================================================================
+
+def regInsert(node: Cell ConcHdr): Void = {
+    c_mutex_lock(muReg());
+    dlistPushFront(gRegHead(), node);
+    c_mutex_unlock(muReg())
+}
+
+def concObjAlloc(kind: ConcKind, objSize: Int, pinnedActive: Bool, outHandle: Cell Ptr): Ptr = {
+    let handlePtr = c_gc_alloc_atomic(8);
+    let rawObj = callocOrAbort(1, objSize, "Sidra runtime error: out of memory allocating concurrent object\n");
+    let hdr: Cell ConcHdr = __rtPtrToCell(rawObj);
+    hdr.kind <- kind;
+    hdr.gc_handle <- Some(handlePtr);
+    hdr.pinned_active <- pinnedActive;
+    let hSlot: Cell Ptr = __rtPtrToCell(handlePtr);
+    hSlot <- rawObj;
+    outHandle <- handlePtr;
+    rawObj
+}
+
+// Lock-order-safe condition wait: releases `mu` BEFORE `gc_leave_blocking()`
+// so a waking thread NEVER holds an object mutex while waiting for STW.
+def condWaitGcSafe(cv: Ptr, mu: Ptr): Void = {
+    c_gc_enter_blocking_capture();
+    c_cond_wait(cv, mu);
+    c_mutex_unlock(mu);
+    c_gc_leave_blocking();
+    c_mutex_lock(mu)
+}
+
+def condTimedwaitMsGcSafe(cv: Ptr, mu: Ptr, timeoutMs: Int32): Bool = {
+    c_gc_enter_blocking_capture();
+    let timedOut = c_cond_timedwait_ms(cv, mu, timeoutMs) != 0i32;
+    c_mutex_unlock(mu);
+    c_gc_leave_blocking();
+    c_mutex_lock(mu);
+    timedOut
+}
+
+// ============================================================================
+// AtomicInt (`std.sync`)
+// ============================================================================
+
+pub extern "sdr_atomic64_new" def rt_sdr_atomic64_new(init: Int): Ptr = {
+    let p = c_gc_alloc_atomic(8);
+    let slot: Cell Int = __rtPtrToCell(p);
+    __rtAtomicStore(slot, init, ordSeqCst());
+    p
+}
+
+pub extern "sdr_atomic64_load" def rt_sdr_atomic64_load(a: Ptr): Int = {
+    let slot: Cell Int = __rtPtrToCell(a);
+    __rtAtomicLoad(slot, ordSeqCst())
+}
+
+pub extern "sdr_atomic64_store" def rt_sdr_atomic64_store(a: Ptr, val: Int): Void = {
+    let slot: Cell Int = __rtPtrToCell(a);
+    __rtAtomicStore(slot, val, ordSeqCst())
+}
+
+pub extern "sdr_atomic64_add" def rt_sdr_atomic64_add(a: Ptr, delta: Int): Int = {
+    let slot: Cell Int = __rtPtrToCell(a);
+    __rtAtomicFetchAdd(slot, delta, ordSeqCst())
+}
+
+pub extern "sdr_atomic64_cas" def rt_sdr_atomic64_cas(a: Ptr, expected: Int, desired: Int): Int32 = {
+    let slot: Cell Int = __rtPtrToCell(a);
+    if (__rtAtomicCas(slot, expected, desired, ordSeqCst(), ordSeqCst())) 1i32 else 0i32
+}
+
+// ============================================================================
+// MVar (`std.sync`)
+// ============================================================================
+
+pub extern "sdr_mvar_new" def rt_sdr_mvar_new(initBox: Option Ptr, isFull: Int32): Ptr = {
+    let outHandle: Cell Ptr = __rtAlloca();
+    let dummy: Cell SdrMVar = __rtPtrToCell(__rtIntToPtr(0));
+    let m: Cell SdrMVar = __rtPtrToCell(concObjAlloc(KindMVar, __rtSizeOf(dummy), false, outHandle));
+    m.mu <- c_mutex_new();
+    m.full_cv <- c_cond_new();
+    m.empty_cv <- c_cond_new();
+    let full = isFull != 0i32;
+    m.is_full <- full;
+    m.val_box <- if (full) initBox else None;
+    regInsert(m.hdr);
+    keepOptPtr(initBox);
+    @outHandle
+}
+
+pub extern "sdr_mvar_take" def rt_sdr_mvar_take(mvarHandle: Ptr): Option Ptr = {
+    let m: Cell SdrMVar = __rtPtrToCell(derefHandle(mvarHandle));
+    c_mutex_lock(@m.mu);
+    while (!@m.is_full) {
+        condWaitGcSafe(@m.full_cv, @m.mu)
+    };
+    let out = @m.val_box;
+    m.val_box <- None;
+    m.is_full <- false;
+    c_cond_signal(@m.empty_cv);
+    c_mutex_unlock(@m.mu);
+    __rtKeepAlive(mvarHandle);
+    out
+}
+
+pub extern "sdr_mvar_put" def rt_sdr_mvar_put(mvarHandle: Ptr, valBox: Option Ptr): Void = {
+    let m: Cell SdrMVar = __rtPtrToCell(derefHandle(mvarHandle));
+    c_mutex_lock(@m.mu);
+    while (@m.is_full) {
+        condWaitGcSafe(@m.empty_cv, @m.mu)
+    };
+    m.val_box <- valBox;
+    m.is_full <- true;
+    c_cond_broadcast(@m.full_cv);
+    c_mutex_unlock(@m.mu);
+    __rtKeepAlive(mvarHandle);
+    keepOptPtr(valBox)
+}
+
+pub extern "sdr_mvar_read" def rt_sdr_mvar_read(mvarHandle: Ptr): Option Ptr = {
+    let m: Cell SdrMVar = __rtPtrToCell(derefHandle(mvarHandle));
+    c_mutex_lock(@m.mu);
+    while (!@m.is_full) {
+        condWaitGcSafe(@m.full_cv, @m.mu)
+    };
+    let out = @m.val_box;
+    c_mutex_unlock(@m.mu);
+    __rtKeepAlive(mvarHandle);
+    out
+}
+
+pub extern "sdr_mvar_try_take" def rt_sdr_mvar_try_take(mvarHandle: Ptr): Option Ptr = {
+    let m: Cell SdrMVar = __rtPtrToCell(derefHandle(mvarHandle));
+    c_mutex_lock(@m.mu);
+    let out =
+        if (@m.is_full) {
+            let v = @m.val_box;
+            m.val_box <- None;
+            m.is_full <- false;
+            c_cond_signal(@m.empty_cv);
+            v
+        } else None;
+    c_mutex_unlock(@m.mu);
+    __rtKeepAlive(mvarHandle);
+    out
+}
+
+// ============================================================================
+// Chan (`std.sync`) — Bounded & Unbounded MPMC Ring Queue
+// ============================================================================
+
+pub extern "sdr_chan_new64" def rt_sdr_chan_new64(capacity: Int): Ptr = {
+    let cap = if (capacity > 2147483647) 2147483647 else if (capacity < 0) 0 else capacity;
+    let outHandle: Cell Ptr = __rtAlloca();
+    let dummy: Cell SdrChan = __rtPtrToCell(__rtIntToPtr(0));
+    let ch: Cell SdrChan = __rtPtrToCell(concObjAlloc(KindChan, __rtSizeOf(dummy), false, outHandle));
+    ch.mu <- c_mutex_new();
+    ch.not_empty_cv <- c_cond_new();
+    ch.not_full_cv <- c_cond_new();
+    if (cap > 0) {
+        ch.bounded <- true;
+        ch.max_cap <- cap;
+        ch.buf_cap <- cap
+    } else {
+        ch.bounded <- false;
+        ch.max_cap <- 0;
+        ch.buf_cap <- 16
+    };
+    let bufRaw = callocOrAbort(@ch.buf_cap, 8, "Sidra runtime error: out of memory allocating channel buffer\n");
+    ch.buf <- Some(__rtPtrToCell(bufRaw));
+    regInsert(ch.hdr);
+    @outHandle
+}
+
+def chanGrowLocked(ch: Cell SdrChan): Void = {
+    let oldCap = @ch.buf_cap;
+    let newCap = oldCap * 2;
+    let nbRaw = callocOrAbort(newCap, 8, "Sidra runtime error: out of memory growing channel buffer\n");
+    let nb: Cell (Option Ptr) = __rtPtrToCell(nbRaw);
+    match @ch.buf {
+        Some(oldBuf) -> {
+            let curLen = @ch.len;
+            let curHead = @ch.head;
+            let i = cell 0;
+            while (@i < curLen) {
+                let k = @i;
+                let srcIdx = (curHead + k) % oldCap;
+                __rtIndex(nb, k) <- @__rtIndex(oldBuf, srcIdx);
+                i <- k + 1
+            };
+            c_free(Some(__rtCellToPtr(oldBuf)))
+        },
+        None -> (),
+    };
+    ch.buf <- Some(nb);
+    ch.buf_cap <- newCap;
+    ch.head <- 0
+}
+
+pub extern "sdr_chan_send" def rt_sdr_chan_send(chanHandle: Ptr, valBox: Option Ptr): Int32 = {
+    let ch: Cell SdrChan = __rtPtrToCell(derefHandle(chanHandle));
+    c_mutex_lock(@ch.mu);
+    while (!@ch.closed && @ch.bounded && @ch.len >= @ch.max_cap) {
+        condWaitGcSafe(@ch.not_full_cv, @ch.mu)
+    };
+    if (@ch.closed) {
+        c_mutex_unlock(@ch.mu);
+        __rtKeepAlive(chanHandle);
+        keepOptPtr(valBox);
+        0i32
+    } else {
+        if (!@ch.bounded && @ch.len >= @ch.buf_cap) {
+            chanGrowLocked(ch)
+        };
+        match @ch.buf {
+            Some(buf) -> {
+                let tail = (@ch.head + @ch.len) % @ch.buf_cap;
+                __rtIndex(buf, tail) <- valBox
+            },
+            None -> (),
+        };
+        ch.len <- @ch.len + 1;
+        c_cond_signal(@ch.not_empty_cv);
+        c_mutex_unlock(@ch.mu);
+        __rtKeepAlive(chanHandle);
+        keepOptPtr(valBox);
+        1i32
+    }
+}
+
+def chanRecvImpl(chanHandle: Ptr, blocking: Bool): Option Ptr = {
+    let ch: Cell SdrChan = __rtPtrToCell(derefHandle(chanHandle));
+    c_mutex_lock(@ch.mu);
+    if (blocking) {
+        while (@ch.len == 0 && !@ch.closed) {
+            condWaitGcSafe(@ch.not_empty_cv, @ch.mu)
+        }
+    };
+    if (@ch.len == 0) {
+        c_mutex_unlock(@ch.mu);
+        __rtKeepAlive(chanHandle);
+        None
+    } else {
+        let item = match @ch.buf {
+            Some(buf) -> {
+                let h = @ch.head;
+                let slot = __rtIndex(buf, h);
+                let v = @slot;
+                slot <- None;
+                v
+            },
+            None -> None,
+        };
+        ch.head <- (@ch.head + 1) % @ch.buf_cap;
+        ch.len <- @ch.len - 1;
+        if (@ch.bounded) {
+            c_cond_signal(@ch.not_full_cv)
+        };
+        c_mutex_unlock(@ch.mu);
+        __rtKeepAlive(chanHandle);
+        item
+    }
+}
+
+pub extern "sdr_chan_recv" def rt_sdr_chan_recv(chanHandle: Ptr): Option Ptr =
+    chanRecvImpl(chanHandle, true)
+
+pub extern "sdr_chan_try_recv" def rt_sdr_chan_try_recv(chanHandle: Ptr): Option Ptr =
+    chanRecvImpl(chanHandle, false)
+
+pub extern "sdr_chan_close" def rt_sdr_chan_close(chanHandle: Ptr): Void = {
+    let ch: Cell SdrChan = __rtPtrToCell(derefHandle(chanHandle));
+    c_mutex_lock(@ch.mu);
+    ch.closed <- true;
+    c_cond_broadcast(@ch.not_empty_cv);
+    c_cond_broadcast(@ch.not_full_cv);
+    c_mutex_unlock(@ch.mu);
+    __rtKeepAlive(chanHandle)
+}
+
+pub extern "sdr_chan_is_closed" def rt_sdr_chan_is_closed(chanHandle: Ptr): Int32 = {
+    let ch: Cell SdrChan = __rtPtrToCell(derefHandle(chanHandle));
+    c_mutex_lock(@ch.mu);
+    let c = @ch.closed;
+    c_mutex_unlock(@ch.mu);
+    __rtKeepAlive(chanHandle);
+    if (c) 1i32 else 0i32
+}
+
+// ============================================================================
+// Elastic Thread Pool Status & CPU Discovery
+// ============================================================================
+
+pub extern "sdr_conc_on_shutdown" def rt_sdr_conc_on_shutdown(): Void =
+    __rtAtomicStore(gPoolShuttingDown(), 1i32, ordRelease())
+
+pub extern "sdr_conc_pool_worker_count" def rt_sdr_conc_pool_worker_count(): Int32 = {
+    c_mutex_lock(muPool());
+    let n = @gPoolWorkersTotal();
+    c_mutex_unlock(muPool());
+    n
+}
+
+pub extern "sdr_conc_pool_cap_hits" def rt_sdr_conc_pool_cap_hits(): Int = {
+    c_mutex_lock(muPool());
+    let v = @gPoolStatCapHits();
+    c_mutex_unlock(muPool());
+    v
+}
+
+pub extern "sdr_conc_pool_spawn_failures" def rt_sdr_conc_pool_spawn_failures(): Int = {
+    c_mutex_lock(muPool());
+    let v = @gPoolStatSpawnFailures();
+    c_mutex_unlock(muPool());
+    v
+}
+
+pub extern "sdr_conc_pool_stall_rescues" def rt_sdr_conc_pool_stall_rescues(): Int = {
+    c_mutex_lock(muPool());
+    let v = @gPoolStatStallRescues();
+    c_mutex_unlock(muPool());
+    v
+}
+
+pub extern "sdr_conc_pool_retire_completed" def rt_sdr_conc_pool_retire_completed(): Int =
+    __rtAtomicLoad(gPoolStatRetireCompleted(), ordAcquire())
+
+pub extern "sdr_conc_pool_active_waiters" def rt_sdr_conc_pool_active_waiters(): Int32 = {
+    c_mutex_lock(muPool());
+    let v = @gPoolActiveWaiters();
+    c_mutex_unlock(muPool());
+    v
+}
+
+pub extern "sdr_conc_num_cpu" def rt_sdr_conc_num_cpu(): Int32 = {
+    let envRes = match getenvLit("SIDRA_THREADS") {
+        Some(p) -> {
+            let n = c_atoi(p);
+            if (n >= 1i32 && n <= 256i32) n else 0i32
+        },
+        None -> 0i32,
+    };
+    if (envRes > 0i32) envRes
+    else {
+        let cached = __rtAtomicLoad(gCachedHwCpus(), ordRelaxed());
+        if (cached > 0i32) cached
+        else {
+            let raw = c_hw_cpus();
+            let clamped = if (raw < 2i32) 2i32 else if (raw > 64i32) 64i32 else raw;
+            __rtAtomicStore(gCachedHwCpus(), clamped, ordRelaxed());
+            clamped
+        }
+    }
+}
+
+// ============================================================================
+// Elastic Thread Pool Queue, Slot Reservation & Exhaustion Verification
+// ============================================================================
+
+def poolWakeMonitorLocked(): Void = {
+    if (@gMonStarted() && !@gMonAwake()) {
+        gMonAwake() <- true;
+        match @gMonCv() {
+            Some(cv) -> c_mono_cond_signal(cv),
+            None -> (),
+        }
+    }
+}
+
+def poolPushLocked(t: Cell SdrTask): Void = {
+    t.state <- TaskQueued;
+    let wasEmpty = match @gPoolQTail() { None -> true, Some(_) -> false };
+    dlistPushBack(gPoolQHead(), gPoolQTail(), t);
+    if (wasEmpty) {
+        gPoolLastPopNs() <- c_time_mono_ns()
+    };
+    gPoolQLen() <- @gPoolQLen() + 1
+}
+
+def poolUnlinkLocked(t: Cell SdrTask): Void = {
+    dlistUnlink(gPoolQHead(), Some(gPoolQTail()), t);
+    let qLen = @gPoolQLen();
+    if (qLen > 0) gPoolQLen() <- qLen - 1;
+    gPoolLastPopNs() <- c_time_mono_ns();
+    gPoolPopSeq() <- @gPoolPopSeq() + 1
+}
+
+def poolPopLocked(): Option (Cell SdrTask) = match @gPoolQHead() {
+    Some(t) -> {
+        poolUnlinkLocked(t);
+        t.state <- TaskRunning;
+        Some(t)
+    },
+    None -> None,
+}
+
+def zeroWorkerWait(w: Cell WorkerWait): Void = {
+    let _ = c_memset(__rtCellToPtr(w), 0i32, __rtSizeOf(w));
+    ()
+}
+
+def slotIndexOf(slots: Cell MonSlot, s: Cell MonSlot): Int =
+    (__rtPtrToInt(__rtCellToPtr(s)) - __rtPtrToInt(__rtCellToPtr(slots))) / __rtSizeOf(slots)
+
+def poolReserveSlotLocked(): Option (Cell MonSlot) = match @gWorkerSlots() {
+    None -> None,
+    Some(slots) ->
+        if (@gPoolWorkersTotal() >= @gPoolMaxWorkers()) None
+        else {
+            let maxW = i32ToInt(@gPoolMaxWorkers());
+            let found: Cell (Option (Cell MonSlot)) = cell None;
+            let i = cell 0;
+            while (@i < maxW && match @found { None -> true, Some(_) -> false }) {
+                let k = @i;
+                let s = __rtIndex(slots, k);
+                if (!@s.in_use) {
+                    s.in_use <- true;
+                    s.active <- false;
+                    s.idle <- false;
+                    s.generation <- @s.generation + 1;
+                    s.gc_sched_word <- None;
+                    match @gWorkerWaits() {
+                        Some(waits) -> zeroWorkerWait(__rtIndex(waits, k)),
+                        None -> (),
+                    };
+                    gPoolWorkersTotal() <- @gPoolWorkersTotal() + 1i32;
+                    gPoolWorkersStarting() <- @gPoolWorkersStarting() + 1i32;
+                    found <- Some(s)
+                };
+                i <- k + 1
+            };
+            @found
+        },
+}
+
+def poolReleaseStartingSlotLocked(s: Cell MonSlot): Void = {
+    s.in_use <- false;
+    s.active <- false;
+    s.idle <- false;
+    s.gc_sched_word <- None;
+    match (@gWorkerSlots(), @gWorkerWaits()) {
+        (Some(slots), Some(waits)) -> {
+            let idx = slotIndexOf(slots, s);
+            zeroWorkerWait(__rtIndex(waits, idx))
+        },
+        _ -> (),
+    };
+    if (@gPoolWorkersStarting() > 0i32) gPoolWorkersStarting() <- @gPoolWorkersStarting() - 1i32;
+    if (@gPoolWorkersTotal() > 0i32) gPoolWorkersTotal() <- @gPoolWorkersTotal() - 1i32
+}
+
+def isTaskQueued(st: TaskState): Bool = match st {
+    TaskQueued -> true,
+    _ -> false,
+}
+
+def poolCheckHardDepthExhaustedLocked(): PoolExhaust = {
+    let total = @gPoolWorkersTotal();
+    let maxW = @gPoolMaxWorkers();
+    if (total <= 0i32 || total < maxW || @gPoolIdleCount() > 0i32 || @gPoolWorkersStarting() > 0i32) {
+        ExhaustNo
+    } else match (@gWorkerSlots(), @gWorkerWaits()) {
+        (Some(slots), Some(waits)) -> {
+            let maxWi = i32ToInt(maxW);
+            let activeSeen = cell 0i32;
+            let anyHardQueued = cell false;
+            let anySoftQueued = cell false;
+            let bail = cell false;
+            let i = cell 0;
+            while (@i < maxWi && !@bail) {
+                let k = @i;
+                let s = __rtIndex(slots, k);
+                if (@s.in_use) {
+                    if (!@s.active || @s.idle) {
+                        bail <- true
+                    } else {
+                        activeSeen <- @activeSeen + 1i32;
+                        let w = __rtIndex(waits, k);
+                        match @w.kind {
+                            WaitNone -> bail <- true,
+                            WaitAwait -> match @w.await_task {
+                                None -> bail <- true,
+                                Some(tw) ->
+                                    if (__rtAtomicLoad(tw.done, ordAcquire()) != 0i32 || !@tw.is_pool_task) {
+                                        bail <- true
+                                    } else if (isTaskQueued(@tw.state)) {
+                                        if (@w.self_help_depth < hardSelfHelpDepth()) {
+                                            anySoftQueued <- true
+                                        } else {
+                                            anyHardQueued <- true
+                                        }
+                                    },
+                            },
+                            WaitAnyUntimed -> match @w.wait_any_tasks {
+                                None -> bail <- true,
+                                Some(wtArr) -> {
+                                    let wn = i32ToInt(@w.wait_any_n);
+                                    let readyCnt = cell 0i32;
+                                    let pendingExt = cell 0i32;
+                                    let j = cell 0;
+                                    while (@j < wn) {
+                                        let jj = @j;
+                                        let ti = @__rtIndex(wtArr, jj);
+                                        if (__rtAtomicLoad(ti.done, ordAcquire()) != 0i32) {
+                                            readyCnt <- @readyCnt + 1i32
+                                        } else if (!@ti.is_pool_task) {
+                                            pendingExt <- @pendingExt + 1i32
+                                        };
+                                        j <- jj + 1
+                                    };
+                                    let tgt = @w.wait_any_target;
+                                    if (@readyCnt >= tgt || (@readyCnt + @pendingExt) >= tgt) {
+                                        bail <- true
+                                    }
+                                },
+                            },
+                        }
+                    }
+                };
+                i <- k + 1
+            };
+            if (@bail || @activeSeen < total || !@anyHardQueued) ExhaustNo
+            else if (@anySoftQueued) ExhaustWakeSoft
+            else ExhaustConfirmed
+        },
+        _ -> ExhaustNo,
+    }
+}
+
+def taskComplete(t: Cell SdrTask, resBox: Option Ptr): Void = {
+    c_mutex_lock(muPool());
+    t.res_box <- resBox;
+    t.cls_ptr <- None;
+    t.state <- TaskDone;
+    __rtAtomicStore(t.done, 1i32, ordRelease());
+    t.hdr.pinned_active <- false;
+    if (@t.waiting_readers > 0i32) {
+        c_cond_broadcast(cvTaskDone())
+    };
+    if (@gWaitAnyWaiters() > 0i32) {
+        c_cond_broadcast(cvWaitAny())
+    };
+    c_mutex_unlock(muPool())
+}
+
+def executeTask(t: Cell SdrTask): Void = {
+    let resBox = match @t.runner {
+        Some(rfn) -> callThunkRunner(rfn, @t.cls_ptr),
+        None -> None,
+    };
+    taskComplete(t, resBox)
+}
+
+def condWaitIdleSlotGcSafe(cv: Ptr, mu: Ptr, slot: Cell MonSlot): Void = {
+    c_gc_enter_idle();
+    c_mono_cond_wait(cv, mu);
+    slot.idle <- false;
+    if (@gPoolIdleCount() > 0i32) gPoolIdleCount() <- @gPoolIdleCount() - 1i32;
+    c_mutex_unlock(mu);
+    c_gc_leave_idle();
+    c_mutex_lock(mu)
+}
+
+def condTimedwaitIdleSlotGcSafe(cv: Ptr, mu: Ptr, slot: Cell MonSlot, timeoutMs: Int32): Void = {
+    c_gc_enter_idle();
+    let _ = c_mono_cond_timedwait_ms(cv, mu, timeoutMs);
+    slot.idle <- false;
+    if (@gPoolIdleCount() > 0i32) gPoolIdleCount() <- @gPoolIdleCount() - 1i32;
+    c_mutex_unlock(mu);
+    c_gc_leave_idle();
+    c_mutex_lock(mu)
+}
+
+def poolWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
+    None -> None,
+    Some(argRaw) -> {
+        let slot: Cell MonSlot = __rtPtrToCell(argRaw);
+        c_gc_thread_attach(__rtFrameAddr());
+        tlsIsPoolWorker() <- true;
+        let schedWord = c_gc_thread_sched_word_ptr();
+
+        c_mutex_lock(muPool());
+        slot.gc_sched_word <- schedWord;
+        slot.active <- true;
+        match (@gWorkerSlots(), @gWorkerWaits()) {
+            (Some(slots), Some(waits)) -> {
+                let idx = slotIndexOf(slots, slot);
+                let w = __rtIndex(waits, idx);
+                zeroWorkerWait(w);
+                tlsWorkerWait() <- Some(w)
+            },
+            _ -> (),
+        };
+        if (@gPoolWorkersStarting() > 0i32) gPoolWorkersStarting() <- @gPoolWorkersStarting() - 1i32;
+
+        let idleSinceNs = cell 0;
+        let retired = cell false;
+        while (!@retired) {
+            match poolPopLocked() {
+                Some(t) -> {
+                    idleSinceNs <- 0;
+                    let hasMore = match @gPoolQHead() { Some(_) -> true, None -> false };
+                    if (hasMore && @gPoolIdleCount() == 0i32) {
+                        if (@gPoolWorkersTotal() < @gPoolMaxWorkers()) {
+                            poolWakeMonitorLocked()
+                        } else if (@gPoolWorkersStarting() == 0i32 && @gPoolSoftDepthWaiters() > 0i32) {
+                            c_cond_broadcast(cvTaskDone())
+                        }
+                    };
+                    c_mutex_unlock(muPool());
+                    executeTask(t);
+                    c_mutex_lock(muPool())
+                },
+                None -> {
+                    let nowNs = c_time_mono_ns();
+                    if (@gPoolWorkersTotal() > @gPoolCoreWorkers()) {
+                        if (@idleSinceNs == 0) {
+                            idleSinceNs <- nowNs
+                        } else if (nowNs - @idleSinceNs >= @gPoolIdleRetireNs()) {
+                            slot.active <- false;
+                            slot.in_use <- false;
+                            slot.idle <- false;
+                            slot.gc_sched_word <- None;
+                            match @tlsWorkerWait() {
+                                Some(tw) -> zeroWorkerWait(tw),
+                                None -> (),
+                            };
+                            tlsWorkerWait() <- None;
+                            gPoolWorkersTotal() <- @gPoolWorkersTotal() - 1i32;
+                            c_mutex_unlock(muPool());
+                            tlsIsPoolWorker() <- false;
+                            c_gc_thread_detach();
+                            let _ = __rtAtomicFetchAdd(gPoolStatRetireCompleted(), 1, ordRelease());
+                            retired <- true
+                        }
+                    } else {
+                        idleSinceNs <- 0
+                    };
+                    if (!@retired) {
+                        slot.idle <- true;
+                        gPoolIdleCount() <- @gPoolIdleCount() + 1i32;
+                        match @gPoolWorkCv() {
+                            Some(workCv) ->
+                                if (@gPoolWorkersTotal() > @gPoolCoreWorkers()) {
+                                    let remNs = @gPoolIdleRetireNs() - (nowNs - @idleSinceNs);
+                                    let waitMs64 = if (remNs <= 0) 1 else (remNs + 999999) / 1000000;
+                                    let clampedMs = if (waitMs64 > 5000) 5000i32 else intToI32(waitMs64);
+                                    condTimedwaitIdleSlotGcSafe(workCv, muPool(), slot, clampedMs)
+                                } else {
+                                    condWaitIdleSlotGcSafe(workCv, muPool(), slot)
+                                },
+                            None -> (),
+                        }
+                    }
+                },
+            }
+        };
+        None
+    },
+}
+
+// ============================================================================
+// Starvation Monitor Pure Evaluation Step & Monitor Thread
+// ============================================================================
+
+def poolResetMonitorSamplesLocked(nowNs: Int): Void = {
+    match @gWorkerSlots() {
+        Some(slots) -> {
+            let maxW = i32ToInt(@gPoolMaxWorkers());
+            let i = cell 0;
+            while (@i < maxW) {
+                let k = @i;
+                let s = __rtIndex(slots, k);
+                s.mon_has_sample <- false;
+                s.mon_pop_seq_seen <- 0;
+                s.mon_saw_block_in_stall <- false;
+                i <- k + 1
+            }
+        },
+        None -> (),
+    };
+    gPoolLastPopNs() <- nowNs
+}
+
+pub extern "sdr_conc_mon_eval_step" def rt_sdr_conc_mon_eval_step(
+    slots: Cell MonSlot,
+    maxWorkers: Int32,
+    coreWorkers: Int32,
+    workersTotal: Int32,
+    workersStarting: Int32,
+    idleCount: Int32,
+    qLen: Int,
+    popSeq: Int,
+    lastPopNs: Int,
+    nowNs: Int,
+    out: Cell MonEval
+): Void = {
+    let effectiveActive = cell workersStarting;
+    let confirmedBlocked = cell 0i32;
+    let unconfirmedBlocked = cell 0i32;
+    let anyBlockActivity = cell false;
+
+    let maxWi = i32ToInt(maxWorkers);
+    let i = cell 0;
+    while (@i < maxWi) {
+        let k = @i;
+        let s = __rtIndex(slots, k);
+        if (@s.active) {
+            if (@s.mon_gen != @s.generation) {
+                s.mon_gen <- @s.generation;
+                s.mon_has_sample <- false;
+                s.mon_pop_seq_seen <- 0;
+                s.mon_saw_block_in_stall <- false
+            };
+            if (@s.idle) {
+                s.mon_has_sample <- false
+            } else match @s.gc_sched_word {
+                None -> s.mon_has_sample <- false,
+                Some(swPtr) -> {
+                    let sw = __rtAtomicLoad(swPtr, ordAcquire());
+                    let st = sw & 3;
+                    let ep = sw >>> 2;
+                    if (st == gcSchedParked()) {
+                        s.mon_has_sample <- false;
+                        s.mon_pop_seq_seen <- 0;
+                        effectiveActive <- @effectiveActive + 1i32
+                    } else {
+                        if (@s.mon_pop_seq_seen != popSeq) {
+                            s.mon_pop_seq_seen <- popSeq;
+                            s.mon_epoch_at_pop <- ep;
+                            s.mon_saw_block_in_stall <- (st == gcSchedBlocked())
+                        } else if (st == gcSchedBlocked() || ep != @s.mon_epoch_at_pop) {
+                            s.mon_saw_block_in_stall <- true
+                        };
+                        if (@s.mon_saw_block_in_stall) {
+                            anyBlockActivity <- true
+                        };
+                        if (st == gcSchedBlocked()) {
+                            if (@s.mon_has_sample && @s.mon_last_word == sw) {
+                                if (nowNs - @s.mon_blocked_since_ns >= monGraceNs()) {
+                                    confirmedBlocked <- @confirmedBlocked + 1i32
+                                } else {
+                                    unconfirmedBlocked <- @unconfirmedBlocked + 1i32;
+                                    effectiveActive <- @effectiveActive + 1i32
+                                }
+                            } else {
+                                s.mon_has_sample <- true;
+                                s.mon_last_word <- sw;
+                                s.mon_blocked_since_ns <- nowNs;
+                                unconfirmedBlocked <- @unconfirmedBlocked + 1i32;
+                                effectiveActive <- @effectiveActive + 1i32
+                            }
+                        } else {
+                            s.mon_has_sample <- false;
+                            effectiveActive <- @effectiveActive + 1i32
+                        }
+                    }
+                },
+            }
+        };
+        i <- k + 1
+    };
+
+    effectiveActive <- @effectiveActive + idleCount;
+    let effAct = @effectiveActive;
+    let confBlk = @confirmedBlocked;
+    let unconfBlk = @unconfirmedBlocked;
+    let anyBlk = @anyBlockActivity;
+
+    let toSpawn = cell 0i32;
+    let stallRescue = cell false;
+    let wakeIdle = cell false;
+
+    if (idleCount > 0i32) {
+        wakeIdle <- true
+    } else if (confBlk > 0i32 && effAct < coreWorkers) {
+        let def0 = i32ToInt(coreWorkers - effAct);
+        let def1 = if (def0 > qLen) qLen else def0;
+        let headroom = i32ToInt(maxWorkers - workersTotal);
+        let def2 = if (def1 > headroom) headroom else def1;
+        let maxB = i32ToInt(monMaxBatch());
+        let def3 = if (def2 > maxB) maxB else def2;
+        toSpawn <- intToI32(def3)
+    } else if (anyBlk && lastPopNs > 0 && nowNs - lastPopNs >= monStallNs() && workersTotal < maxWorkers && qLen > 0) {
+        toSpawn <- 1i32;
+        stallRescue <- true
+    };
+
+    out.to_spawn <- @toSpawn;
+    out.confirmed_blocked <- confBlk;
+    out.unconfirmed_blocked <- unconfBlk;
+    out.any_block_activity_in_stall <- anyBlk;
+    out.stall_rescue <- @stallRescue;
+    out.wake_idle <- @wakeIdle
+}
+
+def poolMonitorMain(argOpt: Option Ptr): Option Ptr = {
+    let _ = argOpt;
+    let prevStwEpoch = cell c_gc_stw_epoch();
+    let pollMs = cell 2i32;
+    let eval: Cell MonEval = __rtAlloca();
+    let reserved: Cell (Cell MonSlot) = __rtAllocaArray(4);
+
+    c_mutex_lock(muPool());
+    let done = cell false;
+    while (!@done) {
+        if (__rtAtomicLoad(gPoolShuttingDown(), ordAcquire()) != 0i32) {
+            gMonAwake() <- false;
+            done <- true
+        } else {
+            let needWait = cell true;
+            while (@needWait) {
+                let shutting = __rtAtomicLoad(gPoolShuttingDown(), ordAcquire()) != 0i32;
+                let hasQ = match @gPoolQHead() { Some(_) -> true, None -> false };
+                let atCap = @gPoolWorkersTotal() >= @gPoolMaxWorkers();
+                if (!shutting && (!hasQ || atCap)) {
+                    if (hasQ && atCap) {
+                        gPoolStatCapHits() <- @gPoolStatCapHits() + 1;
+                        if (@gPoolIdleCount() == 0i32 && @gPoolWorkersStarting() == 0i32 && @gPoolSoftDepthWaiters() > 0i32) {
+                            c_cond_broadcast(cvTaskDone())
+                        }
+                    };
+                    gMonAwake() <- false;
+                    match @gMonCv() {
+                        Some(mcv) -> c_mono_cond_wait(mcv, muPool()),
+                        None -> (),
+                    };
+                    gMonAwake() <- true;
+                    pollMs <- 2i32;
+                    prevStwEpoch <- c_gc_stw_epoch();
+                    poolResetMonitorSamplesLocked(c_time_mono_ns())
+                } else {
+                    needWait <- false
+                }
+            };
+            if (__rtAtomicLoad(gPoolShuttingDown(), ordAcquire()) != 0i32) {
+                gMonAwake() <- false;
+                done <- true
+            } else {
+                let curStwEpoch = c_gc_stw_epoch();
+                if (c_gc_stw_is_requested() || curStwEpoch != @prevStwEpoch) {
+                    prevStwEpoch <- curStwEpoch;
+                    poolResetMonitorSamplesLocked(c_time_mono_ns());
+                    pollMs <- 2i32;
+                    match @gMonCv() {
+                        Some(mcv) -> { let _ = c_mono_cond_timedwait_ms(mcv, muPool(), @pollMs); () },
+                        None -> (),
+                    }
+                } else {
+                    let nowNs = c_time_mono_ns();
+                    match @gWorkerSlots() {
+                        Some(slots) ->
+                            rt_sdr_conc_mon_eval_step(
+                                slots, @gPoolMaxWorkers(), @gPoolCoreWorkers(),
+                                @gPoolWorkersTotal(), @gPoolWorkersStarting(), @gPoolIdleCount(),
+                                @gPoolQLen(), @gPoolPopSeq(), @gPoolLastPopNs(), nowNs, eval
+                            ),
+                        None -> (),
+                    };
+                    let postStwEpoch = c_gc_stw_epoch();
+                    if (c_gc_stw_is_requested() || postStwEpoch != curStwEpoch) {
+                        prevStwEpoch <- postStwEpoch;
+                        poolResetMonitorSamplesLocked(c_time_mono_ns());
+                        pollMs <- 2i32;
+                        match @gMonCv() {
+                            Some(mcv) -> { let _ = c_mono_cond_timedwait_ms(mcv, muPool(), @pollMs); () },
+                            None -> (),
+                        }
+                    } else {
+                        if (@eval.wake_idle) {
+                            match @gPoolWorkCv() {
+                                Some(wcv) -> c_mono_cond_broadcast(wcv),
+                                None -> (),
+                            }
+                        };
+                        if (@eval.stall_rescue) {
+                            gPoolLastPopNs() <- nowNs;
+                            gPoolStatStallRescues() <- @gPoolStatStallRescues() + 1
+                        };
+                        let toSpawn = i32ToInt(@eval.to_spawn);
+                        if (toSpawn > 0) {
+                            let nres = cell 0;
+                            let k = cell 0;
+                            while (@k < toSpawn) {
+                                match poolReserveSlotLocked() {
+                                    Some(sl) -> {
+                                        __rtIndex(reserved, @nres) <- sl;
+                                        nres <- @nres + 1;
+                                        k <- @k + 1
+                                    },
+                                    None -> k <- toSpawn,
+                                }
+                            };
+                            c_mutex_unlock(muPool());
+
+                            let anyFailed = cell false;
+                            let j = cell 0;
+                            let cnt = @nres;
+                            while (@j < cnt) {
+                                let sl = @__rtIndex(reserved, @j);
+                                let shuttingNow = __rtAtomicLoad(gPoolShuttingDown(), ordAcquire()) != 0i32;
+                                let spawned =
+                                    if (shuttingNow) false
+                                    else match c_thread_spawn(__rtFnPtr(poolWorkerMain), Some(__rtCellToPtr(sl)), 1i32) {
+                                        Some(_) -> true,
+                                        None -> false,
+                                    };
+                                if (!spawned) {
+                                    anyFailed <- true;
+                                    c_mutex_lock(muPool());
+                                    poolReleaseStartingSlotLocked(sl);
+                                    gPoolStatSpawnFailures() <- @gPoolStatSpawnFailures() + 1;
+                                    c_mutex_unlock(muPool())
+                                };
+                                j <- @j + 1
+                            };
+
+                            c_mutex_lock(muPool());
+                            pollMs <- if (@anyFailed) 50i32 else 2i32
+                        } else if (@eval.unconfirmed_blocked > 0i32 || @eval.any_block_activity_in_stall || @gPoolIdleCount() > 0i32) {
+                            pollMs <- 2i32
+                        } else if (@pollMs < 10i32) {
+                            pollMs <- if (@pollMs < 5i32) 5i32 else 10i32
+                        };
+
+                        let hasQNow = match @gPoolQHead() { Some(_) -> true, None -> false };
+                        if (__rtAtomicLoad(gPoolShuttingDown(), ordAcquire()) == 0i32 && hasQNow && @gPoolWorkersTotal() < @gPoolMaxWorkers()) {
+                            match @gMonCv() {
+                                Some(mcv) -> { let _ = c_mono_cond_timedwait_ms(mcv, muPool(), @pollMs); () },
+                                None -> (),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    c_mutex_unlock(muPool());
+    None
+}
+
+def poolInitOnce(): Void = {
+    let core = rt_sdr_conc_num_cpu();
+    let maxW0 = core * 4i32;
+    let maxW1 = if (maxW0 < poolMinMaxWorkers()) poolMinMaxWorkers() else maxW0;
+    let maxW2 = if (maxW1 > poolDefaultCap()) poolDefaultCap() else maxW1;
+    let maxW3 = if (maxW2 < core) core else maxW2;
+    let maxW = match getenvLit("SIDRA_MAX_THREADS") {
+        Some(p) if (cstrNonEmpty(p)) -> {
+            let v = c_atoi(p);
+            if (v >= 1i32) {
+                let v1 = if (v < core) core else v;
+                if (v1 > poolHardCap()) poolHardCap() else v1
+            } else maxW3
+        },
+        _ -> maxW3,
+    };
+
+    let idleMs = match getenvLit("SIDRA_POOL_IDLE_MS") {
+        Some(p) if (cstrNonEmpty(p)) -> {
+            let v = c_atoll(p);
+            if (v >= 10 && v <= 600000) v else poolDefaultIdleMs()
+        },
+        _ -> poolDefaultIdleMs(),
+    };
+
+    let dummySlot: Cell MonSlot = __rtPtrToCell(__rtIntToPtr(0));
+    let dummyWait: Cell WorkerWait = __rtPtrToCell(__rtIntToPtr(0));
+    let maxWi = i32ToInt(maxW);
+    let slotsRaw = callocOrAbort(maxWi, __rtSizeOf(dummySlot), "Failed to allocate Sidra worker pool slots\n");
+    let waitsRaw = callocOrAbort(maxWi, __rtSizeOf(dummyWait), "Failed to allocate Sidra worker pool slots\n");
+    let slots: Cell MonSlot = __rtPtrToCell(slotsRaw);
+    let waits: Cell WorkerWait = __rtPtrToCell(waitsRaw);
+
+    let workCvOpt = c_mono_cond_new();
+    let monCvOpt = c_mono_cond_new();
+    match (workCvOpt, monCvOpt) {
+        (Some(_), Some(_)) -> (),
+        _ -> fatalMsg("Failed to initialize Sidra pool condition variables\n"),
+    };
+    gPoolWorkCv() <- workCvOpt;
+    gMonCv() <- monCvOpt;
+
+    c_mutex_lock(muPool());
+    gPoolCoreWorkers() <- core;
+    gPoolMaxWorkers() <- maxW;
+    gPoolIdleRetireNs() <- idleMs * 1000000;
+    gWorkerSlots() <- Some(slots);
+    gWorkerWaits() <- Some(waits);
+
+    let coreI = i32ToInt(core);
+    let coreSlotsRaw = match c_calloc(coreI, 8) {
+        Some(p) -> p,
+        None -> {
+            c_mutex_unlock(muPool());
+            c_abort();
+            __rtIntToPtr(0)
+        },
+    };
+    let coreSlots: Cell (Option (Cell MonSlot)) = __rtPtrToCell(coreSlotsRaw);
+    let i = cell 0;
+    while (@i < coreI) {
+        let k = @i;
+        __rtIndex(coreSlots, k) <- poolReserveSlotLocked();
+        i <- k + 1
+    };
+    c_mutex_unlock(muPool());
+
+    let j = cell 0;
+    while (@j < coreI) {
+        let k = @j;
+        let ok = match @__rtIndex(coreSlots, k) {
+            Some(sl) -> match c_thread_spawn(__rtFnPtr(poolWorkerMain), Some(__rtCellToPtr(sl)), 1i32) {
+                Some(_) -> true,
+                None -> false,
+            },
+            None -> false,
+        };
+        if (!ok) {
+            c_free(Some(coreSlotsRaw));
+            fatalMsg("Failed to spawn Sidra core worker thread\n")
+        };
+        j <- k + 1
+    };
+    c_free(Some(coreSlotsRaw));
+
+    if (maxW > core) {
+        c_mutex_lock(muPool());
+        gMonStarted() <- true;
+        gMonAwake() <- true;
+        c_mutex_unlock(muPool());
+        match c_thread_spawn(__rtFnPtr(poolMonitorMain), None, 1i32) {
+            Some(_) -> (),
+            None -> fatalMsg("Failed to spawn Sidra pool monitor thread\n"),
+        }
+    }
+}
+
+// ============================================================================
+// Task Spawning, Await, Self-Help & waitAny (`std.task`)
+// ============================================================================
+
+def allocEmptyTaskWithHandle(outHandle: Cell Ptr): Cell SdrTask = {
+    let dummy: Cell SdrTask = __rtPtrToCell(__rtIntToPtr(0));
+    let t: Cell SdrTask = __rtPtrToCell(concObjAlloc(KindTask, __rtSizeOf(dummy), true, outHandle));
+    t.done <- 0i32;
+    t.state <- TaskExternal;
+    regInsert(t.hdr);
+    t
+}
+
+pub extern "sdr_task_spawn" def rt_sdr_task_spawn(runner: Option Ptr, clsPtr: Option Ptr): Ptr = {
+    c_static_once(0i32, __rtFnPtr(poolInitOnce));
+    let outHandle: Cell Ptr = __rtAlloca();
+    let t = allocEmptyTaskWithHandle(outHandle);
+    t.runner <- runner;
+    t.cls_ptr <- clsPtr;
+    t.is_pool_task <- true;
+
+    c_mutex_lock(muPool());
+    poolPushLocked(t);
+    if (@gPoolIdleCount() > 0i32) {
+        match @gPoolWorkCv() {
+            Some(wcv) -> c_mono_cond_signal(wcv),
+            None -> (),
+        }
+    };
+    if (@gPoolQLen() > i32ToInt(@gPoolIdleCount()) && @gPoolWorkersTotal() < @gPoolMaxWorkers()) {
+        poolWakeMonitorLocked()
+    };
+    c_mutex_unlock(muPool());
+    keepOptPtr(clsPtr);
+    @outHandle
+}
+
+def abortHardDepthExhausted(cap: Int32): Void = {
+    c_stdio_flush(2i32);
+    writeStderrLit("Sidra runtime error: nested task self-help depth limit (");
+    writeStderrI64(i32ToInt(hardSelfHelpDepth()));
+    writeStderrLit(") exceeded at max thread cap (");
+    writeStderrI64(i32ToInt(cap));
+    writeStderrLit(") with all workers blocked\n");
+    c_abort()
+}
+
+pub extern "sdr_task_await" def rt_sdr_task_await(taskHandle: Ptr): Option Ptr = {
+    let t: Cell SdrTask = __rtPtrToCell(derefHandle(taskHandle));
+    if (__rtAtomicLoad(t.done, ordAcquire()) != 0i32) {
+        let res = @t.res_box;
+        __rtKeepAlive(taskHandle);
+        res
+    } else {
+        c_mutex_lock(muPool());
+        if (__rtAtomicLoad(t.done, ordAcquire()) != 0i32) {
+            let res = @t.res_box;
+            c_mutex_unlock(muPool());
+            __rtKeepAlive(taskHandle);
+            res
+        } else if (@tlsIsPoolWorker() && isTaskQueued(@t.state) && @tlsSelfHelpDepth() < maxSelfHelpDepth()) {
+            poolUnlinkLocked(t);
+            t.state <- TaskRunning;
+            t.active_refs <- @t.active_refs + 1i32;
+            c_mutex_unlock(muPool());
+
+            tlsSelfHelpDepth() <- @tlsSelfHelpDepth() + 1i32;
+            executeTask(t);
+            tlsSelfHelpDepth() <- @tlsSelfHelpDepth() - 1i32;
+
+            c_mutex_lock(muPool());
+            let res = @t.res_box;
+            t.active_refs <- @t.active_refs - 1i32;
+            c_mutex_unlock(muPool());
+            __rtKeepAlive(taskHandle);
+            res
+        } else {
+            t.active_refs <- @t.active_refs + 1i32;
+            t.waiting_readers <- @t.waiting_readers + 1i32;
+            gPoolActiveWaiters() <- @gPoolActiveWaiters() + 1i32;
+            match @tlsWorkerWait() {
+                Some(tw) -> {
+                    tw.kind <- WaitAwait;
+                    tw.await_task <- Some(t);
+                    tw.self_help_depth <- @tlsSelfHelpDepth()
+                },
+                None -> (),
+            };
+            let countedSoft = cell false;
+            let countedHard = cell false;
+            let selfHelped = cell false;
+            let resultOpt: Cell (Option Ptr) = cell None;
+
+            while (!@selfHelped && __rtAtomicLoad(t.done, ordAcquire()) == 0i32) {
+                let atCapNoSpare =
+                    @gPoolWorkersTotal() >= @gPoolMaxWorkers()
+                    && @gPoolIdleCount() == 0i32
+                    && @gPoolWorkersStarting() == 0i32;
+                if (@tlsIsPoolWorker() && isTaskQueued(@t.state) && atCapNoSpare && @tlsSelfHelpDepth() < hardSelfHelpDepth()) {
+                    if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
+                    if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
+                    match @tlsWorkerWait() {
+                        Some(tw) -> {
+                            tw.kind <- WaitNone;
+                            tw.await_task <- None
+                        },
+                        None -> (),
+                    };
+                    gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
+                    t.waiting_readers <- @t.waiting_readers - 1i32;
+                    poolUnlinkLocked(t);
+                    t.state <- TaskRunning;
+                    c_mutex_unlock(muPool());
+
+                    tlsSelfHelpDepth() <- @tlsSelfHelpDepth() + 1i32;
+                    executeTask(t);
+                    tlsSelfHelpDepth() <- @tlsSelfHelpDepth() - 1i32;
+
+                    c_mutex_lock(muPool());
+                    resultOpt <- @t.res_box;
+                    t.active_refs <- @t.active_refs - 1i32;
+                    c_mutex_unlock(muPool());
+                    selfHelped <- true
+                } else {
+                    let wantSoft = @tlsIsPoolWorker() && isTaskQueued(@t.state) && @tlsSelfHelpDepth() < hardSelfHelpDepth();
+                    let wantHard = @tlsIsPoolWorker() && isTaskQueued(@t.state) && @tlsSelfHelpDepth() >= hardSelfHelpDepth();
+                    if (wantSoft != @countedSoft) {
+                        if (wantSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() + 1i32
+                        else gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
+                        countedSoft <- wantSoft
+                    };
+                    if (wantHard != @countedHard) {
+                        if (wantHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() + 1i32
+                        else gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
+                        countedHard <- wantHard
+                    };
+                    if (@gPoolHardDepthWaiters() > 0i32 && atCapNoSpare) {
+                        match poolCheckHardDepthExhaustedLocked() {
+                            ExhaustWakeSoft -> c_cond_broadcast(cvTaskDone()),
+                            ExhaustConfirmed -> {
+                                let cap = @gPoolMaxWorkers();
+                                if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
+                                if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
+                                match @tlsWorkerWait() {
+                                    Some(tw) -> {
+                                        tw.kind <- WaitNone;
+                                        tw.await_task <- None
+                                    },
+                                    None -> (),
+                                };
+                                gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
+                                t.waiting_readers <- @t.waiting_readers - 1i32;
+                                t.active_refs <- @t.active_refs - 1i32;
+                                c_mutex_unlock(muPool());
+                                abortHardDepthExhausted(cap)
+                            },
+                            ExhaustNo -> (),
+                        }
+                    };
+                    if (isTaskQueued(@t.state)) {
+                        if (@gPoolIdleCount() > 0i32) {
+                            match @gPoolWorkCv() {
+                                Some(wcv) -> c_mono_cond_signal(wcv),
+                                None -> (),
+                            }
+                        } else if (@gPoolWorkersTotal() < @gPoolMaxWorkers()) {
+                            poolWakeMonitorLocked()
+                        }
+                    };
+                    condWaitGcSafe(cvTaskDone(), muPool())
+                }
+            };
+
+            if (@selfHelped) {
+                __rtKeepAlive(taskHandle);
+                @resultOpt
+            } else {
+                let res = @t.res_box;
+                if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
+                if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
+                match @tlsWorkerWait() {
+                    Some(tw) -> {
+                        tw.kind <- WaitNone;
+                        tw.await_task <- None
+                    },
+                    None -> (),
+                };
+                gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
+                t.waiting_readers <- @t.waiting_readers - 1i32;
+                t.active_refs <- @t.active_refs - 1i32;
+                c_mutex_unlock(muPool());
+                __rtKeepAlive(taskHandle);
+                res
+            }
+        }
+    }
+}
+
+pub extern "sdr_task_is_ready" def rt_sdr_task_is_ready(taskHandle: Ptr): Int32 = {
+    let t: Cell SdrTask = __rtPtrToCell(derefHandle(taskHandle));
+    let ready = if (__rtAtomicLoad(t.done, ordAcquire()) != 0i32) 1i32 else 0i32;
+    __rtKeepAlive(taskHandle);
+    ready
+}
+
+pub extern "sdr_task_wait_any64" def rt_sdr_task_wait_any64(mutArrPtr: Ptr, count: Int, timeoutMs: Int): Void = {
+    let c32 = if (count > 2147483647) 2147483647i32 else if (count < 0) 0i32 else intToI32(count);
+    let t32 = if (timeoutMs > 2147483647) 2147483647i32 else if (timeoutMs < -1) -1i32 else intToI32(timeoutMs);
+    let arrHdr: Cell ArrLenHdr = __rtPtrToCell(mutArrPtr);
+    let n = intToI32(@arrHdr.len);
+    let handles: Cell Ptr = __rtPtrToCell(__rtIntToPtr(__rtPtrToInt(mutArrPtr) + 8));
+
+    if (n <= 0i32 || c32 <= 0i32) {
+        __rtKeepAlive(mutArrPtr)
+    } else {
+        let ni = i32ToInt(n);
+        let target = if (c32 < n) c32 else n;
+        let hasDeadline = t32 >= 0i32;
+        let deadlineNs = if (hasDeadline) c_time_mono_ns() + i32ToInt(t32) * 1000000 else 0;
+
+        let twOpt = @tlsWorkerWait();
+        let registerWorkerWait = match twOpt { Some(_) -> !hasDeadline, None -> false };
+        let stackTasks: Cell (Cell SdrTask) = __rtAllocaArray(16);
+        let heapTasks: Cell (Option Ptr) = __rtAlloca();
+        heapTasks <- None;
+        let waitTasks: Cell (Option (Cell (Cell SdrTask))) = __rtAlloca();
+        waitTasks <- None;
+
+        if (registerWorkerWait) {
+            let wt: Cell (Cell SdrTask) =
+                if (ni <= 16) stackTasks
+                else match c_malloc(ni * 8) {
+                    Some(p) -> {
+                        heapTasks <- Some(p);
+                        __rtPtrToCell(p)
+                    },
+                    None -> {
+                        fatalMsg("Sidra runtime error: failed to allocate waitAny task snapshot\n");
+                        stackTasks
+                    },
+                };
+            let i = cell 0;
+            while (@i < ni) {
+                let k = @i;
+                let h = @__rtIndex(handles, k);
+                __rtIndex(wt, k) <- __rtPtrToCell(derefHandle(h));
+                i <- k + 1
+            };
+            waitTasks <- Some(wt)
+        };
+
+        c_mutex_lock(muPool());
+        gWaitAnyWaiters() <- @gWaitAnyWaiters() + 1i32;
+        gPoolActiveWaiters() <- @gPoolActiveWaiters() + 1i32;
+        if (registerWorkerWait) {
+            match (@waitTasks, twOpt) {
+                (Some(wt), Some(tw)) -> {
+                    let i = cell 0;
+                    while (@i < ni) {
+                        let k = @i;
+                        let tk = @__rtIndex(wt, k);
+                        tk.active_refs <- @tk.active_refs + 1i32;
+                        i <- k + 1
+                    };
+                    tw.kind <- WaitAnyUntimed;
+                    tw.wait_any_tasks <- Some(wt);
+                    tw.wait_any_n <- n;
+                    tw.wait_any_target <- target
+                },
+                _ -> (),
+            }
+        };
+
+        let loopDone = cell false;
+        while (!@loopDone) {
+            let readyCnt = cell 0i32;
+            let i = cell 0;
+            while (@i < ni) {
+                let k = @i;
+                let ti: Cell SdrTask = match @waitTasks {
+                    Some(wt) if (registerWorkerWait) -> @__rtIndex(wt, k),
+                    _ -> __rtPtrToCell(derefHandle(@__rtIndex(handles, k))),
+                };
+                if (__rtAtomicLoad(ti.done, ordAcquire()) != 0i32) {
+                    readyCnt <- @readyCnt + 1i32
+                };
+                i <- k + 1
+            };
+            if (@readyCnt >= target || (hasDeadline && t32 == 0i32)) {
+                loopDone <- true
+            } else if (!hasDeadline) {
+                if (registerWorkerWait && @gPoolHardDepthWaiters() > 0i32) {
+                    match poolCheckHardDepthExhaustedLocked() {
+                        ExhaustWakeSoft -> c_cond_broadcast(cvTaskDone()),
+                        ExhaustConfirmed -> {
+                            let cap = @gPoolMaxWorkers();
+                            match (@waitTasks, twOpt) {
+                                (Some(wt), Some(tw)) -> {
+                                    tw.kind <- WaitNone;
+                                    tw.wait_any_tasks <- None;
+                                    tw.wait_any_n <- 0i32;
+                                    tw.wait_any_target <- 0i32;
+                                    let j = cell 0;
+                                    while (@j < ni) {
+                                        let tk = @__rtIndex(wt, @j);
+                                        tk.active_refs <- @tk.active_refs - 1i32;
+                                        j <- @j + 1
+                                    }
+                                },
+                                _ -> (),
+                            };
+                            gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
+                            gWaitAnyWaiters() <- @gWaitAnyWaiters() - 1i32;
+                            c_mutex_unlock(muPool());
+                            c_free(@heapTasks);
+                            abortHardDepthExhausted(cap)
+                        },
+                        ExhaustNo -> (),
+                    }
+                };
+                condWaitGcSafe(cvWaitAny(), muPool())
+            } else {
+                let remNs = deadlineNs - c_time_mono_ns();
+                if (remNs <= 0) {
+                    loopDone <- true
+                } else {
+                    let waitMs64 = (remNs + 999999) / 1000000;
+                    let waitMs = if (waitMs64 > 2147483647) 2147483647i32 else intToI32(waitMs64);
+                    if (condTimedwaitMsGcSafe(cvWaitAny(), muPool(), waitMs)) {
+                        loopDone <- true
+                    }
+                }
+            }
+        };
+
+        if (registerWorkerWait) {
+            match (@waitTasks, twOpt) {
+                (Some(wt), Some(tw)) -> {
+                    tw.kind <- WaitNone;
+                    tw.wait_any_tasks <- None;
+                    tw.wait_any_n <- 0i32;
+                    tw.wait_any_target <- 0i32;
+                    let j = cell 0;
+                    while (@j < ni) {
+                        let tk = @__rtIndex(wt, @j);
+                        tk.active_refs <- @tk.active_refs - 1i32;
+                        j <- @j + 1
+                    }
+                },
+                _ -> (),
+            }
+        };
+        gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
+        gWaitAnyWaiters() <- @gWaitAnyWaiters() - 1i32;
+        c_mutex_unlock(muPool());
+        c_free(@heapTasks);
+        __rtKeepAlive(mutArrPtr)
+    }
+}
+
+// ============================================================================
+// GC-Safe Sleep & Data-Parallel Array Tabulation
+// ============================================================================
+
+pub extern "sdr_conc_sleep_ms64" def rt_sdr_conc_sleep_ms64(ms: Int): Void = {
+    if (ms > 0) {
+        c_gc_enter_blocking_capture();
+        c_sys_sleep_ms(ms);
+        c_gc_leave_blocking()
+    }
+}
+
+pub extern "sdr_conc_sleep_ms" def rt_sdr_conc_sleep_ms(ms: Int32): Void = {
+    if (ms > 0i32) {
+        if (c_gc_thread_is_blocking()) {
+            c_sys_sleep_ms(i32ToInt(ms))
+        } else {
+            rt_sdr_conc_sleep_ms64(i32ToInt(ms))
+        }
+    }
+}
+
+def tabulateWorkerEntry64(argOpt: Option Ptr): Option Ptr = match argOpt {
+    None -> None,
+    Some(argRaw) -> {
+        let arg: Cell TabulateArg = __rtPtrToCell(argRaw);
+        c_gc_thread_attach(__rtFrameAddr());
+        callTabulateChunk(@arg.chunk_fn, @arg.arr_ptr, @arg.lo, @arg.hi, @arg.cls_ptr);
+        c_gc_thread_detach();
+        None
+    },
+}
+
+pub extern "sdr_conc_par_tabulate64" def rt_sdr_conc_par_tabulate64(
+    arrPtr: Ptr,
+    n: Int,
+    chunkFnOpt: Option Ptr,
+    clsPtr: Option Ptr
+): Void = match chunkFnOpt {
+    None -> (),
+    Some(chunkFn) ->
+        if (n <= 0) ()
+        else if (n < 64) {
+            callTabulateChunk(chunkFn, arrPtr, 0, n, clsPtr)
+        } else {
+            let w0 = i32ToInt(rt_sdr_conc_num_cpu());
+            if (w0 <= 1) {
+                callTabulateChunk(chunkFn, arrPtr, 0, n, clsPtr)
+            } else {
+                let w1 = if (w0 > 32) 32 else w0;
+                let workers = if (w1 > n) n else w1;
+                let spawned = workers - 1;
+                let tids: Cell (Option Ptr) = __rtAllocaArray(32);
+                let args: Cell TabulateArg = __rtAllocaArray(32);
+                let chunk = (n + workers - 1) / workers;
+                let launched: Cell Int = __rtAlloca();
+                launched <- 0;
+
+                let w: Cell Int = __rtAlloca();
+                w <- 0;
+                while (@w < spawned) {
+                    let lo = @w * chunk;
+                    if (lo >= n) {
+                        w <- spawned
+                    } else {
+                        let hi0 = lo + chunk;
+                        let hi = if (hi0 > n) n else hi0;
+                        let idx = @launched;
+                        let a = __rtIndex(args, idx);
+                        a.arr_ptr <- arrPtr;
+                        a.lo <- lo;
+                        a.hi <- hi;
+                        a.chunk_fn <- chunkFn;
+                        a.cls_ptr <- clsPtr;
+                        match c_thread_spawn(__rtFnPtr(tabulateWorkerEntry64), Some(__rtCellToPtr(a)), 0i32) {
+                            Some(tid) -> {
+                                __rtIndex(tids, idx) <- Some(tid);
+                                launched <- idx + 1
+                            },
+                            None -> callTabulateChunk(chunkFn, arrPtr, lo, hi, clsPtr),
+                        };
+                        w <- @w + 1
+                    }
+                };
+
+                let tailLo = spawned * chunk;
+                if (tailLo < n) {
+                    callTabulateChunk(chunkFn, arrPtr, tailLo, n, clsPtr)
+                };
+
+                c_gc_enter_blocking_capture();
+                let i: Cell Int = __rtAlloca();
+                i <- 0;
+                let totalL = @launched;
+                while (@i < totalL) {
+                    match @__rtIndex(tids, @i) {
+                        Some(tid) -> c_thread_join(tid),
+                        None -> (),
+                    };
+                    i <- @i + 1
+                };
+                c_gc_leave_blocking();
+
+                __rtKeepAlive(arrPtr);
+                keepOptPtr(clsPtr)
+            }
+        },
+}
+
+// ============================================================================
+// Stateful Thread-Pinned Actors (`std.actor`)
+// ============================================================================
+
+def actorThreadMain(argOpt: Option Ptr): Option Ptr = match argOpt {
+    None -> None,
+    Some(argRaw) -> {
+        let a: Cell SdrActor = __rtPtrToCell(argRaw);
+        c_gc_thread_attach(__rtFrameAddr());
+
+        let stBox = match @a.init_runner {
+            Some(rfn) -> callThunkRunner(rfn, @a.init_cls),
+            None -> None,
+        };
+        c_mutex_lock(@a.mu);
+        a.state_box <- stBox;
+        a.init_cls <- None;
+
+        let stopped = cell false;
+        while (!@stopped) {
+            match @a.q_head {
+                Some(msg) -> {
+                    let nextMsg = @msg.next;
+                    a.q_head <- nextMsg;
+                    match nextMsg {
+                        None -> a.q_tail <- None,
+                        Some(_) -> (),
+                    };
+                    c_mutex_unlock(@a.mu);
+
+                    let resBox = match @msg.runner {
+                        Some(rfn) -> callActorRunner(rfn, @a.state_box, @msg.handler_cls),
+                        None -> None,
+                    };
+                    match @msg.reply_task {
+                        Some(rt) -> taskComplete(rt, resBox),
+                        None -> (),
+                    };
+                    c_free(Some(__rtCellToPtr(msg)));
+
+                    c_mutex_lock(@a.mu)
+                },
+                None ->
+                    if (@a.stop_requested) {
+                        stopped <- true
+                    } else {
+                        condWaitGcSafe(@a.cv, @a.mu)
+                    },
+            }
+        };
+
+        a.hdr.pinned_active <- false;
+        c_mutex_unlock(@a.mu);
+        c_gc_thread_detach();
+        None
+    },
+}
+
+pub extern "sdr_actor_spawn" def rt_sdr_actor_spawn(initRunner: Option Ptr, initCls: Option Ptr): Ptr = {
+    let outHandle: Cell Ptr = __rtAlloca();
+    let dummy: Cell SdrActor = __rtPtrToCell(__rtIntToPtr(0));
+    let a: Cell SdrActor = __rtPtrToCell(concObjAlloc(KindActor, __rtSizeOf(dummy), true, outHandle));
+    a.mu <- c_mutex_new();
+    a.cv <- c_cond_new();
+    a.init_runner <- initRunner;
+    a.init_cls <- initCls;
+    regInsert(a.hdr);
+
+    match c_thread_spawn(__rtFnPtr(actorThreadMain), Some(__rtCellToPtr(a)), 0i32) {
+        Some(tid) -> a.tid <- Some(tid),
+        None -> fatalMsg("Failed to spawn Sidra actor thread\n"),
+    };
+    keepOptPtr(initCls);
+    @outHandle
+}
+
+def actorEnqueueMsg(
+    a: Cell SdrActor,
+    runner: Option Ptr,
+    handlerCls: Option Ptr,
+    replyTask: Option (Cell SdrTask)
+): Void = {
+    let dummy: Cell ActorMsg = __rtPtrToCell(__rtIntToPtr(0));
+    let msg: Cell ActorMsg = __rtPtrToCell(callocOrAbort(1, __rtSizeOf(dummy), "Sidra runtime error: out of memory allocating actor message\n"));
+    msg.runner <- runner;
+    msg.handler_cls <- handlerCls;
+    msg.reply_task <- replyTask;
+
+    c_mutex_lock(@a.mu);
+    match @a.q_tail {
+        None -> {
+            a.q_head <- Some(msg);
+            a.q_tail <- Some(msg)
+        },
+        Some(tl) -> {
+            tl.next <- Some(msg);
+            a.q_tail <- Some(msg)
+        },
+    };
+    c_cond_signal(@a.cv);
+    c_mutex_unlock(@a.mu)
+}
+
+pub extern "sdr_actor_call" def rt_sdr_actor_call(
+    actorHandle: Ptr,
+    runner: Option Ptr,
+    handlerCls: Option Ptr
+): Ptr = {
+    let outHandle: Cell Ptr = __rtAlloca();
+    let reply = allocEmptyTaskWithHandle(outHandle);
+    let a: Cell SdrActor = __rtPtrToCell(derefHandle(actorHandle));
+    actorEnqueueMsg(a, runner, handlerCls, Some(reply));
+    __rtKeepAlive(actorHandle);
+    keepOptPtr(handlerCls);
+    @outHandle
+}
+
+pub extern "sdr_actor_send" def rt_sdr_actor_send(
+    actorHandle: Ptr,
+    runner: Option Ptr,
+    handlerCls: Option Ptr
+): Void = {
+    let a: Cell SdrActor = __rtPtrToCell(derefHandle(actorHandle));
+    actorEnqueueMsg(a, runner, handlerCls, None);
+    __rtKeepAlive(actorHandle);
+    keepOptPtr(handlerCls)
+}
+
+pub extern "sdr_actor_stop" def rt_sdr_actor_stop(actorHandle: Ptr): Void = {
+    let a: Cell SdrActor = __rtPtrToCell(derefHandle(actorHandle));
+    c_mutex_lock(@a.mu);
+    if (@a.joined) {
+        c_mutex_unlock(@a.mu)
+    } else {
+        a.stop_requested <- true;
+        a.joined <- true;
+        c_cond_broadcast(@a.cv);
+        let tidOpt = @a.tid;
+        a.tid <- None;
+        c_mutex_unlock(@a.mu);
+
+        c_gc_enter_blocking_capture();
+        match tidOpt {
+            Some(tid) -> c_thread_join(tid),
+            None -> (),
+        };
+        c_gc_leave_blocking();
+        __rtKeepAlive(actorHandle)
+    }
+}
+
+// ============================================================================
+// Stop-The-World GC Root Tracing & Unreachable Handle Cleanup
+// (Called exclusively during STW when all mutator threads are parked)
+// ============================================================================
+
+def concHdrIsPinned(cur: Cell ConcHdr): Bool =
+    if (@cur.pinned_active) true
+    else match @cur.kind {
+        KindTask -> {
+            let t: Cell SdrTask = __rtPtrToCell(__rtCellToPtr(cur));
+            @t.active_refs > 0i32
+        },
+        _ -> false,
+    }
+
+def markOptPtr(pOpt: Option Ptr, progress: Cell Bool): Void = match pOpt {
+    Some(p) -> if (c_gc_mark_ptr(p)) progress <- true,
+    None -> (),
+}
+
+pub extern "sdr_conc_mark_roots" def rt_sdr_conc_mark_roots(): Void = {
+    let progress: Cell Bool = __rtAlloca();
+    progress <- true;
+    let curOpt: Cell (Option (Cell ConcHdr)) = __rtAlloca();
+    let msgOpt: Cell (Option (Cell ActorMsg)) = __rtAlloca();
+    while (@progress) {
+        progress <- false;
+        curOpt <- @gRegHead();
+        while (match @curOpt { Some(_) -> true, None -> false }) {
+            match @curOpt {
+                Some(cur) -> {
+                    let pinned = concHdrIsPinned(cur);
+                    if (pinned) {
+                        markOptPtr(@cur.gc_handle, progress)
+                    };
+                    let marked =
+                        if (pinned) true
+                        else match @cur.gc_handle {
+                            Some(h) -> c_gc_is_obj_marked(h),
+                            None -> false,
+                        };
+                    if (marked) {
+                        match @cur.kind {
+                            KindMVar -> {
+                                let m: Cell SdrMVar = __rtPtrToCell(__rtCellToPtr(cur));
+                                if (@m.is_full) {
+                                    markOptPtr(@m.val_box, progress)
+                                }
+                            },
+                            KindChan -> {
+                                let ch: Cell SdrChan = __rtPtrToCell(__rtCellToPtr(cur));
+                                match @ch.buf {
+                                    Some(buf) -> {
+                                        let n = @ch.len;
+                                        let hd = @ch.head;
+                                        let cap = @ch.buf_cap;
+                                        let i = cell 0;
+                                        while (@i < n) {
+                                            let k = @i;
+                                            let idx = (hd + k) % cap;
+                                            markOptPtr(@__rtIndex(buf, idx), progress);
+                                            i <- k + 1
+                                        }
+                                    },
+                                    None -> (),
+                                }
+                            },
+                            KindTask -> {
+                                let t: Cell SdrTask = __rtPtrToCell(__rtCellToPtr(cur));
+                                markOptPtr(@t.cls_ptr, progress);
+                                markOptPtr(@t.res_box, progress)
+                            },
+                            KindActor -> {
+                                let a: Cell SdrActor = __rtPtrToCell(__rtCellToPtr(cur));
+                                markOptPtr(@a.init_cls, progress);
+                                markOptPtr(@a.state_box, progress);
+                                msgOpt <- @a.q_head;
+                                while (match @msgOpt { Some(_) -> true, None -> false }) {
+                                    match @msgOpt {
+                                        Some(msg) -> {
+                                            markOptPtr(@msg.handler_cls, progress);
+                                            match @msg.reply_task {
+                                                Some(rt) -> markOptPtr(@rt.hdr.gc_handle, progress),
+                                                None -> (),
+                                            };
+                                            msgOpt <- @msg.next
+                                        },
+                                        None -> (),
+                                    }
+                                }
+                            },
+                        }
+                    };
+                    curOpt <- @cur.next
+                },
+                None -> (),
+            }
+        }
+    }
+}
+
+pub extern "sdr_conc_sweep_unreachable" def rt_sdr_conc_sweep_unreachable(): Void = {
+    let curOpt: Cell (Option (Cell ConcHdr)) = __rtAlloca();
+    curOpt <- @gRegHead();
+    while (match @curOpt { Some(_) -> true, None -> false }) {
+        match @curOpt {
+            Some(cur) -> {
+                let nextOpt = @cur.next;
+                let isMarked = match @cur.gc_handle {
+                    Some(h) -> c_gc_is_obj_marked(h),
+                    None -> false,
+                };
+                if (!concHdrIsPinned(cur) && !isMarked) {
+                    dlistUnlink(gRegHead(), None, cur);
+                    match @cur.kind {
+                        KindMVar -> {
+                            let m: Cell SdrMVar = __rtPtrToCell(__rtCellToPtr(cur));
+                            c_mutex_free(@m.mu);
+                            c_cond_free(@m.full_cv);
+                            c_cond_free(@m.empty_cv);
+                            c_free(Some(__rtCellToPtr(m)))
+                        },
+                        KindChan -> {
+                            let ch: Cell SdrChan = __rtPtrToCell(__rtCellToPtr(cur));
+                            c_mutex_free(@ch.mu);
+                            c_cond_free(@ch.not_empty_cv);
+                            c_cond_free(@ch.not_full_cv);
+                            match @ch.buf {
+                                Some(b) -> c_free(Some(__rtCellToPtr(b))),
+                                None -> (),
+                            };
+                            c_free(Some(__rtCellToPtr(ch)))
+                        },
+                        KindTask -> {
+                            c_free(Some(__rtCellToPtr(cur)))
+                        },
+                        KindActor -> {
+                            let a: Cell SdrActor = __rtPtrToCell(__rtCellToPtr(cur));
+                            if (!@a.joined) {
+                                match @a.tid {
+                                    Some(tid) -> c_thread_detach(tid),
+                                    None -> (),
+                                }
+                            };
+                            c_mutex_free(@a.mu);
+                            c_cond_free(@a.cv);
+                            c_free(Some(__rtCellToPtr(a)))
+                        },
+                    }
+                };
+                curOpt <- nextOpt
+            },
+            None -> (),
+        }
+    }
+}

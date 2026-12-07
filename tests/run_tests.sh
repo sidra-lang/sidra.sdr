@@ -23579,7 +23579,64 @@ if [ "$T89_NEG14_RC" -eq 0 ] || ! printf '%s' "$T89_NEG14" | grep -q "reserved c
     exit 1
 fi
 
-echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr verified"
+# 89u. Phase 2 freestanding intrinsics: `__rtFnPtr` + `extern ptr` + `__rtKeepAlive` (zero deprecation warnings, zero GC hooks)
+cat > "$T89_DIR/fnptr_keep.sdr" << 'EOF'
+extern ptr def callCb(fn: CFnPtr (Int -> Int), x: Int): Int
+def addTen(x: Int): Int = x + 10
+pub extern "t89_fnptr_keep" def t89_fnptr_keep(p: Ptr, x: Int): Int = {
+    let cb = __rtFnPtr(addTen);
+    let r = callCb(cb, x);
+    __rtKeepAlive(p);
+    r
+}
+EOF
+T89_FNPTR_WARN="$("$SIDRA_BIN" check --freestanding "$T89_DIR/fnptr_keep.sdr" 2>&1)"
+if printf '%s' "$T89_FNPTR_WARN" | grep -q "warning"; then
+    echo "FAIL [t89_fnptr_no_warn]: unexpected warning for __rtFnPtr: $T89_FNPTR_WARN" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --freestanding -e "$T89_DIR/fnptr_keep.sdr" -o "$T89_DIR/fnptr_keep.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/fnptr_keep.ll" -o "$T89_DIR/fnptr_keep.o"
+
+# 89v. Negative: `__rtKeepAlive` rejects non-pointer types cleanly before Clang
+cat > "$T89_DIR/neg_keepalive_int.sdr" << 'EOF'
+pub extern "t89_bad_keep" def t89_bad_keep(x: Int): Void = __rtKeepAlive(x)
+EOF
+set +e
+T89_NEG15="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_keepalive_int.sdr" -o "$T89_DIR/neg_keepalive_int.ll" 2>&1)"
+T89_NEG15_RC=$?
+set -e
+if [ "$T89_NEG15_RC" -eq 0 ] || ! printf '%s' "$T89_NEG15" | grep -q "requires a pointer-typed value"; then
+    echo "FAIL [t89_neg_keepalive_int]: expected pointer-typed error, got rc=$T89_NEG15_RC: $T89_NEG15" >&2
+    exit 1
+fi
+
+# 89w. Explicit `extern "gc_alloc_atomic"` allowed in freestanding, while implicit heap `cell` still rejected
+cat > "$T89_DIR/explicit_gc_ok.sdr" << 'EOF'
+extern "gc_alloc_atomic" def c_gc_alloc_atomic(sz: Int): Ptr
+pub extern "t89_explicit_gc" def t89_explicit_gc(): Ptr = c_gc_alloc_atomic(8)
+EOF
+"$SIDRA_BIN" --freestanding -e "$T89_DIR/explicit_gc_ok.sdr" -o "$T89_DIR/explicit_gc_ok.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/explicit_gc_ok.ll" -o "$T89_DIR/explicit_gc_ok.o"
+
+cat > "$T89_DIR/explicit_gc_plus_implicit.sdr" << 'EOF'
+extern "gc_alloc_atomic" def c_gc_alloc_atomic(sz: Int): Ptr
+pub extern "t89_bad_mix" def t89_bad_mix(): Cell Int = {
+    let _ = c_gc_alloc_atomic(8);
+    let c = cell 1;
+    c
+}
+EOF
+set +e
+T89_NEG16="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/explicit_gc_plus_implicit.sdr" -o "$T89_DIR/explicit_gc_plus_implicit.ll" 2>&1)"
+T89_NEG16_RC=$?
+set -e
+if [ "$T89_NEG16_RC" -eq 0 ] || ! printf '%s' "$T89_NEG16" | grep -q "forbids heap-allocated 'cell'"; then
+    echo "FAIL [t89_neg_mix_implicit]: implicit heap cell must still be rejected even with explicit extern, got rc=$T89_NEG16_RC: $T89_NEG16" >&2
+    exit 1
+fi
+
+echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
