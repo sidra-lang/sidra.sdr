@@ -1366,6 +1366,21 @@ pub data BindingStorage { GcStorage, StackStorage(String), ScratchStorage(String
 
 pub data LoweredBytes { lbPtr: String, lbReleaseCond: Option String }
 
+pub data StructTypePool {
+    StructTypePool {
+        stpMap: Map String String,
+        stpCnt: Cell Int,
+        stpDecls: Bytes,
+    },
+}
+
+pub def newStructTypePool(): StructTypePool =
+    StructTypePool {
+        stpMap: mapNew(),
+        stpCnt: cell 0,
+        stpDecls: bytesNew(),
+    }
+
 pub data FnEmitCtx {
     MkFnEmitCtx {
         fcName: String,
@@ -1390,6 +1405,8 @@ pub data FnEmitCtx {
         fcCurSpan: Cell Span,
         fcVerifiedSafe: Bool,
         fcHasAllocaAddr: Cell Bool,
+        fcStructTypes: Option StructTypePool,
+        fcSharedMatchFailBlk: Cell Int,
     },
 }
 
@@ -1450,6 +1467,7 @@ pub data ModEmitCtx {
         mcUsedGlobalList: Cell (List String),
         mcUsedExternSet: Map String Bool,
         mcUsedExternList: Cell (List String),
+        mcStructTypes: StructTypePool,
     },
 }
 
@@ -2545,7 +2563,8 @@ def buildFnEmitCtx(
     diFileId: Int,
     defLine: Int,
     curLocId: Int,
-    curSpan: Span
+    curSpan: Span,
+    structTypes: Option StructTypePool
 ): FnEmitCtx = {
     let blks: Vec BasicBlockBuf = vecNew();
     let entryBb = MkBlockBuf { bbLabel: "entry", bbInstrs: bytesNew(), bbTerm: cell false };
@@ -2573,11 +2592,13 @@ def buildFnEmitCtx(
         fcCurSpan: cell curSpan,
         fcVerifiedSafe: mapContains(@gVerifiedSafeFns, fnName),
         fcHasAllocaAddr: cell false,
+        fcStructTypes: structTypes,
+        fcSharedMatchFailBlk: cell (-1),
     }
 }
 
 pub def newFnEmitCtx(fnName: String): FnEmitCtx =
-    buildFnEmitCtx(fnName, None, false, -1, 0, -1, 1, -1, emptySpan())
+    buildFnEmitCtx(fnName, None, false, -1, 0, -1, 1, -1, emptySpan(), None)
 
 def dbgGetOrCreatePrologueLoc(mctx: ModEmitCtx, scopeId: Int): Int = {
     let key = intToStr(scopeId) + ":0:0";
@@ -2594,11 +2615,11 @@ def dbgGetOrCreatePrologueLoc(mctx: ModEmitCtx, scopeId: Int): Int = {
 
 pub def newFnEmitCtxDebug(mctx: ModEmitCtx, fnName: String, displayName: String, linkageName: String, sp: Span): FnEmitCtx = {
     let scopes = mapGet(mctx.mcEscape.escFnScopedAllocs, fnName);
-    if (!mctx.mcDebug) buildFnEmitCtx(fnName, scopes, false, -1, 0, -1, 1, -1, emptySpan())
+    if (!mctx.mcDebug) buildFnEmitCtx(fnName, scopes, false, -1, 0, -1, 1, -1, emptySpan(), Some(mctx.mcStructTypes))
     else {
         let (spId, diFileId, defLine) = dbgCreateSubprogram(mctx, displayName, linkageName, sp);
         let prologueLoc = dbgGetOrCreatePrologueLoc(mctx, spId);
-        buildFnEmitCtx(fnName, scopes, true, spId, sp.fileId, diFileId, defLine, prologueLoc, sp)
+        buildFnEmitCtx(fnName, scopes, true, spId, sp.fileId, diFileId, defLine, prologueLoc, sp, Some(mctx.mcStructTypes))
     }
 }
 
@@ -2692,12 +2713,33 @@ pub def emitExternCallAssign(fctx: FnEmitCtx, rhs: String, tagComment: String): 
     reg
 }
 
+def internLlvmStructType(fctx: FnEmitCtx, llvmTy: String): String =
+    if (strLen(llvmTy) <= 18 || strByteAt(llvmTy, 0) != 123) llvmTy
+    else match fctx.fcStructTypes {
+        None -> llvmTy,
+        Some(stp) -> match mapGet(stp.stpMap, llvmTy) {
+            Some(nm) -> nm,
+            None -> {
+                let id = @stp.stpCnt;
+                stp.stpCnt <- id + 1;
+                let nm = "%st." + intToStr(id);
+                mapInsert(stp.stpMap, llvmTy, nm);
+                bytesPushStr(stp.stpDecls, nm);
+                bytesPushStr(stp.stpDecls, " = type ");
+                bytesPushStr(stp.stpDecls, llvmTy);
+                bytesPushByte(stp.stpDecls, 10);
+                nm
+            },
+        },
+    }
+
 pub def emitEntryAlloca(fctx: FnEmitCtx, llvmTy: String): String = {
     let reg = freshReg(fctx);
+    let tyRef = internLlvmStructType(fctx, llvmTy);
     bytesPushStr(fctx.fcAllocas, "  ");
     bytesPushStr(fctx.fcAllocas, reg);
     bytesPushStr(fctx.fcAllocas, " = alloca ");
-    bytesPushStr(fctx.fcAllocas, llvmTy);
+    bytesPushStr(fctx.fcAllocas, tyRef);
     bytesPushByte(fctx.fcAllocas, 10);
     reg
 }
@@ -2709,10 +2751,33 @@ pub def emitCondBr(fctx: FnEmitCtx, condVal: String, thenBlk: Int, elseBlk: Int)
     emitTermLine(fctx, "br i1 " + condVal + ", label %" + blockLabel(fctx, thenBlk) + ", label %" + blockLabel(fctx, elseBlk))
 
 pub def emitStructFieldPtr(fctx: FnEmitCtx, structTy: String, basePtr: String, fieldIdx: Int): String =
-    emitAssign(fctx, "getelementptr inbounds " + structTy + ", ptr " + basePtr + ", i32 0, i32 " + intToStr(fieldIdx))
+    if (fieldIdx == 0) basePtr
+    else {
+        let tyRef = internLlvmStructType(fctx, structTy);
+        emitAssign(fctx, "getelementptr inbounds " + tyRef + ", ptr " + basePtr + ", i32 0, i32 " + intToStr(fieldIdx))
+    }
 
 pub def emitGep(fctx: FnEmitCtx, elemTy: String, basePtr: String, idx64Val: String): String =
-    emitAssign(fctx, "getelementptr " + elemTy + ", ptr " + basePtr + ", i64 " + idx64Val)
+    if (idx64Val == "0") basePtr
+    else {
+        let tyRef = internLlvmStructType(fctx, elemTy);
+        emitAssign(fctx, "getelementptr " + tyRef + ", ptr " + basePtr + ", i64 " + idx64Val)
+    }
+
+pub def getOrCreateMatchFailBlk(fctx: FnEmitCtx): Int = {
+    let existing = @fctx.fcSharedMatchFailBlk;
+    if (existing >= 0) existing
+    else {
+        let blk = appendBlock(fctx, "match.fail");
+        let prev = getInsertBlock(fctx);
+        setInsertBlock(fctx, blk);
+        emitLine(fctx, "call void @sdr_match_fail()");
+        emitTermLine(fctx, "unreachable");
+        setInsertBlock(fctx, prev);
+        fctx.fcSharedMatchFailBlk <- blk;
+        blk
+    }
+}
 
 def isLlvmVectorType(llvmTy: String): Bool =
     strLen(llvmTy) > 0 && strByteAt(llvmTy, 0) == 60
