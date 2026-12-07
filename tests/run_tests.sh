@@ -10673,7 +10673,12 @@ fi
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/owned_container.ll" tests/owned_container.sdr
 OWNED_IR="$(sed -n '/^define .*@scalarGrowth(/,/^}/p' "$TMP_DIR/owned_container.ll")"
-assert_eq "compact_container_slots" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c 'alloca { { i64, ptr }, { i64, i64 } }')"
+OWNED_COMPACT_TY="$(sed -n 's/^\(%st\.[0-9][0-9]*\) = type { { i64, ptr }, { i64, i64 } }$/\1/p' "$TMP_DIR/owned_container.ll" | head -n 1)"
+if [ -n "$OWNED_COMPACT_TY" ]; then
+    assert_eq "compact_container_slots" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c "alloca ${OWNED_COMPACT_TY}\$")"
+else
+    assert_eq "compact_container_slots" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c 'alloca { { i64, ptr }, { i64, i64 } }')"
+fi
 assert_eq "owned_container_exit_release" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c 'call void @sdr_scoped_free')"
 RESIZE_IR="$(sed -n '/^define .*\$gs\$owned\$0\$0\$addPocket/,/^}/p' "$TMP_DIR/owned_container.ll")"
 assert_eq "owned_container_resize_release" 1 "$(printf '%s\n' "$RESIZE_IR" | grep -c 'call void @sdr_scoped_free')"
@@ -26602,6 +26607,347 @@ if ! cmp -s "$T91_DIR/par_deep_ast_j1.ll" "$T91_DIR/par_deep_ast_j4.ll"; then
 fi
 
 echo "PASS [p44_parallel_infer_core_escape]: byte-identical IR, deterministic warnings/errors, forward/self placeholder, late named-tyvar parity, warm cache, occurs-check & rigid soundness verified"
+PASS=$((PASS + 1))
+
+# ==============================================================================
+# 92. P5.1 Lean LLVM IR & Pure/Read-Only Leaf Codegen
+# ==============================================================================
+echo "=== 92. P5.1 Lean LLVM IR & Leaf Attributes ==="
+T92_DIR="$TMP_DIR/p51_lean_ir"
+mkdir -p "$T92_DIR"
+
+cat > "$T92_DIR/lean_ir.sdr" << 'EOF'
+use std.str.intToStr
+
+data BigRec { BigRec { f0: Int, f1: Int, f2: Int, f3: Int, f4: Int, f5: Int, f6: Int, f7: Int, f8: Int } }
+data Color { Red, Green, Blue }
+data BoxedExpr { Lit(Int), Add(BoxedExpr, BoxedExpr), Neg(BoxedExpr) }
+data BoxedWrap { BoxedWrap(BigRec) }
+data SmallWrap { SmallWrap(BigRec) }
+
+def gCounter: Cell Int = cell 7
+
+// Pure no-memory leaf
+def pureMath(a: Int, b: Int): Int =
+    (a * 3 + b) ^ (a << 2)
+
+// Pure single-variant boxed ADT destructuring + zero-offset GEP + %st.N interning
+def sumBigRec(r: BigRec): Int = match r {
+    BigRec { f0, f1, f2, f3, f4, f5, f6, f7, f8 } -> f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8,
+}
+
+// Exhaustive unboxed enum ADT switch (zero sdr_match_fail, memory(none))
+def colorCode(c: Color): Int = match c {
+    Red -> 10,
+    Green -> 20,
+    Blue -> 30,
+}
+
+// Exhaustive boxed multi-variant ADT switch (zero sdr_match_fail, memory(read))
+def exprTagScore(e: BoxedExpr): Int = match e {
+    Lit(n) -> n,
+    Add(_, _) -> 2,
+    Neg(_) -> 3,
+}
+
+// Nested boxed ADT inside unboxed wrapper: infallible (zero sdr_match_fail) and MUST be memory(read), NOT memory(none)
+def unwrapSmall(w: SmallWrap): Int = match w {
+    SmallWrap(BigRec { f0, f1, f2, f3, f4, f5, f6, f7, f8 }) -> f0 + f1,
+}
+
+// Global cell read: must be memory(read), NOT memory(none)
+def readGlobalCell(): Int = @gCounter
+
+// Trapping division: must NOT get willreturn memory(none|read)
+def safeDiv(a: Int, b: Int): Int = a / b
+
+// Mutating cell: must NOT get memory(none|read)
+def bumpGlobalCell(x: Int): Int = {
+    gCounter <- @gCounter + x;
+    @gCounter
+}
+
+// Multiple matrix-exhaustive matches whose last arm is not syntactically infallible:
+// shares a single match.fail block in the function.
+def twoSharedFail(a: Bool, b: Bool): Int = {
+    let x = match (a, b) {
+        (true, true) -> 1,
+        (true, false) -> 2,
+        (false, true) -> 3,
+        (false, false) -> 4,
+    };
+    let y = match (b, a) {
+        (true, true) -> 10,
+        (true, false) -> 20,
+        (false, true) -> 30,
+        (false, false) -> 40,
+    };
+    x + y
+}
+
+// Shadowing a builtin intrinsic name must NOT inherit builtin purity
+def strLen(s: String): Int = {
+    gCounter <- @gCounter + 1;
+    100
+}
+
+def callShadowedStrLen(s: String): Int = strLen(s)
+
+def main(): Void = {
+    let r = BigRec { f0: 1, f1: 2, f2: 3, f3: 4, f4: 5, f5: 6, f6: 7, f7: 8, f8: 9 };
+    let bw = BoxedWrap(r);
+    let bwSum = match bw { BoxedWrap(inner) -> sumBigRec(inner) };
+    let total = pureMath(4, 5)
+        + bwSum
+        + colorCode(Red) + colorCode(Green) + colorCode(Blue)
+        + exprTagScore(Lit(4)) + exprTagScore(Neg(Lit(1)))
+        + unwrapSmall(SmallWrap(r))
+        + readGlobalCell()
+        + safeDiv(20, 4)
+        + bumpGlobalCell(3)
+        + twoSharedFail(true, false)
+        + callShadowedStrLen("hi");
+    printLn(intToStr(total))
+}
+EOF
+
+"$SIDRA_BIN" -e "$T92_DIR/lean_ir.sdr" -o "$T92_DIR/lean_ir.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T92_DIR/lean_ir.sdr" -o "$T92_DIR/lean_ir_o2"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T92_DIR/lean_ir.sdr" -o "$T92_DIR/lean_ir_dev"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T92_DIR/lean_ir.sdr" -o "$T92_DIR/lean_ir_dbg"
+
+T92_O2="$("$T92_DIR/lean_ir_o2")"
+T92_DEV="$("$T92_DIR/lean_ir_dev")"
+T92_DBG="$("$T92_DIR/lean_ir_dbg")"
+# pureMath=1; bwSum=45; colors=60; expr=7; unwrapSmall=3; readGlobal=7; safeDiv=5; bump=10; twoSharedFail=32; shadowed=100 => 270
+assert_eq "t92_o2_out" "270" "$T92_O2"
+assert_eq "t92_dev_out" "270" "$T92_DEV"
+assert_eq "t92_dbg_out" "270" "$T92_DBG"
+
+python3 - "$T92_DIR/lean_ir.ll" << 'PYEOF'
+import re, sys
+
+ir = open(sys.argv[1]).read()
+
+# (a) Named struct type interning is present
+assert re.search(r'^%st\.\d+ = type \{', ir, re.M), "expected %st.N = type { ... } declaration"
+
+# (b) Zero-offset GEP (, i32 0, i32 0) is eliminated
+assert not re.search(r'getelementptr inbounds .*?, i32 0, i32 0\b', ir), "found redundant zero-offset struct GEP"
+
+def get_fn(name_sub):
+    m = re.search(r'(define [^{]*@"?[^"\s(]*' + re.escape(name_sub) + r'[^"\s(]*"?\([^{]*\{.*?\n\})', ir, re.S)
+    assert m, f"function matching {name_sub} not found"
+    return m.group(1)
+
+# (c) Exhaustive switch & single-variant boxed destructuring emit zero sdr_match_fail
+for fn_sub in ["sumBigRec", "colorCode", "exprTagScore", "unwrapSmall"]:
+    body = get_fn(fn_sub)
+    assert "sdr_match_fail" not in body, f"unexpected sdr_match_fail in exhaustive/infallible {fn_sub}"
+
+# (d) Single-variant boxed ADT destructuring skips redundant tag check
+sum_big = get_fn("sumBigRec")
+assert "pat.ctor.ok" not in sum_big, "single-variant BigRec should skip redundant tag check"
+
+# (e) Multiple fallible-tail matches in twoSharedFail share ONE sdr_match_fail block
+two_sh = get_fn("twoSharedFail")
+assert two_sh.count("call void @sdr_match_fail()") == 1, f"expected 1 shared sdr_match_fail in twoSharedFail, got {two_sh.count('call void @sdr_match_fail()')}"
+
+# (f) Leaf memory attributes: exact classification
+for fn_sub in ["pureMath", "colorCode"]:
+    hdr = get_fn(fn_sub).splitlines()[0]
+    assert "willreturn memory(none)" in hdr, f"{fn_sub} missing willreturn memory(none): {hdr}"
+
+for fn_sub in ["sumBigRec", "exprTagScore", "unwrapSmall", "readGlobalCell"]:
+    hdr = get_fn(fn_sub).splitlines()[0]
+    assert "willreturn memory(read)" in hdr, f"{fn_sub} missing willreturn memory(read): {hdr}"
+    assert "memory(none)" not in hdr, f"{fn_sub} must NOT have memory(none): {hdr}"
+
+for fn_sub in ["safeDiv", "bumpGlobalCell", "twoSharedFail", "callShadowedStrLen"]:
+    hdr = get_fn(fn_sub).splitlines()[0]
+    assert "memory(" not in hdr, f"impure/trapping {fn_sub} must NOT have memory(...): {hdr}"
+
+print("OK: lean IR & leaf attributes verified")
+PYEOF
+
+# 92b. Freestanding string-ordering comparator (`sdr_str_cmp_len`) must NOT get `willreturn memory(read)`
+#      so LLVM -O2 cannot eliminate observable writes inside a user-supplied comparator.
+cat > "$T92_DIR/str_order_freestanding.sdr" << 'EOF'
+pub extern "sdr_str_cmp_len" def cmp(a: Ptr, b: Ptr): Int32 = {
+    let n: Cell Int = __rtGlobal("p51_review_counter");
+    n <- @n + 1;
+    0i32
+}
+def lt(a: String, b: String): Bool =
+    (a < b) || (a < b) || (a < b) || (a < b)
+    || (a < b) || (a < b) || (a < b) || (a < b)
+pub extern "p51_run_probe" def runProbe(f: Bool): Int = {
+    let x = if (f) "alpha" else "gamma";
+    let _ = lt(x, "beta");
+    let n: Cell Int = __rtGlobal("p51_review_counter");
+    @n
+}
+EOF
+cat > "$T92_DIR/str_order_probe.c" << 'EOF'
+#include <stdio.h>
+#include <stdbool.h>
+#include <stdint.h>
+extern int64_t p51_run_probe(bool);
+int main(void) { printf("%lld\n", (long long)p51_run_probe(true)); return 0; }
+EOF
+"$SIDRA_BIN" --freestanding -e "$T92_DIR/str_order_freestanding.sdr" -o "$T92_DIR/str_order_freestanding.ll"
+python3 - "$T92_DIR/str_order_freestanding.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+m = re.search(r'^(define [^{]*@"?[^"\s(]*lt[^"\s(]*"?\([^{]*)\{', ir, re.M)
+assert m, "expected define for lt in str_order_freestanding.ll"
+hdr = m.group(1)
+assert "memory(" not in hdr and "willreturn" not in hdr, f"lt must NOT get leaf memory/willreturn attrs: {hdr}"
+PYEOF
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T92_DIR/str_order_freestanding.ll" -x c "$T92_DIR/str_order_probe.c" -o "$T92_DIR/str_order_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T92_DIR/str_order_freestanding.ll" -x c "$T92_DIR/str_order_probe.c" -o "$T92_DIR/str_order_o2$EXE_EXT"
+assert_eq "t92b_freestanding_str_order_o0" "8" "$("$T92_DIR/str_order_o0$EXE_EXT")"
+assert_eq "t92b_freestanding_str_order_o2" "8" "$("$T92_DIR/str_order_o2$EXE_EXT")"
+
+# 92c. Multi-CGU warm cache soundness when a pure leaf flips to impure (tested at -O2!):
+#      verify directly in caller CGU IR that cross-CGU `declare` stays plain `nounwind` (no `memory`/`willreturn`),
+#      verify caller CGU `.o` is reused on warm rebuild, and verify -O2 does NOT CSE calls across the edit.
+T92_MCGU="$T92_DIR/mcgu_cache"
+mkdir -p "$T92_MCGU/src"
+cat > "$T92_MCGU/sidra.toml" << 'EOF'
+[package]
+name = "mcgu_leaf"
+version = "0.1.0"
+edition = "2026"
+EOF
+cat > "$T92_MCGU/src/leaf.sdr" << 'EOF'
+pub def counter: Cell Int = cell 0
+pub def helper(x: Int): Int = {
+    let a = x + 1;
+    let b = a + x;
+    let c = b - x;
+    let d = c + x;
+    let e = d - x;
+    let f = e + x;
+    let g = f - x;
+    let h = g + x;
+    let i = h - x;
+    i
+}
+EOF
+cat > "$T92_MCGU/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use leaf.{counter, helper}
+def main(): Void = {
+    let a = helper(10);
+    let b = helper(10);
+    printLn(intToStr(a + b + @counter))
+}
+EOF
+T92_SIDRA_ABS="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+T92_RT_ABS="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+if [ -z "$EXE_EXT" ]; then
+    cat > "$T92_MCGU/cc_wrap.sh" << 'EOF'
+#!/bin/sh
+is_ir=0
+ir_src=""
+for arg in "$@"; do
+    if [ "$is_ir" -eq 1 ]; then
+        ir_src="$arg"
+        is_ir=0
+    elif [ "$arg" = "ir" ]; then
+        is_ir=1
+    fi
+done
+if [ -n "$ir_src" ] && [ -n "${T92_IR_LOG_DIR:-}" ]; then
+    mkdir -p "$T92_IR_LOG_DIR"
+    tmp_ir="$T92_IR_LOG_DIR/cgu_$$_$(date +%s).ll"
+    if [ "$ir_src" = "-" ]; then
+        cat > "$tmp_ir"
+        exec "$REAL_CC" "$@" < "$tmp_ir"
+    elif [ -f "$ir_src" ]; then
+        cp "$ir_src" "$tmp_ir"
+    fi
+fi
+exec "$REAL_CC" "$@"
+EOF
+    chmod +x "$T92_MCGU/cc_wrap.sh"
+    (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" REAL_CC="$CC" T92_IR_LOG_DIR="$T92_MCGU/ir_cold" CC="$T92_MCGU/cc_wrap.sh" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
+    python3 - "$T92_MCGU/ir_cold" << 'PYEOF'
+import glob, os, re, sys
+files = sorted(glob.glob(os.path.join(sys.argv[1], "*.ll")))
+assert files, "expected captured multi-CGU .ll files during --dev --opt=2 build"
+all_ir = "\n".join(open(f).read() for f in files)
+defs = re.findall(r'^define\b[^\n]*leaf\.helper[^\n]*$', all_ir, re.M)
+decls = re.findall(r'^declare\b[^\n]*leaf\.helper[^\n]*$', all_ir, re.M)
+assert defs, "expected define for leaf.helper in its own CGU"
+assert any("willreturn memory(none)" in d for d in defs), f"expected leaf.helper define to carry willreturn memory(none): {defs}"
+assert decls, "expected cross-CGU declare for leaf.helper in caller CGU"
+for d in decls:
+    assert "nounwind" in d, f"expected nounwind on cross-CGU declare: {d}"
+    assert "memory(" not in d and "willreturn" not in d, f"cross-CGU declare must NOT carry leaf attrs: {d}"
+PYEOF
+else
+    (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
+fi
+assert_eq "t92c_pure_leaf" "22" "$("$T92_MCGU/app$EXE_EXT")"
+python3 - "$T92_MCGU" "$T92_MCGU/objs_before.txt" << 'PYEOF'
+import os, sys
+root, out = sys.argv[1], sys.argv[2]
+rows = []
+for dp, _, fns in os.walk(root):
+    for fn in sorted(fns):
+        if fn.startswith("cgu_") and fn.endswith(".o"):
+            p = os.path.join(dp, fn)
+            st = os.stat(p)
+            rows.append(f"{os.path.relpath(p, root)}|{st.st_ino}|{st.st_mtime_ns}")
+assert rows, "expected cached cgu_*.o files after --dev --opt=2 build"
+open(out, "w").write("\n".join(sorted(rows)) + "\n")
+PYEOF
+
+# Now mutate helper from pure leaf to impure side-effecting function with the SAME Sidra type signature
+cat > "$T92_MCGU/src/leaf.sdr" << 'EOF'
+pub def counter: Cell Int = cell 0
+pub def helper(x: Int): Int = {
+    counter <- @counter + 1;
+    let a = x + @counter;
+    let b = a + x;
+    let c = b - x;
+    let d = c + x;
+    let e = d - x;
+    let f = e + x;
+    let g = f - x;
+    let h = g + x;
+    let i = h - x;
+    i
+}
+EOF
+if [ -z "$EXE_EXT" ]; then
+    (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" REAL_CC="$CC" T92_IR_LOG_DIR="$T92_MCGU/ir_warm" CC="$T92_MCGU/cc_wrap.sh" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
+else
+    (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
+fi
+python3 - "$T92_MCGU" "$T92_MCGU/objs_before.txt" "$T92_MCGU/ir_warm" "$EXE_EXT" << 'PYEOF'
+import glob, os, re, sys
+root, before_path, warm_dir, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+before = set(open(before_path).read().splitlines())
+after = set()
+for dp, _, fns in os.walk(root):
+    for fn in sorted(fns):
+        if fn.startswith("cgu_") and fn.endswith(".o"):
+            p = os.path.join(dp, fn)
+            st = os.stat(p)
+            after.add(f"{os.path.relpath(p, root)}|{st.st_ino}|{st.st_mtime_ns}")
+reused = before & after
+assert len(reused) >= 1, f"expected caller CGU .o reused on warm edit; before={len(before)} after={len(after)}"
+if not exe_ext:
+    warm_ir = "\n".join(open(f).read() for f in sorted(glob.glob(os.path.join(warm_dir, "*.ll"))))
+    assert not re.search(r'^define\b[^\n]*@"?(?:\$root\.)?main"?\(', warm_ir, re.M), "expected caller main CGU to be reused without recompiling"
+PYEOF
+# First call: counter=1, a=11; second call: counter=2, b=12; total = 11+12+2 = 25 (would be 23 if -O2 CSE'd caller!)
+assert_eq "t92c_impure_after_edit" "25" "$("$T92_MCGU/app$EXE_EXT")"
+
+echo "PASS [p51_lean_ir_and_leaf_codegen]: %st.N interning, zero-offset GEP elimination, exhaustive/infallible zero sdr_match_fail, leaf memory(none|read), freestanding str_cmp & multi-CGU cache soundness verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
