@@ -1,0 +1,1365 @@
+// Sidra Freestanding GC Immix Nursery Sweeping, Worker Pool & Evacuation (`runtime/src/gc_evac.sdr`)
+//
+// Owns Immix nursery line scanning/sweeping/counting, parallel nursery & evacuation
+// worker pool dispatch, and sparse nursery evacuation with pointer fixup.
+
+use rt_externs.*
+use rt_core.*
+use std.bits.{trailingZeros, popCount}
+use gc_tables.*
+use gc_aux.*
+use gc_mark.*
+use gc_pmark.*
+
+// Upward concurrency runtime hook (defined in `runtime/src/conc.sdr`)
+extern "sdr_conc_num_cpu" def c_conc_num_cpu(): Int32
+
+// ============================================================================
+// Immix Nursery Line Scan/Sweep/Count, Parallel Workers & Sparse Evacuation
+// ============================================================================
+
+pub def releaseRunFlush(core: Cell GcCoreState, run: Cell GcReleaseRun): Void = {
+    if (uGt(@run.bytes, 0)) {
+        releasePageMemory(core, @run.base, @run.bytes);
+        run.bytes <- 0
+    }
+}
+
+pub def releaseRunAdd(core: Cell GcCoreState, run: Cell GcReleaseRun, pageBase: Int): Void = {
+    if (uGt(@run.bytes, 0) && @run.base + @run.bytes == pageBase) {
+        run.bytes <- @run.bytes + gcPageSize()
+    } else {
+        releaseRunFlush(core, run);
+        run.base <- pageBase;
+        run.bytes <- gcPageSize()
+    }
+}
+
+pub def nurseryScanLinesAndSweep(n: Ptr, doMadvise: Bool): Void = {
+    let core = gcCore();
+    let h = nursHead(n);
+    let m = nursMid(n);
+    let t = nursTail(n);
+    let base = @h.base;
+    let nlimit = base + gcNurserySize();
+    let lbits = nursLineBits(n);
+    let _ = c_memset(
+        __rtCellToPtr(__rtIndex(lbits, gcNurseryFirstLineWord())),
+        0i32,
+        (gcNurseryLineWords() - gcNurseryFirstLineWord()) * 8
+    );
+    let exactLive = cell 0;
+    let liveCnt = cell 0;
+    let poison = @core.gc_poison_reclaimed != 0i32;
+    let abits = nursAllocBits(n);
+    let mbits = nursMarkBits(n);
+
+    let w = cell gcNurseryFirstBmapWord();
+    while (uLt(@w, gcNurseryBmapWords())) {
+        let wi = @w;
+        let mv = @__rtIndex(mbits, wi);
+        if (mv != 0) {
+            liveCnt <- @liveCnt + popCount(mv);
+            let mm = cell mv;
+            while (@mm != 0) {
+                let cur = @mm;
+                let bit = trailingZeros(cur);
+                mm <- cur & (cur - 1);
+                let slot = (wi << 6) + bit;
+                let hdrAddr = base + (slot << 3);
+                let hdr = loadHdrAt(hdrAddr);
+                let ob0 = (getPayloadWordsHdr(hdr) + 1) * wordSize();
+                let ob = if (uGt(hdrAddr + ob0, nlimit)) nlimit - hdrAddr else ob0;
+                exactLive <- @exactLive + ob;
+                let lLo = (hdrAddr - base) >>> gcNurseryLineShift();
+                let lHi0 = ((hdrAddr + ob - 1) - base) >>> gcNurseryLineShift();
+                let lHi = if (uGe(lHi0, gcNurseryLines())) gcNurseryLines() - 1 else lHi0;
+                let ln = cell lLo;
+                while (uLe(@ln, lHi)) {
+                    let lcur = @ln;
+                    let lslot = __rtIndex(lbits, lcur >>> 6);
+                    lslot <- @lslot | (1 << (lcur & 63));
+                    ln <- lcur + 1
+                }
+            }
+        };
+        let aslot = __rtIndex(abits, wi);
+        let a = @aslot;
+        let dead = a & (~mv);
+        if (dead != 0) {
+            if (poison) {
+                let dm = cell dead;
+                while (@dm != 0) {
+                    let cur = @dm;
+                    let bit = trailingZeros(cur);
+                    dm <- cur & (cur - 1);
+                    let slot = (wi << 6) + bit;
+                    let hdrAddr = base + (slot << 3);
+                    let hdr = loadHdrAt(hdrAddr);
+                    let ob0 = (getPayloadWordsHdr(hdr) + 1) * wordSize();
+                    let ob = if (uGt(hdrAddr + ob0, nlimit)) nlimit - hdrAddr else ob0;
+                    let _ = c_memset(__rtIntToPtr(hdrAddr), gcPoisonByte(), ob);
+                    ()
+                }
+            };
+            aslot <- a & mv
+        };
+        w <- wi + 1
+    };
+
+    m.live_count <- intToI32(@liveCnt);
+    t.live_bytes <- intToI32(@exactLive);
+    writeU8(t.recyclable, if (nurseryHasHole(n)) 1 else 0);
+
+    if (doMadvise && !readFlag(m.owned)) {
+        let pages = gcNurserySize() >>> gcPageShift();
+        let nrel: Cell GcReleaseRun = __rtAlloca();
+        nrel.base <- 0;
+        nrel.bytes <- 0;
+        let pg = cell 1;
+        while (uLt(@pg, pages)) {
+            let pgi = @pg;
+            if ((@__rtIndex(lbits, pgi * 2) | @__rtIndex(lbits, pgi * 2 + 1)) == 0) {
+                releaseRunAdd(core, nrel, base + pgi * gcPageSize())
+            } else {
+                releaseRunFlush(core, nrel)
+            };
+            pg <- pgi + 1
+        };
+        releaseRunFlush(core, nrel)
+    }
+}
+
+pub def nurserySweepMinorDirty(n: Ptr, doMadvise: Bool): Void = {
+    let core = gcCore();
+    let h = nursHead(n);
+    let m = nursMid(n);
+    let t = nursTail(n);
+    let base = @h.base;
+    let nlimit = base + gcNurserySize();
+    let abits = nursAllocBits(n);
+    let mbits = nursMarkBits(n);
+    if (@core.gc_poison_reclaimed != 0i32) {
+        let w: Cell Int = __rtAlloca();
+        w <- gcNurseryFirstBmapWord();
+        while (uLt(@w, gcNurseryBmapWords())) {
+            let wi = @w;
+            let aslot = __rtIndex(abits, wi);
+            let a = @aslot;
+            let mv = @__rtIndex(mbits, wi);
+            let dead = a & (~mv);
+            if (dead != 0) {
+                let dm = cell dead;
+                while (@dm != 0) {
+                    let cur = @dm;
+                    let bit = trailingZeros(cur);
+                    dm <- cur & (cur - 1);
+                    let slot = (wi << 6) + bit;
+                    let hdrAddr = base + (slot << 3);
+                    let hdr = loadHdrAt(hdrAddr);
+                    let ob0 = (getPayloadWordsHdr(hdr) + 1) * wordSize();
+                    let ob = if (uGt(hdrAddr + ob0, nlimit)) nlimit - hdrAddr else ob0;
+                    let _ = c_memset(__rtIntToPtr(hdrAddr), gcPoisonByte(), ob);
+                    ()
+                };
+                aslot <- a & mv
+            };
+            w <- wi + 1
+        }
+    } else {
+        let w: Cell Int = __rtAlloca();
+        w <- gcNurseryFirstBmapWord();
+        while (uLt(@w, gcNurseryBmapWords())) {
+            let wi = @w;
+            let aslot = __rtIndex(abits, wi);
+            aslot <- @aslot & @__rtIndex(mbits, wi);
+            w <- wi + 1
+        }
+    };
+
+    writeU8(t.recyclable, if (nurseryHasHole(n)) 1 else 0);
+
+    if (doMadvise && !readFlag(m.owned)) {
+        let lbits = nursLineBits(n);
+        let pages = gcNurserySize() >>> gcPageShift();
+        let nrel: Cell GcReleaseRun = __rtAlloca();
+        nrel.base <- 0;
+        nrel.bytes <- 0;
+        let pg = cell 1;
+        while (uLt(@pg, pages)) {
+            let pgi = @pg;
+            if ((@__rtIndex(lbits, pgi * 2) | @__rtIndex(lbits, pgi * 2 + 1)) == 0) {
+                releaseRunAdd(core, nrel, base + pgi * gcPageSize())
+            } else {
+                releaseRunFlush(core, nrel)
+            };
+            pg <- pgi + 1
+        };
+        releaseRunFlush(core, nrel)
+    }
+}
+
+pub def nurseryCountLiveFast(n: Ptr): Void = {
+    let core = gcCore();
+    let m = nursMid(n);
+    let t = nursTail(n);
+    let mbits = nursMarkBits(n);
+    let liveCnt = cell 0;
+    let w = cell gcNurseryFirstBmapWord();
+    while (uLt(@w, gcNurseryBmapWords())) {
+        let wi = @w;
+        let mv = @__rtIndex(mbits, wi);
+        if (mv != 0) {
+            liveCnt <- @liveCnt + popCount(mv)
+        };
+        w <- wi + 1
+    };
+    let lc = @liveCnt;
+    m.live_count <- intToI32(lc);
+    let est0 = lc * @core.ema_nursery_obj_bytes;
+    let est1 = if (uGt(est0, gcNurseryDataBytes())) gcNurseryDataBytes() else est0;
+    let est = if (uGt(lc, 0) && est1 == 0) 16 else est1;
+    t.live_bytes <- intToI32(est);
+    writeFlag(t.needs_sweep, true);
+    writeFlag(t.recyclable, false);
+    writeFlag(t.dirty_since_scan, false);
+    nursSetScanLine(t, gcNurseryLines())
+}
+
+def pnursCountWorker(): Void = {
+    let ms = gcMark();
+    let total = @ms.pnurs_count;
+    match @ms.pnurs_list {
+        None -> (),
+        Some(list) -> {
+            let going = cell true;
+            while (@going) {
+                let start = __rtAtomicFetchAdd(ms.pnurs_cursor, 16, 0);
+                if (uGe(start, total)) {
+                    going <- false
+                } else {
+                    let end0 = start + 16;
+                    let end = if (uGt(end0, total)) total else end0;
+                    let i = cell start;
+                    while (uLt(@i, end)) {
+                        let k = @i;
+                        nurseryCountLiveFast(@__rtIndex(list, k));
+                        i <- k + 1
+                    }
+                }
+            }
+        },
+    }
+}
+
+def pnursSweepWorker(): Void = {
+    let ms = gcMark();
+    let total = @ms.pnurs_count;
+    let doMadvise = @ms.pnurs_do_madvise != 0i32;
+    match @ms.pnurs_list {
+        None -> (),
+        Some(list) -> {
+            let going = cell true;
+            while (@going) {
+                let start = __rtAtomicFetchAdd(ms.pnurs_cursor, 8, 0);
+                if (uGe(start, total)) {
+                    going <- false
+                } else {
+                    let end0 = start + 8;
+                    let end = if (uGt(end0, total)) total else end0;
+                    let i = cell start;
+                    while (uLt(@i, end)) {
+                        let k = @i;
+                        nurseryScanLinesAndSweep(@__rtIndex(list, k), doMadvise);
+                        i <- k + 1
+                    }
+                }
+            }
+        },
+    }
+}
+
+def pnursMinorSweepWorker(): Void = {
+    let ms = gcMark();
+    let total = @ms.pnurs_count;
+    let doMadvise = @ms.pnurs_do_madvise != 0i32;
+    match @ms.pnurs_list {
+        None -> (),
+        Some(list) -> {
+            let going = cell true;
+            while (@going) {
+                let start = __rtAtomicFetchAdd(ms.pnurs_cursor, 8, 0);
+                if (uGe(start, total)) {
+                    going <- false
+                } else {
+                    let end0 = start + 8;
+                    let end = if (uGt(end0, total)) total else end0;
+                    let i = cell start;
+                    while (uLt(@i, end)) {
+                        let k = @i;
+                        nurserySweepMinorDirty(@__rtIndex(list, k), doMadvise);
+                        i <- k + 1
+                    }
+                }
+            }
+        },
+    }
+}
+
+pub def pnursListAppendLocked(countCell: Cell Int, n: Ptr): Void = {
+    let ms = gcMark();
+    let cur = @countCell;
+    if (uGe(cur, @ms.pnurs_cap)) {
+        let ncap = if (@ms.pnurs_cap == 0) 128 else @ms.pnurs_cap * 2;
+        let oldPtr: Option Ptr = match @ms.pnurs_list {
+            Some(l) -> Some(__rtCellToPtr(l)),
+            None -> None,
+        };
+        match c_realloc(oldPtr, ncap * 8) {
+            None -> c_abort(),
+            Some(nl) -> {
+                ms.pnurs_list <- Some(__rtPtrToCell(nl));
+                ms.pnurs_cap <- ncap
+            },
+        }
+    };
+    match @ms.pnurs_list {
+        Some(list) -> {
+            __rtIndex(list, cur) <- n;
+            countCell <- cur + 1
+        },
+        None -> (),
+    }
+}
+
+// ---- Pinned-Object Immix Opportunistic Evacuation (Major GC only) ----
+
+def evacFixupPtrSlot(slot: Cell Int, evacBase: Int, evacSpan: Int, evacBmap: Option (Cell Int)): Void = {
+    let val = @slot;
+    let off = val - evacBase;
+    if (uLt(off, evacSpan) && (val & (wordSize() - 1)) == 0) {
+        let nOpt: Option Ptr = match evacBmap {
+            Some(bmap) -> {
+                let bi = off >>> gcNurseryShift();
+                if ((@__rtIndex(bmap, bi >>> 6) & (1 << (bi & 63))) == 0) None
+                else Some(__rtIntToPtr(val & (~(gcNurserySize() - 1))))
+            },
+            None -> match findNursery(gcCore(), val) {
+                Some(n) -> if (readFlag(nursTail(n).evacuating)) Some(n) else None,
+                None -> None,
+            },
+        };
+        match nOpt {
+            Some(n) -> {
+                let base = @nursHead(n).base;
+                let hdrAddr = val - headerSize();
+                if (uGe(hdrAddr, base + gcNurseryDataOff()) && uLt(hdrAddr, base + gcNurserySize())) {
+                    let s = (hdrAddr - base) >>> 3;
+                    let bit = 1 << (s & 63);
+                    if ((@__rtIndex(nursMarkBits(n), s >>> 6) & bit) != 0) {
+                        slot <- loadWordAt(val)
+                    }
+                }
+            },
+            None -> (),
+        }
+    }
+}
+
+extern data EvacTdFixupCtx {
+    fields: Cell Int,
+    evac_base: Int,
+    evac_span: Int,
+    evac_bmap: Option (Cell Int),
+}
+
+def evacTdFixupCb(idx: Int, ctxPtr: Ptr): Void = {
+    let ctx: Cell EvacTdFixupCtx = __rtPtrToCell(ctxPtr);
+    evacFixupPtrSlot(__rtIndex(@ctx.fields, idx), @ctx.evac_base, @ctx.evac_span, @ctx.evac_bmap)
+}
+
+def evacFixupObjectFields(
+    hdrAddr: Int,
+    largeWords: Int,
+    evacBase: Int,
+    evacSpan: Int,
+    evacBmap: Option (Cell Int)
+): Void = {
+    let hdr = loadWordAt(hdrAddr);
+    if (!isNoscanHdr(hdr)) {
+        let fields: Cell Int = __rtPtrToCell(__rtIntToPtr(hdrAddr + headerSize()));
+        if (hasPtrMaskHdr(hdr)) {
+            let mask = cell getPtrMaskHdr(hdr);
+            while (@mask != 0) {
+                let mv = @mask;
+                let i = trailingZeros(mv);
+                mask <- mv & (mv - 1);
+                evacFixupPtrSlot(__rtIndex(fields, i), evacBase, evacSpan, evacBmap)
+            }
+        } else if (isTypedescHdr(hdr)) {
+            match getTypeDesc(getTypedescIdHdr(hdr)) {
+                Some(td) -> {
+                    let pw = if (largeWords != 0) largeWords else getPayloadWordsHdr(hdr);
+                    let ctx: Cell EvacTdFixupCtx = __rtAlloca();
+                    ctx.fields <- fields;
+                    ctx.evac_base <- evacBase;
+                    ctx.evac_span <- evacSpan;
+                    ctx.evac_bmap <- evacBmap;
+                    forEachTypedescRange(td, pw, 0, pw, __rtFnPtr(evacTdFixupCb), __rtCellToPtr(ctx))
+                },
+                None -> (),
+            }
+        } else if (@gcCore().gc_verify_wb != 0i32) {
+            let core = gcCore();
+            let pw = if (largeWords != 0) largeWords else getPayloadWordsHdr(hdr);
+            let i: Cell Int = __rtAlloca();
+            i <- 0;
+            while (uLt(@i, pw)) {
+                let k = @i;
+                let val = @__rtIndex(fields, k);
+                if (uLt(val - evacBase, evacSpan)) {
+                    match findNursery(core, val) {
+                        Some(en) ->
+                            if (readFlag(nursTail(en).evacuating)) {
+                                c_stdio_flush(2i32);
+                                writeStderrLit("GC EVAC VERIFIER ERROR: conservative object ");
+                                writeStderrPtr(hdrAddr + headerSize());
+                                writeStderrLit(" points into evacuating nursery ");
+                                writeStderrPtr(__rtPtrToInt(en));
+                                writeStderrLit(" (val=");
+                                writeStderrPtr(val);
+                                writeStderrLit(")\n");
+                                c_abort()
+                            },
+                        None -> (),
+                    }
+                };
+                i <- k + 1
+            }
+        }
+    }
+}
+
+def evacFixupNursery(n: Ptr, evacBase: Int, evacSpan: Int, evacBmap: Option (Cell Int)): Void = {
+    let t = nursTail(n);
+    if (!readFlag(t.evacuating)
+        && readFlag(t.any_marked)
+        && !readFlag(t.is_noscan)) {
+        let base = @nursHead(n).base;
+        let mbits = nursMarkBits(n);
+        let w = cell gcNurseryFirstBmapWord();
+        while (uLt(@w, gcNurseryBmapWords())) {
+            let wi = @w;
+            let m = cell (@__rtIndex(mbits, wi));
+            while (@m != 0) {
+                let mv = @m;
+                let bit = trailingZeros(mv);
+                m <- mv & (mv - 1);
+                let slot = (wi << 6) + bit;
+                let hdrAddr = base + (slot << 3);
+                evacFixupObjectFields(hdrAddr, 0, evacBase, evacSpan, evacBmap)
+            };
+            w <- wi + 1
+        }
+    }
+}
+
+def pevacFixupNurseriesWorker(): Void = {
+    let ms = gcMark();
+    let total = @ms.pnurs_count;
+    let evacBase = @ms.pevac_base;
+    let evacSpan = @ms.pevac_span;
+    let evacBmap = @ms.pevac_bmap;
+    match @ms.pnurs_list {
+        None -> (),
+        Some(list) -> {
+            let going = cell true;
+            while (@going) {
+                let start = __rtAtomicFetchAdd(ms.pnurs_cursor, 8, 0);
+                if (uGe(start, total)) {
+                    going <- false
+                } else {
+                    let end0 = start + 8;
+                    let end = if (uGt(end0, total)) total else end0;
+                    let i = cell start;
+                    while (uLt(@i, end)) {
+                        let k = @i;
+                        evacFixupNursery(@__rtIndex(list, k), evacBase, evacSpan, evacBmap);
+                        i <- k + 1
+                    }
+                }
+            }
+        },
+    }
+}
+
+def pmarkWorkerThreadMain(_arg: Option Ptr): Option Ptr = {
+    let core = gcCore();
+    let ms = gcMark();
+    let seenEpoch = cell 0;
+    let cap: Cell Int = __rtAlloca();
+    let stack: Cell (Option (Cell GcMarkItem)) = __rtAlloca();
+    cap <- 2048;
+    match c_malloc(2048 * 16) {
+        None -> c_abort(),
+        Some(raw) -> { stack <- Some(__rtPtrToCell(raw)) },
+    };
+    while (true) {
+        pmarkLock();
+        while (@ms.pmark_epoch == @seenEpoch) {
+            c_cond_wait(pmarkStartCv(), pmarkMu())
+        };
+        seenEpoch <- @ms.pmark_epoch;
+        let mode = @ms.pwork_mode;
+        pmarkUnlock();
+
+        if (mode == pworkMark()) {
+            pmarkDrainWorker(stack, cap)
+        } else if (mode == pworkConcMark()) {
+            pmarkDrainWorkerConc(stack, cap)
+        } else if (mode == pworkMarkMinor()) {
+            pmarkDrainWorkerMinor(stack, cap)
+        } else if (mode == pworkNurseryCount()) {
+            pnursCountWorker()
+        } else if (mode == pworkNurseryMinorSweep()) {
+            pnursMinorSweepWorker()
+        } else if (mode == pworkEvacFixupNurseries()) {
+            pevacFixupNurseriesWorker()
+        } else {
+            pnursSweepWorker()
+        };
+
+        pmarkLock();
+        ms.pmark_workers_done <- @ms.pmark_workers_done + 1;
+        if (@ms.pmark_workers_done == @ms.pmark_worker_count) {
+            let headEmpty = match @ms.pmark_head { Some(_) -> false, None -> true };
+            if (mode == pworkConcMark()
+                && @ms.pmark_finished != 0i32
+                && headEmpty
+                && @core.cmark_active_assisters == 0
+                && __rtAtomicLoad(ms.pmark_slice_stop, 1) == 0i32) {
+                __rtAtomicStore(core.conc_mark_done, 1i32, 2)
+            };
+            c_cond_signal(pmarkDoneCv())
+        };
+        pmarkUnlock()
+    };
+    None
+}
+
+pub def pmarkEnsurePoolLocked(): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    if (@ms.pmark_pool_inited == 0i32) {
+        ms.pmark_pool_inited <- 1i32;
+        let want0 = @core.pmark_configured_threads;
+        let want =
+            if (want0 != 0) want0
+            else {
+                let ncpu = i32ToInt(c_conc_num_cpu());
+                let w1 = if (ncpu > 1) ncpu else 1;
+                if (uGt(w1, pmarkMaxWorkers())) pmarkMaxWorkers() else w1
+            };
+        if (uLe(want, 1)) {
+            ms.pmark_worker_count <- 0;
+            ms.pmark_total_workers <- 1
+        } else {
+            let spawned = cell 0;
+            let i = cell 0;
+            while (uLt(@i, want - 1)) {
+                match c_thread_spawn(__rtFnPtr(pmarkWorkerThreadMain), None, 1i32) {
+                    Some(_) -> { spawned <- @spawned + 1 },
+                    None -> (),
+                };
+                i <- @i + 1
+            };
+            ms.pmark_worker_count <- @spawned;
+            ms.pmark_total_workers <- @spawned + 1
+        }
+    }
+}
+
+pub def pmarkRunSliceLocked(useWorkers: Bool, deadlineNs: Int, objLimit: Int): Bool = {
+    let ms = gcMark();
+    pmarkLock();
+    let empty0 = match @ms.pmark_head { Some(_) -> false, None -> true };
+    if (empty0) {
+        pmarkUnlock();
+        true
+    } else {
+        let spawn = useWorkers && uGt(@ms.pmark_worker_count, 0);
+        ms.pwork_mode <- pworkMark();
+        ms.pmark_finished <- 0i32;
+        ms.pmark_idle_workers <- 0;
+        ms.pmark_workers_done <- 0;
+        ms.pmark_total_workers <- if (spawn) @ms.pmark_worker_count + 1 else 1;
+        ms.pmark_slice_deadline_ns <- deadlineNs;
+        ms.pmark_slice_obj_limit <- objLimit;
+        ms.pmark_slice_obj_done <- 0;
+        __rtAtomicStore(ms.pmark_slice_stop, 0i32, 0);
+        if (spawn) {
+            ms.pmark_epoch <- @ms.pmark_epoch + 1;
+            c_cond_broadcast(pmarkStartCv())
+        };
+        pmarkUnlock();
+
+        pmarkDrainWorker(ms.collector_stack, ms.collector_cap);
+
+        pmarkLock();
+        if (spawn) {
+            while (uLt(@ms.pmark_workers_done, @ms.pmark_worker_count)) {
+                c_cond_wait(pmarkDoneCv(), pmarkMu())
+            }
+        };
+        ms.pmark_slice_deadline_ns <- 0;
+        ms.pmark_slice_obj_limit <- 0;
+        __rtAtomicStore(ms.pmark_slice_stop, 0i32, 0);
+        let emptyAfter = match @ms.pmark_head { Some(_) -> false, None -> true };
+        pmarkUnlock();
+        emptyAfter
+    }
+}
+
+pub def pmarkRunParallelDrainLocked(): Void = {
+    let _ = pmarkRunSliceLocked(true, 0, 0);
+    ()
+}
+
+pub def pmarkRunParallelMinorDrainLocked(): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    pmarkLock();
+    let empty0 = match @ms.pmark_head { Some(_) -> false, None -> true };
+    if (empty0) {
+        pmarkUnlock()
+    } else {
+        let spawn = uGt(@ms.pmark_worker_count, 0);
+        ms.pwork_mode <- pworkMarkMinor();
+        ms.pmark_finished <- 0i32;
+        ms.pmark_idle_workers <- 0;
+        ms.pmark_workers_done <- 0;
+        ms.pmark_total_workers <- if (spawn) @ms.pmark_worker_count + 1 else 1;
+        if (spawn) {
+            core.parallel_minor_mark_count <- @core.parallel_minor_mark_count + 1;
+            ms.pmark_epoch <- @ms.pmark_epoch + 1;
+            c_cond_broadcast(pmarkStartCv())
+        };
+        pmarkUnlock();
+
+        pmarkDrainWorkerMinor(ms.minor_collector_stack, ms.minor_collector_cap);
+
+        if (spawn) {
+            pmarkLock();
+            while (uLt(@ms.pmark_workers_done, @ms.pmark_worker_count)) {
+                c_cond_wait(pmarkDoneCv(), pmarkMu())
+            };
+            pmarkUnlock()
+        }
+    }
+}
+
+pub def pmarkRunParallelNurseryWorkLocked(mode: Int32): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    if (mode == pworkNurseryMinorSweep()) {
+        core.parallel_minor_sweep_count <- @core.parallel_minor_sweep_count + 1
+    };
+    pmarkLock();
+    ms.pwork_mode <- mode;
+    ms.pnurs_cursor <- 0;
+    ms.pmark_workers_done <- 0;
+    ms.pmark_epoch <- @ms.pmark_epoch + 1;
+    c_cond_broadcast(pmarkStartCv());
+    pmarkUnlock();
+
+    if (mode == pworkNurseryCount()) {
+        pnursCountWorker()
+    } else if (mode == pworkNurseryMinorSweep()) {
+        pnursMinorSweepWorker()
+    } else if (mode == pworkEvacFixupNurseries()) {
+        pevacFixupNurseriesWorker()
+    } else {
+        pnursSweepWorker()
+    };
+
+    pmarkLock();
+    while (uLt(@ms.pmark_workers_done, @ms.pmark_worker_count)) {
+        c_cond_wait(pmarkDoneCv(), pmarkMu())
+    };
+    pmarkUnlock()
+}
+
+def unlinkAndReleaseNurseryLocked(n: Ptr, immediateUnmap: Bool): Void = {
+    let core = gcCore();
+    let h = nursHead(n);
+    let m = nursMid(n);
+    let t = nursTail(n);
+    match @m.prev {
+        Some(p) -> { nursMid(p).next <- @m.next },
+        None -> { core.nurseries_head <- @m.next },
+    };
+    match @m.next {
+        Some(nx) -> { nursMid(nx).prev <- @m.prev },
+        None -> (),
+    };
+    m.prev <- None;
+    m.next <- None;
+    t.recycle_next <- None;
+    writeFlag(t.evacuating, false);
+    writeFlag(t.pinned, false);
+    nurseryTableRemoveLocked(n);
+
+    if (@core.gc_poison_reclaimed != 0i32) {
+        let base = @h.base;
+        let raw = @m.raw_base;
+        let _ = c_memset(__rtIntToPtr(base + gcNurseryDataOff()), gcPoisonByte(), gcNurseryDataBytes());
+        c_vm_free_aligned(__rtIntToPtr(base), raw, gcNurserySize())
+    } else if (!immediateUnmap && @core.soft_mem_limit_bytes == 0 && uLt(@core.free_nursery_count, @core.free_nursery_limit)) {
+        t.recycle_next <- @core.free_nurseries;
+        core.free_nurseries <- Some(n);
+        core.free_nursery_count <- @core.free_nursery_count + 1
+    } else if (!immediateUnmap) {
+        t.recycle_next <- @core.pending_unmap_nurseries;
+        __rtAtomicStore(core.pending_unmap_nurseries, Some(n), 2)
+    } else {
+        let base = @h.base;
+        let raw = @m.raw_base;
+        c_vm_free_aligned(__rtIntToPtr(base), raw, gcNurserySize())
+    }
+}
+
+def evacVerifyGlobalRootsAndHandlesLocked(evacBase: Int, evacSpan: Int): Void = {
+    let gcnt = globalRootsCount();
+    if (gcnt > 0) {
+        match globalRootsTable() {
+            Some(arr) -> {
+                let i = cell 0;
+                while (@i < gcnt) {
+                    let k = @i;
+                    let slot: Cell (Option Ptr) = __rtPtrToCell(@__rtIndex(arr, k));
+                    match @slot {
+                        Some(p) -> {
+                            let val = __rtPtrToInt(p);
+                            if (uLt(val - evacBase, evacSpan)) {
+                                match findNursery(gcCore(), val) {
+                                    Some(en) ->
+                                        if (readFlag(nursTail(en).evacuating)) {
+                                            c_stdio_flush(2i32);
+                                            writeStderrLit("GC EVAC VERIFIER ERROR: global root ");
+                                            writeStderrU64(k);
+                                            writeStderrLit(" (");
+                                            writeStderrPtr(val);
+                                            writeStderrLit(") points into evacuating nursery ");
+                                            writeStderrPtr(__rtPtrToInt(en));
+                                            writeStderrLit("
+");
+                                            c_abort()
+                                        },
+                                    None -> (),
+                                }
+                            }
+                        },
+                        None -> (),
+                    };
+                    i <- k + 1
+                }
+            },
+            None -> (),
+        }
+    };
+    let hused = handleUsedCount();
+    if (hused > 0) {
+        match handleSlotsTable() {
+            Some(slots) -> {
+                let i = cell 1;
+                while (@i <= hused) {
+                    let k = @i;
+                    match @__rtIndex(slots, k) {
+                        Some(p) -> {
+                            let val = __rtPtrToInt(p);
+                            if (uLt(val - evacBase, evacSpan)) {
+                                match findNursery(gcCore(), val) {
+                                    Some(en) ->
+                                        if (readFlag(nursTail(en).evacuating)) {
+                                            c_stdio_flush(2i32);
+                                            writeStderrLit("GC EVAC VERIFIER ERROR: handle slot ");
+                                            writeStderrU64(k);
+                                            writeStderrLit(" (");
+                                            writeStderrPtr(val);
+                                            writeStderrLit(") points into evacuating nursery ");
+                                            writeStderrPtr(__rtPtrToInt(en));
+                                            writeStderrLit("
+");
+                                            c_abort()
+                                        },
+                                    None -> (),
+                                }
+                            }
+                        },
+                        None -> (),
+                    };
+                    i <- k + 1
+                }
+            },
+            None -> (),
+        }
+    }
+}
+
+pub def evacuateSparseNurseriesLocked(forceMajor: Bool): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    let skip = @core.gc_evac_disabled != 0i32
+        || (@ms.inc_cycle_was_incremental != 0i32 && __rtAtomicLoad(ms.major_saw_conservative, 0) != 0i32);
+    if (!skip) {
+        let tEvacStart = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+        let aggressive = @core.gc_evac_always != 0i32
+            || uGt(@core.gc_stress_interval, 0)
+            || forceMajor
+            || uGt(@core.soft_mem_limit_bytes, 0);
+        let maxLive = if (aggressive) (gcNurseryDataBytes() >>> 1) else 114688;
+        let bcounts: Cell Int = __rtAllocaArray(4);
+        __rtIndex(bcounts, 0) <- 0;
+        __rtIndex(bcounts, 1) <- 0;
+        __rtIndex(bcounts, 2) <- 0;
+        __rtIndex(bcounts, 3) <- 0;
+        let candCount = cell 0;
+        let candLiveBytes = cell 0;
+
+        let curN: Cell (Option Ptr) = __rtAlloca();
+        curN <- @core.nurseries_head;
+        let walkN = cell true;
+        while (@walkN) {
+            match @curN {
+                None -> { walkN <- false },
+                Some(n) -> {
+                    let m = nursMid(n);
+                    let t = nursTail(n);
+                    if (readFlag(t.any_marked)
+                        && !readFlag(m.owned)
+                        && !readFlag(t.pinned)
+                        && !readFlag(t.is_noscan)) {
+                        let lb = i32ToInt(@t.live_bytes) & maskU32();
+                        if (uGt(lb, 0) && uLe(lb, maxLive)) {
+                            let bi =
+                                if (uLe(lb, 16384)) 0
+                                else if (uLe(lb, 32768)) 1
+                                else if (uLe(lb, 65536)) 2
+                                else 3;
+                            __rtIndex(bcounts, bi) <- @__rtIndex(bcounts, bi) + 1;
+                            candCount <- @candCount + 1;
+                            candLiveBytes <- @candLiveBytes + lb
+                        }
+                    };
+                    curN <- @m.next
+                },
+            }
+        };
+
+        let cc = @candCount;
+        let clb = @candLiveBytes;
+        let usablePerTarget = gcNurseryDataBytes() - gcNurseryMaxBytes();
+        let targetEst = uDivPos(clb, usablePerTarget) + 1;
+        let worthIt =
+            if (uLt(cc, 2) || uLe(cc, targetEst)) false
+            else if (!aggressive) {
+                let netReclaim = (cc - targetEst) * gcNurserySize();
+                if (uLt(cc, 64) || uLt(netReclaim, 16777216)) false
+                else if (uGe(clb * 20, cc * gcNurserySize() * 9)) false
+                else true
+            } else true;
+
+        if (worthIt) {
+            let copyBudget =
+                if (!forceMajor && @core.gc_evac_always == 0i32 && @core.gc_stress_interval == 0) {
+                    if (uGt(@core.soft_mem_limit_bytes, 0)) 25165824 else 8388608
+                } else -1;
+            match c_malloc(cc * 8) {
+                None -> (),
+                Some(candsRaw) -> {
+                    let cands: Cell Ptr = __rtPtrToCell(candsRaw);
+                    let boff: Cell Int = __rtAllocaArray(4);
+                    __rtIndex(boff, 0) <- 0;
+                    __rtIndex(boff, 1) <- @__rtIndex(bcounts, 0);
+                    __rtIndex(boff, 2) <- @__rtIndex(boff, 1) + @__rtIndex(bcounts, 1);
+                    __rtIndex(boff, 3) <- @__rtIndex(boff, 2) + @__rtIndex(bcounts, 2);
+
+                    curN <- @core.nurseries_head;
+                    walkN <- true;
+                    while (@walkN) {
+                        match @curN {
+                            None -> { walkN <- false },
+                            Some(n) -> {
+                                let m = nursMid(n);
+                                let t = nursTail(n);
+                                if (readFlag(t.any_marked)
+                                    && !readFlag(m.owned)
+                                    && !readFlag(t.pinned)
+                                    && !readFlag(t.is_noscan)) {
+                                    let lb = i32ToInt(@t.live_bytes) & maskU32();
+                                    if (uGt(lb, 0) && uLe(lb, maxLive)) {
+                                        let bi =
+                                            if (uLe(lb, 16384)) 0
+                                            else if (uLe(lb, 32768)) 1
+                                            else if (uLe(lb, 65536)) 2
+                                            else 3;
+                                        let pos = @__rtIndex(boff, bi);
+                                        if (uLt(pos, cc)) {
+                                            __rtIndex(cands, pos) <- n;
+                                            __rtIndex(boff, bi) <- pos + 1
+                                        }
+                                    }
+                                };
+                                curN <- @m.next
+                            },
+                        }
+                    };
+
+                    match allocNurseryCommonLocked(true) {
+                        None -> c_free(Some(candsRaw)),
+                        Some(dst0) -> {
+                            let dstCell: Cell Ptr = __rtAlloca();
+                            dstCell <- dst0;
+                            let reserveCell: Cell (Option Ptr) = __rtAlloca();
+                            reserveCell <- allocNurseryCommonLocked(true);
+                            let targetsUsed = cell 1;
+                            let evacCount = cell 0;
+                            let objsMoved = cell 0;
+                            let exactBytesMoved = cell 0;
+                            let evacMin = cell (-1);
+                            let evacMax = cell 0;
+
+                            let i = cell 0;
+                            let copyLoop = cell true;
+                            while (@copyLoop && uLt(@i, cc)) {
+                                let k = @i;
+                                let src = @__rtIndex(cands, k);
+                                let srcBase = @nursHead(src).base;
+                                let nlimit = srcBase + gcNurserySize();
+                                let st = nursTail(src);
+                                let srcExact = cell (i32ToInt(@st.live_bytes) & maskU32());
+                                let skipSrc = cell false;
+                                if (readFlag(st.needs_sweep)) {
+                                    srcExact <- 0;
+                                    let smbits = nursMarkBits(src);
+                                    let w: Cell Int = __rtAlloca();
+                                    w <- gcNurseryFirstBmapWord();
+                                    while (uLt(@w, gcNurseryBmapWords())) {
+                                        let wi = @w;
+                                        let m: Cell Int = __rtAlloca();
+                                        m <- @__rtIndex(smbits, wi);
+                                        while (@m != 0) {
+                                            let mv = @m;
+                                            let bit = trailingZeros(mv);
+                                            m <- mv & (mv - 1);
+                                            let oldSlot = (wi << 6) + bit;
+                                            let oldHdrAddr = srcBase + (oldSlot << 3);
+                                            let hdr = loadWordAt(oldHdrAddr);
+                                            let ob0 = (getPayloadWordsHdr(hdr) + 1) * wordSize();
+                                            let ob = if (uGt(oldHdrAddr + ob0, nlimit)) nlimit - oldHdrAddr else ob0;
+                                            srcExact <- @srcExact + ob
+                                        };
+                                        w <- wi + 1
+                                    };
+                                    if (@srcExact == 0 || uGt(@srcExact, maxLive)) {
+                                        skipSrc <- true
+                                    }
+                                };
+                                if (!@skipSrc) {
+                                    if (copyBudget != -1 && uGt(@exactBytesMoved + @srcExact, copyBudget)) {
+                                        copyLoop <- false
+                                    } else {
+                                        let curDst = @dstCell;
+                                        let dh = nursHead(curDst);
+                                        let needRes = uLt(@dh.end - @dh.cur, gcNurseryDataBytes())
+                                            && match @reserveCell { Some(_) -> false, None -> true };
+                                        if (needRes) {
+                                            reserveCell <- allocNurseryCommonLocked(true);
+                                            match @reserveCell {
+                                                None -> { copyLoop <- false },
+                                                Some(_) -> (),
+                                            }
+                                        };
+                                        if (@copyLoop) {
+                                            writeFlag(st.evacuating, true);
+                                            let ec = @evacCount;
+                                            __rtIndex(cands, ec) <- src;
+                                            evacCount <- ec + 1;
+                                            let slo = srcBase + gcNurseryDataOff();
+                                            let shi = srcBase + gcNurserySize();
+                                            if (uLt(slo, @evacMin)) evacMin <- slo;
+                                            if (uGt(shi, @evacMax)) evacMax <- shi;
+
+                                            let smbits = nursMarkBits(src);
+                                            let w: Cell Int = __rtAlloca();
+                                            w <- gcNurseryFirstBmapWord();
+                                            while (uLt(@w, gcNurseryBmapWords())) {
+                                                let wi = @w;
+                                                let m: Cell Int = __rtAlloca();
+                                                m <- @__rtIndex(smbits, wi);
+                                                while (@m != 0) {
+                                                    let mv = @m;
+                                                    let bit = trailingZeros(mv);
+                                                    m <- mv & (mv - 1);
+                                                    let oldSlot = (wi << 6) + bit;
+                                                    let oldHdrAddr = srcBase + (oldSlot << 3);
+                                                    let hdr = loadWordAt(oldHdrAddr);
+                                                    let ob0 = (getPayloadWordsHdr(hdr) + 1) * wordSize();
+                                                    let ob = if (uGt(oldHdrAddr + ob0, nlimit)) nlimit - oldHdrAddr else ob0;
+
+                                                    let d0 = @dstCell;
+                                                    let dh0 = nursHead(d0);
+                                                    if (uGt(@dh0.cur + ob, @dh0.end)) {
+                                                        let dt0 = nursTail(d0);
+                                                        let rec = nurseryHasHole(d0);
+                                                        writeFlag(dt0.recyclable, rec);
+                                                        nursSetScanLine(dt0, if (rec) gcNurseryFirstLine() else gcNurseryLines());
+                                                        match @reserveCell {
+                                                            Some(r) -> {
+                                                                dstCell <- r;
+                                                                reserveCell <- None;
+                                                                targetsUsed <- @targetsUsed + 1
+                                                            },
+                                                            None -> c_abort(),
+                                                        }
+                                                    };
+
+                                                    let d = @dstCell;
+                                                    let dh1 = nursHead(d);
+                                                    let dm1 = nursMid(d);
+                                                    let dt1 = nursTail(d);
+                                                    let newHdrAddr = @dh1.cur;
+                                                    dh1.cur <- newHdrAddr + ob;
+                                                    let _ = c_memcpy(__rtIntToPtr(newHdrAddr), __rtIntToPtr(oldHdrAddr), ob);
+
+                                                    let nh0 = hdr & (~headerRememberedBit());
+                                                    let newHdr = if (!isNoscanHdr(nh0)) (nh0 | headerOldBit()) else nh0;
+                                                    storeWordAt(newHdrAddr, newHdr);
+
+                                                    let dbase = @dh1.base;
+                                                    let newSlot = (newHdrAddr - dbase) >>> 3;
+                                                    let nbit = 1 << (newSlot & 63);
+                                                    let nwi = newSlot >>> 6;
+                                                    let dab = __rtIndex(nursAllocBits(d), nwi);
+                                                    dab <- @dab | nbit;
+                                                    let dmb = __rtIndex(nursMarkBits(d), nwi);
+                                                    dmb <- @dmb | nbit;
+                                                    dm1.live_count <- intToI32((i32ToInt(@dm1.live_count) & maskU32()) + 1);
+                                                    dt1.live_bytes <- intToI32((i32ToInt(@dt1.live_bytes) & maskU32()) + ob);
+
+                                                    let lLo = (newHdrAddr - dbase) >>> gcNurseryLineShift();
+                                                    let lHi0 = ((newHdrAddr + ob - 1) - dbase) >>> gcNurseryLineShift();
+                                                    let lHi = if (uGe(lHi0, gcNurseryLines())) gcNurseryLines() - 1 else lHi0;
+                                                    let dlbits = nursLineBits(d);
+                                                    let ln = cell lLo;
+                                                    while (uLe(@ln, lHi)) {
+                                                        let lcur = @ln;
+                                                        let lslot = __rtIndex(dlbits, lcur >>> 6);
+                                                        lslot <- @lslot | (1 << (lcur & 63));
+                                                        ln <- lcur + 1
+                                                    };
+
+                                                    storeWordAt(oldHdrAddr + headerSize(), newHdrAddr + headerSize());
+                                                    objsMoved <- @objsMoved + 1;
+                                                    exactBytesMoved <- @exactBytesMoved + ob
+                                                };
+                                                w <- wi + 1
+                                            }
+                                        }
+                                    }
+                                };
+                                i <- k + 1
+                            };
+
+                            match @reserveCell {
+                                Some(r) -> {
+                                    unlinkAndReleaseNurseryLocked(r, false);
+                                    reserveCell <- None
+                                },
+                                None -> (),
+                            };
+                            let finalDst = @dstCell;
+                            if (@nursMid(finalDst).live_count == 0i32) {
+                                unlinkAndReleaseNurseryLocked(finalDst, false);
+                                targetsUsed <- @targetsUsed - 1
+                            } else {
+                                let dt = nursTail(finalDst);
+                                let rec = nurseryHasHole(finalDst);
+                                writeFlag(dt.recyclable, rec);
+                                nursSetScanLine(dt, if (rec) gcNurseryFirstLine() else gcNurseryLines())
+                            };
+
+                            let ecFinal = @evacCount;
+                            let omFinal = @objsMoved;
+                            if (ecFinal == 0 || omFinal == 0) {
+                                c_free(Some(candsRaw))
+                            } else {
+                                let evacBase = @evacMin & (~(gcNurserySize() - 1));
+                                let evacSpan = @evacMax - evacBase;
+                                let evacBmapBuf: Cell Int = __rtAllocaArray(1024);
+                                let evacBmap: Cell (Option (Cell Int)) = __rtAlloca();
+                                evacBmap <- None;
+                                let bmapBits = evacSpan >>> gcNurseryShift();
+                                let bmapWords = (bmapBits + 63) >>> 6;
+                                if (uGt(bmapWords, 0) && uLe(bmapWords, gcEvacBmapMaxWords())) {
+                                    let _ = c_memset(__rtCellToPtr(evacBmapBuf), 0i32, bmapWords * 8);
+                                    let j: Cell Int = __rtAlloca();
+                                    j <- 0;
+                                    while (uLt(@j, ecFinal)) {
+                                        let ji = @j;
+                                        let bi = (@nursHead(@__rtIndex(cands, ji)).base - evacBase) >>> gcNurseryShift();
+                                        let slot = __rtIndex(evacBmapBuf, bi >>> 6);
+                                        slot <- @slot | (1 << (bi & 63));
+                                        j <- ji + 1
+                                    };
+                                    evacBmap <- Some(evacBmapBuf)
+                                };
+
+                                // 1. Fixup all marked non-evacuating scannable nurseries
+                                let fixNurs: Cell Int = __rtAlloca();
+                                fixNurs <- 0;
+                                curN <- @core.nurseries_head;
+                                walkN <- true;
+                                while (@walkN) {
+                                    match @curN {
+                                        None -> { walkN <- false },
+                                        Some(n) -> {
+                                            let t = nursTail(n);
+                                            if (!readFlag(t.evacuating)
+                                                && readFlag(t.any_marked)
+                                                && !readFlag(t.is_noscan)) {
+                                                pnursListAppendLocked(fixNurs, n)
+                                            };
+                                            curN <- @nursMid(n).next
+                                        },
+                                    }
+                                };
+                                let fnCnt = @fixNurs;
+                                let ranPar = cell false;
+                                if (uGe(fnCnt, 16)) {
+                                    pmarkEnsurePoolLocked();
+                                    if (uGt(@ms.pmark_worker_count, 0)) {
+                                        ms.pnurs_count <- fnCnt;
+                                        ms.pevac_base <- evacBase;
+                                        ms.pevac_span <- evacSpan;
+                                        ms.pevac_bmap <- @evacBmap;
+                                        core.evac_parallel_fixups <- @core.evac_parallel_fixups + 1;
+                                        pmarkRunParallelNurseryWorkLocked(pworkEvacFixupNurseries());
+                                        ranPar <- true
+                                    }
+                                };
+                                if (!@ranPar) {
+                                    match @ms.pnurs_list {
+                                        Some(list) -> {
+                                            let j: Cell Int = __rtAlloca();
+                                            j <- 0;
+                                            while (uLt(@j, fnCnt)) {
+                                                let ji = @j;
+                                                evacFixupNursery(@__rtIndex(list, ji), evacBase, evacSpan, @evacBmap);
+                                                j <- ji + 1
+                                            }
+                                        },
+                                        None -> (),
+                                    }
+                                };
+
+                                // 2. Fixup all marked non-noscan 16 KB slab pages
+                                let curC: Cell (Option (Cell GcChunk)) = __rtAlloca();
+                                curC <- @core.chunks_head;
+                                let walkC = cell true;
+                                while (@walkC) {
+                                    match @curC {
+                                        None -> { walkC <- false },
+                                        Some(ch) -> {
+                                            let pi = cell @ch.first_data_page;
+                                            while (uLt(@pi, gcPagesPerChunk())) {
+                                                let pidx = @pi;
+                                                let p = chunkPageAt(ch, pidx);
+                                                if (readU8(p.state) == gcPageInuse()
+                                                    && !readFlag(p.is_noscan)
+                                                    && pageLiveCount(p) != 0) {
+                                                    let pbase = @p.base;
+                                                    let slotSz = pageSlotSize(p);
+                                                    let mbits = pageMarkBits(p);
+                                                    let w: Cell Int = __rtAlloca();
+                                                    w <- 0;
+                                                    while (uLt(@w, gcBitmapWords())) {
+                                                        let wi = @w;
+                                                        let m: Cell Int = __rtAlloca();
+                                                        m <- @__rtIndex(mbits, wi);
+                                                        while (@m != 0) {
+                                                            let mv = @m;
+                                                            let bit = trailingZeros(mv);
+                                                            m <- mv & (mv - 1);
+                                                            let slotIdx = (wi << 6) + bit;
+                                                            evacFixupObjectFields(pbase + slotIdx * slotSz, 0, evacBase, evacSpan, @evacBmap)
+                                                        };
+                                                        w <- wi + 1
+                                                    }
+                                                };
+                                                pi <- @pi + 1
+                                            };
+                                            curC <- @ch.next
+                                        },
+                                    }
+                                };
+
+                                // 3. Fixup all marked non-noscan large objects
+                                let curL: Cell (Option (Cell GcLarge)) = __rtAlloca();
+                                curL <- @core.large_head;
+                                let walkL = cell true;
+                                while (@walkL) {
+                                    match @curL {
+                                        None -> { walkL <- false },
+                                        Some(lo) -> {
+                                            if (readFlag(lo.marked)) {
+                                                evacFixupObjectFields(@lo.payload_ptr - headerSize(), @lo.payload_words, evacBase, evacSpan, @evacBmap)
+                                            };
+                                            curL <- @lo.next
+                                        },
+                                    }
+                                };
+
+                                // 4. Fixup all threads' scoped pointer arrays & scanned regions
+                                let curT: Cell (Option Ptr) = __rtAlloca();
+                                curT <- rt_gc_aux_threads_head();
+                                let walkT = cell true;
+                                while (@walkT) {
+                                    match @curT {
+                                        None -> { walkT <- false },
+                                        Some(thr) -> {
+                                            let tm = threadMeta(thr);
+                                            let curArr: Cell (Option (Cell ScopedPtrArray)) = __rtAlloca();
+                                            curArr <- @tm.scoped_ptr_arrays;
+                                            let walkArr = cell true;
+                                            while (@walkArr) {
+                                                match @curArr {
+                                                    None -> { walkArr <- false },
+                                                    Some(arr) -> {
+                                                        let pay = scopedPtrPayloadCell(arr);
+                                                        let length = @pay;
+                                                        let stride = @arr.stride;
+                                                        let elemBase = __rtPtrToInt(__rtCellToPtr(pay)) + 8;
+                                                        match @arr.offsets {
+                                                            None -> {
+                                                                let j: Cell Int = __rtAlloca();
+                                                                j <- 0;
+                                                                while (uLt(@j, length)) {
+                                                                    let elem = elemBase + @j * stride;
+                                                                    let val: Cell Int = __rtAlloca();
+                                                                    let orig = readUnalignedWord(elem);
+                                                                    val <- orig;
+                                                                    evacFixupPtrSlot(val, evacBase, evacSpan, @evacBmap);
+                                                                    if (@val != orig) writeUnalignedWord(elem, @val);
+                                                                    j <- @j + 1
+                                                                }
+                                                            },
+                                                            Some(offsPtr) -> {
+                                                                let offs: Cell Int32 = __rtPtrToCell(offsPtr);
+                                                                let scnt = @arr.slot_count;
+                                                                let j: Cell Int = __rtAlloca();
+                                                                j <- 0;
+                                                                while (uLt(@j, length)) {
+                                                                    let elem = elemBase + @j * stride;
+                                                                    let s = cell 0;
+                                                                    while (uLt(@s, scnt)) {
+                                                                        let si = @s;
+                                                                        let cellAddr = elem + (i32ToInt(@__rtIndex(offs, si)) & maskU32());
+                                                                        let val: Cell Int = __rtAlloca();
+                                                                        let orig = readUnalignedWord(cellAddr);
+                                                                        val <- orig;
+                                                                        evacFixupPtrSlot(val, evacBase, evacSpan, @evacBmap);
+                                                                        if (@val != orig) writeUnalignedWord(cellAddr, @val);
+                                                                        s <- si + 1
+                                                                    };
+                                                                    j <- @j + 1
+                                                                }
+                                                            },
+                                                        };
+                                                        curArr <- @arr.next
+                                                    },
+                                                }
+                                            };
+
+                                            let curReg: Cell (Option (Cell ScannedRegion)) = __rtAlloca();
+                                            curReg <- @tm.scanned_regions;
+                                            let walkReg = cell true;
+                                            while (@walkReg) {
+                                                match @curReg {
+                                                    None -> { walkReg <- false },
+                                                    Some(reg) -> {
+                                                        let curSlab: Cell (Option (Cell ScannedRegionSlab)) = __rtAlloca();
+                                                        curSlab <- @reg.head;
+                                                        let walkSlab = cell true;
+                                                        while (@walkSlab) {
+                                                            match @curSlab {
+                                                                None -> { walkSlab <- false },
+                                                                Some(slab) -> {
+                                                                    let wordsCell = scannedSlabWordsCell(slab);
+                                                                    let used = @slab.used;
+                                                                    let cursor = cell 0;
+                                                                    while (uLt(@cursor, used)) {
+                                                                        let c0 = @cursor;
+                                                                        let header = @__rtIndex(wordsCell, c0);
+                                                                        let c1 = c0 + 1;
+                                                                        let words = header & 255;
+                                                                        let mask = cell (header >>> sdrRegionMaskShift());
+                                                                        while (@mask != 0) {
+                                                                            let mv = @mask;
+                                                                            let word = trailingZeros(mv);
+                                                                            let wslot = __rtIndex(wordsCell, c1 + word);
+                                                                            evacFixupPtrSlot(wslot, evacBase, evacSpan, @evacBmap);
+                                                                            mask <- mv & (mv - 1)
+                                                                        };
+                                                                        cursor <- c1 + words
+                                                                    };
+                                                                    curSlab <- @slab.next
+                                                                },
+                                                            }
+                                                        };
+                                                        curReg <- @reg.next
+                                                    },
+                                                }
+                                            };
+                                            curT <- @tm.next
+                                        },
+                                    }
+                                };
+
+                                if (@core.gc_verify_wb != 0i32) {
+                                    evacVerifyGlobalRootsAndHandlesLocked(evacBase, evacSpan)
+                                };
+
+                                let movedBytes = @exactBytesMoved;
+                                if (uGe(@ms.major_marked_nursery_bytes, movedBytes)) {
+                                    ms.major_marked_nursery_bytes <- @ms.major_marked_nursery_bytes - movedBytes
+                                } else {
+                                    ms.major_marked_nursery_bytes <- 0
+                                };
+
+                                let rj = cell 0;
+                                while (uLt(@rj, ecFinal)) {
+                                    let rk = @rj;
+                                    unlinkAndReleaseNurseryLocked(@__rtIndex(cands, rk), forceMajor);
+                                    rj <- rk + 1
+                                };
+                                c_free(Some(candsRaw));
+
+                                ms.evac_cycles <- @ms.evac_cycles + 1;
+                                if (uGt(ecFinal, @targetsUsed)) {
+                                    core.evac_nurseries_reclaimed <- @core.evac_nurseries_reclaimed + (ecFinal - @targetsUsed)
+                                };
+                                core.evac_objects_moved <- @core.evac_objects_moved + omFinal;
+                                ms.evac_bytes_moved <- @ms.evac_bytes_moved + movedBytes;
+                                if (@core.gc_stats_verbose != 0i32) {
+                                    ms.stw_evac_ns <- @ms.stw_evac_ns + (c_time_mono_ns() - tEvacStart)
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+

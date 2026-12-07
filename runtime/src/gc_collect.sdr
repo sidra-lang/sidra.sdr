@@ -1,0 +1,1496 @@
+// Sidra Freestanding GC Collection Orchestrator & C Bridges (`runtime/src/gc_collect.sdr`)
+//
+// Owns atexit stats/shutdown hooks, STW coordination, incremental/concurrent/minor/major
+// collection state machine (`gcCollectLocked`), safepoint slow paths, and PAL bridges.
+
+use rt_externs.*
+use rt_core.*
+use std.bits.{popCount}
+use gc_tables.*
+use gc_aux.*
+use gc_mark.*
+use gc_pmark.*
+use gc_evac.*
+use gc_verify.*
+
+// Upward concurrency runtime hooks (defined in `runtime/src/conc.sdr`)
+extern "sdr_conc_sweep_unreachable" def c_conc_sweep_unreachable(): Void
+extern "sdr_conc_on_shutdown" def c_conc_on_shutdown(): Void
+
+// ============================================================================
+// Atexit Stats & Shutdown, STW Resume, Core Collection Engine & Bridges
+// ============================================================================
+
+def gcPrintStatsAtexit(): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    gcLock();
+    let minorC = @core.minor_collections;
+    let majorC = @core.major_collections;
+    let totalStw = @ms.total_stw_ns;
+    let maxStw = @ms.max_stw_ns;
+    let lastLive = @core.last_live_bytes;
+    let extLive = externalLiveBytesLocked();
+    let verbose = @core.gc_stats_verbose != 0i32;
+
+    let stwMinor = @ms.stw_minor_ns;
+    let stwMajor = @ms.stw_major_ns;
+    let incSlices = @core.inc_slice_count;
+    let concCycles = @core.conc_mark_cycles;
+    let stwPark = @ms.stw_park_ns;
+    let stwClear = @ms.stw_clear_ns;
+    let stwRoots = @ms.stw_roots_ns;
+    let stwRemset = @ms.stw_remset_ns;
+    let stwPmark = @ms.stw_pmark_ns;
+    let stwConc = @ms.stw_conc_ns;
+    let stwSlab = @ms.stw_slab_ns;
+    let stwNurs = @ms.stw_nursery_ns;
+    let stwLarge = @ms.stw_large_ns;
+    let stwEvac = @ms.stw_evac_ns;
+    let evCycles = @ms.evac_cycles;
+    let evRecl = @core.evac_nurseries_reclaimed;
+    let evObjs = @core.evac_objects_moved;
+    let evBytes = @ms.evac_bytes_moved;
+    let nCount = @core.nursery_count;
+    let cCount = @core.chunk_count;
+    let lCount = @core.large_count;
+
+    let nRec = cell 0;
+    let lowU = cell 0;
+    let midU = cell 0;
+    let hiU = cell 0;
+    let nLive = cell 0;
+    let nsPages = cell 0;
+    let nsLive = cell 0;
+    let ptrPages = cell 0;
+    let ptrLive = cell 0;
+
+    if (verbose) {
+        let q1 = gcNurseryDataBytes() >>> 2;
+        let q3 = (gcNurseryDataBytes() * 3) >>> 2;
+        let curN: Cell (Option Ptr) = __rtAlloca();
+        curN <- @core.nurseries_head;
+        let walkN = cell true;
+        while (@walkN) {
+            match @curN {
+                None -> { walkN <- false },
+                Some(n) -> {
+                    let t = nursTail(n);
+                    let lb = i32ToInt(@t.live_bytes) & maskU32();
+                    nLive <- @nLive + lb;
+                    if (readFlag(t.recyclable)) nRec <- @nRec + 1;
+                    if (uLt(lb, q1)) lowU <- @lowU + 1
+                    else if (uLt(lb, q3)) midU <- @midU + 1
+                    else hiU <- @hiU + 1;
+                    curN <- @nursMid(n).next
+                },
+            }
+        };
+        let curC: Cell (Option (Cell GcChunk)) = __rtAlloca();
+        curC <- @core.chunks_head;
+        let walkC = cell true;
+        while (@walkC) {
+            match @curC {
+                None -> { walkC <- false },
+                Some(ch) -> {
+                    let pi = cell @ch.first_data_page;
+                    while (uLt(@pi, gcPagesPerChunk())) {
+                        let p = chunkPageAt(ch, @pi);
+                        if (readU8(p.state) == gcPageInuse()) {
+                            let pb = pageLiveCount(p) * pageSlotSize(p);
+                            if (readFlag(p.is_noscan)) {
+                                nsPages <- @nsPages + 1;
+                                nsLive <- @nsLive + pb
+                            } else {
+                                ptrPages <- @ptrPages + 1;
+                                ptrLive <- @ptrLive + pb
+                            }
+                        };
+                        pi <- @pi + 1
+                    };
+                    curC <- @ch.next
+                },
+            }
+        }
+    };
+    gcUnlock();
+
+    c_stdio_flush(2i32);
+    writeStderrLit("[sidra-gc] minor=");
+    writeStderrU64(minorC);
+    writeStderrLit(" major=");
+    writeStderrU64(majorC);
+    writeStderrLit(" stw_ms=");
+    writeStderrNsMs2(totalStw);
+    writeStderrLit(" max_stw_ms=");
+    writeStderrNsMs2(maxStw);
+    writeStderrLit(" live_mb=");
+    writeStderrBytesMb2(lastLive);
+    writeStderrLit(" ext_mb=");
+    writeStderrBytesMb2(extLive);
+    writeStderrLit("\n");
+    if (verbose) {
+        writeStderrLit("[sidra-gc-phases] minor_ms=");
+        writeStderrNsMs2(stwMinor);
+        writeStderrLit(" major_ms=");
+        writeStderrNsMs2(stwMajor);
+        writeStderrLit(" inc_slices=");
+        writeStderrU64(incSlices);
+        writeStderrLit(" conc_cycles=");
+        writeStderrU64(concCycles);
+        writeStderrLit(" | park=");
+        writeStderrNsMs2(stwPark);
+        writeStderrLit(" clear=");
+        writeStderrNsMs2(stwClear);
+        writeStderrLit(" roots=");
+        writeStderrNsMs2(stwRoots);
+        writeStderrLit(" remset=");
+        writeStderrNsMs2(stwRemset);
+        writeStderrLit(" pmark=");
+        writeStderrNsMs2(stwPmark);
+        writeStderrLit(" conc=");
+        writeStderrNsMs2(stwConc);
+        writeStderrLit(" slab=");
+        writeStderrNsMs2(stwSlab);
+        writeStderrLit(" nurs=");
+        writeStderrNsMs2(stwNurs);
+        writeStderrLit(" evac=");
+        writeStderrNsMs2(stwEvac);
+        writeStderrLit(" large=");
+        writeStderrNsMs2(stwLarge);
+        writeStderrLit(" | nurseries=");
+        writeStderrU64(nCount);
+        writeStderrLit(" (");
+        writeStderrBytesMb1(@nLive);
+        writeStderrLit("MB rec=");
+        writeStderrU64(@nRec);
+        writeStderrLit(" util=<25%:");
+        writeStderrU64(@lowU);
+        writeStderrLit(",25-75%:");
+        writeStderrU64(@midU);
+        writeStderrLit(",>75%:");
+        writeStderrU64(@hiU);
+        writeStderrLit(") evac(c=");
+        writeStderrU64(evCycles);
+        writeStderrLit(" recl=");
+        writeStderrU64(evRecl);
+        writeStderrLit(" obj=");
+        writeStderrU64(evObjs);
+        writeStderrLit(" ");
+        writeStderrBytesMb1(evBytes);
+        writeStderrLit("MB) slabs(ns=");
+        writeStderrU64(@nsPages);
+        writeStderrLit("/");
+        writeStderrBytesMb1(@nsLive);
+        writeStderrLit("MB ptr=");
+        writeStderrU64(@ptrPages);
+        writeStderrLit("/");
+        writeStderrBytesMb1(@ptrLive);
+        writeStderrLit("MB chunks=");
+        writeStderrU64(cCount);
+        writeStderrLit(") large=");
+        writeStderrU64(lCount);
+        writeStderrLit("\n")
+    }
+}
+
+def clearUnsweptNurseryListForShutdownLocked(head: Cell (Option Ptr)): Void = {
+    let walking = cell true;
+    while (@walking) {
+        match @head {
+            None -> { walking <- false },
+            Some(n) -> {
+                let t = nursTail(n);
+                head <- @t.recycle_next;
+                t.recycle_next <- None;
+                writeFlag(t.needs_sweep, false);
+                writeFlag(t.recyclable, false)
+            },
+        }
+    }
+}
+
+def gcAtexitShutdown(): Void = {
+    c_conc_on_shutdown();
+    let core = gcCore();
+    let ms = gcMark();
+    gcLock();
+    ms.gc_shutting_down <- 1i32;
+    if (@core.conc_mark_running != 0i32 || @core.inc_mark_active != 0i32) {
+        if (@core.conc_mark_running != 0i32) {
+            cmarkStopAndJoinLocked();
+            cmarkFreeSnapshotLocked()
+        };
+        pmarkClearQueueLocked();
+        ms.cmark_deferred_len <- 0;
+        let unswept = @core.unswept_pages;
+        let full = @core.full_pages;
+        let b = cell 0;
+        while (uLt(@b, gcSlabBuckets())) {
+            let bi = @b;
+            let uhead = __rtIndex(unswept, bi);
+            let fhead = __rtIndex(full, bi);
+            let popping = cell true;
+            while (@popping) {
+                match pageListPop(uhead) {
+                    None -> { popping <- false },
+                    Some(p) -> pageListPush(fhead, p, pageListFull()),
+                }
+            };
+            b <- bi + 1
+        };
+        clearUnsweptNurseryListForShutdownLocked(core.unswept_nurseries_low);
+        clearUnsweptNurseryListForShutdownLocked(core.unswept_nurseries_high);
+        core.unswept_nursery_exact_bytes <- 0;
+        core.unswept_nursery_retired_bytes <- 0;
+        __rtAtomicStore(core.gc_mark_bits_dirty, 1i32, 2);
+        core.inc_mark_active <- 0i32;
+        ms.inc_cycle_slices <- 0;
+        ms.inc_alloc_bytes_in_cycle <- 0
+    };
+    gcUnlock()
+}
+
+pub def registerAtexitHooks(statsEnabled: Int32): Void = {
+    if (statsEnabled != 0i32) {
+        let _ = c_atexit_raw(__rtFnPtr(gcPrintStatsAtexit));
+        ()
+    };
+    // Registered after gcPrintStatsAtexit so LIFO atexit joins concurrent workers before stats/teardown.
+    let _ = c_atexit_raw(__rtFnPtr(gcAtexitShutdown));
+    ()
+}
+
+def gcResumeMutatorsLocked(collectorOpt: Option Ptr, stwStartNs: Int, isMajor: Bool, pauseKind: String): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    if (@core.gc_stats_enabled != 0i32 && stwStartNs != 0) {
+        let dt = c_time_mono_ns() - stwStartNs;
+        ms.total_stw_ns <- @ms.total_stw_ns + dt;
+        if (uGt(dt, @ms.max_stw_ns)) ms.max_stw_ns <- dt;
+        if (isMajor) ms.stw_major_ns <- @ms.stw_major_ns + dt
+        else ms.stw_minor_ns <- @ms.stw_minor_ns + dt;
+        if (@core.gc_stats_pauses != 0i32 && uGe(dt, 8000000)) {
+            c_stdio_flush(2i32);
+            writeStderrLit("[sidra-gc-pause] kind=");
+            writeStderrLit(pauseKind);
+            writeStderrLit(" ms=");
+            writeStderrNsMs2(dt);
+            writeStderrLit(" live_mb=");
+            writeStderrBytesMb1(@core.last_live_bytes);
+            writeStderrLit(" alloc_mb=");
+            writeStderrBytesMb1(@ms.inc_alloc_bytes_in_cycle);
+            writeStderrLit(" inc_slices=");
+            writeStderrU64(@ms.inc_cycle_slices);
+            writeStderrLit("\n")
+        }
+    };
+    match collectorOpt {
+        Some(thr) -> setThreadState(thr, thrRunning(), true),
+        None -> (),
+    };
+    stwBumpEpochLocked();
+    __rtAtomicStore(gStwRequested(), 0i32, 4);
+    stwSetInProgressLocked(0i32);
+    c_cond_broadcast(stwResumeCv())
+}
+
+def resetOwnedEmptyNurseryLocked(core: Cell GcCoreState, n: Ptr): Void = {
+    let h = nursHead(n);
+    let m = nursMid(n);
+    let t = nursTail(n);
+    let base = @h.base;
+    if (@core.gc_poison_reclaimed != 0i32) {
+        let _ = c_memset(__rtIntToPtr(base + gcNurseryDataOff()), gcPoisonByte(), gcNurseryDataBytes());
+        ()
+    };
+    h.cur <- base + gcNurseryDataOff();
+    h.end <- base + gcNurserySize();
+    nursSetScanLine(t, gcNurseryLines());
+    m.live_count <- 0i32;
+    t.live_bytes <- 0i32;
+    writeFlag(t.recyclable, false);
+    writeFlag(t.dirty_since_scan, true);
+    writeFlag(t.needs_sweep, false);
+    let _ = c_memset(
+        __rtCellToPtr(__rtIndex(nursAllocBits(n), gcNurseryFirstBmapWord())),
+        0i32,
+        (gcNurseryBmapWords() - gcNurseryFirstBmapWord()) * 8
+    );
+    let _ = c_memset(
+        __rtCellToPtr(__rtIndex(nursMarkBits(n), gcNurseryFirstBmapWord())),
+        0i32,
+        (gcNurseryBmapWords() - gcNurseryFirstBmapWord()) * 8
+    );
+    let _ = c_memset(
+        __rtCellToPtr(__rtIndex(nursLineBits(n), gcNurseryFirstLineWord())),
+        0i32,
+        (gcNurseryLineWords() - gcNurseryFirstLineWord()) * 8
+    );
+    nurseryMarkDirtyLocked(n)
+}
+
+def reclaimUnownedEmptyNurseryLocked(core: Cell GcCoreState, n: Ptr, forceImmediate: Bool): Void = {
+    let h = nursHead(n);
+    let m = nursMid(n);
+    let t = nursTail(n);
+    match @m.prev {
+        Some(p) -> { nursMid(p).next <- @m.next },
+        None -> { core.nurseries_head <- @m.next },
+    };
+    match @m.next {
+        Some(nx) -> { nursMid(nx).prev <- @m.prev },
+        None -> (),
+    };
+    nurseryTableRemoveLocked(n);
+    if (@core.gc_poison_reclaimed == 0i32
+        && !forceImmediate
+        && @core.soft_mem_limit_bytes == 0
+        && uLt(@core.free_nursery_count, @core.free_nursery_limit)) {
+        m.next <- None;
+        m.prev <- None;
+        t.recycle_next <- @core.free_nurseries;
+        core.free_nurseries <- Some(n);
+        core.free_nursery_count <- @core.free_nursery_count + 1
+    } else if (@core.gc_poison_reclaimed == 0i32 && !forceImmediate) {
+        m.next <- None;
+        m.prev <- None;
+        t.recycle_next <- @core.pending_unmap_nurseries;
+        __rtAtomicStore(core.pending_unmap_nurseries, Some(n), 2)
+    } else {
+        let base = @h.base;
+        let raw = @m.raw_base;
+        c_vm_free_aligned(__rtIntToPtr(base), raw, gcNurserySize())
+    }
+}
+
+def classifyLiveNurseryLocked(
+    core: Cell GcCoreState,
+    n: Ptr,
+    totalLiveCell: Cell Int,
+    scannableLiveCell: Cell Int
+): Void = {
+    let m = nursMid(n);
+    let t = nursTail(n);
+    let lb = i32ToInt(@t.live_bytes) & maskU32();
+    let isNs = readFlag(t.is_noscan);
+    let isOwned = readFlag(m.owned);
+    if (readFlag(t.recyclable)) {
+        nursSetScanLine(t, gcNurseryFirstLine());
+        if (isOwned) {
+            if (!nurseryAdvanceHoleLocal(n, gcNurseryMinHoleLines() * gcNurseryLineSize())) {
+                unownNurseryFromThreadsLocked(n);
+                writeFlag(t.recyclable, false);
+                writeFlag(t.dirty_since_scan, false);
+                nursSetScanLine(t, gcNurseryLines());
+                core.clean_nursery_live_bytes <- @core.clean_nursery_live_bytes + lb;
+                if (!isNs) core.clean_nursery_scannable_bytes <- @core.clean_nursery_scannable_bytes + lb;
+                core.clean_nursery_retired_bytes <- @core.clean_nursery_retired_bytes + gcNurserySize()
+            } else {
+                writeFlag(t.recyclable, false);
+                writeFlag(t.dirty_since_scan, true);
+                nurseryMarkDirtyLocked(n);
+                totalLiveCell <- @totalLiveCell + lb;
+                if (!isNs) scannableLiveCell <- @scannableLiveCell + lb
+            }
+        } else {
+            writeFlag(t.dirty_since_scan, false);
+            core.clean_nursery_live_bytes <- @core.clean_nursery_live_bytes + lb;
+            if (!isNs) core.clean_nursery_scannable_bytes <- @core.clean_nursery_scannable_bytes + lb;
+            let rhead = if (uLt(lb, gcNurseryDataBytes() >>> 1)) core.recyclable_low_util else core.recyclable_high_util;
+            t.recycle_next <- @rhead;
+            rhead <- Some(n)
+        }
+    } else {
+        if (isOwned) {
+            unownNurseryFromThreadsLocked(n)
+        };
+        writeFlag(t.dirty_since_scan, false);
+        nursSetScanLine(t, gcNurseryLines());
+        core.clean_nursery_live_bytes <- @core.clean_nursery_live_bytes + lb;
+        if (!isNs) core.clean_nursery_scannable_bytes <- @core.clean_nursery_scannable_bytes + lb;
+        core.clean_nursery_retired_bytes <- @core.clean_nursery_retired_bytes + gcNurserySize()
+    }
+}
+
+// Exact single-rounding IEEE-754 `uint64_t -> double`: both 32-bit halves fit exactly in f64's 53-bit significand.
+def u64ToFloat(u: Int): Float =
+    intToFloat(u >>> 32) * 4294967296.0 + intToFloat(u & maskU32())
+
+pub def gcCollectLocked(collectorOpt: Option Ptr, forceMajor: Bool): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    let mayTimeInc = uGt(@core.inc_slice_us, 0)
+        && !forceMajor
+        && (@core.inc_mark_active != 0i32
+            || ((uGt(@core.major_collections, 0) || uGt(@core.minor_collections, 0))
+                && uGe(@core.last_scannable_live_bytes, @core.inc_mark_min_bytes)));
+    let stwStartNs = if (@core.gc_stats_enabled != 0i32 || mayTimeInc) c_time_mono_ns() else 0;
+    let prevLiveBeforeGc = @core.last_live_bytes;
+
+    stwSetInProgressLocked(1i32);
+    stwBumpEpochLocked();
+    core.large_ranges_ready <- 0i32;
+    __rtAtomicStore(gStwRequested(), 1i32, 4);
+
+    match collectorOpt {
+        Some(thr) -> setThreadState(thr, thrParked(), true),
+        None -> (),
+    };
+
+    while ((if (allThreadsParkedLocked()) 1i32 else 0i32) == 0i32) {
+        c_cond_wait(stwParkCv(), gcMu())
+    };
+    let tAfterPark = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+    if (@core.gc_stats_verbose != 0i32) {
+        ms.stw_park_ns <- @ms.stw_park_ns + (tAfterPark - stwStartNs)
+    };
+
+    let allocBeforeGc = cell @core.bytes_alloc_since_gc;
+    let scopedLiveBytes = cell 0;
+    let curT: Cell (Option Ptr) = __rtAlloca();
+    curT <- rt_gc_aux_threads_head();
+    let walkT = cell true;
+    while (@walkT) {
+        match @curT {
+            None -> { walkT <- false },
+            Some(thr) -> {
+                let tm = threadMeta(thr);
+                let la = @tm.local_alloc_bytes;
+                if (uGt(la, 0)) {
+                    allocBeforeGc <- uBudgetAdd(@allocBeforeGc, la);
+                    core.bytes_alloc_since_gc <- uBudgetAdd(@core.bytes_alloc_since_gc, la);
+                    tm.local_alloc_bytes <- 0
+                };
+                scopedLiveBytes <- uBudgetAdd(@scopedLiveBytes, @tm.scoped_ptr_bytes);
+                scopedLiveBytes <- uBudgetAdd(@scopedLiveBytes, @tm.scanned_region_slabs * sdrScannedSlabBytes());
+                curT <- @tm.next
+            },
+        }
+    };
+    let allocBefore = @allocBeforeGc;
+    let scopedLive = @scopedLiveBytes;
+    ms.alloc_bytes_since_major <- uBudgetAdd(@ms.alloc_bytes_since_major, allocBefore);
+
+    let isMajor = cell false;
+    let skipToSweep = cell false;
+    let returnedEarly = cell false;
+
+    // Handle an already-active incremental or concurrent Major Mark cycle
+    if (@core.inc_mark_active != 0i32) {
+        let wasConc = @core.conc_mark_running != 0i32;
+        if (wasConc) {
+            cmarkStopAndJoinLocked();
+            cmarkFreeSnapshotLocked()
+        };
+        if (forceMajor) {
+            if (wasConc) core.conc_mark_aborted <- @core.conc_mark_aborted + 1;
+            pmarkClearQueueLocked();
+            ms.cmark_deferred_len <- 0;
+            core.inc_mark_active <- 0i32;
+            ms.inc_cycle_slices <- 0;
+            ms.inc_alloc_bytes_in_cycle <- 0
+        } else {
+            ms.inc_alloc_bytes_in_cycle <- uBudgetAdd(@ms.inc_alloc_bytes_in_cycle, allocBefore);
+            let finishNow = wasConc || uGe(@ms.inc_alloc_bytes_in_cycle, incCycleMaxBudgetLocked());
+            ms.gc_minor_in_progress <- 0i32;
+            if (!wasConc) {
+                ms.pmark_parallel_active <- 1i32;
+                drainAllRemsetsIncLocked();
+                ms.pmark_parallel_active <- 0i32;
+                let tAfterRemset = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+                if (@core.gc_stats_verbose != 0i32) {
+                    ms.stw_remset_ns <- @ms.stw_remset_ns + (tAfterRemset - tAfterPark)
+                };
+                if (!finishNow) {
+                    let sliceNs0 = @core.inc_slice_us * 1000;
+                    let trig = @ms.inc_slice_trigger_bytes;
+                    let sliceNs =
+                        if (uGt(sliceNs0, 0) && uGt(trig, 0) && uGt(allocBefore, trig * 2)) {
+                            let mult0 = uDivPos(allocBefore, trig);
+                            let mult = if (uGt(mult0, 4)) 4 else mult0;
+                            sliceNs0 * mult
+                        } else sliceNs0;
+                    let deadline = if (uGt(sliceNs, 0)) c_time_mono_ns() + sliceNs else 0;
+                    let queueEmpty = pmarkRunSliceLocked(@ms.inc_use_workers != 0i32, deadline, @core.inc_slice_objects);
+                    let tAfterPmark = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+                    if (@core.gc_stats_verbose != 0i32) {
+                        ms.stw_pmark_ns <- @ms.stw_pmark_ns + (tAfterPmark - tAfterRemset)
+                    };
+                    if (!queueEmpty) {
+                        ms.inc_cycle_slices <- @ms.inc_cycle_slices + 1;
+                        core.inc_slice_count <- @core.inc_slice_count + 1;
+                        core.bytes_alloc_since_gc <- 0;
+                        core.gc_threshold_bytes <- @ms.inc_slice_trigger_bytes;
+                        gcResumeMutatorsLocked(collectorOpt, stwStartNs, true, "inc-slice");
+                        returnedEarly <- true
+                    }
+                }
+            };
+            if (!@returnedEarly) {
+                // Final Remark
+                let curN: Cell (Option Ptr) = __rtAlloca();
+                curN <- @core.nurseries_head;
+                let walkN: Cell Bool = __rtAlloca();
+                walkN <- true;
+                while (@walkN) {
+                    match @curN {
+                        None -> { walkN <- false },
+                        Some(n) -> {
+                            let t = nursTail(n);
+                            writeFlag(t.pinned, false);
+                            writeFlag(t.evacuating, false);
+                            curN <- @nursMid(n).next
+                        },
+                    }
+                };
+                curT <- rt_gc_aux_threads_head();
+                walkT <- true;
+                while (@walkT) {
+                    match @curT {
+                        None -> { walkT <- false },
+                        Some(thr) -> {
+                            let lp = threadLocalPages(thr);
+                            let sp = threadSparePages(thr);
+                            let stp = threadStressPages(thr);
+                            let c: Cell Int = __rtAlloca();
+                            c <- 0;
+                            while (uLt(@c, gcSlabBuckets())) {
+                                let ci = @c;
+                                __rtIndex(lp, ci) <- None;
+                                __rtIndex(sp, ci) <- None;
+                                __rtIndex(stp, ci) <- None;
+                                c <- ci + 1
+                            };
+                            curT <- @threadMeta(thr).next
+                        },
+                    }
+                };
+                let tBeforeRemarkRoots = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+                ms.pmark_parallel_active <- 1i32;
+                markAllRootsLocked(true);
+                drainAllRemsetsIncLocked();
+                cmarkDrainDeferredLocked();
+                let tAfterRemarkRoots = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+                if (@core.gc_stats_verbose != 0i32) {
+                    ms.stw_roots_ns <- @ms.stw_roots_ns + (tAfterRemarkRoots - tBeforeRemarkRoots)
+                };
+                let _ = pmarkRunSliceLocked(@ms.inc_use_workers != 0i32, 0, 0);
+                ms.pmark_parallel_active <- 0i32;
+                core.inc_mark_active <- 0i32;
+                ms.inc_cycle_slices <- 0;
+                ms.inc_alloc_bytes_in_cycle <- 0;
+                if (wasConc) core.conc_mark_cycles <- @core.conc_mark_cycles + 1;
+                isMajor <- true;
+                if (@core.gc_verify_wb != 0i32) {
+                    verifyMajorMarkClosureLocked()
+                };
+                let tAfterRemarkPmark = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+                if (@core.gc_stats_verbose != 0i32) {
+                    ms.stw_pmark_ns <- @ms.stw_pmark_ns + (tAfterRemarkPmark - tAfterRemarkRoots)
+                };
+                if (@core.gc_stats_pauses != 0i32) {
+                    c_stdio_flush(2i32);
+                    writeStderrLit("[sidra-gc-remark] roots=");
+                    writeStderrNsMs2(tAfterRemarkRoots - tBeforeRemarkRoots);
+                    writeStderrLit("ms pmark=");
+                    writeStderrNsMs2(tAfterRemarkPmark - tAfterRemarkRoots);
+                    writeStderrLit("ms finish_now=");
+                    writeStderrU64(if (finishNow) 1 else 0);
+                    writeStderrLit(" conc=");
+                    writeStderrU64(if (wasConc) 1 else 0);
+                    writeStderrLit("\n")
+                };
+                skipToSweep <- true
+            }
+        }
+    };
+
+    if (!@returnedEarly && !@skipToSweep) {
+        let genEnabled = __rtAtomicLoad(core.generational_enabled, 0) != 0i32;
+        let stressMajor = uGt(@core.gc_stress_interval, 0)
+            && uGt(@core.gc_stress_major_every, 0)
+            && uGe(@core.consecutive_minors, @core.gc_stress_major_every - 1);
+        let effLiveNow = uBudgetAdd(uBudgetAdd(@core.last_live_bytes, scopedLive), externalLiveBytesLocked());
+        let projectedOld = uBudgetAdd(@ms.last_major_live_bytes, @ms.old_bytes_grown_since_major);
+        let cleanupMajorDue = hasActiveCleanupsLocked() != 0i32
+            && uGe(@ms.alloc_bytes_since_major, @core.major_threshold_bytes);
+        let majorDec = forceMajor
+            || !genEnabled
+            || __rtAtomicLoad(core.gc_mark_bits_dirty, 1) != 0i32
+            || (@core.major_collections == 0 && @core.minor_collections == 0)
+            || stressMajor
+            || cleanupMajorDue
+            || uGe(effLiveNow, @core.major_threshold_bytes)
+            || uGe(projectedOld, @core.major_threshold_bytes)
+            || uGe(uBudgetAdd(@core.large_total_bytes, scopedLive), @core.major_threshold_bytes);
+        isMajor <- majorDec;
+
+        // Retire all thread-local slab caches & count active threads
+        let curActiveThreads = cell 0;
+        curT <- rt_gc_aux_threads_head();
+        walkT <- true;
+        while (@walkT) {
+            match @curT {
+                None -> { walkT <- false },
+                Some(thr) -> {
+                    let tm = threadMeta(thr);
+                    if (__rtAtomicLoad(tm.state, 0) != thrIdle()) {
+                        curActiveThreads <- @curActiveThreads + 1
+                    };
+                    let lp = threadLocalPages(thr);
+                    let sp = threadSparePages(thr);
+                    let stp = threadStressPages(thr);
+                    let c: Cell Int = __rtAlloca();
+                    c <- 0;
+                    while (uLt(@c, gcSlabBuckets())) {
+                        let ci = @c;
+                        __rtIndex(lp, ci) <- None;
+                        __rtIndex(sp, ci) <- None;
+                        __rtIndex(stp, ci) <- None;
+                        c <- ci + 1
+                    };
+                    curT <- @tm.next
+                },
+            }
+        };
+        if (@curActiveThreads == 0) curActiveThreads <- 1;
+
+        if (!majorDec && @core.gc_verify_wb != 0i32) {
+            verifyWriteBarriersLocked()
+        };
+
+        let incEnabled = uGt(@core.inc_slice_us, 0) || uGt(@core.inc_slice_objects, 0);
+        let useIncremental = majorDec
+            && !forceMajor
+            && @ms.gc_shutting_down == 0i32
+            && genEnabled
+            && incEnabled
+            && (uGt(@core.major_collections, 0) || uGt(@core.minor_collections, 0))
+            && uGe(@core.last_scannable_live_bytes, @core.inc_mark_min_bytes);
+
+        if (majorDec) {
+            if (useIncremental) {
+                curT <- rt_gc_aux_threads_head();
+                walkT <- true;
+                while (@walkT) {
+                    match @curT {
+                        None -> { walkT <- false },
+                        Some(thr) -> {
+                            let nslot = threadNurserySlot(thr);
+                            match @nslot {
+                                Some(tn) -> {
+                                    writeFlag(nursMid(tn).owned, false);
+                                    nslot <- None
+                                },
+                                None -> (),
+                            };
+                            let tm = threadMeta(thr);
+                            match @tm.stress_nursery {
+                                Some(sn) -> {
+                                    writeFlag(nursMid(sn).owned, false);
+                                    tm.stress_nursery <- None
+                                },
+                                None -> (),
+                            };
+                            curT <- @tm.next
+                        },
+                    }
+                };
+                let wantConc = __rtAtomicLoad(core.gc_conc_mark_enabled, 1) != 0i32
+                    && __rtAtomicLoad(core.gc_legacy_module_seen, 1) == 0i32
+                    && @core.gc_conc_mark_disabled == 0i32
+                    && @ms.gc_shutting_down == 0i32
+                    && @core.inc_slice_objects == 0
+                    && uGt(@core.inc_slice_us, 0);
+                if (wantConc || uGe(@core.last_scannable_live_bytes, pmarkMinScannableBytes())) {
+                    pmarkEnsurePoolLocked();
+                    ms.inc_use_workers <- if (uGt(@ms.pmark_worker_count, 0)) 1i32 else 0i32
+                } else {
+                    ms.inc_use_workers <- 0i32
+                };
+                ms.pmark_parallel_active <- 1i32
+            } else if (uGe(@core.last_scannable_live_bytes, pmarkMinScannableBytes())) {
+                pmarkEnsurePoolLocked();
+                ms.pmark_parallel_active <- if (uGt(@ms.pmark_worker_count, 0)) 1i32 else 0i32
+            } else {
+                ms.pmark_parallel_active <- 0i32
+            };
+
+            // Clear mark_bits across all in-use slab pages
+            let curC: Cell (Option (Cell GcChunk)) = __rtAlloca();
+            curC <- @core.chunks_head;
+            let walkC: Cell Bool = __rtAlloca();
+            walkC <- true;
+            while (@walkC) {
+                match @curC {
+                    None -> { walkC <- false },
+                    Some(ch) -> {
+                        let pi: Cell Int = __rtAlloca();
+                        pi <- @ch.first_data_page;
+                        while (uLt(@pi, gcPagesPerChunk())) {
+                            let p = chunkPageAt(ch, @pi);
+                            if (readU8(p.state) == gcPageInuse()) {
+                                let _ = c_memset(__rtCellToPtr(pageMarkBits(p)), 0i32, gcBitmapWords() * 8);
+                                pageSetLiveCount(p, 0)
+                            };
+                            pi <- @pi + 1
+                        };
+                        curC <- @ch.next
+                    },
+                }
+            };
+            core.unswept_nurseries_low <- None;
+            core.unswept_nurseries_high <- None;
+            core.unswept_nursery_exact_bytes <- 0;
+            core.unswept_nursery_retired_bytes <- 0;
+            ms.major_marked_nursery_bytes <- 0;
+            ms.major_marked_nursery_objs <- 0;
+            __rtAtomicStore(ms.major_saw_conservative, 0i32, 0);
+            ms.inc_cycle_was_incremental <- 0i32;
+
+            let curN: Cell (Option Ptr) = __rtAlloca();
+            curN <- @core.nurseries_head;
+            let walkN: Cell Bool = __rtAlloca();
+            walkN <- true;
+            while (@walkN) {
+                match @curN {
+                    None -> { walkN <- false },
+                    Some(n) -> {
+                        let m = nursMid(n);
+                        let t = nursTail(n);
+                        let abits = nursAllocBits(n);
+                        let mbits = nursMarkBits(n);
+                        if (readFlag(t.needs_sweep)) {
+                            let w: Cell Int = __rtAlloca();
+                            w <- gcNurseryFirstBmapWord();
+                            while (uLt(@w, gcNurseryBmapWords())) {
+                                let wi = @w;
+                                let aslot = __rtIndex(abits, wi);
+                                let mslot = __rtIndex(mbits, wi);
+                                aslot <- @aslot & @mslot;
+                                mslot <- 0;
+                                w <- wi + 1
+                            };
+                            writeFlag(t.needs_sweep, false)
+                        } else {
+                            let _ = c_memset(
+                                __rtCellToPtr(__rtIndex(mbits, gcNurseryFirstBmapWord())),
+                                0i32,
+                                (gcNurseryBmapWords() - gcNurseryFirstBmapWord()) * 8
+                            );
+                            ()
+                        };
+                        m.live_count <- 0i32;
+                        t.live_bytes <- 0i32;
+                        writeFlag(t.any_marked, false);
+                        writeFlag(t.pinned, false);
+                        writeFlag(t.evacuating, false);
+                        if (useIncremental) writeFlag(m.owned, false);
+                        curN <- @m.next
+                    },
+                }
+            };
+
+            let curL: Cell (Option (Cell GcLarge)) = __rtAlloca();
+            curL <- @core.large_head;
+            let walkL: Cell Bool = __rtAlloca();
+            walkL <- true;
+            while (@walkL) {
+                match @curL {
+                    None -> { walkL <- false },
+                    Some(lo) -> {
+                        writeFlag(lo.marked, false);
+                        writeFlag(lo.card_queued, false);
+                        writeFlag(lo.card_all_dirty, false);
+                        match @lo.cards {
+                            Some(cards) -> { let _ = c_memset(__rtCellToPtr(cards), 0i32, @lo.card_count); () },
+                            None -> (),
+                        };
+                        curL <- @lo.next
+                    },
+                }
+            };
+            drainAllRemsetsLocked(false)
+        } else {
+            let useParallelMinor = uGe(allocBefore, pmarkMinorMinAllocBytes())
+                || (uGe(@curActiveThreads, 2) && uGe(allocBefore, 2097152));
+            if (useParallelMinor) {
+                pmarkEnsurePoolLocked();
+                ms.pmark_parallel_active <- if (uGt(@ms.pmark_worker_count, 0)) 1i32 else 0i32
+            } else {
+                ms.pmark_parallel_active <- 0i32
+            }
+        };
+
+        let tAfterClear = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+        if (@core.gc_stats_verbose != 0i32) {
+            ms.stw_clear_ns <- @ms.stw_clear_ns + (tAfterClear - tAfterPark)
+        };
+
+        ms.gc_minor_in_progress <- if (majorDec) 0i32 else 1i32;
+        markAllRootsLocked(majorDec);
+        let tAfterRoots = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+        if (@core.gc_stats_verbose != 0i32) {
+            ms.stw_roots_ns <- @ms.stw_roots_ns + (tAfterRoots - tAfterClear)
+        };
+
+        if (!majorDec) {
+            drainAllRemsetsLocked(true)
+        };
+        let tAfterRemset = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+        if (@core.gc_stats_verbose != 0i32) {
+            ms.stw_remset_ns <- @ms.stw_remset_ns + (tAfterRemset - tAfterRoots)
+        };
+
+        if (useIncremental) {
+            c_conc_mark_roots();
+            ms.pmark_parallel_active <- 0i32;
+
+            pmarkLock();
+            let done0 = match @ms.pmark_head { Some(_) -> false, None -> true };
+            pmarkUnlock();
+
+            let useConcurrent = !done0
+                && __rtAtomicLoad(core.gc_conc_mark_enabled, 1) != 0i32
+                && __rtAtomicLoad(core.gc_legacy_module_seen, 1) == 0i32
+                && @core.gc_conc_mark_disabled == 0i32
+                && @ms.gc_shutting_down == 0i32
+                && @core.inc_slice_objects == 0
+                && uGt(@core.inc_slice_us, 0)
+                && uGt(@ms.pmark_worker_count, 0);
+
+            if (useConcurrent && cmarkBuildSnapshotLocked()) {
+                core.inc_mark_active <- 1i32;
+                ms.inc_cycle_was_incremental <- 1i32;
+                ms.inc_cycle_slices <- 0;
+                ms.inc_alloc_bytes_in_cycle <- 0;
+                core.inc_cycle_start_live <- effLiveNow;
+                core.bytes_alloc_since_gc <- 0;
+                core.gc_threshold_bytes <- incCycleMaxBudgetLocked();
+                let step = if (uGt(@core.soft_mem_limit_bytes, 0)) 1048576 else 2097152;
+                core.cmark_assist_bytes_step <- step;
+                core.cmark_next_assist_bytes <- step;
+                cmarkStartWorkersLocked();
+                gcResumeMutatorsLocked(collectorOpt, stwStartNs, true, "conc-init");
+                returnedEarly <- true
+            };
+
+            if (!@returnedEarly) {
+                let done = cell done0;
+                if (!done0) {
+                    let deadline = if (uGt(@core.inc_slice_us, 0)) stwStartNs + @core.inc_slice_us * 1000 else 0;
+                    if (uGt(@core.inc_slice_objects, 0) || deadline == 0 || uLt(c_time_mono_ns(), deadline)) {
+                        done <- pmarkRunSliceLocked(@ms.inc_use_workers != 0i32, deadline, @core.inc_slice_objects)
+                    }
+                };
+                let tAfterPmark = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+                if (@core.gc_stats_verbose != 0i32) {
+                    ms.stw_pmark_ns <- @ms.stw_pmark_ns + (tAfterPmark - tAfterRemset)
+                };
+                if (!@done) {
+                    core.inc_mark_active <- 1i32;
+                    ms.inc_cycle_was_incremental <- 1i32;
+                    ms.inc_cycle_slices <- 1;
+                    core.inc_slice_count <- @core.inc_slice_count + 1;
+                    ms.inc_alloc_bytes_in_cycle <- 0;
+                    core.inc_cycle_start_live <- effLiveNow;
+                    let trig = computeIncSliceTriggerLocked(effLiveNow);
+                    ms.inc_slice_trigger_bytes <- trig;
+                    core.bytes_alloc_since_gc <- 0;
+                    core.gc_threshold_bytes <- trig;
+                    gcResumeMutatorsLocked(collectorOpt, stwStartNs, true, "inc-init");
+                    returnedEarly <- true
+                }
+            }
+        } else if (@ms.pmark_parallel_active != 0i32) {
+            if (majorDec) {
+                pmarkRunParallelDrainLocked()
+            } else {
+                pmarkRunParallelMinorDrainLocked()
+            };
+            ms.pmark_parallel_active <- 0i32;
+            let tAfterPmark = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+            if (@core.gc_stats_verbose != 0i32) {
+                ms.stw_pmark_ns <- @ms.stw_pmark_ns + (tAfterPmark - tAfterRemset)
+            }
+        }
+    };
+
+    if (!@returnedEarly) {
+        // phase_conc_and_sweep
+        let majorNow = @isMajor;
+        let tBeforeConc = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+
+        // 4 & 5. Concurrency runtime roots & sweep
+        c_conc_mark_roots();
+        ms.gc_minor_in_progress <- 0i32;
+        c_conc_sweep_unreachable();
+        let tAfterConc = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+        if (@core.gc_stats_verbose != 0i32) {
+            ms.stw_conc_ns <- @ms.stw_conc_ns + (tAfterConc - tBeforeConc)
+        };
+
+        // 5b. Phase 1 Cleanup sweep
+        sweepCleanupsLocked(if (majorNow) 1i32 else 0i32);
+
+        // 6. Reclassify slab pages & release empty pages
+        let totalLiveBytes: Cell Int = __rtAlloca();
+        let scannableLiveBytes: Cell Int = __rtAlloca();
+        totalLiveBytes <- 0;
+        scannableLiveBytes <- 0;
+        let unsweptPages = @core.unswept_pages;
+        let fullPages = @core.full_pages;
+        let b = cell 0;
+        while (uLt(@b, gcSlabBuckets())) {
+            let bi = @b;
+            __rtIndex(unsweptPages, bi) <- None;
+            __rtIndex(fullPages, bi) <- None;
+            b <- bi + 1
+        };
+
+        let curC: Cell (Option (Cell GcChunk)) = __rtAlloca();
+        curC <- @core.chunks_head;
+        let walkC: Cell Bool = __rtAlloca();
+        walkC <- true;
+        while (@walkC) {
+            match @curC {
+                None -> { walkC <- false },
+                Some(ch) -> {
+                    let rel: Cell GcReleaseRun = __rtAlloca();
+                    rel.base <- 0;
+                    rel.bytes <- 0;
+                    let pi: Cell Int = __rtAlloca();
+                    pi <- @ch.first_data_page;
+                    while (uLt(@pi, gcPagesPerChunk())) {
+                        let p = chunkPageAt(ch, @pi);
+                        if (readU8(p.state) != gcPageInuse()) {
+                            releaseRunFlush(core, rel)
+                        } else {
+                            let mbits = pageMarkBits(p);
+                            let lc = cell 0;
+                            let w: Cell Int = __rtAlloca();
+                            w <- 0;
+                            while (uLt(@w, gcBitmapWords())) {
+                                lc <- @lc + popCount(@__rtIndex(mbits, @w));
+                                w <- @w + 1
+                            };
+                            let lcv = @lc;
+                            pageSetLiveCount(p, lcv);
+                            if (lcv == 0) {
+                                writeU8(p.state, gcPageFree());
+                                writeFlag(p.is_noscan, false);
+                                p.free_cache <- 0;
+                                pageSetFreeWordIdx(p, 0);
+                                let _ = c_memset(__rtCellToPtr(pageAllocBits(p)), 0i32, gcBitmapWords() * 8);
+                                let _ = c_memset(__rtCellToPtr(mbits), 0i32, gcBitmapWords() * 8);
+                                if (@core.gc_poison_reclaimed != 0i32) {
+                                    releaseRunFlush(core, rel);
+                                    let _ = c_memset(__rtIntToPtr(@p.base), gcPoisonByte(), gcPageSize());
+                                    ()
+                                } else {
+                                    releaseRunAdd(core, rel, @p.base)
+                                };
+                                pageListPush(core.free_pages, p, pageListFree());
+                                core.free_page_count <- @core.free_page_count + 1
+                            } else {
+                                releaseRunFlush(core, rel);
+                                let pbytes = lcv * pageSlotSize(p);
+                                totalLiveBytes <- @totalLiveBytes + pbytes;
+                                let isNs = readFlag(p.is_noscan);
+                                if (!isNs) scannableLiveBytes <- @scannableLiveBytes + pbytes;
+                                let bk = slabBucket(readU8(p.size_class), isNs);
+                                if (uLt(lcv, pageNumSlots(p))) {
+                                    if (@core.gc_poison_reclaimed != 0i32) {
+                                        lazySweepPage(p)
+                                    };
+                                    pageListPush(__rtIndex(unsweptPages, bk), p, pageListUnswept())
+                                } else {
+                                    pageListPush(__rtIndex(fullPages, bk), p, pageListFull())
+                                }
+                            }
+                        };
+                        pi <- @pi + 1
+                    };
+                    releaseRunFlush(core, rel);
+                    curC <- @ch.next
+                },
+            }
+        };
+        let tAfterSlab = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+        if (@core.gc_stats_verbose != 0i32) {
+            ms.stw_slab_ns <- @ms.stw_slab_ns + (tAfterSlab - tAfterConc)
+        };
+
+        // 6b. Immix nursery line reclamation, lazy Major sweep, O(dirty) Minor sweep & evacuation
+        let retiredNurseryBytes = cell 0;
+        let lazyMajorNursery = majorNow
+            && @core.gc_poison_reclaimed == 0i32
+            && @core.soft_mem_limit_bytes == 0;
+        let doMadvise = majorNow || uGt(@core.soft_mem_limit_bytes, 0);
+        let scanCount: Cell Int = __rtAlloca();
+        scanCount <- 0;
+
+        if (!majorNow) {
+            let dirtyHead = @core.dirty_nurseries;
+            core.dirty_nurseries <- None;
+            let curD: Cell (Option Ptr) = __rtAlloca();
+            curD <- dirtyHead;
+            let walkD = cell true;
+            while (@walkD) {
+                match @curD {
+                    None -> { walkD <- false },
+                    Some(n) -> {
+                        let t = nursTail(n);
+                        if (readFlag(t.any_marked)) {
+                            pnursListAppendLocked(scanCount, n)
+                        };
+                        curD <- @t.dirty_next
+                    },
+                }
+            };
+            let sc = @scanCount;
+            let ranPar: Cell Bool = __rtAlloca();
+            ranPar <- false;
+            if (uGe(sc, 16)) {
+                pmarkEnsurePoolLocked();
+                if (uGt(@ms.pmark_worker_count, 0)) {
+                    ms.pnurs_count <- sc;
+                    ms.pnurs_do_madvise <- if (doMadvise) 1i32 else 0i32;
+                    pmarkRunParallelNurseryWorkLocked(pworkNurseryMinorSweep());
+                    ranPar <- true
+                }
+            };
+            if (!@ranPar) {
+                match @ms.pnurs_list {
+                    Some(list) -> {
+                        let i: Cell Int = __rtAlloca();
+                        i <- 0;
+                        while (uLt(@i, sc)) {
+                            nurserySweepMinorDirty(@__rtIndex(list, @i), doMadvise);
+                            i <- @i + 1
+                        }
+                    },
+                    None -> (),
+                }
+            };
+
+            curD <- dirtyHead;
+            walkD <- true;
+            while (@walkD) {
+                match @curD {
+                    None -> { walkD <- false },
+                    Some(n) -> {
+                        let m = nursMid(n);
+                        let t = nursTail(n);
+                        let dnext = @t.dirty_next;
+                        t.dirty_next <- None;
+                        writeFlag(t.in_dirty_list, false);
+                        t.recycle_next <- None;
+                        if (!readFlag(t.any_marked)) {
+                            if (readFlag(m.owned)) {
+                                resetOwnedEmptyNurseryLocked(core, n)
+                            } else {
+                                reclaimUnownedEmptyNurseryLocked(core, n, false)
+                            }
+                        } else {
+                            classifyLiveNurseryLocked(core, n, totalLiveBytes, scannableLiveBytes)
+                        };
+                        curD <- dnext
+                    },
+                }
+            };
+            totalLiveBytes <- @totalLiveBytes + @core.clean_nursery_live_bytes + @core.unswept_nursery_exact_bytes;
+            scannableLiveBytes <- @scannableLiveBytes + @core.clean_nursery_scannable_bytes + @core.unswept_nursery_exact_bytes;
+            retiredNurseryBytes <- @core.clean_nursery_retired_bytes + @core.unswept_nursery_retired_bytes
+        } else {
+            core.dirty_nurseries <- None;
+            core.recyclable_low_util <- None;
+            core.recyclable_high_util <- None;
+            core.unswept_nurseries_low <- None;
+            core.unswept_nurseries_high <- None;
+            core.unswept_nursery_exact_bytes <- 0;
+            core.unswept_nursery_retired_bytes <- 0;
+            core.clean_nursery_live_bytes <- 0;
+            core.clean_nursery_scannable_bytes <- 0;
+            core.clean_nursery_retired_bytes <- 0;
+
+            let curN: Cell (Option Ptr) = __rtAlloca();
+            curN <- @core.nurseries_head;
+            let walkN: Cell Bool = __rtAlloca();
+            walkN <- true;
+            while (@walkN) {
+                match @curN {
+                    None -> { walkN <- false },
+                    Some(n) -> {
+                        let t = nursTail(n);
+                        t.dirty_next <- None;
+                        writeFlag(t.in_dirty_list, false);
+                        if (readFlag(t.any_marked)) {
+                            pnursListAppendLocked(scanCount, n)
+                        };
+                        curN <- @nursMid(n).next
+                    },
+                }
+            };
+            let sc = @scanCount;
+            if (lazyMajorNursery) {
+                if (uGt(@ms.major_marked_nursery_objs, 0)) {
+                    let avg0 = uDivPos(@ms.major_marked_nursery_bytes, @ms.major_marked_nursery_objs);
+                    let avg1 = if (uLt(avg0, 16)) 16 else avg0;
+                    let avg = if (uGt(avg1, 512)) 512 else avg1;
+                    core.ema_nursery_obj_bytes <- avg
+                };
+                let ranPar: Cell Bool = __rtAlloca();
+                ranPar <- false;
+                if (uGe(sc, 32)) {
+                    pmarkEnsurePoolLocked();
+                    if (uGt(@ms.pmark_worker_count, 0)) {
+                        ms.pnurs_count <- sc;
+                        pmarkRunParallelNurseryWorkLocked(pworkNurseryCount());
+                        ranPar <- true
+                    }
+                };
+                if (!@ranPar) {
+                    match @ms.pnurs_list {
+                        Some(list) -> {
+                            let i: Cell Int = __rtAlloca();
+                            i <- 0;
+                            while (uLt(@i, sc)) {
+                                nurseryCountLiveFast(@__rtIndex(list, @i));
+                                i <- @i + 1
+                            }
+                        },
+                        None -> (),
+                    }
+                }
+            } else {
+                let ranPar: Cell Bool = __rtAlloca();
+                ranPar <- false;
+                if (uGe(sc, 32)) {
+                    pmarkEnsurePoolLocked();
+                    if (uGt(@ms.pmark_worker_count, 0)) {
+                        ms.pnurs_count <- sc;
+                        ms.pnurs_do_madvise <- if (doMadvise) 1i32 else 0i32;
+                        pmarkRunParallelNurseryWorkLocked(pworkNurserySweep());
+                        ranPar <- true
+                    }
+                };
+                if (!@ranPar) {
+                    match @ms.pnurs_list {
+                        Some(list) -> {
+                            let i: Cell Int = __rtAlloca();
+                            i <- 0;
+                            while (uLt(@i, sc)) {
+                                nurseryScanLinesAndSweep(@__rtIndex(list, @i), doMadvise);
+                                i <- @i + 1
+                            }
+                        },
+                        None -> (),
+                    }
+                }
+            };
+
+            evacuateSparseNurseriesLocked(forceMajor);
+
+            curN <- @core.nurseries_head;
+            walkN <- true;
+            while (@walkN) {
+                match @curN {
+                    None -> { walkN <- false },
+                    Some(n) -> {
+                        let m = nursMid(n);
+                        let t = nursTail(n);
+                        let nextN = @m.next;
+                        t.recycle_next <- None;
+                        if (!readFlag(t.any_marked)) {
+                            if (readFlag(m.owned)) {
+                                resetOwnedEmptyNurseryLocked(core, n)
+                            } else {
+                                reclaimUnownedEmptyNurseryLocked(core, n, forceMajor)
+                            }
+                        } else if (lazyMajorNursery && readFlag(t.needs_sweep)) {
+                            if (readFlag(m.owned)) {
+                                unownNurseryFromThreadsLocked(n)
+                            };
+                            core.unswept_nursery_retired_bytes <- @core.unswept_nursery_retired_bytes + gcNurserySize();
+                            let lb = i32ToInt(@t.live_bytes) & maskU32();
+                            let uhead = if (uLt(lb, gcNurseryDataBytes() >>> 1)) core.unswept_nurseries_low else core.unswept_nurseries_high;
+                            t.recycle_next <- @uhead;
+                            uhead <- Some(n)
+                        } else {
+                            classifyLiveNurseryLocked(core, n, totalLiveBytes, scannableLiveBytes)
+                        };
+                        curN <- nextN
+                    },
+                }
+            };
+
+            if (lazyMajorNursery) {
+                core.unswept_nursery_exact_bytes <- @ms.major_marked_nursery_bytes
+            };
+            totalLiveBytes <- @totalLiveBytes + @core.clean_nursery_live_bytes + @core.unswept_nursery_exact_bytes;
+            scannableLiveBytes <- @scannableLiveBytes + @core.clean_nursery_scannable_bytes + @core.unswept_nursery_exact_bytes;
+            retiredNurseryBytes <- @core.clean_nursery_retired_bytes + @core.unswept_nursery_retired_bytes;
+            if (forceMajor) {
+                drainPendingUnmapSyncLocked()
+            }
+        };
+
+        // 6c. Empty chunk reclamation on Major GC
+        if (majorNow) {
+            let keepChunks = if (uGt(@core.soft_mem_limit_bytes, 0) || uGt(@core.free_page_count, gcPagesPerChunk())) 0 else 1;
+            reclaimEmptyChunksLocked(keepChunks)
+        };
+        let tAfterNursery = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+        if (@core.gc_stats_verbose != 0i32) {
+            ms.stw_nursery_ns <- @ms.stw_nursery_ns + (tAfterNursery - tAfterSlab)
+        };
+
+        // 7. Sweep large objects
+        let curL: Cell (Option (Cell GcLarge)) = __rtAlloca();
+        curL <- @core.large_head;
+        let walkL: Cell Bool = __rtAlloca();
+        walkL <- true;
+        let largeBuckets = @core.large_cache_buckets;
+        while (@walkL) {
+            match @curL {
+                None -> { walkL <- false },
+                Some(lo) -> {
+                    let nextL = @lo.next;
+                    if (readFlag(lo.marked)) {
+                        let msz = @lo.map_size;
+                        totalLiveBytes <- @totalLiveBytes + msz;
+                        let lhdr = loadWordAt(@lo.payload_ptr - headerSize());
+                        if (!isNoscanHdr(lhdr)) {
+                            scannableLiveBytes <- @scannableLiveBytes + msz
+                        }
+                    } else {
+                        match @lo.prev {
+                            Some(pr) -> { pr.next <- @lo.next },
+                            None -> { core.large_head <- @lo.next },
+                        };
+                        match @lo.next {
+                            Some(nx) -> { nx.prev <- @lo.prev },
+                            None -> (),
+                        };
+                        largeTableRemoveLocked(lo);
+                        match @lo.cards {
+                            Some(cards) -> c_free(Some(__rtCellToPtr(cards))),
+                            None -> (),
+                        };
+                        lo.cards <- None;
+                        lo.card_count <- 0;
+                        let msz = @lo.map_size;
+                        if (uGe(@core.large_total_bytes, msz)) core.large_total_bytes <- @core.large_total_bytes - msz
+                        else core.large_total_bytes <- 0;
+                        if (@core.gc_poison_reclaimed == 0i32
+                            && uGe(msz, gcPageSize())
+                            && uLe(msz, largeCacheMaxBytes())
+                            && uLe(@core.large_cache_bytes + msz, @core.large_cache_limit_bytes)) {
+                            let bk = (msz >>> gcPageShift()) - 1;
+                            let bslot = __rtIndex(largeBuckets, bk);
+                            let loPtr = __rtCellToPtr(lo);
+                            let nextCell: Cell (Option Ptr) = __rtPtrToCell(loPtr);
+                            nextCell <- @bslot;
+                            bslot <- Some(loPtr);
+                            core.large_cache_bytes <- @core.large_cache_bytes + msz
+                        } else {
+                            c_vm_free_pages(__rtCellToPtr(lo), msz)
+                        }
+                    };
+                    curL <- nextL
+                },
+            }
+        };
+        let tAfterLarge = if (@core.gc_stats_verbose != 0i32) c_time_mono_ns() else 0;
+        if (@core.gc_stats_verbose != 0i32) {
+            ms.stw_large_ns <- @ms.stw_large_ns + (tAfterLarge - tAfterNursery)
+        };
+        if (@core.gc_stats_pauses != 0i32 && majorNow && uGe(tAfterLarge - tBeforeConc, 8000000)) {
+            c_stdio_flush(2i32);
+            writeStderrLit("[sidra-gc-sweep] slab=");
+            writeStderrNsMs2(tAfterSlab - tBeforeConc);
+            writeStderrLit("ms nurs=");
+            writeStderrNsMs2(tAfterNursery - tAfterSlab);
+            writeStderrLit("ms large=");
+            writeStderrNsMs2(tAfterLarge - tAfterNursery);
+            writeStderrLit("ms\n")
+        };
+
+        let nextEpoch = intToI32((i32ToInt(@core.gc_epoch) & maskU32()) + 1);
+        __rtAtomicStore(core.gc_epoch, nextEpoch, 0);
+        core.bytes_alloc_since_gc <- 0;
+        let totLive = @totalLiveBytes;
+        core.last_live_bytes <- totLive;
+        core.last_scannable_live_bytes <- @scannableLiveBytes;
+
+        let activeThreads = cell 0;
+        curT <- rt_gc_aux_threads_head();
+        walkT <- true;
+        while (@walkT) {
+            match @curT {
+                None -> { walkT <- false },
+                Some(thr) -> {
+                    let tm = threadMeta(thr);
+                    if (__rtAtomicLoad(tm.state, 0) != thrIdle()) {
+                        activeThreads <- @activeThreads + 1
+                    };
+                    curT <- @tm.next
+                },
+            }
+        };
+        let actT = if (@activeThreads == 0) 1 else @activeThreads;
+        ms.last_active_threads <- actT;
+        let thrScale = if (uGt(actT, 8)) 8 else actT;
+
+        let effectiveLive = uBudgetAdd(uBudgetAdd(totLive, scopedLive), externalLiveBytesLocked());
+        let softLim = @core.soft_mem_limit_bytes;
+        let customThr = @core.thresholds_custom != 0i32;
+
+        if (majorNow) {
+            __rtAtomicStore(core.gc_mark_bits_dirty, 0i32, 2);
+            let dynCacheCap =
+                if (uGt(softLim, 0)) {
+                    let rem = if (uGt(softLim, effectiveLive)) softLim - effectiveLive else 0;
+                    let c0 = rem >>> 3;
+                    if (uGt(c0, 1048576)) 1048576 else c0
+                } else {
+                    let c0 = effectiveLive >>> 2;
+                    let c1 = if (uLt(c0, 1048576)) 1048576 else c0;
+                    if (uGt(c1, 50331648)) 50331648 else c1
+                };
+            core.large_cache_limit_bytes <- dynCacheCap;
+            if (uGt(@core.large_cache_bytes, dynCacheCap)) {
+                drainLargeCacheLocked()
+            };
+            let dynFree0 = effectiveLive >>> 20;
+            let minFree0 = thrScale * 4;
+            let minFree = if (uLt(minFree0, 16)) 16 else minFree0;
+            let dynFree1 = if (uLt(dynFree0, minFree)) minFree else dynFree0;
+            let dynFree = if (uGt(dynFree1, 128)) 128 else dynFree1;
+            let keepFree = if (uGt(softLim, 0)) 0 else dynFree;
+            core.free_nursery_limit <- keepFree;
+            drainFreeNurseriesLocked(keepFree);
+            let regKeep0 = uDivPos(dynCacheCap, sdrScannedSlabBytes());
+            let regKeep = if (uGt(regKeep0, sdrRegionPoolLimit())) sdrRegionPoolLimit() else regKeep0;
+            rt_sdr_scanned_region_trim(regKeep);
+
+            core.major_collections <- @core.major_collections + 1;
+            core.consecutive_minors <- 0;
+            ms.last_major_live_bytes <- effectiveLive;
+            ms.last_major_retired_nursery_bytes <- @retiredNurseryBytes;
+            ms.old_bytes_grown_since_major <- 0;
+            ms.alloc_bytes_since_major <- 0;
+
+            let minMajorFloor =
+                if (softLim == 0 && !customThr) (4 + (thrScale - 1) * 2) * 1048576
+                else gcNurserySize() * 2;
+            let gb0 = uBudgetMulPct(effectiveLive, @core.gc_percent);
+            let gb = if (uLt(gb0, minMajorFloor)) minMajorFloor else gb0;
+            let nm0 = uBudgetAdd(effectiveLive, gb);
+            let init4 = @core.init_threshold_bytes * 4;
+            let nm1 = if (customThr && uLt(nm0, init4)) init4 else nm0;
+            let nextMajor =
+                if (uGt(softLim, 0)) {
+                    let hr = if (uGt(softLim, effectiveLive)) softLim - effectiveLive else 0;
+                    let halfHr = hr >>> 1;
+                    let add = if (uGt(halfHr, gcNurserySize())) halfHr else gcNurserySize();
+                    let softTarget = uBudgetAdd(effectiveLive, add);
+                    if (uLt(softTarget, nm1)) softTarget else nm1
+                } else nm1;
+            core.major_threshold_bytes <- nextMajor
+        } else {
+            core.minor_collections <- @core.minor_collections + 1;
+            core.consecutive_minors <- @core.consecutive_minors + 1;
+            let deltaLive = if (uGt(totLive, prevLiveBeforeGc)) totLive - prevLiveBeforeGc else 0;
+            ms.old_bytes_grown_since_major <- uBudgetAdd(@ms.old_bytes_grown_since_major, deltaLive);
+            let retNow = @retiredNurseryBytes;
+            let newRet =
+                if (uGt(retNow, @ms.last_major_retired_nursery_bytes)) retNow - @ms.last_major_retired_nursery_bytes
+                else 0;
+            if (uGt(newRet, @ms.old_bytes_grown_since_major)) {
+                ms.old_bytes_grown_since_major <- newRet
+            };
+            if (uGt(allocBefore, 0)) {
+                let surv0 = u64ToFloat(deltaLive) / u64ToFloat(allocBefore);
+                let surv = if (surv0 > 1.0) 1.0 else surv0;
+                ms.ema_minor_survival <- 0.7 * @ms.ema_minor_survival + 0.3 * surv
+            }
+        };
+
+        let majorThr = @core.major_threshold_bytes;
+        let majorHeadroom = if (uGt(majorThr, effectiveLive)) majorThr - effectiveLive else gcNurserySize();
+        let majorBudget =
+            if (uGt(majorThr, @ms.last_major_live_bytes)) majorThr - @ms.last_major_live_bytes
+            else majorHeadroom;
+        let ema = @ms.ema_minor_survival;
+        let nt0 =
+            if (ema < 0.20) majorBudget >>> 1
+            else if (ema < 0.50) uDivPos(majorBudget, 3)
+            else majorBudget >>> 2;
+        let nt1 = if (uGt(nt0, majorHeadroom)) majorHeadroom else nt0;
+        let minMinorFloor =
+            if (softLim == 0 && !customThr) 2097152 + (thrScale - 1) * 1048576
+            else gcNurserySize();
+        let nt2 = if (customThr && uLt(nt1, @core.init_threshold_bytes)) @core.init_threshold_bytes else nt1;
+        let nt3 = if (uLt(nt2, minMinorFloor)) minMinorFloor else nt2;
+        let nextThresh =
+            if (uGt(softLim, 0)) {
+                let sh0 = if (uGt(softLim, effectiveLive)) (softLim - effectiveLive) >>> 1 else gcNurserySize();
+                let sh = if (uLt(sh0, gcNurserySize())) gcNurserySize() else sh0;
+                if (uGt(nt3, sh)) sh else nt3
+            } else nt3;
+        core.gc_threshold_bytes <- nextThresh;
+
+        gcResumeMutatorsLocked(collectorOpt, stwStartNs, majorNow, if (majorNow) "major-end" else "minor")
+    }
+}
+
+// ============================================================================
+// Internal Bridges Exported for `runtime/sdr_pal.c` & Tests
+// ============================================================================
+
+pub extern "gc_core_collect_major_with_regs" def rt_gc_core_collect_major_with_regs(
+    selfOpt: Option Ptr,
+    regs: Ptr,
+    spHere: Int
+): Void = {
+    gcLock();
+    saveRegsToThread(selfOpt, regs, spHere);
+    if (stwIsInProgressLocked() != 0i32) {
+        match selfOpt {
+            Some(thr) -> {
+                setThreadState(thr, thrParked(), true);
+                if ((if (allThreadsParkedLocked()) 1i32 else 0i32) != 0i32) {
+                    stwSignalParkLocked()
+                }
+            },
+            None -> (),
+        }
+    };
+    while (stwIsInProgressLocked() != 0i32) {
+        stwWaitResumeLocked()
+    };
+    gcCollectLocked(selfOpt, true);
+    gcUnlock();
+    drainCleanupsUnlocked()
+}
+
+
+pub extern "gc_internal_mark_ptr" def rt_gc_internal_mark_ptr(payloadOpt: Option Ptr): Int32 = match payloadOpt {
+    None -> 0i32,
+    Some(p) -> {
+        let addr = __rtPtrToInt(p);
+        if (@gcMark().gc_minor_in_progress == 0i32) {
+            pinNurseryForPtr(addr)
+        };
+        if (markCandidatePtr(addr)) 1i32 else 0i32
+    },
+}
+
+pub extern "gc_internal_is_obj_marked" def rt_gc_internal_is_obj_marked(payloadOpt: Option Ptr): Int32 = match payloadOpt {
+    None -> 0i32,
+    Some(p) -> if (isObjMarkedAddr(__rtPtrToInt(p))) 1i32 else 0i32,
+}
+
