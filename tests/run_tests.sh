@@ -25969,6 +25969,188 @@ printf 'hello' > "$T89_DIR/stat_probe.txt"
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/t89_sys_fs_stdin.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_sys_fs_stdin$EXE_EXT"
 assert_eq "t89_sys_fs_stdin" "SYS_FS_STDIN_OK" "$(printf 'alpha\r\nbeta999\n' | "$T89_DIR/t89_sys_fs_stdin$EXE_EXT" "$T89_DIR" "$T89_DIR/stat_probe.txt")"
 
+# 89aj. Freestanding C99 bool (`i32` return / target-matched `i8` param) ABI, matching def/call attrs, widen(_Bool), & non-escaping Option/Ptr `cell` stack promotion
+cat > "$T89_DIR/t89_bool_cell.sdr" << 'EOF'
+extern "c_bool_neg" def cBoolNeg(x: Bool): Bool
+extern "c_bool_widen" def cBoolWiden(x: Bool): Int32
+extern "asm_dirty_bool_ret" def asmDirtyBoolRet(flag: Int32): Bool
+extern "sdr_fs_bool_xor" def boolXorAlias(a: Bool, b: Bool): Bool
+extern ptr def callBoolCb(fn: CFnPtr (Bool -> Bool), x: Bool): Bool
+
+def localNegCb(x: Bool): Bool = !x
+
+pub extern "sdr_fs_bool_xor" def boolXor(a: Bool, b: Bool): Bool = a != b
+pub extern "sdr_fs_alias_xor" def aliasXor(a: Bool, b: Bool): Bool = boolXorAlias(a, b)
+pub extern "sdr_fs_cb_neg" def cbNeg(x: Bool): Bool = callBoolCb(__rtFnPtr(localNegCb), x)
+pub extern "sdr_fs_call_c_neg" def callCNeg(x: Bool): Bool = cBoolNeg(x)
+pub extern "sdr_fs_call_widen" def callWiden(word: Int): Int32 = {
+    let low = word & 255;
+    if (low < 2) cBoolWiden(low != 0) else -1i32
+}
+pub extern "sdr_fs_call_dirty_ret" def callDirtyRet(flag: Int32): Bool = asmDirtyBoolRet(flag)
+
+pub extern "sdr_fs_cell_escape" def cellEscape(arrPtr: Ptr, n: Int): Option Ptr = {
+    let arr: Cell Ptr = __rtPtrToCell(arrPtr);
+    let found: Cell (Option Ptr) = cell None;
+    let i = cell 0;
+    while (@i < n) {
+        let cur = @__rtIndex(arr, @i);
+        if (__rtPtrToInt(cur) != 0) {
+            found <- Some(cur)
+        };
+        i <- @i + 1
+    };
+    let sum = cell 0;
+    if (n > 0) {
+        let w = cell 0;
+        while (@w < 4) {
+            sum <- @sum + @w;
+            w <- @w + 1
+        }
+    } else {
+        let w = cell 10;
+        while (@w < 12) {
+            sum <- @sum + @w;
+            w <- @w + 1
+        }
+    };
+    if (@sum == 6) match @found {
+        Some(p) -> Some(p),
+        None -> None,
+    } else None
+}
+EOF
+"$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_bool_cell.sdr" -o "$T89_DIR/t89_bool_cell.ll"
+if grep -E '(zeroext|signext) i1' "$T89_DIR/t89_bool_cell.ll" >/dev/null 2>&1; then
+    echo "FAIL [t89_freestanding_bool_abi]: emitted zeroext/signext i1 in freestanding IR" >&2
+    exit 1
+fi
+if [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "aarch64" ]; then
+    T89_BP="i8"
+else
+    T89_BP="i8 zeroext"
+fi
+assert_eq "t89_bool_export_sig" "1" "$(grep -c "^define i32 @sdr_fs_bool_xor(${T89_BP} %carg0, ${T89_BP} %carg1)" "$T89_DIR/t89_bool_cell.ll")"
+assert_eq "t89_bool_import_sig" "1" "$(grep -c "^declare i32 @c_bool_neg(${T89_BP})" "$T89_DIR/t89_bool_cell.ll")"
+assert_eq "t89_bool_alias_call_sig" "1" "$(grep -c "call i32 @sdr_fs_bool_xor(${T89_BP} " "$T89_DIR/t89_bool_cell.ll")"
+assert_eq "t89_bool_cb_def_sig" "1" "$(grep -c "^define internal i32 @__sdr_cb_localNegCb(${T89_BP} %carg0)" "$T89_DIR/t89_bool_cell.ll")"
+assert_eq "t89_bool_cb_call_sig" "1" "$(grep -c "call i32 (i8) @__sdr_cb_localNegCb(${T89_BP} " "$T89_DIR/t89_bool_cell.ll")"
+cat > "$T89_DIR/t89_bool_cell_asm.S" << 'EOF'
+#if defined(__APPLE__)
+#define SYM(name) _##name
+#else
+#define SYM(name) name
+#endif
+.text
+.globl SYM(asm_dirty_bool_ret)
+.globl SYM(asm_raw_u32_xor)
+#if defined(__aarch64__)
+.p2align 2
+SYM(asm_dirty_bool_ret):
+    cbnz w0, 1f
+    movz w0, #0xDEAD, lsl #16
+    ret
+1:
+    movz w0, #0xBEEF, lsl #16
+    orr  w0, w0, #1
+    ret
+.p2align 2
+SYM(asm_raw_u32_xor):
+#if !defined(__APPLE__)
+    movz w8, #0x1234, lsl #16
+    orr  w0, w0, w8
+    movz w9, #0x5678, lsl #16
+    orr  w1, w1, w9
+#endif
+    b SYM(sdr_fs_bool_xor)
+#elif defined(__x86_64__) || defined(_M_X64)
+.p2align 4
+SYM(asm_dirty_bool_ret):
+#if defined(_WIN32)
+    testl %ecx, %ecx
+#else
+    testl %edi, %edi
+#endif
+    jnz 1f
+    movl $0xDEAD0000, %eax
+    ret
+1:
+    movl $0xBEEF0001, %eax
+    ret
+.p2align 4
+SYM(asm_raw_u32_xor):
+    jmp SYM(sdr_fs_bool_xor)
+#endif
+EOF
+cat > "$T89_DIR/t89_bool_cell_main.c" << 'EOF'
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+bool c_bool_neg(bool x) { return !x; }
+int32_t c_bool_widen(bool x) { return (int32_t)x; }
+
+extern bool sdr_fs_bool_xor(bool a, bool b);
+extern bool sdr_fs_alias_xor(bool a, bool b);
+extern bool sdr_fs_cb_neg(bool x);
+extern bool sdr_fs_call_c_neg(bool x);
+extern int32_t sdr_fs_call_widen(int64_t word);
+extern bool sdr_fs_call_dirty_ret(int32_t flag);
+extern uint32_t asm_raw_u32_xor(uint32_t a, uint32_t b);
+extern void *sdr_fs_cell_escape(void **arr, int64_t n);
+
+int main(void) {
+    assert(sdr_fs_bool_xor(false, false) == false);
+    assert(sdr_fs_bool_xor(true, false) == true);
+    assert(sdr_fs_bool_xor(false, true) == true);
+    assert(sdr_fs_bool_xor(true, true) == false);
+    assert(sdr_fs_alias_xor(true, false) == true);
+    assert(sdr_fs_alias_xor(true, true) == false);
+    assert(sdr_fs_cb_neg(false) == true);
+    assert(sdr_fs_cb_neg(true) == false);
+    assert(sdr_fs_call_c_neg(false) == true);
+    assert(sdr_fs_call_c_neg(true) == false);
+
+    /* Regression: caller must zero-extend Bool param on Darwin arm64 / x86_64 even when low byte is extracted from >255 word */
+    assert(sdr_fs_call_widen(0) == 0);
+    assert(sdr_fs_call_widen(1) == 1);
+    assert(sdr_fs_call_widen(256) == 0);
+    assert(sdr_fs_call_widen(257) == 1);
+
+    /* Target asm stubs verify dirty upper-bit returns and full 32-bit zero-extended export returns (plus dirty param bits on Linux arm64) */
+    assert(sdr_fs_call_dirty_ret(0) == false);
+    assert(sdr_fs_call_dirty_ret(1) == true);
+    assert(asm_raw_u32_xor(0u, 0u) == 0u);
+    assert(asm_raw_u32_xor(1u, 0u) == 1u);
+    assert(asm_raw_u32_xor(0u, 1u) == 1u);
+    assert(asm_raw_u32_xor(1u, 1u) == 0u);
+
+    int x = 99;
+    void *arr[3] = { NULL, &x, NULL };
+    assert(sdr_fs_cell_escape(arr, 3) == (void *)&x);
+    void *empty[2] = { NULL, NULL };
+    assert(sdr_fs_cell_escape(empty, 2) == NULL);
+    puts("FREESTANDING_A2_A4_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/t89_bool_cell.ll" -o "$T89_DIR/t89_bool_cell.o"
+"$CC" $HOST_CC_TARGET -c "$T89_DIR/t89_bool_cell_asm.S" -o "$T89_DIR/t89_bool_cell_asm.o"
+"$CC" $HOST_CC_TARGET -O2 "$T89_DIR/t89_bool_cell_main.c" "$T89_DIR/t89_bool_cell.o" "$T89_DIR/t89_bool_cell_asm.o" -o "$T89_DIR/t89_bool_cell$EXE_EXT"
+assert_eq "t89_freestanding_a2_a4_run" "FREESTANDING_A2_A4_OK" "$("$T89_DIR/t89_bool_cell$EXE_EXT")"
+cat > "$T89_DIR/t89_escaping_cell_neg.sdr" << 'EOF'
+pub extern "bad_escape" def badEscape(): Cell Int = {
+    let c = cell 1;
+    c
+}
+EOF
+if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_escaping_cell_neg.sdr" -o "$T89_DIR/t89_escaping_cell_neg.ll" 2>"$T89_DIR/t89_neg.err"; then
+    echo "FAIL [t89_escaping_cell_neg]: freestanding unexpectedly accepted escaping cell" >&2
+    exit 1
+fi
+assert_eq "t89_escaping_cell_neg_msg" "1" "$(grep -c "freestanding mode forbids heap-allocated 'cell'" "$T89_DIR/t89_neg.err")"
+
 echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr/gc_aux.sdr/gc.sdr verified"
 PASS=$((PASS + 1))
 
