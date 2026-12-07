@@ -5795,10 +5795,20 @@ void gc_collect_major(void)
     gc_drain_cleanups_unlocked();
 }
 
+#if defined(_WIN32)
+#include <intrin.h>
+#endif
+
 /* Public C entry capturing the exact `gc_init` frame address even at `-O0` (no extra wrapper frame). */
 void gc_init(size_t init_size_words)
 {
+#if defined(_WIN32)
+    /* On Win64 SEH, __builtin_frame_address(0) lowers to the bottom of gc_init's frame
+     * (excluding sibling callees' upper locals); _AddressOfReturnAddress() yields caller SP - 8. */
+    void *frame = _AddressOfReturnAddress();
+#else
     void *frame = __builtin_frame_address(0);
+#endif
     gc_init_with_stack(init_size_words, frame);
 }
 

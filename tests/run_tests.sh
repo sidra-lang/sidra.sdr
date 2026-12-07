@@ -25763,6 +25763,9 @@ cat > "$T89_DIR/gc_init_o0.c" << 'EOF'
 #include <stdio.h>
 
 extern void *gc_aux_threads_head(void);
+#if defined(_WIN32)
+#include <intrin.h>
+#endif
 
 __attribute__((noinline)) static uintptr_t sink_sibling_fp(size_t w, void *fp) {
     (void)w;
@@ -25770,7 +25773,11 @@ __attribute__((noinline)) static uintptr_t sink_sibling_fp(size_t w, void *fp) {
 }
 
 __attribute__((noinline)) static uintptr_t probe_sibling_frame(size_t w) {
+#if defined(_WIN32)
+    void *frame = _AddressOfReturnAddress();
+#else
     void *frame = __builtin_frame_address(0);
+#endif
     return sink_sibling_fp(w, frame);
 }
 
