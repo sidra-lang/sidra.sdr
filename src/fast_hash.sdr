@@ -1,0 +1,740 @@
+// Fast 128-bit non-cryptographic hashing & racy-mtime-safe stat content-hash cache (`fast_hash`).
+//
+// Used exclusively for internal compiler cache keys, source/AST/CGU fingerprints,
+// and cache-file integrity checksums (never for lockfile/package cryptographic SHA-256).
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.vec.{vecToList}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapKeys, mapLen}
+use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
+use std.str.{strStartsWith, strIndexOfByte, strSplitChar, intToStr, parseInt}
+use std.path.{pathDirname, pathJoin}
+use sys.fs.{readFile, writeFile, removeFile, mkdirAll, fileSize, renameFile}
+use sys.ffi.{allocBytes as ptrAllocBytes, byteAt as ptrByteAt, toString as ptrToString}
+use sys.env.hostOs
+use sys.time.nowMs
+use pkg.currentPid
+use loader.loaderCanonicalPath
+
+extern "sdr_sys_file_identity" def c_fh_file_identity(path: String): Option Ptr
+extern "free" def c_fh_free(p: Ptr): Void
+extern "sdr_sys_fopen" def c_fh_fopen(path: String, mode: String): Option Ptr
+extern "fread" def c_fh_fread(buf: Ptr, size: Int64, nitems: Int64, fp: Ptr): Int64
+extern "ferror" def c_fh_ferror(fp: Ptr): Int32
+extern "fclose" def c_fh_fclose(fp: Ptr): Int32
+
+// ============================================================================
+// Pure-Sidra 128-Bit Fast Non-Cryptographic Hash (Dual 64-Bit SplitMix/XXH Lanes)
+// ============================================================================
+
+def kPrime1: Int = -7046029288634856825 // 0x9E3779B185EBCA87
+def kPrime2: Int = -4417276706812531889 // 0xC2B2AE3D27D4EB4F
+def kPrime3: Int = 1609587929392839161  // 0x165667B19E3779F9
+def kPrime4: Int = -8796714831421723037 // 0x85EBCA77C2B2AE63
+def kMix1: Int = -49064778989728563     // 0xFF51AFD7ED558CCD
+def kMix2: Int = -4265267296055464877   // 0xC4CEB9FE1A85EC53
+
+def fmix64(x0: Int): Int = {
+    let x1 = (x0 ^ (x0 >>> 33)) * kMix1;
+    let x2 = (x1 ^ (x1 >>> 33)) * kMix2;
+    x2 ^ (x2 >>> 33)
+}
+
+def rotl64(x: Int, r: Int): Int =
+    (x << r) | (x >>> (64 - r))
+
+def hexNibByte(n: Int): Int =
+    if (n < 10) 48 + n else 87 + n
+
+def pushHex64(out: Bytes, v: Int): Void = {
+    let sh = cell 60;
+    while (@sh >= 0) {
+        let s = @sh;
+        bytesPushByte(out, hexNibByte((v >>> s) & 15));
+        sh <- s - 4
+    }
+}
+
+def formatHex128(h1: Int, h2: Int): String = {
+    let out = bytesWithCap(32);
+    pushHex64(out, h1);
+    pushHex64(out, h2);
+    bytesToString(out)
+}
+
+pub data FastHash {
+    fhLane1: Cell Int,
+    fhLane2: Cell Int,
+    fhCount: Cell Int,
+    fhTailWord: Cell Int,
+    fhTailLen: Cell Int,
+}
+
+pub def fhNew(): FastHash = FastHash {
+    fhLane1: cell kPrime1,
+    fhLane2: cell kPrime2,
+    fhCount: cell 0,
+    fhTailWord: cell 0,
+    fhTailLen: cell 0,
+}
+
+def fhMixWord(h: FastHash, w: Int): Void = {
+    let a0 = @h.fhLane1;
+    let b0 = @h.fhLane2;
+    let a1 = rotl64((a0 ^ (w * kPrime2)) * kPrime1, 31) + b0;
+    let b1 = rotl64((b0 ^ (w * kPrime3)) * kPrime4, 27) + a1;
+    h.fhLane1 <- a1;
+    h.fhLane2 <- b1
+}
+
+def fhPushByteRaw(h: FastHash, b: Int): Void = {
+    let tl = @h.fhTailLen;
+    let tw = @h.fhTailWord | ((b & 255) << (tl * 8));
+    let tl1 = tl + 1;
+    if (tl1 == 8) {
+        fhMixWord(h, tw);
+        h.fhTailWord <- 0;
+        h.fhTailLen <- 0
+    } else {
+        h.fhTailWord <- tw;
+        h.fhTailLen <- tl1
+    };
+    h.fhCount <- @h.fhCount + 1
+}
+
+pub def fhUpdateByte(h: FastHash, b: Int): Void =
+    fhPushByteRaw(h, b)
+
+pub def fhUpdateInt(h: FastHash, v: Int): Void =
+    if (@h.fhTailLen == 0) {
+        fhMixWord(h, v);
+        h.fhCount <- @h.fhCount + 8
+    } else {
+        fhPushByteRaw(h, v & 255);
+        fhPushByteRaw(h, (v >>> 8) & 255);
+        fhPushByteRaw(h, (v >>> 16) & 255);
+        fhPushByteRaw(h, (v >>> 24) & 255);
+        fhPushByteRaw(h, (v >>> 32) & 255);
+        fhPushByteRaw(h, (v >>> 40) & 255);
+        fhPushByteRaw(h, (v >>> 48) & 255);
+        fhPushByteRaw(h, (v >>> 56) & 255)
+    }
+
+pub def fhUpdateRawStr(h: FastHash, s: String): Void = {
+    let n = strLen(s);
+    if (n == 0) ()
+    else {
+        let i = cell 0;
+        while (@h.fhTailLen > 0 && @i < n) {
+            let p = @i;
+            fhPushByteRaw(h, strByteAt(s, p));
+            i <- p + 1
+        };
+        let a = cell @h.fhLane1;
+        let b = cell @h.fhLane2;
+        let limit = if (n >= 8) n - 7 else 0;
+        let fastStart = @i;
+        while (@i < limit) {
+            let p = @i;
+            let w =
+                strByteAt(s, p)
+                | (strByteAt(s, p + 1) << 8)
+                | (strByteAt(s, p + 2) << 16)
+                | (strByteAt(s, p + 3) << 24)
+                | (strByteAt(s, p + 4) << 32)
+                | (strByteAt(s, p + 5) << 40)
+                | (strByteAt(s, p + 6) << 48)
+                | (strByteAt(s, p + 7) << 56);
+            let a0 = @a;
+            let b0 = @b;
+            let a1 = rotl64((a0 ^ (w * kPrime2)) * kPrime1, 31) + b0;
+            let b1 = rotl64((b0 ^ (w * kPrime3)) * kPrime4, 27) + a1;
+            a <- a1;
+            b <- b1;
+            i <- p + 8
+        };
+        let fastDone = @i - fastStart;
+        h.fhLane1 <- @a;
+        h.fhLane2 <- @b;
+        h.fhCount <- @h.fhCount + fastDone;
+        while (@i < n) {
+            let p = @i;
+            fhPushByteRaw(h, strByteAt(s, p));
+            i <- p + 1
+        }
+    }
+}
+
+/// Length-delimited string update (collision-free framing for structured fingerprints).
+pub def fhUpdateStr(h: FastHash, s: String): Void = {
+    fhUpdateInt(h, strLen(s));
+    fhUpdateRawStr(h, s)
+}
+
+pub def fhUpdateBool(h: FastHash, v: Bool): Void =
+    fhUpdateByte(h, if (v) 1 else 0)
+
+pub def fhFinishHex(h: FastHash): String = {
+    let tl = @h.fhTailLen;
+    let aInit = cell @h.fhLane1;
+    let bInit = cell @h.fhLane2;
+    if (tl > 0) {
+        let w = @h.fhTailWord ^ (tl * kPrime4);
+        let a0 = @aInit;
+        let b0 = @bInit;
+        let a1 = rotl64((a0 ^ (w * kPrime2)) * kPrime1, 31) + b0;
+        let b1 = rotl64((b0 ^ (w * kPrime3)) * kPrime4, 27) + a1;
+        aInit <- a1;
+        bInit <- b1
+    };
+    let cnt = @h.fhCount;
+    let a0 = @aInit ^ cnt;
+    let b0 = @bInit ^ (cnt * kPrime3);
+    let a1 = fmix64(a0 ^ (b0 >>> 17));
+    let b1 = fmix64(b0 ^ (a1 >>> 23));
+    formatHex128(a1, b1)
+}
+
+pub def fhFinish24(h: FastHash): String =
+    strSlice(fhFinishHex(h), 0, 24)
+
+pub def fastHash128Hex(s: String): String = {
+    let h = fhNew();
+    fhUpdateRawStr(h, s);
+    fhFinishHex(h)
+}
+
+pub def fastHash128PairHex(a: String, b: String): String = {
+    let h = fhNew();
+    fhUpdateRawStr(h, a);
+    fhUpdateRawStr(h, b);
+    fhFinishHex(h)
+}
+
+pub def fastHash128PairPrefix24(prefix: String, body: String): String =
+    strSlice(fastHash128PairHex(prefix, body), 0, 24)
+
+pub def fastHash128FileBinary(path: String): Option String =
+    match c_fh_fopen(path, "rb") {
+        None -> None,
+        Some(fp) -> {
+            let h = fhNew();
+            let chunkCap = 32768;
+            let buf = ptrAllocBytes(chunkCap);
+            let reading = cell true;
+            while (@reading) {
+                let got = c_fh_fread(buf, 1, chunkCap, fp);
+                if (got <= 0) {
+                    reading <- false
+                } else {
+                    let i = cell 0;
+                    while (@h.fhTailLen > 0 && @i < got) {
+                        let p = @i;
+                        fhPushByteRaw(h, ptrByteAt(buf, p));
+                        i <- p + 1
+                    };
+                    let a = cell @h.fhLane1;
+                    let b = cell @h.fhLane2;
+                    let limit = if (got >= 8) got - 7 else 0;
+                    let fastStart = @i;
+                    while (@i < limit) {
+                        let p = @i;
+                        let w =
+                            ptrByteAt(buf, p)
+                            | (ptrByteAt(buf, p + 1) << 8)
+                            | (ptrByteAt(buf, p + 2) << 16)
+                            | (ptrByteAt(buf, p + 3) << 24)
+                            | (ptrByteAt(buf, p + 4) << 32)
+                            | (ptrByteAt(buf, p + 5) << 40)
+                            | (ptrByteAt(buf, p + 6) << 48)
+                            | (ptrByteAt(buf, p + 7) << 56);
+                        let a0 = @a;
+                        let b0 = @b;
+                        let a1 = rotl64((a0 ^ (w * kPrime2)) * kPrime1, 31) + b0;
+                        let b1 = rotl64((b0 ^ (w * kPrime3)) * kPrime4, 27) + a1;
+                        a <- a1;
+                        b <- b1;
+                        i <- p + 8
+                    };
+                    let fastDone = @i - fastStart;
+                    h.fhLane1 <- @a;
+                    h.fhLane2 <- @b;
+                    h.fhCount <- @h.fhCount + fastDone;
+                    while (@i < got) {
+                        let p = @i;
+                        fhPushByteRaw(h, ptrByteAt(buf, p));
+                        i <- p + 1
+                    }
+                }
+            };
+            let hadErr = c_fh_ferror(fp) != 0;
+            let _ = c_fh_fclose(fp);
+            if (hadErr) None else Some(fhFinishHex(h))
+        },
+    }
+
+// ============================================================================
+// Racy-Mtime-Safe Persistent `stat` Content-Hash Index (`stat_v1.idx`)
+// ============================================================================
+
+def gStatIdxLoaded: Cell Bool = cell false
+def gStatIdxPath: Cell String = cell ""
+def gStatIdxDirty: Cell Bool = cell false
+def gStatIdxMap: Cell (Map String (String, String)) = cell mapNew()
+def gStatMemoRun: Cell (Map String String) = cell mapNew()
+def gStatTmpSeq: Cell Int = cell 0
+def gStatProcStartMs: Cell Int = cell 0
+
+def fhFileIdentity(path: String): String = match c_fh_file_identity(path) {
+    None -> "",
+    Some(p) -> {
+        let b = bytesNew();
+        bytesPushStr(b, ptrToString(p));
+        let s = bytesToString(b);
+        c_fh_free(p);
+        s
+    },
+}
+
+// Parse POSIX `sec.nsec` into Unix milliseconds, or Win32 100ns FILETIME ticks into Unix milliseconds.
+def parseIdentityTsMs(field: String): Option Int =
+    match strIndexOfByte(field, 46, 0) {
+        Some(dot) -> {
+            let secStr = strSlice(field, 0, dot);
+            let nsecStr = strSlice(field, dot + 1, strLen(field));
+            match parseInt(secStr) {
+                Ok(sec) if (sec >= 0) -> {
+                    let msFrac =
+                        if (strLen(nsecStr) >= 3) {
+                            match parseInt(strSlice(nsecStr, 0, 3)) {
+                                Ok(m) if (m >= 0 && m < 1000) -> m,
+                                _ -> 0,
+                            }
+                        } else 0;
+                    Some(sec * 1000 + msFrac)
+                },
+                _ -> None,
+            }
+        },
+        None ->
+            // Windows FILETIME (100ns ticks since 1601-01-01) -> Unix ms
+            match parseInt(field) {
+                Ok(ft) if (ft >= 116444736000000000) -> Some((ft / 10000) - 11644473600000),
+                _ -> None,
+            },
+    }
+
+// Returns true iff BOTH mtime and ctime in `fileId` parse cleanly, are not in the future,
+// and are strictly at least 2000ms older than `nowMsVal`.
+// Never falls back to an mtime-only check.
+def isStatIdentitySafeForCache(fileId: String, nowMsVal: Int): Bool =
+    if (strLen(fileId) == 0 || nowMsVal <= 2000) false
+    else match strSplitChar(fileId, ':') {
+        Cons(_, Cons(_, Cons(_, Cons(mField, Cons(cField, Nil))))) ->
+            match (parseIdentityTsMs(mField), parseIdentityTsMs(cField)) {
+                (Some(mMs), Some(cMs)) ->
+                    mMs <= nowMsVal
+                    && cMs <= nowMsVal
+                    && (nowMsVal - mMs >= 2000)
+                    && (nowMsVal - cMs >= 2000),
+                _ -> false,
+            },
+        _ -> false,
+    }
+
+def isHex32(s: String): Bool =
+    if (strLen(s) != 32) false
+    else {
+        let ok = cell true;
+        let i = cell 0;
+        while (@i < 32 && @ok) {
+            let c = strByteAt(s, @i);
+            if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) ok <- false;
+            i <- @i + 1
+        };
+        @ok
+    }
+
+def badStatField(s: String): Bool = {
+    let n = strLen(s);
+    if (n == 0) true
+    else {
+        let bad = cell false;
+        let i = cell 0;
+        while (@i < n && !@bad) {
+            let c = strByteAt(s, @i);
+            if (c == 9 || c == 10 || c == 13) bad <- true;
+            i <- @i + 1
+        };
+        @bad
+    }
+}
+
+pub def statCacheInit(cacheBaseDir: String): Void = {
+    let idxPath = pathJoin(cacheBaseDir, "stat_v1.idx");
+    if (@gStatIdxLoaded && @gStatIdxPath == idxPath) ()
+    else {
+        gStatIdxLoaded <- true;
+        gStatIdxPath <- idxPath;
+        gStatIdxDirty <- false;
+        gStatProcStartMs <- nowMs();
+        let mp: Map String (String, String) = mapNew();
+        gStatIdxMap <- mp;
+        match fileSize(idxPath) {
+            Some(sz) if (sz > 0 && sz <= 8388608) -> match readFile(idxPath) {
+                Ok(raw) -> match strIndexOfByte(raw, 10, 0) {
+                    Some(nl) -> {
+                        let hdr = strSlice(raw, 0, nl);
+                        let body = strSlice(raw, nl + 1, strLen(raw));
+                        match strSplitChar(hdr, '\t') {
+                            Cons("#stat-v2", Cons(storedHash, Nil))
+                                if (isHex32(storedHash) && fastHash128PairHex("stat-v2\n", body) == storedHash) -> {
+                                let cur = cell strSplitChar(body, '\n');
+                                while (match @cur { Nil -> false, _ -> true }) {
+                                    match @cur {
+                                        Cons(ln, tl) -> {
+                                            cur <- tl;
+                                            if (strLen(ln) > 0) {
+                                                match strSplitChar(ln, '\t') {
+                                                    Cons(fid, Cons(h, Cons(cp, Nil)))
+                                                        if (strLen(fid) > 0 && isHex32(h) && strLen(cp) > 0) ->
+                                                        mapInsert(mp, cp, (fid, h)),
+                                                    _ -> (),
+                                                }
+                                            }
+                                        },
+                                        Nil -> (),
+                                    }
+                                }
+                            },
+                            _ -> (),
+                        }
+                    },
+                    None -> (),
+                },
+                Err(_) -> (),
+            },
+            _ -> (),
+        }
+    }
+}
+
+pub def statCacheResetRunMemo(): Void = {
+    gStatMemoRun <- mapNew()
+}
+
+pub def statCacheFlush(): Void =
+    if (!@gStatIdxDirty || strLen(@gStatIdxPath) == 0) ()
+    else {
+        let mp = @gStatIdxMap;
+        let idxPath = @gStatIdxPath;
+        gStatIdxDirty <- false;
+        let dir = pathDirname(idxPath);
+        match mkdirAll(dir) {
+            Err(_) -> (),
+            Ok(()) -> {
+                let bodyBuf = bytesWithCap(4096);
+                let keys = vecToList(mapKeys(mp));
+                let written = cell 0;
+                let cur = cell keys;
+                while (match @cur { Nil -> false, _ -> true } && @written < 8192) {
+                    match @cur {
+                        Cons(cp, tl) -> {
+                            cur <- tl;
+                            match mapGet(mp, cp) {
+                                Some((fid, h)) if (!badStatField(fid) && !badStatField(cp) && isHex32(h)) -> {
+                                    bytesPushStr(bodyBuf, fid);
+                                    bytesPushByte(bodyBuf, 9);
+                                    bytesPushStr(bodyBuf, h);
+                                    bytesPushByte(bodyBuf, 9);
+                                    bytesPushStr(bodyBuf, cp);
+                                    bytesPushByte(bodyBuf, 10);
+                                    written <- @written + 1
+                                },
+                                _ -> (),
+                            }
+                        },
+                        Nil -> (),
+                    }
+                };
+                let body = bytesToString(bodyBuf);
+                let chk = fastHash128PairHex("stat-v2\n", body);
+                let out = bytesWithCap(strLen(body) + 64);
+                bytesPushStr(out, "#stat-v2\t");
+                bytesPushStr(out, chk);
+                bytesPushByte(out, 10);
+                bytesPushStr(out, body);
+                let seq = @gStatTmpSeq;
+                gStatTmpSeq <- seq + 1;
+                let tmpPath = idxPath + ".tmp." + intToStr(currentPid()) + "." + intToStr(seq);
+                match writeFile(tmpPath, bytesToString(out)) {
+                    Err(_) -> { let _ = removeFile(tmpPath); () },
+                    Ok(()) -> match renameFile(tmpPath, idxPath) {
+                        Ok(_) -> (),
+                        Err(_) -> { let _ = removeFile(tmpPath); () },
+                    },
+                }
+            },
+        }
+    }
+
+/// Record a known `(path, contentHash)` into the persistent stat index ONLY if its mtime/ctime
+/// were already at least 2 seconds older than process startup (`gStatProcStartMs`), preventing
+/// TOCTOU races where the file changed between reading its contents and statting it here.
+pub def statCacheRecordContentHash(path: String, canonPath: String, contentHash: String, useCache: Bool): Void = {
+    if (strLen(canonPath) > 0 && isHex32(contentHash)) {
+        mapInsert(@gStatMemoRun, canonPath, contentHash);
+        if (useCache && @gStatIdxLoaded) {
+            let curId = fhFileIdentity(path);
+            let startMs = @gStatProcStartMs;
+            if (isStatIdentitySafeForCache(curId, startMs)) {
+                let mp = @gStatIdxMap;
+                let alreadySame = match mapGet(mp, canonPath) {
+                    Some((oldId, oldH)) -> oldId == curId && oldH == contentHash,
+                    None -> false,
+                };
+                if (!alreadySame && mapLen(mp) < 8192) {
+                    mapInsert(mp, canonPath, (curId, contentHash));
+                    gStatIdxDirty <- true
+                }
+            }
+        }
+    }
+}
+
+/// Fast content hash of `path` using the racy-mtime-safe `stat` cache when `useCache == true`.
+/// Always falls back to reading & hashing the file when `mtime` or `ctime` is within 2 seconds of `now`,
+/// when `fileIdentity` differs, or when `useCache == false`.
+pub def statCachedFileHash128(path: String, useCache: Bool): Option String = {
+    let canon = loaderCanonicalPath(path);
+    if (useCache && @gStatIdxLoaded) {
+        let idBefore = fhFileIdentity(path);
+        let nowBefore = nowMs();
+        if (isStatIdentitySafeForCache(idBefore, nowBefore)) {
+            match mapGet(@gStatIdxMap, canon) {
+                Some((storedId, storedH)) if (storedId == idBefore) -> Some(storedH),
+                _ -> match readFile(path) {
+                    Ok(bytes) -> {
+                        let h = fastHash128Hex(bytes);
+                        let idAfter = fhFileIdentity(path);
+                        let nowAfter = nowMs();
+                        if (idAfter == idBefore && isStatIdentitySafeForCache(idAfter, nowAfter)) {
+                            let mp = @gStatIdxMap;
+                            if (mapLen(mp) < 8192) {
+                                mapInsert(mp, canon, (idAfter, h));
+                                gStatIdxDirty <- true
+                            }
+                        };
+                        Some(h)
+                    },
+                    Err(_) -> None,
+                },
+            }
+        } else {
+            // Fresh / racy-mtime file (< 2s old): NEVER trust or persist stat-index entry; always hash contents!
+            match readFile(path) {
+                Ok(bytes) -> Some(fastHash128Hex(bytes)),
+                Err(_) -> None,
+            }
+        }
+    } else {
+        match readFile(path) {
+            Ok(bytes) -> Some(fastHash128Hex(bytes)),
+            Err(_) -> None,
+        }
+    }
+}
+
+/// Binary-safe version of `statCachedFileHash128` for executables/objects/headers.
+pub def statCachedFileHash128Binary(path: String, useCache: Bool): Option String = {
+    let canon = loaderCanonicalPath(path);
+    if (useCache && @gStatIdxLoaded) {
+        let idBefore = fhFileIdentity(path);
+        let nowBefore = nowMs();
+        if (isStatIdentitySafeForCache(idBefore, nowBefore)) {
+            match mapGet(@gStatIdxMap, canon) {
+                Some((storedId, storedH)) if (storedId == idBefore) -> Some(storedH),
+                _ -> match fastHash128FileBinary(path) {
+                    Some(h) -> {
+                        let idAfter = fhFileIdentity(path);
+                        let nowAfter = nowMs();
+                        if (idAfter == idBefore && isStatIdentitySafeForCache(idAfter, nowAfter)) {
+                            let mp = @gStatIdxMap;
+                            if (mapLen(mp) < 8192) {
+                                mapInsert(mp, canon, (idAfter, h));
+                                gStatIdxDirty <- true
+                            }
+                        };
+                        Some(h)
+                    },
+                    None -> None,
+                },
+            }
+        } else {
+            fastHash128FileBinary(path)
+        }
+    } else {
+        fastHash128FileBinary(path)
+    }
+}
+
+// ============================================================================
+// Cross-Worktree Relative Path & Warning Text Normalization
+// ============================================================================
+
+def gActiveCacheRootCanon: Cell String = cell ""
+def gActiveCacheRootRaw: Cell String = cell ""
+
+pub def isValidImmutableFile(dst: String, expectedHash: String, expectedLen: Int): Bool =
+    match fileSize(dst) {
+        Some(sz) if (sz == expectedLen) -> match readFile(dst) {
+            Ok(existing) -> fastHash128Hex(existing) == expectedHash,
+            Err(_) -> false,
+        },
+        _ -> false,
+    }
+
+pub def toForwardSep(p: String): String =
+    if (hostOs() != "windows") p
+    else {
+        let n = strLen(p);
+        let hasBs = cell false;
+        let i = cell 0;
+        while (@i < n && !@hasBs) {
+            if (strByteAt(p, @i) == 92) hasBs <- true;
+            i <- @i + 1
+        };
+        if (!@hasBs) p
+        else {
+            let out = bytesWithCap(n);
+            let j = cell 0;
+            while (@j < n) {
+                let c = strByteAt(p, @j);
+                bytesPushByte(out, if (c == 92) 47 else c);
+                j <- @j + 1
+            };
+            bytesToString(out)
+        }
+    }
+
+def stripTrailingSlashSimple(p: String): String = {
+    let n = strLen(p);
+    if (n > 1 && (strByteAt(p, n - 1) == 47 || (hostOs() == "windows" && strByteAt(p, n - 1) == 92))) {
+        strSlice(p, 0, n - 1)
+    } else p
+}
+
+pub def setActiveCacheWorktreeRoot(rawRoot: String): Void =
+    if (strLen(rawRoot) == 0) {
+        gActiveCacheRootRaw <- "";
+        gActiveCacheRootCanon <- ""
+    } else {
+        gActiveCacheRootRaw <- stripTrailingSlashSimple(rawRoot);
+        gActiveCacheRootCanon <- stripTrailingSlashSimple(loaderCanonicalPath(rawRoot))
+    }
+
+pub def getActiveCacheWorktreeRootCanon(): String = @gActiveCacheRootCanon
+pub def getActiveCacheWorktreeRootRaw(): String = @gActiveCacheRootRaw
+
+/// Normalize canonicalized `path` relative to the active worktree root (`$root/...`) or cached pkg store (`$cachep/...`),
+/// preserving absolute canonical paths for files outside both. Uses `/` separators for cross-platform key stability.
+pub def normalizePathForCacheKey(path: String, cachedPkgPfx: String): String =
+    if (strLen(path) == 0) ""
+    else {
+        let canon = toForwardSep(loaderCanonicalPath(path));
+        let rootC = toForwardSep(@gActiveCacheRootCanon);
+        let pkgP = toForwardSep(cachedPkgPfx);
+        if (strLen(rootC) > 0 && canon == rootC) {
+            "$root"
+        } else if (strLen(rootC) > 0 && strStartsWith(canon, rootC + "/")) {
+            "$root/" + strSlice(canon, strLen(rootC) + 1, strLen(canon))
+        } else if (strLen(pkgP) > 0 && strStartsWith(canon, pkgP)) {
+            "$cachep/" + strSlice(canon, strLen(pkgP), strLen(canon))
+        } else {
+            canon
+        }
+    }
+
+/// Normalize the LOGICAL (unresolved) `path` relative to the active worktree root (`$root/...`) or
+/// cached pkg store (`$cachep/...`), WITHOUT dereferencing symlinks on the file itself.
+/// Used to store the logical lookup path so retargeting a project-internal symlink invalidates cache hits.
+pub def normalizeLogicalPathForCacheKey(path: String, cachedPkgPfx: String): String =
+    if (strLen(path) == 0) ""
+    else {
+        let pFwd = toForwardSep(path);
+        let rootR = toForwardSep(@gActiveCacheRootRaw);
+        let rootC = toForwardSep(@gActiveCacheRootCanon);
+        let pkgP = toForwardSep(cachedPkgPfx);
+        if (strLen(rootR) > 0 && pFwd == rootR) {
+            "$root"
+        } else if (strLen(rootR) > 0 && strStartsWith(pFwd, rootR + "/")) {
+            "$root/" + strSlice(pFwd, strLen(rootR) + 1, strLen(pFwd))
+        } else if (strLen(rootC) > 0 && pFwd == rootC) {
+            "$root"
+        } else if (strLen(rootC) > 0 && strStartsWith(pFwd, rootC + "/")) {
+            "$root/" + strSlice(pFwd, strLen(rootC) + 1, strLen(pFwd))
+        } else if (strLen(pkgP) > 0 && strStartsWith(pFwd, pkgP)) {
+            "$cachep/" + strSlice(pFwd, strLen(pkgP), strLen(pFwd))
+        } else {
+            pFwd
+        }
+    }
+
+/// Expand a cache-stored normalized path (`$root/...` or `$cachep/...`) back to a real path in this worktree.
+pub def expandPathFromCacheKey(normPath: String, cachedPkgPfx: String): String = {
+    let rootR = @gActiveCacheRootRaw;
+    let rootEff = if (strLen(rootR) > 0) rootR else @gActiveCacheRootCanon;
+    if (normPath == "$root") {
+        rootEff
+    } else if (strStartsWith(normPath, "$root/") && strLen(rootEff) > 0) {
+        pathJoin(rootEff, strSlice(normPath, 6, strLen(normPath)))
+    } else if (strStartsWith(normPath, "$cachep/") && strLen(cachedPkgPfx) > 0) {
+        cachedPkgPfx + strSlice(normPath, 8, strLen(normPath))
+    } else {
+        normPath
+    }
+}
+
+def stripWorktreePrefixForWarn(w: String, root: String): Option String =
+    if (strLen(root) == 0) None
+    else {
+        let rLen = strLen(root);
+        let wLen = strLen(w);
+        if (wLen > rLen && strSlice(w, 0, rLen) == root) {
+            let sep = strByteAt(w, rLen);
+            if (sep == 47 || (hostOs() == "windows" && sep == 92)) {
+                // Preserve the exact leading separator ('/' or '\') and entire rest verbatim
+                // (never scan for ':' so legal POSIX colon-containing paths like `:source/main.sdr` stay exact).
+                Some(strSlice(w, rLen, wLen))
+            } else None
+        } else None
+    }
+
+/// Abstract ONLY a leading worktree root path prefix in cached warning strings using explicit tagging
+/// (`P\t<sep><rest>` vs `L\t<literal>`), leaving paths with colons/backslashes and source excerpts verbatim.
+pub def encodeWarningForCache(w: String): String = {
+    let rRaw = @gActiveCacheRootRaw;
+    let rCan = @gActiveCacheRootCanon;
+    match stripWorktreePrefixForWarn(w, rRaw) {
+        Some(rel) -> "P\t" + rel,
+        None -> match stripWorktreePrefixForWarn(w, rCan) {
+            Some(rel) -> "P\t" + rel,
+            None -> "L\t" + w,
+        },
+    }
+}
+
+/// Restore a leading worktree root path prefix in cached warning strings to the current worktree's path.
+pub def decodeWarningFromCache(w: String): String =
+    if (strStartsWith(w, "L\t")) {
+        strSlice(w, 2, strLen(w))
+    } else if (strStartsWith(w, "P\t")) {
+        let rest = strSlice(w, 2, strLen(w));
+        let rRaw = @gActiveCacheRootRaw;
+        let rEff = if (strLen(rRaw) > 0) rRaw else @gActiveCacheRootCanon;
+        if (strLen(rEff) == 0) rest else rEff + rest
+    } else {
+        w
+    }
+

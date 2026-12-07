@@ -5,14 +5,14 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listMap, listFilter, listAppend, listLen}
 use std.vec.{Vec, vecNew, vecPush}
-use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove}
-use std.str.{strContains}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
+use std.str.{strContains, strStartsWith}
 use builtins.{isCFnPtrTypedIntrinsic}
 use ast.{
-    TyArr,
+    MkSpan, TyVoid, TyArr,
     ScmMono, ScmPoly, ScmPolyConstrained,
     schemeBody, sortUniqueStrings, listContainsStr, patBoundNames,
-    LitStr,
+    LitStr, LitUnit,
     ItForm, ItExtern, ItConcept, ItInstance, MethodDecl, MethodImpl, Def, Form, MatchArm, ExAbs, ExVar, ExApply, ExLet, ExMatch, ExContract, EnsuresClause,
     AttrExport, AttrCtor, AttrVerified,
     VarDecl, MkVarDecl,
@@ -23,8 +23,10 @@ use infer.{InferOutput, VariantInfo}
 use core.ir.{TaggedTerm, MkTerm, TmLit, TmVar, TmMakeCls, TmApplyDir, TmApplyCls}
 use core.{
     ContractKeep, ContractErase, ContractCheck, parseContractMode,
-    CoreProgram, FunDef, GlobalValDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkGlobalValDef, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures, intrinsicSendClosureArg
+    CoreProgram, FunDef, MkFunDef, GlobalValDef, ExternDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkGlobalValDef, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures, intrinsicSendClosureArg
 }
+use core.ir.{Instantiation, isTypeConcrete, defaultPhantomType, sanitizePhantomTerm}
+use core.mono.{rewriteCallsInTermBound, sanitizeVarDecls}
 use core.contracts.{lowerContractsInProgramFns, lowerTailRecInProgramFns, tryLowerTailRecFn}
 use core.escape.{runEscapeAnalysis, runEscapeLayoutOnly}
 use core.hof.{optimizeCoreCombinators, optimizeCoreCombinatorsMode}
@@ -684,5 +686,227 @@ pub def lowerToCoreForCheck(inf: InferOutput): Result Void String = {
                 let _ = lowerToCoreInternal(inf, 0, false, false, "erase", true)?;
                 Ok(())
             },
+    }
+}
+
+/// Incrementally lower ONLY the monomorphic in-bucket functions of `dirtyFids` for `--dev` (`-O0`)
+/// builds against pre-cached Core ABI signatures, verifying that every discovered monomorphization
+/// instantiation already exists in `savedConcreteFns` and running contract + conc + tailrec passes
+/// strictly on the dirty functions.
+pub def lowerDirtyDefsToCoreIncremental(
+    inf: InferOutput,
+    dirtyFids: Map Int Bool,
+    savedConcreteFns: Map String FunDef,
+    savedGlobals: List GlobalValDef,
+    savedExterns: Map String ExternDef,
+    savedExternNames: List String,
+    contractMode: String
+): Result (Map String FunDef, List String, Map String Bool) String = {
+    let parsedContractMode = parseContractMode(contractMode);
+    let ctorMap: Map String (String, VariantInfo) = mapWithCapacity(128);
+    forEach(inf.adtNames, adtName ->
+        forEach(mapGet(inf.adtReg, adtName), ainfo ->
+            forEach(ainfo.variants, (vi: VariantInfo) -> mapInsert(ctorMap, vi.vname, (adtName, vi)))
+        )
+    );
+
+    let globalValSet: Map String Bool = mapNew();
+    forEach(savedGlobals, (g: GlobalValDef) -> mapInsert(globalValSet, g.gvName, true));
+
+    let dirtyIdentSet: Map String Bool = mapNew();
+    forEach(inf.defs, (d: Def) -> match d.item {
+        ItForm(f) if (mapContains(dirtyFids, d.dpos.fileId)) -> {
+            let isGlobal = mapContains(globalValSet, d.ident);
+            let isPoly = match ast.schemeTypeParams(f.ty) { Nil -> !isTypeConcrete(schemeBody(f.ty)), _ -> true };
+            let isInst = strStartsWith(d.ident, "__inst_");
+            if (!isGlobal && !isPoly && d.ident != "main" && !isInst) {
+                mapInsert(dirtyIdentSet, d.ident, true)
+            }
+        },
+        _ -> (),
+    });
+
+    let isDirtyOwnedFn = (fnm: String) ->
+        if (mapContains(dirtyIdentSet, fnm)) true
+        else if (!strContains(fnm, ".inner.closure.")) false
+        else {
+            let needle = ".inner.closure.";
+            let n = strLen(fnm);
+            let m = strLen(needle);
+            let matched = cell false;
+            let i = cell 0;
+            while (@i <= n - m && !@matched) {
+                if (strByteAt(fnm, @i) == 46 && strSlice(fnm, @i, @i + m) == needle) {
+                    if (mapContains(dirtyIdentSet, strSlice(fnm, 0, @i))) matched <- true
+                };
+                i <- @i + 1
+            };
+            @matched
+        };
+
+    let kGlobalFns: Map String FunDef = mapWithCapacity(listLen(inf.defs) + 256);
+    let kTopDirect: Map String String = mapWithCapacity(listLen(inf.defs) + 256);
+    forEach(mapKeys(savedConcreteFns), fnm -> {
+        if (!isDirtyOwnedFn(fnm)) {
+            forEach(mapGet(savedConcreteFns, fnm), fd -> mapInsert(kGlobalFns, fnm, fd))
+        };
+        mapInsert(kTopDirect, fnm, fnm)
+    });
+    forEach(savedExternNames, enm -> mapInsert(kTopDirect, enm, enm));
+
+    let zsp = MkSpan { fileId: 0, start: 0, end: 0 };
+    let dummyBody = MkTerm { tspan: zsp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
+    // Seed polymorphic templates & direct top-level names from `inf.defs` (for mono call rewriting)
+    forEach(inf.defs, (d: Def) -> match d.item {
+        ItForm(f) ->
+            if (!mapContains(globalValSet, d.ident)) {
+                mapInsert(kTopDirect, d.ident, d.ident);
+                if (!mapContains(dirtyIdentSet, d.ident) && !mapContains(kGlobalFns, d.ident)) {
+                    let stubPs = match schemeBody(f.ty) {
+                        TyArr(_, pTys, _) -> {
+                            let (ps, _) = mkEtaParamsAndArgs(d.dpos, ".p", pTys);
+                            ps
+                        },
+                        _ -> Nil,
+                    };
+                    mapInsert(kGlobalFns, d.ident, MkFunDef {
+                        fnName: d.ident,
+                        fnSpan: d.dpos,
+                        fnScm: f.ty,
+                        fnParams: stubPs,
+                        fnFvs: Nil,
+                        fnBody: dummyBody,
+                    })
+                }
+            },
+        ItExtern(_, _, _, _) -> mapInsert(kTopDirect, d.ident, d.ident),
+        _ -> (),
+    });
+
+    let ctx = MkKCtx {
+        kCount: cell 0,
+        kCurrentFn: cell "",
+        kLocalEnv: cell Nil,
+        kLocalDirect: cell Nil,
+        kPolyLifted: cell Nil,
+        kLocalRenames: cell Nil,
+        kGlobalFns: kGlobalFns,
+        kAllFnNames: vecNew(),
+        kGlobalValsRev: cell Nil,
+        kGlobalValSet: globalValSet,
+        kExterns: savedExterns,
+        kExternNamesRev: cell Nil,
+        kTopDirect: kTopDirect,
+        kLiftedClosures: mapNew(),
+        kLiftedFnSet: mapNew(),
+        kAdtReg: inf.adtReg,
+        kAdtNames: inf.adtNames,
+        kCtorMap: ctorMap,
+        kConceptReg: inf.conceptReg,
+        kInstanceReg: inf.instanceReg,
+        kConceptMethods: inf.conceptMethods,
+        kContractMode: parsedContractMode,
+        kVerifiedFns: mapNew(),
+        kOrigFnNames: mapNew(),
+        kInstantiatedPoly: mapNew(),
+        kUnseededPolyRev: cell Nil,
+        kErr: cell None,
+    };
+
+    // Lower ONLY monomorphic, non-main, non-global, non-instance ItForms from `dirtyFids`
+    let badDirtyReason: Cell (Option String) = cell None;
+    forEach(inf.defs, (d: Def) -> if (match @badDirtyReason { None -> true, Some(_) -> false }) match d.item {
+        ItForm(f) if (mapContains(dirtyFids, d.dpos.fileId)) -> {
+            let isGlobal = mapContains(globalValSet, d.ident);
+            let isPoly = match ast.schemeTypeParams(f.ty) { Nil -> !isTypeConcrete(schemeBody(f.ty)), _ -> true };
+            let isInst = strStartsWith(d.ident, "__inst_") && mapContains(savedConcreteFns, d.ident);
+            if (isGlobal || isPoly || d.ident == "main" || isInst) {
+                ()
+            } else if (strStartsWith(d.ident, "__inst_")) {
+                badDirtyReason <- Some("sdrcgu:inst:" + d.ident)
+            } else {
+                ctx.kCurrentFn <- d.ident;
+                ctx.kCount <- 0;
+                match f.node {
+                    ExAbs(ps, _, bd) -> {
+                        let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
+                        let _ = defineFn(ctx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
+                        ()
+                    },
+                    ExVar(targetNm) if (isPolyFnAliasForm(f)) ->
+                        lowerPolyFnAliasDef(ctx, d, f, targetNm),
+                    _ -> { badDirtyReason <- Some("sdrcgu:node:" + d.ident) },
+                }
+            }
+        },
+        _ -> (),
+    });
+
+    // Exclude any local polymorphic closures lifted inside dirty monomorphic functions
+    let skipPolyOut: Map String Bool = mapNew();
+    forEach(ctx.kAllFnNames, fnm ->
+        forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> {
+            let isPolyFn = match ast.schemeTypeParams(fd.fnScm) { Nil -> !isTypeConcrete(schemeBody(fd.fnScm)), _ -> true };
+            if (isPolyFn) mapInsert(skipPolyOut, fnm, true)
+        })
+    );
+
+    match @badDirtyReason {
+        Some(br) -> Err(br),
+        None -> match @ctx.kErr {
+        Some(e) -> Err(e),
+        None -> {
+            let dirtyFns: Map String FunDef = mapNew();
+            let dirtyNamesRev: Cell (List String) = cell Nil;
+            let missingSpec = cell false;
+            forEach(ctx.kAllFnNames, fnm -> if (!@missingSpec && !mapContains(skipPolyOut, fnm)) {
+                forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> {
+                    let cleanFd = MkFunDef {
+                        fnName: fd.fnName,
+                        fnSpan: fd.fnSpan,
+                        fnScm: ScmMono(defaultPhantomType(schemeBody(fd.fnScm))),
+                        fnParams: sanitizeVarDecls(fd.fnParams),
+                        fnFvs: sanitizeVarDecls(fd.fnFvs),
+                        fnBody: sanitizePhantomTerm(fd.fnBody),
+                    };
+                    let disc: Cell (List Instantiation) = cell Nil;
+                    let fnBound = listAppend(
+                        listMap(cleanFd.fnParams, (p: VarDecl) -> p.vname),
+                        listMap(cleanFd.fnFvs, (fv: VarDecl) -> fv.vname)
+                    );
+                    let rwBody = rewriteCallsInTermBound(ctx, cleanFd.fnBody, fnBound, disc);
+                    forEach(@disc, (inst: Instantiation) ->
+                        if (!mapContains(savedConcreteFns, inst.instMangled)) {
+                            missingSpec <- true
+                        }
+                    );
+                    let finalFd = withFunBody(cleanFd, rwBody);
+                    mapInsert(ctx.kGlobalFns, fnm, finalFd);
+                    mapInsert(dirtyFns, fnm, finalFd);
+                    dirtyNamesRev <- Cons(fnm, @dirtyNamesRev)
+                })
+            });
+            if (@missingSpec) Err("sdrcgu:new_mono_spec")
+            else match @ctx.kErr {
+                Some(e2) -> Err(e2),
+                None -> {
+                    let dirtyNames0 = sortUniqueStrings(@dirtyNamesRev);
+                    let (dirtyFns2, dirtyNames2, _) = lowerContractsInProgramFns(ctx, dirtyFns, dirtyNames0, Nil, savedExterns, parsedContractMode);
+                    match @ctx.kErr {
+                        Some(e3) -> Err(e3),
+                        None -> {
+                            verifyConcurrentClosures(dirtyFns2, dirtyNames2, Nil, inf.adtReg)?;
+                            match parsedContractMode {
+                                ContractKeep -> (),
+                                ContractCheck -> lowerTailRecInProgramFns(ctx, dirtyFns2, dirtyNames2, true),
+                                ContractErase -> lowerTailRecInProgramFns(ctx, dirtyFns2, dirtyNames2, false),
+                            };
+                            Ok((dirtyFns2, dirtyNames2, ctx.kLiftedFnSet))
+                        },
+                    }
+                },
+            }
+        },
+    },
     }
 }

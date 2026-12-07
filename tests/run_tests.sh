@@ -4976,6 +4976,8 @@ PASS=$((PASS + 1))
 # 37. Incremental Multi-CGU Build, Content-Addressed `.o` Cache Hit/Invalidation, `c_sources` Cache & `--opt`/`--dev`/`--release`/`--single-cgu`
 INC_PROJ="$TMP_DIR/t37_inc_cgu"
 mkdir -p "$INC_PROJ/src" "$INC_PROJ/native" "$INC_PROJ/vendor"
+T37_ORIG_CACHE_DIR="${SIDRA_CACHE_DIR:-}"
+export SIDRA_CACHE_DIR="$INC_PROJ/build/cache"
 cat > "$INC_PROJ/sidra.toml" << 'EOF'
 name = "t37_inc_cgu"
 version = "0.1.0"
@@ -5282,6 +5284,7 @@ if ! echo "$T37_SCGU_LOG" | grep -q "cgu_total=1 "; then
     exit 1
 fi
 (cd "$INC_PROJ" && "$ABS_SIDRA_37" check >/dev/null)
+if [ -n "$T37_ORIG_CACHE_DIR" ]; then export SIDRA_CACHE_DIR="$T37_ORIG_CACHE_DIR"; else unset SIDRA_CACHE_DIR; fi
 echo "PASS [incremental_cgu_cache_and_opt]: multi-CGU parallel cache, single-module & C & ADT invalidation, --dev/--release round-trip, --opt=0..3/9, run --dev, & --single-cgu verified"
 PASS=$((PASS + 1))
 
@@ -19957,7 +19960,7 @@ ABS_SIDRA_82="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_82="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 
 # 82a. Cold build coalesces 16 tiny modules into <= 10 CGUs instead of 18+
-T82_COLD="$(cd "$T82_PROJ" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+T82_COLD="$(cd "$T82_PROJ" && SIDRA_CACHE_DIR="$T82_PROJ/build/cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
 assert_eq "p22_cold_dev_output" "304" "$("$T82_PROJ/build/t82_cgu_stream")"
 T82_TOTAL="$(printf '%s\n' "$T82_COLD" | sed -n 's/.*cgu_total=\([0-9]*\).*/\1/p' | tail -n 1)"
 if [ -z "$T82_TOTAL" ] || [ "$T82_TOTAL" -ge 14 ]; then
@@ -19970,7 +19973,7 @@ cat > "$T82_PROJ/src/m3.sdr" << 'EOF'
 pub def f3(x: Int): Int = x + 13
 pub def g3(x: Int): Int = f3(x) * 2
 EOF
-T82_WARM="$(cd "$T82_PROJ" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+T82_WARM="$(cd "$T82_PROJ" && SIDRA_CACHE_DIR="$T82_PROJ/build/cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
 assert_eq "p22_warm_edit_output" "324" "$("$T82_PROJ/build/t82_cgu_stream")"
 if ! printf '%s\n' "$T82_WARM" | grep -q "cgu_miss=1 "; then
     echo "FAIL [p22_warm_cgu_miss1]: expected cgu_miss=1 after single small-module edit, got: $T82_WARM" >&2
@@ -19990,7 +19993,7 @@ if [ "$IS_WIN" -eq 0 ]; then
 exit 1
 EOF
     chmod +x "$T82_BADCC"
-    if (cd "$T82_PROJ" && CC="$T82_BADCC" SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --no-cache --runtime "$ABS_RT_82" -o "$T82_PROJ/build/bin_fail" >/dev/null 2>&1); then
+    if (cd "$T82_PROJ" && CC="$T82_BADCC" SIDRA_CACHE_DIR="$T82_PROJ/build/cache" SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --no-cache --runtime "$ABS_RT_82" -o "$T82_PROJ/build/bin_fail" >/dev/null 2>&1); then
         echo "FAIL [p22_bad_cc_should_fail]: expected build with failing CC to fail" >&2
         exit 1
     fi
@@ -20061,7 +20064,7 @@ ${T82_COL_USES}
 def entryHelper(x: Int): Int = x + 5
 def main(): Void = printLn(intToStr(${T82_COL_SUM}))
 EOF
-T82_COL_BUILD="$(cd "$T82_COL" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+T82_COL_BUILD="$(cd "$T82_COL" && SIDRA_CACHE_DIR="$T82_COL/build/cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
 assert_eq "p22_small0_collision_out" "4997" "$("$T82_COL/build/t82_small0_col")"
 if [ "$IS_WIN" -eq 0 ] && command -v nm >/dev/null 2>&1; then
     T82_BIG_OBJ=""
@@ -20133,7 +20136,7 @@ def entryHelper(x: Int): Int = x + 3
 def __inst_entryHelper(x: Int): Int = x + 4
 def main(): Void = printLn(intToStr(${T82_IC_SUM}))
 EOF
-T82_IC_COLD="$(cd "$T82_IC" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+T82_IC_COLD="$(cd "$T82_IC" && SIDRA_CACHE_DIR="$T82_IC/build/cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
 assert_eq "p22_inner_closure_mod_out" "1765" "$("$T82_IC/build/t82_inner_closure_mod")"
 T82_IC_TOT="$(printf '%s\n' "$T82_IC_COLD" | sed -n 's/.*cgu_total=\([0-9]*\).*/\1/p' | tail -n 1)"
 if [ -z "$T82_IC_TOT" ] || [ "$T82_IC_TOT" -ge 13 ]; then
@@ -20169,7 +20172,7 @@ fi
     printf '    @acc\n}\n'
     printf 'pub def g3(x: Int): Int = f3(x) * 2\n'
 } > "$T82_PROJ/src/m3.sdr"
-T82_PROMO="$(cd "$T82_PROJ" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+T82_PROMO="$(cd "$T82_PROJ" && SIDRA_CACHE_DIR="$T82_PROJ/build/cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
 assert_eq "p22_promo_output" "324" "$("$T82_PROJ/build/t82_cgu_stream")"
 if ! printf '%s\n' "$T82_PROMO" | grep -q "cgu_miss=2 "; then
     echo "FAIL [p22_promo_miss2]: expected cgu_miss=2 when m3 crosses weight threshold, got: $T82_PROMO" >&2
@@ -20185,7 +20188,7 @@ fi
     printf '    @acc\n}\n'
     printf 'pub def g3(x: Int): Int = f3(x) * 2\n'
 } > "$T82_PROJ/src/m3.sdr"
-T82_STEADY="$(cd "$T82_PROJ" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+T82_STEADY="$(cd "$T82_PROJ" && SIDRA_CACHE_DIR="$T82_PROJ/build/cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
 assert_eq "p22_promo_steady_output" "326" "$("$T82_PROJ/build/t82_cgu_stream")"
 if ! printf '%s\n' "$T82_STEADY" | grep -q "cgu_miss=1 "; then
     echo "FAIL [p22_promo_steady_miss1]: expected cgu_miss=1 on steady-state large module edit, got: $T82_STEADY" >&2
@@ -20219,7 +20222,7 @@ use std.str.intToStr
 ${T82_T12_USES}
 def main(): Void = printLn(intToStr(${T82_T12_SUM}))
 EOF
-T82_12_OUT="$(cd "$T82_THR" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+T82_12_OUT="$(cd "$T82_THR" && SIDRA_CACHE_DIR="$T82_THR/build/cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
 assert_eq "p22_mod12_output" "180" "$("$T82_THR/build/t82_mod13_thr")"
 T82_12_TOT="$(printf '%s\n' "$T82_12_OUT" | sed -n 's/.*cgu_total=\([0-9]*\).*/\1/p' | tail -n 1)"
 cat > "$T82_THR/src/main.sdr" << EOF
@@ -20228,7 +20231,7 @@ ${T82_T12_USES}
 use k13.j13
 def main(): Void = printLn(intToStr(${T82_T12_SUM} + j13(1)))
 EOF
-T82_13_OUT="$(cd "$T82_THR" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
+T82_13_OUT="$(cd "$T82_THR" && SIDRA_CACHE_DIR="$T82_THR/build/cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_82" build --dev --runtime "$ABS_RT_82" 2>&1)"
 assert_eq "p22_mod13_output" "208" "$("$T82_THR/build/t82_mod13_thr")"
 T82_13_TOT="$(printf '%s\n' "$T82_13_OUT" | sed -n 's/.*cgu_total=\([0-9]*\).*/\1/p' | tail -n 1)"
 if [ -z "$T82_12_TOT" ] || [ -z "$T82_13_TOT" ] || [ "$T82_13_TOT" -ge "$T82_12_TOT" ]; then
@@ -20417,7 +20420,7 @@ use dep.lib.addSum
 def main(): Void = { let _ = addSum(1); () }
 EOF
 (cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
-for T83_CF in "$T83_HOME/cache/proj/sdrmeta"/*.sdrmeta; do
+for T83_CF in "$T83_HOME/cache/build/proj/sdrmeta"/*.sdrmeta; do
     printf '#sdrmeta-corrupt\tbroken\n' > "$T83_CF"
 done
 (cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
@@ -20675,7 +20678,7 @@ fi
 T83_COR_HOME="$T83_ROOT/cor_home"
 mkdir -p "$T83_COR_HOME"
 (cd "$T83_ORD/app" && SIDRA_HOME="$T83_COR_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
-for T83_CF in "$T83_COR_HOME/cache/proj/sdrmeta"/chk_*.sdrmeta; do
+for T83_CF in "$T83_COR_HOME/cache/build/proj/sdrmeta"/chk_*.sdrmeta; do
     sed 's/deprecated/deprecateX/' "$T83_CF" > "$T83_CF.mut" && mv "$T83_CF.mut" "$T83_CF"
 done
 T83_COR_ERR="$T83_ROOT/cor.err"
@@ -20706,7 +20709,7 @@ fi
 T83_HDR_HOME="$T83_ROOT/hdr_home"
 mkdir -p "$T83_HDR_HOME"
 (cd "$T83_PUR/app" && SIDRA_HOME="$T83_HDR_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
-for T83_PF in "$T83_HDR_HOME/cache/proj/sdrmeta"/pkg_*.sdrmeta; do
+for T83_PF in "$T83_HDR_HOME/cache/build/proj/sdrmeta"/pkg_*.sdrmeta; do
     awk -F '\t' 'BEGIN{OFS="\t"} NR==1{$4=($4=="1"?"0":"1")} {print}' "$T83_PF" > "$T83_PF.mut" && mv "$T83_PF.mut" "$T83_PF"
 done
 printf '\n// trigger layer2 lookup\n' >> "$T83_PUR/app/src/main.sdr"
@@ -21368,17 +21371,17 @@ assert_eq "p33_upstream_pkg_invalidation" "57|1|10|201|12|22" "$("$T86_ROOT/app_
 
 # 86c. Resilience (split per fallback path):
 # Reset cgu cache dir and do one clean --dev build so every .ref/.o belongs to this exact build.
-rm -rf "$T86_ROOT/app/build/cache/cgu" "$T86_ROOT/app_dev_bin"
+rm -rf "$T86_ROOT/home/cache/build/cgu" "$T86_ROOT/app_dev_bin"
 (cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin")
 assert_eq "p33_clean_cgu_seed" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
 # (1) Corrupt ONLY 1 active cgu_s_*.ref -> rebuild misses pre-emit for 1 CGU but reuses existing .o (cgu_miss=0)
-T86_ONE_REF="$(ls "$T86_ROOT/app/build/cache/cgu/"cgu_s_*.ref 2>/dev/null | head -n1)"
+T86_ONE_REF="$(ls "$T86_ROOT/home/cache/build/cgu/"cgu_s_*.ref 2>/dev/null | head -n1)"
 if [ -z "$T86_ONE_REF" ]; then
     echo "FAIL [p33_ref_exists]: expected at least one cgu_s_*.ref file" >&2
     exit 1
 fi
 T86_ONE_OBJ="$(awk -F '\t' '{print $3}' "$T86_ONE_REF")"
-if [ -z "$T86_ONE_OBJ" ] || [ ! -f "$T86_ROOT/app/build/cache/cgu/$T86_ONE_OBJ" ]; then
+if [ -z "$T86_ONE_OBJ" ] || [ ! -f "$T86_ROOT/home/cache/build/cgu/$T86_ONE_OBJ" ]; then
     echo "FAIL [p33_ref_obj_exists]: expected valid .o referenced by $T86_ONE_REF, got '$T86_ONE_OBJ'" >&2
     exit 1
 fi
@@ -21391,7 +21394,7 @@ if ! grep -q "cgu_miss=0" "$T86_ROOT/corrupt_ref.stats"; then
     exit 1
 fi
 # (2) Delete ONLY 1 active .o referenced by that .ref -> rebuild recompiles exactly 1 CGU (cgu_miss=1)
-rm -f "$T86_ROOT/app/build/cache/cgu/$T86_ONE_OBJ" "$T86_ROOT/app_dev_bin"
+rm -f "$T86_ROOT/home/cache/build/cgu/$T86_ONE_OBJ" "$T86_ROOT/app_dev_bin"
 (cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin" 2>"$T86_ROOT/missing_obj.stats")
 assert_eq "p33_missing_obj_recovery" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
 if ! grep -q "cgu_miss=1" "$T86_ROOT/missing_obj.stats"; then
@@ -21399,7 +21402,7 @@ if ! grep -q "cgu_miss=1" "$T86_ROOT/missing_obj.stats"; then
     exit 1
 fi
 # (3) Corrupt .sdrbuild and .sdrpub with truncated / malformed payload -> rebuild recovers cleanly
-for bf in "$T86_ROOT/app/build/cache/proj/sdrbuild/"*.sdrbuild "$T86_ROOT/app/build/cache/proj/sdrbuild/"*.sdrpub; do
+for bf in "$T86_ROOT/home/cache/build/proj/sdrbuild/"*.sdrbuild "$T86_ROOT/home/cache/build/proj/sdrbuild/"*.sdrpub; do
     [ -f "$bf" ] && printf 'CORRUPTED_TRUNCATED' > "$bf"
 done
 rm -f "$T86_ROOT/app_dev_bin"
@@ -22398,6 +22401,724 @@ if ! printf "%s\n" "$T87_GC_OK" | grep -q "^OK:"; then
     exit 1
 fi
 echo "PASS [p41_gc_alloc_fastpath]: uninit masked TLAB, inline noscan slab + versioned ABI link guard, mem_limit 8MiB cap, C API zeroing contract, poison stress & batch pacer verified ($T87_GC_OK)"
+PASS=$((PASS + 1))
+
+# 88. P4.2 Incremental `.sdri` check, `--dev` CGU fast-path, racy-mtime guard & cross-worktree shared cache
+T88_ROOT="$TMP_DIR/t88_p42_sdri_crosswt"
+rm -rf "$T88_ROOT"
+mkdir -p "$T88_ROOT/wtA/src" "$T88_ROOT/shared_cache" "$T88_ROOT/homeA" "$T88_ROOT/homeB"
+ABS_SIDRA_88="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_88="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+
+cat > "$T88_ROOT/wtA/sidra.toml" << 'EOF'
+name = "p42_demo"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+
+cat > "$T88_ROOT/wtA/src/types.sdr" << 'EOF'
+pub data Boxed {
+    val: Int,
+}
+pub concept Scorable a {
+    def score(x: a): Int
+}
+pub instance Scorable Boxed {
+    def score(b) = b.val * 3
+}
+pub def genId(x: a): a = x
+EOF
+
+cat > "$T88_ROOT/wtA/src/clean_warn.sdr" << 'EOF'
+pub def cleanWithWarn(x: Int): Int = i64ToInt(intToI64(x)) + 1
+EOF
+
+cat > "$T88_ROOT/wtA/src/worker.sdr" << 'EOF'
+use types.{Boxed, score, genId}
+pub def compute(x: Int): Int = {
+    let b = Boxed { val: x + 10 };
+    genId(score(b))
+}
+pub def helper(x: Int): Int = compute(x) + 2
+EOF
+
+cat > "$T88_ROOT/wtA/src/consumer.sdr" << 'EOF'
+use worker.helper
+use clean_warn.cleanWithWarn
+pub def runAll(x: Int): Int = helper(x) + cleanWithWarn(x)
+EOF
+
+cat > "$T88_ROOT/wtA/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use consumer.runAll
+def main(): Void = printLn(intToStr(runAll(5)))
+EOF
+
+# 88a. Warm 1-line body edit `check` hits `.sdri` and matches `--no-cache` byte-for-byte (text + --json + warnings)
+(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("x + 10", "x + 20"))' "$T88_ROOT/wtA/src/worker.sdr"
+T88_CHK_WARM_OUT="$(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_88" check 2>"$T88_ROOT/chk_warm.err")"
+if ! grep -q "check=sdri_hit dirty_mods=1 " "$T88_ROOT/chk_warm.err"; then
+    echo "FAIL [p42_check_sdri_hit]: expected check=sdri_hit dirty_mods=1, got: $(cat "$T88_ROOT/chk_warm.err")" >&2
+    exit 1
+fi
+T88_CHK_WARM_PLAIN="$(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check 2>"$T88_ROOT/chk_plain.err")"
+T88_CHK_COLD_PLAIN="$(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache 2>"$T88_ROOT/chk_cold.err")"
+assert_eq "p42_check_text_stdout_parity" "$T88_CHK_COLD_PLAIN" "$T88_CHK_WARM_PLAIN"
+if ! cmp -s "$T88_ROOT/chk_plain.err" "$T88_ROOT/chk_cold.err"; then
+    echo "FAIL [p42_check_warn_parity]: warm stderr != --no-cache stderr" >&2
+    diff -u "$T88_ROOT/chk_cold.err" "$T88_ROOT/chk_plain.err" >&2 || true
+    exit 1
+fi
+# Body edit with `--json` must also hit `.sdri` and match `--no-cache --json` byte-for-byte
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("x + 20", "x + 30"))' "$T88_ROOT/wtA/src/worker.sdr"
+T88_JSON_WARM="$(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json 2>/dev/null)"
+T88_JSON_COLD="$(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache --json 2>/dev/null)"
+assert_eq "p42_check_json_parity" "$T88_JSON_COLD" "$T88_JSON_WARM"
+if ! printf '%s' "$T88_JSON_WARM" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [p42_check_json_clean_warn]: expected clean-module deprecation warning in --json output: $T88_JSON_WARM" >&2
+    exit 1
+fi
+
+# 88b. Signature edit invalidates downstream consumer cleanly (twice in a row + parity with --no-cache + recovery)
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("pub def helper(x: Int): Int = compute(x) + 2", "pub def helper(x: Int): String = \"bad\""))' "$T88_ROOT/wtA/src/worker.sdr"
+set +e
+T88_SIG_W1="$(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check 2>&1)"
+T88_SIG_RC1=$?
+T88_SIG_W2="$(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check 2>&1)"
+T88_SIG_RC2=$?
+T88_SIG_COLD="$(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache 2>&1)"
+T88_SIG_RCC=$?
+set -e
+if [ "$T88_SIG_RC1" -eq 0 ] || [ "$T88_SIG_RC2" -eq 0 ] || [ "$T88_SIG_W1" != "$T88_SIG_COLD" ] || [ "$T88_SIG_W2" != "$T88_SIG_COLD" ]; then
+    echo "FAIL [p42_sig_invalidation]: rc1=$T88_SIG_RC1 rc2=$T88_SIG_RC2 rcc=$T88_SIG_RCC" >&2
+    exit 1
+fi
+# Revert back to valid
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("pub def helper(x: Int): String = \"bad\"", "pub def helper(x: Int): Int = compute(x) + 2"))' "$T88_ROOT/wtA/src/worker.sdr"
+(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
+
+# 88c. Racy-mtime guard: rapid same-second same-byte-length edits MUST NOT reuse stale content hash
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("x + 30", "x + 31"))' "$T88_ROOT/wtA/src/worker.sdr"
+(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binA" >/dev/null 2>&1)
+assert_eq "p42_racy_edit_1" "116" "$("$T88_ROOT/binA")"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("x + 31", "x + 32"))' "$T88_ROOT/wtA/src/worker.sdr"
+T88_DEV_FAST="$(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binA" 2>&1)"
+assert_eq "p42_racy_edit_2" "119" "$("$T88_ROOT/binA")"
+if ! printf '%s\n' "$T88_DEV_FAST" | grep -q "dev_fast_hit=1 dirty_mods=1 "; then
+    echo "FAIL [p42_dev_fast_hit]: expected dev_fast_hit=1 dirty_mods=1, got: $T88_DEV_FAST" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$T88_DEV_FAST" | grep -q "cgu_miss=1 "; then
+    echo "FAIL [p42_dev_fast_cgu_miss1]: expected cgu_miss=1, got: $T88_DEV_FAST" >&2
+    exit 1
+fi
+
+# 88d. Dev fast-path soundness: new generic instantiation & instance method edit invalidate cleanly
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("genId(score(b))", "score(genId(b))"))' "$T88_ROOT/wtA/src/worker.sdr"
+(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binA" >/dev/null 2>&1)
+assert_eq "p42_dev_new_mono_inst" "119" "$("$T88_ROOT/binA")"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("b.val * 3", "b.val * 4"))' "$T88_ROOT/wtA/src/types.sdr"
+(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binA" >/dev/null 2>&1)
+assert_eq "p42_dev_instance_edit" "156" "$("$T88_ROOT/binA")"
+
+# 88e. Cross-worktree shared cache: copy wtA -> brand-new wtB sharing SIDRA_CACHE_DIR
+# Populate wtA check & dev build caches first
+(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
+(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binA" >/dev/null 2>&1)
+mkdir -p "$T88_ROOT/wtB/src"
+cp "$T88_ROOT/wtA/sidra.toml" "$T88_ROOT/wtB/sidra.toml"
+cp "$T88_ROOT/wtA/src/"*.sdr "$T88_ROOT/wtB/src/"
+
+if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    T88_REAL_ROOT="$(cygpath -m "$(cd "$T88_ROOT" && pwd -P)")"
+else
+    T88_REAL_ROOT="$(cd "$T88_ROOT" && pwd -P)"
+fi
+
+# (1) wtB's VERY FIRST 0-edit `check` hits wtA's cache and prints warnings under wtB (NEVER wtA!)
+(cd "$T88_ROOT/wtB" && SIDRA_HOME="$T88_ROOT/homeB" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_88" check >/dev/null 2>"$T88_ROOT/wtB_chk0.err")
+if ! grep -q "check=hit" "$T88_ROOT/wtB_chk0.err"; then
+    echo "FAIL [p42_crosswt_check0_hit]: expected check=hit on wtB first check, got: $(cat "$T88_ROOT/wtB_chk0.err")" >&2
+    exit 1
+fi
+T88_WTB_CHK0_NORM="$(tr '\\' '/' < "$T88_ROOT/wtB_chk0.err")"
+if printf '%s\n' "$T88_WTB_CHK0_NORM" | grep -qi "/wtA/src/" || ! printf '%s\n' "$T88_WTB_CHK0_NORM" | grep -Fqi "$T88_REAL_ROOT/wtB/src/"; then
+    echo "FAIL [p42_crosswt_check0_paths]: warning path leaked wtA or missed wtB: $(cat "$T88_ROOT/wtB_chk0.err")" >&2
+    exit 1
+fi
+
+# (2) wtB's VERY FIRST 0-edit `build --dev` hits wtA's CGU `.o` cache (`dev_fast_hit=1 dirty_mods=0`, `cgu_miss=0`)
+T88_WTB_B0="$(cd "$T88_ROOT/wtB" && SIDRA_HOME="$T88_ROOT/homeB" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binB" 2>&1)"
+assert_eq "p42_crosswt_build0_out" "156" "$("$T88_ROOT/binB")"
+if ! printf '%s\n' "$T88_WTB_B0" | grep -q "dev_fast_hit=1 dirty_mods=0" || ! printf '%s\n' "$T88_WTB_B0" | grep -q "cgu_miss=0 "; then
+    echo "FAIL [p42_crosswt_build0_hit]: expected dev_fast_hit=1 dirty_mods=0 & cgu_miss=0, got: $T88_WTB_B0" >&2
+    exit 1
+fi
+
+# (3) Brand-new wtC with a 1-line edit already applied BEFORE its very first check/build hits wtA's `.sdri` & `.sdrcgu`!
+mkdir -p "$T88_ROOT/wtC/src"
+cp "$T88_ROOT/wtA/sidra.toml" "$T88_ROOT/wtC/sidra.toml"
+cp "$T88_ROOT/wtA/src/"*.sdr "$T88_ROOT/wtC/src/"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("x + 32", "x + 40"))' "$T88_ROOT/wtC/src/worker.sdr"
+(cd "$T88_ROOT/wtC" && SIDRA_HOME="$T88_ROOT/homeB" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_88" check >/dev/null 2>"$T88_ROOT/wtC_chk1.err")
+if ! grep -q "check=sdri_hit dirty_mods=1 " "$T88_ROOT/wtC_chk1.err"; then
+    echo "FAIL [p42_crosswt_check1_sdri_hit]: expected check=sdri_hit on wtC first check, got: $(cat "$T88_ROOT/wtC_chk1.err")" >&2
+    exit 1
+fi
+T88_WTC_CHK1_NORM="$(tr '\\' '/' < "$T88_ROOT/wtC_chk1.err")"
+if printf '%s\n' "$T88_WTC_CHK1_NORM" | grep -qi "/wtA/src/" || ! printf '%s\n' "$T88_WTC_CHK1_NORM" | grep -Fqi "$T88_REAL_ROOT/wtC/src/"; then
+    echo "FAIL [p42_crosswt_check1_paths]: warning path leaked wtA or missed wtC: $(cat "$T88_ROOT/wtC_chk1.err")" >&2
+    exit 1
+fi
+T88_WTC_B1="$(cd "$T88_ROOT/wtC" && SIDRA_HOME="$T88_ROOT/homeB" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binC" 2>&1)"
+assert_eq "p42_crosswt_build1_out" "188" "$("$T88_ROOT/binC")"
+if ! printf '%s\n' "$T88_WTC_B1" | grep -q "dev_fast_hit=1 dirty_mods=1 " || ! printf '%s\n' "$T88_WTC_B1" | grep -q "cgu_miss=1 "; then
+    echo "FAIL [p42_crosswt_build1_hit]: expected dev_fast_hit=1 dirty_mods=1 & cgu_miss=1, got: $T88_WTC_B1" >&2
+    exit 1
+fi
+
+# 88f. Multi-module library package (no entry) `.sdri` hit & `--no-cache` writes ZERO files of any kind to SIDRA_CACHE_DIR
+mkdir -p "$T88_ROOT/libpkg/src" "$T88_ROOT/nc_cache"
+cat > "$T88_ROOT/libpkg/sidra.toml" << 'EOF'
+name = "p42_lib"
+version = "0.1.0"
+EOF
+cat > "$T88_ROOT/libpkg/src/a.sdr" << 'EOF'
+pub def fa(x: Int): Int = x + 1
+EOF
+cat > "$T88_ROOT/libpkg/src/b.sdr" << 'EOF'
+use a.fa
+pub def fb(x: Int): Int = fa(x) * 2
+EOF
+(cd "$T88_ROOT/libpkg" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("x + 1", "x + 9"))' "$T88_ROOT/libpkg/src/a.sdr"
+(cd "$T88_ROOT/libpkg" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_88" check >/dev/null 2>"$T88_ROOT/lib_sdri.err")
+if ! grep -q "check=sdri_hit dirty_mods=1 " "$T88_ROOT/lib_sdri.err"; then
+    echo "FAIL [p42_lib_sdri_hit]: expected check=sdri_hit on multi-module lib, got: $(cat "$T88_ROOT/lib_sdri.err")" >&2
+    exit 1
+fi
+(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/nc_cache" "$ABS_SIDRA_88" check --no-cache >/dev/null 2>&1)
+(cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/nc_cache" "$ABS_SIDRA_88" build --dev --no-cache --runtime "$ABS_RT_88" -o "$T88_ROOT/binNC" >/dev/null 2>&1)
+T88_NC_FILES="$(find "$T88_ROOT/nc_cache" -type f 2>/dev/null || true)"
+if [ -n "$T88_NC_FILES" ]; then
+    echo "FAIL [p42_nocache_no_write]: --no-cache wrote cache files into SIDRA_CACHE_DIR: $T88_NC_FILES" >&2
+    exit 1
+fi
+
+# 88g. Unannotated private generic fn body edit must invalidate stale specialization under warm `build --dev`
+mkdir -p "$T88_ROOT/b1_poly/src"
+cat > "$T88_ROOT/b1_poly/sidra.toml" << 'EOF'
+name = "p42_b1_poly"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T88_ROOT/b1_poly/src/util.sdr" << 'EOF'
+def pick(x, y) = x
+pub def run(a: Int, b: Int): Int = pick(a, b)
+EOF
+cat > "$T88_ROOT/b1_poly/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use util.run
+def main(): Void = printLn(intToStr(run(5, 2)))
+EOF
+(cd "$T88_ROOT/b1_poly" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binB1" >/dev/null 2>&1)
+assert_eq "p42_b1_poly_before" "5" "$("$T88_ROOT/binB1")"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("def pick(x, y) = x", "def pick(x, y) = y"))' "$T88_ROOT/b1_poly/src/util.sdr"
+(cd "$T88_ROOT/b1_poly" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binB1" >/dev/null 2>&1)
+assert_eq "p42_b1_poly_after" "2" "$("$T88_ROOT/binB1")"
+
+# 88h. Removing last private import invalidates unreachable instances and removes dropped leaf warnings
+mkdir -p "$T88_ROOT/b2_inst/src"
+cat > "$T88_ROOT/b2_inst/sidra.toml" << 'EOF'
+name = "p42_b2_inst"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T88_ROOT/b2_inst/src/types.sdr" << 'EOF'
+pub data Wrap { v: Int }
+pub concept Score a {
+    def score(x: a): Int
+}
+EOF
+cat > "$T88_ROOT/b2_inst/src/provider.sdr" << 'EOF'
+use types.{Wrap, Score}
+pub def marker: Int = 1
+pub instance Score Wrap {
+    def score(w) = w.v + 1
+}
+EOF
+cat > "$T88_ROOT/b2_inst/src/worker.sdr" << 'EOF'
+use types.{Wrap, score}
+use provider.marker
+pub def calc(x: Int): Int = score(Wrap { v: x }) + marker
+EOF
+cat > "$T88_ROOT/b2_inst/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use worker.calc
+def main(): Void = printLn(intToStr(calc(4)))
+EOF
+(cd "$T88_ROOT/b2_inst" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
+cat > "$T88_ROOT/b2_inst/src/worker.sdr" << 'EOF'
+use types.{Wrap, score}
+pub def calc(x: Int): Int = score(Wrap { v: x }) + 1
+EOF
+set +e
+T88_B2I_WARM="$(cd "$T88_ROOT/b2_inst" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check 2>&1)"
+T88_B2I_RCW=$?
+T88_B2I_COLD="$(cd "$T88_ROOT/b2_inst" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache 2>&1)"
+T88_B2I_RCC=$?
+set -e
+if [ "$T88_B2I_RCW" -eq 0 ] || [ "$T88_B2I_RCC" -eq 0 ] || [ "$T88_B2I_WARM" != "$T88_B2I_COLD" ]; then
+    echo "FAIL [p42_b2_removed_inst_import]: rcw=$T88_B2I_RCW rcc=$T88_B2I_RCC warm='$T88_B2I_WARM' cold='$T88_B2I_COLD'" >&2
+    exit 1
+fi
+
+mkdir -p "$T88_ROOT/b2_warn/src"
+cat > "$T88_ROOT/b2_warn/sidra.toml" << 'EOF'
+name = "p42_b2_warn"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T88_ROOT/b2_warn/src/leaf.sdr" << 'EOF'
+pub def oldVal(x: Int): Int = i64ToInt(intToI64(x)) + 1
+EOF
+cat > "$T88_ROOT/b2_warn/src/worker.sdr" << 'EOF'
+use leaf.oldVal
+pub def calc(x: Int): Int = oldVal(x)
+EOF
+cat > "$T88_ROOT/b2_warn/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use worker.calc
+def main(): Void = printLn(intToStr(calc(4)))
+EOF
+(cd "$T88_ROOT/b2_warn" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
+cat > "$T88_ROOT/b2_warn/src/worker.sdr" << 'EOF'
+pub def calc(x: Int): Int = x + 1
+EOF
+(cd "$T88_ROOT/b2_warn" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>"$T88_ROOT/b2w_warm.err")
+(cd "$T88_ROOT/b2_warn" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache >/dev/null 2>"$T88_ROOT/b2w_cold.err")
+if ! cmp -s "$T88_ROOT/b2w_warm.err" "$T88_ROOT/b2w_cold.err" || [ -s "$T88_ROOT/b2w_warm.err" ]; then
+    echo "FAIL [p42_b2_removed_leaf_warn_text]: expected 0 warnings after removing leaf import, got: $(cat "$T88_ROOT/b2w_warm.err")" >&2
+    exit 1
+fi
+T88_B2W_JW="$(cd "$T88_ROOT/b2_warn" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json 2>/dev/null)"
+T88_B2W_JC="$(cd "$T88_ROOT/b2_warn" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache --json 2>/dev/null)"
+assert_eq "p42_b2_removed_leaf_warn_json" "$T88_B2W_JC" "$T88_B2W_JW"
+
+# 88i. Transitive contract purity check detects impure unannotated private helper in untouched module
+mkdir -p "$T88_ROOT/b3_purity/src"
+cat > "$T88_ROOT/b3_purity/sidra.toml" << 'EOF'
+name = "p42_b3_purity"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T88_ROOT/b3_purity/src/helper.sdr" << 'EOF'
+def logIt(x) = { printLn("log"); x > 0 }
+pub def isGood(x: Int): Bool = logIt(x)
+EOF
+cat > "$T88_ROOT/b3_purity/src/main.sdr" << 'EOF'
+use helper.isGood
+pub verified def checkPos(x: Int): Int
+    requires x > 0
+= x + 1
+def main(): Void = if (isGood(checkPos(1))) printLn("ok") else printLn("no")
+EOF
+(cd "$T88_ROOT/b3_purity" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --contracts=check >/dev/null 2>&1)
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("requires x > 0", "requires isGood(x)"))' "$T88_ROOT/b3_purity/src/main.sdr"
+set +e
+T88_B3_WARM="$(cd "$T88_ROOT/b3_purity" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --contracts=check 2>&1)"
+T88_B3_RCW=$?
+T88_B3_COLD="$(cd "$T88_ROOT/b3_purity" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --contracts=check --no-cache 2>&1)"
+T88_B3_RCC=$?
+set -e
+if [ "$T88_B3_RCW" -eq 0 ] || [ "$T88_B3_RCC" -eq 0 ] || [ "$T88_B3_WARM" != "$T88_B3_COLD" ]; then
+    echo "FAIL [p42_b3_transitive_purity]: rcw=$T88_B3_RCW rcc=$T88_B3_RCC warm='$T88_B3_WARM' cold='$T88_B3_COLD'" >&2
+    exit 1
+fi
+
+# 88j. Project-internal symlink retargeting invalidates warm check & build --dev immediately
+if [ "$IS_WIN" = "0" ]; then
+    mkdir -p "$T88_ROOT/b4_sym/src"
+    cat > "$T88_ROOT/b4_sym/sidra.toml" << 'EOF'
+name = "p42_b4_sym"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+    cat > "$T88_ROOT/b4_sym/src/one.sdr" << 'EOF'
+pub def val(): Int = 11
+EOF
+    cat > "$T88_ROOT/b4_sym/src/two.sdr" << 'EOF'
+pub def val(): Int = 22
+EOF
+    cat > "$T88_ROOT/b4_sym/src/bad.sdr" << 'EOF'
+pub def val(): String = "oops"
+EOF
+    ln -sf one.sdr "$T88_ROOT/b4_sym/src/mod.sdr"
+    cat > "$T88_ROOT/b4_sym/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use mod.val
+def main(): Void = printLn(intToStr(val()))
+EOF
+    (cd "$T88_ROOT/b4_sym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
+    (cd "$T88_ROOT/b4_sym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binB4" >/dev/null 2>&1)
+    assert_eq "p42_b4_sym_one" "11" "$("$T88_ROOT/binB4")"
+    ln -sf two.sdr "$T88_ROOT/b4_sym/src/mod.sdr"
+    (cd "$T88_ROOT/b4_sym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binB4" >/dev/null 2>&1)
+    assert_eq "p42_b4_sym_two" "22" "$("$T88_ROOT/binB4")"
+    ln -sf bad.sdr "$T88_ROOT/b4_sym/src/mod.sdr"
+    set +e
+    T88_B4_WARM="$(cd "$T88_ROOT/b4_sym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check 2>&1)"
+    T88_B4_RCW=$?
+    T88_B4_COLD="$(cd "$T88_ROOT/b4_sym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache 2>&1)"
+    T88_B4_RCC=$?
+    set -e
+    if [ "$T88_B4_RCW" -eq 0 ] || [ "$T88_B4_RCC" -eq 0 ] || [ "$T88_B4_WARM" != "$T88_B4_COLD" ]; then
+        echo "FAIL [p42_b4_sym_retarget_err]: rcw=$T88_B4_RCW rcc=$T88_B4_RCC warm='$T88_B4_WARM' cold='$T88_B4_COLD'" >&2
+        exit 1
+    fi
+fi
+
+# 88k. Cross-worktree `build --dev --contracts=check` must report contract failure paths under wtB (NEVER wtA!)
+mkdir -p "$T88_ROOT/m1_wtA/src" "$T88_ROOT/m1_wtB/src"
+cat > "$T88_ROOT/m1_wtA/sidra.toml" << 'EOF'
+name = "p42_m1_contracts"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T88_ROOT/m1_wtA/src/check_mod.sdr" << 'EOF'
+pub def mustPos(x: Int): Int
+    requires x > 0
+= x
+EOF
+cat > "$T88_ROOT/m1_wtA/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use check_mod.mustPos
+def main(): Void = printLn(intToStr(mustPos(-1)))
+EOF
+cp "$T88_ROOT/m1_wtA/sidra.toml" "$T88_ROOT/m1_wtB/sidra.toml"
+cp "$T88_ROOT/m1_wtA/src/"*.sdr "$T88_ROOT/m1_wtB/src/"
+(cd "$T88_ROOT/m1_wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binM1A" >/dev/null 2>&1)
+(cd "$T88_ROOT/m1_wtB" && SIDRA_HOME="$T88_ROOT/homeB" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binM1B" >/dev/null 2>&1)
+set +e
+T88_M1_OUT="$("$T88_ROOT/binM1B" 2>&1)"
+T88_M1_RC=$?
+set -e
+T88_M1_NORM="$(printf '%s\n' "$T88_M1_OUT" | tr '\\' '/')"
+if [ "$T88_M1_RC" -eq 0 ] || printf '%s\n' "$T88_M1_NORM" | grep -qi "m1_wtA" || ! printf '%s\n' "$T88_M1_NORM" | grep -qi "m1_wtB"; then
+    echo "FAIL [p42_m1_contracts_crosswt]: rc=$T88_M1_RC out='$T88_M1_OUT'" >&2
+    exit 1
+fi
+
+# 88l. Warning replay preserves literal `$SIDRA_WT_ROOT` in source excerpts & corrupted `stat_v1.idx` recovers cleanly
+mkdir -p "$T88_ROOT/mlit_wtA/src" "$T88_ROOT/mlit_wtB/src"
+cat > "$T88_ROOT/mlit_wtA/sidra.toml" << 'EOF'
+name = "p42_mlit"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T88_ROOT/mlit_wtA/src/lit.sdr" << 'EOF'
+pub def showMarker(x: Int): String = { let _ = i64ToInt(intToI64(x)); "$SIDRA_WT_ROOT/demo" }
+EOF
+cat > "$T88_ROOT/mlit_wtA/src/main.sdr" << 'EOF'
+use lit.showMarker
+def main(): Void = printLn(showMarker(1))
+EOF
+cp "$T88_ROOT/mlit_wtA/sidra.toml" "$T88_ROOT/mlit_wtB/sidra.toml"
+cp "$T88_ROOT/mlit_wtA/src/"*.sdr "$T88_ROOT/mlit_wtB/src/"
+(cd "$T88_ROOT/mlit_wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
+(cd "$T88_ROOT/mlit_wtB" && SIDRA_HOME="$T88_ROOT/homeB" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>"$T88_ROOT/mlit_warm.err")
+(cd "$T88_ROOT/mlit_wtB" && SIDRA_HOME="$T88_ROOT/homeB" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache >/dev/null 2>"$T88_ROOT/mlit_cold.err")
+if ! cmp -s "$T88_ROOT/mlit_warm.err" "$T88_ROOT/mlit_cold.err"; then
+    echo "FAIL [p42_minor1_warn_literal_parity]: warm != cold stderr" >&2
+    diff -u "$T88_ROOT/mlit_cold.err" "$T88_ROOT/mlit_warm.err" >&2 || true
+    exit 1
+fi
+if [ -f "$T88_ROOT/shared_cache/stat_v1.idx" ]; then
+    printf 'corrupted-stat-index-payload\n' > "$T88_ROOT/shared_cache/stat_v1.idx"
+    (cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
+fi
+
+# 88m. R2 Blocker 1: Swapping import order updates top-level init side-effect order and warning JSON order
+mkdir -p "$T88_ROOT/r2_b1_ord/src"
+cat > "$T88_ROOT/r2_b1_ord/sidra.toml" << 'EOF'
+name = "p42_r2_b1_ord"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T88_ROOT/r2_b1_ord/src/alpha.sdr" << 'EOF'
+pub def aVal: Int = { printLn("A"); i64ToInt(intToI64(1)) }
+EOF
+cat > "$T88_ROOT/r2_b1_ord/src/beta.sdr" << 'EOF'
+pub def bVal: Int = { printLn("B"); i64ToInt(intToI64(2)) }
+EOF
+cat > "$T88_ROOT/r2_b1_ord/src/worker.sdr" << 'EOF'
+use alpha.aVal
+use beta.bVal
+pub def runSum(): Int = aVal + bVal
+EOF
+cat > "$T88_ROOT/r2_b1_ord/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use worker.runSum
+def main(): Void = printLn(intToStr(runSum()))
+EOF
+(cd "$T88_ROOT/r2_b1_ord" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
+(cd "$T88_ROOT/r2_b1_ord" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binR2B1" >/dev/null 2>&1)
+assert_eq "p42_r2_b1_ord_before" "A|B|3" "$("$T88_ROOT/binR2B1" | tr -d '\r' | paste -sd '|' -)"
+cat > "$T88_ROOT/r2_b1_ord/src/worker.sdr" << 'EOF'
+use beta.bVal
+use alpha.aVal
+pub def runSum(): Int = aVal + bVal
+EOF
+T88_R2B1_JW="$(cd "$T88_ROOT/r2_b1_ord" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json 2>/dev/null)"
+T88_R2B1_JC="$(cd "$T88_ROOT/r2_b1_ord" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache --json 2>/dev/null)"
+assert_eq "p42_r2_b1_ord_warn_json" "$T88_R2B1_JC" "$T88_R2B1_JW"
+(cd "$T88_ROOT/r2_b1_ord" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binR2B1" >/dev/null 2>&1)
+assert_eq "p42_r2_b1_ord_after" "B|A|3" "$("$T88_ROOT/binR2B1" | tr -d '\r' | paste -sd '|' -)"
+
+# 88n. R2 Blocker 2: Whole-project hit (`project_hit=1`) invalidates when a higher-priority negative-probe module appears
+mkdir -p "$T88_ROOT/r2_b2_neg/src" "$T88_ROOT/r2_b2_neg/lib"
+cat > "$T88_ROOT/r2_b2_neg/sidra.toml" << 'EOF'
+name = "p42_r2_b2_neg"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T88_ROOT/r2_b2_neg/lib/util.sdr" << 'EOF'
+pub def val(x: Int): Int = x + 1
+EOF
+cat > "$T88_ROOT/r2_b2_neg/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use util.val
+def main(): Void = printLn(intToStr(val(1)))
+EOF
+(cd "$T88_ROOT/r2_b2_neg" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/r2_b2_seed" >/dev/null 2>&1)
+assert_eq "p42_r2_b2_seed" "2" "$("$T88_ROOT/r2_b2_seed")"
+(cd "$T88_ROOT/r2_b2_neg" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/r2_b2_fresh" >/dev/null 2>&1)
+assert_eq "p42_r2_b2_fresh_before" "2" "$("$T88_ROOT/r2_b2_fresh")"
+cat > "$T88_ROOT/r2_b2_neg/src/util.sdr" << 'EOF'
+pub def val(x: Int): Int = x + 9
+EOF
+(cd "$T88_ROOT/r2_b2_neg" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/r2_b2_fresh" >/dev/null 2>&1)
+assert_eq "p42_r2_b2_fresh_after" "10" "$("$T88_ROOT/r2_b2_fresh")"
+
+# 88o. R2 Major: Comment-line shift updates generic runtime contract line number under `--dev --contracts=check`
+mkdir -p "$T88_ROOT/r2_m1_line/src"
+cat > "$T88_ROOT/r2_m1_line/sidra.toml" << 'EOF'
+name = "p42_r2_m1_line"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T88_ROOT/r2_m1_line/src/worker.sdr" << 'EOF'
+def pick(x, b) = { assert(b); x }
+pub def run(b: Bool): Int = pick(1, b)
+EOF
+cat > "$T88_ROOT/r2_m1_line/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use worker.run
+def main(): Void = printLn(intToStr(run(false)))
+EOF
+(cd "$T88_ROOT/r2_m1_line" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binR2M1" >/dev/null 2>&1)
+set +e
+T88_R2M1_OUT1="$("$T88_ROOT/binR2M1" 2>&1)"
+T88_R2M1_RC1=$?
+set -e
+if [ "$T88_R2M1_RC1" -eq 0 ] || ! printf '%s\n' "$T88_R2M1_OUT1" | grep -q "worker.sdr:1:"; then
+    echo "FAIL [p42_r2_m1_line_before]: rc=$T88_R2M1_RC1 out='$T88_R2M1_OUT1'" >&2
+    exit 1
+fi
+cat > "$T88_ROOT/r2_m1_line/src/worker.sdr" << 'EOF'
+// shift line 1 to line 2
+def pick(x, b) = { assert(b); x }
+pub def run(b: Bool): Int = pick(1, b)
+EOF
+(cd "$T88_ROOT/r2_m1_line" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binR2M1" >/dev/null 2>&1)
+set +e
+T88_R2M1_OUT2="$("$T88_ROOT/binR2M1" 2>&1)"
+T88_R2M1_RC2=$?
+set -e
+if [ "$T88_R2M1_RC2" -eq 0 ] || printf '%s\n' "$T88_R2M1_OUT2" | grep -q "worker.sdr:1:" || ! printf '%s\n' "$T88_R2M1_OUT2" | grep -q "worker.sdr:2:"; then
+    echo "FAIL [p42_r2_m1_line_after]: rc=$T88_R2M1_RC2 out='$T88_R2M1_OUT2'" >&2
+    exit 1
+fi
+
+# 88p. R2 Minor: Truncating immutable `.sdrcgu`/`.sdri` files to 0 bytes self-heals on rebuild and restores dev fast-path
+mkdir -p "$T88_ROOT/r2_heal/src" "$T88_ROOT/heal_cache"
+cat > "$T88_ROOT/r2_heal/sidra.toml" << 'EOF'
+name = "p42_r2_heal"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T88_ROOT/r2_heal/src/worker.sdr" << 'EOF'
+pub def calc(x: Int): Int = x + 5
+EOF
+cat > "$T88_ROOT/r2_heal/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use worker.calc
+def main(): Void = printLn(intToStr(calc(10)))
+EOF
+(cd "$T88_ROOT/r2_heal" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/heal_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binHeal" >/dev/null 2>&1)
+assert_eq "p42_r2_heal_cold" "15" "$("$T88_ROOT/binHeal")"
+T88_HEAL_COUNT=0
+for hf in "$T88_ROOT/heal_cache/proj/sdri/"*.sdrcgu "$T88_ROOT/heal_cache/proj/sdri/"*.sdri; do
+    if [ -f "$hf" ]; then
+        : > "$hf"
+        T88_HEAL_COUNT=$((T88_HEAL_COUNT + 1))
+    fi
+done
+if [ "$T88_HEAL_COUNT" -lt 2 ]; then
+    echo "FAIL [p42_r2_heal_setup]: expected >=2 immutable snapshot files, found $T88_HEAL_COUNT" >&2
+    exit 1
+fi
+rm -f "$T88_ROOT/binHeal"
+(cd "$T88_ROOT/r2_heal" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/heal_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binHeal" >/dev/null 2>&1)
+assert_eq "p42_r2_heal_rebuild" "15" "$("$T88_ROOT/binHeal")"
+for hf in "$T88_ROOT/heal_cache/proj/sdri/"*.sdrcgu "$T88_ROOT/heal_cache/proj/sdri/"*.sdri; do
+    if [ -f "$hf" ] && [ ! -s "$hf" ]; then
+        echo "FAIL [p42_r2_heal_still_empty]: corrupted 0-byte snapshot did not self-heal: $hf" >&2
+        exit 1
+    fi
+done
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("x + 5", "x + 7"))' "$T88_ROOT/r2_heal/src/worker.sdr"
+T88_HEAL_FAST="$(cd "$T88_ROOT/r2_heal" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/heal_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binHeal" 2>&1)"
+assert_eq "p42_r2_heal_fast_after" "17" "$("$T88_ROOT/binHeal")"
+if ! printf '%s\n' "$T88_HEAL_FAST" | grep -q "dev_fast_hit=1 dirty_mods=1 "; then
+    echo "FAIL [p42_r2_heal_fast_hit]: expected dev_fast_hit=1 after self-heal, got: $T88_HEAL_FAST" >&2
+    exit 1
+fi
+
+# 88q. R3 Blocker (POSIX): literal backslash dir `nested\src` must stay distinct from `nested/src`
+if [ "$IS_WIN" = "0" ]; then
+    mkdir -p "$T88_ROOT/r3_bs/nested\src" "$T88_ROOT/r3_bs/nested/src"
+    cat > "$T88_ROOT/r3_bs/sidra.toml" << 'EOF'
+name = "p42_r3_bs"
+version = "0.1.0"
+src_dir = 'nested\src'
+entry = 'nested\src/main.sdr'
+EOF
+    cat > "$T88_ROOT/r3_bs/nested\src/worker.sdr" << 'EOF'
+pub def val(x: Int): Int = x + 3
+EOF
+    cat > "$T88_ROOT/r3_bs/nested\src/main.sdr" << 'EOF'
+use std.str.intToStr
+use worker.val
+def main(): Void = printLn(intToStr(val(1)))
+EOF
+    cp "$T88_ROOT/r3_bs/nested\src/"*.sdr "$T88_ROOT/r3_bs/nested/src/"
+    (cd "$T88_ROOT/r3_bs" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
+    (cd "$T88_ROOT/r3_bs" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binR3Bs" >/dev/null 2>&1)
+    assert_eq "p42_r3_bs_before" "4" "$("$T88_ROOT/binR3Bs")"
+    cat > "$T88_ROOT/r3_bs/nested\src/worker.sdr" << 'EOF'
+pub def val(x: Int): Int = x + 6
+EOF
+    (cd "$T88_ROOT/r3_bs" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binR3Bs" >/dev/null 2>&1)
+    assert_eq "p42_r3_bs_after" "7" "$("$T88_ROOT/binR3Bs")"
+    cat > "$T88_ROOT/r3_bs/nested\src/worker.sdr" << 'EOF'
+pub def val(x: Int): String = "bad"
+EOF
+    set +e
+    T88_R3BS_WARM="$(cd "$T88_ROOT/r3_bs" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check 2>&1)"
+    T88_R3BS_RCW=$?
+    T88_R3BS_COLD="$(cd "$T88_ROOT/r3_bs" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache 2>&1)"
+    T88_R3BS_RCC=$?
+    set -e
+    if [ "$T88_R3BS_RCW" -eq 0 ] || [ "$T88_R3BS_RCC" -eq 0 ] || [ "$T88_R3BS_WARM" != "$T88_R3BS_COLD" ]; then
+        echo "FAIL [p42_r3_bs_check_err]: rcw=$T88_R3BS_RCW rcc=$T88_R3BS_RCC warm='$T88_R3BS_WARM' cold='$T88_R3BS_COLD'" >&2
+        exit 1
+    fi
+
+    # 88r. R3 Major (POSIX): switching entry between two symlinks to the same file updates cached warning path
+    mkdir -p "$T88_ROOT/r3_sym2/src"
+    cat > "$T88_ROOT/r3_sym2/sidra.toml" << 'EOF'
+name = "p42_r3_sym2"
+version = "0.1.0"
+entry = "src/first.sdr"
+EOF
+    cat > "$T88_ROOT/r3_sym2/src/main.sdr" << 'EOF'
+use std.str.intToStr
+def main(): Void = printLn(intToStr(i64ToInt(intToI64(1))))
+EOF
+    ln -sf main.sdr "$T88_ROOT/r3_sym2/src/first.sdr"
+    ln -sf main.sdr "$T88_ROOT/r3_sym2/src/second.sdr"
+    (cd "$T88_ROOT/r3_sym2" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json >/dev/null 2>&1)
+    cat > "$T88_ROOT/r3_sym2/sidra.toml" << 'EOF'
+name = "p42_r3_sym2"
+version = "0.1.0"
+entry = "src/second.sdr"
+EOF
+    T88_R3S2_JW="$(cd "$T88_ROOT/r3_sym2" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json 2>/dev/null)"
+    T88_R3S2_JC="$(cd "$T88_ROOT/r3_sym2" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache --json 2>/dev/null)"
+    assert_eq "p42_r3_two_sym_entry_json" "$T88_R3S2_JC" "$T88_R3S2_JW"
+    if printf '%s' "$T88_R3S2_JW" | grep -q "first.sdr" || ! printf '%s' "$T88_R3S2_JW" | grep -q "second.sdr"; then
+        echo "FAIL [p42_r3_two_sym_entry_path]: expected second.sdr only, got: $T88_R3S2_JW" >&2
+        exit 1
+    fi
+
+    # 88s. R4 Major (POSIX): switching `src_dir` between two directory symlinks updates both check warning and runtime contract path
+    mkdir -p "$T88_ROOT/r4_dirsym/app" "$T88_ROOT/r4_dirsym/real_src"
+    cat > "$T88_ROOT/r4_dirsym/real_src/worker.sdr" << 'EOF'
+pub def boom(x: Int): Int = { assert(false); i64ToInt(intToI64(x)) }
+EOF
+    cat > "$T88_ROOT/r4_dirsym/app/main.sdr" << 'EOF'
+use std.str.intToStr
+use worker.boom
+def main(): Void = printLn(intToStr(boom(1)))
+EOF
+    ln -s real_src "$T88_ROOT/r4_dirsym/first"
+    ln -s real_src "$T88_ROOT/r4_dirsym/second"
+    cat > "$T88_ROOT/r4_dirsym/sidra.toml" << 'EOF'
+name = "p42_r4_dirsym"
+version = "0.1.0"
+src_dir = "first"
+entry = "app/main.sdr"
+EOF
+    (cd "$T88_ROOT/r4_dirsym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json >/dev/null 2>&1)
+    (cd "$T88_ROOT/r4_dirsym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binR4Dir" >/dev/null 2>&1)
+    cat > "$T88_ROOT/r4_dirsym/sidra.toml" << 'EOF'
+name = "p42_r4_dirsym"
+version = "0.1.0"
+src_dir = "second"
+entry = "app/main.sdr"
+EOF
+    T88_R4D_JW="$(cd "$T88_ROOT/r4_dirsym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json 2>/dev/null)"
+    T88_R4D_JC="$(cd "$T88_ROOT/r4_dirsym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache --json 2>/dev/null)"
+    assert_eq "p42_r4_dirsym_check_json" "$T88_R4D_JC" "$T88_R4D_JW"
+    if printf '%s' "$T88_R4D_JW" | grep -q "first/worker.sdr" || ! printf '%s' "$T88_R4D_JW" | grep -q "second/worker.sdr"; then
+        echo "FAIL [p42_r4_dirsym_check_path]: expected second/worker.sdr only, got: $T88_R4D_JW" >&2
+        exit 1
+    fi
+    (cd "$T88_ROOT/r4_dirsym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binR4Dir" >/dev/null 2>&1)
+    set +e
+    T88_R4D_OUT="$("$T88_ROOT/binR4Dir" 2>&1)"
+    T88_R4D_RC=$?
+    set -e
+    if [ "$T88_R4D_RC" -eq 0 ] || printf '%s\n' "$T88_R4D_OUT" | grep -q "first/worker.sdr" || ! printf '%s\n' "$T88_R4D_OUT" | grep -q "second/worker.sdr:1:"; then
+        echo "FAIL [p42_r4_dirsym_contract_path]: rc=$T88_R4D_RC out='$T88_R4D_OUT'" >&2
+        exit 1
+    fi
+
+    # 88t. R4 Minor (POSIX): colon-containing directory `:source/main.sdr` preserves exact leading '/' in cached warning JSON
+    mkdir -p "$T88_ROOT/r4_colon/:source"
+    cat > "$T88_ROOT/r4_colon/sidra.toml" << 'EOF'
+name = "p42_r4_colon"
+version = "0.1.0"
+src_dir = ":source"
+entry = ":source/main.sdr"
+EOF
+    cat > "$T88_ROOT/r4_colon/:source/main.sdr" << 'EOF'
+use std.str.intToStr
+def main(): Void = printLn(intToStr(i64ToInt(intToI64(1))))
+EOF
+    (cd "$T88_ROOT/r4_colon" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json >/dev/null 2>&1)
+    T88_R4C_JW="$(cd "$T88_ROOT/r4_colon" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json 2>/dev/null)"
+    T88_R4C_JC="$(cd "$T88_ROOT/r4_colon" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache --json 2>/dev/null)"
+    assert_eq "p42_r4_colon_dir_json" "$T88_R4C_JC" "$T88_R4C_JW"
+    if ! printf '%s' "$T88_R4C_JW" | grep -q "/:source/main.sdr:2:"; then
+        echo "FAIL [p42_r4_colon_dir_slash]: expected /:source/main.sdr:2:, got: $T88_R4C_JW" >&2
+        exit 1
+    fi
+fi
+
+echo "PASS [p42_incremental_sdri_and_crosswt]: .sdri per-module check, dev CGU fast-path, racy-mtime guard, soundness & cross-worktree cache verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
