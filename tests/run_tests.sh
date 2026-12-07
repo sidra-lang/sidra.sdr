@@ -24029,6 +24029,132 @@ EOF
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r19_mutual_clean$EXE_EXT" "$T89_ROOT/p43_r19_mutual_clean.sdr"
 assert_eq "p43_r19_mutual_clean_native" "ok" "$("$T89_ROOT/p43_r19_mutual_clean$EXE_EXT")"
 
+# Case R20: Local recursive lambda shadowing a top-level unannotated def name (`let later = n -> ... later(...)`)
+# must NOT create a spurious SCC cycle edge in `collectFormFreeVarNames`.
+cat > "$T89_ROOT/p43_r20_shadow.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = later(xs)
+def other(): Int -> Bool = { let r = cell 0; later((n: Int) -> { r <- n; n == 0 }) }
+def identity(x) = {
+    let later = (n: Int) -> if (n == 0) 0 else later(n - 1);
+    let _ = later(1);
+    x
+}
+def later(x) = { let _ = identity(7); identity(x) }
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let g = requireSend(f);
+    printLn(if (g(0) && other()(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r20_shadow$EXE_EXT" "$T89_ROOT/p43_r20_shadow.sdr"
+assert_eq "p43_r20_shadow_native" "ok" "$("$T89_ROOT/p43_r20_shadow$EXE_EXT")"
+
+# Case R20b: Nested `let bounce = z -> relay(z)` inside mutually-recursive SCC `[start, relay]`
+# must NOT prematurely generalize `relay`'s unsolved SCC placeholder.
+cat > "$T89_ROOT/p43_r20_mutual_local_bad.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = start(false, xs)
+def other(): Int -> Bool = { let c = cell 0; start(true, (n: Int) -> { c <- n; n == 0 }) }
+def start(done, x) = if (done) x else {
+    let count = cell 0;
+    let bounce = z -> relay(z);
+    bounce((n: Int) -> { count <- @count + n; n == 0 })
+}
+def relay(y) = start(true, y)
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let _ = requireSend(forward(0, clean));
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r20_mutual_local_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r20_mutual_local_bad]: expected nested let inside mutually-recursive SCC to keep placeholder mono and reject non-Send closure" >&2
+    exit 1
+fi
+
+# Case R20c: Same nested `let bounce = z -> relay(z)` WITHOUT sibling `other` caller, testing
+# main Pass 6 `ExLet` generalization against active unannotated placeholders.
+cat > "$T89_ROOT/p43_r20_mutual_local_no_other_bad.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = start(false, xs)
+def start(done, x) = if (done) x else {
+    let count = cell 0;
+    let bounce = z -> relay(z);
+    bounce((n: Int) -> { count <- @count + n; n == 0 })
+}
+def relay(y) = start(true, y)
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let _ = requireSend(forward(0, clean));
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r20_mutual_local_no_other_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r20_mutual_local_no_other_bad]: expected main Pass 6 nested let to keep active placeholder mono and reject non-Send closure" >&2
+    exit 1
+fi
+
+# Case R20d: Clean control for nested `let bounce = z -> relay(z)` with sibling `other` caller
+# must still compile and run natively.
+cat > "$T89_ROOT/p43_r20_mutual_local_clean.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = start(false, xs)
+def other(): Int -> Bool = { let c = cell 0; start(true, (n: Int) -> { c <- n; n == 0 }) }
+def start(done, x) = if (done) x else {
+    let bounce = z -> relay(z);
+    bounce((n: Int) -> n == 0)
+}
+def relay(y) = start(true, y)
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let g = requireSend(f);
+    printLn(if (g(0) && other()(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r20_mutual_local_clean$EXE_EXT" "$T89_ROOT/p43_r20_mutual_local_clean.sdr"
+assert_eq "p43_r20_mutual_local_clean_native" "ok" "$("$T89_ROOT/p43_r20_mutual_local_clean$EXE_EXT")"
+
+# Case R20e: Non-cyclic forward unannotated def referenced inside a local `let` must still be
+# re-verified against its clean principal scheme (rejecting Int-as-Bool cast & transitive Send leak).
+cat > "$T89_ROOT/p43_r20_fwd_let_cast_bad.sdr" << 'EOF'
+def test(): Bool = { let pair = (x, y) -> later(x, y); let (b, n) = pair(true, 7); b && n == 7 }
+def later(x, y) = (1, 2)
+def main(): Void = printLn(if (test()) "ok" else "bad")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r20_fwd_let_cast_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r20_fwd_let_cast_bad]: expected forward let generalization against Int-returning later to be rejected" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r20_fwd_let_helper_send_bad.sdr" << 'EOF'
+def (Send a) => requireSend(x: a): a = x
+def helper(x: Int -> Bool): Int -> Bool = {
+    let bounce = z -> later(z);
+    bounce(x)
+}
+def later(x) = { let count = cell 0; (n: Int) -> { count <- @count + n; n == 0 } }
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let _ = requireSend(helper(clean));
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r20_fwd_let_helper_send_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r20_fwd_let_helper_send_bad]: expected helper mode narrowing via forward let to propagate non-Send to caller" >&2
+    exit 1
+fi
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 

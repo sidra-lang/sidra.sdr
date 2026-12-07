@@ -53,11 +53,228 @@ pub use infer.unify.{
     unwrapTransparentNewtype, findVariantByName,
     canonicalUnifyPath, cachedPkgPrefix
 }
-use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, TySubst, tySubstNew, cloneInferCtxForRecheck, substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots, InferCtx, modulePrefixOf, instancesForConcept, TypeEnv, MkTypeEnv, envLookup, envExtend, envExtendMany, freshVar, freshModeVar, typeErr, typeErrHint, pitfallNameHint, applyExplicitSubstList, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkSchemeBodyReadOnly, zonkForm, unifyTypes, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, buildPreludeBaseMap, returnPatErr, unrollTyComp, peelTransparentNewtypeStep}
+use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, TySubst, tySubstNew, cloneInferCtxForRecheck, substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots, UnannFtvTracker, InferCtx, modulePrefixOf, instancesForConcept, TypeEnv, MkTypeEnv, envLookup, envExtend, envExtendMany, freshVar, freshModeVar, typeErr, typeErrHint, pitfallNameHint, applyExplicitSubstList, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkSchemeBodyReadOnly, zonkForm, unifyTypes, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, buildPreludeBaseMap, returnPatErr, unrollTyComp, peelTransparentNewtypeStep}
 pub use infer.concepts.{
     decomposeAdtType, canMatchInstancePattern, canMatchInstancePatList, matchInstancePattern, matchInstancePatList, isConcreteTypeSend
 }
 use infer.concepts.{SendNo, instantiateScheme, joinTypeListStr, applyFunDeps, expandGivenClosure, buildGivenFunDepEqSubst, evalSendStatus, dischargeSendIf, hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList, dischargeWantedFixedPoint, generalizeType, typeContainsScopedCached, substFormTypeAnnotations, inferPass3Concepts, inferPass4Instances}
+
+def trackerSchemeHasFreeVar(ctx: InferCtx, tr: UnannFtvTracker, nm: String, targetFv: String): Bool =
+    match mapGet(tr.utBaseMap, nm) {
+        Some(oscm) -> {
+            let obound = schemeTypeParams(oscm);
+            let zbody = zonkSchemeBodyReadOnly(ctx.subst, oscm);
+            !listContainsStr(obound, targetFv) && listContainsStr(ftvOrdered(zbody), targetFv)
+        },
+        None -> false,
+    }
+
+def trackerIndexBoundUnann(ctx: InferCtx, tr: UnannFtvTracker, nm: String): Void =
+    if (mapContains(tr.utUnannActive, nm)) {
+        forEach(mapGet(tr.utBaseMap, nm), oscm -> {
+            let obound = schemeTypeParams(oscm);
+            let zbody = zonkSchemeBodyReadOnly(ctx.subst, oscm);
+            forEach(ftvOrdered(zbody), fv ->
+                if (!listContainsStr(obound, fv)) {
+                    let s = parseFreshTyVarSlot(fv);
+                    if (s >= 0) {
+                        tySubstWatchSlot(ctx.subst, s);
+                        let cur = match mapGet(tr.utBoundSlotOwners, s) { Some(xs) -> xs, None -> Nil };
+                        if (!listContainsStr(cur, nm)) {
+                            mapInsert(tr.utBoundSlotOwners, s, Cons(nm, cur))
+                        }
+                    } else if (!mapContains(tr.utInBoundNamedUsers, nm)) {
+                        mapInsert(tr.utInBoundNamedUsers, nm, true);
+                        tr.utBoundNamedUsers <- Cons(nm, @tr.utBoundNamedUsers)
+                    }
+                }
+            )
+        })
+    }
+
+def trackerActivateUnannDef(ctx: InferCtx, tr: UnannFtvTracker, nm: String): Void =
+    if (!mapContains(tr.utUnannActive, nm)) {
+        mapInsert(tr.utUnannActive, nm, true);
+        match mapGet(tr.utUnannPhSlot, nm) {
+            Some(s) if (s >= 0) -> match substGetSlot(ctx.subst, s) {
+                Some(_) -> trackerIndexBoundUnann(ctx, tr, nm),
+                None -> tySubstWatchSlot(ctx.subst, s),
+            },
+            _ -> trackerIndexBoundUnann(ctx, tr, nm),
+        }
+    }
+
+def trackerFlushTouchedUnann(ctx: InferCtx, tr: UnannFtvTracker): Void = {
+    match @ctx.touchedSkipDefsRev {
+        Nil -> (),
+        touchedList -> {
+            ctx.touchedSkipDefsRev <- Nil;
+            forEach(touchedList, td ->
+                if (!mapContains(tr.utActuallySkipped, td)) {
+                    trackerActivateUnannDef(ctx, tr, td)
+                }
+            )
+        },
+    };
+    let keepDraining = cell true;
+    while (@keepDraining) {
+        match tySubstTakeTouchedSlots(ctx.subst) {
+            Nil -> keepDraining <- false,
+            slots -> forEach(slots, slot -> {
+                forEach(mapGet(tr.utActivePhOwner, slot), owner -> trackerIndexBoundUnann(ctx, tr, owner));
+                match mapGet(tr.utBoundSlotOwners, slot) {
+                    Some(owners) -> {
+                        let _ = mapRemove(tr.utBoundSlotOwners, slot);
+                        forEach(owners, owner -> trackerIndexBoundUnann(ctx, tr, owner))
+                    },
+                    None -> (),
+                }
+            }),
+        }
+    };
+    // Re-index any active unannotated defs that depend on named type variables (`tsNamed` writes/removals).
+    match @tr.utBoundNamedUsers {
+        Nil -> (),
+        namedOwners -> {
+            let nextNamedRev: Cell (List String) = cell Nil;
+            forEach(namedOwners, owner ->
+                if (mapContains(tr.utUnannActive, owner)) {
+                    trackerIndexBoundUnann(ctx, tr, owner);
+                    nextNamedRev <- Cons(owner, @nextNamedRev)
+                } else {
+                    let _ = mapRemove(tr.utInBoundNamedUsers, owner);
+                    ()
+                }
+            );
+            tr.utBoundNamedUsers <- listRev(@nextNamedRev)
+        },
+    }
+}
+
+def trackerCollectBlockedFtvs(
+    ctx: InferCtx,
+    tr: UnannFtvTracker,
+    candFtvs: List String,
+    excludeDefOpt: Option String
+): (List String, Map String Bool) = {
+    let seenFtv: Map String Bool = mapNew();
+    let blockedRev: Cell (List String) = cell Nil;
+    let isExcluded = (onm: String) -> match excludeDefOpt { Some(ex) -> onm == ex, None -> false };
+    forEach(candFtvs, fv -> if (!mapContains(seenFtv, fv)) {
+        let s = parseFreshTyVarSlot(fv);
+        let blockedByOther =
+            if (s >= 0) {
+                let hitPh = match mapGet(tr.utActivePhOwner, s) {
+                    Some(onm) ->
+                        !isExcluded(onm)
+                        && mapContains(tr.utUnannActive, onm)
+                        && match substGetSlot(ctx.subst, s) { None -> true, Some(_) -> false },
+                    None -> false,
+                };
+                hitPh || match mapGet(tr.utBoundSlotOwners, s) {
+                    Some(owners) -> any(owners, onm -> !isExcluded(onm) && mapContains(tr.utUnannActive, onm) && trackerSchemeHasFreeVar(ctx, tr, onm, fv)),
+                    None -> false,
+                }
+            } else {
+                any(@tr.utBoundNamedUsers, onm -> !isExcluded(onm) && mapContains(tr.utUnannActive, onm) && trackerSchemeHasFreeVar(ctx, tr, onm, fv))
+            };
+        if (blockedByOther) {
+            mapInsert(seenFtv, fv, true);
+            blockedRev <- Cons(fv, @blockedRev)
+        }
+    });
+    (@blockedRev, seenFtv)
+}
+
+def unannCanReachRec(
+    cur: String,
+    target: String,
+    placeholders: Map String Type,
+    defByIdent: Map String Def,
+    visited: Map String Bool
+): Bool =
+    if (cur == target) true
+    else if (mapContains(visited, cur) || !mapContains(placeholders, cur)) false
+    else {
+        mapInsert(visited, cur, true);
+        match mapGet(defByIdent, cur) {
+            Some(ud) -> match ud.item {
+                ItForm(uf) -> {
+                    let refs: Map String Bool = mapNew();
+                    collectFormFreeVarNames(uf, Nil, refs);
+                    any(vecToList(mapKeys(refs)), r ->
+                        mapContains(placeholders, r) && unannCanReachRec(r, target, placeholders, defByIdent, visited)
+                    )
+                },
+                _ -> false,
+            },
+            None -> false,
+        }
+    }
+
+def unannCanReach(
+    startNm: String,
+    targetNm: String,
+    placeholders: Map String Type,
+    defByIdent: Map String Def
+): Bool =
+    if (startNm == targetNm) true
+    else unannCanReachRec(startNm, targetNm, placeholders, defByIdent, mapNew())
+
+def trackerCheckLetExAbs(
+    ctx: InferCtx,
+    tr: UnannFtvTracker,
+    candFtvs: List String
+): List String = {
+    let curDef = @tr.utCurDefIdent;
+    let curIsUnann = mapContains(tr.utPlaceholders, curDef);
+    let seenFtv: Map String Bool = mapNew();
+    let cycleBlockedRev: Cell (List String) = cell Nil;
+    let hasNonCycleFwd = cell false;
+    forEach(candFtvs, fv -> if (!mapContains(seenFtv, fv)) {
+        let s = parseFreshTyVarSlot(fv);
+        let ownersRev: Cell (List String) = cell Nil;
+        if (s >= 0) {
+            forEach(mapGet(tr.utActivePhOwner, s), onm ->
+                if (mapContains(tr.utUnannActive, onm) && match substGetSlot(ctx.subst, s) { None -> true, Some(_) -> false }) {
+                    ownersRev <- Cons(onm, @ownersRev)
+                }
+            );
+            forEach(mapGet(tr.utBoundSlotOwners, s), owners ->
+                forEach(owners, onm ->
+                    if (mapContains(tr.utUnannActive, onm) && trackerSchemeHasFreeVar(ctx, tr, onm, fv)) {
+                        ownersRev <- Cons(onm, @ownersRev)
+                    }
+                )
+            )
+        } else {
+            forEach(@tr.utBoundNamedUsers, onm ->
+                if (mapContains(tr.utUnannActive, onm) && trackerSchemeHasFreeVar(ctx, tr, onm, fv)) {
+                    ownersRev <- Cons(onm, @ownersRev)
+                }
+            )
+        };
+        match @ownersRev {
+            Nil -> (),
+            owners -> {
+                let inCycle = curIsUnann && any(owners, onm ->
+                    unannCanReach(onm, curDef, tr.utPlaceholders, tr.utDefByIdent)
+                );
+                if (inCycle) {
+                    mapInsert(seenFtv, fv, true);
+                    cycleBlockedRev <- Cons(fv, @cycleBlockedRev)
+                } else {
+                    hasNonCycleFwd <- true
+                }
+            },
+        }
+    });
+    if (@hasNonCycleFwd && strLen(curDef) > 0 && !mapContains(tr.utLetFwdDefsSet, curDef)) {
+        mapInsert(tr.utLetFwdDefsSet, curDef, true);
+        tr.utLetFwdDefsRev <- Cons(curDef, @tr.utLetFwdDefsRev)
+    };
+    @cycleBlockedRev
+}
 
 def isOpaqueOutsideMod(ctx: InferCtx, adtName: String, isOpaque: Bool): Bool =
     isOpaque && modulePrefixOf(adtName) != @ctx.curMod
@@ -1436,8 +1653,25 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     let recEnv = envExtend(env, vd.vname, ScmMono(placeholderTy));
                     let infVal0 = inferFormExpected(ctx, recEnv, val, valExpOpt)?;
                     unifyTypes(ctx.subst, placeholderTy, schemeBody(infVal0.ty), infVal0.pos)?;
-                    let envFtvs = foldl(@ctx.curAnnotVs, collectEnvFtv(ctx, env), addUniqueStr);
+                    let envFtvs0 = foldl(@ctx.curAnnotVs, collectEnvFtv(ctx, env), addUniqueStr);
                     let valWanted = listRev(@ctx.wanted);
+                    let envFtvs = match @ctx.unannTracker {
+                        Some(tr) if (mapLen(tr.utUnannActive) > 0) -> {
+                            trackerFlushTouchedUnann(ctx, tr);
+                            let candFtvs0 = ftvOrdered(zonkType(ctx.subst, placeholderTy));
+                            let candFtvs = match valWanted {
+                                Nil -> candFtvs0,
+                                _ -> foldl(valWanted, candFtvs0, (acc, wc: WantedConstraint) ->
+                                    foldl(wc.wcArgs, acc, (acc2, wa) ->
+                                        foldl(ftvOrdered(zonkType(ctx.subst, wa)), acc2, (a3, fv) -> addUniqueStr(a3, fv))
+                                    )
+                                ),
+                            };
+                            let blockedFtvs = trackerCheckLetExAbs(ctx, tr, candFtvs);
+                            foldl(blockedFtvs, envFtvs0, addUniqueStr)
+                        },
+                        _ -> envFtvs0,
+                    };
                     let (genScm0, remWanted) = generalizeType(ctx, envFtvs, placeholderTy, valWanted, @ctx.curGiven)?;
                     ctx.wanted <- foldl(remWanted, savedWanted, (acc, w) -> Cons(w, acc));
                     // If a local polymorphic `let` generalizes any outer `$rig_` var (e.g. via a
@@ -3026,8 +3260,25 @@ def collectFormFreeVarNames(f: Form, bound: List String, out: Map String Bool): 
         collectFormFreeVarNames(body, nextBound, out)
     },
     ExLet(vd, v, b) -> {
-        collectFormFreeVarNames(v, bound, out);
+        let valBound = match v.node {
+            ExAbs(_, _, _) -> Cons(vd.vname, bound),
+            _ -> bound,
+        };
+        collectFormFreeVarNames(v, valBound, out);
         collectFormFreeVarNames(b, Cons(vd.vname, bound), out)
+    },
+    ExContract(fc, body) -> {
+        let cBound = match body.node {
+            ExAbs(ps, _, _) -> foldl(ps, bound, (acc, vd: VarDecl) -> Cons(vd.vname, acc)),
+            _ -> bound,
+        };
+        forEach(fc.fcRequires, entry -> { let (_, e) = entry; collectFormFreeVarNames(e, cBound, out) });
+        forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
+            let eBound = match ec.ecBind { Some(bn) -> Cons(bn, cBound), None -> cBound };
+            collectFormFreeVarNames(ec.ecExpr, eBound, out)
+        });
+        forEach(fc.fcDecreases, entry -> { let (_, e) = entry; collectFormFreeVarNames(e, cBound, out) });
+        collectFormFreeVarNames(body, bound, out)
     },
     ExMatch(scrut, arms) -> {
         collectFormFreeVarNames(scrut, bound, out);
@@ -3150,6 +3401,216 @@ def tarjanStrongConnectRec(
     }
 }
 
+// Infer a list of Tarjan-ordered unannotated SCCs cleanly into `cleanCtx` / `cleanBase`,
+// keeping all unsolved SCC placeholders and earlier monomorphic unannotated values in `uEnv.locals`
+// so nested `ExLet` generalization can never prematurely generalize unsolved SCC placeholders.
+def inferCleanUnannSccs(
+    cleanCtx: InferCtx,
+    cleanBase: Map String Scheme,
+    defByIdent: Map String Def,
+    reachNodes: List String,
+    orderedSccs: List (List String)
+): Result Void String = {
+    let cleanPh: Map String Type = mapNew();
+    forEach(reachNodes, unm -> {
+        let ph = freshVar(cleanCtx);
+        mapInsert(cleanPh, unm, ph);
+        mapInsert(cleanBase, unm, ScmMono(ph))
+    });
+    let monoUnannRev: Cell (List (String, Scheme)) = cell Nil;
+    tryForEach(orderedSccs, sccNodes -> {
+        let sccLocalsRev: Cell (List (String, Scheme)) = cell Nil;
+        forEach(sccNodes, snm ->
+            forEach(mapGet(cleanPh, snm), sph ->
+                sccLocalsRev <- Cons((snm, ScmMono(sph)), @sccLocalsRev)
+            )
+        );
+        let sccLocals = listAppend(listRev(@sccLocalsRev), @monoUnannRev);
+        let sccWantedRev: Cell (List WantedConstraint) = cell Nil;
+        tryForEach(sccNodes, unm -> match mapGet(defByIdent, unm) {
+            Some(ud) -> match ud.item {
+                ItForm(uf) -> {
+                    cleanCtx.curMod <- unwrapOr(mapGet(cleanCtx.defModOwner, ud.ident), modulePrefixOf(ud.ident));
+                    cleanCtx.curGiven <- Nil;
+                    cleanCtx.curAnnotVs <- Nil;
+                    cleanCtx.wanted <- Nil;
+                    let uEnv = MkTypeEnv { locals: sccLocals, base: cleanBase };
+                    let infU = inferFormExpected(cleanCtx, uEnv, MkForm { pos: uf.pos, ty: uf.ty, annot: None, node: uf.node }, None)?;
+                    if (mapContains(cleanCtx.taintedTopSet, ud.ident)) {
+                        match zonkType(cleanCtx.subst, schemeBody(infU.ty)) {
+                            TyArr(m, _, _) -> unifyTypes(cleanCtx.subst, m, TyCon("$Local"), ud.dpos)?,
+                            _ -> (),
+                        }
+                    };
+                    match mapGet(cleanPh, ud.ident) {
+                        Some(ph) -> unifyTypes(cleanCtx.subst, ph, schemeBody(infU.ty), ud.dpos)?,
+                        None -> (),
+                    };
+                    forEach(listRev(@cleanCtx.wanted), wc -> sccWantedRev <- Cons(wc, @sccWantedRev));
+                    Ok(())
+                },
+                _ -> Ok(()),
+            },
+            None -> Ok(()),
+        })?;
+        let sccWanted = listRev(@sccWantedRev);
+        let unmatchedRev: Cell (List WantedConstraint) = cell Nil;
+        let claimedMap: Map Int Bool = mapNew();
+        forEach(sccNodes, unm -> match (mapGet(defByIdent, unm), mapGet(cleanPh, unm)) {
+            (Some(ud), Some(ph)) -> match ud.item {
+                ItForm(uf) -> {
+                    let isAbs = match uf.node {
+                        ExAbs(_, _, _) -> true,
+                        ExContract(_, inner) -> match inner.node { ExAbs(_, _, _) -> true, _ -> false },
+                        _ -> false,
+                    };
+                    if (!isAbs) {
+                        let zty = zonkType(cleanCtx.subst, ph);
+                        mapInsert(cleanBase, ud.ident, ScmMono(zty));
+                        monoUnannRev <- Cons((ud.ident, ScmMono(zty)), @monoUnannRev)
+                    }
+                },
+                _ -> (),
+            },
+            _ -> (),
+        });
+        let monoFtvs = match @monoUnannRev {
+            Nil -> Nil,
+            ms -> collectEnvFtv(cleanCtx, MkTypeEnv { locals: ms, base: mapNew() }),
+        };
+        tryForEach(sccNodes, unm -> match (mapGet(defByIdent, unm), mapGet(cleanPh, unm)) {
+            (Some(ud), Some(ph)) -> match ud.item {
+                ItForm(uf) -> {
+                    let zty = zonkType(cleanCtx.subst, ph);
+                    let isAbs = match uf.node {
+                        ExAbs(_, _, _) -> true,
+                        ExContract(_, inner) -> match inner.node { ExAbs(_, _, _) -> true, _ -> false },
+                        _ -> false,
+                    };
+                    if (isAbs) {
+                        let ufvs = ftvOrdered(zty);
+                        let matchedWRev: Cell (List WantedConstraint) = cell Nil;
+                        let wi = cell 0;
+                        forEach(sccWanted, (wc: WantedConstraint) -> {
+                            let idx = @wi;
+                            wi <- idx + 1;
+                            let zArgs = zonkTypeList(cleanCtx.subst, wc.wcArgs);
+                            if (any(ftvOrdered(TyTuple(zArgs)), fv -> listContainsStr(ufvs, fv))) {
+                                mapInsert(claimedMap, idx, true);
+                                matchedWRev <- Cons(wc, @matchedWRev)
+                            }
+                        });
+                        let (genU, remU) = generalizeType(cleanCtx, monoFtvs, zty, listRev(@matchedWRev), Nil)?;
+                        forEach(remU, wc -> unmatchedRev <- Cons(wc, @unmatchedRev));
+                        mapInsert(cleanBase, ud.ident, genU);
+                        Ok(())
+                    } else Ok(())
+                },
+                _ -> Ok(()),
+            },
+            _ -> Ok(()),
+        })?;
+        let wi2 = cell 0;
+        forEach(sccWanted, (wc: WantedConstraint) -> {
+            let idx = @wi2;
+            wi2 <- idx + 1;
+            if (!mapContains(claimedMap, idx)) {
+                unmatchedRev <- Cons(wc, @unmatchedRev)
+            }
+        });
+        let _ = dischargeWantedFixedPoint(cleanCtx, listRev(@unmatchedRev), Nil, Nil)?;
+        Ok(())
+    })
+}
+
+def typeHasStrictModeNarrowing(oldTy: Type, newTy: Type): Bool = match (oldTy, newTy) {
+    (TyArr(m1, ps1, r1), TyArr(m2, ps2, r2)) -> {
+        let modeNarrowed = isFlexibleModeType(m1) && match m2 { TyCon(c) -> c == "$Local" || c == "$Scoped", _ -> false };
+        modeNarrowed || typeListHasStrictModeNarrowing(ps1, ps2) || typeHasStrictModeNarrowing(r1, r2)
+    },
+    (TyComp(b1, a1), TyComp(b2, a2)) ->
+        typeHasStrictModeNarrowing(b1, b2) || typeHasStrictModeNarrowing(a1, a2),
+    (TyTuple(es1), TyTuple(es2)) -> typeListHasStrictModeNarrowing(es1, es2),
+    _ -> false,
+}
+
+def typeListHasStrictModeNarrowing(xs: List Type, ys: List Type): Bool = match (xs, ys) {
+    (Cons(x, xr), Cons(y, yr)) -> typeHasStrictModeNarrowing(x, y) || typeListHasStrictModeNarrowing(xr, yr),
+    _ -> false,
+}
+
+def recheckAnnotatedDefInCleanCtx(
+    cleanCtx: InferCtx,
+    cleanBase: Map String Scheme,
+    d: Def,
+    f: Form,
+    escm: Scheme
+): Result Scheme String = {
+    let (rawVs, rawGcs, abody0) = instOnlyModeVars(cleanCtx, escm);
+    let renSub: Map String Type = mapNew();
+    let origByRig: Map String String = mapNew();
+    let unrenSub: Map String Type = mapNew();
+    let ridCell = cell 0;
+    let annotVs = listMap(rawVs, uv ->
+        if (isModeVarName(uv)) uv
+        else {
+            let rid = @ridCell + 1;
+            ridCell <- rid;
+            let rnm = "$rig_chk_" + intToStr(rid) + "_" + uv;
+            mapInsert(renSub, uv, TyVar(rnm));
+            mapInsert(origByRig, rnm, uv);
+            mapInsert(unrenSub, rnm, TyVar(uv));
+            rnm
+        }
+    );
+    let gcs = if (mapLen(renSub) > 0) renameConstraintList(rawGcs, renSub) else rawGcs;
+    let abody = if (mapLen(renSub) > 0) applyExplicitSubst(abody0, renSub) else abody0;
+    cleanCtx.curMod <- unwrapOr(mapGet(cleanCtx.defModOwner, d.ident), modulePrefixOf(d.ident));
+    cleanCtx.curGiven <- gcs;
+    cleanCtx.curAnnotVs <- annotVs;
+    cleanCtx.wanted <- Nil;
+    let uf0 = MkForm { pos: f.pos, ty: f.ty, annot: None, node: f.node };
+    let uf1 = if (mapLen(renSub) > 0) substFormTypeAnnotsRespectBound(uf0, renSub) else uf0;
+    let dEnv = MkTypeEnv { locals: Nil, base: cleanBase };
+    let infD = inferFormExpected(cleanCtx, dEnv, uf1, Some(abody))?;
+    unifyTypes(cleanCtx.subst, abody, schemeBody(infD.ty), d.dpos)?;
+    let remW = dischargeWantedFixedPoint(cleanCtx, listRev(@cleanCtx.wanted), gcs, annotVs)?;
+    let _ = dischargeWantedFixedPoint(cleanCtx, remW, Nil, Nil)?;
+    let cleanGivenEqSub = buildGivenFunDepEqSubst(cleanCtx, gcs);
+    let cleanModeSub = tySubstNew();
+    tryForEach(expandGivenClosure(cleanCtx, gcs), (gc: ConstraintSpec) ->
+        if (gc.conceptName == "Send") {
+            match gc.typeArgs {
+                Cons(arg0, _) -> seedSendModes(cleanCtx, cleanCtx.subst, cleanModeSub, zonkType(cleanGivenEqSub, arg0), d.dpos),
+                Nil -> Ok(()),
+            }
+        } else Ok(())
+    )?;
+    tryForEach(annotVs, uv ->
+        if (isModeVarName(uv)) Ok(())
+        else {
+            let zuv = zonkType(cleanCtx.subst, TyVar(uv));
+            let eqL = zonkType(cleanGivenEqSub, TyVar(uv));
+            let eqR = zonkType(cleanGivenEqSub, zuv);
+            if (typesEqual(eqL, eqR) || typesEqStrictMode(cleanCtx.subst, cleanGivenEqSub, cleanModeSub, eqL, zuv, d.dpos)) Ok(())
+            else {
+                let dispUv = unwrapOr(mapGet(origByRig, uv), uv);
+                returnPatErr(d.dpos, "Cannot unify rigid type parameter '" + dispUv + "' with '" + typeToString(zuv) + "'")
+            }
+        }
+    )?;
+    let zAbody = zonkType(cleanCtx.subst, abody);
+    let restAbody = if (mapLen(unrenSub) > 0) applyExplicitSubst(zAbody, unrenSub) else zAbody;
+    let allVs = collectModeFtvsInType(restAbody, rawVs);
+    let allCs = zonkConstraintsExcept(cleanCtx.subst, allVs, rawGcs);
+    let cleanScm0 = match (allVs, allCs) {
+        (Nil, Nil) -> ScmMono(restAbody),
+        (_, Nil) -> ScmPoly(allVs, materializeFreshVarsInType(allVs, restAbody)),
+        (_, cs) -> ScmPolyConstrained(allVs, materializeFreshVarsInConstraints(allVs, cs), materializeFreshVarsInType(allVs, restAbody)),
+    };
+    Ok(if (mapContains(cleanCtx.taintedTopSet, d.ident)) pinOuterSchemeLocal(cleanScm0) else cleanScm0)
+}
+
 // Re-verify a single annotated def `d` whose flexible closure/ADT mode narrowed to `$Local`/`$Scoped`
 // through a shared forward unannotated placeholder: infer the true unpolluted principal schemes of
 // all unannotated defs reachable from `d` in a fresh `TySubst`, then re-check `d` with strict mode
@@ -3169,10 +3630,6 @@ def recheckDefWithCleanUnann(
         ctx.suppressWarnDep <- true;
         diagBeginSpeculativeWarnings();
         let res = {
-            // Collect all unannotated defs transitively referenced by `d` and partition them
-            // into Tarjan strongly-connected components in callee-before-caller topological order,
-            // so mutually recursive unannotated cycles are solved monomorphically together before
-            // generalizing any member of the SCC.
             let adjMap: Map String (List String) = mapNew();
             let reachVisited: Map String Bool = mapNew();
             let reachListRev: Cell (List String) = cell Nil;
@@ -3183,7 +3640,6 @@ def recheckDefWithCleanUnann(
             );
             let reachNodes = listRev(@reachListRev);
 
-            // Tarjan SCC (emits SCCs in reverse topological order = callees before callers)
             let tarjanIdx = cell 0;
             let indexMap: Map String Int = mapNew();
             let lowMap: Map String Int = mapNew();
@@ -3202,144 +3658,9 @@ def recheckDefWithCleanUnann(
             forEach(vecToList(mapKeys(baseMap)), k ->
                 forEach(mapGet(baseMap, k), v -> mapInsert(cleanBase, k, v))
             );
-            let cleanPh: Map String Type = mapNew();
-            forEach(reachNodes, unm -> {
-                let ph = freshVar(cleanCtx);
-                mapInsert(cleanPh, unm, ph);
-                mapInsert(cleanBase, unm, ScmMono(ph))
-            });
-
-            // Infer each SCC monomorphically as a unit, then generalize all members of that SCC together
-            tryForEach(orderedSccs, sccNodes -> {
-                let sccWantedRev: Cell (List WantedConstraint) = cell Nil;
-                tryForEach(sccNodes, unm -> match mapGet(defByIdent, unm) {
-                    Some(ud) -> match ud.item {
-                        ItForm(uf) -> {
-                            cleanCtx.curMod <- unwrapOr(mapGet(cleanCtx.defModOwner, ud.ident), modulePrefixOf(ud.ident));
-                            cleanCtx.curGiven <- Nil;
-                            cleanCtx.curAnnotVs <- Nil;
-                            cleanCtx.wanted <- Nil;
-                            let uEnv = MkTypeEnv { locals: Nil, base: cleanBase };
-                            let infU = inferFormExpected(cleanCtx, uEnv, MkForm { pos: uf.pos, ty: uf.ty, annot: None, node: uf.node }, None)?;
-                            if (mapContains(cleanCtx.taintedTopSet, ud.ident)) {
-                                match zonkType(cleanCtx.subst, schemeBody(infU.ty)) {
-                                    TyArr(m, _, _) -> unifyTypes(cleanCtx.subst, m, TyCon("$Local"), ud.dpos)?,
-                                    _ -> (),
-                                }
-                            };
-                            match mapGet(cleanPh, ud.ident) {
-                                Some(ph) -> unifyTypes(cleanCtx.subst, ph, schemeBody(infU.ty), ud.dpos)?,
-                                None -> (),
-                            };
-                            forEach(listRev(@cleanCtx.wanted), wc -> sccWantedRev <- Cons(wc, @sccWantedRev));
-                            Ok(())
-                        },
-                        _ -> Ok(()),
-                    },
-                    None -> Ok(()),
-                })?;
-                let sccWanted = listRev(@sccWantedRev);
-                let unmatchedRev: Cell (List WantedConstraint) = cell Nil;
-                let claimedMap: Map Int Bool = mapNew();
-                tryForEach(sccNodes, unm -> match (mapGet(defByIdent, unm), mapGet(cleanPh, unm)) {
-                    (Some(ud), Some(ph)) -> match ud.item {
-                        ItForm(uf) -> {
-                            let zty = zonkType(cleanCtx.subst, ph);
-                            let isAbs = match uf.node {
-                                ExAbs(_, _, _) -> true,
-                                ExContract(_, inner) -> match inner.node { ExAbs(_, _, _) -> true, _ -> false },
-                                _ -> false,
-                            };
-                            if (isAbs) {
-                                let ufvs = ftvOrdered(zty);
-                                let matchedWRev: Cell (List WantedConstraint) = cell Nil;
-                                let wi = cell 0;
-                                forEach(sccWanted, (wc: WantedConstraint) -> {
-                                    let idx = @wi;
-                                    wi <- idx + 1;
-                                    let zArgs = zonkTypeList(cleanCtx.subst, wc.wcArgs);
-                                    if (any(ftvOrdered(TyTuple(zArgs)), fv -> listContainsStr(ufvs, fv))) {
-                                        mapInsert(claimedMap, idx, true);
-                                        matchedWRev <- Cons(wc, @matchedWRev)
-                                    }
-                                });
-                                let (genU, remU) = generalizeType(cleanCtx, Nil, zty, listRev(@matchedWRev), Nil)?;
-                                forEach(remU, wc -> unmatchedRev <- Cons(wc, @unmatchedRev));
-                                mapInsert(cleanBase, ud.ident, genU);
-                                Ok(())
-                            } else {
-                                mapInsert(cleanBase, ud.ident, ScmMono(zty));
-                                Ok(())
-                            }
-                        },
-                        _ -> Ok(()),
-                    },
-                    _ -> Ok(()),
-                })?;
-                let wi2 = cell 0;
-                forEach(sccWanted, (wc: WantedConstraint) -> {
-                    let idx = @wi2;
-                    wi2 <- idx + 1;
-                    if (!mapContains(claimedMap, idx)) {
-                        unmatchedRev <- Cons(wc, @unmatchedRev)
-                    }
-                });
-                let _ = dischargeWantedFixedPoint(cleanCtx, listRev(@unmatchedRev), Nil, Nil)?;
-                Ok(())
-            })?;
-
-            // Re-infer `d` against the clean principal schemes
-            let (rawVs, rawGcs, abody0) = instOnlyModeVars(cleanCtx, escm);
-            let renSub: Map String Type = mapNew();
-            let origByRig: Map String String = mapNew();
-            let ridCell = cell 0;
-            let annotVs = listMap(rawVs, uv ->
-                if (isModeVarName(uv)) uv
-                else {
-                    let rid = @ridCell + 1;
-                    ridCell <- rid;
-                    let rnm = "$rig_chk_" + intToStr(rid) + "_" + uv;
-                    mapInsert(renSub, uv, TyVar(rnm));
-                    mapInsert(origByRig, rnm, uv);
-                    rnm
-                }
-            );
-            let gcs = if (mapLen(renSub) > 0) renameConstraintList(rawGcs, renSub) else rawGcs;
-            let abody = if (mapLen(renSub) > 0) applyExplicitSubst(abody0, renSub) else abody0;
-            cleanCtx.curMod <- unwrapOr(mapGet(cleanCtx.defModOwner, d.ident), modulePrefixOf(d.ident));
-            cleanCtx.curGiven <- gcs;
-            cleanCtx.curAnnotVs <- annotVs;
-            cleanCtx.wanted <- Nil;
-            let uf0 = MkForm { pos: f.pos, ty: f.ty, annot: None, node: f.node };
-            let uf1 = if (mapLen(renSub) > 0) substFormTypeAnnotsRespectBound(uf0, renSub) else uf0;
-            let dEnv = MkTypeEnv { locals: Nil, base: cleanBase };
-            let infD = inferFormExpected(cleanCtx, dEnv, uf1, Some(abody))?;
-            unifyTypes(cleanCtx.subst, abody, schemeBody(infD.ty), d.dpos)?;
-            let remW = dischargeWantedFixedPoint(cleanCtx, listRev(@cleanCtx.wanted), gcs, annotVs)?;
-            let _ = dischargeWantedFixedPoint(cleanCtx, remW, Nil, Nil)?;
-            let cleanGivenEqSub = buildGivenFunDepEqSubst(cleanCtx, gcs);
-            let cleanModeSub = tySubstNew();
-            tryForEach(expandGivenClosure(cleanCtx, gcs), (gc: ConstraintSpec) ->
-                if (gc.conceptName == "Send") {
-                    match gc.typeArgs {
-                        Cons(arg0, _) -> seedSendModes(cleanCtx, cleanCtx.subst, cleanModeSub, zonkType(cleanGivenEqSub, arg0), d.dpos),
-                        Nil -> Ok(()),
-                    }
-                } else Ok(())
-            )?;
-            tryForEach(annotVs, uv ->
-                if (isModeVarName(uv)) Ok(())
-                else {
-                    let zuv = zonkType(cleanCtx.subst, TyVar(uv));
-                    let eqL = zonkType(cleanGivenEqSub, TyVar(uv));
-                    let eqR = zonkType(cleanGivenEqSub, zuv);
-                    if (typesEqual(eqL, eqR) || typesEqStrictMode(cleanCtx.subst, cleanGivenEqSub, cleanModeSub, eqL, zuv, d.dpos)) Ok(())
-                    else {
-                        let dispUv = unwrapOr(mapGet(origByRig, uv), uv);
-                        returnPatErr(d.dpos, "Cannot unify rigid type parameter '" + dispUv + "' with '" + typeToString(zuv) + "'")
-                    }
-                }
-            )
+            inferCleanUnannSccs(cleanCtx, cleanBase, defByIdent, reachNodes, orderedSccs)?;
+            let _ = recheckAnnotatedDefInCleanCtx(cleanCtx, cleanBase, d, f, escm)?;
+            Ok(())
         };
         diagDiscardSpeculativeWarnings();
         ctx.suppressWarnDep <- prevSuppress;
@@ -3347,6 +3668,179 @@ def recheckDefWithCleanUnann(
         res
     },
     _ -> Ok(()),
+}
+
+def ensureCallersMap(
+    callersBuilt: Cell Bool,
+    callersOf: Map String (List String),
+    allDefs: List Def
+): Void =
+    if (!@callersBuilt) {
+        callersBuilt <- true;
+        forEach(allDefs, (ad: Def) -> match ad.item {
+            ItForm(af) -> {
+                let refs: Map String Bool = mapNew();
+                collectFormFreeVarNames(af, Nil, refs);
+                forEach(vecToList(mapKeys(refs)), r -> {
+                    let cur = unwrapOr(mapGet(callersOf, r), Nil);
+                    if (!listContainsStr(cur, ad.ident)) {
+                        mapInsert(callersOf, r, Cons(ad.ident, cur))
+                    }
+                })
+            },
+            _ -> (),
+        })
+    }
+
+// Re-verify defs whose local `ExLet` (`ExAbs`) generalized over a non-cyclic forward unannotated
+// placeholder during Pass 6, ensuring that once all reachable unannotated defs have their clean
+// Tarjan-SCC principal schemes, every such def (and any caller whose inferred mode narrows) is
+// completely sound.
+def recheckLetFwdDefsWithCleanUnann(
+    ctx: InferCtx,
+    baseMap: Map String Scheme,
+    defByIdent: Map String Def,
+    expandedAnnots: Map String Scheme,
+    placeholders: Map String Type,
+    allDefs: List Def,
+    letFwdDefs: List String
+): Result Void String = {
+    let wSave = diagWarnSeq();
+    let prevSuppress = @ctx.suppressWarnDep;
+    ctx.suppressWarnDep <- true;
+    diagBeginSpeculativeWarnings();
+    let res = {
+        let adjMap: Map String (List String) = mapNew();
+        let reachVisited: Map String Bool = mapNew();
+        let reachListRev: Cell (List String) = cell Nil;
+        forEach(letFwdDefs, dnm ->
+            if (mapContains(placeholders, dnm)) {
+                visitUnannReachRec(dnm, placeholders, defByIdent, reachVisited, reachListRev, adjMap)
+            } else {
+                forEach(mapGet(defByIdent, dnm), (d: Def) -> match d.item {
+                    ItForm(f) -> {
+                        let rootRefs: Map String Bool = mapNew();
+                        collectFormFreeVarNames(f, Nil, rootRefs);
+                        forEach(vecToList(mapKeys(rootRefs)), r ->
+                            visitUnannReachRec(r, placeholders, defByIdent, reachVisited, reachListRev, adjMap)
+                        )
+                    },
+                    _ -> (),
+                })
+            }
+        );
+        let reachNodes = listRev(@reachListRev);
+        let tarjanIdx = cell 0;
+        let indexMap: Map String Int = mapNew();
+        let lowMap: Map String Int = mapNew();
+        let onStackMap: Map String Bool = mapNew();
+        let stackCell: Cell (List String) = cell Nil;
+        let sccsRev: Cell (List (List String)) = cell Nil;
+        forEach(reachNodes, v ->
+            if (!mapContains(indexMap, v)) {
+                tarjanStrongConnectRec(v, adjMap, tarjanIdx, indexMap, lowMap, onStackMap, stackCell, sccsRev)
+            }
+        );
+        let orderedSccs = listRev(@sccsRev);
+
+        let cleanCtx = cloneInferCtxForRecheck(ctx);
+        let cleanBase: Map String Scheme = mapWithCapacity(mapLen(baseMap) + 8);
+        forEach(vecToList(mapKeys(baseMap)), k ->
+            forEach(mapGet(baseMap, k), v -> mapInsert(cleanBase, k, v))
+        );
+        inferCleanUnannSccs(cleanCtx, cleanBase, defByIdent, reachNodes, orderedSccs)?;
+
+        let callersBuilt: Cell Bool = cell false;
+        let callersOf: Map String (List String) = mapNew();
+        let worklist: Cell (List String) = cell letFwdDefs;
+        let inQueue: Map String Bool = mapNew();
+        forEach(letFwdDefs, dnm -> mapInsert(inQueue, dnm, true));
+        let checkCount: Map String Int = mapNew();
+        let loopRes: Cell (Result Void String) = cell Ok(());
+        while (match (@loopRes, @worklist) { (Ok(()), Cons(_, _)) -> true, _ -> false }) {
+            match @worklist {
+                Cons(dnm, rest) -> {
+                    worklist <- rest;
+                    let _ = mapRemove(inQueue, dnm);
+                    let cnt = unwrapOr(mapGet(checkCount, dnm), 0);
+                    if (cnt < 2) {
+                        mapInsert(checkCount, dnm, cnt + 1);
+                        match mapGet(defByIdent, dnm) {
+                            Some(d) -> match d.item {
+                                ItForm(f) -> match mapGet(expandedAnnots, d.ident) {
+                                    Some(escm) -> match recheckAnnotatedDefInCleanCtx(cleanCtx, cleanBase, d, f, escm) {
+                                        Ok(cleanScm) -> {
+                                            let oldScm = unwrapOr(mapGet(cleanBase, d.ident), escm);
+                                            if (typeHasStrictModeNarrowing(schemeBody(oldScm), schemeBody(cleanScm))) {
+                                                mapInsert(cleanBase, d.ident, cleanScm);
+                                                ensureCallersMap(callersBuilt, callersOf, allDefs);
+                                                forEach(unwrapOr(mapGet(callersOf, d.ident), Nil), c ->
+                                                    if (!mapContains(inQueue, c)) {
+                                                        mapInsert(inQueue, c, true);
+                                                        worklist <- Cons(c, @worklist)
+                                                    }
+                                                )
+                                            }
+                                        },
+                                        Err(e) -> loopRes <- Err(e),
+                                    },
+                                    None ->
+                                        if (mapContains(placeholders, d.ident)) {
+                                            let oldScmOpt = mapGet(baseMap, d.ident);
+                                            if (!mapContains(reachVisited, d.ident)) {
+                                                mapInsert(reachVisited, d.ident, true);
+                                                let subAdj: Map String (List String) = mapNew();
+                                                let subVis: Map String Bool = mapNew();
+                                                let subListRev: Cell (List String) = cell Nil;
+                                                visitUnannReachRec(d.ident, placeholders, defByIdent, subVis, subListRev, subAdj);
+                                                let subNodes = listRev(@subListRev);
+                                                let sIdx = cell 0;
+                                                let sIndexMap: Map String Int = mapNew();
+                                                let sLowMap: Map String Int = mapNew();
+                                                let sOnStack: Map String Bool = mapNew();
+                                                let sStack: Cell (List String) = cell Nil;
+                                                let sSccsRev: Cell (List (List String)) = cell Nil;
+                                                forEach(subNodes, sv ->
+                                                    if (!mapContains(sIndexMap, sv)) {
+                                                        tarjanStrongConnectRec(sv, subAdj, sIdx, sIndexMap, sLowMap, sOnStack, sStack, sSccsRev)
+                                                    }
+                                                );
+                                                match inferCleanUnannSccs(cleanCtx, cleanBase, defByIdent, subNodes, listRev(@sSccsRev)) {
+                                                    Ok(()) -> (),
+                                                    Err(e) -> loopRes <- Err(e),
+                                                }
+                                            };
+                                            let changed = match (oldScmOpt, mapGet(cleanBase, d.ident)) {
+                                                (Some(os), Some(ns)) ->
+                                                    !schemesAlphaEqModModes(os, ns) || typeHasStrictModeNarrowing(schemeBody(os), schemeBody(ns)),
+                                                _ -> true,
+                                            };
+                                            if (changed) {
+                                                ensureCallersMap(callersBuilt, callersOf, allDefs);
+                                                forEach(unwrapOr(mapGet(callersOf, d.ident), Nil), c ->
+                                                    if (!mapContains(inQueue, c)) {
+                                                        mapInsert(inQueue, c, true);
+                                                        worklist <- Cons(c, @worklist)
+                                                    }
+                                                )
+                                            }
+                                        },
+                                },
+                                _ -> (),
+                            },
+                            None -> (),
+                        }
+                    }
+                },
+                Nil -> (),
+            }
+        };
+        @loopRes
+    };
+    diagDiscardSpeculativeWarnings();
+    ctx.suppressWarnDep <- prevSuppress;
+    diagRestoreWarnSeq(wSave);
+    res
 }
 
 def matchGivenEqToZuvList(
@@ -4728,43 +5222,36 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
 
     let placeholders: Map String Type = mapNew();
     let deferredSkipPh: Map String Type = mapNew();
+    let actuallySkipped: Map String Bool = mapNew();
+    let defByIdent: Map String Def = mapWithCapacity(listLen(allDefs));
+    forEach(allDefs, (ad: Def) -> match ad.item {
+        ItForm(_) -> mapInsert(defByIdent, ad.ident, ad),
+        _ -> (),
+    });
     let unannActive: Map String Bool = mapNew();
     let unannPhSlot: Map String Int = mapNew();
     let activePhOwner: Map Int String = mapNew();
     let boundSlotOwners: Map Int (List String) = mapNew();
     let boundNamedUsers: Cell (List String) = cell Nil;
     let inBoundNamedUsers: Map String Bool = mapNew();
-    let schemeHasFreeVar = (nm: String, targetFv: String) ->
-        match mapGet(baseMap, nm) {
-            Some(oscm) -> {
-                let obound = schemeTypeParams(oscm);
-                let zbody = zonkSchemeBodyReadOnly(ctx.subst, oscm);
-                !listContainsStr(obound, targetFv) && listContainsStr(ftvOrdered(zbody), targetFv)
-            },
-            None -> false,
-        };
-    let indexBoundUnann = (nm: String) ->
-        if (mapContains(unannActive, nm)) {
-            forEach(mapGet(baseMap, nm), oscm -> {
-                let obound = schemeTypeParams(oscm);
-                let zbody = zonkSchemeBodyReadOnly(ctx.subst, oscm);
-                forEach(ftvOrdered(zbody), fv ->
-                    if (!listContainsStr(obound, fv)) {
-                        let s = parseFreshTyVarSlot(fv);
-                        if (s >= 0) {
-                            tySubstWatchSlot(ctx.subst, s);
-                            let cur = match mapGet(boundSlotOwners, s) { Some(xs) -> xs, None -> Nil };
-                            if (!listContainsStr(cur, nm)) {
-                                mapInsert(boundSlotOwners, s, Cons(nm, cur))
-                            }
-                        } else if (!mapContains(inBoundNamedUsers, nm)) {
-                            mapInsert(inBoundNamedUsers, nm, true);
-                            boundNamedUsers <- Cons(nm, @boundNamedUsers)
-                        }
-                    }
-                )
-            })
-        };
+    let curDefIdentCell: Cell String = cell "";
+    let letFwdDefsRev: Cell (List String) = cell Nil;
+    let letFwdDefsSet: Map String Bool = mapNew();
+    let unannTr = UnannFtvTracker {
+        utBaseMap: baseMap,
+        utPlaceholders: placeholders,
+        utDefByIdent: defByIdent,
+        utCurDefIdent: curDefIdentCell,
+        utUnannActive: unannActive,
+        utUnannPhSlot: unannPhSlot,
+        utActivePhOwner: activePhOwner,
+        utBoundSlotOwners: boundSlotOwners,
+        utBoundNamedUsers: boundNamedUsers,
+        utInBoundNamedUsers: inBoundNamedUsers,
+        utActuallySkipped: actuallySkipped,
+        utLetFwdDefsRev: letFwdDefsRev,
+        utLetFwdDefsSet: letFwdDefsSet,
+    };
     tryForEach(allDefs, (d: Def) -> match d.item {
         ItForm(_) -> {
             if (!mapContains(ctx.defModOwner, d.ident)) {
@@ -4825,64 +5312,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
         _ -> (),
     });
     tySubstSetWatched(ctx.subst, watchedPhSlots);
-    let activateUnannDef = (nm: String) -> {
-        if (!mapContains(unannActive, nm)) {
-            mapInsert(unannActive, nm, true);
-            match mapGet(unannPhSlot, nm) {
-                Some(s) if (s >= 0) -> match substGetSlot(ctx.subst, s) {
-                    Some(_) -> indexBoundUnann(nm),
-                    None -> tySubstWatchSlot(ctx.subst, s),
-                },
-                _ -> indexBoundUnann(nm),
-            }
-        }
-    };
-    let flushTouchedUnann = (actuallySkippedMap: Map String Bool) -> {
-        match @ctx.touchedSkipDefsRev {
-            Nil -> (),
-            touchedList -> {
-                ctx.touchedSkipDefsRev <- Nil;
-                forEach(touchedList, td ->
-                    if (!mapContains(actuallySkippedMap, td)) {
-                        activateUnannDef(td)
-                    }
-                )
-            },
-        };
-        let keepDraining = cell true;
-        while (@keepDraining) {
-            match tySubstTakeTouchedSlots(ctx.subst) {
-                Nil -> keepDraining <- false,
-                slots -> forEach(slots, slot -> {
-                    forEach(mapGet(activePhOwner, slot), owner -> indexBoundUnann(owner));
-                    match mapGet(boundSlotOwners, slot) {
-                        Some(owners) -> {
-                            let _ = mapRemove(boundSlotOwners, slot);
-                            forEach(owners, owner -> indexBoundUnann(owner))
-                        },
-                        None -> (),
-                    }
-                }),
-            }
-        };
-        // Re-index any active unannotated defs that depend on named type variables (`tsNamed` writes/removals).
-        match @boundNamedUsers {
-            Nil -> (),
-            namedOwners -> {
-                let nextNamedRev: Cell (List String) = cell Nil;
-                forEach(namedOwners, owner ->
-                    if (mapContains(unannActive, owner)) {
-                        indexBoundUnann(owner);
-                        nextNamedRev <- Cons(owner, @nextNamedRev)
-                    } else {
-                        let _ = mapRemove(inBoundNamedUsers, owner);
-                        ()
-                    }
-                );
-                boundNamedUsers <- listRev(@nextNamedRev)
-            },
-        }
-    };
+    ctx.unannTracker <- Some(unannTr);
 
     // Pure syntactic unannotated-def check (zero calls to expandPolyScheme -> zero warning side effects)
     forEach(ccOpt, (cc: CheckCacheCtx) ->
@@ -4897,7 +5327,6 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
     );
 
     // Pass 6: Infer each top-level `ItForm` definition
-    let actuallySkipped: Map String Bool = mapNew();
     let candidateRecPkgs: Map String String = mapNew();
     let deferredTopWanted: Cell (List WantedConstraint) = cell Nil;
     let delayedUnann: Cell (List String) = cell Nil;
@@ -4977,7 +5406,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                     else {
                     forEach(skipPhOpt, ph -> if (!mapContains(placeholders, d.ident)) {
                         mapInsert(placeholders, d.ident, ph);
-                        activateUnannDef(d.ident)
+                        trackerActivateUnannDef(ctx, unannTr, d.ident)
                     });
                     let warnSeqBefore = diagWarnSeq();
                     let (rawAnnotVs, rawGivenCs, rawAnnotBodyOpt) = match expAnnot {
@@ -5031,6 +5460,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                     ctx.curGiven <- givenCs;
                     ctx.curAnnotVs <- userAnnotVs;
                     ctx.wanted <- Nil;
+                    curDefIdentCell <- d.ident;
                     let unannotatedForm0 = MkForm { pos: f.pos, ty: f.ty, annot: None, node: f.node };
                     let unannotatedForm = if (mapLen(renSub) > 0) substFormTypeAnnotsRespectBound(unannotatedForm0, renSub) else unannotatedForm0;
                     let env0 = MkTypeEnv { locals: Nil, base: baseMap };
@@ -5058,7 +5488,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                     let defWanted = listRev(@ctx.wanted);
                     // Always drain touched placeholder/free-var slots after inferring ANY def
                     // (annotated or unannotated) before reading blocking sets or running backfill.
-                    flushTouchedUnann(actuallySkipped);
+                    trackerFlushTouchedUnann(ctx, unannTr);
                     let annotSchemeUnchanged = cell false;
 
                     let generalScm = match annotBodyOpt {
@@ -5113,44 +5543,23 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                                     )
                                 ),
                             };
-                            let seenFtv: Map String Bool = mapNew();
-                            let otherFtvs = cell Nil;
-                            forEach(candFtvs, fv -> if (!mapContains(seenFtv, fv)) {
-                                let s = parseFreshTyVarSlot(fv);
-                                let blockedByOther =
-                                    if (s >= 0) {
-                                        let hitPh = match mapGet(activePhOwner, s) {
-                                            Some(onm) ->
-                                                onm != d.ident
-                                                && mapContains(unannActive, onm)
-                                                && match substGetSlot(ctx.subst, s) { None -> true, Some(_) -> false },
-                                            None -> false,
-                                        };
-                                        hitPh || match mapGet(boundSlotOwners, s) {
-                                            Some(owners) -> any(owners, onm -> onm != d.ident && mapContains(unannActive, onm) && schemeHasFreeVar(onm, fv)),
-                                            None -> false,
-                                        }
-                                    } else {
-                                        any(@boundNamedUsers, onm -> onm != d.ident && mapContains(unannActive, onm) && schemeHasFreeVar(onm, fv))
-                                    };
-                                if (blockedByOther) {
-                                    mapInsert(seenFtv, fv, true);
-                                    otherFtvs <- Cons(fv, @otherFtvs)
-                                }
-                            });
+                            let (otherFtvsList, seenFtv) = trackerCollectBlockedFtvs(ctx, unannTr, candFtvs, Some(d.ident));
                             match inf0.node {
                                 ExAbs(_, _, _) -> {
-                                    let _ = mapRemove(unannActive, d.ident);
-                                    let (gscm, ow) = generalizeType(ctx, @otherFtvs, finalBodyTy0, defWanted, Nil)?;
+                                    let (gscm, ow) = generalizeType(ctx, otherFtvsList, finalBodyTy0, defWanted, Nil)?;
                                     deferredTopWanted <- listAppend(@deferredTopWanted, ow);
-                                    match @otherFtvs {
-                                        Cons(_, _) -> {
-                                            let gbound = schemeTypeParams(gscm);
-                                            if (any(ftvOrdered(schemeBody(gscm)), fv -> !listContainsStr(gbound, fv))) {
-                                                delayedUnann <- Cons(d.ident, @delayedUnann)
-                                            }
-                                        },
-                                        Nil -> (),
+                                    let gbound = schemeTypeParams(gscm);
+                                    let hasUnboundG = any(ftvOrdered(schemeBody(gscm)), fv -> !listContainsStr(gbound, fv));
+                                    if (hasUnboundG) {
+                                        mapInsert(baseMap, d.ident, gscm);
+                                        trackerIndexBoundUnann(ctx, unannTr, d.ident);
+                                        match otherFtvsList {
+                                            Cons(_, _) -> delayedUnann <- Cons(d.ident, @delayedUnann),
+                                            Nil -> (),
+                                        }
+                                    } else {
+                                        let _ = mapRemove(unannActive, d.ident);
+                                        ()
                                     };
                                     match @delayedUnann {
                                         Cons(_, _) -> {
@@ -5185,10 +5594,10 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                                                 ()
                                             } else {
                                                 mapInsert(baseMap, d.ident, mscm);
-                                                indexBoundUnann(d.ident)
+                                                trackerIndexBoundUnann(ctx, unannTr, d.ident)
                                             };
                                             if (!mapContains(ctx.taintedTopSet, d.ident)) {
-                                                match @otherFtvs {
+                                                match otherFtvsList {
                                                     Cons(_, _) -> {
                                                         if (any(mFree, fv -> !listContainsStr(mbound, fv) && mapContains(seenFtv, fv))) {
                                                             delayedUnann <- Cons(d.ident, @delayedUnann)
@@ -5260,7 +5669,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                     };
                     // Backfill any earlier unannotated forward-referencing defs once their shared
                     // type vars are no longer in `unannActive`, propagating constraints too.
-                    flushTouchedUnann(actuallySkipped);
+                    trackerFlushTouchedUnann(ctx, unannTr);
                     match @delayedUnann {
                         Cons(_, _) -> {
                             let stillDelayedRev = cell Nil;
@@ -5284,11 +5693,11 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                                                     None -> false,
                                                 };
                                                 hitPh || match mapGet(boundSlotOwners, s) {
-                                                    Some(owners) -> any(owners, onm -> onm != dnm && mapContains(unannActive, onm) && !listContainsStr(@delayedUnann, onm) && schemeHasFreeVar(onm, fv)),
+                                                    Some(owners) -> any(owners, onm -> onm != dnm && mapContains(unannActive, onm) && !listContainsStr(@delayedUnann, onm) && trackerSchemeHasFreeVar(ctx, unannTr, onm, fv)),
                                                     None -> false,
                                                 }
                                             } else {
-                                                any(@boundNamedUsers, onm -> onm != dnm && mapContains(unannActive, onm) && !listContainsStr(@delayedUnann, onm) && schemeHasFreeVar(onm, fv))
+                                                any(@boundNamedUsers, onm -> onm != dnm && mapContains(unannActive, onm) && !listContainsStr(@delayedUnann, onm) && trackerSchemeHasFreeVar(ctx, unannTr, onm, fv))
                                             }
                                         });
                                         if (!blocked) {
@@ -5348,6 +5757,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
         },
         _ -> Ok(d),
     })?;
+    ctx.unannTracker <- None;
 
     // Discharge any top-level constraints deferred across mutually recursive definitions
     let _ = dischargeWantedFixedPoint(ctx, @deferredTopWanted, Nil, Nil)?;
@@ -5403,12 +5813,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
     })?;
     match @defNeedsCleanRecheckRev {
         Nil -> (),
-        recheckIdsRev -> {
-            let defByIdent: Map String Def = mapWithCapacity(listLen(allDefs));
-            forEach(allDefs, (ad: Def) -> match ad.item {
-                ItForm(_) -> mapInsert(defByIdent, ad.ident, ad),
-                _ -> (),
-            });
+        recheckIdsRev ->
             tryForEach(listRev(recheckIdsRev), did ->
                 match mapGet(defByRigId, did) {
                     Some(rd) -> match mapGet(expandedAnnots, rd.ident) {
@@ -5417,8 +5822,12 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                     },
                     None -> Ok(()),
                 }
-            )?
-        },
+            )?,
+    };
+    match @letFwdDefsRev {
+        Nil -> (),
+        fwdDefsRev ->
+            recheckLetFwdDefsWithCleanUnann(ctx, baseMap, defByIdent, expandedAnnots, placeholders, allDefs, listRev(fwdDefsRev))?,
     };
 
     // Final pass: backfill mutual-recursion substitutions across all earlier definitions & check exhaustiveness!
