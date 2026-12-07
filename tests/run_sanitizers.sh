@@ -38,7 +38,8 @@ TSAN_FLAGS="-fsanitize=thread -fno-sanitize-recover=all"
 echo "[1/5] Building runtime with ASan + UBSan..."
 "$SIDRA_BIN" --freestanding -e runtime/base.sdr -o "$TMP_DIR/rt_base.ll"
 "$SIDRA_BIN" --freestanding -e runtime/conc.sdr -o "$TMP_DIR/rt_conc.ll"
-for mod in base conc; do
+"$SIDRA_BIN" --freestanding -e runtime/gc_aux.sdr -o "$TMP_DIR/rt_gc_aux.ll"
+for mod in base conc gc_aux; do
     sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/rt_${mod}.ll" \
         > "$TMP_DIR/rt_${mod}_asan.ll"
     "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_asan.ll" -o "$TMP_DIR/asan_${mod}.o"
@@ -50,7 +51,7 @@ done
 ar rcs "$TMP_DIR/libsidra_rt_asan.a" "$TMP_DIR"/asan_*.o
 
 echo "[2/5] Building runtime with TSan..."
-for mod in base conc; do
+for mod in base conc gc_aux; do
     sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/rt_${mod}.ll" \
         > "$TMP_DIR/rt_${mod}_tsan.ll"
     "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_tsan.ll" -o "$TMP_DIR/tsan_${mod}.o"
