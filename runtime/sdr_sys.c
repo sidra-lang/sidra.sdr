@@ -1999,3 +1999,66 @@ void sdr_os_host_tls_clear(void)
         (void)sdr_tls_set(_sdr_os_host_tls_key, NULL);
     }
 }
+
+/* ---- Portable OS Page Size, Page Release, Env Int64 & Atexit wrappers ---- */
+
+static size_t _sdr_os_cached_page_size = 0;
+
+size_t sdr_os_page_size(void)
+{
+    size_t ps = __atomic_load_n(&_sdr_os_cached_page_size, __ATOMIC_RELAXED);
+    if (__builtin_expect(ps != 0, 1)) return ps;
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    ps = (size_t)si.dwPageSize;
+#else
+    long v = sysconf(_SC_PAGESIZE);
+    ps = (v > 0) ? (size_t)v : 4096u;
+#endif
+    if (ps < 4096u || (ps & (ps - 1u)) != 0u) ps = 4096u;
+    __atomic_store_n(&_sdr_os_cached_page_size, ps, __ATOMIC_RELAXED);
+    return ps;
+}
+
+void sdr_os_vm_release_pages(void *addr, size_t len, int32_t aggressive)
+{
+    size_t ps = sdr_os_page_size();
+    uintptr_t raw_start = (uintptr_t)addr;
+    uintptr_t raw_end = raw_start + len;
+    if (raw_end < raw_start) return;
+    uintptr_t aligned_start = (raw_start + (ps - 1u)) & ~(uintptr_t)(ps - 1u);
+    uintptr_t aligned_end = raw_end & ~(uintptr_t)(ps - 1u);
+    if (aligned_end <= aligned_start) return;
+    void *a = (void *)aligned_start;
+    size_t n = (size_t)(aligned_end - aligned_start);
+#if defined(_WIN32)
+    (void)aggressive;
+    VirtualAlloc(a, n, MEM_RESET, PAGE_READWRITE);
+#elif defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
+    madvise(a, n, (aggressive != 0) ? MADV_DONTNEED : MADV_FREE_REUSABLE);
+#elif defined(__APPLE__) && defined(MADV_FREE)
+    madvise(a, n, (aggressive != 0) ? MADV_DONTNEED : MADV_FREE);
+#elif defined(MADV_DONTNEED)
+    (void)aggressive;
+    madvise(a, n, MADV_DONTNEED);
+#else
+    (void)aggressive;
+    (void)a;
+    (void)n;
+#endif
+}
+
+int32_t sdr_os_env_i64(const char *name, int64_t *out_val)
+{
+    if (name == NULL || out_val == NULL) return 0;
+    const char *v = getenv(name);
+    if (v == NULL || v[0] == '\0') return 0;
+    *out_val = (int64_t)strtoll(v, NULL, 10);
+    return 1;
+}
+
+void sdr_os_atexit(void (*fn)(void))
+{
+    if (fn != NULL) (void)atexit(fn);
+}

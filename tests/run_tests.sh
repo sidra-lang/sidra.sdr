@@ -22380,6 +22380,8 @@ EOF
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T87_ROOT/base.ll" -o "$T87_ROOT/base.o"
 "$SIDRA_BIN" --freestanding -e runtime/gc_aux.sdr -o "$T87_ROOT/gc_aux.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T87_ROOT/gc_aux.ll" -o "$T87_ROOT/gc_aux.o"
+"$SIDRA_BIN" --freestanding -e runtime/gc.sdr -o "$T87_ROOT/gc.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T87_ROOT/gc.ll" -o "$T87_ROOT/gc.o"
 T87_SYS_CFLAGS=""
 T87_SYS_LIBS=""
 if [ "$IS_WIN" = "1" ]; then
@@ -22388,7 +22390,7 @@ if [ "$IS_WIN" = "1" ]; then
 fi
 "$CC" $HOST_CC_TARGET $T87_SYS_CFLAGS -O2 -Iruntime/include -c runtime/sdr_sys.c -o "$T87_ROOT/sdr_sys.o"
 "$CC" $HOST_CC_TARGET $T87_SYS_CFLAGS -O2 -Iruntime/include -Iruntime/runtime $HOST_CC_PTHREAD \
-    "$T87_ROOT/test_mem_limit_cache_cap.c" "$T87_ROOT/base.o" "$T87_ROOT/gc_aux.o" "$T87_ROOT/sdr_sys.o" $HOST_CC_LIBS $T87_SYS_LIBS -o "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT"
+    "$T87_ROOT/test_mem_limit_cache_cap.c" "$T87_ROOT/base.o" "$T87_ROOT/gc_aux.o" "$T87_ROOT/gc.o" "$T87_ROOT/sdr_sys.o" $HOST_CC_LIBS $T87_SYS_LIBS -o "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT"
 assert_eq "p41_mem_limit_cache_cap" "MEM_LIMIT_CACHE_CAP_OK" "$( (unset SIDRA_GC_STRESS SIDRA_GC_POISON SIDRA_GC_MEM_LIMIT SIDRA_GC_PERCENT SIDRA_GC_HEAP_WORDS; "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT") )"
 
 # Verify compiler batch GC pacer respects SIDRA_GC_PERCENT override (scrub inherited GC env vars first)
@@ -25522,7 +25524,192 @@ for mode in trap_scoped_neg trap_scoped_stride trap_scoped_ovf trap_scoped_null_
     fi
 done
 
-echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr/gc_aux.sdr verified"
+# 89af. Phase 3C `runtime/gc.sdr`: allocator tiers, masked/typed/uninit, large-object heapsort interior lookup, write barrier card/remset, trim & metrics
+cat > "$T89_DIR/gc_core_p3c.c" << 'EOF'
+#include "gc.h"
+#include "sdr_os_thread.h"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    int64_t tid;
+    int ok;
+} p3c_worker_ctx_t;
+
+static void *p3c_worker_main(void *arg) {
+    int anchor = 0;
+    gc_thread_attach(&anchor);
+    p3c_worker_ctx_t *ctx = (p3c_worker_ctx_t *)arg;
+    uint64_t *keep_nurs = (uint64_t *)gc_alloc_atomic(64);
+    uint64_t *keep_slab = (uint64_t *)gc_alloc_atomic(1024);
+    uint64_t *keep_large = (uint64_t *)gc_alloc_atomic(8192);
+    keep_nurs[0] = 0x11110000ULL + (uint64_t)ctx->tid;
+    keep_slab[0] = 0x22220000ULL + (uint64_t)ctx->tid;
+    keep_large[0] = 0x33330000ULL + (uint64_t)ctx->tid;
+
+    for (int i = 0; i < 64; i++) {
+        uint64_t *a = (uint64_t *)gc_alloc(32);
+        a[0] = (uint64_t)(uintptr_t)keep_nurs;
+        uint64_t *b = (uint64_t *)gc_alloc_atomic_uninit(768);
+        b[0] = (uint64_t)i;
+        if ((i & 15) == 0) {
+            uint64_t *l = (uint64_t *)gc_alloc_atomic(12288);
+            l[0] = (uint64_t)i;
+        }
+    }
+    assert(keep_nurs[0] == 0x11110000ULL + (uint64_t)ctx->tid);
+    assert(keep_slab[0] == 0x22220000ULL + (uint64_t)ctx->tid);
+    assert(keep_large[0] == 0x33330000ULL + (uint64_t)ctx->tid);
+    ctx->ok = 1;
+    gc_thread_detach();
+    return NULL;
+}
+
+__attribute__((noinline)) static void check_large_interior_heapsort(void) {
+    /* Keep 24 large objects (> 8 threshold) alive ONLY through interior pointers on the stack */
+    enum { N = 24 };
+    uint64_t *interior[N];
+    size_t offsets[N];
+    for (int i = 0; i < N; i++) {
+        size_t sz = (size_t)(8192 + (i % 5) * 4096);
+        uint64_t *p = (uint64_t *)gc_alloc_atomic(sz);
+        size_t off_words = (size_t)(256 + i * 17);
+        p[0] = 0xABC00000ULL + (uint64_t)i;
+        p[off_words] = 0xDEF00000ULL + (uint64_t)i;
+        interior[i] = &p[off_words];
+        offsets[i] = off_words;
+    }
+    gc_collect_major();
+    for (int i = 0; i < N; i++) {
+        assert(*interior[i] == 0xDEF00000ULL + (uint64_t)i);
+        uint64_t *base = interior[i] - offsets[i];
+        assert(base[0] == 0xABC00000ULL + (uint64_t)i);
+    }
+}
+
+int main(void) {
+    int anchor = 0;
+    gc_init_with_stack(131072, &anchor);
+    gc_enable_generational();
+
+    /* 1. Allocator variants: zeroing, masked_uninit pointer-slot zeroing, typed & typed_array */
+    uint64_t *z0 = (uint64_t *)gc_alloc(64);
+    for (int i = 0; i < 8; i++) assert(z0[i] == 0);
+    uint64_t *za = (uint64_t *)gc_alloc_atomic(1024);
+    for (int i = 0; i < 128; i++) assert(za[i] == 0);
+    uint64_t *zu = (uint64_t *)gc_alloc_atomic_uninit(256);
+    zu[0] = 0x55AAULL;
+    assert(zu[0] == 0x55AAULL);
+    uint64_t *zs = (uint64_t *)gc_alloc_atomic_uninit_slab_v1(48);
+    zs[0] = 0xAA55ULL;
+    assert(zs[0] == 0xAA55ULL);
+    uint64_t *zm = (uint64_t *)gc_alloc_masked(48, 0x15ULL); /* words 0, 2, 4 are pointers */
+    assert(zm[0] == 0 && zm[2] == 0 && zm[4] == 0);
+    uint64_t *zmu = (uint64_t *)gc_alloc_masked_uninit(48, 0x15ULL);
+    zmu[0] = 0; zmu[1] = 111; zmu[2] = 0; zmu[3] = 222; zmu[4] = 0; zmu[5] = 333;
+    assert(zmu[1] == 111 && zmu[3] == 222 && zmu[5] == 333);
+
+    static gc_type_desc_t fixed_td = { 0, 1, { 0x3ULL } };
+    uint64_t *zt = (uint64_t *)gc_alloc_typed(400, &fixed_td);
+    assert(zt[0] == 0 && zt[1] == 0);
+    static gc_type_desc_t arr_td = { 0, GC_TDESC_ARRAY_FLAG | 2u, { 0x1ULL } };
+    uint64_t *zta = (uint64_t *)gc_alloc_typed_array(128, &arr_td);
+    assert(zta[0] == 0 && zta[1] == 0);
+
+    /* 2. Write barrier across nursery, slab, and multi-card large containers */
+    void **old_nurs = (void **)gc_alloc(64);
+    void **old_slab = (void **)gc_alloc(2048);
+    void **old_large = (void **)gc_alloc(16384); /* 2048 words = 32 cards */
+    int64_t h_nurs = gc_handle_new(old_nurs);
+    int64_t h_slab = gc_handle_new(old_slab);
+    int64_t h_large = gc_handle_new(old_large);
+    gc_collect_major();
+
+    uint64_t *y0 = (uint64_t *)gc_alloc_atomic(32);
+    uint64_t *y1 = (uint64_t *)gc_alloc_atomic(32);
+    uint64_t *y2 = (uint64_t *)gc_alloc_atomic(32);
+    uint64_t *y3 = (uint64_t *)gc_alloc_atomic(32);
+    y0[0] = 0x10101010ULL;
+    y1[0] = 0x20202020ULL;
+    y2[0] = 0x30303030ULL;
+    y3[0] = 0x40404040ULL;
+
+    old_nurs[1] = y0;
+    gc_write_barrier(old_nurs);
+    old_slab[100] = y1;
+    gc_write_barrier_slot(old_slab, &old_slab[100], sizeof(void *));
+    old_large[1] = y2;
+    gc_write_barrier_slot(old_large, &old_large[1], sizeof(void *));
+    old_large[1900] = y3;
+    gc_write_barrier_slot(old_large, &old_large[1900], sizeof(void *));
+
+    /* Trigger minor/stress collections via fresh garbage */
+    for (int i = 0; i < 4000; i++) {
+        uint64_t *g = (uint64_t *)gc_alloc_atomic(128);
+        g[0] = (uint64_t)i;
+    }
+    assert(((uint64_t *)((void **)gc_handle_get(h_nurs))[1])[0] == 0x10101010ULL);
+    assert(((uint64_t *)((void **)gc_handle_get(h_slab))[100])[0] == 0x20202020ULL);
+    assert(((uint64_t *)((void **)gc_handle_get(h_large))[1])[0] == 0x30303030ULL);
+    assert(((uint64_t *)((void **)gc_handle_get(h_large))[1900])[0] == 0x40404040ULL);
+    gc_handle_free(h_nurs);
+    gc_handle_free(h_slab);
+    gc_handle_free(h_large);
+
+    /* 3. Large object interior pointer lookup (> 8 objects -> iterative heapsort + binary search) */
+    check_large_interior_heapsort();
+
+    /* 4. Multi-threaded slow-path register capture */
+    p3c_worker_ctx_t wctx[2] = { { 1, 0 }, { 2, 0 } };
+    sdr_thread_t th[2];
+    assert(sdr_thread_create(&th[0], p3c_worker_main, &wctx[0], false) == 0);
+    assert(sdr_thread_create(&th[1], p3c_worker_main, &wctx[1], false) == 0);
+    gc_enter_blocking_capture();
+    sdr_thread_join(th[0]);
+    sdr_thread_join(th[1]);
+    gc_leave_blocking();
+    assert(wctx[0].ok == 1 && wctx[1].ok == 1);
+
+    /* 5. Config, trim, and all 17 metric getters */
+    gc_set_thresholds(256u * 1024u, 1024u * 1024u);
+    gc_set_percent(120u);
+    gc_set_mem_limit(64u * 1024u * 1024u);
+    gc_trim();
+    gc_set_mem_limit(0u);
+    gc_trim();
+    assert(gc_collection_count() == gc_minor_collection_count() + gc_major_collection_count());
+    assert(gc_major_collection_count() >= 2u);
+    (void)gc_heap_live_bytes();
+    (void)gc_wb_verify_count();
+    (void)gc_inc_mark_slice_count();
+    (void)gc_conc_mark_cycle_count();
+    (void)gc_conc_mark_aborted_count();
+    (void)gc_conc_mark_is_active();
+    (void)gc_conc_mark_active_assisters();
+    (void)gc_conc_mark_assist_stw_yields();
+    (void)gc_parallel_minor_mark_count();
+    (void)gc_parallel_minor_sweep_count();
+    (void)gc_evac_nurseries_reclaimed();
+    (void)gc_evac_objects_moved();
+    (void)gc_evac_parallel_fixups();
+    (void)gc_evac_async_unmaps();
+
+    puts("GC_CORE_P3C_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/gc_core_p3c.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_core_p3c$EXE_EXT"
+assert_eq "t89_gc_core_p3c" "GC_CORE_P3C_OK" "$("$T89_DIR/t89_gc_core_p3c$EXE_EXT")"
+assert_eq "t89_gc_core_p3c_stress" "GC_CORE_P3C_OK" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T89_DIR/t89_gc_core_p3c$EXE_EXT")"
+
+# 89ag. `runtime/gc.sdr` compiles cleanly in `-g` freestanding mode
+"$SIDRA_BIN" --freestanding -g -e runtime/gc.sdr -o "$T89_DIR/gc_dbg.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/gc_dbg.ll" -o "$T89_DIR/gc_dbg.o"
+
+echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr/gc_aux.sdr/gc.sdr verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
