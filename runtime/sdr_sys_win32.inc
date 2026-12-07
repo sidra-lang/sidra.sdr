@@ -510,6 +510,12 @@ int64_t sdr_sys_fd_write(int32_t fd, const void *buf, int64_t len)
     return len;
 }
 
+void sdr_sys_stdio_flush(int32_t fd)
+{
+    if (fd == 1) fflush(stdout);
+    else if (fd == 2) fflush(stderr);
+}
+
 /* ---- Filesystem helpers (`sys.fs`) ---- */
 
 void *sdr_sys_fopen(const char *path, const char *mode)

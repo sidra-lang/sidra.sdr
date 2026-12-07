@@ -23405,22 +23405,34 @@ if ! grep -q "ret i64 2" "$T89_DIR/ios_os.ll"; then
     exit 1
 fi
 
-# 89m. C stdio interleaving (`printf` + `printLn`) & Windows body `\n` -> `\r\n` parity
+# 89m. C stdio interleaving (`printf` + `printLn`), unrelated FILE* isolation, & Windows body `\n` -> `\r\n` parity
 cat > "$T89_DIR/stdio_drv.c" << 'EOF'
 #include <stdio.h>
+#include <sys/stat.h>
 extern void printLn(const char *s, void *fv);
-int main(void) {
+int main(int argc, char **argv) {
+    FILE *fp = (argc > 1) ? fopen(argv[1], "wb") : NULL;
+    char fbuf[4096];
+    if (fp) {
+        setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
+        fputc('Z', fp);
+    }
     printf("A");
     printLn("B", NULL);
+    if (fp) {
+        struct stat st;
+        if (stat(argv[1], &st) == 0 && st.st_size != 0) {
+            fprintf(stderr, "unexpected flush of unrelated FILE*: size=%lld\n", (long long)st.st_size);
+            fclose(fp);
+            return 2;
+        }
+        fclose(fp);
+    }
     return 0;
 }
 EOF
 "$CC" $HOST_CC_TARGET -O2 "$T89_DIR/stdio_drv.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_stdio$EXE_EXT"
-T89_STDIO_OUT="$("$T89_DIR/t89_stdio$EXE_EXT" | cat)"
-if [ "$T89_STDIO_OUT" != "AB" ]; then
-    echo "FAIL [t89_stdio_order]: expected 'AB', got '$T89_STDIO_OUT'" >&2
-    exit 1
-fi
+assert_eq "t89_stdio_order" "AB" "$("$T89_DIR/t89_stdio$EXE_EXT" "$T89_DIR/unflushed.bin" | cat)"
 
 # Mock Windows host OS against compiled base.ll to verify embedded `\n` -> `\r\n` on all platforms
 cat > "$T89_DIR/win_crlf_drv.c" << 'EOF'
@@ -23430,6 +23442,7 @@ cat > "$T89_DIR/win_crlf_drv.c" << 'EOF'
 static unsigned char cap_buf[64];
 static size_t cap_len = 0;
 const char *sdr_sys_host_os(void) { return "windows"; }
+void sdr_sys_stdio_flush(int32_t fd) { (void)fd; }
 int64_t sdr_sys_fd_write(int32_t fd, const void *buf, int64_t len) {
     (void)fd;
     if (len > 0 && cap_len + (size_t)len <= sizeof(cap_buf)) {
@@ -23501,6 +23514,45 @@ T89_NEG11_RC=$?
 set -e
 if [ "$T89_NEG11_RC" -eq 0 ] || ! printf '%s' "$T89_NEG11" | grep -q "requires an 'extern data' struct"; then
     echo "FAIL [t89_neg_big_data]: expected extern data error at check time, got rc=$T89_NEG11_RC: $T89_NEG11" >&2
+    exit 1
+fi
+
+# 89r. String `==` and `<` work cleanly in `--freestanding -e` and compile with Clang
+cat > "$T89_DIR/str_cmp_fs.sdr" << 'EOF'
+pub extern "t89_str_eq_fs" def t89_str_eq_fs(f: Bool): Bool =
+    (if (f) "alpha" else "beta") == "alpha"
+pub extern "t89_str_lt_fs" def t89_str_lt_fs(f: Bool): Bool =
+    (if (f) "alpha" else "gamma") < "beta"
+EOF
+"$SIDRA_BIN" --freestanding -e "$T89_DIR/str_cmp_fs.sdr" -o "$T89_DIR/str_cmp_fs.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/str_cmp_fs.ll" -o "$T89_DIR/str_cmp_fs.o"
+
+# 89s. Reserved compiler/LLVM symbol names (`llvm.*`, `.*`) rejected in `__rtGlobal` before Clang
+cat > "$T89_DIR/neg_reserved_llvm.sdr" << 'EOF'
+pub extern "t89_bad_llvm" def t89_bad_llvm(): Int = {
+    let g: Cell Int = __rtGlobal("llvm.sqrt.f64");
+    @g
+}
+EOF
+cat > "$T89_DIR/neg_reserved_dot.sdr" << 'EOF'
+pub extern "t89_bad_dot" def t89_bad_dot(): Int = {
+    let s = "hello";
+    let g: Cell Int = __rtGlobal(".str.0");
+    strLen(s) + @g
+}
+EOF
+set +e
+T89_NEG12="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_reserved_llvm.sdr" -o "$T89_DIR/neg_reserved_llvm.ll" 2>&1)"
+T89_NEG12_RC=$?
+T89_NEG13="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_reserved_dot.sdr" -o "$T89_DIR/neg_reserved_dot.ll" 2>&1)"
+T89_NEG13_RC=$?
+set -e
+if [ "$T89_NEG12_RC" -eq 0 ] || ! printf '%s' "$T89_NEG12" | grep -q "reserved compiler/LLVM symbol name"; then
+    echo "FAIL [t89_neg_reserved_llvm]: expected reserved symbol error, got rc=$T89_NEG12_RC: $T89_NEG12" >&2
+    exit 1
+fi
+if [ "$T89_NEG13_RC" -eq 0 ] || ! printf '%s' "$T89_NEG13" | grep -q "reserved compiler/LLVM symbol name"; then
+    echo "FAIL [t89_neg_reserved_dot]: expected reserved symbol error, got rc=$T89_NEG13_RC: $T89_NEG13" >&2
     exit 1
 fi
 

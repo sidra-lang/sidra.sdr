@@ -1,11 +1,14 @@
 # Makefile for Sidra runtime library
 
-CC ?= clang
+ifeq ($(origin CC), default)
+CC := clang
+endif
 CFLAGS = -c -O2 -Wall
 IR_CFLAGS = -c -O2 -Wno-override-module -x ir
 DEBUG_FLAGS = -D__DEBUG
 SIDRA ?= ../build/sidra2
 BASE_SEED ?= ../bootstrap/stage0_base.ll.xz
+BASE_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(BASE_SEED))
 
 # Source files
 SRCS = base.sdr runtime/gc_bitmap.c
@@ -19,7 +22,7 @@ OUT_DIR = ../..
 all: $(OUT_DIR)/runtime.o
 
 # Emit base.ll from pure Sidra base.sdr (fallback to bootstrap seed if sidra2 is absent)
-base.ll: base.sdr
+base.ll: base.sdr $(BASE_DEP)
 	@if [ -x "$(SIDRA)" ]; then \
 		"$(SIDRA)" --freestanding -e base.sdr -o $@; \
 	else \
