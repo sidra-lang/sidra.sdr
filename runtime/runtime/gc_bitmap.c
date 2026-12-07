@@ -15,25 +15,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(_WIN32)
-#include <malloc.h>
-#include <windows.h>
-#else
-#include <sched.h>
-#include <sys/mman.h>
-#include <time.h>
-#include <unistd.h>
-#ifndef MAP_ANON
-#define MAP_ANON MAP_ANONYMOUS
-#endif
-#endif
 
-/* Portable OS VM / yield / stack-probe wrappers provided by `runtime/sdr_sys.c` */
+/* Portable OS VM / yield / monotonic clock / page-release wrappers (`runtime/sdr_sys.c`) */
 extern void sdr_os_thread_yield(void);
+extern int64_t sdr_sys_time_mono_ns(void);
 extern void *sdr_os_vm_alloc_pages(size_t size);
 extern void sdr_os_vm_free_pages(void *ptr, size_t size);
 extern void *sdr_os_vm_alloc_aligned(size_t size, size_t align, void **raw_out);
 extern void sdr_os_vm_free_aligned(void *aligned, void *raw_base, size_t size);
+extern void sdr_os_vm_release_pages(void *addr, size_t len, int32_t aggressive);
 extern uintptr_t sdr_os_current_stack_sp(void);
 
 /* Auxiliary & thread/root GC subsystems implemented in pure Sidra (`runtime/gc_aux.sdr`) */
@@ -63,41 +53,47 @@ extern void gc_aux_safepoint_park(void *self, void *regs, uintptr_t sp_here);
 extern int32_t gc_aux_thread_is_blocking_i32(void);
 extern int32_t gc_aux_stw_is_requested_i32(void);
 
+/* Core GC heap, tables, allocator, lazy sweep, write barrier & config (`runtime/gc.sdr`) */
+struct gc_nursery_t;
+struct gc_thread_t;
+extern void gc_core_init_size_tables(void);
+extern size_t gc_core_budget_add(size_t a, size_t b);
+extern size_t gc_core_budget_mul_pct(size_t base, size_t pct);
+extern size_t gc_core_compute_inc_slice_trigger_locked(size_t effective_live);
+extern size_t gc_core_inc_cycle_max_budget_locked(void);
+extern void gc_core_page_list_push(gc_page_t **head, gc_page_t *p, int32_t kind);
+extern void gc_core_page_list_remove(gc_page_t **head, gc_page_t *p);
+extern void gc_core_lazy_sweep_page(gc_page_t *p);
+extern void gc_core_retire_thread_local_pages_locked(struct gc_thread_t *t);
+extern void gc_core_reclaim_empty_chunks_locked(size_t keep_min_chunks);
+extern void gc_core_nursery_table_remove_locked(struct gc_nursery_t *n);
+extern int32_t gc_core_nursery_has_hole(const struct gc_nursery_t *n);
+extern int32_t gc_core_nursery_advance_hole_local(struct gc_nursery_t *n, size_t min_bytes);
+extern void gc_core_drain_free_nurseries_locked(size_t keep);
+extern void gc_core_nursery_mark_dirty_locked(struct gc_nursery_t *n);
+extern void gc_core_nursery_commit_clean_locked(struct gc_nursery_t *n);
+extern void gc_core_nursery_sweep_unswept_locked(struct gc_nursery_t *n);
+extern struct gc_nursery_t *gc_core_alloc_nursery_for_evac_locked(void);
+extern void gc_core_drain_pending_unmap_sync_locked(void);
+extern void gc_core_drain_cleanups_unlocked(void);
+extern void gc_core_large_table_remove_locked(gc_large_t *obj);
+extern void gc_core_drain_large_cache_locked(void);
+extern gc_large_t *gc_core_find_large_obj_interior_locked(uintptr_t candidate);
+extern int32_t gc_core_conc_mark_is_active_i32(void);
+
 static inline void gc_thread_yield(void)
 {
     sdr_os_thread_yield();
 }
 
-static uint64_t gc_monotonic_ns(void)
+static inline uint64_t gc_monotonic_ns(void)
 {
-#if defined(_WIN32)
-    static LARGE_INTEGER freq = {0};
-    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    uint64_t q = (uint64_t)now.QuadPart / (uint64_t)freq.QuadPart;
-    uint64_t r = (uint64_t)now.QuadPart % (uint64_t)freq.QuadPart;
-    return q * 1000000000ULL + (r * 1000000000ULL) / (uint64_t)freq.QuadPart;
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-#endif
-}
-
-static inline void *gc_vm_alloc_pages(size_t size)
-{
-    return sdr_os_vm_alloc_pages(size);
+    return (uint64_t)sdr_sys_time_mono_ns();
 }
 
 static inline void gc_vm_free_pages(void *ptr, size_t size)
 {
     sdr_os_vm_free_pages(ptr, size);
-}
-
-static inline void *gc_vm_alloc_aligned(size_t size, size_t align, void **raw_out)
-{
-    return sdr_os_vm_alloc_aligned(size, align, raw_out);
 }
 
 static inline void gc_vm_free_aligned(void *aligned, void *raw_base, size_t size)
@@ -129,6 +125,13 @@ _Static_assert(THR_RUNNING == GC_SCHED_STATE_RUNNING &&
                THR_IDLE    == GC_SCHED_STATE_IDLE,
                "GC_SCHED_STATE_* must match THR_*");
 
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+               "runtime/gc.sdr u16 byte-pair accessors require little-endian host");
+#endif
+_Static_assert(sizeof(bool) == 1, "runtime/gc.sdr assumes 1-byte C bool");
+
+#define GC_NURSERY_SHIFT           18u
 #define GC_NURSERY_SIZE            (256u * 1024u)
 #define GC_NURSERY_DATA_OFF        (9u * 1024u) /* 9 KB: holds inline gc_nursery_t (~8.6 KB) cleanly */
 #define GC_NURSERY_DATA_BYTES      (GC_NURSERY_SIZE - GC_NURSERY_DATA_OFF) /* 247 KB */
@@ -159,24 +162,22 @@ _Static_assert(THR_RUNNING == GC_SCHED_STATE_RUNNING &&
 #define GC_NURSERY_RADIX_L1_SIZE   32768u /* covers 256 TB (full 48-bit user VA space) */
 #define GC_NURSERY_RADIX_L2_WORDS  512u
 
+#define GC_MIN_OS_PAGE_SIZE              4096u
+#define GC_LARGE_HDR_OFFSET              ((sizeof(gc_large_t) + Header_size + 15u) & ~(size_t)15u)
+#define LARGE_CACHE_MAX_BYTES            (1024u * 1024u)
+#define LARGE_CACHE_BUCKETS              (LARGE_CACHE_MAX_BYTES / GC_PAGE_SIZE)
+#define LARGE_CACHE_DEFAULT_TOTAL_BYTES  (16u * 1024u * 1024u)
+#define LARGE_CACHE_MEM_LIMIT_MAX_BYTES  (8u * 1024u * 1024u)
+
 /* Global safepoint flag (`__sdr_gc_stw_requested`) is defined in `runtime/gc_aux.sdr` and declared in `gc.h`. */
 
-/* 31 size classes from 16 B to 4096 B (slot size includes 8-byte object header) */
-static const uint16_t _class_slot_sizes[GC_NUM_CLASSES] = {
-    16, 24, 32, 40, 48, 56, 64,
-    80, 96, 112, 128,
-    160, 192, 224, 256,
-    320, 384, 448, 512,
-    640, 768, 896, 1024,
-    1280, 1536, 1792, 2048,
-    2560, 3072, 3584, 4096
-};
-
-/* O(1) lookup: (total_bytes + 7) >> 3 -> size class [0..30] */
+/* Fixed static backing arrays shared with `runtime/gc.sdr` through `__sdr_gc_core` */
 static uint8_t _words_to_class[513];
-/* Precomputed 32-bit reciprocal multipliers for O(1) division: slot_idx = (off * mul) >> 32 */
 static uint32_t _class_inv_mul[GC_NUM_CLASSES];
-static sdr_once_t _tables_once = SDR_ONCE_INIT;
+static gc_page_t *_unswept_pages[GC_SLAB_BUCKETS];
+static gc_page_t *_full_pages[GC_SLAB_BUCKETS];
+static void *_large_cache_buckets[LARGE_CACHE_BUCKETS];
+static uint64_t *_nursery_radix[GC_NURSERY_RADIX_L1_SIZE];
 
 typedef struct gc_nursery_t {
     uintptr_t cur;
@@ -263,7 +264,7 @@ typedef struct gc_thread_t {
     gc_nursery_t *nursery;
     gc_page_t *local_pages[GC_SLAB_BUCKETS];
 
-    /* Portable fixed-offset metadata shared with `runtime/gc_aux.sdr` (`GcThreadMeta` at offset 504) */
+    /* Portable fixed-offset metadata shared with `runtime/gc_aux.sdr` and `runtime/gc.sdr` (`GcThreadMeta` at 504) */
     uintptr_t root_start;
     uintptr_t safepoint_sp;
     int32_t state; /* atomic: THR_RUNNING / THR_BLOCKED / THR_PARKED / THR_IDLE */
@@ -299,6 +300,192 @@ typedef struct gc_thread_t {
     gc_page_t *local_spare_pages[GC_SLAB_BUCKETS];
 } gc_thread_t;
 
+typedef struct {
+    uintptr_t start;
+    uintptr_t end;
+    gc_large_t *obj;
+} gc_large_range_t;
+
+/* Cross-module fixed-offset core GC state shared with `runtime/gc.sdr` (`GcCoreState`, 768 bytes) */
+typedef struct gc_core_state_t {
+    /* Fixed static array base pointers (offsets 0..40) */
+    uint8_t *words_to_class;
+    uint32_t *class_inv_mul;
+    gc_page_t **unswept_pages;
+    gc_page_t **full_pages;
+    void **large_cache_buckets;
+    uint64_t **nursery_radix;
+
+    /* Nurseries & Immix recycling state (offsets 48..216) */
+    gc_nursery_t *nurseries_head;
+    gc_nursery_t *dirty_nurseries;
+    gc_nursery_t *recyclable_low_util;
+    gc_nursery_t *recyclable_high_util;
+    gc_nursery_t *unswept_nurseries_low;
+    gc_nursery_t *unswept_nurseries_high;
+    gc_nursery_t *pending_unmap_nurseries;
+    gc_nursery_t *free_nurseries;
+    size_t free_nursery_count;
+    size_t free_nursery_limit;
+    gc_nursery_t **nursery_table;
+    size_t nursery_table_cap;
+    size_t nursery_table_mask;
+    size_t nursery_count;
+    uintptr_t min_nursery_addr;
+    uintptr_t max_nursery_addr;
+    size_t ema_nursery_obj_bytes;
+    size_t unswept_nursery_exact_bytes;
+    size_t unswept_nursery_retired_bytes;
+    size_t clean_nursery_live_bytes;
+    size_t clean_nursery_scannable_bytes;
+    size_t clean_nursery_retired_bytes;
+
+    /* Chunks & slab page lists (offsets 224..312) */
+    gc_chunk_t *chunks_head;
+    gc_chunk_t **chunk_table;
+    size_t chunk_table_cap;
+    size_t chunk_table_mask;
+    size_t chunk_count;
+    uintptr_t min_chunk_addr;
+    uintptr_t max_chunk_addr;
+    uint64_t *chunk_bitset;
+    uintptr_t chunk_bitset_base;
+    size_t chunk_bitset_bits;
+    gc_page_t *free_pages;
+    size_t free_page_count;
+
+    /* Large objects & span cache (offsets 320..424) */
+    gc_large_t *large_head;
+    gc_large_t **large_table;
+    size_t large_table_cap;
+    size_t large_table_mask;
+    size_t large_count;
+    size_t large_total_bytes;
+    uintptr_t min_large_addr;
+    uintptr_t max_large_addr;
+    gc_large_range_t *large_ranges;
+    size_t large_ranges_cap;
+    size_t large_ranges_len;
+    size_t large_cache_bytes;
+    size_t large_cache_limit_bytes;
+    size_t soft_mem_limit_bytes;
+
+    /* Accounting, Pacer, Thresholds & Counters (offsets 432..680) */
+    size_t minor_collections;
+    size_t major_collections;
+    size_t consecutive_minors;
+    size_t bytes_alloc_since_gc;
+    size_t gc_percent;
+    size_t gc_threshold_bytes;
+    size_t major_threshold_bytes;
+    size_t init_threshold_bytes;
+    size_t last_live_bytes;
+    size_t last_scannable_live_bytes;
+    size_t wb_verify_count;
+    size_t gc_stress_interval;
+    size_t gc_stress_major_every;
+    size_t gc_stress_alloc_count;
+    size_t pmark_configured_threads;
+    size_t parallel_minor_mark_count;
+    size_t parallel_minor_sweep_count;
+    size_t inc_mark_min_bytes;
+    uint64_t inc_slice_us;
+    size_t inc_slice_objects;
+    size_t inc_slice_count;
+    size_t inc_cycle_start_live;
+    size_t conc_mark_cycles;
+    size_t conc_mark_aborted;
+    size_t cmark_active_assisters;
+    size_t cmark_assist_stw_yields;
+    size_t cmark_assist_bytes_step;
+    size_t cmark_next_assist_bytes;
+    size_t evac_nurseries_reclaimed;
+    size_t evac_objects_moved;
+    size_t evac_parallel_fixups;
+    size_t evac_async_unmaps;
+
+    /* Int32 flags & atomic state (offsets 688..764, total 768 B) */
+    uint32_t gc_epoch;
+    int32_t generational_enabled;
+    int32_t gc_heap_inited;
+    int32_t thresholds_custom;
+    int32_t large_ranges_ready;
+    int32_t inc_mark_active;
+    int32_t gc_mark_bits_dirty;
+    int32_t conc_mark_running;
+    int32_t conc_mark_done;
+    int32_t gc_conc_mark_enabled;
+    int32_t gc_conc_mark_disabled;
+    int32_t gc_legacy_module_seen;
+    int32_t gc_legacy_drained;
+    int32_t gc_verify_wb;
+    int32_t gc_poison_reclaimed;
+    int32_t gc_stats_enabled;
+    int32_t gc_stats_verbose;
+    int32_t gc_stats_pauses;
+    int32_t gc_evac_disabled;
+    int32_t gc_evac_always;
+} gc_core_state_t;
+
+/* Compile-time ABI layout verification against `runtime/gc.sdr` and `runtime/gc_aux.sdr` */
+_Static_assert(offsetof(gc_core_state_t, words_to_class) == 0, "GcCoreState.words_to_class");
+_Static_assert(offsetof(gc_core_state_t, nurseries_head) == 48, "GcCoreState.nurseries_head");
+_Static_assert(offsetof(gc_core_state_t, chunks_head) == 224, "GcCoreState.chunks_head");
+_Static_assert(offsetof(gc_core_state_t, large_head) == 320, "GcCoreState.large_head");
+_Static_assert(offsetof(gc_core_state_t, minor_collections) == 432, "GcCoreState.minor_collections");
+_Static_assert(offsetof(gc_core_state_t, evac_async_unmaps) == 680, "GcCoreState.evac_async_unmaps");
+_Static_assert(offsetof(gc_core_state_t, gc_epoch) == 688, "GcCoreState.gc_epoch");
+_Static_assert(offsetof(gc_core_state_t, generational_enabled) == 692, "GcCoreState.generational_enabled");
+_Static_assert(offsetof(gc_core_state_t, conc_mark_running) == 716, "GcCoreState.conc_mark_running");
+_Static_assert(offsetof(gc_core_state_t, gc_evac_always) == 764, "GcCoreState.gc_evac_always");
+_Static_assert(sizeof(gc_core_state_t) == 768, "GcCoreState total size");
+
+_Static_assert(offsetof(gc_page_t, next) == 0 && offsetof(gc_page_t, prev) == 8, "GcPage links");
+_Static_assert(offsetof(gc_page_t, free_cache) == 16, "inline noscan slab assumes free_cache at offset 16 of gc_page_t");
+_Static_assert(offsetof(gc_page_t, base) == 24, "inline noscan slab assumes base at offset 24 of gc_page_t");
+_Static_assert(offsetof(gc_page_t, sweep_gen) == 32, "GcPage.sweep_gen");
+_Static_assert(offsetof(gc_page_t, slot_size) == 36, "inline noscan slab assumes slot_size at offset 36 of gc_page_t");
+_Static_assert(offsetof(gc_page_t, num_slots) == 38, "GcPage.num_slots");
+_Static_assert(offsetof(gc_page_t, free_word_idx) == 40, "inline noscan slab assumes free_word_idx at offset 40 of gc_page_t");
+_Static_assert(offsetof(gc_page_t, live_count) == 42, "GcPage.live_count");
+_Static_assert(offsetof(gc_page_t, state) == 44 && offsetof(gc_page_t, size_class) == 45 &&
+               offsetof(gc_page_t, list_kind) == 46 && offsetof(gc_page_t, is_noscan) == 47, "GcPage flags");
+_Static_assert(offsetof(gc_page_t, alloc_bits) == 48, "inline noscan slab assumes alloc_bits at offset 48 of gc_page_t");
+_Static_assert(offsetof(gc_page_t, mark_bits) == 176, "GcPage.mark_bits");
+_Static_assert(sizeof(gc_page_t) == 304, "GcPage total size");
+
+_Static_assert(offsetof(gc_chunk_t, next) == 0 && offsetof(gc_chunk_t, base) == 8 &&
+               offsetof(gc_chunk_t, raw_base) == 16 && offsetof(gc_chunk_t, first_data_page) == 24 &&
+               offsetof(gc_chunk_t, pages) == 32, "GcChunk layout");
+_Static_assert(((sizeof(gc_chunk_t) + GC_PAGE_SIZE - 1u) >> GC_PAGE_SHIFT) == 5u, "GcChunk first_data_page == 5");
+
+_Static_assert(offsetof(gc_nursery_t, cur) == 0, "inline TLAB assumes cur at offset 0 of gc_nursery_t");
+_Static_assert(offsetof(gc_nursery_t, end) == 8, "inline TLAB assumes end at offset 8 of gc_nursery_t");
+_Static_assert(offsetof(gc_nursery_t, base) == 16, "GcNurseryHead.base");
+_Static_assert(offsetof(gc_nursery_t, alloc_bits) == 24, "inline TLAB assumes alloc_bits at offset 24 of gc_nursery_t");
+_Static_assert(offsetof(gc_nursery_t, mark_bits) == 4120, "GcNursery.mark_bits");
+_Static_assert(offsetof(gc_nursery_t, live_count) == 8216, "GcNurseryMid.live_count");
+_Static_assert(offsetof(gc_nursery_t, owned) == 8220, "GcNurseryMid.owned");
+_Static_assert(offsetof(gc_nursery_t, next) == 8224 && offsetof(gc_nursery_t, prev) == 8232 &&
+               offsetof(gc_nursery_t, raw_base) == 8240, "GcNurseryMid pointers");
+_Static_assert(offsetof(gc_nursery_t, line_mark_bits) == 8248, "GcNursery.line_mark_bits");
+_Static_assert(offsetof(gc_nursery_t, recycle_next) == 8504 && offsetof(gc_nursery_t, dirty_next) == 8512 &&
+               offsetof(gc_nursery_t, live_bytes) == 8520 && offsetof(gc_nursery_t, scan_line) == 8524 &&
+               offsetof(gc_nursery_t, any_marked) == 8526 && offsetof(gc_nursery_t, is_noscan) == 8527 &&
+               offsetof(gc_nursery_t, recyclable) == 8528 && offsetof(gc_nursery_t, dirty_since_scan) == 8529 &&
+               offsetof(gc_nursery_t, needs_sweep) == 8530 && offsetof(gc_nursery_t, in_dirty_list) == 8531 &&
+               offsetof(gc_nursery_t, pinned) == 8532 && offsetof(gc_nursery_t, evacuating) == 8533, "GcNurseryTail layout");
+
+_Static_assert(offsetof(gc_large_t, next) == 0 && offsetof(gc_large_t, prev) == 8 &&
+               offsetof(gc_large_t, map_size) == 16 && offsetof(gc_large_t, payload_words) == 24 &&
+               offsetof(gc_large_t, payload_ptr) == 32 && offsetof(gc_large_t, cards) == 40 &&
+               offsetof(gc_large_t, card_count) == 48 && offsetof(gc_large_t, card_queued) == 56 &&
+               offsetof(gc_large_t, card_all_dirty) == 57 && offsetof(gc_large_t, marked) == 58 &&
+               sizeof(gc_large_t) == 64, "GcLarge layout");
+_Static_assert(GC_LARGE_HDR_OFFSET == 80u && GC_LARGE_HDR_OFFSET < GC_MIN_OS_PAGE_SIZE,
+               "large object header offset must equal 80 and fit within 4 KB OS page");
+_Static_assert(sizeof(gc_large_range_t) == 24 && offsetof(gc_large_range_t, obj) == 16, "GcLargeRange layout");
+
 _Static_assert(offsetof(gc_thread_t, nursery) == 0, "inline TLAB assumes nursery at offset 0 of gc_thread_t");
 _Static_assert(offsetof(gc_thread_t, local_pages) == 8, "inline noscan slab assumes local_pages at offset 8 of gc_thread_t");
 _Static_assert(offsetof(gc_thread_t, root_start) == 504, "GcThreadMeta.root_start");
@@ -324,18 +511,27 @@ _Static_assert(sizeof(gc_thread_t) == 2144, "gc_thread_t total size");
 _Static_assert(offsetof(gc_scoped_ptr_array, payload) == 56, "ScopedPtrArray prefix size");
 _Static_assert(sizeof(struct sdr_scanned_region_slab) == 16408, "ScannedRegionSlab total size");
 _Static_assert(GC_NUM_CLASSES == 31u, "inline noscan slab assumes noscan buckets start at index 31");
-_Static_assert(offsetof(gc_page_t, free_cache) == 16, "inline noscan slab assumes free_cache at offset 16 of gc_page_t");
-_Static_assert(offsetof(gc_page_t, base) == 24, "inline noscan slab assumes base at offset 24 of gc_page_t");
-_Static_assert(offsetof(gc_page_t, slot_size) == 36, "inline noscan slab assumes slot_size at offset 36 of gc_page_t");
-_Static_assert(offsetof(gc_page_t, free_word_idx) == 40, "inline noscan slab assumes free_word_idx at offset 40 of gc_page_t");
-_Static_assert(offsetof(gc_page_t, alloc_bits) == 48, "inline noscan slab assumes alloc_bits at offset 48 of gc_page_t");
-_Static_assert(offsetof(gc_nursery_t, cur) == 0, "inline TLAB assumes cur at offset 0 of gc_nursery_t");
-_Static_assert(offsetof(gc_nursery_t, end) == 8, "inline TLAB assumes end at offset 8 of gc_nursery_t");
-_Static_assert(offsetof(gc_nursery_t, alloc_bits) == 24, "inline TLAB assumes alloc_bits at offset 24 of gc_nursery_t");
 _Static_assert(GC_NURSERY_SIZE == 262144u, "inline TLAB assumes 256 KB nursery (mask 262143)");
 _Static_assert(GC_NURSERY_MAX_BYTES == 512u, "emitInlineNurseryAlloc assumes 512-byte nursery cap");
 _Static_assert(SDR_REGION_NODE_WORDS == 40 && SDR_REGION_MASK_SHIFT == 8,
                "regionNodeHeader in src/codegen/ir.sdr assumes 40-word cap and shift 8");
+
+#ifndef SIDRA_GC_STRESS_DEFAULT
+#define SIDRA_GC_STRESS_DEFAULT 0u
+#endif
+#ifndef SIDRA_GC_STRESS_MAJOR_DEFAULT
+#define SIDRA_GC_STRESS_MAJOR_DEFAULT 5u
+#endif
+#ifndef SIDRA_GC_VERIFY_WB_DEFAULT
+#define SIDRA_GC_VERIFY_WB_DEFAULT 0
+#endif
+#ifndef SIDRA_GC_POISON_DEFAULT
+#define SIDRA_GC_POISON_DEFAULT 0
+#endif
+#define GC_POISON_BYTE 0xDE
+
+#define INC_MARK_DEFAULT_MIN_BYTES (4u * 1024u * 1024u)
+#define INC_MARK_DEFAULT_SLICE_US  4000u
 
 static sdr_mutex_t _gc_mu = SDR_MUTEX_INIT;
 static sdr_cond_t _stw_park_cv = SDR_COND_INIT;
@@ -346,231 +542,180 @@ extern _Thread_local gc_thread_t *__sdr_tls_thread;
 #define _threads_head ((gc_thread_t *)gc_aux_threads_head())
 #define _stw_in_progress (gc_aux_stw_is_in_progress_locked() != 0)
 
-/* Non-moving 256 KB aligned bump-pointer nurseries + O(1) inline metadata & 2-level 256 TB radix */
-static gc_nursery_t *_nurseries_head = NULL;
-static gc_nursery_t *_dirty_nurseries = NULL;      /* Owned / recently-mutated nurseries scanned in O(dirty) on Minor GC */
-static gc_nursery_t *_recyclable_low_util = NULL;  /* <50% live: reused first for maximum hole yield */
-static gc_nursery_t *_recyclable_high_util = NULL; /* >=50% live: reused after low-util nurseries */
-static gc_nursery_t *_unswept_nurseries_low = NULL;  /* Major-marked <50% nurseries awaiting lazy sweep */
-static gc_nursery_t *_unswept_nurseries_high = NULL; /* Major-marked >=50% nurseries awaiting lazy sweep */
-static gc_nursery_t *_pending_unmap_nurseries = NULL; /* Dead nurseries awaiting munmap outside STW & _gc_mu */
-static size_t _ema_nursery_obj_bytes = 64u;        /* Self-calibrating avg nursery object size for fast count */
-static size_t _major_marked_nursery_bytes = 0;     /* Exact total bytes of nursery objects marked in current Major */
-static size_t _major_marked_nursery_objs = 0;      /* Exact total count of nursery objects marked in current Major */
-static size_t _unswept_nursery_exact_bytes = 0;    /* Exact remaining live bytes across all still-unswept nurseries */
-static size_t _unswept_nursery_retired_bytes = 0;  /* Aggregate 256 KB footprint of still-unswept nurseries */
-static size_t _clean_nursery_live_bytes = 0;       /* Exact live bytes across clean unowned (recyclable + retired) nurseries */
-static size_t _clean_nursery_scannable_bytes = 0;  /* Exact scannable live bytes across clean unowned nurseries */
-static size_t _clean_nursery_retired_bytes = 0;    /* Aggregate 256 KB footprint of clean retired nurseries */
-static gc_nursery_t *_free_nurseries = NULL;
-static size_t _free_nursery_count = 0;
-static size_t _free_nursery_limit = 16u;
-static gc_nursery_t **_nursery_table = NULL;
-static size_t _nursery_table_cap = 0;
-static size_t _nursery_table_mask = 0;
-static size_t _nursery_count = 0;
-static uintptr_t _min_nursery_addr = UINTPTR_MAX;
-static uintptr_t _max_nursery_addr = 0;
-static uint64_t *_nursery_radix[GC_NURSERY_RADIX_L1_SIZE];
+/* Statically initialized core GC state shared across C marking engine and `runtime/gc.sdr` */
+static gc_core_state_t __sdr_gc_core = {
+    .words_to_class = _words_to_class,
+    .class_inv_mul = _class_inv_mul,
+    .unswept_pages = _unswept_pages,
+    .full_pages = _full_pages,
+    .large_cache_buckets = _large_cache_buckets,
+    .nursery_radix = _nursery_radix,
+    .free_nursery_limit = 16u,
+    .min_nursery_addr = UINTPTR_MAX,
+    .ema_nursery_obj_bytes = 64u,
+    .min_chunk_addr = UINTPTR_MAX,
+    .min_large_addr = UINTPTR_MAX,
+    .large_cache_limit_bytes = LARGE_CACHE_DEFAULT_TOTAL_BYTES,
+    .gc_percent = GC_DEFAULT_PERCENT,
+    .gc_threshold_bytes = 2u * 1024u * 1024u,
+    .major_threshold_bytes = 8u * 1024u * 1024u,
+    .init_threshold_bytes = 2u * 1024u * 1024u,
+    .gc_stress_interval = SIDRA_GC_STRESS_DEFAULT,
+    .gc_stress_major_every = SIDRA_GC_STRESS_MAJOR_DEFAULT,
+    .inc_mark_min_bytes = INC_MARK_DEFAULT_MIN_BYTES,
+    .inc_slice_us = INC_MARK_DEFAULT_SLICE_US,
+    .cmark_assist_bytes_step = 2u * 1024u * 1024u,
+    .gc_epoch = 1u,
+    .gc_verify_wb = (SIDRA_GC_VERIFY_WB_DEFAULT != 0) ? 1 : 0,
+    .gc_poison_reclaimed = (SIDRA_GC_POISON_DEFAULT != 0) ? 1 : 0,
+};
 
-/* Aligned 4 MB chunks + O(1) direct bitset lookup + open-addressing hash table fallback */
-static gc_chunk_t *_chunks_head = NULL;
-static gc_chunk_t **_chunk_table = NULL;
-static size_t _chunk_table_cap = 0;
-static size_t _chunk_table_mask = 0;
-static size_t _chunk_count = 0;
-static uintptr_t _min_chunk_addr = UINTPTR_MAX;
-static uintptr_t _max_chunk_addr = 0;
-static uint64_t *_chunk_bitset = NULL;
-static uintptr_t _chunk_bitset_base = 0;
-static size_t _chunk_bitset_bits = 0;
+/* Aliases mapping legacy global names onto `__sdr_gc_core` (zero overhead in marking engine) */
+#define _nurseries_head (__sdr_gc_core.nurseries_head)
+#define _dirty_nurseries (__sdr_gc_core.dirty_nurseries)
+#define _recyclable_low_util (__sdr_gc_core.recyclable_low_util)
+#define _recyclable_high_util (__sdr_gc_core.recyclable_high_util)
+#define _unswept_nurseries_low (__sdr_gc_core.unswept_nurseries_low)
+#define _unswept_nurseries_high (__sdr_gc_core.unswept_nurseries_high)
+#define _pending_unmap_nurseries (__sdr_gc_core.pending_unmap_nurseries)
+#define _free_nurseries (__sdr_gc_core.free_nurseries)
+#define _free_nursery_count (__sdr_gc_core.free_nursery_count)
+#define _free_nursery_limit (__sdr_gc_core.free_nursery_limit)
+#define _nursery_table (__sdr_gc_core.nursery_table)
+#define _nursery_table_cap (__sdr_gc_core.nursery_table_cap)
+#define _nursery_table_mask (__sdr_gc_core.nursery_table_mask)
+#define _nursery_count (__sdr_gc_core.nursery_count)
+#define _min_nursery_addr (__sdr_gc_core.min_nursery_addr)
+#define _max_nursery_addr (__sdr_gc_core.max_nursery_addr)
+#define _ema_nursery_obj_bytes (__sdr_gc_core.ema_nursery_obj_bytes)
+#define _unswept_nursery_exact_bytes (__sdr_gc_core.unswept_nursery_exact_bytes)
+#define _unswept_nursery_retired_bytes (__sdr_gc_core.unswept_nursery_retired_bytes)
+#define _clean_nursery_live_bytes (__sdr_gc_core.clean_nursery_live_bytes)
+#define _clean_nursery_scannable_bytes (__sdr_gc_core.clean_nursery_scannable_bytes)
+#define _clean_nursery_retired_bytes (__sdr_gc_core.clean_nursery_retired_bytes)
 
-/* Page lists (0..30 = ptr slabs, 31..61 = noscan leaf slabs) */
-static gc_page_t *_free_pages = NULL;
-static size_t _free_page_count = 0;
-static gc_page_t *_unswept_pages[GC_SLAB_BUCKETS];
-static gc_page_t *_full_pages[GC_SLAB_BUCKETS];
-static size_t _last_active_threads = 1;
+#define _chunks_head (__sdr_gc_core.chunks_head)
+#define _chunk_table (__sdr_gc_core.chunk_table)
+#define _chunk_table_cap (__sdr_gc_core.chunk_table_cap)
+#define _chunk_table_mask (__sdr_gc_core.chunk_table_mask)
+#define _chunk_count (__sdr_gc_core.chunk_count)
+#define _min_chunk_addr (__sdr_gc_core.min_chunk_addr)
+#define _max_chunk_addr (__sdr_gc_core.max_chunk_addr)
+#define _chunk_bitset (__sdr_gc_core.chunk_bitset)
+#define _chunk_bitset_base (__sdr_gc_core.chunk_bitset_base)
+#define _chunk_bitset_bits (__sdr_gc_core.chunk_bitset_bits)
+#define _free_pages (__sdr_gc_core.free_pages)
+#define _free_page_count (__sdr_gc_core.free_page_count)
+
+#define _large_head (__sdr_gc_core.large_head)
+#define _large_table (__sdr_gc_core.large_table)
+#define _large_table_cap (__sdr_gc_core.large_table_cap)
+#define _large_table_mask (__sdr_gc_core.large_table_mask)
+#define _large_count (__sdr_gc_core.large_count)
+#define _large_total_bytes (__sdr_gc_core.large_total_bytes)
+#define _min_large_addr (__sdr_gc_core.min_large_addr)
+#define _max_large_addr (__sdr_gc_core.max_large_addr)
+#define _large_ranges (__sdr_gc_core.large_ranges)
+#define _large_ranges_cap (__sdr_gc_core.large_ranges_cap)
+#define _large_ranges_len (__sdr_gc_core.large_ranges_len)
+#define _large_ranges_ready (__sdr_gc_core.large_ranges_ready)
+#define _large_cache_bytes (__sdr_gc_core.large_cache_bytes)
+#define _large_cache_limit_bytes (__sdr_gc_core.large_cache_limit_bytes)
+#define _soft_mem_limit_bytes (__sdr_gc_core.soft_mem_limit_bytes)
+
+#define _minor_collections (__sdr_gc_core.minor_collections)
+#define _major_collections (__sdr_gc_core.major_collections)
+#define _consecutive_minors (__sdr_gc_core.consecutive_minors)
+#define _bytes_alloc_since_gc (__sdr_gc_core.bytes_alloc_since_gc)
+#define _gc_percent (__sdr_gc_core.gc_percent)
+#define _gc_threshold_bytes (__sdr_gc_core.gc_threshold_bytes)
+#define _major_threshold_bytes (__sdr_gc_core.major_threshold_bytes)
+#define _init_threshold_bytes (__sdr_gc_core.init_threshold_bytes)
+#define _last_live_bytes (__sdr_gc_core.last_live_bytes)
+#define _last_scannable_live_bytes (__sdr_gc_core.last_scannable_live_bytes)
+#define _wb_verify_count (__sdr_gc_core.wb_verify_count)
+#define _gc_stress_interval (__sdr_gc_core.gc_stress_interval)
+#define _gc_stress_major_every (__sdr_gc_core.gc_stress_major_every)
+#define _gc_stress_alloc_count (__sdr_gc_core.gc_stress_alloc_count)
+#define _pmark_configured_threads (__sdr_gc_core.pmark_configured_threads)
+#define _parallel_minor_mark_count (__sdr_gc_core.parallel_minor_mark_count)
+#define _parallel_minor_sweep_count (__sdr_gc_core.parallel_minor_sweep_count)
+#define _inc_mark_min_bytes (__sdr_gc_core.inc_mark_min_bytes)
+#define _inc_slice_us (__sdr_gc_core.inc_slice_us)
+#define _inc_slice_objects (__sdr_gc_core.inc_slice_objects)
+#define _inc_slice_count (__sdr_gc_core.inc_slice_count)
+#define _inc_cycle_start_live (__sdr_gc_core.inc_cycle_start_live)
+#define _conc_mark_cycles (__sdr_gc_core.conc_mark_cycles)
+#define _conc_mark_aborted (__sdr_gc_core.conc_mark_aborted)
+#define _cmark_active_assisters (__sdr_gc_core.cmark_active_assisters)
+#define _cmark_assist_stw_yields (__sdr_gc_core.cmark_assist_stw_yields)
+#define _cmark_assist_bytes_step (__sdr_gc_core.cmark_assist_bytes_step)
+#define _cmark_next_assist_bytes (__sdr_gc_core.cmark_next_assist_bytes)
+#define _evac_nurseries_reclaimed (__sdr_gc_core.evac_nurseries_reclaimed)
+#define _evac_objects_moved (__sdr_gc_core.evac_objects_moved)
+#define _evac_parallel_fixups (__sdr_gc_core.evac_parallel_fixups)
+#define _evac_async_unmaps (__sdr_gc_core.evac_async_unmaps)
+
+#define _gc_epoch (__sdr_gc_core.gc_epoch)
+#define _generational_enabled (__sdr_gc_core.generational_enabled)
+#define _gc_heap_inited (__sdr_gc_core.gc_heap_inited)
+#define _thresholds_custom (__sdr_gc_core.thresholds_custom)
+#define _inc_mark_active (__sdr_gc_core.inc_mark_active)
+#define _gc_mark_bits_dirty (__sdr_gc_core.gc_mark_bits_dirty)
+#define _conc_mark_running (__sdr_gc_core.conc_mark_running)
+#define _conc_mark_done (__sdr_gc_core.conc_mark_done)
+#define _gc_conc_mark_enabled (__sdr_gc_core.gc_conc_mark_enabled)
+#define _gc_conc_mark_disabled (__sdr_gc_core.gc_conc_mark_disabled)
+#define _gc_legacy_module_seen (__sdr_gc_core.gc_legacy_module_seen)
+#define _gc_legacy_drained (__sdr_gc_core.gc_legacy_drained)
+#define _gc_verify_wb (__sdr_gc_core.gc_verify_wb)
+#define _gc_poison_reclaimed (__sdr_gc_core.gc_poison_reclaimed)
+#define _gc_stats_enabled (__sdr_gc_core.gc_stats_enabled)
+#define _gc_stats_verbose (__sdr_gc_core.gc_stats_verbose)
+#define _gc_stats_pauses (__sdr_gc_core.gc_stats_pauses)
+#define _gc_evac_disabled (__sdr_gc_core.gc_evac_disabled)
+#define _gc_evac_always (__sdr_gc_core.gc_evac_always)
 
 static inline size_t slab_bucket(size_t cls, bool noscan)
 {
     return noscan ? (cls + GC_NUM_CLASSES) : cls;
 }
 
-/* Large objects (> 4096 B) + O(1) hash table keyed by payload_ptr */
-typedef struct {
-    uintptr_t start;
-    uintptr_t end;
-    gc_large_t *obj;
-} gc_large_range_t;
-
-static gc_large_t *_large_head = NULL;
-static gc_large_t **_large_table = NULL;
-static size_t _large_table_cap = 0;
-static size_t _large_table_mask = 0;
-static size_t _large_count = 0;
-static size_t _large_total_bytes = 0;
-static gc_large_range_t *_large_ranges = NULL;
-static size_t _large_ranges_cap = 0;
-static size_t _large_ranges_len = 0;
-static bool _large_ranges_ready = false;
-
-static int cmp_large_range(const void *a, const void *b)
+static inline size_t gc_budget_add(size_t a, size_t b)
 {
-    uintptr_t sa = ((const gc_large_range_t *)a)->start;
-    uintptr_t sb = ((const gc_large_range_t *)b)->start;
-    return (sa < sb) ? -1 : ((sa > sb) ? 1 : 0);
+    return gc_core_budget_add(a, b);
 }
 
-static gc_large_t *find_large_obj_interior_locked(uintptr_t candidate)
+static inline size_t gc_budget_mul_pct(size_t base, size_t pct)
 {
-    if (_large_count <= 8) {
-        for (gc_large_t *cur = _large_head; cur != NULL; cur = cur->next) {
-            if (candidate >= cur->payload_ptr &&
-                candidate < cur->payload_ptr + cur->payload_words * WORD_SIZE) {
-                return cur;
-            }
-        }
-        return NULL;
-    }
-    if (!_large_ranges_ready) {
-        if (_large_ranges_cap < _large_count) {
-            size_t ncap = _large_count + (_large_count >> 1) + 16u;
-            gc_large_range_t *nr = (gc_large_range_t *)realloc(_large_ranges, ncap * sizeof(gc_large_range_t));
-            if (nr == NULL) {
-                for (gc_large_t *cur = _large_head; cur != NULL; cur = cur->next) {
-                    if (candidate >= cur->payload_ptr &&
-                        candidate < cur->payload_ptr + cur->payload_words * WORD_SIZE) {
-                        return cur;
-                    }
-                }
-                return NULL;
-            }
-            _large_ranges = nr;
-            _large_ranges_cap = ncap;
-        }
-        size_t n = 0;
-        for (gc_large_t *cur = _large_head; cur != NULL; cur = cur->next) {
-            _large_ranges[n].start = cur->payload_ptr;
-            _large_ranges[n].end = cur->payload_ptr + cur->payload_words * WORD_SIZE;
-            _large_ranges[n].obj = cur;
-            n++;
-        }
-        qsort(_large_ranges, n, sizeof(gc_large_range_t), cmp_large_range);
-        _large_ranges_len = n;
-        _large_ranges_ready = true;
-    }
-    size_t lo = 0, hi = _large_ranges_len;
-    while (lo < hi) {
-        size_t mid = lo + ((hi - lo) >> 1);
-        if (_large_ranges[mid].start <= candidate) {
-            lo = mid + 1u;
-        } else {
-            hi = mid;
-        }
-    }
-    if (lo > 0) {
-        const gc_large_range_t *r = &_large_ranges[lo - 1u];
-        if (candidate >= r->start && candidate < r->end) {
-            return r->obj;
-        }
-    }
-    return NULL;
+    return gc_core_budget_mul_pct(base, pct);
 }
 
-/* Size-classed span cache for medium-large blocks (<= 1 MB, default 16 MB cap; tightened <= 8 MB by gc_set_mem_limit; drained by gc_trim) */
-#define LARGE_CACHE_MAX_BYTES            (1024u * 1024u)
-#define LARGE_CACHE_BUCKETS              (LARGE_CACHE_MAX_BYTES / GC_PAGE_SIZE)
-#define LARGE_CACHE_DEFAULT_TOTAL_BYTES  (16u * 1024u * 1024u)
-#define LARGE_CACHE_MEM_LIMIT_MAX_BYTES  (8u * 1024u * 1024u)
-static void *_large_cache_buckets[LARGE_CACHE_BUCKETS];
-static size_t _large_cache_bytes = 0;
-static size_t _large_cache_limit_bytes = LARGE_CACHE_DEFAULT_TOTAL_BYTES;
-static size_t _soft_mem_limit_bytes = 0; /* 0 = unlimited (proportional GOGC=100 growth) */
-
-static void drain_large_cache_locked(void)
+static inline size_t compute_inc_slice_trigger_locked(size_t effective_live)
 {
-    for (size_t b = 0; b < LARGE_CACHE_BUCKETS; b++) {
-        size_t msz = (b + 1u) * GC_PAGE_SIZE;
-        void *p = _large_cache_buckets[b];
-        _large_cache_buckets[b] = NULL;
-        while (p != NULL) {
-            void *next = *(void **)p;
-            gc_vm_free_pages(p, msz);
-            p = next;
-        }
-    }
-    _large_cache_bytes = 0;
+    return gc_core_compute_inc_slice_trigger_locked(effective_live);
 }
 
-static size_t _evac_async_unmaps = 0;
-
-static inline bool gc_has_deferred_work_to_drain(void)
+static inline size_t inc_cycle_max_budget_locked(void)
 {
-    return __atomic_load_n(&_pending_unmap_nurseries, __ATOMIC_ACQUIRE) != NULL
-        || gc_aux_has_pending_cleanups() != 0;
+    return gc_core_inc_cycle_max_budget_locked();
 }
 
-static void drain_pending_unmap_nurseries_sync_locked(void)
+static inline const gc_type_desc_t *gc_get_type_desc(uint32_t did)
 {
-    gc_nursery_t *unmap_list = _pending_unmap_nurseries;
-    __atomic_store_n(&_pending_unmap_nurseries, NULL, __ATOMIC_RELEASE);
-    while (unmap_list != NULL) {
-        gc_nursery_t *next = unmap_list->recycle_next;
-        void *base_ptr = (void *)unmap_list->base;
-        void *raw_ptr = unmap_list->raw_base;
-        gc_vm_free_aligned(base_ptr, raw_ptr, GC_NURSERY_SIZE);
-        unmap_list = next;
-    }
+    return gc_aux_get_type_desc(did);
 }
 
-static void gc_drain_cleanups_unlocked(void)
-{
-    if (__builtin_expect(
-            __atomic_load_n(&_pending_unmap_nurseries, __ATOMIC_ACQUIRE) != NULL, 0)) {
-        sdr_mutex_lock(&_gc_mu);
-        gc_nursery_t *unmap_list = _pending_unmap_nurseries;
-        __atomic_store_n(&_pending_unmap_nurseries, NULL, __ATOMIC_RELEASE);
-        sdr_mutex_unlock(&_gc_mu);
-
-        while (unmap_list != NULL) {
-            gc_nursery_t *next = unmap_list->recycle_next;
-            void *base_ptr = (void *)unmap_list->base;
-            void *raw_ptr = unmap_list->raw_base;
-            gc_vm_free_aligned(base_ptr, raw_ptr, GC_NURSERY_SIZE);
-            __atomic_fetch_add(&_evac_async_unmaps, 1u, __ATOMIC_RELAXED);
-            unmap_list = next;
-        }
-    }
-    gc_aux_drain_cleanups_unlocked();
-}
-static uintptr_t _min_large_addr = UINTPTR_MAX;
-static uintptr_t _max_large_addr = 0;
-
-/* Collection accounting & two-knob feedback Pacer (`gc_percent` + `mem_limit`) */
-static bool _generational_enabled = false;
-static uint32_t _gc_epoch = 1;
-static size_t _minor_collections = 0;
-static size_t _major_collections = 0;
-static size_t _consecutive_minors = 0;
-static size_t _bytes_alloc_since_gc = 0;
-static size_t _gc_percent = GC_DEFAULT_PERCENT;
-static size_t _gc_threshold_bytes = 2u * 1024u * 1024u;
-static size_t _major_threshold_bytes = 8u * 1024u * 1024u;
-static size_t _last_live_bytes = 0;
-static size_t _last_scannable_live_bytes = 0;
+/* Marking, evacuation & STW-collection local state (migrating in Phase 3D) */
+static size_t _major_marked_nursery_bytes = 0;
+static size_t _major_marked_nursery_objs = 0;
+static size_t _last_active_threads = 1;
 static size_t _last_major_live_bytes = 0;
 static size_t _last_major_retired_nursery_bytes = 0;
 static size_t _old_bytes_grown_since_major = 0;
 static size_t _alloc_bytes_since_major = 0;
-static size_t _init_threshold_bytes = 2u * 1024u * 1024u;
 static double _ema_minor_survival = 0.25;
-static bool _gc_heap_inited = false;
 static bool _gc_minor_in_progress = false;
-static bool _thresholds_custom = false;
-static bool _gc_stats_enabled = false;
-static bool _gc_stats_verbose = false;
-static bool _gc_stats_pauses = false;
 static uint64_t _total_stw_ns = 0;
 static uint64_t _max_stw_ns = 0;
 static uint64_t _stw_park_ns = 0;
@@ -586,46 +731,9 @@ static uint64_t _stw_minor_ns = 0;
 static uint64_t _stw_major_ns = 0;
 static uint64_t _stw_evac_ns = 0;
 static size_t _evac_cycles = 0;
-static size_t _evac_nurseries_reclaimed = 0;
-static size_t _evac_objects_moved = 0;
 static size_t _evac_bytes_moved = 0;
-static size_t _evac_parallel_fixups = 0;
-static bool _gc_evac_disabled = false;
-static bool _gc_evac_always = false;
 static int32_t _major_saw_conservative = 0;
 static bool _inc_cycle_was_incremental = false;
-
-/* Adversarial GC stress, reclaimed-memory poisoning (0xDE), and write-barrier shadow verifier */
-#ifndef SIDRA_GC_STRESS_DEFAULT
-#define SIDRA_GC_STRESS_DEFAULT 0u
-#endif
-#ifndef SIDRA_GC_STRESS_MAJOR_DEFAULT
-#define SIDRA_GC_STRESS_MAJOR_DEFAULT 5u
-#endif
-#ifndef SIDRA_GC_VERIFY_WB_DEFAULT
-#define SIDRA_GC_VERIFY_WB_DEFAULT 0
-#endif
-#ifndef SIDRA_GC_POISON_DEFAULT
-#define SIDRA_GC_POISON_DEFAULT 0
-#endif
-#define GC_POISON_BYTE 0xDE
-
-static size_t _gc_stress_interval = SIDRA_GC_STRESS_DEFAULT;
-static size_t _gc_stress_major_every = SIDRA_GC_STRESS_MAJOR_DEFAULT;
-static size_t _gc_stress_alloc_count = 0;
-static bool _gc_verify_wb = (SIDRA_GC_VERIFY_WB_DEFAULT != 0);
-static bool _gc_poison_reclaimed = (SIDRA_GC_POISON_DEFAULT != 0);
-static size_t _wb_verify_count = 0;
-
-static inline uint32_t gc_ensure_type_desc_id(gc_type_desc_t *desc)
-{
-    return gc_aux_ensure_type_desc_id(desc);
-}
-
-static inline const gc_type_desc_t *gc_get_type_desc(uint32_t did)
-{
-    return gc_aux_get_type_desc(did);
-}
 
 /* Orphaned remset entries from detached threads */
 static uintptr_t *_orphan_remset = NULL;
@@ -650,12 +758,13 @@ static size_t _mark_stack_cap = 0;
 
 typedef enum {
     PWORK_MARK = 0,
-    PWORK_NURSERY_SWEEP = 1,
-    PWORK_NURSERY_COUNT = 2,
-    PWORK_MARK_MINOR = 3,
-    PWORK_NURSERY_MINOR_SWEEP = 4,
-    PWORK_EVAC_FIXUP_NURSERIES = 5,
-    PWORK_CONC_MARK = 6,
+    PWORK_MARK_MINOR = 1,
+    PWORK_CONC_MARK = 2,
+    PWORK_NURSERY_SWEEP = 3,
+    PWORK_NURSERY_COUNT = 4,
+    PWORK_NURSERY_MINOR_SWEEP = 5,
+    PWORK_EVAC_FIXUP_NURSERIES = 6,
+    PWORK_SHUTDOWN = 7,
 } pwork_mode_t;
 
 typedef struct pmark_packet_t {
@@ -673,13 +782,10 @@ static pmark_packet_t *_pmark_free = NULL;
 static size_t _pmark_free_count = 0;
 static bool _pmark_parallel_active = false;
 static bool _pmark_pool_inited = false;
-static size_t _pmark_configured_threads = 0; /* 0 = auto (min(num_cpu, PMARK_MAX_WORKERS)) */
 static size_t _pmark_worker_count = 0;       /* background helper threads (total - 1) */
 static size_t _pmark_total_workers = 1;
 static size_t _pmark_idle_workers = 0;
 static size_t _pmark_workers_done = 0;
-static size_t _parallel_minor_mark_count = 0;
-static size_t _parallel_minor_sweep_count = 0;
 static uint64_t _pmark_epoch = 0;
 static bool _pmark_finished = false;
 static pwork_mode_t _pwork_mode = PWORK_MARK;
@@ -693,18 +799,9 @@ static uintptr_t _pevac_span = 0;
 static const uint64_t *_pevac_bmap = NULL;
 
 /* ---- Incremental STW-Sliced Tri-Color Major Mark ---- */
-#define INC_MARK_DEFAULT_MIN_BYTES (4u * 1024u * 1024u)
-#define INC_MARK_DEFAULT_SLICE_US  4000u
-
-static bool _inc_mark_active = false;
 static bool _inc_use_workers = false;
-static size_t _inc_mark_min_bytes = INC_MARK_DEFAULT_MIN_BYTES;
-static uint64_t _inc_slice_us = INC_MARK_DEFAULT_SLICE_US;
-static size_t _inc_slice_objects = 0;
-static size_t _inc_slice_count = 0;
 static size_t _inc_cycle_slices = 0;
 static size_t _inc_alloc_bytes_in_cycle = 0;
-static size_t _inc_cycle_start_live = 0;
 static size_t _inc_slice_trigger_bytes = 512u * 1024u;
 static uint64_t _pmark_slice_deadline_ns = 0;
 static size_t _pmark_slice_obj_limit = 0;
@@ -726,20 +823,7 @@ typedef struct {
 
 _Static_assert(GC_PAGES_PER_CHUNK <= 256u, "cmark_chunk_entry_t.inuse_mask assumes <= 256 pages/chunk");
 
-static bool _gc_conc_mark_enabled = false;
-static bool _gc_legacy_module_seen = false;
-static int32_t _gc_legacy_drained = 0;
-static bool _gc_conc_mark_disabled = false;
 static bool _gc_shutting_down = false;
-static int32_t _gc_mark_bits_dirty = 0;
-static bool _conc_mark_running = false;
-static int32_t _conc_mark_done = 0;
-static size_t _conc_mark_cycles = 0;
-static size_t _conc_mark_aborted = 0;
-static size_t _cmark_active_assisters = 0;
-static size_t _cmark_assist_stw_yields = 0;
-static size_t _cmark_assist_bytes_step = 2u * 1024u * 1024u;
-static size_t _cmark_next_assist_bytes = 0;
 
 /* Immutable pre-Initial-Mark metadata snapshot (100% read-only while PWORK_CONC_MARK runs) */
 static uintptr_t _cmark_nurs_base = 0;
@@ -771,9 +855,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major);
 static void cmark_stop_and_join_locked(void);
 static void cmark_free_snapshot_locked(void);
 static bool mark_candidate_ptr(uintptr_t payload_ptr);
-static size_t gc_budget_add(size_t a, size_t b);
 static void nursery_scan_lines_and_sweep(gc_nursery_t *n, bool do_madvise);
-
 static void cmark_assist_unlocked(bool until_done, size_t work_limit);
 static void gc_atexit_shutdown(void);
 
@@ -848,424 +930,49 @@ static void gc_print_stats_atexit(void)
     }
 }
 
-static void init_size_tables_once(void)
-{
-    size_t c = 0;
-    for (size_t w = 0; w <= 512; w++) {
-        size_t bytes = w * WORD_SIZE;
-        while (c + 1 < GC_NUM_CLASSES && _class_slot_sizes[c] < bytes) {
-            c++;
-        }
-        _words_to_class[w] = (uint8_t)c;
-    }
-    for (size_t i = 0; i < GC_NUM_CLASSES; i++) {
-        uint64_t d = _class_slot_sizes[i];
-        _class_inv_mul[i] = (uint32_t)((((uint64_t)1 << 32) + d - 1) / d);
-    }
-
-    const char *env_stress = getenv("SIDRA_GC_STRESS");
-    if (env_stress != NULL && env_stress[0] != '\0') {
-        long long parsed = strtoll(env_stress, NULL, 10);
-        if (parsed > 0) {
-            _gc_stress_interval = (size_t)parsed;
-            _gc_verify_wb = true;
-            _gc_poison_reclaimed = true;
-        } else {
-            _gc_stress_interval = 0;
-        }
-    }
-    const char *env_stress_major = getenv("SIDRA_GC_STRESS_MAJOR");
-    if (env_stress_major != NULL && env_stress_major[0] != '\0') {
-        long long parsed = strtoll(env_stress_major, NULL, 10);
-        if (parsed >= 1) {
-            _gc_stress_major_every = (size_t)parsed;
-        }
-    }
-    const char *env_verify_wb = getenv("SIDRA_GC_VERIFY_WB");
-    if (env_verify_wb != NULL && env_verify_wb[0] != '\0') {
-        _gc_verify_wb = (strtoll(env_verify_wb, NULL, 10) != 0);
-    }
-    const char *env_poison = getenv("SIDRA_GC_POISON");
-    if (env_poison != NULL && env_poison[0] != '\0') {
-        _gc_poison_reclaimed = (strtoll(env_poison, NULL, 10) != 0);
-    }
-    const char *env_pct = getenv("SIDRA_GC_PERCENT");
-    if (env_pct != NULL && env_pct[0] != '\0') {
-        long long parsed = strtoll(env_pct, NULL, 10);
-        if (parsed >= 0 && parsed <= 10000) {
-            _gc_percent = (size_t)parsed;
-        }
-    }
-    const char *env_limit = getenv("SIDRA_GC_MEM_LIMIT");
-    if (env_limit != NULL && env_limit[0] != '\0') {
-        long long parsed = strtoll(env_limit, NULL, 10);
-        if (parsed > 0) {
-            _soft_mem_limit_bytes = (size_t)parsed;
-        }
-    }
-    const char *env_stats = getenv("SIDRA_GC_STATS");
-    if (env_stats != NULL && env_stats[0] != '\0') {
-        long long sv = strtoll(env_stats, NULL, 10);
-        if (sv != 0) {
-            _gc_stats_enabled = true;
-            _gc_stats_verbose = (sv >= 2);
-            _gc_stats_pauses = (sv >= 3);
-            atexit(gc_print_stats_atexit);
-        }
-    }
-    const char *env_mthr = getenv("SIDRA_GC_MARK_THREADS");
-    if (env_mthr != NULL && env_mthr[0] != '\0') {
-        long long parsed = strtoll(env_mthr, NULL, 10);
-        if (parsed >= 1 && parsed <= 16) {
-            _pmark_configured_threads = (size_t)parsed;
-        }
-    }
-    const char *env_inc_min = getenv("SIDRA_GC_INC_MARK_MIN_BYTES");
-    if (env_inc_min != NULL && env_inc_min[0] != '\0') {
-        long long parsed = strtoll(env_inc_min, NULL, 10);
-        if (parsed >= 0) {
-            _inc_mark_min_bytes = (size_t)parsed;
-        }
-    }
-    const char *env_inc_us = getenv("SIDRA_GC_INC_SLICE_US");
-    if (env_inc_us != NULL && env_inc_us[0] != '\0') {
-        long long parsed = strtoll(env_inc_us, NULL, 10);
-        if (parsed >= 0) {
-            _inc_slice_us = (uint64_t)parsed;
-        }
-    }
-    const char *env_inc_objs = getenv("SIDRA_GC_INC_SLICE_OBJECTS");
-    if (env_inc_objs != NULL && env_inc_objs[0] != '\0') {
-        long long parsed = strtoll(env_inc_objs, NULL, 10);
-        if (parsed >= 0) {
-            _inc_slice_objects = (size_t)parsed;
-        }
-    }
-    const char *env_no_evac = getenv("SIDRA_GC_NO_EVAC");
-    if (env_no_evac != NULL && env_no_evac[0] != '\0') {
-        _gc_evac_disabled = (strtoll(env_no_evac, NULL, 10) != 0);
-    }
-    const char *env_evac_always = getenv("SIDRA_GC_EVAC_ALWAYS");
-    if (env_evac_always != NULL && env_evac_always[0] != '\0') {
-        _gc_evac_always = (strtoll(env_evac_always, NULL, 10) != 0);
-    }
-    const char *env_conc_mark = getenv("SIDRA_GC_CONC_MARK");
-    if (env_conc_mark != NULL && env_conc_mark[0] != '\0') {
-        long long v = strtoll(env_conc_mark, NULL, 10);
-        if (v == 0) {
-            _gc_conc_mark_disabled = true;
-        } else {
-            __atomic_store_n(&_gc_conc_mark_enabled, true, __ATOMIC_RELEASE);
-            _gc_conc_mark_disabled = false;
-        }
-    }
-    /* Registered after gc_print_stats_atexit so LIFO atexit joins concurrent workers before stats/teardown. */
-    atexit(gc_atexit_shutdown);
-}
-
-static inline void init_size_tables(void)
-{
-    sdr_once_run(&_tables_once, init_size_tables_once);
-}
-
+/* ---- Inline Hot-Path Lookups & Thin Forwarders to `runtime/gc.sdr` ---- */
 static inline size_t fast_slot_index(size_t off, uint8_t cls)
 {
     return (size_t)(((uint64_t)off * (uint64_t)_class_inv_mul[cls]) >> 32);
 }
 
-/* ---- Intrusive doubly-linked page list helpers ---- */
 static inline void page_list_push(gc_page_t **head, gc_page_t *p, uint8_t kind)
 {
-    p->prev = NULL;
-    p->next = *head;
-    if (*head != NULL) {
-        (*head)->prev = p;
-    }
-    *head = p;
-    p->list_kind = kind;
-}
-
-static inline void page_list_remove(gc_page_t **head, gc_page_t *p)
-{
-    if (p->prev != NULL) {
-        p->prev->next = p->next;
-    } else if (*head == p) {
-        *head = p->next;
-    }
-    if (p->next != NULL) {
-        p->next->prev = p->prev;
-    }
-    p->prev = NULL;
-    p->next = NULL;
-    p->list_kind = PAGE_LIST_NONE;
+    gc_core_page_list_push(head, p, (int32_t)kind);
 }
 
 static inline gc_page_t *page_list_pop(gc_page_t **head)
 {
     gc_page_t *p = *head;
     if (p != NULL) {
-        page_list_remove(head, p);
+        gc_core_page_list_remove(head, p);
     }
     return p;
 }
 
-static size_t _gc_os_page_size = 0;
-
-static inline size_t gc_get_os_page_size(void)
+static inline void lazy_sweep_page(gc_page_t *p)
 {
-    size_t ps = __atomic_load_n(&_gc_os_page_size, __ATOMIC_RELAXED);
-    if (__builtin_expect(ps != 0, 1)) return ps;
-#if defined(_WIN32)
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    ps = (size_t)si.dwPageSize;
-#else
-    long v = sysconf(_SC_PAGESIZE);
-    ps = (v > 0) ? (size_t)v : 4096u;
-#endif
-    if (ps < 4096u || (ps & (ps - 1u)) != 0u) ps = 4096u;
-    __atomic_store_n(&_gc_os_page_size, ps, __ATOMIC_RELAXED);
-    return ps;
+    gc_core_lazy_sweep_page(p);
 }
 
 static inline void release_page_memory(void *addr, size_t len)
 {
-    /* Round start UP and end DOWN to host OS base page size so 64 KiB-page Linux kernels
-     * never round a dead 16 KiB GC page's madvise length up into adjacent live objects. */
-    size_t ps = gc_get_os_page_size();
-    uintptr_t raw_start = (uintptr_t)addr;
-    uintptr_t raw_end = raw_start + len;
-    if (raw_end < raw_start) return;
-    uintptr_t aligned_start = (raw_start + (ps - 1u)) & ~(uintptr_t)(ps - 1u);
-    uintptr_t aligned_end = raw_end & ~(uintptr_t)(ps - 1u);
-    if (aligned_end <= aligned_start) return;
-    void *a = (void *)aligned_start;
-    size_t n = (size_t)(aligned_end - aligned_start);
-#if defined(_WIN32)
-    VirtualAlloc(a, n, MEM_RESET, PAGE_READWRITE);
-#elif defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
-    /* Under an explicit soft memory limit (e.g. iOS 30-50 MB extension cap), use MADV_DONTNEED
-     * so phys_footprint drops promptly; otherwise MADV_FREE_REUSABLE avoids page-fault overhead. */
-    madvise(a, n, (_soft_mem_limit_bytes > 0) ? MADV_DONTNEED : MADV_FREE_REUSABLE);
-#elif defined(__APPLE__) && defined(MADV_FREE)
-    madvise(a, n, (_soft_mem_limit_bytes > 0) ? MADV_DONTNEED : MADV_FREE);
-#elif defined(MADV_DONTNEED)
-    madvise(a, n, MADV_DONTNEED);
-#else
-    (void)a;
-    (void)n;
-#endif
+    sdr_os_vm_release_pages(addr, len, _soft_mem_limit_bytes > 0 ? 1 : 0);
 }
 
-/* ---- O(1) Chunk Hash Table ---- */
-/* Generic open-addressed Fibonacci pointer hash table core (grow/insert/remove) */
-#define GC_DEFINE_PTR_TABLE_CORE(prefix, entry_t, key_field, shift_expr, init_cap, arr_var, cap_var, mask_var, count_var, oom_label) \
-static inline size_t prefix##_hash(uintptr_t key, size_t mask) {                                  \
-    return (size_t)((key >> (shift_expr)) * 11400714819323198485ULL) & mask;                      \
-}                                                                                                 \
-static void prefix##_table_grow_locked(void) {                                                    \
-    size_t new_cap = ((cap_var) == 0) ? (init_cap) : ((cap_var) * 2);                             \
-    size_t new_mask = new_cap - 1;                                                                \
-    entry_t **nt = (entry_t **)calloc(new_cap, sizeof(entry_t *));                                \
-    if (nt == NULL) {                                                                             \
-        fprintf(stderr, "GC " oom_label " table allocation failed\n");                            \
-        abort();                                                                                  \
-    }                                                                                             \
-    for (size_t i = 0; i < (cap_var); i++) {                                                      \
-        entry_t *e = (arr_var)[i];                                                                \
-        if (e != NULL) {                                                                          \
-            size_t h = prefix##_hash(e->key_field, new_mask);                                     \
-            while (nt[h] != NULL) h = (h + 1) & new_mask;                                         \
-            nt[h] = e;                                                                            \
-        }                                                                                         \
-    }                                                                                             \
-    free(arr_var);                                                                                \
-    (arr_var) = nt;                                                                               \
-    (cap_var) = new_cap;                                                                          \
-    (mask_var) = new_mask;                                                                        \
-}                                                                                                 \
-static void prefix##_table_insert_core_locked(entry_t *e) {                                       \
-    if ((count_var) * 2 >= (cap_var)) prefix##_table_grow_locked();                               \
-    size_t h = prefix##_hash(e->key_field, (mask_var));                                           \
-    while ((arr_var)[h] != NULL) h = (h + 1) & (mask_var);                                        \
-    (arr_var)[h] = e;                                                                             \
-    (count_var)++;                                                                                \
-}                                                                                                 \
-static void prefix##_table_remove_core_locked(entry_t *e) {                                       \
-    if ((arr_var) == NULL || (count_var) == 0) return;                                            \
-    size_t mask = (mask_var);                                                                     \
-    size_t h = prefix##_hash(e->key_field, mask);                                                 \
-    while ((arr_var)[h] != NULL) {                                                                \
-        if ((arr_var)[h] == e) {                                                                  \
-            size_t cur = h;                                                                       \
-            size_t next = (cur + 1) & mask;                                                       \
-            while ((arr_var)[next] != NULL) {                                                     \
-                size_t ideal = prefix##_hash((arr_var)[next]->key_field, mask);                   \
-                if (((next - ideal) & mask) >= ((next - cur) & mask)) {                           \
-                    (arr_var)[cur] = (arr_var)[next];                                             \
-                    cur = next;                                                                   \
-                }                                                                                 \
-                next = (next + 1) & mask;                                                         \
-            }                                                                                     \
-            (arr_var)[cur] = NULL;                                                                \
-            (count_var)--;                                                                        \
-            return;                                                                               \
-        }                                                                                         \
-        h = (h + 1) & mask;                                                                       \
-    }                                                                                             \
-}
-
-GC_DEFINE_PTR_TABLE_CORE(chunk, gc_chunk_t, base, GC_CHUNK_SHIFT, 1024,
-    _chunk_table, _chunk_table_cap, _chunk_table_mask, _chunk_count, "chunk")
-
-static void chunk_bitset_rebuild_locked(void)
+static inline size_t gc_ptr_hash(uintptr_t key, unsigned shift, size_t mask)
 {
-    if (_chunk_count == 0 || _chunks_head == NULL) {
-        free(_chunk_bitset);
-        _chunk_bitset = NULL;
-        _chunk_bitset_base = 0;
-        _chunk_bitset_bits = 0;
-        _min_chunk_addr = UINTPTR_MAX;
-        _max_chunk_addr = 0;
-        return;
-    }
-    uintptr_t lo = UINTPTR_MAX;
-    uintptr_t hi = 0;
-    for (gc_chunk_t *ch = _chunks_head; ch != NULL; ch = ch->next) {
-        if (ch->base < lo) lo = ch->base;
-        if (ch->base + GC_CHUNK_SIZE > hi) hi = ch->base + GC_CHUNK_SIZE;
-    }
-    _min_chunk_addr = lo;
-    _max_chunk_addr = hi;
-    uintptr_t base = lo & ~(uintptr_t)(GC_CHUNK_SIZE - 1);
-    size_t span_chunks = (size_t)((hi - base) >> GC_CHUNK_SHIFT);
-    if (span_chunks == 0 || span_chunks > GC_CHUNK_BITSET_MAX_BITS) {
-        free(_chunk_bitset);
-        _chunk_bitset = NULL;
-        _chunk_bitset_base = 0;
-        _chunk_bitset_bits = 0;
-        return;
-    }
-    size_t words = (span_chunks + 63u) >> 6;
-    uint64_t *nb = (uint64_t *)calloc(words, sizeof(uint64_t));
-    if (nb == NULL) {
-        free(_chunk_bitset);
-        _chunk_bitset = NULL;
-        _chunk_bitset_base = 0;
-        _chunk_bitset_bits = 0;
-        return;
-    }
-    for (gc_chunk_t *ch = _chunks_head; ch != NULL; ch = ch->next) {
-        size_t idx = (size_t)((ch->base - base) >> GC_CHUNK_SHIFT);
-        if (idx < span_chunks) {
-            nb[idx >> 6] |= (1ULL << (idx & 63u));
-        }
-    }
-    free(_chunk_bitset);
-    _chunk_bitset = nb;
-    _chunk_bitset_base = base;
-    _chunk_bitset_bits = span_chunks;
+    return (size_t)(((uint64_t)(key >> shift) * 11400714819323198485ULL) & (uint64_t)mask);
 }
 
-static void chunk_table_insert_locked(gc_chunk_t *c)
+static inline void reclaim_empty_chunks_locked(size_t keep_min_chunks)
 {
-    chunk_table_insert_core_locked(c);
-    bool bounds_changed = false;
-    if (c->base < _min_chunk_addr) { _min_chunk_addr = c->base; bounds_changed = true; }
-    if (c->base + GC_CHUNK_SIZE > _max_chunk_addr) { _max_chunk_addr = c->base + GC_CHUNK_SIZE; bounds_changed = true; }
-    if (_chunk_bitset != NULL && !bounds_changed && c->base >= _chunk_bitset_base) {
-        size_t idx = (size_t)((c->base - _chunk_bitset_base) >> GC_CHUNK_SHIFT);
-        if (idx < _chunk_bitset_bits) {
-            _chunk_bitset[idx >> 6] |= (1ULL << (idx & 63u));
-            return;
-        }
-    }
-    chunk_bitset_rebuild_locked();
+    gc_core_reclaim_empty_chunks_locked(keep_min_chunks);
 }
 
-static void chunk_table_remove_locked(gc_chunk_t *c)
+static inline void nursery_table_remove_locked(gc_nursery_t *n)
 {
-    if (_chunk_bitset != NULL && c->base >= _chunk_bitset_base) {
-        size_t idx = (size_t)((c->base - _chunk_bitset_base) >> GC_CHUNK_SHIFT);
-        if (idx < _chunk_bitset_bits) {
-            _chunk_bitset[idx >> 6] &= ~(1ULL << (idx & 63u));
-        }
-    }
-    chunk_table_remove_core_locked(c);
-}
-
-static void reclaim_empty_chunks_locked(size_t keep_min_chunks)
-{
-    gc_chunk_t **pp = &_chunks_head;
-    while (*pp != NULL && _chunk_count > keep_min_chunks) {
-        gc_chunk_t *ch = *pp;
-        bool all_free = true;
-        for (size_t i = ch->first_data_page; i < GC_PAGES_PER_CHUNK; i++) {
-            if (ch->pages[i].state != GC_PAGE_FREE) {
-                all_free = false;
-                break;
-            }
-        }
-        if (all_free) {
-            for (size_t i = ch->first_data_page; i < GC_PAGES_PER_CHUNK; i++) {
-                gc_page_t *p = &ch->pages[i];
-                if (p->list_kind == PAGE_LIST_FREE) {
-                    page_list_remove(&_free_pages, p);
-                    _free_page_count--;
-                }
-            }
-            *pp = ch->next;
-            chunk_table_remove_locked(ch);
-            gc_vm_free_aligned((void *)ch->base, ch->raw_base, GC_CHUNK_SIZE);
-        } else {
-            pp = &ch->next;
-        }
-    }
-}
-
-/* ---- O(1) 256 KB-Aligned Bump-Pointer Nursery Hash Table ---- */
-#define GC_NURSERY_SHIFT 18u /* 1 << 18 = 256 KB */
-
-GC_DEFINE_PTR_TABLE_CORE(nursery, gc_nursery_t, base, GC_NURSERY_SHIFT, 256,
-    _nursery_table, _nursery_table_cap, _nursery_table_mask, _nursery_count, "nursery")
-
-static void nursery_table_insert_locked(gc_nursery_t *n)
-{
-    nursery_table_insert_core_locked(n);
-    uintptr_t nend = n->base + GC_NURSERY_SIZE;
-    if (n->base < _min_nursery_addr) _min_nursery_addr = n->base;
-    if (nend > _max_nursery_addr) _max_nursery_addr = nend;
-    size_t l1 = (size_t)((uint64_t)n->base >> GC_NURSERY_RADIX_L1_SHIFT);
-    if (__builtin_expect(l1 < GC_NURSERY_RADIX_L1_SIZE, 1)) {
-        uint64_t *leaf = _nursery_radix[l1];
-        if (leaf == NULL) {
-            leaf = (uint64_t *)calloc(GC_NURSERY_RADIX_L2_WORDS, sizeof(uint64_t));
-            if (leaf == NULL) {
-                fprintf(stderr, "GC nursery radix leaf allocation failed\n");
-                abort();
-            }
-            _nursery_radix[l1] = leaf;
-        }
-        leaf[(n->base >> 24) & (GC_NURSERY_RADIX_L2_WORDS - 1u)] |=
-            (1ULL << ((n->base >> GC_NURSERY_SHIFT) & 63u));
-    }
-}
-
-static void nursery_table_remove_locked(gc_nursery_t *n)
-{
-    size_t l1 = (size_t)((uint64_t)n->base >> GC_NURSERY_RADIX_L1_SHIFT);
-    if (__builtin_expect(l1 < GC_NURSERY_RADIX_L1_SIZE, 1)) {
-        uint64_t *leaf = _nursery_radix[l1];
-        if (leaf != NULL) {
-            leaf[(n->base >> 24) & (GC_NURSERY_RADIX_L2_WORDS - 1u)] &=
-                ~(1ULL << ((n->base >> GC_NURSERY_SHIFT) & 63u));
-        }
-    }
-    nursery_table_remove_core_locked(n);
-    if (_nursery_count == 0) {
-        _min_nursery_addr = UINTPTR_MAX;
-        _max_nursery_addr = 0;
-    }
+    gc_core_nursery_table_remove_locked(n);
 }
 
 static inline gc_nursery_t *find_nursery(uintptr_t addr)
@@ -1288,7 +995,7 @@ static inline gc_nursery_t *find_nursery(uintptr_t addr)
     }
     uintptr_t nbase = addr & ~(uintptr_t)(GC_NURSERY_SIZE - 1);
     size_t mask = _nursery_table_mask;
-    size_t h = nursery_hash(nbase, mask);
+    size_t h = gc_ptr_hash(nbase, GC_NURSERY_SHIFT, mask);
     for (;;) {
         gc_nursery_t *n = _nursery_table[h];
         if ((uintptr_t)n == nbase) return n;
@@ -1312,302 +1019,37 @@ static inline void pin_nursery_for_ptr(uintptr_t ptr)
 
 static inline bool nursery_has_hole(const gc_nursery_t *n)
 {
-    unsigned carry = 0;
-    for (size_t w = GC_NURSERY_FIRST_LINE_WORD; w < GC_NURSERY_LINE_WORDS; w++) {
-        uint64_t m = n->line_mark_bits[w];
-        if (w == GC_NURSERY_FIRST_LINE_WORD) {
-            /* Mask metadata lines [64..71] as occupied so they are never treated as a hole */
-            unsigned skip = (unsigned)(GC_NURSERY_FIRST_LINE & 63u);
-            if (skip > 0) m |= ((1ULL << skip) - 1ULL);
-        }
-        uint64_t f = ~m;
-        if (f == 0) {
-            carry = 0;
-            continue;
-        }
-        if (carry > 0) {
-            unsigned lo_free = (m == 0) ? 64u : (unsigned)__builtin_ctzll(m);
-            if (carry + lo_free >= GC_NURSERY_MIN_HOLE_LINES) return true;
-        }
-        uint64_t r2 = f & (f >> 1);
-        if ((r2 & (r2 >> 2)) != 0) return true;
-        carry = (m == 0) ? 64u : (unsigned)__builtin_clzll(m);
-    }
-    return false;
+    return gc_core_nursery_has_hole(n) != 0;
 }
 
-static void drain_free_nurseries_locked(size_t keep)
+static inline bool nursery_advance_hole_local(gc_nursery_t *n, size_t min_bytes)
 {
-    while (_free_nursery_count > keep && _free_nurseries != NULL) {
-        gc_nursery_t *n = _free_nurseries;
-        _free_nurseries = n->recycle_next;
-        _free_nursery_count--;
-        void *base_ptr = (void *)n->base;
-        void *raw_ptr = n->raw_base;
-        gc_vm_free_aligned(base_ptr, raw_ptr, GC_NURSERY_SIZE);
-    }
+    return gc_core_nursery_advance_hole_local(n, min_bytes) != 0;
 }
 
-/* Word-level O(words) Immix hole advance; safe lock-free on a thread's own owned nursery. */
-static bool nursery_advance_hole_local(gc_nursery_t *n, size_t min_bytes)
+static inline void drain_free_nurseries_locked(size_t keep)
 {
-    size_t min_lines = (min_bytes + GC_NURSERY_LINE_SIZE - 1u) >> GC_NURSERY_LINE_SHIFT;
-    if (min_lines < GC_NURSERY_MIN_HOLE_LINES) min_lines = GC_NURSERY_MIN_HOLE_LINES;
-    size_t line = n->scan_line;
-    if (line < GC_NURSERY_FIRST_LINE) line = GC_NURSERY_FIRST_LINE;
-    while (line < GC_NURSERY_LINES) {
-        size_t w = line >> 6;
-        unsigned b = (unsigned)(line & 63u);
-        uint64_t f = (~n->line_mark_bits[w]) >> b;
-        if (f == 0) {
-            line = (w + 1u) << 6;
-            continue;
-        }
-        line += (size_t)__builtin_ctzll(f);
-        size_t start = line;
-        while (line < GC_NURSERY_LINES) {
-            size_t lw = line >> 6;
-            unsigned lb = (unsigned)(line & 63u);
-            uint64_t live = n->line_mark_bits[lw] >> lb;
-            if (live == 0) {
-                line = (lw + 1u) << 6;
-            } else {
-                line += (size_t)__builtin_ctzll(live);
-                break;
-            }
-        }
-        if (line > GC_NURSERY_LINES) line = GC_NURSERY_LINES;
-        if (line - start >= min_lines) {
-            n->cur = n->base + ((uintptr_t)start << GC_NURSERY_LINE_SHIFT);
-            n->end = n->base + ((uintptr_t)line << GC_NURSERY_LINE_SHIFT);
-            n->scan_line = (uint16_t)line;
-            n->dirty_since_scan = true;
-            return true;
-        }
-    }
-    n->scan_line = GC_NURSERY_LINES;
-    return false;
+    gc_core_drain_free_nurseries_locked(keep);
 }
 
 static inline void nursery_mark_dirty_locked(gc_nursery_t *n)
 {
-    if (!n->in_dirty_list) {
-        n->in_dirty_list = true;
-        n->dirty_next = _dirty_nurseries;
-        _dirty_nurseries = n;
-    }
+    gc_core_nursery_mark_dirty_locked(n);
 }
 
-static gc_nursery_t *pop_recyclable_list_locked(gc_nursery_t **head, size_t min_bytes)
+static inline gc_nursery_t *alloc_nursery_for_evac_locked(void)
 {
-    while (*head != NULL) {
-        gc_nursery_t *n = *head;
-        *head = n->recycle_next;
-        n->recycle_next = NULL;
-        if (!n->owned && n->recyclable) {
-            if (nursery_advance_hole_local(n, min_bytes)) {
-                /* Leaves clean-recyclable set and enters dirty/owned set */
-                if (_clean_nursery_live_bytes >= n->live_bytes) _clean_nursery_live_bytes -= n->live_bytes;
-                else _clean_nursery_live_bytes = 0;
-                if (!n->is_noscan) {
-                    if (_clean_nursery_scannable_bytes >= n->live_bytes) _clean_nursery_scannable_bytes -= n->live_bytes;
-                    else _clean_nursery_scannable_bytes = 0;
-                }
-                _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, n->end - n->cur);
-                n->owned = true;
-                n->recyclable = false;
-                n->dirty_since_scan = true;
-                nursery_mark_dirty_locked(n);
-                return n;
-            }
-            /* Transitions from clean-recyclable to clean-retired */
-            n->recyclable = false;
-            _clean_nursery_retired_bytes += GC_NURSERY_SIZE;
-        }
-    }
-    return NULL;
+    return gc_core_alloc_nursery_for_evac_locked();
 }
 
-static inline void nursery_commit_clean_locked(gc_nursery_t *n)
+static inline void drain_pending_unmap_nurseries_sync_locked(void)
 {
-    n->dirty_since_scan = false;
-    _clean_nursery_live_bytes += n->live_bytes;
-    if (!n->is_noscan) {
-        _clean_nursery_scannable_bytes += n->live_bytes;
-    }
-    if (n->recyclable) {
-        n->scan_line = GC_NURSERY_FIRST_LINE;
-        gc_nursery_t **rhead = (n->live_bytes < GC_NURSERY_DATA_BYTES / 2u)
-                             ? &_recyclable_low_util
-                             : &_recyclable_high_util;
-        n->recycle_next = *rhead;
-        *rhead = n;
-    } else {
-        n->scan_line = GC_NURSERY_LINES;
-        _clean_nursery_retired_bytes += GC_NURSERY_SIZE;
-    }
+    gc_core_drain_pending_unmap_sync_locked();
 }
 
-static void nursery_sweep_unswept_locked(gc_nursery_t *n)
+static inline void gc_drain_cleanups_unlocked(void)
 {
-    nursery_scan_lines_and_sweep(n, true);
-    n->needs_sweep = false;
-    n->dirty_since_scan = false;
-    if (_unswept_nursery_exact_bytes >= n->live_bytes) {
-        _unswept_nursery_exact_bytes -= n->live_bytes;
-    } else {
-        _unswept_nursery_exact_bytes = 0;
-    }
-    if (_unswept_nursery_retired_bytes >= GC_NURSERY_SIZE) {
-        _unswept_nursery_retired_bytes -= GC_NURSERY_SIZE;
-    } else {
-        _unswept_nursery_retired_bytes = 0;
-    }
-    if (n->live_count > 0 && n->live_bytes > 0) {
-        size_t avg = (size_t)n->live_bytes / (size_t)n->live_count;
-        if (avg >= 16u && avg <= 512u) {
-            _ema_nursery_obj_bytes = (_ema_nursery_obj_bytes * 7u + avg) / 8u;
-        }
-    }
-}
-
-static gc_nursery_t *pop_unswept_nursery_list_locked(gc_nursery_t **head, size_t min_bytes, size_t *budget)
-{
-    while (*head != NULL && *budget > 0u) {
-        (*budget)--;
-        gc_nursery_t *n = *head;
-        *head = n->recycle_next;
-        n->recycle_next = NULL;
-        if (!n->needs_sweep || n->owned) continue;
-
-        nursery_sweep_unswept_locked(n);
-        if (n->recyclable) {
-            n->scan_line = GC_NURSERY_FIRST_LINE;
-            if (nursery_advance_hole_local(n, min_bytes)) {
-                _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, n->end - n->cur);
-                n->owned = true;
-                n->recyclable = false;
-                n->dirty_since_scan = true;
-                nursery_mark_dirty_locked(n);
-                return n;
-            }
-            n->recyclable = false;
-        }
-        /* Swept nursery is not recyclable: enters clean-retired set via shared helper */
-        nursery_commit_clean_locked(n);
-    }
-    return NULL;
-}
-
-static gc_nursery_t *acquire_recyclable_nursery_locked(size_t min_bytes)
-{
-    gc_nursery_t *n = pop_recyclable_list_locked(&_recyclable_low_util, min_bytes);
-    if (n != NULL) return n;
-    /* Prefer lazily sweeping low-utilization (<50%) Major survivors before touching high-util nurseries */
-    size_t budget = 8u;
-    n = pop_unswept_nursery_list_locked(&_unswept_nurseries_low, min_bytes, &budget);
-    if (n != NULL) return n;
-    n = pop_recyclable_list_locked(&_recyclable_high_util, min_bytes);
-    if (n != NULL) return n;
-    return pop_unswept_nursery_list_locked(&_unswept_nurseries_high, min_bytes, &budget);
-}
-
-static gc_nursery_t *alloc_nursery_locked(void)
-{
-    gc_nursery_t *n = NULL;
-    if (_free_nurseries != NULL) {
-        n = _free_nurseries;
-        _free_nurseries = n->recycle_next;
-        _free_nursery_count--;
-        n->recycle_next = NULL;
-        memset(n->alloc_bits + GC_NURSERY_FIRST_BMAP_WORD, 0,
-               (GC_NURSERY_BMAP_WORDS - GC_NURSERY_FIRST_BMAP_WORD) * sizeof(uint64_t));
-        memset(n->mark_bits + GC_NURSERY_FIRST_BMAP_WORD, 0,
-               (GC_NURSERY_BMAP_WORDS - GC_NURSERY_FIRST_BMAP_WORD) * sizeof(uint64_t));
-        memset(n->line_mark_bits + GC_NURSERY_FIRST_LINE_WORD, 0,
-               (GC_NURSERY_LINE_WORDS - GC_NURSERY_FIRST_LINE_WORD) * sizeof(uint64_t));
-    } else {
-        void *raw_base = NULL;
-        void *aligned_ptr = gc_vm_alloc_aligned(GC_NURSERY_SIZE, GC_NURSERY_SIZE, &raw_base);
-        if (aligned_ptr == NULL) return NULL;
-        n = (gc_nursery_t *)aligned_ptr;
-        n->base = (uintptr_t)aligned_ptr;
-        n->raw_base = raw_base;
-    }
-
-    uintptr_t aligned = n->base;
-    n->cur = aligned + GC_NURSERY_DATA_OFF;
-    n->end = aligned + GC_NURSERY_SIZE;
-    n->live_count = 0;
-    n->live_bytes = 0;
-    n->scan_line = GC_NURSERY_LINES;
-    n->any_marked = 0;
-    n->is_noscan = false;
-    n->owned = true;
-    n->recyclable = false;
-    n->dirty_since_scan = true;
-    n->needs_sweep = false;
-    n->in_dirty_list = false;
-    n->pinned = 0;
-    n->evacuating = 0;
-    n->dirty_next = NULL;
-    n->recycle_next = NULL;
-    n->prev = NULL;
-    n->next = _nurseries_head;
-    if (_nurseries_head != NULL) _nurseries_head->prev = n;
-    _nurseries_head = n;
-    nursery_table_insert_locked(n);
-    nursery_mark_dirty_locked(n);
-    _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, GC_NURSERY_DATA_BYTES);
-    return n;
-}
-
-static gc_nursery_t *alloc_nursery_for_evac_locked(void)
-{
-    gc_nursery_t *n = NULL;
-    if (_free_nurseries != NULL) {
-        n = _free_nurseries;
-        _free_nurseries = n->recycle_next;
-        _free_nursery_count--;
-        n->recycle_next = NULL;
-        memset(n->alloc_bits + GC_NURSERY_FIRST_BMAP_WORD, 0,
-               (GC_NURSERY_BMAP_WORDS - GC_NURSERY_FIRST_BMAP_WORD) * sizeof(uint64_t));
-        memset(n->mark_bits + GC_NURSERY_FIRST_BMAP_WORD, 0,
-               (GC_NURSERY_BMAP_WORDS - GC_NURSERY_FIRST_BMAP_WORD) * sizeof(uint64_t));
-        memset(n->line_mark_bits + GC_NURSERY_FIRST_LINE_WORD, 0,
-               (GC_NURSERY_LINE_WORDS - GC_NURSERY_FIRST_LINE_WORD) * sizeof(uint64_t));
-    } else {
-        void *raw_base = NULL;
-        void *aligned_ptr = gc_vm_alloc_aligned(GC_NURSERY_SIZE, GC_NURSERY_SIZE, &raw_base);
-        if (aligned_ptr == NULL) return NULL;
-        n = (gc_nursery_t *)aligned_ptr;
-        n->base = (uintptr_t)aligned_ptr;
-        n->raw_base = raw_base;
-    }
-
-    uintptr_t aligned = n->base;
-    n->cur = aligned + GC_NURSERY_DATA_OFF;
-    n->end = aligned + GC_NURSERY_SIZE;
-    n->live_count = 0;
-    n->live_bytes = 0;
-    n->scan_line = GC_NURSERY_LINES;
-    n->any_marked = 1;
-    n->is_noscan = false;
-    n->owned = false;
-    n->recyclable = false;
-    n->dirty_since_scan = false;
-    n->needs_sweep = false;
-    n->in_dirty_list = false;
-    n->pinned = 0;
-    n->evacuating = 0;
-    n->dirty_next = NULL;
-    n->recycle_next = NULL;
-    n->prev = NULL;
-    n->next = _nurseries_head;
-    if (_nurseries_head != NULL) _nurseries_head->prev = n;
-    _nurseries_head = n;
-    nursery_table_insert_locked(n);
-    return n;
+    gc_core_drain_cleanups_unlocked();
 }
 
 static inline gc_chunk_t *find_chunk(uintptr_t addr)
@@ -1629,7 +1071,7 @@ static inline gc_chunk_t *find_chunk(uintptr_t addr)
         return NULL;
     }
     size_t mask = _chunk_table_mask;
-    size_t h = chunk_hash(cbase, mask);
+    size_t h = gc_ptr_hash(cbase, GC_CHUNK_SHIFT, mask);
     for (;;) {
         gc_chunk_t *c = _chunk_table[h];
         if ((uintptr_t)c == cbase) return c;
@@ -1638,58 +1080,20 @@ static inline gc_chunk_t *find_chunk(uintptr_t addr)
     }
 }
 
-static bool alloc_chunk_locked(void)
+static inline void large_table_remove_locked(gc_large_t *obj)
 {
-    void *raw_base = NULL;
-    void *aligned_ptr = gc_vm_alloc_aligned(GC_CHUNK_SIZE, GC_CHUNK_SIZE, &raw_base);
-    if (aligned_ptr == NULL) {
-        return false;
-    }
-    uintptr_t aligned = (uintptr_t)aligned_ptr;
-
-    gc_chunk_t *chunk = (gc_chunk_t *)aligned;
-    chunk->base = aligned;
-    chunk->raw_base = raw_base;
-    size_t meta_bytes = sizeof(gc_chunk_t);
-    size_t first_page = (meta_bytes + GC_PAGE_SIZE - 1) >> GC_PAGE_SHIFT;
-    chunk->first_data_page = first_page;
-    chunk->next = _chunks_head;
-    _chunks_head = chunk;
-
-    /* Push pages in reverse so lower addresses are popped first */
-    for (size_t i = GC_PAGES_PER_CHUNK; i > first_page; i--) {
-        size_t idx = i - 1;
-        gc_page_t *p = &chunk->pages[idx];
-        p->base = aligned + (idx << GC_PAGE_SHIFT);
-        p->state = GC_PAGE_FREE;
-        page_list_push(&_free_pages, p, PAGE_LIST_FREE);
-        _free_page_count++;
-    }
-
-    chunk_table_insert_locked(chunk);
-    return true;
+    gc_core_large_table_remove_locked(obj);
 }
 
-/* ---- O(1) Large Object Hash Table ---- */
-GC_DEFINE_PTR_TABLE_CORE(large, gc_large_t, payload_ptr, 4, 256,
-    _large_table, _large_table_cap, _large_table_mask, _large_count, "large")
-
-static void large_table_insert_locked(gc_large_t *obj)
+static inline void drain_large_cache_locked(void)
 {
-    large_table_insert_core_locked(obj);
-    if (obj->payload_ptr < _min_large_addr) _min_large_addr = obj->payload_ptr;
-    uintptr_t obj_end = obj->payload_ptr + obj->payload_words * WORD_SIZE;
-    if (obj_end > _max_large_addr) _max_large_addr = obj_end;
+    gc_core_drain_large_cache_locked();
 }
 
-static void large_table_remove_locked(gc_large_t *obj)
+static inline gc_large_t *find_large_obj_interior_locked(uintptr_t candidate)
 {
-    large_table_remove_core_locked(obj);
+    return gc_core_find_large_obj_interior_locked(candidate);
 }
-
-#define GC_MIN_OS_PAGE_SIZE 4096u
-#define GC_LARGE_HDR_OFFSET ((sizeof(gc_large_t) + Header_size + 15u) & ~(size_t)15u)
-_Static_assert(GC_LARGE_HDR_OFFSET < GC_MIN_OS_PAGE_SIZE, "large object header offset must fit within 4 KB OS page");
 
 static inline gc_large_t *find_large_obj(uintptr_t payload_ptr)
 {
@@ -1700,7 +1104,7 @@ static inline gc_large_t *find_large_obj(uintptr_t payload_ptr)
         return NULL;
     }
     size_t mask = _large_table_mask;
-    size_t h = large_hash(payload_ptr, mask);
+    size_t h = gc_ptr_hash(payload_ptr, 4, mask);
     for (;;) {
         gc_large_t *obj = _large_table[h];
         if (obj == NULL) return NULL;
@@ -1720,299 +1124,14 @@ static inline bool all_threads_parked_locked(void)
     return gc_aux_all_threads_parked_locked() != 0;
 }
 
-static inline void link_thread_locked(gc_thread_t *t)
+static inline void retire_thread_local_pages_locked(gc_thread_t *t)
 {
-    gc_aux_link_thread_locked(t);
-}
-
-static void retire_thread_local_pages_locked(gc_thread_t *t)
-{
-    for (size_t c = 0; c < GC_SLAB_BUCKETS; c++) {
-        t->local_pages[c] = NULL;
-        t->stress_pages[c] = NULL;
-        gc_page_t *sp = t->local_spare_pages[c];
-        t->local_spare_pages[c] = NULL;
-        while (sp != NULL) {
-            gc_page_t *next = sp->next;
-            sp->next = NULL;
-            sp->prev = NULL;
-            if (sp->list_kind == PAGE_LIST_UNSWEPT && !_inc_mark_active) {
-                page_list_push(&_unswept_pages[c], sp, PAGE_LIST_UNSWEPT);
-            } else if (sp->list_kind == PAGE_LIST_NONE && sp->live_count == 0) {
-                /* Untouched fresh spare page: return directly to free list */
-                sp->state = GC_PAGE_FREE;
-                sp->is_noscan = 0;
-                sp->free_cache = 0;
-                sp->free_word_idx = 0;
-                page_list_push(&_free_pages, sp, PAGE_LIST_FREE);
-                _free_page_count++;
-            }
-            sp = next;
-        }
-    }
-}
-
-static void gc_veto_conc_mark_for_legacy(void)
-{
-    if (__builtin_expect(__atomic_load_n(&_gc_legacy_drained, __ATOMIC_ACQUIRE) != 0, 1)) {
-        return;
-    }
-    sdr_mutex_lock(&_gc_mu);
-    __atomic_store_n(&_gc_legacy_module_seen, true, __ATOMIC_RELEASE);
-    bool running = _conc_mark_running;
-    if (!running) {
-        __atomic_store_n(&_gc_legacy_drained, 1, __ATOMIC_RELEASE);
-        sdr_mutex_unlock(&_gc_mu);
-        return;
-    }
-    sdr_mutex_unlock(&_gc_mu);
-    /* Participate in STW and synchronously drain any active concurrent mark cycle before
-     * returning to legacy code that may perform plain non-atomic heap pointer stores. */
-    gc_collect_major();
-    sdr_mutex_lock(&_gc_mu);
-    if (!_conc_mark_running) {
-        __atomic_store_n(&_gc_legacy_drained, 1, __ATOMIC_RELEASE);
-    }
-    sdr_mutex_unlock(&_gc_mu);
-}
-
-void gc_enable_generational(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    __atomic_store_n(&_generational_enabled, true, __ATOMIC_RELEASE);
-    sdr_mutex_unlock(&_gc_mu);
-    gc_veto_conc_mark_for_legacy();
-}
-
-void gc_enable_generational_atomic(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    __atomic_store_n(&_generational_enabled, true, __ATOMIC_RELEASE);
-    __atomic_store_n(&_gc_conc_mark_enabled, true, __ATOMIC_RELEASE);
-    sdr_mutex_unlock(&_gc_mu);
-}
-
-size_t gc_collection_count(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t c = _minor_collections + _major_collections;
-    sdr_mutex_unlock(&_gc_mu);
-    return c;
-}
-
-size_t gc_minor_collection_count(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t c = _minor_collections;
-    sdr_mutex_unlock(&_gc_mu);
-    return c;
-}
-
-size_t gc_major_collection_count(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t c = _major_collections;
-    sdr_mutex_unlock(&_gc_mu);
-    return c;
-}
-
-size_t gc_heap_live_bytes(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t b = _last_live_bytes;
-    sdr_mutex_unlock(&_gc_mu);
-    return b;
-}
-
-size_t gc_wb_verify_count(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t c = _wb_verify_count;
-    sdr_mutex_unlock(&_gc_mu);
-    return c;
-}
-
-size_t gc_inc_mark_slice_count(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t c = _inc_slice_count;
-    sdr_mutex_unlock(&_gc_mu);
-    return c;
-}
-
-void gc_enable_conc_mark(void)
-{
-    if (__builtin_expect(__atomic_load_n(&_gc_conc_mark_enabled, __ATOMIC_RELAXED), 1)) {
-        return;
-    }
-    sdr_mutex_lock(&_gc_mu);
-    __atomic_store_n(&_gc_conc_mark_enabled, true, __ATOMIC_RELEASE);
-    sdr_mutex_unlock(&_gc_mu);
-}
-
-size_t gc_conc_mark_cycle_count(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t c = _conc_mark_cycles;
-    sdr_mutex_unlock(&_gc_mu);
-    return c;
-}
-
-size_t gc_conc_mark_aborted_count(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t c = _conc_mark_aborted;
-    sdr_mutex_unlock(&_gc_mu);
-    return c;
+    gc_core_retire_thread_local_pages_locked(t);
 }
 
 bool gc_conc_mark_is_active(void)
 {
-    sdr_mutex_lock(&_gc_mu);
-    bool active = _conc_mark_running;
-    sdr_mutex_unlock(&_gc_mu);
-    return active;
-}
-
-size_t gc_conc_mark_active_assisters(void)
-{
-    sdr_mutex_lock(&_pmark_mu);
-    size_t n = _cmark_active_assisters;
-    sdr_mutex_unlock(&_pmark_mu);
-    return n;
-}
-
-size_t gc_conc_mark_assist_stw_yields(void)
-{
-    return __atomic_load_n(&_cmark_assist_stw_yields, __ATOMIC_RELAXED);
-}
-
-size_t gc_parallel_minor_mark_count(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t c = _parallel_minor_mark_count;
-    sdr_mutex_unlock(&_gc_mu);
-    return c;
-}
-
-size_t gc_parallel_minor_sweep_count(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t c = _parallel_minor_sweep_count;
-    sdr_mutex_unlock(&_gc_mu);
-    return c;
-}
-
-size_t gc_evac_nurseries_reclaimed(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t c = _evac_nurseries_reclaimed;
-    sdr_mutex_unlock(&_gc_mu);
-    return c;
-}
-
-size_t gc_evac_objects_moved(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t c = _evac_objects_moved;
-    sdr_mutex_unlock(&_gc_mu);
-    return c;
-}
-
-size_t gc_evac_parallel_fixups(void)
-{
-    sdr_mutex_lock(&_gc_mu);
-    size_t c = _evac_parallel_fixups;
-    sdr_mutex_unlock(&_gc_mu);
-    return c;
-}
-
-size_t gc_evac_async_unmaps(void)
-{
-    return __atomic_load_n(&_evac_async_unmaps, __ATOMIC_RELAXED);
-}
-
-static void compute_default_thresholds(size_t init_size_words, size_t *minor_out, size_t *major_out)
-{
-    const char *env_words = getenv("SIDRA_GC_HEAP_WORDS");
-    if (env_words != NULL) {
-        long long parsed = strtoll(env_words, NULL, 10);
-        if (parsed >= 32) {
-            init_size_words = (size_t)parsed;
-        }
-    }
-    if (init_size_words < 32) {
-        init_size_words = 32;
-    }
-
-    size_t init_bytes = init_size_words * WORD_SIZE;
-    /* Respect small SIDRA_GC_HEAP_WORDS for GC stress testing; otherwise start at 2 MB */
-    if (env_words == NULL && init_bytes < 2u * 1024u * 1024u) {
-        init_bytes = 2u * 1024u * 1024u;
-    }
-    *minor_out = init_bytes;
-    *major_out = init_bytes * 4u;
-}
-
-void gc_init_with_stack(size_t init_size_words, void *stack_anchor)
-{
-    init_size_tables();
-
-    size_t minor_b = 0, major_b = 0;
-    compute_default_thresholds(init_size_words, &minor_b, &major_b);
-
-    sdr_mutex_lock(&_gc_mu);
-    while (_stw_in_progress) {
-        sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
-    }
-
-    if (!_gc_heap_inited) {
-        if (!_thresholds_custom) {
-            _init_threshold_bytes = minor_b;
-            _gc_threshold_bytes = minor_b;
-            _major_threshold_bytes = major_b;
-        }
-        if (_chunks_head == NULL) {
-            if (!alloc_chunk_locked()) {
-                sdr_mutex_unlock(&_gc_mu);
-                fprintf(stderr, "GC initial chunk allocation failed\n");
-                abort();
-            }
-        }
-        _minor_collections = 0;
-        _major_collections = 0;
-        _consecutive_minors = 0;
-        _bytes_alloc_since_gc = 0;
-        gc_aux_stw_set_in_progress_locked(0);
-        __atomic_store_n(&__sdr_gc_stw_requested, 0, __ATOMIC_RELEASE);
-        _gc_heap_inited = true;
-    } else if (!_thresholds_custom && _minor_collections == 0 && _major_collections == 0) {
-        _init_threshold_bytes = minor_b;
-        _gc_threshold_bytes = minor_b;
-        _major_threshold_bytes = major_b;
-    }
-
-    if (_tls_thread == NULL) {
-        gc_thread_t *main_thr = (gc_thread_t *)calloc(1, sizeof(gc_thread_t));
-        if (main_thr == NULL) {
-            sdr_mutex_unlock(&_gc_mu);
-            abort();
-        }
-        main_thr->root_start = (uintptr_t)stack_anchor;
-        gc_set_thread_state(main_thr, THR_RUNNING, __ATOMIC_SEQ_CST);
-        link_thread_locked(main_thr);
-        _tls_thread = main_thr;
-    } else {
-        _tls_thread->root_start = (uintptr_t)stack_anchor;
-        gc_set_thread_state(_tls_thread, THR_RUNNING, __ATOMIC_SEQ_CST);
-    }
-    sdr_mutex_unlock(&_gc_mu);
-}
-
-void gc_init(size_t init_size_words)
-{
-    void *frame = __builtin_frame_address(0);
-    gc_init_with_stack(init_size_words, frame);
+    return gc_core_conc_mark_is_active_i32() != 0;
 }
 
 void gc_internal_retire_thread_on_detach_locked(gc_thread_t *thr)
@@ -2158,903 +1277,6 @@ bool gc_stw_is_requested(void)
     return gc_aux_stw_is_requested_i32() != 0;
 }
 
-static inline void remset_append_self(gc_thread_t *self, uintptr_t addr)
-{
-    if (__builtin_expect(self->remset_len >= self->remset_cap, 0)) {
-        size_t ncap = (self->remset_cap == 0) ? 256 : (self->remset_cap * 2);
-        uintptr_t *nb = (uintptr_t *)realloc(self->remset, ncap * sizeof(uintptr_t));
-        if (nb == NULL) {
-            fprintf(stderr, "GC remset allocation failed\n");
-            abort();
-        }
-        self->remset = nb;
-        self->remset_cap = ncap;
-    }
-    self->remset[self->remset_len++] = addr;
-}
-
-/* ---- Sticky Generational Write Barrier (512 B Card Table for large arrays, object remset for small) ---- */
-static void gc_write_barrier_impl(void *container_ptr, void *slot_ptr, size_t elem_bytes, bool has_slot)
-{
-    if (__builtin_expect(container_ptr == NULL, 0)) {
-        return;
-    }
-    gc_thread_t *self = _tls_thread;
-    if (__builtin_expect(self == NULL, 0)) {
-        return;
-    }
-
-    uintptr_t addr = (uintptr_t)container_ptr;
-    uintptr_t sp_here = (uintptr_t)&addr;
-    if (self->root_start != 0 && sp_here <= self->root_start && addr >= sp_here - 4096u && addr <= self->root_start) {
-        return;
-    }
-
-    header_t *hp = (header_t *)(addr - Header_size);
-    header_t prev = __atomic_load_n(hp, __ATOMIC_RELAXED);
-    if ((prev & (HEADER_OLD_BIT | HEADER_REMEMBERED_BIT)) != HEADER_OLD_BIT) {
-        return;
-    }
-
-    if ((prev & ~(HEADER_OLD_BIT | HEADER_REMEMBERED_BIT)) == SCOPED_PTR_ARRAY_HEADER) {
-        __atomic_fetch_or(hp, HEADER_REMEMBERED_BIT, __ATOMIC_RELAXED);
-        return;
-    }
-
-    if (!__atomic_load_n(&_generational_enabled, __ATOMIC_RELAXED)) return;
-
-    /* Lock-free O(1) 512 B Card Table fast path for old large pointer arrays */
-    if (Is_large_card_hdr(prev)) {
-        gc_large_t *lo = (gc_large_t *)(addr - GC_LARGE_HDR_OFFSET);
-        if (has_slot && lo->cards != NULL) {
-            uintptr_t saddr = (uintptr_t)slot_ptr;
-            uintptr_t pend = lo->payload_ptr + lo->payload_words * WORD_SIZE;
-            size_t span = (elem_bytes > 0) ? elem_bytes : WORD_SIZE;
-            if (saddr >= lo->payload_ptr && saddr < pend) {
-                uintptr_t send = saddr + span - 1u;
-                if (send >= pend) send = pend - 1u;
-                size_t c_lo = (size_t)((saddr - lo->payload_ptr) >> GC_CARD_SHIFT);
-                size_t c_hi = (size_t)((send - lo->payload_ptr) >> GC_CARD_SHIFT);
-                if (c_hi >= lo->card_count) c_hi = lo->card_count - 1u;
-                for (size_t cidx = c_lo; cidx <= c_hi; cidx++) {
-                    if (__atomic_load_n(&lo->cards[cidx], __ATOMIC_RELAXED) == 0) {
-                        __atomic_store_n(&lo->cards[cidx], 1, __ATOMIC_RELAXED);
-                    }
-                }
-            } else {
-                __atomic_store_n(&lo->card_all_dirty, 1, __ATOMIC_RELAXED);
-            }
-        } else {
-            __atomic_store_n(&lo->card_all_dirty, 1, __ATOMIC_RELAXED);
-        }
-        if (__atomic_load_n(&lo->card_queued, __ATOMIC_RELAXED) == 0 &&
-            __atomic_exchange_n(&lo->card_queued, 1, __ATOMIC_RELAXED) == 0) {
-            remset_append_self(self, addr);
-        }
-        return;
-    }
-
-    /* Slow path (entered at most once per old-gen small object per Minor GC): verify heap membership under `_gc_mu`.
-     * During an active incremental/concurrent Major Mark cycle, `mark_bits` are incomplete and concurrently
-     * updated by background workers, while `alloc_bits` of pre-Initial-Mark blocks are immutable. */
-    bool valid_old_heap = false;
-    sdr_mutex_lock(&_gc_mu);
-    bool mark_bits_incomplete = _inc_mark_active ||
-                                (__atomic_load_n(&_gc_mark_bits_dirty, __ATOMIC_ACQUIRE) != 0);
-    gc_nursery_t *nurs = find_nursery(addr);
-    if (nurs != NULL) {
-        uintptr_t hdr_addr = addr - Header_size;
-        if (hdr_addr >= nurs->base + GC_NURSERY_DATA_OFF && hdr_addr < nurs->base + GC_NURSERY_SIZE) {
-            size_t slot = (hdr_addr - nurs->base) >> 3;
-            uint64_t bit = 1ULL << (slot & 63u);
-            valid_old_heap = mark_bits_incomplete
-                           ? ((nurs->alloc_bits[slot >> 6] & bit) != 0)
-                           : ((nurs->mark_bits[slot >> 6] & bit) != 0);
-        }
-    } else {
-        gc_chunk_t *chunk = find_chunk(addr);
-        if (chunk != NULL) {
-            size_t pidx = (addr - chunk->base) >> GC_PAGE_SHIFT;
-            if (pidx >= chunk->first_data_page) {
-                gc_page_t *page = &chunk->pages[pidx];
-                uintptr_t hdr_addr = addr - Header_size;
-                if (page->state == GC_PAGE_INUSE && hdr_addr >= page->base) {
-                    size_t slot_idx = (hdr_addr - page->base) / page->slot_size;
-                    uint64_t bit = 1ULL << (slot_idx & 63u);
-                    valid_old_heap = mark_bits_incomplete
-                                   ? ((page->alloc_bits[slot_idx >> 6] & bit) != 0)
-                                   : ((page->mark_bits[slot_idx >> 6] & bit) != 0);
-                }
-            }
-        } else {
-            gc_large_t *lo = find_large_obj(addr);
-            valid_old_heap = (lo != NULL && (mark_bits_incomplete || lo->marked));
-        }
-    }
-    sdr_mutex_unlock(&_gc_mu);
-
-    if (!valid_old_heap) {
-        return;
-    }
-    if ((__atomic_fetch_or(hp, HEADER_REMEMBERED_BIT, __ATOMIC_RELAXED) & HEADER_REMEMBERED_BIT) != 0) {
-        return;
-    }
-
-    remset_append_self(self, addr);
-}
-
-void gc_write_barrier(void *container_ptr)
-{
-    gc_write_barrier_impl(container_ptr, NULL, 0, false);
-}
-
-void gc_write_barrier_slot(void *container_ptr, void *slot_ptr, size_t elem_bytes)
-{
-    gc_write_barrier_impl(container_ptr, slot_ptr, elem_bytes, true);
-}
-
-/* ---- Bitmap-Cache Lazy Sweep of a single 16 KB page (runs outside STW on refill!) ---- */
-static inline uint64_t page_word_valid_mask(uint16_t num_slots, size_t w)
-{
-    size_t base_slot = w << 6;
-    if (base_slot >= num_slots) return 0ULL;
-    size_t rem = (size_t)num_slots - base_slot;
-    return (rem >= 64u) ? ~0ULL : ((1ULL << rem) - 1ULL);
-}
-
-static inline bool page_refill_free_cache(gc_page_t *p)
-{
-    size_t max_w = ((size_t)p->num_slots + 63u) >> 6;
-    for (size_t w = p->free_word_idx; w < max_w; w++) {
-        uint64_t free_m = (~p->alloc_bits[w]) & page_word_valid_mask(p->num_slots, w);
-        if (free_m != 0) {
-            p->free_word_idx = (uint16_t)w;
-            p->free_cache = free_m;
-            return true;
-        }
-    }
-    p->free_word_idx = (uint16_t)max_w;
-    p->free_cache = 0;
-    return false;
-}
-
-static void lazy_sweep_page(gc_page_t *p)
-{
-    size_t max_w = ((size_t)p->num_slots + 63u) >> 6;
-    if (__builtin_expect(_gc_poison_reclaimed, 0)) {
-        size_t slot_size = p->slot_size;
-        uintptr_t base = p->base;
-        for (size_t w = 0; w < max_w; w++) {
-            uint64_t dead = p->alloc_bits[w] & ~p->mark_bits[w];
-            if (dead != 0) {
-                p->alloc_bits[w] &= ~dead;
-                while (dead != 0) {
-                    unsigned bit = (unsigned)__builtin_ctzll(dead);
-                    dead &= dead - 1;
-                    size_t slot_idx = (w << 6) + bit;
-                    memset((void *)(base + slot_idx * slot_size), GC_POISON_BYTE, slot_size);
-                }
-            }
-        }
-    } else {
-        for (size_t w = 0; w < max_w; w++) {
-            p->alloc_bits[w] &= p->mark_bits[w];
-        }
-    }
-    p->free_word_idx = 0;
-    p->free_cache = 0;
-    (void)page_refill_free_cache(p);
-    p->sweep_gen = __atomic_load_n(&_gc_epoch, __ATOMIC_RELAXED);
-}
-
-static inline void zero_payload_words(void *payload, size_t payload_words)
-{
-    if (payload_words <= 16) {
-        uintptr_t *p = (uintptr_t *)payload;
-        for (size_t i = 0; i < payload_words; i++) {
-            p[i] = 0;
-        }
-    } else {
-        memset(payload, 0, payload_words * WORD_SIZE);
-    }
-}
-
-static inline void zero_masked_words(void *payload, uint64_t mask)
-{
-    uintptr_t *p = (uintptr_t *)payload;
-    while (mask != 0) {
-        unsigned i = (unsigned)__builtin_ctzll(mask);
-        mask &= mask - 1;
-        p[i] = 0;
-    }
-}
-
-static inline void init_payload(
-    void *payload, size_t payload_words, bool zero_init, bool has_mask, uint64_t ptr_mask)
-{
-    if (zero_init) {
-        if (has_mask) {
-            zero_masked_words(payload, ptr_mask);
-        } else {
-            zero_payload_words(payload, payload_words);
-        }
-    }
-}
-
-/* Macros so setjmp/SDR_SAVE_REGS stays strictly in the caller's stack frame */
-#define GC_SAVE_REGS_ONCE(self_ptr, regs_buf, regs_saved_lval, sp_val) do { \
-    if ((self_ptr) != NULL) {                                               \
-        if (!(regs_saved_lval)) {                                           \
-            SDR_SAVE_REGS(regs_buf);                                         \
-            (regs_saved_lval) = true;                                       \
-        }                                                                   \
-        memcpy(&(self_ptr)->safepoint_regs, &(regs_buf), sizeof(jmp_buf));  \
-        (self_ptr)->safepoint_sp = (sp_val);                                \
-    }                                                                       \
-} while (0)
-
-#define GC_WAIT_STW_LOCKED(self_ptr, regs_buf, regs_saved_lval, sp_val) do {           \
-    while (_stw_in_progress) {                                                         \
-        if ((self_ptr) != NULL) {                                                      \
-            GC_SAVE_REGS_ONCE((self_ptr), (regs_buf), (regs_saved_lval), (sp_val));    \
-            gc_set_thread_state((self_ptr), THR_PARKED, __ATOMIC_SEQ_CST);             \
-            if (all_threads_parked_locked()) sdr_cond_signal(&_stw_park_cv);            \
-        }                                                                              \
-        sdr_cond_wait(&_stw_resume_cv, &_gc_mu);                                        \
-        if ((self_ptr) != NULL) gc_set_thread_state((self_ptr), THR_RUNNING, __ATOMIC_SEQ_CST); \
-    }                                                                                  \
-} while (0)
-
-/* Initialize a freshly popped free page for `(cls, noscan)` (caller holds `_gc_mu`) */
-static inline void init_fresh_slab_page_locked(gc_page_t *p, size_t cls, bool noscan)
-{
-    uint16_t slot_sz = _class_slot_sizes[cls];
-    p->state = GC_PAGE_INUSE;
-    p->size_class = (uint8_t)cls;
-    p->is_noscan = noscan ? 1u : 0u;
-    p->slot_size = slot_sz;
-    p->num_slots = (uint16_t)(GC_PAGE_SIZE / slot_sz);
-    p->free_word_idx = 0;
-    p->free_cache = page_word_valid_mask(p->num_slots, 0);
-    p->live_count = 0;
-    p->sweep_gen = __atomic_load_n(&_gc_epoch, __ATOMIC_RELAXED);
-    p->list_kind = PAGE_LIST_NONE;
-    p->next = NULL;
-    p->prev = NULL;
-    memset(p->alloc_bits, 0, sizeof(p->alloc_bits));
-    memset(p->mark_bits, 0, sizeof(p->mark_bits));
-}
-
-/* Pop a primary page (and optional spare mini-batch) for `(cls, noscan)` under `_gc_mu`.
- * Sweeping of unswept pages is deferred to `*need_sweep_out` so it runs OUTSIDE `_gc_mu`. */
-static gc_page_t *acquire_page_for_class_locked(
-    size_t cls, bool noscan, gc_thread_t *self, jmp_buf *regs, bool *regs_saved,
-    uintptr_t sp_marker, bool *need_sweep_out)
-{
-    size_t b = slab_bucket(cls, noscan);
-    *need_sweep_out = false;
-
-    /* Trigger GC if allocation budget exceeded or background concurrent mark finished */
-    if (_conc_mark_running &&
-        __atomic_load_n(&_conc_mark_done, __ATOMIC_ACQUIRE) == 0 &&
-        _bytes_alloc_since_gc >= _gc_threshold_bytes) {
-        sdr_mutex_unlock(&_gc_mu);
-        cmark_assist_unlocked(true, SIZE_MAX);
-        sdr_mutex_lock(&_gc_mu);
-        GC_WAIT_STW_LOCKED(self, *regs, *regs_saved, sp_marker);
-    }
-    if (_bytes_alloc_since_gc >= _gc_threshold_bytes ||
-        __builtin_expect(__atomic_load_n(&_conc_mark_done, __ATOMIC_ACQUIRE) != 0, 0)) {
-        GC_SAVE_REGS_ONCE(self, *regs, *regs_saved, sp_marker);
-        gc_collect_locked(self, false);
-    }
-    if (__builtin_expect(gc_has_deferred_work_to_drain(), 0)) {
-        sdr_mutex_unlock(&_gc_mu);
-        gc_drain_cleanups_unlocked();
-        sdr_mutex_lock(&_gc_mu);
-        GC_WAIT_STW_LOCKED(self, *regs, *regs_saved, sp_marker);
-    }
-
-    /* 1. Pop an unswept partial page for this bucket (guaranteed live_count < num_slots).
-     * Never pop unswept pages during an active incremental Major Mark cycle because
-     * mark_bits are still incomplete until Final Remark finishes. */
-    if (!_inc_mark_active &&
-        __atomic_load_n(&_gc_mark_bits_dirty, __ATOMIC_ACQUIRE) == 0 &&
-        _unswept_pages[b] != NULL) {
-        gc_page_t *p = page_list_pop(&_unswept_pages[b]);
-        size_t avail_slots = (p->num_slots > p->live_count) ? (size_t)(p->num_slots - p->live_count) : 0u;
-        _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, avail_slots * p->slot_size);
-        /* In poison mode, partial pages were already swept during STW; otherwise defer sweep outside _gc_mu. */
-        *need_sweep_out = !__builtin_expect(_gc_poison_reclaimed, 0);
-
-        /* Grab up to 3 spare unswept pages into this thread's lock-free reserve (when unconstrained) */
-        if (self != NULL && _gc_stress_interval == 0 && !__builtin_expect(_gc_poison_reclaimed, 0) &&
-            _soft_mem_limit_bytes == 0 && self->local_spare_pages[b] == NULL) {
-            gc_page_t *spare_head = NULL;
-            for (size_t k = 0; k < 3u && _unswept_pages[b] != NULL; k++) {
-                gc_page_t *sp = page_list_pop(&_unswept_pages[b]);
-                sp->list_kind = PAGE_LIST_UNSWEPT;
-                sp->next = spare_head;
-                sp->prev = NULL;
-                spare_head = sp;
-            }
-            self->local_spare_pages[b] = spare_head;
-        }
-        return p;
-    }
-
-    /* 2. Take a fresh free page (or allocate a new 4 MB chunk) */
-    if (_free_pages == NULL) {
-        if (!alloc_chunk_locked()) {
-            /* Last resort: force major GC and retry */
-            GC_SAVE_REGS_ONCE(self, *regs, *regs_saved, sp_marker);
-            gc_collect_locked(self, true);
-            if (_free_pages == NULL && !alloc_chunk_locked()) {
-                return NULL;
-            }
-        }
-    }
-
-    gc_page_t *p = page_list_pop(&_free_pages);
-    _free_page_count--;
-    init_fresh_slab_page_locked(p, cls, noscan);
-    _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, GC_PAGE_SIZE);
-
-    /* Under unconstrained workloads, give noscan threads a 3-page fresh reserve
-     * (48 KB extra local TLAB) so 16 KB string refills don't lock `_gc_mu` every page. */
-    if (noscan && self != NULL && _gc_stress_interval == 0 && !__builtin_expect(_gc_poison_reclaimed, 0) &&
-        _soft_mem_limit_bytes == 0 &&
-        self->local_spare_pages[b] == NULL && _free_page_count >= 16u) {
-        gc_page_t *spare_head = NULL;
-        for (size_t k = 0; k < 3u && _free_pages != NULL && _free_page_count > 8u; k++) {
-            gc_page_t *sp = page_list_pop(&_free_pages);
-            _free_page_count--;
-            init_fresh_slab_page_locked(sp, cls, noscan);
-            sp->next = spare_head;
-            spare_head = sp;
-        }
-        self->local_spare_pages[b] = spare_head;
-    }
-    return p;
-}
-
-static inline bool maybe_stress_collect_locked(
-    gc_thread_t *self, jmp_buf *regs, bool *regs_saved, uintptr_t sp_marker)
-{
-    if (__builtin_expect(_gc_stress_interval == 0, 1)) {
-        return false;
-    }
-    _gc_stress_alloc_count++;
-    if ((_gc_stress_alloc_count % _gc_stress_interval) != 0) {
-        return false;
-    }
-    GC_SAVE_REGS_ONCE(self, *regs, *regs_saved, sp_marker);
-    gc_collect_locked(self, false);
-    return true;
-}
-
-static void *alloc_large_object(size_t size_bytes, size_t payload_words, bool noscan, bool zero_init, bool has_mask, uint64_t ptr_mask)
-{
-    gc_thread_t *self = _tls_thread;
-    jmp_buf regs;
-    bool regs_saved = false;
-    uintptr_t sp_here = current_stack_sp();
-
-    size_t hdr_offset = (sizeof(gc_large_t) + Header_size + 15u) & ~(size_t)15u;
-    size_t map_size = (hdr_offset + payload_words * WORD_SIZE + GC_PAGE_SIZE - 1) & ~(GC_PAGE_SIZE - 1);
-
-    sdr_mutex_lock(&_gc_mu);
-    GC_WAIT_STW_LOCKED(self, regs, regs_saved, sp_here);
-
-    bool stress_collected = maybe_stress_collect_locked(self, &regs, &regs_saved, sp_here);
-    if (!stress_collected &&
-        _conc_mark_running &&
-        __atomic_load_n(&_conc_mark_done, __ATOMIC_ACQUIRE) == 0 &&
-        _bytes_alloc_since_gc + map_size >= _gc_threshold_bytes) {
-        sdr_mutex_unlock(&_gc_mu);
-        cmark_assist_unlocked(true, SIZE_MAX);
-        sdr_mutex_lock(&_gc_mu);
-        GC_WAIT_STW_LOCKED(self, regs, regs_saved, sp_here);
-    }
-    if (!stress_collected &&
-        (_bytes_alloc_since_gc + map_size >= _gc_threshold_bytes ||
-         __builtin_expect(__atomic_load_n(&_conc_mark_done, __ATOMIC_ACQUIRE) != 0, 0))) {
-        GC_SAVE_REGS_ONCE(self, regs, regs_saved, sp_here);
-        gc_collect_locked(self, false);
-    }
-    if (__builtin_expect(gc_has_deferred_work_to_drain(), 0)) {
-        sdr_mutex_unlock(&_gc_mu);
-        gc_drain_cleanups_unlocked();
-        sdr_mutex_lock(&_gc_mu);
-        GC_WAIT_STW_LOCKED(self, regs, regs_saved, sp_here);
-    }
-
-    void *raw = NULL;
-    bool from_cache = false;
-    if (map_size >= GC_PAGE_SIZE && map_size <= LARGE_CACHE_MAX_BYTES) {
-        size_t b = (map_size >> GC_PAGE_SHIFT) - 1u;
-        if (_large_cache_buckets[b] != NULL) {
-            raw = _large_cache_buckets[b];
-            _large_cache_buckets[b] = *(void **)raw;
-            if (_large_cache_bytes >= map_size) _large_cache_bytes -= map_size;
-            else _large_cache_bytes = 0;
-            from_cache = true;
-        }
-    }
-    if (raw == NULL) {
-        raw = gc_vm_alloc_pages(map_size);
-    }
-    if (raw == NULL) {
-        drain_large_cache_locked();
-        GC_SAVE_REGS_ONCE(self, regs, regs_saved, sp_here);
-        gc_collect_locked(self, true);
-        drain_large_cache_locked();
-        raw = gc_vm_alloc_pages(map_size);
-        if (raw == NULL) {
-            sdr_mutex_unlock(&_gc_mu);
-            fprintf(stderr, "GC out of memory allocating large object (%zu bytes)\n", size_bytes);
-            abort();
-        }
-    }
-
-    gc_large_t *lo = (gc_large_t *)raw;
-    uintptr_t payload_ptr = (uintptr_t)raw + hdr_offset;
-    header_t *hp = (header_t *)(payload_ptr - Header_size);
-    header_t lhdr = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
-
-    lo->map_size = map_size;
-    lo->payload_words = payload_words;
-    lo->payload_ptr = payload_ptr;
-    lo->cards = NULL;
-    lo->card_count = 0;
-    lo->card_queued = 0;
-    lo->card_all_dirty = 0;
-    if (!noscan && !has_mask) {
-        size_t ccnt = (payload_words * WORD_SIZE + GC_CARD_SIZE - 1u) >> GC_CARD_SHIFT;
-        uint8_t *cbuf = (uint8_t *)calloc(ccnt, 1u);
-        if (cbuf != NULL) {
-            lo->cards = cbuf;
-            lo->card_count = ccnt;
-            lhdr |= HEADER_LARGE_CARD_BIT;
-        }
-    }
-    if (from_cache) {
-        init_payload((void *)payload_ptr, payload_words, zero_init, has_mask, ptr_mask);
-    }
-    *hp = lhdr;
-    lo->marked = false;
-    lo->prev = NULL;
-    lo->next = _large_head;
-    if (_large_head != NULL) _large_head->prev = lo;
-    _large_head = lo;
-    large_table_insert_locked(lo);
-
-    _large_total_bytes += map_size;
-    _bytes_alloc_since_gc += map_size;
-    sdr_mutex_unlock(&_gc_mu);
-    return (void *)payload_ptr;
-}
-
-__attribute__((noinline)) static void *alloc_small_slow(
-    size_t size_bytes, size_t payload_words, size_t cls,
-    bool noscan, bool zero_init, bool has_mask, uint64_t ptr_mask)
-{
-    gc_thread_t *self = _tls_thread;
-    size_t b = slab_bucket(cls, noscan);
-
-    /* Fast lock-free path: first try refilling `free_cache` on the current local page
-     * (1 in 64 allocs), then try popping from this thread's pre-popped spare page reserve!
-     * Sweeping runs completely outside `_gc_mu` while this thread is THR_RUNNING. */
-    if (__builtin_expect(
-            self != NULL &&
-            _gc_stress_interval == 0 &&
-            __atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_RELAXED) == 0,
-            1)) {
-        gc_page_t *old_p = self->local_pages[b];
-        if (old_p != NULL && (old_p->free_cache != 0 || page_refill_free_cache(old_p))) {
-            uint64_t fc = old_p->free_cache;
-            unsigned bit = (unsigned)__builtin_ctzll(fc);
-            old_p->free_cache = fc & (fc - 1u);
-            size_t w = old_p->free_word_idx;
-            old_p->alloc_bits[w] |= (1ULL << bit);
-            size_t slot_idx = (w << 6) + bit;
-            header_t *hdr = (header_t *)(old_p->base + slot_idx * old_p->slot_size);
-            *hdr = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
-            void *payload = (void *)(hdr + 1);
-            init_payload(payload, payload_words, zero_init, has_mask, ptr_mask);
-            return payload;
-        }
-        if (self->local_spare_pages[b] != NULL &&
-            self->local_alloc_bytes < GC_NURSERY_DATA_BYTES) {
-            while (self->local_spare_pages[b] != NULL) {
-                gc_page_t *np = self->local_spare_pages[b];
-                self->local_spare_pages[b] = np->next;
-                np->next = NULL;
-                np->prev = NULL;
-                bool need_sweep = (np->list_kind == PAGE_LIST_UNSWEPT);
-                np->list_kind = PAGE_LIST_NONE;
-                if (need_sweep) {
-                    lazy_sweep_page(np);
-                }
-                if (__builtin_expect(np->free_cache != 0, 1)) {
-                    size_t avail_slots = (np->num_slots > np->live_count)
-                                       ? (size_t)(np->num_slots - np->live_count)
-                                       : 0u;
-                    self->local_alloc_bytes += avail_slots * np->slot_size;
-                    self->local_pages[b] = np;
-                    uint64_t fc = np->free_cache;
-                    unsigned bit = (unsigned)__builtin_ctzll(fc);
-                    np->free_cache = fc & (fc - 1u);
-                    size_t w = np->free_word_idx;
-                    np->alloc_bits[w] |= (1ULL << bit);
-                    size_t slot_idx = (w << 6) + bit;
-                    header_t *hdr = (header_t *)(np->base + slot_idx * np->slot_size);
-                    *hdr = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
-                    void *payload = (void *)(hdr + 1);
-                    init_payload(payload, payload_words, zero_init, has_mask, ptr_mask);
-                    return payload;
-                }
-            }
-        }
-    }
-
-    jmp_buf regs;
-    bool regs_saved = false;
-    uintptr_t sp_here = current_stack_sp();
-    gc_page_t **slot_page = NULL;
-    if (self != NULL) {
-        slot_page = (_gc_stress_interval > 0) ? &self->stress_pages[b] : &self->local_pages[b];
-    }
-
-    for (;;) {
-        sdr_mutex_lock(&_gc_mu);
-        GC_WAIT_STW_LOCKED(self, regs, regs_saved, sp_here);
-
-        if (self != NULL && self->local_alloc_bytes > 0) {
-            _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, self->local_alloc_bytes);
-            self->local_alloc_bytes = 0;
-        }
-
-        (void)maybe_stress_collect_locked(self, &regs, &regs_saved, sp_here);
-        if (__builtin_expect(gc_has_deferred_work_to_drain(), 0)) {
-            sdr_mutex_unlock(&_gc_mu);
-            gc_drain_cleanups_unlocked();
-            sdr_mutex_lock(&_gc_mu);
-            GC_WAIT_STW_LOCKED(self, regs, regs_saved, sp_here);
-        }
-
-        if (slot_page != NULL && *slot_page != NULL) {
-            gc_page_t *old_p = *slot_page;
-            if (old_p->free_cache == 0 && !page_refill_free_cache(old_p)) {
-                page_list_push(&_full_pages[b], old_p, PAGE_LIST_FULL);
-                *slot_page = NULL;
-            }
-        }
-
-        bool need_sweep = false;
-        gc_page_t *p = NULL;
-        if (slot_page != NULL && *slot_page != NULL) {
-            p = *slot_page;
-        } else {
-            p = acquire_page_for_class_locked(cls, noscan, self, &regs, &regs_saved, sp_here, &need_sweep);
-        }
-
-        if (p == NULL) {
-            sdr_mutex_unlock(&_gc_mu);
-            fprintf(stderr, "GC out of memory allocating %zu bytes\n", size_bytes);
-            abort();
-        }
-
-        if (slot_page == NULL) {
-            /* Unattached thread fallback: sweep & allocate under lock */
-            if (need_sweep) lazy_sweep_page(p);
-            if (__builtin_expect(p->free_cache == 0, 0)) {
-                page_list_push(&_full_pages[b], p, PAGE_LIST_FULL);
-                sdr_mutex_unlock(&_gc_mu);
-                continue;
-            }
-            uint64_t fc = p->free_cache;
-            unsigned bit = (unsigned)__builtin_ctzll(fc);
-            p->free_cache = fc & (fc - 1u);
-            size_t w = p->free_word_idx;
-            p->alloc_bits[w] |= (1ULL << bit);
-            size_t slot_idx = (w << 6) + bit;
-            header_t *hdr = (header_t *)(p->base + slot_idx * p->slot_size);
-            *hdr = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
-            void *payload = (void *)(hdr + 1);
-            init_payload(payload, payload_words, zero_init, has_mask, ptr_mask);
-            sdr_mutex_unlock(&_gc_mu);
-            return payload;
-        }
-
-        *slot_page = p;
-        sdr_mutex_unlock(&_gc_mu);
-
-        /* Sweep outside `_gc_mu`! Safe because `p` is privately owned by `self` (THR_RUNNING)
-         * and concurrent write barriers on `p` only read immutable `base`/`slot_size`/`mark_bits`. */
-        if (need_sweep) {
-            lazy_sweep_page(p);
-        }
-        if (__builtin_expect(p->free_cache == 0, 0)) {
-            /* Defensive fallback if page had no free slots after sweep */
-            continue;
-        }
-
-        uint64_t fc = p->free_cache;
-        unsigned bit = (unsigned)__builtin_ctzll(fc);
-        p->free_cache = fc & (fc - 1u);
-        size_t w = p->free_word_idx;
-        p->alloc_bits[w] |= (1ULL << bit);
-        size_t slot_idx = (w << 6) + bit;
-        header_t *hdr = (header_t *)(p->base + slot_idx * p->slot_size);
-        *hdr = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
-
-        void *payload = (void *)(hdr + 1);
-        init_payload(payload, payload_words, zero_init, has_mask, ptr_mask);
-        return payload;
-    }
-}
-
-__attribute__((noinline)) static void *alloc_nursery_slow(
-    size_t size_bytes, size_t payload_words,
-    bool noscan, bool zero_init, bool has_mask, uint64_t ptr_mask)
-{
-    gc_thread_t *self = _tls_thread;
-    size_t total_bytes = (payload_words + 1) * WORD_SIZE;
-
-    /* Fast lock-free Immix hole advance inside this thread's already-owned nursery!
-     * Safe because an owned nursery has a single writer while STW is not requested.
-     * Periodically flush local_alloc_bytes when >= 1 nursery so GC threshold is honored accurately. */
-    if (__builtin_expect(
-            self != NULL &&
-            self->local_alloc_bytes < GC_NURSERY_DATA_BYTES &&
-            __atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_RELAXED) == 0,
-            1)) {
-        gc_nursery_t *owned_n = self->nursery;
-        if (owned_n != NULL && owned_n->scan_line < GC_NURSERY_LINES &&
-            nursery_advance_hole_local(owned_n, total_bytes)) {
-            self->local_alloc_bytes += (owned_n->end - owned_n->cur);
-            uintptr_t cur = owned_n->cur;
-            owned_n->cur = cur + total_bytes;
-            size_t slot = (cur - owned_n->base) >> 3;
-            owned_n->alloc_bits[slot >> 6] |= (1ULL << (slot & 63u));
-            header_t *hdr = (header_t *)cur;
-            *hdr = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
-            void *payload = (void *)(hdr + 1);
-            init_payload(payload, payload_words, zero_init, has_mask, ptr_mask);
-            return payload;
-        }
-    }
-
-    jmp_buf regs;
-    bool regs_saved = false;
-    uintptr_t sp_here = current_stack_sp();
-
-    sdr_mutex_lock(&_gc_mu);
-    GC_WAIT_STW_LOCKED(self, regs, regs_saved, sp_here);
-
-    if (self != NULL && self->local_alloc_bytes > 0) {
-        _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, self->local_alloc_bytes);
-        self->local_alloc_bytes = 0;
-    }
-
-    bool stress_collected = maybe_stress_collect_locked(self, &regs, &regs_saved, sp_here);
-    if (!stress_collected &&
-        _conc_mark_running &&
-        __atomic_load_n(&_conc_mark_done, __ATOMIC_ACQUIRE) == 0 &&
-        _bytes_alloc_since_gc >= _gc_threshold_bytes) {
-        /* Pacing: help background mark workers finish concurrently OUTSIDE STW so Final Remark
-         * enters with an empty mark queue (`qrem == 0`) instead of a large STW mark pause. */
-        sdr_mutex_unlock(&_gc_mu);
-        cmark_assist_unlocked(true, SIZE_MAX);
-        sdr_mutex_lock(&_gc_mu);
-        GC_WAIT_STW_LOCKED(self, regs, regs_saved, sp_here);
-    }
-    if (!stress_collected &&
-        (_bytes_alloc_since_gc >= _gc_threshold_bytes ||
-         __builtin_expect(__atomic_load_n(&_conc_mark_done, __ATOMIC_ACQUIRE) != 0, 0))) {
-        GC_SAVE_REGS_ONCE(self, regs, regs_saved, sp_here);
-        gc_collect_locked(self, false);
-    } else if (!stress_collected &&
-               __builtin_expect(_conc_mark_running && _bytes_alloc_since_gc >= _cmark_next_assist_bytes, 0)) {
-        _cmark_next_assist_bytes = gc_budget_add(_bytes_alloc_since_gc, _cmark_assist_bytes_step);
-        size_t assist_limit = (_soft_mem_limit_bytes > 0) ? 16384u : 8192u;
-        sdr_mutex_unlock(&_gc_mu);
-        cmark_assist_unlocked(false, assist_limit);
-        sdr_mutex_lock(&_gc_mu);
-        GC_WAIT_STW_LOCKED(self, regs, regs_saved, sp_here);
-        if (__atomic_load_n(&_conc_mark_done, __ATOMIC_ACQUIRE) != 0 ||
-            _bytes_alloc_since_gc >= _gc_threshold_bytes) {
-            GC_SAVE_REGS_ONCE(self, regs, regs_saved, sp_here);
-            gc_collect_locked(self, false);
-        }
-    }
-    if (__builtin_expect(gc_has_deferred_work_to_drain(), 0)) {
-        sdr_mutex_unlock(&_gc_mu);
-        gc_drain_cleanups_unlocked();
-        sdr_mutex_lock(&_gc_mu);
-        GC_WAIT_STW_LOCKED(self, regs, regs_saved, sp_here);
-    }
-
-    gc_nursery_t **nurs_slot = NULL;
-    if (self != NULL) {
-        nurs_slot = (_gc_stress_interval > 0) ? &self->stress_nursery : &self->nursery;
-    }
-    gc_nursery_t *n = (nurs_slot != NULL) ? *nurs_slot : NULL;
-    if (n != NULL && n->cur + total_bytes > n->end) {
-        /* Immix line-reclaim: advance to next contiguous dead-line hole before retiring */
-        if (nursery_advance_hole_local(n, total_bytes)) {
-            _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, n->end - n->cur);
-        } else {
-            n->owned = false;
-            n->recyclable = false;
-            *nurs_slot = NULL;
-            n = NULL;
-        }
-    }
-    if (n == NULL) {
-        /* Prefer reusing an existing low-util nursery with Immix holes before mmap,
-         * except while mark_bits are incomplete (active incremental/concurrent mark or
-         * post-shutdown dirty mark_bits, where write barriers read alloc_bits on old nurseries). */
-        if (!_inc_mark_active && __atomic_load_n(&_gc_mark_bits_dirty, __ATOMIC_ACQUIRE) == 0) {
-            n = acquire_recyclable_nursery_locked(total_bytes);
-        }
-        if (n == NULL) {
-            n = alloc_nursery_locked();
-        }
-        if (n == NULL) {
-            sdr_mutex_unlock(&_gc_mu);
-            size_t cls = _words_to_class[payload_words + 1];
-            return alloc_small_slow(size_bytes, payload_words, cls, noscan, zero_init, has_mask, ptr_mask);
-        }
-        if (nurs_slot != NULL) {
-            *nurs_slot = n;
-        } else {
-            n->owned = false;
-        }
-    }
-
-    uintptr_t cur = n->cur;
-    n->cur = cur + total_bytes;
-    size_t slot = (cur - n->base) >> 3;
-    n->alloc_bits[slot >> 6] |= (1ULL << (slot & 63u));
-    header_t *hdr = (header_t *)cur;
-    *hdr = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
-    void *payload = (void *)(hdr + 1);
-    init_payload(payload, payload_words, zero_init, has_mask, ptr_mask);
-    sdr_mutex_unlock(&_gc_mu);
-    return payload;
-}
-
-static inline __attribute__((always_inline)) void *gc_alloc_inline(
-    size_t size_bytes, bool noscan, bool zero_init, bool has_mask, uint64_t ptr_mask)
-{
-    size_t payload_words = (size_bytes + WORD_SIZE - 1) / WORD_SIZE;
-    if (payload_words == 0) payload_words = 1;
-    size_t total_words = payload_words + 1;
-
-    if (__builtin_expect(total_words > (GC_MAX_SMALL_BYTES / WORD_SIZE), 0)) {
-        return alloc_large_object(size_bytes, payload_words, noscan, zero_init, has_mask, ptr_mask);
-    }
-
-    gc_thread_t *self = _tls_thread;
-    /* Fast bump-pointer Nursery path for small pointer-bearing objects (<= 512 B);
-     * noscan/leaf objects (Strings, buffers, scalar cells) go directly to size-classed
-     * noscan 16 KB slab pages for zero line-pinning fragmentation & exact per-slot reuse! */
-    if (__builtin_expect(
-            !noscan &&
-            total_words <= (GC_NURSERY_MAX_BYTES / WORD_SIZE) &&
-            self != NULL &&
-            __atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_RELAXED) == 0,
-            1)) {
-        gc_nursery_t *n = self->nursery;
-        if (__builtin_expect(n != NULL, 1)) {
-            size_t total_bytes = total_words * WORD_SIZE;
-            uintptr_t cur = n->cur;
-            uintptr_t next = cur + total_bytes;
-            if (__builtin_expect(next <= n->end, 1)) {
-                n->cur = next;
-                size_t slot = (cur - n->base) >> 3;
-                n->alloc_bits[slot >> 6] |= (1ULL << (slot & 63u));
-                header_t *hdr = (header_t *)cur;
-                *hdr = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
-
-                void *payload = (void *)(hdr + 1);
-                init_payload(payload, payload_words, zero_init, has_mask, ptr_mask);
-                return payload;
-            }
-        }
-        return alloc_nursery_slow(size_bytes, payload_words, noscan, zero_init, has_mask, ptr_mask);
-    }
-
-    size_t cls = _words_to_class[total_words];
-    size_t b = slab_bucket(cls, noscan);
-    if (__builtin_expect(
-            self != NULL &&
-            __atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_RELAXED) == 0,
-            1)) {
-        gc_page_t *p = self->local_pages[b];
-        if (__builtin_expect(p != NULL, 1)) {
-            uint64_t fc = p->free_cache;
-            if (__builtin_expect(fc == 0, 0)) {
-                return alloc_small_slow(size_bytes, payload_words, cls, noscan, zero_init, has_mask, ptr_mask);
-            }
-            unsigned bit = (unsigned)__builtin_ctzll(fc);
-            p->free_cache = fc & (fc - 1u);
-            size_t w = p->free_word_idx;
-            p->alloc_bits[w] |= (1ULL << bit);
-            size_t slot_idx = (w << 6) + bit;
-            header_t *hdr = (header_t *)(p->base + slot_idx * p->slot_size);
-            *hdr = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
-
-            void *payload = (void *)(hdr + 1);
-            init_payload(payload, payload_words, zero_init, has_mask, ptr_mask);
-            return payload;
-        }
-    }
-
-    return alloc_small_slow(size_bytes, payload_words, cls, noscan, zero_init, has_mask, ptr_mask);
-}
-
-void *gc_alloc(size_t size_bytes)
-{
-    return gc_alloc_inline(size_bytes, false, true, false, 0);
-}
-
-void *gc_alloc_atomic(size_t size_bytes)
-{
-    return gc_alloc_inline(size_bytes, true, true, false, 0);
-}
-
-void *gc_alloc_atomic_uninit(size_t size_bytes)
-{
-    return gc_alloc_inline(size_bytes, true, false, false, 0);
-}
-
-/* Versioned ABI entry point for compiler-emitted inline noscan slab fast path
- * (`offsetof(gc_thread_t, local_pages) == 8`); prevents silent linking against older runtimes. */
-void *gc_alloc_atomic_uninit_slab_v1(size_t size_bytes)
-{
-    return gc_alloc_inline(size_bytes, true, false, false, 0);
-}
-
-void *gc_alloc_masked(size_t size_bytes, uint64_t ptr_mask)
-{
-    return gc_alloc_inline(size_bytes, false, true, true, ptr_mask);
-}
-
-void *gc_alloc_masked_uninit(size_t size_bytes, uint64_t ptr_mask)
-{
-    return gc_alloc_inline(size_bytes, false, false, true, ptr_mask);
-}
-
-void *gc_alloc_typed(size_t size_bytes, gc_type_desc_t *desc)
-{
-    if (__builtin_expect(desc == NULL || (desc->bitmap_words & 0x7FFFFFFFu) == 0u, 0)) {
-        return gc_alloc(size_bytes);
-    }
-    uint32_t desc_id = gc_ensure_type_desc_id(desc);
-    void *payload = gc_alloc_inline(size_bytes, false, true, false, 0);
-    header_t *hp = (header_t *)payload - 1;
-    header_t h = __atomic_load_n(hp, __ATOMIC_RELAXED);
-    h = (h & ~(HEADER_HAS_MASK_BIT | (~(header_t)0ULL << HEADER_MASK_SHIFT)))
-      | HEADER_TYPEDESC_BIT
-      | ((header_t)desc_id << HEADER_MASK_SHIFT);
-    __atomic_store_n(hp, h, __ATOMIC_RELAXED);
-    return payload;
-}
-
-void *gc_alloc_typed_array(size_t size_bytes, gc_type_desc_t *desc)
-{
-    if (__builtin_expect(
-            desc == NULL ||
-            (desc->bitmap_words & GC_TDESC_ARRAY_FLAG) == 0u ||
-            GC_TDESC_ARRAY_STRIDE(desc->bitmap_words) == 0u,
-            0)) {
-        return gc_alloc(size_bytes);
-    }
-    return gc_alloc_typed(size_bytes, desc);
-}
 
 /* Shared exact typedesc scanner covering both fixed-layout (>40w) descriptors and
  * repeating element-stride array descriptors (`GC_TDESC_ARRAY_FLAG`, elements start at word 1,
@@ -5150,21 +3372,6 @@ static void mark_scanned_regions(sdr_scanned_region_t *region, bool is_major)
 
 /* `sdr_scanned_region_trim` is defined in `runtime/gc_aux.sdr`. */
 
-static size_t gc_budget_add(size_t a, size_t b)
-{
-    return a > SIZE_MAX - b ? SIZE_MAX : a + b;
-}
-
-static size_t gc_budget_mul_pct(size_t base, size_t pct)
-{
-    if (pct == 0 || base == 0) return 0;
-    size_t q = base / 100u;
-    size_t r = base % 100u;
-    if (q > SIZE_MAX / pct) return SIZE_MAX;
-    size_t hi = q * pct;
-    size_t lo = (r * pct) / 100u;
-    return gc_budget_add(hi, lo);
-}
 
 /* ---- Write-Barrier Shadow Verifier (runs at STW before Minor GC when enabled) ---- */
 static bool is_young_heap_obj_locked(uintptr_t candidate, const char **region_out)
@@ -6383,51 +4590,6 @@ static void mark_all_roots_locked(bool is_major)
     }
 }
 
-static size_t compute_inc_slice_trigger_locked(size_t effective_live)
-{
-    size_t est_slices = _last_scannable_live_bytes / (8u * 1024u * 1024u);
-    if (est_slices < 4u) est_slices = 4u;
-
-    size_t cycle_budget = effective_live / 16u;
-    if (cycle_budget < 2u * 1024u * 1024u) cycle_budget = 2u * 1024u * 1024u;
-    if (_soft_mem_limit_bytes > 0) {
-        size_t rem = (_soft_mem_limit_bytes > effective_live)
-                   ? (_soft_mem_limit_bytes - effective_live)
-                   : 0u;
-        size_t cap = rem / 4u;
-        if (cap < 512u * 1024u) cap = 512u * 1024u;
-        if (cycle_budget > cap) cycle_budget = cap;
-    }
-
-    size_t per_slice = cycle_budget / est_slices;
-    size_t min_slice = 256u * 1024u;
-    if (_thresholds_custom && _init_threshold_bytes < min_slice) {
-        min_slice = _init_threshold_bytes;
-    }
-    if (per_slice < min_slice) per_slice = min_slice;
-    if (per_slice > 4u * 1024u * 1024u) per_slice = 4u * 1024u * 1024u;
-    if (_inc_slice_objects > 0 && per_slice > 256u * 1024u) {
-        per_slice = (_thresholds_custom && _init_threshold_bytes < 256u * 1024u)
-                  ? _init_threshold_bytes
-                  : (256u * 1024u);
-    }
-    return per_slice;
-}
-
-static size_t inc_cycle_max_budget_locked(void)
-{
-    size_t max_b = _inc_cycle_start_live / 4u;
-    if (max_b < 8u * 1024u * 1024u) max_b = 8u * 1024u * 1024u;
-    if (_soft_mem_limit_bytes > 0) {
-        size_t rem = (_soft_mem_limit_bytes > _inc_cycle_start_live)
-                   ? (_soft_mem_limit_bytes - _inc_cycle_start_live)
-                   : 0u;
-        size_t cap = rem / 2u;
-        if (cap < 1024u * 1024u) cap = 1024u * 1024u;
-        if (max_b > cap) max_b = cap;
-    }
-    return max_b;
-}
 
 static inline void gc_resume_mutators_locked(gc_thread_t *collector, uint64_t stw_start_ns, bool is_major, const char *pause_kind)
 {
@@ -7633,32 +5795,29 @@ void gc_collect_major(void)
     gc_drain_cleanups_unlocked();
 }
 
-void sidra_rt_init(void)
+#if defined(_WIN32)
+#include <intrin.h>
+#endif
+
+/* Public C entry capturing the exact `gc_init` frame address even at `-O0` (no extra wrapper frame). */
+void gc_init(size_t init_size_words)
 {
-    init_size_tables();
-    size_t minor_b = 0, major_b = 0;
-    compute_default_thresholds(131072u, &minor_b, &major_b);
-    sdr_mutex_lock(&_gc_mu);
-    if (!_gc_heap_inited) {
-        if (!_thresholds_custom) {
-            _init_threshold_bytes = minor_b;
-            _gc_threshold_bytes = minor_b;
-            _major_threshold_bytes = major_b;
-        }
-        if (_chunks_head == NULL) {
-            if (!alloc_chunk_locked()) {
-                sdr_mutex_unlock(&_gc_mu);
-                fprintf(stderr, "GC initial chunk allocation failed\n");
-                abort();
-            }
-        }
-        __atomic_store_n(&_generational_enabled, true, __ATOMIC_RELEASE);
-        _gc_heap_inited = true;
-    }
-    sdr_mutex_unlock(&_gc_mu);
+#if defined(_WIN32)
+    /* On Win64 SEH, __builtin_frame_address(0) lowers to the bottom of gc_init's frame
+     * (excluding sibling callees' upper locals); _AddressOfReturnAddress() yields caller SP - 8. */
+    void *frame = _AddressOfReturnAddress();
+#else
+    void *frame = __builtin_frame_address(0);
+#endif
+    gc_init_with_stack(init_size_words, frame);
 }
 
-/* Internal bridges for pure Sidra GC auxiliary/thread module (`runtime/gc_aux.sdr`) */
+/* Internal bridges for pure Sidra GC core (`runtime/gc.sdr`) & auxiliary (`runtime/gc_aux.sdr`) modules */
+gc_core_state_t *gc_internal_core_state(void)
+{
+    return &__sdr_gc_core;
+}
+
 void gc_internal_lock(void)
 {
     sdr_mutex_lock(&_gc_mu);
@@ -7667,6 +5826,16 @@ void gc_internal_lock(void)
 void gc_internal_unlock(void)
 {
     sdr_mutex_unlock(&_gc_mu);
+}
+
+void gc_internal_pmark_lock(void)
+{
+    sdr_mutex_lock(&_pmark_mu);
+}
+
+void gc_internal_pmark_unlock(void)
+{
+    sdr_mutex_unlock(&_pmark_mu);
 }
 
 void gc_internal_stw_wait_resume_locked(void)
@@ -7679,18 +5848,41 @@ void gc_internal_stw_signal_park_locked(void)
     sdr_cond_signal(&_stw_park_cv);
 }
 
-void gc_internal_veto_conc_mark_for_legacy(void)
+typedef void *(*gc_alloc_slow_cb_t)(gc_thread_t *self, void *regs, uintptr_t sp_here, void *ctx);
+
+__attribute__((noinline)) void *gc_internal_with_saved_regs(gc_alloc_slow_cb_t cb, void *ctx)
 {
-    gc_veto_conc_mark_for_legacy();
+    gc_thread_t *self = _tls_thread;
+    jmp_buf regs;
+    SDR_SAVE_REGS(regs);
+    uintptr_t sp_here = current_stack_sp();
+    void *res = cb(self, &regs, sp_here, ctx);
+    __asm__ volatile("" : : "r"(&regs) : "memory");
+    return res;
 }
 
-void gc_internal_enable_conc_mark_fast(void)
+void gc_internal_collect_locked(gc_thread_t *collector, int32_t force_major)
 {
-    if (__builtin_expect(!__atomic_load_n(&_gc_conc_mark_enabled, __ATOMIC_RELAXED), 0)) {
-        sdr_mutex_lock(&_gc_mu);
-        __atomic_store_n(&_gc_conc_mark_enabled, true, __ATOMIC_RELEASE);
-        sdr_mutex_unlock(&_gc_mu);
+    gc_collect_locked(collector, force_major != 0);
+}
+
+void gc_internal_nursery_scan_lines_and_sweep(gc_nursery_t *n, int32_t do_madvise)
+{
+    nursery_scan_lines_and_sweep(n, do_madvise != 0);
+}
+
+void gc_internal_cmark_assist_unlocked(int32_t until_done, size_t work_limit)
+{
+    cmark_assist_unlocked(until_done != 0, work_limit);
+}
+
+void gc_internal_register_atexit_hooks(int32_t stats_enabled)
+{
+    if (stats_enabled != 0) {
+        atexit(gc_print_stats_atexit);
     }
+    /* Registered after gc_print_stats_atexit so LIFO atexit joins concurrent workers before stats/teardown. */
+    atexit(gc_atexit_shutdown);
 }
 
 int32_t gc_internal_add_external_alloc_locked(size_t external_bytes)
@@ -7717,83 +5909,4 @@ int32_t gc_internal_is_obj_marked(const void *payload_ptr)
 bool gc_cleanup_cancel(int64_t token)
 {
     return gc_aux_cleanup_cancel_i32(token) != 0;
-}
-
-void gc_set_thresholds(size_t minor_bytes, size_t major_bytes)
-{
-    if (minor_bytes < 64u * 1024u) minor_bytes = 64u * 1024u;
-    if (major_bytes < minor_bytes * 2u) major_bytes = minor_bytes * 2u;
-    sdr_mutex_lock(&_gc_mu);
-    _init_threshold_bytes = minor_bytes;
-    if (!_inc_mark_active || minor_bytes < _gc_threshold_bytes) {
-        _gc_threshold_bytes = minor_bytes;
-    }
-    _major_threshold_bytes = major_bytes;
-    _thresholds_custom = true;
-    sdr_mutex_unlock(&_gc_mu);
-}
-
-void gc_set_percent(size_t gc_percent)
-{
-    if (gc_percent > 10000u) gc_percent = 10000u;
-    sdr_mutex_lock(&_gc_mu);
-    _gc_percent = gc_percent;
-    sdr_mutex_unlock(&_gc_mu);
-}
-
-void gc_set_mem_limit(size_t soft_limit_bytes)
-{
-    sdr_mutex_lock(&_gc_mu);
-    _soft_mem_limit_bytes = soft_limit_bytes;
-    if (soft_limit_bytes == 0) {
-        _large_cache_limit_bytes = LARGE_CACHE_DEFAULT_TOTAL_BYTES;
-        _free_nursery_limit = 16u;
-    } else {
-        _free_nursery_limit = 0u;
-        drain_free_nurseries_locked(0);
-        size_t cache_cap = soft_limit_bytes / 16u;
-        if (cache_cap < GC_NURSERY_SIZE) cache_cap = GC_NURSERY_SIZE;
-        if (cache_cap > LARGE_CACHE_MEM_LIMIT_MAX_BYTES) cache_cap = LARGE_CACHE_MEM_LIMIT_MAX_BYTES;
-        _large_cache_limit_bytes = cache_cap;
-        if (_large_cache_bytes > _large_cache_limit_bytes) {
-            drain_large_cache_locked();
-        }
-    }
-    sdr_mutex_unlock(&_gc_mu);
-}
-
-void gc_trim(void)
-{
-    sidra_rt_init();
-    gc_collect_major();
-    sdr_mutex_lock(&_gc_mu);
-    /* Eagerly sweep any lazy-deferred nurseries so madvise returns dead pages to OS immediately.
-     * Guard against an incremental cycle started by user cleanup callbacks during gc_collect_major();
-     * never overwrite `_last_live_bytes` here (completed collections already publish exact totals). */
-    if (!_inc_mark_active) {
-        gc_nursery_t **unswept_lists[2] = {&_unswept_nurseries_low, &_unswept_nurseries_high};
-        for (size_t li = 0; li < 2; li++) {
-            while (*unswept_lists[li] != NULL) {
-                gc_nursery_t *n = *unswept_lists[li];
-                *unswept_lists[li] = n->recycle_next;
-                n->recycle_next = NULL;
-                if (n->needs_sweep && !n->owned) {
-                    nursery_sweep_unswept_locked(n);
-                    nursery_commit_clean_locked(n);
-                }
-            }
-        }
-    }
-    drain_large_cache_locked();
-    if (!_inc_mark_active) {
-        drain_free_nurseries_locked(0);
-        reclaim_empty_chunks_locked(1);
-        for (gc_page_t *p = _free_pages; p != NULL; p = p->next) {
-            release_page_memory((void *)p->base, GC_PAGE_SIZE);
-        }
-    }
-    sdr_mutex_unlock(&_gc_mu);
-    gc_drain_cleanups_unlocked();
-    sdr_region_trim();
-    sdr_scanned_region_trim(0);
 }

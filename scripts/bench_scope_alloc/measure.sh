@@ -26,6 +26,7 @@ conc_obj=build/conc.o
 if [[ ! -f "$conc_obj" ]]; then conc_obj=build/sdr_conc.o; fi
 rt_objs=(build/base.o build/sdr_sys.o "$out/gc_bitmap.o" "$conc_obj")
 if [[ -f build/gc_aux.o ]]; then rt_objs+=(build/gc_aux.o); fi
+if [[ -f build/gc.o ]]; then rt_objs+=(build/gc.o); fi
 rm -f "$out/libsidra_runtime.a"
 ar rcs "$out/libsidra_runtime.a" "${rt_objs[@]}"
 clang -target arm64-apple-macosx14.0 -O2 -Wno-override-module -pthread -x ir build/stage2.ll -x none "$out/libsidra_runtime.a" -o "$out/sidra2-measure"
