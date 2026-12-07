@@ -22513,6 +22513,41 @@ if ! grep -q "Bool\|Int" "$T89_ROOT/p43_blocker.out"; then
     exit 1
 fi
 
+# Astra R2 regressions: named tyvar bridging active unannotated placeholder (both orders + Bool positive case)
+cat > "$T89_ROOT/p43_named_bridge_1.sdr" << 'EOF'
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def touch: Int -> Void = x -> { let _ = later(x); () }
+def getter() = later
+def consume(): Bool = getter()(1)
+def later(x) = 42
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_named_bridge_1.sdr" >"$T89_ROOT/p43_named_1.out" 2>&1; then
+    echo "FAIL [p43_named_bridge_1]: expected type error when named tyvar bridges active placeholder" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_named_bridge_2.sdr" << 'EOF'
+def getter() = later
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def touch: Int -> Void = x -> { let _ = later(x); () }
+def consume(): Bool = getter()(1)
+def later(x) = 42
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_named_bridge_2.sdr" >"$T89_ROOT/p43_named_2.out" 2>&1; then
+    echo "FAIL [p43_named_bridge_2]: expected type error with getter first" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_named_bridge_ok.sdr" << 'EOF'
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def touch: Int -> Void = x -> { let _ = later(x); () }
+def getter() = later
+def consume(): Bool = getter()(1)
+def later(x) = x == 1
+def main(): Void = ()
+EOF
+"$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_named_bridge_ok.sdr" >/dev/null
+
 cat > "$T89_ROOT/p43_ctor_expected.sdr" << 'EOF'
 use std.str.{intToStr}
 
@@ -22570,17 +22605,22 @@ def main(): Void = {
     let miss = symLookupOrNeg(st, "Missing");
     let hit = symLookupOrNeg(st, "Eq");
 
-    // >2,000,000 fresh var & mode var identity parity across dense/sparse TySubst
+    // >2,000,000 and >2,000,000,000 fresh var & mode var identity parity across dense/sparse TySubst
     let ctx = initInferCtx();
     ctx.unique <- 2000000;
     let fv = freshVar(ctx);
     let fm = freshModeVar(ctx);
-    let eqHi = typesEqual(fv, TyVar(".2000001")) && typesEqual(fm, TyVar(".$m2000002"));
+    ctx.unique <- 2000000000;
+    let fv2b = freshVar(ctx);
+    let eqHi = typesEqual(fv, TyVar(".2000001")) && typesEqual(fm, TyVar(".$m2000002")) && typesEqual(fv2b, TyVar(".2000000001"));
     let denseSub = tySubstWithCap(8);
     let sparseSub = tySubstNew();
-    let occursBad = match unifyTypes(denseSub, fv, TyTuple([TyVar(".2000001")]), emptySpan()) {
-        Err(_) -> true,
-        Ok(()) -> false,
+    let occursBad = match (
+        unifyTypes(denseSub, fv, TyTuple([TyVar(".2000001")]), emptySpan()),
+        unifyTypes(denseSub, fv2b, TyTuple([TyVar(".2000000001")]), emptySpan())
+    ) {
+        (Err(_), Err(_)) -> true,
+        _ -> false,
     };
     substInsertSlot(denseSub, 4000002, TyCon("Int"));
     substInsertSlot(sparseSub, 4000005, TyCon("$Local"));
