@@ -125,13 +125,14 @@ if [ "${PACKAGE_DARWIN_X86_64:-0}" = "1" ] && [ "$OS_NAME" = "darwin" ] && [ "$A
     mkdir -p "$X64_DIR"
 
     "$PKG_BIN" --freestanding -e runtime/base.sdr -o "$X64_DIR/base.ll"
+    "$PKG_BIN" --freestanding -e runtime/conc.sdr -o "$X64_DIR/conc.ll"
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wno-override-module -x ir -c "$X64_DIR/base.ll" -o "$X64_DIR/base.o" &
     p1=$!
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_sys.c -o "$X64_DIR/sdr_sys.o" &
     p2=$!
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/runtime/gc_bitmap.c -o "$X64_DIR/gc_bitmap.o" &
     p3=$!
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/runtime/sdr_conc.c -o "$X64_DIR/sdr_conc.o" &
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wno-override-module -x ir -c "$X64_DIR/conc.ll" -o "$X64_DIR/conc.o" &
     p4=$!
     wait_rc=0
     for pid in "$p1" "$p2" "$p3" "$p4"; do
@@ -140,7 +141,7 @@ if [ "${PACKAGE_DARWIN_X86_64:-0}" = "1" ] && [ "$OS_NAME" = "darwin" ] && [ "$A
     if [ "$wait_rc" -ne 0 ]; then
         exit "$wait_rc"
     fi
-    ar rcs "$X64_DIR/libsidra_runtime.a" "$X64_DIR/base.o" "$X64_DIR/sdr_sys.o" "$X64_DIR/gc_bitmap.o" "$X64_DIR/sdr_conc.o"
+    ar rcs "$X64_DIR/libsidra_runtime.a" "$X64_DIR/base.o" "$X64_DIR/conc.o" "$X64_DIR/sdr_sys.o" "$X64_DIR/gc_bitmap.o"
 
     SIDRA_TARGET_ARCH=x86_64 CC="$CC" "$PKG_BIN" build --runtime "$X64_DIR/libsidra_runtime.a" -O2 -o "$X64_DIR/sidra"
     package_one "darwin" "x86_64" "$X64_DIR/sidra" "$X64_DIR/libsidra_runtime.a"

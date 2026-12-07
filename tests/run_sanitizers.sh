@@ -37,20 +37,25 @@ TSAN_FLAGS="-fsanitize=thread -fno-sanitize-recover=all"
 
 echo "[1/5] Building runtime with ASan + UBSan..."
 "$SIDRA_BIN" --freestanding -e runtime/base.sdr -o "$TMP_DIR/rt_base.ll"
-sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/rt_base.ll" \
-    > "$TMP_DIR/rt_base_asan.ll"
-"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_base_asan.ll" -o "$TMP_DIR/asan_base.o"
-for src in runtime/sdr_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/sdr_conc.c; do
+"$SIDRA_BIN" --freestanding -e runtime/conc.sdr -o "$TMP_DIR/rt_conc.ll"
+for mod in base conc; do
+    sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/rt_${mod}.ll" \
+        > "$TMP_DIR/rt_${mod}_asan.ll"
+    "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_asan.ll" -o "$TMP_DIR/asan_${mod}.o"
+done
+for src in runtime/sdr_sys.c runtime/runtime/gc_bitmap.c; do
     obj="$TMP_DIR/asan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $ASAN_FLAGS -c "$src" -o "$obj"
 done
 ar rcs "$TMP_DIR/libsidra_rt_asan.a" "$TMP_DIR"/asan_*.o
 
 echo "[2/5] Building runtime with TSan..."
-sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/rt_base.ll" \
-    > "$TMP_DIR/rt_base_tsan.ll"
-"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_base_tsan.ll" -o "$TMP_DIR/tsan_base.o"
-for src in runtime/sdr_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/sdr_conc.c; do
+for mod in base conc; do
+    sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/rt_${mod}.ll" \
+        > "$TMP_DIR/rt_${mod}_tsan.ll"
+    "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_tsan.ll" -o "$TMP_DIR/tsan_${mod}.o"
+done
+for src in runtime/sdr_sys.c runtime/runtime/gc_bitmap.c; do
     obj="$TMP_DIR/tsan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $TSAN_FLAGS -c "$src" -o "$obj"
 done
