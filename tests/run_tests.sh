@@ -23828,6 +23828,45 @@ if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r15_witness_bool_bad.sdr" >/dev/
     exit 1
 fi
 
+# Case R16a/b/c: Structural FunDep match over arrow types (`Int -> b`) and mode-polymorphic ADTs
+# (`Wrap b` with hidden mode param) must accept compatible flexible mode vars while still rejecting
+# concrete mode conflicts (`Send` / `$Shared` vs `$Local`).
+cat > "$T89_ROOT/p43_r16_arrow.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (Int -> Bool) { def out(key) = n -> n == key }
+def (Out k a, Out k (Int -> b)) => first(key: k, xs: a, witness: b): a = later(xs, witness)
+def second(f: Int -> c, x: c): Int -> c = later(f, x)
+def later(xs, y) = xs
+def main(): Void = printLn(if (first(0, n -> n == 0, false)(0) && second(n -> n + 1, 7)(2) == 3) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r16_arrow$EXE_EXT" "$T89_ROOT/p43_r16_arrow.sdr"
+assert_eq "p43_r16_arrow_native" "ok" "$("$T89_ROOT/p43_r16_arrow$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r16_mode_adt.sdr" << 'EOF'
+data Wrap a { Wrap { value: a, run: Int -> a } }
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (Wrap Bool) { def out(key) = Wrap { value: true, run: n -> n == key } }
+def (Out k a, Out k (Wrap b)) => first(key: k, xs: a, witness: b): a = later(xs, witness)
+def second(x: c): Wrap c = later(Wrap { value: x, run: n -> x }, x)
+def later(xs, y) = xs
+def main(): Void = { let v = first(0, Wrap { value: true, run: n -> false }, false); printLn(if (v.value && second(7).value == 7) "ok" else "bad") }
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r16_mode_adt$EXE_EXT" "$T89_ROOT/p43_r16_mode_adt.sdr"
+assert_eq "p43_r16_mode_adt_native" "ok" "$("$T89_ROOT/p43_r16_mode_adt$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r16_send_local_bad.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (Send (Int -> Bool)) { def out(key) = n -> n == key }
+def (Out k a, Out k (Send (Int -> b))) => first(key: k, xs: a, witness: b): a = later(xs, witness)
+def second(x: c): Int -> c = { let r = cell 0; later(n -> { r <- @r + n; x }, x) }
+def later(xs, y) = xs
+def main(): Void = printLn("bad")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r16_send_local_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r16_send_local_bad]: expected Send vs Local closure mode mismatch to be rejected" >&2
+    exit 1
+fi
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
