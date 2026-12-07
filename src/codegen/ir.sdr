@@ -6,7 +6,8 @@ use std.list.{listRev, listLen, listMap, listAppend}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapLen}
 use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushStr, bytesPushByte, bytesPushBytes, bytesToString}
-use std.str.{intToStr, strJoin, strStartsWith}
+use std.str.{intToStr, strJoin, strStartsWith, strContains, strIndexOfByte}
+use builtins.isFreestandingMode
 use sys.ffi.{toString as ptrToString}
 use scope_region.{optimizeScopeRegions, regionWordCount, regionMaskFits, regionTaglessMaskFits, regionNodeHeader}
 use diag.{diagGetFile, diagSpanLineCol, hexDigitUpperByte}
@@ -276,7 +277,11 @@ def tryNullNicheSingleField(
         Cons(innerTy, Nil) ->
             if (typeHasTyVar(innerTy) || !isNullNicheInnerType(innerTy, visiting)) None
             else {
-                let sentinel = match innerTy { TyCon("Ptr") -> 0, _ -> 1 };
+                let sentinel = match innerTy {
+                    TyCon("Ptr") -> 0,
+                    TyComp(TyCon("Cell"), _) -> if (isFreestandingMode()) 0 else 1,
+                    _ -> 1,
+                };
                 let ptrF = [innerTy];
                 Some((MkUnboxedAdtSpec {
                     uaHasTag: false,
@@ -1011,11 +1016,108 @@ def emitArrayTypeDescGlobal(mctx: ModEmitCtx, elemTy: Type): Option String = {
     }
 }
 
-pub def emitGcArrayAlloc(mctx: ModEmitCtx, fctx: FnEmitCtx, elemTy: Type, totalBytes: String): String =
+pub def gFreestandingErrors: Cell (List String) = cell Nil
+
+pub def clearFreestandingErrors(): Void = {
+    gFreestandingErrors <- Nil
+}
+
+pub def recordFreestandingError(msg: String): Void = {
+    gFreestandingErrors <- Cons(msg, @gFreestandingErrors)
+}
+
+pub def takeFreestandingErrors(): List String = {
+    let errs = listRev(@gFreestandingErrors);
+    gFreestandingErrors <- Nil;
+    errs
+}
+
+def lineHasCallToSym(line: String, sym: String): Bool =
+    if (!strStartsWith(line, "  ") || !strContains(line, sym)) false
+    else {
+        let n = strLen(line);
+        let found = cell false;
+        let i = cell 0;
+        while (@i + 5 <= n && !@found) {
+            let k = @i;
+            if (
+                strByteAt(line, k) == 99 && strByteAt(line, k + 1) == 97
+                && strByteAt(line, k + 2) == 108 && strByteAt(line, k + 3) == 108
+                && strByteAt(line, k + 4) == 32
+            ) {
+                if (strContains(strSlice(line, k + 5, n), sym)) found <- true
+            };
+            i <- k + 1
+        };
+        @found
+    }
+
+def irHasForbiddenCall(irText: String, sym: String): Bool =
+    if (!strContains(irText, sym)) false
+    else {
+        let n = strLen(irText);
+        let pos = cell 0;
+        let found = cell false;
+        while (@pos < n && !@found) {
+            let start = @pos;
+            let endIdx = match strIndexOfByte(irText, 10, start) {
+                Some(nl) -> nl,
+                None -> n,
+            };
+            if (endIdx > start + 2 && strByteAt(irText, start) == 32 && strByteAt(irText, start + 1) == 32) {
+                if (lineHasCallToSym(strSlice(irText, start, endIdx), sym)) found <- true
+            };
+            pos <- endIdx + 1
+        };
+        @found
+    }
+
+pub def validateFreestandingIr(irText: String): Result Void String = {
+    let errs = takeFreestandingErrors();
+    match errs {
+        Cons(_, _) -> Err("freestanding compilation failed:\n  " + strJoin(errs, "\n  ")),
+        Nil -> {
+            let forbidden = [
+                "@gc_alloc(",
+                "@gc_alloc_atomic(",
+                "@gc_alloc_atomic_uninit(",
+                "@gc_alloc_masked(",
+                "@gc_alloc_masked_uninit(",
+                "@gc_alloc_typed(",
+                "@gc_alloc_typed_array(",
+                "@__sdr_tlab_alloc_",
+                "@gc_write_barrier(",
+                "@gc_write_barrier_slot(",
+                "@gc_safepoint_slow(",
+                "@gc_host_enter(",
+                "@gc_host_enter_atomic(",
+                "@gc_host_leave(",
+                "@gc_enter_blocking_capture(",
+                "@gc_leave_blocking("
+            ];
+            let foundRev = cell Nil;
+            forEach(forbidden, sym -> {
+                if (irHasForbiddenCall(irText, sym)) {
+                    foundRev <- Cons("forbidden GC/runtime call '" + sym + "' in freestanding IR", @foundRev)
+                }
+            });
+            match listRev(@foundRev) {
+                Nil -> Ok(()),
+                fs -> Err("freestanding compilation failed:\n  " + strJoin(fs, "\n  ")),
+            }
+        },
+    }
+}
+
+pub def emitGcArrayAlloc(mctx: ModEmitCtx, fctx: FnEmitCtx, elemTy: Type, totalBytes: String): String = {
+    if (isFreestandingMode()) {
+        recordFreestandingError("freestanding mode forbids GC array allocation in '" + fctx.fcName + "'")
+    };
     match emitArrayTypeDescGlobal(mctx, elemTy) {
         Some(sym) -> emitAssign(fctx, "call ptr @gc_alloc_typed_array(i64 " + totalBytes + ", ptr " + sym + ")"),
         None -> emitAssign(fctx, "call ptr @gc_alloc(i64 " + totalBytes + ")"),
     }
+}
 
 def emitWideGcAllocOrFallback(mctx: ModEmitCtx, fctx: FnEmitCtx, byteSz: Int, bmap: MutArray Int64, bwords: Int, ok: Bool): String =
     if (!ok || bwords <= 0) emitAssign(fctx, "call ptr @gc_alloc(i64 " + intToStr(byteSz) + ")")
@@ -1033,7 +1135,10 @@ def emitGcAllocByMask(
     isAtomic: Bool,
     computeMask: () -> Option Int64,
     accumWide: (MutArray Int64, Int) -> Bool
-): String =
+): String = {
+    if (isFreestandingMode()) {
+        recordFreestandingError("freestanding mode forbids implicit GC heap allocation (" + intToStr(byteSz) + " bytes) in '" + fctx.fcName + "'")
+    };
     if (isAtomic) {
         emitInlineNurseryAlloc(mctx, fctx, byteSz, true, false, 0, "call ptr @gc_alloc_atomic_uninit(i64 " + intToStr(byteSz) + ")")
     } else {
@@ -1052,6 +1157,7 @@ def emitGcAllocByMask(
             },
         }
     }
+}
 
 pub def emitGcAllocForType(mctx: ModEmitCtx, fctx: FnEmitCtx, byteSz: Int, ty: Type): String =
     emitGcAllocByMask(mctx, fctx, byteSz, isNoscanElemType(ty),
@@ -1277,6 +1383,7 @@ pub data FnEmitCtx {
         fcCurLocId: Cell Int,
         fcCurSpan: Cell Span,
         fcVerifiedSafe: Bool,
+        fcHasAllocaAddr: Cell Bool,
     },
 }
 
@@ -1695,12 +1802,18 @@ pub def emitCAbiTrampoline(
         CAbiRetSret(_, _) -> "void",
     };
 
-    let anchor = emitEntryAlloca(fctx, "i64");
-    emitLine(fctx, "store i64 0, ptr " + anchor + ", align 8");
-    let tokReg = emitAssign(fctx, "call i64 @gc_host_enter_atomic(ptr " + anchor + ")");
-    if (mctx.mcUseGlobalsOnce) {
-        emitLine(fctx, "call void @__sdr_init_globals_once()")
-    };
+    let freeMode = isFreestandingMode();
+    let tokReg =
+        if (freeMode) ""
+        else {
+            let anchor = emitEntryAlloca(fctx, "i64");
+            emitLine(fctx, "store i64 0, ptr " + anchor + ", align 8");
+            let t = emitAssign(fctx, "call i64 @gc_host_enter_atomic(ptr " + anchor + ")");
+            if (mctx.mcUseGlobalsOnce) {
+                emitLine(fctx, "call void @__sdr_init_globals_once()")
+            };
+            t
+        };
 
     let sdrArgTysRev = cell Nil;
     let sdrArgValsRev = cell Nil;
@@ -1748,17 +1861,18 @@ pub def emitCAbiTrampoline(
     let sdrRetLlvm = getFnRetLlvmType(retSidraTy);
     let targetSym = sidraCallImplSym(mctx, fd.fnName);
 
+    let callAttr = if (freeMode) "" else " noinline";
     let sdrRes =
         if (sdrRetLlvm == "void") {
-            emitLine(fctx, "call void " + targetSym + "(" + sdrCallArgs + ") noinline");
+            emitLine(fctx, "call void " + targetSym + "(" + sdrCallArgs + ")" + callAttr);
             "0"
         } else {
-            emitAssign(fctx, "call " + sdrRetLlvm + " " + targetSym + "(" + sdrCallArgs + ") noinline")
+            emitAssign(fctx, "call " + sdrRetLlvm + " " + targetSym + "(" + sdrCallArgs + ")" + callAttr)
         };
 
     match retMode {
         CAbiRetVoid -> {
-            emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")");
+            if (!freeMode) emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")");
             emitTermLine(fctx, "ret void")
         },
         CAbiRetDirect(cRetTy) -> {
@@ -1769,14 +1883,14 @@ pub def emitCAbiTrampoline(
                     TyCon("String") -> emitSidraStringToCStr(fctx, unwrappedRes),
                     _ -> unwrappedRes,
                 };
-            emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")");
+            if (!freeMode) emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")");
             emitTermLine(fctx, "ret " + cRetTy + " " + finalRes)
         },
         CAbiRetSret(sTy, aln) -> {
             let (_, unwrappedRes) = emitUnwrapTransparentNewtype(mctx, fctx, retSidraTy, sdrRes);
             let sretP = match sretRegOpt { Some(r) -> r, None -> "null" };
             emitLine(fctx, "store " + sTy + " " + unwrappedRes + ", ptr " + sretP + ", align " + intToStr(aln));
-            emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")");
+            if (!freeMode) emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")");
             emitTermLine(fctx, "ret void")
         },
     };
@@ -2452,6 +2566,7 @@ def buildFnEmitCtx(
         fcCurLocId: cell curLocId,
         fcCurSpan: cell curSpan,
         fcVerifiedSafe: mapContains(@gVerifiedSafeFns, fnName),
+        fcHasAllocaAddr: cell false,
     }
 }
 
@@ -2591,7 +2706,7 @@ pub def emitStore(fctx: FnEmitCtx, llvmTy: String, val: String, ptrVal: String):
 // True Concurrent Tri-Color Major Mark can read pointer slots concurrently with zero CPU overhead
 // and strict C11 / TSan data-race freedom.
 pub def emitAtomicPtrSafeStore(fctx: FnEmitCtx, ty: Type, llvmTy: String, val: String, ptrVal: String): Void =
-    if (isNoscanElemType(ty)) {
+    if (isFreestandingMode() || isNoscanElemType(ty)) {
         emitStore(fctx, llvmTy, val, ptrVal)
     } else if (llvmTy == "ptr") {
         let normVal = if (val == "0") "null" else val;
@@ -2846,12 +2961,16 @@ def emitInlineWriteBarrierCall(fctx: FnEmitCtx, containerPtr: String, callInstr:
 }
 
 pub def emitInlineWriteBarrier(fctx: FnEmitCtx, containerPtr: String): Void =
-    emitInlineWriteBarrierCall(fctx, containerPtr, "call void @gc_write_barrier(ptr " + containerPtr + ")")
+    if (!isFreestandingMode()) {
+        emitInlineWriteBarrierCall(fctx, containerPtr, "call void @gc_write_barrier(ptr " + containerPtr + ")")
+    }
 
 pub def emitInlineSlotWriteBarrier(fctx: FnEmitCtx, containerPtr: String, slotPtr: String, elemBytes: Int): Void =
-    emitInlineWriteBarrierCall(fctx, containerPtr, "call void @gc_write_barrier_slot(ptr " + containerPtr + ", ptr " + slotPtr + ", i64 " + intToStr(elemBytes) + ")")
+    if (!isFreestandingMode()) {
+        emitInlineWriteBarrierCall(fctx, containerPtr, "call void @gc_write_barrier_slot(ptr " + containerPtr + ", ptr " + slotPtr + ", i64 " + intToStr(elemBytes) + ")")
+    }
 
-pub def emitGcSafepointPoll(fctx: FnEmitCtx): Void = {
+pub def emitGcSafepointPoll(fctx: FnEmitCtx): Void = if (!isFreestandingMode()) {
     let flag = emitAssign(fctx, "load atomic i32, ptr @__sdr_gc_stw_requested monotonic, align 4");
     let needSp = emitAssign(fctx, "icmp ne i32 " + flag + ", 0");
     let slowBlk = appendBlock(fctx, "gc.sp.slow");
@@ -3521,8 +3640,8 @@ pub def formatTypedArgs(argTys: List String, argVals: List String): String =
 
 def emitDeclareEntries(out: Bytes, declaredSyms: Map String Bool, definedFns: Map String FunDef, decls: List (String, String)): Void = {
     forEach(decls, ((sym, line)) -> {
-        mapInsert(declaredSyms, sym, true);
-        if (!mapContains(definedFns, sym)) {
+        if (!mapContains(declaredSyms, sym) && !mapContains(definedFns, sym)) {
+            mapInsert(declaredSyms, sym, true);
             bytesPushStr(out, line);
             bytesPushByte(out, 10)
         }
@@ -3652,6 +3771,28 @@ def mathRuntimeDeclares(suf: String, ty: String): List (String, String) = {
         let params = if (arity == 1) ty else if (arity == 2) ty + ", " + ty else ty + ", " + ty + ", " + ty;
         (sym, "declare " + ty + " @" + sym + "(" + params + ") nounwind willreturn memory(none)")
     })
+}
+
+pub def emitFreestandingDeclares(out: Bytes, declaredSyms: Map String Bool, definedFns: Map String FunDef): Void = {
+    let llvmPrims = [
+        ("sdr_div_zero_fail", "declare void @sdr_div_zero_fail() cold noreturn nounwind"),
+        ("sdr_match_fail", "declare void @sdr_match_fail() cold noreturn nounwind"),
+        ("sdr_bounds_fail64", "declare void @sdr_bounds_fail64(i64, i64) cold noreturn nounwind"),
+        ("sdr_contract_fail_len", "declare void @sdr_contract_fail_len(ptr) cold noreturn nounwind"),
+        ("sdr_panic_len", "declare void @sdr_panic_len(ptr) cold noreturn nounwind"),
+        ("sdr_str_cmp_len", "declare i32 @sdr_str_cmp_len(ptr, ptr) nounwind willreturn memory(argmem: read)"),
+        ("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg) nounwind"),
+        ("llvm.assume", "declare void @llvm.assume(i1) nounwind"),
+        ("llvm.memmove.p0.p0.i64", "declare void @llvm.memmove.p0.p0.i64(ptr writeonly, ptr readonly, i64, i1 immarg) nounwind"),
+        ("llvm.memset.p0.i64", "declare void @llvm.memset.p0.i64(ptr writeonly, i8, i64, i1 immarg) nounwind"),
+        ("llvm.ctpop.i64", "declare i64 @llvm.ctpop.i64(i64) nounwind willreturn memory(none)"),
+        ("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0() nounwind"),
+        ("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr) nounwind")
+    ];
+    emitDeclareEntries(out, declaredSyms, definedFns, llvmPrims);
+    emitDeclareEntries(out, declaredSyms, definedFns, mathRuntimeDeclares("f64", "double"));
+    emitDeclareEntries(out, declaredSyms, definedFns, mathRuntimeDeclares("f32", "float"));
+    bytesPushByte(out, 10)
 }
 
 pub def emitRuntimeDeclares(out: Bytes, declaredSyms: Map String Bool, definedFns: Map String FunDef): Void = {

@@ -4,11 +4,13 @@ use std.control.{Foldable, forEach}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen}
 use std.map.{mapGet, mapContains, mapInsert}
+use std.bytes.bytesPushStr
 use std.str.{intToStr, strJoin, strStartsWith}
 use ast.{
-    Type, TyVoid, TyComp, schemeBody,
+    Type, TyVoid, TyCon, TyComp, schemeBody,
     LitInt, LitStr, OpAdd, UnNeg
 }
+use builtins.{isFreestandingMode, stripRuntimeIntrinsicSuffix}
 use core.{
     TaggedTerm, TmLit, TmVar, TmApplyDir, TmLet, TmBin, TmUn, isStackAlloc
 }
@@ -22,7 +24,8 @@ use codegen.ir.{
     ensureCCallbackTrampoline,
     appendBlock, setInsertBlock, blockLabel,
     emitLine, emitTermLine, emitAssign, emitEntryAlloca,
-    emitBr, emitCondBr, emitGep, emitLoad, emitStore, emitAtomicPtrSafeStore, ensureLlvmIntrinsicDecl,
+    emitBr, emitCondBr, emitGep, emitStructFieldPtr, emitLoad, emitStore, emitAtomicPtrSafeStore, ensureLlvmIntrinsicDecl,
+    recordFreestandingError,
     lookupVarSlot, emitInlineWriteBarrier, emitInlineSlotWriteBarrier,
     boxSidraValue, unboxSidraValue, emitNullableBoxToPair,
     emitClosureFnSlot, emitClosureFvsPtr,
@@ -42,10 +45,265 @@ pub data BuiltinEmitHooks {
 // Binary Operators, Intrinsics, Pattern Matching, and Expression Emission
 // ============================================================================
 
-def extractConstIntTerm(tm: TaggedTerm): Int = match tm.tnode {
-    TmLit(LitInt(n)) -> n,
-    TmUn(UnNeg, inner) -> 0 - extractConstIntTerm(inner),
-    _ -> 0,
+def tryExtractConstIntTerm(tm: TaggedTerm): Option Int = match tm.tnode {
+    TmLit(LitInt(n)) -> Some(n),
+    TmUn(UnNeg, inner) -> match tryExtractConstIntTerm(inner) {
+        Some(v) -> Some(0 - v),
+        None -> None,
+    },
+    _ -> None,
+}
+
+def extractConstIntTerm(tm: TaggedTerm): Int = match tryExtractConstIntTerm(tm) {
+    Some(n) -> n,
+    None -> 0,
+}
+
+def extractConstStrTerm(tm: TaggedTerm): Option String = match tm.tnode {
+    TmLit(LitStr(s)) -> Some(s),
+    _ -> None,
+}
+
+def extractCellElemType(ty: Type): Type = match ty {
+    TyComp(TyCon("Cell"), elemTy) -> elemTy,
+    _ -> TyVoid,
+}
+
+def rtAtomicOrderStr(ord: Int): String =
+    if (ord == 0) "monotonic"
+    else if (ord == 1) "acquire"
+    else if (ord == 2) "release"
+    else if (ord == 3) "acq_rel"
+    else "seq_cst"
+
+def isAtomicIntLlvmTy(aTy: String): Bool =
+    aTy == "i8" || aTy == "i16" || aTy == "i32" || aTy == "i64"
+
+def isAtomicScalarLlvmTy(aTy: String): Bool =
+    isAtomicIntLlvmTy(aTy) || aTy == "ptr"
+
+def isValidCasFailOrder(succOrd: Int, failOrd: Int): Bool =
+    if (failOrd == 0) true
+    else if (failOrd == 1) (succOrd == 1 || succOrd == 3 || succOrd == 4)
+    else if (failOrd == 4) (succOrd == 4)
+    else false
+
+def rtAtomicScalarTypeAndAlign(elemTy: Type, ptrSize: Int): (String, Int, Bool) = {
+    let rawLlvm = getValLlvmType(elemTy);
+    if (rawLlvm == "{ i32 }") ("i32", 4, true)
+    else {
+        let (_, aln) = typeSizeAndAlignFor(elemTy, ptrSize);
+        let effAln = if (aln <= 0) 1 else aln;
+        (rawLlvm, effAln, false)
+    }
+}
+
+def tryEmitRuntimeIntrinsic(
+    hooks: BuiltinEmitHooks,
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    rawName: String,
+    args: List TaggedTerm,
+    retTy: Type,
+    locals: List (String, VarSlot)
+): Option String = {
+    let name = stripRuntimeIntrinsicSuffix(rawName);
+    let ea = (idx: Int) -> (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, idx), locals, false);
+    if (name == "__rtCellFieldPtr") {
+        let baseTerm = nthArgTerm(args, 0);
+        let basePtr = (hooks.behEmitTerm)(mctx, fctx, baseTerm, locals, false);
+        let structTy = extractCellElemType(schemeBody(baseTerm.tscm));
+        let structLlvm = getValLlvmType(structTy);
+        let fieldIdx = extractConstIntTerm(nthArgTerm(args, 1));
+        if (strStartsWith(structLlvm, "{")) {
+            Some(emitStructFieldPtr(fctx, structLlvm, basePtr, fieldIdx))
+        } else {
+            recordFreestandingError("Cell field projection requires an unboxed struct, got '" + structLlvm + "' in '" + fctx.fcName + "'");
+            Some(basePtr)
+        }
+    } else if (name == "__rtGlobal" || name == "__rtTls") {
+        let isTls = name == "__rtTls";
+        match extractConstStrTerm(nthArgTerm(args, 0)) {
+            Some(symName) if (strLen(symName) > 0) -> {
+                if (strStartsWith(symName, ".") || strStartsWith(symName, "llvm.")) {
+                    recordFreestandingError("'" + name + "' cannot use reserved compiler/LLVM symbol name '" + symName + "' in '" + fctx.fcName + "'");
+                    Some("null")
+                } else {
+                    let elemTy = extractCellElemType(retTy);
+                    let elemLlvm = getValLlvmType(elemTy);
+                    let (_, rawAln) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
+                    let aln = if (rawAln <= 0) 1 else rawAln;
+                    let sym = llvmSym(symName);
+                    let key = "rt_sym:" + symName;
+                    let spec = (if (isTls) "tls:" else "global:") + elemLlvm;
+                    match mapGet(mctx.mcConstPool, key) {
+                        Some(prevSpec) ->
+                            if (prevSpec != spec) {
+                                recordFreestandingError("conflicting declaration for runtime symbol '" + symName + "' in '" + fctx.fcName + "' (previous '" + prevSpec + "', got '" + spec + "')")
+                            },
+                        None -> {
+                            mapInsert(mctx.mcConstPool, key, spec);
+                            let kw = if (isTls) "thread_local global " else "global ";
+                            bytesPushStr(mctx.mcStrDecls, sym + " = " + kw + elemLlvm + " zeroinitializer, align " + intToStr(aln) + "\n")
+                        },
+                    };
+                    Some(sym)
+                }
+            },
+            _ -> {
+                recordFreestandingError("'" + name + "' requires a non-empty string literal symbol name in '" + fctx.fcName + "'");
+                Some("null")
+            },
+        }
+    } else if (name == "__rtAlloca") {
+        let elemTy = extractCellElemType(retTy);
+        let elemLlvm = getValLlvmType(elemTy);
+        fctx.fcHasAllocaAddr <- true;
+        Some(emitEntryAlloca(fctx, elemLlvm))
+    } else if (name == "__rtAllocaArray") {
+        let elemTy = extractCellElemType(retTy);
+        let elemLlvm = getValLlvmType(elemTy);
+        match tryExtractConstIntTerm(nthArgTerm(args, 0)) {
+            Some(cnt) if (cnt > 0) -> {
+                fctx.fcHasAllocaAddr <- true;
+                Some(emitEntryAlloca(fctx, "[" + intToStr(cnt) + " x " + elemLlvm + "]"))
+            },
+            _ -> {
+                recordFreestandingError("'__rtAllocaArray' requires a positive integer literal count in '" + fctx.fcName + "'");
+                Some("null")
+            },
+        }
+    } else if (name == "__rtIndex") {
+        let elemTy = extractCellElemType(retTy);
+        let elemLlvm = getValLlvmType(elemTy);
+        let basePtr = ea(0);
+        let idxVal = ea(1);
+        Some(emitAssign(fctx, "getelementptr inbounds " + elemLlvm + ", ptr " + basePtr + ", i64 " + idxVal))
+    } else if (name == "__rtCellToPtr" || name == "__rtPtrToCell") {
+        Some(ea(0))
+    } else if (name == "__rtIntToPtr") {
+        Some(emitAssign(fctx, "inttoptr i64 " + ea(0) + " to ptr"))
+    } else if (name == "__rtPtrToInt") {
+        Some(emitAssign(fctx, "ptrtoint ptr " + ea(0) + " to i64"))
+    } else if (name == "__rtSizeOf") {
+        let elemTy = extractCellElemType(schemeBody(nthArgTerm(args, 0).tscm));
+        let (sz, _) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
+        Some(intToStr(sz))
+    } else if (name == "__rtAtomicLoad") {
+        let ptrVal = ea(0);
+        let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(retTy, mctx.mcPtrSize);
+        match tryExtractConstIntTerm(nthArgTerm(args, 1)) {
+            Some(ordVal) if ((ordVal == 0 || ordVal == 1 || ordVal == 4) && isAtomicScalarLlvmTy(aTy)) -> {
+                let ord = rtAtomicOrderStr(ordVal);
+                let raw = emitAssign(fctx, "load atomic " + aTy + ", ptr " + ptrVal + " " + ord + ", align " + intToStr(aln));
+                if (isEnum) Some(emitAssign(fctx, "insertvalue { i32 } poison, i32 " + raw + ", 0"))
+                else Some(raw)
+            },
+            _ -> {
+                recordFreestandingError("invalid '__rtAtomicLoad' type '" + aTy + "' or memory ordering (expected literal 0=monotonic, 1=acquire, or 4=seq_cst) in '" + fctx.fcName + "'");
+                Some(llvmZeroValForType(mctx, retTy))
+            },
+        }
+    } else if (name == "__rtAtomicStore") {
+        let ptrVal = ea(0);
+        let valTerm = nthArgTerm(args, 1);
+        let val = (hooks.behEmitTerm)(mctx, fctx, valTerm, locals, false);
+        let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(schemeBody(valTerm.tscm), mctx.mcPtrSize);
+        match tryExtractConstIntTerm(nthArgTerm(args, 2)) {
+            Some(ordVal) if ((ordVal == 0 || ordVal == 2 || ordVal == 4) && isAtomicScalarLlvmTy(aTy)) -> {
+                let ord = rtAtomicOrderStr(ordVal);
+                let rawVal =
+                    if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + val + ", 0")
+                    else if (aTy == "ptr" && val == "0") "null"
+                    else val;
+                emitLine(fctx, "store atomic " + aTy + " " + rawVal + ", ptr " + ptrVal + " " + ord + ", align " + intToStr(aln));
+                Some("0")
+            },
+            _ -> {
+                recordFreestandingError("invalid '__rtAtomicStore' type '" + aTy + "' or memory ordering (expected literal 0=monotonic, 2=release, or 4=seq_cst) in '" + fctx.fcName + "'");
+                Some("0")
+            },
+        }
+    } else if (name == "__rtAtomicCas") {
+        let ptrVal = ea(0);
+        let expTerm = nthArgTerm(args, 1);
+        let expVal = (hooks.behEmitTerm)(mctx, fctx, expTerm, locals, false);
+        let desVal = ea(2);
+        let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(schemeBody(expTerm.tscm), mctx.mcPtrSize);
+        match (tryExtractConstIntTerm(nthArgTerm(args, 3)), tryExtractConstIntTerm(nthArgTerm(args, 4))) {
+            (Some(sOrd), Some(fOrd)) if (sOrd >= 0 && sOrd <= 4 && isValidCasFailOrder(sOrd, fOrd) && isAtomicScalarLlvmTy(aTy)) -> {
+                let succOrd = rtAtomicOrderStr(sOrd);
+                let failOrd = rtAtomicOrderStr(fOrd);
+                let rawExp =
+                    if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + expVal + ", 0")
+                    else if (aTy == "ptr" && expVal == "0") "null"
+                    else expVal;
+                let rawDes =
+                    if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + desVal + ", 0")
+                    else if (aTy == "ptr" && desVal == "0") "null"
+                    else desVal;
+                let pair = emitAssign(fctx, "cmpxchg ptr " + ptrVal + ", " + aTy + " " + rawExp + ", " + aTy + " " + rawDes + " " + succOrd + " " + failOrd + ", align " + intToStr(aln));
+                Some(emitAssign(fctx, "extractvalue { " + aTy + ", i1 } " + pair + ", 1"))
+            },
+            _ -> {
+                recordFreestandingError("invalid '__rtAtomicCas' type '" + aTy + "' or memory orderings in '" + fctx.fcName + "'");
+                Some("false")
+            },
+        }
+    } else if (name == "__rtAtomicFetchAdd") {
+        let ptrVal = ea(0);
+        let deltaVal = ea(1);
+        let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(retTy, mctx.mcPtrSize);
+        match tryExtractConstIntTerm(nthArgTerm(args, 2)) {
+            Some(ordVal) if (ordVal >= 0 && ordVal <= 4 && !isEnum && isAtomicIntLlvmTy(aTy)) -> {
+                let ord = rtAtomicOrderStr(ordVal);
+                Some(emitAssign(fctx, "atomicrmw add ptr " + ptrVal + ", " + aTy + " " + deltaVal + " " + ord + ", align " + intToStr(aln)))
+            },
+            _ -> {
+                recordFreestandingError("invalid '__rtAtomicFetchAdd' type '" + aTy + "' (requires integer) or memory ordering (0..4) in '" + fctx.fcName + "'");
+                Some(llvmZeroValForType(mctx, retTy))
+            },
+        }
+    } else if (name == "__rtAtomicFence") {
+        match tryExtractConstIntTerm(nthArgTerm(args, 0)) {
+            Some(ordVal) if (ordVal >= 1 && ordVal <= 4) -> {
+                let ord = rtAtomicOrderStr(ordVal);
+                emitLine(fctx, "fence " + ord);
+                Some("0")
+            },
+            _ -> {
+                recordFreestandingError("invalid '__rtAtomicFence' memory ordering (expected literal 1=acquire, 2=release, 3=acq_rel, or 4=seq_cst) in '" + fctx.fcName + "'");
+                Some("0")
+            },
+        }
+    } else if (name == "__rtExpect") {
+        let cond = ea(0);
+        let exp = ea(1);
+        ensureLlvmIntrinsicDecl(mctx, "llvm.expect.i1", "declare i1 @llvm.expect.i1(i1, i1) nounwind readnone willreturn");
+        Some(emitAssign(fctx, "call i1 @llvm.expect.i1(i1 " + cond + ", i1 " + exp + ")"))
+    } else if (name == "__rtFrameAddr") {
+        ensureLlvmIntrinsicDecl(mctx, "llvm.frameaddress.p0", "declare ptr @llvm.frameaddress.p0(i32 immarg) nounwind readnone willreturn");
+        Some(emitAssign(fctx, "call ptr @llvm.frameaddress.p0(i32 0)"))
+    } else if (name == "__rtCompilerBarrier") {
+        emitLine(fctx, "call void asm sideeffect \"\", \"~{memory}\"()");
+        Some("0")
+    } else if (name == "__rtTargetOs") {
+        let code =
+            if (@gPortableSimd) -1
+            else if (mctx.mcTargetOs == "linux") 0
+            else if (mctx.mcTargetOs == "macos" || mctx.mcTargetOs == "darwin") 1
+            else if (mctx.mcTargetOs == "ios") 2
+            else if (mctx.mcTargetOs == "windows") 3
+            else -1;
+        Some(intToStr(code))
+    } else if (name == "__rtTargetArch") {
+        let code =
+            if (@gPortableSimd) -1
+            else if (mctx.mcTargetArch == "x86_64") 0
+            else if (mctx.mcTargetArch == "arm64") 1
+            else -1;
+        Some(intToStr(code))
+    } else None
 }
 
 def emitSimdSplatElem(fctx: FnEmitCtx, lanes: Int, elemLlvm: String, elemVal: String): String = {
@@ -872,7 +1130,9 @@ pub def tryEmitIntrinsic(
             else { let b = ea(1); ty + " " + a + ", " + ty + " " + b + ", " + ty + " " + ea(2) };
         Some(emitAssign(fctx, "call " + ty + " " + sym + "(" + callArgs + ")"))
     };
-    if (name == "$gs$contract_fail") {
+    if (strStartsWith(name, "__rt")) {
+        tryEmitRuntimeIntrinsic(hooks, mctx, fctx, name, args, retTy, locals)
+    } else if (name == "$gs$contract_fail") {
         emitLine(fctx, "call void @sdr_contract_fail_len(ptr " + ea(0) + ")");
         Some("0")
     } else if (name == "panic") {
@@ -882,8 +1142,13 @@ pub def tryEmitIntrinsic(
         setInsertBlock(fctx, afterBlk);
         Some(if (isVoidSidraType(retTy)) "0" else llvmZeroValue(getValLlvmType(retTy)))
     } else if (name == "__sdr_main_report_err") {
-        emitLine(fctx, "call void @sdr_main_report_err_len(ptr " + ea(0) + ")");
-        Some("0")
+        if (isFreestandingMode()) {
+            recordFreestandingError("freestanding mode does not support runtime intrinsic '" + name + "' in '" + fctx.fcName + "'");
+            Some("0")
+        } else {
+            emitLine(fctx, "call void @sdr_main_report_err_len(ptr " + ea(0) + ")");
+            Some("0")
+        }
     } else if (name == "__sdr_requires" || name == "assert" || name == "$gs$assert") {
         if (fctx.fcVerifiedSafe) {
             match args {
@@ -899,21 +1164,26 @@ pub def tryEmitIntrinsic(
     } else if (name == "__sdr_ensures" || name == "__sdr_invariant" || name == "__sdr_decreases" || name == "assume" || name == "$gs$assume") {
         Some("0")
     } else if (name == "__blackBox") {
-        let a0 = nthArgTerm(args, 0);
-        let argVal = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
-        let valTy = schemeBody(a0.tscm);
-        match valTy {
-            TyVoid -> {
-                emitLine(fctx, "call void @sdr_bench_black_box_void()");
-                Some("0")
-            },
-            _ -> {
-                let llvmTy = getValLlvmType(valTy);
-                let slot = emitEntryAlloca(fctx, llvmTy);
-                emitStore(fctx, llvmTy, argVal, slot);
-                emitLine(fctx, "call void @sdr_bench_black_box_mem(ptr " + slot + ")");
-                Some(emitLoad(fctx, llvmTy, slot))
-            },
+        if (isFreestandingMode()) {
+            recordFreestandingError("freestanding mode does not support runtime intrinsic '" + name + "' in '" + fctx.fcName + "'");
+            Some(if (isVoidSidraType(retTy)) "0" else llvmZeroValue(getValLlvmType(retTy)))
+        } else {
+            let a0 = nthArgTerm(args, 0);
+            let argVal = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
+            let valTy = schemeBody(a0.tscm);
+            match valTy {
+                TyVoid -> {
+                    emitLine(fctx, "call void @sdr_bench_black_box_void()");
+                    Some("0")
+                },
+                _ -> {
+                    let llvmTy = getValLlvmType(valTy);
+                    let slot = emitEntryAlloca(fctx, llvmTy);
+                    emitStore(fctx, llvmTy, argVal, slot);
+                    emitLine(fctx, "call void @sdr_bench_black_box_mem(ptr " + slot + ")");
+                    Some(emitLoad(fctx, llvmTy, slot))
+                },
+            }
         }
     } else if (name == "cellNew" || name == "$gs$cellNew") {
         let a0 = nthArgTerm(args, 0);
@@ -1236,36 +1506,56 @@ pub def tryEmitIntrinsic(
         let p = ea(0);
         Some(emitCStrToSidraString(mctx, fctx, p, false))
     } else if (name == "__floatToStr") {
-        let f = ea(0);
-        let buf = emitEntryAlloca(fctx, "[64 x i8]");
-        let n32 = emitAssign(fctx, "call i32 @sdr_fmt_f64(double " + f + ", ptr " + buf + ", i32 64)");
-        let neg = emitAssign(fctx, "icmp slt i32 " + n32 + ", 0");
-        let nPos = emitAssign(fctx, "select i1 " + neg + ", i32 0, i32 " + n32);
-        let over = emitAssign(fctx, "icmp sgt i32 " + nPos + ", 64");
-        let nClamp = emitAssign(fctx, "select i1 " + over + ", i32 64, i32 " + nPos);
-        let n64 = emitAssign(fctx, "zext i32 " + nClamp + " to i64");
-        Some(allocCopyNulStr(fctx, buf, n64))
+        if (isFreestandingMode()) {
+            recordFreestandingError("freestanding mode does not support runtime intrinsic '" + name + "' in '" + fctx.fcName + "'");
+            Some("null")
+        } else {
+            let f = ea(0);
+            let buf = emitEntryAlloca(fctx, "[64 x i8]");
+            let n32 = emitAssign(fctx, "call i32 @sdr_fmt_f64(double " + f + ", ptr " + buf + ", i32 64)");
+            let neg = emitAssign(fctx, "icmp slt i32 " + n32 + ", 0");
+            let nPos = emitAssign(fctx, "select i1 " + neg + ", i32 0, i32 " + n32);
+            let over = emitAssign(fctx, "icmp sgt i32 " + nPos + ", 64");
+            let nClamp = emitAssign(fctx, "select i1 " + over + ", i32 64, i32 " + nPos);
+            let n64 = emitAssign(fctx, "zext i32 " + nClamp + " to i64");
+            Some(allocCopyNulStr(fctx, buf, n64))
+        }
     } else if (name == "__parseFloatRaw") {
-        let s = ea(0);
-        let cstr = emitGep(fctx, "i8", s, "8");
-        Some(emitAssign(fctx, "call double @strtod(ptr " + cstr + ", ptr null)"))
+        if (isFreestandingMode()) {
+            recordFreestandingError("freestanding mode does not support runtime intrinsic '" + name + "' in '" + fctx.fcName + "'");
+            Some("0.0")
+        } else {
+            let s = ea(0);
+            let cstr = emitGep(fctx, "i8", s, "8");
+            Some(emitAssign(fctx, "call double @strtod(ptr " + cstr + ", ptr null)"))
+        }
     } else if (name == "__randSeed") {
-        Some(emitAssign(fctx, "call i64 @sdr_sys_rand_seed()"))
+        if (isFreestandingMode()) {
+            recordFreestandingError("freestanding mode does not support runtime intrinsic '" + name + "' in '" + fctx.fcName + "'");
+            Some("0")
+        } else {
+            Some(emitAssign(fctx, "call i64 @sdr_sys_rand_seed()"))
+        }
     } else if (name == "__hostOs") {
-        let rawCStr = emitAssign(fctx, "call ptr @sdr_sys_host_os()");
-        let nullBlk = appendBlock(fctx, "hostos.null");
-        let nonNullBlk = appendBlock(fctx, "hostos.nonnull");
-        let doneBlk = appendBlock(fctx, "hostos.done");
-        let isNull = emitAssign(fctx, "icmp eq ptr " + rawCStr + ", null");
-        emitCondBr(fctx, isNull, nullBlk, nonNullBlk);
-        setInsertBlock(fctx, nullBlk);
-        let fallbackSym = emitGlobalStringConst(mctx, "posix");
-        emitBr(fctx, doneBlk);
-        setInsertBlock(fctx, nonNullBlk);
-        let converted = emitCStrToSidraString(mctx, fctx, rawCStr, false);
-        emitBr(fctx, doneBlk);
-        setInsertBlock(fctx, doneBlk);
-        Some(emitAssign(fctx, "phi ptr [ " + fallbackSym + ", %" + blockLabel(fctx, nullBlk) + " ], [ " + converted + ", %" + blockLabel(fctx, nonNullBlk) + " ]"))
+        if (isFreestandingMode()) {
+            recordFreestandingError("freestanding mode does not support runtime intrinsic '" + name + "' in '" + fctx.fcName + "'");
+            Some("null")
+        } else {
+            let rawCStr = emitAssign(fctx, "call ptr @sdr_sys_host_os()");
+            let nullBlk = appendBlock(fctx, "hostos.null");
+            let nonNullBlk = appendBlock(fctx, "hostos.nonnull");
+            let doneBlk = appendBlock(fctx, "hostos.done");
+            let isNull = emitAssign(fctx, "icmp eq ptr " + rawCStr + ", null");
+            emitCondBr(fctx, isNull, nullBlk, nonNullBlk);
+            setInsertBlock(fctx, nullBlk);
+            let fallbackSym = emitGlobalStringConst(mctx, "posix");
+            emitBr(fctx, doneBlk);
+            setInsertBlock(fctx, nonNullBlk);
+            let converted = emitCStrToSidraString(mctx, fctx, rawCStr, false);
+            emitBr(fctx, doneBlk);
+            setInsertBlock(fctx, doneBlk);
+            Some(emitAssign(fctx, "phi ptr [ " + fallbackSym + ", %" + blockLabel(fctx, nullBlk) + " ], [ " + converted + ", %" + blockLabel(fctx, nonNullBlk) + " ]"))
+        }
     } else if (name == "strLen") {
         Some(emitLoad(fctx, "i64", ea(0)))
     } else if (name == "strByteAt") {
@@ -1280,18 +1570,31 @@ pub def tryEmitIntrinsic(
         let b8 = emitLoad(fctx, "i8", emitGep(fctx, "i8", s, off));
         Some(emitAssign(fctx, "zext i8 " + b8 + " to i64"))
     } else if (name == "sysArgc") {
-        let c32 = emitLoad(fctx, "i32", "@__sdr_argc");
-        Some(emitAssign(fctx, "sext i32 " + c32 + " to i64"))
+        if (isFreestandingMode()) {
+            recordFreestandingError("freestanding mode does not support runtime intrinsic '" + name + "' in '" + fctx.fcName + "'");
+            Some("0")
+        } else {
+            let c32 = emitLoad(fctx, "i32", "@__sdr_argc");
+            Some(emitAssign(fctx, "sext i32 " + c32 + " to i64"))
+        }
     } else if (name == "sysArgv") {
-        let idx64 = ea(0);
-        let argc32 = emitLoad(fctx, "i32", "@__sdr_argc");
-        let argc64 = emitAssign(fctx, "sext i32 " + argc32 + " to i64");
-        let oob = emitAssign(fctx, "icmp uge i64 " + idx64 + ", " + argc64);
-        emitBoundsTrapIf(fctx, oob, "cli.oob_trap", "cli.ok", idx64, argc64);
-        let argv = emitLoad(fctx, "ptr", "@__sdr_argv");
-        let elemP = emitGep(fctx, "ptr", argv, idx64);
-        let rawCStr = emitLoad(fctx, "ptr", elemP);
-        Some(emitCStrToSidraString(mctx, fctx, rawCStr, true))
+        if (isFreestandingMode()) {
+            recordFreestandingError("freestanding mode does not support runtime intrinsic '" + name + "' in '" + fctx.fcName + "'");
+            Some("null")
+        } else {
+            let idx64 = ea(0);
+            let argc32 = emitLoad(fctx, "i32", "@__sdr_argc");
+            let argc64 = emitAssign(fctx, "sext i32 " + argc32 + " to i64");
+            let oob = emitAssign(fctx, "icmp uge i64 " + idx64 + ", " + argc64);
+            emitBoundsTrapIf(fctx, oob, "cli.oob_trap", "cli.ok", idx64, argc64);
+            let argv = emitLoad(fctx, "ptr", "@__sdr_argv");
+            let elemP = emitGep(fctx, "ptr", argv, idx64);
+            let rawCStr = emitLoad(fctx, "ptr", elemP);
+            Some(emitCStrToSidraString(mctx, fctx, rawCStr, true))
+        }
+    } else if (strStartsWith(name, "__conc") && isFreestandingMode()) {
+        recordFreestandingError("freestanding mode does not support runtime intrinsic '" + name + "' in '" + fctx.fcName + "'");
+        Some(if (isVoidSidraType(retTy)) "0" else llvmZeroValue(getValLlvmType(retTy)))
     } else {
         tryEmitConcIntrinsic(hooks, mctx, fctx, name, args, retTy, locals)
     }
