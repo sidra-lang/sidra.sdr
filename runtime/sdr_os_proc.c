@@ -4,6 +4,21 @@
  * `sdr_sys_shell`, pipes, or watch-mode signal handling.
  */
 
+#if !defined(_WIN32)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include <stdint.h>
 
 int64_t sdr_sys_time_mono_ns(void);
@@ -834,19 +849,6 @@ int32_t sdr_watch_should_stop(void)
 }
 
 #else /* !defined(_WIN32) */
-
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE
-#endif
-#ifndef _DEFAULT_SOURCE
-#define _DEFAULT_SOURCE
-#endif
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#endif
 
 #include <errno.h>
 #include <fcntl.h>

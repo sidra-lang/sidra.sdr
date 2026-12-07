@@ -8,9 +8,10 @@
  *
  * `mode` argument to `sdr_os_stat(path, mode, out)`:
  *   0 = non-following lstat classification (`lstat_kind`)
- *   1 = following fast stat (`file_exists`, `is_dir`, `file_size`, `file_mtime_ms`)
+ *   1 = following fast stat (`is_dir`, `file_size`, `file_mtime_ms`)
  *   2 = following stat with full identity (`file_identity`: dev/ino/size/mtime/ctime)
  *   3 = following stat + executable bit check (`is_executable`)
+ *   4 = existence check (`file_exists`: POSIX `access(F_OK)` / Win32 `GetFileAttributesW`)
  */
 typedef struct {
     int32_t kind;       /* 0 = ENOENT/ENOTDIR, -1 = error, 1 = reg/other, 2 = dir, 3 = symlink, 4 = win dir symlink */

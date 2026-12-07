@@ -25887,7 +25887,8 @@ EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$T89_DIR/t89_pal_only$EXE_EXT" "$T89_DIR/pal_only.sdr"
 assert_eq "t89_pal_only_run" "PAL_ISOLATED_OK" "$("$T89_DIR/t89_pal_only$EXE_EXT")"
 if [ "$IS_WIN" = "0" ]; then
-    if nm "$T89_DIR/t89_pal_only$EXE_EXT" 2>/dev/null | grep -E '(^|_)sdr_(os_stat|net_tcp_listen|proc_spawn)($| )' >/dev/null 2>&1; then
+    T89_PAL_SYMS="$(nm "$T89_DIR/t89_pal_only$EXE_EXT")"
+    if printf '%s\n' "$T89_PAL_SYMS" | awk '{s=$NF; sub(/^_/, "", s); print s}' | grep -E '^(sdr_os_stat|sdr_net_tcp_listen|sdr_proc_spawn)$' >/dev/null 2>&1; then
         echo "FAIL [t89_pal_only_isolation]: minimal binary unexpectedly pulled in sdr_os_fs/net/proc" >&2
         exit 1
     fi

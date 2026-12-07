@@ -5,6 +5,21 @@
  * into a single thin `sdr_os_stat()` syscall consumed by pure Sidra `runtime/src/sys_fs.sdr`.
  */
 
+#if !defined(_WIN32)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 #include "include/sdr_os_stat.h"
@@ -78,6 +93,17 @@ int32_t sdr_os_stat(const char *path, int32_t mode, sdr_os_stat_t *out)
         out->kind = 1;
         out->is_reg = 1;
         return 0;
+    }
+
+    if (mode == 4) {
+        DWORD attrs = GetFileAttributesW(wp);
+        free(wp);
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            out->kind = 1;
+            return 0;
+        }
+        out->kind = 0;
+        return -1;
     }
 
     if (mode == 2) {
@@ -847,19 +873,6 @@ int32_t sdr_dlclose(void *handle)
 
 #else /* !defined(_WIN32) */
 
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE
-#endif
-#ifndef _DEFAULT_SOURCE
-#define _DEFAULT_SOURCE
-#endif
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#endif
-
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -897,6 +910,15 @@ int32_t sdr_os_stat(const char *path, int32_t mode, sdr_os_stat_t *out)
         else out->kind = 1;
         out->is_reg = S_ISREG(st.st_mode) ? 1 : 0;
         return 0;
+    }
+
+    if (mode == 4) {
+        if (access(path, F_OK) == 0) {
+            out->kind = 1;
+            return 0;
+        }
+        out->kind = 0;
+        return -1;
     }
 
     if (stat(path, &st) != 0) return -1;
