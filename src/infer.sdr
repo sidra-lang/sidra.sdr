@@ -3679,6 +3679,28 @@ def recheckDefWithCleanUnann(
     _ -> Ok(()),
 }
 
+def resolveFreePlainVarsFromOuter(outerSubst: TySubst, f: Form): Form = {
+    let bvs = schemeTypeParams(f.ty);
+    let freeNonMode = listFilter(ftvOrdered(schemeBody(f.ty)), v ->
+        !isModeVarName(v) && !strStartsWith(v, ".") && !listContainsStr(bvs, v)
+    );
+    match freeNonMode {
+        Nil -> f,
+        vs -> {
+            let sub: Map String Type = mapNew();
+            let orig: Map String String = mapNew();
+            forEach(vs, v -> {
+                let zv = zonkType(outerSubst, TyVar(v));
+                if (!typesEqual(zv, TyVar(v))) {
+                    mapInsert(sub, v, zv);
+                    mapInsert(orig, v, v)
+                }
+            });
+            if (mapLen(sub) > 0) unrenameFormTypesRespectBound(f, sub, orig) else f
+        },
+    }
+}
+
 def ensureCallersMap(
     callersBuilt: Cell Bool,
     callersOf: Map String (List String),
@@ -3702,9 +3724,9 @@ def ensureCallersMap(
     }
 
 // Re-verify defs whose local `ExLet` (`ExAbs`) generalized over a non-cyclic forward unannotated
-// placeholder during Pass 6, ensuring that once all reachable unannotated defs have their clean
-// Tarjan-SCC principal schemes, every such def (and any caller whose inferred mode narrows) is
-// completely sound.
+// placeholder during Pass 6, propagating any canonical scheme changes across both annotated and
+// unannotated callers to a true fixed point (with per-SCC dirty tracking, FIFO queue, and
+// per-def seen-encoding termination guard instead of any fixed visit budget).
 def recheckLetFwdDefsWithCleanUnann(
     ctx: InferCtx,
     baseMap: Map String Scheme,
@@ -3761,103 +3783,203 @@ def recheckLetFwdDefsWithCleanUnann(
         let updatedForms: Map String Form = mapNew();
         inferCleanUnannSccs(cleanCtx, cleanBase, cleanForms, defByIdent, reachNodes, orderedSccs)?;
 
+        let cleanInferred: Map String Bool = mapNew();
+        forEach(reachNodes, unm -> mapInsert(cleanInferred, unm, true));
+        let unannDirty: Map String Bool = mapNew();
+        let lastPublishedEnc: Map String String = mapNew();
+        let seenEncByDef: Map String (Map String Bool) = mapNew();
         let callersBuilt: Cell Bool = cell false;
         let callersOf: Map String (List String) = mapNew();
-        let worklist: Cell (List String) = cell letFwdDefs;
+        let qFront: Cell (List String) = cell letFwdDefs;
+        let qBackRev: Cell (List String) = cell Nil;
         let inQueue: Map String Bool = mapNew();
         forEach(letFwdDefs, dnm -> mapInsert(inQueue, dnm, true));
         forEach(reachNodes, unm ->
             match (mapGet(baseMap, unm), mapGet(cleanBase, unm), mapGet(cleanForms, unm)) {
-                (Some(os), Some(ns), Some(cf)) if (canonicalSchemeEncoding(os) != canonicalSchemeEncoding(ns)) -> {
-                    mapInsert(updatedForms, unm, cf);
-                    if (!mapContains(inQueue, unm)) {
-                        mapInsert(inQueue, unm, true);
-                        worklist <- Cons(unm, @worklist)
+                (Some(os), Some(ns), Some(cf)) -> {
+                    let oldEnc = canonicalSchemeEncoding(os);
+                    let newEnc = canonicalSchemeEncoding(ns);
+                    mapInsert(lastPublishedEnc, unm, oldEnc);
+                    let sm: Map String Bool = mapNew();
+                    mapInsert(sm, oldEnc, true);
+                    mapInsert(seenEncByDef, unm, sm);
+                    if (oldEnc != newEnc) {
+                        mapInsert(updatedForms, unm, cf);
+                        if (!mapContains(inQueue, unm)) {
+                            mapInsert(inQueue, unm, true);
+                            qBackRev <- Cons(unm, @qBackRev)
+                        }
                     }
                 },
                 _ -> (),
             }
         );
-        let checkCount: Map String Int = mapNew();
         let loopRes: Cell (Result Void String) = cell Ok(());
-        while (match (@loopRes, @worklist) { (Ok(()), Cons(_, _)) -> true, _ -> false }) {
-            match @worklist {
-                Cons(dnm, rest) -> {
-                    worklist <- rest;
+        let running = cell true;
+        while (@running) {
+            let nextOpt = match @qFront {
+                Cons(h, t) -> { qFront <- t; Some(h) },
+                Nil -> match listRev(@qBackRev) {
+                    Cons(h, t) -> { qBackRev <- Nil; qFront <- t; Some(h) },
+                    Nil -> None,
+                },
+            };
+            match (@loopRes, nextOpt) {
+                (Ok(()), Some(dnm)) -> {
                     let _ = mapRemove(inQueue, dnm);
-                    let cnt = unwrapOr(mapGet(checkCount, dnm), 0);
-                    if (cnt < 2) {
-                        mapInsert(checkCount, dnm, cnt + 1);
-                        match mapGet(defByIdent, dnm) {
-                            Some(d) -> match d.item {
-                                ItForm(f) -> match mapGet(expandedAnnots, d.ident) {
-                                    Some(escm) -> match recheckAnnotatedDefInCleanCtx(cleanCtx, cleanBase, d, f, escm) {
-                                        Ok((cleanScm, cleanForm)) -> {
-                                            let oldScm = unwrapOr(mapGet(cleanBase, d.ident), escm);
-                                            mapInsert(updatedForms, d.ident, cleanForm);
-                                            if (canonicalSchemeEncoding(oldScm) != canonicalSchemeEncoding(cleanScm)) {
-                                                mapInsert(cleanBase, d.ident, cleanScm);
-                                                ensureCallersMap(callersBuilt, callersOf, allDefs);
-                                                forEach(unwrapOr(mapGet(callersOf, d.ident), Nil), c ->
-                                                    if (!mapContains(inQueue, c)) {
-                                                        mapInsert(inQueue, c, true);
-                                                        worklist <- Cons(c, @worklist)
-                                                    }
-                                                )
-                                            }
-                                        },
-                                        Err(e) -> loopRes <- Err(e),
-                                    },
-                                    None ->
-                                        if (mapContains(placeholders, d.ident)) {
-                                            let oldScmOpt = mapGet(baseMap, d.ident);
-                                            if (!mapContains(reachVisited, d.ident)) {
-                                                mapInsert(reachVisited, d.ident, true);
-                                                let subAdj: Map String (List String) = mapNew();
-                                                let subVis: Map String Bool = mapNew();
-                                                let subListRev: Cell (List String) = cell Nil;
-                                                visitUnannReachRec(d.ident, placeholders, defByIdent, subVis, subListRev, subAdj);
-                                                let subNodes = listRev(@subListRev);
-                                                let sIdx = cell 0;
-                                                let sIndexMap: Map String Int = mapNew();
-                                                let sLowMap: Map String Int = mapNew();
-                                                let sOnStack: Map String Bool = mapNew();
-                                                let sStack: Cell (List String) = cell Nil;
-                                                let sSccsRev: Cell (List (List String)) = cell Nil;
-                                                forEach(subNodes, sv ->
-                                                    if (!mapContains(sIndexMap, sv)) {
-                                                        tarjanStrongConnectRec(sv, subAdj, sIdx, sIndexMap, sLowMap, sOnStack, sStack, sSccsRev)
-                                                    }
-                                                );
-                                                match inferCleanUnannSccs(cleanCtx, cleanBase, cleanForms, defByIdent, subNodes, listRev(@sSccsRev)) {
-                                                    Ok(()) -> (),
-                                                    Err(e) -> loopRes <- Err(e),
+                    match mapGet(defByIdent, dnm) {
+                        Some(d) -> match d.item {
+                            ItForm(f) -> match mapGet(expandedAnnots, d.ident) {
+                                Some(escm) -> match recheckAnnotatedDefInCleanCtx(cleanCtx, cleanBase, d, f, escm) {
+                                    Ok((cleanScm, cleanForm)) -> {
+                                        let prevEnc = match mapGet(lastPublishedEnc, d.ident) {
+                                            Some(pe) -> pe,
+                                            None -> {
+                                                let pe = canonicalSchemeEncoding(unwrapOr(mapGet(baseMap, d.ident), escm));
+                                                mapInsert(lastPublishedEnc, d.ident, pe);
+                                                let sm: Map String Bool = mapNew();
+                                                mapInsert(sm, pe, true);
+                                                mapInsert(seenEncByDef, d.ident, sm);
+                                                pe
+                                            },
+                                        };
+                                        let newEnc = canonicalSchemeEncoding(cleanScm);
+                                        let alreadySeen = match mapGet(seenEncByDef, d.ident) {
+                                            Some(sm) -> mapContains(sm, newEnc),
+                                            None -> false,
+                                        };
+                                        mapInsert(updatedForms, d.ident, cleanForm);
+                                        if (newEnc != prevEnc) {
+                                            mapInsert(cleanBase, d.ident, cleanScm)
+                                        };
+                                        if (newEnc != prevEnc && !alreadySeen) {
+                                            mapInsert(lastPublishedEnc, d.ident, newEnc);
+                                            match mapGet(seenEncByDef, d.ident) {
+                                                Some(sm) -> mapInsert(sm, newEnc, true),
+                                                None -> {
+                                                    let sm: Map String Bool = mapNew();
+                                                    mapInsert(sm, newEnc, true);
+                                                    mapInsert(seenEncByDef, d.ident, sm)
+                                                },
+                                            };
+                                            ensureCallersMap(callersBuilt, callersOf, allDefs);
+                                            forEach(unwrapOr(mapGet(callersOf, d.ident), Nil), c -> {
+                                                if (mapContains(placeholders, c)) {
+                                                    mapInsert(unannDirty, c, true)
+                                                };
+                                                if (!mapContains(inQueue, c)) {
+                                                    mapInsert(inQueue, c, true);
+                                                    qBackRev <- Cons(c, @qBackRev)
                                                 }
-                                            };
-                                            forEach(mapGet(cleanForms, d.ident), cf -> mapInsert(updatedForms, d.ident, cf));
-                                            let changed = match (oldScmOpt, mapGet(cleanBase, d.ident)) {
-                                                (Some(os), Some(ns)) ->
-                                                    canonicalSchemeEncoding(os) != canonicalSchemeEncoding(ns),
-                                                _ -> true,
-                                            };
-                                            if (changed) {
-                                                ensureCallersMap(callersBuilt, callersOf, allDefs);
-                                                forEach(unwrapOr(mapGet(callersOf, d.ident), Nil), c ->
-                                                    if (!mapContains(inQueue, c)) {
-                                                        mapInsert(inQueue, c, true);
-                                                        worklist <- Cons(c, @worklist)
-                                                    }
-                                                )
-                                            }
-                                        },
+                                            })
+                                        }
+                                    },
+                                    Err(e) -> loopRes <- Err(e),
                                 },
-                                _ -> (),
+                                None ->
+                                    if (mapContains(placeholders, d.ident)) {
+                                        let needsReinfer = !mapContains(cleanInferred, d.ident) || mapContains(unannDirty, d.ident);
+                                        let membersToCheck: Cell (List String) = cell [d.ident];
+                                        if (needsReinfer) {
+                                            let subAdj: Map String (List String) = mapNew();
+                                            let subVis: Map String Bool = mapNew();
+                                            let subListRev: Cell (List String) = cell Nil;
+                                            visitUnannReachRec(d.ident, placeholders, defByIdent, subVis, subListRev, subAdj);
+                                            let subNodes = listRev(@subListRev);
+                                            let sIdx = cell 0;
+                                            let sIndexMap: Map String Int = mapNew();
+                                            let sLowMap: Map String Int = mapNew();
+                                            let sOnStack: Map String Bool = mapNew();
+                                            let sStack: Cell (List String) = cell Nil;
+                                            let sSccsRev: Cell (List (List String)) = cell Nil;
+                                            forEach(subNodes, sv ->
+                                                if (!mapContains(sIndexMap, sv)) {
+                                                    tarjanStrongConnectRec(sv, subAdj, sIdx, sIndexMap, sLowMap, sOnStack, sStack, sSccsRev)
+                                                }
+                                            );
+                                            let dirtySccs = listFilter(listRev(@sSccsRev), scc ->
+                                                any(scc, m -> !mapContains(cleanInferred, m) || mapContains(unannDirty, m))
+                                            );
+                                            let dirtyNodesRev: Cell (List String) = cell Nil;
+                                            forEach(dirtySccs, scc ->
+                                                forEach(scc, m -> {
+                                                    dirtyNodesRev <- Cons(m, @dirtyNodesRev);
+                                                    let _ = mapRemove(unannDirty, m);
+                                                    ()
+                                                })
+                                            );
+                                            let dirtyNodes = listRev(@dirtyNodesRev);
+                                            match dirtyNodes {
+                                                Nil -> (),
+                                                _ -> {
+                                                    let sccCtx = cloneInferCtxForRecheck(ctx);
+                                                    match inferCleanUnannSccs(sccCtx, cleanBase, cleanForms, defByIdent, dirtyNodes, dirtySccs) {
+                                                        Ok(()) -> {
+                                                            forEach(dirtyNodes, m -> mapInsert(cleanInferred, m, true));
+                                                            membersToCheck <- dirtyNodes
+                                                        },
+                                                        Err(e) -> loopRes <- Err(e),
+                                                    }
+                                                },
+                                            }
+                                        };
+                                        match @loopRes {
+                                            Ok(()) ->
+                                                forEach(@membersToCheck, m -> {
+                                                    forEach(mapGet(cleanBase, m), ns -> {
+                                                        let prevEnc = match mapGet(lastPublishedEnc, m) {
+                                                            Some(pe) -> pe,
+                                                            None -> match mapGet(baseMap, m) {
+                                                                Some(os) -> {
+                                                                    let pe = canonicalSchemeEncoding(os);
+                                                                    mapInsert(lastPublishedEnc, m, pe);
+                                                                    let sm: Map String Bool = mapNew();
+                                                                    mapInsert(sm, pe, true);
+                                                                    mapInsert(seenEncByDef, m, sm);
+                                                                    pe
+                                                                },
+                                                                None -> "",
+                                                            },
+                                                        };
+                                                        let newEnc = canonicalSchemeEncoding(ns);
+                                                        let alreadySeen = match mapGet(seenEncByDef, m) {
+                                                            Some(sm) -> mapContains(sm, newEnc),
+                                                            None -> false,
+                                                        };
+                                                        forEach(mapGet(cleanForms, m), cf -> mapInsert(updatedForms, m, cf));
+                                                        if (newEnc != prevEnc && !alreadySeen) {
+                                                            mapInsert(lastPublishedEnc, m, newEnc);
+                                                            match mapGet(seenEncByDef, m) {
+                                                                Some(sm) -> mapInsert(sm, newEnc, true),
+                                                                None -> {
+                                                                    let sm: Map String Bool = mapNew();
+                                                                    mapInsert(sm, newEnc, true);
+                                                                    mapInsert(seenEncByDef, m, sm)
+                                                                },
+                                                            };
+                                                            ensureCallersMap(callersBuilt, callersOf, allDefs);
+                                                            forEach(unwrapOr(mapGet(callersOf, m), Nil), c -> {
+                                                                if (mapContains(placeholders, c)) {
+                                                                    mapInsert(unannDirty, c, true)
+                                                                };
+                                                                if (!mapContains(inQueue, c)) {
+                                                                    mapInsert(inQueue, c, true);
+                                                                    qBackRev <- Cons(c, @qBackRev)
+                                                                }
+                                                            })
+                                                        }
+                                                    })
+                                                }),
+                                            Err(_) -> (),
+                                        }
+                                    },
                             },
-                            None -> (),
-                        }
+                            _ -> (),
+                        },
+                        None -> (),
                     }
                 },
-                Nil -> (),
+                _ -> running <- false,
             }
         };
         match @loopRes {
@@ -5874,7 +5996,11 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
             else {
                 let warnSeqBefore = diagWarnSeq();
                 let zf = match mapGet(cleanUpdatedForms, d.ident) {
-                    Some(cleanF) -> cleanF,
+                    Some(cleanF) -> {
+                        let rf = resolveFreePlainVarsFromOuter(ctx.subst, cleanF);
+                        mapInsert(baseMap, d.ident, rf.ty);
+                        rf
+                    },
                     None -> {
                         let fPre = match mapGet(defRigIdByIdent, d.ident) {
                             Some(did) -> match mapGet(defCrossUnren, did) {

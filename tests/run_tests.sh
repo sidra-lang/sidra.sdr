@@ -24248,6 +24248,55 @@ EOF
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r21_plain_reuse$EXE_EXT" "$T89_ROOT/p43_r21_plain_reuse.sdr"
 assert_eq "p43_r21_plain_reuse_native" "ok" "$("$T89_ROOT/p43_r21_plain_reuse$EXE_EXT")"
 
+# Case R22: Fixed-point dirty-SCC propagation & unbounded multi-callee worklist re-verification.
+cat > "$T89_ROOT/p43_r22_stale_bad.sdr" << 'EOF'
+def helper: a -> a = x -> { let f = z -> later(z); f(x) }
+def wrapper(): Bool = { let g = z -> mid(z); g(true) }
+def mid(x) = helper(x)
+def later(x) = 42
+def main(): Void = printLn(if (wrapper()) "yes" else "no")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r22_stale_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r22_stale_bad]: expected dirty unannotated mid to re-infer after helper narrowed to Int -> Int" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r22_stale_mode_bad.sdr" << 'EOF'
+def (Send a) => requireSend(x: a): a = x
+def helper: (Int -> Bool) -> (Int -> Bool) = x -> { let f = z -> later(z); f(x) }
+def wrapper(): Int -> Bool = { let g = z -> mid(z); g((n: Int) -> n == 0) }
+def mid(x) = helper(x)
+def later(x) = { let c = cell 0; (n: Int) -> { c <- n; n == 0 } }
+def main(): Void = { let _ = requireSend(wrapper()); () }
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r22_stale_mode_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r22_stale_mode_bad]: expected dirty unannotated mid to propagate non-Send closure through wrapper" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r22_budget_bad.sdr" << 'EOF'
+def h1: a -> a = x -> { let f = y -> l1(y); f(x) }
+def h2: b -> b = x -> { let f = y -> l2(y); f(x) }
+def h3: c -> c = x -> { let f = y -> l3(y); f(x) }
+def wrapper: Int -> Void = n -> { let _ = h1(n); let _ = h2(n); let _ = h3(true); () }
+def l1(x) = 1
+def l2(x) = 2
+def l3(x) = 3
+def main(): Void = wrapper(0)
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r22_budget_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r22_budget_bad]: expected wrapper to be re-verified after all 3 callees h1/h2/h3 narrowed" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r22_plain_cast_good.sdr" << 'EOF'
+def helper: a -> a = x -> { let bounce = z -> later(z); bounce(x) }
+def later(x) = x
+def main(): Void = printLn(if (helper(true)) "yes" else "no")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r22_plain_cast_good$EXE_EXT" "$T89_ROOT/p43_r22_plain_cast_good.sdr"
+assert_eq "p43_r22_plain_cast_good_native" "yes" "$("$T89_ROOT/p43_r22_plain_cast_good$EXE_EXT")"
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
