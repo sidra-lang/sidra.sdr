@@ -23052,6 +23052,70 @@ EOF
         echo "FAIL [p42_r3_two_sym_entry_path]: expected second.sdr only, got: $T88_R3S2_JW" >&2
         exit 1
     fi
+
+    # 88s. R4 Major (POSIX): switching `src_dir` between two directory symlinks updates both check warning and runtime contract path
+    mkdir -p "$T88_ROOT/r4_dirsym/app" "$T88_ROOT/r4_dirsym/real_src"
+    cat > "$T88_ROOT/r4_dirsym/real_src/worker.sdr" << 'EOF'
+pub def boom(x: Int): Int = { assert(false); i64ToInt(intToI64(x)) }
+EOF
+    cat > "$T88_ROOT/r4_dirsym/app/main.sdr" << 'EOF'
+use std.str.intToStr
+use worker.boom
+def main(): Void = printLn(intToStr(boom(1)))
+EOF
+    ln -s real_src "$T88_ROOT/r4_dirsym/first"
+    ln -s real_src "$T88_ROOT/r4_dirsym/second"
+    cat > "$T88_ROOT/r4_dirsym/sidra.toml" << 'EOF'
+name = "p42_r4_dirsym"
+version = "0.1.0"
+src_dir = "first"
+entry = "app/main.sdr"
+EOF
+    (cd "$T88_ROOT/r4_dirsym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json >/dev/null 2>&1)
+    (cd "$T88_ROOT/r4_dirsym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binR4Dir" >/dev/null 2>&1)
+    cat > "$T88_ROOT/r4_dirsym/sidra.toml" << 'EOF'
+name = "p42_r4_dirsym"
+version = "0.1.0"
+src_dir = "second"
+entry = "app/main.sdr"
+EOF
+    T88_R4D_JW="$(cd "$T88_ROOT/r4_dirsym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json 2>/dev/null)"
+    T88_R4D_JC="$(cd "$T88_ROOT/r4_dirsym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache --json 2>/dev/null)"
+    assert_eq "p42_r4_dirsym_check_json" "$T88_R4D_JC" "$T88_R4D_JW"
+    if printf '%s' "$T88_R4D_JW" | grep -q "first/worker.sdr" || ! printf '%s' "$T88_R4D_JW" | grep -q "second/worker.sdr"; then
+        echo "FAIL [p42_r4_dirsym_check_path]: expected second/worker.sdr only, got: $T88_R4D_JW" >&2
+        exit 1
+    fi
+    (cd "$T88_ROOT/r4_dirsym" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binR4Dir" >/dev/null 2>&1)
+    set +e
+    T88_R4D_OUT="$("$T88_ROOT/binR4Dir" 2>&1)"
+    T88_R4D_RC=$?
+    set -e
+    if [ "$T88_R4D_RC" -eq 0 ] || printf '%s\n' "$T88_R4D_OUT" | grep -q "first/worker.sdr" || ! printf '%s\n' "$T88_R4D_OUT" | grep -q "second/worker.sdr:1:"; then
+        echo "FAIL [p42_r4_dirsym_contract_path]: rc=$T88_R4D_RC out='$T88_R4D_OUT'" >&2
+        exit 1
+    fi
+
+    # 88t. R4 Minor (POSIX): colon-containing directory `:source/main.sdr` preserves exact leading '/' in cached warning JSON
+    mkdir -p "$T88_ROOT/r4_colon/:source"
+    cat > "$T88_ROOT/r4_colon/sidra.toml" << 'EOF'
+name = "p42_r4_colon"
+version = "0.1.0"
+src_dir = ":source"
+entry = ":source/main.sdr"
+EOF
+    cat > "$T88_ROOT/r4_colon/:source/main.sdr" << 'EOF'
+use std.str.intToStr
+def main(): Void = printLn(intToStr(i64ToInt(intToI64(1))))
+EOF
+    (cd "$T88_ROOT/r4_colon" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json >/dev/null 2>&1)
+    T88_R4C_JW="$(cd "$T88_ROOT/r4_colon" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json 2>/dev/null)"
+    T88_R4C_JC="$(cd "$T88_ROOT/r4_colon" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache --json 2>/dev/null)"
+    assert_eq "p42_r4_colon_dir_json" "$T88_R4C_JC" "$T88_R4C_JW"
+    if ! printf '%s' "$T88_R4C_JW" | grep -q "/:source/main.sdr:2:"; then
+        echo "FAIL [p42_r4_colon_dir_slash]: expected /:source/main.sdr:2:, got: $T88_R4C_JW" >&2
+        exit 1
+    fi
 fi
 
 echo "PASS [p42_incremental_sdri_and_crosswt]: .sdri per-module check, dev CGU fast-path, racy-mtime guard, soundness & cross-worktree cache verified"
