@@ -6,7 +6,7 @@ use std.list.{listRev, listLen, listMap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
 use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushStr, bytesPushByte, bytesPushBytes, bytesToString}
-use std.str.{intToStr, strJoin, strIndexOfByte, strStartsWith}
+use std.str.{intToStr, strJoin, strIndexOfByte, strStartsWith, strContains}
 use ast.{
     Span, Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
     ScmMono, schemeBody, sortUniqueStrings,
@@ -1532,12 +1532,38 @@ def termHasCall(tm: TaggedTerm): Bool = match tm.tnode {
     _ -> anyChild(tm, termHasCall),
 }
 
-def isCompilerSynthDedupCandidate(prog: CoreProgram, fnName: String): Bool =
-    mapContains(prog.coreOrigFnNames, fnName)
-    || mapContains(prog.coreLiftedFns, fnName)
-    || match strIndexOfByte(fnName, 36, 0) { Some(_) -> true, None -> false }
+def buildExternLinkSet(prog: CoreProgram): Map String Bool = {
+    let links: Map String Bool = mapNew();
+    forEach(prog.coreExternNames, ename -> match mapGet(prog.coreExterns, ename) {
+        Some(ed) -> mapInsert(links, ed.extLink, true),
+        None -> (),
+    });
+    forEach(prog.coreCtors, ((fnm, _)) -> mapInsert(links, fnm, true));
+    links
+}
 
-def emitTopLevelFunctionCore(outOpt: Option Bytes, mctx: ModEmitCtx, fd: FunDef, progOpt: Option CoreProgram): Option EmittedFn = {
+def isCompilerSynthDedupCandidate(prog: CoreProgram, protectedSyms: Map String Bool, fnName: String): Bool =
+    if (mapContains(protectedSyms, fnName)) false
+    else {
+        let stripped = if (strStartsWith(fnName, "$root.")) strSlice(fnName, 6, strLen(fnName)) else fnName;
+        if (mapContains(protectedSyms, stripped)) false
+        else mapContains(prog.coreOrigFnNames, fnName)
+            || mapContains(prog.coreLiftedFns, fnName)
+            || strContains(stripped, "$icls$")
+            || strContains(stripped, "$cprop$")
+            || strContains(stripped, "$spec$")
+            || strContains(stripped, "$flat$")
+            || strStartsWith(stripped, "$gs$")
+            || strStartsWith(stripped, "$op$")
+            || strContains(stripped, "$inst$")
+    }
+
+def emitTopLevelFunctionCore(
+    outOpt: Option Bytes,
+    mctx: ModEmitCtx,
+    fd: FunDef,
+    dedupGuardOpt: Option (CoreProgram, Map String Bool)
+): Option EmittedFn = {
     let isCExported = mapContains(mctx.mcCExportSyms, fd.fnName);
     let isExp = !isCExported && shouldExportSymbol(mctx, fd.fnName);
     let linkageName =
@@ -1688,8 +1714,8 @@ def emitTopLevelFunctionCore(outOpt: Option Bytes, mctx: ModEmitCtx, fd: FunDef,
         let fnSym = llvmSym(fd.fnName);
         let retPrefix = "define " + privLinkage + retLlvm + " ";
         let sigSuffix = "(" + paramSigStr + ") nounwind" + leafMemAttr + x64SimdAttr;
-        let canDedup = !mctx.mcDebug && !mctx.mcMultiCgu && match progOpt {
-            Some(p) -> isCompilerSynthDedupCandidate(p, fd.fnName),
+        let canDedup = !mctx.mcDebug && !mctx.mcMultiCgu && match dedupGuardOpt {
+            Some((p, protectedSyms)) -> isCompilerSynthDedupCandidate(p, protectedSyms, fd.fnName),
             None -> false,
         };
         match outOpt {
@@ -1718,8 +1744,8 @@ def emitTopLevelFunction(out: Bytes, mctx: ModEmitCtx, fd: FunDef): Void = {
     ()
 }
 
-def emitTopLevelFunctionForDedup(mctx: ModEmitCtx, fd: FunDef, prog: CoreProgram): EmittedFn =
-    match emitTopLevelFunctionCore(None, mctx, fd, Some(prog)) {
+def emitTopLevelFunctionForDedup(mctx: ModEmitCtx, fd: FunDef, prog: CoreProgram, protectedSyms: Map String Bool): EmittedFn =
+    match emitTopLevelFunctionCore(None, mctx, fd, Some((prog, protectedSyms))) {
         Some(ef) -> ef,
         None -> EmittedFn { efSym: "", efRetPrefix: "", efSigAndBody: "", efDedupable: false },
     }
@@ -2405,24 +2431,6 @@ def dedupAndEmitSingleCgu(
         let nextChanged: Map String Bool = mapNew();
         composeAliasMap(aliasMap, newAlias, nextChanged);
 
-        // Deduplicate static zero-capture closure constants pointing to the same canonical entry
-        let seenCls: Map String String = mapNew();
-        let newClsAlias: Map String String = mapNew();
-        forEach(staticClosures, pair -> {
-            let (clsSym, origEntrySym) = pair;
-            if (!mapContains(aliasMap, clsSym)) {
-                let canonEntry = match mapGet(aliasMap, origEntrySym) {
-                    Some(t) -> t,
-                    None -> origEntrySym,
-                };
-                match mapGet(seenCls, canonEntry) {
-                    Some(firstCls) -> mapInsert(newClsAlias, clsSym, firstCls),
-                    None -> mapInsert(seenCls, canonEntry, clsSym),
-                }
-            }
-        });
-        composeAliasMap(aliasMap, newClsAlias, nextChanged);
-
         if (mapLen(nextChanged) == 0) {
             keepGoing <- false
         } else {
@@ -2431,19 +2439,38 @@ def dedupAndEmitSingleCgu(
         }
     };
 
-    // Emit surviving static closure constants with canonical function entry symbols
+    // Emit static closure constants with canonical function entry symbols.
+    // Keep every distinct `@.cls.N` global and omit `unnamed_addr` whenever multiple closure
+    // expressions share a canonical entry so LLVM `-O2` ConstantMerge cannot coalesce their
+    // observable addresses (e.g. `__rtAtomicCas` or `gcPin` identity).
+    let clsEntryCounts: Map String Int = mapNew();
+    forEach(staticClosures, pair -> {
+        let (_, origEntrySym) = pair;
+        let canonEntry = match mapGet(aliasMap, origEntrySym) {
+            Some(t) -> t,
+            None -> origEntrySym,
+        };
+        let prev = match mapGet(clsEntryCounts, canonEntry) { Some(c) -> c, None -> 0 };
+        mapInsert(clsEntryCounts, canonEntry, prev + 1)
+    });
     forEach(staticClosures, pair -> {
         let (clsSym, origEntrySym) = pair;
-        if (!mapContains(aliasMap, clsSym)) {
-            let canonEntry = match mapGet(aliasMap, origEntrySym) {
-                Some(t) -> t,
-                None -> origEntrySym,
-            };
-            bytesPushStr(mctx.mcStrDecls, clsSym);
-            bytesPushStr(mctx.mcStrDecls, " = private unnamed_addr constant { ptr, {} } { ptr ");
-            bytesPushStr(mctx.mcStrDecls, canonEntry);
-            bytesPushStr(mctx.mcStrDecls, ", {} zeroinitializer }, align 8\n")
-        }
+        let canonEntry = match mapGet(aliasMap, origEntrySym) {
+            Some(t) -> t,
+            None -> origEntrySym,
+        };
+        let isSharedEntry = match mapGet(clsEntryCounts, canonEntry) {
+            Some(c) -> c > 1,
+            None -> false,
+        };
+        bytesPushStr(mctx.mcStrDecls, clsSym);
+        bytesPushStr(
+            mctx.mcStrDecls,
+            if (isSharedEntry) " = private constant { ptr, {} } { ptr "
+            else " = private unnamed_addr constant { ptr, {} } { ptr "
+        );
+        bytesPushStr(mctx.mcStrDecls, canonEntry);
+        bytesPushStr(mctx.mcStrDecls, ", {} zeroinitializer }, align 8\n")
     });
 
     if (bytesLen(bootBuf) > 0) {
@@ -2560,11 +2587,12 @@ pub def emitProgramLlvmIrForTargetDebug(
         } else {
             let bootBuf = bytesNew();
             if (!freeMode) emitBootSection(bootBuf, mctx, env);
+            let protectedSyms = buildExternLinkSet(prog);
             let emitted: Vec EmittedFn = vecNew();
             forEach(prog.coreFnNames, fnm -> {
                 if (fnm != "main") {
                     match mapGet(prog.coreFns, fnm) {
-                        Some(fd) -> vecPush(emitted, emitTopLevelFunctionForDedup(mctx, fd, prog)),
+                        Some(fd) -> vecPush(emitted, emitTopLevelFunctionForDedup(mctx, fd, prog, protectedSyms)),
                         None -> (),
                     }
                 }

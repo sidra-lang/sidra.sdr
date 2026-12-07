@@ -27045,7 +27045,7 @@ EOF
 
 "$SIDRA_BIN" -e "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup.ll"
 "$SIDRA_BIN" -e -g "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup_dbg.ll"
-"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup_o2$EXE_EXT"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup_dev$EXE_EXT"
 "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup_dbg$EXE_EXT"
 
@@ -27078,25 +27078,26 @@ for box_nm in ["BoxA", "BoxB", "BoxC"]:
 list_revs_dbg = re.findall(r'^define internal [^\n]*std\.list\.listRev[^\n]*$', ir_dbg, re.M)
 assert len(list_revs_dbg) >= 5, f"expected >=5 listRev defs in -g mode, got {len(list_revs_dbg)}"
 
-# (c) Identical lifted closures & their static @.cls.N constants deduplicate into 1,
-#     while hand-written user functions useCls1 & useCls2 keep their own symbols!
+# (c) Identical lifted closures merge into 1 function body, while their static @.cls.N globals
+#     stay distinct non-unnamed_addr constants (preserving closure object identity) and hand-written
+#     user functions useCls1 & useCls2 keep their own symbols!
 cls_defs = re.findall(r'^define internal [^\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
 assert len(cls_defs) == 1, f"expected useCls1/useCls2 lifted closures to merge into 1 def, got {len(cls_defs)}: {cls_defs}"
 user_defs = re.findall(r'^define internal [^\n]*@useCls[12]\(', ir, re.M)
 assert len(user_defs) == 2, f"expected hand-written useCls1/useCls2 to remain distinct symbols, got {len(user_defs)}: {user_defs}"
-cls_consts = re.findall(r'^@\.cls\.\d+ = private unnamed_addr constant \{ ptr, \{\} \} \{ ptr @"?[^"\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
-assert len(cls_consts) == 1, f"expected static closure constants to deduplicate into 1, got {len(cls_consts)}: {cls_consts}"
+cls_consts = re.findall(r'^@\.cls\.\d+ = private constant \{ ptr, \{\} \} \{ ptr @"?[^"\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
+assert len(cls_consts) == 2, f"expected 2 distinct non-unnamed_addr @.cls.N constants sharing the merged entry, got {len(cls_consts)}: {cls_consts}"
 
 # (d) Real `__SELF__` function must NOT cause recCount and callSelfNamed to merge
 rec_and_self = re.findall(r'^define internal [^\n]*(?:recCount|callSelfNamed)[^\n]*$', ir, re.M)
 assert len(rec_and_self) == 2, f"recCount and callSelfNamed must NOT merge (sentinel collision!): {rec_and_self}"
 
-print("OK: LLVM function & static closure dedup invariants verified")
+print("OK: LLVM function & closure dedup invariants verified")
 PYEOF
 
 # 93b. Identical C-exported functions keep both exported symbols, identical hand-written helpers
 #      keep distinct symbols & `sys.ffi.fnPtrTyped` trampolines, while generic pointer monomorphizations
-#      called from C-exports deduplicate cleanly.
+#      called from C-exports deduplicate cleanly (executed via --single-cgu!).
 cat > "$T93_DIR/cexport_dedup.sdr" << 'EOF'
 use std.str.intToStr
 use sys.ffi.{fnPtrTyped, fnPtrRaw, toInt}
@@ -27127,7 +27128,7 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" -e "$T93_DIR/cexport_dedup.sdr" -o "$T93_DIR/cexport_dedup.ll"
-"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T93_DIR/cexport_dedup.sdr" -o "$T93_DIR/cexport_dedup_o2$EXE_EXT"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T93_DIR/cexport_dedup.sdr" -o "$T93_DIR/cexport_dedup_o2$EXE_EXT"
 assert_eq "t93b_trampoline_and_cexport" "1|35" "$("$T93_DIR/cexport_dedup_o2$EXE_EXT")"
 python3 - "$T93_DIR/cexport_dedup.ll" << 'PYEOF'
 import re, sys
@@ -27138,7 +27139,63 @@ gen_defs = re.findall(r'^define internal [^\n]*genWork[^\n]*$', ir, re.M)
 assert len(gen_defs) == 1, f"expected genWork_TagA/TagB to deduplicate into 1 def, got {len(gen_defs)}: {gen_defs}"
 PYEOF
 
-echo "PASS [p52_llvm_fn_and_closure_dedup]: pointer-generic & recursive transitive dedup, @.cls.N dedup, @<SELF> sentinel isolation, C-export/trampoline & -g preservation verified"
+# 93c. Closure object identity (`__rtAtomicCas` & hosted `gcPin`) and handwritten `$root.*` builtin-shadowing
+#      symbols (plus explicit `extern` link targets) must keep distinct observable addresses at both -O0 and -O2.
+cat > "$T93_DIR/call_probe.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t p52_probe(void);
+int main(void) { printf("%lld\n", (long long)p52_probe()); return 0; }
+EOF
+
+cat > "$T93_DIR/closure_cas.sdr" << 'EOF'
+pub extern "p52_probe" def probe(): Int = {
+    let a = (x: Int) -> x + 1;
+    let b = (x: Int) -> x + 1;
+    let slot: Cell (Int -> Int) = __rtAlloca();
+    __rtAtomicStore(slot, a, 0);
+    if (__rtAtomicCas(slot, b, a, 4, 0)) 1 else 0
+}
+EOF
+"$SIDRA_BIN" --freestanding -e "$T93_DIR/closure_cas.sdr" -o "$T93_DIR/closure_cas.ll"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T93_DIR/closure_cas.ll" -x c "$T93_DIR/call_probe.c" -o "$T93_DIR/closure_cas_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T93_DIR/closure_cas.ll" -x c "$T93_DIR/call_probe.c" -o "$T93_DIR/closure_cas_o2$EXE_EXT"
+assert_eq "t93c_closure_cas_o0" "0" "$("$T93_DIR/closure_cas_o0$EXE_EXT")"
+assert_eq "t93c_closure_cas_o2" "0" "$("$T93_DIR/closure_cas_o2$EXE_EXT")"
+python3 - "$T93_DIR/closure_cas.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+cls_fns = re.findall(r'^define internal [^\n]*probe\.inner\.closure\.[^\n]*$', ir, re.M)
+assert len(cls_fns) == 1, f"expected 1 deduplicated closure body in closure_cas.ll, got {len(cls_fns)}"
+cls_globs = re.findall(r'^@\.cls\.\d+ = private constant \{ ptr, \{\} \} \{ ptr ', ir, re.M)
+assert len(cls_globs) == 2, f"expected 2 distinct non-unnamed_addr @.cls.N globals, got {len(cls_globs)}"
+PYEOF
+
+cat > "$T93_DIR/roots_shadow.sdr" << 'EOF'
+def strLen(x: Int): Int = x + 1
+def bitAnd(x: Int): Int = x + 1
+extern "$root.strLen" def rawA(x: Int, env: Ptr): Int
+extern "$root.bitAnd" def rawB(x: Int, env: Ptr): Int
+pub extern "p52_probe" def probe(): Int = {
+    let a = __rtFnPtr(rawA);
+    let b = __rtFnPtr(rawB);
+    let x = strLen(0) + bitAnd(0);
+    if (ptrToInt(cFnPtrRaw(a)) == ptrToInt(cFnPtrRaw(b))) x + 10 else x
+}
+EOF
+"$SIDRA_BIN" --freestanding -e "$T93_DIR/roots_shadow.sdr" -o "$T93_DIR/roots_shadow.ll"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T93_DIR/roots_shadow.ll" -x c "$T93_DIR/call_probe.c" -o "$T93_DIR/roots_shadow_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T93_DIR/roots_shadow.ll" -x c "$T93_DIR/call_probe.c" -o "$T93_DIR/roots_shadow_o2$EXE_EXT"
+assert_eq "t93c_roots_shadow_o0" "2" "$("$T93_DIR/roots_shadow_o0$EXE_EXT")"
+assert_eq "t93c_roots_shadow_o2" "2" "$("$T93_DIR/roots_shadow_o2$EXE_EXT")"
+python3 - "$T93_DIR/roots_shadow.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+assert re.search(r'^define internal [^\n]*@"\$root\.strLen"\(', ir, re.M), "missing handwritten $root.strLen"
+assert re.search(r'^define internal [^\n]*@"\$root\.bitAnd"\(', ir, re.M), "missing handwritten $root.bitAnd"
+PYEOF
+
+echo "PASS [p52_llvm_fn_and_closure_dedup]: pointer-generic & recursive transitive dedup, closure identity preservation, @<SELF> sentinel isolation, \$root.*/extern protection & -g preservation verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
