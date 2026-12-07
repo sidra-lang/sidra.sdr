@@ -24321,6 +24321,46 @@ EOF
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r23_body_only_changed$EXE_EXT" "$T89_ROOT/p43_r23_body_only_changed.sdr"
 assert_eq "p43_r23_body_only_changed_native" "yes" "$("$T89_ROOT/p43_r23_body_only_changed$EXE_EXT")"
 
+# Case R24: Capture-avoiding substitution in `resolveFreePlainVarsFromOuter` must alpha-rename
+# bound type parameters that collide with free vars on the RHS of `outerSubst` (`a -> b` under `forall b`),
+# producing identical runtime results whether `visit`'s binder is named `b` or `c`.
+cat > "$T89_ROOT/p43_r24_size.sdr" << 'EOF'
+def (Eq b) => visit(x: b): Int = {
+    let f = z -> later(z);
+    let _ = f(0);
+    let p: Cell a = __rtAllocaArray(1);
+    __rtSizeOf(p)
+}
+def later(z) = z
+def relate(y: b): a = y
+pub extern "review_size" def review_size(): Int = visit(true) * 100 + visit(7)
+EOF
+cat > "$T89_ROOT/p43_r24_size_renamed.sdr" << 'EOF'
+def (Eq c) => visit(x: c): Int = {
+    let f = z -> later(z);
+    let _ = f(0);
+    let p: Cell a = __rtAllocaArray(1);
+    __rtSizeOf(p)
+}
+def later(z) = z
+def relate(y: b): a = y
+pub extern "review_size" def review_size(): Int = visit(true) * 100 + visit(7)
+EOF
+cat > "$T89_ROOT/p43_r24_driver.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t review_size(void);
+int main(void) { printf("%lld\n", (long long)review_size()); return 0; }
+EOF
+"$SIDRA_BIN" --freestanding -e "$T89_ROOT/p43_r24_size.sdr" -o "$T89_ROOT/p43_r24_size.ll"
+"$SIDRA_BIN" --freestanding -e "$T89_ROOT/p43_r24_size_renamed.sdr" -o "$T89_ROOT/p43_r24_size_renamed.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T89_ROOT/p43_r24_size.ll" -x c "$T89_ROOT/p43_r24_driver.c" -o "$T89_ROOT/p43_r24_size$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T89_ROOT/p43_r24_size_renamed.ll" -x c "$T89_ROOT/p43_r24_driver.c" -o "$T89_ROOT/p43_r24_size_renamed$EXE_EXT"
+T90_SIZE_A="$("$T89_ROOT/p43_r24_size$EXE_EXT")"
+T90_SIZE_B="$("$T89_ROOT/p43_r24_size_renamed$EXE_EXT")"
+assert_eq "p43_r24_size_alpha_parity" "$T90_SIZE_B" "$T90_SIZE_A"
+assert_eq "p43_r24_size_expected_101" "101" "$T90_SIZE_A"
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
