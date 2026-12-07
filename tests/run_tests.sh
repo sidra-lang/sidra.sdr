@@ -25630,9 +25630,17 @@ __attribute__((noinline)) static void check_large_interior_heapsort(void) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     int anchor = 0;
     gc_init_with_stack(131072, &anchor);
+    if (argc > 1 && strcmp(argv[1], "trap_alloc_max") == 0) {
+        (void)gc_alloc((size_t)-1);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "trap_atomic_max6") == 0) {
+        (void)gc_alloc_atomic((size_t)-6);
+        return 0;
+    }
     gc_enable_generational();
 
     /* 1. Allocator variants: zeroing, masked_uninit pointer-slot zeroing, typed & typed_array */
@@ -25736,6 +25744,16 @@ EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/gc_core_p3c.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_core_p3c$EXE_EXT"
 assert_eq "t89_gc_core_p3c" "GC_CORE_P3C_OK" "$("$T89_DIR/t89_gc_core_p3c$EXE_EXT")"
 assert_eq "t89_gc_core_p3c_stress" "GC_CORE_P3C_OK" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T89_DIR/t89_gc_core_p3c$EXE_EXT")"
+for mode in trap_alloc_max trap_atomic_max6; do
+    set +e
+    T89_P3C_OUT="$("$T89_DIR/t89_gc_core_p3c$EXE_EXT" "$mode" 2>&1)"
+    T89_P3C_RC=$?
+    set -e
+    if [ "$T89_P3C_RC" -eq 0 ] || ! printf '%s' "$T89_P3C_OUT" | grep -qF "GC out of memory allocating large object"; then
+        echo "FAIL [t89_gc_core_${mode}]: expected large-object OOM abort, got rc=$T89_P3C_RC: $T89_P3C_OUT" >&2
+        exit 1
+    fi
+done
 
 # Verify `-O0` `gc_init` captures its own public C frame directly without an extra wrapper frame
 cat > "$T89_DIR/gc_init_o0.c" << 'EOF'
