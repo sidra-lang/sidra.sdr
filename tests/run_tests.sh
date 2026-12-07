@@ -26508,14 +26508,14 @@ def deepNonTail(n: Int): Int =
         if (a + b + c + d > 0) r + 1 else r
     }
 def main(): Void = {
-    let t = spawn(() -> deepNonTail(6000));
+    let t = spawn(() -> deepNonTail(12000));
     printLn(intToStr(await(t)))
 }
 EOF
 T91P_BIN="$T91_DIR/worker_deep_stack_bin"
 "$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T91_DIR/worker_deep_stack.sdr" -o "$T91P_BIN"
 T91P_RUN="$("$T91P_BIN")"
-assert_eq "t91p_spawn_deep_stack" "6000" "$T91P_RUN"
+assert_eq "t91p_spawn_deep_stack" "12000" "$T91P_RUN"
 
 python3 - "$T91_DIR/par_deep_ast.sdr" << 'PYEOF'
 import sys
@@ -26523,8 +26523,8 @@ with open(sys.argv[1], "w") as f:
     f.write("use std.str.intToStr\n")
     for i in range(70):
         f.write(f"def helper{i}(x: Int): Int = x + {i}\n")
-    # Deeply nested right-associative binary expression (~2000 levels) lowered inside parLowerTopForms worker
-    f.write("def deepExpr(x: Int): Int = " + " + ".join(["x"] * 2000) + "\n")
+    # Unannotated return skips parallel infer and directly exercises parLowerTopForms worker stack
+    f.write("def deepExpr(x: Int) = " + " + ".join(["x"] * 2000) + "\n")
     f.write("def main(): Void = printLn(intToStr(deepExpr(1) + helper0(0)))\n")
 PYEOF
 SIDRA_JOBS=1 "$SIDRA_BIN" -e --dev --no-cache "$T91_DIR/par_deep_ast.sdr" > "$T91_DIR/par_deep_ast_j1.ll"
