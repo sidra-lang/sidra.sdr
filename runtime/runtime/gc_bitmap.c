@@ -285,9 +285,13 @@ typedef struct gc_host_saved_block_t {
 } gc_host_saved_block_t;
 
 typedef struct gc_thread_t {
-    /* Offset 0: thread-local 256 KB pointer-bearing bump-pointer nursery (ABI-pinned for inline TLAB) */
+    /* ABI-pinned prefix (LP64, identical across all 64-bit OSes & arches):
+     *   offset 0: active 256 KB pointer-bearing nursery (also required by bootstrap/stage0.ll.xz)
+     *   offset 8: active 16 KB slab page per (size class, noscan) bucket ([31..61] = noscan slabs) */
     gc_nursery_t *nursery;
+    gc_page_t *local_pages[GC_SLAB_BUCKETS];
 
+    /* Platform-dependent fields strictly after ABI-pinned prefix */
     uintptr_t root_start;
     uintptr_t safepoint_sp;
     jmp_buf safepoint_regs;
@@ -295,9 +299,6 @@ typedef struct gc_thread_t {
     /* Packed scheduler observation word: low 2 bits = THR_*, high 62 bits = monotonic transition epoch */
     uint64_t sched_word;
     gc_host_saved_block_t *saved_blocks;
-
-    /* Thread-local active slab page per (size class, noscan) bucket (100% lock-free fast path) */
-    gc_page_t *local_pages[GC_SLAB_BUCKETS];
 
     /* Thread-local remembered set for Old -> Young mutations (lock-free deduplicated via header bit) */
     uintptr_t *remset;
@@ -325,6 +326,13 @@ typedef struct gc_thread_t {
 } gc_thread_t;
 
 _Static_assert(offsetof(gc_thread_t, nursery) == 0, "inline TLAB assumes nursery at offset 0 of gc_thread_t");
+_Static_assert(offsetof(gc_thread_t, local_pages) == 8, "inline noscan slab assumes local_pages at offset 8 of gc_thread_t");
+_Static_assert(GC_NUM_CLASSES == 31u, "inline noscan slab assumes noscan buckets start at index 31");
+_Static_assert(offsetof(gc_page_t, free_cache) == 16, "inline noscan slab assumes free_cache at offset 16 of gc_page_t");
+_Static_assert(offsetof(gc_page_t, base) == 24, "inline noscan slab assumes base at offset 24 of gc_page_t");
+_Static_assert(offsetof(gc_page_t, slot_size) == 36, "inline noscan slab assumes slot_size at offset 36 of gc_page_t");
+_Static_assert(offsetof(gc_page_t, free_word_idx) == 40, "inline noscan slab assumes free_word_idx at offset 40 of gc_page_t");
+_Static_assert(offsetof(gc_page_t, alloc_bits) == 48, "inline noscan slab assumes alloc_bits at offset 48 of gc_page_t");
 _Static_assert(offsetof(gc_nursery_t, cur) == 0, "inline TLAB assumes cur at offset 0 of gc_nursery_t");
 _Static_assert(offsetof(gc_nursery_t, end) == 8, "inline TLAB assumes end at offset 8 of gc_nursery_t");
 _Static_assert(offsetof(gc_nursery_t, alloc_bits) == 24, "inline TLAB assumes alloc_bits at offset 24 of gc_nursery_t");
@@ -477,10 +485,10 @@ static gc_large_t *find_large_obj_interior_locked(uintptr_t candidate)
     return NULL;
 }
 
-/* Size-classed span cache for medium-large blocks (<= 1 MB, default 8 MB cap; tightened by gc_set_mem_limit; drained by gc_trim) */
+/* Size-classed span cache for medium-large blocks (<= 1 MB, default 16 MB cap; tightened by gc_set_mem_limit; drained by gc_trim) */
 #define LARGE_CACHE_MAX_BYTES           (1024u * 1024u)
 #define LARGE_CACHE_BUCKETS             (LARGE_CACHE_MAX_BYTES / GC_PAGE_SIZE)
-#define LARGE_CACHE_DEFAULT_TOTAL_BYTES (8u * 1024u * 1024u)
+#define LARGE_CACHE_DEFAULT_TOTAL_BYTES (16u * 1024u * 1024u)
 static void *_large_cache_buckets[LARGE_CACHE_BUCKETS];
 static size_t _large_cache_bytes = 0;
 static size_t _large_cache_limit_bytes = LARGE_CACHE_DEFAULT_TOTAL_BYTES;
@@ -2765,10 +2773,12 @@ static inline void zero_masked_words(void *payload, uint64_t mask)
 static inline void init_payload(
     void *payload, size_t payload_words, bool zero_init, bool has_mask, uint64_t ptr_mask)
 {
-    if (has_mask) {
-        zero_masked_words(payload, ptr_mask);
-    } else if (zero_init) {
-        zero_payload_words(payload, payload_words);
+    if (zero_init) {
+        if (has_mask) {
+            zero_masked_words(payload, ptr_mask);
+        } else {
+            zero_payload_words(payload, payload_words);
+        }
     }
 }
 
@@ -2858,9 +2868,9 @@ static gc_page_t *acquire_page_for_class_locked(
         /* In poison mode, partial pages were already swept during STW; otherwise defer sweep outside _gc_mu. */
         *need_sweep_out = !__builtin_expect(_gc_poison_reclaimed, 0);
 
-        /* Grab up to 3 spare unswept pages under multicore into this thread's lock-free reserve */
+        /* Grab up to 3 spare unswept pages into this thread's lock-free reserve (when unconstrained) */
         if (self != NULL && _gc_stress_interval == 0 && !__builtin_expect(_gc_poison_reclaimed, 0) &&
-            _last_active_threads >= 2u && self->local_spare_pages[b] == NULL) {
+            _soft_mem_limit_bytes == 0 && self->local_spare_pages[b] == NULL) {
             gc_page_t *spare_head = NULL;
             for (size_t k = 0; k < 3u && _unswept_pages[b] != NULL; k++) {
                 gc_page_t *sp = page_list_pop(&_unswept_pages[b]);
@@ -2891,10 +2901,10 @@ static gc_page_t *acquire_page_for_class_locked(
     init_fresh_slab_page_locked(p, cls, noscan);
     _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, GC_PAGE_SIZE);
 
-    /* Under multicore unconstrained workloads, give noscan threads a 3-page fresh reserve
-     * (48 KB extra local TLAB) so 16 KB string refills don't contend on `_gc_mu`. */
+    /* Under unconstrained workloads, give noscan threads a 3-page fresh reserve
+     * (48 KB extra local TLAB) so 16 KB string refills don't lock `_gc_mu` every page. */
     if (noscan && self != NULL && _gc_stress_interval == 0 && !__builtin_expect(_gc_poison_reclaimed, 0) &&
-        _soft_mem_limit_bytes == 0 && _last_active_threads >= 2u &&
+        _soft_mem_limit_bytes == 0 &&
         self->local_spare_pages[b] == NULL && _free_page_count >= 16u) {
         gc_page_t *spare_head = NULL;
         for (size_t k = 0; k < 3u && _free_pages != NULL && _free_page_count > 8u; k++) {
@@ -3403,6 +3413,11 @@ void *gc_alloc_atomic_uninit(size_t size_bytes)
 }
 
 void *gc_alloc_masked(size_t size_bytes, uint64_t ptr_mask)
+{
+    return gc_alloc_inline(size_bytes, false, true, true, ptr_mask);
+}
+
+void *gc_alloc_masked_uninit(size_t size_bytes, uint64_t ptr_mask)
 {
     return gc_alloc_inline(size_bytes, false, false, true, ptr_mask);
 }
@@ -7712,7 +7727,16 @@ phase_conc_and_sweep:;
                         else _nurseries_head = n->next;
                         if (n->next != NULL) n->next->prev = n->prev;
                         nursery_table_remove_locked(n);
-                        if (!__builtin_expect(_gc_poison_reclaimed, 0) && !force_major) {
+                        if (!__builtin_expect(_gc_poison_reclaimed, 0) &&
+                            !force_major &&
+                            _soft_mem_limit_bytes == 0 &&
+                            _free_nursery_count < _free_nursery_limit) {
+                            n->next = NULL;
+                            n->prev = NULL;
+                            n->recycle_next = _free_nurseries;
+                            _free_nurseries = n;
+                            _free_nursery_count++;
+                        } else if (!__builtin_expect(_gc_poison_reclaimed, 0) && !force_major) {
                             n->next = NULL;
                             n->prev = NULL;
                             n->recycle_next = _pending_unmap_nurseries;
@@ -7871,17 +7895,23 @@ phase_conc_and_sweep:;
             dynamic_cache_cap = rem / 8u;
             if (dynamic_cache_cap > 1024u * 1024u) dynamic_cache_cap = 1024u * 1024u;
         } else {
-            dynamic_cache_cap = effective_live / 8u;
+            dynamic_cache_cap = effective_live / 4u;
             if (dynamic_cache_cap < 1024u * 1024u) dynamic_cache_cap = 1024u * 1024u;
-            if (dynamic_cache_cap > 16u * 1024u * 1024u) dynamic_cache_cap = 16u * 1024u * 1024u;
+            if (dynamic_cache_cap > 48u * 1024u * 1024u) dynamic_cache_cap = 48u * 1024u * 1024u;
         }
         _large_cache_limit_bytes = dynamic_cache_cap;
         if (_large_cache_bytes > _large_cache_limit_bytes) {
             drain_large_cache_locked();
         }
-        /* Keep free nursery cache bounded under memory pressure */
-        _free_nursery_limit = (_soft_mem_limit_bytes > 0) ? 0u : (thr_scale * 4u);
-        drain_free_nurseries_locked(_soft_mem_limit_bytes > 0 ? 0u : thr_scale * 2u);
+        /* Scale free nursery pool with live set (16..128 nurseries = 4..32 MB) when unconstrained
+         * to avoid mmap/munmap churn across Major GCs; drop to 0 under soft memory limit. */
+        size_t dynamic_free_nurs = effective_live / (4u * GC_NURSERY_SIZE);
+        size_t min_free_nurs = thr_scale * 4u;
+        if (min_free_nurs < 16u) min_free_nurs = 16u;
+        if (dynamic_free_nurs < min_free_nurs) dynamic_free_nurs = min_free_nurs;
+        if (dynamic_free_nurs > 128u) dynamic_free_nurs = 128u;
+        _free_nursery_limit = (_soft_mem_limit_bytes > 0) ? 0u : dynamic_free_nurs;
+        drain_free_nurseries_locked(_soft_mem_limit_bytes > 0 ? 0u : dynamic_free_nurs);
         size_t region_keep = dynamic_cache_cap / sizeof(sdr_scanned_region_slab);
         if (region_keep > SDR_REGION_POOL_LIMIT) region_keep = SDR_REGION_POOL_LIMIT;
         sdr_scanned_region_trim(region_keep);

@@ -22120,5 +22120,185 @@ fi
 echo "PASS [p33_build_incremental_cache]: package & per-module .sdrbuild cache, pre-emit CGU .ref cache, re-export/upstream invalidation & corruption recovery verified"
 PASS=$((PASS + 1))
 
+# 87. P4.1: GC Allocation Fast-Path (Uninit Masked TLAB, Inline Noscan Slab, Batch Pacer)
+T87_ROOT="$TMP_DIR/t87_p41_gc_alloc"
+mkdir -p "$T87_ROOT"
+cat > "$T87_ROOT/p41_alloc.sdr" << 'EOF'
+use std.conc.{spawn, waitAll}
+use std.str.{intToStr}
+use sys.gc.{trim as gcTrim}
+
+data NoscanPair {
+    NP(Int, Int),
+    NP2(Int, Int, Int, Int)
+}
+data NoscanWide {
+    NW(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int),
+    NW2(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+}
+data PtrNode {
+    PLeaf(Int),
+    PBranch(String, PtrNode, PtrNode)
+}
+
+def makeNoscanPair(a: Int, b: Int): NoscanPair = NP(a, b)
+def makeNoscanWide(a: Int): NoscanWide = NW(a, a+1, a+2, a+3, a+4, a+5, a+6, a+7, a+8, a+9)
+def makePtrNode(s: String, l: PtrNode, r: PtrNode): PtrNode = PBranch(s, l, r)
+
+def sumNoscan(n: Int): Int = {
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < n) {
+        let k = @i;
+        let p = makeNoscanPair(k, k * 2);
+        let w = makeNoscanWide(k);
+        let c = cell (k + 3);
+        let pv = match p { NP(a, b) -> a + b, NP2(a, b, _, _) -> a + b };
+        let wv = match w { NW(a, _, _, _, _, _, _, _, _, j) -> a + j, NW2(a, _, _, _, _, _, _, _, _, _, _, l) -> a + l };
+        acc <- @acc + pv + wv + @c;
+        i <- k + 1
+    };
+    @acc
+}
+
+def mkPtrTree(d: Int, s: Int): PtrNode =
+    if (d <= 0) PLeaf(s)
+    else {
+        let tag = "n" + intToStr(s);
+        let f = (x: Int) -> x + strLen(tag);
+        PBranch(tag, mkPtrTree(d - 1, f(s)), mkPtrTree(d - 1, s + 1))
+    }
+
+def walkPtrTree(t: PtrNode): Int = match t {
+    PLeaf(v) -> v,
+    PBranch(s, l, r) -> strLen(s) + walkPtrTree(l) + walkPtrTree(r),
+}
+
+def buildAndSumTree(depth: Int, seed: Int): Int =
+    walkPtrTree(mkPtrTree(depth, seed))
+
+def main(): Void = {
+    let s1 = sumNoscan(400);
+    let t1 = buildAndSumTree(8, 1);
+    let xs = cell Nil;
+    let i = cell 0;
+    while (@i < 200) {
+        xs <- Cons("s" + intToStr(@i), @xs);
+        i <- @i + 1
+    };
+    let tasks = [
+        spawn(() -> sumNoscan(300) + buildAndSumTree(7, 3)),
+        spawn(() -> sumNoscan(300) + buildAndSumTree(7, 5)),
+        spawn(() -> sumNoscan(300) + buildAndSumTree(7, 7)),
+        spawn(() -> sumNoscan(300) + buildAndSumTree(7, 9))
+    ];
+    let res = waitAll(tasks);
+    let wsum = cell 0;
+    let cur = cell res;
+    while (match @cur { Cons(_, _) -> true, Nil -> false }) {
+        match @cur {
+            Cons(v, r) -> { wsum <- @wsum + v; cur <- r },
+            Nil -> (),
+        }
+    };
+    gcTrim();
+    let listLenSum = cell 0;
+    let lc = cell @xs;
+    while (match @lc { Cons(_, _) -> true, Nil -> false }) {
+        match @lc {
+            Cons(s, r) -> { listLenSum <- @listLenSum + strLen(s); lc <- r },
+            Nil -> (),
+        }
+    };
+    printLn(intToStr(s1) + "|" + intToStr(t1) + "|" + intToStr(@wsum) + "|" + intToStr(@listLenSum))
+}
+EOF
+"$SIDRA_BIN" -e -o "$T87_ROOT/p41_alloc.ll" "$T87_ROOT/p41_alloc.sdr"
+# Verify @__sdr_tlab_alloc_masked has NO zloop and falls back to @gc_alloc_masked_uninit
+T87_MASKED_IR="$(awk '/^define internal noalias nonnull ptr @__sdr_tlab_alloc_masked\(/,/^}/' "$T87_ROOT/p41_alloc.ll")"
+if printf "%s\n" "$T87_MASKED_IR" | grep -q "zloop\|llvm.cttz"; then
+    echo "FAIL [p41_masked_no_zloop]: @__sdr_tlab_alloc_masked should not emit pointer-zeroing zloop" >&2
+    printf "%s\n" "$T87_MASKED_IR" >&2
+    exit 1
+fi
+if ! printf "%s\n" "$T87_MASKED_IR" | grep -q "tail call ptr @gc_alloc_masked_uninit("; then
+    echo "FAIL [p41_masked_uninit_slow]: @__sdr_tlab_alloc_masked should fall back to @gc_alloc_masked_uninit" >&2
+    printf "%s\n" "$T87_MASKED_IR" >&2
+    exit 1
+fi
+# Verify @__sdr_tlab_alloc_atomic emits inline noscan slab fast path (local_pages + free_cache + alloc_bits)
+T87_ATOMIC_IR="$(awk '/^define internal noalias nonnull ptr @__sdr_tlab_alloc_atomic\(/,/^}/' "$T87_ROOT/p41_alloc.ll")"
+if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "llvm.cttz.i64" || ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "getelementptr inbounds i8, ptr %page, i64 48"; then
+    echo "FAIL [p41_atomic_inline_slab]: expected inline noscan slab fast path in @__sdr_tlab_alloc_atomic" >&2
+    printf "%s\n" "$T87_ATOMIC_IR" >&2
+    exit 1
+fi
+# Verify constant-size noscan ADT call sites emit exact (bucketOff, slotSz) arguments
+# NoscanPair: { i32 tag, [4 x i64] } = 40B payload -> 48B total -> cls 4 -> bucketOff = 256 + 4*8 = 288, slotSz = 48
+if ! awk '/^define .*@makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic\(i64 288, i64 48, i64 [0-9]+, i64 40\)'; then
+    echo "FAIL [p41_noscan_pair_bucket]: expected NoscanPair (40B payload -> 48B total, cls=4, off=288, slot=48)" >&2
+    awk '/^define .*@makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
+    exit 1
+fi
+# NoscanWide: { i32 tag, [12 x i64] } = 104B payload -> 112B total -> cls 9 -> bucketOff = 256 + 9*8 = 328, slotSz = 112
+if ! awk '/^define .*@makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic\(i64 328, i64 112, i64 [0-9]+, i64 104\)'; then
+    echo "FAIL [p41_noscan_wide_bucket]: expected NoscanWide (104B payload -> 112B total, cls=9, off=328, slot=112)" >&2
+    awk '/^define .*@makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$T87_ROOT/p41_alloc$EXE_EXT" "$T87_ROOT/p41_alloc.sdr"
+T87_EXPECTED="$("$T87_ROOT/p41_alloc$EXE_EXT")"
+assert_eq "p41_alloc_stress_poison" "$T87_EXPECTED" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T87_ROOT/p41_alloc$EXE_EXT")"
+assert_eq "p41_alloc_mem_limit" "$T87_EXPECTED" "$(SIDRA_GC_MEM_LIMIT=4194304 "$T87_ROOT/p41_alloc$EXE_EXT")"
+
+# Verify C API contract: gc_alloc_masked still zeroes masked pointer slots while gc_alloc_masked_uninit works under poison
+cat > "$T87_ROOT/test_masked_c_api.c" << 'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "gc.h"
+
+int main(void) {
+    int anchor = 0;
+    gc_init_with_stack(131072, &anchor);
+    gc_enable_generational();
+    /* Force nursery creation and recycle under poison so reused memory contains 0xDE */
+    for (int r = 0; r < 64; r++) {
+        uint64_t *tmp = (uint64_t *)gc_alloc_masked_uninit(64, 0x5ULL);
+        tmp[0] = 0;
+        tmp[1] = 0x1122334455667788ULL;
+        tmp[2] = 0;
+        tmp[3] = 0x8877665544332211ULL;
+    }
+    gc_collect_major();
+    /* Public C API gc_alloc_masked MUST zero all masked pointer words (bits 0 and 2) */
+    uint64_t *z = (uint64_t *)gc_alloc_masked(64, 0x5ULL);
+    assert(z[0] == 0);
+    assert(z[2] == 0);
+    /* gc_alloc_masked_uninit returns a valid object whose slots the caller immediately populates */
+    uint64_t *u = (uint64_t *)gc_alloc_masked_uninit(64, 0x3ULL);
+    u[0] = (uintptr_t)z;
+    u[1] = 0;
+    u[2] = 0xCAFEBABEULL;
+    gc_collect_major();
+    assert(u[0] == (uintptr_t)z);
+    assert(u[1] == 0);
+    assert(u[2] == 0xCAFEBABEULL);
+    gc_trim();
+    puts("MASKED_C_API_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$T87_ROOT/test_masked_c_api.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$T87_ROOT/test_masked_c_api$EXE_EXT"
+assert_eq "p41_masked_c_api_poison" "MASKED_C_API_OK" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T87_ROOT/test_masked_c_api$EXE_EXT")"
+# Verify compiler respects SIDRA_GC_PERCENT override without error
+T87_CHK_OUT="$(SIDRA_GC_PERCENT=100 "$SIDRA_BIN" check --no-cache "$T87_ROOT/p41_alloc.sdr" 2>&1)"
+if ! printf "%s\n" "$T87_CHK_OUT" | grep -q "^OK:"; then
+    echo "FAIL [p41_gc_percent_override]: expected OK with SIDRA_GC_PERCENT=100, got: $T87_CHK_OUT" >&2
+    exit 1
+fi
+echo "PASS [p41_gc_alloc_fastpath]: uninit masked TLAB, inline noscan slab, C API zeroing contract, poison stress & batch pacer verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
