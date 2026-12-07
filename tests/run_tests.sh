@@ -25869,7 +25869,7 @@ int main(void) {
 }
 EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/t89_p3d_collector.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_p3d_collector$EXE_EXT"
-T89_P3D_OUT="$(SIDRA_GC_STATS=2 SIDRA_GC_EVAC_ALWAYS=1 "$T89_DIR/t89_p3d_collector$EXE_EXT" 2>"$T89_DIR/p3d_stats.err")"
+T89_P3D_OUT="$(SIDRA_GC_STATS=2 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_NO_EVAC=0 SIDRA_GC_STRESS=0 "$T89_DIR/t89_p3d_collector$EXE_EXT" 2>"$T89_DIR/p3d_stats.err")"
 assert_eq "t89_p3d_collector_evac" "P3D_COLLECTOR_OK" "$T89_P3D_OUT"
 assert_eq "t89_p3d_stats_summary" "1" "$(grep -c '\[sidra-gc\] minor=' "$T89_DIR/p3d_stats.err")"
 assert_eq "t89_p3d_stats_phases" "1" "$(grep -c '\[sidra-gc-phases\] minor_ms=' "$T89_DIR/p3d_stats.err")"
