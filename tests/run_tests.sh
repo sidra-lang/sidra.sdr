@@ -25620,7 +25620,57 @@ if [ "$T91JC_J4_RC" -eq 0 ] || [ "$T91JC_J1_RC" -eq 0 ]; then
 fi
 assert_eq "t91j_shadow_warm_cache_json_parity" "$T91JC_J1" "$T91JC_J4"
 
-echo "PASS [p44_parallel_infer_core_escape]: byte-identical IR, deterministic warnings/errors, forward/self placeholder, warm cache, occurs-check & rigid soundness verified"
+# 91k. Astra R3 Pass 7 late named-tyvar binding IR parity (--dev and -O2):
+#   (1) fresh named tyvar `probe` (ParDefNamedLeak Wave early bailout),
+#   (2) common tyvar name `a` colliding with stdlib polymorphic functions,
+#   (3) sequential-only named leak via forward placeholder (forces Pass 6 rollback retry).
+cat > "$T91_DIR/r3_late_probe.sdr" << 'EOF'
+use std.str.intToStr
+use std.option.{Option, Some, None}
+def inspect(v: Option a): Int = match v { Some(_) -> 1, None -> 0 }
+def early(): Int = { let v: Option probe = None; inspect(v) }
+def later(): Void = { let k: probe = 1; () }
+def main(): Void = printLn(intToStr(early()))
+EOF
+cat > "$T91_DIR/r3_late_a.sdr" << 'EOF'
+use std.str.intToStr
+use std.option.{Option, Some, None}
+def inspect(v: Option a): Int = match v { Some(_) -> 1, None -> 0 }
+def early(): Int = { let v: Option a = None; inspect(v) }
+def later(): Void = { let k: a = 1; () }
+def main(): Void = printLn(intToStr(early()))
+EOF
+cat > "$T91_DIR/r3_late_seq_fallback.sdr" << 'EOF'
+use std.str.intToStr
+use std.option.{Option, Some, None}
+def inspect(v: Option a): Int = match v { Some(_) -> 1, None -> 0 }
+def early(): Int = { let v: Option a = None; inspect(v) }
+def later(): Int = { let x = fwd(); let k: a = 1; x }
+def fwd(): Int = 7
+def main(): Void = printLn(intToStr(early() + later()))
+EOF
+for r3_name in r3_late_probe r3_late_a r3_late_seq_fallback; do
+    SIDRA_JOBS=1 "$SIDRA_BIN" -e --dev --no-cache "$T91_DIR/${r3_name}.sdr" > "$T91_DIR/${r3_name}_dev_j1.ll"
+    SIDRA_JOBS=4 "$SIDRA_BIN" -e --dev --no-cache "$T91_DIR/${r3_name}.sdr" > "$T91_DIR/${r3_name}_dev_j4.ll"
+    if ! cmp -s "$T91_DIR/${r3_name}_dev_j1.ll" "$T91_DIR/${r3_name}_dev_j4.ll"; then
+        echo "FAIL [t91k_${r3_name}_dev_ir]: --dev LLVM IR diverged between j=1 and j=4" >&2
+        diff -u "$T91_DIR/${r3_name}_dev_j1.ll" "$T91_DIR/${r3_name}_dev_j4.ll" | head -n 40 >&2
+        exit 1
+    fi
+    if ! grep -q "inspect_Int" "$T91_DIR/${r3_name}_dev_j4.ll"; then
+        echo "FAIL [t91k_${r3_name}_dev_inspect_int]: expected inspect_Int in j=4 --dev IR" >&2
+        exit 1
+    fi
+    SIDRA_JOBS=1 "$SIDRA_BIN" -e -O2 --no-cache "$T91_DIR/${r3_name}.sdr" > "$T91_DIR/${r3_name}_o2_j1.ll"
+    SIDRA_JOBS=4 "$SIDRA_BIN" -e -O2 --no-cache "$T91_DIR/${r3_name}.sdr" > "$T91_DIR/${r3_name}_o2_j4.ll"
+    if ! cmp -s "$T91_DIR/${r3_name}_o2_j1.ll" "$T91_DIR/${r3_name}_o2_j4.ll"; then
+        echo "FAIL [t91k_${r3_name}_o2_ir]: -O2 LLVM IR diverged between j=1 and j=4" >&2
+        diff -u "$T91_DIR/${r3_name}_o2_j1.ll" "$T91_DIR/${r3_name}_o2_j4.ll" | head -n 40 >&2
+        exit 1
+    fi
+done
+
+echo "PASS [p44_parallel_infer_core_escape]: byte-identical IR, deterministic warnings/errors, forward/self placeholder, late named-tyvar parity, warm cache, occurs-check & rigid soundness verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

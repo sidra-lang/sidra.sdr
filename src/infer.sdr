@@ -57,7 +57,7 @@ pub use infer.unify.{
     unwrapTransparentNewtype, findVariantByName,
     canonicalUnifyPath, cachedPkgPrefix
 }
-use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, TySubst, tySubstNew, cloneInferCtxForRecheck, substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots, UnannFtvTracker, PendingWarn, ParInferSnapshot, buildParInferSnapshot, initWorkerInferCtx, emitInferWarn, InferCtx, modulePrefixOf, instancesForConcept, TypeEnv, MkTypeEnv, envLookup, envExtend, envExtendMany, freshVar, freshModeVar, typeErr, typeErrHint, normalizeDiagTypeVars, pitfallNameHint, applyExplicitSubstList, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkSchemeBodyReadOnly, zonkForm, unifyTypes, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, buildPreludeBaseMapFor, returnPatErr, unrollTyComp, peelTransparentNewtypeStep}
+use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, TySubst, tySubstNew, cloneInferCtxForRecheck, cloneInferCtxForPass6Retry, substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots, UnannFtvTracker, PendingWarn, ParInferSnapshot, buildParInferSnapshot, initWorkerInferCtx, emitInferWarn, InferCtx, modulePrefixOf, instancesForConcept, TypeEnv, MkTypeEnv, envLookup, envExtend, envExtendMany, freshVar, freshModeVar, typeErr, typeErrHint, normalizeDiagTypeVars, pitfallNameHint, applyExplicitSubstList, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkSchemeBodyReadOnly, zonkForm, unifyTypes, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, buildPreludeBaseMapFor, returnPatErr, unrollTyComp, peelTransparentNewtypeStep}
 pub use infer.concepts.{
     decomposeAdtType, canMatchInstancePattern, canMatchInstancePatList, matchInstancePattern, matchInstancePatList, isConcreteTypeSend
 }
@@ -5435,6 +5435,7 @@ data ParInferDefOk {
 data ParInferDefResult {
     ParDefOk(ParInferDefOk),
     ParDefNeedSeq(Int),
+    ParDefNamedLeak(Int),
 }
 
 def resolveInferMaxJobs(): Int =
@@ -5575,8 +5576,8 @@ def parInferOneDef(
                                         !isModeVarName(uv) && match substGet(wCtx.subst, uv) { Some(_) -> true, None -> false }
                                     );
                                     forEach(userAnnotVs, uv -> if (!isModeVarName(uv)) substRemove(wCtx.subst, uv));
-                                    let hasLeak = rigBound || substHasNamedLeak(wCtx.subst);
-                                    if (hasLeak) ParDefNeedSeq(task.pitIdx)
+                                    if (substHasNamedLeak(wCtx.subst)) ParDefNamedLeak(task.pitIdx)
+                                    else if (rigBound) ParDefNeedSeq(task.pitIdx)
                                     else {
                                         let finalForm = MkForm {
                                             pos: infZonked.pos,
@@ -5672,18 +5673,24 @@ def parInferRunBatchInto(
     tasks: List ParInferTask,
     results: MutArray (Option ParInferDefResult),
     maxJobs: Int
-): Void = {
+): Bool = {
     let nTasks = listLen(tasks);
-    if (nTasks == 0) ()
+    if (nTasks == 0) false
     else if (maxJobs <= 1 || nTasks <= 12) {
         let (wCtx, wBase) = initWorkerInferCtx(snap);
+        let sawNamedLeak = cell false;
         forEach(tasks, task -> {
             let r = parInferOneDef(wCtx, wBase, task);
             match r {
                 ParDefOk(ok) -> arraySet(results, ok.pdiIdx, Some(r)),
                 ParDefNeedSeq(idx) -> arraySet(results, idx, Some(r)),
+                ParDefNamedLeak(idx) -> {
+                    sawNamedLeak <- true;
+                    arraySet(results, idx, Some(r))
+                },
             }
-        })
+        });
+        @sawNamedLeak
     } else {
         let maxW = if (maxJobs > 8) 8 else maxJobs;
         let byWork = (nTasks + 15) / 16;
@@ -5722,6 +5729,7 @@ def parInferRunBatchInto(
             workerTasksRev <- Cons(t, @workerTasksRev);
             wi <- @wi + 1
         };
+        let sawNamedLeak = cell false;
         let doneChunks = cell 0;
         while (@doneChunks < nChunks) {
             match chanRecv(resCh) {
@@ -5729,6 +5737,10 @@ def parInferRunBatchInto(
                     forEach(chunkRes, r -> match r {
                         ParDefOk(ok) -> arraySet(results, ok.pdiIdx, Some(r)),
                         ParDefNeedSeq(idx) -> arraySet(results, idx, Some(r)),
+                        ParDefNamedLeak(idx) -> {
+                            sawNamedLeak <- true;
+                            arraySet(results, idx, Some(r))
+                        },
                     });
                     doneChunks <- @doneChunks + 1
                 },
@@ -5737,7 +5749,8 @@ def parInferRunBatchInto(
         };
         let _ = waitAll(listRev(@workerTasksRev));
         forEach(@pinsRev, p -> gcUnpin(p));
-        chanClose(resCh)
+        chanClose(resCh);
+        @sawNamedLeak
     }
 }
 
@@ -5754,6 +5767,7 @@ def parInferCommitPolyWave(
         match arrayGet(resArr, task.pitIdx) {
             Some(ParDefOk(ok)) if (ok.pdiSchemeChanged) -> mapInsert(dirtyNames, task.pitDef.ident, true),
             Some(ParDefNeedSeq(_)) -> mapInsert(dirtyNames, task.pitDef.ident, true),
+            Some(ParDefNamedLeak(_)) -> mapInsert(dirtyNames, task.pitDef.ident, true),
             _ -> (),
         }
     );
@@ -5908,6 +5922,39 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
         })
     );
 
+    let canParallel = resolveInferMaxJobs() > 1 && listLen(allDefs) >= 64;
+    if (!canParallel) {
+        inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, explicitSkipAnnots, ccOpt, false)
+    } else {
+        let snapUnique = @ctx.unique;
+        let snapKindUnique = @ctx.kindUnique;
+        let snapWarnedDep: Map String Bool = mapWithCapacity(mapLen(ctx.warnedDep) + 4);
+        forEach(vecToList(mapKeys(ctx.warnedDep)), k -> mapInsert(snapWarnedDep, k, true));
+        let snapBaseMap: Map String Scheme = mapWithCapacity(mapLen(baseMap) + 16);
+        forEach(vecToList(mapKeys(baseMap)), k ->
+            forEach(mapGet(baseMap, k), v -> mapInsert(snapBaseMap, k, v))
+        );
+        let snapStubTouched = match ccOpt { Some(cc) -> @cc.ccStubTouched, None -> false };
+        match inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, explicitSkipAnnots, ccOpt, true) {
+            Err("__par_named_leak_retry__") -> {
+                let retryCtx = cloneInferCtxForPass6Retry(ctx, snapUnique, snapKindUnique, snapWarnedDep);
+                forEach(ccOpt, (cc: CheckCacheCtx) -> { cc.ccStubTouched <- snapStubTouched });
+                inferProgramPass6And7(retryCtx, snapBaseMap, allDefs, expandedAnnots, explicitSkipAnnots, ccOpt, false)
+            },
+            other -> other,
+        }
+    }
+}
+
+def inferProgramPass6And7(
+    ctx: InferCtx,
+    baseMap: Map String Scheme,
+    allDefs: List Def,
+    expandedAnnots: Map String Scheme,
+    explicitSkipAnnots: Map String Scheme,
+    ccOpt: Option CheckCacheCtx,
+    allowParallel: Bool
+): Result InferOutput String = {
     let placeholders: Map String Type = mapNew();
     let deferredSkipPh: Map String Type = mapNew();
     let actuallySkipped: Map String Bool = mapNew();
@@ -6019,13 +6066,13 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
     // infer independent defs in parallel workers over an immutable Pass 1–5 snapshot, then
     // merge/replay warnings & validate scheme invariance in exact declaration order.
     let totalAllDefs = listLen(allDefs);
-    let maxInferJobs = resolveInferMaxJobs();
+    let maxInferJobs = if (allowParallel) resolveInferMaxJobs() else 1;
     let parResults: Cell (Option (MutArray (Option ParInferDefResult))) = cell None;
     let parFreeRefsArr: Cell (Option (MutArray (List String))) = cell None;
     let parSeedSchemes: Map String Scheme = mapNew();
     let parOrigSeedSchemes: Map String Scheme = mapNew();
     let parSkipPass7: Map String (List PendingWarn) = mapNew();
-    if (maxInferJobs > 1 && totalAllDefs >= 64) {
+    if (allowParallel && maxInferJobs > 1 && totalAllDefs >= 64) {
         // Speculatively expand explicit `def f(x: T): R` signatures (zero warning side effects)
         // to seed `parSeedBaseMap` for parallel workers without touching sequential `baseMap`.
         let trueUnannSet: Map String Bool = mapNew();
@@ -6145,32 +6192,46 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
             let waveUpdatedIdx: Map String Int = mapNew();
             let polyTasks = listRev(@polyTasksRev);
             let monoTasks = listRev(@monoTasksRev);
+            let parSawNamedLeak = cell false;
             match polyTasks {
                 Nil -> (),
                 _ -> {
                     let snap1 = buildParInferSnapshot(ctx, parSeedBase);
-                    parInferRunBatchInto(snap1, polyTasks, resArr, maxInferJobs);
-                    let retry1 = parInferCommitPolyWave(polyTasks, resArr, freeRefsArr, parSeedBase, parSeedSchemes, waveUpdatedIdx);
-                    match retry1 {
-                        Nil -> (),
-                        _ -> {
-                            let snap1b = buildParInferSnapshot(ctx, parSeedBase);
-                            parInferRunBatchInto(snap1b, retry1, resArr, maxInferJobs);
-                            let _ = parInferCommitPolyWave(retry1, resArr, freeRefsArr, parSeedBase, parSeedSchemes, waveUpdatedIdx);
-                            ()
-                        },
+                    if (parInferRunBatchInto(snap1, polyTasks, resArr, maxInferJobs)) {
+                        parSawNamedLeak <- true
+                    };
+                    if (!@parSawNamedLeak) {
+                        let retry1 = parInferCommitPolyWave(polyTasks, resArr, freeRefsArr, parSeedBase, parSeedSchemes, waveUpdatedIdx);
+                        match retry1 {
+                            Nil -> (),
+                            _ -> {
+                                let snap1b = buildParInferSnapshot(ctx, parSeedBase);
+                                if (parInferRunBatchInto(snap1b, retry1, resArr, maxInferJobs)) {
+                                    parSawNamedLeak <- true
+                                };
+                                if (!@parSawNamedLeak) {
+                                    let _ = parInferCommitPolyWave(retry1, resArr, freeRefsArr, parSeedBase, parSeedSchemes, waveUpdatedIdx);
+                                    ()
+                                }
+                            },
+                        }
                     }
                 },
             };
-            match monoTasks {
-                Nil -> (),
-                _ -> {
-                    let snap2 = buildParInferSnapshot(ctx, parSeedBase);
-                    parInferRunBatchInto(snap2, monoTasks, resArr, maxInferJobs)
-                },
+            if (!@parSawNamedLeak) {
+                match monoTasks {
+                    Nil -> (),
+                    _ -> {
+                        let snap2 = buildParInferSnapshot(ctx, parSeedBase);
+                        if (parInferRunBatchInto(snap2, monoTasks, resArr, maxInferJobs)) {
+                            parSawNamedLeak <- true
+                        }
+                    },
+                }
             };
             diagSetParallelActive(false);
 
+            if (!@parSawNamedLeak) {
             // Transitively invalidate any parallel def that referenced a def whose inferred
             // scheme differed from `parSeedSchemes` (or fell back to sequential), or that
             // forward-referenced a Wave-1 updated def before its declaration index.
@@ -6249,6 +6310,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
             };
             parResults <- Some(resArr);
             parFreeRefsArr <- Some(freeRefsArr)
+            }
         }
     };
 
@@ -6271,8 +6333,13 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
     let seqReferencedPh: Map String Bool = mapNew();
     let pass6PollutedPh: Map String Bool = mapNew();
     let ctxNamedLeak = cell (substHasNamedLeak(ctx.subst));
+    let useSpecWarns = match @parResults { Some(_) -> true, None -> false };
+    let warnSeqBeforePass6 = diagWarnSeq();
+    if (useSpecWarns) { diagBeginSpeculativeWarnings() };
+    let parUsedAny = cell false;
+    let abortParForNamedLeak = cell false;
     let pass6DefIdx = cell 0;
-    let inferredDefs = tryMap(allDefs, (d: Def) -> {
+    let inferredDefsRes = tryMap(allDefs, (d: Def) -> {
         let curDefIdx = @pass6DefIdx;
         pass6DefIdx <- curDefIdx + 1;
         match d.item {
@@ -6299,6 +6366,7 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
             };
             match parFastHitOpt {
                 Some(ok) -> {
+                    parUsedAny <- true;
                     let warnSeqBefore = diagWarnSeq();
                     forEach(ok.pdiWarns, (pw: PendingWarn) -> match pw.pwDepKeyOpt {
                         Some(depKey) -> warnDeprecatedOnce(ctx, pw.pwSpan, depKey, pw.pwMsg, pw.pwHint),
@@ -6775,19 +6843,24 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
                     if (!@ctxNamedLeak && mapLen(ctx.subst.tsNamed) != prevNamedLen && substHasNamedLeak(ctx.subst)) {
                         ctxNamedLeak <- true
                     };
-                    let finalForm = MkForm {
-                        pos: infZonked.pos,
-                        ty: generalScm,
-                        annot: f.annot,
-                        node: infZonked.node,
-                    };
-                    Ok(MkDef {
-                        ident: d.ident,
-                        dpos: d.dpos,
-                        vis: d.vis,
-                        attrs: d.attrs,
-                        item: ItForm(finalForm),
-                    })
+                    if (useSpecWarns && @ctxNamedLeak && @parUsedAny) {
+                        abortParForNamedLeak <- true;
+                        Err("__par_named_leak_retry__")
+                    } else {
+                        let finalForm = MkForm {
+                            pos: infZonked.pos,
+                            ty: generalScm,
+                            annot: f.annot,
+                            node: infZonked.node,
+                        };
+                        Ok(MkDef {
+                            ident: d.ident,
+                            dpos: d.dpos,
+                            vis: d.vis,
+                            attrs: d.attrs,
+                            item: ItForm(finalForm),
+                        })
+                    }
                     }
                 },
             }
@@ -6796,11 +6869,38 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
         },
         _ -> Ok(d),
     }
-    })?;
+    });
+    let inferredDefs = match inferredDefsRes {
+        Err(e) -> {
+            if (useSpecWarns) {
+                if (@abortParForNamedLeak) {
+                    diagDiscardSpeculativeWarnings();
+                    diagRestoreWarnSeq(warnSeqBeforePass6)
+                } else {
+                    diagCommitSpeculativeWarnings()
+                }
+            };
+            Err(e)?
+        },
+        Ok(defs0) -> defs0,
+    };
     ctx.unannTracker <- None;
 
     // Discharge any top-level constraints deferred across mutually recursive definitions
-    let _ = dischargeWantedFixedPoint(ctx, @deferredTopWanted, Nil, Nil)?;
+    match dischargeWantedFixedPoint(ctx, @deferredTopWanted, Nil, Nil) {
+        Err(e) -> {
+            if (useSpecWarns) { diagCommitSpeculativeWarnings() };
+            Err(e)?
+        },
+        Ok(_) ->
+            if (useSpecWarns && @parUsedAny && (@ctxNamedLeak || substHasNamedLeak(ctx.subst))) {
+                diagDiscardSpeculativeWarnings();
+                diagRestoreWarnSeq(warnSeqBeforePass6);
+                Err("__par_named_leak_retry__")?
+            } else {
+                if (useSpecWarns) { diagCommitSpeculativeWarnings() }
+            },
+    };
 
     // Re-verify all rigid quantified type parameters after all Pass 6 defs and deferred constraints
     // have been solved, rejecting any concrete/same-def skolem escape while allowing distinct defs'
