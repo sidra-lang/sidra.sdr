@@ -22339,13 +22339,13 @@ assert_eq "p41_masked_c_api_normal" "MASKED_C_API_OK" "$("$T87_ROOT/test_masked_
 
 # Whitebox regression: verify gc_set_mem_limit(256 MiB) preserves the <= 8 MiB large-block cache cap and drains >8 MiB cached blocks
 cat > "$T87_ROOT/test_mem_limit_cache_cap.c" << 'EOF'
-#include "gc_bitmap.c"
+#include "gc.h"
 #include <assert.h>
+#include <stdio.h>
+#include <string.h>
 
-void sdr_conc_mark_roots(void) {}
-void sdr_conc_sweep_unreachable(void) {}
-void sdr_conc_on_shutdown(void) {}
-int32_t sdr_conc_num_cpu(void) { return 1; }
+extern size_t gc_core_large_cache_bytes(void);
+extern size_t gc_core_large_cache_limit_bytes(void);
 
 static const size_t mib = 1024u * 1024u;
 
@@ -22365,32 +22365,19 @@ int main(void) {
     gc_collect_major();
     make_12mib_garbage();
     gc_collect_major();
-    assert(_large_cache_bytes > 8u * mib && _large_cache_bytes <= 16u * mib);
+    assert(gc_core_large_cache_bytes() > 8u * mib && gc_core_large_cache_bytes() <= 16u * mib);
     gc_set_mem_limit(256u * mib);
-    assert(_large_cache_limit_bytes == 8u * mib);
-    assert(_large_cache_bytes == 0u);
+    assert(gc_core_large_cache_limit_bytes() == 8u * mib);
+    assert(gc_core_large_cache_bytes() == 0u);
     gc_trim();
-    assert(_large_cache_bytes == 0u);
+    assert(gc_core_large_cache_bytes() == 0u);
     gc_handle_free(retained);
     puts("MEM_LIMIT_CACHE_CAP_OK");
     return 0;
 }
 EOF
-"$SIDRA_BIN" --freestanding -e runtime/base.sdr -o "$T87_ROOT/base.ll"
-"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T87_ROOT/base.ll" -o "$T87_ROOT/base.o"
-"$SIDRA_BIN" --freestanding -e runtime/gc_aux.sdr -o "$T87_ROOT/gc_aux.ll"
-"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T87_ROOT/gc_aux.ll" -o "$T87_ROOT/gc_aux.o"
-"$SIDRA_BIN" --freestanding -e runtime/gc.sdr -o "$T87_ROOT/gc.ll"
-"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T87_ROOT/gc.ll" -o "$T87_ROOT/gc.o"
-T87_SYS_CFLAGS=""
-T87_SYS_LIBS=""
-if [ "$IS_WIN" = "1" ]; then
-    T87_SYS_CFLAGS="-D_CRT_SECURE_NO_WARNINGS"
-    T87_SYS_LIBS="-ladvapi32"
-fi
-"$CC" $HOST_CC_TARGET $T87_SYS_CFLAGS -O2 -Iruntime/include -c runtime/sdr_sys.c -o "$T87_ROOT/sdr_sys.o"
-"$CC" $HOST_CC_TARGET $T87_SYS_CFLAGS -O2 -Iruntime/include -Iruntime/runtime $HOST_CC_PTHREAD \
-    "$T87_ROOT/test_mem_limit_cache_cap.c" "$T87_ROOT/base.o" "$T87_ROOT/gc_aux.o" "$T87_ROOT/gc.o" "$T87_ROOT/sdr_sys.o" $HOST_CC_LIBS $T87_SYS_LIBS -o "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD \
+    "$T87_ROOT/test_mem_limit_cache_cap.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT"
 assert_eq "p41_mem_limit_cache_cap" "MEM_LIMIT_CACHE_CAP_OK" "$( (unset SIDRA_GC_STRESS SIDRA_GC_POISON SIDRA_GC_MEM_LIMIT SIDRA_GC_PERCENT SIDRA_GC_HEAP_WORDS; "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT") )"
 
 # Verify compiler batch GC pacer respects SIDRA_GC_PERCENT override (scrub inherited GC env vars first)
@@ -25801,15 +25788,80 @@ int main(void) {
     return 0;
 }
 EOF
-"$CC" $HOST_CC_TARGET -O0 -Iruntime/include -c runtime/runtime/gc_bitmap.c -o "$T89_DIR/gc_bitmap_o0.o"
+T89_SYS_CFLAGS=""
+if [ "$IS_WIN" = "1" ]; then
+    T89_SYS_CFLAGS="-D_CRT_SECURE_NO_WARNINGS"
+fi
+"$CC" $HOST_CC_TARGET $T89_SYS_CFLAGS -O0 -Iruntime/include -c runtime/sdr_sys.c -o "$T89_DIR/sdr_sys_o0.o"
 "$SIDRA_BIN" --freestanding -e runtime/gc.sdr -o "$T89_DIR/gc_o0.ll"
 "$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir -c "$T89_DIR/gc_o0.ll" -o "$T89_DIR/gc_o0.o"
-"$CC" $HOST_CC_TARGET -O0 -Iruntime/include "$T89_DIR/gc_init_o0.c" "$T89_DIR/gc_bitmap_o0.o" "$T89_DIR/gc_o0.o" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_init_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O0 -Iruntime/include "$T89_DIR/gc_init_o0.c" "$T89_DIR/sdr_sys_o0.o" "$T89_DIR/gc_o0.o" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_init_o0$EXE_EXT"
 assert_eq "t89_gc_init_o0" "GC_INIT_O0_OK" "$(SIDRA_GC_POISON=1 "$T89_DIR/t89_gc_init_o0$EXE_EXT")"
 
 # 89ag. `runtime/gc.sdr` compiles cleanly in `-g` freestanding mode
 "$SIDRA_BIN" --freestanding -g -e runtime/gc.sdr -o "$T89_DIR/gc_dbg.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/gc_dbg.ll" -o "$T89_DIR/gc_dbg.o"
+
+# 89ah. Phase 3D regression: pure Sidra collector stats (SIDRA_GC_STATS=2), Immix evacuation, incremental & concurrent mark
+cat > "$T89_DIR/t89_p3d_collector.c" << 'EOF'
+#include "gc.h"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct Node {
+    struct Node *next;
+    uint64_t val;
+} Node;
+
+static Node *g_keep_head = NULL;
+
+__attribute__((noinline)) static void build_sparse_nurseries(void) {
+    g_keep_head = NULL;
+    for (int i = 0; i < 40000; i++) {
+        Node *n = (Node *)gc_alloc_masked(sizeof(Node), 0x1ULL);
+        n->val = (uint64_t)i;
+        if ((i % 64) == 0) {
+            n->next = g_keep_head;
+            g_keep_head = n;
+        } else {
+            n->next = NULL;
+        }
+    }
+}
+
+int main(void) {
+    int anchor = 0;
+    gc_init_with_stack(32768, &anchor);
+    gc_enable_generational_atomic();
+    gc_register_root((void **)&g_keep_head);
+
+    build_sparse_nurseries();
+    gc_collect_major();
+
+    uint64_t count = 0;
+    uint64_t sum = 0;
+    for (Node *cur = g_keep_head; cur != NULL; cur = cur->next) {
+        assert((cur->val % 64u) == 0u);
+        sum += cur->val;
+        count++;
+    }
+    assert(count == 625u);
+    assert(sum == 12480000u);
+    assert(gc_major_collection_count() >= 1u);
+    g_keep_head = NULL;
+    gc_trim();
+    puts("P3D_COLLECTOR_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/t89_p3d_collector.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_p3d_collector$EXE_EXT"
+T89_P3D_OUT="$(SIDRA_GC_STATS=2 SIDRA_GC_EVAC_ALWAYS=1 "$T89_DIR/t89_p3d_collector$EXE_EXT" 2>"$T89_DIR/p3d_stats.err")"
+assert_eq "t89_p3d_collector_evac" "P3D_COLLECTOR_OK" "$T89_P3D_OUT"
+assert_eq "t89_p3d_stats_summary" "1" "$(grep -c '\[sidra-gc\] minor=' "$T89_DIR/p3d_stats.err")"
+assert_eq "t89_p3d_stats_phases" "1" "$(grep -c '\[sidra-gc-phases\] minor_ms=' "$T89_DIR/p3d_stats.err")"
+assert_eq "t89_p3d_collector_stress" "P3D_COLLECTOR_OK" "$(SIDRA_GC_STRESS=3 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_EVAC_ALWAYS=1 "$T89_DIR/t89_p3d_collector$EXE_EXT")"
 
 echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr/gc_aux.sdr/gc.sdr verified"
 PASS=$((PASS + 1))

@@ -45,7 +45,7 @@ for mod in base conc gc_aux gc; do
         > "$TMP_DIR/rt_${mod}_asan.ll"
     "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_asan.ll" -o "$TMP_DIR/asan_${mod}.o"
 done
-for src in runtime/sdr_sys.c runtime/runtime/gc_bitmap.c; do
+for src in runtime/sdr_sys.c; do
     obj="$TMP_DIR/asan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $ASAN_FLAGS -c "$src" -o "$obj"
 done
@@ -57,7 +57,7 @@ for mod in base conc gc_aux gc; do
         > "$TMP_DIR/rt_${mod}_tsan.ll"
     "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_tsan.ll" -o "$TMP_DIR/tsan_${mod}.o"
 done
-for src in runtime/sdr_sys.c runtime/runtime/gc_bitmap.c; do
+for src in runtime/sdr_sys.c; do
     obj="$TMP_DIR/tsan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $TSAN_FLAGS -c "$src" -o "$obj"
 done
