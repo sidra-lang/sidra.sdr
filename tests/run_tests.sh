@@ -22664,6 +22664,34 @@ if grep -q '\$rig_' "$T89_ROOT/p43_rig_diag.out"; then
     exit 1
 fi
 
+# Astra R7 regressions: two distinct polymorphic defs sharing an unannotated forward polymorphic identity
+# (both same-name a/a and distinct-name a/b), while still rejecting same-def rigid collapse through a forward def
+cat > "$T89_ROOT/p43_shared_fwd_aa.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = later(x)
+def (Eq a) => second(x: a): a = later(x)
+def later(y) = y
+def main(): Void = printLn(if (first(true) && second(1) == 1) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_shared_fwd_aa$EXE_EXT" "$T89_ROOT/p43_shared_fwd_aa.sdr"
+assert_eq "p43_shared_fwd_aa_native" "ok" "$("$T89_ROOT/p43_shared_fwd_aa$EXE_EXT")"
+cat > "$T89_ROOT/p43_shared_fwd_ab.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = later(x)
+def (Eq b) => second(x: b): b = later(x)
+def later(y) = y
+def main(): Void = printLn(if (first(true) && second(1) == 1) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_shared_fwd_ab$EXE_EXT" "$T89_ROOT/p43_shared_fwd_ab.sdr"
+assert_eq "p43_shared_fwd_ab_native" "ok" "$("$T89_ROOT/p43_shared_fwd_ab$EXE_EXT")"
+cat > "$T89_ROOT/p43_same_def_collapse.sdr" << 'EOF'
+def (Eq a, Eq b) => bad(x: a, y: b): a = later(x, y)
+def later(u, v) = v
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_same_def_collapse.sdr" >"$T89_ROOT/p43_collapse.out" 2>&1; then
+    echo "FAIL [p43_same_def_collapse]: expected rigid type param collapse error" >&2
+    exit 1
+fi
+
 cat > "$T89_ROOT/p43_ctor_expected.sdr" << 'EOF'
 use std.str.{intToStr}
 
