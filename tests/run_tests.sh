@@ -23568,6 +23568,29 @@ EOF
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r8_fd_shared$EXE_EXT" "$T89_ROOT/p43_r8_fd_shared.sdr"
 assert_eq "p43_r8_fd_shared_native" "ok" "$("$T89_ROOT/p43_r8_fd_shared$EXE_EXT")"
 
+# Case R9a: Two callers both spell their independent rigid param `a` and each constrains
+# a distinct parameter of a forward unannotated `later(x, y)`. Unrenaming `later`'s
+# generalized scheme must disambiguate `$rig_1_a` and `$rig_2_a` instead of collapsing to `[a, a]`.
+cat > "$T89_ROOT/p43_r9_pair_aa.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = { let _f = y -> later(x, y); x }
+def (Eq a) => second(x: a): a = { let _g = y -> later(y, x); x }
+def later(x, y) = (x, y)
+def main(): Void = { let (b, n) = later(true, 7); printLn(if (first(b) && second(n) == 7) "ok" else "bad") }
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r9_pair_aa$EXE_EXT" "$T89_ROOT/p43_r9_pair_aa.sdr"
+assert_eq "p43_r9_pair_aa_native" "ok" "$("$T89_ROOT/p43_r9_pair_aa$EXE_EXT")"
+
+# Case R9b: 3 independent callers all spelling `a`, constraining 3 distinct params of `later3`
+cat > "$T89_ROOT/p43_r9_triple_aaa.sdr" << 'EOF'
+def (Eq a) => f1(x: a): a = { let _k = (y, z) -> later3(x, y, z); x }
+def (Eq a) => f2(x: a): a = { let _k = (y, z) -> later3(y, x, z); x }
+def (Eq a) => f3(x: a): a = { let _k = (y, z) -> later3(y, z, x); x }
+def later3(x, y, z) = (x, y, z)
+def main(): Void = { let (b, n, s) = later3(true, 7, "ok"); printLn(if (f1(b) && f2(n) == 7) f3(s) else "bad") }
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r9_triple_aaa$EXE_EXT" "$T89_ROOT/p43_r9_triple_aaa.sdr"
+assert_eq "p43_r9_triple_aaa_native" "ok" "$("$T89_ROOT/p43_r9_triple_aaa$EXE_EXT")"
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
