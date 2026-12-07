@@ -22291,21 +22291,12 @@ assert_eq "p41_alloc_native" "$T87_EXPECTED" "$("$T87_ROOT/p41_alloc$EXE_EXT")"
 assert_eq "p41_alloc_stress_poison" "$T87_EXPECTED" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T87_ROOT/p41_alloc$EXE_EXT")"
 assert_eq "p41_alloc_mem_limit" "$T87_EXPECTED" "$(SIDRA_GC_MEM_LIMIT=4194304 "$T87_ROOT/p41_alloc$EXE_EXT")"
 
-# Verify C API contract: gc_alloc_masked still zeroes masked pointer slots, gc_alloc_masked_uninit works under poison,
-# and gc_set_mem_limit(256 MiB) preserves the <= 8 MiB large-block cache cap (draining > 8 MiB cached blocks).
+# Verify C API contract: gc_alloc_masked still zeroes masked pointer slots and gc_alloc_masked_uninit works under poison
 cat > "$T87_ROOT/test_masked_c_api.c" << 'EOF'
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include "gc.h"
-
-static void alloc_and_drop_12mib_large(void) {
-    /* 24 * 512 KiB = 12 MiB of medium-large blocks cached after Major GC when unconstrained */
-    for (int i = 0; i < 24; i++) {
-        uint64_t *blk = (uint64_t *)gc_alloc_atomic(512u * 1024u - 64u);
-        blk[0] = (uint64_t)i;
-    }
-}
 
 int main(void) {
     int anchor = 0;
@@ -22333,13 +22324,6 @@ int main(void) {
     assert(u[0] == (uintptr_t)z);
     assert(u[1] == 0);
     assert(u[2] == 0xCAFEBABEULL);
-    /* Verify gc_set_mem_limit(256 MiB) tightens large-block cache cap to <= 8 MiB and drains >8 MiB cache */
-    alloc_and_drop_12mib_large();
-    gc_collect_major();
-    gc_set_mem_limit(256u * 1024u * 1024u);
-    /* Re-allocating after drain must still succeed cleanly and gc_trim clears everything */
-    uint64_t *after = (uint64_t *)gc_alloc_atomic(512u * 1024u - 64u);
-    assert(after[0] == 0);
     gc_trim();
     puts("MASKED_C_API_OK");
     return 0;
@@ -22348,9 +22332,53 @@ EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$T87_ROOT/test_masked_c_api.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$T87_ROOT/test_masked_c_api$EXE_EXT"
 assert_eq "p41_masked_c_api_poison" "MASKED_C_API_OK" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T87_ROOT/test_masked_c_api$EXE_EXT")"
 assert_eq "p41_masked_c_api_normal" "MASKED_C_API_OK" "$("$T87_ROOT/test_masked_c_api$EXE_EXT")"
-# Verify compiler batch GC pacer respects SIDRA_GC_PERCENT override (SIDRA_GC_PERCENT=50 triggers more GCs than default batch pacer)
-T87_GC_DEF="$(SIDRA_GC_STATS=1 "$SIDRA_BIN" check --no-cache "$T87_ROOT/p41_alloc.sdr" 2>&1)"
-T87_GC_LOW="$(SIDRA_GC_STATS=1 SIDRA_GC_PERCENT=50 "$SIDRA_BIN" check --no-cache "$T87_ROOT/p41_alloc.sdr" 2>&1)"
+
+# Whitebox regression: verify gc_set_mem_limit(256 MiB) preserves the <= 8 MiB large-block cache cap and drains >8 MiB cached blocks
+cat > "$T87_ROOT/test_mem_limit_cache_cap.c" << 'EOF'
+#include "gc_bitmap.c"
+#include <assert.h>
+
+void sdr_conc_mark_roots(void) {}
+void sdr_conc_sweep_unreachable(void) {}
+void sdr_conc_on_shutdown(void) {}
+int32_t sdr_conc_num_cpu(void) { return 1; }
+
+static const size_t mib = 1024u * 1024u;
+
+__attribute__((noinline)) static void make_12mib_garbage(void) {
+    for (int i = 0; i < 12; ++i) {
+        void *p = gc_alloc_atomic_uninit(mib - 1024u);
+        memset(p, 5, mib - 1024u);
+    }
+}
+
+int main(void) {
+    int anchor = 0;
+    gc_init_with_stack(131072, &anchor);
+    gc_enable_generational();
+    gc_set_thresholds(256u * mib, 512u * mib);
+    int64_t retained = gc_handle_new(gc_alloc_atomic_uninit(104u * mib));
+    gc_collect_major();
+    make_12mib_garbage();
+    gc_collect_major();
+    assert(_large_cache_bytes > 8u * mib && _large_cache_bytes <= 16u * mib);
+    gc_set_mem_limit(256u * mib);
+    assert(_large_cache_limit_bytes == 8u * mib);
+    assert(_large_cache_bytes == 0u);
+    gc_trim();
+    assert(_large_cache_bytes == 0u);
+    gc_handle_free(retained);
+    puts("MEM_LIMIT_CACHE_CAP_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include -Iruntime/runtime $HOST_CC_PTHREAD \
+    "$T87_ROOT/test_mem_limit_cache_cap.c" $HOST_CC_LIBS -o "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT"
+assert_eq "p41_mem_limit_cache_cap" "MEM_LIMIT_CACHE_CAP_OK" "$( (unset SIDRA_GC_STRESS SIDRA_GC_POISON SIDRA_GC_MEM_LIMIT SIDRA_GC_PERCENT SIDRA_GC_HEAP_WORDS; "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT") )"
+
+# Verify compiler batch GC pacer respects SIDRA_GC_PERCENT override (scrub inherited GC env vars first)
+T87_GC_DEF="$( (unset SIDRA_GC_PERCENT SIDRA_GC_MEM_LIMIT SIDRA_GC_HEAP_WORDS SIDRA_GC_STRESS; SIDRA_GC_STATS=1 "$SIDRA_BIN" check --no-cache "$T87_ROOT/p41_alloc.sdr") 2>&1 )"
+T87_GC_LOW="$( (unset SIDRA_GC_PERCENT SIDRA_GC_MEM_LIMIT SIDRA_GC_HEAP_WORDS SIDRA_GC_STRESS; SIDRA_GC_STATS=1 SIDRA_GC_PERCENT=50 "$SIDRA_BIN" check --no-cache "$T87_ROOT/p41_alloc.sdr") 2>&1 )"
 T87_GC_OK="$("$PYTHON" - "$T87_GC_DEF" "$T87_GC_LOW" << 'PY'
 import re, sys
 def parse(s):
