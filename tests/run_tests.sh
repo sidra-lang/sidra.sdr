@@ -23411,28 +23411,38 @@ cat > "$T89_DIR/stdio_drv.c" << 'EOF'
 #include <sys/stat.h>
 extern void printLn(const char *s, void *fv);
 int main(int argc, char **argv) {
-    FILE *fp = (argc > 1) ? fopen(argv[1], "wb") : NULL;
+    if (argc <= 1) return 3;
+    FILE *fp = fopen(argv[1], "wb");
+    if (!fp) return 3;
     char fbuf[4096];
-    if (fp) {
-        setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
-        fputc('Z', fp);
-    }
+    setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
+    fputc('Z', fp);
     printf("A");
     printLn("B", NULL);
-    if (fp) {
-        struct stat st;
-        if (stat(argv[1], &st) == 0 && st.st_size != 0) {
-            fprintf(stderr, "unexpected flush of unrelated FILE*: size=%lld\n", (long long)st.st_size);
-            fclose(fp);
-            return 2;
-        }
+    struct stat st;
+    if (stat(argv[1], &st) != 0) {
         fclose(fp);
+        return 4;
     }
+    if (st.st_size != 0) {
+        fprintf(stderr, "unexpected flush of unrelated FILE*: size=%lld\n", (long long)st.st_size);
+        fclose(fp);
+        return 2;
+    }
+    fclose(fp);
     return 0;
 }
 EOF
 "$CC" $HOST_CC_TARGET -O2 "$T89_DIR/stdio_drv.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_stdio$EXE_EXT"
-assert_eq "t89_stdio_order" "AB" "$("$T89_DIR/t89_stdio$EXE_EXT" "$T89_DIR/unflushed.bin" | cat)"
+set +e
+"$T89_DIR/t89_stdio$EXE_EXT" "$T89_DIR/unflushed.bin" > "$T89_DIR/stdio_pipe.out"
+T89_STDIO_RC=$?
+set -e
+if [ "$T89_STDIO_RC" -ne 0 ]; then
+    echo "FAIL [t89_stdio_order]: driver failed with rc=$T89_STDIO_RC" >&2
+    exit 1
+fi
+assert_eq "t89_stdio_order" "AB" "$(cat "$T89_DIR/stdio_pipe.out")"
 
 # Mock Windows host OS against compiled base.ll to verify embedded `\n` -> `\r\n` on all platforms
 cat > "$T89_DIR/win_crlf_drv.c" << 'EOF'
@@ -23553,6 +23563,19 @@ if [ "$T89_NEG12_RC" -eq 0 ] || ! printf '%s' "$T89_NEG12" | grep -q "reserved c
 fi
 if [ "$T89_NEG13_RC" -eq 0 ] || ! printf '%s' "$T89_NEG13" | grep -q "reserved compiler/LLVM symbol name"; then
     echo "FAIL [t89_neg_reserved_dot]: expected reserved symbol error, got rc=$T89_NEG13_RC: $T89_NEG13" >&2
+    exit 1
+fi
+
+# 89t. C export colliding with internal helper `__sdr_str_eq_len` rejected cleanly before Clang
+cat > "$T89_DIR/neg_export_helper.sdr" << 'EOF'
+pub extern "__sdr_str_eq_len" def custom_eq(): Int = 7
+EOF
+set +e
+T89_NEG14="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_export_helper.sdr" -o "$T89_DIR/neg_export_helper.ll" 2>&1)"
+T89_NEG14_RC=$?
+set -e
+if [ "$T89_NEG14_RC" -eq 0 ] || ! printf '%s' "$T89_NEG14" | grep -q "reserved compiler helper symbol '__sdr_str_eq_len'"; then
+    echo "FAIL [t89_neg_export_helper]: expected reserved helper error, got rc=$T89_NEG14_RC: $T89_NEG14" >&2
     exit 1
 fi
 
