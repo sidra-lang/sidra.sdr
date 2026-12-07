@@ -25765,6 +25765,59 @@ PYEOF
 )"
 assert_eq "t91m_lsp_speculative_diag_rollback" "LSP_DIAG_PARITY_OK" "$T91M_OUT"
 
+# 91n. Astra R5 regressions: (1) script-mode dual Result/Option failure preserves firstErr DiagRecord in LSP,
+#      (2) source-order baseMap seeding when an extern shadows a preceding def of the same name.
+cat > "$T91_DIR/r5_script_helper.sdr" << 'EOF'
+use std.str.parseInt
+def broken(): Int = "bad"
+let x = parseInt("1")?
+printLn("done")
+EOF
+T91N_LSP_OUT="$(python3 - "$ABS_SIDRA_91" "$T91_DIR/r5_script_helper.sdr" "$(pwd)/tests" << 'PYEOF'
+import os, sys, tempfile
+from pathlib import Path
+sidra_bin, src_path, tests_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, tests_dir)
+from test_lsp import LspClient
+source = Path(src_path).read_text()
+diags_by_j = {}
+with tempfile.TemporaryDirectory() as td:
+    p = Path(td) / "script_helper.sdr"
+    p.write_text(source)
+    uri = p.as_uri()
+    for j in ("1", "4"):
+        os.environ["SIDRA_JOBS"] = j
+        client = LspClient(sidra_bin, td)
+        try:
+            client.request("initialize", {"processId": None, "rootUri": Path(td).as_uri(), "capabilities": {}})
+            client.notify("initialized", {})
+            client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": source}})
+            note = client.wait_notification("textDocument/publishDiagnostics")
+            diags_by_j[j] = note["params"]["diagnostics"]
+            client.request("shutdown")
+            client.notify("exit")
+        finally:
+            if client.proc.poll() is None:
+                client.proc.terminate()
+            client.proc.wait(timeout=5)
+assert diags_by_j["1"] == diags_by_j["4"], f"script LSP mismatch: {diags_by_j}"
+d0 = diags_by_j["4"][0]
+assert d0.get("code") == "type", f"expected code=type, got {d0}"
+assert d0["range"]["start"]["line"] == 1 and d0["range"]["start"]["character"] == 20, f"expected span on line 2 \"bad\", got {d0}"
+print("SCRIPT_LSP_DIAG_OK")
+PYEOF
+)"
+assert_eq "t91n_script_lsp_first_diag" "SCRIPT_LSP_DIAG_OK" "$T91N_LSP_OUT"
+
+cat > "$T91_DIR/r5_extern_literal.sdr" << 'EOF'
+def early(): Int32 = ident(1)
+def ident(x: Int32): Int32 = x
+extern "unused" def ident(x: Int32): Int32
+def main(): Void = ()
+EOF
+SIDRA_JOBS=1 "$SIDRA_BIN" check --no-cache "$T91_DIR/r5_extern_literal.sdr" > /dev/null
+SIDRA_JOBS=4 "$SIDRA_BIN" check --no-cache "$T91_DIR/r5_extern_literal.sdr" > /dev/null
+
 echo "PASS [p44_parallel_infer_core_escape]: byte-identical IR, deterministic warnings/errors, forward/self placeholder, late named-tyvar parity, warm cache, occurs-check & rigid soundness verified"
 PASS=$((PASS + 1))
 

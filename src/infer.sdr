@@ -44,6 +44,7 @@ use ast.{
 use diag.{
     formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagGetFile, diagEmitWarn, diagWarnSeq, diagRestoreWarnSeq,
     diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings,
+    diagLastError, diagRestoreLastError,
     diagPrebuildLineTables, diagSetParallelActive
 }
 use builtins.{isImpureContractPrim, isMutableAllocCallee, isCFnPtrTypedIntrinsic, isFreestandingMode}
@@ -3693,7 +3694,9 @@ def recheckDefWithCleanUnann(
             let _ = recheckAnnotatedDefInCleanCtx(cleanCtx, cleanBase, d, f, escm)?;
             Ok(())
         };
+        let errDiagOpt = match res { Err(_) -> diagLastError(), Ok(_) -> None };
         diagDiscardSpeculativeWarnings();
+        match res { Err(_) -> diagRestoreLastError(errDiagOpt), Ok(_) -> () };
         ctx.suppressWarnDep <- prevSuppress;
         diagRestoreWarnSeq(wSave);
         res
@@ -4132,7 +4135,9 @@ def recheckLetFwdDefsWithCleanUnann(
             Err(e) -> Err(e),
         }
     };
+    let errDiagOpt = match res { Err(_) -> diagLastError(), Ok(_) -> None };
     diagDiscardSpeculativeWarnings();
+    match res { Err(_) -> diagRestoreLastError(errDiagOpt), Ok(_) -> () };
     ctx.suppressWarnDep <- prevSuppress;
     diagRestoreWarnSeq(wSave);
     res
@@ -5331,6 +5336,7 @@ pub def inferProgram(rawDefs: List Def): Result InferOutput String =
                 Ok(out)
             },
             Err(firstErr) -> {
+                let firstDiag = diagLastError();
                 diagDiscardSpeculativeWarnings();
                 diagBeginSpeculativeWarnings();
                 match inferProgramOnceWithCache(rewriteDefsScriptMainResToOpt(rawDefs), None) {
@@ -5340,6 +5346,7 @@ pub def inferProgram(rawDefs: List Def): Result InferOutput String =
                     },
                     Err(_) -> {
                         diagDiscardSpeculativeWarnings();
+                        diagRestoreLastError(firstDiag);
                         Err(firstErr)
                     },
                 }
@@ -5398,14 +5405,13 @@ def validateExternFnPtr(ctx: InferCtx, d: Def, expScm: Scheme): Result Void Stri
         _ -> returnPatErr(d.dpos, "'extern ptr' declaration '" + d.ident + "' must take 'Ptr' or 'CFnPtr' as its first parameter"),
     }
 
-def registerExternDef(ctx: InferCtx, baseMap: Map String Scheme, d: Def, scm: Scheme, isFnPtr: Bool): Result Void String = {
+def expandExternDef(ctx: InferCtx, d: Def, scm: Scheme, isFnPtr: Bool): Result Scheme String = {
     let expScm = expandPolyScheme(ctx, scm, d.dpos)?;
     checkSchemeKinds(ctx, expScm, d.dpos)?;
     let fnPtrRes = if (isFnPtr) validateExternFnPtr(ctx, d, expScm) else Ok(());
     fnPtrRes?;
     mapInsert(ctx.externSet, d.ident, true);
-    mapInsert(baseMap, d.ident, expScm);
-    Ok(())
+    Ok(expScm)
 }
 
 data ParInferTask {
@@ -5922,19 +5928,27 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
         })
     );
 
-    tryForEach(allDefs, (d: Def) -> match d.item {
-        ItExtern(_, scm, _, isFnPtr) -> {
-            if (!mapContains(ctx.defModOwner, d.ident)) {
-                mapInsert(ctx.defModOwner, d.ident, modulePrefixOf(d.ident))
-            };
-            registerExternDef(ctx, baseMap, d, scm, isFnPtr)
-        },
-        _ -> Ok(()),
+    let expandedExterns: Map Int Scheme = mapNew();
+    let extIdx = cell 0;
+    tryForEach(allDefs, (d: Def) -> {
+        let curIdx = @extIdx;
+        extIdx <- curIdx + 1;
+        match d.item {
+            ItExtern(_, scm, _, isFnPtr) -> {
+                if (!mapContains(ctx.defModOwner, d.ident)) {
+                    mapInsert(ctx.defModOwner, d.ident, modulePrefixOf(d.ident))
+                };
+                let expScm = expandExternDef(ctx, d, scm, isFnPtr)?;
+                mapInsert(expandedExterns, curIdx, expScm);
+                Ok(())
+            },
+            _ -> Ok(()),
+        }
     })?;
 
     let canParallel = resolveInferMaxJobs() > 1 && listLen(allDefs) >= 64;
     if (!canParallel) {
-        inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, explicitSkipAnnots, ccOpt, false)
+        inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, expandedExterns, explicitSkipAnnots, ccOpt, false)
     } else {
         let snapUnique = @ctx.unique;
         let snapKindUnique = @ctx.kindUnique;
@@ -5945,11 +5959,11 @@ def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): R
             forEach(mapGet(baseMap, k), v -> mapInsert(snapBaseMap, k, v))
         );
         let snapStubTouched = match ccOpt { Some(cc) -> @cc.ccStubTouched, None -> false };
-        match inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, explicitSkipAnnots, ccOpt, true) {
+        match inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, expandedExterns, explicitSkipAnnots, ccOpt, true) {
             Err("__par_named_leak_retry__") -> {
                 let retryCtx = cloneInferCtxForPass6Retry(ctx, snapUnique, snapKindUnique, snapWarnedDep);
                 forEach(ccOpt, (cc: CheckCacheCtx) -> { cc.ccStubTouched <- snapStubTouched });
-                inferProgramPass6And7(retryCtx, snapBaseMap, allDefs, expandedAnnots, explicitSkipAnnots, ccOpt, false)
+                inferProgramPass6And7(retryCtx, snapBaseMap, allDefs, expandedAnnots, expandedExterns, explicitSkipAnnots, ccOpt, false)
             },
             other -> other,
         }
@@ -5961,6 +5975,7 @@ def inferProgramPass6And7(
     baseMap: Map String Scheme,
     allDefs: List Def,
     expandedAnnots: Map String Scheme,
+    expandedExterns: Map Int Scheme,
     explicitSkipAnnots: Map String Scheme,
     ccOpt: Option CheckCacheCtx,
     allowParallel: Bool
@@ -5997,7 +6012,11 @@ def inferProgramPass6And7(
         utLetFwdDefsRev: letFwdDefsRev,
         utLetFwdDefsSet: letFwdDefsSet,
     };
-    tryForEach(allDefs, (d: Def) -> match d.item {
+    let seedIdx = cell 0;
+    tryForEach(allDefs, (d: Def) -> {
+        let curIdx = @seedIdx;
+        seedIdx <- curIdx + 1;
+        match d.item {
         ItForm(_) -> {
             if (!mapContains(ctx.defModOwner, d.ident)) {
                 mapInsert(ctx.defModOwner, d.ident, modulePrefixOf(d.ident))
@@ -6039,7 +6058,12 @@ def inferProgramPass6And7(
             };
             Ok(())
         },
+        ItExtern(_, _, _, _) -> {
+            forEach(mapGet(expandedExterns, curIdx), expScm -> mapInsert(baseMap, d.ident, expScm));
+            Ok(())
+        },
         _ -> Ok(()),
+    }
     })?;
 
     // Watch all placeholder slots so `substInsertSlot` notifies Pass 6 in O(1) the first time
