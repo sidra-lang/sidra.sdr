@@ -1,5 +1,8 @@
 /* Windows (Win32 + Winsock2 + BCrypt) implementation of `runtime/sdr_sys.c` */
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -754,18 +757,21 @@ char *sdr_sys_file_identity(const char *path)
     wchar_t *wp = sdr_utf8_to_wide(path);
     if (wp == NULL) return NULL;
     HANDLE h = CreateFileW(
-        wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        wp, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     free(wp);
     if (h == INVALID_HANDLE_VALUE) return NULL;
     BY_HANDLE_FILE_INFORMATION fi;
     BOOL ok = GetFileInformationByHandle(h, &fi);
+    FILE_BASIC_INFO bi;
+    memset(&bi, 0, sizeof(bi));
+    BOOL okBasic = ok ? GetFileInformationByHandleEx(h, FileBasicInfo, &bi, (DWORD)sizeof(bi)) : FALSE;
     CloseHandle(h);
     if (!ok || (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return NULL;
     unsigned long long idx = ((unsigned long long)fi.nFileIndexHigh << 32) | (unsigned long long)fi.nFileIndexLow;
     unsigned long long sz = ((unsigned long long)fi.nFileSizeHigh << 32) | (unsigned long long)fi.nFileSizeLow;
     unsigned long long mt = ((unsigned long long)fi.ftLastWriteTime.dwHighDateTime << 32) | (unsigned long long)fi.ftLastWriteTime.dwLowDateTime;
-    unsigned long long ct = ((unsigned long long)fi.ftCreationTime.dwHighDateTime << 32) | (unsigned long long)fi.ftCreationTime.dwLowDateTime;
+    unsigned long long ct = (okBasic && bi.ChangeTime.QuadPart > 0) ? (unsigned long long)bi.ChangeTime.QuadPart : 0ULL;
     char buf[192];
     int n = snprintf(buf, sizeof(buf), "%lu:%llu:%llu:%llu:%llu",
         (unsigned long)fi.dwVolumeSerialNumber, idx, sz, mt, ct);

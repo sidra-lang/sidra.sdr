@@ -28,7 +28,7 @@ use ast.{
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     UnOp, UnNot, UnNeg, UnBitNot,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    VarDecl, MkVarDecl, Def, sortUniqueStrings
+    VarDecl, MkVarDecl, Item, ItForm, Def, sortUniqueStrings
 }
 use diag.{diagGetFile, diagRegisterBuiltinStdlibFile}
 use infer.{canonicalUnifyPath, cachedPkgPrefix}
@@ -84,6 +84,7 @@ pub data DevCguBucketEntry {
     dbeModKeys: List String,
     dbeCoalesced: Bool,
     dbeHasCachedCore: Bool,
+    dbeCoreHash: String,
 }
 
 pub data DevCoreFnSig {
@@ -126,7 +127,7 @@ pub data DevFastPlan {
         CoreProgram,
         List String,
         Map String Bool,
-        Option (String, List DevBucketCoreFn)
+        Option (List DevBucketCoreFn)
     ),
 }
 
@@ -242,9 +243,6 @@ def dcEstimateTermWeight(tm: TaggedTerm): Int = match tm.tnode {
     },
 }
 
-pub def devBucketCorePath(sdriDir: String, devKey: String, bName: String): String =
-    pathJoin(sdriDir, "devbkt_" + strSlice(devKey, 0, 16) + "_" + strSlice(fastHash128Hex(bName), 0, 12) + ".sdrcore")
-
 // ============================================================================
 // Build `DevCguSnapshot` & Per-Bucket Core Files After a Full `--dev` Build
 // ============================================================================
@@ -338,6 +336,7 @@ pub def buildDevCguSnapshot(
                 dbeModKeys: mks,
                 dbeCoalesced: isCoal,
                 dbeHasCachedCore: needsCore,
+                dbeCoreHash: "",
             }
         });
 
@@ -956,12 +955,15 @@ def splitHeaderAndBodyDev(raw: String): Option (String, String) = {
 }
 
 def devCguPayloadHash(key: String, payload: String): String =
-    fastHash128PairHex("sdrcgu-v5\t" + key + "\n", payload)
+    fastHash128PairHex("sdrcgu-v6\t" + key + "\n", payload)
 
 def devBucketCorePayloadHash(bktKey: String, payload: String): String =
     fastHash128PairHex("sdrcore-bkt-v1\t" + bktKey + "\n", payload)
 
-pub def writeDevBucketCoreFile(path: String, devKey: String, bName: String, fns: List DevBucketCoreFn): Void = {
+def devManifestPayloadHash(devKey: String, sdriHash: String, devHash: String): String =
+    fastHash128Hex("devman-v1\t" + devKey + "\t" + sdriHash + "\t" + devHash + "\n")
+
+def encodeDevBucketCoreBytes(devKey: String, bName: String, fns: List DevBucketCoreFn): String = {
     let w = newDevWriter();
     dwPutList(w, fns, (e: DevBucketCoreFn) -> {
         dwPutFunDef(w, e.dbfDef);
@@ -973,43 +975,98 @@ pub def writeDevBucketCoreFile(path: String, devKey: String, bName: String, fns:
     let bktKey = devKey + "|" + bName;
     let pHash = devBucketCorePayloadHash(bktKey, payload);
     let hdr = "#sdrcore-bkt-v1\t" + bktKey + "\t" + pHash + "\n";
-    writeFileAtomicDev(path, hdr + payload)
+    hdr + payload
 }
 
-pub def tryReadDevBucketCoreFile(path: String, devKey: String, bName: String): Option (List DevBucketCoreFn) =
-    match fileSize(path) {
+def decodeDevBucketCoreBytes(raw: String, devKey: String, bName: String): Option (List DevBucketCoreFn) =
+    match splitHeaderAndBodyDev(raw) {
         None -> None,
-        Some(sz) if (sz <= 0 || sz > 67108864) -> None,
-        Some(_) -> match readFile(path) {
-            Err(_) -> None,
-            Ok(raw) -> match splitHeaderAndBodyDev(raw) {
-                None -> None,
-                Some((hdr, payload)) -> {
-                    let expectedKey = devKey + "|" + bName;
-                    match strSplitChar(hdr, '\t') {
-                        Cons("#sdrcore-bkt-v1", Cons(keyGot, Cons(hashGot, Nil)))
-                            if (keyGot == expectedKey && strLen(hashGot) == 32 && devBucketCorePayloadHash(keyGot, payload) == hashGot) ->
-                            match drOpenPoolReader(payload) {
-                                None -> None,
-                                Some(r) -> {
-                                    let fns = drGetList(r, () -> {
-                                        let fd = drGetFunDef(r);
-                                        let il = drGetBool(r);
-                                        let ia = drGetBool(r);
-                                        let om = drGetSym(r);
-                                        DevBucketCoreFn { dbfDef: fd, dbfIsLifted: il, dbfIsAux: ia, dbfOwnerMod: om }
-                                    });
-                                    if (@r.drOk && @r.drPos == r.drLen) Some(fns) else None
-                                },
-                            },
-                        _ -> None,
-                    }
-                },
-            },
+        Some((hdr, payload)) -> {
+            let expectedKey = devKey + "|" + bName;
+            match strSplitChar(hdr, '\t') {
+                Cons("#sdrcore-bkt-v1", Cons(keyGot, Cons(hashGot, Nil)))
+                    if (keyGot == expectedKey && strLen(hashGot) == 32 && devBucketCorePayloadHash(keyGot, payload) == hashGot) ->
+                    match drOpenPoolReader(payload) {
+                        None -> None,
+                        Some(r) -> {
+                            let fns = drGetList(r, () -> {
+                                let fd = drGetFunDef(r);
+                                let il = drGetBool(r);
+                                let ia = drGetBool(r);
+                                let om = drGetSym(r);
+                                DevBucketCoreFn { dbfDef: fd, dbfIsLifted: il, dbfIsAux: ia, dbfOwnerMod: om }
+                            });
+                            if (@r.drOk && @r.drPos == r.drLen) Some(fns) else None
+                        },
+                    },
+                _ -> None,
+            }
         },
     }
 
-pub def writeDevCguSnapshot(path: String, snap: DevCguSnapshot): Void = {
+/// Write an immutable content-addressed bucket Core IR file under `sdriDir` and return its 128-bit hex hash.
+pub def writeDevBucketCoreContentAddressed(sdriDir: String, devKey: String, bName: String, fns: List DevBucketCoreFn): String = {
+    let raw = encodeDevBucketCoreBytes(devKey, bName, fns);
+    let h = fastHash128Hex(raw);
+    let dst = pathJoin(sdriDir, "bkt_" + strSlice(h, 0, 24) + ".sdrcore");
+    if (!fileExists(dst)) {
+        writeFileAtomicDev(dst, raw)
+    };
+    h
+}
+
+/// Read and hash-verify an immutable content-addressed bucket Core IR file by its expected 128-bit hex hash.
+pub def tryReadDevBucketCoreByHash(
+    sdriDir: String,
+    devKey: String,
+    bName: String,
+    expectedHash: String
+): Option (List DevBucketCoreFn) =
+    if (strLen(expectedHash) != 32) None
+    else {
+        let p = pathJoin(sdriDir, "bkt_" + strSlice(expectedHash, 0, 24) + ".sdrcore");
+        match fileSize(p) {
+            None -> None,
+            Some(sz) if (sz <= 0 || sz > 67108864) -> None,
+            Some(_) -> match readFile(p) {
+                Err(_) -> None,
+                Ok(raw) ->
+                    if (fastHash128Hex(raw) != expectedHash) None
+                    else decodeDevBucketCoreBytes(raw, devKey, bName),
+            },
+        }
+    }
+
+/// Attach content-addressed bucket core hashes (`dbeCoreHash`) to a freshly constructed `DevCguSnapshot`.
+pub def attachDevBucketCoreHashes(snap: DevCguSnapshot, coreHashByBkt: Map String String): DevCguSnapshot = {
+    let newBuckets = listMap(snap.dcsBuckets, (b: DevCguBucketEntry) -> {
+        let h = match mapGet(coreHashByBkt, b.dbeName) { Some(v) -> v, None -> b.dbeCoreHash };
+        DevCguBucketEntry {
+            dbeName: b.dbeName,
+            dbeObjBase: b.dbeObjBase,
+            dbeIsBoot: b.dbeIsBoot,
+            dbeModKeys: b.dbeModKeys,
+            dbeCoalesced: b.dbeCoalesced,
+            dbeHasCachedCore: b.dbeHasCachedCore,
+            dbeCoreHash: h,
+        }
+    });
+    DevCguSnapshot {
+        dcsKey: snap.dcsKey,
+        dcsBuckets: newBuckets,
+        dcsCoalesceSmallMods: snap.dcsCoalesceSmallMods,
+        dcsFnSigs: snap.dcsFnSigs,
+        dcsGlobals: snap.dcsGlobals,
+        dcsExterns: snap.dcsExterns,
+        dcsCExports: snap.dcsCExports,
+        dcsCtors: snap.dcsCtors,
+        dcsRecAdts: snap.dcsRecAdts,
+        dcsInlineCycleAdts: snap.dcsInlineCycleAdts,
+        dcsExtraLifted: snap.dcsExtraLifted,
+    }
+}
+
+def encodeDevCguSnapshotBytes(snap: DevCguSnapshot): String = {
     let w = newDevWriter();
     dwPutList(w, snap.dcsBuckets, (b: DevCguBucketEntry) -> {
         dwPutSym(w, b.dbeName);
@@ -1017,7 +1074,8 @@ pub def writeDevCguSnapshot(path: String, snap: DevCguSnapshot): Void = {
         dwPutBool(w, b.dbeIsBoot);
         dwPutList(w, b.dbeModKeys, k -> dwPutSym(w, k));
         dwPutBool(w, b.dbeCoalesced);
-        dwPutBool(w, b.dbeHasCachedCore)
+        dwPutBool(w, b.dbeHasCachedCore);
+        dwPutSym(w, b.dbeCoreHash)
     });
     dwPutBool(w, snap.dcsCoalesceSmallMods);
     dwPutList(w, snap.dcsFnSigs, (fs: DevCoreFnSig) -> {
@@ -1045,86 +1103,140 @@ pub def writeDevCguSnapshot(path: String, snap: DevCguSnapshot): Void = {
 
     let payload = dwFinishPayload(w);
     let pHash = devCguPayloadHash(snap.dcsKey, payload);
-    let hdr = "#sdrcgu-v5\t" + snap.dcsKey + "\t" + pHash + "\n";
-    writeFileAtomicDev(path, hdr + payload)
+    let hdr = "#sdrcgu-v6\t" + snap.dcsKey + "\t" + pHash + "\n";
+    hdr + payload
 }
 
-pub def tryReadDevCguSnapshot(path: String, expectedKey: String): Option DevCguSnapshot =
-    match fileSize(path) {
+def decodeDevCguSnapshotBytes(raw: String, expectedKey: String): Option DevCguSnapshot =
+    match splitHeaderAndBodyDev(raw) {
         None -> None,
-        Some(sz) if (sz <= 0 || sz > 67108864) -> None,
-        Some(_) -> match readFile(path) {
+        Some((hdr, payload)) -> match strSplitChar(hdr, '\t') {
+            Cons("#sdrcgu-v6", Cons(keyGot, Cons(hashGot, Nil)))
+                if (keyGot == expectedKey && strLen(hashGot) == 32 && devCguPayloadHash(keyGot, payload) == hashGot) ->
+                match drOpenPoolReader(payload) {
+                    None -> None,
+                    Some(r) -> {
+                        let bkts = drGetList(r, () -> {
+                            let bn = drGetSym(r);
+                            let ob = drGetSym(r);
+                            let ib = drGetBool(r);
+                            let mks = drGetList(r, () -> drGetSym(r));
+                            let co = drGetBool(r);
+                            let hc = drGetBool(r);
+                            let ch = drGetSym(r);
+                            DevCguBucketEntry {
+                                dbeName: bn, dbeObjBase: ob, dbeIsBoot: ib,
+                                dbeModKeys: mks, dbeCoalesced: co, dbeHasCachedCore: hc,
+                                dbeCoreHash: ch,
+                            }
+                        });
+                        let coal = drGetBool(r);
+                        let sigs = drGetList(r, () -> {
+                            let fnm = drGetSym(r);
+                            let scm = drGetScheme(r);
+                            let ps = drGetList(r, () -> drGetVarDecl(r));
+                            let fvs = drGetList(r, () -> drGetVarDecl(r));
+                            let il = drGetBool(r);
+                            let bp = drGetSym(r);
+                            DevCoreFnSig {
+                                dfsName: fnm, dfsScm: scm, dfsParams: ps,
+                                dfsFvs: fvs, dfsIsLifted: il, dfsBuiltinPath: bp,
+                            }
+                        });
+                        let globs = drGetList(r, () -> { let nm = drGetSym(r); let ty = drGetType(r); (nm, ty) });
+                        let exts = drGetList(r, () -> {
+                            let en = drGetSym(r);
+                            let el = drGetSym(r);
+                            let et = drGetType(r);
+                            let na = drGetBool(r);
+                            let fp = drGetBool(r);
+                            let isS = drGetBool(r);
+                            (en, el, et, na, fp, isS)
+                        });
+                        let cexps = drGetList(r, () -> { let a = drGetSym(r); let b = drGetSym(r); (a, b) });
+                        let ctors = drGetList(r, () -> { let a = drGetSym(r); let p = drGetI64(r); (a, p) });
+                        let radts = drGetList(r, () -> drGetSym(r));
+                        let cadts = drGetList(r, () -> drGetSym(r));
+                        let exLifted = drGetList(r, () -> drGetSym(r));
+                        if (@r.drOk && @r.drPos == r.drLen) {
+                            Some(DevCguSnapshot {
+                                dcsKey: keyGot,
+                                dcsBuckets: bkts,
+                                dcsCoalesceSmallMods: coal,
+                                dcsFnSigs: sigs,
+                                dcsGlobals: globs,
+                                dcsExterns: exts,
+                                dcsCExports: cexps,
+                                dcsCtors: ctors,
+                                dcsRecAdts: radts,
+                                dcsInlineCycleAdts: cadts,
+                                dcsExtraLifted: exLifted,
+                            })
+                        } else None
+                    },
+                },
+            _ -> None,
+        },
+    }
+
+/// Write an immutable content-addressed `.sdrcgu` snapshot under `sdriDir` and return its 128-bit hex hash.
+pub def writeDevCguSnapshotContentAddressed(sdriDir: String, snap: DevCguSnapshot): String = {
+    let raw = encodeDevCguSnapshotBytes(snap);
+    let h = fastHash128Hex(raw);
+    let dst = pathJoin(sdriDir, "devcgu_" + strSlice(h, 0, 24) + ".sdrcgu");
+    if (!fileExists(dst)) {
+        writeFileAtomicDev(dst, raw)
+    };
+    h
+}
+
+/// Read and hash-verify an immutable content-addressed `.sdrcgu` snapshot by its expected 128-bit hex hash.
+pub def tryReadDevCguSnapshotByHash(sdriDir: String, expectedKey: String, expectedHash: String): Option DevCguSnapshot =
+    if (strLen(expectedHash) != 32) None
+    else {
+        let p = pathJoin(sdriDir, "devcgu_" + strSlice(expectedHash, 0, 24) + ".sdrcgu");
+        match fileSize(p) {
+            None -> None,
+            Some(sz) if (sz <= 0 || sz > 67108864) -> None,
+            Some(_) -> match readFile(p) {
+                Err(_) -> None,
+                Ok(raw) ->
+                    if (fastHash128Hex(raw) != expectedHash) None
+                    else decodeDevCguSnapshotBytes(raw, expectedKey),
+            },
+        }
+    }
+
+def devManifestPath(sdriDir: String, devKey: String): String =
+    pathJoin(sdriDir, "devman_" + strSlice(devKey, 0, 24) + ".man")
+
+/// Atomically publish a consistent `(sdriHash, devHash)` snapshot pair via a single manifest file.
+pub def writeDevManifest(sdriDir: String, devKey: String, sdriHash: String, devHash: String): Void = {
+    let chk = devManifestPayloadHash(devKey, sdriHash, devHash);
+    let line = "#devman-v1\t" + devKey + "\t" + sdriHash + "\t" + devHash + "\t" + chk + "\n";
+    writeFileAtomicDev(devManifestPath(sdriDir, devKey), line)
+}
+
+/// Read and checksum-verify the atomic manifest for `devKey`, returning `Some((sdriHash, devHash))`.
+pub def tryReadDevManifest(sdriDir: String, devKey: String): Option (String, String) = {
+    let p = devManifestPath(sdriDir, devKey);
+    match fileSize(p) {
+        None -> None,
+        Some(sz) if (sz <= 0 || sz > 4096) -> None,
+        Some(_) -> match readFile(p) {
             Err(_) -> None,
             Ok(raw) -> match splitHeaderAndBodyDev(raw) {
-                None -> None,
-                Some((hdr, payload)) -> match strSplitChar(hdr, '\t') {
-                    Cons("#sdrcgu-v5", Cons(keyGot, Cons(hashGot, Nil)))
-                        if (keyGot == expectedKey && strLen(hashGot) == 32 && devCguPayloadHash(keyGot, payload) == hashGot) ->
-                        match drOpenPoolReader(payload) {
-                            None -> None,
-                            Some(r) -> {
-                                let bkts = drGetList(r, () -> {
-                                    let bn = drGetSym(r);
-                                    let ob = drGetSym(r);
-                                    let ib = drGetBool(r);
-                                    let mks = drGetList(r, () -> drGetSym(r));
-                                    let co = drGetBool(r);
-                                    let hc = drGetBool(r);
-                                    DevCguBucketEntry {
-                                        dbeName: bn, dbeObjBase: ob, dbeIsBoot: ib,
-                                        dbeModKeys: mks, dbeCoalesced: co, dbeHasCachedCore: hc,
-                                    }
-                                });
-                                let coal = drGetBool(r);
-                                let sigs = drGetList(r, () -> {
-                                    let fnm = drGetSym(r);
-                                    let scm = drGetScheme(r);
-                                    let ps = drGetList(r, () -> drGetVarDecl(r));
-                                    let fvs = drGetList(r, () -> drGetVarDecl(r));
-                                    let il = drGetBool(r);
-                                    let bp = drGetSym(r);
-                                    DevCoreFnSig {
-                                        dfsName: fnm, dfsScm: scm, dfsParams: ps,
-                                        dfsFvs: fvs, dfsIsLifted: il, dfsBuiltinPath: bp,
-                                    }
-                                });
-                                let globs = drGetList(r, () -> { let nm = drGetSym(r); let ty = drGetType(r); (nm, ty) });
-                                let exts = drGetList(r, () -> {
-                                    let en = drGetSym(r);
-                                    let el = drGetSym(r);
-                                    let et = drGetType(r);
-                                    let na = drGetBool(r);
-                                    let fp = drGetBool(r);
-                                    let isS = drGetBool(r);
-                                    (en, el, et, na, fp, isS)
-                                });
-                                let cexps = drGetList(r, () -> { let a = drGetSym(r); let b = drGetSym(r); (a, b) });
-                                let ctors = drGetList(r, () -> { let a = drGetSym(r); let p = drGetI64(r); (a, p) });
-                                let radts = drGetList(r, () -> drGetSym(r));
-                                let cadts = drGetList(r, () -> drGetSym(r));
-                                let exLifted = drGetList(r, () -> drGetSym(r));
-                                if (@r.drOk && @r.drPos == r.drLen) {
-                                    Some(DevCguSnapshot {
-                                        dcsKey: keyGot,
-                                        dcsBuckets: bkts,
-                                        dcsCoalesceSmallMods: coal,
-                                        dcsFnSigs: sigs,
-                                        dcsGlobals: globs,
-                                        dcsExterns: exts,
-                                        dcsCExports: cexps,
-                                        dcsCtors: ctors,
-                                        dcsRecAdts: radts,
-                                        dcsInlineCycleAdts: cadts,
-                                        dcsExtraLifted: exLifted,
-                                    })
-                                } else None
-                            },
-                        },
+                Some((line, _)) -> match strSplitChar(line, '\t') {
+                    Cons("#devman-v1", Cons(keyGot, Cons(sh, Cons(dh, Cons(chk, Nil)))))
+                        if (keyGot == devKey && strLen(sh) == 32 && strLen(dh) == 32 && devManifestPayloadHash(keyGot, sh, dh) == chk) ->
+                        Some((sh, dh)),
                     _ -> None,
                 },
+                None -> None,
             },
         },
     }
+}
 
 // ============================================================================
 // Incremental `--dev` Plan Preparation (Zero-Edit Cross-Worktree OR 1-Bucket Dirty)
@@ -1234,10 +1346,10 @@ pub def tryPrepareIncrementalDevBuild(
                 });
                 match (@sameBucketOk, @targetOpt) {
                     (true, Some(targetBkt)) -> {
-                        // Load cached bucket Core IR if this bucket has untouched modules or aux functions
-                        let bktCorePath = devBucketCorePath(sdriDir, devSnap.dcsKey, targetBkt.dbeName);
+                        // Load immutable content-addressed bucket Core IR if this bucket has untouched modules or aux functions
                         let cachedBktCoreOpt: Option (List DevBucketCoreFn) =
-                            if (targetBkt.dbeHasCachedCore) tryReadDevBucketCoreFile(bktCorePath, devSnap.dcsKey, targetBkt.dbeName)
+                            if (targetBkt.dbeHasCachedCore)
+                                tryReadDevBucketCoreByHash(sdriDir, devSnap.dcsKey, targetBkt.dbeName, targetBkt.dbeCoreHash)
                             else Some(Nil);
                         match cachedBktCoreOpt {
                             None -> None,
@@ -1246,13 +1358,19 @@ pub def tryPrepareIncrementalDevBuild(
                                 match tryIncrementalSdriInfer(sdriSnap, rootSpec, extSpecs, true, 8, 1, mapNew(), false, false) {
                                     None -> None,
                                     Some(hit) -> {
-                                        // Verify out-of-bucket AST shape hashes (globals, main, poly templates, instance impls)
+                                        // Verify out-of-bucket AST shape hashes (globals, main, poly templates including
+                                        // private unannotated ones inferred polymorphic, and instance impls)
+                                        let dirtyInferredSchemes: Map String Scheme = mapNew();
+                                        forEach(hit.sihInferOut.defs, (d: Def) -> match d.item {
+                                            ItForm(f) -> mapInsert(dirtyInferredSchemes, d.ident, f.ty),
+                                            _ -> (),
+                                        });
                                         let modSnapByKey: Map String SdriModEntry = mapNew();
                                         forEach(sdriSnap.ssMods, (m: SdriModEntry) -> mapInsert(modSnapByKey, m.smKey, m));
                                         let outBktOk = all(hit.sihDirtyKeys, dk ->
                                             match (mapGet(modSnapByKey, dk), mapGet(hit.sihLoadedModRawDefs, dk)) {
                                                 (Some(ms), Some(qDefs)) ->
-                                                    pairsExactEqual(computeOutBucketHashesForMod(qDefs), ms.smOutBucketHashes),
+                                                    pairsExactEqual(computeOutBucketHashesForMod(qDefs, dirtyInferredSchemes), ms.smOutBucketHashes),
                                                 _ -> false,
                                             }
                                         );
@@ -1439,7 +1557,7 @@ pub def tryPrepareIncrementalDevBuild(
                                                                     coreUnseededPolyFns: Nil,
                                                                 };
                                                                 let updatedCoreOpt =
-                                                                    if (targetBkt.dbeHasCachedCore) Some((bktCorePath, listRev(@mergedEntriesRev)))
+                                                                    if (targetBkt.dbeHasCachedCore) Some(listRev(@mergedEntriesRev))
                                                                     else None;
                                                                 Some(DevFastDirtyBucket(
                                                                     sdriSnap, hit, devSnap, targetBkt, partialProg,
@@ -1468,11 +1586,12 @@ pub def updateDevCguSnapshotAfterHit(
     devSnap: DevCguSnapshot,
     targetBucket: DevCguBucketEntry,
     newObjBase: String,
+    newCoreHash: String,
     partialProg: CoreProgram,
     dirtyKeys: List String,
     dirtyNames: List String,
     dirtyLifted: Map String Bool,
-    updatedCoreOpt: Option (String, List DevBucketCoreFn)
+    updatedCoreOpt: Option (List DevBucketCoreFn)
 ): DevCguSnapshot = {
     let newBuckets = listMap(devSnap.dcsBuckets, (b: DevCguBucketEntry) ->
         if (b.dbeName == targetBucket.dbeName) {
@@ -1483,6 +1602,7 @@ pub def updateDevCguSnapshotAfterHit(
                 dbeModKeys: b.dbeModKeys,
                 dbeCoalesced: b.dbeCoalesced,
                 dbeHasCachedCore: b.dbeHasCachedCore,
+                dbeCoreHash: newCoreHash,
             }
         } else b
     );
@@ -1491,7 +1611,7 @@ pub def updateDevCguSnapshotAfterHit(
     let dirtyNameSet: Map String Bool = mapNew();
     forEach(dirtyNames, fnm -> mapInsert(dirtyNameSet, fnm, true));
     let auxNameSet: Map String Bool = mapNew();
-    forEach(updatedCoreOpt, ((_, entries)) ->
+    forEach(updatedCoreOpt, entries ->
         forEach(entries, (e: DevBucketCoreFn) -> if (e.dbfIsAux) mapInsert(auxNameSet, e.dbfDef.fnName, true))
     );
     let oldLifted: Map String Bool = mapNew();

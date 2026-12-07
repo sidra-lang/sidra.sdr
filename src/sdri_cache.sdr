@@ -33,7 +33,7 @@ use ast.{
     Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
     VariantDef, MkVariantDef, VariantBody, VarUnit, VarTuple, VarStruct,
     FieldDecl, MkFieldDecl, MethodDecl, MkMethodDecl, MethodImpl, MkMethodImpl,
-    Def, MkDef, sortUniqueStrings
+    Def, MkDef, sortUniqueStrings, schemeBody
 }
 use diag.{SourceFile, MkSourceFile, diagRegisteredFiles, diagGetFile, diagReset, diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings, diagTakeCapturedWarnings, diagSetCaptureWarnings}
 use infer.{
@@ -46,7 +46,8 @@ use build_cache.{hashFormShape}
 use fast_hash.{
     FastHash, fhNew, fhUpdateByte, fhUpdateBool, fhUpdateInt, fhUpdateStr, fhFinishHex,
     fastHash128Hex, fastHash128PairHex, statCacheRecordContentHash, statCachedFileHash128,
-    normalizePathForCacheKey, expandPathFromCacheKey, encodeWarningForCache, decodeWarningFromCache
+    normalizePathForCacheKey, normalizeLogicalPathForCacheKey, expandPathFromCacheKey,
+    encodeWarningForCache, decodeWarningFromCache
 }
 
 def gSdriTmpSeq: Cell Int = cell 0
@@ -83,6 +84,7 @@ pub data SdriModEntry {
     smIsSynthetic: Bool,
     smContentHash: String,
     smModIfaceHash: String,
+    smDeps: List String,
     smExports: List (String, String, Bool, String, Bool),
     smStubDefs: List Def,
     smPubSigs: List (String, String),
@@ -412,9 +414,28 @@ pub def computeModDefsIfaceHash(modDefs: List Def): Option String = {
     if (@ok) Some(fhFinishHex(h)) else None
 }
 
-/// Compute shape hashes for out-of-bucket defs (`GlobalValDef`, `main`, polymorphic functions,
-/// and `ItInstance` method impls) so Step 4's incremental `build --dev` can verify none of them changed.
-pub def computeOutBucketHashesForMod(modDefs: List Def): List (String, String) = {
+def hasNonModeTyVarSdri(ty: Type): Bool = match ty {
+    TyVoid -> false,
+    TyCon(_) -> false,
+    TyVar(_) -> true,
+    TyComp(b, a) -> hasNonModeTyVarSdri(b) || hasNonModeTyVarSdri(a),
+    TyTuple(es) -> any(es, e -> hasNonModeTyVarSdri(e)),
+    TyArr(_, ps, r) -> any(ps, p -> hasNonModeTyVarSdri(p)) || hasNonModeTyVarSdri(r),
+}
+
+def isSchemePolySdri(scm: Scheme): Bool = match scm {
+    ScmSlot -> false,
+    ScmPolyConstrained(_, Cons(_, _), _) -> true,
+    _ -> hasNonModeTyVarSdri(schemeBody(scm)),
+}
+
+/// Compute shape hashes for out-of-bucket defs (`GlobalValDef`, `main`, polymorphic functions —
+/// including private unannotated ones inferred polymorphic — and `ItInstance` method impls)
+/// so Step 4's incremental `build --dev` can verify none of them changed.
+pub def computeOutBucketHashesForMod(
+    modDefs: List Def,
+    inferredSchemes: Map String Scheme
+): List (String, String) = {
     let rev: Cell (List (String, String)) = cell Nil;
     let instIdx = cell 0;
     forEach(modDefs, (d: Def) -> match d.item {
@@ -424,15 +445,20 @@ pub def computeOutBucketHashesForMod(modDefs: List Def): List (String, String) =
                 ExContract(_, inner) -> match inner.node { ExAbs(_, _, _) -> false, _ -> true },
                 _ -> true,
             };
-            let isPoly = match f.annot {
-                Some(ScmPoly(_, _)) -> true,
-                Some(ScmPolyConstrained(_, _, _)) -> true,
-                _ -> match explicitSigUnwrappedSdri(f) {
+            let isPoly =
+                match mapGet(inferredSchemes, d.ident) {
+                    Some(infScm) -> isSchemePolySdri(infScm),
+                    None -> false,
+                }
+                || match f.annot {
                     Some(ScmPoly(_, _)) -> true,
                     Some(ScmPolyConstrained(_, _, _)) -> true,
-                    _ -> false,
-                },
-            };
+                    _ -> match explicitSigUnwrappedSdri(f) {
+                        Some(ScmPoly(_, _)) -> true,
+                        Some(ScmPolyConstrained(_, _, _)) -> true,
+                        _ -> false,
+                    },
+                };
             let hasExpOrCtor = any(d.attrs, a -> match a { AttrExport(_) -> true, AttrCtor(_) -> true, _ -> false });
             if (isTopVal || isPoly || d.ident == "main" || hasExpOrCtor) {
                 let h = fhNew();
@@ -651,6 +677,7 @@ def swPutModEntry(w: SdriWriter, m: SdriModEntry): Void = {
     swPutBool(w, m.smIsSynthetic);
     swPutSym(w, m.smContentHash);
     swPutSym(w, m.smModIfaceHash);
+    swPutList(w, m.smDeps, d -> swPutSym(w, d));
     swPutList(w, m.smExports, ((ek, qn, isPub, defMod, viaAl)) -> {
         swPutSym(w, ek);
         swPutSym(w, qn);
@@ -923,6 +950,7 @@ def srGetModEntry(r: SdriReader): SdriModEntry = {
     let isS = srGetBool(r);
     let ch = srGetSym(r);
     let ih = srGetSym(r);
+    let deps = srGetList(r, () -> srGetSym(r));
     let exps = srGetList(r, () -> {
         let ek = srGetSym(r);
         let qn = srGetSym(r);
@@ -944,6 +972,7 @@ def srGetModEntry(r: SdriReader): SdriModEntry = {
         smIsSynthetic: isS,
         smContentHash: ch,
         smModIfaceHash: ih,
+        smDeps: deps,
         smExports: exps,
         smStubDefs: stubs,
         smPubSigs: psigs,
@@ -953,7 +982,7 @@ def srGetModEntry(r: SdriReader): SdriModEntry = {
 }
 
 def sdriPayloadHash(snapKey: String, payload: String): String =
-    fastHash128PairHex("sdri-v1\t" + snapKey + "\n", payload)
+    fastHash128PairHex("sdri-v2\t" + snapKey + "\n", payload)
 
 def splitHeaderAndBodySdri(raw: String): Option (String, String) = {
     let n = strLen(raw);
@@ -967,7 +996,7 @@ def splitHeaderAndBodySdri(raw: String): Option (String, String) = {
     if (nl < 0) None else Some((strSlice(raw, 0, nl), strSlice(raw, nl + 1, n)))
 }
 
-pub def writeSdriSnapshot(path: String, snap: SdriSnapshot): Void = {
+def encodeSdriSnapshotBytes(snap: SdriSnapshot): String = {
     let w = newSdriWriter();
     swPutList(w, snap.ssMods, m -> swPutModEntry(w, m));
     swPutList(w, snap.ssNegProbes, s -> swPutSym(w, s));
@@ -995,9 +1024,96 @@ pub def writeSdriSnapshot(path: String, snap: SdriSnapshot): Void = {
     bytesPushStr(poolBuf, bytesToString(w.swBuf));
     let payload = bytesToString(poolBuf);
     let pHash = sdriPayloadHash(snap.ssSnapKey, payload);
-    let hdr = "#sdri-v1\t" + snap.ssSnapKey + "\t" + pHash + "\n";
-    writeFileAtomicSdri(path, hdr + payload)
+    let hdr = "#sdri-v2\t" + snap.ssSnapKey + "\t" + pHash + "\n";
+    hdr + payload
 }
+
+def decodeSdriSnapshotBytes(raw: String, expectedKey: String): Option SdriSnapshot =
+    match splitHeaderAndBodySdri(raw) {
+        None -> None,
+        Some((hdr, payload)) -> match strSplitChar(hdr, '\t') {
+            Cons("#sdri-v2", Cons(keyGot, Cons(hashGot, Nil)))
+                if (keyGot == expectedKey && strLen(hashGot) == 32 && sdriPayloadHash(keyGot, payload) == hashGot) -> {
+                let r0 = SdriReader {
+                    srData: payload,
+                    srLen: strLen(payload),
+                    srPos: cell 0,
+                    srOk: cell true,
+                    srBudget: cell 4000000,
+                    srDepth: cell 0,
+                    srStrs: arrayNew(0, ""),
+                    srStrLen: 0,
+                };
+                let strCnt = srGetUvarint(r0);
+                let rem = r0.srLen - @r0.srPos;
+                if (!@r0.srOk || strCnt < 0 || strCnt > 500000 || strCnt > rem) None
+                else {
+                    let strs = arrayNew(strCnt, "");
+                    let si = cell 0;
+                    while (@si < strCnt && @r0.srOk) {
+                        let slen = srGetUvarint(r0);
+                        let p = @r0.srPos;
+                        if (!@r0.srOk || slen < 0 || slen > r0.srLen - p) {
+                            r0.srOk <- false
+                        } else {
+                            arraySet(strs, @si, strSlice(payload, p, p + slen));
+                            r0.srPos <- p + slen
+                        };
+                        si <- @si + 1
+                    };
+                    if (!@r0.srOk) None
+                    else {
+                        let r = SdriReader {
+                            srData: payload,
+                            srLen: r0.srLen,
+                            srPos: r0.srPos,
+                            srOk: r0.srOk,
+                            srBudget: r0.srBudget,
+                            srDepth: r0.srDepth,
+                            srStrs: strs,
+                            srStrLen: strCnt,
+                        };
+                        let mods = srGetList(r, () -> srGetModEntry(r));
+                        let negs = srGetList(r, () -> srGetSym(r));
+                        let warns = srGetList(r, () -> srGetSym(r));
+                        let taints = srGetList(r, () -> srGetSym(r));
+                        let pur = srGetList(r, () -> {
+                            let id = srGetSym(r);
+                            let imp = srGetBool(r);
+                            let cs = srGetList(r, () -> srGetSym(r));
+                            (id, imp, cs)
+                        });
+                        let cown = srGetList(r, () -> { let k = srGetSym(r); let v = srGetSym(r); (k, v) });
+                        let town = srGetList(r, () -> { let k = srGetSym(r); let v = srGetSym(r); (k, v) });
+                        let abod = srGetList(r, () -> { let k = srGetSym(r); let t = srGetType(r); (k, t) });
+                        let leg = srGetList(r, () -> srGetSym(r));
+                        let hasOpt = srGetBool(r);
+                        let hasRes = srGetBool(r);
+                        if (@r.srOk && @r.srPos == r.srLen) {
+                            Some(SdriSnapshot {
+                                ssSnapKey: keyGot,
+                                ssMods: mods,
+                                ssNegProbes: negs,
+                                ssWarnings: warns,
+                                ssTaintedTops: taints,
+                                ssDefPurity: pur,
+                                ssConceptOwners: cown,
+                                ssTypeOwners: town,
+                                ssAliasBodies: abod,
+                                ssLegacyLibRoots: leg,
+                                ssHasStdOption: hasOpt,
+                                ssHasStdResult: hasRes,
+                            })
+                        } else None
+                    }
+                }
+            },
+            _ -> None,
+        },
+    }
+
+pub def writeSdriSnapshot(path: String, snap: SdriSnapshot): Void =
+    writeFileAtomicSdri(path, encodeSdriSnapshotBytes(snap))
 
 pub def tryReadSdriSnapshot(path: String, expectedKey: String): Option SdriSnapshot =
     match fileSize(path) {
@@ -1005,89 +1121,36 @@ pub def tryReadSdriSnapshot(path: String, expectedKey: String): Option SdriSnaps
         Some(sz) if (sz <= 0 || sz > 67108864) -> None,
         Some(_) -> match readFile(path) {
             Err(_) -> None,
-            Ok(raw) -> match splitHeaderAndBodySdri(raw) {
-                None -> None,
-                Some((hdr, payload)) -> match strSplitChar(hdr, '\t') {
-                    Cons("#sdri-v1", Cons(keyGot, Cons(hashGot, Nil)))
-                        if (keyGot == expectedKey && strLen(hashGot) == 32 && sdriPayloadHash(keyGot, payload) == hashGot) -> {
-                        let r0 = SdriReader {
-                            srData: payload,
-                            srLen: strLen(payload),
-                            srPos: cell 0,
-                            srOk: cell true,
-                            srBudget: cell 4000000,
-                            srDepth: cell 0,
-                            srStrs: arrayNew(0, ""),
-                            srStrLen: 0,
-                        };
-                        let strCnt = srGetUvarint(r0);
-                        let rem = r0.srLen - @r0.srPos;
-                        if (!@r0.srOk || strCnt < 0 || strCnt > 500000 || strCnt > rem) None
-                        else {
-                            let strs = arrayNew(strCnt, "");
-                            let si = cell 0;
-                            while (@si < strCnt && @r0.srOk) {
-                                let slen = srGetUvarint(r0);
-                                let p = @r0.srPos;
-                                if (!@r0.srOk || slen < 0 || slen > r0.srLen - p) {
-                                    r0.srOk <- false
-                                } else {
-                                    arraySet(strs, @si, strSlice(payload, p, p + slen));
-                                    r0.srPos <- p + slen
-                                };
-                                si <- @si + 1
-                            };
-                            if (!@r0.srOk) None
-                            else {
-                                let r = SdriReader {
-                                    srData: payload,
-                                    srLen: r0.srLen,
-                                    srPos: r0.srPos,
-                                    srOk: r0.srOk,
-                                    srBudget: r0.srBudget,
-                                    srDepth: r0.srDepth,
-                                    srStrs: strs,
-                                    srStrLen: strCnt,
-                                };
-                                let mods = srGetList(r, () -> srGetModEntry(r));
-                                let negs = srGetList(r, () -> srGetSym(r));
-                                let warns = srGetList(r, () -> srGetSym(r));
-                                let taints = srGetList(r, () -> srGetSym(r));
-                                let pur = srGetList(r, () -> {
-                                    let id = srGetSym(r);
-                                    let imp = srGetBool(r);
-                                    let cs = srGetList(r, () -> srGetSym(r));
-                                    (id, imp, cs)
-                                });
-                                let cown = srGetList(r, () -> { let k = srGetSym(r); let v = srGetSym(r); (k, v) });
-                                let town = srGetList(r, () -> { let k = srGetSym(r); let v = srGetSym(r); (k, v) });
-                                let abod = srGetList(r, () -> { let k = srGetSym(r); let t = srGetType(r); (k, t) });
-                                let leg = srGetList(r, () -> srGetSym(r));
-                                let hasOpt = srGetBool(r);
-                                let hasRes = srGetBool(r);
-                                if (@r.srOk && @r.srPos == r.srLen) {
-                                    Some(SdriSnapshot {
-                                        ssSnapKey: keyGot,
-                                        ssMods: mods,
-                                        ssNegProbes: negs,
-                                        ssWarnings: warns,
-                                        ssTaintedTops: taints,
-                                        ssDefPurity: pur,
-                                        ssConceptOwners: cown,
-                                        ssTypeOwners: town,
-                                        ssAliasBodies: abod,
-                                        ssLegacyLibRoots: leg,
-                                        ssHasStdOption: hasOpt,
-                                        ssHasStdResult: hasRes,
-                                    })
-                                } else None
-                            }
-                        }
-                    },
-                    _ -> None,
-                },
-            },
+            Ok(raw) -> decodeSdriSnapshotBytes(raw, expectedKey),
         },
+    }
+
+/// Write an immutable content-addressed `.sdri` snapshot under `sdriDir` and return its 128-bit hex hash.
+pub def writeSdriSnapshotContentAddressed(sdriDir: String, snap: SdriSnapshot): String = {
+    let raw = encodeSdriSnapshotBytes(snap);
+    let h = fastHash128Hex(raw);
+    let dst = pathJoin(sdriDir, "sdri_" + strSlice(h, 0, 24) + ".sdri");
+    if (!fileExists(dst)) {
+        writeFileAtomicSdri(dst, raw)
+    };
+    h
+}
+
+/// Read and hash-verify an immutable content-addressed `.sdri` snapshot by its expected 128-bit hex hash.
+pub def tryReadSdriSnapshotByHash(sdriDir: String, expectedKey: String, expectedHash: String): Option SdriSnapshot =
+    if (strLen(expectedHash) != 32) None
+    else {
+        let p = pathJoin(sdriDir, "sdri_" + strSlice(expectedHash, 0, 24) + ".sdri");
+        match fileSize(p) {
+            None -> None,
+            Some(sz) if (sz <= 0 || sz > 67108864) -> None,
+            Some(_) -> match readFile(p) {
+                Err(_) -> None,
+                Ok(raw) ->
+                    if (fastHash128Hex(raw) != expectedHash) None
+                    else decodeSdriSnapshotBytes(raw, expectedKey),
+            },
+        }
     }
 
 // ============================================================================
@@ -1160,7 +1223,7 @@ pub def buildSdriSnapshotFromRun(
                     let canon = if (sf.sfIsBuiltinStdlib || isSyn) sf.sfPath else canonicalUnifyPath(sf.sfPath);
                     let relPath =
                         if (sf.sfIsBuiltinStdlib || isSyn) sf.sfPath
-                        else if (useProjLoader) normalizePathForCacheKey(sf.sfPath, cPkgPfx)
+                        else if (useProjLoader) normalizeLogicalPathForCacheKey(sf.sfPath, cPkgPfx)
                         else sf.sfPath;
                     let canonNorm =
                         if (sf.sfIsBuiltinStdlib || isSyn) sf.sfPath
@@ -1179,11 +1242,12 @@ pub def buildSdriSnapshotFromRun(
                         smIsSynthetic: isSyn,
                         smContentHash: cHash,
                         smModIfaceHash: ifaceH,
+                        smDeps: sortUniqueStrings(lms.lmsDeps),
                         smExports: lms.lmsExports,
                         smStubDefs: listRev(@stubsRev),
                         smPubSigs: modPubSigs,
                         smTransImpure: sortUniqueStrings(@transImpRev),
-                        smOutBucketHashes: computeOutBucketHashesForMod(mDefs),
+                        smOutBucketHashes: computeOutBucketHashesForMod(mDefs, inferredSchemes),
                     }, @modsRev)
                 }
             },
@@ -1193,7 +1257,7 @@ pub def buildSdriSnapshotFromRun(
     if (!@allOk) None
     else {
         let normNegs = sortUniqueStrings(
-            listMap(negProbes, np -> if (useProjLoader) normalizePathForCacheKey(np, cPkgPfx) else np)
+            listMap(negProbes, np -> if (useProjLoader) normalizeLogicalPathForCacheKey(np, cPkgPfx) else np)
         );
         let encWarns = listMap(postWarns, w -> if (useProjLoader) encodeWarningForCache(w) else w);
         let taintList = sortUniqueStrings(vecToList(mapKeys(taintedTopSet)));
@@ -1220,10 +1284,11 @@ pub def buildSdriSnapshotFromRun(
     }
 }
 
-/// Update only the dirty modules' content hashes + warning list in an existing `SdriSnapshot`.
+/// Update dirty modules' content hashes, purity table, and warning list in an existing `SdriSnapshot`.
 pub def updateSdriSnapshotAfterHit(
     snap: SdriSnapshot,
     updatedModHashes: Map String String,
+    recordedPurity: Map String (Bool, List String),
     useProjLoader: Bool,
     newPostWarns: List String
 ): SdriSnapshot = {
@@ -1237,6 +1302,7 @@ pub def updateSdriSnapshotAfterHit(
             smIsSynthetic: m.smIsSynthetic,
             smContentHash: nh,
             smModIfaceHash: m.smModIfaceHash,
+            smDeps: m.smDeps,
             smExports: m.smExports,
             smStubDefs: m.smStubDefs,
             smPubSigs: m.smPubSigs,
@@ -1245,6 +1311,12 @@ pub def updateSdriSnapshotAfterHit(
         },
         None -> m,
     });
+    let purKeys = sortUniqueStrings(vecToList(mapKeys(recordedPurity)));
+    let purRev: Cell (List (String, Bool, List String)) = cell Nil;
+    forEach(purKeys, k -> match mapGet(recordedPurity, k) {
+        Some((imp, cs)) -> purRev <- Cons((k, imp, cs), @purRev),
+        None -> (),
+    });
     let encWarns = listMap(newPostWarns, w -> if (useProjLoader) encodeWarningForCache(w) else w);
     SdriSnapshot {
         ssSnapKey: snap.ssSnapKey,
@@ -1252,7 +1324,7 @@ pub def updateSdriSnapshotAfterHit(
         ssNegProbes: snap.ssNegProbes,
         ssWarnings: encWarns,
         ssTaintedTops: snap.ssTaintedTops,
-        ssDefPurity: snap.ssDefPurity,
+        ssDefPurity: listRev(@purRev),
         ssConceptOwners: snap.ssConceptOwners,
         ssTypeOwners: snap.ssTypeOwners,
         ssAliasBodies: snap.ssAliasBodies,
@@ -1276,9 +1348,22 @@ pub data SdriInferHit {
     sihUpdatedHashes: Map String String,
     sihLoadedModRawDefs: Map String (List Def),
     sihInferOut: InferOutput,
+    sihRecordedPurity: Map String (Bool, List String),
     sihCleanRootCount: Int,
     sihCleanTotalCount: Int,
     sihFinalWarnings: List String,
+}
+
+def immediateModPrefixOfIdent(id: String): String = {
+    let n = strLen(id);
+    let lastDot = cell (-1);
+    let i = cell 0;
+    while (@i < n) {
+        if (strByteAt(id, @i) == 46) lastDot <- @i;
+        i <- @i + 1
+    };
+    let d = @lastDot;
+    if (d < 0) "" else strSlice(id, 0, d)
 }
 
 def warningMentionsAnyPath(w: String, paths: List String): Bool =
@@ -1397,7 +1482,7 @@ pub def tryIncrementalSdriInfer(
                     Err(_) -> { loadOk <- false },
                     Ok(src) -> match qualifyDirtyModuleWithSdri(
                         m.smKey, m.smPkgOwner, rp, src, rootSpec, extSpecs,
-                        allModOwners, allExports, m.smExports,
+                        allModOwners, allExports, m.smExports, m.smDeps,
                         snap.ssConceptOwners, snap.ssTypeOwners, snap.ssAliasBodies,
                         snap.ssLegacyLibRoots, snap.ssHasStdOption, snap.ssHasStdResult
                     ) {
@@ -1445,7 +1530,12 @@ pub def tryIncrementalSdriInfer(
                 let stubDefs: Map String Bool = mapNew();
                 let stubTouched = cell false;
                 let skipPurity: Map String (Bool, List String) = mapNew();
-                forEach(snap.ssDefPurity, ((id, imp, cs)) -> mapInsert(skipPurity, id, (imp, cs)));
+                forEach(snap.ssDefPurity, ((id, imp, cs)) -> {
+                    let modPfx = immediateModPrefixOfIdent(id);
+                    if (!mapContains(dirtyOwnedIdents, id) && !mapContains(loadedDefsByKey, modPfx)) {
+                        mapInsert(skipPurity, id, (imp, cs))
+                    }
+                });
                 let skipConceptFiles: Map Int Bool = mapNew();
                 mapInsert(skipConceptFiles, -1, true);
                 let savedTaintSet: Map String Bool = mapNew();
@@ -1580,6 +1670,7 @@ pub def tryIncrementalSdriInfer(
                                             sihUpdatedHashes: updatedHashes,
                                             sihLoadedModRawDefs: loadedDefsByKey,
                                             sihInferOut: infOut,
+                                            sihRecordedPurity: cc.ccRecordedPurity,
                                             sihCleanRootCount: @cleanRootCnt,
                                             sihCleanTotalCount: @cleanTotalCnt,
                                             sihFinalWarnings: finalWarns,
