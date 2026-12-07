@@ -23988,6 +23988,47 @@ if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r18_compare_capture_bad.sdr" >/d
     exit 1
 fi
 
+# Case R19a/b: Mutually recursive unannotated SCC (`start <-> relay`) in clean principal-type recheck
+# must solve the SCC monomorphically together before generalizing, rejecting cell-capturing `mutual.sdr`
+# while accepting clean mutually-recursive forwarding.
+cat > "$T89_ROOT/p43_r19_mutual_bad.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = start(false, xs)
+def start(done, x) = if (done) x else {
+    let count = cell 0;
+    relay((n: Int) -> { count <- @count + n; n == 0 })
+}
+def relay(y) = start(true, y)
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let _ = requireSend(forward(0, clean));
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r19_mutual_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r19_mutual_bad]: expected mutually recursive cell-capturing SCC to be rejected" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r19_mutual_clean.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = start(false, xs)
+def other(): Int -> Bool = { let r = cell 0; start(true, (n: Int) -> { r <- n; n == 0 }) }
+def start(done, x) = if (done) x else relay(x)
+def relay(y) = start(true, y)
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = requireSend(forward(0, clean));
+    printLn(if (f(0) && other()(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r19_mutual_clean$EXE_EXT" "$T89_ROOT/p43_r19_mutual_clean.sdr"
+assert_eq "p43_r19_mutual_clean_native" "ok" "$("$T89_ROOT/p43_r19_mutual_clean$EXE_EXT")"
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
