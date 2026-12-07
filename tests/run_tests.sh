@@ -27418,6 +27418,50 @@ def walkClosure(n: Int): Int =
         (@finishCell)(v + n)
     }
 
+def arrFilled(n: Int, value: Int): Int = {
+    let a = (value + 13) ^ (n & 7);
+    let b = (a * 3) ^ value;
+    let c = (b * 5) + (a & 31);
+    let d = (c - a) ^ (b >> 1);
+    let e = ((d + c) * 7) ^ (b + a);
+    let f = ((e * 3) ^ d) + c;
+    let g = (f + e) ^ (d * 5);
+    let h = (g * 7) ^ (f + e);
+    let k = (h + g) ^ (d * 7);
+    let buf = arrayNew(n, k);
+    arraySet(buf, 0, k + 33);
+    arrayGet(buf, k & 1)
+}
+
+def arrFilledTwice(n: Int, x: Int): Int = {
+    let a = arrFilled(n, x);
+    let b = arrFilled(n, x + 1);
+    let c = (a ^ b) + n;
+    let d = (c * 3) ^ (a >> 1);
+    let e = (d - b) * (c | 1);
+    let f = (e ^ c) + d;
+    let g = (f * 5) - (e & 63);
+    let h = (g + f) ^ (a * 7);
+    let k = (h * 3) + (d ^ g);
+    k + h + a + b
+}
+
+def wlUsed: Cell Bool = cell false
+def wlVal: Cell Int = cell 7
+def walkLoopCond(n: Int, skip: Bool): Int =
+    if (n <= 0) 7 else if (skip) walkLoopCond(n - 1, false) else {
+        while (if (@wlUsed) false else {
+            let v = walkLoopCond(n - 1, false);
+            wlVal <- v;
+            wlUsed <- true;
+            true
+        }) {
+            wlVal <- shortWrap(@wlVal + n)
+        };
+        wlUsed <- false;
+        @wlVal
+    }
+
 pub extern "p53_named_adapter" def renamedAdapter(x: Int): Int = {
     let a = shortWrap(x);
     let b = shortWrap(x + 1);
@@ -27470,7 +27514,7 @@ def main(): Void = {
     altDispatch <- tailHopWalk;
     let r9 = tailHopWalk(4);
     finishCell <- shortWrap;
-    let r10 = walkAnd(4, false) + walkMatch(4, 0) + walkClosure(4);
+    let r10 = walkAnd(4, false) + walkMatch(4, 0) + walkClosure(4) + arrFilledTwice(5, 12) + walkLoopCond(4, false);
     let r7 = dag1(1) + unwindRec(4, 7);
     printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9) + "|" + intToStr(r10))
 }
@@ -27558,6 +27602,15 @@ wct = wc_body.find('tail call i64 %')
 assert wcr > 0 and wct > wcr, f"walkClosure must preserve tail closure call after recursive call: {wc_body}"
 assert '@gc_safepoint_slow()' in wc_body[wcr:wct], f"walkClosure must poll after recursive return before tail closure call: {wc_body}"
 
+# (e3) arrayNew fill loop wrapper (arrFilledTwice) must retain entry poll, and walkLoopCond must poll
+#      between recursive call in while-condition and shortWrap in while-body while preserving tail call
+assert has_entry_poll(fn_body('arrFilledTwice')), "arrFilledTwice calling arrayNew fill loop must retain entry poll"
+wlc_body = fn_body('walkLoopCond')
+assert has_entry_poll(wlc_body), "walkLoopCond must retain entry poll"
+assert 'tail call i64 @walkLoopCond(' in wlc_body, "walkLoopCond must preserve tail call on skip branch"
+assert wlc_body.count('@gc_safepoint_slow()') >= 3, f"walkLoopCond must emit entry + while-header + post-recursive-call polls: {wlc_body}"
+assert re.search(r'call i64 @walkLoopCond\([^\n]*\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', wlc_body), f"walkLoopCond must poll immediately after non-tail recursive call in while-cond: {wlc_body}"
+
 # (f) Renamed C export implementation (@renamedAdapter) MUST keep plain ptr %fvs and NO willreturn/memory
 ad_hdr = fn_body('renamedAdapter').splitlines()[0]
 assert 'willreturn' not in ad_hdr and 'memory(' not in ad_hdr, f"renamedAdapter must NOT get willreturn/memory: {ad_hdr}"
@@ -27565,7 +27618,56 @@ assert 'readnone %fvs' not in ad_hdr and 'readonly %fvs' not in ad_hdr, f"rename
 
 # (g) dag1 exceeds 32 steps (64 calls) and MUST keep an entry safepoint poll
 assert has_entry_poll(fn_body('dag1')), "dag1 (>32 steps) must retain entry safepoint poll"
-print("OK: bounded-DAG, unwind, numericLoop wrapper & renamed C-export safepoint invariants verified")
+print("OK: bounded-DAG, unwind, numericLoop/arrayNew wrapper & renamed C-export safepoint invariants verified")
+PYEOF
+
+# (94a2) User module prefixed with `__sdr_` must NOT be mistaken for a reserved intrinsic in SCC/unwind analysis
+T94_MOD="$T94_DIR/sdr_mod_prefix"
+mkdir -p "$T94_MOD/src"
+cat > "$T94_MOD/src/mathwork.sdr" << 'EOF'
+def bigLeaf(x: Int): Int = {
+    let a = (x ^ 17) + 3;
+    let b = (a * 5) - (x & 7);
+    let c = (b ^ a) + (x >> 1);
+    let d = (c * 3) + (b & 15);
+    let e = (d ^ c) - (a & 31);
+    let f = (e + d) ^ (c * 2);
+    let g = (f - e) + (b ^ 9);
+    let h = (g ^ f) + (d - c);
+    let i = (h + g) ^ (e + 11);
+    let j = (i - h) + (f & 63);
+    j
+}
+pub def shortWrap(x: Int): Int = {
+    let a = bigLeaf(x);
+    let b = bigLeaf(a + 1);
+    let c = bigLeaf(b + 2);
+    let d = bigLeaf(c + 3);
+    let e = bigLeaf(d + 4);
+    let f = bigLeaf(e + 5);
+    let g = bigLeaf(f + 6);
+    let h = bigLeaf(g + 7);
+    a + b + c + h
+}
+EOF
+cat > "$T94_MOD/src/__sdr_demo.sdr" << 'EOF'
+use mathwork.shortWrap
+pub def walk(n: Int): Int = if (n <= 0) 7 else shortWrap(walk(n - 1) + n)
+EOF
+cat > "$T94_MOD/src/main.sdr" << 'EOF'
+use __sdr_demo.walk
+use std.str.intToStr
+def main(): Void = printLn(intToStr(walk(4)))
+EOF
+"$SIDRA_BIN" --no-project --src-root "$T94_MOD/src" -e "$T94_MOD/src/main.sdr" -o "$T94_MOD/main.ll"
+python3 - "$T94_MOD/main.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+m = re.search(r'^define internal [^\n]*@__sdr_demo\.walk\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m, "missing @__sdr_demo.walk"
+body = m.group(0)
+assert body.count('@gc_safepoint_slow()') >= 2, f"__sdr_demo.walk must poll on both descent and unwind: {body}"
+assert 'tail call i64 @mathwork.shortWrap(' not in body, f"__sdr_demo.walk must not bypass exit poll via tail call: {body}"
 PYEOF
 
 # 94b. Interprocedural willreturn memory(none|read), ptr readnone/readonly %fvs,
