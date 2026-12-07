@@ -948,12 +948,6 @@ extern int32_t __sdr_gc_stw_requested;
 extern void gc_aux_safepoint_park(void *self, void *regs, uintptr_t sp_here);
 extern void __sdr_enter_blocking_regs(uintptr_t caller_sp, const uintptr_t *regs, size_t nregs);
 extern void gc_core_collect_major_with_regs(void *self, void *regs, uintptr_t sp_here);
-extern int32_t gc_aux_cleanup_cancel_i32(int64_t token);
-extern int32_t gc_aux_thread_is_blocking_i32(void);
-extern int32_t gc_aux_stw_is_requested_i32(void);
-extern int32_t gc_core_conc_mark_is_active_i32(void);
-extern int32_t gc_internal_is_obj_marked(const void *payload_ptr);
-extern int32_t gc_internal_mark_ptr(const void *payload_ptr);
 
 SDR_NO_SANITIZE_STACK void sdr_os_scan_stack_words(
     uintptr_t sp_low, uintptr_t sp_high,
@@ -1099,35 +1093,4 @@ void gc_init(size_t init_size_words)
     void *frame = __builtin_frame_address(0);
 #endif
     gc_init_with_stack(init_size_words, frame);
-}
-
-/* Public C `bool` ABI wrappers (pure Sidra modules return `int32_t`, avoiding `zeroext i1` ABI) */
-bool gc_cleanup_cancel(int64_t token)
-{
-    return gc_aux_cleanup_cancel_i32(token) != 0;
-}
-
-bool gc_thread_is_blocking(void)
-{
-    return gc_aux_thread_is_blocking_i32() != 0;
-}
-
-bool gc_stw_is_requested(void)
-{
-    return gc_aux_stw_is_requested_i32() != 0;
-}
-
-bool gc_conc_mark_is_active(void)
-{
-    return gc_core_conc_mark_is_active_i32() != 0;
-}
-
-bool gc_is_obj_marked(const void *payload_ptr)
-{
-    return gc_internal_is_obj_marked(payload_ptr) != 0;
-}
-
-bool gc_mark_ptr(const void *payload_ptr)
-{
-    return gc_internal_mark_ptr(payload_ptr) != 0;
 }
