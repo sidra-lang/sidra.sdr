@@ -1,0 +1,1411 @@
+// Sidra Freestanding GC Heap Tables & Structure Primitives (`runtime/src/gc_tables.sdr`)
+//
+// Owns page lists, lazy sweep, Fibonacci pointer hash tables, chunks, nurseries,
+// large-object span cache & interior lookup, heap membership queries, and direct
+// mark-bit/pin/detach/budget primitives shared across GC modules.
+
+use rt_externs.*
+use rt_core.*
+
+pub def computeIncSliceTriggerLocked(
+    effectiveLive: Int
+): Int = {
+    let core = gcCore();
+    let est0 = ((@core.last_scannable_live_bytes) >>> (23));
+    let est = if (uLt(est0, 4)) 4 else est0;
+    let cb0 = ((effectiveLive) >>> (4));
+    let cb1 = if (uLt(cb0, 2097152)) 2097152 else cb0;
+    let softLim = @core.soft_mem_limit_bytes;
+    let cb =
+        if (softLim != 0) {
+            let rem = if (uGt(softLim, effectiveLive)) softLim - effectiveLive else 0;
+            let cap0 = ((rem) >>> (2));
+            let cap = if (uLt(cap0, 524288)) 524288 else cap0;
+            if (uGt(cb1, cap)) cap else cb1
+        } else cb1;
+    let ps0 =
+        if (est > 0) uDivPos(cb, est)
+        else 262144;
+    let minS =
+        if (@core.thresholds_custom != 0i32 && uLt(@core.init_threshold_bytes, 262144))
+            @core.init_threshold_bytes
+        else 262144;
+    let ps1 = if (uLt(ps0, minS)) minS else ps0;
+    let ps2 = if (uGt(ps1, 4194304)) 4194304 else ps1;
+    if (@core.inc_slice_objects != 0 && uGt(ps2, 262144)) {
+        if (@core.thresholds_custom != 0i32 && uLt(@core.init_threshold_bytes, 262144))
+            @core.init_threshold_bytes
+        else 262144
+    } else ps2
+}
+
+pub def incCycleMaxBudgetLocked(): Int = {
+    let core = gcCore();
+    let startLive = @core.inc_cycle_start_live;
+    let m0 = ((startLive) >>> (2));
+    let m1 = if (uLt(m0, 8388608)) 8388608 else m0;
+    let softLim = @core.soft_mem_limit_bytes;
+    if (softLim != 0) {
+        let rem = if (uGt(softLim, startLive)) softLim - startLive else 0;
+        let cap0 = ((rem) >>> (1));
+        let cap = if (uLt(cap0, 1048576)) 1048576 else cap0;
+        if (uGt(m1, cap)) cap else m1
+    } else m1
+}
+
+pub def computeDefaultThresholds(initSizeWords: Int, minorOut: Cell Int, majorOut: Cell Int): Void = {
+    let parsed: Cell Int = __rtAlloca();
+    parsed <- 0;
+    let hasEnv = envGetI64("SIDRA_GC_HEAP_WORDS", parsed);
+    let words0 = if (hasEnv && @parsed >= 32) @parsed else initSizeWords;
+    let words = if (uLt(words0, 32)) 32 else words0;
+    let b0 = words * wordSize();
+    let initBytes = if (!hasEnv && uLt(b0, 2097152)) 2097152 else b0;
+    minorOut <- initBytes;
+    majorOut <- initBytes * 4
+}
+
+// ============================================================================
+// 2. Intrusive Page Lists, Lazy Sweep & Thread Page Retirement
+// ============================================================================
+
+pub def pageListPush(head: Cell (Option (Cell GcPage)), p: Cell GcPage, kind: Int): Void = {
+    let oldHead = @head;
+    p.prev <- None;
+    p.next <- oldHead;
+    match oldHead {
+        Some(h) -> { h.prev <- Some(p) },
+        None -> (),
+    };
+    head <- Some(p);
+    p.list_kind <- intToChar(kind)
+}
+
+pub def pageListRemove(head: Cell (Option (Cell GcPage)), p: Cell GcPage): Void = {
+    let prevOpt = @p.prev;
+    let nextOpt = @p.next;
+    let pAddr = __rtPtrToInt(__rtCellToPtr(p));
+    match prevOpt {
+        Some(pr) -> { pr.next <- nextOpt },
+        None -> match @head {
+            Some(h) if (__rtPtrToInt(__rtCellToPtr(h)) == pAddr) -> { head <- nextOpt },
+            _ -> (),
+        },
+    };
+    match nextOpt {
+        Some(nx) -> { nx.prev <- prevOpt },
+        None -> (),
+    };
+    p.prev <- None;
+    p.next <- None;
+    p.list_kind <- intToChar(pageListNone())
+}
+
+pub def pageListPop(head: Cell (Option (Cell GcPage))): Option (Cell GcPage) =
+    match @head {
+        None -> None,
+        Some(p) -> {
+            pageListRemove(head, p);
+            Some(p)
+        },
+    }
+
+pub def pageWordValidMask(numSlots: Int, w: Int): Int = {
+    let baseSlot = w << 6;
+    if (baseSlot >= numSlots) 0
+    else {
+        let rem = numSlots - baseSlot;
+        if (rem >= 64) -1 else (1 << rem) - 1
+    }
+}
+
+pub def pageRefillFreeCache(p: Cell GcPage): Bool = {
+    let numSlots = pageNumSlots(p);
+    let maxW = ((numSlots + 63) >>> (6));
+    let allocBits = pageAllocBits(p);
+    let w = cell (pageFreeWordIdx(p));
+    let found = cell false;
+    while (@w < maxW && !@found) {
+        let wi = @w;
+        let freeM = (~(@__rtIndex(allocBits, wi))) & pageWordValidMask(numSlots, wi);
+        if (freeM != 0) {
+            pageSetFreeWordIdx(p, wi);
+            p.free_cache <- freeM;
+            found <- true
+        } else {
+            w <- wi + 1
+        }
+    };
+    if (!@found) {
+        pageSetFreeWordIdx(p, maxW);
+        p.free_cache <- 0
+    };
+    @found
+}
+
+pub def lazySweepPage(p: Cell GcPage): Void = {
+    let core = gcCore();
+    let numSlots = pageNumSlots(p);
+    let maxW = ((numSlots + 63) >>> (6));
+    let allocBits = pageAllocBits(p);
+    let markBits = pageMarkBits(p);
+    if (@core.gc_poison_reclaimed != 0i32) {
+        let slotSize = pageSlotSize(p);
+        let base = @p.base;
+        let w = cell 0;
+        while (@w < maxW) {
+            let wi = @w;
+            let ab = @__rtIndex(allocBits, wi);
+            let mb = @__rtIndex(markBits, wi);
+            let dead = cell (ab & (~(mb)));
+            if (@dead != 0) {
+                __rtIndex(allocBits, wi) <- ab & (~(@dead));
+                while (@dead != 0) {
+                    let d = @dead;
+                    let bit = bitCtz64(d);
+                    dead <- d & (d - 1);
+                    let slotIdx = (wi << 6) + bit;
+                    let _ = c_memset(__rtIntToPtr(base + slotIdx * slotSize), gcPoisonByte(), slotSize);
+                    ()
+                }
+            };
+            w <- wi + 1
+        }
+    } else {
+        let w = cell 0;
+        while (@w < maxW) {
+            let wi = @w;
+            __rtIndex(allocBits, wi) <- @__rtIndex(allocBits, wi) & @__rtIndex(markBits, wi);
+            w <- wi + 1
+        }
+    };
+    pageSetFreeWordIdx(p, 0);
+    p.free_cache <- 0;
+    let _ = pageRefillFreeCache(p);
+    p.sweep_gen <- __rtAtomicLoad(core.gc_epoch, ordRelaxed())
+}
+
+pub def initFreshSlabPageLocked(p: Cell GcPage, cls: Int, noscan: Bool): Void = {
+    let core = gcCore();
+    let slotSz = classSlotSize(cls);
+    let numSlots = gcPageSize() / slotSz;
+    p.state <- intToChar(gcPageInuse());
+    p.size_class <- intToChar(cls);
+    p.is_noscan <- intToChar(if (noscan) 1 else 0);
+    pageSetSlotSize(p, slotSz);
+    pageSetNumSlots(p, numSlots);
+    pageSetFreeWordIdx(p, 0);
+    p.free_cache <- pageWordValidMask(numSlots, 0);
+    pageSetLiveCount(p, 0);
+    p.sweep_gen <- __rtAtomicLoad(core.gc_epoch, ordRelaxed());
+    p.list_kind <- intToChar(pageListNone());
+    p.next <- None;
+    p.prev <- None;
+    let _ = c_memset(__rtCellToPtr(pageAllocBits(p)), 0i32, gcBitmapWords() * 8);
+    let _ = c_memset(__rtCellToPtr(pageMarkBits(p)), 0i32, gcBitmapWords() * 8);
+    ()
+}
+
+pub def retireThreadLocalPagesLocked(
+    thr: Ptr
+): Void = {
+    let core = gcCore();
+    let localP = threadLocalPages(thr);
+    let stressP = threadStressPages(thr);
+    let spareP = threadSparePages(thr);
+    let unsweptArr = @core.unswept_pages;
+    let c = cell 0;
+    while (@c < gcSlabBuckets()) {
+        let ci = @c;
+        __rtIndex(localP, ci) <- None;
+        __rtIndex(stressP, ci) <- None;
+        let sp: Cell (Option (Cell GcPage)) = __rtAlloca();
+        sp <- @__rtIndex(spareP, ci);
+        __rtIndex(spareP, ci) <- None;
+        let done = cell false;
+        while (!@done) {
+            match @sp {
+                None -> { done <- true },
+                Some(pg) -> {
+                    let nxt = @pg.next;
+                    pg.next <- None;
+                    pg.prev <- None;
+                    let kind = charToInt(@pg.list_kind) & 255;
+                    if (kind == pageListUnswept() && @core.inc_mark_active == 0i32) {
+                        pageListPush(__rtIndex(unsweptArr, ci), pg, pageListUnswept())
+                    } else if (kind == pageListNone() && pageLiveCount(pg) == 0) {
+                        pg.state <- intToChar(gcPageFree());
+                        pg.is_noscan <- intToChar(0);
+                        pg.free_cache <- 0;
+                        pageSetFreeWordIdx(pg, 0);
+                        pageListPush(core.free_pages, pg, pageListFree());
+                        core.free_page_count <- @core.free_page_count + 1
+                    };
+                    sp <- nxt
+                },
+            }
+        };
+        c <- ci + 1
+    }
+}
+
+// ============================================================================
+// 3. Generic Open-Addressed Fibonacci Pointer Hash Table (Chunks, Nurseries, Large)
+// ============================================================================
+
+pub def ptrHash(key: Int, shift: Int, mask: Int): Int =
+    (((key) >>> (shift)) * fibHashMul()) & mask
+
+pub def ptrEntryKey(entry: Ptr, keyOff: Int): Int = {
+    let c: Cell Int = __rtPtrToCell(__rtIntToPtr(__rtPtrToInt(entry) + keyOff));
+    @c
+}
+
+pub def ptrTableGrowLocked(
+    tableSlot: Cell (Option (Cell (Option Ptr))),
+    capSlot: Cell Int,
+    maskSlot: Cell Int,
+    keyOff: Int,
+    shift: Int,
+    initCap: Int,
+    oomMsg: String
+): Void = {
+    let oldCap = @capSlot;
+    let newCap = if (oldCap == 0) initCap else oldCap * 2;
+    let newMask = newCap - 1;
+    match c_calloc(newCap, 8) {
+        None -> fatalMsg(oomMsg),
+        Some(ntRaw) -> {
+            let nt: Cell (Option Ptr) = __rtPtrToCell(ntRaw);
+            match @tableSlot {
+                Some(oldArr) -> {
+                    let i = cell 0;
+                    while (@i < oldCap) {
+                        let k = @i;
+                        match @__rtIndex(oldArr, k) {
+                            Some(e) -> {
+                                let h: Cell Int = __rtAlloca();
+                                h <- ptrHash(ptrEntryKey(e, keyOff), shift, newMask);
+                                let probing: Cell Bool = __rtAlloca();
+                                probing <- true;
+                                while (@probing) {
+                                    match @__rtIndex(nt, @h) {
+                                        None -> { probing <- false },
+                                        Some(_) -> { h <- (@h + 1) & newMask },
+                                    }
+                                };
+                                __rtIndex(nt, @h) <- Some(e)
+                            },
+                            None -> (),
+                        };
+                        i <- k + 1
+                    };
+                    c_free(Some(__rtCellToPtr(oldArr)))
+                },
+                None -> (),
+            };
+            tableSlot <- Some(nt);
+            capSlot <- newCap;
+            maskSlot <- newMask
+        },
+    }
+}
+
+pub def ptrTableInsertCoreLocked(
+    tableSlot: Cell (Option (Cell (Option Ptr))),
+    capSlot: Cell Int,
+    maskSlot: Cell Int,
+    countSlot: Cell Int,
+    keyOff: Int,
+    shift: Int,
+    initCap: Int,
+    oomMsg: String,
+    entry: Ptr
+): Void = {
+    if (@countSlot * 2 >= @capSlot) {
+        ptrTableGrowLocked(tableSlot, capSlot, maskSlot, keyOff, shift, initCap, oomMsg)
+    };
+    match @tableSlot {
+        Some(arr) -> {
+            let mask = @maskSlot;
+            let h: Cell Int = __rtAlloca();
+            h <- ptrHash(ptrEntryKey(entry, keyOff), shift, mask);
+            let probing: Cell Bool = __rtAlloca();
+            probing <- true;
+            while (@probing) {
+                match @__rtIndex(arr, @h) {
+                    None -> { probing <- false },
+                    Some(_) -> { h <- (@h + 1) & mask },
+                }
+            };
+            __rtIndex(arr, @h) <- Some(entry);
+            countSlot <- @countSlot + 1
+        },
+        None -> c_abort(),
+    }
+}
+
+pub def ptrTableRemoveCoreLocked(
+    tableSlot: Cell (Option (Cell (Option Ptr))),
+    maskSlot: Cell Int,
+    countSlot: Cell Int,
+    keyOff: Int,
+    shift: Int,
+    entry: Ptr
+): Void =
+    if (@countSlot == 0) ()
+    else match @tableSlot {
+        None -> (),
+        Some(arr) -> {
+            let mask = @maskSlot;
+            let entryAddr = __rtPtrToInt(entry);
+            let h: Cell Int = __rtAlloca();
+            h <- ptrHash(ptrEntryKey(entry, keyOff), shift, mask);
+            let searching: Cell Bool = __rtAlloca();
+            searching <- true;
+            let cur: Cell Int = __rtAlloca();
+            let nxt: Cell Int = __rtAlloca();
+            let shifting: Cell Bool = __rtAlloca();
+            while (@searching) {
+                match @__rtIndex(arr, @h) {
+                    None -> { searching <- false },
+                    Some(slotPtr) ->
+                        if (__rtPtrToInt(slotPtr) == entryAddr) {
+                            cur <- @h;
+                            nxt <- (@cur + 1) & mask;
+                            shifting <- true;
+                            while (@shifting) {
+                                match @__rtIndex(arr, @nxt) {
+                                    None -> { shifting <- false },
+                                    Some(nPtr) -> {
+                                        let ideal = ptrHash(ptrEntryKey(nPtr, keyOff), shift, mask);
+                                        if (((@nxt - ideal) & mask) >= ((@nxt - @cur) & mask)) {
+                                            __rtIndex(arr, @cur) <- Some(nPtr);
+                                            cur <- @nxt
+                                        };
+                                        nxt <- (@nxt + 1) & mask
+                                    },
+                                }
+                            };
+                            __rtIndex(arr, @cur) <- None;
+                            countSlot <- @countSlot - 1;
+                            searching <- false
+                        } else {
+                            h <- (@h + 1) & mask
+                        },
+                }
+            }
+        },
+    }
+
+// ============================================================================
+// 4. Chunk Bitset, Table, Allocation & Reclamation
+// ============================================================================
+
+pub def chunkBitsetClearLocked(core: Cell GcCoreState): Void = {
+    match @core.chunk_bitset {
+        Some(bs) -> c_free(Some(__rtCellToPtr(bs))),
+        None -> (),
+    };
+    core.chunk_bitset <- None;
+    core.chunk_bitset_base <- 0;
+    core.chunk_bitset_bits <- 0
+}
+
+pub def chunkBitsetRebuildLocked(): Void = {
+    let core = gcCore();
+    if (@core.chunk_count == 0) {
+        chunkBitsetClearLocked(core);
+        core.min_chunk_addr <- -1;
+        core.max_chunk_addr <- 0
+    } else match @core.chunks_head {
+        None -> {
+            chunkBitsetClearLocked(core);
+            core.min_chunk_addr <- -1;
+            core.max_chunk_addr <- 0
+        },
+        Some(_) -> {
+            let lo = cell (-1);
+            let hi = cell 0;
+            let cur: Cell (Option (Cell GcChunk)) = __rtAlloca();
+            cur <- @core.chunks_head;
+            let walking = cell true;
+            while (@walking) {
+                match @cur {
+                    None -> { walking <- false },
+                    Some(ch) -> {
+                        let b = @ch.base;
+                        let e = b + gcChunkSize();
+                        if (uLt(b, @lo)) { lo <- b };
+                        if (uGt(e, @hi)) { hi <- e };
+                        cur <- @ch.next
+                    },
+                }
+            };
+            core.min_chunk_addr <- @lo;
+            core.max_chunk_addr <- @hi;
+            let base = @lo & (~(gcChunkSize() - 1));
+            let spanChunks = ((@hi - base) >>> (gcChunkShift()));
+            if (spanChunks == 0 || uGt(spanChunks, gcChunkBitsetMaxBits())) {
+                chunkBitsetClearLocked(core)
+            } else {
+                let words = ((spanChunks + 63) >>> (6));
+                match c_calloc(words, 8) {
+                    None -> chunkBitsetClearLocked(core),
+                    Some(nbRaw) -> {
+                        let nb: Cell Int = __rtPtrToCell(nbRaw);
+                        cur <- @core.chunks_head;
+                        let filling = cell true;
+                        while (@filling) {
+                            match @cur {
+                                None -> { filling <- false },
+                                Some(ch) -> {
+                                    let idx = ((@ch.base - base) >>> (gcChunkShift()));
+                                    if (uLt(idx, spanChunks)) {
+                                        let wi = ((idx) >>> (6));
+                                        __rtIndex(nb, wi) <- @__rtIndex(nb, wi) | (1 << (idx & 63))
+                                    };
+                                    cur <- @ch.next
+                                },
+                            }
+                        };
+                        match @core.chunk_bitset {
+                            Some(oldBs) -> c_free(Some(__rtCellToPtr(oldBs))),
+                            None -> (),
+                        };
+                        core.chunk_bitset <- Some(nb);
+                        core.chunk_bitset_base <- base;
+                        core.chunk_bitset_bits <- spanChunks
+                    },
+                }
+            }
+        },
+    }
+}
+
+pub def chunkTableInsertLocked(c: Cell GcChunk): Void = {
+    let core = gcCore();
+    ptrTableInsertCoreLocked(
+        core.chunk_table, core.chunk_table_cap, core.chunk_table_mask, core.chunk_count,
+        8, gcChunkShift(), 1024, "GC chunk table allocation failed\n", __rtCellToPtr(c)
+    );
+    let b = @c.base;
+    let e = b + gcChunkSize();
+    let changed = cell false;
+    if (uLt(b, @core.min_chunk_addr)) { core.min_chunk_addr <- b; changed <- true };
+    if (uGt(e, @core.max_chunk_addr)) { core.max_chunk_addr <- e; changed <- true };
+    let fastDone = cell false;
+    if (!@changed && uGe(b, @core.chunk_bitset_base)) {
+        match @core.chunk_bitset {
+            Some(bs) -> {
+                let idx = ((b - @core.chunk_bitset_base) >>> (gcChunkShift()));
+                if (uLt(idx, @core.chunk_bitset_bits)) {
+                    let wi = ((idx) >>> (6));
+                    __rtIndex(bs, wi) <- @__rtIndex(bs, wi) | (1 << (idx & 63));
+                    fastDone <- true
+                }
+            },
+            None -> (),
+        }
+    };
+    if (!@fastDone) {
+        chunkBitsetRebuildLocked()
+    }
+}
+
+pub def chunkTableRemoveLocked(c: Cell GcChunk): Void = {
+    let core = gcCore();
+    let b = @c.base;
+    if (uGe(b, @core.chunk_bitset_base)) {
+        match @core.chunk_bitset {
+            Some(bs) -> {
+                let idx = ((b - @core.chunk_bitset_base) >>> (gcChunkShift()));
+                if (uLt(idx, @core.chunk_bitset_bits)) {
+                    let wi = ((idx) >>> (6));
+                    __rtIndex(bs, wi) <- @__rtIndex(bs, wi) & (~(1 << (idx & 63)))
+                }
+            },
+            None -> (),
+        }
+    };
+    ptrTableRemoveCoreLocked(
+        core.chunk_table, core.chunk_table_mask, core.chunk_count,
+        8, gcChunkShift(), __rtCellToPtr(c)
+    )
+}
+
+pub def allocChunkLocked(): Bool = {
+    let core = gcCore();
+    let rawOut: Cell (Option Ptr) = __rtAlloca();
+    rawOut <- None;
+    match c_vm_alloc_aligned(gcChunkSize(), gcChunkSize(), rawOut) {
+        None -> false,
+        Some(alignedPtr) -> {
+            let aligned = __rtPtrToInt(alignedPtr);
+            let ch: Cell GcChunk = __rtPtrToCell(alignedPtr);
+            ch.base <- aligned;
+            ch.raw_base <- @rawOut;
+            let firstPage = gcChunkFirstDataPage();
+            ch.first_data_page <- firstPage;
+            ch.next <- @core.chunks_head;
+            core.chunks_head <- Some(ch);
+            let i = cell (gcPagesPerChunk());
+            while (@i > firstPage) {
+                let idx = @i - 1;
+                let p = chunkPageAt(ch, idx);
+                p.base <- aligned + (idx << gcPageShift());
+                p.state <- intToChar(gcPageFree());
+                pageListPush(core.free_pages, p, pageListFree());
+                core.free_page_count <- @core.free_page_count + 1;
+                i <- idx
+            };
+            chunkTableInsertLocked(ch);
+            true
+        },
+    }
+}
+
+pub def reclaimEmptyChunksLocked(keepMinChunks: Int): Void = {
+    let core = gcCore();
+    let pp: Cell (Cell (Option (Cell GcChunk))) = __rtAlloca();
+    pp <- core.chunks_head;
+    let walking = cell true;
+    while (@walking && uGt(@core.chunk_count, keepMinChunks)) {
+        let slot = @pp;
+        match @slot {
+            None -> { walking <- false },
+            Some(ch) -> {
+                let firstPage = @ch.first_data_page;
+                let allFree = cell true;
+                let i = cell firstPage;
+                while (@i < gcPagesPerChunk() && @allFree) {
+                    let k = @i;
+                    let pg = chunkPageAt(ch, k);
+                    if ((charToInt(@pg.state) & 255) != gcPageFree()) {
+                        allFree <- false
+                    };
+                    i <- k + 1
+                };
+                if (@allFree) {
+                    let j = cell firstPage;
+                    while (@j < gcPagesPerChunk()) {
+                        let k = @j;
+                        let pg = chunkPageAt(ch, k);
+                        if ((charToInt(@pg.list_kind) & 255) == pageListFree()) {
+                            pageListRemove(core.free_pages, pg);
+                            core.free_page_count <- @core.free_page_count - 1
+                        };
+                        j <- k + 1
+                    };
+                    let nextCh = @ch.next;
+                    let basePtr = __rtIntToPtr(@ch.base);
+                    let rawBase = @ch.raw_base;
+                    slot <- nextCh;
+                    chunkTableRemoveLocked(ch);
+                    c_vm_free_aligned(basePtr, rawBase, gcChunkSize())
+                } else {
+                    pp <- ch.next
+                }
+            },
+        }
+    }
+}
+
+// ============================================================================
+// 5. Nursery Table, Radix, Immix Holes, Recycling & Allocation
+// ============================================================================
+
+pub def nurseryTableInsertLocked(n: Ptr): Void = {
+    let core = gcCore();
+    ptrTableInsertCoreLocked(
+        core.nursery_table, core.nursery_table_cap, core.nursery_table_mask, core.nursery_count,
+        16, gcNurseryShift(), 256, "GC nursery table allocation failed\n", n
+    );
+    let h = nursHead(n);
+    let b = @h.base;
+    let nend = b + gcNurserySize();
+    if (uLt(b, @core.min_nursery_addr)) { core.min_nursery_addr <- b };
+    if (uGt(nend, @core.max_nursery_addr)) { core.max_nursery_addr <- nend };
+    let l1 = ((b) >>> (gcNurseryRadixL1Shift()));
+    if (uLt(l1, gcNurseryRadixL1Size())) {
+        let radix = @core.nursery_radix;
+        let leafSlot = __rtIndex(radix, l1);
+        let leaf: Cell Int = match @leafSlot {
+            Some(l) -> l,
+            None -> match c_calloc(gcNurseryRadixL2Words(), 8) {
+                Some(raw) -> {
+                    let l: Cell Int = __rtPtrToCell(raw);
+                    leafSlot <- Some(l);
+                    l
+                },
+                None -> {
+                    fatalMsg("GC nursery radix leaf allocation failed\n");
+                    __rtPtrToCell(__rtIntToPtr(0))
+                },
+            },
+        };
+        let wi = ((b) >>> (24)) & (gcNurseryRadixL2Words() - 1);
+        let bi = ((b) >>> (gcNurseryShift())) & 63;
+        __rtIndex(leaf, wi) <- @__rtIndex(leaf, wi) | (1 << bi)
+    }
+}
+
+pub def nurseryTableRemoveLocked(n: Ptr): Void = {
+    let core = gcCore();
+    let b = @(nursHead(n).base);
+    let l1 = ((b) >>> (gcNurseryRadixL1Shift()));
+    if (uLt(l1, gcNurseryRadixL1Size())) {
+        let radix = @core.nursery_radix;
+        match @__rtIndex(radix, l1) {
+            Some(leaf) -> {
+                let wi = ((b) >>> (24)) & (gcNurseryRadixL2Words() - 1);
+                let bi = ((b) >>> (gcNurseryShift())) & 63;
+                __rtIndex(leaf, wi) <- @__rtIndex(leaf, wi) & (~(1 << bi))
+            },
+            None -> (),
+        }
+    };
+    ptrTableRemoveCoreLocked(
+        core.nursery_table, core.nursery_table_mask, core.nursery_count,
+        16, gcNurseryShift(), n
+    );
+    if (@core.nursery_count == 0) {
+        core.min_nursery_addr <- -1;
+        core.max_nursery_addr <- 0
+    }
+}
+
+pub def nurseryHasHole(n: Ptr): Bool = {
+    let lbits = nursLineBits(n);
+    let carry = cell 0;
+    let w = cell (gcNurseryFirstLineWord());
+    let found = cell false;
+    while (@w < gcNurseryLineWords() && !@found) {
+        let wi = @w;
+        let m0 = @__rtIndex(lbits, wi);
+        let m =
+            if (wi == gcNurseryFirstLineWord()) {
+                let skip = gcNurseryFirstLine() & 63;
+                if (skip > 0) m0 | ((1 << skip) - 1) else m0
+            } else m0;
+        let f = (~(m));
+        if (f == 0) {
+            carry <- 0;
+            w <- wi + 1
+        } else {
+            let hitCarry =
+                if (@carry > 0) {
+                    let loFree = if (m == 0) 64 else bitCtz64(m);
+                    @carry + loFree >= gcNurseryMinHoleLines()
+                } else false;
+            let r2 = f & ((f) >>> (1));
+            if (hitCarry || (r2 & ((r2) >>> (2))) != 0) {
+                found <- true
+            } else {
+                carry <- if (m == 0) 64 else bitClz64(m);
+                w <- wi + 1
+            }
+        }
+    };
+    @found
+}
+
+pub def drainFreeNurseriesLocked(keep: Int): Void = {
+    let core = gcCore();
+    let running = cell true;
+    while (@running && uGt(@core.free_nursery_count, keep)) {
+        match @core.free_nurseries {
+            None -> { running <- false },
+            Some(n) -> {
+                let t = nursTail(n);
+                let h = nursHead(n);
+                let m = nursMid(n);
+                core.free_nurseries <- @t.recycle_next;
+                core.free_nursery_count <- @core.free_nursery_count - 1;
+                let basePtr = __rtIntToPtr(@h.base);
+                let rawPtr = @m.raw_base;
+                c_vm_free_aligned(basePtr, rawPtr, gcNurserySize())
+            },
+        }
+    }
+}
+
+pub def nurseryAdvanceHoleLocal(n: Ptr, minBytes: Int): Bool = {
+    let h = nursHead(n);
+    let t = nursTail(n);
+    let lbits = nursLineBits(n);
+    let ml0 = ((minBytes + gcNurseryLineSize() - 1) >>> (gcNurseryLineShift()));
+    let minLines = if (uLt(ml0, gcNurseryMinHoleLines())) gcNurseryMinHoleLines() else ml0;
+    let line0 = nursScanLine(t);
+    let line = cell (if (line0 < gcNurseryFirstLine()) gcNurseryFirstLine() else line0);
+    let found = cell false;
+    while (@line < gcNurseryLines() && !@found) {
+        let w = ((@line) >>> (6));
+        let b = @line & 63;
+        let f = (((~(@__rtIndex(lbits, w)))) >>> (b));
+        if (f == 0) {
+            line <- (w + 1) << 6
+        } else {
+            let start = @line + bitCtz64(f);
+            line <- start;
+            let scanning = cell true;
+            while (@scanning && @line < gcNurseryLines()) {
+                let lw = ((@line) >>> (6));
+                let lb = @line & 63;
+                let live = ((@__rtIndex(lbits, lw)) >>> (lb));
+                if (live == 0) {
+                    line <- (lw + 1) << 6
+                } else {
+                    line <- @line + bitCtz64(live);
+                    scanning <- false
+                }
+            };
+            if (@line > gcNurseryLines()) { line <- gcNurseryLines() };
+            if (uGe(@line - start, minLines)) {
+                let base = @h.base;
+                h.cur <- base + (start << gcNurseryLineShift());
+                h.end <- base + (@line << gcNurseryLineShift());
+                nursSetScanLine(t, @line);
+                t.dirty_since_scan <- intToChar(1);
+                found <- true
+            }
+        }
+    };
+    if (!@found) {
+        nursSetScanLine(t, gcNurseryLines())
+    };
+    @found
+}
+
+pub def nurseryMarkDirtyLocked(n: Ptr): Void = {
+    let core = gcCore();
+    let t = nursTail(n);
+    if ((charToInt(@t.in_dirty_list) & 255) == 0) {
+        t.in_dirty_list <- intToChar(1);
+        t.dirty_next <- @core.dirty_nurseries;
+        core.dirty_nurseries <- Some(n)
+    }
+}
+
+pub def nurseryCommitCleanLocked(n: Ptr): Void = {
+    let core = gcCore();
+    let t = nursTail(n);
+    t.dirty_since_scan <- intToChar(0);
+    let lb = i32ToInt(@t.live_bytes) & maskU32();
+    core.clean_nursery_live_bytes <- @core.clean_nursery_live_bytes + lb;
+    if ((charToInt(@t.is_noscan) & 255) == 0) {
+        core.clean_nursery_scannable_bytes <- @core.clean_nursery_scannable_bytes + lb
+    };
+    if ((charToInt(@t.recyclable) & 255) != 0) {
+        nursSetScanLine(t, gcNurseryFirstLine());
+        if (uLt(lb, ((gcNurseryDataBytes()) >>> (1)))) {
+            t.recycle_next <- @core.recyclable_low_util;
+            core.recyclable_low_util <- Some(n)
+        } else {
+            t.recycle_next <- @core.recyclable_high_util;
+            core.recyclable_high_util <- Some(n)
+        }
+    } else {
+        nursSetScanLine(t, gcNurseryLines());
+        core.clean_nursery_retired_bytes <- @core.clean_nursery_retired_bytes + gcNurserySize()
+    }
+}
+
+pub def allocNurseryCommonLocked(forEvac: Bool): Option Ptr = {
+    let core = gcCore();
+    let nOpt: Cell (Option Ptr) = __rtAlloca();
+    nOpt <- None;
+    match @core.free_nurseries {
+        Some(n) -> {
+            let t = nursTail(n);
+            core.free_nurseries <- @t.recycle_next;
+            core.free_nursery_count <- @core.free_nursery_count - 1;
+            t.recycle_next <- None;
+            let bmapCount = gcNurseryBmapWords() - gcNurseryFirstBmapWord();
+            let _ = c_memset(__rtCellToPtr(__rtIndex(nursAllocBits(n), gcNurseryFirstBmapWord())), 0i32, bmapCount * 8);
+            let _ = c_memset(__rtCellToPtr(__rtIndex(nursMarkBits(n), gcNurseryFirstBmapWord())), 0i32, bmapCount * 8);
+            let lineCount = gcNurseryLineWords() - gcNurseryFirstLineWord();
+            let _ = c_memset(__rtCellToPtr(__rtIndex(nursLineBits(n), gcNurseryFirstLineWord())), 0i32, lineCount * 8);
+            nOpt <- Some(n)
+        },
+        None -> {
+            let rawOut: Cell (Option Ptr) = __rtAlloca();
+            rawOut <- None;
+            match c_vm_alloc_aligned(gcNurserySize(), gcNurserySize(), rawOut) {
+                None -> (),
+                Some(alignedPtr) -> {
+                    let h = nursHead(alignedPtr);
+                    let m = nursMid(alignedPtr);
+                    h.base <- __rtPtrToInt(alignedPtr);
+                    m.raw_base <- @rawOut;
+                    nOpt <- Some(alignedPtr)
+                },
+            }
+        },
+    };
+    match @nOpt {
+        None -> None,
+        Some(n) -> {
+            let h = nursHead(n);
+            let m = nursMid(n);
+            let t = nursTail(n);
+            let aligned = @h.base;
+            h.cur <- aligned + gcNurseryDataOff();
+            h.end <- aligned + gcNurserySize();
+            m.live_count <- 0i32;
+            t.live_bytes <- 0i32;
+            nursSetScanLine(t, gcNurseryLines());
+            t.any_marked <- intToChar(if (forEvac) 1 else 0);
+            t.is_noscan <- intToChar(0);
+            m.owned <- intToChar(if (forEvac) 0 else 1);
+            t.recyclable <- intToChar(0);
+            t.dirty_since_scan <- intToChar(if (forEvac) 0 else 1);
+            t.needs_sweep <- intToChar(0);
+            t.in_dirty_list <- intToChar(0);
+            t.pinned <- intToChar(0);
+            t.evacuating <- intToChar(0);
+            t.dirty_next <- None;
+            t.recycle_next <- None;
+            m.prev <- None;
+            let oldHead = @core.nurseries_head;
+            m.next <- oldHead;
+            match oldHead {
+                Some(oh) -> { nursMid(oh).prev <- Some(n) },
+                None -> (),
+            };
+            core.nurseries_head <- Some(n);
+            nurseryTableInsertLocked(n);
+            if (!forEvac) {
+                nurseryMarkDirtyLocked(n);
+                core.bytes_alloc_since_gc <- uBudgetAdd(@core.bytes_alloc_since_gc, gcNurseryDataBytes())
+            };
+            Some(n)
+        },
+    }
+}
+
+pub def drainPendingUnmapSyncLocked(): Void = {
+    let core = gcCore();
+    let cur: Cell (Option Ptr) = __rtAlloca();
+    cur <- @core.pending_unmap_nurseries;
+    __rtAtomicStore(core.pending_unmap_nurseries, None, ordRelease());
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            None -> { done <- true },
+            Some(n) -> {
+                let nxt = @(nursTail(n).recycle_next);
+                let basePtr = __rtIntToPtr(@(nursHead(n).base));
+                let rawPtr = @(nursMid(n).raw_base);
+                c_vm_free_aligned(basePtr, rawPtr, gcNurserySize());
+                cur <- nxt
+            },
+        }
+    }
+}
+
+// ============================================================================
+// 6. Large Object Table, Span Cache & Interior Binary Search
+// ============================================================================
+
+pub def largeTableInsertLocked(obj: Cell GcLarge): Void = {
+    let core = gcCore();
+    ptrTableInsertCoreLocked(
+        core.large_table, core.large_table_cap, core.large_table_mask, core.large_count,
+        32, 4, 256, "GC large table allocation failed\n", __rtCellToPtr(obj)
+    );
+    let pp = @obj.payload_ptr;
+    let pend = pp + @obj.payload_words * wordSize();
+    if (uLt(pp, @core.min_large_addr)) { core.min_large_addr <- pp };
+    if (uGt(pend, @core.max_large_addr)) { core.max_large_addr <- pend }
+}
+
+pub def largeTableRemoveLocked(obj: Cell GcLarge): Void = {
+    let core = gcCore();
+    ptrTableRemoveCoreLocked(
+        core.large_table, core.large_table_mask, core.large_count,
+        32, 4, __rtCellToPtr(obj)
+    )
+}
+
+pub def drainLargeCacheLocked(): Void = {
+    let core = gcCore();
+    let buckets = @core.large_cache_buckets;
+    let b = cell 0;
+    while (@b < largeCacheBuckets()) {
+        let bi = @b;
+        let msz = (bi + 1) * gcPageSize();
+        let slot = __rtIndex(buckets, bi);
+        let cur: Cell (Option Ptr) = __rtAlloca();
+        cur <- @slot;
+        slot <- None;
+        let done = cell false;
+        while (!@done) {
+            match @cur {
+                None -> { done <- true },
+                Some(p) -> {
+                    let nextSlot: Cell (Option Ptr) = __rtPtrToCell(p);
+                    let nxt = @nextSlot;
+                    c_vm_free_pages(p, msz);
+                    cur <- nxt
+                },
+            }
+        };
+        b <- bi + 1
+    };
+    core.large_cache_bytes <- 0
+}
+
+pub def swapLargeRange(arr: Cell GcLargeRange, i: Int, j: Int): Void = {
+    let ri = __rtIndex(arr, i);
+    let rj = __rtIndex(arr, j);
+    let s = @ri.start;
+    let e = @ri.end;
+    let o = @ri.obj;
+    ri.start <- @rj.start;
+    ri.end <- @rj.end;
+    ri.obj <- @rj.obj;
+    rj.start <- s;
+    rj.end <- e;
+    rj.obj <- o
+}
+
+pub def siftDownLargeRange(arr: Cell GcLargeRange, rootInit: Int, count: Int): Void = {
+    let root = cell rootInit;
+    let done = cell false;
+    let best: Cell Int = __rtAlloca();
+    while (!@done) {
+        let left = @root * 2 + 1;
+        if (left >= count) {
+            done <- true
+        } else {
+            best <- @root;
+            if (uGt(@(__rtIndex(arr, left).start), @(__rtIndex(arr, @best).start))) {
+                best <- left
+            };
+            let right = left + 1;
+            if (right < count && uGt(@(__rtIndex(arr, right).start), @(__rtIndex(arr, @best).start))) {
+                best <- right
+            };
+            if (@best == @root) {
+                done <- true
+            } else {
+                swapLargeRange(arr, @root, @best);
+                root <- @best
+            }
+        }
+    }
+}
+
+pub def sortLargeRanges(arr: Cell GcLargeRange, n: Int): Void =
+    if (n > 1) {
+        let start = cell (n / 2 - 1);
+        while (@start >= 0) {
+            siftDownLargeRange(arr, @start, n);
+            start <- @start - 1
+        };
+        let end = cell (n - 1);
+        while (@end > 0) {
+            swapLargeRange(arr, 0, @end);
+            siftDownLargeRange(arr, 0, @end);
+            end <- @end - 1
+        }
+    }
+
+pub def linearFindLargeInteriorLocked(core: Cell GcCoreState, candidate: Int): Option (Cell GcLarge) = {
+    let cur: Cell (Option (Cell GcLarge)) = __rtAlloca();
+    cur <- @core.large_head;
+    let res: Cell (Option (Cell GcLarge)) = __rtAlloca();
+    res <- None;
+    let walking = cell true;
+    while (@walking) {
+        match @cur {
+            None -> { walking <- false },
+            Some(lo) -> {
+                let pp = @lo.payload_ptr;
+                let pend = pp + @lo.payload_words * wordSize();
+                if (uGe(candidate, pp) && uLt(candidate, pend)) {
+                    res <- Some(lo);
+                    walking <- false
+                } else {
+                    cur <- @lo.next
+                }
+            },
+        }
+    };
+    @res
+}
+
+pub def findLargeObjInteriorLocked(
+    candidate: Int
+): Option (Cell GcLarge) = {
+    let core = gcCore();
+    let cnt = @core.large_count;
+    if (uLe(cnt, 8)) {
+        linearFindLargeInteriorLocked(core, candidate)
+    } else {
+        let ready: Cell Bool = __rtAlloca();
+        ready <- (@core.large_ranges_ready != 0i32);
+        if (!@ready) {
+            let needAlloc = uLt(@core.large_ranges_cap, cnt);
+            let allocOk: Cell Bool = __rtAlloca();
+            allocOk <- true;
+            if (needAlloc) {
+                let ncap = cnt + ((cnt) >>> (1)) + 16;
+                let curPtr: Option Ptr = match @core.large_ranges {
+                    Some(r) -> Some(__rtCellToPtr(r)),
+                    None -> None,
+                };
+                match c_realloc(curPtr, ncap * 24) {
+                    None -> { allocOk <- false },
+                    Some(nrRaw) -> {
+                        core.large_ranges <- Some(__rtPtrToCell(nrRaw));
+                        core.large_ranges_cap <- ncap
+                    },
+                }
+            };
+            if (@allocOk) {
+                match @core.large_ranges {
+                    Some(arr) -> {
+                        let cur: Cell (Option (Cell GcLarge)) = __rtAlloca();
+                        cur <- @core.large_head;
+                        let n = cell 0;
+                        let walking = cell true;
+                        while (@walking) {
+                            match @cur {
+                                None -> { walking <- false },
+                                Some(lo) -> {
+                                    let idx = @n;
+                                    let slot = __rtIndex(arr, idx);
+                                    let pp = @lo.payload_ptr;
+                                    slot.start <- pp;
+                                    slot.end <- pp + @lo.payload_words * wordSize();
+                                    slot.obj <- lo;
+                                    n <- idx + 1;
+                                    cur <- @lo.next
+                                },
+                            }
+                        };
+                        sortLargeRanges(arr, @n);
+                        core.large_ranges_len <- @n;
+                        core.large_ranges_ready <- 1i32;
+                        ready <- true
+                    },
+                    None -> (),
+                }
+            }
+        };
+        if (!@ready) {
+            linearFindLargeInteriorLocked(core, candidate)
+        } else match @core.large_ranges {
+            None -> None,
+            Some(arr) -> {
+                let lo: Cell Int = __rtAlloca();
+                lo <- 0;
+                let hi: Cell Int = __rtAlloca();
+                hi <- @core.large_ranges_len;
+                while (uLt(@lo, @hi)) {
+                    let mid = @lo + ((@hi - @lo) >>> (1));
+                    if (uLe(@(__rtIndex(arr, mid).start), candidate)) {
+                        lo <- mid + 1
+                    } else {
+                        hi <- mid
+                    }
+                };
+                if (uGt(@lo, 0)) {
+                    let r = __rtIndex(arr, @lo - 1);
+                    if (uGe(candidate, @r.start) && uLt(candidate, @r.end)) Some(@r.obj)
+                    else None
+                } else None
+            },
+        }
+    }
+}
+
+// ============================================================================
+// 7. Inline Heap Membership Lookups (used by Write Barrier slow path)
+// ============================================================================
+
+pub def findNursery(core: Cell GcCoreState, addr: Int): Option Ptr =
+    if (@core.nursery_count == 0 || uLt(addr, @core.min_nursery_addr) || uGe(addr, @core.max_nursery_addr)) None
+    else {
+        let l1 = ((addr) >>> (gcNurseryRadixL1Shift()));
+        if (uLt(l1, gcNurseryRadixL1Size())) {
+            let radix = @core.nursery_radix;
+            match @__rtIndex(radix, l1) {
+                Some(leaf) -> {
+                    let wi = ((addr) >>> (24)) & (gcNurseryRadixL2Words() - 1);
+                    let bi = ((addr) >>> (gcNurseryShift())) & 63;
+                    if ((@__rtIndex(leaf, wi) & (1 << bi)) != 0)
+                        Some(__rtIntToPtr(addr & (~(gcNurserySize() - 1))))
+                    else None
+                },
+                None -> None,
+            }
+        } else match @core.nursery_table {
+            None -> None,
+            Some(tbl) -> {
+                let nbase = addr & (~(gcNurserySize() - 1));
+                let mask = @core.nursery_table_mask;
+                let h: Cell Int = __rtAlloca();
+                h <- ptrHash(nbase, gcNurseryShift(), mask);
+                let res: Cell (Option Ptr) = __rtAlloca();
+                res <- None;
+                let probing: Cell Bool = __rtAlloca();
+                probing <- true;
+                while (@probing) {
+                    match @__rtIndex(tbl, @h) {
+                        None -> { probing <- false },
+                        Some(n) ->
+                            if (__rtPtrToInt(n) == nbase) {
+                                res <- Some(n);
+                                probing <- false
+                            } else {
+                                h <- (@h + 1) & mask
+                            },
+                    }
+                };
+                @res
+            },
+        }
+    }
+
+pub def findChunk(core: Cell GcCoreState, addr: Int): Option (Cell GcChunk) =
+    if (uLt(addr, @core.min_chunk_addr) || uGe(addr, @core.max_chunk_addr)) None
+    else {
+        let cbase = addr & (~(gcChunkSize() - 1));
+        match @core.chunk_bitset {
+            Some(bs) ->
+                if (uGe(cbase, @core.chunk_bitset_base)) {
+                    let idx = ((cbase - @core.chunk_bitset_base) >>> (gcChunkShift()));
+                    if (uLt(idx, @core.chunk_bitset_bits)) {
+                        let wi = ((idx) >>> (6));
+                        if ((@__rtIndex(bs, wi) & (1 << (idx & 63))) != 0)
+                            Some(__rtPtrToCell(__rtIntToPtr(cbase)))
+                        else None
+                    } else None
+                } else None,
+            None -> match @core.chunk_table {
+                None -> None,
+                Some(tbl) -> {
+                    let mask = @core.chunk_table_mask;
+                    let h: Cell Int = __rtAlloca();
+                    h <- ptrHash(cbase, gcChunkShift(), mask);
+                    let res: Cell (Option (Cell GcChunk)) = __rtAlloca();
+                    res <- None;
+                    let probing: Cell Bool = __rtAlloca();
+                    probing <- true;
+                    while (@probing) {
+                        match @__rtIndex(tbl, @h) {
+                            None -> { probing <- false },
+                            Some(c) ->
+                                if (__rtPtrToInt(c) == cbase) {
+                                    res <- Some(__rtPtrToCell(c));
+                                    probing <- false
+                                } else {
+                                    h <- (@h + 1) & mask
+                                },
+                        }
+                    };
+                    @res
+                },
+            },
+        }
+    }
+
+pub def findLargeObj(core: Cell GcCoreState, payloadPtr: Int): Option (Cell GcLarge) =
+    if (@core.large_count == 0
+        || (payloadPtr & (gcMinOsPageSize() - 1)) != gcLargeHdrOffset()
+        || uLt(payloadPtr, @core.min_large_addr)
+        || uGe(payloadPtr, @core.max_large_addr)) None
+    else match @core.large_table {
+        None -> None,
+        Some(tbl) -> {
+            let mask = @core.large_table_mask;
+            let h: Cell Int = __rtAlloca();
+            h <- ptrHash(payloadPtr, 4, mask);
+            let res: Cell (Option (Cell GcLarge)) = __rtAlloca();
+            res <- None;
+            let probing: Cell Bool = __rtAlloca();
+            probing <- true;
+            while (@probing) {
+                match @__rtIndex(tbl, @h) {
+                    None -> { probing <- false },
+                    Some(objPtr) -> {
+                        let lo: Cell GcLarge = __rtPtrToCell(objPtr);
+                        if (@lo.payload_ptr == payloadPtr) {
+                            res <- Some(lo);
+                            probing <- false
+                        } else {
+                            h <- (@h + 1) & mask
+                        }
+                    },
+                }
+            };
+            @res
+        },
+    }
+
+
+// ============================================================================
+// Direct Heap Pin, Mark Query & Lifecycle Helpers
+// ============================================================================
+
+pub def pinNurseryForPtr(addr: Int): Void = {
+    let core = gcCore();
+    match findNursery(core, addr) {
+        None -> (),
+        Some(n) -> {
+            let t = nursTail(n);
+            if ((charToInt(__rtAtomicLoad(t.pinned, ordRelaxed())) & 255) == 0) {
+                __rtAtomicStore(t.pinned, intToChar(1), ordRelaxed())
+            }
+        },
+    }
+}
+
+pub def isObjMarkedAddr(addr: Int): Bool =
+    if (addr == 0 || (addr & (wordSize() - 1)) != 0) false
+    else {
+        let core = gcCore();
+        match findNursery(core, addr) {
+            Some(n) -> {
+                let base = @nursHead(n).base;
+                let hdrAddr = addr - headerSize();
+                if (uLt(hdrAddr, base + gcNurseryDataOff()) || uGe(hdrAddr, base + gcNurserySize())) false
+                else {
+                    let slot = (hdrAddr - base) >>> 3;
+                    (@__rtIndex(nursMarkBits(n), slot >>> 6) & (1 << (slot & 63))) != 0
+                }
+            },
+            None -> match findChunk(core, addr) {
+                Some(ch) -> {
+                    let pidx = (addr - @ch.base) >>> gcPageShift();
+                    if (uLt(pidx, @ch.first_data_page)) false
+                    else {
+                        let page = chunkPageAt(ch, pidx);
+                        if ((charToInt(@page.state) & 255) != gcPageInuse()) false
+                        else {
+                            let hdrAddr = addr - headerSize();
+                            let pbase = @page.base;
+                            if (uLt(hdrAddr, pbase)) false
+                            else {
+                                let off = hdrAddr - pbase;
+                                let slotSz = pageSlotSize(page);
+                                let slotIdx = uDivPos(off, slotSz);
+                                if (slotIdx * slotSz != off) false
+                                else (@__rtIndex(pageMarkBits(page), slotIdx >>> 6) & (1 << (slotIdx & 63))) != 0
+                            }
+                        }
+                    }
+                },
+                None -> match findLargeObj(core, addr) {
+                    Some(lo) -> (charToInt(@lo.marked) & 255) != 0,
+                    None -> false,
+                },
+            },
+        }
+    }
+
+pub def vetoConcMarkForLegacy(): Void = {
+    let core = gcCore();
+    if (__rtAtomicLoad(core.gc_legacy_drained, ordAcquire()) == 0i32) {
+        gcLock();
+        __rtAtomicStore(core.gc_legacy_module_seen, 1i32, ordRelease());
+        let running = @core.conc_mark_running != 0i32;
+        if (!running) {
+            __rtAtomicStore(core.gc_legacy_drained, 1i32, ordRelease());
+            gcUnlock()
+        } else {
+            gcUnlock();
+            c_gc_collect_major();
+            gcLock();
+            if (@core.conc_mark_running == 0i32) {
+                __rtAtomicStore(core.gc_legacy_drained, 1i32, ordRelease())
+            };
+            gcUnlock()
+        }
+    }
+}
+
+pub def enableConcMarkFast(): Void = {
+    let core = gcCore();
+    if (__rtAtomicLoad(core.gc_conc_mark_enabled, ordRelaxed()) == 0i32) {
+        gcLock();
+        __rtAtomicStore(core.gc_conc_mark_enabled, 1i32, ordRelease());
+        gcUnlock()
+    }
+}
+
+pub def retireThreadOnDetachLocked(
+    thr: Ptr
+): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    let nslot = threadNurserySlot(thr);
+    match @nslot {
+        Some(n) -> {
+            nursMid(n).owned <- intToChar(0);
+            nslot <- None
+        },
+        None -> (),
+    };
+    let tm = threadMeta(thr);
+    match @tm.stress_nursery {
+        Some(sn) -> {
+            nursMid(sn).owned <- intToChar(0);
+            tm.stress_nursery <- None
+        },
+        None -> (),
+    };
+    retireThreadLocalPagesLocked(thr);
+    let la = @tm.local_alloc_bytes;
+    if (uGt(la, 0)) {
+        core.bytes_alloc_since_gc <- uBudgetAdd(@core.bytes_alloc_since_gc, la);
+        tm.local_alloc_bytes <- 0
+    };
+    let rlen = @tm.remset_len;
+    if (uGt(rlen, 0)) {
+        match @tm.remset {
+            Some(rs) -> {
+                let need = @ms.orphan_remset_len + rlen;
+                if (uGt(need, @ms.orphan_remset_cap)) {
+                    let ncap: Cell Int = __rtAlloca();
+                    ncap <- if (@ms.orphan_remset_cap == 0) 256 else @ms.orphan_remset_cap;
+                    while (uLt(@ncap, need)) {
+                        ncap <- @ncap * 2
+                    };
+                    let oldPtr: Option Ptr = match @ms.orphan_remset {
+                        Some(p) -> Some(__rtCellToPtr(p)),
+                        None -> None,
+                    };
+                    match c_realloc(oldPtr, @ncap * 8) {
+                        None -> c_abort(),
+                        Some(nb) -> {
+                            ms.orphan_remset <- Some(__rtPtrToCell(nb));
+                            ms.orphan_remset_cap <- @ncap
+                        },
+                    }
+                };
+                match @ms.orphan_remset {
+                    Some(ors) -> {
+                        let _ = c_memcpy(__rtCellToPtr(__rtIndex(ors, @ms.orphan_remset_len)), __rtCellToPtr(rs), rlen * 8);
+                        ms.orphan_remset_len <- need
+                    },
+                    None -> (),
+                }
+            },
+            None -> (),
+        }
+    }
+}
+
+pub def addExternalAllocLocked(
+    externalBytes: Int
+): Int32 = {
+    let core = gcCore();
+    core.bytes_alloc_since_gc <- uBudgetAdd(@core.bytes_alloc_since_gc, externalBytes);
+    if (uGe(@core.bytes_alloc_since_gc, @core.gc_threshold_bytes) && @gStwInProgress() == 0i32) 1i32
+    else 0i32
+}
+

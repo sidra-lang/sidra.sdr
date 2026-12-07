@@ -36,15 +36,10 @@ ASAN_FLAGS="-fsanitize=address,undefined -fsanitize-address-use-after-return=nev
 TSAN_FLAGS="-fsanitize=thread -fno-sanitize-recover=all"
 
 echo "[1/5] Building runtime with ASan + UBSan..."
-"$SIDRA_BIN" --freestanding -e runtime/base.sdr -o "$TMP_DIR/rt_base.ll"
-"$SIDRA_BIN" --freestanding -e runtime/conc.sdr -o "$TMP_DIR/rt_conc.ll"
-"$SIDRA_BIN" --freestanding -e runtime/gc_aux.sdr -o "$TMP_DIR/rt_gc_aux.ll"
-"$SIDRA_BIN" --freestanding -e runtime/gc.sdr -o "$TMP_DIR/rt_gc.ll"
-for mod in base conc gc_aux gc; do
-    sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/rt_${mod}.ll" \
-        > "$TMP_DIR/rt_${mod}_asan.ll"
-    "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_asan.ll" -o "$TMP_DIR/asan_${mod}.o"
-done
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$TMP_DIR/rt_runtime.ll"
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/rt_runtime.ll" \
+    > "$TMP_DIR/rt_runtime_asan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_runtime_asan.ll" -o "$TMP_DIR/asan_runtime.o"
 for src in runtime/sdr_sys.c; do
     obj="$TMP_DIR/asan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $ASAN_FLAGS -c "$src" -o "$obj"
@@ -52,11 +47,9 @@ done
 ar rcs "$TMP_DIR/libsidra_rt_asan.a" "$TMP_DIR"/asan_*.o
 
 echo "[2/5] Building runtime with TSan..."
-for mod in base conc gc_aux gc; do
-    sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/rt_${mod}.ll" \
-        > "$TMP_DIR/rt_${mod}_tsan.ll"
-    "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_tsan.ll" -o "$TMP_DIR/tsan_${mod}.o"
-done
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/rt_runtime.ll" \
+    > "$TMP_DIR/rt_runtime_tsan.ll"
+"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_runtime_tsan.ll" -o "$TMP_DIR/tsan_runtime.o"
 for src in runtime/sdr_sys.c; do
     obj="$TMP_DIR/tsan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $TSAN_FLAGS -c "$src" -o "$obj"

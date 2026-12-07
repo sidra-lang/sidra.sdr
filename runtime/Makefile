@@ -7,18 +7,13 @@ CFLAGS = -c -O2 -Wall
 IR_CFLAGS = -c -O2 -Wno-override-module -x ir
 DEBUG_FLAGS = -D__DEBUG
 SIDRA ?= ../build/sidra2
-BASE_SEED ?= ../bootstrap/stage0_base.ll.xz
-CONC_SEED ?= ../bootstrap/stage0_conc.ll.xz
-GC_AUX_SEED ?= ../bootstrap/stage0_gc_aux.ll.xz
-GC_SEED ?= ../bootstrap/stage0_gc.ll.xz
-BASE_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(BASE_SEED))
-CONC_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(CONC_SEED))
-GC_AUX_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(GC_AUX_SEED))
-GC_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(GC_SEED))
+RUNTIME_SEED ?= ../bootstrap/stage0_runtime.ll.xz
+RUNTIME_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(RUNTIME_SEED))
+RUNTIME_SRCS := $(wildcard src/*.sdr)
 
 # Source files
-SRCS = base.sdr conc.sdr gc_aux.sdr gc.sdr sdr_sys.c
-OBJS = base.o conc.o gc_aux.o gc.o sdr_sys.o
+SRCS = $(RUNTIME_SRCS) sdr_sys.c
+OBJS = runtime_sdr.o sdr_sys.o
 
 # Output directory (project root)
 OUT_DIR = ../..
@@ -27,33 +22,12 @@ OUT_DIR = ../..
 
 all: $(OUT_DIR)/runtime.o
 
-# Emit freestanding IR from pure Sidra runtime modules (fallback to bootstrap seeds if sidra2 is absent)
-base.ll: base.sdr $(BASE_DEP)
+# Emit freestanding IR from the unified pure Sidra runtime package (fallback to bootstrap seed if sidra2 is absent)
+runtime_sdr.ll: $(RUNTIME_SRCS) $(RUNTIME_DEP)
 	@if [ -x "$(SIDRA)" ]; then \
-		"$(SIDRA)" --freestanding -e base.sdr -o $@; \
+		"$(SIDRA)" --freestanding --no-project --src-root src -e src/runtime.sdr -o $@; \
 	else \
-		xz -dc "$(BASE_SEED)" > $@; \
-	fi
-
-conc.ll: conc.sdr $(CONC_DEP)
-	@if [ -x "$(SIDRA)" ]; then \
-		"$(SIDRA)" --freestanding -e conc.sdr -o $@; \
-	else \
-		xz -dc "$(CONC_SEED)" > $@; \
-	fi
-
-gc_aux.ll: gc_aux.sdr $(GC_AUX_DEP)
-	@if [ -x "$(SIDRA)" ]; then \
-		"$(SIDRA)" --freestanding -e gc_aux.sdr -o $@; \
-	else \
-		xz -dc "$(GC_AUX_SEED)" > $@; \
-	fi
-
-gc.ll: gc.sdr $(GC_DEP)
-	@if [ -x "$(SIDRA)" ]; then \
-		"$(SIDRA)" --freestanding -e gc.sdr -o $@; \
-	else \
-		xz -dc "$(GC_SEED)" > $@; \
+		xz -dc "$(RUNTIME_SEED)" > $@; \
 	fi
 
 %.o: %.ll
@@ -71,4 +45,4 @@ debug: CFLAGS += $(DEBUG_FLAGS)
 debug: clean all
 
 clean:
-	rm -f base.ll conc.ll gc_aux.ll gc.ll $(OBJS) $(OUT_DIR)/runtime.o
+	rm -f runtime_sdr.ll $(OBJS) $(OUT_DIR)/runtime.o

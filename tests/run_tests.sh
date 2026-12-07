@@ -24712,9 +24712,11 @@ int main(void) {
     return 0;
 }
 EOF
-"$SIDRA_BIN" --freestanding -e runtime/base.sdr -o "$T89_DIR/base_win_test.ll"
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/base.sdr -o "$T89_DIR/base_win_test.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T89_DIR/base_win_test.ll" -x c "$T89_DIR/win_crlf_drv.c" -o "$T89_DIR/t89_win_crlf$EXE_EXT"
 assert_eq "t89_win_crlf_body" "610d0a620d0a" "$("$T89_DIR/t89_win_crlf$EXE_EXT")"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T89_DIR/base_win_test.ll" -x c "$T89_DIR/win_crlf_drv.c" -o "$T89_DIR/t89_win_crlf_o0$EXE_EXT"
+assert_eq "t89_win_crlf_body_o0" "610d0a620d0a" "$("$T89_DIR/t89_win_crlf_o0$EXE_EXT")"
 
 # 89n. `panic("oops")` in `--freestanding -e` emits valid LLVM IR with `@sdr_panic_len` declaration
 cat > "$T89_DIR/panic_fs.sdr" << 'EOF'
@@ -25151,9 +25153,9 @@ for pair in \
     fi
 done
 
-# 89ac. `runtime/gc_aux.sdr` compiles cleanly in both normal and `-g` freestanding modes
-"$SIDRA_BIN" --freestanding -g -e runtime/gc_aux.sdr -o "$T89_DIR/gc_aux_dbg.ll"
-"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/gc_aux_dbg.ll" -o "$T89_DIR/gc_aux_dbg.o"
+# 89ac. `runtime/src/base.sdr` compiles cleanly in standalone `-g` freestanding mode
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -g -e runtime/src/base.sdr -o "$T89_DIR/base_dbg.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/base_dbg.ll" -o "$T89_DIR/base_dbg.o"
 
 # 89ad. Phase 3B `runtime/gc_aux.sdr`: scoped_ptr_arrays, scanned_regions, global roots, globals_init_once, thread/host/blocking/idle protocol
 cat > "$T89_DIR/gc_aux_p3b.c" << 'EOF'
@@ -25793,14 +25795,14 @@ if [ "$IS_WIN" = "1" ]; then
     T89_SYS_CFLAGS="-D_CRT_SECURE_NO_WARNINGS"
 fi
 "$CC" $HOST_CC_TARGET $T89_SYS_CFLAGS -O0 -Iruntime/include -c runtime/sdr_sys.c -o "$T89_DIR/sdr_sys_o0.o"
-"$SIDRA_BIN" --freestanding -e runtime/gc.sdr -o "$T89_DIR/gc_o0.ll"
-"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir -c "$T89_DIR/gc_o0.ll" -o "$T89_DIR/gc_o0.o"
-"$CC" $HOST_CC_TARGET -O0 -Iruntime/include "$T89_DIR/gc_init_o0.c" "$T89_DIR/sdr_sys_o0.o" "$T89_DIR/gc_o0.o" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_init_o0$EXE_EXT"
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$T89_DIR/runtime_o0.ll"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir -c "$T89_DIR/runtime_o0.ll" -o "$T89_DIR/runtime_o0.o"
+"$CC" $HOST_CC_TARGET -O0 -Iruntime/include "$T89_DIR/gc_init_o0.c" "$T89_DIR/sdr_sys_o0.o" "$T89_DIR/runtime_o0.o" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_init_o0$EXE_EXT"
 assert_eq "t89_gc_init_o0" "GC_INIT_O0_OK" "$(SIDRA_GC_POISON=1 "$T89_DIR/t89_gc_init_o0$EXE_EXT")"
 
-# 89ag. `runtime/gc.sdr` compiles cleanly in `-g` freestanding mode
-"$SIDRA_BIN" --freestanding -g -e runtime/gc.sdr -o "$T89_DIR/gc_dbg.ll"
-"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/gc_dbg.ll" -o "$T89_DIR/gc_dbg.o"
+# 89ag. Unified `runtime/src/runtime.sdr` package compiles cleanly in `-g` freestanding mode
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -g -e runtime/src/runtime.sdr -o "$T89_DIR/runtime_dbg.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/runtime_dbg.ll" -o "$T89_DIR/runtime_dbg.o"
 
 # 89ah. Phase 3D regression: pure Sidra collector stats (SIDRA_GC_STATS=2), Immix evacuation, incremental & concurrent mark
 cat > "$T89_DIR/t89_p3d_collector.c" << 'EOF'
