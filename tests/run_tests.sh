@@ -25818,6 +25818,34 @@ EOF
 SIDRA_JOBS=1 "$SIDRA_BIN" check --no-cache "$T91_DIR/r5_extern_literal.sdr" > /dev/null
 SIDRA_JOBS=4 "$SIDRA_BIN" check --no-cache "$T91_DIR/r5_extern_literal.sdr" > /dev/null
 
+# 91o. Astra R6 duplicate top-level ItForm identifier parity (conflicting sigs & same-sig non-exhaustive match)
+cat > "$T91_DIR/r6_duplicate_def.sdr" << 'EOF'
+use std.str.intToStr
+def choose(x: Int): Int = x
+def choose(x: Bool): Bool = x
+def main(): Void = printLn(intToStr(1))
+EOF
+cat > "$T91_DIR/r6_duplicate_same_type.sdr" << 'EOF'
+use std.str.intToStr
+data Color { Red, Blue }
+def choose(x: Color): Int = match x { Red -> 1 }
+def choose(x: Color): Int = match x { Red -> 1, Blue -> 2 }
+def main(): Void = printLn(intToStr(1))
+EOF
+for dup_name in r6_duplicate_def r6_duplicate_same_type; do
+    set +e
+    T91O_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/${dup_name}.sdr" 2>&1)"
+    T91O_J1_RC=$?
+    T91O_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/${dup_name}.sdr" 2>&1)"
+    T91O_J4_RC=$?
+    set -e
+    if [ "$T91O_J1_RC" -eq 0 ] || [ "$T91O_J4_RC" -eq 0 ]; then
+        echo "FAIL [t91o_${dup_name}]: duplicate top-level defs must fail in both j=1 and j=4 (j1=$T91O_J1_RC, j4=$T91O_J4_RC)" >&2
+        exit 1
+    fi
+    assert_eq "t91o_${dup_name}_json_parity" "$T91O_J1" "$T91O_J4"
+done
+
 echo "PASS [p44_parallel_infer_core_escape]: byte-identical IR, deterministic warnings/errors, forward/self placeholder, late named-tyvar parity, warm cache, occurs-check & rigid soundness verified"
 PASS=$((PASS + 1))
 
