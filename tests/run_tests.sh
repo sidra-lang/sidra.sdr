@@ -22574,6 +22574,31 @@ EOF
 "$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_fd_ok$EXE_EXT" "$T89_ROOT/p43_fundep_readonly_ok.sdr"
 assert_eq "p43_fundep_readonly_ok" "ok" "$("$T89_ROOT/p43_fd_ok$EXE_EXT")"
 
+# Astra R4 regressions: annotated def rigid type param `a` must save/restore any outer `tsNamed["a"]`
+cat > "$T89_ROOT/p43_named_scope_bad.sdr" << 'EOF'
+concept Fd k v | k -> v { def proj(x: k): v }
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def getter() = later
+def observe(): Int = { let _tmp: a = 42; getter() }
+def (Fd k a, Fd k Int) => castAt(key: k, x: a): Int = x
+def later = true
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_named_scope_bad.sdr" >"$T89_ROOT/p43_named_scope_bad.out" 2>&1; then
+    echo "FAIL [p43_named_scope_bad]: expected type error (Bool vs Int)" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_named_scope_ok.sdr" << 'EOF'
+concept Fd k v | k -> v { def proj(x: k): v }
+def pin: Int -> Void = x -> { let _tmp: a = later; () }
+def getter() = later
+def observe(): Int = { let _tmp: a = 42; getter() }
+def (Fd k a, Fd k Int) => castAt(key: k, x: a): Int = x
+def later = 42
+def main(): Void = ()
+EOF
+"$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_named_scope_ok.sdr" >/dev/null
+
 cat > "$T89_ROOT/p43_ctor_expected.sdr" << 'EOF'
 use std.str.{intToStr}
 
