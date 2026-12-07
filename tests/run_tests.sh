@@ -23591,6 +23591,50 @@ EOF
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r9_triple_aaa$EXE_EXT" "$T89_ROOT/p43_r9_triple_aaa.sdr"
 assert_eq "p43_r9_triple_aaa_native" "ok" "$("$T89_ROOT/p43_r9_triple_aaa$EXE_EXT")"
 
+# Case R10a: Nested polymorphic `let pair = (x, y) -> later(x, y)` before `later` when two earlier
+# callers both spell their rigid param `a`. `ExLet` binder `vd.vscm` must share the exact same
+# globally-injective foreign unrenaming as its RHS `v`.
+cat > "$T89_ROOT/p43_r10_local_aa.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = { let _f = y -> later(x, y); x }
+def (Eq a) => second(x: a): a = { let _g = y -> later(y, x); x }
+def test(): Bool = { let pair = (x, y) -> later(x, y); let (b, n) = pair(true, 7); b && n == 7 }
+def later(x, y) = (x, y)
+def main(): Void = printLn(if (test() && first(true) && second(7) == 7) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r10_local_aa$EXE_EXT" "$T89_ROOT/p43_r10_local_aa.sdr"
+assert_eq "p43_r10_local_aa_native" "ok" "$("$T89_ROOT/p43_r10_local_aa$EXE_EXT")"
+
+# Case R10b: Nested polymorphic `let pair = y -> ...` capturing outer rigid `x: a` while quantifying
+# a foreign `$rig_1_a` (also originally spelled `a`). Foreign `$rig_1_a` must map to `a$1` instead
+# of capturing `test`'s own `a`.
+cat > "$T89_ROOT/p43_r10_capture_aa.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = { let _g = y -> later(y, x); x }
+def (Eq a) => test(x: a): Bool = {
+    let pair = y -> { let _ = later(x, y); (x, y) };
+    let (v, n) = pair(7);
+    v == x && n == 7
+}
+def later(x, y) = (x, y)
+def main(): Void = printLn(if (test(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r10_capture_aa$EXE_EXT" "$T89_ROOT/p43_r10_capture_aa.sdr"
+assert_eq "p43_r10_capture_aa_native" "ok" "$("$T89_ROOT/p43_r10_capture_aa$EXE_EXT")"
+
+# Case R10c: Nested polymorphic `let pair = y -> ...` where outer rigid `x: a` appears ONLY in the
+# captured closure body (NOT in `pair`'s scheme `forall a$1. a$1 -> a$1`).
+cat > "$T89_ROOT/p43_r10_env_aa.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = { let _g = y -> later(y, x); x }
+def (Eq a) => test(x: a): Bool = {
+    let pair = y -> { let _ = later(x, y); if (x == x) y else y };
+    let n = pair(7);
+    n == 7
+}
+def later(x, y) = (x, y)
+def main(): Void = printLn(if (test(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r10_env_aa$EXE_EXT" "$T89_ROOT/p43_r10_env_aa.sdr"
+assert_eq "p43_r10_env_aa_native" "ok" "$("$T89_ROOT/p43_r10_env_aa$EXE_EXT")"
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
