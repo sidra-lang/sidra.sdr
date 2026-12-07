@@ -1,0 +1,959 @@
+// Sidra Freestanding GC Write-Barrier & Mark-Closure Verifiers (`runtime/src/gc_verify.sdr`)
+//
+// Owns optional debug/stress verification passes: write-barrier shadow verification
+// (detecting missed old->young barriers) and major mark closure verification.
+
+use rt_externs.*
+use rt_core.*
+use std.bits.{trailingZeros}
+use gc_tables.*
+use gc_aux.*
+use gc_mark.*
+
+// ============================================================================
+// Write-Barrier Shadow Verifier & Major Mark Closure Verifier
+// ============================================================================
+
+// Region tag codes: 0 = not young, 1 = "nursery", 2 = "slab", 3 = "large"
+def regionTagStr(tag: Int32): String =
+    if (tag == 1i32) "nursery"
+    else if (tag == 2i32) "slab"
+    else "large"
+
+def youngHeapRegionTagLocked(candidate: Int): Int32 =
+    if (candidate == 0 || (candidate & (wordSize() - 1)) != 0) 0i32
+    else {
+        let core = gcCore();
+        match findNursery(core, candidate) {
+            Some(n) -> {
+                let base = @nursHead(n).base;
+                let hdrAddr = candidate - headerSize();
+                if (uLt(hdrAddr, base + gcNurseryDataOff()) || uGe(hdrAddr, base + gcNurserySize())) 0i32
+                else {
+                    let slot = (hdrAddr - base) >>> 3;
+                    let widx = slot >>> 6;
+                    let bit = 1 << (slot & 63);
+                    if ((@__rtIndex(nursAllocBits(n), widx) & bit) != 0
+                        && (@__rtIndex(nursMarkBits(n), widx) & bit) == 0) 1i32
+                    else 0i32
+                }
+            },
+            None -> match findChunk(core, candidate) {
+                Some(ch) -> {
+                    let pidx = (candidate - @ch.base) >>> gcPageShift();
+                    if (uLt(pidx, @ch.first_data_page)) 0i32
+                    else {
+                        let page = chunkPageAt(ch, pidx);
+                        if (readU8(page.state) != gcPageInuse()) 0i32
+                        else {
+                            let hdrAddr = candidate - headerSize();
+                            let pbase = @page.base;
+                            if (uLt(hdrAddr, pbase)) 0i32
+                            else {
+                                let off = hdrAddr - pbase;
+                                let slotSz = pageSlotSize(page);
+                                let cls = readU8(page.size_class);
+                                let slotIdx = fastSlotIndex(core, off, cls);
+                                if (slotIdx * slotSz != off) 0i32
+                                else {
+                                    let widx = slotIdx >>> 6;
+                                    let bit = 1 << (slotIdx & 63);
+                                    if ((@__rtIndex(pageAllocBits(page), widx) & bit) != 0
+                                        && (@__rtIndex(pageMarkBits(page), widx) & bit) == 0) 2i32
+                                    else 0i32
+                                }
+                            }
+                        }
+                    }
+                },
+                None -> match findLargeObj(core, candidate) {
+                    Some(lo) -> if (!readFlag(lo.marked)) 3i32 else 0i32,
+                    None -> 0i32,
+                },
+            },
+        }
+    }
+
+def isInRemsetsLocked(payloadPtr: Int): Bool = {
+    let found = cell false;
+    let curT: Cell (Option Ptr) = __rtAlloca();
+    curT <- rt_gc_aux_threads_head();
+    let walkT = cell true;
+    while (@walkT && !@found) {
+        match @curT {
+            None -> { walkT <- false },
+            Some(thr) -> {
+                let tm = threadMeta(thr);
+                match @tm.remset {
+                    Some(rs) -> {
+                        let n = @tm.remset_len;
+                        let i: Cell Int = __rtAlloca();
+                        i <- 0;
+                        while (uLt(@i, n) && !@found) {
+                            if (@__rtIndex(rs, @i) == payloadPtr) { found <- true };
+                            i <- @i + 1
+                        }
+                    },
+                    None -> (),
+                };
+                curT <- @tm.next
+            },
+        }
+    };
+    if (!@found) {
+        let ms = gcMark();
+        match @ms.orphan_remset {
+            Some(ors) -> {
+                let n = @ms.orphan_remset_len;
+                let i: Cell Int = __rtAlloca();
+                i <- 0;
+                while (uLt(@i, n) && !@found) {
+                    if (@__rtIndex(ors, @i) == payloadPtr) { found <- true };
+                    i <- @i + 1
+                }
+            },
+            None -> (),
+        }
+    };
+    @found
+}
+
+def isLargeCardCoveredLocked(payloadPtr: Int, wordIdx: Int): Bool = {
+    let lo: Cell GcLarge = __rtPtrToCell(__rtIntToPtr(payloadPtr - gcLargeHdrOffset()));
+    let cidx = (wordIdx * wordSize()) >>> gcCardShift();
+    let cardDirty = readFlag(lo.card_all_dirty)
+        || match @lo.cards {
+            Some(cards) -> uLt(cidx, @lo.card_count) && readFlag(__rtIndex(cards, cidx)),
+            None -> false,
+        };
+    readFlag(lo.card_queued) && cardDirty && isInRemsetsLocked(payloadPtr)
+}
+
+extern data VerifyTdWbCtx {
+    fields: Cell Int,
+    payload_ptr: Int,
+    hdr: Int,
+    did: Int32,
+    obj_region_tag: Int32,
+}
+
+def verifyTdWbCb(i: Int, ctxPtr: Ptr): Void = {
+    let ctx: Cell VerifyTdWbCtx = __rtPtrToCell(ctxPtr);
+    let val = @__rtIndex(@ctx.fields, i);
+    let ttag = youngHeapRegionTagLocked(val);
+    if (ttag != 0i32) {
+        let payloadPtr = @ctx.payload_ptr;
+        let hdr = @ctx.hdr;
+        let cov0 = isRememberedHdr(hdr) && isInRemsetsLocked(payloadPtr);
+        let covered = if (!cov0 && isLargeCardHdr(hdr)) isLargeCardCoveredLocked(payloadPtr, i) else cov0;
+        if (!covered) {
+            let core = gcCore();
+            c_stdio_flush(2i32);
+            writeStderrLit("GC WRITE-BARRIER VIOLATION (shadow verifier, typedesc=");
+            writeStderrU64(i32ToInt(@ctx.did) & maskU32());
+            writeStderrLit(", minor #");
+            writeStderrU64(@core.minor_collections);
+            writeStderrLit(", major #");
+            writeStderrU64(@core.major_collections);
+            writeStderrLit("):\n  old object : ");
+            writeStderrPtr(payloadPtr);
+            writeStderrLit(" (region=");
+            writeStderrLit(regionTagStr(@ctx.obj_region_tag));
+            writeStderrLit(", hdr=0x");
+            writeStderrHexFixed(hdr, 16);
+            writeStderrLit(")\n  field slot : word ");
+            writeStderrU64(i);
+            writeStderrLit(" (byte offset +");
+            writeStderrU64(i * wordSize());
+            writeStderrLit(")\n  young ptr  : ");
+            writeStderrPtr(val);
+            writeStderrLit(" (region=");
+            writeStderrLit(regionTagStr(ttag));
+            writeStderrLit(")\n");
+            c_abort()
+        }
+    }
+}
+
+def verifyOldObjectLocked(hdrAddr: Int, largeWords: Int, objRegionTag: Int32): Void = {
+    let core = gcCore();
+    let payloadPtr = hdrAddr + headerSize();
+    let hdr = loadHdrAt(hdrAddr);
+
+    if (isRememberedHdr(hdr) && !isInRemsetsLocked(payloadPtr)) {
+        c_stdio_flush(2i32);
+        writeStderrLit("GC WRITE-BARRIER VERIFIER ERROR (minor #");
+        writeStderrU64(@core.minor_collections);
+        writeStderrLit(", major #");
+        writeStderrU64(@core.major_collections);
+        writeStderrLit("): old object has HEADER_REMEMBERED_BIT set but is missing from remsets\n  old object : ");
+        writeStderrPtr(payloadPtr);
+        writeStderrLit(" (region=");
+        writeStderrLit(regionTagStr(objRegionTag));
+        writeStderrLit(", hdr=0x");
+        writeStderrHexFixed(hdr, 16);
+        writeStderrLit(", noscan=");
+        writeStderrU64(if (isNoscanHdr(hdr)) 1 else 0);
+        writeStderrLit(")\n");
+        c_abort()
+    };
+
+    if (!isNoscanHdr(hdr)) {
+        if ((hdr & headerOldBit()) == 0) {
+            c_stdio_flush(2i32);
+            writeStderrLit("GC WRITE-BARRIER VERIFIER ERROR (minor #");
+            writeStderrU64(@core.minor_collections);
+            writeStderrLit(", major #");
+            writeStderrU64(@core.major_collections);
+            writeStderrLit("): old object missing HEADER_OLD_BIT\n  old object : ");
+            writeStderrPtr(payloadPtr);
+            writeStderrLit(" (region=");
+            writeStderrLit(regionTagStr(objRegionTag));
+            writeStderrLit(", hdr=0x");
+            writeStderrHexFixed(hdr, 16);
+            writeStderrLit(")\n");
+            c_abort()
+        };
+
+        let fields: Cell Int = __rtPtrToCell(__rtIntToPtr(payloadPtr));
+        if (hasPtrMaskHdr(hdr)) {
+            let fullMask = getPtrMaskHdr(hdr);
+            let payloadWords = getPayloadWordsHdr(hdr);
+            let mask = cell fullMask;
+            while (@mask != 0) {
+                let mv = @mask;
+                let i = trailingZeros(mv);
+                mask <- mv & (mv - 1);
+                let val = @__rtIndex(fields, i);
+                let ttag = youngHeapRegionTagLocked(val);
+                if (ttag != 0i32) {
+                    let covered =
+                        if (isLargeCardHdr(hdr)) isLargeCardCoveredLocked(payloadPtr, i)
+                        else isRememberedHdr(hdr) && isInRemsetsLocked(payloadPtr);
+                    if (!covered) {
+                        c_stdio_flush(2i32);
+                        writeStderrLit("GC WRITE-BARRIER VIOLATION (shadow verifier, exact mask, minor #");
+                        writeStderrU64(@core.minor_collections);
+                        writeStderrLit(", major #");
+                        writeStderrU64(@core.major_collections);
+                        writeStderrLit("):\n  old object : ");
+                        writeStderrPtr(payloadPtr);
+                        writeStderrLit(" (region=");
+                        writeStderrLit(regionTagStr(objRegionTag));
+                        writeStderrLit(", hdr=0x");
+                        writeStderrHexFixed(hdr, 16);
+                        writeStderrLit(", has_mask=1, large_card=");
+                        writeStderrU64(if (isLargeCardHdr(hdr)) 1 else 0);
+                        writeStderrLit(", mask=0x");
+                        writeStderrHexFixed(fullMask, 10);
+                        writeStderrLit(", words=");
+                        writeStderrU64(payloadWords);
+                        writeStderrLit(")\n  field slot : word ");
+                        writeStderrU64(i);
+                        writeStderrLit(" (byte offset +");
+                        writeStderrU64(i * wordSize());
+                        writeStderrLit(")\n  young ptr  : ");
+                        writeStderrPtr(val);
+                        writeStderrLit(" (region=");
+                        writeStderrLit(regionTagStr(ttag));
+                        writeStderrLit(")\n  wb state   : remembered_bit=");
+                        writeStderrU64(if (isRememberedHdr(hdr)) 1 else 0);
+                        writeStderrLit(", in_remset=");
+                        writeStderrU64(if (isInRemsetsLocked(payloadPtr)) 1 else 0);
+                        writeStderrLit("\n");
+                        c_abort()
+                    }
+                }
+            }
+        } else if (isTypedescHdr(hdr)) {
+            let did = getTypedescIdHdr(hdr);
+            match getTypeDesc(did) {
+                Some(td) -> {
+                    let pw = if (largeWords != 0) largeWords else getPayloadWordsHdr(hdr);
+                    let ctx: Cell VerifyTdWbCtx = __rtAlloca();
+                    ctx.fields <- fields;
+                    ctx.payload_ptr <- payloadPtr;
+                    ctx.hdr <- hdr;
+                    ctx.did <- did;
+                    ctx.obj_region_tag <- objRegionTag;
+                    forEachTypedescRange(td, pw, 0, pw, __rtFnPtr(verifyTdWbCb), __rtCellToPtr(ctx))
+                },
+                None -> (),
+            }
+        } else {
+            let pw = if (largeWords != 0) largeWords else getPayloadWordsHdr(hdr);
+            let i: Cell Int = __rtAlloca();
+            i <- 0;
+            while (uLt(@i, pw)) {
+                let k = @i;
+                let val = @__rtIndex(fields, k);
+                let ttag = youngHeapRegionTagLocked(val);
+                if (ttag != 0i32) {
+                    let covered =
+                        if (isLargeCardHdr(hdr)) isLargeCardCoveredLocked(payloadPtr, k)
+                        else isRememberedHdr(hdr) && isInRemsetsLocked(payloadPtr);
+                    if (!covered) {
+                        c_stdio_flush(2i32);
+                        writeStderrLit("GC WRITE-BARRIER VIOLATION (shadow verifier, conservative scan, minor #");
+                        writeStderrU64(@core.minor_collections);
+                        writeStderrLit(", major #");
+                        writeStderrU64(@core.major_collections);
+                        writeStderrLit("):\n  old object : ");
+                        writeStderrPtr(payloadPtr);
+                        writeStderrLit(" (region=");
+                        writeStderrLit(regionTagStr(objRegionTag));
+                        writeStderrLit(", hdr=0x");
+                        writeStderrHexFixed(hdr, 16);
+                        writeStderrLit(", has_mask=0, large_card=");
+                        writeStderrU64(if (isLargeCardHdr(hdr)) 1 else 0);
+                        writeStderrLit(", words=");
+                        writeStderrU64(pw);
+                        writeStderrLit(")\n  field slot : word ");
+                        writeStderrU64(k);
+                        writeStderrLit(" (byte offset +");
+                        writeStderrU64(k * wordSize());
+                        writeStderrLit(")\n  young ptr  : ");
+                        writeStderrPtr(val);
+                        writeStderrLit(" (region=");
+                        writeStderrLit(regionTagStr(ttag));
+                        writeStderrLit(")\n  wb state   : remembered_bit=");
+                        writeStderrU64(if (isRememberedHdr(hdr)) 1 else 0);
+                        writeStderrLit(", in_remset=");
+                        writeStderrU64(if (isInRemsetsLocked(payloadPtr)) 1 else 0);
+                        writeStderrLit("\n");
+                        c_abort()
+                    }
+                };
+                i <- k + 1
+            }
+        }
+    }
+}
+
+def verifyScannedRegionSlabRangeLocked(
+    region: Cell ScannedRegion,
+    slab: Cell ScannedRegionSlab,
+    limit: Int
+): Void = {
+    let core = gcCore();
+    let wordsCell = scannedSlabWordsCell(slab);
+    let cursor = cell 0;
+    while (uLt(@cursor, limit)) {
+        let c0 = @cursor;
+        let header = @__rtIndex(wordsCell, c0);
+        let c1 = c0 + 1;
+        let words = header & 255;
+        let fullMask = header >>> sdrRegionMaskShift();
+        let mask = cell fullMask;
+        while (@mask != 0) {
+            let mv = @mask;
+            let word = trailingZeros(mv);
+            let pointer = @__rtIndex(wordsCell, c1 + word);
+            let ttag = youngHeapRegionTagLocked(pointer);
+            if (ttag != 0i32) {
+                c_stdio_flush(2i32);
+                writeStderrLit("GC WRITE-BARRIER VIOLATION (scanned_region, minor #");
+                writeStderrU64(@core.minor_collections);
+                writeStderrLit(", major #");
+                writeStderrU64(@core.major_collections);
+                writeStderrLit("):\n  region     : ");
+                writeStderrPtr(__rtPtrToInt(__rtCellToPtr(region)));
+                writeStderrLit(" (slab=");
+                writeStderrPtr(__rtPtrToInt(__rtCellToPtr(slab)));
+                writeStderrLit(", node_cursor=");
+                writeStderrU64(c0);
+                writeStderrLit(", mask=0x");
+                writeStderrHexMin(fullMask);
+                writeStderrLit(", words=");
+                writeStderrU64(words);
+                writeStderrLit(")\n  field slot : word ");
+                writeStderrU64(word);
+                writeStderrLit(" (byte offset +");
+                writeStderrU64(word * wordSize());
+                writeStderrLit(")\n  young ptr  : ");
+                writeStderrPtr(pointer);
+                writeStderrLit(" (region=");
+                writeStderrLit(regionTagStr(ttag));
+                writeStderrLit(")\n");
+                c_abort()
+            };
+            mask <- mv & (mv - 1)
+        };
+        cursor <- c1 + words
+    }
+}
+
+def verifyRemsetEntriesLocked(entriesOpt: Option (Cell Int), len: Int, label: String): Void = {
+    let core = gcCore();
+    match entriesOpt {
+        None -> (),
+        Some(entries) -> {
+            let i = cell 0;
+            while (uLt(@i, len)) {
+                let objPtr = @__rtIndex(entries, @i);
+                let hdr = loadHdrAt(objPtr - headerSize());
+                let ok0 = isRememberedHdr(hdr);
+                let ok =
+                    if (!ok0 && isLargeCardHdr(hdr)) {
+                        let lo: Cell GcLarge = __rtPtrToCell(__rtIntToPtr(objPtr - gcLargeHdrOffset()));
+                        readFlag(lo.card_queued)
+                    } else ok0;
+                if (!ok) {
+                    c_stdio_flush(2i32);
+                    writeStderrLit("GC WRITE-BARRIER VERIFIER ERROR (minor #");
+                    writeStderrU64(@core.minor_collections);
+                    writeStderrLit(", major #");
+                    writeStderrU64(@core.major_collections);
+                    writeStderrLit("): ");
+                    writeStderrLit(label);
+                    writeStderrLit(" ");
+                    writeStderrPtr(objPtr);
+                    writeStderrLit(" missing remembered/card_queued flag (hdr=0x");
+                    writeStderrHexFixed(hdr, 16);
+                    writeStderrLit(")\n");
+                    c_abort()
+                };
+                i <- @i + 1
+            }
+        },
+    }
+}
+
+pub def verifyWriteBarriersLocked(): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    // 1. Verify all Old objects in nurseries
+    let curN: Cell (Option Ptr) = __rtAlloca();
+    curN <- @core.nurseries_head;
+    let walkN = cell true;
+    while (@walkN) {
+        match @curN {
+            None -> { walkN <- false },
+            Some(n) -> {
+                let m = nursMid(n);
+                if (@m.live_count != 0i32) {
+                    let base = @nursHead(n).base;
+                    let abits = nursAllocBits(n);
+                    let mbits = nursMarkBits(n);
+                    let w: Cell Int = __rtAlloca();
+                    w <- gcNurseryFirstBmapWord();
+                    while (uLt(@w, gcNurseryBmapWords())) {
+                        let wi = @w;
+                        let old: Cell Int = __rtAlloca();
+                        old <- @__rtIndex(abits, wi) & @__rtIndex(mbits, wi);
+                        while (@old != 0) {
+                            let ov = @old;
+                            let bit = trailingZeros(ov);
+                            old <- ov & (ov - 1);
+                            let slot = (wi << 6) + bit;
+                            verifyOldObjectLocked(base + (slot << 3), 0, 1i32)
+                        };
+                        w <- wi + 1
+                    }
+                };
+                curN <- @m.next
+            },
+        }
+    };
+
+    // 2. Verify all Old objects in 16 KB slab pages
+    let curC: Cell (Option (Cell GcChunk)) = __rtAlloca();
+    curC <- @core.chunks_head;
+    let walkC = cell true;
+    while (@walkC) {
+        match @curC {
+            None -> { walkC <- false },
+            Some(ch) -> {
+                let pi = cell @ch.first_data_page;
+                while (uLt(@pi, gcPagesPerChunk())) {
+                    let p = chunkPageAt(ch, @pi);
+                    if (readU8(p.state) == gcPageInuse() && pageLiveCount(p) != 0) {
+                        let pbase = @p.base;
+                        let slotSz = pageSlotSize(p);
+                        let abits = pageAllocBits(p);
+                        let mbits = pageMarkBits(p);
+                        let w: Cell Int = __rtAlloca();
+                        w <- 0;
+                        while (uLt(@w, gcBitmapWords())) {
+                            let wi = @w;
+                            let old: Cell Int = __rtAlloca();
+                            old <- @__rtIndex(abits, wi) & @__rtIndex(mbits, wi);
+                            while (@old != 0) {
+                                let ov = @old;
+                                let bit = trailingZeros(ov);
+                                old <- ov & (ov - 1);
+                                let slotIdx = (wi << 6) + bit;
+                                verifyOldObjectLocked(pbase + slotIdx * slotSz, 0, 2i32)
+                            };
+                            w <- wi + 1
+                        }
+                    };
+                    pi <- @pi + 1
+                };
+                curC <- @ch.next
+            },
+        }
+    };
+
+    // 3. Verify all Old large objects
+    let curL: Cell (Option (Cell GcLarge)) = __rtAlloca();
+    curL <- @core.large_head;
+    let walkL = cell true;
+    while (@walkL) {
+        match @curL {
+            None -> { walkL <- false },
+            Some(lo) -> {
+                if (readFlag(lo.marked)) {
+                    verifyOldObjectLocked(@lo.payload_ptr - headerSize(), @lo.payload_words, 3i32)
+                };
+                curL <- @lo.next
+            },
+        }
+    };
+
+    // 4 & 5. Verify clean Old scoped pointer arrays, scanned regions & remsets
+    let curT: Cell (Option Ptr) = __rtAlloca();
+    curT <- rt_gc_aux_threads_head();
+    let walkT = cell true;
+    while (@walkT) {
+        match @curT {
+            None -> { walkT <- false },
+            Some(thr) -> {
+                let tm = threadMeta(thr);
+                let curArr: Cell (Option (Cell ScopedPtrArray)) = __rtAlloca();
+                curArr <- @tm.scoped_ptr_arrays;
+                let walkArr = cell true;
+                while (@walkArr) {
+                    match @curArr {
+                        None -> { walkArr <- false },
+                        Some(arr) -> {
+                            let state = __rtAtomicLoad(arr.barrier_word, 0);
+                            if ((state & (headerOldBit() | headerRememberedBit())) == headerOldBit()) {
+                                let pay = scopedPtrPayloadCell(arr);
+                                let length = @pay;
+                                let stride = @arr.stride;
+                                let elemBase = __rtPtrToInt(__rtCellToPtr(pay)) + 8;
+                                match @arr.offsets {
+                                    None -> {
+                                        let i: Cell Int = __rtAlloca();
+                                        i <- 0;
+                                        while (uLt(@i, length)) {
+                                            let k = @i;
+                                            let value = readUnalignedWord(elemBase + k * stride);
+                                            let ttag = youngHeapRegionTagLocked(value);
+                                            if (ttag != 0i32) {
+                                                c_stdio_flush(2i32);
+                                                writeStderrLit("GC WRITE-BARRIER VIOLATION (scoped_ptr_array, minor #");
+                                                writeStderrU64(@core.minor_collections);
+                                                writeStderrLit(", major #");
+                                                writeStderrU64(@core.major_collections);
+                                                writeStderrLit("):\n  array      : ");
+                                                writeStderrPtr(__rtPtrToInt(__rtCellToPtr(pay)));
+                                                writeStderrLit(" (len=");
+                                                writeStderrU64(length);
+                                                writeStderrLit(", stride=");
+                                                writeStderrU64(stride);
+                                                writeStderrLit(", barrier_word=0x");
+                                                writeStderrHexFixed(state, 16);
+                                                writeStderrLit(")\n  element    : idx ");
+                                                writeStderrU64(k);
+                                                writeStderrLit(" (byte offset +");
+                                                writeStderrU64(8 + k * stride);
+                                                writeStderrLit(")\n  young ptr  : ");
+                                                writeStderrPtr(value);
+                                                writeStderrLit(" (region=");
+                                                writeStderrLit(regionTagStr(ttag));
+                                                writeStderrLit(")\n");
+                                                c_abort()
+                                            };
+                                            i <- k + 1
+                                        }
+                                    },
+                                    Some(offsPtr) -> {
+                                        let offs: Cell Int32 = __rtPtrToCell(offsPtr);
+                                        let scnt = @arr.slot_count;
+                                        let i: Cell Int = __rtAlloca();
+                                        i <- 0;
+                                        while (uLt(@i, length)) {
+                                            let k = @i;
+                                            let elem = elemBase + k * stride;
+                                            let s = cell 0;
+                                            while (uLt(@s, scnt)) {
+                                                let si = @s;
+                                                let off = i32ToInt(@__rtIndex(offs, si)) & maskU32();
+                                                let value = readUnalignedWord(elem + off);
+                                                let ttag = youngHeapRegionTagLocked(value);
+                                                if (ttag != 0i32) {
+                                                    c_stdio_flush(2i32);
+                                                    writeStderrLit("GC WRITE-BARRIER VIOLATION (scoped_ptr_array, minor #");
+                                                    writeStderrU64(@core.minor_collections);
+                                                    writeStderrLit(", major #");
+                                                    writeStderrU64(@core.major_collections);
+                                                    writeStderrLit("):\n  array      : ");
+                                                    writeStderrPtr(__rtPtrToInt(__rtCellToPtr(pay)));
+                                                    writeStderrLit(" (len=");
+                                                    writeStderrU64(length);
+                                                    writeStderrLit(", stride=");
+                                                    writeStderrU64(stride);
+                                                    writeStderrLit(", barrier_word=0x");
+                                                    writeStderrHexFixed(state, 16);
+                                                    writeStderrLit(")\n  element    : idx ");
+                                                    writeStderrU64(k);
+                                                    writeStderrLit(", slot ");
+                                                    writeStderrU64(si);
+                                                    writeStderrLit(" (byte offset +");
+                                                    writeStderrU64(8 + k * stride + off);
+                                                    writeStderrLit(")\n  young ptr  : ");
+                                                    writeStderrPtr(value);
+                                                    writeStderrLit(" (region=");
+                                                    writeStderrLit(regionTagStr(ttag));
+                                                    writeStderrLit(")\n");
+                                                    c_abort()
+                                                };
+                                                s <- si + 1
+                                            };
+                                            i <- k + 1
+                                        }
+                                    },
+                                }
+                            };
+                            curArr <- @arr.next
+                        },
+                    }
+                };
+
+                let curReg: Cell (Option (Cell ScannedRegion)) = __rtAlloca();
+                curReg <- @tm.scanned_regions;
+                let walkReg = cell true;
+                while (@walkReg) {
+                    match @curReg {
+                        None -> { walkReg <- false },
+                        Some(reg) -> {
+                            let mbAddr = match @reg.minor_boundary {
+                                Some(mb) -> __rtPtrToInt(__rtCellToPtr(mb)),
+                                None -> 0,
+                            };
+                            let pastBoundary = cell false;
+                            let curSlab: Cell (Option (Cell ScannedRegionSlab)) = __rtAlloca();
+                            curSlab <- @reg.head;
+                            let walkSlab = cell true;
+                            while (@walkSlab) {
+                                match @curSlab {
+                                    None -> { walkSlab <- false },
+                                    Some(slab) -> {
+                                        let lim = if (@pastBoundary) @slab.used else @slab.scanned_used;
+                                        if (uGt(lim, 0)) {
+                                            verifyScannedRegionSlabRangeLocked(reg, slab, lim)
+                                        };
+                                        if (__rtPtrToInt(__rtCellToPtr(slab)) == mbAddr) {
+                                            pastBoundary <- true
+                                        };
+                                        curSlab <- @slab.next
+                                    },
+                                }
+                            };
+                            curReg <- @reg.next
+                        },
+                    }
+                };
+
+                verifyRemsetEntriesLocked(@tm.remset, @tm.remset_len, "remset entry");
+                curT <- @tm.next
+            },
+        }
+    };
+    verifyRemsetEntriesLocked(@ms.orphan_remset, @ms.orphan_remset_len, "orphan remset entry");
+    core.wb_verify_count <- @core.wb_verify_count + 1
+}
+
+def isValidHeapObjForWb(payloadPtr: Int): Bool =
+    if (payloadPtr == 0 || (payloadPtr & (wordSize() - 1)) != 0) false
+    else {
+        let core = gcCore();
+        match findNursery(core, payloadPtr) {
+            Some(n) -> {
+                let base = @nursHead(n).base;
+                let hdrAddr = payloadPtr - headerSize();
+                if (uLt(hdrAddr, base + gcNurseryDataOff()) || uGe(hdrAddr, base + gcNurserySize())) false
+                else {
+                    let slot = (hdrAddr - base) >>> 3;
+                    (@__rtIndex(nursAllocBits(n), slot >>> 6) & (1 << (slot & 63))) != 0
+                }
+            },
+            None -> match findChunk(core, payloadPtr) {
+                Some(ch) -> {
+                    let pidx = (payloadPtr - @ch.base) >>> gcPageShift();
+                    if (uLt(pidx, @ch.first_data_page)) false
+                    else {
+                        let page = chunkPageAt(ch, pidx);
+                        if (readU8(page.state) != gcPageInuse()) false
+                        else {
+                            let hdrAddr = payloadPtr - headerSize();
+                            let pbase = @page.base;
+                            if (uLt(hdrAddr, pbase)) false
+                            else {
+                                let off = hdrAddr - pbase;
+                                let slotSz = pageSlotSize(page);
+                                let cls = readU8(page.size_class);
+                                let slotIdx = fastSlotIndex(core, off, cls);
+                                if (slotIdx * slotSz != off) false
+                                else (@__rtIndex(pageAllocBits(page), slotIdx >>> 6) & (1 << (slotIdx & 63))) != 0
+                            }
+                        }
+                    }
+                },
+                None -> match findLargeObj(core, payloadPtr) {
+                    Some(_) -> true,
+                    None -> false,
+                },
+            },
+        }
+    }
+
+extern data VerifyTdClosureCtx {
+    fields: Cell Int,
+    parent_ptr: Int,
+    hdr: Int,
+    region_tag: Int32,
+}
+
+def verifyTdClosureCb(idx: Int, ctxPtr: Ptr): Void = {
+    let ctx: Cell VerifyTdClosureCtx = __rtPtrToCell(ctxPtr);
+    let val = @__rtIndex(@ctx.fields, idx);
+    if (val != 0 && isValidHeapObjForWb(val) && !isObjMarkedAddr(val)) {
+        c_stdio_flush(2i32);
+        writeStderrLit("GC MAJOR CLOSURE ERROR (");
+        writeStderrLit(regionTagStr(@ctx.region_tag));
+        writeStderrLit(" tdesc parent=");
+        writeStderrPtr(@ctx.parent_ptr);
+        writeStderrLit(" hdr=0x");
+        writeStderrHexMin(@ctx.hdr);
+        writeStderrLit(" idx=");
+        writeStderrU64(idx);
+        writeStderrLit(" -> unmarked child=");
+        writeStderrPtr(val);
+        writeStderrLit(" child_hdr=0x");
+        writeStderrHexMin(loadWordAt(val - headerSize()));
+        writeStderrLit(")\n");
+        c_abort()
+    }
+}
+
+pub def verifyMajorMarkClosureLocked(): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    let curN: Cell (Option Ptr) = __rtAlloca();
+    curN <- @core.nurseries_head;
+    let walkN = cell true;
+    while (@walkN) {
+        match @curN {
+            None -> { walkN <- false },
+            Some(n) -> {
+                let t = nursTail(n);
+                if (readFlag(t.any_marked) && !readFlag(t.is_noscan)) {
+                    let base = @nursHead(n).base;
+                    let mbits = nursMarkBits(n);
+                    let w: Cell Int = __rtAlloca();
+                    w <- gcNurseryFirstBmapWord();
+                    while (uLt(@w, gcNurseryBmapWords())) {
+                        let wi = @w;
+                        let m: Cell Int = __rtAlloca();
+                        m <- @__rtIndex(mbits, wi);
+                        while (@m != 0) {
+                            let mv = @m;
+                            let bit = trailingZeros(mv);
+                            m <- mv & (mv - 1);
+                            let slot = (wi << 6) + bit;
+                            let hdrAddr = base + (slot << 3);
+                            let hdr = loadWordAt(hdrAddr);
+                            if (!isNoscanHdr(hdr)) {
+                                let parentPtr = hdrAddr + headerSize();
+                                let fields: Cell Int = __rtPtrToCell(__rtIntToPtr(parentPtr));
+                                if (hasPtrMaskHdr(hdr)) {
+                                    let mask: Cell Int = __rtAlloca();
+                                    mask <- getPtrMaskHdr(hdr);
+                                    while (@mask != 0) {
+                                        let mk = @mask;
+                                        let i = trailingZeros(mk);
+                                        mask <- mk & (mk - 1);
+                                        let val = @__rtIndex(fields, i);
+                                        if (val != 0 && isValidHeapObjForWb(val) && !isObjMarkedAddr(val)) {
+                                            c_stdio_flush(2i32);
+                                            writeStderrLit("GC MAJOR CLOSURE ERROR (nursery parent=");
+                                            writeStderrPtr(parentPtr);
+                                            writeStderrLit(" hdr=0x");
+                                            writeStderrHexMin(hdr);
+                                            writeStderrLit(" slot=");
+                                            writeStderrU64(i);
+                                            writeStderrLit(" -> unmarked child=");
+                                            writeStderrPtr(val);
+                                            writeStderrLit(" child_hdr=0x");
+                                            writeStderrHexMin(loadWordAt(val - headerSize()));
+                                            writeStderrLit(" def_len=");
+                                            writeStderrU64(@ms.cmark_deferred_len);
+                                            writeStderrLit(")\n");
+                                            c_abort()
+                                        }
+                                    }
+                                } else if (isTypedescHdr(hdr)) {
+                                    match getTypeDesc(getTypedescIdHdr(hdr)) {
+                                        Some(td) -> {
+                                            let pw = getPayloadWordsHdr(hdr);
+                                            let ctx: Cell VerifyTdClosureCtx = __rtAlloca();
+                                            ctx.fields <- fields;
+                                            ctx.parent_ptr <- parentPtr;
+                                            ctx.hdr <- hdr;
+                                            ctx.region_tag <- 1i32;
+                                            forEachTypedescRange(td, pw, 0, pw, __rtFnPtr(verifyTdClosureCb), __rtCellToPtr(ctx))
+                                        },
+                                        None -> (),
+                                    }
+                                }
+                            }
+                        };
+                        w <- wi + 1
+                    }
+                };
+                curN <- @nursMid(n).next
+            },
+        }
+    };
+
+    let curC: Cell (Option (Cell GcChunk)) = __rtAlloca();
+    curC <- @core.chunks_head;
+    let walkC = cell true;
+    while (@walkC) {
+        match @curC {
+            None -> { walkC <- false },
+            Some(ch) -> {
+                let pi = cell @ch.first_data_page;
+                while (uLt(@pi, gcPagesPerChunk())) {
+                    let p = chunkPageAt(ch, @pi);
+                    if (readU8(p.state) == gcPageInuse() && !readFlag(p.is_noscan)) {
+                        let pbase = @p.base;
+                        let slotSz = pageSlotSize(p);
+                        let mbits = pageMarkBits(p);
+                        let w: Cell Int = __rtAlloca();
+                        w <- 0;
+                        while (uLt(@w, gcBitmapWords())) {
+                            let wi = @w;
+                            let m: Cell Int = __rtAlloca();
+                            m <- @__rtIndex(mbits, wi);
+                            while (@m != 0) {
+                                let mv = @m;
+                                let bit = trailingZeros(mv);
+                                m <- mv & (mv - 1);
+                                let slotIdx = (wi << 6) + bit;
+                                let hdrAddr = pbase + slotIdx * slotSz;
+                                let hdr = loadWordAt(hdrAddr);
+                                if (!isNoscanHdr(hdr)) {
+                                    let parentPtr = hdrAddr + headerSize();
+                                    let fields: Cell Int = __rtPtrToCell(__rtIntToPtr(parentPtr));
+                                    if (hasPtrMaskHdr(hdr)) {
+                                        let mask: Cell Int = __rtAlloca();
+                                        mask <- getPtrMaskHdr(hdr);
+                                        while (@mask != 0) {
+                                            let mk = @mask;
+                                            let k = trailingZeros(mk);
+                                            mask <- mk & (mk - 1);
+                                            let val = @__rtIndex(fields, k);
+                                            if (val != 0 && isValidHeapObjForWb(val) && !isObjMarkedAddr(val)) {
+                                                c_stdio_flush(2i32);
+                                                writeStderrLit("GC MAJOR CLOSURE ERROR (slab parent=");
+                                                writeStderrPtr(parentPtr);
+                                                writeStderrLit(" hdr=0x");
+                                                writeStderrHexMin(hdr);
+                                                writeStderrLit(" slot=");
+                                                writeStderrU64(k);
+                                                writeStderrLit(" -> unmarked child=");
+                                                writeStderrPtr(val);
+                                                writeStderrLit(" child_hdr=0x");
+                                                writeStderrHexMin(loadWordAt(val - headerSize()));
+                                                writeStderrLit(")\n");
+                                                c_abort()
+                                            }
+                                        }
+                                    } else if (isTypedescHdr(hdr)) {
+                                        match getTypeDesc(getTypedescIdHdr(hdr)) {
+                                            Some(td) -> {
+                                                let pw = getPayloadWordsHdr(hdr);
+                                                let ctx: Cell VerifyTdClosureCtx = __rtAlloca();
+                                                ctx.fields <- fields;
+                                                ctx.parent_ptr <- parentPtr;
+                                                ctx.hdr <- hdr;
+                                                ctx.region_tag <- 2i32;
+                                                forEachTypedescRange(td, pw, 0, pw, __rtFnPtr(verifyTdClosureCb), __rtCellToPtr(ctx))
+                                            },
+                                            None -> (),
+                                        }
+                                    }
+                                }
+                            };
+                            w <- wi + 1
+                        }
+                    };
+                    pi <- @pi + 1
+                };
+                curC <- @ch.next
+            },
+        }
+    };
+
+    let curL: Cell (Option (Cell GcLarge)) = __rtAlloca();
+    curL <- @core.large_head;
+    let walkL = cell true;
+    while (@walkL) {
+        match @curL {
+            None -> { walkL <- false },
+            Some(lo) -> {
+                if (readFlag(lo.marked)) {
+                    let parentPtr = @lo.payload_ptr;
+                    let hdr = loadWordAt(parentPtr - headerSize());
+                    if (!isNoscanHdr(hdr)) {
+                        let fields: Cell Int = __rtPtrToCell(__rtIntToPtr(parentPtr));
+                        if (hasPtrMaskHdr(hdr)) {
+                            let mask: Cell Int = __rtAlloca();
+                            mask <- getPtrMaskHdr(hdr);
+                            while (@mask != 0) {
+                                let mk = @mask;
+                                let bit = trailingZeros(mk);
+                                mask <- mk & (mk - 1);
+                                let val = @__rtIndex(fields, bit);
+                                if (val != 0 && isValidHeapObjForWb(val) && !isObjMarkedAddr(val)) {
+                                    c_stdio_flush(2i32);
+                                    writeStderrLit("GC MAJOR CLOSURE ERROR (large masked parent=");
+                                    writeStderrPtr(parentPtr);
+                                    writeStderrLit(" hdr=0x");
+                                    writeStderrHexMin(hdr);
+                                    writeStderrLit(" bit=");
+                                    writeStderrU64(bit);
+                                    writeStderrLit(" -> unmarked child=");
+                                    writeStderrPtr(val);
+                                    writeStderrLit(" child_hdr=0x");
+                                    writeStderrHexMin(loadWordAt(val - headerSize()));
+                                    writeStderrLit(")\n");
+                                    c_abort()
+                                }
+                            }
+                        } else if (isTypedescHdr(hdr)) {
+                            match getTypeDesc(getTypedescIdHdr(hdr)) {
+                                Some(td) -> {
+                                    let pw = @lo.payload_words;
+                                    let ctx: Cell VerifyTdClosureCtx = __rtAlloca();
+                                    ctx.fields <- fields;
+                                    ctx.parent_ptr <- parentPtr;
+                                    ctx.hdr <- hdr;
+                                    ctx.region_tag <- 3i32;
+                                    forEachTypedescRange(td, pw, 0, pw, __rtFnPtr(verifyTdClosureCb), __rtCellToPtr(ctx))
+                                },
+                                None -> (),
+                            }
+                        }
+                    }
+                };
+                curL <- @lo.next
+            },
+        }
+    }
+}
+

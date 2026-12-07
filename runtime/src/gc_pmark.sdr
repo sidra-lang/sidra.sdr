@@ -1,0 +1,1832 @@
+// Sidra Freestanding GC Parallel & Concurrent Tri-Color Marking (`runtime/src/gc_pmark.sdr`)
+//
+// Owns parallel work-stealing mark workers (major & minor) and the true concurrent
+// tri-color major marking engine (snapshot, assist, deferred flush, worker drain).
+
+use rt_externs.*
+use rt_core.*
+use std.bits.{trailingZeros}
+use gc_tables.*
+use gc_aux.*
+use gc_mark.*
+
+def pmarkLocalPush(
+    stackCell: Cell (Option (Cell GcMarkItem)),
+    spCell: Cell Int,
+    capCell: Cell Int,
+    hdrAddr: Int,
+    largeWords: Int
+): Void = {
+    let sp = @spCell;
+    if (uGe(sp, @capCell)) {
+        let ncap = if (@capCell == 0) 2048 else @capCell * 2;
+        let oldPtr: Option Ptr = match @stackCell {
+            Some(s) -> Some(__rtCellToPtr(s)),
+            None -> None,
+        };
+        match c_realloc(oldPtr, ncap * 16) {
+            None -> fatalMsg("GC parallel local mark stack allocation failed\n"),
+            Some(grown) -> {
+                stackCell <- Some(__rtPtrToCell(grown));
+                capCell <- ncap
+            },
+        }
+    };
+    match @stackCell {
+        Some(arr) -> {
+            let it = __rtIndex(arr, sp);
+            it.hdr_addr <- hdrAddr;
+            it.payload_words <- largeWords;
+            spCell <- sp + 1
+        },
+        None -> (),
+    }
+}
+
+def tryMarkPtrParallel(
+    payloadPtr: Int,
+    stackCell: Cell (Option (Cell GcMarkItem)),
+    spCell: Cell Int,
+    capCell: Cell Int,
+    nursBytesCell: Cell Int,
+    nursObjsCell: Cell Int
+): Bool =
+    if (payloadPtr == 0 || (payloadPtr & (wordSize() - 1)) != 0) false
+    else {
+        let core = gcCore();
+        match findNursery(core, payloadPtr) {
+            Some(n) -> {
+                let base = @nursHead(n).base;
+                let hdrAddr = payloadPtr - headerSize();
+                if (uLt(hdrAddr, base + gcNurseryDataOff()) || uGe(hdrAddr, base + gcNurserySize())) false
+                else {
+                    let slot = (hdrAddr - base) >>> 3;
+                    let widx = slot >>> 6;
+                    let bit = 1 << (slot & 63);
+                    if ((@__rtIndex(nursAllocBits(n), widx) & bit) == 0) false
+                    else {
+                        let mslot = __rtIndex(nursMarkBits(n), widx);
+                        if ((__rtAtomicLoad(mslot, 0) & bit) != 0) false
+                        else if ((atomicFetchOrI64(mslot, bit) & bit) != 0) false
+                        else {
+                            let t = nursTail(n);
+                            atomicSetFlagRelaxed(t.any_marked);
+                            let hdr = loadHdrAt(hdrAddr);
+                            let nlimit = base + gcNurserySize();
+                            let ob0 = (getPayloadWordsHdr(hdr) + 1) * wordSize();
+                            let ob = if (uGt(hdrAddr + ob0, nlimit)) nlimit - hdrAddr else ob0;
+                            nursBytesCell <- @nursBytesCell + ob;
+                            nursObjsCell <- @nursObjsCell + 1;
+                            if (!readFlag(t.is_noscan) && !isNoscanHdr(hdr)) {
+                                if ((hdr & headerOldBit()) == 0) {
+                                    storeHdrAt(hdrAddr, hdr | headerOldBit())
+                                };
+                                pmarkLocalPush(stackCell, spCell, capCell, hdrAddr, 0)
+                            };
+                            true
+                        }
+                    }
+                }
+            },
+            None -> match findChunk(core, payloadPtr) {
+                Some(ch) -> {
+                    let pidx = (payloadPtr - @ch.base) >>> gcPageShift();
+                    if (uLt(pidx, @ch.first_data_page)) false
+                    else {
+                        let page = chunkPageAt(ch, pidx);
+                        if (readU8(page.state) != gcPageInuse()) false
+                        else {
+                            let hdrAddr = payloadPtr - headerSize();
+                            let pbase = @page.base;
+                            if (uLt(hdrAddr, pbase)) false
+                            else {
+                                let off = hdrAddr - pbase;
+                                let slotSz = pageSlotSize(page);
+                                let cls = readU8(page.size_class);
+                                let slotIdx = fastSlotIndex(core, off, cls);
+                                if (slotIdx * slotSz != off) false
+                                else {
+                                    let widx = slotIdx >>> 6;
+                                    let bit = 1 << (slotIdx & 63);
+                                    if ((@__rtIndex(pageAllocBits(page), widx) & bit) == 0) false
+                                    else {
+                                        let mslot = __rtIndex(pageMarkBits(page), widx);
+                                        if ((__rtAtomicLoad(mslot, 0) & bit) != 0) false
+                                        else if ((atomicFetchOrI64(mslot, bit) & bit) != 0) false
+                                        else {
+                                            if (!readFlag(page.is_noscan)) {
+                                                let hdr = loadHdrAt(hdrAddr);
+                                                if (!isNoscanHdr(hdr)) {
+                                                    if ((hdr & headerOldBit()) == 0) {
+                                                        storeHdrAt(hdrAddr, hdr | headerOldBit())
+                                                    };
+                                                    pmarkLocalPush(stackCell, spCell, capCell, hdrAddr, 0)
+                                                }
+                                            };
+                                            true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                None -> match findLargeObj(core, payloadPtr) {
+                    Some(lo) ->
+                        if (atomicTrySetFlagRelaxed(lo.marked)) {
+                            let hdrAddr = payloadPtr - headerSize();
+                            let hdr = loadHdrAt(hdrAddr);
+                            if (!isNoscanHdr(hdr)) {
+                                if ((hdr & headerOldBit()) == 0) {
+                                    storeHdrAt(hdrAddr, hdr | headerOldBit())
+                                };
+                                pmarkLocalPush(stackCell, spCell, capCell, hdrAddr, @lo.payload_words)
+                            };
+                            true
+                        } else false,
+                    None -> false,
+                },
+            },
+        }
+    }
+
+pub def pmarkClearQueueLocked(): Void = {
+    let ms = gcMark();
+    pmarkLock();
+    let clearing = cell true;
+    while (@clearing) {
+        match @ms.pmark_head {
+            None -> { clearing <- false },
+            Some(pkt) -> {
+                ms.pmark_head <- @pkt.next;
+                pmarkReleasePacketLocked(pkt)
+            },
+        }
+    };
+    pmarkUnlock()
+}
+
+extern data ScanTdParCtx {
+    fields: Cell Int,
+    stack: Cell (Option (Cell GcMarkItem)),
+    sp: Cell Int,
+    cap: Cell Int,
+    nurs_bytes: Cell Int,
+    nurs_objs: Cell Int,
+}
+
+def scanTdParCb(idx: Int, ctxPtr: Ptr): Void = {
+    let ctx: Cell ScanTdParCtx = __rtPtrToCell(ctxPtr);
+    let val = @__rtIndex(@ctx.fields, idx);
+    if (val != 0) {
+        let _ = tryMarkPtrParallel(val, @ctx.stack, @ctx.sp, @ctx.cap, @ctx.nurs_bytes, @ctx.nurs_objs);
+        ()
+    }
+}
+
+pub def pmarkDrainWorker(stackCell: Cell (Option (Cell GcMarkItem)), capCell: Cell Int): Void = {
+    let ms = gcMark();
+    let sp: Cell Int = __rtAlloca();
+    let localPopped = cell 0;
+    let localNursBytes: Cell Int = __rtAlloca();
+    let localNursObjs: Cell Int = __rtAlloca();
+    sp <- 0;
+    localNursBytes <- 0;
+    localNursObjs <- 0;
+    let deadline = @ms.pmark_slice_deadline_ns;
+    let objLimit = @ms.pmark_slice_obj_limit;
+    let sliced = (deadline != 0 || objLimit != 0);
+    let checkMask = if (objLimit != 0 && uLt(objLimit, 256)) 7 else 63;
+
+    let running = cell true;
+    while (@running) {
+        let inner = cell true;
+        while (@inner && uGt(@sp, 0)) {
+            let lp = @localPopped;
+            let stopNow = cell false;
+            if (sliced && (lp & checkMask) == 0 && uGt(lp, 0)) {
+                if (__rtAtomicLoad(ms.pmark_slice_stop, 0) != 0i32) {
+                    stopNow <- true
+                };
+                if (!@stopNow && objLimit != 0) {
+                    let batch = checkMask + 1;
+                    let done = __rtAtomicFetchAdd(ms.pmark_slice_obj_done, batch, 0) + batch;
+                    if (uGe(done, objLimit)) {
+                        __rtAtomicStore(ms.pmark_slice_stop, 1i32, 0);
+                        stopNow <- true
+                    }
+                };
+                if (!@stopNow && deadline != 0 && uGe(c_time_mono_ns(), deadline)) {
+                    __rtAtomicStore(ms.pmark_slice_stop, 1i32, 0);
+                    stopNow <- true
+                };
+                if (@stopNow) {
+                    pmarkLock();
+                    if (uGt(@sp, 0)) {
+                        match @stackCell {
+                            Some(arr) -> pmarkEnqueueItemsLocked(arr, @sp),
+                            None -> (),
+                        };
+                        sp <- 0
+                    };
+                    c_cond_broadcast(pmarkCv());
+                    pmarkUnlock();
+                    inner <- false;
+                    running <- false
+                }
+            };
+            if (@inner) {
+                if (uGe(@sp, 16) && uGt(__rtAtomicLoad(ms.pmark_idle_workers, 0), 0)) {
+                    pmarkLock();
+                    if (uGt(@ms.pmark_idle_workers, 0) && uGe(@sp, 16)) {
+                        let curSp = @sp;
+                        let share0 = curSp >>> 1;
+                        let share = if (uGt(share0, pmarkPacketCap())) pmarkPacketCap() else share0;
+                        match @stackCell {
+                            Some(arr) -> {
+                                if (uLe(curSp, 64)) {
+                                    pmarkEnqueueItemsLocked(arr, share);
+                                    let rem = curSp - share;
+                                    sp <- rem;
+                                    let _ = c_memmove(__rtCellToPtr(arr), __rtCellToPtr(__rtIndex(arr, share)), rem * 16);
+                                    ()
+                                } else {
+                                    let rem = curSp - share;
+                                    sp <- rem;
+                                    pmarkEnqueueItemsLocked(__rtIndex(arr, rem), share)
+                                }
+                            },
+                            None -> (),
+                        };
+                        c_cond_signal(pmarkCv())
+                    };
+                    pmarkUnlock()
+                };
+                let nextSp = @sp - 1;
+                sp <- nextSp;
+                localPopped <- @localPopped + 1;
+                match @stackCell {
+                    Some(arr) -> {
+                        let it = __rtIndex(arr, nextSp);
+                        let hdrAddr = @it.hdr_addr;
+                        let largeWords = @it.payload_words;
+                        let hdrVal = loadHdrAt(hdrAddr);
+                        if (!isNoscanHdr(hdrVal)) {
+                            let fields: Cell Int = __rtPtrToCell(__rtIntToPtr(hdrAddr + headerSize()));
+                            if (hasPtrMaskHdr(hdrVal)) {
+                                let mask = cell getPtrMaskHdr(hdrVal);
+                                while (@mask != 0) {
+                                    let mv = @mask;
+                                    let i = trailingZeros(mv);
+                                    mask <- mv & (mv - 1);
+                                    let val = @__rtIndex(fields, i);
+                                    if (val != 0) {
+                                        let _ = tryMarkPtrParallel(val, stackCell, sp, capCell, localNursBytes, localNursObjs);
+                                        ()
+                                    }
+                                }
+                            } else if (isTypedescHdr(hdrVal)) {
+                                match getTypeDesc(getTypedescIdHdr(hdrVal)) {
+                                    Some(td) -> {
+                                        let pw = if (largeWords != 0) largeWords else getPayloadWordsHdr(hdrVal);
+                                        let ctx: Cell ScanTdParCtx = __rtAlloca();
+                                        ctx.fields <- fields;
+                                        ctx.stack <- stackCell;
+                                        ctx.sp <- sp;
+                                        ctx.cap <- capCell;
+                                        ctx.nurs_bytes <- localNursBytes;
+                                        ctx.nurs_objs <- localNursObjs;
+                                        forEachTypedescRange(td, pw, 0, pw, __rtFnPtr(scanTdParCb), __rtCellToPtr(ctx))
+                                    },
+                                    None -> (),
+                                }
+                            } else {
+                                __rtAtomicStore(ms.major_saw_conservative, 1i32, 0);
+                                let pw = if (largeWords != 0) largeWords else getPayloadWordsHdr(hdrVal);
+                                let i: Cell Int = __rtAlloca();
+                                i <- 0;
+                                while (uLt(@i, pw)) {
+                                    let k = @i;
+                                    let val = @__rtIndex(fields, k);
+                                    if (val != 0) {
+                                        pinNurseryForPtr(val);
+                                        let _ = tryMarkPtrParallel(val, stackCell, sp, capCell, localNursBytes, localNursObjs);
+                                        ()
+                                    };
+                                    i <- k + 1
+                                }
+                            }
+                        }
+                    },
+                    None -> { inner <- false },
+                }
+            }
+        };
+        if (@running) {
+            if (sliced) {
+                if (deadline != 0 && uGe(c_time_mono_ns(), deadline)) {
+                    __rtAtomicStore(ms.pmark_slice_stop, 1i32, 0)
+                };
+                if (__rtAtomicLoad(ms.pmark_slice_stop, 0) != 0i32) {
+                    pmarkLock();
+                    c_cond_broadcast(pmarkCv());
+                    pmarkUnlock();
+                    running <- false
+                }
+            };
+            if (@running) {
+                pmarkLock();
+                let waiting = cell true;
+                while (@waiting) {
+                    let hasWork = match @ms.pmark_head { Some(_) -> true, None -> false };
+                    if (hasWork || @ms.pmark_finished != 0i32 || __rtAtomicLoad(ms.pmark_slice_stop, 0) != 0i32) {
+                        waiting <- false
+                    } else {
+                        let _ = __rtAtomicFetchAdd(ms.pmark_idle_workers, 1, 0);
+                        if (@ms.pmark_idle_workers == @ms.pmark_total_workers) {
+                            ms.pmark_finished <- 1i32;
+                            c_cond_broadcast(pmarkCv());
+                            let _ = __rtAtomicFetchAdd(ms.pmark_idle_workers, -1, 0);
+                            waiting <- false
+                        } else {
+                            c_cond_wait(pmarkCv(), pmarkMu());
+                            let _ = __rtAtomicFetchAdd(ms.pmark_idle_workers, -1, 0);
+                            ()
+                        }
+                    }
+                };
+                let headEmpty = match @ms.pmark_head { Some(_) -> false, None -> true };
+                if ((@ms.pmark_finished != 0i32 && headEmpty) || __rtAtomicLoad(ms.pmark_slice_stop, 0) != 0i32) {
+                    pmarkUnlock();
+                    running <- false
+                } else {
+                    match @ms.pmark_head {
+                        None -> {
+                            pmarkUnlock();
+                            running <- false
+                        },
+                        Some(pkt) -> {
+                            ms.pmark_head <- @pkt.next;
+                            let pcnt = @pkt.count;
+                            if (uLt(@capCell, pcnt)) {
+                                let ncap = if (uGt(pcnt, 2048)) pcnt else 2048;
+                                let oldPtr: Option Ptr = match @stackCell {
+                                    Some(s) -> Some(__rtCellToPtr(s)),
+                                    None -> None,
+                                };
+                                match c_realloc(oldPtr, ncap * 16) {
+                                    None -> c_abort(),
+                                    Some(grown) -> {
+                                        stackCell <- Some(__rtPtrToCell(grown));
+                                        capCell <- ncap
+                                    },
+                                }
+                            };
+                            match @stackCell {
+                                Some(arr) -> {
+                                    let _ = c_memcpy(__rtCellToPtr(arr), __rtCellToPtr(pmarkPacketItems(pkt)), pcnt * 16);
+                                    ()
+                                },
+                                None -> (),
+                            };
+                            sp <- pcnt;
+                            pmarkReleasePacketLocked(pkt);
+                            pmarkUnlock()
+                        },
+                    }
+                }
+            }
+        }
+    };
+    if (uGt(@localNursObjs, 0)) {
+        let _ = __rtAtomicFetchAdd(ms.major_marked_nursery_bytes, @localNursBytes, 0);
+        let _ = __rtAtomicFetchAdd(ms.major_marked_nursery_objs, @localNursObjs, 0);
+        ()
+    }
+}
+
+def pmarkMinorNursCacheFlush(nc: Cell PmarkMinorNursCache): Void = match @nc.nurs {
+    Some(n) -> {
+        let _ = __rtAtomicFetchAdd(nursMid(n).live_count, @nc.count, 0);
+        let _ = __rtAtomicFetchAdd(nursTail(n).live_bytes, @nc.bytes, 0);
+        nc.nurs <- None;
+        nc.count <- 0i32;
+        nc.bytes <- 0i32
+    },
+    None -> (),
+}
+
+def tryMarkPtrParallelMinor(
+    payloadPtr: Int,
+    stackCell: Cell (Option (Cell GcMarkItem)),
+    spCell: Cell Int,
+    capCell: Cell Int,
+    nc: Cell PmarkMinorNursCache
+): Bool =
+    if (payloadPtr == 0 || (payloadPtr & (wordSize() - 1)) != 0) false
+    else {
+        let core = gcCore();
+        match findNursery(core, payloadPtr) {
+            Some(n) -> {
+                let t = nursTail(n);
+                if (readFlag(t.needs_sweep)) false
+                else {
+                    let base = @nursHead(n).base;
+                    let hdrAddr = payloadPtr - headerSize();
+                    if (uLt(hdrAddr, base + gcNurseryDataOff()) || uGe(hdrAddr, base + gcNurserySize())) false
+                    else {
+                        let slot = (hdrAddr - base) >>> 3;
+                        let widx = slot >>> 6;
+                        let bit = 1 << (slot & 63);
+                        if ((@__rtIndex(nursAllocBits(n), widx) & bit) == 0) false
+                        else {
+                            let mslot = __rtIndex(nursMarkBits(n), widx);
+                            if ((__rtAtomicLoad(mslot, 0) & bit) != 0) false
+                            else if ((atomicFetchOrI64(mslot, bit) & bit) != 0) false
+                            else {
+                                atomicSetFlagRelaxed(t.any_marked);
+                                let hdr = loadHdrAt(hdrAddr);
+                                let nlimit = base + gcNurserySize();
+                                let ob0 = (getPayloadWordsHdr(hdr) + 1) * wordSize();
+                                let ob = if (uGt(hdrAddr + ob0, nlimit)) nlimit - hdrAddr else ob0;
+                                let sameN = match @nc.nurs {
+                                    Some(prev) -> __rtPtrToInt(prev) == __rtPtrToInt(n),
+                                    None -> false,
+                                };
+                                if (sameN) {
+                                    nc.count <- intToI32((i32ToInt(@nc.count) & maskU32()) + 1);
+                                    nc.bytes <- intToI32((i32ToInt(@nc.bytes) & maskU32()) + ob)
+                                } else {
+                                    pmarkMinorNursCacheFlush(nc);
+                                    nc.nurs <- Some(n);
+                                    nc.count <- 1i32;
+                                    nc.bytes <- intToI32(ob)
+                                };
+                                let lLo = (hdrAddr - base) >>> gcNurseryLineShift();
+                                let lHi0 = ((hdrAddr + ob - 1) - base) >>> gcNurseryLineShift();
+                                let lHi = if (uGe(lHi0, gcNurseryLines())) gcNurseryLines() - 1 else lHi0;
+                                let lbits = nursLineBits(n);
+                                let ln = cell lLo;
+                                while (uLe(@ln, lHi)) {
+                                    let cur = @ln;
+                                    let lbit = 1 << (cur & 63);
+                                    let lslot = __rtIndex(lbits, cur >>> 6);
+                                    if ((__rtAtomicLoad(lslot, 0) & lbit) == 0) {
+                                        let _ = atomicFetchOrI64(lslot, lbit);
+                                        ()
+                                    };
+                                    ln <- cur + 1
+                                };
+                                if (!readFlag(t.is_noscan) && !isNoscanHdr(hdr)) {
+                                    if ((hdr & headerOldBit()) == 0) {
+                                        storeHdrAt(hdrAddr, hdr | headerOldBit())
+                                    };
+                                    pmarkLocalPush(stackCell, spCell, capCell, hdrAddr, 0)
+                                };
+                                true
+                            }
+                        }
+                    }
+                }
+            },
+            None -> match findChunk(core, payloadPtr) {
+                Some(ch) -> {
+                    let pidx = (payloadPtr - @ch.base) >>> gcPageShift();
+                    if (uLt(pidx, @ch.first_data_page)) false
+                    else {
+                        let page = chunkPageAt(ch, pidx);
+                        if (readU8(page.state) != gcPageInuse()) false
+                        else {
+                            let hdrAddr = payloadPtr - headerSize();
+                            let pbase = @page.base;
+                            if (uLt(hdrAddr, pbase)) false
+                            else {
+                                let off = hdrAddr - pbase;
+                                let slotSz = pageSlotSize(page);
+                                let cls = readU8(page.size_class);
+                                let slotIdx = fastSlotIndex(core, off, cls);
+                                if (slotIdx * slotSz != off) false
+                                else {
+                                    let widx = slotIdx >>> 6;
+                                    let bit = 1 << (slotIdx & 63);
+                                    if ((@__rtIndex(pageAllocBits(page), widx) & bit) == 0) false
+                                    else {
+                                        let mslot = __rtIndex(pageMarkBits(page), widx);
+                                        if ((__rtAtomicLoad(mslot, 0) & bit) != 0) false
+                                        else if ((atomicFetchOrI64(mslot, bit) & bit) != 0) false
+                                        else {
+                                            if (!readFlag(page.is_noscan)) {
+                                                let hdr = loadHdrAt(hdrAddr);
+                                                if (!isNoscanHdr(hdr)) {
+                                                    if ((hdr & headerOldBit()) == 0) {
+                                                        storeHdrAt(hdrAddr, hdr | headerOldBit())
+                                                    };
+                                                    pmarkLocalPush(stackCell, spCell, capCell, hdrAddr, 0)
+                                                }
+                                            };
+                                            true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                None -> match findLargeObj(core, payloadPtr) {
+                    Some(lo) ->
+                        if (atomicTrySetFlagRelaxed(lo.marked)) {
+                            let hdrAddr = payloadPtr - headerSize();
+                            let hdr = loadHdrAt(hdrAddr);
+                            if (!isNoscanHdr(hdr)) {
+                                if ((hdr & headerOldBit()) == 0) {
+                                    storeHdrAt(hdrAddr, hdr | headerOldBit())
+                                };
+                                pmarkLocalPush(stackCell, spCell, capCell, hdrAddr, @lo.payload_words)
+                            };
+                            true
+                        } else false,
+                    None -> false,
+                },
+            },
+        }
+    }
+
+extern data ScanTdMinorCtx {
+    fields: Cell Int,
+    stack: Cell (Option (Cell GcMarkItem)),
+    sp: Cell Int,
+    cap: Cell Int,
+    nc: Cell PmarkMinorNursCache,
+}
+
+def scanTdMinorCb(idx: Int, ctxPtr: Ptr): Void = {
+    let ctx: Cell ScanTdMinorCtx = __rtPtrToCell(ctxPtr);
+    let val = @__rtIndex(@ctx.fields, idx);
+    if (val != 0) {
+        let _ = tryMarkPtrParallelMinor(val, @ctx.stack, @ctx.sp, @ctx.cap, @ctx.nc);
+        ()
+    }
+}
+
+pub def pmarkDrainWorkerMinor(stackCell: Cell (Option (Cell GcMarkItem)), capCell: Cell Int): Void = {
+    let ms = gcMark();
+    let sp: Cell Int = __rtAlloca();
+    sp <- 0;
+    let nc: Cell PmarkMinorNursCache = __rtAlloca();
+    nc.nurs <- None;
+    nc.count <- 0i32;
+    nc.bytes <- 0i32;
+
+    let running = cell true;
+    while (@running) {
+        while (uGt(@sp, 0)) {
+            if (uGe(@sp, 16) && uGt(__rtAtomicLoad(ms.pmark_idle_workers, 0), 0)) {
+                pmarkLock();
+                if (uGt(@ms.pmark_idle_workers, 0) && uGe(@sp, 16)) {
+                    let curSp = @sp;
+                    let share0 = curSp >>> 1;
+                    let share = if (uGt(share0, pmarkPacketCap())) pmarkPacketCap() else share0;
+                    match @stackCell {
+                        Some(arr) -> {
+                            if (uLe(curSp, 64)) {
+                                pmarkEnqueueItemsLocked(arr, share);
+                                let rem = curSp - share;
+                                sp <- rem;
+                                let _ = c_memmove(__rtCellToPtr(arr), __rtCellToPtr(__rtIndex(arr, share)), rem * 16);
+                                ()
+                            } else {
+                                let rem = curSp - share;
+                                sp <- rem;
+                                pmarkEnqueueItemsLocked(__rtIndex(arr, rem), share)
+                            }
+                        },
+                        None -> (),
+                    };
+                    c_cond_signal(pmarkCv())
+                };
+                pmarkUnlock()
+            };
+            let nextSp = @sp - 1;
+            sp <- nextSp;
+            match @stackCell {
+                Some(arr) -> {
+                    let it = __rtIndex(arr, nextSp);
+                    let hdrAddr = @it.hdr_addr;
+                    let largeWords = @it.payload_words;
+                    let hdrVal = loadHdrAt(hdrAddr);
+                    if (!isNoscanHdr(hdrVal)) {
+                        let fields: Cell Int = __rtPtrToCell(__rtIntToPtr(hdrAddr + headerSize()));
+                        if (hasPtrMaskHdr(hdrVal)) {
+                            let mask = cell getPtrMaskHdr(hdrVal);
+                            while (@mask != 0) {
+                                let mv = @mask;
+                                let i = trailingZeros(mv);
+                                mask <- mv & (mv - 1);
+                                let val = @__rtIndex(fields, i);
+                                if (val != 0) {
+                                    let _ = tryMarkPtrParallelMinor(val, stackCell, sp, capCell, nc);
+                                    ()
+                                }
+                            }
+                        } else if (isTypedescHdr(hdrVal)) {
+                            match getTypeDesc(getTypedescIdHdr(hdrVal)) {
+                                Some(td) -> {
+                                    let pw = if (largeWords != 0) largeWords else getPayloadWordsHdr(hdrVal);
+                                    let ctx: Cell ScanTdMinorCtx = __rtAlloca();
+                                    ctx.fields <- fields;
+                                    ctx.stack <- stackCell;
+                                    ctx.sp <- sp;
+                                    ctx.cap <- capCell;
+                                    ctx.nc <- nc;
+                                    forEachTypedescRange(td, pw, 0, pw, __rtFnPtr(scanTdMinorCb), __rtCellToPtr(ctx))
+                                },
+                                None -> (),
+                            }
+                        } else {
+                            let pw = if (largeWords != 0) largeWords else getPayloadWordsHdr(hdrVal);
+                            let i: Cell Int = __rtAlloca();
+                            i <- 0;
+                            while (uLt(@i, pw)) {
+                                let k = @i;
+                                let val = @__rtIndex(fields, k);
+                                if (val != 0) {
+                                    let _ = tryMarkPtrParallelMinor(val, stackCell, sp, capCell, nc);
+                                    ()
+                                };
+                                i <- k + 1
+                            }
+                        }
+                    }
+                },
+                None -> { sp <- 0 },
+            }
+        };
+        pmarkLock();
+        let waiting = cell true;
+        while (@waiting) {
+            let hasWork = match @ms.pmark_head { Some(_) -> true, None -> false };
+            if (hasWork || @ms.pmark_finished != 0i32) {
+                waiting <- false
+            } else {
+                let _ = __rtAtomicFetchAdd(ms.pmark_idle_workers, 1, 0);
+                if (@ms.pmark_idle_workers == @ms.pmark_total_workers) {
+                    ms.pmark_finished <- 1i32;
+                    c_cond_broadcast(pmarkCv());
+                    let _ = __rtAtomicFetchAdd(ms.pmark_idle_workers, -1, 0);
+                    waiting <- false
+                } else {
+                    c_cond_wait(pmarkCv(), pmarkMu());
+                    let _ = __rtAtomicFetchAdd(ms.pmark_idle_workers, -1, 0);
+                    ()
+                }
+            }
+        };
+        let headEmpty = match @ms.pmark_head { Some(_) -> false, None -> true };
+        if (@ms.pmark_finished != 0i32 && headEmpty) {
+            pmarkUnlock();
+            pmarkMinorNursCacheFlush(nc);
+            running <- false
+        } else {
+            match @ms.pmark_head {
+                None -> {
+                    pmarkUnlock();
+                    pmarkMinorNursCacheFlush(nc);
+                    running <- false
+                },
+                Some(pkt) -> {
+                    ms.pmark_head <- @pkt.next;
+                    let pcnt = @pkt.count;
+                    if (uLt(@capCell, pcnt)) {
+                        let ncap = if (uGt(pcnt, 2048)) pcnt else 2048;
+                        let oldPtr: Option Ptr = match @stackCell {
+                            Some(s) -> Some(__rtCellToPtr(s)),
+                            None -> None,
+                        };
+                        match c_realloc(oldPtr, ncap * 16) {
+                            None -> c_abort(),
+                            Some(grown) -> {
+                                stackCell <- Some(__rtPtrToCell(grown));
+                                capCell <- ncap
+                            },
+                        }
+                    };
+                    match @stackCell {
+                        Some(arr) -> {
+                            let _ = c_memcpy(__rtCellToPtr(arr), __rtCellToPtr(pmarkPacketItems(pkt)), pcnt * 16);
+                            ()
+                        },
+                        None -> (),
+                    };
+                    sp <- pcnt;
+                    pmarkReleasePacketLocked(pkt);
+                    pmarkUnlock()
+                },
+            }
+        }
+    }
+}
+
+// ---- True Concurrent Tri-Color Major Mark Snapshot & Workers ----
+
+pub def cmarkFreeSnapshotLocked(): Void = {
+    let ms = gcMark();
+    match @ms.cmark_nurs_bmap { Some(p) -> c_free(Some(__rtCellToPtr(p))), None -> () };
+    ms.cmark_nurs_bmap <- None;
+    match @ms.cmark_nurs_sorted { Some(p) -> c_free(Some(__rtCellToPtr(p))), None -> () };
+    ms.cmark_nurs_sorted <- None;
+    ms.cmark_nurs_base <- 0;
+    ms.cmark_nurs_span <- 0;
+    ms.cmark_nurs_count <- 0;
+
+    match @ms.cmark_chunks { Some(p) -> c_free(Some(__rtCellToPtr(p))), None -> () };
+    ms.cmark_chunks <- None;
+    ms.cmark_chunk_count <- 0;
+    ms.cmark_chunk_min <- -1;
+    ms.cmark_chunk_max <- 0;
+
+    match @ms.cmark_larges { Some(p) -> c_free(Some(__rtCellToPtr(p))), None -> () };
+    ms.cmark_larges <- None;
+    ms.cmark_large_count <- 0;
+    ms.cmark_large_min <- -1;
+    ms.cmark_large_max <- 0;
+
+    match @ms.cmark_type_descs { Some(p) -> c_free(Some(__rtCellToPtr(p))), None -> () };
+    ms.cmark_type_descs <- None;
+    ms.cmark_type_desc_count <- 0
+}
+
+pub def cmarkBuildSnapshotLocked(): Bool = {
+    let core = gcCore();
+    let ms = gcMark();
+    cmarkFreeSnapshotLocked();
+    ms.cmark_deferred_len <- 0;
+    let ok = cell true;
+
+    // 1. Snapshot all pre-Initial-Mark nurseries
+    let ncnt = cell 0;
+    let nlo = cell -1;
+    let nhi = cell 0;
+    let curN: Cell (Option Ptr) = __rtAlloca();
+    curN <- @core.nurseries_head;
+    let walkN = cell true;
+    while (@walkN) {
+        match @curN {
+            None -> { walkN <- false },
+            Some(n) -> {
+                let nb = @nursHead(n).base;
+                ncnt <- @ncnt + 1;
+                if (uLt(nb, @nlo)) nlo <- nb;
+                if (uGt(nb + gcNurserySize(), @nhi)) nhi <- nb + gcNurserySize();
+                curN <- @nursMid(n).next
+            },
+        }
+    };
+    let totalN = @ncnt;
+    ms.cmark_nurs_count <- totalN;
+    if (uGt(totalN, 0)) {
+        let baseLo = @nlo;
+        let span = @nhi - baseLo;
+        ms.cmark_nurs_base <- baseLo;
+        ms.cmark_nurs_span <- span;
+        let bmapBits = span >>> gcNurseryShift();
+        let bmapWords = (bmapBits + 63) >>> 6;
+        if (uGt(bmapWords, 0) && uLe(bmapWords, cmarkNursBmapMaxWords())) {
+            match c_calloc(bmapWords, 8) {
+                None -> {
+                    cmarkFreeSnapshotLocked();
+                    ok <- false
+                },
+                Some(raw) -> {
+                    let bmap: Cell Int = __rtPtrToCell(raw);
+                    ms.cmark_nurs_bmap <- Some(bmap);
+                    curN <- @core.nurseries_head;
+                    walkN <- true;
+                    while (@walkN) {
+                        match @curN {
+                            None -> { walkN <- false },
+                            Some(n) -> {
+                                let bi = (@nursHead(n).base - baseLo) >>> gcNurseryShift();
+                                let slot = __rtIndex(bmap, bi >>> 6);
+                                slot <- @slot | (1 << (bi & 63));
+                                curN <- @nursMid(n).next
+                            },
+                        }
+                    }
+                },
+            }
+        } else {
+            match c_malloc(totalN * 8) {
+                None -> {
+                    cmarkFreeSnapshotLocked();
+                    ok <- false
+                },
+                Some(raw) -> {
+                    let arr: Cell Int = __rtPtrToCell(raw);
+                    ms.cmark_nurs_sorted <- Some(arr);
+                    let idx: Cell Int = __rtAlloca();
+                    idx <- 0;
+                    curN <- @core.nurseries_head;
+                    walkN <- true;
+                    while (@walkN) {
+                        match @curN {
+                            None -> { walkN <- false },
+                            Some(n) -> {
+                                __rtIndex(arr, @idx) <- @nursHead(n).base;
+                                idx <- @idx + 1;
+                                curN <- @nursMid(n).next
+                            },
+                        }
+                    };
+                    sortU64Asc(arr, totalN)
+                },
+            }
+        }
+    };
+
+    // 2. Snapshot all pre-Initial-Mark chunks & their GC_PAGE_INUSE masks
+    if (@ok) {
+        let ccnt = cell 0;
+        let curC: Cell (Option (Cell GcChunk)) = __rtAlloca();
+        curC <- @core.chunks_head;
+        let walkC = cell true;
+        while (@walkC) {
+            match @curC {
+                None -> { walkC <- false },
+                Some(ch) -> {
+                    ccnt <- @ccnt + 1;
+                    curC <- @ch.next
+                },
+            }
+        };
+        if (uGt(@ccnt, 0)) {
+            match c_malloc(@ccnt * 56) {
+                None -> {
+                    cmarkFreeSnapshotLocked();
+                    ok <- false
+                },
+                Some(raw) -> {
+                    let entries: Cell CmarkChunkEntry = __rtPtrToCell(raw);
+                    ms.cmark_chunks <- Some(entries);
+                    let idx: Cell Int = __rtAlloca();
+                    let clo = cell -1;
+                    let chi = cell 0;
+                    idx <- 0;
+                    curC <- @core.chunks_head;
+                    walkC <- true;
+                    while (@walkC) {
+                        match @curC {
+                            None -> { walkC <- false },
+                            Some(ch) -> {
+                                let m0 = cell 0;
+                                let m1 = cell 0;
+                                let m2 = cell 0;
+                                let m3 = cell 0;
+                                let anyInuse = cell false;
+                                let pi = cell @ch.first_data_page;
+                                while (uLt(@pi, gcPagesPerChunk())) {
+                                    let k = @pi;
+                                    if (readU8(chunkPageAt(ch, k).state) == gcPageInuse()) {
+                                        let bit = 1 << (k & 63);
+                                        let wi = k >>> 6;
+                                        if (wi == 0) m0 <- @m0 | bit
+                                        else if (wi == 1) m1 <- @m1 | bit
+                                        else if (wi == 2) m2 <- @m2 | bit
+                                        else m3 <- @m3 | bit;
+                                        anyInuse <- true
+                                    };
+                                    pi <- k + 1
+                                };
+                                if (@anyInuse) {
+                                    let e = __rtIndex(entries, @idx);
+                                    let cb = @ch.base;
+                                    e.base <- cb;
+                                    e.chunk <- ch;
+                                    e.first_data_page <- @ch.first_data_page;
+                                    e.mask0 <- @m0;
+                                    e.mask1 <- @m1;
+                                    e.mask2 <- @m2;
+                                    e.mask3 <- @m3;
+                                    idx <- @idx + 1;
+                                    if (uLt(cb, @clo)) clo <- cb;
+                                    if (uGt(cb + gcChunkSize(), @chi)) chi <- cb + gcChunkSize()
+                                };
+                                curC <- @ch.next
+                            },
+                        }
+                    };
+                    if (uGt(@idx, 0)) {
+                        sortCmarkChunksAsc(entries, @idx);
+                        ms.cmark_chunk_count <- @idx;
+                        ms.cmark_chunk_min <- @clo;
+                        ms.cmark_chunk_max <- @chi
+                    } else {
+                        c_free(Some(raw));
+                        ms.cmark_chunks <- None
+                    }
+                },
+            }
+        }
+    };
+
+    // 3. Snapshot all pre-Initial-Mark large objects
+    if (@ok) {
+        let lcnt = cell 0;
+        let curL: Cell (Option (Cell GcLarge)) = __rtAlloca();
+        curL <- @core.large_head;
+        let walkL = cell true;
+        while (@walkL) {
+            match @curL {
+                None -> { walkL <- false },
+                Some(lo) -> {
+                    lcnt <- @lcnt + 1;
+                    curL <- @lo.next
+                },
+            }
+        };
+        let totalL = @lcnt;
+        if (uGt(totalL, 0)) {
+            match c_malloc(totalL * 16) {
+                None -> {
+                    cmarkFreeSnapshotLocked();
+                    ok <- false
+                },
+                Some(raw) -> {
+                    let arr: Cell CmarkLargeEntry = __rtPtrToCell(raw);
+                    ms.cmark_larges <- Some(arr);
+                    let idx: Cell Int = __rtAlloca();
+                    let llo = cell -1;
+                    let lhi = cell 0;
+                    idx <- 0;
+                    curL <- @core.large_head;
+                    walkL <- true;
+                    while (@walkL) {
+                        match @curL {
+                            None -> { walkL <- false },
+                            Some(lo) -> {
+                                let pp = @lo.payload_ptr;
+                                let e = __rtIndex(arr, @idx);
+                                e.payload_ptr <- pp;
+                                e.obj <- lo;
+                                idx <- @idx + 1;
+                                if (uLt(pp, @llo)) llo <- pp;
+                                if (uGt(pp, @lhi)) lhi <- pp;
+                                curL <- @lo.next
+                            },
+                        }
+                    };
+                    sortCmarkLargesAsc(arr, totalL);
+                    ms.cmark_large_count <- totalL;
+                    ms.cmark_large_min <- @llo;
+                    ms.cmark_large_max <- @lhi
+                },
+            }
+        }
+    };
+
+    // 4. Snapshot registered type descriptors
+    if (@ok) {
+        let tdCnt: Cell Int32 = __rtAlloca();
+        tdCnt <- 0i32;
+        let snapOpt = snapshotTypeDescsLocked(tdCnt);
+        if (@tdCnt < 0i32) {
+            cmarkFreeSnapshotLocked();
+            ok <- false
+        } else {
+            ms.cmark_type_descs <- match snapOpt {
+                Some(p) -> Some(__rtPtrToCell(p)),
+                None -> None,
+            };
+            ms.cmark_type_desc_count <- i32ToInt(@tdCnt) & maskU32()
+        }
+    };
+
+    @ok
+}
+
+def findNurseryConc(addr: Int): Option Ptr = {
+    let ms = gcMark();
+    let off = addr - @ms.cmark_nurs_base;
+    if (@ms.cmark_nurs_count == 0 || uGe(off, @ms.cmark_nurs_span)) None
+    else match @ms.cmark_nurs_bmap {
+        Some(bmap) -> {
+            let bi = off >>> gcNurseryShift();
+            if ((@__rtIndex(bmap, bi >>> 6) & (1 << (bi & 63))) == 0) None
+            else Some(__rtIntToPtr(addr & (~(gcNurserySize() - 1))))
+        },
+        None -> match @ms.cmark_nurs_sorted {
+            None -> None,
+            Some(arr) -> {
+                let nbase = addr & (~(gcNurserySize() - 1));
+                let lo = cell 0;
+                let hi = cell @ms.cmark_nurs_count;
+                let res: Cell (Option Ptr) = __rtAlloca();
+                res <- None;
+                while (uLt(@lo, @hi)) {
+                    let mid = @lo + ((@hi - @lo) >>> 1);
+                    let mv = @__rtIndex(arr, mid);
+                    if (mv == nbase) {
+                        res <- Some(__rtIntToPtr(nbase));
+                        lo <- @hi
+                    } else if (uLt(mv, nbase)) {
+                        lo <- mid + 1
+                    } else {
+                        hi <- mid
+                    }
+                };
+                @res
+            },
+        },
+    }
+}
+
+def findChunkConc(addr: Int): Option (Cell CmarkChunkEntry) = {
+    let ms = gcMark();
+    if (@ms.cmark_chunk_count == 0 || uLt(addr, @ms.cmark_chunk_min) || uGe(addr, @ms.cmark_chunk_max)) None
+    else match @ms.cmark_chunks {
+        None -> None,
+        Some(arr) -> {
+            let cbase = addr & (~(gcChunkSize() - 1));
+            let lo = cell 0;
+            let hi = cell @ms.cmark_chunk_count;
+            let res: Cell (Option (Cell CmarkChunkEntry)) = __rtAlloca();
+            res <- None;
+            while (uLt(@lo, @hi)) {
+                let mid = @lo + ((@hi - @lo) >>> 1);
+                let e = __rtIndex(arr, mid);
+                let mv = @e.base;
+                if (mv == cbase) {
+                    res <- Some(e);
+                    lo <- @hi
+                } else if (uLt(mv, cbase)) {
+                    lo <- mid + 1
+                } else {
+                    hi <- mid
+                }
+            };
+            @res
+        },
+    }
+}
+
+def findLargeObjConc(payloadPtr: Int): Option (Cell GcLarge) = {
+    let ms = gcMark();
+    if (@ms.cmark_large_count == 0 || uLt(payloadPtr, @ms.cmark_large_min) || uGt(payloadPtr, @ms.cmark_large_max)) None
+    else match @ms.cmark_larges {
+        None -> None,
+        Some(arr) -> {
+            let lo = cell 0;
+            let hi = cell @ms.cmark_large_count;
+            let res: Cell (Option (Cell GcLarge)) = __rtAlloca();
+            res <- None;
+            while (uLt(@lo, @hi)) {
+                let mid = @lo + ((@hi - @lo) >>> 1);
+                let e = __rtIndex(arr, mid);
+                let mv = @e.payload_ptr;
+                if (mv == payloadPtr) {
+                    res <- Some(@e.obj);
+                    lo <- @hi
+                } else if (uLt(mv, payloadPtr)) {
+                    lo <- mid + 1
+                } else {
+                    hi <- mid
+                }
+            };
+            @res
+        },
+    }
+}
+
+def cmarkChunkPageInuse(ce: Cell CmarkChunkEntry, pidx: Int): Bool = {
+    let bit = 1 << (pidx & 63);
+    let wi = pidx >>> 6;
+    let m =
+        if (wi == 0) @ce.mask0
+        else if (wi == 1) @ce.mask1
+        else if (wi == 2) @ce.mask2
+        else @ce.mask3;
+    (m & bit) != 0
+}
+
+def cmarkFlushDeferredLocked(buf: Cell Int, count: Int): Void = {
+    if (uGt(count, 0)) {
+        let ms = gcMark();
+        let need = @ms.cmark_deferred_len + count;
+        if (uGt(need, @ms.cmark_deferred_cap)) {
+            let ncap = cell (if (@ms.cmark_deferred_cap == 0) 512 else @ms.cmark_deferred_cap);
+            while (uLt(@ncap, need)) {
+                ncap <- @ncap * 2
+            };
+            let oldPtr: Option Ptr = match @ms.cmark_deferred {
+                Some(p) -> Some(__rtCellToPtr(p)),
+                None -> None,
+            };
+            match c_realloc(oldPtr, @ncap * 8) {
+                None -> c_abort(),
+                Some(nb) -> {
+                    ms.cmark_deferred <- Some(__rtPtrToCell(nb));
+                    ms.cmark_deferred_cap <- @ncap
+                },
+            }
+        };
+        match @ms.cmark_deferred {
+            Some(defArr) -> {
+                let _ = c_memcpy(__rtCellToPtr(__rtIndex(defArr, @ms.cmark_deferred_len)), __rtCellToPtr(buf), count * 8);
+                ms.cmark_deferred_len <- need
+            },
+            None -> (),
+        }
+    }
+}
+
+def cmarkLocalDefer(
+    payloadPtr: Int,
+    localDef: Cell Int,
+    localDefLen: Cell Int,
+    dedup: Cell Int
+): Void = {
+    let h = (((payloadPtr >>> 3) * 2654435761) & (cmarkDedupSize() - 1));
+    let dslot = __rtIndex(dedup, h);
+    if (@dslot != payloadPtr) {
+        dslot <- payloadPtr;
+        if (uGe(@localDefLen, cmarkLocalDeferCap())) {
+            pmarkLock();
+            cmarkFlushDeferredLocked(localDef, @localDefLen);
+            pmarkUnlock();
+            localDefLen <- 0
+        };
+        let cur = @localDefLen;
+        __rtIndex(localDef, cur) <- payloadPtr;
+        localDefLen <- cur + 1
+    }
+}
+
+def tryMarkPtrConc(
+    payloadPtr: Int,
+    stackCell: Cell (Option (Cell GcMarkItem)),
+    spCell: Cell Int,
+    capCell: Cell Int,
+    nursBytesCell: Cell Int,
+    nursObjsCell: Cell Int,
+    localDef: Cell Int,
+    localDefLen: Cell Int,
+    dedup: Cell Int
+): Bool =
+    if (payloadPtr == 0 || (payloadPtr & (wordSize() - 1)) != 0) false
+    else {
+        let core = gcCore();
+        let ms = gcMark();
+        match findNurseryConc(payloadPtr) {
+            Some(n) -> {
+                let base = @nursHead(n).base;
+                let hdrAddr = payloadPtr - headerSize();
+                if (uLt(hdrAddr, base + gcNurseryDataOff()) || uGe(hdrAddr, base + gcNurserySize())) false
+                else {
+                    let slot = (hdrAddr - base) >>> 3;
+                    let widx = slot >>> 6;
+                    let bit = 1 << (slot & 63);
+                    if ((@__rtIndex(nursAllocBits(n), widx) & bit) == 0) false
+                    else {
+                        let mslot = __rtIndex(nursMarkBits(n), widx);
+                        if ((__rtAtomicLoad(mslot, 0) & bit) != 0) false
+                        else {
+                            let hdr = loadHdrAt(hdrAddr);
+                            let t = nursTail(n);
+                            let isNs = readFlag(t.is_noscan) || isNoscanHdr(hdr);
+                            let deferObj =
+                                if (isNs) false
+                                else {
+                                    let isExact = hasPtrMaskHdr(hdr) || isTypedescHdr(hdr);
+                                    if ((hdr & headerOldBit()) == 0 || !isExact) {
+                                        if (!isExact) {
+                                            __rtAtomicStore(ms.major_saw_conservative, 1i32, 0)
+                                        };
+                                        cmarkLocalDefer(payloadPtr, localDef, localDefLen, dedup);
+                                        true
+                                    } else false
+                                };
+                            if (deferObj) false
+                            else if ((atomicFetchOrI64(mslot, bit) & bit) != 0) false
+                            else {
+                                atomicSetFlagRelaxed(t.any_marked);
+                                let nlimit = base + gcNurserySize();
+                                let ob0 = (getPayloadWordsHdr(hdr) + 1) * wordSize();
+                                let ob = if (uGt(hdrAddr + ob0, nlimit)) nlimit - hdrAddr else ob0;
+                                nursBytesCell <- @nursBytesCell + ob;
+                                nursObjsCell <- @nursObjsCell + 1;
+                                if (!isNs) {
+                                    pmarkLocalPush(stackCell, spCell, capCell, hdrAddr, 0)
+                                };
+                                true
+                            }
+                        }
+                    }
+                }
+            },
+            None -> match findChunkConc(payloadPtr) {
+                Some(ce) -> {
+                    let pidx = (payloadPtr - @ce.base) >>> gcPageShift();
+                    if (uLt(pidx, @ce.first_data_page) || !cmarkChunkPageInuse(ce, pidx)) false
+                    else {
+                        let page = chunkPageAt(@ce.chunk, pidx);
+                        let hdrAddr = payloadPtr - headerSize();
+                        let pbase = @page.base;
+                        if (uLt(hdrAddr, pbase)) false
+                        else {
+                            let off = hdrAddr - pbase;
+                            let slotSz = pageSlotSize(page);
+                            let cls = readU8(page.size_class);
+                            let slotIdx = fastSlotIndex(core, off, cls);
+                            if (slotIdx * slotSz != off) false
+                            else {
+                                let widx = slotIdx >>> 6;
+                                let bit = 1 << (slotIdx & 63);
+                                if ((@__rtIndex(pageAllocBits(page), widx) & bit) == 0) false
+                                else {
+                                    let mslot = __rtIndex(pageMarkBits(page), widx);
+                                    if ((__rtAtomicLoad(mslot, 0) & bit) != 0) false
+                                    else {
+                                        let hdr = loadHdrAt(hdrAddr);
+                                        let isNs = readFlag(page.is_noscan) || isNoscanHdr(hdr);
+                                        let deferObj =
+                                            if (isNs) false
+                                            else {
+                                                let isExact = hasPtrMaskHdr(hdr) || isTypedescHdr(hdr);
+                                                if ((hdr & headerOldBit()) == 0 || !isExact) {
+                                                    if (!isExact) {
+                                                        __rtAtomicStore(ms.major_saw_conservative, 1i32, 0)
+                                                    };
+                                                    cmarkLocalDefer(payloadPtr, localDef, localDefLen, dedup);
+                                                    true
+                                                } else false
+                                            };
+                                        if (deferObj) false
+                                        else if ((atomicFetchOrI64(mslot, bit) & bit) != 0) false
+                                        else {
+                                            if (!isNs) {
+                                                pmarkLocalPush(stackCell, spCell, capCell, hdrAddr, 0)
+                                            };
+                                            true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                None -> match findLargeObjConc(payloadPtr) {
+                    Some(lo) ->
+                        if (atomicReadFlagRelaxed(lo.marked)) false
+                        else {
+                            let hdrAddr = payloadPtr - headerSize();
+                            let hdr = loadHdrAt(hdrAddr);
+                            let isNs = isNoscanHdr(hdr);
+                            let deferObj =
+                                if (isNs) false
+                                else {
+                                    let isExact = hasPtrMaskHdr(hdr) || isTypedescHdr(hdr);
+                                    if ((hdr & headerOldBit()) == 0 || !isExact) {
+                                        if (!isExact) {
+                                            __rtAtomicStore(ms.major_saw_conservative, 1i32, 0)
+                                        };
+                                        cmarkLocalDefer(payloadPtr, localDef, localDefLen, dedup);
+                                        true
+                                    } else false
+                                };
+                            if (deferObj) false
+                            else if (atomicCasFlagRelaxed(lo.marked)) {
+                                if (!isNs) {
+                                    pmarkLocalPush(stackCell, spCell, capCell, hdrAddr, @lo.payload_words)
+                                };
+                                true
+                            } else false
+                        },
+                    None -> false,
+                },
+            },
+        }
+    }
+
+extern data ScanTdConcCtx {
+    fields: Cell Int,
+    stack: Cell (Option (Cell GcMarkItem)),
+    sp: Cell Int,
+    cap: Cell Int,
+    nurs_bytes: Cell Int,
+    nurs_objs: Cell Int,
+    local_def: Cell Int,
+    local_def_len: Cell Int,
+    dedup: Cell Int,
+}
+
+def scanTdConcCb(idx: Int, ctxPtr: Ptr): Void = {
+    let ctx: Cell ScanTdConcCtx = __rtPtrToCell(ctxPtr);
+    let val = __rtAtomicLoad(__rtIndex(@ctx.fields, idx), 0);
+    if (val != 0) {
+        let _ = tryMarkPtrConc(
+            val, @ctx.stack, @ctx.sp, @ctx.cap,
+            @ctx.nurs_bytes, @ctx.nurs_objs,
+            @ctx.local_def, @ctx.local_def_len, @ctx.dedup
+        );
+        ()
+    }
+}
+
+def cmarkLookupTypeDesc(ms: Cell GcMarkState, did: Int32): Option Ptr = {
+    let didU = i32ToInt(did) & maskU32();
+    if (uGt(didU, 0) && uLe(didU, @ms.cmark_type_desc_count)) {
+        match @ms.cmark_type_descs {
+            Some(arr) -> @__rtIndex(arr, didU),
+            None -> None,
+        }
+    } else None
+}
+
+pub def pmarkDrainWorkerConc(stackCell: Cell (Option (Cell GcMarkItem)), capCell: Cell Int): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    let sp: Cell Int = __rtAlloca();
+    let localNursBytes: Cell Int = __rtAlloca();
+    let localNursObjs: Cell Int = __rtAlloca();
+    let localPopped = cell 0;
+    let localDefLen: Cell Int = __rtAlloca();
+    sp <- 0;
+    localNursBytes <- 0;
+    localNursObjs <- 0;
+    localDefLen <- 0;
+    let localDef: Cell Int = __rtAllocaArray(256);
+    let dedup: Cell Int = __rtAllocaArray(64);
+    let _ = c_memset(__rtCellToPtr(dedup), 0i32, 64 * 8);
+
+    let running = cell true;
+    while (@running) {
+        let inner = cell true;
+        while (@inner && uGt(@sp, 0)) {
+            if ((@localPopped & 63) == 0 && __rtAtomicLoad(ms.pmark_slice_stop, 1) != 0i32) {
+                pmarkLock();
+                if (uGt(@sp, 0)) {
+                    match @stackCell {
+                        Some(arr) -> pmarkEnqueueItemsLocked(arr, @sp),
+                        None -> (),
+                    };
+                    sp <- 0
+                };
+                c_cond_broadcast(pmarkCv());
+                pmarkUnlock();
+                inner <- false;
+                running <- false
+            };
+            if (@inner) {
+                if (uGe(@sp, 16) && uGt(__rtAtomicLoad(ms.pmark_idle_workers, 0), 0)) {
+                    pmarkLock();
+                    if (uGt(@ms.pmark_idle_workers, 0) && uGe(@sp, 16)) {
+                        let curSp = @sp;
+                        let share0 = curSp >>> 1;
+                        let share = if (uGt(share0, pmarkPacketCap())) pmarkPacketCap() else share0;
+                        match @stackCell {
+                            Some(arr) -> {
+                                if (uLe(curSp, 64)) {
+                                    pmarkEnqueueItemsLocked(arr, share);
+                                    let rem = curSp - share;
+                                    sp <- rem;
+                                    let _ = c_memmove(__rtCellToPtr(arr), __rtCellToPtr(__rtIndex(arr, share)), rem * 16);
+                                    ()
+                                } else {
+                                    let rem = curSp - share;
+                                    sp <- rem;
+                                    pmarkEnqueueItemsLocked(__rtIndex(arr, rem), share)
+                                }
+                            },
+                            None -> (),
+                        };
+                        c_cond_signal(pmarkCv())
+                    };
+                    pmarkUnlock()
+                };
+                let nextSp = @sp - 1;
+                sp <- nextSp;
+                localPopped <- @localPopped + 1;
+                match @stackCell {
+                    Some(arr) -> {
+                        let it = __rtIndex(arr, nextSp);
+                        let hdrAddr = @it.hdr_addr;
+                        let largeWords = @it.payload_words;
+                        let hdrVal = loadHdrAt(hdrAddr);
+                        if (!isNoscanHdr(hdrVal)) {
+                            let fields: Cell Int = __rtPtrToCell(__rtIntToPtr(hdrAddr + headerSize()));
+                            if (hasPtrMaskHdr(hdrVal)) {
+                                let mask = cell getPtrMaskHdr(hdrVal);
+                                while (@mask != 0) {
+                                    let mv = @mask;
+                                    let i = trailingZeros(mv);
+                                    mask <- mv & (mv - 1);
+                                    let val = __rtAtomicLoad(__rtIndex(fields, i), 0);
+                                    if (val != 0) {
+                                        let _ = tryMarkPtrConc(
+                                            val, stackCell, sp, capCell,
+                                            localNursBytes, localNursObjs,
+                                            localDef, localDefLen, dedup
+                                        );
+                                        ()
+                                    }
+                                }
+                            } else if (isTypedescHdr(hdrVal)) {
+                                match cmarkLookupTypeDesc(ms, getTypedescIdHdr(hdrVal)) {
+                                    Some(td) -> {
+                                        let pw = if (largeWords != 0) largeWords else getPayloadWordsHdr(hdrVal);
+                                        let ctx: Cell ScanTdConcCtx = __rtAlloca();
+                                        ctx.fields <- fields;
+                                        ctx.stack <- stackCell;
+                                        ctx.sp <- sp;
+                                        ctx.cap <- capCell;
+                                        ctx.nurs_bytes <- localNursBytes;
+                                        ctx.nurs_objs <- localNursObjs;
+                                        ctx.local_def <- localDef;
+                                        ctx.local_def_len <- localDefLen;
+                                        ctx.dedup <- dedup;
+                                        forEachTypedescRange(td, pw, 0, pw, __rtFnPtr(scanTdConcCb), __rtCellToPtr(ctx))
+                                    },
+                                    None -> (),
+                                }
+                            } else {
+                                __rtAtomicStore(ms.major_saw_conservative, 1i32, 0);
+                                cmarkLocalDefer(hdrAddr + headerSize(), localDef, localDefLen, dedup)
+                            }
+                        }
+                    },
+                    None -> { inner <- false },
+                }
+            }
+        };
+        if (@running) {
+            if (__rtAtomicLoad(ms.pmark_slice_stop, 1) != 0i32) {
+                pmarkLock();
+                c_cond_broadcast(pmarkCv());
+                pmarkUnlock();
+                running <- false
+            } else {
+                pmarkLock();
+                let waiting = cell true;
+                while (@waiting) {
+                    let hasWork = match @ms.pmark_head { Some(_) -> true, None -> false };
+                    if (hasWork || @ms.pmark_finished != 0i32 || __rtAtomicLoad(ms.pmark_slice_stop, 1) != 0i32) {
+                        waiting <- false
+                    } else {
+                        let _ = __rtAtomicFetchAdd(ms.pmark_idle_workers, 1, 0);
+                        if (@ms.pmark_idle_workers == @ms.pmark_total_workers && @core.cmark_active_assisters == 0) {
+                            ms.pmark_finished <- 1i32;
+                            c_cond_broadcast(pmarkCv());
+                            let _ = __rtAtomicFetchAdd(ms.pmark_idle_workers, -1, 0);
+                            waiting <- false
+                        } else {
+                            c_cond_wait(pmarkCv(), pmarkMu());
+                            let _ = __rtAtomicFetchAdd(ms.pmark_idle_workers, -1, 0);
+                            ()
+                        }
+                    }
+                };
+                let headEmpty = match @ms.pmark_head { Some(_) -> false, None -> true };
+                if ((@ms.pmark_finished != 0i32 && headEmpty) || __rtAtomicLoad(ms.pmark_slice_stop, 1) != 0i32) {
+                    pmarkUnlock();
+                    running <- false
+                } else {
+                    match @ms.pmark_head {
+                        None -> {
+                            pmarkUnlock();
+                            running <- false
+                        },
+                        Some(pkt) -> {
+                            ms.pmark_head <- @pkt.next;
+                            let pcnt = @pkt.count;
+                            if (uLt(@capCell, pcnt)) {
+                                let ncap = if (uGt(pcnt, 2048)) pcnt else 2048;
+                                let oldPtr: Option Ptr = match @stackCell {
+                                    Some(s) -> Some(__rtCellToPtr(s)),
+                                    None -> None,
+                                };
+                                match c_realloc(oldPtr, ncap * 16) {
+                                    None -> c_abort(),
+                                    Some(grown) -> {
+                                        stackCell <- Some(__rtPtrToCell(grown));
+                                        capCell <- ncap
+                                    },
+                                }
+                            };
+                            match @stackCell {
+                                Some(arr) -> {
+                                    let _ = c_memcpy(__rtCellToPtr(arr), __rtCellToPtr(pmarkPacketItems(pkt)), pcnt * 16);
+                                    ()
+                                },
+                                None -> (),
+                            };
+                            sp <- pcnt;
+                            pmarkReleasePacketLocked(pkt);
+                            pmarkUnlock()
+                        },
+                    }
+                }
+            }
+        }
+    };
+    if (uGt(@localDefLen, 0)) {
+        pmarkLock();
+        cmarkFlushDeferredLocked(localDef, @localDefLen);
+        pmarkUnlock()
+    };
+    if (uGt(@localNursObjs, 0)) {
+        let _ = __rtAtomicFetchAdd(ms.major_marked_nursery_bytes, @localNursBytes, 0);
+        let _ = __rtAtomicFetchAdd(ms.major_marked_nursery_objs, @localNursObjs, 0);
+        ()
+    }
+}
+
+pub def cmarkAssistUnlocked(untilDone: Bool, workLimit: Int): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    let cap: Cell Int = __rtAlloca();
+    let stack: Cell (Option (Cell GcMarkItem)) = __rtAlloca();
+    let totalNursBytes: Cell Int = __rtAlloca();
+    let totalNursObjs: Cell Int = __rtAlloca();
+    cap <- 512;
+    stack <- None;
+    totalNursBytes <- 0;
+    totalNursObjs <- 0;
+    let localDef: Cell Int = __rtAllocaArray(256);
+    let dedup: Cell Int = __rtAllocaArray(64);
+    let _ = c_memset(__rtCellToPtr(dedup), 0i32, 64 * 8);
+
+    let loopOn = cell true;
+    while (@loopOn) {
+        if (__rtAtomicLoad(core.conc_mark_done, 1) != 0i32
+            || __rtAtomicLoad(gStwRequested(), 1) != 0i32
+            || __rtAtomicLoad(ms.pmark_slice_stop, 1) != 0i32) {
+            loopOn <- false
+        } else {
+            pmarkLock();
+            if (@core.conc_mark_running == 0i32) {
+                pmarkUnlock();
+                loopOn <- false
+            } else if (@ms.pmark_finished != 0i32 || match @ms.pmark_head { Some(_) -> false, None -> true }) {
+                pmarkUnlock();
+                if (!untilDone) {
+                    loopOn <- false
+                } else {
+                    c_thread_yield()
+                }
+            } else {
+                match @ms.pmark_head {
+                    None -> {
+                        pmarkUnlock();
+                        if (!untilDone) { loopOn <- false } else { c_thread_yield() }
+                    },
+                    Some(pkt) -> {
+                        ms.pmark_head <- @pkt.next;
+                        core.cmark_active_assisters <- @core.cmark_active_assisters + 1;
+                        pmarkUnlock();
+
+                        let pcnt = @pkt.count;
+                        let needGrow = match @stack {
+                            None -> true,
+                            Some(_) -> uLt(@cap, pcnt),
+                        };
+                        let allocOk = cell true;
+                        if (needGrow) {
+                            let ncap = if (uGt(pcnt, @cap)) pcnt else @cap;
+                            let oldPtr: Option Ptr = match @stack {
+                                Some(s) -> Some(__rtCellToPtr(s)),
+                                None -> None,
+                            };
+                            match c_realloc(oldPtr, ncap * 16) {
+                                None -> {
+                                    pmarkLock();
+                                    pkt.next <- @ms.pmark_head;
+                                    ms.pmark_head <- Some(pkt);
+                                    core.cmark_active_assisters <- @core.cmark_active_assisters - 1;
+                                    if (@core.cmark_active_assisters == 0 && @core.conc_mark_running == 0i32) {
+                                        c_cond_signal(pmarkDoneCv())
+                                    };
+                                    c_cond_broadcast(pmarkCv());
+                                    pmarkUnlock();
+                                    allocOk <- false;
+                                    loopOn <- false
+                                },
+                                Some(nb) -> {
+                                    stack <- Some(__rtPtrToCell(nb));
+                                    cap <- ncap
+                                },
+                            }
+                        };
+                        if (@allocOk) {
+                            match @stack {
+                                Some(arr) -> {
+                                    let _ = c_memcpy(__rtCellToPtr(arr), __rtCellToPtr(pmarkPacketItems(pkt)), pcnt * 16);
+                                    ()
+                                },
+                                None -> (),
+                            };
+                            let sp: Cell Int = __rtAlloca();
+                            sp <- pcnt;
+                            pmarkLock();
+                            pmarkReleasePacketLocked(pkt);
+                            pmarkUnlock();
+
+                            let workDone = cell 0;
+                            let localDefLen: Cell Int = __rtAlloca();
+                            localDefLen <- 0;
+                            let working = cell true;
+                            while (@working && uGt(@sp, 0) && uLt(@workDone, workLimit)) {
+                                if ((@workDone & 63) == 0) {
+                                    if (__rtAtomicLoad(ms.pmark_slice_stop, 1) != 0i32
+                                        || __rtAtomicLoad(gStwRequested(), 1) != 0i32) {
+                                        let _ = __rtAtomicFetchAdd(core.cmark_assist_stw_yields, 1, 0);
+                                        working <- false
+                                    }
+                                };
+                                if (@working) {
+                                    if (untilDone && uGe(@sp, 16) && uGt(__rtAtomicLoad(ms.pmark_idle_workers, 0), 0)) {
+                                        pmarkLock();
+                                        if (uGt(@ms.pmark_idle_workers, 0) && uGe(@sp, 16)) {
+                                            let curSp = @sp;
+                                            let share0 = curSp >>> 1;
+                                            let share = if (uGt(share0, pmarkPacketCap())) pmarkPacketCap() else share0;
+                                            let rem = curSp - share;
+                                            sp <- rem;
+                                            match @stack {
+                                                Some(arr) -> pmarkEnqueueItemsLocked(__rtIndex(arr, rem), share),
+                                                None -> (),
+                                            };
+                                            c_cond_signal(pmarkCv())
+                                        };
+                                        pmarkUnlock()
+                                    };
+                                    let nextSp = @sp - 1;
+                                    sp <- nextSp;
+                                    workDone <- @workDone + 1;
+                                    match @stack {
+                                        Some(arr) -> {
+                                            let it = __rtIndex(arr, nextSp);
+                                            let hdrAddr = @it.hdr_addr;
+                                            let largeWords = @it.payload_words;
+                                            let hdrVal = loadHdrAt(hdrAddr);
+                                            if (!isNoscanHdr(hdrVal)) {
+                                                let fields: Cell Int = __rtPtrToCell(__rtIntToPtr(hdrAddr + headerSize()));
+                                                if (hasPtrMaskHdr(hdrVal)) {
+                                                    let mask = cell getPtrMaskHdr(hdrVal);
+                                                    while (@mask != 0) {
+                                                        let mv = @mask;
+                                                        let i = trailingZeros(mv);
+                                                        mask <- mv & (mv - 1);
+                                                        let val = __rtAtomicLoad(__rtIndex(fields, i), 0);
+                                                        if (val != 0) {
+                                                            let _ = tryMarkPtrConc(
+                                                                val, stack, sp, cap,
+                                                                totalNursBytes, totalNursObjs,
+                                                                localDef, localDefLen, dedup
+                                                            );
+                                                            ()
+                                                        }
+                                                    }
+                                                } else if (isTypedescHdr(hdrVal)) {
+                                                    match cmarkLookupTypeDesc(ms, getTypedescIdHdr(hdrVal)) {
+                                                        Some(td) -> {
+                                                            let pw = if (largeWords != 0) largeWords else getPayloadWordsHdr(hdrVal);
+                                                            let ctx: Cell ScanTdConcCtx = __rtAlloca();
+                                                            ctx.fields <- fields;
+                                                            ctx.stack <- stack;
+                                                            ctx.sp <- sp;
+                                                            ctx.cap <- cap;
+                                                            ctx.nurs_bytes <- totalNursBytes;
+                                                            ctx.nurs_objs <- totalNursObjs;
+                                                            ctx.local_def <- localDef;
+                                                            ctx.local_def_len <- localDefLen;
+                                                            ctx.dedup <- dedup;
+                                                            forEachTypedescRange(td, pw, 0, pw, __rtFnPtr(scanTdConcCb), __rtCellToPtr(ctx))
+                                                        },
+                                                        None -> (),
+                                                    }
+                                                } else {
+                                                    __rtAtomicStore(ms.major_saw_conservative, 1i32, 0);
+                                                    cmarkLocalDefer(hdrAddr + headerSize(), localDef, localDefLen, dedup)
+                                                }
+                                            }
+                                        },
+                                        None -> { working <- false },
+                                    }
+                                }
+                            };
+
+                            pmarkLock();
+                            if (uGt(@sp, 0)) {
+                                match @stack {
+                                    Some(arr) -> pmarkEnqueueItemsLocked(arr, @sp),
+                                    None -> (),
+                                }
+                            };
+                            if (uGt(@localDefLen, 0)) {
+                                cmarkFlushDeferredLocked(localDef, @localDefLen)
+                            };
+                            core.cmark_active_assisters <- @core.cmark_active_assisters - 1;
+                            if (@core.cmark_active_assisters == 0 && @core.conc_mark_running == 0i32) {
+                                c_cond_signal(pmarkDoneCv())
+                            };
+                            let hasHead = match @ms.pmark_head { Some(_) -> true, None -> false };
+                            if (hasHead) {
+                                c_cond_broadcast(pmarkCv())
+                            } else if (@ms.pmark_idle_workers == @ms.pmark_total_workers && @core.cmark_active_assisters == 0) {
+                                ms.pmark_finished <- 1i32;
+                                c_cond_broadcast(pmarkCv())
+                            };
+                            pmarkUnlock();
+
+                            if (!untilDone) {
+                                loopOn <- false
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    };
+
+    if (uGt(@totalNursObjs, 0)) {
+        let _ = __rtAtomicFetchAdd(ms.major_marked_nursery_bytes, @totalNursBytes, 0);
+        let _ = __rtAtomicFetchAdd(ms.major_marked_nursery_objs, @totalNursObjs, 0);
+        ()
+    };
+    match @stack {
+        Some(arr) -> c_free(Some(__rtCellToPtr(arr))),
+        None -> (),
+    }
+}
+
+pub def cmarkStartWorkersLocked(): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    pmarkLock();
+    ms.pwork_mode <- pworkConcMark();
+    ms.pmark_finished <- 0i32;
+    ms.pmark_idle_workers <- 0;
+    ms.pmark_workers_done <- 0;
+    core.cmark_active_assisters <- 0;
+    ms.pmark_total_workers <- @ms.pmark_worker_count;
+    ms.pmark_slice_deadline_ns <- 0;
+    ms.pmark_slice_obj_limit <- 0;
+    ms.pmark_slice_obj_done <- 0;
+    __rtAtomicStore(ms.pmark_slice_stop, 0i32, 2);
+    __rtAtomicStore(core.conc_mark_done, 0i32, 2);
+    core.conc_mark_running <- 1i32;
+    ms.pmark_epoch <- @ms.pmark_epoch + 1;
+    c_cond_broadcast(pmarkStartCv());
+    pmarkUnlock()
+}
+
+pub def cmarkStopAndJoinLocked(): Void = {
+    let core = gcCore();
+    let ms = gcMark();
+    if (@core.conc_mark_running != 0i32) {
+        pmarkLock();
+        core.conc_mark_running <- 0i32;
+        __rtAtomicStore(ms.pmark_slice_stop, 1i32, 2);
+        c_cond_broadcast(pmarkCv());
+        while (uLt(@ms.pmark_workers_done, @ms.pmark_worker_count) || uGt(@core.cmark_active_assisters, 0)) {
+            c_cond_wait(pmarkDoneCv(), pmarkMu())
+        };
+        __rtAtomicStore(ms.pmark_slice_stop, 0i32, 2);
+        __rtAtomicStore(core.conc_mark_done, 0i32, 2);
+        pmarkUnlock()
+    }
+}
+
+pub def cmarkDrainDeferredLocked(): Void = {
+    let ms = gcMark();
+    let n = @ms.cmark_deferred_len;
+    if (uGt(n, 0)) {
+        match @ms.cmark_deferred {
+            Some(arr) -> {
+                let sp: Cell Int = __rtAlloca();
+                sp <- 0;
+                let i = cell 0;
+                while (uLt(@i, n)) {
+                    let k = @i;
+                    let p = @__rtIndex(arr, k);
+                    if (isObjMarkedAddr(p)) {
+                        if (uGt(@sp, 0)) drainMarkStack(sp);
+                        let hdr = loadWordAt(p - headerSize());
+                        if (isLargeCardHdr(hdr)) {
+                            let lo: Cell GcLarge = __rtPtrToCell(__rtIntToPtr(p - gcLargeHdrOffset()));
+                            writeFlag(lo.card_all_dirty, true)
+                        };
+                        scanObjectChildrenOnly(p)
+                    } else {
+                        let _ = tryMarkPtrPush(p, sp);
+                        ()
+                    };
+                    i <- k + 1
+                };
+                if (uGt(@sp, 0)) drainMarkStack(sp)
+            },
+            None -> (),
+        };
+        ms.cmark_deferred_len <- 0
+    }
+}
+
