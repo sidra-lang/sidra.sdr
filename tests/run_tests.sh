@@ -23919,6 +23919,75 @@ if ! printf '%s\n' "$T89_R17_RERR" | grep -q "cannot pass non-Send closure"; the
     exit 1
 fi
 
+# Case R18a/b/c/d: Phantom ADT `Send (Phantom a)` must not constrain `a`'s mode; clean principal-type
+# recheck must distinguish true forwarding `later(xs) = xs` (accept) from cell-capturing `later` (reject),
+# both alone (`callsite.sdr`) and alongside a `$Local` sibling caller (`compare-forward` vs `compare-capture`).
+cat > "$T89_ROOT/p43_r18_phantom.sdr" << 'EOF'
+data Phantom t { Phantom }
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(key) = n -> n == key }
+def (Out k a, Out k (Int -> b), Send (Phantom a)) => first(key: k, xs: a, witness: b): a = later(xs, witness)
+def second(x: c): Int -> c = { let count = cell 0; later(n -> { count <- @count + n; x }, x) }
+def later(xs, y) = xs
+def main(): Void = printLn(if (first(0, n -> n == 0, false)(0) && second(7)(2) == 7) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r18_phantom$EXE_EXT" "$T89_ROOT/p43_r18_phantom.sdr"
+assert_eq "p43_r18_phantom_native" "ok" "$("$T89_ROOT/p43_r18_phantom$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r18_callsite_bad.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = later(xs)
+def later(xs) = { let count = cell 0; (n: Int) -> { count <- @count + n; n == 0 } }
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let _ = requireSend(f);
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r18_callsite_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r18_callsite_bad]: expected cell-capturing forward callee to be rejected even without Send a on forward" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r18_compare_forward.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = later(xs)
+def other(): Int -> Bool = { let r = cell 0; later((n: Int) -> { r <- n; n == 0 }) }
+def later(xs) = xs
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let g = requireSend(f);
+    printLn(if (g(0) && other()(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r18_compare_forward$EXE_EXT" "$T89_ROOT/p43_r18_compare_forward.sdr"
+assert_eq "p43_r18_compare_forward_native" "ok" "$("$T89_ROOT/p43_r18_compare_forward$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r18_compare_capture_bad.sdr" << 'EOF'
+concept Out k a | k -> a { def out(key: k): a }
+instance Out Int (Int -> Bool) { def out(k) = n -> n == k }
+def (Send a) => requireSend(x: a): a = x
+def (Out k a, Out k (Int -> Bool)) => forward(key: k, xs: a): a = later(xs)
+def other(): Int -> Bool = { let r = cell 0; later((n: Int) -> { r <- n; n == 0 }) }
+def later(xs) = { let count = cell 0; (n: Int) -> { count <- @count + n; n == 0 } }
+def main(): Void = {
+    let clean = requireSend((n: Int) -> n == 0);
+    let f = forward(0, clean);
+    let _ = requireSend(f);
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r18_compare_capture_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r18_compare_capture_bad]: expected cell-capturing later to be rejected despite sibling local caller" >&2
+    exit 1
+fi
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
