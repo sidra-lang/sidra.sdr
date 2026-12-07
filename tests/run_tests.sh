@@ -25451,6 +25451,7 @@ int main(int argc, char **argv) {
     /* 5. Two-state concurrent globals_init_once (distinct states must not alias owner) */
     sdr_thread_t ta, tb;
     assert(sdr_thread_create(&ta, two_state_worker_a, NULL, false) == 0);
+    gc_enter_blocking_capture();
     while (__atomic_load_n(&g_a_started, __ATOMIC_ACQUIRE) == 0) {
         sdr_os_thread_yield();
     }
@@ -25463,7 +25464,6 @@ int main(int argc, char **argv) {
     }
     assert(__atomic_load_n(&g_b_saw_early, __ATOMIC_ACQUIRE) == 0);
     __atomic_store_n(&g_release_a, 1, __ATOMIC_RELEASE);
-    gc_enter_blocking_capture();
     sdr_thread_join(ta);
     sdr_thread_join(tb);
     gc_leave_blocking();
@@ -25486,9 +25486,11 @@ int main(int argc, char **argv) {
         rbp_probe_ctx_t rctx = { 0, 0, 0 };
         sdr_thread_t tr;
         assert(sdr_thread_create(&tr, rbp_probe_worker, &rctx, false) == 0);
+        gc_enter_blocking_capture();
         while (__atomic_load_n(&rctx.ready, __ATOMIC_ACQUIRE) == 0) {
             sdr_os_thread_yield();
         }
+        gc_leave_blocking();
         for (int i = 0; i < 8; i++) {
             gc_collect_major();
         }
