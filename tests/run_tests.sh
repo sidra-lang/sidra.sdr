@@ -22621,6 +22621,49 @@ EOF
 "$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_rigid_alpha_ok$EXE_EXT" "$T89_ROOT/p43_rigid_alpha_ok.sdr"
 assert_eq "p43_rigid_alpha_native" "ok" "$("$T89_ROOT/p43_rigid_alpha_ok$EXE_EXT")"
 
+# Astra R6 regressions: skolem escape via forward placeholder, post-def outer `a`, legal polymorphic forward call, clean diagnostic name
+cat > "$T89_ROOT/p43_rigid_escape.sdr" << 'EOF'
+def seed: Int -> Void = x -> { let _t: z = 0; () }
+def (Eq a) => pick(x: a): a = later
+def bind: Int -> Void = x -> { let _t: a = 42; () }
+def later = true
+def useIt(): Int = pick(0)
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_rigid_escape.sdr" >"$T89_ROOT/p43_rigid_escape.out" 2>&1; then
+    echo "FAIL [p43_rigid_escape]: expected rigid type parameter escape error" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_post_a.sdr" << 'EOF'
+def (Eq a) => ident(x: a): a = x
+def seed: Int -> Void = x -> { let _t: a = 42; () }
+def main(): Void = printLn(if (ident(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_post_a$EXE_EXT" "$T89_ROOT/p43_post_a.sdr"
+assert_eq "p43_post_a_native" "ok" "$("$T89_ROOT/p43_post_a$EXE_EXT")"
+cat > "$T89_ROOT/p43_legal_fwd.sdr" << 'EOF'
+def seed: Int -> Void = x -> { let _t: z = 0; () }
+def (Eq a) => pick(x: a): a = later(x)
+def later(y) = y
+def main(): Void = printLn(if (pick(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_legal_fwd$EXE_EXT" "$T89_ROOT/p43_legal_fwd.sdr"
+assert_eq "p43_legal_fwd_native" "ok" "$("$T89_ROOT/p43_legal_fwd$EXE_EXT")"
+cat > "$T89_ROOT/p43_rig_diag_name.sdr" << 'EOF'
+def seed: Int -> Void = x -> { let _t: z = 0; () }
+def (Eq a) => bad(x: a): Int = [x]
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_rig_diag_name.sdr" >"$T89_ROOT/p43_rig_diag.out" 2>&1; then
+    echo "FAIL [p43_rig_diag_name]: expected type error" >&2
+    exit 1
+fi
+if grep -q '\$rig_' "$T89_ROOT/p43_rig_diag.out"; then
+    echo "FAIL [p43_rig_diag_name]: internal \$rig_ leaked into diagnostic:" >&2
+    cat "$T89_ROOT/p43_rig_diag.out" >&2
+    exit 1
+fi
+
 cat > "$T89_ROOT/p43_ctor_expected.sdr" << 'EOF'
 use std.str.{intToStr}
 
