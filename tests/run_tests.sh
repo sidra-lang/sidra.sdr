@@ -23635,6 +23635,35 @@ EOF
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r10_env_aa$EXE_EXT" "$T89_ROOT/p43_r10_env_aa.sdr"
 assert_eq "p43_r10_env_aa_native" "ok" "$("$T89_ROOT/p43_r10_env_aa$EXE_EXT")"
 
+# Case R11a/b: Plain-annotated `first(x: a): a` (no constraint, raw `TyVar("a")`) alongside
+# constrained `(Eq a) => test(x: a): Bool` (`$rig_1_a`). Escaping pre-existing raw `a` in `test`
+# to `a$raw` before restoring `$rig_1_a -> a` prevents capture in both tuple-return and body-only env cases.
+cat > "$T89_ROOT/p43_r11_plain_capture_aa.sdr" << 'EOF'
+def first(x: a): a = { let _g = y -> later(y, x); x }
+def (Eq a) => test(x: a): Bool = {
+    let pair = y -> { let _ = later(x, y); (x, y) };
+    let (v, n) = pair(7);
+    v == x && n == 7
+}
+def later(x, y) = (x, y)
+def main(): Void = printLn(if (test(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r11_plain_capture_aa$EXE_EXT" "$T89_ROOT/p43_r11_plain_capture_aa.sdr"
+assert_eq "p43_r11_plain_capture_aa_native" "ok" "$("$T89_ROOT/p43_r11_plain_capture_aa$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r11_plain_env_aa.sdr" << 'EOF'
+def first(x: a): a = { let _g = y -> later(y, x); x }
+def (Eq a) => test(x: a): Bool = {
+    let pair = y -> { let _ = later(x, y); if (x == x) y else y };
+    let n = pair(7);
+    n == 7
+}
+def later(x, y) = (x, y)
+def main(): Void = printLn(if (test(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r11_plain_env_aa$EXE_EXT" "$T89_ROOT/p43_r11_plain_env_aa.sdr"
+assert_eq "p43_r11_plain_env_aa_native" "ok" "$("$T89_ROOT/p43_r11_plain_env_aa$EXE_EXT")"
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
