@@ -24297,6 +24297,30 @@ EOF
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r22_plain_cast_good$EXE_EXT" "$T89_ROOT/p43_r22_plain_cast_good.sdr"
 assert_eq "p43_r22_plain_cast_good_native" "yes" "$("$T89_ROOT/p43_r22_plain_cast_good$EXE_EXT")"
 
+# Case R23: Plain free type variable appearing ONLY inside a rechecked def's body (not in its
+# top-level signature) must still be resolved from `ctx.subst` during Pass 7 writeback.
+cat > "$T89_ROOT/p43_r23_body_only.sdr" << 'EOF'
+def give: Int -> a = x -> origin
+def take: a -> Bool = x -> true
+def runIt(): Bool = { let f = z -> later(z); let _ = f(0); take(give(1)) }
+def later(z) = z
+def origin = 42
+def main(): Void = printLn(if (runIt()) "yes" else "no")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r23_body_only$EXE_EXT" "$T89_ROOT/p43_r23_body_only.sdr"
+assert_eq "p43_r23_body_only_native" "yes" "$("$T89_ROOT/p43_r23_body_only$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r23_body_only_changed.sdr" << 'EOF'
+def give: Int -> a = x -> origin
+def take: a -> Bool = x -> true
+def runIt(): Bool = { let f = z -> later(z); let _ = f(0); take(give(1)) }
+def later(z) = z + 1
+def origin = 42
+def main(): Void = printLn(if (runIt()) "yes" else "no")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r23_body_only_changed$EXE_EXT" "$T89_ROOT/p43_r23_body_only_changed.sdr"
+assert_eq "p43_r23_body_only_changed_native" "yes" "$("$T89_ROOT/p43_r23_body_only_changed$EXE_EXT")"
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
