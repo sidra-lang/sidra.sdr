@@ -23761,6 +23761,36 @@ if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r13_plain_collapse_bad.sdr" >/de
     exit 1
 fi
 
+# Case R14a/b: Structured FunDep equality `Out k a, Out k (List b)` (`a = List b`) with foreign `b -> c`
+# must accept valid forwarding (`a -> List c`) while still rejecting concrete escape (`b -> Int`).
+cat > "$T89_ROOT/p43_r14_structured_fd.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (List Bool) { def out(key) = [true] }
+def (Out k a, Out k (List b)) => first(key: k, xs: a, y: b): a = later(xs, y)
+def second(x: c): List c = later([x], x)
+def later(xs, y) = xs
+def main(): Void = {
+    let as1 = first(0, [true], false);
+    let as2 = second(7);
+    printLn(if (match (as1, as2) { (Cons(b, _), Cons(n, _)) -> b && n == 7, _ -> false }) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r14_structured_fd$EXE_EXT" "$T89_ROOT/p43_r14_structured_fd.sdr"
+assert_eq "p43_r14_structured_fd_native" "ok" "$("$T89_ROOT/p43_r14_structured_fd$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r14_structured_fd_escape_bad.sdr" << 'EOF'
+concept Out k v | k -> v { def out(key: k): v }
+instance Out Int (List Bool) { def out(key) = [true] }
+def (Out k a, Out k (List b)) => first(key: k, xs: a, y: b): a = later(xs, y)
+def second(): List Int = later([1], 1)
+def later(xs, y) = xs
+def main(): Void = printLn("bad")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r14_structured_fd_escape_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r14_structured_fd_escape_bad]: expected concrete escape of b to Int to be rejected" >&2
+    exit 1
+fi
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
