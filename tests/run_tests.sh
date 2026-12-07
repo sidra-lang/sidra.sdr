@@ -25166,6 +25166,198 @@ done
 "$SIDRA_BIN" --freestanding -g -e runtime/gc_aux.sdr -o "$T89_DIR/gc_aux_dbg.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/gc_aux_dbg.ll" -o "$T89_DIR/gc_aux_dbg.o"
 
+# 89ad. Phase 3B `runtime/gc_aux.sdr`: scoped_ptr_arrays, scanned_regions, global roots, globals_init_once, thread/host/blocking/idle protocol
+cat > "$T89_DIR/gc_aux_p3b.c" << 'EOF'
+#include "gc.h"
+#include "sdr_os_thread.h"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void sdr_scanned_region_trim(size_t keep);
+
+static int32_t g_once_state = 0;
+static int g_once_runs = 0;
+static int g_once_reentered = 0;
+
+static void once_init_fn(void) {
+    g_once_runs++;
+    /* Re-entrant call on the initializing thread must return immediately without deadlock */
+    gc_run_globals_init_once(&g_once_state, once_init_fn);
+    g_once_reentered = 1;
+    void *tmp = gc_alloc_atomic(128);
+    memset(tmp, 0x33, 128);
+    gc_collect_major();
+}
+
+static void *once_waiter_worker(void *arg) {
+    (void)arg;
+    int anchor = 0;
+    int64_t tok = gc_host_enter_atomic(&anchor);
+    assert(tok == 3 || tok == 0);
+    gc_run_globals_init_once(&g_once_state, once_init_fn);
+    assert(g_once_runs == 1);
+    assert(g_once_reentered == 1);
+    gc_host_leave(tok);
+    return NULL;
+}
+
+static void *host_nested_worker(void *arg) {
+    int *done_flag = (int *)arg;
+    int anchor = 0;
+    int64_t tok1 = gc_host_enter_atomic(&anchor);
+    assert(tok1 == 3 || tok1 == 0);
+    /* Re-entering while RUNNING returns token 1 */
+    assert(gc_host_enter_atomic(&anchor) == 1);
+    gc_host_leave(1);
+    /* Entering from BLOCKED returns token 2 and restores BLOCKED on leave(2) */
+    gc_enter_blocking_capture();
+    assert(gc_thread_is_blocking());
+    int64_t tok2 = gc_host_enter_atomic(&anchor);
+    assert(tok2 == 2);
+    assert(!gc_thread_is_blocking());
+    void *obj = gc_alloc_atomic(48);
+    ((uint64_t *)obj)[0] = 0xBEEFULL;
+    gc_collect_major();
+    assert(((uint64_t *)obj)[0] == 0xBEEFULL);
+    gc_host_leave(tok2);
+    assert(gc_thread_is_blocking());
+    gc_leave_blocking();
+    assert(!gc_thread_is_blocking());
+    gc_host_leave(tok1);
+    /* Re-enter from THR_IDLE on same thread (when TLS dtor succeeded) */
+    if (tok1 == 3) {
+        int64_t tok3 = gc_host_enter_atomic(&anchor);
+        assert(tok3 == 3);
+        gc_host_leave(tok3);
+    }
+    *done_flag = 1;
+    return NULL;
+}
+
+static void *g_root_slots[300];
+
+int main(int argc, char **argv) {
+    int anchor = 0;
+    gc_init_with_stack(131072, &anchor);
+    gc_enable_generational();
+
+    if (argc >= 2) {
+        if (strcmp(argv[1], "trap_scoped_neg") == 0) {
+            (void)sdr_scoped_ptr_alloc(-1, 8, NULL, 1);
+            return 0;
+        }
+        if (strcmp(argv[1], "trap_scoped_stride") == 0) {
+            (void)sdr_scoped_ptr_alloc(4, 4, NULL, 1);
+            return 0;
+        }
+        if (strcmp(argv[1], "trap_scoped_ovf") == 0) {
+            (void)sdr_scoped_ptr_alloc(INT64_MAX, 8, NULL, 1);
+            return 0;
+        }
+        if (strcmp(argv[1], "trap_scoped_null_offs") == 0) {
+            (void)sdr_scoped_ptr_alloc(4, 16, NULL, 2);
+            return 0;
+        }
+    }
+
+    /* 1. Scoped pointer arrays: single-slot & multi-slot + middle unlink + GC survival */
+    static const uint32_t offs2[2] = { 0u, 8u };
+    uint64_t *a1 = (uint64_t *)sdr_scoped_ptr_alloc(4, 8, NULL, 1);
+    uint64_t *a2 = (uint64_t *)sdr_scoped_ptr_alloc(3, 16, offs2, 2);
+    uint64_t *a3 = (uint64_t *)sdr_scoped_ptr_alloc(2, 8, NULL, 1);
+    assert(a1[0] == 4 && a2[0] == 3 && a3[0] == 2);
+    void *p1 = gc_alloc_atomic(24);
+    void *p2 = gc_alloc_atomic(24);
+    ((uint64_t *)p1)[0] = 0x1111ULL;
+    ((uint64_t *)p2)[0] = 0x2222ULL;
+    a1[1] = (uint64_t)(uintptr_t)p1;
+    a2[1] = (uint64_t)(uintptr_t)p1;
+    a2[2] = (uint64_t)(uintptr_t)p2;
+    gc_collect_major();
+    assert(((uint64_t *)(uintptr_t)a1[1])[0] == 0x1111ULL);
+    assert(((uint64_t *)(uintptr_t)a2[2])[0] == 0x2222ULL);
+    /* Unlink middle element a2 first, then head a3, then tail a1 */
+    sdr_scoped_ptr_free(a2);
+    sdr_scoped_ptr_free(a3);
+    sdr_scoped_ptr_free(a1);
+    sdr_scoped_ptr_free(NULL);
+
+    /* 2. Scanned regions: nested LIFO, multi-slab growth, GC root scanning & trim */
+    sdr_scanned_region_t r_outer, r_inner;
+    sdr_region_scanned_enter(&r_outer);
+    uint64_t *n_out = (uint64_t *)sdr_region_scanned_alloc(&r_outer, (1ULL << 8) | 2ULL);
+    void *r_obj = gc_alloc_atomic(32);
+    ((uint64_t *)r_obj)[0] = 0x9999ULL;
+    n_out[0] = (uint64_t)(uintptr_t)r_obj;
+    n_out[1] = 777ULL;
+
+    sdr_region_scanned_enter(&r_inner);
+    for (int i = 0; i < 600; i++) {
+        uint64_t *n = (uint64_t *)sdr_region_scanned_alloc(&r_inner, 40ULL);
+        n[0] = (uint64_t)i;
+        n[39] = (uint64_t)(i + 1);
+    }
+    gc_collect_major();
+    assert(((uint64_t *)(uintptr_t)n_out[0])[0] == 0x9999ULL);
+    sdr_region_scanned_release(&r_inner);
+    sdr_region_scanned_release(&r_outer);
+    sdr_scanned_region_trim(2);
+    sdr_scanned_region_trim(0);
+
+    /* 3. Global root registry: dedup + growth > 256 + GC survival */
+    for (int i = 0; i < 300; i++) {
+        g_root_slots[i] = gc_alloc_atomic(16);
+        ((uint64_t *)g_root_slots[i])[0] = (uint64_t)(5000 + i);
+        gc_register_root(&g_root_slots[i]);
+    }
+    gc_register_root(&g_root_slots[0]); /* duplicate no-op */
+    gc_register_root(NULL);
+    gc_collect_major();
+    for (int i = 0; i < 300; i++) {
+        assert(((uint64_t *)g_root_slots[i])[0] == (uint64_t)(5000 + i));
+    }
+
+    /* 4. Concurrent globals_init_once + host enter/leave + blocking/idle + sched_word */
+    const uint64_t *sw = gc_thread_sched_word_ptr();
+    assert(sw != NULL && (*sw & 3u) == GC_SCHED_STATE_RUNNING);
+    uint64_t ep_before = gc_stw_epoch();
+    assert(!gc_stw_is_requested());
+
+    sdr_thread_t t1, t2;
+    int nested_done = 0;
+    assert(sdr_thread_create(&t1, once_waiter_worker, NULL, false) == 0);
+    assert(sdr_thread_create(&t2, host_nested_worker, &nested_done, false) == 0);
+    gc_run_globals_init_once(&g_once_state, once_init_fn);
+    gc_enter_blocking_capture();
+    sdr_thread_join(t1);
+    sdr_thread_join(t2);
+    gc_leave_blocking();
+    assert(g_once_runs == 1 && g_once_reentered == 1 && nested_done == 1);
+    assert(gc_stw_epoch() > ep_before);
+
+    puts("GC_AUX_P3B_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/gc_aux_p3b.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_aux_p3b$EXE_EXT"
+assert_eq "t89_gc_aux_p3b" "GC_AUX_P3B_OK" "$("$T89_DIR/t89_gc_aux_p3b$EXE_EXT")"
+assert_eq "t89_gc_aux_p3b_stress" "GC_AUX_P3B_OK" "$(SIDRA_GC_STRESS=1 "$T89_DIR/t89_gc_aux_p3b$EXE_EXT")"
+
+# 89ae. Scoped pointer array invalid-arg / overflow abort diagnostics
+for mode in trap_scoped_neg trap_scoped_stride trap_scoped_ovf trap_scoped_null_offs; do
+    set +e
+    T89_P3B_OUT="$("$T89_DIR/t89_gc_aux_p3b$EXE_EXT" "$mode" 2>&1)"
+    T89_P3B_RC=$?
+    set -e
+    if [ "$T89_P3B_RC" -eq 0 ] || ! printf '%s' "$T89_P3B_OUT" | grep -qF "Invalid Sidra scoped pointer array allocation"; then
+        echo "FAIL [t89_gc_aux_${mode}]: expected abort with invalid scoped array error, got rc=$T89_P3B_RC: $T89_P3B_OUT" >&2
+        exit 1
+    fi
+done
+
 echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr/gc_aux.sdr verified"
 PASS=$((PASS + 1))
 
