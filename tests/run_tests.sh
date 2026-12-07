@@ -22376,8 +22376,19 @@ int main(void) {
     return 0;
 }
 EOF
-"$CC" $HOST_CC_TARGET -O2 -Iruntime/include -Iruntime/runtime $HOST_CC_PTHREAD \
-    "$T87_ROOT/test_mem_limit_cache_cap.c" $HOST_CC_LIBS -o "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT"
+"$SIDRA_BIN" --freestanding -e runtime/base.sdr -o "$T87_ROOT/base.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T87_ROOT/base.ll" -o "$T87_ROOT/base.o"
+"$SIDRA_BIN" --freestanding -e runtime/gc_aux.sdr -o "$T87_ROOT/gc_aux.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T87_ROOT/gc_aux.ll" -o "$T87_ROOT/gc_aux.o"
+T87_SYS_CFLAGS=""
+T87_SYS_LIBS=""
+if [ "$IS_WIN" = "1" ]; then
+    T87_SYS_CFLAGS="-D_CRT_SECURE_NO_WARNINGS"
+    T87_SYS_LIBS="-ladvapi32"
+fi
+"$CC" $HOST_CC_TARGET $T87_SYS_CFLAGS -O2 -Iruntime/include -c runtime/sdr_sys.c -o "$T87_ROOT/sdr_sys.o"
+"$CC" $HOST_CC_TARGET $T87_SYS_CFLAGS -O2 -Iruntime/include -Iruntime/runtime $HOST_CC_PTHREAD \
+    "$T87_ROOT/test_mem_limit_cache_cap.c" "$T87_ROOT/base.o" "$T87_ROOT/gc_aux.o" "$T87_ROOT/sdr_sys.o" $HOST_CC_LIBS $T87_SYS_LIBS -o "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT"
 assert_eq "p41_mem_limit_cache_cap" "MEM_LIMIT_CACHE_CAP_OK" "$( (unset SIDRA_GC_STRESS SIDRA_GC_POISON SIDRA_GC_MEM_LIMIT SIDRA_GC_PERCENT SIDRA_GC_HEAP_WORDS; "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT") )"
 
 # Verify compiler batch GC pacer respects SIDRA_GC_PERCENT override (scrub inherited GC env vars first)
@@ -24925,7 +24936,237 @@ EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/mon_size_max.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_mon_sizemax$EXE_EXT"
 assert_eq "t89_mon_size_max" "1|1" "$("$T89_DIR/t89_mon_sizemax$EXE_EXT")"
 
-echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr verified"
+# 89aa. Phase 3A `runtime/gc_aux.sdr`: GCHandle growth/reuse/generation, Cleanup/ForeignPtr saturation & re-entrancy, scoped alloc, NoScan region pool
+cat > "$T89_DIR/gc_aux_cabi.c" << 'EOF'
+#include "gc.h"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void sdr_region_trim(void);
+extern void *sdr_scoped_alloc(int64_t bytes);
+extern void sdr_scoped_free(void *memory);
+
+static int g_cleanup_calls = 0;
+static int g_reentrant_calls = 0;
+
+static void on_cleanup_inc(void *arg) {
+    int *p = (int *)arg;
+    (*p)++;
+    g_cleanup_calls++;
+}
+
+static void on_cleanup_reentrant(void *arg) {
+    int *p = (int *)arg;
+    (*p)++;
+    g_reentrant_calls++;
+    /* Allocate and force Major GC inside cleanup callback to exercise TLS re-entrancy guard */
+    void *tmp = gc_alloc_atomic(64);
+    memset(tmp, 0xAB, 64);
+    gc_collect_major();
+}
+
+__attribute__((noinline)) static void check_foreign_ptr_allocs(void) {
+    void *fp = gc_foreign_ptr_alloc(100);
+    int64_t h1 = gc_handle_new(fp);
+    void *fp_raw = gc_foreign_ptr_get(fp);
+    assert(fp_raw != NULL);
+    assert(((uintptr_t)fp_raw & 63u) == 0u);
+    for (int i = 0; i < 128; i++) assert(((unsigned char *)fp_raw)[i] == 0);
+
+    void *fp0 = gc_foreign_ptr_alloc(0);
+    int64_t h2 = gc_handle_new(fp0);
+    assert(gc_foreign_ptr_get(fp0) != NULL);
+    assert(((uintptr_t)gc_foreign_ptr_get(fp0) & 63u) == 0u);
+    assert(gc_external_live_bytes() == 192u);
+    gc_handle_free(h2);
+    gc_handle_free(h1);
+}
+
+__attribute__((noinline)) static void make_dead_cleanups(int *c1, int *c2) {
+    void *o1 = gc_alloc_atomic(32);
+    void *o2 = gc_alloc_atomic(32);
+    int64_t t1 = gc_cleanup_register(o1, on_cleanup_inc, c1, 4096);
+    int64_t t2 = gc_cleanup_register(o2, on_cleanup_reentrant, c2, 8192);
+    assert(t1 > 0 && t2 > t1);
+    assert(gc_external_live_bytes() >= 12288u);
+}
+
+__attribute__((noinline)) static void clobber_stack(void) {
+    volatile uint64_t buf[128];
+    for (int i = 0; i < 128; i++) buf[i] = 0;
+    (void)buf;
+}
+
+int main(int argc, char **argv) {
+    int anchor = 0;
+    gc_init_with_stack(131072, &anchor);
+    gc_enable_generational();
+
+    if (argc >= 2) {
+        if (strcmp(argv[1], "trap_get_null") == 0) {
+            (void)gc_handle_get(0);
+            return 0;
+        }
+        if (strcmp(argv[1], "trap_uaf") == 0) {
+            void *o = gc_alloc_atomic(16);
+            int64_t h = gc_handle_new(o);
+            gc_handle_free(h);
+            (void)gc_handle_get(h);
+            return 0;
+        }
+        if (strcmp(argv[1], "trap_free_neg") == 0) {
+            gc_handle_free(-7);
+            return 0;
+        }
+        if (strcmp(argv[1], "trap_double_free") == 0) {
+            void *o = gc_alloc_atomic(16);
+            int64_t h = gc_handle_new(o);
+            gc_handle_free(h);
+            gc_handle_free(h);
+            return 0;
+        }
+    }
+
+    /* 1. GCHandle table growth (>64), free-list reuse, generation bump */
+    assert(gc_handle_new(NULL) == 0);
+    assert(gc_handle_try_get(0) == NULL);
+    assert(gc_handle_try_get(-1) == NULL);
+    assert(gc_handle_is_valid(0) == 0);
+    gc_handle_free(0);
+
+    enum { N_HANDLES = 140 };
+    int64_t hs[N_HANDLES];
+    void *objs[N_HANDLES];
+    for (int i = 0; i < N_HANDLES; i++) {
+        objs[i] = gc_alloc_atomic(32);
+        ((uint64_t *)objs[i])[0] = (uint64_t)(i + 1000);
+        hs[i] = gc_handle_new(objs[i]);
+        assert(hs[i] > 0);
+        assert(gc_handle_is_valid(hs[i]) == 1);
+        assert(gc_handle_get(hs[i]) == objs[i]);
+    }
+    gc_collect_major();
+    for (int i = 0; i < N_HANDLES; i++) {
+        void *p = gc_handle_get(hs[i]);
+        assert(p == objs[i]);
+        assert(((uint64_t *)p)[0] == (uint64_t)(i + 1000));
+    }
+    /* Free slot hs[10] and reallocate -> same slot index, bumped generation */
+    uint32_t old_slot = (uint32_t)((uint64_t)hs[10] & 0xFFFFFFFFu);
+    uint32_t old_gen = (uint32_t)((uint64_t)hs[10] >> 32);
+    gc_handle_free(hs[10]);
+    assert(gc_handle_is_valid(hs[10]) == 0);
+    assert(gc_handle_try_get(hs[10]) == NULL);
+    void *fresh = gc_alloc_atomic(32);
+    int64_t reused = gc_handle_new(fresh);
+    assert((uint32_t)((uint64_t)reused & 0xFFFFFFFFu) == old_slot);
+    assert((uint32_t)((uint64_t)reused >> 32) == old_gen + 1u);
+    assert(gc_handle_try_get(hs[10]) == NULL);
+    assert(gc_handle_get(reused) == fresh);
+    hs[10] = reused;
+    for (int i = 0; i < N_HANDLES; i++) gc_handle_free(hs[i]);
+
+    /* 2. ForeignPtr + Cleanup saturation, cancel, and two-phase re-entrant drain */
+    assert(gc_foreign_ptr_get(NULL) == NULL);
+    assert(gc_cleanup_register(NULL, on_cleanup_inc, NULL, 10) == 0);
+    assert(gc_cleanup_register(fresh, NULL, NULL, 10) == 0);
+    assert(!gc_cleanup_cancel(0));
+    assert(!gc_cleanup_cancel(-5));
+
+    check_foreign_ptr_allocs();
+    clobber_stack();
+    gc_collect_major();
+    gc_trim();
+    assert(gc_external_live_bytes() == 0u);
+
+    int64_t pin_owner1 = gc_handle_new(gc_alloc_atomic(16));
+    int64_t pin_owner2 = gc_handle_new(gc_alloc_atomic(16));
+    int sat_dummy = 0;
+    int64_t base_tok = gc_cleanup_register(gc_handle_get(pin_owner1), on_cleanup_inc, &sat_dummy, 100u);
+    assert(base_tok > 0);
+    assert(gc_external_live_bytes() == 100u);
+    int64_t sat_tok = gc_cleanup_register(gc_handle_get(pin_owner2), on_cleanup_inc, &sat_dummy, SIZE_MAX - 8u);
+    assert(sat_tok > 0);
+    assert(gc_external_live_bytes() == SIZE_MAX);
+    assert(gc_cleanup_cancel(sat_tok));
+    assert(!gc_cleanup_cancel(sat_tok));
+    assert(gc_external_live_bytes() == 8u);
+    assert(gc_cleanup_cancel(base_tok));
+    assert(gc_external_live_bytes() == 0u);
+    gc_handle_free(pin_owner1);
+    gc_handle_free(pin_owner2);
+
+    int c1 = 0, c2 = 0;
+    make_dead_cleanups(&c1, &c2);
+    clobber_stack();
+    gc_collect_major();
+    gc_trim();
+    assert(c1 == 1 && c2 == 1 && g_cleanup_calls == 1 && g_reentrant_calls == 1);
+
+    /* 3. Scoped alloc/free */
+    void *s0 = sdr_scoped_alloc(0);
+    void *sneg = sdr_scoped_alloc(-16);
+    void *spos = sdr_scoped_alloc(256);
+    assert(s0 != NULL && sneg != NULL && spos != NULL);
+    memset(spos, 0x5A, 256);
+    sdr_scoped_free(s0);
+    sdr_scoped_free(sneg);
+    sdr_scoped_free(spos);
+    sdr_scoped_free(NULL);
+
+    /* 4. NoScan Region pool (>64 slabs to test excess freeing + pool reuse + trim) */
+    sdr_region_t reg = { NULL, NULL };
+    for (int i = 0; i < 80; i++) {
+        uint64_t *blk = (uint64_t *)sdr_region_alloc(&reg, 16384);
+        assert(blk != NULL);
+        blk[0] = (uint64_t)i;
+        blk[2047] = (uint64_t)(i * 3);
+    }
+    sdr_region_release(&reg);
+    assert(reg.head == NULL && reg.tail == NULL);
+    /* Reuse pooled slabs */
+    for (int i = 0; i < 4; i++) {
+        uint64_t *blk = (uint64_t *)sdr_region_alloc(&reg, 16000);
+        assert(blk != NULL);
+        blk[0] = 42;
+    }
+    sdr_region_release(&reg);
+    sdr_region_trim();
+
+    puts("GC_AUX_CABI_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/gc_aux_cabi.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_aux_cabi$EXE_EXT"
+assert_eq "t89_gc_aux_cabi" "GC_AUX_CABI_OK" "$("$T89_DIR/t89_gc_aux_cabi$EXE_EXT")"
+assert_eq "t89_gc_aux_cabi_stress" "GC_AUX_CABI_OK" "$(SIDRA_GC_STRESS=1 "$T89_DIR/t89_gc_aux_cabi$EXE_EXT")"
+
+# 89ab. GCHandle abort diagnostics match exact runtime error strings
+for pair in \
+    "trap_get_null:dereferenced invalid/null GCHandle (0)" \
+    "trap_uaf:use-after-free or invalid GCHandle (slot=" \
+    "trap_free_neg:freed invalid GCHandle (-7)" \
+    "trap_double_free:double-free or invalid GCHandle (slot="; do
+    mode="${pair%%:*}"
+    expect="${pair#*:}"
+    set +e
+    T89_TRAP_OUT="$("$T89_DIR/t89_gc_aux_cabi$EXE_EXT" "$mode" 2>&1)"
+    T89_TRAP_RC=$?
+    set -e
+    if [ "$T89_TRAP_RC" -eq 0 ] || ! printf '%s' "$T89_TRAP_OUT" | grep -qF "$expect"; then
+        echo "FAIL [t89_gc_aux_${mode}]: expected abort with '$expect', got rc=$T89_TRAP_RC: $T89_TRAP_OUT" >&2
+        exit 1
+    fi
+done
+
+# 89ac. `runtime/gc_aux.sdr` compiles cleanly in both normal and `-g` freestanding modes
+"$SIDRA_BIN" --freestanding -g -e runtime/gc_aux.sdr -o "$T89_DIR/gc_aux_dbg.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/gc_aux_dbg.ll" -o "$T89_DIR/gc_aux_dbg.o"
+
+echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr/gc_aux.sdr verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

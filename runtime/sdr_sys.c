@@ -25,12 +25,16 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifndef MAP_ANON
+#define MAP_ANON MAP_ANONYMOUS
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -1680,29 +1684,32 @@ void sdr_sys_stdin_free(void *p)
 
 /* ---- Portable OS Thread / Mutex / Cond / Once wrappers for freestanding runtime ---- */
 
-static sdr_mutex_t _sdr_os_static_mu[4] = {
+static sdr_mutex_t _sdr_os_static_mu[8] = {
+    SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT,
     SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT
 };
-static sdr_cond_t _sdr_os_static_cv[4] = {
+static sdr_cond_t _sdr_os_static_cv[8] = {
+    SDR_COND_INIT, SDR_COND_INIT, SDR_COND_INIT, SDR_COND_INIT,
     SDR_COND_INIT, SDR_COND_INIT, SDR_COND_INIT, SDR_COND_INIT
 };
-static sdr_once_t _sdr_os_static_once[4] = {
+static sdr_once_t _sdr_os_static_once[8] = {
+    SDR_ONCE_INIT, SDR_ONCE_INIT, SDR_ONCE_INIT, SDR_ONCE_INIT,
     SDR_ONCE_INIT, SDR_ONCE_INIT, SDR_ONCE_INIT, SDR_ONCE_INIT
 };
 
 void *sdr_os_static_mutex(int32_t id)
 {
-    return (id >= 0 && id < 4) ? (void *)&_sdr_os_static_mu[id] : NULL;
+    return (id >= 0 && id < 8) ? (void *)&_sdr_os_static_mu[id] : NULL;
 }
 
 void *sdr_os_static_cond(int32_t id)
 {
-    return (id >= 0 && id < 4) ? (void *)&_sdr_os_static_cv[id] : NULL;
+    return (id >= 0 && id < 8) ? (void *)&_sdr_os_static_cv[id] : NULL;
 }
 
 void sdr_os_static_once(int32_t id, void (*fn)(void))
 {
-    if (id >= 0 && id < 4 && fn != NULL) {
+    if (id >= 0 && id < 8 && fn != NULL) {
         sdr_once_run(&_sdr_os_static_once[id], fn);
     }
 }
@@ -1839,4 +1846,99 @@ int32_t sdr_os_hw_cpus(void)
 #else
     return (int32_t)sysconf(_SC_NPROCESSORS_ONLN);
 #endif
+}
+
+/* ---- Portable OS Virtual Memory, Aligned Alloc & Yield wrappers ---- */
+
+void sdr_os_thread_yield(void)
+{
+#if defined(_WIN32)
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
+void *sdr_os_vm_alloc_pages(size_t size)
+{
+#if defined(_WIN32)
+    return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+#endif
+}
+
+void sdr_os_vm_free_pages(void *ptr, size_t size)
+{
+#if defined(_WIN32)
+    (void)size;
+    if (ptr != NULL) VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+    if (ptr != NULL) munmap(ptr, size);
+#endif
+}
+
+void *sdr_os_vm_alloc_aligned(size_t size, size_t align, void **raw_out)
+{
+#if defined(_WIN32)
+    void *raw = VirtualAlloc(NULL, size * 2u, MEM_RESERVE, PAGE_NOACCESS);
+    if (raw == NULL) return NULL;
+    uintptr_t raw_addr = (uintptr_t)raw;
+    uintptr_t aligned = (raw_addr + align - 1u) & ~(uintptr_t)(align - 1u);
+    if (VirtualAlloc((void *)aligned, size, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+        VirtualFree(raw, 0, MEM_RELEASE);
+        return NULL;
+    }
+    *raw_out = raw;
+    return (void *)aligned;
+#else
+    void *raw = mmap(NULL, size * 2u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (raw == MAP_FAILED) return NULL;
+    uintptr_t raw_addr = (uintptr_t)raw;
+    uintptr_t aligned = (raw_addr + align - 1u) & ~(uintptr_t)(align - 1u);
+    size_t lead = aligned - raw_addr;
+    size_t tail = (raw_addr + size * 2u) - (aligned + size);
+    if (lead > 0) munmap(raw, lead);
+    if (tail > 0) munmap((void *)(aligned + size), tail);
+    *raw_out = (void *)aligned;
+    return (void *)aligned;
+#endif
+}
+
+void sdr_os_vm_free_aligned(void *aligned, void *raw_base, size_t size)
+{
+#if defined(_WIN32)
+    (void)aligned;
+    (void)size;
+    if (raw_base != NULL) VirtualFree(raw_base, 0, MEM_RELEASE);
+#else
+    (void)raw_base;
+    if (aligned != NULL) munmap(aligned, size);
+#endif
+}
+
+void *sdr_os_aligned_alloc64(size_t n)
+{
+#if defined(_WIN32)
+    return _aligned_malloc(n, 64u);
+#else
+    void *raw = NULL;
+    if (posix_memalign(&raw, 64u, n) != 0) return NULL;
+    return raw;
+#endif
+}
+
+void sdr_os_aligned_free(void *p)
+{
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
+
+void (*sdr_os_aligned_free_fn(void))(void *)
+{
+    return sdr_os_aligned_free;
 }

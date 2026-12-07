@@ -24,8 +24,10 @@ python3 "$benchmark/instrument.py" runtime/runtime/gc_bitmap.c "$out/gc_measure.
 clang -target arm64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c "$out/gc_measure.c" -o "$out/gc_bitmap.o"
 conc_obj=build/conc.o
 if [[ ! -f "$conc_obj" ]]; then conc_obj=build/sdr_conc.o; fi
+rt_objs=(build/base.o build/sdr_sys.o "$out/gc_bitmap.o" "$conc_obj")
+if [[ -f build/gc_aux.o ]]; then rt_objs+=(build/gc_aux.o); fi
 rm -f "$out/libsidra_runtime.a"
-ar rcs "$out/libsidra_runtime.a" build/base.o build/sdr_sys.o "$out/gc_bitmap.o" "$conc_obj"
+ar rcs "$out/libsidra_runtime.a" "${rt_objs[@]}"
 clang -target arm64-apple-macosx14.0 -O2 -Wno-override-module -pthread -x ir build/stage2.ll -x none "$out/libsidra_runtime.a" -o "$out/sidra2-measure"
 build/sidra2 -e -o "$out/micro.ll" "$benchmark/workload.sdr"
 for runtime in "$SIDRA_RUNTIME" "$out/libsidra_runtime.a"; do
