@@ -185,7 +185,28 @@ typedef pthread_t sdr_thread_id_t;
 typedef pthread_key_t sdr_tls_key_t;
 
 #define SDR_TLS_DTOR_CC
-#define SDR_SAVE_REGS(jb) _setjmp(jb)
+#if defined(__x86_64__)
+/* On Linux x86_64 glibc, `_setjmp` applies `PTR_MANGLE` to `%rbp`, which hides a live
+ * heap pointer in `%rbp` whenever a small safepoint wrapper omits a frame-pointer spill.
+ * Keep `_setjmp` for its `returns_twice` register-spill barrier, then record the raw
+ * unmangled SysV callee-saved GPRs in the first 6 words of `jb` (never `longjmp`'d). */
+#define SDR_SAVE_REGS(jb) do {                                            \
+    void *_sdr_jb = (void *)(jb);                                         \
+    (void)_setjmp(jb);                                                    \
+    __asm__ volatile(                                                     \
+        "movq %%rbx,  0(%0)\n\t"                                          \
+        "movq %%rbp,  8(%0)\n\t"                                          \
+        "movq %%r12, 16(%0)\n\t"                                          \
+        "movq %%r13, 24(%0)\n\t"                                          \
+        "movq %%r14, 32(%0)\n\t"                                          \
+        "movq %%r15, 40(%0)\n\t"                                          \
+        :                                                                 \
+        : "r"(_sdr_jb)                                                    \
+        : "memory");                                                      \
+} while (0)
+#else
+#define SDR_SAVE_REGS(jb) ((void)_setjmp(jb))
+#endif
 
 static inline void sdr_mutex_init(sdr_mutex_t *m) { pthread_mutex_init(m, NULL); }
 static inline void sdr_mutex_destroy(sdr_mutex_t *m) { pthread_mutex_destroy(m); }

@@ -25177,10 +25177,120 @@ cat > "$T89_DIR/gc_aux_p3b.c" << 'EOF'
 #include <string.h>
 
 extern void sdr_scanned_region_trim(size_t keep);
+extern void sdr_os_thread_yield(void);
 
 static int32_t g_once_state = 0;
 static int g_once_runs = 0;
 static int g_once_reentered = 0;
+
+/* Two-state concurrent init_once regression (distinct states must not share one owner) */
+static int32_t g_once_a = 0;
+static int32_t g_once_b = 0;
+static int32_t g_a_started = 0;
+static int32_t g_b_entered = 0;
+static int32_t g_release_a = 0;
+static int32_t g_a_done = 0;
+static int32_t g_b_saw_early = 0;
+
+static void init_a_fn(void) {
+    __atomic_store_n(&g_a_started, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g_release_a, __ATOMIC_ACQUIRE) == 0) {
+        sdr_os_thread_yield();
+    }
+    __atomic_store_n(&g_a_done, 1, __ATOMIC_RELEASE);
+}
+
+static void init_b_fn(void) {
+    __atomic_store_n(&g_b_entered, 1, __ATOMIC_RELEASE);
+    gc_run_globals_init_once(&g_once_a, init_a_fn);
+    if (__atomic_load_n(&g_a_done, __ATOMIC_ACQUIRE) == 0) {
+        __atomic_store_n(&g_b_saw_early, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static void *two_state_worker_a(void *arg) {
+    (void)arg;
+    int anchor = 0;
+    gc_thread_attach(&anchor);
+    gc_run_globals_init_once(&g_once_a, init_a_fn);
+    gc_thread_detach();
+    return NULL;
+}
+
+static void *two_state_worker_b(void *arg) {
+    (void)arg;
+    int anchor = 0;
+    gc_thread_attach(&anchor);
+    gc_run_globals_init_once(&g_once_b, init_b_fn);
+    gc_thread_detach();
+    return NULL;
+}
+
+/* Explicit gc_thread_detach after gc_host_enter (token 3) must clear OS TLS key */
+static void *host_explicit_detach_worker(void *arg) {
+    int *done_flag = (int *)arg;
+    int anchor = 0;
+    int64_t tok = gc_host_enter_atomic(&anchor);
+    assert(tok == 3 || tok == 0);
+    void *obj = gc_alloc_atomic(32);
+    ((uint64_t *)obj)[0] = 0x12345678ULL;
+    gc_host_leave(tok);
+    if (tok == 3) {
+        gc_thread_detach();
+    }
+    *done_flag = 1;
+    return NULL;
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+extern void gc_safepoint_slow(void);
+extern uint64_t rbp_safepoint_probe(void *obj, volatile int32_t *ready_flag, volatile int32_t *stop_flag);
+__asm__(
+    ".text\n\t"
+    ".p2align 4\n\t"
+    "rbp_safepoint_probe:\n\t"
+    "pushq %rbp\n\t"
+    "pushq %rbx\n\t"
+    "pushq %r12\n\t"
+    "movq %rdi, %rbp\n\t"
+    "movq %rsi, %r12\n\t"
+    "movq %rdx, %rbx\n\t"
+    "xorl %edi, %edi\n\t"
+    "xorl %eax, %eax\n\t"
+    "movl $1, (%r12)\n\t"
+    "1:\n\t"
+    "call gc_safepoint_slow\n\t"
+    "movl (%rbx), %eax\n\t"
+    "testl %eax, %eax\n\t"
+    "je 1b\n\t"
+    "movq (%rbp), %rax\n\t"
+    "popq %r12\n\t"
+    "popq %rbx\n\t"
+    "popq %rbp\n\t"
+    "ret\n"
+);
+
+__attribute__((noinline)) static void *alloc_rbp_root_obj(void) {
+    void *p = gc_alloc_atomic(32);
+    ((uint64_t *)p)[0] = 0xCAFEBABE12345678ULL;
+    return p;
+}
+
+typedef struct {
+    int32_t ready;
+    int32_t stop;
+    uint64_t observed;
+} rbp_probe_ctx_t;
+
+static void *rbp_probe_worker(void *arg) {
+    rbp_probe_ctx_t *ctx = (rbp_probe_ctx_t *)arg;
+    int anchor = 0;
+    gc_thread_attach(&anchor);
+    ctx->observed = rbp_safepoint_probe(alloc_rbp_root_obj(), &ctx->ready, &ctx->stop);
+    gc_thread_detach();
+    return NULL;
+}
+#endif
 
 static void once_init_fn(void) {
     g_once_runs++;
@@ -25338,13 +25448,65 @@ int main(int argc, char **argv) {
     assert(g_once_runs == 1 && g_once_reentered == 1 && nested_done == 1);
     assert(gc_stw_epoch() > ep_before);
 
+    /* 5. Two-state concurrent globals_init_once (distinct states must not alias owner) */
+    sdr_thread_t ta, tb;
+    assert(sdr_thread_create(&ta, two_state_worker_a, NULL, false) == 0);
+    while (__atomic_load_n(&g_a_started, __ATOMIC_ACQUIRE) == 0) {
+        sdr_os_thread_yield();
+    }
+    assert(sdr_thread_create(&tb, two_state_worker_b, NULL, false) == 0);
+    while (__atomic_load_n(&g_b_entered, __ATOMIC_ACQUIRE) == 0) {
+        sdr_os_thread_yield();
+    }
+    for (int i = 0; i < 64; i++) {
+        sdr_os_thread_yield();
+    }
+    assert(__atomic_load_n(&g_b_saw_early, __ATOMIC_ACQUIRE) == 0);
+    __atomic_store_n(&g_release_a, 1, __ATOMIC_RELEASE);
+    gc_enter_blocking_capture();
+    sdr_thread_join(ta);
+    sdr_thread_join(tb);
+    gc_leave_blocking();
+    assert(__atomic_load_n(&g_b_saw_early, __ATOMIC_ACQUIRE) == 0);
+    assert(__atomic_load_n(&g_once_a, __ATOMIC_ACQUIRE) == 2);
+    assert(__atomic_load_n(&g_once_b, __ATOMIC_ACQUIRE) == 2);
+
+    /* 6. Explicit gc_thread_detach after host enter(3)+leave(3) must not UAF on thread exit */
+    sdr_thread_t td;
+    int detach_done = 0;
+    assert(sdr_thread_create(&td, host_explicit_detach_worker, &detach_done, false) == 0);
+    gc_enter_blocking_capture();
+    sdr_thread_join(td);
+    gc_leave_blocking();
+    assert(detach_done == 1);
+
+#if defined(__linux__) && defined(__x86_64__)
+    /* 7. Linux x86_64 safepoint must preserve a live heap pointer held strictly in %rbp */
+    {
+        rbp_probe_ctx_t rctx = { 0, 0, 0 };
+        sdr_thread_t tr;
+        assert(sdr_thread_create(&tr, rbp_probe_worker, &rctx, false) == 0);
+        while (__atomic_load_n(&rctx.ready, __ATOMIC_ACQUIRE) == 0) {
+            sdr_os_thread_yield();
+        }
+        for (int i = 0; i < 8; i++) {
+            gc_collect_major();
+        }
+        __atomic_store_n(&rctx.stop, 1, __ATOMIC_RELEASE);
+        gc_enter_blocking_capture();
+        sdr_thread_join(tr);
+        gc_leave_blocking();
+        assert(rctx.observed == 0xCAFEBABE12345678ULL);
+    }
+#endif
+
     puts("GC_AUX_P3B_OK");
     return 0;
 }
 EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/gc_aux_p3b.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_aux_p3b$EXE_EXT"
 assert_eq "t89_gc_aux_p3b" "GC_AUX_P3B_OK" "$("$T89_DIR/t89_gc_aux_p3b$EXE_EXT")"
-assert_eq "t89_gc_aux_p3b_stress" "GC_AUX_P3B_OK" "$(SIDRA_GC_STRESS=1 "$T89_DIR/t89_gc_aux_p3b$EXE_EXT")"
+assert_eq "t89_gc_aux_p3b_stress" "GC_AUX_P3B_OK" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 "$T89_DIR/t89_gc_aux_p3b$EXE_EXT")"
 
 # 89ae. Scoped pointer array invalid-arg / overflow abort diagnostics
 for mode in trap_scoped_neg trap_scoped_stride trap_scoped_ovf trap_scoped_null_offs; do

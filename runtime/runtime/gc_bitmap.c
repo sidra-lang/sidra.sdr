@@ -242,8 +242,8 @@ _Static_assert(sizeof(sdr_scanned_region_t) == 5 * sizeof(uint64_t),
 
 #define GC_SAFEPOINT_REGS_BYTES 512u
 #define GC_SAFEPOINT_REGS_WORDS (GC_SAFEPOINT_REGS_BYTES / sizeof(uint64_t))
-_Static_assert(sizeof(jmp_buf) <= GC_SAFEPOINT_REGS_BYTES,
-               "platform jmp_buf must fit in portable 512-byte register snapshot buffer");
+_Static_assert(sizeof(jmp_buf) >= 6 * sizeof(uintptr_t) && sizeof(jmp_buf) <= GC_SAFEPOINT_REGS_BYTES,
+               "platform jmp_buf must hold raw GPR snapshot and fit in portable 512-byte buffer");
 
 typedef struct gc_host_saved_block_t {
     uintptr_t safepoint_sp;
@@ -7702,6 +7702,11 @@ int32_t gc_internal_add_external_alloc_locked(size_t external_bytes)
 void gc_internal_pin_nursery_for_ptr(uintptr_t addr)
 {
     pin_nursery_for_ptr(addr);
+}
+
+int32_t gc_internal_mark_ptr(const void *payload_ptr)
+{
+    return gc_mark_ptr(payload_ptr) ? 1 : 0;
 }
 
 int32_t gc_internal_is_obj_marked(const void *payload_ptr)

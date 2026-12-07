@@ -1992,3 +1992,10 @@ int32_t sdr_os_host_tls_set(void (*dtor)(void *), void *val)
     if (!_sdr_os_host_tls_valid) return 0;
     return sdr_tls_set(_sdr_os_host_tls_key, val) ? 1 : 0;
 }
+
+void sdr_os_host_tls_clear(void)
+{
+    if (__atomic_load_n(&_sdr_os_host_tls_inited, __ATOMIC_ACQUIRE) != 0 && _sdr_os_host_tls_valid) {
+        (void)sdr_tls_set(_sdr_os_host_tls_key, NULL);
+    }
+}

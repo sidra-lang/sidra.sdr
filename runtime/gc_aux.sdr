@@ -43,6 +43,7 @@ extern "sdr_os_aligned_free_fn" def c_aligned_free_fn(): Ptr
 extern "sdr_os_current_stack_sp" def c_current_stack_sp(): Int
 extern "sdr_os_jmp_buf_size" def c_jmp_buf_size(): Int
 extern "sdr_os_host_tls_set" def c_host_tls_set(dtor: CFnPtr (Option Ptr -> Void), val: Ptr): Int32
+extern "sdr_os_host_tls_clear" def c_host_tls_clear(): Void
 
 extern "sdr_sys_fd_write" def c_fd_write(fd: Int32, buf: Ptr, len: Int): Int
 extern "sdr_sys_stdio_flush" def c_stdio_flush(fd: Int32): Void
@@ -278,6 +279,12 @@ extern data TypeDescHeader {
     bitmap_words: Int32,
 }
 
+// Stack-allocated per-thread active `gc_run_globals_init_once` state frame
+extern data GinitFrame {
+    state_ptr: Int,
+    prev: Option (Cell GinitFrame),
+}
+
 // 16-byte header followed inline by 512-byte register snapshot (`total = 528 B`).
 extern data HostSavedBlock {
     safepoint_sp: Int,
@@ -344,9 +351,7 @@ def gTypeDescs(): Cell (Option (Cell (Option Ptr))) = __rtGlobal("__sdr_gc_type_
 def gTypeDescCount(): Cell Int32 = __rtGlobal("__sdr_gc_type_desc_count")
 def gTypeDescCap(): Cell Int32 = __rtGlobal("__sdr_gc_type_desc_cap")
 
-def gGinitOwner(): Cell Int = __rtGlobal("__sdr_gc_ginit_owner")
-def gNextTid(): Cell Int = __rtGlobal("__sdr_gc_next_tid")
-def tlsTid(): Cell Int = __rtTls("__sdr_gc_tls_tid")
+def tlsGinitActive(): Cell (Option (Cell GinitFrame)) = __rtTls("__sdr_gc_tls_ginit_active")
 
 // ABI-pinned thread-local handle, STW request flag, thread registry & STW state
 def tlsThread(): Cell (Option Ptr) = __rtTls("__sdr_tls_thread")
@@ -1419,14 +1424,24 @@ pub extern "gc_aux_snapshot_type_descs_locked" def rt_gc_aux_snapshot_type_descs
     }
 }
 
-def threadSelfId(): Int = {
-    let cached = @tlsTid();
-    if (cached != 0) cached
-    else {
-        let id = __rtAtomicFetchAdd(gNextTid(), 1, ordRelaxed()) + 1;
-        tlsTid() <- id;
-        id
-    }
+def isCurrentThreadIniting(stateAddr: Int): Bool = {
+    let cur: Cell (Option (Cell GinitFrame)) = __rtAlloca();
+    cur <- @tlsGinitActive();
+    let found = cell false;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            None -> { done <- true },
+            Some(f) ->
+                if (@f.state_ptr == stateAddr) {
+                    found <- true;
+                    done <- true
+                } else {
+                    cur <- @f.prev
+                },
+        }
+    };
+    @found
 }
 
 pub extern "gc_run_globals_init_once" def rt_gc_run_globals_init_once(
@@ -1436,35 +1451,38 @@ pub extern "gc_run_globals_init_once" def rt_gc_run_globals_init_once(
     (Some(state), Some(initFn)) ->
         if (__rtAtomicLoad(state, ordAcquire()) == 2i32) ()
         else {
+            let stateAddr = __rtPtrToInt(__rtCellToPtr(state));
             c_mutex_lock(muGinit());
             let cur = __rtAtomicLoad(state, ordRelaxed());
             if (cur == 2i32) {
                 c_mutex_unlock(muGinit())
-            } else {
-                let selfId = threadSelfId();
-                if (cur == 1i32) {
-                    if (@gGinitOwner() == selfId) {
-                        c_mutex_unlock(muGinit())
-                    } else {
-                        c_mutex_unlock(muGinit());
-                        c_gc_enter_blocking_capture();
-                        c_mutex_lock(muGinit());
-                        while (__rtAtomicLoad(state, ordRelaxed()) == 1i32) {
-                            c_cond_wait(cvGinit(), muGinit())
-                        };
-                        c_mutex_unlock(muGinit());
-                        rt_gc_leave_blocking()
-                    }
-                } else {
-                    __rtAtomicStore(state, 1i32, ordRelaxed());
-                    gGinitOwner() <- selfId;
-                    c_mutex_unlock(muGinit());
-                    callVoidFn(initFn);
-                    c_mutex_lock(muGinit());
-                    __rtAtomicStore(state, 2i32, ordRelease());
-                    c_cond_broadcast(cvGinit());
+            } else if (cur == 1i32) {
+                if (isCurrentThreadIniting(stateAddr)) {
                     c_mutex_unlock(muGinit())
+                } else {
+                    c_mutex_unlock(muGinit());
+                    c_gc_enter_blocking_capture();
+                    c_mutex_lock(muGinit());
+                    while (__rtAtomicLoad(state, ordRelaxed()) == 1i32) {
+                        c_cond_wait(cvGinit(), muGinit())
+                    };
+                    c_mutex_unlock(muGinit());
+                    rt_gc_leave_blocking()
                 }
+            } else {
+                __rtAtomicStore(state, 1i32, ordRelaxed());
+                let frame: Cell GinitFrame = __rtAlloca();
+                let prevFrame = @tlsGinitActive();
+                frame.state_ptr <- stateAddr;
+                frame.prev <- prevFrame;
+                tlsGinitActive() <- Some(frame);
+                c_mutex_unlock(muGinit());
+                callVoidFn(initFn);
+                tlsGinitActive() <- prevFrame;
+                c_mutex_lock(muGinit());
+                __rtAtomicStore(state, 2i32, ordRelease());
+                c_cond_broadcast(cvGinit());
+                c_mutex_unlock(muGinit())
             }
         },
     _ -> (),
@@ -1599,6 +1617,7 @@ pub extern "gc_thread_detach" def rt_gc_thread_detach(): Void =
             };
             c_gc_unlock();
             tlsThread() <- None;
+            c_host_tls_clear();
             let meta = threadMeta(thr);
             let scCur: Cell (Option (Cell ScopedPtrArray)) = __rtAlloca();
             scCur <- @meta.scoped_ptr_arrays;
