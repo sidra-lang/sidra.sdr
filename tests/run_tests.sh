@@ -27374,6 +27374,23 @@ def externCaller(x: Int): Int = {
     a + b + c
 }
 
+def nextDispatch: Cell (Int -> Int) = cell ((n: Int) -> n)
+def altDispatch: Cell (Int -> Int) = cell ((n: Int) -> n)
+
+def hopDispatch(n: Int): Int = {
+    let x = shortWrap(n);
+    if (x < -100) (@nextDispatch)(n)
+    else if (x < 0) (@altDispatch)(n)
+    else if (x < 100) (@nextDispatch)(n)
+    else (@altDispatch)(n)
+}
+
+def indirectWalk(n: Int): Int =
+    if (n <= 0) 7 else shortWrap(hopDispatch(n - 1) + n)
+
+def tailHopWalk(n: Int): Int =
+    if (n <= 0) 7 else hopDispatch(i32ToInt(cAbs(intToI32(n - 1))))
+
 pub extern "p53_named_adapter" def renamedAdapter(x: Int): Int = {
     let a = shortWrap(x);
     let b = shortWrap(x + 1);
@@ -27419,8 +27436,14 @@ def main(): Void = {
     let r4 = loopWithCall(4) + loopWrapper(8);
     let r5 = indirectCaller((v: Int) -> v + 3, 10);
     let r6 = externCaller(-9) + renamedAdapter(4);
+    nextDispatch <- indirectWalk;
+    altDispatch <- indirectWalk;
+    let r8 = indirectWalk(4);
+    nextDispatch <- tailHopWalk;
+    altDispatch <- tailHopWalk;
+    let r9 = tailHopWalk(4);
     let r7 = dag1(1) + unwindRec(4, 7);
-    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7))
+    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9))
 }
 EOF
 "$SIDRA_BIN" -e "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag.ll"
@@ -27468,9 +27491,26 @@ assert rec_pos > 0 and ret_pos > rec_pos, "expected non-tail unwindRec call befo
 assert '@gc_safepoint_slow()' in unwind_body[rec_pos:ret_pos], "unwindRec must poll on unwind path before ret"
 assert 'tail call i64 @shortWrap(' not in unwind_body, "unwindRec must not bypass exit poll via tail call to poll-free shortWrap"
 
-# (e) Non-tail indirectCaller MUST poll after the indirect call before shortWrap
+# (e) Non-tail indirectCaller MUST poll on entry and unwind; indirectWalk calling hopDispatch
+#     (which transitively reaches TmApplyCls) MUST poll on unwind; tailHopWalk calling cAbs
+#     before tail hopDispatch MUST poll after cAbs while preserving `tail call i64 @hopDispatch(`!
 ind_body = fn_body('indirectCaller')
-assert ind_body.count('@gc_safepoint_slow()') >= 2, f"indirectCaller must poll on entry and after non-tail indirect call: {ind_body}"
+assert ind_body.count('@gc_safepoint_slow()') >= 2, f"indirectCaller must poll on entry and unwind: {ind_body}"
+
+walk_body = fn_body('indirectWalk')
+hop_pos = walk_body.find('call i64 @hopDispatch(')
+walk_ret_pos = walk_body.rfind('ret i64')
+assert hop_pos > 0 and walk_ret_pos > hop_pos, f"expected non-tail hopDispatch call in indirectWalk: {walk_body}"
+assert '@gc_safepoint_slow()' in walk_body[hop_pos:walk_ret_pos], f"indirectWalk must poll on unwind after hopDispatch: {walk_body}"
+assert 'tail call i64 @shortWrap(' not in walk_body, f"indirectWalk must not bypass exit poll via tail call @shortWrap: {walk_body}"
+
+tw_body = fn_body('tailHopWalk')
+assert has_entry_poll(tw_body), f"tailHopWalk must retain entry poll: {tw_body}"
+assert has_entry_poll(fn_body('hopDispatch')), "hopDispatch must retain entry poll"
+abs_pos = tw_body.find('call i32 @abs(')
+thop_pos = tw_body.find('tail call i64 @hopDispatch(')
+assert abs_pos > 0 and thop_pos > abs_pos, f"tailHopWalk must preserve tail call @hopDispatch after @abs: {tw_body}"
+assert '@gc_safepoint_slow()' not in tw_body[thop_pos:], f"tailHopWalk must not emit exit poll after tail call @hopDispatch: {tw_body}"
 
 # (f) Renamed C export implementation (@renamedAdapter) MUST keep plain ptr %fvs and NO willreturn/memory
 ad_hdr = fn_body('renamedAdapter').splitlines()[0]
