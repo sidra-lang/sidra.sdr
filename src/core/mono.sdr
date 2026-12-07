@@ -8,7 +8,7 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
 use std.str.{intToStr, strStartsWith, strJoin}
 use std.bytes.{bytesWithCap, bytesPushByte, bytesToString}
 use ast.{
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, isModeVarName, isLabelTypeName, extractLabelTypeName,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, isModeVarName, freshSlotName, isLabelTypeName, extractLabelTypeName,
     Scheme, ScmMono, ScmPolyConstrained,
     ConstraintSpec, MkConstraint, FunDep, schemeBody, schemeTypeParams, schemeConstraints,
     listContainsStr, sortUniqueStrings, typesEqual, assocLookup, forEachZip,
@@ -24,7 +24,7 @@ use ast.{
 }
 use infer.{
     InstanceInfo,
-    mangleType, applyExplicitSubst, buildPairMap, matchInstancePatList, isConcreteTypeSend
+    mangleType, applyExplicitSubst, buildPairMap, canMatchInstancePatList, matchInstancePatList, isConcreteTypeSend
 }
 use diag.{diagGetFile}
 use core.ir.{
@@ -38,7 +38,7 @@ use core.ir.{
     defaultPhantomType, unifyTypesInto,
     applySchemeSubst, sanitizePhantomTerm,
     ContractKeep,
-    KCtx
+    KCtx, kInstancesForConcept
 }
 
 def collectSubstArgs(tparams: List String, sub: Map String Type): Option (List Type) = {
@@ -67,8 +67,8 @@ def resolveConceptCallIn(
             resolveFunDepsInSubst(ctx, schemeConstraints(methodScm), callSub);
             collectSubstArgs(cinfo.typeParams, callSub) >>= (concreteTargetTys) ->
             if (!isTypeListConcrete(concreteTargetTys)) None
-            else findMap(ctx.kInstanceReg, (instInfo: InstanceInfo) ->
-                if (instInfo.conceptName == conceptName && listLen(instInfo.targetTypes) == listLen(concreteTargetTys)) {
+            else findMap(kInstancesForConcept(ctx, conceptName), (instInfo: InstanceInfo) ->
+                if (canMatchInstancePatList(instInfo.targetTypes, concreteTargetTys)) {
                     let instSub: Map String Type = mapNew();
                     if (matchInstancePatList(instInfo.targetTypes, concreteTargetTys, instSub)) {
                         mapGet(instInfo.methodImpls, methodName) >>= (baseImplName) ->
@@ -122,8 +122,8 @@ def resolveConceptValue(
                 resolveFunDepsInSubst(ctx, schemeConstraints(methodScm), callSub);
                 collectSubstArgs(cinfo.typeParams, callSub) >>= (concreteTargetTys) ->
                 if (!isTypeListConcrete(concreteTargetTys)) None
-                else findMap(ctx.kInstanceReg, (instInfo: InstanceInfo) ->
-                    if (instInfo.conceptName == conceptName && listLen(instInfo.targetTypes) == listLen(concreteTargetTys)) {
+                else findMap(kInstancesForConcept(ctx, conceptName), (instInfo: InstanceInfo) ->
+                    if (canMatchInstancePatList(instInfo.targetTypes, concreteTargetTys)) {
                         let instSub: Map String Type = mapNew();
                         if (matchInstancePatList(instInfo.targetTypes, concreteTargetTys, instSub)) {
                             mapGet(instInfo.methodImpls, methodName) >>= (baseImplName) ->
@@ -181,9 +181,9 @@ def resolveFunDepsInSubst(ctx: KCtx, cs: List ConstraintSpec, sub: Map String Ty
                     forEach(cinfo.fundeps, (fd: FunDep) -> {
                         let wLhs = selectCoreTypesByNames(cinfo.typeParams, fd.fdLhs, curArgs);
                         if (isTypeListConcrete(wLhs)) {
-                            let _ = any(ctx.kInstanceReg, (inst: InstanceInfo) ->
-                                if (inst.conceptName == c.conceptName) {
-                                    let iLhs = selectCoreTypesByNames(cinfo.typeParams, fd.fdLhs, inst.targetTypes);
+                            let _ = any(kInstancesForConcept(ctx, c.conceptName), (inst: InstanceInfo) -> {
+                                let iLhs = selectCoreTypesByNames(cinfo.typeParams, fd.fdLhs, inst.targetTypes);
+                                if (canMatchInstancePatList(iLhs, wLhs)) {
                                     let instSub: Map String Type = mapNew();
                                     if (matchInstancePatList(iLhs, wLhs, instSub)) {
                                         let wRhs = selectCoreTypesByNames(cinfo.typeParams, fd.fdRhs, curArgs);
@@ -192,7 +192,7 @@ def resolveFunDepsInSubst(ctx: KCtx, cs: List ConstraintSpec, sub: Map String Ty
                                         true
                                     } else false
                                 } else false
-                            );
+                            });
                             ()
                         }
                     })
@@ -297,6 +297,7 @@ def canonicalWrapTypeKey(ty: Type): String = match ty {
     TyVoid -> "V_",
     TyCon(n) -> "C" + encodeCanonicalHexStr(n),
     TyVar(v) -> "X" + encodeCanonicalHexStr(v),
+    TyFresh(slot) -> "X" + encodeCanonicalHexStr(freshSlotName(slot)),
     TyComp(b, a) -> "A_" + canonicalWrapTypeKey(b) + canonicalWrapTypeKey(a),
     TyTuple(es) -> "T" + intToStr(listLen(es)) + "_" + canonicalWrapTypeKeyList(es),
     TyArr(m, ps, r) -> "F" + intToStr(listLen(ps)) + "_" + canonicalWrapTypeKey(m) + canonicalWrapTypeKeyList(ps) + canonicalWrapTypeKey(r),
@@ -411,10 +412,11 @@ def rewriteCallsInTermBoundMap(ctx: KCtx, tm: TaggedTerm, bound: Map String Int,
         TmLit(_) -> tm,
         TmGlobalVar(_) -> tm,
         TmVar(name) ->
-            if (monoIsBound(bound, name)) tm
+            if (monoIsBound(bound, name) || !isTypeConcrete(nodeTy)) tm
             else {
+                let maybeConcept = mapContains(ctx.kConceptMethods, name) || name == "eq";
                 let resolvedConcept: Option TaggedTerm =
-                    if (isTypeConcrete(nodeTy) && !mapContains(ctx.kGlobalFns, name) && !mapContains(ctx.kExterns, name) && !mapContains(ctx.kGlobalValSet, name)) {
+                    if (maybeConcept && !mapContains(ctx.kGlobalFns, name) && !mapContains(ctx.kExterns, name) && !mapContains(ctx.kGlobalValSet, name)) {
                         match nodeTy {
                             TyArr(_, ps, r) -> match resolveConceptCall(ctx, name, ps, r) {
                                 Some((mangled, specScm, optInst)) -> {
@@ -429,17 +431,14 @@ def rewriteCallsInTermBoundMap(ctx: KCtx, tm: TaggedTerm, bound: Map String Int,
                     } else None;
                 match resolvedConcept {
                     Some(rt) -> rt,
-                    None ->
-                        if (isTypeConcrete(nodeTy)) {
-                            match resolvePolyFnCall(ctx, name, nodeTy) {
-                                Some((mangled, specScm, inst)) -> {
-                                    mapInsert(ctx.kTopDirect, mangled, mangled);
-                                    discovered <- Cons(inst, @discovered);
-                                    MkTerm { tspan: tm.tspan, tscm: specScm, tnode: TmVar(mangled) }
-                                },
-                                None -> tm,
-                            }
-                        } else tm,
+                    None -> match resolvePolyFnCall(ctx, name, nodeTy) {
+                        Some((mangled, specScm, inst)) -> {
+                            mapInsert(ctx.kTopDirect, mangled, mangled);
+                            discovered <- Cons(inst, @discovered);
+                            MkTerm { tspan: tm.tspan, tscm: specScm, tnode: TmVar(mangled) }
+                        },
+                        None -> tm,
+                    },
                 }
             },
         TmLet(vd, val, body) -> {
@@ -940,8 +939,8 @@ def canSatisfyConcreteConstraintCore(ctx: KCtx, c: ConstraintSpec, depth: Int): 
         && isAllIntTypeArgs(c.typeArgs)
     ) {
         true
-    } else any(ctx.kInstanceReg, (inst: InstanceInfo) ->
-        if (inst.conceptName == c.conceptName && listLen(inst.targetTypes) == listLen(c.typeArgs)) {
+    } else any(kInstancesForConcept(ctx, c.conceptName), (inst: InstanceInfo) ->
+        if (canMatchInstancePatList(inst.targetTypes, c.typeArgs)) {
             let isub: Map String Type = mapNew();
             matchInstancePatList(inst.targetTypes, c.typeArgs, isub)
             && all(inst.constraints, (sc: ConstraintSpec) ->
@@ -1083,8 +1082,8 @@ def solveSeedConstraints(
                         } else None;
                     match builtInHit {
                         Some(res) -> Some(res),
-                        None -> findMap(ctx.kInstanceReg, (inst: InstanceInfo) ->
-                            if (inst.conceptName == c.conceptName && listLen(inst.targetTypes) == listLen(curArgs)) {
+                        None -> findMap(kInstancesForConcept(ctx, c.conceptName), (inst: InstanceInfo) ->
+                            if (listLen(inst.targetTypes) == listLen(curArgs)) {
                                 let rmap = buildInstFreshSub(inst.typeParams, counter);
                                 let instTargets = applySubstToTypeList(inst.targetTypes, rmap);
                                 unifySeedTypeList(curArgs, instTargets, sub) >>= (sub1) -> {

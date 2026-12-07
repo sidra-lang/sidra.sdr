@@ -14,8 +14,10 @@ use sys.env.{getEnv, hostOs}
 use sys.ffi.{toString as ptrToString}
 use ast.{
     Span,
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    isModeVarName, extractLabelTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, assocLookup, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
+    isModeVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot,
+    materializeFreshVarsInType, materializeFreshVarsInConstraints,
+    extractLabelTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, assocLookup, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType,
     ConstraintSpec, MkConstraint, FunDep, MkFunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeConstraints,
@@ -28,6 +30,7 @@ use ast.{
     Def,
     Plate, anyChild, mapChildren
 }
+use sym.{SymTable, symTableNew, symIntern, symLookupOrNeg}
 use parser.parseTypeSchemeFromStr
 use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanWarnHint, diagSpanTerm, diagGetFile, diagEmitWarn}
 
@@ -99,7 +102,10 @@ pub data TySubst {
         tsUseFlat: Bool,
         tsFresh: Cell (MutArray (Option Type)),
         tsFreshLen: Cell Int,
+        tsFreshSparse: Map Int Type,
         tsNamed: Map String Type,
+        tsWatched: Cell (Option (MutArray Bool)),
+        tsTouchedSlots: Cell (List Int),
     },
 }
 
@@ -109,7 +115,10 @@ pub def tySubstNew(): TySubst = TySubst {
     tsUseFlat: false,
     tsFresh: cell arrayNew(0, None),
     tsFreshLen: cell 0,
+    tsFreshSparse: mapNew(),
     tsNamed: mapNew(),
+    tsWatched: cell None,
+    tsTouchedSlots: cell Nil,
 }
 
 // Dense flat-array-backed substitution for `InferCtx.subst`, where fresh tyvar IDs grow
@@ -118,35 +127,24 @@ pub def tySubstWithCap(cap: Int): TySubst = TySubst {
     tsUseFlat: true,
     tsFresh: cell arrayNew(if (cap < 256) 256 else cap, None),
     tsFreshLen: cell 0,
+    tsFreshSparse: mapNew(),
     tsNamed: mapNew(),
+    tsWatched: cell None,
+    tsTouchedSlots: cell Nil,
 }
 
-// Fast bijection for canonical fresh tyvars `.<N>` -> `2*N` and `.$m<N>` -> `2*N + 1` (N in 1..2000000).
-// Any non-canonical or out-of-range name returns `-1` and falls back to `tsNamed`.
-def parseFreshDigitsLoop(name: String, n: Int, i: Int, acc: Int, modeBit: Int): Int =
-    if (i >= n) (acc * 2) + modeBit
-    else {
-        let b = strByteAt(name, i);
-        if (b < 48 || b > 57) -1
-        else {
-            let nxt = acc * 10 + (b - 48);
-            if (nxt > 2000000) -1
-            else parseFreshDigitsLoop(name, n, i + 1, nxt, modeBit)
-        }
-    }
+pub def tySubstSetWatched(sub: TySubst, watched: MutArray Bool): Void = {
+    sub.tsWatched <- Some(watched)
+}
 
-def parseFreshTyVarSlot(name: String): Int = {
-    let n = strLen(name);
-    if (n < 2 || strByteAt(name, 0) != 46) -1
-    else {
-        let isMode = n >= 4 && strByteAt(name, 1) == 36 && strByteAt(name, 2) == 109;
-        let start = if (isMode) 3 else 1;
-        if (start >= n) -1
-        else {
-            let d0 = strByteAt(name, start);
-            if (d0 < 49 || d0 > 57) -1
-            else parseFreshDigitsLoop(name, n, start + 1, d0 - 48, if (isMode) 1 else 0)
-        }
+pub def tySubstTakeTouchedSlots(sub: TySubst): List Int = {
+    let cur = @sub.tsTouchedSlots;
+    match cur {
+        Nil -> Nil,
+        _ -> {
+            sub.tsTouchedSlots <- Nil;
+            cur
+        },
     }
 }
 
@@ -168,55 +166,70 @@ def growTySubstFlat(arrCell: Cell (MutArray (Option Type)), needSlot: Int): MutA
     next
 }
 
-pub def substGet(sub: TySubst, v: String): Option Type =
-    if (!sub.tsUseFlat) mapGet(sub.tsNamed, v)
+pub def substGetSlot(sub: TySubst, slot: Int): Option Type =
+    if (!sub.tsUseFlat) mapGet(sub.tsFreshSparse, slot)
     else {
-        let slot = parseFreshTyVarSlot(v);
-        if (slot >= 0) {
-            let arr = @sub.tsFresh;
-            if (slot < arrayLen(arr)) arrayGet(arr, slot) else None
-        } else mapGet(sub.tsNamed, v)
+        let arr = @sub.tsFresh;
+        if (slot >= 0 && slot < arrayLen(arr)) arrayGet(arr, slot) else None
     }
 
-pub def substInsert(sub: TySubst, v: String, ty: Type): Void =
-    if (!sub.tsUseFlat) mapInsert(sub.tsNamed, v, ty)
-    else {
-        let slot = parseFreshTyVarSlot(v);
-        if (slot >= 0) {
-            let arr0 = @sub.tsFresh;
-            let arr = if (slot < arrayLen(arr0)) arr0 else growTySubstFlat(sub.tsFresh, slot);
+pub def substInsertSlot(sub: TySubst, slot: Int, ty: Type): Void = {
+    match @sub.tsWatched {
+        Some(w) if (slot >= 0 && slot < arrayLen(w) && arrayGet(w, slot)) -> {
+            arraySet(w, slot, false);
+            sub.tsTouchedSlots <- Cons(slot, @sub.tsTouchedSlots)
+        },
+        _ -> (),
+    };
+    if (!sub.tsUseFlat) {
+        mapInsert(sub.tsFreshSparse, slot, ty)
+    } else {
+        let arr0 = @sub.tsFresh;
+        let arr = if (slot < arrayLen(arr0)) arr0 else growTySubstFlat(sub.tsFresh, slot);
+        match arrayGet(arr, slot) {
+            None -> sub.tsFreshLen <- @sub.tsFreshLen + 1,
+            Some(_) -> (),
+        };
+        arraySet(arr, slot, Some(ty))
+    }
+}
+
+pub def substRemoveSlot(sub: TySubst, slot: Int): Void =
+    if (!sub.tsUseFlat) {
+        let _ = mapRemove(sub.tsFreshSparse, slot);
+        ()
+    } else {
+        let arr = @sub.tsFresh;
+        if (slot >= 0 && slot < arrayLen(arr)) {
             match arrayGet(arr, slot) {
-                None -> sub.tsFreshLen <- @sub.tsFreshLen + 1,
-                Some(_) -> (),
-            };
-            arraySet(arr, slot, Some(ty))
-        } else {
-            mapInsert(sub.tsNamed, v, ty)
-        }
-    }
-
-pub def substRemove(sub: TySubst, v: String): Void =
-    if (!sub.tsUseFlat) { let _ = mapRemove(sub.tsNamed, v); () }
-    else {
-        let slot = parseFreshTyVarSlot(v);
-        if (slot >= 0) {
-            let arr = @sub.tsFresh;
-            if (slot < arrayLen(arr)) {
-                match arrayGet(arr, slot) {
-                    Some(_) -> {
-                        arraySet(arr, slot, None);
-                        sub.tsFreshLen <- @sub.tsFreshLen - 1
-                    },
-                    None -> (),
-                }
+                Some(_) -> {
+                    arraySet(arr, slot, None);
+                    sub.tsFreshLen <- @sub.tsFreshLen - 1
+                },
+                None -> (),
             }
-        } else {
-            let _ = mapRemove(sub.tsNamed, v);
-            ()
         }
     }
 
-pub def substLen(sub: TySubst): Int = @sub.tsFreshLen + mapLen(sub.tsNamed)
+pub def substGet(sub: TySubst, v: String): Option Type = {
+    let slot = parseFreshTyVarSlot(v);
+    if (slot >= 0) substGetSlot(sub, slot)
+    else mapGet(sub.tsNamed, v)
+}
+
+pub def substInsert(sub: TySubst, v: String, ty: Type): Void = {
+    let slot = parseFreshTyVarSlot(v);
+    if (slot >= 0) substInsertSlot(sub, slot, ty)
+    else mapInsert(sub.tsNamed, v, ty)
+}
+
+pub def substRemove(sub: TySubst, v: String): Void = {
+    let slot = parseFreshTyVarSlot(v);
+    if (slot >= 0) substRemoveSlot(sub, slot)
+    else { let _ = mapRemove(sub.tsNamed, v); () }
+}
+
+pub def substLen(sub: TySubst): Int = @sub.tsFreshLen + mapLen(sub.tsFreshSparse) + mapLen(sub.tsNamed)
 
 pub def substHasNamedLeak(sub: TySubst): Bool =
     if (mapLen(sub.tsNamed) == 0) false
@@ -251,6 +264,8 @@ pub data InferCtx {
         externSet: Map String Bool,
         conceptReg: Map String ConceptInfo,
         instanceReg: Cell (List InstanceInfo),
+        syms: SymTable,
+        instanceByConcept: Map Int (List InstanceInfo),
         conceptMethods: Map String (String, Int),
         warnedDep: Map String Bool,
         suppressWarnDep: Cell Bool,
@@ -260,7 +275,7 @@ pub data InferCtx {
         defModOwner: Map String String,
         scopedCache: Map String Bool,
         usedGlobalFieldInferFids: Map Int Bool,
-        deferredSkipPhByVar: Map String String,
+        deferredSkipPhBySlot: Map Int String,
         touchedSkipDefs: Map String Bool,
         touchedSkipDefsRev: Cell (List String),
     },
@@ -354,6 +369,7 @@ pub def mangleType(ty: Type): String = match ty {
             else encodeMangleHex("Q", n),
     },
     TyVar(v) -> encodeMangleHex("X", v),
+    TyFresh(slot) -> encodeMangleHex("X", freshSlotName(slot)),
     TyVoid -> "$V$",
     TyComp(b, a) -> "$A$" + mangleType(b) + "$B$" + mangleType(a) + "$E",
     TyTuple(es) -> "$T" + intToStr(listLen(es)) + "$" + joinMangledTypes(es, "$S$") + "$E",
@@ -387,20 +403,20 @@ pub def joinMangledTypes(ts: List Type, sep: String): String =
 
 pub def freshVar(ctx: InferCtx): Type
     requires @ctx.unique >= 0
-    ensures r -> @ctx.unique > 0 && match r { TyVar(nm) -> strLen(nm) > 1, _ -> false }
+    ensures r -> @ctx.unique > 0 && match r { TyFresh(slot) -> slot >= 2 && (slot & 1) == 0, _ -> false }
 = {
     let n = @ctx.unique + 1;
     ctx.unique <- n;
-    TyVar("." + intToStr(n))
+    TyFresh(n * 2)
 }
 
 pub def freshModeVar(ctx: InferCtx): Type
     requires @ctx.unique >= 0
-    ensures r -> @ctx.unique > 0 && match r { TyVar(nm) -> strLen(nm) > 3, _ -> false }
+    ensures r -> @ctx.unique > 0 && match r { TyFresh(slot) -> slot >= 3 && (slot & 1) == 1, _ -> false }
 = {
     let n = @ctx.unique + 1;
     ctx.unique <- n;
-    TyVar(".$m" + intToStr(n))
+    TyFresh(n * 2 + 1)
 }
 
 pub def typeErr(sp: Span, msg: String): String =
@@ -455,6 +471,7 @@ def applyExplicitSubstListOpt(ts: List Type, map: Map String Type): Option (List
 def applyExplicitSubstOpt(ty: Type, map: Map String Type): Option Type = match ty {
     TyVoid -> None,
     TyCon(_) -> None,
+    TyFresh(_) -> None,
     TyVar(v) -> mapGet(map, v),
     TyComp(b, a) -> match (applyExplicitSubstOpt(b, map), applyExplicitSubstOpt(a, map)) {
         (None, None) -> None,
@@ -517,10 +534,29 @@ def zonkTypeListOpt(subst: TySubst, ts: List Type): Option (List Type) = {
     if (@changed) Some(listRev(@prefixRev)) else None
 }
 
+def zonkFreshSlotOpt(subst: TySubst, slot: Int): Option Type =
+    match substGetSlot(subst, slot) {
+        Some(next) -> match next {
+            TyVoid -> Some(next),
+            TyCon(_) -> Some(next),
+            _ -> match zonkTypeOpt(subst, next) {
+                None -> Some(next),
+                Some(resolved) -> {
+                    substInsertSlot(subst, slot, resolved);
+                    Some(resolved)
+                },
+            },
+        },
+        None -> None,
+    }
+
 def zonkTypeOpt(subst: TySubst, ty: Type): Option Type = match ty {
     TyVoid -> None,
     TyCon(_) -> None,
-    TyVar(v) -> match substGet(subst, v) {
+    TyFresh(slot) -> zonkFreshSlotOpt(subst, slot),
+    TyVar(v) ->
+        if (mapLen(subst.tsNamed) == 0 && !(strLen(v) >= 2 && strByteAt(v, 0) == 46)) None
+        else match substGet(subst, v) {
         Some(next) -> match next {
             TyVoid -> Some(next),
             TyCon(_) -> Some(next),
@@ -614,6 +650,7 @@ def zonkTypeListExceptOpt(subst: TySubst, bound: List String, ts: List Type): Op
 def zonkTypeExceptOpt(subst: TySubst, bound: List String, ty: Type): Option Type = match ty {
     TyVoid -> None,
     TyCon(_) -> None,
+    TyFresh(slot) -> zonkFreshSlotOpt(subst, slot),
     TyVar(v) ->
         if (listContainsStr(bound, v)) None
         else zonkTypeOpt(subst, ty),
@@ -708,15 +745,46 @@ def occursIn(v: String, ty: Type): Bool = match ty {
     TyVoid -> false,
     TyCon(_) -> false,
     TyVar(x) -> x == v,
+    TyFresh(slot) -> parseFreshTyVarSlot(v) == slot,
     TyComp(b, a) -> occursIn(v, b) || occursIn(v, a),
     TyTuple(es) -> occursInList(v, es),
     TyArr(m, ps, r) -> occursIn(v, m) || occursInList(v, ps) || occursIn(v, r),
+}
+
+def occursInSlotList(slot: Int, ts: List Type): Bool = match ts {
+    Nil -> false,
+    Cons(t, rest) -> occursInSlot(slot, t) || occursInSlotList(slot, rest),
+}
+
+def occursInSlot(slot: Int, ty: Type): Bool = match ty {
+    TyVoid -> false,
+    TyCon(_) -> false,
+    TyFresh(s) -> s == slot,
+    TyVar(x) -> parseFreshTyVarSlot(x) == slot,
+    TyComp(b, a) -> occursInSlot(slot, b) || occursInSlot(slot, a),
+    TyTuple(es) -> occursInSlotList(slot, es),
+    TyArr(m, ps, r) -> occursInSlot(slot, m) || occursInSlotList(slot, ps) || occursInSlot(slot, r),
+}
+
+def bindFreshVar(subst: TySubst, slot: Int, ty: Type, sp: Span): Result Void String = {
+    let z = zonkType(subst, ty);
+    match z {
+        TyFresh(s2) -> if (slot == s2) Ok(()) else { substInsertSlot(subst, slot, z); Ok(()) },
+        TyVar(v2) -> if (parseFreshTyVarSlot(v2) == slot) Ok(()) else { substInsertSlot(subst, slot, z); Ok(()) },
+        _ ->
+            if (occursInSlot(slot, z)) Err(typeErr(sp, "Infinite type: '" + freshSlotName(slot) + "' occurs in '" + typeToString(z) + "'"))
+            else {
+                substInsertSlot(subst, slot, z);
+                Ok(())
+            },
+    }
 }
 
 def bindTypeVar(subst: TySubst, v: String, ty: Type, sp: Span): Result Void String = {
     let z = zonkType(subst, ty);
     match z {
         TyVar(v2) -> if (v == v2) Ok(()) else { substInsert(subst, v, z); Ok(()) },
+        TyFresh(s2) -> if (parseFreshTyVarSlot(v) == s2) Ok(()) else { substInsert(subst, v, z); Ok(()) },
         _ ->
             if (occursIn(v, z)) Err(typeErr(sp, "Infinite type: '" + v + "' occurs in '" + typeToString(z) + "'"))
             else {
@@ -753,6 +821,21 @@ pub def unifyTypes(subst: TySubst, a0: Type, b0: Type, sp: Span): Result Void St
             } else if ((na == "$Scoped" && nb == "$Local") || (na == "$Local" && nb == "$Scoped")) {
                 Err(typeErr(sp, "cannot pass scoped closure (captures ScopedPtr) where an escaping closure is required"))
             } else Err(typeMismatchErr(sp, prettyType(a), prettyType(b))),
+        (TyFresh(sa), TyFresh(sb)) ->
+            if (sa == sb) Ok(())
+            else bindFreshVar(subst, sa, b, sp),
+        (TyVar(va), TyFresh(sb)) ->
+            if (parseFreshTyVarSlot(va) == sb) Ok(())
+            else if (strLen(va) > 0 && strByteAt(va, 0) != 46) {
+                bindFreshVar(subst, sb, a, sp)
+            } else {
+                bindTypeVar(subst, va, b, sp)
+            },
+        (TyFresh(sa), TyVar(vb)) ->
+            if (parseFreshTyVarSlot(vb) == sa) Ok(())
+            else bindFreshVar(subst, sa, b, sp),
+        (TyFresh(sa), _) -> bindFreshVar(subst, sa, b, sp),
+        (_, TyFresh(sb)) -> bindFreshVar(subst, sb, a, sp),
         (TyVar(va), TyVar(vb)) ->
             if (va == vb) Ok(())
             else if (strLen(va) > 0 && strByteAt(va, 0) != 46 && strLen(vb) > 0 && strByteAt(vb, 0) == 46) {
@@ -786,6 +869,7 @@ pub def unifyTypes(subst: TySubst, a0: Type, b0: Type, sp: Span): Result Void St
 
 pub def renameTypeVarsForOverlap(ty: Type, prefix: String): Type = match ty {
     TyVar(v) -> TyVar(prefix + v),
+    TyFresh(slot) -> TyVar(prefix + freshSlotName(slot)),
     _ -> mapChildren(ty, t -> renameTypeVarsForOverlap(t, prefix)),
 }
 
@@ -797,11 +881,16 @@ def overlapResolve(sub: Map String Type, ty: Type): Type = match ty {
         Some(t) -> overlapResolve(sub, t),
         None -> ty,
     },
+    TyFresh(slot) -> match mapGet(sub, freshSlotName(slot)) {
+        Some(t) -> overlapResolve(sub, t),
+        None -> ty,
+    },
     _ -> ty,
 }
 
 def overlapOccurs(sub: Map String Type, v: String, ty: Type): Bool = match overlapResolve(sub, ty) {
     TyVar(u) -> u == v,
+    TyFresh(slot) -> freshSlotName(slot) == v,
     z -> anyChild(z, t -> overlapOccurs(sub, v, t)),
 }
 
@@ -817,6 +906,15 @@ pub def overlapUnify(sub: Map String Type, a0: Type, b0: Type): Bool = {
     match (a, b) {
         (TyVoid, TyVoid) -> true,
         (TyCon(x), TyCon(y)) -> x == y,
+        (TyFresh(sx), TyFresh(sy)) -> if (sx == sy) true else { mapInsert(sub, freshSlotName(sx), b); true },
+        (TyFresh(sx), _) -> {
+            let x = freshSlotName(sx);
+            if (overlapOccurs(sub, x, b)) false else { mapInsert(sub, x, b); true }
+        },
+        (_, TyFresh(sy)) -> {
+            let y = freshSlotName(sy);
+            if (overlapOccurs(sub, y, a)) false else { mapInsert(sub, y, a); true }
+        },
         (TyVar(x), TyVar(y)) -> if (x == y) true else { mapInsert(sub, x, b); true },
         (TyVar(x), _) -> if (overlapOccurs(sub, x, b)) false else { mapInsert(sub, x, b); true },
         (_, TyVar(y)) -> if (overlapOccurs(sub, y, a)) false else { mapInsert(sub, y, a); true },
@@ -841,6 +939,7 @@ pub def overlapZonkList(sub: Map String Type, ts: List Type): List Type =
 def isModeTypeArg(ty: Type): Bool = match ty {
     TyCon(n) -> n == "$Local" || n == "$Shared" || n == "$Scoped",
     TyVar(v) -> isModeVarName(v),
+    TyFresh(slot) -> freshSlotIsMode(slot),
     _ -> false,
 }
 
@@ -950,6 +1049,7 @@ def unsealBuiltinInt(ty: Type): Type = match ty {
 def expandTypeWithModeRec(ctx: InferCtx, ty: Type, visiting: List String, sp: Span, fixedModeOpt: Option Type): Result Type String = match ty {
     TyVoid -> Ok(TyVoid),
     TyVar(_) -> Ok(ty),
+    TyFresh(_) -> Ok(ty),
     TyCon(name) -> {
         if ((name == "std.simd.StrSpan" && @ctx.curMod != "std.simd")
             || (name == "sys.fs.MmapOwner" && @ctx.curMod != "sys.fs")
@@ -1093,15 +1193,19 @@ pub def quantifyModeVarsInScheme(scm: Scheme): Scheme = match scm {
         let mvs = collectModeFtvsInType(t, Nil);
         match mvs {
             Nil -> ScmMono(t),
-            _ -> ScmPoly(mvs, t),
+            _ -> ScmPoly(mvs, materializeFreshVarsInType(mvs, t)),
         }
     },
-    ScmPoly(vs, t) -> ScmPoly(collectModeFtvsInType(t, vs), t),
+    ScmPoly(vs, t) -> {
+        let allVs = collectModeFtvsInType(t, vs);
+        ScmPoly(allVs, materializeFreshVarsInType(allVs, t))
+    },
     ScmPolyConstrained(vs, cs, t) -> {
         let acc = foldl(cs, vs, (a, c: ConstraintSpec) ->
             foldl(c.typeArgs, a, (a2, ta) -> collectModeFtvsInType(ta, a2))
         );
-        ScmPolyConstrained(collectModeFtvsInType(t, acc), cs, t)
+        let allVs = collectModeFtvsInType(t, acc);
+        ScmPolyConstrained(allVs, materializeFreshVarsInConstraints(allVs, cs), materializeFreshVarsInType(allVs, t))
     },
 }
 
@@ -1210,6 +1314,8 @@ def validateSimdAppIfConcrete(ty: Type, sp: Span): Result Void String = match ty
     TyComp(TyComp(TyCon("Simd"), laneTy), elemTy) -> match (laneTy, elemTy) {
         (TyVar(_), _) -> Ok(()),
         (_, TyVar(_)) -> Ok(()),
+        (TyFresh(_), _) -> Ok(()),
+        (_, TyFresh(_)) -> Ok(()),
         (TyCon(ln), TyCon(en)) -> {
             let lanes = simdMarkerLanes(ln);
             let ebytes = simdMarkerElemBytes(en);
@@ -1245,7 +1351,31 @@ pub def stdlibOnlyIntrinsicHint(name: String): Option String =
         Some("internal generic intrinsic; use 'std.generic.{withField, fieldName, withCtor, ctorName, labelName}' instead")
     } else None
 
-pub def deprecatedSymbolHint(rawName: String): Option (String, String) =
+pub def deprecatedSymbolHint(rawName: String): Option (String, String) = {
+    let n = strLen(rawName);
+    if (n < 2) None
+    else {
+        let b0 = strByteAt(rawName, 0);
+        let b1 = strByteAt(rawName, 1);
+        let maybeDep = match b0 {
+            101 -> n == 2 && b1 == 113, // "eq"
+            99 -> b1 == 101 || b1 == 70, // "ce*", "cF*"
+            112 -> b1 == 116 || b1 == 117, // "pt*", "pu*"
+            115 -> b1 == 116 || b1 == 121 || b1 == 99, // "st*", "sy*", "sc*"
+            105 -> b1 == 110 || b1 == 54 || b1 == 51, // "in*", "i6*", "i3*"
+            102 -> b1 == 108 || b1 == 111, // "fl*", "fo*"
+            98 -> b1 == 105, // "bi*"
+            109 -> b1 == 97, // "ma*"
+            119 -> b1 == 105, // "wi*"
+            103 -> b1 == 99, // "gc*"
+            _ -> false,
+        };
+        if (!maybeDep) None
+        else deprecatedSymbolHintSlow(rawName)
+    }
+}
+
+def deprecatedSymbolHintSlow(rawName: String): Option (String, String) =
     if (rawName == "eq") Some(("'eq' is deprecated", "use '==' instead"))
     else if (rawName == "cellNew") Some(("'cellNew' is deprecated", "use 'cell x' instead"))
     else if (rawName == "cellGet") Some(("'cellGet' is deprecated", "use '@c' instead"))
@@ -1429,6 +1559,17 @@ pub def inferTypeKind(ctx: InferCtx, ty: Type, tvKinds: Map String Kind, sp: Spa
             Ok(k)
         },
     },
+    TyFresh(slot) -> {
+        let v = freshSlotName(slot);
+        match mapGet(tvKinds, v) {
+            Some(k) -> Ok(k),
+            None -> {
+                let k = freshKindVar(ctx);
+                mapInsert(tvKinds, v, k);
+                Ok(k)
+            },
+        }
+    },
     TyArr(m, ps, r) -> {
         checkTypeKindStar(ctx, m, tvKinds, sp)?;
         checkTypeListKindStar(ctx, ps, tvKinds, sp)?;
@@ -1472,6 +1613,35 @@ pub def checkSchemeKinds(ctx: InferCtx, scm: Scheme, sp: Span): Result Void Stri
     checkTypeKindStar(ctx, schemeBody(scm), tvKinds, sp)
 }
 
+pub def registerInstanceAppend(ctx: InferCtx, inst: InstanceInfo): Void = {
+    ctx.instanceReg <- listAppend(@ctx.instanceReg, [inst]);
+    let cid = symIntern(ctx.syms, inst.conceptName);
+    let existing = match mapGet(ctx.instanceByConcept, cid) {
+        Some(xs) -> xs,
+        None -> Nil,
+    };
+    mapInsert(ctx.instanceByConcept, cid, listAppend(existing, [inst]))
+}
+
+pub def registerInstancePrepend(ctx: InferCtx, inst: InstanceInfo): Void = {
+    ctx.instanceReg <- Cons(inst, @ctx.instanceReg);
+    let cid = symIntern(ctx.syms, inst.conceptName);
+    let existing = match mapGet(ctx.instanceByConcept, cid) {
+        Some(xs) -> xs,
+        None -> Nil,
+    };
+    mapInsert(ctx.instanceByConcept, cid, Cons(inst, existing))
+}
+
+pub def instancesForConcept(ctx: InferCtx, cname: String): List InstanceInfo = {
+    let cid = symLookupOrNeg(ctx.syms, cname);
+    if (cid < 0) Nil
+    else match mapGet(ctx.instanceByConcept, cid) {
+        Some(xs) -> xs,
+        None -> Nil,
+    }
+}
+
 def registerBuiltinArithConceptSpec(
     ctx: InferCtx,
     conceptName: String,
@@ -1507,7 +1677,7 @@ def registerBuiltinArithConceptSpec(
             targetTypes: [pt, pt, pt],
             methodImpls: mapNew(),
         };
-        ctx.instanceReg <- listAppend(@ctx.instanceReg, [inst])
+        registerInstanceAppend(ctx, inst)
     })
 }
 
@@ -1541,7 +1711,7 @@ def registerBuiltinConceptSpec(
             targetTypes: [TyCon(p)],
             methodImpls: mapNew(),
         };
-        ctx.instanceReg <- listAppend(@ctx.instanceReg, [inst])
+        registerInstanceAppend(ctx, inst)
     })
 }
 
@@ -1586,6 +1756,8 @@ pub def initInferCtx(): InferCtx = {
         externSet: mapNew(),
         conceptReg: mapWithCapacity(32),
         instanceReg: cell Nil,
+        syms: symTableNew(),
+        instanceByConcept: mapWithCapacity(64),
         conceptMethods: mapWithCapacity(64),
         warnedDep: mapNew(),
         suppressWarnDep: cell false,
@@ -1595,7 +1767,7 @@ pub def initInferCtx(): InferCtx = {
         defModOwner: mapWithCapacity(512),
         scopedCache: mapWithCapacity(64),
         usedGlobalFieldInferFids: mapNew(),
-        deferredSkipPhByVar: mapNew(),
+        deferredSkipPhBySlot: mapNew(),
         touchedSkipDefs: mapNew(),
         touchedSkipDefsRev: cell Nil,
     };

@@ -19744,6 +19744,7 @@ rm -rf "$T80_UNIT"
 mkdir -p "$T80_UNIT/src/infer"
 cp src/ast.sdr "$T80_UNIT/src/ast.sdr"
 cp src/diag.sdr "$T80_UNIT/src/diag.sdr"
+cp src/sym.sdr "$T80_UNIT/src/sym.sdr"
 cp src/infer/unify.sdr "$T80_UNIT/src/infer/unify.sdr"
 cat > "$T80_UNIT/src/parser.sdr" << 'EOF'
 use ast.{Scheme, ScmMono, TyVoid}
@@ -22398,6 +22399,137 @@ if ! printf "%s\n" "$T87_GC_OK" | grep -q "^OK:"; then
     exit 1
 fi
 echo "PASS [p41_gc_alloc_fastpath]: uninit masked TLAB, inline noscan slab + versioned ABI link guard, mem_limit 8MiB cap, C API zeroing contract, poison stress & batch pacer verified ($T87_GC_OK)"
+PASS=$((PASS + 1))
+
+# 89. P4.3 TyFresh(Int), O(N) Pass 6 Generalization & SymId Interning
+echo "=== Section 89: P4.3 TyFresh(Int), O(N) Pass 6 & SymId Interning ==="
+T89_ROOT="$TMP_DIR/t89_p43"
+mkdir -p "$T89_ROOT"
+
+# Case A: End-to-end semantic test (mode-polymorphic ADT instance, FunDeps, UIP,
+# nested ExLet/ExField deferred zonking, and chained/recursive unannotated defs)
+cat > "$T89_ROOT/p43_infer.sdr" << 'EOF'
+use std.str.{intToStr}
+
+data Wrap a { Wrap { unwrap: a, fnHold: Int -> a } }
+data Box { Box { inner: Inner } }
+data Inner { Inner { val: Int } }
+
+concept Extract c v | c -> v {
+    def extract(x: c): v
+}
+
+instance Extract (Wrap Int) Int {
+    def extract(w) = w.unwrap + w.fnHold(10)
+}
+
+concept Tag a b {
+    def tagVal(x: a): b
+}
+
+instance Tag Bool Int {
+    def tagVal(b) = if (b) 7 else 3
+}
+
+// Forward-referenced & mutually dependent unannotated defs (tests O(N) Pass 6 watched-slot tracker)
+def unannTop(x) = unannMid(x) + 1
+def unannMid(y) = unannLeaf(y) * 2
+def unannLeaf(z) = z + 5
+
+def nestedLetAndField(b: Box): Int = {
+    let a = b.inner;
+    let c = a.val;
+    let localPoly = x -> x;
+    let d = localPoly(c);
+    let e = localPoly(d + 1);
+    e
+}
+
+def main(): Void = {
+    let w = Wrap { unwrap: 12, fnHold: n -> n * 3 };
+    let r1 = extract(w);
+    let r2 = tagVal(true);
+    let r3 = unannTop(4);
+    let r4 = nestedLetAndField(Box { inner: Inner { val: 8 } });
+    printLn(intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3) + ":" + intToStr(r4))
+}
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_infer$EXE_EXT" "$T89_ROOT/p43_infer.sdr"
+assert_eq "p43_infer_semantics" "42:7:19:9" "$("$T89_ROOT/p43_infer$EXE_EXT")"
+
+# Case B: Occurs check (infinite type) with TyFresh(Int)
+cat > "$T89_ROOT/p43_occurs.sdr" << 'EOF'
+def bad(x) = x(x)
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_occurs.sdr" >"$T89_ROOT/occurs.out" 2>&1; then
+    echo "FAIL [p43_tyfresh_occurs_check]: expected occurs check error, but check succeeded" >&2
+    exit 1
+fi
+if ! grep -q "Infinite type" "$T89_ROOT/occurs.out"; then
+    echo "FAIL [p43_tyfresh_occurs_check]: expected 'Infinite type', got:" >&2
+    cat "$T89_ROOT/occurs.out" >&2
+    exit 1
+fi
+
+# Case C: Deprecated symbol fast-dispatch parity (deprecated symbols warn; non-deprecated with matching 2-char prefix don't)
+cat > "$T89_ROOT/p43_dep.sdr" << 'EOF'
+def bitHelper(x: Int): Int = x + 1
+def stateVal(x: Int): Int = bitHelper(x)
+def main(): Void = {
+    let _ = eq(stateVal(1), 2);
+    let _ = bitAnd(3, 1);
+    ()
+}
+EOF
+T89_DEP_OUT="$("$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_dep.sdr" 2>&1)"
+if ! printf "%s\n" "$T89_DEP_OUT" | grep -q "'eq' is deprecated" || ! printf "%s\n" "$T89_DEP_OUT" | grep -q "'bitAnd' is deprecated"; then
+    echo "FAIL [p43_deprecated_hint_parity]: missing expected deprecation warnings" >&2
+    printf "%s\n" "$T89_DEP_OUT" >&2
+    exit 1
+fi
+if printf "%s\n" "$T89_DEP_OUT" | grep -q "'bitHelper'\|'stateVal'"; then
+    echo "FAIL [p43_deprecated_hint_parity]: unexpected warning on non-deprecated symbol" >&2
+    printf "%s\n" "$T89_DEP_OUT" >&2
+    exit 1
+fi
+
+# Case D: SymTable unit test + deterministic IR emission across repeated runs
+T89_SYM="$T89_ROOT/sym_unit"
+mkdir -p "$T89_SYM/src"
+cp src/sym.sdr "$T89_SYM/src/sym.sdr"
+cat > "$T89_SYM/sidra.toml" << 'EOF'
+name = "t89_sym_unit"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T89_SYM/src/main.sdr" << 'EOF'
+use std.str.{intToStr}
+use sym.{symTableNew, symIntern, symLookupOrNeg, symResolve, symCount}
+
+def main(): Void = {
+    let st = symTableNew();
+    let a = symIntern(st, "Add");
+    let b = symIntern(st, "Eq");
+    let a2 = symIntern(st, "Add");
+    let miss = symLookupOrNeg(st, "Missing");
+    let hit = symLookupOrNeg(st, "Eq");
+    printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(a2) + "|" + intToStr(miss) + "|" + intToStr(hit) + "|" + symResolve(st, b) + "|" + intToStr(symCount(st)))
+}
+EOF
+ABS_SIDRA_89="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_89="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+(cd "$T89_SYM" && "$ABS_SIDRA_89" build --dev --runtime "$ABS_RT_89" -o "$T89_ROOT/t89_sym$EXE_EXT")
+assert_eq "p43_sym_table_unit" "0|1|0|-1|1|Eq|2" "$("$T89_ROOT/t89_sym$EXE_EXT")"
+
+"$SIDRA_BIN" --dev -e -o "$T89_ROOT/det1.ll" "$T89_ROOT/p43_infer.sdr"
+"$SIDRA_BIN" --dev -e -o "$T89_ROOT/det2.ll" "$T89_ROOT/p43_infer.sdr"
+if ! diff -u "$T89_ROOT/det1.ll" "$T89_ROOT/det2.ll" >/dev/null; then
+    echo "FAIL [p43_ir_determinism]: repeated emit-llvm runs produced different IR" >&2
+    exit 1
+fi
+
+echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
