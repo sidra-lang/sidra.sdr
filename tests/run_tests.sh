@@ -27293,6 +27293,7 @@ mkdir -p "$T94_DIR"
 #      DAGs retain exact GC safepoint polls.
 cat > "$T94_DIR/safepoint_dag.sdr" << 'EOF'
 use std.str.intToStr
+use sys.env.argAt
 use sys.ffi.{fnPtrTyped, fnPtrRaw, toInt, copyBytes, byteAt, allocBytes, copyFromStr}
 
 extern "abs" def cAbs(x: Int32): Int32
@@ -27475,6 +27476,58 @@ def bulkCopiedTwice(dst: Ptr, src: Ptr, n: Int, x: Int): Int = {
     k + h + a + b
 }
 
+def compareInputs(aText: String, bText: String, n: Int, value: Int): Int = {
+    let a = (value + 13) ^ (n & 7);
+    let b = (a * 3) ^ value;
+    let c = (b * 5) + (a & 31);
+    let d = (c - a) ^ (b >> 1);
+    let e = ((d + c) * 7) ^ (b + a);
+    let f = ((e * 3) ^ d) + c;
+    let g = (f + e) ^ (d * 5);
+    let h = (g * 7) ^ (f + e);
+    let k = (h + g) ^ (d * 7);
+    if (aText == bText) k + 3 else if (aText < bText) k + 5 else k + 7
+}
+
+def compareTwice(aText: String, bText: String, n: Int, x: Int): Int = {
+    let a = compareInputs(aText, bText, n, x);
+    let b = compareInputs(bText, aText, n, x + 1);
+    let c = (a ^ b) + n;
+    let d = (c * 3) ^ (a >> 1);
+    let e = (d - b) * (c | 1);
+    let f = (e ^ c) + d;
+    let g = (f * 5) - (e & 63);
+    let h = (g + f) ^ (a * 7);
+    let k = (h * 3) + (d ^ g);
+    k + h + a + b
+}
+
+def readArgLen(idx: Int, n: Int, value: Int): Int = {
+    let a = (value + 13) ^ (n & 7);
+    let b = (a * 3) ^ value;
+    let c = (b * 5) + (a & 31);
+    let d = (c - a) ^ (b >> 1);
+    let e = ((d + c) * 7) ^ (b + a);
+    let f = ((e * 3) ^ d) + c;
+    let g = (f + e) ^ (d * 5);
+    let h = (g * 7) ^ (f + e);
+    let k = (h + g) ^ (d * 7);
+    k + strLen(argAt(idx))
+}
+
+def readArgTwice(n: Int, x: Int): Int = {
+    let a = readArgLen(1, n, x);
+    let b = readArgLen(1, n, x + 1);
+    let c = (a ^ b) + n;
+    let d = (c * 3) ^ (a >> 1);
+    let e = (d - b) * (c | 1);
+    let f = (e ^ c) + d;
+    let g = (f * 5) - (e & 63);
+    let h = (g + f) ^ (a * 7);
+    let k = (h * 3) + (d ^ g);
+    k + h + a + b
+}
+
 def wlUsed: Cell Bool = cell false
 def wlVal: Cell Int = cell 7
 def walkLoopCond(n: Int, skip: Bool): Int =
@@ -27548,7 +27601,7 @@ def main(): Void = {
     copyFromStr(srcBuf, 0, "abcdefghijklmnop", 16);
     let cbPtr = fnPtrTyped(shortWrap);
     let cbOk = if (toInt(fnPtrRaw(cbPtr)) != 0) 1 else 0;
-    let r10 = walkAnd(4, false) + walkMatch(4, 0) + walkClosure(4) + arrFilledTwice(5, 12) + bulkCopiedTwice(dstBuf, srcBuf, 16, 3) + walkLoopCond(4, false) + cbOk;
+    let r10 = walkAnd(4, false) + walkMatch(4, 0) + walkClosure(4) + arrFilledTwice(5, 12) + bulkCopiedTwice(dstBuf, srcBuf, 16, 3) + compareTwice("common-A", "common-B", 8, 12) + readArgTwice(8, 12) + walkLoopCond(4, false) + cbOk;
     let r7 = dag1(1) + unwindRec(4, 7);
     printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9) + "|" + intToStr(r10))
 }
@@ -27557,9 +27610,9 @@ EOF
 "$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag_dev$EXE_EXT"
 "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag_dbg$EXE_EXT"
-T94A_OUT_O2="$("$T94_DIR/safepoint_dag_o2$EXE_EXT")"
-assert_eq "t94a_dev_parity" "$T94A_OUT_O2" "$("$T94_DIR/safepoint_dag_dev$EXE_EXT")"
-assert_eq "t94a_dbg_parity" "$T94A_OUT_O2" "$("$T94_DIR/safepoint_dag_dbg$EXE_EXT")"
+T94A_OUT_O2="$("$T94_DIR/safepoint_dag_o2$EXE_EXT" p53_arg)"
+assert_eq "t94a_dev_parity" "$T94A_OUT_O2" "$("$T94_DIR/safepoint_dag_dev$EXE_EXT" p53_arg)"
+assert_eq "t94a_dbg_parity" "$T94A_OUT_O2" "$("$T94_DIR/safepoint_dag_dbg$EXE_EXT" p53_arg)"
 python3 - "$T94_DIR/safepoint_dag.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
@@ -27641,6 +27694,8 @@ assert '@gc_safepoint_slow()' in wc_body[wcr:wct], f"walkClosure must poll after
 #      and walkLoopCond must poll between recursive call in while-condition and shortWrap in while-body while preserving tail call
 assert has_entry_poll(fn_body('arrFilledTwice')), "arrFilledTwice calling arrayNew fill loop must retain entry poll"
 assert has_entry_poll(fn_body('bulkCopiedTwice')), "bulkCopiedTwice calling copyBytes must retain entry poll"
+assert has_entry_poll(fn_body('compareTwice')), "compareTwice calling runtime string comparisons must retain entry poll"
+assert has_entry_poll(fn_body('readArgTwice')), "readArgTwice calling sys.env.argAt/sysArgv must retain entry poll"
 cb_body = fn_body('__sdr_cb_shortWrap')
 assert '@gc_safepoint_slow()' in cb_body, f"C callback trampoline for elided shortWrap must poll: {cb_body}"
 assert '@gc_safepoint_slow' not in fn_body('shortWrap'), "ordinary Sidra shortWrap stays poll-free"
@@ -27809,8 +27864,20 @@ def allocCaller(x: Int): BigBox = {
     if (b1.v0 + b2.v5 > 0) b1 else b2
 }
 
-def strEqCaller(a: String, b: String): Int = {
+def strEqLeaf(a: String, b: String): Int = {
     let e1 = if (a == b) 1 else 0;
+    let e2 = if (a != "zz") 2 else 0;
+    let x = (e1 + e2) ^ 19;
+    let y = (x * 3) + (e1 & 7);
+    let z = (y ^ x) + (e2 * 5);
+    let w = (z + y) ^ (x + 11);
+    let u = (w * 7) - (z & 31);
+    let v = (u ^ w) + (y - x);
+    v + u + e1 + e2
+}
+
+def strEqCaller(a: String): Int = {
+    let e1 = if (a == "alpha") 1 else 0;
     let e2 = if (a != "zz") 2 else 0;
     let p = pureLeaf(e1 + e2);
     p + e1 + e2
@@ -27850,7 +27917,7 @@ def main(): Void = {
     let r3 = divCaller(100, 3);
     let r4 = mutCaller(c, 4);
     let r5 = allocCaller(9).v0;
-    let r6 = hashCaller("alpha") + strEqCaller("alpha", "alpha");
+    let r6 = hashCaller("alpha") + strEqLeaf("alpha", "alpha") + strEqCaller("alpha");
     let r7 = applyTwice(makePureClosure(13), 4);
     let r8 = applyTwice(makeMutClosure(c), 2);
     printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(@c))
@@ -27881,7 +27948,7 @@ for nm in ['pureLeaf', 'pureMid', 'pureTop']:
     assert 'ptr readnone %fvs' in hdr, f"{nm} expected ptr readnone %fvs: {hdr}"
 
 # (b) Interprocedural memory(read) across caller/callee (incl. direct-memcmp String ==/!=) + ptr readnone %fvs
-for nm in ['readLeaf', 'readCaller', 'strEqCaller']:
+for nm in ['readLeaf', 'readCaller', 'strEqLeaf', 'strEqCaller']:
     hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
     assert 'willreturn memory(read)' in hdr, f"{nm} expected willreturn memory(read): {hdr}"
     assert 'ptr readnone %fvs' in hdr, f"{nm} expected ptr readnone %fvs: {hdr}"
