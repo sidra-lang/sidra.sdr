@@ -22864,7 +22864,7 @@ def main(): Void = printLn(intToStr(runSum()))
 EOF
 (cd "$T88_ROOT/r2_b1_ord" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
 (cd "$T88_ROOT/r2_b1_ord" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binR2B1" >/dev/null 2>&1)
-assert_eq "p42_r2_b1_ord_before" "A|B|3" "$("$T88_ROOT/binR2B1" | tr '\r\n' '||' | sed 's/|$//; s/||/|/g')"
+assert_eq "p42_r2_b1_ord_before" "A|B|3" "$("$T88_ROOT/binR2B1" | tr -d '\r' | paste -sd '|' -)"
 cat > "$T88_ROOT/r2_b1_ord/src/worker.sdr" << 'EOF'
 use beta.bVal
 use alpha.aVal
@@ -22874,7 +22874,7 @@ T88_R2B1_JW="$(cd "$T88_ROOT/r2_b1_ord" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CA
 T88_R2B1_JC="$(cd "$T88_ROOT/r2_b1_ord" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache --json 2>/dev/null)"
 assert_eq "p42_r2_b1_ord_warn_json" "$T88_R2B1_JC" "$T88_R2B1_JW"
 (cd "$T88_ROOT/r2_b1_ord" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binR2B1" >/dev/null 2>&1)
-assert_eq "p42_r2_b1_ord_after" "B|A|3" "$("$T88_ROOT/binR2B1" | tr '\r\n' '||' | sed 's/|$//; s/||/|/g')"
+assert_eq "p42_r2_b1_ord_after" "B|A|3" "$("$T88_ROOT/binR2B1" | tr -d '\r' | paste -sd '|' -)"
 
 # 88n. R2 Blocker 2: Whole-project hit (`project_hit=1`) invalidates when a higher-priority negative-probe module appears
 mkdir -p "$T88_ROOT/r2_b2_neg/src" "$T88_ROOT/r2_b2_neg/lib"
@@ -22984,6 +22984,74 @@ assert_eq "p42_r2_heal_fast_after" "17" "$("$T88_ROOT/binHeal")"
 if ! printf '%s\n' "$T88_HEAL_FAST" | grep -q "dev_fast_hit=1 dirty_mods=1 "; then
     echo "FAIL [p42_r2_heal_fast_hit]: expected dev_fast_hit=1 after self-heal, got: $T88_HEAL_FAST" >&2
     exit 1
+fi
+
+# 88q. R3 Blocker (POSIX): literal backslash dir `nested\src` must stay distinct from `nested/src`
+if [ "$IS_WIN" = "0" ]; then
+    mkdir -p "$T88_ROOT/r3_bs/nested\src" "$T88_ROOT/r3_bs/nested/src"
+    cat > "$T88_ROOT/r3_bs/sidra.toml" << 'EOF'
+name = "p42_r3_bs"
+version = "0.1.0"
+src_dir = 'nested\src'
+entry = 'nested\src/main.sdr'
+EOF
+    cat > "$T88_ROOT/r3_bs/nested\src/worker.sdr" << 'EOF'
+pub def val(x: Int): Int = x + 3
+EOF
+    cat > "$T88_ROOT/r3_bs/nested\src/main.sdr" << 'EOF'
+use std.str.intToStr
+use worker.val
+def main(): Void = printLn(intToStr(val(1)))
+EOF
+    cp "$T88_ROOT/r3_bs/nested\src/"*.sdr "$T88_ROOT/r3_bs/nested/src/"
+    (cd "$T88_ROOT/r3_bs" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
+    (cd "$T88_ROOT/r3_bs" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binR3Bs" >/dev/null 2>&1)
+    assert_eq "p42_r3_bs_before" "4" "$("$T88_ROOT/binR3Bs")"
+    cat > "$T88_ROOT/r3_bs/nested\src/worker.sdr" << 'EOF'
+pub def val(x: Int): Int = x + 6
+EOF
+    (cd "$T88_ROOT/r3_bs" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binR3Bs" >/dev/null 2>&1)
+    assert_eq "p42_r3_bs_after" "7" "$("$T88_ROOT/binR3Bs")"
+    cat > "$T88_ROOT/r3_bs/nested\src/worker.sdr" << 'EOF'
+pub def val(x: Int): String = "bad"
+EOF
+    set +e
+    T88_R3BS_WARM="$(cd "$T88_ROOT/r3_bs" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check 2>&1)"
+    T88_R3BS_RCW=$?
+    T88_R3BS_COLD="$(cd "$T88_ROOT/r3_bs" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache 2>&1)"
+    T88_R3BS_RCC=$?
+    set -e
+    if [ "$T88_R3BS_RCW" -eq 0 ] || [ "$T88_R3BS_RCC" -eq 0 ] || [ "$T88_R3BS_WARM" != "$T88_R3BS_COLD" ]; then
+        echo "FAIL [p42_r3_bs_check_err]: rcw=$T88_R3BS_RCW rcc=$T88_R3BS_RCC warm='$T88_R3BS_WARM' cold='$T88_R3BS_COLD'" >&2
+        exit 1
+    fi
+
+    # 88r. R3 Major (POSIX): switching entry between two symlinks to the same file updates cached warning path
+    mkdir -p "$T88_ROOT/r3_sym2/src"
+    cat > "$T88_ROOT/r3_sym2/sidra.toml" << 'EOF'
+name = "p42_r3_sym2"
+version = "0.1.0"
+entry = "src/first.sdr"
+EOF
+    cat > "$T88_ROOT/r3_sym2/src/main.sdr" << 'EOF'
+use std.str.intToStr
+def main(): Void = printLn(intToStr(i64ToInt(intToI64(1))))
+EOF
+    ln -sf main.sdr "$T88_ROOT/r3_sym2/src/first.sdr"
+    ln -sf main.sdr "$T88_ROOT/r3_sym2/src/second.sdr"
+    (cd "$T88_ROOT/r3_sym2" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json >/dev/null 2>&1)
+    cat > "$T88_ROOT/r3_sym2/sidra.toml" << 'EOF'
+name = "p42_r3_sym2"
+version = "0.1.0"
+entry = "src/second.sdr"
+EOF
+    T88_R3S2_JW="$(cd "$T88_ROOT/r3_sym2" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --json 2>/dev/null)"
+    T88_R3S2_JC="$(cd "$T88_ROOT/r3_sym2" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check --no-cache --json 2>/dev/null)"
+    assert_eq "p42_r3_two_sym_entry_json" "$T88_R3S2_JC" "$T88_R3S2_JW"
+    if printf '%s' "$T88_R3S2_JW" | grep -q "first.sdr" || ! printf '%s' "$T88_R3S2_JW" | grep -q "second.sdr"; then
+        echo "FAIL [p42_r3_two_sym_entry_path]: expected second.sdr only, got: $T88_R3S2_JW" >&2
+        exit 1
+    fi
 fi
 
 echo "PASS [p42_incremental_sdri_and_crosswt]: .sdri per-module check, dev CGU fast-path, racy-mtime guard, soundness & cross-worktree cache verified"
