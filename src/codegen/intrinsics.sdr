@@ -45,10 +45,18 @@ pub data BuiltinEmitHooks {
 // Binary Operators, Intrinsics, Pattern Matching, and Expression Emission
 // ============================================================================
 
-def extractConstIntTerm(tm: TaggedTerm): Int = match tm.tnode {
-    TmLit(LitInt(n)) -> n,
-    TmUn(UnNeg, inner) -> 0 - extractConstIntTerm(inner),
-    _ -> 0,
+def tryExtractConstIntTerm(tm: TaggedTerm): Option Int = match tm.tnode {
+    TmLit(LitInt(n)) -> Some(n),
+    TmUn(UnNeg, inner) -> match tryExtractConstIntTerm(inner) {
+        Some(v) -> Some(0 - v),
+        None -> None,
+    },
+    _ -> None,
+}
+
+def extractConstIntTerm(tm: TaggedTerm): Int = match tryExtractConstIntTerm(tm) {
+    Some(n) -> n,
+    None -> 0,
 }
 
 def extractConstStrTerm(tm: TaggedTerm): Option String = match tm.tnode {
@@ -68,10 +76,17 @@ def rtAtomicOrderStr(ord: Int): String =
     else if (ord == 3) "acq_rel"
     else "seq_cst"
 
-def rtAtomicFailOrderStr(ord: Int): String =
-    if (ord == 0) "monotonic"
-    else if (ord == 1) "acquire"
-    else "seq_cst"
+def isAtomicIntLlvmTy(aTy: String): Bool =
+    aTy == "i8" || aTy == "i16" || aTy == "i32" || aTy == "i64"
+
+def isAtomicScalarLlvmTy(aTy: String): Bool =
+    isAtomicIntLlvmTy(aTy) || aTy == "ptr"
+
+def isValidCasFailOrder(succOrd: Int, failOrd: Int): Bool =
+    if (failOrd == 0) true
+    else if (failOrd == 1) (succOrd == 1 || succOrd == 3 || succOrd == 4)
+    else if (failOrd == 4) (succOrd == 4)
+    else false
 
 def rtAtomicScalarTypeAndAlign(elemTy: Type, ptrSize: Int): (String, Int, Bool) = {
     let rawLlvm = getValLlvmType(elemTy);
@@ -115,11 +130,18 @@ def tryEmitRuntimeIntrinsic(
                 let (_, rawAln) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
                 let aln = if (rawAln <= 0) 1 else rawAln;
                 let sym = llvmSym(symName);
-                let key = (if (isTls) "rt_tls:" else "rt_global:") + symName;
-                if (!mapContains(mctx.mcConstPool, key)) {
-                    mapInsert(mctx.mcConstPool, key, sym);
-                    let kw = if (isTls) "thread_local global " else "global ";
-                    bytesPushStr(mctx.mcStrDecls, sym + " = " + kw + elemLlvm + " zeroinitializer, align " + intToStr(aln) + "\n")
+                let key = "rt_sym:" + symName;
+                let spec = (if (isTls) "tls:" else "global:") + elemLlvm;
+                match mapGet(mctx.mcConstPool, key) {
+                    Some(prevSpec) ->
+                        if (prevSpec != spec) {
+                            recordFreestandingError("conflicting declaration for runtime symbol '" + symName + "' in '" + fctx.fcName + "' (previous '" + prevSpec + "', got '" + spec + "')")
+                        },
+                    None -> {
+                        mapInsert(mctx.mcConstPool, key, spec);
+                        let kw = if (isTls) "thread_local global " else "global ";
+                        bytesPushStr(mctx.mcStrDecls, sym + " = " + kw + elemLlvm + " zeroinitializer, align " + intToStr(aln) + "\n")
+                    },
                 };
                 Some(sym)
             },
@@ -135,9 +157,14 @@ def tryEmitRuntimeIntrinsic(
     } else if (name == "__rtAllocaArray") {
         let elemTy = extractCellElemType(retTy);
         let elemLlvm = getValLlvmType(elemTy);
-        let cnt = extractConstIntTerm(nthArgTerm(args, 0));
-        let safeCnt = if (cnt <= 0) 1 else cnt;
-        Some(emitEntryAlloca(fctx, "[" + intToStr(safeCnt) + " x " + elemLlvm + "]"))
+        match tryExtractConstIntTerm(nthArgTerm(args, 0)) {
+            Some(cnt) if (cnt > 0) ->
+                Some(emitEntryAlloca(fctx, "[" + intToStr(cnt) + " x " + elemLlvm + "]")),
+            _ -> {
+                recordFreestandingError("'__rtAllocaArray' requires a positive integer literal count in '" + fctx.fcName + "'");
+                Some("null")
+            },
+        }
     } else if (name == "__rtIndex") {
         let elemTy = extractCellElemType(retTy);
         let elemLlvm = getValLlvmType(elemTy);
@@ -156,51 +183,91 @@ def tryEmitRuntimeIntrinsic(
         Some(intToStr(sz))
     } else if (name == "__rtAtomicLoad") {
         let ptrVal = ea(0);
-        let ord = rtAtomicOrderStr(extractConstIntTerm(nthArgTerm(args, 1)));
         let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(retTy, mctx.mcPtrSize);
-        let raw = emitAssign(fctx, "load atomic " + aTy + ", ptr " + ptrVal + " " + ord + ", align " + intToStr(aln));
-        if (isEnum) Some(emitAssign(fctx, "insertvalue { i32 } poison, i32 " + raw + ", 0"))
-        else Some(raw)
+        match tryExtractConstIntTerm(nthArgTerm(args, 1)) {
+            Some(ordVal) if ((ordVal == 0 || ordVal == 1 || ordVal == 4) && isAtomicScalarLlvmTy(aTy)) -> {
+                let ord = rtAtomicOrderStr(ordVal);
+                let raw = emitAssign(fctx, "load atomic " + aTy + ", ptr " + ptrVal + " " + ord + ", align " + intToStr(aln));
+                if (isEnum) Some(emitAssign(fctx, "insertvalue { i32 } poison, i32 " + raw + ", 0"))
+                else Some(raw)
+            },
+            _ -> {
+                recordFreestandingError("invalid '__rtAtomicLoad' type '" + aTy + "' or memory ordering (expected literal 0=monotonic, 1=acquire, or 4=seq_cst) in '" + fctx.fcName + "'");
+                Some(llvmZeroValForType(mctx, retTy))
+            },
+        }
     } else if (name == "__rtAtomicStore") {
         let ptrVal = ea(0);
         let valTerm = nthArgTerm(args, 1);
         let val = (hooks.behEmitTerm)(mctx, fctx, valTerm, locals, false);
-        let ord = rtAtomicOrderStr(extractConstIntTerm(nthArgTerm(args, 2)));
         let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(schemeBody(valTerm.tscm), mctx.mcPtrSize);
-        let rawVal =
-            if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + val + ", 0")
-            else if (aTy == "ptr" && val == "0") "null"
-            else val;
-        emitLine(fctx, "store atomic " + aTy + " " + rawVal + ", ptr " + ptrVal + " " + ord + ", align " + intToStr(aln));
-        Some("0")
+        match tryExtractConstIntTerm(nthArgTerm(args, 2)) {
+            Some(ordVal) if ((ordVal == 0 || ordVal == 2 || ordVal == 4) && isAtomicScalarLlvmTy(aTy)) -> {
+                let ord = rtAtomicOrderStr(ordVal);
+                let rawVal =
+                    if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + val + ", 0")
+                    else if (aTy == "ptr" && val == "0") "null"
+                    else val;
+                emitLine(fctx, "store atomic " + aTy + " " + rawVal + ", ptr " + ptrVal + " " + ord + ", align " + intToStr(aln));
+                Some("0")
+            },
+            _ -> {
+                recordFreestandingError("invalid '__rtAtomicStore' type '" + aTy + "' or memory ordering (expected literal 0=monotonic, 2=release, or 4=seq_cst) in '" + fctx.fcName + "'");
+                Some("0")
+            },
+        }
     } else if (name == "__rtAtomicCas") {
         let ptrVal = ea(0);
         let expTerm = nthArgTerm(args, 1);
         let expVal = (hooks.behEmitTerm)(mctx, fctx, expTerm, locals, false);
         let desVal = ea(2);
-        let succOrd = rtAtomicOrderStr(extractConstIntTerm(nthArgTerm(args, 3)));
-        let failOrd = rtAtomicFailOrderStr(extractConstIntTerm(nthArgTerm(args, 4)));
         let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(schemeBody(expTerm.tscm), mctx.mcPtrSize);
-        let rawExp =
-            if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + expVal + ", 0")
-            else if (aTy == "ptr" && expVal == "0") "null"
-            else expVal;
-        let rawDes =
-            if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + desVal + ", 0")
-            else if (aTy == "ptr" && desVal == "0") "null"
-            else desVal;
-        let pair = emitAssign(fctx, "cmpxchg ptr " + ptrVal + ", " + aTy + " " + rawExp + ", " + aTy + " " + rawDes + " " + succOrd + " " + failOrd + ", align " + intToStr(aln));
-        Some(emitAssign(fctx, "extractvalue { " + aTy + ", i1 } " + pair + ", 1"))
+        match (tryExtractConstIntTerm(nthArgTerm(args, 3)), tryExtractConstIntTerm(nthArgTerm(args, 4))) {
+            (Some(sOrd), Some(fOrd)) if (sOrd >= 0 && sOrd <= 4 && isValidCasFailOrder(sOrd, fOrd) && isAtomicScalarLlvmTy(aTy)) -> {
+                let succOrd = rtAtomicOrderStr(sOrd);
+                let failOrd = rtAtomicOrderStr(fOrd);
+                let rawExp =
+                    if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + expVal + ", 0")
+                    else if (aTy == "ptr" && expVal == "0") "null"
+                    else expVal;
+                let rawDes =
+                    if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + desVal + ", 0")
+                    else if (aTy == "ptr" && desVal == "0") "null"
+                    else desVal;
+                let pair = emitAssign(fctx, "cmpxchg ptr " + ptrVal + ", " + aTy + " " + rawExp + ", " + aTy + " " + rawDes + " " + succOrd + " " + failOrd + ", align " + intToStr(aln));
+                Some(emitAssign(fctx, "extractvalue { " + aTy + ", i1 } " + pair + ", 1"))
+            },
+            _ -> {
+                recordFreestandingError("invalid '__rtAtomicCas' type '" + aTy + "' or memory orderings in '" + fctx.fcName + "'");
+                Some("false")
+            },
+        }
     } else if (name == "__rtAtomicFetchAdd") {
         let ptrVal = ea(0);
         let deltaVal = ea(1);
-        let ord = rtAtomicOrderStr(extractConstIntTerm(nthArgTerm(args, 2)));
-        let (aTy, aln, _) = rtAtomicScalarTypeAndAlign(retTy, mctx.mcPtrSize);
-        Some(emitAssign(fctx, "atomicrmw add ptr " + ptrVal + ", " + aTy + " " + deltaVal + " " + ord + ", align " + intToStr(aln)))
+        let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(retTy, mctx.mcPtrSize);
+        match tryExtractConstIntTerm(nthArgTerm(args, 2)) {
+            Some(ordVal) if (ordVal >= 0 && ordVal <= 4 && !isEnum && isAtomicIntLlvmTy(aTy)) -> {
+                let ord = rtAtomicOrderStr(ordVal);
+                Some(emitAssign(fctx, "atomicrmw add ptr " + ptrVal + ", " + aTy + " " + deltaVal + " " + ord + ", align " + intToStr(aln)))
+            },
+            _ -> {
+                recordFreestandingError("invalid '__rtAtomicFetchAdd' type '" + aTy + "' (requires integer) or memory ordering (0..4) in '" + fctx.fcName + "'");
+                Some(llvmZeroValForType(mctx, retTy))
+            },
+        }
     } else if (name == "__rtAtomicFence") {
-        let ord = rtAtomicOrderStr(extractConstIntTerm(nthArgTerm(args, 0)));
-        emitLine(fctx, "fence " + ord);
-        Some("0")
+        match tryExtractConstIntTerm(nthArgTerm(args, 0)) {
+            Some(ordVal) if (ordVal >= 1 && ordVal <= 4) -> {
+                let ord = rtAtomicOrderStr(ordVal);
+                emitLine(fctx, "fence " + ord);
+                Some("0")
+            },
+            _ -> {
+                recordFreestandingError("invalid '__rtAtomicFence' memory ordering (expected literal 1=acquire, 2=release, 3=acq_rel, or 4=seq_cst) in '" + fctx.fcName + "'");
+                Some("0")
+            },
+        }
     } else if (name == "__rtExpect") {
         let cond = ea(0);
         let exp = ea(1);

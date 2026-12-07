@@ -23275,6 +23275,109 @@ if [ "$T89_NEG3_RC" -eq 0 ] || ! printf '%s' "$T89_NEG3" | grep -q "freestanding
     exit 1
 fi
 
+# 89e. Negative: `__rtAllocaArray` with non-literal or non-positive count rejected cleanly
+cat > "$T89_DIR/neg_alloca_dyn.sdr" << 'EOF'
+pub extern "t89_bad_alloca" def t89_bad_alloca(n: Int): Ptr = {
+    let a: Cell Int = __rtAllocaArray(n);
+    __rtCellToPtr(a)
+}
+EOF
+set +e
+T89_NEG4="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_alloca_dyn.sdr" -o "$T89_DIR/neg_alloca_dyn.ll" 2>&1)"
+T89_NEG4_RC=$?
+set -e
+if [ "$T89_NEG4_RC" -eq 0 ] || ! printf '%s' "$T89_NEG4" | grep -q "positive integer literal count"; then
+    echo "FAIL [t89_neg_alloca_dyn]: expected literal count error, got rc=$T89_NEG4_RC: $T89_NEG4" >&2
+    exit 1
+fi
+
+# 89f. Negative: conflicting `__rtGlobal` types / `__rtGlobal` vs `__rtTls` on same symbol rejected
+cat > "$T89_DIR/neg_global_conflict.sdr" << 'EOF'
+pub extern "t89_bad_glob" def t89_bad_glob(): Int = {
+    let g1: Cell Int32 = __rtGlobal("__t89_conflict_sym");
+    let g2: Cell Int = __rtGlobal("__t89_conflict_sym");
+    i32ToInt(@g1) + @g2
+}
+EOF
+set +e
+T89_NEG5="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_global_conflict.sdr" -o "$T89_DIR/neg_global_conflict.ll" 2>&1)"
+T89_NEG5_RC=$?
+set -e
+if [ "$T89_NEG5_RC" -eq 0 ] || ! printf '%s' "$T89_NEG5" | grep -q "conflicting declaration for runtime symbol"; then
+    echo "FAIL [t89_neg_global_conflict]: expected conflicting runtime symbol error, got rc=$T89_NEG5_RC: $T89_NEG5" >&2
+    exit 1
+fi
+
+# 89g. Negative: invalid atomic ordering (`release` on load) rejected before Clang
+cat > "$T89_DIR/neg_atomic_ord.sdr" << 'EOF'
+pub extern "t89_bad_ord" def t89_bad_ord(): Int = {
+    let g: Cell Int = __rtGlobal("__t89_ord_sym");
+    __rtAtomicLoad(g, 2)
+}
+EOF
+set +e
+T89_NEG6="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_atomic_ord.sdr" -o "$T89_DIR/neg_atomic_ord.ll" 2>&1)"
+T89_NEG6_RC=$?
+set -e
+if [ "$T89_NEG6_RC" -eq 0 ] || ! printf '%s' "$T89_NEG6" | grep -q "invalid '__rtAtomicLoad'"; then
+    echo "FAIL [t89_neg_atomic_ord]: expected invalid atomic ordering error, got rc=$T89_NEG6_RC: $T89_NEG6" >&2
+    exit 1
+fi
+
+# 89h. Negative: runtime-initialized top-level global rejected in `--freestanding`
+cat > "$T89_DIR/neg_top_global.sdr" << 'EOF'
+def gInit: Int = 42
+pub extern "t89_bad_top" def t89_bad_top(): Int = gInit
+EOF
+set +e
+T89_NEG7="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_top_global.sdr" -o "$T89_DIR/neg_top_global.ll" 2>&1)"
+T89_NEG7_RC=$?
+set -e
+if [ "$T89_NEG7_RC" -eq 0 ] || ! printf '%s' "$T89_NEG7" | grep -q "forbids runtime-initialized top-level global"; then
+    echo "FAIL [t89_neg_top_global]: expected top-level global error, got rc=$T89_NEG7_RC: $T89_NEG7" >&2
+    exit 1
+fi
+
+# 89i. Cache isolation: `check --freestanding` must NOT poison subsequent normal `check`
+mkdir -p "$T89_DIR/cache_proj/src"
+cat > "$T89_DIR/cache_proj/sidra.toml" << 'EOF'
+name = "t89_cache_proj"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T89_DIR/cache_proj/src/main.sdr" << 'EOF'
+pub extern "t89_cache_fn" def t89_cache_fn(): Int = {
+    let g: Cell Int = __rtGlobal("__t89_cache_g");
+    @g
+}
+EOF
+ABS_SIDRA_89="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+(cd "$T89_DIR/cache_proj" && SIDRA_CACHE_DIR="$T89_DIR/cache_dir" "$ABS_SIDRA_89" check --freestanding >/dev/null)
+set +e
+T89_NEG8="$(cd "$T89_DIR/cache_proj" && SIDRA_CACHE_DIR="$T89_DIR/cache_dir" "$ABS_SIDRA_89" check 2>&1)"
+T89_NEG8_RC=$?
+set -e
+if [ "$T89_NEG8_RC" -eq 0 ] || ! printf '%s' "$T89_NEG8" | grep -q "restricted to '--freestanding' mode"; then
+    echo "FAIL [t89_cache_isolation]: normal check should reject after check --freestanding, got rc=$T89_NEG8_RC: $T89_NEG8" >&2
+    exit 1
+fi
+
+# 89j. Native build path (non-`-e`) also runs freestanding IR validation
+cat > "$T89_DIR/neg_native_build.sdr" << 'EOF'
+pub extern "t89_bad_sym_dyn" def t89_bad_sym_dyn(s: String): Int = {
+    let g: Cell Int = __rtGlobal(s);
+    @g
+}
+EOF
+set +e
+T89_NEG9="$("$SIDRA_BIN" --freestanding --runtime "$SIDRA_RUNTIME" -o "$T89_DIR/neg_native_build$EXE_EXT" "$T89_DIR/neg_native_build.sdr" 2>&1)"
+T89_NEG9_RC=$?
+set -e
+if [ "$T89_NEG9_RC" -eq 0 ] || ! printf '%s' "$T89_NEG9" | grep -q "requires a string literal symbol name"; then
+    echo "FAIL [t89_neg_native_build]: native build path should validate freestanding IR, got rc=$T89_NEG9_RC: $T89_NEG9" >&2
+    exit 1
+fi
+
 echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr verified"
 PASS=$((PASS + 1))
 
