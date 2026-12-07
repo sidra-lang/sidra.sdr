@@ -24715,6 +24715,8 @@ EOF
 "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/base.sdr -o "$T89_DIR/base_win_test.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T89_DIR/base_win_test.ll" -x c "$T89_DIR/win_crlf_drv.c" -o "$T89_DIR/t89_win_crlf$EXE_EXT"
 assert_eq "t89_win_crlf_body" "610d0a620d0a" "$("$T89_DIR/t89_win_crlf$EXE_EXT")"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T89_DIR/base_win_test.ll" -x c "$T89_DIR/win_crlf_drv.c" -o "$T89_DIR/t89_win_crlf_o0$EXE_EXT"
+assert_eq "t89_win_crlf_body_o0" "610d0a620d0a" "$("$T89_DIR/t89_win_crlf_o0$EXE_EXT")"
 
 # 89n. `panic("oops")` in `--freestanding -e` emits valid LLVM IR with `@sdr_panic_len` declaration
 cat > "$T89_DIR/panic_fs.sdr" << 'EOF'
