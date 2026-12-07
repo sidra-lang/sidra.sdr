@@ -25433,9 +25433,56 @@ if [ "$T91G3_J1_RC" -eq 0 ] || [ "$T91G3_J4_RC" -eq 0 ]; then
 fi
 assert_eq "t91g_self_poly_rec_json_parity" "$T91G3_J1" "$T91G3_J4"
 
-# 91h. Cross-job warm .sdri cache consistency (SIDRA_JOBS=4 cold -> edit unrelated mod -> SIDRA_JOBS=1 warm)
+# 91h. Cross-job warm .sdri cache consistency:
+#   (1) valid baseline writes real .sdri files under SIDRA_JOBS=4, then edits 1 module and verifies
+#       warm SIDRA_JOBS=1 hits sdri_hit and matches --no-cache
+#   (2) invalid forward-poly placeholder fails identically under SIDRA_JOBS=4 and warm SIDRA_JOBS=1
+T91H_OK_PROJ="$T91_DIR/warm_cache_ok_proj"
+mkdir -p "$T91H_OK_PROJ/src" "$T91_DIR/warm_ok_home" "$T91_DIR/warm_ok_cache"
+cat > "$T91H_OK_PROJ/sidra.toml" << 'EOF'
+name = "par_warm_cache_ok"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T91H_OK_PROJ/src/helper.sdr" << 'EOF'
+pub def tag(): String = "v1"
+EOF
+python3 - "$T91H_OK_PROJ/src/work.sdr" << 'PYEOF'
+import sys
+lines = []
+for i in range(60):
+    lines.append(f"pub def wf_{i}(x: Int): Int = x + {i}")
+lines.append("pub def workSum(x: Int): Int = wf_0(x) + wf_59(x)")
+with open(sys.argv[1], "w") as f:
+    f.write("\n".join(lines) + "\n")
+PYEOF
+cat > "$T91H_OK_PROJ/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use helper.tag
+use work.workSum
+def main(): Void = printLn(tag() + ":" + intToStr(workSum(10)))
+EOF
+ABS_SIDRA_91="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+(cd "$T91H_OK_PROJ" && SIDRA_HOME="$T91_DIR/warm_ok_home" SIDRA_CACHE_DIR="$T91_DIR/warm_ok_cache" SIDRA_JOBS=4 "$ABS_SIDRA_91" check >/dev/null)
+T91H_SDRI_CNT="$(find "$T91_DIR/warm_ok_cache" -name '*.sdri' | wc -l | tr -d ' ')"
+if [ "$T91H_SDRI_CNT" -le 0 ]; then
+    echo "FAIL [t91h_warm_ok_sdri_written]: expected .sdri files written by SIDRA_JOBS=4, got 0" >&2
+    exit 1
+fi
+cat > "$T91H_OK_PROJ/src/helper.sdr" << 'EOF'
+pub def tag(): String = "v2"
+EOF
+T91H_WARM_STATS="$(cd "$T91H_OK_PROJ" && SIDRA_HOME="$T91_DIR/warm_ok_home" SIDRA_CACHE_DIR="$T91_DIR/warm_ok_cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=1 "$ABS_SIDRA_91" check 2>&1)"
+if ! printf '%s' "$T91H_WARM_STATS" | grep -q "sdri_hit"; then
+    echo "FAIL [t91h_warm_ok_sdri_hit]: expected warm SIDRA_JOBS=1 check to report sdri_hit, got: $T91H_WARM_STATS" >&2
+    exit 1
+fi
+T91H_WARM_JSON="$(cd "$T91H_OK_PROJ" && SIDRA_HOME="$T91_DIR/warm_ok_home" SIDRA_CACHE_DIR="$T91_DIR/warm_ok_cache" SIDRA_JOBS=1 "$ABS_SIDRA_91" check --json 2>&1)"
+T91H_COLD_JSON="$(cd "$T91H_OK_PROJ" && SIDRA_HOME="$T91_DIR/warm_ok_home" SIDRA_CACHE_DIR="$T91_DIR/warm_ok_cache" SIDRA_JOBS=1 "$ABS_SIDRA_91" check --json --no-cache 2>&1)"
+assert_eq "t91h_warm_vs_cold_json_parity" "$T91H_COLD_JSON" "$T91H_WARM_JSON"
+
 T91H_PROJ="$T91_DIR/warm_cache_proj"
-mkdir -p "$T91H_PROJ/src" "$T91_DIR/warm_home"
+mkdir -p "$T91H_PROJ/src" "$T91_DIR/warm_home" "$T91_DIR/warm_cache"
 cat > "$T91H_PROJ/sidra.toml" << 'EOF'
 name = "par_warm_cache_check"
 version = "0.1.0"
@@ -25454,14 +25501,13 @@ use helper.tag
 use badfwd.early
 def main(): Void = printLn(if (early()) tag() else intToStr(0))
 EOF
-ABS_SIDRA_91="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 set +e
-T91H_J4="$(cd "$T91H_PROJ" && SIDRA_HOME="$T91_DIR/warm_home" SIDRA_JOBS=4 "$ABS_SIDRA_91" check --json 2>&1)"
+T91H_J4="$(cd "$T91H_PROJ" && SIDRA_HOME="$T91_DIR/warm_home" SIDRA_CACHE_DIR="$T91_DIR/warm_cache" SIDRA_JOBS=4 "$ABS_SIDRA_91" check --json 2>&1)"
 T91H_J4_RC=$?
 cat > "$T91H_PROJ/src/helper.sdr" << 'EOF'
 pub def tag(): String = "v2"
 EOF
-T91H_J1="$(cd "$T91H_PROJ" && SIDRA_HOME="$T91_DIR/warm_home" SIDRA_JOBS=1 "$ABS_SIDRA_91" check --json 2>&1)"
+T91H_J1="$(cd "$T91H_PROJ" && SIDRA_HOME="$T91_DIR/warm_home" SIDRA_CACHE_DIR="$T91_DIR/warm_cache" SIDRA_JOBS=1 "$ABS_SIDRA_91" check --json 2>&1)"
 T91H_J1_RC=$?
 set -e
 if [ "$T91H_J4_RC" -eq 0 ] || [ "$T91H_J1_RC" -eq 0 ]; then
@@ -25487,8 +25533,94 @@ if [ "$T91I_J1_RC" -eq 0 ] || [ "$T91I_J4_RC" -eq 0 ]; then
     exit 1
 fi
 assert_eq "t91i_occurs_json_parity" "$T91I_J1" "$T91I_J4"
+if ! printf '%s' "$T91I_J4" | grep -q "Infinite type: '.t0' occurs in '(.t0) -> .t1'"; then
+    echo "FAIL [t91i_occurs_clean_numbering]: expected '.t0' occurs in '(.t0) -> .t1', got: $T91I_J4" >&2
+    exit 1
+fi
 
-echo "PASS [p44_parallel_infer_core_escape]: byte-identical IR, deterministic warnings/errors, forward \$Local/poly placeholder, warm cache, occurs-check & rigid soundness verified"
+# 91j. Astra R2 forward placeholder edge cases: shadowed param field access, wrapped Option A field access,
+# and first-error ordering across two forward callers (plus 3-module warm .sdri cache parity)
+cat > "$T91_DIR/par_r2_shadow.sdr" << 'EOF'
+use std.str.intToStr
+data A { value: Int }
+data B { value: Int }
+def early(x: Int): Int = { let x = later(); x.value }
+def later(): A = A { value: 7 }
+def main(): Void = printLn(intToStr(early(0)))
+EOF
+
+cat > "$T91_DIR/par_r2_wrapped.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+data A { value: Int }
+data B { value: Int }
+def early(): Int = match later() { Some(b) -> b.value, None -> 0 }
+def later(): Option A = Some(A { value: 7 })
+def main(): Void = printLn(intToStr(early()))
+EOF
+
+cat > "$T91_DIR/par_r2_first_err.sdr" << 'EOF'
+use std.str.intToStr
+def first(): Int = later(1)
+def second(): Int = later(true)
+def other(): Int = "bad"
+def later(x: Int): Int = x
+def main(): Void = printLn(intToStr(first()))
+EOF
+
+for r2_name in par_r2_shadow par_r2_wrapped par_r2_first_err; do
+    set +e
+    T91J_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/${r2_name}.sdr" 2>&1)"
+    T91J_J1_RC=$?
+    T91J_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" check --json --no-cache "$T91_DIR/${r2_name}.sdr" 2>&1)"
+    T91J_J4_RC=$?
+    set -e
+    if [ "$T91J_J1_RC" -eq 0 ] || [ "$T91J_J4_RC" -eq 0 ]; then
+        echo "FAIL [t91j_${r2_name}]: must fail identically in j=1 and j=4 (j1=$T91J_J1_RC, j4=$T91J_J4_RC)" >&2
+        exit 1
+    fi
+    assert_eq "t91j_${r2_name}_json_parity" "$T91J_J1" "$T91J_J4"
+done
+
+T91J_PROJ="$T91_DIR/r2_shadow_cache_proj"
+mkdir -p "$T91J_PROJ/src" "$T91_DIR/r2_shadow_home"
+cat > "$T91J_PROJ/sidra.toml" << 'EOF'
+name = "par_r2_shadow_cache"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T91J_PROJ/src/leaf.sdr" << 'EOF'
+pub def leaf(): String = "v1"
+EOF
+cat > "$T91J_PROJ/src/lib.sdr" << 'EOF'
+use std.str.intToStr
+data A { value: Int }
+data B { value: Int }
+pub def early(x: Int): Int = { let x = later(); x.value }
+def later(): A = A { value: 7 }
+pub def render(): String = intToStr(0)
+EOF
+cat > "$T91J_PROJ/src/main.sdr" << 'EOF'
+use lib.{early, render}
+use leaf.leaf
+def main(): Void = printLn(if (early(0) == 7) leaf() else render())
+EOF
+set +e
+T91JC_J4="$(cd "$T91J_PROJ" && SIDRA_HOME="$T91_DIR/r2_shadow_home" SIDRA_JOBS=4 "$ABS_SIDRA_91" check --json 2>&1)"
+T91JC_J4_RC=$?
+cat > "$T91J_PROJ/src/leaf.sdr" << 'EOF'
+pub def leaf(): String = "v2"
+EOF
+T91JC_J1="$(cd "$T91J_PROJ" && SIDRA_HOME="$T91_DIR/r2_shadow_home" SIDRA_JOBS=1 "$ABS_SIDRA_91" check --json 2>&1)"
+T91JC_J1_RC=$?
+set -e
+if [ "$T91JC_J4_RC" -eq 0 ] || [ "$T91JC_J1_RC" -eq 0 ]; then
+    echo "FAIL [t91j_shadow_warm_cache]: shadowed forward placeholder must fail in both j=4 and warm j=1 (j4=$T91JC_J4_RC, j1=$T91JC_J1_RC)" >&2
+    exit 1
+fi
+assert_eq "t91j_shadow_warm_cache_json_parity" "$T91JC_J1" "$T91JC_J4"
+
+echo "PASS [p44_parallel_infer_core_escape]: byte-identical IR, deterministic warnings/errors, forward/self placeholder, warm cache, occurs-check & rigid soundness verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
