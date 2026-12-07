@@ -23664,6 +23664,66 @@ EOF
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r11_plain_env_aa$EXE_EXT" "$T89_ROOT/p43_r11_plain_env_aa.sdr"
 assert_eq "p43_r11_plain_env_aa_native" "ok" "$("$T89_ROOT/p43_r11_plain_env_aa$EXE_EXT")"
 
+# Case R12a/b/c: Local polymorphic `let id = y -> laterA(y)` inside `second(x: b)` when `laterB(x)`
+# later unifies `second`'s rigid param with `first`'s `$rig_1_a` (cross-def mapping). Must alpha-avoid
+# `id`'s bound `$rig_1_a` before `zonkForm` and respect `ExLet` shadowing during `localSub`, both
+# without and with capturing outer `x: b` inside `id`.
+cat > "$T89_ROOT/p43_r12_short_ba.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = laterA(x)
+def (Eq b) => second(x: b): b = {
+    let id = y -> laterA(y);
+    let n: Int = id(7);
+    if (n == 7) laterB(x) else x
+}
+def laterB(y) = laterA(y)
+def laterA(y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r12_short_ba$EXE_EXT" "$T89_ROOT/p43_r12_short_ba.sdr"
+assert_eq "p43_r12_short_ba_native" "ok" "$("$T89_ROOT/p43_r12_short_ba$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r12_short_aa.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = laterA(x)
+def (Eq a) => second(x: a): a = {
+    let id = y -> laterA(y);
+    let n: Int = id(7);
+    if (n == 7) laterB(x) else x
+}
+def laterB(y) = laterA(y)
+def laterA(y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r12_short_aa$EXE_EXT" "$T89_ROOT/p43_r12_short_aa.sdr"
+assert_eq "p43_r12_short_aa_native" "ok" "$("$T89_ROOT/p43_r12_short_aa$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r12_short_ba_capture.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = laterA(x)
+def (Eq b) => second(x: b): b = {
+    let id = y -> (laterA(y), x);
+    let (n, v) = id(7);
+    if (n == 7) laterB(v) else x
+}
+def laterB(y) = laterA(y)
+def laterA(y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r12_short_ba_capture$EXE_EXT" "$T89_ROOT/p43_r12_short_ba_capture.sdr"
+assert_eq "p43_r12_short_ba_capture_native" "ok" "$("$T89_ROOT/p43_r12_short_ba_capture$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r12_unann_capture.sdr" << 'EOF'
+def (Eq a) => first(x: a): a = laterA(x)
+def second(x) = {
+    let id = y -> (laterA(y), x);
+    let (n, v) = id(7);
+    let _ = laterA(x);
+    if (n == 7) v else x
+}
+def laterA(y) = y
+def main(): Void = printLn(if (first(1) == 1 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r12_unann_capture$EXE_EXT" "$T89_ROOT/p43_r12_unann_capture.sdr"
+assert_eq "p43_r12_unann_capture_native" "ok" "$("$T89_ROOT/p43_r12_unann_capture$EXE_EXT")"
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
