@@ -22120,5 +22120,285 @@ fi
 echo "PASS [p33_build_incremental_cache]: package & per-module .sdrbuild cache, pre-emit CGU .ref cache, re-export/upstream invalidation & corruption recovery verified"
 PASS=$((PASS + 1))
 
+# 87. P4.1: GC Allocation Fast-Path (Uninit Masked TLAB, Inline Noscan Slab, Batch Pacer)
+T87_ROOT="$TMP_DIR/t87_p41_gc_alloc"
+mkdir -p "$T87_ROOT"
+cat > "$T87_ROOT/p41_alloc.sdr" << 'EOF'
+use std.conc.{spawn, waitAll}
+use std.str.{intToStr}
+use sys.gc.{trim as gcTrim}
+
+data NoscanPair {
+    NP(Int, Int),
+    NP2(Int, Int, Int, Int)
+}
+data NoscanWide {
+    NW(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int),
+    NW2(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+}
+data PtrNode {
+    PLeaf(Int),
+    PBranch(String, PtrNode, PtrNode)
+}
+
+def makeNoscanPair(a: Int, b: Int): NoscanPair = NP(a, b)
+def makeNoscanWide(a: Int): NoscanWide = NW(a, a+1, a+2, a+3, a+4, a+5, a+6, a+7, a+8, a+9)
+def makePtrNode(s: String, l: PtrNode, r: PtrNode): PtrNode = PBranch(s, l, r)
+
+def sumNoscan(n: Int): Int = {
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < n) {
+        let k = @i;
+        let p = makeNoscanPair(k, k * 2);
+        let w = makeNoscanWide(k);
+        let c = cell (k + 3);
+        let pv = match p { NP(a, b) -> a + b, NP2(a, b, _, _) -> a + b };
+        let wv = match w { NW(a, _, _, _, _, _, _, _, _, j) -> a + j, NW2(a, _, _, _, _, _, _, _, _, _, _, l) -> a + l };
+        acc <- @acc + pv + wv + @c;
+        i <- k + 1
+    };
+    @acc
+}
+
+def mkPtrTree(d: Int, s: Int): PtrNode =
+    if (d <= 0) PLeaf(s)
+    else {
+        let tag = "n" + intToStr(s);
+        let f = (x: Int) -> x + strLen(tag);
+        PBranch(tag, mkPtrTree(d - 1, f(s)), mkPtrTree(d - 1, s + 1))
+    }
+
+def walkPtrTree(t: PtrNode): Int = match t {
+    PLeaf(v) -> v,
+    PBranch(s, l, r) -> strLen(s) + walkPtrTree(l) + walkPtrTree(r),
+}
+
+def buildAndSumTree(depth: Int, seed: Int): Int =
+    walkPtrTree(mkPtrTree(depth, seed))
+
+def main(): Void = {
+    let s1 = sumNoscan(400);
+    let t1 = buildAndSumTree(8, 1);
+    let xs = cell Nil;
+    let i = cell 0;
+    while (@i < 200) {
+        xs <- Cons("s" + intToStr(@i), @xs);
+        i <- @i + 1
+    };
+    let tasks = [
+        spawn(() -> sumNoscan(300) + buildAndSumTree(7, 3)),
+        spawn(() -> sumNoscan(300) + buildAndSumTree(7, 5)),
+        spawn(() -> sumNoscan(300) + buildAndSumTree(7, 7)),
+        spawn(() -> sumNoscan(300) + buildAndSumTree(7, 9))
+    ];
+    let res = waitAll(tasks);
+    let wsum = cell 0;
+    let cur = cell res;
+    while (match @cur { Cons(_, _) -> true, Nil -> false }) {
+        match @cur {
+            Cons(v, r) -> { wsum <- @wsum + v; cur <- r },
+            Nil -> (),
+        }
+    };
+    gcTrim();
+    let listLenSum = cell 0;
+    let lc = cell @xs;
+    while (match @lc { Cons(_, _) -> true, Nil -> false }) {
+        match @lc {
+            Cons(s, r) -> { listLenSum <- @listLenSum + strLen(s); lc <- r },
+            Nil -> (),
+        }
+    };
+    printLn(intToStr(s1) + "|" + intToStr(t1) + "|" + intToStr(@wsum) + "|" + intToStr(@listLenSum))
+}
+EOF
+"$SIDRA_BIN" -e -o "$T87_ROOT/p41_alloc.ll" "$T87_ROOT/p41_alloc.sdr"
+# Verify @__sdr_tlab_alloc_masked has NO zloop and falls back to @gc_alloc_masked_uninit
+T87_MASKED_IR="$(awk '/^define internal noalias nonnull ptr @__sdr_tlab_alloc_masked\(/,/^}/' "$T87_ROOT/p41_alloc.ll")"
+if printf "%s\n" "$T87_MASKED_IR" | grep -q "zloop\|llvm.cttz"; then
+    echo "FAIL [p41_masked_no_zloop]: @__sdr_tlab_alloc_masked should not emit pointer-zeroing zloop" >&2
+    printf "%s\n" "$T87_MASKED_IR" >&2
+    exit 1
+fi
+if ! printf "%s\n" "$T87_MASKED_IR" | grep -q "tail call ptr @gc_alloc_masked_uninit("; then
+    echo "FAIL [p41_masked_uninit_slow]: @__sdr_tlab_alloc_masked should fall back to @gc_alloc_masked_uninit" >&2
+    printf "%s\n" "$T87_MASKED_IR" >&2
+    exit 1
+fi
+# Verify @__sdr_tlab_alloc_atomic emits inline noscan slab fast path and versioned ABI slow-path symbol
+T87_ATOMIC_IR="$(awk '/^define internal noalias nonnull ptr @__sdr_tlab_alloc_atomic\(/,/^}/' "$T87_ROOT/p41_alloc.ll")"
+if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "llvm.cttz.i64" || ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "getelementptr inbounds i8, ptr %page, i64 48"; then
+    echo "FAIL [p41_atomic_inline_slab]: expected inline noscan slab fast path in @__sdr_tlab_alloc_atomic" >&2
+    printf "%s\n" "$T87_ATOMIC_IR" >&2
+    exit 1
+fi
+if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "tail call ptr @gc_alloc_atomic_uninit_slab_v1("; then
+    echo "FAIL [p41_atomic_versioned_abi]: @__sdr_tlab_alloc_atomic must fall back to versioned @gc_alloc_atomic_uninit_slab_v1" >&2
+    printf "%s\n" "$T87_ATOMIC_IR" >&2
+    exit 1
+fi
+# Verify constant-size noscan ADT call sites emit exact (bucketOff, slotSz) arguments
+# NoscanPair: { i32 tag, [4 x i64] } = 40B payload -> 48B total -> cls 4 -> bucketOff = 256 + 4*8 = 288, slotSz = 48
+if ! awk '/^define .*@makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic\(i64 288, i64 48, i64 [0-9]+, i64 40\)'; then
+    echo "FAIL [p41_noscan_pair_bucket]: expected NoscanPair (40B payload -> 48B total, cls=4, off=288, slot=48)" >&2
+    awk '/^define .*@makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
+    exit 1
+fi
+# NoscanWide: { i32 tag, [12 x i64] } = 104B payload -> 112B total -> cls 9 -> bucketOff = 256 + 9*8 = 328, slotSz = 112
+if ! awk '/^define .*@makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic\(i64 328, i64 112, i64 [0-9]+, i64 104\)'; then
+    echo "FAIL [p41_noscan_wide_bucket]: expected NoscanWide (104B payload -> 112B total, cls=9, off=328, slot=112)" >&2
+    awk '/^define .*@makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
+    exit 1
+fi
+# Negative ABI link test: a noscan-only object MUST fail to link against a legacy runtime lacking gc_alloc_atomic_uninit_slab_v1
+cat > "$T87_ROOT/noscan_only.sdr" << 'EOF'
+data SmallPair {
+    SP(Int, Int),
+    SP2(Int, Int, Int, Int)
+}
+pub def mkPair(a: Int, b: Int): SmallPair = SP(a, b)
+def main(): Void = {
+    let _ = mkPair(1, 2);
+    ()
+}
+EOF
+"$SIDRA_BIN" -c --no-main --export mkPair -o "$T87_ROOT/noscan_only.o" "$T87_ROOT/noscan_only.sdr"
+cat > "$T87_ROOT/legacy_rt_stub.c" << 'EOF'
+#include <stddef.h>
+#include <stdint.h>
+_Thread_local void *__sdr_tls_thread = NULL;
+int32_t __sdr_gc_stw_requested = 0;
+void *gc_alloc_atomic_uninit(size_t n) { (void)n; return NULL; }
+void gc_safepoint_slow(void) {}
+void sdr_match_fail(void) {}
+extern void *mkPair(int64_t a, int64_t b);
+int main(void) { return mkPair(1, 2) != NULL ? 0 : 1; }
+EOF
+set +e
+T87_LINK_ERR="$("$CC" $HOST_CC_TARGET -O2 "$T87_ROOT/legacy_rt_stub.c" "$T87_ROOT/noscan_only.o" -o "$T87_ROOT/legacy_link_should_fail$EXE_EXT" 2>&1)"
+T87_LINK_RC=$?
+set -e
+if [ "$T87_LINK_RC" -eq 0 ] || ! printf "%s\n" "$T87_LINK_ERR" | grep -q "gc_alloc_atomic_uninit_slab_v1"; then
+    echo "FAIL [p41_legacy_rt_link_rejected]: expected undefined symbol gc_alloc_atomic_uninit_slab_v1 when linking against legacy runtime stub (rc=$T87_LINK_RC)" >&2
+    printf "%s\n" "$T87_LINK_ERR" >&2
+    exit 1
+fi
+
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$T87_ROOT/p41_alloc$EXE_EXT" "$T87_ROOT/p41_alloc.sdr"
+T87_EXPECTED="483600|4234|1101765|690"
+assert_eq "p41_alloc_native" "$T87_EXPECTED" "$("$T87_ROOT/p41_alloc$EXE_EXT")"
+assert_eq "p41_alloc_stress_poison" "$T87_EXPECTED" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T87_ROOT/p41_alloc$EXE_EXT")"
+assert_eq "p41_alloc_mem_limit" "$T87_EXPECTED" "$(SIDRA_GC_MEM_LIMIT=4194304 "$T87_ROOT/p41_alloc$EXE_EXT")"
+
+# Verify C API contract: gc_alloc_masked still zeroes masked pointer slots and gc_alloc_masked_uninit works under poison
+cat > "$T87_ROOT/test_masked_c_api.c" << 'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "gc.h"
+
+int main(void) {
+    int anchor = 0;
+    gc_init_with_stack(131072, &anchor);
+    gc_enable_generational();
+    /* Force nursery creation and recycle under poison so reused memory contains 0xDE */
+    for (int r = 0; r < 64; r++) {
+        uint64_t *tmp = (uint64_t *)gc_alloc_masked_uninit(64, 0x5ULL);
+        tmp[0] = 0;
+        tmp[1] = 0x1122334455667788ULL;
+        tmp[2] = 0;
+        tmp[3] = 0x8877665544332211ULL;
+    }
+    gc_collect_major();
+    /* Public C API gc_alloc_masked MUST zero all masked pointer words (bits 0 and 2) */
+    uint64_t *z = (uint64_t *)gc_alloc_masked(64, 0x5ULL);
+    assert(z[0] == 0);
+    assert(z[2] == 0);
+    /* gc_alloc_masked_uninit returns a valid object whose slots the caller immediately populates */
+    uint64_t *u = (uint64_t *)gc_alloc_masked_uninit(64, 0x3ULL);
+    u[0] = (uintptr_t)z;
+    u[1] = 0;
+    u[2] = 0xCAFEBABEULL;
+    gc_collect_major();
+    assert(u[0] == (uintptr_t)z);
+    assert(u[1] == 0);
+    assert(u[2] == 0xCAFEBABEULL);
+    gc_trim();
+    puts("MASKED_C_API_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$T87_ROOT/test_masked_c_api.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$T87_ROOT/test_masked_c_api$EXE_EXT"
+assert_eq "p41_masked_c_api_poison" "MASKED_C_API_OK" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T87_ROOT/test_masked_c_api$EXE_EXT")"
+assert_eq "p41_masked_c_api_normal" "MASKED_C_API_OK" "$("$T87_ROOT/test_masked_c_api$EXE_EXT")"
+
+# Whitebox regression: verify gc_set_mem_limit(256 MiB) preserves the <= 8 MiB large-block cache cap and drains >8 MiB cached blocks
+cat > "$T87_ROOT/test_mem_limit_cache_cap.c" << 'EOF'
+#include "gc_bitmap.c"
+#include <assert.h>
+
+void sdr_conc_mark_roots(void) {}
+void sdr_conc_sweep_unreachable(void) {}
+void sdr_conc_on_shutdown(void) {}
+int32_t sdr_conc_num_cpu(void) { return 1; }
+
+static const size_t mib = 1024u * 1024u;
+
+__attribute__((noinline)) static void make_12mib_garbage(void) {
+    for (int i = 0; i < 12; ++i) {
+        void *p = gc_alloc_atomic_uninit(mib - 1024u);
+        memset(p, 5, mib - 1024u);
+    }
+}
+
+int main(void) {
+    int anchor = 0;
+    gc_init_with_stack(131072, &anchor);
+    gc_enable_generational();
+    gc_set_thresholds(256u * mib, 512u * mib);
+    int64_t retained = gc_handle_new(gc_alloc_atomic_uninit(104u * mib));
+    gc_collect_major();
+    make_12mib_garbage();
+    gc_collect_major();
+    assert(_large_cache_bytes > 8u * mib && _large_cache_bytes <= 16u * mib);
+    gc_set_mem_limit(256u * mib);
+    assert(_large_cache_limit_bytes == 8u * mib);
+    assert(_large_cache_bytes == 0u);
+    gc_trim();
+    assert(_large_cache_bytes == 0u);
+    gc_handle_free(retained);
+    puts("MEM_LIMIT_CACHE_CAP_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include -Iruntime/runtime $HOST_CC_PTHREAD \
+    "$T87_ROOT/test_mem_limit_cache_cap.c" $HOST_CC_LIBS -o "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT"
+assert_eq "p41_mem_limit_cache_cap" "MEM_LIMIT_CACHE_CAP_OK" "$( (unset SIDRA_GC_STRESS SIDRA_GC_POISON SIDRA_GC_MEM_LIMIT SIDRA_GC_PERCENT SIDRA_GC_HEAP_WORDS; "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT") )"
+
+# Verify compiler batch GC pacer respects SIDRA_GC_PERCENT override (scrub inherited GC env vars first)
+T87_GC_DEF="$( (unset SIDRA_GC_PERCENT SIDRA_GC_MEM_LIMIT SIDRA_GC_HEAP_WORDS SIDRA_GC_STRESS; SIDRA_GC_STATS=1 "$SIDRA_BIN" check --no-cache "$T87_ROOT/p41_alloc.sdr") 2>&1 )"
+T87_GC_LOW="$( (unset SIDRA_GC_PERCENT SIDRA_GC_MEM_LIMIT SIDRA_GC_HEAP_WORDS SIDRA_GC_STRESS; SIDRA_GC_STATS=1 SIDRA_GC_PERCENT=50 "$SIDRA_BIN" check --no-cache "$T87_ROOT/p41_alloc.sdr") 2>&1 )"
+T87_GC_OK="$("$PYTHON" - "$T87_GC_DEF" "$T87_GC_LOW" << 'PY'
+import re, sys
+def parse(s):
+    m = re.search(r'\[sidra-gc\] minor=(\d+) major=(\d+)', s)
+    if not m or 'OK:' not in s:
+        return None
+    return int(m.group(1)) + int(m.group(2))
+d = parse(sys.argv[1])
+l = parse(sys.argv[2])
+print(f"OK:{d}:{l}" if (d is not None and l is not None and l > d) else f"BAD:{d}:{l}")
+PY
+)"
+if ! printf "%s\n" "$T87_GC_OK" | grep -q "^OK:"; then
+    echo "FAIL [p41_gc_percent_override]: expected SIDRA_GC_PERCENT=50 to trigger more GC cycles than default batch pacer ($T87_GC_OK)" >&2
+    echo "DEFAULT: $T87_GC_DEF" >&2
+    echo "PCT50:   $T87_GC_LOW" >&2
+    exit 1
+fi
+echo "PASS [p41_gc_alloc_fastpath]: uninit masked TLAB, inline noscan slab + versioned ABI link guard, mem_limit 8MiB cap, C API zeroing contract, poison stress & batch pacer verified ($T87_GC_OK)"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
