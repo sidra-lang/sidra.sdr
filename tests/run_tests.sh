@@ -16770,26 +16770,27 @@ def main(): Void = {
 EOF
 EXPECTED_T67_BZERO="VN/VN/VN|VN/VN/VN|VJNN/VJNN|VN/VN/VN|PPE/PPE|V/V"
 "$SIDRA_BIN" -e -o "$TMP_DIR/t67_bzero.ll" "$TMP_DIR/t67_boxed_zero_init.sdr"
+"$SIDRA_BIN" -e -g -o "$TMP_DIR/t67_bzero_dbg.ll" "$TMP_DIR/t67_boxed_zero_init.sdr"
 for fn in clearLayerGrow clearTreeA clearTreeB clearHkCarrier clearHkOption; do
     if ! grep -qE "^define internal ptr @${fn}\(" "$TMP_DIR/t67_bzero.ll"; then
         echo "FAIL [t67_boxed_zero_init_ir_${fn}]: expected ${fn} emitted without diverging" >&2
         exit 1
     fi
 done
-if ! awk '/^define internal .*@.*vecPop.*LayerNull/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q 'store atomic ptr null'; then
+if ! awk '/^define internal .*@.*vecPop.*LayerNull/,/^}/' "$TMP_DIR/t67_bzero_dbg.ll" | grep -q 'store atomic ptr null'; then
     echo "FAIL [t67_boxed_zero_init_ir_layer_null]: expected vecPop(Vec (LayerNull Int)) to clear slot with null (nullable boxed EmptyNull)" >&2
     exit 1
 fi
-if ! awk '/^define internal .*@.*vecPop.*EnvGrow/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q '@.adt.zero.'; then
+if ! awk '/^define internal .*@.*vecPop.*EnvGrow/,/^}/' "$TMP_DIR/t67_bzero_dbg.ll" | grep -q '@.adt.zero.'; then
     echo "FAIL [t67_boxed_zero_init_ir_env_grow]: expected vecPop(Vec EnvGrow) to keep valid outer @.adt.zero.* constant" >&2
     exit 1
 fi
 # Verify __arrayClearSlot inside monomorphized vecPop uses exact defaults (null for nullable boxed Option Six, @.adt.zero.* for RevSix)
-if ! awk '/^define internal .*@.*vecPop_.*\$B\$Six\$E"/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q 'store atomic ptr null'; then
+if ! awk '/^define internal .*@.*vecPop_.*\$B\$Six\$E"/,/^}/' "$TMP_DIR/t67_bzero_dbg.ll" | grep -q 'store atomic ptr null'; then
     echo "FAIL [t67_boxed_zero_init_ir_vecpop_optsix]: expected vecPop(Vec (Option Six)) to clear slot with null (nullable boxed None)" >&2
     exit 1
 fi
-if ! awk '/^define internal .*@.*vecPop.*RevSix/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q '@.adt.zero.'; then
+if ! awk '/^define internal .*@.*vecPop.*RevSix/,/^}/' "$TMP_DIR/t67_bzero_dbg.ll" | grep -q '@.adt.zero.'; then
     echo "FAIL [t67_boxed_zero_init_ir_vecpop_revsix]: expected vecPop(Vec RevSix) to clear slot with @.adt.zero.*" >&2
     exit 1
 fi
@@ -27033,6 +27034,253 @@ PYEOF
 assert_eq "t92c_impure_after_edit" "25" "$("$T92_MCGU/app$EXE_EXT")"
 
 echo "PASS [p51_lean_ir_and_leaf_codegen]: %st.N interning, zero-offset GEP elimination, exhaustive/infallible zero sdr_match_fail, leaf memory(none|read), freestanding str_cmp & multi-CGU cache soundness verified"
+PASS=$((PASS + 1))
+
+# ==============================================================================
+# 93. P5.2 Exact Iterative LLVM Internal Function & Static Closure Deduplication
+# ==============================================================================
+echo "=== 93. P5.2 LLVM Function & Static Closure Deduplication ==="
+T93_DIR="$TMP_DIR/p52_fn_dedup"
+mkdir -p "$T93_DIR"
+
+cat > "$T93_DIR/dedup.sdr" << 'EOF'
+use std.str.intToStr
+use std.list.{listRev, listLen}
+
+// Three distinct boxed ADTs (9 fields > unbox threshold -> all 8B GC pointers)
+data BoxA { BoxA { a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Int, a8: Int } }
+data BoxB { BoxB { b0: Int, b1: Int, b2: Int, b3: Int, b4: Int, b5: Int, b6: Int, b7: Int, b8: Int } }
+data BoxC { BoxC { c0: Int, c1: Int, c2: Int, c3: Int, c4: Int, c5: Int, c6: Int, c7: Int, c8: Int } }
+
+def mkA(v: Int): BoxA = BoxA { a0: v, a1: 0, a2: 0, a3: 0, a4: 0, a5: 0, a6: 0, a7: 0, a8: 0 }
+def mkB(v: Int): BoxB = BoxB { b0: v, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0, b6: 0, b7: 0, b8: 0 }
+def mkC(v: Int): BoxC = BoxC { c0: v, c1: 0, c2: 0, c3: 0, c4: 0, c5: 0, c6: 0, c7: 0, c8: 0 }
+
+// Keep non-inlined helpers for static zero-capture closure dedup
+def applyFn(f: Int -> Int, x: Int): Int = {
+    let a = f(x);
+    let b = f(a);
+    let c = f(b);
+    let d = f(c);
+    let e = f(d);
+    let g = f(e);
+    g
+}
+
+def useCls1(x: Int): Int = {
+    let f = (k: Int) -> {
+        let t1 = k + 1;
+        let t2 = t1 * 2;
+        let t3 = t2 - 1;
+        let t4 = t3 + k;
+        let t5 = t4 - k;
+        t5
+    };
+    applyFn(f, x)
+}
+
+def useCls2(x: Int): Int = {
+    let f = (k: Int) -> {
+        let t1 = k + 1;
+        let t2 = t1 * 2;
+        let t3 = t2 - 1;
+        let t4 = t3 + k;
+        let t5 = t4 - k;
+        t5
+    };
+    applyFn(f, x)
+}
+
+// Sentinel collision guard: real function named `__SELF__` must NOT collide with self-recursion sentinel
+def __SELF__(x: Int): Int = {
+    let a = x + 7;
+    let b = a + x;
+    let c = b - x;
+    let d = c + x;
+    let e = d - x;
+    e
+}
+
+// Generic self-recursive vs generic calling `__SELF__` (both monomorphized candidates!)
+def recCount(tag: a, n: Int): Int =
+    if (n <= 0) 0 else 1 + recCount(tag, n - 1)
+
+def callSelfNamed(tag: a, n: Int): Int =
+    if (n <= 0) 0 else 1 + __SELF__(n - 1)
+
+def main(): Void = {
+    let la = listRev([mkA(1), mkA(2), mkA(3)]);
+    let lb = listRev([mkB(10), mkB(20)]);
+    let lc = listRev([mkC(5), mkC(6), mkC(7), mkC(8)]);
+    let li = listRev([1, 2, 3, 4, 5]);
+    let lp = listRev([(1, 2), (3, 4)]);
+    let headA = match la { Cons(BoxA { a0, a1, a2, a3, a4, a5, a6, a7, a8 }, _) -> a0, Nil -> 0 };
+    let headB = match lb { Cons(BoxB { b0, b1, b2, b3, b4, b5, b6, b7, b8 }, _) -> b0, Nil -> 0 };
+    let headC = match lc { Cons(BoxC { c0, c1, c2, c3, c4, c5, c6, c7, c8 }, _) -> c0, Nil -> 0 };
+    let headI = match li { Cons(v, _) -> v, Nil -> 0 };
+    let headP = match lp { Cons((x, y), _) -> x + y, Nil -> 0 };
+    let literalGuard = "@useCls1 @useCls2 @__SELF__ @std.list.listRev";
+    let res = headA + headB + headC + headI + headP
+        + listLen(la) + listLen(lb) + listLen(lc) + listLen(li) + listLen(lp)
+        + useCls1(1) + useCls2(1)
+        + recCount(mkA(0), 4) + callSelfNamed(mkA(0), 4);
+    printLn(intToStr(res) + "|" + literalGuard)
+}
+EOF
+
+"$SIDRA_BIN" -e "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup.ll"
+"$SIDRA_BIN" -e -g "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup_dbg.ll"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup_dev$EXE_EXT"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup_dbg$EXE_EXT"
+
+# headA=3, headB=20, headC=8, headI=5, headP=7 => 43
+# lens: 3+2+4+5+2 = 16
+# f(k)=2k+1: 1->3->7->15->31->63->127, useCls1+useCls2 = 254
+# recCount(4)=4, callSelfNamed(4)=1+__SELF__(3)=1+10=11 => 15
+# total = 43 + 16 + 254 + 15 = 328
+T93_EXP="328|@useCls1 @useCls2 @__SELF__ @std.list.listRev"
+assert_eq "t93_o2_out" "$T93_EXP" "$("$T93_DIR/dedup_o2$EXE_EXT")"
+assert_eq "t93_dev_out" "$T93_EXP" "$("$T93_DIR/dedup_dev$EXE_EXT")"
+assert_eq "t93_dbg_out" "$T93_EXP" "$("$T93_DIR/dedup_dbg$EXE_EXT")"
+
+python3 - "$T93_DIR/dedup.ll" "$T93_DIR/dedup_dbg.ll" << 'PYEOF'
+import re, sys
+
+ir = open(sys.argv[1]).read()
+ir_dbg = open(sys.argv[2]).read()
+
+# (a) Pointer-generic BoxA/BoxB/BoxC revLoop & listRev deduplicate to 1 each,
+#     while Int and (Int, Int) remain distinct (3 total: 1 ptr-generic + Int + tuple).
+rev_loops = re.findall(r'^define internal [^\n]*std\.list\.revLoop[^\n]*$', ir, re.M)
+list_revs = re.findall(r'^define internal [^\n]*std\.list\.listRev[^\n]*$', ir, re.M)
+assert len(rev_loops) == 3, f"expected 3 surviving revLoop defs (ptr-generic + Int + tuple), got {len(rev_loops)}: {rev_loops}"
+assert len(list_revs) == 3, f"expected 3 surviving listRev defs (ptr-generic + Int + tuple), got {len(list_revs)}: {list_revs}"
+
+# (b) Debug `-g` mode preserves all distinct BoxA/BoxB/BoxC listRev definitions for stack traces/DWARF
+for box_nm in ["BoxA", "BoxB", "BoxC"]:
+    assert re.search(r'^define internal [^\n]*std\.list\.listRev[^\n]*' + box_nm, ir_dbg, re.M), f"expected {box_nm} listRev preserved in -g mode"
+list_revs_dbg = re.findall(r'^define internal [^\n]*std\.list\.listRev[^\n]*$', ir_dbg, re.M)
+assert len(list_revs_dbg) >= 5, f"expected >=5 listRev defs in -g mode, got {len(list_revs_dbg)}"
+
+# (c) Identical lifted closures merge into 1 function body, while their static @.cls.N globals
+#     stay distinct non-unnamed_addr constants (preserving closure object identity) and hand-written
+#     user functions useCls1 & useCls2 keep their own symbols!
+cls_defs = re.findall(r'^define internal [^\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
+assert len(cls_defs) == 1, f"expected useCls1/useCls2 lifted closures to merge into 1 def, got {len(cls_defs)}: {cls_defs}"
+user_defs = re.findall(r'^define internal [^\n]*@useCls[12]\(', ir, re.M)
+assert len(user_defs) == 2, f"expected hand-written useCls1/useCls2 to remain distinct symbols, got {len(user_defs)}: {user_defs}"
+cls_consts = re.findall(r'^@\.cls\.\d+ = private constant \{ ptr, \{\} \} \{ ptr @"?[^"\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
+assert len(cls_consts) == 2, f"expected 2 distinct non-unnamed_addr @.cls.N constants sharing the merged entry, got {len(cls_consts)}: {cls_consts}"
+
+# (d) Real `__SELF__` function must NOT cause recCount and callSelfNamed to merge
+rec_and_self = re.findall(r'^define internal [^\n]*(?:recCount|callSelfNamed)[^\n]*$', ir, re.M)
+assert len(rec_and_self) == 2, f"recCount and callSelfNamed must NOT merge (sentinel collision!): {rec_and_self}"
+
+print("OK: LLVM function & closure dedup invariants verified")
+PYEOF
+
+# 93b. Identical C-exported functions keep both exported symbols, identical hand-written helpers
+#      keep distinct symbols & `sys.ffi.fnPtrTyped` trampolines, while generic pointer monomorphizations
+#      called from C-exports deduplicate cleanly (executed via --single-cgu!).
+cat > "$T93_DIR/cexport_dedup.sdr" << 'EOF'
+use std.str.intToStr
+use sys.ffi.{fnPtrTyped, fnPtrRaw, toInt}
+
+data TagA { TagA { a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Int, a8: Int } }
+data TagB { TagB { b0: Int, b1: Int, b2: Int, b3: Int, b4: Int, b5: Int, b6: Int, b7: Int, b8: Int } }
+
+def genWork(tag: a, x: Int): Int = {
+    let a = x * 3 + 1;
+    let b = a + x;
+    let c = b - x;
+    let d = c + x;
+    let e = d - x;
+    e
+}
+
+def cbA(x: Int): Int = genWork(TagA { a0: 1, a1: 0, a2: 0, a3: 0, a4: 0, a5: 0, a6: 0, a7: 0, a8: 0 }, x)
+def cbB(x: Int): Int = genWork(TagB { b0: 2, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0, b6: 0, b7: 0, b8: 0 }, x)
+
+pub extern "p52_exp_a" def expA(x: Int): Int = cbA(x)
+pub extern "p52_exp_b" def expB(x: Int): Int = cbB(x)
+
+def main(): Void = {
+    let pA = fnPtrTyped(cbA);
+    let pB = fnPtrTyped(cbB);
+    let distinct = if (toInt(fnPtrRaw(pA)) != toInt(fnPtrRaw(pB))) 1 else 0;
+    printLn(intToStr(distinct) + "|" + intToStr(cbA(5) + cbB(6)))
+}
+EOF
+"$SIDRA_BIN" -e "$T93_DIR/cexport_dedup.sdr" -o "$T93_DIR/cexport_dedup.ll"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T93_DIR/cexport_dedup.sdr" -o "$T93_DIR/cexport_dedup_o2$EXE_EXT"
+assert_eq "t93b_trampoline_and_cexport" "1|35" "$("$T93_DIR/cexport_dedup_o2$EXE_EXT")"
+python3 - "$T93_DIR/cexport_dedup.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+assert re.search(r'^define\b[^\n]*@p52_exp_a\(', ir, re.M), "missing C-export @p52_exp_a"
+assert re.search(r'^define\b[^\n]*@p52_exp_b\(', ir, re.M), "missing C-export @p52_exp_b"
+gen_defs = re.findall(r'^define internal [^\n]*genWork[^\n]*$', ir, re.M)
+assert len(gen_defs) == 1, f"expected genWork_TagA/TagB to deduplicate into 1 def, got {len(gen_defs)}: {gen_defs}"
+PYEOF
+
+# 93c. Closure object identity (`__rtAtomicCas` & hosted `gcPin`) and handwritten `$root.*` builtin-shadowing
+#      symbols (plus explicit `extern` link targets) must keep distinct observable addresses at both -O0 and -O2.
+cat > "$T93_DIR/call_probe.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t p52_probe(void);
+int main(void) { printf("%lld\n", (long long)p52_probe()); return 0; }
+EOF
+
+cat > "$T93_DIR/closure_cas.sdr" << 'EOF'
+pub extern "p52_probe" def probe(): Int = {
+    let a = (x: Int) -> x + 1;
+    let b = (x: Int) -> x + 1;
+    let slot: Cell (Int -> Int) = __rtAlloca();
+    __rtAtomicStore(slot, a, 0);
+    if (__rtAtomicCas(slot, b, a, 4, 0)) 1 else 0
+}
+EOF
+"$SIDRA_BIN" --freestanding -e "$T93_DIR/closure_cas.sdr" -o "$T93_DIR/closure_cas.ll"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T93_DIR/closure_cas.ll" -x c "$T93_DIR/call_probe.c" -o "$T93_DIR/closure_cas_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T93_DIR/closure_cas.ll" -x c "$T93_DIR/call_probe.c" -o "$T93_DIR/closure_cas_o2$EXE_EXT"
+assert_eq "t93c_closure_cas_o0" "0" "$("$T93_DIR/closure_cas_o0$EXE_EXT")"
+assert_eq "t93c_closure_cas_o2" "0" "$("$T93_DIR/closure_cas_o2$EXE_EXT")"
+python3 - "$T93_DIR/closure_cas.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+cls_fns = re.findall(r'^define internal [^\n]*probe\.inner\.closure\.[^\n]*$', ir, re.M)
+assert len(cls_fns) == 1, f"expected 1 deduplicated closure body in closure_cas.ll, got {len(cls_fns)}"
+cls_globs = re.findall(r'^@\.cls\.\d+ = private constant \{ ptr, \{\} \} \{ ptr ', ir, re.M)
+assert len(cls_globs) == 2, f"expected 2 distinct non-unnamed_addr @.cls.N globals, got {len(cls_globs)}"
+PYEOF
+
+cat > "$T93_DIR/roots_shadow.sdr" << 'EOF'
+def strLen(x: Int): Int = x + 1
+def bitAnd(x: Int): Int = x + 1
+extern "$root.strLen" def rawA(x: Int, env: Ptr): Int
+extern "$root.bitAnd" def rawB(x: Int, env: Ptr): Int
+pub extern "p52_probe" def probe(): Int = {
+    let a = __rtFnPtr(rawA);
+    let b = __rtFnPtr(rawB);
+    let x = strLen(0) + bitAnd(0);
+    if (ptrToInt(cFnPtrRaw(a)) == ptrToInt(cFnPtrRaw(b))) x + 10 else x
+}
+EOF
+"$SIDRA_BIN" --freestanding -e "$T93_DIR/roots_shadow.sdr" -o "$T93_DIR/roots_shadow.ll"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T93_DIR/roots_shadow.ll" -x c "$T93_DIR/call_probe.c" -o "$T93_DIR/roots_shadow_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T93_DIR/roots_shadow.ll" -x c "$T93_DIR/call_probe.c" -o "$T93_DIR/roots_shadow_o2$EXE_EXT"
+assert_eq "t93c_roots_shadow_o0" "2" "$("$T93_DIR/roots_shadow_o0$EXE_EXT")"
+assert_eq "t93c_roots_shadow_o2" "2" "$("$T93_DIR/roots_shadow_o2$EXE_EXT")"
+python3 - "$T93_DIR/roots_shadow.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+assert re.search(r'^define internal [^\n]*@"\$root\.strLen"\(', ir, re.M), "missing handwritten $root.strLen"
+assert re.search(r'^define internal [^\n]*@"\$root\.bitAnd"\(', ir, re.M), "missing handwritten $root.bitAnd"
+PYEOF
+
+echo "PASS [p52_llvm_fn_and_closure_dedup]: pointer-generic & recursive transitive dedup, closure identity preservation, @<SELF> sentinel isolation, \$root.*/extern protection & -g preservation verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
