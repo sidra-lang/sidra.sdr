@@ -4,11 +4,13 @@ use std.control.{Foldable, forEach}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen}
 use std.map.{mapGet, mapContains, mapInsert}
+use std.bytes.bytesPushStr
 use std.str.{intToStr, strJoin, strStartsWith}
 use ast.{
-    Type, TyVoid, TyComp, schemeBody,
+    Type, TyVoid, TyCon, TyComp, schemeBody,
     LitInt, LitStr, OpAdd, UnNeg
 }
+use builtins.{isFreestandingMode, stripRuntimeIntrinsicSuffix}
 use core.{
     TaggedTerm, TmLit, TmVar, TmApplyDir, TmLet, TmBin, TmUn, isStackAlloc
 }
@@ -22,7 +24,8 @@ use codegen.ir.{
     ensureCCallbackTrampoline,
     appendBlock, setInsertBlock, blockLabel,
     emitLine, emitTermLine, emitAssign, emitEntryAlloca,
-    emitBr, emitCondBr, emitGep, emitLoad, emitStore, emitAtomicPtrSafeStore, ensureLlvmIntrinsicDecl,
+    emitBr, emitCondBr, emitGep, emitStructFieldPtr, emitLoad, emitStore, emitAtomicPtrSafeStore, ensureLlvmIntrinsicDecl,
+    recordFreestandingError,
     lookupVarSlot, emitInlineWriteBarrier, emitInlineSlotWriteBarrier,
     boxSidraValue, unboxSidraValue, emitNullableBoxToPair,
     emitClosureFnSlot, emitClosureFvsPtr,
@@ -46,6 +49,186 @@ def extractConstIntTerm(tm: TaggedTerm): Int = match tm.tnode {
     TmLit(LitInt(n)) -> n,
     TmUn(UnNeg, inner) -> 0 - extractConstIntTerm(inner),
     _ -> 0,
+}
+
+def extractConstStrTerm(tm: TaggedTerm): Option String = match tm.tnode {
+    TmLit(LitStr(s)) -> Some(s),
+    _ -> None,
+}
+
+def extractCellElemType(ty: Type): Type = match ty {
+    TyComp(TyCon("Cell"), elemTy) -> elemTy,
+    _ -> TyVoid,
+}
+
+def rtAtomicOrderStr(ord: Int): String =
+    if (ord == 0) "monotonic"
+    else if (ord == 1) "acquire"
+    else if (ord == 2) "release"
+    else if (ord == 3) "acq_rel"
+    else "seq_cst"
+
+def rtAtomicFailOrderStr(ord: Int): String =
+    if (ord == 0) "monotonic"
+    else if (ord == 1) "acquire"
+    else "seq_cst"
+
+def rtAtomicScalarTypeAndAlign(elemTy: Type, ptrSize: Int): (String, Int, Bool) = {
+    let rawLlvm = getValLlvmType(elemTy);
+    if (rawLlvm == "{ i32 }") ("i32", 4, true)
+    else {
+        let (_, aln) = typeSizeAndAlignFor(elemTy, ptrSize);
+        let effAln = if (aln <= 0) 1 else aln;
+        (rawLlvm, effAln, false)
+    }
+}
+
+def tryEmitRuntimeIntrinsic(
+    hooks: BuiltinEmitHooks,
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    rawName: String,
+    args: List TaggedTerm,
+    retTy: Type,
+    locals: List (String, VarSlot)
+): Option String = {
+    let name = stripRuntimeIntrinsicSuffix(rawName);
+    let ea = (idx: Int) -> (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, idx), locals, false);
+    if (name == "__rtCellFieldPtr") {
+        let baseTerm = nthArgTerm(args, 0);
+        let basePtr = (hooks.behEmitTerm)(mctx, fctx, baseTerm, locals, false);
+        let structTy = extractCellElemType(schemeBody(baseTerm.tscm));
+        let structLlvm = getValLlvmType(structTy);
+        let fieldIdx = extractConstIntTerm(nthArgTerm(args, 1));
+        if (strStartsWith(structLlvm, "{")) {
+            Some(emitStructFieldPtr(fctx, structLlvm, basePtr, fieldIdx))
+        } else {
+            recordFreestandingError("Cell field projection requires an unboxed struct, got '" + structLlvm + "' in '" + fctx.fcName + "'");
+            Some(basePtr)
+        }
+    } else if (name == "__rtGlobal" || name == "__rtTls") {
+        let isTls = name == "__rtTls";
+        match extractConstStrTerm(nthArgTerm(args, 0)) {
+            Some(symName) -> {
+                let elemTy = extractCellElemType(retTy);
+                let elemLlvm = getValLlvmType(elemTy);
+                let (_, rawAln) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
+                let aln = if (rawAln <= 0) 1 else rawAln;
+                let sym = llvmSym(symName);
+                let key = (if (isTls) "rt_tls:" else "rt_global:") + symName;
+                if (!mapContains(mctx.mcConstPool, key)) {
+                    mapInsert(mctx.mcConstPool, key, sym);
+                    let kw = if (isTls) "thread_local global " else "global ";
+                    bytesPushStr(mctx.mcStrDecls, sym + " = " + kw + elemLlvm + " zeroinitializer, align " + intToStr(aln) + "\n")
+                };
+                Some(sym)
+            },
+            None -> {
+                recordFreestandingError("'" + name + "' requires a string literal symbol name in '" + fctx.fcName + "'");
+                Some("null")
+            },
+        }
+    } else if (name == "__rtAlloca") {
+        let elemTy = extractCellElemType(retTy);
+        let elemLlvm = getValLlvmType(elemTy);
+        Some(emitEntryAlloca(fctx, elemLlvm))
+    } else if (name == "__rtAllocaArray") {
+        let elemTy = extractCellElemType(retTy);
+        let elemLlvm = getValLlvmType(elemTy);
+        let cnt = extractConstIntTerm(nthArgTerm(args, 0));
+        let safeCnt = if (cnt <= 0) 1 else cnt;
+        Some(emitEntryAlloca(fctx, "[" + intToStr(safeCnt) + " x " + elemLlvm + "]"))
+    } else if (name == "__rtIndex") {
+        let elemTy = extractCellElemType(retTy);
+        let elemLlvm = getValLlvmType(elemTy);
+        let basePtr = ea(0);
+        let idxVal = ea(1);
+        Some(emitAssign(fctx, "getelementptr inbounds " + elemLlvm + ", ptr " + basePtr + ", i64 " + idxVal))
+    } else if (name == "__rtCellToPtr" || name == "__rtPtrToCell") {
+        Some(ea(0))
+    } else if (name == "__rtIntToPtr") {
+        Some(emitAssign(fctx, "inttoptr i64 " + ea(0) + " to ptr"))
+    } else if (name == "__rtPtrToInt") {
+        Some(emitAssign(fctx, "ptrtoint ptr " + ea(0) + " to i64"))
+    } else if (name == "__rtSizeOf") {
+        let elemTy = extractCellElemType(schemeBody(nthArgTerm(args, 0).tscm));
+        let (sz, _) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
+        Some(intToStr(sz))
+    } else if (name == "__rtAtomicLoad") {
+        let ptrVal = ea(0);
+        let ord = rtAtomicOrderStr(extractConstIntTerm(nthArgTerm(args, 1)));
+        let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(retTy, mctx.mcPtrSize);
+        let raw = emitAssign(fctx, "load atomic " + aTy + ", ptr " + ptrVal + " " + ord + ", align " + intToStr(aln));
+        if (isEnum) Some(emitAssign(fctx, "insertvalue { i32 } poison, i32 " + raw + ", 0"))
+        else Some(raw)
+    } else if (name == "__rtAtomicStore") {
+        let ptrVal = ea(0);
+        let valTerm = nthArgTerm(args, 1);
+        let val = (hooks.behEmitTerm)(mctx, fctx, valTerm, locals, false);
+        let ord = rtAtomicOrderStr(extractConstIntTerm(nthArgTerm(args, 2)));
+        let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(schemeBody(valTerm.tscm), mctx.mcPtrSize);
+        let rawVal =
+            if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + val + ", 0")
+            else if (aTy == "ptr" && val == "0") "null"
+            else val;
+        emitLine(fctx, "store atomic " + aTy + " " + rawVal + ", ptr " + ptrVal + " " + ord + ", align " + intToStr(aln));
+        Some("0")
+    } else if (name == "__rtAtomicCas") {
+        let ptrVal = ea(0);
+        let expTerm = nthArgTerm(args, 1);
+        let expVal = (hooks.behEmitTerm)(mctx, fctx, expTerm, locals, false);
+        let desVal = ea(2);
+        let succOrd = rtAtomicOrderStr(extractConstIntTerm(nthArgTerm(args, 3)));
+        let failOrd = rtAtomicFailOrderStr(extractConstIntTerm(nthArgTerm(args, 4)));
+        let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(schemeBody(expTerm.tscm), mctx.mcPtrSize);
+        let rawExp =
+            if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + expVal + ", 0")
+            else if (aTy == "ptr" && expVal == "0") "null"
+            else expVal;
+        let rawDes =
+            if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + desVal + ", 0")
+            else if (aTy == "ptr" && desVal == "0") "null"
+            else desVal;
+        let pair = emitAssign(fctx, "cmpxchg ptr " + ptrVal + ", " + aTy + " " + rawExp + ", " + aTy + " " + rawDes + " " + succOrd + " " + failOrd + ", align " + intToStr(aln));
+        Some(emitAssign(fctx, "extractvalue { " + aTy + ", i1 } " + pair + ", 1"))
+    } else if (name == "__rtAtomicFetchAdd") {
+        let ptrVal = ea(0);
+        let deltaVal = ea(1);
+        let ord = rtAtomicOrderStr(extractConstIntTerm(nthArgTerm(args, 2)));
+        let (aTy, aln, _) = rtAtomicScalarTypeAndAlign(retTy, mctx.mcPtrSize);
+        Some(emitAssign(fctx, "atomicrmw add ptr " + ptrVal + ", " + aTy + " " + deltaVal + " " + ord + ", align " + intToStr(aln)))
+    } else if (name == "__rtAtomicFence") {
+        let ord = rtAtomicOrderStr(extractConstIntTerm(nthArgTerm(args, 0)));
+        emitLine(fctx, "fence " + ord);
+        Some("0")
+    } else if (name == "__rtExpect") {
+        let cond = ea(0);
+        let exp = ea(1);
+        ensureLlvmIntrinsicDecl(mctx, "llvm.expect.i1", "declare i1 @llvm.expect.i1(i1, i1) nounwind readnone willreturn");
+        Some(emitAssign(fctx, "call i1 @llvm.expect.i1(i1 " + cond + ", i1 " + exp + ")"))
+    } else if (name == "__rtFrameAddr") {
+        ensureLlvmIntrinsicDecl(mctx, "llvm.frameaddress.p0", "declare ptr @llvm.frameaddress.p0(i32 immarg) nounwind readnone willreturn");
+        Some(emitAssign(fctx, "call ptr @llvm.frameaddress.p0(i32 0)"))
+    } else if (name == "__rtCompilerBarrier") {
+        emitLine(fctx, "call void asm sideeffect \"\", \"~{memory}\"()");
+        Some("0")
+    } else if (name == "__rtTargetOs") {
+        let code =
+            if (@gPortableSimd) -1
+            else if (mctx.mcTargetOs == "linux") 0
+            else if (mctx.mcTargetOs == "macos" || mctx.mcTargetOs == "darwin") 1
+            else if (mctx.mcTargetOs == "ios") 2
+            else if (mctx.mcTargetOs == "windows") 3
+            else -1;
+        Some(intToStr(code))
+    } else if (name == "__rtTargetArch") {
+        let code =
+            if (@gPortableSimd) -1
+            else if (mctx.mcTargetArch == "x86_64") 0
+            else if (mctx.mcTargetArch == "arm64") 1
+            else -1;
+        Some(intToStr(code))
+    } else None
 }
 
 def emitSimdSplatElem(fctx: FnEmitCtx, lanes: Int, elemLlvm: String, elemVal: String): String = {
@@ -872,7 +1055,9 @@ pub def tryEmitIntrinsic(
             else { let b = ea(1); ty + " " + a + ", " + ty + " " + b + ", " + ty + " " + ea(2) };
         Some(emitAssign(fctx, "call " + ty + " " + sym + "(" + callArgs + ")"))
     };
-    if (name == "$gs$contract_fail") {
+    if (strStartsWith(name, "__rt")) {
+        tryEmitRuntimeIntrinsic(hooks, mctx, fctx, name, args, retTy, locals)
+    } else if (name == "$gs$contract_fail") {
         emitLine(fctx, "call void @sdr_contract_fail_len(ptr " + ea(0) + ")");
         Some("0")
     } else if (name == "panic") {

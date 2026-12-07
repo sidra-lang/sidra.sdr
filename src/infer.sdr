@@ -40,18 +40,18 @@ use diag.{
     formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagGetFile, diagEmitWarn, diagWarnSeq, diagRestoreWarnSeq,
     diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings
 }
-use builtins.{isImpureContractPrim, isMutableAllocCallee, isCFnPtrTypedIntrinsic}
+use builtins.{isImpureContractPrim, isMutableAllocCallee, isCFnPtrTypedIntrinsic, isFreestandingMode}
 pub use infer.unify.{
     VariantInfo, MkVariantInfo,
     AdtInfo, MkAdtInfo,
     ConceptInfo, MkConceptInfo,
     InstanceInfo, MkInstanceInfo,
     InferOutput, MkInferOutput,
-    mangleType, applyExplicitSubst, buildPairMap, preludePrimSpecs,
+    mangleType, applyExplicitSubst, buildPairMap, preludePrimSpecs, runtimePrimSpecs,
     unwrapTransparentNewtype, findVariantByName,
     canonicalUnifyPath, cachedPkgPrefix
 }
-use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, TySubst, substGet, substInsert, substRemove, substHasNamedLeak, InferCtx, modulePrefixOf, TypeEnv, MkTypeEnv, envLookup, envExtend, envExtendMany, freshVar, freshModeVar, typeErr, typeErrHint, pitfallNameHint, applyExplicitSubstList, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkForm, unifyTypes, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, buildPreludeBaseMap, returnPatErr, unrollTyComp, peelTransparentNewtypeStep}
+use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, TySubst, substGet, substInsert, substRemove, substHasNamedLeak, InferCtx, modulePrefixOf, TypeEnv, MkTypeEnv, envLookup, envExtend, envExtendMany, freshVar, freshModeVar, typeErr, typeErrHint, pitfallNameHint, applyExplicitSubstList, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkForm, unifyTypes, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, buildPreludeBaseMapFor, returnPatErr, unrollTyComp, peelTransparentNewtypeStep}
 pub use infer.concepts.{
     decomposeAdtType, matchInstancePattern, matchInstancePatList, isConcreteTypeSend
 }
@@ -819,6 +819,8 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     "compile-time intrinsic '" + prettySymbolName(name) + "' cannot be used as a first-class value",
                     "call '" + prettySymbolName(name) + "(...)' directly"
                 ))
+            } else if (!isLocalShadow && !isTopShadow && !isFreestandingMode() && strStartsWith(name, "__rt")) {
+                Err(typeErrHint(sp, "internal runtime intrinsic '" + name + "' is restricted to '--freestanding' mode", "pass '--freestanding' when compiling runtime modules"))
             } else if (!isLocalShadow && !isTopShadow && !isStrictStdlibSpan(sp) && match stdlibOnlyIntrinsicHint(name) { Some(_) -> true, None -> false }) {
                 match stdlibOnlyIntrinsicHint(name) {
                     Some(h) -> Err(typeErrHint(sp, "internal primitive '" + name + "' is restricted to the standard library", h)),
@@ -1344,7 +1346,12 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             let ib0 = inferForm(ctx, env, base)?;
             let ib = zonkForm(ctx.subst, ib0);
             let resolvedBase = zonkType(ctx.subst, schemeBody(ib.ty));
-            match decomposeAdtType(ctx.adtReg, resolvedBase) {
+            let (isCellProj, targetStructTy) =
+                if (isFreestandingMode()) match resolvedBase {
+                    TyComp(TyCon("Cell"), innerTy) -> (true, zonkType(ctx.subst, innerTy)),
+                    _ -> (false, resolvedBase),
+                } else (false, resolvedBase);
+            match decomposeAdtType(ctx.adtReg, targetStructTy) {
                 Some((adtName, typeArgs)) -> match mapGet(ctx.adtReg, adtName) {
                     None -> Err(typeErr(sp, "Unknown struct type '" + adtName + "'")),
                     Some(ainfo) ->
@@ -1360,7 +1367,8 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                     Some(idx) -> {
                                         let sub = buildPairMap(ainfo.typeParams, typeArgs);
                                         let fty = zonkType(ctx.subst, applyExplicitSubst(unwrapOr(lookup(vinfo.fieldTypes, idx), TyVoid), sub));
-                                        Ok(MkForm { pos: sp, ty: ScmMono(fty), annot: f.annot, node: ExField(ib, fieldName) })
+                                        let resTy = if (isCellProj) TyComp(TyCon("Cell"), fty) else fty;
+                                        Ok(MkForm { pos: sp, ty: ScmMono(resTy), annot: f.annot, node: ExField(ib, fieldName) })
                                     },
                                 },
                             },
@@ -1828,9 +1836,16 @@ def checkWildFallback(ctx: InferCtx, matrix: List (List Pattern), restTys: List 
 def isSubstPtrSingleField(ts: List Type, sub: Map String Type): Bool = match ts {
     Cons(ft, Nil) -> match applyExplicitSubst(ft, sub) {
         TyCon("Ptr") -> true,
+        TyComp(TyCon("Cell"), _) -> isFreestandingMode(),
         _ -> false,
     },
     _ -> false,
+}
+
+def isPureNullaryEnumAdt(ai: AdtInfo): Bool = {
+    let nVars = listLen(ai.variants);
+    !ai.isCStruct && nVars >= 2 && nVars <= 256
+    && all(ai.variants, vi -> match vi.fieldTypes { Nil -> true, _ -> false })
 }
 
 def isNullNicheAdtType(adtReg: Map String AdtInfo, ty: Type): Bool = {
@@ -3174,6 +3189,7 @@ def cAbiSizeAlignRec(adtReg: Map String AdtInfo, rawTy: Type, visiting: List Str
                     },
                     _ -> (8, 8),
                 },
+                Some(ai) if (isFreestandingMode() && isPureNullaryEnumAdt(ai)) -> (4, 4),
                 _ -> (8, 8),
             },
         TyComp(TyCon("GCHandle"), _) -> (8, 8),
@@ -3203,12 +3219,14 @@ def checkCStructFieldType(ctx: InferCtx, rawTy: Type, visiting: List String, sp:
                     Cons(vi, Nil) -> checkCStructFieldList(ctx, vi.fieldTypes, Cons(n, visiting), sp, ownerName),
                     _ -> Ok(()),
                 },
+                Some(ai) if (isFreestandingMode() && isPureNullaryEnumAdt(ai)) -> Ok(()),
                 _ ->
                     if (isNullNicheAdtType(ctx.adtReg, ty)) Ok(())
                     else Err(formatSpanDiag("Type error", sp, "'extern data' '" + ownerName + "' field type '" + typeToString(rawTy) + "' is not a C ABI scalar, Ptr, or extern data")),
             },
         TyComp(TyCon("GCHandle"), _) -> Ok(()),
         TyComp(TyCon("CFnPtr"), _) -> Ok(()),
+        TyComp(TyCon("Cell"), _) if (isFreestandingMode()) -> Ok(()),
         _ ->
             if (isNullNicheAdtType(ctx.adtReg, ty)) Ok(())
             else Err(formatSpanDiag("Type error", sp, "'extern data' '" + ownerName + "' field type '" + typeToString(rawTy) + "' is not a valid C ABI type")),
@@ -3820,7 +3838,7 @@ def registerExternDef(ctx: InferCtx, baseMap: Map String Scheme, d: Def, scm: Sc
 
 def inferProgramOnceWithCache(rawDefs: List Def, ccOpt: Option CheckCacheCtx): Result InferOutput String = {
     let ctx = initInferCtx();
-    let baseMap = buildPreludeBaseMap();
+    let baseMap = buildPreludeBaseMapFor(isFreestandingMode());
 
     forEach(rawDefs, (d: Def) -> forEach(d.attrs, (a: DefAttr) -> match a {
         AttrDepWarn(sp, key, msg, hint) -> warnDeprecatedOnce(ctx, sp, key, msg, hint),

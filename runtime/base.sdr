@@ -1,0 +1,718 @@
+// Sidra Freestanding Base Runtime (`runtime/base.sdr`)
+//
+// Zero-GC, zero-C-preprocessor implementation of core runtime I/O, exact IEEE-754
+// float formatting, string comparison, panic/error reporting, and pointer conversion.
+// Compiled with `sidra --freestanding`.
+
+extern "sdr_sys_fd_write" def c_fd_write(fd: Int32, buf: Ptr, len: Int): Int
+extern "strlen" def c_strlen(s: Ptr): Int
+extern "strcmp" def c_strcmp(a: Ptr, b: Ptr): Int32
+extern "memcmp" def c_memcmp(a: Ptr, b: Ptr, n: Int): Int32
+extern "strtod" def c_strtod(s: Ptr, endptr: Option Ptr): Float
+extern "abort" def c_abort(): Void
+
+// Native Sidra String header: `{ i64 len, [len + 1 x i8] data }`.
+extern data LenStrHdr {
+    len: Int,
+}
+
+// ============================================================================
+// Low-Level Byte Buffer & FD Helpers (Zero Heap Allocation)
+// ============================================================================
+
+def bytePtrAt(p: Ptr, off: Int): Ptr = {
+    let base: Cell Char = __rtPtrToCell(p);
+    __rtCellToPtr(__rtIndex(base, off))
+}
+
+def bufSetByte(buf: Cell Char, idx: Int, b: Int): Void = {
+    __rtIndex(buf, idx) <- intToChar(b & 255)
+}
+
+def bufGetByte(buf: Cell Char, idx: Int): Int =
+    charToInt(@__rtIndex(buf, idx)) & 255
+
+def copyBytesToPtr(dst: Ptr, src: Cell Char, len: Int): Void = {
+    let dstCells: Cell Char = __rtPtrToCell(dst);
+    let i = cell 0;
+    while (@i < len) {
+        let k = @i;
+        __rtIndex(dstCells, k) <- @__rtIndex(src, k);
+        i <- k + 1
+    }
+}
+
+def writeByteFd(fd: Int32, b: Int): Void = {
+    let ch: Cell Char = __rtAlloca();
+    ch <- intToChar(b & 255);
+    let _ = c_fd_write(fd, __rtCellToPtr(ch), 1);
+    ()
+}
+
+def writeStrLitFd(fd: Int32, s: String): Void = {
+    let n = strLen(s);
+    if (n > 0) {
+        let tmp: Cell Char = __rtAllocaArray(128);
+        let pos = cell 0;
+        while (@pos < n) {
+            let p = @pos;
+            let rem = n - p;
+            let chunk = if (rem > 128) 128 else rem;
+            let j = cell 0;
+            while (@j < chunk) {
+                let jj = @j;
+                bufSetByte(tmp, jj, strByteAt(s, p + jj));
+                j <- jj + 1
+            };
+            let _ = c_fd_write(fd, __rtCellToPtr(tmp), chunk);
+            pos <- p + chunk
+        }
+    }
+}
+
+def writeI64Fd(fd: Int32, n: Int): Void = {
+    let buf: Cell Char = __rtAllocaArray(32);
+    let end = 32;
+    let pos = cell end;
+    if (n == 0) {
+        pos <- @pos - 1;
+        bufSetByte(buf, @pos, 48)
+    } else {
+        let isNeg = n < 0;
+        // Work with negative magnitudes so INT64_MIN (-9223372036854775808) never overflows.
+        let v = cell (if (isNeg) n else 0 - n);
+        while (@v != 0) {
+            let cur = @v;
+            let q = cur / 10;
+            let rem = cur - q * 10;
+            let digit = if (rem < 0) 0 - rem else rem;
+            pos <- @pos - 1;
+            bufSetByte(buf, @pos, 48 + digit);
+            v <- q
+        };
+        if (isNeg) {
+            pos <- @pos - 1;
+            bufSetByte(buf, @pos, 45)
+        }
+    };
+    let start = @pos;
+    let _ = c_fd_write(fd, __rtCellToPtr(__rtIndex(buf, start)), end - start);
+    ()
+}
+
+def writeCStrFd(fd: Int32, pOpt: Option Ptr, fallback: String): Void = match pOpt {
+    Some(p) -> {
+        let n = c_strlen(p);
+        if (n > 0) {
+            let _ = c_fd_write(fd, p, n);
+            ()
+        }
+    },
+    None -> writeStrLitFd(fd, fallback),
+}
+
+def writeLenStrStderr(prefix: String, msgOpt: Option (Cell LenStrHdr), fallback: String): Void = {
+    writeStrLitFd(2i32, prefix);
+    match msgOpt {
+        Some(hdr) -> {
+            let n = @hdr.len;
+            if (n > 0) {
+                let _ = c_fd_write(2i32, bytePtrAt(__rtCellToPtr(hdr), 8), n);
+                ()
+            }
+        },
+        None -> writeStrLitFd(2i32, fallback),
+    };
+    writeByteFd(2i32, 10)
+}
+
+// ============================================================================
+// Exact IEEE-754 Float Formatting (Stack-Allocated BigUint, Zero Allocation)
+// ============================================================================
+
+def clz64(v: Int): Int = {
+    let x = cell v;
+    let n = cell 0;
+    if ((@x & (-4294967296)) == 0) { n <- @n + 32; x <- @x << 32 };
+    if ((@x & (-281474976710656)) == 0) { n <- @n + 16; x <- @x << 16 };
+    if ((@x & (-72057594037927936)) == 0) { n <- @n + 8; x <- @x << 8 };
+    if ((@x & (-1152921504606846976)) == 0) { n <- @n + 4; x <- @x << 4 };
+    if ((@x & (-4611686018427387904)) == 0) { n <- @n + 2; x <- @x << 2 };
+    if (@x >= 0) { n <- @n + 1 };
+    @n
+}
+
+def limbGet(limbs: Cell Int32, idx: Int): Int =
+    i32ToInt(@__rtIndex(limbs, idx)) & 4294967295
+
+def limbSet(limbs: Cell Int32, idx: Int, val: Int): Void = {
+    __rtIndex(limbs, idx) <- intToI32(val & 4294967295)
+}
+
+def bigTrim(limbs: Cell Int32, len: Int): Int = {
+    let n = cell len;
+    while (@n > 0 && limbGet(limbs, @n - 1) == 0) {
+        n <- @n - 1
+    };
+    @n
+}
+
+def bigSetU64(limbs: Cell Int32, v: Int): Int = {
+    let lo = v & 4294967295;
+    let hi = (v >>> 32) & 4294967295;
+    if (hi != 0) {
+        limbSet(limbs, 0, lo);
+        limbSet(limbs, 1, hi);
+        2
+    } else if (lo != 0) {
+        limbSet(limbs, 0, lo);
+        1
+    } else 0
+}
+
+def bigCopy(dst: Cell Int32, src: Cell Int32, len: Int): Int = {
+    let i = cell 0;
+    while (@i < len) {
+        let k = @i;
+        __rtIndex(dst, k) <- @__rtIndex(src, k);
+        i <- k + 1
+    };
+    len
+}
+
+def bigCmp(a: Cell Int32, alen: Int, b: Cell Int32, blen: Int): Int =
+    if (alen != blen) (if (alen < blen) -1 else 1)
+    else {
+        let i = cell (alen - 1);
+        let res = cell 0;
+        while (@i >= 0 && @res == 0) {
+            let k = @i;
+            let av = limbGet(a, k);
+            let bv = limbGet(b, k);
+            if (av != bv) {
+                res <- if (av < bv) -1 else 1
+            };
+            i <- k - 1
+        };
+        @res
+    }
+
+def bigShl(limbs: Cell Int32, len: Int, shift: Int): Int =
+    if (len == 0 || shift <= 0) len
+    else {
+        let words = shift >> 5;
+        let bits = shift & 31;
+        let outLen = cell (len + words);
+        if (bits == 0) {
+            let i = cell (len - 1);
+            while (@i >= 0) {
+                let k = @i;
+                limbSet(limbs, k + words, limbGet(limbs, k));
+                i <- k - 1
+            }
+        } else {
+            let carry = cell 0;
+            let inv = 32 - bits;
+            let i = cell (len - 1);
+            let top = limbGet(limbs, len - 1) >>> inv;
+            if (top != 0) {
+                limbSet(limbs, len + words, top);
+                outLen <- len + words + 1
+            };
+            while (@i >= 0) {
+                let k = @i;
+                let cur = limbGet(limbs, k);
+                let prev = if (k > 0) (limbGet(limbs, k - 1) >>> inv) else 0;
+                limbSet(limbs, k + words, ((cur << bits) | prev) & 4294967295);
+                carry <- 0;
+                i <- k - 1
+            }
+        };
+        let z = cell 0;
+        while (@z < words) {
+            let k = @z;
+            limbSet(limbs, k, 0);
+            z <- k + 1
+        };
+        bigTrim(limbs, @outLen)
+    }
+
+def bigMulU32(limbs: Cell Int32, len: Int, m: Int): Int =
+    if (len == 0 || m == 0) 0
+    else {
+        let carry = cell 0;
+        let i = cell 0;
+        while (@i < len) {
+            let k = @i;
+            let prod = limbGet(limbs, k) * m + @carry;
+            limbSet(limbs, k, prod & 4294967295);
+            carry <- prod >>> 32;
+            i <- k + 1
+        };
+        if (@carry != 0) {
+            limbSet(limbs, len, @carry);
+            len + 1
+        } else len
+    }
+
+def bigMulPow10(limbs: Cell Int32, len: Int, exp10: Int): Int = {
+    let curLen = cell len;
+    let rem = cell exp10;
+    while (@rem >= 9) {
+        curLen <- bigMulU32(limbs, @curLen, 1000000000);
+        rem <- @rem - 9
+    };
+    while (@rem > 0) {
+        curLen <- bigMulU32(limbs, @curLen, 10);
+        rem <- @rem - 1
+    };
+    @curLen
+}
+
+// Computes `a = a - b` assuming `a >= b`. Returns trimmed length of `a`.
+def bigSubInPlace(a: Cell Int32, alen: Int, b: Cell Int32, blen: Int): Int = {
+    let borrow = cell 0;
+    let i = cell 0;
+    while (@i < alen) {
+        let k = @i;
+        let av = limbGet(a, k);
+        let bv = if (k < blen) limbGet(b, k) else 0;
+        let diff = av - bv - @borrow;
+        if (diff < 0) {
+            limbSet(a, k, diff + 4294967296);
+            borrow <- 1
+        } else {
+            limbSet(a, k, diff);
+            borrow <- 0
+        };
+        i <- k + 1
+    };
+    bigTrim(a, alen)
+}
+
+// Formats a finite non-zero IEEE-754 double using exact C `%.*g` rules
+// (round-half-to-even with `prec` significant digits). Writes NUL-terminated ASCII
+// into `dst` (capacity >= 64) and returns byte count excluding NUL.
+def fmtFloatG(f: Float, prec: Int, dst: Cell Char): Int = {
+    let rawBits = floatToBits64(f);
+    let isNeg = (rawBits >>> 63) != 0;
+    let absBits = rawBits & 9223372036854775807;
+    let rawExp = (absBits >>> 52) & 2047;
+    let rawFrac = absBits & 4503599627370495;
+    let m = if (rawExp == 0) rawFrac else (rawFrac | 4503599627370496);
+    let e2 = if (rawExp == 0) -1074 else (rawExp - 1075);
+
+    // Estimate k = floor(log10(|f|)) within +/-1 using integer arithmetic.
+    let bitLen = 63 - clz64(m);
+    let log2Approx = e2 + bitLen;
+    let k = cell ((log2Approx * 78913) >> 18);
+
+    // 44 u32 limbs = 1408 bits (worst-case 5e-324 uses ~1130 bits).
+    let num: Cell Int32 = __rtAllocaArray(44);
+    let den: Cell Int32 = __rtAllocaArray(44);
+    let den10: Cell Int32 = __rtAllocaArray(44);
+
+    let numLen = cell bigSetU64(num, m);
+    let denLen = cell bigSetU64(den, 1);
+
+    if (e2 >= 0) {
+        numLen <- bigShl(num, @numLen, e2)
+    } else {
+        denLen <- bigShl(den, @denLen, 0 - e2)
+    };
+
+    let initK = @k;
+    if (initK > 0) {
+        denLen <- bigMulPow10(den, @denLen, initK)
+    } else if (initK < 0) {
+        numLen <- bigMulPow10(num, @numLen, 0 - initK)
+    };
+
+    // Normalize so that 1 <= num / den < 10.
+    let den10Len = cell bigCopy(den10, den, @denLen);
+    den10Len <- bigMulU32(den10, @den10Len, 10);
+    while (bigCmp(num, @numLen, den10, @den10Len) >= 0) {
+        denLen <- bigMulU32(den, @denLen, 10);
+        den10Len <- bigMulU32(den10, @den10Len, 10);
+        k <- @k + 1
+    };
+    while (bigCmp(num, @numLen, den, @denLen) < 0) {
+        numLen <- bigMulU32(num, @numLen, 10);
+        k <- @k - 1
+    };
+
+    // Extract `prec` decimal digits by repeated subtraction.
+    let digits: Cell Int32 = __rtAllocaArray(24);
+    let di = cell 0;
+    while (@di < prec) {
+        let idx = @di;
+        let dig = cell 0;
+        while (bigCmp(num, @numLen, den, @denLen) >= 0) {
+            numLen <- bigSubInPlace(num, @numLen, den, @denLen);
+            dig <- @dig + 1
+        };
+        __rtIndex(digits, idx) <- intToI32(@dig);
+        if (idx + 1 < prec) {
+            numLen <- bigMulU32(num, @numLen, 10)
+        };
+        di <- idx + 1
+    };
+
+    // Round half-to-even based on remaining fraction `num / den`.
+    numLen <- bigShl(num, @numLen, 1);
+    let rcmp = bigCmp(num, @numLen, den, @denLen);
+    let lastDig = i32ToInt(@__rtIndex(digits, prec - 1));
+    if (rcmp > 0 || (rcmp == 0 && (lastDig & 1) == 1)) {
+        let carry = cell 1;
+        let ri = cell (prec - 1);
+        while (@ri >= 0 && @carry != 0) {
+            let idx = @ri;
+            let nv = i32ToInt(@__rtIndex(digits, idx)) + @carry;
+            if (nv >= 10) {
+                __rtIndex(digits, idx) <- 0i32;
+                carry <- 1
+            } else {
+                __rtIndex(digits, idx) <- intToI32(nv);
+                carry <- 0
+            };
+            ri <- idx - 1
+        };
+        if (@carry != 0) {
+            __rtIndex(digits, 0) <- 1i32;
+            let zi = cell 1;
+            while (@zi < prec) {
+                let z = @zi;
+                __rtIndex(digits, z) <- 0i32;
+                zi <- z + 1
+            };
+            k <- @k + 1
+        }
+    };
+
+    // Trim trailing zeros for `%g` formatting.
+    let sigLen = cell prec;
+    while (@sigLen > 1 && i32ToInt(@__rtIndex(digits, @sigLen - 1)) == 0) {
+        sigLen <- @sigLen - 1
+    };
+    let slen = @sigLen;
+    let exp10 = @k;
+
+    let out = cell 0;
+    if (isNeg) {
+        bufSetByte(dst, @out, 45);
+        out <- @out + 1
+    };
+
+    if (exp10 < -4 || exp10 >= prec) {
+        // Scientific notation: d0[.d1...]e[+-]dd[d]
+        bufSetByte(dst, @out, 48 + i32ToInt(@__rtIndex(digits, 0)));
+        out <- @out + 1;
+        if (slen > 1) {
+            bufSetByte(dst, @out, 46);
+            out <- @out + 1;
+            let j = cell 1;
+            while (@j < slen) {
+                let jj = @j;
+                bufSetByte(dst, @out, 48 + i32ToInt(@__rtIndex(digits, jj)));
+                out <- @out + 1;
+                j <- jj + 1
+            }
+        };
+        bufSetByte(dst, @out, 101);
+        out <- @out + 1;
+        let absExp = if (exp10 < 0) {
+            bufSetByte(dst, @out, 45);
+            out <- @out + 1;
+            0 - exp10
+        } else {
+            bufSetByte(dst, @out, 43);
+            out <- @out + 1;
+            exp10
+        };
+        if (absExp >= 100) {
+            let h = absExp / 100;
+            let rem2 = absExp - h * 100;
+            let t = rem2 / 10;
+            let u = rem2 - t * 10;
+            bufSetByte(dst, @out, 48 + h);
+            bufSetByte(dst, @out + 1, 48 + t);
+            bufSetByte(dst, @out + 2, 48 + u);
+            out <- @out + 3
+        } else {
+            let t = absExp / 10;
+            let u = absExp - t * 10;
+            bufSetByte(dst, @out, 48 + t);
+            bufSetByte(dst, @out + 1, 48 + u);
+            out <- @out + 2
+        }
+    } else if (exp10 >= 0) {
+        // Fixed notation >= 1.0
+        let intDigits = exp10 + 1;
+        let j = cell 0;
+        while (@j < intDigits) {
+            let jj = @j;
+            let d = if (jj < slen) i32ToInt(@__rtIndex(digits, jj)) else 0;
+            bufSetByte(dst, @out, 48 + d);
+            out <- @out + 1;
+            j <- jj + 1
+        };
+        if (slen > intDigits) {
+            bufSetByte(dst, @out, 46);
+            out <- @out + 1;
+            let fj = cell intDigits;
+            while (@fj < slen) {
+                let k2 = @fj;
+                bufSetByte(dst, @out, 48 + i32ToInt(@__rtIndex(digits, k2)));
+                out <- @out + 1;
+                fj <- k2 + 1
+            }
+        }
+    } else {
+        // Fixed notation 0.0...d
+        bufSetByte(dst, @out, 48);
+        bufSetByte(dst, @out + 1, 46);
+        out <- @out + 2;
+        let leadZeros = 0 - exp10 - 1;
+        let zj = cell 0;
+        while (@zj < leadZeros) {
+            bufSetByte(dst, @out, 48);
+            out <- @out + 1;
+            zj <- @zj + 1
+        };
+        let dj = cell 0;
+        while (@dj < slen) {
+            let k3 = @dj;
+            bufSetByte(dst, @out, 48 + i32ToInt(@__rtIndex(digits, k3)));
+            out <- @out + 1;
+            dj <- k3 + 1
+        }
+    };
+    bufSetByte(dst, @out, 0);
+    @out
+}
+
+def copyLitToPtr(dst: Ptr, cap: Int, s: String): Int32 = {
+    let slen = strLen(s);
+    let outN = if (slen > cap) cap else slen;
+    let dstCells: Cell Char = __rtPtrToCell(dst);
+    let i = cell 0;
+    while (@i < outN) {
+        let k = @i;
+        bufSetByte(dstCells, k, strByteAt(s, k));
+        i <- k + 1
+    };
+    intToI32(outN)
+}
+
+// ============================================================================
+// Exported C ABI Runtime Entrypoints (100% Parity with `runtime/base.c`)
+// ============================================================================
+
+pub extern "printLn" def rt_printLn(s: Option Ptr, fv: Option Ptr): Void = {
+    let _ = fv;
+    match s {
+        Some(p) -> {
+            let n = c_strlen(p);
+            if (n > 0) {
+                let _ = c_fd_write(1i32, p, n);
+                ()
+            }
+        },
+        None -> (),
+    };
+    writeByteFd(1i32, 10)
+}
+
+pub extern "sdr_print_ln" def rt_sdr_print_ln(s: Option (Cell LenStrHdr), fv: Option Ptr): Void = {
+    let _ = fv;
+    match s {
+        Some(hdr) -> {
+            let n = @hdr.len;
+            if (n > 0) {
+                let _ = c_fd_write(1i32, bytePtrAt(__rtCellToPtr(hdr), 8), n);
+                ()
+            }
+        },
+        None -> (),
+    };
+    writeByteFd(1i32, 10)
+}
+
+pub extern "putChar" def rt_putChar(c: Char, fv: Option Ptr): Void = {
+    let _ = fv;
+    writeByteFd(1i32, charToInt(c))
+}
+
+pub extern "putNumber" def rt_putNumber(n: Int, fv: Option Ptr): Void = {
+    let _ = fv;
+    writeI64Fd(1i32, n)
+}
+
+pub extern "putFloat" def rt_putFloat(f: Float, fv: Option Ptr): Void = {
+    let _ = fv;
+    let bits = floatToBits64(f);
+    let expMask = 9218868437227405312;
+    let fracMask = 4503599627370495;
+    let absMask = 9223372036854775807;
+    if ((bits & expMask) == expMask) {
+        if ((bits & fracMask) != 0) writeStrLitFd(1i32, "nan")
+        else if ((bits >>> 63) != 0) writeStrLitFd(1i32, "-inf")
+        else writeStrLitFd(1i32, "inf")
+    } else if ((bits & absMask) == 0) {
+        if ((bits >>> 63) != 0) writeStrLitFd(1i32, "-0")
+        else writeStrLitFd(1i32, "0")
+    } else {
+        let tmp: Cell Char = __rtAllocaArray(64);
+        let n = fmtFloatG(f, 6, tmp);
+        let _ = c_fd_write(1i32, __rtCellToPtr(tmp), n);
+        ()
+    }
+}
+
+pub extern "putF32" def rt_putF32(f: Float32, fv: Option Ptr): Void =
+    rt_putFloat(f32ToFloat(f), fv)
+
+pub extern "sdr_fmt_f64" def rt_sdr_fmt_f64(f: Float, bufOpt: Option Ptr, cap32: Int32): Int32 = {
+    let cap = i32ToInt(cap32);
+    match bufOpt {
+        None -> 0i32,
+        Some(buf) ->
+            if (cap <= 0) 0i32
+            else {
+                let bits = floatToBits64(f);
+                let expMask = 9218868437227405312;
+                let fracMask = 4503599627370495;
+                let absMask = 9223372036854775807;
+                if ((bits & expMask) == expMask) {
+                    if ((bits & fracMask) != 0) copyLitToPtr(buf, cap, "NaN")
+                    else if ((bits >>> 63) != 0) copyLitToPtr(buf, cap, "-inf")
+                    else copyLitToPtr(buf, cap, "inf")
+                } else if ((bits & absMask) == 0) {
+                    if ((bits >>> 63) != 0) copyLitToPtr(buf, cap, "-0.0")
+                    else copyLitToPtr(buf, cap, "0.0")
+                } else {
+                    let tmp: Cell Char = __rtAllocaArray(64);
+                    let n = cell fmtFloatG(f, 15, tmp);
+                    if (@n <= 0 || c_strtod(__rtCellToPtr(tmp), None) != f) {
+                        n <- fmtFloatG(f, 17, tmp)
+                    };
+                    let len = @n;
+                    if (len <= 0) 0i32
+                    else {
+                        let hasDotOrExp = cell false;
+                        let i = cell 0;
+                        while (@i < len && !@hasDotOrExp) {
+                            let c = bufGetByte(tmp, @i);
+                            if (c == 46 || c == 101 || c == 69) {
+                                hasDotOrExp <- true
+                            };
+                            i <- @i + 1
+                        };
+                        let finalLen =
+                            if (!@hasDotOrExp && len + 2 < 64) {
+                                bufSetByte(tmp, len, 46);
+                                bufSetByte(tmp, len + 1, 48);
+                                bufSetByte(tmp, len + 2, 0);
+                                len + 2
+                            } else len;
+                        let outN = if (finalLen > cap) cap else finalLen;
+                        copyBytesToPtr(buf, tmp, outN);
+                        intToI32(outN)
+                    }
+                }
+            },
+    }
+}
+
+pub extern "sdr_str_cmp" def rt_sdr_str_cmp(aOpt: Option Ptr, bOpt: Option Ptr): Int32 = match (aOpt, bOpt) {
+    (None, None) -> 0i32,
+    (None, Some(_)) -> -1i32,
+    (Some(_), None) -> 1i32,
+    (Some(a), Some(b)) ->
+        if (__rtPtrToInt(a) == __rtPtrToInt(b)) 0i32
+        else {
+            let r = i32ToInt(c_strcmp(a, b));
+            if (r < 0) -1i32 else if (r > 0) 1i32 else 0i32
+        },
+}
+
+pub extern "sdr_str_cmp_len" def rt_sdr_str_cmp_len(
+    aOpt: Option (Cell LenStrHdr),
+    bOpt: Option (Cell LenStrHdr)
+): Int32 = match (aOpt, bOpt) {
+    (None, None) -> 0i32,
+    (None, Some(_)) -> -1i32,
+    (Some(_), None) -> 1i32,
+    (Some(ha), Some(hb)) -> {
+        let pa = __rtCellToPtr(ha);
+        let pb = __rtCellToPtr(hb);
+        if (__rtPtrToInt(pa) == __rtPtrToInt(pb)) 0i32
+        else {
+            let la0 = @ha.len;
+            let lb0 = @hb.len;
+            let la = if (la0 < 0) 0 else la0;
+            let lb = if (lb0 < 0) 0 else lb0;
+            let minLen = if (la < lb) la else lb;
+            let cmp = if (minLen > 0) i32ToInt(c_memcmp(bytePtrAt(pa, 8), bytePtrAt(pb, 8), minLen)) else 0;
+            if (cmp != 0) (if (cmp < 0) -1i32 else 1i32)
+            else if (la < lb) -1i32
+            else if (la > lb) 1i32
+            else 0i32
+        }
+    },
+}
+
+pub extern "sdr_match_fail" def rt_sdr_match_fail(): Void = {
+    writeStrLitFd(2i32, "Runtime error: non-exhaustive pattern match failed\n");
+    c_abort()
+}
+
+pub extern "sdr_bounds_fail64" def rt_sdr_bounds_fail64(idx: Int, len: Int): Void = {
+    writeStrLitFd(2i32, "Runtime error: array index ");
+    writeI64Fd(2i32, idx);
+    writeStrLitFd(2i32, " out of bounds (length ");
+    writeI64Fd(2i32, len);
+    writeStrLitFd(2i32, ")\n");
+    c_abort()
+}
+
+pub extern "sdr_div_zero_fail" def rt_sdr_div_zero_fail(): Void = {
+    writeStrLitFd(2i32, "Runtime error: integer division or remainder by zero\n");
+    c_abort()
+}
+
+pub extern "sdr_contract_fail" def rt_sdr_contract_fail(msg: Option Ptr): Void = {
+    writeStrLitFd(2i32, "Contract error: ");
+    writeCStrFd(2i32, msg, "assertion failed");
+    writeByteFd(2i32, 10);
+    c_abort()
+}
+
+pub extern "sdr_contract_fail_len" def rt_sdr_contract_fail_len(msg: Option (Cell LenStrHdr)): Void = {
+    writeLenStrStderr("Contract error: ", msg, "assertion failed");
+    c_abort()
+}
+
+pub extern "sdr_panic" def rt_sdr_panic(msg: Option Ptr): Void = {
+    writeStrLitFd(2i32, "Panic: ");
+    writeCStrFd(2i32, msg, "explicit panic");
+    writeByteFd(2i32, 10);
+    c_abort()
+}
+
+pub extern "sdr_panic_len" def rt_sdr_panic_len(msg: Option (Cell LenStrHdr)): Void = {
+    writeLenStrStderr("Panic: ", msg, "explicit panic");
+    c_abort()
+}
+
+pub extern "sdr_ptr_from_int" def rt_sdr_ptr_from_int(addr: Int): Option Ptr =
+    if (addr == 0) None else Some(__rtIntToPtr(addr))
+
+pub extern "sdr_main_report_err" def rt_sdr_main_report_err(msg: Option Ptr): Void = {
+    writeStrLitFd(2i32, "error: ");
+    writeCStrFd(2i32, msg, "main returned Err");
+    writeByteFd(2i32, 10)
+}
+
+pub extern "sdr_main_report_err_len" def rt_sdr_main_report_err_len(msg: Option (Cell LenStrHdr)): Void =
+    writeLenStrStderr("error: ", msg, "main returned Err")

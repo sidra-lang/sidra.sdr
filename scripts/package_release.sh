@@ -124,7 +124,8 @@ if [ "${PACKAGE_DARWIN_X86_64:-0}" = "1" ] && [ "$OS_NAME" = "darwin" ] && [ "$A
     rm -rf "$X64_DIR"
     mkdir -p "$X64_DIR"
 
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/base.c -o "$X64_DIR/base.o" &
+    "$PKG_BIN" --freestanding -e runtime/base.sdr -o "$X64_DIR/base.ll"
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wno-override-module -x ir -c "$X64_DIR/base.ll" -o "$X64_DIR/base.o" &
     p1=$!
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_sys.c -o "$X64_DIR/sdr_sys.o" &
     p2=$!

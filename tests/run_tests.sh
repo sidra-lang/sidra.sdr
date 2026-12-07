@@ -23121,5 +23121,162 @@ fi
 echo "PASS [p42_incremental_sdri_and_crosswt]: .sdri per-module check, dev CGU fast-path, racy-mtime guard, soundness & cross-worktree cache verified"
 PASS=$((PASS + 1))
 
+# 89. Freestanding runtime mode (`--freestanding`), `Cell S` projection, `__rt*` intrinsics & pure Sidra `runtime/base.sdr`
+T89_DIR="$TMP_DIR/t89_freestanding"
+mkdir -p "$T89_DIR"
+
+# 89a. Positive E2E: extern data + Cell.field + Option(Cell) NULL niche + Concept intrusive list + atomics on unboxed enum + global/TLS/alloca/index
+cat > "$T89_DIR/rt_mod.sdr" << 'EOF'
+data SchedState { ThrRunning, ThrParked, ThrIdle }
+
+extern data NodeHdr {
+    next: Option (Cell Node),
+    prev: Option (Cell Node),
+}
+
+extern data Node {
+    hdr: NodeHdr,
+    val: Int,
+    state: SchedState,
+}
+
+concept IntrusiveNode a {
+    def nodeNext(p: Cell a): Cell (Option (Cell a)),
+    def nodePrev(p: Cell a): Cell (Option (Cell a)),
+}
+
+instance IntrusiveNode Node {
+    def nodeNext(p: Cell Node) = p.hdr.next
+    def nodePrev(p: Cell Node) = p.hdr.prev
+}
+
+def (IntrusiveNode a) => listPushFront(head: Cell (Option (Cell a)), node: Cell a): Void = {
+    let old = @head;
+    nodeNext(node) <- old;
+    nodePrev(node) <- None;
+    match old {
+        Some(h) -> nodePrev(h) <- Some(node),
+        None -> (),
+    };
+    head <- Some(node)
+}
+
+def (IntrusiveNode a) => listPopFront(head: Cell (Option (Cell a))): Option (Cell a) = {
+    let h = (@head)?;
+    let nxt = @nodeNext(h);
+    head <- nxt;
+    match nxt {
+        Some(n) -> nodePrev(n) <- None,
+        None -> (),
+    };
+    nodeNext(h) <- None;
+    Some(h)
+}
+
+def gCounter(): Cell Int = __rtGlobal("__t89_global_cnt")
+def tlsAcc(): Cell Int = __rtTls("__t89_tls_acc")
+def gHead(): Cell (Option (Cell Node)) = __rtGlobal("__t89_list_head")
+
+pub extern "t89_run_suite" def t89_run_suite(): Int = {
+    let nodes: Cell Node = __rtAllocaArray(2);
+    let n0 = __rtIndex(nodes, 0);
+    let n1 = __rtIndex(nodes, 1);
+    n0.val <- 10;
+    n0.state <- ThrRunning;
+    n1.val <- 32;
+    n1.state <- ThrRunning;
+
+    let head = gHead();
+    // Global zeroinitializer starts as NULL -> Option(Cell Node) None!
+    let initiallyNone = match @head { None -> 1, Some(_) -> 0 };
+    listPushFront(head, n0);
+    listPushFront(head, n1);
+
+    let casOk1 = __rtAtomicCas(n1.state, ThrRunning, ThrParked, 4, 0);
+    let casFail = __rtAtomicCas(n1.state, ThrRunning, ThrIdle, 4, 0);
+    let stScore = match __rtAtomicLoad(n1.state, 1) {
+        ThrParked -> 100,
+        _ -> 0,
+    };
+    __rtAtomicStore(gCounter(), 5, 2);
+    let prev = __rtAtomicFetchAdd(gCounter(), 7, 4);
+    __rtAtomicFence(4);
+    tlsAcc() <- prev + @gCounter();
+
+    let p1 = match listPopFront(head) { Some(p) -> @p.val, None -> -1000 };
+    let p2 = match listPopFront(head) { Some(p) -> @p.val, None -> -1000 };
+    let p3 = match listPopFront(head) { Some(_) -> -1000, None -> 1 };
+
+    let sz = __rtSizeOf(n0);
+    let fa = __rtPtrToInt(__rtFrameAddr());
+    __rtCompilerBarrier();
+    let ok = __rtExpect(casOk1 && !casFail && sz >= 24 && fa != 0, true);
+    (if (ok) 1000 else 0) + initiallyNone + stScore + @tlsAcc() + p1 + p2 + p3
+}
+EOF
+
+cat > "$T89_DIR/driver.sdr" << 'EOF'
+use std.str.intToStr
+extern "t89_run_suite" def t89_run_suite(): Int
+def main(): Void = printLn(intToStr(t89_run_suite()))
+EOF
+
+"$SIDRA_BIN" check --freestanding "$T89_DIR/rt_mod.sdr" >/dev/null
+"$SIDRA_BIN" --freestanding -e "$T89_DIR/rt_mod.sdr" -o "$T89_DIR/rt_mod.ll"
+"$SIDRA_BIN" -e "$T89_DIR/driver.sdr" -o "$T89_DIR/driver.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$T89_DIR/rt_mod.ll" -x ir "$T89_DIR/driver.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
+    -o "$T89_DIR/t89_app$EXE_EXT"
+# 1000 (ok) + 1 (initiallyNone) + 100 (ThrParked) + 17 (prev 5 + counter 12) + 32 (n1) + 10 (n0) + 1 (empty) = 1161
+assert_eq "t89_freestanding_e2e" "1161" "$("$T89_DIR/t89_app$EXE_EXT")"
+
+# 89b. Negative: `__rt*` intrinsic rejected outside `--freestanding`
+cat > "$T89_DIR/neg_rt_user.sdr" << 'EOF'
+def main(): Void = {
+    let g: Cell Int = __rtGlobal("__bad_sym");
+    let _ = @g;
+    ()
+}
+EOF
+set +e
+T89_NEG1="$("$SIDRA_BIN" check "$T89_DIR/neg_rt_user.sdr" 2>&1)"
+T89_NEG1_RC=$?
+set -e
+if [ "$T89_NEG1_RC" -eq 0 ] || ! printf '%s' "$T89_NEG1" | grep -q "restricted to '--freestanding' mode"; then
+    echo "FAIL [t89_neg_rt_user]: expected freestanding gate error, got rc=$T89_NEG1_RC: $T89_NEG1" >&2
+    exit 1
+fi
+
+# 89c. Negative: `Cell S` `.field` projection rejected outside `--freestanding`
+cat > "$T89_DIR/neg_cell_proj.sdr" << 'EOF'
+extern data Pair { a: Int, b: Int }
+def bad(p: Cell Pair): Int = @p.a
+def main(): Void = ()
+EOF
+set +e
+T89_NEG2="$("$SIDRA_BIN" check "$T89_DIR/neg_cell_proj.sdr" 2>&1)"
+T89_NEG2_RC=$?
+set -e
+if [ "$T89_NEG2_RC" -eq 0 ]; then
+    echo "FAIL [t89_neg_cell_proj]: expected Cell.field rejection outside --freestanding" >&2
+    exit 1
+fi
+
+# 89d. Negative: implicit GC allocation rejected inside `--freestanding`
+cat > "$T89_DIR/neg_gc_alloc.sdr" << 'EOF'
+pub extern "t89_bad_alloc" def t89_bad_alloc(x: Int): Cell Int = cell x
+EOF
+set +e
+T89_NEG3="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_gc_alloc.sdr" -o "$T89_DIR/neg_gc_alloc.ll" 2>&1)"
+T89_NEG3_RC=$?
+set -e
+if [ "$T89_NEG3_RC" -eq 0 ] || ! printf '%s' "$T89_NEG3" | grep -q "freestanding compilation failed"; then
+    echo "FAIL [t89_neg_gc_alloc]: expected freestanding no-GC error, got rc=$T89_NEG3_RC: $T89_NEG3" >&2
+    exit 1
+fi
+
+echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
