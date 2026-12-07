@@ -26491,6 +26491,49 @@ for dup_name in r6_duplicate_def r6_duplicate_same_type; do
     assert_eq "t91o_${dup_name}_json_parity" "$T91O_J1" "$T91O_J4"
 done
 
+# 91p. POSIX worker thread >= 8 MiB stack size parity:
+#   (1) spawned Task with deep non-tail recursion (>512 KiB stack usage) must succeed on macOS/POSIX,
+#   (2) parallel Core lowering (`parLowerTopForms`) on a deeply nested AST expression must match j=1 without SIGBUS.
+cat > "$T91_DIR/worker_deep_stack.sdr" << 'EOF'
+use std.str.intToStr
+use std.conc.{spawn, await}
+def deepNonTail(n: Int): Int =
+    if (n <= 0) 0
+    else {
+        let a = n + 1;
+        let b = n + 2;
+        let c = n + 3;
+        let d = n + 4;
+        let r = deepNonTail(n - 1);
+        if (a + b + c + d > 0) r + 1 else r
+    }
+def main(): Void = {
+    let t = spawn(() -> deepNonTail(12000));
+    printLn(intToStr(await(t)))
+}
+EOF
+T91P_BIN="$T91_DIR/worker_deep_stack_bin"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T91_DIR/worker_deep_stack.sdr" -o "$T91P_BIN"
+T91P_RUN="$("$T91P_BIN")"
+assert_eq "t91p_spawn_deep_stack" "12000" "$T91P_RUN"
+
+python3 - "$T91_DIR/par_deep_ast.sdr" << 'PYEOF'
+import sys
+with open(sys.argv[1], "w") as f:
+    f.write("use std.str.intToStr\n")
+    for i in range(70):
+        f.write(f"def helper{i}(x: Int): Int = x + {i}\n")
+    # Unannotated return skips parallel infer and directly exercises parLowerTopForms worker stack
+    f.write("def deepExpr(x: Int) = " + " + ".join(["x"] * 2000) + "\n")
+    f.write("def main(): Void = printLn(intToStr(deepExpr(1) + helper0(0)))\n")
+PYEOF
+SIDRA_JOBS=1 "$SIDRA_BIN" -e --dev --no-cache "$T91_DIR/par_deep_ast.sdr" > "$T91_DIR/par_deep_ast_j1.ll"
+SIDRA_JOBS=4 "$SIDRA_BIN" -e --dev --no-cache "$T91_DIR/par_deep_ast.sdr" > "$T91_DIR/par_deep_ast_j4.ll"
+if ! cmp -s "$T91_DIR/par_deep_ast_j1.ll" "$T91_DIR/par_deep_ast_j4.ll"; then
+    echo "FAIL [t91p_par_deep_ast_ir]: deep AST --dev IR diverged between j=1 and j=4" >&2
+    exit 1
+fi
+
 echo "PASS [p44_parallel_infer_core_escape]: byte-identical IR, deterministic warnings/errors, forward/self placeholder, late named-tyvar parity, warm cache, occurs-check & rigid soundness verified"
 PASS=$((PASS + 1))
 

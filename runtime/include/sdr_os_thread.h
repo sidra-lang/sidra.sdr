@@ -289,6 +289,16 @@ static inline int sdr_thread_create(sdr_thread_t *out, void *(*fn)(void *), void
     pthread_t tid;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
+    {
+        /* Match Windows (8 MiB reservation) and Linux glibc main-thread default:
+         * macOS/iOS default pthread stack is only 512 KiB (musl 128 KiB), which
+         * causes SIGBUS on deep recursive AST lowering or user tasks in workers. */
+        size_t cur_stack = 0;
+        const size_t min_stack = (size_t)8u * 1024u * 1024u;
+        if (pthread_attr_getstacksize(&attr, &cur_stack) != 0 || cur_stack < min_stack) {
+            (void)pthread_attr_setstacksize(&attr, min_stack);
+        }
+    }
     if (detached) {
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     }
