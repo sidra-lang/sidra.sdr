@@ -24155,6 +24155,99 @@ if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r20_fwd_let_helper_send_bad.sdr"
     exit 1
 fi
 
+# Case R21: Mode-var aliasing (`(.$m1) -> (.$m2)` narrowing to `(.$m1) -> (.$m1)`) and mode-ADT
+# (`Job .$m` narrowing to `Job $Local`) through a forward `let` must update `cleanBase` and re-verify callers.
+cat > "$T89_ROOT/p43_r21_alias_bad.sdr" << 'EOF'
+def (Send a) => requireSend(x: a): a = x
+def helper: (Int -> Bool) -> (Int -> Bool) = x -> { let bounce = z -> later(z); bounce(x) }
+def later(x) = x
+def main(): Void = {
+    let c = cell 0;
+    let dirty = (n: Int) -> { c <- n; n == 0 };
+    let _ = requireSend(helper(dirty));
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r21_alias_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r21_alias_bad]: expected mode-var aliasing through forward let to reject non-Send closure at caller" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r21_alias_clean.sdr" << 'EOF'
+def (Send a) => requireSend(x: a): a = x
+def helper: (Int -> Bool) -> (Int -> Bool) = x -> { let bounce = z -> later(z); bounce(x) }
+def later(x) = x
+def main(): Void = {
+    let clean = (n: Int) -> n == 0;
+    let g = requireSend(helper(clean));
+    printLn(if (g(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r21_alias_clean$EXE_EXT" "$T89_ROOT/p43_r21_alias_clean.sdr"
+assert_eq "p43_r21_alias_clean_native" "ok" "$("$T89_ROOT/p43_r21_alias_clean$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r21_boxed_bad.sdr" << 'EOF'
+data Job { Job { run: Int -> Bool } }
+def (Send a) => requireSend(x: a): a = x
+def helper: Job -> Job = x -> { let bounce = z -> later(z); bounce(x) }
+def later(x) = { let c = cell 0; Job { run: n -> { c <- n; n == 0 } } }
+def main(): Void = {
+    let _ = requireSend(helper(Job { run: n -> n == 0 }));
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r21_boxed_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r21_boxed_bad]: expected mode-ADT narrowing through forward let to reject non-Send Job at caller" >&2
+    exit 1
+fi
+
+cat > "$T89_ROOT/p43_r21_boxed_clean.sdr" << 'EOF'
+data Job { Job { run: Int -> Bool } }
+def (Send a) => requireSend(x: a): a = x
+def helper: Job -> Job = x -> { let bounce = z -> later(z); bounce(x) }
+def later(x) = Job { run: n -> n == 0 }
+def main(): Void = {
+    let j = requireSend(helper(Job { run: n -> n == 0 }));
+    printLn(if (j.run(0)) "ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r21_boxed_clean$EXE_EXT" "$T89_ROOT/p43_r21_boxed_clean.sdr"
+assert_eq "p43_r21_boxed_clean_native" "ok" "$("$T89_ROOT/p43_r21_boxed_clean$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r21_plain_cast_bad.sdr" << 'EOF'
+def helper: a -> a = x -> { let bounce = z -> later(z); bounce(x) }
+def later(x) = 42
+def main(): Void = printLn(if (helper(true)) "yes" else "no")
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r21_plain_cast_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p43_r21_plain_cast_bad]: expected plain-annotated helper narrowing to Int -> Int to reject Bool argument at caller" >&2
+    exit 1
+fi
+
+# Case R21b: Independent defs in `recheckLetFwdDefsWithCleanUnann` must each get an isolated
+# TySubst so neither `$rig_chk_*` nor plain-annotated raw `a` bindings leak between siblings.
+cat > "$T89_ROOT/p43_r21_rigreuse.sdr" << 'EOF'
+concept Fd k a | k -> a { def proj(x: k): a }
+instance Fd Int Int { def proj(n) = n }
+def (Fd k a, Fd k Int) => castAt(key: k, x: a): Int = { let wrap = y -> later(y); let _ = wrap(1); x }
+def (Eq k, Eq a) => ident(key: k, x: a): a = { let wrap = y -> other(y); let _ = wrap(true); x }
+def later(x) = x
+def other(x) = x
+def main(): Void = printLn(if (castAt(1, 2) == 2 && ident(1, true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r21_rigreuse$EXE_EXT" "$T89_ROOT/p43_r21_rigreuse.sdr"
+assert_eq "p43_r21_rigreuse_native" "ok" "$("$T89_ROOT/p43_r21_rigreuse$EXE_EXT")"
+
+cat > "$T89_ROOT/p43_r21_plain_reuse.sdr" << 'EOF'
+def first: a -> a = x -> { let bounce = z -> laterInt(z); bounce(x) }
+def second(x: a): a = { let bounce = z -> laterId(z); bounce(x) }
+def laterInt(x) = 42
+def laterId(x) = x
+def main(): Void = printLn(if (first(1) == 42 && second(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_r21_plain_reuse$EXE_EXT" "$T89_ROOT/p43_r21_plain_reuse.sdr"
+assert_eq "p43_r21_plain_reuse_native" "ok" "$("$T89_ROOT/p43_r21_plain_reuse$EXE_EXT")"
+
 echo "PASS [p43_tyfresh_pass6_symid]: TyFresh(Int) unification/occurs-check/mode-ADT instances, O(N) Pass 6 forward-unann, SymId concept index, deprecated dispatch & IR determinism verified"
 PASS=$((PASS + 1))
 
