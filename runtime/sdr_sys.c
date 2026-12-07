@@ -2095,14 +2095,14 @@ void sdr_os_gc_compile_defaults(
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
-               "runtime/gc.sdr u16 byte-pair accessors require little-endian host");
+               "runtime/src/rt_core.sdr u16 byte-pair accessors require little-endian host");
 #endif
-_Static_assert(sizeof(bool) == 1, "runtime/gc.sdr assumes 1-byte C bool");
+_Static_assert(sizeof(bool) == 1, "runtime/src/rt_core.sdr assumes 1-byte C bool");
 _Static_assert(sizeof(jmp_buf) >= 6u * sizeof(uintptr_t) && sizeof(jmp_buf) <= 512u,
                "jmp_buf must fit in gc_thread_t.safepoint_regs[512]");
 _Static_assert(GC_SCHED_STATE_RUNNING == 0 && GC_SCHED_STATE_BLOCKED == 1 &&
                GC_SCHED_STATE_PARKED  == 2 && GC_SCHED_STATE_IDLE    == 3,
-               "GC_SCHED_STATE_* must match runtime/gc_aux.sdr");
+               "GC_SCHED_STATE_* must match runtime/src/rt_core.sdr");
 _Static_assert(offsetof(gc_page_t, next) == 0 && offsetof(gc_page_t, prev) == 8 &&
                offsetof(gc_page_t, free_cache) == 16 && offsetof(gc_page_t, base) == 24 &&
                offsetof(gc_page_t, sweep_gen) == 32 && offsetof(gc_page_t, slot_size) == 36 &&
@@ -2111,19 +2111,19 @@ _Static_assert(offsetof(gc_page_t, next) == 0 && offsetof(gc_page_t, prev) == 8 
                offsetof(gc_page_t, size_class) == 45 && offsetof(gc_page_t, list_kind) == 46 &&
                offsetof(gc_page_t, is_noscan) == 47 && offsetof(gc_page_t, alloc_bits) == 48 &&
                offsetof(gc_page_t, mark_bits) == 176 && sizeof(gc_page_t) == 304,
-               "gc_page_t layout must match runtime/gc.sdr");
+               "gc_page_t layout must match runtime/src/rt_core.sdr");
 _Static_assert(offsetof(gc_chunk_t, next) == 0 && offsetof(gc_chunk_t, base) == 8 &&
                offsetof(gc_chunk_t, raw_base) == 16 && offsetof(gc_chunk_t, first_data_page) == 24 &&
                offsetof(gc_chunk_t, pages) == 32 &&
                ((sizeof(gc_chunk_t) + GC_PAGE_SIZE - 1u) >> GC_PAGE_SHIFT) == 5u,
-               "gc_chunk_t layout must match runtime/gc.sdr");
+               "gc_chunk_t layout must match runtime/src/rt_core.sdr");
 _Static_assert(offsetof(gc_large_t, next) == 0 && offsetof(gc_large_t, prev) == 8 &&
                offsetof(gc_large_t, map_size) == 16 && offsetof(gc_large_t, payload_words) == 24 &&
                offsetof(gc_large_t, payload_ptr) == 32 && offsetof(gc_large_t, cards) == 40 &&
                offsetof(gc_large_t, card_count) == 48 && offsetof(gc_large_t, card_queued) == 56 &&
                offsetof(gc_large_t, card_all_dirty) == 57 && offsetof(gc_large_t, marked) == 58 &&
                sizeof(gc_large_t) == 64,
-               "gc_large_t layout must match runtime/gc.sdr");
+               "gc_large_t layout must match runtime/src/rt_core.sdr");
 _Static_assert(GC_NUM_CLASSES == 31u, "inline noscan slab assumes noscan buckets start at index 31");
 
 extern _Thread_local void *__sdr_tls_thread;
