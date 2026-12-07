@@ -13,7 +13,13 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
 use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{isDigitByte, isIdentContByte, isSpaceByte}
 use std.str.{strStartsWith, strEndsWith, strContains, strIndexOfByte, strSplitChar, strJoin, intToStr, parseInt}
-use std.sha256.{sha256Hex, sha256New, sha256Update, sha256UpdateByte, sha256FinishHex}
+use fast_hash.{
+    fastHash128Hex, fastHash128PairHex, fastHash128PairPrefix24, fastHash128FileBinary,
+    statCacheInit, statCacheFlush, statCacheRecordContentHash,
+    statCachedFileHash128, statCachedFileHash128Binary,
+    setActiveCacheWorktreeRoot, normalizePathForCacheKey, expandPathFromCacheKey,
+    encodeWarningForCache, decodeWarningFromCache
+}
 use std.conc.{
     MVar, spawn, waitAll, numCpu,
     atomicNew, atomicLoad, atomicStore,
@@ -38,7 +44,7 @@ use ast.{
     addUniqueStr, sortUniqueStrings, TyVoid, TyCon, TyComp, ItForm
 }
 use loader.{
-    PkgSpec, MkPkgSpec, loaderHasOverlays, loaderFilePkgOwner, loaderNegativeProbes,
+    PkgSpec, MkPkgSpec, loaderHasOverlays, loaderFilePkgOwner, loaderNegativeProbes, loaderLastSnapMeta,
     loadSingleSourceProgramWithPkgsNamed, loadBuiltinStdlibProgram, loadProjectProgramWithPkgs
 }
 use stdlib_bundle.builtinModuleSource
@@ -46,7 +52,19 @@ use infer.{inferProgram, inferProgramForCheck, InferOutput, CheckCacheCtx, MkChe
 use build_cache.{
     CachedBuildDef, formAllSpansAllowed, writeBuildCacheFile, tryReadBuildCacheFile,
     writeRootPubSigs, tryReadRootPubSigs,
-    computeProgramIfaceFp, computePkgEnvFp, pkgHasExternalRef, hashQualifiedDefsForFile, tryReadCguRef, writeCguRef
+    computeProgramIfaceFp, computePkgEnvFp, pkgHasExternalRef, hashQualifiedDefsForFile,
+    tryReadCguRef, writeCguRef, setCguCachedPkgPrefix
+}
+use sdri_cache.{
+    SdriModEntry, SdriSnapshot, SdriInferHit,
+    writeSdriSnapshot, tryReadSdriSnapshot, buildSdriSnapshotFromRun,
+    updateSdriSnapshotAfterHit, tryIncrementalSdriInfer
+}
+use dev_cgu_cache.{
+    DevCguBucketEntry, DevCguSnapshot, DevFastPlan, DevFastZeroEdit, DevFastDirtyBucket,
+    devBucketCorePath, writeDevBucketCoreFile,
+    buildDevCguSnapshot, writeDevCguSnapshot, tryReadDevCguSnapshot,
+    tryPrepareIncrementalDevBuild, updateDevCguSnapshotAfterHit
 }
 use unique_container.optimizeUniqueContainers
 use core.CoreProgram
@@ -759,7 +777,7 @@ def loadEntryProgramDefs(
     rootSpec: PkgSpec,
     extSpecs: List PkgSpec,
     libPaths: List String
-) =
+): Result (List ast.Def) String =
     if (useProjectLoader) {
         loadProjectProgramWithPkgs(entryFile, rootSpec, extSpecs, libPaths)
     } else {
@@ -804,11 +822,11 @@ def compileWithPkgSpecsToIrDebug(
 def gSdrmetaTmpSeq: Cell Int = cell 0
 
 def sdrmetaCacheDir(): String =
-    pathJoin(pathJoin(defaultGlobalCacheDir(), "proj"), "sdrmeta")
+    pathJoin(pathJoin(defaultBuildCacheDir(), "proj"), "sdrmeta")
 
 def sdrmetaCompilerFingerprint(): String = {
     let exeP = match exePath() { Some(p) -> p, None -> argAt(0) };
-    "sdrmeta-v3|" + exeP + "|" + intToStr(fileSizeOrNeg(exeP)) + "|" + intToStr(fileMtimeOrNeg(exeP)) + "|" + fileIdentityOrEmpty(exeP)
+    "sdrmeta-v4|" + exeP + "|" + intToStr(fileSizeOrNeg(exeP)) + "|" + intToStr(fileMtimeOrNeg(exeP)) + "|" + fileIdentityOrEmpty(exeP)
 }
 
 def sdrmetaBadLineField(s: String): Bool = {
@@ -863,10 +881,13 @@ def pushLenStrList(b: std.bytes.Bytes, xs: List String): Void = {
     bytesPushByte(b, 93)
 }
 
-def serializeCheckPkgSpec(b: std.bytes.Bytes, p: PkgSpec): Void = {
+def serializeCheckPkgSpec(b: std.bytes.Bytes, p: PkgSpec, normPaths: Bool, cPkgPfx: String): Void = {
     pushLenStr(b, p.pkgId);
     pushLenStr(b, p.pkgName);
-    pushLenStrList(b, p.srcRoots);
+    let normRoots =
+        if (normPaths) listMap(p.srcRoots, sr -> normalizePathForCacheKey(sr, cPkgPfx))
+        else p.srcRoots;
+    pushLenStrList(b, normRoots);
     bytesPushStr(b, intToStr(listLen(p.deps)));
     bytesPushByte(b, 91);
     forEach(p.deps, entry -> {
@@ -899,18 +920,22 @@ def computeCheckCacheKey(
     extSpecs: List PkgSpec,
     libPaths: List String
 ): String = {
+    let cPkgPfx = cachedPkgPrefix();
     let b = bytesNew();
-    pushLenStr(b, "sdrmeta-check-v3");
+    pushLenStr(b, "sdrmeta-check-v4");
     pushLenStr(b, sdrmetaCompilerFingerprint());
-    pushLenStr(b, cachedPkgPrefix());
-    pushLenStr(b, absPath("."));
+    pushLenStr(b, if (useProjLoader) "$cachep" else cPkgPfx);
+    pushLenStr(b, if (useProjLoader) "$wt" else absPath("."));
     pushLenStr(b, modeTag);
-    pushLenStr(b, entryLabel);
+    pushLenStr(b, if (useProjLoader) normalizePathForCacheKey(entryLabel, cPkgPfx) else entryLabel);
     pushLenStr(b, if (useProjLoader) "1" else "0");
     pushLenStr(b, @gContractMode);
-    pushLenStrList(b, libPaths);
+    let normLibs =
+        if (useProjLoader) listMap(libPaths, lp -> normalizePathForCacheKey(lp, cPkgPfx))
+        else libPaths;
+    pushLenStrList(b, normLibs);
     pushLenStrList(b, sortedMods);
-    serializeCheckPkgSpec(b, rootSpec);
+    serializeCheckPkgSpec(b, rootSpec, useProjLoader, cPkgPfx);
     if (useProjLoader) {
         pushLenStrList(b, discoverPkgModKeysPerRoot(rootSpec))
     } else {
@@ -919,11 +944,11 @@ def computeCheckCacheKey(
     bytesPushStr(b, intToStr(listLen(extSpecs)));
     bytesPushByte(b, 91);
     forEach(extSpecs, (ep: PkgSpec) -> {
-        serializeCheckPkgSpec(b, ep);
+        serializeCheckPkgSpec(b, ep, useProjLoader, cPkgPfx);
         pushLenStrList(b, discoverPkgModKeysPerRoot(ep))
     });
     bytesPushByte(b, 93);
-    sha256Hex(bytesToString(b))
+    fastHash128Hex(bytesToString(b))
 }
 
 def parseNonNegInt(s: String): Option Int = match parseInt(s) {
@@ -941,18 +966,19 @@ def splitHeaderAndBody(raw: String): Option (String, String) =
     }
 
 def checkSdrmetaPayloadSha(chkKey: String, fCntStr: String, nCntStr: String, wCntStr: String, body: String): String =
-    sha256Hex("sdrmeta-check-v3\t" + chkKey + "\t" + fCntStr + "\t" + nCntStr + "\t" + wCntStr + "\n" + body)
+    fastHash128PairHex("sdrmeta-check-v4\t" + chkKey + "\t" + fCntStr + "\t" + nCntStr + "\t" + wCntStr + "\n", body)
 
-def tryReadCheckSdrmeta(cachePath: String, expectedKey: String): Option (List String) =
+def tryReadCheckSdrmeta(cachePath: String, expectedKey: String, useProjLoader: Bool): Option (List String) =
     match readFile(cachePath) {
         Err(_) -> None,
         Ok(raw) -> match splitHeaderAndBody(raw) {
             None -> None,
             Some((hdr, body)) -> match splitTabFields(hdr) {
-                Cons("#sdrmeta-check-v3", Cons(keyGot, Cons(payloadSha, Cons(fCntStr, Cons(nCntStr, Cons(wCntStr, Nil))))))
-                    if (keyGot == expectedKey && strLen(payloadSha) == 64 && checkSdrmetaPayloadSha(keyGot, fCntStr, nCntStr, wCntStr, body) == payloadSha) ->
+                Cons("#sdrmeta-check-v4", Cons(keyGot, Cons(payloadSha, Cons(fCntStr, Cons(nCntStr, Cons(wCntStr, Nil))))))
+                    if (keyGot == expectedKey && strLen(payloadSha) == 32 && checkSdrmetaPayloadSha(keyGot, fCntStr, nCntStr, wCntStr, body) == payloadSha) ->
                     match (parseNonNegInt(fCntStr), parseNonNegInt(nCntStr), parseNonNegInt(wCntStr)) {
                         (Some(fCnt), Some(nCnt), Some(wCnt)) -> {
+                            let cPkgPfx = cachedPkgPrefix();
                             let cur = cell (if (strLen(body) == 0) Nil else strSplitChar(body, '\n'));
                             let ok = cell true;
                             let fi = cell 0;
@@ -961,14 +987,19 @@ def tryReadCheckSdrmeta(cachePath: String, expectedKey: String): Option (List St
                                     Cons(ln, tl) -> {
                                         cur <- tl;
                                         match splitTabFields(ln) {
-                                            Cons("F", Cons(expSha, Cons(expCanon, Cons(fpath, Nil))))
-                                                if (strLen(expSha) == 64 && strLen(expCanon) > 0 && strLen(fpath) > 0) ->
-                                                if (canonicalUnifyPath(fpath) != expCanon) {
+                                            Cons("F", Cons(expSha, Cons(expCanonRaw, Cons(fpathRaw, Nil))))
+                                                if (strLen(expSha) == 32 && strLen(expCanonRaw) > 0 && strLen(fpathRaw) > 0) -> {
+                                                let fpath = if (useProjLoader) expandPathFromCacheKey(fpathRaw, cPkgPfx) else fpathRaw;
+                                                let gotCanonNorm =
+                                                    if (useProjLoader) normalizePathForCacheKey(canonicalUnifyPath(fpath), cPkgPfx)
+                                                    else canonicalUnifyPath(fpath);
+                                                if (gotCanonNorm != expCanonRaw) {
                                                     ok <- false
-                                                } else match readFile(fpath) {
-                                                    Ok(bytes) if (sha256Hex(bytes) == expSha) -> (),
+                                                } else match statCachedFileHash128(fpath, true) {
+                                                    Some(h) if (h == expSha) -> (),
                                                     _ -> ok <- false,
-                                                },
+                                                }
+                                            },
                                             _ -> ok <- false,
                                         }
                                     },
@@ -982,8 +1013,10 @@ def tryReadCheckSdrmeta(cachePath: String, expectedKey: String): Option (List St
                                     Cons(ln, tl) -> {
                                         cur <- tl;
                                         match splitTabFields(ln) {
-                                            Cons("N", Cons(npath, Nil)) if (strLen(npath) > 0) ->
-                                                if (fileExists(npath)) { ok <- false },
+                                            Cons("N", Cons(npathRaw, Nil)) if (strLen(npathRaw) > 0) -> {
+                                                let npath = if (useProjLoader) expandPathFromCacheKey(npathRaw, cPkgPfx) else npathRaw;
+                                                if (fileExists(npath)) { ok <- false }
+                                            },
                                             _ -> ok <- false,
                                         }
                                     },
@@ -1000,7 +1033,7 @@ def tryReadCheckSdrmeta(cachePath: String, expectedKey: String): Option (List St
                                         if (strStartsWith(ln, "W\t")) {
                                             let jtxt = strSlice(ln, 2, strLen(ln));
                                             match jsonParse(jtxt) {
-                                                Ok(VStr(w)) -> warnsRev <- Cons(w, @warnsRev),
+                                                Ok(VStr(w)) -> warnsRev <- Cons(if (useProjLoader) decodeWarningFromCache(w) else w, @warnsRev),
                                                 _ -> ok <- false,
                                             }
                                         } else {
@@ -1025,7 +1058,8 @@ def tryReadCheckSdrmeta(cachePath: String, expectedKey: String): Option (List St
         },
     }
 
-def writeCheckSdrmeta(cachePath: String, chkKey: String, skipSyntheticRootFid: Bool, postWarns: List String): Void = {
+def writeCheckSdrmeta(cachePath: String, chkKey: String, skipSyntheticRootFid: Bool, useProjLoader: Bool, postWarns: List String): Void = {
+    let cPkgPfx = cachedPkgPrefix();
     let seenFiles: Map String Bool = mapNew();
     let filesRev: Cell (List (String, String, String)) = cell Nil;
     let canCache = cell true;
@@ -1038,16 +1072,22 @@ def writeCheckSdrmeta(cachePath: String, chkKey: String, skipSyntheticRootFid: B
         let isSyntheticMultiRoot = skipSyntheticRootFid && fid == 1;
         if (!sf.sfIsBuiltinStdlib && !isSyntheticMultiRoot) {
             let canon = canonicalUnifyPath(sf.sfPath);
-            if (sdrmetaBadLineField(sf.sfPath) || sdrmetaBadLineField(canon) || !fileExists(sf.sfPath)) {
+            let storedPath = if (useProjLoader) normalizePathForCacheKey(sf.sfPath, cPkgPfx) else sf.sfPath;
+            let storedCanon = if (useProjLoader) normalizePathForCacheKey(canon, cPkgPfx) else canon;
+            if (sdrmetaBadLineField(storedPath) || sdrmetaBadLineField(storedCanon) || !fileExists(sf.sfPath)) {
                 canCache <- false
             } else if (!mapContains(seenFiles, sf.sfPath)) {
                 mapInsert(seenFiles, sf.sfPath, true);
-                filesRev <- Cons((sha256Hex(sf.sfContent), canon, sf.sfPath), @filesRev)
+                let h = fastHash128Hex(sf.sfContent);
+                statCacheRecordContentHash(sf.sfPath, canon, h, true);
+                filesRev <- Cons((h, storedCanon, storedPath), @filesRev)
             }
         };
         ri <- @ri + 1
     };
-    let negProbes = sortUniqueStrings(loaderNegativeProbes());
+    let negProbes = sortUniqueStrings(
+        listMap(loaderNegativeProbes(), np -> if (useProjLoader) normalizePathForCacheKey(np, cPkgPfx) else np)
+    );
     forEach(negProbes, np -> if (sdrmetaBadLineField(np)) { canCache <- false });
     let fileList = listRev(@filesRev);
     // File-entry checks must always record at least one verified source file
@@ -1070,8 +1110,9 @@ def writeCheckSdrmeta(cachePath: String, chkKey: String, skipSyntheticRootFid: B
             bytesPushByte(bodyBuf, 10)
         });
         forEach(postWarns, w -> {
+            let encW = if (useProjLoader) encodeWarningForCache(w) else w;
             bytesPushStr(bodyBuf, "W\t");
-            bytesPushStr(bodyBuf, jsonStringify(VStr(w)));
+            bytesPushStr(bodyBuf, jsonStringify(VStr(encW)));
             bytesPushByte(bodyBuf, 10)
         });
         let body = bytesToString(bodyBuf);
@@ -1079,14 +1120,14 @@ def writeCheckSdrmeta(cachePath: String, chkKey: String, skipSyntheticRootFid: B
         let nCntStr = intToStr(listLen(negProbes));
         let wCntStr = intToStr(listLen(postWarns));
         let payloadSha = checkSdrmetaPayloadSha(chkKey, fCntStr, nCntStr, wCntStr, body);
-        let hdr = "#sdrmeta-check-v3\t" + chkKey + "\t" + payloadSha + "\t"
+        let hdr = "#sdrmeta-check-v4\t" + chkKey + "\t" + payloadSha + "\t"
             + fCntStr + "\t" + nCntStr + "\t" + wCntStr + "\n";
         writeFileAtomicQuiet(cachePath, hdr + body)
     }
 }
 
 def pkgSdrmetaPayloadSha(pkgHash: String, cCleanStr: String, defCntStr: String, body: String): String =
-    sha256Hex("sdrmeta-pkg-v3\t" + pkgHash + "\t" + cCleanStr + "\t" + defCntStr + "\n" + body)
+    fastHash128PairHex("sdrmeta-pkg-v4\t" + pkgHash + "\t" + cCleanStr + "\t" + defCntStr + "\n", body)
 
 def parseJsonStringList(jtxt: String): Option (List String) = match jsonParse(jtxt) {
     Ok(VArr(items)) -> {
@@ -1107,8 +1148,8 @@ def tryReadPkgSdrmeta(cachePath: String, expectedHash: String): Option (Bool, Li
         Ok(raw) -> match splitHeaderAndBody(raw) {
             None -> None,
             Some((hdr, body)) -> match splitTabFields(hdr) {
-                Cons("#sdrmeta-pkg-v3", Cons(hashGot, Cons(payloadSha, Cons(cCleanStr, Cons(defCntStr, Nil)))))
-                    if (hashGot == expectedHash && strLen(payloadSha) == 64 && (cCleanStr == "0" || cCleanStr == "1") && pkgSdrmetaPayloadSha(hashGot, cCleanStr, defCntStr, body) == payloadSha) ->
+                Cons("#sdrmeta-pkg-v4", Cons(hashGot, Cons(payloadSha, Cons(cCleanStr, Cons(defCntStr, Nil)))))
+                    if (hashGot == expectedHash && strLen(payloadSha) == 32 && (cCleanStr == "0" || cCleanStr == "1") && pkgSdrmetaPayloadSha(hashGot, cCleanStr, defCntStr, body) == payloadSha) ->
                     match parseNonNegInt(defCntStr) {
                         Some(defCnt) -> {
                             let cur = cell (if (strLen(body) == 0) Nil else strSplitChar(body, '\n'));
@@ -1174,7 +1215,7 @@ def writePkgSdrmeta(
         let cCleanStr = if (conceptClean) "1" else "0";
         let defCntStr = intToStr(listLen(sortedDefs));
         let payloadSha = pkgSdrmetaPayloadSha(pkgHash, cCleanStr, defCntStr, body);
-        let hdr = "#sdrmeta-pkg-v3\t" + pkgHash + "\t" + payloadSha + "\t"
+        let hdr = "#sdrmeta-pkg-v4\t" + pkgHash + "\t" + payloadSha + "\t"
             + cCleanStr + "\t" + defCntStr + "\n";
         writeFileAtomicQuiet(cachePath, hdr + body)
     }
@@ -1212,13 +1253,13 @@ def computeDepClosureHashRec(
                     if (!@ok) None
                     else {
                         let b = bytesNew();
-                        pushLenStr(b, "sdrmeta-pkg-v2|dep");
+                        pushLenStr(b, "sdrmeta-pkg-v4|dep");
                         pushLenStr(b, compilerFp);
                         pushLenStr(b, instFp);
                         pushLenStr(b, builtinHash);
                         pushLenStr(b, selfH);
                         pushLenStrList(b, sortUniqueStrings(@depHashesRev));
-                        let ch = sha256Hex(bytesToString(b));
+                        let ch = fastHash128Hex(bytesToString(b));
                         mapInsert(memo, pid, ch);
                         Some(ch)
                     }
@@ -1274,7 +1315,73 @@ def checkPkgUnannClosureRec(
             },
     }
 
-def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCache: Bool): Result Void String =
+def writeCheckSdrmetaFromSdri(cachePath: String, chkKey: String, snap: SdriSnapshot, useProjLoader: Bool, postWarns: List String): Void = {
+    let filesRev: Cell (List (String, String, String)) = cell Nil;
+    let canCache = cell true;
+    forEach(snap.ssMods, (m: SdriModEntry) -> if (@canCache && !m.smIsBuiltin && !m.smIsSynthetic) {
+        if (sdrmetaBadLineField(m.smFileRelPath) || sdrmetaBadLineField(m.smCanonNorm)) {
+            canCache <- false
+        } else {
+            filesRev <- Cons((m.smContentHash, m.smCanonNorm, m.smFileRelPath), @filesRev)
+        }
+    });
+    forEach(snap.ssNegProbes, np -> if (sdrmetaBadLineField(np)) { canCache <- false });
+    let fileList = listRev(@filesRev);
+    if (@canCache) {
+        let bodyBuf = bytesNew();
+        forEach(fileList, entry -> {
+            let (sha, canon, fp) = entry;
+            bytesPushStr(bodyBuf, "F\t");
+            bytesPushStr(bodyBuf, sha);
+            bytesPushByte(bodyBuf, 9);
+            bytesPushStr(bodyBuf, canon);
+            bytesPushByte(bodyBuf, 9);
+            bytesPushStr(bodyBuf, fp);
+            bytesPushByte(bodyBuf, 10)
+        });
+        forEach(snap.ssNegProbes, np -> {
+            bytesPushStr(bodyBuf, "N\t");
+            bytesPushStr(bodyBuf, np);
+            bytesPushByte(bodyBuf, 10)
+        });
+        forEach(postWarns, w -> {
+            let encW = if (useProjLoader) encodeWarningForCache(w) else w;
+            bytesPushStr(bodyBuf, "W\t");
+            bytesPushStr(bodyBuf, jsonStringify(VStr(encW)));
+            bytesPushByte(bodyBuf, 10)
+        });
+        let body = bytesToString(bodyBuf);
+        let fCntStr = intToStr(listLen(fileList));
+        let nCntStr = intToStr(listLen(snap.ssNegProbes));
+        let wCntStr = intToStr(listLen(postWarns));
+        let payloadSha = checkSdrmetaPayloadSha(chkKey, fCntStr, nCntStr, wCntStr, body);
+        let hdr = "#sdrmeta-check-v4\t" + chkKey + "\t" + payloadSha + "\t"
+            + fCntStr + "\t" + nCntStr + "\t" + wCntStr + "\n";
+        writeFileAtomicQuiet(cachePath, hdr + body)
+    }
+}
+
+def sdriCachePathForKey(chkKey: String): String =
+    pathJoin(pathJoin(defaultBuildCacheDir(), "proj"), pathJoin("sdri", "sdri_" + strSlice(chkKey, 0, 24) + ".sdri"))
+
+def gLastCheckSnapTainted: Cell (Map String Bool) = cell mapNew()
+def gLastCheckSnapImpure: Cell (Map String Bool) = cell mapNew()
+def gLastCheckSnapPubSigs: Cell (Map Int (List (String, String))) = cell mapNew()
+def gLastCheckSnapPurity: Cell (Map String (Bool, List String)) = cell mapNew()
+def gLastCheckSnapSchemes: Cell (Map String ast.Scheme) = cell mapNew()
+def gLastCheckSnapValid: Cell Bool = cell false
+
+def gLastBuildSnapTainted: Cell (Map String Bool) = cell mapNew()
+def gLastBuildSnapImpure: Cell (Map String Bool) = cell mapNew()
+def gLastBuildSnapPubSigs: Cell (Map Int (List (String, String))) = cell mapNew()
+def gLastBuildSnapPurity: Cell (Map String (Bool, List String)) = cell mapNew()
+def gLastBuildSnapSchemes: Cell (Map String ast.Scheme) = cell mapNew()
+def gLastBuildSnapValid: Cell Bool = cell false
+def gLastBuildRawDefs: Cell (Option (List ast.Def)) = cell None
+def gLastEmittedCguBuckets: Cell (List (String, String)) = cell Nil
+
+def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCache: Bool): Result Void String = {
+    gLastCheckSnapValid <- false;
     if (!useCache || defsHaveConcSink(rawDefs)) {
         match getEnv("SIDRA_CACHE_STATS") {
             Some("1") -> if (useCache) eprintLn("[sidra-cache] check=miss meta_pkg_hit=0 meta_pkg_miss=0 conc_bypass=1"),
@@ -1312,12 +1419,18 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
                     Some(c) -> c,
                     None -> { let c = cell Nil; mapInsert(pkgFileHashes, ptag, c); c },
                 };
+                let cPkgPfx = cachedPkgPrefix();
                 let canonPath = if (sf.sfIsBuiltinStdlib) sf.sfPath else canonicalUnifyPath(sf.sfPath);
-                let isCachedPkg = if (sf.sfIsBuiltinStdlib) "B" else if (strStartsWith(canonPath, cachedPkgPrefix())) "C" else "L";
-                hCell <- Cons(isCachedPkg + ":" + sf.sfPath + "|" + canonPath + "=" + sha256Hex(sf.sfContent), @hCell)
+                let isCachedPkg = if (sf.sfIsBuiltinStdlib) "B" else if (strStartsWith(canonPath, cPkgPfx)) "C" else "L";
+                let normPath = if (sf.sfIsBuiltinStdlib) sf.sfPath else normalizePathForCacheKey(sf.sfPath, cPkgPfx);
+                let normCanon = if (sf.sfIsBuiltinStdlib) sf.sfPath else normalizePathForCacheKey(canonPath, cPkgPfx);
+                let cHash = fastHash128Hex(sf.sfContent);
+                if (!sf.sfIsBuiltinStdlib) statCacheRecordContentHash(sf.sfPath, canonPath, cHash, true);
+                hCell <- Cons(isCachedPkg + ":" + normPath + "|" + normCanon + "=" + cHash, @hCell)
             };
             fi <- @fi + 1
         };
+        let cPkgPfx2 = cachedPkgPrefix();
         let specById: Map String PkgSpec = mapNew();
         let selfHashes: Map String String = mapNew();
         forEach(extSpecs, (ep: PkgSpec) -> if (ep.pkgId != "") {
@@ -1325,9 +1438,9 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
             match mapGet(pkgFileHashes, ep.pkgId) {
                 Some(hc) -> {
                     let b = bytesNew();
-                    serializeCheckPkgSpec(b, ep);
+                    serializeCheckPkgSpec(b, ep, true, cPkgPfx2);
                     pushLenStrList(b, sortUniqueStrings(@hc));
-                    mapInsert(selfHashes, ep.pkgId, sha256Hex(bytesToString(b)))
+                    mapInsert(selfHashes, ep.pkgId, fastHash128Hex(bytesToString(b)))
                 },
                 None -> (),
             }
@@ -1348,17 +1461,17 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
         let metaMisses = cell 0;
 
         let onInstancesReady = (instEncoding: String) -> {
-            let instFp = sha256Hex(instEncoding);
+            let instFp = fastHash128Hex(instEncoding);
             let builtinHash = match mapGet(pkgFileHashes, "$builtin") {
                 Some(hc) -> {
                     let b = bytesNew();
-                    pushLenStr(b, "sdrmeta-pkg-v2|$builtin");
+                    pushLenStr(b, "sdrmeta-pkg-v4|$builtin");
                     pushLenStr(b, compilerFp);
                     pushLenStr(b, instFp);
                     pushLenStrList(b, sortUniqueStrings(@hc));
-                    sha256Hex(bytesToString(b))
+                    fastHash128Hex(bytesToString(b))
                 },
-                None -> sha256Hex("sdrmeta-pkg-v2|$builtin|empty|" + instFp),
+                None -> fastHash128Hex("sdrmeta-pkg-v4|$builtin|empty|" + instFp),
             };
             if (mapContains(pkgFileHashes, "$builtin")) {
                 mapInsert(pkgClosureHashes, "$builtin", builtinHash)
@@ -1427,11 +1540,24 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
             ccRecordedPurity: recordedPurity,
             ccConceptClean: conceptClean,
             ccDidObserve: didObserve,
+            ccStubDefs: mapNew(),
+            ccStubTouched: cell false,
+            ccExtraTaintedTops: mapNew(),
+            ccRecordAllPurity: true,
+            ccOnInferSnapshot: (tSet, impSet, pubSigs, allPur, allScms) -> {
+                gLastCheckSnapTainted <- tSet;
+                gLastCheckSnapImpure <- impSet;
+                gLastCheckSnapPubSigs <- pubSigs;
+                gLastCheckSnapPurity <- allPur;
+                gLastCheckSnapSchemes <- allScms;
+                gLastCheckSnapValid <- true
+            },
         };
         diagBeginSpeculativeWarnings();
         let infRes = inferProgramForCheck(rawDefs, Some(cc));
         let infErrored = match infRes { Err(_) -> true, Ok(_) -> false };
         if ((@cc.ccRootSigDiverged || infErrored) && @metaHits > 0) {
+            gLastCheckSnapValid <- false;
             diagDiscardSpeculativeWarnings();
             let inf = inferProgram(rawDefs)?;
             lowerToCoreForCheck(inf)?;
@@ -1444,6 +1570,7 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
             diagCommitSpeculativeWarnings();
             let inf = infRes?;
             lowerToCoreForCheck(inf)?;
+            if (@cc.ccRootSigDiverged) { gLastCheckSnapValid <- false };
             if (@didObserve && !@cc.ccRootSigDiverged) {
                 let unannMemo: Map String Bool = mapNew();
                 forEach(@pkgTagsCell, pt -> if (mapContains(watchPkgs, pt)) {
@@ -1468,6 +1595,7 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
             Ok(())
         }
     }
+}
 
 def checkLoadedDefs(rawDefs: List ast.Def): Result Void String =
     lowerToCoreForCheck(inferProgram(rawDefs)?)
@@ -1477,10 +1605,12 @@ def inferLoadedDefsWithBuildCache(
     extSpecs: List PkgSpec,
     useCache: Bool,
     cacheDir: String
-): Result InferOutput String =
+): Result InferOutput String = {
+    gLastBuildSnapValid <- false;
     if (!useCache) inferProgram(rawDefs)
     else {
-        let compilerFp = "sdrbuild-v1|" + sdrmetaCompilerFingerprint();
+        let compilerFp = "sdrbuild-v2|" + sdrmetaCompilerFingerprint();
+        let cPkgPfx = cachedPkgPrefix();
         let filePkgTags: Map Int String = mapNew();
         let pkgFileIds: Map String (Cell (List Int)) = mapNew();
         let pkgFilePathToFid: Map String (Map String Int) = mapNew();
@@ -1503,8 +1633,11 @@ def inferLoadedDefsWithBuildCache(
                 else if (rawOwner != "" && mapContains(extPkgIdSet, rawOwner)) rawOwner
                 else "";
             let canonPath = if (sf.sfIsBuiltinStdlib) sf.sfPath else canonicalUnifyPath(sf.sfPath);
-            let isCachedPkg = if (sf.sfIsBuiltinStdlib) "B" else if (strStartsWith(canonPath, cachedPkgPrefix())) "C" else "L";
-            let contentSha = sha256Hex(sf.sfContent);
+            let isCachedPkg = if (sf.sfIsBuiltinStdlib) "B" else if (strStartsWith(canonPath, cPkgPfx)) "C" else "L";
+            let normPath = if (sf.sfIsBuiltinStdlib) sf.sfPath else normalizePathForCacheKey(sf.sfPath, cPkgPfx);
+            let normCanon = if (sf.sfIsBuiltinStdlib) sf.sfPath else normalizePathForCacheKey(canonPath, cPkgPfx);
+            let contentSha = fastHash128Hex(sf.sfContent);
+            if (!sf.sfIsBuiltinStdlib) statCacheRecordContentHash(sf.sfPath, canonPath, contentSha, true);
             if (ptag != "") {
                 mapInsert(filePkgTags, fid, ptag);
                 let idCell = match mapGet(pkgFileIds, ptag) {
@@ -1516,19 +1649,19 @@ def inferLoadedDefsWithBuildCache(
                     Some(m) -> m,
                     None -> { let m: Map String Int = mapNew(); mapInsert(pkgFilePathToFid, ptag, m); m },
                 };
-                mapInsert(p2f, sf.sfPath, fid);
+                mapInsert(p2f, normPath, fid);
                 let pCell = match mapGet(pkgFilePaths, ptag) {
                     Some(c) -> c,
                     None -> { let c = cell Nil; mapInsert(pkgFilePaths, ptag, c); c },
                 };
-                pCell <- Cons(sf.sfPath, @pCell);
+                pCell <- Cons(normPath, @pCell);
                 let hCell = match mapGet(pkgFileHashes, ptag) {
                     Some(c) -> c,
                     None -> { let c = cell Nil; mapInsert(pkgFileHashes, ptag, c); c },
                 };
-                hCell <- Cons(isCachedPkg + ":" + sf.sfPath + "|" + canonPath + "=" + contentSha, @hCell)
+                hCell <- Cons(isCachedPkg + ":" + normPath + "|" + normCanon + "=" + contentSha, @hCell)
             } else {
-                rootFilesRev <- Cons((fid, sf.sfPath, canonPath, isCachedPkg, contentSha), @rootFilesRev)
+                rootFilesRev <- Cons((fid, normPath, normCanon, isCachedPkg, contentSha), @rootFilesRev)
             };
             fi <- @fi + 1
         };
@@ -1555,9 +1688,9 @@ def inferLoadedDefsWithBuildCache(
             match mapGet(pkgFileHashes, ep.pkgId) {
                 Some(hc) -> {
                     let b = bytesNew();
-                    serializeCheckPkgSpec(b, ep);
+                    serializeCheckPkgSpec(b, ep, true, cPkgPfx);
                     pushLenStrList(b, sortUniqueStrings(@hc));
-                    mapInsert(selfHashes, ep.pkgId, sha256Hex(bytesToString(b)))
+                    mapInsert(selfHashes, ep.pkgId, fastHash128Hex(bytesToString(b)))
                 },
                 None -> (),
             }
@@ -1591,7 +1724,7 @@ def inferLoadedDefsWithBuildCache(
         let modMisses = cell 0;
 
         let onInstancesReady = (instEncoding: String) -> {
-            instFpCell <- sha256Hex(instEncoding)
+            instFpCell <- fastHash128Hex(instEncoding)
         };
 
         let onPass5Ready = (allDefs, expandedAnnots, taintedTopSet, adtReg, adtNamesVec, conceptReg) -> {
@@ -1603,13 +1736,13 @@ def inferLoadedDefsWithBuildCache(
             let builtinHash = match mapGet(pkgFileHashes, "$builtin") {
                 Some(hc) -> {
                     let b = bytesNew();
-                    pushLenStr(b, "sdrbuild-pkg-v2|$builtin");
+                    pushLenStr(b, "sdrbuild-pkg-v3|$builtin");
                     pushLenStr(b, compilerFp);
                     pushLenStr(b, pkgEnvFp);
                     pushLenStrList(b, sortUniqueStrings(@hc));
-                    sha256Hex(bytesToString(b))
+                    fastHash128Hex(bytesToString(b))
                 },
-                None -> sha256Hex("sdrbuild-pkg-v2|$builtin|empty|" + pkgEnvFp),
+                None -> fastHash128Hex("sdrbuild-pkg-v3|$builtin|empty|" + pkgEnvFp),
             };
             if (mapContains(pkgFileHashes, "$builtin")) {
                 mapInsert(pkgClosureHashes, "$builtin", builtinHash)
@@ -1719,8 +1852,8 @@ def inferLoadedDefsWithBuildCache(
                                 mapInsert(filePkgTags, fid, modTag);
                                 let hitOpt =
                                     if (@hasExpectedPubSigs) {
-                                        let modKey = sha256Hex(
-                                            "sdrbuild-mod-v1|" + ifaceFp + "|" + @expectedPubFpCell + "|" + isCachedPkg + "|" + sfPath + "|" + canonPath + "|" + contentSha + "|" + qFileFp
+                                        let modKey = fastHash128Hex(
+                                            "sdrbuild-mod-v2|" + ifaceFp + "|" + @expectedPubFpCell + "|" + isCachedPkg + "|" + sfPath + "|" + canonPath + "|" + contentSha + "|" + qFileFp
                                         );
                                         let mPath = pathJoin(cacheBase, "bmod_" + strSlice(modKey, 0, 24) + ".sdrbuild");
                                         tryReadBuildCacheFile(mPath, modKey, [fid])
@@ -1783,6 +1916,18 @@ def inferLoadedDefsWithBuildCache(
             ccRecordedPurity: recordedPurity,
             ccConceptClean: conceptClean,
             ccDidObserve: didObserve,
+            ccStubDefs: mapNew(),
+            ccStubTouched: cell false,
+            ccExtraTaintedTops: mapNew(),
+            ccRecordAllPurity: true,
+            ccOnInferSnapshot: (tSet, impSet, pubSigs, allPur, allScms) -> {
+                gLastBuildSnapTainted <- tSet;
+                gLastBuildSnapImpure <- impSet;
+                gLastBuildSnapPubSigs <- pubSigs;
+                gLastBuildSnapPurity <- allPur;
+                gLastBuildSnapSchemes <- allScms;
+                gLastBuildSnapValid <- true
+            },
         };
         diagBeginSpeculativeWarnings();
         let infRes = inferProgramForCheck(rawDefs, Some(cc));
@@ -1791,6 +1936,7 @@ def inferLoadedDefsWithBuildCache(
             (@rootSigDiverged && (@pkgHits > 0 || @modHits > 0))
             || (infErrored && (@pkgHits > 0 || @modHits > 0));
         if (needUncachedFallback) {
+            gLastBuildSnapValid <- false;
             diagDiscardSpeculativeWarnings();
             match getEnv("SIDRA_CACHE_STATS") {
                 Some("1") -> eprintLn(
@@ -1809,6 +1955,7 @@ def inferLoadedDefsWithBuildCache(
             };
             Ok(inf)
         } else {
+            if (@rootSigDiverged) { gLastBuildSnapValid <- false };
             diagCommitSpeculativeWarnings();
             let inf = infRes?;
         if (@didObserve && !@rootSigDiverged) {
@@ -1868,8 +2015,8 @@ def inferLoadedDefsWithBuildCache(
                         match (mapGet(recordedDefs, modTag), mapGet(conceptClean, modTag)) {
                             (Some(recCell), Some(cleanCell)) -> {
                                 let cdefs = buildDefsFor(@recCell, [fid]);
-                                let modKey = sha256Hex(
-                                    "sdrbuild-mod-v1|" + @ifaceFpCell + "|" + modPubFp + "|" + isCachedPkg + "|" + sfPath + "|" + canonPath + "|" + contentSha + "|" + qFileFp
+                                let modKey = fastHash128Hex(
+                                    "sdrbuild-mod-v2|" + @ifaceFpCell + "|" + modPubFp + "|" + isCachedPkg + "|" + sfPath + "|" + canonPath + "|" + contentSha + "|" + qFileFp
                                 );
                                 let mPath = pathJoin(cacheBase, "bmod_" + strSlice(modKey, 0, 24) + ".sdrbuild");
                                 writeBuildCacheFile(mPath, modKey, @cleanCell, [fid], cdefs)
@@ -1892,6 +2039,7 @@ def inferLoadedDefsWithBuildCache(
         Ok(inf)
         }
     }
+}
 
 def buildMultiModPkgUseSrc(modKeys: List String): String = {
     let b = bytesNew();
@@ -1983,11 +2131,22 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
         },
         Ok(TargetEntryFile(entryFile, _, useProjLoader, rootSpec, extSpecs)) -> {
             let preW = if (opts.optJson) vecToList(diagTakeCapturedWarnings()) else Nil;
+            if (useProjLoader) {
+                let wtRoot = match findProjectRoot(pathDirname(entryFile)) {
+                    Some(pd) -> pd,
+                    None -> absPath("."),
+                };
+                setActiveCacheWorktreeRoot(wtRoot)
+            } else {
+                setActiveCacheWorktreeRoot("")
+            };
+            if (useCache) statCacheInit(defaultBuildCacheDir());
             let chkKey = if (useCache) computeCheckCacheKey("entry", entryFile, useProjLoader, Nil, rootSpec, extSpecs, opts.optLibPaths) else "";
             let chkPath = if (useCache) pathJoin(sdrmetaCacheDir(), "chk_" + strSlice(chkKey, 0, 24) + ".sdrmeta") else "";
-            let hitOpt = if (useCache) tryReadCheckSdrmeta(chkPath, chkKey) else None;
+            let hitOpt = if (useCache) tryReadCheckSdrmeta(chkPath, chkKey, useProjLoader) else None;
             match hitOpt {
                 Some(cachedW) -> {
+                    if (useCache) statCacheFlush();
                     match getEnv("SIDRA_CACHE_STATS") {
                         Some("1") -> eprintLn("[sidra-cache] check=hit"),
                         _ -> (),
@@ -1995,31 +2154,88 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                     (entryFile, Ok(()), listAppend(preW, cachedW), true)
                 },
                 None -> {
-                    if (useCache && !opts.optJson) diagSetCaptureWarnings(true);
-                    let r = match loadEntryProgramDefs(entryFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths) {
-                        Ok(rawDefs) -> checkLoadedDefsWithMeta(rawDefs, extSpecs, useCache),
-                        Err(e) -> Err(e),
-                    };
-                    let postW = if (opts.optJson || useCache) vecToList(diagTakeCapturedWarnings()) else Nil;
-                    if (useCache && !opts.optJson) {
-                        diagSetCaptureWarnings(false);
-                        forEach(postW, w -> eprintLn(w))
-                    };
-                    if (useCache) match r {
-                        Ok(()) -> writeCheckSdrmeta(chkPath, chkKey, false, postW),
-                        Err(_) -> (),
-                    };
-                    (entryFile, r, listAppend(preW, postW), false)
+                    let sdriPath = if (useCache) sdriCachePathForKey(chkKey) else "";
+                    let sdriHitOpt =
+                        if (useCache) match tryReadSdriSnapshot(sdriPath, chkKey) {
+                            Some(snap) -> match tryIncrementalSdriInfer(snap, rootSpec, extSpecs, useProjLoader, 8, 1, mapNew(), true, true) {
+                                Some(hit) -> Some((snap, hit)),
+                                None -> None,
+                            },
+                            None -> None,
+                        } else None;
+                    match sdriHitOpt {
+                        Some((snap, hit)) -> {
+                            let updatedSnap = updateSdriSnapshotAfterHit(snap, hit.sihUpdatedHashes, useProjLoader, hit.sihFinalWarnings);
+                            writeSdriSnapshot(sdriPath, updatedSnap);
+                            writeCheckSdrmetaFromSdri(chkPath, chkKey, updatedSnap, useProjLoader, hit.sihFinalWarnings);
+                            statCacheFlush();
+                            if (!opts.optJson) diagSetCaptureWarnings(false);
+                            match getEnv("SIDRA_CACHE_STATS") {
+                                Some("1") -> eprintLn(
+                                    "[sidra-cache] check=sdri_hit dirty_mods=" + intToStr(listLen(hit.sihDirtyKeys))
+                                    + " clean_mods=" + intToStr(hit.sihCleanTotalCount)
+                                ),
+                                _ -> (),
+                            };
+                            (entryFile, Ok(()), listAppend(preW, hit.sihFinalWarnings), true)
+                        },
+                        None -> {
+                            diagReset();
+                            if (useCache || opts.optJson) diagSetCaptureWarnings(true);
+                            let loadedOpt: Cell (Option (List ast.Def)) = cell None;
+                            let r = match loadEntryProgramDefs(entryFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths) {
+                                Ok(rawDefs) -> {
+                                    loadedOpt <- Some(rawDefs);
+                                    checkLoadedDefsWithMeta(rawDefs, extSpecs, useCache)
+                                },
+                                Err(e) -> Err(e),
+                            };
+                            let postW = if (opts.optJson || useCache) vecToList(diagTakeCapturedWarnings()) else Nil;
+                            if (useCache && !opts.optJson) {
+                                diagSetCaptureWarnings(false);
+                                forEach(postW, w -> eprintLn(w))
+                            };
+                            if (useCache) {
+                                match r {
+                                    Ok(()) -> {
+                                        writeCheckSdrmeta(chkPath, chkKey, false, useProjLoader, postW);
+                                        if (@gLastCheckSnapValid) {
+                                            match (loaderLastSnapMeta(), @loadedOpt) {
+                                                (Some(meta), Some(rawDefs)) ->
+                                                    forEach(
+                                                        buildSdriSnapshotFromRun(
+                                                            chkKey, meta, rawDefs, false, useProjLoader,
+                                                            loaderNegativeProbes(), postW,
+                                                            @gLastCheckSnapTainted, @gLastCheckSnapImpure,
+                                                            @gLastCheckSnapPubSigs, @gLastCheckSnapPurity,
+                                                            @gLastCheckSnapSchemes
+                                                        ),
+                                                        snap -> writeSdriSnapshot(sdriPath, snap)
+                                                    ),
+                                                _ -> (),
+                                            }
+                                        }
+                                    },
+                                    Err(_) -> (),
+                                };
+                                statCacheFlush()
+                            };
+                            (entryFile, r, listAppend(preW, postW), false)
+                        },
+                    }
                 },
             }
         },
-        Ok(TargetMultiModule(_, scopeDir, _, sortedMods, rootSpec, extSpecs)) -> {
+        Ok(TargetMultiModule(projDir, scopeDir, _, sortedMods, rootSpec, extSpecs)) -> {
             let preW = if (opts.optJson) vecToList(diagTakeCapturedWarnings()) else Nil;
+            setActiveCacheWorktreeRoot(projDir);
+            if (useCache) statCacheInit(defaultBuildCacheDir());
             let chkKey = if (useCache) computeCheckCacheKey("multi", scopeDir, true, sortedMods, rootSpec, extSpecs, opts.optLibPaths) else "";
             let chkPath = if (useCache) pathJoin(sdrmetaCacheDir(), "chk_" + strSlice(chkKey, 0, 24) + ".sdrmeta") else "";
-            let hitOpt = if (useCache) tryReadCheckSdrmeta(chkPath, chkKey) else None;
+            let hitOpt = if (useCache) tryReadCheckSdrmeta(chkPath, chkKey, true) else None;
             match hitOpt {
                 Some(cachedW) -> {
+                    if (useCache) statCacheFlush();
                     match getEnv("SIDRA_CACHE_STATS") {
                         Some("1") -> eprintLn("[sidra-cache] check=hit"),
                         _ -> (),
@@ -2027,21 +2243,75 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                     (scopeDir, Ok(()), listAppend(preW, cachedW), true)
                 },
                 None -> {
-                    if (useCache && !opts.optJson) diagSetCaptureWarnings(true);
-                    let r = match loadSingleSourceProgramWithPkgsNamed("<check-pkg>", buildMultiModPkgUseSrc(sortedMods), rootSpec, extSpecs, opts.optLibPaths) {
-                        Ok(rawDefs) -> checkLoadedDefsWithMeta(rawDefs, extSpecs, useCache),
-                        Err(e) -> Err(e),
-                    };
-                    let postW = if (opts.optJson || useCache) vecToList(diagTakeCapturedWarnings()) else Nil;
-                    if (useCache && !opts.optJson) {
-                        diagSetCaptureWarnings(false);
-                        forEach(postW, w -> eprintLn(w))
-                    };
-                    if (useCache) match r {
-                        Ok(()) -> writeCheckSdrmeta(chkPath, chkKey, true, postW),
-                        Err(_) -> (),
-                    };
-                    (scopeDir, r, listAppend(preW, postW), false)
+                    let sdriPath = if (useCache) sdriCachePathForKey(chkKey) else "";
+                    let sdriHitOpt =
+                        if (useCache) match tryReadSdriSnapshot(sdriPath, chkKey) {
+                            Some(snap) -> match tryIncrementalSdriInfer(snap, rootSpec, extSpecs, true, 8, 1, mapNew(), true, true) {
+                                Some(hit) -> Some((snap, hit)),
+                                None -> None,
+                            },
+                            None -> None,
+                        } else None;
+                    match sdriHitOpt {
+                        Some((snap, hit)) -> {
+                            let updatedSnap = updateSdriSnapshotAfterHit(snap, hit.sihUpdatedHashes, true, hit.sihFinalWarnings);
+                            writeSdriSnapshot(sdriPath, updatedSnap);
+                            writeCheckSdrmetaFromSdri(chkPath, chkKey, updatedSnap, true, hit.sihFinalWarnings);
+                            statCacheFlush();
+                            if (!opts.optJson) diagSetCaptureWarnings(false);
+                            match getEnv("SIDRA_CACHE_STATS") {
+                                Some("1") -> eprintLn(
+                                    "[sidra-cache] check=sdri_hit dirty_mods=" + intToStr(listLen(hit.sihDirtyKeys))
+                                    + " clean_mods=" + intToStr(hit.sihCleanTotalCount)
+                                ),
+                                _ -> (),
+                            };
+                            (scopeDir, Ok(()), listAppend(preW, hit.sihFinalWarnings), true)
+                        },
+                        None -> {
+                            diagReset();
+                            if (useCache || opts.optJson) diagSetCaptureWarnings(true);
+                            let loadedOpt: Cell (Option (List ast.Def)) = cell None;
+                            let r = match loadSingleSourceProgramWithPkgsNamed("<check-pkg>", buildMultiModPkgUseSrc(sortedMods), rootSpec, extSpecs, opts.optLibPaths) {
+                                Ok(rawDefs) -> {
+                                    loadedOpt <- Some(rawDefs);
+                                    checkLoadedDefsWithMeta(rawDefs, extSpecs, useCache)
+                                },
+                                Err(e) -> Err(e),
+                            };
+                            let postW = if (opts.optJson || useCache) vecToList(diagTakeCapturedWarnings()) else Nil;
+                            if (useCache && !opts.optJson) {
+                                diagSetCaptureWarnings(false);
+                                forEach(postW, w -> eprintLn(w))
+                            };
+                            if (useCache) {
+                                match r {
+                                    Ok(()) -> {
+                                        writeCheckSdrmeta(chkPath, chkKey, true, true, postW);
+                                        if (@gLastCheckSnapValid) {
+                                            match (loaderLastSnapMeta(), @loadedOpt) {
+                                                (Some(meta), Some(rawDefs)) ->
+                                                    forEach(
+                                                        buildSdriSnapshotFromRun(
+                                                            chkKey, meta, rawDefs, true, true,
+                                                            loaderNegativeProbes(), postW,
+                                                            @gLastCheckSnapTainted, @gLastCheckSnapImpure,
+                                                            @gLastCheckSnapPubSigs, @gLastCheckSnapPurity,
+                                                            @gLastCheckSnapSchemes
+                                                        ),
+                                                        snap -> writeSdriSnapshot(sdriPath, snap)
+                                                    ),
+                                                _ -> (),
+                                            }
+                                        }
+                                    },
+                                    Err(_) -> (),
+                                };
+                                statCacheFlush()
+                            };
+                            (scopeDir, r, listAppend(preW, postW), false)
+                        },
+                    }
                 },
             }
         },
@@ -3035,7 +3305,9 @@ def lowerWithPkgSpecsToOptCoreCached(
     useCache: Bool,
     cacheDir: String
 ): Result CoreProgram String = {
+    gLastBuildRawDefs <- None;
     let rawDefs = loadEntryProgramDefs(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths)?;
+    gLastBuildRawDefs <- Some(rawDefs);
     let inf = inferLoadedDefsWithBuildCache(rawDefs, extSpecs, useCache, cacheDir)?;
     lowerInferOutToOptCore(inf, dumpCoreOpt, exports, noMain, !debugInfo && runOpt, !runOpt)
 }
@@ -3097,10 +3369,16 @@ def optFlagForLevel(optLevel: String): String =
 def defaultGlobalCacheDir(): String =
     pathJoin(sidraHomeDir(), "cache")
 
+def defaultBuildCacheDir(): String =
+    match getEnv("SIDRA_CACHE_DIR") {
+        Some(d) if (strLen(d) > 0) -> d,
+        _ -> pathJoin(defaultGlobalCacheDir(), "build"),
+    }
+
 def effectiveCacheDir(cacheDirOpt: Option String): String =
     match cacheDirOpt {
         Some(d) -> d,
-        None -> defaultGlobalCacheDir(),
+        None -> defaultBuildCacheDir(),
     }
 
 def compilerBaseNoExe(compiler: String): String = {
@@ -3243,15 +3521,15 @@ def writeNativeDepManifest(depsPath: String, depPaths: List String): Result Bool
             let out = bytesNew();
             let allOk = all(sortUniqueStrings(depPaths), fp ->
                 if (strLen(fp) == 0 || !fileExists(fp)) false
-                else match readFile(fp) {
-                    Ok(bytes) -> {
-                        bytesPushStr(out, sha256Hex(bytes));
+                else match statCachedFileHash128(fp, true) {
+                    Some(h) -> {
+                        bytesPushStr(out, h);
                         bytesPushByte(out, 9);
                         bytesPushStr(out, fp);
                         bytesPushByte(out, 10);
                         true
                     },
-                    Err(_) -> false,
+                    None -> false,
                 }
             );
             if (!allOk) Ok(false)
@@ -3506,12 +3784,8 @@ def runPendingCcJobsParallel(jobs: List PendingCcJob, maxJobs: Int): Result Void
     }
 }
 
-def sha256PairPrefix24(prefix: String, body: String): String = {
-    let hctx = sha256New();
-    sha256Update(hctx, prefix);
-    sha256Update(hctx, body);
-    strSlice(sha256FinishHex(hctx), 0, 24)
-}
+def sha256PairPrefix24(prefix: String, body: String): String =
+    fastHash128PairPrefix24(prefix, body)
 
 def compileCoreProgToCachedObjs(
     coreProg: CoreProgram,
@@ -3528,6 +3802,8 @@ def compileCoreProgToCachedObjs(
     minOs: String,
     isExt: Bool
 ): Result (List String, Int, Int, Int) String = {
+    gLastEmittedCguBuckets <- Nil;
+    setCguCachedPkgPrefix(cachedPkgPrefix());
     let cguDir = pathJoin(cacheDir, "cgu");
     match mkdirAll(cguDir) {
         Err(e) -> {
@@ -3540,12 +3816,13 @@ def compileCoreProgToCachedObjs(
             let hostArchStr = resolveNativeTargetArch();
             let ccFp = ccBin + "|" + fileIdentityOrEmpty(ccBin) + "|" + hostOsStr + "|" + hostArchStr;
             let voptTag = if (@gVerifiedOpt) "1" else "0";
-            let keyPrefix = "cgu-v6|" + target + "|O" + optLevel + "|dbg" + (if (optDebug) "1" else "0") + "|contracts:" + @gContractMode + "|vopt:" + voptTag + "|" + minOs + "|" + (if (isExt) "ext" else "app") + "|" + ccFp + "\n";
+            let keyPrefix = "cgu-v7|" + target + "|O" + optLevel + "|dbg" + (if (optDebug) "1" else "0") + "|contracts:" + @gContractMode + "|vopt:" + voptTag + "|" + minOs + "|" + (if (isExt) "ext" else "app") + "|" + ccFp + "\n";
             let preKeyPrefix = sdrmetaCompilerFingerprint() + "\n" + keyPrefix;
             let pidStr = intToStr(currentPid());
             let maxJobs = resolveMaxJobs();
 
             let objsRev: Cell (List String) = cell Nil;
+            let emittedBucketsRev: Cell (List (String, String)) = cell Nil;
             let pendingRefsRev: Cell (List (String, String, String)) = cell Nil;
             let hits = cell 0;
             let preHits = cell 0;
@@ -3606,17 +3883,18 @@ def compileCoreProgToCachedObjs(
             let enablePreCache = !noCache && !singleCgu;
             emitProgramLlvmIrCgusStreamCached(
                 coreProg, targetArch, hostOsStr, exports, noMain, bootSymOpt, optDebug, singleCgu, enablePreCache,
-                (_cguName: String, bucketFp: String, _totalCgus: Int) -> {
+                (cguName: String, bucketFp: String, _totalCgus: Int) -> {
                     if (atomicLoad(failed) != 0 || match @writeErrOpt { Some(_) -> true, None -> false } || match @serialErrOpt { Some(_) -> true, None -> false }) {
                         false
                     } else {
-                        let fullSKey = sha256Hex(preKeyPrefix + "\n" + bucketFp);
+                        let fullSKey = fastHash128PairHex(preKeyPrefix + "\n", bucketFp);
                         let refPath = pathJoin(cguDir, "cgu_s_" + strSlice(fullSKey, 0, 24) + ".ref");
                         match tryReadCguRef(refPath, fullSKey, cguDir) {
                             Some(objPath) -> {
                                 idx <- @idx + 1;
                                 totalEmitted <- @totalEmitted + 1;
                                 objsRev <- Cons(objPath, @objsRev);
+                                emittedBucketsRev <- Cons((cguName, pathBasename(objPath)), @emittedBucketsRev);
                                 hits <- @hits + 1;
                                 preHits <- @preHits + 1;
                                 true
@@ -3636,9 +3914,10 @@ def compileCoreProgToCachedObjs(
                         let objBase = "cgu_" + h + ".o";
                         let objPath = pathJoin(cguDir, objBase);
                         objsRev <- Cons(objPath, @objsRev);
+                        emittedBucketsRev <- Cons((cgu.cguName, objBase), @emittedBucketsRev);
                         if (enablePreCache) {
                             forEach(bucketFpOpt, bFp -> {
-                                let fullSKey = sha256Hex(preKeyPrefix + "\n" + bFp);
+                                let fullSKey = fastHash128PairHex(preKeyPrefix + "\n", bFp);
                                 let refPath = pathJoin(cguDir, "cgu_s_" + strSlice(fullSKey, 0, 24) + ".ref");
                                 pendingRefsRev <- Cons((refPath, fullSKey, objBase), @pendingRefsRev)
                             })
@@ -3701,6 +3980,7 @@ def compileCoreProgToCachedObjs(
                                 Some("1") -> if (enablePreCache) eprintLn("[sidra-cache] cgu_pre_hit=" + intToStr(@preHits) + " cgu_total=" + intToStr(@totalEmitted)),
                                 _ -> (),
                             };
+                            gLastEmittedCguBuckets <- listRev(@emittedBucketsRev);
                             Ok((listRev(@objsRev), @hits, @misses, @totalEmitted))
                         },
                     },
@@ -3727,7 +4007,7 @@ def compileCgusToCachedObjs(
     let hostArchStr = resolveNativeTargetArch();
     let ccFp = ccBin + "|" + fileIdentityOrEmpty(ccBin) + "|" + hostOsStr + "|" + hostArchStr;
     let voptTag = if (@gVerifiedOpt) "1" else "0";
-    let keyPrefix = "cgu-v6|" + target + "|O" + optLevel + "|dbg" + (if (optDebug) "1" else "0") + "|contracts:" + @gContractMode + "|vopt:" + voptTag + "|" + minOs + "|" + (if (isExt) "ext" else "app") + "|" + ccFp + "\n";
+    let keyPrefix = "cgu-v7|" + target + "|O" + optLevel + "|dbg" + (if (optDebug) "1" else "0") + "|contracts:" + @gContractMode + "|vopt:" + voptTag + "|" + minOs + "|" + (if (isExt) "ext" else "app") + "|" + ccFp + "\n";
     let pidStr = intToStr(currentPid());
     let maxJobs = resolveMaxJobs();
 
@@ -3791,7 +4071,7 @@ def compileNativeUnitCached(
         let keyStr =
             "nat-v4|" + compiler + "|" + fileIdentityOrEmpty(compiler) + "|" + envPfx + "|dbg" + (if (optDebug) "1" else "0") + "|" + strJoin(effFlags, "\n")
             + "|" + srcPath + "\n" + srcBytes;
-        let h = strSlice(sha256Hex(keyStr), 0, 24);
+        let h = strSlice(fastHash128Hex(keyStr), 0, 24);
         let objPath = pathJoin(natDir, "nat_" + h + ".o");
         let depsPath = objPath + ".deps";
         if (!noCache && strLen(srcBytes) > 0 && fileExists(objPath) && verifyScriptDeps(depsPath)) {
@@ -4109,23 +4389,168 @@ def serializeProjGraphForKey(rootSpec: PkgSpec, extSpecs: List PkgSpec, tc: Targ
     bytesToString(b)
 }
 
+def computeDevCguKey(
+    entryFile: String,
+    rootSpec: PkgSpec,
+    extSpecs: List PkgSpec,
+    tc: TargetCfg,
+    targetArch: String,
+    effOpt: String
+): String = {
+    let cPkgPfx = cachedPkgPrefix();
+    let ccBin = resolveNativeCcBin();
+    let b = bytesNew();
+    pushLenStr(b, "devcgu-v1");
+    pushLenStr(b, sdrmetaCompilerFingerprint());
+    pushLenStr(b, ccBin);
+    pushLenStr(b, fileIdentityOrEmpty(ccBin));
+    pushLenStr(b, hostOs());
+    pushLenStr(b, targetArch);
+    pushLenStr(b, effOpt);
+    pushLenStr(b, @gContractMode);
+    pushLenStr(b, normalizePathForCacheKey(absPath(entryFile), cPkgPfx));
+    serializeCheckPkgSpec(b, rootSpec, true, cPkgPfx);
+    forEach(extSpecs, ep -> serializeCheckPkgSpec(b, ep, true, cPkgPfx));
+    pushLenStrList(b, tc.tcExports);
+    pushLenStr(b, if (tc.tcOwnsMain) "1" else "0");
+    pushLenStr(b, match tc.tcBootSymbol { Some(s) -> s, None -> "" });
+    fastHash128Hex(bytesToString(b))
+}
+
+def devCguSnapPathForKey(cacheDir: String, devKey: String): String =
+    pathJoin(pathJoin(cacheDir, "proj"), pathJoin("sdri", "devcgu_" + strSlice(devKey, 0, 24) + ".sdrcgu"))
+
+def devSdriSnapPathForKey(cacheDir: String, devKey: String): String =
+    pathJoin(pathJoin(cacheDir, "proj"), pathJoin("sdri", "devsdri_" + strSlice(devKey, 0, 24) + ".sdri"))
+
+def emitSingleDirtyBucketForDev(
+    partialProg: CoreProgram,
+    targetBkt: DevCguBucketEntry,
+    targetArch: String,
+    exports: List String,
+    noMain: Bool,
+    bootSymOpt: Option String,
+    cacheDir: String,
+    optLevel: String
+): Result (Option (String, Bool)) String = {
+    setCguCachedPkgPrefix(cachedPkgPrefix());
+    let cguDir = pathJoin(cacheDir, "cgu");
+    mkdirAll(cguDir)?;
+    let ccBin = resolveNativeCcBin();
+    let hostOsStr = hostOs();
+    let hostArchStr = resolveNativeTargetArch();
+    let ccFp = ccBin + "|" + fileIdentityOrEmpty(ccBin) + "|" + hostOsStr + "|" + hostArchStr;
+    let keyPrefix = "cgu-v7|native|O" + optLevel + "|dbg0|contracts:" + @gContractMode + "|vopt:0|14.0|app|" + ccFp + "\n";
+    let pidStr = intToStr(currentPid());
+    let resultOpt: Cell (Option (String, Bool)) = cell None;
+    let errOpt: Cell (Option String) = cell None;
+
+    emitProgramLlvmIrCgusStreamCached(
+        partialProg, targetArch, hostOsStr, exports, noMain, bootSymOpt, false, false, true,
+        (cguName: String, _bucketFp: String, _totalCgus: Int) ->
+            cguName != targetBkt.dbeName,
+        (cgu: CguIr, _bucketFpOpt: Option String, _estW: Int, _totalCgus: Int) -> {
+            if (match @errOpt { Some(_) -> true, None -> false }) false
+            else if (cgu.cguName != targetBkt.dbeName) true
+            else {
+                let h = sha256PairPrefix24(keyPrefix, cgu.cguIr);
+                let objBase = "cgu_" + h + ".o";
+                let objPath = pathJoin(cguDir, objBase);
+                if (fileExists(objPath)) {
+                    resultOpt <- Some((objBase, true));
+                    true
+                } else {
+                    let tmpObj = objPath + ".tmp." + pidStr + ".0.o";
+                    let job = makeCompileIrJobWithHost(
+                        cgu.cguIr, tmpObj, objPath, "native", optLevel, false, "14.0", false,
+                        strLen(cgu.cguIr), ccBin, hostOsStr, hostArchStr
+                    );
+                    match runOnePendingCcJob(job, None) {
+                        None -> {
+                            resultOpt <- Some((objBase, false));
+                            true
+                        },
+                        Some(se) -> {
+                            errOpt <- Some(se);
+                            false
+                        },
+                    }
+                }
+            }
+        }
+    );
+    clearVerifiedSafeFns();
+    match @errOpt {
+        Some(e) -> Err(e),
+        None -> Ok(@resultOpt),
+    }
+}
+
+def writeProjectDepsFromSdri(
+    depsPath: String,
+    projKey: String,
+    outBin: String,
+    snap: SdriSnapshot,
+    tc: TargetCfg,
+    natDepPaths: List String
+): Void = {
+    let cPkgPfx = cachedPkgPrefix();
+    let out = bytesNew();
+    bytesPushStr(out, formatProjectOutStamp(projKey, outBin));
+    bytesPushByte(out, 10);
+    forEach(snap.ssMods, (m: SdriModEntry) ->
+        if (!m.smIsBuiltin && !m.smIsSynthetic && strLen(m.smFileRelPath) > 0) {
+            let rp = expandPathFromCacheKey(m.smFileRelPath, cPkgPfx);
+            if (fileExists(rp)) {
+                bytesPushStr(out, m.smContentHash);
+                bytesPushByte(out, 9);
+                bytesPushStr(out, rp);
+                bytesPushByte(out, 10)
+            }
+        }
+    );
+    let allExtraPaths = cell natDepPaths;
+    forEach(tc.tcCSources, fp -> allExtraPaths <- addUniqueStr(@allExtraPaths, fp));
+    forEach(tc.tcExtraUnits, (u: NativeUnit) -> forEach(u.nuSources, fp -> allExtraPaths <- addUniqueStr(@allExtraPaths, fp)));
+    forEach(sortUniqueStrings(@allExtraPaths), fp -> {
+        if (strLen(fp) > 0 && fileExists(fp)) {
+            match statCachedFileHash128(fp, true) {
+                Some(h) -> {
+                    bytesPushStr(out, h);
+                    bytesPushByte(out, 9);
+                    bytesPushStr(out, fp);
+                    bytesPushByte(out, 10)
+                },
+                None -> (),
+            }
+        }
+    });
+    writeFileAtomicQuiet(depsPath, bytesToString(out))
+}
+
 def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noCache: Bool): CompileCallbacks = MkCompileCallbacks {
     cbCompileNativeExe: (entryFile, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt, rtOpt, cacheDirOpt) -> {
         let outBin = match outOpt { Some(p) -> p, None -> pathStem(entryFile) + hostExeExt() };
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
         let cacheDir = effectiveCacheDir(cacheDirOpt);
+        let wtRoot = match findProjectRoot(pathDirname(entryFile)) {
+            Some(pd) -> pd,
+            None -> absPath("."),
+        };
+        setActiveCacheWorktreeRoot(wtRoot);
+        if (!noCache) statCacheInit(cacheDir);
         let rtArchive = resolveRuntimeArchive(rtOpt)?;
         let projCacheDir = pathJoin(cacheDir, "proj");
         let projKey = strSlice(
-            sha256Hex(
-                "proj-native-v5|" + scriptCompilerFingerprint(rtArchive)
+            fastHash128Hex(
+                "proj-native-v6|" + scriptCompilerFingerprint(rtArchive)
                 + "|" + resolveNativeCcBin() + "|" + fileIdentityOrEmpty(resolveNativeCcBin())
                 + "|" + resolveNativeTargetArch()
                 + "|O" + effOpt
                 + "|dbg" + (if (debugInfo) "1" else "0")
                 + "|contracts:" + @gContractMode + "|vopt:" + (if (@gVerifiedOpt) "1" else "0")
                 + "|" + (if (singleCgu) "scgu" else "mcgu")
-                + "|" + entryFile + "|" + outBin + "\n"
+                + "|" + absPath(entryFile) + "|" + absPath(outBin) + "\n"
                 + serializeProjGraphForKey(rootSpec, extSpecs, tc)
             ),
             0, 24
@@ -4137,28 +4562,152 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
             } else true;
         let canSkipWhole = !noCache && match dumpCoreOpt { None -> true, Some(_) -> false } && fileExists(outBin) && dsymReady && verifyProjectDeps(projDepsPath, projKey, outBin);
         if (canSkipWhole) {
+            if (!noCache) statCacheFlush();
             match getEnv("SIDRA_CACHE_STATS") {
                 Some("1") -> eprintLn("[sidra-cache] project_hit=1 opt=" + optFlagForLevel(effOpt)),
                 _ -> (),
             };
             Ok(())
         } else {
-            diagReset();
-            let coreProg = lowerWithPkgSpecsToOptCoreCached(
-                entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-                tc.tcExports, tc.tcOwnsMain, debugInfo, effOpt != "0",
-                !noCache, cacheDir
-            )?;
-            let (natCacheable, natDepPaths) = emitNativeExecutableFromCoreProg(
-                coreProg, resolveNativeTargetArch(), tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, singleCgu,
-                outBin, tc, rtOpt, cacheDir, effOpt, debugInfo, noCache
-            )?;
-            if (!noCache && natCacheable && match dumpCoreOpt { None -> true, Some(_) -> false }) {
-                mkdirAll(projCacheDir)?;
-                let _ = writeProjectDeps(projDepsPath, projKey, outBin, tc, natDepPaths);
-                ()
+            let targetArch = resolveNativeTargetArch();
+            let canTryDevFast =
+                !noCache && effOpt == "0" && !debugInfo && !singleCgu
+                && !@gVerifiedOpt && !loaderHasOverlays()
+                && match dumpCoreOpt { None -> true, Some(_) -> false };
+            let devKey = if (canTryDevFast) computeDevCguKey(entryFile, rootSpec, extSpecs, tc, targetArch, effOpt) else "";
+            let devCguPath = if (canTryDevFast) devCguSnapPathForKey(cacheDir, devKey) else "";
+            let devSdriPath = if (canTryDevFast) devSdriSnapPathForKey(cacheDir, devKey) else "";
+            let sdriDir = pathJoin(pathJoin(cacheDir, "proj"), "sdri");
+            let cguDir = pathJoin(cacheDir, "cgu");
+            let devPlanOpt: Option (SdriSnapshot, DevFastPlan) =
+                if (canTryDevFast) {
+                    match (tryReadDevCguSnapshot(devCguPath, devKey), tryReadSdriSnapshot(devSdriPath, devKey)) {
+                        (Some(devSnap), Some(sdriSnap)) ->
+                            match tryPrepareIncrementalDevBuild(devSnap, sdriSnap, rootSpec, extSpecs, cguDir, sdriDir, @gContractMode) {
+                                Some(plan) -> Some((sdriSnap, plan)),
+                                None -> None,
+                            },
+                        _ -> None,
+                    }
+                } else None;
+            let fastDoneOpt: Option (Result Void String) = match devPlanOpt {
+                Some((sdriSnap, DevFastZeroEdit(cguObjs))) -> {
+                    match linkNativeExecutableFromObjs(
+                        listLen(cguObjs), cguObjs, listLen(cguObjs), 0,
+                        outBin, tc, rtArchive, cacheDir, effOpt, false, false
+                    ) {
+                        Err(e) -> Some(Err(e)),
+                        Ok((natCacheable, natDepPaths)) -> {
+                            if (natCacheable) {
+                                let _ = mkdirAll(projCacheDir);
+                                writeProjectDepsFromSdri(projDepsPath, projKey, outBin, sdriSnap, tc, natDepPaths)
+                            };
+                            statCacheFlush();
+                            match getEnv("SIDRA_CACHE_STATS") {
+                                Some("1") -> eprintLn("[sidra-cache] dev_fast_hit=1 dirty_mods=0"),
+                                _ -> (),
+                            };
+                            Some(Ok(()))
+                        },
+                    }
+                },
+                Some((_, DevFastDirtyBucket(sdriSnap, hit, devSnap, targetBkt, partialProg, dirtyNames, dirtyLifted, updatedCoreOpt))) -> {
+                    match emitSingleDirtyBucketForDev(
+                        partialProg, targetBkt, targetArch, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, cacheDir, effOpt
+                    ) {
+                        Err(e) -> Some(Err(e)),
+                        Ok(None) -> None,
+                        Ok(Some((newObjBase, wasObjHit))) -> {
+                            let cguObjs = listMap(devSnap.dcsBuckets, (b: DevCguBucketEntry) ->
+                                pathJoin(cguDir, if (b.dbeName == targetBkt.dbeName) newObjBase else b.dbeObjBase)
+                            );
+                            let nObjs = listLen(cguObjs);
+                            let hitCnt = if (wasObjHit) nObjs else nObjs - 1;
+                            let missCnt = if (wasObjHit) 0 else 1;
+                            match linkNativeExecutableFromObjs(
+                                nObjs, cguObjs, hitCnt, missCnt,
+                                outBin, tc, rtArchive, cacheDir, effOpt, false, false
+                            ) {
+                                Err(e) -> Some(Err(e)),
+                                Ok((natCacheable, natDepPaths)) -> {
+                                    let updatedSdri = updateSdriSnapshotAfterHit(sdriSnap, hit.sihUpdatedHashes, true, hit.sihFinalWarnings);
+                                    let updatedDev = updateDevCguSnapshotAfterHit(
+                                        devSnap, targetBkt, newObjBase, partialProg,
+                                        hit.sihDirtyKeys, dirtyNames, dirtyLifted, updatedCoreOpt
+                                    );
+                                    forEach(updatedCoreOpt, ((cPath, entries)) ->
+                                        writeDevBucketCoreFile(cPath, devKey, targetBkt.dbeName, entries)
+                                    );
+                                    writeSdriSnapshot(devSdriPath, updatedSdri);
+                                    writeDevCguSnapshot(devCguPath, updatedDev);
+                                    if (natCacheable) {
+                                        let _ = mkdirAll(projCacheDir);
+                                        writeProjectDepsFromSdri(projDepsPath, projKey, outBin, updatedSdri, tc, natDepPaths)
+                                    };
+                                    statCacheFlush();
+                                    match getEnv("SIDRA_CACHE_STATS") {
+                                        Some("1") -> eprintLn(
+                                            "[sidra-cache] dev_fast_hit=1 dirty_mods=" + intToStr(listLen(hit.sihDirtyKeys))
+                                            + " bucket=" + targetBkt.dbeName
+                                        ),
+                                        _ -> (),
+                                    };
+                                    Some(Ok(()))
+                                },
+                            }
+                        },
+                    }
+                },
+                None -> None,
             };
-            Ok(())
+            match fastDoneOpt {
+                Some(res) -> res,
+                None -> {
+                    diagReset();
+                    let coreProg = lowerWithPkgSpecsToOptCoreCached(
+                        entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
+                        tc.tcExports, tc.tcOwnsMain, debugInfo, effOpt != "0",
+                        !noCache, cacheDir
+                    )?;
+                    let (natCacheable, natDepPaths) = emitNativeExecutableFromCoreProg(
+                        coreProg, targetArch, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, singleCgu,
+                        outBin, tc, rtOpt, cacheDir, effOpt, debugInfo, noCache
+                    )?;
+                    if (!noCache && natCacheable && match dumpCoreOpt { None -> true, Some(_) -> false }) {
+                        mkdirAll(projCacheDir)?;
+                        let _ = writeProjectDeps(projDepsPath, projKey, outBin, tc, natDepPaths);
+                        if (canTryDevFast && @gLastBuildSnapValid) {
+                            match (loaderLastSnapMeta(), @gLastBuildRawDefs) {
+                                (Some(meta), Some(rawDefs)) -> {
+                                    let sdriOpt = buildSdriSnapshotFromRun(
+                                        devKey, meta, rawDefs, false, true,
+                                        loaderNegativeProbes(), Nil,
+                                        @gLastBuildSnapTainted, @gLastBuildSnapImpure,
+                                        @gLastBuildSnapPubSigs, @gLastBuildSnapPurity,
+                                        @gLastBuildSnapSchemes
+                                    );
+                                    let devOpt = buildDevCguSnapshot(devKey, coreProg, @gLastEmittedCguBuckets);
+                                    match (sdriOpt, devOpt) {
+                                        (Some(sSnap), Some((dSnap, coreMap))) -> {
+                                            forEach(vecToList(mapKeys(coreMap)), bName ->
+                                                forEach(mapGet(coreMap, bName), entries ->
+                                                    writeDevBucketCoreFile(devBucketCorePath(sdriDir, devKey, bName), devKey, bName, entries)
+                                                )
+                                            );
+                                            writeSdriSnapshot(devSdriPath, sSnap);
+                                            writeDevCguSnapshot(devCguPath, dSnap)
+                                        },
+                                        _ -> (),
+                                    }
+                                },
+                                _ -> (),
+                            }
+                        }
+                    };
+                    if (!noCache) statCacheFlush();
+                    Ok(())
+                },
+            }
         }
     },
     cbCompileNativeExeSource: (entryLabel, srcText, rootSpec, extSpecs, tc, outOpt, rtOpt) -> {
@@ -4201,19 +4750,27 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
     },
     cbCompileAppleBundle: (target, entryFile, rootSpec, extSpecs, tc, ab, pkgName, pkgVersion, outOpt, dumpCoreOpt, rtOpt, cacheDirOpt) -> {
         diagReset();
+        let wtRoot = match findProjectRoot(pathDirname(entryFile)) {
+            Some(pd) -> pd,
+            None -> absPath("."),
+        };
+        setActiveCacheWorktreeRoot(wtRoot);
         let noMainFlag = tc.tcOwnsMain || (target != "macos-app" && ab.abIsExtension);
         let arch = resolveTargetArch(target);
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
         let effCache = effectiveCacheDir(cacheDirOpt);
+        if (!noCache) statCacheInit(effCache);
         let coreProg = lowerWithPkgSpecsToOptCoreCached(
             entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
             tc.tcExports, noMainFlag, debugInfo, effOpt != "0",
             !noCache, effCache
         )?;
-        emitAppleBundleFromCoreProg(
+        let res = emitAppleBundleFromCoreProg(
             target, coreProg, arch, tc.tcExports, noMainFlag, tc.tcBootSymbol, singleCgu,
             tc, ab, pkgName, pkgVersion, outOpt, rtOpt, effCache, effOpt, debugInfo, noCache
-        )
+        );
+        if (!noCache) statCacheFlush();
+        res
     },
     cbCompileTargetArchive: (target, entryFile, rootSpec, extSpecs, tc, outArc, dumpCoreOpt, rtOpt) -> {
         diagReset();
@@ -4306,10 +4863,7 @@ def verifyProjectDeps(depsPath: String, expectedProjKey: String, outBin: String)
         match strSplitChar(content, '\n') {
             Cons(firstLine, restLines) ->
                 firstLine == expectedStamp
-                && verifyShaPathLines(restLines, p -> match readFile(p) {
-                    Ok(depBytes) -> Some(sha256Hex(depBytes)),
-                    Err(_) -> None,
-                }),
+                && verifyShaPathLines(restLines, p -> statCachedFileHash128(p, true)),
             Nil -> false,
         }
     },
@@ -4321,7 +4875,9 @@ def writeProjectDeps(depsPath: String, projKey: String, outBin: String, tc: Targ
     bytesPushByte(out, 10);
     forEach(vecToList(diagRegisteredFiles()), (sf: SourceFile) ->
         if (sf.sfPath != "<eval>" && strLen(sf.sfPath) > 0 && fileExists(sf.sfPath)) {
-            bytesPushStr(out, sha256Hex(sf.sfContent));
+            let h = fastHash128Hex(sf.sfContent);
+            statCacheRecordContentHash(sf.sfPath, canonicalUnifyPath(sf.sfPath), h, true);
+            bytesPushStr(out, h);
             bytesPushByte(out, 9);
             bytesPushStr(out, sf.sfPath);
             bytesPushByte(out, 10)
@@ -4332,18 +4888,19 @@ def writeProjectDeps(depsPath: String, projKey: String, outBin: String, tc: Targ
     forEach(tc.tcExtraUnits, (u: NativeUnit) -> forEach(u.nuSources, fp -> allExtraPaths <- addUniqueStr(@allExtraPaths, fp)));
     forEach(sortUniqueStrings(@allExtraPaths), fp -> {
         if (strLen(fp) > 0 && fileExists(fp)) {
-            match readFile(fp) {
-                Ok(bytes) -> {
-                    bytesPushStr(out, sha256Hex(bytes));
+            match statCachedFileHash128(fp, true) {
+                Some(h) -> {
+                    bytesPushStr(out, h);
                     bytesPushByte(out, 9);
                     bytesPushStr(out, fp);
                     bytesPushByte(out, 10)
                 },
-                Err(_) -> (),
+                None -> (),
             }
         }
     });
-    writeFile(depsPath, bytesToString(out))
+    writeFileAtomicQuiet(depsPath, bytesToString(out));
+    Ok(())
 }
 
 def verifyShaPathLines(lines: List String, hashFile: String -> Option String): Bool =
@@ -4363,41 +4920,11 @@ def verifyShaPathLines(lines: List String, hashFile: String -> Option String): B
 
 def verifyScriptDeps(depsPath: String): Bool = match readFile(depsPath) {
     Err(_) -> false,
-    Ok(content) -> verifyShaPathLines(strSplitChar(content, '\n'), p -> match readFile(p) {
-        Ok(bytes) -> Some(sha256Hex(bytes)),
-        Err(_) -> None,
-    }),
+    Ok(content) -> verifyShaPathLines(strSplitChar(content, '\n'), p -> statCachedFileHash128(p, true)),
 }
 
-extern "sdr_sys_fopen" def c_script_fopen(path: String, mode: String): Option Ptr
-extern "fread" def c_script_fread(buf: Ptr, size: Int64, nitems: Int64, fp: Ptr): Int64
-extern "fclose" def c_raw_script_fclose(fp: Ptr): Int32
-def c_script_fclose(fp: Ptr): Int = i32ToInt(c_raw_script_fclose(fp))
-
 def sha256FileBinary(path: String): Option String =
-    match c_script_fopen(path, "rb") {
-        None -> None,
-        Some(fp) -> {
-            let ctx = sha256New();
-            let chunkCap = 16384;
-            let buf = ptrAllocBytes(chunkCap);
-            let reading = cell true;
-            while (@reading) {
-                let got = c_script_fread(buf, 1, chunkCap, fp);
-                if (got <= 0) {
-                    reading <- false
-                } else {
-                    let i = cell 0;
-                    while (@i < got) {
-                        sha256UpdateByte(ctx, ptrByteAt(buf, @i));
-                        i <- @i + 1
-                    }
-                }
-            };
-            let _ = c_script_fclose(fp);
-            Some(sha256FinishHex(ctx))
-        },
-    }
+    statCachedFileHash128Binary(path, true)
 
 def writeVersionedScriptDeps(tmpDeps: String, skipPath: String): Result String String = {
     let seen: Cell (List String) = cell Nil;
@@ -4405,7 +4932,7 @@ def writeVersionedScriptDeps(tmpDeps: String, skipPath: String): Result String S
     forEach(vecToList(diagRegisteredFiles()), (sf: SourceFile) ->
         if (sf.sfPath != skipPath && sf.sfPath != "<eval>" && strLen(sf.sfPath) > 0 && fileExists(sf.sfPath) && !ast.listContainsStr(@seen, sf.sfPath)) {
             seen <- Cons(sf.sfPath, @seen);
-            bytesPushStr(out, sha256Hex(sf.sfContent));
+            bytesPushStr(out, fastHash128Hex(sf.sfContent));
             bytesPushByte(out, 9);
             bytesPushStr(out, sf.sfPath);
             bytesPushByte(out, 10)
@@ -4425,7 +4952,7 @@ def writeVersionedScriptDeps(tmpDeps: String, skipPath: String): Result String S
     let body = bytesToString(out);
     let seq = @gWatchBinSeq;
     gWatchBinSeq <- seq + 1;
-    let ver = strSlice(sha256Hex(body), 0, 12) + "_" + intToStr(currentPid()) + "_" + intToStr(seq);
+    let ver = strSlice(fastHash128Hex(body), 0, 12) + "_" + intToStr(currentPid()) + "_" + intToStr(seq);
     writeFile(tmpDeps, "V\t" + ver + "\n" + body)?;
     Ok(ver)
 }
@@ -4613,7 +5140,7 @@ def cmdCache(args: List String): Result Int String = {
         Cons(other, _) -> "bad:" + other,
     };
     if (mode == "status") {
-        let buckets = ["scripts", "cgu", "native", "proj", "p"];
+        let buckets = ["scripts", "build", "cgu", "native", "proj", "p"];
         let totalFiles = cell 0;
         let totalBytes = cell 0;
         printLn("Sidra cache (" + baseDir + "):");
@@ -4654,15 +5181,24 @@ def cmdCache(args: List String): Result Int String = {
                 if (!@anyExplicit) {
                     selScripts <- true; selCgu <- true; selNative <- true; selProj <- true
                 };
+                let buildRoot = pathJoin(baseDir, "build");
                 let targets = listFilter(
-                    [("scripts", @selScripts), ("cgu", @selCgu), ("native", @selNative), ("proj", @selProj), ("p", @selPkgs)],
+                    [
+                        (pathJoin(baseDir, "scripts"), @selScripts),
+                        (pathJoin(baseDir, "cgu"), @selCgu),
+                        (pathJoin(buildRoot, "cgu"), @selCgu),
+                        (pathJoin(baseDir, "native"), @selNative),
+                        (pathJoin(buildRoot, "native"), @selNative),
+                        (pathJoin(baseDir, "proj"), @selProj),
+                        (pathJoin(buildRoot, "proj"), @selProj),
+                        (pathJoin(baseDir, "p"), @selPkgs)
+                    ],
                     (entry: (String, Bool)) -> { let (_, on) = entry; on }
                 );
                 let freedFiles = cell 0;
                 let freedBytes = cell 0;
                 let cleanErr = findMap(targets, (entry: (String, Bool)) -> {
-                    let (b, _) = entry;
-                    let dir = pathJoin(baseDir, b);
+                    let (dir, _) = entry;
                     if (lstatKind(dir) == 2) {
                         let fc = cell 0;
                         let bc = cell 0;
@@ -4677,6 +5213,19 @@ def cmdCache(args: List String): Result Int String = {
                         }
                     } else None
                 });
+                if (@selProj) {
+                    let statIdx = pathJoin(buildRoot, "stat_v1.idx");
+                    if (fileExists(statIdx)) {
+                        let sz = fileSizeOrNeg(statIdx);
+                        match removeFile(statIdx) {
+                            Ok(()) -> {
+                                freedFiles <- @freedFiles + 1;
+                                if (sz > 0) freedBytes <- @freedBytes + sz
+                            },
+                            Err(_) -> (),
+                        }
+                    }
+                };
                 match cleanErr {
                     Some(e) -> Err(e),
                     None -> {
@@ -4978,7 +5527,7 @@ def fingerprintCSourceViaPreprocessor(
                     } else if (preprocessedHasUserInlineAsm(res.stdout)) {
                         bytesPushStr(outBuf, "C_ASM_UNVERIFIED:" + absPath(srcPath) + "|" + intToStr(nowMs()) + "\n")
                     } else {
-                        bytesPushStr(outBuf, "CE:" + absPath(srcPath) + "=" + sha256Hex(res.stdout) + "\n")
+                        bytesPushStr(outBuf, "CE:" + absPath(srcPath) + "=" + fastHash128Hex(res.stdout) + "\n")
                     }
                 },
                 _ -> bytesPushStr(outBuf, "C_E_ERR:" + srcPath + "|" + intToStr(nowMs()) + "\n"),
@@ -5344,7 +5893,7 @@ def prepareScriptCache(
     mkdirAll(cacheDir)?;
     let canCache = !opts.optNoCache && envFpIsCacheable(envFp);
     let key = strSlice(
-        sha256Hex(
+        fastHash128Hex(
             keyTag + "\n" + scriptCompilerFingerprint(rtArchive)
             + "\nO" + optLevel + "|dbg" + (if (opts.optDebug) "1" else "0")
             + "|contracts" + keySep + @gContractMode + "|vopt" + keySep + (if (@gVerifiedOpt) "1" else "0")
