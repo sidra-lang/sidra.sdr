@@ -30428,6 +30428,72 @@ EOF
 "$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_wrapped_return.sdr" -o "$T100_DIR/trmc_wrapped_return_scgu$EXE_EXT"
 assert_eq "p65_trmc_wrapped_ret_scgu_512k" "TRMC_WRAPPED_RET_OK" "$(run_512k_stack "$T100_DIR/trmc_wrapped_return_scgu$EXE_EXT")"
 
+# Deep ADT type-graph DAG (must stay linear-time & TRMC-eligible) + 18-layer wrapper around Chain (must decline TRMC without depth false-negative)
+cat > "$T100_DIR/trmc_type_traversal.sdr" << 'EOF'
+use sys.env.{argCount}
+data D0 { DE0, DZ0(Int, D0) }
+data D1 { DE1, DN1(D0, D0, D0, D0, D1) }
+data D2 { DE2, DN2(D1, D1, D1, D1, D2) }
+data D3 { DE3, DN3(D2, D2, D2, D2, D3) }
+data D4 { DE4, DN4(D3, D3, D3, D3, D4) }
+data D5 { DE5, DN5(D4, D4, D4, D4, D5) }
+data D6 { DE6, DN6(D5, D5, D5, D5, D6) }
+data D7 { DE7, DN7(D6, D6, D6, D6, D7) }
+data D8 { DE8, DN8(D7, D7, D7, D7, D8) }
+data D9 { DE9, DN9(D8, D8, D8, D8, D9) }
+data D10 { DE10, DN10(D9, D9, D9, D9, D10) }
+data D11 { DE11, DN11(D10, D10, D10, D10, D11) }
+data D12 { DE12, DN12(D11, D11, D11, D11, D12) }
+
+data TChain { TEnd, TLink(Int, TChain) }
+data L1 { L1(TChain) }
+data L2 { L2(L1) }
+data L3 { L3(L2) }
+data L4 { L4(L3) }
+data L5 { L5(L4) }
+data L6 { L6(L5) }
+data L7 { L7(L6) }
+data L8 { L8(L7) }
+data L9 { L9(L8) }
+data L10 { L10(L9) }
+data L11 { L11(L10) }
+data L12 { L12(L11) }
+data L13 { L13(L12) }
+data L14 { L14(L13) }
+data L15 { L15(L14) }
+data L16 { L16(L15) }
+data L17 { L17(L16) }
+data L18 { L18(L17) }
+
+def walkDag(n: Int, f: Int -> D12): TChain =
+    if (n <= 0) TEnd
+    else match f(n) {
+        DE12 -> TLink(n, walkDag(n - 1, f)),
+        _ -> TEnd,
+    }
+
+def walkDeepWrap(n: Int, cut: Int, fs: MutArray (Int -> L18)): TChain =
+    if (n <= 0) TEnd
+    else if (n == cut) TLink(n, walkDeepWrap(n - 1, cut, fs))
+    else match arrayGet(fs, 0)(n - 1) {
+        L18(L17(L16(L15(L14(L13(L12(L11(L10(L9(L8(L7(L6(L5(L4(L3(L2(L1(v)))))))))))))))))) -> v,
+    }
+
+def goDag(n: Int): D12 = if (n <= 0) DE12 else goDag(n - 1)
+
+def main(): Void = {
+    let arr: MutArray (Int -> D12) = arrayNew(1, goDag);
+    let r1 = walkDag(argCount() + 2, arrayGet(arr, 0));
+    let fs: MutArray (Int -> L18) = arrayNew(1, (_: Int) -> L18(L17(L16(L15(L14(L13(L12(L11(L10(L9(L8(L7(L6(L5(L4(L3(L2(L1(TEnd)))))))))))))))))));
+    let r2 = walkDeepWrap(2, -1, fs);
+    let ok = (match r1 { TLink(_, _) -> true, TEnd -> false }) && (match r2 { TEnd -> true, TLink(_, _) -> false });
+    printLn(if (ok) "TRMC_TYPE_TRAVERSAL_OK" else "FAIL")
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$T100_DIR/trmc_type_traversal.sdr" -o "$T100_DIR/trmc_type_traversal.ll"
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_type_traversal.sdr" -o "$T100_DIR/trmc_type_traversal_o2$EXE_EXT"
+assert_eq "p65_trmc_type_traversal_o2" "TRMC_TYPE_TRAVERSAL_OK" "$("$T100_DIR/trmc_type_traversal_o2$EXE_EXT")"
+
 # Duplicate formal parameter names (`walk(x, x, n)`) & mixed-width wildcards (`_: Bool, _: Int, n`) under -g
 cat > "$T100_DIR/trmc_dup_params.sdr" << 'EOF'
 use std.str.{intToStr}
@@ -30587,7 +30653,7 @@ EOF
 assert_eq "p65_trmc_gc_evac_o2" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_o2$EXE_EXT")"
 assert_eq "p65_trmc_gc_evac_dev" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_dev$EXE_EXT")"
 
-"$PYTHON" - "$T100_DIR/trmc.ll" "$T100_DIR/trmc_mutual_tail.ll" "$T100_DIR/trmc_dbg.ll" "$T100_DIR/trmc_dup_params_dbg.ll" "$T100_DIR/trmc_scoped_mutual_tail.ll" "$T100_DIR/trmc_identity_let_self.ll" "$T100_DIR/trmc_wrapped_return.ll" << 'PYEOF'
+"$PYTHON" - "$T100_DIR/trmc.ll" "$T100_DIR/trmc_mutual_tail.ll" "$T100_DIR/trmc_dbg.ll" "$T100_DIR/trmc_dup_params_dbg.ll" "$T100_DIR/trmc_scoped_mutual_tail.ll" "$T100_DIR/trmc_identity_let_self.ll" "$T100_DIR/trmc_wrapped_return.ll" "$T100_DIR/trmc_type_traversal.ll" << 'PYEOF'
 import re, sys
 
 ir = open(sys.argv[1], encoding="utf-8").read()
@@ -30597,6 +30663,7 @@ dup_dbg_ir = open(sys.argv[4], encoding="utf-8").read()
 scoped_mut_ir = open(sys.argv[5], encoding="utf-8").read()
 id_let_ir = open(sys.argv[6], encoding="utf-8").read()
 wrapped_ret_ir = open(sys.argv[7], encoding="utf-8").read()
+type_trav_ir = open(sys.argv[8], encoding="utf-8").read()
 fns = dict(re.findall(r'^define internal [^\n]*@([^\s(]+)\([^\n]*\n(.*?^\})', ir, re.M | re.S))
 
 def find_fn(substr):
@@ -30655,6 +30722,14 @@ for fn_sub in ["walkWrapped", "walkCloWrapped"]:
     m_wr = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + fn_sub + r'"?\([^\n]*\n(.*?^\})', wrapped_ret_ir, re.M | re.S)
     assert m_wr, f"missing {fn_sub} in trmc_wrapped_return.ll"
     assert "trmc.loop" not in m_wr.group(1), f"{fn_sub} must skip TRMC (wrapped-return mutual/closure recursion)"
+
+# 12-level 4-way DAG type graph must keep TRMC (`walkDag`), while 18-layer wrapper around TChain must decline TRMC (`walkDeepWrap`)
+m_dag = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkDag"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
+assert m_dag, "missing walkDag in trmc_type_traversal.ll"
+assert "trmc.loop" in m_dag.group(1), "walkDag (DAG type not containing TChain) must keep TRMC"
+m_dw = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkDeepWrap"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
+assert m_dw, "missing walkDeepWrap in trmc_type_traversal.ll"
+assert "trmc.loop" not in m_dw.group(1), "walkDeepWrap (18-layer wrapper around TChain) must skip TRMC"
 
 # Debug (`-g`) IR must still lower std.list.listMap with `trmc.loop`
 assert "trmc.loop" in dbg_ir, "trmc_dbg.ll must lower TRMC under -g"

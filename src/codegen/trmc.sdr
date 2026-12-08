@@ -11,11 +11,11 @@
 
 use std.control.{Foldable, forEach, any, all}
 use std.option.{Option, Some, None}
-use std.list.{listRev, listLen}
+use std.list.{listRev, listLen, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.str.{strStartsWith}
+use std.str.{strStartsWith, strJoin, intToStr}
 use builtins.{isFreestandingMode}
-use ast.{Type, TyArr, TyCon, TyComp, TyTuple, schemeBody, typesEqual, typeToString, patBoundNames, listContainsStr}
+use ast.{Type, TyVoid, TyVar, TyFresh, TyArr, TyCon, TyComp, TyTuple, schemeBody, typesEqual, patBoundNames, listContainsStr}
 use infer.{AdtInfo, VariantInfo}
 use infer.unify.{applyExplicitSubst, buildPairMap}
 use core.{
@@ -386,47 +386,98 @@ def canCalleeReachTarget(
     },
 }
 
-// Check whether `ty` equals `retTy` or can transitively carry a value of type `retTy` inside
-// any tuple, ADT/record wrapper (e.g. `Wrap(Chain)`, `Rec { v: Chain }`, `Option Chain`), or
-// mutable/immutable container (`Cell`, `MutArray`, `ImmArray`). Scalar primitives return `false`.
+def tyCanonicalKey(ty: Type): String = match ty {
+    TyVoid -> "0",
+    TyVar(v) -> "v:" + intToStr(strLen(v)) + ":" + v,
+    TyFresh(id) -> "q:" + intToStr(id),
+    TyCon(c) -> "c:" + intToStr(strLen(c)) + ":" + c,
+    TyArr(eff, ps, r) ->
+        "f(" + tyCanonicalKey(eff) + "|" + strJoin(listMap(ps, tyCanonicalKey), ",") + "->" + tyCanonicalKey(r) + ")",
+    TyTuple(es) ->
+        "t(" + strJoin(listMap(es, tyCanonicalKey), ";") + ")",
+    TyComp(a, b) ->
+        "a(" + tyCanonicalKey(a) + "," + tyCanonicalKey(b) + ")",
+}
+
+// Check whether `startTy` equals `retTy` or can transitively carry a value of type `retTy`
+// inside any tuple, ADT/record wrapper (e.g. `Wrap(Chain)`, `Rec { v: Chain }`, `Option Chain`),
+// or container (`Cell`, `MutArray`, `ImmArray`). Uses a per-query shared visited set keyed by
+// canonical instantiated type (O(V) on DAGs) and conservatively returns `true` if the expansion
+// budget (> 256 distinct composite types) is exceeded so deep wrappers never produce false negatives.
 def tyCanContainRetTy(
     adtReg: Map String AdtInfo,
-    ty: Type,
-    retTy: Type,
-    visited: List String,
-    depth: Int
-): Bool =
-    if (typesEqual(ty, retTy)) true
-    else if (depth <= 0) false
-    else match ty {
-        TyTuple(elems) ->
-            any(elems, (e: Type) -> tyCanContainRetTy(adtReg, e, retTy, visited, depth - 1)),
-        TyComp(TyCon(conName), elemTy) if (conName == "Cell" || conName == "MutArray" || conName == "ImmArray") ->
-            tyCanContainRetTy(adtReg, elemTy, retTy, visited, depth - 1),
-        _ -> {
-            let (adtNameOpt, typeArgs) = adtHeadAndArgs(ty);
-            match adtNameOpt {
-                None -> false,
-                Some(adtName) -> match mapGet(adtReg, adtName) {
-                    None -> false,
-                    Some(ainfo) -> {
-                        let key = typeToString(ty);
-                        if (listContainsStr(visited, key)) false
-                        else {
-                            let nextVisited = Cons(key, visited);
-                            let sub = buildPairMap(ainfo.typeParams, typeArgs);
-                            any(ainfo.variants, (vi: VariantInfo) ->
-                                any(vi.fieldTypes, (ft: Type) -> {
-                                    let concreteFt = applyExplicitSubst(ft, sub);
-                                    tyCanContainRetTy(adtReg, concreteFt, retTy, nextVisited, depth - 1)
-                                })
-                            )
+    startTy: Type,
+    retTy: Type
+): Bool = {
+    let seen: Map String Bool = mapNew();
+    let steps = cell 0;
+    let stack: Cell (List Type) = cell [startTy];
+    let found = cell false;
+    while (!@found && match @stack { Nil -> false, _ -> true }) {
+        match @stack {
+            Cons(cur, rest) -> {
+                stack <- rest;
+                if (typesEqual(cur, retTy)) {
+                    found <- true
+                } else match cur {
+                    TyVoid -> (),
+                    TyVar(_) -> (),
+                    TyFresh(_) -> (),
+                    TyArr(_, _, _) -> (),
+                    TyTuple(elems) -> {
+                        let k = tyCanonicalKey(cur);
+                        if (!mapContains(seen, k)) {
+                            steps <- @steps + 1;
+                            if (@steps > 256) found <- true
+                            else {
+                                mapInsert(seen, k, true);
+                                forEach(elems, (e: Type) -> stack <- Cons(e, @stack))
+                            }
                         }
                     },
-                },
-            }
-        },
-    }
+                    TyComp(TyCon(conName), elemTy) if (conName == "Cell" || conName == "MutArray" || conName == "ImmArray") -> {
+                        let k = tyCanonicalKey(cur);
+                        if (!mapContains(seen, k)) {
+                            steps <- @steps + 1;
+                            if (@steps > 256) found <- true
+                            else {
+                                mapInsert(seen, k, true);
+                                stack <- Cons(elemTy, @stack)
+                            }
+                        }
+                    },
+                    _ -> {
+                        let (adtNameOpt, typeArgs) = adtHeadAndArgs(cur);
+                        match adtNameOpt {
+                            None -> (),
+                            Some(adtName) -> match mapGet(adtReg, adtName) {
+                                None -> (),
+                                Some(ainfo) -> {
+                                    let k = tyCanonicalKey(cur);
+                                    if (!mapContains(seen, k)) {
+                                        steps <- @steps + 1;
+                                        if (@steps > 256) found <- true
+                                        else {
+                                            mapInsert(seen, k, true);
+                                            let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                                            forEach(ainfo.variants, (vi: VariantInfo) ->
+                                                forEach(vi.fieldTypes, (ft: Type) ->
+                                                    stack <- Cons(applyExplicitSubst(ft, sub), @stack)
+                                                )
+                                            )
+                                        }
+                                    }
+                                },
+                            },
+                        }
+                    },
+                }
+            },
+            Nil -> (),
+        }
+    };
+    @found
+}
 
 def termContainsSelfOrMutualCall(
     fnName: String,
@@ -492,10 +543,10 @@ def termContainsRetCall(
 ): Bool = match tm.tnode {
     TmApplyDir(vd, args) ->
         (isExternalSidraCallee(fnName, paramCount, lookupFn, externs, vd.vname, listLen(args))
-            && tyCanContainRetTy(adtReg, schemeBody(tm.tscm), retTy, Nil, 16))
+            && tyCanContainRetTy(adtReg, schemeBody(tm.tscm), retTy))
         || any(args, (a: TaggedTerm) -> termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, a)),
     TmApplyCls(fnTm, args) ->
-        tyCanContainRetTy(adtReg, schemeBody(tm.tscm), retTy, Nil, 16)
+        tyCanContainRetTy(adtReg, schemeBody(tm.tscm), retTy)
         || termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, fnTm)
         || any(args, (a: TaggedTerm) -> termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, a)),
     TmMakeData(_, _, fields, _, _) ->
