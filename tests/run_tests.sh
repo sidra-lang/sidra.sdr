@@ -26230,10 +26230,13 @@ extern "c_u16_widen" def cU16Widen(x: UInt16): Int32
 extern "c_pair_spill" def cPairSpill(a: Int, b: Int, c: Int, d: Int, e: Int, p: PairArr, g: Int): Int
 extern "c_simd_pair" def cSimdPair(v: Simd L4 Float32, a: Int, b: Int, c: Int, d: Int, p: PairArr, tail: Int): Int
 extern "c_simd256_fpair" def cSimd256FPair(v: Simd L8 Float32, d0: Float, d1: Float, d2: Float, d3: Float, d4: Float, fp: FPairArr, tail: Int): Int
+extern "c_echo_v8f" def cEchoV8f(v: Simd L8 Float32): Simd L8 Float32
+extern ptr def callEchoV8fFp(fp: CFnPtr (Simd L8 Float32 -> Simd L8 Float32), v: Simd L8 Float32): Simd L8 Float32
 
 data SmallEnum { SeA, SeB, SeC }
 type EnumRow = CArray N4096 SmallEnum
 type EnumImg = CArray N40000 EnumRow
+type PolyGrid a = CArray N40000 (CArray N4096 a)
 
 pub extern "sdr_a3_ult" def a3ULt(a: Int, b: Int): Bool = __rtULt(a, b)
 pub extern "sdr_a3_ule" def a3ULe(a: Int, b: Int): Bool = __rtULe(a, b)
@@ -26284,8 +26287,17 @@ pub extern "sdr_a3_call_c_simd256_fpair" def a3CallCSimd256FPair(v: Simd L8 Floa
     cSimd256FPair(v, d0, d1, d2, d3, d4, @sp, tail)
 }
 
+pub extern "sdr_a3_echo_v8f" def a3EchoV8f(v: Simd L8 Float32): Simd L8 Float32 = v
+pub extern "sdr_a3_call_c_echo_v8f" def a3CallCEchoV8f(v: Simd L8 Float32): Simd L8 Float32 = cEchoV8f(v)
+pub extern "sdr_a3_call_fp_echo_v8f" def a3CallFpEchoV8f(fp: CFnPtr (Simd L8 Float32 -> Simd L8 Float32), v: Simd L8 Float32): Simd L8 Float32 = callEchoV8fFp(fp, v)
+
 pub extern "sdr_a3_enum_arr_625m_sz" def a3EnumArr625mSz(): Int = {
     let p: Cell EnumImg = __rtPtrToCell(__rtIntToPtr(0));
+    __rtSizeOf(p)
+}
+
+pub extern "sdr_a3_poly_grid_u16_sz" def a3PolyGridU16Sz(): Int = {
+    let p: Cell (PolyGrid UInt16) = __rtPtrToCell(__rtIntToPtr(0));
     __rtSizeOf(p)
 }
 
@@ -26347,6 +26359,11 @@ assert_eq "t89_a3_ir_ult" "1" "$(grep -c "icmp ult i64" "$T89_DIR/t89_a3_layout.
 assert_eq "t89_a3_ir_udiv" "1" "$(grep -c "udiv i64" "$T89_DIR/t89_a3_layout.ll" | awk '{print ($1 >= 1)}')"
 assert_eq "t89_a3_ir_urem" "1" "$(grep -c "urem i64" "$T89_DIR/t89_a3_layout.ll" | awk '{print ($1 >= 1)}')"
 assert_eq "t89_a3_ir_i16" "1" "$(grep -c "store i16" "$T89_DIR/t89_a3_layout.ll" | awk '{print ($1 >= 1)}')"
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src --target ios -e "$T89_DIR/t89_a3_layout.sdr" -o "$T89_DIR/t89_a3_layout_arm64.ll"
+assert_eq "t89_a3_arm64_v8f_sret16" "1" "$(awk '/^define .*@sdr_a3_echo_v8f\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_layout_arm64.ll" | grep -c "sret(<8 x float>) align 16" | awk '{print ($1 >= 1)}')"
+assert_eq "t89_a3_arm64_v8f_load16" "1" "$(awk '/^define .*@sdr_a3_echo_v8f\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_layout_arm64.ll" | grep -c "load <8 x float>, ptr %carg0, align 16" | awk '{print ($1 >= 1)}')"
+assert_eq "t89_a3_arm64_v8f_no_align32" "0" "$(awk '/^define .*@sdr_a3_echo_v8f\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_layout_arm64.ll" | grep -c "align 32")"
+assert_eq "t89_a3_arm64_v8f_fp_sret16" "1" "$(awk '/^define .*@a3CallFpEchoV8f\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_layout_arm64.ll" | grep -c "call void (ptr, ptr) .*sret(<8 x float>) align 16" | awk '{print ($1 >= 1)}')"
 cat > "$T89_DIR/t89_a3_main.c" << 'EOF'
 #include <assert.h>
 #include <stdbool.h>
@@ -26372,6 +26389,7 @@ int64_t c_simd256_fpair(v8f_t v, double d0, double d1, double d2, double d3, dou
     (void)v;
     return (int64_t)(d0 + d1 + d2 + d3 + d4 + fp.ds[0] + 2.0 * fp.ds[1]) + 4 * tail;
 }
+v8f_t c_echo_v8f(v8f_t v) { return v; }
 
 extern bool sdr_a3_ult(uint64_t a, uint64_t b);
 extern bool sdr_a3_ule(uint64_t a, uint64_t b);
@@ -26387,7 +26405,11 @@ extern int64_t sdr_a3_simd_pair(v4f_t v, int64_t a, int64_t b, int64_t c, int64_
 extern int64_t sdr_a3_call_c_simd_pair(v4f_t v, int64_t a, int64_t b, int64_t c, int64_t d, int64_t x0, int64_t x1, int64_t tail);
 extern int64_t sdr_a3_simd256_fpair(v8f_t v, double d0, double d1, double d2, double d3, double d4, FPairArr fp, int64_t tail);
 extern int64_t sdr_a3_call_c_simd256_fpair(v8f_t v, double d0, double d1, double d2, double d3, double d4, double x0, double x1, int64_t tail);
+extern v8f_t sdr_a3_echo_v8f(v8f_t v);
+extern v8f_t sdr_a3_call_c_echo_v8f(v8f_t v);
+extern v8f_t sdr_a3_call_fp_echo_v8f(v8f_t (*fp)(v8f_t), v8f_t v);
 extern int64_t sdr_a3_enum_arr_625m_sz(void);
+extern int64_t sdr_a3_poly_grid_u16_sz(void);
 extern int64_t sdr_a3_verify_layouts(void *pg, void *ch, void *nu, void *th, void *pk, void *sl, void *sb, int64_t *out);
 
 int main(void) {
@@ -26425,7 +26447,23 @@ int main(void) {
     assert(sdr_a3_call_c_simd_pair(vf, 0, 0, 0, 0, 111, 222, 6) == 579);
     assert(sdr_a3_simd256_fpair(v8, 0.0, 0.0, 0.0, 0.0, 0.0, fpa, 6) == 579);
     assert(sdr_a3_call_c_simd256_fpair(v8, 0.0, 0.0, 0.0, 0.0, 0.0, 111.0, 222.0, 6) == 579);
+    {
+        v8f_t in8 = {1.25f, 2.5f, 3.75f, 5.0f, 6.25f, 7.5f, 8.75f, 10.0f};
+        volatile v8f_t r1 = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+        volatile v8f_t r2 = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+        volatile v8f_t r3 = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+        r1 = sdr_a3_echo_v8f(in8);
+        r2 = sdr_a3_call_c_echo_v8f(in8);
+        r3 = sdr_a3_call_fp_echo_v8f(c_echo_v8f, in8);
+        v8f_t o1 = r1, o2 = r2, o3 = r3;
+        for (int i = 0; i < 8; i++) {
+            assert(o1[i] == in8[i]);
+            assert(o2[i] == in8[i]);
+            assert(o3[i] == in8[i]);
+        }
+    }
     assert(sdr_a3_enum_arr_625m_sz() == 655360000);
+    assert(sdr_a3_poly_grid_u16_sz() == 327680000);
 
     void *pg = calloc(1, sizeof(gc_page_t));
     void *ch = calloc(1, sizeof(gc_chunk_t));
@@ -26577,6 +26615,14 @@ with open(sys.argv[1], "w") as f:
 PYEOF
 if "$SIDRA_BIN" check --freestanding --no-project "$T89_DIR/t89_a3_neg_enum257.sdr" 2>"$T89_DIR/t89_a3_neg_e257.err"; then
     echo "FAIL [t89_a3_neg_enum257]: freestanding check accepted >1 GiB 257-variant enum CArray" >&2
+    exit 1
+fi
+cat > "$T89_DIR/t89_a3_neg_poly_grid.sdr" << 'EOF'
+type PolyGrid a = CArray N40000 (CArray N4096 a)
+pub extern "bad_pg" def badPg(p: Cell (PolyGrid Int)): Int = __rtSizeOf(p)
+EOF
+if "$SIDRA_BIN" check --freestanding --no-project "$T89_DIR/t89_a3_neg_poly_grid.sdr" 2>"$T89_DIR/t89_a3_neg_pg.err"; then
+    echo "FAIL [t89_a3_neg_poly_grid]: freestanding check accepted >1 GiB polymorphic PolyGrid Int instantiation" >&2
     exit 1
 fi
 cat > "$T89_DIR/t89_a3_neg_byval.sdr" << 'EOF'
