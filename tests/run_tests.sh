@@ -30465,6 +30465,48 @@ data L16 { L16(L15) }
 data L17 { L17(L16) }
 data L18 { L18(L17) }
 
+// 18-layer single-forwarding generic control (linear type size -> keeps TRMC)
+data C0 a { CE0, CD0(Cell a) }
+data C1 a { CE1, CD1(Cell (C0 a)) }
+data C2 a { CE2, CD2(Cell (C1 a)) }
+data C3 a { CE3, CD3(Cell (C2 a)) }
+data C4 a { CE4, CD4(Cell (C3 a)) }
+data C5 a { CE5, CD5(Cell (C4 a)) }
+data C6 a { CE6, CD6(Cell (C5 a)) }
+data C7 a { CE7, CD7(Cell (C6 a)) }
+data C8 a { CE8, CD8(Cell (C7 a)) }
+data C9 a { CE9, CD9(Cell (C8 a)) }
+data C10 a { CE10, CD10(Cell (C9 a)) }
+data C11 a { CE11, CD11(Cell (C10 a)) }
+data C12 a { CE12, CD12(Cell (C11 a)) }
+data C13 a { CE13, CD13(Cell (C12 a)) }
+data C14 a { CE14, CD14(Cell (C13 a)) }
+data C15 a { CE15, CD15(Cell (C14 a)) }
+data C16 a { CE16, CD16(Cell (C15 a)) }
+data C17 a { CE17, CD17(Cell (C16 a)) }
+data C18 a { CE18, CD18(Cell (C17 a)) }
+
+// 18-layer `(a, a)` doubling generic chain (2^18 leaves -> hits 2048 node budget fast & conservatively declines TRMC)
+data G0 a { GE0, GD0(Cell a) }
+data G1 a { GE1, GD1(Cell (G0 (a, a))) }
+data G2 a { GE2, GD2(Cell (G1 (a, a))) }
+data G3 a { GE3, GD3(Cell (G2 (a, a))) }
+data G4 a { GE4, GD4(Cell (G3 (a, a))) }
+data G5 a { GE5, GD5(Cell (G4 (a, a))) }
+data G6 a { GE6, GD6(Cell (G5 (a, a))) }
+data G7 a { GE7, GD7(Cell (G6 (a, a))) }
+data G8 a { GE8, GD8(Cell (G7 (a, a))) }
+data G9 a { GE9, GD9(Cell (G8 (a, a))) }
+data G10 a { GE10, GD10(Cell (G9 (a, a))) }
+data G11 a { GE11, GD11(Cell (G10 (a, a))) }
+data G12 a { GE12, GD12(Cell (G11 (a, a))) }
+data G13 a { GE13, GD13(Cell (G12 (a, a))) }
+data G14 a { GE14, GD14(Cell (G13 (a, a))) }
+data G15 a { GE15, GD15(Cell (G14 (a, a))) }
+data G16 a { GE16, GD16(Cell (G15 (a, a))) }
+data G17 a { GE17, GD17(Cell (G16 (a, a))) }
+data G18 a { GE18, GD18(Cell (G17 (a, a))) }
+
 def walkDag(n: Int, f: Int -> D12): TChain =
     if (n <= 0) TEnd
     else match f(n) {
@@ -30479,14 +30521,37 @@ def walkDeepWrap(n: Int, cut: Int, fs: MutArray (Int -> L18)): TChain =
         L18(L17(L16(L15(L14(L13(L12(L11(L10(L9(L8(L7(L6(L5(L4(L3(L2(L1(v)))))))))))))))))) -> v,
     }
 
+def walkGenCtrl(n: Int, f: Int -> C18 Int): TChain =
+    if (n <= 0) TEnd
+    else match f(n) {
+        CE18 -> TLink(n, walkGenCtrl(n - 1, f)),
+        _ -> TEnd,
+    }
+
+def walkGenDouble(n: Int, f: Int -> G18 Int): TChain =
+    if (n <= 0) TEnd
+    else match f(n) {
+        GE18 -> TLink(n, walkGenDouble(n - 1, f)),
+        _ -> TEnd,
+    }
+
 def goDag(n: Int): D12 = if (n <= 0) DE12 else goDag(n - 1)
+def goGenCtrl(n: Int): C18 Int = if (n <= 0) CE18 else goGenCtrl(n - 1)
+def goGenDouble(n: Int): G18 Int = if (n <= 0) GE18 else goGenDouble(n - 1)
 
 def main(): Void = {
     let arr: MutArray (Int -> D12) = arrayNew(1, goDag);
     let r1 = walkDag(argCount() + 2, arrayGet(arr, 0));
     let fs: MutArray (Int -> L18) = arrayNew(1, (_: Int) -> L18(L17(L16(L15(L14(L13(L12(L11(L10(L9(L8(L7(L6(L5(L4(L3(L2(L1(TEnd)))))))))))))))))));
     let r2 = walkDeepWrap(2, -1, fs);
-    let ok = (match r1 { TLink(_, _) -> true, TEnd -> false }) && (match r2 { TEnd -> true, TLink(_, _) -> false });
+    let cs: MutArray (Int -> C18 Int) = arrayNew(1, goGenCtrl);
+    let r3 = walkGenCtrl(argCount() + 2, arrayGet(cs, 0));
+    let gs: MutArray (Int -> G18 Int) = arrayNew(1, goGenDouble);
+    let r4 = walkGenDouble(argCount() + 2, arrayGet(gs, 0));
+    let ok = (match r1 { TLink(_, _) -> true, TEnd -> false })
+        && (match r2 { TEnd -> true, TLink(_, _) -> false })
+        && (match r3 { TLink(_, _) -> true, TEnd -> false })
+        && (match r4 { TLink(_, _) -> true, TEnd -> false });
     printLn(if (ok) "TRMC_TYPE_TRAVERSAL_OK" else "FAIL")
 }
 EOF
@@ -30723,13 +30788,19 @@ for fn_sub in ["walkWrapped", "walkCloWrapped"]:
     assert m_wr, f"missing {fn_sub} in trmc_wrapped_return.ll"
     assert "trmc.loop" not in m_wr.group(1), f"{fn_sub} must skip TRMC (wrapped-return mutual/closure recursion)"
 
-# 12-level 4-way DAG type graph must keep TRMC (`walkDag`), while 18-layer wrapper around TChain must decline TRMC (`walkDeepWrap`)
+# 12-level 4-way DAG & 18-layer single-forwarding generic control must keep TRMC, while 18-layer TChain wrapper & 18-layer `(a,a)` doubling generic chain must decline TRMC
 m_dag = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkDag"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
 assert m_dag, "missing walkDag in trmc_type_traversal.ll"
 assert "trmc.loop" in m_dag.group(1), "walkDag (DAG type not containing TChain) must keep TRMC"
+m_gc = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkGenCtrl"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
+assert m_gc, "missing walkGenCtrl in trmc_type_traversal.ll"
+assert "trmc.loop" in m_gc.group(1), "walkGenCtrl (18-layer linear generic control) must keep TRMC"
 m_dw = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkDeepWrap"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
 assert m_dw, "missing walkDeepWrap in trmc_type_traversal.ll"
 assert "trmc.loop" not in m_dw.group(1), "walkDeepWrap (18-layer wrapper around TChain) must skip TRMC"
+m_gd = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkGenDouble"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
+assert m_gd, "missing walkGenDouble in trmc_type_traversal.ll"
+assert "trmc.loop" not in m_gd.group(1), "walkGenDouble (18-layer (a,a) doubling chain) must hit node budget and conservatively skip TRMC"
 
 # Debug (`-g`) IR must still lower std.list.listMap with `trmc.loop`
 assert "trmc.loop" in dbg_ir, "trmc_dbg.ll must lower TRMC under -g"
