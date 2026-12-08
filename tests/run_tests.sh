@@ -26763,6 +26763,256 @@ if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_a3_neg_byval.sdr" -
     exit 1
 fi
 
+# 89al. Track B: Pure Sidra `sdr_sys_write_atomic`, `sdr_sys_write_excl`, `sdr_sys_apply_umask_mode`, `sdr_sys_copy_file` & `sdr_os_vm_release_pages`
+cat > "$T89_DIR/t89_tb_fs_vm.c" << 'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <sys/stat.h>
+#else
+#include <windows.h>
+#endif
+
+extern int32_t sdr_sys_write_atomic(const char *path, const void *buf, int64_t len, int32_t mode);
+extern int32_t sdr_sys_write_excl(const char *path, const void *buf, int64_t len, int32_t mode);
+extern int32_t sdr_sys_apply_umask_mode(const char *path, int32_t base_mode);
+extern int32_t sdr_sys_copy_file(const char *src, const char *dst, int32_t make_exec);
+extern int64_t sdr_sys_file_size(const char *path);
+extern int32_t sdr_sys_file_exists(const char *path);
+extern void *sdr_os_vm_alloc_pages(size_t size);
+extern void sdr_os_vm_free_pages(void *ptr, size_t size);
+extern void sdr_os_vm_release_pages(void *addr, size_t len, int32_t aggressive);
+
+static void check_file_contents(const char *path, const char *expected) {
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    char buf[128];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    assert(n == strlen(expected) && memcmp(buf, expected, n) == 0);
+}
+
+int main(int argc, char **argv) {
+    assert(argc >= 2);
+    const char *dir = argv[1];
+    char p1[512], p2[512], p3[512], p4[512], p5[512], pmissing[512];
+    snprintf(p1, sizeof(p1), "%s/atomic_a.txt", dir);
+    snprintf(p2, sizeof(p2), "%s/excl_b.txt", dir);
+    snprintf(p3, sizeof(p3), "%s/copy_c.txt", dir);
+    snprintf(p4, sizeof(p4), "%s/exec_src.sh", dir);
+    snprintf(p5, sizeof(p5), "%s/exec_dst.sh", dir);
+    snprintf(pmissing, sizeof(pmissing), "%s/no_such_dir/file.txt", dir);
+
+    /* 1. sdr_sys_write_atomic: invalid args, empty, explicit mode, mode preservation */
+    assert(sdr_sys_write_atomic(NULL, "x", 1, -1) == -1);
+    assert(sdr_sys_write_atomic("", "x", 1, -1) == -1);
+    assert(sdr_sys_write_atomic(p1, "x", -1, -1) == -1);
+    assert(sdr_sys_write_atomic(p1, NULL, 1, -1) == -1);
+    assert(sdr_sys_write_atomic(pmissing, "x", 1, -1) == -1);
+    assert(sdr_sys_write_atomic(p1, "", 0, 0600) == 0);
+    assert(sdr_sys_file_size(p1) == 0);
+#if !defined(_WIN32)
+    {
+        struct stat st;
+        assert(stat(p1, &st) == 0 && (st.st_mode & 0777) == 0600);
+    }
+#endif
+    assert(sdr_sys_write_atomic(p1, "hello-atomic", 12, -1) == 0);
+    check_file_contents(p1, "hello-atomic");
+#if !defined(_WIN32)
+    {
+        /* mode = -1 must preserve existing 0600 mode on overwrite */
+        struct stat st;
+        assert(stat(p1, &st) == 0 && (st.st_mode & 0777) == 0600);
+    }
+#endif
+
+    /* 2. sdr_sys_write_excl + sdr_sys_apply_umask_mode */
+    assert(sdr_sys_write_excl(NULL, "x", 1, 0600) == -1);
+    assert(sdr_sys_write_excl(p2, "excl-v1", 7, 0600) == 0);
+    assert(sdr_sys_write_excl(p2, "excl-v2", 7, 0600) == 1); /* EEXIST */
+    check_file_contents(p2, "excl-v1");
+    assert(sdr_sys_apply_umask_mode(p2, 0644) == 0);
+    check_file_contents(p2, "excl-v1");
+#if !defined(_WIN32)
+    {
+        struct stat st;
+        mode_t um = umask(0);
+        umask(um);
+        assert(stat(p2, &st) == 0 && (st.st_mode & 0777) == (0644 & ~um));
+    }
+#endif
+
+    /* 3. sdr_sys_copy_file: regular copy, make_exec rejection (preserves existing dst), exec copy */
+    assert(sdr_sys_copy_file(NULL, p3, 0) == -1);
+    assert(sdr_sys_copy_file(p1, p3, 0) == 0);
+    check_file_contents(p3, "hello-atomic");
+#if !defined(_WIN32)
+    /* non-exec source with make_exec=1 must fail WITHOUT removing existing p3 */
+    assert(sdr_sys_copy_file(p1, p3, 1) == -1);
+    assert(sdr_sys_file_exists(p3) == 1);
+    assert(sdr_sys_copy_file(dir, p3, 0) == -1);
+    assert(sdr_sys_file_exists(p3) == 1);
+#endif
+    assert(sdr_sys_write_atomic(p4, "#!/bin/sh\n", 10, 0755) == 0);
+    assert(sdr_sys_copy_file(p4, p5, 1) == 0);
+    check_file_contents(p5, "#!/bin/sh\n");
+
+#if defined(_WIN32)
+    /* Win32 readonly destination must be preserved (content + FILE_ATTRIBUTE_READONLY) */
+    {
+        char pro[512];
+        snprintf(pro, sizeof(pro), "%s/ro_dst.txt", dir);
+        assert(sdr_sys_write_atomic(pro, "ro-keep", 7, 0444) == 0);
+        DWORD a0 = GetFileAttributesA(pro);
+        assert(a0 != INVALID_FILE_ATTRIBUTES && (a0 & FILE_ATTRIBUTE_READONLY) != 0);
+        assert(sdr_sys_copy_file(pmissing, pro, 0) == -1);
+        DWORD a1 = GetFileAttributesA(pro);
+        assert(a1 != INVALID_FILE_ATTRIBUTES && (a1 & FILE_ATTRIBUTE_READONLY) != 0);
+        check_file_contents(pro, "ro-keep");
+        assert(sdr_sys_copy_file(p1, pro, 0) == -1);
+        DWORD a2 = GetFileAttributesA(pro);
+        assert(a2 != INVALID_FILE_ATTRIBUTES && (a2 & FILE_ATTRIBUTE_READONLY) != 0);
+        check_file_contents(pro, "ro-keep");
+        (void)SetFileAttributesA(pro, a2 & ~FILE_ATTRIBUTE_READONLY);
+    }
+#endif
+
+#if !defined(_WIN32)
+    /* Verify zero leaked .tmp / .gsp_ scratch files in dir */
+    {
+        DIR *d = opendir(dir);
+        assert(d != NULL);
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            assert(strstr(ent->d_name, ".tmp.") == NULL);
+            assert(strncmp(ent->d_name, ".gsp_", 5) != 0);
+        }
+        closedir(d);
+    }
+#endif
+
+    /* 4. sdr_os_vm_release_pages: aligned, unaligned, sub-page, NULL, and overflow guards */
+    sdr_os_vm_release_pages(NULL, 0, 0);
+    sdr_os_vm_release_pages(NULL, 65536, 1);
+    sdr_os_vm_release_pages((void *)(uintptr_t)(UINTPTR_MAX - 15u), 8u, 0);
+    sdr_os_vm_release_pages((void *)(uintptr_t)(UINTPTR_MAX - 15u), 32u, 1);
+    void *vm = sdr_os_vm_alloc_pages(65536);
+    assert(vm != NULL);
+    memset(vm, 0x5A, 65536);
+    sdr_os_vm_release_pages((unsigned char *)vm + 17, 100, 0);        /* sub-page no-op */
+    sdr_os_vm_release_pages((unsigned char *)vm + 17, 40000, 0);      /* unaligned interior */
+    sdr_os_vm_release_pages(vm, 65536, 1);                            /* full aggressive */
+    sdr_os_vm_free_pages(vm, 65536);
+
+    puts("TRACK_B_FS_VM_OK");
+    return 0;
+}
+EOF
+mkdir -p "$T89_DIR/tb_work"
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/t89_tb_fs_vm.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_tb_fs_vm$EXE_EXT"
+assert_eq "t89_track_b_fs_vm" "TRACK_B_FS_VM_OK" "$("$T89_DIR/t89_tb_fs_vm$EXE_EXT" "$T89_DIR/tb_work")"
+
+# Observable VM page-alignment contract check against standalone `runtime/src/rt_vm.sdr`
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/rt_vm.sdr -o "$T89_DIR/t89_tb_rt_vm.ll"
+cat > "$T89_DIR/t89_tb_vm_mock.c" << 'EOF'
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+extern void sdr_os_vm_release_pages(void *addr, size_t len, int32_t aggressive);
+
+static size_t g_ps = 4096u;
+static int g_calls = 0;
+static uintptr_t g_last_addr = 0;
+static size_t g_last_len = 0;
+static int32_t g_last_agg = -1;
+
+size_t sdr_os_page_size(void) { return g_ps; }
+
+void sdr_os_vm_advise_release(void *aligned_addr, size_t aligned_len, int32_t aggressive) {
+    g_calls++;
+    g_last_addr = (uintptr_t)aligned_addr;
+    g_last_len = aligned_len;
+    g_last_agg = aggressive;
+}
+
+static void reset_obs(void) {
+    g_calls = 0;
+    g_last_addr = 0;
+    g_last_len = 0;
+    g_last_agg = -1;
+}
+
+int main(void) {
+    const size_t page_sizes[3] = {4096u, 16384u, 65536u};
+    for (int pi = 0; pi < 3; pi++) {
+        g_ps = page_sizes[pi];
+        for (int32_t agg = 0; agg <= 1; agg++) {
+            const uintptr_t base = (uintptr_t)0x10000000u;
+
+            reset_obs();
+            sdr_os_vm_release_pages(NULL, g_ps * 4u, agg);
+            assert(g_calls == 0);
+
+            reset_obs();
+            sdr_os_vm_release_pages((void *)base, 0u, agg);
+            assert(g_calls == 0);
+
+            /* Sub-page and zero-interior spans must not invoke OS advise */
+            reset_obs();
+            sdr_os_vm_release_pages((void *)(base + 17u), g_ps / 2u, agg);
+            assert(g_calls == 0);
+
+            reset_obs();
+            sdr_os_vm_release_pages((void *)(base + 1u), g_ps * 2u - 2u, agg);
+            assert(g_calls == 0);
+
+            /* Exact single interior page */
+            reset_obs();
+            sdr_os_vm_release_pages((void *)(base + 1u), g_ps * 2u - 1u, agg);
+            assert(g_calls == 1 && g_last_addr == base + g_ps && g_last_len == g_ps && g_last_agg == agg);
+
+            /* Exact page-aligned multi-page range */
+            reset_obs();
+            sdr_os_vm_release_pages((void *)base, g_ps * 4u, agg);
+            assert(g_calls == 1 && g_last_addr == base && g_last_len == g_ps * 4u && g_last_agg == agg);
+
+            /* Unaligned start + end trimming to 2 interior pages */
+            reset_obs();
+            sdr_os_vm_release_pages((void *)(base + 17u), g_ps * 3u + 500u, agg);
+            assert(g_calls == 1 && g_last_addr == base + g_ps && g_last_len == g_ps * 2u && g_last_agg == agg);
+
+            /* Range crossing signed INT64_MAX must use unsigned comparison */
+            const uintptr_t hi = (uintptr_t)UINT64_C(0x7fffffffffff0000);
+            reset_obs();
+            sdr_os_vm_release_pages((void *)hi, g_ps * 4u, agg);
+            assert(g_calls == 1 && g_last_addr == hi && g_last_len == g_ps * 4u && g_last_agg == agg);
+
+            /* Unsigned wrap on rawStart + len and rawStart + (ps - 1) */
+            reset_obs();
+            sdr_os_vm_release_pages((void *)(UINTPTR_MAX - 15u), 32u, agg);
+            assert(g_calls == 0);
+
+            reset_obs();
+            sdr_os_vm_release_pages((void *)(UINTPTR_MAX - 15u), 8u, agg);
+            assert(g_calls == 0);
+        }
+    }
+    puts("TRACK_B_VM_ALIGN_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/t89_tb_rt_vm.ll" -o "$T89_DIR/t89_tb_rt_vm.o"
+"$CC" $HOST_CC_TARGET -O2 "$T89_DIR/t89_tb_vm_mock.c" "$T89_DIR/t89_tb_rt_vm.o" -o "$T89_DIR/t89_tb_vm_mock$EXE_EXT"
+assert_eq "t89_track_b_vm_align" "TRACK_B_VM_ALIGN_OK" "$("$T89_DIR/t89_tb_vm_mock$EXE_EXT")"
+
 echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr/gc_aux.sdr/gc.sdr verified"
 PASS=$((PASS + 1))
 

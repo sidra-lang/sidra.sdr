@@ -17,7 +17,7 @@ typedef struct {
     int32_t kind;       /* 0 = ENOENT/ENOTDIR, -1 = error, 1 = reg/other, 2 = dir, 3 = symlink, 4 = win dir symlink */
     int32_t is_reg;     /* 1 if regular file, else 0 */
     int32_t is_exec;    /* 1 if regular file & executable, else 0 */
-    int32_t pad0;
+    int32_t file_mode;  /* POSIX st_mode & 07777, or -1 when unavailable/Win32 */
     uint64_t dev;       /* POSIX st_dev / Win32 dwVolumeSerialNumber */
     uint64_t ino;       /* POSIX st_ino / Win32 nFileIndexHigh<<32|Low */
     int64_t size;       /* file size in bytes (or -1) */
