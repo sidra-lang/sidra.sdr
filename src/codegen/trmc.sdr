@@ -1,0 +1,1020 @@
+// Tail Recursion Modulo Constructor (TRMC) Analysis (`codegen.trmc`)
+//
+// Shared backend-independent analysis identifying top-level self-recursive functions
+// whose tail arms construct a boxed ADT node around a single self-recursive hole
+// (supporting both direct `Ctor(..., self(...))` and ANF `let r = self(...); Ctor(..., r)`
+// forms, hybrid direct self-tail calls such as `listFilter`, right-spine tree recursion,
+// and heterogeneous multi-constructor ADTs).
+//
+// Lowering is performed strictly inside each backend (Native LLVM, JS, WasmGC) so
+// Core IR (`--dump-core`) remains 100% pure functional for Lean 4 `sidra-check` and `sidra verify`.
+
+use std.control.{Foldable, forEach, any, all}
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesToString}
+use std.str.{strStartsWith, intToStr}
+use builtins.{isFreestandingMode}
+use ast.{Type, TyVoid, TyVar, TyFresh, TyArr, TyCon, TyComp, TyTuple, schemeBody, typesEqual, patBoundNames, listContainsStr}
+use infer.{AdtInfo, VariantInfo}
+use infer.unify.{buildPairMap}
+use core.{
+    TaggedTerm, CoreArm, FunDef, ExternDef,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls,
+    TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    adtHeadAndArgs
+}
+
+pub data TrmcCtorStep {
+    TrmcCtorStep {
+        tcsAdtName: String,
+        tcsTag: Int,
+        tcsFields: List TaggedTerm,
+        tcsFieldTys: List Type,
+        tcsTypeArgs: List Type,
+        tcsHoleIdx: Int,
+        tcsRecArgs: List TaggedTerm,
+        tcsIsLetForm: Bool,
+        tcsLetVar: String,
+    },
+}
+
+pub data TrmcHoleSite {
+    TrmcHoleSite {
+        thsTag: Int,
+        thsHoleIdx: Int,
+        thsFieldTys: List Type,
+    },
+}
+
+pub data TrmcPlan {
+    TrmcPlan {
+        tpFnName: String,
+        tpParamCount: Int,
+        tpRetTy: Type,
+        tpAdtName: String,
+        tpTypeArgs: List Type,
+        tpHoleSites: List TrmcHoleSite,
+        tpHasDirectTail: Bool,
+        tpSkipLets: Map String Bool,
+    },
+}
+
+// Strictly observationally pure expressions safe to evaluate before the recursive call
+// without altering side-effect ordering, trapping behavior, or mutable state reads.
+pub def isStrictlyPureTrmcSibling(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(_) -> true,
+    TmVar(_) -> true,
+    TmGlobalVar(_) -> true,
+    TmTuple(es) -> all(es, isStrictlyPureTrmcSibling),
+    _ -> false,
+}
+
+def pureTermMentionsVar(tm: TaggedTerm, target: String): Bool = match tm.tnode {
+    TmVar(v) -> v == target,
+    TmTuple(es) -> any(es, e -> pureTermMentionsVar(e, target)),
+    _ -> false,
+}
+
+def unwrapSingleBlock(tm: TaggedTerm): TaggedTerm = match tm.tnode {
+    TmBlock(Cons(only, Nil)) -> unwrapSingleBlock(only),
+    _ -> tm,
+}
+
+// Match direct Form A: `Ctor(e_0, ..., self(arg_0, ...), ..., e_{k-1})`
+// Picks the rightmost self-call whose field type equals `retTy` and where all fields to its
+// right are strictly pure (preserving exact left-to-right source evaluation order and enabling
+// right-spine TRMC on trees like `Node(self(l), self(r))`).
+pub def tryMatchTrmcDirectCtor(
+    fnName: String,
+    paramCount: Int,
+    retTy: Type,
+    tm: TaggedTerm
+): Option TrmcCtorStep = match tm.tnode {
+    TmMakeData(adtName, tag, fields, fieldTys, typeArgs) ->
+        if (!typesEqual(schemeBody(tm.tscm), retTy) || listLen(fields) != listLen(fieldTys)) None
+        else {
+            let bestIdx = cell (-1);
+            let bestArgs: Cell (List TaggedTerm) = cell Nil;
+            let curFields = cell fields;
+            let curTys = cell fieldTys;
+            let idx = cell 0;
+            while (match @curFields { Nil -> false, _ -> true }) {
+                match (@curFields, @curTys) {
+                    (Cons(f, rf), Cons(ft, rft)) -> {
+                        match f.tnode {
+                            TmApplyDir(vd, recArgs) if (vd.vname == fnName && listLen(recArgs) == paramCount && typesEqual(ft, retTy)) -> {
+                                if (all(rf, isStrictlyPureTrmcSibling)) {
+                                    bestIdx <- @idx;
+                                    bestArgs <- recArgs
+                                }
+                            },
+                            _ -> (),
+                        };
+                        curFields <- rf;
+                        curTys <- rft;
+                        idx <- @idx + 1
+                    },
+                    _ -> curFields <- Nil,
+                }
+            };
+            if (@bestIdx < 0) None
+            else Some(TrmcCtorStep {
+                tcsAdtName: adtName,
+                tcsTag: tag,
+                tcsFields: fields,
+                tcsFieldTys: fieldTys,
+                tcsTypeArgs: typeArgs,
+                tcsHoleIdx: @bestIdx,
+                tcsRecArgs: @bestArgs,
+                tcsIsLetForm: false,
+                tcsLetVar: "",
+            })
+        },
+    _ -> None,
+}
+
+// Match ANF / let-bound Form B: `let r = self(arg_0, ...); Ctor(v_0, ..., r, ..., v_{k-1})`
+// Since `self(...)` runs before all constructor field expressions in source order, EVERY sibling
+// field `j != holeIdx` must be strictly pure and must not reference `r`.
+pub def tryMatchTrmcLetCtor(
+    fnName: String,
+    paramCount: Int,
+    retTy: Type,
+    skipLets: Map String Bool,
+    tm: TaggedTerm
+): Option TrmcCtorStep = match tm.tnode {
+    TmLet(recVd, valTm, bodyTm) ->
+        if (mapContains(skipLets, recVd.vname)) None
+        else match valTm.tnode {
+            TmApplyDir(vd, recArgs) if (vd.vname == fnName && listLen(recArgs) == paramCount) -> {
+                let inner = unwrapSingleBlock(bodyTm);
+                match inner.tnode {
+                    TmMakeData(adtName, tag, fields, fieldTys, typeArgs) ->
+                        if (!typesEqual(schemeBody(inner.tscm), retTy) || listLen(fields) != listLen(fieldTys)) None
+                        else {
+                            let holeIdx = cell (-1);
+                            let valid = cell true;
+                            let curFields = cell fields;
+                            let curTys = cell fieldTys;
+                            let idx = cell 0;
+                            while (@valid && match @curFields { Nil -> false, _ -> true }) {
+                                match (@curFields, @curTys) {
+                                    (Cons(f, rf), Cons(ft, rft)) -> {
+                                        let isHoleVar = match f.tnode {
+                                            TmVar(vn) -> vn == recVd.vname,
+                                            _ -> false,
+                                        };
+                                        if (isHoleVar) {
+                                            if (@holeIdx >= 0 || !typesEqual(ft, retTy)) valid <- false
+                                            else holeIdx <- @idx
+                                        } else {
+                                            if (!isStrictlyPureTrmcSibling(f) || pureTermMentionsVar(f, recVd.vname)) {
+                                                valid <- false
+                                            }
+                                        };
+                                        curFields <- rf;
+                                        curTys <- rft;
+                                        idx <- @idx + 1
+                                    },
+                                    _ -> valid <- false,
+                                }
+                            };
+                            if (!@valid || @holeIdx < 0) None
+                            else Some(TrmcCtorStep {
+                                tcsAdtName: adtName,
+                                tcsTag: tag,
+                                tcsFields: fields,
+                                tcsFieldTys: fieldTys,
+                                tcsTypeArgs: typeArgs,
+                                tcsHoleIdx: @holeIdx,
+                                tcsRecArgs: recArgs,
+                                tcsIsLetForm: true,
+                                tcsLetVar: recVd.vname,
+                            })
+                        },
+                    _ -> None,
+                }
+            },
+            _ -> None,
+        },
+    _ -> None,
+}
+
+def hasHoleSite(sites: List TrmcHoleSite, tag: Int, holeIdx: Int): Bool =
+    any(sites, (s: TrmcHoleSite) -> s.thsTag == tag && s.thsHoleIdx == holeIdx)
+
+def scanTrmcTail(
+    fnName: String,
+    paramCount: Int,
+    retTy: Type,
+    skipLets: Map String Bool,
+    tm: TaggedTerm,
+    sitesRev: Cell (List TrmcHoleSite),
+    hasDirectTail: Cell Bool
+): Void = match tm.tnode {
+    TmBlock(es) -> scanTrmcBlockLast(fnName, paramCount, retTy, skipLets, es, sitesRev, hasDirectTail),
+    TmLet(vd, _, body) ->
+        match tryMatchTrmcLetCtor(fnName, paramCount, retTy, skipLets, tm) {
+            Some(step) ->
+                if (!hasHoleSite(@sitesRev, step.tcsTag, step.tcsHoleIdx)) {
+                    sitesRev <- Cons(TrmcHoleSite {
+                        thsTag: step.tcsTag,
+                        thsHoleIdx: step.tcsHoleIdx,
+                        thsFieldTys: step.tcsFieldTys,
+                    }, @sitesRev)
+                },
+            None ->
+                if (!mapContains(skipLets, vd.vname)) {
+                    scanTrmcTail(fnName, paramCount, retTy, skipLets, body, sitesRev, hasDirectTail)
+                },
+        },
+    TmMakeCls(_, _, body) ->
+        scanTrmcTail(fnName, paramCount, retTy, skipLets, body, sitesRev, hasDirectTail),
+    TmIf(_, t, e) -> {
+        scanTrmcTail(fnName, paramCount, retTy, skipLets, t, sitesRev, hasDirectTail);
+        scanTrmcTail(fnName, paramCount, retTy, skipLets, e, sitesRev, hasDirectTail)
+    },
+    TmMatch(_, arms) ->
+        forEach(arms, (arm: CoreArm) ->
+            scanTrmcTail(fnName, paramCount, retTy, skipLets, arm.caBody, sitesRev, hasDirectTail)
+        ),
+    TmApplyDir(vd, args) ->
+        if (vd.vname == fnName && listLen(args) == paramCount) {
+            hasDirectTail <- true
+        },
+    TmMakeData(_, _, _, _, _) ->
+        match tryMatchTrmcDirectCtor(fnName, paramCount, retTy, tm) {
+            Some(step) ->
+                if (!hasHoleSite(@sitesRev, step.tcsTag, step.tcsHoleIdx)) {
+                    sitesRev <- Cons(TrmcHoleSite {
+                        thsTag: step.tcsTag,
+                        thsHoleIdx: step.tcsHoleIdx,
+                        thsFieldTys: step.tcsFieldTys,
+                    }, @sitesRev)
+                },
+            None -> (),
+        },
+    _ -> (),
+}
+
+def scanTrmcBlockLast(
+    fnName: String,
+    paramCount: Int,
+    retTy: Type,
+    skipLets: Map String Bool,
+    es: List TaggedTerm,
+    sitesRev: Cell (List TrmcHoleSite),
+    hasDirectTail: Cell Bool
+): Void = match es {
+    Nil -> (),
+    Cons(last, Nil) -> scanTrmcTail(fnName, paramCount, retTy, skipLets, last, sitesRev, hasDirectTail),
+    Cons(_, rest) -> scanTrmcBlockLast(fnName, paramCount, retTy, skipLets, rest, sitesRev, hasDirectTail),
+}
+
+def isExternalSidraCallee(
+    fnName: String,
+    paramCount: Int,
+    lookupFn: String -> Option FunDef,
+    externs: Map String ExternDef,
+    calleeName: String,
+    argCount: Int
+): Bool =
+    !(calleeName == fnName && argCount == paramCount)
+    && !strStartsWith(calleeName, "__sdr_")
+    && !strStartsWith(calleeName, "$gs$")
+    && !mapContains(externs, calleeName)
+    && match lookupFn(calleeName) { Some(_) -> true, None -> false }
+
+def collectCallGraphTargets(tm: TaggedTerm, out: Cell (List String)): Void = match tm.tnode {
+    TmApplyDir(vd, args) -> {
+        out <- Cons(vd.vname, @out);
+        forEach(args, (a: TaggedTerm) -> collectCallGraphTargets(a, out))
+    },
+    TmApplyCls(fnTm, args) -> {
+        collectCallGraphTargets(fnTm, out);
+        forEach(args, (a: TaggedTerm) -> collectCallGraphTargets(a, out))
+    },
+    TmMakeCls(_, cls, body) -> {
+        out <- Cons(cls.clsEntry, @out);
+        collectCallGraphTargets(body, out)
+    },
+    TmMakeData(_, _, fields, _, _) ->
+        forEach(fields, (f: TaggedTerm) -> collectCallGraphTargets(f, out)),
+    TmTuple(elems) ->
+        forEach(elems, (e: TaggedTerm) -> collectCallGraphTargets(e, out)),
+    TmBlock(es) ->
+        forEach(es, (e: TaggedTerm) -> collectCallGraphTargets(e, out)),
+    TmLet(_, valTm, body) -> {
+        collectCallGraphTargets(valTm, out);
+        collectCallGraphTargets(body, out)
+    },
+    TmIf(c, t, e) -> {
+        collectCallGraphTargets(c, out);
+        collectCallGraphTargets(t, out);
+        collectCallGraphTargets(e, out)
+    },
+    TmMatch(scrut, arms) -> {
+        collectCallGraphTargets(scrut, out);
+        forEach(arms, (arm: CoreArm) -> {
+            match arm.caGuard { Some(g) -> collectCallGraphTargets(g, out), None -> () };
+            collectCallGraphTargets(arm.caBody, out)
+        })
+    },
+    TmBin(_, l, r) -> {
+        collectCallGraphTargets(l, out);
+        collectCallGraphTargets(r, out)
+    },
+    TmUn(_, x) -> collectCallGraphTargets(x, out),
+    TmWhile(c, b) -> {
+        collectCallGraphTargets(c, out);
+        collectCallGraphTargets(b, out)
+    },
+    TmGetTag(x) -> collectCallGraphTargets(x, out),
+    TmVar(v) -> out <- Cons(v, @out),
+    TmGlobalVar(v) -> out <- Cons(v, @out),
+    _ -> (),
+}
+
+// Check whether `startFn` can transitively reach `targetFn` in the module's call graph
+// (i.e., `targetFn` and `startFn` are mutually recursive regardless of `startFn`'s return type).
+def canCalleeReachTarget(
+    lookupFn: String -> Option FunDef,
+    reachMemo: Map String Bool,
+    startFn: String,
+    targetFn: String
+): Bool = match mapGet(reachMemo, startFn) {
+    Some(cached) -> cached,
+    None -> {
+        let visited: Map String Bool = mapNew();
+        mapInsert(visited, startFn, true);
+        let stack: Cell (List String) = cell [startFn];
+        let found = cell false;
+        while (!@found && match @stack { Nil -> false, _ -> true }) {
+            match @stack {
+                Cons(cur, rest) -> {
+                    stack <- rest;
+                    match lookupFn(cur) {
+                        None -> (),
+                        Some(curFd) -> {
+                            let targets: Cell (List String) = cell Nil;
+                            collectCallGraphTargets(curFd.fnBody, targets);
+                            forEach(@targets, (t: String) ->
+                                if (!@found) {
+                                    if (t == targetFn) {
+                                        found <- true
+                                    } else if (!mapContains(visited, t)) {
+                                        match lookupFn(t) {
+                                            Some(_) -> {
+                                                mapInsert(visited, t, true);
+                                                stack <- Cons(t, @stack)
+                                            },
+                                            None -> (),
+                                        }
+                                    }
+                                }
+                            )
+                        },
+                    }
+                },
+                Nil -> (),
+            }
+        };
+        let res = @found;
+        mapInsert(reachMemo, startFn, res);
+        res
+    },
+}
+
+def trmcTypeListsEqualBounded(xs: List Type, ys: List Type, budget: Cell Int): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, rx), Cons(y, ry)) ->
+        if (!trmcTypesEqualBounded(x, y, budget)) false
+        else if (@budget <= 0) true
+        else trmcTypeListsEqualBounded(rx, ry, budget),
+    _ -> false,
+}
+
+// Budget-bounded structural type equality. Returns `true` conservatively if `budget` is
+// exhausted so `tyCanContainRetTy` never produces a false negative or spends exponential time
+// walking DAG-shared generic type arguments (e.g., 18-layer `(a, a)` doubling chains).
+def trmcTypesEqualBounded(a: Type, b: Type, budget: Cell Int): Bool = {
+    let rem = @budget - 1;
+    budget <- rem;
+    if (rem <= 0) true
+    else match (a, b) {
+        (TyVoid, TyVoid) -> true,
+        (TyVar(x), TyVar(y)) -> x == y,
+        (TyFresh(x), TyFresh(y)) -> x == y,
+        (TyCon(x), TyCon(y)) -> x == y,
+        (TyComp(a1, a2), TyComp(b1, b2)) ->
+            trmcTypesEqualBounded(a1, b1, budget)
+            && (@budget <= 0 || trmcTypesEqualBounded(a2, b2, budget)),
+        (TyTuple(xs), TyTuple(ys)) -> trmcTypeListsEqualBounded(xs, ys, budget),
+        (TyArr(e1, p1, r1), TyArr(e2, p2, r2)) ->
+            trmcTypesEqualBounded(e1, e2, budget)
+            && (@budget <= 0 || trmcTypeListsEqualBounded(p1, p2, budget))
+            && (@budget <= 0 || trmcTypesEqualBounded(r1, r2, budget)),
+        _ -> false,
+    }
+}
+
+def tyCanonicalKeyListBounded(ts: List Type, sep: String, buf: Bytes, budget: Cell Int): Bool = {
+    let cur = cell ts;
+    let first = cell true;
+    let ok = cell true;
+    while (@ok && match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(t, rest) -> {
+                if (!@first) bytesPushStr(buf, sep);
+                first <- false;
+                ok <- tyCanonicalKeyBounded(t, buf, budget);
+                cur <- rest
+            },
+            Nil -> (),
+        }
+    };
+    @ok
+}
+
+// Budget-bounded canonical key serializer into a single `Bytes` buffer. Returns `false`
+// immediately upon exhausting `budget` (signaling conservative fallback in `tyCanContainRetTy`).
+def tyCanonicalKeyBounded(ty: Type, buf: Bytes, budget: Cell Int): Bool = {
+    let rem = @budget - 1;
+    budget <- rem;
+    if (rem <= 0) false
+    else match ty {
+        TyVoid -> { bytesPushStr(buf, "0"); true },
+        TyVar(v) -> {
+            bytesPushStr(buf, "v:");
+            bytesPushStr(buf, intToStr(strLen(v)));
+            bytesPushStr(buf, ":");
+            bytesPushStr(buf, v);
+            true
+        },
+        TyFresh(id) -> {
+            bytesPushStr(buf, "q:");
+            bytesPushStr(buf, intToStr(id));
+            true
+        },
+        TyCon(c) -> {
+            bytesPushStr(buf, "c:");
+            bytesPushStr(buf, intToStr(strLen(c)));
+            bytesPushStr(buf, ":");
+            bytesPushStr(buf, c);
+            true
+        },
+        TyArr(eff, ps, r) -> {
+            bytesPushStr(buf, "f(");
+            if (!tyCanonicalKeyBounded(eff, buf, budget)) false
+            else {
+                bytesPushStr(buf, "|");
+                if (!tyCanonicalKeyListBounded(ps, ",", buf, budget)) false
+                else {
+                    bytesPushStr(buf, "->");
+                    if (!tyCanonicalKeyBounded(r, buf, budget)) false
+                    else { bytesPushStr(buf, ")"); true }
+                }
+            }
+        },
+        TyTuple(es) -> {
+            bytesPushStr(buf, "t(");
+            if (!tyCanonicalKeyListBounded(es, ";", buf, budget)) false
+            else { bytesPushStr(buf, ")"); true }
+        },
+        TyComp(a, b) -> {
+            bytesPushStr(buf, "a(");
+            if (!tyCanonicalKeyBounded(a, buf, budget)) false
+            else {
+                bytesPushStr(buf, ",");
+                if (!tyCanonicalKeyBounded(b, buf, budget)) false
+                else { bytesPushStr(buf, ")"); true }
+            }
+        },
+    }
+}
+
+def trmcApplySubstListBounded(ts: List Type, sub: Map String Type, budget: Cell Int): Option (List Type) = {
+    let cur = cell ts;
+    let outRev: Cell (List Type) = cell Nil;
+    let ok = cell true;
+    while (@ok && match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(t, rest) -> match trmcApplySubstBounded(t, sub, budget) {
+                Some(t2) -> { outRev <- Cons(t2, @outRev); cur <- rest },
+                None -> ok <- false,
+            },
+            Nil -> (),
+        }
+    };
+    if (@ok) Some(listRev(@outRev)) else None
+}
+
+// Budget-bounded type substitution. Returns `None` immediately upon exhausting `budget`.
+def trmcApplySubstBounded(ty: Type, sub: Map String Type, budget: Cell Int): Option Type = {
+    let rem = @budget - 1;
+    budget <- rem;
+    if (rem <= 0) None
+    else match ty {
+        TyVoid -> Some(TyVoid),
+        TyFresh(id) -> Some(TyFresh(id)),
+        TyCon(c) -> Some(TyCon(c)),
+        TyVar(v) -> match mapGet(sub, v) {
+            Some(rep) -> Some(rep),
+            None -> Some(TyVar(v)),
+        },
+        TyComp(a, b) -> match trmcApplySubstBounded(a, sub, budget) {
+            None -> None,
+            Some(a2) -> match trmcApplySubstBounded(b, sub, budget) {
+                None -> None,
+                Some(b2) -> Some(TyComp(a2, b2)),
+            },
+        },
+        TyTuple(es) -> match trmcApplySubstListBounded(es, sub, budget) {
+            None -> None,
+            Some(es2) -> Some(TyTuple(es2)),
+        },
+        TyArr(eff, ps, r) -> match trmcApplySubstBounded(eff, sub, budget) {
+            None -> None,
+            Some(eff2) -> match trmcApplySubstListBounded(ps, sub, budget) {
+                None -> None,
+                Some(ps2) -> match trmcApplySubstBounded(r, sub, budget) {
+                    None -> None,
+                    Some(r2) -> Some(TyArr(eff2, ps2, r2)),
+                },
+            },
+        },
+    }
+}
+
+// Check whether `startTy` equals `retTy` or can transitively carry a value of type `retTy`
+// inside any tuple, ADT/record wrapper (e.g. `Wrap(Chain)`, `Rec { v: Chain }`, `Option Chain`),
+// or container (`Cell`, `MutArray`, `ImmArray`). Uses a per-query shared visited set keyed by
+// canonical instantiated type (O(V) on DAGs) and enforces a strict per-query cap on both
+// distinct composite expansions (<= 256) and total `Type` node visits (<= 2048) across equality,
+// key serialization, and substitution — conservatively returning `true` on any exhaustion so
+// deep or exponentially-doubling generic wrappers never cause slowdowns or false negatives.
+def tyCanContainRetTy(
+    adtReg: Map String AdtInfo,
+    startTy: Type,
+    retTy: Type
+): Bool = {
+    let seen: Map String Bool = mapNew();
+    let steps = cell 0;
+    let nodeBudget = cell 2048;
+    let stack: Cell (List Type) = cell [startTy];
+    let found = cell false;
+    while (!@found && match @stack { Nil -> false, _ -> true }) {
+        match @stack {
+            Cons(cur, rest) -> {
+                stack <- rest;
+                if (trmcTypesEqualBounded(cur, retTy, nodeBudget) || @nodeBudget <= 0) {
+                    found <- true
+                } else match cur {
+                    TyVoid -> (),
+                    TyVar(_) -> (),
+                    TyFresh(_) -> (),
+                    TyArr(_, _, _) -> (),
+                    TyTuple(elems) -> {
+                        let kBuf = bytesNew();
+                        if (!tyCanonicalKeyBounded(cur, kBuf, nodeBudget)) {
+                            found <- true
+                        } else {
+                            let k = bytesToString(kBuf);
+                            if (!mapContains(seen, k)) {
+                                steps <- @steps + 1;
+                                if (@steps > 256) found <- true
+                                else {
+                                    mapInsert(seen, k, true);
+                                    forEach(elems, (e: Type) -> stack <- Cons(e, @stack))
+                                }
+                            }
+                        }
+                    },
+                    TyComp(TyCon(conName), elemTy) if (conName == "Cell" || conName == "MutArray" || conName == "ImmArray") -> {
+                        let kBuf = bytesNew();
+                        if (!tyCanonicalKeyBounded(cur, kBuf, nodeBudget)) {
+                            found <- true
+                        } else {
+                            let k = bytesToString(kBuf);
+                            if (!mapContains(seen, k)) {
+                                steps <- @steps + 1;
+                                if (@steps > 256) found <- true
+                                else {
+                                    mapInsert(seen, k, true);
+                                    stack <- Cons(elemTy, @stack)
+                                }
+                            }
+                        }
+                    },
+                    _ -> {
+                        let (adtNameOpt, typeArgs) = adtHeadAndArgs(cur);
+                        match adtNameOpt {
+                            None -> (),
+                            Some(adtName) -> match mapGet(adtReg, adtName) {
+                                None -> (),
+                                Some(ainfo) -> {
+                                    let kBuf = bytesNew();
+                                    if (!tyCanonicalKeyBounded(cur, kBuf, nodeBudget)) {
+                                        found <- true
+                                    } else {
+                                        let k = bytesToString(kBuf);
+                                        if (!mapContains(seen, k)) {
+                                            steps <- @steps + 1;
+                                            if (@steps > 256) found <- true
+                                            else {
+                                                mapInsert(seen, k, true);
+                                                let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                                                forEach(ainfo.variants, (vi: VariantInfo) ->
+                                                    forEach(vi.fieldTypes, (ft: Type) ->
+                                                        if (!@found) {
+                                                            match trmcApplySubstBounded(ft, sub, nodeBudget) {
+                                                                Some(subFt) -> stack <- Cons(subFt, @stack),
+                                                                None -> found <- true,
+                                                            }
+                                                        }
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                            },
+                        }
+                    },
+                }
+            },
+            Nil -> (),
+        }
+    };
+    @found
+}
+
+def termContainsSelfOrMutualCall(
+    fnName: String,
+    paramCount: Int,
+    lookupFn: String -> Option FunDef,
+    externs: Map String ExternDef,
+    reachMemo: Map String Bool,
+    tm: TaggedTerm
+): Bool = match tm.tnode {
+    TmApplyDir(vd, args) ->
+        (vd.vname == fnName && listLen(args) == paramCount)
+        || (isExternalSidraCallee(fnName, paramCount, lookupFn, externs, vd.vname, listLen(args))
+            && canCalleeReachTarget(lookupFn, reachMemo, vd.vname, fnName))
+        || any(args, (a: TaggedTerm) -> termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, a)),
+    TmApplyCls(fnTm, args) ->
+        termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, fnTm)
+        || any(args, (a: TaggedTerm) -> termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, a)),
+    TmMakeData(_, _, fields, _, _) ->
+        any(fields, (f: TaggedTerm) -> termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, f)),
+    TmTuple(elems) ->
+        any(elems, (e: TaggedTerm) -> termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, e)),
+    TmBlock(es) ->
+        any(es, (e: TaggedTerm) -> termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, e)),
+    TmLet(_, valTm, body) ->
+        termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, valTm)
+        || termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, body),
+    TmMakeCls(_, _, body) ->
+        termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, body),
+    TmIf(c, t, e) ->
+        termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, c)
+        || termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, t)
+        || termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, e),
+    TmMatch(scrut, arms) ->
+        termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, scrut)
+        || any(arms, (arm: CoreArm) ->
+            (match arm.caGuard {
+                Some(g) -> termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, g),
+                None -> false,
+            })
+            || termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, arm.caBody)
+        ),
+    TmBin(_, l, r) ->
+        termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, l)
+        || termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, r),
+    TmUn(_, x) ->
+        termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, x),
+    TmWhile(c, b) ->
+        termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, c)
+        || termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, b),
+    TmGetTag(x) ->
+        termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, x),
+    _ -> false,
+}
+
+def termContainsRetCall(
+    adtReg: Map String AdtInfo,
+    fnName: String,
+    paramCount: Int,
+    retTy: Type,
+    lookupFn: String -> Option FunDef,
+    externs: Map String ExternDef,
+    tm: TaggedTerm
+): Bool = match tm.tnode {
+    TmApplyDir(vd, args) ->
+        (isExternalSidraCallee(fnName, paramCount, lookupFn, externs, vd.vname, listLen(args))
+            && tyCanContainRetTy(adtReg, schemeBody(tm.tscm), retTy))
+        || any(args, (a: TaggedTerm) -> termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, a)),
+    TmApplyCls(fnTm, args) ->
+        tyCanContainRetTy(adtReg, schemeBody(tm.tscm), retTy)
+        || termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, fnTm)
+        || any(args, (a: TaggedTerm) -> termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, a)),
+    TmMakeData(_, _, fields, _, _) ->
+        any(fields, (f: TaggedTerm) -> termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, f)),
+    TmTuple(elems) ->
+        any(elems, (e: TaggedTerm) -> termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, e)),
+    TmBlock(es) ->
+        any(es, (e: TaggedTerm) -> termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, e)),
+    TmLet(_, valTm, body) ->
+        termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, valTm)
+        || termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, body),
+    TmMakeCls(_, _, body) ->
+        termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, body),
+    TmIf(c, t, e) ->
+        termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, c)
+        || termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, t)
+        || termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, e),
+    TmMatch(scrut, arms) ->
+        termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, scrut)
+        || any(arms, (arm: CoreArm) ->
+            (match arm.caGuard {
+                Some(g) -> termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, g),
+                None -> false,
+            })
+            || termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, arm.caBody)
+        ),
+    TmBin(_, l, r) ->
+        termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, l)
+        || termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, r),
+    TmUn(_, x) ->
+        termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, x),
+    TmWhile(c, b) ->
+        termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, c)
+        || termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, b),
+    TmGetTag(x) ->
+        termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, x),
+    _ -> false,
+}
+
+def termMentionsFreeVar(tm: TaggedTerm, target: String): Bool = match tm.tnode {
+    TmVar(v) -> v == target,
+    TmTuple(elems) -> any(elems, (e: TaggedTerm) -> termMentionsFreeVar(e, target)),
+    TmBlock(es) -> any(es, (e: TaggedTerm) -> termMentionsFreeVar(e, target)),
+    TmMakeCls(vd, cls, body) ->
+        listContainsStr(cls.clsFvs, target)
+        || (vd.vname != target && termMentionsFreeVar(body, target)),
+    TmApplyCls(fnTm, args) ->
+        termMentionsFreeVar(fnTm, target)
+        || any(args, (a: TaggedTerm) -> termMentionsFreeVar(a, target)),
+    TmApplyDir(_, args) ->
+        any(args, (a: TaggedTerm) -> termMentionsFreeVar(a, target)),
+    TmBin(_, l, r) ->
+        termMentionsFreeVar(l, target) || termMentionsFreeVar(r, target),
+    TmUn(_, x) -> termMentionsFreeVar(x, target),
+    TmLet(vd, valTm, body) ->
+        termMentionsFreeVar(valTm, target)
+        || (vd.vname != target && termMentionsFreeVar(body, target)),
+    TmIf(c, t, e) ->
+        termMentionsFreeVar(c, target)
+        || termMentionsFreeVar(t, target)
+        || termMentionsFreeVar(e, target),
+    TmWhile(c, b) ->
+        termMentionsFreeVar(c, target) || termMentionsFreeVar(b, target),
+    TmMatch(scrut, arms) ->
+        termMentionsFreeVar(scrut, target)
+        || any(arms, (arm: CoreArm) ->
+            !listContainsStr(patBoundNames(arm.caPat, Nil), target)
+            && ((match arm.caGuard {
+                Some(g) -> termMentionsFreeVar(g, target),
+                None -> false,
+            }) || termMentionsFreeVar(arm.caBody, target))
+        ),
+    TmMakeData(_, _, fields, _, _) ->
+        any(fields, (f: TaggedTerm) -> termMentionsFreeVar(f, target)),
+    TmGetTag(x) -> termMentionsFreeVar(x, target),
+    _ -> false,
+}
+
+def stepConsumesVarInNonHoleField(step: TrmcCtorStep, target: String): Bool =
+    if (step.tcsIsLetForm && step.tcsLetVar == target) false
+    else {
+        let cur = cell step.tcsFields;
+        let idx = cell 0;
+        let found = cell false;
+        while (!@found && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(f, rest) -> {
+                    if (@idx != step.tcsHoleIdx && termMentionsFreeVar(f, target)) found <- true;
+                    cur <- rest;
+                    idx <- @idx + 1
+                },
+                Nil -> (),
+            }
+        };
+        @found
+    }
+
+// Check whether `tm` is a TRMC constructor step (Form A or Form B, possibly preceded by
+// non-shadowing `let` bindings for multi-child spine recursion like `TriNode`) that genuinely
+// consumes `target` in a non-hole payload field. Because `target` is stored into a heap node
+// alongside a subsequent recursive hole call, LLVM TailCallElim cannot eliminate the earlier
+// self-call into a loop.
+def consumesVarInTrmcCtorStep(
+    fnName: String,
+    paramCount: Int,
+    retTy: Type,
+    skipLets: Map String Bool,
+    tm: TaggedTerm,
+    target: String
+): Bool = {
+    let inner = unwrapSingleBlock(tm);
+    let stepOpt = match tryMatchTrmcDirectCtor(fnName, paramCount, retTy, inner) {
+        Some(step) -> Some(step),
+        None -> tryMatchTrmcLetCtor(fnName, paramCount, retTy, skipLets, inner),
+    };
+    match stepOpt {
+        Some(step) -> stepConsumesVarInNonHoleField(step, target),
+        None -> match inner.tnode {
+            TmLet(vd2, _, body2) if (vd2.vname != target) ->
+                consumesVarInTrmcCtorStep(fnName, paramCount, retTy, skipLets, body2, target),
+            _ -> false,
+        },
+    }
+}
+
+def consumesVarInFreshNonNullaryCtorLast(es: List TaggedTerm, target: String): Bool = match es {
+    Nil -> false,
+    Cons(last, Nil) -> consumesVarInFreshNonNullaryCtor(last, target),
+    Cons(_, rest) -> consumesVarInFreshNonNullaryCtorLast(rest, target),
+}
+
+// Check whether every exit path of `tm` constructs a fresh non-nullary ADT node (`fields != Nil`)
+// that actually consumes `target` in its payload arguments (e.g. `let y = f(h); Cons(y, map(t))`).
+def consumesVarInFreshNonNullaryCtor(tm: TaggedTerm, target: String): Bool = match tm.tnode {
+    TmMakeData(_, _, fields, _, _) -> match fields {
+        Nil -> false,
+        _ -> any(fields, (f: TaggedTerm) -> termMentionsFreeVar(f, target)),
+    },
+    TmBlock(es) -> consumesVarInFreshNonNullaryCtorLast(es, target),
+    TmLet(vd2, _, body2) ->
+        vd2.vname != target && consumesVarInFreshNonNullaryCtor(body2, target),
+    TmMakeCls(vd2, _, body2) ->
+        vd2.vname != target && consumesVarInFreshNonNullaryCtor(body2, target),
+    TmIf(_, t, e) ->
+        consumesVarInFreshNonNullaryCtor(t, target) && consumesVarInFreshNonNullaryCtor(e, target),
+    _ -> false,
+}
+
+// Conservatively detect whether any base return position in a TRMC candidate ends in a
+// tail call (or LLVM TailCallElim-eligible non-tail call) that TRMC would block:
+//   - Any non-self Sidra call or indirect closure call in tail position.
+//   - Any self-call inside a `skipLets` `TmLet` (where Native `emitTrmcTail` emits non-tail `genExpr`).
+//   - Any self-call or `retTy`-returning call in a `TmBlock` prefix, `TmIf` condition, or
+//     `TmMatch` scrutinee/guard (unconditionally blocked — covers discarded constant-return calls).
+//   - Any `TmLet(vd, valTm, body)` (not Form-B TRMC) where `valTm` has a self-call (unless
+//     `body` consumes `vd` in a non-hole field of a TRMC constructor step, e.g. right-spine
+//     tree recursion) or a `retTy`-returning call (unless `body` consumes `vd` in a fresh
+//     non-nullary constructor).
+// Shared across Core tail-recursion lowering and all backends so Core never opts out of loop
+// lowering for a function that a backend declines.
+def trmcBaseHasBlockedTailCallBlock(
+    adtReg: Map String AdtInfo,
+    fnName: String,
+    paramCount: Int,
+    retTy: Type,
+    skipLets: Map String Bool,
+    lookupFn: String -> Option FunDef,
+    externs: Map String ExternDef,
+    reachMemo: Map String Bool,
+    insideSkipLet: Bool,
+    es: List TaggedTerm
+): Bool = match es {
+    Nil -> false,
+    Cons(last, Nil) ->
+        trmcBaseHasBlockedTailCall(adtReg, fnName, paramCount, retTy, skipLets, lookupFn, externs, reachMemo, insideSkipLet, last),
+    Cons(h, rest) ->
+        if (termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, h)
+            || termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, h)) true
+        else trmcBaseHasBlockedTailCallBlock(adtReg, fnName, paramCount, retTy, skipLets, lookupFn, externs, reachMemo, insideSkipLet, rest),
+}
+
+def trmcBaseHasBlockedTailCall(
+    adtReg: Map String AdtInfo,
+    fnName: String,
+    paramCount: Int,
+    retTy: Type,
+    skipLets: Map String Bool,
+    lookupFn: String -> Option FunDef,
+    externs: Map String ExternDef,
+    reachMemo: Map String Bool,
+    insideSkipLet: Bool,
+    tm: TaggedTerm
+): Bool = match tm.tnode {
+    TmBlock(es) ->
+        trmcBaseHasBlockedTailCallBlock(adtReg, fnName, paramCount, retTy, skipLets, lookupFn, externs, reachMemo, insideSkipLet, es),
+    TmLet(vd, valTm, body) ->
+        match tryMatchTrmcLetCtor(fnName, paramCount, retTy, skipLets, tm) {
+            Some(_) -> false,
+            None -> {
+                let nextInsideSkip = insideSkipLet || mapContains(skipLets, vd.vname);
+                let blockedByVal =
+                    if (termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, valTm))
+                        !consumesVarInTrmcCtorStep(fnName, paramCount, retTy, skipLets, body, vd.vname)
+                    else if (termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, valTm))
+                        !consumesVarInFreshNonNullaryCtor(body, vd.vname)
+                    else false;
+                if (blockedByVal) true
+                else trmcBaseHasBlockedTailCall(adtReg, fnName, paramCount, retTy, skipLets, lookupFn, externs, reachMemo, nextInsideSkip, body)
+            },
+        },
+    TmMakeCls(_, _, body) ->
+        trmcBaseHasBlockedTailCall(adtReg, fnName, paramCount, retTy, skipLets, lookupFn, externs, reachMemo, insideSkipLet, body),
+    TmIf(c, t, e) ->
+        if (termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, c)
+            || termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, c)) true
+        else trmcBaseHasBlockedTailCall(adtReg, fnName, paramCount, retTy, skipLets, lookupFn, externs, reachMemo, insideSkipLet, t)
+            || trmcBaseHasBlockedTailCall(adtReg, fnName, paramCount, retTy, skipLets, lookupFn, externs, reachMemo, insideSkipLet, e),
+    TmMatch(scrut, arms) ->
+        if (termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, scrut)
+            || termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, scrut)) true
+        else any(arms, (arm: CoreArm) -> {
+            let guardBlocked = match arm.caGuard {
+                Some(g) -> termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, g)
+                    || termContainsRetCall(adtReg, fnName, paramCount, retTy, lookupFn, externs, g),
+                None -> false,
+            };
+            guardBlocked || trmcBaseHasBlockedTailCall(adtReg, fnName, paramCount, retTy, skipLets, lookupFn, externs, reachMemo, insideSkipLet, arm.caBody)
+        }),
+    TmApplyCls(_, _) -> true,
+    TmApplyDir(vd, args) ->
+        if (vd.vname == fnName && listLen(args) == paramCount) insideSkipLet
+        else isExternalSidraCallee(fnName, paramCount, lookupFn, externs, vd.vname, listLen(args)),
+    _ -> false,
+}
+
+def extractBoxedAdtRet(adtReg: Map String AdtInfo, retTy: Type): Option (String, List Type) = {
+    let (adtNameOpt, typeArgs) = adtHeadAndArgs(retTy);
+    match adtNameOpt {
+        None -> None,
+        Some(adtName) -> match mapGet(adtReg, adtName) {
+            None -> None,
+            Some(ainfo) ->
+                if (ainfo.isCStruct) None
+                else Some((adtName, typeArgs)),
+        },
+    }
+}
+
+pub def analyzeTrmcFunction(
+    adtReg: Map String AdtInfo,
+    lookupFn: String -> Option FunDef,
+    externs: Map String ExternDef,
+    fd: FunDef,
+    skipLets: Map String Bool
+): Option TrmcPlan =
+    if (isFreestandingMode()) None
+    else match fd.fnFvs {
+        Cons(_, _) -> None,
+        Nil -> match schemeBody(fd.fnScm) {
+            TyArr(_, _, retTy) -> match extractBoxedAdtRet(adtReg, retTy) {
+                None -> None,
+                Some((adtName, typeArgs)) -> {
+                    let paramCount = listLen(fd.fnParams);
+                    let sitesRev: Cell (List TrmcHoleSite) = cell Nil;
+                    let hasDirectTail = cell false;
+                    scanTrmcTail(fd.fnName, paramCount, retTy, skipLets, fd.fnBody, sitesRev, hasDirectTail);
+                    match listRev(@sitesRev) {
+                        Nil -> None,
+                        sites -> {
+                            let reachMemo: Map String Bool = mapNew();
+                            if (trmcBaseHasBlockedTailCall(adtReg, fd.fnName, paramCount, retTy, skipLets, lookupFn, externs, reachMemo, false, fd.fnBody)) None
+                            else Some(TrmcPlan {
+                                tpFnName: fd.fnName,
+                                tpParamCount: paramCount,
+                                tpRetTy: retTy,
+                                tpAdtName: adtName,
+                                tpTypeArgs: typeArgs,
+                                tpHoleSites: sites,
+                                tpHasDirectTail: @hasDirectTail,
+                                tpSkipLets: skipLets,
+                            })
+                        },
+                    }
+                },
+            },
+            _ -> None,
+        },
+    }
+
+pub def trmcHoleSiteIndex(sites: List TrmcHoleSite, tag: Int, holeIdx: Int): Int = {
+    let idx = cell 0;
+    let found = cell (-1);
+    forEach(sites, (s: TrmcHoleSite) -> {
+        let i = @idx;
+        if (@found < 0 && s.thsTag == tag && s.thsHoleIdx == holeIdx) found <- i;
+        idx <- i + 1
+    });
+    @found
+}

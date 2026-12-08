@@ -14,7 +14,7 @@
 
 use std.control.{Foldable, Lookup, forEach, any, contains, lookup}
 use std.option.{Option, Some, None}
-use std.list.{listRev, listMap}
+use std.list.{listRev, listLen, listMap}
 use std.vec.{Vec, vecNew, vecPush}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
@@ -47,6 +47,7 @@ use codegen.shared.{
     nthArgTerm, findVariantByTag, extractAdtNameAndArgs,
     parseSimdShape, findNullNiche, findNullNicheByName, collectExportPairs, jsStringLit
 }
+use codegen.trmc.{TrmcCtorStep, TrmcHoleSite, TrmcPlan, analyzeTrmcFunction, tryMatchTrmcDirectCtor, tryMatchTrmcLetCtor}
 
 // ============================================================================
 // JS Identifier Escaping & String Literal Escaping
@@ -193,6 +194,16 @@ def hasSelfTailCallLast(fnName: String, es: List TaggedTerm): Bool = match es {
 // JS Function & Module Emission Context
 // ============================================================================
 
+data JsTrmcState {
+    JsTrmcState {
+        jtsPlan: TrmcPlan,
+        jtsHeadVar: String,
+        jtsPrevVar: String,
+        jtsUniformProp: Option String,
+        jtsPropVar: String,
+    },
+}
+
 data JsEmitCtx {
     MkJsEmitCtx {
         jcProg: CoreProgram,
@@ -203,6 +214,7 @@ data JsEmitCtx {
         jcCurFnName: String,
         jcTcoActive: Bool,
         jcTcoParamJs: Cell (List String),
+        jcTrmc: Option JsTrmcState,
     },
 }
 
@@ -258,11 +270,94 @@ data StmtTarget {
     TgtDiscard,
 }
 
+def emitJsTrmcPatchStmt(trmc: JsTrmcState, valExpr: String): String = match trmc.jtsUniformProp {
+    Some(prop) -> trmc.jtsPrevVar + "." + prop + " = " + valExpr + ";",
+    None -> trmc.jtsPrevVar + "[" + trmc.jtsPropVar + "] = " + valExpr + ";",
+}
+
 def emitTargetResult(ctx: JsEmitCtx, target: StmtTarget, exprStr: String): Void = match target {
-    TgtReturn -> jcEmitLine(ctx, "return " + exprStr + ";"),
+    TgtReturn -> match ctx.jcTrmc {
+        Some(trmc) -> {
+            let resTmp = jcFreshTmp(ctx);
+            jcEmitLine(ctx, "const " + resTmp + " = " + exprStr + ";");
+            jcEmitLine(ctx, "if (" + trmc.jtsPrevVar + " === null) return " + resTmp + ";");
+            jcEmitLine(ctx, emitJsTrmcPatchStmt(trmc, resTmp));
+            jcEmitLine(ctx, "return " + trmc.jtsHeadVar + ";")
+        },
+        None -> jcEmitLine(ctx, "return " + exprStr + ";"),
+    },
     TgtAssign(v) -> jcEmitLine(ctx, v + " = " + exprStr + ";"),
     TgtDiscard ->
         if (exprStr != "undefined") jcEmitLine(ctx, exprStr + ";"),
+}
+
+def emitJsTrmcCtorStep(
+    ctx: JsEmitCtx,
+    trmc: JsTrmcState,
+    step: TrmcCtorStep,
+    locals: List (String, String)
+): Void = {
+    let vinfoOpt = match mapGet(ctx.jcProg.coreAdtReg, step.tcsAdtName) {
+        Some(ainfo) -> findVariantByTag(ainfo.variants, step.tcsTag),
+        None -> None,
+    };
+    let numFields = listLen(step.tcsFields);
+    let fieldExprs: MutArray String = arrayNew(numFields, "null");
+    let recArgTmpsRev: Cell (List String) = cell Nil;
+    let evalRecArgs = () -> {
+        let argExprs: List String = evalArgsJs(ctx, step.tcsRecArgs, locals);
+        forEach(argExprs, (ae: String) -> {
+            let t = jcFreshTmp(ctx);
+            jcEmitLine(ctx, "const " + t + " = " + ae + ";");
+            recArgTmpsRev <- Cons(t, @recArgTmpsRev)
+        })
+    };
+    if (step.tcsIsLetForm) {
+        evalRecArgs();
+        eachListIndexed(step.tcsFields, (i: Int, f: TaggedTerm) -> {
+            if (i != step.tcsHoleIdx) {
+                let fe = emitJsExpr(ctx, f, locals);
+                let ft = jcFreshTmp(ctx);
+                jcEmitLine(ctx, "const " + ft + " = " + fe + ";");
+                arraySet(fieldExprs, i, ft)
+            }
+        })
+    } else {
+        eachListIndexed(step.tcsFields, (i: Int, f: TaggedTerm) -> {
+            if (i == step.tcsHoleIdx) {
+                evalRecArgs()
+            } else {
+                let fe = emitJsExpr(ctx, f, locals);
+                let ft = jcFreshTmp(ctx);
+                jcEmitLine(ctx, "const " + ft + " = " + fe + ";");
+                arraySet(fieldExprs, i, ft)
+            }
+        })
+    };
+    let partsRev = cell (["$: " + intToStr(step.tcsTag)]);
+    let i = cell 0;
+    while (@i < numFields) {
+        let idx = @i;
+        let prop = variantFieldProp(vinfoOpt, idx);
+        let fv = if (idx == step.tcsHoleIdx) "null" else arrayGet(fieldExprs, idx);
+        partsRev <- Cons(prop + ": " + fv, @partsRev);
+        i <- idx + 1
+    };
+    let nodeTmp = jcFreshTmp(ctx);
+    jcEmitLine(ctx, "const " + nodeTmp + " = { " + strJoin(listRev(@partsRev), ", ") + " };");
+    jcEmitLine(ctx, "if (" + trmc.jtsPrevVar + " === null) { " + trmc.jtsHeadVar + " = " + nodeTmp + "; } else { " + emitJsTrmcPatchStmt(trmc, nodeTmp) + " }");
+    jcEmitLine(ctx, trmc.jtsPrevVar + " = " + nodeTmp + ";");
+    match trmc.jtsUniformProp {
+        Some(_) -> (),
+        None -> {
+            let holeProp = variantFieldProp(vinfoOpt, step.tcsHoleIdx);
+            jcEmitLine(ctx, trmc.jtsPropVar + " = " + jsStringLit(holeProp) + ";")
+        },
+    };
+    eachZippedIndexed(@ctx.jcTcoParamJs, listRev(@recArgTmpsRev), (_, pjs, tjs) -> {
+        jcEmitLine(ctx, pjs + " = " + tjs + ";")
+    });
+    jcEmitLine(ctx, "continue;")
 }
 
 // ============================================================================
@@ -874,10 +969,20 @@ def emitJsExpr(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String)): S
 def emitJsStmt(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String), target: StmtTarget): Void = match tm.tnode {
     TmBlock(es) -> emitJsBlockItems(ctx, es, locals, target),
     TmLet(vd, valTm, bodyTm) -> {
-        let vexpr = emitJsExpr(ctx, valTm, locals);
-        let (jsNm, nextLocs) = bindLocalJs(ctx, locals, vd.vname);
-        jcEmitLine(ctx, "const " + jsNm + " = " + vexpr + ";");
-        emitJsStmt(ctx, bodyTm, nextLocs, target)
+        let trmcStepOpt = match (target, ctx.jcTrmc) {
+            (TgtReturn, Some(trmc)) ->
+                tryMatchTrmcLetCtor(trmc.jtsPlan.tpFnName, trmc.jtsPlan.tpParamCount, trmc.jtsPlan.tpRetTy, trmc.jtsPlan.tpSkipLets, tm),
+            _ -> None,
+        };
+        match (trmcStepOpt, ctx.jcTrmc) {
+            (Some(step), Some(trmc)) -> emitJsTrmcCtorStep(ctx, trmc, step, locals),
+            _ -> {
+                let vexpr = emitJsExpr(ctx, valTm, locals);
+                let (jsNm, nextLocs) = bindLocalJs(ctx, locals, vd.vname);
+                jcEmitLine(ctx, "const " + jsNm + " = " + vexpr + ";");
+                emitJsStmt(ctx, bodyTm, nextLocs, target)
+            },
+        }
     },
     TmMakeCls(vd, cls, bodyTm) -> {
         let (jsNm, nextLocs) = bindLocalJs(ctx, locals, vd.vname);
@@ -996,8 +1101,22 @@ def emitJsStmt(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String), ta
         let scrutTy = schemeBody(scrut.tscm);
         emitJsMatchArms(ctx, scrutTmp, scrutTy, arms, locals, target)
     },
+    TmMakeData(_, _, _, _, _) -> {
+        let trmcStepOpt = match (target, ctx.jcTrmc) {
+            (TgtReturn, Some(trmc)) ->
+                tryMatchTrmcDirectCtor(trmc.jtsPlan.tpFnName, trmc.jtsPlan.tpParamCount, trmc.jtsPlan.tpRetTy, tm),
+            _ -> None,
+        };
+        match (trmcStepOpt, ctx.jcTrmc) {
+            (Some(step), Some(trmc)) -> emitJsTrmcCtorStep(ctx, trmc, step, locals),
+            _ -> {
+                let e = emitJsExpr(ctx, tm, locals);
+                emitTargetResult(ctx, target, e)
+            },
+        }
+    },
     TmApplyDir(vd, args) -> match target {
-        TgtReturn if (ctx.jcTcoActive && vd.vname == ctx.jcCurFnName) -> {
+        TgtReturn if (ctx.jcTcoActive && vd.vname == ctx.jcCurFnName && listLen(args) == listLen(@ctx.jcTcoParamJs)) -> {
             // Direct self-tail-call optimization -> update parameters + continue
             let argExprs = evalArgsJs(ctx, args, locals);
             let tmpsRev = cell Nil;
@@ -1231,7 +1350,33 @@ def emitJsFunction(prog: CoreProgram, out: Bytes, fd: FunDef): Void = {
     let paramsRev: Cell (List String) = cell Nil;
     let initLocals: Cell (List (String, String)) = cell Nil;
     let hasFvs = match fd.fnFvs { Nil -> false, _ -> true };
-    let tco = !hasFvs && hasSelfTailCall(fd.fnName, fd.fnBody);
+    let trmcPlanOpt = if (hasFvs) None else analyzeTrmcFunction(prog.coreAdtReg, (nm: String) -> mapGet(prog.coreFns, nm), prog.coreExterns, fd, mapNew());
+    let hasTrmc = match trmcPlanOpt { Some(_) -> true, None -> false };
+    let tco = hasTrmc || (!hasFvs && hasSelfTailCall(fd.fnName, fd.fnBody));
+    let trmcStateOpt = match trmcPlanOpt {
+        None -> None,
+        Some(plan) -> {
+            let ainfoOpt = mapGet(prog.coreAdtReg, plan.tpAdtName);
+            let firstProp = cell "";
+            let allUniform = cell true;
+            forEach(plan.tpHoleSites, (site: TrmcHoleSite) -> {
+                let vinfoOpt = match ainfoOpt {
+                    Some(ai) -> findVariantByTag(ai.variants, site.thsTag),
+                    None -> None,
+                };
+                let prop = variantFieldProp(vinfoOpt, site.thsHoleIdx);
+                if (strLen(@firstProp) == 0) firstProp <- prop
+                else if (@firstProp != prop) allUniform <- false
+            });
+            Some(JsTrmcState {
+                jtsPlan: plan,
+                jtsHeadVar: "$trmc_head",
+                jtsPrevVar: "$trmc_prev",
+                jtsUniformProp: if (@allUniform && strLen(@firstProp) > 0) Some(@firstProp) else None,
+                jtsPropVar: "$trmc_prop",
+            })
+        },
+    };
     let ctx = MkJsEmitCtx {
         jcProg: prog,
         jcBuf: out,
@@ -1241,7 +1386,41 @@ def emitJsFunction(prog: CoreProgram, out: Bytes, fd: FunDef): Void = {
         jcCurFnName: fd.fnName,
         jcTcoActive: tco,
         jcTcoParamJs: cell Nil,
+        jcTrmc: trmcStateOpt,
     };
+    if (hasTrmc) {
+        mapInsert(ctx.jcUsedIdents, "$trmc_head", true);
+        mapInsert(ctx.jcUsedIdents, "$trmc_prev", true);
+        mapInsert(ctx.jcUsedIdents, "$trmc_prop", true);
+        let carrierParamsRev: Cell (List String) = cell Nil;
+        eachListIndexed(fd.fnParams, (i: Int, _: VarDecl) -> {
+            let carrier = "$trmc_p" + intToStr(i);
+            mapInsert(ctx.jcUsedIdents, carrier, true);
+            carrierParamsRev <- Cons(carrier, @carrierParamsRev)
+        });
+        let carrierParams = listRev(@carrierParamsRev);
+        ctx.jcTcoParamJs <- carrierParams;
+        bytesPushStr(out, "function " + jsFnIdent(fd.fnName) + "(" + strJoin(carrierParams, ", ") + ") {\n");
+        jcEmitLine(ctx, "let $trmc_head = null, $trmc_prev = null;");
+        match trmcStateOpt {
+            Some(ts) -> match ts.jtsUniformProp {
+                Some(_) -> (),
+                None -> jcEmitLine(ctx, "let $trmc_prop = \"\";"),
+            },
+            None -> (),
+        };
+        jcEmitLine(ctx, "while (true) {");
+        jcIncIndent(ctx);
+        eachZippedIndexed(fd.fnParams, carrierParams, (_, pvd: VarDecl, carrier: String) -> {
+            let (pjs, nextLocs) = bindLocalJs(ctx, @initLocals, pvd.vname);
+            initLocals <- nextLocs;
+            jcEmitLine(ctx, "const " + pjs + " = " + carrier + ";")
+        });
+        emitJsStmt(ctx, fd.fnBody, @initLocals, TgtReturn);
+        jcDecIndent(ctx);
+        jcEmitLine(ctx, "}");
+        bytesPushStr(out, "}\n\n")
+    } else {
     forEach(fd.fnParams, (pvd: VarDecl) -> {
         let (pjs, nextLocs) = bindLocalJs(ctx, @initLocals, pvd.vname);
         paramsRev <- Cons(pjs, @paramsRev);
@@ -1272,6 +1451,7 @@ def emitJsFunction(prog: CoreProgram, out: Bytes, fd: FunDef): Void = {
     };
 
     bytesPushStr(out, "}\n\n")
+    }
 }
 
 pub def collectRootPubFnNames(rawDefs: List Def, prog: CoreProgram): List String = {
@@ -1405,6 +1585,7 @@ pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): St
         jcCurFnName: "__sidra_init",
         jcTcoActive: false,
         jcTcoParamJs: cell Nil,
+        jcTrmc: None,
     };
     forEach(prog.coreGlobals, gv -> {
         bytesPushStr(out, "  {\n");

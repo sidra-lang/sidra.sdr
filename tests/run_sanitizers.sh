@@ -80,6 +80,7 @@ EOF
 # Workload A: Heap + Generational Write Barrier + Large Object + ForeignPtr + Arena + ADT/Closure GC Stress
 cat > "$TMP_DIR/san_heap_stress.sdr" << 'EOF'
 use std.option.{Option, Some, None}
+use std.list.{listLen, listMap, listFilter, listAppend}
 use std.str.intToStr
 use std.simd.{U8x16, U8x32, splat, iota, extract, concatHalves, simdLoadStrTail, (==~), firstTrue}
 
@@ -173,10 +174,26 @@ def main(): Void = {
         Some((tag, v32, lbl)) -> tag == 119 && extract(v32, 0) == (119 & 63) && extract(v32, 31) == ((119 & 63) + 1) && lbl == "simd-119",
         None -> false,
     };
+    // TRMC under aggressive evacuating GC (`SIDRA_GC_HEAP_WORDS=4096` + `gcTrim()` inside closure)
+    let trmcSeed = cellNew(Nil);
+    let ti = cellNew(1000);
+    while (cellGet(ti) > 0) {
+        let v = cellGet(ti);
+        cellSet(trmcSeed, Cons(v, cellGet(trmcSeed)));
+        cellSet(ti, v - 1)
+    };
+    let trmcMapped = listMap(cellGet(trmcSeed), (x: Int) -> {
+        if (x % 50 == 0) gcTrim();
+        "trmc-" + intToStr(x)
+    });
+    let trmcFiltered = listFilter(cellGet(trmcSeed), (x: Int) -> x % 2 == 0);
+    let trmcAppended = listAppend(trmcFiltered, [1001, 1002]);
+    let trmcOk = listLen(trmcMapped) == 1000 && listLen(trmcAppended) == 502;
+
     let (cVec, cLbl) = cellGet(simdCell);
     let ok = treeLen(cellGet(oldCell)) > 40 && treeLen(cellGet(gBootTree)) > 60
              && tailStr == "item-119" && simdOk && extract(cVec, 7) == ((119 & 63) + 2) && cLbl == "cell-119"
-             && cellGet(acc) > 10000;
+             && cellGet(acc) > 10000 && trmcOk;
     printLn(if (ok) "ASAN_HEAP_OK" else "ASAN_HEAP_BAD")
 }
 EOF

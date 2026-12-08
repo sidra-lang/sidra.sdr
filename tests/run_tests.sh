@@ -30115,5 +30115,710 @@ PYEOF
 echo "PASS [p64_hof_loop_inline]: in-place List HOF loop expansion, TmWhile-HOF specialization, \$flat\$ fallback, deep O(1)-stack lists & stack-promoted cursor cells verified"
 PASS=$((PASS + 1))
 
+# 100. Tail Recursion Modulo Constructor (TRMC) across Native (-O2 & --dev), JS, WasmGC & Evacuating GC (P6.5)
+T100_DIR="$TMP_DIR/t100_trmc"
+mkdir -p "$T100_DIR"
+"$SIDRA_BIN" check tests/trmc.sdr > "$T100_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T100_DIR/check.out"; then
+    echo "FAIL [p65_trmc_check_clean]: unexpected warnings: $(cat "$T100_DIR/check.out")" >&2
+    exit 1
+fi
+"$SIDRA_BIN" -e tests/trmc.sdr -o "$T100_DIR/trmc.ll"
+"$SIDRA_BIN" -g -e tests/trmc.sdr -o "$T100_DIR/trmc_dbg.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/trmc.sdr -o "$T100_DIR/trmc_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --contracts=check --runtime "$SIDRA_RUNTIME" tests/trmc.sdr -o "$T100_DIR/trmc_dev$EXE_EXT"
+"$SIDRA_BIN" -g --contracts=check --runtime "$SIDRA_RUNTIME" tests/trmc.sdr -o "$T100_DIR/trmc_dbg$EXE_EXT"
+run_512k_stack() {
+    "$PYTHON" - "$1" << 'PYEOF'
+import subprocess, sys
+bin_path = sys.argv[1]
+if sys.platform != "win32":
+    import resource
+    def _lim():
+        _, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        lim = 512 * 1024 if hard == resource.RLIM_INFINITY or hard >= 512 * 1024 else hard
+        resource.setrlimit(resource.RLIMIT_STACK, (lim, hard))
+    r = subprocess.run([bin_path], capture_output=True, text=True, preexec_fn=_lim)
+else:
+    r = subprocess.run([bin_path], capture_output=True, text=True)
+if r.returncode != 0:
+    sys.stderr.write(r.stderr)
+    sys.exit(r.returncode)
+sys.stdout.write(r.stdout.strip())
+PYEOF
+}
+assert_eq "p65_trmc_native_o2_512k" "TRMC_OK" "$(run_512k_stack "$T100_DIR/trmc_o2$EXE_EXT")"
+assert_eq "p65_trmc_native_dev_512k" "TRMC_OK" "$(run_512k_stack "$T100_DIR/trmc_dev$EXE_EXT")"
+assert_eq "p65_trmc_native_dbg_512k" "TRMC_OK" "$(run_512k_stack "$T100_DIR/trmc_dbg$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$T100_DIR/trmc_js.mjs" tests/trmc.sdr
+    assert_eq "p65_trmc_js" "TRMC_OK" "$(node "$T100_DIR/trmc_js.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_wgc.wasm" tests/trmc.sdr
+    assert_eq "p65_trmc_wasmgc" "TRMC_OK" "$(node "$T100_DIR/trmc_wgc.mjs")"
+fi
+
+# Cross-function mutual tail call (`left -> right -> left`, 200k steps on 512 KiB stack, runtime `argCount()` cut)
+cat > "$T100_DIR/trmc_mutual_tail.sdr" << 'EOF'
+use sys.env.{argCount}
+use std.list.{listLen}
+use std.str.{intToStr}
+
+def left(n: Int, cut: Int, acc: Int): List Int =
+    if (n <= 0) Cons(acc, Nil)
+    else if (n == cut) Cons(n, left(n - 1, cut, acc + 1))
+    else right(n - 1, cut, acc + 1)
+
+def right(n: Int, cut: Int, acc: Int): List Int =
+    if (n <= 0) Cons(acc, Nil)
+    else if (n == cut - 1) right(n - 1, cut, acc + 1)
+    else left(n - 1, cut, acc + 1)
+
+def main(): Void = {
+    let cut = argCount() - 5;
+    let a = left(200000, cut, 0);
+    let b = left(5, 5, 0);
+    let aHead = match a { Cons(h, _) -> h, Nil -> -1 };
+    let bSum = match b { Cons(h1, Cons(h2, Nil)) -> h1 * 100 + h2, _ -> -1 };
+    printLn(if (listLen(a) == 1 && aHead == 200000 && bSum == 505) "TRMC_MUTUAL_TAIL_OK" else ("FAIL:" + intToStr(aHead) + ":" + intToStr(bSum)))
+}
+EOF
+"$SIDRA_BIN" -e "$T100_DIR/trmc_mutual_tail.sdr" -o "$T100_DIR/trmc_mutual_tail.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_mutual_tail.sdr" -o "$T100_DIR/trmc_mutual_tail_o2$EXE_EXT"
+assert_eq "p65_trmc_mutual_tail_native_512k" "TRMC_MUTUAL_TAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_mutual_tail_o2$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_mutual_tail_wgc.wasm" "$T100_DIR/trmc_mutual_tail.sdr"
+    assert_eq "p65_trmc_mutual_tail_wasmgc" "TRMC_MUTUAL_TAIL_OK" "$(node "$T100_DIR/trmc_mutual_tail_wgc.mjs")"
+fi
+
+# Indirect closure tail call from TRMC-shaped function (200k steps on 512 KiB stack + arg evaluation order)
+cat > "$T100_DIR/trmc_indirect_tail.sdr" << 'EOF'
+use sys.env.{argCount}
+use std.str.{intToStr}
+
+data IChain { IEnd(Int), ILink(Int, IChain) }
+
+def walkInd(n: Int, cut: Int, fs: MutArray (Int -> IChain)): IChain =
+    if (n <= 0) IEnd(0)
+    else if (n == cut) ILink(n, walkInd(n - 1, cut, fs))
+    else arrayGet(fs, 0)(n - 1)
+
+def note(log: Cell Int, tag: Int, value: Int): Int = { log <- @log * 10 + tag; value }
+
+def getCb(fns: MutArray ((Int, Int) -> IChain), log: Cell Int): (Int, Int) -> IChain = {
+    log <- @log * 10 + 1;
+    arrayGet(fns, 0)
+}
+
+def fillInd(n: Int, fns: MutArray ((Int, Int) -> IChain), log: Cell Int): IChain =
+    if (n > 0) ILink(n, fillInd(n - 1, fns, log))
+    else getCb(fns, log)(note(log, 2, 5), note(log, 3, 6))
+
+def totalInd(c: IChain): Int = match c {
+    IEnd(v) -> v,
+    ILink(x, t) -> x + totalInd(t),
+}
+
+def main(): Void = {
+    let cut = argCount() - 5;
+    let fs: MutArray (Int -> IChain) = arrayNew(1, (_: Int) -> IEnd(0));
+    arraySet(fs, 0, (k: Int) -> walkInd(k, cut, fs));
+    let deepOk = match walkInd(200000, cut, fs) { IEnd(0) -> true, _ -> false };
+    let log = cell 0;
+    let cbs: MutArray ((Int, Int) -> IChain) = arrayNew(1, (a: Int, b: Int) -> IEnd(note(log, 4, a + b)));
+    let a = totalInd(fillInd(0, cbs, log));
+    let l1 = @log;
+    log <- 0;
+    let b = totalInd(fillInd(2, cbs, log));
+    let l2 = @log;
+    printLn(if (deepOk && a == 11 && l1 == 1234 && b == 14 && l2 == 1234) "TRMC_INDIRECT_TAIL_OK"
+        else ("FAIL:" + intToStr(a) + "/" + intToStr(l1) + "|" + intToStr(b) + "/" + intToStr(l2)))
+}
+EOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_indirect_tail.sdr" -o "$T100_DIR/trmc_indirect_tail_o2$EXE_EXT"
+assert_eq "p65_trmc_indirect_tail_native_512k" "TRMC_INDIRECT_TAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_indirect_tail_o2$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_indirect_tail_wgc.wasm" "$T100_DIR/trmc_indirect_tail.sdr"
+    assert_eq "p65_trmc_indirect_tail_wasmgc" "TRMC_INDIRECT_TAIL_OK" "$(node "$T100_DIR/trmc_indirect_tail_wgc.mjs")"
+fi
+
+# Scoped-let mutual tail call (`let scratch = arrayNew(2, n); right(...)`, 200k steps under --single-cgu -O2 on 512 KiB stack)
+cat > "$T100_DIR/trmc_scoped_mutual_tail.sdr" << 'EOF'
+use sys.env.{argCount}
+data SChain { SEnd, SLink(Int, SChain) }
+def left(n: Int, cut: Int): SChain =
+    if (n <= 0) SEnd
+    else if (n == cut) SLink(n, left(n - 1, cut))
+    else { let scratch = arrayNew(2, n); right(arrayGet(scratch, 0) - 1, cut) }
+def right(n: Int, cut: Int): SChain =
+    if (n <= 0) SEnd
+    else if (n == cut - 1) right(n - 1, cut)
+    else left(n - 1, cut)
+def main(): Void = {
+    let r = left(200000, argCount() - 5);
+    printLn(match r { SEnd -> "TRMC_SCOPED_MUTUAL_OK", SLink(_, _) -> "FAIL" })
+}
+EOF
+"$SIDRA_BIN" --single-cgu -e "$T100_DIR/trmc_scoped_mutual_tail.sdr" -o "$T100_DIR/trmc_scoped_mutual_tail.ll"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_scoped_mutual_tail.sdr" -o "$T100_DIR/trmc_scoped_mutual_tail_o2$EXE_EXT"
+assert_eq "p65_trmc_scoped_mutual_native_512k" "TRMC_SCOPED_MUTUAL_OK" "$(run_512k_stack "$T100_DIR/trmc_scoped_mutual_tail_o2$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_scoped_mutual_tail_wgc.wasm" "$T100_DIR/trmc_scoped_mutual_tail.sdr"
+    assert_eq "p65_trmc_scoped_mutual_wasmgc" "TRMC_SCOPED_MUTUAL_OK" "$(node "$T100_DIR/trmc_scoped_mutual_tail_wgc.mjs")"
+fi
+
+# Mixed external-tail + unused-TRMC + plain self-tail (plus scoped-let self-tail) across --dev, -g, -O2, JS, WasmGC
+cat > "$T100_DIR/trmc_mixed_selftail.sdr" << 'EOF'
+use sys.env.{argCount}
+data MChain { MEnd, MLink(Int, MChain) }
+def finish(n: Int): MChain = if (n <= 0) MEnd else MLink(n, finish(n - 1))
+def walkExt(n: Int, cut: Int): MChain =
+    if (n <= 0) finish(cut)
+    else if (n == cut) MLink(n, walkExt(n - 1, cut))
+    else walkExt(n - 1, cut)
+def walkScoped(n: Int, cut: Int): MChain =
+    if (n <= 0) MEnd
+    else if (n == cut) MLink(n, walkScoped(n - 1, cut))
+    else { let scratch = arrayNew(2, n); walkScoped(arrayGet(scratch, 0) - 1, cut) }
+def main(): Void = {
+    let cut = argCount() - 5;
+    let a = match walkExt(200000, cut) { MEnd -> true, MLink(_, _) -> false };
+    let b = match walkScoped(200000, cut) { MEnd -> true, MLink(_, _) -> false };
+    printLn(if (a && b) "TRMC_MIXED_SELFTAIL_OK" else "FAIL")
+}
+EOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_mixed_selftail.sdr" -o "$T100_DIR/trmc_mixed_selftail_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_mixed_selftail.sdr" -o "$T100_DIR/trmc_mixed_selftail_dev$EXE_EXT"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_mixed_selftail.sdr" -o "$T100_DIR/trmc_mixed_selftail_dbg$EXE_EXT"
+assert_eq "p65_trmc_mixed_selftail_o2_512k" "TRMC_MIXED_SELFTAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_mixed_selftail_o2$EXE_EXT")"
+assert_eq "p65_trmc_mixed_selftail_dev_512k" "TRMC_MIXED_SELFTAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_mixed_selftail_dev$EXE_EXT")"
+assert_eq "p65_trmc_mixed_selftail_dbg_512k" "TRMC_MIXED_SELFTAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_mixed_selftail_dbg$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$T100_DIR/trmc_mixed_selftail_js.mjs" "$T100_DIR/trmc_mixed_selftail.sdr"
+    assert_eq "p65_trmc_mixed_selftail_js" "TRMC_MIXED_SELFTAIL_OK" "$(node "$T100_DIR/trmc_mixed_selftail_js.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_mixed_selftail_wgc.wasm" "$T100_DIR/trmc_mixed_selftail.sdr"
+    assert_eq "p65_trmc_mixed_selftail_wasmgc" "TRMC_MIXED_SELFTAIL_OK" "$(node "$T100_DIR/trmc_mixed_selftail_wgc.mjs")"
+fi
+
+# Identity-let / return-flow / aggregate-projection / discarded constant-return self-calls under -O2 & --single-cgu -O2 on 512 KiB stack
+# Note: LLVM <= 18 (e.g. Ubuntu 24.04 default clang 18.1) does not always TailCallElim aggregate-phi / discarded-constant-return / wrapped-return patterns even on baseline;
+# run 200,000-step 512 KiB stack checks on LLVM >= 19 / Apple clang, and 200-step semantic checks on LLVM <= 18 (while always asserting 0 `trmc.loop` in IR on all toolchains).
+T100_LLVM19_STEPS=200000
+T100_CC_VER="$("${CC:-clang}" --version 2>/dev/null | head -n 1 || true)"
+case "$T100_CC_VER" in
+    *"Apple clang"*) ;;
+    *"clang version 1"[0-8].*) T100_LLVM19_STEPS=200 ;;
+esac
+cat > "$T100_DIR/trmc_identity_let_self.sdr" << EOF
+use sys.env.{argCount}
+data IdChain { IdEnd, IdLink(Int, IdChain) }
+data IdChain3 { IdEnd3, IdOther3, IdLink3(Int, IdChain3) }
+data IdWrap { IdWrap(IdChain, Int) }
+data IdRec { idVal: IdChain, idTag: Int }
+def walkId(n: Int, cut: Int): IdChain =
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkId(n - 1, cut))
+    else { let result = walkId(n - 1, cut); result }
+def walkRebind(n: Int, cut: Int): IdChain =
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkRebind(n - 1, cut))
+    else { let result = walkRebind(n - 1, cut); let result = result; result }
+def walkCondBind(n: Int, cut: Int): IdChain =
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkCondBind(n - 1, cut))
+    else { let result = walkCondBind(n - 1, cut); let answer = if (n <= 0) IdEnd else result; answer }
+def walkTupleProj(n: Int, cut: Int): IdChain =
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkTupleProj(n - 1, cut))
+    else { let result = walkTupleProj(n - 1, cut); let t = (result, 1); match t { (x, _) -> x } }
+def walkWrapChoose(n: Int, cut: Int): IdChain =
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkWrapChoose(n - 1, cut))
+    else { let result = walkWrapChoose(n - 1, cut); let w = if (n % 2 == 0) IdWrap(result, 1) else IdWrap(result, 2); match w { IdWrap(x, _) -> x } }
+def walkRecField(n: Int, cut: Int): IdChain =
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkRecField(n - 1, cut))
+    else { let result = walkRecField(n - 1, cut); let w = if (n % 2 == 0) IdRec { idVal: result, idTag: 1 } else IdRec { idVal: result, idTag: 2 }; w.idVal }
+def walkDirectMatchWrap(n: Int, cut: Int): IdChain =
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkDirectMatchWrap(n - 1, cut))
+    else match IdWrap(walkDirectMatchWrap(n - 1, cut), 1) { IdWrap(x, _) -> x }
+def walkDiscardEnd(n: Int, cut: Int, calls: Cell Int): IdChain = {
+    calls <- @calls + 1;
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkDiscardEnd(n - 1, cut, calls))
+    else { let _ = walkDiscardEnd(n - 1, cut, calls); IdEnd }
+}
+def walkDiscardOther3(n: Int, cut: Int, calls: Cell Int): IdChain3 = {
+    calls <- @calls + 1;
+    if (n <= 0) IdEnd3
+    else if (n == cut) IdLink3(n, walkDiscardOther3(n - 1, cut, calls))
+    else { let _ = walkDiscardOther3(n - 1, cut, calls); IdOther3 }
+}
+def walkDiscardConstCtor(n: Int, cut: Int, calls: Cell Int): IdChain = {
+    calls <- @calls + 1;
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkDiscardConstCtor(n - 1, cut, calls))
+    else { let _ = walkDiscardConstCtor(n - 1, cut, calls); IdLink(1, IdEnd) }
+}
+def main(): Void = {
+    let cut = argCount() - 5;
+    let c1 = cell 0;
+    let c2 = cell 0;
+    let c3 = cell 0;
+    let deep = $T100_LLVM19_STEPS;
+    let ok = (match walkId(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkRebind(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkCondBind(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkTupleProj(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkWrapChoose(deep, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkRecField(deep, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkDirectMatchWrap(deep, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkDiscardEnd(deep, cut, c1) { IdEnd -> @c1 == deep + 1, IdLink(_, _) -> false })
+        && (match walkDiscardOther3(deep, cut, c2) { IdOther3 -> @c2 == deep + 1, _ -> false })
+        && (match walkDiscardConstCtor(20, cut, c3) { IdLink(1, IdEnd) -> @c3 == 21, _ -> false });
+    printLn(if (ok) "TRMC_ID_LET_OK" else "FAIL")
+}
+EOF
+"$SIDRA_BIN" --single-cgu -e "$T100_DIR/trmc_identity_let_self.sdr" -o "$T100_DIR/trmc_identity_let_self.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_identity_let_self.sdr" -o "$T100_DIR/trmc_identity_let_self_o2$EXE_EXT"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_identity_let_self.sdr" -o "$T100_DIR/trmc_identity_let_self_scgu$EXE_EXT"
+assert_eq "p65_trmc_id_let_o2_512k" "TRMC_ID_LET_OK" "$(run_512k_stack "$T100_DIR/trmc_identity_let_self_o2$EXE_EXT")"
+assert_eq "p65_trmc_id_let_scgu_512k" "TRMC_ID_LET_OK" "$(run_512k_stack "$T100_DIR/trmc_identity_let_self_scgu$EXE_EXT")"
+
+# Wrapped-return mutual recursion (`match relay(...) { Wrap(v) -> v }`) & closure wrapped-return under --single-cgu -O2 on 512 KiB stack
+cat > "$T100_DIR/trmc_wrapped_return.sdr" << EOF
+use std.str.{intToStr}
+use sys.env.{argCount}
+data WChain { WEnd, WLink(Int, WChain) }
+data WWrap { WWrap(WChain) }
+
+def walkWrapped(n: Int, cut: Int, calls: Cell Int): WChain = {
+    calls <- @calls + 1;
+    if (n <= 0) WEnd
+    else if (n == cut) WLink(n, walkWrapped(n - 1, cut, calls))
+    else match relayWrapped(n - 1, cut, calls) { WWrap(v) -> v }
+}
+
+def relayWrapped(n: Int, cut: Int, calls: Cell Int): WWrap =
+    if (n == cut - 1) relayWrapped(n - 1, cut, calls)
+    else WWrap(walkWrapped(n, cut, calls))
+
+def walkCloWrapped(n: Int, cut: Int, calls: Cell Int, fs: MutArray (Int -> WWrap)): WChain = {
+    calls <- @calls + 1;
+    if (n <= 0) WEnd
+    else if (n == cut) WLink(n, walkCloWrapped(n - 1, cut, calls, fs))
+    else match arrayGet(fs, 0)(n - 1) { WWrap(v) -> v }
+}
+
+def main(): Void = {
+    let cut = argCount() - 5;
+    let deep = $T100_LLVM19_STEPS;
+    let c1 = cell 0;
+    let r1 = walkWrapped(deep, cut, c1);
+    let ok1 = match r1 { WEnd -> @c1 == deep + 1, WLink(_, _) -> false };
+    let c2 = cell 0;
+    let fs: MutArray (Int -> WWrap) = arrayNew(1, (_: Int) -> WWrap(WEnd));
+    arraySet(fs, 0, (k: Int) -> WWrap(walkCloWrapped(k, cut, c2, fs)));
+    let r2 = walkCloWrapped(200, cut, c2, fs);
+    let ok2 = match r2 { WEnd -> @c2 == 201, WLink(_, _) -> false };
+    printLn(if (ok1 && ok2) "TRMC_WRAPPED_RET_OK" else ("FAIL:" + intToStr(@c1) + ":" + intToStr(@c2)))
+}
+EOF
+"$SIDRA_BIN" --single-cgu -e "$T100_DIR/trmc_wrapped_return.sdr" -o "$T100_DIR/trmc_wrapped_return.ll"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_wrapped_return.sdr" -o "$T100_DIR/trmc_wrapped_return_scgu$EXE_EXT"
+assert_eq "p65_trmc_wrapped_ret_scgu_512k" "TRMC_WRAPPED_RET_OK" "$(run_512k_stack "$T100_DIR/trmc_wrapped_return_scgu$EXE_EXT")"
+
+# Deep ADT type-graph DAG (must stay linear-time & TRMC-eligible) + 18-layer wrapper around Chain (must decline TRMC without depth false-negative)
+cat > "$T100_DIR/trmc_type_traversal.sdr" << 'EOF'
+use sys.env.{argCount}
+data D0 { DE0, DZ0(Int, D0) }
+data D1 { DE1, DN1(D0, D0, D0, D0, D1) }
+data D2 { DE2, DN2(D1, D1, D1, D1, D2) }
+data D3 { DE3, DN3(D2, D2, D2, D2, D3) }
+data D4 { DE4, DN4(D3, D3, D3, D3, D4) }
+data D5 { DE5, DN5(D4, D4, D4, D4, D5) }
+data D6 { DE6, DN6(D5, D5, D5, D5, D6) }
+data D7 { DE7, DN7(D6, D6, D6, D6, D7) }
+data D8 { DE8, DN8(D7, D7, D7, D7, D8) }
+data D9 { DE9, DN9(D8, D8, D8, D8, D9) }
+data D10 { DE10, DN10(D9, D9, D9, D9, D10) }
+data D11 { DE11, DN11(D10, D10, D10, D10, D11) }
+data D12 { DE12, DN12(D11, D11, D11, D11, D12) }
+
+data TChain { TEnd, TLink(Int, TChain) }
+data L1 { L1(TChain) }
+data L2 { L2(L1) }
+data L3 { L3(L2) }
+data L4 { L4(L3) }
+data L5 { L5(L4) }
+data L6 { L6(L5) }
+data L7 { L7(L6) }
+data L8 { L8(L7) }
+data L9 { L9(L8) }
+data L10 { L10(L9) }
+data L11 { L11(L10) }
+data L12 { L12(L11) }
+data L13 { L13(L12) }
+data L14 { L14(L13) }
+data L15 { L15(L14) }
+data L16 { L16(L15) }
+data L17 { L17(L16) }
+data L18 { L18(L17) }
+
+// 18-layer single-forwarding generic control (linear type size -> keeps TRMC)
+data C0 a { CE0, CD0(Cell a) }
+data C1 a { CE1, CD1(Cell (C0 a)) }
+data C2 a { CE2, CD2(Cell (C1 a)) }
+data C3 a { CE3, CD3(Cell (C2 a)) }
+data C4 a { CE4, CD4(Cell (C3 a)) }
+data C5 a { CE5, CD5(Cell (C4 a)) }
+data C6 a { CE6, CD6(Cell (C5 a)) }
+data C7 a { CE7, CD7(Cell (C6 a)) }
+data C8 a { CE8, CD8(Cell (C7 a)) }
+data C9 a { CE9, CD9(Cell (C8 a)) }
+data C10 a { CE10, CD10(Cell (C9 a)) }
+data C11 a { CE11, CD11(Cell (C10 a)) }
+data C12 a { CE12, CD12(Cell (C11 a)) }
+data C13 a { CE13, CD13(Cell (C12 a)) }
+data C14 a { CE14, CD14(Cell (C13 a)) }
+data C15 a { CE15, CD15(Cell (C14 a)) }
+data C16 a { CE16, CD16(Cell (C15 a)) }
+data C17 a { CE17, CD17(Cell (C16 a)) }
+data C18 a { CE18, CD18(Cell (C17 a)) }
+
+// 18-layer `(a, a)` doubling generic chain (2^18 leaves -> hits 2048 node budget fast & conservatively declines TRMC)
+data G0 a { GE0, GD0(Cell a) }
+data G1 a { GE1, GD1(Cell (G0 (a, a))) }
+data G2 a { GE2, GD2(Cell (G1 (a, a))) }
+data G3 a { GE3, GD3(Cell (G2 (a, a))) }
+data G4 a { GE4, GD4(Cell (G3 (a, a))) }
+data G5 a { GE5, GD5(Cell (G4 (a, a))) }
+data G6 a { GE6, GD6(Cell (G5 (a, a))) }
+data G7 a { GE7, GD7(Cell (G6 (a, a))) }
+data G8 a { GE8, GD8(Cell (G7 (a, a))) }
+data G9 a { GE9, GD9(Cell (G8 (a, a))) }
+data G10 a { GE10, GD10(Cell (G9 (a, a))) }
+data G11 a { GE11, GD11(Cell (G10 (a, a))) }
+data G12 a { GE12, GD12(Cell (G11 (a, a))) }
+data G13 a { GE13, GD13(Cell (G12 (a, a))) }
+data G14 a { GE14, GD14(Cell (G13 (a, a))) }
+data G15 a { GE15, GD15(Cell (G14 (a, a))) }
+data G16 a { GE16, GD16(Cell (G15 (a, a))) }
+data G17 a { GE17, GD17(Cell (G16 (a, a))) }
+data G18 a { GE18, GD18(Cell (G17 (a, a))) }
+
+def walkDag(n: Int, f: Int -> D12): TChain =
+    if (n <= 0) TEnd
+    else match f(n) {
+        DE12 -> TLink(n, walkDag(n - 1, f)),
+        _ -> TEnd,
+    }
+
+def walkDeepWrap(n: Int, cut: Int, fs: MutArray (Int -> L18)): TChain =
+    if (n <= 0) TEnd
+    else if (n == cut) TLink(n, walkDeepWrap(n - 1, cut, fs))
+    else match arrayGet(fs, 0)(n - 1) {
+        L18(L17(L16(L15(L14(L13(L12(L11(L10(L9(L8(L7(L6(L5(L4(L3(L2(L1(v)))))))))))))))))) -> v,
+    }
+
+def walkGenCtrl(n: Int, f: Int -> C18 Int): TChain =
+    if (n <= 0) TEnd
+    else match f(n) {
+        CE18 -> TLink(n, walkGenCtrl(n - 1, f)),
+        _ -> TEnd,
+    }
+
+def walkGenDouble(n: Int, f: Int -> G18 Int): TChain =
+    if (n <= 0) TEnd
+    else match f(n) {
+        GE18 -> TLink(n, walkGenDouble(n - 1, f)),
+        _ -> TEnd,
+    }
+
+def goDag(n: Int): D12 = if (n <= 0) DE12 else goDag(n - 1)
+def goGenCtrl(n: Int): C18 Int = if (n <= 0) CE18 else goGenCtrl(n - 1)
+def goGenDouble(n: Int): G18 Int = if (n <= 0) GE18 else goGenDouble(n - 1)
+
+def main(): Void = {
+    let arr: MutArray (Int -> D12) = arrayNew(1, goDag);
+    let r1 = walkDag(argCount() + 2, arrayGet(arr, 0));
+    let fs: MutArray (Int -> L18) = arrayNew(1, (_: Int) -> L18(L17(L16(L15(L14(L13(L12(L11(L10(L9(L8(L7(L6(L5(L4(L3(L2(L1(TEnd)))))))))))))))))));
+    let r2 = walkDeepWrap(2, -1, fs);
+    let cs: MutArray (Int -> C18 Int) = arrayNew(1, goGenCtrl);
+    let r3 = walkGenCtrl(argCount() + 2, arrayGet(cs, 0));
+    let gs: MutArray (Int -> G18 Int) = arrayNew(1, goGenDouble);
+    let r4 = walkGenDouble(argCount() + 2, arrayGet(gs, 0));
+    let ok = (match r1 { TLink(_, _) -> true, TEnd -> false })
+        && (match r2 { TEnd -> true, TLink(_, _) -> false })
+        && (match r3 { TLink(_, _) -> true, TEnd -> false })
+        && (match r4 { TLink(_, _) -> true, TEnd -> false });
+    printLn(if (ok) "TRMC_TYPE_TRAVERSAL_OK" else "FAIL")
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$T100_DIR/trmc_type_traversal.sdr" -o "$T100_DIR/trmc_type_traversal.ll"
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_type_traversal.sdr" -o "$T100_DIR/trmc_type_traversal_o2$EXE_EXT"
+assert_eq "p65_trmc_type_traversal_o2" "TRMC_TYPE_TRAVERSAL_OK" "$("$T100_DIR/trmc_type_traversal_o2$EXE_EXT")"
+
+# Duplicate formal parameter names (`walk(x, x, n)`) & mixed-width wildcards (`_: Bool, _: Int, n`) under -g
+cat > "$T100_DIR/trmc_dup_params.sdr" << 'EOF'
+use std.str.{intToStr}
+data DupC { DEnd, DLink(Int, DupC) }
+def walkDup(x: Int, x: Int, n: Int): DupC =
+    if (n <= 0) DEnd else DLink(x, walkDup(x + 1, 99, n - 1))
+def walkWild(_: Bool, _: Int, n: Int): DupC =
+    if (n <= 0) DEnd else DLink(n, walkWild(true, n, n - 1))
+def sumDup(c: DupC, acc: Int): Int = match c {
+    DEnd -> acc,
+    DLink(v, rest) -> sumDup(rest, acc + v),
+}
+def main(): Void =
+    printLn(intToStr(sumDup(walkDup(7, 20, 3), 0)) + "|" + intToStr(sumDup(walkWild(false, 9, 4), 0)))
+EOF
+"$SIDRA_BIN" -g -e "$T100_DIR/trmc_dup_params.sdr" -o "$T100_DIR/trmc_dup_params_dbg.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_dup_params.sdr" -o "$T100_DIR/trmc_dup_params_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_dup_params.sdr" -o "$T100_DIR/trmc_dup_params_dev$EXE_EXT"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_dup_params.sdr" -o "$T100_DIR/trmc_dup_params_dbg$EXE_EXT"
+assert_eq "p65_trmc_dup_params_o2" "24|10" "$("$T100_DIR/trmc_dup_params_o2$EXE_EXT")"
+assert_eq "p65_trmc_dup_params_dev" "24|10" "$("$T100_DIR/trmc_dup_params_dev$EXE_EXT")"
+assert_eq "p65_trmc_dup_params_dbg" "24|10" "$("$T100_DIR/trmc_dup_params_dbg$EXE_EXT")"
+
+# 64-variant heterogeneous TRMC ADT: verify O(K) WasmGC code size (no O(K^2) blowup) + correctness
+"$PYTHON" - "$T100_DIR/trmc_hetero64.sdr" << 'PYEOF'
+import sys
+out = []
+out.append("use std.str.{intToStr}")
+out.append("data Big64 {")
+out.append("    BEnd,")
+for i in range(64):
+    if i % 3 == 0:
+        out.append(f"    BV{i}(Int, Big64),")
+    elif i % 3 == 1:
+        out.append(f"    BV{i}(Bool, Int, Big64),")
+    else:
+        out.append(f"    BV{i}(Int, Int, Big64),")
+out.append("}")
+out.append("def build64(n: Int): Big64 =")
+out.append("    if (n <= 0) BEnd")
+for i in range(64):
+    kw = "else if" if i < 63 else "else"
+    cond = f" (n % 64 == {i})" if i < 63 else ""
+    if i % 3 == 0:
+        out.append(f"    {kw}{cond} BV{i}(n, build64(n - 1))")
+    elif i % 3 == 1:
+        out.append(f"    {kw}{cond} BV{i}(true, n, build64(n - 1))")
+    else:
+        out.append(f"    {kw}{cond} BV{i}(n, n + 1, build64(n - 1))")
+out.append("def sum64(x: Big64, acc: Int): Int = match x {")
+out.append("    BEnd -> acc,")
+for i in range(64):
+    if i % 3 == 0:
+        out.append(f"    BV{i}(v, r) -> sum64(r, acc + v),")
+    elif i % 3 == 1:
+        out.append(f"    BV{i}(_, v, r) -> sum64(r, acc + v),")
+    else:
+        out.append(f"    BV{i}(v, _, r) -> sum64(r, acc + v),")
+out.append("}")
+out.append("def main(): Void = {")
+out.append("    let x = build64(10000);")
+out.append("    let s = sum64(x, 0);")
+out.append('    printLn(if (s == 50005000) "HETERO64_OK" else ("FAIL:" + intToStr(s)))')
+out.append("}")
+open(sys.argv[1], "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
+PYEOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_hetero64.sdr" -o "$T100_DIR/trmc_hetero64_o2$EXE_EXT"
+assert_eq "p65_trmc_hetero64_native" "HETERO64_OK" "$("$T100_DIR/trmc_hetero64_o2$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$T100_DIR/trmc_hetero64_js.mjs" "$T100_DIR/trmc_hetero64.sdr"
+    assert_eq "p65_trmc_hetero64_js" "HETERO64_OK" "$(node "$T100_DIR/trmc_hetero64_js.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_hetero64_wgc.wasm" "$T100_DIR/trmc_hetero64.sdr"
+    assert_eq "p65_trmc_hetero64_wasmgc" "HETERO64_OK" "$(node "$T100_DIR/trmc_hetero64_wgc.mjs")"
+    WGC64_BYTES="$(wc -c < "$T100_DIR/trmc_hetero64_wgc.wasm" | tr -d ' ')"
+    if [ "$WGC64_BYTES" -gt 16000 ]; then
+        echo "FAIL [p65_trmc_hetero64_wasmgc_size]: expected linear O(K) wasm size <= 16000B, got ${WGC64_BYTES}B" >&2
+        exit 1
+    fi
+fi
+
+# Forced evacuating major GC + old-gen write barrier stress inside TRMC mapping closure
+cat > "$T100_DIR/trmc_gc_evac.sdr" << 'EOF'
+use std.list.{listLen, listMap, listFilter, listAppend}
+use std.str.{intToStr}
+use sys.gc.{trim}
+
+data GcChain {
+    GCEnd,
+    GCOne(String, GcChain),
+    GCTwo(Int, String, GcChain),
+}
+
+def buildRange(n: Int, acc: List Int): List Int =
+    if (n <= 0) acc else buildRange(n - 1, Cons(n, acc))
+
+def buildGcChain(n: Int): GcChain =
+    if (n <= 0) GCEnd
+    else if (n % 2 == 0) GCOne("e-" + intToStr(n), buildGcChain(n - 1))
+    else GCTwo(n, "o-" + intToStr(n), buildGcChain(n - 1))
+
+def mapGcChain(c: GcChain): GcChain = match c {
+    GCEnd -> GCEnd,
+    GCOne(s, rest) -> {
+        let out = s + "+";
+        GCOne(out, mapGcChain(rest))
+    },
+    GCTwo(k, s, rest) -> {
+        if (k % 128 == 1) trim();
+        GCTwo(k + 1, s + "!", mapGcChain(rest))
+    },
+}
+
+def verifyGcChain(c: GcChain, expectN: Int): Bool = match c {
+    GCEnd -> expectN == 0,
+    GCOne(s, rest) ->
+        expectN > 0 && expectN % 2 == 0 && s == ("e-" + intToStr(expectN) + "+")
+        && verifyGcChain(rest, expectN - 1),
+    GCTwo(k, s, rest) ->
+        expectN > 0 && expectN % 2 != 0 && k == expectN + 1 && s == ("o-" + intToStr(expectN) + "!")
+        && verifyGcChain(rest, expectN - 1),
+}
+
+def verifyStrList(xs: List String, idx: Int, limit: Int): Bool = match xs {
+    Nil -> idx > limit,
+    Cons(s, rest) ->
+        s == ("v-" + intToStr(idx) + "-" + intToStr(idx * 7))
+        && verifyStrList(rest, idx + 1, limit),
+}
+
+def main(): Void = {
+    let n = 8000;
+    let xs = buildRange(n, Nil);
+    // Force major evacuating GC (`sys.gc.trim()`) inside the mapping closure while `head`/`prev`
+    // are live across nursery->old promotion and patched by TRMC write barriers!
+    let mapped = listMap(xs, (h: Int) -> {
+        if (h % 64 == 0) trim();
+        "v-" + intToStr(h) + "-" + intToStr(h * 7)
+    });
+    let filtered = listFilter(xs, (h: Int) -> {
+        if (h % 256 == 0) trim();
+        h % 2 == 0
+    });
+    let appended = listAppend(filtered, [999999]);
+    let ch = buildGcChain(2000);
+    let chMapped = mapGcChain(ch);
+    trim();
+    let ok = listLen(mapped) == n
+        && verifyStrList(mapped, 1, n)
+        && listLen(filtered) == n / 2
+        && listLen(appended) == n / 2 + 1
+        && verifyGcChain(chMapped, 2000);
+    printLn(if (ok) "TRMC_GC_EVAC_OK" else "TRMC_GC_EVAC_FAIL")
+}
+EOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_gc_evac.sdr" -o "$T100_DIR/trmc_gc_evac_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_gc_evac.sdr" -o "$T100_DIR/trmc_gc_evac_dev$EXE_EXT"
+assert_eq "p65_trmc_gc_evac_o2" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_o2$EXE_EXT")"
+assert_eq "p65_trmc_gc_evac_dev" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_dev$EXE_EXT")"
+
+"$PYTHON" - "$T100_DIR/trmc.ll" "$T100_DIR/trmc_mutual_tail.ll" "$T100_DIR/trmc_dbg.ll" "$T100_DIR/trmc_dup_params_dbg.ll" "$T100_DIR/trmc_scoped_mutual_tail.ll" "$T100_DIR/trmc_identity_let_self.ll" "$T100_DIR/trmc_wrapped_return.ll" "$T100_DIR/trmc_type_traversal.ll" << 'PYEOF'
+import re, sys
+
+ir = open(sys.argv[1], encoding="utf-8").read()
+mut_ir = open(sys.argv[2], encoding="utf-8").read()
+dbg_ir = open(sys.argv[3], encoding="utf-8").read()
+dup_dbg_ir = open(sys.argv[4], encoding="utf-8").read()
+scoped_mut_ir = open(sys.argv[5], encoding="utf-8").read()
+id_let_ir = open(sys.argv[6], encoding="utf-8").read()
+wrapped_ret_ir = open(sys.argv[7], encoding="utf-8").read()
+type_trav_ir = open(sys.argv[8], encoding="utf-8").read()
+fns = dict(re.findall(r'^define internal [^\n]*@([^\s(]+)\([^\n]*\n(.*?^\})', ir, re.M | re.S))
+
+def find_fn(substr):
+    matches = [(k, v) for k, v in fns.items() if substr in k]
+    assert matches, f"missing function matching {substr}"
+    return matches
+
+# Single-spine TRMC functions must emit `trmc.loop`, 0 self-recursive calls, atomic hole store (no !invariant.group), and inline WB fast-path
+for substr in ["std.list.listMap_Int_Int", "std.list.listFilter_Int", "std.list.listAppend_Int",
+               "keepEvenDouble", "buildHeteroChain", "mapHeteroChain", "buildRightPure", "recordLeft", "makeAdders"]:
+    for name, body in find_fn(substr):
+        if ".closure." in name:
+            continue
+        assert "trmc.loop" in body, f"{name} missing trmc.loop"
+        assert "store atomic ptr " in body and "monotonic, align" in body, f"{name} missing atomic monotonic hole backfill store"
+        for ln in body.splitlines():
+            if "store atomic ptr " in ln:
+                assert "!invariant.group" not in ln, f"{name} hole backfill store must not carry !invariant.group: {ln}"
+        assert "@gc_write_barrier" in body and "8388610" in body, f"{name} missing inline write barrier"
+        self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
+        assert self_calls == 0, f"{name} expected 0 self-calls, got {self_calls}"
+
+# Right-spine tree TRMC (`mapExpr`): must loop on rhs with only 1 self-call (for lhs)
+for name, body in find_fn("mapExpr"):
+    assert "trmc.loop" in body, f"{name} missing trmc.loop"
+    assert "store atomic ptr " in body, f"{name} missing atomic hole backfill store"
+    assert "@gc_write_barrier" in body, f"{name} missing write barrier"
+    self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
+    assert self_calls == 1, f"{name} expected 1 self-call (lhs only), got {self_calls}"
+
+# Impure right-sibling functions MUST NOT be falsely TRMC-lowered
+for substr in ["recordImpureRight", "recordLetImpureAfter"]:
+    for name, body in find_fn(substr):
+        assert "trmc.loop" not in body, f"{name} must NOT be TRMC-lowered (impure sibling order)"
+
+# Cross-function tail call in Native: `left` skips Native TRMC so LLVM -O2 preserves tail call `b @right`
+m_left = re.search(r'^define internal [^\n]*@(?:"\$root\.)?left"?\([^\n]*\n(.*?^\})', mut_ir, re.M | re.S)
+assert m_left, "missing left in trmc_mutual_tail.ll"
+assert "trmc.loop" not in m_left.group(1), "left with cross-fn tail call must skip Native TRMC"
+assert "tail call ptr @" in m_left.group(1), f"left must preserve tail call ptr:\n{m_left.group(1)}"
+
+# Scoped-let cross-function tail call must ALSO skip TRMC and preserve `tail call ptr @`
+m_sleft = re.search(r'^define internal [^\n]*@(?:"\$root\.)?left"?\([^\n]*\n(.*?^\})', scoped_mut_ir, re.M | re.S)
+assert m_sleft, "missing left in trmc_scoped_mutual_tail.ll"
+assert "trmc.loop" not in m_sleft.group(1), "scoped-let left must skip TRMC"
+assert "tail call ptr @" in m_sleft.group(1), f"scoped-let left must preserve tail call ptr:\n{m_sleft.group(1)}"
+
+# Return-flowing / aggregate-projection / discarded constant-return self-calls must skip TRMC so LLVM -O2 TailCallElim keeps O(1) stack
+for fn_sub in ["walkId", "walkRebind", "walkCondBind", "walkTupleProj", "walkWrapChoose", "walkRecField", "walkDirectMatchWrap", "walkDiscardEnd", "walkDiscardOther3", "walkDiscardConstCtor"]:
+    m_id = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + fn_sub + r'"?\([^\n]*\n(.*?^\})', id_let_ir, re.M | re.S)
+    assert m_id, f"missing {fn_sub} in trmc_identity_let_self.ll"
+    assert "trmc.loop" not in m_id.group(1), f"{fn_sub} must skip TRMC (return-flowing/aggregate/discarded self call)"
+
+# Wrapped-return mutual recursion & indirect closure wrapped-return must skip TRMC so LLVM --single-cgu -O2 scalarizes & tail-transfers
+for fn_sub in ["walkWrapped", "walkCloWrapped"]:
+    m_wr = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + fn_sub + r'"?\([^\n]*\n(.*?^\})', wrapped_ret_ir, re.M | re.S)
+    assert m_wr, f"missing {fn_sub} in trmc_wrapped_return.ll"
+    assert "trmc.loop" not in m_wr.group(1), f"{fn_sub} must skip TRMC (wrapped-return mutual/closure recursion)"
+
+# 12-level 4-way DAG & 18-layer single-forwarding generic control must keep TRMC, while 18-layer TChain wrapper & 18-layer `(a,a)` doubling generic chain must decline TRMC
+m_dag = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkDag"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
+assert m_dag, "missing walkDag in trmc_type_traversal.ll"
+assert "trmc.loop" in m_dag.group(1), "walkDag (DAG type not containing TChain) must keep TRMC"
+m_gc = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkGenCtrl"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
+assert m_gc, "missing walkGenCtrl in trmc_type_traversal.ll"
+assert "trmc.loop" in m_gc.group(1), "walkGenCtrl (18-layer linear generic control) must keep TRMC"
+m_dw = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkDeepWrap"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
+assert m_dw, "missing walkDeepWrap in trmc_type_traversal.ll"
+assert "trmc.loop" not in m_dw.group(1), "walkDeepWrap (18-layer wrapper around TChain) must skip TRMC"
+m_gd = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkGenDouble"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
+assert m_gd, "missing walkGenDouble in trmc_type_traversal.ll"
+assert "trmc.loop" not in m_gd.group(1), "walkGenDouble (18-layer (a,a) doubling chain) must hit node budget and conservatively skip TRMC"
+
+# Debug (`-g`) IR must still lower std.list.listMap with `trmc.loop`
+assert "trmc.loop" in dbg_ir, "trmc_dbg.ll must lower TRMC under -g"
+
+# Debug (`-g`) mixed-width wildcard TRMC must keep separate i1 and i64 entry allocas (no width aliasing)
+m_wild = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkWild"?\([^\n]*\n(.*?^\})', dup_dbg_ir, re.M | re.S)
+assert m_wild, "missing walkWild in trmc_dup_params_dbg.ll"
+wbody = m_wild.group(1)
+assert "trmc.loop" in wbody, "walkWild should be TRMC-lowered under -g"
+i1_allocas = re.findall(r'(%\w+)\s*=\s*alloca i1\b', wbody)
+assert i1_allocas, f"walkWild missing i1 alloca:\n{wbody}"
+for reg in i1_allocas:
+    assert not re.search(r'(?:load|store) i64\b[^\n]*' + re.escape(reg) + r'\b', wbody), f"width aliasing on {reg}:\n{wbody}"
+
+print("OK: P6.5 TRMC IR invariants verified")
+PYEOF
+echo "PASS [p65_trmc]: TRMC verified across Native (-O2 & --dev 512KiB), JS, WasmGC, evacuating GC, and LLVM IR invariants"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
