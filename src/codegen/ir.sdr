@@ -511,7 +511,7 @@ pub def getNullableBoxedPayloadLayout(nb: NullableBoxedSpec, ptrSize: Int): (Str
 pub def isNoscanElemType(ty: Type): Bool = match ty {
     TyVoid -> true,
     TyCon(n) ->
-        if (n == "Int" || n == "Int32" || n == "Int64" || n == "UInt16" || n == "Float" || n == "Float32" || n == "Char" || n == "Bool" || n == "Void" || n == "ScopedPtr") true
+        if (n == "Int" || n == "Int32" || n == "Int64" || (n == "UInt16" && isFreestandingMode()) || n == "Float" || n == "Float32" || n == "Char" || n == "Bool" || n == "Void" || n == "ScopedPtr") true
         else match unboxedAdtFields(ty) {
             Some(fs) -> all(fs, isNoscanElemType),
             None -> false,
@@ -519,7 +519,7 @@ pub def isNoscanElemType(ty: Type): Bool = match ty {
     TyComp(_, _) -> {
         let base = tyConName(ty);
         if (base == "GCHandle" || base == "CFnPtr") true
-        else match parseCArrayType(ty) {
+        else match (if (isFreestandingMode()) parseCArrayType(ty) else None) {
             Some((elemTy, _)) -> isNoscanElemType(elemTy),
             None -> match parseSimdType(ty) {
                 Some(_) -> true,
@@ -785,7 +785,11 @@ def typeSizeAndAlignRec(ty: Type, ptrSize: Int, visiting: List String): (Int, In
         else match (if (isFreestandingMode()) parseCArrayType(ty) else None) {
             Some((elemTy, cnt)) -> {
                 let (esz, eal) = typeSizeAndAlignRec(elemTy, ptrSize, visiting);
-                (alignUp(esz, eal) * cnt, eal)
+                let stride = alignUp(esz, eal);
+                if (stride < 0 || stride > 1073741824 / cnt) {
+                    recordFreestandingError("CArray total size exceeds maximum supported size (1 GiB)");
+                    (1073741824, eal)
+                } else (stride * cnt, eal)
             },
             None -> match parseSimdType(ty) {
                 Some(si) -> (si.siTotalBytes, ptrSize),
@@ -1540,12 +1544,12 @@ def flattenCStructLeavesRec(ty: Type, baseOff: Int, ptrSize: Int, acc: Cell (Lis
             if (n == "Float") acc <- Cons((baseOff, 8, "f64"), @acc)
             else if (n == "Float32") acc <- Cons((baseOff, 4, "f32"), @acc)
             else if (n == "Int32") acc <- Cons((baseOff, 4, "int"), @acc)
-            else if (n == "UInt16") acc <- Cons((baseOff, 2, "int"), @acc)
+            else if (n == "UInt16" && isFreestandingMode()) acc <- Cons((baseOff, 2, "int"), @acc)
             else if (n == "Int" || n == "Int64") acc <- Cons((baseOff, 8, "int"), @acc)
             else if (n == "Char" || n == "Bool") acc <- Cons((baseOff, 1, "int"), @acc)
             else if (n == "Ptr" || n == "ScopedPtr") acc <- Cons((baseOff, ptrSize, "int"), @acc)
             else flattenUnboxedOrPtr(ty, baseOff, ptrSize, acc),
-        TyComp(_, _) -> match parseCArrayType(ty) {
+        TyComp(_, _) -> match (if (isFreestandingMode()) parseCArrayType(ty) else None) {
             Some((elemTy, cnt)) -> {
                 let (esz, eal) = typeSizeAndAlignFor(elemTy, ptrSize);
                 let stride = alignUp(esz, eal);
@@ -1748,7 +1752,7 @@ pub def classifyCAbiParam(arch: String, targetOs: String, ptrSize: Int, rawTy: T
     } else if (isFreestandingMode() && match ty { TyCon("UInt16") -> true, _ -> false }) {
         if (arch == "x86_64" && targetOs != "windows") CAbiDirect("i32")
         else CAbiDirect("i16")
-    } else if (match parseCArrayType(ty) { Some(_) -> true, None -> false }) {
+    } else if (isFreestandingMode() && match parseCArrayType(ty) { Some(_) -> true, None -> false }) {
         recordFreestandingError("'CArray' cannot be passed by value across C ABI; pass 'Cell (CArray ...)' or embed inside 'extern data'");
         CAbiDirect("ptr")
     } else if (!isCStructType(ty)) {
@@ -1765,7 +1769,7 @@ pub def classifyCAbiRet(arch: String, targetOs: String, ptrSize: Int, rawTy: Typ
     if (isVoidSidraType(ty)) CAbiRetVoid
     else if (isFreestandingMode() && match ty { TyCon("Bool") -> true, TyCon("UInt16") -> true, _ -> false }) {
         CAbiRetDirect("i32")
-    } else if (match parseCArrayType(ty) { Some(_) -> true, None -> false }) {
+    } else if (isFreestandingMode() && match parseCArrayType(ty) { Some(_) -> true, None -> false }) {
         recordFreestandingError("'CArray' cannot be returned by value across C ABI; return 'Cell (CArray ...)' or embed inside 'extern data'");
         CAbiRetDirect("ptr")
     } else if (!isCStructType(ty)) {
@@ -1784,7 +1788,7 @@ pub def cAbiScalarExtAttr(arch: String, targetOs: String, sidraTy: Type): String
             if ((arch == "arm64" && isApple) || (arch == "x86_64" && targetOs != "windows")) "zeroext"
             else "",
         TyCon("UInt16") ->
-            if (arch == "arm64" && isApple) "zeroext"
+            if (isFreestandingMode() && arch == "arm64" && isApple) "zeroext"
             else "",
         TyCon("Bool") ->
             if (isFreestandingMode()) {
@@ -1799,6 +1803,57 @@ pub def cAbiRetExtAttr(arch: String, targetOs: String, sidraTy: Type): String =
     if (isFreestandingMode() && match unwrapTransparentNewtype(@gActiveAdtReg, sidraTy) { TyCon("Bool") -> true, TyCon("UInt16") -> true, _ -> false }) ""
     else cAbiScalarExtAttr(arch, targetOs, sidraTy)
 
+def isX64SseLlvmTy(t: String): Bool =
+    t == "double" || t == "float" || t == "<2 x float>"
+
+// Classify all C-ABI parameters together so SysV x86_64 2-eightbyte structs (`CAbiPair`)
+// fall back wholly to `byval` on the stack when insufficient GPR/SSE registers remain
+// (AMD64 psABI §3.2.3), rather than splitting across register and stack.
+pub def classifyCAbiParams(
+    arch: String,
+    targetOs: String,
+    ptrSize: Int,
+    retMode: CAbiRetMode,
+    paramTys: List Type
+): List CAbiParamMode = {
+    let isSysVX64 = arch == "x86_64" && targetOs != "windows";
+    let gprUsed = cell (match retMode { CAbiRetSret(_, _) -> 1, _ -> 0 });
+    let sseUsed = cell 0;
+    let modesRev = cell Nil;
+    forEach(paramTys, pt -> {
+        let baseMode = classifyCAbiParam(arch, targetOs, ptrSize, pt);
+        let effMode =
+            if (!isSysVX64) baseMode
+            else match baseMode {
+                CAbiDirect(t) -> {
+                    if (isX64SseLlvmTy(t)) {
+                        if (@sseUsed < 8) sseUsed <- @sseUsed + 1
+                    } else {
+                        if (@gprUsed < 6) gprUsed <- @gprUsed + 1
+                    };
+                    baseMode
+                },
+                CAbiPair(t0, t1) -> {
+                    let needGpr = (if (isX64SseLlvmTy(t0)) 0 else 1) + (if (isX64SseLlvmTy(t1)) 0 else 1);
+                    let needSse = (if (isX64SseLlvmTy(t0)) 1 else 0) + (if (isX64SseLlvmTy(t1)) 1 else 0);
+                    if (@gprUsed + needGpr <= 6 && @sseUsed + needSse <= 8) {
+                        gprUsed <- @gprUsed + needGpr;
+                        sseUsed <- @sseUsed + needSse;
+                        baseMode
+                    } else {
+                        let innerTy = unwrapTransparentNewtype(@gActiveAdtReg, pt);
+                        let sLlvm = getValLlvmType(innerTy);
+                        let (_, aln) = typeSizeAndAlignFor(innerTy, ptrSize);
+                        CAbiIndirectPtr(sLlvm, aln, true)
+                    }
+                },
+                CAbiIndirectPtr(_, _, _) -> baseMode,
+            };
+        modesRev <- Cons(effMode, @modesRev)
+    });
+    listRev(@modesRev)
+}
+
 def cAbiDeclParamStrings(arch: String, targetOs: String, ptrSize: Int, paramTys: List Type, retTy: Type): (String, List String) = {
     let partsRev = cell Nil;
     let retMode = classifyCAbiRet(arch, targetOs, ptrSize, retTy);
@@ -1811,9 +1866,14 @@ def cAbiDeclParamStrings(arch: String, targetOs: String, ptrSize: Int, paramTys:
             "void"
         },
     };
+    let paramModes = cell (classifyCAbiParams(arch, targetOs, ptrSize, retMode, paramTys));
     forEach(paramTys, pt -> {
         let pExtAttr = cAbiScalarExtAttr(arch, targetOs, pt);
-        match classifyCAbiParam(arch, targetOs, ptrSize, pt) {
+        let pMode = match @paramModes {
+            Cons(pm, rest) -> { paramModes <- rest; pm },
+            Nil -> classifyCAbiParam(arch, targetOs, ptrSize, pt),
+        };
+        match pMode {
             CAbiDirect(lt) -> partsRev <- Cons(if (pExtAttr != "") lt + " " + pExtAttr else lt, @partsRev),
             CAbiPair(t0, t1) -> {
                 partsRev <- Cons(t0, @partsRev);
@@ -1908,13 +1968,19 @@ pub def emitCAbiTrampoline(
     let sdrArgTysRev = cell Nil;
     let sdrArgValsRev = cell Nil;
     let pIdx = cell 0;
+    let fnParamTys = listMap(fd.fnParams, (vd: VarDecl) -> schemeBody(vd.vscm));
+    let paramModes = cell (classifyCAbiParams(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, retMode, fnParamTys));
     forEach(fd.fnParams, (vd: VarDecl) -> {
         let i = @pIdx;
         let pTy = schemeBody(vd.vscm);
         let innerPTy = unwrapTransparentNewtype(@gActiveAdtReg, pTy);
         let sdrTy = getValLlvmType(pTy);
         let pExtAttr = cAbiScalarExtAttr(mctx.mcTargetArch, mctx.mcTargetOs, pTy);
-        let innerVal = match classifyCAbiParam(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, pTy) {
+        let pMode = match @paramModes {
+            Cons(pm, rest) -> { paramModes <- rest; pm },
+            Nil -> classifyCAbiParam(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, pTy),
+        };
+        let innerVal = match pMode {
             CAbiDirect(cTy) -> {
                 let reg = "%carg" + intToStr(i);
                 let paramDecl = if (pExtAttr != "") cTy + " " + pExtAttr + " " + reg else cTy + " " + reg;
@@ -2469,7 +2535,7 @@ def dbgTypeForSidraTypeRec(mctx: ModEmitCtx, ty: Type, activeRecAdts: List Strin
                 TyCon(n) ->
                     if (n == "Int" || n == "Int64") dbgBasicType(mctx, key, n, 64, "DW_ATE_signed")
                     else if (n == "Int32") dbgBasicType(mctx, key, "Int32", 32, "DW_ATE_signed")
-                    else if (n == "UInt16") dbgBasicType(mctx, key, "UInt16", 16, "DW_ATE_unsigned")
+                    else if (n == "UInt16" && isFreestandingMode()) dbgBasicType(mctx, key, "UInt16", 16, "DW_ATE_unsigned")
                     else if (n == "Float") dbgBasicType(mctx, key, "Float", 64, "DW_ATE_float")
                     else if (n == "Float32") dbgBasicType(mctx, key, "Float32", 32, "DW_ATE_float")
                     else if (n == "Bool") dbgBasicType(mctx, key, "Bool", 8, "DW_ATE_boolean")
