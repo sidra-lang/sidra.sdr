@@ -27,6 +27,7 @@
 _Static_assert(offsetof(sdr_os_stat_t, kind) == 0 &&
                offsetof(sdr_os_stat_t, is_reg) == 4 &&
                offsetof(sdr_os_stat_t, is_exec) == 8 &&
+               offsetof(sdr_os_stat_t, file_mode) == 12 &&
                offsetof(sdr_os_stat_t, dev) == 16 &&
                offsetof(sdr_os_stat_t, ino) == 24 &&
                offsetof(sdr_os_stat_t, size) == 32 &&
@@ -58,6 +59,7 @@ int32_t sdr_os_stat(const char *path, int32_t mode, sdr_os_stat_t *out)
     if (out == NULL) return -1;
     memset(out, 0, sizeof(*out));
     out->kind = (mode == 0) ? -1 : 0;
+    out->file_mode = -1;
     out->size = -1;
     out->mtime_nsec = -1;
     out->ctime_nsec = -1;
@@ -484,12 +486,6 @@ int32_t sdr_sys_mmap_close(void *ptr, int64_t len)
     return UnmapViewOfFile(ptr) ? 0 : -1;
 }
 
-int32_t sdr_os_file_mode(const char *path)
-{
-    (void)path;
-    return -1;
-}
-
 int32_t sdr_os_replace_file(const char *src, const char *dst)
 {
     if (src == NULL || dst == NULL) return -1;
@@ -522,7 +518,7 @@ int32_t sdr_sys_rename(const char *src, const char *dst)
     return ok ? 0 : -1;
 }
 
-int32_t sdr_os_hardlink(const char *src, const char *dst)
+int32_t sdr_os_replace_hardlink(const char *src, const char *dst)
 {
     if (src == NULL || dst == NULL) return -1;
     wchar_t *wsrc = sdr_utf8_to_wide(src);
@@ -532,6 +528,8 @@ int32_t sdr_os_hardlink(const char *src, const char *dst)
         free(wdst);
         return -1;
     }
+    /* Plain DeleteFileW intentionally preserves FILE_ATTRIBUTE_READONLY destinations. */
+    (void)DeleteFileW(wdst);
     BOOL ok = CreateHardLinkW(wdst, wsrc, NULL);
     free(wsrc);
     free(wdst);
@@ -794,6 +792,7 @@ int32_t sdr_os_stat(const char *path, int32_t mode, sdr_os_stat_t *out)
     if (out == NULL) return -1;
     memset(out, 0, sizeof(*out));
     out->kind = (mode == 0) ? -1 : 0;
+    out->file_mode = -1;
     out->size = -1;
     out->mtime_ms = -1;
     if (path == NULL || path[0] == '\0') return -1;
@@ -825,6 +824,7 @@ int32_t sdr_os_stat(const char *path, int32_t mode, sdr_os_stat_t *out)
     out->kind = S_ISDIR(st.st_mode) ? 2 : 1;
     out->is_reg = S_ISREG(st.st_mode) ? 1 : 0;
     out->is_exec = (mode == 3 && out->is_reg && access(path, X_OK) == 0) ? 1 : 0;
+    out->file_mode = (int32_t)(st.st_mode & 07777);
     out->dev = (uint64_t)st.st_dev;
     out->ino = (uint64_t)st.st_ino;
     out->size = out->is_reg ? (int64_t)st.st_size : -1;
@@ -994,13 +994,6 @@ int32_t sdr_sys_mmap_close(void *ptr, int64_t len)
     return (int32_t)munmap(ptr, (size_t)len);
 }
 
-int32_t sdr_os_file_mode(const char *path)
-{
-    if (path == NULL || path[0] == '\0') return -1;
-    struct stat st;
-    return (stat(path, &st) == 0) ? (int32_t)(st.st_mode & 07777) : -1;
-}
-
 int32_t sdr_os_replace_file(const char *src, const char *dst)
 {
     if (src == NULL || dst == NULL) return -1;
@@ -1013,9 +1006,10 @@ int32_t sdr_sys_rename(const char *src, const char *dst)
     return (rename(src, dst) == 0) ? 0 : -1;
 }
 
-int32_t sdr_os_hardlink(const char *src, const char *dst)
+int32_t sdr_os_replace_hardlink(const char *src, const char *dst)
 {
     if (src == NULL || dst == NULL) return -1;
+    (void)unlink(dst);
     return (link(src, dst) == 0) ? 0 : -1;
 }
 
