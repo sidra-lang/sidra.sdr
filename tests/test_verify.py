@@ -4009,6 +4009,7 @@ def main() -> int:
     test_b1_tailrec_contract_loop(sidra, runtime)
     test_d1_param_pat_verify(sidra, z3_bin)
     test_stage1b_builtin_verify_collision(sidra, z3_bin)
+    test_freestanding_runtime_verify(sidra, z3_bin, repo_root)
 
     return 0
 
@@ -4315,6 +4316,327 @@ def test_stage1b_builtin_verify_collision(sidra: str, z3_bin: str) -> None:
             p_bdir = json.loads(r_bdir.stdout)
             assert p_bdir["functions"] == 1 and p_bdir["proved"] >= 1, f"expected disk <builtin>/local_ok.sdr to be verified, got {p_bdir}"
         print("PASS [stage1b_builtin_verify_collision]: `verify std.actor` resolves deterministically to <builtin>/std.actor while `./std.actor` and disk `<builtin>/local_ok.sdr` verify local functions")
+
+
+def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Verify freestanding runtime pure arithmetic kernels and unsigned/UInt16 SMT soundness."""
+    rt_src = str(repo_root / "runtime" / "src")
+    sidra_abs = str(Path(sidra).resolve())
+
+    # 1. Verify live freestanding runtime modules (`runtime.sdr` & `sys_fs.sdr`)
+    r_rt = subprocess.run(
+        [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
+         "--json", "--solver", z3_bin, str(repo_root / "runtime" / "src" / "runtime.sdr")],
+        capture_output=True, text=True,
+    )
+    assert r_rt.returncode == 0, f"freestanding runtime.sdr verify failed:\n{r_rt.stdout}\n{r_rt.stderr}"
+    p_rt = json.loads(r_rt.stdout)
+    assert p_rt["functions"] >= 17 and p_rt["proved"] >= 29 and p_rt["failed"] == 0 and p_rt["unknown"] == 0, (
+        f"unexpected freestanding runtime.sdr verify summary: {p_rt}"
+    )
+
+    r_fs = subprocess.run(
+        [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
+         "--json", "--solver", z3_bin, str(repo_root / "runtime" / "src" / "sys_fs.sdr")],
+        capture_output=True, text=True,
+    )
+    assert r_fs.returncode == 0, f"freestanding sys_fs.sdr verify failed:\n{r_fs.stdout}\n{r_fs.stderr}"
+    p_fs = json.loads(r_fs.stdout)
+    assert p_fs["functions"] >= 3 and p_fs["proved"] >= 4 and p_fs["failed"] == 0 and p_fs["unknown"] == 0, (
+        f"unexpected freestanding sys_fs.sdr verify summary: {p_fs}"
+    )
+
+    # 2. Positive & negative soundness checks for __rtULt..__rtURem and UInt16
+    with tempfile.TemporaryDirectory(prefix="sidra_fs_verify_") as td:
+        ok_f = Path(td) / "fs_ok.sdr"
+        ok_f.write_text(
+            "pub verified def u16Mask(x: Int): Int\n"
+            "    ensures r -> r == (x & 65535) && r >= 0 && r <= 65535\n"
+            "= __rtU16ToInt(__rtIntToU16(x))\n"
+            "pub verified def uRemBound(u: Int, d: Int): Int\n"
+            "    requires d != 0\n"
+            "    ensures r -> __rtULt(r, d)\n"
+            "= __rtURem(u, d)\n"
+            "pub verified def uDivRem64(u: Int): Int\n"
+            "    ensures r -> __rtULt(r, 64) && __rtUDiv(u, 64) == (u >>> 6) && __rtUDiv(u, 64) * 64 + r == u\n"
+            "= __rtURem(u, 64)\n"
+            "pub verified def uCmpNegGtZero(): Bool\n"
+            "    ensures r -> r\n"
+            "= __rtUGt(-1, 0) && !__rtULt(-1, 0)\n"
+            "pub verified def uDivRemAssert(x: Int): Int = {\n"
+            "    assert(__rtUDiv(x, 2) == (x >>> 1));\n"
+            "    assert(__rtURem(x, 2) == (x & 1));\n"
+            "    x\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ok = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(ok_f)],
+            capture_output=True, text=True,
+        )
+        assert r_ok.returncode == 0, f"fs_ok verify failed:\n{r_ok.stdout}\n{r_ok.stderr}"
+        p_ok = json.loads(r_ok.stdout)
+        assert p_ok["functions"] == 5 and p_ok["proved"] >= 11 and p_ok["failed"] == 0 and p_ok["unknown"] == 0, (
+            f"unexpected fs_ok summary: {p_ok}"
+        )
+
+        # Negative: unguarded __rtUDiv must fail implicit div_by_zero
+        bad_div = Path(td) / "fs_bad_udiv.sdr"
+        bad_div.write_text(
+            "pub verified def badDiv(a: Int, b: Int): Int = __rtUDiv(a, b)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bdiv = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_div)],
+            capture_output=True, text=True,
+        )
+        assert r_bdiv.returncode != 0, f"expected unguarded __rtUDiv to fail div_by_zero:\n{r_bdiv.stdout}\n{r_bdiv.stderr}"
+
+        # Negative: unguarded __rtURem must fail implicit div_by_zero
+        bad_rem = Path(td) / "fs_bad_urem.sdr"
+        bad_rem.write_text(
+            "pub verified def badRem(a: Int, b: Int): Int = __rtURem(a, b)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_brem = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_rem)],
+            capture_output=True, text=True,
+        )
+        assert r_brem.returncode != 0, f"expected unguarded __rtURem to fail div_by_zero:\n{r_brem.stdout}\n{r_brem.stderr}"
+
+        # Negative (R1 P1 regression): unverified helper wrapping __rtUDiv/__rtURem must NOT unfold
+        # into SMT-LIB2 total `bvudiv(x, 0) = -1` / `bvurem(x, 0) = x` and falsely prove caller postconditions
+        bad_helper_div = Path(td) / "fs_bad_helper_udiv.sdr"
+        bad_helper_div.write_text(
+            "def quotient(x: Int, d: Int): Int = __rtUDiv(x, d)\n"
+            "pub verified def caller(x: Int): Int\n"
+            "    ensures r -> r == -1\n"
+            "= quotient(x, 0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bhdiv = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_helper_div)],
+            capture_output=True, text=True,
+        )
+        assert r_bhdiv.returncode != 0, f"expected unverified __rtUDiv helper not to prove r == -1:\n{r_bhdiv.stdout}\n{r_bhdiv.stderr}"
+
+        bad_helper_rem = Path(td) / "fs_bad_helper_urem.sdr"
+        bad_helper_rem.write_text(
+            "def remHelper(x: Int, d: Int): Int = __rtURem(x, d)\n"
+            "pub verified def caller(x: Int): Int\n"
+            "    ensures r -> r == x\n"
+            "= remHelper(x, 0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bhrem = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_helper_rem)],
+            capture_output=True, text=True,
+        )
+        assert r_bhrem.returncode != 0, f"expected unverified __rtURem helper not to prove r == x:\n{r_bhrem.stdout}\n{r_bhrem.stderr}"
+
+        # Negative (R2 P1 regression): callee `requires __rtUDiv(x, d) == -1` / `requires __rtURem(x, d) == x`
+        # called with `d = 0` must fail BOTH `div_by_zero` AND `requires` (no SMT-LIB2 zero-divisor leak),
+        # even when callee is not `verified`
+        bad_req_div = Path(td) / "fs_bad_req_udiv.sdr"
+        bad_req_div.write_text(
+            "def callee(x: Int, d: Int): Int\n"
+            "    requires __rtUDiv(x, d) == -1\n"
+            "= x\n"
+            "pub verified def caller(x: Int): Int = callee(x, 0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_breq = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_req_div)],
+            capture_output=True, text=True,
+        )
+        assert r_breq.returncode != 0, f"expected callee requires __rtUDiv(x, 0) == -1 to be rejected:\n{r_breq.stdout}\n{r_breq.stderr}"
+        p_breq = json.loads(r_breq.stdout)
+        assert p_breq["proved"] == 0 and p_breq["failed"] >= 2, f"expected both div_by_zero and requires to fail: {p_breq}"
+
+        bad_req_rem = Path(td) / "fs_bad_req_urem.sdr"
+        bad_req_rem.write_text(
+            "def callee(x: Int, d: Int): Int\n"
+            "    requires __rtURem(x, d) == x\n"
+            "= x\n"
+            "pub verified def caller(x: Int): Int = callee(x, 0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_breq_rem = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_req_rem)],
+            capture_output=True, text=True,
+        )
+        assert r_breq_rem.returncode != 0, f"expected callee requires __rtURem(x, 0) == x to be rejected:\n{r_breq_rem.stdout}\n{r_breq_rem.stderr}"
+        p_breq_rem = json.loads(r_breq_rem.stdout)
+        assert p_breq_rem["proved"] == 0 and p_breq_rem["failed"] >= 2, f"expected both div_by_zero and requires to fail: {p_breq_rem}"
+
+        # Also check reflexive `requires __rtUDiv(x, d) == __rtUDiv(x, d)` with `d = 0`
+        bad_req_refl = Path(td) / "fs_bad_req_udiv_refl.sdr"
+        bad_req_refl.write_text(
+            "def callee(x: Int, d: Int): Int\n"
+            "    requires __rtUDiv(x, d) == __rtUDiv(x, d)\n"
+            "= x\n"
+            "pub verified def caller(x: Int): Int = callee(x, 0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_brefl = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_req_refl)],
+            capture_output=True, text=True,
+        )
+        assert r_brefl.returncode != 0, f"expected reflexive requires __rtUDiv(x, 0) to fail div_by_zero:\n{r_brefl.stdout}\n{r_brefl.stderr}"
+
+        # Also check unverified callee `ensures r -> r == __rtUDiv(x, 0)` does NOT let caller prove `r == -1`
+        bad_ens_div = Path(td) / "fs_bad_ens_udiv.sdr"
+        bad_ens_div.write_text(
+            "def callee(x: Int): Int\n"
+            "    ensures r -> r == __rtUDiv(x, 0)\n"
+            "= 0\n"
+            "pub verified def caller(x: Int): Int\n"
+            "    ensures r -> r == -1\n"
+            "= callee(x)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bens = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_ens_div)],
+            capture_output=True, text=True,
+        )
+        assert r_bens.returncode != 0, f"expected unverified callee ensures __rtUDiv(x, 0) not to prove r == -1:\n{r_bens.stdout}\n{r_bens.stderr}"
+
+        # Negative (R3 P2 regression): `assume(__rtUDiv(x, 0) == 1)` must check domain (`div_by_zero`)
+        bad_assume_div = Path(td) / "fs_bad_assume_udiv.sdr"
+        bad_assume_div.write_text(
+            "pub verified def f(x: Int): Int\n"
+            "    ensures r -> r == x\n"
+            "= {\n"
+            "    assume(__rtUDiv(x, 0) == 1);\n"
+            "    x\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bass = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_assume_div)],
+            capture_output=True, text=True,
+        )
+        assert r_bass.returncode != 0, f"expected assume(__rtUDiv(x, 0) == 1) to fail div_by_zero:\n{r_bass.stdout}\n{r_bass.stderr}"
+        p_bass = json.loads(r_bass.stdout)
+        assert p_bass["failed"] >= 1, f"expected div_by_zero failure for bad assume: {p_bass}"
+
+        # Positive (R3 P2 regression): guarded `assume(d != 0 && __rtUDiv(x, d) == 1)` checks domain and trusts predicate
+        ok_assume_div = Path(td) / "fs_ok_assume_udiv.sdr"
+        ok_assume_div.write_text(
+            "pub verified def f(x: Int, d: Int): Int\n"
+            "    ensures r -> r == 1\n"
+            "= {\n"
+            "    assume(d != 0 && __rtUDiv(x, d) == 1);\n"
+            "    __rtUDiv(x, d)\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_oass = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(ok_assume_div)],
+            capture_output=True, text=True,
+        )
+        assert r_oass.returncode == 0, f"expected guarded assume(__rtUDiv) to succeed:\n{r_oass.stdout}\n{r_oass.stderr}"
+        p_oass = json.loads(r_oass.stdout)
+        assert p_oass["failed"] == 0 and p_oass["unknown"] == 0 and p_oass["proved"] >= 3, f"unexpected ok_assume summary: {p_oass}"
+
+        # Parity with Lean `multivariant_bidirectional_1gib_parity` (R3 P1):
+        # exact 1 GiB `OneBlock(Block)` accepted; `Package(Block, UInt16)` and `OptBlock = Empty | Full(Block)` rejected
+        one_block = Path(td) / "fs_one_block.sdr"
+        one_block.write_text(
+            "type Block = CArray N16384 (CArray N8192 Int)\n"
+            "data OneBlock { OneBlock(Block) }\n"
+            "pub def touch(x: OneBlock): Int = 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ob = subprocess.run(
+            [sidra_abs, "check", "--freestanding", "--no-project", str(one_block)],
+            capture_output=True, text=True,
+        )
+        assert r_ob.returncode == 0, f"expected exact 1 GiB OneBlock to pass freestanding check:\n{r_ob.stdout}\n{r_ob.stderr}"
+
+        for nm, body in [
+            ("fs_pkg_overflow.sdr",
+             "type Block = CArray N16384 (CArray N8192 Int)\n"
+             "data Package { Package(Block, UInt16) }\n"
+             "pub def touch(x: Package): Int = 0\n"),
+            ("fs_optblock_overflow.sdr",
+             "type Block = CArray N16384 (CArray N8192 Int)\n"
+             "data OptBlock { Empty, Full(Block) }\n"
+             "pub def touch(x: OptBlock): Int = 0\n"),
+        ]:
+            p = Path(td) / nm
+            p.write_text(body, encoding="utf-8", newline="\n")
+            r_ovf = subprocess.run(
+                [sidra_abs, "check", "--freestanding", "--no-project", str(p)],
+                capture_output=True, text=True,
+            )
+            assert r_ovf.returncode != 0 and "1 GiB" in (r_ovf.stdout + r_ovf.stderr), (
+                f"expected {nm} to fail freestanding 1 GiB check:\n{r_ovf.stdout}\n{r_ovf.stderr}"
+            )
+
+        # Negative: signed confusion (__rtULt(-1, 0) must be false, NOT true)
+        bad_cmp = Path(td) / "fs_bad_ucmp.sdr"
+        bad_cmp.write_text(
+            "pub verified def badCmp(): Bool\n"
+            "    ensures r -> r\n"
+            "= __rtULt(-1, 0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bcmp = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_cmp)],
+            capture_output=True, text=True,
+        )
+        assert r_bcmp.returncode != 0, f"expected __rtULt(-1, 0) ensures r -> r to be refuted:\n{r_bcmp.stdout}\n{r_bcmp.stderr}"
+
+        # Negative: UInt16 truncation loses high bits (cannot equal arbitrary Int x)
+        bad_u16 = Path(td) / "fs_bad_u16.sdr"
+        bad_u16.write_text(
+            "pub verified def badU16(x: Int): Int\n"
+            "    ensures r -> r == x\n"
+            "= __rtU16ToInt(__rtIntToU16(x))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bu16 = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_u16)],
+            capture_output=True, text=True,
+        )
+        assert r_bu16.returncode != 0, f"expected UInt16 unguarded round-trip to be refuted:\n{r_bu16.stdout}\n{r_bu16.stderr}"
+
+        # Isolation: non-freestanding user ADT named `UInt16` still verifies cleanly as an ADT
+        non_fs = Path(td) / "non_fs_u16_adt.sdr"
+        non_fs.write_text(
+            "data UInt16 { U16Val(Int) }\n"
+            "pub verified def unwrap(u: UInt16): Int\n"
+            "    ensures r -> match u { U16Val(v) -> r == v }\n"
+            "= match u { U16Val(v) -> v }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_nonfs = subprocess.run(
+            [sidra_abs, "verify", "--no-project", "--json", "--solver", z3_bin, str(non_fs)],
+            capture_output=True, text=True,
+        )
+        assert r_nonfs.returncode == 0, f"non-freestanding UInt16 ADT verify failed:\n{r_nonfs.stdout}\n{r_nonfs.stderr}"
+
+    print(
+        f"PASS [freestanding_runtime_verify]: runtime.sdr ({p_rt['functions']} fns, {p_rt['proved']} VCs) "
+        f"& sys_fs.sdr ({p_fs['functions']} fns, {p_fs['proved']} VCs) proved + unsigned/UInt16 negative & isolation checks"
+    )
 
 
 if __name__ == "__main__":
