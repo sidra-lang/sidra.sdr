@@ -26222,11 +26222,18 @@ extern data PairArr {
     xs: CArray N2 Int,
 }
 
+extern data FPairArr {
+    ds: CArray N2 Float,
+}
+
 extern "c_u16_widen" def cU16Widen(x: UInt16): Int32
 extern "c_pair_spill" def cPairSpill(a: Int, b: Int, c: Int, d: Int, e: Int, p: PairArr, g: Int): Int
 extern "c_simd_pair" def cSimdPair(v: Simd L4 Float32, a: Int, b: Int, c: Int, d: Int, p: PairArr, tail: Int): Int
+extern "c_simd256_fpair" def cSimd256FPair(v: Simd L8 Float32, d0: Float, d1: Float, d2: Float, d3: Float, d4: Float, fp: FPairArr, tail: Int): Int
 
 data SmallEnum { SeA, SeB, SeC }
+type EnumRow = CArray N4096 SmallEnum
+type EnumImg = CArray N40000 EnumRow
 
 pub extern "sdr_a3_ult" def a3ULt(a: Int, b: Int): Bool = __rtULt(a, b)
 pub extern "sdr_a3_ule" def a3ULe(a: Int, b: Int): Bool = __rtULe(a, b)
@@ -26264,8 +26271,21 @@ pub extern "sdr_a3_call_c_simd_pair" def a3CallCSimdPair(v: Simd L4 Float32, a: 
     cSimdPair(v, a, b, c, d, @sp, tail)
 }
 
+pub extern "sdr_a3_simd256_fpair" def a3Simd256FPair(v: Simd L8 Float32, d0: Float, d1: Float, d2: Float, d3: Float, d4: Float, fp: FPairArr, tail: Int): Int = {
+    let sp: Cell FPairArr = __rtAlloca();
+    sp <- fp;
+    floatToInt(d0 + d1 + d2 + d3 + d4 + @__rtArrayElem(sp.ds, 0) + 2.0 * @__rtArrayElem(sp.ds, 1)) + 4 * tail
+}
+
+pub extern "sdr_a3_call_c_simd256_fpair" def a3CallCSimd256FPair(v: Simd L8 Float32, d0: Float, d1: Float, d2: Float, d3: Float, d4: Float, x0: Float, x1: Float, tail: Int): Int = {
+    let sp: Cell FPairArr = __rtAlloca();
+    __rtArrayElem(sp.ds, 0) <- x0;
+    __rtArrayElem(sp.ds, 1) <- x1;
+    cSimd256FPair(v, d0, d1, d2, d3, d4, @sp, tail)
+}
+
 pub extern "sdr_a3_enum_arr_625m_sz" def a3EnumArr625mSz(): Int = {
-    let p: Cell (CArray N16384 (CArray N10000 SmallEnum)) = __rtPtrToCell(__rtIntToPtr(0));
+    let p: Cell EnumImg = __rtPtrToCell(__rtIntToPtr(0));
     __rtSizeOf(p)
 }
 
@@ -26336,7 +26356,9 @@ cat > "$T89_DIR/t89_a3_main.c" << 'EOF'
 #include "gc_bitmap.h"
 
 typedef struct { int64_t xs[2]; } PairArr;
+typedef struct { double ds[2]; } FPairArr;
 typedef float v4f_t __attribute__((vector_size(16)));
+typedef float v8f_t __attribute__((vector_size(32)));
 
 int32_t c_u16_widen(uint16_t x) { return (int32_t)x; }
 int64_t c_pair_spill(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, PairArr p, int64_t g) {
@@ -26345,6 +26367,10 @@ int64_t c_pair_spill(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, Pair
 int64_t c_simd_pair(v4f_t v, int64_t a, int64_t b, int64_t c, int64_t d, PairArr p, int64_t tail) {
     (void)v;
     return a + b + c + d + p.xs[0] + 2 * p.xs[1] + 4 * tail;
+}
+int64_t c_simd256_fpair(v8f_t v, double d0, double d1, double d2, double d3, double d4, FPairArr fp, int64_t tail) {
+    (void)v;
+    return (int64_t)(d0 + d1 + d2 + d3 + d4 + fp.ds[0] + 2.0 * fp.ds[1]) + 4 * tail;
 }
 
 extern bool sdr_a3_ult(uint64_t a, uint64_t b);
@@ -26359,6 +26385,8 @@ extern int64_t sdr_a3_pair_spill(int64_t a, int64_t b, int64_t c, int64_t d, int
 extern int64_t sdr_a3_call_c_pair_spill(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t x0, int64_t x1, int64_t g);
 extern int64_t sdr_a3_simd_pair(v4f_t v, int64_t a, int64_t b, int64_t c, int64_t d, PairArr p, int64_t tail);
 extern int64_t sdr_a3_call_c_simd_pair(v4f_t v, int64_t a, int64_t b, int64_t c, int64_t d, int64_t x0, int64_t x1, int64_t tail);
+extern int64_t sdr_a3_simd256_fpair(v8f_t v, double d0, double d1, double d2, double d3, double d4, FPairArr fp, int64_t tail);
+extern int64_t sdr_a3_call_c_simd256_fpair(v8f_t v, double d0, double d1, double d2, double d3, double d4, double x0, double x1, int64_t tail);
 extern int64_t sdr_a3_enum_arr_625m_sz(void);
 extern int64_t sdr_a3_verify_layouts(void *pg, void *ch, void *nu, void *th, void *pk, void *sl, void *sb, int64_t *out);
 
@@ -26384,15 +26412,19 @@ int main(void) {
     assert(sdr_a3_call_u16_widen(0x12345) == 0x2345);
     assert(sdr_a3_call_u16_widen(0x1FFFF) == 0xFFFF);
 
-    /* SysV x86_64 register-exhaustion byval spill + preceding SIMD XMM vector regression */
+    /* SysV x86_64 register-exhaustion byval spill + preceding 128-bit & 256-bit SIMD vector regressions */
     PairArr pa = {{111, 222}};
+    FPairArr fpa = {{111.0, 222.0}};
     v4f_t vf = {1.0f, 2.0f, 3.0f, 4.0f};
+    v8f_t v8 = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
     assert(sdr_a3_pair_spill(0, 0, 0, 0, 0, pa, 6) == 579);
     assert(sdr_a3_call_c_pair_spill(0, 0, 0, 0, 0, 111, 222, 6) == 579);
     assert(sdr_a3_pair_spill(1, 2, 3, 4, 5, pa, 6) == 594);
     assert(sdr_a3_call_c_pair_spill(1, 2, 3, 4, 5, 111, 222, 6) == 594);
     assert(sdr_a3_simd_pair(vf, 0, 0, 0, 0, pa, 6) == 579);
     assert(sdr_a3_call_c_simd_pair(vf, 0, 0, 0, 0, 111, 222, 6) == 579);
+    assert(sdr_a3_simd256_fpair(v8, 0.0, 0.0, 0.0, 0.0, 0.0, fpa, 6) == 579);
+    assert(sdr_a3_call_c_simd256_fpair(v8, 0.0, 0.0, 0.0, 0.0, 0.0, 111.0, 222.0, 6) == 579);
     assert(sdr_a3_enum_arr_625m_sz() == 655360000);
 
     void *pg = calloc(1, sizeof(gc_page_t));
@@ -26532,6 +26564,19 @@ pub extern "bad_ovf" def badOvf(p: Cell (CArray N65536 (CArray N65536 (CArray N6
 EOF
 if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_a3_neg_overflow.sdr" -o "$T89_DIR/t89_a3_neg_overflow.ll" 2>"$T89_DIR/t89_a3_neg_ovf.err"; then
     echo "FAIL [t89_a3_neg_overflow]: freestanding accepted 2^64-byte nested CArray" >&2
+    exit 1
+fi
+python3 - "$T89_DIR/t89_a3_neg_enum257.sdr" << 'PYEOF'
+import sys
+vars_str = ", ".join(f"E{i}" for i in range(257))
+with open(sys.argv[1], "w") as f:
+    f.write(f"data Enum257 {{ {vars_str} }}\n")
+    f.write("type Row257 = CArray N4096 Enum257\n")
+    f.write("type Img257 = CArray N40000 Row257\n")
+    f.write('pub extern "bad_e257" def badE257(p: Cell Img257): Int = __rtSizeOf(p)\n')
+PYEOF
+if "$SIDRA_BIN" check --freestanding --no-project "$T89_DIR/t89_a3_neg_enum257.sdr" 2>"$T89_DIR/t89_a3_neg_e257.err"; then
+    echo "FAIL [t89_a3_neg_enum257]: freestanding check accepted >1 GiB 257-variant enum CArray" >&2
     exit 1
 fi
 cat > "$T89_DIR/t89_a3_neg_byval.sdr" << 'EOF'
