@@ -32590,6 +32590,81 @@ do
     esac
 done
 
+# 100i. Value-position if/match/block/let/&&/|| containing `?` only inside nested user lambdas
+cat > "$T100_DIR/lambda_value_direct_try.sdr" << 'EOF'
+use std.str.intToStr
+
+data Box { a: Int, b: Int }
+
+def pickIf(b: Bool): Int = {
+    let n = if (b) {
+        let plus = (v: Option Int) -> Some(v? + 1);
+        match plus(Some(3)) { Some(k) -> k, None -> 0 }
+    } else 9;
+    n
+}
+
+def pickMatch(b: Bool): Int = {
+    let n = match b {
+        true -> {
+            let plus = (v: Option Int) -> Some(v? + 1);
+            match plus(Some(3)) { Some(k) -> k, None -> 0 }
+        },
+        false -> 9,
+    };
+    n
+}
+
+def pickBlockAndShortCircuit(b: Bool): Int = {
+    let n = {
+        let f = (r: Result Int String) -> Ok(r? + 10);
+        match f(Ok(5)) { Ok(k) -> k, Err(_) -> 0 }
+    };
+    let ok1 = b && ({
+        let g = (v: Option Bool) -> Some(v?);
+        match g(Some(true)) { Some(x) -> x, None -> false }
+    });
+    let ok2 = !b || ({
+        let h = (v: Option Bool) -> Some(v?);
+        match h(Some(false)) { Some(x) -> x, None -> true }
+    });
+    let bx = Box { ..(Box { a: 1, b: 2 }), b: ({
+        let k = (v: Option Int) -> Some(v? * 2);
+        match k(Some(6)) { Some(x) -> x, None -> 0 }
+    }) };
+    n + (if (ok1) 1 else 0) + (if (ok2) 100 else 0) + bx.a + bx.b
+}
+
+def mixedDirectAndLambda(b: Bool, o: Option Int): Option Int = {
+    let n = if (b) {
+        let plus = (v: Result Int String) -> Ok(v? + 1);
+        let base = o?;
+        match plus(Ok(base)) { Ok(k) -> k, Err(_) -> 0 }
+    } else 9;
+    Some(n)
+}
+
+def main(): Void = {
+    let m1 = match mixedDirectAndLambda(true, Some(20)) { Some(v) -> v, None -> -1 };
+    let m2 = match mixedDirectAndLambda(true, None) { Some(v) -> v, None -> -1 };
+    printLn(
+        intToStr(pickIf(true)) + "|" + intToStr(pickIf(false)) + "|"
+        + intToStr(pickMatch(true)) + "|" + intToStr(pickMatch(false)) + "|"
+        + intToStr(pickBlockAndShortCircuit(true)) + "|"
+        + intToStr(m1) + "|" + intToStr(m2)
+    )
+}
+EOF
+"$SIDRA_BIN" --no-project -O2 "$T100_DIR/lambda_value_direct_try.sdr" -o "$T100_DIR/lambda_value_direct_try_o2"
+assert_eq "t100_lambda_value_direct_try_o2" "4|9|4|9|29|21|-1" "$("$T100_DIR/lambda_value_direct_try_o2")"
+assert_eq "t100_lambda_value_direct_try_eval" "4|9|4|9|29|21|-1" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/lambda_value_direct_try.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/lambda_value_direct_try.sdr" -o "$T100_DIR/lambda_value_direct_try_js.mjs"
+    assert_eq "t100_lambda_value_direct_try_js" "4|9|4|9|29|21|-1" "$(node "$T100_DIR/lambda_value_direct_try_js.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/lambda_value_direct_try.sdr" -o "$T100_DIR/lambda_value_direct_try_wgc.wasm"
+    assert_eq "t100_lambda_value_direct_try_wasmgc" "4|9|4|9|29|21|-1" "$(node "$T100_DIR/lambda_value_direct_try_wgc.mjs")"
+fi
+
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
 PASS=$((PASS + 1))
 
