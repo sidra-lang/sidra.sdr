@@ -30299,10 +30299,12 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "p65_trmc_mixed_selftail_wasmgc" "TRMC_MIXED_SELFTAIL_OK" "$(node "$T100_DIR/trmc_mixed_selftail_wgc.mjs")"
 fi
 
-# Identity-let / return-flow wrapping a self-tail call (`let result = walk(...); ...`) under -O2 & --single-cgu -O2 on 512 KiB stack
+# Identity-let / return-flow / aggregate-projection wrapping a self-tail call under -O2 & --single-cgu -O2 on 512 KiB stack
 cat > "$T100_DIR/trmc_identity_let_self.sdr" << 'EOF'
 use sys.env.{argCount}
 data IdChain { IdEnd, IdLink(Int, IdChain) }
+data IdWrap { IdWrap(IdChain, Int) }
+data IdRec { idVal: IdChain, idTag: Int }
 def walkId(n: Int, cut: Int): IdChain =
     if (n <= 0) IdEnd
     else if (n == cut) IdLink(n, walkId(n - 1, cut))
@@ -30319,13 +30321,28 @@ def walkTupleProj(n: Int, cut: Int): IdChain =
     if (n <= 0) IdEnd
     else if (n == cut) IdLink(n, walkTupleProj(n - 1, cut))
     else { let result = walkTupleProj(n - 1, cut); let t = (result, 1); match t { (x, _) -> x } }
+def walkWrapChoose(n: Int, cut: Int): IdChain =
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkWrapChoose(n - 1, cut))
+    else { let result = walkWrapChoose(n - 1, cut); let w = if (n % 2 == 0) IdWrap(result, 1) else IdWrap(result, 2); match w { IdWrap(x, _) -> x } }
+def walkRecField(n: Int, cut: Int): IdChain =
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkRecField(n - 1, cut))
+    else { let result = walkRecField(n - 1, cut); let w = if (n % 2 == 0) IdRec { idVal: result, idTag: 1 } else IdRec { idVal: result, idTag: 2 }; w.idVal }
+def walkDirectMatchWrap(n: Int, cut: Int): IdChain =
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkDirectMatchWrap(n - 1, cut))
+    else match IdWrap(walkDirectMatchWrap(n - 1, cut), 1) { IdWrap(x, _) -> x }
 def main(): Void = {
     let cut = argCount() - 5;
-    let a = match walkId(200000, cut) { IdEnd -> true, IdLink(_, _) -> false };
-    let b = match walkRebind(200000, cut) { IdEnd -> true, IdLink(_, _) -> false };
-    let c = match walkCondBind(200000, cut) { IdEnd -> true, IdLink(_, _) -> false };
-    let d = match walkTupleProj(200000, cut) { IdEnd -> true, IdLink(_, _) -> false };
-    printLn(if (a && b && c && d) "TRMC_ID_LET_OK" else "FAIL")
+    let ok = (match walkId(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkRebind(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkCondBind(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkTupleProj(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkWrapChoose(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkRecField(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkDirectMatchWrap(200000, cut) { IdEnd -> true, IdLink(_, _) -> false });
+    printLn(if (ok) "TRMC_ID_LET_OK" else "FAIL")
 }
 EOF
 "$SIDRA_BIN" --single-cgu -e "$T100_DIR/trmc_identity_let_self.sdr" -o "$T100_DIR/trmc_identity_let_self.ll"
@@ -30549,11 +30566,11 @@ assert m_sleft, "missing left in trmc_scoped_mutual_tail.ll"
 assert "trmc.loop" not in m_sleft.group(1), "scoped-let left must skip TRMC"
 assert "tail call ptr @" in m_sleft.group(1), f"scoped-let left must preserve tail call ptr:\n{m_sleft.group(1)}"
 
-# Return-flowing let RHS self-calls must skip TRMC so LLVM -O2 TailCallElim keeps O(1) stack
-for fn_sub in ["walkId", "walkRebind", "walkCondBind", "walkTupleProj"]:
+# Return-flowing / aggregate-projection let & match self-calls must skip TRMC so LLVM -O2 TailCallElim keeps O(1) stack
+for fn_sub in ["walkId", "walkRebind", "walkCondBind", "walkTupleProj", "walkWrapChoose", "walkRecField", "walkDirectMatchWrap"]:
     m_id = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + fn_sub + r'"?\([^\n]*\n(.*?^\})', id_let_ir, re.M | re.S)
     assert m_id, f"missing {fn_sub} in trmc_identity_let_self.ll"
-    assert "trmc.loop" not in m_id.group(1), f"{fn_sub} must skip TRMC (return-flowing let self call)"
+    assert "trmc.loop" not in m_id.group(1), f"{fn_sub} must skip TRMC (return-flowing/aggregate self call)"
 
 # Debug (`-g`) IR must still lower std.list.listMap with `trmc.loop`
 assert "trmc.loop" in dbg_ir, "trmc_dbg.ll must lower TRMC under -g"
