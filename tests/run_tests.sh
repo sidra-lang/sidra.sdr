@@ -28875,6 +28875,14 @@ for fn in ["scopedEmptyIdentity", "scopedFoldedLit"]:
     assert body.count("call ptr @sdr_scoped_alloc(") == 0, f"{fn} expected 0 scoped allocs:\n{body}"
     assert body.count("call void @sdr_scoped_free(") == 0, f"{fn} expected 0 scoped frees:\n{body}"
 
+# Escaping empty-string identity on a scoped local MUST copy into GC storage (never return freed/stack-scratch ptr)
+for fn in ["escapeOpLeft", "escapeOpRight", "escapeBuiltinLeft", "escapeBuiltinRight", "escapeNestedScoped"]:
+    body = fn_body(fn)
+    assert body.count("call ptr @gc_alloc_atomic_uninit(") == 1, f"{fn} MUST copy scoped operand to GC:\n{body}"
+    m_gc = re.search(r'(%\w+)\s*=\s*call ptr @gc_alloc_atomic_uninit\(', body)
+    m_ret = re.search(r'ret ptr (%\w+)', body)
+    assert m_gc and m_ret and m_gc.group(1) == m_ret.group(1), f"{fn} MUST return the fresh GC copy, not scoped ptr:\n{body}"
+
 print("OK: P6.2 strConcatN IR invariants verified")
 PYEOF
 echo "PASS [p62_str_concat_n_ir]: N-ary string concat flattening, adjacent literal folding, empty-string identity & scoped concat verified"
