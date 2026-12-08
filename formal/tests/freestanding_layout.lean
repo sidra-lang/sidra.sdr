@@ -33,10 +33,34 @@ private def adtParityReg : FsAdtReg :=
 #guard fsTypeLayout adtParityReg 8 [] (.adt "Shade" []) == { size := 4, align := 4, overflow := false }
 #guard fsTypeLayout adtParityReg 8 [] (.carray 20000 (.carray 8192 (.adt "Shade" []))) ==
   { size := 655360000, align := 4, overflow := false }
--- Null-niche Option Ptr (8 B) vs tagged Option Int64 (16 B) vs boxed BigSum (> 32 B -> 8 B)
-#guard fsTypeLayout adtParityReg 8 [] (.adt "Option" [.scalar .ptr]) == { size := 8, align := 8, overflow := false }
-#guard fsTypeLayout adtParityReg 8 [] (.adt "Option" [.scalar .int64]) == { size := 16, align := 8, overflow := false }
-#guard fsTypeLayout adtParityReg 8 [] (.adt "BigSum" []) == { size := 8, align := 8, overflow := false }
+-- Null-niche Option Ptr (8 B), nested Option (Option Ptr) (16 B, 20000 x 4096 overflows 1 GiB),
+-- Option (Option (Option Ptr)) (24 B), Option Int64 (16 B), Option (Option Int64) (24 B),
+-- Option (List Int64) (8 B null-niche), Option (Option (List Int64)) (16 B), boxed BigSum (8 B)
+private def adtParityReg2 : FsAdtReg :=
+  adtParityReg ++
+  [ { name := "List", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
+      variants := [[], [.tvar "a", .adt "List" [.tvar "a"]]] },
+    { name := "Wrap", typeParams := ["a"],
+      variants := [[.tvar "a"]] } ]
+
+#guard fsTypeLayout adtParityReg2 8 [] (.adt "Option" [.scalar .ptr]) == { size := 8, align := 8, overflow := false }
+#guard fsTypeLayout adtParityReg2 8 [] (.adt "Option" [.adt "Option" [.scalar .ptr]]) == { size := 16, align := 8, overflow := false }
+#guard (fsTypeLayout adtParityReg2 8 [] (.carray 20000 (.carray 4096 (.adt "Option" [.adt "Option" [.scalar .ptr]])))).overflow == true
+#guard fsTypeLayout adtParityReg2 8 [] (.adt "Option" [.adt "Option" [.adt "Option" [.scalar .ptr]]]) == { size := 24, align := 8, overflow := false }
+#guard fsTypeLayout adtParityReg2 8 [] (.adt "Option" [.scalar .int64]) == { size := 16, align := 8, overflow := false }
+#guard fsTypeLayout adtParityReg2 8 [] (.adt "Option" [.adt "Option" [.scalar .int64]]) == { size := 24, align := 8, overflow := false }
+#guard fsTypeLayout adtParityReg2 8 [] (.adt "Option" [.adt "List" [.scalar .int64]]) == { size := 8, align := 8, overflow := false }
+#guard fsTypeLayout adtParityReg2 8 [] (.adt "Option" [.adt "Option" [.adt "List" [.scalar .int64]]]) == { size := 16, align := 8, overflow := false }
+#guard fsTypeLayout adtParityReg2 8 [] (.adt "Wrap" [.adt "Wrap" [.scalar .uint16]]) == { size := 2, align := 2, overflow := false }
+#guard fsTypeLayout adtParityReg2 8 [] (.carray 16384 (.carray 16384 (.adt "Wrap" [.adt "Wrap" [.scalar .uint16]]))) ==
+  { size := 536870912, align := 2, overflow := false }
+#guard fsTypeLayout adtParityReg2 8 [] (.adt "BigSum" []) == { size := 8, align := 8, overflow := false }
+
+-- Polymorphic Grid a = CArray N40000 (CArray N4096 a): defers 1 GiB check until instantiated
+#guard checkFsTypeLayouts [] 8 [] (.carray 40000 (.carray 4096 (.tvar "a"))) == true
+#guard checkFsTypeLayouts [] 8 [] (.carray 65537 (.tvar "a")) == false
+#guard checkFsTypeLayouts [] 8 [] (.carray 40000 (.carray 4096 (.scalar .uint16))) == true
+#guard checkFsTypeLayouts [] 8 [] (.carray 40000 (.carray 4096 (.scalar .int64))) == false
 
 -- 3. Mutually recursive non-regular ADTs (`RibA`/`RibB`) terminate cleanly under `checkFsTypeLayouts`
 --    and catch sibling-field overflow even when the root type argument (`UInt16`) is valid
@@ -94,7 +118,8 @@ example : ∀ (rawStart len ps aStart aLen : UInt64),
   exact ⟨hs.2.2.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2.1, hs.2.2.2.2.2.2.1⟩
 
 example : ∀ (reg : FsAdtReg) (visiting : List String) (ty : FsTy),
+    fsTyHasVar ty = false →
     checkFsTypeLayouts reg 8 visiting ty = true →
-    (fsTypeLayout reg 8 visiting ty).size ≤ maxFreestandingBytes := by
-  intro reg visiting ty h
-  exact (checkFsTypeLayouts_sound reg (Or.inr rfl) visiting ty h).2.2.2
+    (fsTypeLayout reg 8 [] ty).size ≤ maxFreestandingBytes := by
+  intro reg visiting ty hmono h
+  exact (checkFsTypeLayouts_sound reg (Or.inr rfl) visiting ty hmono h).2.2.2

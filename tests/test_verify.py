@@ -4362,7 +4362,12 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             "= __rtURem(u, 64)\n"
             "pub verified def uCmpNegGtZero(): Bool\n"
             "    ensures r -> r\n"
-            "= __rtUGt(-1, 0) && !__rtULt(-1, 0)\n",
+            "= __rtUGt(-1, 0) && !__rtULt(-1, 0)\n"
+            "pub verified def uDivRemAssert(x: Int): Int = {\n"
+            "    assert(__rtUDiv(x, 2) == (x >>> 1));\n"
+            "    assert(__rtURem(x, 2) == (x & 1));\n"
+            "    x\n"
+            "}\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -4372,7 +4377,7 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
         )
         assert r_ok.returncode == 0, f"fs_ok verify failed:\n{r_ok.stdout}\n{r_ok.stderr}"
         p_ok = json.loads(r_ok.stdout)
-        assert p_ok["functions"] == 4 and p_ok["proved"] >= 7 and p_ok["failed"] == 0 and p_ok["unknown"] == 0, (
+        assert p_ok["functions"] == 5 and p_ok["proved"] >= 11 and p_ok["failed"] == 0 and p_ok["unknown"] == 0, (
             f"unexpected fs_ok summary: {p_ok}"
         )
 
@@ -4433,6 +4438,77 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             capture_output=True, text=True,
         )
         assert r_bhrem.returncode != 0, f"expected unverified __rtURem helper not to prove r == x:\n{r_bhrem.stdout}\n{r_bhrem.stderr}"
+
+        # Negative (R2 P1 regression): callee `requires __rtUDiv(x, d) == -1` / `requires __rtURem(x, d) == x`
+        # called with `d = 0` must fail BOTH `div_by_zero` AND `requires` (no SMT-LIB2 zero-divisor leak),
+        # even when callee is not `verified`
+        bad_req_div = Path(td) / "fs_bad_req_udiv.sdr"
+        bad_req_div.write_text(
+            "def callee(x: Int, d: Int): Int\n"
+            "    requires __rtUDiv(x, d) == -1\n"
+            "= x\n"
+            "pub verified def caller(x: Int): Int = callee(x, 0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_breq = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_req_div)],
+            capture_output=True, text=True,
+        )
+        assert r_breq.returncode != 0, f"expected callee requires __rtUDiv(x, 0) == -1 to be rejected:\n{r_breq.stdout}\n{r_breq.stderr}"
+        p_breq = json.loads(r_breq.stdout)
+        assert p_breq["proved"] == 0 and p_breq["failed"] >= 2, f"expected both div_by_zero and requires to fail: {p_breq}"
+
+        bad_req_rem = Path(td) / "fs_bad_req_urem.sdr"
+        bad_req_rem.write_text(
+            "def callee(x: Int, d: Int): Int\n"
+            "    requires __rtURem(x, d) == x\n"
+            "= x\n"
+            "pub verified def caller(x: Int): Int = callee(x, 0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_breq_rem = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_req_rem)],
+            capture_output=True, text=True,
+        )
+        assert r_breq_rem.returncode != 0, f"expected callee requires __rtURem(x, 0) == x to be rejected:\n{r_breq_rem.stdout}\n{r_breq_rem.stderr}"
+        p_breq_rem = json.loads(r_breq_rem.stdout)
+        assert p_breq_rem["proved"] == 0 and p_breq_rem["failed"] >= 2, f"expected both div_by_zero and requires to fail: {p_breq_rem}"
+
+        # Also check reflexive `requires __rtUDiv(x, d) == __rtUDiv(x, d)` with `d = 0`
+        bad_req_refl = Path(td) / "fs_bad_req_udiv_refl.sdr"
+        bad_req_refl.write_text(
+            "def callee(x: Int, d: Int): Int\n"
+            "    requires __rtUDiv(x, d) == __rtUDiv(x, d)\n"
+            "= x\n"
+            "pub verified def caller(x: Int): Int = callee(x, 0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_brefl = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_req_refl)],
+            capture_output=True, text=True,
+        )
+        assert r_brefl.returncode != 0, f"expected reflexive requires __rtUDiv(x, 0) to fail div_by_zero:\n{r_brefl.stdout}\n{r_brefl.stderr}"
+
+        # Also check unverified callee `ensures r -> r == __rtUDiv(x, 0)` does NOT let caller prove `r == -1`
+        bad_ens_div = Path(td) / "fs_bad_ens_udiv.sdr"
+        bad_ens_div.write_text(
+            "def callee(x: Int): Int\n"
+            "    ensures r -> r == __rtUDiv(x, 0)\n"
+            "= 0\n"
+            "pub verified def caller(x: Int): Int\n"
+            "    ensures r -> r == -1\n"
+            "= callee(x)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bens = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_ens_div)],
+            capture_output=True, text=True,
+        )
+        assert r_bens.returncode != 0, f"expected unverified callee ensures __rtUDiv(x, 0) not to prove r == -1:\n{r_bens.stdout}\n{r_bens.stderr}"
 
         # Negative: signed confusion (__rtULt(-1, 0) must be false, NOT true)
         bad_cmp = Path(td) / "fs_bad_ucmp.sdr"
