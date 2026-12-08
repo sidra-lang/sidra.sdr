@@ -14,3 +14,4 @@ import CoreSidra.ScopeRegionExecution
 import CoreSidra.ScopeRegionSafety
 import CoreSidra.VCG
 import CoreSidra.OptSoundness
+import CoreSidra.FreestandingLayout

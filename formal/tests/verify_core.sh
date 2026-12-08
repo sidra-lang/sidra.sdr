@@ -1681,4 +1681,6 @@ for i in 1 2 3 4 5 6; do
 done
 grep -q 'invalid cstruct flag' "$TMP_DIR/opt_nullable_bad3.log"
 echo "PASS [opt_nullable_boxed_lean]: Lean sidra-check verified nullable boxed List_String, Tree, Wide42 (bit 0+41), Wide65 (bit 0+63+64), and rejected all 6 forged masks (incl. cstruct bypass & dropped wide bits)"
+(cd formal && lake env lean tests/freestanding_layout.lean)
+echo "PASS [freestanding_layout_lean]: Lean 4 verified UInt16/CArray/struct 1 GiB bounds, non-regular ADT termination, vmAlignReleaseRange 64-bit soundness, and uBudgetMulPct 2^128 exactness"
 echo "PASS [vcg_live_cross_verification]: sidra verify --dump-core <-> Lean sidra-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"
