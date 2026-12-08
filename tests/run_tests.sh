@@ -31939,6 +31939,185 @@ assert_eq "t100_r4_polycontract_eval" "7ok" "$("$SIDRA_BIN" eval --no-project - 
 "$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_polycontrol.sdr" -o "$T100_DIR/r4_polycontrol$EXE_EXT"
 assert_eq "t100_r4_polycontrol_contracts" "7ok" "$("$T100_DIR/r4_polycontrol$EXE_EXT")"
 
+# 100h. PR #187 R5 regressions:
+# - matchcapture.sdr / matchrenamed.sdr (+ non-loop match): `?` guard failure must not leak pattern bindings into fallback arms
+# - fourguards.sdr / fourguards-cont.sdr (+ 6-arm `?` guards): linear zero-closure desugaring preserves `break`/`continue` & exhaustiveness
+# - headmatrix.sdr / trycontrol.sdr: guard `continue` + explicit `break` + `?` in `while` condition + `decreases`
+cat > "$T100_DIR/r5_matchcapture.sdr" << 'EOF'
+use std.str.intToStr
+def nonLoop(guard: Option Bool): Option Int = {
+    let x = 10;
+    match Some(20) {
+        Some(x) if (guard?) -> Some(1),
+        _ -> Some(x),
+    }
+}
+def f(guard: Option Bool): Option Int = {
+    let x = 10;
+    let out = cell 0;
+    for item in [Some(20)] {
+        match item {
+            Some(x) if (guard?) -> out <- 1,
+            _ -> out <- x,
+        }
+    };
+    Some(@out)
+}
+def main(): Void = match (f(Some(false)), nonLoop(Some(false)), f(None)) {
+    (Some(a), Some(b), None) -> printLn(intToStr(a) + "|" + intToStr(b) + "|none"),
+    _ -> printLn("bad"),
+}
+EOF
+cat > "$T100_DIR/r5_matchrenamed.sdr" << 'EOF'
+use std.str.intToStr
+def f(guard: Option Bool): Option Int = {
+    let x = 10;
+    let out = cell 0;
+    for item in [Some(20)] {
+        match item {
+            Some(inner) if (guard?) -> out <- 1,
+            _ -> out <- x,
+        }
+    };
+    Some(@out)
+}
+def main(): Void = match f(Some(false)) { Some(k) -> printLn(intToStr(k)), None -> () }
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r5_matchcapture.sdr" -o "$T100_DIR/r5_matchcapture_o2$EXE_EXT"
+assert_eq "t100_r5_matchcapture_o2" "10|10|none" "$("$T100_DIR/r5_matchcapture_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r5_matchcapture.sdr" -o "$T100_DIR/r5_matchcapture_dev$EXE_EXT"
+assert_eq "t100_r5_matchcapture_dev" "10|10|none" "$("$T100_DIR/r5_matchcapture_dev$EXE_EXT")"
+assert_eq "t100_r5_matchcapture_eval" "10|10|none" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r5_matchcapture.sdr")"
+assert_eq "t100_r5_matchrenamed_eval" "10" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r5_matchrenamed.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r5_matchcapture.sdr" -o "$T100_DIR/r5_matchcapture.mjs"
+    assert_eq "t100_r5_matchcapture_js" "10|10|none" "$(node "$T100_DIR/r5_matchcapture.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r5_matchcapture.sdr" -o "$T100_DIR/r5_matchcapture_wgc.wasm"
+    assert_eq "t100_r5_matchcapture_wasmgc" "10|10|none" "$(node "$T100_DIR/r5_matchcapture_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r5_guards.sdr" << 'EOF'
+use std.str.intToStr
+def fourBrk(guard: Option Bool): Option Int = {
+    for i in [4] {
+        match i {
+            0 if (guard?) -> (),
+            1 if (guard?) -> (),
+            2 if (guard?) -> (),
+            3 if (guard?) -> (),
+            _ -> break,
+        }
+    };
+    Some(8)
+}
+def sixCont(guard: Option Bool): Option Int = {
+    let acc = cell 0;
+    for i in [6, 1] {
+        match i {
+            0 if (guard?) -> (),
+            1 if (guard?) -> acc <- @acc + 100,
+            2 if (guard?) -> (),
+            3 if (guard?) -> (),
+            4 if (guard?) -> (),
+            5 if (guard?) -> (),
+            _ -> { acc <- @acc + i; continue },
+        }
+    };
+    Some(@acc)
+}
+def threeBrk(guard: Option Bool): Option Int = {
+    for i in [4] {
+        match i {
+            0 if (guard?) -> (),
+            1 if (guard?) -> (),
+            2 if (guard?) -> (),
+            _ -> break,
+        }
+    };
+    Some(8)
+}
+def threeCont(guard: Option Bool): Option Int = {
+    for i in [4] {
+        match i {
+            0 if (guard?) -> (),
+            1 if (guard?) -> (),
+            2 if (guard?) -> (),
+            _ -> continue,
+        }
+    };
+    Some(8)
+}
+def main(): Void = match (fourBrk(Some(false)), sixCont(Some(false)), threeBrk(Some(false)), threeCont(Some(false)), sixCont(None)) {
+    (Some(8), Some(7), Some(8), Some(8), None) -> printLn("guards_ok"),
+    _ -> printLn("bad"),
+}
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r5_guards.sdr" -o "$T100_DIR/r5_guards_o2$EXE_EXT"
+assert_eq "t100_r5_guards_o2" "guards_ok" "$("$T100_DIR/r5_guards_o2$EXE_EXT")"
+assert_eq "t100_r5_guards_eval" "guards_ok" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r5_guards.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r5_guards.sdr" -o "$T100_DIR/r5_guards.mjs"
+    assert_eq "t100_r5_guards_js" "guards_ok" "$(node "$T100_DIR/r5_guards.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r5_guards.sdr" -o "$T100_DIR/r5_guards_wgc.wasm"
+    assert_eq "t100_r5_guards_wasmgc" "guards_ok" "$(node "$T100_DIR/r5_guards_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r5_headmatrix.sdr" << 'EOF'
+use std.str.intToStr
+def test(): String = {
+    let i = cell 0;
+    let n = cell 0;
+    let log = cell "";
+    while ({
+        i <- @i + 1;
+        log <- @log + "H" + intToStr(@i);
+        match @i {
+            k if ({ if (k == 2) continue; k == 4 }) -> { break; true },
+            k -> k < 7,
+        }
+    }) invariant (@i >= @n) decreases (7 - @n) {
+        n <- @n + 1;
+        log <- @log + "B" + intToStr(@i);
+        if (@i == 3) continue
+    };
+    @log
+}
+def main(): Void = printLn(test())
+EOF
+cat > "$T100_DIR/r5_trycontrol.sdr" << 'EOF'
+def test(x: Option Int): Option Int = {
+    let n = cell 0;
+    while ({
+        n <- @n + 1;
+        if (@n == 1) continue;
+        if (@n == 3) break;
+        x? > 0
+    }) invariant (@n >= 0) {
+        let y = x?;
+        if (y == 1) continue
+    };
+    Some(@n)
+}
+def main(): Void = {
+    match test(Some(1)) { Some(3) -> printLn("ok"), _ -> printLn("bad") };
+    match test(None) { None -> printLn("none"), _ -> printLn("bad") }
+}
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r5_headmatrix.sdr" -o "$T100_DIR/r5_headmatrix$EXE_EXT"
+assert_eq "t100_r5_headmatrix_chk" "H1B1H2H3B3H4" "$("$T100_DIR/r5_headmatrix$EXE_EXT")"
+assert_eq "t100_r5_headmatrix_eval" "H1B1H2H3B3H4" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r5_headmatrix.sdr")"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r5_trycontrol.sdr" -o "$T100_DIR/r5_trycontrol$EXE_EXT"
+assert_eq "t100_r5_trycontrol_chk" "ok
+none" "$("$T100_DIR/r5_trycontrol$EXE_EXT")"
+assert_eq "t100_r5_trycontrol_eval" "ok
+none" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r5_trycontrol.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r5_headmatrix.sdr" -o "$T100_DIR/r5_headmatrix.mjs"
+    assert_eq "t100_r5_headmatrix_js" "H1B1H2H3B3H4" "$(node "$T100_DIR/r5_headmatrix.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r5_headmatrix.sdr" -o "$T100_DIR/r5_headmatrix_wgc.wasm"
+    assert_eq "t100_r5_headmatrix_wasmgc" "H1B1H2H3B3H4" "$(node "$T100_DIR/r5_headmatrix_wgc.mjs")"
+fi
+
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
 PASS=$((PASS + 1))
 

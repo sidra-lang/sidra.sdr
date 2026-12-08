@@ -1493,6 +1493,91 @@ EOF
     fi
 done
 
+# PR #187 R5 regressions:
+# 1. matchcapture / matchrenamed: guarded `?` pattern variable must NOT leak into fallback arms (Lean --eval == 10)
+cat > "$TMP_DIR/vcg_r5_matchcapture.sdr" << 'EOF'
+use std.str.intToStr
+def compute(): Int = {
+    let guard = Some(false);
+    let x = 10;
+    let out = cell 0;
+    for item in [Some(20)] {
+        match item {
+            Some(x) if (match guard { Some(v) -> v, None -> false }) -> out <- 1,
+            _ -> out <- x,
+        }
+    };
+    @out
+}
+def computeTry(): Option Int = {
+    let guard = Some(false);
+    let x = 10;
+    let out = cell 0;
+    for item in [Some(20)] {
+        match item {
+            Some(x) if (guard?) -> out <- 1,
+            _ -> out <- x,
+        }
+    };
+    Some(@out)
+}
+def checkTry(): Int = match computeTry() { Some(k) -> k, None -> -1 }
+def main(): Void = printLn(intToStr(compute()) + "|" + intToStr(checkTry()))
+EOF
+"$SIDRA_BIN" --no-project --dev --dump-core "$TMP_DIR/vcg_r5_matchcapture.sdrcore" --runtime "$SIDRA_RUNTIME" "$TMP_DIR/vcg_r5_matchcapture.sdr" -o "$TMP_DIR/vcg_r5_matchcapture_bin"
+"$CHECKER_BIN" "$TMP_DIR/vcg_r5_matchcapture.sdrcore" >/dev/null
+R5_MC_LEAN="$("$CHECKER_BIN" --eval checkTry "$TMP_DIR/vcg_r5_matchcapture.sdrcore")"
+R5_MC_NAT="$("$TMP_DIR/vcg_r5_matchcapture_bin")"
+if [ "$R5_MC_LEAN" != "10" ] || [ "$R5_MC_NAT" != "10|10" ]; then
+    echo "FAIL [vcg_r5_matchcapture]: lean='$R5_MC_LEAN' nat='$R5_MC_NAT'" >&2
+    exit 1
+fi
+
+# 2. 6-arm `?` guard with break & continue + headmatrix + trycontrol under Lean `sidra-check`
+cat > "$TMP_DIR/vcg_r5_sixguards.sdr" << 'EOF'
+use std.str.intToStr
+def runStep(guard: Option Bool): Option Int = {
+    let acc = cell 0;
+    for i in [6, 1, 9] {
+        match i {
+            0 if (guard?) -> (),
+            1 if (guard?) -> acc <- @acc + 100,
+            2 if (guard?) -> (),
+            3 if (guard?) -> (),
+            4 if (guard?) -> (),
+            5 if (guard?) -> break,
+            9 -> break,
+            _ -> { acc <- @acc + i; continue },
+        }
+    };
+    Some(@acc)
+}
+def compute(): Int = match runStep(Some(false)) { Some(v) -> v, None -> -1 }
+def main(): Void = printLn(intToStr(compute()))
+EOF
+"$SIDRA_BIN" --no-project --dev --dump-core "$TMP_DIR/vcg_r5_sixguards.sdrcore" --runtime "$SIDRA_RUNTIME" "$TMP_DIR/vcg_r5_sixguards.sdr" -o "$TMP_DIR/vcg_r5_sixguards_bin"
+"$CHECKER_BIN" "$TMP_DIR/vcg_r5_sixguards.sdrcore" >/dev/null
+R5_6G_LEAN="$("$CHECKER_BIN" --eval compute "$TMP_DIR/vcg_r5_sixguards.sdrcore")"
+if [ "$R5_6G_LEAN" != "7" ]; then
+    echo "FAIL [vcg_r5_sixguards]: lean='$R5_6G_LEAN' (expected 7)" >&2
+    exit 1
+fi
+
+# 3. Lean VCG cross-check on cond-break/continue + invariant + decreases with explicit frame
+cat > "$TMP_DIR/vcg_r5_frame_vcg.sdr" << 'EOF'
+verified def readSaved(b: Bool): Int
+    requires !b
+    ensures r -> r == 42
+= {
+    let saved = cell 42;
+    while ({ if (b) continue; if (b) break; false }) invariant (@saved == 42) decreases (0) { () };
+    @saved
+}
+def main(): Void = ()
+EOF
+"$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_r5_frame_vcg.sdrcore" "$TMP_DIR/vcg_r5_frame_vcg.sdr" >/dev/null
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_r5_frame_vcg.sdrcore" >/dev/null
+
 # Z6b/Z8 direct `.sdrcore` regressions (must fail in VCG, NEVER in Parser!):
 # 1. Versioned `(vcg-format 2)` with bare `(fun "assume" ...)` -> deflected to `$bare$assume`, refuted by Z3
 cat > "$TMP_DIR/vcg_bare_shadow_assume.sdrcore" << 'EOF'

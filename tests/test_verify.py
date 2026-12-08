@@ -4876,6 +4876,34 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 capture_output=True, text=True,
             )
             assert r_nf.returncode == 0, f"{tag} verify failed:\n{r_nf.stdout}\n{r_nf.stderr}"
+
+        # PR #187 R5 regressions: `$gs$inv_brk`, `$gs$dec_nonneg`, `$gs$dec_step` must NOT trigger
+        # opaque havoc on unrelated outer `Cell` bindings (`frame.sdr`, `framemeasure.sdr`, & controls).
+        for tag, body_hdr, loop_hdr in [
+            ("r5_frame", "", "while ({ if (b) break; false }) invariant (true) { () }"),
+            ("r5_framecontrol", "", "while ({ if (b) break; false }) { () }"),
+            ("r5_framemeasure", "    requires !b\n", "while ({ if (b) continue; false }) invariant (true) decreases (0) { () }"),
+            ("r5_framemeasurenodec", "    requires !b\n", "while ({ if (b) continue; false }) invariant (true) { () }"),
+        ]:
+            fp = tmp / f"{tag}.sdr"
+            fp.write_text(
+                "verified def savedFn(b: Bool): Int\n"
+                f"{body_hdr}"
+                "    ensures r -> r == 42\n"
+                "= {\n"
+                "    let saved = cell 42;\n"
+                f"    {loop_hdr};\n"
+                "    @saved\n"
+                "}\n"
+                "def main(): Void = ()\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_fp = subprocess.run(
+                [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(fp)],
+                capture_output=True, text=True,
+            )
+            assert r_fp.returncode == 0, f"{tag} verify failed:\n{r_fp.stdout}\n{r_fp.stderr}"
     print("PASS [ergonomics_break_invariant_soundness]: break/cond-break/continue invariant & decreases soundness verified")
 
 
