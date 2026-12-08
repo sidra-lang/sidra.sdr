@@ -15,7 +15,7 @@ use std.list.{listRev, listLen}
 use std.map.{Map, mapGet, mapContains}
 use std.str.{strStartsWith}
 use builtins.{isFreestandingMode}
-use ast.{Type, TyArr, schemeBody, typesEqual}
+use ast.{Type, TyArr, schemeBody, typesEqual, patBoundNames, listContainsStr}
 use infer.AdtInfo
 use core.{
     TaggedTerm, CoreArm, FunDef, ExternDef,
@@ -271,29 +271,6 @@ def scanTrmcBlockLast(
     Cons(_, rest) -> scanTrmcBlockLast(fnName, paramCount, retTy, skipLets, rest, sitesRev, hasDirectTail),
 }
 
-def bodyAlwaysReturnsFreshCtorLast(es: List TaggedTerm): Bool = match es {
-    Nil -> false,
-    Cons(last, Nil) -> bodyAlwaysReturnsFreshCtor(last),
-    Cons(_, rest) -> bodyAlwaysReturnsFreshCtorLast(rest),
-}
-
-// Prove that every exit path of `tm` syntactically returns a freshly constructed ADT
-// (`TmMakeData`) or literal (`TmLit`), so LLVM `-O2` (TailCallElim / SROA / GVN) can never
-// tail-call optimize an earlier call whose result flows through `tm`.
-def bodyAlwaysReturnsFreshCtor(tm: TaggedTerm): Bool = match tm.tnode {
-    TmMakeData(_, _, _, _, _) -> true,
-    TmLit(_) -> true,
-    TmBlock(es) -> bodyAlwaysReturnsFreshCtorLast(es),
-    TmLet(_, _, body) -> bodyAlwaysReturnsFreshCtor(body),
-    TmMakeCls(_, _, body) -> bodyAlwaysReturnsFreshCtor(body),
-    TmIf(_, t, e) -> bodyAlwaysReturnsFreshCtor(t) && bodyAlwaysReturnsFreshCtor(e),
-    TmMatch(_, arms) -> match arms {
-        Nil -> false,
-        _ -> all(arms, (arm: CoreArm) -> bodyAlwaysReturnsFreshCtor(arm.caBody)),
-    },
-    _ -> false,
-}
-
 def isExternalSidraCallee(
     fnName: String,
     paramCount: Int,
@@ -308,14 +285,51 @@ def isExternalSidraCallee(
     && !mapContains(externs, calleeName)
     && isSidraFn(calleeName)
 
-// Conservatively check whether any subexpression of `tm` invokes `fnName` (self-call) or a
-// Sidra/indirect call returning `retTy`. Paired with `!bodyAlwaysReturnsFreshCtor(...)`, this
-// closes all return-flow / aggregate-projection / cell-passthrough TCO regressions (tuples,
-// wrapper ADTs, named records, `Cell`, `Array`, direct `match Wrap(walk(...), 1)`) in one
-// sound-by-construction check while keeping `listMap`/`listFilter`/`listAppend`, Form-B
-// `let r = self(...); Ctor(..., r)`, and spine-TRMC (`let l = mapTree(a); Node(..., l, mapTree(b))`)
-// intact.
-def termContainsSelfOrRetCall(
+def termContainsSelfCall(fnName: String, paramCount: Int, tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, args) ->
+        (vd.vname == fnName && listLen(args) == paramCount)
+        || any(args, (a: TaggedTerm) -> termContainsSelfCall(fnName, paramCount, a)),
+    TmApplyCls(fnTm, args) ->
+        termContainsSelfCall(fnName, paramCount, fnTm)
+        || any(args, (a: TaggedTerm) -> termContainsSelfCall(fnName, paramCount, a)),
+    TmMakeData(_, _, fields, _, _) ->
+        any(fields, (f: TaggedTerm) -> termContainsSelfCall(fnName, paramCount, f)),
+    TmTuple(elems) ->
+        any(elems, (e: TaggedTerm) -> termContainsSelfCall(fnName, paramCount, e)),
+    TmBlock(es) ->
+        any(es, (e: TaggedTerm) -> termContainsSelfCall(fnName, paramCount, e)),
+    TmLet(_, valTm, body) ->
+        termContainsSelfCall(fnName, paramCount, valTm)
+        || termContainsSelfCall(fnName, paramCount, body),
+    TmMakeCls(_, _, body) ->
+        termContainsSelfCall(fnName, paramCount, body),
+    TmIf(c, t, e) ->
+        termContainsSelfCall(fnName, paramCount, c)
+        || termContainsSelfCall(fnName, paramCount, t)
+        || termContainsSelfCall(fnName, paramCount, e),
+    TmMatch(scrut, arms) ->
+        termContainsSelfCall(fnName, paramCount, scrut)
+        || any(arms, (arm: CoreArm) ->
+            (match arm.caGuard {
+                Some(g) -> termContainsSelfCall(fnName, paramCount, g),
+                None -> false,
+            })
+            || termContainsSelfCall(fnName, paramCount, arm.caBody)
+        ),
+    TmBin(_, l, r) ->
+        termContainsSelfCall(fnName, paramCount, l)
+        || termContainsSelfCall(fnName, paramCount, r),
+    TmUn(_, x) ->
+        termContainsSelfCall(fnName, paramCount, x),
+    TmWhile(c, b) ->
+        termContainsSelfCall(fnName, paramCount, c)
+        || termContainsSelfCall(fnName, paramCount, b),
+    TmGetTag(x) ->
+        termContainsSelfCall(fnName, paramCount, x),
+    _ -> false,
+}
+
+def termContainsRetCall(
     fnName: String,
     paramCount: Int,
     retTy: Type,
@@ -323,61 +337,170 @@ def termContainsSelfOrRetCall(
     externs: Map String ExternDef,
     tm: TaggedTerm
 ): Bool = match tm.tnode {
-    TmApplyDir(vd, args) -> {
-        let isSelf = vd.vname == fnName && listLen(args) == paramCount;
-        let isExtRet = isExternalSidraCallee(fnName, paramCount, isSidraFn, externs, vd.vname, listLen(args))
-            && typesEqual(schemeBody(tm.tscm), retTy);
-        isSelf || isExtRet
-            || any(args, (a: TaggedTerm) -> termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, a))
-    },
+    TmApplyDir(vd, args) ->
+        (isExternalSidraCallee(fnName, paramCount, isSidraFn, externs, vd.vname, listLen(args))
+            && typesEqual(schemeBody(tm.tscm), retTy))
+        || any(args, (a: TaggedTerm) -> termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, a)),
     TmApplyCls(fnTm, args) ->
         typesEqual(schemeBody(tm.tscm), retTy)
-        || termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, fnTm)
-        || any(args, (a: TaggedTerm) -> termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, a)),
+        || termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, fnTm)
+        || any(args, (a: TaggedTerm) -> termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, a)),
     TmMakeData(_, _, fields, _, _) ->
-        any(fields, (f: TaggedTerm) -> termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, f)),
+        any(fields, (f: TaggedTerm) -> termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, f)),
     TmTuple(elems) ->
-        any(elems, (e: TaggedTerm) -> termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, e)),
+        any(elems, (e: TaggedTerm) -> termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, e)),
     TmBlock(es) ->
-        any(es, (e: TaggedTerm) -> termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, e)),
+        any(es, (e: TaggedTerm) -> termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, e)),
     TmLet(_, valTm, body) ->
-        termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, valTm)
-        || termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, body),
+        termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, valTm)
+        || termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, body),
     TmMakeCls(_, _, body) ->
-        termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, body),
+        termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, body),
     TmIf(c, t, e) ->
-        termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, c)
-        || termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, t)
-        || termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, e),
+        termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, c)
+        || termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, t)
+        || termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, e),
     TmMatch(scrut, arms) ->
-        termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, scrut)
+        termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, scrut)
         || any(arms, (arm: CoreArm) ->
             (match arm.caGuard {
-                Some(g) -> termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, g),
+                Some(g) -> termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, g),
                 None -> false,
             })
-            || termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, arm.caBody)
+            || termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, arm.caBody)
         ),
     TmBin(_, l, r) ->
-        termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, l)
-        || termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, r),
+        termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, l)
+        || termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, r),
     TmUn(_, x) ->
-        termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, x),
+        termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, x),
     TmWhile(c, b) ->
-        termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, c)
-        || termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, b),
+        termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, c)
+        || termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, b),
     TmGetTag(x) ->
-        termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, x),
+        termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, x),
+    _ -> false,
+}
+
+def termMentionsFreeVar(tm: TaggedTerm, target: String): Bool = match tm.tnode {
+    TmVar(v) -> v == target,
+    TmTuple(elems) -> any(elems, (e: TaggedTerm) -> termMentionsFreeVar(e, target)),
+    TmBlock(es) -> any(es, (e: TaggedTerm) -> termMentionsFreeVar(e, target)),
+    TmMakeCls(vd, cls, body) ->
+        listContainsStr(cls.clsFvs, target)
+        || (vd.vname != target && termMentionsFreeVar(body, target)),
+    TmApplyCls(fnTm, args) ->
+        termMentionsFreeVar(fnTm, target)
+        || any(args, (a: TaggedTerm) -> termMentionsFreeVar(a, target)),
+    TmApplyDir(_, args) ->
+        any(args, (a: TaggedTerm) -> termMentionsFreeVar(a, target)),
+    TmBin(_, l, r) ->
+        termMentionsFreeVar(l, target) || termMentionsFreeVar(r, target),
+    TmUn(_, x) -> termMentionsFreeVar(x, target),
+    TmLet(vd, valTm, body) ->
+        termMentionsFreeVar(valTm, target)
+        || (vd.vname != target && termMentionsFreeVar(body, target)),
+    TmIf(c, t, e) ->
+        termMentionsFreeVar(c, target)
+        || termMentionsFreeVar(t, target)
+        || termMentionsFreeVar(e, target),
+    TmWhile(c, b) ->
+        termMentionsFreeVar(c, target) || termMentionsFreeVar(b, target),
+    TmMatch(scrut, arms) ->
+        termMentionsFreeVar(scrut, target)
+        || any(arms, (arm: CoreArm) ->
+            !listContainsStr(patBoundNames(arm.caPat, Nil), target)
+            && ((match arm.caGuard {
+                Some(g) -> termMentionsFreeVar(g, target),
+                None -> false,
+            }) || termMentionsFreeVar(arm.caBody, target))
+        ),
+    TmMakeData(_, _, fields, _, _) ->
+        any(fields, (f: TaggedTerm) -> termMentionsFreeVar(f, target)),
+    TmGetTag(x) -> termMentionsFreeVar(x, target),
+    _ -> false,
+}
+
+def stepConsumesVarInNonHoleField(step: TrmcCtorStep, target: String): Bool =
+    if (step.tcsIsLetForm && step.tcsLetVar == target) false
+    else {
+        let cur = cell step.tcsFields;
+        let idx = cell 0;
+        let found = cell false;
+        while (!@found && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(f, rest) -> {
+                    if (@idx != step.tcsHoleIdx && termMentionsFreeVar(f, target)) found <- true;
+                    cur <- rest;
+                    idx <- @idx + 1
+                },
+                Nil -> (),
+            }
+        };
+        @found
+    }
+
+// Check whether `tm` is a TRMC constructor step (Form A or Form B, possibly preceded by
+// non-shadowing `let` bindings for multi-child spine recursion like `TriNode`) that genuinely
+// consumes `target` in a non-hole payload field. Because `target` is stored into a heap node
+// alongside a subsequent recursive hole call, LLVM TailCallElim cannot eliminate the earlier
+// self-call into a loop.
+def consumesVarInTrmcCtorStep(
+    fnName: String,
+    paramCount: Int,
+    retTy: Type,
+    skipLets: Map String Bool,
+    tm: TaggedTerm,
+    target: String
+): Bool = {
+    let inner = unwrapSingleBlock(tm);
+    let stepOpt = match tryMatchTrmcDirectCtor(fnName, paramCount, retTy, inner) {
+        Some(step) -> Some(step),
+        None -> tryMatchTrmcLetCtor(fnName, paramCount, retTy, skipLets, inner),
+    };
+    match stepOpt {
+        Some(step) -> stepConsumesVarInNonHoleField(step, target),
+        None -> match inner.tnode {
+            TmLet(vd2, _, body2) if (vd2.vname != target) ->
+                consumesVarInTrmcCtorStep(fnName, paramCount, retTy, skipLets, body2, target),
+            _ -> false,
+        },
+    }
+}
+
+def consumesVarInFreshNonNullaryCtorLast(es: List TaggedTerm, target: String): Bool = match es {
+    Nil -> false,
+    Cons(last, Nil) -> consumesVarInFreshNonNullaryCtor(last, target),
+    Cons(_, rest) -> consumesVarInFreshNonNullaryCtorLast(rest, target),
+}
+
+// Check whether every exit path of `tm` constructs a fresh non-nullary ADT node (`fields != Nil`)
+// that actually consumes `target` in its payload arguments (e.g. `let y = f(h); Cons(y, map(t))`).
+def consumesVarInFreshNonNullaryCtor(tm: TaggedTerm, target: String): Bool = match tm.tnode {
+    TmMakeData(_, _, fields, _, _) -> match fields {
+        Nil -> false,
+        _ -> any(fields, (f: TaggedTerm) -> termMentionsFreeVar(f, target)),
+    },
+    TmBlock(es) -> consumesVarInFreshNonNullaryCtorLast(es, target),
+    TmLet(vd2, _, body2) ->
+        vd2.vname != target && consumesVarInFreshNonNullaryCtor(body2, target),
+    TmMakeCls(vd2, _, body2) ->
+        vd2.vname != target && consumesVarInFreshNonNullaryCtor(body2, target),
+    TmIf(_, t, e) ->
+        consumesVarInFreshNonNullaryCtor(t, target) && consumesVarInFreshNonNullaryCtor(e, target),
     _ -> false,
 }
 
 // Conservatively detect whether any base return position in a TRMC candidate ends in a
-// tail call (or return-flowing call) that TRMC would block:
+// tail call (or LLVM TailCallElim-eligible non-tail call) that TRMC would block:
 //   - Any non-self Sidra call or indirect closure call in tail position.
 //   - Any self-call inside a `skipLets` `TmLet` (where Native `emitTrmcTail` emits non-tail `genExpr`).
-//   - Any non-tail self-call or `retTy`-returning call in a `TmLet` RHS, `TmBlock` prefix,
-//     `TmIf` condition, or `TmMatch` scrutinee/guard whose continuation does not provably
-//     return a fresh constructor/literal (`!bodyAlwaysReturnsFreshCtor`).
+//   - Any self-call or `retTy`-returning call in a `TmBlock` prefix, `TmIf` condition, or
+//     `TmMatch` scrutinee/guard (unconditionally blocked — covers discarded constant-return calls).
+//   - Any `TmLet(vd, valTm, body)` (not Form-B TRMC) where `valTm` has a self-call (unless
+//     `body` consumes `vd` in a non-hole field of a TRMC constructor step, e.g. right-spine
+//     tree recursion) or a `retTy`-returning call (unless `body` consumes `vd` in a fresh
+//     non-nullary constructor).
 // Shared across Core tail-recursion lowering and all backends so Core never opts out of loop
 // lowering for a function that a backend declines.
 def trmcBaseHasBlockedTailCallBlock(
@@ -388,17 +511,15 @@ def trmcBaseHasBlockedTailCallBlock(
     isSidraFn: String -> Bool,
     externs: Map String ExternDef,
     insideSkipLet: Bool,
-    es: List TaggedTerm,
-    prefixHadCall: Bool
+    es: List TaggedTerm
 ): Bool = match es {
     Nil -> false,
     Cons(last, Nil) ->
-        if (prefixHadCall && !bodyAlwaysReturnsFreshCtor(last)) true
-        else trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, last),
-    Cons(h, rest) -> {
-        let nextPrefix = prefixHadCall || termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, h);
-        trmcBaseHasBlockedTailCallBlock(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, rest, nextPrefix)
-    },
+        trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, last),
+    Cons(h, rest) ->
+        if (termContainsSelfCall(fnName, paramCount, h)
+            || termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, h)) true
+        else trmcBaseHasBlockedTailCallBlock(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, rest),
 }
 
 def trmcBaseHasBlockedTailCall(
@@ -412,39 +533,40 @@ def trmcBaseHasBlockedTailCall(
     tm: TaggedTerm
 ): Bool = match tm.tnode {
     TmBlock(es) ->
-        trmcBaseHasBlockedTailCallBlock(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, es, false),
+        trmcBaseHasBlockedTailCallBlock(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, es),
     TmLet(vd, valTm, body) ->
         match tryMatchTrmcLetCtor(fnName, paramCount, retTy, skipLets, tm) {
             Some(_) -> false,
             None -> {
                 let nextInsideSkip = insideSkipLet || mapContains(skipLets, vd.vname);
-                if (!bodyAlwaysReturnsFreshCtor(body)
-                    && termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, valTm)) true
+                let blockedByVal =
+                    if (termContainsSelfCall(fnName, paramCount, valTm))
+                        !consumesVarInTrmcCtorStep(fnName, paramCount, retTy, skipLets, body, vd.vname)
+                    else if (termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, valTm))
+                        !consumesVarInFreshNonNullaryCtor(body, vd.vname)
+                    else false;
+                if (blockedByVal) true
                 else trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, nextInsideSkip, body)
             },
         },
     TmMakeCls(_, _, body) ->
         trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, body),
     TmIf(c, t, e) ->
-        if (!(bodyAlwaysReturnsFreshCtor(t) && bodyAlwaysReturnsFreshCtor(e))
-            && termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, c)) true
+        if (termContainsSelfCall(fnName, paramCount, c)
+            || termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, c)) true
         else trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, t)
             || trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, e),
-    TmMatch(scrut, arms) -> {
-        let allFresh = match arms {
-            Nil -> false,
-            _ -> all(arms, (arm: CoreArm) -> bodyAlwaysReturnsFreshCtor(arm.caBody)),
-        };
-        if (!allFresh && termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, scrut)) true
+    TmMatch(scrut, arms) ->
+        if (termContainsSelfCall(fnName, paramCount, scrut)
+            || termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, scrut)) true
         else any(arms, (arm: CoreArm) -> {
             let guardBlocked = match arm.caGuard {
-                Some(g) -> !bodyAlwaysReturnsFreshCtor(arm.caBody)
-                    && termContainsSelfOrRetCall(fnName, paramCount, retTy, isSidraFn, externs, g),
+                Some(g) -> termContainsSelfCall(fnName, paramCount, g)
+                    || termContainsRetCall(fnName, paramCount, retTy, isSidraFn, externs, g),
                 None -> false,
             };
             guardBlocked || trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, arm.caBody)
-        })
-    },
+        }),
     TmApplyCls(_, _) -> true,
     TmApplyDir(vd, args) ->
         if (vd.vname == fnName && listLen(args) == paramCount) insideSkipLet
