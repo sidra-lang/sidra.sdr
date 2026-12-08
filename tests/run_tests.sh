@@ -30115,5 +30115,162 @@ PYEOF
 echo "PASS [p64_hof_loop_inline]: in-place List HOF loop expansion, TmWhile-HOF specialization, \$flat\$ fallback, deep O(1)-stack lists & stack-promoted cursor cells verified"
 PASS=$((PASS + 1))
 
+# 100. Tail Recursion Modulo Constructor (TRMC) across Native (-O2 & --dev), JS, WasmGC & Evacuating GC (P6.5)
+T100_DIR="$TMP_DIR/t100_trmc"
+mkdir -p "$T100_DIR"
+"$SIDRA_BIN" check tests/trmc.sdr > "$T100_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T100_DIR/check.out"; then
+    echo "FAIL [p65_trmc_check_clean]: unexpected warnings: $(cat "$T100_DIR/check.out")" >&2
+    exit 1
+fi
+"$SIDRA_BIN" -e tests/trmc.sdr -o "$T100_DIR/trmc.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/trmc.sdr -o "$T100_DIR/trmc_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" tests/trmc.sdr -o "$T100_DIR/trmc_dev$EXE_EXT"
+run_512k_stack() {
+    "$PYTHON" - "$1" << 'PYEOF'
+import subprocess, sys
+bin_path = sys.argv[1]
+if sys.platform != "win32":
+    import resource
+    def _lim():
+        _, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        lim = 512 * 1024 if hard == resource.RLIM_INFINITY or hard >= 512 * 1024 else hard
+        resource.setrlimit(resource.RLIMIT_STACK, (lim, hard))
+    r = subprocess.run([bin_path], capture_output=True, text=True, preexec_fn=_lim)
+else:
+    r = subprocess.run([bin_path], capture_output=True, text=True)
+if r.returncode != 0:
+    sys.stderr.write(r.stderr)
+    sys.exit(r.returncode)
+sys.stdout.write(r.stdout.strip())
+PYEOF
+}
+assert_eq "p65_trmc_native_o2_512k" "TRMC_OK" "$(run_512k_stack "$T100_DIR/trmc_o2$EXE_EXT")"
+assert_eq "p65_trmc_native_dev_512k" "TRMC_OK" "$(run_512k_stack "$T100_DIR/trmc_dev$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$T100_DIR/trmc_js.mjs" tests/trmc.sdr
+    assert_eq "p65_trmc_js" "TRMC_OK" "$(node "$T100_DIR/trmc_js.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_wgc.wasm" tests/trmc.sdr
+    assert_eq "p65_trmc_wasmgc" "TRMC_OK" "$(node "$T100_DIR/trmc_wgc.mjs")"
+fi
+
+# Forced evacuating major GC + old-gen write barrier stress inside TRMC mapping closure
+cat > "$T100_DIR/trmc_gc_evac.sdr" << 'EOF'
+use std.list.{listLen, listMap, listFilter, listAppend}
+use std.str.{intToStr}
+use sys.gc.{trim}
+
+data GcChain {
+    GCEnd,
+    GCOne(String, GcChain),
+    GCTwo(Int, String, GcChain),
+}
+
+def buildRange(n: Int, acc: List Int): List Int =
+    if (n <= 0) acc else buildRange(n - 1, Cons(n, acc))
+
+def buildGcChain(n: Int): GcChain =
+    if (n <= 0) GCEnd
+    else if (n % 2 == 0) GCOne("e-" + intToStr(n), buildGcChain(n - 1))
+    else GCTwo(n, "o-" + intToStr(n), buildGcChain(n - 1))
+
+def mapGcChain(c: GcChain): GcChain = match c {
+    GCEnd -> GCEnd,
+    GCOne(s, rest) -> {
+        let out = s + "+";
+        GCOne(out, mapGcChain(rest))
+    },
+    GCTwo(k, s, rest) -> {
+        if (k % 128 == 1) trim();
+        GCTwo(k + 1, s + "!", mapGcChain(rest))
+    },
+}
+
+def verifyGcChain(c: GcChain, expectN: Int): Bool = match c {
+    GCEnd -> expectN == 0,
+    GCOne(s, rest) ->
+        expectN > 0 && expectN % 2 == 0 && s == ("e-" + intToStr(expectN) + "+")
+        && verifyGcChain(rest, expectN - 1),
+    GCTwo(k, s, rest) ->
+        expectN > 0 && expectN % 2 != 0 && k == expectN + 1 && s == ("o-" + intToStr(expectN) + "!")
+        && verifyGcChain(rest, expectN - 1),
+}
+
+def verifyStrList(xs: List String, idx: Int, limit: Int): Bool = match xs {
+    Nil -> idx > limit,
+    Cons(s, rest) ->
+        s == ("v-" + intToStr(idx) + "-" + intToStr(idx * 7))
+        && verifyStrList(rest, idx + 1, limit),
+}
+
+def main(): Void = {
+    let n = 8000;
+    let xs = buildRange(n, Nil);
+    // Force major evacuating GC (`sys.gc.trim()`) inside the mapping closure while `head`/`prev`
+    // are live across nursery->old promotion and patched by TRMC write barriers!
+    let mapped = listMap(xs, (h: Int) -> {
+        if (h % 64 == 0) trim();
+        "v-" + intToStr(h) + "-" + intToStr(h * 7)
+    });
+    let filtered = listFilter(xs, (h: Int) -> {
+        if (h % 256 == 0) trim();
+        h % 2 == 0
+    });
+    let appended = listAppend(filtered, [999999]);
+    let ch = buildGcChain(2000);
+    let chMapped = mapGcChain(ch);
+    trim();
+    let ok = listLen(mapped) == n
+        && verifyStrList(mapped, 1, n)
+        && listLen(filtered) == n / 2
+        && listLen(appended) == n / 2 + 1
+        && verifyGcChain(chMapped, 2000);
+    printLn(if (ok) "TRMC_GC_EVAC_OK" else "TRMC_GC_EVAC_FAIL")
+}
+EOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_gc_evac.sdr" -o "$T100_DIR/trmc_gc_evac_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_gc_evac.sdr" -o "$T100_DIR/trmc_gc_evac_dev$EXE_EXT"
+assert_eq "p65_trmc_gc_evac_o2" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_o2$EXE_EXT")"
+assert_eq "p65_trmc_gc_evac_dev" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_dev$EXE_EXT")"
+
+"$PYTHON" - "$T100_DIR/trmc.ll" << 'PYEOF'
+import re, sys
+
+ir = open(sys.argv[1], encoding="utf-8").read()
+fns = dict(re.findall(r'^define internal [^\n]*@([^\s(]+)\([^\n]*\n(.*?^\})', ir, re.M | re.S))
+
+def find_fn(substr):
+    matches = [(k, v) for k, v in fns.items() if substr in k]
+    assert matches, f"missing function matching {substr}"
+    return matches
+
+# Single-spine TRMC functions must emit `trmc.loop`, 0 self-recursive calls, and inline WB fast-path
+for substr in ["std.list.listMap_Int_Int", "std.list.listFilter_Int", "std.list.listAppend_Int",
+               "keepEvenDouble", "buildHeteroChain", "mapHeteroChain", "buildRightPure", "recordLeft", "makeAdders"]:
+    for name, body in find_fn(substr):
+        if ".closure." in name:
+            continue
+        assert "trmc.loop" in body, f"{name} missing trmc.loop"
+        assert "@gc_write_barrier" in body and "8388610" in body, f"{name} missing inline write barrier"
+        self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
+        assert self_calls == 0, f"{name} expected 0 self-calls, got {self_calls}"
+
+# Right-spine tree TRMC (`mapExpr`): must loop on rhs with only 1 self-call (for lhs)
+for name, body in find_fn("mapExpr"):
+    assert "trmc.loop" in body, f"{name} missing trmc.loop"
+    assert "@gc_write_barrier" in body, f"{name} missing write barrier"
+    self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
+    assert self_calls == 1, f"{name} expected 1 self-call (lhs only), got {self_calls}"
+
+# Impure right-sibling functions MUST NOT be falsely TRMC-lowered
+for substr in ["recordImpureRight", "recordLetImpureAfter"]:
+    for name, body in find_fn(substr):
+        assert "trmc.loop" not in body, f"{name} must NOT be TRMC-lowered (impure sibling order)"
+
+print("OK: P6.5 TRMC IR invariants verified")
+PYEOF
+echo "PASS [p65_trmc]: TRMC verified across Native (-O2 & --dev 512KiB), JS, WasmGC, evacuating GC, and LLVM IR invariants"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

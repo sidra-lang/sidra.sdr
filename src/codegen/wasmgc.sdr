@@ -22,7 +22,7 @@ use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushByte, bytesPushBytes, bytesWi
 use std.str.{strStartsWith}
 use ast.{
     Type, TyVoid, TyCon, TyArr, TyTuple,
-    schemeBody,
+    ScmMono, schemeBody,
     Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
@@ -36,15 +36,16 @@ use ast.{
 use diag.diagGetFile
 use infer.{findVariantByName, buildPairMap}
 use core.{
-    TaggedTerm, CoreArm,
+    TaggedTerm, MkTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, CoreProgram
 }
 use codegen.shared.{
     isVoidTy, substTypeList, extractAdtNameAndArgs, findNullNicheByName,
-    collectExportPairs, eachListIndexed
+    collectExportPairs, eachListIndexed, eachZippedIndexed
 }
+use codegen.trmc.{TrmcCtorStep, TrmcHoleSite, TrmcPlan, analyzeTrmcFunction, tryMatchTrmcDirectCtor, tryMatchTrmcLetCtor}
 
 pub use codegen.wasmgc.types.{
     uleb32Next, uleb32Byte, uleb32Len,
@@ -676,6 +677,454 @@ def registerUserFunctionSig(wm: WgcModule, fd: FunDef): Void = {
     mapInsert(wm.wmFnRetVoid, fd.fnName, isVoidTy(retTy))
 }
 
+// ============================================================================
+// WasmGC Tail Recursion Modulo Constructor (TRMC) Lowering
+// ============================================================================
+
+data WgcTrmcHoleInfo {
+    WgcTrmcHoleInfo {
+        wthKindIdx: Int,
+        wthTag: Int,
+        wthHoleIdx: Int,
+        wthStructTyIdx: Int,
+        wthWasmFieldIdx: Int,
+    },
+}
+
+data WgcTrmcCtx {
+    WgcTrmcCtx {
+        wtcPlan: TrmcPlan,
+        wtcIsMultiAdt: Bool,
+        wtcRetWgcTy: WgcValType,
+        wtcParamLocs: List (Int, WgcValType),
+        wtcHeadLoc: Int,
+        wtcPrevLoc: Int,
+        wtcPrevKindLoc: Option Int,
+        wtcUniformHole: Option (Int, Int),
+        wtcHoleInfos: List WgcTrmcHoleInfo,
+    },
+}
+
+def emitWgcTrmcPatchChain(
+    c: Bytes,
+    prevLoc: Int,
+    prevKindLoc: Int,
+    valLoc: Int,
+    infos: List WgcTrmcHoleInfo
+): Void = match infos {
+    Nil -> (),
+    Cons(hi, Nil) -> {
+        emitGet(c, prevLoc);
+        emitRefCast(c, hi.wthStructTyIdx);
+        emitGet(c, valLoc);
+        emitStructSet(c, hi.wthStructTyIdx, hi.wthWasmFieldIdx)
+    },
+    Cons(hi, rest) -> {
+        emitGet(c, prevKindLoc);
+        emitI32Const(c, hi.wthKindIdx);
+        bytesPushByte(c, 0x46); // i32.eq
+        bytesPushByte(c, 0x04); bytesPushByte(c, 0x40); // if (void)
+        emitGet(c, prevLoc);
+        emitRefCast(c, hi.wthStructTyIdx);
+        emitGet(c, valLoc);
+        emitStructSet(c, hi.wthStructTyIdx, hi.wthWasmFieldIdx);
+        bytesPushByte(c, 0x05); // else
+        emitWgcTrmcPatchChain(c, prevLoc, prevKindLoc, valLoc, rest);
+        bytesPushByte(c, 0x0B) // end
+    },
+}
+
+def emitWgcTrmcPatchPrev(c: Bytes, wtctx: WgcTrmcCtx, valLoc: Int): Void =
+    match wtctx.wtcUniformHole {
+        Some((styIdx, fIdx)) -> {
+            emitGet(c, wtctx.wtcPrevLoc);
+            emitGet(c, valLoc);
+            emitStructSet(c, styIdx, fIdx)
+        },
+        None -> match wtctx.wtcPrevKindLoc {
+            Some(kindLoc) -> emitWgcTrmcPatchChain(c, wtctx.wtcPrevLoc, kindLoc, valLoc, wtctx.wtcHoleInfos),
+            None -> (),
+        },
+    }
+
+def findWgcTrmcHoleInfo(infos: List WgcTrmcHoleInfo, tag: Int, holeIdx: Int): Option WgcTrmcHoleInfo = match infos {
+    Nil -> None,
+    Cons(hi, rest) ->
+        if (hi.wthTag == tag && hi.wthHoleIdx == holeIdx) Some(hi)
+        else findWgcTrmcHoleInfo(rest, tag, holeIdx),
+}
+
+def emitWgcTrmcStoreParamsAndLoop(fctx: WgcFnCtx, wtctx: WgcTrmcCtx, argLocs: List Int, loopDepth: Int): Void = {
+    let c = fctx.fcCode;
+    eachZippedIndexed(wtctx.wtcParamLocs, argLocs, (_, paramPair, tmpLoc) -> {
+        let (pLoc, _) = paramPair;
+        emitGet(c, tmpLoc);
+        emitSet(c, pLoc)
+    });
+    bytesPushByte(c, 0x0C); emitUleb(c, loopDepth)
+}
+
+def emitWgcTrmcBaseReturn(fctx: WgcFnCtx, wtctx: WgcTrmcCtx, tm: TaggedTerm, locals: List (String, Int, WgcValType), loopDepth: Int): Void = {
+    let c = fctx.fcCode;
+    let wm = fctx.fcMod;
+    let baseLoc = fcAllocLocal(fctx, wtctx.wtcRetWgcTy);
+    emitHookVal(wgcHooks(), fctx, tm, locals);
+    emitSet(c, baseLoc);
+    emitGet(c, wtctx.wtcPrevLoc);
+    bytesPushByte(c, 0xD1); // ref.is_null
+    bytesPushByte(c, 0x04); emitBlockType(wm, c, Some(wtctx.wtcRetWgcTy));
+    emitGet(c, baseLoc);
+    bytesPushByte(c, 0x05);
+    emitWgcTrmcPatchPrev(c, wtctx, baseLoc);
+    emitGet(c, wtctx.wtcHeadLoc);
+    bytesPushByte(c, 0x0B);
+    bytesPushByte(c, 0x0C); emitUleb(c, loopDepth + 1)
+}
+
+def emitWgcTrmcCtorStep(
+    fctx: WgcFnCtx,
+    wtctx: WgcTrmcCtx,
+    step: TrmcCtorStep,
+    locals: List (String, Int, WgcValType),
+    loopDepth: Int
+): Void = {
+    let c = fctx.fcCode;
+    let wm = fctx.fcMod;
+    let hooks = wgcHooks();
+    let numFields = listLen(step.tcsFields);
+    let fieldLocs: MutArray Int = arrayNew(numFields, 0);
+    let recArgLocsRev: Cell (List Int) = cell Nil;
+    let evalRecArgs = () -> {
+        eachZippedIndexed(step.tcsRecArgs, wtctx.wtcParamLocs, (_, argTm, paramPair) -> {
+            let (_, pwt) = paramPair;
+            let tLoc = fcAllocLocal(fctx, pwt);
+            emitHookVal(hooks, fctx, argTm, locals);
+            emitSet(c, tLoc);
+            recArgLocsRev <- Cons(tLoc, @recArgLocsRev)
+        })
+    };
+    if (step.tcsIsLetForm) {
+        evalRecArgs();
+        eachZippedIndexed(step.tcsFields, step.tcsFieldTys, (i: Int, f: TaggedTerm, ft: Type) -> {
+            if (i != step.tcsHoleIdx) {
+                let fl = fcAllocLocal(fctx, sidraTypeToWgc(wm, ft));
+                emitHookVal(hooks, fctx, f, locals);
+                emitSet(c, fl);
+                arraySet(fieldLocs, i, fl)
+            }
+        })
+    } else {
+        eachZippedIndexed(step.tcsFields, step.tcsFieldTys, (i: Int, f: TaggedTerm, ft: Type) -> {
+            if (i == step.tcsHoleIdx) {
+                evalRecArgs()
+            } else {
+                let fl = fcAllocLocal(fctx, sidraTypeToWgc(wm, ft));
+                emitHookVal(hooks, fctx, f, locals);
+                emitSet(c, fl);
+                arraySet(fieldLocs, i, fl)
+            }
+        })
+    };
+
+    match findWgcTrmcHoleInfo(wtctx.wtcHoleInfos, step.tcsTag, step.tcsHoleIdx) {
+        None -> emitWgcTrmcBaseReturn(fctx, wtctx, MkTerm { tspan: emptySpan(), tscm: ScmMono(wtctx.wtcPlan.tpRetTy), tnode: TmMakeData(step.tcsAdtName, step.tcsTag, step.tcsFields, step.tcsFieldTys, step.tcsTypeArgs) }, locals, loopDepth),
+        Some(hi) -> {
+            let nodeLoc = fcAllocLocal(fctx, WTRefNull(hi.wthStructTyIdx));
+            if (wtctx.wtcIsMultiAdt) emitI32Const(c, step.tcsTag);
+            let i = cell 0;
+            while (@i < numFields) {
+                let idx = @i;
+                if (idx == step.tcsHoleIdx) emitDefaultVal(c, wtctx.wtcRetWgcTy)
+                else emitGet(c, arrayGet(fieldLocs, idx));
+                i <- idx + 1
+            };
+            emitStructNew(c, hi.wthStructTyIdx);
+            emitSet(c, nodeLoc);
+
+            emitGet(c, wtctx.wtcPrevLoc);
+            bytesPushByte(c, 0xD1); // ref.is_null
+            bytesPushByte(c, 0x04); bytesPushByte(c, 0x40); // if (void)
+            emitGet(c, nodeLoc);
+            emitSet(c, wtctx.wtcHeadLoc);
+            bytesPushByte(c, 0x05); // else
+            emitWgcTrmcPatchPrev(c, wtctx, nodeLoc);
+            bytesPushByte(c, 0x0B); // end
+
+            emitGet(c, nodeLoc);
+            emitSet(c, wtctx.wtcPrevLoc);
+            match wtctx.wtcPrevKindLoc {
+                Some(kindLoc) -> {
+                    emitI32Const(c, hi.wthKindIdx);
+                    emitSet(c, kindLoc)
+                },
+                None -> (),
+            };
+            emitWgcTrmcStoreParamsAndLoop(fctx, wtctx, listRev(@recArgLocsRev), loopDepth)
+        },
+    }
+}
+
+def emitWgcTrmcTail(
+    fctx: WgcFnCtx,
+    wtctx: WgcTrmcCtx,
+    tm: TaggedTerm,
+    locals: List (String, Int, WgcValType),
+    loopDepth: Int
+): Void = {
+    let c = fctx.fcCode;
+    let wm = fctx.fcMod;
+    let hooks = wgcHooks();
+    match tm.tnode {
+        TmBlock(es) -> emitWgcTrmcBlock(fctx, wtctx, es, locals, loopDepth),
+        TmLet(vd, valTm, bodyTm) ->
+            match tryMatchTrmcLetCtor(wtctx.wtcPlan.tpFnName, wtctx.wtcPlan.tpParamCount, wtctx.wtcPlan.tpRetTy, wtctx.wtcPlan.tpSkipLets, tm) {
+                Some(step) -> emitWgcTrmcCtorStep(fctx, wtctx, step, locals, loopDepth),
+                None -> {
+                    let vwt = sidraTypeToWgc(wm, schemeBody(valTm.tscm));
+                    let lidx = fcAllocLocal(fctx, vwt);
+                    emitHookVal(hooks, fctx, valTm, locals); emitSet(c, lidx);
+                    emitWgcTrmcTail(fctx, wtctx, bodyTm, Cons((vd.vname, lidx, vwt), locals), loopDepth)
+                },
+            },
+        TmMakeCls(vd, cls, bodyTm) -> {
+            let (paramTys, retTy) = match schemeBody(vd.vscm) {
+                TyArr(_, ps, rt) -> (ps, rt),
+                other -> (Nil, other),
+            };
+            let (clsBaseIdx, clsFnIdx) = internClsTypes(wm, mapSidraTypesToWgc(wm, paramTys), sidraRetToWgc(wm, retTy));
+            match cls.clsFvs {
+                Nil -> {
+                    let clsLoc = fcAllocLocal(fctx, WTRefNull(clsBaseIdx));
+                    match mapGet(wm.wmProg.coreFns, cls.clsEntry) {
+                        Some(fd) -> {
+                            let fidx = match fd.fnFvs {
+                                Nil -> { let (_, tid) = getOrCreateTopFnThunk(wm, cls.clsEntry, fd); tid },
+                                _ -> {
+                                    let fi = match mapGet(wm.wmFnIdxMap, cls.clsEntry) { Some(i) -> i, None -> 0 };
+                                    registerRefFunc(wm, fi);
+                                    fi
+                                },
+                            };
+                            bytesPushByte(c, 0xD2); emitUleb(c, fidx);
+                            emitStructNew(c, clsBaseIdx);
+                            emitSet(c, clsLoc)
+                        },
+                        None -> { emitDefaultVal(c, WTRefNull(clsBaseIdx)); emitSet(c, clsLoc) },
+                    };
+                    emitWgcTrmcTail(fctx, wtctx, bodyTm, Cons((vd.vname, clsLoc, WTRefNull(clsBaseIdx)), locals), loopDepth)
+                },
+                fvs -> {
+                    let entryFidx = match mapGet(wm.wmFnIdxMap, cls.clsEntry) { Some(i) -> i, None -> 0 };
+                    registerRefFunc(wm, entryFidx);
+                    let fvWts = match mapGet(wm.wmProg.coreFns, cls.clsEntry) {
+                        Some(fd) -> listMap(fd.fnFvs, v -> sidraTypeToWgc(wm, schemeBody(v.vscm))),
+                        None -> Nil,
+                    };
+                    let clsEnvIdx = internClsEnvType(wm, clsBaseIdx, clsFnIdx, fvWts);
+                    let envLoc = fcAllocLocal(fctx, WTRefNull(clsEnvIdx));
+                    bytesPushByte(c, 0xD2); emitUleb(c, entryFidx);
+                    let selfSlotsRev: Cell (List Int) = cell Nil;
+                    let cfw = cell fvWts;
+                    eachListIndexed(fvs, (idx, fvName) -> {
+                        let fwt = match @cfw { Cons(w, rw) -> { cfw <- rw; w }, Nil -> WTI32 };
+                        if (fvName == vd.vname) {
+                            emitDefaultVal(c, fwt);
+                            selfSlotsRev <- Cons(idx + 1, @selfSlotsRev)
+                        } else match lookupLocalWgc(locals, fvName) {
+                            Some((li, _)) -> emitGet(c, li),
+                            None -> match mapGet(wm.wmGlobalMap, fvName) {
+                                Some(gi) -> { bytesPushByte(c, 0x23); emitUleb(c, gi) },
+                                None ->
+                                    if (mapContains(wm.wmProg.coreFns, fvName)) emitFnRefAsClosure(fctx, fvName, TyVoid)
+                                    else emitDefaultVal(c, fwt),
+                            },
+                        }
+                    });
+                    emitStructNew(c, clsEnvIdx); emitSet(c, envLoc);
+                    forEach(listRev(@selfSlotsRev), slotFieldIdx -> {
+                        emitGet(c, envLoc); emitGet(c, envLoc);
+                        emitStructSet(c, clsEnvIdx, slotFieldIdx)
+                    });
+                    emitWgcTrmcTail(fctx, wtctx, bodyTm, Cons((vd.vname, envLoc, WTRefNull(clsBaseIdx)), locals), loopDepth)
+                },
+            }
+        },
+        TmIf(cond, thenTm, elseTm) -> {
+            emitHookVal(hooks, fctx, cond, locals);
+            bytesPushByte(c, 0x04); bytesPushByte(c, 0x40); // if (void)
+            emitWgcTrmcTail(fctx, wtctx, thenTm, locals, loopDepth + 1);
+            bytesPushByte(c, 0x05);
+            emitWgcTrmcTail(fctx, wtctx, elseTm, locals, loopDepth + 1);
+            bytesPushByte(c, 0x0B)
+        },
+        TmMatch(scrut, arms) -> {
+            let scrutTy = schemeBody(scrut.tscm);
+            let scrutLoc = fcAllocLocal(fctx, sidraTypeToWgc(wm, scrutTy));
+            emitHookVal(hooks, fctx, scrut, locals); emitSet(c, scrutLoc);
+            forEach(arms, arm -> {
+                bytesPushByte(c, 0x02); bytesPushByte(c, 0x40); // block $next_arm
+                let armLocals = cell locals;
+                emitPatternCheckAndBind(fctx, scrutLoc, scrutTy, arm.caPat, armLocals);
+                match arm.caGuard {
+                    Some(gTm) -> {
+                        emitHookVal(hooks, fctx, gTm, @armLocals);
+                        bytesPushByte(c, 0x45); bytesPushByte(c, 0x0D); emitUleb(c, 0)
+                    },
+                    None -> (),
+                };
+                emitWgcTrmcTail(fctx, wtctx, arm.caBody, @armLocals, loopDepth + 1);
+                bytesPushByte(c, 0x0B) // end $next_arm
+            });
+            bytesPushByte(c, 0x00) // unreachable
+        },
+        TmApplyDir(vd, args) if (vd.vname == wtctx.wtcPlan.tpFnName && listLen(args) == wtctx.wtcPlan.tpParamCount) -> {
+            let argLocsRev: Cell (List Int) = cell Nil;
+            eachZippedIndexed(args, wtctx.wtcParamLocs, (_, argTm, paramPair) -> {
+                let (_, pwt) = paramPair;
+                let tLoc = fcAllocLocal(fctx, pwt);
+                emitHookVal(hooks, fctx, argTm, locals);
+                emitSet(c, tLoc);
+                argLocsRev <- Cons(tLoc, @argLocsRev)
+            });
+            emitWgcTrmcStoreParamsAndLoop(fctx, wtctx, listRev(@argLocsRev), loopDepth)
+        },
+        TmMakeData(_, _, _, _, _) ->
+            match tryMatchTrmcDirectCtor(wtctx.wtcPlan.tpFnName, wtctx.wtcPlan.tpParamCount, wtctx.wtcPlan.tpRetTy, tm) {
+                Some(step) -> emitWgcTrmcCtorStep(fctx, wtctx, step, locals, loopDepth),
+                None -> emitWgcTrmcBaseReturn(fctx, wtctx, tm, locals, loopDepth),
+            },
+        _ -> emitWgcTrmcBaseReturn(fctx, wtctx, tm, locals, loopDepth),
+    }
+}
+
+def emitWgcTrmcBlock(
+    fctx: WgcFnCtx,
+    wtctx: WgcTrmcCtx,
+    es: List TaggedTerm,
+    locals: List (String, Int, WgcValType),
+    loopDepth: Int
+): Void = match es {
+    Nil -> (),
+    Cons(last, Nil) -> emitWgcTrmcTail(fctx, wtctx, last, locals, loopDepth),
+    Cons(h, t) -> {
+        emitHookDiscard(wgcHooks(), fctx, h, locals);
+        emitWgcTrmcBlock(fctx, wtctx, t, locals, loopDepth)
+    },
+}
+
+def tryCompileWgcTrmcBody(
+    fctx: WgcFnCtx,
+    fd: FunDef,
+    pWts: List WgcValType,
+    locals: List (String, Int, WgcValType)
+): Bool = {
+    let wm = fctx.fcMod;
+    match analyzeTrmcFunction(wm.wmProg.coreAdtReg, fd, mapNew()) {
+        None -> false,
+        Some(plan) -> match resolveAdtLayout(wm, plan.tpAdtName, plan.tpTypeArgs) {
+            WALEnumI31 -> false,
+            WALSingleStruct(styIdx, _) -> {
+                let retWgcTy = WTRefNull(styIdx);
+                let holeInfosRev: Cell (List WgcTrmcHoleInfo) = cell Nil;
+                eachListIndexed(plan.tpHoleSites, (k: Int, site: TrmcHoleSite) -> {
+                    holeInfosRev <- Cons(WgcTrmcHoleInfo {
+                        wthKindIdx: k,
+                        wthTag: site.thsTag,
+                        wthHoleIdx: site.thsHoleIdx,
+                        wthStructTyIdx: styIdx,
+                        wthWasmFieldIdx: site.thsHoleIdx,
+                    }, @holeInfosRev)
+                });
+                let holeInfos = listRev(@holeInfosRev);
+                let uniformHoleOpt = match holeInfos {
+                    Cons(only, Nil) -> Some((only.wthStructTyIdx, only.wthWasmFieldIdx)),
+                    _ -> None,
+                };
+                let headLoc = fcAllocLocal(fctx, retWgcTy);
+                let prevLoc = fcAllocLocal(fctx, retWgcTy);
+                let prevKindLoc = match uniformHoleOpt {
+                    Some(_) -> None,
+                    None -> Some(fcAllocLocal(fctx, WTI32)),
+                };
+                let paramLocsRev: Cell (List (Int, WgcValType)) = cell Nil;
+                eachListIndexed(pWts, (i: Int, pwt: WgcValType) -> {
+                    paramLocsRev <- Cons((i, pwt), @paramLocsRev)
+                });
+                let wtctx = WgcTrmcCtx {
+                    wtcPlan: plan,
+                    wtcIsMultiAdt: false,
+                    wtcRetWgcTy: retWgcTy,
+                    wtcParamLocs: listRev(@paramLocsRev),
+                    wtcHeadLoc: headLoc,
+                    wtcPrevLoc: prevLoc,
+                    wtcPrevKindLoc: prevKindLoc,
+                    wtcUniformHole: uniformHoleOpt,
+                    wtcHoleInfos: holeInfos,
+                };
+                let c = fctx.fcCode;
+                bytesPushByte(c, 0x02); emitBlockType(wm, c, Some(retWgcTy)); // block $trmc_ret
+                bytesPushByte(c, 0x03); bytesPushByte(c, 0x40); // loop $trmc_loop
+                emitWgcTrmcTail(fctx, wtctx, fd.fnBody, locals, 0);
+                bytesPushByte(c, 0x0B); // end $trmc_loop
+                bytesPushByte(c, 0x00); // unreachable
+                bytesPushByte(c, 0x0B); // end $trmc_ret
+                true
+            },
+            WALMultiAdt(baseIdx, varList) -> {
+                let retWgcTy = WTRefNull(baseIdx);
+                let holeInfosRev: Cell (List WgcTrmcHoleInfo) = cell Nil;
+                eachListIndexed(plan.tpHoleSites, (k: Int, site: TrmcHoleSite) -> {
+                    let (varTyIdx, _) = findVariantTypeIdx(varList, site.thsTag);
+                    holeInfosRev <- Cons(WgcTrmcHoleInfo {
+                        wthKindIdx: k,
+                        wthTag: site.thsTag,
+                        wthHoleIdx: site.thsHoleIdx,
+                        wthStructTyIdx: varTyIdx,
+                        wthWasmFieldIdx: site.thsHoleIdx + 1,
+                    }, @holeInfosRev)
+                });
+                let holeInfos = listRev(@holeInfosRev);
+                let uniformHoleOpt = match holeInfos {
+                    Cons(only, Nil) -> Some((only.wthStructTyIdx, only.wthWasmFieldIdx)),
+                    _ -> None,
+                };
+                let headLoc = fcAllocLocal(fctx, retWgcTy);
+                let prevLoc = match uniformHoleOpt {
+                    Some((varTyIdx, _)) -> fcAllocLocal(fctx, WTRefNull(varTyIdx)),
+                    None -> fcAllocLocal(fctx, retWgcTy),
+                };
+                let prevKindLoc = match uniformHoleOpt {
+                    Some(_) -> None,
+                    None -> Some(fcAllocLocal(fctx, WTI32)),
+                };
+                let paramLocsRev: Cell (List (Int, WgcValType)) = cell Nil;
+                eachListIndexed(pWts, (i: Int, pwt: WgcValType) -> {
+                    paramLocsRev <- Cons((i, pwt), @paramLocsRev)
+                });
+                let wtctx = WgcTrmcCtx {
+                    wtcPlan: plan,
+                    wtcIsMultiAdt: true,
+                    wtcRetWgcTy: retWgcTy,
+                    wtcParamLocs: listRev(@paramLocsRev),
+                    wtcHeadLoc: headLoc,
+                    wtcPrevLoc: prevLoc,
+                    wtcPrevKindLoc: prevKindLoc,
+                    wtcUniformHole: uniformHoleOpt,
+                    wtcHoleInfos: holeInfos,
+                };
+                let c = fctx.fcCode;
+                bytesPushByte(c, 0x02); emitBlockType(wm, c, Some(retWgcTy)); // block $trmc_ret
+                bytesPushByte(c, 0x03); bytesPushByte(c, 0x40); // loop $trmc_loop
+                emitWgcTrmcTail(fctx, wtctx, fd.fnBody, locals, 0);
+                bytesPushByte(c, 0x0B); // end $trmc_loop
+                bytesPushByte(c, 0x00); // unreachable
+                bytesPushByte(c, 0x0B); // end $trmc_ret
+                true
+            },
+        },
+    }
+}
+
 def compileUserFunctionBody(wm: WgcModule, fd: FunDef): Void = {
     let fidx = match mapGet(wm.wmFnIdxMap, fd.fnName) { Some(i) -> i, None -> 0 };
     let (paramTys, retTy) = match schemeBody(fd.fnScm) {
@@ -719,7 +1168,9 @@ def compileUserFunctionBody(wm: WgcModule, fd: FunDef): Void = {
             localsCell <- Cons((fv.vname, fl, fwt), @localsCell)
         })
     };
-    emitWgcExpr(fctx, fd.fnBody, @localsCell, true);
+    if (hasFvs || !tryCompileWgcTrmcBody(fctx, fd, pWts, @localsCell)) {
+        emitWgcExpr(fctx, fd.fnBody, @localsCell, true)
+    };
     setDefinedFnBody(wm, fidx, emitFnBodyWithLocals(fctx.fcExtraLocals, fctx.fcCode))
 }
 
