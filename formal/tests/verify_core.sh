@@ -1578,6 +1578,66 @@ EOF
 "$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_r5_frame_vcg.sdrcore" "$TMP_DIR/vcg_r5_frame_vcg.sdr" >/dev/null
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_r5_frame_vcg.sdrcore" >/dev/null
 
+# PR #187 R6 regressions: non-loop statement match (`isVoidMatch=false`) + loop value block multi-guard + break/continue under Lean `sidra-check`
+cat > "$TMP_DIR/vcg_r6_all.sdr" << 'EOF'
+use std.str.intToStr
+def stmtOpt(x: Option Int, g: Option Bool): Option Int = {
+    let a = cell 0;
+    match x {
+        Some(n) if (g?) -> a <- n,
+        _ -> a <- 4,
+    };
+    Some(@a + 1)
+}
+def nestedVal(xs: List (Option Int), g: Option Bool): Option Int = {
+    let acc = cell 0;
+    for x in xs {
+        let v = match x {
+            Some(n) if (g?) -> match n { 1 if (g?) -> 100, _ -> n },
+            Some(n) -> n,
+            None -> 2,
+        };
+        acc <- @acc + v
+    };
+    Some(@acc)
+}
+def valLoopCtrl(guard: Option Bool): Option Int = {
+    let acc = cell 0;
+    for item in [1, 2, 3, 4] {
+        let v = {
+            match item {
+                0 if (guard?) -> (),
+                1 if (guard?) -> (),
+                2 if (guard?) -> (),
+                3 if (guard?) -> (),
+                _ -> (),
+            };
+            if (item == 2) continue;
+            if (item == 4) break;
+            item * 10
+        };
+        acc <- @acc + v
+    };
+    Some(@acc)
+}
+def compute(): Int = {
+    let s1 = match stmtOpt(Some(8), Some(true)) { Some(v) -> v, None -> -100 };
+    let s2 = match nestedVal([Some(1), None], Some(true)) { Some(v) -> v, None -> -200 };
+    let s3 = match nestedVal([Some(1), None], None) { Some(v) -> 0, None -> 1 };
+    let s4 = match valLoopCtrl(Some(false)) { Some(v) -> v, None -> -300 };
+    s1 + s2 + s3 + s4
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+"$SIDRA_BIN" --no-project --dev --dump-core "$TMP_DIR/vcg_r6_all.sdrcore" --runtime "$SIDRA_RUNTIME" "$TMP_DIR/vcg_r6_all.sdr" -o "$TMP_DIR/vcg_r6_all_bin"
+"$CHECKER_BIN" "$TMP_DIR/vcg_r6_all.sdrcore" >/dev/null
+R6_ALL_LEAN="$("$CHECKER_BIN" --eval compute "$TMP_DIR/vcg_r6_all.sdrcore")"
+R6_ALL_NAT="$("$TMP_DIR/vcg_r6_all_bin")"
+if [ "$R6_ALL_LEAN" != "152" ] || [ "$R6_ALL_NAT" != "152" ]; then
+    echo "FAIL [vcg_r6_all]: lean='$R6_ALL_LEAN' nat='$R6_ALL_NAT' (expected 152)" >&2
+    exit 1
+fi
+
 # Z6b/Z8 direct `.sdrcore` regressions (must fail in VCG, NEVER in Parser!):
 # 1. Versioned `(vcg-format 2)` with bare `(fun "assume" ...)` -> deflected to `$bare$assume`, refuted by Z3
 cat > "$TMP_DIR/vcg_bare_shadow_assume.sdrcore" << 'EOF'

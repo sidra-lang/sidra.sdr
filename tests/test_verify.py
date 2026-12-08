@@ -4904,6 +4904,27 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 capture_output=True, text=True,
             )
             assert r_fp.returncode == 0, f"{tag} verify failed:\n{r_fp.stdout}\n{r_fp.stderr}"
+
+        # PR #187 R6 negative control: when a tracked Cell IS modified inside loop condition,
+        # stale postcondition must still be rejected (`framewrite.sdr`).
+        fw = tmp / "r6_framewrite.sdr"
+        fw.write_text(
+            "verified def savedWrite(b: Bool): Int\n"
+            "    ensures r -> r == 42\n"
+            "= {\n"
+            "    let s = cell 42;\n"
+            "    while ({ if (b) { s <- 41; break }; false }) invariant (true) { () };\n"
+            "    @s\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_fw = subprocess.run(
+            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(fw)],
+            capture_output=True, text=True,
+        )
+        assert r_fw.returncode != 0, f"r6_framewrite unexpectedly passed verify:\n{r_fw.stdout}\n{r_fw.stderr}"
     print("PASS [ergonomics_break_invariant_soundness]: break/cond-break/continue invariant & decreases soundness verified")
 
 

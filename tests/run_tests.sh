@@ -32118,6 +32118,304 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "t100_r5_headmatrix_wasmgc" "H1B1H2H3B3H4" "$(node "$T100_DIR/r5_headmatrix_wgc.mjs")"
 fi
 
+cat > "$T100_DIR/r6_stmt_nested.sdr" << 'EOF'
+use std.str.intToStr
+data R6A { R6A0 }
+data R6B { R6B0 }
+instance From R6A R6B { def from(e: R6A): R6B = { printLn("from"); R6B0 } }
+
+def guard(log: Cell String, label: String, r: Result Bool R6A): Result Bool R6A = {
+    log <- @log + label;
+    r
+}
+def stmtOpt(x: Option Int, g: Option Bool): Option Int = {
+    let a = cell 0;
+    match x {
+        Some(n) if (g?) -> a <- n,
+        _ -> a <- 4,
+    };
+    Some(@a + 1)
+}
+def tailOpt(x: Option Int, g: Option Bool): Option Int = match x {
+    Some(n) if (g?) -> Some(n + 1),
+    _ -> Some(5),
+}
+def nestedStmt(x: Option Int, g: Result Bool String): Result Int String = {
+    let y = cell 0;
+    match 1 {
+        _ -> match x {
+            Some(n) if (g?) -> y <- n,
+            _ -> y <- 0,
+        },
+    };
+    Ok(@y)
+}
+def prefixStmt(x: Option Int, g: Option Bool): Option Int = {
+    match x {
+        None -> (),
+        Some(n) if (g?) -> (),
+        Some(_) -> (),
+    };
+    Some(7)
+}
+def ifStmtOpt(cond: Bool, g: Option Bool): Option Int = {
+    let acc = cell 10;
+    if (cond) {
+        if (g?) acc <- @acc + 5;
+        ()
+    } else {
+        acc <- @acc + 1
+    };
+    Some(@acc)
+}
+def nonTryOuterWithLam(c: Bool): Int = {
+    if (c) {
+        let f = (o: Option Int) -> {
+            let v = o?;
+            Some(v + 1)
+        };
+        match f(Some(3)) { Some(_) -> (), None -> () }
+    } else {
+        ()
+    };
+    match 1 {
+        _ -> {
+            let f = (o: Option Int) -> Some(o? + 1);
+            match f(None) { None -> (), _ -> () }
+        },
+    };
+    42
+}
+def nestedRes(x: Option Int, r: Result Bool R6A, log: Cell String): Result Int R6B = match x {
+    None -> Ok(90),
+    Some(n) if (guard(log, "a", r)?) -> match n {
+        1 if (guard(log, "b", r)?) -> Ok(n + 10),
+        _ -> Ok(n),
+    },
+    Some(n) if (guard(log, "c", Ok(true))?) -> Ok(n + 20),
+    _ -> Ok(0),
+}
+def showRes(x: Option Int, r: Result Bool R6A): String = {
+    let log = cell "";
+    let o = nestedRes(x, r, log);
+    match o { Ok(n) -> intToStr(n), Err(_) -> "E" } + ":" + @log
+}
+def nestedVal(xs: List (Option Int), g: Option Bool): Option Int = {
+    let acc = cell 0;
+    for x in xs {
+        let v = match x {
+            Some(n) if (g?) -> match n { 1 if (g?) -> 100, _ -> n },
+            Some(n) -> n,
+            None -> 2,
+        };
+        acc <- @acc + v
+    };
+    Some(@acc)
+}
+def main(): Void = {
+    match (stmtOpt(Some(8), Some(true)), tailOpt(Some(8), Some(true)), nestedStmt(Some(8), Ok(true)), prefixStmt(None, None), ifStmtOpt(true, Some(true))) {
+        (Some(9), Some(9), Ok(8), Some(7), Some(15)) -> printLn("stmt_ok"),
+        _ -> printLn("stmt_bad"),
+    };
+    printLn(intToStr(nonTryOuterWithLam(true)));
+    printLn(showRes(Some(1), Ok(true)));
+    printLn(showRes(Some(3), Ok(false)));
+    printLn(showRes(Some(2), Err(R6A0)));
+    printLn(showRes(None, Err(R6A0)));
+    match (nestedVal([Some(1), None], Some(true)), nestedVal([Some(1), None], None)) {
+        (Some(102), None) -> printLn("nv_ok"),
+        _ -> printLn("nv_bad"),
+    }
+}
+EOF
+R6_STMT_EXP="stmt_ok
+42
+11:ab
+23:ac
+from
+E:a
+90:
+nv_ok"
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r6_stmt_nested.sdr" -o "$T100_DIR/r6_stmt_nested_o2$EXE_EXT"
+assert_eq "t100_r6_stmt_o2" "$R6_STMT_EXP" "$("$T100_DIR/r6_stmt_nested_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r6_stmt_nested.sdr" -o "$T100_DIR/r6_stmt_nested_dev$EXE_EXT"
+assert_eq "t100_r6_stmt_dev" "$R6_STMT_EXP" "$("$T100_DIR/r6_stmt_nested_dev$EXE_EXT")"
+assert_eq "t100_r6_stmt_eval" "$R6_STMT_EXP" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r6_stmt_nested.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r6_stmt_nested.sdr" -o "$T100_DIR/r6_stmt_nested.mjs"
+    assert_eq "t100_r6_stmt_js" "$R6_STMT_EXP" "$(node "$T100_DIR/r6_stmt_nested.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r6_stmt_nested.sdr" -o "$T100_DIR/r6_stmt_nested_wgc.wasm"
+    assert_eq "t100_r6_stmt_wasmgc" "$R6_STMT_EXP" "$(node "$T100_DIR/r6_stmt_nested_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r6_value_ctrl.sdr" << 'EOF'
+def valBrk(guard: Option Bool): Option Int = {
+    let out = cell 0;
+    for item in [1, 2] {
+        let v = {
+            match item {
+                _ if (guard?) -> (),
+                _ -> (),
+            };
+            if (item == 1) break;
+            item
+        };
+        out <- v
+    };
+    Some(@out)
+}
+def valCont(guard: Option Bool): Option Int = {
+    let out = cell 0;
+    for item in [1, 2] {
+        let v = {
+            match item {
+                _ if (guard?) -> (),
+                _ -> (),
+            };
+            if (item == 1) continue;
+            item
+        };
+        out <- v
+    };
+    Some(@out)
+}
+def valBrkHoisted(guard: Option Bool): Option Int = {
+    let out = cell 0;
+    for item in [1, 2] {
+        let g = guard?;
+        let v = {
+            match item { _ if (g) -> (), _ -> () };
+            if (item == 1) break;
+            item
+        };
+        out <- v
+    };
+    Some(@out)
+}
+def valContHoisted(guard: Option Bool): Option Int = {
+    let out = cell 0;
+    for item in [1, 2] {
+        let g = guard?;
+        let v = {
+            match item { _ if (g) -> (), _ -> () };
+            if (item == 1) continue;
+            item
+        };
+        out <- v
+    };
+    Some(@out)
+}
+def valMultiGuardAndIf(guard: Option Bool, xs: List Int): Option Int = {
+    let acc = cell 0;
+    let x = 100;
+    for item in xs {
+        let v = {
+            match Some(item) {
+                Some(x) if (guard?) -> if (x == 0) () else (),
+                Some(0) if (guard?) -> (),
+                Some(1) if (guard?) -> (),
+                Some(2) if (guard?) -> (),
+                Some(3) if (guard?) -> (),
+                _ -> (),
+            };
+            if (guard?) { () } else { () };
+            if (item == 2) continue;
+            if (item == 4) break;
+            item + x
+        };
+        acc <- @acc + v
+    };
+    Some(@acc)
+}
+def whileValBrk(guard: Option Bool): Option Int = {
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < 5) {
+        i <- @i + 1;
+        let v = {
+            match @i {
+                1 if (guard?) -> (),
+                2 if (guard?) -> (),
+                3 if (guard?) -> (),
+                4 if (guard?) -> (),
+                _ -> (),
+            };
+            if (@i == 2) continue;
+            if (@i == 4) break;
+            @i * 10
+        };
+        acc <- @acc + v
+    };
+    Some(@acc)
+}
+def main(): Void = match (
+    valBrk(Some(true)),
+    valCont(Some(true)),
+    valBrkHoisted(Some(true)),
+    valContHoisted(Some(true)),
+    valMultiGuardAndIf(Some(false), [1, 2, 3, 4, 5]),
+    valMultiGuardAndIf(None, [1, 2, 3]),
+    whileValBrk(Some(false))
+) {
+    (Some(0), Some(2), Some(0), Some(2), Some(204), None, Some(40)) -> printLn("val_ctrl_ok"),
+    _ -> printLn("val_ctrl_bad"),
+}
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r6_value_ctrl.sdr" -o "$T100_DIR/r6_value_ctrl_o2$EXE_EXT"
+assert_eq "t100_r6_val_ctrl_o2" "val_ctrl_ok" "$("$T100_DIR/r6_value_ctrl_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r6_value_ctrl.sdr" -o "$T100_DIR/r6_value_ctrl_dev$EXE_EXT"
+assert_eq "t100_r6_val_ctrl_dev" "val_ctrl_ok" "$("$T100_DIR/r6_value_ctrl_dev$EXE_EXT")"
+assert_eq "t100_r6_val_ctrl_eval" "val_ctrl_ok" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r6_value_ctrl.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r6_value_ctrl.sdr" -o "$T100_DIR/r6_value_ctrl.mjs"
+    assert_eq "t100_r6_val_ctrl_js" "val_ctrl_ok" "$(node "$T100_DIR/r6_value_ctrl.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r6_value_ctrl.sdr" -o "$T100_DIR/r6_value_ctrl_wgc.wasm"
+    assert_eq "t100_r6_val_ctrl_wasmgc" "val_ctrl_ok" "$(node "$T100_DIR/r6_value_ctrl_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r6_nonexh.sdr" << 'EOF'
+def f(x: Option Int, g: Option Bool): Option Int = match x {
+    None -> Some(3),
+    Some(n) if (g?) -> Some(n),
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r6_nonexhloop.sdr" << 'EOF'
+def f(x: Option Int, g: Option Bool): Option Int = {
+    for _ in [1] {
+        match x { None -> (), Some(n) if (g?) -> () }
+    };
+    Some(0)
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r6_missingwild.sdr" << 'EOF'
+def f(x: Int, g: Option Bool): Option Int = match x { n if (g?) -> Some(n) }
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r6_missingsum.sdr" << 'EOF'
+def f(x: Option Int, g: Option Bool): Option Int = match x { Some(n) if (g?) -> Some(n) }
+def main(): Void = ()
+EOF
+for neg_spec in "r6_nonexh:std.option.Some(_)" "r6_nonexhloop:std.option.Some(_)" "r6_missingwild:missing case: _" "r6_missingsum:missing case: _"; do
+    neg_tag="${neg_spec%%:*}"
+    neg_pat="${neg_spec#*:}"
+    if R6_NEG_OUT=$("$SIDRA_BIN" check --no-project "$T100_DIR/${neg_tag}.sdr" 2>&1); then
+        echo "FAIL [t100_${neg_tag}]: expected non-exhaustive error, got OK"
+        exit 1
+    fi
+    case "$R6_NEG_OUT" in
+        *"$neg_pat"*)
+            echo "PASS [t100_${neg_tag}]: $neg_pat"
+            PASS=$((PASS + 1))
+            ;;
+        *)
+            echo "FAIL [t100_${neg_tag}]: expected '$neg_pat', got: $R6_NEG_OUT"
+            exit 1
+            ;;
+    esac
+done
+
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
 PASS=$((PASS + 1))
 
