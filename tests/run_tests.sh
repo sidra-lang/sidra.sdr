@@ -28823,12 +28823,77 @@ PYEOF
 echo "PASS [p53_safepoint_elision_and_interproc_attrs]: bounded-DAG entry safepoint elision, interprocedural willreturn/memory & %fvs attrs, region-callee guard & freestanding str_eq fallback verified"
 PASS=$((PASS + 1))
 
-# 95. P6.1 Short-Circuit Tail Calls (Native/WasmGC/JS), Core Constant/Branch Folding & !invariant.group Soundness
-T95_DIR="$TMP_DIR/t95_p61"
+# 95. N-ary string concatenation flattening, adjacent literal folding & empty-string elimination (P6.2)
+T95_DIR="$TMP_DIR/t95_str_concat_n"
 mkdir -p "$T95_DIR"
+"$SIDRA_BIN" check tests/str_concat_n.sdr > "$T95_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T95_DIR/check.out"; then
+    echo "FAIL [p62_str_concat_n_check_clean]: unexpected warnings: $(cat "$T95_DIR/check.out")" >&2
+    exit 1
+fi
+"$SIDRA_BIN" -e tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n.ll"
+"$SIDRA_BIN" -g -e tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n_dbg.ll"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --opt=2 --no-cache --runtime "$SIDRA_RUNTIME" tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n_mc$EXE_EXT"
+assert_eq "p62_str_concat_n_o2" "STR_CONCAT_N_OK" "$(SIDRA_GC_HEAP_WORDS=4096 "$T95_DIR/str_concat_n_o2$EXE_EXT")"
+assert_eq "p62_str_concat_n_mc" "STR_CONCAT_N_OK" "$("$T95_DIR/str_concat_n_mc$EXE_EXT")"
+"$PYTHON" - "$T95_DIR/str_concat_n.ll" << 'PYEOF'
+import re, sys
 
-# 95a. Deep short-circuit && / || tail recursion (200,000 elements) across Native (-O2), JS & WasmGC + IR tail call check
-cat > "$T95_DIR/t95_tail_bool.sdr" << 'EOF'
+ir = open(sys.argv[1], encoding="utf-8").read()
+
+def fn_body(name):
+    m = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+    assert m, f"missing function {name}"
+    return m.group(0)
+
+# Adjacent literals "a" + "b" + x + "c" + "d" -> 1 GC alloc, folded "ab" and "cd" constants
+adj = fn_body("foldAdjacent")
+assert adj.count("call ptr @gc_alloc_atomic_uninit(") == 1, f"foldAdjacent expected 1 alloc:\n{adj}"
+assert 'c"ab\\00"' in ir and 'c"cd\\00"' in ir, "expected folded literal constants ab and cd"
+
+# Empty-string identity & all-literal folding -> 0 GC allocs
+for fn in ["emptyIdentityLeft", "emptyIdentityRight", "emptyIdentityBoth", "emptyPair", "foldAllLiterals", "utf8FoldLit"]:
+    body = fn_body(fn)
+    assert body.count("call ptr @gc_alloc_atomic_uninit(") == 0, f"{fn} expected 0 allocs:\n{body}"
+
+# 10-way, 5-way mixed tree, and nested strConcat builtin -> 1 GC alloc each
+for fn in ["concat10Way", "concat5Mixed", "concatViaBuiltin"]:
+    body = fn_body(fn)
+    assert body.count("call ptr @gc_alloc_atomic_uninit(") == 1, f"{fn} expected 1 alloc:\n{body}"
+
+# Scoped 3-way concat -> 0 GC allocs, uses scoped scratch/heap allocation and release
+sc3 = fn_body("scopedConcat3")
+assert sc3.count("call ptr @gc_alloc_atomic_uninit(") == 0, f"scopedConcat3 expected 0 GC allocs:\n{sc3}"
+assert sc3.count("call ptr @sdr_scoped_alloc(") == 1, f"scopedConcat3 expected 1 scoped alloc fallback:\n{sc3}"
+assert sc3.count("call void @sdr_scoped_free(") == 1, f"scopedConcat3 expected 1 scoped free:\n{sc3}"
+
+# Scoped empty-string identity & folded literal -> 0 GC allocs, 0 scoped allocs, 0 frees
+for fn in ["scopedEmptyIdentity", "scopedFoldedLit"]:
+    body = fn_body(fn)
+    assert body.count("call ptr @gc_alloc_atomic_uninit(") == 0, f"{fn} expected 0 GC allocs:\n{body}"
+    assert body.count("call ptr @sdr_scoped_alloc(") == 0, f"{fn} expected 0 scoped allocs:\n{body}"
+    assert body.count("call void @sdr_scoped_free(") == 0, f"{fn} expected 0 scoped frees:\n{body}"
+
+# Escaping empty-string identity on a scoped local MUST copy into GC storage (never return freed/stack-scratch ptr)
+for fn in ["escapeOpLeft", "escapeOpRight", "escapeBuiltinLeft", "escapeBuiltinRight", "escapeNestedScoped"]:
+    body = fn_body(fn)
+    assert body.count("call ptr @gc_alloc_atomic_uninit(") == 1, f"{fn} MUST copy scoped operand to GC:\n{body}"
+    m_gc = re.search(r'(%\w+)\s*=\s*call ptr @gc_alloc_atomic_uninit\(', body)
+    m_ret = re.search(r'ret ptr (%\w+)', body)
+    assert m_gc and m_ret and m_gc.group(1) == m_ret.group(1), f"{fn} MUST return the fresh GC copy, not scoped ptr:\n{body}"
+
+print("OK: P6.2 strConcatN IR invariants verified")
+PYEOF
+echo "PASS [p62_str_concat_n_ir]: N-ary string concat flattening, adjacent literal folding, empty-string identity & scoped concat verified"
+PASS=$((PASS + 1))
+
+# 96. P6.1 Short-Circuit Tail Calls (Native/WasmGC/JS), Core Constant/Branch Folding & !invariant.group Soundness
+T96_DIR="$TMP_DIR/t96_p61"
+mkdir -p "$T96_DIR"
+
+# 96a. Deep short-circuit && / || tail recursion (200,000 elements) across Native (-O2), JS & WasmGC + IR tail call check
+cat > "$T96_DIR/t95_tail_bool.sdr" << 'EOF'
 use std.str.intToStr
 
 def buildList(n: Int, acc: List Int): List Int =
@@ -28862,8 +28927,8 @@ def main() = {
     printLn(intToStr(code))
 }
 EOF
-"$SIDRA_BIN" -e "$T95_DIR/t95_tail_bool.sdr" -o "$T95_DIR/t95_tail_bool.ll"
-"$PYTHON" - "$T95_DIR/t95_tail_bool.ll" << 'PYEOF'
+"$SIDRA_BIN" -e "$T96_DIR/t95_tail_bool.sdr" -o "$T96_DIR/t95_tail_bool.ll"
+"$PYTHON" - "$T96_DIR/t95_tail_bool.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
 for nm in ['allPositive', 'anyNegative']:
@@ -28873,17 +28938,17 @@ for nm in ['allPositive', 'anyNegative']:
     assert re.search(r'tail call i1 @(?:"\$root\.)?' + nm + r'"?\(', body), f"{nm} missing tail call in IR:\n{body}"
 print("OK: &&/|| tail calls verified in LLVM IR")
 PYEOF
-"$SIDRA_BIN" -O2 "$T95_DIR/t95_tail_bool.sdr" -o "$T95_DIR/t95_tail_bool$EXE_EXT"
-assert_eq "p61_tail_bool_native_o2" "31" "$("$T95_DIR/t95_tail_bool$EXE_EXT")"
+"$SIDRA_BIN" -O2 "$T96_DIR/t95_tail_bool.sdr" -o "$T96_DIR/t95_tail_bool$EXE_EXT"
+assert_eq "p61_tail_bool_native_o2" "31" "$("$T96_DIR/t95_tail_bool$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$SIDRA_BIN" --target js "$T95_DIR/t95_tail_bool.sdr" -o "$T95_DIR/t95_tail_bool.mjs"
-    assert_eq "p61_tail_bool_js" "31" "$(node "$T95_DIR/t95_tail_bool.mjs")"
-    "$SIDRA_BIN" --target wasm-gc "$T95_DIR/t95_tail_bool.sdr" -o "$T95_DIR/t95_tail_bool_wgc.wasm"
-    assert_eq "p61_tail_bool_wasmgc" "31" "$(node "$T95_DIR/t95_tail_bool_wgc.mjs")"
+    "$SIDRA_BIN" --target js "$T96_DIR/t95_tail_bool.sdr" -o "$T96_DIR/t95_tail_bool.mjs"
+    assert_eq "p61_tail_bool_js" "31" "$(node "$T96_DIR/t95_tail_bool.mjs")"
+    "$SIDRA_BIN" --target wasm-gc "$T96_DIR/t95_tail_bool.sdr" -o "$T96_DIR/t95_tail_bool_wgc.wasm"
+    assert_eq "p61_tail_bool_wasmgc" "31" "$(node "$T96_DIR/t95_tail_bool_wgc.mjs")"
 fi
 
-# 95b. Core constant folding & dead-branch pruning eliminated BEFORE LLVM IR emission
-cat > "$T95_DIR/t95_const_fold.sdr" << 'EOF'
+# 96b. Core constant folding & dead-branch pruning eliminated BEFORE LLVM IR emission
+cat > "$T96_DIR/t95_const_fold.sdr" << 'EOF'
 use std.str.intToStr
 
 def deadBranchMarker(): Int = {
@@ -28912,8 +28977,8 @@ def main() = {
     printLn(intToStr(computeFolded(5)))
 }
 EOF
-"$SIDRA_BIN" -e "$T95_DIR/t95_const_fold.sdr" -o "$T95_DIR/t95_const_fold.ll"
-"$PYTHON" - "$T95_DIR/t95_const_fold.ll" << 'PYEOF'
+"$SIDRA_BIN" -e "$T96_DIR/t95_const_fold.sdr" -o "$T96_DIR/t95_const_fold.ll"
+"$PYTHON" - "$T96_DIR/t95_const_fold.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
 m = re.search(r'^define internal [^\n]*computeFolded[^\n]*\n(.*?^\})', ir, re.M | re.S)
@@ -28924,11 +28989,11 @@ assert 'deadShortCircuitMarker' not in body, f"deadShortCircuitMarker was NOT pr
 assert 'br i1' not in body, f"expected all constant branches folded away before LLVM IR:\n{body}"
 print("OK: Core constant folding & dead-branch pruning verified before LLVM IR")
 PYEOF
-"$SIDRA_BIN" -O2 "$T95_DIR/t95_const_fold.sdr" -o "$T95_DIR/t95_const_fold$EXE_EXT"
-assert_eq "p61_const_fold_runtime" "91" "$("$T95_DIR/t95_const_fold$EXE_EXT")"
+"$SIDRA_BIN" -O2 "$T96_DIR/t95_const_fold.sdr" -o "$T96_DIR/t95_const_fold$EXE_EXT"
+assert_eq "p61_const_fold_runtime" "91" "$("$T96_DIR/t95_const_fold$EXE_EXT")"
 
-# 95c. !invariant.group soundness under -O2 (fresh heap & stack ADTs, Strings & Arrays in hot loops + -g debug mode)
-cat > "$T95_DIR/t95_inv_group.sdr" << 'EOF'
+# 96c. !invariant.group soundness under -O2 (fresh heap & stack ADTs, Strings & Arrays in hot loops + -g debug mode)
+cat > "$T96_DIR/t95_inv_group.sdr" << 'EOF'
 use std.str.intToStr
 
 data BoxNode {
@@ -28982,8 +29047,8 @@ def main() = {
     printLn(intToStr(@total) + "|" + intToStr(@acc))
 }
 EOF
-"$SIDRA_BIN" -e "$T95_DIR/t95_inv_group.sdr" -o "$T95_DIR/t95_inv_group.ll"
-"$PYTHON" - "$T95_DIR/t95_inv_group.ll" << 'PYEOF'
+"$SIDRA_BIN" -e "$T96_DIR/t95_inv_group.sdr" -o "$T96_DIR/t95_inv_group.ll"
+"$PYTHON" - "$T96_DIR/t95_inv_group.ll" << 'PYEOF'
 import sys
 ir = open(sys.argv[1]).read()
 assert '!0 = !{}' in ir, "missing !0 = !{} metadata node"
@@ -28992,18 +29057,18 @@ inv_loads = sum(1 for ln in ir.splitlines() if '!invariant.group !0' in ln and '
 assert inv_loads >= 5, f"expected >= 5 invariant.group loads, got {inv_loads}"
 print(f"OK: !invariant.group metadata verified ({inv_loads} annotated loads)")
 PYEOF
-"$SIDRA_BIN" -O0 "$T95_DIR/t95_inv_group.sdr" -o "$T95_DIR/t95_inv_group_o0$EXE_EXT"
-"$SIDRA_BIN" -O2 "$T95_DIR/t95_inv_group.sdr" -o "$T95_DIR/t95_inv_group_o2$EXE_EXT"
-"$SIDRA_BIN" -g -O2 "$T95_DIR/t95_inv_group.sdr" -o "$T95_DIR/t95_inv_group_dbg$EXE_EXT"
-OUT_INV_O0="$("$T95_DIR/t95_inv_group_o0$EXE_EXT")"
-OUT_INV_O2="$("$T95_DIR/t95_inv_group_o2$EXE_EXT")"
-OUT_INV_DBG="$("$T95_DIR/t95_inv_group_dbg$EXE_EXT")"
+"$SIDRA_BIN" -O0 "$T96_DIR/t95_inv_group.sdr" -o "$T96_DIR/t95_inv_group_o0$EXE_EXT"
+"$SIDRA_BIN" -O2 "$T96_DIR/t95_inv_group.sdr" -o "$T96_DIR/t95_inv_group_o2$EXE_EXT"
+"$SIDRA_BIN" -g -O2 "$T96_DIR/t95_inv_group.sdr" -o "$T96_DIR/t95_inv_group_dbg$EXE_EXT"
+OUT_INV_O0="$("$T96_DIR/t95_inv_group_o0$EXE_EXT")"
+OUT_INV_O2="$("$T96_DIR/t95_inv_group_o2$EXE_EXT")"
+OUT_INV_DBG="$("$T96_DIR/t95_inv_group_dbg$EXE_EXT")"
 assert_eq "p61_inv_group_o0_vs_o2" "$OUT_INV_O0" "$OUT_INV_O2"
 assert_eq "p61_inv_group_o0_vs_dbg" "$OUT_INV_O0" "$OUT_INV_DBG"
 
-# 95d. Moving-GC soundness: GC-pointer fields in boxed ADTs & closures MUST NOT carry !invariant.group,
+# 96d. Moving-GC soundness: GC-pointer fields in boxed ADTs & closures MUST NOT carry !invariant.group,
 #      while noscan scalar fields & tags DO carry !invariant.group !0; verify under forced evacuating major GC.
-cat > "$T95_DIR/t95_gc_evac_inv.sdr" << 'EOF'
+cat > "$T96_DIR/t95_gc_evac_inv.sdr" << 'EOF'
 use std.str.intToStr
 use sys.gc.trim
 
@@ -29060,9 +29125,9 @@ def main() = {
     printLn(intToStr(@total))
 }
 EOF
-"$SIDRA_BIN" -e "$T95_DIR/t95_gc_evac_inv.sdr" -o "$T95_DIR/t95_gc_evac_inv.ll"
-"$CC" $HOST_CC_TARGET -O2 -S -emit-llvm -Wno-override-module -x ir "$T95_DIR/t95_gc_evac_inv.ll" -o "$T95_DIR/t95_gc_evac_inv_o2.ll"
-"$PYTHON" - "$T95_DIR/t95_gc_evac_inv.ll" "$T95_DIR/t95_gc_evac_inv_o2.ll" << 'PYEOF'
+"$SIDRA_BIN" -e "$T96_DIR/t95_gc_evac_inv.sdr" -o "$T96_DIR/t95_gc_evac_inv.ll"
+"$CC" $HOST_CC_TARGET -O2 -S -emit-llvm -Wno-override-module -x ir "$T96_DIR/t95_gc_evac_inv.ll" -o "$T96_DIR/t95_gc_evac_inv_o2.ll"
+"$PYTHON" - "$T96_DIR/t95_gc_evac_inv.ll" "$T96_DIR/t95_gc_evac_inv_o2.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
 ir_o2 = open(sys.argv[2]).read()
@@ -29087,20 +29152,20 @@ after_trim = m_o2.group(1).split("\n}", 1)[0]
 assert 'load ptr,' in after_trim, f"-O2 IR must reload GC-pointer field after @gc_trim():\n{after_trim}"
 print("OK: GC-pointer fields omit !invariant.group, noscan fields & tags retain it, and -O2 reloads ptr after gc_trim")
 PYEOF
-"$SIDRA_BIN" -O0 "$T95_DIR/t95_gc_evac_inv.sdr" -o "$T95_DIR/t95_gc_evac_inv_o0$EXE_EXT"
-"$SIDRA_BIN" -O2 "$T95_DIR/t95_gc_evac_inv.sdr" -o "$T95_DIR/t95_gc_evac_inv_o2$EXE_EXT"
-OUT_EVAC_O0="$(SIDRA_GC_HEAP_WORDS=4096 "$T95_DIR/t95_gc_evac_inv_o0$EXE_EXT")"
-OUT_EVAC_O2="$(SIDRA_GC_HEAP_WORDS=4096 "$T95_DIR/t95_gc_evac_inv_o2$EXE_EXT")"
+"$SIDRA_BIN" -O0 "$T96_DIR/t95_gc_evac_inv.sdr" -o "$T96_DIR/t95_gc_evac_inv_o0$EXE_EXT"
+"$SIDRA_BIN" -O2 "$T96_DIR/t95_gc_evac_inv.sdr" -o "$T96_DIR/t95_gc_evac_inv_o2$EXE_EXT"
+OUT_EVAC_O0="$(SIDRA_GC_HEAP_WORDS=4096 "$T96_DIR/t95_gc_evac_inv_o0$EXE_EXT")"
+OUT_EVAC_O2="$(SIDRA_GC_HEAP_WORDS=4096 "$T96_DIR/t95_gc_evac_inv_o2$EXE_EXT")"
 assert_eq "p61_gc_evac_inv_o0_vs_o2" "$OUT_EVAC_O0" "$OUT_EVAC_O2"
 
-# 95e. Freestanding LitStr == / != MUST NOT be constant-folded (must preserve custom sdr_str_cmp_len)
-cat > "$T95_DIR/t95_str_lit_probe.c" << 'EOF'
+# 96e. Freestanding LitStr == / != MUST NOT be constant-folded (must preserve custom sdr_str_cmp_len)
+cat > "$T96_DIR/t95_str_lit_probe.c" << 'EOF'
 #include <stdio.h>
 #include <stdint.h>
 extern int64_t p61_str_lit_probe(void);
 int main(void) { printf("%lld\n", (long long)p61_str_lit_probe()); return 0; }
 EOF
-cat > "$T95_DIR/t95_str_lit_free.sdr" << 'EOF'
+cat > "$T96_DIR/t95_str_lit_free.sdr" << 'EOF'
 extern "memcmp" def cMemcmp(a: Ptr, b: Ptr, n: Int): Int32
 pub extern "keep_memcmp" def keepMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = cMemcmp(a, b, n)
 pub extern "sdr_str_cmp_len" def cmp(a: Ptr, b: Ptr): Int32 = {
@@ -29115,9 +29180,9 @@ pub extern "p61_str_lit_probe" def runProbe(): Int = {
     @n
 }
 EOF
-"$SIDRA_BIN" --freestanding -e "$T95_DIR/t95_str_lit_free.sdr" -o "$T95_DIR/t95_str_lit_free.ll"
-"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T95_DIR/t95_str_lit_free.ll" -x c "$T95_DIR/t95_str_lit_probe.c" -o "$T95_DIR/t95_str_lit_free$EXE_EXT"
-assert_eq "p61_freestanding_str_lit_not_folded" "2" "$("$T95_DIR/t95_str_lit_free$EXE_EXT")"
+"$SIDRA_BIN" --freestanding -e "$T96_DIR/t95_str_lit_free.sdr" -o "$T96_DIR/t95_str_lit_free.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T96_DIR/t95_str_lit_free.ll" -x c "$T96_DIR/t95_str_lit_probe.c" -o "$T96_DIR/t95_str_lit_free$EXE_EXT"
+assert_eq "p61_freestanding_str_lit_not_folded" "2" "$("$T96_DIR/t95_str_lit_free$EXE_EXT")"
 
 echo "PASS [p61_tail_const_inv]: short-circuit &&/|| tail calls (Native/JS/WasmGC), Core constant/branch folding, moving-GC !invariant.group soundness & freestanding LitStr preservation verified"
 PASS=$((PASS + 1))
