@@ -32416,6 +32416,180 @@ for neg_spec in "r6_nonexh:std.option.Some(_)" "r6_nonexhloop:std.option.Some(_)
     esac
 done
 
+cat > "$T100_DIR/r7_pos.sdr" << 'EOF'
+use std.str.intToStr
+data R7A { R7A0 }
+data R7B { R7B0 }
+data R7E { R7EA, R7EB }
+instance From R7A R7E { def from(e: R7A): R7E = { printLn("fromA"); R7EA } }
+instance From R7B R7E { def from(e: R7B): R7E = { printLn("fromB"); R7EB } }
+
+def mark(log: Cell String, s: String, r: Result Bool a): Result Bool a = { log <- @log + s; r }
+def testErrors(log: Cell String, a: Result Bool R7A, b: Result Bool R7B): Result Int R7E = {
+    let total = cell 0;
+    for i in [1, 2, 3, 4] {
+        let v = {
+            if (i == 1) {
+                let _ = mark(log, "A", a)?;
+                log <- @log + "a"
+            } else { let _ = mark(log, "B", b)?; log <- @log + "b" };
+            match i {
+                2 if (mark(log, "G", a)?) -> continue,
+                4 -> break,
+                _ -> (),
+            };
+            i
+        };
+        total <- @total + v
+    };
+    Ok(@total)
+}
+def showErr(a: Result Bool R7A, b: Result Bool R7B): Void = {
+    let log = cell "";
+    let r = testErrors(log, a, b);
+    printLn(match r { Ok(v) -> intToStr(v), Err(R7EA) -> "EA", Err(R7EB) -> "EB" } + "|" + @log)
+}
+def iterJump(g: Option Bool): Option Int = {
+    let n = cell 0;
+    for i in [1, 2, 3] {
+        let v = {
+            match i { _ if (g?) -> (), _ -> () };
+            for j in { if (i == 2) continue; [10] } { n <- @n + j };
+            i
+        };
+        n <- @n + v
+    };
+    Some(@n)
+}
+def walkLambdaOnlyFor(): Void = for n in [1, 2] {
+    let plus = (v: Option Int) -> Some(v? + 1);
+    match plus(Some(n)) { Some(k) -> printLn(intToStr(k)), None -> () }
+}
+def walkLambdaOnlyForCtrl(): Void = {
+    for n in [1, 2] {
+        let plus = (v: Option Int) -> Some(v? + 1);
+        match plus(Some(n)) { Some(k) -> printLn(intToStr(k)), None -> () }
+    };
+    ()
+}
+def walkLambdaOnlyWhile(): Void = {
+    let i = cell 0;
+    while (@i < 2) {
+        i <- @i + 1;
+        let plus = (v: Option Int) -> Some(v? + 10);
+        match plus(Some(@i)) { Some(k) -> printLn(intToStr(k)), None -> () }
+    }
+}
+def main(): Void = {
+    walkLambdaOnlyFor();
+    walkLambdaOnlyForCtrl();
+    walkLambdaOnlyWhile();
+    showErr(Ok(true), Ok(true));
+    showErr(Err(R7A0), Ok(true));
+    showErr(Ok(true), Err(R7B0));
+    match iterJump(Some(true)) { Some(n) -> printLn(intToStr(n)), None -> () }
+}
+EOF
+R7_POS_EXP="2
+3
+2
+3
+11
+12
+4|AaBbGBbBb
+fromA
+EA|A
+fromB
+EB|AaB
+24"
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r7_pos.sdr" -o "$T100_DIR/r7_pos_o2$EXE_EXT"
+assert_eq "t100_r7_pos_o2" "$R7_POS_EXP" "$("$T100_DIR/r7_pos_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r7_pos.sdr" -o "$T100_DIR/r7_pos_dev$EXE_EXT"
+assert_eq "t100_r7_pos_dev" "$R7_POS_EXP" "$("$T100_DIR/r7_pos_dev$EXE_EXT")"
+assert_eq "t100_r7_pos_eval" "$R7_POS_EXP" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r7_pos.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r7_pos.sdr" -o "$T100_DIR/r7_pos.mjs"
+    assert_eq "t100_r7_pos_js" "$R7_POS_EXP" "$(node "$T100_DIR/r7_pos.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r7_pos.sdr" -o "$T100_DIR/r7_pos_wgc.wasm"
+    assert_eq "t100_r7_pos_wasmgc" "$R7_POS_EXP" "$(node "$T100_DIR/r7_pos_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r7_unused.sdr" << 'EOF'
+def select(g: Result Bool String): Result Int String = {
+    if (g?) Ok(7) else Err("branch error");
+    ()
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r7_unusedmatch.sdr" << 'EOF'
+def select(g: Result Bool String): Result Int String = {
+    match g? { true -> Ok(7), false -> Err("branch error") };
+    ()
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r7_unitif.sdr" << 'EOF'
+def pick(b: Bool): Int = {
+    if (b) { let f = (o: Option Int) -> Some(o?); 7 } else 9;
+    ()
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r7_unitmatch.sdr" << 'EOF'
+def pick(b: Bool): Int = {
+    match b { true -> { let f = (o: Option Int) -> Some(o?); 7 }, false -> 9 };
+    ()
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r7_unitifcontrol.sdr" << 'EOF'
+def pick(b: Bool): Int = {
+    if (b) { let f = (o: Option Int) -> o; 7 } else 9;
+    ()
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r7_spec.sdr" << 'EOF'
+def f(g: Option Bool, b: Bool): Option Int = {
+    if (b) { for _ in [1] invariant (g?) { () } };
+    Some(1)
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r7_spec_while.sdr" << 'EOF'
+def f(g: Option Bool, b: Bool): Option Int = {
+    if (b) { while (false) invariant (g?) { () } };
+    Some(1)
+}
+def main(): Void = ()
+EOF
+for neg7_spec in \
+    "r7_unused:unused 'Result' value" \
+    "r7_unusedmatch:unused 'Result' value" \
+    "r7_unitif:has type \`Int\`, expected \`Void\`" \
+    "r7_unitmatch:has type \`Int\`, expected \`Void\`" \
+    "r7_unitifcontrol:has type \`Int\`, expected \`Void\`" \
+    "r7_spec:error[Contract error]: '?' operator is not allowed inside contract clauses" \
+    "r7_spec_while:error[Contract error]: '?' operator is not allowed inside contract clauses"
+do
+    neg7_tag="${neg7_spec%%:*}"
+    neg7_pat="${neg7_spec#*:}"
+    if R7_NEG_OUT=$("$SIDRA_BIN" check --no-project "$T100_DIR/${neg7_tag}.sdr" 2>&1); then
+        echo "FAIL [t100_${neg7_tag}]: expected error, got OK"
+        exit 1
+    fi
+    case "$R7_NEG_OUT" in
+        *"$neg7_pat"*)
+            echo "PASS [t100_${neg7_tag}]: $neg7_pat"
+            PASS=$((PASS + 1))
+            ;;
+        *)
+            echo "FAIL [t100_${neg7_tag}]: expected '$neg7_pat', got: $R7_NEG_OUT"
+            exit 1
+            ;;
+    esac
+done
+
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
 PASS=$((PASS + 1))
 
