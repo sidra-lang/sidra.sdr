@@ -4010,6 +4010,7 @@ def main() -> int:
     test_d1_param_pat_verify(sidra, z3_bin)
     test_stage1b_builtin_verify_collision(sidra, z3_bin)
     test_freestanding_runtime_verify(sidra, z3_bin, repo_root)
+    test_ergonomics_break_invariant_soundness(sidra, z3_bin)
 
     return 0
 
@@ -4637,6 +4638,294 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
         f"PASS [freestanding_runtime_verify]: runtime.sdr ({p_rt['functions']} fns, {p_rt['proved']} VCs) "
         f"& sys_fs.sdr ({p_fs['functions']} fns, {p_fs['proved']} VCs) proved + unsigned/UInt16 negative & isolation checks"
     )
+
+
+def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
+    """PR #187 R1 regression: `break` reaches post-loop code so `invariant` MUST be preserved on `break`, while valid `break`/`?` verify."""
+    with tempfile.TemporaryDirectory(prefix="sidra_r1_break_inv_") as td:
+        tmp = Path(td)
+        # Repro proof.sdr: x <- 1; break breaks invariant (@x == 0) and must NOT prove ensures r -> r == 0.
+        bad_brk = tmp / "proof.sdr"
+        bad_brk.write_text(
+            "use std.str.intToStr\n"
+            "verified def observe(): Int\n"
+            "    ensures r -> r == 0\n"
+            "= {\n"
+            "    let x = cell 0;\n"
+            "    while (@x == 0) invariant (@x == 0) {\n"
+            "        x <- 1;\n"
+            "        break\n"
+            "    };\n"
+            "    @x\n"
+            "}\n"
+            "def main(): Void = printLn(intToStr(observe()))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bad = subprocess.run(
+            [sidra, "verify", "--no-project", "--solver", z3_bin, str(bad_brk)],
+            capture_output=True, text=True,
+        )
+        assert r_bad.returncode != 0 and "invariant" in (r_bad.stdout + r_bad.stderr), (
+            f"expected break violating invariant to be rejected:\n{r_bad.stdout}\n{r_bad.stderr}"
+        )
+
+        # Valid break loop where invariant holds on break path & decreases holds on back-edge.
+        ok_brk = tmp / "valid_break_verify.sdr"
+        ok_brk.write_text(
+            "verified def validBreak(stop: Bool): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= {\n"
+            "    let x = cell 0;\n"
+            "    while (@x < 10) invariant (@x >= 0) decreases (10 - @x) {\n"
+            "        if (stop) break;\n"
+            "        x <- @x + 1\n"
+            "    };\n"
+            "    @x\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ok = subprocess.run(
+            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(ok_brk)],
+            capture_output=True, text=True,
+        )
+        assert r_ok.returncode == 0, f"validBreak verify failed:\n{r_ok.stdout}\n{r_ok.stderr}"
+
+        # PR #187 R2 regression: `while ({ if (b) break; @i >= 0 }) decreases (@i)` must evaluate
+        # the original condition BEFORE checking `decreases >= 0` (0 iterations when i = -1).
+        vc_cond = tmp / "verifiedcond.sdr"
+        vc_cond.write_text(
+            "verified def loop(b: Bool): Void = {\n"
+            "    let i = cell (-1);\n"
+            "    while ({ if (b) break; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
+            "}\n"
+            "verified def loopControl(b: Bool): Void = {\n"
+            "    let i = cell (-1);\n"
+            "    while ({ @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
+            "}\n"
+            "def main(): Void = { loop(false); loopControl(false) }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_vc = subprocess.run(
+            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(vc_cond)],
+            capture_output=True, text=True,
+        )
+        assert r_vc.returncode == 0, f"verifiedcond verify failed:\n{r_vc.stdout}\n{r_vc.stderr}"
+
+        # PR #187 R3 regressions:
+        # 1. gate.sdr: cond sets i <- 2 and returns true, body sets i <- 3; decreases must fail (2 -> 3)
+        gate_bad = tmp / "r3_gate.sdr"
+        gate_bad.write_text(
+            "verified def run(): Void = {\n"
+            "    let i = cell 4;\n"
+            "    while ({ if (@i < 0) continue; if (@i > 1) { i <- @i - 2; true } else false })\n"
+            "        invariant (@i >= 0 && @i <= 4)\n"
+            "        decreases (@i) { i <- @i + 1 }\n"
+            "}\n"
+            "def main(): Void = run()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_gate = subprocess.run(
+            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(gate_bad)],
+            capture_output=True, text=True,
+        )
+        assert r_gate.returncode != 0 and "decreases" in (r_gate.stdout + r_gate.stderr), (
+            f"r3_gate must fail decreases check (2 -> 3), got:\n{r_gate.stdout}\n{r_gate.stderr}"
+        )
+
+        # 2. gatezero.sdr & contexit.sdr: decreases is only checked when cond evaluates to true (not continue/false)
+        gate_zero = tmp / "r3_gatezero.sdr"
+        gate_zero.write_text(
+            "verified def run(b: Bool): Void\n"
+            "    requires !b\n"
+            "= {\n"
+            "    let i = cell (-1);\n"
+            "    while ({ if (b) continue; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
+            "}\n"
+            "def main(): Void = run(false)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_gz = subprocess.run(
+            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(gate_zero)],
+            capture_output=True, text=True,
+        )
+        assert r_gz.returncode == 0, f"r3_gatezero verify failed:\n{r_gz.stdout}\n{r_gz.stderr}"
+
+        cont_exit = tmp / "r3_contexit.sdr"
+        cont_exit.write_text(
+            "verified def run(): Int = {\n"
+            "    let i = cell 0;\n"
+            "    while ({ if (@i < 2) { i <- @i + 1; continue }; false })\n"
+            "        invariant (@i >= 0 && @i <= 2) decreases (0) { () };\n"
+            "    @i\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ce = subprocess.run(
+            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(cont_exit)],
+            capture_output=True, text=True,
+        )
+        assert r_ce.returncode == 0, f"r3_contexit verify failed:\n{r_ce.stdout}\n{r_ce.stderr}"
+
+        # 3. invhead.sdr & invheadcont.sdr: both must identically reject invariant after x <- 1; break in cond,
+        # and a valid cond-break keeping invariant must still verify with post-loop ensures.
+        for tag, cond_src in [
+            ("r3_invhead", "{ x <- 1; break; true }"),
+            ("r3_invheadcont", "{ if (b) continue; x <- 1; break; true }"),
+        ]:
+            ih_p = tmp / f"{tag}.sdr"
+            ih_p.write_text(
+                "verified def run(b: Bool): Int\n"
+                "    requires !b\n"
+                "= {\n"
+                "    let x = cell 0;\n"
+                f"    while ({cond_src}) invariant (@x == 0) {{ () }};\n"
+                "    @x\n"
+                "}\n"
+                "def main(): Void = ()\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_ih = subprocess.run(
+                [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(ih_p)],
+                capture_output=True, text=True,
+            )
+            assert r_ih.returncode != 0 and "invariant" in (r_ih.stdout + r_ih.stderr), (
+                f"{tag} must fail invariant check, got:\n{r_ih.stdout}\n{r_ih.stderr}"
+            )
+
+        ih_ok = tmp / "r3_invhead_ok.sdr"
+        ih_ok.write_text(
+            "verified def run(b: Bool): Int\n"
+            "    requires !b\n"
+            "    ensures r -> r == 0\n"
+            "= {\n"
+            "    let x = cell 0;\n"
+            "    while ({ if (b) continue; break; true }) invariant (@x == 0) { x <- 1 };\n"
+            "    @x\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ih_ok = subprocess.run(
+            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(ih_ok)],
+            capture_output=True, text=True,
+        )
+        assert r_ih_ok.returncode == 0, f"r3_invhead_ok verify failed:\n{r_ih_ok.stdout}\n{r_ih_ok.stderr}"
+
+        # PR #187 R4 regressions:
+        # 1. measureproof vs measurecontrol: synthetic `.sdr_dec_*` must not shadow user `__sdr_dec_2`
+        for tag, vname in [("r4_measureproof", "__sdr_dec_2"), ("r4_measurecontrol", "ordinary")]:
+            mp = tmp / f"{tag}.sdr"
+            mp.write_text(
+                "verified def score(): Int\n"
+                "    ensures r -> r == 1\n"
+                "= {\n"
+                f"    let {vname} = 90;\n"
+                "    let out = cell 1;\n"
+                "    let i = cell 1;\n"
+                "    while ({ if (@i < 0) break; @i > 0 })\n"
+                "        invariant (@out == 1 && @i >= 0 && @i <= 1)\n"
+                "        decreases (@i) {\n"
+                f"            out <- {vname};\n"
+                "            i <- @i - 1\n"
+                "        };\n"
+                "    @out\n"
+                "}\n"
+                "def main(): Void = ()\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_mp = subprocess.run(
+                [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(mp)],
+                capture_output=True, text=True,
+            )
+            assert r_mp.returncode != 0 and "invariant" in (r_mp.stdout + r_mp.stderr), (
+                f"{tag} must reject invariant violation (out <- 90), got:\n{r_mp.stdout}\n{r_mp.stderr}"
+            )
+
+        # 2. normalfalse vs falsecontrol: natural `cond == false` exit must NOT trigger invariant failure
+        for tag, cond_src in [
+            ("r4_normalfalse", "{ if (b) break; x <- 1; false }"),
+            ("r4_falsecontrol", "{ x <- 1; false }"),
+        ]:
+            nf = tmp / f"{tag}.sdr"
+            nf.write_text(
+                "verified def run(b: Bool): Int\n"
+                "    requires !b\n"
+                "    ensures r -> r == 1\n"
+                "= {\n"
+                "    let x = cell 0;\n"
+                f"    while ({cond_src}) invariant (@x == 0) {{ () }};\n"
+                "    @x\n"
+                "}\n"
+                "def main(): Void = ()\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_nf = subprocess.run(
+                [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(nf)],
+                capture_output=True, text=True,
+            )
+            assert r_nf.returncode == 0, f"{tag} verify failed:\n{r_nf.stdout}\n{r_nf.stderr}"
+
+        # PR #187 R5 regressions: `$gs$inv_brk`, `$gs$dec_nonneg`, `$gs$dec_step` must NOT trigger
+        # opaque havoc on unrelated outer `Cell` bindings (`frame.sdr`, `framemeasure.sdr`, & controls).
+        for tag, body_hdr, loop_hdr in [
+            ("r5_frame", "", "while ({ if (b) break; false }) invariant (true) { () }"),
+            ("r5_framecontrol", "", "while ({ if (b) break; false }) { () }"),
+            ("r5_framemeasure", "    requires !b\n", "while ({ if (b) continue; false }) invariant (true) decreases (0) { () }"),
+            ("r5_framemeasurenodec", "    requires !b\n", "while ({ if (b) continue; false }) invariant (true) { () }"),
+        ]:
+            fp = tmp / f"{tag}.sdr"
+            fp.write_text(
+                "verified def savedFn(b: Bool): Int\n"
+                f"{body_hdr}"
+                "    ensures r -> r == 42\n"
+                "= {\n"
+                "    let saved = cell 42;\n"
+                f"    {loop_hdr};\n"
+                "    @saved\n"
+                "}\n"
+                "def main(): Void = ()\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_fp = subprocess.run(
+                [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(fp)],
+                capture_output=True, text=True,
+            )
+            assert r_fp.returncode == 0, f"{tag} verify failed:\n{r_fp.stdout}\n{r_fp.stderr}"
+
+        # PR #187 R6 negative control: when a tracked Cell IS modified inside loop condition,
+        # stale postcondition must still be rejected (`framewrite.sdr`).
+        fw = tmp / "r6_framewrite.sdr"
+        fw.write_text(
+            "verified def savedWrite(b: Bool): Int\n"
+            "    ensures r -> r == 42\n"
+            "= {\n"
+            "    let s = cell 42;\n"
+            "    while ({ if (b) { s <- 41; break }; false }) invariant (true) { () };\n"
+            "    @s\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_fw = subprocess.run(
+            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(fw)],
+            capture_output=True, text=True,
+        )
+        assert r_fw.returncode != 0, f"r6_framewrite unexpectedly passed verify:\n{r_fw.stdout}\n{r_fw.stderr}"
+    print("PASS [ergonomics_break_invariant_soundness]: break/cond-break/continue invariant & decreases soundness verified")
 
 
 if __name__ == "__main__":

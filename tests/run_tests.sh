@@ -30820,5 +30820,1778 @@ PYEOF
 echo "PASS [p65_trmc]: TRMC verified across Native (-O2 & --dev 512KiB), JS, WasmGC, evacuating GC, and LLVM IR invariants"
 PASS=$((PASS + 1))
 
+# ============================================================================
+# 101. Ergonomics: Record Update (`..base`), `?` Auto `From`, `for ... in ...` + `break`/`continue`
+# ============================================================================
+T100_DIR="$TMP_DIR/t100_ergonomics"
+mkdir -p "$T100_DIR"
+
+# 100a. Comprehensive positive integration across native O2, --dev, --contracts=check, eval, js, wasm-gc
+mkdir -p "$T100_DIR/pos_pkg/src"
+cat > "$T100_DIR/pos_pkg/src/types.sdr" << 'EOF'
+pub data Rec {
+    a: Int,
+    b: Int,
+    tag: String,
+}
+
+pub data Pair a b {
+    fst: a,
+    snd: b,
+}
+
+pub extern data ExtPt {
+    x: Int32,
+    y: Int32,
+}
+
+pub opaque data Secret {
+    val: Int,
+}
+
+pub def mkSecret(v: Int): Secret = Secret { val: v }
+pub def getSecret(s: Secret): Int = s.val
+
+pub data CombatErr { Miss(String) }
+pub data ParseErr { BadNum(String) }
+pub data GameErr {
+    FromCombat(String),
+    FromParse(String),
+    Fatal(String),
+}
+
+instance From CombatErr GameErr {
+    def from(e: CombatErr): GameErr = match e {
+        Miss(m) -> FromCombat(m),
+    }
+}
+
+instance From ParseErr GameErr {
+    def from(e: ParseErr): GameErr = match e {
+        BadNum(m) -> FromParse(m),
+    }
+}
+EOF
+
+cat > "$T100_DIR/pos_pkg/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use std.vec.{Vec, vecNew, vecPush, vecLen}
+use std.bytes.{Bytes, bytesNew, bytesPushByte}
+use types.{
+    Rec, Pair, ExtPt, Secret, mkSecret, getSecret,
+    CombatErr, Miss, ParseErr, BadNum, GameErr, FromCombat, FromParse, Fatal
+}
+
+// Contextual keyword `in` remains valid as function/param/field/loop-var identifier
+def in(x: Int): Int = x + 1
+
+def stepCombat(okFlag: Bool, v: Int): Result Int CombatErr =
+    if (okFlag) Ok(v) else Err(Miss("whiff"))
+
+def stepParse(okFlag: Bool, v: Int): Result Int ParseErr =
+    if (okFlag) Ok(v) else Err(BadNum("nan"))
+
+def baseRecordLog(log: Cell String, r: Rec): Result Rec ParseErr = {
+    log <- @log + "B";
+    Ok(r)
+}
+
+def fieldStepLog(log: Cell String, tag: String, fail: Bool, v: Int): Result Int CombatErr = {
+    log <- @log + tag;
+    if (fail) Err(Miss(tag)) else Ok(v)
+}
+
+def updateEvalOrderAndTry(log: Cell String, r0: Rec, failA: Bool, failB: Bool): Result Rec GameErr = {
+    // base must evaluate strictly once, then `b` then `a` in source order (not decl order `a, b`)
+    let res = Rec {
+        ..baseRecordLog(log, r0)?,
+        b: fieldStepLog(log, "1", failB, 20)?,
+        a: fieldStepLog(log, "2", failA, 10)?,
+    };
+    Ok(res)
+}
+
+def sameErrNoAmbig(xs: List (Result Int CombatErr)): Result Int CombatErr = {
+    let acc = cell 0;
+    for item in xs {
+        let v = item?;
+        acc <- @acc + v
+    };
+    Ok(@acc)
+}
+
+def runPipeline(items: List Rec, stopAt: Int, abortAt: Int): Result Int GameErr = {
+    let total = cell 0;
+    for r in items {
+        let updated = Rec {
+            ..r,
+            a: stepCombat(r.a != abortAt, r.a + 1)?,
+            tag: r.tag + "!",
+        };
+        if (updated.a % 2 == 0) continue;
+        if (updated.a > stopAt) break;
+        let bonus = stepParse(true, updated.a)?;
+        total <- @total + bonus
+    };
+    Ok(@total)
+}
+
+def sumAllContainers(): String = {
+    // 1. List with tuple & record destructuring, wildcard, break/continue
+    let listAcc = cell 0;
+    for Pair { fst: x, snd: y } in [Pair { fst: 1, snd: 2 }, Pair { fst: 3, snd: 4 }, Pair { fst: 5, snd: 6 }] {
+        if (x == 3) continue;
+        if (x == 5) break;
+        listAcc <- @listAcc + x + y
+    };
+
+    // 2. Vec with `continue` (must advance index!) & `in` as loop binder
+    let v = vecNew();
+    vecPush(v, 10);
+    vecPush(v, 20);
+    vecPush(v, 30);
+    vecPush(v, 40);
+    let vecAcc = cell 0;
+    for in in v {
+        let skip = {
+            if (in == 20) continue;
+            in
+        };
+        if (skip == 40) break;
+        vecAcc <- @vecAcc + skip
+    };
+
+    // 3. MutArray & ImmArray with tuple pattern
+    let ma: MutArray (Int, Int) = arrayNew(3, (0, 0));
+    arraySet(ma, 0, (1, 10));
+    arraySet(ma, 1, (2, 20));
+    arraySet(ma, 2, (3, 30));
+    let mutAcc = cell 0;
+    for (k, val) in ma {
+        if (k == 2) continue;
+        mutAcc <- @mutAcc + k + val
+    };
+    let ia = arrayFreeze(ma);
+    let immAcc = cell 0;
+    for (_, val) in ia {
+        if (val == 30) break;
+        immAcc <- @immAcc + val
+    };
+
+    // 4. Bytes iteration + while break/continue + nested loops
+    let bs = bytesNew();
+    bytesPushByte(bs, 65);
+    bytesPushByte(bs, 66);
+    bytesPushByte(bs, 250);
+    let byteAcc = cell 0;
+    for byt in bs {
+        if (byt == 66) continue;
+        byteAcc <- @byteAcc + byt
+    };
+
+    let nestedAcc = cell 0;
+    let outerI = cell 0;
+    while (@outerI < 3) {
+        outerI <- @outerI + 1;
+        if (@outerI == 2) continue;
+        for inner in [1, 2, 3, 4] {
+            if (inner == 2) continue;
+            if (inner == 4) break;
+            nestedAcc <- @nestedAcc + @outerI * 10 + inner
+        }
+    };
+
+    intToStr(@listAcc) + "|" + intToStr(@vecAcc) + "|" + intToStr(@mutAcc)
+        + "|" + intToStr(@immAcc) + "|" + intToStr(@byteAcc) + "|" + intToStr(@nestedAcc)
+}
+
+def main(): Void = {
+    let baseRec = Rec { a: 1, b: 2, tag: "ok" };
+    let genericUpd = Pair { ..Pair { fst: 10, snd: "hi" }, snd: "bye", };
+    let extUpd = ExtPt { ..ExtPt { x: intToI32(3), y: intToI32(4) }, y: intToI32(9) };
+    let log1 = cell "";
+    let r1 = updateEvalOrderAndTry(log1, baseRec, false, false);
+    let log2 = cell "";
+    let r2 = updateEvalOrderAndTry(log2, baseRec, false, true);
+    let rSame = sameErrNoAmbig([Ok(4), Ok(5)]);
+    let pipeOk = runPipeline([Rec { a: 0, b: 0, tag: "a" }, Rec { a: 1, b: 0, tag: "b" }, Rec { a: 2, b: 0, tag: "c" }, Rec { a: 6, b: 0, tag: "d" }], 5, 99);
+    let pipeErr = runPipeline([Rec { a: 0, b: 0, tag: "a" }, Rec { a: 99, b: 0, tag: "boom" }, Rec { a: 2, b: 0, tag: "c" }], 5, 99);
+    // Unannotated lambda `?` must not introduce From ambiguity
+    let lam = x -> Ok(x? + 1);
+    let lamVal = match lam(Ok(41)) { Ok(v) -> v, Err(_) -> -1 };
+    let s1 = match r1 {
+        Ok(r) -> intToStr(r.a) + "," + intToStr(r.b) + "," + @log1,
+        Err(_) -> "bad",
+    };
+    let s2 = match r2 {
+        Ok(_) -> "bad",
+        Err(FromCombat(m)) -> m + ":" + @log2,
+        Err(_) -> "other",
+    };
+    let sPipeOk = match pipeOk { Ok(v) -> intToStr(v), Err(_) -> "err" };
+    let sPipeErr = match pipeErr { Err(FromCombat(m)) -> m, _ -> "other" };
+    let sSame = match rSame { Ok(v) -> intToStr(v), Err(_) -> "err" };
+    let sec = mkSecret(in(6));
+    printLn(
+        genericUpd.snd + "|" + intToStr(i32ToInt(extUpd.x)) + "," + intToStr(i32ToInt(extUpd.y))
+        + "|" + s1 + "|" + s2 + "|" + sSame + "|" + sPipeOk + "|" + sPipeErr
+        + "|" + intToStr(lamVal) + "|" + intToStr(getSecret(sec))
+        + "|" + sumAllContainers()
+    )
+}
+EOF
+
+T100_EXPECTED="bye|3,9|10,20,B12|1:B1|9|4|whiff|42|7|3|40|44|30|315|88"
+"$SIDRA_BIN" -O2 --src-root "$T100_DIR/pos_pkg/src" --runtime "$SIDRA_RUNTIME" "$T100_DIR/pos_pkg/src/main.sdr" -o "$T100_DIR/t100_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --src-root "$T100_DIR/pos_pkg/src" --runtime "$SIDRA_RUNTIME" "$T100_DIR/pos_pkg/src/main.sdr" -o "$T100_DIR/t100_dev$EXE_EXT"
+"$SIDRA_BIN" --contracts=check --src-root "$T100_DIR/pos_pkg/src" --runtime "$SIDRA_RUNTIME" "$T100_DIR/pos_pkg/src/main.sdr" -o "$T100_DIR/t100_chk$EXE_EXT"
+assert_eq "t100_ergonomics_native_o2" "$T100_EXPECTED" "$("$T100_DIR/t100_o2$EXE_EXT")"
+assert_eq "t100_ergonomics_native_dev" "$T100_EXPECTED" "$("$T100_DIR/t100_dev$EXE_EXT")"
+assert_eq "t100_ergonomics_native_contracts_check" "$T100_EXPECTED" "$("$T100_DIR/t100_chk$EXE_EXT")"
+assert_eq "t100_ergonomics_eval" "$T100_EXPECTED" "$("$SIDRA_BIN" eval --src-root "$T100_DIR/pos_pkg/src" - < "$T100_DIR/pos_pkg/src/main.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --src-root "$T100_DIR/pos_pkg/src" --target js "$T100_DIR/pos_pkg/src/main.sdr" -o "$T100_DIR/t100_js.mjs"
+    assert_eq "t100_ergonomics_js" "$T100_EXPECTED" "$(node "$T100_DIR/t100_js.mjs")"
+    "$SIDRA_BIN" --src-root "$T100_DIR/pos_pkg/src" --target wasm-gc "$T100_DIR/pos_pkg/src/main.sdr" -o "$T100_DIR/t100_wgc.wasm"
+    assert_eq "t100_ergonomics_wasmgc" "$T100_EXPECTED" "$(node "$T100_DIR/t100_wgc.mjs")"
+fi
+
+# 100b. Script-mode `?` inside `for` loop (both Result & Option fallback) + eval + fmt --check + repl
+cat > "$T100_DIR/t100_script_opt.sdr" << 'EOF'
+use std.str.intToStr
+let sum = cell 0
+for x in [Some(3), Some(4), Some(5)] {
+    let v = x?;
+    if (v == 4) continue;
+    sum <- @sum + v
+}
+printLn(intToStr(@sum))
+EOF
+assert_eq "t100_script_for_opt_eval" "8" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/t100_script_opt.sdr")"
+
+"$SIDRA_BIN" fmt --write "$T100_DIR/pos_pkg/src/main.sdr"
+"$SIDRA_BIN" fmt --check "$T100_DIR/pos_pkg/src/main.sdr"
+"$SIDRA_BIN" check --src-root "$T100_DIR/pos_pkg/src" "$T100_DIR/pos_pkg/src/main.sdr" >/dev/null
+cat > "$T100_DIR/t100_fmt_in.sdr" << 'EOF'
+use std.str.intToStr
+def in(x: Int): Int = x * 2
+def main(): Void = {
+    for x in ([1, 2, 3]) {
+        if (in(x) == 4) continue;
+        if (in(x) == 6) break;
+        printLn(intToStr(x))
+    }
+}
+EOF
+"$SIDRA_BIN" fmt --write "$T100_DIR/t100_fmt_in.sdr"
+"$SIDRA_BIN" fmt --check "$T100_DIR/t100_fmt_in.sdr"
+"$SIDRA_BIN" check "$T100_DIR/t100_fmt_in.sdr" >/dev/null
+python3 - "$T100_DIR/t100_fmt_in.sdr" << 'PYEOF'
+import sys
+txt = open(sys.argv[1]).read()
+assert "for x in ([1, 2, 3])" in txt, f"expected space after `for x in`: {txt!r}"
+assert "in(x)" in txt, f"expected no space in call `in(x)`: {txt!r}"
+PYEOF
+
+T100_HOME="$T100_DIR/home"
+mkdir -p "$T100_HOME"
+T100_REPL_OUT="$(printf 'data Pt { x: Int, y: Int }\nlet p = Pt { x: 1, y: 2 }\nPt { ..p, x: 9 }\nlet s = cell 0\nfor k in [1, 2, 3, 4] { if (k == 2) continue; if (k == 4) break; s <- @s + k }\n@s\n:q\n' | HOME="$T100_HOME" "$SIDRA_BIN" repl --no-project 2>&1)"
+for expect in "=> Pt { x: 9, y: 2 } : Pt" "=> 4 : Int"; do
+    if ! printf '%s' "$T100_REPL_OUT" | grep -Fq "$expect"; then
+        echo "FAIL [t100_repl]: missing '$expect' in:\n$T100_REPL_OUT" >&2
+        exit 1
+    fi
+done
+
+# 100c. Negative compile_fail suite covering all constraints
+t100_compile_fails() {
+    name="$1"
+    src_file="$2"
+    if "$SIDRA_BIN" -o "$TMP_DIR/bad_out" "$src_file" >/dev/null 2>&1; then
+        echo "FAIL [$name]: compiler unexpectedly accepted invalid program ($src_file)" >&2
+        exit 1
+    fi
+}
+
+# (1) Multi-variant sum type record update rejected
+cat > "$T100_DIR/bad_sum_update.sdr" << 'EOF'
+data Shape { Circle { r: Int }, Rect { w: Int, h: Int } }
+def main(): Void = {
+    let s = Circle { r: 3 };
+    let _ = Circle { ..s, r: 4 };
+    ()
+}
+EOF
+t100_compile_fails "erg_reject_sum_record_update" "$T100_DIR/bad_sum_update.sdr"
+
+# (2) Cross-module `pub opaque data` record update rejected
+cat > "$T100_DIR/bad_opaque_update.sdr" << 'EOF'
+use types.{Secret, mkSecret}
+def main(): Void = {
+    let s = mkSecret(1);
+    let _ = Secret { ..s, val: 2 };
+    ()
+}
+EOF
+if "$SIDRA_BIN" --src-root "$T100_DIR/pos_pkg/src" -o "$TMP_DIR/bad_out" "$T100_DIR/bad_opaque_update.sdr" >/dev/null 2>&1; then
+    echo "FAIL [erg_reject_opaque_record_update]: expected failure" >&2; exit 1
+fi
+
+# (3) Tuple struct record update rejected
+cat > "$T100_DIR/bad_tuple_update.sdr" << 'EOF'
+data Wrap(Int)
+def main(): Void = {
+    let w = Wrap(1);
+    let _ = Wrap { ..w, x: 2 };
+    ()
+}
+EOF
+t100_compile_fails "erg_reject_tuple_record_update" "$T100_DIR/bad_tuple_update.sdr"
+
+# (4) Rust-style trailing `..base` & empty `Rec { ..base }` rejected with hints
+cat > "$T100_DIR/bad_trailing_update.sdr" << 'EOF'
+data Pt { x: Int, y: Int }
+def main(): Void = { let p = Pt { x: 1, y: 2 }; let _ = Pt { x: 3, ..p }; () }
+EOF
+if "$SIDRA_BIN" check "$T100_DIR/bad_trailing_update.sdr" >/dev/null 2>&1; then
+    echo "FAIL [erg_reject_trailing_dotdot]: expected failure" >&2; exit 1
+fi
+cat > "$T100_DIR/bad_empty_update.sdr" << 'EOF'
+data Pt { x: Int, y: Int }
+def main(): Void = { let p = Pt { x: 1, y: 2 }; let _ = Pt { ..p }; () }
+EOF
+if "$SIDRA_BIN" check "$T100_DIR/bad_empty_update.sdr" >/dev/null 2>&1; then
+    echo "FAIL [erg_reject_empty_dotdot]: expected failure" >&2; exit 1
+fi
+
+# (5) Unknown & duplicate field in record update rejected
+cat > "$T100_DIR/bad_unknown_field_update.sdr" << 'EOF'
+data Pt { x: Int, y: Int }
+def main(): Void = { let p = Pt { x: 1, y: 2 }; let _ = Pt { ..p, z: 3 }; () }
+EOF
+t100_compile_fails "erg_reject_unknown_field_update" "$T100_DIR/bad_unknown_field_update.sdr"
+cat > "$T100_DIR/bad_dup_field_update.sdr" << 'EOF'
+data Pt { x: Int, y: Int }
+def main(): Void = { let p = Pt { x: 1, y: 2 }; let _ = Pt { ..p, x: 3, x: 4 }; () }
+EOF
+t100_compile_fails "erg_reject_dup_field_update" "$T100_DIR/bad_dup_field_update.sdr"
+
+# (6) Missing `From E1 E2` instance rejected with `From` error + hint
+cat > "$T100_DIR/bad_missing_from.sdr" << 'EOF'
+data E1 { A }
+data E2 { B }
+def step(): Result Int E1 = Err(A)
+def run(): Result Int E2 = { let x = step()?; Ok(x) }
+def main(): Void = ()
+EOF
+BAD_FROM_ERR="$("$SIDRA_BIN" check "$T100_DIR/bad_missing_from.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" check "$T100_DIR/bad_missing_from.sdr" >/dev/null 2>&1 || ! printf '%s' "$BAD_FROM_ERR" | grep -q "instance From"; then
+    echo "FAIL [erg_reject_missing_from]: expected From hint error, got: $BAD_FROM_ERR" >&2; exit 1
+fi
+
+# (7) Overlapping `From` instance still rejected
+cat > "$T100_DIR/bad_overlap_from.sdr" << 'EOF'
+data E1 { A }
+instance From E1 E1 { def from(x: E1): E1 = x }
+def main(): Void = ()
+EOF
+t100_compile_fails "erg_reject_overlap_from" "$T100_DIR/bad_overlap_from.sdr"
+
+# (8) Refutable `for` pattern & unsupported iterable rejected
+cat > "$T100_DIR/bad_refutable_for.sdr" << 'EOF'
+def main(): Void = {
+    for Some(x) in [Some(1), None] { println(intToStr(x)) }
+}
+EOF
+t100_compile_fails "erg_reject_refutable_for" "$T100_DIR/bad_refutable_for.sdr"
+cat > "$T100_DIR/bad_noniter_for.sdr" << 'EOF'
+def main(): Void = { for x in 42 { () } }
+EOF
+t100_compile_fails "erg_reject_non_iterable_for" "$T100_DIR/bad_noniter_for.sdr"
+
+# (9) `break` & `continue` outside loop, across lambda boundary, and inside assert/contract rejected
+cat > "$T100_DIR/bad_break_outside.sdr" << 'EOF'
+def main(): Void = break
+EOF
+t100_compile_fails "erg_reject_break_outside" "$T100_DIR/bad_break_outside.sdr"
+cat > "$T100_DIR/bad_continue_outside.sdr" << 'EOF'
+def main(): Void = continue
+EOF
+t100_compile_fails "erg_reject_continue_outside" "$T100_DIR/bad_continue_outside.sdr"
+cat > "$T100_DIR/bad_break_lambda.sdr" << 'EOF'
+def apply(f: () -> Void): Void = f()
+def main(): Void = for x in [1, 2] { apply(() -> break) }
+EOF
+t100_compile_fails "erg_reject_break_across_lambda" "$T100_DIR/bad_break_lambda.sdr"
+cat > "$T100_DIR/bad_continue_lambda.sdr" << 'EOF'
+def apply(f: () -> Void): Void = f()
+def main(): Void = while (true) { apply(() -> continue) }
+EOF
+t100_compile_fails "erg_reject_continue_across_lambda" "$T100_DIR/bad_continue_lambda.sdr"
+cat > "$T100_DIR/bad_break_assert.sdr" << 'EOF'
+def main(): Void = for x in [1, 2] { assert({ break; x > 0 }) }
+EOF
+t100_compile_fails "erg_reject_break_in_assert" "$T100_DIR/bad_break_assert.sdr"
+cat > "$T100_DIR/bad_continue_inv.sdr" << 'EOF'
+def main(): Void = {
+    let i = cell 0;
+    while (@i < 2) invariant ({ continue; @i >= 0 }) { i <- @i + 1 }
+}
+EOF
+t100_compile_fails "erg_reject_continue_in_invariant" "$T100_DIR/bad_continue_inv.sdr"
+
+# 100d. PR #187 R1 regressions: subexpr break/continue short-circuit, while cond & outer iter,
+# `for` contract scope, nested `?` invariant tracking, local `Option`/`Vec`/`Bytes` hygiene,
+# `fmt` `for x in in(1)`, generic `From` identity elision, and positive From/Send/order cases.
+cat > "$T100_DIR/r1_pos.sdr" << 'EOF'
+use std.str.intToStr
+
+def logSide(c: Cell String, s: String): Int = { c <- @c + s; 7 }
+def sideBool(c: Cell String, s: String, v: Bool): Bool = { c <- @c + s; v }
+def consumeArg(c: Cell String, a: Int, b: Int, d: Int): Void =
+    c <- @c + "C(" + intToStr(a) + "," + intToStr(b) + "," + intToStr(d) + ")"
+
+data ROrder { a: Int, b: Int }
+def rBase(c: Cell String, ok: Bool): Result ROrder String = {
+    c <- @c + "B";
+    if (ok) Ok(ROrder { a: 0, b: 0 }) else Err("base")
+}
+def rField(c: Cell String, t: String): Result Int String = { c <- @c + t; Ok(1) }
+def rRun(c: Cell String, ok: Bool): Result ROrder String =
+    Ok(ROrder { ..rBase(c, ok)?, b: rField(c, "2")?, a: rField(c, "1")? })
+
+data FA { FA0 }
+data FB { FB0 }
+data FWrap a { FW(a) }
+data FBox a { FBX(a) }
+instance From FA FB { def from(x: FA): FB = FB0 }
+instance (From a b) => From (FWrap a) (FBox b) {
+    def from(x: FWrap a): FBox b = match x { FW(i) -> FBX(from(i)) }
+}
+def (From e FB) => relayFixed(r: Result Int e): Result Int FB = Ok(r?)
+def (From a b) => relayPoly(r: Result Int a): Result Int b = Ok(r?)
+def (From a b) => relayWrap(r: Result Int (FWrap a)): Result Int (FBox b) = Ok(r?)
+
+def nestedTryFn(): Result Int String = {
+    let x = cell 0;
+    while (@x == 0) invariant (@x == 0) {
+        for s in [Err("bad")] {
+            x <- 1;
+            let v: Int = s?;
+            x <- v
+        }
+    };
+    Ok(@x)
+}
+
+def main(): Void = {
+    let c = cell "";
+    for x in [1] {
+        consumeArg(c, logSide(c, "L"), { if (x == 1) break; logSide(c, "X") }, logSide(c, "R"));
+        c <- @c + "AFTER"
+    };
+    c <- @c + "|";
+    for x in [1] {
+        match x {
+            _ if ({ if (sideBool(c, "G1", true)) break; sideBool(c, "G2", false) }) -> c <- @c + "ARM",
+            _ -> c <- @c + "DEF",
+        };
+        c <- @c + "POST"
+    };
+    c <- @c + "|";
+    for _ in [1] {
+        if (false && { break; sideBool(c, "SC1", true) }) { () };
+        if (true || { break; sideBool(c, "SC2", true) }) { () };
+        c <- @c + "OK";
+        while ({ break; false }) { c <- @c + "WNEVER" };
+        c <- @c + "AFTERW"
+    };
+    c <- @c + "|";
+    let i = cell 0;
+    while ({ i <- @i + 1; if (@i == 2) continue; if (@i == 4) break; c <- @c + "W" + intToStr(@i); @i < 10 }) {
+        c <- @c + "B" + intToStr(@i);
+        for _ in { if (@i == 3) break; [1] } { c <- @c + "F" }
+    };
+    let oc = cell "";
+    let _ = rRun(oc, false);
+    let _ = rRun(oc, true);
+    let nestOut = match nestedTryFn() { Err(s) -> s, Ok(v) -> intToStr(v) };
+    let rPolySame: Result Int FA = relayPoly(Err(FA0));
+    let sameOut = match rPolySame { Err(FA0) -> "a", _ -> "no" };
+    let fixedOut = match relayFixed(Err(FA0)) { Err(FB0) -> "b", _ -> "no" };
+    let rBox: Result Int (FBox FB) = relayWrap(Err(FW(FA0)));
+    let boxOut = match rBox { Err(FBX(FB0)) -> "box", _ -> "no" };
+    printLn(@c + "|" + @oc + "|" + nestOut + "|" + sameOut + "|" + fixedOut + "|" + boxOut)
+}
+EOF
+
+R1_EXPECTED="L|G1|OKAFTERW|W1B1FW3B3|BB21|bad|a|b|box"
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r1_pos.sdr" -o "$T100_DIR/r1_o2$EXE_EXT"
+assert_eq "t100_r1_native_o2" "$R1_EXPECTED" "$("$T100_DIR/r1_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r1_pos.sdr" -o "$T100_DIR/r1_chk$EXE_EXT"
+assert_eq "t100_r1_native_contracts_check" "$R1_EXPECTED" "$("$T100_DIR/r1_chk$EXE_EXT")"
+assert_eq "t100_r1_eval" "$R1_EXPECTED" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r1_pos.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r1_pos.sdr" -o "$T100_DIR/r1_js.mjs"
+    assert_eq "t100_r1_js" "$R1_EXPECTED" "$(node "$T100_DIR/r1_js.mjs")"
+    "$SIDRA_BIN" --no-project --contracts=check --target wasm-gc "$T100_DIR/r1_pos.sdr" -o "$T100_DIR/r1_wgc.wasm"
+    assert_eq "t100_r1_wasmgc" "$R1_EXPECTED" "$(node "$T100_DIR/r1_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r1_sendtry.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data A { A0 }
+data B { B0 }
+instance From A B { def from(x: A): B = B0 }
+def (From e B) => makeGetter(r: Result Int e): () -> Result Int B = () -> Ok(r?)
+def main(): Void = match await(spawn(makeGetter(Err(A0)))) { Err(B0) -> printLn("shared"), _ -> () }
+EOF
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r1_sendtry.sdr" -o "$T100_DIR/r1_sendtry$EXE_EXT"
+assert_eq "t100_r1_sendtry_native" "shared" "$("$T100_DIR/r1_sendtry$EXE_EXT")"
+assert_eq "t100_r1_sendtry_eval" "shared" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r1_sendtry.sdr")"
+
+# R1 optshadow + identity From IR elision + fmt `for x in in(1)`
+cat > "$T100_DIR/r1_optshadow.sdr" << 'EOF'
+data Option a { Local(a) }
+def f(xs: List (Result Int String)): Result Int String = {
+    for x in xs { let z = x?; () };
+    Ok(77)
+}
+def main(): Void = match f([Err("bad")]) { Err(s) -> printLn(s), _ -> () }
+EOF
+assert_eq "t100_r1_optshadow_eval" "bad" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r1_optshadow.sdr")"
+
+cat > "$T100_DIR/r1_genericplain.sdr" << 'EOF'
+data A { A0 }
+def (From a b) => relay(r: Result Int a): Result Int b = Ok(r?)
+def main(): Void = {
+    let y: Result Int A = relay(Err(A0));
+    match y { Err(A0) -> printLn("a"), _ -> () }
+}
+EOF
+"$SIDRA_BIN" --dev --no-project -e "$T100_DIR/r1_genericplain.sdr" -o "$T100_DIR/r1_gp.ll"
+if grep -q "call .*from" "$T100_DIR/r1_gp.ll"; then
+    echo "FAIL [t100_r1_identity_from_elided]: unexpected call to std.result.from in relay_A_A LLVM IR" >&2
+    exit 1
+fi
+
+cat > "$T100_DIR/r1_fmtin.sdr" << 'EOF'
+def in(x: Int): List Int = [x]
+def main(): Void = {
+    for x in in(1) { () };
+    for in in in(2) { () }
+}
+EOF
+"$SIDRA_BIN" fmt --write "$T100_DIR/r1_fmtin.sdr"
+"$SIDRA_BIN" fmt --check "$T100_DIR/r1_fmtin.sdr"
+python3 - "$T100_DIR/r1_fmtin.sdr" << 'PYEOF'
+import sys
+txt = open(sys.argv[1]).read()
+assert "for x in in(1)" in txt, f"expected `for x in in(1)`, got: {txt!r}"
+assert "for in in in(2)" in txt, f"expected `for in in in(2)`, got: {txt!r}"
+PYEOF
+
+# R1 negative compile_fail suite: forinv, top-level break in for iter, user shadowed Vec/Bytes
+cat > "$T100_DIR/bad_for_inv_pat.sdr" << 'EOF'
+use std.str.intToStr
+def main(): Void = {
+    for x in [1, 2] invariant (x > 0) { printLn(intToStr(x)) }
+}
+EOF
+t100_compile_fails "erg_reject_for_invariant_elem_var" "$T100_DIR/bad_for_inv_pat.sdr"
+
+cat > "$T100_DIR/bad_for_top_iter_break.sdr" << 'EOF'
+def main(): Void = { for x in { break; [1] } { () } }
+EOF
+t100_compile_fails "erg_reject_for_iter_break_toplevel" "$T100_DIR/bad_for_top_iter_break.sdr"
+
+cat > "$T100_DIR/bad_ownvec.sdr" << 'EOF'
+data Vec a { Mine(a) }
+def main(): Void = { for x in Mine(1) { () } }
+EOF
+t100_compile_fails "erg_reject_shadowed_user_vec" "$T100_DIR/bad_ownvec.sdr"
+
+cat > "$T100_DIR/bad_ownbytes.sdr" << 'EOF'
+data Bytes { MyB }
+def main(): Void = { for x in MyB { () } }
+EOF
+t100_compile_fails "erg_reject_shadowed_user_bytes" "$T100_DIR/bad_ownbytes.sdr"
+
+# 100e. PR #187 R2 regressions: capture-avoiding CPS renaming (`TmLet`, `TmMatch`, `TmMakeCls`),
+# `TmMakeCls` `cont` traversal for `break` and nested `?`, `use std.option.Option` / `use std.result.Result`,
+# zero-iteration `while` cond `break`/`continue` with `decreases`, `for` contract purity outer scope,
+# `formUsesLoopTry` scanning `ExFor` `iter`, and non-identity `From` conversion.
+cat > "$T100_DIR/r2_pos.sdr" << 'EOF'
+use std.str.intToStr
+
+def applyInt(f: Int -> Int, n: Int): Int = f(n)
+def flag(): Bool = true
+
+verified def loopCondBrk(b: Bool): Void = {
+    let i = cell (-1);
+    while ({ if (b) break; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }
+}
+
+def loopCondCont(b: Bool): Void = {
+    let i = cell (-1);
+    while ({ if (b) continue; @i >= 0 }) invariant (@i >= -1) decreases (@i) { i <- @i - 1 }
+}
+
+def closureTryWork(): Result Int String = {
+    let x = cell 0;
+    while (@x == 0) invariant (@x == 0) {
+        let f = (v: Int) -> v + @x;
+        x <- applyInt(f, 1);
+        let stop: Result Int String = Err("bad");
+        let _ = stop?;
+        x <- 0
+    };
+    Ok(@x)
+}
+
+def walkIterTry(v: Result Int String): Result Int String = {
+    for x in {
+        let n = cell 0;
+        while (@n == 0) { n <- v? };
+        [1]
+    } { () };
+    Ok(0)
+}
+
+data FA2 { FA2_0 }
+data FB2 { FB2_0 }
+instance From FA2 FB2 { def from(x: FA2): FB2 = FB2_0 }
+def (From a b) => relay2(r: Result Int a): Result Int b = Ok(r?)
+
+def main(): Void = {
+    let c = cell "";
+    // (1) TmLet variable capture avoidance (`capture.sdr`)
+    let x = 10;
+    for n in [1] {
+        let y = { let x = 20; if (n == 0) break; x };
+        c <- @c + intToStr(x + y)
+    };
+    // (2) TmMatch pattern variable capture avoidance (`patcapture.sdr`)
+    c <- @c + "|";
+    for n in [1] {
+        let y = match Some(20) { Some(x) -> { if (n == 0) break; x }, None -> 0 };
+        c <- @c + intToStr(x + y)
+    };
+    // (3) Closure capturing outer `x`, not inner `x` (`closurecapture.sdr`)
+    c <- @c + "|";
+    for n in [1] {
+        let y = { let x = 20; if (n == 0) continue; x };
+        let add = (v: Int) -> v + x;
+        c <- @c + intToStr(applyInt(add, y))
+    };
+    // (4) TmMakeCls binder shadowing + capture avoidance
+    c <- @c + "|";
+    let f = (v: Int) -> v + 100;
+    for n in [1] {
+        let y = {
+            let f = (v: Int) -> v + 20;
+            if (n == 0) break;
+            f(1)
+        };
+        c <- @c + intToStr(f(y))
+    };
+    // (5) Inner closure capturing renamed inner `let x = 20` inside block containing `break`
+    c <- @c + "|";
+    for n in [1] {
+        let y = {
+            let x = 20;
+            let mk = (v: Int) -> v + x;
+            if (n == 0) break;
+            applyInt(mk, 1)
+        };
+        c <- @c + intToStr(x + y)
+    };
+    // (6) Closure followed by `break` in same loop (`closurebreak.sdr`)
+    c <- @c + "|";
+    for gx in [1, 2] {
+        let gf = (n: Int) -> n + gx;
+        c <- @c + intToStr(applyInt(gf, 1)) + ",";
+        break
+    };
+    c <- @c + "done|";
+    // (7) Closure before failing `?` in loop with invariant (`closuretry.sdr`)
+    let ct = match closureTryWork() { Err(s) -> s, _ -> "ok" };
+    c <- @c + ct + "|";
+    // (8) 0-iteration `while` cond break/continue with negative `decreases` (`verifiedcond.sdr`)
+    loopCondBrk(false);
+    loopCondCont(false);
+    c <- @c + "vcok|";
+    // (9) `for` contract purity outer scope (`forscopeglobal.sdr`)
+    for flag in [1] invariant (flag()) { c <- @c + intToStr(flag) };
+    c <- @c + "|";
+    // (10) `ExFor` `iter` containing `while` + `?` (`itertry.sdr`)
+    let it = match walkIterTry(Err("baditer")) { Err(e) -> e, _ -> "ok" };
+    c <- @c + it + "|";
+    // (11) Non-identity `From` dispatch (`nonidentity.sdr`)
+    let conv: Result Int FB2 = relay2(Err(FA2_0));
+    let convS = match conv { Err(FB2_0) -> "converted", _ -> "bad" };
+    printLn(@c + convS)
+}
+EOF
+
+R2_EXPECTED="30|30|30|121|31|2,done|bad|vcok|1|baditer|converted"
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r2_pos.sdr" -o "$T100_DIR/r2_o2$EXE_EXT"
+assert_eq "t100_r2_native_o2" "$R2_EXPECTED" "$("$T100_DIR/r2_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r2_pos.sdr" -o "$T100_DIR/r2_dev$EXE_EXT"
+assert_eq "t100_r2_native_dev" "$R2_EXPECTED" "$("$T100_DIR/r2_dev$EXE_EXT")"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r2_pos.sdr" -o "$T100_DIR/r2_chk$EXE_EXT"
+assert_eq "t100_r2_native_contracts_check" "$R2_EXPECTED" "$("$T100_DIR/r2_chk$EXE_EXT")"
+assert_eq "t100_r2_eval" "$R2_EXPECTED" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r2_pos.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r2_pos.sdr" -o "$T100_DIR/r2_js.mjs"
+    assert_eq "t100_r2_js" "$R2_EXPECTED" "$(node "$T100_DIR/r2_js.mjs")"
+    "$SIDRA_BIN" --no-project --contracts=check --target wasm-gc "$T100_DIR/r2_pos.sdr" -o "$T100_DIR/r2_wgc.wasm"
+    assert_eq "t100_r2_wasmgc" "$R2_EXPECTED" "$(node "$T100_DIR/r2_wgc.mjs")"
+fi
+
+# Explicit `use std.option.Option` / `use std.result.Result` keep prelude constructors (`stdopt.sdr`, `stdres.sdr`),
+# while local `data Option` still suppresses bare `Some`/`None`.
+cat > "$T100_DIR/r2_stdopt.sdr" << 'EOF'
+use std.option.Option
+def f(): Option Int = Some(1)
+def main(): Void = match f() { Some(_) -> printLn("opt"), None -> () }
+EOF
+"$SIDRA_BIN" check --no-project "$T100_DIR/r2_stdopt.sdr" >/dev/null
+assert_eq "t100_r2_stdopt" "opt" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r2_stdopt.sdr")"
+
+cat > "$T100_DIR/r2_stdres.sdr" << 'EOF'
+use std.result.Result
+def f(): Result Int String = Ok(7)
+def main(): Void = match f() { Ok(_) -> printLn("res"), Err(_) -> () }
+EOF
+"$SIDRA_BIN" check --no-project "$T100_DIR/r2_stdres.sdr" >/dev/null
+assert_eq "t100_r2_stdres" "res" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r2_stdres.sdr")"
+
+cat > "$T100_DIR/r2_itertry_bare.sdr" << 'EOF'
+def walk(v: Result Int String): Result Int String = {
+    for x in {
+        let n = cell 0;
+        while (@n == 0) { n <- v? };
+        [1]
+    } { () };
+    Ok(0)
+}
+def main(): Void = match walk(Err("bad")) { Err(e) -> printLn(e), _ -> () }
+EOF
+"$SIDRA_BIN" check --no-project "$T100_DIR/r2_itertry_bare.sdr" >/dev/null
+assert_eq "t100_r2_itertry_eval" "bad" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r2_itertry_bare.sdr")"
+
+cat > "$T100_DIR/bad_local_opt_bare_some.sdr" << 'EOF'
+data Option a { Local(a) }
+def main(): Void = { let _ = Some(1); () }
+EOF
+t100_compile_fails "erg_reject_local_option_bare_some" "$T100_DIR/bad_local_opt_bare_some.sdr"
+
+# 100f. PR #187 R3 regressions:
+# - recself.sdr / reccontrol.sdr + self.repl: recursive closure self-ref renamed alongside vd.vname
+# - dumpvalue.sdr / capslots.sdr + slots.repl: closure capture substitution across backends & REPL
+# - gate.sdr / gatezero.sdr / contexit.sdr / invhead.sdr / invheadcont.sdr runtime --contracts=check consistency
+# - cross-module `for` contract scoping (`scope/helper.sdr` + `scope/main.sdr` + `scope/control.sdr`)
+cat > "$T100_DIR/r3_recself.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def main(): Void = {
+    let f = (i: Int) -> 90;
+    for x in [3] {
+        let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1;
+        printLn(intToStr(apply(f, 2)));
+        break
+    }
+}
+EOF
+cat > "$T100_DIR/r3_reccontrol.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def main(): Void = {
+    let f = (i: Int) -> 90;
+    for x in [3] {
+        let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1;
+        printLn(intToStr(apply(f, 2)))
+    }
+}
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_recself.sdr" -o "$T100_DIR/r3_recself_o2$EXE_EXT"
+assert_eq "t100_r3_recself_o2" "5" "$("$T100_DIR/r3_recself_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_recself.sdr" -o "$T100_DIR/r3_recself_dev$EXE_EXT"
+assert_eq "t100_r3_recself_dev" "5" "$("$T100_DIR/r3_recself_dev$EXE_EXT")"
+assert_eq "t100_r3_recself_eval" "5" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r3_recself.sdr")"
+assert_eq "t100_r3_reccontrol_eval" "5" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r3_reccontrol.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r3_recself.sdr" -o "$T100_DIR/r3_recself_js.mjs"
+    assert_eq "t100_r3_recself_js" "5" "$(node "$T100_DIR/r3_recself_js.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r3_recself.sdr" -o "$T100_DIR/r3_recself_wgc.wasm"
+    assert_eq "t100_r3_recself_wasmgc" "5" "$(node "$T100_DIR/r3_recself_wgc.mjs")"
+fi
+
+R3_SELF_REPL_OUT="$("$SIDRA_BIN" repl --no-project << 'EOF'
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def scenario(): Int = { let ans = cell 0; let f = (i: Int) -> 90; for x in [3] { let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1; ans <- apply(f, 2); break }; @ans }
+scenario()
+:q
+EOF
+)"
+echo "$R3_SELF_REPL_OUT" | grep -q '=> 5 : Int' || { echo "FAIL [t100_r3_self_repl]: $R3_SELF_REPL_OUT" >&2; exit 1; }
+
+R3_SLOTS_REPL_OUT="$("$SIDRA_BIN" repl --no-project << 'EOF'
+def keep(a: Int, b: Int, t: String): Int -> String = { let out = cell ((v: Int) -> "unset"); for n in [1] { let first = a; let last = b; let tag = t; let f = (v: Int) -> tag + std.str.intToStr(first * 100 + last * 10 + v); if (n == 0) break; out <- f }; @out }
+let left = keep(2, 7, "L")
+let right = keep(7, 2, "R")
+left(3)
+right(3)
+let left = keep(1, 5, "N")
+right(4)
+left(4)
+:q
+EOF
+)"
+echo "$R3_SLOTS_REPL_OUT" | grep -q '=> "L273" : String' || { echo "FAIL [t100_r3_slots_repl_L273]: $R3_SLOTS_REPL_OUT" >&2; exit 1; }
+echo "$R3_SLOTS_REPL_OUT" | grep -q '=> "R723" : String' || { echo "FAIL [t100_r3_slots_repl_R723]: $R3_SLOTS_REPL_OUT" >&2; exit 1; }
+echo "$R3_SLOTS_REPL_OUT" | grep -q '=> "R724" : String' || { echo "FAIL [t100_r3_slots_repl_R724]: $R3_SLOTS_REPL_OUT" >&2; exit 1; }
+echo "$R3_SLOTS_REPL_OUT" | grep -q '=> "N154" : String' || { echo "FAIL [t100_r3_slots_repl_N154]: $R3_SLOTS_REPL_OUT" >&2; exit 1; }
+
+cat > "$T100_DIR/r3_dumpvalue.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let tens = 8;
+    let units = 9;
+    let answer = cell (tens + units);
+    for n in [1] {
+        let tens = 2;
+        let units = 7;
+        let f = (v: Int) -> tens * 10 + units + v;
+        if (n == 0) break;
+        answer <- apply(f, 3)
+    };
+    @answer
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_dumpvalue.sdr" -o "$T100_DIR/r3_dumpvalue$EXE_EXT"
+assert_eq "t100_r3_dumpvalue_dev" "30" "$("$T100_DIR/r3_dumpvalue$EXE_EXT")"
+assert_eq "t100_r3_dumpvalue_eval" "30" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r3_dumpvalue.sdr")"
+
+cat > "$T100_DIR/r3_capslots.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def main(): Void = {
+    for n in [1] {
+        let tens = 2;
+        let units = 7;
+        let f = (v: Int) -> tens * 10 + units + v;
+        if (n == 0) break;
+        printLn(intToStr(apply(f, 3)))
+    }
+}
+EOF
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_capslots.sdr" -o "$T100_DIR/r3_capslots$EXE_EXT"
+assert_eq "t100_r3_capslots_dev" "30" "$("$T100_DIR/r3_capslots$EXE_EXT")"
+assert_eq "t100_r3_capslots_eval" "30" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r3_capslots.sdr")"
+
+cat > "$T100_DIR/r3_gate.sdr" << 'EOF'
+verified def run(): Void = {
+    let i = cell 4;
+    while ({ if (@i < 0) continue; if (@i > 1) { i <- @i - 2; true } else false })
+        invariant (@i >= 0 && @i <= 4)
+        decreases (@i) { i <- @i + 1 }
+}
+def main(): Void = { run(); printLn("ok") }
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_gate.sdr" -o "$T100_DIR/r3_gate$EXE_EXT"
+if "$T100_DIR/r3_gate$EXE_EXT" > "$T100_DIR/r3_gate.out" 2>&1; then
+    echo "FAIL [t100_r3_gate_contracts]: expected decreases failure under --contracts=check" >&2
+    exit 1
+fi
+grep -q 'decreases violated' "$T100_DIR/r3_gate.out"
+
+cat > "$T100_DIR/r3_gatezero.sdr" << 'EOF'
+verified def run(b: Bool): Void
+    requires !b
+= {
+    let i = cell (-1);
+    while ({ if (b) continue; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }
+}
+def main(): Void = { run(false); printLn("ok") }
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_gatezero.sdr" -o "$T100_DIR/r3_gatezero$EXE_EXT"
+assert_eq "t100_r3_gatezero_contracts" "ok" "$("$T100_DIR/r3_gatezero$EXE_EXT")"
+
+cat > "$T100_DIR/r3_contexit.sdr" << 'EOF'
+use std.str.intToStr
+verified def run(): Int = {
+    let i = cell 0;
+    while ({ if (@i < 2) { i <- @i + 1; continue }; false })
+        invariant (@i >= 0 && @i <= 2) decreases (0) { () };
+    @i
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_contexit.sdr" -o "$T100_DIR/r3_contexit$EXE_EXT"
+assert_eq "t100_r3_contexit_contracts" "2" "$("$T100_DIR/r3_contexit$EXE_EXT")"
+
+cat > "$T100_DIR/r3_invhead.sdr" << 'EOF'
+use std.str.intToStr
+verified def run(b: Bool): Int
+    requires !b
+= {
+    let x = cell 0;
+    while ({ x <- 1; break; true }) invariant (@x == 0) { () };
+    @x
+}
+def main(): Void = printLn(intToStr(run(false)))
+EOF
+cat > "$T100_DIR/r3_invheadcont.sdr" << 'EOF'
+use std.str.intToStr
+verified def run(b: Bool): Int
+    requires !b
+= {
+    let x = cell 0;
+    while ({ if (b) continue; x <- 1; break; true }) invariant (@x == 0) { () };
+    @x
+}
+def main(): Void = printLn(intToStr(run(false)))
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_invhead.sdr" -o "$T100_DIR/r3_invhead$EXE_EXT"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_invheadcont.sdr" -o "$T100_DIR/r3_invheadcont$EXE_EXT"
+if "$T100_DIR/r3_invhead$EXE_EXT" > "$T100_DIR/r3_invhead.out" 2>&1; then
+    echo "FAIL [t100_r3_invhead_contracts]: expected invariant failure under --contracts=check" >&2
+    exit 1
+fi
+grep -q 'invariant violated' "$T100_DIR/r3_invhead.out"
+if "$T100_DIR/r3_invheadcont$EXE_EXT" > "$T100_DIR/r3_invheadcont.out" 2>&1; then
+    echo "FAIL [t100_r3_invheadcont_contracts]: expected invariant failure under --contracts=check" >&2
+    exit 1
+fi
+grep -q 'invariant violated' "$T100_DIR/r3_invheadcont.out"
+
+mkdir -p "$T100_DIR/r3_scope"
+cat > "$T100_DIR/r3_scope/helper.sdr" << 'EOF'
+pub def flag(): Bool = true
+EOF
+cat > "$T100_DIR/r3_scope/main.sdr" << 'EOF'
+use helper.flag
+def main(): Void = for flag in [1] invariant (flag()) { () }
+EOF
+cat > "$T100_DIR/r3_scope/control.sdr" << 'EOF'
+use helper.flag
+def main(): Void = for item in [1] invariant (flag()) { () }
+EOF
+"$SIDRA_BIN" check --src-root "$T100_DIR/r3_scope" "$T100_DIR/r3_scope/main.sdr" >/dev/null
+"$SIDRA_BIN" check --src-root "$T100_DIR/r3_scope" "$T100_DIR/r3_scope/control.sdr" >/dev/null
+
+# 100g. PR #187 R4 regressions:
+# - measureproof.sdr / measurecontrol.sdr: dot-prefixed `.sdr_dec_*` never collides with user `__sdr_dec_2`
+# - nestedself.sdr / nestedcontrol.sdr / layered.sdr: recursive closure self-ref shadowing inside same loop across 5 backends
+# - normalfalse.sdr / falsecontrol.sdr: natural `cond == false` exit vs explicit `break` under `--contracts=check`
+# - polycontract.sdr / polycontrol.sdr: polymorphic local fn `for` contract outer capture under `--contracts=check` & `eval`
+cat > "$T100_DIR/r4_measureproof.sdr" << 'EOF'
+use std.str.intToStr
+verified def score(): Int
+    ensures r -> r == 1
+= {
+    let __sdr_dec_2 = 90;
+    let out = cell 1;
+    let i = cell 1;
+    while ({ if (@i < 0) break; @i > 0 })
+        invariant (@out == 1 && @i >= 0 && @i <= 1)
+        decreases (@i) {
+            out <- __sdr_dec_2;
+            i <- @i - 1
+        };
+    @out
+}
+def main(): Void = printLn(intToStr(score()))
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_measureproof.sdr" -o "$T100_DIR/r4_measureproof_o2$EXE_EXT"
+assert_eq "t100_r4_measureproof_o2" "90" "$("$T100_DIR/r4_measureproof_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_measureproof.sdr" -o "$T100_DIR/r4_measureproof_chk$EXE_EXT"
+if "$T100_DIR/r4_measureproof_chk$EXE_EXT" > "$T100_DIR/r4_measureproof_chk.out" 2>&1; then
+    echo "FAIL [t100_r4_measureproof_contracts]: expected invariant failure under --contracts=check" >&2
+    exit 1
+fi
+grep -q 'invariant violated' "$T100_DIR/r4_measureproof_chk.out"
+
+cat > "$T100_DIR/r4_nestedself.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let answer = cell 0;
+    for x in [3] {
+        let f = (i: Int) -> 90;
+        let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1;
+        answer <- apply(f, 2);
+        break
+    };
+    @answer
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+cat > "$T100_DIR/r4_nestedcontrol.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let answer = cell 0;
+    for x in [3] {
+        let f = (i: Int) -> 90;
+        let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1;
+        answer <- apply(f, 2)
+    };
+    @answer
+}
+EOF
+cat > "$T100_DIR/r4_layered.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let acc = cell 0;
+    for x in [3] {
+        let tens = x * 10;
+        let g = (p: Int) -> {
+            let f = (k: Int) -> if (k == 0) tens + p else apply(f, k - 1) + 1;
+            apply(f, 2)
+        };
+        if (x == 0) continue;
+        acc <- apply(g, 4)
+    };
+    @acc
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+echo 'def main(): Void = printLn(intToStr(compute()))' >> "$T100_DIR/r4_nestedcontrol.sdr"
+for r4t in nestedself nestedcontrol; do
+    "$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_${r4t}.sdr" -o "$T100_DIR/r4_${r4t}_o2$EXE_EXT"
+    assert_eq "t100_r4_${r4t}_o2" "5" "$("$T100_DIR/r4_${r4t}_o2$EXE_EXT")"
+    "$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_${r4t}.sdr" -o "$T100_DIR/r4_${r4t}_dev$EXE_EXT"
+    assert_eq "t100_r4_${r4t}_dev" "5" "$("$T100_DIR/r4_${r4t}_dev$EXE_EXT")"
+    assert_eq "t100_r4_${r4t}_eval" "5" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r4_${r4t}.sdr")"
+    if command -v node >/dev/null 2>&1; then
+        "$SIDRA_BIN" --no-project --target js "$T100_DIR/r4_${r4t}.sdr" -o "$T100_DIR/r4_${r4t}.mjs"
+        assert_eq "t100_r4_${r4t}_js" "5" "$(node "$T100_DIR/r4_${r4t}.mjs")"
+        "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r4_${r4t}.sdr" -o "$T100_DIR/r4_${r4t}_wgc.wasm"
+        assert_eq "t100_r4_${r4t}_wasmgc" "5" "$(node "$T100_DIR/r4_${r4t}_wgc.mjs")"
+    fi
+done
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_layered.sdr" -o "$T100_DIR/r4_layered_o2$EXE_EXT"
+assert_eq "t100_r4_layered_o2" "36" "$("$T100_DIR/r4_layered_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_layered.sdr" -o "$T100_DIR/r4_layered_dev$EXE_EXT"
+assert_eq "t100_r4_layered_dev" "36" "$("$T100_DIR/r4_layered_dev$EXE_EXT")"
+assert_eq "t100_r4_layered_eval" "36" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r4_layered.sdr")"
+
+cat > "$T100_DIR/r4_normalfalse.sdr" << 'EOF'
+use std.str.intToStr
+verified def run(b: Bool): Int
+    requires !b
+    ensures r -> r == 1
+= {
+    let x = cell 0;
+    while ({ if (b) break; x <- 1; false }) invariant (@x == 0) { () };
+    @x
+}
+def main(): Void = printLn(intToStr(run(false)))
+EOF
+cat > "$T100_DIR/r4_falsecontrol.sdr" << 'EOF'
+use std.str.intToStr
+verified def run(b: Bool): Int
+    requires !b
+    ensures r -> r == 1
+= {
+    let x = cell 0;
+    while ({ x <- 1; false }) invariant (@x == 0) { () };
+    @x
+}
+def main(): Void = printLn(intToStr(run(false)))
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_normalfalse.sdr" -o "$T100_DIR/r4_normalfalse$EXE_EXT"
+assert_eq "t100_r4_normalfalse_contracts" "1" "$("$T100_DIR/r4_normalfalse$EXE_EXT")"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_falsecontrol.sdr" -o "$T100_DIR/r4_falsecontrol$EXE_EXT"
+assert_eq "t100_r4_falsecontrol_contracts" "1" "$("$T100_DIR/r4_falsecontrol$EXE_EXT")"
+
+cat > "$T100_DIR/r4_polycontract.sdr" << 'EOF'
+use std.str.intToStr
+def run(flag: Bool): String = {
+    let id = y -> {
+        for flag in [1] invariant (flag) { () };
+        y
+    };
+    intToStr(id(7)) + id("ok")
+}
+def main(): Void = printLn(run(true))
+EOF
+cat > "$T100_DIR/r4_polycontrol.sdr" << 'EOF'
+use std.str.intToStr
+def run(flag: Bool): String = {
+    let id = y -> {
+        for n in [1] invariant (flag) { () };
+        y
+    };
+    intToStr(id(7)) + id("ok")
+}
+def main(): Void = printLn(run(true))
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_polycontract.sdr" -o "$T100_DIR/r4_polycontract$EXE_EXT"
+assert_eq "t100_r4_polycontract_contracts" "7ok" "$("$T100_DIR/r4_polycontract$EXE_EXT")"
+assert_eq "t100_r4_polycontract_eval" "7ok" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r4_polycontract.sdr")"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_polycontrol.sdr" -o "$T100_DIR/r4_polycontrol$EXE_EXT"
+assert_eq "t100_r4_polycontrol_contracts" "7ok" "$("$T100_DIR/r4_polycontrol$EXE_EXT")"
+
+# 100h. PR #187 R5 regressions:
+# - matchcapture.sdr / matchrenamed.sdr (+ non-loop match): `?` guard failure must not leak pattern bindings into fallback arms
+# - fourguards.sdr / fourguards-cont.sdr (+ 6-arm `?` guards): linear zero-closure desugaring preserves `break`/`continue` & exhaustiveness
+# - headmatrix.sdr / trycontrol.sdr: guard `continue` + explicit `break` + `?` in `while` condition + `decreases`
+cat > "$T100_DIR/r5_matchcapture.sdr" << 'EOF'
+use std.str.intToStr
+def nonLoop(guard: Option Bool): Option Int = {
+    let x = 10;
+    match Some(20) {
+        Some(x) if (guard?) -> Some(1),
+        _ -> Some(x),
+    }
+}
+def f(guard: Option Bool): Option Int = {
+    let x = 10;
+    let out = cell 0;
+    for item in [Some(20)] {
+        match item {
+            Some(x) if (guard?) -> out <- 1,
+            _ -> out <- x,
+        }
+    };
+    Some(@out)
+}
+def main(): Void = match (f(Some(false)), nonLoop(Some(false)), f(None)) {
+    (Some(a), Some(b), None) -> printLn(intToStr(a) + "|" + intToStr(b) + "|none"),
+    _ -> printLn("bad"),
+}
+EOF
+cat > "$T100_DIR/r5_matchrenamed.sdr" << 'EOF'
+use std.str.intToStr
+def f(guard: Option Bool): Option Int = {
+    let x = 10;
+    let out = cell 0;
+    for item in [Some(20)] {
+        match item {
+            Some(inner) if (guard?) -> out <- 1,
+            _ -> out <- x,
+        }
+    };
+    Some(@out)
+}
+def main(): Void = match f(Some(false)) { Some(k) -> printLn(intToStr(k)), None -> () }
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r5_matchcapture.sdr" -o "$T100_DIR/r5_matchcapture_o2$EXE_EXT"
+assert_eq "t100_r5_matchcapture_o2" "10|10|none" "$("$T100_DIR/r5_matchcapture_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r5_matchcapture.sdr" -o "$T100_DIR/r5_matchcapture_dev$EXE_EXT"
+assert_eq "t100_r5_matchcapture_dev" "10|10|none" "$("$T100_DIR/r5_matchcapture_dev$EXE_EXT")"
+assert_eq "t100_r5_matchcapture_eval" "10|10|none" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r5_matchcapture.sdr")"
+assert_eq "t100_r5_matchrenamed_eval" "10" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r5_matchrenamed.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r5_matchcapture.sdr" -o "$T100_DIR/r5_matchcapture.mjs"
+    assert_eq "t100_r5_matchcapture_js" "10|10|none" "$(node "$T100_DIR/r5_matchcapture.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r5_matchcapture.sdr" -o "$T100_DIR/r5_matchcapture_wgc.wasm"
+    assert_eq "t100_r5_matchcapture_wasmgc" "10|10|none" "$(node "$T100_DIR/r5_matchcapture_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r5_guards.sdr" << 'EOF'
+use std.str.intToStr
+def fourBrk(guard: Option Bool): Option Int = {
+    for i in [4] {
+        match i {
+            0 if (guard?) -> (),
+            1 if (guard?) -> (),
+            2 if (guard?) -> (),
+            3 if (guard?) -> (),
+            _ -> break,
+        }
+    };
+    Some(8)
+}
+def sixCont(guard: Option Bool): Option Int = {
+    let acc = cell 0;
+    for i in [6, 1] {
+        match i {
+            0 if (guard?) -> (),
+            1 if (guard?) -> acc <- @acc + 100,
+            2 if (guard?) -> (),
+            3 if (guard?) -> (),
+            4 if (guard?) -> (),
+            5 if (guard?) -> (),
+            _ -> { acc <- @acc + i; continue },
+        }
+    };
+    Some(@acc)
+}
+def threeBrk(guard: Option Bool): Option Int = {
+    for i in [4] {
+        match i {
+            0 if (guard?) -> (),
+            1 if (guard?) -> (),
+            2 if (guard?) -> (),
+            _ -> break,
+        }
+    };
+    Some(8)
+}
+def threeCont(guard: Option Bool): Option Int = {
+    for i in [4] {
+        match i {
+            0 if (guard?) -> (),
+            1 if (guard?) -> (),
+            2 if (guard?) -> (),
+            _ -> continue,
+        }
+    };
+    Some(8)
+}
+def main(): Void = match (fourBrk(Some(false)), sixCont(Some(false)), threeBrk(Some(false)), threeCont(Some(false)), sixCont(None)) {
+    (Some(8), Some(7), Some(8), Some(8), None) -> printLn("guards_ok"),
+    _ -> printLn("bad"),
+}
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r5_guards.sdr" -o "$T100_DIR/r5_guards_o2$EXE_EXT"
+assert_eq "t100_r5_guards_o2" "guards_ok" "$("$T100_DIR/r5_guards_o2$EXE_EXT")"
+assert_eq "t100_r5_guards_eval" "guards_ok" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r5_guards.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r5_guards.sdr" -o "$T100_DIR/r5_guards.mjs"
+    assert_eq "t100_r5_guards_js" "guards_ok" "$(node "$T100_DIR/r5_guards.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r5_guards.sdr" -o "$T100_DIR/r5_guards_wgc.wasm"
+    assert_eq "t100_r5_guards_wasmgc" "guards_ok" "$(node "$T100_DIR/r5_guards_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r5_headmatrix.sdr" << 'EOF'
+use std.str.intToStr
+def test(): String = {
+    let i = cell 0;
+    let n = cell 0;
+    let log = cell "";
+    while ({
+        i <- @i + 1;
+        log <- @log + "H" + intToStr(@i);
+        match @i {
+            k if ({ if (k == 2) continue; k == 4 }) -> { break; true },
+            k -> k < 7,
+        }
+    }) invariant (@i >= @n) decreases (7 - @n) {
+        n <- @n + 1;
+        log <- @log + "B" + intToStr(@i);
+        if (@i == 3) continue
+    };
+    @log
+}
+def main(): Void = printLn(test())
+EOF
+cat > "$T100_DIR/r5_trycontrol.sdr" << 'EOF'
+def test(x: Option Int): Option Int = {
+    let n = cell 0;
+    while ({
+        n <- @n + 1;
+        if (@n == 1) continue;
+        if (@n == 3) break;
+        x? > 0
+    }) invariant (@n >= 0) {
+        let y = x?;
+        if (y == 1) continue
+    };
+    Some(@n)
+}
+def main(): Void = {
+    match test(Some(1)) { Some(3) -> printLn("ok"), _ -> printLn("bad") };
+    match test(None) { None -> printLn("none"), _ -> printLn("bad") }
+}
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r5_headmatrix.sdr" -o "$T100_DIR/r5_headmatrix$EXE_EXT"
+assert_eq "t100_r5_headmatrix_chk" "H1B1H2H3B3H4" "$("$T100_DIR/r5_headmatrix$EXE_EXT")"
+assert_eq "t100_r5_headmatrix_eval" "H1B1H2H3B3H4" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r5_headmatrix.sdr")"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r5_trycontrol.sdr" -o "$T100_DIR/r5_trycontrol$EXE_EXT"
+assert_eq "t100_r5_trycontrol_chk" "ok
+none" "$("$T100_DIR/r5_trycontrol$EXE_EXT")"
+assert_eq "t100_r5_trycontrol_eval" "ok
+none" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r5_trycontrol.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r5_headmatrix.sdr" -o "$T100_DIR/r5_headmatrix.mjs"
+    assert_eq "t100_r5_headmatrix_js" "H1B1H2H3B3H4" "$(node "$T100_DIR/r5_headmatrix.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r5_headmatrix.sdr" -o "$T100_DIR/r5_headmatrix_wgc.wasm"
+    assert_eq "t100_r5_headmatrix_wasmgc" "H1B1H2H3B3H4" "$(node "$T100_DIR/r5_headmatrix_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r6_stmt_nested.sdr" << 'EOF'
+use std.str.intToStr
+data R6A { R6A0 }
+data R6B { R6B0 }
+instance From R6A R6B { def from(e: R6A): R6B = { printLn("from"); R6B0 } }
+
+def guard(log: Cell String, label: String, r: Result Bool R6A): Result Bool R6A = {
+    log <- @log + label;
+    r
+}
+def stmtOpt(x: Option Int, g: Option Bool): Option Int = {
+    let a = cell 0;
+    match x {
+        Some(n) if (g?) -> a <- n,
+        _ -> a <- 4,
+    };
+    Some(@a + 1)
+}
+def tailOpt(x: Option Int, g: Option Bool): Option Int = match x {
+    Some(n) if (g?) -> Some(n + 1),
+    _ -> Some(5),
+}
+def nestedStmt(x: Option Int, g: Result Bool String): Result Int String = {
+    let y = cell 0;
+    match 1 {
+        _ -> match x {
+            Some(n) if (g?) -> y <- n,
+            _ -> y <- 0,
+        },
+    };
+    Ok(@y)
+}
+def prefixStmt(x: Option Int, g: Option Bool): Option Int = {
+    match x {
+        None -> (),
+        Some(n) if (g?) -> (),
+        Some(_) -> (),
+    };
+    Some(7)
+}
+def ifStmtOpt(cond: Bool, g: Option Bool): Option Int = {
+    let acc = cell 10;
+    if (cond) {
+        if (g?) acc <- @acc + 5;
+        ()
+    } else {
+        acc <- @acc + 1
+    };
+    Some(@acc)
+}
+def nonTryOuterWithLam(c: Bool): Int = {
+    if (c) {
+        let f = (o: Option Int) -> {
+            let v = o?;
+            Some(v + 1)
+        };
+        match f(Some(3)) { Some(_) -> (), None -> () }
+    } else {
+        ()
+    };
+    match 1 {
+        _ -> {
+            let f = (o: Option Int) -> Some(o? + 1);
+            match f(None) { None -> (), _ -> () }
+        },
+    };
+    42
+}
+def nestedRes(x: Option Int, r: Result Bool R6A, log: Cell String): Result Int R6B = match x {
+    None -> Ok(90),
+    Some(n) if (guard(log, "a", r)?) -> match n {
+        1 if (guard(log, "b", r)?) -> Ok(n + 10),
+        _ -> Ok(n),
+    },
+    Some(n) if (guard(log, "c", Ok(true))?) -> Ok(n + 20),
+    _ -> Ok(0),
+}
+def showRes(x: Option Int, r: Result Bool R6A): String = {
+    let log = cell "";
+    let o = nestedRes(x, r, log);
+    match o { Ok(n) -> intToStr(n), Err(_) -> "E" } + ":" + @log
+}
+def nestedVal(xs: List (Option Int), g: Option Bool): Option Int = {
+    let acc = cell 0;
+    for x in xs {
+        let v = match x {
+            Some(n) if (g?) -> match n { 1 if (g?) -> 100, _ -> n },
+            Some(n) -> n,
+            None -> 2,
+        };
+        acc <- @acc + v
+    };
+    Some(@acc)
+}
+def main(): Void = {
+    match (stmtOpt(Some(8), Some(true)), tailOpt(Some(8), Some(true)), nestedStmt(Some(8), Ok(true)), prefixStmt(None, None), ifStmtOpt(true, Some(true))) {
+        (Some(9), Some(9), Ok(8), Some(7), Some(15)) -> printLn("stmt_ok"),
+        _ -> printLn("stmt_bad"),
+    };
+    printLn(intToStr(nonTryOuterWithLam(true)));
+    printLn(showRes(Some(1), Ok(true)));
+    printLn(showRes(Some(3), Ok(false)));
+    printLn(showRes(Some(2), Err(R6A0)));
+    printLn(showRes(None, Err(R6A0)));
+    match (nestedVal([Some(1), None], Some(true)), nestedVal([Some(1), None], None)) {
+        (Some(102), None) -> printLn("nv_ok"),
+        _ -> printLn("nv_bad"),
+    }
+}
+EOF
+R6_STMT_EXP="stmt_ok
+42
+11:ab
+23:ac
+from
+E:a
+90:
+nv_ok"
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r6_stmt_nested.sdr" -o "$T100_DIR/r6_stmt_nested_o2$EXE_EXT"
+assert_eq "t100_r6_stmt_o2" "$R6_STMT_EXP" "$("$T100_DIR/r6_stmt_nested_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r6_stmt_nested.sdr" -o "$T100_DIR/r6_stmt_nested_dev$EXE_EXT"
+assert_eq "t100_r6_stmt_dev" "$R6_STMT_EXP" "$("$T100_DIR/r6_stmt_nested_dev$EXE_EXT")"
+assert_eq "t100_r6_stmt_eval" "$R6_STMT_EXP" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r6_stmt_nested.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r6_stmt_nested.sdr" -o "$T100_DIR/r6_stmt_nested.mjs"
+    assert_eq "t100_r6_stmt_js" "$R6_STMT_EXP" "$(node "$T100_DIR/r6_stmt_nested.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r6_stmt_nested.sdr" -o "$T100_DIR/r6_stmt_nested_wgc.wasm"
+    assert_eq "t100_r6_stmt_wasmgc" "$R6_STMT_EXP" "$(node "$T100_DIR/r6_stmt_nested_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r6_value_ctrl.sdr" << 'EOF'
+def valBrk(guard: Option Bool): Option Int = {
+    let out = cell 0;
+    for item in [1, 2] {
+        let v = {
+            match item {
+                _ if (guard?) -> (),
+                _ -> (),
+            };
+            if (item == 1) break;
+            item
+        };
+        out <- v
+    };
+    Some(@out)
+}
+def valCont(guard: Option Bool): Option Int = {
+    let out = cell 0;
+    for item in [1, 2] {
+        let v = {
+            match item {
+                _ if (guard?) -> (),
+                _ -> (),
+            };
+            if (item == 1) continue;
+            item
+        };
+        out <- v
+    };
+    Some(@out)
+}
+def valBrkHoisted(guard: Option Bool): Option Int = {
+    let out = cell 0;
+    for item in [1, 2] {
+        let g = guard?;
+        let v = {
+            match item { _ if (g) -> (), _ -> () };
+            if (item == 1) break;
+            item
+        };
+        out <- v
+    };
+    Some(@out)
+}
+def valContHoisted(guard: Option Bool): Option Int = {
+    let out = cell 0;
+    for item in [1, 2] {
+        let g = guard?;
+        let v = {
+            match item { _ if (g) -> (), _ -> () };
+            if (item == 1) continue;
+            item
+        };
+        out <- v
+    };
+    Some(@out)
+}
+def valMultiGuardAndIf(guard: Option Bool, xs: List Int): Option Int = {
+    let acc = cell 0;
+    let x = 100;
+    for item in xs {
+        let v = {
+            match Some(item) {
+                Some(x) if (guard?) -> if (x == 0) () else (),
+                Some(0) if (guard?) -> (),
+                Some(1) if (guard?) -> (),
+                Some(2) if (guard?) -> (),
+                Some(3) if (guard?) -> (),
+                _ -> (),
+            };
+            if (guard?) { () } else { () };
+            if (item == 2) continue;
+            if (item == 4) break;
+            item + x
+        };
+        acc <- @acc + v
+    };
+    Some(@acc)
+}
+def whileValBrk(guard: Option Bool): Option Int = {
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < 5) {
+        i <- @i + 1;
+        let v = {
+            match @i {
+                1 if (guard?) -> (),
+                2 if (guard?) -> (),
+                3 if (guard?) -> (),
+                4 if (guard?) -> (),
+                _ -> (),
+            };
+            if (@i == 2) continue;
+            if (@i == 4) break;
+            @i * 10
+        };
+        acc <- @acc + v
+    };
+    Some(@acc)
+}
+def main(): Void = match (
+    valBrk(Some(true)),
+    valCont(Some(true)),
+    valBrkHoisted(Some(true)),
+    valContHoisted(Some(true)),
+    valMultiGuardAndIf(Some(false), [1, 2, 3, 4, 5]),
+    valMultiGuardAndIf(None, [1, 2, 3]),
+    whileValBrk(Some(false))
+) {
+    (Some(0), Some(2), Some(0), Some(2), Some(204), None, Some(40)) -> printLn("val_ctrl_ok"),
+    _ -> printLn("val_ctrl_bad"),
+}
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r6_value_ctrl.sdr" -o "$T100_DIR/r6_value_ctrl_o2$EXE_EXT"
+assert_eq "t100_r6_val_ctrl_o2" "val_ctrl_ok" "$("$T100_DIR/r6_value_ctrl_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r6_value_ctrl.sdr" -o "$T100_DIR/r6_value_ctrl_dev$EXE_EXT"
+assert_eq "t100_r6_val_ctrl_dev" "val_ctrl_ok" "$("$T100_DIR/r6_value_ctrl_dev$EXE_EXT")"
+assert_eq "t100_r6_val_ctrl_eval" "val_ctrl_ok" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r6_value_ctrl.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r6_value_ctrl.sdr" -o "$T100_DIR/r6_value_ctrl.mjs"
+    assert_eq "t100_r6_val_ctrl_js" "val_ctrl_ok" "$(node "$T100_DIR/r6_value_ctrl.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r6_value_ctrl.sdr" -o "$T100_DIR/r6_value_ctrl_wgc.wasm"
+    assert_eq "t100_r6_val_ctrl_wasmgc" "val_ctrl_ok" "$(node "$T100_DIR/r6_value_ctrl_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r6_nonexh.sdr" << 'EOF'
+def f(x: Option Int, g: Option Bool): Option Int = match x {
+    None -> Some(3),
+    Some(n) if (g?) -> Some(n),
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r6_nonexhloop.sdr" << 'EOF'
+def f(x: Option Int, g: Option Bool): Option Int = {
+    for _ in [1] {
+        match x { None -> (), Some(n) if (g?) -> () }
+    };
+    Some(0)
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r6_missingwild.sdr" << 'EOF'
+def f(x: Int, g: Option Bool): Option Int = match x { n if (g?) -> Some(n) }
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r6_missingsum.sdr" << 'EOF'
+def f(x: Option Int, g: Option Bool): Option Int = match x { Some(n) if (g?) -> Some(n) }
+def main(): Void = ()
+EOF
+for neg_spec in "r6_nonexh:std.option.Some(_)" "r6_nonexhloop:std.option.Some(_)" "r6_missingwild:missing case: _" "r6_missingsum:missing case: _"; do
+    neg_tag="${neg_spec%%:*}"
+    neg_pat="${neg_spec#*:}"
+    if R6_NEG_OUT=$("$SIDRA_BIN" check --no-project "$T100_DIR/${neg_tag}.sdr" 2>&1); then
+        echo "FAIL [t100_${neg_tag}]: expected non-exhaustive error, got OK"
+        exit 1
+    fi
+    case "$R6_NEG_OUT" in
+        *"$neg_pat"*)
+            echo "PASS [t100_${neg_tag}]: $neg_pat"
+            PASS=$((PASS + 1))
+            ;;
+        *)
+            echo "FAIL [t100_${neg_tag}]: expected '$neg_pat', got: $R6_NEG_OUT"
+            exit 1
+            ;;
+    esac
+done
+
+cat > "$T100_DIR/r7_pos.sdr" << 'EOF'
+use std.str.intToStr
+data R7A { R7A0 }
+data R7B { R7B0 }
+data R7E { R7EA, R7EB }
+instance From R7A R7E { def from(e: R7A): R7E = { printLn("fromA"); R7EA } }
+instance From R7B R7E { def from(e: R7B): R7E = { printLn("fromB"); R7EB } }
+
+def mark(log: Cell String, s: String, r: Result Bool a): Result Bool a = { log <- @log + s; r }
+def testErrors(log: Cell String, a: Result Bool R7A, b: Result Bool R7B): Result Int R7E = {
+    let total = cell 0;
+    for i in [1, 2, 3, 4] {
+        let v = {
+            if (i == 1) {
+                let _ = mark(log, "A", a)?;
+                log <- @log + "a"
+            } else { let _ = mark(log, "B", b)?; log <- @log + "b" };
+            match i {
+                2 if (mark(log, "G", a)?) -> continue,
+                4 -> break,
+                _ -> (),
+            };
+            i
+        };
+        total <- @total + v
+    };
+    Ok(@total)
+}
+def showErr(a: Result Bool R7A, b: Result Bool R7B): Void = {
+    let log = cell "";
+    let r = testErrors(log, a, b);
+    printLn(match r { Ok(v) -> intToStr(v), Err(R7EA) -> "EA", Err(R7EB) -> "EB" } + "|" + @log)
+}
+def iterJump(g: Option Bool): Option Int = {
+    let n = cell 0;
+    for i in [1, 2, 3] {
+        let v = {
+            match i { _ if (g?) -> (), _ -> () };
+            for j in { if (i == 2) continue; [10] } { n <- @n + j };
+            i
+        };
+        n <- @n + v
+    };
+    Some(@n)
+}
+def walkLambdaOnlyFor(): Void = for n in [1, 2] {
+    let plus = (v: Option Int) -> Some(v? + 1);
+    match plus(Some(n)) { Some(k) -> printLn(intToStr(k)), None -> () }
+}
+def walkLambdaOnlyForCtrl(): Void = {
+    for n in [1, 2] {
+        let plus = (v: Option Int) -> Some(v? + 1);
+        match plus(Some(n)) { Some(k) -> printLn(intToStr(k)), None -> () }
+    };
+    ()
+}
+def walkLambdaOnlyWhile(): Void = {
+    let i = cell 0;
+    while (@i < 2) {
+        i <- @i + 1;
+        let plus = (v: Option Int) -> Some(v? + 10);
+        match plus(Some(@i)) { Some(k) -> printLn(intToStr(k)), None -> () }
+    }
+}
+def main(): Void = {
+    walkLambdaOnlyFor();
+    walkLambdaOnlyForCtrl();
+    walkLambdaOnlyWhile();
+    showErr(Ok(true), Ok(true));
+    showErr(Err(R7A0), Ok(true));
+    showErr(Ok(true), Err(R7B0));
+    match iterJump(Some(true)) { Some(n) -> printLn(intToStr(n)), None -> () }
+}
+EOF
+R7_POS_EXP="2
+3
+2
+3
+11
+12
+4|AaBbGBbBb
+fromA
+EA|A
+fromB
+EB|AaB
+24"
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r7_pos.sdr" -o "$T100_DIR/r7_pos_o2$EXE_EXT"
+assert_eq "t100_r7_pos_o2" "$R7_POS_EXP" "$("$T100_DIR/r7_pos_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r7_pos.sdr" -o "$T100_DIR/r7_pos_dev$EXE_EXT"
+assert_eq "t100_r7_pos_dev" "$R7_POS_EXP" "$("$T100_DIR/r7_pos_dev$EXE_EXT")"
+assert_eq "t100_r7_pos_eval" "$R7_POS_EXP" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r7_pos.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r7_pos.sdr" -o "$T100_DIR/r7_pos.mjs"
+    assert_eq "t100_r7_pos_js" "$R7_POS_EXP" "$(node "$T100_DIR/r7_pos.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r7_pos.sdr" -o "$T100_DIR/r7_pos_wgc.wasm"
+    assert_eq "t100_r7_pos_wasmgc" "$R7_POS_EXP" "$(node "$T100_DIR/r7_pos_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r7_unused.sdr" << 'EOF'
+def select(g: Result Bool String): Result Int String = {
+    if (g?) Ok(7) else Err("branch error");
+    ()
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r7_unusedmatch.sdr" << 'EOF'
+def select(g: Result Bool String): Result Int String = {
+    match g? { true -> Ok(7), false -> Err("branch error") };
+    ()
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r7_unitif.sdr" << 'EOF'
+def pick(b: Bool): Int = {
+    if (b) { let f = (o: Option Int) -> Some(o?); 7 } else 9;
+    ()
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r7_unitmatch.sdr" << 'EOF'
+def pick(b: Bool): Int = {
+    match b { true -> { let f = (o: Option Int) -> Some(o?); 7 }, false -> 9 };
+    ()
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r7_unitifcontrol.sdr" << 'EOF'
+def pick(b: Bool): Int = {
+    if (b) { let f = (o: Option Int) -> o; 7 } else 9;
+    ()
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r7_spec.sdr" << 'EOF'
+def f(g: Option Bool, b: Bool): Option Int = {
+    if (b) { for _ in [1] invariant (g?) { () } };
+    Some(1)
+}
+def main(): Void = ()
+EOF
+cat > "$T100_DIR/r7_spec_while.sdr" << 'EOF'
+def f(g: Option Bool, b: Bool): Option Int = {
+    if (b) { while (false) invariant (g?) { () } };
+    Some(1)
+}
+def main(): Void = ()
+EOF
+for neg7_spec in \
+    "r7_unused:unused 'Result' value" \
+    "r7_unusedmatch:unused 'Result' value" \
+    "r7_unitif:has type \`Int\`, expected \`Void\`" \
+    "r7_unitmatch:has type \`Int\`, expected \`Void\`" \
+    "r7_unitifcontrol:has type \`Int\`, expected \`Void\`" \
+    "r7_spec:error[Contract error]: '?' operator is not allowed inside contract clauses" \
+    "r7_spec_while:error[Contract error]: '?' operator is not allowed inside contract clauses"
+do
+    neg7_tag="${neg7_spec%%:*}"
+    neg7_pat="${neg7_spec#*:}"
+    if R7_NEG_OUT=$("$SIDRA_BIN" check --no-project "$T100_DIR/${neg7_tag}.sdr" 2>&1); then
+        echo "FAIL [t100_${neg7_tag}]: expected error, got OK"
+        exit 1
+    fi
+    case "$R7_NEG_OUT" in
+        *"$neg7_pat"*)
+            echo "PASS [t100_${neg7_tag}]: $neg7_pat"
+            PASS=$((PASS + 1))
+            ;;
+        *)
+            echo "FAIL [t100_${neg7_tag}]: expected '$neg7_pat', got: $R7_NEG_OUT"
+            exit 1
+            ;;
+    esac
+done
+
+echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

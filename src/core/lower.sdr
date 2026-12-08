@@ -6,7 +6,7 @@ use std.result.{Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.vec.{vecPush}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.str.{intToStr}
+use std.str.{intToStr, strStartsWith}
 use ast.{
     Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained,
@@ -14,13 +14,13 @@ use ast.{
     addUniqueStr, ftvOrdered,
     assocLookup, findStrIndex, patBoundNames,
     LitInt, LitStr, LitBool, LitUnit,
-    OpAdd, OpLt, OpLe,
+    OpAdd, OpLt, OpLe, OpGe, OpAnd, OpOr, OpBitAnd, UnNot,
     VarDecl, MkVarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     MatchArm,
     Form, Expr,
-    ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry,
+    ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
+    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExMatch, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause,
     Span, emptySpan,
     Plate, eachChild
@@ -34,7 +34,7 @@ use core.ir.{
     MkClosureSpec, TaggedTerm, MkTerm, CoreArm, MkCoreArm,
     Term, TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
-    TmLet, TmIf, TmWhile, TmMatch, TmMakeData,
+    TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     MkFunDef,
     ContractErase, ContractCheck, ContractKeep,
     KCtx, typeHeadName, adtHeadAndArgs, extractTypeArgs, mkContractCheckTerm, mkDecreasesCheckTerm
@@ -392,6 +392,25 @@ def collectAstFreeLocals(
             collectAstFreeLocals(localEnv, polyLifted, localRenames, a.body, armBound, seen, outKeys)
         })
     },
+    ExFor(pat, iter, body, stopOpt) -> {
+        collectAstFreeLocals(localEnv, polyLifted, localRenames, iter, boundNames, seen, outKeys);
+        forEach(stopOpt, sc -> collectAstFreeLocals(localEnv, polyLifted, localRenames, sc, boundNames, seen, outKeys));
+        let loopBound = patBoundNames(pat, boundNames);
+        match body.node {
+            ExLoopContract(invs, decs, innerBody) -> {
+                forEach(invs, entry -> {
+                    let (_, invF) = entry;
+                    collectAstFreeLocals(localEnv, polyLifted, localRenames, invF, boundNames, seen, outKeys)
+                });
+                forEach(decs, entry -> {
+                    let (_, decF) = entry;
+                    collectAstFreeLocals(localEnv, polyLifted, localRenames, decF, boundNames, seen, outKeys)
+                });
+                collectAstFreeLocals(localEnv, polyLifted, localRenames, innerBody, loopBound, seen, outKeys)
+            },
+            _ -> collectAstFreeLocals(localEnv, polyLifted, localRenames, body, loopBound, seen, outKeys),
+        }
+    },
     _ -> eachChild(f, c -> collectAstFreeLocals(localEnv, polyLifted, localRenames, c, boundNames, seen, outKeys)),
 }
 
@@ -618,6 +637,759 @@ def isConceptValueMethod(ctx: KCtx, name: String): Bool =
         None -> false,
     }
 
+def termIsVoidScm(scm: Scheme): Bool = match schemeBody(scm) {
+    TyVoid -> true,
+    _ -> false,
+}
+
+def mkLoopCellNew(sp: Span, valTm: TaggedTerm): TaggedTerm = {
+    let vt = schemeBody(valTm.tscm);
+    let cellTy = TyComp(TyCon("Cell"), vt);
+    MkTerm {
+        tspan: sp,
+        tscm: ScmMono(cellTy),
+        tnode: TmApplyDir(MkVarDecl { vname: "cellNew", vscm: ScmMono(TyArr(TyVoid, [vt], cellTy)) }, [valTm]),
+    }
+}
+
+def mkLoopCellGet(sp: Span, cellName: String, elemTy: Type): TaggedTerm = {
+    let cellTy = TyComp(TyCon("Cell"), elemTy);
+    let cellVar = MkTerm { tspan: sp, tscm: ScmMono(cellTy), tnode: TmVar(cellName) };
+    MkTerm {
+        tspan: sp,
+        tscm: ScmMono(elemTy),
+        tnode: TmApplyDir(MkVarDecl { vname: "cellGet", vscm: ScmMono(TyArr(TyVoid, [cellTy], elemTy)) }, [cellVar]),
+    }
+}
+
+def mkLoopCellSet(sp: Span, cellName: String, elemTy: Type, valTm: TaggedTerm): TaggedTerm = {
+    let cellTy = TyComp(TyCon("Cell"), elemTy);
+    let cellVar = MkTerm { tspan: sp, tscm: ScmMono(cellTy), tnode: TmVar(cellName) };
+    MkTerm {
+        tspan: sp,
+        tscm: ScmMono(TyVoid),
+        tnode: TmApplyDir(MkVarDecl { vname: "cellSet", vscm: ScmMono(TyArr(TyVoid, [cellTy, elemTy], TyVoid)) }, [cellVar, valTm]),
+    }
+}
+
+def mkLoopNotCell(sp: Span, cellName: String): TaggedTerm = MkTerm {
+    tspan: sp,
+    tscm: ScmMono(TyCon("Bool")),
+    tnode: TmUn(UnNot, mkLoopCellGet(sp, cellName, TyCon("Bool"))),
+}
+
+def mkLoopAndTerm(sp: Span, l: TaggedTerm, r: TaggedTerm): TaggedTerm = MkTerm {
+    tspan: sp,
+    tscm: ScmMono(TyCon("Bool")),
+    tnode: TmBin(OpAnd, l, r),
+}
+
+def mkLoopCtrlOkTerm(sp: Span, brkCellOpt: Option String, contCellOpt: Option String): TaggedTerm =
+    match (brkCellOpt, contCellOpt) {
+        (Some(bn), Some(cn)) -> mkLoopAndTerm(sp, mkLoopNotCell(sp, bn), mkLoopNotCell(sp, cn)),
+        (Some(bn), None) -> mkLoopNotCell(sp, bn),
+        (None, Some(cn)) -> mkLoopNotCell(sp, cn),
+        (None, None) -> MkTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) },
+    }
+
+def termHasLoopCtrlAcc(tm: TaggedTerm, sawBrk: Cell Bool, sawCont: Cell Bool): Void = match tm.tnode {
+    TmWhile(_, _) -> (),
+    TmMakeCls(_, _, cont) -> termHasLoopCtrlAcc(cont, sawBrk, sawCont),
+    TmApplyDir(vd, Nil) if (vd.vname == "$gs$loop_break") -> sawBrk <- true,
+    TmApplyDir(vd, Nil) if (vd.vname == "$gs$loop_continue") -> sawCont <- true,
+    _ -> eachChild(tm, c -> termHasLoopCtrlAcc(c, sawBrk, sawCont)),
+}
+
+def termHasLoopCtrl(tm: TaggedTerm): (Bool, Bool) = {
+    let b = cell false;
+    let c = cell false;
+    termHasLoopCtrlAcc(tm, b, c);
+    (@b, @c)
+}
+
+def termContainsAnyLoopCtrl(tm: TaggedTerm): Bool = {
+    let (b, c) = termHasLoopCtrl(tm);
+    b || c
+}
+
+def isAtomicLoopCtrlExpr(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(_) -> true,
+    TmVar(_) -> true,
+    TmGlobalVar(_) -> true,
+    _ -> false,
+}
+
+def isUnitLitTerm(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(LitUnit) -> true,
+    _ -> false,
+}
+
+def guardWithLoopCtrlOk(
+    sp: Span,
+    brkCellOpt: Option String,
+    contCellOpt: Option String,
+    thenTm: TaggedTerm,
+    fallbackTm: TaggedTerm
+): TaggedTerm =
+    if (isUnitLitTerm(thenTm) && isUnitLitTerm(fallbackTm)) fallbackTm
+    else match (brkCellOpt, contCellOpt) {
+        (None, None) -> thenTm,
+        _ -> MkTerm {
+            tspan: sp,
+            tscm: fallbackTm.tscm,
+            tnode: TmIf(mkLoopCtrlOkTerm(sp, brkCellOpt, contCellOpt), thenTm, fallbackTm),
+        },
+    }
+
+def prependVoidBefore(sp: Span, first: TaggedTerm, second: TaggedTerm): TaggedTerm =
+    if (isUnitLitTerm(first)) second
+    else if (isUnitLitTerm(second) && termIsVoidScm(first.tscm)) first
+    else match second.tnode {
+        TmBlock(xs) -> MkTerm { tspan: sp, tscm: second.tscm, tnode: TmBlock(Cons(first, xs)) },
+        _ -> MkTerm { tspan: sp, tscm: second.tscm, tnode: TmBlock([first, second]) },
+    }
+
+def rewriteLoopCtrlListCpsWithPre(
+    ctx: KCtx,
+    sp: Span,
+    es: List TaggedTerm,
+    brkCellOpt: Option String,
+    contCellOpt: Option String,
+    brkPreStmts: List TaggedTerm,
+    fallbackTm: TaggedTerm,
+    kList: List TaggedTerm -> TaggedTerm
+): TaggedTerm = match es {
+    Nil -> kList(Nil),
+    Cons(a, rest) -> {
+        let aCtrl = termContainsAnyLoopCtrl(a);
+        let restCtrl = any(rest, termContainsAnyLoopCtrl);
+        let contWithArg = (av: TaggedTerm) ->
+            if (!isAtomicLoopCtrlExpr(av) && restCtrl) {
+                let nm = ".lc_arg_" + intToStr(kUnique(ctx));
+                let vd = MkVarDecl { vname: nm, vscm: av.tscm };
+                let vr = MkTerm { tspan: av.tspan, tscm: av.tscm, tnode: TmVar(nm) };
+                let tailTm = rewriteLoopCtrlListCpsWithPre(ctx, sp, rest, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, rvs -> kList(Cons(vr, rvs)));
+                MkTerm { tspan: sp, tscm: tailTm.tscm, tnode: TmLet(vd, av, tailTm) }
+            } else {
+                rewriteLoopCtrlListCpsWithPre(ctx, sp, rest, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, rvs -> kList(Cons(av, rvs)))
+            };
+        if (aCtrl) rewriteLoopCtrlCpsWithBreakPre(ctx, sp, a, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, contWithArg)
+        else contWithArg(a)
+    },
+}
+
+def rewriteLoopCtrlBlockCpsWithPre(
+    ctx: KCtx,
+    sp: Span,
+    stmts: List TaggedTerm,
+    brkCellOpt: Option String,
+    contCellOpt: Option String,
+    brkPreStmts: List TaggedTerm,
+    fallbackTm: TaggedTerm,
+    k: TaggedTerm -> TaggedTerm
+): TaggedTerm = match stmts {
+    Nil -> k(MkTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }),
+    Cons(s, Nil) -> rewriteLoopCtrlCpsWithBreakPre(ctx, sp, s, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k),
+    Cons(s, rest) ->
+        if (!termContainsAnyLoopCtrl(s)) {
+            let tailTm = rewriteLoopCtrlBlockCpsWithPre(ctx, sp, rest, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
+            prependVoidBefore(sp, s, tailTm)
+        } else {
+            rewriteLoopCtrlCpsWithBreakPre(ctx, sp, s, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, sv -> {
+                let tailTm = rewriteLoopCtrlBlockCpsWithPre(ctx, sp, rest, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
+                prependVoidBefore(sp, sv, tailTm)
+            })
+        },
+}
+
+def dropRenameKeys(renames: List (String, String), shadowed: List String): List (String, String) =
+    match (renames, shadowed) {
+        (Nil, _) -> Nil,
+        (_, Nil) -> renames,
+        _ -> listFilter(renames, entry -> { let (k, _) = entry; !listContainsStr(shadowed, k) }),
+    }
+
+def renamePatVars(renames: List (String, String), p: Pattern): Pattern = match p {
+    PatVar(v, sp) -> PatVar(unwrapOr(assocLookup(renames, v), v), sp),
+    PatWild -> PatWild,
+    PatLit(l) -> PatLit(l),
+    PatTuple(ps) -> PatTuple(listMap(ps, cp -> renamePatVars(renames, cp))),
+    PatCtor(c, ps) -> PatCtor(c, listMap(ps, cp -> renamePatVars(renames, cp))),
+    PatStruct(c, fs) -> PatStruct(c, listMap(fs, entry -> {
+        let (fn, fp, fsp, isPun) = entry;
+        (fn, renamePatVars(renames, fp), fsp, isPun)
+    })),
+}
+
+def renameFreeVarsInTerm(renames: List (String, String), tm: TaggedTerm): TaggedTerm =
+    match renames {
+        Nil -> tm,
+        _ -> {
+            let nnode = match tm.tnode {
+                TmLit(_) -> tm.tnode,
+                TmGlobalVar(_) -> tm.tnode,
+                TmVar(nm) -> TmVar(unwrapOr(assocLookup(renames, nm), nm)),
+                TmTuple(es) -> TmTuple(listMap(es, e -> renameFreeVarsInTerm(renames, e))),
+                TmBlock(es) -> TmBlock(listMap(es, e -> renameFreeVarsInTerm(renames, e))),
+                TmMakeCls(vd, cls, cont) -> {
+                    let sub = dropRenameKeys(renames, [vd.vname]);
+                    let nfvs = listMap(cls.clsFvs, fv -> unwrapOr(assocLookup(sub, fv), fv));
+                    TmMakeCls(vd, MkClosureSpec { clsEntry: cls.clsEntry, clsFvs: nfvs }, renameFreeVarsInTerm(sub, cont))
+                },
+                TmApplyCls(c, args) ->
+                    TmApplyCls(renameFreeVarsInTerm(renames, c), listMap(args, a -> renameFreeVarsInTerm(renames, a))),
+                TmApplyDir(vd, args) ->
+                    TmApplyDir(vd, listMap(args, a -> renameFreeVarsInTerm(renames, a))),
+                TmBin(op, l, r) ->
+                    TmBin(op, renameFreeVarsInTerm(renames, l), renameFreeVarsInTerm(renames, r)),
+                TmUn(op, e) ->
+                    TmUn(op, renameFreeVarsInTerm(renames, e)),
+                TmLet(vd, rhs, body) -> {
+                    let nrhs = renameFreeVarsInTerm(renames, rhs);
+                    let subBody = dropRenameKeys(renames, [vd.vname]);
+                    TmLet(vd, nrhs, renameFreeVarsInTerm(subBody, body))
+                },
+                TmIf(c, t, e) ->
+                    TmIf(renameFreeVarsInTerm(renames, c), renameFreeVarsInTerm(renames, t), renameFreeVarsInTerm(renames, e)),
+                TmWhile(c, b) ->
+                    TmWhile(renameFreeVarsInTerm(renames, c), renameFreeVarsInTerm(renames, b)),
+                TmMatch(sc, arms) -> {
+                    let nsc = renameFreeVarsInTerm(renames, sc);
+                    let narms = listMap(arms, (a: CoreArm) -> {
+                        let subArm = dropRenameKeys(renames, patBoundNames(a.caPat, Nil));
+                        MkCoreArm {
+                            caPat: a.caPat,
+                            caGuard: mapOption(a.caGuard, g -> renameFreeVarsInTerm(subArm, g)),
+                            caBody: renameFreeVarsInTerm(subArm, a.caBody),
+                        }
+                    });
+                    TmMatch(nsc, narms)
+                },
+                TmMakeData(an, tag, fs, ftys, tas) ->
+                    TmMakeData(an, tag, listMap(fs, f -> renameFreeVarsInTerm(renames, f)), ftys, tas),
+                TmGetTag(e) ->
+                    TmGetTag(renameFreeVarsInTerm(renames, e)),
+            };
+            MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: nnode }
+        },
+    }
+
+def alphaRenameCoreArm(ctx: KCtx, a: CoreArm): CoreArm = {
+    let seenRev = cell Nil;
+    forEach(patBoundNames(a.caPat, Nil), vn ->
+        if (!strStartsWith(vn, ".")) seenRev <- addUniqueStr(@seenRev, vn)
+    );
+    let bvs = listRev(@seenRev);
+    match bvs {
+        Nil -> a,
+        _ -> {
+            let renames = listMap(bvs, vn -> (vn, ".lc_p_" + intToStr(kUnique(ctx))));
+            MkCoreArm {
+                caPat: renamePatVars(renames, a.caPat),
+                caGuard: mapOption(a.caGuard, g -> renameFreeVarsInTerm(renames, g)),
+                caBody: renameFreeVarsInTerm(renames, a.caBody),
+            }
+        },
+    }
+}
+
+def rewriteLoopCtrlCpsWithBreakPre(
+    ctx: KCtx,
+    sp: Span,
+    tm: TaggedTerm,
+    brkCellOpt: Option String,
+    contCellOpt: Option String,
+    brkPreStmts: List TaggedTerm,
+    fallbackTm: TaggedTerm,
+    k: TaggedTerm -> TaggedTerm
+): TaggedTerm =
+    if (!termContainsAnyLoopCtrl(tm)) k(tm)
+    else match tm.tnode {
+        TmWhile(_, _) -> k(tm),
+        TmMakeCls(vd, cls, cont) -> {
+            let shouldRename = !strStartsWith(vd.vname, ".");
+            let (nVd, nCls, nCont) =
+                if (shouldRename) {
+                    let fresh = ".lc_cls_" + intToStr(kUnique(ctx));
+                    let nFvs = listMap(cls.clsFvs, fv -> if (fv == vd.vname) fresh else fv);
+                    (
+                        MkVarDecl { vname: fresh, vscm: vd.vscm },
+                        MkClosureSpec { clsEntry: cls.clsEntry, clsFvs: nFvs },
+                        renameFreeVarsInTerm([(vd.vname, fresh)], cont)
+                    )
+                } else (vd, cls, cont);
+            let nb = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, nCont, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
+            MkTerm { tspan: tm.tspan, tscm: nb.tscm, tnode: TmMakeCls(nVd, nCls, nb) }
+        },
+        TmLit(_) -> k(tm),
+        TmVar(_) -> k(tm),
+        TmGlobalVar(_) -> k(tm),
+        TmApplyDir(vd, Nil) if (vd.vname == "$gs$loop_break") -> {
+            match brkCellOpt {
+                Some(bn) -> {
+                    let setBrk = mkLoopCellSet(tm.tspan, bn, TyCon("Bool"), MkTerm { tspan: tm.tspan, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) });
+                    let tailTm = prependVoidBefore(sp, setBrk, fallbackTm);
+                    match brkPreStmts {
+                        Nil -> tailTm,
+                        _ -> MkTerm { tspan: sp, tscm: tailTm.tscm, tnode: TmBlock(listAppend(brkPreStmts, [tailTm])) },
+                    }
+                },
+                None -> {
+                    let unitTm = MkTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
+                    guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(unitTm), fallbackTm)
+                },
+            }
+        },
+        TmApplyDir(vd, Nil) if (vd.vname == "$gs$loop_continue") -> {
+            match contCellOpt {
+                Some(cn) -> {
+                    let setCont = mkLoopCellSet(tm.tspan, cn, TyCon("Bool"), MkTerm { tspan: tm.tspan, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) });
+                    prependVoidBefore(sp, setCont, fallbackTm)
+                },
+                None -> {
+                    let unitTm = MkTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
+                    guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(unitTm), fallbackTm)
+                },
+            }
+        },
+        TmBlock(stmts) ->
+            rewriteLoopCtrlBlockCpsWithPre(ctx, sp, stmts, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k),
+        TmLet(vd, rhs, body) -> {
+            let shouldRename = !strStartsWith(vd.vname, ".");
+            let (nVd, nBody) =
+                if (shouldRename) {
+                    let fresh = ".lc_v_" + intToStr(kUnique(ctx));
+                    (MkVarDecl { vname: fresh, vscm: vd.vscm }, renameFreeVarsInTerm([(vd.vname, fresh)], body))
+                } else (vd, body);
+            if (!termContainsAnyLoopCtrl(rhs)) {
+                let nb = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, nBody, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
+                MkTerm { tspan: tm.tspan, tscm: nb.tscm, tnode: TmLet(nVd, rhs, nb) }
+            } else {
+                rewriteLoopCtrlCpsWithBreakPre(ctx, sp, rhs, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, rVal -> {
+                    let nb = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, nBody, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
+                    MkTerm { tspan: tm.tspan, tscm: nb.tscm, tnode: TmLet(nVd, rVal, nb) }
+                })
+            }
+        },
+        TmIf(c, t, e) ->
+            rewriteLoopCtrlCpsWithBreakPre(ctx, sp, c, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, nc -> {
+                let isVoidNode = termIsVoidScm(tm.tscm);
+                let brHasCtrl = termContainsAnyLoopCtrl(t) || termContainsAnyLoopCtrl(e);
+                if (isVoidNode) {
+                    let voidUnit = MkTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
+                    let nt = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, t, brkCellOpt, contCellOpt, brkPreStmts, voidUnit, v -> v);
+                    let ne = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, e, brkCellOpt, contCellOpt, brkPreStmts, voidUnit, v -> v);
+                    let ifTm = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(nc, nt, ne) };
+                    let afterTm =
+                        if (brHasCtrl) guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm)
+                        else k(voidUnit);
+                    if (isUnitLitTerm(afterTm) && termIsVoidScm(tm.tscm) && termIsVoidScm(fallbackTm.tscm)) ifTm
+                    else prependVoidBefore(sp, ifTm, afterTm)
+                } else if (!brHasCtrl) {
+                    let ifTm = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(nc, t, e) };
+                    k(ifTm)
+                } else {
+                    let nt = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, t, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
+                    let ne = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, e, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
+                    MkTerm { tspan: tm.tspan, tscm: nt.tscm, tnode: TmIf(nc, nt, ne) }
+                }
+            }),
+        TmMatch(sc, arms) ->
+            rewriteLoopCtrlCpsWithBreakPre(ctx, sp, sc, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, nsc -> {
+                let isVoidNode = termIsVoidScm(tm.tscm);
+                let voidUnit = MkTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
+                let trueLit = MkTerm { tspan: tm.tspan, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) };
+                let anyArmOrGuardCtrl = any(arms, (ar: CoreArm) ->
+                    match ar.caGuard { Some(g) -> termContainsAnyLoopCtrl(g), None -> false }
+                    || termContainsAnyLoopCtrl(ar.caBody)
+                );
+                let narms = listMap(arms, (rawArm: CoreArm) -> {
+                    let a = if (anyArmOrGuardCtrl) alphaRenameCoreArm(ctx, rawArm) else rawArm;
+                    let (ngOpt, gHasCtrl) = match a.caGuard {
+                        Some(g) ->
+                            if (termContainsAnyLoopCtrl(g)) {
+                                (Some(rewriteLoopCtrlCpsWithBreakPre(ctx, g.tspan, g, brkCellOpt, contCellOpt, brkPreStmts, trueLit, gv -> gv)), true)
+                            } else (Some(g), false),
+                        None -> (None, false),
+                    };
+                    let armFb = if (isVoidNode) voidUnit else fallbackTm;
+                    let nb0 =
+                        if (isVoidNode) {
+                            rewriteLoopCtrlCpsWithBreakPre(ctx, a.caBody.tspan, a.caBody, brkCellOpt, contCellOpt, brkPreStmts, voidUnit, v -> v)
+                        } else if (!anyArmOrGuardCtrl) {
+                            a.caBody
+                        } else {
+                            rewriteLoopCtrlCpsWithBreakPre(ctx, a.caBody.tspan, a.caBody, brkCellOpt, contCellOpt, brkPreStmts, armFb, k)
+                        };
+                    let nb =
+                        if (gHasCtrl) guardWithLoopCtrlOk(a.caBody.tspan, brkCellOpt, contCellOpt, nb0, armFb)
+                        else nb0;
+                    MkCoreArm { caPat: a.caPat, caGuard: ngOpt, caBody: nb }
+                });
+                let hadAnyArmCtrl = anyArmOrGuardCtrl;
+                if (isVoidNode) {
+                    let mTm = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(nsc, narms) };
+                    let afterTm =
+                        if (hadAnyArmCtrl) guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm)
+                        else k(voidUnit);
+                    if (isUnitLitTerm(afterTm) && termIsVoidScm(tm.tscm) && termIsVoidScm(fallbackTm.tscm)) mTm
+                    else prependVoidBefore(sp, mTm, afterTm)
+                } else if (!hadAnyArmCtrl) {
+                    k(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(nsc, narms) })
+                } else {
+                    MkTerm { tspan: tm.tspan, tscm: fallbackTm.tscm, tnode: TmMatch(nsc, narms) }
+                }
+            }),
+        TmTuple(es) ->
+            rewriteLoopCtrlListCpsWithPre(ctx, sp, es, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, nes ->
+                k(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmTuple(nes) })
+            ),
+        TmBin(op, l, r) -> match op {
+            OpAnd -> {
+                let falseLit = MkTerm { tspan: r.tspan, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(false)) };
+                let asIf = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(l, r, falseLit) };
+                rewriteLoopCtrlCpsWithBreakPre(ctx, sp, asIf, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k)
+            },
+            OpOr -> {
+                let trueLit = MkTerm { tspan: r.tspan, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) };
+                let asIf = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(l, trueLit, r) };
+                rewriteLoopCtrlCpsWithBreakPre(ctx, sp, asIf, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k)
+            },
+            _ ->
+                rewriteLoopCtrlListCpsWithPre(ctx, sp, [l, r], brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, vals -> match vals {
+                    Cons(nl, Cons(nr, Nil)) -> k(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(op, nl, nr) }),
+                    _ -> k(tm),
+                }),
+        },
+        TmUn(op, e) ->
+            rewriteLoopCtrlCpsWithBreakPre(ctx, sp, e, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, ne ->
+                k(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(op, ne) })
+            ),
+        TmApplyDir(vd, args) ->
+            rewriteLoopCtrlListCpsWithPre(ctx, sp, args, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, nargs ->
+                k(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, nargs) })
+            ),
+        TmApplyCls(c, args) ->
+            rewriteLoopCtrlListCpsWithPre(ctx, sp, Cons(c, args), brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, nvals -> match nvals {
+                Cons(nc, nargs) -> k(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyCls(nc, nargs) }),
+                _ -> k(tm),
+            }),
+        TmMakeData(an, tag, fs, ftys, tas) ->
+            rewriteLoopCtrlListCpsWithPre(ctx, sp, fs, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, nfs ->
+                k(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeData(an, tag, nfs, ftys, tas) })
+            ),
+        TmGetTag(e) ->
+            rewriteLoopCtrlCpsWithBreakPre(ctx, sp, e, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, ne ->
+                k(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmGetTag(ne) })
+            ),
+    }
+
+def rewriteLoopCtrlCps(
+    ctx: KCtx,
+    sp: Span,
+    tm: TaggedTerm,
+    brkCellOpt: Option String,
+    contCellOpt: Option String,
+    fallbackTm: TaggedTerm,
+    k: TaggedTerm -> TaggedTerm
+): TaggedTerm =
+    rewriteLoopCtrlCpsWithBreakPre(ctx, sp, tm, brkCellOpt, contCellOpt, Nil, fallbackTm, k)
+
+def rewriteLoopCtrl(
+    ctx: KCtx,
+    sp: Span,
+    tm: TaggedTerm,
+    brkCellOpt: Option String,
+    contCellOpt: Option String
+): (TaggedTerm, Bool) =
+    if (!termContainsAnyLoopCtrl(tm)) (tm, false)
+    else {
+        let voidUnit = MkTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
+        (rewriteLoopCtrlCps(ctx, sp, tm, brkCellOpt, contCellOpt, voidUnit, v -> v), true)
+    }
+
+def resetBoolCellBefore(sp: Span, cellOpt: Option String, bodyTm: TaggedTerm): TaggedTerm = match cellOpt {
+    None -> bodyTm,
+    Some(cn) -> {
+        let falseLit = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(false)) };
+        prependVoidBefore(sp, mkLoopCellSet(sp, cn, TyCon("Bool"), falseLit), bodyTm)
+    },
+}
+
+def wrapBoolCellOutsideLoop(sp: Span, tform: Scheme, cellOpt: Option String, inner: TaggedTerm): TaggedTerm = match cellOpt {
+    None -> inner,
+    Some(cn) -> {
+        let falseLit = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(false)) };
+        let cellTy = TyComp(TyCon("Cell"), TyCon("Bool"));
+        MkTerm { tspan: sp, tscm: tform, tnode: TmLet(MkVarDecl { vname: cn, vscm: ScmMono(cellTy) }, mkLoopCellNew(sp, falseLit), inner) }
+    },
+}
+
+def wrapCtrlCellsOutsideLoop(
+    sp: Span,
+    tform: Scheme,
+    brkCellOpt: Option String,
+    condBrkCellOpt: Option String,
+    contCellOpt: Option String,
+    loopTm: TaggedTerm
+): TaggedTerm =
+    wrapBoolCellOutsideLoop(
+        sp, tform, brkCellOpt,
+        wrapBoolCellOutsideLoop(sp, tform, condBrkCellOpt, wrapBoolCellOutsideLoop(sp, tform, contCellOpt, loopTm))
+    )
+
+def findMapTermChild(tm: TaggedTerm, f: TaggedTerm -> Option a): Option a = {
+    let hit: Cell (Option a) = cell None;
+    eachChild(tm, c -> match @hit {
+        None -> hit <- f(c),
+        Some(_) -> (),
+    });
+    @hit
+}
+
+def findTryRetCellInTermBound(tm: TaggedTerm, localTryCells: List String): Option (String, Type) = match tm.tnode {
+    TmMakeCls(vd, _, cont) ->
+        findTryRetCellInTermBound(
+            cont,
+            if (strStartsWith(vd.vname, ".try_ret_")) Cons(vd.vname, localTryCells) else localTryCells
+        ),
+    TmLet(vd, rhs, body) -> match findTryRetCellInTermBound(rhs, localTryCells) {
+        Some(hit) -> Some(hit),
+        None -> findTryRetCellInTermBound(
+            body,
+            if (strStartsWith(vd.vname, ".try_ret_")) Cons(vd.vname, localTryCells) else localTryCells
+        ),
+    },
+    TmApplyDir(vd, Cons(cArg, _)) if (vd.vname == "cellSet" || vd.vname == "$gs$cellSet") ->
+        match (cArg.tnode, schemeBody(cArg.tscm)) {
+            (TmVar(nm), TyComp(TyCon("Cell"), elemTy))
+                if (strStartsWith(nm, ".try_ret_") && !listContainsStr(localTryCells, nm)) ->
+                Some((nm, elemTy)),
+            _ -> findMapTermChild(tm, c -> findTryRetCellInTermBound(c, localTryCells)),
+        },
+    _ -> findMapTermChild(tm, c -> findTryRetCellInTermBound(c, localTryCells)),
+}
+
+def findTryRetCellInTerm(tm: TaggedTerm): Option (String, Type) =
+    findTryRetCellInTermBound(tm, Nil)
+
+def mkTryRetNotStoppedCond(ctx: KCtx, sp: Span, rcName: String, cellElemTy: Type): TaggedTerm =
+    match cellElemTy {
+        TyCon("Bool") -> mkLoopNotCell(sp, rcName),
+        _ -> {
+            let noneCtor = match mapGet(ctx.kCtorMap, "std.option.None") {
+                Some((_, vi)) -> vi.vname,
+                None -> "std.option.None",
+            };
+            let someCtor = match mapGet(ctx.kCtorMap, "std.option.Some") {
+                Some((_, vi)) -> vi.vname,
+                None -> "std.option.Some",
+            };
+            let boolScm = ScmMono(TyCon("Bool"));
+            MkTerm {
+                tspan: sp,
+                tscm: boolScm,
+                tnode: TmMatch(
+                    mkLoopCellGet(sp, rcName, cellElemTy),
+                    [
+                        MkCoreArm { caPat: PatCtor(noneCtor, Nil), caGuard: None, caBody: MkTerm { tspan: sp, tscm: boolScm, tnode: TmLit(LitBool(true)) } },
+                        MkCoreArm { caPat: PatCtor(someCtor, [PatWild]), caGuard: None, caBody: MkTerm { tspan: sp, tscm: boolScm, tnode: TmLit(LitBool(false)) } },
+                    ]
+                ),
+            }
+        },
+    }
+
+def combineBackEdgeOkOpt(sp: Span, aOpt: Option TaggedTerm, bOpt: Option TaggedTerm): Option TaggedTerm =
+    match (aOpt, bOpt) {
+        (Some(a), Some(b)) -> Some(mkLoopAndTerm(sp, a, b)),
+        (Some(a), None) -> Some(a),
+        (None, Some(b)) -> Some(b),
+        (None, None) -> None,
+    }
+
+def lowerWhileWithCtrlAndContracts(
+    ctx: KCtx,
+    loopSpan: Span,
+    bodySpan: Span,
+    tform: Scheme,
+    tc0: TaggedTerm,
+    rawBody: TaggedTerm,
+    hasLoopSpec: Bool,
+    invs: List (Span, Form),
+    decs: List (Span, Form),
+    brkCellOpt: Option String,
+    contCellOpt: Option String,
+    condCtrlOpt: Option (Span, Option String, TaggedTerm)
+): TaggedTerm = {
+    let mkCondHeader = (condBreakPre: List TaggedTerm) -> match condCtrlOpt {
+        None -> tc0,
+        Some((cSp, condBrkOpt, tcRaw)) -> {
+            let trueLit = MkTerm { tspan: cSp, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) };
+            let condFallback = match condBrkOpt {
+                Some(cbn) -> mkLoopNotCell(cSp, cbn),
+                None -> trueLit,
+            };
+            let cpsCond = rewriteLoopCtrlCpsWithBreakPre(
+                ctx, cSp, tcRaw, condBrkOpt, contCellOpt, condBreakPre, condFallback, condVal -> condVal
+            );
+            resetBoolCellBefore(cSp, condBrkOpt, resetBoolCellBefore(cSp, contCellOpt, cpsCond))
+        },
+    };
+    let effCondForChecks = mkCondHeader(Nil);
+    let buildCond = (condBreakPre: List TaggedTerm) -> {
+        let condExpr = mkCondHeader(condBreakPre);
+        match brkCellOpt {
+            Some(bn) -> mkLoopAndTerm(loopSpan, mkLoopNotCell(loopSpan, bn), condExpr),
+            None -> condExpr,
+        }
+    };
+    let gateBodyWithNotCont = (innerTm: TaggedTerm) -> match (condCtrlOpt, contCellOpt) {
+        (Some(_), Some(cn)) -> MkTerm {
+            tspan: bodySpan,
+            tscm: ScmMono(TyVoid),
+            tnode: TmIf(mkLoopNotCell(bodySpan, cn), innerTm, MkTerm { tspan: bodySpan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }),
+        },
+        _ -> innerTm,
+    };
+    let resetContInBody = (innerTm: TaggedTerm) -> match condCtrlOpt {
+        Some(_) -> innerTm,
+        None -> resetBoolCellBefore(bodySpan, contCellOpt, innerTm),
+    };
+    let effBody = resetContInBody(gateBodyWithNotCont(rawBody));
+    let notRetOpt = match findTryRetCellInTerm(effBody) {
+        Some((rcName, rcElemTy)) -> Some(mkTryRetNotStoppedCond(ctx, bodySpan, rcName, rcElemTy)),
+        None -> match findTryRetCellInTerm(effCondForChecks) {
+            Some((rcName, rcElemTy)) -> Some(mkTryRetNotStoppedCond(ctx, bodySpan, rcName, rcElemTy)),
+            None -> None,
+        },
+    };
+    let notBrkOpt = match brkCellOpt {
+        Some(bn) -> Some(mkLoopNotCell(bodySpan, bn)),
+        None -> None,
+    };
+    let backEdgeOkOpt = combineBackEdgeOkOpt(bodySpan, notBrkOpt, notRetOpt);
+    let guardTailChecksWith = (condOpt: Option TaggedTerm, checks: List TaggedTerm) -> match condOpt {
+        None -> checks,
+        Some(okCond) -> match checks {
+            Nil -> Nil,
+            _ -> [MkTerm {
+                tspan: bodySpan,
+                tscm: ScmMono(TyVoid),
+                tnode: TmIf(
+                    okCond,
+                    MkTerm { tspan: bodySpan, tscm: ScmMono(TyVoid), tnode: TmBlock(checks) },
+                    MkTerm { tspan: bodySpan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
+                ),
+            }],
+        },
+    };
+    let wrapDecWithBody = (isCheck: Bool) -> match decs {
+        Nil -> rawBody,
+        Cons((dsp, de), _) -> {
+            let dName = ".sdr_dec_" + intToStr(kUnique(ctx));
+            let dVd = MkVarDecl { vname: dName, vscm: ScmMono(TyCon("Int")) };
+            let dVar = MkTerm { tspan: dsp, tscm: ScmMono(TyCon("Int")), tnode: TmVar(dName) };
+            let dBefore = transformForm(ctx, de);
+            let dAfter = transformForm(ctx, de);
+            let zeroLit = MkTerm { tspan: dsp, tscm: ScmMono(TyCon("Int")), tnode: TmLit(LitInt(0)) };
+            let ge0Cond = MkTerm { tspan: dsp, tscm: ScmMono(TyCon("Bool")), tnode: TmBin(OpGe, dVar, zeroLit) };
+            let ltCond = MkTerm { tspan: dsp, tscm: ScmMono(TyCon("Bool")), tnode: TmBin(OpLt, dAfter, dVar) };
+            let nonNegChk =
+                if (isCheck) mkContractCheckTerm(dsp, "decreases", ge0Cond)
+                else MkTerm {
+                    tspan: dsp, tscm: ScmMono(TyVoid),
+                    tnode: TmApplyDir(MkVarDecl { vname: "$gs$dec_nonneg", vscm: ScmMono(TyArr(TyVoid, [TyCon("Bool")], TyVoid)) }, [ge0Cond]),
+                };
+            let stepChk =
+                if (isCheck) mkContractCheckTerm(dsp, "decreases", ltCond)
+                else MkTerm {
+                    tspan: dsp, tscm: ScmMono(TyVoid),
+                    tnode: TmApplyDir(MkVarDecl { vname: "$gs$dec_step", vscm: ScmMono(TyArr(TyVoid, [TyCon("Bool")], TyVoid)) }, [ltCond]),
+                };
+            let decInner = MkTerm {
+                tspan: bodySpan, tscm: ScmMono(TyVoid),
+                tnode: TmBlock(listAppend([nonNegChk, rawBody], guardTailChecksWith(backEdgeOkOpt, [stepChk]))),
+            };
+            MkTerm { tspan: bodySpan, tscm: ScmMono(TyVoid), tnode: TmLet(dVd, dBefore, decInner) }
+        },
+    };
+    let coreWhile =
+        if (!hasLoopSpec) {
+            MkTerm { tspan: loopSpan, tscm: tform, tnode: TmWhile(buildCond(Nil), effBody) }
+        } else match ctx.kContractMode {
+            ContractErase ->
+                MkTerm { tspan: loopSpan, tscm: tform, tnode: TmWhile(buildCond(Nil), effBody) },
+            ContractCheck -> {
+                let mkInvChecks = () -> {
+                    let rev: Cell (List TaggedTerm) = cell Nil;
+                    forEach(invs, entry -> {
+                        let (isp, ie) = entry;
+                        rev <- Cons(mkContractCheckTerm(isp, "invariant", transformForm(ctx, ie)), @rev)
+                    });
+                    listRev(@rev)
+                };
+                let entryInvChecks = mkInvChecks();
+                let condBreakInvChecks = mkInvChecks();
+                let tailInvChecks = mkInvChecks();
+                let gatedBody = match decs {
+                    Nil -> effBody,
+                    Cons(_, _) -> resetContInBody(gateBodyWithNotCont(wrapDecWithBody(true))),
+                };
+                let bodyWithDec = MkTerm {
+                    tspan: bodySpan, tscm: ScmMono(TyVoid),
+                    tnode: TmBlock(listAppend([gatedBody], guardTailChecksWith(notRetOpt, tailInvChecks))),
+                };
+                let wTerm = MkTerm { tspan: loopSpan, tscm: tform, tnode: TmWhile(buildCond(condBreakInvChecks), bodyWithDec) };
+                match entryInvChecks {
+                    Nil -> wTerm,
+                    _ -> MkTerm { tspan: loopSpan, tscm: tform, tnode: TmBlock(listAppend(entryInvChecks, [wTerm])) },
+                }
+            },
+            ContractKeep -> {
+                let stmtsRev: Cell (List TaggedTerm) = cell Nil;
+                forEach(invs, entry -> {
+                    let (isp, ie) = entry;
+                    let ivd = MkVarDecl { vname: "__sdr_invariant", vscm: ScmMono(TyArr(TyVoid, [TyCon("Bool")], TyVoid)) };
+                    stmtsRev <- Cons(MkTerm { tspan: isp, tscm: ScmMono(TyVoid), tnode: TmApplyDir(ivd, [transformForm(ctx, ie)]) }, @stmtsRev)
+                });
+                let condBreakPre = match condCtrlOpt {
+                    None -> Nil,
+                    Some(_) -> {
+                        let rev: Cell (List TaggedTerm) = cell Nil;
+                        forEach(invs, entry -> {
+                            let (isp, ie) = entry;
+                            let invChk = MkTerm {
+                                tspan: isp, tscm: ScmMono(TyVoid),
+                                tnode: TmApplyDir(MkVarDecl { vname: "$gs$inv_brk", vscm: ScmMono(TyArr(TyVoid, [TyCon("Bool")], TyVoid)) }, [transformForm(ctx, ie)]),
+                            };
+                            rev <- Cons(invChk, @rev)
+                        });
+                        listRev(@rev)
+                    },
+                };
+                let keepBody = match condCtrlOpt {
+                    None -> {
+                        forEach(decs, entry -> {
+                            let (dsp, de) = entry;
+                            let dvd = MkVarDecl { vname: "__sdr_decreases", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int")], TyVoid)) };
+                            stmtsRev <- Cons(MkTerm { tspan: dsp, tscm: ScmMono(TyVoid), tnode: TmApplyDir(dvd, [transformForm(ctx, de)]) }, @stmtsRev)
+                        });
+                        effBody
+                    },
+                    Some(_) -> resetContInBody(gateBodyWithNotCont(wrapDecWithBody(false))),
+                };
+                let loopBody = MkTerm { tspan: bodySpan, tscm: ScmMono(TyVoid), tnode: TmBlock(listAppend(listRev(@stmtsRev), [keepBody])) };
+                MkTerm { tspan: loopSpan, tscm: tform, tnode: TmWhile(buildCond(condBreakPre), loopBody) }
+            },
+        };
+    let condBrkCellOpt = match condCtrlOpt {
+        Some((_, cbOpt, _)) -> cbOpt,
+        None -> None,
+    };
+    wrapCtrlCellsOutsideLoop(loopSpan, tform, brkCellOpt, condBrkCellOpt, contCellOpt, coreWhile)
+}
+
 pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
     let tform = form.ty;
     match form.node {
@@ -629,63 +1401,286 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
         ExIf(c, t, e) -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmIf(transformForm(ctx, c), transformForm(ctx, t), transformForm(ctx, e)) },
         ExWhile(c, b) -> {
             let tc = transformForm(ctx, c);
-            match b.node {
-                ExLoopContract(invs, decs, innerBody) ->
-                    match ctx.kContractMode {
-                        ContractErase ->
-                            MkTerm { tspan: form.pos, tscm: tform, tnode: TmWhile(tc, transformForm(ctx, innerBody)) },
-                        ContractCheck -> {
-                            let invChecksRev: Cell (List TaggedTerm) = cell Nil;
-                            forEach(invs, entry -> {
-                                let (isp, ie) = entry;
-invChecksRev <- Cons(mkContractCheckTerm(isp, "invariant", transformForm(ctx, ie)), @invChecksRev)
-                            });
-                            let invChecks = listRev(@invChecksRev);
-                            let tb = transformForm(ctx, innerBody);
-                            // Wrap loop body with decreases nonneg + strict decrease checks + invariant checks
-                            let bodyWithDec = match decs {
-                                Nil -> MkTerm { tspan: b.pos, tscm: b.ty, tnode: TmBlock(listAppend([tb], invChecks)) },
-                                Cons((dsp, de), _) -> {
-                                    let dName = "__sdr_dec_" + intToStr(kUnique(ctx));
-                                    let dVd = MkVarDecl { vname: dName, vscm: ScmMono(TyCon("Int")) };
-                                    let dVar = MkTerm { tspan: dsp, tscm: ScmMono(TyCon("Int")), tnode: TmVar(dName) };
-                                    let dBefore = transformForm(ctx, de);
-                                    let dAfter = transformForm(ctx, de);
-                                    let nonNegChk = mkDecreasesCheckTerm(dsp, dVar);
-                                    let decCond = MkTerm { tspan: dsp, tscm: ScmMono(TyCon("Bool")), tnode: TmBin(OpLt, dAfter, dVar) };
-                                    let stepChk = mkContractCheckTerm(dsp, "decreases", decCond);
-                                    let innerSeq = MkTerm {
-                                        tspan: b.pos, tscm: b.ty,
-                                        tnode: TmBlock(listAppend([nonNegChk, tb, stepChk], invChecks)),
-                                    };
-                                    MkTerm { tspan: b.pos, tscm: b.ty, tnode: TmLet(dVd, dBefore, innerSeq) }
-                                },
-                            };
-                            let wTerm = MkTerm { tspan: form.pos, tscm: tform, tnode: TmWhile(tc, bodyWithDec) };
-                            match invChecks {
-                                Nil -> wTerm,
-                                _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmBlock(listAppend(invChecks, [wTerm])) },
+            let (hasSpec, invs, decs, innerBodyForm) = match b.node {
+                ExLoopContract(is, ds, ib) -> (true, is, ds, ib),
+                _ -> (false, Nil, Nil, b),
+            };
+            let rawTb = transformForm(ctx, innerBodyForm);
+            let (hasBrkC, hasContC) = termHasLoopCtrl(tc);
+            let (hasBrkB, hasContB) = termHasLoopCtrl(rawTb);
+            if (hasBrkC || hasContC) {
+                let brkOpt = if (hasBrkB) Some(".loop_brk_" + intToStr(kUnique(ctx))) else None;
+                let condBrkOpt = if (hasBrkC) Some(".cond_brk_" + intToStr(kUnique(ctx))) else None;
+                let contOpt = if (hasContC || hasContB) Some(".loop_cont_" + intToStr(kUnique(ctx))) else None;
+                let (cleanTb, _) = rewriteLoopCtrl(ctx, b.pos, rawTb, brkOpt, contOpt);
+                let trueLit = MkTerm { tspan: c.pos, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) };
+                lowerWhileWithCtrlAndContracts(ctx, form.pos, b.pos, tform, trueLit, cleanTb, hasSpec, invs, decs, brkOpt, contOpt, Some((c.pos, condBrkOpt, tc)))
+            } else {
+                let brkOpt = if (hasBrkB) Some(".loop_brk_" + intToStr(kUnique(ctx))) else None;
+                let contOpt = if (hasContB) Some(".loop_cont_" + intToStr(kUnique(ctx))) else None;
+                let cleanTb =
+                    if (hasBrkB || hasContB) {
+                        let (rw, _) = rewriteLoopCtrl(ctx, form.pos, rawTb, brkOpt, contOpt);
+                        rw
+                    } else rawTb;
+                lowerWhileWithCtrlAndContracts(ctx, form.pos, b.pos, tform, tc, cleanTb, hasSpec, invs, decs, brkOpt, contOpt, None)
+            }
+        },
+        ExBreak -> MkTerm {
+            tspan: form.pos,
+            tscm: tform,
+            tnode: TmApplyDir(MkVarDecl { vname: "$gs$loop_break", vscm: ScmMono(TyArr(TyVoid, Nil, TyVoid)) }, Nil),
+        },
+        ExContinue -> MkTerm {
+            tspan: form.pos,
+            tscm: tform,
+            tnode: TmApplyDir(MkVarDecl { vname: "$gs$loop_continue", vscm: ScmMono(TyArr(TyVoid, Nil, TyVoid)) }, Nil),
+        },
+        ExFor(pat, iter, b, stopOpt) -> {
+            let sp = form.pos;
+            let voidScm = ScmMono(TyVoid);
+            let intTy = TyCon("Int");
+            let boolTy = TyCon("Bool");
+            let intScm = ScmMono(intTy);
+            let boolScm = ScmMono(boolTy);
+            let iterTy = schemeBody(iter.ty);
+            let iterTerm = transformForm(ctx, iter);
+            let stopTermOpt = mapOption(stopOpt, sc -> transformForm(ctx, sc));
+            let (hasSpec, invs, decs, innerBodyForm) = match b.node {
+                ExLoopContract(is, ds, ib) -> (true, is, ds, ib),
+                _ -> (false, Nil, Nil, b),
+            };
+            let (kindCode, elemTy) = match iterTy {
+                TyComp(TyCon("List"), et) -> (0, et),
+                TyComp(TyCon("MutArray"), et) -> (1, et),
+                TyComp(TyCon("ImmArray"), et) -> (2, et),
+                TyComp(TyCon("std.vec.Vec"), et) -> (3, et),
+                TyCon("std.bytes.Bytes") -> (4, intTy),
+                _ -> (0, intTy),
+            };
+            let (normPat, patBinds) = normalizeAndCollectPattern(ctx, pat, elemTy);
+            let savedEnv = @ctx.kLocalEnv;
+            let savedDirect = @ctx.kLocalDirect;
+            let savedPoly = @ctx.kPolyLifted;
+            let savedRenames = @ctx.kLocalRenames;
+            let bindNames = listMap(patBinds, (pb: (String, Scheme)) -> { let (bn, _) = pb; bn });
+            ctx.kLocalEnv <- listAppend(patBinds, savedEnv);
+            ctx.kLocalDirect <- listAppend(listMap(bindNames, bn -> (bn, "")), savedDirect);
+            ctx.kPolyLifted <- shadowPolyNames(savedPoly, bindNames);
+            ctx.kLocalRenames <- shadowStrPairs(savedRenames, bindNames);
+            let rawInner = transformForm(ctx, innerBodyForm);
+            ctx.kLocalEnv <- savedEnv;
+            ctx.kLocalDirect <- savedDirect;
+            ctx.kPolyLifted <- savedPoly;
+            ctx.kLocalRenames <- savedRenames;
+
+            let (hasBrk, hasCont) = termHasLoopCtrl(rawInner);
+            let brkOpt = if (hasBrk) Some(".for_brk_" + intToStr(kUnique(ctx))) else None;
+            let contOpt = if (hasCont) Some(".for_cont_" + intToStr(kUnique(ctx))) else None;
+            let cleanInner =
+                if (hasBrk || hasCont) {
+                    let (rw, _) = rewriteLoopCtrl(ctx, sp, rawInner, brkOpt, contOpt);
+                    rw
+                } else rawInner;
+
+            let bindElemIntoBody = (elemTm: TaggedTerm, stepBody: TaggedTerm) -> match normPat {
+                PatWild -> stepBody,
+                PatVar(vn, _) -> MkTerm {
+                    tspan: sp,
+                    tscm: voidScm,
+                    tnode: TmLet(MkVarDecl { vname: vn, vscm: ScmMono(elemTy) }, elemTm, stepBody),
+                },
+                _ -> MkTerm {
+                    tspan: sp,
+                    tscm: voidScm,
+                    tnode: TmMatch(elemTm, [MkCoreArm { caPat: normPat, caGuard: None, caBody: stepBody }]),
+                },
+            };
+            let withStopCond = (baseCond: TaggedTerm) -> match stopTermOpt {
+                Some(sc) -> mkLoopAndTerm(sp, sc, baseCond),
+                None -> baseCond,
+            };
+
+            if (kindCode == 0) {
+                let curName = ".for_cur_" + intToStr(kUnique(ctx));
+                let listTy = TyComp(TyCon("List"), elemTy);
+                let cellListTy = TyComp(TyCon("Cell"), listTy);
+                let nilPat = PatCtor("Nil", Nil);
+                let hasMoreCond = MkTerm {
+                    tspan: sp,
+                    tscm: boolScm,
+                    tnode: TmMatch(
+                        mkLoopCellGet(sp, curName, listTy),
+                        [
+                            MkCoreArm { caPat: nilPat, caGuard: None, caBody: MkTerm { tspan: sp, tscm: boolScm, tnode: TmLit(LitBool(false)) } },
+                            MkCoreArm { caPat: PatCtor("Cons", [PatWild, PatWild]), caGuard: None, caBody: MkTerm { tspan: sp, tscm: boolScm, tnode: TmLit(LitBool(true)) } },
+                        ]
+                    ),
+                };
+                let elName = ".for_el_" + intToStr(kUnique(ctx));
+                let restName = ".for_rest_" + intToStr(kUnique(ctx));
+                let elVar = MkTerm { tspan: sp, tscm: ScmMono(elemTy), tnode: TmVar(elName) };
+                let restVar = MkTerm { tspan: sp, tscm: ScmMono(listTy), tnode: TmVar(restName) };
+                let advCur = mkLoopCellSet(sp, curName, listTy, restVar);
+                let stepWithElem = bindElemIntoBody(elVar, cleanInner);
+                let armBody = MkTerm { tspan: sp, tscm: voidScm, tnode: TmBlock([advCur, stepWithElem]) };
+                let listStep = MkTerm {
+                    tspan: sp,
+                    tscm: voidScm,
+                    tnode: TmMatch(
+                        mkLoopCellGet(sp, curName, listTy),
+                        [
+                            MkCoreArm { caPat: PatCtor("Cons", [PatVar(elName, sp), PatVar(restName, sp)]), caGuard: None, caBody: armBody },
+                            MkCoreArm { caPat: nilPat, caGuard: None, caBody: MkTerm { tspan: sp, tscm: voidScm, tnode: TmLit(LitUnit) } },
+                        ]
+                    ),
+                };
+                let loopCore = lowerWhileWithCtrlAndContracts(
+                    ctx, sp, b.pos, tform, withStopCond(hasMoreCond), listStep, hasSpec, invs, decs, brkOpt, contOpt, None
+                );
+                MkTerm {
+                    tspan: sp,
+                    tscm: tform,
+                    tnode: TmLet(MkVarDecl { vname: curName, vscm: ScmMono(cellListTy) }, mkLoopCellNew(sp, iterTerm), loopCore),
+                }
+            } else {
+                let zeroLit = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(0)) };
+                let oneLit = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(1)) };
+                let idxCellName = ".for_idx_" + intToStr(kUnique(ctx));
+                let cellIntTy = TyComp(TyCon("Cell"), intTy);
+                let iName = ".for_i_" + intToStr(kUnique(ctx));
+                let iVar = MkTerm { tspan: sp, tscm: intScm, tnode: TmVar(iName) };
+                let nextIdx = MkTerm { tspan: sp, tscm: intScm, tnode: TmBin(OpAdd, iVar, oneLit) };
+                let advIdx = mkLoopCellSet(sp, idxCellName, intTy, nextIdx);
+
+                let buildIndexedLoop = (lenCondExpr: TaggedTerm, getElemExpr: TaggedTerm) -> {
+                    let effCond = MkTerm {
+                        tspan: sp,
+                        tscm: boolScm,
+                        tnode: TmBin(OpLt, mkLoopCellGet(sp, idxCellName, intTy), lenCondExpr),
+                    };
+                    let elName = ".for_el_" + intToStr(kUnique(ctx));
+                    let elVar = MkTerm { tspan: sp, tscm: ScmMono(elemTy), tnode: TmVar(elName) };
+                    let elemStep = bindElemIntoBody(elVar, cleanInner);
+                    let iterStep = MkTerm {
+                        tspan: sp,
+                        tscm: voidScm,
+                        tnode: TmLet(
+                            MkVarDecl { vname: iName, vscm: intScm },
+                            mkLoopCellGet(sp, idxCellName, intTy),
+                            MkTerm {
+                                tspan: sp,
+                                tscm: voidScm,
+                                tnode: TmBlock([
+                                    advIdx,
+                                    MkTerm { tspan: sp, tscm: voidScm, tnode: TmLet(MkVarDecl { vname: elName, vscm: ScmMono(elemTy) }, getElemExpr, elemStep) },
+                                ]),
                             }
-                        },
-                        ContractKeep -> {
-                            // `keep` mode for `sidra verify`: canonical order [invs..., decs..., innerBody]
-                            let stmtsRev: Cell (List TaggedTerm) = cell Nil;
-                            forEach(invs, entry -> {
-                                let (isp, ie) = entry;
-                                let ivd = MkVarDecl { vname: "__sdr_invariant", vscm: ScmMono(TyArr(TyVoid, [TyCon("Bool")], TyVoid)) };
-                                stmtsRev <- Cons(MkTerm { tspan: isp, tscm: ScmMono(TyVoid), tnode: TmApplyDir(ivd, [transformForm(ctx, ie)]) }, @stmtsRev)
-                            });
-                            forEach(decs, entry -> {
-                                let (dsp, de) = entry;
-                                let dvd = MkVarDecl { vname: "__sdr_decreases", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int")], TyVoid)) };
-                                stmtsRev <- Cons(MkTerm { tspan: dsp, tscm: ScmMono(TyVoid), tnode: TmApplyDir(dvd, [transformForm(ctx, de)]) }, @stmtsRev)
-                            });
-                            let tb = transformForm(ctx, innerBody);
-                            let loopBody = MkTerm { tspan: b.pos, tscm: b.ty, tnode: TmBlock(listAppend(listRev(@stmtsRev), [tb])) };
-                            MkTerm { tspan: form.pos, tscm: tform, tnode: TmWhile(tc, loopBody) }
-                        },
-                    },
-                _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmWhile(tc, transformForm(ctx, b)) },
+                        ),
+                    };
+                    let loopCore = lowerWhileWithCtrlAndContracts(
+                        ctx, sp, b.pos, tform, withStopCond(effCond), iterStep, hasSpec, invs, decs, brkOpt, contOpt, None
+                    );
+                    MkTerm {
+                        tspan: sp,
+                        tscm: tform,
+                        tnode: TmLet(MkVarDecl { vname: idxCellName, vscm: ScmMono(cellIntTy) }, mkLoopCellNew(sp, zeroLit), loopCore),
+                    }
+                };
+
+                if (kindCode == 1 || kindCode == 2) {
+                    let arrName = ".for_arr_" + intToStr(kUnique(ctx));
+                    let arrVar = MkTerm { tspan: sp, tscm: ScmMono(iterTy), tnode: TmVar(arrName) };
+                    let lenName = ".for_len_" + intToStr(kUnique(ctx));
+                    let lenVar = MkTerm { tspan: sp, tscm: intScm, tnode: TmVar(lenName) };
+                    let lenFn = if (kindCode == 2) "immArrayLen" else "arrayLen";
+                    let getFn = if (kindCode == 2) "immArrayGet" else "arrayGet";
+                    let lenCall = MkTerm {
+                        tspan: sp,
+                        tscm: intScm,
+                        tnode: TmApplyDir(MkVarDecl { vname: lenFn, vscm: ScmMono(TyArr(TyVoid, [iterTy], intTy)) }, [arrVar]),
+                    };
+                    let getCall = MkTerm {
+                        tspan: sp,
+                        tscm: ScmMono(elemTy),
+                        tnode: TmApplyDir(MkVarDecl { vname: getFn, vscm: ScmMono(TyArr(TyVoid, [iterTy, intTy], elemTy)) }, [arrVar, iVar]),
+                    };
+                    let loopBody = buildIndexedLoop(lenVar, getCall);
+                    MkTerm {
+                        tspan: sp,
+                        tscm: tform,
+                        tnode: TmLet(
+                            MkVarDecl { vname: arrName, vscm: ScmMono(iterTy) },
+                            iterTerm,
+                            MkTerm { tspan: sp, tscm: tform, tnode: TmLet(MkVarDecl { vname: lenName, vscm: intScm }, lenCall, loopBody) }
+                        ),
+                    }
+                } else if (kindCode == 3) {
+                    let ctorInfo = mapGet(ctx.kCtorMap, "std.vec.Vec");
+                    let vecPatCtor = match ctorInfo {
+                        Some((_, vi)) -> vi.vname,
+                        None -> "std.vec.Vec",
+                    };
+                    let mutArrTy = TyComp(TyCon("MutArray"), elemTy);
+                    let arrCellName = ".for_varr_" + intToStr(kUnique(ctx));
+                    let lenCellName = ".for_vlen_" + intToStr(kUnique(ctx));
+                    let arrGet = MkTerm {
+                        tspan: sp,
+                        tscm: ScmMono(elemTy),
+                        tnode: TmApplyDir(
+                            MkVarDecl { vname: "arrayGet", vscm: ScmMono(TyArr(TyVoid, [mutArrTy, intTy], elemTy)) },
+                            [mkLoopCellGet(sp, arrCellName, mutArrTy), iVar]
+                        ),
+                    };
+                    let loopBody = buildIndexedLoop(mkLoopCellGet(sp, lenCellName, intTy), arrGet);
+                    MkTerm {
+                        tspan: sp,
+                        tscm: tform,
+                        tnode: TmMatch(
+                            iterTerm,
+                            [MkCoreArm {
+                                caPat: PatCtor(vecPatCtor, [PatVar(arrCellName, sp), PatVar(lenCellName, sp)]),
+                                caGuard: None,
+                                caBody: loopBody,
+                            }]
+                        ),
+                    }
+                } else {
+                    let ctorInfo = mapGet(ctx.kCtorMap, "std.bytes.Bytes");
+                    let bytesPatCtor = match ctorInfo {
+                        Some((_, vi)) -> vi.vname,
+                        None -> "std.bytes.Bytes",
+                    };
+                    let ptrTy = TyCon("Ptr");
+                    let rawCellName = ".for_braw_" + intToStr(kUnique(ctx));
+                    let lenCellName = ".for_blen_" + intToStr(kUnique(ctx));
+                    let byteCall = MkTerm {
+                        tspan: sp,
+                        tscm: intScm,
+                        tnode: TmApplyDir(
+                            MkVarDecl { vname: "ptrByteAt", vscm: ScmMono(TyArr(TyVoid, [ptrTy, intTy], intTy)) },
+                            [mkLoopCellGet(sp, rawCellName, ptrTy), iVar]
+                        ),
+                    };
+                    let byteVal = MkTerm {
+                        tspan: sp,
+                        tscm: intScm,
+                        tnode: TmBin(OpBitAnd, byteCall, MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(255)) }),
+                    };
+                    let loopBody = buildIndexedLoop(mkLoopCellGet(sp, lenCellName, intTy), byteVal);
+                    MkTerm {
+                        tspan: sp,
+                        tscm: tform,
+                        tnode: TmMatch(
+                            iterTerm,
+                            [MkCoreArm {
+                                caPat: PatCtor(bytesPatCtor, [PatVar(rawCellName, sp), PatVar(lenCellName, sp), PatWild]),
+                                caGuard: None,
+                                caBody: loopBody,
+                            }]
+                        ),
+                    }
+                }
             }
         },
         ExContract(fc, innerBody) ->
@@ -809,6 +1804,96 @@ acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
                     });
                     @acc
                 }
+            },
+        },
+
+        ExStructUpdate(cname, baseForm, namedFields) -> match mapGet(ctx.kCtorMap, cname) {
+            None -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmLit(LitInt(0)) },
+            Some((adtName, vinfo)) -> {
+                let declNames = match vinfo.fieldNames {
+                    Some(ns) -> ns,
+                    None -> Nil,
+                };
+                let targs = extractTypeArgs(schemeBody(tform));
+                let fieldSub = match mapGet(ctx.kAdtReg, adtName) {
+                    Some(ainfo) -> buildPairMap(ainfo.typeParams, targs),
+                    None -> mapNew(),
+                };
+                let bindingsRev = cell Nil;
+                let baseTerm = transformForm(ctx, baseForm);
+                let baseVar = match baseTerm.tnode {
+                    TmVar(_) -> baseTerm,
+                    _ -> {
+                        let baseName = ".ru_base_" + intToStr(kUnique(ctx));
+                        let baseVd = MkVarDecl { vname: baseName, vscm: baseTerm.tscm };
+                        bindingsRev <- Cons((baseVd, baseTerm), @bindingsRev);
+                        MkTerm { tspan: baseTerm.tspan, tscm: baseTerm.tscm, tnode: TmVar(baseName) }
+                    },
+                };
+                let overrideTermsRev = cell Nil;
+                forEach(namedFields, entry -> {
+                    let (fnm, ff) = entry;
+                    let tt = transformForm(ctx, ff);
+                    if (isAtomicStructFieldTerm(tt)) {
+                        overrideTermsRev <- Cons((fnm, tt), @overrideTermsRev)
+                    } else {
+                        let tmpName = ".ru_f_" + intToStr(kUnique(ctx));
+                        let tmpVd = MkVarDecl { vname: tmpName, vscm: tt.tscm };
+                        let tmpVar = MkTerm { tspan: tt.tspan, tscm: tt.tscm, tnode: TmVar(tmpName) };
+                        bindingsRev <- Cons((tmpVd, tt), @bindingsRev);
+                        overrideTermsRev <- Cons((fnm, tmpVar), @overrideTermsRev)
+                    }
+                });
+                let evaledOverrides = listRev(@overrideTermsRev);
+                let patsRev = cell Nil;
+                let termsRev = cell Nil;
+                let ftysRev = cell Nil;
+                let curNames = cell declNames;
+                let curFts = cell vinfo.fieldTypes;
+                while (match (@curNames, @curFts) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                    match (@curNames, @curFts) {
+                        (Cons(dn, rn), Cons(rawFt, rft)) -> {
+                            curNames <- rn;
+                            curFts <- rft;
+                            match assocLookup(evaledOverrides, dn) {
+                                Some(ovTerm) -> {
+                                    patsRev <- Cons(PatWild, @patsRev);
+                                    ftysRev <- Cons(schemeBody(ovTerm.tscm), @ftysRev);
+                                    termsRev <- Cons(ovTerm, @termsRev)
+                                },
+                                None -> {
+                                    let cpName = ".ru_c_" + intToStr(kUnique(ctx));
+                                    let fty = applyExplicitSubst(rawFt, fieldSub);
+                                    let cpTerm = MkTerm { tspan: form.pos, tscm: ScmMono(fty), tnode: TmVar(cpName) };
+                                    patsRev <- Cons(PatVar(cpName, form.pos), @patsRev);
+                                    ftysRev <- Cons(fty, @ftysRev);
+                                    termsRev <- Cons(cpTerm, @termsRev)
+                                },
+                            }
+                        },
+                        _ -> { curNames <- Nil; curFts <- Nil },
+                    }
+                };
+                let makeTerm = MkTerm {
+                    tspan: form.pos,
+                    tscm: tform,
+                    tnode: TmMakeData(adtName, vinfo.tag, listRev(@termsRev), listRev(@ftysRev), targs),
+                };
+                let arm = MkCoreArm {
+                    caPat: PatCtor(vinfo.vname, listRev(@patsRev)),
+                    caGuard: None,
+                    caBody: makeTerm,
+                };
+                let acc = cell (MkTerm {
+                    tspan: form.pos,
+                    tscm: tform,
+                    tnode: TmMatch(baseVar, [arm]),
+                });
+                forEach(@bindingsRev, entry -> {
+                    let (bvd, bval) = entry;
+                    acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
+                });
+                @acc
             },
         },
 

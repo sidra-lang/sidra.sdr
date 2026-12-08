@@ -22,17 +22,18 @@ use ast.{
     UnNot, UnNeg, UnBitNot,
     VarDecl, MkVarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    listContainsStr,
+    listContainsStr, addUniqueStr,
     Plate, eachChild
 }
 use infer.{
     VariantInfo, applyExplicitSubst, buildPairMap, findVariantByName
 }
 use core.{
-    TaggedTerm, CoreArm,
+    TaggedTerm, MkTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, CoreProgram, extractTypeArgs,
+    MkCoreCloneOps, allocFreshCoreBinder, coreCloneTerm, lookupInlineEnv,
     ScalarArray, PointerArray, RawBytes, CopiedString, ScopeStack, ScopeScratch, ScopeFree, scopedAllocPlan, scopeSlotLimit, ContainerGroup, ContainerCell, ScopeRegion, RegionVariantLayout, regionScopeNamed
 }
 use core.escape.isScopePrimitive
@@ -702,20 +703,36 @@ def emitGuardedMatchChain(
         },
     }
 
-def emitParamList(ctx: DumpCtx, b: Bytes, fnName: String, params: List VarDecl): Void = {
+def emitParamListWithNames(ctx: DumpCtx, b: Bytes, fnName: String, params: List VarDecl, emitNames: List String): Void = {
     bytesPushByte(b, 40);
     let first = cell true;
+    let curEmit = cell emitNames;
     forEach(params, (vd: VarDecl) -> {
         if (!@first) bytesPushByte(b, 32) else first <- false;
+        let outName = match @curEmit {
+            Cons(en, rest) -> { curEmit <- rest; en },
+            Nil -> vd.vname,
+        };
         let pMode = if (mapContains(ctx.dcParamShared, fnName + ":" + vd.vname)) "shared" else "local";
         bytesPushByte(b, 40);
-        pushQuotedStr(b, vd.vname);
+        pushQuotedStr(b, outName);
         bytesPushByte(b, 32);
         emitCoreTyWithMode(ctx, b, schemeBody(vd.vscm), pMode);
         bytesPushByte(b, 41)
     });
     bytesPushByte(b, 41)
 }
+
+def emitParamList(ctx: DumpCtx, b: Bytes, fnName: String, params: List VarDecl): Void =
+    emitParamListWithNames(ctx, b, fnName, params, Nil)
+
+def pairClosureFvs(fnFvs: List VarDecl, clsFvs: List String): List (VarDecl, String) =
+    if (listLen(fnFvs) == listLen(clsFvs)) {
+        match (fnFvs, clsFvs) {
+            (Cons(fvd, fs2), Cons(cn, cs2)) -> Cons((fvd, cn), pairClosureFvs(fs2, cs2)),
+            _ -> Nil,
+        }
+    } else listMap(fnFvs, (fvd: VarDecl) -> (fvd, fvd.vname))
 
 def emitRecClsSelfLam(
     ctx: DumpCtx,
@@ -724,7 +741,7 @@ def emitRecClsSelfLam(
     clsMode: String,
     rMode: String,
     retTy: Type,
-    otherFvs: List VarDecl,
+    fvNames: List String,
     extraGlobs: List GlobalValDef
 ): Void = {
     bytesPushStr(b, "(lam ");
@@ -741,7 +758,7 @@ def emitRecClsSelfLam(
         bytesPushByte(b, 41)
     };
     forEach(fd.fnParams, (pvd: VarDecl) -> pushVar(pvd.vname));
-    forEach(otherFvs, (fvd: VarDecl) -> pushVar(fvd.vname));
+    forEach(fvNames, (nm: String) -> pushVar(nm));
     forEach(extraGlobs, (g: GlobalValDef) -> pushVar("__glob$" + g.gvName));
     bytesPushStr(b, "))")
 }
@@ -848,25 +865,92 @@ def emitCoreTerm(ctx: DumpCtx, b: Bytes, tm: TaggedTerm): Void = match tm.tnode 
                 let recursive = listContainsStr(cls.clsFvs, vd.vname);
                 let hasContainerPlan = mapContains(ctx.dcProg.coreEscape.escContainerPlans, fd.fnName);
                 let hasRegionPlan = mapContains(ctx.dcProg.coreEscape.escRegionScopes, fd.fnName);
+                let fvPairs = pairClosureFvs(fd.fnFvs, cls.clsFvs);
                 if (!recursive && !hasContainerPlan && !hasRegionPlan) {
+                    let curFn = @ctx.dcCurFn;
+                    let resolvedPairs = listMap(fvPairs, (pair: (VarDecl, String)) -> {
+                        let (fvd, cn) = pair;
+                        (fvd.vname, dumpScopeRef(@ctx.dcScopeAliases, curFn, cn))
+                    });
+                    let substPairs = listFilter(resolvedPairs, (pair: (String, String)) -> {
+                        let (src, dst) = pair;
+                        src != dst
+                    });
+                    let captureTargets = cell Nil;
+                    forEach(substPairs, (pair: (String, String)) -> {
+                        let (src, dst) = pair;
+                        captureTargets <- addUniqueStr(@captureTargets, dst);
+                        if (mapContains(ctx.dcFnLocalVars, curFn + ":" + dst) || mapContains(ctx.dcFnLocalVars, fd.fnName + ":" + src)) {
+                            mapInsert(ctx.dcFnLocalVars, fd.fnName + ":" + dst, true)
+                        }
+                    });
+                    let targets = @captureTargets;
+                    let emitParamNamesRev = cell Nil;
+                    let initEnv = cell substPairs;
+                    forEach(fd.fnParams, (pvd: VarDecl) -> {
+                        let outName =
+                            if (listContainsStr(targets, pvd.vname)) allocFreshCoreBinder(ctx.dcFreshCnt, "cap", pvd.vname)
+                            else pvd.vname;
+                        emitParamNamesRev <- Cons(outName, @emitParamNamesRev);
+                        initEnv <- Cons((pvd.vname, outName), @initEnv)
+                    });
+                    let substBody = match substPairs {
+                        Nil -> fd.fnBody,
+                        _ -> {
+                            let freshBinder = (hint: String) ->
+                                if (listContainsStr(targets, hint)) allocFreshCoreBinder(ctx.dcFreshCnt, "cap", hint)
+                                else hint;
+                            coreCloneTerm(
+                                MkCoreCloneOps {
+                                    ccSpan: None,
+                                    ccFreshBinder: freshBinder,
+                                    ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) ->
+                                        MkTerm { tspan: origTm.tspan, tscm: origTm.tscm, tnode: TmVar(lookupInlineEnv(curEnv, v)) },
+                                    ccRewriteApplyDir: None,
+                                    ccRewriteMakeCls: None,
+                                },
+                                fd.fnBody,
+                                @initEnv
+                            )
+                        },
+                    };
                     bytesPushStr(b, "(let ");
                     pushQuotedStr(b, vd.vname);
                     bytesPushStr(b, " (lam ");
                     bytesPushStr(b, clsMode);
                     bytesPushByte(b, 32);
-                    emitParamList(ctx, b, fd.fnName, fd.fnParams);
+                    emitParamListWithNames(ctx, b, fd.fnName, fd.fnParams, listRev(@emitParamNamesRev));
                     bytesPushByte(b, 32);
                     emitCoreTyWithMode(ctx, b, retTy, rMode);
                     bytesPushByte(b, 32);
                     let prevFn = @ctx.dcCurFn;
                     ctx.dcCurFn <- fd.fnName;
-                    emitCoreTerm(ctx, b, fd.fnBody);
+                    emitCoreTerm(ctx, b, substBody);
                     ctx.dcCurFn <- prevFn;
                     bytesPushStr(b, ") ");
                     emitCoreTerm(ctx, b, body);
                     bytesPushByte(b, 41)
                 } else {
-                    let otherFvs = listFilter(fd.fnFvs, (fvd: VarDecl) -> fvd.vname != vd.vname);
+                    let sameArity = listLen(fd.fnFvs) == listLen(cls.clsFvs);
+                    let isSelfSlot = (pair: (VarDecl, String)) -> {
+                        let (fvd, cn) = pair;
+                        if (sameArity) cn == vd.vname else fvd.vname == vd.vname
+                    };
+                    let selfFormalName = match listFilter(fvPairs, isSelfSlot) {
+                        Cons((fvd, _), _) -> fvd.vname,
+                        Nil -> vd.vname,
+                    };
+                    let otherFvPairs = listFilter(fvPairs, pair -> !isSelfSlot(pair));
+                    let otherFvs = listMap(otherFvPairs, (pair: (VarDecl, String)) -> {
+                        let (fvd, _) = pair;
+                        fvd
+                    });
+                    let formalOtherFvNames = listMap(otherFvs, (fvd: VarDecl) -> fvd.vname);
+                    let curFn = @ctx.dcCurFn;
+                    let actualOtherFvNames = listMap(otherFvPairs, (pair: (VarDecl, String)) -> {
+                        let (_, cn) = pair;
+                        dumpScopeRef(@ctx.dcScopeAliases, curFn, cn)
+                    });
                     let extraGlobs = match mapGet(ctx.dcFnGlobs, fd.fnName) {
                         Some(gs) -> gs,
                         None -> Nil,
@@ -900,9 +984,9 @@ def emitCoreTerm(ctx: DumpCtx, b: Bytes, tm: TaggedTerm): Void = match tm.tnode 
                         bytesPushByte(rb, 32);
                         if (recursive) {
                             bytesPushStr(rb, "(let ");
-                            pushQuotedStr(rb, vd.vname);
+                            pushQuotedStr(rb, selfFormalName);
                             bytesPushByte(rb, 32);
-                            emitRecClsSelfLam(ctx, rb, fd, clsMode, rMode, retTy, otherFvs, extraGlobs);
+                            emitRecClsSelfLam(ctx, rb, fd, clsMode, rMode, retTy, formalOtherFvNames, extraGlobs);
                             bytesPushByte(rb, 32)
                         };
                         let prevFn = @ctx.dcCurFn;
@@ -919,7 +1003,7 @@ def emitCoreTerm(ctx: DumpCtx, b: Bytes, tm: TaggedTerm): Void = match tm.tnode 
                     bytesPushStr(b, "(let ");
                     pushQuotedStr(b, vd.vname);
                     bytesPushByte(b, 32);
-                    emitRecClsSelfLam(ctx, b, fd, clsMode, rMode, retTy, otherFvs, extraGlobs);
+                    emitRecClsSelfLam(ctx, b, fd, clsMode, rMode, retTy, actualOtherFvNames, extraGlobs);
                     bytesPushByte(b, 32);
                     emitCoreTerm(ctx, b, body);
                     bytesPushByte(b, 41)
@@ -1035,7 +1119,7 @@ def emitCoreTerm(ctx: DumpCtx, b: Bytes, tm: TaggedTerm): Void = match tm.tnode 
                 bytesPushByte(b, 41)
             } else {
                 let dumpRawName =
-                    if (vd.vname == "$gs$assert") "__sdr_builtin_assert"
+                    if (vd.vname == "$gs$assert" || vd.vname == "$gs$dec_nonneg" || vd.vname == "$gs$dec_step" || vd.vname == "$gs$inv_brk") "__sdr_builtin_assert"
                     else if (vd.vname == "$gs$assume") "__sdr_builtin_assume"
                     else if (!mapContains(ctx.dcProg.coreExterns, vd.vname)
                         && !mapContains(ctx.dcProg.coreFns, vd.vname)

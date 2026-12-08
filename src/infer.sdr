@@ -17,7 +17,7 @@ use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     isModeVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen,
     materializeFreshVarsInType, materializeFreshVarsInConstraints,
-    composeTypes, ftvOrdered, listContainsStr, addUniqueStr, sortUniqueStrings, assocLookup, findStrIndex, forEachZip, tryZipForEach, typeToString, prettySymbolName, typesEqual,
+    composeTypes, ftvOrdered, listContainsStr, addUniqueStr, sortUniqueStrings, assocLookup, findStrIndex, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType, typesEqual,
     ConstraintSpec, MkConstraint,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
@@ -30,8 +30,8 @@ use ast.{
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     MatchArm, MkMatchArm,
     Form, MkForm, mkTypedForm,
-    ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry,
+    ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
+    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExMatch, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause, MkEnsuresClause, MkFnContract,
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl,
@@ -62,7 +62,7 @@ use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, TySubst, tySubstNew, c
 pub use infer.concepts.{
     decomposeAdtType, canMatchInstancePattern, canMatchInstancePatList, matchInstancePattern, matchInstancePatList, isConcreteTypeSend
 }
-use infer.concepts.{SendNo, instantiateScheme, joinTypeListStr, applyFunDeps, expandGivenClosure, buildGivenFunDepEqSubst, evalSendStatus, dischargeSendIf, hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList, dischargeWantedFixedPoint, generalizeType, typeContainsScopedCached, substFormTypeAnnotations, inferPass3Concepts, inferPass4Instances}
+use infer.concepts.{SendNo, instantiateScheme, joinTypeListStr, applyFunDeps, expandGivenClosure, buildGivenFunDepEqSubst, evalSendStatus, dischargeSendIf, hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList, dischargeWantedFixedPoint, generalizeType, generalizeTypeWithTryDefault, typeContainsScopedCached, substFormTypeAnnotations, inferPass3Concepts, inferPass4Instances}
 
 def trackerSchemeHasFreeVar(ctx: InferCtx, tr: UnannFtvTracker, nm: String, targetFv: String): Bool =
     match mapGet(tr.utBaseMap, nm) {
@@ -1177,6 +1177,61 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     },
             }
         },
+        ExStructUpdate(cname, base, fieldUpdates) -> match mapGet(ctx.ctorToAdt, cname) {
+            None -> Err(typeErr(sp, "Unknown struct constructor '" + cname + "'")),
+            Some(adtName) -> match mapGet(ctx.adtReg, adtName) {
+                None -> Err(typeErr(sp, "Unknown ADT '" + adtName + "'")),
+                Some(ainfo) ->
+                    if (isOpaqueOutsideMod(ctx, adtName, ainfo.isOpaque)) {
+                        Err(typeErr(sp, "cannot update opaque type '" + prettySymbolName(adtName) + "' outside its defining module"))
+                    } else if (listLen(ainfo.variants) != 1) {
+                        Err(typeErrHint(
+                            sp,
+                            "Record update requires a single-constructor struct type, but '" + prettySymbolName(cname) + "' belongs to multi-variant type '" + prettySymbolName(adtName) + "'",
+                            "use 'match' to inspect variants and construct the updated value explicitly"
+                        ))
+                    } else match findVariantByName(ainfo.variants, cname) {
+                        None -> Err(typeErr(sp, "Unknown variant '" + cname + "'")),
+                        Some(vinfo) -> match vinfo.fieldNames {
+                            None -> Err(typeErr(sp, "Variant '" + prettySymbolName(cname) + "' is not a named-field record struct")),
+                            Some(declNames) -> match fieldUpdates {
+                                Nil -> Err(typeErr(sp, "Record update requires at least one overridden field")),
+                                _ -> match instantiateScheme(ctx, vinfo.ctorScm, sp) {
+                                    TyArr(_, expectedTys, resTy) -> {
+                                        let expFieldSub: Map String Type = mapNew();
+                                        forEach(resolveExpectedType(ctx, expectedOpt), expTy -> collectExpectedBindings(resTy, expTy, expFieldSub));
+                                        let baseHint = applyExplicitSubst(resTy, expFieldSub);
+                                        let infBase = inferFormExpected(ctx, env, base, Some(baseHint))?;
+                                        unifyTypes(ctx.subst, resTy, schemeBody(infBase.ty), infBase.pos)?;
+                                        let seen = cell Nil;
+                                        let newFs = tryMap(fieldUpdates, entry -> {
+                                            let (fnm, fexpr) = entry;
+                                            if (listContainsStr(@seen, fnm)) {
+                                                returnPatErr(fexpr.pos, "Duplicate field '" + fnm + "' in record update '" + prettySymbolName(cname) + "'")?
+                                            } else seen <- Cons(fnm, @seen);
+                                            match findStrIndex(declNames, fnm) {
+                                                None -> Err(typeErrHint(
+                                                    sp,
+                                                    "Struct '" + prettySymbolName(cname) + "' has no field '" + fnm + "'",
+                                                    "available fields: " + strJoin(declNames, ", ")
+                                                )),
+                                                Some(idx) -> {
+                                                    let expFty = zonkType(ctx.subst, unwrapOr(lookup(expectedTys, idx), TyVoid));
+                                                    let infVal = inferFormExpected(ctx, env, fexpr, Some(expFty))?;
+                                                    unifyTypes(ctx.subst, expFty, schemeBody(infVal.ty), infVal.pos)?;
+                                                    Ok((fnm, infVal))
+                                                },
+                                            }
+                                        })?;
+                                        Ok(MkForm { pos: sp, ty: ScmMono(zonkType(ctx.subst, resTy)), annot: f.annot, node: ExStructUpdate(cname, infBase, newFs) })
+                                    },
+                                    _ -> Err(typeErr(sp, "Variant '" + prettySymbolName(cname) + "' has no fields")),
+                                },
+                            },
+                        },
+                    },
+            },
+        },
         ExAbs(params, retAnnOpt, body) -> {
             let newParamsRev = cell Nil;
             let paramTysRev = cell Nil;
@@ -1205,7 +1260,11 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     _ -> None,
                 },
             };
-            let infBody = inferFormExpected(ctx, innerEnv, body, bodyExpOpt)?;
+            let savedInLoop = @ctx.inLoop;
+            ctx.inLoop <- false;
+            let bodyRes = inferFormExpected(ctx, innerEnv, body, bodyExpOpt);
+            ctx.inLoop <- savedInLoop;
+            let infBody = bodyRes?;
             let newRetAnn = match expandedRetOpt {
                 Some(ert) -> {
                     unifyTypes(ctx.subst, ert, schemeBody(infBody.ty), infBody.pos)?;
@@ -1229,9 +1288,23 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             let scriptRetKind = match callee.node {
                 ExVar("$gs$script_ret_res") -> 1,
                 ExVar("$gs$script_ret_opt") -> 2,
+                ExVar("$gs$try_err") -> 3,
                 _ -> 0,
             };
-            if (scriptRetKind != 0) {
+            if (scriptRetKind == 3) {
+                match args {
+                    Cons(arg0, Nil) -> {
+                        let ia = inferForm(ctx, env, arg0)?;
+                        let e1 = schemeBody(ia.ty);
+                        let e2 = freshVar(ctx);
+                        ctx.wanted <- Cons(MkWanted { wcConcept: "$builtin.TryFrom", wcArgs: [e1, e2], wcSpan: sp }, @ctx.wanted);
+                        let fnTy = TyArr(TyCon("$Shared"), [e1], e2);
+                        let cForm = mkTypedForm(callee.pos, ScmMono(fnTy), ExVar("$gs$try_err"));
+                        Ok(MkForm { pos: sp, ty: ScmMono(e2), annot: f.annot, node: ExApply(cForm, [ia]) })
+                    },
+                    _ -> Err(typeErr(sp, "internal error: malformed try error conversion")),
+                }
+            } else if (scriptRetKind != 0) {
                 match args {
                     Cons(arg0, Nil) -> {
                         let ia = inferForm(ctx, env, arg0)?;
@@ -1304,7 +1377,17 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             let argTysRev = cell Nil;
             let curExp = cell (match expArgTysOpt { Some(ps) -> ps, None -> Nil });
             let hasExp = match expArgTysOpt { Some(_) -> true, None -> false };
-            tryForEach(args, a -> {
+            let isShadowedAssertArg = (nm: String) ->
+                (match assocLookup(env.locals, nm) { Some(_) -> true, None -> false })
+                || (!strContains(nm, ".") && mapContains(ctx.defModOwner, nm));
+            let inAssertCtx = match ic.node {
+                ExVar(anm) -> anm == "$gs$assert" || anm == "$gs$assume"
+                    || ((anm == "assert" || anm == "assume") && !isShadowedAssertArg(anm)),
+                _ -> false,
+            };
+            let savedInContract = @ctx.inContract;
+            if (inAssertCtx) { ctx.inContract <- true };
+            let argsRes = tryForEach(args, a -> {
                 let eOpt = if (hasExp) match @curExp {
                     Cons(pt, pr) -> { curExp <- pr; Some(applyExplicitSubst(pt, expArgSub)) },
                     Nil -> None,
@@ -1313,7 +1396,9 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 iargsRev <- Cons(ia, @iargsRev);
                 argTysRev <- Cons(schemeBody(ia.ty), @argTysRev);
                 Ok(())
-            })?;
+            });
+            ctx.inContract <- savedInContract;
+            argsRes?;
             let iargsList = listRev(@iargsRev);
             let argTysList = listRev(@argTysRev);
             let callMode = freshModeVar(ctx);
@@ -1687,7 +1772,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                         },
                         _ -> envFtvs0,
                     };
-                    let (genScm0, remWanted) = generalizeType(ctx, envFtvs, placeholderTy, valWanted, @ctx.curGiven)?;
+                    let (genScm0, remWanted) = generalizeTypeWithTryDefault(ctx, envFtvs, placeholderTy, valWanted, @ctx.curGiven, false)?;
                     ctx.wanted <- foldl(remWanted, savedWanted, (acc, w) -> Cons(w, acc));
                     // If a local polymorphic `let` generalizes any outer `$rig_` var (e.g. via a
                     // shared forward placeholder), immediately allocate a private `$let_<id>` binder
@@ -1768,18 +1853,125 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             Ok(MkForm { pos: sp, ty: ScmMono(zonkType(ctx.subst, schemeBody(it.ty))), annot: f.annot, node: ExIf(ic, it, ie) })
         },
         ExWhile(cond, body) -> {
-            let ic = inferForm(ctx, env, cond)?;
-            let ib = inferForm(ctx, env, body)?;
+            let savedInLoop = @ctx.inLoop;
+            ctx.inLoop <- true;
+            let icRes = inferForm(ctx, env, cond);
+            let ibRes = match icRes {
+                Ok(_) -> inferForm(ctx, env, body),
+                Err(e) -> Err(e),
+            };
+            ctx.inLoop <- savedInLoop;
+            let ic = icRes?;
+            let ib = ibRes?;
             unifyTypes(ctx.subst, TyCon("Bool"), schemeBody(ic.ty), ic.pos)?;
             unifyTypes(ctx.subst, TyVoid, schemeBody(ib.ty), ib.pos)?;
             Ok(MkForm { pos: sp, ty: ScmMono(TyVoid), annot: f.annot, node: ExWhile(ic, ib) })
         },
+        ExFor(pat, iter, body, stopOpt) -> {
+            let ii = inferForm(ctx, env, iter)?;
+            let rawIterTy = expandType(ctx, zonkType(ctx.subst, schemeBody(ii.ty)), ii.pos)?;
+            let elemTy = match rawIterTy {
+                TyComp(TyCon(cname), et)
+                    if (cname == "List" || cname == "MutArray" || cname == "ImmArray" || cname == "std.vec.Vec") ->
+                    Ok(et),
+                TyCon("std.bytes.Bytes") ->
+                    Ok(TyCon("Int")),
+                _ -> Err(typeErrHint(
+                    ii.pos,
+                    "Cannot iterate over value of type `" + prettyType(rawIterTy) + "` with `for`",
+                    "`for ... in ...` supports `List a`, `std.vec.Vec a`, `MutArray a`, `ImmArray a`, and `std.bytes.Bytes`"
+                )),
+            }?;
+            let seenVars = cell Nil;
+            let (newPat, patTy, patBinds) = inferPatternInner(ctx, pat, Some(elemTy), seenVars, ii.pos)?;
+            unifyTypes(ctx.subst, elemTy, patTy, ii.pos)?;
+            let iscOpt = match stopOpt {
+                Some(sc) -> {
+                    let isc = inferForm(ctx, env, sc)?;
+                    unifyTypes(ctx.subst, TyCon("Bool"), schemeBody(isc.ty), isc.pos)?;
+                    Some(isc)
+                },
+                None -> None,
+            };
+            let bodyEnv = envExtendMany(env, patBinds);
+            let savedInLoop = @ctx.inLoop;
+            let ib = match body.node {
+                ExLoopContract(invs, decs, innerBody) -> {
+                    // Loop contracts on `for` are evaluated before binding `pat`, in the outer `env`.
+                    let savedInC = @ctx.inContract;
+                    ctx.inContract <- true;
+                    let invsRes = inferSpannedContractForms(ctx, env, invs, TyCon("Bool"));
+                    let decsRes = match invsRes {
+                        Ok(_) -> inferSpannedContractForms(ctx, env, decs, TyCon("Int")),
+                        Err(e) -> Err(e),
+                    };
+                    ctx.inContract <- savedInC;
+                    let infInvs = invsRes?;
+                    let infDecs = decsRes?;
+                    ctx.inLoop <- true;
+                    let innerRes = inferForm(ctx, bodyEnv, innerBody);
+                    ctx.inLoop <- savedInLoop;
+                    let infInner = innerRes?;
+                    MkForm { pos: body.pos, ty: infInner.ty, annot: body.annot, node: ExLoopContract(infInvs, infDecs, infInner) }
+                },
+                _ -> {
+                    ctx.inLoop <- true;
+                    let ibRes = inferForm(ctx, bodyEnv, body);
+                    ctx.inLoop <- savedInLoop;
+                    ibRes?
+                },
+            };
+            unifyTypes(ctx.subst, TyVoid, schemeBody(ib.ty), ib.pos)?;
+            let resolvedIi = MkForm { pos: ii.pos, ty: ScmMono(rawIterTy), annot: ii.annot, node: ii.node };
+            Ok(MkForm { pos: sp, ty: ScmMono(TyVoid), annot: f.annot, node: ExFor(newPat, resolvedIi, ib, iscOpt) })
+        },
+        ExBreak ->
+            if (@ctx.inContract) {
+                Err(formatSpanDiagHint(
+                    "Contract error", sp,
+                    "`break` is not allowed inside contract specifications or `assert`/`assume`",
+                    "contracts and assertions must be pure and cannot alter loop control flow"
+                ))
+            } else if (!@ctx.inLoop) {
+                Err(formatSpanDiagHint(
+                    "Control-flow error", sp,
+                    "`break` can only be used inside a `for` or `while` loop",
+                    "`break` cannot appear outside loops or cross lambda/function boundaries"
+                ))
+            } else {
+                Ok(MkForm { pos: sp, ty: ScmMono(TyVoid), annot: f.annot, node: ExBreak })
+            },
+        ExContinue ->
+            if (@ctx.inContract) {
+                Err(formatSpanDiagHint(
+                    "Contract error", sp,
+                    "`continue` is not allowed inside contract specifications or `assert`/`assume`",
+                    "contracts and assertions must be pure and cannot alter loop control flow"
+                ))
+            } else if (!@ctx.inLoop) {
+                Err(formatSpanDiagHint(
+                    "Control-flow error", sp,
+                    "`continue` can only be used inside a `for` or `while` loop",
+                    "`continue` cannot appear outside loops or cross lambda/function boundaries"
+                ))
+            } else {
+                Ok(MkForm { pos: sp, ty: ScmMono(TyVoid), annot: f.annot, node: ExContinue })
+            },
         ExContract(fc, body) -> {
-            let infReqs = inferSpannedContractForms(ctx, env, fc.fcRequires, TyCon("Bool"))?;
-            let infDecs = inferSpannedContractForms(ctx, env, fc.fcDecreases, TyCon("Int"))?;
+            let savedInC = @ctx.inContract;
+            ctx.inContract <- true;
+            let reqRes = inferSpannedContractForms(ctx, env, fc.fcRequires, TyCon("Bool"));
+            let decRes = match reqRes {
+                Ok(_) -> inferSpannedContractForms(ctx, env, fc.fcDecreases, TyCon("Int")),
+                Err(e) -> Err(e),
+            };
+            ctx.inContract <- savedInC;
+            let infReqs = reqRes?;
+            let infDecs = decRes?;
             let infBody = inferFormExpected(ctx, env, body, expectedOpt)?;
             let retTy = zonkType(ctx.subst, schemeBody(infBody.ty));
-            let infEns = tryMap(fc.fcEnsures, (ec: EnsuresClause) -> {
+            ctx.inContract <- true;
+            let ensRes = tryMap(fc.fcEnsures, (ec: EnsuresClause) -> {
                 let ensEnv = match ec.ecBind {
                     Some(bname) -> envExtend(env, bname, ScmMono(retTy)),
                     None -> env,
@@ -1787,7 +1979,9 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 let ie = inferForm(ctx, ensEnv, ec.ecExpr)?;
                 unifyTypes(ctx.subst, TyCon("Bool"), schemeBody(ie.ty), ie.pos)?;
                 Ok(MkEnsuresClause { ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: ie })
-            })?;
+            });
+            ctx.inContract <- savedInC;
+            let infEns = ensRes?;
             let infFc = MkFnContract {
                 fcRequires: infReqs,
                 fcEnsures: infEns,
@@ -1796,8 +1990,16 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             Ok(MkForm { pos: sp, ty: infBody.ty, annot: f.annot, node: ExContract(infFc, infBody) })
         },
         ExLoopContract(invs, decs, body) -> {
-            let infInvs = inferSpannedContractForms(ctx, env, invs, TyCon("Bool"))?;
-            let infDecs = inferSpannedContractForms(ctx, env, decs, TyCon("Int"))?;
+            let savedInC = @ctx.inContract;
+            ctx.inContract <- true;
+            let invsRes = inferSpannedContractForms(ctx, env, invs, TyCon("Bool"));
+            let decsRes = match invsRes {
+                Ok(_) -> inferSpannedContractForms(ctx, env, decs, TyCon("Int")),
+                Err(e) -> Err(e),
+            };
+            ctx.inContract <- savedInC;
+            let infInvs = invsRes?;
+            let infDecs = decsRes?;
             let infBody = inferForm(ctx, env, body)?;
             Ok(MkForm { pos: sp, ty: infBody.ty, annot: f.annot, node: ExLoopContract(infInvs, infDecs, infBody) })
         },
@@ -1903,6 +2105,16 @@ def closureCapturesScoped(ctx: InferCtx, env: TypeEnv, f: Form, boundNames: List
             };
             gHit || closureCapturesScoped(ctx, env, a.body, nb)
         }),
+    ExFor(pat, iter, b, stopOpt) ->
+        closureCapturesScoped(ctx, env, iter, boundNames)
+        || any(stopOpt, sc -> closureCapturesScoped(ctx, env, sc, boundNames))
+        || match b.node {
+            ExLoopContract(invs, decs, innerBody) ->
+                any(invs, c -> { let (_, e) = c; closureCapturesScoped(ctx, env, e, boundNames) })
+                || any(decs, c -> { let (_, e) = c; closureCapturesScoped(ctx, env, e, boundNames) })
+                || closureCapturesScoped(ctx, env, innerBody, patBoundNames(pat, boundNames)),
+            _ -> closureCapturesScoped(ctx, env, b, patBoundNames(pat, boundNames)),
+        },
     _ -> anyChild(f, c -> closureCapturesScoped(ctx, env, c, boundNames)),
 }
 
@@ -1944,6 +2156,21 @@ def checkClosureCaptures(
             };
             checkClosureCaptures(ctx, env, a.body, armBound, modeVar, lamSpan)
         })
+    },
+    ExFor(pat, iter, b, stopOpt) -> {
+        checkClosureCaptures(ctx, env, iter, boundNames, modeVar, lamSpan)?;
+        match stopOpt {
+            Some(sc) -> checkClosureCaptures(ctx, env, sc, boundNames, modeVar, lamSpan)?,
+            None -> (),
+        };
+        match b.node {
+            ExLoopContract(invs, decs, innerBody) -> {
+                tryForEach(invs, c -> { let (_, e) = c; checkClosureCaptures(ctx, env, e, boundNames, modeVar, lamSpan) })?;
+                tryForEach(decs, c -> { let (_, e) = c; checkClosureCaptures(ctx, env, e, boundNames, modeVar, lamSpan) })?;
+                checkClosureCaptures(ctx, env, innerBody, patBoundNames(pat, boundNames), modeVar, lamSpan)
+            },
+            _ -> checkClosureCaptures(ctx, env, b, patBoundNames(pat, boundNames), modeVar, lamSpan),
+        }
     },
     _ -> tryEachChild(f, c -> checkClosureCaptures(ctx, env, c, boundNames, modeVar, lamSpan)),
 }
@@ -2139,6 +2366,35 @@ def isNullNicheAdtType(adtReg: Map String AdtInfo, ty: Type): Bool = {
 }
 
 def checkExhaustivenessInForm(ctx: InferCtx, f: Form): Result Void String = match f.node {
+    ExFor(pat, iter, body, stopOpt) -> {
+        checkExhaustivenessInForm(ctx, iter)?;
+        match stopOpt {
+            Some(sc) -> checkExhaustivenessInForm(ctx, sc)?,
+            None -> (),
+        };
+        let expIterTy = expandType(ctx, zonkType(ctx.subst, schemeBody(iter.ty)), iter.pos)?;
+        let elemTyOpt = match expIterTy {
+            TyComp(TyCon(cname), et)
+                if (cname == "List" || cname == "MutArray" || cname == "ImmArray" || cname == "std.vec.Vec") ->
+                Some(zonkType(ctx.subst, et)),
+            TyCon("std.bytes.Bytes") ->
+                Some(TyCon("Int")),
+            _ -> None,
+        };
+        match elemTyOpt {
+            Some(elemTy) -> match findMissingPattern(ctx, [[normalizeStructPat(ctx, pat)]], [elemTy]) {
+                Some(missing) ->
+                    Err(typeErrHint(
+                        f.pos,
+                        "Refutable pattern in `for` loop; missing case: " + missing,
+                        "`for` loop patterns must be irrefutable (cover all values of `" + prettyType(elemTy) + "`)"
+                    )),
+                None -> Ok(()),
+            },
+            None -> Ok(()),
+        }?;
+        checkExhaustivenessInForm(ctx, body)
+    },
     ExMatch(scrut, arms) -> {
         checkExhaustivenessInForm(ctx, scrut)?;
         let matrixRev = cell Nil;
@@ -2351,6 +2607,7 @@ def collectDirectImpurityAndCalls(
         collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, a, bound, isImpure, callees)
     },
     ExWhile(_, _) -> isImpure <- true,
+    ExFor(_, _, _, _) -> isImpure <- true,
     ExApply(callee, args) -> {
         let handledQuant = match callee.node {
             ExVar(qnm) if (qnm == "$gs$forall" || qnm == "$gs$exists") -> match args {
@@ -2595,6 +2852,9 @@ def exprRefsNonEntryVar(
         (@eb, @loc)
     },
     ExWhile(_, _) -> (false, false),
+    ExFor(_, _, _, _) -> (false, false),
+    ExBreak -> (false, false),
+    ExContinue -> (false, false),
     ExContract(_, _) -> (false, false),
     ExLoopContract(_, _, _) -> (false, false),
     _ -> {
@@ -2720,6 +2980,32 @@ def checkContractExprCtx(
             checkContractExprCtx(env, entryVars, mode, bound, c)?;
             checkContractExprCtx(env, entryVars, mode, bound, b)
         },
+    ExFor(pat, iter, b, stopOpt) ->
+        if (purityModeInSpec(mode)) {
+            Err(formatSpanDiagHint("Purity error", f.pos, "`for` loop is not allowed inside a contract specification", "contracts (`requires`, `ensures`, `invariant`, `decreases`) must be pure and terminating"))
+        } else {
+            checkContractExprCtx(env, entryVars, mode, bound, iter)?;
+            match stopOpt {
+                Some(sc) -> checkContractExprCtx(env, entryVars, mode, bound, sc)?,
+                None -> (),
+            };
+            match b.node {
+                ExLoopContract(invs, decs, innerBody) -> {
+                    tryForEach(invs, c -> { let (_, e) = c; checkContractExprCtx(env, entryVars, PmSpec(true), bound, e) })?;
+                    tryForEach(decs, c -> { let (_, e) = c; checkContractExprCtx(env, entryVars, PmSpec(false), bound, e) })?;
+                    checkContractExprCtx(env, entryVars, mode, patBoundNames(pat, bound), innerBody)
+                },
+                _ -> checkContractExprCtx(env, entryVars, mode, patBoundNames(pat, bound), b),
+            }
+        },
+    ExBreak ->
+        if (purityModeInSpec(mode)) {
+            Err(formatSpanDiagHint("Purity error", f.pos, "`break` is not allowed inside a contract specification", "contracts (`requires`, `ensures`, `invariant`, `decreases`) must be pure"))
+        } else Ok(()),
+    ExContinue ->
+        if (purityModeInSpec(mode)) {
+            Err(formatSpanDiagHint("Purity error", f.pos, "`continue` is not allowed inside a contract specification", "contracts (`requires`, `ensures`, `invariant`, `decreases`) must be pure"))
+        } else Ok(()),
     ExApply(callee, args) -> {
         let isQuant = match callee.node {
             ExVar(qnm) -> qnm == "$gs$forall" || qnm == "$gs$exists",
@@ -4415,6 +4701,16 @@ def formRefsAnySet(f: Form, bound: List String, targetSet: Map String Bool): Boo
     ExAbs(ps, _, b) -> formRefsAnySet(b, extendBoundWithVarDecls(ps, bound), targetSet),
     ExContract(_, b) -> formRefsAnySet(b, bound, targetSet),
     ExLoopContract(_, _, b) -> formRefsAnySet(b, bound, targetSet),
+    ExFor(pat, iter, b, stopOpt) ->
+        formRefsAnySet(iter, bound, targetSet)
+        || any(stopOpt, sc -> formRefsAnySet(sc, bound, targetSet))
+        || match b.node {
+            ExLoopContract(invs, decs, innerBody) ->
+                any(invs, c -> { let (_, e) = c; formRefsAnySet(e, bound, targetSet) })
+                || any(decs, c -> { let (_, e) = c; formRefsAnySet(e, bound, targetSet) })
+                || formRefsAnySet(innerBody, patBoundNames(pat, bound), targetSet),
+            _ -> formRefsAnySet(b, patBoundNames(pat, bound), targetSet),
+        },
     ExLet(vd, v, b) -> formRefsAnySet(v, bound, targetSet) || formRefsAnySet(b, Cons(vd.vname, bound), targetSet),
     ExMatch(s, arms) ->
         formRefsAnySet(s, bound, targetSet)
@@ -4466,6 +4762,24 @@ def collectFormTopRefs(
     },
     ExContract(_, b) -> collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps),
     ExLoopContract(_, _, b) -> collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps),
+    ExFor(pat, iter, b, stopOpt) -> {
+        collectFormTopRefs(iter, caller, bound, allTopSet, seenRef, revDeps);
+        forEach(stopOpt, sc -> collectFormTopRefs(sc, caller, bound, allTopSet, seenRef, revDeps));
+        let visitWithPat = (targetF: Form) -> {
+            let fvs = patBoundNames(pat, Nil);
+            forEach(fvs, nm -> taintBoundPush(bound, nm));
+            collectFormTopRefs(targetF, caller, bound, allTopSet, seenRef, revDeps);
+            forEach(fvs, nm -> taintBoundPop(bound, nm))
+        };
+        match b.node {
+            ExLoopContract(invs, decs, innerBody) -> {
+                forEach(invs, c -> { let (_, e) = c; collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps) });
+                forEach(decs, c -> { let (_, e) = c; collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps) });
+                visitWithPat(innerBody)
+            },
+            _ -> visitWithPat(b),
+        }
+    },
     ExLet(vd, v, b) -> {
         collectFormTopRefs(v, caller, bound, allTopSet, seenRef, revDeps);
         taintBoundPush(bound, vd.vname);
@@ -5024,18 +5338,63 @@ def defsHaveScriptRetResMain(defs: List Def): Bool =
         _ -> false,
     })
 
+def rewriteLoopRetSetForm(f: Form): Form = match f.node {
+    ExBlock(Cons(assign, Cons(tailF, Nil))) -> match assign.node {
+        ExApply(c, Cons(rcVar, Cons(someApp, Nil))) -> {
+            let unitSome = MkForm {
+                pos: someApp.pos,
+                ty: someApp.ty,
+                annot: someApp.annot,
+                node: ExApply(
+                    MkForm { pos: someApp.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.Some") },
+                    [MkForm { pos: someApp.pos, ty: ScmSlot, annot: None, node: ExLit(LitUnit) }]
+                ),
+            };
+            let newAssign = MkForm { pos: assign.pos, ty: assign.ty, annot: assign.annot, node: ExApply(c, [rcVar, unitSome]) };
+            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBlock([newAssign, tailF]) }
+        },
+        _ -> MkForm { pos: f.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.None") },
+    },
+    _ -> MkForm { pos: f.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.None") },
+}
+
+def isLoopRetSetForm(f: Form): Bool = match f.node {
+    ExBlock(Cons(assign, Cons(_, Nil))) -> match assign.node {
+        ExApply(c, Cons(rcVar, _)) -> match (c.node, rcVar.node) {
+            (ExVar("$gs$cellSet"), ExVar(rc)) -> strStartsWith(rc, ".try_ret_"),
+            _ -> false,
+        },
+        _ -> false,
+    },
+    _ -> false,
+}
+
 def rewriteScriptMainFormResToOpt(f: Form): Form = match f.node {
     ExVar("$gs$script_ret_res") -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar("$gs$script_ret_opt") },
     ExAbs(_, _, _) -> f,
     ExContract(fc, b) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExContract(fc, rewriteScriptMainFormResToOpt(b)) },
     ExLoopContract(invs, decs, b) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLoopContract(invs, decs, rewriteScriptMainFormResToOpt(b)) },
     ExMatch(scrut, Cons(a1, Cons(a2, Nil))) -> match (a1.pat, a2.pat) {
+        (PatCtor(_, Cons(PatVar(enm, _), Nil)), _) if (strStartsWith(enm, ".try_ret_err_")) -> {
+            let someArm = MkMatchArm {
+                pat: PatCtor("std.option.Some", [PatWild]),
+                guard: None,
+                body: MkForm { pos: a1.body.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.None") },
+            };
+            let noneArm = MkMatchArm {
+                pat: a2.pat,
+                guard: None,
+                body: rewriteScriptMainFormResToOpt(a2.body),
+            };
+            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(rewriteScriptMainFormResToOpt(scrut), [someArm, noneArm]) }
+        },
         (PatCtor(_, Cons(PatVar(enm, _), Nil)), PatCtor(_, Cons(PatVar(onm, osp), Nil)))
             if (strStartsWith(enm, ".try_err_") && strStartsWith(onm, ".try_ok_")) -> {
             let noneArm = MkMatchArm {
                 pat: PatCtor("std.option.None", Nil),
                 guard: None,
-                body: MkForm { pos: a1.body.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.None") },
+                body: if (isLoopRetSetForm(a1.body)) rewriteLoopRetSetForm(a1.body)
+                    else MkForm { pos: a1.body.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.None") },
             };
             let someArm = MkMatchArm {
                 pat: PatCtor("std.option.Some", [PatVar(onm, osp)]),
@@ -5449,6 +5808,8 @@ def checkResidualAnnotatedWanted(
                 csCell <- addUniqueConstraint(@csCell, MkConstraint { conceptName: unmet.wcConcept, typeArgs: zArgs })
             );
             Ok(())
+        } else if (unmet.wcConcept == "$builtin.TryFrom") {
+            returnPatErr(unmet.wcSpan, "Cannot resolve 'From' error conversion for '?' (" + joinTypeListStr(listMap(zArgs, normalizeDiagTypeVars)) + ")")
         } else returnPatErr(unmet.wcSpan, "Unsatisfied constraint '" + prettySymbolName(unmet.wcConcept) + "' for (" + joinTypeListStr(zArgs) + ")")
     })
 
@@ -5591,6 +5952,8 @@ def parInferOneDef(
     let seedScm = task.pitSeedScm;
     wCtx.curMod <- unwrapOr(mapGet(wCtx.defModOwner, d.ident), modulePrefixOf(d.ident));
     wCtx.wanted <- Nil;
+    wCtx.inLoop <- false;
+    wCtx.inContract <- false;
     if (mapLen(wCtx.warnedDep) > 0) {
         forEach(vecToList(mapKeys(wCtx.warnedDep)), k -> { let _ = mapRemove(wCtx.warnedDep, k); () })
     };
@@ -6780,7 +7143,16 @@ def inferProgramPass6And7(
                                     let zBody = zonkType(ctx.subst, finalBodyTy0);
                                     match remRes {
                                         Cons(unmet, _) -> {
-                                            returnPatErr(unmet.wcSpan, "Unsatisfied constraint '" + unmet.wcConcept + "'")?;
+                                            if (unmet.wcConcept == "$builtin.TryFrom") {
+                                                let zArgs = zonkTypeList(ctx.subst, unmet.wcArgs);
+                                                Err(typeErrHint(
+                                                    unmet.wcSpan,
+                                                    "Cannot infer error type for '?' (" + joinTypeListStr(listMap(zArgs, normalizeDiagTypeVars)) + ")",
+                                                    "add an explicit return type annotation `: Result _ YourErr` and implement `From` instances if needed"
+                                                ))?
+                                            } else {
+                                                returnPatErr(unmet.wcSpan, "Unsatisfied constraint '" + unmet.wcConcept + "'")?
+                                            };
                                             ScmMono(zBody)
                                         },
                                         Nil -> {
