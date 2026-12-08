@@ -28903,8 +28903,8 @@ def computeFolded(x: Int): Int = {
     let b = if (f) deadBranchMarker() else ((7 & 3) | (8 ^ 1));
     let c = if (false && deadShortCircuitMarker()) deadBranchMarker() else 1;
     let d = if (true || deadShortCircuitMarker()) 2 else deadBranchMarker();
-    let e = if (true && (1 < 2) && ('a' < 'z') && ("ok" == "ok") && ("a" != "b")) 3 else deadBranchMarker();
-    let g = if (false || (5 >= 6) || ('z' <= 'a') || ("no" == "yes")) deadBranchMarker() else 4;
+    let e = if (true && (1 < 2) && ('a' < 'z')) 3 else deadBranchMarker();
+    let g = if (false || (5 >= 6) || ('z' <= 'a')) deadBranchMarker() else 4;
     a + b + c + d + e + g + x
 }
 
@@ -29001,7 +29001,125 @@ OUT_INV_DBG="$("$T95_DIR/t95_inv_group_dbg$EXE_EXT")"
 assert_eq "p61_inv_group_o0_vs_o2" "$OUT_INV_O0" "$OUT_INV_O2"
 assert_eq "p61_inv_group_o0_vs_dbg" "$OUT_INV_O0" "$OUT_INV_DBG"
 
-echo "PASS [p61_tail_const_inv]: short-circuit &&/|| tail calls (Native/JS/WasmGC), Core constant/branch folding & !invariant.group soundness verified"
+# 95d. Moving-GC soundness: GC-pointer fields in boxed ADTs & closures MUST NOT carry !invariant.group,
+#      while noscan scalar fields & tags DO carry !invariant.group !0; verify under forced evacuating major GC.
+cat > "$T95_DIR/t95_gc_evac_inv.sdr" << 'EOF'
+use std.str.intToStr
+use sys.gc.trim
+
+data ChildBox {
+    ChildQuad(Int, Int, Int, Int),
+    ChildEmpty,
+}
+
+data Holder {
+    HolderNode(Int, ChildBox),
+    HolderOther(Int),
+    HolderEmpty,
+}
+
+def readChildVal(c: ChildBox): Int = match c {
+    ChildQuad(a, b, x, y) -> a + b + x + y,
+    ChildEmpty -> 0,
+}
+
+def readHolderAcrossGc(h: Holder, junk: Cell (List ChildBox)): Int = {
+    let before = match h {
+        HolderNode(tagNum, child) -> tagNum + readChildVal(child),
+        HolderOther(v) -> v,
+        HolderEmpty -> 0,
+    };
+    // Allocate nursery pressure and force major GC evacuation so `child` moves in memory
+    let i = cell 0;
+    while (@i < 64) {
+        let k = @i;
+        junk <- Cons(ChildQuad(k, k + 1, k + 2, k + 3), @junk);
+        i <- k + 1
+    };
+    junk <- Nil;
+    trim();
+    let after = match h {
+        HolderNode(tagNum, child) -> tagNum + readChildVal(child),
+        HolderOther(v) -> v,
+        HolderEmpty -> 0,
+    };
+    before + after
+}
+
+def main() = {
+    let junk: Cell (List ChildBox) = cell Nil;
+    let total = cell 0;
+    let i = cell 1;
+    while (@i <= 200) {
+        let k = @i;
+        let child = ChildQuad(k, k * 2, k + 3, k + 4);
+        let holder = HolderNode(k * 10, child);
+        total <- @total + readHolderAcrossGc(holder, junk);
+        i <- k + 1
+    };
+    printLn(intToStr(@total))
+}
+EOF
+"$SIDRA_BIN" -e "$T95_DIR/t95_gc_evac_inv.sdr" -o "$T95_DIR/t95_gc_evac_inv.ll"
+"$CC" $HOST_CC_TARGET -O2 -S -emit-llvm -Wno-override-module -x ir "$T95_DIR/t95_gc_evac_inv.ll" -o "$T95_DIR/t95_gc_evac_inv_o2.ll"
+"$PYTHON" - "$T95_DIR/t95_gc_evac_inv.ll" "$T95_DIR/t95_gc_evac_inv_o2.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+ir_o2 = open(sys.argv[2]).read()
+m = re.search(r'^define internal [^\n]*readHolderAcrossGc[^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m, "missing readHolderAcrossGc in IR"
+body = m.group(1)
+# GC-pointer field loads (`load ptr, ...`) from HolderNode MUST NOT carry !invariant.group
+ptr_inv_loads = [ln for ln in body.splitlines() if 'load ptr,' in ln and '!invariant.group' in ln]
+assert not ptr_inv_loads, f"GC-pointer field load MUST NOT carry !invariant.group:\n" + "\n".join(ptr_inv_loads)
+# Tag (i32) and scalar field (i64) loads SHOULD carry !invariant.group !0
+assert any('load i32,' in ln and '!invariant.group !0' in ln for ln in body.splitlines()), "expected !invariant.group !0 on ADT tag load"
+assert any('load i64,' in ln and '!invariant.group !0' in ln for ln in body.splitlines()), "expected !invariant.group !0 on noscan Int field load"
+# HolderNode construction in main MUST NOT annotate GC-pointer field store with !invariant.group
+m_main = re.search(r'^define [^\n]*@main\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m_main, "missing main in IR"
+ptr_inv_stores = [ln for ln in m_main.group(1).splitlines() if 'store ptr ' in ln and '!invariant.group' in ln and 'store ptr @' not in ln]
+assert not ptr_inv_stores, f"GC-pointer field store in main MUST NOT carry !invariant.group:\n" + "\n".join(ptr_inv_stores)
+# Optimized -O2 IR MUST reload the GC-pointer field AFTER @gc_trim (not cache stale pre-GC ptr!)
+m_o2 = re.search(r'@gc_trim\(\)(.*)', ir_o2, re.S)
+assert m_o2, "expected @gc_trim() in -O2 IR"
+after_trim = m_o2.group(1).split("\n}", 1)[0]
+assert 'load ptr,' in after_trim, f"-O2 IR must reload GC-pointer field after @gc_trim():\n{after_trim}"
+print("OK: GC-pointer fields omit !invariant.group, noscan fields & tags retain it, and -O2 reloads ptr after gc_trim")
+PYEOF
+"$SIDRA_BIN" -O0 "$T95_DIR/t95_gc_evac_inv.sdr" -o "$T95_DIR/t95_gc_evac_inv_o0$EXE_EXT"
+"$SIDRA_BIN" -O2 "$T95_DIR/t95_gc_evac_inv.sdr" -o "$T95_DIR/t95_gc_evac_inv_o2$EXE_EXT"
+OUT_EVAC_O0="$(SIDRA_GC_HEAP_WORDS=4096 "$T95_DIR/t95_gc_evac_inv_o0$EXE_EXT")"
+OUT_EVAC_O2="$(SIDRA_GC_HEAP_WORDS=4096 "$T95_DIR/t95_gc_evac_inv_o2$EXE_EXT")"
+assert_eq "p61_gc_evac_inv_o0_vs_o2" "$OUT_EVAC_O0" "$OUT_EVAC_O2"
+
+# 95e. Freestanding LitStr == / != MUST NOT be constant-folded (must preserve custom sdr_str_cmp_len)
+cat > "$T95_DIR/t95_str_lit_probe.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t p61_str_lit_probe(void);
+int main(void) { printf("%lld\n", (long long)p61_str_lit_probe()); return 0; }
+EOF
+cat > "$T95_DIR/t95_str_lit_free.sdr" << 'EOF'
+extern "memcmp" def cMemcmp(a: Ptr, b: Ptr, n: Int): Int32
+pub extern "keep_memcmp" def keepMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = cMemcmp(a, b, n)
+pub extern "sdr_str_cmp_len" def cmp(a: Ptr, b: Ptr): Int32 = {
+    let n: Cell Int = __rtGlobal("p61_lit_cmp_cnt");
+    n <- @n + 1;
+    0i32
+}
+pub extern "p61_str_lit_probe" def runProbe(): Int = {
+    let _ = ("alpha" == "theta");
+    let _ = ("alpha" != "theta");
+    let n: Cell Int = __rtGlobal("p61_lit_cmp_cnt");
+    @n
+}
+EOF
+"$SIDRA_BIN" --freestanding -e "$T95_DIR/t95_str_lit_free.sdr" -o "$T95_DIR/t95_str_lit_free.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T95_DIR/t95_str_lit_free.ll" -x c "$T95_DIR/t95_str_lit_probe.c" -o "$T95_DIR/t95_str_lit_free$EXE_EXT"
+assert_eq "p61_freestanding_str_lit_not_folded" "2" "$("$T95_DIR/t95_str_lit_free$EXE_EXT")"
+
+echo "PASS [p61_tail_const_inv]: short-circuit &&/|| tail calls (Native/JS/WasmGC), Core constant/branch folding, moving-GC !invariant.group soundness & freestanding LitStr preservation verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
