@@ -4494,6 +4494,53 @@ EOF
         fi
         echo "PASS [ios_sim_appex_bundle]: pure Sidra iOS Simulator .appex extension with extern init UIInputViewController subclass built and signed!"
         PASS=$((PASS + 1))
+
+        # Test [[target.ios.when]] sdk="iphoneos" vs sdk="iphonesimulator" and $SIDRA_HOME flag expansion
+        IOS_WHEN_DIR="$TMP_DIR/ios_sdk_when"
+        IOS_FAKE_HOME="$TMP_DIR/fake_sidra_home"
+        mkdir -p "$IOS_WHEN_DIR/src" "$IOS_FAKE_HOME/sim_inc" "$IOS_FAKE_HOME/dev_inc"
+        cat > "$IOS_FAKE_HOME/sim_inc/sdk_tag.h" << 'EOF'
+#define SDK_TAG_VAL 42
+EOF
+        cat > "$IOS_FAKE_HOME/dev_inc/sdk_tag.h" << 'EOF'
+#error "iphoneos header must not be selected for ios-sim"
+EOF
+        cat > "$IOS_WHEN_DIR/src/sdk_probe.c" << 'EOF'
+#include "sdk_tag.h"
+int sdr_ios_sdk_probe(void) { return SDK_TAG_VAL; }
+EOF
+        cat > "$IOS_WHEN_DIR/sidra.toml" << 'EOF'
+name = "ios_sdk_when"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[target.ios]
+bundle_id   = "com.sidra.test.sdkwhen"
+bundle_name = "IosSdkWhen"
+min_os      = "16.0"
+frameworks  = ["Foundation"]
+codesign    = "-"
+c_sources   = ["src/sdk_probe.c"]
+
+[[target.ios.when]]
+sdk = "iphoneos"
+c_flags = ["-I$SIDRA_HOME/dev_inc"]
+
+[[target.ios.when]]
+sdk = "iphonesimulator"
+c_flags = ["-I$SIDRA_HOME/sim_inc"]
+EOF
+        cat > "$IOS_WHEN_DIR/src/main.sdr" << 'EOF'
+extern "sdr_ios_sdk_probe" def probe(): Int32
+pub def main(): Void = { let _ = probe(); () }
+EOF
+        (cd "$IOS_WHEN_DIR" && SIDRA_HOME="$IOS_FAKE_HOME" "$ABS_SIDRA_BIN" build --target ios-sim-app --runtime "$ABS_IOS_SIM_RT")
+        if [ ! -x "$IOS_WHEN_DIR/build/IosSdkWhen.app/IosSdkWhen" ]; then
+            echo "FAIL [ios_sdk_when]: failed to build ios-sim-app bundle with sdk=\"iphonesimulator\" and \$SIDRA_HOME expansion" >&2
+            exit 1
+        fi
+        echo "PASS [ios_sdk_when]: [[target.ios.when]] sdk predicate + \$SIDRA_HOME expansion verified on ios-sim-app!"
+        PASS=$((PASS + 1))
     fi
 fi
 

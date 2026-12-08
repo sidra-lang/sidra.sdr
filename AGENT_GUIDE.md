@@ -331,6 +331,18 @@ is_extension    = false          # true => builds `.appex` with `-fapplication-e
 extension_point = "com.apple.keyboard-service"
 principal_class = "MyViewCtrl"   # used when `is_extension = true`
 codesign        = "-"
+
+# Conditional iOS rules distinguish device (`iphoneos`) vs Simulator (`iphonesimulator`),
+# and path flags (`-I`, `-L`, `-F`, static `.a`) expand `$SIDRA_HOME` / `$HOME` / `~/`.
+[[target.ios.when]]
+sdk        = "iphoneos"
+c_flags    = ["-I$SIDRA_HOME/deps/openssl-ios/iphoneos/include"]
+link_flags = ["-L$SIDRA_HOME/deps/openssl-ios/iphoneos/lib", "-lssl", "-lcrypto"]
+
+[[target.ios.when]]
+sdk        = "iphonesimulator"
+c_flags    = ["-I$SIDRA_HOME/deps/openssl-ios/iphonesimulator/include"]
+link_flags = ["-L$SIDRA_HOME/deps/openssl-ios/iphonesimulator/lib", "-lssl", "-lcrypto"]
 ```
 - Local overrides without touching `sidra.toml` or `sidra.lock`: put `[overrides]` or machine-local `[target.macos]` / `[target.ios]` / `[target.native]` settings (e.g. local `codesign` identity) in an untracked `sidra.local.toml`.
 - **Windows (`x86_64-pc-windows-msvc`)**: Native Windows builds use LLVM/Clang + LLD + MSVC UCRT (`make runtime bootstrap && make test` under Git Bash / MSYS2 with `clang`, `llvm-ar`, and GNU `make`), emit `.exe` binaries automatically, link `-lws2_32 -lbcrypt`, and support full UTF-8 paths/argv/env, Win64 C ABI, Winsock2 TCP, Job Object process groups, and `.zip` release bundles (`make dist`).
