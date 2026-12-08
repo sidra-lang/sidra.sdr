@@ -851,31 +851,22 @@ size_t sdr_os_page_size(void)
     return ps;
 }
 
-void sdr_os_vm_release_pages(void *addr, size_t len, int32_t aggressive)
+void sdr_os_vm_advise_release(void *aligned_addr, size_t aligned_len, int32_t aggressive)
 {
-    size_t ps = sdr_os_page_size();
-    uintptr_t raw_start = (uintptr_t)addr;
-    uintptr_t raw_end = raw_start + len;
-    if (raw_end < raw_start) return;
-    uintptr_t aligned_start = (raw_start + (ps - 1u)) & ~(uintptr_t)(ps - 1u);
-    uintptr_t aligned_end = raw_end & ~(uintptr_t)(ps - 1u);
-    if (aligned_end <= aligned_start) return;
-    void *a = (void *)aligned_start;
-    size_t n = (size_t)(aligned_end - aligned_start);
 #if defined(_WIN32)
     (void)aggressive;
-    VirtualAlloc(a, n, MEM_RESET, PAGE_READWRITE);
+    VirtualAlloc(aligned_addr, aligned_len, MEM_RESET, PAGE_READWRITE);
 #elif defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
-    madvise(a, n, (aggressive != 0) ? MADV_DONTNEED : MADV_FREE_REUSABLE);
+    madvise(aligned_addr, aligned_len, (aggressive != 0) ? MADV_DONTNEED : MADV_FREE_REUSABLE);
 #elif defined(__APPLE__) && defined(MADV_FREE)
-    madvise(a, n, (aggressive != 0) ? MADV_DONTNEED : MADV_FREE);
+    madvise(aligned_addr, aligned_len, (aggressive != 0) ? MADV_DONTNEED : MADV_FREE);
 #elif defined(MADV_DONTNEED)
     (void)aggressive;
-    madvise(a, n, MADV_DONTNEED);
+    madvise(aligned_addr, aligned_len, MADV_DONTNEED);
 #else
     (void)aggressive;
-    (void)a;
-    (void)n;
+    (void)aligned_addr;
+    (void)aligned_len;
 #endif
 }
 
@@ -912,7 +903,7 @@ void sdr_os_gc_compile_defaults(
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
-               "runtime/src/rt_core.sdr u16 byte-pair accessors require little-endian host");
+               "runtime/src/sys_fs.sdr and rt_core.sdr assume little-endian host");
 #endif
 _Static_assert(sizeof(bool) == 1, "runtime/src/rt_core.sdr assumes 1-byte C bool");
 _Static_assert(sizeof(jmp_buf) >= 6u * sizeof(uintptr_t) && sizeof(jmp_buf) <= 512u,

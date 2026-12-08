@@ -3,12 +3,22 @@
 // Standalone on-demand module compiled to its own `sys_fs.o` archive member so
 // minimal/compute binaries never pull in filesystem syscalls (`sdr_os_fs.o`).
 // Implements all 7 `stat`-family queries, `file_identity` formatting, Mach-O 64-bit
-// UUID parsing, and `mmap_open` in pure Sidra on top of the single thin `sdr_os_stat`
-// OS syscall and `sdr_sys_fopen`/`fread`/`fclose`.
+// UUID parsing, `mmap_open`, `sdr_sys_write_atomic`, `sdr_sys_write_excl`,
+// `sdr_sys_apply_umask_mode`, and `sdr_sys_copy_file` in pure Sidra on top of thin
+// OS syscalls in `runtime/sdr_os_fs.c`.
 
 use rt_externs.{
     c_os_stat,
+    c_os_file_mode,
+    c_os_replace_file,
+    c_os_hardlink,
+    c_os_create_write_file,
+    c_os_copy_file_data,
     c_sys_fopen,
+    c_sys_remove,
+    c_sys_copy_file_acl,
+    c_sys_getpid,
+    c_sys_rand_seed,
     c_mmap_open_len,
     c_host_os,
     c_fread,
@@ -17,6 +27,7 @@ use rt_externs.{
     c_free,
     c_memcpy,
     c_memcmp,
+    c_strlen,
 }
 
 // Mirrors `sdr_os_stat_t` in `runtime/include/sdr_os_stat.h` (80 bytes, verified by _Static_assert).
@@ -334,3 +345,220 @@ pub extern "sdr_sys_macho_uuid_match" def rt_sdr_sys_macho_uuid_match(
         },
         _ -> 0i32,
     }
+
+// ============================================================================
+// 3. Portable Atomic Write, Exclusive Write, Umask Template & File Copy
+// ============================================================================
+
+def isWinHost(): Bool = byteAt(c_host_os(), 0) == 119 // 'w' ("windows")
+
+def findLastSepIdx(path: Ptr, plen: Int, isWin: Bool): Int = {
+    let i = cell (plen - 1);
+    let found = cell -1;
+    while (@i >= 0 && @found < 0) {
+        let b = byteAt(path, @i);
+        if (b == 47 || (isWin && b == 92)) {
+            found <- @i
+        } else {
+            i <- @i - 1
+        }
+    };
+    @found
+}
+
+def bufPushHex16(buf: Cell Char, pos: Cell Int, v: Int): Void = {
+    let shift = cell 60;
+    while (@shift >= 0) {
+        let nib = (v >>> @shift) & 15;
+        let ch = if (nib < 10) 48 + nib else 87 + nib;
+        bufPushByte(buf, pos, ch);
+        shift <- @shift - 4
+    }
+}
+
+def bufPushBytes(buf: Cell Char, pos: Cell Int, src: Ptr, n: Int): Void =
+    if (n > 0) {
+        let p = @pos;
+        let dstPtr = __rtCellToPtr(__rtIndex(buf, p));
+        let _ = c_memcpy(dstPtr, src, n);
+        pos <- p + n
+    } else ()
+
+def gUmaskSeq(): Cell Int = __rtGlobal("__sdr_fs_umask_seq")
+
+pub extern "sdr_sys_write_atomic" def rt_sdr_sys_write_atomic(
+    pathOpt: Option Ptr,
+    bufOpt: Option Ptr,
+    len: Int,
+    mode: Int32
+): Int32 = match pathOpt {
+    None -> -1i32,
+    Some(path) -> {
+        let hasBuf = match bufOpt { Some(_) -> true, None -> false };
+        if (byteAt(path, 0) == 0 || len < 0 || (len > 0 && !hasBuf)) -1i32
+        else {
+            let plen = c_strlen(path);
+            if (plen <= 0 || plen > 1073741824) -1i32
+            else {
+                let effMode =
+                    if (mode >= 0i32) mode & 4095i32
+                    else c_os_file_mode(path);
+                let isWin = isWinHost();
+                let slashIdx = findLastSepIdx(path, plen, isWin);
+                let dlen = if (slashIdx < 0) 0 else slashIdx + 1;
+                let baseLen = plen - dlen;
+                let pathBase: Cell Char = __rtPtrToCell(path);
+                let basePtr = __rtCellToPtr(__rtIndex(pathBase, dlen));
+                match c_malloc(plen + 40) {
+                    None -> -1i32,
+                    Some(tmpPtr) -> {
+                        let tmpBuf: Cell Char = __rtPtrToCell(tmpPtr);
+                        let pos: Cell Int = __rtAlloca();
+                        let rng = cell c_sys_rand_seed();
+                        let attempt = cell 0;
+                        let created = cell false;
+                        let fatal = cell false;
+                        while (@attempt < 32 && !@created && !@fatal) {
+                            let curRng = @rng * 6364136223846793005 + 1442695040888963407 + @attempt;
+                            rng <- curRng;
+                            pos <- 0;
+                            bufPushBytes(tmpBuf, pos, path, dlen);
+                            bufPushByte(tmpBuf, pos, 46); // '.'
+                            bufPushBytes(tmpBuf, pos, basePtr, baseLen);
+                            bufPushByte(tmpBuf, pos, 46);  // '.'
+                            bufPushByte(tmpBuf, pos, 116); // 't'
+                            bufPushByte(tmpBuf, pos, 109); // 'm'
+                            bufPushByte(tmpBuf, pos, 112); // 'p'
+                            bufPushByte(tmpBuf, pos, 46);  // '.'
+                            bufPushHex16(tmpBuf, pos, curRng);
+                            bufPushByte(tmpBuf, pos, 0);
+                            let rc = c_os_create_write_file(tmpPtr, bufOpt, len, effMode, 1i32);
+                            if (rc == 0i32) {
+                                created <- true
+                            } else if (rc == 1i32) {
+                                attempt <- @attempt + 1
+                            } else {
+                                fatal <- true
+                            }
+                        };
+                        if (!@created) {
+                            c_free(Some(tmpPtr));
+                            -1i32
+                        } else if (c_os_replace_file(tmpPtr, path) != 0i32) {
+                            let _ = c_sys_remove(tmpPtr);
+                            c_free(Some(tmpPtr));
+                            -1i32
+                        } else {
+                            c_free(Some(tmpPtr));
+                            0i32
+                        }
+                    },
+                }
+            }
+        }
+    },
+}
+
+pub extern "sdr_sys_write_excl" def rt_sdr_sys_write_excl(
+    pathOpt: Option Ptr,
+    bufOpt: Option Ptr,
+    len: Int,
+    mode: Int32
+): Int32 = match pathOpt {
+    None -> -1i32,
+    Some(path) -> {
+        let hasBuf = match bufOpt { Some(_) -> true, None -> false };
+        if (byteAt(path, 0) == 0 || len < 0 || (len > 0 && !hasBuf)) -1i32
+        else {
+            let effMode = if (mode >= 0i32) mode & 4095i32 else 384i32; // 0600
+            c_os_create_write_file(path, bufOpt, len, effMode, 2i32)
+        }
+    },
+}
+
+pub extern "sdr_sys_apply_umask_mode" def rt_sdr_sys_apply_umask_mode(
+    pathOpt: Option Ptr,
+    baseMode: Int32
+): Int32 = match pathOpt {
+    None -> -1i32,
+    Some(path) -> {
+        let isWin = isWinHost();
+        if (byteAt(path, 0) == 0 || (!isWin && baseMode < 0i32)) -1i32
+        else {
+            let plen = c_strlen(path);
+            if (plen <= 0 || plen > 1073741824) -1i32
+            else {
+                let slashIdx = findLastSepIdx(path, plen, isWin);
+                let pfxLen = if (slashIdx < 0) 0 else slashIdx + 1;
+                match c_malloc(pfxLen + 64) {
+                    None -> -1i32,
+                    Some(tmplPtr) -> {
+                        let tmplBuf: Cell Char = __rtPtrToCell(tmplPtr);
+                        let pos: Cell Int = __rtAlloca();
+                        let pid = i32ToInt(c_sys_getpid()) & 4294967295;
+                        let modeMask = if (baseMode >= 0i32) baseMode & 511i32 else 420i32;
+                        let attempt = cell 0;
+                        let created = cell false;
+                        let fatal = cell false;
+                        while (@attempt < 10000 && !@created && !@fatal) {
+                            let seq = __rtAtomicFetchAdd(gUmaskSeq(), 1, 0) + 1;
+                            pos <- 0;
+                            bufPushBytes(tmplBuf, pos, path, pfxLen);
+                            bufPushByte(tmplBuf, pos, 46);  // '.'
+                            bufPushByte(tmplBuf, pos, 103); // 'g'
+                            bufPushByte(tmplBuf, pos, 115); // 's'
+                            bufPushByte(tmplBuf, pos, 112); // 'p'
+                            bufPushByte(tmplBuf, pos, 95);  // '_'
+                            bufPushU64(tmplBuf, pos, pid);
+                            bufPushByte(tmplBuf, pos, 95);  // '_'
+                            bufPushU64(tmplBuf, pos, seq);
+                            bufPushByte(tmplBuf, pos, 0);
+                            let rc = c_os_create_write_file(tmplPtr, None, 0, modeMask, 4i32);
+                            if (rc == 0i32) {
+                                created <- true
+                            } else if (rc == 1i32) {
+                                attempt <- @attempt + 1
+                            } else {
+                                fatal <- true
+                            }
+                        };
+                        if (!@created) {
+                            c_free(Some(tmplPtr));
+                            -1i32
+                        } else {
+                            let rc = c_sys_copy_file_acl(tmplPtr, path);
+                            let _ = c_sys_remove(tmplPtr);
+                            c_free(Some(tmplPtr));
+                            rc
+                        }
+                    },
+                }
+            }
+        }
+    },
+}
+
+pub extern "sdr_sys_copy_file" def rt_sdr_sys_copy_file(
+    srcOpt: Option Ptr,
+    dstOpt: Option Ptr,
+    makeExec: Int32
+): Int32 = match (srcOpt, dstOpt) {
+    (Some(src), Some(dst)) -> {
+        let isWin = isWinHost();
+        let preOk =
+            if (isWin) true
+            else {
+                let st: Cell SdrOsStat = __rtAlloca();
+                if (c_os_stat(src, 1i32, __rtCellToPtr(st)) != 0i32 || @st.is_reg == 0i32) false
+                else if (makeExec != 0i32 && (c_os_file_mode(src) & 64i32) == 0i32) false
+                else true
+            };
+        if (!preOk) -1i32
+        else {
+            let _ = c_sys_remove(dst);
+            if (c_os_hardlink(src, dst) == 0i32) 0i32
+            else c_os_copy_file_data(src, dst, makeExec)
+        }
+    },
+    _ -> -1i32,
+}

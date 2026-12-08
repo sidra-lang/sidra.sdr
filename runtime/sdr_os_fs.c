@@ -38,7 +38,6 @@ _Static_assert(offsetof(sdr_os_stat_t, kind) == 0 &&
                sizeof(sdr_os_stat_t) == 80,
                "sdr_os_stat_t layout must match runtime/src/sys_fs.sdr");
 
-int64_t sdr_sys_rand_seed(void);
 int64_t sdr_sys_fd_write(int32_t fd, const void *buf, int64_t len);
 
 #if defined(_WIN32)
@@ -485,100 +484,26 @@ int32_t sdr_sys_mmap_close(void *ptr, int64_t len)
     return UnmapViewOfFile(ptr) ? 0 : -1;
 }
 
-int32_t sdr_sys_write_atomic(const char *path, const void *buf, int64_t len, int32_t mode)
+int32_t sdr_os_file_mode(const char *path)
 {
-    if (path == NULL || path[0] == '\0' || len < 0 || (len > 0 && buf == NULL)) {
+    (void)path;
+    return -1;
+}
+
+int32_t sdr_os_replace_file(const char *src, const char *dst)
+{
+    if (src == NULL || dst == NULL) return -1;
+    wchar_t *wsrc = sdr_utf8_to_wide(src);
+    wchar_t *wdst = sdr_utf8_to_wide(dst);
+    if (wsrc == NULL || wdst == NULL) {
+        free(wsrc);
+        free(wdst);
         return -1;
     }
-    size_t plen = strlen(path);
-    char *tmp_path = (char *)malloc(plen + 40u);
-    if (tmp_path == NULL) return -1;
-
-    const char *slash_f = strrchr(path, '/');
-    const char *slash_b = strrchr(path, '\\');
-    const char *slash = (slash_b != NULL && (slash_f == NULL || slash_b > slash_f)) ? slash_b : slash_f;
-
-    HANDLE hFile = INVALID_HANDLE_VALUE;
-    wchar_t *wtmp = NULL;
-    uint64_t rng = (uint64_t)sdr_sys_rand_seed();
-    for (int attempt = 0; attempt < 32; attempt++) {
-        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL + (uint64_t)attempt;
-        unsigned long long tag = (unsigned long long)rng;
-        if (slash == NULL) {
-            snprintf(tmp_path, plen + 40u, ".%s.tmp.%016llx", path, tag);
-        } else {
-            size_t dlen = (size_t)(slash - path) + 1u;
-            memcpy(tmp_path, path, dlen);
-            snprintf(tmp_path + dlen, plen + 40u - dlen, ".%s.tmp.%016llx", slash + 1, tag);
-        }
-        wtmp = sdr_utf8_to_wide(tmp_path);
-        if (wtmp == NULL) {
-            free(tmp_path);
-            return -1;
-        }
-        hFile = CreateFileW(
-            wtmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hFile != INVALID_HANDLE_VALUE) break;
-        DWORD err = GetLastError();
-        free(wtmp);
-        wtmp = NULL;
-        if (err != ERROR_FILE_EXISTS) {
-            free(tmp_path);
-            return -1;
-        }
-    }
-    free(tmp_path);
-    if (hFile == INVALID_HANDLE_VALUE || wtmp == NULL) {
-        free(wtmp);
-        return -1;
-    }
-
-    const unsigned char *p = (const unsigned char *)buf;
-    int64_t rem = len;
-    while (rem > 0) {
-        DWORD chunk = (rem > (int64_t)0x40000000LL) ? (DWORD)0x40000000UL : (DWORD)rem;
-        DWORD written = 0;
-        if (!WriteFile(hFile, p, chunk, &written, NULL) || written == 0) {
-            CloseHandle(hFile);
-            DeleteFileW(wtmp);
-            free(wtmp);
-            return -1;
-        }
-        p += written;
-        rem -= (int64_t)written;
-    }
-
-    if (!FlushFileBuffers(hFile)) {
-        CloseHandle(hFile);
-        DeleteFileW(wtmp);
-        free(wtmp);
-        return -1;
-    }
-    if (!CloseHandle(hFile)) {
-        DeleteFileW(wtmp);
-        free(wtmp);
-        return -1;
-    }
-
-    if (mode >= 0 && (mode & 0222) == 0) {
-        (void)_wchmod(wtmp, _S_IREAD);
-    }
-
-    wchar_t *wdst = sdr_utf8_to_wide(path);
-    if (wdst == NULL) {
-        DeleteFileW(wtmp);
-        free(wtmp);
-        return -1;
-    }
-    BOOL moved = MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    BOOL ok = MoveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    free(wsrc);
     free(wdst);
-    if (!moved) {
-        DeleteFileW(wtmp);
-        free(wtmp);
-        return -1;
-    }
-    free(wtmp);
-    return 0;
+    return ok ? 0 : -1;
 }
 
 int32_t sdr_sys_rename(const char *src, const char *dst)
@@ -597,7 +522,23 @@ int32_t sdr_sys_rename(const char *src, const char *dst)
     return ok ? 0 : -1;
 }
 
-int32_t sdr_sys_copy_file(const char *src, const char *dst, int32_t make_exec)
+int32_t sdr_os_hardlink(const char *src, const char *dst)
+{
+    if (src == NULL || dst == NULL) return -1;
+    wchar_t *wsrc = sdr_utf8_to_wide(src);
+    wchar_t *wdst = sdr_utf8_to_wide(dst);
+    if (wsrc == NULL || wdst == NULL) {
+        free(wsrc);
+        free(wdst);
+        return -1;
+    }
+    BOOL ok = CreateHardLinkW(wdst, wsrc, NULL);
+    free(wsrc);
+    free(wdst);
+    return ok ? 0 : -1;
+}
+
+int32_t sdr_os_copy_file_data(const char *src, const char *dst, int32_t make_exec)
 {
     (void)make_exec;
     if (src == NULL || dst == NULL) return -1;
@@ -608,11 +549,7 @@ int32_t sdr_sys_copy_file(const char *src, const char *dst, int32_t make_exec)
         free(wdst);
         return -1;
     }
-    (void)DeleteFileW(wdst);
-    BOOL ok = CreateHardLinkW(wdst, wsrc, NULL);
-    if (!ok) {
-        ok = CopyFileW(wsrc, wdst, FALSE);
-    }
+    BOOL ok = CopyFileW(wsrc, wdst, FALSE);
     free(wsrc);
     free(wdst);
     return ok ? 0 : -1;
@@ -629,74 +566,86 @@ int32_t sdr_sys_chmod(const char *path, int32_t mode)
     return (rc == 0) ? 0 : -1;
 }
 
-int32_t sdr_sys_write_excl(const char *path, const void *buf, int64_t len, int32_t mode)
+/* Create a brand-new file exclusively (`CREATE_NEW`), write `len` bytes, optionally flush,
+ * and close. `flags`: bit 0 = FlushFileBuffers, bit 1 = owner-only protected DACL,
+ * bit 2 = template mode (skip readonly chmod). Returns 0 = ok, 1 = exists, -1 = error. */
+int32_t sdr_os_create_write_file(
+    const char *path, const void *buf, int64_t len, int32_t mode, int32_t flags)
 {
-    (void)mode;
     if (path == NULL || path[0] == '\0' || len < 0 || (len > 0 && buf == NULL)) return -1;
     wchar_t *wp = sdr_utf8_to_wide(path);
     if (wp == NULL) return -1;
 
-    /* Build a restrictive owner-only protected DACL so the staged file is never
-     * readable by other users between CreateFileW and sdr_sys_copy_file_acl. */
-    HANDLE tok = NULL;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
-        free(wp);
-        return -1;
-    }
-    DWORD need = 0;
-    GetTokenInformation(tok, TokenUser, NULL, 0, &need);
-    if (need == 0) {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD createErr = ERROR_SUCCESS;
+    if ((flags & 2) != 0) {
+        /* Build a restrictive owner-only protected DACL so the staged file is never
+         * readable by other users between CreateFileW and sdr_sys_copy_file_acl. */
+        HANDLE tok = NULL;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+            free(wp);
+            return -1;
+        }
+        DWORD need = 0;
+        GetTokenInformation(tok, TokenUser, NULL, 0, &need);
+        if (need == 0) {
+            CloseHandle(tok);
+            free(wp);
+            return -1;
+        }
+        TOKEN_USER *tu = (TOKEN_USER *)malloc(need);
+        if (tu == NULL || !GetTokenInformation(tok, TokenUser, tu, need, &need)) {
+            free(tu);
+            CloseHandle(tok);
+            free(wp);
+            return -1;
+        }
         CloseHandle(tok);
-        free(wp);
-        return -1;
-    }
-    TOKEN_USER *tu = (TOKEN_USER *)malloc(need);
-    if (tu == NULL || !GetTokenInformation(tok, TokenUser, tu, need, &need)) {
-        free(tu);
-        CloseHandle(tok);
-        free(wp);
-        return -1;
-    }
-    CloseHandle(tok);
 
-    EXPLICIT_ACCESSW ea;
-    ZeroMemory(&ea, sizeof(ea));
-    ea.grfAccessPermissions = FILE_ALL_ACCESS;
-    ea.grfAccessMode = SET_ACCESS;
-    ea.grfInheritance = NO_INHERITANCE;
-    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-    ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
-    ea.Trustee.ptstrName = (LPWCH)tu->User.Sid;
+        EXPLICIT_ACCESSW ea;
+        ZeroMemory(&ea, sizeof(ea));
+        ea.grfAccessPermissions = FILE_ALL_ACCESS;
+        ea.grfAccessMode = SET_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+        ea.Trustee.ptstrName = (LPWCH)tu->User.Sid;
 
-    PACL ownerDacl = NULL;
-    if (SetEntriesInAclW(1, &ea, NULL, &ownerDacl) != ERROR_SUCCESS || ownerDacl == NULL) {
-        free(tu);
-        free(wp);
-        return -1;
-    }
-    SECURITY_DESCRIPTOR sd;
-    if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ||
-        !SetSecurityDescriptorDacl(&sd, TRUE, ownerDacl, FALSE) ||
-        !SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) {
+        PACL ownerDacl = NULL;
+        if (SetEntriesInAclW(1, &ea, NULL, &ownerDacl) != ERROR_SUCCESS || ownerDacl == NULL) {
+            free(tu);
+            free(wp);
+            return -1;
+        }
+        SECURITY_DESCRIPTOR sd;
+        if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ||
+            !SetSecurityDescriptorDacl(&sd, TRUE, ownerDacl, FALSE) ||
+            !SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) {
+            LocalFree(ownerDacl);
+            free(tu);
+            free(wp);
+            return -1;
+        }
+        SECURITY_ATTRIBUTES sa;
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = &sd;
+        sa.bInheritHandle = FALSE;
+
+        h = CreateFileW(wp, GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) createErr = GetLastError();
         LocalFree(ownerDacl);
         free(tu);
-        free(wp);
-        return -1;
+    } else {
+        h = CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) createErr = GetLastError();
     }
-    SECURITY_ATTRIBUTES sa;
-    sa.nLength = sizeof(sa);
-    sa.lpSecurityDescriptor = &sd;
-    sa.bInheritHandle = FALSE;
 
-    HANDLE h = CreateFileW(wp, GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    DWORD createErr = (h == INVALID_HANDLE_VALUE) ? GetLastError() : ERROR_SUCCESS;
-    LocalFree(ownerDacl);
-    free(tu);
     if (h == INVALID_HANDLE_VALUE) {
         free(wp);
         if (createErr == ERROR_FILE_EXISTS || createErr == ERROR_ALREADY_EXISTS) return 1;
         return -1;
     }
+
     const uint8_t *p = (const uint8_t *)buf;
     int64_t rem = len;
     int ok = 1;
@@ -710,11 +659,15 @@ int32_t sdr_sys_write_excl(const char *path, const void *buf, int64_t len, int32
         p += written;
         rem -= (int64_t)written;
     }
+    if (ok && (flags & 1) != 0 && !FlushFileBuffers(h)) ok = 0;
     if (!CloseHandle(h)) ok = 0;
     if (!ok) {
         DeleteFileW(wp);
         free(wp);
         return -1;
+    }
+    if ((flags & 6) == 0 && mode >= 0 && (mode & 0222) == 0) {
+        (void)_wchmod(wp, _S_IREAD);
     }
     free(wp);
     return 0;
@@ -757,59 +710,6 @@ int32_t sdr_sys_copy_file_acl(const char *src, const char *dst)
     free(wsrc);
     free(wdst);
     return (src_rc == ERROR_SUCCESS) ? 0 : -1;
-}
-
-/* For a brand-new file staged with an owner-only protected DACL, obtain the exact kernel-computed
- * default DACL (inheritable parent ACEs or fallback to the creator token's default DACL) by
- * creating an empty sibling template with NULL SECURITY_ATTRIBUTES, copying its DACL onto `path`,
- * and deleting the empty template. */
-int32_t sdr_sys_apply_umask_mode(const char *path, int32_t base_mode)
-{
-    (void)base_mode;
-    if (path == NULL || path[0] == '\0') return -1;
-    static volatile LONG sdr_win_tmpl_seq = 0;
-    const char *s1 = strrchr(path, '\\');
-    const char *s2 = strrchr(path, '/');
-    const char *sep = (s1 != NULL && (s2 == NULL || s1 > s2)) ? s1 : s2;
-    size_t pfx_len = (sep != NULL) ? (size_t)(sep - path + 1) : 0;
-    unsigned long pid = (unsigned long)GetCurrentProcessId();
-    char *tmpl = (char *)malloc(pfx_len + 64);
-    if (tmpl == NULL) return -1;
-    if (pfx_len > 0) memcpy(tmpl, path, pfx_len);
-
-    wchar_t *wtmpl = NULL;
-    int created = 0;
-    for (int attempt = 0; attempt < 10000; attempt++) {
-        LONG seq = InterlockedIncrement(&sdr_win_tmpl_seq);
-        snprintf(tmpl + pfx_len, 64, ".gsp_%lu_%ld", pid, (long)seq);
-        wtmpl = sdr_utf8_to_wide(tmpl);
-        if (wtmpl == NULL) {
-            free(tmpl);
-            return -1;
-        }
-        HANDLE h = CreateFileW(wtmpl, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (h != INVALID_HANDLE_VALUE) {
-            CloseHandle(h);
-            created = 1;
-            break;
-        }
-        DWORD err = GetLastError();
-        free(wtmpl);
-        wtmpl = NULL;
-        if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) {
-            free(tmpl);
-            return -1;
-        }
-    }
-    if (!created) {
-        free(tmpl);
-        return -1;
-    }
-    int32_t rc = sdr_sys_copy_file_acl(tmpl, path);
-    DeleteFileW(wtmpl);
-    free(wtmpl);
-    free(tmpl);
-    return rc;
 }
 
 int32_t sdr_sys_touch_file(const char *path)
@@ -1094,71 +994,17 @@ int32_t sdr_sys_mmap_close(void *ptr, int64_t len)
     return (int32_t)munmap(ptr, (size_t)len);
 }
 
-int32_t sdr_sys_write_atomic(const char *path, const void *buf, int64_t len, int32_t mode)
+int32_t sdr_os_file_mode(const char *path)
 {
-    if (path == NULL || path[0] == '\0' || len < 0 || (len > 0 && buf == NULL)) {
-        return -1;
-    }
-
+    if (path == NULL || path[0] == '\0') return -1;
     struct stat st;
-    int has_explicit_mode = (mode >= 0);
-    mode_t target_mode = 0644;
-    if (has_explicit_mode) {
-        target_mode = (mode_t)(mode & 07777);
-    } else if (stat(path, &st) == 0) {
-        has_explicit_mode = 1;
-        target_mode = st.st_mode & 07777;
-    }
+    return (stat(path, &st) == 0) ? (int32_t)(st.st_mode & 07777) : -1;
+}
 
-    size_t plen = strlen(path);
-    char *tmp_path = (char *)malloc(plen + 40);
-    if (tmp_path == NULL) return -1;
-
-    const char *slash = strrchr(path, '/');
-    int fd = -1;
-    uint64_t rng = (uint64_t)sdr_sys_rand_seed();
-    for (int attempt = 0; attempt < 32; attempt++) {
-        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL + (uint64_t)attempt;
-        unsigned long long tag = (unsigned long long)rng;
-        if (slash == NULL) {
-            snprintf(tmp_path, plen + 40, ".%s.tmp.%016llx", path, tag);
-        } else if (slash == path) {
-            snprintf(tmp_path, plen + 40, "/.%s.tmp.%016llx", slash + 1, tag);
-        } else {
-            size_t dlen = (size_t)(slash - path);
-            memcpy(tmp_path, path, dlen);
-            snprintf(tmp_path + dlen, plen + 40 - dlen, "/.%s.tmp.%016llx", slash + 1, tag);
-        }
-        mode_t open_mode = has_explicit_mode ? 0600 : 0666;
-        fd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, open_mode);
-        if (fd >= 0) break;
-        if (errno != EEXIST) {
-            free(tmp_path);
-            return -1;
-        }
-    }
-    if (fd < 0) {
-        free(tmp_path);
-        return -1;
-    }
-
-    if (has_explicit_mode && fchmod(fd, target_mode) != 0) goto fail;
-    if (len > 0 && sdr_sys_fd_write(fd, buf, len) != len) goto fail;
-    if (fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP && errno != EROFS) goto fail;
-
-    int close_rc = close(fd);
-    fd = -1;
-    if (close_rc != 0) goto fail;
-    if (rename(tmp_path, path) != 0) goto fail;
-
-    free(tmp_path);
-    return 0;
-
-fail:
-    if (fd >= 0) close(fd);
-    unlink(tmp_path);
-    free(tmp_path);
-    return -1;
+int32_t sdr_os_replace_file(const char *src, const char *dst)
+{
+    if (src == NULL || dst == NULL) return -1;
+    return (rename(src, dst) == 0) ? 0 : -1;
 }
 
 int32_t sdr_sys_rename(const char *src, const char *dst)
@@ -1167,22 +1013,23 @@ int32_t sdr_sys_rename(const char *src, const char *dst)
     return (rename(src, dst) == 0) ? 0 : -1;
 }
 
-int32_t sdr_sys_copy_file(const char *src, const char *dst, int32_t make_exec)
+int32_t sdr_os_hardlink(const char *src, const char *dst)
 {
     if (src == NULL || dst == NULL) return -1;
-    struct stat st;
-    if (stat(src, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
-    if (make_exec && (st.st_mode & 0100) == 0) return -1;
-    (void)unlink(dst);
-    if (link(src, dst) == 0) {
-        return 0;
-    }
+    return (link(src, dst) == 0) ? 0 : -1;
+}
+
+int32_t sdr_os_copy_file_data(const char *src, const char *dst, int32_t make_exec)
+{
+    if (src == NULL || dst == NULL) return -1;
     int sfd = open(src, O_RDONLY);
     if (sfd < 0) return -1;
-    mode_t mode = (mode_t)(st.st_mode & 0777);
-    if (fstat(sfd, &st) == 0) {
-        mode = (mode_t)(st.st_mode & 0777);
+    struct stat st;
+    if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(sfd);
+        return -1;
     }
+    mode_t mode = (mode_t)(st.st_mode & 0777);
     if (make_exec && (mode & 0100) == 0) {
         close(sfd);
         return -1;
@@ -1224,27 +1071,33 @@ int32_t sdr_sys_chmod(const char *path, int32_t mode)
 #include <sys/xattr.h>
 #endif
 
-/* Atomically create a brand-new file with O_CREAT|O_EXCL|O_NOFOLLOW at restrictive `mode` (default 0600),
- * write all `len` bytes, and close. Returns: 0 = ok, 1 = EEXIST (caller may pick next name), -1 = error. */
-int32_t sdr_sys_write_excl(const char *path, const void *buf, int64_t len, int32_t mode)
+/* Create a brand-new file exclusively (`O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`), write `len`
+ * bytes, optionally fsync, and close. `flags`: bit 0 = fsync, bit 1 = owner-only (Win32),
+ * bit 2 = template mode (let kernel umask/default ACL apply without fchmod).
+ * Returns: 0 = ok, 1 = EEXIST, -1 = error (already unlinked on failure). */
+int32_t sdr_os_create_write_file(
+    const char *path, const void *buf, int64_t len, int32_t mode, int32_t flags)
 {
     if (path == NULL || path[0] == '\0' || len < 0 || (len > 0 && buf == NULL)) return -1;
-    mode_t m = (mode >= 0) ? (mode_t)(mode & 07777) : (mode_t)0600;
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, m);
-    if (fd < 0) {
-        if (errno == EEXIST) return 1;
-        return -1;
-    }
-    if (fchmod(fd, m) != 0 || (len > 0 && sdr_sys_fd_write(fd, buf, len) != len)) {
-        close(fd);
-        unlink(path);
-        return -1;
-    }
-    if (close(fd) != 0) {
-        unlink(path);
-        return -1;
-    }
+    int use_umask = (flags & 4) != 0;
+    int has_explicit = (!use_umask && mode >= 0);
+    mode_t open_mode = use_umask
+        ? (mode_t)((mode >= 0) ? (mode & 0777) : 0666)
+        : (has_explicit ? (mode_t)0600 : (mode_t)0666);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, open_mode);
+    if (fd < 0) return (errno == EEXIST) ? 1 : -1;
+    if (has_explicit && fchmod(fd, (mode_t)(mode & 07777)) != 0) goto fail;
+    if (len > 0 && sdr_sys_fd_write(fd, buf, len) != len) goto fail;
+    if ((flags & 1) != 0 && fsync(fd) != 0 &&
+        errno != EINVAL && errno != ENOTSUP && errno != EROFS) goto fail;
+    int close_rc = close(fd);
+    fd = -1;
+    if (close_rc != 0) goto fail;
     return 0;
+fail:
+    if (fd >= 0) close(fd);
+    unlink(path);
+    return -1;
 }
 
 /* Copy POSIX owner/group, permission bits AND platform ACLs (macOS copyfile COPYFILE_ACL,
@@ -1309,48 +1162,6 @@ int32_t sdr_sys_copy_file_acl(const char *src, const char *dst)
     if (chmod(dst, st.st_mode & 07777) != 0) return -1;
 #endif
     return 0;
-}
-
-/* Set permissions/ACLs for a brand-new staged file by creating an empty kernel-default
- * template sibling (`O_CREAT|O_EXCL|O_NOFOLLOW`, `base_mode`), copying its kernel-computed
- * owner/group/mode/ACL onto `path`, and removing the empty template. Never mutates process umask
- * and accurately reflects both umask and parent-directory default/inherited ACLs. */
-int32_t sdr_sys_apply_umask_mode(const char *path, int32_t base_mode)
-{
-    if (path == NULL || path[0] == '\0' || base_mode < 0) return -1;
-    static unsigned int sdr_umask_seq = 0;
-    const char *slash = strrchr(path, '/');
-    size_t pfx_len = (slash != NULL) ? (size_t)(slash - path + 1) : 0;
-    unsigned long pid = (unsigned long)getpid();
-    size_t buf_len = pfx_len + 64;
-    char *tmpl = (char *)malloc(buf_len);
-    if (tmpl == NULL) return -1;
-    if (pfx_len > 0) memcpy(tmpl, path, pfx_len);
-    mode_t m = (mode_t)(base_mode & 0777);
-
-    int created = 0;
-    for (int attempt = 0; attempt < 10000; attempt++) {
-        unsigned int seq = __atomic_add_fetch(&sdr_umask_seq, 1u, __ATOMIC_RELAXED);
-        snprintf(tmpl + pfx_len, 64, ".gsp_%lu_%u", pid, seq);
-        int fd = open(tmpl, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, m);
-        if (fd >= 0) {
-            close(fd);
-            created = 1;
-            break;
-        }
-        if (errno != EEXIST) {
-            free(tmpl);
-            return -1;
-        }
-    }
-    if (!created) {
-        free(tmpl);
-        return -1;
-    }
-    int32_t rc = sdr_sys_copy_file_acl(tmpl, path);
-    unlink(tmpl);
-    free(tmpl);
-    return rc;
 }
 
 int32_t sdr_sys_touch_file(const char *path)
