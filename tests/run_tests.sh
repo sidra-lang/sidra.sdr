@@ -30241,6 +30241,64 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "p65_trmc_indirect_tail_wasmgc" "TRMC_INDIRECT_TAIL_OK" "$(node "$T100_DIR/trmc_indirect_tail_wgc.mjs")"
 fi
 
+# Scoped-let mutual tail call (`let scratch = arrayNew(2, n); right(...)`, 200k steps under --single-cgu -O2 on 512 KiB stack)
+cat > "$T100_DIR/trmc_scoped_mutual_tail.sdr" << 'EOF'
+use sys.env.{argCount}
+data SChain { SEnd, SLink(Int, SChain) }
+def left(n: Int, cut: Int): SChain =
+    if (n <= 0) SEnd
+    else if (n == cut) SLink(n, left(n - 1, cut))
+    else { let scratch = arrayNew(2, n); right(arrayGet(scratch, 0) - 1, cut) }
+def right(n: Int, cut: Int): SChain =
+    if (n <= 0) SEnd
+    else if (n == cut - 1) right(n - 1, cut)
+    else left(n - 1, cut)
+def main(): Void = {
+    let r = left(200000, argCount() - 5);
+    printLn(match r { SEnd -> "TRMC_SCOPED_MUTUAL_OK", SLink(_, _) -> "FAIL" })
+}
+EOF
+"$SIDRA_BIN" --single-cgu -e "$T100_DIR/trmc_scoped_mutual_tail.sdr" -o "$T100_DIR/trmc_scoped_mutual_tail.ll"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_scoped_mutual_tail.sdr" -o "$T100_DIR/trmc_scoped_mutual_tail_o2$EXE_EXT"
+assert_eq "p65_trmc_scoped_mutual_native_512k" "TRMC_SCOPED_MUTUAL_OK" "$(run_512k_stack "$T100_DIR/trmc_scoped_mutual_tail_o2$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_scoped_mutual_tail_wgc.wasm" "$T100_DIR/trmc_scoped_mutual_tail.sdr"
+    assert_eq "p65_trmc_scoped_mutual_wasmgc" "TRMC_SCOPED_MUTUAL_OK" "$(node "$T100_DIR/trmc_scoped_mutual_tail_wgc.mjs")"
+fi
+
+# Mixed external-tail + unused-TRMC + plain self-tail (plus scoped-let self-tail) across --dev, -g, -O2, JS, WasmGC
+cat > "$T100_DIR/trmc_mixed_selftail.sdr" << 'EOF'
+use sys.env.{argCount}
+data MChain { MEnd, MLink(Int, MChain) }
+def finish(n: Int): MChain = if (n <= 0) MEnd else MLink(n, finish(n - 1))
+def walkExt(n: Int, cut: Int): MChain =
+    if (n <= 0) finish(cut)
+    else if (n == cut) MLink(n, walkExt(n - 1, cut))
+    else walkExt(n - 1, cut)
+def walkScoped(n: Int, cut: Int): MChain =
+    if (n <= 0) MEnd
+    else if (n == cut) MLink(n, walkScoped(n - 1, cut))
+    else { let scratch = arrayNew(2, n); walkScoped(arrayGet(scratch, 0) - 1, cut) }
+def main(): Void = {
+    let cut = argCount() - 5;
+    let a = match walkExt(200000, cut) { MEnd -> true, MLink(_, _) -> false };
+    let b = match walkScoped(200000, cut) { MEnd -> true, MLink(_, _) -> false };
+    printLn(if (a && b) "TRMC_MIXED_SELFTAIL_OK" else "FAIL")
+}
+EOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_mixed_selftail.sdr" -o "$T100_DIR/trmc_mixed_selftail_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_mixed_selftail.sdr" -o "$T100_DIR/trmc_mixed_selftail_dev$EXE_EXT"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_mixed_selftail.sdr" -o "$T100_DIR/trmc_mixed_selftail_dbg$EXE_EXT"
+assert_eq "p65_trmc_mixed_selftail_o2_512k" "TRMC_MIXED_SELFTAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_mixed_selftail_o2$EXE_EXT")"
+assert_eq "p65_trmc_mixed_selftail_dev_512k" "TRMC_MIXED_SELFTAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_mixed_selftail_dev$EXE_EXT")"
+assert_eq "p65_trmc_mixed_selftail_dbg_512k" "TRMC_MIXED_SELFTAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_mixed_selftail_dbg$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$T100_DIR/trmc_mixed_selftail_js.mjs" "$T100_DIR/trmc_mixed_selftail.sdr"
+    assert_eq "p65_trmc_mixed_selftail_js" "TRMC_MIXED_SELFTAIL_OK" "$(node "$T100_DIR/trmc_mixed_selftail_js.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_mixed_selftail_wgc.wasm" "$T100_DIR/trmc_mixed_selftail.sdr"
+    assert_eq "p65_trmc_mixed_selftail_wasmgc" "TRMC_MIXED_SELFTAIL_OK" "$(node "$T100_DIR/trmc_mixed_selftail_wgc.mjs")"
+fi
+
 # Duplicate formal parameter names (`walk(x, x, n)`) & mixed-width wildcards (`_: Bool, _: Int, n`) under -g
 cat > "$T100_DIR/trmc_dup_params.sdr" << 'EOF'
 use std.str.{intToStr}
@@ -30400,13 +30458,14 @@ EOF
 assert_eq "p65_trmc_gc_evac_o2" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_o2$EXE_EXT")"
 assert_eq "p65_trmc_gc_evac_dev" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_dev$EXE_EXT")"
 
-"$PYTHON" - "$T100_DIR/trmc.ll" "$T100_DIR/trmc_mutual_tail.ll" "$T100_DIR/trmc_dbg.ll" "$T100_DIR/trmc_dup_params_dbg.ll" << 'PYEOF'
+"$PYTHON" - "$T100_DIR/trmc.ll" "$T100_DIR/trmc_mutual_tail.ll" "$T100_DIR/trmc_dbg.ll" "$T100_DIR/trmc_dup_params_dbg.ll" "$T100_DIR/trmc_scoped_mutual_tail.ll" << 'PYEOF'
 import re, sys
 
 ir = open(sys.argv[1], encoding="utf-8").read()
 mut_ir = open(sys.argv[2], encoding="utf-8").read()
 dbg_ir = open(sys.argv[3], encoding="utf-8").read()
 dup_dbg_ir = open(sys.argv[4], encoding="utf-8").read()
+scoped_mut_ir = open(sys.argv[5], encoding="utf-8").read()
 fns = dict(re.findall(r'^define internal [^\n]*@([^\s(]+)\([^\n]*\n(.*?^\})', ir, re.M | re.S))
 
 def find_fn(substr):
@@ -30447,6 +30506,12 @@ m_left = re.search(r'^define internal [^\n]*@(?:"\$root\.)?left"?\([^\n]*\n(.*?^
 assert m_left, "missing left in trmc_mutual_tail.ll"
 assert "trmc.loop" not in m_left.group(1), "left with cross-fn tail call must skip Native TRMC"
 assert "tail call ptr @" in m_left.group(1), f"left must preserve tail call ptr:\n{m_left.group(1)}"
+
+# Scoped-let cross-function tail call must ALSO skip TRMC and preserve `tail call ptr @`
+m_sleft = re.search(r'^define internal [^\n]*@(?:"\$root\.)?left"?\([^\n]*\n(.*?^\})', scoped_mut_ir, re.M | re.S)
+assert m_sleft, "missing left in trmc_scoped_mutual_tail.ll"
+assert "trmc.loop" not in m_sleft.group(1), "scoped-let left must skip TRMC"
+assert "tail call ptr @" in m_sleft.group(1), f"scoped-let left must preserve tail call ptr:\n{m_sleft.group(1)}"
 
 # Debug (`-g`) IR must still lower std.list.listMap with `trmc.loop`
 assert "trmc.loop" in dbg_ir, "trmc_dbg.ll must lower TRMC under -g"

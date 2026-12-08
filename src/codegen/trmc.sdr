@@ -13,15 +13,16 @@ use std.control.{Foldable, forEach, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen}
 use std.map.{Map, mapGet, mapContains}
-use ast.{Type, TyArr, TyCon, TyComp, schemeBody, typesEqual}
+use std.str.{strStartsWith}
+use builtins.{isFreestandingMode}
+use ast.{Type, TyArr, schemeBody, typesEqual}
 use infer.AdtInfo
 use core.{
-    TaggedTerm, CoreArm, FunDef,
-    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyDir,
+    TaggedTerm, CoreArm, FunDef, ExternDef,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls,
     TmLet, TmIf, TmMatch, TmMakeData,
-    extractTypeArgs
+    adtHeadAndArgs
 }
-use codegen.shared.{tyConName}
 
 pub data TrmcCtorStep {
     TrmcCtorStep {
@@ -270,53 +271,124 @@ def scanTrmcBlockLast(
     Cons(_, rest) -> scanTrmcBlockLast(fnName, paramCount, retTy, skipLets, rest, sitesRev, hasDirectTail),
 }
 
+// Conservatively detect whether any base return position in a TRMC candidate ends in a
+// tail call that TRMC would block:
+//   - Any non-self Sidra call or indirect closure call (even inside scoped/stack-allocated
+//     `TmLet` bindings or ANF `let r = call(...); r` wrappers), which LLVM `-O2` SimplifyCFG
+//     could merge/hoist into a non-tail `bl` call.
+//   - Any self-tail call inside a `skipLets` `TmLet` (where Native `emitTrmcTail` delegates to
+//     non-tail `genExpr` for scoped allocation/cleanup, turning a self-tail loop into recursion).
+// Shared across Core tail-recursion lowering and all backends so Core never opts out of loop
+// lowering for a function that a backend declines.
+def trmcBaseHasBlockedTailCallLast(
+    fnName: String,
+    paramCount: Int,
+    retTy: Type,
+    skipLets: Map String Bool,
+    isSidraFn: String -> Bool,
+    externs: Map String ExternDef,
+    insideSkipLet: Bool,
+    es: List TaggedTerm
+): Bool = match es {
+    Nil -> false,
+    Cons(last, Nil) -> trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, last),
+    Cons(_, rest) -> trmcBaseHasBlockedTailCallLast(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, rest),
+}
+
+def trmcBaseHasBlockedTailCall(
+    fnName: String,
+    paramCount: Int,
+    retTy: Type,
+    skipLets: Map String Bool,
+    isSidraFn: String -> Bool,
+    externs: Map String ExternDef,
+    insideSkipLet: Bool,
+    tm: TaggedTerm
+): Bool = match tm.tnode {
+    TmBlock(es) -> trmcBaseHasBlockedTailCallLast(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, es),
+    TmLet(vd, valTm, body) ->
+        match tryMatchTrmcLetCtor(fnName, paramCount, retTy, skipLets, tm) {
+            Some(_) -> false,
+            None -> {
+                let nextInsideSkip = insideSkipLet || mapContains(skipLets, vd.vname);
+                let isAnfReturn = match (unwrapSingleBlock(body)).tnode {
+                    TmVar(v) -> v == vd.vname,
+                    _ -> false,
+                };
+                if (isAnfReturn && trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, nextInsideSkip, valTm)) true
+                else trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, nextInsideSkip, body)
+            },
+        },
+    TmMakeCls(_, _, body) ->
+        trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, body),
+    TmIf(_, t, e) ->
+        trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, t)
+        || trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, e),
+    TmMatch(_, arms) ->
+        any(arms, (arm: CoreArm) ->
+            trmcBaseHasBlockedTailCall(fnName, paramCount, retTy, skipLets, isSidraFn, externs, insideSkipLet, arm.caBody)
+        ),
+    TmApplyCls(_, _) -> true,
+    TmApplyDir(vd, args) ->
+        if (vd.vname == fnName && listLen(args) == paramCount) insideSkipLet
+        else !strStartsWith(vd.vname, "__sdr_")
+            && !strStartsWith(vd.vname, "$gs$")
+            && !mapContains(externs, vd.vname)
+            && isSidraFn(vd.vname),
+    _ -> false,
+}
+
 def extractBoxedAdtRet(adtReg: Map String AdtInfo, retTy: Type): Option (String, List Type) = {
-    let adtName = match retTy {
-        TyCon(n) -> n,
-        TyComp(_, _) -> tyConName(retTy),
-        _ -> "",
-    };
-    if (strLen(adtName) == 0) None
-    else match mapGet(adtReg, adtName) {
+    let (adtNameOpt, typeArgs) = adtHeadAndArgs(retTy);
+    match adtNameOpt {
         None -> None,
-        Some(ainfo) ->
-            if (ainfo.isCStruct) None
-            else Some((adtName, extractTypeArgs(retTy))),
+        Some(adtName) -> match mapGet(adtReg, adtName) {
+            None -> None,
+            Some(ainfo) ->
+                if (ainfo.isCStruct) None
+                else Some((adtName, typeArgs)),
+        },
     }
 }
 
 pub def analyzeTrmcFunction(
     adtReg: Map String AdtInfo,
+    isSidraFn: String -> Bool,
+    externs: Map String ExternDef,
     fd: FunDef,
     skipLets: Map String Bool
-): Option TrmcPlan = match fd.fnFvs {
-    Cons(_, _) -> None,
-    Nil -> match schemeBody(fd.fnScm) {
-        TyArr(_, _, retTy) -> match extractBoxedAdtRet(adtReg, retTy) {
-            None -> None,
-            Some((adtName, typeArgs)) -> {
-                let paramCount = listLen(fd.fnParams);
-                let sitesRev: Cell (List TrmcHoleSite) = cell Nil;
-                let hasDirectTail = cell false;
-                scanTrmcTail(fd.fnName, paramCount, retTy, skipLets, fd.fnBody, sitesRev, hasDirectTail);
-                match listRev(@sitesRev) {
-                    Nil -> None,
-                    sites -> Some(TrmcPlan {
-                        tpFnName: fd.fnName,
-                        tpParamCount: paramCount,
-                        tpRetTy: retTy,
-                        tpAdtName: adtName,
-                        tpTypeArgs: typeArgs,
-                        tpHoleSites: sites,
-                        tpHasDirectTail: @hasDirectTail,
-                        tpSkipLets: skipLets,
-                    }),
-                }
+): Option TrmcPlan =
+    if (isFreestandingMode()) None
+    else match fd.fnFvs {
+        Cons(_, _) -> None,
+        Nil -> match schemeBody(fd.fnScm) {
+            TyArr(_, _, retTy) -> match extractBoxedAdtRet(adtReg, retTy) {
+                None -> None,
+                Some((adtName, typeArgs)) -> {
+                    let paramCount = listLen(fd.fnParams);
+                    let sitesRev: Cell (List TrmcHoleSite) = cell Nil;
+                    let hasDirectTail = cell false;
+                    scanTrmcTail(fd.fnName, paramCount, retTy, skipLets, fd.fnBody, sitesRev, hasDirectTail);
+                    match listRev(@sitesRev) {
+                        Nil -> None,
+                        sites ->
+                            if (trmcBaseHasBlockedTailCall(fd.fnName, paramCount, retTy, skipLets, isSidraFn, externs, false, fd.fnBody)) None
+                            else Some(TrmcPlan {
+                                tpFnName: fd.fnName,
+                                tpParamCount: paramCount,
+                                tpRetTy: retTy,
+                                tpAdtName: adtName,
+                                tpTypeArgs: typeArgs,
+                                tpHoleSites: sites,
+                                tpHasDirectTail: @hasDirectTail,
+                                tpSkipLets: skipLets,
+                            }),
+                    }
+                },
             },
+            _ -> None,
         },
-        _ -> None,
-    },
-}
+    }
 
 pub def trmcHoleSiteIndex(sites: List TrmcHoleSite, tag: Int, holeIdx: Int): Int = {
     let idx = cell 0;
