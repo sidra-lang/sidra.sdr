@@ -93,7 +93,15 @@ fi
 "$CHECKER_BIN" "$TMP_DIR/demo.sdrcore"
 
 # 2. Negative type check: tampered literal type in Core IR must be rejected
-sed 's/(lit-int 10)/(lit-bool true)/' "$TMP_DIR/demo.sdrcore" > "$TMP_DIR/demo_bad_ty.sdrcore"
+if ! grep -q '(lit-int 84)' "$TMP_DIR/demo.sdrcore"; then
+    echo "FAIL: expected (lit-int 84) in demo.sdrcore for negative type tamper test!" >&2
+    exit 1
+fi
+sed 's/(lit-int 84)/(lit-bool true)/' "$TMP_DIR/demo.sdrcore" > "$TMP_DIR/demo_bad_ty.sdrcore"
+if cmp -s "$TMP_DIR/demo.sdrcore" "$TMP_DIR/demo_bad_ty.sdrcore"; then
+    echo "FAIL: negative type tamper sed produced no diff in demo_bad_ty.sdrcore!" >&2
+    exit 1
+fi
 if "$CHECKER_BIN" "$TMP_DIR/demo_bad_ty.sdrcore" 2>/dev/null; then
     echo "FAIL: tampered Core IR literal type was accepted!" >&2
     exit 1
