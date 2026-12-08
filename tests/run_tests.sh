@@ -26724,6 +26724,37 @@ if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_a3_neg_unused_ptr.s
     echo "FAIL [t89_a3_neg_unused_ptr_emit]: freestanding -e accepted un-dereferenced >1 GiB Cell (Grid Int)" >&2
     exit 1
 fi
+cat > "$T89_DIR/t89_a3_neg_unused_alias.sdr" << 'EOF'
+pub type Huge = CArray N65536 (CArray N65536 Char)
+pub extern "noop_alias" def noopAlias(): Int = 0
+EOF
+if "$SIDRA_BIN" check --freestanding --no-project "$T89_DIR/t89_a3_neg_unused_alias.sdr" 2>"$T89_DIR/t89_a3_neg_ualias_chk.err"; then
+    echo "FAIL [t89_a3_neg_unused_alias_check]: freestanding check accepted unused 4 GiB pub type alias" >&2
+    exit 1
+fi
+if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_a3_neg_unused_alias.sdr" -o "$T89_DIR/t89_a3_neg_unused_alias.ll" 2>"$T89_DIR/t89_a3_neg_ualias_e.err"; then
+    echo "FAIL [t89_a3_neg_unused_alias_emit]: freestanding -e accepted unused 4 GiB pub type alias" >&2
+    exit 1
+fi
+for bad_len in Int N0 N65537; do
+    cat > "$T89_DIR/t89_a3_neg_inf_len_${bad_len}.sdr" << EOF
+data Tag a { Tag }
+def szLen(t: Tag n): Int = {
+    let _ = t;
+    let p: Cell (CArray n UInt16) = __rtPtrToCell(__rtIntToPtr(0));
+    __rtSizeOf(p)
+}
+pub extern "bad_inf_len" def badInfLen(t: Tag ${bad_len}): Int = szLen(t)
+EOF
+    if "$SIDRA_BIN" check --freestanding --no-project "$T89_DIR/t89_a3_neg_inf_len_${bad_len}.sdr" 2>"$T89_DIR/t89_a3_neg_inflen_${bad_len}_chk.err"; then
+        echo "FAIL [t89_a3_neg_inf_len_${bad_len}_check]: freestanding check accepted inferred invalid CArray length ${bad_len}" >&2
+        exit 1
+    fi
+    if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_a3_neg_inf_len_${bad_len}.sdr" -o "$T89_DIR/t89_a3_neg_inf_len_${bad_len}.ll" 2>"$T89_DIR/t89_a3_neg_inflen_${bad_len}_e.err"; then
+        echo "FAIL [t89_a3_neg_inf_len_${bad_len}_emit]: freestanding -e accepted inferred invalid CArray length ${bad_len}" >&2
+        exit 1
+    fi
+done
 cat > "$T89_DIR/t89_a3_neg_byval.sdr" << 'EOF'
 pub extern "bad_byval_fn" def badByVal(xs: CArray N4 Int): Int = 0
 EOF
