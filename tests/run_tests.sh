@@ -27800,17 +27800,20 @@ def bumpGlobalCell(x: Int): Int = {
 // Multiple matrix-exhaustive matches whose last arm is not syntactically infallible:
 // shares a single match.fail block in the function.
 def twoSharedFail(a: Bool, b: Bool): Int = {
-    let x = match (a, b) {
-        (true, true) -> 1,
-        (true, false) -> 2,
-        (false, true) -> 3,
-        (false, false) -> 4,
+    let c = a && b;
+    let x = match (a, b, c) {
+        (true, true, _) -> { let k = 1; k },
+        (_, false, true) -> { let k = 9; k },
+        (false, _, false) -> { let k = 3; k },
+        (false, true, true) -> 4,
+        (true, false, false) -> 2,
     };
-    let y = match (b, a) {
-        (true, true) -> 10,
-        (true, false) -> 20,
-        (false, true) -> 30,
-        (false, false) -> 40,
+    let y = match (b, a, c) {
+        (true, true, _) -> { let k = 10; k },
+        (_, false, true) -> { let k = 90; k },
+        (false, _, false) -> { let k = 30; k },
+        (false, true, true) -> 40,
+        (true, false, false) -> 20,
     };
     x + y
 }
@@ -29435,6 +29438,455 @@ EOF
 assert_eq "p61_freestanding_str_lit_not_folded" "2" "$("$T96_DIR/t95_str_lit_free$EXE_EXT")"
 
 echo "PASS [p61_tail_const_inv]: short-circuit &&/|| tail calls (Native/JS/WasmGC), Core constant/branch folding, moving-GC !invariant.group soundness & freestanding LitStr preservation verified"
+PASS=$((PASS + 1))
+
+# 97. P6.3 Core Maranget Decision-Tree Pattern Match Compilation
+echo "=== 97. P6.3 Core Decision-Tree Pattern Match Compilation ==="
+T97_DIR="$TMP_DIR/t97_match_tree"
+mkdir -p "$T97_DIR"
+cat > "$T97_DIR/match_tree.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, boolToStr}
+
+data Expr {
+    ELit(Int),
+    ENeg(Expr),
+    EAdd(Expr, Expr),
+    EMul(Expr, Expr),
+}
+
+data Pt {
+    px: Int,
+    py: Int,
+}
+
+data OpKind {
+    K0, K1, K2, K3, K4, K5, K6, K7,
+    K8, K9, K10, K11, K12, K13, K14, K15,
+}
+
+// 1. Multi-scrutinee tuple unpacking on List (zero temporary tuple, single test per scrutinee)
+def eqListInt(xs: List Int, ys: List Int): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> x == y && eqListInt(xr, yr),
+    _ -> false,
+}
+
+def zipSum(xs: List Int, ys: List Int): Int = match (xs, ys) {
+    (Nil, Nil) -> 0,
+    (Cons(x, xr), Nil) -> x + zipSum(xr, Nil),
+    (Nil, Cons(y, yr)) -> y * 10 + zipSum(Nil, yr),
+    (Cons(x, xr), Cons(y, yr)) -> x + y * 2 + zipSum(xr, yr),
+}
+
+// 2. Deeply nested ADT matches (3+ levels) with overlapping wildcards and partial constructors
+def simplifyExpr(e: Expr): Int = match e {
+    EAdd(ENeg(ELit(0)), EAdd(ELit(a), ELit(b))) -> a + b + 1000,
+    EMul(ELit(1), ELit(x)) -> x + 200,
+    EMul(ELit(0), _) -> 0,
+    EAdd(ELit(x), ELit(0)) -> x + 300,
+    ENeg(ENeg(ELit(x))) -> x + 400,
+    EAdd(ELit(a), ELit(b)) -> a + b,
+    ELit(x) -> x,
+    _ -> -1,
+}
+
+def classifyNested(v: Option (Result (List Int) String)): Int = match v {
+    Some(Ok(Cons(a, Cons(b, Nil)))) -> a * 10 + b,
+    Some(Ok(Cons(a, _))) -> a + 100,
+    Some(Ok(Nil)) -> 200,
+    Some(Err("stop")) -> 300,
+    Some(Err(_)) -> 301,
+    None -> 400,
+}
+
+// 3. Guarded matches with side-effecting guards, fallthrough, shadowing safety & closure capture
+def guardedCounter(opt: Option Int, flag: Bool, ticks: Cell Int): Int = {
+    let bump = (tag: Int) -> {
+        ticks <- @ticks + tag;
+        true
+    };
+    let x = 100;
+    match (opt, flag) {
+        (Some(x), true) if (bump(1) && x > 10) -> {
+            let addX = (d: Int) -> x + d;
+            addX(5)
+        },
+        (Some(x), _) if (bump(10) && x > 0) -> x + 2,
+        _ -> x + 1,
+    }
+}
+
+// 4. Whole-tuple binding, literals (Bool/Int/Int32/Int64/Char/String/Float), Option/Result & PatStruct
+def wholeTupleMatch(a: Option Int, b: Option Int): Int = match (a, b) {
+    (Some(x), Some(y)) -> x + y,
+    pair -> match pair {
+        (Some(x), None) -> x * 10,
+        (None, Some(y)) -> y * 100,
+        _ -> -1,
+    },
+}
+
+def boolPairScore(a: Bool, b: Bool): Int = match (a, b) {
+    (true, true) -> 1,
+    (true, false) -> 2,
+    (false, true) -> 3,
+    (false, false) -> 4,
+}
+
+def intLitSwitch(n: Int): Int = match n {
+    0 -> 10,
+    1 -> 20,
+    2 -> 30,
+    7 -> 70,
+    -5 -> 55,
+    _ -> 99,
+}
+
+def int32CharSwitch(k: Int32, ch: Char): Int = {
+    let a = match k {
+        0i32 -> 1,
+        5i32 -> 5,
+        -2i32 -> 9,
+        _ -> 0,
+    };
+    let b = match ch {
+        'a' -> 10,
+        'z' -> 20,
+        _ -> 30,
+    };
+    a + b
+}
+
+def strAndFloatMatch(s: String, opt: Option Int, f: Float): Int = {
+    let p1 = match (s, opt) {
+        ("hi", Some(n)) -> n + 1,
+        ("hi", None) -> 2,
+        ("bye", _) -> 3,
+        _ -> 4,
+    };
+    let p2 = match f {
+        1.5 -> 10,
+        2.5 -> 20,
+        _ -> 30,
+    };
+    p1 + p2
+}
+
+def structPatMatch(p: Pt, r: Result Int String): Int = match (p, r) {
+    (Pt { px: 0, py }, Ok(v)) -> py + v,
+    (Pt { px, py: 0 }, Ok(v)) -> px * 10 + v,
+    (Pt { px, py }, Err(_)) -> px - py,
+    (Pt { px, py }, Ok(v)) -> px + py + v,
+}
+
+// 5. Large 16-variant match + overlapping binder-bearing bailout (zero code blowup)
+def bigEnumMatch(k: OpKind, opt: Option Int): Int = match (k, opt) {
+    (K0, Some(v)) -> v + 0,
+    (K1, Some(v)) -> v + 1,
+    (K2, Some(v)) -> v + 2,
+    (K3, Some(v)) -> v + 3,
+    (K4, Some(v)) -> v + 4,
+    (K5, Some(v)) -> v + 5,
+    (K6, Some(v)) -> v + 6,
+    (K7, Some(v)) -> v + 7,
+    (K8, Some(v)) -> v + 8,
+    (K9, Some(v)) -> v + 9,
+    (K10, Some(v)) -> v + 10,
+    (K11, Some(v)) -> v + 11,
+    (K12, Some(v)) -> v + 12,
+    (K13, Some(v)) -> v + 13,
+    (K14, Some(v)) -> v + 14,
+    (K15, Some(v)) -> v + 15,
+    _ -> -1,
+}
+
+def overlapBailout(a: Option Int, b: Option Int): Int = match (a, b) {
+    (Some(x), Some(y)) -> x + y,
+    _ -> {
+        let m1 = match a { Some(v) -> v * 2, None -> 1 };
+        let m2 = match b { Some(v) -> v * 3, None -> 2 };
+        let m3 = m1 + m2 + 10;
+        let m4 = m3 * 2;
+        m4 + m1 + m2
+    },
+}
+
+def main(): Void = {
+    let l1 = [1, 2, 3];
+    let l2 = [1, 2, 3];
+    let l3 = [1, 2];
+    let rList =
+        (if (eqListInt(Nil, Nil)) 1 else 0)
+        + (if (!eqListInt(Nil, l1)) 2 else 0)
+        + (if (!eqListInt(l1, Nil)) 4 else 0)
+        + (if (eqListInt(l1, l2)) 8 else 0)
+        + (if (!eqListInt(l1, l3)) 16 else 0);
+    let rZip = zipSum(Nil, Nil) + zipSum([1, 2], Nil) + zipSum(Nil, [3, 4]) + zipSum([1, 2], [3, 4, 5]);
+
+    let rExpr =
+        simplifyExpr(EAdd(ENeg(ELit(0)), EAdd(ELit(3), ELit(4))))
+        + simplifyExpr(EMul(ELit(1), ELit(9)))
+        + simplifyExpr(EMul(ELit(0), ENeg(ELit(99))))
+        + simplifyExpr(EAdd(ELit(8), ELit(0)))
+        + simplifyExpr(ENeg(ENeg(ELit(6))))
+        + simplifyExpr(EAdd(ELit(2), ELit(5)))
+        + simplifyExpr(ELit(11))
+        + simplifyExpr(ENeg(ELit(5)));
+
+    let rNest =
+        classifyNested(Some(Ok([4, 5])))
+        + classifyNested(Some(Ok([7, 8, 9])))
+        + classifyNested(Some(Ok(Nil)))
+        + classifyNested(Some(Err("stop")))
+        + classifyNested(Some(Err("go")))
+        + classifyNested(None);
+
+    let ticks = cell 0;
+    let g1 = guardedCounter(Some(20), true, ticks);   // ticks += 1, res = 25
+    let g2 = guardedCounter(Some(5), true, ticks);    // ticks += 1 + 10, res = 7
+    let g3 = guardedCounter(Some(-3), true, ticks);   // ticks += 1 + 10, res = 101 (outer x+1!)
+    let g4 = guardedCounter(Some(4), false, ticks);   // ticks += 10, res = 6
+    let g5 = guardedCounter(None, true, ticks);       // ticks += 0, res = 101
+    let rGuard = g1 + g2 + g3 + g4 + g5 + @ticks * 1000;
+
+    let rWhole = wholeTupleMatch(Some(3), Some(4)) + wholeTupleMatch(Some(5), None) + wholeTupleMatch(None, Some(6)) + wholeTupleMatch(None, None);
+    let rBool = boolPairScore(true, true) + boolPairScore(true, false) * 10 + boolPairScore(false, true) * 100 + boolPairScore(false, false) * 1000;
+    let rInt = intLitSwitch(0) + intLitSwitch(2) + intLitSwitch(-5) + intLitSwitch(42);
+    let rI32Ch = int32CharSwitch(5i32, 'a') + int32CharSwitch(-2i32, 'z') + int32CharSwitch(9i32, 'q');
+    let rStrF = strAndFloatMatch("hi", Some(5), 1.5) + strAndFloatMatch("hi", None, 2.5) + strAndFloatMatch("bye", None, 9.0) + strAndFloatMatch("other", Some(1), 1.5);
+    let rStruct = structPatMatch(Pt { px: 0, py: 7 }, Ok(3)) + structPatMatch(Pt { px: 4, py: 0 }, Ok(2)) + structPatMatch(Pt { px: 9, py: 3 }, Err("e")) + structPatMatch(Pt { px: 2, py: 3 }, Ok(5));
+    let rBig = bigEnumMatch(K0, Some(10)) + bigEnumMatch(K7, Some(10)) + bigEnumMatch(K15, Some(10)) + bigEnumMatch(K3, None);
+    let rBail = overlapBailout(Some(4), Some(5)) + overlapBailout(Some(4), None) + overlapBailout(None, Some(5)) + overlapBailout(None, None);
+
+    printLn(
+        intToStr(rList) + "|" + intToStr(rZip) + "|" + intToStr(rExpr) + "|" + intToStr(rNest) + "|"
+        + intToStr(rGuard) + "|" + intToStr(rWhole) + "|" + intToStr(rBool) + "|" + intToStr(rInt) + "|"
+        + intToStr(rI32Ch) + "|" + intToStr(rStrF) + "|" + intToStr(rStruct) + "|" + intToStr(rBig) + "|"
+        + intToStr(rBail) + "|" + boolToStr(eqListInt([9], [9]))
+    )
+}
+EOF
+"$SIDRA_BIN" -e "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree_dev$EXE_EXT"
+T95_EXPECTED="31|140|1947|1353|33240|656|4321|194|74|85|68|51|156|true"
+assert_eq "t97_match_tree_o2" "$T95_EXPECTED" "$("$T97_DIR/match_tree_o2$EXE_EXT")"
+assert_eq "t97_match_tree_dev" "$T95_EXPECTED" "$("$T97_DIR/match_tree_dev$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree_js.mjs"
+    assert_eq "t97_match_tree_js" "$T95_EXPECTED" "$(node "$T97_DIR/match_tree_js.mjs")"
+    "$SIDRA_BIN" --target wasm-gc "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree_wgc.wasm"
+    assert_eq "t97_match_tree_wasmgc" "$T95_EXPECTED" "$(node --input-type=module -e 'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.argv[1]).href);' "$T97_DIR/match_tree_wgc.mjs")"
+fi
+python3 - "$T97_DIR/match_tree.ll" << 'PYEOF'
+import re, sys
+
+ir = open(sys.argv[1]).read()
+
+def get_fn(name_sub):
+    m = re.search(r'(define [^{]*@"?[^"\s(]*' + re.escape(name_sub) + r'[^"\s(]*"?\([^{]*\{.*?\n\})', ir, re.S)
+    assert m, f"function matching {name_sub} not found"
+    return m.group(1)
+
+# (a) eqListInt & zipSum: zero temporary tuple (no insertvalue/extractvalue), zero match.test, zero sdr_match_fail, uses switch
+for fn_nm in ["eqListInt", "zipSum"]:
+    fn = get_fn(fn_nm)
+    assert "match.test" not in fn, f"{fn_nm} should have 0 match.test:\n{fn}"
+    assert "sdr_match_fail" not in fn, f"{fn_nm} should have 0 sdr_match_fail:\n{fn}"
+    assert "insertvalue" not in fn and "extractvalue" not in fn, f"{fn_nm} should unpack tuple directly with 0 insertvalue/extractvalue:\n{fn}"
+    assert "switch i32" in fn, f"{fn_nm} should use native switch:\n{fn}"
+
+# (b) simplifyExpr, boolPairScore, intLitSwitch, int32CharSwitch, structPatMatch, bigEnumMatch: zero match.test
+for fn_nm in ["simplifyExpr", "boolPairScore", "intLitSwitch", "int32CharSwitch", "structPatMatch", "bigEnumMatch"]:
+    fn = get_fn(fn_nm)
+    assert "match.test" not in fn, f"{fn_nm} should have 0 match.test:\n{fn}"
+    assert "sdr_match_fail" not in fn, f"{fn_nm} should have 0 sdr_match_fail:\n{fn}"
+
+# (c) intLitSwitch & int32CharSwitch use integer/char LLVM switch
+assert "switch i64" in get_fn("intLitSwitch"), "intLitSwitch should emit LLVM switch i64"
+i32ch = get_fn("int32CharSwitch")
+assert "switch i32" in i32ch and "switch i8" in i32ch, "int32CharSwitch should emit switch i32 & switch i8"
+
+# (d) bigEnumMatch & overlapBailout: no code-size blowup
+big_lines = len(get_fn("bigEnumMatch").splitlines())
+assert big_lines < 250, f"bigEnumMatch blew up to {big_lines} lines"
+bail_lines = len(get_fn("overlapBailout").splitlines())
+assert bail_lines < 150, f"overlapBailout blew up to {bail_lines} lines"
+
+print("OK: P6.3 Core Maranget decision-tree IR & size invariants verified")
+PYEOF
+
+# (e) Freestanding custom `sdr_str_cmp_len`: string literal patterns MUST preserve exact comparator call count & order
+cat > "$T97_DIR/str_cmp_probe.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t p63_str_probe(int8_t f);
+int main(void) { printf("%lld\n", (long long)p63_str_probe(1)); return 0; }
+EOF
+cat > "$T97_DIR/str_cmp_order.sdr" << 'EOF'
+extern "memcmp" def cMemcmp(a: Ptr, b: Ptr, n: Int): Int32
+pub extern "keep_memcmp" def keepMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = cMemcmp(a, b, n)
+pub extern "sdr_str_cmp_len" def cmp(a: Ptr, b: Ptr): Int32 = {
+    let n: Cell Int = __rtGlobal("p63_str_cmp_counter");
+    n <- @n + 1;
+    1i32
+}
+def matchDupStr(s: String, k: Int): Int = match (s, k) {
+    ("delta", 1) -> 10,
+    ("delta", _) -> 20,
+    _ -> 1900,
+}
+pub extern "p63_str_probe" def runProbe(flag: Bool): Int = {
+    let s = if (flag) "alpha" else "gamma";
+    let r = matchDupStr(s, 1);
+    let n: Cell Int = __rtGlobal("p63_str_cmp_counter");
+    r + @n
+}
+EOF
+"$SIDRA_BIN" --freestanding -e "$T97_DIR/str_cmp_order.sdr" -o "$T97_DIR/str_cmp_order.ll"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T97_DIR/str_cmp_order.ll" -x c "$T97_DIR/str_cmp_probe.c" -o "$T97_DIR/str_cmp_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T97_DIR/str_cmp_order.ll" -x c "$T97_DIR/str_cmp_probe.c" -o "$T97_DIR/str_cmp_o2$EXE_EXT"
+assert_eq "t97_freestanding_str_cmp_o0" "1902" "$("$T97_DIR/str_cmp_o0$EXE_EXT")"
+assert_eq "t97_freestanding_str_cmp_o2" "1902" "$("$T97_DIR/str_cmp_o2$EXE_EXT")"
+
+# (f) Wide 32-field ADT across 16-tuple: missing wide variant uses PatWild (O(N) Core wildcards, not O(N^2))
+cat > "$T97_DIR/wide_adt.sdr" << 'EOF'
+use std.str.intToStr
+use sys.env.argCount
+
+data WideAdt {
+    Small,
+    Large(
+        Int, Int, Int, Int, Int, Int, Int, Int,
+        Int, Int, Int, Int, Int, Int, Int, Int,
+        Int, Int, Int, Int, Int, Int, Int, Int,
+        Int, Int, Int, Int, Int, Int, Int, Int
+    ),
+}
+
+def matchWide16(
+    depth: Int,
+    a0: WideAdt, a1: WideAdt, a2: WideAdt, a3: WideAdt,
+    a4: WideAdt, a5: WideAdt, a6: WideAdt, a7: WideAdt,
+    a8: WideAdt, a9: WideAdt, a10: WideAdt, a11: WideAdt,
+    a12: WideAdt, a13: WideAdt, a14: WideAdt, a15: WideAdt
+): Int =
+    if (depth > 0) matchWide16(depth - 1, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+    else match (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) {
+        (Small, Small, Small, Small, Small, Small, Small, Small,
+         Small, Small, Small, Small, Small, Small, Small, Small) -> 1,
+        _ -> 0,
+    }
+
+def pickWide(flag: Bool): WideAdt =
+    if (flag) Large(
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+    ) else Small
+
+def main(): Void = {
+    let a = pickWide(argCount() < 0);
+    let b = pickWide(argCount() >= 0);
+    let r1 = matchWide16(0, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a);
+    let r2 = matchWide16(0, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, b);
+    printLn(intToStr(r1) + "|" + intToStr(r2))
+}
+EOF
+"$SIDRA_BIN" --dump-core "$T97_DIR/wide_adt.sdrcore" -e "$T97_DIR/wide_adt.sdr" -o "$T97_DIR/wide_adt.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T97_DIR/wide_adt.sdr" -o "$T97_DIR/wide_adt$EXE_EXT"
+assert_eq "t97_wide_adt_out" "1|0" "$("$T97_DIR/wide_adt$EXE_EXT")"
+python3 - "$T97_DIR/wide_adt.sdrcore" "$T97_DIR/wide_adt.ll" << 'PYEOF'
+import re, sys
+
+core = open(sys.argv[1]).read()
+ir = open(sys.argv[2]).read()
+m_core = re.search(r'\(fun "matchWide16" .*?\n', core)
+assert m_core, "missing matchWide16 in wide_adt.sdrcore"
+wild_cnt = len(re.findall(r'\bwild\b', m_core.group(0)))
+assert wild_cnt <= 24, f"wide ADT match blew up to {wild_cnt} wildcards in Core (expected O(N) <= 24)"
+m_ir = re.search(r'(define [^{]*@"?[^"\s(]*matchWide16[^"\s(]*"?\([^{]*\{.*?\n\})', ir, re.S)
+assert m_ir, "missing matchWide16 in wide_adt.ll"
+assert "match.test" not in m_ir.group(1), "matchWide16 should use switch with 0 match.test"
+assert "switch i32" in m_ir.group(1), "matchWide16 should emit native switch i32"
+print(f"OK: wide ADT 16-tuple emitted {wild_cnt} Core wildcards (O(N)) and 0 match.test")
+PYEOF
+
+# (g) Whole-tuple 32-Bool fallback (`p -> p`): live tuple-reconstruction RHS cost prevents O(N^2) tuple duplication
+cat > "$T97_DIR/whole_tuple32.sdr" << 'EOF'
+use std.str.boolToStr
+use sys.env.argCount
+
+type Bool32 = (
+    Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool,
+    Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool,
+    Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool,
+    Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool
+)
+
+def matchWholeTuple32(
+    depth: Int,
+    rep: Bool32,
+    b0: Bool, b1: Bool, b2: Bool, b3: Bool, b4: Bool, b5: Bool, b6: Bool, b7: Bool,
+    b8: Bool, b9: Bool, b10: Bool, b11: Bool, b12: Bool, b13: Bool, b14: Bool, b15: Bool,
+    b16: Bool, b17: Bool, b18: Bool, b19: Bool, b20: Bool, b21: Bool, b22: Bool, b23: Bool,
+    b24: Bool, b25: Bool, b26: Bool, b27: Bool, b28: Bool, b29: Bool, b30: Bool, b31: Bool
+): Bool32 =
+    if (depth > 0) matchWholeTuple32(
+        depth - 1, rep,
+        b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+        b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31
+    )
+    else match (
+        b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+        b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31
+    ) {
+        (true, true, true, true, true, true, true, true,
+         true, true, true, true, true, true, true, true,
+         true, true, true, true, true, true, true, true,
+         true, true, true, true, true, true, true, true) -> rep,
+        p -> p,
+    }
+
+def firstOf32(t: Bool32): Bool = match t {
+    (a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a,
+}
+
+def main(): Void = {
+    let t = argCount() >= 0;
+    let f = argCount() < 0;
+    let rep: Bool32 = (
+        f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f,
+        f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f
+    );
+    let rAllTrue = matchWholeTuple32(
+        0, rep,
+        t, t, t, t, t, t, t, t, t, t, t, t, t, t, t, t,
+        t, t, t, t, t, t, t, t, t, t, t, t, t, t, t, t
+    );
+    let rFallback = matchWholeTuple32(
+        0, rep,
+        t, t, t, t, t, t, t, t, t, t, t, t, t, t, t, t,
+        t, t, t, t, t, t, t, t, t, t, t, t, t, t, t, f
+    );
+    printLn(boolToStr(firstOf32(rAllTrue)) + "|" + boolToStr(firstOf32(rFallback)))
+}
+EOF
+"$SIDRA_BIN" --dump-core "$T97_DIR/whole_tuple32.sdrcore" -e "$T97_DIR/whole_tuple32.sdr" -o "$T97_DIR/whole_tuple32.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T97_DIR/whole_tuple32.sdr" -o "$T97_DIR/whole_tuple32$EXE_EXT"
+assert_eq "t97_whole_tuple32_out" "false|true" "$("$T97_DIR/whole_tuple32$EXE_EXT")"
+python3 - "$T97_DIR/whole_tuple32.sdrcore" << 'PYEOF'
+import re, sys
+
+core = open(sys.argv[1]).read()
+m_core = re.search(r'\(fun "matchWholeTuple32" .*?\n', core)
+assert m_core, "missing matchWholeTuple32 in whole_tuple32.sdrcore"
+tup_cnt = len(re.findall(r'\(tuple \(', m_core.group(0)))
+assert tup_cnt <= 1, f"whole-tuple fallback duplicated {tup_cnt} tuple term constructions (expected <= 1)"
+print(f"OK: whole-tuple 32-Bool fallback emitted {tup_cnt} Core tuple term construction (no O(N^2) blowup)")
+PYEOF
+echo "PASS [p63_decision_tree_match]: tuple unpacking, nested ADTs, side-effecting guards, shadowing/closure safety, literals/PatStruct, freestanding str_cmp order, wide-ADT O(N) wildcards & whole-tuple budget verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

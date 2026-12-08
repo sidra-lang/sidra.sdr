@@ -10,7 +10,7 @@ use std.str.{intToStr, strJoin, strIndexOfByte, strStartsWith, strContains}
 use ast.{
     Span, Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
     ScmMono, schemeBody, sortUniqueStrings,
-    LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+    Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     OpAdd, OpDiv, OpRem, OpAnd, OpOr, OpEq, OpNe, UnNot, UnNeg, UnBitNot,
     VarDecl, MkVarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
@@ -295,39 +295,158 @@ def canEmitAdtSwitch(mctx: ModEmitCtx, scrutTy: Type, arms: List CoreArm): Bool 
     let (adtName, _) = extractAdtNameAndArgs(mctx.mcAdtReg, scrutTy, "");
     match mapGet(mctx.mcAdtReg, adtName) {
         None -> false,
-        Some(ainfo) -> {
-            let seenTags: Map String Bool = mapNew();
-            let ctorCount = cell 0;
-            let ok = cell true;
-            let sawDefault = cell false;
-            forEach(arms, (arm: CoreArm) -> {
-                if (@ok) {
-                    if (@sawDefault) {
-                        ok <- false
-                    } else match arm.caGuard {
-                        Some(_) -> ok <- false,
-                        None -> match arm.caPat {
-                            PatCtor(cname, subPats) -> match findVariantByName(ainfo.variants, cname) {
-                                None -> ok <- false,
-                                Some(vinfo) -> {
-                                    let tk = intToStr(vinfo.tag);
-                                    if (mapContains(seenTags, tk) || !isInfalliblePatList(subPats)) {
-                                        ok <- false
-                                    } else {
-                                        mapInsert(seenTags, tk, true);
-                                        ctorCount <- @ctorCount + 1
-                                    }
+        Some(ainfo) ->
+            if (listLen(ainfo.variants) < 2) false
+            else {
+                let seenTags: Map String Bool = mapNew();
+                let ctorCount = cell 0;
+                let ok = cell true;
+                let sawDefault = cell false;
+                forEach(arms, (arm: CoreArm) -> {
+                    if (@ok) {
+                        if (@sawDefault) {
+                            ok <- false
+                        } else match arm.caGuard {
+                            Some(_) -> ok <- false,
+                            None -> match arm.caPat {
+                                PatCtor(cname, subPats) -> match findVariantByName(ainfo.variants, cname) {
+                                    None -> ok <- false,
+                                    Some(vinfo) -> {
+                                        let tk = intToStr(vinfo.tag);
+                                        if (mapContains(seenTags, tk) || !isInfalliblePatList(subPats)) {
+                                            ok <- false
+                                        } else {
+                                            mapInsert(seenTags, tk, true);
+                                            ctorCount <- @ctorCount + 1
+                                        }
+                                    },
                                 },
+                                PatWild -> sawDefault <- true,
+                                PatVar(_, _) -> sawDefault <- true,
+                                _ -> ok <- false,
                             },
-                            PatWild -> sawDefault <- true,
-                            PatVar(_, _) -> sawDefault <- true,
-                            _ -> ok <- false,
-                        },
+                        }
                     }
-                }
-            });
-            @ok && @ctorCount >= 2
+                });
+                @ok && (@ctorCount >= 2 || (@ctorCount >= 1 && @sawDefault))
+            },
+    }
+}
+
+def isSwitchableIntLitTy(ty: Type): Bool = match ty {
+    TyCon("Int") -> true,
+    TyCon("Int64") -> true,
+    TyCon("Int32") -> true,
+    TyCon("Char") -> true,
+    _ -> false,
+}
+
+def litIntSwitchKey(scrutTy: Type, lit: Lit): Option String = match (scrutTy, lit) {
+    (TyCon("Int"), LitInt(v)) -> Some(intToStr(v)),
+    (TyCon("Int"), LitInt64(v)) -> Some(intToStr(v)),
+    (TyCon("Int"), LitPendingInt(_, v, _)) -> Some(intToStr(v)),
+    (TyCon("Int64"), LitInt(v)) -> Some(intToStr(v)),
+    (TyCon("Int64"), LitInt64(v)) -> Some(intToStr(v)),
+    (TyCon("Int64"), LitPendingInt(_, v, _)) -> Some(intToStr(v)),
+    (TyCon("Int32"), LitInt32(v)) -> Some(intToStr(v)),
+    (TyCon("Char"), LitChar(c)) -> Some(intToStr(c & 255)),
+    _ -> None,
+}
+
+def canEmitIntLitSwitch(scrutTy: Type, arms: List CoreArm): Bool =
+    if (!isSwitchableIntLitTy(scrutTy)) false
+    else {
+        let seenKeys: Map String Bool = mapNew();
+        let litCount = cell 0;
+        let sawDefault = cell false;
+        let ok = cell true;
+        forEach(arms, (arm: CoreArm) -> if (@ok) {
+            if (@sawDefault) ok <- false
+            else match arm.caGuard {
+                Some(_) -> ok <- false,
+                None -> match arm.caPat {
+                    PatLit(lit) -> match litIntSwitchKey(scrutTy, lit) {
+                        Some(k) if (!mapContains(seenKeys, k)) -> {
+                            mapInsert(seenKeys, k, true);
+                            litCount <- @litCount + 1
+                        },
+                        _ -> ok <- false,
+                    },
+                    PatWild -> sawDefault <- true,
+                    PatVar(_, _) -> sawDefault <- true,
+                    _ -> ok <- false,
+                },
+            }
+        });
+        @ok && (@litCount >= 2 || (@litCount >= 1 && @sawDefault))
+    }
+
+def emitIntLitSwitchMatch(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    scrutVal: String,
+    scrutTy: Type,
+    resTy: Type,
+    arms: List CoreArm,
+    locals: List (String, VarSlot),
+    inTail: Bool
+): String = {
+    let valLlvmTy = getValLlvmType(scrutTy);
+    let contBlk = appendBlock(fctx, "sw.cont");
+    let armBlks: Vec Int = vecNew();
+    let defaultBlkCell = cell (-1);
+    let casePairsRev: Cell (List (String, Int)) = cell Nil;
+
+    forEach(arms, (arm: CoreArm) -> {
+        let ablk = appendBlock(fctx, "sw.arm");
+        vecPush(armBlks, ablk);
+        match arm.caPat {
+            PatLit(lit) -> match litIntSwitchKey(scrutTy, lit) {
+                Some(k) -> casePairsRev <- Cons((k, ablk), @casePairsRev),
+                None -> (),
+            },
+            _ -> defaultBlkCell <- ablk,
+        }
+    });
+
+    let switchDefaultBlk =
+        if (@defaultBlkCell >= 0) @defaultBlkCell
+        else getOrCreateMatchFailBlk(fctx);
+    let swCases = bytesNew();
+    forEach(listRev(@casePairsRev), pair -> {
+        let (k, ablk) = pair;
+        bytesPushByte(swCases, 32);
+        bytesPushStr(swCases, valLlvmTy);
+        bytesPushByte(swCases, 32);
+        bytesPushStr(swCases, k);
+        bytesPushStr(swCases, ", label %");
+        bytesPushStr(swCases, blockLabel(fctx, ablk))
+    });
+    let defaultLbl = blockLabel(fctx, switchDefaultBlk);
+    emitTermLine(fctx, "switch " + valLlvmTy + " " + scrutVal + ", label %" + defaultLbl + " [" + bytesToString(swCases) + " ]");
+
+    let incomingRev: Cell (List (String, String)) = cell Nil;
+    eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
+        setInsertBlock(fctx, vecGetOr(armBlks, i, switchDefaultBlk));
+        let armLocals = cell locals;
+        match arm.caPat {
+            PatVar(vname, sp) -> emitPatternCheck(mctx, fctx, scrutVal, scrutTy, PatVar(vname, sp), armLocals, switchDefaultBlk),
+            _ -> (),
+        };
+        let bodyVal = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
+        let bodyEnd = getInsertBlock(fctx);
+        emitBr(fctx, contBlk);
+        incomingRev <- Cons((bodyVal, blockLabel(fctx, bodyEnd)), @incomingRev)
+    });
+
+    setInsertBlock(fctx, contBlk);
+    let resLlvm = getValLlvmType(resTy);
+    match listRev(@incomingRev) {
+        Nil -> {
+            emitTermLine(fctx, "unreachable");
+            llvmZeroValue(resLlvm)
         },
+        incList -> emitAssign(fctx, "phi " + resLlvm + " " + formatPhiIncoming(incList)),
     }
 }
 
@@ -1219,9 +1338,17 @@ def genExprWithOwnedResult(
         TmMatch(scrut, arms) -> {
             let scrutVal = genExpr(mctx, fctx, scrut, locals, false);
             let scrutTy = schemeBody(scrut.tscm);
-            if (canEmitAdtSwitch(mctx, scrutTy, arms)) {
-                emitAdtSwitchMatch(mctx, fctx, scrutVal, scrutTy, schemeBody(tm.tscm), arms, locals, inTail)
-            } else {
+            match arms {
+                Cons(arm, Nil) if (isInfallibleArm(mctx, scrutTy, arm)) -> {
+                    let armLocals = cell locals;
+                    emitPatternCheck(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, -1);
+                    genExpr(mctx, fctx, arm.caBody, @armLocals, inTail)
+                },
+                _ -> if (canEmitAdtSwitch(mctx, scrutTy, arms)) {
+                    emitAdtSwitchMatch(mctx, fctx, scrutVal, scrutTy, schemeBody(tm.tscm), arms, locals, inTail)
+                } else if (canEmitIntLitSwitch(scrutTy, arms)) {
+                    emitIntLitSwitchMatch(mctx, fctx, scrutVal, scrutTy, schemeBody(tm.tscm), arms, locals, inTail)
+                } else {
             let contBlk = appendBlock(fctx, "match.cont");
             let lastInfallible = match lastCoreArm(arms) {
                 Some(la) -> isInfallibleArm(mctx, scrutTy, la),
@@ -1271,6 +1398,7 @@ def genExprWithOwnedResult(
                 },
                 incList -> emitAssign(fctx, "phi " + resLlvm + " " + formatPhiIncoming(incList)),
             }
+            },
             }
         },
     };

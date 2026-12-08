@@ -1,0 +1,1251 @@
+// Core-Level Maranget Decision-Tree Pattern Match Compilation (`core.match_tree`)
+
+use std.control.{Foldable, Lookup, lookup, forEach, any, all}
+use std.option.{Option, Some, None, mapOption}
+use std.list.{listRev, listLen, listMap, listAppend}
+use std.vec.{Vec, vecNew, vecPush, vecGetOr, vecSet}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.str.{strStartsWith}
+use ast.{
+    Type, TyVoid, TyCon, TyTuple,
+    Scheme, ScmMono,
+    schemeBody, listContainsStr, assocLookup, patBoundNames, patBindsName,
+    Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+    VarDecl, MkVarDecl,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    Span, Plate, anyChild, mapChildren
+}
+use infer.{AdtInfo, VariantInfo, findVariantByName, buildPairMap, applyExplicitSubst}
+use core.ir.{
+    TaggedTerm, MkTerm, CoreArm, MkCoreArm,
+    TmLit, TmVar, TmTuple, TmMakeCls, TmLet, TmIf, TmWhile, TmMatch,
+    MkClosureSpec,
+    FunDef, GlobalValDef, MkGlobalValDef, withFunBody,
+    adtHeadAndArgs, isTypeConcrete, isTypeListConcrete, defaultPhantomType,
+    mapTermChildrenScoped, anyTermChildScoped
+}
+use core.{allocFreshCoreBinder}
+
+// ============================================================================
+// Pattern Matrix Data Structures
+// ============================================================================
+
+data MatrixCol {
+    mcVar: String,
+    mcTy: Type,
+}
+
+data MatrixRow {
+    mrPats: List Pattern,
+    mrBinds: List (VarDecl, TaggedTerm),
+    mrGuard: Option TaggedTerm,
+    mrBody: TaggedTerm,
+    mrArmId: Int,
+}
+
+data ArmMeta {
+    amSmallNoBinders: Bool,
+    amSize: Int,
+}
+
+data MatchTreeCtx {
+    mtAdtReg: Map String AdtInfo,
+    mtNextId: Cell Int,
+    mtSpan: Span,
+    mtResScm: Scheme,
+    mtArmMeta: Vec (Option ArmMeta),
+    mtArmUses: Vec Int,
+    mtUsedDtVars: Map String Bool,
+    mtSkelBudget: Cell Int,
+    mtDupBudget: Cell Int,
+    mtAborted: Cell Bool,
+}
+
+data ColKind {
+    ColTuple(List Type),
+    ColSingleCtor(String, List Type),
+    ColAdt(AdtInfo, List Type),
+    ColBool,
+    ColLit(Type),
+    ColUnsupported,
+}
+
+// ============================================================================
+// Pattern, Term & Binding Utilities
+// ============================================================================
+
+def mkVarTerm(sp: Span, name: String, ty: Type): TaggedTerm =
+    MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmVar(name) }
+
+def isIrrefutableMatPat(pat: Pattern): Bool = match pat {
+    PatWild -> true,
+    PatVar(_, _) -> true,
+    PatLit(LitUnit) -> true,
+    _ -> false,
+}
+
+def patHasStruct(pat: Pattern): Bool = match pat {
+    PatStruct(_, _) -> true,
+    PatTuple(ps) -> any(ps, patHasStruct),
+    PatCtor(_, ps) -> any(ps, patHasStruct),
+    _ -> false,
+}
+
+def patHasStrLit(pat: Pattern): Bool = match pat {
+    PatLit(LitStr(_)) -> true,
+    PatTuple(ps) -> any(ps, patHasStrLit),
+    PatCtor(_, ps) -> any(ps, patHasStrLit),
+    _ -> false,
+}
+
+def patNodeCount(pat: Pattern): Int = match pat {
+    PatTuple(ps) -> 1 + patListNodeCount(ps),
+    PatCtor(_, ps) -> 1 + patListNodeCount(ps),
+    PatStruct(_, _) -> 1,
+    _ -> 1,
+}
+
+def patListNodeCount(ps: List Pattern): Int = match ps {
+    Nil -> 0,
+    Cons(p, rest) -> patNodeCount(p) + patListNodeCount(rest),
+}
+
+def dtLitsEqual(a: Lit, b: Lit): Bool = match (a, b) {
+    (LitInt(x), LitInt(y)) -> x == y,
+    (LitInt32(x), LitInt32(y)) -> x == y,
+    (LitInt64(x), LitInt64(y)) -> x == y,
+    (LitPendingInt(_, x, _), LitPendingInt(_, y, _)) -> x == y,
+    (LitChar(x), LitChar(y)) -> x == y,
+    (LitStr(x), LitStr(y)) -> x == y,
+    (LitBool(x), LitBool(y)) -> x == y,
+    (LitUnit, LitUnit) -> true,
+    _ -> false,
+}
+
+def isFloatLit(l: Lit): Bool = match l {
+    LitFloat(_) -> true,
+    LitFloat32(_) -> true,
+    _ -> false,
+}
+
+def litListContains(ls: List Lit, target: Lit): Bool =
+    any(ls, l -> dtLitsEqual(l, target))
+
+def repeatWildAcc(n: Int, acc: List Pattern): List Pattern =
+    if (n <= 0) acc else repeatWildAcc(n - 1, Cons(PatWild, acc))
+
+def repeatWild(n: Int): List Pattern = repeatWildAcc(n, Nil)
+
+def dtTermHasBinders(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLet(_, _, _) -> true,
+    TmMatch(_, _) -> true,
+    TmMakeCls(_, _, _) -> true,
+    TmWhile(_, _) -> true,
+    _ -> anyChild(tm, dtTermHasBinders),
+}
+
+def dtTermSizeBounded(tm: TaggedTerm, rem: Cell Int): Bool =
+    if (@rem <= 0) false
+    else {
+        rem <- @rem - 1;
+        !anyChild(tm, c -> !dtTermSizeBounded(c, rem))
+    }
+
+def computeArmMeta(guardOpt: Option TaggedTerm, body: TaggedTerm): ArmMeta = {
+    let maxTiny = 12;
+    let rem = cell maxTiny;
+    let okBody = dtTermSizeBounded(body, rem);
+    let okGuard = if (okBody) match guardOpt {
+        Some(g) -> dtTermSizeBounded(g, rem),
+        None -> true,
+    } else false;
+    if (!okBody || !okGuard) ArmMeta { amSmallNoBinders: false, amSize: 999 }
+    else {
+        let hasBinds = dtTermHasBinders(body)
+            || match guardOpt { Some(g) -> dtTermHasBinders(g), None -> false };
+        if (hasBinds) ArmMeta { amSmallNoBinders: false, amSize: 999 }
+        else {
+            let sz = maxTiny - @rem;
+            ArmMeta { amSmallNoBinders: true, amSize: if (sz < 1) 1 else sz }
+        }
+    }
+}
+
+def dtTermMentionsVar(tm: TaggedTerm, target: String, shadowed: List String): Bool =
+    if (listContainsStr(shadowed, target)) false
+    else match tm.tnode {
+        TmVar(v) -> v == target,
+        TmMakeCls(vd, cls, body) ->
+            listContainsStr(cls.clsFvs, target)
+            || dtTermMentionsVar(body, target, Cons(vd.vname, shadowed)),
+        _ -> anyTermChildScoped(tm, shadowed, (c, sh) -> dtTermMentionsVar(c, target, sh)),
+    }
+
+def substFreeVars(tm: TaggedTerm, env: List (String, String), shadowed: List String): TaggedTerm =
+    match env {
+        Nil -> tm,
+        _ -> match tm.tnode {
+            TmVar(v) ->
+                if (listContainsStr(shadowed, v)) tm
+                else match assocLookup(env, v) {
+                    Some(target) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(target) },
+                    None -> tm,
+                },
+            TmMakeCls(vd, cls, body) -> {
+                let newFvs = listMap(cls.clsFvs, fv ->
+                    if (listContainsStr(shadowed, fv)) fv
+                    else match assocLookup(env, fv) {
+                        Some(target) -> target,
+                        None -> fv,
+                    }
+                );
+                let cls2 = MkClosureSpec { clsEntry: cls.clsEntry, clsFvs: newFvs };
+                let body2 = substFreeVars(body, env, Cons(vd.vname, shadowed));
+                MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeCls(vd, cls2, body2) }
+            },
+            _ -> mapTermChildrenScoped(tm, shadowed, (c, sh) -> substFreeVars(c, env, sh)),
+        },
+    }
+
+def wrapRowBinds(sp: Span, resScm: Scheme, binds: List (VarDecl, TaggedTerm), body: TaggedTerm): TaggedTerm =
+    match binds {
+        Nil -> body,
+        Cons((vd, rhs), rest) -> {
+            let inner = wrapRowBinds(sp, resScm, rest, body);
+            MkTerm { tspan: sp, tscm: resScm, tnode: TmLet(vd, rhs, inner) }
+        },
+    }
+
+def anyArmBindsName(arms: List CoreArm, target: String): Bool =
+    any(arms, (a: CoreArm) -> patBindsName(a.caPat, target))
+
+def rowBindsAllWildOrVar(pats: List Pattern): Bool =
+    all(pats, p -> match p { PatWild -> true, PatVar(_, _) -> true, _ -> false })
+
+// ============================================================================
+// Already-Optimal Fast-Path Check
+// ============================================================================
+
+def isAlreadyOptimalMatch(adtReg: Map String AdtInfo, scrut: TaggedTerm, arms: List CoreArm): Bool = {
+    let isTupleScrut = match scrut.tnode {
+        TmTuple(Cons(_, Cons(_, _))) -> true,
+        _ -> false,
+    };
+    if (isTupleScrut) false
+    else {
+        let scrutTy = schemeBody(scrut.tscm);
+        match scrutTy {
+            TyCon("Bool") -> false,
+            _ ->
+                if (any(arms, (a: CoreArm) -> match a.caGuard { Some(_) -> true, None -> false })) false
+                else match arms {
+                    Nil -> true,
+                    Cons(onlyArm, Nil) -> match onlyArm.caPat {
+                        PatWild -> true,
+                        PatVar(_, _) -> true,
+                        PatLit(LitUnit) -> true,
+                        PatTuple(ps) -> rowBindsAllWildOrVar(ps),
+                        PatCtor(cn, ps) ->
+                            if (!rowBindsAllWildOrVar(ps)) false
+                            else match adtHeadAndArgs(scrutTy) {
+                                (Some(adtNm), _) -> match mapGet(adtReg, adtNm) {
+                                    Some(ainfo) ->
+                                        listLen(ainfo.variants) == 1
+                                        && match findVariantByName(ainfo.variants, cn) { Some(_) -> true, None -> false },
+                                    None -> false,
+                                },
+                                _ -> false,
+                            },
+                        _ -> false,
+                    },
+                    _ -> isFlatDistinctAdtOrLitMatch(adtReg, scrutTy, arms),
+                },
+        }
+    }
+}
+
+def isFlatDistinctAdtOrLitMatch(adtReg: Map String AdtInfo, scrutTy: Type, arms: List CoreArm): Bool = {
+    let isFlatAdt = match adtHeadAndArgs(scrutTy) {
+        (Some(adtNm), _) -> match mapGet(adtReg, adtNm) {
+            Some(ainfo) if (listLen(ainfo.variants) >= 2) -> {
+                let seen: Map String Bool = mapNew();
+                let sawDef = cell false;
+                let ok = cell true;
+                forEach(arms, (a: CoreArm) -> if (@ok) {
+                    if (@sawDef) ok <- false
+                    else match a.caPat {
+                        PatCtor(cn, ps) ->
+                            if (mapContains(seen, cn) || !rowBindsAllWildOrVar(ps)) ok <- false
+                            else match findVariantByName(ainfo.variants, cn) {
+                                Some(_) -> mapInsert(seen, cn, true),
+                                None -> ok <- false,
+                            },
+                        PatWild -> sawDef <- true,
+                        PatVar(_, _) -> sawDef <- true,
+                        _ -> ok <- false,
+                    }
+                });
+                @ok
+            },
+            _ -> false,
+        },
+        _ -> false,
+    };
+    if (isFlatAdt) true
+    else {
+        let seenLits: Cell (List Lit) = cell Nil;
+        let sawDef = cell false;
+        let ok = cell true;
+        forEach(arms, (a: CoreArm) -> if (@ok) {
+            if (@sawDef) ok <- false
+            else match a.caPat {
+                PatLit(LitBool(_)) -> ok <- false,
+                PatLit(LitUnit) -> ok <- false,
+                PatLit(l) ->
+                    if (isFloatLit(l) || litListContains(@seenLits, l)) ok <- false
+                    else seenLits <- Cons(l, @seenLits),
+                PatWild -> sawDef <- true,
+                PatVar(_, _) -> sawDef <- true,
+                _ -> ok <- false,
+            }
+        });
+        @ok
+    }
+}
+
+// ============================================================================
+// Column Splitting & Matrix Manipulation
+// ============================================================================
+
+def listSplitAtCol(cols: List MatrixCol, idx: Int): (List MatrixCol, Option MatrixCol, List MatrixCol) =
+    listSplitAtColAcc(cols, idx, Nil)
+
+def listSplitAtColAcc(cols: List MatrixCol, idx: Int, prefixRev: List MatrixCol): (List MatrixCol, Option MatrixCol, List MatrixCol) =
+    match cols {
+        Nil -> (listRev(prefixRev), None, Nil),
+        Cons(c, rest) ->
+            if (idx == 0) (listRev(prefixRev), Some(c), rest)
+            else listSplitAtColAcc(rest, idx - 1, Cons(c, prefixRev)),
+    }
+
+def listSplitAtPat(pats: List Pattern, idx: Int): (List Pattern, Option Pattern, List Pattern) =
+    listSplitAtPatAcc(pats, idx, Nil)
+
+def listSplitAtPatAcc(pats: List Pattern, idx: Int, prefixRev: List Pattern): (List Pattern, Option Pattern, List Pattern) =
+    match pats {
+        Nil -> (listRev(prefixRev), None, Nil),
+        Cons(p, rest) ->
+            if (idx == 0) (listRev(prefixRev), Some(p), rest)
+            else listSplitAtPatAcc(rest, idx - 1, Cons(p, prefixRev)),
+    }
+
+def spliceCols(cols: List MatrixCol, idx: Int, inserted: List MatrixCol): List MatrixCol = {
+    let (pre, _, post) = listSplitAtCol(cols, idx);
+    listAppend(pre, listAppend(inserted, post))
+}
+
+def dropCol(cols: List MatrixCol, idx: Int): List MatrixCol = {
+    let (pre, _, post) = listSplitAtCol(cols, idx);
+    listAppend(pre, post)
+}
+
+def pruneUnreachableRows(rows: List MatrixRow): List MatrixRow = match rows {
+    Nil -> Nil,
+    Cons(r, rest) ->
+        if (match r.mrGuard { None -> all(r.mrPats, isIrrefutableMatPat), Some(_) -> false }) Cons(r, Nil)
+        else Cons(r, pruneUnreachableRows(rest)),
+}
+
+def colConcreteVariantFields(ainfo: AdtInfo, typeArgs: List Type, vi: VariantInfo): Option (List Type) =
+    if (listLen(ainfo.typeParams) != listLen(typeArgs)) None
+    else {
+        let sub = buildPairMap(ainfo.typeParams, typeArgs);
+        let fTys = listMap(vi.fieldTypes, ft -> defaultPhantomType(applyExplicitSubst(ft, sub)));
+        if (isTypeListConcrete(fTys)) Some(fTys) else None
+    }
+
+def classifyColumn(adtReg: Map String AdtInfo, col: MatrixCol, rows: List MatrixRow, colIdx: Int): ColKind = {
+    let colTy = col.mcTy;
+    if (!isTypeConcrete(colTy)) ColUnsupported
+    else match colTy {
+        TyTuple(elemTys) -> {
+            let arity = listLen(elemTys);
+            let ok = arity > 0 && isTypeListConcrete(elemTys) && all(rows, (r: MatrixRow) ->
+                match lookup(r.mrPats, colIdx) {
+                    Some(PatTuple(ps)) -> listLen(ps) == arity,
+                    Some(p) -> isIrrefutableMatPat(p),
+                    None -> false,
+                }
+            );
+            if (ok) ColTuple(elemTys) else ColUnsupported
+        },
+        TyCon("Bool") -> {
+            let ok = all(rows, (r: MatrixRow) ->
+                match lookup(r.mrPats, colIdx) {
+                    Some(PatLit(LitBool(_))) -> true,
+                    Some(p) -> isIrrefutableMatPat(p),
+                    None -> false,
+                }
+            );
+            if (ok) ColBool else ColUnsupported
+        },
+        TyCon(prim) if (prim == "Int" || prim == "Int32" || prim == "Int64" || prim == "Char" || prim == "String" || prim == "Float" || prim == "Float32") -> {
+            let ok = all(rows, (r: MatrixRow) ->
+                match lookup(r.mrPats, colIdx) {
+                    Some(PatLit(LitBool(_))) -> false,
+                    Some(PatLit(_)) -> true,
+                    Some(p) -> isIrrefutableMatPat(p),
+                    None -> false,
+                }
+            );
+            if (ok) ColLit(colTy) else ColUnsupported
+        },
+        _ -> match adtHeadAndArgs(colTy) {
+            (Some(adtName), typeArgs) -> match mapGet(adtReg, adtName) {
+                Some(ainfo) if (listLen(ainfo.typeParams) == listLen(typeArgs)) -> {
+                    let ok = all(rows, (r: MatrixRow) ->
+                        match lookup(r.mrPats, colIdx) {
+                            Some(PatCtor(cn, ps)) -> match findVariantByName(ainfo.variants, cn) {
+                                Some(vi) -> listLen(ps) == listLen(vi.fieldTypes),
+                                None -> false,
+                            },
+                            Some(p) -> isIrrefutableMatPat(p),
+                            None -> false,
+                        }
+                    );
+                    if (!ok) ColUnsupported
+                    else match ainfo.variants {
+                        Cons(onlyVi, Nil) -> match colConcreteVariantFields(ainfo, typeArgs, onlyVi) {
+                            Some(fTys) -> ColSingleCtor(onlyVi.vname, fTys),
+                            None -> ColUnsupported,
+                        },
+                        Cons(_, Cons(_, _)) -> ColAdt(ainfo, typeArgs),
+                        Nil -> ColUnsupported,
+                    }
+                },
+                _ -> ColUnsupported,
+            },
+            _ -> ColUnsupported,
+        },
+    }
+}
+
+// Maranget column selection heuristic over needed columns of row 0:
+// 1. Prefer structural single-branch columns (`ColTuple`, `ColSingleCtor`) — zero branching!
+// 2. Otherwise prefer highest leading non-wildcard prefix length, then highest distinct-head count, then leftmost.
+def scoreColumn(adtReg: Map String AdtInfo, cols: List MatrixCol, rows: List MatrixRow, colIdx: Int): Int = {
+    match lookup(cols, colIdx) {
+        None -> -1,
+        Some(col) -> match classifyColumn(adtReg, col, rows, colIdx) {
+            ColUnsupported -> -1,
+            ColTuple(_) -> 1000000 - colIdx,
+            ColSingleCtor(_, _) -> 1000000 - colIdx,
+            _ -> {
+                let prefixLen = cell 0;
+                let inPrefix = cell true;
+                let distinctCtors: Map String Bool = mapNew();
+                let distinctLits: Cell (List Lit) = cell Nil;
+                let distinctCnt = cell 0;
+                forEach(rows, (r: MatrixRow) -> match lookup(r.mrPats, colIdx) {
+                    Some(p) ->
+                        if (isIrrefutableMatPat(p)) {
+                            inPrefix <- false
+                        } else {
+                            if (@inPrefix) prefixLen <- @prefixLen + 1;
+                            match p {
+                                PatCtor(cn, _) ->
+                                    if (!mapContains(distinctCtors, cn)) {
+                                        mapInsert(distinctCtors, cn, true);
+                                        distinctCnt <- @distinctCnt + 1
+                                    },
+                                PatLit(l) ->
+                                    if (!litListContains(@distinctLits, l)) {
+                                        distinctLits <- Cons(l, @distinctLits);
+                                        distinctCnt <- @distinctCnt + 1
+                                    },
+                                _ -> (),
+                            }
+                        },
+                    None -> inPrefix <- false,
+                });
+                // Maranget `p`/`b` heuristic: maximize leading non-wildcard prefix length, then
+                // minimize branching factor (`distinctCnt`) so shared outer tags (e.g. `Some`/`Ok`)
+                // are factored out once before fanning out over large enums, then prefer leftmost.
+                let cappedDist = if (@distinctCnt > 511) 511 else @distinctCnt;
+                @prefixLen * 8192 + (511 - cappedDist) * 16 + (15 - (if (colIdx > 15) 15 else colIdx))
+            },
+        },
+    }
+}
+
+def pickSplitColumn(adtReg: Map String AdtInfo, cols: List MatrixCol, rows: List MatrixRow): Int =
+    match rows {
+        Nil -> -1,
+        Cons(firstRow, _) -> {
+            let bestIdx = cell (-1);
+            let bestScore = cell (-1);
+            let idx = cell 0;
+            forEach(firstRow.mrPats, (p: Pattern) -> {
+                let ci = @idx;
+                if (!isIrrefutableMatPat(p)) {
+                    let sc = scoreColumn(adtReg, cols, rows, ci);
+                    if (sc > @bestScore) {
+                        bestScore <- sc;
+                        bestIdx <- ci
+                    }
+                };
+                idx <- ci + 1
+            });
+            @bestIdx
+        },
+    }
+
+def allocFreshCols(nextId: Cell Int, tys: List Type): List MatrixCol = {
+    let rev: Cell (List MatrixCol) = cell Nil;
+    forEach(tys, (ty: Type) -> {
+        let nm = allocFreshCoreBinder(nextId, "dt", "f");
+        rev <- Cons(MatrixCol { mcVar: nm, mcTy: ty }, @rev)
+    });
+    listRev(@rev)
+}
+
+def markDtVarUsed(ctx: MatchTreeCtx, name: String): Void =
+    mapInsert(ctx.mtUsedDtVars, name, true)
+
+def markRhsVarsUsed(ctx: MatchTreeCtx, rhs: TaggedTerm): Void = match rhs.tnode {
+    TmVar(v) -> markDtVarUsed(ctx, v),
+    TmTuple(es) -> forEach(es, (e: TaggedTerm) -> match e.tnode {
+        TmVar(v) -> markDtVarUsed(ctx, v),
+        _ -> (),
+    }),
+    _ -> (),
+}
+
+def makeFieldPats(ctx: MatchTreeCtx, fCols: List MatrixCol): List Pattern =
+    listMap(fCols, (fc: MatrixCol) ->
+        if (mapContains(ctx.mtUsedDtVars, fc.mcVar)) PatVar(fc.mcVar, ctx.mtSpan) else PatWild
+    )
+
+def addRowBindIfPatVar(
+    sp: Span,
+    col: MatrixCol,
+    pat: Pattern,
+    binds: List (VarDecl, TaggedTerm)
+): List (VarDecl, TaggedTerm) = match pat {
+    PatVar(v, _) ->
+        Cons((MkVarDecl { vname: v, vscm: ScmMono(col.mcTy) }, mkVarTerm(sp, col.mcVar, col.mcTy)), binds),
+    _ -> binds,
+}
+
+def collectFinalRowBinds(
+    sp: Span,
+    cols: List MatrixCol,
+    pats: List Pattern,
+    binds: List (VarDecl, TaggedTerm)
+): List (VarDecl, TaggedTerm) = match (cols, pats) {
+    (Cons(c, cr), Cons(p, pr)) ->
+        collectFinalRowBinds(sp, cr, pr, addRowBindIfPatVar(sp, c, p, binds)),
+    _ -> binds,
+}
+
+def filterLiveBindsForBody(ctx: MatchTreeCtx, binds: List (VarDecl, TaggedTerm), body: TaggedTerm): List (VarDecl, TaggedTerm) = {
+    let rev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+    forEach(binds, (entry: (VarDecl, TaggedTerm)) -> {
+        let (vd, rhs) = entry;
+        let keep = match rhs.tnode {
+            TmTuple(_) -> dtTermMentionsVar(body, vd.vname, Nil),
+            _ -> true,
+        };
+        if (keep) {
+            markRhsVarsUsed(ctx, rhs);
+            rev <- Cons(entry, @rev)
+        }
+    });
+    listRev(@rev)
+}
+
+def filterLiveBindsForGuardBody(
+    ctx: MatchTreeCtx,
+    binds: List (VarDecl, TaggedTerm),
+    guardTm: TaggedTerm,
+    body: TaggedTerm
+): List (VarDecl, TaggedTerm) = {
+    let rev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+    forEach(binds, (entry: (VarDecl, TaggedTerm)) -> {
+        let (vd, rhs) = entry;
+        let keep = match rhs.tnode {
+            TmTuple(_) -> dtTermMentionsVar(guardTm, vd.vname, Nil) || dtTermMentionsVar(body, vd.vname, Nil),
+            _ -> true,
+        };
+        if (keep) {
+            markRhsVarsUsed(ctx, rhs);
+            rev <- Cons(entry, @rev)
+        }
+    });
+    listRev(@rev)
+}
+
+// Split bindings for a guarded arm: non-`TmVar` RHS (e.g. reconstructed `TmTuple`) is bound once
+// to a fresh `$dt$*` var outside `TmIf`, while user pattern variable names are bound separately
+// inside the guard and then-body so (a) `fallbackTree` never sees them (zero variable capture) and
+// (b) any lifted closure inside the guard/body keeps its exact original captured binder names.
+def splitGuardBinds(
+    sp: Span,
+    nextId: Cell Int,
+    binds: List (VarDecl, TaggedTerm)
+): (List (VarDecl, TaggedTerm), List (VarDecl, TaggedTerm)) = {
+    let outerRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+    let innerRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+    forEach(binds, (entry: (VarDecl, TaggedTerm)) -> {
+        let (vd, rhs) = entry;
+        match rhs.tnode {
+            TmVar(_) -> innerRev <- Cons(entry, @innerRev),
+            _ -> {
+                let freshNm = allocFreshCoreBinder(nextId, "dt", vd.vname);
+                let freshVd = MkVarDecl { vname: freshNm, vscm: vd.vscm };
+                outerRev <- Cons((freshVd, rhs), @outerRev);
+                innerRev <- Cons((vd, mkVarTerm(sp, freshNm, schemeBody(vd.vscm))), @innerRev)
+            },
+        }
+    });
+    (listRev(@outerRev), listRev(@innerRev))
+}
+
+// ============================================================================
+// Matrix Specialization Helpers
+// ============================================================================
+
+def specializeRowsTuple(
+    sp: Span,
+    col: MatrixCol,
+    colIdx: Int,
+    arity: Int,
+    rows: List MatrixRow
+): Option (List MatrixRow) = {
+    let outRev: Cell (List MatrixRow) = cell Nil;
+    let ok = cell true;
+    let wilds = repeatWild(arity);
+    forEach(rows, (r: MatrixRow) -> if (@ok) {
+        let (pre, midOpt, post) = listSplitAtPat(r.mrPats, colIdx);
+        match midOpt {
+            Some(PatTuple(ps)) if (listLen(ps) == arity) -> {
+                let npats = listAppend(pre, listAppend(ps, post));
+                outRev <- Cons(MatrixRow { mrPats: npats, mrBinds: r.mrBinds, mrGuard: r.mrGuard, mrBody: r.mrBody, mrArmId: r.mrArmId }, @outRev)
+            },
+            Some(p) if (isIrrefutableMatPat(p)) -> {
+                let npats = listAppend(pre, listAppend(wilds, post));
+                let nbinds = addRowBindIfPatVar(sp, col, p, r.mrBinds);
+                outRev <- Cons(MatrixRow { mrPats: npats, mrBinds: nbinds, mrGuard: r.mrGuard, mrBody: r.mrBody, mrArmId: r.mrArmId }, @outRev)
+            },
+            _ -> ok <- false,
+        }
+    });
+    if (@ok) Some(pruneUnreachableRows(listRev(@outRev))) else None
+}
+
+def specializeRowsCtor(
+    sp: Span,
+    col: MatrixCol,
+    colIdx: Int,
+    ctorName: String,
+    arity: Int,
+    rows: List MatrixRow
+): List MatrixRow = {
+    let outRev: Cell (List MatrixRow) = cell Nil;
+    let wilds = repeatWild(arity);
+    forEach(rows, (r: MatrixRow) -> {
+        let (pre, midOpt, post) = listSplitAtPat(r.mrPats, colIdx);
+        match midOpt {
+            Some(PatCtor(cn, ps)) if (cn == ctorName && listLen(ps) == arity) -> {
+                let npats = listAppend(pre, listAppend(ps, post));
+                outRev <- Cons(MatrixRow { mrPats: npats, mrBinds: r.mrBinds, mrGuard: r.mrGuard, mrBody: r.mrBody, mrArmId: r.mrArmId }, @outRev)
+            },
+            Some(p) if (isIrrefutableMatPat(p)) -> {
+                let npats = listAppend(pre, listAppend(wilds, post));
+                let nbinds = addRowBindIfPatVar(sp, col, p, r.mrBinds);
+                outRev <- Cons(MatrixRow { mrPats: npats, mrBinds: nbinds, mrGuard: r.mrGuard, mrBody: r.mrBody, mrArmId: r.mrArmId }, @outRev)
+            },
+            _ -> (),
+        }
+    });
+    pruneUnreachableRows(listRev(@outRev))
+}
+
+def specializeRowsLit(
+    sp: Span,
+    col: MatrixCol,
+    colIdx: Int,
+    targetLit: Lit,
+    rows: List MatrixRow
+): List MatrixRow = {
+    let outRev: Cell (List MatrixRow) = cell Nil;
+    forEach(rows, (r: MatrixRow) -> {
+        let (pre, midOpt, post) = listSplitAtPat(r.mrPats, colIdx);
+        match midOpt {
+            Some(PatLit(l)) if (dtLitsEqual(l, targetLit)) -> {
+                let npats = listAppend(pre, post);
+                outRev <- Cons(MatrixRow { mrPats: npats, mrBinds: r.mrBinds, mrGuard: r.mrGuard, mrBody: r.mrBody, mrArmId: r.mrArmId }, @outRev)
+            },
+            Some(p) if (isIrrefutableMatPat(p)) -> {
+                let npats = listAppend(pre, post);
+                let nbinds = addRowBindIfPatVar(sp, col, p, r.mrBinds);
+                outRev <- Cons(MatrixRow { mrPats: npats, mrBinds: nbinds, mrGuard: r.mrGuard, mrBody: r.mrBody, mrArmId: r.mrArmId }, @outRev)
+            },
+            _ -> (),
+        }
+    });
+    pruneUnreachableRows(listRev(@outRev))
+}
+
+def specializeRowsDefault(
+    sp: Span,
+    col: MatrixCol,
+    colIdx: Int,
+    rows: List MatrixRow
+): List MatrixRow = {
+    let outRev: Cell (List MatrixRow) = cell Nil;
+    forEach(rows, (r: MatrixRow) -> {
+        let (pre, midOpt, post) = listSplitAtPat(r.mrPats, colIdx);
+        match midOpt {
+            Some(p) if (isIrrefutableMatPat(p)) -> {
+                let npats = listAppend(pre, post);
+                let nbinds = addRowBindIfPatVar(sp, col, p, r.mrBinds);
+                outRev <- Cons(MatrixRow { mrPats: npats, mrBinds: nbinds, mrGuard: r.mrGuard, mrBody: r.mrBody, mrArmId: r.mrArmId }, @outRev)
+            },
+            _ -> (),
+        }
+    });
+    pruneUnreachableRows(listRev(@outRev))
+}
+
+// ============================================================================
+// Core Maranget Matrix-to-Decision-Tree Compiler
+// ============================================================================
+
+def abortTree(ctx: MatchTreeCtx): Option TaggedTerm = {
+    ctx.mtAborted <- true;
+    None
+}
+
+def chargeSkelBudget(ctx: MatchTreeCtx, cost: Int): Bool =
+    if (@ctx.mtAborted || @ctx.mtSkelBudget < cost) {
+        ctx.mtAborted <- true;
+        false
+    } else {
+        ctx.mtSkelBudget <- @ctx.mtSkelBudget - cost;
+        true
+    }
+
+def bindRhsCost(rhs: TaggedTerm): Int = match rhs.tnode {
+    TmTuple(es) -> 1 + listLen(es),
+    _ -> 1,
+}
+
+def liveBindsCost(binds: List (VarDecl, TaggedTerm)): (Int, Bool) = {
+    let total = cell 0;
+    let hasWide = cell false;
+    forEach(binds, (entry: (VarDecl, TaggedTerm)) -> {
+        let (_, rhs) = entry;
+        let c = bindRhsCost(rhs);
+        total <- @total + c;
+        if (c > 4) hasWide <- true
+    });
+    (@total, @hasWide)
+}
+
+def chargeLeafBinds(ctx: MatchTreeCtx, prevUses: Int, liveBinds: List (VarDecl, TaggedTerm)): Bool = {
+    let (bindCost, hasWide) = liveBindsCost(liveBinds);
+    if (bindCost == 0) true
+    else if (!chargeSkelBudget(ctx, bindCost)) false
+    else if (prevUses >= 1) {
+        if (hasWide || @ctx.mtDupBudget < bindCost) {
+            ctx.mtAborted <- true;
+            false
+        } else {
+            ctx.mtDupBudget <- @ctx.mtDupBudget - bindCost;
+            true
+        }
+    } else true
+}
+
+def recordArmLeafUse(ctx: MatchTreeCtx, armId: Int, guardOpt: Option TaggedTerm, body: TaggedTerm): Option Int = {
+    let prevUses = vecGetOr(ctx.mtArmUses, armId, 0);
+    vecSet(ctx.mtArmUses, armId, prevUses + 1);
+    if (prevUses == 0) Some(0)
+    else {
+        let meta = match vecGetOr(ctx.mtArmMeta, armId, None) {
+            Some(m) -> m,
+            None -> {
+                let m = computeArmMeta(guardOpt, body);
+                vecSet(ctx.mtArmMeta, armId, Some(m));
+                m
+            },
+        };
+        if (!meta.amSmallNoBinders || @ctx.mtDupBudget < meta.amSize) {
+            ctx.mtAborted <- true;
+            None
+        } else {
+            ctx.mtDupBudget <- @ctx.mtDupBudget - meta.amSize;
+            Some(prevUses)
+        }
+    }
+}
+
+def compileMatrix(ctx: MatchTreeCtx, cols: List MatrixCol, rows: List MatrixRow): Option TaggedTerm =
+    if (@ctx.mtAborted || @ctx.mtSkelBudget <= 0) abortTree(ctx)
+    else {
+        ctx.mtSkelBudget <- @ctx.mtSkelBudget - 1;
+        match rows {
+            Nil -> abortTree(ctx),
+            Cons(firstRow, restRows) ->
+                if (all(firstRow.mrPats, isIrrefutableMatPat)) {
+                    let allBinds = listRev(collectFinalRowBinds(ctx.mtSpan, cols, firstRow.mrPats, firstRow.mrBinds));
+                    match recordArmLeafUse(ctx, firstRow.mrArmId, firstRow.mrGuard, firstRow.mrBody) {
+                        None -> None,
+                        Some(prevUses) -> match firstRow.mrGuard {
+                            None -> {
+                                let liveBinds = filterLiveBindsForBody(ctx, allBinds, firstRow.mrBody);
+                                if (!chargeLeafBinds(ctx, prevUses, liveBinds)) None
+                                else if (prevUses == 0) {
+                                    Some(wrapRowBinds(ctx.mtSpan, ctx.mtResScm, liveBinds, firstRow.mrBody))
+                                } else {
+                                    // Duplicated tiny binder-free leaf: substitute pattern vars directly via fresh `$dt$*` binders
+                                    let (outerLets, innerBinds) = splitGuardBinds(ctx.mtSpan, ctx.mtNextId, liveBinds);
+                                    let sEnvRev: Cell (List (String, String)) = cell Nil;
+                                    let extraLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+                                    forEach(innerBinds, (entry: (VarDecl, TaggedTerm)) -> {
+                                        let (vd, rhs) = entry;
+                                        match rhs.tnode {
+                                            TmVar(nm) if (strStartsWith(nm, "$dt$")) ->
+                                                sEnvRev <- Cons((vd.vname, nm), @sEnvRev),
+                                            _ -> {
+                                                let fnm = allocFreshCoreBinder(ctx.mtNextId, "dt", vd.vname);
+                                                extraLetsRev <- Cons((MkVarDecl { vname: fnm, vscm: vd.vscm }, rhs), @extraLetsRev);
+                                                sEnvRev <- Cons((vd.vname, fnm), @sEnvRev)
+                                            },
+                                        }
+                                    });
+                                    let b2 = substFreeVars(firstRow.mrBody, listRev(@sEnvRev), Nil);
+                                    Some(wrapRowBinds(ctx.mtSpan, ctx.mtResScm, listAppend(outerLets, listRev(@extraLetsRev)), b2))
+                                }
+                            },
+                            Some(guardTm) -> {
+                                let liveBinds = filterLiveBindsForGuardBody(ctx, allBinds, guardTm, firstRow.mrBody);
+                                if (!chargeLeafBinds(ctx, prevUses, liveBinds)) None
+                                else match compileMatrix(ctx, cols, restRows) {
+                                    None -> None,
+                                    Some(fallbackTree) -> {
+                                        let (outerLets, innerBinds) = splitGuardBinds(ctx.mtSpan, ctx.mtNextId, liveBinds);
+                                        let g2 = wrapRowBinds(ctx.mtSpan, ScmMono(TyCon("Bool")), innerBinds, guardTm);
+                                        let b2 = wrapRowBinds(ctx.mtSpan, ctx.mtResScm, innerBinds, firstRow.mrBody);
+                                        let ifTm = MkTerm {
+                                            tspan: ctx.mtSpan,
+                                            tscm: ctx.mtResScm,
+                                            tnode: TmIf(g2, b2, fallbackTree),
+                                        };
+                                        Some(wrapRowBinds(ctx.mtSpan, ctx.mtResScm, outerLets, ifTm))
+                                    },
+                                }
+                            },
+                        },
+                    }
+                } else {
+                    let colIdx = pickSplitColumn(ctx.mtAdtReg, cols, rows);
+                    if (colIdx < 0) abortTree(ctx)
+                    else match lookup(cols, colIdx) {
+                        None -> abortTree(ctx),
+                        Some(col) -> compileSplitColumn(ctx, cols, rows, colIdx, col),
+                    }
+                },
+        }
+    }
+
+def compileSplitColumn(
+    ctx: MatchTreeCtx,
+    cols: List MatrixCol,
+    rows: List MatrixRow,
+    colIdx: Int,
+    col: MatrixCol
+): Option TaggedTerm =
+    match classifyColumn(ctx.mtAdtReg, col, rows, colIdx) {
+        ColUnsupported -> abortTree(ctx),
+
+        ColTuple(elemTys) -> {
+            let arity = listLen(elemTys);
+            if (!chargeSkelBudget(ctx, 1 + arity)) None
+            else {
+                let fCols = allocFreshCols(ctx.mtNextId, elemTys);
+                let nextCols = spliceCols(cols, colIdx, fCols);
+                match specializeRowsTuple(ctx.mtSpan, col, colIdx, arity, rows) {
+                    None -> abortTree(ctx),
+                    Some(nextRows) -> match compileMatrix(ctx, nextCols, nextRows) {
+                        None -> None,
+                        Some(subTree) -> {
+                            markDtVarUsed(ctx, col.mcVar);
+                            let fPats = makeFieldPats(ctx, fCols);
+                            let arm = MkCoreArm { caPat: PatTuple(fPats), caGuard: None, caBody: subTree };
+                            Some(MkTerm {
+                                tspan: ctx.mtSpan,
+                                tscm: ctx.mtResScm,
+                                tnode: TmMatch(mkVarTerm(ctx.mtSpan, col.mcVar, col.mcTy), [arm]),
+                            })
+                        },
+                    },
+                }
+            }
+        },
+
+        ColSingleCtor(ctorName, fieldTys) -> {
+            let arity = listLen(fieldTys);
+            if (!chargeSkelBudget(ctx, 1 + arity)) None
+            else {
+                let fCols = allocFreshCols(ctx.mtNextId, fieldTys);
+                let nextCols = spliceCols(cols, colIdx, fCols);
+                let nextRows = specializeRowsCtor(ctx.mtSpan, col, colIdx, ctorName, arity, rows);
+                match compileMatrix(ctx, nextCols, nextRows) {
+                    None -> None,
+                    Some(subTree) -> {
+                        markDtVarUsed(ctx, col.mcVar);
+                        let fPats = makeFieldPats(ctx, fCols);
+                        let arm = MkCoreArm { caPat: PatCtor(ctorName, fPats), caGuard: None, caBody: subTree };
+                        Some(MkTerm {
+                            tspan: ctx.mtSpan,
+                            tscm: ctx.mtResScm,
+                            tnode: TmMatch(mkVarTerm(ctx.mtSpan, col.mcVar, col.mcTy), [arm]),
+                        })
+                    },
+                }
+            }
+        },
+
+        ColBool -> {
+            let nextCols = dropCol(cols, colIdx);
+            let trueRows = specializeRowsLit(ctx.mtSpan, col, colIdx, LitBool(true), rows);
+            let falseRows = specializeRowsLit(ctx.mtSpan, col, colIdx, LitBool(false), rows);
+            match compileMatrix(ctx, nextCols, trueRows) {
+                None -> None,
+                Some(trueTree) -> match compileMatrix(ctx, nextCols, falseRows) {
+                    None -> None,
+                    Some(falseTree) -> {
+                        markDtVarUsed(ctx, col.mcVar);
+                        Some(MkTerm {
+                            tspan: ctx.mtSpan,
+                            tscm: ctx.mtResScm,
+                            tnode: TmIf(mkVarTerm(ctx.mtSpan, col.mcVar, col.mcTy), trueTree, falseTree),
+                        })
+                    },
+                },
+            }
+        },
+
+        ColAdt(ainfo, typeArgs) -> {
+            let presentMap: Map String Bool = mapNew();
+            forEach(rows, (r: MatrixRow) -> match lookup(r.mrPats, colIdx) {
+                Some(PatCtor(cn, _)) -> mapInsert(presentMap, cn, true),
+                _ -> (),
+            });
+            let presentVisRev: Cell (List VariantInfo) = cell Nil;
+            let missingVisRev: Cell (List VariantInfo) = cell Nil;
+            forEach(ainfo.variants, (vi: VariantInfo) -> {
+                if (mapContains(presentMap, vi.vname)) presentVisRev <- Cons(vi, @presentVisRev)
+                else missingVisRev <- Cons(vi, @missingVisRev)
+            });
+            let presentVis = listRev(@presentVisRev);
+            let missingVis = listRev(@missingVisRev);
+            let armsRev: Cell (List CoreArm) = cell Nil;
+            let failed = cell false;
+
+            forEach(presentVis, (vi: VariantInfo) -> if (!@failed) {
+                match colConcreteVariantFields(ainfo, typeArgs, vi) {
+                    None -> { failed <- true; ctx.mtAborted <- true },
+                    Some(fTys) -> {
+                        let arity = listLen(fTys);
+                        if (!chargeSkelBudget(ctx, 1 + arity)) failed <- true
+                        else {
+                            let fCols = allocFreshCols(ctx.mtNextId, fTys);
+                            let nextCols = spliceCols(cols, colIdx, fCols);
+                            let specRows = specializeRowsCtor(ctx.mtSpan, col, colIdx, vi.vname, arity, rows);
+                            match compileMatrix(ctx, nextCols, specRows) {
+                                None -> failed <- true,
+                                Some(branchBody) -> {
+                                    let fPats = makeFieldPats(ctx, fCols);
+                                    armsRev <- Cons(MkCoreArm { caPat: PatCtor(vi.vname, fPats), caGuard: None, caBody: branchBody }, @armsRev)
+                                },
+                            }
+                        }
+                    },
+                }
+            });
+
+            if (@failed) None
+            else {
+                markDtVarUsed(ctx, col.mcVar);
+                match missingVis {
+                    Nil -> Some(MkTerm {
+                        tspan: ctx.mtSpan,
+                        tscm: ctx.mtResScm,
+                        tnode: TmMatch(mkVarTerm(ctx.mtSpan, col.mcVar, col.mcTy), listRev(@armsRev)),
+                    }),
+                    Cons(onlyMissing, Nil) -> {
+                        let mArity = listLen(onlyMissing.fieldTypes);
+                        let patCost = if (mArity <= 4) 1 + mArity else 1;
+                        if (!chargeSkelBudget(ctx, patCost)) None
+                        else {
+                            let defRows = specializeRowsDefault(ctx.mtSpan, col, colIdx, rows);
+                            match compileMatrix(ctx, dropCol(cols, colIdx), defRows) {
+                                None -> None,
+                                Some(defTree) -> {
+                                    let mPat =
+                                        if (mArity <= 4) PatCtor(onlyMissing.vname, repeatWild(mArity))
+                                        else PatWild;
+                                    let mArm = MkCoreArm {
+                                        caPat: mPat,
+                                        caGuard: None,
+                                        caBody: defTree,
+                                    };
+                                    Some(MkTerm {
+                                        tspan: ctx.mtSpan,
+                                        tscm: ctx.mtResScm,
+                                        tnode: TmMatch(mkVarTerm(ctx.mtSpan, col.mcVar, col.mcTy), listRev(Cons(mArm, @armsRev))),
+                                    })
+                                },
+                            }
+                        }
+                    },
+                    _ -> {
+                        if (!chargeSkelBudget(ctx, 1)) None
+                        else {
+                            let defRows = specializeRowsDefault(ctx.mtSpan, col, colIdx, rows);
+                            match compileMatrix(ctx, dropCol(cols, colIdx), defRows) {
+                                None -> None,
+                                Some(defTree) -> {
+                                    let wArm = MkCoreArm { caPat: PatWild, caGuard: None, caBody: defTree };
+                                    Some(MkTerm {
+                                        tspan: ctx.mtSpan,
+                                        tscm: ctx.mtResScm,
+                                        tnode: TmMatch(mkVarTerm(ctx.mtSpan, col.mcVar, col.mcTy), listRev(Cons(wArm, @armsRev))),
+                                    })
+                                },
+                            }
+                        }
+                    },
+                }
+            }
+        },
+
+        ColLit(_) -> {
+            let litsRev: Cell (List Lit) = cell Nil;
+            let hasFloat = cell false;
+            forEach(rows, (r: MatrixRow) -> match lookup(r.mrPats, colIdx) {
+                Some(PatLit(l)) if (!isIrrefutableMatPat(PatLit(l))) -> {
+                    if (isFloatLit(l)) hasFloat <- true
+                    else if (!litListContains(@litsRev, l)) litsRev <- Cons(l, @litsRev)
+                },
+                _ -> (),
+            });
+            if (@hasFloat) abortTree(ctx)
+            else {
+                let nextCols = dropCol(cols, colIdx);
+                let defRows = specializeRowsDefault(ctx.mtSpan, col, colIdx, rows);
+                match defRows {
+                    Nil -> abortTree(ctx),
+                    _ -> {
+                        let armsRev: Cell (List CoreArm) = cell Nil;
+                        let failed = cell false;
+                        forEach(listRev(@litsRev), (lit: Lit) -> if (!@failed) {
+                            if (!chargeSkelBudget(ctx, 1)) failed <- true
+                            else {
+                                let litRows = specializeRowsLit(ctx.mtSpan, col, colIdx, lit, rows);
+                                match compileMatrix(ctx, nextCols, litRows) {
+                                    None -> failed <- true,
+                                    Some(litTree) -> armsRev <- Cons(MkCoreArm { caPat: PatLit(lit), caGuard: None, caBody: litTree }, @armsRev),
+                                }
+                            }
+                        });
+                        if (@failed || !chargeSkelBudget(ctx, 1)) None
+                        else match compileMatrix(ctx, nextCols, defRows) {
+                            None -> None,
+                            Some(defTree) -> {
+                                markDtVarUsed(ctx, col.mcVar);
+                                let wArm = MkCoreArm { caPat: PatWild, caGuard: None, caBody: defTree };
+                                Some(MkTerm {
+                                    tspan: ctx.mtSpan,
+                                    tscm: ctx.mtResScm,
+                                    tnode: TmMatch(mkVarTerm(ctx.mtSpan, col.mcVar, col.mcTy), listRev(Cons(wArm, @armsRev))),
+                                })
+                            },
+                        }
+                    },
+                }
+            }
+        },
+    }
+
+// ============================================================================
+// Single `TmMatch` Entry Point & Direct Tuple-Scrutinee Unpacking
+// ============================================================================
+
+def bindScrutineeCol(
+    nextId: Cell Int,
+    scrut: TaggedTerm,
+    arms: List CoreArm,
+    letsRev: Cell (List (VarDecl, TaggedTerm))
+): MatrixCol = {
+    let ty = schemeBody(scrut.tscm);
+    match scrut.tnode {
+        TmVar(v) if (!anyArmBindsName(arms, v)) ->
+            MatrixCol { mcVar: v, mcTy: ty },
+        _ -> {
+            let nm = allocFreshCoreBinder(nextId, "dt", "s");
+            letsRev <- Cons((MkVarDecl { vname: nm, vscm: ScmMono(ty) }, scrut), @letsRev);
+            MatrixCol { mcVar: nm, mcTy: ty }
+        },
+    }
+}
+
+def tryCompileMatchTerm(
+    adtReg: Map String AdtInfo,
+    nextId: Cell Int,
+    strLitPure: Bool,
+    tm: TaggedTerm,
+    scrut: TaggedTerm,
+    arms: List CoreArm
+): Option TaggedTerm =
+    match arms {
+        Nil -> None,
+        _ ->
+            if (any(arms, (a: CoreArm) -> patHasStruct(a.caPat))) None
+            else if (!strLitPure && any(arms, (a: CoreArm) -> patHasStrLit(a.caPat))) None
+            else if (!isTypeConcrete(schemeBody(scrut.tscm))) None
+            else if (isAlreadyOptimalMatch(adtReg, scrut, arms)) None
+            else {
+                let savedNextId = @nextId;
+                let scrutTy = schemeBody(scrut.tscm);
+                let letsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+
+                // Try direct multi-scrutinee tuple unpacking: `match (e0, e1, ...) { ... }`
+                let initSetupOpt: Option (List MatrixCol, List MatrixRow) = match (scrut.tnode, scrutTy) {
+                    (TmTuple(es), TyTuple(elemTys)) if (listLen(es) >= 2 && listLen(es) == listLen(elemTys) && isTypeListConcrete(elemTys)) -> {
+                        let arity = listLen(es);
+                        let colsRev: Cell (List MatrixCol) = cell Nil;
+                        forEach(es, (e: TaggedTerm) -> {
+                            colsRev <- Cons(bindScrutineeCol(nextId, e, arms, letsRev), @colsRev)
+                        });
+                        let cols = listRev(@colsRev);
+                        let colVarTerms = listMap(cols, (c: MatrixCol) -> mkVarTerm(tm.tspan, c.mcVar, c.mcTy));
+                        let reconTupleTm = MkTerm { tspan: tm.tspan, tscm: ScmMono(scrutTy), tnode: TmTuple(colVarTerms) };
+                        let wilds = repeatWild(arity);
+                        let rowsRev: Cell (List MatrixRow) = cell Nil;
+                        let ok = cell true;
+                        let armIdx = cell 0;
+                        forEach(arms, (a: CoreArm) -> if (@ok) {
+                            let aid = @armIdx;
+                            armIdx <- aid + 1;
+                            match a.caPat {
+                                PatTuple(subPats) if (listLen(subPats) == arity) ->
+                                    rowsRev <- Cons(MatrixRow { mrPats: subPats, mrBinds: Nil, mrGuard: a.caGuard, mrBody: a.caBody, mrArmId: aid }, @rowsRev),
+                                PatWild ->
+                                    rowsRev <- Cons(MatrixRow { mrPats: wilds, mrBinds: Nil, mrGuard: a.caGuard, mrBody: a.caBody, mrArmId: aid }, @rowsRev),
+                                PatVar(v, _) -> {
+                                    let bnd = [(MkVarDecl { vname: v, vscm: ScmMono(scrutTy) }, reconTupleTm)];
+                                    rowsRev <- Cons(MatrixRow { mrPats: wilds, mrBinds: bnd, mrGuard: a.caGuard, mrBody: a.caBody, mrArmId: aid }, @rowsRev)
+                                },
+                                _ -> ok <- false,
+                            }
+                        });
+                        if (@ok) Some((cols, pruneUnreachableRows(listRev(@rowsRev)))) else None
+                    },
+                    _ -> {
+                        let c0 = bindScrutineeCol(nextId, scrut, arms, letsRev);
+                        let rowsRev: Cell (List MatrixRow) = cell Nil;
+                        let armIdx = cell 0;
+                        forEach(arms, (a: CoreArm) -> {
+                            let aid = @armIdx;
+                            armIdx <- aid + 1;
+                            rowsRev <- Cons(MatrixRow { mrPats: [a.caPat], mrBinds: Nil, mrGuard: a.caGuard, mrBody: a.caBody, mrArmId: aid }, @rowsRev)
+                        });
+                        Some(([c0], pruneUnreachableRows(listRev(@rowsRev))))
+                    },
+                };
+
+                match initSetupOpt {
+                    None -> {
+                        nextId <- savedNextId;
+                        None
+                    },
+                    Some((initCols, initRows)) -> {
+                        let armMeta: Vec (Option ArmMeta) = vecNew();
+                        let armUses: Vec Int = vecNew();
+                        let origPatNodes = cell 0;
+                        forEach(arms, (a: CoreArm) -> {
+                            vecPush(armMeta, None);
+                            vecPush(armUses, 0);
+                            origPatNodes <- @origPatNodes + patNodeCount(a.caPat)
+                        });
+                        let patN = @origPatNodes;
+                        let ctx = MatchTreeCtx {
+                            mtAdtReg: adtReg,
+                            mtNextId: nextId,
+                            mtSpan: tm.tspan,
+                            mtResScm: tm.tscm,
+                            mtArmMeta: armMeta,
+                            mtArmUses: armUses,
+                            mtUsedDtVars: mapNew(),
+                            mtSkelBudget: cell (patN * 4 + 64),
+                            mtDupBudget: cell (patN * 2 + 48),
+                            mtAborted: cell false,
+                        };
+                        match compileMatrix(ctx, initCols, initRows) {
+                            Some(tree) ->
+                                Some(wrapRowBinds(tm.tspan, tm.tscm, listRev(@letsRev), tree)),
+                            None -> {
+                                nextId <- savedNextId;
+                                None
+                            },
+                        }
+                    },
+                }
+            },
+    }
+
+// ============================================================================
+// Bottom-Up Program Pass
+// ============================================================================
+
+def compileMatchTreesInTerm(
+    adtReg: Map String AdtInfo,
+    nextId: Cell Int,
+    strLitPure: Bool,
+    tm: TaggedTerm
+): TaggedTerm = {
+    let mapped = mapChildren(tm, c -> compileMatchTreesInTerm(adtReg, nextId, strLitPure, c));
+    match mapped.tnode {
+        TmMatch(scrut, arms) -> match tryCompileMatchTerm(adtReg, nextId, strLitPure, mapped, scrut, arms) {
+            Some(compiled) -> compiled,
+            None -> mapped,
+        },
+        _ -> mapped,
+    }
+}
+
+pub def compileMatchTreesInProgram(
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    adtReg: Map String AdtInfo,
+    nextId: Cell Int,
+    strLitPure: Bool
+): List GlobalValDef = {
+    forEach(fnNames, fnm ->
+        forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+            let newBody = compileMatchTreesInTerm(adtReg, nextId, strLitPure, fd.fnBody);
+            mapInsert(fns, fnm, withFunBody(fd, newBody))
+        })
+    );
+    listMap(globals, (gv: GlobalValDef) -> MkGlobalValDef {
+        gvName: gv.gvName,
+        gvSpan: gv.gvSpan,
+        gvTy: gv.gvTy,
+        gvInit: compileMatchTreesInTerm(adtReg, nextId, strLitPure, gv.gvInit),
+    })
+}
