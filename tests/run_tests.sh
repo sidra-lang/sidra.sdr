@@ -31587,6 +31587,203 @@ def main(): Void = { let _ = Some(1); () }
 EOF
 t100_compile_fails "erg_reject_local_option_bare_some" "$T100_DIR/bad_local_opt_bare_some.sdr"
 
+# 100f. PR #187 R3 regressions:
+# - recself.sdr / reccontrol.sdr + self.repl: recursive closure self-ref renamed alongside vd.vname
+# - dumpvalue.sdr / capslots.sdr + slots.repl: closure capture substitution across backends & REPL
+# - gate.sdr / gatezero.sdr / contexit.sdr / invhead.sdr / invheadcont.sdr runtime --contracts=check consistency
+# - cross-module `for` contract scoping (`scope/helper.sdr` + `scope/main.sdr` + `scope/control.sdr`)
+cat > "$T100_DIR/r3_recself.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def main(): Void = {
+    let f = (i: Int) -> 90;
+    for x in [3] {
+        let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1;
+        printLn(intToStr(apply(f, 2)));
+        break
+    }
+}
+EOF
+cat > "$T100_DIR/r3_reccontrol.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def main(): Void = {
+    let f = (i: Int) -> 90;
+    for x in [3] {
+        let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1;
+        printLn(intToStr(apply(f, 2)))
+    }
+}
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_recself.sdr" -o "$T100_DIR/r3_recself_o2$EXE_EXT"
+assert_eq "t100_r3_recself_o2" "5" "$("$T100_DIR/r3_recself_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_recself.sdr" -o "$T100_DIR/r3_recself_dev$EXE_EXT"
+assert_eq "t100_r3_recself_dev" "5" "$("$T100_DIR/r3_recself_dev$EXE_EXT")"
+assert_eq "t100_r3_recself_eval" "5" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r3_recself.sdr")"
+assert_eq "t100_r3_reccontrol_eval" "5" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r3_reccontrol.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r3_recself.sdr" -o "$T100_DIR/r3_recself_js.mjs"
+    assert_eq "t100_r3_recself_js" "5" "$(node "$T100_DIR/r3_recself_js.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r3_recself.sdr" -o "$T100_DIR/r3_recself_wgc.wasm"
+    assert_eq "t100_r3_recself_wasmgc" "5" "$(node "$T100_DIR/r3_recself_wgc.mjs")"
+fi
+
+R3_SELF_REPL_OUT="$("$SIDRA_BIN" repl --no-project << 'EOF'
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def scenario(): Int = { let ans = cell 0; let f = (i: Int) -> 90; for x in [3] { let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1; ans <- apply(f, 2); break }; @ans }
+scenario()
+:q
+EOF
+)"
+echo "$R3_SELF_REPL_OUT" | grep -q '=> 5 : Int' || { echo "FAIL [t100_r3_self_repl]: $R3_SELF_REPL_OUT" >&2; exit 1; }
+
+R3_SLOTS_REPL_OUT="$("$SIDRA_BIN" repl --no-project << 'EOF'
+def keep(a: Int, b: Int, t: String): Int -> String = { let out = cell ((v: Int) -> "unset"); for n in [1] { let first = a; let last = b; let tag = t; let f = (v: Int) -> tag + std.str.intToStr(first * 100 + last * 10 + v); if (n == 0) break; out <- f }; @out }
+let left = keep(2, 7, "L")
+let right = keep(7, 2, "R")
+left(3)
+right(3)
+let left = keep(1, 5, "N")
+right(4)
+left(4)
+:q
+EOF
+)"
+echo "$R3_SLOTS_REPL_OUT" | grep -q '=> "L273" : String' || { echo "FAIL [t100_r3_slots_repl_L273]: $R3_SLOTS_REPL_OUT" >&2; exit 1; }
+echo "$R3_SLOTS_REPL_OUT" | grep -q '=> "R723" : String' || { echo "FAIL [t100_r3_slots_repl_R723]: $R3_SLOTS_REPL_OUT" >&2; exit 1; }
+echo "$R3_SLOTS_REPL_OUT" | grep -q '=> "R724" : String' || { echo "FAIL [t100_r3_slots_repl_R724]: $R3_SLOTS_REPL_OUT" >&2; exit 1; }
+echo "$R3_SLOTS_REPL_OUT" | grep -q '=> "N154" : String' || { echo "FAIL [t100_r3_slots_repl_N154]: $R3_SLOTS_REPL_OUT" >&2; exit 1; }
+
+cat > "$T100_DIR/r3_dumpvalue.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let tens = 8;
+    let units = 9;
+    let answer = cell (tens + units);
+    for n in [1] {
+        let tens = 2;
+        let units = 7;
+        let f = (v: Int) -> tens * 10 + units + v;
+        if (n == 0) break;
+        answer <- apply(f, 3)
+    };
+    @answer
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_dumpvalue.sdr" -o "$T100_DIR/r3_dumpvalue$EXE_EXT"
+assert_eq "t100_r3_dumpvalue_dev" "30" "$("$T100_DIR/r3_dumpvalue$EXE_EXT")"
+assert_eq "t100_r3_dumpvalue_eval" "30" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r3_dumpvalue.sdr")"
+
+cat > "$T100_DIR/r3_capslots.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def main(): Void = {
+    for n in [1] {
+        let tens = 2;
+        let units = 7;
+        let f = (v: Int) -> tens * 10 + units + v;
+        if (n == 0) break;
+        printLn(intToStr(apply(f, 3)))
+    }
+}
+EOF
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_capslots.sdr" -o "$T100_DIR/r3_capslots$EXE_EXT"
+assert_eq "t100_r3_capslots_dev" "30" "$("$T100_DIR/r3_capslots$EXE_EXT")"
+assert_eq "t100_r3_capslots_eval" "30" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r3_capslots.sdr")"
+
+cat > "$T100_DIR/r3_gate.sdr" << 'EOF'
+verified def run(): Void = {
+    let i = cell 4;
+    while ({ if (@i < 0) continue; if (@i > 1) { i <- @i - 2; true } else false })
+        invariant (@i >= 0 && @i <= 4)
+        decreases (@i) { i <- @i + 1 }
+}
+def main(): Void = { run(); printLn("ok") }
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_gate.sdr" -o "$T100_DIR/r3_gate$EXE_EXT"
+if "$T100_DIR/r3_gate$EXE_EXT" > "$T100_DIR/r3_gate.out" 2>&1; then
+    echo "FAIL [t100_r3_gate_contracts]: expected decreases failure under --contracts=check" >&2
+    exit 1
+fi
+grep -q 'decreases violated' "$T100_DIR/r3_gate.out"
+
+cat > "$T100_DIR/r3_gatezero.sdr" << 'EOF'
+verified def run(b: Bool): Void
+    requires !b
+= {
+    let i = cell (-1);
+    while ({ if (b) continue; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }
+}
+def main(): Void = { run(false); printLn("ok") }
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_gatezero.sdr" -o "$T100_DIR/r3_gatezero$EXE_EXT"
+assert_eq "t100_r3_gatezero_contracts" "ok" "$("$T100_DIR/r3_gatezero$EXE_EXT")"
+
+cat > "$T100_DIR/r3_contexit.sdr" << 'EOF'
+use std.str.intToStr
+verified def run(): Int = {
+    let i = cell 0;
+    while ({ if (@i < 2) { i <- @i + 1; continue }; false })
+        invariant (@i >= 0 && @i <= 2) decreases (0) { () };
+    @i
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_contexit.sdr" -o "$T100_DIR/r3_contexit$EXE_EXT"
+assert_eq "t100_r3_contexit_contracts" "2" "$("$T100_DIR/r3_contexit$EXE_EXT")"
+
+cat > "$T100_DIR/r3_invhead.sdr" << 'EOF'
+use std.str.intToStr
+verified def run(b: Bool): Int
+    requires !b
+= {
+    let x = cell 0;
+    while ({ x <- 1; break; true }) invariant (@x == 0) { () };
+    @x
+}
+def main(): Void = printLn(intToStr(run(false)))
+EOF
+cat > "$T100_DIR/r3_invheadcont.sdr" << 'EOF'
+use std.str.intToStr
+verified def run(b: Bool): Int
+    requires !b
+= {
+    let x = cell 0;
+    while ({ if (b) continue; x <- 1; break; true }) invariant (@x == 0) { () };
+    @x
+}
+def main(): Void = printLn(intToStr(run(false)))
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_invhead.sdr" -o "$T100_DIR/r3_invhead$EXE_EXT"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_invheadcont.sdr" -o "$T100_DIR/r3_invheadcont$EXE_EXT"
+if "$T100_DIR/r3_invhead$EXE_EXT" > "$T100_DIR/r3_invhead.out" 2>&1; then
+    echo "FAIL [t100_r3_invhead_contracts]: expected invariant failure under --contracts=check" >&2
+    exit 1
+fi
+grep -q 'invariant violated' "$T100_DIR/r3_invhead.out"
+if "$T100_DIR/r3_invheadcont$EXE_EXT" > "$T100_DIR/r3_invheadcont.out" 2>&1; then
+    echo "FAIL [t100_r3_invheadcont_contracts]: expected invariant failure under --contracts=check" >&2
+    exit 1
+fi
+grep -q 'invariant violated' "$T100_DIR/r3_invheadcont.out"
+
+mkdir -p "$T100_DIR/r3_scope"
+cat > "$T100_DIR/r3_scope/helper.sdr" << 'EOF'
+pub def flag(): Bool = true
+EOF
+cat > "$T100_DIR/r3_scope/main.sdr" << 'EOF'
+use helper.flag
+def main(): Void = for flag in [1] invariant (flag()) { () }
+EOF
+cat > "$T100_DIR/r3_scope/control.sdr" << 'EOF'
+use helper.flag
+def main(): Void = for item in [1] invariant (flag()) { () }
+EOF
+"$SIDRA_BIN" check --src-root "$T100_DIR/r3_scope" "$T100_DIR/r3_scope/main.sdr" >/dev/null
+"$SIDRA_BIN" check --src-root "$T100_DIR/r3_scope" "$T100_DIR/r3_scope/control.sdr" >/dev/null
+
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
 PASS=$((PASS + 1))
 

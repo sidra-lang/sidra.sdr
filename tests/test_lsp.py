@@ -2139,6 +2139,42 @@ def main() -> int:
         ae_diags = client.wait_diag_for(ae_uri)
         assert len(ae_diags) >= 1 and "break" in ae_diags[0].get("message", ""), f"expected cross-lambda break diagnostic, got: {ae_diags}"
 
+        # Cross-module `for flag in [1] invariant (flag())`: invariant `flag()` must resolve to `helper.flag`, not loop var `flag`
+        sc_dir = ad_dir / "for_scope"
+        sc_dir.mkdir(exist_ok=True)
+        sc_helper = sc_dir / "helper.sdr"
+        sc_helper_src = "/// Cross-module helper predicate.\npub def flag(): Bool = true\n"
+        sc_helper.write_text(sc_helper_src, encoding="utf-8")
+        sc_main = sc_dir / "main.sdr"
+        sc_main_src = (
+            "use helper.flag\n"
+            "def main(): Void = for flag in [1] invariant (flag()) { let _ = flag; () }\n"
+        )
+        sc_main.write_text(sc_main_src, encoding="utf-8")
+        sc_main_uri = path_to_uri(sc_main)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": sc_main_uri, "languageId": "sidra", "version": 1, "text": sc_main_src}})
+        assert client.wait_diag_for(sc_main_uri) == [], "expected zero diagnostics for cross-module for invariant"
+        sc_line = sc_main_src.splitlines()[1]
+        def_flag_inv = client.request("textDocument/definition", {
+            "textDocument": {"uri": sc_main_uri},
+            "position": {"line": 1, "character": sc_line.index("flag()")},
+        })
+        sc_def_res = def_flag_inv.get("result")
+        sc_def_loc = sc_def_res[0] if isinstance(sc_def_res, list) else sc_def_res
+        assert sc_def_loc and sc_def_loc["uri"] == path_to_uri(sc_helper), (
+            f"expected invariant `flag()` to resolve to helper.sdr, got: {def_flag_inv}"
+        )
+        def_flag_body = client.request("textDocument/definition", {
+            "textDocument": {"uri": sc_main_uri},
+            "position": {"line": 1, "character": sc_line.index("_ = flag") + 4},
+        })
+        sc_body_res = def_flag_body.get("result")
+        sc_body_loc = sc_body_res[0] if isinstance(sc_body_res, list) else sc_body_res
+        assert sc_body_loc and sc_body_loc["uri"] == sc_main_uri, (
+            f"expected body `flag` to resolve to local binder in main.sdr, got: {def_flag_body}"
+        )
+
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")
         assert shut["result"] is None

@@ -1198,6 +1198,155 @@ EOF
 "$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_break_cond_dec.sdrcore" "$TMP_DIR/vcg_break_cond_dec.sdr" >/dev/null
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_break_cond_dec.sdrcore" >/dev/null
 
+# PR #187 R3 regressions:
+# 1. recself.sdr pure compute: recursive closure self-ref inside loop with `break` (`5`) in Lean --eval
+cat > "$TMP_DIR/vcg_r3_recself.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let ans = cell 0;
+    let f = (i: Int) -> 90;
+    for x in [3] {
+        let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1;
+        ans <- apply(f, 2);
+        break
+    };
+    @ans
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+"$SIDRA_BIN" --no-project --dev --dump-core "$TMP_DIR/vcg_r3_recself.sdrcore" --runtime "$SIDRA_RUNTIME" "$TMP_DIR/vcg_r3_recself.sdr" -o "$TMP_DIR/vcg_r3_recself_bin"
+"$CHECKER_BIN" "$TMP_DIR/vcg_r3_recself.sdrcore" >/dev/null
+R3_RECSELF_LEAN="$("$CHECKER_BIN" --eval compute "$TMP_DIR/vcg_r3_recself.sdrcore")"
+R3_RECSELF_NAT="$("$TMP_DIR/vcg_r3_recself_bin")"
+if [ "$R3_RECSELF_LEAN" != "5" ] || [ "$R3_RECSELF_NAT" != "5" ]; then
+    echo "FAIL [vcg_r3_recself]: lean='$R3_RECSELF_LEAN' native='$R3_RECSELF_NAT' (expected 5)" >&2
+    exit 1
+fi
+
+# 2. dumpvalue.sdr & capslots.sdr: positional `fd.fnFvs -> cls.clsFvs` substitution (`30`) in Lean --eval
+cat > "$TMP_DIR/vcg_r3_dumpvalue.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let tens = 8;
+    let units = 9;
+    let answer = cell (tens + units);
+    for n in [1] {
+        let tens = 2;
+        let units = 7;
+        let f = (v: Int) -> tens * 10 + units + v;
+        if (n == 0) break;
+        answer <- apply(f, 3)
+    };
+    @answer
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+"$SIDRA_BIN" --no-project --dev --dump-core "$TMP_DIR/vcg_r3_dumpvalue.sdrcore" --runtime "$SIDRA_RUNTIME" "$TMP_DIR/vcg_r3_dumpvalue.sdr" -o "$TMP_DIR/vcg_r3_dumpvalue_bin"
+"$CHECKER_BIN" "$TMP_DIR/vcg_r3_dumpvalue.sdrcore" >/dev/null
+R3_DUMPVAL_LEAN="$("$CHECKER_BIN" --eval compute "$TMP_DIR/vcg_r3_dumpvalue.sdrcore")"
+R3_DUMPVAL_NAT="$("$TMP_DIR/vcg_r3_dumpvalue_bin")"
+if [ "$R3_DUMPVAL_LEAN" != "30" ] || [ "$R3_DUMPVAL_NAT" != "30" ]; then
+    echo "FAIL [vcg_r3_dumpvalue]: lean='$R3_DUMPVAL_LEAN' native='$R3_DUMPVAL_NAT' (expected 30)" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/vcg_r3_capslots.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let out = cell 0;
+    for n in [1] {
+        let tens = 2;
+        let units = 7;
+        let f = (v: Int) -> tens * 10 + units + v;
+        if (n == 0) break;
+        out <- apply(f, 3)
+    };
+    @out
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+"$SIDRA_BIN" --no-project --dev --dump-core "$TMP_DIR/vcg_r3_capslots.sdrcore" --runtime "$SIDRA_RUNTIME" "$TMP_DIR/vcg_r3_capslots.sdr" -o "$TMP_DIR/vcg_r3_capslots_bin"
+"$CHECKER_BIN" "$TMP_DIR/vcg_r3_capslots.sdrcore" >/dev/null
+R3_CAP_LEAN="$("$CHECKER_BIN" --eval compute "$TMP_DIR/vcg_r3_capslots.sdrcore")"
+if [ "$R3_CAP_LEAN" != "30" ]; then
+    echo "FAIL [vcg_r3_capslots]: lean='$R3_CAP_LEAN' (expected 30)" >&2
+    exit 1
+fi
+
+# 3. gate.sdr, gatezero.sdr, contexit.sdr, invhead.sdr, invheadcont.sdr cross-check (`verify` <-> `sidra-check --verify-vcg`)
+cat > "$TMP_DIR/vcg_r3_gate.sdr" << 'EOF'
+verified def run(): Void = {
+    let i = cell 4;
+    while ({ if (@i < 0) continue; if (@i > 1) { i <- @i - 2; true } else false })
+        invariant (@i >= 0 && @i <= 4)
+        decreases (@i) { i <- @i + 1 }
+}
+def main(): Void = run()
+EOF
+if "$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_r3_gate.sdrcore" "$TMP_DIR/vcg_r3_gate.sdr" >"$TMP_DIR/vcg_r3_gate.vfy" 2>&1; then
+    echo "FAIL [vcg_r3_gate_compiler]: sidra verify accepted gate.sdr" >&2
+    exit 1
+fi
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_r3_gate.sdrcore" >"$TMP_DIR/vcg_r3_gate.lean" 2>&1; then
+    echo "FAIL [vcg_r3_gate_lean]: Lean sidra-check accepted gate.sdr" >&2
+    exit 1
+fi
+grep -q 'VCG REFUTED/UNKNOWN' "$TMP_DIR/vcg_r3_gate.lean"
+
+cat > "$TMP_DIR/vcg_r3_gatezero.sdr" << 'EOF'
+verified def run(b: Bool): Void
+    requires !b
+= {
+    let i = cell (-1);
+    while ({ if (b) continue; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }
+}
+def main(): Void = run(false)
+EOF
+"$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_r3_gatezero.sdrcore" "$TMP_DIR/vcg_r3_gatezero.sdr" >/dev/null
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_r3_gatezero.sdrcore" >/dev/null
+
+cat > "$TMP_DIR/vcg_r3_contexit.sdr" << 'EOF'
+verified def run(): Int = {
+    let i = cell 0;
+    while ({ if (@i < 2) { i <- @i + 1; continue }; false })
+        invariant (@i >= 0 && @i <= 2) decreases (0) { () };
+    @i
+}
+def main(): Void = ()
+EOF
+"$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_r3_contexit.sdrcore" "$TMP_DIR/vcg_r3_contexit.sdr" >/dev/null
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_r3_contexit.sdrcore" >/dev/null
+
+for tag in invhead invheadcont; do
+    if [ "$tag" = "invhead" ]; then
+        cond_expr="{ x <- 1; break; true }"
+    else
+        cond_expr="{ if (b) continue; x <- 1; break; true }"
+    fi
+    cat > "$TMP_DIR/vcg_r3_${tag}.sdr" << EOF
+verified def run(b: Bool): Int
+    requires !b
+= {
+    let x = cell 0;
+    while ($cond_expr) invariant (@x == 0) { () };
+    @x
+}
+def main(): Void = ()
+EOF
+    if "$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_r3_${tag}.sdrcore" "$TMP_DIR/vcg_r3_${tag}.sdr" >"$TMP_DIR/vcg_r3_${tag}.vfy" 2>&1; then
+        echo "FAIL [vcg_r3_${tag}_compiler]: sidra verify accepted $tag" >&2
+        exit 1
+    fi
+    if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_r3_${tag}.sdrcore" >"$TMP_DIR/vcg_r3_${tag}.lean" 2>&1; then
+        echo "FAIL [vcg_r3_${tag}_lean]: Lean sidra-check accepted $tag" >&2
+        exit 1
+    fi
+    grep -q 'VCG REFUTED/UNKNOWN' "$TMP_DIR/vcg_r3_${tag}.lean"
+done
+
 # Z6b/Z8 direct `.sdrcore` regressions (must fail in VCG, NEVER in Parser!):
 # 1. Versioned `(vcg-format 2)` with bare `(fun "assume" ...)` -> deflected to `$bare$assume`, refuted by Z3
 cat > "$TMP_DIR/vcg_bare_shadow_assume.sdrcore" << 'EOF'
