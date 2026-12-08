@@ -26763,6 +26763,256 @@ if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_a3_neg_byval.sdr" -
     exit 1
 fi
 
+# 89al. Track B: Pure Sidra `sdr_sys_write_atomic`, `sdr_sys_write_excl`, `sdr_sys_apply_umask_mode`, `sdr_sys_copy_file` & `sdr_os_vm_release_pages`
+cat > "$T89_DIR/t89_tb_fs_vm.c" << 'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <sys/stat.h>
+#else
+#include <windows.h>
+#endif
+
+extern int32_t sdr_sys_write_atomic(const char *path, const void *buf, int64_t len, int32_t mode);
+extern int32_t sdr_sys_write_excl(const char *path, const void *buf, int64_t len, int32_t mode);
+extern int32_t sdr_sys_apply_umask_mode(const char *path, int32_t base_mode);
+extern int32_t sdr_sys_copy_file(const char *src, const char *dst, int32_t make_exec);
+extern int64_t sdr_sys_file_size(const char *path);
+extern int32_t sdr_sys_file_exists(const char *path);
+extern void *sdr_os_vm_alloc_pages(size_t size);
+extern void sdr_os_vm_free_pages(void *ptr, size_t size);
+extern void sdr_os_vm_release_pages(void *addr, size_t len, int32_t aggressive);
+
+static void check_file_contents(const char *path, const char *expected) {
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    char buf[128];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    assert(n == strlen(expected) && memcmp(buf, expected, n) == 0);
+}
+
+int main(int argc, char **argv) {
+    assert(argc >= 2);
+    const char *dir = argv[1];
+    char p1[512], p2[512], p3[512], p4[512], p5[512], pmissing[512];
+    snprintf(p1, sizeof(p1), "%s/atomic_a.txt", dir);
+    snprintf(p2, sizeof(p2), "%s/excl_b.txt", dir);
+    snprintf(p3, sizeof(p3), "%s/copy_c.txt", dir);
+    snprintf(p4, sizeof(p4), "%s/exec_src.sh", dir);
+    snprintf(p5, sizeof(p5), "%s/exec_dst.sh", dir);
+    snprintf(pmissing, sizeof(pmissing), "%s/no_such_dir/file.txt", dir);
+
+    /* 1. sdr_sys_write_atomic: invalid args, empty, explicit mode, mode preservation */
+    assert(sdr_sys_write_atomic(NULL, "x", 1, -1) == -1);
+    assert(sdr_sys_write_atomic("", "x", 1, -1) == -1);
+    assert(sdr_sys_write_atomic(p1, "x", -1, -1) == -1);
+    assert(sdr_sys_write_atomic(p1, NULL, 1, -1) == -1);
+    assert(sdr_sys_write_atomic(pmissing, "x", 1, -1) == -1);
+    assert(sdr_sys_write_atomic(p1, "", 0, 0600) == 0);
+    assert(sdr_sys_file_size(p1) == 0);
+#if !defined(_WIN32)
+    {
+        struct stat st;
+        assert(stat(p1, &st) == 0 && (st.st_mode & 0777) == 0600);
+    }
+#endif
+    assert(sdr_sys_write_atomic(p1, "hello-atomic", 12, -1) == 0);
+    check_file_contents(p1, "hello-atomic");
+#if !defined(_WIN32)
+    {
+        /* mode = -1 must preserve existing 0600 mode on overwrite */
+        struct stat st;
+        assert(stat(p1, &st) == 0 && (st.st_mode & 0777) == 0600);
+    }
+#endif
+
+    /* 2. sdr_sys_write_excl + sdr_sys_apply_umask_mode */
+    assert(sdr_sys_write_excl(NULL, "x", 1, 0600) == -1);
+    assert(sdr_sys_write_excl(p2, "excl-v1", 7, 0600) == 0);
+    assert(sdr_sys_write_excl(p2, "excl-v2", 7, 0600) == 1); /* EEXIST */
+    check_file_contents(p2, "excl-v1");
+    assert(sdr_sys_apply_umask_mode(p2, 0644) == 0);
+    check_file_contents(p2, "excl-v1");
+#if !defined(_WIN32)
+    {
+        struct stat st;
+        mode_t um = umask(0);
+        umask(um);
+        assert(stat(p2, &st) == 0 && (st.st_mode & 0777) == (0644 & ~um));
+    }
+#endif
+
+    /* 3. sdr_sys_copy_file: regular copy, make_exec rejection (preserves existing dst), exec copy */
+    assert(sdr_sys_copy_file(NULL, p3, 0) == -1);
+    assert(sdr_sys_copy_file(p1, p3, 0) == 0);
+    check_file_contents(p3, "hello-atomic");
+#if !defined(_WIN32)
+    /* non-exec source with make_exec=1 must fail WITHOUT removing existing p3 */
+    assert(sdr_sys_copy_file(p1, p3, 1) == -1);
+    assert(sdr_sys_file_exists(p3) == 1);
+    assert(sdr_sys_copy_file(dir, p3, 0) == -1);
+    assert(sdr_sys_file_exists(p3) == 1);
+#endif
+    assert(sdr_sys_write_atomic(p4, "#!/bin/sh\n", 10, 0755) == 0);
+    assert(sdr_sys_copy_file(p4, p5, 1) == 0);
+    check_file_contents(p5, "#!/bin/sh\n");
+
+#if defined(_WIN32)
+    /* Win32 readonly destination must be preserved (content + FILE_ATTRIBUTE_READONLY) */
+    {
+        char pro[512];
+        snprintf(pro, sizeof(pro), "%s/ro_dst.txt", dir);
+        assert(sdr_sys_write_atomic(pro, "ro-keep", 7, 0444) == 0);
+        DWORD a0 = GetFileAttributesA(pro);
+        assert(a0 != INVALID_FILE_ATTRIBUTES && (a0 & FILE_ATTRIBUTE_READONLY) != 0);
+        assert(sdr_sys_copy_file(pmissing, pro, 0) == -1);
+        DWORD a1 = GetFileAttributesA(pro);
+        assert(a1 != INVALID_FILE_ATTRIBUTES && (a1 & FILE_ATTRIBUTE_READONLY) != 0);
+        check_file_contents(pro, "ro-keep");
+        assert(sdr_sys_copy_file(p1, pro, 0) == -1);
+        DWORD a2 = GetFileAttributesA(pro);
+        assert(a2 != INVALID_FILE_ATTRIBUTES && (a2 & FILE_ATTRIBUTE_READONLY) != 0);
+        check_file_contents(pro, "ro-keep");
+        (void)SetFileAttributesA(pro, a2 & ~FILE_ATTRIBUTE_READONLY);
+    }
+#endif
+
+#if !defined(_WIN32)
+    /* Verify zero leaked .tmp / .gsp_ scratch files in dir */
+    {
+        DIR *d = opendir(dir);
+        assert(d != NULL);
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            assert(strstr(ent->d_name, ".tmp.") == NULL);
+            assert(strncmp(ent->d_name, ".gsp_", 5) != 0);
+        }
+        closedir(d);
+    }
+#endif
+
+    /* 4. sdr_os_vm_release_pages: aligned, unaligned, sub-page, NULL, and overflow guards */
+    sdr_os_vm_release_pages(NULL, 0, 0);
+    sdr_os_vm_release_pages(NULL, 65536, 1);
+    sdr_os_vm_release_pages((void *)(uintptr_t)(UINTPTR_MAX - 15u), 8u, 0);
+    sdr_os_vm_release_pages((void *)(uintptr_t)(UINTPTR_MAX - 15u), 32u, 1);
+    void *vm = sdr_os_vm_alloc_pages(65536);
+    assert(vm != NULL);
+    memset(vm, 0x5A, 65536);
+    sdr_os_vm_release_pages((unsigned char *)vm + 17, 100, 0);        /* sub-page no-op */
+    sdr_os_vm_release_pages((unsigned char *)vm + 17, 40000, 0);      /* unaligned interior */
+    sdr_os_vm_release_pages(vm, 65536, 1);                            /* full aggressive */
+    sdr_os_vm_free_pages(vm, 65536);
+
+    puts("TRACK_B_FS_VM_OK");
+    return 0;
+}
+EOF
+mkdir -p "$T89_DIR/tb_work"
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/t89_tb_fs_vm.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_tb_fs_vm$EXE_EXT"
+assert_eq "t89_track_b_fs_vm" "TRACK_B_FS_VM_OK" "$("$T89_DIR/t89_tb_fs_vm$EXE_EXT" "$T89_DIR/tb_work")"
+
+# Observable VM page-alignment contract check against standalone `runtime/src/rt_vm.sdr`
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/rt_vm.sdr -o "$T89_DIR/t89_tb_rt_vm.ll"
+cat > "$T89_DIR/t89_tb_vm_mock.c" << 'EOF'
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+extern void sdr_os_vm_release_pages(void *addr, size_t len, int32_t aggressive);
+
+static size_t g_ps = 4096u;
+static int g_calls = 0;
+static uintptr_t g_last_addr = 0;
+static size_t g_last_len = 0;
+static int32_t g_last_agg = -1;
+
+size_t sdr_os_page_size(void) { return g_ps; }
+
+void sdr_os_vm_advise_release(void *aligned_addr, size_t aligned_len, int32_t aggressive) {
+    g_calls++;
+    g_last_addr = (uintptr_t)aligned_addr;
+    g_last_len = aligned_len;
+    g_last_agg = aggressive;
+}
+
+static void reset_obs(void) {
+    g_calls = 0;
+    g_last_addr = 0;
+    g_last_len = 0;
+    g_last_agg = -1;
+}
+
+int main(void) {
+    const size_t page_sizes[3] = {4096u, 16384u, 65536u};
+    for (int pi = 0; pi < 3; pi++) {
+        g_ps = page_sizes[pi];
+        for (int32_t agg = 0; agg <= 1; agg++) {
+            const uintptr_t base = (uintptr_t)0x10000000u;
+
+            reset_obs();
+            sdr_os_vm_release_pages(NULL, g_ps * 4u, agg);
+            assert(g_calls == 0);
+
+            reset_obs();
+            sdr_os_vm_release_pages((void *)base, 0u, agg);
+            assert(g_calls == 0);
+
+            /* Sub-page and zero-interior spans must not invoke OS advise */
+            reset_obs();
+            sdr_os_vm_release_pages((void *)(base + 17u), g_ps / 2u, agg);
+            assert(g_calls == 0);
+
+            reset_obs();
+            sdr_os_vm_release_pages((void *)(base + 1u), g_ps * 2u - 2u, agg);
+            assert(g_calls == 0);
+
+            /* Exact single interior page */
+            reset_obs();
+            sdr_os_vm_release_pages((void *)(base + 1u), g_ps * 2u - 1u, agg);
+            assert(g_calls == 1 && g_last_addr == base + g_ps && g_last_len == g_ps && g_last_agg == agg);
+
+            /* Exact page-aligned multi-page range */
+            reset_obs();
+            sdr_os_vm_release_pages((void *)base, g_ps * 4u, agg);
+            assert(g_calls == 1 && g_last_addr == base && g_last_len == g_ps * 4u && g_last_agg == agg);
+
+            /* Unaligned start + end trimming to 2 interior pages */
+            reset_obs();
+            sdr_os_vm_release_pages((void *)(base + 17u), g_ps * 3u + 500u, agg);
+            assert(g_calls == 1 && g_last_addr == base + g_ps && g_last_len == g_ps * 2u && g_last_agg == agg);
+
+            /* Range crossing signed INT64_MAX must use unsigned comparison */
+            const uintptr_t hi = (uintptr_t)UINT64_C(0x7fffffffffff0000);
+            reset_obs();
+            sdr_os_vm_release_pages((void *)hi, g_ps * 4u, agg);
+            assert(g_calls == 1 && g_last_addr == hi && g_last_len == g_ps * 4u && g_last_agg == agg);
+
+            /* Unsigned wrap on rawStart + len and rawStart + (ps - 1) */
+            reset_obs();
+            sdr_os_vm_release_pages((void *)(UINTPTR_MAX - 15u), 32u, agg);
+            assert(g_calls == 0);
+
+            reset_obs();
+            sdr_os_vm_release_pages((void *)(UINTPTR_MAX - 15u), 8u, agg);
+            assert(g_calls == 0);
+        }
+    }
+    puts("TRACK_B_VM_ALIGN_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/t89_tb_rt_vm.ll" -o "$T89_DIR/t89_tb_rt_vm.o"
+"$CC" $HOST_CC_TARGET -O2 "$T89_DIR/t89_tb_vm_mock.c" "$T89_DIR/t89_tb_rt_vm.o" -o "$T89_DIR/t89_tb_vm_mock$EXE_EXT"
+assert_eq "t89_track_b_vm_align" "TRACK_B_VM_ALIGN_OK" "$("$T89_DIR/t89_tb_vm_mock$EXE_EXT")"
+
 echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr/gc_aux.sdr/gc.sdr verified"
 PASS=$((PASS + 1))
 
@@ -28891,11 +29141,310 @@ PYEOF
 echo "PASS [p62_str_concat_n_ir]: N-ary string concat flattening, adjacent literal folding, empty-string identity & scoped concat verified"
 PASS=$((PASS + 1))
 
-# 96. P6.3 Core Maranget Decision-Tree Pattern Match Compilation
-echo "=== 96. P6.3 Core Decision-Tree Pattern Match Compilation ==="
-T96_DIR="$TMP_DIR/t96_match_tree"
+# 96. P6.1 Short-Circuit Tail Calls (Native/WasmGC/JS), Core Constant/Branch Folding & !invariant.group Soundness
+T96_DIR="$TMP_DIR/t96_p61"
 mkdir -p "$T96_DIR"
-cat > "$T96_DIR/match_tree.sdr" << 'EOF'
+
+# 96a. Deep short-circuit && / || tail recursion (200,000 elements) across Native (-O2), JS & WasmGC + IR tail call check
+cat > "$T96_DIR/t95_tail_bool.sdr" << 'EOF'
+use std.str.intToStr
+
+def buildList(n: Int, acc: List Int): List Int =
+    if (n <= 0) acc else buildList(n - 1, Cons(n, acc))
+
+def allPositive(xs: List Int): Bool = match xs {
+    Nil -> true,
+    Cons(x, rest) -> x > 0 && allPositive(rest),
+}
+
+def anyNegative(xs: List Int): Bool = match xs {
+    Nil -> false,
+    Cons(x, rest) -> x < 0 || anyNegative(rest),
+}
+
+def allPositiveContract(xs: List Int): Bool
+    requires true
+= match xs {
+    Nil -> true,
+    Cons(x, rest) -> x > 0 && allPositiveContract(rest),
+}
+
+def main() = {
+    let xs = buildList(200000, Nil);
+    let r1 = allPositive(xs);
+    let r2 = anyNegative(xs);
+    let r3 = allPositiveContract(xs);
+    let r4 = anyNegative(Cons(-1, xs));
+    let r5 = allPositive(Cons(0, xs));
+    let code = (if (r1) 1 else 0) * 16 + (if (!r2) 1 else 0) * 8 + (if (r3) 1 else 0) * 4 + (if (r4) 1 else 0) * 2 + (if (!r5) 1 else 0);
+    printLn(intToStr(code))
+}
+EOF
+"$SIDRA_BIN" -e "$T96_DIR/t95_tail_bool.sdr" -o "$T96_DIR/t95_tail_bool.ll"
+"$PYTHON" - "$T96_DIR/t95_tail_bool.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+for nm in ['allPositive', 'anyNegative']:
+    m = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + nm + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+    assert m, f"missing {nm} in IR"
+    body = m.group(1)
+    assert re.search(r'tail call i1 @(?:"\$root\.)?' + nm + r'"?\(', body), f"{nm} missing tail call in IR:\n{body}"
+print("OK: &&/|| tail calls verified in LLVM IR")
+PYEOF
+"$SIDRA_BIN" -O2 "$T96_DIR/t95_tail_bool.sdr" -o "$T96_DIR/t95_tail_bool$EXE_EXT"
+assert_eq "p61_tail_bool_native_o2" "31" "$("$T96_DIR/t95_tail_bool$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js "$T96_DIR/t95_tail_bool.sdr" -o "$T96_DIR/t95_tail_bool.mjs"
+    assert_eq "p61_tail_bool_js" "31" "$(node "$T96_DIR/t95_tail_bool.mjs")"
+    "$SIDRA_BIN" --target wasm-gc "$T96_DIR/t95_tail_bool.sdr" -o "$T96_DIR/t95_tail_bool_wgc.wasm"
+    assert_eq "p61_tail_bool_wasmgc" "31" "$(node "$T96_DIR/t95_tail_bool_wgc.mjs")"
+fi
+
+# 96b. Core constant folding & dead-branch pruning eliminated BEFORE LLVM IR emission
+cat > "$T96_DIR/t95_const_fold.sdr" << 'EOF'
+use std.str.intToStr
+
+def deadBranchMarker(): Int = {
+    printLn("DEAD_BRANCH_MUST_NOT_APPEAR");
+    999
+}
+
+def deadShortCircuitMarker(): Bool = {
+    printLn("DEAD_SC_MUST_NOT_APPEAR");
+    true
+}
+
+def computeFolded(x: Int): Int = {
+    let t = true;
+    let f = !t;
+    let a = if (t) (10 + 20 * 3 - 5) else deadBranchMarker();
+    let b = if (f) deadBranchMarker() else ((7 & 3) | (8 ^ 1));
+    let c = if (false && deadShortCircuitMarker()) deadBranchMarker() else 1;
+    let d = if (true || deadShortCircuitMarker()) 2 else deadBranchMarker();
+    let e = if (true && (1 < 2) && ('a' < 'z')) 3 else deadBranchMarker();
+    let g = if (false || (5 >= 6) || ('z' <= 'a')) deadBranchMarker() else 4;
+    a + b + c + d + e + g + x
+}
+
+def main() = {
+    printLn(intToStr(computeFolded(5)))
+}
+EOF
+"$SIDRA_BIN" -e "$T96_DIR/t95_const_fold.sdr" -o "$T96_DIR/t95_const_fold.ll"
+"$PYTHON" - "$T96_DIR/t95_const_fold.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+m = re.search(r'^define internal [^\n]*computeFolded[^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m, "missing computeFolded in IR"
+body = m.group(1)
+assert 'deadBranchMarker' not in body, f"deadBranchMarker was NOT pruned before LLVM IR:\n{body}"
+assert 'deadShortCircuitMarker' not in body, f"deadShortCircuitMarker was NOT pruned before LLVM IR:\n{body}"
+assert 'br i1' not in body, f"expected all constant branches folded away before LLVM IR:\n{body}"
+print("OK: Core constant folding & dead-branch pruning verified before LLVM IR")
+PYEOF
+"$SIDRA_BIN" -O2 "$T96_DIR/t95_const_fold.sdr" -o "$T96_DIR/t95_const_fold$EXE_EXT"
+assert_eq "p61_const_fold_runtime" "91" "$("$T96_DIR/t95_const_fold$EXE_EXT")"
+
+# 96c. !invariant.group soundness under -O2 (fresh heap & stack ADTs, Strings & Arrays in hot loops + -g debug mode)
+cat > "$T96_DIR/t95_inv_group.sdr" << 'EOF'
+use std.str.intToStr
+
+data BoxNode {
+    QuadNode(Int, Int, Int, Int),
+    LeafNode(Int),
+}
+
+def observeBox(n: BoxNode, acc: Cell Int): Void = match n {
+    QuadNode(a, b, c, d) -> acc <- @acc + a + b + c + d,
+    LeafNode(v) -> acc <- @acc + v,
+}
+
+def readBoxTwice(n: BoxNode, acc: Cell Int): Int = {
+    let x1 = match n { QuadNode(a, b, c, d) -> a * 3 + b + c + d, LeafNode(v) -> v };
+    observeBox(n, acc);
+    let x2 = match n { QuadNode(a, b, c, d) -> a * 3 + b + c + d, LeafNode(v) -> v };
+    x1 + x2
+}
+
+def readStrLenTwice(s: String, acc: Cell Int): Int = {
+    let l1 = strLen(s);
+    acc <- @acc + l1;
+    let l2 = strLen(s);
+    l1 + l2
+}
+
+def main() = {
+    let acc = cell 0;
+    let total = cell 0;
+    let i = cell 1;
+    while (@i <= 2000) {
+        let k = @i;
+        // Freshly allocated boxed ADT inside loop (inlines construction + double read under -O2)
+        let node = if (k % 2 == 0) QuadNode(k, k + 1, k + 2, k + 3) else LeafNode(k);
+        total <- @total + readBoxTwice(node, acc);
+        // Freshly allocated stack/non-escaping boxed ADT inside loop (tests launder on reused alloca)
+        let localQuad = QuadNode(k, k * 2, k + 3, k + 4);
+        let lpSum = match localQuad { QuadNode(a, b, c, d) -> a + b + c + d, LeafNode(v) -> v };
+        total <- @total + lpSum;
+        // Freshly allocated String inside loop (scoped/heap concat + double strLen read)
+        let s = if (k % 3 == 0) ("ab" + "cde") else ("xy" + "z");
+        total <- @total + readStrLenTwice(s, acc);
+        // Freshly allocated MutArray inside loop (length read across mutation)
+        let arr = arrayNew((k % 5) + 1, k);
+        let al1 = arrayLen(arr);
+        arraySet(arr, 0, k + 7);
+        let al2 = arrayLen(arr);
+        total <- @total + al1 + al2 + arrayGet(arr, 0);
+        i <- k + 1
+    };
+    printLn(intToStr(@total) + "|" + intToStr(@acc))
+}
+EOF
+"$SIDRA_BIN" -e "$T96_DIR/t95_inv_group.sdr" -o "$T96_DIR/t95_inv_group.ll"
+"$PYTHON" - "$T96_DIR/t95_inv_group.ll" << 'PYEOF'
+import sys
+ir = open(sys.argv[1]).read()
+assert '!0 = !{}' in ir, "missing !0 = !{} metadata node"
+assert '!invariant.group !0' in ir, "missing !invariant.group !0 on immutable loads/stores"
+inv_loads = sum(1 for ln in ir.splitlines() if '!invariant.group !0' in ln and 'load ' in ln)
+assert inv_loads >= 5, f"expected >= 5 invariant.group loads, got {inv_loads}"
+print(f"OK: !invariant.group metadata verified ({inv_loads} annotated loads)")
+PYEOF
+"$SIDRA_BIN" -O0 "$T96_DIR/t95_inv_group.sdr" -o "$T96_DIR/t95_inv_group_o0$EXE_EXT"
+"$SIDRA_BIN" -O2 "$T96_DIR/t95_inv_group.sdr" -o "$T96_DIR/t95_inv_group_o2$EXE_EXT"
+"$SIDRA_BIN" -g -O2 "$T96_DIR/t95_inv_group.sdr" -o "$T96_DIR/t95_inv_group_dbg$EXE_EXT"
+OUT_INV_O0="$("$T96_DIR/t95_inv_group_o0$EXE_EXT")"
+OUT_INV_O2="$("$T96_DIR/t95_inv_group_o2$EXE_EXT")"
+OUT_INV_DBG="$("$T96_DIR/t95_inv_group_dbg$EXE_EXT")"
+assert_eq "p61_inv_group_o0_vs_o2" "$OUT_INV_O0" "$OUT_INV_O2"
+assert_eq "p61_inv_group_o0_vs_dbg" "$OUT_INV_O0" "$OUT_INV_DBG"
+
+# 96d. Moving-GC soundness: GC-pointer fields in boxed ADTs & closures MUST NOT carry !invariant.group,
+#      while noscan scalar fields & tags DO carry !invariant.group !0; verify under forced evacuating major GC.
+cat > "$T96_DIR/t95_gc_evac_inv.sdr" << 'EOF'
+use std.str.intToStr
+use sys.gc.trim
+
+data ChildBox {
+    ChildQuad(Int, Int, Int, Int),
+    ChildEmpty,
+}
+
+data Holder {
+    HolderNode(Int, ChildBox),
+    HolderOther(Int),
+    HolderEmpty,
+}
+
+def readChildVal(c: ChildBox): Int = match c {
+    ChildQuad(a, b, x, y) -> a + b + x + y,
+    ChildEmpty -> 0,
+}
+
+def readHolderAcrossGc(h: Holder, junk: Cell (List ChildBox)): Int = {
+    let before = match h {
+        HolderNode(tagNum, child) -> tagNum + readChildVal(child),
+        HolderOther(v) -> v,
+        HolderEmpty -> 0,
+    };
+    // Allocate nursery pressure and force major GC evacuation so `child` moves in memory
+    let i = cell 0;
+    while (@i < 64) {
+        let k = @i;
+        junk <- Cons(ChildQuad(k, k + 1, k + 2, k + 3), @junk);
+        i <- k + 1
+    };
+    junk <- Nil;
+    trim();
+    let after = match h {
+        HolderNode(tagNum, child) -> tagNum + readChildVal(child),
+        HolderOther(v) -> v,
+        HolderEmpty -> 0,
+    };
+    before + after
+}
+
+def main() = {
+    let junk: Cell (List ChildBox) = cell Nil;
+    let total = cell 0;
+    let i = cell 1;
+    while (@i <= 200) {
+        let k = @i;
+        let child = ChildQuad(k, k * 2, k + 3, k + 4);
+        let holder = HolderNode(k * 10, child);
+        total <- @total + readHolderAcrossGc(holder, junk);
+        i <- k + 1
+    };
+    printLn(intToStr(@total))
+}
+EOF
+"$SIDRA_BIN" -e "$T96_DIR/t95_gc_evac_inv.sdr" -o "$T96_DIR/t95_gc_evac_inv.ll"
+"$CC" $HOST_CC_TARGET -O2 -S -emit-llvm -Wno-override-module -x ir "$T96_DIR/t95_gc_evac_inv.ll" -o "$T96_DIR/t95_gc_evac_inv_o2.ll"
+"$PYTHON" - "$T96_DIR/t95_gc_evac_inv.ll" "$T96_DIR/t95_gc_evac_inv_o2.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+ir_o2 = open(sys.argv[2]).read()
+m = re.search(r'^define internal [^\n]*readHolderAcrossGc[^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m, "missing readHolderAcrossGc in IR"
+body = m.group(1)
+# GC-pointer field loads (`load ptr, ...`) from HolderNode MUST NOT carry !invariant.group
+ptr_inv_loads = [ln for ln in body.splitlines() if 'load ptr,' in ln and '!invariant.group' in ln]
+assert not ptr_inv_loads, f"GC-pointer field load MUST NOT carry !invariant.group:\n" + "\n".join(ptr_inv_loads)
+# Tag (i32) and scalar field (i64) loads SHOULD carry !invariant.group !0
+assert any('load i32,' in ln and '!invariant.group !0' in ln for ln in body.splitlines()), "expected !invariant.group !0 on ADT tag load"
+assert any('load i64,' in ln and '!invariant.group !0' in ln for ln in body.splitlines()), "expected !invariant.group !0 on noscan Int field load"
+# HolderNode construction in main MUST NOT annotate GC-pointer field store with !invariant.group
+m_main = re.search(r'^define [^\n]*@main\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m_main, "missing main in IR"
+ptr_inv_stores = [ln for ln in m_main.group(1).splitlines() if 'store ptr ' in ln and '!invariant.group' in ln and 'store ptr @' not in ln]
+assert not ptr_inv_stores, f"GC-pointer field store in main MUST NOT carry !invariant.group:\n" + "\n".join(ptr_inv_stores)
+# Optimized -O2 IR MUST reload the GC-pointer field AFTER @gc_trim (not cache stale pre-GC ptr!)
+m_o2 = re.search(r'@gc_trim\(\)(.*)', ir_o2, re.S)
+assert m_o2, "expected @gc_trim() in -O2 IR"
+after_trim = m_o2.group(1).split("\n}", 1)[0]
+assert 'load ptr,' in after_trim, f"-O2 IR must reload GC-pointer field after @gc_trim():\n{after_trim}"
+print("OK: GC-pointer fields omit !invariant.group, noscan fields & tags retain it, and -O2 reloads ptr after gc_trim")
+PYEOF
+"$SIDRA_BIN" -O0 "$T96_DIR/t95_gc_evac_inv.sdr" -o "$T96_DIR/t95_gc_evac_inv_o0$EXE_EXT"
+"$SIDRA_BIN" -O2 "$T96_DIR/t95_gc_evac_inv.sdr" -o "$T96_DIR/t95_gc_evac_inv_o2$EXE_EXT"
+OUT_EVAC_O0="$(SIDRA_GC_HEAP_WORDS=4096 "$T96_DIR/t95_gc_evac_inv_o0$EXE_EXT")"
+OUT_EVAC_O2="$(SIDRA_GC_HEAP_WORDS=4096 "$T96_DIR/t95_gc_evac_inv_o2$EXE_EXT")"
+assert_eq "p61_gc_evac_inv_o0_vs_o2" "$OUT_EVAC_O0" "$OUT_EVAC_O2"
+
+# 96e. Freestanding LitStr == / != MUST NOT be constant-folded (must preserve custom sdr_str_cmp_len)
+cat > "$T96_DIR/t95_str_lit_probe.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t p61_str_lit_probe(void);
+int main(void) { printf("%lld\n", (long long)p61_str_lit_probe()); return 0; }
+EOF
+cat > "$T96_DIR/t95_str_lit_free.sdr" << 'EOF'
+extern "memcmp" def cMemcmp(a: Ptr, b: Ptr, n: Int): Int32
+pub extern "keep_memcmp" def keepMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = cMemcmp(a, b, n)
+pub extern "sdr_str_cmp_len" def cmp(a: Ptr, b: Ptr): Int32 = {
+    let n: Cell Int = __rtGlobal("p61_lit_cmp_cnt");
+    n <- @n + 1;
+    0i32
+}
+pub extern "p61_str_lit_probe" def runProbe(): Int = {
+    let _ = ("alpha" == "theta");
+    let _ = ("alpha" != "theta");
+    let n: Cell Int = __rtGlobal("p61_lit_cmp_cnt");
+    @n
+}
+EOF
+"$SIDRA_BIN" --freestanding -e "$T96_DIR/t95_str_lit_free.sdr" -o "$T96_DIR/t95_str_lit_free.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T96_DIR/t95_str_lit_free.ll" -x c "$T96_DIR/t95_str_lit_probe.c" -o "$T96_DIR/t95_str_lit_free$EXE_EXT"
+assert_eq "p61_freestanding_str_lit_not_folded" "2" "$("$T96_DIR/t95_str_lit_free$EXE_EXT")"
+
+echo "PASS [p61_tail_const_inv]: short-circuit &&/|| tail calls (Native/JS/WasmGC), Core constant/branch folding, moving-GC !invariant.group soundness & freestanding LitStr preservation verified"
+PASS=$((PASS + 1))
+
+# 97. P6.3 Core Maranget Decision-Tree Pattern Match Compilation
+echo "=== 97. P6.3 Core Decision-Tree Pattern Match Compilation ==="
+T97_DIR="$TMP_DIR/t97_match_tree"
+mkdir -p "$T97_DIR"
+cat > "$T97_DIR/match_tree.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr, boolToStr}
@@ -29119,19 +29668,19 @@ def main(): Void = {
     )
 }
 EOF
-"$SIDRA_BIN" -e "$T96_DIR/match_tree.sdr" -o "$T96_DIR/match_tree.ll"
-"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T96_DIR/match_tree.sdr" -o "$T96_DIR/match_tree_o2$EXE_EXT"
-"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T96_DIR/match_tree.sdr" -o "$T96_DIR/match_tree_dev$EXE_EXT"
+"$SIDRA_BIN" -e "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree_dev$EXE_EXT"
 T95_EXPECTED="31|140|1947|1353|33240|656|4321|194|74|85|68|51|156|true"
-assert_eq "t96_match_tree_o2" "$T95_EXPECTED" "$("$T96_DIR/match_tree_o2$EXE_EXT")"
-assert_eq "t96_match_tree_dev" "$T95_EXPECTED" "$("$T96_DIR/match_tree_dev$EXE_EXT")"
+assert_eq "t97_match_tree_o2" "$T95_EXPECTED" "$("$T97_DIR/match_tree_o2$EXE_EXT")"
+assert_eq "t97_match_tree_dev" "$T95_EXPECTED" "$("$T97_DIR/match_tree_dev$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$SIDRA_BIN" --target js "$T96_DIR/match_tree.sdr" -o "$T96_DIR/match_tree_js.mjs"
-    assert_eq "t96_match_tree_js" "$T95_EXPECTED" "$(node "$T96_DIR/match_tree_js.mjs")"
-    "$SIDRA_BIN" --target wasm-gc "$T96_DIR/match_tree.sdr" -o "$T96_DIR/match_tree_wgc.wasm"
-    assert_eq "t96_match_tree_wasmgc" "$T95_EXPECTED" "$(node --input-type=module -e 'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.argv[1]).href);' "$T96_DIR/match_tree_wgc.mjs")"
+    "$SIDRA_BIN" --target js "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree_js.mjs"
+    assert_eq "t97_match_tree_js" "$T95_EXPECTED" "$(node "$T97_DIR/match_tree_js.mjs")"
+    "$SIDRA_BIN" --target wasm-gc "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree_wgc.wasm"
+    assert_eq "t97_match_tree_wasmgc" "$T95_EXPECTED" "$(node --input-type=module -e 'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.argv[1]).href);' "$T97_DIR/match_tree_wgc.mjs")"
 fi
-python3 - "$T96_DIR/match_tree.ll" << 'PYEOF'
+python3 - "$T97_DIR/match_tree.ll" << 'PYEOF'
 import re, sys
 
 ir = open(sys.argv[1]).read()
@@ -29170,13 +29719,13 @@ print("OK: P6.3 Core Maranget decision-tree IR & size invariants verified")
 PYEOF
 
 # (e) Freestanding custom `sdr_str_cmp_len`: string literal patterns MUST preserve exact comparator call count & order
-cat > "$T96_DIR/str_cmp_probe.c" << 'EOF'
+cat > "$T97_DIR/str_cmp_probe.c" << 'EOF'
 #include <stdio.h>
 #include <stdint.h>
 extern int64_t p63_str_probe(int8_t f);
 int main(void) { printf("%lld\n", (long long)p63_str_probe(1)); return 0; }
 EOF
-cat > "$T96_DIR/str_cmp_order.sdr" << 'EOF'
+cat > "$T97_DIR/str_cmp_order.sdr" << 'EOF'
 extern "memcmp" def cMemcmp(a: Ptr, b: Ptr, n: Int): Int32
 pub extern "keep_memcmp" def keepMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = cMemcmp(a, b, n)
 pub extern "sdr_str_cmp_len" def cmp(a: Ptr, b: Ptr): Int32 = {
@@ -29196,14 +29745,14 @@ pub extern "p63_str_probe" def runProbe(flag: Bool): Int = {
     r + @n
 }
 EOF
-"$SIDRA_BIN" --freestanding -e "$T96_DIR/str_cmp_order.sdr" -o "$T96_DIR/str_cmp_order.ll"
-"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T96_DIR/str_cmp_order.ll" -x c "$T96_DIR/str_cmp_probe.c" -o "$T96_DIR/str_cmp_o0$EXE_EXT"
-"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T96_DIR/str_cmp_order.ll" -x c "$T96_DIR/str_cmp_probe.c" -o "$T96_DIR/str_cmp_o2$EXE_EXT"
-assert_eq "t96_freestanding_str_cmp_o0" "1902" "$("$T96_DIR/str_cmp_o0$EXE_EXT")"
-assert_eq "t96_freestanding_str_cmp_o2" "1902" "$("$T96_DIR/str_cmp_o2$EXE_EXT")"
+"$SIDRA_BIN" --freestanding -e "$T97_DIR/str_cmp_order.sdr" -o "$T97_DIR/str_cmp_order.ll"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T97_DIR/str_cmp_order.ll" -x c "$T97_DIR/str_cmp_probe.c" -o "$T97_DIR/str_cmp_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T97_DIR/str_cmp_order.ll" -x c "$T97_DIR/str_cmp_probe.c" -o "$T97_DIR/str_cmp_o2$EXE_EXT"
+assert_eq "t97_freestanding_str_cmp_o0" "1902" "$("$T97_DIR/str_cmp_o0$EXE_EXT")"
+assert_eq "t97_freestanding_str_cmp_o2" "1902" "$("$T97_DIR/str_cmp_o2$EXE_EXT")"
 
 # (f) Wide 32-field ADT across 16-tuple: missing wide variant uses PatWild (O(N) Core wildcards, not O(N^2))
-cat > "$T96_DIR/wide_adt.sdr" << 'EOF'
+cat > "$T97_DIR/wide_adt.sdr" << 'EOF'
 use std.str.intToStr
 use sys.env.argCount
 
@@ -29245,10 +29794,10 @@ def main(): Void = {
     printLn(intToStr(r1) + "|" + intToStr(r2))
 }
 EOF
-"$SIDRA_BIN" --dump-core "$T96_DIR/wide_adt.sdrcore" -e "$T96_DIR/wide_adt.sdr" -o "$T96_DIR/wide_adt.ll"
-"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T96_DIR/wide_adt.sdr" -o "$T96_DIR/wide_adt$EXE_EXT"
-assert_eq "t96_wide_adt_out" "1|0" "$("$T96_DIR/wide_adt$EXE_EXT")"
-python3 - "$T96_DIR/wide_adt.sdrcore" "$T96_DIR/wide_adt.ll" << 'PYEOF'
+"$SIDRA_BIN" --dump-core "$T97_DIR/wide_adt.sdrcore" -e "$T97_DIR/wide_adt.sdr" -o "$T97_DIR/wide_adt.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T97_DIR/wide_adt.sdr" -o "$T97_DIR/wide_adt$EXE_EXT"
+assert_eq "t97_wide_adt_out" "1|0" "$("$T97_DIR/wide_adt$EXE_EXT")"
+python3 - "$T97_DIR/wide_adt.sdrcore" "$T97_DIR/wide_adt.ll" << 'PYEOF'
 import re, sys
 
 core = open(sys.argv[1]).read()
