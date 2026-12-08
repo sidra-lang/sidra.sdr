@@ -28823,5 +28823,62 @@ PYEOF
 echo "PASS [p53_safepoint_elision_and_interproc_attrs]: bounded-DAG entry safepoint elision, interprocedural willreturn/memory & %fvs attrs, region-callee guard & freestanding str_eq fallback verified"
 PASS=$((PASS + 1))
 
+# 95. N-ary string concatenation flattening, adjacent literal folding & empty-string elimination (P6.2)
+T95_DIR="$TMP_DIR/t95_str_concat_n"
+mkdir -p "$T95_DIR"
+"$SIDRA_BIN" check tests/str_concat_n.sdr > "$T95_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T95_DIR/check.out"; then
+    echo "FAIL [p62_str_concat_n_check_clean]: unexpected warnings: $(cat "$T95_DIR/check.out")" >&2
+    exit 1
+fi
+"$SIDRA_BIN" -e tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n.ll"
+"$SIDRA_BIN" -g -e tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n_dbg.ll"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --opt=2 --no-cache --runtime "$SIDRA_RUNTIME" tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n_mc$EXE_EXT"
+assert_eq "p62_str_concat_n_o2" "STR_CONCAT_N_OK" "$(SIDRA_GC_HEAP_WORDS=4096 "$T95_DIR/str_concat_n_o2$EXE_EXT")"
+assert_eq "p62_str_concat_n_mc" "STR_CONCAT_N_OK" "$("$T95_DIR/str_concat_n_mc$EXE_EXT")"
+"$PYTHON" - "$T95_DIR/str_concat_n.ll" << 'PYEOF'
+import re, sys
+
+ir = open(sys.argv[1], encoding="utf-8").read()
+
+def fn_body(name):
+    m = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+    assert m, f"missing function {name}"
+    return m.group(0)
+
+# Adjacent literals "a" + "b" + x + "c" + "d" -> 1 GC alloc, folded "ab" and "cd" constants
+adj = fn_body("foldAdjacent")
+assert adj.count("call ptr @gc_alloc_atomic_uninit(") == 1, f"foldAdjacent expected 1 alloc:\n{adj}"
+assert 'c"ab\\00"' in ir and 'c"cd\\00"' in ir, "expected folded literal constants ab and cd"
+
+# Empty-string identity & all-literal folding -> 0 GC allocs
+for fn in ["emptyIdentityLeft", "emptyIdentityRight", "emptyIdentityBoth", "emptyPair", "foldAllLiterals", "utf8FoldLit"]:
+    body = fn_body(fn)
+    assert body.count("call ptr @gc_alloc_atomic_uninit(") == 0, f"{fn} expected 0 allocs:\n{body}"
+
+# 10-way, 5-way mixed tree, and nested strConcat builtin -> 1 GC alloc each
+for fn in ["concat10Way", "concat5Mixed", "concatViaBuiltin"]:
+    body = fn_body(fn)
+    assert body.count("call ptr @gc_alloc_atomic_uninit(") == 1, f"{fn} expected 1 alloc:\n{body}"
+
+# Scoped 3-way concat -> 0 GC allocs, uses scoped scratch/heap allocation and release
+sc3 = fn_body("scopedConcat3")
+assert sc3.count("call ptr @gc_alloc_atomic_uninit(") == 0, f"scopedConcat3 expected 0 GC allocs:\n{sc3}"
+assert sc3.count("call ptr @sdr_scoped_alloc(") == 1, f"scopedConcat3 expected 1 scoped alloc fallback:\n{sc3}"
+assert sc3.count("call void @sdr_scoped_free(") == 1, f"scopedConcat3 expected 1 scoped free:\n{sc3}"
+
+# Scoped empty-string identity & folded literal -> 0 GC allocs, 0 scoped allocs, 0 frees
+for fn in ["scopedEmptyIdentity", "scopedFoldedLit"]:
+    body = fn_body(fn)
+    assert body.count("call ptr @gc_alloc_atomic_uninit(") == 0, f"{fn} expected 0 GC allocs:\n{body}"
+    assert body.count("call ptr @sdr_scoped_alloc(") == 0, f"{fn} expected 0 scoped allocs:\n{body}"
+    assert body.count("call void @sdr_scoped_free(") == 0, f"{fn} expected 0 scoped frees:\n{body}"
+
+print("OK: P6.2 strConcatN IR invariants verified")
+PYEOF
+echo "PASS [p62_str_concat_n_ir]: N-ary string concat flattening, adjacent literal folding, empty-string identity & scoped concat verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

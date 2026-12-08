@@ -25,7 +25,7 @@ use infer.{
     VariantInfo, AdtInfo, applyExplicitSubst, buildPairMap, unwrapTransparentNewtype
 }
 use core.{
-    TaggedTerm, TmLit, TmApplyDir, TmMakeData, TmLet, TmMakeCls,
+    TaggedTerm, TmLit, TmApplyDir, TmMakeData, TmLet, TmMakeCls, TmBin,
     FunDef, GlobalValDef, ExternDef, EscapeInfo, CoreProgram,
     extractTypeArgs, isRecursiveAdt, isInlineCycleAdt,
     ScopeStack, ScopeScratch, ScopeFree, ScopedAllocPlan, scopeSlotLimit, scalarStorageBytes,
@@ -3706,6 +3706,11 @@ def emitScopeSlot(fctx: FnEmitCtx, capacity: Int): String = {
     emitEntryAlloca(fctx, "[" + intToStr(words) + " x i64]")
 }
 
+pub def hasScopedPlan(fctx: FnEmitCtx, name: String): Bool = match @fctx.fcScopePlans {
+    Some(scopes) -> mapContains(scopes, name),
+    None -> false,
+}
+
 pub def lowerBindingStorage(fctx: FnEmitCtx, name: String): BindingStorage = {
     let plan = match @fctx.fcScopePlans {
         Some(scopes) -> mapGet(scopes, name),
@@ -3828,6 +3833,174 @@ pub def loadOwnedBuffer(fctx: FnEmitCtx, cellPtr: String): LoweredBytes = {
     let marker = emitLoad(fctx, "i64", containerCellPrefix(fctx, cellPtr));
     let release = emitAssign(fctx, "icmp ne i64 " + marker + ", 0");
     LoweredBytes { lbPtr: ptr, lbReleaseCond: Some(release) }
+}
+
+pub data StrConcatPart {
+    ConcatLit(String),
+    ConcatExpr(TaggedTerm),
+}
+
+data StagedConcatPart {
+    StagedLit { scPtr: String, scLen: Int },
+    StagedDyn(String),
+}
+
+data EvalConcatPart {
+    EvalLit { ecPtr: String, ecLen: Int },
+    EvalDyn { ecPtr: String, ecLen: String },
+}
+
+pub def isStringTerm(tm: TaggedTerm): Bool = match schemeBody(tm.tscm) {
+    TyCon("String") -> true,
+    _ -> false,
+}
+
+def collectStrAddLeavesOnly(tm: TaggedTerm, revAcc: Cell (List TaggedTerm)): Void = match tm.tnode {
+    TmBin(OpAdd, l, r) if (isStringTerm(l)) -> {
+        collectStrAddLeavesOnly(l, revAcc);
+        collectStrAddLeavesOnly(r, revAcc)
+    },
+    _ -> revAcc <- Cons(tm, @revAcc),
+}
+
+def collectStrConcatLeaves(mctx: ModEmitCtx, tm: TaggedTerm, revAcc: Cell (List TaggedTerm)): Void = match tm.tnode {
+    TmBin(OpAdd, l, r) if (isStringTerm(l)) -> {
+        collectStrConcatLeaves(mctx, l, revAcc);
+        collectStrConcatLeaves(mctx, r, revAcc)
+    },
+    TmApplyDir(vd, Cons(l, Cons(r, Nil))) if (
+        vd.vname == "strConcat"
+        && isStringTerm(l)
+        && isStringTerm(r)
+        && !mapContains(mctx.mcExterns, "strConcat")
+        && !mapContains(mctx.mcFns, "strConcat")
+    ) -> {
+        collectStrConcatLeaves(mctx, l, revAcc);
+        collectStrConcatLeaves(mctx, r, revAcc)
+    },
+    _ -> revAcc <- Cons(tm, @revAcc),
+}
+
+def foldStrConcatLoop(leaves: List TaggedTerm, pending: String, acc: List StrConcatPart): List StrConcatPart =
+    match leaves {
+        Nil ->
+            if (strLen(pending) > 0) listRev(Cons(ConcatLit(pending), acc))
+            else listRev(acc),
+        Cons(leaf, rest) -> match leaf.tnode {
+            TmLit(LitStr(s)) ->
+                if (strLen(s) > 0) {
+                    let nextPending = if (strLen(pending) == 0) s else pending + s;
+                    foldStrConcatLoop(rest, nextPending, acc)
+                } else foldStrConcatLoop(rest, pending, acc),
+            _ -> {
+                let acc1 = if (strLen(pending) > 0) Cons(ConcatLit(pending), acc) else acc;
+                foldStrConcatLoop(rest, "", Cons(ConcatExpr(leaf), acc1))
+            },
+        },
+    }
+
+def foldStrConcatLeaves(leaves: List TaggedTerm): List StrConcatPart =
+    foldStrConcatLoop(leaves, "", Nil)
+
+pub def flattenStrAddParts(lhs: TaggedTerm, rhs: TaggedTerm): List StrConcatPart = {
+    let revAcc: Cell (List TaggedTerm) = cell Nil;
+    collectStrAddLeavesOnly(lhs, revAcc);
+    collectStrAddLeavesOnly(rhs, revAcc);
+    foldStrConcatLeaves(listRev(@revAcc))
+}
+
+pub def flattenStrConcatParts(mctx: ModEmitCtx, lhs: TaggedTerm, rhs: TaggedTerm): List StrConcatPart = {
+    let revAcc: Cell (List TaggedTerm) = cell Nil;
+    collectStrConcatLeaves(mctx, lhs, revAcc);
+    collectStrConcatLeaves(mctx, rhs, revAcc);
+    foldStrConcatLeaves(listRev(@revAcc))
+}
+
+def stageConcatParts(
+    mctx: ModEmitCtx,
+    parts: List StrConcatPart,
+    evalExpr: TaggedTerm -> String,
+    acc: List StagedConcatPart
+): List StagedConcatPart = match parts {
+    Nil -> listRev(acc),
+    Cons(ConcatLit(s), rest) -> {
+        let slen = strLen(s);
+        if (slen > 0) {
+            let sym = emitGlobalStringConst(mctx, s);
+            stageConcatParts(mctx, rest, evalExpr, Cons(StagedLit { scPtr: sym, scLen: slen }, acc))
+        } else stageConcatParts(mctx, rest, evalExpr, acc)
+    },
+    Cons(ConcatExpr(tm), rest) -> {
+        let ptrVal = evalExpr(tm);
+        stageConcatParts(mctx, rest, evalExpr, Cons(StagedDyn(ptrVal), acc))
+    },
+}
+
+def loadConcatParts(
+    fctx: FnEmitCtx,
+    staged: List StagedConcatPart,
+    constTotal: Int,
+    dynTotal: Option String,
+    acc: List EvalConcatPart
+): (List EvalConcatPart, Int, Option String) = match staged {
+    Nil -> (listRev(acc), constTotal, dynTotal),
+    Cons(StagedLit { scPtr: sym, scLen: slen }, rest) ->
+        loadConcatParts(fctx, rest, constTotal + slen, dynTotal, Cons(EvalLit { ecPtr: sym, ecLen: slen }, acc)),
+    Cons(StagedDyn(ptrVal), rest) -> {
+        let lenReg = emitLoad(fctx, "i64", ptrVal);
+        let nextDyn = match dynTotal {
+            None -> Some(lenReg),
+            Some(prev) -> Some(emitAssign(fctx, "add i64 " + prev + ", " + lenReg)),
+        };
+        loadConcatParts(fctx, rest, constTotal, nextDyn, Cons(EvalDyn { ecPtr: ptrVal, ecLen: lenReg }, acc))
+    },
+}
+
+def copyConcatParts(fctx: FnEmitCtx, parts: List EvalConcatPart, basePtr: String, constOff: Int): Void =
+    match parts {
+        Nil -> {
+            let termPtr = emitGep(fctx, "i8", basePtr, intToStr(constOff));
+            emitStore(fctx, "i8", "0", termPtr)
+        },
+        Cons(EvalLit { ecPtr: sym, ecLen: slen }, rest) ->
+            if (slen > 0) {
+                let dstPtr = emitGep(fctx, "i8", basePtr, intToStr(constOff));
+                let srcPtr = "getelementptr inbounds (i8, ptr " + sym + ", i64 8)";
+                emitLlvmMemcpy(fctx, dstPtr, srcPtr, intToStr(slen));
+                copyConcatParts(fctx, rest, basePtr, constOff + slen)
+            } else copyConcatParts(fctx, rest, basePtr, constOff),
+        Cons(EvalDyn { ecPtr: ptrVal, ecLen: lenReg }, rest) -> {
+            let dstPtr = emitGep(fctx, "i8", basePtr, intToStr(constOff));
+            let srcPtr = emitGep(fctx, "i8", ptrVal, "8");
+            emitLlvmMemcpy(fctx, dstPtr, srcPtr, lenReg);
+            let nextBase = emitGep(fctx, "i8", dstPtr, lenReg);
+            copyConcatParts(fctx, rest, nextBase, 0)
+        },
+    }
+
+pub def emitStrConcatN(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    storage: BindingStorage,
+    parts: List StrConcatPart,
+    evalExpr: TaggedTerm -> String
+): LoweredBytes = {
+    let staged = stageConcatParts(mctx, parts, evalExpr, Nil);
+    let (evalParts, cLen, dynTotal) = loadConcatParts(fctx, staged, 0, None, Nil);
+    let (totalLen, allocSz) = match dynTotal {
+        None -> (intToStr(cLen), intToStr(cLen + 9)),
+        Some(dReg) ->
+            if (cLen == 0) {
+                (dReg, emitAssign(fctx, "add i64 " + dReg + ", 9"))
+            } else {
+                let tot = emitAssign(fctx, "add i64 " + dReg + ", " + intToStr(cLen));
+                (tot, emitAssign(fctx, "add i64 " + tot + ", 9"))
+            },
+    };
+    let dst = emitAtomicBytes(fctx, storage, allocSz, "@gc_alloc_atomic_uninit");
+    emitStore(fctx, "i64", totalLen, dst.lbPtr);
+    copyConcatParts(fctx, evalParts, dst.lbPtr, 8);
+    dst
 }
 
 pub def emitStrConcat(fctx: FnEmitCtx, storage: BindingStorage, lhs: String, rhs: String): LoweredBytes = {
