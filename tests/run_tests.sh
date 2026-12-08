@@ -29812,7 +29812,81 @@ assert "match.test" not in m_ir.group(1), "matchWide16 should use switch with 0 
 assert "switch i32" in m_ir.group(1), "matchWide16 should emit native switch i32"
 print(f"OK: wide ADT 16-tuple emitted {wild_cnt} Core wildcards (O(N)) and 0 match.test")
 PYEOF
-echo "PASS [p63_decision_tree_match]: tuple unpacking, nested ADTs, side-effecting guards, shadowing/closure safety, literals/PatStruct, freestanding str_cmp order & wide-ADT O(N) wildcards verified"
+
+# (g) Whole-tuple 32-Bool fallback (`p -> p`): live tuple-reconstruction RHS cost prevents O(N^2) tuple duplication
+cat > "$T97_DIR/whole_tuple32.sdr" << 'EOF'
+use std.str.boolToStr
+use sys.env.argCount
+
+type Bool32 = (
+    Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool,
+    Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool,
+    Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool,
+    Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool
+)
+
+def matchWholeTuple32(
+    depth: Int,
+    rep: Bool32,
+    b0: Bool, b1: Bool, b2: Bool, b3: Bool, b4: Bool, b5: Bool, b6: Bool, b7: Bool,
+    b8: Bool, b9: Bool, b10: Bool, b11: Bool, b12: Bool, b13: Bool, b14: Bool, b15: Bool,
+    b16: Bool, b17: Bool, b18: Bool, b19: Bool, b20: Bool, b21: Bool, b22: Bool, b23: Bool,
+    b24: Bool, b25: Bool, b26: Bool, b27: Bool, b28: Bool, b29: Bool, b30: Bool, b31: Bool
+): Bool32 =
+    if (depth > 0) matchWholeTuple32(
+        depth - 1, rep,
+        b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+        b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31
+    )
+    else match (
+        b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+        b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31
+    ) {
+        (true, true, true, true, true, true, true, true,
+         true, true, true, true, true, true, true, true,
+         true, true, true, true, true, true, true, true,
+         true, true, true, true, true, true, true, true) -> rep,
+        p -> p,
+    }
+
+def firstOf32(t: Bool32): Bool = match t {
+    (a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a,
+}
+
+def main(): Void = {
+    let t = argCount() >= 0;
+    let f = argCount() < 0;
+    let rep: Bool32 = (
+        f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f,
+        f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f
+    );
+    let rAllTrue = matchWholeTuple32(
+        0, rep,
+        t, t, t, t, t, t, t, t, t, t, t, t, t, t, t, t,
+        t, t, t, t, t, t, t, t, t, t, t, t, t, t, t, t
+    );
+    let rFallback = matchWholeTuple32(
+        0, rep,
+        t, t, t, t, t, t, t, t, t, t, t, t, t, t, t, t,
+        t, t, t, t, t, t, t, t, t, t, t, t, t, t, t, f
+    );
+    printLn(boolToStr(firstOf32(rAllTrue)) + "|" + boolToStr(firstOf32(rFallback)))
+}
+EOF
+"$SIDRA_BIN" --dump-core "$T97_DIR/whole_tuple32.sdrcore" -e "$T97_DIR/whole_tuple32.sdr" -o "$T97_DIR/whole_tuple32.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T97_DIR/whole_tuple32.sdr" -o "$T97_DIR/whole_tuple32$EXE_EXT"
+assert_eq "t97_whole_tuple32_out" "false|true" "$("$T97_DIR/whole_tuple32$EXE_EXT")"
+python3 - "$T97_DIR/whole_tuple32.sdrcore" << 'PYEOF'
+import re, sys
+
+core = open(sys.argv[1]).read()
+m_core = re.search(r'\(fun "matchWholeTuple32" .*?\n', core)
+assert m_core, "missing matchWholeTuple32 in whole_tuple32.sdrcore"
+tup_cnt = len(re.findall(r'\(tuple \(', m_core.group(0)))
+assert tup_cnt <= 1, f"whole-tuple fallback duplicated {tup_cnt} tuple term constructions (expected <= 1)"
+print(f"OK: whole-tuple 32-Bool fallback emitted {tup_cnt} Core tuple term construction (no O(N^2) blowup)")
+PYEOF
+echo "PASS [p63_decision_tree_match]: tuple unpacking, nested ADTs, side-effecting guards, shadowing/closure safety, literals/PatStruct, freestanding str_cmp order, wide-ADT O(N) wildcards & whole-tuple budget verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
