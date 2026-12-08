@@ -30124,8 +30124,10 @@ if grep -q "warning\[" "$T100_DIR/check.out"; then
     exit 1
 fi
 "$SIDRA_BIN" -e tests/trmc.sdr -o "$T100_DIR/trmc.ll"
+"$SIDRA_BIN" -g -e tests/trmc.sdr -o "$T100_DIR/trmc_dbg.ll"
 "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/trmc.sdr -o "$T100_DIR/trmc_o2$EXE_EXT"
-"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" tests/trmc.sdr -o "$T100_DIR/trmc_dev$EXE_EXT"
+"$SIDRA_BIN" --dev --contracts=check --runtime "$SIDRA_RUNTIME" tests/trmc.sdr -o "$T100_DIR/trmc_dev$EXE_EXT"
+"$SIDRA_BIN" -g --contracts=check --runtime "$SIDRA_RUNTIME" tests/trmc.sdr -o "$T100_DIR/trmc_dbg$EXE_EXT"
 run_512k_stack() {
     "$PYTHON" - "$1" << 'PYEOF'
 import subprocess, sys
@@ -30147,11 +30149,99 @@ PYEOF
 }
 assert_eq "p65_trmc_native_o2_512k" "TRMC_OK" "$(run_512k_stack "$T100_DIR/trmc_o2$EXE_EXT")"
 assert_eq "p65_trmc_native_dev_512k" "TRMC_OK" "$(run_512k_stack "$T100_DIR/trmc_dev$EXE_EXT")"
+assert_eq "p65_trmc_native_dbg_512k" "TRMC_OK" "$(run_512k_stack "$T100_DIR/trmc_dbg$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target js -o "$T100_DIR/trmc_js.mjs" tests/trmc.sdr
     assert_eq "p65_trmc_js" "TRMC_OK" "$(node "$T100_DIR/trmc_js.mjs")"
     "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_wgc.wasm" tests/trmc.sdr
     assert_eq "p65_trmc_wasmgc" "TRMC_OK" "$(node "$T100_DIR/trmc_wgc.mjs")"
+fi
+
+# Cross-function mutual tail call (`left -> right -> left`, 200k steps on 512 KiB stack) + backfill check
+cat > "$T100_DIR/trmc_mutual_tail.sdr" << 'EOF'
+use std.list.{listLen}
+use std.str.{intToStr}
+
+def left(n: Int, openHole: Bool, acc: Int): List Int =
+    if (n <= 0) Cons(acc, Nil)
+    else if (openHole) Cons(n, left(n - 1, false, acc + 1))
+    else right(n - 1, acc + 1)
+
+def right(n: Int, acc: Int): List Int =
+    if (n <= 0) Cons(acc, Nil)
+    else left(n - 1, false, acc + 1)
+
+def main(): Void = {
+    let a = left(200000, false, 0);
+    let b = left(5, true, 0);
+    let aHead = match a { Cons(h, _) -> h, Nil -> -1 };
+    let bSum = match b { Cons(h1, Cons(h2, Nil)) -> h1 * 100 + h2, _ -> -1 };
+    printLn(if (listLen(a) == 1 && aHead == 200000 && bSum == 505) "TRMC_MUTUAL_TAIL_OK" else ("FAIL:" + intToStr(aHead) + ":" + intToStr(bSum)))
+}
+EOF
+"$SIDRA_BIN" -e "$T100_DIR/trmc_mutual_tail.sdr" -o "$T100_DIR/trmc_mutual_tail.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_mutual_tail.sdr" -o "$T100_DIR/trmc_mutual_tail_o2$EXE_EXT"
+assert_eq "p65_trmc_mutual_tail_native_512k" "TRMC_MUTUAL_TAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_mutual_tail_o2$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_mutual_tail_wgc.wasm" "$T100_DIR/trmc_mutual_tail.sdr"
+    assert_eq "p65_trmc_mutual_tail_wasmgc" "TRMC_MUTUAL_TAIL_OK" "$(node "$T100_DIR/trmc_mutual_tail_wgc.mjs")"
+fi
+
+# 64-variant heterogeneous TRMC ADT: verify O(K) WasmGC code size (no O(K^2) blowup) + correctness
+"$PYTHON" - "$T100_DIR/trmc_hetero64.sdr" << 'PYEOF'
+import sys
+out = []
+out.append("use std.str.{intToStr}")
+out.append("data Big64 {")
+out.append("    BEnd,")
+for i in range(64):
+    if i % 3 == 0:
+        out.append(f"    BV{i}(Int, Big64),")
+    elif i % 3 == 1:
+        out.append(f"    BV{i}(Bool, Int, Big64),")
+    else:
+        out.append(f"    BV{i}(Int, Int, Big64),")
+out.append("}")
+out.append("def build64(n: Int): Big64 =")
+out.append("    if (n <= 0) BEnd")
+for i in range(64):
+    kw = "else if" if i < 63 else "else"
+    cond = f" (n % 64 == {i})" if i < 63 else ""
+    if i % 3 == 0:
+        out.append(f"    {kw}{cond} BV{i}(n, build64(n - 1))")
+    elif i % 3 == 1:
+        out.append(f"    {kw}{cond} BV{i}(true, n, build64(n - 1))")
+    else:
+        out.append(f"    {kw}{cond} BV{i}(n, n + 1, build64(n - 1))")
+out.append("def sum64(x: Big64, acc: Int): Int = match x {")
+out.append("    BEnd -> acc,")
+for i in range(64):
+    if i % 3 == 0:
+        out.append(f"    BV{i}(v, r) -> sum64(r, acc + v),")
+    elif i % 3 == 1:
+        out.append(f"    BV{i}(_, v, r) -> sum64(r, acc + v),")
+    else:
+        out.append(f"    BV{i}(v, _, r) -> sum64(r, acc + v),")
+out.append("}")
+out.append("def main(): Void = {")
+out.append("    let x = build64(10000);")
+out.append("    let s = sum64(x, 0);")
+out.append('    printLn(if (s == 50005000) "HETERO64_OK" else ("FAIL:" + intToStr(s)))')
+out.append("}")
+open(sys.argv[1], "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
+PYEOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_hetero64.sdr" -o "$T100_DIR/trmc_hetero64_o2$EXE_EXT"
+assert_eq "p65_trmc_hetero64_native" "HETERO64_OK" "$("$T100_DIR/trmc_hetero64_o2$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$T100_DIR/trmc_hetero64_js.mjs" "$T100_DIR/trmc_hetero64.sdr"
+    assert_eq "p65_trmc_hetero64_js" "HETERO64_OK" "$(node "$T100_DIR/trmc_hetero64_js.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_hetero64_wgc.wasm" "$T100_DIR/trmc_hetero64.sdr"
+    assert_eq "p65_trmc_hetero64_wasmgc" "HETERO64_OK" "$(node "$T100_DIR/trmc_hetero64_wgc.mjs")"
+    WGC64_BYTES="$(wc -c < "$T100_DIR/trmc_hetero64_wgc.wasm" | tr -d ' ')"
+    if [ "$WGC64_BYTES" -gt 16000 ]; then
+        echo "FAIL [p65_trmc_hetero64_wasmgc_size]: expected linear O(K) wasm size <= 16000B, got ${WGC64_BYTES}B" >&2
+        exit 1
+    fi
 fi
 
 # Forced evacuating major GC + old-gen write barrier stress inside TRMC mapping closure
@@ -30233,10 +30323,12 @@ EOF
 assert_eq "p65_trmc_gc_evac_o2" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_o2$EXE_EXT")"
 assert_eq "p65_trmc_gc_evac_dev" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_dev$EXE_EXT")"
 
-"$PYTHON" - "$T100_DIR/trmc.ll" << 'PYEOF'
+"$PYTHON" - "$T100_DIR/trmc.ll" "$T100_DIR/trmc_mutual_tail.ll" "$T100_DIR/trmc_dbg.ll" << 'PYEOF'
 import re, sys
 
 ir = open(sys.argv[1], encoding="utf-8").read()
+mut_ir = open(sys.argv[2], encoding="utf-8").read()
+dbg_ir = open(sys.argv[3], encoding="utf-8").read()
 fns = dict(re.findall(r'^define internal [^\n]*@([^\s(]+)\([^\n]*\n(.*?^\})', ir, re.M | re.S))
 
 def find_fn(substr):
@@ -30244,13 +30336,17 @@ def find_fn(substr):
     assert matches, f"missing function matching {substr}"
     return matches
 
-# Single-spine TRMC functions must emit `trmc.loop`, 0 self-recursive calls, and inline WB fast-path
+# Single-spine TRMC functions must emit `trmc.loop`, 0 self-recursive calls, atomic hole store (no !invariant.group), and inline WB fast-path
 for substr in ["std.list.listMap_Int_Int", "std.list.listFilter_Int", "std.list.listAppend_Int",
                "keepEvenDouble", "buildHeteroChain", "mapHeteroChain", "buildRightPure", "recordLeft", "makeAdders"]:
     for name, body in find_fn(substr):
         if ".closure." in name:
             continue
         assert "trmc.loop" in body, f"{name} missing trmc.loop"
+        assert "store atomic ptr " in body and "monotonic, align" in body, f"{name} missing atomic monotonic hole backfill store"
+        for ln in body.splitlines():
+            if "store atomic ptr " in ln:
+                assert "!invariant.group" not in ln, f"{name} hole backfill store must not carry !invariant.group: {ln}"
         assert "@gc_write_barrier" in body and "8388610" in body, f"{name} missing inline write barrier"
         self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
         assert self_calls == 0, f"{name} expected 0 self-calls, got {self_calls}"
@@ -30258,6 +30354,7 @@ for substr in ["std.list.listMap_Int_Int", "std.list.listFilter_Int", "std.list.
 # Right-spine tree TRMC (`mapExpr`): must loop on rhs with only 1 self-call (for lhs)
 for name, body in find_fn("mapExpr"):
     assert "trmc.loop" in body, f"{name} missing trmc.loop"
+    assert "store atomic ptr " in body, f"{name} missing atomic hole backfill store"
     assert "@gc_write_barrier" in body, f"{name} missing write barrier"
     self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
     assert self_calls == 1, f"{name} expected 1 self-call (lhs only), got {self_calls}"
@@ -30266,6 +30363,15 @@ for name, body in find_fn("mapExpr"):
 for substr in ["recordImpureRight", "recordLetImpureAfter"]:
     for name, body in find_fn(substr):
         assert "trmc.loop" not in body, f"{name} must NOT be TRMC-lowered (impure sibling order)"
+
+# Cross-function tail call in TRMC function must preserve `tail call ptr @right` on `prev == null` fast path
+m_left = re.search(r'^define internal [^\n]*@(?:"\$root\.)?left"?\([^\n]*\n(.*?^\})', mut_ir, re.M | re.S)
+assert m_left, "missing left in trmc_mutual_tail.ll"
+assert "trmc.loop" in m_left.group(1), "left should be TRMC-lowered"
+assert "tail call ptr @" in m_left.group(1), f"left must preserve tail call when prev==null:\n{m_left.group(1)}"
+
+# Debug (`-g`) IR must still lower std.list.listMap with `trmc.loop`
+assert "trmc.loop" in dbg_ir, "trmc_dbg.ll must lower TRMC under -g"
 
 print("OK: P6.5 TRMC IR invariants verified")
 PYEOF

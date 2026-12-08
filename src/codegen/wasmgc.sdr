@@ -701,37 +701,51 @@ data WgcTrmcCtx {
         wtcPrevLoc: Int,
         wtcPrevKindLoc: Option Int,
         wtcUniformHole: Option (Int, Int),
+        wtcPatchHelperFn: Option Int,
         wtcHoleInfos: List WgcTrmcHoleInfo,
     },
 }
 
-def emitWgcTrmcPatchChain(
-    c: Bytes,
-    prevLoc: Int,
-    prevKindLoc: Int,
-    valLoc: Int,
-    infos: List WgcTrmcHoleInfo
-): Void = match infos {
-    Nil -> (),
-    Cons(hi, Nil) -> {
-        emitGet(c, prevLoc);
-        emitRefCast(c, hi.wthStructTyIdx);
-        emitGet(c, valLoc);
-        emitStructSet(c, hi.wthStructTyIdx, hi.wthWasmFieldIdx)
-    },
-    Cons(hi, rest) -> {
-        emitGet(c, prevKindLoc);
-        emitI32Const(c, hi.wthKindIdx);
-        bytesPushByte(c, 0x46); // i32.eq
-        bytesPushByte(c, 0x04); bytesPushByte(c, 0x40); // if (void)
-        emitGet(c, prevLoc);
-        emitRefCast(c, hi.wthStructTyIdx);
-        emitGet(c, valLoc);
+// Shared O(K)-size, O(1)-dispatch `br_table` helper for heterogeneous TRMC hole patching:
+// `(param $prev (ref null $base)) (param $kind i32) (param $val (ref null $base)) -> ()`
+def emitWgcTrmcPatchHelper(
+    wm: WgcModule,
+    retWgcTy: WgcValType,
+    isMultiAdt: Bool,
+    holeInfos: List WgcTrmcHoleInfo
+): Int = {
+    let fnIdx = allocDefinedFn(wm, internFuncType(wm, [retWgcTy, WTI32, retWgcTy], Nil));
+    let c = bytesNew();
+    let k = listLen(holeInfos);
+    // K + 1 nested void blocks: outermost is $done (depth K), innermost is $case_0 (depth 0)
+    let bi = cell 0;
+    while (@bi <= k) {
+        bytesPushByte(c, 0x02); bytesPushByte(c, 0x40);
+        bi <- @bi + 1
+    };
+    emitGet(c, 1); // $kind
+    bytesPushByte(c, 0x0E); // br_table
+    emitUleb(c, k);
+    let ti = cell 0;
+    while (@ti < k) {
+        emitUleb(c, @ti);
+        ti <- @ti + 1
+    };
+    emitUleb(c, k); // default -> $done
+    eachListIndexed(holeInfos, (i: Int, hi: WgcTrmcHoleInfo) -> {
+        bytesPushByte(c, 0x0B); // end $case_i
+        emitGet(c, 0); // $prev
+        if (isMultiAdt) emitRefCast(c, hi.wthStructTyIdx);
+        emitGet(c, 2); // $val
         emitStructSet(c, hi.wthStructTyIdx, hi.wthWasmFieldIdx);
-        bytesPushByte(c, 0x05); // else
-        emitWgcTrmcPatchChain(c, prevLoc, prevKindLoc, valLoc, rest);
-        bytesPushByte(c, 0x0B) // end
-    },
+        let remToDone = k - 1 - i;
+        if (remToDone > 0) {
+            bytesPushByte(c, 0x0C); emitUleb(c, remToDone) // br $done
+        }
+    });
+    bytesPushByte(c, 0x0B); // end $done
+    setDefinedFnBody(wm, fnIdx, wrapSimpleBody(Nil, c));
+    fnIdx
 }
 
 def emitWgcTrmcPatchPrev(c: Bytes, wtctx: WgcTrmcCtx, valLoc: Int): Void =
@@ -741,9 +755,14 @@ def emitWgcTrmcPatchPrev(c: Bytes, wtctx: WgcTrmcCtx, valLoc: Int): Void =
             emitGet(c, valLoc);
             emitStructSet(c, styIdx, fIdx)
         },
-        None -> match wtctx.wtcPrevKindLoc {
-            Some(kindLoc) -> emitWgcTrmcPatchChain(c, wtctx.wtcPrevLoc, kindLoc, valLoc, wtctx.wtcHoleInfos),
-            None -> (),
+        None -> match (wtctx.wtcPrevKindLoc, wtctx.wtcPatchHelperFn) {
+            (Some(kindLoc), Some(helperFn)) -> {
+                emitGet(c, wtctx.wtcPrevLoc);
+                emitGet(c, kindLoc);
+                emitGet(c, valLoc);
+                emitCall(c, helperFn)
+            },
+            _ -> (),
         },
     }
 
@@ -988,6 +1007,92 @@ def emitWgcTrmcTail(
             });
             emitWgcTrmcStoreParamsAndLoop(fctx, wtctx, listRev(@argLocsRev), loopDepth)
         },
+        TmApplyDir(vd, args) if (!strStartsWith(vd.vname, "__sdr_")
+            && !strStartsWith(vd.vname, "$gs$")
+            && !mapContains(wm.wmProg.coreExterns, vd.vname)) -> {
+            let tailTargetOpt = match (mapGet(wm.wmProg.coreFns, vd.vname), mapGet(wm.wmFnIdxMap, vd.vname)) {
+                (Some(targetFd), Some(fidx)) -> {
+                    let calleeVoid = match mapGet(wm.wmFnRetVoid, vd.vname) { Some(b) -> b, None -> false };
+                    let resVoid = isVoidTy(schemeBody(tm.tscm));
+                    let noFvs = match targetFd.fnFvs { Nil -> true, _ -> false };
+                    if (noFvs && !calleeVoid && !resVoid && !fctx.fcRetVoid) {
+                        let targetParamTys = match schemeBody(targetFd.fnScm) {
+                            TyArr(_, ps, _) -> ps,
+                            _ -> Nil,
+                        };
+                        if (listLen(args) == listLen(targetParamTys)) Some((fidx, mapSidraTypesToWgc(wm, targetParamTys)))
+                        else None
+                    } else None
+                },
+                _ -> None,
+            };
+            match tailTargetOpt {
+                None -> emitWgcTrmcBaseReturn(fctx, wtctx, tm, locals, loopDepth),
+                Some((fidx, targetParamWts)) -> {
+                    // Evaluate arguments once, then preserve `return_call` when no TRMC hole is open!
+                    let argLocsRev: Cell (List Int) = cell Nil;
+                    eachZippedIndexed(args, targetParamWts, (_, argTm: TaggedTerm, pwt: WgcValType) -> {
+                        let tLoc = fcAllocLocal(fctx, pwt);
+                        emitHookVal(hooks, fctx, argTm, locals);
+                        emitSet(c, tLoc);
+                        argLocsRev <- Cons(tLoc, @argLocsRev)
+                    });
+                    let argLocs = listRev(@argLocsRev);
+                    emitGet(c, wtctx.wtcPrevLoc);
+                    bytesPushByte(c, 0xD1); // ref.is_null
+                    bytesPushByte(c, 0x04); bytesPushByte(c, 0x40); // if (void)
+                    forEach(argLocs, al -> emitGet(c, al));
+                    bytesPushByte(c, 0x12); emitUleb(c, fidx); // return_call $fidx
+                    bytesPushByte(c, 0x0B); // end
+                    forEach(argLocs, al -> emitGet(c, al));
+                    emitCall(c, fidx);
+                    let baseLoc = fcAllocLocal(fctx, wtctx.wtcRetWgcTy);
+                    emitSet(c, baseLoc);
+                    emitWgcTrmcPatchPrev(c, wtctx, baseLoc);
+                    emitGet(c, wtctx.wtcHeadLoc);
+                    bytesPushByte(c, 0x0C); emitUleb(c, loopDepth + 1)
+                },
+            }
+        },
+        TmApplyCls(clsTm, args) -> {
+            let (paramTys, retTy) = match schemeBody(clsTm.tscm) {
+                TyArr(_, ps, rt) -> (ps, rt),
+                other -> (Nil, other),
+            };
+            if (isVoidTy(retTy) || fctx.fcRetVoid || listLen(args) != listLen(paramTys)) {
+                emitWgcTrmcBaseReturn(fctx, wtctx, tm, locals, loopDepth)
+            } else {
+                let paramWts = mapSidraTypesToWgc(wm, paramTys);
+                let (clsBaseIdx, clsFnIdx) = internClsTypes(wm, paramWts, sidraRetToWgc(wm, retTy));
+                let clsLoc = fcAllocLocal(fctx, WTRefNull(clsBaseIdx));
+                emitHookVal(hooks, fctx, clsTm, locals); emitSet(c, clsLoc);
+                let argLocsRev: Cell (List Int) = cell Nil;
+                eachZippedIndexed(args, paramWts, (_, argTm: TaggedTerm, pwt: WgcValType) -> {
+                    let tLoc = fcAllocLocal(fctx, pwt);
+                    emitHookVal(hooks, fctx, argTm, locals);
+                    emitSet(c, tLoc);
+                    argLocsRev <- Cons(tLoc, @argLocsRev)
+                });
+                let argLocs = listRev(@argLocsRev);
+                emitGet(c, wtctx.wtcPrevLoc);
+                bytesPushByte(c, 0xD1); // ref.is_null
+                bytesPushByte(c, 0x04); bytesPushByte(c, 0x40); // if (void)
+                emitGet(c, clsLoc);
+                forEach(argLocs, al -> emitGet(c, al));
+                emitGet(c, clsLoc); emitStructGet(c, clsBaseIdx, 0);
+                bytesPushByte(c, 0x15); emitUleb(c, clsFnIdx); // return_call_ref
+                bytesPushByte(c, 0x0B); // end
+                emitGet(c, clsLoc);
+                forEach(argLocs, al -> emitGet(c, al));
+                emitGet(c, clsLoc); emitStructGet(c, clsBaseIdx, 0);
+                bytesPushByte(c, 0x14); emitUleb(c, clsFnIdx); // call_ref
+                let baseLoc = fcAllocLocal(fctx, wtctx.wtcRetWgcTy);
+                emitSet(c, baseLoc);
+                emitWgcTrmcPatchPrev(c, wtctx, baseLoc);
+                emitGet(c, wtctx.wtcHeadLoc);
+                bytesPushByte(c, 0x0C); emitUleb(c, loopDepth + 1)
+            }
+        },
         TmMakeData(_, _, _, _, _) ->
             match tryMatchTrmcDirectCtor(wtctx.wtcPlan.tpFnName, wtctx.wtcPlan.tpParamCount, wtctx.wtcPlan.tpRetTy, tm) {
                 Some(step) -> emitWgcTrmcCtorStep(fctx, wtctx, step, locals, loopDepth),
@@ -1046,6 +1151,10 @@ def tryCompileWgcTrmcBody(
                     Some(_) -> None,
                     None -> Some(fcAllocLocal(fctx, WTI32)),
                 };
+                let patchHelperFn = match uniformHoleOpt {
+                    Some(_) -> None,
+                    None -> Some(emitWgcTrmcPatchHelper(wm, retWgcTy, false, holeInfos)),
+                };
                 let paramLocsRev: Cell (List (Int, WgcValType)) = cell Nil;
                 eachListIndexed(pWts, (i: Int, pwt: WgcValType) -> {
                     paramLocsRev <- Cons((i, pwt), @paramLocsRev)
@@ -1059,6 +1168,7 @@ def tryCompileWgcTrmcBody(
                     wtcPrevLoc: prevLoc,
                     wtcPrevKindLoc: prevKindLoc,
                     wtcUniformHole: uniformHoleOpt,
+                    wtcPatchHelperFn: patchHelperFn,
                     wtcHoleInfos: holeInfos,
                 };
                 let c = fctx.fcCode;
@@ -1097,6 +1207,10 @@ def tryCompileWgcTrmcBody(
                     Some(_) -> None,
                     None -> Some(fcAllocLocal(fctx, WTI32)),
                 };
+                let patchHelperFn = match uniformHoleOpt {
+                    Some(_) -> None,
+                    None -> Some(emitWgcTrmcPatchHelper(wm, retWgcTy, true, holeInfos)),
+                };
                 let paramLocsRev: Cell (List (Int, WgcValType)) = cell Nil;
                 eachListIndexed(pWts, (i: Int, pwt: WgcValType) -> {
                     paramLocsRev <- Cons((i, pwt), @paramLocsRev)
@@ -1110,6 +1224,7 @@ def tryCompileWgcTrmcBody(
                     wtcPrevLoc: prevLoc,
                     wtcPrevKindLoc: prevKindLoc,
                     wtcUniformHole: uniformHoleOpt,
+                    wtcPatchHelperFn: patchHelperFn,
                     wtcHoleInfos: holeInfos,
                 };
                 let c = fctx.fcCode;
