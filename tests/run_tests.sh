@@ -30026,7 +30026,7 @@ if grep -q "warning\[" "$T99_DIR/check.out"; then
     echo "FAIL [p64_hof_loop_inline_check_clean]: unexpected warnings: $(cat "$T99_DIR/check.out")" >&2
     exit 1
 fi
-EXPECTED_T99="388|993|1223445667971|1015|456|45|533336|1|177"
+EXPECTED_T99="388|993|1223445667971|1015|456|45|533336|1|177|234"
 "$SIDRA_BIN" -O2 --dump-core "$T99_DIR/hof_loop_inline.sdrcore" -e tests/hof_loop_inline.sdr -o "$T99_DIR/hof_loop_inline.ll"
 "$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" tests/hof_loop_inline.sdr -o "$T99_DIR/hof_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" tests/hof_loop_inline.sdr -o "$T99_DIR/hof_dev$EXE_EXT"
@@ -30069,7 +30069,7 @@ def count_cls_allocs(body):
                     c += 1
     return c
 
-zero_cls_fns = ["listSmallClosures", "listLargeClosure", "whileHofContainers", "sumTreeWalk", "deepListStress"]
+zero_cls_fns = ["listSmallClosures", "listLargeClosure", "whileHofContainers", "sumTreeWalk", "deepListStress", "runDeepPatFoldCallback"]
 for fn in zero_cls_fns:
     b = fn_body(fn)
     assert count_cls_allocs(b) == 0, f"{fn} expected 0 heap closure allocs:\n{b}"
@@ -30099,6 +30099,17 @@ assert len(dp_spec_defs) == 0, f"expected 0 deepPatWhileHof $spec$ clones, got: 
 b_dp = fn_body("runDeepPatWhileHof")
 dp_calls = len(re.findall(r'\bcall\b[^\n]*@(?:"?(?:\$gs\$region\$\d+\$|\$root\.)?)deepPatWhileHof"?\(', b_dp))
 assert dp_calls == 4, f"runDeepPatWhileHof expected 4 direct calls to deepPatWhileHof (not inlined), got {dp_calls}:\n{b_dp}"
+
+# Deep 32-level pattern callback passed to 6 folds must share 1 $flat$ helper (not inline pattern 6x)
+b_cb = fn_body("runDeepPatFoldCallback")
+cb_flat_targets = re.findall(r'\bcall\b[^\n]*@("?[^(\s]*runDeepPatFoldCallback[^(\s]*\$flat\$[^(\s]*)\(', b_cb)
+assert len(cb_flat_targets) == 6 and len(set(cb_flat_targets)) == 1, (
+    f"runDeepPatFoldCallback expected 6 calls to 1 shared $flat$ helper, got {cb_flat_targets}:\n{b_cb}"
+)
+m_core_cb = re.search(r'\(fun "runDeepPatFoldCallback" [^\n]*', core_txt)
+assert m_core_cb and "(lit-int 32)" not in m_core_cb.group(0), (
+    "runDeepPatFoldCallback must NOT inline the 32-deep Cons pattern into its own Core body"
+)
 print("OK: P6.4 HOF loop expansion & TmWhile-HOF specialization IR invariants verified")
 PYEOF
 echo "PASS [p64_hof_loop_inline]: in-place List HOF loop expansion, TmWhile-HOF specialization, \$flat\$ fallback, deep O(1)-stack lists & stack-promoted cursor cells verified"
