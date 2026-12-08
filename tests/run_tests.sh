@@ -30820,5 +30820,428 @@ PYEOF
 echo "PASS [p65_trmc]: TRMC verified across Native (-O2 & --dev 512KiB), JS, WasmGC, evacuating GC, and LLVM IR invariants"
 PASS=$((PASS + 1))
 
+# ============================================================================
+# 101. Ergonomics: Record Update (`..base`), `?` Auto `From`, `for ... in ...` + `break`/`continue`
+# ============================================================================
+T100_DIR="$TMP_DIR/t100_ergonomics"
+mkdir -p "$T100_DIR"
+
+# 100a. Comprehensive positive integration across native O2, --dev, --contracts=check, eval, js, wasm-gc
+mkdir -p "$T100_DIR/pos_pkg/src"
+cat > "$T100_DIR/pos_pkg/src/types.sdr" << 'EOF'
+pub data Rec {
+    a: Int,
+    b: Int,
+    tag: String,
+}
+
+pub data Pair a b {
+    fst: a,
+    snd: b,
+}
+
+pub extern data ExtPt {
+    x: Int32,
+    y: Int32,
+}
+
+pub opaque data Secret {
+    val: Int,
+}
+
+pub def mkSecret(v: Int): Secret = Secret { val: v }
+pub def getSecret(s: Secret): Int = s.val
+
+pub data CombatErr { Miss(String) }
+pub data ParseErr { BadNum(String) }
+pub data GameErr {
+    FromCombat(String),
+    FromParse(String),
+    Fatal(String),
+}
+
+instance From CombatErr GameErr {
+    def from(e: CombatErr): GameErr = match e {
+        Miss(m) -> FromCombat(m),
+    }
+}
+
+instance From ParseErr GameErr {
+    def from(e: ParseErr): GameErr = match e {
+        BadNum(m) -> FromParse(m),
+    }
+}
+EOF
+
+cat > "$T100_DIR/pos_pkg/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use std.vec.{Vec, vecNew, vecPush, vecLen}
+use std.bytes.{Bytes, bytesNew, bytesPushByte}
+use types.{
+    Rec, Pair, ExtPt, Secret, mkSecret, getSecret,
+    CombatErr, Miss, ParseErr, BadNum, GameErr, FromCombat, FromParse, Fatal
+}
+
+// Contextual keyword `in` remains valid as function/param/field/loop-var identifier
+def in(x: Int): Int = x + 1
+
+def stepCombat(okFlag: Bool, v: Int): Result Int CombatErr =
+    if (okFlag) Ok(v) else Err(Miss("whiff"))
+
+def stepParse(okFlag: Bool, v: Int): Result Int ParseErr =
+    if (okFlag) Ok(v) else Err(BadNum("nan"))
+
+def baseRecordLog(log: Cell String, r: Rec): Result Rec ParseErr = {
+    log <- @log + "B";
+    Ok(r)
+}
+
+def fieldStepLog(log: Cell String, tag: String, fail: Bool, v: Int): Result Int CombatErr = {
+    log <- @log + tag;
+    if (fail) Err(Miss(tag)) else Ok(v)
+}
+
+def updateEvalOrderAndTry(log: Cell String, r0: Rec, failA: Bool, failB: Bool): Result Rec GameErr = {
+    // base must evaluate strictly once, then `b` then `a` in source order (not decl order `a, b`)
+    let res = Rec {
+        ..baseRecordLog(log, r0)?,
+        b: fieldStepLog(log, "1", failB, 20)?,
+        a: fieldStepLog(log, "2", failA, 10)?,
+    };
+    Ok(res)
+}
+
+def sameErrNoAmbig(xs: List (Result Int CombatErr)): Result Int CombatErr = {
+    let acc = cell 0;
+    for item in xs {
+        let v = item?;
+        acc <- @acc + v
+    };
+    Ok(@acc)
+}
+
+def runPipeline(items: List Rec, stopAt: Int, abortAt: Int): Result Int GameErr = {
+    let total = cell 0;
+    for r in items {
+        let updated = Rec {
+            ..r,
+            a: stepCombat(r.a != abortAt, r.a + 1)?,
+            tag: r.tag + "!",
+        };
+        if (updated.a % 2 == 0) continue;
+        if (updated.a > stopAt) break;
+        let bonus = stepParse(true, updated.a)?;
+        total <- @total + bonus
+    };
+    Ok(@total)
+}
+
+def sumAllContainers(): String = {
+    // 1. List with tuple & record destructuring, wildcard, break/continue
+    let listAcc = cell 0;
+    for Pair { fst: x, snd: y } in [Pair { fst: 1, snd: 2 }, Pair { fst: 3, snd: 4 }, Pair { fst: 5, snd: 6 }] {
+        if (x == 3) continue;
+        if (x == 5) break;
+        listAcc <- @listAcc + x + y
+    };
+
+    // 2. Vec with `continue` (must advance index!) & `in` as loop binder
+    let v = vecNew();
+    vecPush(v, 10);
+    vecPush(v, 20);
+    vecPush(v, 30);
+    vecPush(v, 40);
+    let vecAcc = cell 0;
+    for in in v {
+        let skip = {
+            if (in == 20) continue;
+            in
+        };
+        if (skip == 40) break;
+        vecAcc <- @vecAcc + skip
+    };
+
+    // 3. MutArray & ImmArray with tuple pattern
+    let ma: MutArray (Int, Int) = arrayNew(3, (0, 0));
+    arraySet(ma, 0, (1, 10));
+    arraySet(ma, 1, (2, 20));
+    arraySet(ma, 2, (3, 30));
+    let mutAcc = cell 0;
+    for (k, val) in ma {
+        if (k == 2) continue;
+        mutAcc <- @mutAcc + k + val
+    };
+    let ia = arrayFreeze(ma);
+    let immAcc = cell 0;
+    for (_, val) in ia {
+        if (val == 30) break;
+        immAcc <- @immAcc + val
+    };
+
+    // 4. Bytes iteration + while break/continue + nested loops
+    let bs = bytesNew();
+    bytesPushByte(bs, 65);
+    bytesPushByte(bs, 66);
+    bytesPushByte(bs, 250);
+    let byteAcc = cell 0;
+    for byt in bs {
+        if (byt == 66) continue;
+        byteAcc <- @byteAcc + byt
+    };
+
+    let nestedAcc = cell 0;
+    let outerI = cell 0;
+    while (@outerI < 3) {
+        outerI <- @outerI + 1;
+        if (@outerI == 2) continue;
+        for inner in [1, 2, 3, 4] {
+            if (inner == 2) continue;
+            if (inner == 4) break;
+            nestedAcc <- @nestedAcc + @outerI * 10 + inner
+        }
+    };
+
+    intToStr(@listAcc) + "|" + intToStr(@vecAcc) + "|" + intToStr(@mutAcc)
+        + "|" + intToStr(@immAcc) + "|" + intToStr(@byteAcc) + "|" + intToStr(@nestedAcc)
+}
+
+def main(): Void = {
+    let baseRec = Rec { a: 1, b: 2, tag: "ok" };
+    let genericUpd = Pair { ..Pair { fst: 10, snd: "hi" }, snd: "bye", };
+    let extUpd = ExtPt { ..ExtPt { x: intToI32(3), y: intToI32(4) }, y: intToI32(9) };
+    let log1 = cell "";
+    let r1 = updateEvalOrderAndTry(log1, baseRec, false, false);
+    let log2 = cell "";
+    let r2 = updateEvalOrderAndTry(log2, baseRec, false, true);
+    let rSame = sameErrNoAmbig([Ok(4), Ok(5)]);
+    let pipeOk = runPipeline([Rec { a: 0, b: 0, tag: "a" }, Rec { a: 1, b: 0, tag: "b" }, Rec { a: 2, b: 0, tag: "c" }, Rec { a: 6, b: 0, tag: "d" }], 5, 99);
+    let pipeErr = runPipeline([Rec { a: 0, b: 0, tag: "a" }, Rec { a: 99, b: 0, tag: "boom" }, Rec { a: 2, b: 0, tag: "c" }], 5, 99);
+    // Unannotated lambda `?` must not introduce From ambiguity
+    let lam = x -> Ok(x? + 1);
+    let lamVal = match lam(Ok(41)) { Ok(v) -> v, Err(_) -> -1 };
+    let s1 = match r1 {
+        Ok(r) -> intToStr(r.a) + "," + intToStr(r.b) + "," + @log1,
+        Err(_) -> "bad",
+    };
+    let s2 = match r2 {
+        Ok(_) -> "bad",
+        Err(FromCombat(m)) -> m + ":" + @log2,
+        Err(_) -> "other",
+    };
+    let sPipeOk = match pipeOk { Ok(v) -> intToStr(v), Err(_) -> "err" };
+    let sPipeErr = match pipeErr { Err(FromCombat(m)) -> m, _ -> "other" };
+    let sSame = match rSame { Ok(v) -> intToStr(v), Err(_) -> "err" };
+    let sec = mkSecret(in(6));
+    printLn(
+        genericUpd.snd + "|" + intToStr(i32ToInt(extUpd.x)) + "," + intToStr(i32ToInt(extUpd.y))
+        + "|" + s1 + "|" + s2 + "|" + sSame + "|" + sPipeOk + "|" + sPipeErr
+        + "|" + intToStr(lamVal) + "|" + intToStr(getSecret(sec))
+        + "|" + sumAllContainers()
+    )
+}
+EOF
+
+T100_EXPECTED="bye|3,9|10,20,B12|1:B1|9|4|whiff|42|7|3|40|44|30|315|88"
+"$SIDRA_BIN" -O2 --src-root "$T100_DIR/pos_pkg/src" --runtime "$SIDRA_RUNTIME" "$T100_DIR/pos_pkg/src/main.sdr" -o "$T100_DIR/t100_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --src-root "$T100_DIR/pos_pkg/src" --runtime "$SIDRA_RUNTIME" "$T100_DIR/pos_pkg/src/main.sdr" -o "$T100_DIR/t100_dev$EXE_EXT"
+"$SIDRA_BIN" --contracts=check --src-root "$T100_DIR/pos_pkg/src" --runtime "$SIDRA_RUNTIME" "$T100_DIR/pos_pkg/src/main.sdr" -o "$T100_DIR/t100_chk$EXE_EXT"
+assert_eq "t100_ergonomics_native_o2" "$T100_EXPECTED" "$("$T100_DIR/t100_o2$EXE_EXT")"
+assert_eq "t100_ergonomics_native_dev" "$T100_EXPECTED" "$("$T100_DIR/t100_dev$EXE_EXT")"
+assert_eq "t100_ergonomics_native_contracts_check" "$T100_EXPECTED" "$("$T100_DIR/t100_chk$EXE_EXT")"
+assert_eq "t100_ergonomics_eval" "$T100_EXPECTED" "$("$SIDRA_BIN" eval --src-root "$T100_DIR/pos_pkg/src" - < "$T100_DIR/pos_pkg/src/main.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --src-root "$T100_DIR/pos_pkg/src" --target js "$T100_DIR/pos_pkg/src/main.sdr" -o "$T100_DIR/t100_js.mjs"
+    assert_eq "t100_ergonomics_js" "$T100_EXPECTED" "$(node "$T100_DIR/t100_js.mjs")"
+    "$SIDRA_BIN" --src-root "$T100_DIR/pos_pkg/src" --target wasm-gc "$T100_DIR/pos_pkg/src/main.sdr" -o "$T100_DIR/t100_wgc.wasm"
+    assert_eq "t100_ergonomics_wasmgc" "$T100_EXPECTED" "$(node "$T100_DIR/t100_wgc.mjs")"
+fi
+
+# 100b. Script-mode `?` inside `for` loop (both Result & Option fallback) + eval + fmt --check + repl
+cat > "$T100_DIR/t100_script_opt.sdr" << 'EOF'
+use std.str.intToStr
+let sum = cell 0
+for x in [Some(3), Some(4), Some(5)] {
+    let v = x?;
+    if (v == 4) continue;
+    sum <- @sum + v
+}
+printLn(intToStr(@sum))
+EOF
+assert_eq "t100_script_for_opt_eval" "8" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/t100_script_opt.sdr")"
+
+"$SIDRA_BIN" fmt --write "$T100_DIR/pos_pkg/src/main.sdr"
+"$SIDRA_BIN" fmt --check "$T100_DIR/pos_pkg/src/main.sdr"
+"$SIDRA_BIN" check --src-root "$T100_DIR/pos_pkg/src" "$T100_DIR/pos_pkg/src/main.sdr" >/dev/null
+cat > "$T100_DIR/t100_fmt_in.sdr" << 'EOF'
+use std.str.intToStr
+def in(x: Int): Int = x * 2
+def main(): Void = {
+    for x in ([1, 2, 3]) {
+        if (in(x) == 4) continue;
+        if (in(x) == 6) break;
+        printLn(intToStr(x))
+    }
+}
+EOF
+"$SIDRA_BIN" fmt --write "$T100_DIR/t100_fmt_in.sdr"
+"$SIDRA_BIN" fmt --check "$T100_DIR/t100_fmt_in.sdr"
+"$SIDRA_BIN" check "$T100_DIR/t100_fmt_in.sdr" >/dev/null
+python3 - "$T100_DIR/t100_fmt_in.sdr" << 'PYEOF'
+import sys
+txt = open(sys.argv[1]).read()
+assert "for x in ([1, 2, 3])" in txt, f"expected space after `for x in`: {txt!r}"
+assert "in(x)" in txt, f"expected no space in call `in(x)`: {txt!r}"
+PYEOF
+
+T100_HOME="$T100_DIR/home"
+mkdir -p "$T100_HOME"
+T100_REPL_OUT="$(printf 'data Pt { x: Int, y: Int }\nlet p = Pt { x: 1, y: 2 }\nPt { ..p, x: 9 }\nlet s = cell 0\nfor k in [1, 2, 3, 4] { if (k == 2) continue; if (k == 4) break; s <- @s + k }\n@s\n:q\n' | HOME="$T100_HOME" "$SIDRA_BIN" repl --no-project 2>&1)"
+for expect in "=> Pt { x: 9, y: 2 } : Pt" "=> 4 : Int"; do
+    if ! printf '%s' "$T100_REPL_OUT" | grep -Fq "$expect"; then
+        echo "FAIL [t100_repl]: missing '$expect' in:\n$T100_REPL_OUT" >&2
+        exit 1
+    fi
+done
+
+# 100c. Negative compile_fail suite covering all constraints
+t100_compile_fails() {
+    name="$1"
+    src_file="$2"
+    if "$SIDRA_BIN" -o "$TMP_DIR/bad_out" "$src_file" >/dev/null 2>&1; then
+        echo "FAIL [$name]: compiler unexpectedly accepted invalid program ($src_file)" >&2
+        exit 1
+    fi
+}
+
+# (1) Multi-variant sum type record update rejected
+cat > "$T100_DIR/bad_sum_update.sdr" << 'EOF'
+data Shape { Circle { r: Int }, Rect { w: Int, h: Int } }
+def main(): Void = {
+    let s = Circle { r: 3 };
+    let _ = Circle { ..s, r: 4 };
+    ()
+}
+EOF
+t100_compile_fails "erg_reject_sum_record_update" "$T100_DIR/bad_sum_update.sdr"
+
+# (2) Cross-module `pub opaque data` record update rejected
+cat > "$T100_DIR/bad_opaque_update.sdr" << 'EOF'
+use types.{Secret, mkSecret}
+def main(): Void = {
+    let s = mkSecret(1);
+    let _ = Secret { ..s, val: 2 };
+    ()
+}
+EOF
+if "$SIDRA_BIN" --src-root "$T100_DIR/pos_pkg/src" -o "$TMP_DIR/bad_out" "$T100_DIR/bad_opaque_update.sdr" >/dev/null 2>&1; then
+    echo "FAIL [erg_reject_opaque_record_update]: expected failure" >&2; exit 1
+fi
+
+# (3) Tuple struct record update rejected
+cat > "$T100_DIR/bad_tuple_update.sdr" << 'EOF'
+data Wrap(Int)
+def main(): Void = {
+    let w = Wrap(1);
+    let _ = Wrap { ..w, x: 2 };
+    ()
+}
+EOF
+t100_compile_fails "erg_reject_tuple_record_update" "$T100_DIR/bad_tuple_update.sdr"
+
+# (4) Rust-style trailing `..base` & empty `Rec { ..base }` rejected with hints
+cat > "$T100_DIR/bad_trailing_update.sdr" << 'EOF'
+data Pt { x: Int, y: Int }
+def main(): Void = { let p = Pt { x: 1, y: 2 }; let _ = Pt { x: 3, ..p }; () }
+EOF
+if "$SIDRA_BIN" check "$T100_DIR/bad_trailing_update.sdr" >/dev/null 2>&1; then
+    echo "FAIL [erg_reject_trailing_dotdot]: expected failure" >&2; exit 1
+fi
+cat > "$T100_DIR/bad_empty_update.sdr" << 'EOF'
+data Pt { x: Int, y: Int }
+def main(): Void = { let p = Pt { x: 1, y: 2 }; let _ = Pt { ..p }; () }
+EOF
+if "$SIDRA_BIN" check "$T100_DIR/bad_empty_update.sdr" >/dev/null 2>&1; then
+    echo "FAIL [erg_reject_empty_dotdot]: expected failure" >&2; exit 1
+fi
+
+# (5) Unknown & duplicate field in record update rejected
+cat > "$T100_DIR/bad_unknown_field_update.sdr" << 'EOF'
+data Pt { x: Int, y: Int }
+def main(): Void = { let p = Pt { x: 1, y: 2 }; let _ = Pt { ..p, z: 3 }; () }
+EOF
+t100_compile_fails "erg_reject_unknown_field_update" "$T100_DIR/bad_unknown_field_update.sdr"
+cat > "$T100_DIR/bad_dup_field_update.sdr" << 'EOF'
+data Pt { x: Int, y: Int }
+def main(): Void = { let p = Pt { x: 1, y: 2 }; let _ = Pt { ..p, x: 3, x: 4 }; () }
+EOF
+t100_compile_fails "erg_reject_dup_field_update" "$T100_DIR/bad_dup_field_update.sdr"
+
+# (6) Missing `From E1 E2` instance rejected with `From` error + hint
+cat > "$T100_DIR/bad_missing_from.sdr" << 'EOF'
+data E1 { A }
+data E2 { B }
+def step(): Result Int E1 = Err(A)
+def run(): Result Int E2 = { let x = step()?; Ok(x) }
+def main(): Void = ()
+EOF
+BAD_FROM_ERR="$("$SIDRA_BIN" check "$T100_DIR/bad_missing_from.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" check "$T100_DIR/bad_missing_from.sdr" >/dev/null 2>&1 || ! printf '%s' "$BAD_FROM_ERR" | grep -q "instance From"; then
+    echo "FAIL [erg_reject_missing_from]: expected From hint error, got: $BAD_FROM_ERR" >&2; exit 1
+fi
+
+# (7) Overlapping `From` instance still rejected
+cat > "$T100_DIR/bad_overlap_from.sdr" << 'EOF'
+data E1 { A }
+instance From E1 E1 { def from(x: E1): E1 = x }
+def main(): Void = ()
+EOF
+t100_compile_fails "erg_reject_overlap_from" "$T100_DIR/bad_overlap_from.sdr"
+
+# (8) Refutable `for` pattern & unsupported iterable rejected
+cat > "$T100_DIR/bad_refutable_for.sdr" << 'EOF'
+def main(): Void = {
+    for Some(x) in [Some(1), None] { println(intToStr(x)) }
+}
+EOF
+t100_compile_fails "erg_reject_refutable_for" "$T100_DIR/bad_refutable_for.sdr"
+cat > "$T100_DIR/bad_noniter_for.sdr" << 'EOF'
+def main(): Void = { for x in 42 { () } }
+EOF
+t100_compile_fails "erg_reject_non_iterable_for" "$T100_DIR/bad_noniter_for.sdr"
+
+# (9) `break` & `continue` outside loop, across lambda boundary, and inside assert/contract rejected
+cat > "$T100_DIR/bad_break_outside.sdr" << 'EOF'
+def main(): Void = break
+EOF
+t100_compile_fails "erg_reject_break_outside" "$T100_DIR/bad_break_outside.sdr"
+cat > "$T100_DIR/bad_continue_outside.sdr" << 'EOF'
+def main(): Void = continue
+EOF
+t100_compile_fails "erg_reject_continue_outside" "$T100_DIR/bad_continue_outside.sdr"
+cat > "$T100_DIR/bad_break_lambda.sdr" << 'EOF'
+def apply(f: () -> Void): Void = f()
+def main(): Void = for x in [1, 2] { apply(() -> break) }
+EOF
+t100_compile_fails "erg_reject_break_across_lambda" "$T100_DIR/bad_break_lambda.sdr"
+cat > "$T100_DIR/bad_continue_lambda.sdr" << 'EOF'
+def apply(f: () -> Void): Void = f()
+def main(): Void = while (true) { apply(() -> continue) }
+EOF
+t100_compile_fails "erg_reject_continue_across_lambda" "$T100_DIR/bad_continue_lambda.sdr"
+cat > "$T100_DIR/bad_break_assert.sdr" << 'EOF'
+def main(): Void = for x in [1, 2] { assert({ break; x > 0 }) }
+EOF
+t100_compile_fails "erg_reject_break_in_assert" "$T100_DIR/bad_break_assert.sdr"
+cat > "$T100_DIR/bad_continue_inv.sdr" << 'EOF'
+def main(): Void = {
+    let i = cell 0;
+    while (@i < 2) invariant ({ continue; @i >= 0 }) { i <- @i + 1 }
+}
+EOF
+t100_compile_fails "erg_reject_continue_in_invariant" "$T100_DIR/bad_continue_inv.sdr"
+
+echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

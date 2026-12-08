@@ -36,7 +36,7 @@ Sidra (`.sdr`) is a statically typed, Hindley-Milner functional-imperative langu
 | ❌ Habit from Rust / OCaml / Haskell / Swift | ✅ Correct Sidra Syntax |
 | --- | --- |
 | `let mut x = 0; x = x + 1` | `let x = cell 0; x <- @x + 1` (`cell` is a prefix keyword; `cellNew`/`cellGet`/`cellSet` are deprecated) |
-| `let x = 1 in x + 1` | `{ let x = 1; x + 1 }` (`let ... in` is removed; `in` is a normal identifier) |
+| `let x = 1 in x + 1` | `{ let x = 1; x + 1 }` (`let ... in` is removed; `in` is a contextual keyword only after `for <pat>` and remains a normal identifier elsewhere) |
 | `fn add(a: Int, b: Int) -> Int { a + b }` | `def add(a: Int, b: Int): Int = a + b` |
 | `if x > 0 { 1 } else { 0 }` | `if (x > 0) { 1 } else { 0 }` (parens around condition required) |
 | `if (cond) { 42 }` (value without `else`) | `if (cond) { doThing() }` omits `else` only for `Void` bodies (desugars to `else ()`); non-`Void` branches require `else` |
@@ -48,7 +48,9 @@ Sidra (`.sdr`) is a statically typed, Hindley-Milner functional-imperative langu
 | `x :: xs` / `[]` | `Cons(x, xs)` / `Nil` (list literals `[1, 2, 3]` work; empty is `Nil` or `[]`) |
 | Trailing `;` on final block expression `{ a; b; }` | `{ a; b }` (`;` separates statements; last item in `{ ... }` must be an expression with no trailing `;`) |
 | Creating `mod.sdr` or `mod foo;` boilerplate | Path-as-module: just write `use foo.bar.{baz}` and place `foo/bar.sdr` |
-| `return Err(e)` | Early return only via `?` on `Result` or `Option`; otherwise `if`/`match` expressions |
+| `return Err(e)` | Early return only via `?` on `Result` (with automatic `From` conversion when error types differ) or `Option`; otherwise `if`/`match` expressions |
+| `User { name: "A", ..base }` (trailing `..base`) or `User { ..base }` | `User { ..base, name: "A" }` (`..base` must appear first, with at least one overridden field) |
+| `for x in xs` modifying outer variable directly (`for (x) in ...` or assuming `in` is reserved) | `for x in xs { ... }` or `for (k, v) in pairs { ... }` over `List`, `Vec`, `MutArray`, `ImmArray`, or `Bytes` (`break`/`continue` work in `for` and `while`, not across lambdas; `in` is contextual) |
 | `Array a` | `MutArray a` (`arrayNew`, `arrayGet`, `arraySet`, `arrayLen`, `arrayFreeze`) or `ImmArray a` |
 | `open foo.bar` | `use foo.bar.*` (`open` was removed) |
 | `ptrNull()` / `ptrIsNull(p)` / `ptrOffset(null, addr)` | `Ptr` is strictly non-null (`ptrNull`/`ptrIsNull` do not exist); use `Option Ptr` (zero-cost C `void*` null niche: `None` = `NULL`) or `sys.ffi.ptrFromInt(addr)` (`Int -> Option Ptr`) |
@@ -120,11 +122,12 @@ def sumTo(n: Int): Int = {
 }
 ```
 - `Cell` syntax: `cell` is a prefix keyword (`cell e`, `cell(e)`, `cell (e)` all construct a `Cell` with unary argument precedence), `@c` reads, and `c <- e` writes; all three desugar to unshadowable internal builtins and preserve exact `Cell a` types, `Send` checks, escape-analysis stack allocation, and `old(@c)` contracts. Legacy `cellNew`/`cellGet`/`cellSet` are deprecated.
-- `let` bindings live exclusively inside `{ ... }` blocks (`{ let x = v; body }`); `let ... in` is removed and `in` is a regular identifier. Tuple `data` deriving goes after `(...)` (`data Pipe(Int) : Eq`), while brace `data` deriving goes before `{` (`data User : Eq { ... }`).
+- `for` loops & `break` / `continue`: `for <pat> in <expr> { ... }` iterates in the current function frame over `List a`, `Vec a`, `MutArray a`, `ImmArray a`, and `Bytes` (byte `Int` elements) using irrefutable patterns (`x`, `_`, `(k, v)`, `Point { x, y }`). The expression evaluates to `Void`, and `in` is a contextual keyword (only recognized after `for <pat>`, remaining a valid identifier elsewhere). `break` and `continue` target the innermost `for` or `while` loop (in `for`, `continue` always advances the iterator/index), support `?` inside loop bodies, and are rejected outside loops, across lambda boundaries, and inside `assert`/`assume`/contract clauses.
+- `let` bindings live exclusively inside `{ ... }` blocks (`{ let x = v; body }`); `let ... in` is removed (`in` is only contextual after `for <pat>`). Tuple `data` deriving goes after `(...)` (`data Pipe(Int) : Eq`), while brace `data` deriving goes before `{` (`data User : Eq { ... }`).
 - Destructuring `let`: `let (a, b) = pair;` and `let Point { x, y } = p;`.
 - Irrefutable parameter patterns in `def`, `instance`/`concept` methods, `extern` exports, and lambdas: `def getUser(Path(uid): Path Int, Json(body): Json CreateUserReq): ...`, `def norm(Point { x, y }: Point): Float = ...`, `def swap((a, b): (Int, String)): (String, Int) = (b, a)` (supports `_` wildcards and nested single-constructor patterns; refutable patterns such as multi-constructor ADTs or non-unit literals are rejected at compile time).
 - Lambdas: `(x, y) -> x + y`, `(x: Int) -> x + 1`, `((a, b)) -> a + b`, or unparenthesized single-arg `x -> x + 1`.
-- `?` operator: unwraps `Ok(v)` (or early-returns `Err(e)`) inside a function returning `Result _ E`, and unwraps `Some(v)` (or early-returns `None`) inside a function returning `Option _` (preserving strict left-to-right argument and source-written record-field evaluation order, including inside `match` guards; rejected inside `assert(...)`, `assume(...)`, and contract clauses).
+- `?` operator: unwraps `Ok(v)` (or early-returns `Err(e)`) inside a function returning `Result _ E2`, and unwraps `Some(v)` (or early-returns `None`) inside a function returning `Option _` (preserving strict left-to-right evaluation order, including inside `for`/`while` loops and `match` guards; rejected inside `assert(...)`, `assume(...)`, and contract clauses). When `e : Result T E1` has `E1 != E2`, `?` automatically converts via the prelude-visible `From E1 E2` concept (`Err(from(err))`, with `instance From a a` included by default and zero-overhead identity unification when error types match or remain unconstrained).
 - Pattern guards: `Some(x) if (x > 0) -> x`.
 
 ### Algebraic Data Types, Records & Generic Deriving
@@ -170,7 +173,7 @@ instance Eq User
 // Type alias
 pub type StrPair = (String, String)
 ```
-- Field access: `p.x` (resolved statically by type).
+- Field access & record update: `p.x` (resolved statically by type). Single-constructor named-field records (including generic records and `extern data` C structs, excluding cross-module `pub opaque data`) support functional update with `..base` first and at least one overridden field: `Point { ..p, x: 2.0 }` (`base` is evaluated strictly once, then overrides left to right).
 - Pattern matching is checked for exhaustiveness (Maranget algorithm).
 - **Transparent Value Unboxing, Pointer Niches & Pure Enum Unboxing**: Non-recursive single-constructor structs (`<= 64B`), `Option a` (`<= 48B`), small non-recursive sum types such as `Result a e` (`2..4` variants, `<= 32B`), and pure nullary enums (`2..256` payload-free variants -> unboxed `{ i32 }`, 4B `noscan` array stride) unbox transparently into SSA registers and flat array/struct slots with zero `gc_alloc` overhead while preserving exact generational GC pointer masks. Two-variant nullary+single-pointer ADTs (`Option T` and custom equivalents) over `String`, `AtomicInt`, `ForeignPtr`, closures, `Cell`/`MutArray`/`ImmArray`/`MVar`/`Chan`/`Task`/`Actor`, or boxed ADTs use a single-word pointer niche with misaligned sentinel `0x1` (keeping `Some(null)` from zeroed slots distinct from `None`, and nested `Option (Option T)` tagged `{ i32, ptr }`). `Ptr` is strictly non-null (`ptrNull`/`ptrIsNull` are removed); `Option Ptr` uses the `NULL` (`0x0`) pointer niche (`ptr` in LLVM IR and C ABI `void*`, where `None` is `NULL` and `Some(p)` is a non-null `Ptr`), so `extern def` C FFI signatures pass and return `Option Ptr` directly. Stable C ABI guarantees apply only to C FFI types (primitives, `Ptr`, `Option Ptr`, `ScopedPtr`, `ForeignPtr`, `String`, `GCHandle`, `CFnPtr`, `extern data`, and 1-field transparent newtypes over them); non-`extern data` Sidra ADTs and `MutArray` use compiler-chosen internal layouts. Use `sys.ffi.ptrFromInt(addr: Int): Option Ptr` for integer-to-pointer conversion and `foreignPtrBorrowed(p: Ptr): ForeignPtr` for unowned foreign views (without a finalizer); under `--contracts=check`, null `Ptr` values forged by untrusted C `extern`s trap at runtime on non-zero pointer offsets, dereferences, copies, `ptrToInt`, and null-niche construction.
 

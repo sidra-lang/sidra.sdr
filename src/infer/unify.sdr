@@ -17,15 +17,15 @@ use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     isModeVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen,
     materializeFreshVarsInType, materializeFreshVarsInConstraints,
-    extractLabelTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, assocLookup, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType,
+    extractLabelTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, assocLookup, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType, typesEqual,
     ConstraintSpec, MkConstraint, FunDep, MkFunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeConstraints,
     VarDecl, MkVarDecl,
     MatchArm, MkMatchArm, EnsuresClause, MkEnsuresClause, MkFnContract,
     Form, MkForm,
-    ExTuple, ExStructInit, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry,
+    ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
+    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExMatch, ExField, ExTry,
     ExContract, ExLoopContract,
     Def,
     Plate, anyChild, mapChildren
@@ -366,6 +366,8 @@ pub data InferCtx {
         touchedSkipDefsRev: Cell (List String),
         unannTracker: Cell (Option UnannFtvTracker),
         pendingWarnsRev: Option (Cell (List PendingWarn)),
+        inLoop: Cell Bool,
+        inContract: Cell Bool,
     },
 }
 
@@ -831,9 +833,30 @@ pub def zonkForm(subst: TySubst, f: Form): Form = {
     let nnode = match f.node {
         ExTuple(es) -> ExTuple(zonkFormList(subst, es)),
         ExStructInit(nm, fs) -> ExStructInit(nm, listMap(fs, entry -> { let (k, e) = entry; (k, zonkForm(subst, e)) })),
+        ExStructUpdate(nm, base, fs) -> ExStructUpdate(nm, zonkForm(subst, base), listMap(fs, entry -> { let (k, e) = entry; (k, zonkForm(subst, e)) })),
         ExList(es) -> ExList(zonkFormList(subst, es)),
         ExBlock(es) -> ExBlock(zonkFormList(subst, es)),
-        ExApply(fnF, args) -> ExApply(zonkForm(subst, fnF), zonkFormList(subst, args)),
+        ExApply(fnF, args) -> {
+            let zFn = zonkForm(subst, fnF);
+            let zArgs = zonkFormList(subst, args);
+            match (zFn.node, zArgs) {
+                (ExVar("$gs$try_err"), Cons(arg0, Nil)) -> {
+                    let argTy = zonkType(subst, schemeBody(arg0.ty));
+                    let resTy = zonkType(subst, schemeBody(f.ty));
+                    if (typesEqual(argTy, resTy)) arg0.node
+                    else {
+                        let fromFn = MkForm {
+                            pos: zFn.pos,
+                            ty: ScmMono(TyArr(TyCon("$Shared"), [argTy], resTy)),
+                            annot: None,
+                            node: ExVar("std.result.from"),
+                        };
+                        ExApply(fromFn, [arg0])
+                    }
+                },
+                _ -> ExApply(zFn, zArgs),
+            }
+        },
         ExAbs(ps, rt, body) -> ExAbs(
             listMap(ps, (vd: VarDecl) -> MkVarDecl { vname: vd.vname, vscm: zonkScheme(subst, vd.vscm) }),
             mapOption(rt, t -> zonkType(subst, t)),
@@ -845,6 +868,8 @@ pub def zonkForm(subst: TySubst, f: Form): Form = {
             ExLet(MkVarDecl { vname: vd.vname, vscm: zonkScheme(subst, vd.vscm) }, zonkForm(subst, val), zonkForm(subst, body)),
         ExIf(c, t, e) -> ExIf(zonkForm(subst, c), zonkForm(subst, t), zonkForm(subst, e)),
         ExWhile(c, b) -> ExWhile(zonkForm(subst, c), zonkForm(subst, b)),
+        ExFor(pat, iter, b, stopOpt) ->
+            ExFor(pat, zonkForm(subst, iter), zonkForm(subst, b), mapOption(stopOpt, sc -> zonkForm(subst, sc))),
         ExMatch(s, arms) -> ExMatch(zonkForm(subst, s), listMap(arms, (a: MatchArm) ->
             MkMatchArm { pat: a.pat, guard: mapOption(a.guard, g -> zonkForm(subst, g)), body: zonkForm(subst, a.body) }
         )),
@@ -2025,6 +2050,8 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         touchedSkipDefsRev: cell Nil,
         unannTracker: cell None,
         pendingWarnsRev: None,
+        inLoop: cell false,
+        inContract: cell false,
     };
     let kStarNames = ["Int", "Int32", "Int64", "Float", "Float32", "Char", "String", "Bool", "Void", "Ptr", "ForeignPtr", "ScopedPtr", "AtomicInt", "$Local", "$Shared", "$Scoped"];
     forEach(kStarNames, n -> mapInsert(ctx.tyConKinds, n, KStar));
@@ -2065,6 +2092,7 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
     registerMarkerConcept(ctx, "SendIf", ["m", "a"], [KStar, KStar]);
     registerMarkerConcept(ctx, "NoScoped", ["a"], [KStar]);
     registerMarkerConcept(ctx, "$builtin.KnownLabel", ["l"], [KStar]);
+    registerMarkerConcept(ctx, "$builtin.TryFrom", ["a", "b"], [KStar, KStar]);
 
     // Default `List a { Nil, Cons(a, List a) }`
     let listTy = TyComp(TyCon("List"), tvA);
@@ -2113,6 +2141,8 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
         touchedSkipDefsRev: cell Nil,
         unannTracker: cell None,
         pendingWarnsRev: None,
+        inLoop: cell false,
+        inContract: cell false,
     }
 
 pub def cloneInferCtxForPass6Retry(
@@ -2154,6 +2184,8 @@ pub def cloneInferCtxForPass6Retry(
         touchedSkipDefsRev: cell Nil,
         unannTracker: cell None,
         pendingWarnsRev: None,
+        inLoop: cell false,
+        inContract: cell false,
     }
 
 def mapStrToEntries(m: Map String a): List (String, a) = {
@@ -2313,6 +2345,8 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, Map String Scheme
         touchedSkipDefsRev: cell Nil,
         unannTracker: cell None,
         pendingWarnsRev: Some(cell Nil),
+        inLoop: cell false,
+        inContract: cell false,
     };
     (ctx, baseMap)
 }

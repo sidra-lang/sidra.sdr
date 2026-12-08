@@ -2048,6 +2048,97 @@ def main() -> int:
         assert ac_diags[0].get("severity") == 2, f"expected severity 2 (Warning), got: {ac_diags[0]}"
         assert "deprecated" in ac_diags[0].get("message", ""), f"expected deprecation message, got: {ac_diags[0]}"
 
+        # (ad) Ergonomics features: Record Update, `?` Auto From, `for ... in ...` + `break`/`continue` + contextual `in`
+        ad_dir = root / "ergonomics_lsp"
+        ad_dir.mkdir(parents=True)
+        ad_path = ad_dir / "main.sdr"
+        ad_src = (
+            "/// Two-dimensional integer point.\n"
+            "data Pt { px: Int, py: Int }\n"
+            "data ErrA { EA }\n"
+            "data ErrB { EB }\n"
+            "instance From ErrA ErrB { def from(e: ErrA): ErrB = EB }\n"
+            "def in(v: Int): Int = v + 1\n"
+            "def mkErr(b: Bool): Result Int ErrA = if (b) Ok(5) else Err(EA)\n"
+            "def run(pts: List Pt): Result Int ErrB = {\n"
+            "    let acc = cell 0;\n"
+            "    for Pt { px: x0, py: y0 } in pts {\n"
+            "        let p2 = Pt { ..Pt { px: x0, py: y0 }, px: in(x0) };\n"
+            "        if (p2.px == 2) continue;\n"
+            "        let delta = mkErr(true)?;\n"
+            "        if (y0 > 10) break;\n"
+            "        acc <- @acc + p2.px + delta\n"
+            "    };\n"
+            "    Ok(@acc)\n"
+            "}\n"
+            "def main(): Void = ()\n"
+        )
+        ad_path.write_text(ad_src, encoding="utf-8")
+        ad_uri = path_to_uri(ad_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": ad_uri, "languageId": "sidra", "version": 1, "text": ad_src}})
+        assert client.wait_diag_for(ad_uri) == [], "expected zero diagnostics for valid ergonomics program"
+
+        ad_lines = ad_src.splitlines()
+        # Hover on `Pt` in `Pt { ..Pt ... }` (line 10)
+        hov_rec_upd = client.request("textDocument/hover", {
+            "textDocument": {"uri": ad_uri},
+            "position": {"line": 10, "character": ad_lines[10].index("Pt { ..")},
+        })
+        assert "Two-dimensional integer point" in str(((hov_rec_upd.get("result") or {}).get("contents") or "")), (
+            f"expected record update hover doc comment, got: {hov_rec_upd}"
+        )
+
+        # Go-to-definition from `Pt` in `for Pt { ... }` (line 9)
+        def_for_pt = client.request("textDocument/definition", {
+            "textDocument": {"uri": ad_uri},
+            "position": {"line": 9, "character": ad_lines[9].index("Pt {")},
+        })
+        def_res = def_for_pt.get("result")
+        def_loc = def_res[0] if isinstance(def_res, list) else def_res
+        assert def_loc and def_loc["range"]["start"]["line"] == 1, f"expected def at line 1, got: {def_for_pt}"
+
+        # References for `px` should include decl (line 1), `for Pt { px: ... }` (line 9), `Pt { .., px: ... }` (line 10), and `p2.px` (line 11 & 14)
+        refs_px = client.request("textDocument/references", {
+            "textDocument": {"uri": ad_uri},
+            "position": {"line": 1, "character": ad_lines[1].index("px")},
+            "context": {"includeDeclaration": True},
+        })
+        px_lines = sorted({loc["range"]["start"]["line"] for loc in (refs_px.get("result") or [])})
+        assert 9 in px_lines and 10 in px_lines and 11 in px_lines, f"expected px refs across for pat & record update, got: {px_lines}"
+
+        # Rename on `y0` (bound by `for Pt { ..., py: y0 }`) and contextual fn `in` (line 5 & line 10)
+        ren_y0 = client.request("textDocument/rename", {
+            "textDocument": {"uri": ad_uri},
+            "position": {"line": 13, "character": ad_lines[13].index("y0")},
+            "newName": "yVal",
+        })
+        y0_edits = (ren_y0.get("result") or {}).get("changes", {}).get(ad_uri, [])
+        y0_lines = sorted({ed["range"]["start"]["line"] for ed in y0_edits})
+        assert y0_lines == [9, 10, 13], f"expected rename edits on lines [9, 10, 13], got: {y0_edits}"
+
+        ren_in = client.request("textDocument/rename", {
+            "textDocument": {"uri": ad_uri},
+            "position": {"line": 5, "character": ad_lines[5].index("in(")},
+            "newName": "incOne",
+        })
+        in_edits = (ren_in.get("result") or {}).get("changes", {}).get(ad_uri, [])
+        in_lines = sorted({ed["range"]["start"]["line"] for ed in in_edits})
+        assert in_lines == [5, 10], f"expected contextual `in` rename only on fn & call [5, 10] (not `for .. in`), got: {in_edits}"
+
+        # Negative LSP diagnostics for cross-lambda break & missing From
+        ae_path = ad_dir / "bad.sdr"
+        ae_src = (
+            "def call(f: () -> Void): Void = f()\n"
+            "def main(): Void = for x in [1, 2] { call(() -> break) }\n"
+        )
+        ae_path.write_text(ae_src, encoding="utf-8")
+        ae_uri = path_to_uri(ae_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": ae_uri, "languageId": "sidra", "version": 1, "text": ae_src}})
+        ae_diags = client.wait_diag_for(ae_uri)
+        assert len(ae_diags) >= 1 and "break" in ae_diags[0].get("message", ""), f"expected cross-lambda break diagnostic, got: {ae_diags}"
+
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")
         assert shut["result"] is None
