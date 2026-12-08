@@ -2565,7 +2565,6 @@ data NativeTrmcCtx {
         ntcPlan: TrmcPlan,
         ntcPayloadBaseOff: Int,
         ntcUniformHoleOff: Option Int,
-        ntcAllowTail: Bool,
         ntcHeadSlot: String,
         ntcPrevSlot: String,
         ntcHoleOffSlot: Option String,
@@ -2614,6 +2613,41 @@ def computeTrmcRelativeFieldOff(fieldTys: List Type, targetIdx: Int, ptrSize: In
     @found
 }
 
+// Conservatively detect whether any base return position in a TRMC function ends in a
+// non-self Sidra call or indirect closure call. In Native LLVM `-O2`, SimplifyCFG can hoist
+// identical calls out of `if (prev == null) tail call else call + patch`, dropping `tail` and
+// regressing mutual/indirect tail-call stack safety (`left -> right -> left`).
+def trmcBaseHasExternalTailCallLast(mctx: ModEmitCtx, plan: TrmcPlan, es: List TaggedTerm): Bool = match es {
+    Nil -> false,
+    Cons(last, Nil) -> trmcBaseHasExternalTailCall(mctx, plan, last),
+    Cons(_, rest) -> trmcBaseHasExternalTailCallLast(mctx, plan, rest),
+}
+
+def trmcBaseHasExternalTailCall(mctx: ModEmitCtx, plan: TrmcPlan, tm: TaggedTerm): Bool = match tm.tnode {
+    TmBlock(es) -> trmcBaseHasExternalTailCallLast(mctx, plan, es),
+    TmLet(vd, _, body) ->
+        match tryMatchTrmcLetCtor(plan.tpFnName, plan.tpParamCount, plan.tpRetTy, plan.tpSkipLets, tm) {
+            Some(_) -> false,
+            None ->
+                if (mapContains(plan.tpSkipLets, vd.vname)) false
+                else trmcBaseHasExternalTailCall(mctx, plan, body),
+        },
+    TmMakeCls(_, _, body) -> trmcBaseHasExternalTailCall(mctx, plan, body),
+    TmIf(_, t, e) ->
+        trmcBaseHasExternalTailCall(mctx, plan, t) || trmcBaseHasExternalTailCall(mctx, plan, e),
+    TmMatch(_, arms) ->
+        any(arms, (arm: CoreArm) -> trmcBaseHasExternalTailCall(mctx, plan, arm.caBody)),
+    TmMakeData(_, _, _, _, _) -> false,
+    TmApplyCls(_, _) -> true,
+    TmApplyDir(vd, args) ->
+        if (vd.vname == plan.tpFnName && listLen(args) == plan.tpParamCount) false
+        else !strStartsWith(vd.vname, "__sdr_")
+            && !strStartsWith(vd.vname, "$gs$")
+            && !mapContains(mctx.mcExterns, vd.vname)
+            && mapContains(mctx.mcFns, vd.vname),
+    _ -> false,
+}
+
 def tryPlanNativeTrmc(mctx: ModEmitCtx, fd: FunDef): Option NativeTrmcPlan =
     if (isFreestandingMode()
         || fnHasStackAlloc(mctx.mcEscape, fd.fnName)
@@ -2627,7 +2661,7 @@ def tryPlanNativeTrmc(mctx: ModEmitCtx, fd: FunDef): Option NativeTrmcPlan =
                     Some(_) -> false,
                     None -> !isCStructType(plan.tpRetTy) && isGcPointerType(plan.tpRetTy),
                 };
-                if (!isBoxed) None
+                if (!isBoxed || trmcBaseHasExternalTailCall(mctx, plan, fd.fnBody)) None
                 else {
                     let payloadBaseOff = match nullableBoxedAdtSpec(plan.tpRetTy) {
                         Some(_) -> 0,
@@ -3029,102 +3063,6 @@ def emitTrmcTail(
         let argVals = listMap(args, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
         emitTrmcStoreParamsAndLoop(fctx, tctx, argVals)
     },
-    TmApplyDir(vd, args) if (tctx.ntcAllowTail && !@fctx.fcHasAllocaAddr
-        && !strStartsWith(vd.vname, "__sdr_")
-        && !strStartsWith(vd.vname, "$gs$")
-        && !mapContains(mctx.mcExterns, vd.vname)
-        && mapContains(mctx.mcFns, vd.vname)
-        && !isBuiltinHashStringFastCall(mctx, vd.vname, args, schemeBody(tm.tscm))) -> {
-        let calleeName = vd.vname;
-        let isIoFn =
-            calleeName == "printLn" || calleeName == "putNumber"
-            || calleeName == "putChar" || calleeName == "putFloat" || calleeName == "putF32"
-            || calleeName == "panic";
-        let fnRetTy = match mapGet(mctx.mcFns, calleeName) {
-            Some(targetFd) -> match schemeBody(targetFd.fnScm) {
-                TyArr(_, _, r) -> r,
-                _ -> schemeBody(tm.tscm),
-            },
-            None -> schemeBody(tm.tscm),
-        };
-        if (isIoFn || getFnRetLlvmType(fnRetTy) != "ptr") {
-            let baseVal = genExpr(mctx, fctx, tm, locals, false);
-            emitTrmcBaseReturn(fctx, tctx, baseVal)
-        } else {
-            let argValsRev = cell Nil;
-            let argTysRev = cell Nil;
-            forEach(args, (a: TaggedTerm) -> {
-                argValsRev <- Cons(genExpr(mctx, fctx, a, locals, false), @argValsRev);
-                argTysRev <- Cons(getValLlvmType(schemeBody(a.tscm)), @argTysRev)
-            });
-            let allTys = listRev(Cons("ptr", @argTysRev));
-            let envArg = regionCallEnvironment(mctx, fctx, calleeName);
-            let allVals = listRev(Cons(envArg, @argValsRev));
-            let typedArgsStr = formatTypedArgs(allTys, allVals);
-            let targetSym = sidraFnSym(mctx, calleeName);
-            let prevCur = emitLoad(fctx, "ptr", tctx.ntcPrevSlot);
-            let isFirst = emitAssign(fctx, "icmp eq ptr " + prevCur + ", null");
-            let tcBlk = appendBlock(fctx, "trmc.tailcall");
-            let cpBlk = appendBlock(fctx, "trmc.callpatch");
-            emitCondBr(fctx, isFirst, tcBlk, cpBlk);
-
-            setInsertBlock(fctx, tcBlk);
-            let tcRes = emitAssign(fctx, "tail call ptr " + targetSym + "(" + typedArgsStr + ")");
-            emitTermLine(fctx, "ret ptr " + tcRes);
-
-            setInsertBlock(fctx, cpBlk);
-            let cpRes = emitAssign(fctx, "call ptr " + targetSym + "(" + typedArgsStr + ")");
-            if (!mctx.mcMultiCgu && mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName)
-                && (isSameCyclicScc(mctx, fctx.fcName, calleeName) || mapContains(@mctx.mcCanReachCallback, calleeName))) {
-                emitGcSafepointPoll(fctx)
-            };
-            emitTrmcPatchPrevHole(fctx, tctx, prevCur, cpRes);
-            let headVal = emitLoad(fctx, "ptr", tctx.ntcHeadSlot);
-            emitTermLine(fctx, "ret ptr " + headVal)
-        }
-    },
-    TmApplyCls(callee, args) if (tctx.ntcAllowTail && !@fctx.fcHasAllocaAddr) -> {
-        let retTy = match schemeBody(callee.tscm) {
-            TyArr(_, _, r) -> r,
-            _ -> schemeBody(tm.tscm),
-        };
-        if (getFnRetLlvmType(retTy) != "ptr") {
-            let baseVal = genExpr(mctx, fctx, tm, locals, false);
-            emitTrmcBaseReturn(fctx, tctx, baseVal)
-        } else {
-            let calleePtr = genExpr(mctx, fctx, callee, locals, false);
-            let argValsRev = cell Nil;
-            let argTysRev = cell Nil;
-            forEach(args, (a: TaggedTerm) -> {
-                argValsRev <- Cons(genExpr(mctx, fctx, a, locals, false), @argValsRev);
-                argTysRev <- Cons(getValLlvmType(schemeBody(a.tscm)), @argTysRev)
-            });
-            let fvsPtr = emitClosureFvsPtr(fctx, calleePtr);
-            let fnEntryPtr = emitClosureFnSlot(fctx, calleePtr);
-            let fnEntry = emitInvariantLoad(fctx, "ptr", fnEntryPtr);
-            let allTys = listRev(Cons("ptr", @argTysRev));
-            let allVals = listRev(Cons(fvsPtr, @argValsRev));
-            let typedArgsStr = formatTypedArgs(allTys, allVals);
-            let prevCur = emitLoad(fctx, "ptr", tctx.ntcPrevSlot);
-            let isFirst = emitAssign(fctx, "icmp eq ptr " + prevCur + ", null");
-            let tcBlk = appendBlock(fctx, "trmc.tailcall");
-            let cpBlk = appendBlock(fctx, "trmc.callpatch");
-            emitCondBr(fctx, isFirst, tcBlk, cpBlk);
-
-            setInsertBlock(fctx, tcBlk);
-            let tcRes = emitAssign(fctx, "tail call ptr " + fnEntry + "(" + typedArgsStr + ")");
-            emitTermLine(fctx, "ret ptr " + tcRes);
-
-            setInsertBlock(fctx, cpBlk);
-            let cpRes = emitAssign(fctx, "call ptr " + fnEntry + "(" + typedArgsStr + ")");
-            if (!mctx.mcMultiCgu && mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName)) {
-                emitGcSafepointPoll(fctx)
-            };
-            emitTrmcPatchPrevHole(fctx, tctx, prevCur, cpRes);
-            let headVal = emitLoad(fctx, "ptr", tctx.ntcHeadSlot);
-            emitTermLine(fctx, "ret ptr " + headVal)
-        }
-    },
     TmMakeData(_, _, _, _, _) ->
         match tryMatchTrmcDirectCtor(tctx.ntcPlan.tpFnName, tctx.ntcPlan.tpParamCount, tctx.ntcPlan.tpRetTy, tm) {
             Some(step) -> emitTrmcCtorStep(mctx, fctx, tctx, step, locals),
@@ -3147,7 +3085,7 @@ def emitNativeTrmcBody(
     fctx: FnEmitCtx,
     fd: FunDef,
     nplan: NativeTrmcPlan,
-    entryParamLocals: List (String, VarSlot),
+    entryParamSlots: List (Option String),
     emitExitSp: Bool
 ): Void = {
     let headSlot = emitEntryAlloca(fctx, "ptr");
@@ -3164,24 +3102,17 @@ def emitNativeTrmcBody(
     };
 
     let paramSlotsRev: Cell (List (String, String)) = cell Nil;
-    eachListIndexed(fd.fnParams, (i: Int, vd: VarDecl) -> {
+    eachZippedIndexed(fd.fnParams, entryParamSlots, (i: Int, vd: VarDecl, dbgSlotOpt: Option String) -> {
         let argReg = "%arg" + intToStr(i);
         let pLlvmTy = getValLlvmType(schemeBody(vd.vscm));
-        let pSlot =
-            if (mctx.mcDebug) {
-                match lookupVarSlot(entryParamLocals, mctx, vd.vname) {
-                    Some(vs) if (!vs.vsIsSsa) -> vs.vsPtr,
-                    _ -> {
-                        let s = emitEntryAlloca(fctx, pLlvmTy);
-                        emitStore(fctx, pLlvmTy, argReg, s);
-                        s
-                    },
-                }
-            } else {
+        let pSlot = match dbgSlotOpt {
+            Some(s) -> s,
+            None -> {
                 let s = emitEntryAlloca(fctx, pLlvmTy);
                 emitStore(fctx, pLlvmTy, argReg, s);
                 s
-            };
+            },
+        };
         paramSlotsRev <- Cons((pSlot, pLlvmTy), @paramSlotsRev)
     });
     let paramSlots = listRev(@paramSlotsRev);
@@ -3202,12 +3133,10 @@ def emitNativeTrmcBody(
         loopLocalsRev <- Cons((vd.vname, vs), @loopLocalsRev)
     });
 
-    let allowTail = !mctx.mcDebug && !fnHasStackAlloc(mctx.mcEscape, fd.fnName) && !emitExitSp;
     let tctx = NativeTrmcCtx {
         ntcPlan: nplan.ntpPlan,
         ntcPayloadBaseOff: nplan.ntpPayloadBaseOff,
         ntcUniformHoleOff: nplan.ntpUniformHoleOff,
-        ntcAllowTail: allowTail,
         ntcHeadSlot: headSlot,
         ntcPrevSlot: prevSlot,
         ntcHoleOffSlot: holeOffSlotOpt,
@@ -3253,7 +3182,11 @@ def emitTopLevelFunctionCore(
     let isCExportImpl = mapContains(mctx.mcCExportFns, fd.fnName);
     let isExp = !isCExported && shouldExportSymbol(mctx, fd.fnName);
     let isExportedFn = isCExported || isCExportImpl || isExp;
-    match (if (!isExportedFn) analyzeSatPlan(mctx, fd) else None) {
+    let trmcPlanOpt = tryPlanNativeTrmc(mctx, fd);
+    let satPlanOpt =
+        if (!isExportedFn && match trmcPlanOpt { None -> true, Some(_) -> false }) analyzeSatPlan(mctx, fd)
+        else None;
+    match satPlanOpt {
         Some(satPlan) -> emitSatWorkerAndWrapper(outOpt, mctx, fd, satPlan),
         None -> {
     let linkageName =
@@ -3270,21 +3203,23 @@ def emitTopLevelFunctionCore(
 
     let paramSigPartsRev = cell Nil;
     let localsRev = cell Nil;
+    let entryParamSlotsRev: Cell (List (Option String)) = cell Nil;
     eachListIndexed(fd.fnParams, (i: Int, vd: VarDecl) -> {
         let argReg = "%arg" + intToStr(i);
         let pSidraTy = schemeBody(vd.vscm);
         let pLlvmTy = getValLlvmType(pSidraTy);
         paramSigPartsRev <- Cons(pLlvmTy + " " + argReg, @paramSigPartsRev);
 
-        let slot =
+        let (slot, dbgSlotOpt) =
             if (mctx.mcDebug) {
                 let slotPtr = emitEntryAlloca(fctx, pLlvmTy);
                 dbgEmitLocalVar(mctx, fctx, vd.vname, pSidraTy, slotPtr, fd.fnSpan, i + 1);
                 emitStore(fctx, pLlvmTy, argReg, slotPtr);
-                MkVarSlot { vsPtr: slotPtr, vsLlvmTy: pLlvmTy, vsSidraTy: pSidraTy, vsOwnedFlag: None, vsIsSsa: false }
+                (MkVarSlot { vsPtr: slotPtr, vsLlvmTy: pLlvmTy, vsSidraTy: pSidraTy, vsOwnedFlag: None, vsIsSsa: false }, Some(slotPtr))
             } else {
-                MkVarSlot { vsPtr: argReg, vsLlvmTy: pLlvmTy, vsSidraTy: pSidraTy, vsOwnedFlag: None, vsIsSsa: true }
+                (MkVarSlot { vsPtr: argReg, vsLlvmTy: pLlvmTy, vsSidraTy: pSidraTy, vsOwnedFlag: None, vsIsSsa: true }, None)
             };
+        entryParamSlotsRev <- Cons(dbgSlotOpt, @entryParamSlotsRev);
         localsRev <- Cons((vd.vname, slot), @localsRev)
     });
     let fnMemEff =
@@ -3339,8 +3274,8 @@ def emitTopLevelFunctionCore(
     let emitExitSp = !mctx.mcMultiCgu && mapContains(@mctx.mcExitSafepoints, fd.fnName);
     installContainerPlan(mctx, fctx, fd.fnName);
     installRegionPlans(mctx, fctx, fd.fnName);
-    match tryPlanNativeTrmc(mctx, fd) {
-        Some(nplan) -> emitNativeTrmcBody(mctx, fctx, fd, nplan, listRev(@localsRev), emitExitSp),
+    match trmcPlanOpt {
+        Some(nplan) -> emitNativeTrmcBody(mctx, fctx, fd, nplan, listRev(@entryParamSlotsRev), emitExitSp),
         None -> {
             let allowTail = !mctx.mcDebug && !fnHasStackAlloc(mctx.mcEscape, fd.fnName) && !emitExitSp;
             let emitEntrySp = match @mctx.mcEntrySafepoints {

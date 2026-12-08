@@ -30157,23 +30157,26 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "p65_trmc_wasmgc" "TRMC_OK" "$(node "$T100_DIR/trmc_wgc.mjs")"
 fi
 
-# Cross-function mutual tail call (`left -> right -> left`, 200k steps on 512 KiB stack) + backfill check
+# Cross-function mutual tail call (`left -> right -> left`, 200k steps on 512 KiB stack, runtime `argCount()` cut)
 cat > "$T100_DIR/trmc_mutual_tail.sdr" << 'EOF'
+use sys.env.{argCount}
 use std.list.{listLen}
 use std.str.{intToStr}
 
-def left(n: Int, openHole: Bool, acc: Int): List Int =
+def left(n: Int, cut: Int, acc: Int): List Int =
     if (n <= 0) Cons(acc, Nil)
-    else if (openHole) Cons(n, left(n - 1, false, acc + 1))
-    else right(n - 1, acc + 1)
+    else if (n == cut) Cons(n, left(n - 1, cut, acc + 1))
+    else right(n - 1, cut, acc + 1)
 
-def right(n: Int, acc: Int): List Int =
+def right(n: Int, cut: Int, acc: Int): List Int =
     if (n <= 0) Cons(acc, Nil)
-    else left(n - 1, false, acc + 1)
+    else if (n == cut - 1) right(n - 1, cut, acc + 1)
+    else left(n - 1, cut, acc + 1)
 
 def main(): Void = {
-    let a = left(200000, false, 0);
-    let b = left(5, true, 0);
+    let cut = argCount() - 5;
+    let a = left(200000, cut, 0);
+    let b = left(5, 5, 0);
     let aHead = match a { Cons(h, _) -> h, Nil -> -1 };
     let bSum = match b { Cons(h1, Cons(h2, Nil)) -> h1 * 100 + h2, _ -> -1 };
     printLn(if (listLen(a) == 1 && aHead == 200000 && bSum == 505) "TRMC_MUTUAL_TAIL_OK" else ("FAIL:" + intToStr(aHead) + ":" + intToStr(bSum)))
@@ -30186,6 +30189,80 @@ if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_mutual_tail_wgc.wasm" "$T100_DIR/trmc_mutual_tail.sdr"
     assert_eq "p65_trmc_mutual_tail_wasmgc" "TRMC_MUTUAL_TAIL_OK" "$(node "$T100_DIR/trmc_mutual_tail_wgc.mjs")"
 fi
+
+# Indirect closure tail call from TRMC-shaped function (200k steps on 512 KiB stack + arg evaluation order)
+cat > "$T100_DIR/trmc_indirect_tail.sdr" << 'EOF'
+use sys.env.{argCount}
+use std.str.{intToStr}
+
+data IChain { IEnd(Int), ILink(Int, IChain) }
+
+def walkInd(n: Int, cut: Int, fs: MutArray (Int -> IChain)): IChain =
+    if (n <= 0) IEnd(0)
+    else if (n == cut) ILink(n, walkInd(n - 1, cut, fs))
+    else arrayGet(fs, 0)(n - 1)
+
+def note(log: Cell Int, tag: Int, value: Int): Int = { log <- @log * 10 + tag; value }
+
+def getCb(fns: MutArray ((Int, Int) -> IChain), log: Cell Int): (Int, Int) -> IChain = {
+    log <- @log * 10 + 1;
+    arrayGet(fns, 0)
+}
+
+def fillInd(n: Int, fns: MutArray ((Int, Int) -> IChain), log: Cell Int): IChain =
+    if (n > 0) ILink(n, fillInd(n - 1, fns, log))
+    else getCb(fns, log)(note(log, 2, 5), note(log, 3, 6))
+
+def totalInd(c: IChain): Int = match c {
+    IEnd(v) -> v,
+    ILink(x, t) -> x + totalInd(t),
+}
+
+def main(): Void = {
+    let cut = argCount() - 5;
+    let fs: MutArray (Int -> IChain) = arrayNew(1, (_: Int) -> IEnd(0));
+    arraySet(fs, 0, (k: Int) -> walkInd(k, cut, fs));
+    let deepOk = match walkInd(200000, cut, fs) { IEnd(0) -> true, _ -> false };
+    let log = cell 0;
+    let cbs: MutArray ((Int, Int) -> IChain) = arrayNew(1, (a: Int, b: Int) -> IEnd(note(log, 4, a + b)));
+    let a = totalInd(fillInd(0, cbs, log));
+    let l1 = @log;
+    log <- 0;
+    let b = totalInd(fillInd(2, cbs, log));
+    let l2 = @log;
+    printLn(if (deepOk && a == 11 && l1 == 1234 && b == 14 && l2 == 1234) "TRMC_INDIRECT_TAIL_OK"
+        else ("FAIL:" + intToStr(a) + "/" + intToStr(l1) + "|" + intToStr(b) + "/" + intToStr(l2)))
+}
+EOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_indirect_tail.sdr" -o "$T100_DIR/trmc_indirect_tail_o2$EXE_EXT"
+assert_eq "p65_trmc_indirect_tail_native_512k" "TRMC_INDIRECT_TAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_indirect_tail_o2$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_indirect_tail_wgc.wasm" "$T100_DIR/trmc_indirect_tail.sdr"
+    assert_eq "p65_trmc_indirect_tail_wasmgc" "TRMC_INDIRECT_TAIL_OK" "$(node "$T100_DIR/trmc_indirect_tail_wgc.mjs")"
+fi
+
+# Duplicate formal parameter names (`walk(x, x, n)`) & mixed-width wildcards (`_: Bool, _: Int, n`) under -g
+cat > "$T100_DIR/trmc_dup_params.sdr" << 'EOF'
+use std.str.{intToStr}
+data DupC { DEnd, DLink(Int, DupC) }
+def walkDup(x: Int, x: Int, n: Int): DupC =
+    if (n <= 0) DEnd else DLink(x, walkDup(x + 1, 99, n - 1))
+def walkWild(_: Bool, _: Int, n: Int): DupC =
+    if (n <= 0) DEnd else DLink(n, walkWild(true, n, n - 1))
+def sumDup(c: DupC, acc: Int): Int = match c {
+    DEnd -> acc,
+    DLink(v, rest) -> sumDup(rest, acc + v),
+}
+def main(): Void =
+    printLn(intToStr(sumDup(walkDup(7, 20, 3), 0)) + "|" + intToStr(sumDup(walkWild(false, 9, 4), 0)))
+EOF
+"$SIDRA_BIN" -g -e "$T100_DIR/trmc_dup_params.sdr" -o "$T100_DIR/trmc_dup_params_dbg.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_dup_params.sdr" -o "$T100_DIR/trmc_dup_params_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_dup_params.sdr" -o "$T100_DIR/trmc_dup_params_dev$EXE_EXT"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_dup_params.sdr" -o "$T100_DIR/trmc_dup_params_dbg$EXE_EXT"
+assert_eq "p65_trmc_dup_params_o2" "24|10" "$("$T100_DIR/trmc_dup_params_o2$EXE_EXT")"
+assert_eq "p65_trmc_dup_params_dev" "24|10" "$("$T100_DIR/trmc_dup_params_dev$EXE_EXT")"
+assert_eq "p65_trmc_dup_params_dbg" "24|10" "$("$T100_DIR/trmc_dup_params_dbg$EXE_EXT")"
 
 # 64-variant heterogeneous TRMC ADT: verify O(K) WasmGC code size (no O(K^2) blowup) + correctness
 "$PYTHON" - "$T100_DIR/trmc_hetero64.sdr" << 'PYEOF'
@@ -30323,12 +30400,13 @@ EOF
 assert_eq "p65_trmc_gc_evac_o2" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_o2$EXE_EXT")"
 assert_eq "p65_trmc_gc_evac_dev" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_dev$EXE_EXT")"
 
-"$PYTHON" - "$T100_DIR/trmc.ll" "$T100_DIR/trmc_mutual_tail.ll" "$T100_DIR/trmc_dbg.ll" << 'PYEOF'
+"$PYTHON" - "$T100_DIR/trmc.ll" "$T100_DIR/trmc_mutual_tail.ll" "$T100_DIR/trmc_dbg.ll" "$T100_DIR/trmc_dup_params_dbg.ll" << 'PYEOF'
 import re, sys
 
 ir = open(sys.argv[1], encoding="utf-8").read()
 mut_ir = open(sys.argv[2], encoding="utf-8").read()
 dbg_ir = open(sys.argv[3], encoding="utf-8").read()
+dup_dbg_ir = open(sys.argv[4], encoding="utf-8").read()
 fns = dict(re.findall(r'^define internal [^\n]*@([^\s(]+)\([^\n]*\n(.*?^\})', ir, re.M | re.S))
 
 def find_fn(substr):
@@ -30364,14 +30442,24 @@ for substr in ["recordImpureRight", "recordLetImpureAfter"]:
     for name, body in find_fn(substr):
         assert "trmc.loop" not in body, f"{name} must NOT be TRMC-lowered (impure sibling order)"
 
-# Cross-function tail call in TRMC function must preserve `tail call ptr @right` on `prev == null` fast path
+# Cross-function tail call in Native: `left` skips Native TRMC so LLVM -O2 preserves tail call `b @right`
 m_left = re.search(r'^define internal [^\n]*@(?:"\$root\.)?left"?\([^\n]*\n(.*?^\})', mut_ir, re.M | re.S)
 assert m_left, "missing left in trmc_mutual_tail.ll"
-assert "trmc.loop" in m_left.group(1), "left should be TRMC-lowered"
-assert "tail call ptr @" in m_left.group(1), f"left must preserve tail call when prev==null:\n{m_left.group(1)}"
+assert "trmc.loop" not in m_left.group(1), "left with cross-fn tail call must skip Native TRMC"
+assert "tail call ptr @" in m_left.group(1), f"left must preserve tail call ptr:\n{m_left.group(1)}"
 
 # Debug (`-g`) IR must still lower std.list.listMap with `trmc.loop`
 assert "trmc.loop" in dbg_ir, "trmc_dbg.ll must lower TRMC under -g"
+
+# Debug (`-g`) mixed-width wildcard TRMC must keep separate i1 and i64 entry allocas (no width aliasing)
+m_wild = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkWild"?\([^\n]*\n(.*?^\})', dup_dbg_ir, re.M | re.S)
+assert m_wild, "missing walkWild in trmc_dup_params_dbg.ll"
+wbody = m_wild.group(1)
+assert "trmc.loop" in wbody, "walkWild should be TRMC-lowered under -g"
+i1_allocas = re.findall(r'(%\w+)\s*=\s*alloca i1\b', wbody)
+assert i1_allocas, f"walkWild missing i1 alloca:\n{wbody}"
+for reg in i1_allocas:
+    assert not re.search(r'(?:load|store) i64\b[^\n]*' + re.escape(reg) + r'\b', wbody), f"width aliasing on {reg}:\n{wbody}"
 
 print("OK: P6.5 TRMC IR invariants verified")
 PYEOF
