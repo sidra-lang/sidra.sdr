@@ -26214,6 +26214,266 @@ if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_escaping_cell_neg.s
 fi
 assert_eq "t89_escaping_cell_neg_msg" "1" "$(grep -c "freestanding mode forbids heap-allocated 'cell'" "$T89_DIR/t89_neg.err")"
 
+# 89ak. Track A3: freestanding native unsigned 64-bit intrinsics (__rtULt..__rtURem), UInt16 fields & C-ABI, CArray inline arrays & exact runtime struct layout parity
+cat > "$T89_DIR/t89_a3_rt_probe.sdr" << 'EOF'
+use rt_core.*
+pub extern "probe_page_sz" def probePageSz(): Int = { let p: Cell GcPage = __rtPtrToCell(__rtIntToPtr(0)); __rtSizeOf(p) }
+pub extern "probe_chunk_sz" def probeChunkSz(): Int = { let c: Cell GcChunk = __rtPtrToCell(__rtIntToPtr(0)); __rtSizeOf(c) }
+pub extern "probe_thread_sz" def probeThreadSz(): Int = { let t: Cell GcThread = __rtPtrToCell(__rtIntToPtr(0)); __rtSizeOf(t) }
+pub extern "probe_pmark_sz" def probePmarkSz(): Int = { let p: Cell PmarkPacket = __rtPtrToCell(__rtIntToPtr(0)); __rtSizeOf(p) }
+pub extern "probe_slab_sz" def probeSlabSz(): Int = { let s: Cell ScannedRegionSlab = __rtPtrToCell(__rtIntToPtr(0)); __rtSizeOf(s) }
+pub extern "probe_saved_sz" def probeSavedSz(): Int = { let b: Cell HostSavedBlock = __rtPtrToCell(__rtIntToPtr(0)); __rtSizeOf(b) }
+EOF
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e "$T89_DIR/t89_a3_rt_probe.sdr" -o "$T89_DIR/t89_a3_rt_probe.ll"
+assert_eq "t89_a3_rt_page_sz" "1" "$(grep -A4 'define internal i64 @probePageSz' "$T89_DIR/t89_a3_rt_probe.ll" | grep -c 'ret i64 304')"
+assert_eq "t89_a3_rt_chunk_sz" "1" "$(grep -A4 'define internal i64 @probeChunkSz' "$T89_DIR/t89_a3_rt_probe.ll" | grep -c 'ret i64 77856')"
+assert_eq "t89_a3_rt_thread_sz" "1" "$(grep -A4 'define internal i64 @probeThreadSz' "$T89_DIR/t89_a3_rt_probe.ll" | grep -c 'ret i64 2144')"
+assert_eq "t89_a3_rt_pmark_sz" "1" "$(grep -A4 'define internal i64 @probePmarkSz' "$T89_DIR/t89_a3_rt_probe.ll" | grep -c 'ret i64 4112')"
+assert_eq "t89_a3_rt_slab_sz" "1" "$(grep -A4 'define internal i64 @probeSlabSz' "$T89_DIR/t89_a3_rt_probe.ll" | grep -c 'ret i64 16408')"
+assert_eq "t89_a3_rt_saved_sz" "1" "$(grep -A4 'define internal i64 @probeSavedSz' "$T89_DIR/t89_a3_rt_probe.ll" | grep -c 'ret i64 528')"
+
+cat > "$T89_DIR/t89_a3_layout.sdr" << 'EOF'
+extern data TestPage {
+    next: Option (Cell TestPage),
+    prev: Option (Cell TestPage),
+    free_cache: Int,
+    base: Int,
+    sweep_gen: Int32,
+    slot_size: UInt16,
+    num_slots: UInt16,
+    free_word_idx: UInt16,
+    live_count: UInt16,
+    state: Char,
+    size_class: Char,
+    list_kind: Char,
+    is_noscan: Char,
+    alloc_bits: CArray N16 Int,
+    mark_bits: CArray N16 Int,
+}
+
+extern data TestChunk {
+    next: Option (Cell TestChunk),
+    base: Int,
+    raw_base: Option Ptr,
+    first_data_page: Int,
+    pages: CArray N256 TestPage,
+}
+
+extern data TestNursery {
+    cur: Int,
+    end: Int,
+    base: Int,
+    alloc_bits: CArray N512 Int,
+    mark_bits: CArray N512 Int,
+    live_count: Int32,
+    owned: Char,
+    pad0: Char,
+    pad1: Char,
+    pad2: Char,
+    next: Option Ptr,
+    prev: Option Ptr,
+    raw_base: Option Ptr,
+    line_bits: CArray N32 Int,
+    recycle_next: Option Ptr,
+    dirty_next: Option Ptr,
+    live_bytes: Int32,
+    scan_line: UInt16,
+    any_marked: Char,
+    is_noscan: Char,
+    recyclable: Char,
+    dirty_since_scan: Char,
+    needs_sweep: Char,
+    in_dirty_list: Char,
+    pinned: Char,
+    evacuating: Char,
+}
+
+extern data TestThread {
+    nursery: Option Ptr,
+    local_pages: CArray N62 (Option (Cell TestPage)),
+    root_start: Int,
+    safepoint_sp: Int,
+    state: Int32,
+    pad_state: Int32,
+    sched_word: Int,
+    saved_blocks: Option Ptr,
+    remset: Option (Cell Int),
+    remset_len: Int,
+    remset_cap: Int,
+    local_alloc_bytes: Int,
+    scoped_ptr_arrays: Option Ptr,
+    scoped_ptr_bytes: Int,
+    scanned_regions: Option Ptr,
+    scanned_region_slabs: Int,
+    next: Option Ptr,
+    prev: Option Ptr,
+    stress_nursery: Option Ptr,
+    pad_regs_align: Int,
+    safepoint_regs: CArray N512 Char,
+    stress_pages: CArray N62 (Option (Cell TestPage)),
+    spare_pages: CArray N62 (Option (Cell TestPage)),
+}
+
+extern "c_u16_widen" def cU16Widen(x: UInt16): Int32
+
+pub extern "sdr_a3_ult" def a3ULt(a: Int, b: Int): Bool = __rtULt(a, b)
+pub extern "sdr_a3_ule" def a3ULe(a: Int, b: Int): Bool = __rtULe(a, b)
+pub extern "sdr_a3_ugt" def a3UGt(a: Int, b: Int): Bool = __rtUGt(a, b)
+pub extern "sdr_a3_uge" def a3UGe(a: Int, b: Int): Bool = __rtUGe(a, b)
+pub extern "sdr_a3_udiv" def a3UDiv(a: Int, b: Int): Int = __rtUDiv(a, b)
+pub extern "sdr_a3_urem" def a3URem(a: Int, b: Int): Int = __rtURem(a, b)
+
+pub extern "sdr_a3_u16_inc" def a3U16Inc(x: UInt16): UInt16 = __rtIntToU16(__rtU16ToInt(x) + 1)
+pub extern "sdr_a3_call_u16_widen" def a3CallU16Widen(word: Int): Int32 = cU16Widen(__rtIntToU16(word))
+
+pub extern "sdr_a3_verify_layouts" def a3VerifyLayouts(outArr: Cell Int): Int = {
+    let pg: Cell TestPage = __rtPtrToCell(__rtIntToPtr(0));
+    let ch: Cell TestChunk = __rtPtrToCell(__rtIntToPtr(0));
+    let nu: Cell TestNursery = __rtPtrToCell(__rtIntToPtr(0));
+    let th: Cell TestThread = __rtPtrToCell(__rtIntToPtr(0));
+
+    __rtIndex(outArr, 0) <- __rtSizeOf(pg);
+    __rtIndex(outArr, 1) <- __rtPtrToInt(__rtCellToPtr(pg.slot_size));
+    __rtIndex(outArr, 2) <- __rtPtrToInt(__rtCellToPtr(pg.num_slots));
+    __rtIndex(outArr, 3) <- __rtPtrToInt(__rtCellToPtr(pg.free_word_idx));
+    __rtIndex(outArr, 4) <- __rtPtrToInt(__rtCellToPtr(pg.live_count));
+    __rtIndex(outArr, 5) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(pg.alloc_bits)));
+    __rtIndex(outArr, 6) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(pg.mark_bits)));
+    __rtIndex(outArr, 7) <- __rtSizeOf(ch);
+    __rtIndex(outArr, 8) <- __rtPtrToInt(__rtCellToPtr(__rtArrayElem(ch.pages, 0)));
+    __rtIndex(outArr, 9) <- __rtPtrToInt(__rtCellToPtr(__rtArrayElem(ch.pages, 7)));
+    __rtIndex(outArr, 10) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(nu.alloc_bits)));
+    __rtIndex(outArr, 11) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(nu.mark_bits)));
+    __rtIndex(outArr, 12) <- __rtPtrToInt(__rtCellToPtr(nu.live_count));
+    __rtIndex(outArr, 13) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(nu.line_bits)));
+    __rtIndex(outArr, 14) <- __rtPtrToInt(__rtCellToPtr(nu.recycle_next));
+    __rtIndex(outArr, 15) <- __rtPtrToInt(__rtCellToPtr(nu.scan_line));
+    __rtIndex(outArr, 16) <- __rtSizeOf(th);
+    __rtIndex(outArr, 17) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(th.local_pages)));
+    __rtIndex(outArr, 18) <- __rtPtrToInt(__rtCellToPtr(th.root_start));
+    __rtIndex(outArr, 19) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(th.safepoint_regs)));
+    __rtIndex(outArr, 20) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(th.stress_pages)));
+    __rtIndex(outArr, 21) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(th.spare_pages)));
+
+    let localPg: Cell TestPage = __rtAlloca();
+    localPg.slot_size <- __rtIntToU16(4096);
+    localPg.num_slots <- __rtIntToU16(65535);
+    __rtArrayElem(localPg.alloc_bits, 15) <- 123456789;
+    __rtU16ToInt(@localPg.slot_size) + __rtU16ToInt(@localPg.num_slots) + @__rtArrayElem(localPg.alloc_bits, 15)
+}
+EOF
+"$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_a3_layout.sdr" -o "$T89_DIR/t89_a3_layout.ll"
+assert_eq "t89_a3_ir_ult" "1" "$(grep -c "icmp ult i64" "$T89_DIR/t89_a3_layout.ll" | awk '{print ($1 >= 1)}')"
+assert_eq "t89_a3_ir_udiv" "1" "$(grep -c "udiv i64" "$T89_DIR/t89_a3_layout.ll" | awk '{print ($1 >= 1)}')"
+assert_eq "t89_a3_ir_urem" "1" "$(grep -c "urem i64" "$T89_DIR/t89_a3_layout.ll" | awk '{print ($1 >= 1)}')"
+assert_eq "t89_a3_ir_i16" "1" "$(grep -c "store i16" "$T89_DIR/t89_a3_layout.ll" | awk '{print ($1 >= 1)}')"
+cat > "$T89_DIR/t89_a3_main.c" << 'EOF'
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "gc_bitmap.h"
+
+int32_t c_u16_widen(uint16_t x) { return (int32_t)x; }
+
+extern bool sdr_a3_ult(uint64_t a, uint64_t b);
+extern bool sdr_a3_ule(uint64_t a, uint64_t b);
+extern bool sdr_a3_ugt(uint64_t a, uint64_t b);
+extern bool sdr_a3_uge(uint64_t a, uint64_t b);
+extern uint64_t sdr_a3_udiv(uint64_t a, uint64_t b);
+extern uint64_t sdr_a3_urem(uint64_t a, uint64_t b);
+extern uint16_t sdr_a3_u16_inc(uint16_t x);
+extern int32_t sdr_a3_call_u16_widen(int64_t word);
+extern int64_t sdr_a3_verify_layouts(int64_t *out);
+
+int main(void) {
+    const uint64_t hi = UINT64_C(1) << 63;
+    const uint64_t maxu = UINT64_MAX;
+    assert(sdr_a3_ult(0, 1) == true);
+    assert(sdr_a3_ult(0, hi) == true);
+    assert(sdr_a3_ult(hi - 1, hi) == true);
+    assert(sdr_a3_ult(hi, maxu) == true);
+    assert(sdr_a3_ult(maxu, 0) == false);
+    assert(sdr_a3_ule(maxu, maxu) == true);
+    assert(sdr_a3_ugt(maxu, hi) == true);
+    assert(sdr_a3_uge(hi, hi) == true);
+    assert(sdr_a3_udiv(maxu, 10) == maxu / 10);
+    assert(sdr_a3_urem(maxu, 10) == maxu % 10);
+    assert(sdr_a3_udiv(maxu, hi) == 1);
+    assert(sdr_a3_urem(maxu, hi) == hi - 1);
+
+    assert(sdr_a3_u16_inc(0) == 1);
+    assert(sdr_a3_u16_inc(32767) == 32768);
+    assert(sdr_a3_u16_inc(65535) == 0);
+    assert(sdr_a3_call_u16_widen(0x12345) == 0x2345);
+    assert(sdr_a3_call_u16_widen(0x1FFFF) == 0xFFFF);
+
+    int64_t out[22] = {0};
+    int64_t sum = sdr_a3_verify_layouts(out);
+    assert(sum == 4096 + 65535 + 123456789);
+    assert(out[0] == (int64_t)sizeof(gc_page_t));
+    assert(out[1] == (int64_t)offsetof(gc_page_t, slot_size));
+    assert(out[2] == (int64_t)offsetof(gc_page_t, num_slots));
+    assert(out[3] == (int64_t)offsetof(gc_page_t, free_word_idx));
+    assert(out[4] == (int64_t)offsetof(gc_page_t, live_count));
+    assert(out[5] == (int64_t)offsetof(gc_page_t, alloc_bits));
+    assert(out[6] == (int64_t)offsetof(gc_page_t, mark_bits));
+    assert(out[7] == (int64_t)sizeof(gc_chunk_t));
+    assert(out[8] == (int64_t)offsetof(gc_chunk_t, pages));
+    assert(out[9] == (int64_t)(offsetof(gc_chunk_t, pages) + 7 * sizeof(gc_page_t)));
+    assert(out[10] == 24);
+    assert(out[11] == 4120);
+    assert(out[12] == 8216);
+    assert(out[13] == 8248);
+    assert(out[14] == 8504);
+    assert(out[15] == 8524);
+    assert(out[16] == 2144);
+    assert(out[17] == 8);
+    assert(out[18] == 504);
+    assert(out[19] == 640);
+    assert(out[20] == 1152);
+    assert(out[21] == 1648);
+    puts("FREESTANDING_A3_OK");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/t89_a3_layout.ll" -o "$T89_DIR/t89_a3_layout.o"
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/t89_a3_main.c" "$T89_DIR/t89_a3_layout.o" -o "$T89_DIR/t89_a3_layout$EXE_EXT"
+assert_eq "t89_freestanding_a3_run" "FREESTANDING_A3_OK" "$("$T89_DIR/t89_a3_layout$EXE_EXT")"
+
+# Negative tests: non-freestanding UInt16/CArray, invalid CArray lengths, recursive CArray, by-value CArray extern
+cat > "$T89_DIR/t89_a3_neg_nonfs_u16.sdr" << 'EOF'
+def f(x: UInt16): UInt16 = x
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" --no-project -e "$T89_DIR/t89_a3_neg_nonfs_u16.sdr" -o "$T89_DIR/t89_a3_neg_nonfs_u16.ll" 2>"$T89_DIR/t89_a3_neg1.err"; then
+    echo "FAIL [t89_a3_neg_nonfs_u16]: non-freestanding accepted UInt16" >&2
+    exit 1
+fi
+cat > "$T89_DIR/t89_a3_neg_bad_len.sdr" << 'EOF'
+extern data BadLen { xs: CArray N0 Int }
+pub extern "bad_len_fn" def badLenFn(p: Cell BadLen): Int = __rtSizeOf(p)
+EOF
+if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_a3_neg_bad_len.sdr" -o "$T89_DIR/t89_a3_neg_bad_len.ll" 2>"$T89_DIR/t89_a3_neg2.err"; then
+    echo "FAIL [t89_a3_neg_bad_len]: freestanding accepted CArray N0" >&2
+    exit 1
+fi
+cat > "$T89_DIR/t89_a3_neg_rec.sdr" << 'EOF'
+extern data BadRec { xs: CArray N4 BadRec }
+pub extern "bad_rec_fn" def badRecFn(p: Cell BadRec): Int = __rtSizeOf(p)
+EOF
+if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_a3_neg_rec.sdr" -o "$T89_DIR/t89_a3_neg_rec.ll" 2>"$T89_DIR/t89_a3_neg3.err"; then
+    echo "FAIL [t89_a3_neg_rec]: freestanding accepted recursive CArray" >&2
+    exit 1
+fi
+cat > "$T89_DIR/t89_a3_neg_byval.sdr" << 'EOF'
+pub extern "bad_byval_fn" def badByVal(xs: CArray N4 Int): Int = 0
+EOF
+if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_a3_neg_byval.sdr" -o "$T89_DIR/t89_a3_neg_byval.ll" 2>"$T89_DIR/t89_a3_neg4.err"; then
+    echo "FAIL [t89_a3_neg_byval]: freestanding accepted by-value CArray C ABI param" >&2
+    exit 1
+fi
+
 echo "PASS [freestanding_runtime_phase1]: --freestanding mode, Cell projection, __rt* intrinsics & pure Sidra base.sdr/conc.sdr/gc_aux.sdr/gc.sdr verified"
 PASS=$((PASS + 1))
 
