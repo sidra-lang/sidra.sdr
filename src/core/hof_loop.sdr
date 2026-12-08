@@ -1,0 +1,1535 @@
+// In-Place Loop Expansion for Self-Tail-Recursive List HOFs & `TmWhile`-HOF Inlining (`core.hof_loop`)
+
+use std.control.{Foldable, any, all, foldl}
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen}
+use std.map.{Map, mapGet, mapContains}
+use ast.{
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
+    Scheme, ScmMono, schemeBody, patBindsName, listContainsStr,
+    LitBool, LitUnit,
+    VarDecl, MkVarDecl,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    Span,
+    anyChild
+}
+use infer.{VariantInfo}
+use core.{
+    CoreArm, ExternDef, FunDef, MkCoreArm, MkTerm, TaggedTerm, Term,
+    TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf,
+    TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile,
+    allocFreshCoreBinder, intrinsicSendClosureArg, isTypeConcrete, leafPatOk, listNthTerm
+}
+
+pub data HofListLoopShape {
+    HlForEach {
+        hlFeXsIdx: Int,
+        hlFeCbIdx: Int,
+        hlFeListTy: Type,
+        hlFeElemTy: Type,
+    },
+    HlShortBool {
+        hlSbXsIdx: Int,
+        hlSbCbIdx: Int,
+        hlSbListTy: Type,
+        hlSbElemTy: Type,
+        hlSbIsAny: Bool,
+    },
+    HlFoldl {
+        hlFlXsIdx: Int,
+        hlFlAccIdx: Int,
+        hlFlCbIdx: Int,
+        hlFlListTy: Type,
+        hlFlElemTy: Type,
+        hlFlAccTy: Type,
+    },
+    HlTryFoldl {
+        hlTfXsIdx: Int,
+        hlTfAccIdx: Int,
+        hlTfCbIdx: Int,
+        hlTfListTy: Type,
+        hlTfElemTy: Type,
+        hlTfAccTy: Type,
+        hlTfResTy: Type,
+        hlTfAdtName: String,
+        hlTfOkCtor: String,
+        hlTfOkTag: Int,
+        hlTfOkFieldTys: List Type,
+        hlTfOkTypeArgs: List Type,
+        hlTfErrCtor: String,
+    },
+    HlFindMap {
+        hlFmXsIdx: Int,
+        hlFmCbIdx: Int,
+        hlFmListTy: Type,
+        hlFmElemTy: Type,
+        hlFmResTy: Type,
+        hlFmNoneTerm: TaggedTerm,
+        hlFmSomeCtor: String,
+        hlFmNoneCtor: String,
+    },
+    HlMapRev {
+        hlMrXsIdx: Int,
+        hlMrCbIdx: Int,
+        hlMrAccIdx: Int,
+        hlMrListTy: Type,
+        hlMrElemTy: Type,
+        hlMrAccTy: Type,
+        hlMrOutElemTy: Type,
+        hlMrAccParam: String,
+        hlMrNilBody: TaggedTerm,
+        hlMrConsAdt: String,
+        hlMrConsTag: Int,
+        hlMrConsFieldTys: List Type,
+        hlMrConsTypeArgs: List Type,
+    },
+    HlFilterRev {
+        hlFrXsIdx: Int,
+        hlFrCbIdx: Int,
+        hlFrAccIdx: Int,
+        hlFrListTy: Type,
+        hlFrElemTy: Type,
+        hlFrAccTy: Type,
+        hlFrAccParam: String,
+        hlFrNilBody: TaggedTerm,
+        hlFrConsAdt: String,
+        hlFrConsTag: Int,
+        hlFrConsFieldTys: List Type,
+        hlFrConsTypeArgs: List Type,
+    },
+    HlForEachZip {
+        hlFzXsIdx: Int,
+        hlFzYsIdx: Int,
+        hlFzCbIdx: Int,
+        hlFzListXTy: Type,
+        hlFzElemXTy: Type,
+        hlFzListYTy: Type,
+        hlFzElemYTy: Type,
+    },
+}
+
+// ============================================================================
+// Type & Term Helpers
+// ============================================================================
+
+/// Reject types that cannot safely live inside a synthetic local `Cell` across
+/// all backends (LLVM, JS, WasmGC, freestanding, Lean `--dump-core` mode rules).
+/// Blocking `TyArr` inside synthetic cells prevents `shared`/`local` closure
+/// mode mismatches in `core.dump` (`(cell T)` always uses `local` mode).
+pub def hlTypeBlocksCell(ty: Type): Bool = match ty {
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyVoid -> false,
+    TyArr(_, _, _) -> true,
+    TyCon(n) -> n == "ScopedPtr" || n == "$Scoped" || n == "Task" || n == "CArray",
+    TyTuple(es) -> any(es, t -> hlTypeBlocksCell(t)),
+    TyComp(b, a) -> {
+        let blockedHead = match b {
+            TyCon(bn) -> bn == "ScopedPtr" || bn == "$Scoped" || bn == "Task" || bn == "CArray",
+            _ -> false,
+        };
+        blockedHead || hlTypeBlocksCell(b) || hlTypeBlocksCell(a)
+    },
+}
+
+def hlTypeBlocksOpt(ty: Type): Bool = match ty {
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyVoid -> false,
+    TyCon(n) -> n == "ScopedPtr" || n == "$Scoped" || n == "Task",
+    TyArr(_, ps, r) -> any(ps, t -> hlTypeBlocksOpt(t)) || hlTypeBlocksOpt(r),
+    TyTuple(es) -> any(es, t -> hlTypeBlocksOpt(t)),
+    TyComp(b, a) -> {
+        let blockedHead = match b {
+            TyCon(bn) -> bn == "ScopedPtr" || bn == "Task",
+            _ -> false,
+        };
+        blockedHead || hlTypeBlocksOpt(b) || hlTypeBlocksOpt(a)
+    },
+}
+
+def hlListElemType(ty: Type): Option Type = match ty {
+    TyComp(TyCon("List"), elemTy) -> Some(elemTy),
+    _ -> None,
+}
+
+def hlTypesEqMod(a: Type, b: Type): Bool = match (a, b) {
+    (TyVoid, TyVoid) -> true,
+    (TyVar(x), TyVar(y)) -> x == y,
+    (TyCon(x), TyCon(y)) -> x == y,
+    (TyComp(b1, a1), TyComp(b2, a2)) -> hlTypesEqMod(b1, b2) && hlTypesEqMod(a1, a2),
+    (TyTuple(es1), TyTuple(es2)) -> hlTypeListsEqMod(es1, es2),
+    (TyArr(_, ps1, r1), TyArr(_, ps2, r2)) -> hlTypeListsEqMod(ps1, ps2) && hlTypesEqMod(r1, r2),
+    _ -> false,
+}
+
+def hlTypeListsEqMod(xs: List Type, ys: List Type): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> hlTypesEqMod(x, y) && hlTypeListsEqMod(xr, yr),
+    _ -> false,
+}
+
+def hlIsVar(tm: TaggedTerm, name: String): Bool = match tm.tnode {
+    TmVar(v) -> v == name,
+    _ -> false,
+}
+
+def hlIsUnit(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(LitUnit) -> true,
+    _ -> false,
+}
+
+def hlIsBoolLit(tm: TaggedTerm, expected: Bool): Bool = match tm.tnode {
+    TmLit(LitBool(b)) -> b == expected,
+    _ -> false,
+}
+
+def hlIsClsCall1(tm: TaggedTerm, cbName: String, arg0: String): Bool = match tm.tnode {
+    TmApplyCls(c, Cons(a0, Nil)) -> hlIsVar(c, cbName) && hlIsVar(a0, arg0),
+    _ -> false,
+}
+
+def hlIsClsCall2(tm: TaggedTerm, cbName: String, arg0: String, arg1: String): Bool = match tm.tnode {
+    TmApplyCls(c, Cons(a0, Cons(a1, Nil))) -> hlIsVar(c, cbName) && hlIsVar(a0, arg0) && hlIsVar(a1, arg1),
+    _ -> false,
+}
+
+def hlTermMentionsVar(tm: TaggedTerm, target: String): Bool = match tm.tnode {
+    TmVar(v) -> v == target,
+    TmLit(_) -> false,
+    TmGlobalVar(_) -> false,
+    TmMakeCls(vd, cls, body) ->
+        listContainsStr(cls.clsFvs, target) || (vd.vname != target && hlTermMentionsVar(body, target)),
+    TmLet(vd, e1, e2) ->
+        hlTermMentionsVar(e1, target) || (vd.vname != target && hlTermMentionsVar(e2, target)),
+    TmMatch(s, arms) ->
+        hlTermMentionsVar(s, target)
+        || any(arms, (a: CoreArm) ->
+            !patBindsName(a.caPat, target)
+            && ((match a.caGuard { Some(g) -> hlTermMentionsVar(g, target), None -> false })
+                || hlTermMentionsVar(a.caBody, target))
+        ),
+    _ -> anyChild(tm, c -> hlTermMentionsVar(c, target)),
+}
+
+def hlTermCallsFn(tm: TaggedTerm, targetFn: String): Bool = {
+    let hit = match tm.tnode {
+        TmApplyDir(vd, _) -> vd.vname == targetFn,
+        TmMakeCls(_, cls, _) -> cls.clsEntry == targetFn,
+        _ -> false,
+    };
+    hit || anyChild(tm, c -> hlTermCallsFn(c, targetFn))
+}
+
+def hlCountPatListNodesBounded(ps: List Pattern, rem: Cell Int): Bool = match ps {
+    Nil -> true,
+    Cons(p, rest) -> hlCountPatNodesBounded(p, rem) && hlCountPatListNodesBounded(rest, rem),
+}
+
+def hlCountPatStructNodesBounded(fs: List (String, Pattern, Span, Bool), rem: Cell Int): Bool = match fs {
+    Nil -> true,
+    Cons((_, p, _, _), rest) -> hlCountPatNodesBounded(p, rem) && hlCountPatStructNodesBounded(rest, rem),
+}
+
+def hlCountPatNodesBounded(pat: Pattern, rem: Cell Int): Bool =
+    if (@rem <= 0) false
+    else {
+        rem <- @rem - 1;
+        match pat {
+            PatWild -> true,
+            PatVar(_, _) -> true,
+            PatLit(_) -> true,
+            PatTuple(ps) -> hlCountPatListNodesBounded(ps, rem),
+            PatCtor(_, ps) -> hlCountPatListNodesBounded(ps, rem),
+            PatStruct(_, fs) -> hlCountPatStructNodesBounded(fs, rem),
+        }
+    }
+
+def hlCountNodesBounded(tm: TaggedTerm, rem: Cell Int): Bool =
+    if (@rem <= 0) false
+    else {
+        rem <- @rem - 1;
+        match tm.tnode {
+            TmMatch(s, arms) ->
+                hlCountNodesBounded(s, rem)
+                && all(arms, (a: CoreArm) ->
+                    hlCountPatNodesBounded(a.caPat, rem)
+                    && (match a.caGuard { Some(g) -> hlCountNodesBounded(g, rem), None -> true })
+                    && hlCountNodesBounded(a.caBody, rem)
+                ),
+            TmMakeCls(_, _, b) -> hlCountNodesBounded(b, rem),
+            _ -> !anyChild(tm, c -> !hlCountNodesBounded(c, rem)),
+        }
+    }
+
+def hlNodesWithin(tm: TaggedTerm, limit: Int): Bool = {
+    let rem = cell limit;
+    hlCountNodesBounded(tm, rem)
+}
+
+def hlCtorMatches(ctorMap: Map String (String, VariantInfo), ctorName: String, adtName: String, tag: Int): Bool =
+    match mapGet(ctorMap, ctorName) {
+        Some((cAdt, vi)) -> cAdt == adtName && vi.tag == tag,
+        None -> false,
+    }
+
+def hlSplitNilConsArms(arms: List CoreArm): Option (TaggedTerm, String, String, TaggedTerm) = match arms {
+    Cons(a0, Cons(a1, Nil)) ->
+        if (match a0.caGuard { None -> true, Some(_) -> false }
+            && match a1.caGuard { None -> true, Some(_) -> false }) {
+            match (a0.caPat, a1.caPat) {
+                (PatCtor("Nil", Nil), PatCtor("Cons", Cons(PatVar(h, _), Cons(PatVar(t, _), Nil)))) if (h != t) ->
+                    Some((a0.caBody, h, t, a1.caBody)),
+                (PatCtor("Cons", Cons(PatVar(h, _), Cons(PatVar(t, _), Nil))), PatCtor("Nil", Nil)) if (h != t) ->
+                    Some((a1.caBody, h, t, a0.caBody)),
+                _ -> None,
+            }
+        } else None,
+    _ -> None,
+}
+
+def hlIsSelfCall2(tm: TaggedTerm, fnName: String, xsIdx: Int, cbIdx: Int, tNm: String, cbNm: String): Bool =
+    match tm.tnode {
+        TmApplyDir(vd, Cons(a0, Cons(a1, Nil))) if (vd.vname == fnName) ->
+            if (xsIdx == 0 && cbIdx == 1) hlIsVar(a0, tNm) && hlIsVar(a1, cbNm)
+            else if (xsIdx == 1 && cbIdx == 0) hlIsVar(a1, tNm) && hlIsVar(a0, cbNm)
+            else false,
+        _ -> false,
+    }
+
+def hlSelfCall3AccArg(
+    tm: TaggedTerm,
+    fnName: String,
+    xsIdx: Int,
+    accIdx: Int,
+    cbIdx: Int,
+    tNm: String,
+    cbNm: String
+): Option TaggedTerm = match tm.tnode {
+    TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == 3) -> {
+        let xsOk = match listNthTerm(args, xsIdx) { Some(a) -> hlIsVar(a, tNm), None -> false };
+        let cbOk = match listNthTerm(args, cbIdx) { Some(a) -> hlIsVar(a, cbNm), None -> false };
+        if (xsOk && cbOk) listNthTerm(args, accIdx) else None
+    },
+    _ -> None,
+}
+
+def hlIsSelfCall3Var(
+    tm: TaggedTerm,
+    fnName: String,
+    xsIdx: Int,
+    accIdx: Int,
+    cbIdx: Int,
+    tNm: String,
+    accVarNm: String,
+    cbNm: String
+): Bool = match hlSelfCall3AccArg(tm, fnName, xsIdx, accIdx, cbIdx, tNm, cbNm) {
+    Some(a) -> hlIsVar(a, accVarNm),
+    None -> false,
+}
+
+def hlExtractConsVarTail(
+    ctorMap: Map String (String, VariantInfo),
+    tm: TaggedTerm,
+    tailName: String
+): Option (TaggedTerm, String, Int, List Type, List Type) = match tm.tnode {
+    TmMakeData(adt, tag, Cons(f0, Cons(f1, Nil)), ftys, targs)
+        if (adt == "List" && hlCtorMatches(ctorMap, "Cons", adt, tag) && hlIsVar(f1, tailName)) ->
+        Some((f0, adt, tag, ftys, targs)),
+    _ -> None,
+}
+
+// ============================================================================
+// Pillar 1: Structural Recognition of Self-Tail-Recursive List HOFs
+// ============================================================================
+
+def hlDetectFindMap(
+    fnName: String,
+    ctorMap: Map String (String, VariantInfo),
+    xsIdx: Int,
+    cbIdx: Int,
+    pCbNm: String,
+    listTy: Type,
+    elemTy: Type,
+    retTy: Type,
+    cbRet: Type,
+    nilBody: TaggedTerm,
+    hNm: String,
+    tNm: String,
+    consBody: TaggedTerm
+): Option HofListLoopShape =
+    if (!hlTypesEqMod(retTy, cbRet) || hlTypeBlocksCell(retTy)) None
+    else match nilBody.tnode {
+        TmMakeData(optAdt, noneTag, Nil, Nil, _) -> {
+            let armsOpt: Option (List CoreArm) = match consBody.tnode {
+                TmMatch(sc2, arms2) if (hlIsClsCall1(sc2, pCbNm, hNm)) -> Some(arms2),
+                TmLet(lvd, e1, e2)
+                    if (hlIsClsCall1(e1, pCbNm, hNm)
+                        && lvd.vname != tNm && lvd.vname != pCbNm && lvd.vname != fnName && lvd.vname != hNm) ->
+                    match e2.tnode {
+                        TmMatch(sc2, arms2) if (hlIsVar(sc2, lvd.vname)) -> Some(arms2),
+                        _ -> None,
+                    },
+                _ -> None,
+            };
+            match armsOpt {
+                Some(Cons(fa0, Cons(fa1, Nil)))
+                    if (match fa0.caGuard { None -> true, Some(_) -> false }
+                        && match fa1.caGuard { None -> true, Some(_) -> false }) ->
+                    match hlCheckFindMapArms(fnName, ctorMap, xsIdx, cbIdx, pCbNm, listTy, elemTy, retTy, nilBody, optAdt, noneTag, hNm, tNm, fa0, fa1) {
+                        Some(r) -> Some(r),
+                        None -> hlCheckFindMapArms(fnName, ctorMap, xsIdx, cbIdx, pCbNm, listTy, elemTy, retTy, nilBody, optAdt, noneTag, hNm, tNm, fa1, fa0),
+                    },
+                _ -> None,
+            }
+        },
+        _ -> None,
+    }
+
+def hlCheckFindMapArms(
+    fnName: String,
+    ctorMap: Map String (String, VariantInfo),
+    xsIdx: Int,
+    cbIdx: Int,
+    pCbNm: String,
+    listTy: Type,
+    elemTy: Type,
+    retTy: Type,
+    nilBody: TaggedTerm,
+    optAdt: String,
+    noneTag: Int,
+    hNm: String,
+    tNm: String,
+    someArm: CoreArm,
+    noneArm: CoreArm
+): Option HofListLoopShape = match (someArm.caPat, noneArm.caPat) {
+    (PatCtor(sCtor, Cons(PatVar(vNm, _), Nil)), PatCtor(nCtor, Nil))
+        if (sCtor != nCtor
+            && vNm != tNm && vNm != pCbNm && vNm != fnName && vNm != hNm
+            && hlCtorMatches(ctorMap, nCtor, optAdt, noneTag)) ->
+        match someArm.caBody.tnode {
+            TmMakeData(sAdt, sTag, Cons(sf0, Nil), _, _)
+                if (sAdt == optAdt && hlCtorMatches(ctorMap, sCtor, sAdt, sTag)
+                    && hlIsVar(sf0, vNm)
+                    && hlIsSelfCall2(noneArm.caBody, fnName, xsIdx, cbIdx, tNm, pCbNm)) ->
+                Some(HlFindMap {
+                    hlFmXsIdx: xsIdx,
+                    hlFmCbIdx: cbIdx,
+                    hlFmListTy: listTy,
+                    hlFmElemTy: elemTy,
+                    hlFmResTy: retTy,
+                    hlFmNoneTerm: nilBody,
+                    hlFmSomeCtor: sCtor,
+                    hlFmNoneCtor: nCtor,
+                }),
+            _ -> None,
+        },
+    _ -> None,
+}
+
+def hlDetect2ParamListHof(
+    fd: FunDef,
+    ctorMap: Map String (String, VariantInfo),
+    p0: VarDecl,
+    p1: VarDecl,
+    retTy: Type
+): Option HofListLoopShape = match fd.fnBody.tnode {
+    TmMatch(scrut, arms) -> match scrut.tnode {
+        TmVar(scrutNm) -> {
+            let pairOpt: Option (Int, VarDecl, Int, VarDecl) =
+                if (scrutNm == p0.vname) Some((0, p0, 1, p1))
+                else if (scrutNm == p1.vname) Some((1, p1, 0, p0))
+                else None;
+            match pairOpt {
+                None -> None,
+                Some((xsIdx, pXs, cbIdx, pCb)) -> {
+                    let listTy = schemeBody(pXs.vscm);
+                    let cbTy = schemeBody(pCb.vscm);
+                    match (hlListElemType(listTy), cbTy) {
+                        (Some(elemTy), TyArr(_, Cons(cbArg0, Nil), cbRet))
+                            if (hlTypesEqMod(cbArg0, elemTy) && !hlTypeBlocksCell(listTy)) ->
+                            match hlSplitNilConsArms(arms) {
+                                Some((nilBody, hNm, tNm, consBody))
+                                    if (hNm != pCb.vname && tNm != pCb.vname && hNm != fd.fnName && tNm != fd.fnName) ->
+                                    match (retTy, cbRet) {
+                                        (TyVoid, TyVoid) if (hlIsUnit(nilBody)) -> {
+                                            let consOk = match consBody.tnode {
+                                                TmBlock(Cons(st0, Cons(st1, Nil))) ->
+                                                    hlIsClsCall1(st0, pCb.vname, hNm)
+                                                    && hlIsSelfCall2(st1, fd.fnName, xsIdx, cbIdx, tNm, pCb.vname),
+                                                TmLet(lvd, e1, e2) ->
+                                                    hlIsClsCall1(e1, pCb.vname, hNm)
+                                                    && lvd.vname != tNm && lvd.vname != pCb.vname && lvd.vname != fd.fnName && lvd.vname != hNm
+                                                    && !hlTermMentionsVar(e2, lvd.vname)
+                                                    && hlIsSelfCall2(e2, fd.fnName, xsIdx, cbIdx, tNm, pCb.vname),
+                                                _ -> false,
+                                            };
+                                            if (consOk) Some(HlForEach {
+                                                hlFeXsIdx: xsIdx,
+                                                hlFeCbIdx: cbIdx,
+                                                hlFeListTy: listTy,
+                                                hlFeElemTy: elemTy,
+                                            }) else None
+                                        },
+                                        (TyCon("Bool"), TyCon("Bool")) -> match consBody.tnode {
+                                            TmIf(cond, th, el) if (hlIsClsCall1(cond, pCb.vname, hNm)) ->
+                                                if (hlIsBoolLit(nilBody, false) && hlIsBoolLit(th, true)
+                                                    && hlIsSelfCall2(el, fd.fnName, xsIdx, cbIdx, tNm, pCb.vname)) {
+                                                    Some(HlShortBool {
+                                                        hlSbXsIdx: xsIdx,
+                                                        hlSbCbIdx: cbIdx,
+                                                        hlSbListTy: listTy,
+                                                        hlSbElemTy: elemTy,
+                                                        hlSbIsAny: true,
+                                                    })
+                                                } else if (hlIsBoolLit(nilBody, true) && hlIsBoolLit(el, false)
+                                                    && hlIsSelfCall2(th, fd.fnName, xsIdx, cbIdx, tNm, pCb.vname)) {
+                                                    Some(HlShortBool {
+                                                        hlSbXsIdx: xsIdx,
+                                                        hlSbCbIdx: cbIdx,
+                                                        hlSbListTy: listTy,
+                                                        hlSbElemTy: elemTy,
+                                                        hlSbIsAny: false,
+                                                    })
+                                                } else None,
+                                            _ -> None,
+                                        },
+                                        _ -> hlDetectFindMap(
+                                            fd.fnName, ctorMap, xsIdx, cbIdx, pCb.vname,
+                                            listTy, elemTy, retTy, cbRet, nilBody, hNm, tNm, consBody
+                                        ),
+                                    },
+                                _ -> None,
+                            },
+                        _ -> None,
+                    }
+                },
+            }
+        },
+        _ -> None,
+    },
+    _ -> None,
+}
+
+def hlDetectForEachZip(
+    fnName: String,
+    p0: VarDecl,
+    p1: VarDecl,
+    p2: VarDecl,
+    retTy: Type,
+    sc0: TaggedTerm,
+    sc1: TaggedTerm,
+    arms: List CoreArm
+): Option HofListLoopShape = match (sc0.tnode, sc1.tnode, retTy) {
+    (TmVar(vx), TmVar(vy), TyVoid) if (vx == p0.vname && vy == p1.vname) -> {
+        let lxTy = schemeBody(p0.vscm);
+        let lyTy = schemeBody(p1.vscm);
+        match (hlListElemType(lxTy), hlListElemType(lyTy), schemeBody(p2.vscm)) {
+            (Some(exTy), Some(eyTy), TyArr(_, Cons(ca0, Cons(ca1, Nil)), TyVoid))
+                if (hlTypesEqMod(ca0, exTy) && hlTypesEqMod(ca1, eyTy)
+                    && !hlTypeBlocksCell(lxTy) && !hlTypeBlocksCell(lyTy)) ->
+                match arms {
+                    Cons(a0, Cons(a1, Nil))
+                        if (match a0.caGuard { None -> true, Some(_) -> false }
+                            && match a1.caGuard { None -> true, Some(_) -> false }) ->
+                        match (a0.caPat, a1.caPat) {
+                            (PatTuple(Cons(PatCtor("Cons", Cons(PatVar(x, _), Cons(PatVar(xr, _), Nil))),
+                                           Cons(PatCtor("Cons", Cons(PatVar(y, _), Cons(PatVar(yr, _), Nil))), Nil))),
+                             PatWild)
+                                if (x != xr && x != y && x != yr && xr != y && xr != yr && y != yr
+                                    && x != p2.vname && xr != p2.vname && y != p2.vname && yr != p2.vname
+                                    && x != fnName && xr != fnName && y != fnName && yr != fnName
+                                    && hlIsUnit(a1.caBody)) -> {
+                                let ok = match a0.caBody.tnode {
+                                    TmBlock(Cons(st0, Cons(st1, Nil))) ->
+                                        hlIsClsCall2(st0, p2.vname, x, y)
+                                        && match st1.tnode {
+                                            TmApplyDir(rvd, Cons(ra0, Cons(ra1, Cons(ra2, Nil)))) ->
+                                                rvd.vname == fnName
+                                                && hlIsVar(ra0, xr) && hlIsVar(ra1, yr) && hlIsVar(ra2, p2.vname),
+                                            _ -> false,
+                                        },
+                                    _ -> false,
+                                };
+                                if (ok) Some(HlForEachZip {
+                                    hlFzXsIdx: 0,
+                                    hlFzYsIdx: 1,
+                                    hlFzCbIdx: 2,
+                                    hlFzListXTy: lxTy,
+                                    hlFzElemXTy: exTy,
+                                    hlFzListYTy: lyTy,
+                                    hlFzElemYTy: eyTy,
+                                }) else None
+                            },
+                            _ -> None,
+                        },
+                    _ -> None,
+                },
+            _ -> None,
+        }
+    },
+    _ -> None,
+}
+
+def hlCheckTryFoldArms(
+    fnName: String,
+    ctorMap: Map String (String, VariantInfo),
+    xsIdx: Int,
+    accIdx: Int,
+    cbIdx: Int,
+    pCbNm: String,
+    listTy: Type,
+    elemTy: Type,
+    accTy: Type,
+    retTy: Type,
+    resAdt: String,
+    okTag: Int,
+    okFTys: List Type,
+    okTArgs: List Type,
+    hNm: String,
+    tNm: String,
+    okArm: CoreArm,
+    errArm: CoreArm
+): Option HofListLoopShape = match (okArm.caPat, errArm.caPat) {
+    (PatCtor(okCtor, Cons(PatVar(nextNm, _), Nil)),
+     PatCtor(errCtor, Cons(PatVar(errNm, _), Nil)))
+        if (okCtor != errCtor
+            && nextNm != tNm && nextNm != pCbNm && nextNm != fnName && nextNm != hNm
+            && errNm != tNm && errNm != pCbNm && errNm != fnName && errNm != hNm
+            && hlCtorMatches(ctorMap, okCtor, resAdt, okTag)) ->
+        match errArm.caBody.tnode {
+            TmMakeData(eAdt, eTag, Cons(ef0, Nil), _, _)
+                if (eAdt == resAdt
+                    && hlCtorMatches(ctorMap, errCtor, eAdt, eTag)
+                    && hlIsVar(ef0, errNm)
+                    && hlIsSelfCall3Var(okArm.caBody, fnName, xsIdx, accIdx, cbIdx, tNm, nextNm, pCbNm)) ->
+                Some(HlTryFoldl {
+                    hlTfXsIdx: xsIdx,
+                    hlTfAccIdx: accIdx,
+                    hlTfCbIdx: cbIdx,
+                    hlTfListTy: listTy,
+                    hlTfElemTy: elemTy,
+                    hlTfAccTy: accTy,
+                    hlTfResTy: retTy,
+                    hlTfAdtName: resAdt,
+                    hlTfOkCtor: okCtor,
+                    hlTfOkTag: okTag,
+                    hlTfOkFieldTys: okFTys,
+                    hlTfOkTypeArgs: okTArgs,
+                    hlTfErrCtor: errCtor,
+                }),
+            _ -> None,
+        },
+    _ -> None,
+}
+
+def hlDetectFoldOrTryFold(
+    fnName: String,
+    ctorMap: Map String (String, VariantInfo),
+    xsIdx: Int,
+    accIdx: Int,
+    cbIdx: Int,
+    pAccNm: String,
+    pCbNm: String,
+    listTy: Type,
+    elemTy: Type,
+    accTy: Type,
+    retTy: Type,
+    cbRet: Type,
+    nilBody: TaggedTerm,
+    hNm: String,
+    tNm: String,
+    consBody: TaggedTerm
+): Option HofListLoopShape =
+    if (hlTypesEqMod(cbRet, accTy) && hlTypesEqMod(retTy, accTy) && hlIsVar(nilBody, pAccNm)) {
+        let foldOk = match hlSelfCall3AccArg(consBody, fnName, xsIdx, accIdx, cbIdx, tNm, pCbNm) {
+            Some(a) -> hlIsClsCall2(a, pCbNm, pAccNm, hNm),
+            None -> match consBody.tnode {
+                TmLet(lvd, e1, e2)
+                    if (hlIsClsCall2(e1, pCbNm, pAccNm, hNm)
+                        && lvd.vname != tNm && lvd.vname != pCbNm && lvd.vname != fnName
+                        && lvd.vname != pAccNm && lvd.vname != hNm) ->
+                    hlIsSelfCall3Var(e2, fnName, xsIdx, accIdx, cbIdx, tNm, lvd.vname, pCbNm),
+                _ -> false,
+            },
+        };
+        if (foldOk) Some(HlFoldl {
+            hlFlXsIdx: xsIdx,
+            hlFlAccIdx: accIdx,
+            hlFlCbIdx: cbIdx,
+            hlFlListTy: listTy,
+            hlFlElemTy: elemTy,
+            hlFlAccTy: accTy,
+        }) else None
+    } else if (hlTypesEqMod(cbRet, retTy) && !hlTypeBlocksCell(retTy)) {
+        match nilBody.tnode {
+            TmMakeData(resAdt, okTag, Cons(nf0, Nil), okFTys, okTArgs) if (hlIsVar(nf0, pAccNm)) -> {
+                let armsOpt: Option (List CoreArm) = match consBody.tnode {
+                    TmMatch(sc2, arms2) if (hlIsClsCall2(sc2, pCbNm, pAccNm, hNm)) -> Some(arms2),
+                    TmLet(lvd, e1, e2)
+                        if (hlIsClsCall2(e1, pCbNm, pAccNm, hNm)
+                            && lvd.vname != tNm && lvd.vname != pCbNm && lvd.vname != fnName
+                            && lvd.vname != pAccNm && lvd.vname != hNm) ->
+                        match e2.tnode {
+                            TmMatch(sc2, arms2) if (hlIsVar(sc2, lvd.vname)) -> Some(arms2),
+                            _ -> None,
+                        },
+                    _ -> None,
+                };
+                match armsOpt {
+                    Some(Cons(ta0, Cons(ta1, Nil)))
+                        if (match ta0.caGuard { None -> true, Some(_) -> false }
+                            && match ta1.caGuard { None -> true, Some(_) -> false }) ->
+                        match hlCheckTryFoldArms(fnName, ctorMap, xsIdx, accIdx, cbIdx, pCbNm, listTy, elemTy, accTy, retTy, resAdt, okTag, okFTys, okTArgs, hNm, tNm, ta0, ta1) {
+                            Some(r) -> Some(r),
+                            None -> hlCheckTryFoldArms(fnName, ctorMap, xsIdx, accIdx, cbIdx, pCbNm, listTy, elemTy, accTy, retTy, resAdt, okTag, okFTys, okTArgs, hNm, tNm, ta1, ta0),
+                        },
+                    _ -> None,
+                }
+            },
+            _ -> None,
+        }
+    } else None
+
+def hlDetectMapOrFilterRev(
+    fnName: String,
+    ctorMap: Map String (String, VariantInfo),
+    xsIdx: Int,
+    accIdx: Int,
+    cbIdx: Int,
+    pXsNm: String,
+    pAccNm: String,
+    pCbNm: String,
+    listTy: Type,
+    elemTy: Type,
+    accTy: Type,
+    cbRet: Type,
+    nilBody: TaggedTerm,
+    hNm: String,
+    tNm: String,
+    consBody: TaggedTerm
+): Option HofListLoopShape = {
+    let nilSafe =
+        !hlTermCallsFn(nilBody, fnName)
+        && !hlTermMentionsVar(nilBody, pXsNm)
+        && !hlTermMentionsVar(nilBody, pCbNm)
+        && hlNodesWithin(nilBody, 24);
+    if (!nilSafe) None
+    else match hlListElemType(accTy) {
+        None -> None,
+        Some(accElemTy) -> {
+            let mapOpt: Option (String, Int, List Type, List Type) =
+                if (!hlTypesEqMod(cbRet, accElemTy)) None
+                else match hlSelfCall3AccArg(consBody, fnName, xsIdx, accIdx, cbIdx, tNm, pCbNm) {
+                    Some(accArg) -> match hlExtractConsVarTail(ctorMap, accArg, pAccNm) {
+                        Some((hd, adt, tag, ftys, targs)) if (hlIsClsCall1(hd, pCbNm, hNm)) -> Some((adt, tag, ftys, targs)),
+                        _ -> None,
+                    },
+                    None -> match consBody.tnode {
+                        TmLet(v1, e1, e2)
+                            if (hlIsClsCall1(e1, pCbNm, hNm)
+                                && v1.vname != tNm && v1.vname != pCbNm && v1.vname != fnName
+                                && v1.vname != pAccNm && v1.vname != hNm) ->
+                            match e2.tnode {
+                                TmLet(v2, cTm, callTm)
+                                    if (v2.vname != tNm && v2.vname != pCbNm && v2.vname != fnName
+                                        && v2.vname != pAccNm && v2.vname != hNm && v2.vname != v1.vname) ->
+                                    match hlExtractConsVarTail(ctorMap, cTm, pAccNm) {
+                                        Some((hd, adt, tag, ftys, targs))
+                                            if (hlIsVar(hd, v1.vname) && hlIsSelfCall3Var(callTm, fnName, xsIdx, accIdx, cbIdx, tNm, v2.vname, pCbNm)) ->
+                                            Some((adt, tag, ftys, targs)),
+                                        _ -> None,
+                                    },
+                                _ -> match hlSelfCall3AccArg(e2, fnName, xsIdx, accIdx, cbIdx, tNm, pCbNm) {
+                                    Some(accArg) -> match hlExtractConsVarTail(ctorMap, accArg, pAccNm) {
+                                        Some((hd, adt, tag, ftys, targs)) if (hlIsVar(hd, v1.vname)) -> Some((adt, tag, ftys, targs)),
+                                        _ -> None,
+                                    },
+                                    None -> None,
+                                },
+                            },
+                        _ -> None,
+                    },
+                };
+            match mapOpt {
+                Some((cAdt, cTag, cFTys, cTArgs)) -> Some(HlMapRev {
+                    hlMrXsIdx: xsIdx,
+                    hlMrCbIdx: cbIdx,
+                    hlMrAccIdx: accIdx,
+                    hlMrListTy: listTy,
+                    hlMrElemTy: elemTy,
+                    hlMrAccTy: accTy,
+                    hlMrOutElemTy: cbRet,
+                    hlMrAccParam: pAccNm,
+                    hlMrNilBody: nilBody,
+                    hlMrConsAdt: cAdt,
+                    hlMrConsTag: cTag,
+                    hlMrConsFieldTys: cFTys,
+                    hlMrConsTypeArgs: cTArgs,
+                }),
+                None ->
+                    if (!hlTypesEqMod(cbRet, TyCon("Bool")) || !hlTypesEqMod(accElemTy, elemTy)) None
+                    else match consBody.tnode {
+                        TmIf(cond, th, el)
+                            if (hlIsClsCall1(cond, pCbNm, hNm)
+                                && hlIsSelfCall3Var(el, fnName, xsIdx, accIdx, cbIdx, tNm, pAccNm, pCbNm)) -> {
+                            let fOpt: Option (String, Int, List Type, List Type) = match th.tnode {
+                                TmLet(v2, cTm, callTm)
+                                    if (v2.vname != tNm && v2.vname != pCbNm && v2.vname != fnName
+                                        && v2.vname != pAccNm && v2.vname != hNm) ->
+                                    match hlExtractConsVarTail(ctorMap, cTm, pAccNm) {
+                                        Some((hd, adt, tag, ftys, targs))
+                                            if (hlIsVar(hd, hNm) && hlIsSelfCall3Var(callTm, fnName, xsIdx, accIdx, cbIdx, tNm, v2.vname, pCbNm)) ->
+                                            Some((adt, tag, ftys, targs)),
+                                        _ -> None,
+                                    },
+                                _ -> match hlSelfCall3AccArg(th, fnName, xsIdx, accIdx, cbIdx, tNm, pCbNm) {
+                                    Some(accArg) -> match hlExtractConsVarTail(ctorMap, accArg, pAccNm) {
+                                        Some((hd, adt, tag, ftys, targs)) if (hlIsVar(hd, hNm)) -> Some((adt, tag, ftys, targs)),
+                                        _ -> None,
+                                    },
+                                    None -> None,
+                                },
+                            };
+                            match fOpt {
+                                Some((cAdt, cTag, cFTys, cTArgs)) -> Some(HlFilterRev {
+                                    hlFrXsIdx: xsIdx,
+                                    hlFrCbIdx: cbIdx,
+                                    hlFrAccIdx: accIdx,
+                                    hlFrListTy: listTy,
+                                    hlFrElemTy: elemTy,
+                                    hlFrAccTy: accTy,
+                                    hlFrAccParam: pAccNm,
+                                    hlFrNilBody: nilBody,
+                                    hlFrConsAdt: cAdt,
+                                    hlFrConsTag: cTag,
+                                    hlFrConsFieldTys: cFTys,
+                                    hlFrConsTypeArgs: cTArgs,
+                                }),
+                                None -> None,
+                            }
+                        },
+                        _ -> None,
+                    },
+            }
+        },
+    }
+}
+
+def hlDetect3ParamListHof(
+    fd: FunDef,
+    ctorMap: Map String (String, VariantInfo),
+    p0: VarDecl,
+    p1: VarDecl,
+    p2: VarDecl,
+    retTy: Type
+): Option HofListLoopShape = match fd.fnBody.tnode {
+    TmMatch(scrut, arms) -> match scrut.tnode {
+        TmTuple(Cons(sc0, Cons(sc1, Nil))) ->
+            hlDetectForEachZip(fd.fnName, p0, p1, p2, retTy, sc0, sc1, arms),
+        TmVar(scrutNm) if (scrutNm == p0.vname) -> {
+            let roleOpt: Option (Int, VarDecl, Int, VarDecl, Int, VarDecl) =
+                match (schemeBody(p1.vscm), schemeBody(p2.vscm)) {
+                    (TyArr(_, _, _), _) -> Some((0, p0, 2, p2, 1, p1)),
+                    (_, TyArr(_, _, _)) -> Some((0, p0, 1, p1, 2, p2)),
+                    _ -> None,
+                };
+            match roleOpt {
+                None -> None,
+                Some((xsIdx, pXs, accIdx, pAcc, cbIdx, pCb)) -> {
+                    let listTy = schemeBody(pXs.vscm);
+                    let accTy = schemeBody(pAcc.vscm);
+                    match (hlListElemType(listTy), schemeBody(pCb.vscm)) {
+                        (Some(elemTy), TyArr(_, cbArgs, cbRet))
+                            if (!hlTypeBlocksCell(listTy) && !hlTypeBlocksCell(accTy)) ->
+                            match hlSplitNilConsArms(arms) {
+                                Some((nilBody, hNm, tNm, consBody))
+                                    if (hNm != pAcc.vname && tNm != pAcc.vname
+                                        && hNm != pCb.vname && tNm != pCb.vname
+                                        && hNm != fd.fnName && tNm != fd.fnName) ->
+                                    match cbArgs {
+                                        Cons(ca0, Cons(ca1, Nil))
+                                            if (hlTypesEqMod(ca0, accTy) && hlTypesEqMod(ca1, elemTy)) ->
+                                            hlDetectFoldOrTryFold(
+                                                fd.fnName, ctorMap, xsIdx, accIdx, cbIdx, pAcc.vname, pCb.vname,
+                                                listTy, elemTy, accTy, retTy, cbRet, nilBody, hNm, tNm, consBody
+                                            ),
+                                        Cons(ca0, Nil) if (hlTypesEqMod(ca0, elemTy) && hlTypesEqMod(retTy, accTy)) ->
+                                            hlDetectMapOrFilterRev(
+                                                fd.fnName, ctorMap, xsIdx, accIdx, cbIdx, pXs.vname, pAcc.vname, pCb.vname,
+                                                listTy, elemTy, accTy, cbRet, nilBody, hNm, tNm, consBody
+                                            ),
+                                        _ -> None,
+                                    },
+                                _ -> None,
+                            },
+                        _ -> None,
+                    }
+                },
+            }
+        },
+        _ -> None,
+    },
+    _ -> None,
+}
+
+pub def hlDetectListHofShape(
+    fd: FunDef,
+    ctorMap: Map String (String, VariantInfo)
+): Option HofListLoopShape = match fd.fnFvs {
+    Cons(_, _) -> None,
+    Nil -> match schemeBody(fd.fnScm) {
+        TyArr(_, _, retTy) ->
+            if (!isTypeConcrete(schemeBody(fd.fnScm)) || hlTypeBlocksOpt(schemeBody(fd.fnScm))) None
+            else match fd.fnParams {
+                Cons(p0, Cons(p1, Nil)) -> hlDetect2ParamListHof(fd, ctorMap, p0, p1, retTy),
+                Cons(p0, Cons(p1, Cons(p2, Nil))) -> hlDetect3ParamListHof(fd, ctorMap, p0, p1, p2, retTy),
+                _ -> None,
+            },
+        _ -> None,
+    },
+}
+
+pub def hlShapeCbIdx(shape: HofListLoopShape): Int = match shape {
+    HlForEach { hlFeCbIdx } -> hlFeCbIdx,
+    HlShortBool { hlSbCbIdx } -> hlSbCbIdx,
+    HlFoldl { hlFlCbIdx } -> hlFlCbIdx,
+    HlTryFoldl { hlTfCbIdx } -> hlTfCbIdx,
+    HlFindMap { hlFmCbIdx } -> hlFmCbIdx,
+    HlMapRev { hlMrCbIdx } -> hlMrCbIdx,
+    HlFilterRev { hlFrCbIdx } -> hlFrCbIdx,
+    HlForEachZip { hlFzCbIdx } -> hlFzCbIdx,
+}
+
+// ============================================================================
+// Synthetic `TmWhile` Loop Builders (ANF-clean, exact eval order, stack cells)
+// ============================================================================
+
+def hlFresh(idCnt: Cell Int, hint: String): String =
+    allocFreshCoreBinder(idCnt, "co", hint)
+
+def hlMkTerm(sp: Span, ty: Type, nd: Term): TaggedTerm =
+    MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: nd }
+
+def hlMkVar(sp: Span, ty: Type, nm: String): TaggedTerm =
+    hlMkTerm(sp, ty, TmVar(nm))
+
+def hlMkLet(sp: Span, nm: String, ty: Type, rhs: TaggedTerm, body: TaggedTerm): TaggedTerm =
+    MkTerm { tspan: sp, tscm: body.tscm, tnode: TmLet(MkVarDecl { vname: nm, vscm: ScmMono(ty) }, rhs, body) }
+
+def hlMkCellNew(sp: Span, elemTy: Type, initVal: TaggedTerm): TaggedTerm = {
+    let cellTy = TyComp(TyCon("Cell"), elemTy);
+    hlMkTerm(sp, cellTy, TmApplyDir(
+        MkVarDecl { vname: "$gs$cellNew", vscm: ScmMono(TyArr(TyVoid, [elemTy], cellTy)) },
+        [initVal]
+    ))
+}
+
+def hlMkCellGet(sp: Span, elemTy: Type, cellNm: String): TaggedTerm = {
+    let cellTy = TyComp(TyCon("Cell"), elemTy);
+    hlMkTerm(sp, elemTy, TmApplyDir(
+        MkVarDecl { vname: "$gs$cellGet", vscm: ScmMono(TyArr(TyVoid, [cellTy], elemTy)) },
+        [hlMkVar(sp, cellTy, cellNm)]
+    ))
+}
+
+def hlMkCellSet(sp: Span, elemTy: Type, cellNm: String, valTm: TaggedTerm): TaggedTerm = {
+    let cellTy = TyComp(TyCon("Cell"), elemTy);
+    hlMkTerm(sp, TyVoid, TmApplyDir(
+        MkVarDecl { vname: "$gs$cellSet", vscm: ScmMono(TyArr(TyVoid, [cellTy, elemTy], TyVoid)) },
+        [hlMkVar(sp, cellTy, cellNm), valTm]
+    ))
+}
+
+def hlStopGo(sp: Span, goNm: String): TaggedTerm =
+    hlMkCellSet(sp, TyCon("Bool"), goNm, hlMkTerm(sp, TyCon("Bool"), TmLit(LitBool(false))))
+
+def hlIsSimple(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(_) -> true,
+    TmVar(_) -> true,
+    TmGlobalVar(_) -> true,
+    _ -> false,
+}
+
+/// Evaluate all non-simple call arguments in exact left-to-right order before loop entry.
+def hlBindArgsLeftToRight(
+    idCnt: Cell Int,
+    args: List TaggedTerm,
+    cbIdx: Int,
+    sp: Span
+): (List (VarDecl, TaggedTerm), List TaggedTerm) = {
+    let letsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+    let outRev: Cell (List TaggedTerm) = cell Nil;
+    let idx = cell 0;
+    let cur = cell args;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(a, rest) -> {
+                let i = @idx;
+                if (i == cbIdx || hlIsSimple(a)) {
+                    outRev <- Cons(a, @outRev)
+                } else {
+                    let nm = hlFresh(idCnt, "hlarg");
+                    let sc = ScmMono(schemeBody(a.tscm));
+                    letsRev <- Cons((MkVarDecl { vname: nm, vscm: sc }, a), @letsRev);
+                    outRev <- Cons(MkTerm { tspan: sp, tscm: sc, tnode: TmVar(nm) }, @outRev)
+                };
+                idx <- i + 1;
+                cur <- rest
+            },
+            Nil -> (),
+        }
+    };
+    (listRev(@letsRev), listRev(@outRev))
+}
+
+def hlWrapLets(lets: List (VarDecl, TaggedTerm), body: TaggedTerm, sp: Span): TaggedTerm =
+    foldl(listRev(lets), body, (acc, entry) -> {
+        let (vd, rhs) = entry;
+        MkTerm { tspan: sp, tscm: acc.tscm, tnode: TmLet(vd, rhs, acc) }
+    })
+
+def hlAssembleListWhile(
+    sp: Span,
+    listTy: Type,
+    xsArg: TaggedTerm,
+    curNm: String,
+    goNm: String,
+    hNm: String,
+    tNm: String,
+    nilArmBody: TaggedTerm,
+    consUserBody: TaggedTerm,
+    afterLoop: Option TaggedTerm,
+    resTy: Type
+): TaggedTerm = {
+    let boolTy = TyCon("Bool");
+    let setCur = hlMkCellSet(sp, listTy, curNm, hlMkVar(sp, listTy, tNm));
+    let consBody = hlMkTerm(sp, TyVoid, TmBlock([setCur, consUserBody]));
+    let matchTm = hlMkTerm(sp, TyVoid, TmMatch(
+        hlMkCellGet(sp, listTy, curNm),
+        [
+            MkCoreArm { caPat: PatCtor("Nil", Nil), caGuard: None, caBody: nilArmBody },
+            MkCoreArm { caPat: PatCtor("Cons", [PatVar(hNm, sp), PatVar(tNm, sp)]), caGuard: None, caBody: consBody },
+        ]
+    ));
+    let whileTm = hlMkTerm(sp, TyVoid, TmWhile(hlMkCellGet(sp, boolTy, goNm), matchTm));
+    let bodyAfterGo = match afterLoop {
+        None -> whileTm,
+        Some(retTm) -> hlMkTerm(sp, resTy, TmBlock([whileTm, retTm])),
+    };
+    let withGo = hlMkLet(
+        sp, goNm, TyComp(TyCon("Cell"), boolTy),
+        hlMkCellNew(sp, boolTy, hlMkTerm(sp, boolTy, TmLit(LitBool(true)))),
+        bodyAfterGo
+    );
+    hlMkLet(sp, curNm, TyComp(TyCon("Cell"), listTy), hlMkCellNew(sp, listTy, xsArg), withGo)
+}
+
+pub def hlBuildExpandedListLoop(
+    idCnt: Cell Int,
+    cloneTerm: (TaggedTerm, List (String, String), Span) -> TaggedTerm,
+    shape: HofListLoopShape,
+    callArgs: List TaggedTerm,
+    sp: Span
+): Option TaggedTerm = {
+    let cbIdx = hlShapeCbIdx(shape);
+    let (preLets, simpleArgs) = hlBindArgsLeftToRight(idCnt, callArgs, cbIdx, sp);
+    let boolTy = TyCon("Bool");
+    let unitTm = hlMkTerm(sp, TyVoid, TmLit(LitUnit));
+    let coreOpt: Option TaggedTerm = match shape {
+        HlForEach { hlFeXsIdx, hlFeCbIdx, hlFeListTy, hlFeElemTy } ->
+            match (listNthTerm(simpleArgs, hlFeXsIdx), listNthTerm(simpleArgs, hlFeCbIdx)) {
+                (Some(xsArg), Some(cbArg)) -> {
+                    let curNm = hlFresh(idCnt, "hl_cur");
+                    let goNm = hlFresh(idCnt, "hl_go");
+                    let hNm = hlFresh(idCnt, "hl_h");
+                    let tNm = hlFresh(idCnt, "hl_t");
+                    let consUser = hlMkTerm(sp, TyVoid, TmApplyCls(cbArg, [hlMkVar(sp, hlFeElemTy, hNm)]));
+                    Some(hlAssembleListWhile(sp, hlFeListTy, xsArg, curNm, goNm, hNm, tNm, hlStopGo(sp, goNm), consUser, None, TyVoid))
+                },
+                _ -> None,
+            },
+        HlShortBool { hlSbXsIdx, hlSbCbIdx, hlSbListTy, hlSbElemTy, hlSbIsAny } ->
+            match (listNthTerm(simpleArgs, hlSbXsIdx), listNthTerm(simpleArgs, hlSbCbIdx)) {
+                (Some(xsArg), Some(cbArg)) -> {
+                    let resNm = hlFresh(idCnt, "hl_res");
+                    let curNm = hlFresh(idCnt, "hl_cur");
+                    let goNm = hlFresh(idCnt, "hl_go");
+                    let hNm = hlFresh(idCnt, "hl_h");
+                    let tNm = hlFresh(idCnt, "hl_t");
+                    let initBool = !hlSbIsAny;
+                    let hitBool = hlSbIsAny;
+                    let cond = hlMkTerm(sp, boolTy, TmApplyCls(cbArg, [hlMkVar(sp, hlSbElemTy, hNm)]));
+                    let hitBlk = hlMkTerm(sp, TyVoid, TmBlock([
+                        hlMkCellSet(sp, boolTy, resNm, hlMkTerm(sp, boolTy, TmLit(LitBool(hitBool)))),
+                        hlStopGo(sp, goNm),
+                    ]));
+                    let consUser =
+                        if (hlSbIsAny) hlMkTerm(sp, TyVoid, TmIf(cond, hitBlk, unitTm))
+                        else hlMkTerm(sp, TyVoid, TmIf(cond, unitTm, hitBlk));
+                    let loopTm = hlAssembleListWhile(
+                        sp, hlSbListTy, xsArg, curNm, goNm, hNm, tNm,
+                        hlStopGo(sp, goNm), consUser, Some(hlMkCellGet(sp, boolTy, resNm)), boolTy
+                    );
+                    Some(hlMkLet(
+                        sp, resNm, TyComp(TyCon("Cell"), boolTy),
+                        hlMkCellNew(sp, boolTy, hlMkTerm(sp, boolTy, TmLit(LitBool(initBool)))),
+                        loopTm
+                    ))
+                },
+                _ -> None,
+            },
+        HlFoldl { hlFlXsIdx, hlFlAccIdx, hlFlCbIdx, hlFlListTy, hlFlElemTy, hlFlAccTy } ->
+            match (listNthTerm(simpleArgs, hlFlXsIdx), listNthTerm(simpleArgs, hlFlAccIdx), listNthTerm(simpleArgs, hlFlCbIdx)) {
+                (Some(xsArg), Some(accArg), Some(cbArg)) -> {
+                    let accNm = hlFresh(idCnt, "hl_acc");
+                    let curNm = hlFresh(idCnt, "hl_cur");
+                    let goNm = hlFresh(idCnt, "hl_go");
+                    let hNm = hlFresh(idCnt, "hl_h");
+                    let tNm = hlFresh(idCnt, "hl_t");
+                    let curAccNm = hlFresh(idCnt, "hl_aval");
+                    let stepCall = hlMkTerm(sp, hlFlAccTy, TmApplyCls(cbArg, [
+                        hlMkVar(sp, hlFlAccTy, curAccNm),
+                        hlMkVar(sp, hlFlElemTy, hNm),
+                    ]));
+                    let consUser = hlMkLet(sp, curAccNm, hlFlAccTy, hlMkCellGet(sp, hlFlAccTy, accNm),
+                        hlMkCellSet(sp, hlFlAccTy, accNm, stepCall));
+                    let loopTm = hlAssembleListWhile(
+                        sp, hlFlListTy, xsArg, curNm, goNm, hNm, tNm,
+                        hlStopGo(sp, goNm), consUser, Some(hlMkCellGet(sp, hlFlAccTy, accNm)), hlFlAccTy
+                    );
+                    Some(hlMkLet(
+                        sp, accNm, TyComp(TyCon("Cell"), hlFlAccTy),
+                        hlMkCellNew(sp, hlFlAccTy, accArg),
+                        loopTm
+                    ))
+                },
+                _ -> None,
+            },
+        HlTryFoldl {
+            hlTfXsIdx, hlTfAccIdx, hlTfCbIdx, hlTfListTy, hlTfElemTy, hlTfAccTy, hlTfResTy,
+            hlTfAdtName, hlTfOkCtor, hlTfOkTag, hlTfOkFieldTys, hlTfOkTypeArgs, hlTfErrCtor
+        } ->
+            match (listNthTerm(simpleArgs, hlTfXsIdx), listNthTerm(simpleArgs, hlTfAccIdx), listNthTerm(simpleArgs, hlTfCbIdx)) {
+                (Some(xsArg), Some(accArg), Some(cbArg)) -> {
+                    let accNm = hlFresh(idCnt, "hl_acc");
+                    let resNm = hlFresh(idCnt, "hl_res");
+                    let initOkNm = hlFresh(idCnt, "hl_ok0");
+                    let curNm = hlFresh(idCnt, "hl_cur");
+                    let goNm = hlFresh(idCnt, "hl_go");
+                    let hNm = hlFresh(idCnt, "hl_h");
+                    let tNm = hlFresh(idCnt, "hl_t");
+                    let finAccNm = hlFresh(idCnt, "hl_facc");
+                    let finOkNm = hlFresh(idCnt, "hl_fok");
+                    let curAccNm = hlFresh(idCnt, "hl_aval");
+                    let stepResNm = hlFresh(idCnt, "hl_sres");
+                    let nextNm = hlFresh(idCnt, "hl_next");
+                    let initOk = hlMkTerm(sp, hlTfResTy, TmMakeData(
+                        hlTfAdtName, hlTfOkTag, [accArg], hlTfOkFieldTys, hlTfOkTypeArgs
+                    ));
+                    let finOk = hlMkTerm(sp, hlTfResTy, TmMakeData(
+                        hlTfAdtName, hlTfOkTag, [hlMkVar(sp, hlTfAccTy, finAccNm)], hlTfOkFieldTys, hlTfOkTypeArgs
+                    ));
+                    let nilAct = hlMkLet(sp, finAccNm, hlTfAccTy, hlMkCellGet(sp, hlTfAccTy, accNm),
+                        hlMkLet(sp, finOkNm, hlTfResTy, finOk,
+                            hlMkTerm(sp, TyVoid, TmBlock([
+                                hlMkCellSet(sp, hlTfResTy, resNm, hlMkVar(sp, hlTfResTy, finOkNm)),
+                                hlStopGo(sp, goNm),
+                            ]))));
+                    let stepCall = hlMkTerm(sp, hlTfResTy, TmApplyCls(cbArg, [
+                        hlMkVar(sp, hlTfAccTy, curAccNm),
+                        hlMkVar(sp, hlTfElemTy, hNm),
+                    ]));
+                    let stepMatch = hlMkTerm(sp, TyVoid, TmMatch(
+                        hlMkVar(sp, hlTfResTy, stepResNm),
+                        [
+                            MkCoreArm {
+                                caPat: PatCtor(hlTfOkCtor, [PatVar(nextNm, sp)]),
+                                caGuard: None,
+                                caBody: hlMkCellSet(sp, hlTfAccTy, accNm, hlMkVar(sp, hlTfAccTy, nextNm)),
+                            },
+                            MkCoreArm {
+                                caPat: PatCtor(hlTfErrCtor, [PatWild]),
+                                caGuard: None,
+                                caBody: hlMkTerm(sp, TyVoid, TmBlock([
+                                    hlMkCellSet(sp, hlTfResTy, resNm, hlMkVar(sp, hlTfResTy, stepResNm)),
+                                    hlStopGo(sp, goNm),
+                                ])),
+                            },
+                        ]
+                    ));
+                    let consUser = hlMkLet(sp, curAccNm, hlTfAccTy, hlMkCellGet(sp, hlTfAccTy, accNm),
+                        hlMkLet(sp, stepResNm, hlTfResTy, stepCall, stepMatch));
+                    let loopTm = hlAssembleListWhile(
+                        sp, hlTfListTy, xsArg, curNm, goNm, hNm, tNm,
+                        nilAct, consUser, Some(hlMkCellGet(sp, hlTfResTy, resNm)), hlTfResTy
+                    );
+                    let withRes = hlMkLet(
+                        sp, initOkNm, hlTfResTy, initOk,
+                        hlMkLet(
+                            sp, resNm, TyComp(TyCon("Cell"), hlTfResTy),
+                            hlMkCellNew(sp, hlTfResTy, hlMkVar(sp, hlTfResTy, initOkNm)),
+                            loopTm
+                        )
+                    );
+                    Some(hlMkLet(
+                        sp, accNm, TyComp(TyCon("Cell"), hlTfAccTy),
+                        hlMkCellNew(sp, hlTfAccTy, accArg),
+                        withRes
+                    ))
+                },
+                _ -> None,
+            },
+        HlFindMap { hlFmXsIdx, hlFmCbIdx, hlFmListTy, hlFmElemTy, hlFmResTy, hlFmNoneTerm, hlFmSomeCtor, hlFmNoneCtor } ->
+            match (listNthTerm(simpleArgs, hlFmXsIdx), listNthTerm(simpleArgs, hlFmCbIdx)) {
+                (Some(xsArg), Some(cbArg)) -> {
+                    let resNm = hlFresh(idCnt, "hl_res");
+                    let initNoneNm = hlFresh(idCnt, "hl_none");
+                    let curNm = hlFresh(idCnt, "hl_cur");
+                    let goNm = hlFresh(idCnt, "hl_go");
+                    let hNm = hlFresh(idCnt, "hl_h");
+                    let tNm = hlFresh(idCnt, "hl_t");
+                    let optNm = hlFresh(idCnt, "hl_opt");
+                    let clonedNone = cloneTerm(hlFmNoneTerm, Nil, sp);
+                    let callTm = hlMkTerm(sp, hlFmResTy, TmApplyCls(cbArg, [hlMkVar(sp, hlFmElemTy, hNm)]));
+                    let matchOpt = hlMkTerm(sp, TyVoid, TmMatch(
+                        hlMkVar(sp, hlFmResTy, optNm),
+                        [
+                            MkCoreArm {
+                                caPat: PatCtor(hlFmSomeCtor, [PatWild]),
+                                caGuard: None,
+                                caBody: hlMkTerm(sp, TyVoid, TmBlock([
+                                    hlMkCellSet(sp, hlFmResTy, resNm, hlMkVar(sp, hlFmResTy, optNm)),
+                                    hlStopGo(sp, goNm),
+                                ])),
+                            },
+                            MkCoreArm {
+                                caPat: PatCtor(hlFmNoneCtor, Nil),
+                                caGuard: None,
+                                caBody: unitTm,
+                            },
+                        ]
+                    ));
+                    let consUser = hlMkLet(sp, optNm, hlFmResTy, callTm, matchOpt);
+                    let loopTm = hlAssembleListWhile(
+                        sp, hlFmListTy, xsArg, curNm, goNm, hNm, tNm,
+                        hlStopGo(sp, goNm), consUser, Some(hlMkCellGet(sp, hlFmResTy, resNm)), hlFmResTy
+                    );
+                    Some(hlMkLet(
+                        sp, initNoneNm, hlFmResTy, clonedNone,
+                        hlMkLet(
+                            sp, resNm, TyComp(TyCon("Cell"), hlFmResTy),
+                            hlMkCellNew(sp, hlFmResTy, hlMkVar(sp, hlFmResTy, initNoneNm)),
+                            loopTm
+                        )
+                    ))
+                },
+                _ -> None,
+            },
+        HlMapRev {
+            hlMrXsIdx, hlMrCbIdx, hlMrAccIdx, hlMrListTy, hlMrElemTy, hlMrAccTy, hlMrOutElemTy,
+            hlMrAccParam, hlMrNilBody, hlMrConsAdt, hlMrConsTag, hlMrConsFieldTys, hlMrConsTypeArgs
+        } ->
+            match (listNthTerm(simpleArgs, hlMrXsIdx), listNthTerm(simpleArgs, hlMrAccIdx), listNthTerm(simpleArgs, hlMrCbIdx)) {
+                (Some(xsArg), Some(accArg), Some(cbArg)) -> {
+                    let accNm = hlFresh(idCnt, "hl_acc");
+                    let finAccNm = hlFresh(idCnt, "hl_facc");
+                    let curNm = hlFresh(idCnt, "hl_cur");
+                    let goNm = hlFresh(idCnt, "hl_go");
+                    let hNm = hlFresh(idCnt, "hl_h");
+                    let tNm = hlFresh(idCnt, "hl_t");
+                    let mappedNm = hlFresh(idCnt, "hl_mval");
+                    let prevNm = hlFresh(idCnt, "hl_prev");
+                    let consNm = hlFresh(idCnt, "hl_cons");
+                    let clonedNil = cloneTerm(hlMrNilBody, [(hlMrAccParam, finAccNm)], sp);
+                    let afterTm = hlMkLet(sp, finAccNm, hlMrAccTy, hlMkCellGet(sp, hlMrAccTy, accNm), clonedNil);
+                    let callTm = hlMkTerm(sp, hlMrOutElemTy, TmApplyCls(cbArg, [hlMkVar(sp, hlMrElemTy, hNm)]));
+                    let consTm = hlMkTerm(sp, hlMrAccTy, TmMakeData(
+                        hlMrConsAdt, hlMrConsTag,
+                        [hlMkVar(sp, hlMrOutElemTy, mappedNm), hlMkVar(sp, hlMrAccTy, prevNm)],
+                        hlMrConsFieldTys, hlMrConsTypeArgs
+                    ));
+                    let consUser = hlMkLet(sp, mappedNm, hlMrOutElemTy, callTm,
+                        hlMkLet(sp, prevNm, hlMrAccTy, hlMkCellGet(sp, hlMrAccTy, accNm),
+                            hlMkLet(sp, consNm, hlMrAccTy, consTm,
+                                hlMkCellSet(sp, hlMrAccTy, accNm, hlMkVar(sp, hlMrAccTy, consNm)))));
+                    let loopTm = hlAssembleListWhile(
+                        sp, hlMrListTy, xsArg, curNm, goNm, hNm, tNm,
+                        hlStopGo(sp, goNm), consUser, Some(afterTm), hlMrAccTy
+                    );
+                    Some(hlMkLet(
+                        sp, accNm, TyComp(TyCon("Cell"), hlMrAccTy),
+                        hlMkCellNew(sp, hlMrAccTy, accArg),
+                        loopTm
+                    ))
+                },
+                _ -> None,
+            },
+        HlFilterRev {
+            hlFrXsIdx, hlFrCbIdx, hlFrAccIdx, hlFrListTy, hlFrElemTy, hlFrAccTy,
+            hlFrAccParam, hlFrNilBody, hlFrConsAdt, hlFrConsTag, hlFrConsFieldTys, hlFrConsTypeArgs
+        } ->
+            match (listNthTerm(simpleArgs, hlFrXsIdx), listNthTerm(simpleArgs, hlFrAccIdx), listNthTerm(simpleArgs, hlFrCbIdx)) {
+                (Some(xsArg), Some(accArg), Some(cbArg)) -> {
+                    let accNm = hlFresh(idCnt, "hl_acc");
+                    let finAccNm = hlFresh(idCnt, "hl_facc");
+                    let curNm = hlFresh(idCnt, "hl_cur");
+                    let goNm = hlFresh(idCnt, "hl_go");
+                    let hNm = hlFresh(idCnt, "hl_h");
+                    let tNm = hlFresh(idCnt, "hl_t");
+                    let prevNm = hlFresh(idCnt, "hl_prev");
+                    let consNm = hlFresh(idCnt, "hl_cons");
+                    let clonedNil = cloneTerm(hlFrNilBody, [(hlFrAccParam, finAccNm)], sp);
+                    let afterTm = hlMkLet(sp, finAccNm, hlFrAccTy, hlMkCellGet(sp, hlFrAccTy, accNm), clonedNil);
+                    let cond = hlMkTerm(sp, boolTy, TmApplyCls(cbArg, [hlMkVar(sp, hlFrElemTy, hNm)]));
+                    let consTm = hlMkTerm(sp, hlFrAccTy, TmMakeData(
+                        hlFrConsAdt, hlFrConsTag,
+                        [hlMkVar(sp, hlFrElemTy, hNm), hlMkVar(sp, hlFrAccTy, prevNm)],
+                        hlFrConsFieldTys, hlFrConsTypeArgs
+                    ));
+                    let keepBody = hlMkLet(sp, prevNm, hlFrAccTy, hlMkCellGet(sp, hlFrAccTy, accNm),
+                        hlMkLet(sp, consNm, hlFrAccTy, consTm,
+                            hlMkCellSet(sp, hlFrAccTy, accNm, hlMkVar(sp, hlFrAccTy, consNm))));
+                    let consUser = hlMkTerm(sp, TyVoid, TmIf(cond, keepBody, unitTm));
+                    let loopTm = hlAssembleListWhile(
+                        sp, hlFrListTy, xsArg, curNm, goNm, hNm, tNm,
+                        hlStopGo(sp, goNm), consUser, Some(afterTm), hlFrAccTy
+                    );
+                    Some(hlMkLet(
+                        sp, accNm, TyComp(TyCon("Cell"), hlFrAccTy),
+                        hlMkCellNew(sp, hlFrAccTy, accArg),
+                        loopTm
+                    ))
+                },
+                _ -> None,
+            },
+        HlForEachZip { hlFzXsIdx, hlFzYsIdx, hlFzCbIdx, hlFzListXTy, hlFzElemXTy, hlFzListYTy, hlFzElemYTy } ->
+            match (listNthTerm(simpleArgs, hlFzXsIdx), listNthTerm(simpleArgs, hlFzYsIdx), listNthTerm(simpleArgs, hlFzCbIdx)) {
+                (Some(xsArg), Some(ysArg), Some(cbArg)) -> {
+                    let curXNm = hlFresh(idCnt, "hl_curx");
+                    let curYNm = hlFresh(idCnt, "hl_cury");
+                    let goNm = hlFresh(idCnt, "hl_go");
+                    let cxNm = hlFresh(idCnt, "hl_cx");
+                    let cyNm = hlFresh(idCnt, "hl_cy");
+                    let xNm = hlFresh(idCnt, "hl_x");
+                    let xrNm = hlFresh(idCnt, "hl_xr");
+                    let yNm = hlFresh(idCnt, "hl_y");
+                    let yrNm = hlFresh(idCnt, "hl_yr");
+                    let tupTy = TyTuple([hlFzListXTy, hlFzListYTy]);
+                    let tupScrut = hlMkTerm(sp, tupTy, TmTuple([
+                        hlMkVar(sp, hlFzListXTy, cxNm),
+                        hlMkVar(sp, hlFzListYTy, cyNm),
+                    ]));
+                    let stepBody = hlMkTerm(sp, TyVoid, TmBlock([
+                        hlMkCellSet(sp, hlFzListXTy, curXNm, hlMkVar(sp, hlFzListXTy, xrNm)),
+                        hlMkCellSet(sp, hlFzListYTy, curYNm, hlMkVar(sp, hlFzListYTy, yrNm)),
+                        hlMkTerm(sp, TyVoid, TmApplyCls(cbArg, [
+                            hlMkVar(sp, hlFzElemXTy, xNm),
+                            hlMkVar(sp, hlFzElemYTy, yNm),
+                        ])),
+                    ]));
+                    let matchTm = hlMkTerm(sp, TyVoid, TmMatch(
+                        tupScrut,
+                        [
+                            MkCoreArm {
+                                caPat: PatTuple([
+                                    PatCtor("Cons", [PatVar(xNm, sp), PatVar(xrNm, sp)]),
+                                    PatCtor("Cons", [PatVar(yNm, sp), PatVar(yrNm, sp)]),
+                                ]),
+                                caGuard: None,
+                                caBody: stepBody,
+                            },
+                            MkCoreArm {
+                                caPat: PatWild,
+                                caGuard: None,
+                                caBody: hlStopGo(sp, goNm),
+                            },
+                        ]
+                    ));
+                    let loopBody = hlMkLet(sp, cxNm, hlFzListXTy, hlMkCellGet(sp, hlFzListXTy, curXNm),
+                        hlMkLet(sp, cyNm, hlFzListYTy, hlMkCellGet(sp, hlFzListYTy, curYNm), matchTm));
+                    let whileTm = hlMkTerm(sp, TyVoid, TmWhile(hlMkCellGet(sp, boolTy, goNm), loopBody));
+                    let withGo = hlMkLet(
+                        sp, goNm, TyComp(TyCon("Cell"), boolTy),
+                        hlMkCellNew(sp, boolTy, hlMkTerm(sp, boolTy, TmLit(LitBool(true)))),
+                        whileTm
+                    );
+                    let withY = hlMkLet(sp, curYNm, TyComp(TyCon("Cell"), hlFzListYTy), hlMkCellNew(sp, hlFzListYTy, ysArg), withGo);
+                    Some(hlMkLet(sp, curXNm, TyComp(TyCon("Cell"), hlFzListXTy), hlMkCellNew(sp, hlFzListXTy, xsArg), withY))
+                },
+                _ -> None,
+            },
+    };
+    match coreOpt {
+        Some(coreTm) -> Some(hlWrapLets(preLets, coreTm, sp)),
+        None -> None,
+    }
+}
+
+// ============================================================================
+// Pillar 2: `TmWhile`-Based HOF Eligibility & Cost Analysis
+// ============================================================================
+
+pub def hlTermHasWhile(tm: TaggedTerm): Bool = match tm.tnode {
+    TmWhile(_, _) -> true,
+    _ -> anyChild(tm, c -> hlTermHasWhile(c)),
+}
+
+pub def hlParamCalledAsClosure(tm: TaggedTerm, paramName: String): Bool = match tm.tnode {
+    TmApplyCls(callee, args) ->
+        hlIsVar(callee, paramName)
+        || hlParamCalledAsClosure(callee, paramName)
+        || any(args, a -> hlParamCalledAsClosure(a, paramName)),
+    TmLet(vd, e1, e2) ->
+        hlParamCalledAsClosure(e1, paramName)
+        || (vd.vname != paramName && hlParamCalledAsClosure(e2, paramName)),
+    TmMakeCls(vd, _, body) ->
+        vd.vname != paramName && hlParamCalledAsClosure(body, paramName),
+    TmMatch(s, arms) ->
+        hlParamCalledAsClosure(s, paramName)
+        || any(arms, (a: CoreArm) ->
+            !patBindsName(a.caPat, paramName)
+            && ((match a.caGuard { Some(g) -> hlParamCalledAsClosure(g, paramName), None -> false })
+                || hlParamCalledAsClosure(a.caBody, paramName))
+        ),
+    _ -> anyChild(tm, c -> hlParamCalledAsClosure(c, paramName)),
+}
+
+def hlAddTermListCost(es: List TaggedTerm, base: Int, externs: Map String ExternDef): Int = match es {
+    Nil -> base,
+    Cons(e, rest) -> {
+        let c = hlWhileHofTermCost(e, externs);
+        if (c < 0) -1 else hlAddTermListCost(rest, base + c, externs)
+    },
+}
+
+def hlPatListCost(ps: List Pattern, acc: Int): Int = match ps {
+    Nil -> acc,
+    Cons(p, rest) -> hlPatListCost(rest, acc + hlPatCost(p)),
+}
+
+def hlPatStructCost(fs: List (String, Pattern, Span, Bool), acc: Int): Int = match fs {
+    Nil -> acc,
+    Cons((_, p, _, _), rest) -> hlPatStructCost(rest, acc + hlPatCost(p)),
+}
+
+pub def hlPatCost(pat: Pattern): Int = match pat {
+    PatWild -> 1,
+    PatVar(_, _) -> 1,
+    PatLit(_) -> 1,
+    PatTuple(ps) -> hlPatListCost(ps, 1),
+    PatCtor(_, ps) -> hlPatListCost(ps, 1),
+    PatStruct(_, fs) -> hlPatStructCost(fs, 1),
+}
+
+def hlAddArmListCost(arms: List CoreArm, base: Int, externs: Map String ExternDef): Int = match arms {
+    Nil -> base,
+    Cons(a, rest) -> {
+        let b0 = base + hlPatCost(a.caPat);
+        let b1 = match a.caGuard {
+            Some(g) -> {
+                let cg = hlWhileHofTermCost(g, externs);
+                if (cg < 0) -1 else b0 + cg
+            },
+            None -> b0,
+        };
+        if (b1 < 0) -1
+        else {
+            let cb = hlWhileHofTermCost(a.caBody, externs);
+            if (cb < 0) -1 else hlAddArmListCost(rest, b1 + cb, externs)
+        }
+    },
+}
+
+/// Cost estimator mirroring `coCombinatorTermCost`, except allowing `TmWhile`
+/// so small `while`-based HOFs (`forEachIndexed`, `foldIndexed`, `anyIndexed`,
+/// `Vec.forEach`, `MutArray.fmap`, `ImmArray.fmap`, etc.) can be inlined at
+/// call sites passing a known closure, while larger `while`-HOFs (`mapProject`,
+/// `Vec.fmap`, etc.) fall back cleanly to single-copy `$spec$` specialization.
+pub def hlWhileHofTermCost(tm: TaggedTerm, externs: Map String ExternDef): Int = {
+    let ty = schemeBody(tm.tscm);
+    if (!isTypeConcrete(ty) || hlTypeBlocksOpt(ty)) -1
+    else match tm.tnode {
+        TmWhile(c, b) -> {
+            let cc = hlWhileHofTermCost(c, externs);
+            if (cc < 0) -1
+            else {
+                let cb = hlWhileHofTermCost(b, externs);
+                if (cb < 0) -1 else 4 + cc + cb
+            }
+        },
+        TmLit(_) -> 1,
+        TmVar(_) -> 1,
+        TmGlobalVar(_) -> 1,
+        TmTuple(es) -> hlAddTermListCost(es, 1, externs),
+        TmBlock(es) -> hlAddTermListCost(es, 1, externs),
+        TmMakeCls(vd, cls, body) ->
+            if (listContainsStr(cls.clsFvs, vd.vname) || hlTypeBlocksOpt(schemeBody(vd.vscm))) -1
+            else {
+                let cb = hlWhileHofTermCost(body, externs);
+                if (cb < 0) -1 else 2 + cb
+            },
+        TmApplyCls(c, args) -> {
+            let cc = hlWhileHofTermCost(c, externs);
+            if (cc < 0) -1 else hlAddTermListCost(args, 2 + cc, externs)
+        },
+        TmApplyDir(vd, args) ->
+            if (
+                vd.vname == "$gs$contract_fail"
+                || vd.vname == "__sdr_requires"
+                || vd.vname == "__sdr_ensures"
+                || vd.vname == "__sdr_invariant"
+                || vd.vname == "__sdr_decreases"
+                || (match intrinsicSendClosureArg(vd.vname) { Some(_) -> true, None -> false })
+                || mapContains(externs, vd.vname)
+            ) -1
+            else hlAddTermListCost(args, 2, externs),
+        TmBin(_, l, r) -> {
+            let cl = hlWhileHofTermCost(l, externs);
+            if (cl < 0) -1
+            else {
+                let cr = hlWhileHofTermCost(r, externs);
+                if (cr < 0) -1 else 1 + cl + cr
+            }
+        },
+        TmUn(_, e) -> {
+            let ce = hlWhileHofTermCost(e, externs);
+            if (ce < 0) -1 else 1 + ce
+        },
+        TmGetTag(e) -> {
+            let ce = hlWhileHofTermCost(e, externs);
+            if (ce < 0) -1 else 1 + ce
+        },
+        TmLet(vd, v, b) ->
+            if (hlTypeBlocksOpt(schemeBody(vd.vscm))) -1
+            else {
+                let cv = hlWhileHofTermCost(v, externs);
+                if (cv < 0) -1
+                else {
+                    let cb = hlWhileHofTermCost(b, externs);
+                    if (cb < 0) -1 else 1 + cv + cb
+                }
+            },
+        TmIf(c, t, e) -> {
+            let cc = hlWhileHofTermCost(c, externs);
+            if (cc < 0) -1
+            else {
+                let ct = hlWhileHofTermCost(t, externs);
+                if (ct < 0) -1
+                else {
+                    let ce = hlWhileHofTermCost(e, externs);
+                    if (ce < 0) -1 else 1 + cc + ct + ce
+                }
+            }
+        },
+        TmMatch(s, arms) ->
+            if (listLen(arms) > 6 || !all(arms, (a: CoreArm) -> leafPatOk(a.caPat))) -1
+            else {
+                let cs = hlWhileHofTermCost(s, externs);
+                if (cs < 0) -1 else hlAddArmListCost(arms, 1 + listLen(arms) + cs, externs)
+            },
+        TmMakeData(_, _, fs, fTys, tArgs) ->
+            if (any(fTys, t -> hlTypeBlocksOpt(t)) || any(tArgs, t -> hlTypeBlocksOpt(t))) -1
+            else hlAddTermListCost(fs, 1, externs),
+    }
+}

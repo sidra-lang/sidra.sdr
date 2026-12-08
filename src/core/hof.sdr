@@ -5,7 +5,7 @@ use std.control.{Foldable, forEach, foldl, any, all}
 use std.option.{Option, Some, None, mapOption}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.str.{intToStr, strStartsWith, strJoin, strIndexOfByte}
+use std.str.{intToStr, strStartsWith, strContains, strJoin, strIndexOfByte}
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     Scheme, ScmMono, ScmSlot,
@@ -22,6 +22,10 @@ use ast.{
 use infer.{VariantInfo}
 use core.{
     ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, MkClosureSpec, MkCoreArm, MkCoreCloneOps, MkFunDef, MkGlobalValDef, MkTerm, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile, withFunBody, sumChildCosts, allocFreshCoreBinder, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coFreshNextId, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreCloneTerm, intrinsicSendClosureArg, isShadowedBuiltin, isTypeConcrete, leafPatOk, listNthTerm, lookupInlineEnv
+}
+use core.hof_loop.{
+    hlDetectListHofShape, hlShapeCbIdx, hlBuildExpandedListLoop,
+    hlTermHasWhile, hlParamCalledAsClosure, hlWhileHofTermCost, hlPatCost
 }
 
 // ============================================================================
@@ -273,6 +277,30 @@ def coCountSpecTags(name: String): Int = {
     @cnt
 }
 
+def coCountPatListNodesBounded(ps: List Pattern, rem: Cell Int): Bool = match ps {
+    Nil -> true,
+    Cons(p, rest) -> coCountPatNodesBounded(p, rem) && coCountPatListNodesBounded(rest, rem),
+}
+
+def coCountPatStructNodesBounded(fs: List (String, Pattern, Span, Bool), rem: Cell Int): Bool = match fs {
+    Nil -> true,
+    Cons((_, p, _, _), rest) -> coCountPatNodesBounded(p, rem) && coCountPatStructNodesBounded(rest, rem),
+}
+
+def coCountPatNodesBounded(pat: Pattern, rem: Cell Int): Bool =
+    if (@rem <= 0) false
+    else {
+        rem <- @rem - 1;
+        match pat {
+            PatWild -> true,
+            PatVar(_, _) -> true,
+            PatLit(_) -> true,
+            PatTuple(ps) -> coCountPatListNodesBounded(ps, rem),
+            PatCtor(_, ps) -> coCountPatListNodesBounded(ps, rem),
+            PatStruct(_, fs) -> coCountPatStructNodesBounded(fs, rem),
+        }
+    }
+
 def coCountTermListNodesBounded(es: List TaggedTerm, rem: Cell Int): Bool = match es {
     Nil -> true,
     Cons(e, rest) -> coCountTermNodesBounded(e, rem) && coCountTermListNodesBounded(rest, rem),
@@ -281,7 +309,8 @@ def coCountTermListNodesBounded(es: List TaggedTerm, rem: Cell Int): Bool = matc
 def coCountArmListNodesBounded(arms: List CoreArm, rem: Cell Int): Bool = match arms {
     Nil -> true,
     Cons(a, rest) ->
-        (match a.caGuard { Some(g) -> coCountTermNodesBounded(g, rem), None -> true })
+        coCountPatNodesBounded(a.caPat, rem)
+        && (match a.caGuard { Some(g) -> coCountTermNodesBounded(g, rem), None -> true })
         && coCountTermNodesBounded(a.caBody, rem)
         && coCountArmListNodesBounded(rest, rem),
 }
@@ -311,6 +340,23 @@ def coCountTermNodesBounded(tm: TaggedTerm, rem: Cell Int): Bool =
 def coTermNodesWithin(tm: TaggedTerm, limit: Int): Bool = {
     let rem = cell limit;
     coCountTermNodesBounded(tm, rem)
+}
+
+def coCountOnlyPatsInTermBounded(tm: TaggedTerm, rem: Cell Int): Bool = match tm.tnode {
+    TmMatch(s, arms) ->
+        coCountOnlyPatsInTermBounded(s, rem)
+        && all(arms, (a: CoreArm) ->
+            coCountPatNodesBounded(a.caPat, rem)
+            && (match a.caGuard { Some(g) -> coCountOnlyPatsInTermBounded(g, rem), None -> true })
+            && coCountOnlyPatsInTermBounded(a.caBody, rem)
+        ),
+    TmMakeCls(_, _, body) -> coCountOnlyPatsInTermBounded(body, rem),
+    _ -> !anyChild(tm, c -> !coCountOnlyPatsInTermBounded(c, rem)),
+}
+
+def coTermPatNodesWithin(tm: TaggedTerm, limit: Int): Bool = {
+    let rem = cell limit;
+    coCountOnlyPatsInTermBounded(tm, rem)
 }
 
 def coFvsIdentityMapped(fnFvs: List VarDecl, callFvs: List String, env: List (String, String)): Bool = match (fnFvs, callFvs) {
@@ -356,12 +402,13 @@ def coAddTermListCost(es: List TaggedTerm, base: Int, externs: Map String Extern
 def coAddArmListCost(arms: List CoreArm, base: Int, externs: Map String ExternDef): Int = match arms {
     Nil -> base,
     Cons(a, rest) -> {
+        let b0 = base + hlPatCost(a.caPat);
         let b1 = match a.caGuard {
             Some(g) -> {
                 let cg = coCombinatorTermCost(g, externs);
-                if (cg < 0) -1 else base + cg
+                if (cg < 0) -1 else b0 + cg
             },
-            None -> base,
+            None -> b0,
         };
         if (b1 < 0) -1
         else {
@@ -1012,6 +1059,7 @@ def coTrySpecializeHofLoop(
 ): Option TaggedTerm =
     if (
         listLen(targetFd.fnParams) != listLen(callArgs)
+        || strContains(targetFd.fnName, "$spec$")
         || coTypeBlocksOpt(schemeBody(targetFd.fnScm))
         || !coInlineParamsMatchArgs(targetFd.fnParams, callArgs)
     ) None
@@ -1078,8 +1126,13 @@ def coTrySpecializeHofLoop(
                     None -> None,
                 },
                 None -> {
-                    let maxSpecs = if (cctx.coCompact) 12 else 64;
-                    if (@cctx.coSpecCount >= maxSpecs || (cctx.coCompact && !coTermNodesWithin(targetFd.fnBody, 64))) None
+                    let maxSpecs = if (cctx.coCompact) 12 else 256;
+                    let maxSpecNodes = if (cctx.coCompact) 64 else 160;
+                    if (
+                        @cctx.coSpecCount >= maxSpecs
+                        || !coTermNodesWithin(targetFd.fnBody, maxSpecNodes)
+                        || !coTermPatNodesWithin(targetFd.fnBody, 32)
+                    ) None
                     else {
                         let sid = coFreshId(cctx);
                         let specName = targetFd.fnName + "$spec$" + intToStr(sid);
@@ -1184,6 +1237,113 @@ def coTrySpecializeHofLoop(
 
 def mapVarDeclNames(vds: List VarDecl): List String =
     listMap(vds, (vd: VarDecl) -> vd.vname)
+
+def coTryExpandListHofLoop(
+    cctx: CombOptCtx,
+    callerName: String,
+    targetFd: FunDef,
+    callArgs: List TaggedTerm,
+    cenv: CoEnv,
+    cExportSet: Map String Bool,
+    sp: Span,
+    resScm: Scheme,
+    depth: Int
+): Option TaggedTerm =
+    if (
+        listLen(targetFd.fnParams) != listLen(callArgs)
+        || coTypeBlocksOpt(schemeBody(targetFd.fnScm))
+        || !coTypesEqualModuloMode(schemeBody(resScm), schemeBody(targetFd.fnBody.tscm))
+        || !coInlineParamsMatchArgs(targetFd.fnParams, callArgs)
+    ) None
+    else match hlDetectListHofShape(targetFd, cctx.coCtorMap) {
+        None -> None,
+        Some(shape) -> match listNthTerm(callArgs, hlShapeCbIdx(shape)) {
+            None -> None,
+            Some(cbArg) -> match coResolveKnownArgClosure(cbArg, cenv, cctx) {
+                None -> None,
+                Some(_) -> match hlBuildExpandedListLoop(
+                    cctx.coIdCnt,
+                    (t, env, s) -> coCloneTerm(cctx, t, env, s),
+                    shape,
+                    callArgs,
+                    sp
+                ) {
+                    Some(loopTm) -> {
+                        cctx.coFnInlines <- @cctx.coFnInlines + 3;
+                        Some(coOptTerm(cctx, callerName, loopTm, cenv, cExportSet, depth + 1))
+                    },
+                    None -> None,
+                },
+            },
+        },
+    }
+
+def coHasKnownCalledClosureArg(
+    params: List VarDecl,
+    args: List TaggedTerm,
+    body: TaggedTerm,
+    cenv: CoEnv,
+    cctx: CombOptCtx
+): Bool = match (params, args) {
+    (Cons(p, pr), Cons(a, ar)) -> {
+        let hit = match schemeBody(p.vscm) {
+            TyArr(_, _, _) ->
+                match coResolveKnownArgClosure(a, cenv, cctx) {
+                    Some(_) -> hlParamCalledAsClosure(body, p.vname),
+                    None -> false,
+                },
+            _ -> false,
+        };
+        hit || coHasKnownCalledClosureArg(pr, ar, body, cenv, cctx)
+    },
+    _ -> false,
+}
+
+def coIsEligibleWhileHofInline(
+    cctx: CombOptCtx,
+    callerName: String,
+    calleeFd: FunDef,
+    args: List TaggedTerm,
+    cenv: CoEnv,
+    cExportSet: Map String Bool,
+    sc: Scheme,
+    inlCnt: Int,
+    depth: Int
+): Bool =
+    if (
+        cctx.coCompact
+        || callerName == calleeFd.fnName
+        || calleeFd.fnName == "main"
+        || strStartsWith(calleeFd.fnName, "__ctor_")
+        || mapContains(cExportSet, calleeFd.fnName)
+        || mapContains(cctx.coSkipFns, callerName)
+        || mapContains(cctx.coSkipFns, calleeFd.fnName)
+    ) false
+    else match calleeFd.fnFvs {
+        Cons(_, _) -> false,
+        Nil -> {
+            let fnTy = schemeBody(calleeFd.fnScm);
+            match fnTy {
+                TyArr(_, _, retTy) ->
+                    if (
+                        !isTypeConcrete(fnTy)
+                        || coTypeBlocksOpt(retTy)
+                        || coVarDeclListBlocksOpt(calleeFd.fnParams)
+                        || !coTypesEqualModuloMode(schemeBody(sc), schemeBody(calleeFd.fnBody.tscm))
+                        || !coInlineParamsMatchArgs(calleeFd.fnParams, args)
+                        || !hlTermHasWhile(calleeFd.fnBody)
+                        || !coHasKnownCalledClosureArg(calleeFd.fnParams, args, calleeFd.fnBody, cenv, cctx)
+                    ) false
+                    else {
+                        let cost = hlWhileHofTermCost(calleeFd.fnBody, cctx.coExterns);
+                        coInlineBudgetAllows(cost, 60, inlCnt, 48, depth, 7)
+                            && !coCalleeReachesTargetFn(cctx, calleeFd.fnName, calleeFd.fnName)
+                            && !coReachesTargetFn(cctx, calleeFd.fnName, callerName)
+                    },
+                _ -> false,
+            }
+        },
+    }
 
 // ---- Closure Capture Propagation (`coSpecializeClosureCaptures`) ----
 
@@ -1693,14 +1853,17 @@ def coOptTerm(
                                         else {
                                             let cost = coCombinatorTermCost(clsFd.fnBody, cctx.coExterns);
                                             let inlCnt = @cctx.coFnInlines;
-                                            let maxClsCost = if (cctx.coCompact) 12 else 52;
+                                            let maxClsCost = if (cctx.coCompact) 12 else 44;
                                             let maxInl = if (cctx.coCompact) 20 else 96;
                                             let maxD = if (cctx.coCompact) 3 else 7;
+                                            let clsReachOk =
+                                                !coReachesTargetFn(cctx, cls.clsEntry, callerName)
+                                                || (cls.clsEntry != callerName && cost >= 1 && cost <= 18 && !coCalleeReachesTargetFn(cctx, cls.clsEntry, cls.clsEntry));
                                             if (
                                                 coInlineBudgetAllows(cost, maxClsCost, inlCnt, maxInl, depth, maxD)
                                                 && !mapContains(cctx.coSkipFns, callerName)
                                                 && !mapContains(cctx.coSkipFns, cls.clsEntry)
-                                                && !coReachesTargetFn(cctx, cls.clsEntry, callerName)
+                                                && clsReachOk
                                             ) {
                                                 cctx.coFnInlines <- inlCnt + 1;
                                                 let fvEnvRev: Cell (List (String, String)) = cell Nil;
@@ -1779,29 +1942,52 @@ def coOptTerm(
                 None -> MkTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
                 Some(calleeFd) ->
                     if (callerName != calleeFd.fnName && match calleeFd.fnFvs { Nil -> true, _ -> false } && coTermCallsFn(calleeFd.fnBody, calleeFd.fnName)) {
-                        match coTrySpecializeHofLoop(cctx, calleeFd, args1, cenv, cExportSet, sp, sc) {
-                            Some(specCall) -> specCall,
-                            None -> MkTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
+                        let loopExpOpt =
+                            if (
+                                !cctx.coCompact
+                                && !mapContains(cctx.coSkipFns, callerName)
+                                && !mapContains(cctx.coSkipFns, calleeFd.fnName)
+                                && depth < 7
+                            ) coTryExpandListHofLoop(cctx, callerName, calleeFd, args1, cenv, cExportSet, sp, sc, depth)
+                            else None;
+                        match loopExpOpt {
+                            Some(expanded) -> expanded,
+                            None -> match coTrySpecializeHofLoop(cctx, calleeFd, args1, cenv, cExportSet, sp, sc) {
+                                Some(specCall) -> specCall,
+                                None -> MkTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
+                            },
                         }
                     } else {
                         let inlCnt = @cctx.coFnInlines;
                         let maxDirCost = if (cctx.coCompact) 8 else 28;
                         let maxInl = if (cctx.coCompact) 20 else 96;
                         let maxD = if (cctx.coCompact) 3 else 7;
-                        if (
+                        let genInl =
                             coInlineBudgetAllows(1, maxDirCost, inlCnt, maxInl, depth, maxD)
                             && callerName != calleeFd.fnName
                             && !mapContains(cctx.coSkipFns, callerName)
                             && coIsEligibleGeneralInlineFn(cctx, calleeFd, cExportSet)
                             && !coReachesTargetFn(cctx, calleeFd.fnName, callerName)
                             && coTypesEqualModuloMode(schemeBody(sc), schemeBody(calleeFd.fnBody.tscm))
-                            && coInlineParamsMatchArgs(calleeFd.fnParams, args1)
-                        ) {
-                            cctx.coFnInlines <- inlCnt + 1;
+                            && coInlineParamsMatchArgs(calleeFd.fnParams, args1);
+                        let whileInl =
+                            !genInl && coIsEligibleWhileHofInline(cctx, callerName, calleeFd, args1, cenv, cExportSet, sc, inlCnt, depth);
+                        if (genInl || whileInl) {
+                            cctx.coFnInlines <- inlCnt + (if (whileInl) 4 else 1);
                             let inlined = coBuildCallArgsInline(
                                 cctx, calleeFd.fnParams, args1, Nil, sp, sc, calleeFd.fnBody
                             );
                             coOptTerm(cctx, callerName, inlined, cenv, cExportSet, depth + 1)
+                        } else if (
+                            !cctx.coCompact
+                            && callerName != calleeFd.fnName
+                            && match calleeFd.fnFvs { Nil -> true, _ -> false }
+                            && hlTermHasWhile(calleeFd.fnBody)
+                        ) {
+                            match coTrySpecializeHofLoop(cctx, calleeFd, args1, cenv, cExportSet, sp, sc) {
+                                Some(specCall) -> specCall,
+                                None -> MkTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
+                            }
                         } else {
                             MkTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) }
                         }
