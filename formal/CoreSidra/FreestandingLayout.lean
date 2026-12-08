@@ -458,6 +458,20 @@ theorem boxedLayoutInfo_sound {ptrSize : Nat} (hptr : ptrSize = 4 ∨ ptrSize = 
   · exact ⟨⟨isPow2_eight, fun _ => ⟨Nat.dvd_refl 8, by decide⟩⟩,
            ⟨isPow2_eight, fun _ => ⟨Nat.dvd_refl 8, by decide⟩⟩⟩
 
+/-- Overflow sentinel `FsLayoutInfo` preserving candidate-unbox 1 GiB errors
+    (mirroring `recordFreestandingError` inside `structSizeAndAlignRec` in `src/codegen/ir.sdr`). -/
+def overflowLayoutInfo (ptrSize : Nat) : FsLayoutInfo :=
+  { lay64 := { size := maxFreestandingBytes, align := 8, overflow := true },
+    layPtr := { size := maxFreestandingBytes, align := ptrSize, overflow := true },
+    isNullable := true }
+
+theorem overflowLayoutInfo_sound {ptrSize : Nat} (hptr : ptrSize = 4 ∨ ptrSize = 8) :
+    FsLayoutInfoSound (overflowLayoutInfo ptrSize) := by
+  unfold overflowLayoutInfo FsLayoutInfoSound LayoutResultSound
+  rcases hptr with rfl | rfl
+  · exact ⟨⟨isPow2_eight, fun h => by cases h⟩, ⟨isPow2_four, fun h => by cases h⟩⟩
+  · exact ⟨⟨isPow2_eight, fun h => by cases h⟩, ⟨isPow2_eight, fun h => by cases h⟩⟩
+
 private theorem list_sizeOf_lt_adt (name : String) (args : List FsTy) :
     sizeOf args < sizeOf (FsTy.adt name args) := by
   simp only [FsTy.adt.sizeOf_spec]
@@ -518,7 +532,9 @@ def fsTypeLayoutInfo (reg : FsAdtReg) (ptrSize : Nat) (visiting : List String)
               let fis := fsTypeLayoutInfoList reg ptrSize (name :: visiting) nextEnv fields
               let l64 := structFinish (fis.map (·.lay64))
               let lP := structFinish (fis.map (·.layPtr))
-              if d.isCStruct || (!l64.overflow && decide (0 < l64.size) && decide (l64.size ≤ maxStructUnboxBytes d.isRecursive)) then
+              if l64.overflow || lP.overflow then
+                overflowLayoutInfo ptrSize
+              else if d.isCStruct || (decide (0 < l64.size) && decide (l64.size ≤ maxStructUnboxBytes d.isRecursive)) then
                 { lay64 := l64, layPtr := lP, isNullable := false }
               else boxedLayoutInfo ptrSize
           | v0 :: v1 :: vrest =>
@@ -549,7 +565,9 @@ def fsTypeLayoutInfo (reg : FsAdtReg) (ptrSize : Nat) (visiting : List String)
                   let fis := fsTypeLayoutInfoList reg ptrSize (name :: visiting) nextEnv flatFields
                   let l64 := structFinish (fis.map (·.lay64))
                   let lP := structFinish (fis.map (·.layPtr))
-                  if !l64.overflow && decide (0 < l64.size) && decide (l64.size ≤ maxSumUnboxBytes d.isRecursive pv) then
+                  if l64.overflow || lP.overflow then
+                    overflowLayoutInfo ptrSize
+                  else if decide (0 < l64.size) && decide (l64.size ≤ maxSumUnboxBytes d.isRecursive pv) then
                     { lay64 := l64, layPtr := lP, isNullable := false }
                   else boxedLayoutInfo ptrSize
                 else boxedLayoutInfo ptrSize
@@ -697,6 +715,7 @@ theorem fsTypeLayoutInfo_sound (reg : FsAdtReg) {ptrSize : Nat} (hptr : ptrSize 
     have _ : sizeOf args < sizeOf (FsTy.adt name args) := list_sizeOf_lt_adt name args
     have hargs := fsTypeLayoutInfoList_sound reg hptr visiting env henv args
     have hbox := boxedLayoutInfo_sound hptr
+    have hovf := overflowLayoutInfo_sound hptr
     rw [fsTypeLayoutInfo]
     dsimp only
     split
@@ -719,13 +738,15 @@ theorem fsTypeLayoutInfo_sound (reg : FsAdtReg) {ptrSize : Nat} (hptr : ptrSize 
             · exact hbox
             · have hfis := fsTypeLayoutInfoList_sound reg hptr (name :: visiting) _ hnextEnv fields
               split
-              · exact ⟨structFinish_sound (fun r hr => by
-                          rcases List.mem_map.mp hr with ⟨info, hinfo, rfl⟩
-                          exact (hfis info hinfo).1),
-                       structFinish_sound (fun r hr => by
-                          rcases List.mem_map.mp hr with ⟨info, hinfo, rfl⟩
-                          exact (hfis info hinfo).2)⟩
-              · exact hbox
+              · exact hovf
+              · split
+                · exact ⟨structFinish_sound (fun r hr => by
+                            rcases List.mem_map.mp hr with ⟨info, hinfo, rfl⟩
+                            exact (hfis info hinfo).1),
+                         structFinish_sound (fun r hr => by
+                            rcases List.mem_map.mp hr with ⟨info, hinfo, rfl⟩
+                            exact (hfis info hinfo).2)⟩
+                · exact hbox
           · rename_i v0 v1 vrest _
             split
             · exact hbox
@@ -776,13 +797,15 @@ theorem fsTypeLayoutInfo_sound (reg : FsAdtReg) {ptrSize : Nat} (hptr : ptrSize 
                 · have hfis := fsTypeLayoutInfoList_sound reg hptr (name :: visiting) _ hnextEnv
                     (FsTy.scalar .int32 :: (v0 :: v1 :: vrest).flatten)
                   split
-                  · exact ⟨structFinish_sound (fun r hr => by
-                              rcases List.mem_map.mp hr with ⟨info, hinfo, rfl⟩
-                              exact (hfis info hinfo).1),
-                           structFinish_sound (fun r hr => by
-                              rcases List.mem_map.mp hr with ⟨info, hinfo, rfl⟩
-                              exact (hfis info hinfo).2)⟩
-                  · exact hbox
+                  · exact hovf
+                  · split
+                    · exact ⟨structFinish_sound (fun r hr => by
+                                rcases List.mem_map.mp hr with ⟨info, hinfo, rfl⟩
+                                exact (hfis info hinfo).1),
+                             structFinish_sound (fun r hr => by
+                                rcases List.mem_map.mp hr with ⟨info, hinfo, rfl⟩
+                                exact (hfis info hinfo).2)⟩
+                    · exact hbox
                 · exact hbox
     · exact hbox
 termination_by (unvisitedCount reg visiting, sizeOf ty)
@@ -1832,6 +1855,7 @@ theorem nonregular_ribbon_terminates_and_catches_sibling_overflow :
     - Nested single-variant newtype `Wrap (Wrap UInt16)` unboxes both layers to 2 B (align 2),
       so `CArray 16384 (CArray 16384 (Wrap (Wrap UInt16)))` (512 MiB) is accepted. -/
 def multiVariantReg : FsAdtReg :=
+  let blockTy : FsTy := .carray 16384 (.carray 8192 (.scalar .int64))
   [ { name := "Choice", typeParams := [],
       variants := [[.scalar .int64], [.scalar .int64]] },
     { name := "Shade", typeParams := [],
@@ -1839,7 +1863,13 @@ def multiVariantReg : FsAdtReg :=
     { name := "Option", typeParams := ["a"],
       variants := [[], [.tvar "a"]] },
     { name := "Wrap", typeParams := ["a"],
-      variants := [[.tvar "a"]] } ]
+      variants := [[.tvar "a"]] },
+    { name := "OneBlock", typeParams := [],
+      variants := [[blockTy]] },
+    { name := "Package", typeParams := [],
+      variants := [[blockTy, .scalar .uint16]] },
+    { name := "OptBlock", typeParams := [],
+      variants := [[], [blockTy]] } ]
 
 theorem multivariant_bidirectional_1gib_parity :
     fsTypeLayout multiVariantReg 8 [] (.adt "Choice" []) = { size := 24, align := 8, overflow := false } ∧
@@ -1854,7 +1884,10 @@ theorem multivariant_bidirectional_1gib_parity :
     fsTypeLayout multiVariantReg 8 [] (.adt "Wrap" [.adt "Wrap" [.scalar .uint16]]) =
       { size := 2, align := 2, overflow := false } ∧
     fsTypeLayout multiVariantReg 8 [] (.carray 16384 (.carray 16384 (.adt "Wrap" [.adt "Wrap" [.scalar .uint16]]))) =
-      { size := 536870912, align := 2, overflow := false } := by
+      { size := 536870912, align := 2, overflow := false } ∧
+    checkFsTypeLayouts multiVariantReg 8 [] (.adt "OneBlock" []) = true ∧
+    checkFsTypeLayouts multiVariantReg 8 [] (.adt "Package" []) = false ∧
+    checkFsTypeLayouts multiVariantReg 8 [] (.adt "OptBlock" []) = false := by
   have hChoice : fsTypeLayout multiVariantReg 8 [] (.adt "Choice" []) =
       { size := 24, align := 8, overflow := false } := by
     have hlu : lookupAdt multiVariantReg "Choice" =
@@ -1940,15 +1973,103 @@ theorem multivariant_bidirectional_1gib_parity :
   have hOptOptInner : fsTypeLayout multiVariantReg 8 [] (.carray 4096 (.adt "Option" [.adt "Option" [.scalar .ptr]])) =
       { size := 65536, align := 8, overflow := false } := by
     rw [fsTypeLayout_carray]; simp [hOptOptPtr, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
-  have hWrapWrapInner : fsTypeLayout multiVariantReg 8 [] (.carray 16384 (.adt "Wrap" [.adt "Wrap" [.scalar .uint16]])) =
-      { size := 32768, align := 2, overflow := false } := by
-    rw [fsTypeLayout_carray]; simp [hWrapWrapU16, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
-  refine ⟨hChoice, ?_, hShade, ?_, ?_, hOptOptPtr, ?_, hWrapWrapU16, ?_⟩
+  have hWrapWrapInner : fsTypeLayout multiVariantReg 8 [] (.carray 16384 (.carray 16384 (.adt "Wrap" [.adt "Wrap" [.scalar .uint16]]))) =
+      { size := 536870912, align := 2, overflow := false } := by
+    have hInner : fsTypeLayout multiVariantReg 8 [] (.carray 16384 (.adt "Wrap" [.adt "Wrap" [.scalar .uint16]])) =
+        { size := 32768, align := 2, overflow := false } := by
+      rw [fsTypeLayout_carray]; simp [hWrapWrapU16, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
+    rw [fsTypeLayout_carray]; simp [hInner, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
+  have hBlockInfo : ∀ vis : List String,
+      fsTypeLayoutInfo multiVariantReg 8 vis [] (.carray 16384 (.carray 8192 (.scalar .int64))) =
+      { lay64 := { size := 1073741824, align := 8, overflow := false },
+        layPtr := { size := 1073741824, align := 8, overflow := false },
+        isNullable := false } := by
+    intro vis
+    rw [fsTypeLayoutInfo, fsTypeLayoutInfo, fsTypeLayoutInfo]
+    simp [carrayLayoutStep, fsScalarLayout, alignUp, maxCArrayLen, maxFreestandingBytes]
+  have hOneBlockLay : fsTypeLayout multiVariantReg 8 [] (.adt "OneBlock" []) =
+      { size := 8, align := 8, overflow := false } := by
+    have hlu : lookupAdt multiVariantReg "OneBlock" =
+        some { name := "OneBlock", typeParams := [],
+               variants := [[.carray 16384 (.carray 8192 (.scalar .int64))]] } := rfl
+    unfold fsTypeLayout
+    rw [fsTypeLayoutInfo]; dsimp only
+    split
+    · split
+      · rename_i hnone; rw [hlu] at hnone; cases hnone
+      · rename_i d hd; rw [hlu] at hd; cases hd
+        simp [fsTypeLayoutInfoList, hBlockInfo, structFinish, structFold,
+              fsTyHasFreeVar, alignUp, maxFreestandingBytes, maxStructUnboxBytes, boxedLayoutInfo]
+    · rename_i hfalse; exact False.elim (hfalse rfl)
+  have hOneBlockOk : checkFsTypeLayouts multiVariantReg 8 [] (.adt "OneBlock" []) = true := by
+    have hlu : lookupAdt multiVariantReg "OneBlock" =
+        some { name := "OneBlock", typeParams := [],
+               variants := [[.carray 16384 (.carray 8192 (.scalar .int64))]] } := rfl
+    have hBlockCheck : checkFsTypeLayouts multiVariantReg 8 ["OneBlock"]
+        (.carray 16384 (.carray 8192 (.scalar .int64))) = true := by
+      have hInner : fsTypeLayout multiVariantReg 8 [] (.carray 8192 (.scalar .int64)) =
+          { size := 65536, align := 8, overflow := false } := by
+        rw [fsTypeLayout_carray, fsTypeLayout_scalar]
+        simp [carrayLayoutStep, fsScalarLayout, alignUp, maxCArrayLen, maxFreestandingBytes]
+      have hOuter : fsTypeLayout multiVariantReg 8 [] (.carray 16384 (.carray 8192 (.scalar .int64))) =
+          { size := 1073741824, align := 8, overflow := false } := by
+        unfold fsTypeLayout; rw [hBlockInfo]
+      rw [checkFsTypeLayouts, hOuter, checkFsTypeLayouts, hInner, checkFsTypeLayouts]
+      simp [fsTyHasVar, fsTyHasFreeVar, maxCArrayLen]
+    rw [checkFsTypeLayouts, hOneBlockLay]
+    simp only [checkFsTypeLayoutsList, List.any_nil, List.contains_nil, Bool.false_eq_true,
+      ↓reduceIte, Bool.not_false, Bool.true_and]
+    split
+    · split
+      · rename_i d hd; rw [hlu] at hd; cases hd
+        have hsub :
+            List.map (substFsTy ([].zip []))
+              [[FsTy.carray 16384 (FsTy.carray 8192 (FsTy.scalar FsScalar.int64))]].flatten =
+            [.carray 16384 (.carray 8192 (.scalar .int64))] := by
+          simp [substFsTy]
+        dsimp only
+        rw [hsub, checkFsTypeLayoutsList, checkFsTypeLayoutsList, hBlockCheck]; rfl
+      · rfl
+    · rfl
+  have hPackageOvf : (fsTypeLayout multiVariantReg 8 [] (.adt "Package" [])).overflow = true := by
+    have hlu : lookupAdt multiVariantReg "Package" =
+        some { name := "Package", typeParams := [],
+               variants := [[.carray 16384 (.carray 8192 (.scalar .int64)), .scalar .uint16]] } := rfl
+    unfold fsTypeLayout
+    rw [fsTypeLayoutInfo]; dsimp only
+    split
+    · split
+      · rename_i hnone; rw [hlu] at hnone; cases hnone
+      · rename_i d hd; rw [hlu] at hd; cases hd
+        simp [fsTypeLayoutInfoList, hBlockInfo, fsTypeLayoutInfo, structFinish, structFold,
+              fsScalarLayout, fsTyHasFreeVar, alignUp, maxFreestandingBytes, overflowLayoutInfo]
+    · rename_i hfalse; exact False.elim (hfalse rfl)
+  have hPackageFail : checkFsTypeLayouts multiVariantReg 8 [] (.adt "Package" []) = false := by
+    rw [checkFsTypeLayouts, hPackageOvf]
+    simp [checkFsTypeLayoutsList]
+    split <;> rfl
+  have hOptBlockOvf : (fsTypeLayout multiVariantReg 8 [] (.adt "OptBlock" [])).overflow = true := by
+    have hlu : lookupAdt multiVariantReg "OptBlock" =
+        some { name := "OptBlock", typeParams := [],
+               variants := [[], [.carray 16384 (.carray 8192 (.scalar .int64))]] } := rfl
+    unfold fsTypeLayout
+    rw [fsTypeLayoutInfo]; dsimp only
+    split
+    · split
+      · rename_i hnone; rw [hlu] at hnone; cases hnone
+      · rename_i d hd; rw [hlu] at hd; cases hd
+        simp [fsTypeLayoutInfoList, hBlockInfo, fsTypeLayoutInfo, structFinish, structFold,
+              fsScalarLayout, fsTyHasFreeVar, alignUp, maxFreestandingBytes, overflowLayoutInfo]
+    · rename_i hfalse; exact False.elim (hfalse rfl)
+  have hOptBlockFail : checkFsTypeLayouts multiVariantReg 8 [] (.adt "OptBlock" []) = false := by
+    rw [checkFsTypeLayouts, hOptBlockOvf]
+    simp [checkFsTypeLayoutsList]
+    split <;> rfl
+  refine ⟨hChoice, ?_, hShade, ?_, ?_, hOptOptPtr, ?_, hWrapWrapU16, hWrapWrapInner, hOneBlockOk, hPackageFail, hOptBlockFail⟩
   · rw [fsTypeLayout_carray]; simp [hChoiceInner, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
   · rw [fsTypeLayout_carray]; simp [hShadeInner, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
   · unfold fsTypeLayout; rw [hOptPtrInfo]
   · rw [fsTypeLayout_carray]; simp [hOptOptInner, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
-  · rw [fsTypeLayout_carray]; simp [hWrapWrapInner, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
 
 /-- Counterexample 4: Near-`UINT64_MAX` wrap-around is safely rejected by `vmAlignReleaseRange`
     (even though naive unguarded `rawStart + (ps - 1)` wraps to `0x7FF`), while a valid

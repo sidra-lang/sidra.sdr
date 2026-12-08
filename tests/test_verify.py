@@ -4510,6 +4510,82 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
         )
         assert r_bens.returncode != 0, f"expected unverified callee ensures __rtUDiv(x, 0) not to prove r == -1:\n{r_bens.stdout}\n{r_bens.stderr}"
 
+        # Negative (R3 P2 regression): `assume(__rtUDiv(x, 0) == 1)` must check domain (`div_by_zero`)
+        bad_assume_div = Path(td) / "fs_bad_assume_udiv.sdr"
+        bad_assume_div.write_text(
+            "pub verified def f(x: Int): Int\n"
+            "    ensures r -> r == x\n"
+            "= {\n"
+            "    assume(__rtUDiv(x, 0) == 1);\n"
+            "    x\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bass = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_assume_div)],
+            capture_output=True, text=True,
+        )
+        assert r_bass.returncode != 0, f"expected assume(__rtUDiv(x, 0) == 1) to fail div_by_zero:\n{r_bass.stdout}\n{r_bass.stderr}"
+        p_bass = json.loads(r_bass.stdout)
+        assert p_bass["failed"] >= 1, f"expected div_by_zero failure for bad assume: {p_bass}"
+
+        # Positive (R3 P2 regression): guarded `assume(d != 0 && __rtUDiv(x, d) == 1)` checks domain and trusts predicate
+        ok_assume_div = Path(td) / "fs_ok_assume_udiv.sdr"
+        ok_assume_div.write_text(
+            "pub verified def f(x: Int, d: Int): Int\n"
+            "    ensures r -> r == 1\n"
+            "= {\n"
+            "    assume(d != 0 && __rtUDiv(x, d) == 1);\n"
+            "    __rtUDiv(x, d)\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_oass = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(ok_assume_div)],
+            capture_output=True, text=True,
+        )
+        assert r_oass.returncode == 0, f"expected guarded assume(__rtUDiv) to succeed:\n{r_oass.stdout}\n{r_oass.stderr}"
+        p_oass = json.loads(r_oass.stdout)
+        assert p_oass["failed"] == 0 and p_oass["unknown"] == 0 and p_oass["proved"] >= 3, f"unexpected ok_assume summary: {p_oass}"
+
+        # Parity with Lean `multivariant_bidirectional_1gib_parity` (R3 P1):
+        # exact 1 GiB `OneBlock(Block)` accepted; `Package(Block, UInt16)` and `OptBlock = Empty | Full(Block)` rejected
+        one_block = Path(td) / "fs_one_block.sdr"
+        one_block.write_text(
+            "type Block = CArray N16384 (CArray N8192 Int)\n"
+            "data OneBlock { OneBlock(Block) }\n"
+            "pub def touch(x: OneBlock): Int = 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ob = subprocess.run(
+            [sidra_abs, "check", "--freestanding", "--no-project", str(one_block)],
+            capture_output=True, text=True,
+        )
+        assert r_ob.returncode == 0, f"expected exact 1 GiB OneBlock to pass freestanding check:\n{r_ob.stdout}\n{r_ob.stderr}"
+
+        for nm, body in [
+            ("fs_pkg_overflow.sdr",
+             "type Block = CArray N16384 (CArray N8192 Int)\n"
+             "data Package { Package(Block, UInt16) }\n"
+             "pub def touch(x: Package): Int = 0\n"),
+            ("fs_optblock_overflow.sdr",
+             "type Block = CArray N16384 (CArray N8192 Int)\n"
+             "data OptBlock { Empty, Full(Block) }\n"
+             "pub def touch(x: OptBlock): Int = 0\n"),
+        ]:
+            p = Path(td) / nm
+            p.write_text(body, encoding="utf-8", newline="\n")
+            r_ovf = subprocess.run(
+                [sidra_abs, "check", "--freestanding", "--no-project", str(p)],
+                capture_output=True, text=True,
+            )
+            assert r_ovf.returncode != 0 and "1 GiB" in (r_ovf.stdout + r_ovf.stderr), (
+                f"expected {nm} to fail freestanding 1 GiB check:\n{r_ovf.stdout}\n{r_ovf.stderr}"
+            )
+
         # Negative: signed confusion (__rtULt(-1, 0) must be false, NOT true)
         bad_cmp = Path(td) / "fs_bad_ucmp.sdr"
         bad_cmp.write_text(

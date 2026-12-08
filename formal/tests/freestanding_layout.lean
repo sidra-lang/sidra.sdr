@@ -56,6 +56,14 @@ private def adtParityReg2 : FsAdtReg :=
   { size := 536870912, align := 2, overflow := false }
 #guard fsTypeLayout adtParityReg2 8 [] (.adt "BigSum" []) == { size := 8, align := 8, overflow := false }
 
+-- Candidate-unbox 1 GiB boundary parity:
+-- `OneBlock(Block)` (exact 1 GiB) boxes cleanly; `Package(Block, UInt16)` and `OptBlock = Empty | Full(Block)`
+-- exceed 1 GiB during candidate unbox layout and are rejected, matching `sidra check --freestanding`.
+#guard checkFsTypeLayouts multiVariantReg 8 [] (.adt "OneBlock" []) == true
+#guard fsTypeLayout multiVariantReg 8 [] (.adt "OneBlock" []) == { size := 8, align := 8, overflow := false }
+#guard checkFsTypeLayouts multiVariantReg 8 [] (.adt "Package" []) == false
+#guard checkFsTypeLayouts multiVariantReg 8 [] (.adt "OptBlock" []) == false
+
 -- Polymorphic Grid a = CArray N40000 (CArray N4096 a): defers 1 GiB check until instantiated
 #guard checkFsTypeLayouts [] 8 [] (.carray 40000 (.carray 4096 (.tvar "a"))) == true
 #guard checkFsTypeLayouts [] 8 [] (.carray 65537 (.tvar "a")) == false
