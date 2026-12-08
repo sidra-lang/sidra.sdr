@@ -4820,6 +4820,62 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             capture_output=True, text=True,
         )
         assert r_ih_ok.returncode == 0, f"r3_invhead_ok verify failed:\n{r_ih_ok.stdout}\n{r_ih_ok.stderr}"
+
+        # PR #187 R4 regressions:
+        # 1. measureproof vs measurecontrol: synthetic `.sdr_dec_*` must not shadow user `__sdr_dec_2`
+        for tag, vname in [("r4_measureproof", "__sdr_dec_2"), ("r4_measurecontrol", "ordinary")]:
+            mp = tmp / f"{tag}.sdr"
+            mp.write_text(
+                "verified def score(): Int\n"
+                "    ensures r -> r == 1\n"
+                "= {\n"
+                f"    let {vname} = 90;\n"
+                "    let out = cell 1;\n"
+                "    let i = cell 1;\n"
+                "    while ({ if (@i < 0) break; @i > 0 })\n"
+                "        invariant (@out == 1 && @i >= 0 && @i <= 1)\n"
+                "        decreases (@i) {\n"
+                f"            out <- {vname};\n"
+                "            i <- @i - 1\n"
+                "        };\n"
+                "    @out\n"
+                "}\n"
+                "def main(): Void = ()\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_mp = subprocess.run(
+                [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(mp)],
+                capture_output=True, text=True,
+            )
+            assert r_mp.returncode != 0 and "invariant" in (r_mp.stdout + r_mp.stderr), (
+                f"{tag} must reject invariant violation (out <- 90), got:\n{r_mp.stdout}\n{r_mp.stderr}"
+            )
+
+        # 2. normalfalse vs falsecontrol: natural `cond == false` exit must NOT trigger invariant failure
+        for tag, cond_src in [
+            ("r4_normalfalse", "{ if (b) break; x <- 1; false }"),
+            ("r4_falsecontrol", "{ x <- 1; false }"),
+        ]:
+            nf = tmp / f"{tag}.sdr"
+            nf.write_text(
+                "verified def run(b: Bool): Int\n"
+                "    requires !b\n"
+                "    ensures r -> r == 1\n"
+                "= {\n"
+                "    let x = cell 0;\n"
+                f"    while ({cond_src}) invariant (@x == 0) {{ () }};\n"
+                "    @x\n"
+                "}\n"
+                "def main(): Void = ()\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_nf = subprocess.run(
+                [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(nf)],
+                capture_output=True, text=True,
+            )
+            assert r_nf.returncode == 0, f"{tag} verify failed:\n{r_nf.stdout}\n{r_nf.stderr}"
     print("PASS [ergonomics_break_invariant_soundness]: break/cond-break/continue invariant & decreases soundness verified")
 
 

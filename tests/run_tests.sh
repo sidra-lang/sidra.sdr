@@ -31784,6 +31784,161 @@ EOF
 "$SIDRA_BIN" check --src-root "$T100_DIR/r3_scope" "$T100_DIR/r3_scope/main.sdr" >/dev/null
 "$SIDRA_BIN" check --src-root "$T100_DIR/r3_scope" "$T100_DIR/r3_scope/control.sdr" >/dev/null
 
+# 100g. PR #187 R4 regressions:
+# - measureproof.sdr / measurecontrol.sdr: dot-prefixed `.sdr_dec_*` never collides with user `__sdr_dec_2`
+# - nestedself.sdr / nestedcontrol.sdr / layered.sdr: recursive closure self-ref shadowing inside same loop across 5 backends
+# - normalfalse.sdr / falsecontrol.sdr: natural `cond == false` exit vs explicit `break` under `--contracts=check`
+# - polycontract.sdr / polycontrol.sdr: polymorphic local fn `for` contract outer capture under `--contracts=check` & `eval`
+cat > "$T100_DIR/r4_measureproof.sdr" << 'EOF'
+use std.str.intToStr
+verified def score(): Int
+    ensures r -> r == 1
+= {
+    let __sdr_dec_2 = 90;
+    let out = cell 1;
+    let i = cell 1;
+    while ({ if (@i < 0) break; @i > 0 })
+        invariant (@out == 1 && @i >= 0 && @i <= 1)
+        decreases (@i) {
+            out <- __sdr_dec_2;
+            i <- @i - 1
+        };
+    @out
+}
+def main(): Void = printLn(intToStr(score()))
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_measureproof.sdr" -o "$T100_DIR/r4_measureproof_o2$EXE_EXT"
+assert_eq "t100_r4_measureproof_o2" "90" "$("$T100_DIR/r4_measureproof_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_measureproof.sdr" -o "$T100_DIR/r4_measureproof_chk$EXE_EXT"
+if "$T100_DIR/r4_measureproof_chk$EXE_EXT" > "$T100_DIR/r4_measureproof_chk.out" 2>&1; then
+    echo "FAIL [t100_r4_measureproof_contracts]: expected invariant failure under --contracts=check" >&2
+    exit 1
+fi
+grep -q 'invariant violated' "$T100_DIR/r4_measureproof_chk.out"
+
+cat > "$T100_DIR/r4_nestedself.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let answer = cell 0;
+    for x in [3] {
+        let f = (i: Int) -> 90;
+        let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1;
+        answer <- apply(f, 2);
+        break
+    };
+    @answer
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+cat > "$T100_DIR/r4_nestedcontrol.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let answer = cell 0;
+    for x in [3] {
+        let f = (i: Int) -> 90;
+        let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1;
+        answer <- apply(f, 2)
+    };
+    @answer
+}
+EOF
+cat > "$T100_DIR/r4_layered.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let acc = cell 0;
+    for x in [3] {
+        let tens = x * 10;
+        let g = (p: Int) -> {
+            let f = (k: Int) -> if (k == 0) tens + p else apply(f, k - 1) + 1;
+            apply(f, 2)
+        };
+        if (x == 0) continue;
+        acc <- apply(g, 4)
+    };
+    @acc
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+echo 'def main(): Void = printLn(intToStr(compute()))' >> "$T100_DIR/r4_nestedcontrol.sdr"
+for r4t in nestedself nestedcontrol; do
+    "$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_${r4t}.sdr" -o "$T100_DIR/r4_${r4t}_o2$EXE_EXT"
+    assert_eq "t100_r4_${r4t}_o2" "5" "$("$T100_DIR/r4_${r4t}_o2$EXE_EXT")"
+    "$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_${r4t}.sdr" -o "$T100_DIR/r4_${r4t}_dev$EXE_EXT"
+    assert_eq "t100_r4_${r4t}_dev" "5" "$("$T100_DIR/r4_${r4t}_dev$EXE_EXT")"
+    assert_eq "t100_r4_${r4t}_eval" "5" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r4_${r4t}.sdr")"
+    if command -v node >/dev/null 2>&1; then
+        "$SIDRA_BIN" --no-project --target js "$T100_DIR/r4_${r4t}.sdr" -o "$T100_DIR/r4_${r4t}.mjs"
+        assert_eq "t100_r4_${r4t}_js" "5" "$(node "$T100_DIR/r4_${r4t}.mjs")"
+        "$SIDRA_BIN" --no-project --target wasm-gc "$T100_DIR/r4_${r4t}.sdr" -o "$T100_DIR/r4_${r4t}_wgc.wasm"
+        assert_eq "t100_r4_${r4t}_wasmgc" "5" "$(node "$T100_DIR/r4_${r4t}_wgc.mjs")"
+    fi
+done
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_layered.sdr" -o "$T100_DIR/r4_layered_o2$EXE_EXT"
+assert_eq "t100_r4_layered_o2" "36" "$("$T100_DIR/r4_layered_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_layered.sdr" -o "$T100_DIR/r4_layered_dev$EXE_EXT"
+assert_eq "t100_r4_layered_dev" "36" "$("$T100_DIR/r4_layered_dev$EXE_EXT")"
+assert_eq "t100_r4_layered_eval" "36" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r4_layered.sdr")"
+
+cat > "$T100_DIR/r4_normalfalse.sdr" << 'EOF'
+use std.str.intToStr
+verified def run(b: Bool): Int
+    requires !b
+    ensures r -> r == 1
+= {
+    let x = cell 0;
+    while ({ if (b) break; x <- 1; false }) invariant (@x == 0) { () };
+    @x
+}
+def main(): Void = printLn(intToStr(run(false)))
+EOF
+cat > "$T100_DIR/r4_falsecontrol.sdr" << 'EOF'
+use std.str.intToStr
+verified def run(b: Bool): Int
+    requires !b
+    ensures r -> r == 1
+= {
+    let x = cell 0;
+    while ({ x <- 1; false }) invariant (@x == 0) { () };
+    @x
+}
+def main(): Void = printLn(intToStr(run(false)))
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_normalfalse.sdr" -o "$T100_DIR/r4_normalfalse$EXE_EXT"
+assert_eq "t100_r4_normalfalse_contracts" "1" "$("$T100_DIR/r4_normalfalse$EXE_EXT")"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_falsecontrol.sdr" -o "$T100_DIR/r4_falsecontrol$EXE_EXT"
+assert_eq "t100_r4_falsecontrol_contracts" "1" "$("$T100_DIR/r4_falsecontrol$EXE_EXT")"
+
+cat > "$T100_DIR/r4_polycontract.sdr" << 'EOF'
+use std.str.intToStr
+def run(flag: Bool): String = {
+    let id = y -> {
+        for flag in [1] invariant (flag) { () };
+        y
+    };
+    intToStr(id(7)) + id("ok")
+}
+def main(): Void = printLn(run(true))
+EOF
+cat > "$T100_DIR/r4_polycontrol.sdr" << 'EOF'
+use std.str.intToStr
+def run(flag: Bool): String = {
+    let id = y -> {
+        for n in [1] invariant (flag) { () };
+        y
+    };
+    intToStr(id(7)) + id("ok")
+}
+def main(): Void = printLn(run(true))
+EOF
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_polycontract.sdr" -o "$T100_DIR/r4_polycontract$EXE_EXT"
+assert_eq "t100_r4_polycontract_contracts" "7ok" "$("$T100_DIR/r4_polycontract$EXE_EXT")"
+assert_eq "t100_r4_polycontract_eval" "7ok" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r4_polycontract.sdr")"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r4_polycontrol.sdr" -o "$T100_DIR/r4_polycontrol$EXE_EXT"
+assert_eq "t100_r4_polycontrol_contracts" "7ok" "$("$T100_DIR/r4_polycontrol$EXE_EXT")"
+
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
 PASS=$((PASS + 1))
 

@@ -1347,6 +1347,152 @@ EOF
     grep -q 'VCG REFUTED/UNKNOWN' "$TMP_DIR/vcg_r3_${tag}.lean"
 done
 
+# PR #187 R4 regressions:
+# 1. measureproof / measurecontrol: synthetic `.sdr_dec_*` must not collide with user `__sdr_dec_2`
+for pair in "measureproof:__sdr_dec_2" "measurecontrol:ordinary"; do
+    tag="${pair%%:*}"
+    vname="${pair##*:}"
+    cat > "$TMP_DIR/vcg_r4_${tag}.sdr" << EOF
+verified def score(): Int
+    ensures r -> r == 1
+= {
+    let $vname = 90;
+    let out = cell 1;
+    let i = cell 1;
+    while ({ if (@i < 0) break; @i > 0 })
+        invariant (@out == 1 && @i >= 0 && @i <= 1)
+        decreases (@i) {
+            out <- $vname;
+            i <- @i - 1
+        };
+    @out
+}
+def main(): Void = ()
+EOF
+    if "$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_r4_${tag}.sdrcore" "$TMP_DIR/vcg_r4_${tag}.sdr" >"$TMP_DIR/vcg_r4_${tag}.vfy" 2>&1; then
+        echo "FAIL [vcg_r4_${tag}_compiler]: sidra verify accepted $tag" >&2
+        exit 1
+    fi
+    if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_r4_${tag}.sdrcore" >"$TMP_DIR/vcg_r4_${tag}.lean" 2>&1; then
+        echo "FAIL [vcg_r4_${tag}_lean]: Lean sidra-check accepted $tag" >&2
+        exit 1
+    fi
+    grep -q 'VCG REFUTED/UNKNOWN' "$TMP_DIR/vcg_r4_${tag}.lean"
+done
+
+# 2. nestedself / nestedcontrol (`5`) and layered (`36`) under both `-O2` and `--dev`
+cat > "$TMP_DIR/vcg_r4_nestedself.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let answer = cell 0;
+    for x in [3] {
+        let f = (i: Int) -> 90;
+        let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1;
+        answer <- apply(f, 2);
+        break
+    };
+    @answer
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+cat > "$TMP_DIR/vcg_r4_nestedcontrol.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let answer = cell 0;
+    for x in [3] {
+        let f = (i: Int) -> 90;
+        let f = (i: Int) -> if (i == 0) x else apply(f, i - 1) + 1;
+        answer <- apply(f, 2)
+    };
+    @answer
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+cat > "$TMP_DIR/vcg_r4_layered.sdr" << 'EOF'
+use std.str.intToStr
+def apply(f: Int -> Int, n: Int): Int = f(n)
+def compute(): Int = {
+    let acc = cell 0;
+    for x in [3] {
+        let tens = x * 10;
+        let g = (p: Int) -> {
+            let f = (k: Int) -> if (k == 0) tens + p else apply(f, k - 1) + 1;
+            apply(f, 2)
+        };
+        if (x == 0) continue;
+        acc <- apply(g, 4)
+    };
+    @acc
+}
+def main(): Void = printLn(intToStr(compute()))
+EOF
+for pair in "nestedself:5" "nestedcontrol:5" "layered:36"; do
+    tag="${pair%%:*}"
+    exp="${pair##*:}"
+    for modeflag in "--dev" "-O2"; do
+        mname="${modeflag#--}"
+        mname="${mname#-}"
+        "$SIDRA_BIN" --no-project "$modeflag" --dump-core "$TMP_DIR/vcg_r4_${tag}_${mname}.sdrcore" --runtime "$SIDRA_RUNTIME" "$TMP_DIR/vcg_r4_${tag}.sdr" -o "$TMP_DIR/vcg_r4_${tag}_${mname}_bin"
+        "$CHECKER_BIN" "$TMP_DIR/vcg_r4_${tag}_${mname}.sdrcore" >/dev/null
+        lean_v="$("$CHECKER_BIN" --eval compute "$TMP_DIR/vcg_r4_${tag}_${mname}.sdrcore")"
+        nat_v="$("$TMP_DIR/vcg_r4_${tag}_${mname}_bin")"
+        if [ "$lean_v" != "$exp" ] || [ "$nat_v" != "$exp" ]; then
+            echo "FAIL [vcg_r4_${tag}_${mname}]: lean='$lean_v' nat='$nat_v' (expected $exp)" >&2
+            exit 1
+        fi
+    done
+done
+
+# 3. normalfalse / falsecontrol: natural `cond == false` must verify in both Sidra and Lean VCG
+for tag in normalfalse falsecontrol; do
+    if [ "$tag" = "normalfalse" ]; then
+        cond_expr="{ if (b) break; x <- 1; false }"
+    else
+        cond_expr="{ x <- 1; false }"
+    fi
+    cat > "$TMP_DIR/vcg_r4_${tag}.sdr" << EOF
+verified def run(b: Bool): Int
+    requires !b
+    ensures r -> r == 1
+= {
+    let x = cell 0;
+    while ($cond_expr) invariant (@x == 0) { () };
+    @x
+}
+def main(): Void = ()
+EOF
+    "$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_r4_${tag}.sdrcore" "$TMP_DIR/vcg_r4_${tag}.sdr" >/dev/null
+    "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_r4_${tag}.sdrcore" >/dev/null
+done
+
+# 4. polycontract / polycontrol: polymorphic local fn `for` contract outer capture passes Lean `sidra-check`
+for tag in polycontract polycontrol; do
+    if [ "$tag" = "polycontract" ]; then
+        pat_var="flag"
+    else
+        pat_var="n"
+    fi
+    cat > "$TMP_DIR/vcg_r4_${tag}.sdr" << EOF
+use std.str.intToStr
+def run(flag: Bool): String = {
+    let id = y -> {
+        for $pat_var in [1] invariant (flag) { () };
+        y
+    };
+    intToStr(id(7)) + id("ok")
+}
+def main(): Void = printLn(run(true))
+EOF
+    "$SIDRA_BIN" --no-project --dev --contracts=check --dump-core "$TMP_DIR/vcg_r4_${tag}.sdrcore" --runtime "$SIDRA_RUNTIME" "$TMP_DIR/vcg_r4_${tag}.sdr" -o "$TMP_DIR/vcg_r4_${tag}_bin"
+    "$CHECKER_BIN" "$TMP_DIR/vcg_r4_${tag}.sdrcore" >/dev/null
+    if [ "$("$TMP_DIR/vcg_r4_${tag}_bin")" != "7ok" ]; then
+        echo "FAIL [vcg_r4_${tag}]: unexpected output" >&2
+        exit 1
+    fi
+done
+
 # Z6b/Z8 direct `.sdrcore` regressions (must fail in VCG, NEVER in Parser!):
 # 1. Versioned `(vcg-format 2)` with bare `(fun "assume" ...)` -> deflected to `$bare$assume`, refuted by Z3
 cat > "$TMP_DIR/vcg_bare_shadow_assume.sdrcore" << 'EOF'
