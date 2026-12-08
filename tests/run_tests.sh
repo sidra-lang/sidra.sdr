@@ -28823,5 +28823,186 @@ PYEOF
 echo "PASS [p53_safepoint_elision_and_interproc_attrs]: bounded-DAG entry safepoint elision, interprocedural willreturn/memory & %fvs attrs, region-callee guard & freestanding str_eq fallback verified"
 PASS=$((PASS + 1))
 
+# 95. P6.1 Short-Circuit Tail Calls (Native/WasmGC/JS), Core Constant/Branch Folding & !invariant.group Soundness
+T95_DIR="$TMP_DIR/t95_p61"
+mkdir -p "$T95_DIR"
+
+# 95a. Deep short-circuit && / || tail recursion (200,000 elements) across Native (-O2), JS & WasmGC + IR tail call check
+cat > "$T95_DIR/t95_tail_bool.sdr" << 'EOF'
+use std.str.intToStr
+
+def buildList(n: Int, acc: List Int): List Int =
+    if (n <= 0) acc else buildList(n - 1, Cons(n, acc))
+
+def allPositive(xs: List Int): Bool = match xs {
+    Nil -> true,
+    Cons(x, rest) -> x > 0 && allPositive(rest),
+}
+
+def anyNegative(xs: List Int): Bool = match xs {
+    Nil -> false,
+    Cons(x, rest) -> x < 0 || anyNegative(rest),
+}
+
+def allPositiveContract(xs: List Int): Bool
+    requires true
+= match xs {
+    Nil -> true,
+    Cons(x, rest) -> x > 0 && allPositiveContract(rest),
+}
+
+def main() = {
+    let xs = buildList(200000, Nil);
+    let r1 = allPositive(xs);
+    let r2 = anyNegative(xs);
+    let r3 = allPositiveContract(xs);
+    let r4 = anyNegative(Cons(-1, xs));
+    let r5 = allPositive(Cons(0, xs));
+    let code = (if (r1) 1 else 0) * 16 + (if (!r2) 1 else 0) * 8 + (if (r3) 1 else 0) * 4 + (if (r4) 1 else 0) * 2 + (if (!r5) 1 else 0);
+    printLn(intToStr(code))
+}
+EOF
+"$SIDRA_BIN" -e "$T95_DIR/t95_tail_bool.sdr" -o "$T95_DIR/t95_tail_bool.ll"
+"$PYTHON" - "$T95_DIR/t95_tail_bool.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+for nm in ['allPositive', 'anyNegative']:
+    m = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + nm + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+    assert m, f"missing {nm} in IR"
+    body = m.group(1)
+    assert re.search(r'tail call i1 @(?:"\$root\.)?' + nm + r'"?\(', body), f"{nm} missing tail call in IR:\n{body}"
+print("OK: &&/|| tail calls verified in LLVM IR")
+PYEOF
+"$SIDRA_BIN" -O2 "$T95_DIR/t95_tail_bool.sdr" -o "$T95_DIR/t95_tail_bool$EXE_EXT"
+assert_eq "p61_tail_bool_native_o2" "31" "$("$T95_DIR/t95_tail_bool$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js "$T95_DIR/t95_tail_bool.sdr" -o "$T95_DIR/t95_tail_bool.mjs"
+    assert_eq "p61_tail_bool_js" "31" "$(node "$T95_DIR/t95_tail_bool.mjs")"
+    "$SIDRA_BIN" --target wasm-gc "$T95_DIR/t95_tail_bool.sdr" -o "$T95_DIR/t95_tail_bool_wgc.wasm"
+    assert_eq "p61_tail_bool_wasmgc" "31" "$(node "$T95_DIR/t95_tail_bool_wgc.mjs")"
+fi
+
+# 95b. Core constant folding & dead-branch pruning eliminated BEFORE LLVM IR emission
+cat > "$T95_DIR/t95_const_fold.sdr" << 'EOF'
+use std.str.intToStr
+
+def deadBranchMarker(): Int = {
+    printLn("DEAD_BRANCH_MUST_NOT_APPEAR");
+    999
+}
+
+def deadShortCircuitMarker(): Bool = {
+    printLn("DEAD_SC_MUST_NOT_APPEAR");
+    true
+}
+
+def computeFolded(x: Int): Int = {
+    let t = true;
+    let f = !t;
+    let a = if (t) (10 + 20 * 3 - 5) else deadBranchMarker();
+    let b = if (f) deadBranchMarker() else ((7 & 3) | (8 ^ 1));
+    let c = if (false && deadShortCircuitMarker()) deadBranchMarker() else 1;
+    let d = if (true || deadShortCircuitMarker()) 2 else deadBranchMarker();
+    let e = if (true && (1 < 2) && ('a' < 'z') && ("ok" == "ok") && ("a" != "b")) 3 else deadBranchMarker();
+    let g = if (false || (5 >= 6) || ('z' <= 'a') || ("no" == "yes")) deadBranchMarker() else 4;
+    a + b + c + d + e + g + x
+}
+
+def main() = {
+    printLn(intToStr(computeFolded(5)))
+}
+EOF
+"$SIDRA_BIN" -e "$T95_DIR/t95_const_fold.sdr" -o "$T95_DIR/t95_const_fold.ll"
+"$PYTHON" - "$T95_DIR/t95_const_fold.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+m = re.search(r'^define internal [^\n]*computeFolded[^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m, "missing computeFolded in IR"
+body = m.group(1)
+assert 'deadBranchMarker' not in body, f"deadBranchMarker was NOT pruned before LLVM IR:\n{body}"
+assert 'deadShortCircuitMarker' not in body, f"deadShortCircuitMarker was NOT pruned before LLVM IR:\n{body}"
+assert 'br i1' not in body, f"expected all constant branches folded away before LLVM IR:\n{body}"
+print("OK: Core constant folding & dead-branch pruning verified before LLVM IR")
+PYEOF
+"$SIDRA_BIN" -O2 "$T95_DIR/t95_const_fold.sdr" -o "$T95_DIR/t95_const_fold$EXE_EXT"
+assert_eq "p61_const_fold_runtime" "91" "$("$T95_DIR/t95_const_fold$EXE_EXT")"
+
+# 95c. !invariant.group soundness under -O2 (fresh heap & stack ADTs, Strings & Arrays in hot loops + -g debug mode)
+cat > "$T95_DIR/t95_inv_group.sdr" << 'EOF'
+use std.str.intToStr
+
+data BoxNode {
+    QuadNode(Int, Int, Int, Int),
+    LeafNode(Int),
+}
+
+def observeBox(n: BoxNode, acc: Cell Int): Void = match n {
+    QuadNode(a, b, c, d) -> acc <- @acc + a + b + c + d,
+    LeafNode(v) -> acc <- @acc + v,
+}
+
+def readBoxTwice(n: BoxNode, acc: Cell Int): Int = {
+    let x1 = match n { QuadNode(a, b, c, d) -> a * 3 + b + c + d, LeafNode(v) -> v };
+    observeBox(n, acc);
+    let x2 = match n { QuadNode(a, b, c, d) -> a * 3 + b + c + d, LeafNode(v) -> v };
+    x1 + x2
+}
+
+def readStrLenTwice(s: String, acc: Cell Int): Int = {
+    let l1 = strLen(s);
+    acc <- @acc + l1;
+    let l2 = strLen(s);
+    l1 + l2
+}
+
+def main() = {
+    let acc = cell 0;
+    let total = cell 0;
+    let i = cell 1;
+    while (@i <= 2000) {
+        let k = @i;
+        // Freshly allocated boxed ADT inside loop (inlines construction + double read under -O2)
+        let node = if (k % 2 == 0) QuadNode(k, k + 1, k + 2, k + 3) else LeafNode(k);
+        total <- @total + readBoxTwice(node, acc);
+        // Freshly allocated stack/non-escaping boxed ADT inside loop (tests launder on reused alloca)
+        let localQuad = QuadNode(k, k * 2, k + 3, k + 4);
+        let lpSum = match localQuad { QuadNode(a, b, c, d) -> a + b + c + d, LeafNode(v) -> v };
+        total <- @total + lpSum;
+        // Freshly allocated String inside loop (scoped/heap concat + double strLen read)
+        let s = if (k % 3 == 0) ("ab" + "cde") else ("xy" + "z");
+        total <- @total + readStrLenTwice(s, acc);
+        // Freshly allocated MutArray inside loop (length read across mutation)
+        let arr = arrayNew((k % 5) + 1, k);
+        let al1 = arrayLen(arr);
+        arraySet(arr, 0, k + 7);
+        let al2 = arrayLen(arr);
+        total <- @total + al1 + al2 + arrayGet(arr, 0);
+        i <- k + 1
+    };
+    printLn(intToStr(@total) + "|" + intToStr(@acc))
+}
+EOF
+"$SIDRA_BIN" -e "$T95_DIR/t95_inv_group.sdr" -o "$T95_DIR/t95_inv_group.ll"
+"$PYTHON" - "$T95_DIR/t95_inv_group.ll" << 'PYEOF'
+import sys
+ir = open(sys.argv[1]).read()
+assert '!0 = !{}' in ir, "missing !0 = !{} metadata node"
+assert '!invariant.group !0' in ir, "missing !invariant.group !0 on immutable loads/stores"
+inv_loads = sum(1 for ln in ir.splitlines() if '!invariant.group !0' in ln and 'load ' in ln)
+assert inv_loads >= 5, f"expected >= 5 invariant.group loads, got {inv_loads}"
+print(f"OK: !invariant.group metadata verified ({inv_loads} annotated loads)")
+PYEOF
+"$SIDRA_BIN" -O0 "$T95_DIR/t95_inv_group.sdr" -o "$T95_DIR/t95_inv_group_o0$EXE_EXT"
+"$SIDRA_BIN" -O2 "$T95_DIR/t95_inv_group.sdr" -o "$T95_DIR/t95_inv_group_o2$EXE_EXT"
+"$SIDRA_BIN" -g -O2 "$T95_DIR/t95_inv_group.sdr" -o "$T95_DIR/t95_inv_group_dbg$EXE_EXT"
+OUT_INV_O0="$("$T95_DIR/t95_inv_group_o0$EXE_EXT")"
+OUT_INV_O2="$("$T95_DIR/t95_inv_group_o2$EXE_EXT")"
+OUT_INV_DBG="$("$T95_DIR/t95_inv_group_dbg$EXE_EXT")"
+assert_eq "p61_inv_group_o0_vs_o2" "$OUT_INV_O0" "$OUT_INV_O2"
+assert_eq "p61_inv_group_o0_vs_dbg" "$OUT_INV_O0" "$OUT_INV_DBG"
+
+echo "PASS [p61_tail_const_inv]: short-circuit &&/|| tail calls (Native/JS/WasmGC), Core constant/branch folding & !invariant.group soundness verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
