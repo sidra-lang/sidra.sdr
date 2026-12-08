@@ -29984,7 +29984,37 @@ assert dpd.count("@deepPatHelper(") == 4, f"deepPatHelper (20-deep pattern) must
 
 print("OK: P6.6 SAT worker-wrapper & small mutual-recursion SCC folding IR invariants verified")
 PYEOF
-echo "PASS [p66_rec_sat_scc]: SAT worker-wrapper, GC pinning, shadowing/order safety & small mutual-rec SCC folding verified"
+
+# Freestanding __rtGlobal/__rtTls collision with SAT worker symbol ordering
+cat > "$T98_DIR/fs_sat_rt_sym.sdr" << 'EOF'
+def walk(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, n: Int): Int = {
+    let g: Cell Int = __rtGlobal("walk$sat");
+    let t: Cell Int = __rtTls("walk$sat$1");
+    if (n <= 0) {
+        g <- @g + a + b;
+        t <- @t + c + d;
+        @g + @t + e + f
+    } else {
+        let l = walk(a, b, c, d, e, f, n - 1);
+        let r = walk(a, b, c, d, e, f, n - 2);
+        l + r
+    }
+}
+
+pub extern "fs_sat_rt_sym_entry" def entry(n: Int): Int =
+    walk(1, 2, 3, 4, 5, 6, n)
+EOF
+"$SIDRA_BIN" --freestanding -e "$T98_DIR/fs_sat_rt_sym.sdr" -o "$T98_DIR/fs_sat_rt_sym.ll"
+"$SIDRA_BIN" --freestanding --single-cgu -O2 -c "$T98_DIR/fs_sat_rt_sym.sdr" -o "$T98_DIR/fs_sat_rt_sym.o"
+"$PYTHON" - "$T98_DIR/fs_sat_rt_sym.ll" << 'PYEOF'
+import sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert '@"walk$sat" = global i64 zeroinitializer' in ir, f"missing __rtGlobal walk$sat:\n{ir}"
+assert '@"walk$sat$1" = thread_local global i64 zeroinitializer' in ir, f"missing __rtTls walk$sat$1:\n{ir}"
+assert 'define internal i64 @"walk$sat$2"(ptr readonly %sat.env, i64 %arg0, ptr readnone %fvs)' in ir, f"expected non-colliding walk$sat$2 worker:\n{ir}"
+print("OK: freestanding __rtGlobal/__rtTls SAT collision avoidance verified")
+PYEOF
+echo "PASS [p66_rec_sat_scc]: SAT worker-wrapper, GC pinning, shadowing/order safety, freestanding __rtGlobal/__rtTls collision avoidance & small mutual-rec SCC folding verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
