@@ -30299,6 +30299,31 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "p65_trmc_mixed_selftail_wasmgc" "TRMC_MIXED_SELFTAIL_OK" "$(node "$T100_DIR/trmc_mixed_selftail_wgc.mjs")"
 fi
 
+# Identity-let wrapping a self-tail call (`let result = walk(n-1, cut); result`) under -O2 & --single-cgu -O2 on 512 KiB stack
+cat > "$T100_DIR/trmc_identity_let_self.sdr" << 'EOF'
+use sys.env.{argCount}
+data IdChain { IdEnd, IdLink(Int, IdChain) }
+def walkId(n: Int, cut: Int): IdChain =
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkId(n - 1, cut))
+    else { let result = walkId(n - 1, cut); result }
+def walkChained(n: Int, cut: Int): IdChain =
+    if (n <= 0) IdEnd
+    else if (n == cut) IdLink(n, walkChained(n - 1, cut))
+    else { let r1 = walkChained(n - 1, cut); let r2 = r1; { r2 } }
+def main(): Void = {
+    let cut = argCount() - 5;
+    let a = match walkId(200000, cut) { IdEnd -> true, IdLink(_, _) -> false };
+    let b = match walkChained(200000, cut) { IdEnd -> true, IdLink(_, _) -> false };
+    printLn(if (a && b) "TRMC_ID_LET_OK" else "FAIL")
+}
+EOF
+"$SIDRA_BIN" --single-cgu -e "$T100_DIR/trmc_identity_let_self.sdr" -o "$T100_DIR/trmc_identity_let_self.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_identity_let_self.sdr" -o "$T100_DIR/trmc_identity_let_self_o2$EXE_EXT"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_identity_let_self.sdr" -o "$T100_DIR/trmc_identity_let_self_scgu$EXE_EXT"
+assert_eq "p65_trmc_id_let_o2_512k" "TRMC_ID_LET_OK" "$(run_512k_stack "$T100_DIR/trmc_identity_let_self_o2$EXE_EXT")"
+assert_eq "p65_trmc_id_let_scgu_512k" "TRMC_ID_LET_OK" "$(run_512k_stack "$T100_DIR/trmc_identity_let_self_scgu$EXE_EXT")"
+
 # Duplicate formal parameter names (`walk(x, x, n)`) & mixed-width wildcards (`_: Bool, _: Int, n`) under -g
 cat > "$T100_DIR/trmc_dup_params.sdr" << 'EOF'
 use std.str.{intToStr}
@@ -30458,7 +30483,7 @@ EOF
 assert_eq "p65_trmc_gc_evac_o2" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_o2$EXE_EXT")"
 assert_eq "p65_trmc_gc_evac_dev" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_dev$EXE_EXT")"
 
-"$PYTHON" - "$T100_DIR/trmc.ll" "$T100_DIR/trmc_mutual_tail.ll" "$T100_DIR/trmc_dbg.ll" "$T100_DIR/trmc_dup_params_dbg.ll" "$T100_DIR/trmc_scoped_mutual_tail.ll" << 'PYEOF'
+"$PYTHON" - "$T100_DIR/trmc.ll" "$T100_DIR/trmc_mutual_tail.ll" "$T100_DIR/trmc_dbg.ll" "$T100_DIR/trmc_dup_params_dbg.ll" "$T100_DIR/trmc_scoped_mutual_tail.ll" "$T100_DIR/trmc_identity_let_self.ll" << 'PYEOF'
 import re, sys
 
 ir = open(sys.argv[1], encoding="utf-8").read()
@@ -30466,6 +30491,7 @@ mut_ir = open(sys.argv[2], encoding="utf-8").read()
 dbg_ir = open(sys.argv[3], encoding="utf-8").read()
 dup_dbg_ir = open(sys.argv[4], encoding="utf-8").read()
 scoped_mut_ir = open(sys.argv[5], encoding="utf-8").read()
+id_let_ir = open(sys.argv[6], encoding="utf-8").read()
 fns = dict(re.findall(r'^define internal [^\n]*@([^\s(]+)\([^\n]*\n(.*?^\})', ir, re.M | re.S))
 
 def find_fn(substr):
@@ -30512,6 +30538,12 @@ m_sleft = re.search(r'^define internal [^\n]*@(?:"\$root\.)?left"?\([^\n]*\n(.*?
 assert m_sleft, "missing left in trmc_scoped_mutual_tail.ll"
 assert "trmc.loop" not in m_sleft.group(1), "scoped-let left must skip TRMC"
 assert "tail call ptr @" in m_sleft.group(1), f"scoped-let left must preserve tail call ptr:\n{m_sleft.group(1)}"
+
+# Identity-let / chained-let self-call must skip TRMC so LLVM -O2 TailCallElim keeps O(1) stack
+for fn_sub in ["walkId", "walkChained"]:
+    m_id = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + fn_sub + r'"?\([^\n]*\n(.*?^\})', id_let_ir, re.M | re.S)
+    assert m_id, f"missing {fn_sub} in trmc_identity_let_self.ll"
+    assert "trmc.loop" not in m_id.group(1), f"{fn_sub} must skip TRMC (identity-let self call)"
 
 # Debug (`-g`) IR must still lower std.list.listMap with `trmc.loop`
 assert "trmc.loop" in dbg_ir, "trmc_dbg.ll must lower TRMC under -g"
