@@ -4010,6 +4010,7 @@ def main() -> int:
     test_d1_param_pat_verify(sidra, z3_bin)
     test_stage1b_builtin_verify_collision(sidra, z3_bin)
     test_freestanding_runtime_verify(sidra, z3_bin, repo_root)
+    test_ergonomics_break_invariant_soundness(sidra, z3_bin)
 
     return 0
 
@@ -4637,6 +4638,61 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
         f"PASS [freestanding_runtime_verify]: runtime.sdr ({p_rt['functions']} fns, {p_rt['proved']} VCs) "
         f"& sys_fs.sdr ({p_fs['functions']} fns, {p_fs['proved']} VCs) proved + unsigned/UInt16 negative & isolation checks"
     )
+
+
+def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
+    """PR #187 R1 regression: `break` reaches post-loop code so `invariant` MUST be preserved on `break`, while valid `break`/`?` verify."""
+    with tempfile.TemporaryDirectory(prefix="sidra_r1_break_inv_") as td:
+        tmp = Path(td)
+        # Repro proof.sdr: x <- 1; break breaks invariant (@x == 0) and must NOT prove ensures r -> r == 0.
+        bad_brk = tmp / "proof.sdr"
+        bad_brk.write_text(
+            "use std.str.intToStr\n"
+            "verified def observe(): Int\n"
+            "    ensures r -> r == 0\n"
+            "= {\n"
+            "    let x = cell 0;\n"
+            "    while (@x == 0) invariant (@x == 0) {\n"
+            "        x <- 1;\n"
+            "        break\n"
+            "    };\n"
+            "    @x\n"
+            "}\n"
+            "def main(): Void = printLn(intToStr(observe()))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bad = subprocess.run(
+            [sidra, "verify", "--no-project", "--solver", z3_bin, str(bad_brk)],
+            capture_output=True, text=True,
+        )
+        assert r_bad.returncode != 0 and "invariant" in (r_bad.stdout + r_bad.stderr), (
+            f"expected break violating invariant to be rejected:\n{r_bad.stdout}\n{r_bad.stderr}"
+        )
+
+        # Valid break loop where invariant holds on break path & decreases holds on back-edge.
+        ok_brk = tmp / "valid_break_verify.sdr"
+        ok_brk.write_text(
+            "verified def validBreak(stop: Bool): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= {\n"
+            "    let x = cell 0;\n"
+            "    while (@x < 10) invariant (@x >= 0) decreases (10 - @x) {\n"
+            "        if (stop) break;\n"
+            "        x <- @x + 1\n"
+            "    };\n"
+            "    @x\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ok = subprocess.run(
+            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(ok_brk)],
+            capture_output=True, text=True,
+        )
+        assert r_ok.returncode == 0, f"validBreak verify failed:\n{r_ok.stdout}\n{r_ok.stderr}"
+    print("PASS [ergonomics_break_invariant_soundness]: break invariant unsoundness rejected & valid break verified")
 
 
 if __name__ == "__main__":

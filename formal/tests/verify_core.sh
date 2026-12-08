@@ -1145,6 +1145,48 @@ if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_shadow_assume.sdrcore" 2>/dev/null;
     exit 1
 fi
 
+# PR #187 R1 P0 regression: `break` breaking `invariant` must fail BOTH `sidra verify` AND `sidra-check --verify-vcg`
+cat > "$TMP_DIR/vcg_break_inv_unsound.sdr" << 'EOF'
+use std.str.intToStr
+verified def observe(): Int
+    ensures r -> r == 0
+= {
+    let x = cell 0;
+    while (@x == 0) invariant (@x == 0) {
+        x <- 1;
+        break
+    };
+    @x
+}
+def main(): Void = printLn(intToStr(observe()))
+EOF
+if "$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_break_inv_unsound.sdrcore" "$TMP_DIR/vcg_break_inv_unsound.sdr" >/dev/null 2>&1; then
+    echo "FAIL [vcg_break_inv_unsound_compiler]: sidra verify proved broken break-invariant loop!" >&2
+    exit 1
+fi
+test -s "$TMP_DIR/vcg_break_inv_unsound.sdrcore"
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_break_inv_unsound.sdrcore" 2>/dev/null; then
+    echo "FAIL [vcg_break_inv_unsound_lean]: Lean sidra-check --verify-vcg accepted broken break-invariant loop!" >&2
+    exit 1
+fi
+
+# Valid `break` preserving `invariant` must be proved by BOTH `sidra verify` AND `sidra-check --verify-vcg`
+cat > "$TMP_DIR/vcg_break_inv_valid.sdr" << 'EOF'
+verified def observeOk(): Int
+    ensures r -> r >= 0
+= {
+    let x = cell 0;
+    while (@x < 10) invariant (@x >= 0) decreases (10 - @x) {
+        x <- @x + 1;
+        if (@x == 1) break
+    };
+    @x
+}
+def main(): Void = ()
+EOF
+"$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_break_inv_valid.sdrcore" "$TMP_DIR/vcg_break_inv_valid.sdr" >/dev/null
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_break_inv_valid.sdrcore" >/dev/null
+
 # Z6b/Z8 direct `.sdrcore` regressions (must fail in VCG, NEVER in Parser!):
 # 1. Versioned `(vcg-format 2)` with bare `(fun "assume" ...)` -> deflected to `$bare$assume`, refuted by Z3
 cat > "$TMP_DIR/vcg_bare_shadow_assume.sdrcore" << 'EOF'

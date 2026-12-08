@@ -31240,6 +31240,183 @@ def main(): Void = {
 EOF
 t100_compile_fails "erg_reject_continue_in_invariant" "$T100_DIR/bad_continue_inv.sdr"
 
+# 100d. PR #187 R1 regressions: subexpr break/continue short-circuit, while cond & outer iter,
+# `for` contract scope, nested `?` invariant tracking, local `Option`/`Vec`/`Bytes` hygiene,
+# `fmt` `for x in in(1)`, generic `From` identity elision, and positive From/Send/order cases.
+cat > "$T100_DIR/r1_pos.sdr" << 'EOF'
+use std.str.intToStr
+
+def logSide(c: Cell String, s: String): Int = { c <- @c + s; 7 }
+def sideBool(c: Cell String, s: String, v: Bool): Bool = { c <- @c + s; v }
+def consumeArg(c: Cell String, a: Int, b: Int, d: Int): Void =
+    c <- @c + "C(" + intToStr(a) + "," + intToStr(b) + "," + intToStr(d) + ")"
+
+data ROrder { a: Int, b: Int }
+def rBase(c: Cell String, ok: Bool): Result ROrder String = {
+    c <- @c + "B";
+    if (ok) Ok(ROrder { a: 0, b: 0 }) else Err("base")
+}
+def rField(c: Cell String, t: String): Result Int String = { c <- @c + t; Ok(1) }
+def rRun(c: Cell String, ok: Bool): Result ROrder String =
+    Ok(ROrder { ..rBase(c, ok)?, b: rField(c, "2")?, a: rField(c, "1")? })
+
+data FA { FA0 }
+data FB { FB0 }
+data FWrap a { FW(a) }
+data FBox a { FBX(a) }
+instance From FA FB { def from(x: FA): FB = FB0 }
+instance (From a b) => From (FWrap a) (FBox b) {
+    def from(x: FWrap a): FBox b = match x { FW(i) -> FBX(from(i)) }
+}
+def (From e FB) => relayFixed(r: Result Int e): Result Int FB = Ok(r?)
+def (From a b) => relayPoly(r: Result Int a): Result Int b = Ok(r?)
+def (From a b) => relayWrap(r: Result Int (FWrap a)): Result Int (FBox b) = Ok(r?)
+
+def nestedTryFn(): Result Int String = {
+    let x = cell 0;
+    while (@x == 0) invariant (@x == 0) {
+        for s in [Err("bad")] {
+            x <- 1;
+            let v: Int = s?;
+            x <- v
+        }
+    };
+    Ok(@x)
+}
+
+def main(): Void = {
+    let c = cell "";
+    for x in [1] {
+        consumeArg(c, logSide(c, "L"), { if (x == 1) break; logSide(c, "X") }, logSide(c, "R"));
+        c <- @c + "AFTER"
+    };
+    c <- @c + "|";
+    for x in [1] {
+        match x {
+            _ if ({ if (sideBool(c, "G1", true)) break; sideBool(c, "G2", false) }) -> c <- @c + "ARM",
+            _ -> c <- @c + "DEF",
+        };
+        c <- @c + "POST"
+    };
+    c <- @c + "|";
+    for _ in [1] {
+        if (false && { break; sideBool(c, "SC1", true) }) { () };
+        if (true || { break; sideBool(c, "SC2", true) }) { () };
+        c <- @c + "OK";
+        while ({ break; false }) { c <- @c + "WNEVER" };
+        c <- @c + "AFTERW"
+    };
+    c <- @c + "|";
+    let i = cell 0;
+    while ({ i <- @i + 1; if (@i == 2) continue; if (@i == 4) break; c <- @c + "W" + intToStr(@i); @i < 10 }) {
+        c <- @c + "B" + intToStr(@i);
+        for _ in { if (@i == 3) break; [1] } { c <- @c + "F" }
+    };
+    let oc = cell "";
+    let _ = rRun(oc, false);
+    let _ = rRun(oc, true);
+    let nestOut = match nestedTryFn() { Err(s) -> s, Ok(v) -> intToStr(v) };
+    let rPolySame: Result Int FA = relayPoly(Err(FA0));
+    let sameOut = match rPolySame { Err(FA0) -> "a", _ -> "no" };
+    let fixedOut = match relayFixed(Err(FA0)) { Err(FB0) -> "b", _ -> "no" };
+    let rBox: Result Int (FBox FB) = relayWrap(Err(FW(FA0)));
+    let boxOut = match rBox { Err(FBX(FB0)) -> "box", _ -> "no" };
+    printLn(@c + "|" + @oc + "|" + nestOut + "|" + sameOut + "|" + fixedOut + "|" + boxOut)
+}
+EOF
+
+R1_EXPECTED="L|G1|OKAFTERW|W1B1FW3B3|BB21|bad|a|b|box"
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r1_pos.sdr" -o "$T100_DIR/r1_o2$EXE_EXT"
+assert_eq "t100_r1_native_o2" "$R1_EXPECTED" "$("$T100_DIR/r1_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r1_pos.sdr" -o "$T100_DIR/r1_chk$EXE_EXT"
+assert_eq "t100_r1_native_contracts_check" "$R1_EXPECTED" "$("$T100_DIR/r1_chk$EXE_EXT")"
+assert_eq "t100_r1_eval" "$R1_EXPECTED" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r1_pos.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r1_pos.sdr" -o "$T100_DIR/r1_js.mjs"
+    assert_eq "t100_r1_js" "$R1_EXPECTED" "$(node "$T100_DIR/r1_js.mjs")"
+    "$SIDRA_BIN" --no-project --contracts=check --target wasm-gc "$T100_DIR/r1_pos.sdr" -o "$T100_DIR/r1_wgc.wasm"
+    assert_eq "t100_r1_wasmgc" "$R1_EXPECTED" "$(node "$T100_DIR/r1_wgc.mjs")"
+fi
+
+cat > "$T100_DIR/r1_sendtry.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data A { A0 }
+data B { B0 }
+instance From A B { def from(x: A): B = B0 }
+def (From e B) => makeGetter(r: Result Int e): () -> Result Int B = () -> Ok(r?)
+def main(): Void = match await(spawn(makeGetter(Err(A0)))) { Err(B0) -> printLn("shared"), _ -> () }
+EOF
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r1_sendtry.sdr" -o "$T100_DIR/r1_sendtry$EXE_EXT"
+assert_eq "t100_r1_sendtry_native" "shared" "$("$T100_DIR/r1_sendtry$EXE_EXT")"
+assert_eq "t100_r1_sendtry_eval" "shared" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r1_sendtry.sdr")"
+
+# R1 optshadow + identity From IR elision + fmt `for x in in(1)`
+cat > "$T100_DIR/r1_optshadow.sdr" << 'EOF'
+data Option a { Local(a) }
+def f(xs: List (Result Int String)): Result Int String = {
+    for x in xs { let z = x?; () };
+    Ok(77)
+}
+def main(): Void = match f([Err("bad")]) { Err(s) -> printLn(s), _ -> () }
+EOF
+assert_eq "t100_r1_optshadow_eval" "bad" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r1_optshadow.sdr")"
+
+cat > "$T100_DIR/r1_genericplain.sdr" << 'EOF'
+data A { A0 }
+def (From a b) => relay(r: Result Int a): Result Int b = Ok(r?)
+def main(): Void = {
+    let y: Result Int A = relay(Err(A0));
+    match y { Err(A0) -> printLn("a"), _ -> () }
+}
+EOF
+"$SIDRA_BIN" --dev --no-project -e "$T100_DIR/r1_genericplain.sdr" -o "$T100_DIR/r1_gp.ll"
+if grep -q "call .*from" "$T100_DIR/r1_gp.ll"; then
+    echo "FAIL [t100_r1_identity_from_elided]: unexpected call to std.result.from in relay_A_A LLVM IR" >&2
+    exit 1
+fi
+
+cat > "$T100_DIR/r1_fmtin.sdr" << 'EOF'
+def in(x: Int): List Int = [x]
+def main(): Void = {
+    for x in in(1) { () };
+    for in in in(2) { () }
+}
+EOF
+"$SIDRA_BIN" fmt --write "$T100_DIR/r1_fmtin.sdr"
+"$SIDRA_BIN" fmt --check "$T100_DIR/r1_fmtin.sdr"
+python3 - "$T100_DIR/r1_fmtin.sdr" << 'PYEOF'
+import sys
+txt = open(sys.argv[1]).read()
+assert "for x in in(1)" in txt, f"expected `for x in in(1)`, got: {txt!r}"
+assert "for in in in(2)" in txt, f"expected `for in in in(2)`, got: {txt!r}"
+PYEOF
+
+# R1 negative compile_fail suite: forinv, top-level break in for iter, user shadowed Vec/Bytes
+cat > "$T100_DIR/bad_for_inv_pat.sdr" << 'EOF'
+use std.str.intToStr
+def main(): Void = {
+    for x in [1, 2] invariant (x > 0) { printLn(intToStr(x)) }
+}
+EOF
+t100_compile_fails "erg_reject_for_invariant_elem_var" "$T100_DIR/bad_for_inv_pat.sdr"
+
+cat > "$T100_DIR/bad_for_top_iter_break.sdr" << 'EOF'
+def main(): Void = { for x in { break; [1] } { () } }
+EOF
+t100_compile_fails "erg_reject_for_iter_break_toplevel" "$T100_DIR/bad_for_top_iter_break.sdr"
+
+cat > "$T100_DIR/bad_ownvec.sdr" << 'EOF'
+data Vec a { Mine(a) }
+def main(): Void = { for x in Mine(1) { () } }
+EOF
+t100_compile_fails "erg_reject_shadowed_user_vec" "$T100_DIR/bad_ownvec.sdr"
+
+cat > "$T100_DIR/bad_ownbytes.sdr" << 'EOF'
+data Bytes { MyB }
+def main(): Void = { for x in MyB { () } }
+EOF
+t100_compile_fails "erg_reject_shadowed_user_bytes" "$T100_DIR/bad_ownbytes.sdr"
+
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
 PASS=$((PASS + 1))
 
