@@ -30026,7 +30026,7 @@ if grep -q "warning\[" "$T99_DIR/check.out"; then
     echo "FAIL [p64_hof_loop_inline_check_clean]: unexpected warnings: $(cat "$T99_DIR/check.out")" >&2
     exit 1
 fi
-EXPECTED_T99="388|993|1223445667971|1015|456|45|533336"
+EXPECTED_T99="388|993|1223445667971|1015|456|45|533336|1|177"
 "$SIDRA_BIN" -O2 --dump-core "$T99_DIR/hof_loop_inline.sdrcore" -e tests/hof_loop_inline.sdr -o "$T99_DIR/hof_loop_inline.ll"
 "$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" tests/hof_loop_inline.sdr -o "$T99_DIR/hof_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" tests/hof_loop_inline.sdr -o "$T99_DIR/hof_dev$EXE_EXT"
@@ -30089,6 +30089,16 @@ assert m_stk and "hl_cur" in m_stk.group(1) and "hl_go" in m_stk.group(1), (
     f"escapingLoopClosures cursor cells must stay stack-promoted: {m_stk.group(0) if m_stk else None}"
 )
 assert '(apply-dir "$gs$cell' not in core_txt, "raw $gs$cell* leaked into .sdrcore"
+
+# Deep 32-level pattern while-HOF must be neither inlined 4x into runDeepPatWhileHof nor $spec$-cloned
+assert "deepPatWhileHof$spec$" not in ir and "deepPatWhileHof$spec$" not in core_txt, (
+    "deepPatWhileHof with 32-deep Cons pattern must NOT be $spec$-cloned"
+)
+dp_spec_defs = re.findall(r'^define [^\n]*deepPatWhileHof[^\n]*\$spec\$', ir, re.M)
+assert len(dp_spec_defs) == 0, f"expected 0 deepPatWhileHof $spec$ clones, got: {dp_spec_defs}"
+b_dp = fn_body("runDeepPatWhileHof")
+dp_calls = len(re.findall(r'\bcall\b[^\n]*@(?:"?(?:\$gs\$region\$\d+\$|\$root\.)?)deepPatWhileHof"?\(', b_dp))
+assert dp_calls == 4, f"runDeepPatWhileHof expected 4 direct calls to deepPatWhileHof (not inlined), got {dp_calls}:\n{b_dp}"
 print("OK: P6.4 HOF loop expansion & TmWhile-HOF specialization IR invariants verified")
 PYEOF
 echo "PASS [p64_hof_loop_inline]: in-place List HOF loop expansion, TmWhile-HOF specialization, \$flat\$ fallback, deep O(1)-stack lists & stack-promoted cursor cells verified"
