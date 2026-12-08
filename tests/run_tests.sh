@@ -26224,6 +26224,9 @@ extern data PairArr {
 
 extern "c_u16_widen" def cU16Widen(x: UInt16): Int32
 extern "c_pair_spill" def cPairSpill(a: Int, b: Int, c: Int, d: Int, e: Int, p: PairArr, g: Int): Int
+extern "c_simd_pair" def cSimdPair(v: Simd L4 Float32, a: Int, b: Int, c: Int, d: Int, p: PairArr, tail: Int): Int
+
+data SmallEnum { SeA, SeB, SeC }
 
 pub extern "sdr_a3_ult" def a3ULt(a: Int, b: Int): Bool = __rtULt(a, b)
 pub extern "sdr_a3_ule" def a3ULe(a: Int, b: Int): Bool = __rtULe(a, b)
@@ -26246,6 +26249,24 @@ pub extern "sdr_a3_call_c_pair_spill" def a3CallCPairSpill(a: Int, b: Int, c: In
     __rtArrayElem(sp.xs, 0) <- x0;
     __rtArrayElem(sp.xs, 1) <- x1;
     cPairSpill(a, b, c, d, e, @sp, g)
+}
+
+pub extern "sdr_a3_simd_pair" def a3SimdPair(v: Simd L4 Float32, a: Int, b: Int, c: Int, d: Int, p: PairArr, tail: Int): Int = {
+    let sp: Cell PairArr = __rtAlloca();
+    sp <- p;
+    a + b + c + d + @__rtArrayElem(sp.xs, 0) + 2 * @__rtArrayElem(sp.xs, 1) + 4 * tail
+}
+
+pub extern "sdr_a3_call_c_simd_pair" def a3CallCSimdPair(v: Simd L4 Float32, a: Int, b: Int, c: Int, d: Int, x0: Int, x1: Int, tail: Int): Int = {
+    let sp: Cell PairArr = __rtAlloca();
+    __rtArrayElem(sp.xs, 0) <- x0;
+    __rtArrayElem(sp.xs, 1) <- x1;
+    cSimdPair(v, a, b, c, d, @sp, tail)
+}
+
+pub extern "sdr_a3_enum_arr_625m_sz" def a3EnumArr625mSz(): Int = {
+    let p: Cell (CArray N16384 (CArray N10000 SmallEnum)) = __rtPtrToCell(__rtIntToPtr(0));
+    __rtSizeOf(p)
 }
 
 pub extern "sdr_a3_verify_layouts" def a3VerifyLayouts(
@@ -26315,10 +26336,15 @@ cat > "$T89_DIR/t89_a3_main.c" << 'EOF'
 #include "gc_bitmap.h"
 
 typedef struct { int64_t xs[2]; } PairArr;
+typedef float v4f_t __attribute__((vector_size(16)));
 
 int32_t c_u16_widen(uint16_t x) { return (int32_t)x; }
 int64_t c_pair_spill(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, PairArr p, int64_t g) {
     return a + b + c + d + e + p.xs[0] + 2 * p.xs[1] + 4 * g;
+}
+int64_t c_simd_pair(v4f_t v, int64_t a, int64_t b, int64_t c, int64_t d, PairArr p, int64_t tail) {
+    (void)v;
+    return a + b + c + d + p.xs[0] + 2 * p.xs[1] + 4 * tail;
 }
 
 extern bool sdr_a3_ult(uint64_t a, uint64_t b);
@@ -26331,6 +26357,9 @@ extern uint16_t sdr_a3_u16_inc(uint16_t x);
 extern int32_t sdr_a3_call_u16_widen(int64_t word);
 extern int64_t sdr_a3_pair_spill(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, PairArr p, int64_t g);
 extern int64_t sdr_a3_call_c_pair_spill(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t x0, int64_t x1, int64_t g);
+extern int64_t sdr_a3_simd_pair(v4f_t v, int64_t a, int64_t b, int64_t c, int64_t d, PairArr p, int64_t tail);
+extern int64_t sdr_a3_call_c_simd_pair(v4f_t v, int64_t a, int64_t b, int64_t c, int64_t d, int64_t x0, int64_t x1, int64_t tail);
+extern int64_t sdr_a3_enum_arr_625m_sz(void);
 extern int64_t sdr_a3_verify_layouts(void *pg, void *ch, void *nu, void *th, void *pk, void *sl, void *sb, int64_t *out);
 
 int main(void) {
@@ -26355,12 +26384,16 @@ int main(void) {
     assert(sdr_a3_call_u16_widen(0x12345) == 0x2345);
     assert(sdr_a3_call_u16_widen(0x1FFFF) == 0xFFFF);
 
-    /* SysV x86_64 register-exhaustion byval spill regression (5 ints + 16B CArray N2 Int + 1 int) */
+    /* SysV x86_64 register-exhaustion byval spill + preceding SIMD XMM vector regression */
     PairArr pa = {{111, 222}};
+    v4f_t vf = {1.0f, 2.0f, 3.0f, 4.0f};
     assert(sdr_a3_pair_spill(0, 0, 0, 0, 0, pa, 6) == 579);
     assert(sdr_a3_call_c_pair_spill(0, 0, 0, 0, 0, 111, 222, 6) == 579);
     assert(sdr_a3_pair_spill(1, 2, 3, 4, 5, pa, 6) == 594);
     assert(sdr_a3_call_c_pair_spill(1, 2, 3, 4, 5, 111, 222, 6) == 594);
+    assert(sdr_a3_simd_pair(vf, 0, 0, 0, 0, pa, 6) == 579);
+    assert(sdr_a3_call_c_simd_pair(vf, 0, 0, 0, 0, 111, 222, 6) == 579);
+    assert(sdr_a3_enum_arr_625m_sz() == 655360000);
 
     void *pg = calloc(1, sizeof(gc_page_t));
     void *ch = calloc(1, sizeof(gc_chunk_t));
@@ -26422,7 +26455,7 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" --no-project -e "$T89_DIR/t89_a3_user_u16_gc.sdr" -o "$T89_DIR/t89_a3_user_u16_gc.ll"
-assert_eq "t89_a3_user_u16_typed_array" "1" "$(grep -c "gc_alloc_typed_array" "$T89_DIR/t89_a3_user_u16_gc.ll" | awk '{print ($1 >= 1)}')"
+assert_eq "t89_a3_user_u16_typed_array" "1" "$(awk '/^define .*@mkArr\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_user_u16_gc.ll" | grep -c "call .*@gc_alloc_typed_array" | awk '{print ($1 >= 1)}')"
 
 cat > "$T89_DIR/t89_a3_user_u16_ffi.sdr" << 'EOF'
 extern data UInt16 { a: Float, b: Float }
