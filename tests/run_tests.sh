@@ -26235,6 +26235,11 @@ extern ptr def callEchoV8fFp(fp: CFnPtr (Simd L8 Float32 -> Simd L8 Float32), v:
 
 data SmallEnum { SeA, SeB, SeC }
 data Pixel { low: UInt16, high: UInt16 }
+extern data BigExt256 { raw: CArray N256 Char }
+data Box256 { inner: BigExt256 }
+data Ribbon a { Ribbon(a, Cell (Ribbon (List a))) }
+data RibA a { RibA(a, Cell (RibB (List a))) }
+data RibB a { RibB(a, Cell (RibA a)) }
 type EnumRow = CArray N4096 SmallEnum
 type EnumImg = CArray N40000 EnumRow
 type PolyGrid a = CArray N40000 (CArray N4096 a)
@@ -26243,6 +26248,12 @@ type PolyTile n = CArray N40000 (CArray N4096 (CArray n Char))
 def bytesOfPolyGrid(x: a): Int = {
     let _ = x;
     let p: Cell (PolyGrid a) = __rtPtrToCell(__rtIntToPtr(0));
+    __rtSizeOf(p)
+}
+
+def bytesOfBoxArr(x: a): Int = {
+    let _ = x;
+    let p: Cell (CArray N256 (CArray N65536 a)) = __rtPtrToCell(__rtIntToPtr(0));
     __rtSizeOf(p)
 }
 
@@ -26313,6 +26324,20 @@ pub extern "sdr_a3_poly_grid_pixel_sz" def a3PolyGridPixelSz(): Int =
 pub extern "sdr_a3_poly_tile_n1_sz" def a3PolyTileN1Sz(): Int = {
     let p: Cell (PolyTile N1) = __rtPtrToCell(__rtIntToPtr(0));
     __rtSizeOf(p)
+}
+
+pub extern "sdr_a3_box256_direct_sz" def a3Box256DirectSz(): Int = {
+    let p: Cell (CArray N256 (CArray N65536 Box256)) = __rtPtrToCell(__rtIntToPtr(0));
+    __rtSizeOf(p)
+}
+
+pub extern "sdr_a3_box256_poly_sz" def a3Box256PolySz(b: Cell Box256): Int =
+    bytesOfBoxArr(@b)
+
+pub extern "sdr_a3_ribbon_ok" def a3RibbonOk(r: Cell (Ribbon Int), a: Cell (RibA Int)): Int = {
+    let _ = r;
+    let _ = a;
+    77
 }
 
 pub extern "sdr_a3_verify_layouts" def a3VerifyLayouts(
@@ -26427,6 +26452,9 @@ extern int64_t sdr_a3_enum_arr_625m_sz(void);
 extern int64_t sdr_a3_poly_grid_u16_sz(void);
 extern int64_t sdr_a3_poly_grid_pixel_sz(void);
 extern int64_t sdr_a3_poly_tile_n1_sz(void);
+extern int64_t sdr_a3_box256_direct_sz(void);
+extern int64_t sdr_a3_box256_poly_sz(void *b);
+extern int64_t sdr_a3_ribbon_ok(void *r, void *a);
 extern int64_t sdr_a3_verify_layouts(void *pg, void *ch, void *nu, void *th, void *pk, void *sl, void *sb, int64_t *out);
 
 int main(void) {
@@ -26483,6 +26511,12 @@ int main(void) {
     assert(sdr_a3_poly_grid_u16_sz() == 327680000);
     assert(sdr_a3_poly_grid_pixel_sz() == 655360000);
     assert(sdr_a3_poly_tile_n1_sz() == 163840000);
+    {
+        void *dummyBox = NULL;
+        assert(sdr_a3_box256_direct_sz() == 134217728);
+        assert(sdr_a3_box256_poly_sz(&dummyBox) == 134217728);
+        assert(sdr_a3_ribbon_ok(NULL, NULL) == 77);
+    }
 
     void *pg = calloc(1, sizeof(gc_page_t));
     void *ch = calloc(1, sizeof(gc_chunk_t));
@@ -26663,6 +26697,31 @@ pub extern "bad_pt" def badPt(p: Cell (PolyTile N8)): Int = __rtSizeOf(p)
 EOF
 if "$SIDRA_BIN" check --freestanding --no-project "$T89_DIR/t89_a3_neg_poly_tile.sdr" 2>"$T89_DIR/t89_a3_neg_pt.err"; then
     echo "FAIL [t89_a3_neg_poly_tile]: freestanding check accepted >1 GiB PolyTile N8 instantiation" >&2
+    exit 1
+fi
+cat > "$T89_DIR/t89_a3_neg_tuple_ovf.sdr" << 'EOF'
+data Pixel { low: UInt16, high: UInt16 }
+type Grid a = CArray N40000 (CArray N4096 a)
+pub extern "bad_tup" def badTup(p: Cell (Grid Pixel, Grid Pixel)): Int = __rtSizeOf(p)
+EOF
+if "$SIDRA_BIN" check --freestanding --no-project "$T89_DIR/t89_a3_neg_tuple_ovf.sdr" 2>"$T89_DIR/t89_a3_neg_tup_chk.err"; then
+    echo "FAIL [t89_a3_neg_tuple_ovf_check]: freestanding check accepted 1250 MiB tuple" >&2
+    exit 1
+fi
+if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_a3_neg_tuple_ovf.sdr" -o "$T89_DIR/t89_a3_neg_tuple_ovf.ll" 2>"$T89_DIR/t89_a3_neg_tup_e.err"; then
+    echo "FAIL [t89_a3_neg_tuple_ovf_emit]: freestanding -e accepted 1250 MiB tuple" >&2
+    exit 1
+fi
+cat > "$T89_DIR/t89_a3_neg_unused_ptr.sdr" << 'EOF'
+type Grid a = CArray N40000 (CArray N4096 a)
+pub extern "bad_unused" def badUnused(p: Cell (Grid Int)): Int = { let _ = p; 42 }
+EOF
+if "$SIDRA_BIN" check --freestanding --no-project "$T89_DIR/t89_a3_neg_unused_ptr.sdr" 2>"$T89_DIR/t89_a3_neg_uptr_chk.err"; then
+    echo "FAIL [t89_a3_neg_unused_ptr_check]: freestanding check accepted un-dereferenced >1 GiB Cell (Grid Int)" >&2
+    exit 1
+fi
+if "$SIDRA_BIN" --freestanding --no-project -e "$T89_DIR/t89_a3_neg_unused_ptr.sdr" -o "$T89_DIR/t89_a3_neg_unused_ptr.ll" 2>"$T89_DIR/t89_a3_neg_uptr_e.err"; then
+    echo "FAIL [t89_a3_neg_unused_ptr_emit]: freestanding -e accepted un-dereferenced >1 GiB Cell (Grid Int)" >&2
     exit 1
 fi
 cat > "$T89_DIR/t89_a3_neg_byval.sdr" << 'EOF'
