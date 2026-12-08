@@ -9935,8 +9935,9 @@ if printf "%s\n" "$T50_SPEC_IR" | grep -q "gc_alloc\|__sdr_tlab_alloc" || ! prin
     echo "FAIL [hof_loop_spec_tco_ir]: foldSepLoop\$spec\$ should be zero-alloc and self-tail-recursive" >&2
     exit 1
 fi
-if ! grep -qE '^define .*@"?std\.list\.listFold_Int_Int\$spec\$' "$TMP_DIR/t50_hof.ll"; then
-    echo "FAIL [std_list_fold_spec_ir]: expected specialized std.list.listFold_Int_Int\$spec\$ in LLVM IR" >&2
+T50_MAIN_IR="$(awk '/^define .*@main\(/,/^}/' "$TMP_DIR/t50_hof.ll")"
+if printf "%s\n" "$T50_MAIN_IR" | grep -qE 'call .*@"?std\.list\.listFold_Int_Int"?\('; then
+    echo "FAIL [std_list_fold_spec_ir]: main should expand or specialize std.list.listFold_Int_Int (no unspecialized call)" >&2
     exit 1
 fi
 echo "PASS [hof_combinator_and_loop_spec_ir]: zero-alloc combinator fusion & tail-recursive HOF specialization verified"
@@ -30015,6 +30016,82 @@ assert 'define internal i64 @"walk$sat$2"(ptr readonly %sat.env, i64 %arg0, ptr 
 print("OK: freestanding __rtGlobal/__rtTls SAT collision avoidance verified")
 PYEOF
 echo "PASS [p66_rec_sat_scc]: SAT worker-wrapper, GC pinning, shadowing/order safety, freestanding __rtGlobal/__rtTls collision avoidance & small mutual-rec SCC folding verified"
+PASS=$((PASS + 1))
+
+# 99. HOF iterator in-place loop expansion & TmWhile-HOF specialization (P6.4)
+T99_DIR="$TMP_DIR/t99_hof_loop_inline"
+mkdir -p "$T99_DIR"
+"$SIDRA_BIN" check tests/hof_loop_inline.sdr > "$T99_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T99_DIR/check.out"; then
+    echo "FAIL [p64_hof_loop_inline_check_clean]: unexpected warnings: $(cat "$T99_DIR/check.out")" >&2
+    exit 1
+fi
+EXPECTED_T99="388|993|1223445667971|1015|456|45|533336"
+"$SIDRA_BIN" -O2 --dump-core "$T99_DIR/hof_loop_inline.sdrcore" -e tests/hof_loop_inline.sdr -o "$T99_DIR/hof_loop_inline.ll"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" tests/hof_loop_inline.sdr -o "$T99_DIR/hof_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" tests/hof_loop_inline.sdr -o "$T99_DIR/hof_dev$EXE_EXT"
+"$SIDRA_BIN" --dev --opt=2 --no-cache --runtime "$SIDRA_RUNTIME" tests/hof_loop_inline.sdr -o "$T99_DIR/hof_mc$EXE_EXT"
+assert_eq "p64_hof_loop_inline_o2" "$EXPECTED_T99" "$("$T99_DIR/hof_o2$EXE_EXT")"
+assert_eq "p64_hof_loop_inline_dev" "$EXPECTED_T99" "$("$T99_DIR/hof_dev$EXE_EXT")"
+assert_eq "p64_hof_loop_inline_mc" "$EXPECTED_T99" "$("$T99_DIR/hof_mc$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" -O2 --target js tests/hof_loop_inline.sdr -o "$T99_DIR/hof_js.mjs"
+    assert_eq "p64_hof_loop_inline_js" "$EXPECTED_T99" "$(node "$T99_DIR/hof_js.mjs")"
+    "$SIDRA_BIN" -O2 --target wasm-gc tests/hof_loop_inline.sdr -o "$T99_DIR/hof_wgc.wasm"
+    assert_eq "p64_hof_loop_inline_wasmgc" "$EXPECTED_T99" "$(node "$T99_DIR/hof_wgc.mjs")"
+    "$SIDRA_BIN" -Os --target wasm-gc tests/hof_loop_inline.sdr -o "$T99_DIR/hof_wgc_os.wasm"
+    assert_eq "p64_hof_loop_inline_wasmgc_os" "$EXPECTED_T99" "$(node "$T99_DIR/hof_wgc_os.mjs")"
+fi
+if command -v z3 >/dev/null 2>&1; then
+    "$SIDRA_BIN" --verified-opt -O2 --runtime "$SIDRA_RUNTIME" tests/hof_loop_inline.sdr -o "$T99_DIR/hof_vopt$EXE_EXT"
+    assert_eq "p64_hof_loop_inline_vopt" "$EXPECTED_T99" "$("$T99_DIR/hof_vopt$EXE_EXT")"
+fi
+"$PYTHON" - "$T99_DIR/hof_loop_inline.ll" "$T99_DIR/hof_loop_inline.sdrcore" << 'PYEOF'
+import re, sys
+
+ir = open(sys.argv[1], encoding="utf-8").read()
+core_txt = open(sys.argv[2], encoding="utf-8").read()
+
+def fn_body(name):
+    m = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+    assert m, f"missing function {name}"
+    return m.group(0)
+
+def count_cls_allocs(body):
+    lns = body.splitlines()
+    c = 0
+    for i, ln in enumerate(lns):
+        if "@__sdr_tlab_alloc_masked(" in ln:
+            m = re.match(r'\s*(%\w+)\s*=\s*call ptr @__sdr_tlab_alloc_masked\(', ln)
+            if m and i + 1 < len(lns):
+                reg = m.group(1)
+                if re.match(r'\s*store ptr @(?!"\.str\.|\.str\.)', lns[i + 1]) and f", ptr {reg}" in lns[i + 1]:
+                    c += 1
+    return c
+
+zero_cls_fns = ["listSmallClosures", "listLargeClosure", "whileHofContainers", "sumTreeWalk", "deepListStress"]
+for fn in zero_cls_fns:
+    b = fn_body(fn)
+    assert count_cls_allocs(b) == 0, f"{fn} expected 0 heap closure allocs:\n{b}"
+    assert len(re.findall(r'\bcall\b[^\n]*%\w+\(', b)) == 0, f"{fn} expected 0 indirect calls:\n{b}"
+
+assert "$flat$" in fn_body("listLargeClosure"), "listLargeClosure expected $flat$ devirtualized call inside expanded loop"
+
+for bad in [
+    "listForEachLoop", "listAny", "listAll", "listFold", "listTryFoldl", "listFindMapLoop",
+    "mapLoop", "filterLoop", "forEachIndexed", "foldIndexed", "anyIndexed"
+]:
+    for fn in zero_cls_fns:
+        assert bad not in fn_body(fn), f"{fn} still calls unexpanded HOF {bad}"
+
+m_stk = re.search(r'\(fn-stack "escapingLoopClosures"([^)]*)\)', core_txt)
+assert m_stk and "hl_cur" in m_stk.group(1) and "hl_go" in m_stk.group(1), (
+    f"escapingLoopClosures cursor cells must stay stack-promoted: {m_stk.group(0) if m_stk else None}"
+)
+assert '(apply-dir "$gs$cell' not in core_txt, "raw $gs$cell* leaked into .sdrcore"
+print("OK: P6.4 HOF loop expansion & TmWhile-HOF specialization IR invariants verified")
+PYEOF
+echo "PASS [p64_hof_loop_inline]: in-place List HOF loop expansion, TmWhile-HOF specialization, \$flat\$ fallback, deep O(1)-stack lists & stack-promoted cursor cells verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
