@@ -29168,7 +29168,102 @@ assert bail_lines < 150, f"overlapBailout blew up to {bail_lines} lines"
 
 print("OK: P6.3 Core Maranget decision-tree IR & size invariants verified")
 PYEOF
-echo "PASS [p63_decision_tree_match]: tuple unpacking, nested ADTs, side-effecting guards, shadowing/closure safety, literals/PatStruct & zero-blowup verified"
+
+# (e) Freestanding custom `sdr_str_cmp_len`: string literal patterns MUST preserve exact comparator call count & order
+cat > "$T96_DIR/str_cmp_probe.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t p63_str_probe(int8_t f);
+int main(void) { printf("%lld\n", (long long)p63_str_probe(1)); return 0; }
+EOF
+cat > "$T96_DIR/str_cmp_order.sdr" << 'EOF'
+extern "memcmp" def cMemcmp(a: Ptr, b: Ptr, n: Int): Int32
+pub extern "keep_memcmp" def keepMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = cMemcmp(a, b, n)
+pub extern "sdr_str_cmp_len" def cmp(a: Ptr, b: Ptr): Int32 = {
+    let n: Cell Int = __rtGlobal("p63_str_cmp_counter");
+    n <- @n + 1;
+    1i32
+}
+def matchDupStr(s: String, k: Int): Int = match (s, k) {
+    ("delta", 1) -> 10,
+    ("delta", _) -> 20,
+    _ -> 1900,
+}
+pub extern "p63_str_probe" def runProbe(flag: Bool): Int = {
+    let s = if (flag) "alpha" else "gamma";
+    let r = matchDupStr(s, 1);
+    let n: Cell Int = __rtGlobal("p63_str_cmp_counter");
+    r + @n
+}
+EOF
+"$SIDRA_BIN" --freestanding -e "$T96_DIR/str_cmp_order.sdr" -o "$T96_DIR/str_cmp_order.ll"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T96_DIR/str_cmp_order.ll" -x c "$T96_DIR/str_cmp_probe.c" -o "$T96_DIR/str_cmp_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T96_DIR/str_cmp_order.ll" -x c "$T96_DIR/str_cmp_probe.c" -o "$T96_DIR/str_cmp_o2$EXE_EXT"
+assert_eq "t96_freestanding_str_cmp_o0" "1902" "$("$T96_DIR/str_cmp_o0$EXE_EXT")"
+assert_eq "t96_freestanding_str_cmp_o2" "1902" "$("$T96_DIR/str_cmp_o2$EXE_EXT")"
+
+# (f) Wide 32-field ADT across 16-tuple: missing wide variant uses PatWild (O(N) Core wildcards, not O(N^2))
+cat > "$T96_DIR/wide_adt.sdr" << 'EOF'
+use std.str.intToStr
+use sys.env.argCount
+
+data WideAdt {
+    Small,
+    Large(
+        Int, Int, Int, Int, Int, Int, Int, Int,
+        Int, Int, Int, Int, Int, Int, Int, Int,
+        Int, Int, Int, Int, Int, Int, Int, Int,
+        Int, Int, Int, Int, Int, Int, Int, Int
+    ),
+}
+
+def matchWide16(
+    depth: Int,
+    a0: WideAdt, a1: WideAdt, a2: WideAdt, a3: WideAdt,
+    a4: WideAdt, a5: WideAdt, a6: WideAdt, a7: WideAdt,
+    a8: WideAdt, a9: WideAdt, a10: WideAdt, a11: WideAdt,
+    a12: WideAdt, a13: WideAdt, a14: WideAdt, a15: WideAdt
+): Int =
+    if (depth > 0) matchWide16(depth - 1, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+    else match (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) {
+        (Small, Small, Small, Small, Small, Small, Small, Small,
+         Small, Small, Small, Small, Small, Small, Small, Small) -> 1,
+        _ -> 0,
+    }
+
+def pickWide(flag: Bool): WideAdt =
+    if (flag) Large(
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+    ) else Small
+
+def main(): Void = {
+    let a = pickWide(argCount() < 0);
+    let b = pickWide(argCount() >= 0);
+    let r1 = matchWide16(0, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a);
+    let r2 = matchWide16(0, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, b);
+    printLn(intToStr(r1) + "|" + intToStr(r2))
+}
+EOF
+"$SIDRA_BIN" --dump-core "$T96_DIR/wide_adt.sdrcore" -e "$T96_DIR/wide_adt.sdr" -o "$T96_DIR/wide_adt.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T96_DIR/wide_adt.sdr" -o "$T96_DIR/wide_adt$EXE_EXT"
+assert_eq "t96_wide_adt_out" "1|0" "$("$T96_DIR/wide_adt$EXE_EXT")"
+python3 - "$T96_DIR/wide_adt.sdrcore" "$T96_DIR/wide_adt.ll" << 'PYEOF'
+import re, sys
+
+core = open(sys.argv[1]).read()
+ir = open(sys.argv[2]).read()
+m_core = re.search(r'\(fun "matchWide16" .*?\n', core)
+assert m_core, "missing matchWide16 in wide_adt.sdrcore"
+wild_cnt = len(re.findall(r'\bwild\b', m_core.group(0)))
+assert wild_cnt <= 24, f"wide ADT match blew up to {wild_cnt} wildcards in Core (expected O(N) <= 24)"
+m_ir = re.search(r'(define [^{]*@"?[^"\s(]*matchWide16[^"\s(]*"?\([^{]*\{.*?\n\})', ir, re.S)
+assert m_ir, "missing matchWide16 in wide_adt.ll"
+assert "match.test" not in m_ir.group(1), "matchWide16 should use switch with 0 match.test"
+assert "switch i32" in m_ir.group(1), "matchWide16 should emit native switch i32"
+print(f"OK: wide ADT 16-tuple emitted {wild_cnt} Core wildcards (O(N)) and 0 match.test")
+PYEOF
+echo "PASS [p63_decision_tree_match]: tuple unpacking, nested ADTs, side-effecting guards, shadowing/closure safety, literals/PatStruct, freestanding str_cmp order & wide-ADT O(N) wildcards verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
