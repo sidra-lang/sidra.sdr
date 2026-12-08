@@ -28377,15 +28377,29 @@ def selfRec(n: Int, acc: Int): Int =
 def unwindRec(n: Int, seed: Int): Int =
     if (n <= 0) seed else shortWrap(unwindRec(n - 1, seed) + n)
 
-def mutA(n: Int): Int =
-    if (n <= 0) 1
-    else if (n == 999999) mutA(n - 1)
-    else mutB(n - 1) + 1
+def mutA(n: Int): Int = {
+    let a = (n + 13) ^ (n & 7);
+    let b = (a * 3) ^ n;
+    let c = (b * 5) + (a & 31);
+    let d = (c - a) ^ (b >> 1);
+    let e = ((d + c) * 7) ^ (b + a);
+    let f = ((e * 3) ^ d) + c;
+    let g = (f + e) ^ (d * 5);
+    let h = (g * 7) ^ (f + e);
+    if (n <= 0) 1 + (h & 0) else mutB(n - 1) + 1 + (h & 0)
+}
 
-def mutB(n: Int): Int =
-    if (n <= 0) 2
-    else if (n == 999999) mutB(n - 1)
-    else mutA(n - 1) + 2
+def mutB(n: Int): Int = {
+    let a = (n + 17) ^ (n & 7);
+    let b = (a * 3) ^ n;
+    let c = (b * 5) + (a & 31);
+    let d = (c - a) ^ (b >> 1);
+    let e = ((d + c) * 7) ^ (b + a);
+    let f = ((e * 3) ^ d) + c;
+    let g = (f + e) ^ (d * 5);
+    let h = (g * 7) ^ (f + e);
+    if (n <= 0) 2 + (h & 0) else mutA(n - 1) + 2 + (h & 0)
+}
 
 def numericLoop(n: Int): Int = {
     let i = cell 0;
@@ -29922,14 +29936,15 @@ def fn_body(src, name):
     assert m, f"missing function {name}"
     return m.group(0)
 
-# (1) SAT worker-wrapper checks
-wt_worker = fn_body(ir, "walkTreeSat$sat")
+# (1) SAT worker-wrapper checks (including C-export symbol collision fallback `walkTreeSat$sat$1`)
+assert 'define i64 @"walkTreeSat$sat"()' in ir, "missing C-exported walkTreeSat$sat trampoline"
+wt_worker = fn_body(ir, "walkTreeSat$sat$1")
 wt_hdr = wt_worker.splitlines()[0]
-assert "(ptr readonly %sat.env, ptr %arg0, i64 %arg1, i64 %arg2, ptr readnone %fvs)" in wt_hdr, f"unexpected walkTreeSat$sat sig: {wt_hdr}"
+assert "(ptr readonly %sat.env, ptr %arg0, i64 %arg1, i64 %arg2, ptr readnone %fvs)" in wt_hdr, f"unexpected walkTreeSat$sat$1 sig: {wt_hdr}"
 wt_wrap = fn_body(ir, "walkTreeSat")
 assert "alloca " in wt_wrap and ", align 8" in wt_wrap, f"wrapper must align-8 alloca %sat.env:\n{wt_wrap}"
-assert 'call i64 @"walkTreeSat$sat"(' in wt_wrap, f"wrapper must call worker:\n{wt_wrap}"
-assert 'tail call i64 @"walkTreeSat$sat"(' not in wt_wrap, f"wrapper MUST NOT tail call worker:\n{wt_wrap}"
+assert 'call i64 @"walkTreeSat$sat$1"(' in wt_wrap, f"wrapper must call non-colliding worker:\n{wt_wrap}"
+assert 'tail call i64 @"walkTreeSat$sat$1"(' not in wt_wrap, f"wrapper MUST NOT tail call worker:\n{wt_wrap}"
 
 # Mixed tail+non-tail tree rec preserves `tail call` inside worker
 mix_worker = fn_body(ir, "walkTreeMixedTail$sat")
@@ -29940,11 +29955,16 @@ sh_worker = fn_body(ir, "shadowedParamSat$sat")
 sh_hdr = sh_worker.splitlines()[0]
 assert "(ptr readonly %sat.env, i64 %arg0, ptr %arg1, i64 %arg2, ptr readnone %fvs)" in sh_hdr, f"shadowedParamSat$sat must keep shadowed param varying: {sh_hdr}"
 
+# Large by-value (>64B) tuple and nested ScopedPtr tuple must stay varying (excluded from %sat.env)
+bs_worker = fn_body(ir, "bigAndScopedSat$sat")
+bs_hdr = bs_worker.splitlines()[0]
+assert "(ptr readonly %sat.env, { i64, i64, i64, i64, i64, i64, i64, i64, i64 } %arg0, { ptr, i64 } %arg1, ptr %arg2, i64 %arg3, ptr readnone %fvs)" in bs_hdr, f"bigAndScopedSat$sat must exclude >64B tuple and ScopedPtr tuple from %sat.env: {bs_hdr}"
+
 # Pure tail-recursive function must NOT be SAT-transformed
 assert 'pureTailRecNoSat$sat' not in ir, "pureTailRecNoSat must NOT get a $sat worker"
 
 # Debug `-g` mode must skip SAT so DWARF param info stays untouched
-assert '$sat' not in dbg_ir, "debug IR must not emit $sat workers"
+assert 'ptr readonly %sat.env' not in dbg_ir and 'walkTreeSat$sat$1' not in dbg_ir, "debug IR must not emit SAT workers"
 
 # (2) Small mutual-recursion SCC folding checks
 ev = fn_body(ir, "isEven")
@@ -29957,6 +29977,10 @@ assert "call i64 @evalExpr(" in ee, f"evalExpr should be self-recursive:\n{ee}"
 
 pg = fn_body(ir, "ping")
 assert "@pong(" not in pg, f"ping should have folded pong:\n{pg}"
+
+# Deep 20-level pattern helper must NOT be duplicated 4x into deepPatDriver
+dpd = fn_body(ir, "deepPatDriver")
+assert dpd.count("@deepPatHelper(") == 4, f"deepPatHelper (20-deep pattern) must NOT be inlined 4x:\n{dpd}"
 
 print("OK: P6.6 SAT worker-wrapper & small mutual-recursion SCC folding IR invariants verified")
 PYEOF
