@@ -1570,19 +1570,15 @@ def cArrayAlignUpChecked(off: Int, al: Int): Option Int =
         else Some(off + (al - rem))
     }
 
-def isPureNullaryEnumInfo(ai: AdtInfo): Bool = {
-    let nVars = listLen(ai.variants);
-    !ai.isCStruct && nVars >= 2 && nVars <= 256
-        && all(ai.variants, (v: VariantInfo) -> match v.fieldTypes { Nil -> true, _ -> false })
-}
-
-def cArrayElemSizeAlignChecked(ctx: InferCtx, rawTy: Type, visiting: List String): Option (Int, Int) = {
+// Lower-bound element size check used during type inference/alias expansion.
+// Only rejects CArray shapes whose guaranteed minimum byte size already exceeds 1 GiB
+// (never overestimating polymorphic type/length parameters or non-extern ADTs whose exact
+// unboxed/boxed layout depends on escape analysis; exact layout validation runs on the
+// monomorphized CoreProgram via `validateFreestandingCoreLayouts`).
+def cArrayMinSizeAlignChecked(ctx: InferCtx, rawTy: Type, visiting: List String): Option (Int, Int) = {
     let ty = unwrapTransparentNewtype(ctx.adtReg, rawTy);
     match ty {
         TyVoid -> Some((1, 1)),
-        // Uninstantiated type parameters use the minimum element size (1B) so polymorphic
-        // aliases like `type Grid a = CArray N40000 (CArray N4096 a)` are checked accurately
-        // at each concrete instantiation while always-overflowing shapes still fail eagerly.
         TyVar(_) -> Some((1, 1)),
         TyFresh(_) -> Some((1, 1)),
         TyTuple(elems) -> {
@@ -1590,7 +1586,7 @@ def cArrayElemSizeAlignChecked(ctx: InferCtx, rawTy: Type, visiting: List String
             let maxAl = cell 1;
             let ok = cell true;
             forEach(elems, ft -> if (@ok) {
-                match cArrayElemSizeAlignChecked(ctx, ft, visiting) {
+                match cArrayMinSizeAlignChecked(ctx, ft, visiting) {
                     Some((fsz, fal)) -> match cArrayAlignUpChecked(@off, fal) {
                         Some(aligned) if (fsz >= 0 && aligned <= cArrayMaxBytes() - fsz) -> {
                             off <- aligned + fsz;
@@ -1612,7 +1608,7 @@ def cArrayElemSizeAlignChecked(ctx: InferCtx, rawTy: Type, visiting: List String
             else if (n == "UInt16") Some((2, 2))
             else if (n == "Int32" || n == "Float32") Some((4, 4))
             else if (n == "Int" || n == "Int64" || n == "$builtin.Int" || n == "Float" || n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr") Some((8, 8))
-            else if (listContainsStr(visiting, n)) Some((8, 8))
+            else if (listContainsStr(visiting, n)) Some((1, 1))
             else match mapGet(ctx.adtReg, n) {
                 Some(ai) if (ai.isCStruct) -> match ai.variants {
                     Cons(vi, Nil) -> {
@@ -1620,7 +1616,7 @@ def cArrayElemSizeAlignChecked(ctx: InferCtx, rawTy: Type, visiting: List String
                         let maxAl = cell 1;
                         let ok = cell true;
                         forEach(vi.fieldTypes, ft -> if (@ok) {
-                            match cArrayElemSizeAlignChecked(ctx, ft, Cons(n, visiting)) {
+                            match cArrayMinSizeAlignChecked(ctx, ft, Cons(n, visiting)) {
                                 Some((fsz, fal)) -> match cArrayAlignUpChecked(@off, fal) {
                                     Some(aligned) if (fsz >= 0 && aligned <= cArrayMaxBytes() - fsz) -> {
                                         off <- aligned + fsz;
@@ -1637,35 +1633,36 @@ def cArrayElemSizeAlignChecked(ctx: InferCtx, rawTy: Type, visiting: List String
                             None -> None,
                         }
                     },
-                    _ -> Some((8, 8)),
+                    _ -> Some((1, 1)),
                 },
-                Some(ai) if (isPureNullaryEnumInfo(ai)) -> Some((4, 4)),
-                Some(_) -> Some((8, 8)),
-                None ->
-                    // During Pass 1 (before Pass 2 populates `adtReg`), a forward-declared ADT
-                    // is present in `tyConKinds` but not yet in `adtReg`; use lower bound 1B here
-                    // and re-validate all alias targets once Pass 2 completes.
-                    if (mapContains(ctx.tyConKinds, n)) Some((1, 1))
-                    else Some((8, 8)),
+                _ -> Some((1, 1)),
             },
-        TyComp(TyComp(TyCon("CArray"), TyCon(ln)), elemTy) -> match parseCArrayLen(ln) {
-            Some(cnt) -> match cArrayElemSizeAlignChecked(ctx, elemTy, visiting) {
-                Some((esz, eal)) -> match cArrayAlignUpChecked(esz, eal) {
-                    Some(stride) if (stride <= cArrayMaxBytes() / cnt) -> Some((stride * cnt, eal)),
-                    _ -> None,
+        TyComp(TyComp(TyCon("CArray"), lenTy), elemTy) -> match lenTy {
+            TyCon(ln) -> match parseCArrayLen(ln) {
+                Some(cnt) -> match cArrayMinSizeAlignChecked(ctx, elemTy, visiting) {
+                    Some((esz, eal)) -> match cArrayAlignUpChecked(esz, eal) {
+                        Some(stride) if (stride <= cArrayMaxBytes() / cnt) -> Some((stride * cnt, eal)),
+                        _ -> None,
+                    },
+                    None -> None,
                 },
-                None -> None,
+                None -> Some((1, 1)),
             },
-            None -> Some((8, 8)),
+            TyVar(_) -> cArrayMinSizeAlignChecked(ctx, elemTy, visiting),
+            TyFresh(_) -> cArrayMinSizeAlignChecked(ctx, elemTy, visiting),
+            _ -> Some((1, 1)),
         },
-        TyComp(TyComp(TyCon("Simd"), TyCon(ln)), TyCon(en)) -> {
-            let lanes = simdMarkerLanes(ln);
-            let ebytes = simdMarkerElemBytes(en);
-            let total = lanes * ebytes;
-            if (lanes > 0 && ebytes > 0 && (total == 16 || total == 32)) Some((total, 8))
-            else Some((8, 8))
+        TyComp(TyComp(TyCon("Simd"), lnTy), enTy) -> match (lnTy, enTy) {
+            (TyCon(ln), TyCon(en)) -> {
+                let lanes = simdMarkerLanes(ln);
+                let ebytes = simdMarkerElemBytes(en);
+                let total = lanes * ebytes;
+                if (lanes > 0 && ebytes > 0 && (total == 16 || total == 32)) Some((total, 8))
+                else Some((16, 8))
+            },
+            _ -> Some((16, 8)),
         },
-        _ -> Some((8, 8)),
+        _ -> Some((1, 1)),
     }
 }
 
@@ -1681,7 +1678,7 @@ def validateCArrayAppIfConcrete(ctx: InferCtx, ty: Type, sp: Span): Result Void 
             TyVar(_) -> Ok(()),
             TyFresh(_) -> Ok(()),
             TyCon(ln) -> match parseCArrayLen(ln) {
-                Some(_) -> match cArrayElemSizeAlignChecked(ctx, ty, Nil) {
+                Some(_) -> match cArrayMinSizeAlignChecked(ctx, ty, Nil) {
                     Some(_) -> Ok(()),
                     None -> Err(typeErr(sp, "CArray total size exceeds maximum supported size (1 GiB): '" + typeToString(normalizeDiagTypeVars(ty)) + "'")),
                 },

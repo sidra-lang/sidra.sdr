@@ -26234,9 +26234,17 @@ extern "c_echo_v8f" def cEchoV8f(v: Simd L8 Float32): Simd L8 Float32
 extern ptr def callEchoV8fFp(fp: CFnPtr (Simd L8 Float32 -> Simd L8 Float32), v: Simd L8 Float32): Simd L8 Float32
 
 data SmallEnum { SeA, SeB, SeC }
+data Pixel { low: UInt16, high: UInt16 }
 type EnumRow = CArray N4096 SmallEnum
 type EnumImg = CArray N40000 EnumRow
 type PolyGrid a = CArray N40000 (CArray N4096 a)
+type PolyTile n = CArray N40000 (CArray N4096 (CArray n Char))
+
+def bytesOfPolyGrid(x: a): Int = {
+    let _ = x;
+    let p: Cell (PolyGrid a) = __rtPtrToCell(__rtIntToPtr(0));
+    __rtSizeOf(p)
+}
 
 pub extern "sdr_a3_ult" def a3ULt(a: Int, b: Int): Bool = __rtULt(a, b)
 pub extern "sdr_a3_ule" def a3ULe(a: Int, b: Int): Bool = __rtULe(a, b)
@@ -26296,8 +26304,14 @@ pub extern "sdr_a3_enum_arr_625m_sz" def a3EnumArr625mSz(): Int = {
     __rtSizeOf(p)
 }
 
-pub extern "sdr_a3_poly_grid_u16_sz" def a3PolyGridU16Sz(): Int = {
-    let p: Cell (PolyGrid UInt16) = __rtPtrToCell(__rtIntToPtr(0));
+pub extern "sdr_a3_poly_grid_u16_sz" def a3PolyGridU16Sz(): Int =
+    bytesOfPolyGrid(__rtIntToU16(0))
+
+pub extern "sdr_a3_poly_grid_pixel_sz" def a3PolyGridPixelSz(): Int =
+    bytesOfPolyGrid(Pixel { low: __rtIntToU16(1), high: __rtIntToU16(2) })
+
+pub extern "sdr_a3_poly_tile_n1_sz" def a3PolyTileN1Sz(): Int = {
+    let p: Cell (PolyTile N1) = __rtPtrToCell(__rtIntToPtr(0));
     __rtSizeOf(p)
 }
 
@@ -26354,6 +26368,7 @@ pub extern "sdr_a3_verify_layouts" def a3VerifyLayouts(
     pageSlotSize(pg) + pageNumSlots(pg) + @__rtArrayElem(pg.alloc_bits, 15)
 }
 EOF
+"$SIDRA_BIN" check --freestanding --no-project --src-root runtime/src "$T89_DIR/t89_a3_layout.sdr"
 "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e "$T89_DIR/t89_a3_layout.sdr" -o "$T89_DIR/t89_a3_layout.ll"
 assert_eq "t89_a3_ir_ult" "1" "$(grep -c "icmp ult i64" "$T89_DIR/t89_a3_layout.ll" | awk '{print ($1 >= 1)}')"
 assert_eq "t89_a3_ir_udiv" "1" "$(grep -c "udiv i64" "$T89_DIR/t89_a3_layout.ll" | awk '{print ($1 >= 1)}')"
@@ -26410,6 +26425,8 @@ extern v8f_t sdr_a3_call_c_echo_v8f(v8f_t v);
 extern v8f_t sdr_a3_call_fp_echo_v8f(v8f_t (*fp)(v8f_t), v8f_t v);
 extern int64_t sdr_a3_enum_arr_625m_sz(void);
 extern int64_t sdr_a3_poly_grid_u16_sz(void);
+extern int64_t sdr_a3_poly_grid_pixel_sz(void);
+extern int64_t sdr_a3_poly_tile_n1_sz(void);
 extern int64_t sdr_a3_verify_layouts(void *pg, void *ch, void *nu, void *th, void *pk, void *sl, void *sb, int64_t *out);
 
 int main(void) {
@@ -26464,6 +26481,8 @@ int main(void) {
     }
     assert(sdr_a3_enum_arr_625m_sz() == 655360000);
     assert(sdr_a3_poly_grid_u16_sz() == 327680000);
+    assert(sdr_a3_poly_grid_pixel_sz() == 655360000);
+    assert(sdr_a3_poly_tile_n1_sz() == 163840000);
 
     void *pg = calloc(1, sizeof(gc_page_t));
     void *ch = calloc(1, sizeof(gc_chunk_t));
@@ -26623,6 +26642,27 @@ pub extern "bad_pg" def badPg(p: Cell (PolyGrid Int)): Int = __rtSizeOf(p)
 EOF
 if "$SIDRA_BIN" check --freestanding --no-project "$T89_DIR/t89_a3_neg_poly_grid.sdr" 2>"$T89_DIR/t89_a3_neg_pg.err"; then
     echo "FAIL [t89_a3_neg_poly_grid]: freestanding check accepted >1 GiB polymorphic PolyGrid Int instantiation" >&2
+    exit 1
+fi
+cat > "$T89_DIR/t89_a3_neg_poly_infer.sdr" << 'EOF'
+type PolyGrid a = CArray N40000 (CArray N4096 a)
+def bytesOfGrid(x: a): Int = {
+    let _ = x;
+    let p: Cell (PolyGrid a) = __rtPtrToCell(__rtIntToPtr(0));
+    __rtSizeOf(p)
+}
+pub extern "bad_pg_inf" def badPgInf(): Int = bytesOfGrid(42)
+EOF
+if "$SIDRA_BIN" check --freestanding --no-project "$T89_DIR/t89_a3_neg_poly_infer.sdr" 2>"$T89_DIR/t89_a3_neg_pg_inf.err"; then
+    echo "FAIL [t89_a3_neg_poly_infer]: freestanding check accepted inferred >1 GiB PolyGrid Int instantiation" >&2
+    exit 1
+fi
+cat > "$T89_DIR/t89_a3_neg_poly_tile.sdr" << 'EOF'
+type PolyTile n = CArray N40000 (CArray N4096 (CArray n Char))
+pub extern "bad_pt" def badPt(p: Cell (PolyTile N8)): Int = __rtSizeOf(p)
+EOF
+if "$SIDRA_BIN" check --freestanding --no-project "$T89_DIR/t89_a3_neg_poly_tile.sdr" 2>"$T89_DIR/t89_a3_neg_pt.err"; then
+    echo "FAIL [t89_a3_neg_poly_tile]: freestanding check accepted >1 GiB PolyTile N8 instantiation" >&2
     exit 1
 fi
 cat > "$T89_DIR/t89_a3_neg_byval.sdr" << 'EOF'

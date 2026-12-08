@@ -14,7 +14,7 @@ use diag.{diagGetFile, diagSpanLineCol, hexDigitUpperByte}
 use ast.{
     Span, emptySpan, typeToString,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, freshSlotName,
-    schemeBody, typesEqual,
+    schemeBody, typesEqual, eachChild,
     Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
@@ -25,8 +25,8 @@ use infer.{
     VariantInfo, AdtInfo, applyExplicitSubst, buildPairMap, unwrapTransparentNewtype
 }
 use core.{
-    TaggedTerm, TmLit, TmApplyDir, TmMakeData,
-    FunDef, ExternDef, EscapeInfo, CoreProgram,
+    TaggedTerm, TmLit, TmApplyDir, TmMakeData, TmLet, TmMakeCls,
+    FunDef, GlobalValDef, ExternDef, EscapeInfo, CoreProgram,
     extractTypeArgs, isRecursiveAdt, isInlineCycleAdt,
     ScopeStack, ScopeScratch, ScopeFree, ScopedAllocPlan, scopeSlotLimit, scalarStorageBytes,
     ContainerGroup, ContainerCell, ContainerPlan, ScopeRegion, RegionVariantLayout, regionScopeNamed,
@@ -810,14 +810,24 @@ def structSizeAndAlignRec(elems: List Type, ptrSize: Int, visiting: List String)
     _ -> {
         let off = cell 0;
         let maxAl = cell 1;
+        let ovf = cell false;
         forEach(elems, el -> {
             let (sz, al) = typeSizeAndAlignRec(el, ptrSize, visiting);
             let aligned = alignUp(@off, al);
-            off <- aligned + sz;
+            if (isFreestandingMode() && (aligned < 0 || sz < 0 || aligned > 1073741824 - sz)) {
+                ovf <- true;
+                off <- 1073741824
+            } else {
+                off <- aligned + sz
+            };
             if (al > @maxAl) maxAl <- al
         });
         let finalAl = @maxAl;
-        (alignUp(@off, finalAl), finalAl)
+        let finalSz = alignUp(@off, finalAl);
+        if (isFreestandingMode() && (@ovf || finalSz < 0 || finalSz > 1073741824)) {
+            recordFreestandingError("CArray/struct total size exceeds maximum supported size (1 GiB)");
+            (1073741824, finalAl)
+        } else (finalSz, finalAl)
     },
 }
 
@@ -1052,6 +1062,106 @@ pub def takeFreestandingErrors(): List String = {
     let errs = listRev(@gFreestandingErrors);
     gFreestandingErrors <- Nil;
     errs
+}
+
+def checkFreestandingTypeLayoutsRec(ty: Type, ptrSize: Int, seenAdts: Map String Bool): Void =
+    match parseCArrayType(ty) {
+        Some((elemTy, _)) -> {
+            if (!typeHasTyVar(ty)) {
+                let _ = typeSizeAndAlignFor(ty, ptrSize);
+                ()
+            };
+            checkFreestandingTypeLayoutsRec(elemTy, ptrSize, seenAdts)
+        },
+        None -> match ty {
+            TyComp(a, b) -> {
+                checkFreestandingTypeLayoutsRec(a, ptrSize, seenAdts);
+                checkFreestandingTypeLayoutsRec(b, ptrSize, seenAdts);
+                let adtName = tyConName(ty);
+                if (!typeHasTyVar(ty) && strLen(adtName) > 0 && adtName != "CArray" && adtName != "Simd") {
+                    match mapGet(@gActiveAdtReg, adtName) {
+                        Some(ai) -> {
+                            let key = unboxTypeKey(ty);
+                            if (!mapContains(seenAdts, key)) {
+                                mapInsert(seenAdts, key, true);
+                                let sub = buildPairMap(ai.typeParams, extractTypeArgs(ty));
+                                forEach(ai.variants, (vi: VariantInfo) ->
+                                    forEach(substTypeList(vi.fieldTypes, sub), ft ->
+                                        checkFreestandingTypeLayoutsRec(ft, ptrSize, seenAdts)
+                                    )
+                                )
+                            }
+                        },
+                        None -> (),
+                    }
+                }
+            },
+            TyArr(_, ps, r) -> {
+                forEach(ps, p -> checkFreestandingTypeLayoutsRec(p, ptrSize, seenAdts));
+                checkFreestandingTypeLayoutsRec(r, ptrSize, seenAdts)
+            },
+            TyTuple(es) ->
+                forEach(es, e -> checkFreestandingTypeLayoutsRec(e, ptrSize, seenAdts)),
+            _ -> (),
+        },
+    }
+
+def checkFreestandingTermLayoutsRec(tm: TaggedTerm, ptrSize: Int, seenAdts: Map String Bool): Void = {
+    checkFreestandingTypeLayoutsRec(schemeBody(tm.tscm), ptrSize, seenAdts);
+    match tm.tnode {
+        TmLet(vd, _, _) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts),
+        TmMakeCls(vd, _, _) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts),
+        TmApplyDir(vd, _) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts),
+        TmMakeData(_, _, _, targs, ftys) -> {
+            forEach(targs, t -> checkFreestandingTypeLayoutsRec(t, ptrSize, seenAdts));
+            forEach(ftys, t -> checkFreestandingTypeLayoutsRec(t, ptrSize, seenAdts))
+        },
+        _ -> (),
+    };
+    eachChild(tm, child -> checkFreestandingTermLayoutsRec(child, ptrSize, seenAdts))
+}
+
+// Validate all concrete CArray/struct layouts in a monomorphized freestanding CoreProgram
+// using the exact backend layout calculator (`typeSizeAndAlignFor` + `unboxedAdtSpecRec`),
+// so `sidra check --freestanding` and `-e` / `build` share a single source of truth.
+pub def validateFreestandingCoreLayouts(prog: CoreProgram, ptrSize: Int): Result Void String = {
+    gActiveAdtReg <- prog.coreAdtReg;
+    gActiveEscape <- Some(prog.coreEscape);
+    gActivePtrSize <- ptrSize;
+    gUnboxMemo <- mapNew();
+    clearFreestandingErrors();
+    let seenAdts: Map String Bool = mapNew();
+    forEach(prog.coreAdtNames, adtName ->
+        forEach(mapGet(prog.coreAdtReg, adtName), (ai: AdtInfo) ->
+            if (listLen(ai.typeParams) == 0) {
+                mapInsert(seenAdts, adtName, true);
+                forEach(ai.variants, (vi: VariantInfo) ->
+                    forEach(vi.fieldTypes, ft -> checkFreestandingTypeLayoutsRec(ft, ptrSize, seenAdts))
+                )
+            }
+        )
+    );
+    forEach(prog.coreExternNames, en ->
+        forEach(mapGet(prog.coreExterns, en), (ex: ExternDef) ->
+            checkFreestandingTypeLayoutsRec(ex.extTy, ptrSize, seenAdts)
+        )
+    );
+    forEach(prog.coreGlobals, (g: GlobalValDef) -> {
+        checkFreestandingTypeLayoutsRec(g.gvTy, ptrSize, seenAdts);
+        checkFreestandingTermLayoutsRec(g.gvInit, ptrSize, seenAdts)
+    });
+    forEach(prog.coreFnNames, fnNm ->
+        forEach(mapGet(prog.coreFns, fnNm), (fd: FunDef) -> {
+            checkFreestandingTypeLayoutsRec(schemeBody(fd.fnScm), ptrSize, seenAdts);
+            forEach(fd.fnParams, (vd: VarDecl) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts));
+            forEach(fd.fnFvs, (vd: VarDecl) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts));
+            checkFreestandingTermLayoutsRec(fd.fnBody, ptrSize, seenAdts)
+        })
+    );
+    match takeFreestandingErrors() {
+        Nil -> Ok(()),
+        errs -> Err("freestanding check failed:\n  " + strJoin(errs, "\n  ")),
+    }
 }
 
 def lineHasCallToSym(line: String, sym: String, allowExplicitExtern: Bool): Bool =
