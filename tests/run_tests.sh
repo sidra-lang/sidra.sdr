@@ -31417,6 +31417,176 @@ def main(): Void = { for x in MyB { () } }
 EOF
 t100_compile_fails "erg_reject_shadowed_user_bytes" "$T100_DIR/bad_ownbytes.sdr"
 
+# 100e. PR #187 R2 regressions: capture-avoiding CPS renaming (`TmLet`, `TmMatch`, `TmMakeCls`),
+# `TmMakeCls` `cont` traversal for `break` and nested `?`, `use std.option.Option` / `use std.result.Result`,
+# zero-iteration `while` cond `break`/`continue` with `decreases`, `for` contract purity outer scope,
+# `formUsesLoopTry` scanning `ExFor` `iter`, and non-identity `From` conversion.
+cat > "$T100_DIR/r2_pos.sdr" << 'EOF'
+use std.str.intToStr
+
+def applyInt(f: Int -> Int, n: Int): Int = f(n)
+def flag(): Bool = true
+
+verified def loopCondBrk(b: Bool): Void = {
+    let i = cell (-1);
+    while ({ if (b) break; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }
+}
+
+def loopCondCont(b: Bool): Void = {
+    let i = cell (-1);
+    while ({ if (b) continue; @i >= 0 }) invariant (@i >= -1) decreases (@i) { i <- @i - 1 }
+}
+
+def closureTryWork(): Result Int String = {
+    let x = cell 0;
+    while (@x == 0) invariant (@x == 0) {
+        let f = (v: Int) -> v + @x;
+        x <- applyInt(f, 1);
+        let stop: Result Int String = Err("bad");
+        let _ = stop?;
+        x <- 0
+    };
+    Ok(@x)
+}
+
+def walkIterTry(v: Result Int String): Result Int String = {
+    for x in {
+        let n = cell 0;
+        while (@n == 0) { n <- v? };
+        [1]
+    } { () };
+    Ok(0)
+}
+
+data FA2 { FA2_0 }
+data FB2 { FB2_0 }
+instance From FA2 FB2 { def from(x: FA2): FB2 = FB2_0 }
+def (From a b) => relay2(r: Result Int a): Result Int b = Ok(r?)
+
+def main(): Void = {
+    let c = cell "";
+    // (1) TmLet variable capture avoidance (`capture.sdr`)
+    let x = 10;
+    for n in [1] {
+        let y = { let x = 20; if (n == 0) break; x };
+        c <- @c + intToStr(x + y)
+    };
+    // (2) TmMatch pattern variable capture avoidance (`patcapture.sdr`)
+    c <- @c + "|";
+    for n in [1] {
+        let y = match Some(20) { Some(x) -> { if (n == 0) break; x }, None -> 0 };
+        c <- @c + intToStr(x + y)
+    };
+    // (3) Closure capturing outer `x`, not inner `x` (`closurecapture.sdr`)
+    c <- @c + "|";
+    for n in [1] {
+        let y = { let x = 20; if (n == 0) continue; x };
+        let add = (v: Int) -> v + x;
+        c <- @c + intToStr(applyInt(add, y))
+    };
+    // (4) TmMakeCls binder shadowing + capture avoidance
+    c <- @c + "|";
+    let f = (v: Int) -> v + 100;
+    for n in [1] {
+        let y = {
+            let f = (v: Int) -> v + 20;
+            if (n == 0) break;
+            f(1)
+        };
+        c <- @c + intToStr(f(y))
+    };
+    // (5) Inner closure capturing renamed inner `let x = 20` inside block containing `break`
+    c <- @c + "|";
+    for n in [1] {
+        let y = {
+            let x = 20;
+            let mk = (v: Int) -> v + x;
+            if (n == 0) break;
+            applyInt(mk, 1)
+        };
+        c <- @c + intToStr(x + y)
+    };
+    // (6) Closure followed by `break` in same loop (`closurebreak.sdr`)
+    c <- @c + "|";
+    for gx in [1, 2] {
+        let gf = (n: Int) -> n + gx;
+        c <- @c + intToStr(applyInt(gf, 1)) + ",";
+        break
+    };
+    c <- @c + "done|";
+    // (7) Closure before failing `?` in loop with invariant (`closuretry.sdr`)
+    let ct = match closureTryWork() { Err(s) -> s, _ -> "ok" };
+    c <- @c + ct + "|";
+    // (8) 0-iteration `while` cond break/continue with negative `decreases` (`verifiedcond.sdr`)
+    loopCondBrk(false);
+    loopCondCont(false);
+    c <- @c + "vcok|";
+    // (9) `for` contract purity outer scope (`forscopeglobal.sdr`)
+    for flag in [1] invariant (flag()) { c <- @c + intToStr(flag) };
+    c <- @c + "|";
+    // (10) `ExFor` `iter` containing `while` + `?` (`itertry.sdr`)
+    let it = match walkIterTry(Err("baditer")) { Err(e) -> e, _ -> "ok" };
+    c <- @c + it + "|";
+    // (11) Non-identity `From` dispatch (`nonidentity.sdr`)
+    let conv: Result Int FB2 = relay2(Err(FA2_0));
+    let convS = match conv { Err(FB2_0) -> "converted", _ -> "bad" };
+    printLn(@c + convS)
+}
+EOF
+
+R2_EXPECTED="30|30|30|121|31|2,done|bad|vcok|1|baditer|converted"
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r2_pos.sdr" -o "$T100_DIR/r2_o2$EXE_EXT"
+assert_eq "t100_r2_native_o2" "$R2_EXPECTED" "$("$T100_DIR/r2_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r2_pos.sdr" -o "$T100_DIR/r2_dev$EXE_EXT"
+assert_eq "t100_r2_native_dev" "$R2_EXPECTED" "$("$T100_DIR/r2_dev$EXE_EXT")"
+"$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r2_pos.sdr" -o "$T100_DIR/r2_chk$EXE_EXT"
+assert_eq "t100_r2_native_contracts_check" "$R2_EXPECTED" "$("$T100_DIR/r2_chk$EXE_EXT")"
+assert_eq "t100_r2_eval" "$R2_EXPECTED" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r2_pos.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T100_DIR/r2_pos.sdr" -o "$T100_DIR/r2_js.mjs"
+    assert_eq "t100_r2_js" "$R2_EXPECTED" "$(node "$T100_DIR/r2_js.mjs")"
+    "$SIDRA_BIN" --no-project --contracts=check --target wasm-gc "$T100_DIR/r2_pos.sdr" -o "$T100_DIR/r2_wgc.wasm"
+    assert_eq "t100_r2_wasmgc" "$R2_EXPECTED" "$(node "$T100_DIR/r2_wgc.mjs")"
+fi
+
+# Explicit `use std.option.Option` / `use std.result.Result` keep prelude constructors (`stdopt.sdr`, `stdres.sdr`),
+# while local `data Option` still suppresses bare `Some`/`None`.
+cat > "$T100_DIR/r2_stdopt.sdr" << 'EOF'
+use std.option.Option
+def f(): Option Int = Some(1)
+def main(): Void = match f() { Some(_) -> printLn("opt"), None -> () }
+EOF
+"$SIDRA_BIN" check --no-project "$T100_DIR/r2_stdopt.sdr" >/dev/null
+assert_eq "t100_r2_stdopt" "opt" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r2_stdopt.sdr")"
+
+cat > "$T100_DIR/r2_stdres.sdr" << 'EOF'
+use std.result.Result
+def f(): Result Int String = Ok(7)
+def main(): Void = match f() { Ok(_) -> printLn("res"), Err(_) -> () }
+EOF
+"$SIDRA_BIN" check --no-project "$T100_DIR/r2_stdres.sdr" >/dev/null
+assert_eq "t100_r2_stdres" "res" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r2_stdres.sdr")"
+
+cat > "$T100_DIR/r2_itertry_bare.sdr" << 'EOF'
+def walk(v: Result Int String): Result Int String = {
+    for x in {
+        let n = cell 0;
+        while (@n == 0) { n <- v? };
+        [1]
+    } { () };
+    Ok(0)
+}
+def main(): Void = match walk(Err("bad")) { Err(e) -> printLn(e), _ -> () }
+EOF
+"$SIDRA_BIN" check --no-project "$T100_DIR/r2_itertry_bare.sdr" >/dev/null
+assert_eq "t100_r2_itertry_eval" "bad" "$("$SIDRA_BIN" eval --no-project - < "$T100_DIR/r2_itertry_bare.sdr")"
+
+cat > "$T100_DIR/bad_local_opt_bare_some.sdr" << 'EOF'
+data Option a { Local(a) }
+def main(): Void = { let _ = Some(1); () }
+EOF
+t100_compile_fails "erg_reject_local_option_bare_some" "$T100_DIR/bad_local_opt_bare_some.sdr"
+
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
 PASS=$((PASS + 1))
 

@@ -4692,7 +4692,29 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             capture_output=True, text=True,
         )
         assert r_ok.returncode == 0, f"validBreak verify failed:\n{r_ok.stdout}\n{r_ok.stderr}"
-    print("PASS [ergonomics_break_invariant_soundness]: break invariant unsoundness rejected & valid break verified")
+
+        # PR #187 R2 regression: `while ({ if (b) break; @i >= 0 }) decreases (@i)` must evaluate
+        # the original condition BEFORE checking `decreases >= 0` (0 iterations when i = -1).
+        vc_cond = tmp / "verifiedcond.sdr"
+        vc_cond.write_text(
+            "verified def loop(b: Bool): Void = {\n"
+            "    let i = cell (-1);\n"
+            "    while ({ if (b) break; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
+            "}\n"
+            "verified def loopControl(b: Bool): Void = {\n"
+            "    let i = cell (-1);\n"
+            "    while ({ @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
+            "}\n"
+            "def main(): Void = { loop(false); loopControl(false) }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_vc = subprocess.run(
+            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(vc_cond)],
+            capture_output=True, text=True,
+        )
+        assert r_vc.returncode == 0, f"verifiedcond verify failed:\n{r_vc.stdout}\n{r_vc.stderr}"
+    print("PASS [ergonomics_break_invariant_soundness]: break invariant unsoundness rejected & valid break/cond-break verified")
 
 
 if __name__ == "__main__":

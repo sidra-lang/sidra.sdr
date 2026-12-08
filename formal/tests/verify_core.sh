@@ -1187,6 +1187,17 @@ EOF
 "$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_break_inv_valid.sdrcore" "$TMP_DIR/vcg_break_inv_valid.sdr" >/dev/null
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_break_inv_valid.sdrcore" >/dev/null
 
+# PR #187 R2 regression: `while` cond containing `break` with 0 iterations must NOT fail `decreases >= 0`
+cat > "$TMP_DIR/vcg_break_cond_dec.sdr" << 'EOF'
+verified def loop(b: Bool): Void = {
+    let i = cell (-1);
+    while ({ if (b) break; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }
+}
+def main(): Void = loop(false)
+EOF
+"$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_break_cond_dec.sdrcore" "$TMP_DIR/vcg_break_cond_dec.sdr" >/dev/null
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_break_cond_dec.sdrcore" >/dev/null
+
 # Z6b/Z8 direct `.sdrcore` regressions (must fail in VCG, NEVER in Parser!):
 # 1. Versioned `(vcg-format 2)` with bare `(fun "assume" ...)` -> deflected to `$bare$assume`, refuted by Z3
 cat > "$TMP_DIR/vcg_bare_shadow_assume.sdrcore" << 'EOF'
