@@ -30300,7 +30300,15 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # Identity-let / return-flow / aggregate-projection / discarded constant-return self-calls under -O2 & --single-cgu -O2 on 512 KiB stack
-cat > "$T100_DIR/trmc_identity_let_self.sdr" << 'EOF'
+# Note: LLVM <= 18 (e.g. Ubuntu 24.04 default clang 18.1) does not always TailCallElim aggregate-phi / discarded-constant-return / wrapped-return patterns even on baseline;
+# run 200,000-step 512 KiB stack checks on LLVM >= 19 / Apple clang, and 200-step semantic checks on LLVM <= 18 (while always asserting 0 `trmc.loop` in IR on all toolchains).
+T100_LLVM19_STEPS=200000
+T100_CC_VER="$("${CC:-clang}" --version 2>/dev/null | head -n 1 || true)"
+case "$T100_CC_VER" in
+    *"Apple clang"*) ;;
+    *"clang version 1"[0-8].*) T100_LLVM19_STEPS=200 ;;
+esac
+cat > "$T100_DIR/trmc_identity_let_self.sdr" << EOF
 use sys.env.{argCount}
 data IdChain { IdEnd, IdLink(Int, IdChain) }
 data IdChain3 { IdEnd3, IdOther3, IdLink3(Int, IdChain3) }
@@ -30357,15 +30365,16 @@ def main(): Void = {
     let c1 = cell 0;
     let c2 = cell 0;
     let c3 = cell 0;
+    let deep = $T100_LLVM19_STEPS;
     let ok = (match walkId(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
         && (match walkRebind(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
         && (match walkCondBind(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
         && (match walkTupleProj(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
-        && (match walkWrapChoose(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
-        && (match walkRecField(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
-        && (match walkDirectMatchWrap(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
-        && (match walkDiscardEnd(200000, cut, c1) { IdEnd -> @c1 == 200001, IdLink(_, _) -> false })
-        && (match walkDiscardOther3(200000, cut, c2) { IdOther3 -> @c2 == 200001, _ -> false })
+        && (match walkWrapChoose(deep, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkRecField(deep, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkDirectMatchWrap(deep, cut) { IdEnd -> true, IdLink(_, _) -> false })
+        && (match walkDiscardEnd(deep, cut, c1) { IdEnd -> @c1 == deep + 1, IdLink(_, _) -> false })
+        && (match walkDiscardOther3(deep, cut, c2) { IdOther3 -> @c2 == deep + 1, _ -> false })
         && (match walkDiscardConstCtor(20, cut, c3) { IdLink(1, IdEnd) -> @c3 == 21, _ -> false });
     printLn(if (ok) "TRMC_ID_LET_OK" else "FAIL")
 }
@@ -30375,6 +30384,49 @@ EOF
 "$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_identity_let_self.sdr" -o "$T100_DIR/trmc_identity_let_self_scgu$EXE_EXT"
 assert_eq "p65_trmc_id_let_o2_512k" "TRMC_ID_LET_OK" "$(run_512k_stack "$T100_DIR/trmc_identity_let_self_o2$EXE_EXT")"
 assert_eq "p65_trmc_id_let_scgu_512k" "TRMC_ID_LET_OK" "$(run_512k_stack "$T100_DIR/trmc_identity_let_self_scgu$EXE_EXT")"
+
+# Wrapped-return mutual recursion (`match relay(...) { Wrap(v) -> v }`) & closure wrapped-return under --single-cgu -O2 on 512 KiB stack
+cat > "$T100_DIR/trmc_wrapped_return.sdr" << EOF
+use std.str.{intToStr}
+use sys.env.{argCount}
+data WChain { WEnd, WLink(Int, WChain) }
+data WWrap { WWrap(WChain) }
+
+def walkWrapped(n: Int, cut: Int, calls: Cell Int): WChain = {
+    calls <- @calls + 1;
+    if (n <= 0) WEnd
+    else if (n == cut) WLink(n, walkWrapped(n - 1, cut, calls))
+    else match relayWrapped(n - 1, cut, calls) { WWrap(v) -> v }
+}
+
+def relayWrapped(n: Int, cut: Int, calls: Cell Int): WWrap =
+    if (n == cut - 1) relayWrapped(n - 1, cut, calls)
+    else WWrap(walkWrapped(n, cut, calls))
+
+def walkCloWrapped(n: Int, cut: Int, calls: Cell Int, fs: MutArray (Int -> WWrap)): WChain = {
+    calls <- @calls + 1;
+    if (n <= 0) WEnd
+    else if (n == cut) WLink(n, walkCloWrapped(n - 1, cut, calls, fs))
+    else match arrayGet(fs, 0)(n - 1) { WWrap(v) -> v }
+}
+
+def main(): Void = {
+    let cut = argCount() - 5;
+    let deep = $T100_LLVM19_STEPS;
+    let c1 = cell 0;
+    let r1 = walkWrapped(deep, cut, c1);
+    let ok1 = match r1 { WEnd -> @c1 == deep + 1, WLink(_, _) -> false };
+    let c2 = cell 0;
+    let fs: MutArray (Int -> WWrap) = arrayNew(1, (_: Int) -> WWrap(WEnd));
+    arraySet(fs, 0, (k: Int) -> WWrap(walkCloWrapped(k, cut, c2, fs)));
+    let r2 = walkCloWrapped(200, cut, c2, fs);
+    let ok2 = match r2 { WEnd -> @c2 == 201, WLink(_, _) -> false };
+    printLn(if (ok1 && ok2) "TRMC_WRAPPED_RET_OK" else ("FAIL:" + intToStr(@c1) + ":" + intToStr(@c2)))
+}
+EOF
+"$SIDRA_BIN" --single-cgu -e "$T100_DIR/trmc_wrapped_return.sdr" -o "$T100_DIR/trmc_wrapped_return.ll"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_wrapped_return.sdr" -o "$T100_DIR/trmc_wrapped_return_scgu$EXE_EXT"
+assert_eq "p65_trmc_wrapped_ret_scgu_512k" "TRMC_WRAPPED_RET_OK" "$(run_512k_stack "$T100_DIR/trmc_wrapped_return_scgu$EXE_EXT")"
 
 # Duplicate formal parameter names (`walk(x, x, n)`) & mixed-width wildcards (`_: Bool, _: Int, n`) under -g
 cat > "$T100_DIR/trmc_dup_params.sdr" << 'EOF'
@@ -30535,7 +30587,7 @@ EOF
 assert_eq "p65_trmc_gc_evac_o2" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_o2$EXE_EXT")"
 assert_eq "p65_trmc_gc_evac_dev" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_dev$EXE_EXT")"
 
-"$PYTHON" - "$T100_DIR/trmc.ll" "$T100_DIR/trmc_mutual_tail.ll" "$T100_DIR/trmc_dbg.ll" "$T100_DIR/trmc_dup_params_dbg.ll" "$T100_DIR/trmc_scoped_mutual_tail.ll" "$T100_DIR/trmc_identity_let_self.ll" << 'PYEOF'
+"$PYTHON" - "$T100_DIR/trmc.ll" "$T100_DIR/trmc_mutual_tail.ll" "$T100_DIR/trmc_dbg.ll" "$T100_DIR/trmc_dup_params_dbg.ll" "$T100_DIR/trmc_scoped_mutual_tail.ll" "$T100_DIR/trmc_identity_let_self.ll" "$T100_DIR/trmc_wrapped_return.ll" << 'PYEOF'
 import re, sys
 
 ir = open(sys.argv[1], encoding="utf-8").read()
@@ -30544,6 +30596,7 @@ dbg_ir = open(sys.argv[3], encoding="utf-8").read()
 dup_dbg_ir = open(sys.argv[4], encoding="utf-8").read()
 scoped_mut_ir = open(sys.argv[5], encoding="utf-8").read()
 id_let_ir = open(sys.argv[6], encoding="utf-8").read()
+wrapped_ret_ir = open(sys.argv[7], encoding="utf-8").read()
 fns = dict(re.findall(r'^define internal [^\n]*@([^\s(]+)\([^\n]*\n(.*?^\})', ir, re.M | re.S))
 
 def find_fn(substr):
@@ -30596,6 +30649,12 @@ for fn_sub in ["walkId", "walkRebind", "walkCondBind", "walkTupleProj", "walkWra
     m_id = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + fn_sub + r'"?\([^\n]*\n(.*?^\})', id_let_ir, re.M | re.S)
     assert m_id, f"missing {fn_sub} in trmc_identity_let_self.ll"
     assert "trmc.loop" not in m_id.group(1), f"{fn_sub} must skip TRMC (return-flowing/aggregate/discarded self call)"
+
+# Wrapped-return mutual recursion & indirect closure wrapped-return must skip TRMC so LLVM --single-cgu -O2 scalarizes & tail-transfers
+for fn_sub in ["walkWrapped", "walkCloWrapped"]:
+    m_wr = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + fn_sub + r'"?\([^\n]*\n(.*?^\})', wrapped_ret_ir, re.M | re.S)
+    assert m_wr, f"missing {fn_sub} in trmc_wrapped_return.ll"
+    assert "trmc.loop" not in m_wr.group(1), f"{fn_sub} must skip TRMC (wrapped-return mutual/closure recursion)"
 
 # Debug (`-g`) IR must still lower std.list.listMap with `trmc.loop`
 assert "trmc.loop" in dbg_ir, "trmc_dbg.ll must lower TRMC under -g"
