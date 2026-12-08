@@ -28377,11 +28377,29 @@ def selfRec(n: Int, acc: Int): Int =
 def unwindRec(n: Int, seed: Int): Int =
     if (n <= 0) seed else shortWrap(unwindRec(n - 1, seed) + n)
 
-def mutA(n: Int): Int =
-    if (n <= 0) 1 else mutB(n - 1) + 1
+def mutA(n: Int): Int = {
+    let a = (n + 13) ^ (n & 7);
+    let b = (a * 3) ^ n;
+    let c = (b * 5) + (a & 31);
+    let d = (c - a) ^ (b >> 1);
+    let e = ((d + c) * 7) ^ (b + a);
+    let f = ((e * 3) ^ d) + c;
+    let g = (f + e) ^ (d * 5);
+    let h = (g * 7) ^ (f + e);
+    if (n <= 0) 1 + (h & 0) else mutB(n - 1) + 1 + (h & 0)
+}
 
-def mutB(n: Int): Int =
-    if (n <= 0) 2 else mutA(n - 1) + 2
+def mutB(n: Int): Int = {
+    let a = (n + 17) ^ (n & 7);
+    let b = (a * 3) ^ n;
+    let c = (b * 5) + (a & 31);
+    let d = (c - a) ^ (b >> 1);
+    let e = ((d + c) * 7) ^ (b + a);
+    let f = ((e * 3) ^ d) + c;
+    let g = (f + e) ^ (d * 5);
+    let h = (g * 7) ^ (f + e);
+    if (n <= 0) 2 + (h & 0) else mutA(n - 1) + 2 + (h & 0)
+}
 
 def numericLoop(n: Int): Int = {
     let i = cell 0;
@@ -29887,6 +29905,116 @@ assert tup_cnt <= 1, f"whole-tuple fallback duplicated {tup_cnt} tuple term cons
 print(f"OK: whole-tuple 32-Bool fallback emitted {tup_cnt} Core tuple term construction (no O(N^2) blowup)")
 PYEOF
 echo "PASS [p63_decision_tree_match]: tuple unpacking, nested ADTs, side-effecting guards, shadowing/closure safety, literals/PatStruct, freestanding str_cmp order, wide-ADT O(N) wildcards & whole-tuple budget verified"
+PASS=$((PASS + 1))
+
+# 98. Non-tail recursive SAT worker-wrapper & small mutual-recursion SCC folding (P6.6)
+T98_DIR="$TMP_DIR/t98_rec_sat_scc"
+mkdir -p "$T98_DIR"
+"$SIDRA_BIN" check tests/rec_sat_scc.sdr > "$T98_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T98_DIR/check.out"; then
+    echo "FAIL [p66_rec_sat_scc_check_clean]: unexpected warnings: $(cat "$T98_DIR/check.out")" >&2
+    exit 1
+fi
+"$SIDRA_BIN" -e tests/rec_sat_scc.sdr -o "$T98_DIR/rec_sat_scc.ll"
+"$SIDRA_BIN" -g -e tests/rec_sat_scc.sdr -o "$T98_DIR/rec_sat_scc_dbg.ll"
+"$SIDRA_BIN" --single-cgu -O0 --runtime "$SIDRA_RUNTIME" tests/rec_sat_scc.sdr -o "$T98_DIR/rec_sat_scc_o0$EXE_EXT"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" tests/rec_sat_scc.sdr -o "$T98_DIR/rec_sat_scc_o2$EXE_EXT"
+"$SIDRA_BIN" --single-cgu -g -O2 --runtime "$SIDRA_RUNTIME" tests/rec_sat_scc.sdr -o "$T98_DIR/rec_sat_scc_g2$EXE_EXT"
+"$SIDRA_BIN" --dev --opt=2 --no-cache --runtime "$SIDRA_RUNTIME" tests/rec_sat_scc.sdr -o "$T98_DIR/rec_sat_scc_mc$EXE_EXT"
+assert_eq "p66_rec_sat_scc_o0" "REC_SAT_SCC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 "$T98_DIR/rec_sat_scc_o0$EXE_EXT")"
+assert_eq "p66_rec_sat_scc_o2" "REC_SAT_SCC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 "$T98_DIR/rec_sat_scc_o2$EXE_EXT")"
+assert_eq "p66_rec_sat_scc_g2" "REC_SAT_SCC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 "$T98_DIR/rec_sat_scc_g2$EXE_EXT")"
+assert_eq "p66_rec_sat_scc_mc" "REC_SAT_SCC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 "$T98_DIR/rec_sat_scc_mc$EXE_EXT")"
+"$PYTHON" - "$T98_DIR/rec_sat_scc.ll" "$T98_DIR/rec_sat_scc_dbg.ll" << 'PYEOF'
+import re, sys
+
+ir = open(sys.argv[1], encoding="utf-8").read()
+dbg_ir = open(sys.argv[2], encoding="utf-8").read()
+
+def fn_body(src, name):
+    m = re.search(r'^define internal [^\n]*@(?:"(?:\$root\.)?' + re.escape(name) + r'"|' + re.escape(name) + r')\([^\n]*\n(.*?^\})', src, re.M | re.S)
+    assert m, f"missing function {name}"
+    return m.group(0)
+
+# (1) SAT worker-wrapper checks (including C-export symbol collision fallback `walkTreeSat$sat$1`)
+assert 'define i64 @"walkTreeSat$sat"()' in ir, "missing C-exported walkTreeSat$sat trampoline"
+wt_worker = fn_body(ir, "walkTreeSat$sat$1")
+wt_hdr = wt_worker.splitlines()[0]
+assert "(ptr readonly %sat.env, ptr %arg0, i64 %arg1, i64 %arg2, ptr readnone %fvs)" in wt_hdr, f"unexpected walkTreeSat$sat$1 sig: {wt_hdr}"
+wt_wrap = fn_body(ir, "walkTreeSat")
+assert "alloca " in wt_wrap and ", align 8" in wt_wrap, f"wrapper must align-8 alloca %sat.env:\n{wt_wrap}"
+assert 'call i64 @"walkTreeSat$sat$1"(' in wt_wrap, f"wrapper must call non-colliding worker:\n{wt_wrap}"
+assert 'tail call i64 @"walkTreeSat$sat$1"(' not in wt_wrap, f"wrapper MUST NOT tail call worker:\n{wt_wrap}"
+
+# Mixed tail+non-tail tree rec preserves `tail call` inside worker
+mix_worker = fn_body(ir, "walkTreeMixedTail$sat")
+assert 'tail call i64 @"walkTreeMixedTail$sat"(' in mix_worker, f"worker should preserve tail self-call:\n{mix_worker}"
+
+# Shadowed param `s` must stay varying (not packed into %sat.env)
+sh_worker = fn_body(ir, "shadowedParamSat$sat")
+sh_hdr = sh_worker.splitlines()[0]
+assert "(ptr readonly %sat.env, i64 %arg0, ptr %arg1, i64 %arg2, ptr readnone %fvs)" in sh_hdr, f"shadowedParamSat$sat must keep shadowed param varying: {sh_hdr}"
+
+# Large by-value (>64B) tuple and nested ScopedPtr tuple must stay varying (excluded from %sat.env)
+bs_worker = fn_body(ir, "bigAndScopedSat$sat")
+bs_hdr = bs_worker.splitlines()[0]
+assert "(ptr readonly %sat.env, { i64, i64, i64, i64, i64, i64, i64, i64, i64 } %arg0, { ptr, i64 } %arg1, ptr %arg2, i64 %arg3, ptr readnone %fvs)" in bs_hdr, f"bigAndScopedSat$sat must exclude >64B tuple and ScopedPtr tuple from %sat.env: {bs_hdr}"
+
+# Pure tail-recursive function must NOT be SAT-transformed
+assert 'pureTailRecNoSat$sat' not in ir, "pureTailRecNoSat must NOT get a $sat worker"
+
+# Debug `-g` mode must skip SAT so DWARF param info stays untouched
+assert 'ptr readonly %sat.env' not in dbg_ir and 'walkTreeSat$sat$1' not in dbg_ir, "debug IR must not emit SAT workers"
+
+# (2) Small mutual-recursion SCC folding checks
+ev = fn_body(ir, "isEven")
+assert "@isOdd(" not in ev, f"isEven should have folded isOdd:\n{ev}"
+assert "tail call i1 @isEven(" in ev, f"isEven should self-tail-call after SCC folding:\n{ev}"
+
+ee = fn_body(ir, "evalExpr")
+assert "@evalPair(" not in ee and "@evalArg(" not in ee, f"evalExpr should collapse 3-fn SCC:\n{ee}"
+assert "call i64 @evalExpr(" in ee, f"evalExpr should be self-recursive:\n{ee}"
+
+pg = fn_body(ir, "ping")
+assert "@pong(" not in pg, f"ping should have folded pong:\n{pg}"
+
+# Deep 20-level pattern helper must NOT be duplicated 4x into deepPatDriver
+dpd = fn_body(ir, "deepPatDriver")
+assert dpd.count("@deepPatHelper(") == 4, f"deepPatHelper (20-deep pattern) must NOT be inlined 4x:\n{dpd}"
+
+print("OK: P6.6 SAT worker-wrapper & small mutual-recursion SCC folding IR invariants verified")
+PYEOF
+
+# Freestanding __rtGlobal/__rtTls collision with SAT worker symbol ordering
+cat > "$T98_DIR/fs_sat_rt_sym.sdr" << 'EOF'
+def walk(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, n: Int): Int = {
+    let g: Cell Int = __rtGlobal("walk$sat");
+    let t: Cell Int = __rtTls("walk$sat$1");
+    if (n <= 0) {
+        g <- @g + a + b;
+        t <- @t + c + d;
+        @g + @t + e + f
+    } else {
+        let l = walk(a, b, c, d, e, f, n - 1);
+        let r = walk(a, b, c, d, e, f, n - 2);
+        l + r
+    }
+}
+
+pub extern "fs_sat_rt_sym_entry" def entry(n: Int): Int =
+    walk(1, 2, 3, 4, 5, 6, n)
+EOF
+"$SIDRA_BIN" --freestanding -e "$T98_DIR/fs_sat_rt_sym.sdr" -o "$T98_DIR/fs_sat_rt_sym.ll"
+"$SIDRA_BIN" --freestanding --single-cgu -O2 -c "$T98_DIR/fs_sat_rt_sym.sdr" -o "$T98_DIR/fs_sat_rt_sym.o"
+"$PYTHON" - "$T98_DIR/fs_sat_rt_sym.ll" << 'PYEOF'
+import sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert '@"walk$sat" = global i64 zeroinitializer' in ir, f"missing __rtGlobal walk$sat:\n{ir}"
+assert '@"walk$sat$1" = thread_local global i64 zeroinitializer' in ir, f"missing __rtTls walk$sat$1:\n{ir}"
+assert 'define internal i64 @"walk$sat$2"(ptr readonly %sat.env, i64 %arg0, ptr readnone %fvs)' in ir, f"expected non-colliding walk$sat$2 worker:\n{ir}"
+print("OK: freestanding __rtGlobal/__rtTls SAT collision avoidance verified")
+PYEOF
+echo "PASS [p66_rec_sat_scc]: SAT worker-wrapper, GC pinning, shadowing/order safety, freestanding __rtGlobal/__rtTls collision avoidance & small mutual-rec SCC folding verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

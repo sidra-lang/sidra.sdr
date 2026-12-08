@@ -1,0 +1,327 @@
+// Non-Tail Recursive Static Argument Transformation (SAT) Worker-Wrapper Analysis (`codegen.sat`)
+//
+// Identifies internal top-level non-tail self-recursive functions with >6 total parameters
+// where >=4 parameters are loop-invariant across every direct self-recursive call.
+// Codegen lowers eligible functions into a stack-allocated readonly environment wrapper
+// (`@fn`) plus an internal reduced-arity worker (`@fn$sat(ptr readonly %sat.env, ...)`),
+// eliminating register spill pressure across tree/AST recursion with zero heap allocation
+// and full conservative-stack GC pinning soundness.
+
+use std.control.{forEach, all}
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
+use std.str.{intToStr, strStartsWith}
+use ast.{
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, OpAnd, OpOr, LitStr,
+    schemeBody, listContainsStr, patBoundNames, VarDecl, Plate, eachChild
+}
+use core.{
+    TaggedTerm, CoreArm,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
+    TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    FunDef, ScopedAllocPlan, isStackAlloc
+}
+use builtins.isFreestandingMode
+use codegen.shared.{eachListIndexed, parseCArrayType}
+use codegen.ir.{
+    ModEmitCtx, llvmSym, isVoidSidraType, parseSimdType,
+    unboxedAdtFields, typeSizeAndAlignFor,
+    getValLlvmType, formatLlvmStructType
+}
+
+pub data SatPlan {
+    SatPlan {
+        satWorkerName: String,
+        satWorkerSym: String,
+        satKeepMask: List Bool,
+        satInvCount: Int,
+        satVarCount: Int,
+        satEnvStructTy: String,
+    },
+}
+
+def isSatSafeNestedType(ty: Type, depth: Int): Bool =
+    if (depth > 16) false
+    else match parseSimdType(ty) {
+        Some(_) -> false,
+        None -> match ty {
+            TyVoid -> true,
+            TyVar(_) -> false,
+            TyFresh(_) -> false,
+            TyTuple(es) -> all(es, e -> isSatSafeNestedType(e, depth + 1)),
+            TyCon(n) ->
+                if (n == "ScopedPtr" || n == "$Scoped") false
+                else match unboxedAdtFields(ty) {
+                    Some(fs) -> all(fs, f -> isSatSafeNestedType(f, depth + 1)),
+                    None -> true,
+                },
+            TyComp(b, _) -> {
+                let blockedHead = match b {
+                    TyCon(bn) -> bn == "ScopedPtr" || bn == "$Scoped",
+                    _ -> false,
+                };
+                if (blockedHead) false
+                else match parseCArrayType(ty) {
+                    Some(_) -> false,
+                    None -> match unboxedAdtFields(ty) {
+                        Some(fs) -> all(fs, f -> isSatSafeNestedType(f, depth + 1)),
+                        None -> true,
+                    },
+                }
+            },
+            TyArr(_, _, _) -> true,
+        },
+    }
+
+def isSatSafeParamType(ty: Type, ptrSize: Int): Bool =
+    if (isVoidSidraType(ty) || !isSatSafeNestedType(ty, 0)) false
+    else {
+        let (sz, _) = typeSizeAndAlignFor(ty, ptrSize);
+        sz <= 64
+    }
+
+def indexFreestandingRtSymsInTerm(mctx: ModEmitCtx, tm: TaggedTerm): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, Cons(arg0, _)) if (vd.vname == "__rtGlobal" || vd.vname == "__rtTls") ->
+            match arg0.tnode {
+                TmLit(LitStr(symName)) if (strLen(symName) > 0) ->
+                    mapInsert(mctx.mcConstPool, "sat_rtsym:" + symName, "1"),
+                _ -> (),
+            },
+        _ -> (),
+    };
+    eachChild(tm, c -> indexFreestandingRtSymsInTerm(mctx, c))
+}
+
+def ensureSatExtLinksIndexed(mctx: ModEmitCtx): Void =
+    if (!mapContains(mctx.mcConstPool, "sat_extlinks_inited")) {
+        mapInsert(mctx.mcConstPool, "sat_extlinks_inited", "1");
+        forEach(mapKeys(mctx.mcExterns), extName ->
+            match mapGet(mctx.mcExterns, extName) {
+                Some(ed) -> mapInsert(mctx.mcConstPool, "sat_extlink:" + ed.extLink, "1"),
+                None -> (),
+            }
+        );
+        if (isFreestandingMode()) {
+            forEach(mapKeys(mctx.mcFns), fnm ->
+                match mapGet(mctx.mcFns, fnm) {
+                    Some(fd) -> indexFreestandingRtSymsInTerm(mctx, fd.fnBody),
+                    None -> (),
+                }
+            )
+        }
+    }
+
+def satWorkerNameCollides(mctx: ModEmitCtx, cand: String): Bool =
+    mapContains(mctx.mcFns, cand)
+    || mapContains(mctx.mcExterns, cand)
+    || mapContains(mctx.mcConstPool, "sat_extlink:" + cand)
+    || mapContains(mctx.mcCExportSyms, cand)
+    || mapContains(mctx.mcCExportFns, cand)
+    || mapContains(mctx.mcExports, cand)
+    || (strStartsWith(cand, "$root.") && mapContains(mctx.mcExports, strSlice(cand, 6, strLen(cand))))
+    || mapContains(mctx.mcGlobalSlots, cand)
+    || mapContains(mctx.mcConstPool, "sat_sym:" + cand)
+    || mapContains(mctx.mcConstPool, "sat_rtsym:" + cand)
+    || mapContains(mctx.mcConstPool, "rt_sym:" + cand)
+
+def chooseFreshSatWorkerName(mctx: ModEmitCtx, baseFnName: String): Option String = {
+    ensureSatExtLinksIndexed(mctx);
+    let first = baseFnName + "$sat";
+    if (!satWorkerNameCollides(mctx, first)) Some(first)
+    else {
+        let i = cell 1;
+        let found: Cell (Option String) = cell None;
+        while (@i <= 64 && match @found { None -> true, Some(_) -> false }) {
+            let cand = baseFnName + "$sat$" + intToStr(@i);
+            if (!satWorkerNameCollides(mctx, cand)) found <- Some(cand);
+            i <- @i + 1
+        };
+        @found
+    }
+}
+
+def hasScopedBindingPlan(scopePlans: Option (Map String ScopedAllocPlan), name: String): Bool =
+    match scopePlans {
+        Some(plans) -> mapContains(plans, name),
+        None -> false,
+    }
+
+def scanSatBody(
+    mctx: ModEmitCtx,
+    scopePlans: Option (Map String ScopedAllocPlan),
+    fnName: String,
+    nParams: Int,
+    paramNames: MutArray String,
+    invFlags: MutArray Bool,
+    shadowed: List String,
+    inTail: Bool,
+    totalSelfCalls: Cell Int,
+    nonTailSelfCalls: Cell Int,
+    badSelfCall: Cell Bool,
+    tm: TaggedTerm
+): Void =
+    if (@badSelfCall) ()
+    else match tm.tnode {
+        TmLit(_) -> (),
+        TmVar(_) -> (),
+        TmGlobalVar(_) -> (),
+        TmGetTag(e) ->
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, e),
+        TmUn(_, e) ->
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, e),
+        TmBin(op, l, r) -> {
+            let rhsTail = match op {
+                OpAnd -> inTail,
+                OpOr -> inTail,
+                _ -> false,
+            };
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, l);
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, rhsTail, totalSelfCalls, nonTailSelfCalls, badSelfCall, r)
+        },
+        TmTuple(es) ->
+            forEach(es, e -> scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, e)),
+        TmMakeData(_, _, es, _, _) ->
+            forEach(es, e -> scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, e)),
+        TmBlock(items) -> {
+            let len = listLen(items);
+            eachListIndexed(items, (i: Int, it: TaggedTerm) ->
+                scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, inTail && (i + 1 == len), totalSelfCalls, nonTailSelfCalls, badSelfCall, it)
+            )
+        },
+        TmLet(vd, val, body) -> {
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, val);
+            let bodyTail = inTail && !hasScopedBindingPlan(scopePlans, vd.vname);
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, Cons(vd.vname, shadowed), bodyTail, totalSelfCalls, nonTailSelfCalls, badSelfCall, body)
+        },
+        TmMakeCls(vd, cls, body) -> {
+            let stackAlloc = match cls.clsFvs {
+                Nil -> false,
+                _ -> isStackAlloc(mctx.mcEscape, fnName, vd.vname),
+            };
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, Cons(vd.vname, shadowed), inTail && !stackAlloc, totalSelfCalls, nonTailSelfCalls, badSelfCall, body)
+        },
+        TmIf(c, t, e) -> {
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, c);
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, inTail, totalSelfCalls, nonTailSelfCalls, badSelfCall, t);
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, inTail, totalSelfCalls, nonTailSelfCalls, badSelfCall, e)
+        },
+        TmWhile(c, b) -> {
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, c);
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, b)
+        },
+        TmMatch(s, arms) -> {
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, s);
+            forEach(arms, (arm: CoreArm) -> {
+                let armShadowed = patBoundNames(arm.caPat, shadowed);
+                forEach(arm.caGuard, g ->
+                    scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, armShadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, g)
+                );
+                scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, armShadowed, inTail, totalSelfCalls, nonTailSelfCalls, badSelfCall, arm.caBody)
+            })
+        },
+        TmApplyCls(callee, args) -> {
+            scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, callee);
+            forEach(args, a -> scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, a))
+        },
+        TmApplyDir(vd, args) -> {
+            if (vd.vname == fnName) {
+                if (listLen(args) != nParams) {
+                    badSelfCall <- true
+                } else {
+                    totalSelfCalls <- @totalSelfCalls + 1;
+                    if (!inTail) nonTailSelfCalls <- @nonTailSelfCalls + 1;
+                    eachListIndexed(args, (i: Int, arg: TaggedTerm) -> {
+                        if (arrayGet(invFlags, i)) {
+                            let expected = arrayGet(paramNames, i);
+                            let ok = match arg.tnode {
+                                TmVar(v) -> v == expected && !listContainsStr(shadowed, v),
+                                _ -> false,
+                            };
+                            if (!ok) arraySet(invFlags, i, false)
+                        }
+                    })
+                }
+            };
+            forEach(args, a -> scanSatBody(mctx, scopePlans, fnName, nParams, paramNames, invFlags, shadowed, false, totalSelfCalls, nonTailSelfCalls, badSelfCall, a))
+        },
+    }
+
+pub def analyzeSatPlan(mctx: ModEmitCtx, fd: FunDef): Option SatPlan =
+    if (
+        mctx.mcDebug
+        || fd.fnName == "main"
+        || strStartsWith(fd.fnName, "__ctor_")
+        || strStartsWith(fd.fnName, "__sdr_")
+        || strStartsWith(fd.fnName, "$gs$")
+        || mapContains(mctx.mcExterns, fd.fnName)
+        || mapContains(mctx.mcEscape.escContainerPlans, fd.fnName)
+    ) None
+    else match fd.fnFvs {
+        Cons(_, _) -> None,
+        Nil -> {
+            let nParams = listLen(fd.fnParams);
+            if (nParams <= 6) None
+            else match chooseFreshSatWorkerName(mctx, fd.fnName) {
+                None -> None,
+                Some(workerName) -> {
+                    let paramNames: MutArray String = arrayNew(nParams, "");
+                    let invFlags: MutArray Bool = arrayNew(nParams, false);
+                    let seenNames: Map String Int = mapNew();
+                    eachListIndexed(fd.fnParams, (i: Int, vd: VarDecl) -> {
+                        arraySet(paramNames, i, vd.vname);
+                        let safe = isSatSafeParamType(schemeBody(vd.vscm), mctx.mcPtrSize);
+                        match mapGet(seenNames, vd.vname) {
+                            Some(prevIdx) -> {
+                                // Duplicate parameter names (e.g. multiple `_` wildcards) shadow earlier ones
+                                arraySet(invFlags, prevIdx, false);
+                                arraySet(invFlags, i, false)
+                            },
+                            None -> {
+                                mapInsert(seenNames, vd.vname, i);
+                                arraySet(invFlags, i, safe)
+                            },
+                        }
+                    });
+
+                    let scopePlans = mapGet(mctx.mcEscape.escFnScopedAllocs, fd.fnName);
+                    let totalSelfCalls = cell 0;
+                    let nonTailSelfCalls = cell 0;
+                    let badSelfCall = cell false;
+                    scanSatBody(
+                        mctx, scopePlans, fd.fnName, nParams, paramNames, invFlags,
+                        Nil, true, totalSelfCalls, nonTailSelfCalls, badSelfCall, fd.fnBody
+                    );
+                    if (@badSelfCall || @nonTailSelfCalls < 1) None
+                    else {
+                        let invCount = cell 0;
+                        let keepMaskRev: Cell (List Bool) = cell Nil;
+                        let invLlvmTysRev: Cell (List String) = cell Nil;
+                        eachListIndexed(fd.fnParams, (i: Int, vd: VarDecl) -> {
+                            if (arrayGet(invFlags, i)) {
+                                invCount <- @invCount + 1;
+                                keepMaskRev <- Cons(false, @keepMaskRev);
+                                invLlvmTysRev <- Cons(getValLlvmType(schemeBody(vd.vscm)), @invLlvmTysRev)
+                            } else {
+                                keepMaskRev <- Cons(true, @keepMaskRev)
+                            }
+                        });
+                        if (@invCount < 4) None
+                        else {
+                            mapInsert(mctx.mcConstPool, "sat_sym:" + workerName, "1");
+                            let invTys = listRev(@invLlvmTysRev);
+                            Some(SatPlan {
+                                satWorkerName: workerName,
+                                satWorkerSym: llvmSym(workerName),
+                                satKeepMask: listRev(@keepMaskRev),
+                                satInvCount: @invCount,
+                                satVarCount: nParams - @invCount,
+                                satEnvStructTy: formatLlvmStructType(invTys),
+                            })
+                        }
+                    }
+                },
+            }
+        },
+    }

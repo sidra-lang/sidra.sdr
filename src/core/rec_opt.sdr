@@ -1,0 +1,523 @@
+// Small Mutual-Recursion SCC Folding (`core.rec_opt`)
+//
+// Detects small mutual-recursion SCCs (size 2..6) among concrete top-level Core
+// functions using iterative Tarjan SCC, and folds small non-self-recursive helper
+// functions into their SCC callers with fresh alpha-renaming. Collapsing tight
+// mutual cycles (e.g. `A <-> B` or 3-fn AST recursion) into single self-recursive
+// functions unlocks LLVM TailCallElim, Inliner, PostOrderFunctionAttrs, and SAT.
+
+use std.control.{forEach, foldl, any, all}
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains}
+use std.str.{strStartsWith}
+use ast.{
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
+    Scheme, ScmMono, schemeBody, typesEqual, forEachZip,
+    VarDecl, MkVarDecl, Pattern, PatWild, PatLit, PatVar, PatTuple, PatCtor, PatStruct,
+    Span, Plate, anyChild, eachChild, mapChildren
+}
+use core.{
+    CoreArm, ExternDef, FunDef, GlobalValDef,
+    MkCoreCloneOps, MkTerm, TaggedTerm,
+    TmApplyDir, TmLet, TmMakeCls, TmMakeData, TmMatch, TmVar, TmWhile,
+    withFunBody, allocFreshCoreBinder, coreCloneTerm, intrinsicSendClosureArg,
+    isTypeConcrete, leafPatOk, lookupInlineEnv
+}
+
+def sccTypeBlocksOpt(ty: Type): Bool = match ty {
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyVoid -> false,
+    TyCon(n) -> n == "ScopedPtr" || n == "$Scoped" || n == "Task",
+    TyArr(_, ps, r) -> any(ps, sccTypeBlocksOpt) || sccTypeBlocksOpt(r),
+    TyTuple(es) -> any(es, sccTypeBlocksOpt),
+    TyComp(b, a) -> {
+        let blockedHead = match b {
+            TyCon(bn) -> bn == "ScopedPtr" || bn == "Task",
+            _ -> false,
+        };
+        blockedHead || sccTypeBlocksOpt(b) || sccTypeBlocksOpt(a)
+    },
+}
+
+def sccVarDeclsBlockOpt(vds: List VarDecl): Bool =
+    any(vds, (vd: VarDecl) -> sccTypeBlocksOpt(schemeBody(vd.vscm)))
+
+def sccCountPatNodesAcc(pat: Pattern, cnt: Cell Int): Void = {
+    cnt <- @cnt + 1;
+    match pat {
+        PatWild -> (),
+        PatLit(_) -> (),
+        PatVar(_, _) -> (),
+        PatTuple(ps) -> forEach(ps, p -> sccCountPatNodesAcc(p, cnt)),
+        PatCtor(_, ps) -> forEach(ps, p -> sccCountPatNodesAcc(p, cnt)),
+        PatStruct(_, named) -> forEach(named, entry -> {
+            let (_, p, _, _) = entry;
+            sccCountPatNodesAcc(p, cnt)
+        }),
+    }
+}
+
+def sccCountNodesAcc(tm: TaggedTerm, cnt: Cell Int): Void = {
+    cnt <- @cnt + 1;
+    match tm.tnode {
+        TmMatch(_, arms) -> forEach(arms, (a: CoreArm) -> sccCountPatNodesAcc(a.caPat, cnt)),
+        _ -> (),
+    };
+    eachChild(tm, c -> sccCountNodesAcc(c, cnt))
+}
+
+def sccCountNodes(tm: TaggedTerm): Int = {
+    let cnt = cell 0;
+    sccCountNodesAcc(tm, cnt);
+    @cnt
+}
+
+def sccTermCallsFn(tm: TaggedTerm, targetFn: String): Bool = {
+    let hit = match tm.tnode {
+        TmApplyDir(vd, _) -> vd.vname == targetFn,
+        TmMakeCls(_, cls, _) -> cls.clsEntry == targetFn,
+        _ -> false,
+    };
+    hit || anyChild(tm, c -> sccTermCallsFn(c, targetFn))
+}
+
+def sccBodyIsSafeToInline(tm: TaggedTerm, externs: Map String ExternDef): Bool = {
+    let ty = schemeBody(tm.tscm);
+    if (!isTypeConcrete(ty) || sccTypeBlocksOpt(ty)) false
+    else match tm.tnode {
+        TmWhile(_, _) -> false,
+        TmMakeCls(vd, cls, body) -> match cls.clsFvs {
+            Cons(_, _) -> false,
+            Nil -> !sccTypeBlocksOpt(schemeBody(vd.vscm)) && sccBodyIsSafeToInline(body, externs),
+        },
+        TmApplyDir(vd, args) ->
+            if (
+                vd.vname == "$gs$contract_fail"
+                || strStartsWith(vd.vname, "__rt")
+                || (match intrinsicSendClosureArg(vd.vname) { Some(_) -> true, None -> false })
+                || mapContains(externs, vd.vname)
+            ) false
+            else all(args, a -> sccBodyIsSafeToInline(a, externs)),
+        TmLet(vd, v, b) ->
+            !sccTypeBlocksOpt(schemeBody(vd.vscm))
+            && sccBodyIsSafeToInline(v, externs)
+            && sccBodyIsSafeToInline(b, externs),
+        TmMatch(s, arms) ->
+            all(arms, (a: CoreArm) -> leafPatOk(a.caPat))
+            && sccBodyIsSafeToInline(s, externs)
+            && all(arms, (a: CoreArm) ->
+                (match a.caGuard { Some(g) -> sccBodyIsSafeToInline(g, externs), None -> true })
+                && sccBodyIsSafeToInline(a.caBody, externs)
+            ),
+        TmMakeData(_, _, fs, fTys, tArgs) ->
+            !any(fTys, sccTypeBlocksOpt)
+            && !any(tArgs, sccTypeBlocksOpt)
+            && all(fs, f -> sccBodyIsSafeToInline(f, externs)),
+        _ -> !anyChild(tm, c -> !sccBodyIsSafeToInline(c, externs)),
+    }
+}
+
+def sccInlineParamsMatch(ps: List VarDecl, args: List TaggedTerm): Bool = match (ps, args) {
+    (Nil, Nil) -> true,
+    (Cons(p, pr), Cons(a, ar)) ->
+        typesEqual(schemeBody(p.vscm), schemeBody(a.tscm)) && sccInlineParamsMatch(pr, ar),
+    _ -> false,
+}
+
+def sccInlineCallMatches(calleeFd: FunDef, callTm: TaggedTerm, args: List TaggedTerm): Bool =
+    listLen(calleeFd.fnParams) == listLen(args)
+    && sccInlineParamsMatch(calleeFd.fnParams, args)
+    && typesEqual(schemeBody(calleeFd.fnBody.tscm), schemeBody(callTm.tscm))
+
+def sccCheckTargetCallsInTerm(tm: TaggedTerm, targetFd: FunDef, countCell: Cell Int, allOk: Cell Bool): Void = {
+    if (@allOk) {
+        match tm.tnode {
+            TmApplyDir(vd, args) if (vd.vname == targetFd.fnName) -> {
+                countCell <- @countCell + 1;
+                if (!sccInlineCallMatches(targetFd, tm, args)) allOk <- false
+            },
+            _ -> (),
+        };
+        if (@allOk) eachChild(tm, c -> sccCheckTargetCallsInTerm(c, targetFd, countCell, allOk))
+    }
+}
+
+def sccBuildInlinedCall(
+    calleeFd: FunDef,
+    args: List TaggedTerm,
+    sp: Span,
+    resScm: Scheme,
+    nextBinderId: Cell Int
+): TaggedTerm = {
+    let envCell: Cell (List (String, String)) = cell Nil;
+    let letsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+    forEachZip(calleeFd.fnParams, args, (p: VarDecl, a: TaggedTerm) -> match a.tnode {
+        TmVar(v) -> envCell <- Cons((p.vname, v), @envCell),
+        _ -> {
+            let fv = allocFreshCoreBinder(nextBinderId, "scc", p.vname);
+            envCell <- Cons((p.vname, fv), @envCell);
+            letsRev <- Cons((MkVarDecl { vname: fv, vscm: ScmMono(schemeBody(a.tscm)) }, a), @letsRev)
+        },
+    });
+    let cloned = coreCloneTerm(
+        MkCoreCloneOps {
+            ccSpan: Some(sp),
+            ccFreshBinder: (hint) -> allocFreshCoreBinder(nextBinderId, "scc", hint),
+            ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) ->
+                MkTerm { tspan: sp, tscm: origTm.tscm, tnode: TmVar(lookupInlineEnv(curEnv, v)) },
+            ccRewriteApplyDir: None,
+            ccRewriteMakeCls: None,
+        },
+        calleeFd.fnBody,
+        @envCell
+    );
+    foldl(@letsRev, cloned, (acc, entry) -> {
+        let (vd, rhs) = entry;
+        MkTerm { tspan: sp, tscm: resScm, tnode: TmLet(vd, rhs, acc) }
+    })
+}
+
+def sccInlineTargetInTerm(tm: TaggedTerm, targetFd: FunDef, nextBinderId: Cell Int): TaggedTerm = {
+    let mapped = mapChildren(tm, c -> sccInlineTargetInTerm(c, targetFd, nextBinderId));
+    match mapped.tnode {
+        TmApplyDir(vd, args) if (vd.vname == targetFd.fnName && sccInlineCallMatches(targetFd, mapped, args)) ->
+            sccBuildInlinedCall(targetFd, args, mapped.tspan, mapped.tscm, nextBinderId),
+        _ -> mapped,
+    }
+}
+
+def sccScanDirectCalls(
+    tm: TaggedTerm,
+    selfId: Int,
+    fnIdMap: Map String Int,
+    totalCalls: MutArray Int,
+    seenCallee: Map Int Bool,
+    calleesRev: Cell (List Int),
+    hasSelf: Cell Bool
+): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, _) -> match mapGet(fnIdMap, vd.vname) {
+            Some(cid) -> {
+                arraySet(totalCalls, cid, arrayGet(totalCalls, cid) + 1);
+                if (selfId >= 0) {
+                    if (cid == selfId) hasSelf <- true
+                    else if (!mapContains(seenCallee, cid)) {
+                        mapInsert(seenCallee, cid, true);
+                        calleesRev <- Cons(cid, @calleesRev)
+                    }
+                }
+            },
+            None -> (),
+        },
+        _ -> (),
+    };
+    eachChild(tm, c -> sccScanDirectCalls(c, selfId, fnIdMap, totalCalls, seenCallee, calleesRev, hasSelf))
+}
+
+def sccCountExternalDirectCalls(tm: TaggedTerm, fnIdMap: Map String Int, totalCalls: MutArray Int): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, _) -> match mapGet(fnIdMap, vd.vname) {
+            Some(cid) -> arraySet(totalCalls, cid, arrayGet(totalCalls, cid) + 1),
+            None -> (),
+        },
+        _ -> (),
+    };
+    eachChild(tm, c -> sccCountExternalDirectCalls(c, fnIdMap, totalCalls))
+}
+
+def sccCandidateIsBetter(
+    candNodes: Int, candTotal: Int, candName: String,
+    bestNodes: Int, bestTotal: Int, bestName: String
+): Bool =
+    if (candNodes != bestNodes) candNodes < bestNodes
+    else if (candTotal != bestTotal) candTotal < bestTotal
+    else candName > bestName
+
+def sccTryFoldOneComponent(
+    sccNodes: List Int,
+    fnNamesVec: Vec String,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    blockedFns: Map String Bool,
+    skipFns: Map String Bool,
+    hasSelfArr: MutArray Int,
+    totalCalls: MutArray Int,
+    nextBinderId: Cell Int
+): Bool = {
+    let sccLen = listLen(sccNodes);
+    if (sccLen < 2 || sccLen > 6) false
+    else {
+        let nodeCounts: Map Int Int = mapNew();
+        forEach(sccNodes, u -> {
+            let unm = vecGetOr(fnNamesVec, u, "");
+            match mapGet(fns, unm) {
+                Some(fd) -> mapInsert(nodeCounts, u, sccCountNodes(fd.fnBody)),
+                None -> (),
+            }
+        });
+
+        let bestIdx = cell (-1);
+        let bestNodes = cell 999999;
+        let bestTotal = cell 999999;
+        let bestName = cell "";
+        let bestCallersRev: Cell (List Int) = cell Nil;
+
+        forEach(sccNodes, bIdx -> {
+            let bName = vecGetOr(fnNamesVec, bIdx, "");
+            if (
+                !mapContains(blockedFns, bName)
+                && !strStartsWith(bName, "__ctor_")
+                && arrayGet(hasSelfArr, bIdx) == 0
+            ) {
+                match mapGet(fns, bName) {
+                    Some(bFd) -> {
+                        let bNodes = match mapGet(nodeCounts, bIdx) { Some(v) -> v, None -> 999999 };
+                        let bFnTy = schemeBody(bFd.fnScm);
+                        let bSigOk =
+                            bNodes <= 40
+                            && isTypeConcrete(bFnTy)
+                            && !sccTypeBlocksOpt(bFnTy)
+                            && !sccVarDeclsBlockOpt(bFd.fnParams)
+                            && !sccTermCallsFn(bFd.fnBody, bName)
+                            && sccBodyIsSafeToInline(bFd.fnBody, externs);
+                        if (bSigOk) {
+                            let sccCallSites = cell 0;
+                            let callersOk = cell true;
+                            let callersRev: Cell (List Int) = cell Nil;
+                            forEach(sccNodes, uIdx -> if (@callersOk && uIdx != bIdx) {
+                                let uName = vecGetOr(fnNamesVec, uIdx, "");
+                                match mapGet(fns, uName) {
+                                    Some(uFd) -> {
+                                        let uCalls = cell 0;
+                                        let uAllMatch = cell true;
+                                        sccCheckTargetCallsInTerm(uFd.fnBody, bFd, uCalls, uAllMatch);
+                                        if (@uCalls > 0) {
+                                            let uNodes = match mapGet(nodeCounts, uIdx) { Some(v) -> v, None -> 999999 };
+                                            let addedNodes = @uCalls * bNodes;
+                                            let sizeOk =
+                                                if (bNodes <= 20) (uNodes + addedNodes <= 300 || addedNodes <= 48)
+                                                else uNodes + addedNodes <= 220;
+                                            if (
+                                                !@uAllMatch
+                                                || mapContains(skipFns, uName)
+                                                || !sizeOk
+                                            ) {
+                                                callersOk <- false
+                                            } else {
+                                                sccCallSites <- @sccCallSites + @uCalls;
+                                                callersRev <- Cons(uIdx, @callersRev)
+                                            }
+                                        }
+                                    },
+                                    None -> (),
+                                }
+                            });
+                            let tot = arrayGet(totalCalls, bIdx);
+                            let sc = @sccCallSites;
+                            let extCalls = tot - sc;
+                            let extOk = if (bNodes <= 20) true else (extCalls == 0 || tot <= 2);
+                            if (@callersOk && sc >= 1 && sc <= 4 && extOk) {
+                                if (@bestIdx < 0 || sccCandidateIsBetter(bNodes, tot, bName, @bestNodes, @bestTotal, @bestName)) {
+                                    bestIdx <- bIdx;
+                                    bestNodes <- bNodes;
+                                    bestTotal <- tot;
+                                    bestName <- bName;
+                                    bestCallersRev <- @callersRev
+                                }
+                            }
+                        }
+                    },
+                    None -> (),
+                }
+            }
+        });
+
+        let chosen = @bestIdx;
+        if (chosen < 0) false
+        else match mapGet(fns, vecGetOr(fnNamesVec, chosen, "")) {
+            None -> false,
+            Some(bFd) -> {
+                forEach(listRev(@bestCallersRev), uIdx -> {
+                    let uName = vecGetOr(fnNamesVec, uIdx, "");
+                    match mapGet(fns, uName) {
+                        Some(uFd) -> {
+                            let newBody = sccInlineTargetInTerm(uFd.fnBody, bFd, nextBinderId);
+                            mapInsert(fns, uName, withFunBody(uFd, newBody))
+                        },
+                        None -> (),
+                    }
+                });
+                true
+            },
+        }
+    }
+}
+
+pub def foldSmallMutualRecSccs(
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    externs: Map String ExternDef,
+    cExports: List (String, String),
+    ctors: List (String, Int),
+    verifiedFns: Map String Bool,
+    skipFns: Map String Bool,
+    nextBinderId: Cell Int
+): Void = {
+    let blockedFns: Map String Bool = mapNew();
+    mapInsert(blockedFns, "main", true);
+    forEach(cExports, entry -> { let (fnm, _) = entry; mapInsert(blockedFns, fnm, true) });
+    forEach(ctors, entry -> { let (fnm, _) = entry; mapInsert(blockedFns, fnm, true) });
+    forEach(fnNames, fnm -> {
+        if (mapContains(verifiedFns, fnm) || mapContains(skipFns, fnm)) {
+            mapInsert(blockedFns, fnm, true)
+        }
+    });
+
+    let fnNamesVec: Vec String = vecNew();
+    let fnIdMap: Map String Int = mapWithCapacity(listLen(fnNames) + 16);
+    forEach(fnNames, fnm -> {
+        if (!mapContains(fnIdMap, fnm)) {
+            match mapGet(fns, fnm) {
+                Some(fd) -> match fd.fnFvs {
+                    Nil -> {
+                        let idx = vecLen(fnNamesVec);
+                        vecPush(fnNamesVec, fnm);
+                        mapInsert(fnIdMap, fnm, idx)
+                    },
+                    Cons(_, _) -> (),
+                },
+                None -> (),
+            }
+        }
+    });
+    let n = vecLen(fnNamesVec);
+    if (n >= 2) {
+        let round = cell 0;
+        let keepGoing = cell true;
+        while (@round < 5 && @keepGoing) {
+            let adj: MutArray (List Int) = arrayNew(n, Nil);
+            let hasSelfArr: MutArray Int = arrayNew(n, 0);
+            let totalCalls: MutArray Int = arrayNew(n, 0);
+
+            let i = cell 0;
+            while (@i < n) {
+                let idx = @i;
+                let fnm = vecGetOr(fnNamesVec, idx, "");
+                match mapGet(fns, fnm) {
+                    Some(fd) -> {
+                        let calleesRev: Cell (List Int) = cell Nil;
+                        let seenCallee: Map Int Bool = mapNew();
+                        let hasSelf = cell false;
+                        sccScanDirectCalls(fd.fnBody, idx, fnIdMap, totalCalls, seenCallee, calleesRev, hasSelf);
+                        arraySet(adj, idx, listRev(@calleesRev));
+                        if (@hasSelf) arraySet(hasSelfArr, idx, 1)
+                    },
+                    None -> (),
+                };
+                i <- idx + 1
+            };
+            // Count direct calls from lifted closures (`fnFvs != Nil`) and global initializers
+            forEach(fnNames, fnm ->
+                if (!mapContains(fnIdMap, fnm)) {
+                    match mapGet(fns, fnm) {
+                        Some(fd) -> sccCountExternalDirectCalls(fd.fnBody, fnIdMap, totalCalls),
+                        None -> (),
+                    }
+                }
+            );
+            forEach(globals, (gv: GlobalValDef) -> sccCountExternalDirectCalls(gv.gvInit, fnIdMap, totalCalls));
+
+            // Iterative Tarjan SCC
+            let disc: MutArray Int = arrayNew(n, (-1));
+            let low: MutArray Int = arrayNew(n, 0);
+            let onStack: MutArray Int = arrayNew(n, 0);
+            let nextIdx = cell 0;
+            let tarjanStack: Cell (List Int) = cell Nil;
+            let dfsStack: Cell (List (Int, List Int)) = cell Nil;
+            let smallSccsRev: Cell (List (List Int)) = cell Nil;
+
+            let start = cell 0;
+            while (@start < n) {
+                let s = @start;
+                if (arrayGet(disc, s) < 0) {
+                    let ci = @nextIdx;
+                    nextIdx <- ci + 1;
+                    arraySet(disc, s, ci);
+                    arraySet(low, s, ci);
+                    arraySet(onStack, s, 1);
+                    tarjanStack <- Cons(s, @tarjanStack);
+                    dfsStack <- Cons((s, arrayGet(adj, s)), Nil);
+                    while (match @dfsStack { Nil -> false, _ -> true }) {
+                        match @dfsStack {
+                            Cons((u, Cons(v, rest)), parentFrames) -> {
+                                dfsStack <- Cons((u, rest), parentFrames);
+                                let dv = arrayGet(disc, v);
+                                if (dv < 0) {
+                                    let vi = @nextIdx;
+                                    nextIdx <- vi + 1;
+                                    arraySet(disc, v, vi);
+                                    arraySet(low, v, vi);
+                                    arraySet(onStack, v, 1);
+                                    tarjanStack <- Cons(v, @tarjanStack);
+                                    dfsStack <- Cons((v, arrayGet(adj, v)), @dfsStack)
+                                } else if (arrayGet(onStack, v) != 0) {
+                                    let lu = arrayGet(low, u);
+                                    if (dv < lu) arraySet(low, u, dv)
+                                }
+                            },
+                            Cons((u, Nil), parentFrames) -> {
+                                dfsStack <- parentFrames;
+                                match parentFrames {
+                                    Cons((p, _), _) -> {
+                                        let lu = arrayGet(low, u);
+                                        let lp = arrayGet(low, p);
+                                        if (lu < lp) arraySet(low, p, lu)
+                                    },
+                                    Nil -> (),
+                                };
+                                if (arrayGet(low, u) == arrayGet(disc, u)) {
+                                    let sccRev: Cell (List Int) = cell Nil;
+                                    let sccSz = cell 0;
+                                    let popping = cell true;
+                                    while (@popping) {
+                                        match @tarjanStack {
+                                            Cons(w, tsRest) -> {
+                                                tarjanStack <- tsRest;
+                                                arraySet(onStack, w, 0);
+                                                sccRev <- Cons(w, @sccRev);
+                                                sccSz <- @sccSz + 1;
+                                                if (w == u) popping <- false
+                                            },
+                                            Nil -> popping <- false,
+                                        }
+                                    };
+                                    if (@sccSz >= 2 && @sccSz <= 6) {
+                                        smallSccsRev <- Cons(@sccRev, @smallSccsRev)
+                                    }
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                };
+                start <- s + 1
+            };
+
+            let foldedAny = cell false;
+            forEach(listRev(@smallSccsRev), sccNodes -> {
+                if (sccTryFoldOneComponent(
+                    sccNodes, fnNamesVec, fns, externs, blockedFns, skipFns,
+                    hasSelfArr, totalCalls, nextBinderId
+                )) {
+                    foldedAny <- true
+                }
+            });
+            if (!@foldedAny) keepGoing <- false
+            else round <- @round + 1
+        }
+    }
+}
