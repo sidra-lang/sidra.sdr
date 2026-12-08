@@ -15,20 +15,53 @@ private def mixedHeaderStruct : List FsTy :=
 #guard fsStructLayout [] 8 [] mixedHeaderStruct == { size := 16, align := 8, overflow := false }
 #guard fsStructFieldOffsetsAux [] 8 [] 0 mixedHeaderStruct == [(0, 1, 1), (2, 2, 2), (4, 4, 4), (8, 8, 8)]
 
--- 2. Mutually recursive non-regular ADTs (`RibA`/`RibB`) terminate cleanly under `checkFsTypeLayouts`
+-- 2. Bidirectional multi-variant ADT layout parity with `src/codegen/ir.sdr`
+private def adtParityReg : FsAdtReg :=
+  [ { name := "Choice", typeParams := [],
+      variants := [[.scalar .int64], [.scalar .int64]] },
+    { name := "Shade", typeParams := [],
+      variants := [[], []] },
+    { name := "Option", typeParams := ["a"],
+      variants := [[], [.tvar "a"]] },
+    { name := "BigSum", typeParams := [],
+      variants := [[.scalar .int64, .scalar .int64], [.scalar .int64, .scalar .int64]] } ]
+
+-- Unboxed 2-payload sum: 24 B (align 8); 20000 x 4096 = 1,875 MiB > 1 GiB -> rejected
+#guard fsTypeLayout adtParityReg 8 [] (.adt "Choice" []) == { size := 24, align := 8, overflow := false }
+#guard (fsTypeLayout adtParityReg 8 [] (.carray 20000 (.carray 4096 (.adt "Choice" [])))).overflow == true
+-- Pure 2-variant nullary enum: 4 B (align 4); 20000 x 8192 = 625 MiB <= 1 GiB -> accepted
+#guard fsTypeLayout adtParityReg 8 [] (.adt "Shade" []) == { size := 4, align := 4, overflow := false }
+#guard fsTypeLayout adtParityReg 8 [] (.carray 20000 (.carray 8192 (.adt "Shade" []))) ==
+  { size := 655360000, align := 4, overflow := false }
+-- Null-niche Option Ptr (8 B) vs tagged Option Int64 (16 B) vs boxed BigSum (> 32 B -> 8 B)
+#guard fsTypeLayout adtParityReg 8 [] (.adt "Option" [.scalar .ptr]) == { size := 8, align := 8, overflow := false }
+#guard fsTypeLayout adtParityReg 8 [] (.adt "Option" [.scalar .int64]) == { size := 16, align := 8, overflow := false }
+#guard fsTypeLayout adtParityReg 8 [] (.adt "BigSum" []) == { size := 8, align := 8, overflow := false }
+
+-- 3. Mutually recursive non-regular ADTs (`RibA`/`RibB`) terminate cleanly under `checkFsTypeLayouts`
+--    and catch sibling-field overflow even when the root type argument (`UInt16`) is valid
 private def mutualNonReg : FsAdtReg :=
-  [ { name := "List", typeParams := ["a"], unboxed := false,
+  [ { name := "List", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
       variants := [[], [.tvar "a", .adt "List" [.tvar "a"]]] },
-    { name := "RibA", typeParams := ["a"], unboxed := false,
+    { name := "RibA", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
       variants := [[.adt "RibB" [.adt "List" [.tvar "a"]], .tvar "a"]] },
-    { name := "RibB", typeParams := ["a"], unboxed := false,
+    { name := "RibB", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
       variants := [[.adt "RibA" [.tvar "a"]]] } ]
 
-#guard checkFsTypeLayouts mutualNonReg 8 [] (.adt "RibA" [.scalar .uint16]) == true
-#guard checkFsTypeLayouts mutualNonReg 8 []
-  (.adt "RibA" [.carray 65536 (.carray 65536 (.scalar .int64))]) == false
+private def mutualNonRegBadSibling : FsAdtReg :=
+  [ { name := "List", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
+      variants := [[], [.tvar "a", .adt "List" [.tvar "a"]]] },
+    { name := "RibA", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
+      variants := [[.adt "RibB" [.adt "List" [.tvar "a"]], .tvar "a"]] },
+    { name := "RibB", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
+      variants := [[.adt "RibA" [.tvar "a"], .carray 65536 (.carray 65536 (.scalar .int64))]] } ]
 
--- 3. VM page alignment across 4/16/64 KiB pages, non-pow2/negative page sizes, and wrap-around
+#guard checkFsTypeLayouts mutualNonReg 8 [] (.adt "RibA" [.scalar .uint16]) == true
+#guard checkFsTypeLayouts mutualNonRegBadSibling 8 [] (.adt "RibA" [.scalar .uint16]) == false
+#guard checkFsTypeLayouts ribbonReg 8 [] (.adt "Ribbon" [.scalar .uint16]) == true
+#guard checkFsTypeLayouts ribbonBadBodyReg 8 [] (.adt "Ribbon" [.scalar .uint16]) == false
+
+-- 4. VM page alignment across 4/16/64 KiB pages, non-pow2/negative page sizes, and wrap-around
 #guard vmAlignReleaseRange 0x1001 0x3FFE 4096 == some (0x2000, 0x2000)
 #guard vmAlignReleaseRange 0x4001 0xBFFE 16384 == some (0x8000, 0x4000)
 #guard vmAlignReleaseRange 0x10000 0x20000 65536 == some (0x10000, 0x20000)
@@ -37,7 +70,7 @@ private def mutualNonReg : FsAdtReg :=
 #guard vmAlignReleaseRange 0xFFFFFFFFFFFFF800 0x1000 4096 == none
 #guard vmAlignReleaseRange 0xFFFFFFFFFFFFF000 0x2000 4096 == none
 
--- 4. Exact saturating `uBudgetMulPct` checks at boundaries & `UINT64_MAX`
+-- 5. Exact saturating `uBudgetMulPct` checks at boundaries & `UINT64_MAX`
 private def u64Max : UInt64 := UInt64.ofNat (2 ^ 64 - 1)
 #guard uBudgetMulPct 0 150 == 0
 #guard uBudgetMulPct u64Max 0 == 0
@@ -46,7 +79,7 @@ private def u64Max : UInt64 := UInt64.ofNat (2 ^ 64 - 1)
 #guard uBudgetMulPct 123456789 50 == 61728394
 #guard uBudgetMulPct (UInt64.ofNat (2 ^ 63)) 200 == u64Max
 
--- 5. Confirm key theorems typecheck directly against the Lean kernel
+-- 6. Confirm key theorems typecheck directly against the Lean kernel
 example : ∀ (base pct : UInt64),
     (uBudgetMulPct base pct).toNat = min (2 ^ 64 - 1) ((base.toNat * pct.toNat) / 100) :=
   uBudgetMulPct_exact

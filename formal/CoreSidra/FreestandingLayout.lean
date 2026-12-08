@@ -225,18 +225,30 @@ inductive FsTy where
   | adt (name : String) (args : List FsTy)
   deriving Repr, BEq
 
-/-- ADT definition registered in the freestanding environment. -/
+/-- ADT definition registered in the freestanding environment, mirroring `AdtInfo`
+    plus escape/recursion flags (`isCStruct`, `isRecursive`, `isInlineCycle`) used by
+    `unboxedAdtSpecRec` / `buildMultiVariantUnboxSpec` in `src/codegen/ir.sdr`. -/
 structure FsAdtDef where
-  name       : String
-  typeParams : List String
-  unboxed    : Bool
-  variants   : List (List FsTy)
+  name          : String
+  typeParams    : List String
+  isCStruct     : Bool := false
+  isRecursive   : Bool := false
+  isInlineCycle : Bool := false
+  variants      : List (List FsTy)
   deriving Repr, BEq
 
 abbrev FsAdtReg := List FsAdtDef
 
 def lookupAdt (reg : FsAdtReg) (name : String) : Option FsAdtDef :=
   reg.find? (fun d => d.name == name)
+
+/-- Whether a `FsTy` still contains an uninstantiated type variable. -/
+def fsTyHasVar : FsTy → Bool
+  | .scalar _ => false
+  | .tvar _ => true
+  | .carray _ elem => fsTyHasVar elem
+  | .tuple elems => elems.any fsTyHasVar
+  | .adt _ args => args.any fsTyHasVar
 
 /-- Substitute type parameters into a `FsTy` (used for polymorphic/non-regular ADTs). -/
 def substFsTy (env : List (String × FsTy)) : FsTy → FsTy
@@ -314,9 +326,78 @@ structure LayoutResult where
   overflow : Bool
   deriving Repr, BEq, DecidableEq
 
+/-- Exact single-constructor unbox size limit (`src/codegen/ir.sdr:402`). -/
+def maxStructUnboxBytes (isRecursive : Bool) : Nat :=
+  if isRecursive then 16 else 64
+
+/-- Exact multi-variant unbox size limit (`src/codegen/ir.sdr:427`). -/
+def maxSumUnboxBytes (isRecursive : Bool) (payloadVars : Nat) : Nat :=
+  if isRecursive then 16 else if payloadVars == 1 then 48 else 32
+
 /- Well-founded executable freestanding layout calculator (NO fuel, NO `partial`),
-   mirroring `typeSizeAndAlignRec` & `structSizeAndAlignRec` in `src/codegen/ir.sdr`. -/
+   mirroring `typeSizeAndAlignRec`, `structSizeAndAlignRec`, `unboxedAdtSpecRec`,
+   `buildNullNicheSpec`, and `buildMultiVariantUnboxSpec` in `src/codegen/ir.sdr`. -/
 mutual
+def fsIsNullNiche (reg : FsAdtReg) (visiting : List String) (env : List (String × FsTy))
+    (v0 v1 : List FsTy) (vrest : List (List FsTy)) : Bool :=
+  if vrest.isEmpty then
+    match v0, v1 with
+    | [], [ft] | [ft], [] =>
+      let inner := substFsTy env ft
+      if fsTyHasVar inner then false
+      else match inner with
+        | .scalar .ptr => true
+        | .adt inm iargs => !fsAdtIsUnboxed reg visiting inm iargs
+        | _ => false
+    | _, _ => false
+  else false
+termination_by (unvisitedCount reg visiting, 1)
+
+def fsAdtIsUnboxed (reg : FsAdtReg) (visiting : List String) (name : String) (args : List FsTy) : Bool :=
+  if hnot : visiting.contains name = false then
+    match hlu : lookupAdt reg name with
+    | none => false
+    | some d =>
+      if d.isInlineCycle then false
+      else
+        let env := d.typeParams.zip args
+        match d.variants with
+        | [] => false
+        | [fields] =>
+          if fields.isEmpty then false
+          else
+            let instFields := fields.map (substFsTy env)
+            if instFields.any fsTyHasVar then false
+            else
+              have _ : unvisitedCount reg (name :: visiting) < unvisitedCount reg visiting := by
+                rcases lookupAdt_mem hlu with ⟨hmem, hnm⟩
+                rw [← hnm]
+                exact unvisitedCount_cons_lt hmem (by simpa [hnm] using hnot)
+              let sz64 := fsStructLayout reg 8 (name :: visiting) instFields
+              d.isCStruct || (!sz64.overflow && decide (0 < sz64.size) && decide (sz64.size ≤ maxStructUnboxBytes d.isRecursive))
+        | v0 :: v1 :: vrest =>
+          let nVars := 2 + vrest.length
+          if d.isCStruct || nVars > 256 then false
+          else
+            have _ : unvisitedCount reg (name :: visiting) < unvisitedCount reg visiting := by
+              rcases lookupAdt_mem hlu with ⟨hmem, hnm⟩
+              rw [← hnm]
+              exact unvisitedCount_cons_lt hmem (by simpa [hnm] using hnot)
+            -- Check null-niche optimization for 2-variant ADTs (`Option Ptr` / `Option BoxedAdt`)
+            if fsIsNullNiche reg (name :: visiting) env v0 v1 vrest then true
+            else
+              let instVars := (v0 :: v1 :: vrest).map (fun fs => fs.map (substFsTy env))
+              if instVars.any (fun fs => fs.any fsTyHasVar) then false
+              else
+                let pv := (instVars.filter (fun fs => !fs.isEmpty)).length
+                if pv == 0 || nVars ≤ 4 then
+                  let flatFields := FsTy.scalar .int32 :: instVars.flatten
+                  let sz64 := fsStructLayout reg 8 (name :: visiting) flatFields
+                  !sz64.overflow && decide (0 < sz64.size) && decide (sz64.size ≤ maxSumUnboxBytes d.isRecursive pv)
+                else false
+  else false
+termination_by (unvisitedCount reg visiting, 0)
+
 def fsTypeLayout (reg : FsAdtReg) (ptrSize : Nat) (visiting : List String) : FsTy → LayoutResult
   | .scalar s =>
     let (sz, al) := fsScalarLayout ptrSize s
@@ -338,20 +419,53 @@ def fsTypeLayout (reg : FsAdtReg) (ptrSize : Nat) (visiting : List String) : FsT
   | .adt name args =>
     if hnot : visiting.contains name = false then
       match hlu : lookupAdt reg name with
-      | some d =>
-        if d.unboxed then
-          match d.variants with
-          | [fields] =>
-            let env := d.typeParams.zip args
-            let instFields := fields.map (substFsTy env)
-            have _ : unvisitedCount reg (name :: visiting) < unvisitedCount reg visiting := by
-              rcases lookupAdt_mem hlu with ⟨hmem, hnm⟩
-              rw [← hnm]
-              exact unvisitedCount_cons_lt hmem (by simpa [hnm] using hnot)
-            fsStructLayout reg ptrSize (name :: visiting) instFields
-          | _ => { size := ptrSize, align := ptrSize, overflow := false }
-        else { size := ptrSize, align := ptrSize, overflow := false }
       | none => { size := ptrSize, align := ptrSize, overflow := false }
+      | some d =>
+        if d.isInlineCycle then { size := ptrSize, align := ptrSize, overflow := false }
+        else
+          let env := d.typeParams.zip args
+          match d.variants with
+          | [] => { size := ptrSize, align := ptrSize, overflow := false }
+          | [fields] =>
+            if fields.isEmpty then { size := ptrSize, align := ptrSize, overflow := false }
+            else
+              let instFields := fields.map (substFsTy env)
+              if instFields.any fsTyHasVar then { size := ptrSize, align := ptrSize, overflow := false }
+              else
+                have _ : unvisitedCount reg (name :: visiting) < unvisitedCount reg visiting := by
+                  rcases lookupAdt_mem hlu with ⟨hmem, hnm⟩
+                  rw [← hnm]
+                  exact unvisitedCount_cons_lt hmem (by simpa [hnm] using hnot)
+                let sz64 := fsStructLayout reg 8 (name :: visiting) instFields
+                if d.isCStruct || (!sz64.overflow && decide (0 < sz64.size) && decide (sz64.size ≤ maxStructUnboxBytes d.isRecursive)) then
+                  fsStructLayout reg ptrSize (name :: visiting) instFields
+                else { size := ptrSize, align := ptrSize, overflow := false }
+          | v0 :: v1 :: vrest =>
+            let nVars := 2 + vrest.length
+            if d.isCStruct || nVars > 256 then
+              { size := ptrSize, align := ptrSize, overflow := false }
+            else
+              have _ : unvisitedCount reg (name :: visiting) < unvisitedCount reg visiting := by
+                rcases lookupAdt_mem hlu with ⟨hmem, hnm⟩
+                rw [← hnm]
+                exact unvisitedCount_cons_lt hmem (by simpa [hnm] using hnot)
+              -- Null-niche optimization: 2-variant ADT with one nullary and one nullable-pointer variant
+              -- stores the inner pointer directly (`(ptrSize, ptrSize)`).
+              if fsIsNullNiche reg (name :: visiting) env v0 v1 vrest then
+                { size := ptrSize, align := ptrSize, overflow := false }
+              else
+                let instVars := (v0 :: v1 :: vrest).map (fun fs => fs.map (substFsTy env))
+                if instVars.any (fun fs => fs.any fsTyHasVar) then
+                  { size := ptrSize, align := ptrSize, overflow := false }
+                else
+                  let pv := (instVars.filter (fun fs => !fs.isEmpty)).length
+                  if pv == 0 || nVars ≤ 4 then
+                    let flatFields := FsTy.scalar .int32 :: instVars.flatten
+                    let sz64 := fsStructLayout reg 8 (name :: visiting) flatFields
+                    if !sz64.overflow && decide (0 < sz64.size) && decide (sz64.size ≤ maxSumUnboxBytes d.isRecursive pv) then
+                      fsStructLayout reg ptrSize (name :: visiting) flatFields
+                    else { size := ptrSize, align := ptrSize, overflow := false }
+                  else { size := ptrSize, align := ptrSize, overflow := false }
     else { size := ptrSize, align := ptrSize, overflow := false }
 termination_by ty => (unvisitedCount reg visiting, sizeOf ty * 3)
 
@@ -435,32 +549,52 @@ theorem fsTypeLayout_sound (reg : FsAdtReg) {ptrSize : Nat} (hptr : ptrSize = 4 
     exact fsStructLayout_sound reg hptr visiting elems
   | adt name args =>
     rw [fsTypeLayout]
+    have hboxed : IsPow2 ptrSize ∧ (false = false → ptrSize ∣ ptrSize ∧ ptrSize ≤ maxFreestandingBytes) := by
+      rcases hptr with rfl | rfl
+      · exact ⟨isPow2_four, fun _ => ⟨Nat.dvd_refl 4, by decide⟩⟩
+      · exact ⟨isPow2_eight, fun _ => ⟨Nat.dvd_refl 8, by decide⟩⟩
     split
     · rename_i hnot
       split
+      · exact hboxed
       · rename_i d hlu
         dsimp only
         split
+        · exact hboxed
         · split
-          · rename_i fields hvars
-            have _ : unvisitedCount reg (name :: visiting) < unvisitedCount reg visiting := by
-              rcases lookupAdt_mem hlu with ⟨hmem, hnm⟩
-              rw [← hnm]
-              exact unvisitedCount_cons_lt hmem (by simpa [hnm] using hnot)
-            exact fsStructLayout_sound reg hptr (name :: visiting)
-              (fields.map (substFsTy (d.typeParams.zip args)))
-          · rcases hptr with rfl | rfl
-            · exact ⟨isPow2_four, fun _ => ⟨Nat.dvd_refl 4, by decide⟩⟩
-            · exact ⟨isPow2_eight, fun _ => ⟨Nat.dvd_refl 8, by decide⟩⟩
-        · rcases hptr with rfl | rfl
-          · exact ⟨isPow2_four, fun _ => ⟨Nat.dvd_refl 4, by decide⟩⟩
-          · exact ⟨isPow2_eight, fun _ => ⟨Nat.dvd_refl 8, by decide⟩⟩
-      · rcases hptr with rfl | rfl
-        · exact ⟨isPow2_four, fun _ => ⟨Nat.dvd_refl 4, by decide⟩⟩
-        · exact ⟨isPow2_eight, fun _ => ⟨Nat.dvd_refl 8, by decide⟩⟩
-    · rcases hptr with rfl | rfl
-      · exact ⟨isPow2_four, fun _ => ⟨Nat.dvd_refl 4, by decide⟩⟩
-      · exact ⟨isPow2_eight, fun _ => ⟨Nat.dvd_refl 8, by decide⟩⟩
+          · exact hboxed
+          · rename_i fields _
+            split
+            · exact hboxed
+            · split
+              · exact hboxed
+              · have _ : unvisitedCount reg (name :: visiting) < unvisitedCount reg visiting := by
+                  rcases lookupAdt_mem hlu with ⟨hmem, hnm⟩
+                  rw [← hnm]
+                  exact unvisitedCount_cons_lt hmem (by simpa [hnm] using hnot)
+                split
+                · exact fsStructLayout_sound reg hptr (name :: visiting)
+                    (fields.map (substFsTy (d.typeParams.zip args)))
+                · exact hboxed
+          · rename_i v0 v1 vrest _
+            split
+            · exact hboxed
+            · have _ : unvisitedCount reg (name :: visiting) < unvisitedCount reg visiting := by
+                rcases lookupAdt_mem hlu with ⟨hmem, hnm⟩
+                rw [← hnm]
+                exact unvisitedCount_cons_lt hmem (by simpa [hnm] using hnot)
+              split
+              · exact hboxed
+              · split
+                · exact hboxed
+                · split
+                  · split
+                    · exact fsStructLayout_sound reg hptr (name :: visiting)
+                        (FsTy.scalar .int32 ::
+                          ((v0 :: v1 :: vrest).map (fun fs => fs.map (substFsTy (d.typeParams.zip args)))).flatten)
+                    · exact hboxed
+                  · exact hboxed
+    · exact hboxed
 termination_by (unvisitedCount reg visiting, sizeOf ty * 3)
 
 theorem fsStructLayoutAux_align_pow2 (reg : FsAdtReg) {ptrSize : Nat}
@@ -765,8 +899,10 @@ theorem fsStructLayout_field_invariants (reg : FsAdtReg) {ptrSize : Nat}
 /- Executable freestanding layout validator mirroring `checkFreestandingTypeLayoutsRec`
    in `src/codegen/ir.sdr`. Tracks active ADT constructor names in `visitingAdts` so
    non-regular recursive ADTs (e.g. `Ribbon a -> Ribbon (List a)`) always terminate
-   without fuel, returning `true` iff every reachable concrete `CArray`/aggregate layout
-   is valid and within 1 GiB. -/
+   without fuel by expanding each ADT constructor at most once along any recursion path.
+   Returns `true` iff every concrete `CArray`/aggregate layout encountered during this
+   bounded constructor-guarded traversal (matching `checkFreestandingTypeLayoutsRec`) is
+   valid and within 1 GiB. -/
 mutual
 def checkFsTypeLayouts (reg : FsAdtReg) (ptrSize : Nat) (visitingAdts : List String) : FsTy → Bool
   | .scalar _ => true
@@ -1328,22 +1464,30 @@ theorem carray_1gib_overflow_counterexample :
   · rw [fsTypeLayout]; simp [h1, alignUp, maxCArrayLen, maxFreestandingBytes]
 
 /-- Counterexample 2: Non-regular recursive ADT `Ribbon a = Ribbon (List a)` terminates cleanly
-    under `checkFsTypeLayouts` and catches an overflowing `CArray` nested inside a sibling field. -/
+    under `checkFsTypeLayouts`, AND when a sibling field inside `Ribbon`'s constructor body
+    carries an overflowing `CArray` (while the root type argument `UInt16` itself is valid so
+    `argsOk` alone is `true`), body traversal still rejects it. -/
 def ribbonReg : FsAdtReg :=
-  [ { name := "List", typeParams := ["a"], unboxed := false,
+  [ { name := "List", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
       variants := [[], [.tvar "a", .adt "List" [.tvar "a"]]] },
-    { name := "Ribbon", typeParams := ["a"], unboxed := false,
+    { name := "Ribbon", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
       variants := [[.adt "Ribbon" [.adt "List" [.tvar "a"]], .tvar "a"]] } ]
 
-theorem nonregular_ribbon_terminates_and_catches_overflow :
+def ribbonBadBodyReg : FsAdtReg :=
+  [ { name := "List", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
+      variants := [[], [.tvar "a", .adt "List" [.tvar "a"]]] },
+    { name := "Ribbon", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
+      variants := [[.adt "Ribbon" [.adt "List" [.tvar "a"]], .tvar "a",
+                    .carray 65536 (.carray 65536 (.scalar .int64))]] } ]
+
+theorem nonregular_ribbon_terminates_and_catches_sibling_overflow :
     checkFsTypeLayouts ribbonReg 8 [] (.adt "Ribbon" [.scalar .uint16]) = true ∧
-    checkFsTypeLayouts ribbonReg 8 []
-      (.adt "Ribbon" [.carray 65536 (.carray 65536 (.scalar .int64))]) = false := by
+    checkFsTypeLayouts ribbonBadBodyReg 8 [] (.adt "Ribbon" [.scalar .uint16]) = false := by
   have hluRib : lookupAdt ribbonReg "Ribbon" =
-      some { name := "Ribbon", typeParams := ["a"], unboxed := false,
+      some { name := "Ribbon", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
              variants := [[.adt "Ribbon" [.adt "List" [.tvar "a"]], .tvar "a"]] } := rfl
   have hluList : lookupAdt ribbonReg "List" =
-      some { name := "List", typeParams := ["a"], unboxed := false,
+      some { name := "List", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
              variants := [[], [.tvar "a", .adt "List" [.tvar "a"]]] } := rfl
   have hBoxed : ∀ (vis : List String) (nm : String) (args : List FsTy),
       (nm = "Ribbon" ∨ nm = "List") →
@@ -1352,12 +1496,12 @@ theorem nonregular_ribbon_terminates_and_catches_overflow :
     rw [fsTypeLayout]
     rcases hnm with rfl | rfl <;> split
     · split
-      · rename_i d hlu; rw [hluRib] at hlu; cases hlu; rfl
       · rfl
+      · rename_i d hlu; rw [hluRib] at hlu; cases hlu; rfl
     · rfl
     · split
-      · rename_i d hlu; rw [hluList] at hlu; cases hlu; rfl
       · rfl
+      · rename_i d hlu; rw [hluList] at hlu; cases hlu; rfl
     · rfl
   constructor
   · rw [checkFsTypeLayouts, hBoxed [] "Ribbon" _ (Or.inl rfl)]
@@ -1407,20 +1551,93 @@ theorem nonregular_ribbon_terminates_and_catches_overflow :
           · rfl
       · rfl
     · rfl
-  · have h1 : fsTypeLayout ribbonReg 8 [] (.scalar .int64) = { size := 8, align := 8, overflow := false } := by
+  · have hluRibBad : lookupAdt ribbonBadBodyReg "Ribbon" =
+        some { name := "Ribbon", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
+               variants := [[.adt "Ribbon" [.adt "List" [.tvar "a"]], .tvar "a",
+                             .carray 65536 (.carray 65536 (.scalar .int64))]] } := rfl
+    have h1 : fsTypeLayout ribbonBadBodyReg 8 ["Ribbon"] (.scalar .int64) =
+        { size := 8, align := 8, overflow := false } := by
       rw [fsTypeLayout]; rfl
-    have h2 : fsTypeLayout ribbonReg 8 [] (.carray 65536 (.scalar .int64)) =
+    have h2 : fsTypeLayout ribbonBadBodyReg 8 ["Ribbon"] (.carray 65536 (.scalar .int64)) =
         { size := 524288, align := 8, overflow := false } := by
       rw [fsTypeLayout]; simp [h1, alignUp, maxCArrayLen, maxFreestandingBytes]
-    have h3 : (fsTypeLayout ribbonReg 8 [] (.carray 65536 (.carray 65536 (.scalar .int64)))).overflow = true := by
+    have h3 : (fsTypeLayout ribbonBadBodyReg 8 ["Ribbon"]
+        (.carray 65536 (.carray 65536 (.scalar .int64)))).overflow = true := by
       rw [fsTypeLayout]; simp [h2, alignUp, maxCArrayLen, maxFreestandingBytes]
+    have hBadField : checkFsTypeLayouts ribbonBadBodyReg 8 ["Ribbon"]
+        (.carray 65536 (.carray 65536 (.scalar .int64))) = false := by
+      rw [checkFsTypeLayouts]; simp [h3]
     rw [checkFsTypeLayouts]
-    simp only [checkFsTypeLayoutsList, checkFsTypeLayouts, h3, Bool.not_true, Bool.false_and]
+    simp only [checkFsTypeLayoutsList, checkFsTypeLayouts, List.contains_nil, Bool.true_and]
     split
-    · split <;> simp
-    · rfl
+    · split
+      · rename_i d hlu
+        rw [hluRibBad] at hlu; cases hlu
+        have hsubBad :
+            List.map (substFsTy (["a"].zip [FsTy.scalar FsScalar.uint16]))
+              [[FsTy.adt "Ribbon" [FsTy.adt "List" [FsTy.tvar "a"]], FsTy.tvar "a",
+                FsTy.carray 65536 (FsTy.carray 65536 (FsTy.scalar FsScalar.int64))]].flatten =
+            [.adt "Ribbon" [.adt "List" [.scalar .uint16]], .scalar .uint16,
+             .carray 65536 (.carray 65536 (.scalar .int64))] := by
+          simp [substFsTy]
+        dsimp only
+        rw [hsubBad, checkFsTypeLayoutsList, checkFsTypeLayoutsList, checkFsTypeLayoutsList, hBadField]
+        simp
+      · rename_i hnone; rw [hluRibBad] at hnone; cases hnone
+    · rename_i hfalse; exact False.elim (hfalse trivial)
 
-/-- Counterexample 3: Near-`UINT64_MAX` wrap-around is safely rejected by `vmAlignReleaseRange`
+/-- Counterexample 3: Bidirectional multi-variant ADT layout parity with `src/codegen/ir.sdr`:
+    - `Choice { First(Int64), Second(Int64) }` is an unboxed tagged sum of 24 B (align 8), so
+      `CArray 20000 (CArray 4096 Choice)` (1,875 MiB) overflows the 1 GiB cap.
+    - `Shade { Dark, Light }` is a pure nullary enum of 4 B (align 4), so
+      `CArray 20000 (CArray 8192 Shade)` (625 MiB) is accepted. -/
+def multiVariantReg : FsAdtReg :=
+  [ { name := "Choice", typeParams := [],
+      variants := [[.scalar .int64], [.scalar .int64]] },
+    { name := "Shade", typeParams := [],
+      variants := [[], []] } ]
+
+theorem multivariant_bidirectional_1gib_parity :
+    fsTypeLayout multiVariantReg 8 [] (.adt "Choice" []) = { size := 24, align := 8, overflow := false } ∧
+    (fsTypeLayout multiVariantReg 8 [] (.carray 20000 (.carray 4096 (.adt "Choice" [])))).overflow = true ∧
+    fsTypeLayout multiVariantReg 8 [] (.adt "Shade" []) = { size := 4, align := 4, overflow := false } ∧
+    fsTypeLayout multiVariantReg 8 [] (.carray 20000 (.carray 8192 (.adt "Shade" []))) =
+      { size := 655360000, align := 4, overflow := false } := by
+  have hChoice : fsTypeLayout multiVariantReg 8 [] (.adt "Choice" []) =
+      { size := 24, align := 8, overflow := false } := by
+    have hlu : lookupAdt multiVariantReg "Choice" =
+        some { name := "Choice", typeParams := [], variants := [[.scalar .int64], [.scalar .int64]] } := rfl
+    rw [fsTypeLayout]
+    split
+    · split
+      · rename_i hnone; rw [hlu] at hnone; cases hnone
+      · rename_i d hd; rw [hlu] at hd; cases hd
+        simp [fsStructLayout, fsStructLayoutAux, fsTypeLayout, fsIsNullNiche, fsScalarLayout,
+              fsTyHasVar, substFsTy, alignUp, maxFreestandingBytes, maxSumUnboxBytes]
+    · rename_i hfalse; exact False.elim (hfalse rfl)
+  have hShade : fsTypeLayout multiVariantReg 8 [] (.adt "Shade" []) =
+      { size := 4, align := 4, overflow := false } := by
+    have hlu : lookupAdt multiVariantReg "Shade" =
+        some { name := "Shade", typeParams := [], variants := [[], []] } := rfl
+    rw [fsTypeLayout]
+    split
+    · split
+      · rename_i hnone; rw [hlu] at hnone; cases hnone
+      · rename_i d hd; rw [hlu] at hd; cases hd
+        simp [fsStructLayout, fsStructLayoutAux, fsTypeLayout, fsIsNullNiche, fsScalarLayout,
+              alignUp, maxFreestandingBytes, maxSumUnboxBytes]
+    · rename_i hfalse; exact False.elim (hfalse rfl)
+  have hChoiceInner : fsTypeLayout multiVariantReg 8 [] (.carray 4096 (.adt "Choice" [])) =
+      { size := 98304, align := 8, overflow := false } := by
+    rw [fsTypeLayout]; simp [hChoice, alignUp, maxCArrayLen, maxFreestandingBytes]
+  have hShadeInner : fsTypeLayout multiVariantReg 8 [] (.carray 8192 (.adt "Shade" [])) =
+      { size := 32768, align := 4, overflow := false } := by
+    rw [fsTypeLayout]; simp [hShade, alignUp, maxCArrayLen, maxFreestandingBytes]
+  refine ⟨hChoice, ?_, hShade, ?_⟩
+  · rw [fsTypeLayout]; simp [hChoiceInner, alignUp, maxCArrayLen, maxFreestandingBytes]
+  · rw [fsTypeLayout]; simp [hShadeInner, alignUp, maxCArrayLen, maxFreestandingBytes]
+
+/-- Counterexample 4: Near-`UINT64_MAX` wrap-around is safely rejected by `vmAlignReleaseRange`
     (even though naive unguarded `rawStart + (ps - 1)` wraps to `0x7FF`), while a valid
     unaligned `[0x1001, 0x4FFF)` span with 4 KiB pages releases the exact maximal `[0x2000, 0x4000)`. -/
 theorem vm_align_wraparound_counterexample :

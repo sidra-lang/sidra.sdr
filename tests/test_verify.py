@@ -4402,6 +4402,38 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
         )
         assert r_brem.returncode != 0, f"expected unguarded __rtURem to fail div_by_zero:\n{r_brem.stdout}\n{r_brem.stderr}"
 
+        # Negative (R1 P1 regression): unverified helper wrapping __rtUDiv/__rtURem must NOT unfold
+        # into SMT-LIB2 total `bvudiv(x, 0) = -1` / `bvurem(x, 0) = x` and falsely prove caller postconditions
+        bad_helper_div = Path(td) / "fs_bad_helper_udiv.sdr"
+        bad_helper_div.write_text(
+            "def quotient(x: Int, d: Int): Int = __rtUDiv(x, d)\n"
+            "pub verified def caller(x: Int): Int\n"
+            "    ensures r -> r == -1\n"
+            "= quotient(x, 0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bhdiv = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_helper_div)],
+            capture_output=True, text=True,
+        )
+        assert r_bhdiv.returncode != 0, f"expected unverified __rtUDiv helper not to prove r == -1:\n{r_bhdiv.stdout}\n{r_bhdiv.stderr}"
+
+        bad_helper_rem = Path(td) / "fs_bad_helper_urem.sdr"
+        bad_helper_rem.write_text(
+            "def remHelper(x: Int, d: Int): Int = __rtURem(x, d)\n"
+            "pub verified def caller(x: Int): Int\n"
+            "    ensures r -> r == x\n"
+            "= remHelper(x, 0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bhrem = subprocess.run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_helper_rem)],
+            capture_output=True, text=True,
+        )
+        assert r_bhrem.returncode != 0, f"expected unverified __rtURem helper not to prove r == x:\n{r_bhrem.stdout}\n{r_bhrem.stderr}"
+
         # Negative: signed confusion (__rtULt(-1, 0) must be false, NOT true)
         bad_cmp = Path(td) / "fs_bad_ucmp.sdr"
         bad_cmp.write_text(
