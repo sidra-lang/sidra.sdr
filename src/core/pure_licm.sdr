@@ -21,11 +21,12 @@ use std.str.{intToStr}
 use sys.env.getEnv
 use sys.io.eprintLn
 use diag.diagGetFile
-use builtins.{isFreestandingMode, isPureRuntimeMathIntrinsic}
+use builtins.{isFreestandingMode, isPureRuntimeMathIntrinsic, isMutableAllocCallee}
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     Scheme, ScmMono, schemeBody, typeToString, listContainsStr, addUniqueStr,
     assocLookup, patBoundNames,
+    Pattern, PatLit, PatTuple, PatCtor, PatStruct,
     Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
@@ -207,8 +208,8 @@ def isTotalPureIntrinsicName(name: String): Bool =
     || name == "intToFloat" || name == "floatToF32" || name == "f32ToFloat"
     || name == "intToF32" || name == "floatToBits64" || name == "bits64ToFloat"
     || name == "f32ToBits32" || name == "bits32ToF32"
-    || name == "mathAbs" || name == "mathFloor" || name == "mathCeil" || name == "mathFma"
-    || name == "mathAbsF32" || name == "mathFloorF32" || name == "mathCeilF32" || name == "mathFmaF32"
+    || name == "mathAbs" || name == "mathFloor" || name == "mathCeil"
+    || name == "mathAbsF32" || name == "mathFloorF32" || name == "mathCeilF32"
     || name == "__simdSplat" || name == "__simdIota" || name == "__simdExtract" || name == "__simdReplace"
     || name == "__simdUnary" || name == "__simdShift" || name == "__simdFma" || name == "__simdCmp"
     || name == "__simdReduce" || name == "__simdPermute" || name == "__simdConvert" || name == "__simdCombine"
@@ -216,17 +217,11 @@ def isTotalPureIntrinsicName(name: String): Bool =
 def isReadOnlyPureIntrinsicName(name: String): Bool =
     name == "immArrayGet" || name == "strByteAt" || name == "strSlice" || name == "strConcat"
     || name == "floatToInt" || name == "floatToI32" || name == "floatToI64" || name == "f32ToInt"
-    || name == "__floatToStr"
-    || name == "mathExp" || name == "mathLog" || name == "mathSqrt" || name == "mathSin"
-    || name == "mathCos" || name == "mathTanh" || name == "mathPow"
-    || name == "mathExpF32" || name == "mathLogF32" || name == "mathSqrtF32" || name == "mathSinF32"
-    || name == "mathCosF32" || name == "mathTanhF32" || name == "mathPowF32"
-    || name == "__mathAcos" || name == "__mathAtan2" || name == "__mathAcosF32" || name == "__mathAtan2F32"
     || name == "__simdBin"
 
 def isPureStdlibFormatter(name: String, fd: FunDef): Bool =
     (name == "std.str.intToStr" || name == "std.str.i32ToStr" || name == "std.str.i64ToStr"
-        || name == "std.str.floatToStr" || name == "std.str.boolToStr")
+        || name == "std.str.boolToStr")
     && match diagGetFile(fd.fnSpan.fileId) {
         Some(sf) -> sf.sfIsBuiltinStdlib,
         None -> false,
@@ -259,6 +254,48 @@ def classifyDirectCalleeIntrinsic(
 // ============================================================================
 // Interprocedural Function Purity Analysis (Tarjan SCC, Cycle-Safe)
 // ============================================================================
+
+def patHasStrLit(pat: Pattern): Bool = match pat {
+    PatLit(LitStr(_)) -> true,
+    PatTuple(ps) -> any(ps, patHasStrLit),
+    PatCtor(_, ps) -> any(ps, patHasStrLit),
+    PatStruct(_, fs) -> any(fs, entry -> { let (_, sub, _, _) = entry; patHasStrLit(sub) }),
+    _ -> false,
+}
+
+def isHeapAllocBuiltinName(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    isCellNewName(nm, fns, externs)
+    || (!isShadowedBuiltin(nm, fns, externs) && (
+        nm == "strConcat" || nm == "strSlice" || nm == "__floatToStr" || isMutableAllocCallee(nm)
+    ))
+
+def termLocallyAllocates(tm: TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool = match tm.tnode {
+    TmMakeData(_, _, Cons(_, _), _, _) -> true,
+    TmTuple(Cons(_, _)) -> true,
+    TmMakeCls(_, _, _) -> true,
+    TmBin(OpAdd, l, r) ->
+        (match schemeBody(tm.tscm) { TyCon("String") -> true, _ -> false })
+        || termLocallyAllocates(l, fns, externs)
+        || termLocallyAllocates(r, fns, externs),
+    TmMatch(s, arms) -> {
+        let sAlloc = match s.tnode {
+            TmTuple(es) -> any(es, e -> termLocallyAllocates(e, fns, externs)),
+            _ -> termLocallyAllocates(s, fns, externs),
+        };
+        sAlloc || any(arms, (a: CoreArm) ->
+            (match a.caGuard { Some(g) -> termLocallyAllocates(g, fns, externs), None -> false })
+            || termLocallyAllocates(a.caBody, fns, externs)
+        )
+    },
+    TmApplyDir(vd, args) ->
+        isHeapAllocBuiltinName(vd.vname, fns, externs)
+        || match mapGet(fns, vd.vname) {
+            Some(fd) -> isPureStdlibFormatter(vd.vname, fd),
+            None -> false,
+        }
+        || any(args, a -> termLocallyAllocates(a, fns, externs)),
+    _ -> anyChild(tm, c -> termLocallyAllocates(c, fns, externs)),
+}
 
 def isStringCmpOp(op: BinOp): Bool = match op {
     OpEq -> true, OpNe -> true, OpLt -> true, OpLe -> true, OpGt -> true, OpGe -> true,
@@ -357,21 +394,23 @@ def analyzeFnLocalBody(
                         joinPurity(pVal, pBody)
                     },
             },
-        TmMatch(s, arms) -> {
-            let ps = analyzeFnLocalBody(s, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-            foldl(arms, ps, (acc, arm: CoreArm) -> {
-                let pvs = patBoundNames(arm.caPat, Nil);
-                if (any(pvs, pv -> listContainsStr(localCells, pv))) Impure
-                else {
-                    let pg = match arm.caGuard {
-                        Some(g) -> analyzeFnLocalBody(g, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut),
-                        None -> PureTotal,
-                    };
-                    let pb = analyzeFnLocalBody(arm.caBody, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-                    joinPurity(acc, joinPurity(pg, pb))
-                }
-            })
-        },
+        TmMatch(s, arms) ->
+            if (!strCmpPure && any(arms, (arm: CoreArm) -> patHasStrLit(arm.caPat))) Impure
+            else {
+                let ps = analyzeFnLocalBody(s, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+                foldl(arms, ps, (acc, arm: CoreArm) -> {
+                    let pvs = patBoundNames(arm.caPat, Nil);
+                    if (any(pvs, pv -> listContainsStr(localCells, pv))) Impure
+                    else {
+                        let pg = match arm.caGuard {
+                            Some(g) -> analyzeFnLocalBody(g, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut),
+                            None -> PureTotal,
+                        };
+                        let pb = analyzeFnLocalBody(arm.caBody, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+                        joinPurity(acc, joinPurity(pg, pb))
+                    }
+                })
+            },
         TmApplyDir(vd, args) ->
             if (isCellGetName(vd.vname, fns, externs)) {
                 match args {
@@ -444,6 +483,11 @@ def computeFnLocalPurity(
     }
 }
 
+data FnPuritySummary {
+    fpsPurity: Map String Purity,
+    fpsAllocates: Map String Bool,
+}
+
 def computeAllFnPurity(
     fns: Map String FunDef,
     fnNames: List String,
@@ -451,8 +495,9 @@ def computeAllFnPurity(
     adtReg: Map String AdtInfo,
     tyCache: Map String Bool,
     strCmpPure: Bool
-): Map String Purity = {
+): FnPuritySummary = {
     let fnPurity: Map String Purity = mapWithCapacity(listLen(fnNames) + 16);
+    let fnAllocates: Map String Bool = mapWithCapacity(listLen(fnNames) + 16);
     let fnNamesVec: Vec String = vecNew();
     let fnIdMap: Map String Int = mapWithCapacity(listLen(fnNames) + 16);
 
@@ -472,6 +517,7 @@ def computeAllFnPurity(
     let n = vecLen(fnNamesVec);
     if (n > 0) {
         let localPurityArr: MutArray Purity = arrayNew(n, Impure);
+        let localAllocArr: MutArray Bool = arrayNew(n, true);
         let adj: MutArray (List Int) = arrayNew(n, Nil);
         let hasSelfArr: MutArray Int = arrayNew(n, 0);
 
@@ -483,6 +529,7 @@ def computeAllFnPurity(
                 Some(fd) -> {
                     let (lp, callees) = computeFnLocalPurity(fd, fns, externs, adtReg, tyCache, strCmpPure);
                     arraySet(localPurityArr, idx, lp);
+                    arraySet(localAllocArr, idx, !purityIsPure(lp) || termLocallyAllocates(fd.fnBody, fns, externs));
                     if (purityIsPure(lp)) {
                         let edgeRev: Cell (List Int) = cell Nil;
                         let badEdge = cell false;
@@ -494,6 +541,7 @@ def computeAllFnPurity(
                         });
                         if (@badEdge) {
                             arraySet(localPurityArr, idx, Impure);
+                            arraySet(localAllocArr, idx, true);
                             arraySet(adj, idx, Nil)
                         } else {
                             arraySet(adj, idx, listRev(@edgeRev))
@@ -522,8 +570,10 @@ def computeAllFnPurity(
                 _ -> false,
             };
             let agg = cell (if (isRec) PureReadOnly else PureTotal);
+            let allocAcc = cell false;
             forEach(sccNodes, u -> {
                 agg <- joinPurity(@agg, arrayGet(localPurityArr, u));
+                if (arrayGet(localAllocArr, u)) allocAcc <- true;
                 forEach(arrayGet(adj, u), v ->
                     if (!mapContains(sccSet, v)) {
                         let vName = vecGetOr(fnNamesVec, v, "");
@@ -531,12 +581,22 @@ def computeAllFnPurity(
                             Some(p) -> p,
                             None -> Impure,
                         };
-                        agg <- joinPurity(@agg, vp)
+                        agg <- joinPurity(@agg, vp);
+                        let va = match mapGet(fnAllocates, vName) {
+                            Some(b) -> b,
+                            None -> true,
+                        };
+                        if (va) allocAcc <- true
                     }
                 )
             });
             let finalP = @agg;
-            forEach(sccNodes, u -> mapInsert(fnPurity, vecGetOr(fnNamesVec, u, ""), finalP))
+            let finalAlloc = @allocAcc || !purityIsPure(finalP);
+            forEach(sccNodes, u -> {
+                let uName = vecGetOr(fnNamesVec, u, "");
+                mapInsert(fnPurity, uName, finalP);
+                mapInsert(fnAllocates, uName, finalAlloc)
+            })
         };
 
         let start = cell 0;
@@ -602,7 +662,7 @@ def computeAllFnPurity(
             start <- s + 1
         }
     };
-    fnPurity
+    FnPuritySummary { fpsPurity: fnPurity, fpsAllocates: fnAllocates }
 }
 
 // ============================================================================
@@ -616,6 +676,7 @@ data PureOptCtx {
     poTyCache: Map String Bool,
     poStrCmpPure: Bool,
     poFnPurity: Map String Purity,
+    poFnAllocates: Map String Bool,
     poNextId: Cell Int,
     poLicmCount: Cell Int,
     poCseCount: Cell Int,
@@ -872,6 +933,32 @@ def licmFilterAliasesForShadow(aliases: List (String, TaggedTerm), shadowedVar: 
 def licmFilterAliasesForShadows(aliases: List (String, TaggedTerm), shadowedVars: List String): List (String, TaggedTerm) =
     foldl(shadowedVars, aliases, (acc, v) -> licmFilterAliasesForShadow(acc, v))
 
+def exprAllocates(ctx: PureOptCtx, tm: TaggedTerm): Bool = match tm.tnode {
+    TmMakeData(_, _, Cons(_, _), _, _) -> true,
+    TmTuple(Cons(_, _)) -> true,
+    TmMakeCls(_, _, _) -> true,
+    TmBin(OpAdd, l, r) ->
+        (match schemeBody(tm.tscm) { TyCon("String") -> true, _ -> false })
+        || exprAllocates(ctx, l)
+        || exprAllocates(ctx, r),
+    TmApplyDir(vd, args) ->
+        if (isHeapAllocBuiltinName(vd.vname, ctx.poFns, ctx.poExterns)) true
+        else if (mapContains(ctx.poExterns, vd.vname)) true
+        else {
+            let calleeAlloc = match mapGet(ctx.poFns, vd.vname) {
+                Some(fd) ->
+                    if (isPureStdlibFormatter(vd.vname, fd)) true
+                    else match mapGet(ctx.poFnAllocates, vd.vname) {
+                        Some(b) -> b,
+                        None -> true,
+                    },
+                None -> false,
+            };
+            calleeAlloc || any(args, a -> exprAllocates(ctx, a))
+        },
+    _ -> anyChild(tm, c -> exprAllocates(ctx, c)),
+}
+
 def licmHoistInLoop(
     ctx: PureOptCtx,
     tm: TaggedTerm,
@@ -887,7 +974,8 @@ def licmHoistInLoop(
         isWorthyCandidateNode(tm)
         && termNodeCountBounded(tm, cell 24)
         && !typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, schemeBody(tm.tscm))
-        && (!inCondBranch || isCheapO1TotalLicm(ctx, tm));
+        && (!inCondBranch || isCheapO1TotalLicm(ctx, tm))
+        && !exprAllocates(ctx, tm);
     let resolvedOpt: Option (TaggedTerm, String, List String) =
         if (!canTryWhole) None
         else {
@@ -1690,14 +1778,15 @@ pub def optimizePureLicmAndCse(
     nextBinderId: Cell Int
 ): List GlobalValDef = {
     let tyCache: Map String Bool = mapNew();
-    let fnPurity = computeAllFnPurity(fns, fnNames, externs, adtReg, tyCache, strCmpPure);
+    let fnSummary = computeAllFnPurity(fns, fnNames, externs, adtReg, tyCache, strCmpPure);
     let ctx = PureOptCtx {
         poFns: fns,
         poExterns: externs,
         poAdtReg: adtReg,
         poTyCache: tyCache,
         poStrCmpPure: strCmpPure,
-        poFnPurity: fnPurity,
+        poFnPurity: fnSummary.fpsPurity,
+        poFnAllocates: fnSummary.fpsAllocates,
         poNextId: nextBinderId,
         poLicmCount: cell 0,
         poCseCount: cell 0,

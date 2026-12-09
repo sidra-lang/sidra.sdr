@@ -19,6 +19,17 @@ if [ -z "$PYTHON" ]; then
     else PYTHON=python; fi
 fi
 
+UNAME_S="$(uname -s)"
+UNAME_M="$(uname -m)"
+HOST_CC_TARGET=""
+if [ "$UNAME_S" = "Darwin" ]; then
+    export MACOSX_DEPLOYMENT_TARGET=14.0
+    case "$UNAME_M" in
+        arm64|aarch64) HOST_CC_TARGET="-target arm64-apple-macosx14.0" ;;
+        x86_64|amd64)  HOST_CC_TARGET="-target x86_64-apple-macosx14.0" ;;
+    esac
+fi
+
 OPT_BIN=""
 if command -v opt >/dev/null 2>&1; then OPT_BIN="opt"
 elif [ -x /opt/homebrew/opt/llvm@20/bin/opt ]; then OPT_BIN="/opt/homebrew/opt/llvm@20/bin/opt"
@@ -37,9 +48,8 @@ assert_eq() {
     name="$1"
     expected="$2"
     actual="$3"
-    if [ "${OS:-}" = "Windows_NT" ]; then
-        actual="$(printf '%s' "$actual" | tr -d '\r')"
-    fi
+    expected="$(printf '%s' "$expected" | tr -d '\r')"
+    actual="$(printf '%s' "$actual" | tr -d '\r')"
     if [ "$expected" != "$actual" ]; then
         echo "FAIL [$name]: expected '$expected', got '$actual'" >&2
         exit 1
@@ -438,5 +448,212 @@ if command -v node >/dev/null 2>&1; then
     echo "PASS [p83_trap_order_js]: preserved div0 panic before dominated strByteAt OOB"
     PASS=$((PASS + 1))
 fi
+
+# ==============================================================================
+# 5. Round 1 Regressions: Freestanding TmMatch StrLit, WasmGC extraImports, Heap-Alloc LICM Guard, CRLF
+# ==============================================================================
+
+# 5a. CRLF normalization on both expected and actual
+assert_eq "p83_crlf_both_sides" "$(printf 'alpha\r\nbeta\r\n')" "$(printf 'alpha\nbeta\n')"
+assert_eq "p83_crlf_both_sides_rev" "$(printf 'alpha\nbeta\n')" "$(printf 'alpha\r\nbeta\r\n')"
+
+# 5b. Freestanding `--freestanding` + custom `sdr_str_cmp_len` on TmMatch(PatLit(LitStr))
+cat > "$TMP_DIR/p83_free_match.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t p83_free_match_probe(int64_t flag, int64_t n);
+int main(void) {
+    int64_t zero = p83_free_match_probe(0, 0);
+    int64_t two = p83_free_match_probe(1, 2);
+    int64_t cse = p83_free_match_probe(2, 1);
+    printf("zero=%lld two=%lld cse=%lld\n", (long long)zero, (long long)two, (long long)cse);
+    return 0;
+}
+EOF
+
+cat > "$TMP_DIR/p83_free_match.sdr" << 'EOF'
+extern "memcmp" def cMemcmp(a: Ptr, b: Ptr, n: Int): Int32
+pub extern "keep_memcmp" def keepMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = cMemcmp(a, b, n)
+pub extern "sdr_str_cmp_len" def cmp(a: Ptr, b: Ptr): Int32 = {
+    let n: Cell Int = __rtGlobal("p83_free_str_cmp_cnt");
+    n <- @n + 1;
+    1i32
+}
+
+def matchWord(s: String): Int = match s {
+    "alpha" -> 10,
+    "delta" -> 20,
+    _ -> 1,
+}
+
+def loopMatchWords(s: String, iters: Int): Int = {
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < iters) {
+        acc <- @acc + matchWord(s);
+        i <- @i + 1
+    };
+    @acc
+}
+
+def twoCallsWithInterveningRead(s: String): Int = {
+    let r1 = matchWord(s);
+    let n: Cell Int = __rtGlobal("p83_free_str_cmp_cnt");
+    n <- @n + 10;
+    let r2 = matchWord(s);
+    r1 + r2 + @n
+}
+
+pub extern "p83_free_match_probe" def runFreeProbe(mode: Int, iters: Int): Int = {
+    let cnt: Cell Int = __rtGlobal("p83_free_str_cmp_cnt");
+    cnt <- 0;
+    if (mode == 0) {
+        let _ = loopMatchWords("gamma", iters);
+        @cnt
+    } else if (mode == 1) {
+        let _ = loopMatchWords("gamma", iters);
+        @cnt
+    } else {
+        let _ = twoCallsWithInterveningRead("gamma");
+        @cnt
+    }
+}
+EOF
+
+"$ABS_SIDRA_BIN" --freestanding -O0 -e -o "$TMP_DIR/p83_free_match_o0.ll" "$TMP_DIR/p83_free_match.sdr"
+"$ABS_SIDRA_BIN" --freestanding -O2 -e -o "$TMP_DIR/p83_free_match_o2.ll" "$TMP_DIR/p83_free_match.sdr"
+verify_ir "$TMP_DIR/p83_free_match_o2.ll"
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$TMP_DIR/p83_free_match_o0.ll" -x c "$TMP_DIR/p83_free_match.c" -o "$TMP_DIR/p83_free_match_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/p83_free_match_o2.ll" -x c "$TMP_DIR/p83_free_match.c" -o "$TMP_DIR/p83_free_match_o2$EXE_EXT"
+FREE_O0="$("$TMP_DIR/p83_free_match_o0$EXE_EXT")"
+FREE_O2="$("$TMP_DIR/p83_free_match_o2$EXE_EXT")"
+assert_eq "p83_freestanding_str_match_exact" "zero=0 two=4 cse=14" "$FREE_O2"
+assert_eq "p83_freestanding_str_match_o0_vs_o2" "$FREE_O0" "$FREE_O2"
+
+# 5c. WasmGC `extraImports.sidra.math_log` must NOT be CSE-elided across `printLn`
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/p83_wgc_math.sdr" << 'EOF'
+use std.math.log
+
+pub def runMathLog(x: Float): Float = {
+    let a = log(x);
+    printLn("mid");
+    let b = log(x);
+    a + b
+}
+EOF
+    "$ABS_SIDRA_BIN" --target wasm-gc --no-main --export runMathLog -O2 -o "$TMP_DIR/p83_wgc_math.wasm" "$TMP_DIR/p83_wgc_math.sdr"
+    cat > "$TMP_DIR/p83_wgc_math_check.mjs" << 'EOF'
+import { readFileSync } from "node:fs";
+import { instantiate, runMathLog } from "./p83_wgc_math.mjs";
+
+let logCalls = 0;
+const logs = [];
+globalThis.__sidra_print = (s) => logs.push(s);
+const wasmBytes = readFileSync(new URL("./p83_wgc_math.wasm", import.meta.url));
+await instantiate(wasmBytes, {
+    sidra: {
+        math_log(x) {
+            logCalls += 1;
+            return Math.log(x);
+        },
+    },
+});
+const sum = runMathLog(2.5);
+const exp = 2 * Math.log(2.5);
+if (logCalls !== 2) {
+    throw new Error(`Expected sidra.math_log to be called twice across printLn, got ${logCalls}`);
+}
+if (Math.abs(sum - exp) > 1e-12 || logs.join(",") !== "mid") {
+    throw new Error(`Unexpected WasmGC math_log output: sum=${sum}, logs=${logs.join(",")}`);
+}
+console.log(`calls=${logCalls}`);
+EOF
+    assert_eq "p83_wasmgc_extra_imports_math_log" "calls=2" "$(node "$TMP_DIR/p83_wgc_math_check.mjs")"
+fi
+
+# 5d. Heap-allocating pure constructors (`TmMakeData` / `fnAllocates`) MUST NOT be LICM-hoisted
+# out of possibly-0-trip `while` loops, while still preserving Pass B CSE in dominating scope.
+cat > "$TMP_DIR/p83_alloc_licm.sdr" << 'EOF'
+use std.str.intToStr
+
+data WideBox {
+    EmptyWide,
+    FullWide(Int, Int, Int, Int, Int, Int, Int, Int),
+}
+
+def makeWide(x: Int, nonEmpty: Bool): WideBox =
+    if (nonEmpty) {
+        let a = (x * 13) + 1;
+        let b = (a ^ 7) + 2;
+        let c = (b * 3) + 3;
+        let d = (c ^ 11) + 4;
+        let e = (d + a) * 5;
+        let f = (e ^ b) + 6;
+        let g = (f + c) * 7;
+        let h = (g ^ d) + 8;
+        FullWide(a, b, c, d, e, f, g, h)
+    } else EmptyWide
+
+def sumWide(w: WideBox): Int = match w {
+    EmptyWide -> 0,
+    FullWide(a, b, c, d, e, f, g, h) -> a + b + c + d + e + f + g + h,
+}
+
+def loopAllocGuard(x: Int, nonEmpty: Bool, iters: Int): Int = {
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < iters) {
+        let w = makeWide(x, nonEmpty);
+        acc <- @acc + sumWide(w);
+        i <- @i + 1
+    };
+    @acc
+}
+
+def cseAllocDom(x: Int, nonEmpty: Bool): Int = {
+    let w1 = makeWide(x, nonEmpty);
+    printLn("alloc_cse_mid");
+    let w2 = makeWide(x, nonEmpty);
+    sumWide(w1) + sumWide(w2)
+}
+
+def main(): Void = {
+    let z = loopAllocGuard(1, true, 0);
+    let l = loopAllocGuard(1, true, 2);
+    let c = cseAllocDom(2, true);
+    printLn(intToStr(z) + ":" + intToStr(l) + ":" + intToStr(c))
+}
+EOF
+
+"$ABS_SIDRA_BIN" -e -O2 -o "$TMP_DIR/p83_alloc_licm.ll" "$TMP_DIR/p83_alloc_licm.sdr"
+verify_ir "$TMP_DIR/p83_alloc_licm.ll"
+"$PYTHON" - "$TMP_DIR/p83_alloc_licm.ll" << 'PYEOF'
+import re, sys
+
+ll = open(sys.argv[1]).read()
+
+def fn_body(name):
+    pat = re.compile(r'^define\b[^\n]*@"?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\)\s*(?:[^{]*)\{(.*?)\n\}', re.M | re.S)
+    m = pat.search(ll)
+    assert m, f"Could not find LLVM function {name}"
+    return m.group(1)
+
+loop_ir = fn_body("loopAllocGuard")
+while_pos = loop_ir.find("while.cond")
+if while_pos < 0:
+    while_pos = loop_ir.find("br label")
+call_pos = loop_ir.find("makeWide")
+assert while_pos >= 0, f"Expected loop header in loopAllocGuard\n{loop_ir}"
+assert call_pos >= 0, f"Expected makeWide call inside loopAllocGuard\n{loop_ir}"
+assert call_pos > while_pos, f"makeWide MUST NOT be hoisted before loop header in loopAllocGuard!\n{loop_ir}"
+
+cse_ir = fn_body("cseAllocDom")
+mw_calls = re.findall(r'call\b[^\n]*@"?[^"\s]*makeWide"?\(', cse_ir)
+assert len(mw_calls) == 1, f"Expected makeWide CSE'd to 1 call in cseAllocDom, got {len(mw_calls)}\n{cse_ir}"
+PYEOF
+"$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p83_alloc_licm$EXE_EXT" "$TMP_DIR/p83_alloc_licm.sdr"
+"$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O0 -o "$TMP_DIR/p83_alloc_licm_o0$EXE_EXT" "$TMP_DIR/p83_alloc_licm.sdr"
+assert_eq "p83_no_licm_heap_alloc" "$("$TMP_DIR/p83_alloc_licm_o0$EXE_EXT")" "$("$TMP_DIR/p83_alloc_licm$EXE_EXT")"
 
 echo "PASS [p83_pure_licm_all]: $PASS checks passed"
