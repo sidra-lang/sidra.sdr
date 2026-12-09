@@ -17,7 +17,7 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
 use std.str.{intToStr, strStartsWith, strContains}
 use sys.env.getEnv
 use sys.io.eprintLn
-use builtins.{isTotalIntrinsicForBound, isCellGetBuiltin, isFreestandingMode}
+use builtins.{isTotalIntrinsicForBound, isCellGetBuiltin}
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     Scheme, ScmMono,
@@ -38,7 +38,7 @@ use core.{
     TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf,
     TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile,
     withFunBody, allocFreshCoreBinder, coreCloneTerm, isShadowedBuiltin, isTypeConcrete,
-    lookupInlineEnv, anyTermChildScoped
+    lookupInlineEnv
 }
 
 // ============================================================================
@@ -166,23 +166,6 @@ def caTermMentionsFn(tm: TaggedTerm, targetFn: String): Bool = {
     };
     hit || anyChild(tm, c -> caTermMentionsFn(c, targetFn))
 }
-
-def caTermMentionsVarScoped(tm: TaggedTerm, target: String, shadowed: List String): Bool =
-    if (listContainsStr(shadowed, target)) false
-    else match tm.tnode {
-        TmVar(v) -> v == target,
-        TmMakeCls(vd, cls, body) ->
-            listContainsStr(cls.clsFvs, target)
-            || caTermMentionsVarScoped(body, target, Cons(vd.vname, shadowed)),
-        _ -> anyTermChildScoped(tm, shadowed, (c, sh) -> caTermMentionsVarScoped(c, target, sh)),
-    }
-
-def caAnyArmMentionsVar(arms: List CoreArm, target: String, shadowed: List String): Bool =
-    any(arms, (a: CoreArm) -> {
-        let sh2 = patBoundNames(a.caPat, shadowed);
-        (match a.caGuard { Some(g) -> caTermMentionsVarScoped(g, target, sh2), None -> false })
-        || caTermMentionsVarScoped(a.caBody, target, sh2)
-    })
 
 // ============================================================================
 // Strict Purity & Totality Analysis (for `f(args) op rhs` in Sub-opt A)
@@ -596,7 +579,8 @@ def cprIsArmAlwaysMatch(pat: Pattern, guardOpt: Option TaggedTerm): Bool = match
 
 def cprFilterAndRewriteArms(
     info: CprFnInfo,
-    arms: List CoreArm
+    arms: List CoreArm,
+    refVars: Map String Bool
 ): Option (List CoreArm) = {
     let nFields = listLen(info.ciShape.csFieldTys);
     let ctorName = info.ciShape.csCtorName;
@@ -609,15 +593,13 @@ def cprFilterAndRewriteArms(
                 outRev <- Cons(arm, @outRev);
                 match arm.caGuard { None -> done <- true, Some(_) -> () }
             },
-            PatVar(v, _) -> {
-                let used = (match arm.caGuard { Some(g) -> caTermMentionsVarScoped(g, v, Nil), None -> false })
-                    || caTermMentionsVarScoped(arm.caBody, v, Nil);
-                if (used) ok <- false
+            PatVar(v, _) ->
+                // O(1) lookup against all variables referenced anywhere in the enclosing term
+                if (mapContains(refVars, v)) ok <- false
                 else {
                     outRev <- Cons(MkCoreArm { caPat: PatWild, caGuard: arm.caGuard, caBody: arm.caBody }, @outRev);
                     match arm.caGuard { None -> done <- true, Some(_) -> () }
-                }
-            },
+                },
             PatCtor(cn, subPats) ->
                 if (cn != ctorName) ()
                 else if (listLen(subPats) != nFields) ok <- false
@@ -702,6 +684,15 @@ data CprScanEnv {
         csActiveBinders: Map String CprBinderInfo,
         csBindCount: Map String Int,
         csShadowDepth: Map String Int,
+        csRefVars: Map String Bool,
+        csDirectMatchesRev: Cell (List (String, List CoreArm)),
+    },
+}
+
+data CprTermScanResult {
+    CprTermScanResult {
+        ctsBinders: Map String CprBinderInfo,
+        ctsRefVars: Map String Bool,
     },
 }
 
@@ -754,14 +745,20 @@ def cprScanTerm(env: CprScanEnv, tm: TaggedTerm, loopDepth: Int): Void = {
         forEach(listRev(bound), bn -> cprExitBinder(env, bn))
     });
     match tm.tnode {
-        TmVar(v) -> match mapGet(env.csActiveBinders, v) {
-            Some(bi) -> bi.cbInvalid <- true,
-            None -> (),
-        },
-        TmMakeCls(vd, cls, body) -> {
-            forEach(cls.clsFvs, fv -> match mapGet(env.csActiveBinders, fv) {
+        TmVar(v) -> {
+            mapInsert(env.csRefVars, v, true);
+            match mapGet(env.csActiveBinders, v) {
                 Some(bi) -> bi.cbInvalid <- true,
                 None -> (),
+            }
+        },
+        TmMakeCls(vd, cls, body) -> {
+            forEach(cls.clsFvs, fv -> {
+                mapInsert(env.csRefVars, fv, true);
+                match mapGet(env.csActiveBinders, fv) {
+                    Some(bi) -> bi.cbInvalid <- true,
+                    None -> (),
+                }
             });
             cprEnterBinder(env, vd.vname);
             cprScanTerm(env, body, loopDepth);
@@ -822,10 +819,7 @@ def cprScanTerm(env: CprScanEnv, tm: TaggedTerm, loopDepth: Int): Void = {
                     Some(info) if (
                         listLen(args) == info.ciParamCount
                         && typesEqual(schemeBody(s.tscm), info.ciAdtRetTy)
-                    ) -> match cprFilterAndRewriteArms(info, arms) {
-                        Some(_) -> cprBumpCount(env.csCounts, vd.vname),
-                        None -> (),
-                    },
+                    ) -> env.csDirectMatchesRev <- Cons((vd.vname, arms), @env.csDirectMatchesRev),
                     _ -> (),
                 };
                 cprScanTerm(env, s, loopDepth);
@@ -844,7 +838,7 @@ def cprCollectBindersForTerm(
     tm: TaggedTerm,
     cands: Map String CprFnInfo,
     counts: Map String Int
-): Map String CprBinderInfo = {
+): CprTermScanResult = {
     let env = CprScanEnv {
         csCands: cands,
         csCounts: counts,
@@ -852,14 +846,25 @@ def cprCollectBindersForTerm(
         csActiveBinders: mapNew(),
         csBindCount: mapNew(),
         csShadowDepth: mapNew(),
+        csRefVars: mapNew(),
+        csDirectMatchesRev: cell Nil,
     };
     cprScanTerm(env, tm, 0);
+    forEach(@env.csDirectMatchesRev, entry -> {
+        let (fnm, arms) = entry;
+        forEach(mapGet(cands, fnm), (info: CprFnInfo) ->
+            match cprFilterAndRewriteArms(info, arms, env.csRefVars) {
+                Some(_) -> cprBumpCount(counts, fnm),
+                None -> (),
+            }
+        )
+    });
     forEach(mapKeys(env.csAllBinders), nm -> forEach(mapGet(env.csAllBinders, nm), (bi: CprBinderInfo) ->
         if (cprMapGetInt0(env.csBindCount, nm) != 1 || @bi.cbInvalid || @bi.cbMatchCnt != 1) {
             bi.cbInvalid <- true
         } else {
             match (mapGet(cands, bi.cbFnName), @bi.cbMatchedArms) {
-                (Some(info), Some(arms)) -> match cprFilterAndRewriteArms(info, arms) {
+                (Some(info), Some(arms)) -> match cprFilterAndRewriteArms(info, arms, env.csRefVars) {
                     Some(_) -> cprBumpCount(counts, bi.cbFnName),
                     None -> bi.cbInvalid <- true,
                 },
@@ -867,7 +872,10 @@ def cprCollectBindersForTerm(
             }
         }
     ));
-    env.csAllBinders
+    CprTermScanResult {
+        ctsBinders: env.csAllBinders,
+        ctsRefVars: env.csRefVars,
+    }
 }
 
 def cprRewriteArmTerms(
@@ -875,13 +883,14 @@ def cprRewriteArmTerms(
     arms: List CoreArm,
     activeCpr: Map String CprFnInfo,
     binderInfos: Map String CprBinderInfo,
+    refVars: Map String Bool,
     activeRepls: Map String CprActiveVarRepl,
-    rwFn: (CprAccumCtx, TaggedTerm, Map String CprFnInfo, Map String CprBinderInfo, Map String CprActiveVarRepl) -> TaggedTerm
+    rwFn: (CprAccumCtx, TaggedTerm, Map String CprFnInfo, Map String CprBinderInfo, Map String Bool, Map String CprActiveVarRepl) -> TaggedTerm
 ): List CoreArm =
     listMap(arms, (a: CoreArm) -> MkCoreArm {
         caPat: a.caPat,
-        caGuard: mapOption(a.caGuard, g -> rwFn(ctx, g, activeCpr, binderInfos, activeRepls)),
-        caBody: rwFn(ctx, a.caBody, activeCpr, binderInfos, activeRepls),
+        caGuard: mapOption(a.caGuard, g -> rwFn(ctx, g, activeCpr, binderInfos, refVars, activeRepls)),
+        caBody: rwFn(ctx, a.caBody, activeCpr, binderInfos, refVars, activeRepls),
     })
 
 def cprRewriteTermCallSites(
@@ -889,6 +898,7 @@ def cprRewriteTermCallSites(
     tm: TaggedTerm,
     activeCpr: Map String CprFnInfo,
     binderInfos: Map String CprBinderInfo,
+    refVars: Map String Bool,
     activeRepls: Map String CprActiveVarRepl
 ): TaggedTerm = {
     let sp = tm.tspan;
@@ -896,32 +906,32 @@ def cprRewriteTermCallSites(
     match tm.tnode {
         TmMatch(s, arms) -> match s.tnode {
             TmVar(sv) -> match mapGet(activeRepls, sv) {
-                Some(repl) -> match cprFilterAndRewriteArms(repl.arInfo, arms) {
+                Some(repl) -> match cprFilterAndRewriteArms(repl.arInfo, arms, refVars) {
                     Some(rwArms0) -> {
-                        let rwArms = cprRewriteArmTerms(ctx, rwArms0, activeCpr, binderInfos, activeRepls, cprRewriteTermCallSites);
+                        let rwArms = cprRewriteArmTerms(ctx, rwArms0, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
                         cprBuildRewrittenMatch(ctx, repl.arInfo, repl.arScrutVar, rwArms, sp, sc)
                     },
                     None -> {
-                        let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, activeRepls, cprRewriteTermCallSites);
+                        let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
                         MkTerm { tspan: sp, tscm: sc, tnode: TmMatch(s, arms2) }
                     },
                 },
                 None -> {
-                    let s2 = cprRewriteTermCallSites(ctx, s, activeCpr, binderInfos, activeRepls);
-                    let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, activeRepls, cprRewriteTermCallSites);
+                    let s2 = cprRewriteTermCallSites(ctx, s, activeCpr, binderInfos, refVars, activeRepls);
+                    let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
                     MkTerm { tspan: sp, tscm: sc, tnode: TmMatch(s2, arms2) }
                 },
             },
             TmApplyDir(vd, args) -> {
-                let args2 = listMap(args, a -> cprRewriteTermCallSites(ctx, a, activeCpr, binderInfos, activeRepls));
+                let args2 = listMap(args, a -> cprRewriteTermCallSites(ctx, a, activeCpr, binderInfos, refVars, activeRepls));
                 let s2 = MkTerm { tspan: s.tspan, tscm: s.tscm, tnode: TmApplyDir(vd, args2) };
                 match mapGet(activeCpr, vd.vname) {
                     Some(info) if (
                         listLen(args2) == info.ciParamCount
                         && typesEqual(schemeBody(s.tscm), info.ciAdtRetTy)
-                    ) -> match cprFilterAndRewriteArms(info, arms) {
+                    ) -> match cprFilterAndRewriteArms(info, arms, refVars) {
                         Some(rwArms0) -> {
-                            let rwArms = cprRewriteArmTerms(ctx, rwArms0, activeCpr, binderInfos, activeRepls, cprRewriteTermCallSites);
+                            let rwArms = cprRewriteArmTerms(ctx, rwArms0, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
                             let wCall = MkTerm {
                                 tspan: s.tspan,
                                 tscm: ScmMono(info.ciWorkerRetTy),
@@ -931,24 +941,24 @@ def cprRewriteTermCallSites(
                             cprBuildRewrittenMatch(ctx, info, wCall, rwArms, sp, sc)
                         },
                         None -> {
-                            let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, activeRepls, cprRewriteTermCallSites);
+                            let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
                             MkTerm { tspan: sp, tscm: sc, tnode: TmMatch(s2, arms2) }
                         },
                     },
                     _ -> {
-                        let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, activeRepls, cprRewriteTermCallSites);
+                        let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
                         MkTerm { tspan: sp, tscm: sc, tnode: TmMatch(s2, arms2) }
                     },
                 }
             },
             _ -> {
-                let s2 = cprRewriteTermCallSites(ctx, s, activeCpr, binderInfos, activeRepls);
-                let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, activeRepls, cprRewriteTermCallSites);
+                let s2 = cprRewriteTermCallSites(ctx, s, activeCpr, binderInfos, refVars, activeRepls);
+                let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
                 MkTerm { tspan: sp, tscm: sc, tnode: TmMatch(s2, arms2) }
             },
         },
         TmLet(vd, rhs, body) -> {
-            let rhs2 = cprRewriteTermCallSites(ctx, rhs, activeCpr, binderInfos, activeRepls);
+            let rhs2 = cprRewriteTermCallSites(ctx, rhs, activeCpr, binderInfos, refVars, activeRepls);
             let handled = match (mapGet(binderInfos, vd.vname), rhs2.tnode) {
                 (Some(bi), TmApplyDir(fvd, args2)) if (!@bi.cbInvalid && @bi.cbMatchCnt == 1) ->
                     match mapGet(activeCpr, fvd.vname) {
@@ -963,9 +973,9 @@ def cprRewriteTermCallSites(
                             };
                             match body.tnode {
                                 TmMatch(bs, bArms) if (match bs.tnode { TmVar(sv) -> sv == vd.vname, _ -> false }) ->
-                                    match cprFilterAndRewriteArms(info, bArms) {
+                                    match cprFilterAndRewriteArms(info, bArms, refVars) {
                                         Some(rwArms0) -> {
-                                            let rwArms = cprRewriteArmTerms(ctx, rwArms0, activeCpr, binderInfos, activeRepls, cprRewriteTermCallSites);
+                                            let rwArms = cprRewriteArmTerms(ctx, rwArms0, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
                                             ctx.caStats.stCprElided <- @ctx.caStats.stCprElided + 1;
                                             Some(cprBuildRewrittenMatch(ctx, info, wCall, rwArms, sp, sc))
                                         },
@@ -979,7 +989,7 @@ def cprRewriteTermCallSites(
                                         arInfo: info,
                                         arScrutVar: scrutVar,
                                     });
-                                    let body2 = cprRewriteTermCallSites(ctx, body, activeCpr, binderInfos, activeRepls);
+                                    let body2 = cprRewriteTermCallSites(ctx, body, activeCpr, binderInfos, refVars, activeRepls);
                                     let _ = mapRemove(activeRepls, vd.vname);
                                     ctx.caStats.stCprElided <- @ctx.caStats.stCprElided + 1;
                                     Some(MkTerm { tspan: sp, tscm: sc, tnode: TmLet(scrutVd, wCall, body2) })
@@ -993,12 +1003,12 @@ def cprRewriteTermCallSites(
             match handled {
                 Some(rwTerm) -> rwTerm,
                 None -> {
-                    let body2 = cprRewriteTermCallSites(ctx, body, activeCpr, binderInfos, activeRepls);
+                    let body2 = cprRewriteTermCallSites(ctx, body, activeCpr, binderInfos, refVars, activeRepls);
                     MkTerm { tspan: sp, tscm: sc, tnode: TmLet(vd, rhs2, body2) }
                 },
             }
         },
-        _ -> mapChildren(tm, c -> cprRewriteTermCallSites(ctx, c, activeCpr, binderInfos, activeRepls)),
+        _ -> mapChildren(tm, c -> cprRewriteTermCallSites(ctx, c, activeCpr, binderInfos, refVars, activeRepls)),
     }
 }
 
@@ -1046,17 +1056,17 @@ def runCprWorkerWrapperPass(
         }
     ));
     let callCounts: Map String Int = mapNew();
-    let fnBinderMap: Map String (Map String CprBinderInfo) = mapNew();
+    let fnScanMap: Map String CprTermScanResult = mapNew();
     forEach(fnNames, fnm -> forEach(mapGet(ctx.caFns, fnm), (fd: FunDef) ->
         if (!mapContains(ctx.caSkipFns, fnm) && !mapContains(ctx.caVerifiedFns, fnm)) {
-            mapInsert(fnBinderMap, fnm, cprCollectBindersForTerm(fd.fnBody, candidates, callCounts))
+            mapInsert(fnScanMap, fnm, cprCollectBindersForTerm(fd.fnBody, candidates, callCounts))
         }
     ));
-    let globalBindersRev: Cell (List (Map String CprBinderInfo)) = cell Nil;
+    let globalScansRev: Cell (List CprTermScanResult) = cell Nil;
     forEach(globals, (gv: GlobalValDef) -> {
-        globalBindersRev <- Cons(cprCollectBindersForTerm(gv.gvInit, candidates, callCounts), @globalBindersRev)
+        globalScansRev <- Cons(cprCollectBindersForTerm(gv.gvInit, candidates, callCounts), @globalScansRev)
     });
-    let globalBinders = listRev(@globalBindersRev);
+    let globalScans = listRev(@globalScansRev);
 
     let activeCpr: Map String CprFnInfo = mapNew();
     let wrapperNames: Map String Bool = mapNew();
@@ -1139,22 +1149,22 @@ def runCprWorkerWrapperPass(
         forEach(allCurNames, fnm ->
             if (!mapContains(wrapperNames, fnm) && !mapContains(ctx.caSkipFns, fnm) && !mapContains(ctx.caVerifiedFns, fnm)) {
                 forEach(mapGet(ctx.caFns, fnm), (fd: FunDef) -> {
-                    let bInfos = match mapGet(fnBinderMap, fnm) {
-                        Some(m) -> m,
+                    let scanRes = match mapGet(fnScanMap, fnm) {
+                        Some(sr) -> sr,
                         None -> cprCollectBindersForTerm(fd.fnBody, activeCpr, mapNew()),
                     };
-                    let rwBody = cprRewriteTermCallSites(ctx, fd.fnBody, activeCpr, bInfos, mapNew());
+                    let rwBody = cprRewriteTermCallSites(ctx, fd.fnBody, activeCpr, scanRes.ctsBinders, scanRes.ctsRefVars, mapNew());
                     mapInsert(ctx.caFns, fnm, withFunBody(fd, rwBody))
                 })
             }
         );
         let globalsOutRev: Cell (List GlobalValDef) = cell Nil;
-        forEachZip(globals, globalBinders, (gv: GlobalValDef, bInfos: Map String CprBinderInfo) -> {
+        forEachZip(globals, globalScans, (gv: GlobalValDef, scanRes: CprTermScanResult) -> {
             globalsOutRev <- Cons(MkGlobalValDef {
                 gvName: gv.gvName,
                 gvSpan: gv.gvSpan,
                 gvTy: gv.gvTy,
-                gvInit: cprRewriteTermCallSites(ctx, gv.gvInit, activeCpr, bInfos, mapNew()),
+                gvInit: cprRewriteTermCallSites(ctx, gv.gvInit, activeCpr, scanRes.ctsBinders, scanRes.ctsRefVars, mapNew()),
             }, @globalsOutRev)
         });
         listRev(@globalsOutRev)
@@ -1814,36 +1824,4 @@ pub def optimizeCoreAccum(
         _ -> (),
     };
     finalNames
-}
-
-pub def optimizeCoreCprAndAccum(
-    fns: Map String FunDef,
-    fnNames: List String,
-    globals: List GlobalValDef,
-    externs: Map String ExternDef,
-    cExports: List (String, String),
-    ctors: List (String, Int),
-    adtReg: Map String AdtInfo,
-    verifiedFns: Map String Bool,
-    skipFns: Map String Bool,
-    nextBinderId: Cell Int
-): (List String, List GlobalValDef) = {
-    let cprOut = optimizeCoreCpr(
-        fns, fnNames, globals, externs, cExports, ctors, adtReg, verifiedFns, skipFns, nextBinderId
-    );
-    let strCmpPure =
-        !isFreestandingMode()
-        && !mapContains(fns, "memcmp")
-        && !mapContains(fns, "$root.memcmp")
-        && !mapContains(fns, "sdr_str_cmp_len")
-        && !mapContains(fns, "$root.sdr_str_cmp_len")
-        && !any(cExports, (entry: (String, String)) -> {
-            let (_, cSym) = entry;
-            cSym == "memcmp" || cSym == "sdr_str_cmp_len"
-        });
-    let finalNames = optimizeCoreAccum(
-        fns, cprOut.cprNames, externs, cExports, ctors, adtReg, verifiedFns, skipFns, nextBinderId,
-        cprOut.cprSplitCount, cprOut.cprElidedCount, strCmpPure
-    );
-    (finalNames, cprOut.cprGlobals)
 }

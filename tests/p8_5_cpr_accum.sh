@@ -443,9 +443,9 @@ ir = open(sys.argv[1], encoding="utf-8").read()
 m = re.search(r'define [^\n]*@cmpOrderRec\b[^\n]*\{.*?\n\}', ir, re.S)
 assert m, "missing @cmpOrderRec in LLVM IR"
 body = m.group(0)
-i_rec = body.find("@cmpOrderRec(")
-i_cmp = body.find("@sdr_str_cmp_len(")
-assert i_rec >= 0 and i_cmp >= 0 and i_rec < i_cmp, f"expected @cmpOrderRec before @sdr_str_cmp_len in:\n{body}"
+m_rec = re.search(r'\bcall\b[^\n]*@cmpOrderRec\(', body)
+m_cmp = re.search(r'\bcall\b[^\n]*@sdr_str_cmp_len\(', body)
+assert m_rec and m_cmp and m_rec.start() < m_cmp.start(), f"expected call @cmpOrderRec before call @sdr_str_cmp_len in:\n{body}"
 PYEOF
 if [ -n "$OPT_BIN" ]; then
     "$OPT_BIN" -passes=verify -disable-output "$TMP_DIR/p85_native_memcmp_opt.ll"
