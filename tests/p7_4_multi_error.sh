@@ -510,4 +510,108 @@ if os.path.isfile(lsp_helper):
             client.proc.terminate()
             client.proc.wait(timeout=5)
     print("PASS [p74_m_lsp_first_error_record]: LSP multi-error diagnostic points to first error")
+
+# ---------------------------------------------------------------------------
+# (n) Round 3 P1: Closed concept/instance with col-0 method def does not emit extra '}' error
+# ---------------------------------------------------------------------------
+cc_path = os.path.join(TMP_DIR, "concept_closed_col0.sdr")
+write_file(
+    cc_path,
+    """concept C a {
+def bad(: a): Int
+def good(x: a): Int
+}
+def main(): Int = 0
+""",
+)
+ic_path = os.path.join(TMP_DIR, "instance_closed_col0.sdr")
+write_file(
+    ic_path,
+    """concept C a { def good(x: a): Int }
+instance C Int {
+def broken(: Int): Int = 9
+def good(x: Int): Int = x
+}
+def main(): Int = 0
+""",
+)
+ctm_path = os.path.join(TMP_DIR, "concept_true_multi.sdr")
+write_file(
+    ctm_path,
+    """concept C a {
+def bad(: a): Int
+def good(x: a): Int
+}
+def second(: Int): Int = 0
+def main(): Int = 0
+""",
+)
+for lbl, pth, exp_n in [("concept_closed_col0", cc_path, 1), ("instance_closed_col0", ic_path, 1), ("concept_true_multi", ctm_path, 2)]:
+    r_c = run_sidra(["check", "--no-cache", "--json", pth])
+    assert r_c.returncode != 0
+    jc = json.loads(r_c.stdout)
+    assert len(jc["errors"]) == exp_n, f"{lbl}: expected {exp_n} errors, got {jc['errors']}"
+    assert all("found '}'" not in e for e in jc["errors"]), f"{lbl}: unexpected closing brace cascade: {jc['errors']}"
+print("PASS [p74_n_closed_concept_instance_col0]: closed concept/instance with col-0 methods avoid brace cascade")
+
+# ---------------------------------------------------------------------------
+# (o) Round 3 P2-2: Nested tuple exhaustiveness recurses past poisoned elements
+# ---------------------------------------------------------------------------
+nt_path = os.path.join(TMP_DIR, "nested_poison_tuple.sdr")
+write_file(
+    nt_path,
+    """data Color { Red, Blue }
+def bad(x) = if (x > 0) 0 else "bad"
+def missing(c: Color): Int = match ((bad(0), c), bad(0)) { ((_, Red), _) -> 1 }
+def main(): Int = 0
+""",
+)
+r_nt = run_sidra(["check", "--no-cache", "--json", nt_path])
+assert r_nt.returncode != 0
+j_nt = json.loads(r_nt.stdout)
+assert len(j_nt["errors"]) == 2, j_nt["errors"]
+assert any("Non-exhaustive pattern match" in e and "Blue" in e for e in j_nt["errors"]), j_nt["errors"]
+print("PASS [p74_o_nested_poison_tuple_exhaustiveness]: nested tuple match checks non-poisoned elements")
+
+# ---------------------------------------------------------------------------
+# (p) Round 3 P2-1: Unmapped first error clears stale diagLastError() from later errors
+# ---------------------------------------------------------------------------
+if os.path.isfile(lsp_helper) and (not hasattr(os, "geteuid") or os.geteuid() != 0):
+    mr_dir = os.path.join(TMP_DIR, "mixed_record_no_span")
+    write_file(os.path.join(mr_dir, "sidra.toml"), 'name = "mr"\nversion = "0.1.0"\nentry = "src/main.sdr"\n')
+    a_file = os.path.join(mr_dir, "src", "a.sdr")
+    b_file = os.path.join(mr_dir, "src", "b.sdr")
+    m_file = os.path.join(mr_dir, "src", "main.sdr")
+    write_file(a_file, "pub def x(): Int = 1\n")
+    write_file(b_file, "pub def y(: Int): Int = 2\n")
+    write_file(m_file, "use a.x\nuse b.y\ndef main(): Int = x() + y()\n")
+    from pathlib import Path
+    os.chmod(a_file, 0)
+    try:
+        for j in (1, 4):
+            r_cli = run_sidra(["check", "--no-cache", "--json"], cwd=mr_dir, extra_env={"SIDRA_JOBS": str(j)})
+            assert r_cli.returncode != 0
+            j_mr = json.loads(r_cli.stdout)
+            assert len(j_mr["errors"]) == 2 and "failed to open" in j_mr["errors"][0] and "b.sdr" in j_mr["errors"][1], j_mr
+            prev_jobs = os.environ.get("SIDRA_JOBS")
+            os.environ["SIDRA_JOBS"] = str(j)
+            client = lsp_mod.LspClient(SIDRA_BIN, mr_dir)
+            try:
+                client.request("initialize", {"rootUri": Path(mr_dir).resolve().as_uri(), "capabilities": {}})
+                client.notify("initialized", {})
+                client.notify("textDocument/didOpen", {"textDocument": {"uri": Path(m_file).resolve().as_uri(), "languageId": "sidra", "version": 1, "text": Path(m_file).read_text(encoding="utf-8")}})
+                noti = client.wait_notification("textDocument/publishDiagnostics")
+                diags = noti["params"]["diagnostics"]
+                assert len(diags) == 1 and diags[0]["range"]["start"]["line"] == 0 and diags[0]["range"]["start"]["character"] == 0, f"jobs={j}: stale range leaked: {diags}"
+                assert "failed to open" in diags[0]["message"], diags
+            finally:
+                if prev_jobs is None:
+                    os.environ.pop("SIDRA_JOBS", None)
+                else:
+                    os.environ["SIDRA_JOBS"] = prev_jobs
+                client.proc.terminate()
+                client.proc.wait(timeout=5)
+    finally:
+        os.chmod(a_file, 0o644)
+    print("PASS [p74_p_first_err_no_span_clears_last_diag]: unmapped first error clears stale diagLastError")
 PYEOF
