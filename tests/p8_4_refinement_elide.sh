@@ -441,6 +441,12 @@ pub def simdDivTruncZero(d: Int): Int =
         extract(q, 0)
     } else 0
 
+pub def simdDivI32MinNeg1(x: Int): Int =
+    if (x >= -2147483648 && x <= 10) {
+        let q: I32x4 = splat(x) / splat(-1);
+        extract(q, 0)
+    } else 0
+
 def main(): Void = {
     let i64Min = (-9223372036854775807) - 1;
     let i32Min = intToI32(-2147483648);
@@ -456,11 +462,12 @@ def main(): Void = {
     let r9 = negImpureCond(5, cnt) + negImpureAndRhs(5, cnt);
     let r10 = negMatchImpureScrut();
     let r11 = negAfterGuardCellMut(5, false);
+    let r12 = simdDivI32MinNeg1(-2147483648);
     printLn(
         intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3) + ":" + intToStr(r4)
         + ":" + intToStr(r5) + ":" + intToStr(r6) + ":" + intToStr(r7)
         + ":" + intToStr(r8) + ":" + intToStr(r9) + ":" + intToStr(@cnt)
-        + ":" + intToStr(r10) + ":" + intToStr(r11)
+        + ":" + intToStr(r10) + ":" + intToStr(r11) + ":" + intToStr(r12)
     )
 }
 EOF
@@ -500,16 +507,18 @@ for t in must_keep_dz:
     assert matched, f"Missing {t}"
     for k in matched:
         assert "sdr_div_zero_fail" in funcs[k], f"Expected sdr_div_zero_fail preserved in {k}:\n{funcs[k]}"
+for k in [fn for fn in funcs if fn == "simdDivI32MinNeg1" or fn.endswith(".simdDivI32MinNeg1")]:
+    assert "icmp eq <4 x i32>" in funcs[k], f"Expected SIMD MIN/-1 overflow protection preserved in {k}:\n{funcs[k]}"
 PYEOF
 PASS=$((PASS + 1))
 
 "$ABS_SIDRA_BIN" -O0 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_neg_ir_o0$EXE_EXT" "$TMP_DIR/p84_neg_ir.sdr"
 "$ABS_SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_neg_ir$EXE_EXT" "$TMP_DIR/p84_neg_ir.sdr"
 assert_eq "p84_neg_intmin_and_side_effects_o0" \
-    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100:2" \
+    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100:2:-2147483648" \
     "$("$TMP_DIR/p84_neg_ir_o0$EXE_EXT")"
 assert_eq "p84_neg_intmin_and_side_effects" \
-    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100:2" \
+    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100:2:-2147483648" \
     "$("$TMP_DIR/p84_neg_ir$EXE_EXT")"
 
 # Runtime trap checks for zero-division cases
