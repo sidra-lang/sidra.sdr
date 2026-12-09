@@ -4,14 +4,11 @@
 use std.option.{Option, Some, None, mapOption}
 use std.result.{Result, Ok, Err}
 use std.list.{listAppend, listLen, listMap, listRev}
-use std.control.{Foldable, forEach, foldl, all, tryForEach, tryMap}
+use std.control.{Foldable, forEach, foldl, all, any, tryForEach, tryMap}
 use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecGetOr, vecSet}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapLen, mapKeys}
 use std.str.{intToStr, strJoin, strStartsWith, strContains}
 use std.bytes.{bytesNew, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
-use std.path.{pathJoin, pathDirname, pathBasename}
-use sys.env.{getEnv, hostOs}
-use sys.ffi.{toString as ptrToString}
 use ast.{
     Span,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
@@ -23,8 +20,8 @@ use ast.{
     schemeBody, schemeConstraints,
     VarDecl, MkVarDecl,
     MatchArm, MkMatchArm, EnsuresClause, MkEnsuresClause, MkFnContract,
-    Form, MkForm,
-    ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
+    Form, MkForm, Expr,
+    ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExMatch, ExField, ExTry,
     ExContract, ExLoopContract,
     Def,
@@ -32,7 +29,8 @@ use ast.{
 }
 use sym.{SymTable, symTableNew, symIntern, symLookupOrNeg}
 use parser.parseTypeSchemeFromStr
-use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanWarnHint, diagSpanTerm, diagGetFile, diagEmitWarn}
+use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanWarnHint, diagSpanTerm, diagGetFile, diagIsBuiltinFile, diagEmitWarn}
+pub use diag.{canonicalUnifyPath, cachedPkgPrefix}
 
 pub data VariantInfo {
     MkVariantInfo {
@@ -332,6 +330,15 @@ pub data ParInferSnapshot {
     },
 }
 
+pub data LamFrame {
+    LamFrame {
+        lfDepth: Int,
+        lfTainted: Cell Bool,
+        lfTaintedScopedRev: Cell (List Type),
+        lfCapturesRev: Cell (List Type),
+    },
+}
+
 pub data InferCtx {
     MkInferCtx {
         unique: Cell Int,
@@ -368,6 +375,10 @@ pub data InferCtx {
         pendingWarnsRev: Option (Cell (List PendingWarn)),
         inLoop: Cell Bool,
         inContract: Cell Bool,
+        lamStack: Cell (List LamFrame),
+        lamDepth: Cell Int,
+        specPauseMaxDepth: Cell Int,
+        sawConcSink: Cell Bool,
     },
 }
 
@@ -394,10 +405,19 @@ pub def stripDotPrefix(name: String): String = {
     if (d >= 0 && d + 1 < n) strSlice(name, d + 1, n) else name
 }
 
-// Lexical type environment: chained list of `(name, Scheme)` frames + base `StrMap Scheme`
+// Lexical type environment: chained list of `(name, Scheme)` frames + parallel binding depths + base `Map String Scheme`
 pub data TypeEnv {
-    MkTypeEnv { locals: List (String, Scheme), base: Map String Scheme },
+    MkTypeEnv { locals: List (String, Scheme), localDepths: List Int, base: Map String Scheme },
 }
+
+def assocLookupWithDepth(xs: List (String, Scheme), ds: List Int, key: String): Option (Scheme, Int) =
+    match (xs, ds) {
+        (Cons((k, v), rx), Cons(d, rd)) ->
+            if (k == key) Some((v, d)) else assocLookupWithDepth(rx, rd, key),
+        (Cons((k, v), rx), Nil) ->
+            if (k == key) Some((v, 0)) else assocLookupWithDepth(rx, Nil, key),
+        _ -> None,
+    }
 
 pub def envLookup(env: TypeEnv, name: String): Option Scheme =
     match assocLookup(env.locals, name) {
@@ -405,11 +425,29 @@ pub def envLookup(env: TypeEnv, name: String): Option Scheme =
         None -> mapGet(env.base, name),
     }
 
+pub def envLookupWithDepth(env: TypeEnv, name: String): (Option Scheme, Int) =
+    match assocLookupWithDepth(env.locals, env.localDepths, name) {
+        Some((s, d)) -> (Some(s), d),
+        None -> (mapGet(env.base, name), -1),
+    }
+
 pub def envExtend(env: TypeEnv, name: String, scm: Scheme): TypeEnv =
-    MkTypeEnv { locals: Cons((name, scm), env.locals), base: env.base }
+    MkTypeEnv { locals: Cons((name, scm), env.locals), localDepths: Cons(0, env.localDepths), base: env.base }
+
+pub def envExtendAt(env: TypeEnv, name: String, scm: Scheme, depth: Int): TypeEnv =
+    MkTypeEnv { locals: Cons((name, scm), env.locals), localDepths: Cons(depth, env.localDepths), base: env.base }
 
 pub def envExtendMany(env: TypeEnv, bindings: List (String, Scheme)): TypeEnv =
-    MkTypeEnv { locals: listAppend(bindings, env.locals), base: env.base }
+    envExtendManyAt(env, bindings, 0)
+
+pub def envExtendManyAt(env: TypeEnv, bindings: List (String, Scheme), depth: Int): TypeEnv =
+    match bindings {
+        Nil -> env,
+        _ -> {
+            let ds = listMap(bindings, _ -> depth);
+            MkTypeEnv { locals: listAppend(bindings, env.locals), localDepths: listAppend(ds, env.localDepths), base: env.base }
+        },
+    }
 
 def hexNibbleByte(v: Int): Int =
     if (v < 10) 48 + v else 87 + v
@@ -560,7 +598,7 @@ def applyExplicitSubstListOpt(ts: List Type, map: Map String Type): Option (List
     if (@changed) Some(listRev(@prefixRev)) else None
 }
 
-def applyExplicitSubstOpt(ty: Type, map: Map String Type): Option Type = match ty {
+pub def applyExplicitSubstOpt(ty: Type, map: Map String Type): Option Type = match ty {
     TyVoid -> None,
     TyCon(_) -> None,
     TyFresh(slot) -> mapGet(map, freshSlotName(slot)),
@@ -604,7 +642,10 @@ pub def applyExplicitSubstList(ts: List Type, map: Map String Type): List Type =
         None -> ts,
     }
 
-def zonkTypeListOpt(subst: TySubst, ts: List Type): Option (List Type) = {
+pub def isRigVarName(v: String): Bool =
+    strLen(v) > 5 && strByteAt(v, 0) == 36 && strByteAt(v, 1) == 114 && strByteAt(v, 2) == 105 && strByteAt(v, 3) == 103 && strByteAt(v, 4) == 95
+
+def zonkTypeListOptTrack(subst: TySubst, ts: List Type, trackRig: Bool, sawRig: Cell Bool): Option (List Type) = {
     let cur = cell ts;
     let prefixRev: Cell (List Type) = cell Nil;
     let changed = cell false;
@@ -612,7 +653,7 @@ def zonkTypeListOpt(subst: TySubst, ts: List Type): Option (List Type) = {
         match @cur {
             Cons(t, rest) -> {
                 cur <- rest;
-                match zonkTypeOpt(subst, t) {
+                match zonkTypeOptTrack(subst, t, trackRig, sawRig) {
                     Some(t2) -> {
                         changed <- true;
                         prefixRev <- Cons(t2, @prefixRev)
@@ -626,12 +667,12 @@ def zonkTypeListOpt(subst: TySubst, ts: List Type): Option (List Type) = {
     if (@changed) Some(listRev(@prefixRev)) else None
 }
 
-def zonkFreshSlotOpt(subst: TySubst, slot: Int): Option Type =
+def zonkFreshSlotOptTrack(subst: TySubst, slot: Int, trackRig: Bool, sawRig: Cell Bool): Option Type =
     match substGetSlot(subst, slot) {
         Some(next) -> match next {
             TyVoid -> Some(next),
             TyCon(_) -> Some(next),
-            _ -> match zonkTypeOpt(subst, next) {
+            _ -> match zonkTypeOptTrack(subst, next, trackRig, sawRig) {
                 None -> Some(next),
                 Some(resolved) -> {
                     substInsertSlot(subst, slot, resolved);
@@ -642,40 +683,42 @@ def zonkFreshSlotOpt(subst: TySubst, slot: Int): Option Type =
         None -> None,
     }
 
-def zonkTypeOpt(subst: TySubst, ty: Type): Option Type = match ty {
+def zonkTypeOptTrack(subst: TySubst, ty: Type, trackRig: Bool, sawRig: Cell Bool): Option Type = match ty {
     TyVoid -> None,
     TyCon(_) -> None,
-    TyFresh(slot) -> zonkFreshSlotOpt(subst, slot),
-    TyVar(v) ->
+    TyFresh(slot) -> zonkFreshSlotOptTrack(subst, slot, trackRig, sawRig),
+    TyVar(v) -> {
+        if (trackRig && !@sawRig && isRigVarName(v)) { sawRig <- true };
         if (mapLen(subst.tsNamed) == 0 && !(strLen(v) >= 2 && strByteAt(v, 0) == 46)) None
         else match substGet(subst, v) {
-        Some(next) -> match next {
-            TyVoid -> Some(next),
-            TyCon(_) -> Some(next),
-            _ -> match zonkTypeOpt(subst, next) {
-                None -> Some(next),
-                Some(resolved) -> {
-                    substInsert(subst, v, resolved);
-                    Some(resolved)
+            Some(next) -> match next {
+                TyVoid -> Some(next),
+                TyCon(_) -> Some(next),
+                _ -> match zonkTypeOptTrack(subst, next, trackRig, sawRig) {
+                    None -> Some(next),
+                    Some(resolved) -> {
+                        substInsert(subst, v, resolved);
+                        Some(resolved)
+                    },
                 },
             },
-        },
-        None -> None,
+            None -> None,
+        }
     },
-    TyComp(b, a) -> match (zonkTypeOpt(subst, b), zonkTypeOpt(subst, a)) {
+    TyComp(b, a) -> match (zonkTypeOptTrack(subst, b, trackRig, sawRig), zonkTypeOptTrack(subst, a, trackRig, sawRig)) {
         (None, None) -> None,
         (Some(b2), None) -> Some(TyComp(b2, a)),
         (None, Some(a2)) -> Some(TyComp(b, a2)),
         (Some(b2), Some(a2)) -> Some(TyComp(b2, a2)),
     },
-    TyTuple(es) -> match zonkTypeListOpt(subst, es) {
+    TyTuple(es) -> match zonkTypeListOptTrack(subst, es, trackRig, sawRig) {
         None -> None,
         Some(es2) -> Some(TyTuple(es2)),
     },
     TyArr(m, ps, r) -> {
-        let mo = zonkTypeOpt(subst, m);
-        let pso = zonkTypeListOpt(subst, ps);
-        let ro = zonkTypeOpt(subst, r);
+        let mo = zonkTypeOptTrack(subst, m, trackRig, sawRig);
+        let pso = zonkTypeListOptTrack(subst, ps, trackRig, sawRig);
+        let ro = zonkTypeOptTrack(subst, r, trackRig, sawRig);
         match (mo, pso, ro) {
             (None, None, None) -> None,
             _ -> Some(TyArr(
@@ -686,6 +729,12 @@ def zonkTypeOpt(subst: TySubst, ty: Type): Option Type = match ty {
         }
     },
 }
+
+def zonkTypeOpt(subst: TySubst, ty: Type): Option Type =
+    zonkTypeOptTrack(subst, ty, false, cell false)
+
+def zonkTypeListOpt(subst: TySubst, ts: List Type): Option (List Type) =
+    zonkTypeListOptTrack(subst, ts, false, cell false)
 
 pub def zonkType(subst: TySubst, ty: Type): Type =
     if (substLen(subst) == 0) ty
@@ -703,18 +752,15 @@ pub def zonkTypeList(subst: TySubst, ts: List Type): List Type =
 
 pub def zonkConstraintsExcept(subst: TySubst, bound: List String, cs: List ConstraintSpec): List ConstraintSpec =
     if (substLen(subst) == 0) cs
-    else listMap(cs, (c: ConstraintSpec) -> MkConstraint {
-        conceptName: c.conceptName,
-        typeArgs: zonkTypeListExcept(subst, bound, c.typeArgs),
-    })
+    else match zonkConstraintsExceptOptTrack(subst, bound, cs, false, cell false) {
+        Some(cs2) -> cs2,
+        None -> cs,
+    }
 
 pub def zonkScheme(subst: TySubst, scm: Scheme): Scheme =
-    if (substLen(subst) == 0) scm
-    else match scm {
-        ScmMono(t) -> match zonkTypeOpt(subst, t) { Some(t2) -> ScmMono(t2), None -> scm },
-        ScmPoly(vs, t) -> match zonkTypeExceptOpt(subst, vs, t) { Some(t2) -> ScmPoly(vs, t2), None -> scm },
-        ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(vs, zonkConstraintsExcept(subst, vs, cs), zonkTypeExcept(subst, vs, t)),
-        ScmSlot -> ScmSlot,
+    match zonkSchemeOptTrack(subst, scm, false, cell false) {
+        Some(s2) -> s2,
+        None -> scm,
     }
 
 def zonkTypeReadOnly(subst: TySubst, ty: Type): Type = match ty {
@@ -758,7 +804,7 @@ pub def zonkSchemeBodyReadOnly(subst: TySubst, scm: Scheme): Type =
         ScmSlot -> TyVoid,
     }
 
-def zonkTypeListExceptOpt(subst: TySubst, bound: List String, ts: List Type): Option (List Type) = {
+def zonkTypeListExceptOptTrack(subst: TySubst, bound: List String, ts: List Type, trackRig: Bool, sawRig: Cell Bool): Option (List Type) = {
     let cur = cell ts;
     let prefixRev: Cell (List Type) = cell Nil;
     let changed = cell false;
@@ -766,7 +812,7 @@ def zonkTypeListExceptOpt(subst: TySubst, bound: List String, ts: List Type): Op
         match @cur {
             Cons(t, rest) -> {
                 cur <- rest;
-                match zonkTypeExceptOpt(subst, bound, t) {
+                match zonkTypeExceptOptTrack(subst, bound, t, trackRig, sawRig) {
                     Some(t2) -> {
                         changed <- true;
                         prefixRev <- Cons(t2, @prefixRev)
@@ -780,27 +826,29 @@ def zonkTypeListExceptOpt(subst: TySubst, bound: List String, ts: List Type): Op
     if (@changed) Some(listRev(@prefixRev)) else None
 }
 
-def zonkTypeExceptOpt(subst: TySubst, bound: List String, ty: Type): Option Type = match ty {
+def zonkTypeExceptOptTrack(subst: TySubst, bound: List String, ty: Type, trackRig: Bool, sawRig: Cell Bool): Option Type = match ty {
     TyVoid -> None,
     TyCon(_) -> None,
-    TyFresh(slot) -> zonkFreshSlotOpt(subst, slot),
+    TyFresh(slot) -> zonkFreshSlotOptTrack(subst, slot, trackRig, sawRig),
     TyVar(v) ->
-        if (listContainsStr(bound, v)) None
-        else zonkTypeOpt(subst, ty),
-    TyComp(b, a) -> match (zonkTypeExceptOpt(subst, bound, b), zonkTypeExceptOpt(subst, bound, a)) {
+        if (listContainsStr(bound, v)) {
+            if (trackRig && !@sawRig && isRigVarName(v)) { sawRig <- true };
+            None
+        } else zonkTypeOptTrack(subst, ty, trackRig, sawRig),
+    TyComp(b, a) -> match (zonkTypeExceptOptTrack(subst, bound, b, trackRig, sawRig), zonkTypeExceptOptTrack(subst, bound, a, trackRig, sawRig)) {
         (None, None) -> None,
         (Some(b2), None) -> Some(TyComp(b2, a)),
         (None, Some(a2)) -> Some(TyComp(b, a2)),
         (Some(b2), Some(a2)) -> Some(TyComp(b2, a2)),
     },
-    TyTuple(es) -> match zonkTypeListExceptOpt(subst, bound, es) {
+    TyTuple(es) -> match zonkTypeListExceptOptTrack(subst, bound, es, trackRig, sawRig) {
         None -> None,
         Some(es2) -> Some(TyTuple(es2)),
     },
     TyArr(m, ps, r) -> {
-        let mo = zonkTypeExceptOpt(subst, bound, m);
-        let pso = zonkTypeListExceptOpt(subst, bound, ps);
-        let ro = zonkTypeExceptOpt(subst, bound, r);
+        let mo = zonkTypeExceptOptTrack(subst, bound, m, trackRig, sawRig);
+        let pso = zonkTypeListExceptOptTrack(subst, bound, ps, trackRig, sawRig);
+        let ro = zonkTypeExceptOptTrack(subst, bound, r, trackRig, sawRig);
         match (mo, pso, ro) {
             (None, None, None) -> None,
             _ -> Some(TyArr(
@@ -814,36 +862,259 @@ def zonkTypeExceptOpt(subst: TySubst, bound: List String, ty: Type): Option Type
 
 def zonkTypeExcept(subst: TySubst, bound: List String, ty: Type): Type =
     if (substLen(subst) == 0) ty
-    else match zonkTypeExceptOpt(subst, bound, ty) {
+    else match zonkTypeExceptOptTrack(subst, bound, ty, false, cell false) {
         Some(t2) -> t2,
         None -> ty,
     }
 
 def zonkTypeListExcept(subst: TySubst, bound: List String, ts: List Type): List Type =
     if (substLen(subst) == 0) ts
-    else match zonkTypeListExceptOpt(subst, bound, ts) {
+    else match zonkTypeListExceptOptTrack(subst, bound, ts, false, cell false) {
         Some(ts2) -> ts2,
         None -> ts,
     }
 
-def zonkFormList(subst: TySubst, fs: List Form): List Form =
-    listMap(fs, f -> zonkForm(subst, f))
+def zonkConstraintsExceptOptTrack(subst: TySubst, bound: List String, cs: List ConstraintSpec, trackRig: Bool, sawRig: Cell Bool): Option (List ConstraintSpec) = {
+    let cur = cell cs;
+    let rev: Cell (List ConstraintSpec) = cell Nil;
+    let changed = cell false;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(c, rest) -> {
+                cur <- rest;
+                match zonkTypeListExceptOptTrack(subst, bound, c.typeArgs, trackRig, sawRig) {
+                    Some(as2) -> {
+                        changed <- true;
+                        rev <- Cons(MkConstraint { conceptName: c.conceptName, typeArgs: as2 }, @rev)
+                    },
+                    None -> rev <- Cons(c, @rev),
+                }
+            },
+            Nil -> (),
+        }
+    };
+    if (@changed) Some(listRev(@rev)) else None
+}
 
-pub def zonkForm(subst: TySubst, f: Form): Form = {
-    let nnode = match f.node {
-        ExTuple(es) -> ExTuple(zonkFormList(subst, es)),
-        ExStructInit(nm, fs) -> ExStructInit(nm, listMap(fs, entry -> { let (k, e) = entry; (k, zonkForm(subst, e)) })),
-        ExStructUpdate(nm, base, fs) -> ExStructUpdate(nm, zonkForm(subst, base), listMap(fs, entry -> { let (k, e) = entry; (k, zonkForm(subst, e)) })),
-        ExList(es) -> ExList(zonkFormList(subst, es)),
-        ExBlock(es) -> ExBlock(zonkFormList(subst, es)),
+def zonkSchemeOptTrack(subst: TySubst, scm: Scheme, trackRig: Bool, sawRig: Cell Bool): Option Scheme =
+    if (substLen(subst) == 0 && !trackRig) None
+    else match scm {
+        ScmSlot -> None,
+        ScmMono(t) -> match zonkTypeOptTrack(subst, t, trackRig, sawRig) {
+            Some(t2) -> Some(ScmMono(t2)),
+            None -> None,
+        },
+        ScmPoly(vs, t) -> {
+            if (trackRig && !@sawRig && any(vs, isRigVarName)) { sawRig <- true };
+            match zonkTypeExceptOptTrack(subst, vs, t, trackRig, sawRig) {
+                Some(t2) -> Some(ScmPoly(vs, t2)),
+                None -> None,
+            }
+        },
+        ScmPolyConstrained(vs, cs, t) -> {
+            if (trackRig && !@sawRig && any(vs, isRigVarName)) { sawRig <- true };
+            let cso = zonkConstraintsExceptOptTrack(subst, vs, cs, trackRig, sawRig);
+            let to = zonkTypeExceptOptTrack(subst, vs, t, trackRig, sawRig);
+            match (cso, to) {
+                (None, None) -> None,
+                _ -> Some(ScmPolyConstrained(
+                    vs,
+                    match cso { Some(x) -> x, None -> cs },
+                    match to { Some(x) -> x, None -> t }
+                )),
+            }
+        },
+    }
+
+pub def zonkSchemeTrackRig(subst: TySubst, scm: Scheme, sawRig: Cell Bool): Scheme =
+    match zonkSchemeOptTrack(subst, scm, true, sawRig) {
+        Some(s2) -> s2,
+        None -> scm,
+    }
+
+def zonkFormListOptTrack(subst: TySubst, fs: List Form, trackRig: Bool, sawRig: Cell Bool): Option (List Form) = {
+    let cur = cell fs;
+    let rev: Cell (List Form) = cell Nil;
+    let changed = cell false;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(f, rest) -> {
+                cur <- rest;
+                match zonkFormOptTrack(subst, f, trackRig, sawRig) {
+                    Some(f2) -> {
+                        changed <- true;
+                        rev <- Cons(f2, @rev)
+                    },
+                    None -> rev <- Cons(f, @rev),
+                }
+            },
+            Nil -> (),
+        }
+    };
+    if (@changed) Some(listRev(@rev)) else None
+}
+
+def zonkNamedFormsOptTrack(subst: TySubst, fs: List (String, Form), trackRig: Bool, sawRig: Cell Bool): Option (List (String, Form)) = {
+    let cur = cell fs;
+    let rev: Cell (List (String, Form)) = cell Nil;
+    let changed = cell false;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons((k, e), rest) -> {
+                cur <- rest;
+                match zonkFormOptTrack(subst, e, trackRig, sawRig) {
+                    Some(e2) -> {
+                        changed <- true;
+                        rev <- Cons((k, e2), @rev)
+                    },
+                    None -> rev <- Cons((k, e), @rev),
+                }
+            },
+            Nil -> (),
+        }
+    };
+    if (@changed) Some(listRev(@rev)) else None
+}
+
+def zonkSpannedFormsOptTrack(subst: TySubst, fs: List (Span, Form), trackRig: Bool, sawRig: Cell Bool): Option (List (Span, Form)) = {
+    let cur = cell fs;
+    let rev: Cell (List (Span, Form)) = cell Nil;
+    let changed = cell false;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons((sp, e), rest) -> {
+                cur <- rest;
+                match zonkFormOptTrack(subst, e, trackRig, sawRig) {
+                    Some(e2) -> {
+                        changed <- true;
+                        rev <- Cons((sp, e2), @rev)
+                    },
+                    None -> rev <- Cons((sp, e), @rev),
+                }
+            },
+            Nil -> (),
+        }
+    };
+    if (@changed) Some(listRev(@rev)) else None
+}
+
+def zonkVarDeclsOptTrack(subst: TySubst, ps: List VarDecl, trackRig: Bool, sawRig: Cell Bool): Option (List VarDecl) = {
+    let cur = cell ps;
+    let rev: Cell (List VarDecl) = cell Nil;
+    let changed = cell false;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(vd, rest) -> {
+                cur <- rest;
+                match zonkSchemeOptTrack(subst, vd.vscm, trackRig, sawRig) {
+                    Some(s2) -> {
+                        changed <- true;
+                        rev <- Cons(MkVarDecl { vname: vd.vname, vscm: s2 }, @rev)
+                    },
+                    None -> rev <- Cons(vd, @rev),
+                }
+            },
+            Nil -> (),
+        }
+    };
+    if (@changed) Some(listRev(@rev)) else None
+}
+
+def zonkMatchArmsOptTrack(subst: TySubst, arms: List MatchArm, trackRig: Bool, sawRig: Cell Bool): Option (List MatchArm) = {
+    let cur = cell arms;
+    let rev: Cell (List MatchArm) = cell Nil;
+    let changed = cell false;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(a, rest) -> {
+                cur <- rest;
+                let go = match a.guard {
+                    Some(g) -> zonkFormOptTrack(subst, g, trackRig, sawRig),
+                    None -> None,
+                };
+                let bo = zonkFormOptTrack(subst, a.body, trackRig, sawRig);
+                match (go, bo) {
+                    (None, None) -> rev <- Cons(a, @rev),
+                    _ -> {
+                        changed <- true;
+                        let ng = match go { Some(g2) -> Some(g2), None -> a.guard };
+                        let nb = match bo { Some(b2) -> b2, None -> a.body };
+                        rev <- Cons(MkMatchArm { pat: a.pat, guard: ng, body: nb }, @rev)
+                    },
+                }
+            },
+            Nil -> (),
+        }
+    };
+    if (@changed) Some(listRev(@rev)) else None
+}
+
+def zonkEnsuresOptTrack(subst: TySubst, ecs: List EnsuresClause, trackRig: Bool, sawRig: Cell Bool): Option (List EnsuresClause) = {
+    let cur = cell ecs;
+    let rev: Cell (List EnsuresClause) = cell Nil;
+    let changed = cell false;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(ec, rest) -> {
+                cur <- rest;
+                match zonkFormOptTrack(subst, ec.ecExpr, trackRig, sawRig) {
+                    Some(e2) -> {
+                        changed <- true;
+                        rev <- Cons(MkEnsuresClause { ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: e2 }, @rev)
+                    },
+                    None -> rev <- Cons(ec, @rev),
+                }
+            },
+            Nil -> (),
+        }
+    };
+    if (@changed) Some(listRev(@rev)) else None
+}
+
+def zonkFormOptTrack(subst: TySubst, f: Form, trackRig: Bool, sawRig: Cell Bool): Option Form = {
+    let nodeOpt: Option Expr = match f.node {
+        ExLit(_) -> None,
+        ExVar(_) -> None,
+        ExBreak -> None,
+        ExContinue -> None,
+        ExTuple(es) -> match zonkFormListOptTrack(subst, es, trackRig, sawRig) {
+            Some(es2) -> Some(ExTuple(es2)),
+            None -> None,
+        },
+        ExStructInit(nm, fs) -> match zonkNamedFormsOptTrack(subst, fs, trackRig, sawRig) {
+            Some(fs2) -> Some(ExStructInit(nm, fs2)),
+            None -> None,
+        },
+        ExStructUpdate(nm, base, fs) -> {
+            let bo = zonkFormOptTrack(subst, base, trackRig, sawRig);
+            let fso = zonkNamedFormsOptTrack(subst, fs, trackRig, sawRig);
+            match (bo, fso) {
+                (None, None) -> None,
+                _ -> Some(ExStructUpdate(
+                    nm,
+                    match bo { Some(b2) -> b2, None -> base },
+                    match fso { Some(fs2) -> fs2, None -> fs }
+                )),
+            }
+        },
+        ExList(es) -> match zonkFormListOptTrack(subst, es, trackRig, sawRig) {
+            Some(es2) -> Some(ExList(es2)),
+            None -> None,
+        },
+        ExBlock(es) -> match zonkFormListOptTrack(subst, es, trackRig, sawRig) {
+            Some(es2) -> Some(ExBlock(es2)),
+            None -> None,
+        },
         ExApply(fnF, args) -> {
-            let zFn = zonkForm(subst, fnF);
-            let zArgs = zonkFormList(subst, args);
+            let fno = zonkFormOptTrack(subst, fnF, trackRig, sawRig);
+            let argso = zonkFormListOptTrack(subst, args, trackRig, sawRig);
+            let zFn = match fno { Some(x) -> x, None -> fnF };
+            let zArgs = match argso { Some(x) -> x, None -> args };
             match (zFn.node, zArgs) {
                 (ExVar("$gs$try_err"), Cons(arg0, Nil)) -> {
                     let argTy = zonkType(subst, schemeBody(arg0.ty));
                     let resTy = zonkType(subst, schemeBody(f.ty));
-                    if (typesEqual(argTy, resTy)) arg0.node
+                    if (typesEqual(argTy, resTy)) Some(arg0.node)
                     else {
                         let fromFn = MkForm {
                             pos: zFn.pos,
@@ -851,46 +1122,170 @@ pub def zonkForm(subst: TySubst, f: Form): Form = {
                             annot: None,
                             node: ExVar("std.result.from"),
                         };
-                        ExApply(fromFn, [arg0])
+                        Some(ExApply(fromFn, [arg0]))
                     }
                 },
-                _ -> ExApply(zFn, zArgs),
+                _ -> match (fno, argso) {
+                    (None, None) -> None,
+                    _ -> Some(ExApply(zFn, zArgs)),
+                },
             }
         },
-        ExAbs(ps, rt, body) -> ExAbs(
-            listMap(ps, (vd: VarDecl) -> MkVarDecl { vname: vd.vname, vscm: zonkScheme(subst, vd.vscm) }),
-            mapOption(rt, t -> zonkType(subst, t)),
-            zonkForm(subst, body)
-        ),
-        ExBin(op, l, r) -> ExBin(op, zonkForm(subst, l), zonkForm(subst, r)),
-        ExUn(op, e) -> ExUn(op, zonkForm(subst, e)),
-        ExLet(vd, val, body) ->
-            ExLet(MkVarDecl { vname: vd.vname, vscm: zonkScheme(subst, vd.vscm) }, zonkForm(subst, val), zonkForm(subst, body)),
-        ExIf(c, t, e) -> ExIf(zonkForm(subst, c), zonkForm(subst, t), zonkForm(subst, e)),
-        ExWhile(c, b) -> ExWhile(zonkForm(subst, c), zonkForm(subst, b)),
-        ExFor(pat, iter, b, stopOpt) ->
-            ExFor(pat, zonkForm(subst, iter), zonkForm(subst, b), mapOption(stopOpt, sc -> zonkForm(subst, sc))),
-        ExMatch(s, arms) -> ExMatch(zonkForm(subst, s), listMap(arms, (a: MatchArm) ->
-            MkMatchArm { pat: a.pat, guard: mapOption(a.guard, g -> zonkForm(subst, g)), body: zonkForm(subst, a.body) }
-        )),
-        ExField(e, fld) -> ExField(zonkForm(subst, e), fld),
-        ExTry(e) -> ExTry(zonkForm(subst, e)),
-        ExContract(fc, body) -> ExContract(MkFnContract {
-            fcRequires: listMap(fc.fcRequires, entry -> { let (sp, e) = entry; (sp, zonkForm(subst, e)) }),
-            fcEnsures: listMap(fc.fcEnsures, (ec: EnsuresClause) ->
-                MkEnsuresClause { ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: zonkForm(subst, ec.ecExpr) }
-            ),
-            fcDecreases: listMap(fc.fcDecreases, entry -> { let (sp, e) = entry; (sp, zonkForm(subst, e)) }),
-        }, zonkForm(subst, body)),
-        ExLoopContract(invs, decs, body) -> ExLoopContract(
-            listMap(invs, entry -> { let (sp, e) = entry; (sp, zonkForm(subst, e)) }),
-            listMap(decs, entry -> { let (sp, e) = entry; (sp, zonkForm(subst, e)) }),
-            zonkForm(subst, body)
-        ),
-        other -> other,
+        ExAbs(ps, rt, body) -> {
+            let pso = zonkVarDeclsOptTrack(subst, ps, trackRig, sawRig);
+            let rto = match rt {
+                Some(t) -> zonkTypeOptTrack(subst, t, trackRig, sawRig),
+                None -> None,
+            };
+            let bo = zonkFormOptTrack(subst, body, trackRig, sawRig);
+            match (pso, rto, bo) {
+                (None, None, None) -> None,
+                _ -> Some(ExAbs(
+                    match pso { Some(ps2) -> ps2, None -> ps },
+                    match rto { Some(t2) -> Some(t2), None -> rt },
+                    match bo { Some(b2) -> b2, None -> body }
+                )),
+            }
+        },
+        ExBin(op, l, r) -> {
+            let lo = zonkFormOptTrack(subst, l, trackRig, sawRig);
+            let ro = zonkFormOptTrack(subst, r, trackRig, sawRig);
+            match (lo, ro) {
+                (None, None) -> None,
+                _ -> Some(ExBin(op, match lo { Some(x) -> x, None -> l }, match ro { Some(x) -> x, None -> r })),
+            }
+        },
+        ExUn(op, e) -> match zonkFormOptTrack(subst, e, trackRig, sawRig) {
+            Some(e2) -> Some(ExUn(op, e2)),
+            None -> None,
+        },
+        ExLet(vd, val, body) -> {
+            let vso = zonkSchemeOptTrack(subst, vd.vscm, trackRig, sawRig);
+            let vo = zonkFormOptTrack(subst, val, trackRig, sawRig);
+            let bo = zonkFormOptTrack(subst, body, trackRig, sawRig);
+            match (vso, vo, bo) {
+                (None, None, None) -> None,
+                _ -> Some(ExLet(
+                    match vso { Some(s2) -> MkVarDecl { vname: vd.vname, vscm: s2 }, None -> vd },
+                    match vo { Some(v2) -> v2, None -> val },
+                    match bo { Some(b2) -> b2, None -> body }
+                )),
+            }
+        },
+        ExIf(c, t, e) -> {
+            let co = zonkFormOptTrack(subst, c, trackRig, sawRig);
+            let to = zonkFormOptTrack(subst, t, trackRig, sawRig);
+            let eo = zonkFormOptTrack(subst, e, trackRig, sawRig);
+            match (co, to, eo) {
+                (None, None, None) -> None,
+                _ -> Some(ExIf(
+                    match co { Some(x) -> x, None -> c },
+                    match to { Some(x) -> x, None -> t },
+                    match eo { Some(x) -> x, None -> e }
+                )),
+            }
+        },
+        ExWhile(c, b) -> {
+            let co = zonkFormOptTrack(subst, c, trackRig, sawRig);
+            let bo = zonkFormOptTrack(subst, b, trackRig, sawRig);
+            match (co, bo) {
+                (None, None) -> None,
+                _ -> Some(ExWhile(match co { Some(x) -> x, None -> c }, match bo { Some(x) -> x, None -> b })),
+            }
+        },
+        ExFor(pat, iter, b, stopOpt) -> {
+            let io = zonkFormOptTrack(subst, iter, trackRig, sawRig);
+            let bo = zonkFormOptTrack(subst, b, trackRig, sawRig);
+            let so = match stopOpt {
+                Some(sc) -> zonkFormOptTrack(subst, sc, trackRig, sawRig),
+                None -> None,
+            };
+            match (io, bo, so) {
+                (None, None, None) -> None,
+                _ -> Some(ExFor(
+                    pat,
+                    match io { Some(x) -> x, None -> iter },
+                    match bo { Some(x) -> x, None -> b },
+                    match so { Some(x) -> Some(x), None -> stopOpt }
+                )),
+            }
+        },
+        ExMatch(s, arms) -> {
+            let so = zonkFormOptTrack(subst, s, trackRig, sawRig);
+            let ao = zonkMatchArmsOptTrack(subst, arms, trackRig, sawRig);
+            match (so, ao) {
+                (None, None) -> None,
+                _ -> Some(ExMatch(match so { Some(x) -> x, None -> s }, match ao { Some(x) -> x, None -> arms })),
+            }
+        },
+        ExField(e, fld) -> match zonkFormOptTrack(subst, e, trackRig, sawRig) {
+            Some(e2) -> Some(ExField(e2, fld)),
+            None -> None,
+        },
+        ExTry(e) -> match zonkFormOptTrack(subst, e, trackRig, sawRig) {
+            Some(e2) -> Some(ExTry(e2)),
+            None -> None,
+        },
+        ExContract(fc, body) -> {
+            let ro = zonkSpannedFormsOptTrack(subst, fc.fcRequires, trackRig, sawRig);
+            let eo = zonkEnsuresOptTrack(subst, fc.fcEnsures, trackRig, sawRig);
+            let dco = zonkSpannedFormsOptTrack(subst, fc.fcDecreases, trackRig, sawRig);
+            let bo = zonkFormOptTrack(subst, body, trackRig, sawRig);
+            match (ro, eo, dco, bo) {
+                (None, None, None, None) -> None,
+                _ -> {
+                    let nfc = match (ro, eo, dco) {
+                        (None, None, None) -> fc,
+                        _ -> MkFnContract {
+                            fcRequires: match ro { Some(x) -> x, None -> fc.fcRequires },
+                            fcEnsures: match eo { Some(x) -> x, None -> fc.fcEnsures },
+                            fcDecreases: match dco { Some(x) -> x, None -> fc.fcDecreases },
+                        },
+                    };
+                    Some(ExContract(nfc, match bo { Some(x) -> x, None -> body }))
+                },
+            }
+        },
+        ExLoopContract(invs, decs, body) -> {
+            let io = zonkSpannedFormsOptTrack(subst, invs, trackRig, sawRig);
+            let dco = zonkSpannedFormsOptTrack(subst, decs, trackRig, sawRig);
+            let bo = zonkFormOptTrack(subst, body, trackRig, sawRig);
+            match (io, dco, bo) {
+                (None, None, None) -> None,
+                _ -> Some(ExLoopContract(
+                    match io { Some(x) -> x, None -> invs },
+                    match dco { Some(x) -> x, None -> decs },
+                    match bo { Some(x) -> x, None -> body }
+                )),
+            }
+        },
     };
-    MkForm { pos: f.pos, ty: zonkScheme(subst, f.ty), annot: f.annot, node: nnode }
+    let tyo = zonkSchemeOptTrack(subst, f.ty, trackRig, sawRig);
+    match (nodeOpt, tyo) {
+        (None, None) -> None,
+        _ -> Some(MkForm {
+            pos: f.pos,
+            ty: match tyo { Some(t2) -> t2, None -> f.ty },
+            annot: f.annot,
+            node: match nodeOpt { Some(n2) -> n2, None -> f.node },
+        }),
+    }
 }
+
+pub def zonkFormOpt(subst: TySubst, f: Form): Option Form =
+    zonkFormOptTrack(subst, f, false, cell false)
+
+pub def zonkFormTrackRig(subst: TySubst, f: Form, sawRig: Cell Bool): Form =
+    match zonkFormOptTrack(subst, f, true, sawRig) {
+        Some(f2) -> f2,
+        None -> f,
+    }
+
+pub def zonkForm(subst: TySubst, f: Form): Form =
+    match zonkFormOpt(subst, f) {
+        Some(f2) -> f2,
+        None -> f,
+    }
 
 def occursInList(v: String, ts: List Type): Bool = match ts {
     Nil -> false,
@@ -1170,86 +1565,7 @@ def pickExpandedMode(ctx: InferCtx, fixedModeOpt: Option Type): Type = match fix
 def stripStdMapPrefix(name: String): String =
     if (strStartsWith(name, "std.map.")) strSlice(name, 8, strLen(name)) else name
 
-extern "sdr_sys_realpath" def c_unify_realpath(path: String): Option Ptr
-extern "free" def c_unify_free(p: Ptr): Void
-
-def normalizePathSlashes(p: String): String = {
-    let n = strLen(p);
-    let hasBs = cell false;
-    let i = cell 0;
-    while (@i < n && !@hasBs) {
-        if (strByteAt(p, @i) == 92) { hasBs <- true };
-        i <- @i + 1
-    };
-    if (!@hasBs) p
-    else {
-        let out = bytesWithCap(n);
-        let j = cell 0;
-        while (@j < n) {
-            let b = strByteAt(p, @j);
-            bytesPushByte(out, if (b == 92) 47 else b);
-            j <- @j + 1
-        };
-        bytesToString(out)
-    }
-}
-
-def realpathOptStr(p: String): Option String = match c_unify_realpath(p) {
-    Some(rp) -> {
-        let b = bytesNew();
-        bytesPushStr(b, ptrToString(rp));
-        let res = bytesToString(b);
-        c_unify_free(rp);
-        Some(res)
-    },
-    None -> None,
-}
-
-def resolveUnifyRealPathRec(p: String): String = match realpathOptStr(p) {
-    Some(res) -> res,
-    None -> {
-        let parent = pathDirname(p);
-        let base = pathBasename(p);
-        if (parent == "." && p != ".") {
-            match realpathOptStr(".") {
-                Some(cwd) -> pathJoin(cwd, base),
-                None -> p,
-            }
-        } else if (parent != p && parent != "" && parent != "." && parent != "/") {
-            pathJoin(resolveUnifyRealPathRec(parent), base)
-        } else p
-    },
-}
-
-pub def canonicalUnifyPath(p: String): String = {
-    let resolved = resolveUnifyRealPathRec(p);
-    if (hostOs() == "windows") normalizePathSlashes(resolved) else resolved
-}
-
-pub def cachedPkgPrefix(): String = {
-    let homeDir = match getEnv("SIDRA_HOME") {
-        Some(h) if (strLen(h) > 0) -> h,
-        _ -> match getEnv("HOME") {
-            Some(home) if (strLen(home) > 0) -> pathJoin(home, ".sidra"),
-            _ -> match getEnv("USERPROFILE") {
-                Some(up) if (strLen(up) > 0) -> pathJoin(up, ".sidra"),
-                _ -> match getEnv("TEMP") {
-                    Some(tmp) if (strLen(tmp) > 0) -> pathJoin(tmp, ".sidra"),
-                    _ -> "/tmp/.sidra",
-                },
-            },
-        },
-    };
-    let norm = canonicalUnifyPath(pathJoin(homeDir, "cache/p"));
-    if (strLen(norm) > 0 && strByteAt(norm, strLen(norm) - 1) == 47) norm else norm + "/"
-}
-
-def isBuiltinSpan(sp: Span): Bool = match diagGetFile(sp.fileId) {
-    Some(sf) ->
-        sf.sfIsBuiltinStdlib
-        || strStartsWith(canonicalUnifyPath(sf.sfPath), cachedPkgPrefix()),
-    None -> false,
-}
+def isBuiltinSpan(sp: Span): Bool = diagIsBuiltinFile(sp.fileId)
 
 pub def emitInferWarn(ctx: InferCtx, kind: String, sp: Span, msg: String, hint: String): Void =
     match ctx.pendingWarnsRev {
@@ -2052,6 +2368,10 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         pendingWarnsRev: None,
         inLoop: cell false,
         inContract: cell false,
+        lamStack: cell Nil,
+        lamDepth: cell 0,
+        specPauseMaxDepth: cell 0,
+        sawConcSink: cell false,
     };
     let kStarNames = ["Int", "Int32", "Int64", "Float", "Float32", "Char", "String", "Bool", "Void", "Ptr", "ForeignPtr", "ScopedPtr", "AtomicInt", "$Local", "$Shared", "$Scoped"];
     forEach(kStarNames, n -> mapInsert(ctx.tyConKinds, n, KStar));
@@ -2143,6 +2463,10 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
         pendingWarnsRev: None,
         inLoop: cell false,
         inContract: cell false,
+        lamStack: cell Nil,
+        lamDepth: cell 0,
+        specPauseMaxDepth: cell 0,
+        sawConcSink: cell false,
     }
 
 pub def cloneInferCtxForPass6Retry(
@@ -2186,6 +2510,10 @@ pub def cloneInferCtxForPass6Retry(
         pendingWarnsRev: None,
         inLoop: cell false,
         inContract: cell false,
+        lamStack: cell Nil,
+        lamDepth: cell 0,
+        specPauseMaxDepth: cell 0,
+        sawConcSink: cell false,
     }
 
 def mapStrToEntries(m: Map String a): List (String, a) = {
@@ -2347,6 +2675,10 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, Map String Scheme
         pendingWarnsRev: Some(cell Nil),
         inLoop: cell false,
         inContract: cell false,
+        lamStack: cell Nil,
+        lamDepth: cell 0,
+        specPauseMaxDepth: cell 0,
+        sawConcSink: cell false,
     };
     (ctx, baseMap)
 }

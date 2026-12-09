@@ -32715,6 +32715,10 @@ fi
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
 PASS=$((PASS + 1))
 
+# 101. P7.1 Frontend Hotspots Regression Suite
+PARSEC_PKG_SRC="$PARSEC_PKG_SRC" SIDRA_BIN="$SIDRA_BIN" EXE_EXT="$EXE_EXT" sh tests/p7_1_frontend_hotspots.sh
+PASS=$((PASS + 1))
+
 # 102. P7.3 Incremental `.sdri` Red-Light Fast-Path, `concSink` Unlock, and Reverse-Dependency BFS Cascade
 T101_ROOT="$TMP_DIR/t101_p73_sdri"
 rm -rf "$T101_ROOT"
