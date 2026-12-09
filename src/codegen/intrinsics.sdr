@@ -16,7 +16,13 @@ use codegen.shared.{parseCArrayType, extractAdtNameAndArgs}
 use core.{
     TaggedTerm, TmLit, TmVar, TmApplyDir, TmLet, TmBin, TmUn, TmMatch, CoreArm, isStackAlloc
 }
-use core.bce.{bceOnCellSet, bceIsSafeContainerIndex, bceMarkDiverged}
+use core.bce.{bceOnCellSet, bceIsSafeContainerIndex, bceMarkDiverged, BceWritesList}
+use core.refinement.{
+    RefW64, RefW32,
+    refOnCellSet, refMarkDiverged, refApplyAssumeTerm,
+    refMarkWrites, refWritesSince, refQueryCellFact, refQueryFactForTerm,
+    refFactProvesNonZero, refFactProvesNotNeg1, refFactProvesNotMin
+}
 use codegen.ir.{
     SimdInfo, parseSimdType,
     VarSlot, InlineCellSlot, DeferredInlineCell, ActiveInlineCell,
@@ -39,8 +45,9 @@ use codegen.ir.{
     boxSidraValue, unboxSidraValue, emitNullableBoxToPair,
     emitClosureFnSlot, emitClosureFvsPtr, emitGcSafepointPoll,
     tbaaClsField, tbaaStrLen, tbaaStrBytes, tbaaArrLen, tbaaArrElem, tbaaCell,
-    rangeMetaNonNegI64, profColdTrue,
+    rangeMetaNonNegI64, rangeMetaForRefFact, profColdTrue,
     recordBceArrElided, recordBceStrElided,
+    recordRefDivZeroElided, recordRefDivOvElided, recordRefContractFacts,
     getOrEmitThunkRunner, getOrEmitActorRunner, getOrEmitTabulateRunner,
     containerSlot, isContainerCell, isContainerBorrowedScrut, isOwnedCell,
     hasScopedPlan, lowerBindingStorage, unmanagedBytes, emitAtomicBytes, emitRawBytes,
@@ -689,8 +696,21 @@ pub def tryEmitSimdIntrinsic(
             None -> Some("zeroinitializer"),
             Some(si) -> {
                 let op = extractConstIntTerm(nthArgTerm(args, 0));
-                let va = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
-                let vb = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 2), locals, false);
+                let lhsVecTm = nthArgTerm(args, 1);
+                let rhsVecTm = nthArgTerm(args, 2);
+                let logBeforeVec = match @fctx.fcRefState {
+                    Some(st) -> refMarkWrites(st),
+                    None -> 0,
+                };
+                let va = (hooks.behEmitTerm)(mctx, fctx, lhsVecTm, locals, false);
+                let vb = (hooks.behEmitTerm)(mctx, fctx, rhsVecTm, locals, false);
+                let vecDirty = match @fctx.fcRefState {
+                    Some(st) -> match refWritesSince(st, logBeforeVec) {
+                        BceWritesList(Nil) -> false,
+                        _ -> true,
+                    },
+                    None -> false,
+                };
                 if (op == 0) {
                     let ins = if (si.siFloat) "fadd " else "add ";
                     Some(emitAssign(fctx, ins + si.siVecLlvm + " " + va + ", " + vb))
@@ -705,19 +725,67 @@ pub def tryEmitSimdIntrinsic(
                         let ins = if (op == 3) "fdiv " else "frem ";
                         Some(emitAssign(fctx, ins + si.siVecLlvm + " " + va + ", " + vb))
                     } else {
-                        let zCmp = emitAssign(fctx, "icmp eq " + si.siVecLlvm + " " + vb + ", zeroinitializer");
-                        let iNTy = "i" + intToStr(si.siLanes);
-                        let zBits = emitAssign(fctx, "bitcast <" + intToStr(si.siLanes) + " x i1> " + zCmp + " to " + iNTy);
-                        let anyZ = emitAssign(fctx, "icmp ne " + iNTy + " " + zBits + ", 0");
-                        let trapBlk = appendBlock(fctx, "simd.div.zero");
-                        let okBlk = appendBlock(fctx, "simd.div.ok");
-                        emitCondBrProf(fctx, anyZ, trapBlk, okBlk, profColdTrue(mctx));
-                        setInsertBlock(fctx, trapBlk);
-                        emitLine(fctx, "call void @sdr_div_zero_fail()");
-                        emitTermLine(fctx, "unreachable");
-                        setInsertBlock(fctx, okBlk);
+                        let isSplatCall = (tm: TaggedTerm) -> match tm.tnode {
+                            TmApplyDir(svd, Cons(sArg, Nil))
+                                if (svd.vname == "__simdSplat" && !mapContains(mctx.mcFns, "__simdSplat") && !mapContains(mctx.mcExterns, "__simdSplat")) ->
+                                Some(sArg),
+                            _ -> None,
+                        };
+                        let (rhsNonZero, ovImpossible) = if (mctx.mcIsLayoutOnly || vecDirty) (false, false)
+                        else match isSplatCall(rhsVecTm) {
+                            None -> (false, false),
+                            Some(rhsScalar) ->
+                                if (si.siElemBytes == 8) {
+                                    let rf = refQueryFactForTerm(@fctx.fcRefState, rhsScalar, RefW64);
+                                    let nz = refFactProvesNonZero(rf);
+                                    let ovImp =
+                                        if (si.siUnsigned) true
+                                        else if (refFactProvesNotNeg1(rf)) true
+                                        else match isSplatCall(lhsVecTm) {
+                                            Some(lhsScalar) -> refFactProvesNotMin(refQueryFactForTerm(@fctx.fcRefState, lhsScalar, RefW64)),
+                                            None -> false,
+                                        };
+                                    (nz, ovImp)
+                                } else if (si.siElemBytes == 4) {
+                                    let rf = refQueryFactForTerm(@fctx.fcRefState, rhsScalar, RefW32);
+                                    let nz = refFactProvesNonZero(rf);
+                                    let ovImp =
+                                        if (si.siUnsigned) true
+                                        else if (refFactProvesNotNeg1(rf)) true
+                                        else match isSplatCall(lhsVecTm) {
+                                            Some(lhsScalar) -> refFactProvesNotMin(refQueryFactForTerm(@fctx.fcRefState, lhsScalar, RefW32)),
+                                            None -> false,
+                                        };
+                                    (nz, ovImp)
+                                } else match tryExtractConstInt64(rhsScalar) {
+                                    Some(k) -> {
+                                        let mask = if (si.siElemBytes == 1) 255 else 65535;
+                                        let kv = k & mask;
+                                        (kv != 0, si.siUnsigned || kv != mask)
+                                    },
+                                    None -> (false, false),
+                                }
+                        };
+                        if (rhsNonZero) recordRefDivZeroElided();
+                        if (!rhsNonZero) {
+                            let zCmp = emitAssign(fctx, "icmp eq " + si.siVecLlvm + " " + vb + ", zeroinitializer");
+                            let iNTy = "i" + intToStr(si.siLanes);
+                            let zBits = emitAssign(fctx, "bitcast <" + intToStr(si.siLanes) + " x i1> " + zCmp + " to " + iNTy);
+                            let anyZ = emitAssign(fctx, "icmp ne " + iNTy + " " + zBits + ", 0");
+                            let trapBlk = appendBlock(fctx, "simd.div.zero");
+                            let okBlk = appendBlock(fctx, "simd.div.ok");
+                            emitCondBrProf(fctx, anyZ, trapBlk, okBlk, profColdTrue(mctx));
+                            setInsertBlock(fctx, trapBlk);
+                            emitLine(fctx, "call void @sdr_div_zero_fail()");
+                            emitTermLine(fctx, "unreachable");
+                            setInsertBlock(fctx, okBlk)
+                        };
                         if (si.siUnsigned) {
                             let ins = if (op == 3) "udiv " else "urem ";
+                            Some(emitAssign(fctx, ins + si.siVecLlvm + " " + va + ", " + vb))
+                        } else if (ovImpossible) {
+                            recordRefDivOvElided();
+                            let ins = if (op == 3) "sdiv " else "srem ";
                             Some(emitAssign(fctx, ins + si.siVecLlvm + " " + va + ", " + vb))
                         } else {
                             let minScalar =
@@ -1377,6 +1445,10 @@ pub def tryEmitIntrinsic(
             Some(bceSt) -> bceMarkDiverged(bceSt),
             None -> (),
         };
+        match @fctx.fcRefState {
+            Some(refSt) -> refMarkDiverged(refSt),
+            None -> (),
+        };
         Some(if (isVoidSidraType(retTy)) "0" else llvmZeroValue(getValLlvmType(retTy)))
     } else if (name == "__sdr_main_report_err") {
         if (isFreestandingMode()) {
@@ -1386,19 +1458,27 @@ pub def tryEmitIntrinsic(
             emitLine(fctx, "call void @sdr_main_report_err_len(ptr " + ea(0) + ")");
             Some("0")
         }
-    } else if (name == "__sdr_requires" || name == "assert" || name == "$gs$assert") {
+    } else if (name == "__sdr_requires" || name == "__sdr_invariant" || name == "assert" || name == "$gs$assert") {
         if (fctx.fcVerifiedSafe) {
             match args {
-                Cons(a0, _) ->
-                    if (isPureScalarAssumeTerm(mctx, a0)) {
+                Cons(a0, _) -> {
+                    match @fctx.fcRefState {
+                        Some(refSt) -> {
+                            refApplyAssumeTerm(refSt, @fctx.fcBceState, a0, name == "__sdr_invariant");
+                            recordRefContractFacts()
+                        },
+                        None -> (),
+                    };
+                    if (name != "__sdr_invariant" && isPureScalarAssumeTerm(mctx, a0)) {
                         let condVal = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
                         emitLine(fctx, "call void @llvm.assume(i1 " + condVal + ")");
                         Some("0")
-                    } else Some("0"),
+                    } else Some("0")
+                },
                 Nil -> Some("0"),
             }
         } else Some("0")
-    } else if (name == "__sdr_ensures" || name == "__sdr_invariant" || name == "__sdr_decreases" || name == "assume" || name == "$gs$assume") {
+    } else if (name == "__sdr_ensures" || name == "__sdr_decreases" || name == "assume" || name == "$gs$assume") {
         Some("0")
     } else if (name == "__blackBox") {
         if (isFreestandingMode()) {
@@ -1472,22 +1552,37 @@ pub def tryEmitIntrinsic(
             },
             _ -> None,
         };
+        let cellRangeRef = if (mctx.mcIsLayoutOnly) "" else match a0.tnode {
+            TmVar(cellNm) -> match refQueryCellFact(@fctx.fcRefState, cellNm, retTy) {
+                Some(cf) -> rangeMetaForRefFact(mctx, cf),
+                None -> "",
+            },
+            _ -> "",
+        };
         match deferredValOpt {
             Some(initVal) -> Some(initVal),
             None -> match tryResolveInlineCellTarget(mctx, fctx, hooks, a0, locals) {
                 Some((_, slotPtr, elemTy, _)) -> {
-                    let raw = emitLoadMeta(fctx, getStructFieldLlvmType(elemTy), slotPtr, tbaaCell(mctx, elemTy), "");
+                    let elemLlvm = getStructFieldLlvmType(elemTy);
+                    let useRange = if (elemLlvm == "i64" || elemLlvm == "i32") cellRangeRef else "";
+                    let raw = emitLoadMeta(fctx, elemLlvm, slotPtr, tbaaCell(mctx, elemTy), useRange);
                     Some(unpackStructFieldVal(fctx, elemTy, raw))
                 },
                 None -> {
                     let cellPtr = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
-                    Some(emitLoadMeta(fctx, getValLlvmType(retTy), cellPtr, tbaaCell(mctx, retTy), ""))
+                    let valLlvm = getValLlvmType(retTy);
+                    let useRange = if (valLlvm == "i64" || valLlvm == "i32") cellRangeRef else "";
+                    Some(emitLoadMeta(fctx, valLlvm, cellPtr, tbaaCell(mctx, retTy), useRange))
                 },
             },
         }
     } else if (name == "cellSet" || name == "$gs$cellSet") {
         let a0 = nthArgTerm(args, 0);
         let a1 = nthArgTerm(args, 1);
+        let logBeforeVal = match @fctx.fcRefState {
+            Some(refSt) -> refMarkWrites(refSt),
+            None -> 0,
+        };
         match tryResolveInlineCellTarget(mctx, fctx, hooks, a0, locals) {
             Some((hostPtr, slotPtr, elemTy, hostIsStack)) -> {
                 let newVal = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
@@ -1506,6 +1601,10 @@ pub def tryEmitIntrinsic(
                 };
                 match (@fctx.fcBceState, a0.tnode) {
                     (Some(bceSt), TmVar(cellNm)) -> bceOnCellSet(bceSt, cellNm),
+                    _ -> (),
+                };
+                match (@fctx.fcRefState, a0.tnode) {
+                    (Some(refSt), TmVar(cellNm)) -> refOnCellSet(refSt, cellNm, a1, refWritesSince(refSt, logBeforeVal)),
                     _ -> (),
                 };
                 Some("0")
@@ -1544,6 +1643,10 @@ pub def tryEmitIntrinsic(
                 };
                 match (@fctx.fcBceState, a0.tnode) {
                     (Some(bceSt), TmVar(cellNm)) -> bceOnCellSet(bceSt, cellNm),
+                    _ -> (),
+                };
+                match (@fctx.fcRefState, a0.tnode) {
+                    (Some(refSt), TmVar(cellNm)) -> refOnCellSet(refSt, cellNm, a1, refWritesSince(refSt, logBeforeVal)),
                     _ -> (),
                 };
                 Some("0")
