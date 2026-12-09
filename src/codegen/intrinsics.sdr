@@ -1,6 +1,6 @@
 // Builtin, SIMD, Byte/Array Allocation & Concurrency Intrinsics Emitter (`codegen_builtins`)
 
-use std.control.{Foldable, forEach}
+use std.control.{Foldable, forEach, all, lookup}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen}
 use std.map.{mapGet, mapContains, mapInsert}
@@ -8,19 +8,23 @@ use std.bytes.bytesPushStr
 use std.str.{intToStr, strJoin, strStartsWith}
 use ast.{
     Type, TyVoid, TyCon, TyComp, schemeBody,
-    LitInt, LitStr, OpAdd, UnNeg
+    LitInt, LitStr, OpAdd, UnNeg,
+    Pattern, PatCtor, PatVar, PatWild
 }
 use builtins.{isFreestandingMode, stripRuntimeIntrinsicSuffix}
-use codegen.shared.parseCArrayType
+use codegen.shared.{parseCArrayType, extractAdtNameAndArgs}
 use core.{
-    TaggedTerm, TmLit, TmVar, TmApplyDir, TmLet, TmBin, TmUn, isStackAlloc
+    TaggedTerm, TmLit, TmVar, TmApplyDir, TmLet, TmBin, TmUn, TmMatch, CoreArm, isStackAlloc
 }
 use codegen.ir.{
     SimdInfo, parseSimdType,
-    VarSlot, BindingStorage, GcStorage, OwnedStorage, LoweredBytes,
+    VarSlot, InlineCellSlot, DeferredInlineCell, ActiveInlineCell,
+    BindingStorage, GcStorage, OwnedStorage, LoweredBytes,
     FnEmitCtx, ModEmitCtx, gPortableSimd,
     typeSizeAndAlignFor, isVoidSidraType, isGcPointerType, isNonNullGcPointerType, isNoscanElemType,
-    getValLlvmType, getFnRetLlvmType, llvmZeroValue, llvmZeroValForType, typeHasNonZeroDefault,
+    getValLlvmType, getStructFieldLlvmType, packStructFieldVal, unpackStructFieldVal,
+    getFnRetLlvmType, llvmZeroValue, llvmZeroValForType, typeHasNonZeroDefault,
+    lookupInlineCellAdtSpec, inlineCellAdtHasScanned, computeInlineAdtPayloadLayout,
     llvmSym, emitLlvmMemcpy, emitLlvmMemmove, emitLlvmMemsetZero, isAllZeroBitsTerm,
     ensureCCallbackTrampoline,
     appendBlock, setInsertBlock, blockLabel,
@@ -36,7 +40,7 @@ use codegen.ir.{
     tbaaClsField, tbaaStrLen, tbaaStrBytes, tbaaArrLen, tbaaArrElem, tbaaCell,
     rangeMetaNonNegI64, profColdTrue,
     getOrEmitThunkRunner, getOrEmitActorRunner, getOrEmitTabulateRunner,
-    containerSlot, isContainerCell, isOwnedCell,
+    containerSlot, isContainerCell, isContainerBorrowedScrut, isOwnedCell,
     hasScopedPlan, lowerBindingStorage, unmanagedBytes, emitAtomicBytes, emitRawBytes,
     isScopedStorage, emitScopeRelease, storeOwnerFlag, loadOwnedBuffer,
     ConcatLit, ConcatExpr, isStringTerm, termMayUseScopedBinding, flattenStrConcatParts, emitStrConcatN,
@@ -51,6 +55,75 @@ pub data BuiltinEmitHooks {
 // ============================================================================
 // Binary Operators, Intrinsics, Pattern Matching, and Expression Emission
 // ============================================================================
+
+def tryResolveDirectInlineMatchCell(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    hooks: BuiltinEmitHooks,
+    arg0: TaggedTerm,
+    locals: List (String, VarSlot)
+): Option (String, String, Type, Bool) =
+    match arg0.tnode {
+        TmMatch(scrut, Cons(arm, Nil)) if (match arm.caGuard { None -> true, Some(_) -> false }) ->
+            match (arm.caPat, arm.caBody.tnode) {
+                (PatCtor(_, subPats), TmVar(resId)) ->
+                    if (!all(subPats, (sp: Pattern) -> match sp { PatWild -> true, PatVar(_, _) -> true, _ -> false })) None
+                    else {
+                        let scrutTy = schemeBody(scrut.tscm);
+                        if (isContainerBorrowedScrut(fctx, mctx, scrut)) None
+                        else match lookupInlineCellAdtSpec(scrutTy) {
+                            Some(spec) -> {
+                                let findFieldIdx = (i: Int, ps: List Pattern) -> match ps {
+                                    Cons(PatVar(vn, _), _) if (vn == resId) -> Some(i),
+                                    Cons(_, rest) -> findFieldIdx(i + 1, rest),
+                                    Nil -> None,
+                                };
+                                match findFieldIdx(0, subPats) {
+                                    Some(fieldIdx) -> match lookup(spec.icaFieldElems, fieldIdx) {
+                                        Some(Some(elemTy)) -> {
+                                            let (adtName, typeArgs) = extractAdtNameAndArgs(mctx.mcAdtReg, scrutTy, "");
+                                            let (adtStorageTy, _, _, payloadStructTy) =
+                                                computeInlineAdtPayloadLayout(mctx.mcAdtReg, scrutTy, adtName, typeArgs, mctx.mcPtrSize);
+                                            let hostPtr = (hooks.behEmitTerm)(mctx, fctx, scrut, locals, false);
+                                            let payloadPtr = emitStructFieldPtr(fctx, adtStorageTy, hostPtr, 1);
+                                            let slotPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadPtr, fieldIdx);
+                                            let hostIsStack = match scrut.tnode {
+                                                TmVar(sn) -> !inlineCellAdtHasScanned(scrutTy) && isStackAlloc(mctx.mcEscape, fctx.fcName, sn),
+                                                _ -> false,
+                                            };
+                                            Some((hostPtr, slotPtr, elemTy, hostIsStack))
+                                        },
+                                        _ -> None,
+                                    },
+                                    None -> None,
+                                }
+                            },
+                            None -> None,
+                        }
+                    },
+                _ -> None,
+            },
+        _ -> None,
+    }
+
+def tryResolveInlineCellTarget(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    hooks: BuiltinEmitHooks,
+    arg0: TaggedTerm,
+    locals: List (String, VarSlot)
+): Option (String, String, Type, Bool) =
+    match arg0.tnode {
+        TmVar(vn) -> match lookupVarSlot(locals, mctx, vn) {
+            Some(slot) -> match slot.vsInlineCell {
+                Some(ActiveInlineCell(hostPtr, slotPtr, elemTy, hostIsStack)) ->
+                    Some((hostPtr, slotPtr, elemTy, hostIsStack)),
+                _ -> None,
+            },
+            None -> None,
+        },
+        _ -> tryResolveDirectInlineMatchCell(mctx, fctx, hooks, arg0, locals),
+    }
 
 def tryExtractConstIntTerm(tm: TaggedTerm): Option Int = match tm.tnode {
     TmLit(LitInt(n)) -> Some(n),
@@ -1303,43 +1376,86 @@ pub def tryEmitIntrinsic(
         match buffer { Some(alloc) -> storeOwnerFlag(fctx, cellPtr, alloc.lbReleaseCond), None -> () };
         Some(cellPtr)
     } else if (name == "cellGet" || name == "$gs$cellGet") {
-        let cellPtr = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        Some(emitLoadMeta(fctx, getValLlvmType(retTy), cellPtr, tbaaCell(mctx, retTy), ""))
+        let a0 = nthArgTerm(args, 0);
+        let deferredValOpt = match a0.tnode {
+            TmVar(vn) -> match lookupVarSlot(locals, mctx, vn) {
+                Some(slot) -> match slot.vsInlineCell {
+                    Some(DeferredInlineCell(initVal, _)) -> Some(initVal),
+                    _ -> None,
+                },
+                None -> None,
+            },
+            _ -> None,
+        };
+        match deferredValOpt {
+            Some(initVal) -> Some(initVal),
+            None -> match tryResolveInlineCellTarget(mctx, fctx, hooks, a0, locals) {
+                Some((_, slotPtr, elemTy, _)) -> {
+                    let raw = emitLoadMeta(fctx, getStructFieldLlvmType(elemTy), slotPtr, tbaaCell(mctx, elemTy), "");
+                    Some(unpackStructFieldVal(fctx, elemTy, raw))
+                },
+                None -> {
+                    let cellPtr = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
+                    Some(emitLoadMeta(fctx, getValLlvmType(retTy), cellPtr, tbaaCell(mctx, retTy), ""))
+                },
+            },
+        }
     } else if (name == "cellSet" || name == "$gs$cellSet") {
         let a0 = nthArgTerm(args, 0);
         let a1 = nthArgTerm(args, 1);
-        let cellPtr = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
-        let newVal = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
-        let valTy = schemeBody(a1.tscm);
-        let isStackCell = match a0.tnode {
-            TmVar(vn) -> isStackAlloc(mctx.mcEscape, fctx.fcName, vn) || isContainerCell(fctx, vn),
-            _ -> false,
-        };
-        let owned = match a0.tnode { TmVar(name) -> isOwnedCell(fctx, name), _ -> false };
-        let old = if (owned) Some(loadOwnedBuffer(fctx, cellPtr)) else None;
-        if (isStackCell) {
-            emitStoreMeta(fctx, getValLlvmType(valTy), newVal, cellPtr, tbaaCell(mctx, valTy))
-        } else {
-            emitAtomicPtrSafeStoreMeta(fctx, valTy, getValLlvmType(valTy), newVal, cellPtr, tbaaCell(mctx, valTy))
-        };
-        match old {
-            Some(alloc) -> {
-                let flag = match a1.tnode {
-                    TmVar(name) -> match lookupVarSlot(locals, mctx, name) {
-                        Some(slot) -> slot.vsOwnedFlag,
-                        None -> None,
-                    },
-                    _ -> None,
+        match tryResolveInlineCellTarget(mctx, fctx, hooks, a0, locals) {
+            Some((hostPtr, slotPtr, elemTy, hostIsStack)) -> {
+                let newVal = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
+                let valTy = schemeBody(a1.tscm);
+                let packed = packStructFieldVal(fctx, elemTy, newVal);
+                let elemLlvm = getStructFieldLlvmType(elemTy);
+                if (hostIsStack) {
+                    emitStoreMeta(fctx, elemLlvm, packed, slotPtr, tbaaCell(mctx, elemTy))
+                } else {
+                    emitAtomicPtrSafeStoreMeta(fctx, valTy, elemLlvm, packed, slotPtr, tbaaCell(mctx, elemTy))
                 };
-                storeOwnerFlag(fctx, cellPtr, flag);
-                emitScopeRelease(mctx, fctx, alloc, valTy)
+                if (!hostIsStack && !isNoscanElemType(valTy)) {
+                    let (rawSz, _) = typeSizeAndAlignFor(valTy, mctx.mcPtrSize);
+                    let elemBytes = if (rawSz < 8) 8 else rawSz;
+                    emitInlineSlotWriteBarrier(mctx, fctx, hostPtr, slotPtr, elemBytes)
+                };
+                Some("0")
             },
-            None -> (),
-        };
-        if (!isStackCell && !isNoscanElemType(valTy)) {
-            emitInlineWriteBarrier(mctx, fctx, cellPtr)
-        };
-        Some("0")
+            None -> {
+                let cellPtr = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
+                let newVal = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
+                let valTy = schemeBody(a1.tscm);
+                let isStackCell = match a0.tnode {
+                    TmVar(vn) -> isStackAlloc(mctx.mcEscape, fctx.fcName, vn) || isContainerCell(fctx, vn),
+                    _ -> false,
+                };
+                let owned = match a0.tnode { TmVar(name) -> isOwnedCell(fctx, name), _ -> false };
+                let old = if (owned) Some(loadOwnedBuffer(fctx, cellPtr)) else None;
+                if (isStackCell) {
+                    emitStoreMeta(fctx, getValLlvmType(valTy), newVal, cellPtr, tbaaCell(mctx, valTy))
+                } else {
+                    emitAtomicPtrSafeStoreMeta(fctx, valTy, getValLlvmType(valTy), newVal, cellPtr, tbaaCell(mctx, valTy))
+                };
+                match old {
+                    Some(alloc) -> {
+                        let flag = match a1.tnode {
+                            TmVar(name) -> match lookupVarSlot(locals, mctx, name) {
+                                Some(slot) -> slot.vsOwnedFlag,
+                                None -> None,
+                            },
+                            _ -> None,
+                        };
+                        storeOwnerFlag(fctx, cellPtr, flag);
+                        emitScopeRelease(mctx, fctx, alloc, valTy)
+                    },
+                    None -> (),
+                };
+                if (!isStackCell && !isNoscanElemType(valTy)) {
+                    emitInlineWriteBarrier(mctx, fctx, cellPtr)
+                };
+                Some("0")
+            },
+        }
     } else if (name == "__arrayClearSlot") {
         let a0 = nthArgTerm(args, 0);
         let arrPtr = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
