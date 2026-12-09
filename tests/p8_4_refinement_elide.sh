@@ -447,6 +447,16 @@ pub def simdDivI32MinNeg1(x: Int): Int =
         extract(q, 0)
     } else 0
 
+pub def afterGuardMultiArm(x: Int, flag: Bool): Int = {
+    let c = cell x;
+    match @c {
+        5 if ({ c <- 7; flag }) -> 30,
+        6 if (flag) -> 31,
+        5 -> if (@c == 5) 1 else 2,
+        _ -> x*x + x*x*x + x*x*x*x,
+    }
+}
+
 def main(): Void = {
     let i64Min = (-9223372036854775807) - 1;
     let i32Min = intToI32(-2147483648);
@@ -463,11 +473,12 @@ def main(): Void = {
     let r10 = negMatchImpureScrut();
     let r11 = negAfterGuardCellMut(5, false);
     let r12 = simdDivI32MinNeg1(-2147483648);
+    let r13 = afterGuardMultiArm(5, false);
     printLn(
         intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3) + ":" + intToStr(r4)
         + ":" + intToStr(r5) + ":" + intToStr(r6) + ":" + intToStr(r7)
         + ":" + intToStr(r8) + ":" + intToStr(r9) + ":" + intToStr(@cnt)
-        + ":" + intToStr(r10) + ":" + intToStr(r11) + ":" + intToStr(r12)
+        + ":" + intToStr(r10) + ":" + intToStr(r11) + ":" + intToStr(r12) + ":" + intToStr(r13)
     )
 }
 EOF
@@ -509,16 +520,20 @@ for t in must_keep_dz:
         assert "sdr_div_zero_fail" in funcs[k], f"Expected sdr_div_zero_fail preserved in {k}:\n{funcs[k]}"
 for k in [fn for fn in funcs if fn == "simdDivI32MinNeg1" or fn.endswith(".simdDivI32MinNeg1")]:
     assert "icmp eq <4 x i32>" in funcs[k], f"Expected SIMD MIN/-1 overflow protection preserved in {k}:\n{funcs[k]}"
+agm = [funcs[k] for k in funcs if k == "afterGuardMultiArm" or k.endswith(".afterGuardMultiArm")]
+assert agm, "Missing afterGuardMultiArm in IR"
+for body in agm:
+    assert "match.test" in body, f"Expected multi-arm match.test labels in afterGuardMultiArm:\n{body}"
 PYEOF
 PASS=$((PASS + 1))
 
 "$ABS_SIDRA_BIN" -O0 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_neg_ir_o0$EXE_EXT" "$TMP_DIR/p84_neg_ir.sdr"
 "$ABS_SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_neg_ir$EXE_EXT" "$TMP_DIR/p84_neg_ir.sdr"
 assert_eq "p84_neg_intmin_and_side_effects_o0" \
-    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100:2:-2147483648" \
+    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100:2:-2147483648:2" \
     "$("$TMP_DIR/p84_neg_ir_o0$EXE_EXT")"
 assert_eq "p84_neg_intmin_and_side_effects" \
-    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100:2:-2147483648" \
+    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100:2:-2147483648:2" \
     "$("$TMP_DIR/p84_neg_ir$EXE_EXT")"
 
 # Runtime trap checks for zero-division cases
