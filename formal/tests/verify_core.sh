@@ -550,9 +550,9 @@ test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/region")" = SCOPE_REGION_OK
 
 for fixture in dual combine independent; do
     case "$fixture" in
-        dual) expected=DUAL_OK; scopes=1; entries=3 ;;
-        combine) expected=252; scopes=1; entries=3 ;;
-        independent) expected=INDEPENDENT_OK; scopes=2; entries=4 ;;
+        dual) expected=DUAL_OK; scopes=1; entries=4 ;;
+        combine) expected=252; scopes=1; entries=4 ;;
+        independent) expected=INDEPENDENT_OK; scopes=2; entries=6 ;;
     esac
     "$SIDRA_BIN" --dump-core "$TMP_DIR/region-$fixture.sdrcore" \
         -o "$TMP_DIR/region-$fixture" "tests/scope_region_$fixture.sdr"
