@@ -16511,23 +16511,23 @@ EOF
 EXPECTED_T67="0,1,30|N,SN,SS9|E,rev-42|22,15,14|3,5,-1,4|live-63,live-63,glob-77,none|pin-8,none,2|tsk,4"
 "$SIDRA_BIN" -e -o "$TMP_DIR/t67_niche.ll" "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr"
 for fn in optStrId optListId optFnId optArrId optNodeId; do
-    if ! grep -qE "^define .*@${fn}\(ptr %arg0, ptr (readnone )?%fvs\)" "$TMP_DIR/t67_niche.ll"; then
+    if ! grep -qE "^define .*@${fn}\(ptr ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)" "$TMP_DIR/t67_niche.ll"; then
         echo "FAIL [t67_niche_ir_${fn}]: expected ${fn} to lower Option<non-null ptr> to ptr" >&2
         grep -E "^define .*@${fn}\(" "$TMP_DIR/t67_niche.ll" >&2 || true
         exit 1
     fi
 done
-if ! grep -qE "^define .*\{ i32, ptr \} @optOptStrId\(\{ i32, ptr \} %arg0, ptr (readnone )?%fvs\)" "$TMP_DIR/t67_niche.ll"; then
+if ! grep -qE "^define .*\{ i32, ptr \} @optOptStrId\(\{ i32, ptr \} ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)" "$TMP_DIR/t67_niche.ll"; then
     echo "FAIL [t67_niche_ir_nested]: expected Option (Option String) to stay tagged { i32, ptr }" >&2
     grep -E "^define .*@optOptStrId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE "^define .*\{ i32 \} @colorId\(\{ i32 \} %arg0, ptr (readnone )?%fvs\)" "$TMP_DIR/t67_niche.ll"; then
+if ! grep -qE "^define .*\{ i32 \} @colorId\(\{ i32 \} ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)" "$TMP_DIR/t67_niche.ll"; then
     echo "FAIL [t67_enum_ir_color]: expected 6-variant pure nullary enum Color6 to unbox to { i32 }" >&2
     grep -E "^define .*@colorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE "^define .*\{ i32, \{ i32 \} \} @optColorId\(\{ i32, \{ i32 \} \} %arg0, ptr (readnone )?%fvs\)" "$TMP_DIR/t67_niche.ll"; then
+if ! grep -qE "^define .*\{ i32, \{ i32 \} \} @optColorId\(\{ i32, \{ i32 \} \} ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)" "$TMP_DIR/t67_niche.ll"; then
     echo "FAIL [t67_enum_ir_opt_color]: expected Option Color6 to stay tagged { i32, { i32 } }" >&2
     grep -E "^define .*@optColorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
@@ -16820,7 +16820,7 @@ EXPECTED_T67_BZERO="VN/VN/VN|VN/VN/VN|VJNN/VJNN|VN/VN/VN|PPE/PPE|V/V"
 "$SIDRA_BIN" -e -o "$TMP_DIR/t67_bzero.ll" "$TMP_DIR/t67_boxed_zero_init.sdr"
 "$SIDRA_BIN" -e -g -o "$TMP_DIR/t67_bzero_dbg.ll" "$TMP_DIR/t67_boxed_zero_init.sdr"
 for fn in clearLayerGrow clearTreeA clearTreeB clearHkCarrier clearHkOption; do
-    if ! grep -qE "^define internal ptr @${fn}\(" "$TMP_DIR/t67_bzero.ll"; then
+    if ! grep -qE "^define internal .*ptr @${fn}\(" "$TMP_DIR/t67_bzero.ll"; then
         echo "FAIL [t67_boxed_zero_init_ir_${fn}]: expected ${fn} emitted without diverging" >&2
         exit 1
     fi
@@ -18129,7 +18129,7 @@ EOF
 EXPECTED_T71="178|1|1|40|24|1|1|45|5|1|18|11"
 "$SIDRA_BIN" -e -o "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
 # Positive IR layout checks: unboxed 16B / 8B structs and 8B null-niche
-if ! grep -qE '^define .*\{ i64, ptr \} @makeRose\(i64 %arg0, ptr %arg1, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ i64, ptr \} @makeRose\(i64 ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%arg1, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_rose]: expected Rose Int to unbox to { i64, ptr }" >&2
     grep -E '^define .*@makeRose\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
@@ -18144,22 +18144,22 @@ if ! grep -qE '^define .*\{ i32, \{ i64, ptr \}, ptr \} @roseResId\(' "$TMP_DIR/
     grep -E '^define .*@roseResId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i64, ptr \} @makeLink\(i64 %arg0, ptr %arg1, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ i64, ptr \} @makeLink\(i64 ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%arg1, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_link]: expected Link to unbox to { i64, ptr }" >&2
     grep -E '^define .*@makeLink\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ ptr \} @makeWrap\(ptr %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ ptr \} @makeWrap\(ptr ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_wrap]: expected Wrap to unbox to { ptr } while Tree stays boxed ptr" >&2
     grep -E '^define .*@makeWrap\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ ptr \} @makeLazy\(ptr %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ ptr \} @makeLazy\(ptr ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_lazy]: expected Lazy to unbox to { ptr }" >&2
     grep -E '^define .*@makeLazy\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*ptr @maybeNodeId\(ptr %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*ptr @maybeNodeId\(ptr ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_maybe_node]: expected MaybeNode to unbox via null-niche to ptr" >&2
     grep -E '^define .*@maybeNodeId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
@@ -18174,17 +18174,17 @@ if awk '/^define .*@makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll
     awk '/^define .*@makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i64, ptr \} @ribbonId\(\{ i64, ptr \} %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ i64, ptr \} @ribbonId\(\{ i64, ptr \} ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_ribbon]: expected non-regular Ribbon Int to unbox to { i64, ptr }" >&2
     grep -E '^define .*@ribbonId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i64, ptr \} @nonRegId\(\{ i64, ptr \} %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ i64, ptr \} @nonRegId\(\{ i64, ptr \} ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_nonreg]: expected pointer-broken NonReg Int to unbox to { i64, ptr }" >&2
     grep -E '^define .*@nonRegId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i64 \} @boxIntId\(\{ i64 \} %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ i64 \} @boxIntId\(\{ i64 \} ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_box]: expected generic Box Int to stay unboxed { i64 } even though Bad uses Box Bad" >&2
     grep -E '^define .*@boxIntId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
@@ -18199,7 +18199,7 @@ for fn in makeRose makeLink makeWrap makeLazy makeMaybeNone makeMaybeSome; do
 done
 # Negative / over-cap IR checks: inline cycles and >16B recursive structs must remain boxed ptr
 for fn in treeId directId mutAId badId wrapOptId optWrapOptId fixId muId bigRecId bigRecSumId; do
-    if ! grep -qE "^define .*ptr @${fn}\\(ptr %arg0, ptr (readnone )?%fvs\\)" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    if ! grep -qE "^define .*ptr @${fn}\\(ptr ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\\)" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
         echo "FAIL [t71_ir_boxed_${fn}]: expected ${fn} to lower to boxed ptr" >&2
         grep -E "^define .*@${fn}\\(" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
         exit 1
@@ -18704,7 +18704,7 @@ if ! awk '/^define .*@isNilInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep 
     awk '/^define .*@isNilInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*ptr @optListId\(ptr %arg0, ptr (readnone )?%fvs\)' "$TMP_DIR/t72_nullable_boxed.ll"; then
+if ! grep -qE '^define .*ptr @optListId\(ptr ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t72_nullable_boxed.ll"; then
     echo "FAIL [t72_ir_opt_list]: expected Option (List Int) to stay 8B null-niched ptr" >&2
     grep -E '^define .*@optListId\(' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
@@ -27990,9 +27990,9 @@ PYEOF
 assert_eq "t92b_freestanding_str_order_o0" "8" "$("$T92_DIR/str_order_o0$EXE_EXT")"
 assert_eq "t92b_freestanding_str_order_o2" "8" "$("$T92_DIR/str_order_o2$EXE_EXT")"
 
-# 92c. Multi-CGU warm cache soundness when a pure leaf flips to impure (tested at -O2!):
-#      verify directly in caller CGU IR that cross-CGU `declare` stays plain `nounwind` (no `memory`/`willreturn`),
-#      verify caller CGU `.o` is reused on warm rebuild, and verify -O2 does NOT CSE calls across the edit.
+# 92c. Multi-CGU cross-module effect propagation + warm cache invalidation when pure leaf flips to impure (tested at -O2!):
+#      verify caller CGU `declare` carries `willreturn memory(none)` matching `define` on pure build,
+#      verify caller CGU invalidates & recompiles when callee flips to impure (no stale .o!), and -O2 does NOT CSE calls.
 T92_MCGU="$T92_DIR/mcgu_cache"
 mkdir -p "$T92_MCGU/src"
 cat > "$T92_MCGU/sidra.toml" << 'EOF'
@@ -28065,8 +28065,7 @@ assert defs, "expected define for leaf.helper in its own CGU"
 assert any("willreturn memory(none)" in d for d in defs), f"expected leaf.helper define to carry willreturn memory(none): {defs}"
 assert decls, "expected cross-CGU declare for leaf.helper in caller CGU"
 for d in decls:
-    assert "nounwind" in d, f"expected nounwind on cross-CGU declare: {d}"
-    assert "memory(" not in d and "willreturn" not in d, f"cross-CGU declare must NOT carry leaf attrs: {d}"
+    assert "nounwind willreturn memory(none)" in d, f"expected nounwind willreturn memory(none) on cross-CGU declare: {d}"
 PYEOF
 else
     (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
@@ -28108,22 +28107,16 @@ if [ -z "$EXE_EXT" ]; then
 else
     (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
 fi
-python3 - "$T92_MCGU" "$T92_MCGU/objs_before.txt" "$T92_MCGU/ir_warm" "$EXE_EXT" << 'PYEOF'
+python3 - "$T92_MCGU/ir_warm" "$EXE_EXT" << 'PYEOF'
 import glob, os, re, sys
-root, before_path, warm_dir, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-before = set(open(before_path).read().splitlines())
-after = set()
-for dp, _, fns in os.walk(root):
-    for fn in sorted(fns):
-        if fn.startswith("cgu_") and fn.endswith(".o"):
-            p = os.path.join(dp, fn)
-            st = os.stat(p)
-            after.add(f"{os.path.relpath(p, root)}|{st.st_ino}|{st.st_mtime_ns}")
-reused = before & after
-assert len(reused) >= 1, f"expected caller CGU .o reused on warm edit; before={len(before)} after={len(after)}"
+warm_dir, exe_ext = sys.argv[1], sys.argv[2]
 if not exe_ext:
     warm_ir = "\n".join(open(f).read() for f in sorted(glob.glob(os.path.join(warm_dir, "*.ll"))))
-    assert not re.search(r'^define\b[^\n]*@"?(?:\$root\.)?main"?\(', warm_ir, re.M), "expected caller main CGU to be reused without recompiling"
+    assert re.search(r'^define\b[^\n]*@"?(?:\$root\.)?main"?\(', warm_ir, re.M), "expected caller main CGU to invalidate and recompile after callee effect flip"
+    decls = re.findall(r'^declare\b[^\n]*leaf\.helper[^\n]*$', warm_ir, re.M)
+    assert decls, "expected cross-CGU declare for leaf.helper in recompiled caller CGU"
+    for d in decls:
+        assert "nounwind" in d and "willreturn" not in d and "memory(" not in d, f"recompiled caller declare must drop willreturn/memory: {d}"
 PYEOF
 # First call: counter=1, a=11; second call: counter=2, b=12; total = 11+12+2 = 25 (would be 23 if -O2 CSE'd caller!)
 assert_eq "t92c_impure_after_edit" "25" "$("$T92_MCGU/app$EXE_EXT")"
@@ -29058,28 +29051,29 @@ def fn_header(text, pat):
 for nm in ['pureLeaf', 'pureMid', 'pureTop']:
     hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
     assert 'willreturn memory(none)' in hdr, f"{nm} expected willreturn memory(none): {hdr}"
-    assert 'ptr readnone %fvs' in hdr, f"{nm} expected ptr readnone %fvs: {hdr}"
+    assert re.search(r'ptr [^,)]*\breadnone\b[^,)]*%fvs\)', hdr), f"{nm} expected ptr readnone %fvs: {hdr}"
 
 # (b) Interprocedural memory(read) across caller/callee (incl. direct-memcmp String ==/!=) + ptr readnone %fvs
 for nm in ['readLeaf', 'readCaller', 'strEqLeaf', 'strEqCaller']:
     hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
     assert 'willreturn memory(read)' in hdr, f"{nm} expected willreturn memory(read): {hdr}"
-    assert 'ptr readnone %fvs' in hdr, f"{nm} expected ptr readnone %fvs: {hdr}"
+    assert re.search(r'ptr [^,)]*\breadnone\b[^,)]*%fvs\)', hdr), f"{nm} expected ptr readnone %fvs: {hdr}"
 
 # (c) Trapping / mutating / allocating / hashString callers must NOT get willreturn memory(...)
 for nm in ['divCaller', 'mutCaller', 'allocCaller', 'hashCaller']:
     hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
     assert 'willreturn' not in hdr and 'memory(' not in hdr, f"{nm} must NOT get willreturn/memory: {hdr}"
-    assert 'ptr readnone %fvs' in hdr, f"{nm} (fnFvs==Nil, non-region) should still get ptr readnone %fvs: {hdr}"
+    assert re.search(r'ptr [^,)]*\breadnone\b[^,)]*%fvs\)', hdr), f"{nm} (fnFvs==Nil, non-region) should still get ptr readnone %fvs: {hdr}"
 
-# (d) GC-free captured closure gets ptr readonly %fvs + willreturn memory(read); mutating closure keeps plain ptr %fvs
+# (d) GC-free captured closure gets ptr readonly %fvs + willreturn memory(read); mutating closure keeps %fvs without readonly/readnone
 pure_cls_hdr = fn_header(ir, r'makePureClosure\.inner\.closure\.')
 assert 'willreturn memory(read)' in pure_cls_hdr, f"pure closure expected willreturn memory(read): {pure_cls_hdr}"
-assert 'ptr readonly %fvs' in pure_cls_hdr, f"pure closure expected ptr readonly %fvs: {pure_cls_hdr}"
+assert re.search(r'ptr [^,)]*\breadonly\b[^,)]*%fvs\)', pure_cls_hdr), f"pure closure expected ptr readonly %fvs: {pure_cls_hdr}"
 
 mut_cls_hdr = fn_header(ir, r'makeMutClosure\.inner\.closure\.')
 assert 'willreturn' not in mut_cls_hdr and 'memory(' not in mut_cls_hdr, f"mut closure must NOT get willreturn/memory: {mut_cls_hdr}"
-assert 'ptr %fvs)' in mut_cls_hdr and 'readonly %fvs' not in mut_cls_hdr and 'readnone %fvs' not in mut_cls_hdr, f"mut closure must keep plain ptr %fvs: {mut_cls_hdr}"
+assert re.search(r'ptr (?:noundef )?%fvs\)', mut_cls_hdr), f"mut closure must keep %fvs without readonly/readnone: {mut_cls_hdr}"
+assert not re.search(r'read(?:only|none)[^,)]*%fvs\)', mut_cls_hdr), f"mut closure must NOT get readonly/readnone on %fvs: {mut_cls_hdr}"
 
 # (e) Debug -g mode withholds willreturn/memory and ptr readonly %fvs
 for nm in ['pureTop', 'readCaller']:
@@ -29988,7 +29982,8 @@ def fn_body(src, name):
 assert 'define i64 @"walkTreeSat$sat"()' in ir, "missing C-exported walkTreeSat$sat trampoline"
 wt_worker = fn_body(ir, "walkTreeSat$sat$1")
 wt_hdr = wt_worker.splitlines()[0]
-assert "(ptr readonly %sat.env, ptr %arg0, i64 %arg1, i64 %arg2, ptr readnone %fvs)" in wt_hdr, f"unexpected walkTreeSat$sat$1 sig: {wt_hdr}"
+_pa = r'(?:[^,()]|\([^)]*\))*'
+assert re.search(rf'\(ptr {_pa}readonly{_pa}%sat\.env, ptr {_pa}%arg0, i64 noundef %arg1, i64 noundef %arg2, ptr {_pa}readnone{_pa}%fvs\)', wt_hdr), f"unexpected walkTreeSat$sat$1 sig: {wt_hdr}"
 wt_wrap = fn_body(ir, "walkTreeSat")
 assert "alloca " in wt_wrap and ", align 8" in wt_wrap, f"wrapper must align-8 alloca %sat.env:\n{wt_wrap}"
 assert 'call i64 @"walkTreeSat$sat$1"(' in wt_wrap, f"wrapper must call non-colliding worker:\n{wt_wrap}"
@@ -30001,12 +29996,12 @@ assert 'tail call i64 @"walkTreeMixedTail$sat"(' in mix_worker, f"worker should 
 # Shadowed param `s` must stay varying (not packed into %sat.env)
 sh_worker = fn_body(ir, "shadowedParamSat$sat")
 sh_hdr = sh_worker.splitlines()[0]
-assert "(ptr readonly %sat.env, i64 %arg0, ptr %arg1, i64 %arg2, ptr readnone %fvs)" in sh_hdr, f"shadowedParamSat$sat must keep shadowed param varying: {sh_hdr}"
+assert re.search(rf'\(ptr {_pa}readonly{_pa}%sat\.env, i64 noundef %arg0, ptr {_pa}%arg1, i64 noundef %arg2, ptr {_pa}readnone{_pa}%fvs\)', sh_hdr), f"shadowedParamSat$sat must keep shadowed param varying: {sh_hdr}"
 
-# Large by-value (>64B) tuple and nested ScopedPtr tuple must stay varying (excluded from %sat.env)
+# Large by-value (>64B) tuple and nested ScopedPtr tuple must stay varying (excluded from %sat.env) and ScopedPtr tuple must NOT get noundef
 bs_worker = fn_body(ir, "bigAndScopedSat$sat")
 bs_hdr = bs_worker.splitlines()[0]
-assert "(ptr readonly %sat.env, { i64, i64, i64, i64, i64, i64, i64, i64, i64 } %arg0, { ptr, i64 } %arg1, ptr %arg2, i64 %arg3, ptr readnone %fvs)" in bs_hdr, f"bigAndScopedSat$sat must exclude >64B tuple and ScopedPtr tuple from %sat.env: {bs_hdr}"
+assert re.search(rf'\(ptr {_pa}readonly{_pa}%sat\.env, \{{ i64, i64, i64, i64, i64, i64, i64, i64, i64 \}} noundef %arg0, \{{ ptr, i64 \}} %arg1, ptr {_pa}%arg2, i64 noundef %arg3, ptr {_pa}readnone{_pa}%fvs\)', bs_hdr), f"bigAndScopedSat$sat must exclude >64B tuple and ScopedPtr tuple from %sat.env: {bs_hdr}"
 
 # Pure tail-recursive function must NOT be SAT-transformed
 assert 'pureTailRecNoSat$sat' not in ir, "pureTailRecNoSat must NOT get a $sat worker"
@@ -30055,11 +30050,12 @@ EOF
 "$SIDRA_BIN" --freestanding -e "$T98_DIR/fs_sat_rt_sym.sdr" -o "$T98_DIR/fs_sat_rt_sym.ll"
 "$SIDRA_BIN" --freestanding --single-cgu -O2 -c "$T98_DIR/fs_sat_rt_sym.sdr" -o "$T98_DIR/fs_sat_rt_sym.o"
 "$PYTHON" - "$T98_DIR/fs_sat_rt_sym.ll" << 'PYEOF'
-import sys
+import re, sys
+_pa = r'(?:[^,()]|\([^)]*\))*'
 ir = open(sys.argv[1], encoding="utf-8").read()
 assert '@"walk$sat" = global i64 zeroinitializer' in ir, f"missing __rtGlobal walk$sat:\n{ir}"
 assert '@"walk$sat$1" = thread_local global i64 zeroinitializer' in ir, f"missing __rtTls walk$sat$1:\n{ir}"
-assert 'define internal i64 @"walk$sat$2"(ptr readonly %sat.env, i64 %arg0, ptr readnone %fvs)' in ir, f"expected non-colliding walk$sat$2 worker:\n{ir}"
+assert re.search(rf'^define internal noundef i64 @"walk\$sat\$2"\(ptr {_pa}readonly{_pa}%sat\.env, i64 noundef %arg0, ptr {_pa}readnone{_pa}%fvs\)', ir, re.M), f"expected non-colliding walk$sat$2 worker:\n{ir}"
 print("OK: freestanding __rtGlobal/__rtTls SAT collision avoidance verified")
 PYEOF
 echo "PASS [p66_rec_sat_scc]: SAT worker-wrapper, GC pinning, shadowing/order safety, freestanding __rtGlobal/__rtTls collision avoidance & small mutual-rec SCC folding verified"
@@ -32713,6 +32709,408 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
+PASS=$((PASS + 1))
+
+# ==============================================================================
+# 102. P7.2 LLVM IR Metadata (!tbaa/!range/!prof), Param/Ret Attributes,
+#      Freestanding Safety, TRMC Correctness & Multi-CGU Propagation/Cache
+# ==============================================================================
+echo "=== 102. P7.2 LLVM IR Metadata, Attributes & Multi-CGU Propagation ==="
+T102_DIR="$TMP_DIR/p72_attrs"
+mkdir -p "$T102_DIR"
+
+cat > "$T102_DIR/p72_attrs.sdr" << 'EOF'
+use std.str.intToStr
+use std.conc.{MVar, mvarNew, mvarTake, mvarPut}
+use sys.ffi.{allocBytes, byteAt, setByte}
+
+pub data BoxedSum {
+    SumLeaf(Int),
+    SumNode(BoxedSum, BoxedSum),
+    SumMix(Int, String),
+}
+
+pub data BoxedWithEmpty {
+    BwEmpty,
+    BwFull(Int),
+    BwRec(BoxedWithEmpty, BoxedWithEmpty),
+}
+
+pub data ListBox {
+    LbNil,
+    LbCons(Int, ListBox),
+}
+
+pub def globalSink: Cell (Option String) = cell None
+
+def addScalar(a: Int, b: Int): Int = a + b + 1
+
+def readStrNoCap(s: String): Int = {
+    let n = strLen(s);
+    if (n > 0) n + strByteAt(s, 0) else 0
+}
+
+def escapeStr(c: Cell (Option String), s: String): Void = {
+    c <- Some(s);
+    ()
+}
+
+def globalEscapeStr(s: String): Void = {
+    globalSink <- Some(s);
+    ()
+}
+
+def lenMutNoCap(xs: MutArray Int): Int = arrayLen(xs)
+
+def sumImm(xs: ImmArray Int, i: Int): Int = {
+    let n = immArrayLen(xs);
+    if (i < n) immArrayGet(xs, i) + sumImm(xs, i + 1) else 0
+}
+
+def touchMut(xs: MutArray Int, i: Int, v: Int): Void = {
+    arraySet(xs, i, v);
+    ()
+}
+
+def useCellScalar(c: Cell Int, delta: Int): Int = {
+    c <- @c + delta;
+    @c
+}
+
+def useBoxedSum(b: BoxedSum): Int = match b {
+    SumLeaf(x) -> x,
+    SumNode(l, r) -> useBoxedSum(l) + useBoxedSum(r),
+    SumMix(k, s) -> k + strLen(s),
+}
+
+def useBoxedWithEmpty(b: BoxedWithEmpty): Int =
+    10 + (match b {
+        BwEmpty -> -10,
+        BwFull(a) -> a,
+        BwRec(l, r) -> match (l, r) { (BwEmpty, BwEmpty) -> 0, _ -> 1 },
+    })
+
+def ptrId(p: Ptr): Ptr = p
+
+def maybeBoxedId(m: Option BoxedSum): Option BoxedSum = m
+
+def listBoxId(xs: ListBox): ListBox = xs
+
+def useMVar(mv: MVar BoxedSum): Int = {
+    let b = mvarTake(mv);
+    mvarPut(mv, b);
+    useBoxedSum(b)
+}
+
+def buildListTrmc(n: Int, acc: Int): ListBox =
+    if (n <= 0) LbNil
+    else LbCons(n + acc, buildListTrmc(n - 1, acc + 1))
+
+def sumListBox(xs: ListBox): Int = match xs {
+    LbNil -> 0,
+    LbCons(h, t) -> h + sumListBox(t),
+}
+
+def checkedDiv(a: Int, b: Int): Int = a / b
+
+def makeClsSum(k: Int): (Int) -> Int = (x: Int) -> x + k
+
+pub extern "p72_c_str" def cStrFn(p: Ptr, s: String): Int =
+    strLen(s) + (if (byteAt(p, 0) > 0) 1 else 0)
+
+def main(): Void = {
+    let s = strSlice("hello!", 0, 5);
+    let ma = arrayNew(3, 0);
+    arraySet(ma, 0, 10);
+    arraySet(ma, 1, 20);
+    touchMut(ma, 2, 30);
+    let ia = arrayFreeze(ma);
+    let bs = SumNode(SumLeaf(addScalar(3, 4)), SumMix(5, s));
+    let bw = BwFull(7);
+    let sc = cell 11;
+    let escC: Cell (Option String) = cell None;
+    escapeStr(escC, s);
+    globalEscapeStr("glob");
+    let mv = mvarNew(bs);
+    let lb = buildListTrmc(4, 1);
+    let f = makeClsSum(9);
+    let rawP = allocBytes(8);
+    setByte(rawP, 0, 1);
+    let pRes = byteAt(ptrId(rawP), 0);
+    let mb = match maybeBoxedId(Some(bs)) { Some(v) -> useBoxedSum(v), None -> 0 };
+    let gsLen = match @escC { Some(v) -> strLen(v), None -> 0 };
+    printLn(
+        intToStr(readStrNoCap(s)) + "|"
+        + intToStr(sumImm(ia, 0) + lenMutNoCap(ma) - 3) + "|"
+        + intToStr(useCellScalar(sc, 4)) + "|"
+        + intToStr(useBoxedWithEmpty(bw)) + "|"
+        + intToStr(mb) + "|"
+        + intToStr(useMVar(mv)) + "|"
+        + intToStr(sumListBox(listBoxId(lb))) + "|"
+        + intToStr(checkedDiv(84, 2)) + "|"
+        + intToStr(f(6)) + "|"
+        + intToStr(pRes) + "|"
+        + intToStr(gsLen)
+    )
+}
+EOF
+
+"$SIDRA_BIN" -e -O2 -o "$T102_DIR/p72_attrs.ll" "$T102_DIR/p72_attrs.sdr"
+"$SIDRA_BIN" -g -e -o "$T102_DIR/p72_attrs_dbg.ll" "$T102_DIR/p72_attrs.sdr"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$T102_DIR/p72_attrs_o2$EXE_EXT" "$T102_DIR/p72_attrs.sdr"
+EXPECTED_T102="109|60|15|17|18|18|20|42|15|1|5"
+assert_eq "p72_attrs_o2" "$EXPECTED_T102" "$("$T102_DIR/p72_attrs_o2$EXE_EXT")"
+assert_eq "p72_attrs_gc_stress" "$EXPECTED_T102" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T102_DIR/p72_attrs_o2$EXE_EXT")"
+
+"$PYTHON" - "$T102_DIR/p72_attrs.ll" "$T102_DIR/p72_attrs_dbg.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+dbg_ir = open(sys.argv[2], encoding="utf-8").read()
+
+def fn_def(src, name):
+    m = re.search(r'^define\b[^\n]*@"?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', src, re.M | re.S)
+    assert m, f"missing fn def {name}"
+    return m.group(0)
+
+# (1) !tbaa hierarchy nodes
+for node in [
+    '"Sidra TBAA"', '"omnipotent char"',
+    '"sidra_adt_tag"', '"sidra_adt_field_scalar"', '"sidra_adt_field_ptr"',
+    '"sidra_cls_field"', '"sidra_str_len"', '"sidra_str_bytes"',
+    '"sidra_arr_len"', '"sidra_arr_elem_scalar"', '"sidra_cell_scalar"', '"sidra_gc_flag"'
+]:
+    assert node in ir, f"missing TBAA node {node} in p72_attrs.ll"
+
+# (2) !range metadata for ADT tags (i32 0, i32 3 for BoxedSum) and non-negative String/Array len
+assert re.search(r'!\{i32 0, i32 3\}', ir), "missing !range !{i32 0, i32 3} for BoxedSum tag"
+assert re.search(r'!\{i64 0, i64 9223372036854775807\}', ir), "missing !range !{i64 0, i64 9223372036854775807} for String/Array length"
+assert '!range !' in fn_def(ir, "useBoxedSum"), "expected !range on BoxedSum tag load"
+assert '!range !' in fn_def(ir, "readStrNoCap"), "expected !range on String len load"
+assert '!range !' in fn_def(ir, "sumImm"), "expected !range on ImmArray len load"
+
+# (3) Cold branch weights !prof
+assert re.search(r'!\{!"branch_weights", i32 1, i32 2000\}', ir), "missing cold !prof (1, 2000)"
+assert re.search(r'!\{!"branch_weights", i32 2000, i32 1\}', ir), "missing hot !prof (2000, 1)"
+assert '!prof !' in fn_def(ir, "checkedDiv"), "expected !prof on checkedDiv"
+assert '!prof !' in fn_def(ir, "readStrNoCap"), "expected !prof on strByteAt bounds check"
+
+# (4) Positive contract attribute checks
+hdr_add = fn_def(ir, "addScalar").splitlines()[0]
+assert "noundef i64" in hdr_add and "i64 noundef %arg0" in hdr_add and "willreturn memory(none)" in hdr_add, f"bad addScalar hdr: {hdr_add}"
+
+hdr_str = fn_def(ir, "readStrNoCap").splitlines()[0]
+assert "ptr noundef nonnull dereferenceable(8) align 8 readonly nocapture %arg0" in hdr_str, f"bad readStrNoCap hdr: {hdr_str}"
+
+hdr_esc = fn_def(ir, "escapeStr").splitlines()[0]
+assert "ptr noundef nonnull dereferenceable(8) align 8" in hdr_esc, f"escapeStr Cell should be nonnull deref(8) align 8: {hdr_esc}"
+p0_esc, p1_esc = hdr_esc.split("(", 1)[1].rsplit(")", 1)[0].split(", ")[:2]
+assert "readonly" not in p0_esc, f"Cell param must NOT get readonly: {p0_esc}"
+assert "readonly" in p1_esc and "nocapture" not in p1_esc, f"escaping String param must keep readonly but NOT nocapture: {p1_esc}"
+
+hdr_gesc = fn_def(ir, "globalEscapeStr").splitlines()[0]
+assert "nocapture" not in hdr_gesc.split("%arg0")[0], f"globally escaping String must NOT get nocapture: {hdr_gesc}"
+
+hdr_imm = fn_def(ir, "sumImm").splitlines()[0]
+assert "nonnull dereferenceable(8) align 8 readonly" in hdr_imm, f"ImmArray Int param expected nonnull deref(8) align 8 readonly: {hdr_imm}"
+
+hdr_lmut = fn_def(ir, "lenMutNoCap").splitlines()[0]
+assert "nonnull dereferenceable(8) align 8 nocapture %arg0" in hdr_lmut and "readonly" not in hdr_lmut.split("%arg0")[0], f"MutArray lenMutNoCap expected nonnull deref(8) align 8 nocapture without readonly: {hdr_lmut}"
+
+hdr_mut = fn_def(ir, "touchMut").splitlines()[0]
+assert "nonnull dereferenceable(8) align 8" in hdr_mut and "readonly" not in hdr_mut.split("%arg0")[0], f"MutArray param must NOT get readonly: {hdr_mut}"
+
+hdr_bs = fn_def(ir, "useBoxedSum").splitlines()[0]
+assert "nonnull dereferenceable(24) align 8 readonly" in hdr_bs, f"BoxedSum expected nonnull deref(24) align 8 readonly: {hdr_bs}"
+
+hdr_bwe = fn_def(ir, "useBoxedWithEmpty").splitlines()[0]
+assert "nonnull dereferenceable(4) align 8 readonly nocapture %arg0" in hdr_bwe, f"BoxedWithEmpty (has nullary variant) expected dereferenceable(4) nocapture: {hdr_bwe}"
+
+# (5) Strict Soundness Negative Guards
+hdr_ptr = fn_def(ir, "ptrId").splitlines()[0]
+ret_part_ptr = hdr_ptr.split("@")[0]
+assert "noundef" not in ret_part_ptr and "nonnull" not in ret_part_ptr and "dereferenceable" not in ret_part_ptr, f"Ptr ret must NOT get noundef/nonnull/deref: {hdr_ptr}"
+assert "ptr %arg0" in hdr_ptr, f"Ptr param must NOT get noundef/nonnull/deref/readonly/nocapture (escapes via return): {hdr_ptr}"
+
+hdr_mb = fn_def(ir, "maybeBoxedId").splitlines()[0]
+assert "nonnull" not in hdr_mb and "dereferenceable" not in hdr_mb, f"Option BoxedSum (null-niche 0x1) must NOT get nonnull/dereferenceable: {hdr_mb}"
+
+hdr_lb = fn_def(ir, "listBoxId").splitlines()[0]
+assert "nonnull" not in hdr_lb and "dereferenceable" not in hdr_lb, f"Nullable-boxed ListBox (null=LbNil) must NOT get nonnull/dereferenceable: {hdr_lb}"
+
+hdr_mv = fn_def(ir, "useMVar").splitlines()[0]
+assert "readonly" not in hdr_mv.split("%arg0")[0], f"MVar param must NOT get readonly: {hdr_mv}"
+
+hdr_cexp = fn_def(ir, "p72_c_str").splitlines()[0]
+assert "noundef" not in hdr_cexp and "nonnull" not in hdr_cexp and "readonly" not in hdr_cexp and "nocapture" not in hdr_cexp, f"C ABI export wrapper must stay bare: {hdr_cexp}"
+
+# Debug -g must withhold nocapture and memory(none|read) on all Sidra defines
+dbg_defs = "\n".join(re.findall(r'^define\b[^\n]*$', dbg_ir, re.M))
+assert "nocapture" not in dbg_defs and not re.search(r'memory\((none|read)\)', dbg_defs), f"debug defines must withhold nocapture and memory(none|read):\n{dbg_defs}"
+
+print("OK: P7.2 IR metadata & soundness negative guards verified")
+PYEOF
+
+# Freestanding Cell soundness guard: no narrow TBAA or nonnull on Cell
+cat > "$T102_DIR/p72_fs_cell.sdr" << 'EOF'
+def readCell(c: Cell Int): Int = @c
+
+pub extern "p72_fs_entry" def fsEntry(): Int = {
+    let raw = __rtPtrToCell(__rtIntToPtr(0));
+    let _ = raw;
+    let c: Cell Int = cell 77;
+    readCell(c)
+}
+EOF
+"$SIDRA_BIN" --freestanding -e -o "$T102_DIR/p72_fs_cell.ll" "$T102_DIR/p72_fs_cell.sdr"
+"$SIDRA_BIN" --freestanding -c -O2 "$T102_DIR/p72_fs_cell.sdr" -o "$T102_DIR/p72_fs_cell.o"
+"$PYTHON" - "$T102_DIR/p72_fs_cell.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert "sidra_cell_" not in ir, "freestanding IR must NOT emit sidra_cell TBAA tags"
+m = re.search(r'^define\b[^\n]*@"?(?:\$root\.)?readCell"?\([^\n]*$', ir, re.M)
+assert m, "missing readCell def in freestanding IR"
+hdr = m.group(0)
+assert "nonnull" not in hdr and "dereferenceable" not in hdr and "align 8" not in hdr, f"freestanding Cell param must NOT get nonnull/deref/align 8: {hdr}"
+print("OK: P7.2 freestanding Cell safety verified")
+PYEOF
+
+# Multi-CGU cross-module declare propagation + cache invalidation when nocapture/effect flips
+T102_MC="$T102_DIR/mcgu_prop"
+mkdir -p "$T102_MC/src"
+cat > "$T102_MC/sidra.toml" << 'EOF'
+[package]
+name = "p72_mcgu"
+version = "0.1.0"
+edition = "2026"
+EOF
+cat > "$T102_MC/src/callee.sdr" << 'EOF'
+pub data PairBox {
+    PbA(Int, PairBox),
+    PbB(Int, Int),
+    PbC(Int, String),
+}
+pub def capSink: Cell (Option PairBox) = cell None
+pub def inspectPair(s: String, p: PairBox): Int = {
+    let n0 = strLen(s);
+    let n1 = match p {
+        PbA(a, _) -> a,
+        PbB(a, b) -> a + b,
+        PbC(a, _) -> a,
+    };
+    let t0 = n0 + n1;
+    let t1 = t0 + 1;
+    let t2 = t1 - 1;
+    let t3 = t2 + 2;
+    let t4 = t3 - 2;
+    let t5 = t4 + 3;
+    let t6 = t5 - 3;
+    let t7 = t6 + 4;
+    let t8 = t7 - 4;
+    let t9 = t8 + 5;
+    let t10 = t9 - 5;
+    let t11 = t10 + 6;
+    t11 - 6
+}
+EOF
+cat > "$T102_MC/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use callee.{PairBox, PbB, capSink, inspectPair}
+def main(): Void = {
+    let p = PbB(3, 4);
+    let r1 = inspectPair("abcd", p);
+    let r2 = inspectPair("abcd", p);
+    let s = match @capSink { Some(_) -> 1, None -> 0 };
+    printLn(intToStr(r1 + r2 + s))
+}
+EOF
+T102_SIDRA_ABS="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+T102_RT_ABS="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+if [ -z "$EXE_EXT" ]; then
+    cat > "$T102_MC/cc_wrap.sh" << 'EOF'
+#!/bin/sh
+is_ir=0
+ir_src=""
+for arg in "$@"; do
+    if [ "$is_ir" -eq 1 ]; then ir_src="$arg"; is_ir=0
+    elif [ "$arg" = "ir" ]; then is_ir=1; fi
+done
+if [ -n "$ir_src" ] && [ -n "${T92_IR_LOG_DIR:-}" ]; then
+    mkdir -p "$T92_IR_LOG_DIR"
+    tmp_ir="$T92_IR_LOG_DIR/cgu_$$_$(date +%s).ll"
+    if [ "$ir_src" = "-" ]; then cat > "$tmp_ir"; exec "$REAL_CC" "$@" < "$tmp_ir"
+    elif [ -f "$ir_src" ]; then cp "$ir_src" "$tmp_ir"; fi
+fi
+exec "$REAL_CC" "$@"
+EOF
+    chmod +x "$T102_MC/cc_wrap.sh"
+    (cd "$T102_MC" && SIDRA_CACHE_DIR="$T102_MC/cache" REAL_CC="$CC" T92_IR_LOG_DIR="$T102_MC/ir_cold" CC="$T102_MC/cc_wrap.sh" "$T102_SIDRA_ABS" build -O2 --runtime "$T102_RT_ABS" -o "$T102_MC/app$EXE_EXT")
+    "$PYTHON" - "$T102_MC/ir_cold" << 'PYEOF'
+import glob, os, re, sys
+ir = "\n".join(open(f).read() for f in sorted(glob.glob(os.path.join(sys.argv[1], "*.ll"))))
+decls = re.findall(r'^declare\b[^\n]*callee\.inspectPair[^\n]*$', ir, re.M)
+assert decls, "expected cross-CGU declare for callee.inspectPair"
+for d in decls:
+    assert "noundef i64" in d, f"declare missing noundef i64 return: {d}"
+    assert "nonnull dereferenceable(8) align 8 readonly nocapture" in d, f"declare missing String attrs: {d}"
+    assert "nonnull dereferenceable(24) align 8 readonly nocapture" in d, f"declare missing PairBox attrs: {d}"
+    assert "willreturn memory(read)" in d, f"declare missing willreturn memory(read): {d}"
+PYEOF
+else
+    (cd "$T102_MC" && SIDRA_CACHE_DIR="$T102_MC/cache" "$T102_SIDRA_ABS" build -O2 --runtime "$T102_RT_ABS" -o "$T102_MC/app$EXE_EXT")
+fi
+assert_eq "p72_mcgu_cold" "22" "$("$T102_MC/app$EXE_EXT")"
+
+# Mutate inspectPair body ONLY (same Sidra type!): capture `p` into global Cell and drop read-only effect
+cat > "$T102_MC/src/callee.sdr" << 'EOF'
+pub data PairBox {
+    PbA(Int, PairBox),
+    PbB(Int, Int),
+    PbC(Int, String),
+}
+pub def capSink: Cell (Option PairBox) = cell None
+pub def inspectPair(s: String, p: PairBox): Int = {
+    capSink <- Some(p);
+    let n0 = strLen(s);
+    let n1 = match p {
+        PbA(a, _) -> a,
+        PbB(a, b) -> a + b,
+        PbC(a, _) -> a,
+    };
+    let t0 = n0 + n1;
+    let t1 = t0 + 1;
+    let t2 = t1 - 1;
+    let t3 = t2 + 2;
+    let t4 = t3 - 2;
+    let t5 = t4 + 3;
+    let t6 = t5 - 3;
+    let t7 = t6 + 4;
+    let t8 = t7 - 4;
+    let t9 = t8 + 5;
+    let t10 = t9 - 5;
+    let t11 = t10 + 6;
+    t11 - 6
+}
+EOF
+if [ -z "$EXE_EXT" ]; then
+    (cd "$T102_MC" && SIDRA_CACHE_DIR="$T102_MC/cache" REAL_CC="$CC" T92_IR_LOG_DIR="$T102_MC/ir_warm" CC="$T102_MC/cc_wrap.sh" "$T102_SIDRA_ABS" build -O2 --runtime "$T102_RT_ABS" -o "$T102_MC/app$EXE_EXT")
+    "$PYTHON" - "$T102_MC/ir_warm" << 'PYEOF'
+import glob, os, re, sys
+ir = "\n".join(open(f).read() for f in sorted(glob.glob(os.path.join(sys.argv[1], "*.ll"))))
+decls = re.findall(r'^declare\b[^\n]*callee\.inspectPair[^\n]*$', ir, re.M)
+assert decls, "expected caller CGU to invalidate and re-emit declare after nocapture/effect flip"
+for d in decls:
+    assert "willreturn" not in d and "memory(" not in d, f"recompiled declare must drop willreturn/memory: {d}"
+    params = d.split("(", 1)[1].rsplit(")", 1)[0].split(", ")
+    assert len(params) == 3, f"expected 3 params in declare: {d}"
+    assert "nocapture" in params[0], f"String param0 should keep nocapture: {d}"
+    assert "readonly" in params[1] and "nocapture" not in params[1], f"escaping PairBox param1 must keep readonly and drop nocapture: {d}"
+PYEOF
+else
+    (cd "$T102_MC" && SIDRA_CACHE_DIR="$T102_MC/cache" "$T102_SIDRA_ABS" build -O2 --runtime "$T102_RT_ABS" -o "$T102_MC/app$EXE_EXT")
+fi
+assert_eq "p72_mcgu_warm_after_flip" "23" "$("$T102_MC/app$EXE_EXT")"
+
+echo "PASS [p72_llvm_ir_attrs_and_multicgu]: !tbaa, !range, !prof, contract attrs, freestanding Cell safety, TRMC parity & multi-CGU declare propagation/cache invalidation verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
