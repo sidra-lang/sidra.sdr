@@ -963,6 +963,7 @@ def main() = {
     while (cellGet(i) < 40000) {
         let k = cellGet(i);
         let youngStr = "y-" + intToStr(k);
+        let _ = ptrAllocBytes(256);
         if (k % 100 == 0) {
             cellSet(oldCell, youngStr);
             arraySet(oldArr, k % 16, youngStr)
@@ -33881,6 +33882,10 @@ PASS=$((PASS + 1))
 
 # 110. P7.8 Record Inline Cell Flattening
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_8_inline_cell.sh
+PASS=$((PASS + 1))
+
+# 111. P8.2 String Concat & intToStr Direct-Buffer Fusion
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_2_str_fusion.sh
 PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 

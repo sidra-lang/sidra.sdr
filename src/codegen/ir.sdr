@@ -8,6 +8,8 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapLen}
 use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushStr, bytesPushByte, bytesPushBytes, bytesToString}
 use std.str.{intToStr, strJoin, strStartsWith, strEndsWith, strContains, strIndexOfByte}
 use builtins.isFreestandingMode
+use sys.env.getEnv
+use sys.io.eprintLn
 use sys.ffi.{toString as ptrToString}
 use scope_region.{optimizeScopeRegions, regionWordCount, regionMaskFits, regionTaglessMaskFits, regionNodeHeader}
 use diag.{diagGetFile, diagSpanLineCol, hexDigitUpperByte}
@@ -19,13 +21,14 @@ use ast.{
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    UnOp, UnNeg,
     VarDecl
 }
 use infer.{
     VariantInfo, AdtInfo, applyExplicitSubst, buildPairMap, unwrapTransparentNewtype
 }
 use core.{
-    TaggedTerm, TmLit, TmVar, TmApplyDir, TmMakeData, TmLet, TmMakeCls, TmBin,
+    TaggedTerm, MkTerm, TmLit, TmVar, TmBlock, TmApplyDir, TmMakeData, TmLet, TmMakeCls, TmBin, TmUn, TmIf,
     FunDef, GlobalValDef, ExternDef, EscapeInfo, CoreProgram,
     extractTypeArgs, isRecursiveAdt, isInlineCycleAdt,
     ScopeStack, ScopeScratch, ScopeFree, ScopedAllocPlan, scopeSlotLimit, scalarStorageBytes,
@@ -2583,6 +2586,9 @@ pub def rangeMetaAdtTag(mctx: ModEmitCtx, nVariants: Int): String =
 pub def rangeMetaNonNegI64(mctx: ModEmitCtx): String =
     "!" + intToStr(internMetaNode(mctx, "range:i64:nonneg", "!{i64 0, i64 -9223372036854775808}"))
 
+pub def rangeMetaFmtI64Len(mctx: ModEmitCtx): String =
+    "!" + intToStr(internMetaNode(mctx, "range:i64:1:21", "!{i64 1, i64 21}"))
+
 pub def profColdTrue(mctx: ModEmitCtx): String =
     "!" + intToStr(internMetaNode(mctx, "prof:1:2000", "!{!\"branch_weights\", i32 1, i32 2000}"))
 
@@ -4437,6 +4443,229 @@ pub def loadOwnedBuffer(fctx: FnEmitCtx, cellPtr: String): LoweredBytes = {
 pub data StrConcatPart {
     ConcatLit(String),
     ConcatExpr(TaggedTerm),
+    ConcatInt(TaggedTerm),
+    ConcatI32(TaggedTerm),
+    ConcatBool(TaggedTerm),
+}
+
+def gStrFusionConcatInt: Cell Int = cell 0
+def gStrFusionConcatBool: Cell Int = cell 0
+def gStrFusionLitFolded: Cell Int = cell 0
+def gStrFusionStandaloneInt: Cell Int = cell 0
+def gStrFusionBytesPush: Cell Int = cell 0
+
+pub def resetStrFusionStats(): Void = {
+    gStrFusionConcatInt <- 0;
+    gStrFusionConcatBool <- 0;
+    gStrFusionLitFolded <- 0;
+    gStrFusionStandaloneInt <- 0;
+    gStrFusionBytesPush <- 0
+}
+
+pub def recordStrFusionConcatInt(): Void = gStrFusionConcatInt <- @gStrFusionConcatInt + 1
+pub def recordStrFusionConcatBool(): Void = gStrFusionConcatBool <- @gStrFusionConcatBool + 1
+pub def recordStrFusionLitFolded(): Void = gStrFusionLitFolded <- @gStrFusionLitFolded + 1
+pub def recordStrFusionStandaloneInt(): Void = gStrFusionStandaloneInt <- @gStrFusionStandaloneInt + 1
+pub def recordStrFusionBytesPush(): Void = gStrFusionBytesPush <- @gStrFusionBytesPush + 1
+
+pub def reportStrFusionStatsIfEnabled(): Void = match getEnv("SIDRA_STR_FUSION_STATS") {
+    Some("1") -> eprintLn(
+        "[sidra-str-fusion] concat_int_fused=" + intToStr(@gStrFusionConcatInt)
+        + " concat_bool_fused=" + intToStr(@gStrFusionConcatBool)
+        + " concat_lit_folded=" + intToStr(@gStrFusionLitFolded)
+        + " standalone_int_fused=" + intToStr(@gStrFusionStandaloneInt)
+        + " bytes_push_fused=" + intToStr(@gStrFusionBytesPush)
+    ),
+    _ -> (),
+}
+
+pub def isBuiltinStdlibFnInFile(mctx: ModEmitCtx, fnName: String, expectedPath: String): Bool =
+    !mapContains(mctx.mcExterns, fnName)
+    && match mapGet(mctx.mcFns, fnName) {
+        Some(fd) -> match diagGetFile(fd.fnSpan.fileId) {
+            Some(sf) -> sf.sfIsBuiltinStdlib && sf.sfPath == expectedPath,
+            None -> false,
+        },
+        None -> false,
+    }
+
+pub def isBuiltinStdlibStrFmt(mctx: ModEmitCtx, fnName: String): Bool =
+    (fnName == "std.str.intToStr" || fnName == "std.str.i64ToStr"
+        || fnName == "std.str.i32ToStr" || fnName == "std.str.boolToStr")
+    && isBuiltinStdlibFnInFile(mctx, fnName, "<builtin>/std.str")
+
+pub def matchBuiltinBytesPushStrVariant(mctx: ModEmitCtx, fnName: String): Option (String, Option String) =
+    if (!isBuiltinStdlibFnInFile(mctx, fnName, "<builtin>/std.bytes")) None
+    else if (fnName == "std.bytes.bytesPushStr") {
+        let pushIntOpt =
+            if (isBuiltinStdlibFnInFile(mctx, "std.bytes.bytesPushInt", "<builtin>/std.bytes")) Some("std.bytes.bytesPushInt")
+            else None;
+        Some((fnName, pushIntOpt))
+    } else if (fnName == "$gs$borrow$0$std.bytes.bytesPushStr") {
+        let pushIntOpt =
+            if (isBuiltinStdlibFnInFile(mctx, "$gs$borrow$0$std.bytes.bytesPushInt", "<builtin>/std.bytes")) Some("$gs$borrow$0$std.bytes.bytesPushInt")
+            else None;
+        Some((fnName, pushIntOpt))
+    } else if (strStartsWith(fnName, "$gs$owned$") && strEndsWith(fnName, "$0$std.bytes.bytesPushStr")) {
+        let prefix = strSlice(fnName, 0, strLen(fnName) - strLen("std.bytes.bytesPushStr"));
+        let ownedPushInt = prefix + "std.bytes.bytesPushInt";
+        let pushIntOpt =
+            if (isBuiltinStdlibFnInFile(mctx, ownedPushInt, "<builtin>/std.bytes")) Some(ownedPushInt)
+            else None;
+        Some((fnName, pushIntOpt))
+    } else None
+
+pub def isBuiltinStdlibBytesPushStr(mctx: ModEmitCtx, fnName: String): Bool =
+    match matchBuiltinBytesPushStrVariant(mctx, fnName) {
+        Some(_) -> true,
+        None -> false,
+    }
+
+pub def isBuiltinStdlibBytesPushIntName(mctx: ModEmitCtx, fnName: String): Bool =
+    (fnName == "std.bytes.bytesPushInt" || (strStartsWith(fnName, "$gs$") && strEndsWith(fnName, "$std.bytes.bytesPushInt")))
+    && isBuiltinStdlibFnInFile(mctx, fnName, "<builtin>/std.bytes")
+
+pub def isBuiltinStdlibBytesPushInt(mctx: ModEmitCtx): Bool =
+    isBuiltinStdlibFnInFile(mctx, "std.bytes.bytesPushInt", "<builtin>/std.bytes")
+
+pub def tryExtractConstInt64(tm: TaggedTerm): Option Int = match tm.tnode {
+    TmLit(LitInt(n)) -> Some(n),
+    TmLit(LitInt64(n)) -> Some(n),
+    TmLit(LitPendingInt(_, n, _)) -> Some(n),
+    TmUn(UnNeg, inner) -> match inner.tnode {
+        TmLit(LitInt(n)) -> Some(0 - n),
+        TmLit(LitInt64(n)) -> Some(0 - n),
+        TmLit(LitPendingInt(_, n, _)) -> Some(0 - n),
+        _ -> None,
+    },
+    _ -> None,
+}
+
+pub def tryExtractConstInt64InCtx(mctx: ModEmitCtx, tm: TaggedTerm): Option Int =
+    match tryExtractConstInt64(tm) {
+        Some(n) -> Some(n),
+        None -> match tm.tnode {
+            TmApplyDir(vd, Cons(arg32, Nil))
+                if (vd.vname == "i32ToInt" && !mapContains(mctx.mcExterns, "i32ToInt") && !mapContains(mctx.mcFns, "i32ToInt")) ->
+                tryExtractConstInt32(arg32),
+            _ -> None,
+        },
+    }
+
+pub def tryExtractConstInt32(tm: TaggedTerm): Option Int = match tm.tnode {
+    TmLit(LitInt32(n)) -> Some(n),
+    TmUn(UnNeg, inner) -> match inner.tnode {
+        TmLit(LitInt32(n)) ->
+            if (n > -2147483648 && n <= 2147483647) Some(0 - n) else None,
+        _ -> None,
+    },
+    _ -> None,
+}
+
+pub def tryExtractConstBool(tm: TaggedTerm): Option Bool = match tm.tnode {
+    TmLit(LitBool(b)) -> Some(b),
+    _ -> None,
+}
+
+def emitEntryAllocaBytes24(fctx: FnEmitCtx): String = {
+    let reg = freshReg(fctx);
+    bytesPushStr(fctx.fcAllocas, "  ");
+    bytesPushStr(fctx.fcAllocas, reg);
+    bytesPushStr(fctx.fcAllocas, " = alloca [24 x i8], align 1\n");
+    reg
+}
+
+pub def ensureFmtI64TailHelper(mctx: ModEmitCtx): String = {
+    let poolKey = "synth_fn:fmt_i64_tail";
+    match mapGet(mctx.mcConstPool, poolKey) {
+        Some(sym) -> sym,
+        None -> {
+            let base = "__sdr_fmt_i64_tail";
+            let rawName =
+                if (!isSynthNameCollision(mctx, base)) base
+                else {
+                    let idx = cell 0;
+                    let found = cell "";
+                    while (@found == "") {
+                        let cand = base + "$" + intToStr(@idx);
+                        if (!isSynthNameCollision(mctx, cand)) found <- cand
+                        else idx <- @idx + 1
+                    };
+                    @found
+                };
+            mapInsert(mctx.mcSynthSet, rawName, true);
+            let sym = llvmSym(rawName);
+            mapInsert(mctx.mcConstPool, poolKey, sym);
+            let b = mctx.mcSynthFns;
+            if (mctx.mcDebug)
+                bytesPushStr(b, "define internal fastcc i64 " + sym + "(i64 %val, ptr %endPtr) nounwind {\n")
+            else
+                bytesPushStr(b, "define internal fastcc i64 " + sym + "(i64 noundef %val, ptr noundef nocapture %endPtr) nounwind willreturn memory(argmem: write) {\n");
+            bytesPushStr(b, "entry:\n");
+            bytesPushStr(b, "  %is_neg = icmp slt i64 %val, 0\n");
+            bytesPushStr(b, "  %neg_val = sub i64 0, %val\n");
+            bytesPushStr(b, "  %abs_u = select i1 %is_neg, i64 %neg_val, i64 %val\n");
+            bytesPushStr(b, "  br label %loop\n\n");
+            bytesPushStr(b, "loop:\n");
+            bytesPushStr(b, "  %cur = phi i64 [ %abs_u, %entry ], [ %q, %loop ]\n");
+            bytesPushStr(b, "  %p = phi ptr [ %endPtr, %entry ], [ %p_next, %loop ]\n");
+            bytesPushStr(b, "  %dlen = phi i64 [ 0, %entry ], [ %dlen_next, %loop ]\n");
+            bytesPushStr(b, "  %q = udiv i64 %cur, 10\n");
+            bytesPushStr(b, "  %r = urem i64 %cur, 10\n");
+            bytesPushStr(b, "  %r8 = trunc i64 %r to i8\n");
+            bytesPushStr(b, "  %ch = add i8 %r8, 48\n");
+            bytesPushStr(b, "  %p_next = getelementptr inbounds i8, ptr %p, i64 -1\n");
+            bytesPushStr(b, "  store i8 %ch, ptr %p_next, align 1\n");
+            bytesPushStr(b, "  %dlen_next = add nuw nsw i64 %dlen, 1\n");
+            bytesPushStr(b, "  %more = icmp ne i64 %q, 0\n");
+            bytesPushStr(b, "  br i1 %more, label %loop, label %after_digits\n\n");
+            bytesPushStr(b, "after_digits:\n");
+            bytesPushStr(b, "  br i1 %is_neg, label %write_sign, label %done\n\n");
+            bytesPushStr(b, "write_sign:\n");
+            bytesPushStr(b, "  %p_sign = getelementptr inbounds i8, ptr %p_next, i64 -1\n");
+            bytesPushStr(b, "  store i8 45, ptr %p_sign, align 1\n");
+            bytesPushStr(b, "  %len_neg = add nuw nsw i64 %dlen_next, 1\n");
+            bytesPushStr(b, "  br label %done\n\n");
+            bytesPushStr(b, "done:\n");
+            bytesPushStr(b, "  %len = phi i64 [ %dlen_next, %after_digits ], [ %len_neg, %write_sign ]\n");
+            bytesPushStr(b, "  ret i64 %len\n");
+            bytesPushStr(b, "}\n\n");
+            sym
+        },
+    }
+}
+
+def emitFormatI64ToStack(mctx: ModEmitCtx, fctx: FnEmitCtx, int64Val: String): (String, String) = {
+    let bufPtr = emitEntryAllocaBytes24(fctx);
+    let endPtr = emitAssign(fctx, "getelementptr inbounds [24 x i8], ptr " + bufPtr + ", i64 0, i64 24");
+    let fmtSym = ensureFmtI64TailHelper(mctx);
+    let fmtLen = emitAssign(fctx, "call fastcc i64 " + fmtSym + "(i64 " + int64Val + ", ptr " + endPtr + "), !range " + rangeMetaFmtI64Len(mctx));
+    (endPtr, fmtLen)
+}
+
+pub def emitIntToStrDirectAlloc(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    storage: BindingStorage,
+    int64Val: String
+): LoweredBytes = {
+    let (endPtr, fmtLen) = emitFormatI64ToStack(mctx, fctx, int64Val);
+    let allocSz = emitAssign(fctx, "add i64 " + fmtLen + ", 9");
+    let dst = emitAtomicBytes(fctx, storage, allocSz, "@gc_alloc_atomic_uninit");
+    emitInvariantStoreMeta(fctx, "i64", fmtLen, dst.lbPtr, tbaaStrLen(mctx));
+    let dstData = emitGep(fctx, "i8", dst.lbPtr, "8");
+    let negLen = emitAssign(fctx, "sub i64 0, " + fmtLen);
+    let srcPtr = emitAssign(fctx, "getelementptr inbounds i8, ptr " + endPtr + ", i64 " + negLen);
+    emitLlvmMemcpy(fctx, dstData, srcPtr, fmtLen);
+    let termPtr = emitGep(fctx, "i8", dstData, fmtLen);
+    emitStoreMeta(fctx, "i8", "0", termPtr, tbaaStrBytes(mctx));
+    dst
+}
+
+pub def emitBoolToStrSelect(mctx: ModEmitCtx, fctx: FnEmitCtx, boolVal: String): String = {
+    let trueSym = emitGlobalStringConst(mctx, "true");
+    let falseSym = emitGlobalStringConst(mctx, "false");
+    emitAssign(fctx, "select i1 " + boolVal + ", ptr " + trueSym + ", ptr " + falseSym)
 }
 
 data PendingLitAcc {
@@ -4448,11 +4677,14 @@ data PendingLitAcc {
 data StagedConcatPart {
     StagedLit { scPtr: String, scLen: Int },
     StagedDyn(String),
+    StagedFmt { sfEndPtr: String, sfLen: String },
+    StagedBool(String),
 }
 
 data EvalConcatPart {
     EvalLit { ecPtr: String, ecLen: Int },
     EvalDyn { ecPtr: String, ecLen: String },
+    EvalFmt { efEndPtr: String, efLen: String },
 }
 
 pub def isStringTerm(tm: TaggedTerm): Bool = match schemeBody(tm.tscm) {
@@ -4522,36 +4754,280 @@ def pushPendingLit(pending: PendingLitAcc, s: String): PendingLitAcc =
         },
     }
 
-def foldStrConcatLoop(leaves: List TaggedTerm, pending: PendingLitAcc, acc: List StrConcatPart): List StrConcatPart =
+def isBuiltinCoreHelperName(mctx: ModEmitCtx, vname: String, base: String): Bool =
+    vname == base && !mapContains(mctx.mcExterns, vname) && !mapContains(mctx.mcFns, vname)
+
+def isCellNewHelperName(mctx: ModEmitCtx, vname: String): Bool =
+    vname == "$gs$cellNew" || isBuiltinCoreHelperName(mctx, vname, "cellNew")
+
+def isCellGetOfVar(mctx: ModEmitCtx, tm: TaggedTerm, varName: String): Bool = match tm.tnode {
+    TmApplyDir(vd, Cons(a, Nil)) ->
+        (vd.vname == "$gs$cellGet" || isBuiltinCoreHelperName(mctx, vd.vname, "cellGet"))
+        && match a.tnode { TmVar(v) -> v == varName, _ -> false },
+    _ -> false,
+}
+
+def termMentionsAnyVar(tm: TaggedTerm, vars: List String): Bool = match tm.tnode {
+    TmVar(vn) -> contains(vars, vn),
+    _ -> anyChild(tm, c -> termMentionsAnyVar(c, vars)),
+}
+
+def isVarTermNamed(tm: TaggedTerm, name: String): Bool = match tm.tnode {
+    TmVar(v) -> v == name,
+    _ -> false,
+}
+
+def isIntLitVal(tm: TaggedTerm, expected: Int): Bool = match tm.tnode {
+    TmLit(LitInt(n)) -> n == expected,
+    _ -> false,
+}
+
+def unwrapCellNew(mctx: ModEmitCtx, tm: TaggedTerm): Option TaggedTerm = match tm.tnode {
+    TmApplyDir(vd, Cons(inner, Nil)) if (isCellNewHelperName(mctx, vd.vname)) -> Some(inner),
+    _ -> None,
+}
+
+def matchInlinedBytesPushIntBlock(mctx: ModEmitCtx, tm: TaggedTerm): Option TaggedTerm =
+    if (!isBuiltinStdlibBytesPushInt(mctx)) None
+    else match tm.tnode {
+        TmLet(capVd, capInit, t1) if (isIntLitVal(capInit, 32)) -> match t1.tnode {
+            TmLet(rawVd, rawCellInit, t2) -> match unwrapCellNew(mctx, rawCellInit) {
+                Some(rawInit) -> match rawInit.tnode {
+                    TmApplyDir(allocVd, Cons(allocArg, Nil))
+                        if (isBuiltinCoreHelperName(mctx, allocVd.vname, "ptrAllocBytes")
+                            && isVarTermNamed(allocArg, capVd.vname)) ->
+                        match t2.tnode {
+                            TmLet(lenVd, lenCellInit, t3)
+                                if (match unwrapCellNew(mctx, lenCellInit) { Some(li) -> isIntLitVal(li, 0), None -> false }) ->
+                                match t3.tnode {
+                                    TmLet(capCellVd, capCellInit, t4)
+                                        if (match unwrapCellNew(mctx, capCellInit) { Some(ci) -> isVarTermNamed(ci, capVd.vname), None -> false }) ->
+                                        match t4.tnode {
+                                            TmLet(bVd, bInit, body) -> match bInit.tnode {
+                                                TmMakeData(adtNm, 0, Cons(f0, Cons(f1, Cons(f2, Nil))), _, _)
+                                                    if ((adtNm == "std.bytes.Bytes" || adtNm == "Bytes")
+                                                        && isVarTermNamed(f0, rawVd.vname)
+                                                        && isVarTermNamed(f1, lenVd.vname)
+                                                        && isVarTermNamed(f2, capCellVd.vname)) ->
+                                                    match body.tnode {
+                                                        TmBlock(Cons(s0, Cons(s1, Nil))) -> match (s0.tnode, s1.tnode) {
+                                                            (TmApplyDir(pushVd, Cons(bArg, Cons(valTm, Nil))),
+                                                             TmApplyDir(sliceVd, Cons(g0, Cons(g1, Nil))))
+                                                                if (isBuiltinStdlibBytesPushIntName(mctx, pushVd.vname)
+                                                                    && isBuiltinCoreHelperName(mctx, sliceVd.vname, "ptrSliceToString")
+                                                                    && isVarTermNamed(bArg, bVd.vname)
+                                                                    && isCellGetOfVar(mctx, g0, rawVd.vname)
+                                                                    && isCellGetOfVar(mctx, g1, lenVd.vname)
+                                                                    && !termMentionsAnyVar(valTm, [capVd.vname, rawVd.vname, lenVd.vname, capCellVd.vname, bVd.vname])) ->
+                                                                Some(valTm),
+                                                            _ -> None,
+                                                        },
+                                                        _ -> None,
+                                                    },
+                                                _ -> None,
+                                            },
+                                            _ -> None,
+                                        },
+                                    _ -> None,
+                                },
+                            _ -> None,
+                        },
+                    _ -> None,
+                },
+                None -> None,
+            },
+            _ -> None,
+        },
+        _ -> None,
+    }
+
+pub def matchInlinedIntToStr(mctx: ModEmitCtx, tm: TaggedTerm): Option TaggedTerm =
+    match matchInlinedBytesPushIntBlock(mctx, tm) {
+        Some(valTm) -> Some(valTm),
+        None -> match tm.tnode {
+            TmIf(cond, thenTm, elseTm) -> match (cond.tnode, thenTm.tnode) {
+                (TmBin(OpEq, lhs, rhs), TmLit(LitStr("0")))
+                    if (match rhs.tnode { TmLit(LitInt(0)) -> true, _ -> false }) ->
+                    match matchInlinedBytesPushIntBlock(mctx, elseTm) {
+                        Some(valTm) -> match (lhs.tnode, valTm.tnode) {
+                            (TmVar(v1), TmVar(v2)) if (v1 == v2) -> Some(valTm),
+                            _ -> match (tryExtractConstInt64(lhs), tryExtractConstInt64(valTm)) {
+                                (Some(c1), Some(c2)) if (c1 == c2) -> Some(valTm),
+                                _ -> None,
+                            },
+                        },
+                        None -> None,
+                    },
+                _ -> None,
+            },
+            TmLet(nVd, argExpr, inner) -> {
+                let argTy = schemeBody(argExpr.tscm);
+                if (match argTy { TyCon(tn) -> tn == "Int" || tn == "Int64", _ -> false }) {
+                    match matchInlinedIntToStr(mctx, inner) {
+                        Some(innerVal) -> match innerVal.tnode {
+                            TmVar(vn) if (vn == nVd.vname && vn != "") -> Some(argExpr),
+                            _ -> None,
+                        },
+                        None -> None,
+                    }
+                } else if (match argTy { TyCon("Int32") -> true, _ -> false }) {
+                    match matchInlinedIntToStr(mctx, inner) {
+                        Some(innerVal) -> match innerVal.tnode {
+                            TmApplyDir(ivd, Cons(arg0, Nil))
+                                if (ivd.vname == "i32ToInt"
+                                    && match arg0.tnode { TmVar(vn) -> vn == nVd.vname && vn != "", _ -> false }
+                                    && !mapContains(mctx.mcExterns, "i32ToInt")
+                                    && !mapContains(mctx.mcFns, "i32ToInt")) ->
+                                Some(MkTerm {
+                                    tspan: innerVal.tspan,
+                                    tscm: innerVal.tscm,
+                                    tnode: TmApplyDir(ivd, [argExpr]),
+                                }),
+                            _ -> None,
+                        },
+                        None -> None,
+                    }
+                } else None
+            },
+            _ -> None,
+        },
+    }
+
+def isInlinedBoolToStrIf(tm: TaggedTerm): Option TaggedTerm = match tm.tnode {
+    TmIf(cond, thenTm, elseTm) -> match (thenTm.tnode, elseTm.tnode) {
+        (TmLit(LitStr("true")), TmLit(LitStr("false"))) -> Some(cond),
+        _ -> None,
+    },
+    TmLet(vVd, argExpr, inner) -> match inner.tnode {
+        TmIf(cond, thenTm, elseTm) -> match (cond.tnode, thenTm.tnode, elseTm.tnode) {
+            (TmVar(vn), TmLit(LitStr("true")), TmLit(LitStr("false"))) if (vn == vVd.vname) -> Some(argExpr),
+            _ -> None,
+        },
+        _ -> None,
+    },
+    _ -> None,
+}
+
+def foldIntArgIntoConcatLoop(
+    mctxOpt: Option ModEmitCtx,
+    mctx: ModEmitCtx,
+    arg: TaggedTerm,
+    rest: List TaggedTerm,
+    pending: PendingLitAcc,
+    acc: List StrConcatPart,
+    recordStats: Bool
+): List StrConcatPart =
+    match tryExtractConstInt64InCtx(mctx, arg) {
+        Some(n) -> {
+            if (recordStats) recordStrFusionLitFolded();
+            foldStrConcatLoop(mctxOpt, rest, pushPendingLit(pending, intToStr(n)), acc, recordStats)
+        },
+        None -> foldStrConcatLoop(mctxOpt, rest, PendNone, Cons(ConcatInt(arg), flushPendingLit(pending, acc)), recordStats),
+    }
+
+def foldStrConcatLoop(
+    mctxOpt: Option ModEmitCtx,
+    leaves: List TaggedTerm,
+    pending: PendingLitAcc,
+    acc: List StrConcatPart,
+    recordStats: Bool
+): List StrConcatPart =
     match leaves {
         Nil -> listRev(flushPendingLit(pending, acc)),
         Cons(leaf, rest) -> match leaf.tnode {
             TmLit(LitStr(s)) ->
-                if (strLen(s) > 0) foldStrConcatLoop(rest, pushPendingLit(pending, s), acc)
-                else foldStrConcatLoop(rest, pending, acc),
-            _ -> foldStrConcatLoop(rest, PendNone, Cons(ConcatExpr(leaf), flushPendingLit(pending, acc))),
+                if (strLen(s) > 0) foldStrConcatLoop(mctxOpt, rest, pushPendingLit(pending, s), acc, recordStats)
+                else foldStrConcatLoop(mctxOpt, rest, pending, acc, recordStats),
+            TmApplyDir(vd, Cons(arg, Nil)) -> match mctxOpt {
+                Some(mctx) if (isBuiltinStdlibStrFmt(mctx, vd.vname)) ->
+                    if (vd.vname == "std.str.intToStr" || vd.vname == "std.str.i64ToStr") {
+                        foldIntArgIntoConcatLoop(mctxOpt, mctx, arg, rest, pending, acc, recordStats)
+                    } else if (vd.vname == "std.str.i32ToStr") {
+                        match tryExtractConstInt32(arg) {
+                            Some(n) -> {
+                                if (recordStats) recordStrFusionLitFolded();
+                                foldStrConcatLoop(mctxOpt, rest, pushPendingLit(pending, intToStr(n)), acc, recordStats)
+                            },
+                            None -> foldStrConcatLoop(mctxOpt, rest, PendNone, Cons(ConcatI32(arg), flushPendingLit(pending, acc)), recordStats),
+                        }
+                    } else {
+                        match tryExtractConstBool(arg) {
+                            Some(b) -> {
+                                if (recordStats) recordStrFusionLitFolded();
+                                foldStrConcatLoop(mctxOpt, rest, pushPendingLit(pending, if (b) "true" else "false"), acc, recordStats)
+                            },
+                            None -> foldStrConcatLoop(mctxOpt, rest, PendNone, Cons(ConcatBool(arg), flushPendingLit(pending, acc)), recordStats),
+                        }
+                    },
+                _ -> foldStrConcatLoop(mctxOpt, rest, PendNone, Cons(ConcatExpr(leaf), flushPendingLit(pending, acc)), recordStats),
+            },
+            _ -> match mctxOpt {
+                Some(mctx) -> match matchInlinedIntToStr(mctx, leaf) {
+                    Some(arg) -> foldIntArgIntoConcatLoop(mctxOpt, mctx, arg, rest, pending, acc, recordStats),
+                    None -> match isInlinedBoolToStrIf(leaf) {
+                        Some(cond) -> match tryExtractConstBool(cond) {
+                            Some(b) -> {
+                                if (recordStats) recordStrFusionLitFolded();
+                                foldStrConcatLoop(mctxOpt, rest, pushPendingLit(pending, if (b) "true" else "false"), acc, recordStats)
+                            },
+                            None -> foldStrConcatLoop(mctxOpt, rest, PendNone, Cons(ConcatBool(cond), flushPendingLit(pending, acc)), recordStats),
+                        },
+                        None -> foldStrConcatLoop(mctxOpt, rest, PendNone, Cons(ConcatExpr(leaf), flushPendingLit(pending, acc)), recordStats),
+                    },
+                },
+                None -> foldStrConcatLoop(mctxOpt, rest, PendNone, Cons(ConcatExpr(leaf), flushPendingLit(pending, acc)), recordStats),
+            },
         },
     }
 
-def foldStrConcatLeaves(leaves: List TaggedTerm): List StrConcatPart =
-    foldStrConcatLoop(leaves, PendNone, Nil)
+def foldStrConcatLeaves(mctxOpt: Option ModEmitCtx, leaves: List TaggedTerm, recordStats: Bool): List StrConcatPart =
+    foldStrConcatLoop(mctxOpt, leaves, PendNone, Nil, recordStats)
 
 pub def flattenStrAddParts(lhs: TaggedTerm, rhs: TaggedTerm): List StrConcatPart = {
     let revAcc: Cell (List TaggedTerm) = cell Nil;
     collectStrAddLeavesOnly(lhs, revAcc);
     collectStrAddLeavesOnly(rhs, revAcc);
-    foldStrConcatLeaves(listRev(@revAcc))
+    foldStrConcatLeaves(None, listRev(@revAcc), false)
 }
 
-pub def flattenStrConcatParts(mctx: ModEmitCtx, lhs: TaggedTerm, rhs: TaggedTerm): List StrConcatPart = {
+def flattenStrConcatPartsImpl(mctx: ModEmitCtx, lhs: TaggedTerm, rhs: TaggedTerm, recordStats: Bool): List StrConcatPart = {
     let revAcc: Cell (List TaggedTerm) = cell Nil;
     collectStrConcatLeaves(mctx, lhs, revAcc);
     collectStrConcatLeaves(mctx, rhs, revAcc);
-    foldStrConcatLeaves(listRev(@revAcc))
+    foldStrConcatLeaves(Some(mctx), listRev(@revAcc), recordStats)
 }
+
+pub def flattenStrConcatParts(mctx: ModEmitCtx, lhs: TaggedTerm, rhs: TaggedTerm): List StrConcatPart =
+    flattenStrConcatPartsImpl(mctx, lhs, rhs, false)
+
+pub def flattenStrConcatPartsCounting(mctx: ModEmitCtx, lhs: TaggedTerm, rhs: TaggedTerm): List StrConcatPart =
+    flattenStrConcatPartsImpl(mctx, lhs, rhs, true)
+
+pub def flattenSingleStrTermPartsCounting(mctx: ModEmitCtx, tm: TaggedTerm): Option (List StrConcatPart) =
+    match tm.tnode {
+        TmBin(OpAdd, lhs, rhs) if (isStringTerm(lhs)) ->
+            Some(flattenStrConcatPartsCounting(mctx, lhs, rhs)),
+        TmApplyDir(vd, Cons(lhs, Cons(rhs, Nil))) if (
+            vd.vname == "strConcat"
+            && isStringTerm(lhs)
+            && isStringTerm(rhs)
+            && !mapContains(mctx.mcExterns, "strConcat")
+            && !mapContains(mctx.mcFns, "strConcat")
+        ) -> Some(flattenStrConcatPartsCounting(mctx, lhs, rhs)),
+        TmApplyDir(vd, Cons(_, Nil)) if (isBuiltinStdlibStrFmt(mctx, vd.vname)) ->
+            Some(foldStrConcatLeaves(Some(mctx), [tm], true)),
+        _ -> match matchInlinedIntToStr(mctx, tm) {
+            Some(_) -> Some(foldStrConcatLeaves(Some(mctx), [tm], true)),
+            None -> match isInlinedBoolToStrIf(tm) {
+                Some(_) -> Some(foldStrConcatLeaves(Some(mctx), [tm], true)),
+                None -> None,
+            },
+        },
+    }
 
 def stageConcatParts(
     mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
     parts: List StrConcatPart,
     evalExpr: TaggedTerm -> String,
     acc: List StagedConcatPart
@@ -4561,14 +5037,38 @@ def stageConcatParts(
         let slen = strLen(s);
         if (slen > 0) {
             let sym = emitGlobalStringConst(mctx, s);
-            stageConcatParts(mctx, rest, evalExpr, Cons(StagedLit { scPtr: sym, scLen: slen }, acc))
-        } else stageConcatParts(mctx, rest, evalExpr, acc)
+            stageConcatParts(mctx, fctx, rest, evalExpr, Cons(StagedLit { scPtr: sym, scLen: slen }, acc))
+        } else stageConcatParts(mctx, fctx, rest, evalExpr, acc)
     },
     Cons(ConcatExpr(tm), rest) -> {
         let ptrVal = evalExpr(tm);
-        stageConcatParts(mctx, rest, evalExpr, Cons(StagedDyn(ptrVal), acc))
+        stageConcatParts(mctx, fctx, rest, evalExpr, Cons(StagedDyn(ptrVal), acc))
+    },
+    Cons(ConcatInt(argTm), rest) -> {
+        let intVal = evalExpr(argTm);
+        let (endPtr, fmtLen) = emitFormatI64ToStack(mctx, fctx, intVal);
+        recordStrFusionConcatInt();
+        stageConcatParts(mctx, fctx, rest, evalExpr, Cons(StagedFmt { sfEndPtr: endPtr, sfLen: fmtLen }, acc))
+    },
+    Cons(ConcatI32(argTm), rest) -> {
+        let i32Val = evalExpr(argTm);
+        let intVal = emitAssign(fctx, "sext i32 " + i32Val + " to i64");
+        let (endPtr, fmtLen) = emitFormatI64ToStack(mctx, fctx, intVal);
+        recordStrFusionConcatInt();
+        stageConcatParts(mctx, fctx, rest, evalExpr, Cons(StagedFmt { sfEndPtr: endPtr, sfLen: fmtLen }, acc))
+    },
+    Cons(ConcatBool(argTm), rest) -> {
+        let boolVal = evalExpr(argTm);
+        recordStrFusionConcatBool();
+        stageConcatParts(mctx, fctx, rest, evalExpr, Cons(StagedBool(boolVal), acc))
     },
 }
+
+def appendDynLen(fctx: FnEmitCtx, dynTotal: Option String, lenReg: String): Option String =
+    match dynTotal {
+        None -> Some(lenReg),
+        Some(prev) -> Some(emitAssign(fctx, "add i64 " + prev + ", " + lenReg)),
+    }
 
 def loadConcatParts(
     mctx: ModEmitCtx,
@@ -4583,11 +5083,18 @@ def loadConcatParts(
         loadConcatParts(mctx, fctx, rest, constTotal + slen, dynTotal, Cons(EvalLit { ecPtr: sym, ecLen: slen }, acc)),
     Cons(StagedDyn(ptrVal), rest) -> {
         let lenReg = emitInvariantLoadMeta(fctx, "i64", ptrVal, tbaaStrLen(mctx), rangeMetaNonNegI64(mctx));
-        let nextDyn = match dynTotal {
-            None -> Some(lenReg),
-            Some(prev) -> Some(emitAssign(fctx, "add i64 " + prev + ", " + lenReg)),
-        };
+        let nextDyn = appendDynLen(fctx, dynTotal, lenReg);
         loadConcatParts(mctx, fctx, rest, constTotal, nextDyn, Cons(EvalDyn { ecPtr: ptrVal, ecLen: lenReg }, acc))
+    },
+    Cons(StagedFmt { sfEndPtr: endPtr, sfLen: fmtLen }, rest) -> {
+        let nextDyn = appendDynLen(fctx, dynTotal, fmtLen);
+        loadConcatParts(mctx, fctx, rest, constTotal, nextDyn, Cons(EvalFmt { efEndPtr: endPtr, efLen: fmtLen }, acc))
+    },
+    Cons(StagedBool(boolVal), rest) -> {
+        let selPtr = emitBoolToStrSelect(mctx, fctx, boolVal);
+        let lenReg = emitAssign(fctx, "select i1 " + boolVal + ", i64 4, i64 5");
+        let nextDyn = appendDynLen(fctx, dynTotal, lenReg);
+        loadConcatParts(mctx, fctx, rest, constTotal, nextDyn, Cons(EvalDyn { ecPtr: selPtr, ecLen: lenReg }, acc))
     },
 }
 
@@ -4611,6 +5118,14 @@ def copyConcatParts(mctx: ModEmitCtx, fctx: FnEmitCtx, parts: List EvalConcatPar
             let nextBase = emitGep(fctx, "i8", dstPtr, lenReg);
             copyConcatParts(mctx, fctx, rest, nextBase, 0)
         },
+        Cons(EvalFmt { efEndPtr: endPtr, efLen: lenReg }, rest) -> {
+            let dstPtr = emitGep(fctx, "i8", basePtr, intToStr(constOff));
+            let negLen = emitAssign(fctx, "sub i64 0, " + lenReg);
+            let srcPtr = emitAssign(fctx, "getelementptr inbounds i8, ptr " + endPtr + ", i64 " + negLen);
+            emitLlvmMemcpy(fctx, dstPtr, srcPtr, lenReg);
+            let nextBase = emitGep(fctx, "i8", dstPtr, lenReg);
+            copyConcatParts(mctx, fctx, rest, nextBase, 0)
+        },
     }
 
 pub def emitStrConcatN(
@@ -4620,7 +5135,7 @@ pub def emitStrConcatN(
     parts: List StrConcatPart,
     evalExpr: TaggedTerm -> String
 ): LoweredBytes = {
-    let staged = stageConcatParts(mctx, parts, evalExpr, Nil);
+    let staged = stageConcatParts(mctx, fctx, parts, evalExpr, Nil);
     let (evalParts, cLen, dynTotal) = loadConcatParts(mctx, fctx, staged, 0, None, Nil);
     let (totalLen, allocSz) = match dynTotal {
         None -> (intToStr(cLen), intToStr(cLen + 9)),
