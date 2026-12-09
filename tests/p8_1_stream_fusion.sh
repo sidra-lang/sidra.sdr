@@ -35,7 +35,7 @@ cat > "$TMP_DIR/adversarial.sdr" << 'EOF'
 use std.control.{Foldable, forEach, foldl, any, all}
 use std.list.{listMap, listFilter, listLen, listRev}
 use std.vec.{Vec, vecNew, vecPush, vecSet, vecLen, vecGetOr, vecToList}
-use std.map.{Map, mapNew, mapInsert, mapRemove, mapLen, mapKeys}
+use std.map.{Map, mapNew, mapInsert, mapRemove, mapClear, mapLen, mapKeys}
 use std.str.intToStr
 
 // Local shadowing of `listMap` / `forEach` must NOT be confused with `std.list.listMap` / `std.control.forEach`
@@ -138,6 +138,112 @@ def testListRevOrder(): String = {
     @out
 }
 
+def mutB(v: Vec Int, n: Int): Int =
+    if (n <= 0) 0 else mutA(v, n - 1)
+
+def mutA(v: Vec Int, n: Int): Int = {
+    let r = if (n <= 0) 0 else mutB(v, n - 1);
+    vecPush(v, 999);
+    r + 1
+}
+
+def testArgEvalOrderAndSnap(): String = {
+    let log = cell "";
+    let v1: Vec Int = vecNew();
+    vecPush(v1, 1);
+    vecPush(v1, 2);
+    let getVec1 = () -> { log <- @log + "src|"; v1 };
+    let getInit1 = () -> { log <- @log + "init|"; 10 };
+    let getCb1 = () -> { log <- @log + "cb|"; (a: Int, x: Int) -> a + x };
+    let s1 = foldl(vecToList(getVec1()), getInit1(), getCb1());
+    let s2 = cell 0;
+    let getVec2 = () -> { log <- @log + "v2|"; v1 };
+    let getCb2 = () -> { log <- @log + "cb2|"; (x: Int) -> s2 <- @s2 + x };
+    forEach(vecToList(getVec2()), getCb2());
+
+    let vSnap: Vec Int = vecNew();
+    vecPush(vSnap, 1);
+    vecPush(vSnap, 2);
+    vecPush(vSnap, 3);
+    let s3 = foldl(vecToList(vSnap), { vecPush(vSnap, 99); 0 }, (a, x) -> a + x);
+
+    let mSnap1: Map Int Int = mapNew();
+    mapInsert(mSnap1, 1, 1);
+    mapInsert(mSnap1, 2, 2);
+    mapInsert(mSnap1, 3, 3);
+    let s4 = foldl(vecToList(mapKeys(mSnap1)), { mapInsert(mSnap1, 99, 99); 0 }, (a, k) -> a + k);
+
+    let mSnap2: Map Int Int = mapNew();
+    mapInsert(mSnap2, 1, 1);
+    mapInsert(mSnap2, 2, 2);
+    mapInsert(mSnap2, 3, 3);
+    let s5 = foldl(mapKeys(mSnap2), { mapInsert(mSnap2, 99, 99); 0 }, (a, k) -> a + k);
+
+    @log + intToStr(s1) + ":" + intToStr(@s2) + ":" + intToStr(s3) + ":" + intToStr(s4) + ":" + intToStr(s5)
+}
+
+def testAnfShadowAndEffectCls(): String = {
+    let xs = [1, 2, 3];
+    let tmp = std.list.listMap(xs, x -> x * 10);
+    let xs = [100, 200];
+    let s1 = cell 0;
+    forEach(tmp, y -> s1 <- @s1 + y);
+
+    let v: Vec Int = vecNew();
+    vecPush(v, 1);
+    vecPush(v, 2);
+    let snap = vecToList(v);
+    let fnCell = { vecPush(v, 50); (z: Int) -> z };
+    let s2 = foldl(snap, fnCell(0), (a, x) -> a + x);
+    intToStr(@s1) + ":" + intToStr(s2) + ":lenxs=" + intToStr(listLen(xs))
+}
+
+def testMapClearAndMutualRec(): String = {
+    let m1: Map Int Int = mapNew();
+    mapInsert(m1, 1, 10);
+    mapInsert(m1, 2, 20);
+    mapInsert(m1, 3, 30);
+    let c1 = cell 0;
+    forEach(mapKeys(m1), k -> {
+        let _ = k;
+        c1 <- @c1 + 1;
+        mapClear(m1)
+    });
+
+    let m2: Map Int Int = mapNew();
+    mapInsert(m2, 1, 10);
+    mapInsert(m2, 2, 20);
+    mapInsert(m2, 3, 30);
+    let c2 = cell 0;
+    forEach(vecToList(mapKeys(m2)), k -> {
+        let _ = k;
+        c2 <- @c2 + 1;
+        mapClear(m2)
+    });
+
+    let va: Vec Int = vecNew();
+    vecPush(va, 1);
+    vecPush(va, 2);
+    let seenA = cell 0;
+    forEach(vecToList(va), x -> {
+        let _ = mutA(va, 2);
+        seenA <- @seenA + x
+    });
+
+    let vb: Vec Int = vecNew();
+    vecPush(vb, 10);
+    vecPush(vb, 20);
+    let seenB = cell 0;
+    forEach(vecToList(vb), x -> {
+        let _ = mutB(vb, 2);
+        seenB <- @seenB + x
+    });
+
+    intToStr(@c1) + ":" + intToStr(mapLen(m1))
+        + ":" + intToStr(@c2) + ":" + intToStr(mapLen(m2))
+        + ":" + intToStr(@seenA) + ":" + intToStr(@seenB)
+}
+
 def main(): Void = {
     printLn(testImpureMapOrder());
     printLn(testVecPushSnapshot());
@@ -147,7 +253,10 @@ def main(): Void = {
     printLn(testShadowing());
     printLn(testAnfMutBarrier());
     printLn(testClosureShadowCapture());
-    printLn(testListRevOrder())
+    printLn(testListRevOrder());
+    printLn(testArgEvalOrderAndSnap());
+    printLn(testAnfShadowAndEffectCls());
+    printLn(testMapClearAndMutualRec())
 }
 EOF
 
@@ -161,7 +270,10 @@ cnt=3,left=0
 999:999
 3
 23
-321"
+321
+src|init|cb|v2|cb2|13:3:6:6:6
+60:3:lenxs=2
+3:0:3:0:3:30"
 if [ "$ADV_OUT" != "$ADV_EXP" ]; then
     echo "FAIL [p8_1_adversarial_native]: expected:" >&2
     printf '%s\n' "$ADV_EXP" >&2
@@ -247,7 +359,7 @@ echo "PASS [p8_1_panic_explicit]: consumer never executed before explicit panic"
 cat > "$TMP_DIR/fusion_ok.sdr" << 'EOF'
 use std.control.{Foldable, forEach, foldl, any, all, findMap}
 use std.list.{listMap, listFilter, listLen, listRev}
-use std.vec.{Vec, vecNew, vecPush, vecToList}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecToList}
 use std.map.{Map, mapNew, mapInsert, mapKeys, mapValues}
 use std.option.{Option, Some, None}
 use std.str.intToStr
@@ -261,6 +373,15 @@ def buildList(n: Int): List Int = {
         i <- @i - 1
     };
     @acc
+}
+
+def testMapKeysPushOut(): Int = {
+    let m: Map Int Int = mapNew();
+    mapInsert(m, 10, 1);
+    mapInsert(m, 20, 2);
+    let out: Vec Int = vecNew();
+    forEach(mapKeys(m), k -> vecPush(out, k));
+    vecLen(out)
 }
 
 def testMapKeysForEach(): Int = {
@@ -365,6 +486,7 @@ def testZeroAllocPipeline(): String = {
 def main(): Void = {
     let xs = [1, 2, 3, 4];
     printLn(intToStr(testMapKeysForEach()));
+    printLn(intToStr(testMapKeysPushOut()));
     printLn(intToStr(testPureMapEffectForEach(xs)));
     printLn(intToStr(testMapMapSum(xs)));
     printLn(intToStr(testLenFilter(xs)));
@@ -396,7 +518,7 @@ for k in ["vec_to_list", "map_iter", "list_map", "list_filter", "list_len", "fol
     assert int(kv.get(k, 0)) > 0, f"expected {k} > 0, got {kv}"
 
 # Check that dead intermediate stdlib calls do not remain in fused showcase functions!
-for fn_name in ["testMapKeysForEach", "testPureMapEffectForEach", "testLenFilter", "testFoldFilterMapEffect", "makeMappedList", "testZeroAllocPipeline"]:
+for fn_name in ["testMapKeysForEach", "testMapKeysPushOut", "testPureMapEffectForEach", "testLenFilter", "testFoldFilterMapEffect", "makeMappedList", "testZeroAllocPipeline"]:
     fn_m = re.search(rf"define [^\n]*@{re.escape(fn_name)}\b.*?\n\}}", ll_txt, flags=re.S)
     assert fn_m, f"missing {fn_name} in emitted LLVM IR"
     fn_ir = fn_m.group(0)
@@ -411,6 +533,7 @@ PYEOF
 "$ABS_SIDRA_BIN" -O2 --dump-core "$TMP_DIR/fusion_ok.sdrcore" -o "$TMP_DIR/fusion_ok$EXE_EXT" "$TMP_DIR/fusion_ok.sdr"
 FOK_OUT="$("$TMP_DIR/fusion_ok$EXE_EXT")"
 FOK_EXP="60
+2
 34
 28
 2
