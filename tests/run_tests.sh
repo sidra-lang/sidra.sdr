@@ -33453,6 +33453,15 @@ def wrapSomeEmptyConcat(s: String): Option String = Some("" + s)
 
 def strLenConcatNoCap(a: String, b: String): Int = strLen(strConcat(a, b))
 
+def matchHello(s: String): Bool = match s { "hello" -> true, _ -> false }
+
+def isNilTag(xs: List Int): Int = {
+    let t = match xs { Nil -> 0, Cons(_, _) -> 1 };
+    t + 1
+}
+
+pub def logStr(s: String): Void = printLn(s)
+
 def makeClsSum(k: Int): (Int) -> Int = (x: Int) -> x + k
 
 pub extern "p72_c_str" def cStrFn(p: Ptr, s: String): Int =
@@ -33501,7 +33510,10 @@ def main(): Void = {
     let nrRes = strLen(arrayGet(arrZStr, 0))
         + (if (emptyIdentityLeft("hi") == concatEmptyStr("hi")) 0 else 100)
         + (match wrapSomeEmptyConcat("zz") { Some(v) -> strLen(v) - 2, None -> 100 })
-        + (strLenConcatNoCap("ab", "c") - 3);
+        + (strLenConcatNoCap("ab", "c") - 3)
+        + (if (matchHello("hello")) 0 else 100)
+        + (isNilTag([1, 2]) - 2);
+    if (lenMutNoCap(ma) < 0) logStr("unused") else ();
     printLn(
         intToStr(readStrNoCap(s)) + "|"
         + intToStr(sumImm(ia, 0) + lenMutNoCap(ma) - 3) + "|"
@@ -33573,7 +33585,7 @@ hdr_str = fn_def(ir, "readStrNoCap").splitlines()[0]
 assert "ptr noundef dereferenceable_or_null(8) align 8 readonly nocapture %arg0" in hdr_str and "nonnull" not in hdr_str, f"bad readStrNoCap hdr: {hdr_str}"
 
 hdr_emp = fn_def(ir, "isEmptyNullStr").splitlines()[0]
-assert "dereferenceable_or_null(8) align 8 readonly nocapture %arg0" in hdr_emp and "nonnull" not in hdr_emp, f"bad isEmptyNullStr hdr: {hdr_emp}"
+assert "dereferenceable_or_null(8) align 8 readonly" in hdr_emp and "nonnull" not in hdr_emp and "nocapture" not in hdr_emp.split("%arg0")[0], f"bad isEmptyNullStr hdr: {hdr_emp}"
 
 hdr_esc = fn_def(ir, "escapeStr").splitlines()[0]
 assert "ptr noundef dereferenceable_or_null(8) align 8" in hdr_esc and "nonnull" not in hdr_esc, f"escapeStr Cell/String should be deref_or_null(8) align 8 without nonnull: {hdr_esc}"
@@ -33642,6 +33654,11 @@ for ret_str_fn in ("emptyIdentityLeft", "concatEmptyStr", "wrapSomeEmptyConcat")
     hdr_rs = fn_def(ir, ret_str_fn).splitlines()[0]
     p0_rs = fn_params(hdr_rs)[0]
     assert "readonly" in p0_rs and "nocapture" not in p0_rs, f"returned/aliased String param in {ret_str_fn} must keep readonly and drop nocapture: {hdr_rs}"
+
+for addr_cap_fn in ("isEmptyNullStr", "matchHello", "isNilTag", "logStr"):
+    hdr_ac = fn_def(ir, addr_cap_fn).splitlines()[0]
+    p0_ac = fn_params(hdr_ac)[0]
+    assert "nocapture" not in p0_ac, f"address_is_null/address capture in {addr_cap_fn} must drop nocapture: {hdr_ac}"
 
 hdr_slc = fn_def(ir, "strLenConcatNoCap").splitlines()[0]
 p_slc = fn_params(hdr_slc)
