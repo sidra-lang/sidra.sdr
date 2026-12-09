@@ -33895,5 +33895,9 @@ PASS=$((PASS + 1))
 # 112. P8.2 String Concat & intToStr Direct-Buffer Fusion
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_2_str_fusion.sh
 PASS=$((PASS + 1))
+
+# 113. P8.7 Local Exclusive ADT In-Place Reuse (FBIP)
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_7_adt_reuse.sh
+PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 
