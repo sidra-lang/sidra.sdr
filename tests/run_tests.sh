@@ -33445,6 +33445,14 @@ def wrapSetFirstStr(arr: MutArray String, s: String): Void = setFirstStr(arr, s)
 
 pub def takeImmNonReg(xs: ImmArray (NonReg Int)): Int = immArrayLen(xs)
 
+def emptyIdentityLeft(s: String): String = "" + s
+
+def concatEmptyStr(s: String): String = strConcat("", s)
+
+def wrapSomeEmptyConcat(s: String): Option String = Some("" + s)
+
+def strLenConcatNoCap(a: String, b: String): Int = strLen(strConcat(a, b))
+
 def makeClsSum(k: Int): (Int) -> Int = (x: Int) -> x + k
 
 pub extern "p72_c_str" def cStrFn(p: Ptr, s: String): Int =
@@ -33490,7 +33498,10 @@ def main(): Void = {
     let fp = foreignBorrowed(rawP);
     let ptrSame = if (cmpPtrInt(rawP, ptrId(rawP))) readPtrOnly(rawP) + touchForeignPtr(fp) else 0;
     wrapSetFirstStr(arrZStr, "ok");
-    let nrRes = strLen(arrayGet(arrZStr, 0));
+    let nrRes = strLen(arrayGet(arrZStr, 0))
+        + (if (emptyIdentityLeft("hi") == concatEmptyStr("hi")) 0 else 100)
+        + (match wrapSomeEmptyConcat("zz") { Some(v) -> strLen(v) - 2, None -> 100 })
+        + (strLenConcatNoCap("ab", "c") - 3);
     printLn(
         intToStr(readStrNoCap(s)) + "|"
         + intToStr(sumImm(ia, 0) + lenMutNoCap(ma) - 3) + "|"
@@ -33600,19 +33611,41 @@ ret_part_ptr = hdr_ptr.split("@")[0]
 assert "noundef" not in ret_part_ptr and "nonnull" not in ret_part_ptr and "dereferenceable" not in ret_part_ptr, f"Ptr ret must NOT get noundef/nonnull/deref: {hdr_ptr}"
 assert "ptr %arg0" in hdr_ptr, f"Ptr param must NOT get noundef/nonnull/deref/readonly/nocapture: {hdr_ptr}"
 
+def fn_params(hdr):
+    start = hdr.index("(", hdr.index("@")) + 1
+    depth = 1
+    i = start
+    while i < len(hdr) and depth > 0:
+        if hdr[i] == "(":
+            depth += 1
+        elif hdr[i] == ")":
+            depth -= 1
+        i += 1
+    inner = hdr[start:i - 1]
+    return [p.strip() for p in inner.split(", ") if p.strip() and not p.strip().endswith("%fvs")]
+
 for raw_fn in ("cmpPtrInt", "readPtrOnly", "touchForeignPtr"):
     hdr_raw = fn_def(ir, raw_fn).splitlines()[0]
-    raw_params = ", ".join(p for p in hdr_raw.split("(", 1)[1].split(")", 1)[0].split(", ") if not p.endswith("%fvs"))
+    raw_params = ", ".join(fn_params(hdr_raw))
     assert "nocapture" not in raw_params, f"raw pointer/FFI handle param in {raw_fn} must NOT get nocapture: {hdr_raw}"
 
 for wb_fn in ("setFirstStr", "wrapSetFirstStr"):
     hdr_wb = fn_def(ir, wb_fn).splitlines()[0]
-    p0_wb = hdr_wb.split("(", 1)[1].split(")", 1)[0].split(", ")[0]
+    p0_wb = fn_params(hdr_wb)[0]
     assert "nocapture" not in p0_wb, f"arraySet GC write-barrier param0 in {wb_fn} must NOT get nocapture: {hdr_wb}"
 
 hdr_nr_imm = fn_def(ir, "takeImmNonReg").splitlines()[0]
-p0_nr_imm = hdr_nr_imm.split("(", 1)[1].split(")", 1)[0].split(", ")[0]
+p0_nr_imm = fn_params(hdr_nr_imm)[0]
 assert "readonly" not in p0_nr_imm, f"non-regular recursive ImmArray param0 must drop readonly cleanly without stack overflow: {hdr_nr_imm}"
+
+for ret_str_fn in ("emptyIdentityLeft", "concatEmptyStr", "wrapSomeEmptyConcat"):
+    hdr_rs = fn_def(ir, ret_str_fn).splitlines()[0]
+    p0_rs = fn_params(hdr_rs)[0]
+    assert "readonly" in p0_rs and "nocapture" not in p0_rs, f"returned/aliased String param in {ret_str_fn} must keep readonly and drop nocapture: {hdr_rs}"
+
+hdr_slc = fn_def(ir, "strLenConcatNoCap").splitlines()[0]
+p_slc = fn_params(hdr_slc)
+assert len(p_slc) == 2 and all("readonly" in p and "nocapture" in p for p in p_slc), f"non-escaping strLen(strConcat(a, b)) must keep readonly nocapture: {hdr_slc}"
 
 hdr_mb = fn_def(ir, "maybeBoxedId").splitlines()[0]
 assert "nonnull" not in hdr_mb and "dereferenceable" not in hdr_mb, f"Option BoxedSum (null-niche 0x1) must NOT get nonnull/dereferenceable: {hdr_mb}"
