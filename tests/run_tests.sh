@@ -33854,5 +33854,8 @@ PASS=$((PASS + 1))
 # 105. P7.5 LSP In-Memory Incremental Frontend, Coalescing & Multi-Diagnostic Pipeline
 SIDRA_BIN="$SIDRA_BIN" SIDRA_TEST_PYTHON="$PYTHON" sh tests/p7_5_lsp_incremental.sh && PASS=$((PASS + 1))
 
+# 106. P8.1 Core IR Stream Fusion & Deforestation
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_1_stream_fusion.sh && PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
