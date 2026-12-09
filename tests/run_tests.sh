@@ -19457,6 +19457,58 @@ T78E_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 "$SIDRA_BIN" run --dev --no-cac
 assert_eq "proc_pipe_starvation_p2" "proc_pipe_starvation_ok" "$T78E_OUT"
 fi
 
+# 78j. `std.conc.numCpu()` reports clamped hardware logical CPUs (`1..64`) without being hijacked by `SIDRA_THREADS`, while `SIDRA_THREADS` still configures pool core workers
+cat > "$TMP_DIR/t78j_num_cpu_env_isolation.sdr" << 'EOF'
+use std.conc.{numCpu, spawn, await}
+use std.str.intToStr
+
+extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
+
+def main(): Void = {
+    let n1 = numCpu();
+    let n2 = numCpu();
+    if (n1 < 1 || n1 > 64 || n1 != n2) {
+        panic("invalid numCpu: " + intToStr(n1) + "/" + intToStr(n2))
+    };
+    let w = await(spawn(() -> i32ToInt(poolWorkerCount())));
+    printLn(intToStr(n1) + "|" + intToStr(w))
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t78j_num_cpu_env_isolation$EXE_EXT" "$TMP_DIR/t78j_num_cpu_env_isolation.sdr"
+"$SIDRA_TEST_PYTHON" - "$TMP_DIR/t78j_num_cpu_env_isolation$EXE_EXT" << 'PY'
+import os, subprocess, sys
+
+exe = sys.argv[1]
+cpu_raw = os.cpu_count() or 1
+expected_cpu = max(1, min(64, cpu_raw))
+
+# Case 1: Unset SIDRA_THREADS -> numCpu() matches clamped host logical CPUs
+env_unset = os.environ.copy()
+env_unset.pop("SIDRA_THREADS", None)
+out_unset = subprocess.check_output([exe], env=env_unset, text=True).strip()
+got_cpu_unset, _ = out_unset.split("|", 1)
+assert int(got_cpu_unset) == expected_cpu, f"unset: expected {expected_cpu}, got {out_unset!r}"
+
+# Case 2: SIDRA_THREADS=96 -> numCpu() STILL reports host CPUs (not 96!), no upper-byte garbage
+env_96 = os.environ.copy()
+env_96["SIDRA_THREADS"] = "96"
+out_96 = subprocess.check_output([exe], env=env_96, text=True).strip()
+got_cpu_96, _ = out_96.split("|", 1)
+assert int(got_cpu_96) == expected_cpu, f"SIDRA_THREADS=96: expected {expected_cpu}, got {out_96!r}"
+
+# Case 3: SIDRA_THREADS=1 & SIDRA_MAX_THREADS=1 -> numCpu() stays host CPUs while pool uses 1 worker
+env_1 = os.environ.copy()
+env_1["SIDRA_THREADS"] = "1"
+env_1["SIDRA_MAX_THREADS"] = "1"
+out_1 = subprocess.check_output([exe], env=env_1, text=True).strip()
+got_cpu_1, got_workers_1 = out_1.split("|", 1)
+assert int(got_cpu_1) == expected_cpu, f"SIDRA_THREADS=1: expected {expected_cpu}, got {out_1!r}"
+assert int(got_workers_1) == 1, f"SIDRA_THREADS=1 pool workers: expected 1, got {out_1!r}"
+
+print(f"PASS [conc_num_cpu_env_isolation]: numCpu={expected_cpu}, pool_workers_override=1")
+PY
+PASS=$((PASS + 1))
+
 # 79. P0/P1 compiler performance invariants: HOF DCE & alias-only non-clone, fast `sidra check` soundness, & parallel multi-target `sidra test`
 cat > "$TMP_DIR/t79_hof_dce.sdr" << 'EOF'
 use std.str.intToStr
