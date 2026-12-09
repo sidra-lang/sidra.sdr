@@ -35,7 +35,7 @@ use core.reuse.{
     FnReusePlan, reuseMakeSiteKey, termReuseFingerprint, analyzeFnReuse
 }
 use core.bce.{
-    BceFnState, BceWritesList,
+    BceFnState, BceWriteSummary, BceWritesList,
     bceInitFnState, bceSnapshotEnv, bceRestoreEnv, bceSnapshotCells, bceRestoreCells,
     bceBindFresh, bceBindPatVars, bceBindLet,
     bceMarkWrites, bceWritesSince, bceClearWrittenFromCells,
@@ -53,7 +53,7 @@ use core.refinement.{
     refApplyCondGuard, refJoinCellsAfterIf,
     refEnterWhile, refExitWhile,
     refBindMatchArmVar, refNarrowMatchExcludedIntLits,
-    refStaticIntScrutVal, refLitMatchesConstInt, refLitIsImpossible,
+    refFactIsConst, refLitMatchesConstInt, refLitIsImpossibleFromFact,
     refCheckDivOrRemSafety, refQueryFactAfterEval, refCheckDivFacts, refEvalBoolConst, refGetEligibleSummary,
     verifiedRetSummaryFingerprint
 }
@@ -1101,7 +1101,7 @@ def termNeedsPostPollAfter(
                 termNeedsPostPollAfter(mctx, scopePlans, c, rt || re, budget)
             },
             TmWhile(c, b) -> {
-                let hasHeaderPoll = termNeedsSafepoint(scopePlans, c) || termNeedsSafepoint(scopePlans, b);
+                let hasHeaderPoll = termNeedsSafepoint(mctx, scopePlans, c) || termNeedsSafepoint(mctx, scopePlans, b);
                 if (hasHeaderPoll) false else true
             },
             TmMatch(s, arms) -> {
@@ -1244,6 +1244,7 @@ def emitIntLitSwitchMatch(
     mctx: ModEmitCtx,
     fctx: FnEmitCtx,
     scrutTm: TaggedTerm,
+    dirtyScrut: BceWriteSummary,
     scrutVal: String,
     scrutTy: Type,
     resTy: Type,
@@ -1253,7 +1254,12 @@ def emitIntLitSwitchMatch(
 ): String = {
     let pendingCellReuse = @fctx.fcPendingCellReuse;
     fctx.fcPendingCellReuse <- None;
-    let staticFoldArm = match refStaticIntScrutVal(@fctx.fcRefState, scrutTm) {
+    let scrutFactOpt = refQueryFactAfterEval(@fctx.fcRefState, scrutTm, scrutTy, dirtyScrut);
+    let staticIntOpt = match scrutFactOpt {
+        Some(f) -> refFactIsConst(f),
+        None -> None,
+    };
+    let staticFoldArm = match staticIntOpt {
         None -> None,
         Some(k) -> {
             let found = cell None;
@@ -1283,7 +1289,7 @@ def emitIntLitSwitchMatch(
             let refArmOpt = match @fctx.fcRefState {
                 Some(st) -> {
                     let sEnv = refSnapshotEnv(st);
-                    refBindMatchArmVar(st, scrutTm, arm.caPat);
+                    refBindMatchArmVar(st, scrutTm, arm.caPat, dirtyScrut);
                     Some((st, sEnv))
                 },
                 None -> None,
@@ -1303,19 +1309,30 @@ def emitIntLitSwitchMatch(
     let valLlvmTy = getValLlvmType(scrutTy);
     let predBlk = getInsertBlock(fctx);
     let allCaseKeysRev: Cell (List Int64) = cell Nil;
+    let seenDefaultCell = cell false;
     let reachableArmsRev: Cell (List CoreArm) = cell Nil;
     let prunedAny = cell false;
     forEach(arms, (arm: CoreArm) -> match arm.caPat {
         PatLit(lit) -> {
-            match lit {
-                LitInt(k) -> allCaseKeysRev <- Cons(k, @allCaseKeysRev),
-                LitInt64(k) -> allCaseKeysRev <- Cons(k, @allCaseKeysRev),
-                LitPendingInt(_, k, _) -> allCaseKeysRev <- Cons(k, @allCaseKeysRev),
-                LitInt32(k) -> allCaseKeysRev <- Cons(k, @allCaseKeysRev),
-                _ -> (),
+            if (!@seenDefaultCell) {
+                match lit {
+                    LitInt(k) -> allCaseKeysRev <- Cons(k, @allCaseKeysRev),
+                    LitInt64(k) -> allCaseKeysRev <- Cons(k, @allCaseKeysRev),
+                    LitPendingInt(_, k, _) -> allCaseKeysRev <- Cons(k, @allCaseKeysRev),
+                    LitInt32(k) -> allCaseKeysRev <- Cons(k, @allCaseKeysRev),
+                    _ -> (),
+                }
             };
-            if (refLitIsImpossible(@fctx.fcRefState, scrutTm, lit)) prunedAny <- true
+            if (refLitIsImpossibleFromFact(scrutFactOpt, @fctx.fcRefState, scrutTm, lit, dirtyScrut)) prunedAny <- true
             else reachableArmsRev <- Cons(arm, @reachableArmsRev)
+        },
+        PatWild -> {
+            seenDefaultCell <- true;
+            reachableArmsRev <- Cons(arm, @reachableArmsRev)
+        },
+        PatVar(_, _) -> {
+            seenDefaultCell <- true;
+            reachableArmsRev <- Cons(arm, @reachableArmsRev)
         },
         _ -> reachableArmsRev <- Cons(arm, @reachableArmsRev),
     });
@@ -1343,9 +1360,10 @@ def emitIntLitSwitchMatch(
                 Some(st) -> {
                     let sEnv = refSnapshotEnv(st);
                     let sCells = refSnapshotCells(st);
-                    refBindMatchArmVar(st, scrutTm, arm.caPat);
-                    refNarrowMatchExcludedIntLits(st, scrutTm, @allCaseKeysRev);
-                    Some((st, sEnv, sCells))
+                    let logStart = refMarkWrites(st);
+                    refBindMatchArmVar(st, scrutTm, arm.caPat, dirtyScrut);
+                    refNarrowMatchExcludedIntLits(st, scrutTm, @allCaseKeysRev, dirtyScrut);
+                    Some((st, sEnv, sCells, logStart))
                 },
                 None -> None,
             };
@@ -1356,7 +1374,13 @@ def emitIntLitSwitchMatch(
             };
             fctx.fcPendingCellReuse <- pendingCellReuse;
             let res = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
-            match refArmOpt { Some((st, sEnv, sCells)) -> { refRestoreEnv(st, sEnv); refRestoreCells(st, sCells) }, None -> () };
+            match refArmOpt {
+                Some((st, sEnv, sCells, logStart)) -> {
+                    refRestoreEnv(st, sEnv);
+                    refRestoreCells(st, refClearWrittenFromCells(sCells, refWritesSince(st, logStart)))
+                },
+                None -> (),
+            };
             match bceArmOpt { Some((st, sEnv)) -> bceRestoreEnv(st, sEnv), None -> () };
             res
         },
@@ -1407,10 +1431,10 @@ def emitIntLitSwitchMatch(
                 refRestoreEnv(st, sEnv);
                 refRestoreCells(st, sCells);
                 refSetDiverged(st, false);
-                refBindMatchArmVar(st, scrutTm, arm.caPat);
+                refBindMatchArmVar(st, scrutTm, arm.caPat, dirtyScrut);
                 match arm.caPat {
                     PatLit(_) -> (),
-                    _ -> refNarrowMatchExcludedIntLits(st, scrutTm, @allCaseKeysRev),
+                    _ -> refNarrowMatchExcludedIntLits(st, scrutTm, @allCaseKeysRev, dirtyScrut),
                 }
             },
             None -> (),
@@ -2942,7 +2966,7 @@ def genExprWithOwnedResult(
 
         TmWhile(cond, body) -> {
             let savedPost = @fctx.fcPostContNeed;
-            let hasHeaderPoll = termNeedsSafepoint(@fctx.fcScopePlans, cond) || termNeedsSafepoint(@fctx.fcScopePlans, body);
+            let hasHeaderPoll = termNeedsSafepoint(mctx, @fctx.fcScopePlans, cond) || termNeedsSafepoint(mctx, @fctx.fcScopePlans, body);
             let bceWhileOpt = match @fctx.fcBceState {
                 Some(st) -> {
                     let savedDiv = bceGetDiverged(st);
@@ -2958,7 +2982,7 @@ def genExprWithOwnedResult(
                     refSetDiverged(st, false);
                     let (sEnv, sCells, logBeforeWhile) = refEnterWhile(st, cond, body);
                     if (fctx.fcVerifiedSafe) {
-                        forEach(refExtractLeadingWhileInvariants(body), invCond ->
+                        forEach(refExtractLeadingWhileInvariants(st, body), invCond ->
                             refApplyAssumeTerm(st, @fctx.fcBceState, invCond, false)
                         )
                     };
@@ -3282,7 +3306,7 @@ def genExprWithOwnedResult(
                     let refArmEnvOpt = match @fctx.fcRefState {
                         Some(st) -> {
                             let sEnv = refSnapshotEnv(st);
-                            refBindMatchArmVar(st, scrut, arm.caPat);
+                            refBindMatchArmVar(st, scrut, arm.caPat, BceWritesList(Nil));
                             Some((st, sEnv))
                         },
                         None -> None,
@@ -3321,7 +3345,15 @@ def genExprWithOwnedResult(
                     fctx.fcPostContNeed <- @curFail;
                     @gNeeds
                 };
+            let refLogScrut = match @fctx.fcRefState {
+                Some(st) -> refMarkWrites(st),
+                None -> 0,
+            };
             let scrutVal = genExpr(mctx, fctx, scrut, locals, false);
+            let dirtyScrut = match @fctx.fcRefState {
+                Some(st) -> refWritesSince(st, refLogScrut),
+                None -> BceWritesList(Nil),
+            };
             fctx.fcPostContNeed <- savedPost;
             let scrutTy = schemeBody(scrut.tscm);
             let borrowedContainer = isContainerBorrowedScrut(fctx, mctx, scrut);
@@ -3338,7 +3370,7 @@ def genExprWithOwnedResult(
                     let refArmEnvOpt = match @fctx.fcRefState {
                         Some(st) -> {
                             let sEnv = refSnapshotEnv(st);
-                            refBindMatchArmVar(st, scrut, arm.caPat);
+                            refBindMatchArmVar(st, scrut, arm.caPat, dirtyScrut);
                             Some((st, sEnv))
                         },
                         None -> None,
@@ -3362,7 +3394,7 @@ def genExprWithOwnedResult(
                     emitAdtSwitchMatch(mctx, fctx, scrutVal, scrutTy, borrowedContainer, schemeBody(tm.tscm), arms, locals, inTail)
                 } else if (canEmitIntLitSwitch(scrutTy, arms)) {
                     fctx.fcPendingCellReuse <- pendingCellReuse;
-                    emitIntLitSwitchMatch(mctx, fctx, scrut, scrutVal, scrutTy, schemeBody(tm.tscm), arms, locals, inTail)
+                    emitIntLitSwitchMatch(mctx, fctx, scrut, dirtyScrut, scrutVal, scrutTy, schemeBody(tm.tscm), arms, locals, inTail)
                 } else {
             let bceMatchSnapOpt = match @fctx.fcBceState {
                 Some(st) -> {
@@ -3415,7 +3447,7 @@ def genExprWithOwnedResult(
                         refRestoreEnv(st, sEnv);
                         refRestoreCells(st, @guardCells);
                         refSetDiverged(st, false);
-                        refBindMatchArmVar(st, scrut, arm.caPat)
+                        refBindMatchArmVar(st, scrut, arm.caPat, dirtyScrut)
                     },
                     None -> (),
                 };
@@ -3587,17 +3619,17 @@ def isNonAllocLeafIntrinsic(name: String): Bool =
 
 // Pure numerical leaf loops (no calls, no heap allocations, no nested loops) omit the inner-loop
 // atomic safepoint poll so LLVM LoopVectorizer can auto-vectorize (NEON / AVX SIMD).
-def termNeedsSafepoint(scopePlans: Option (Map String ScopedAllocPlan), tm: TaggedTerm): Bool = match tm.tnode {
+def termNeedsSafepoint(mctx: ModEmitCtx, scopePlans: Option (Map String ScopedAllocPlan), tm: TaggedTerm): Bool = match tm.tnode {
     TmApplyCls(_, _) -> true,
     TmMakeCls(_, _, _) -> true,
     TmWhile(_, _) -> true,
     TmApplyDir(vd, args) ->
-        if (vd.vname == "__sdr_invariant" || isNonAllocLeafIntrinsic(vd.vname)) any(args, a -> termNeedsSafepoint(scopePlans, a))
+        if ((!isShadowedBuiltinCall(mctx, vd.vname) && vd.vname == "__sdr_invariant") || isNonAllocLeafIntrinsic(vd.vname)) any(args, a -> termNeedsSafepoint(mctx, scopePlans, a))
         else true,
     TmMakeData(_, _, es, _, _) -> match es {
         Nil -> false,
         _ -> match unboxedAdtFields(schemeBody(tm.tscm)) {
-            Some(_) -> any(es, e -> termNeedsSafepoint(scopePlans, e)),
+            Some(_) -> any(es, e -> termNeedsSafepoint(mctx, scopePlans, e)),
             None -> true,
         },
     },
@@ -3605,12 +3637,12 @@ def termNeedsSafepoint(scopePlans: Option (Map String ScopedAllocPlan), tm: Tagg
         (OpAdd, TyCon("String")) -> match flattenStrAddParts(l, r) {
             Nil -> false,
             Cons(ConcatLit(_), Nil) -> false,
-            Cons(ConcatExpr(e), Nil) -> termUsesScopedPlans(scopePlans, e) || termNeedsSafepoint(scopePlans, e),
+            Cons(ConcatExpr(e), Nil) -> termUsesScopedPlans(scopePlans, e) || termNeedsSafepoint(mctx, scopePlans, e),
             _ -> true,
         },
-        _ -> termNeedsSafepoint(scopePlans, l) || termNeedsSafepoint(scopePlans, r),
+        _ -> termNeedsSafepoint(mctx, scopePlans, l) || termNeedsSafepoint(mctx, scopePlans, r),
     },
-    _ -> anyChild(tm, c -> termNeedsSafepoint(scopePlans, c)),
+    _ -> anyChild(tm, c -> termNeedsSafepoint(mctx, scopePlans, c)),
 }
 
 def isPureNoMemIntrinsic(name: String): Bool =
@@ -3806,7 +3838,7 @@ def classifyTermMemEffect(mctx: ModEmitCtx, effMapOpt: Option (Map String Int), 
     },
     TmApplyDir(vd, args) -> {
         let isShadowed = isShadowedBuiltinCall(mctx, vd.vname);
-        if (vd.vname == "__sdr_invariant") 0
+        if (!isShadowed && vd.vname == "__sdr_invariant") 0
         else if (!isShadowed && isPureNoMemIntrinsic(vd.vname)) classifyListMemEffect(mctx, effMapOpt, args, 0)
         else if (!isShadowed && isPureReadOnlyIntrinsic(vd.vname)) classifyListMemEffect(mctx, effMapOpt, args, 1)
         else if (mapContains(mctx.mcExterns, vd.vname)) 2
@@ -4029,7 +4061,7 @@ def collectSafepointInfo(
     TmApplyDir(vd, args) -> {
         forEach(args, a -> collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, a));
         let isShadowed = isShadowedBuiltinCall(mctx, vd.vname);
-        if (vd.vname == "__sdr_invariant") ()
+        if (!isShadowed && vd.vname == "__sdr_invariant") ()
         else if (!isShadowed && isPureBuiltinIntrinsic(vd.vname)) {
             if (isVariableLengthIntrinsic(vd.vname)) forceKeepSp <- true
         } else {
@@ -4207,7 +4239,7 @@ def scanTailAndUnwindCalls(
     TmWhile(c, b) -> {
         // Emitter places the loop safepoint poll at the top of `while.cond`, BEFORE evaluating `c`.
         let scopePlans = mapGet(mctx.mcEscape.escFnScopedAllocs, fnName);
-        let hasHeaderPoll = termNeedsSafepoint(scopePlans, c) || termNeedsSafepoint(scopePlans, b);
+        let hasHeaderPoll = termNeedsSafepoint(mctx, scopePlans, c) || termNeedsSafepoint(mctx, scopePlans, b);
         let condIn0 = if (hasHeaderPoll) false else reentIn;
         let rc1 = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, c, false, condIn0, hasTailRec, needsUnwindPoll);
         let rb = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, b, false, rc1, hasTailRec, needsUnwindPoll);
@@ -5414,7 +5446,15 @@ def emitTrmcTail(
             },
         },
     TmMatch(scrut, arms) -> {
+        let refLogTrmcScrut = match @fctx.fcRefState {
+            Some(st) -> refMarkWrites(st),
+            None -> 0,
+        };
         let scrutVal = genExpr(mctx, fctx, scrut, locals, false);
+        let dirtyTrmcScrut = match @fctx.fcRefState {
+            Some(st) -> refWritesSince(st, refLogTrmcScrut),
+            None -> BceWritesList(Nil),
+        };
         let scrutTy = schemeBody(scrut.tscm);
         let borrowedContainer = isContainerBorrowedScrut(fctx, mctx, scrut);
         if (canEmitAdtSwitch(mctx, scrutTy, arms)) {
@@ -5460,7 +5500,7 @@ def emitTrmcTail(
                         refRestoreEnv(st, sEnv);
                         refRestoreCells(st, @guardCells);
                         refSetDiverged(st, false);
-                        refBindMatchArmVar(st, scrut, arm.caPat)
+                        refBindMatchArmVar(st, scrut, arm.caPat, dirtyTrmcScrut)
                     },
                     None -> (),
                 };

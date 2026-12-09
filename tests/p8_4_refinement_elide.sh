@@ -380,6 +380,25 @@ pub def negImpureAndRhs(x: Int, counter: Cell Int): Int = {
     } else 0
 }
 
+pub def negMatchSingleDefaultCellMut(x: Int): Int = {
+    let d = cell 1;
+    if (x == 5) {
+        let _ = match x {
+            0 -> 0,
+            _ -> { d <- 0; 1 },
+        };
+        100 / @d
+    } else 0
+}
+
+pub def negMatchImpureScrut(): Int = {
+    let c = cell 0;
+    match (@c | ({ c <- 1; 0 })) {
+        0 -> 100,
+        _ -> 200,
+    }
+}
+
 def main(): Void = {
     let i64Min = (-9223372036854775807) - 1;
     let i32Min = intToI32(-2147483648);
@@ -393,10 +412,11 @@ def main(): Void = {
     let r8 = negLhsBeforeRhsMutate(true);
     let cnt = cell 0;
     let r9 = negImpureCond(5, cnt) + negImpureAndRhs(5, cnt);
+    let r10 = negMatchImpureScrut();
     printLn(
         intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3) + ":" + intToStr(r4)
         + ":" + intToStr(r5) + ":" + intToStr(r6) + ":" + intToStr(r7)
-        + ":" + intToStr(r8) + ":" + intToStr(r9) + ":" + intToStr(@cnt)
+        + ":" + intToStr(r8) + ":" + intToStr(r9) + ":" + intToStr(@cnt) + ":" + intToStr(r10)
     )
 }
 EOF
@@ -429,6 +449,7 @@ for t in must_keep_ov:
 must_keep_dz = [
     "negWhileMutateZero", "negIfPartialWrite", "negCondMutateCell",
     "negShadowedBuiltin", "negUnverifiedReq", "negUnverifiedAssert",
+    "negMatchSingleDefaultCellMut",
 ]
 for t in must_keep_dz:
     matched = [k for k in funcs if k == t or k.endswith("." + t)]
@@ -440,11 +461,11 @@ PASS=$((PASS + 1))
 
 "$ABS_SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_neg_ir$EXE_EXT" "$TMP_DIR/p84_neg_ir.sdr"
 assert_eq "p84_neg_intmin_and_side_effects" \
-    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2" \
+    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100" \
     "$("$TMP_DIR/p84_neg_ir$EXE_EXT")"
 
 # Runtime trap checks for zero-division cases
-for case_idx in 1 2 3 4 5; do
+for case_idx in 1 2 3 4 5 6; do
     cat > "$TMP_DIR/p84_trap_${case_idx}.sdr" << EOF
 use std.str.intToStr
 
@@ -470,10 +491,18 @@ def main(): Void = {
                 100 / d
             };
             f(0)
-        } else {
+        } else if ($case_idx == 5) {
             let x = 4294967296;
             let y = intToI32(x);
             if (x > 0) i32ToInt(intToI32(100) / y) else 0
+        } else {
+            let d = cell 1;
+            let x = 5;
+            let _ = match x {
+                0 -> 0,
+                _ -> { d <- 0; 1 },
+            };
+            100 / @d
         };
     printLn(intToStr(res))
 }
