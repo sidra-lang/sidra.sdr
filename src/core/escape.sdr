@@ -1972,30 +1972,73 @@ def icCellElemType(ty: Type): Option Type = match ty {
     _ -> None,
 }
 
-def icCollectBlockedAdtsInType(
+def icCollectBlockedAdtsTransitiveDepth(
     adtReg: Map String AdtInfo,
     ty: Type,
+    visited: Map String Bool,
     blockedNames: Map String Bool,
-    blockedKeys: Map String Bool
-): Void = match ty {
+    blockedKeys: Map String Bool,
+    depth: Int
+): Void = if (depth > 32) {
+    let base = inlineTyHeadName(ty);
+    if (base != "" && mapContains(adtReg, base)) mapInsert(blockedNames, base, true)
+} else match ty {
     TyCon(n) ->
-        if (mapContains(adtReg, n)) mapInsert(blockedKeys, adtInstKey(ty), true),
+        if (mapContains(adtReg, n)) {
+            let k = adtInstKey(ty);
+            mapInsert(blockedKeys, k, true);
+            if (!mapContains(visited, k)) {
+                mapInsert(visited, k, true);
+                match mapGet(adtReg, n) {
+                    Some(ainfo) -> forEach(ainfo.variants, (vi: VariantInfo) ->
+                        forEach(vi.fieldTypes, ft ->
+                            icCollectBlockedAdtsTransitiveDepth(adtReg, ft, visited, blockedNames, blockedKeys, depth + 1)
+                        )
+                    ),
+                    None -> (),
+                }
+            }
+        },
     TyComp(b, a) -> {
         let base = inlineTyHeadName(ty);
         if (base != "" && mapContains(adtReg, base)) {
+            let k = adtInstKey(ty);
             if (icTypeHasTyVar(ty)) mapInsert(blockedNames, base, true)
-            else mapInsert(blockedKeys, adtInstKey(ty), true)
+            else mapInsert(blockedKeys, k, true);
+            if (!mapContains(visited, k)) {
+                mapInsert(visited, k, true);
+                match mapGet(adtReg, base) {
+                    Some(ainfo) -> {
+                        let targs = extractTypeArgs(ty);
+                        let sub = buildPairMap(ainfo.typeParams, targs);
+                        forEach(ainfo.variants, (vi: VariantInfo) ->
+                            forEach(vi.fieldTypes, ft ->
+                                icCollectBlockedAdtsTransitiveDepth(adtReg, applyExplicitSubst(ft, sub), visited, blockedNames, blockedKeys, depth + 1)
+                            )
+                        )
+                    },
+                    None -> (),
+                }
+            }
         };
-        icCollectBlockedAdtsInType(adtReg, b, blockedNames, blockedKeys);
-        icCollectBlockedAdtsInType(adtReg, a, blockedNames, blockedKeys)
+        icCollectBlockedAdtsTransitiveDepth(adtReg, b, visited, blockedNames, blockedKeys, depth + 1);
+        icCollectBlockedAdtsTransitiveDepth(adtReg, a, visited, blockedNames, blockedKeys, depth + 1)
     },
-    TyTuple(es) -> forEach(es, e -> icCollectBlockedAdtsInType(adtReg, e, blockedNames, blockedKeys)),
+    TyTuple(es) -> forEach(es, e -> icCollectBlockedAdtsTransitiveDepth(adtReg, e, visited, blockedNames, blockedKeys, depth + 1)),
     TyArr(_, ps, r) -> {
-        forEach(ps, p -> icCollectBlockedAdtsInType(adtReg, p, blockedNames, blockedKeys));
-        icCollectBlockedAdtsInType(adtReg, r, blockedNames, blockedKeys)
+        forEach(ps, p -> icCollectBlockedAdtsTransitiveDepth(adtReg, p, visited, blockedNames, blockedKeys, depth + 1));
+        icCollectBlockedAdtsTransitiveDepth(adtReg, r, visited, blockedNames, blockedKeys, depth + 1)
     },
     _ -> (),
 }
+
+def icCollectBlockedAdtsTransitive(
+    adtReg: Map String AdtInfo,
+    ty: Type,
+    visited: Map String Bool,
+    blockedNames: Map String Bool,
+    blockedKeys: Map String Bool
+): Void = icCollectBlockedAdtsTransitiveDepth(adtReg, ty, visited, blockedNames, blockedKeys, 0)
 
 data InlineCellCand {
     MkInlineCellCand {
@@ -2029,6 +2072,8 @@ data IcWalkCtx {
         icwFnKey: String,
         icwAdtReg: Map String AdtInfo,
         icwAllowCellOps: Bool,
+        icwAllowArrayNewZeroed: Bool,
+        icwBlockedVisited: Map String Bool,
         icwBlockedNames: Map String Bool,
         icwBlockedKeys: Map String Bool,
         icwCands: Map String InlineCellCand,
@@ -2092,6 +2137,10 @@ def icIsCellGet(wctx: IcWalkCtx, name: String): Bool =
 
 def icIsCellSet(wctx: IcWalkCtx, name: String): Bool =
     name == "$gs$cellSet" || (wctx.icwAllowCellOps && name == "cellSet")
+
+def icIsArrayNewZeroed(wctx: IcWalkCtx, name: String): Bool =
+    wctx.icwAllowArrayNewZeroed
+    && (name == "arrayNewZeroed" || name == "$gs$scope$arrayNewZeroed" || stripRuntimeIntrinsicSuffix(name) == "arrayNewZeroed")
 
 def icEnsureCandidate(wctx: IcWalkCtx, ty: Type): Option InlineCellCand = {
     let base = inlineTyHeadName(ty);
@@ -2527,6 +2576,13 @@ def icWalkTerm(wctx: IcWalkCtx, tm: TaggedTerm, curSpine: Int): Void = {
                     },
                 }
             } else {
+                if (icIsArrayNewZeroed(wctx, vd.vname)) {
+                    match schemeBody(tm.tscm) {
+                        TyComp(_, elemTy) ->
+                            icCollectBlockedAdtsTransitive(wctx.icwAdtReg, elemTy, wctx.icwBlockedVisited, wctx.icwBlockedNames, wctx.icwBlockedKeys),
+                        _ -> (),
+                    }
+                };
                 let subSpine = icFreshSpine(wctx);
                 forEach(args, a -> icWalkTerm(wctx, a, subSpine))
             },
@@ -2693,33 +2749,35 @@ pub def computeInlineCellPlan(prog: CoreProgram): InlineCellPlan = {
         && !isShadowedBuiltin("cellSet", prog.coreFns, prog.coreExterns);
     if (!allowCellOps) emptyInlineCellPlan()
     else {
+        let allowArrayNewZeroed = !isShadowedBuiltin("arrayNewZeroed", prog.coreFns, prog.coreExterns);
+        let blockedVisited: Map String Bool = mapNew();
         let blockedNames: Map String Bool = mapNew();
         let blockedKeys: Map String Bool = mapNew();
         forEach(prog.coreExternNames, en ->
             forEach(mapGet(prog.coreExterns, en), (ex: ExternDef) -> {
                 let baseExt = stripRuntimeIntrinsicSuffix(en);
                 if (baseExt != "panic" && ex.extLink != "panic" && ex.extLink != "sdr_panic" && ex.extLink != "sdr_panic_len") {
-                    icCollectBlockedAdtsInType(prog.coreAdtReg, ex.extTy, blockedNames, blockedKeys)
+                    icCollectBlockedAdtsTransitive(prog.coreAdtReg, ex.extTy, blockedVisited, blockedNames, blockedKeys)
                 }
             })
         );
         forEach(prog.coreCExports, entry -> {
             let (fnm, _) = entry;
             forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) ->
-                icCollectBlockedAdtsInType(prog.coreAdtReg, schemeBody(fd.fnScm), blockedNames, blockedKeys)
+                icCollectBlockedAdtsTransitive(prog.coreAdtReg, schemeBody(fd.fnScm), blockedVisited, blockedNames, blockedKeys)
             )
         });
         forEach(vecToList(mapKeys(prog.coreEscape.escRegionScopes)), fnm ->
             forEach(mapGet(prog.coreEscape.escRegionScopes, fnm), scopes ->
                 forEach(scopes, entry -> {
                     let (_, sr) = entry;
-                    icCollectBlockedAdtsInType(prog.coreAdtReg, sr.srFamily, blockedNames, blockedKeys)
+                    icCollectBlockedAdtsTransitive(prog.coreAdtReg, sr.srFamily, blockedVisited, blockedNames, blockedKeys)
                 })
             )
         );
         forEach(vecToList(mapKeys(prog.coreEscape.escRegionCallees)), fnm ->
             forEach(mapGet(prog.coreEscape.escRegionCallees, fnm), (sr: ScopeRegion) ->
-                icCollectBlockedAdtsInType(prog.coreAdtReg, sr.srFamily, blockedNames, blockedKeys)
+                icCollectBlockedAdtsTransitive(prog.coreAdtReg, sr.srFamily, blockedVisited, blockedNames, blockedKeys)
             )
         );
         let cands: Map String InlineCellCand = mapNew();
@@ -2729,6 +2787,8 @@ pub def computeInlineCellPlan(prog: CoreProgram): InlineCellPlan = {
                 icwFnKey: fnKey,
                 icwAdtReg: prog.coreAdtReg,
                 icwAllowCellOps: allowCellOps,
+                icwAllowArrayNewZeroed: allowArrayNewZeroed,
+                icwBlockedVisited: blockedVisited,
                 icwBlockedNames: blockedNames,
                 icwBlockedKeys: blockedKeys,
                 icwCands: cands,

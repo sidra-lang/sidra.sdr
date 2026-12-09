@@ -490,9 +490,62 @@ def mutateTenuredHost(h: GcHost, step: Int): Void = {
     }
 }
 
+data RegPayload {
+    rpC: Cell Int,
+    rpV: Int,
+}
+
+data RegTree {
+    RtLeaf,
+    RtNode(RegPayload, String, RegTree),
+}
+
+data WideZeroElem {
+    wzTupleCell: Cell (Int, Int, Int),
+    wzTail: Int,
+}
+
+def mkRegPayload(i: Int): RegPayload =
+    RegPayload { rpC: cell i, rpV: i * 2 }
+
+def buildRegTree(n: Int): RegTree =
+    if (n <= 0) RtLeaf
+    else RtNode(mkRegPayload(n), "n-" + intToStr(n), buildRegTree(n - 1))
+
+def evalRegTree(t: RegTree): Int = match t {
+    RtLeaf -> 0,
+    RtNode(rp, lbl, tail) -> @rp.rpC + rp.rpV + strLen(lbl) + evalRegTree(tail),
+}
+
+def runReg(n: Int): Int = {
+    let rt = buildRegTree(n);
+    let _ = churnYoungGen(500);
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < 2) {
+        acc <- @acc + evalRegTree(rt);
+        i <- @i + 1
+    };
+    @acc / 2
+}
+
+def testWideArrayZero(): Int = {
+    let arr: MutArray WideZeroElem = arrayNewZeroed(4);
+    let e0 = arrayGet(arr, 0);
+    let t0 = e0.wzTail;
+    arraySet(arr, 1, WideZeroElem { wzTupleCell: cell (10, 20, 30), wzTail: 77 });
+    let e1 = arrayGet(arr, 1);
+    let (a1, b1, c1) = @e1.wzTupleCell;
+    e1.wzTupleCell <- (11, 22, 33);
+    let (a2, b2, c2) = @e1.wzTupleCell;
+    let e2 = arrayGet(arr, 2);
+    t0 + (a1 + b1 + c1 + e1.wzTail) + (a2 + b2 + c2 + e2.wzTail)
+}
+
 def main(): Void = {
     let h1 = mkGcHost(1);
     let h2 = mkGcHost(2);
+    let regSum = runReg(30);
     // Push h1, h2 into Old Gen
     let _ = churnYoungGen(4000);
 
@@ -514,14 +567,30 @@ def main(): Void = {
     let g2 = @h2.ghStr + ":" + vecGetOr(@h2.ghVec, 1, "") + ":" + arrayGet(@h2.ghArr, 1);
     let m1 = match mapGet(h1.ghMap, "k3") { Some(v) -> vecGetOr(v, 0, -1), None -> -1 };
     let b1 = strLen(bytesToString(h1.ghBytes));
-    printLn(intToStr(@h1.ghId) + "|" + g1 + "|" + g2 + "|" + intToStr(m1) + "|" + intToStr(b1))
+    let wideSum = testWideArrayZero();
+    printLn(intToStr(@h1.ghId) + "|" + g1 + "|" + g2 + "|" + intToStr(m1) + "|" + intToStr(b1) + "|" + intToStr(regSum) + "|" + intToStr(wideSum))
 }
 EOF
 
+"$SIDRA_BIN" -e -O2 -o "$TMP_DIR/p78_gc_stress.ll" "$TMP_DIR/p78_gc_stress.sdr"
+verify_ir "$TMP_DIR/p78_gc_stress.ll"
+"$PYTHON" - "$TMP_DIR/p78_gc_stress.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+# RegPayload inside RegTree must be conservatively blocked (stays unboxed { ptr, i64 }, not flattened)
+m = re.search(r'^define [^\n]*@"?mkRegPayload"?\([^\n]*$', ir, re.M)
+assert m, "missing mkRegPayload in IR"
+assert "{ ptr, i64 }" in m.group(0), f"expected unflattened RegPayload returning {{ ptr, i64 }}, got: {m.group(0)}"
+print("OK: P7.8 P1 RegPayload transitive region block & arrayNewZeroed IR verified")
+PYEOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p78_gc_stress_bin$EXE_EXT" "$TMP_DIR/p78_gc_stress.sdr"
-EXPECTED_GC="121|step-119-gen:extra-119:arr-119|step-219-gen:extra-219:arr-219|833|122"
+EXPECTED_GC="121|step-119-gen:extra-119:arr-119|step-219-gen:extra-219:arr-219|833|122|1506|203"
 assert_eq "p78_gc_stress_normal" "$EXPECTED_GC" "$("$TMP_DIR/p78_gc_stress_bin$EXE_EXT")"
 assert_eq "p78_gc_stress_verified" "$EXPECTED_GC" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/p78_gc_stress_bin$EXE_EXT")"
+# Also verify arrayNewZeroed WideZeroElem under ASan + UBSan if supported by CC
+if [ "$IS_WIN" = "0" ] && "$CC" $HOST_CC_TARGET -fsanitize=address,undefined -x ir "$TMP_DIR/p78_gc_stress.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/p78_gc_asan$EXE_EXT" >/dev/null 2>&1; then
+    assert_eq "p78_gc_stress_asan_ubsan" "$EXPECTED_GC" "$(ASAN_OPTIONS=detect_leaks=0 "$TMP_DIR/p78_gc_asan$EXE_EXT")"
+fi
 
 # ==============================================================================
 # 4. Multi-CGU + Debug (`-g`) + Freestanding + JS + WasmGC Equivalence
