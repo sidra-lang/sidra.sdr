@@ -9,10 +9,13 @@
 use std.option.{Option, Some, None}
 use std.list.{listRev}
 use std.vec.{Vec, vecNew, vecWithCap, vecPush, vecLen, vecGetOr}
-use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
-use std.str.intToStr
+use std.bytes.{bytesNew, bytesWithCap, bytesPushStr, bytesPushByte, bytesToString}
+use std.str.{intToStr, strStartsWith}
+use std.path.{pathJoin, pathDirname, pathBasename}
 use std.conc.{AtomicInt, atomicNew, atomicLoad, atomicStore, MVar, mvarNew, mvarTake, mvarPut, mvarRead}
 use sys.io.eprintLn
+use sys.env.{getEnv, hostOs}
+use sys.ffi.{toString as ptrToString}
 use ast.Span
 
 pub def clampOffset(pos: Int, totalLen: Int): Int
@@ -86,6 +89,10 @@ data DiagFilesState {
         dfPendingRev: List SourceFile,
         dfPendingLen: Int,
         dfFilesTrie: IntTrie SourceFile,
+        dfBuiltinFrozen: ImmArray Int,
+        dfBuiltinPendingRev: List Int,
+        dfBuiltinTrie: IntTrie Int,
+        dfPkgPrefix: String,
         dfLineTables: ImmArray (Option (ImmArray Int)),
         dfLineTrie: IntTrie (ImmArray Int),
     },
@@ -106,6 +113,7 @@ data DiagState {
 }
 
 def emptyFilesArr(): ImmArray SourceFile = arrayFreeze(arrayNewZeroed(0))
+def emptyBuiltinArr(): ImmArray Int = arrayFreeze(arrayNewZeroed(0))
 def emptyLineTablesArr(): ImmArray (Option (ImmArray Int)) = arrayFreeze(arrayNewZeroed(0))
 
 def emptyDiagFilesState(): DiagFilesState = DiagFilesState {
@@ -113,6 +121,10 @@ def emptyDiagFilesState(): DiagFilesState = DiagFilesState {
     dfPendingRev: Nil,
     dfPendingLen: 0,
     dfFilesTrie: ITNil,
+    dfBuiltinFrozen: emptyBuiltinArr(),
+    dfBuiltinPendingRev: Nil,
+    dfBuiltinTrie: ITNil,
+    dfPkgPrefix: "",
     dfLineTables: emptyLineTablesArr(),
     dfLineTrie: ITNil,
 }
@@ -172,6 +184,35 @@ def freezeFilesState(fs: DiagFilesState): ImmArray SourceFile =
         arrayFreeze(out)
     }
 
+def freezeBuiltinFlagsState(fs: DiagFilesState): ImmArray Int =
+    if (fs.dfPendingLen == 0) fs.dfBuiltinFrozen
+    else {
+        let oldN = immArrayLen(fs.dfBuiltinFrozen);
+        let total = oldN + fs.dfPendingLen;
+        let out = arrayNewZeroed(total);
+        let i = cell 0;
+        while (@i < oldN) {
+            let k = @i;
+            arraySet(out, k, immArrayGet(fs.dfBuiltinFrozen, k));
+            i <- k + 1
+        };
+        let pos = cell (total - 1);
+        let cur = cell fs.dfBuiltinPendingRev;
+        let go = cell true;
+        while (@go) {
+            match @cur {
+                Nil -> go <- false,
+                Cons(b, rest) -> {
+                    let p = @pos;
+                    if (p >= oldN) arraySet(out, p, b) else ();
+                    pos <- p - 1;
+                    cur <- rest
+                },
+            }
+        };
+        arrayFreeze(out)
+    }
+
 def listToVecInOrder(xs: List a): Vec a = {
     let out = vecNew();
     let cur = cell xs;
@@ -191,6 +232,7 @@ def listToVecInOrder(xs: List a): Vec a = {
 pub def diagPrebuildLineTables(): Void = {
     let fs = mvarTake(gDiagFiles);
     let frozenFiles = freezeFilesState(fs);
+    let frozenBuiltins = freezeBuiltinFlagsState(fs);
     let n = immArrayLen(frozenFiles);
     let tbls = arrayNewZeroed(n);
     let oldTblN = immArrayLen(fs.dfLineTables);
@@ -216,6 +258,10 @@ pub def diagPrebuildLineTables(): Void = {
         dfPendingRev: Nil,
         dfPendingLen: 0,
         dfFilesTrie: ITNil,
+        dfBuiltinFrozen: frozenBuiltins,
+        dfBuiltinPendingRev: Nil,
+        dfBuiltinTrie: ITNil,
+        dfPkgPrefix: fs.dfPkgPrefix,
         dfLineTables: arrayFreeze(tbls),
         dfLineTrie: ITNil,
     })
@@ -224,6 +270,8 @@ pub def diagPrebuildLineTables(): Void = {
 pub def diagReset(): Void = {
     let _ = mvarTake(gDiagFiles);
     mvarPut(gDiagFiles, emptyDiagFilesState());
+    let _ = mvarTake(gCachedPkgPrefix);
+    mvarPut(gCachedPkgPrefix, None);
     let st = mvarTake(gDiagState);
     mvarPut(gDiagState, DiagState {
         dsLastDiag: None,
@@ -500,27 +548,193 @@ pub def diagRestoreLastError(recOpt: Option DiagRecord): Void = {
     })
 }
 
-def registerFileInternal(sf: SourceFile): Int = {
+extern "sdr_sys_realpath" def c_diag_realpath(path: String): Option Ptr
+extern "free" def c_diag_free(p: Ptr): Void
+
+def normalizePathSlashes(p: String): String = {
+    let n = strLen(p);
+    let hasBs = cell false;
+    let i = cell 0;
+    while (@i < n && !@hasBs) {
+        if (strByteAt(p, @i) == 92) { hasBs <- true };
+        i <- @i + 1
+    };
+    if (!@hasBs) p
+    else {
+        let out = bytesWithCap(n);
+        let j = cell 0;
+        while (@j < n) {
+            let b = strByteAt(p, @j);
+            bytesPushByte(out, if (b == 92) 47 else b);
+            j <- @j + 1
+        };
+        bytesToString(out)
+    }
+}
+
+def realpathOptStr(p: String): Option String = match c_diag_realpath(p) {
+    Some(rp) -> {
+        let b = bytesNew();
+        bytesPushStr(b, ptrToString(rp));
+        let res = bytesToString(b);
+        c_diag_free(rp);
+        Some(res)
+    },
+    None -> None,
+}
+
+def resolveDiagRealPathRec(p: String): String = match realpathOptStr(p) {
+    Some(res) -> res,
+    None -> {
+        let parent = pathDirname(p);
+        let base = pathBasename(p);
+        if (parent == "." && p != ".") {
+            match realpathOptStr(".") {
+                Some(cwd) -> pathJoin(cwd, base),
+                None -> p,
+            }
+        } else if (parent != p && parent != "" && parent != "." && parent != "/") {
+            pathJoin(resolveDiagRealPathRec(parent), base)
+        } else p
+    },
+}
+
+pub def canonicalUnifyPath(p: String): String = {
+    let resolved = resolveDiagRealPathRec(p);
+    if (hostOs() == "windows") normalizePathSlashes(resolved) else resolved
+}
+
+def gCachedPkgPrefix: MVar (Option (String, String)) = mvarNew(None)
+
+def resolveCachedPkgHomeDir(): String =
+    match getEnv("SIDRA_HOME") {
+        Some(h) if (strLen(h) > 0) -> h,
+        _ -> match getEnv("HOME") {
+            Some(home) if (strLen(home) > 0) -> pathJoin(home, ".sidra"),
+            _ -> match getEnv("USERPROFILE") {
+                Some(up) if (strLen(up) > 0) -> pathJoin(up, ".sidra"),
+                _ -> match getEnv("TEMP") {
+                    Some(tmp) if (strLen(tmp) > 0) -> pathJoin(tmp, ".sidra"),
+                    _ -> "/tmp/.sidra",
+                },
+            },
+        },
+    }
+
+def isAbsOrDrivePath(p: String): Bool = {
+    let n = strLen(p);
+    if (n == 0) false
+    else {
+        let b0 = strByteAt(p, 0);
+        if (hostOs() == "windows") {
+            if (n >= 2 && (b0 == 47 || b0 == 92)) {
+                let b1 = strByteAt(p, 1);
+                b1 == 47 || b1 == 92
+            } else if (n >= 3 && strByteAt(p, 1) == 58) {
+                let b2 = strByteAt(p, 2);
+                b2 == 47 || b2 == 92
+            } else false
+        } else b0 == 47
+    }
+}
+
+def computePkgPrefix(homeDir: String): String = {
+    let norm = canonicalUnifyPath(pathJoin(homeDir, "cache/p"));
+    if (strLen(norm) > 0 && strByteAt(norm, strLen(norm) - 1) == 47) norm else norm + "/"
+}
+
+pub def cachedPkgPrefix(): String = {
+    let homeDir = resolveCachedPkgHomeDir();
+    if (!isAbsOrDrivePath(homeDir)) computePkgPrefix(homeDir)
+    else match mvarRead(gCachedPkgPrefix) {
+        Some((prevKey, prevPrefix)) if (prevKey == homeDir) -> prevPrefix,
+        _ -> {
+            let cur = mvarTake(gCachedPkgPrefix);
+            match cur {
+                Some((prevKey, prevPrefix)) if (prevKey == homeDir) -> {
+                    mvarPut(gCachedPkgPrefix, cur);
+                    prevPrefix
+                },
+                _ -> {
+                    let prefix = computePkgPrefix(homeDir);
+                    mvarPut(gCachedPkgPrefix, Some((homeDir, prefix)));
+                    prefix
+                },
+            }
+        },
+    }
+}
+
+def registerFileInternal(sf: SourceFile, fileCls: Int, regPkgPfxOpt: Option String): Int = {
     let fs = mvarTake(gDiagFiles);
     let idx = immArrayLen(fs.dfFrozen) + fs.dfPendingLen;
     let nextPendingLen = fs.dfPendingLen + 1;
     let count = idx + 1;
+    let nextPkgPrefix = match regPkgPfxOpt {
+        None -> fs.dfPkgPrefix,
+        Some(curPfx) ->
+            if (fs.dfPkgPrefix == "" || fs.dfPkgPrefix == curPfx) curPfx
+            else "<stale>",
+    };
     mvarPut(gDiagFiles, DiagFilesState {
         dfFrozen: fs.dfFrozen,
         dfPendingRev: Cons(sf, fs.dfPendingRev),
         dfPendingLen: nextPendingLen,
         dfFilesTrie: intTrieSet(fs.dfFilesTrie, idx, sf),
+        dfBuiltinFrozen: fs.dfBuiltinFrozen,
+        dfBuiltinPendingRev: Cons(fileCls, fs.dfBuiltinPendingRev),
+        dfBuiltinTrie: intTrieSet(fs.dfBuiltinTrie, idx, fileCls),
+        dfPkgPrefix: nextPkgPrefix,
         dfLineTables: fs.dfLineTables,
         dfLineTrie: fs.dfLineTrie,
     });
     count
 }
 
+// File classification codes: 0 = AbsNonPkg, 1 = BuiltinStdlib, 2 = AbsCachedPkg, 3 = RelPathNeedsRecheck
 pub def diagRegisterFile(path: String, src: String): Int =
-    registerFileInternal(MkSourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: false })
+    if (isAbsOrDrivePath(path)) {
+        let curPfx = cachedPkgPrefix();
+        let isCachedPkg = strStartsWith(canonicalUnifyPath(path), curPfx);
+        let cls = if (isCachedPkg) 2 else 0;
+        registerFileInternal(MkSourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: false }, cls, Some(curPfx))
+    } else {
+        registerFileInternal(MkSourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: false }, 3, None)
+    }
 
 pub def diagRegisterBuiltinStdlibFile(path: String, src: String): Int =
-    registerFileInternal(MkSourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: true })
+    registerFileInternal(MkSourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: true }, 1, None)
+
+pub def diagIsBuiltinFile(fileId: Int): Bool = {
+    let fs = mvarRead(gDiagFiles);
+    let frozenN = immArrayLen(fs.dfFrozen);
+    let total = frozenN + fs.dfPendingLen;
+    if (fileId <= 0 || fileId > total) false
+    else {
+        let cls =
+            if (fileId <= frozenN) immArrayGet(fs.dfBuiltinFrozen, fileId - 1)
+            else match intTrieGet(fs.dfBuiltinTrie, fileId - 1) {
+                Some(c) -> c,
+                None -> 0,
+            };
+        if (cls == 1) true
+        else {
+            let curPfx = cachedPkgPrefix();
+            if ((cls == 0 || cls == 2) && curPfx == fs.dfPkgPrefix) cls == 2
+            else {
+                let sfOpt =
+                    if (fileId <= frozenN) Some(immArrayGet(fs.dfFrozen, fileId - 1))
+                    else intTrieGet(fs.dfFilesTrie, fileId - 1);
+                match sfOpt {
+                    Some(sf) ->
+                        sf.sfIsBuiltinStdlib
+                        || strStartsWith(canonicalUnifyPath(sf.sfPath), curPfx),
+                    None -> false,
+                }
+            }
+        }
+    }
+}
 
 pub def diagGetFile(fileId: Int): Option SourceFile = {
     let fs = mvarRead(gDiagFiles);
@@ -604,6 +818,10 @@ def getOrBuildLineStarts(fileId: Int, src: String): ImmArray Int = {
                     dfPendingRev: fs2.dfPendingRev,
                     dfPendingLen: fs2.dfPendingLen,
                     dfFilesTrie: fs2.dfFilesTrie,
+                    dfBuiltinFrozen: fs2.dfBuiltinFrozen,
+                    dfBuiltinPendingRev: fs2.dfBuiltinPendingRev,
+                    dfBuiltinTrie: fs2.dfBuiltinTrie,
+                    dfPkgPrefix: fs2.dfPkgPrefix,
                     dfLineTables: fs2.dfLineTables,
                     dfLineTrie: intTrieSet(fs2.dfLineTrie, idx, v),
                 })
