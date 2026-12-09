@@ -47,6 +47,7 @@ use diag.{
     formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagGetFile, diagEmitWarn, diagWarnSeq, diagRestoreWarnSeq,
     diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings,
     diagLastError, diagRestoreLastError, diagRestoreParallelLastError, diagClearParallelRecords,
+    DiagErrSnapshot, diagSnapshotErrorState, diagRestoreErrorState,
     diagSetErrors, diagTakeErrors, diagClearErrors, diagFormatErrorList,
     diagSetErrorRecords, diagTakeErrorRecords,
     diagPrebuildLineTables, diagSetParallelActive
@@ -8012,10 +8013,11 @@ def inferProgramOnceExTrackMain(
         let snapKindUnique = @ctx.kindUnique;
         let snapWarnedDepEntries = mapEntries(ctx.warnedDep);
         let snapBaseEntries = mapEntries(baseMap);
+        let snapErrState = diagSnapshotErrorState();
         let snapStubTouched = match ccOpt { Some(cc) -> @cc.ccStubTouched, None -> false };
         match inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, true, forCheck, mainFailedOutOpt) {
             Err("__par_named_leak_retry__") -> {
-                diagClearErrors();
+                diagRestoreErrorState(snapErrState);
                 let nWarn = vecLen(snapWarnedDepEntries);
                 let snapWarnedDep: Map String Bool = mapWithCapacity(nWarn + 4);
                 let wi = cell 0;
@@ -8450,6 +8452,13 @@ def inferProgramPass6And7(
             // AND any forward placeholder referenced by a serial def (to fixed point).
             let dirtySeedsRev: Cell (List String) = cell Nil;
             let dirtySet: Map String Bool = mapNew();
+            let fwdScannedArr: MutArray Bool = arrayNew(totalAllDefs, false);
+            let fwdWorkRev: Cell (List Int) = cell Nil;
+            let scheduleFwdScan = (sIdx: Int) ->
+                if (!arrayGet(fwdScannedArr, sIdx)) {
+                    arraySet(fwdScannedArr, sIdx, true);
+                    fwdWorkRev <- Cons(sIdx, @fwdWorkRev)
+                };
             let hasWaveUpdates = mapLen(waveUpdatedIdx) > 0;
             let di = cell 0;
             forEach(allDefs, (d: Def) -> {
@@ -8465,7 +8474,6 @@ def inferProgramPass6And7(
                                 },
                             None -> false,
                         };
-                        let runsSerially = cell false;
                         match arrayGet(resArr, idx) {
                             Some(ParDefOk(ok)) -> {
                                 let fwdWaveUpdated =
@@ -8477,7 +8485,7 @@ def inferProgramPass6And7(
                                 if (fwdWaveUpdated || ok.pdiSchemeChanged) {
                                     if (fwdWaveUpdated) {
                                         arraySet(resArr, idx, None);
-                                        runsSerially <- true
+                                        scheduleFwdScan(idx)
                                     };
                                     if (!mapContains(dirtySet, d.ident)) {
                                         mapInsert(dirtySet, d.ident, true);
@@ -8496,7 +8504,7 @@ def inferProgramPass6And7(
                                     });
                                 if (errRelaxed || fwdWaveUpdated || errOnPh) {
                                     arraySet(resArr, idx, None);
-                                    runsSerially <- true;
+                                    scheduleFwdScan(idx);
                                     if (!mapContains(dirtySet, d.ident)) {
                                         mapInsert(dirtySet, d.ident, true);
                                         dirtySeedsRev <- Cons(d.ident, @dirtySeedsRev)
@@ -8505,6 +8513,7 @@ def inferProgramPass6And7(
                                         forEach(arrayGet(freeRefsArr, idx), r -> match mapGet(allPhIdx, r) {
                                             Some(pIdx) if (idx <= pIdx) -> {
                                                 arraySet(resArr, pIdx, None);
+                                                scheduleFwdScan(pIdx);
                                                 if (!mapContains(dirtySet, r)) {
                                                     mapInsert(dirtySet, r, true);
                                                     dirtySeedsRev <- Cons(r, @dirtySeedsRev)
@@ -8516,7 +8525,7 @@ def inferProgramPass6And7(
                                 }
                             },
                             Some(ParDefNeedSeq(_)) -> {
-                                runsSerially <- true;
+                                scheduleFwdScan(idx);
                                 if (!mapContains(dirtySet, d.ident)) {
                                     mapInsert(dirtySet, d.ident, true);
                                     dirtySeedsRev <- Cons(d.ident, @dirtySeedsRev)
@@ -8525,28 +8534,16 @@ def inferProgramPass6And7(
                             Some(ParDefNamedLeak(_)) -> (),
                             None ->
                                 if (!isSkippedOrStub) {
-                                    runsSerially <- true
+                                    scheduleFwdScan(idx)
                                 },
-                        };
-                        if (@runsSerially) {
-                            forEach(arrayGet(freeRefsArr, idx), r -> match mapGet(allPhIdx, r) {
-                                Some(pIdx) if (idx < pIdx) -> {
-                                    arraySet(resArr, pIdx, None);
-                                    if (!mapContains(dirtySet, r)) {
-                                        mapInsert(dirtySet, r, true);
-                                        dirtySeedsRev <- Cons(r, @dirtySeedsRev)
-                                    }
-                                },
-                                _ -> (),
-                            })
                         }
                     },
                     _ -> (),
                 }
             });
-            match @dirtySeedsRev {
-                Nil -> (),
-                seeds -> {
+            match (@dirtySeedsRev, @fwdWorkRev) {
+                (Nil, Nil) -> (),
+                (seeds, initFwds) -> {
                     let revEdges: Map String (List (Int, String)) = mapNew();
                     let ri = cell 0;
                     forEach(allDefs, (d: Def) -> {
@@ -8567,37 +8564,44 @@ def inferProgramPass6And7(
                         }
                     });
                     let q: Cell (List String) = cell seeds;
-                    while (match @q { Cons(_, _) -> true, Nil -> false }) {
-                        match @q {
-                            Cons(nm, rest) -> {
-                                q <- rest;
-                                forEach(unwrapOr(mapGet(revEdges, nm), Nil), pair -> {
-                                    let (cIdx, cNm) = pair;
-                                    let wasPar = match arrayGet(resArr, cIdx) {
-                                        Some(ParDefOk(_)) -> true,
-                                        Some(ParDefErr(_)) -> true,
-                                        _ -> false,
-                                    };
-                                    arraySet(resArr, cIdx, None);
-                                    if (wasPar) {
-                                        forEach(arrayGet(freeRefsArr, cIdx), r2 -> match mapGet(allPhIdx, r2) {
-                                            Some(pIdx2) if (cIdx < pIdx2) -> {
-                                                arraySet(resArr, pIdx2, None);
-                                                if (!mapContains(dirtySet, r2)) {
-                                                    mapInsert(dirtySet, r2, true);
-                                                    q <- Cons(r2, @q)
-                                                }
-                                            },
-                                            _ -> (),
-                                        })
-                                    };
-                                    if (!mapContains(dirtySet, cNm)) {
-                                        mapInsert(dirtySet, cNm, true);
-                                        q <- Cons(cNm, @q)
-                                    }
+                    let fwdQ: Cell (List Int) = cell initFwds;
+                    while (match @q { Cons(_, _) -> true, Nil -> false } || match @fwdQ { Cons(_, _) -> true, Nil -> false }) {
+                        match @fwdQ {
+                            Cons(sIdx, fRest) -> {
+                                fwdQ <- fRest;
+                                forEach(arrayGet(freeRefsArr, sIdx), r2 -> match mapGet(allPhIdx, r2) {
+                                    Some(pIdx2) if (sIdx < pIdx2) -> {
+                                        arraySet(resArr, pIdx2, None);
+                                        if (!arrayGet(fwdScannedArr, pIdx2)) {
+                                            arraySet(fwdScannedArr, pIdx2, true);
+                                            fwdQ <- Cons(pIdx2, @fwdQ)
+                                        };
+                                        if (!mapContains(dirtySet, r2)) {
+                                            mapInsert(dirtySet, r2, true);
+                                            q <- Cons(r2, @q)
+                                        }
+                                    },
+                                    _ -> (),
                                 })
                             },
-                            Nil -> (),
+                            Nil -> match @q {
+                                Cons(nm, rest) -> {
+                                    q <- rest;
+                                    forEach(unwrapOr(mapGet(revEdges, nm), Nil), pair -> {
+                                        let (cIdx, cNm) = pair;
+                                        arraySet(resArr, cIdx, None);
+                                        if (!arrayGet(fwdScannedArr, cIdx)) {
+                                            arraySet(fwdScannedArr, cIdx, true);
+                                            fwdQ <- Cons(cIdx, @fwdQ)
+                                        };
+                                        if (!mapContains(dirtySet, cNm)) {
+                                            mapInsert(dirtySet, cNm, true);
+                                            q <- Cons(cNm, @q)
+                                        }
+                                    })
+                                },
+                                Nil -> (),
+                            },
                         }
                     }
                 },

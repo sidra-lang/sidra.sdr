@@ -26,6 +26,7 @@ if [ "$UNAME_S" = "Darwin" ]; then
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_p7_7_tests.XXXXXX")"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 # ---------------------------------------------------------------------------
@@ -152,9 +153,11 @@ if [ "$FM_OUT" != "FROZEN_OK" ]; then
     exit 1
 fi
 
-"$PYTHON" - "$ABS_SIDRA_BIN" "$TMP_DIR" "$EXE_EXT" "$SIDRA_RUNTIME" <<'PYEOF'
+"$PYTHON" - "$ABS_SIDRA_BIN" "$TMP_DIR" "$EXE_EXT" "$SIDRA_RUNTIME" "$REPO_ROOT" <<'PYEOF'
+import importlib.util
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -162,6 +165,7 @@ SIDRA_BIN = sys.argv[1]
 TMP_DIR = sys.argv[2]
 EXE_EXT = sys.argv[3]
 SIDRA_RUNTIME = sys.argv[4]
+REPO_ROOT = Path(sys.argv[5]).resolve()
 
 
 def run_sidra(args, cwd, cache_dir, extra_env=None):
@@ -430,5 +434,105 @@ for fmt in ((), ("--json",)):
         else:
             assert sig_c == cold_ref, f"sdri_err mismatch across J={jobs}"
 
-print("PASS [p7_7_pass6_parallel]: FrozenMap/FrozenSet unit, closed self/fwd recursion parallel Pass 6, J=1/4/8 determinism, multi-error/leak fallback, intervening fwd-ph, and .sdri parity verified")
+# ---------------------------------------------------------------------------
+# (f) LSP cross-file Pass 5 (`DiagErrSnapshot` preservation) + Pass 6 chained
+#     forward-placeholder fallback (`cascade -> laterT -> laterU`) + clean non-retry hits
+# ---------------------------------------------------------------------------
+lsp_spec = importlib.util.spec_from_file_location("repo_lsp", REPO_ROOT / "tests/test_lsp.py")
+lsp_mod = importlib.util.module_from_spec(lsp_spec)
+lsp_spec.loader.exec_module(lsp_mod)
+
+chain_err_sub = (
+    'pub def early(): Int = laterU(1)\n'
+    'def cascade(): Int = laterX(1) + laterT(1)\n'
+    'def middle() = laterX("bad")\n'
+    'def laterX(n: Int): Int = n\n'
+    'def laterT(n: Int): Int = laterU(n)\n'
+    'def laterU(n: Int): Int = n\n'
+    'def badAnnot: Int Int = 0\n'
+)
+chain_green_sub = chain_err_sub.replace('laterX("bad")', 'laterX(2)').replace('def badAnnot: Int Int = 0\n', '')
+
+for mode_name, sub_src, expect_rc in [("chain_err", chain_err_sub, 1), ("chain_green", chain_green_sub, 0)]:
+    l_root = Path(TMP_DIR) / f"lsp_{mode_name}"
+    (l_root / "src").mkdir(parents=True, exist_ok=True)
+    (l_root / "sidra.toml").write_text(f'name = "p77_{mode_name}"\nversion = "0.1.0"\nentry = "src/main.sdr"\n')
+    l_main = l_root / "src/main.sdr"
+    l_main.write_text("use subject.early\ndef main(): Int = early()\n")
+    (l_root / "src/subject.sdr").write_text(sub_src + pad_defs)
+
+    serial_lsp = None
+    for jobs in ("1", "4", "8"):
+        chk = run_sidra(
+            ["check", "--no-cache", "--json"],
+            str(l_root),
+            os.path.join(TMP_DIR, f"c_{mode_name}_{jobs}"),
+            {"SIDRA_JOBS": jobs, "SIDRA_TIME_PHASES": "1"},
+        )
+        assert chk.returncode == expect_rc, f"{mode_name} J={jobs} rc={chk.returncode}: {chk.stdout} {chk.stderr}"
+        if jobs in ("4", "8"):
+            # Verify parallel pads still hit cleanly without triggering a whole-program fallback retry
+            assert "hits=76" in chk.stderr, f"expected clean parallel pad hits=76 for {mode_name} J={jobs}, got:\n{chk.stderr}"
+        chk_errs = json.loads(chk.stdout).get("errors", [])
+
+        old_env = {k: os.environ.get(k) for k in ("SIDRA_JOBS", "SIDRA_HOME", "SIDRA_CACHE_DIR", "SIDRA_NO_COLOR")}
+        os.environ["SIDRA_JOBS"] = jobs
+        os.environ["SIDRA_HOME"] = os.path.join(TMP_DIR, f"home_{mode_name}_{jobs}")
+        os.environ["SIDRA_CACHE_DIR"] = os.path.join(TMP_DIR, f"lsp_c_{mode_name}_{jobs}")
+        os.environ["SIDRA_NO_COLOR"] = "1"
+        os.makedirs(os.environ["SIDRA_HOME"], exist_ok=True)
+        os.makedirs(os.environ["SIDRA_CACHE_DIR"], exist_ok=True)
+        client = lsp_mod.LspClient(SIDRA_BIN, str(l_root))
+        published = {}
+        try:
+            client.request("initialize", {"rootUri": l_root.as_uri()})
+            client.send({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": l_main.as_uri(),
+                        "languageId": "sidra",
+                        "version": 1,
+                        "text": l_main.read_text(),
+                    }
+                },
+            })
+            client.request("workspace/symbol", {"query": "__barrier__"})
+            for msg in client.notifications:
+                if msg.get("method") != "textDocument/publishDiagnostics":
+                    continue
+                params = msg["params"]
+                if params["diagnostics"]:
+                    fname = params["uri"].rsplit("/", 1)[-1]
+                    published[fname] = [
+                        (diag["range"]["start"], diag["message"].splitlines()[0])
+                        for diag in params["diagnostics"]
+                    ]
+            client.request("shutdown")
+            client.send({"jsonrpc": "2.0", "method": "exit"})
+            client.proc.wait(timeout=5)
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait(timeout=5)
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        if mode_name == "chain_err":
+            assert "subject.sdr" in published and "main.sdr" not in published, f"Pass 5+6 errors must map to subject.sdr URI, got {published}"
+            assert published["subject.sdr"][0][0] == {"line": 2, "character": 22}
+            assert published["subject.sdr"][1][0] == {"line": 6, "character": 0}
+        else:
+            assert published == {}, f"expected zero diagnostics for {mode_name}, got {published}"
+        cur_sig = (chk.returncode, chk_errs, published)
+        if serial_lsp is None:
+            serial_lsp = cur_sig
+        else:
+            assert cur_sig == serial_lsp, f"LSP parity mismatch for {mode_name} J={jobs}: {cur_sig} != {serial_lsp}"
+
+print("PASS [p7_7_pass6_parallel]: FrozenMap/FrozenSet unit, closed self/fwd recursion parallel Pass 6, J=1/4/8 determinism, multi-error/leak fallback, intervening fwd-ph, LSP Pass5+6 chain & .sdri parity verified")
 PYEOF
