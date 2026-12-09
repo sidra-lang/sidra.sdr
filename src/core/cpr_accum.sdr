@@ -17,13 +17,14 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
 use std.str.{intToStr, strStartsWith, strContains}
 use sys.env.getEnv
 use sys.io.eprintLn
-use builtins.{isTotalIntrinsicForBound, isCellGetBuiltin}
+use builtins.{isTotalIntrinsicForBound, isCellGetBuiltin, isFreestandingMode}
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     Scheme, ScmMono,
     schemeBody, listContainsStr, forEachZip, patBoundNames, patBindsName, typesEqual, parseCArrayLen,
-    Lit, LitInt, LitInt32, LitInt64, LitBool, LitUnit,
+    Lit, LitInt, LitInt32, LitInt64, LitBool, LitStr, LitUnit,
     BinOp, OpAdd, OpMul, OpDiv, OpRem, OpBitAnd, OpBitOr, OpBitXor, OpAnd, OpOr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     VarDecl, MkVarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     Span,
@@ -196,23 +197,54 @@ def caIsSafePositiveDivisor(tm: TaggedTerm): Bool = match tm.tnode {
     _ -> false,
 }
 
+def caPatHasStrLit(pat: Pattern): Bool = match pat {
+    PatLit(LitStr(_)) -> true,
+    PatTuple(ps) -> any(ps, p -> caPatHasStrLit(p)),
+    PatCtor(_, ps) -> any(ps, p -> caPatHasStrLit(p)),
+    PatStruct(_, fs) -> any(fs, entry -> {
+        let (_, sub, _, _) = entry;
+        caPatHasStrLit(sub)
+    }),
+    _ -> false,
+}
+
+def caIsStringBinUnsafe(op: BinOp, lty: Type): Bool = match lty {
+    TyCon("String") -> match op {
+        // String concatenation allocates on the heap; in `--freestanding`, comparisons call user `sdr_str_cmp_len`.
+        OpAdd -> true,
+        OpEq -> isFreestandingMode(),
+        OpNe -> isFreestandingMode(),
+        OpLt -> isFreestandingMode(),
+        OpLe -> isFreestandingMode(),
+        OpGt -> isFreestandingMode(),
+        OpGe -> isFreestandingMode(),
+        _ -> false,
+    },
+    _ -> false,
+}
+
 def caIsTermPureTotal(
     ctx: CprAccumCtx,
     tm: TaggedTerm,
     visiting: Map String Bool,
-    depth: Int
+    depth: Int,
+    hitLimit: Cell Bool
 ): Bool =
-    if (depth > 16) false
+    if (depth > 16) {
+        hitLimit <- true;
+        false
+    }
     else match tm.tnode {
         TmLit(_) -> true,
         TmVar(_) -> true,
         TmGlobalVar(_) -> true,
-        TmTuple(es) -> all(es, e -> caIsTermPureTotal(ctx, e, visiting, depth)),
-        TmBlock(es) -> all(es, e -> caIsTermPureTotal(ctx, e, visiting, depth)),
-        TmMakeData(_, _, fs, _, _) -> all(fs, f -> caIsTermPureTotal(ctx, f, visiting, depth)),
-        TmGetTag(e) -> caIsTermPureTotal(ctx, e, visiting, depth),
-        TmUn(_, e) -> caIsTermPureTotal(ctx, e, visiting, depth),
+        TmTuple(es) -> all(es, e -> caIsTermPureTotal(ctx, e, visiting, depth, hitLimit)),
+        TmBlock(es) -> all(es, e -> caIsTermPureTotal(ctx, e, visiting, depth, hitLimit)),
+        TmMakeData(_, _, fs, _, _) -> all(fs, f -> caIsTermPureTotal(ctx, f, visiting, depth, hitLimit)),
+        TmGetTag(e) -> caIsTermPureTotal(ctx, e, visiting, depth, hitLimit),
+        TmUn(_, e) -> caIsTermPureTotal(ctx, e, visiting, depth, hitLimit),
         TmBin(op, l, r) -> {
+            let strUnsafe = caIsStringBinUnsafe(op, schemeBody(l.tscm));
             let divSafe = match op {
                 OpDiv -> match schemeBody(tm.tscm) {
                     TyCon("Float") -> true,
@@ -222,45 +254,61 @@ def caIsTermPureTotal(
                 OpRem -> caIsSafePositiveDivisor(r),
                 _ -> true,
             };
-            divSafe && caIsTermPureTotal(ctx, l, visiting, depth) && caIsTermPureTotal(ctx, r, visiting, depth)
+            !strUnsafe
+            && divSafe
+            && caIsTermPureTotal(ctx, l, visiting, depth, hitLimit)
+            && caIsTermPureTotal(ctx, r, visiting, depth, hitLimit)
         },
-        TmLet(_, v, b) -> caIsTermPureTotal(ctx, v, visiting, depth) && caIsTermPureTotal(ctx, b, visiting, depth),
+        TmLet(_, v, b) ->
+            caIsTermPureTotal(ctx, v, visiting, depth, hitLimit)
+            && caIsTermPureTotal(ctx, b, visiting, depth, hitLimit),
         TmIf(c, t, e) ->
-            caIsTermPureTotal(ctx, c, visiting, depth)
-            && caIsTermPureTotal(ctx, t, visiting, depth)
-            && caIsTermPureTotal(ctx, e, visiting, depth),
-        TmMatch(s, arms) ->
-            caIsTermPureTotal(ctx, s, visiting, depth)
-            && all(arms, (a: CoreArm) ->
-                (match a.caGuard { Some(g) -> caIsTermPureTotal(ctx, g, visiting, depth), None -> true })
-                && caIsTermPureTotal(ctx, a.caBody, visiting, depth)
-            ),
+            caIsTermPureTotal(ctx, c, visiting, depth, hitLimit)
+            && caIsTermPureTotal(ctx, t, visiting, depth, hitLimit)
+            && caIsTermPureTotal(ctx, e, visiting, depth, hitLimit),
+        TmMatch(s, arms) -> {
+            let fsMode = isFreestandingMode();
+            caIsTermPureTotal(ctx, s, visiting, depth, hitLimit)
+            && all(arms, (a: CoreArm) -> match a.caGuard {
+                // Guarded match arms can trap via `sdr_match_fail` if guards fail; freestanding `PatLit(LitStr)` invokes `sdr_str_cmp_len`.
+                Some(_) -> false,
+                None ->
+                    (!fsMode || !caPatHasStrLit(a.caPat))
+                    && caIsTermPureTotal(ctx, a.caBody, visiting, depth, hitLimit),
+            })
+        },
         TmMakeCls(_, _, _) -> false,
         TmWhile(_, _) -> false,
         TmApplyCls(_, _) -> false,
         TmApplyDir(vd, args) ->
-            all(args, a -> caIsTermPureTotal(ctx, a, visiting, depth))
+            all(args, a -> caIsTermPureTotal(ctx, a, visiting, depth, hitLimit))
             && (if (!isShadowedBuiltin(vd.vname, ctx.caFns, ctx.caExterns) && caIsPureTotalIntrinsic(vd.vname)) true
                 else if (mapContains(ctx.caExterns, vd.vname)) false
-                else caIsFnPureTotal(ctx, vd.vname, visiting, depth + 1)),
+                else caIsFnPureTotal(ctx, vd.vname, visiting, depth + 1, hitLimit)),
     }
 
 def caIsFnPureTotal(
     ctx: CprAccumCtx,
     fnName: String,
     visiting: Map String Bool,
-    depth: Int
+    depth: Int,
+    hitLimit: Cell Bool
 ): Bool =
-    if (depth > 12 || mapContains(visiting, fnName)) false
+    if (depth > 12 || mapContains(visiting, fnName)) {
+        hitLimit <- true;
+        false
+    }
     else match mapGet(ctx.caPureTotalMemo, fnName) {
         Some(cached) -> cached,
         None -> match mapGet(ctx.caFns, fnName) {
             None -> false,
             Some(fd) -> {
+                let localHit = cell false;
                 mapInsert(visiting, fnName, true);
-                let ok = caIsTermPureTotal(ctx, fd.fnBody, visiting, depth);
+                let ok = caIsTermPureTotal(ctx, fd.fnBody, visiting, depth, localHit);
                 let _ = mapRemove(visiting, fnName);
-                mapInsert(ctx.caPureTotalMemo, fnName, ok);
+                if (@localHit) hitLimit <- true
+                else mapInsert(ctx.caPureTotalMemo, fnName, ok);
                 ok
             },
         },
@@ -1128,7 +1176,7 @@ def accAnalyzeTail(ctx: CprAccumCtx, st: AccAnalysis, tm: TaggedTerm): Void =
                                 accAnalyzeTail(ctx, st, r)
                             } else {
                                 // `rec && rhs` / `rec || rhs`: allowed ONLY when rhs is strictly pure & total
-                                if (!caIsTermPureTotal(ctx, r, mapNew(), 0)) st.aaOk <- false
+                                if (!caIsTermPureTotal(ctx, r, mapNew(), 0, cell false)) st.aaOk <- false
                                 else {
                                     st.aaNeedsAccParam <- true;
                                     accAnalyzeTail(ctx, st, l)
@@ -1142,7 +1190,7 @@ def accAnalyzeTail(ctx: CprAccumCtx, st: AccAnalysis, tm: TaggedTerm): Void =
                                 accAnalyzeTail(ctx, st, r)
                             } else {
                                 // `rec op rhs`: allowed ONLY when rhs is strictly pure & total!
-                                if (!caIsTermPureTotal(ctx, r, mapNew(), 0)) st.aaOk <- false
+                                if (!caIsTermPureTotal(ctx, r, mapNew(), 0, cell false)) st.aaOk <- false
                                 else accAnalyzeTail(ctx, st, l)
                             }
                         },

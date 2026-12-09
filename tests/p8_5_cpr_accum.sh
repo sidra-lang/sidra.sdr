@@ -56,6 +56,21 @@ if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
 fi
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+assert_eq() {
+    name="$1"
+    expected="$2"
+    actual="$3"
+    expected="$(printf '%s' "$expected" | tr -d '\r')"
+    actual="$(printf '%s' "$actual" | tr -d '\r')"
+    if [ "$expected" != "$actual" ]; then
+        echo "FAIL [$name]: expected:" >&2
+        printf '%s\n' "$expected" >&2
+        echo "got:" >&2
+        printf '%s\n' "$actual" >&2
+        exit 1
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # 1. Adversarial Semantic Red-Line Tests (MUST NOT mis-rewrite!)
 # ---------------------------------------------------------------------------
@@ -139,6 +154,17 @@ def mixedOpRec(xs: List Int): Int = match xs {
     Cons(h, t) -> if ((h & 1) == 1) h + mixedOpRec(t) else 2 * mixedOpRec(t),
 }
 
+// 1h2. RHS guarded match arm & String OpAdd MUST NOT rewrite (guarded match can trap on guard failure)
+def rhsGuardRec(xs: List Int): Int = match xs {
+    Nil -> 0,
+    Cons(h, t) -> rhsGuardRec(t) + (match h { n if (n > 0) -> 1, _ -> 2 }),
+}
+
+def rhsStrConcatRec(xs: List String): Int = match xs {
+    Nil -> 0,
+    Cons(h, t) -> rhsStrConcatRec(t) + strLen(h + "x"),
+}
+
 // 1i. CPR guard fallback to PatVar & multi-consumer & @c_struct & Cell field MUST NOT break
 def cprGuardFallback(x: Int): Option Int =
     if (x >= 0) Some(x * 3) else Some(x)
@@ -168,6 +194,8 @@ def main(): Void = {
     printLn("sub=" + intToStr(subRec([10, 3, 1])));
     printLn("dvr=" + intToStr(divRec([2, 5])));
     printLn("mix=" + intToStr(mixedOpRec([1, 2, 3])));
+    printLn("rg=" + intToStr(rhsGuardRec([1, -1, 2])));
+    printLn("rsc=" + intToStr(rhsStrConcatRec(["a", "bc"])));
 
     let g1 = match cprGuardFallback(5) {
         Some(v) if (v > 100) -> v,
@@ -189,14 +217,7 @@ ADV_DEV_OUT="$("$TMP_DIR/adversarial_dev$EXE_EXT")"
 ADV_STATS="$(SIDRA_CPR_ACCUM_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache --dump-core "$TMP_DIR/adversarial.sdrcore" -o "$TMP_DIR/adversarial_opt$EXE_EXT" "$TMP_DIR/adversarial.sdr" 2>&1)"
 ADV_OPT_OUT="$("$TMP_DIR/adversarial_opt$EXE_EXT")"
 
-if [ "$ADV_OPT_OUT" != "$ADV_DEV_OUT" ]; then
-    echo "FAIL [p8_5_adversarial_parity]: -O2 output differs from --dev baseline!" >&2
-    echo "--- dev ---" >&2
-    printf '%s\n' "$ADV_DEV_OUT" >&2
-    echo "--- opt ---" >&2
-    printf '%s\n' "$ADV_OPT_OUT" >&2
-    exit 1
-fi
+assert_eq "p8_5_adversarial_parity" "$ADV_DEV_OUT" "$ADV_OPT_OUT"
 
 ADV_EXP="SL:1
 SL:2
@@ -225,13 +246,11 @@ ar=0
 sub=8
 dvr=100
 mix=9
+rg=4
+rsc=5
 cpr_adv=1015:17:34:7:15"
-if [ "$ADV_OPT_OUT" != "$ADV_EXP" ]; then
-    echo "FAIL [p8_5_adversarial_exact]: unexpected output:" >&2
-    printf '%s\n' "$ADV_OPT_OUT" >&2
-    exit 1
-fi
-echo "PASS [p8_5_adversarial_native]: exact side-effect, float, short-circuit, mixed-op & CPR red-lines preserved"
+assert_eq "p8_5_adversarial_exact" "$ADV_EXP" "$ADV_OPT_OUT"
+echo "PASS [p8_5_adversarial_native]: exact side-effect, float, short-circuit, mixed-op, guarded-RHS & CPR red-lines preserved"
 
 # Verify forbidden functions were NOT rewritten in adversarial.sdrcore / stats
 "$PYTHON" - "$TMP_DIR/adversarial.sdrcore" "$ADV_STATS" << 'PYEOF'
@@ -246,6 +265,7 @@ for forbidden in [
     "sumSideRight", "sumCellRight", "sumDivRight",
     "sumFloat", "sumFloat32", "allSideRight",
     "subRec", "divRec", "mixedOpRec",
+    "rhsGuardRec", "rhsStrConcatRec",
 ]:
     assert f"{forbidden}$acc$" not in core_txt, f"forbidden accum rewrite on {forbidden}!"
 
@@ -279,6 +299,98 @@ if printf '%s\n' "$PANIC_R_OUT" | grep -q "SHOULD_NOT_RUN_R:"; then
     exit 1
 fi
 echo "PASS [p8_5_panic_right]: base panic prevented right operand execution"
+
+# 1b. Guarded RHS match failure trap order: base panic MUST happen BEFORE RHS guard match failure
+cat > "$TMP_DIR/adv_guard_rhs_panic.sdr" << 'EOF'
+use std.str.intToStr
+
+def panicBeforeGuardTrap(xs: List Int): Int = match xs {
+    Nil -> panic("base-boom-before-guard"),
+    Cons(h, t) -> panicBeforeGuardTrap(t) + (match h { n if ({ printLn("SHOULD_NOT_RUN_GUARD:" + intToStr(n)); n > 0 }) -> 1, _ -> 2 }),
+}
+
+def main(): Void = printLn(intToStr(panicBeforeGuardTrap([-1])))
+EOF
+"$ABS_SIDRA_BIN" -O2 --dump-core "$TMP_DIR/adv_guard_rhs_panic.sdrcore" -o "$TMP_DIR/adv_guard_rhs_panic$EXE_EXT" "$TMP_DIR/adv_guard_rhs_panic.sdr"
+if grep -q 'panicBeforeGuardTrap\$acc\$' "$TMP_DIR/adv_guard_rhs_panic.sdrcore"; then
+    echo "FAIL [p8_5_guard_rhs_panic]: guarded RHS was rewritten to \$acc\$!" >&2
+    exit 1
+fi
+GUARD_PANIC_OUT="$("$TMP_DIR/adv_guard_rhs_panic$EXE_EXT" 2>&1 || true)"
+if "$TMP_DIR/adv_guard_rhs_panic$EXE_EXT" >/dev/null 2>&1; then
+    echo "FAIL [p8_5_guard_rhs_panic]: expected panic" >&2
+    exit 1
+fi
+if printf '%s\n' "$GUARD_PANIC_OUT" | grep -q "SHOULD_NOT_RUN_GUARD:"; then
+    echo "FAIL [p8_5_guard_rhs_panic]: guard ran before base panic! out=$GUARD_PANIC_OUT" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$GUARD_PANIC_OUT" | grep -q "base-boom-before-guard"; then
+    echo "FAIL [p8_5_guard_rhs_panic]: expected base panic before guard match fail! out=$GUARD_PANIC_OUT" >&2
+    exit 1
+fi
+echo "PASS [p8_5_guard_rhs_panic]: guarded RHS rejected & base panic preceded match failure"
+
+# 1c. Freestanding custom `sdr_str_cmp_len`: `match s { "a" -> ... }` & `s == "a"` on RHS MUST NOT reorder
+cat > "$TMP_DIR/p85_free_str.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t p85_free_str_probe(void);
+int main(void) {
+    printf("%lld\n", (long long)p85_free_str_probe());
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/p85_free_str.sdr" << 'EOF'
+extern "memcmp" def cMemcmp(a: Ptr, b: Ptr, n: Int): Int32
+pub extern "keep_memcmp" def keepMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = cMemcmp(a, b, n)
+pub extern "sdr_str_cmp_len" def cmp(a: Ptr, b: Ptr): Int32 = {
+    let tr: Cell Int = __rtGlobal("p85_free_trace");
+    tr <- @tr * 10 + 2;
+    1i32
+}
+
+def recMatchStr(n: Int, s: String): Int =
+    if (n <= 0) {
+        let tr: Cell Int = __rtGlobal("p85_free_trace");
+        tr <- @tr * 10 + 1;
+        0
+    } else recMatchStr(n - 1, s) + (match s { "a" -> 1, _ -> 0 })
+
+def recEqStr(n: Int, s: String): Int =
+    if (n <= 0) {
+        let tr: Cell Int = __rtGlobal("p85_free_trace");
+        tr <- @tr * 10 + 1;
+        0
+    } else recEqStr(n - 1, s) + (if (s == "a") 1 else 0)
+
+pub extern "p85_free_str_probe" def runProbe(): Int = {
+    let tr: Cell Int = __rtGlobal("p85_free_trace");
+    tr <- 0;
+    let r1 = recMatchStr(2, "b");
+    let t1 = @tr;
+    tr <- 0;
+    let r2 = recEqStr(2, "b");
+    let t2 = @tr;
+    r1 * 1000000 + r2 * 100000 + t1 * 1000 + t2
+}
+EOF
+"$ABS_SIDRA_BIN" --freestanding --no-cache -O0 -e -o "$TMP_DIR/p85_free_str_o0.ll" "$TMP_DIR/p85_free_str.sdr"
+"$ABS_SIDRA_BIN" --freestanding --no-cache -O2 --dump-core "$TMP_DIR/p85_free_str_o2.sdrcore" -e -o "$TMP_DIR/p85_free_str_o2.ll" "$TMP_DIR/p85_free_str.sdr"
+if grep -qE 'recMatchStr\$acc\$|recEqStr\$acc\$' "$TMP_DIR/p85_free_str_o2.sdrcore"; then
+    echo "FAIL [p8_5_freestanding_str_order]: freestanding string match/cmp RHS was rewritten to \$acc\$!" >&2
+    exit 1
+fi
+if [ -n "$OPT_BIN" ]; then
+    "$OPT_BIN" -passes=verify -disable-output "$TMP_DIR/p85_free_str_o2.ll"
+fi
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module "$TMP_DIR/p85_free_str.c" -x ir "$TMP_DIR/p85_free_str_o0.ll" -x none $HOST_CC_LIBS -o "$TMP_DIR/p85_free_str_o0$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module "$TMP_DIR/p85_free_str.c" -x ir "$TMP_DIR/p85_free_str_o2.ll" -x none $HOST_CC_LIBS -o "$TMP_DIR/p85_free_str_o2$EXE_EXT"
+FS_O0_OUT="$("$TMP_DIR/p85_free_str_o0$EXE_EXT")"
+FS_O2_OUT="$("$TMP_DIR/p85_free_str_o2$EXE_EXT")"
+assert_eq "p8_5_freestanding_str_o0_vs_o2" "$FS_O0_OUT" "$FS_O2_OUT"
+assert_eq "p8_5_freestanding_str_exact" "122122" "$FS_O2_OUT"
+echo "PASS [p8_5_freestanding_str_order]: custom sdr_str_cmp_len post-recursion evaluation order preserved ($FS_O2_OUT)"
 
 # ---------------------------------------------------------------------------
 # 2. Positive Optimization, Deep Stack Safety (200k), Zero-Alloc CPR & IR Checks
@@ -506,13 +618,7 @@ OK_EXP="deep=19999900000:200000:1:1
 ops=20:210:3:7:0
 widths=-2147483631:600:99
 cpr=8751024872"
-if [ "$OK_OUT" != "$OK_EXP" ]; then
-    echo "FAIL [p8_5_ok_native]: expected:" >&2
-    printf '%s\n' "$OK_EXP" >&2
-    echo "got:" >&2
-    printf '%s\n' "$OK_OUT" >&2
-    exit 1
-fi
+assert_eq "p8_5_ok_native" "$OK_EXP" "$OK_OUT"
 echo "PASS [p8_5_ok_native]: 200k deep-list stack safety, wrapping widths & zero-alloc CPR verified"
 
 if [ -x "./formal/.lake/build/bin/sidra-check" ]; then
@@ -527,29 +633,17 @@ fi
 if command -v node >/dev/null 2>&1; then
     "$ABS_SIDRA_BIN" -O2 --target js -o "$TMP_DIR/adversarial.mjs" "$TMP_DIR/adversarial.sdr"
     ADV_JS="$(node "$TMP_DIR/adversarial.mjs")"
-    if [ "$ADV_JS" != "$ADV_EXP" ]; then
-        echo "FAIL [p8_5_adversarial_js]: mismatch vs native" >&2
-        exit 1
-    fi
+    assert_eq "p8_5_adversarial_js" "$ADV_EXP" "$ADV_JS"
     "$ABS_SIDRA_BIN" -O2 --target wasm-gc -o "$TMP_DIR/adversarial_wgc.wasm" "$TMP_DIR/adversarial.sdr"
     ADV_WGC="$(node "$TMP_DIR/adversarial_wgc.mjs")"
-    if [ "$ADV_WGC" != "$ADV_EXP" ]; then
-        echo "FAIL [p8_5_adversarial_wasmgc]: mismatch vs native" >&2
-        exit 1
-    fi
+    assert_eq "p8_5_adversarial_wasmgc" "$ADV_EXP" "$ADV_WGC"
 
     "$ABS_SIDRA_BIN" -O2 --target js -o "$TMP_DIR/cpr_accum_ok.mjs" "$TMP_DIR/cpr_accum_ok.sdr"
     OK_JS="$(node "$TMP_DIR/cpr_accum_ok.mjs")"
-    if [ "$OK_JS" != "$OK_EXP" ]; then
-        echo "FAIL [p8_5_ok_js]: mismatch vs native: $OK_JS" >&2
-        exit 1
-    fi
+    assert_eq "p8_5_ok_js" "$OK_EXP" "$OK_JS"
     "$ABS_SIDRA_BIN" -O2 --target wasm-gc -o "$TMP_DIR/cpr_accum_ok_wgc.wasm" "$TMP_DIR/cpr_accum_ok.sdr"
     OK_WGC="$(node "$TMP_DIR/cpr_accum_ok_wgc.mjs")"
-    if [ "$OK_WGC" != "$OK_EXP" ]; then
-        echo "FAIL [p8_5_ok_wasmgc]: mismatch vs native: $OK_WGC" >&2
-        exit 1
-    fi
+    assert_eq "p8_5_ok_wasmgc" "$OK_EXP" "$OK_WGC"
     echo "PASS [p8_5_cross_backend_parity]: Native == JS == WasmGC verified (including 200k deep list)"
 fi
 
@@ -624,10 +718,7 @@ PYEOF
         -x ir "$TMP_DIR/ext_clash/${CASE_TAG}.ll" -x none "$TMP_DIR/ext_clash/${CASE_TAG}.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS \
         -o "$TMP_DIR/ext_clash/${CASE_TAG}$EXE_EXT"
     CLASH_OUT="$("$TMP_DIR/ext_clash/${CASE_TAG}$EXE_EXT")"
-    if [ "$CLASH_OUT" != "42" ]; then
-        echo "FAIL [p8_5_extlink_collision]: for $CLASH_SYM expected 42, got: $CLASH_OUT" >&2
-        exit 1
-    fi
+    assert_eq "p8_5_extlink_collision_${CASE_TAG}" "42" "$CLASH_OUT"
 done
 echo "PASS [p8_5_extlink_collision]: \$acc\$ & \$cpr\$ helpers avoided extLink collisions ($CLASH_SYMS -> 42)"
 
