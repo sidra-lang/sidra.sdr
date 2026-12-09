@@ -16,6 +16,7 @@ use codegen.shared.{parseCArrayType, extractAdtNameAndArgs}
 use core.{
     TaggedTerm, TmLit, TmVar, TmApplyDir, TmLet, TmBin, TmUn, TmMatch, CoreArm, isStackAlloc
 }
+use core.bce.{bceOnCellSet, bceIsSafeContainerIndex, bceMarkDiverged}
 use codegen.ir.{
     SimdInfo, parseSimdType,
     VarSlot, InlineCellSlot, DeferredInlineCell, ActiveInlineCell,
@@ -39,6 +40,7 @@ use codegen.ir.{
     emitClosureFnSlot, emitClosureFvsPtr, emitGcSafepointPoll,
     tbaaClsField, tbaaStrLen, tbaaStrBytes, tbaaArrLen, tbaaArrElem, tbaaCell,
     rangeMetaNonNegI64, profColdTrue,
+    recordBceArrElided, recordBceStrElided,
     getOrEmitThunkRunner, getOrEmitActorRunner, getOrEmitTabulateRunner,
     containerSlot, isContainerCell, isContainerBorrowedScrut, isOwnedCell,
     hasScopedPlan, lowerBindingStorage, unmanagedBytes, emitAtomicBytes, emitRawBytes,
@@ -1271,8 +1273,11 @@ pub def lowerScopedInitializer(
         _ -> None,
     }
 
-def emitArraySlotPtr(mctx: ModEmitCtx, fctx: FnEmitCtx, arrPtr: String, idx64: String, elemLlvm: String, okLabel: String, allowVerifiedElide: Bool): String = {
-    if (!allowVerifiedElide || !fctx.fcVerifiedSafe) {
+def emitArraySlotPtr(mctx: ModEmitCtx, fctx: FnEmitCtx, arrPtr: String, idx64: String, elemLlvm: String, okLabel: String, allowVerifiedElide: Bool, bceSafe: Bool): String = {
+    let elideVerified = allowVerifiedElide && fctx.fcVerifiedSafe;
+    let elideBce = allowVerifiedElide && !mctx.mcIsLayoutOnly && bceSafe;
+    if (elideBce) recordBceArrElided();
+    if (!elideVerified && !elideBce) {
         let len64 = emitInvariantLoadMeta(fctx, "i64", arrPtr, tbaaArrLen(mctx), rangeMetaNonNegI64(mctx));
         let oob = emitAssign(fctx, "icmp uge i64 " + idx64 + ", " + len64);
         emitBoundsTrapIf(mctx, fctx, oob, "arr.oob_trap", okLabel, idx64, len64)
@@ -1368,6 +1373,10 @@ pub def tryEmitIntrinsic(
         emitTermLine(fctx, "unreachable");
         let afterBlk = appendBlock(fctx, "panic.after");
         setInsertBlock(fctx, afterBlk);
+        match @fctx.fcBceState {
+            Some(bceSt) -> bceMarkDiverged(bceSt),
+            None -> (),
+        };
         Some(if (isVoidSidraType(retTy)) "0" else llvmZeroValue(getValLlvmType(retTy)))
     } else if (name == "__sdr_main_report_err") {
         if (isFreestandingMode()) {
@@ -1495,6 +1504,10 @@ pub def tryEmitIntrinsic(
                     let elemBytes = if (rawSz < 8) 8 else rawSz;
                     emitInlineSlotWriteBarrier(mctx, fctx, hostPtr, slotPtr, elemBytes)
                 };
+                match (@fctx.fcBceState, a0.tnode) {
+                    (Some(bceSt), TmVar(cellNm)) -> bceOnCellSet(bceSt, cellNm),
+                    _ -> (),
+                };
                 Some("0")
             },
             None -> {
@@ -1529,6 +1542,10 @@ pub def tryEmitIntrinsic(
                 if (!isStackCell && !isNoscanElemType(valTy)) {
                     emitInlineWriteBarrier(mctx, fctx, cellPtr)
                 };
+                match (@fctx.fcBceState, a0.tnode) {
+                    (Some(bceSt), TmVar(cellNm)) -> bceOnCellSet(bceSt, cellNm),
+                    _ -> (),
+                };
                 Some("0")
             },
         }
@@ -1541,7 +1558,7 @@ pub def tryEmitIntrinsic(
             _ -> TyVoid,
         };
         let elemLlvm = getValLlvmType(elemTy);
-        let slotPtr = emitArraySlotPtr(mctx, fctx, arrPtr, idx32, elemLlvm, "arr.clr_ok", false);
+        let slotPtr = emitArraySlotPtr(mctx, fctx, arrPtr, idx32, elemLlvm, "arr.clr_ok", false, false);
         emitAtomicPtrSafeStoreMeta(fctx, elemTy, elemLlvm, llvmZeroValForType(mctx, elemTy), slotPtr, tbaaArrElem(mctx, elemTy));
         Some("0")
     } else if (name == "arrayLen" || name == "immArrayLen") {
@@ -1585,19 +1602,25 @@ pub def tryEmitIntrinsic(
         emitLine(fctx, "call void @sdr_conc_par_tabulate64(ptr " + arrPtr + ", i64 " + len64 + ", ptr " + runner + ", ptr " + clsPtr + ")");
         Some(arrPtr)
     } else if (name == "arrayGet" || name == "immArrayGet") {
-        let arrPtr = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let idx64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
+        let a0 = nthArgTerm(args, 0);
+        let a1 = nthArgTerm(args, 1);
+        let bceSafe = !mctx.mcIsLayoutOnly && bceIsSafeContainerIndex(@fctx.fcBceState, a0, a1);
+        let arrPtr = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
+        let idx64 = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
         let elemLlvm = getValLlvmType(retTy);
-        let slotPtr = emitArraySlotPtr(mctx, fctx, arrPtr, idx64, elemLlvm, "arr.get_ok", true);
+        let slotPtr = emitArraySlotPtr(mctx, fctx, arrPtr, idx64, elemLlvm, "arr.get_ok", true, bceSafe);
         Some(emitLoadMeta(fctx, elemLlvm, slotPtr, tbaaArrElem(mctx, retTy), ""))
     } else if (name == "arraySet") {
-        let arrPtr = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let idx64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
+        let a0 = nthArgTerm(args, 0);
+        let a1 = nthArgTerm(args, 1);
+        let bceSafe = !mctx.mcIsLayoutOnly && bceIsSafeContainerIndex(@fctx.fcBceState, a0, a1);
+        let arrPtr = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
+        let idx64 = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
         let a2 = nthArgTerm(args, 2);
         let newVal = (hooks.behEmitTerm)(mctx, fctx, a2, locals, false);
         let valTy = schemeBody(a2.tscm);
         let elemLlvm = getValLlvmType(valTy);
-        let slotPtr = emitArraySlotPtr(mctx, fctx, arrPtr, idx64, elemLlvm, "arr.set_ok", true);
+        let slotPtr = emitArraySlotPtr(mctx, fctx, arrPtr, idx64, elemLlvm, "arr.set_ok", true, bceSafe);
         emitAtomicPtrSafeStoreMeta(fctx, valTy, elemLlvm, newVal, slotPtr, tbaaArrElem(mctx, valTy));
         if (!isNoscanElemType(valTy)) {
             let (rawSz, _) = typeSizeAndAlignFor(valTy, mctx.mcPtrSize);
@@ -1834,9 +1857,13 @@ pub def tryEmitIntrinsic(
     } else if (name == "strLen") {
         Some(emitInvariantLoadMeta(fctx, "i64", ea(0), tbaaStrLen(mctx), rangeMetaNonNegI64(mctx)))
     } else if (name == "strByteAt") {
-        let s = ea(0);
-        let idx64 = ea(1);
-        if (!fctx.fcVerifiedSafe) {
+        let a0 = nthArgTerm(args, 0);
+        let a1 = nthArgTerm(args, 1);
+        let bceSafe = !mctx.mcIsLayoutOnly && bceIsSafeContainerIndex(@fctx.fcBceState, a0, a1);
+        let s = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
+        let idx64 = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
+        if (bceSafe) recordBceStrElided();
+        if (!fctx.fcVerifiedSafe && !bceSafe) {
             let len64 = emitInvariantLoadMeta(fctx, "i64", s, tbaaStrLen(mctx), rangeMetaNonNegI64(mctx));
             let oob = emitAssign(fctx, "icmp uge i64 " + idx64 + ", " + len64);
             emitBoundsTrapIf(mctx, fctx, oob, "str.oob_trap", "str.ok", idx64, len64)

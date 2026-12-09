@@ -33589,7 +33589,9 @@ assert '!range !' in fn_def(ir, sum_imm_acc.group(1) if sum_imm_acc else "sumImm
 assert re.search(r'!\{!"branch_weights", i32 1, i32 2000\}', ir), "missing cold !prof (1, 2000)"
 assert re.search(r'!\{!"branch_weights", i32 2000, i32 1\}', ir), "missing hot !prof (2000, 1)"
 assert '!prof !' in fn_def(ir, "checkedDiv"), "expected !prof on checkedDiv"
-assert '!prof !' in fn_def(ir, "readStrNoCap"), "expected !prof on strByteAt bounds check"
+assert '!prof !' in fn_def(ir, "touchMut"), "expected !prof on unguarded arraySet bounds check"
+assert '!prof !' in fn_def(dbg_ir, "readStrNoCap"), "expected !prof on strByteAt bounds check in -g IR"
+assert 'sdr_bounds_fail64' not in fn_def(ir, "readStrNoCap"), "expected P7.9 BCE to elide strByteAt check in readStrNoCap -O2"
 
 # (4) Positive contract attribute checks
 hdr_add = fn_def(ir, "addScalar").splitlines()[0]
@@ -33894,6 +33896,10 @@ PASS=$((PASS + 1))
 
 # 112. P8.2 String Concat & intToStr Direct-Buffer Fusion
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_2_str_fusion.sh
+PASS=$((PASS + 1))
+
+# 113. P7.9 Zero-Z3 Lightweight BCE & Small Closure Devirtualization
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_9_bce_devirt.sh
 PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 
