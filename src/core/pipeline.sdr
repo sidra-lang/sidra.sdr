@@ -1,10 +1,9 @@
 // Top-Level Core Lowering & Optimization Pipeline (`core_pipeline`)
 
-use std.control.{Foldable, forEach, any}
-use std.option.{Option, Some, None}
-use std.result.{Result, Ok, Err}
+use std.control.{Foldable, lookup, forEach, tryForEach, any, all}
+use std.option.{Option, Some, None, unwrapOr}
 use std.list.{listRev, listMap, listFilter, listAppend, listLen}
-use std.vec.{Vec, vecNew, vecPush, vecToList}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
 use std.str.{strContains, strStartsWith, parseInt}
 use std.conc.{Task, spawn, waitAll, numCpu, chanUnbounded, chanSend, chanRecv, chanClose}
@@ -14,18 +13,18 @@ use builtins.{isCFnPtrTypedIntrinsic, isFreestandingMode}
 use ast.{
     MkSpan, Type, TyVoid, TyArr,
     ScmMono, ScmPoly, ScmPolyConstrained,
-    schemeBody, sortUniqueStrings, listContainsStr, patBoundNames,
+    schemeBody, schemeTypeParams, typeToString, sortUniqueStrings, listContainsStr, patBoundNames,
     LitStr, LitUnit,
     ItForm, ItExtern, ItAlias, ItConcept, ItInstance, MethodDecl, MethodImpl, Def, Form, MatchArm, ExAbs, ExVar, ExApply, ExLet, ExMatch, ExContract, EnsuresClause,
     AttrExport, AttrCtor, AttrVerified,
     VarDecl, MkVarDecl,
-    Plate, eachChild
+    Plate, eachChild, anyChild
 }
 use diag.diagGetFile
 use sym.{SymTable, symTableNew, symIntern}
-use infer.{InferOutput, AdtInfo, VariantInfo, ConceptInfo, MkConceptInfo, InstanceInfo, MkInstanceInfo}
+use infer.{InferOutput, AdtInfo, VariantInfo, ConceptInfo, MkConceptInfo, InstanceInfo, MkInstanceInfo, isConcreteTypeSend}
 use infer.unify.{ParConceptSnap, ParInstanceSnap}
-use core.ir.{TaggedTerm, MkTerm, TmLit, TmVar, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode}
+use core.ir.{ClosureSpec, TaggedTerm, MkTerm, TmLit, TmVar, TmGlobalVar, TmLet, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode}
 use core.{
     ContractKeep, ContractErase, ContractCheck, parseContractMode,
     CoreProgram, FunDef, MkFunDef, GlobalValDef, ExternDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkGlobalValDef, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures, intrinsicSendClosureArg
@@ -654,7 +653,20 @@ pub def lowerToCoreOptModeCompact(inf: InferOutput, runEscape: Bool, runInline: 
 pub def lowerToCoreNativeDevMode(inf: InferOutput, contractMode: String): Result CoreProgram String =
     lowerToCoreInternal(inf, 1, false, false, contractMode, false)
 
-def lowerToCoreInternal(inf: InferOutput, escapeMode: Int, runInline: Bool, compactOpt: Bool, contractMode: String, checkConcOnly: Bool): Result CoreProgram String = {
+data LowerPreOptOut {
+    LowerPreOptOut {
+        lpoCtx: KCtx,
+        lpoFns: Map String FunDef,
+        lpoNames: List String,
+        lpoGlobals: List GlobalValDef,
+        lpoCExports: List (String, String),
+        lpoCtors: List (String, Int),
+        lpoAliasTys: List Type,
+        lpoCtorMap: Map String (String, VariantInfo),
+    },
+}
+
+def lowerToCorePreOpt(inf: InferOutput, contractMode: String): Result LowerPreOptOut String = {
     let parsedContractMode = parseContractMode(contractMode);
     let nDefs = listLen(inf.defs);
     let ctorMap: Map String (String, VariantInfo) = mapWithCapacity(128);
@@ -720,7 +732,6 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: Int, runInline: Bool, comp
     let ctorsRev: Cell (List (String, Int)) = cell Nil;
     let aliasTysRev: Cell (List Type) = cell Nil;
 
-    // Pre-register direct top-level functions & externs
     forEach(inf.defs, (d: Def) -> match d.item {
         ItAlias(_, scm) if (isFreestandingMode()) ->
             aliasTysRev <- Cons(schemeBody(scm), @aliasTysRev),
@@ -756,7 +767,6 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: Int, runInline: Bool, comp
         _ -> (),
     });
 
-    // Convert each top-level `ItForm` (parallel across workers when disjoint & multi-core)
     let maxLowerJobs = resolveLowerMaxJobs();
     let canParLower = cell (maxLowerJobs > 1);
     let parLowerTasksRev: Cell (List ParLowerTask) = cell Nil;
@@ -816,38 +826,62 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: Int, runInline: Bool, comp
                     let (concreteFns, concreteNames1, concreteGlobals1) = lowerContractsInProgramFns(ctx, concreteFns0, concreteNames0, concreteGlobals0, ctx.kExterns, parsedContractMode);
                     match @ctx.kErr {
                         Some(emsg3) -> Err(emsg3),
-                        None -> {
-                            verifyConcurrentClosures(concreteFns, concreteNames1, concreteGlobals1, inf.adtReg)?;
-                            if (checkConcOnly) {
-                                Ok(MkCoreProgram {
-                                    coreFns: mapNew(),
-                                    coreFnNames: Nil,
-                                    coreGlobals: Nil,
-                                    coreExterns: mapNew(),
-                                    coreExternNames: Nil,
-                                    coreCExports: Nil,
-                                    coreCtors: Nil,
-                                    coreAdtReg: inf.adtReg,
-                                    coreAdtNames: Nil,
-                                    coreEscape: MkEscapeInfo {
-                                        escRecAdts: mapNew(),
-                                        escInlineCycleAdts: mapNew(),
-                                        escFnStackVars: mapNew(),
-                                        escFnHasStack: mapNew(),
-                                        escFnScopedAllocs: mapNew(),
-                                        escContainerPlans: mapNew(),
-                                        escRegionScopes: mapNew(),
-                                        escRegionCallees: mapNew(),
-                                    },
-                                    coreVerifiedFns: mapNew(),
-                                    coreOrigFnNames: mapNew(),
-                                    coreLiftedFns: mapNew(),
-                                    coreUnseededPolyFns: Nil,
-                                    coreAliasTys: Nil,
-                                })
-                            } else {
-                            let cExportList = listRev(@cExportsRev);
-                            let ctorList = listRev(@ctorsRev);
+                        None -> Ok(LowerPreOptOut {
+                            lpoCtx: ctx,
+                            lpoFns: concreteFns,
+                            lpoNames: concreteNames1,
+                            lpoGlobals: concreteGlobals1,
+                            lpoCExports: listRev(@cExportsRev),
+                            lpoCtors: listRev(@ctorsRev),
+                            lpoAliasTys: listRev(@aliasTysRev),
+                            lpoCtorMap: ctorMap,
+                        }),
+                    }
+                },
+            }
+        },
+    }
+}
+
+def lowerToCoreInternal(inf: InferOutput, escapeMode: Int, runInline: Bool, compactOpt: Bool, contractMode: String, checkConcOnly: Bool): Result CoreProgram String = {
+    let parsedContractMode = parseContractMode(contractMode);
+    let pre = lowerToCorePreOpt(inf, contractMode)?;
+    let ctx = pre.lpoCtx;
+    let concreteFns = pre.lpoFns;
+    let concreteNames1 = pre.lpoNames;
+    let concreteGlobals1 = pre.lpoGlobals;
+    let ctorMap = pre.lpoCtorMap;
+    verifyConcurrentClosures(concreteFns, concreteNames1, concreteGlobals1, inf.adtReg)?;
+    if (checkConcOnly) {
+        Ok(MkCoreProgram {
+            coreFns: mapNew(),
+            coreFnNames: Nil,
+            coreGlobals: Nil,
+            coreExterns: mapNew(),
+            coreExternNames: Nil,
+            coreCExports: Nil,
+            coreCtors: Nil,
+            coreAdtReg: inf.adtReg,
+            coreAdtNames: Nil,
+            coreEscape: MkEscapeInfo {
+                escRecAdts: mapNew(),
+                escInlineCycleAdts: mapNew(),
+                escFnStackVars: mapNew(),
+                escFnHasStack: mapNew(),
+                escFnScopedAllocs: mapNew(),
+                escContainerPlans: mapNew(),
+                escRegionScopes: mapNew(),
+                escRegionCallees: mapNew(),
+            },
+            coreVerifiedFns: mapNew(),
+            coreOrigFnNames: mapNew(),
+            coreLiftedFns: mapNew(),
+            coreUnseededPolyFns: Nil,
+            coreAliasTys: Nil,
+        })
+    } else {
+                            let cExportList = pre.lpoCExports;
+                            let ctorList = pre.lpoCtors;
                             let (concreteNames, concreteGlobals) =
                                 if (runInline && match parsedContractMode { ContractKeep -> false, _ -> true }) {
                                     let nextBinderId = cell 0;
@@ -961,15 +995,9 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: Int, runInline: Bool, comp
                                 coreOrigFnNames: ctx.kOrigFnNames,
                                 coreLiftedFns: ctx.kLiftedFnSet,
                                 coreUnseededPolyFns: listRev(@ctx.kUnseededPolyRev),
-                                coreAliasTys: listRev(@aliasTysRev),
+                                coreAliasTys: pre.lpoAliasTys,
                             })
                             }
-                        },
-                    }
-                },
-            }
-        },
-    }
 }
 
 pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, contractMode: String): Result CoreProgram String =
@@ -1131,7 +1159,274 @@ pub def defsHaveConcSink(rawDefs: List Def): Bool = {
     @found
 }
 
-pub def lowerToCoreForCheck(inf: InferOutput): Result Void String = {
+pub data ConcCheckSummary {
+    ConcCheckSummary {
+        ccsHasConcSink: Bool,
+        ccsNonSendFns: List (String, String, String),
+        ccsPolyMayNonSend: List String,
+        ccsConcReachable: List String,
+    },
+}
+
+pub data DirtyConcCheckResult {
+    DirtyConcOk(List (String, String, String), List String, List String),
+    DirtyConcErr(String),
+    DirtyConcFallback,
+}
+
+def ccCollectLocalClosures(tm: TaggedTerm, closures: Map String ClosureSpec, aliases: Map String String): Void = {
+    match tm.tnode {
+        TmMakeCls(vd, cls, _) -> mapInsert(closures, vd.vname, cls),
+        TmLet(vd, val, _) -> match val.tnode {
+            TmVar(rhs) -> mapInsert(aliases, vd.vname, rhs),
+            _ -> (),
+        },
+        _ -> (),
+    };
+    eachChild(tm, c -> ccCollectLocalClosures(c, closures, aliases))
+}
+
+def ccResolveAliasName(id: String, aliases: Map String String, hops: Int): String =
+    if (hops > 32) id
+    else match mapGet(aliases, id) {
+        Some(next) -> if (next == id) id else ccResolveAliasName(next, aliases, hops + 1),
+        None -> id,
+    }
+
+def ccResolveClosureSpecArg(tm: TaggedTerm, closures: Map String ClosureSpec, aliases: Map String String): Option ClosureSpec = match tm.tnode {
+    TmMakeCls(vd, cls, body) -> match body.tnode {
+        TmVar(retId) -> if (retId == vd.vname) Some(cls) else ccResolveClosureSpecArg(body, closures, aliases),
+        _ -> ccResolveClosureSpecArg(body, closures, aliases),
+    },
+    TmLet(_, _, body) -> ccResolveClosureSpecArg(body, closures, aliases),
+    TmBlock(es) -> match listRev(es) {
+        Cons(last, _) -> ccResolveClosureSpecArg(last, closures, aliases),
+        Nil -> None,
+    },
+    TmVar(id) -> mapGet(closures, ccResolveAliasName(id, aliases, 0)),
+    _ -> None,
+}
+
+def ccCollectSpawnEntriesInTerm(
+    tm: TaggedTerm,
+    closures: Map String ClosureSpec,
+    aliases: Map String String,
+    outRev: Cell (List String)
+): Void = {
+    eachChild(tm, c -> ccCollectSpawnEntriesInTerm(c, closures, aliases, outRev));
+    match tm.tnode {
+        TmApplyDir(vd, args) -> match intrinsicSendClosureArg(vd.vname) {
+            Some(argIdx) -> match lookup(args, argIdx) {
+                Some(argTm) -> match ccResolveClosureSpecArg(argTm, closures, aliases) {
+                    Some(cls) -> outRev <- Cons(cls.clsEntry, @outRev),
+                    None -> (),
+                },
+                None -> (),
+            },
+            None -> (),
+        },
+        _ -> (),
+    }
+}
+
+def ccCollectDirectTermRefs(
+    tm: TaggedTerm,
+    nonSendGlobals: Map String (String, Type),
+    conceptMethods: Map String (String, Int),
+    directGlobs: Cell Bool,
+    directConcept: Cell Bool,
+    calleesRev: Cell (List String)
+): Void = {
+    match tm.tnode {
+        TmGlobalVar(gn) -> if (mapContains(nonSendGlobals, gn)) { directGlobs <- true },
+        TmApplyDir(vd, _) -> {
+            calleesRev <- Cons(vd.vname, @calleesRev);
+            if (mapContains(conceptMethods, vd.vname) || vd.vname == "eq") {
+                directConcept <- true
+            }
+        },
+        TmMakeCls(_, cls, _) -> calleesRev <- Cons(cls.clsEntry, @calleesRev),
+        _ -> (),
+    };
+    eachChild(tm, c -> ccCollectDirectTermRefs(c, nonSendGlobals, conceptMethods, directGlobs, directConcept, calleesRev))
+}
+
+def ccFindFirstNonSendGlobal(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    globalTys: Map String Type,
+    adtReg: Map String AdtInfo,
+    visitedFns: Map String Bool,
+    found: Cell (Option (String, String))
+): Bool = match tm.tnode {
+    TmGlobalVar(gn) -> match mapGet(globalTys, gn) {
+        Some(gty) ->
+            if (!isConcreteTypeSend(adtReg, gty)) {
+                found <- Some((gn, typeToString(gty)));
+                true
+            } else false,
+        None -> false,
+    },
+    TmApplyDir(vd, args) ->
+        any(args, a -> ccFindFirstNonSendGlobal(a, fns, globalTys, adtReg, visitedFns, found))
+        || if (!mapContains(visitedFns, vd.vname)) {
+            mapInsert(visitedFns, vd.vname, true);
+            match mapGet(fns, vd.vname) {
+                Some(fd) -> ccFindFirstNonSendGlobal(fd.fnBody, fns, globalTys, adtReg, visitedFns, found),
+                None -> false,
+            }
+        } else false,
+    TmMakeCls(_, cls, body) -> {
+        let inCls =
+            if (!mapContains(visitedFns, cls.clsEntry)) {
+                mapInsert(visitedFns, cls.clsEntry, true);
+                match mapGet(fns, cls.clsEntry) {
+                    Some(fd) -> ccFindFirstNonSendGlobal(fd.fnBody, fns, globalTys, adtReg, visitedFns, found),
+                    None -> false,
+                }
+            } else false;
+        inCls || ccFindFirstNonSendGlobal(body, fns, globalTys, adtReg, visitedFns, found)
+    },
+    _ -> anyChild(tm, c -> ccFindFirstNonSendGlobal(c, fns, globalTys, adtReg, visitedFns, found)),
+}
+
+def computeConcCheckSummary(
+    ctx: KCtx,
+    concreteFns: Map String FunDef,
+    concreteNames: List String,
+    concreteGlobals: List GlobalValDef,
+    adtReg: Map String AdtInfo
+): ConcCheckSummary = {
+    let globalTys: Map String Type = mapNew();
+    let nonSendGlobals: Map String (String, Type) = mapNew();
+    forEach(concreteGlobals, (g: GlobalValDef) -> {
+        mapInsert(globalTys, g.gvName, g.gvTy);
+        if (!isConcreteTypeSend(adtReg, g.gvTy)) {
+            mapInsert(nonSendGlobals, g.gvName, (g.gvName, g.gvTy))
+        }
+    });
+
+    let revEdges: Map String (Cell (List String)) = mapNew();
+    let addRevEdge = (callee: String, caller: String) -> {
+        let c = match mapGet(revEdges, callee) {
+            Some(x) -> x,
+            None -> { let x = cell Nil; mapInsert(revEdges, callee, x); x },
+        };
+        c <- Cons(caller, @c)
+    };
+    let fwdEdges: Map String (List String) = mapNew();
+    let nsWl: Vec String = vecNew();
+    let nsReach: Map String Bool = mapNew();
+    let polyWl: Vec String = vecNew();
+    let polyReach: Map String Bool = mapNew();
+    let markNs = (fnm: String) -> if (!mapContains(nsReach, fnm)) {
+        mapInsert(nsReach, fnm, true);
+        vecPush(nsWl, fnm);
+        if (!mapContains(polyReach, fnm)) {
+            mapInsert(polyReach, fnm, true);
+            vecPush(polyWl, fnm)
+        }
+    };
+    let markPoly = (fnm: String) -> if (!mapContains(polyReach, fnm)) {
+        mapInsert(polyReach, fnm, true);
+        vecPush(polyWl, fnm)
+    };
+
+    forEach(concreteNames, fnm -> forEach(mapGet(concreteFns, fnm), (fd: FunDef) -> {
+        let dG = cell false;
+        let dC = cell false;
+        let csRev = cell Nil;
+        ccCollectDirectTermRefs(fd.fnBody, nonSendGlobals, ctx.kConceptMethods, dG, dC, csRev);
+        let cs = @csRev;
+        mapInsert(fwdEdges, fnm, cs);
+        forEach(cs, callee -> addRevEdge(callee, fnm));
+        if (@dG) markNs(fnm)
+    }));
+
+    let polySet: Map String Bool = mapNew();
+    forEach(ctx.kAllFnNames, fnm -> forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> {
+        let isPoly = match schemeTypeParams(fd.fnScm) {
+            Nil -> !isTypeConcrete(schemeBody(fd.fnScm)),
+            _ -> true,
+        };
+        if (isPoly) {
+            mapInsert(polySet, fnm, true);
+            let dG = cell false;
+            let dC = cell false;
+            let csRev = cell Nil;
+            ccCollectDirectTermRefs(fd.fnBody, nonSendGlobals, ctx.kConceptMethods, dG, dC, csRev);
+            forEach(@csRev, callee -> addRevEdge(callee, fnm));
+            if (@dG || @dC) markPoly(fnm)
+        }
+    }));
+
+    let nsHead = cell 0;
+    while (@nsHead < vecLen(nsWl)) {
+        let cur = vecGetOr(nsWl, @nsHead, "");
+        nsHead <- @nsHead + 1;
+        forEach(mapGet(revEdges, cur), callersCell ->
+            forEach(@callersCell, caller -> if (mapContains(concreteFns, caller)) markNs(caller))
+        )
+    };
+
+    let pHead = cell 0;
+    while (@pHead < vecLen(polyWl)) {
+        let cur = vecGetOr(polyWl, @pHead, "");
+        pHead <- @pHead + 1;
+        forEach(mapGet(revEdges, cur), callersCell ->
+            forEach(@callersCell, caller -> markPoly(caller))
+        )
+    };
+
+    let nsFnsRev: Cell (List (String, String, String)) = cell Nil;
+    forEach(concreteNames, fnm -> if (mapContains(nsReach, fnm)) {
+        forEach(mapGet(concreteFns, fnm), (fd: FunDef) -> {
+            let vis: Map String Bool = mapNew();
+            mapInsert(vis, fnm, true);
+            let found: Cell (Option (String, String)) = cell None;
+            let _ = ccFindFirstNonSendGlobal(fd.fnBody, concreteFns, globalTys, adtReg, vis, found);
+            forEach(@found, ((gn, gtyStr)) -> nsFnsRev <- Cons((fnm, gn, gtyStr), @nsFnsRev))
+        })
+    });
+
+    let polyMayRev: Cell (List String) = cell Nil;
+    forEach(vecToList(mapKeys(polyReach)), fnm ->
+        if (mapContains(polySet, fnm)) polyMayRev <- Cons(fnm, @polyMayRev)
+    );
+
+    let concReachMap: Map String Bool = mapNew();
+    let concWl: Vec String = vecNew();
+    let markConc = (fnm: String) -> if (!mapContains(concReachMap, fnm)) {
+        mapInsert(concReachMap, fnm, true);
+        vecPush(concWl, fnm);
+        forEach(mapGet(ctx.kOrigFnNames, fnm), orig -> mapInsert(concReachMap, orig, true))
+    };
+    forEach(concreteNames, fnm -> forEach(mapGet(concreteFns, fnm), (fd: FunDef) -> {
+        let closures: Map String ClosureSpec = mapNew();
+        let aliases: Map String String = mapNew();
+        ccCollectLocalClosures(fd.fnBody, closures, aliases);
+        let entriesRev = cell Nil;
+        ccCollectSpawnEntriesInTerm(fd.fnBody, closures, aliases, entriesRev);
+        forEach(@entriesRev, ent -> markConc(ent))
+    }));
+    let cHead = cell 0;
+    while (@cHead < vecLen(concWl)) {
+        let cur = vecGetOr(concWl, @cHead, "");
+        cHead <- @cHead + 1;
+        forEach(mapGet(fwdEdges, cur), cs -> forEach(cs, callee ->
+            if (mapContains(concreteFns, callee)) markConc(callee)
+        ))
+    };
+
+    ConcCheckSummary {
+        ccsHasConcSink: true,
+        ccsNonSendFns: listRev(@nsFnsRev),
+        ccsPolyMayNonSend: sortUniqueStrings(@polyMayRev),
+        ccsConcReachable: sortUniqueStrings(vecToList(mapKeys(concReachMap))),
+    }
+}
+
+def lowerToCoreForCheckCore(inf: InferOutput, wantSummary: Bool): Result (Option ConcCheckSummary) String = {
     let nDefs = listLen(inf.defs);
     let topDirect: Map String Bool = mapWithCapacity(nDefs);
     let extFnPtrs: Map String Bool = mapNew();
@@ -1162,10 +1457,553 @@ pub def lowerToCoreForCheck(inf: InferOutput): Result Void String = {
     match @errOut {
         Some(emsg) -> Err(emsg),
         None ->
-            if (!@hasConcSink) Ok(())
-            else {
-                let _ = lowerToCoreInternal(inf, 0, false, false, "erase", true)?;
-                Ok(())
+            if (!@hasConcSink) {
+                if (wantSummary) {
+                    Ok(Some(ConcCheckSummary {
+                        ccsHasConcSink: false,
+                        ccsNonSendFns: Nil,
+                        ccsPolyMayNonSend: Nil,
+                        ccsConcReachable: Nil,
+                    }))
+                } else Ok(None)
+            } else {
+                let pre = lowerToCorePreOpt(inf, "erase")?;
+                verifyConcurrentClosures(pre.lpoFns, pre.lpoNames, pre.lpoGlobals, inf.adtReg)?;
+                if (wantSummary) {
+                    Ok(Some(computeConcCheckSummary(pre.lpoCtx, pre.lpoFns, pre.lpoNames, pre.lpoGlobals, inf.adtReg)))
+                } else Ok(None)
+            },
+    }
+}
+
+pub def lowerToCoreForCheck(inf: InferOutput): Result Void String = {
+    let _ = lowerToCoreForCheckCore(inf, false)?;
+    Ok(())
+}
+
+pub def lowerToCoreForCheckWithSummary(inf: InferOutput): Result ConcCheckSummary String =
+    match lowerToCoreForCheckCore(inf, true)? {
+        Some(sum) -> Ok(sum),
+        None -> Ok(ConcCheckSummary {
+            ccsHasConcSink: false,
+            ccsNonSendFns: Nil,
+            ccsPolyMayNonSend: Nil,
+            ccsConcReachable: Nil,
+        }),
+    }
+
+def dirtyFindNonSendGlobalVisit(
+    tm: TaggedTerm,
+    concreteFns: Map String FunDef,
+    dirtyConcFnSet: Map String Bool,
+    allGlobalTys: Map String Type,
+    adtReg: Map String AdtInfo,
+    externs: Map String ExternDef,
+    origFnNames: Map String String,
+    snapHasConcSummary: Bool,
+    snapNonSendFns: Map String (String, String),
+    snapPolyMayNonSend: Map String Bool,
+    visitedFns: Map String Bool,
+    found: Cell (Option (String, String)),
+    needFallback: Cell Bool
+): Bool = match tm.tnode {
+    TmGlobalVar(gn) -> match mapGet(allGlobalTys, gn) {
+        Some(gty) ->
+            if (!isConcreteTypeSend(adtReg, gty)) {
+                found <- Some((gn, typeToString(gty)));
+                true
+            } else false,
+        None -> { needFallback <- true; true },
+    },
+    TmApplyDir(vd, args) ->
+        any(args, a -> dirtyFindNonSendGlobalVisit(
+            a, concreteFns, dirtyConcFnSet, allGlobalTys, adtReg, externs, origFnNames,
+            snapHasConcSummary, snapNonSendFns, snapPolyMayNonSend, visitedFns, found, needFallback
+        ))
+        || if (!mapContains(visitedFns, vd.vname)) {
+            mapInsert(visitedFns, vd.vname, true);
+            if (mapContains(dirtyConcFnSet, vd.vname)) {
+                match mapGet(concreteFns, vd.vname) {
+                    Some(fd) -> dirtyFindNonSendGlobalVisit(
+                        fd.fnBody, concreteFns, dirtyConcFnSet, allGlobalTys, adtReg, externs, origFnNames,
+                        snapHasConcSummary, snapNonSendFns, snapPolyMayNonSend, visitedFns, found, needFallback
+                    ),
+                    None -> false,
+                }
+            } else match mapGet(snapNonSendFns, vd.vname) {
+                Some((gn, gtyStr)) -> {
+                    found <- Some((gn, gtyStr));
+                    true
+                },
+                None -> {
+                    let orig = match mapGet(origFnNames, vd.vname) { Some(o) -> o, None -> vd.vname };
+                    if (mapContains(snapPolyMayNonSend, vd.vname) || mapContains(snapPolyMayNonSend, orig)) {
+                        needFallback <- true;
+                        true
+                    } else if (!snapHasConcSummary && !mapContains(externs, vd.vname) && mapContains(concreteFns, vd.vname)) {
+                        needFallback <- true;
+                        true
+                    } else false
+                },
+            }
+        } else false,
+    TmMakeCls(_, cls, body) -> {
+        let inCls =
+            if (!mapContains(visitedFns, cls.clsEntry)) {
+                mapInsert(visitedFns, cls.clsEntry, true);
+                if (mapContains(dirtyConcFnSet, cls.clsEntry)) {
+                    match mapGet(concreteFns, cls.clsEntry) {
+                        Some(fd) -> dirtyFindNonSendGlobalVisit(
+                            fd.fnBody, concreteFns, dirtyConcFnSet, allGlobalTys, adtReg, externs, origFnNames,
+                            snapHasConcSummary, snapNonSendFns, snapPolyMayNonSend, visitedFns, found, needFallback
+                        ),
+                        None -> false,
+                    }
+                } else match mapGet(snapNonSendFns, cls.clsEntry) {
+                    Some((gn, gtyStr)) -> { found <- Some((gn, gtyStr)); true },
+                    None -> false,
+                }
+            } else false;
+        inCls || dirtyFindNonSendGlobalVisit(
+            body, concreteFns, dirtyConcFnSet, allGlobalTys, adtReg, externs, origFnNames,
+            snapHasConcSummary, snapNonSendFns, snapPolyMayNonSend, visitedFns, found, needFallback
+        )
+    },
+    _ -> anyChild(tm, c -> dirtyFindNonSendGlobalVisit(
+        c, concreteFns, dirtyConcFnSet, allGlobalTys, adtReg, externs, origFnNames,
+        snapHasConcSummary, snapNonSendFns, snapPolyMayNonSend, visitedFns, found, needFallback
+    )),
+}
+
+def dirtyConcCallsWalk(
+    tm: TaggedTerm,
+    closures: Map String ClosureSpec,
+    aliases: Map String String,
+    concreteFns: Map String FunDef,
+    dirtyConcFnSet: Map String Bool,
+    allGlobalTys: Map String Type,
+    adtReg: Map String AdtInfo,
+    externs: Map String ExternDef,
+    origFnNames: Map String String,
+    untouchedRootFns: Map String Bool,
+    snapHasConcSummary: Bool,
+    snapNonSendFns: Map String (String, String),
+    snapPolyMayNonSend: Map String Bool,
+    snapConcReachable: Map String Bool,
+    errOut: Cell (Option String),
+    needFallback: Cell Bool
+): Bool =
+    if (anyChild(tm, c -> dirtyConcCallsWalk(
+        c, closures, aliases, concreteFns, dirtyConcFnSet, allGlobalTys, adtReg, externs,
+        origFnNames, untouchedRootFns, snapHasConcSummary, snapNonSendFns, snapPolyMayNonSend,
+        snapConcReachable, errOut, needFallback
+    ))) true
+    else match tm.tnode {
+        TmApplyDir(vd, args) -> match intrinsicSendClosureArg(vd.vname) {
+            Some(argIdx) -> match lookup(args, argIdx) {
+                Some(argTm) -> match ccResolveClosureSpecArg(argTm, closures, aliases) {
+                    Some(cls) -> match mapGet(concreteFns, cls.clsEntry) {
+                        None -> false,
+                        Some(clsFn) -> {
+                            let fvErr = cell false;
+                            forEach(clsFn.fnFvs, (fvd: VarDecl) -> if (!@fvErr) {
+                                let fvTy = schemeBody(fvd.vscm);
+                                if (!isConcreteTypeSend(adtReg, fvTy)) {
+                                    errOut <- Some("Concurrent closure captures non-Send variable '" + fvd.vname + "' of type '" + typeToString(fvTy) + "'");
+                                    fvErr <- true
+                                }
+                            });
+                            if (@fvErr) true
+                            else {
+                                let vis: Map String Bool = mapNew();
+                                mapInsert(vis, cls.clsEntry, true);
+                                let found: Cell (Option (String, String)) = cell None;
+                                let hit = dirtyFindNonSendGlobalVisit(
+                                    clsFn.fnBody, concreteFns, dirtyConcFnSet, allGlobalTys, adtReg,
+                                    externs, origFnNames, snapHasConcSummary, snapNonSendFns, snapPolyMayNonSend,
+                                    vis, found, needFallback
+                                );
+                                if (@needFallback) true
+                                else if (hit) {
+                                    forEach(@found, ((gn, gtyStr)) ->
+                                        errOut <- Some("Concurrent closure accesses non-Send global '" + gn + "' of type '" + gtyStr + "'")
+                                    );
+                                    true
+                                } else {
+                                    let seenNew = cell false;
+                                    forEach(vecToList(mapKeys(vis)), vnm -> if (!@seenNew) {
+                                        let vOrig = match mapGet(origFnNames, vnm) { Some(o) -> o, None -> vnm };
+                                        let isUntouchedRoot = mapContains(untouchedRootFns, vnm) || mapContains(untouchedRootFns, vOrig);
+                                        if (isUntouchedRoot && !mapContains(snapConcReachable, vnm) && !mapContains(snapConcReachable, vOrig)) {
+                                            seenNew <- true
+                                        }
+                                    });
+                                    if (@seenNew) {
+                                        needFallback <- true;
+                                        true
+                                    } else false
+                                }
+                            }
+                        },
+                    },
+                    None -> false,
+                },
+                None -> false,
+            },
+            None -> false,
+        },
+        _ -> false,
+    }
+
+/// Incrementally verify concurrent `Send` closures for dirty modules (`dirtyFids`) using
+/// pre-computed baseline concurrency summaries (`snapNonSendFns`, `snapPolyMayNonSend`,
+/// `snapConcReachable`) for untouched stub modules.
+pub def lowerDirtyDefsForConcCheck(
+    inf: InferOutput,
+    dirtyFids: Map Int Bool,
+    untouchedRootFns: Map String Bool,
+    snapHasConcSummary: Bool,
+    snapNonSendFnsList: List (String, String, String),
+    snapPolyMayNonSendList: List String,
+    snapConcReachableList: List String
+): DirtyConcCheckResult = {
+    let nDefs = listLen(inf.defs);
+    let topDirect: Map String Bool = mapWithCapacity(nDefs);
+    let extFnPtrs: Map String Bool = mapNew();
+    forEach(inf.defs, (d: Def) -> match d.item {
+        ItForm(f) -> {
+            let isStubPolyFn = d.dpos.fileId == -1 && match f.ty {
+                ScmPoly(_, TyArr(_, _, _)) -> true,
+                ScmPolyConstrained(_, _, TyArr(_, _, _)) -> true,
+                _ -> false,
+            };
+            match f.node {
+                ExAbs(_, _, _) -> mapInsert(topDirect, d.ident, true),
+                _ -> if (isPolyFnAliasForm(f) || isStubPolyFn) mapInsert(topDirect, d.ident, true),
+            }
+        },
+        ItExtern(_, _, _, isFnPtr) -> {
+            mapInsert(topDirect, d.ident, true);
+            if (isFnPtr) mapInsert(extFnPtrs, d.ident, true)
+        },
+        _ -> (),
+    });
+    let dirtyHasConcSink = cell false;
+    let errOut: Cell (Option String) = cell None;
+    forEach(inf.defs, (d: Def) -> match d.item {
+        ItForm(f) -> {
+            let isStdlibDef = match diagGetFile(d.dpos.fileId) {
+                Some(sf) -> sf.sfIsBuiltinStdlib,
+                None -> false,
+            };
+            let isDirty = mapContains(dirtyFids, d.dpos.fileId);
+            let sinkCell = if (!isStdlibDef && isDirty) dirtyHasConcSink else cell false;
+            checkFormFastScan(f, Nil, topDirect, extFnPtrs, sinkCell, errOut)
+        },
+        _ -> (),
+    });
+    match @errOut {
+        Some(emsg) -> DirtyConcErr(emsg),
+        None ->
+            if (!@dirtyHasConcSink && !snapHasConcSummary) {
+                DirtyConcOk(Nil, Nil, Nil)
+            } else {
+                let ctorMap: Map String (String, VariantInfo) = mapWithCapacity(128);
+                forEach(inf.adtNames, adtName ->
+                    forEach(mapGet(inf.adtReg, adtName), ainfo ->
+                        forEach(ainfo.variants, (vi: VariantInfo) -> mapInsert(ctorMap, vi.vname, (adtName, vi)))
+                    )
+                );
+                let globalValSet: Map String Bool = mapWithCapacity(if (nDefs > 64) nDefs / 4 else 16);
+                let allGlobalTys: Map String Type = mapNew();
+                forEach(inf.defs, (d: Def) -> match d.item {
+                    ItForm(f) -> {
+                        let isStubPolyFn = d.dpos.fileId == -1 && match f.ty {
+                            ScmPoly(_, TyArr(_, _, _)) -> true,
+                            ScmPolyConstrained(_, _, TyArr(_, _, _)) -> true,
+                            _ -> false,
+                        };
+                        match f.node {
+                            ExAbs(_, _, _) -> (),
+                            _ -> if (!isPolyFnAliasForm(f) && !isStubPolyFn) {
+                                mapInsert(globalValSet, d.ident, true);
+                                mapInsert(allGlobalTys, d.ident, schemeBody(f.ty))
+                            },
+                        }
+                    },
+                    _ -> (),
+                });
+                let kSyms = symTableNew();
+                let kInstanceByConcept: Map Int (List InstanceInfo) = mapWithCapacity(64);
+                forEach(listRev(inf.instanceReg), (inst: InstanceInfo) -> {
+                    let cid = symIntern(kSyms, inst.conceptName);
+                    let existing = match mapGet(kInstanceByConcept, cid) {
+                        Some(xs) -> xs,
+                        None -> Nil,
+                    };
+                    mapInsert(kInstanceByConcept, cid, Cons(inst, existing))
+                });
+                let ctx = MkKCtx {
+                    kCount: cell 0,
+                    kCurrentFn: cell "",
+                    kLocalEnv: cell Nil,
+                    kLocalDirect: cell Nil,
+                    kPolyLifted: cell Nil,
+                    kLocalRenames: cell Nil,
+                    kGlobalFns: mapWithCapacity(nDefs),
+                    kAllFnNames: vecNew(),
+                    kGlobalValsRev: cell Nil,
+                    kGlobalValSet: globalValSet,
+                    kExterns: mapNew(),
+                    kExternNamesRev: cell Nil,
+                    kTopDirect: mapWithCapacity(nDefs),
+                    kLiftedClosures: mapNew(),
+                    kLiftedFnSet: mapWithCapacity(if (nDefs > 64) nDefs / 2 else 16),
+                    kAdtReg: inf.adtReg,
+                    kAdtNames: inf.adtNames,
+                    kCtorMap: ctorMap,
+                    kConceptReg: inf.conceptReg,
+                    kInstanceReg: inf.instanceReg,
+                    kSyms: kSyms,
+                    kInstanceByConcept: kInstanceByConcept,
+                    kConceptMethods: inf.conceptMethods,
+                    kContractMode: ContractErase,
+                    kVerifiedFns: mapNew(),
+                    kOrigFnNames: mapWithCapacity(nDefs),
+                    kInstantiatedPoly: mapNew(),
+                    kUnseededPolyRev: cell Nil,
+                    kErr: cell None,
+                };
+                let zsp = MkSpan { fileId: 0, start: 0, end: 0 };
+                let dummyBody = MkTerm { tspan: zsp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
+                forEach(inf.defs, (d: Def) -> match d.item {
+                    ItForm(_) ->
+                        if (!mapContains(globalValSet, d.ident)) {
+                            mapInsert(ctx.kTopDirect, d.ident, d.ident)
+                        },
+                    ItExtern(linkName, scm, noAlloc, isFnPtr) -> {
+                        let isStdlibExt = match diagGetFile(d.dpos.fileId) {
+                            Some(sf) -> sf.sfIsBuiltinStdlib,
+                            None -> false,
+                        };
+                        mapInsert(ctx.kTopDirect, d.ident, d.ident);
+                        mapInsert(ctx.kExterns, d.ident, MkExternDef {
+                            extName: d.ident,
+                            extLink: linkName,
+                            extTy: schemeBody(scm),
+                            extNoAlloc: noAlloc,
+                            extIsFnPtr: isFnPtr,
+                            extIsStdlib: isStdlibExt,
+                        });
+                        ctx.kExternNamesRev <- Cons(d.ident, @ctx.kExternNamesRev)
+                    },
+                    _ -> (),
+                });
+                let hasDirtyPolyConc = cell false;
+                forEach(inf.defs, (d: Def) -> match d.item {
+                    ItForm(f) if (!mapContains(globalValSet, d.ident)) -> {
+                        if (mapContains(dirtyFids, d.dpos.fileId)) {
+                            let isPolyDirty = match schemeTypeParams(f.ty) {
+                                Nil -> !isTypeConcrete(schemeBody(f.ty)),
+                                _ -> true,
+                            };
+                            if (isPolyDirty) {
+                                let fc = cell false;
+                                formHasConcSinkScan(f, Nil, fc);
+                                if (@fc) { hasDirtyPolyConc <- true }
+                            };
+                            ctx.kCurrentFn <- d.ident;
+                            ctx.kCount <- 0;
+                            match f.node {
+                                ExAbs(ps, _, bd) -> {
+                                    let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
+                                    let _ = defineFn(ctx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
+                                    ()
+                                },
+                                ExVar(targetNm) if (isPolyFnAliasForm(f)) ->
+                                    lowerPolyFnAliasDef(ctx, d, f, targetNm),
+                                _ -> (),
+                            }
+                        } else if (!mapContains(ctx.kGlobalFns, d.ident)) {
+                            let stubPs = match schemeBody(f.ty) {
+                                TyArr(_, pTys, _) -> {
+                                    let (ps, _) = mkEtaParamsAndArgs(d.dpos, ".p", pTys);
+                                    ps
+                                },
+                                _ -> Nil,
+                            };
+                            mapInsert(ctx.kGlobalFns, d.ident, MkFunDef {
+                                fnName: d.ident,
+                                fnSpan: d.dpos,
+                                fnScm: f.ty,
+                                fnParams: stubPs,
+                                fnFvs: Nil,
+                                fnBody: dummyBody,
+                            })
+                        }
+                    },
+                    _ -> (),
+                });
+                if (@hasDirtyPolyConc) DirtyConcFallback
+                else match @ctx.kErr {
+                    Some(emsg) -> DirtyConcErr(emsg),
+                    None -> {
+                        let dirtyPreMonoFns: Map String Bool = mapNew();
+                        forEach(ctx.kAllFnNames, fnm -> mapInsert(dirtyPreMonoFns, fnm, true));
+                        let (concreteFns0, concreteNames0, concreteGlobals0) = runMonomorphizationWorklist(ctx);
+                        match @ctx.kErr {
+                            Some(emsg2) -> DirtyConcErr(emsg2),
+                            None -> {
+                                let (concreteFns, concreteNames1, _) = lowerContractsInProgramFns(ctx, concreteFns0, concreteNames0, concreteGlobals0, ctx.kExterns, ContractErase);
+                                match @ctx.kErr {
+                                    Some(emsg3) -> DirtyConcErr(emsg3),
+                                    None -> {
+                                        let dirtyConcFnSet: Map String Bool = mapNew();
+                                        forEach(concreteNames1, fnm ->
+                                            forEach(mapGet(concreteFns, fnm), (fd: FunDef) -> {
+                                                let isDirtyFn =
+                                                    mapContains(dirtyPreMonoFns, fnm)
+                                                    || mapContains(dirtyFids, fd.fnSpan.fileId)
+                                                    || match mapGet(ctx.kOrigFnNames, fnm) {
+                                                        Some(orig) -> mapContains(dirtyPreMonoFns, orig),
+                                                        None -> false,
+                                                    };
+                                                if (isDirtyFn) mapInsert(dirtyConcFnSet, fnm, true)
+                                            })
+                                        );
+                                        let snapNonSendFns: Map String (String, String) = mapNew();
+                                        forEach(snapNonSendFnsList, ((fnm, gn, gty)) -> mapInsert(snapNonSendFns, fnm, (gn, gty)));
+                                        let snapPolyMayNonSend: Map String Bool = mapNew();
+                                        forEach(snapPolyMayNonSendList, fnm -> mapInsert(snapPolyMayNonSend, fnm, true));
+                                        let snapConcReachable: Map String Bool = mapNew();
+                                        forEach(snapConcReachableList, fnm -> mapInsert(snapConcReachable, fnm, true));
+
+                                        let needFallback = cell false;
+                                        let dir1Err: Cell (Option String) = cell None;
+                                        let _ = any(concreteNames1, fnm ->
+                                            if (!mapContains(dirtyConcFnSet, fnm)) false
+                                            else match mapGet(concreteFns, fnm) {
+                                                Some(fd) -> {
+                                                    let closures: Map String ClosureSpec = mapNew();
+                                                    let aliases: Map String String = mapNew();
+                                                    ccCollectLocalClosures(fd.fnBody, closures, aliases);
+                                                    dirtyConcCallsWalk(
+                                                        fd.fnBody, closures, aliases, concreteFns, dirtyConcFnSet,
+                                                        allGlobalTys, inf.adtReg, ctx.kExterns, ctx.kOrigFnNames,
+                                                        untouchedRootFns, snapHasConcSummary, snapNonSendFns,
+                                                        snapPolyMayNonSend, snapConcReachable, dir1Err, needFallback
+                                                    )
+                                                },
+                                                None -> false,
+                                            }
+                                        );
+                                        if (@needFallback) DirtyConcFallback
+                                        else {
+                                            if (snapHasConcSummary) {
+                                                forEach(concreteNames1, fnm -> if (!@needFallback && mapContains(dirtyConcFnSet, fnm) && !strContains(fnm, ".inner.closure.")) {
+                                                    let orig = match mapGet(ctx.kOrigFnNames, fnm) { Some(o) -> o, None -> fnm };
+                                                    if (mapContains(snapConcReachable, fnm) || mapContains(snapConcReachable, orig)) {
+                                                        forEach(mapGet(concreteFns, fnm), (fd: FunDef) -> {
+                                                            let vis: Map String Bool = mapNew();
+                                                            mapInsert(vis, fnm, true);
+                                                            let found2: Cell (Option (String, String)) = cell None;
+                                                            let hit2 = dirtyFindNonSendGlobalVisit(
+                                                                fd.fnBody, concreteFns, dirtyConcFnSet, allGlobalTys, inf.adtReg,
+                                                                ctx.kExterns, ctx.kOrigFnNames, snapHasConcSummary,
+                                                                snapNonSendFns, snapPolyMayNonSend, vis, found2, needFallback
+                                                            );
+                                                            if (hit2) { needFallback <- true }
+                                                        })
+                                                    }
+                                                })
+                                            };
+                                            if (@needFallback) DirtyConcFallback
+                                            else match @dir1Err {
+                                                Some(e) -> DirtyConcErr(e),
+                                                None -> {
+                                                    let dirtyNsRev: Cell (List (String, String, String)) = cell Nil;
+                                                    let dirtyPolyRev: Cell (List String) = cell Nil;
+                                                    let dirtyConcMap: Map String Bool = mapNew();
+                                                    let concWl: Vec String = vecNew();
+                                                    let markDirtyConc = (nm: String) -> if (!mapContains(dirtyConcMap, nm)) {
+                                                        mapInsert(dirtyConcMap, nm, true);
+                                                        vecPush(concWl, nm);
+                                                        forEach(mapGet(ctx.kOrigFnNames, nm), orig -> mapInsert(dirtyConcMap, orig, true))
+                                                    };
+                                                    let nonSendGlobs: Map String (String, Type) = mapNew();
+                                                    forEach(vecToList(mapKeys(allGlobalTys)), gn ->
+                                                        forEach(mapGet(allGlobalTys, gn), gty ->
+                                                            if (!isConcreteTypeSend(inf.adtReg, gty)) mapInsert(nonSendGlobs, gn, (gn, gty))
+                                                        )
+                                                    );
+                                                    forEach(concreteNames1, fnm -> if (mapContains(dirtyConcFnSet, fnm)) {
+                                                        forEach(mapGet(concreteFns, fnm), (fd: FunDef) -> {
+                                                            let vis: Map String Bool = mapNew();
+                                                            mapInsert(vis, fnm, true);
+                                                            let found3: Cell (Option (String, String)) = cell None;
+                                                            let fb3 = cell false;
+                                                            let hit3 = dirtyFindNonSendGlobalVisit(
+                                                                fd.fnBody, concreteFns, dirtyConcFnSet, allGlobalTys, inf.adtReg,
+                                                                ctx.kExterns, ctx.kOrigFnNames, snapHasConcSummary,
+                                                                snapNonSendFns, snapPolyMayNonSend, vis, found3, fb3
+                                                            );
+                                                            if (hit3 && !@fb3) {
+                                                                forEach(@found3, ((gn, gtyStr)) -> dirtyNsRev <- Cons((fnm, gn, gtyStr), @dirtyNsRev))
+                                                            };
+                                                            let closures: Map String ClosureSpec = mapNew();
+                                                            let aliases: Map String String = mapNew();
+                                                            ccCollectLocalClosures(fd.fnBody, closures, aliases);
+                                                            let entriesRev = cell Nil;
+                                                            ccCollectSpawnEntriesInTerm(fd.fnBody, closures, aliases, entriesRev);
+                                                            forEach(@entriesRev, ent -> markDirtyConc(ent))
+                                                        })
+                                                    });
+                                                    let cHead = cell 0;
+                                                    let emptyNs: Map String (String, Type) = mapNew();
+                                                    while (@cHead < vecLen(concWl)) {
+                                                        let cur = vecGetOr(concWl, @cHead, "");
+                                                        cHead <- @cHead + 1;
+                                                        if (mapContains(dirtyConcFnSet, cur)) {
+                                                            forEach(mapGet(concreteFns, cur), (fd: FunDef) -> {
+                                                                let dG = cell false;
+                                                                let dC = cell false;
+                                                                let csRev = cell Nil;
+                                                                ccCollectDirectTermRefs(fd.fnBody, emptyNs, ctx.kConceptMethods, dG, dC, csRev);
+                                                                forEach(@csRev, callee -> if (mapContains(concreteFns, callee)) markDirtyConc(callee))
+                                                            })
+                                                        }
+                                                    };
+                                                    forEach(vecToList(mapKeys(dirtyPreMonoFns)), fnm ->
+                                                        forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> {
+                                                            let isPoly = match schemeTypeParams(fd.fnScm) {
+                                                                Nil -> !isTypeConcrete(schemeBody(fd.fnScm)),
+                                                                _ -> true,
+                                                            };
+                                                            if (isPoly) {
+                                                                let dG = cell false;
+                                                                let dC = cell false;
+                                                                let csRev = cell Nil;
+                                                                ccCollectDirectTermRefs(fd.fnBody, nonSendGlobs, ctx.kConceptMethods, dG, dC, csRev);
+                                                                let callsBad = any(@csRev, c -> {
+                                                                    let cOrig = match mapGet(ctx.kOrigFnNames, c) { Some(o) -> o, None -> c };
+                                                                    mapContains(snapNonSendFns, c) || mapContains(snapPolyMayNonSend, c) || mapContains(snapPolyMayNonSend, cOrig)
+                                                                });
+                                                                if (@dG || @dC || callsBad) {
+                                                                    dirtyPolyRev <- Cons(fnm, @dirtyPolyRev)
+                                                                }
+                                                            }
+                                                        })
+                                                    );
+                                                    DirtyConcOk(listRev(@dirtyNsRev), sortUniqueStrings(@dirtyPolyRev), sortUniqueStrings(vecToList(mapKeys(dirtyConcMap))))
+                                                },
+                                            }
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    },
+                }
             },
     }
 }

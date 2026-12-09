@@ -32715,5 +32715,318 @@ fi
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
 PASS=$((PASS + 1))
 
+# 102. P7.3 Incremental `.sdri` Red-Light Fast-Path, `concSink` Unlock, and Reverse-Dependency BFS Cascade
+T101_ROOT="$TMP_DIR/t101_p73_sdri"
+rm -rf "$T101_ROOT"
+mkdir -p "$T101_ROOT/p1/src" "$T101_ROOT/p1_warn/src" "$T101_ROOT/p2/src" "$T101_ROOT/p3/src" "$T101_ROOT/home" "$T101_ROOT/cache"
+ABS_SIDRA_101="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+
+# 101a. Red-light local syntax error & local type error fast-path + --json parity + cache preservation
+cat > "$T101_ROOT/p1/sidra.toml" << 'EOF'
+name = "p73_red"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T101_ROOT/p1/src/base.sdr" << 'EOF'
+pub def addOne(x: Int): Int = x + 1
+EOF
+cat > "$T101_ROOT/p1/src/worker.sdr" << 'EOF'
+use base.addOne
+pub def work(x: Int): Int = addOne(x) * 2
+EOF
+cat > "$T101_ROOT/p1/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use worker.work
+def main(): Void = printLn(intToStr(work(10)))
+EOF
+
+(cd "$T101_ROOT/p1" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check >/dev/null 2>&1)
+
+# Local syntax error must hit `check=sdri_err` and match `--no-cache` (text & --json)
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("pub def work(x: Int): Int =", "pub def work(x: Int: Int ="))' "$T101_ROOT/p1/src/worker.sdr"
+set +e
+T101_SYN_W="$(cd "$T101_ROOT/p1" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1)"
+T101_SYN_RC=$?
+T101_SYN_C="$(cd "$T101_ROOT/p1" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1)"
+T101_SYN_CRC=$?
+set -e
+T101_SYN_STATS="$(cd "$T101_ROOT/p1" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null || true)"
+if [ "$T101_SYN_RC" -eq 0 ] || [ "$T101_SYN_RC" -ne "$T101_SYN_CRC" ] || [ "$T101_SYN_W" != "$T101_SYN_C" ]; then
+    echo "FAIL [p73_red_syntax_parity]: rc=$T101_SYN_RC vs $T101_SYN_CRC" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$T101_SYN_STATS" | grep -q "check=sdri_err"; then
+    echo "FAIL [p73_red_syntax_fast]: expected check=sdri_err, got: $T101_SYN_STATS" >&2
+    exit 1
+fi
+T101_SYN_JW="$(cd "$T101_ROOT/p1" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --json 2>/dev/null || true)"
+T101_SYN_JC="$(cd "$T101_ROOT/p1" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache --json 2>/dev/null || true)"
+assert_eq "p73_red_syntax_json_parity" "$T101_SYN_JC" "$T101_SYN_JW"
+
+# Local type error must hit `check=sdri_err` and match `--no-cache` (text & --json)
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("pub def work(x: Int: Int = addOne(x) * 2", "pub def work(x: Int): Int = \"bad\""))' "$T101_ROOT/p1/src/worker.sdr"
+set +e
+T101_TYP_W="$(cd "$T101_ROOT/p1" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1)"
+T101_TYP_RC=$?
+T101_TYP_C="$(cd "$T101_ROOT/p1" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1)"
+T101_TYP_CRC=$?
+set -e
+T101_TYP_STATS="$(cd "$T101_ROOT/p1" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null || true)"
+if [ "$T101_TYP_RC" -eq 0 ] || [ "$T101_TYP_RC" -ne "$T101_TYP_CRC" ] || [ "$T101_TYP_W" != "$T101_TYP_C" ]; then
+    echo "FAIL [p73_red_type_parity]: rc=$T101_TYP_RC vs $T101_TYP_CRC" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$T101_TYP_STATS" | grep -q "check=sdri_err"; then
+    echo "FAIL [p73_red_type_fast]: expected check=sdri_err, got: $T101_TYP_STATS" >&2
+    exit 1
+fi
+T101_TYP_JW="$(cd "$T101_ROOT/p1" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --json 2>/dev/null || true)"
+T101_TYP_JC="$(cd "$T101_ROOT/p1" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache --json 2>/dev/null || true)"
+assert_eq "p73_red_type_json_parity" "$T101_TYP_JC" "$T101_TYP_JW"
+
+# Fix error -> `.sdri` snapshot must STILL be intact and hit `check=sdri_hit`
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("pub def work(x: Int): Int = \"bad\"", "pub def work(x: Int): Int = addOne(x) * 3"))' "$T101_ROOT/p1/src/worker.sdr"
+T101_FIX_STATS="$(cd "$T101_ROOT/p1" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null)"
+if ! printf '%s\n' "$T101_FIX_STATS" | grep -q "check=sdri_hit dirty_mods=1 "; then
+    echo "FAIL [p73_red_fix_sdri_hit]: expected check=sdri_hit after fixing red error, got: $T101_FIX_STATS" >&2
+    exit 1
+fi
+
+# Clean module with warning: syntax error still hits `sdri_err` (0 warnings), type error preserves clean-module warning parity
+cat > "$T101_ROOT/p1_warn/sidra.toml" << 'EOF'
+name = "p73_red_warn"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T101_ROOT/p1_warn/src/clean_w.sdr" << 'EOF'
+pub def cw(x: Int): Int = i64ToInt(intToI64(x)) + 1
+EOF
+cat > "$T101_ROOT/p1_warn/src/body.sdr" << 'EOF'
+use clean_w.cw
+pub def runBody(x: Int): Int = cw(x) + 2
+EOF
+cat > "$T101_ROOT/p1_warn/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use body.runBody
+def main(): Void = printLn(intToStr(runBody(3)))
+EOF
+(cd "$T101_ROOT/p1_warn" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check >/dev/null 2>&1)
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("pub def runBody(x: Int): Int =", "pub def runBody(x: Int: Int ="))' "$T101_ROOT/p1_warn/src/body.sdr"
+T101_WSYN_STATS="$(cd "$T101_ROOT/p1_warn" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null || true)"
+if ! printf '%s\n' "$T101_WSYN_STATS" | grep -q "check=sdri_err"; then
+    echo "FAIL [p73_warn_syntax_sdri_err]: expected check=sdri_err, got: $T101_WSYN_STATS" >&2
+    exit 1
+fi
+T101_WSYN_W="$(cd "$T101_ROOT/p1_warn" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1 || true)"
+T101_WSYN_C="$(cd "$T101_ROOT/p1_warn" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1 || true)"
+assert_eq "p73_warn_syntax_parity" "$T101_WSYN_C" "$T101_WSYN_W"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("pub def runBody(x: Int: Int = cw(x) + 2", "pub def runBody(x: Int): Int = \"bad\""))' "$T101_ROOT/p1_warn/src/body.sdr"
+T101_WTYP_W="$(cd "$T101_ROOT/p1_warn" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1 || true)"
+T101_WTYP_C="$(cd "$T101_ROOT/p1_warn" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1 || true)"
+assert_eq "p73_warn_type_fallback_parity" "$T101_WTYP_C" "$T101_WTYP_W"
+
+# 101b. `concSink` (`parTabulate` / `spawn` / `chan`) `.sdri` hit + `!Send` capture & non-Send global soundness
+cat > "$T101_ROOT/p2/sidra.toml" << 'EOF'
+name = "p73_conc"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T101_ROOT/p2/src/helper_ok.sdr" << 'EOF'
+pub def compute(i: Int): Int = i + 10
+EOF
+cat > "$T101_ROOT/p2/src/helper_bad.sdr" << 'EOF'
+def gBad: Cell Int = cell 7
+pub def readBad(): Int = @gBad
+pub concept ReadState a {
+    def readS(x: a): Int
+}
+instance ReadState Int {
+    def readS(x: Int): Int = @gBad + x
+}
+EOF
+cat > "$T101_ROOT/p2/src/unrelated.sdr" << 'EOF'
+pub def uval(): Int = 42
+EOF
+cat > "$T101_ROOT/p2/src/conc_mod.sdr" << 'EOF'
+use std.conc.{spawn, await, chanUnbounded, chanSend, chanRecv, chanClose}
+use helper_ok.compute
+use helper_bad.{readBad, readS}
+pub def runConc(n: Int): Int = {
+    let ch = chanUnbounded();
+    let t = spawn(() -> {
+        let _ = chanSend(ch, n + 1);
+        chanClose(ch);
+        0
+    });
+    let arr = parTabulate(2, (i: Int) -> compute(i));
+    let _ = await(t);
+    let _ = chanRecv(ch);
+    immArrayGet(arr, 0) + immArrayGet(arr, 1)
+}
+pub def touchUnusedBad(): Int = readBad() + readS(1)
+EOF
+cat > "$T101_ROOT/p2/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use conc_mod.runConc
+use unrelated.uval
+def main(): Void = printLn(intToStr(runConc(3) + uval()))
+EOF
+
+(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check >/dev/null 2>&1)
+# Valid body edit in `conc_mod.sdr` must hit `check=sdri_hit`
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("compute(i)", "compute(i) + 1"))' "$T101_ROOT/p2/src/conc_mod.sdr"
+T101_CONC_OK="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null)"
+if ! printf '%s\n' "$T101_CONC_OK" | grep -q "check=sdri_hit dirty_mods=1 "; then
+    echo "FAIL [p73_conc_sdri_hit]: expected check=sdri_hit on concSink module, got: $T101_CONC_OK" >&2
+    exit 1
+fi
+# Invalid !Send capture inside `parTabulate` must hit `check=sdri_err` and match `--no-cache`
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("let arr = parTabulate(2, (i: Int) -> compute(i) + 1);", "let loc = cell 1;\n    let arr = parTabulate(2, (i: Int) -> @loc + compute(i));"))' "$T101_ROOT/p2/src/conc_mod.sdr"
+T101_CONC_CAP_W="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1 || true)"
+T101_CONC_CAP_C="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1 || true)"
+assert_eq "p73_conc_capture_nonsend_parity" "$T101_CONC_CAP_C" "$T101_CONC_CAP_W"
+T101_CONC_CAP_ST="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null || true)"
+if ! printf '%s\n' "$T101_CONC_CAP_ST" | grep -q "check=sdri_err"; then
+    echo "FAIL [p73_conc_capture_sdri_err]: expected check=sdri_err, got: $T101_CONC_CAP_ST" >&2
+    exit 1
+fi
+# Invalid non-Send global via untouched `helper_bad.readBad()` must hit `check=sdri_err` and match `--no-cache`
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("let loc = cell 1;\n    let arr = parTabulate(2, (i: Int) -> @loc + compute(i));", "let arr = parTabulate(2, (i: Int) -> readBad() + i);"))' "$T101_ROOT/p2/src/conc_mod.sdr"
+T101_CONC_GLB_W="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1 || true)"
+T101_CONC_GLB_C="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1 || true)"
+assert_eq "p73_conc_global_nonsend_parity" "$T101_CONC_GLB_C" "$T101_CONC_GLB_W"
+# Invalid non-Send global via concept method `helper_bad.readS(i)` must hit Core `verifyConcurrentClosures` on `.sdri` (`check=sdri_err`) and match `--no-cache`
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("readBad() + i", "readS(i)"))' "$T101_ROOT/p2/src/conc_mod.sdr"
+T101_CONC_CLS_W="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1 || true)"
+T101_CONC_CLS_C="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1 || true)"
+assert_eq "p73_conc_concept_global_nonsend_parity" "$T101_CONC_CLS_C" "$T101_CONC_CLS_W"
+if ! printf '%s\n' "$T101_CONC_CLS_W" | grep -q "Concurrent closure accesses non-Send global"; then
+    echo "FAIL [p73_conc_global_diag]: expected non-Send global error, got: $T101_CONC_CLS_W" >&2
+    exit 1
+fi
+T101_CONC_CLS_ST="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null || true)"
+if ! printf '%s\n' "$T101_CONC_CLS_ST" | grep -q "check=sdri_err"; then
+    echo "FAIL [p73_conc_concept_sdri_err]: expected check=sdri_err, got: $T101_CONC_CLS_ST" >&2
+    exit 1
+fi
+# Revert `conc_mod.sdr` back to valid -> `sdri_hit`
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("readS(i)", "compute(i) + 2"))' "$T101_ROOT/p2/src/conc_mod.sdr"
+T101_CONC_REC="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null)"
+if ! printf '%s\n' "$T101_CONC_REC" | grep -q "check=sdri_hit"; then
+    echo "FAIL [p73_conc_recover_hit]: expected check=sdri_hit, got: $T101_CONC_REC" >&2
+    exit 1
+fi
+# Direction (ii): editing non-conc `helper_ok.compute` (reached from untouched `conc_mod`) to access a non-Send global MUST be rejected!
+cat > "$T101_ROOT/p2/src/helper_ok.sdr" << 'EOF'
+def gLeak: Cell Int = cell 9
+pub def compute(i: Int): Int = i + @gLeak
+EOF
+set +e
+T101_DIR2_W="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1)"
+T101_DIR2_RC=$?
+T101_DIR2_C="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1)"
+T101_DIR2_CRC=$?
+set -e
+if [ "$T101_DIR2_RC" -eq 0 ] || [ "$T101_DIR2_RC" -ne "$T101_DIR2_CRC" ] || [ "$T101_DIR2_W" != "$T101_DIR2_C" ]; then
+    echo "FAIL [p73_conc_dir2_soundness]: rc=$T101_DIR2_RC vs $T101_DIR2_CRC" >&2
+    exit 1
+fi
+
+# 101c. Interface change reverse-dependency BFS cascade (pub def sig, new pub def + re-export, caller error)
+cat > "$T101_ROOT/p3/sidra.toml" << 'EOF'
+name = "p73_bfs"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$T101_ROOT/p3/src/leaf_base.sdr" << 'EOF'
+pub def calc(x: Int): Int = x + 1
+EOF
+cat > "$T101_ROOT/p3/src/mid_reexport.sdr" << 'EOF'
+pub use leaf_base.*
+pub def midWrap(x: Int): Int = calc(x) + 10
+EOF
+cat > "$T101_ROOT/p3/src/top_consumer.sdr" << 'EOF'
+use mid_reexport.{calc, midWrap}
+pub def runTop(x: Int): Int = calc(x) + midWrap(x)
+EOF
+cat > "$T101_ROOT/p3/src/branch_a.sdr" << 'EOF'
+pub def ba(x: Int): Int = x * 2
+EOF
+cat > "$T101_ROOT/p3/src/branch_b.sdr" << 'EOF'
+use branch_a.ba
+pub def bb(x: Int): Int = ba(x) + 3
+EOF
+cat > "$T101_ROOT/p3/src/branch_c.sdr" << 'EOF'
+use branch_b.bb
+pub def bc(x: Int): Int = bb(x) + 4
+EOF
+cat > "$T101_ROOT/p3/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use top_consumer.runTop
+use branch_c.bc
+def main(): Void = printLn(intToStr(runTop(1) + bc(2)))
+EOF
+
+(cd "$T101_ROOT/p3" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check >/dev/null 2>&1)
+# Add a new `pub def` in `leaf_base.sdr` -> cascades `leaf_base -> mid_reexport -> top_consumer -> main`, skips `branch_{a,b,c}`!
+cat > "$T101_ROOT/p3/src/leaf_base.sdr" << 'EOF'
+pub def calc(x: Int): Int = x + 1
+pub def extraAdd(x: Int): Int = x + 5
+EOF
+T101_BFS_ADD="$(cd "$T101_ROOT/p3" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null)"
+if ! printf '%s\n' "$T101_BFS_ADD" | grep -q "check=sdri_hit dirty_mods=1 "; then
+    echo "FAIL [p73_bfs_add_pub]: expected check=sdri_hit, got: $T101_BFS_ADD" >&2
+    exit 1
+fi
+# Subsequent edit in `top_consumer.sdr` using `mid_reexport.extraAdd` must succeed via refreshed `smExports`!
+cat > "$T101_ROOT/p3/src/top_consumer.sdr" << 'EOF'
+use mid_reexport.{calc, midWrap, extraAdd}
+pub def runTop(x: Int): Int = calc(x) + midWrap(x) + extraAdd(x)
+EOF
+T101_BFS_USE="$(cd "$T101_ROOT/p3" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null)"
+if ! printf '%s\n' "$T101_BFS_USE" | grep -q "check=sdri_hit dirty_mods=1 "; then
+    echo "FAIL [p73_bfs_use_new_pub]: expected check=sdri_hit, got: $T101_BFS_USE" >&2
+    exit 1
+fi
+# Break `leaf_base.calc` return type (`Int -> String`) -> must cascade, hit `sdri_err` in `mid_reexport`/`top_consumer`, and match `--no-cache`!
+cat > "$T101_ROOT/p3/src/leaf_base.sdr" << 'EOF'
+pub def calc(x: Int): String = "broken"
+pub def extraAdd(x: Int): Int = x + 5
+EOF
+set +e
+T101_BFS_ERR_W="$(cd "$T101_ROOT/p3" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1)"
+T101_BFS_ERR_RC=$?
+T101_BFS_ERR_C="$(cd "$T101_ROOT/p3" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1)"
+T101_BFS_ERR_CRC=$?
+set -e
+if [ "$T101_BFS_ERR_RC" -eq 0 ] || [ "$T101_BFS_ERR_RC" -ne "$T101_BFS_ERR_CRC" ] || [ "$T101_BFS_ERR_W" != "$T101_BFS_ERR_C" ]; then
+    echo "FAIL [p73_bfs_caller_err_parity]: rc=$T101_BFS_ERR_RC vs $T101_BFS_ERR_CRC" >&2
+    exit 1
+fi
+T101_BFS_ERR_ST="$(cd "$T101_ROOT/p3" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null || true)"
+if ! printf '%s\n' "$T101_BFS_ERR_ST" | grep -q "check=sdri_err"; then
+    echo "FAIL [p73_bfs_caller_err_fast]: expected check=sdri_err, got: $T101_BFS_ERR_ST" >&2
+    exit 1
+fi
+# Fix `leaf_base.calc` back to `Int` (with a new pub interface) -> `check=sdri_hit` and subsequent 0-edit `check=hit`
+cat > "$T101_ROOT/p3/src/leaf_base.sdr" << 'EOF'
+pub def calc(x: Int): Int = x + 2
+pub def extraAdd(x: Int): Int = x + 5
+pub def extraTwo(x: Int): Int = x + 6
+EOF
+T101_BFS_FIX="$(cd "$T101_ROOT/p3" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null)"
+if ! printf '%s\n' "$T101_BFS_FIX" | grep -q "check=sdri_hit dirty_mods=1 "; then
+    echo "FAIL [p73_bfs_fix_hit]: expected check=sdri_hit, got: $T101_BFS_FIX" >&2
+    exit 1
+fi
+T101_BFS_WARM0="$(cd "$T101_ROOT/p3" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null)"
+if ! printf '%s\n' "$T101_BFS_WARM0" | grep -q "check=hit"; then
+    echo "FAIL [p73_bfs_warm0_hit]: expected check=hit, got: $T101_BFS_WARM0" >&2
+    exit 1
+fi
+
+echo "PASS [p73_sdri_red_conc_bfs]: .sdri red-light fast-path, concSink incremental check & reverse-dep BFS cascade verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
