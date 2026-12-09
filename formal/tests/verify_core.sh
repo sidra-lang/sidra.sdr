@@ -589,7 +589,7 @@ tree_scope = '    (scope "choosePayload" "root" "Tree" scanned (node 0 0 0) (nod
 assert scope in core and tree_scope in scanned
 assert re.search(r'\(scope "guarded" "__sdr_region\$[0-9]+\$guardedValues" "Chain" noscan ', core)
 assert re.search(r'\(scope "make.inner.closure[^"]+" "[^"]*capturedValues" "Chain" noscan ', core)
-assert '(let "__glob$globalChain" (apply-dir "build"' in core
+assert ('(let "__glob$globalChain" (apply-dir "build"' in core or '(let "__glob$globalChain" (make-data "Chain"' in core) and '(let "__glob$globalChain" (apply-dir "$gs$region$' not in core
 assert re.search(r'\(scope "scanWidth" "entries" "Scanned" scanned .*\(node 1 2 1\)', core)
 assert re.search(r'\(callee "\$gs\$region\$[0-9]+\$buildList" "List_String" scanned ', scanned)
 

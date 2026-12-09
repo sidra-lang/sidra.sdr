@@ -33906,7 +33906,11 @@ PASS=$((PASS + 1))
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_7_adt_reuse.sh
 PASS=$((PASS + 1))
 
-# 115. P8.4 Contract & Refinement Propagation Beyond Bounds
+# 115. P8.6 Restricted CTFE & .rodata Static Data Baking
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_6_ctfe_rodata.sh
+PASS=$((PASS + 1))
+
+# 116. P8.4 Contract & Refinement Propagation Beyond Bounds
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_4_refinement_elide.sh
 PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
