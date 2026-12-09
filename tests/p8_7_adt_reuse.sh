@@ -346,6 +346,11 @@ data PolyVar {
     PvZero,
 }
 
+data BoxedSum {
+    BsA(Int, Int, Int, Int, Int, String),
+    BsB(Int, Int, Int, Int, Int, String),
+}
+
 def gBoxCell: Cell (Option BigBox) = cell None
 
 def mkBox(a: Int, b: Int, tag: String): BigBox = BigBox {
@@ -449,6 +454,95 @@ def testMismatchedLayouts(): String = {
     @acc
 }
 
+// 2g (P0-1): Scenario B snapshot captured by closure MUST disqualify cell reuse
+def testSnapCapturedInClosure(): String = {
+    let st = cell BigBox { bbA: 1, bbB: 2, bbC: 3, bbD: 4, bbE: 5, bbF: 6, bbG: 7, bbH: 8, bbTag: "snap0" };
+    let snap = @st;
+    let f = () -> sumBox(snap);
+    st <- BigBox { bbA: 9, bbB: 9, bbC: 9, bbD: 9, bbE: 9, bbF: 9, bbG: 9, bbH: 9, bbTag: "snap9" };
+    f() + "/" + sumBox(@st)
+}
+
+// 2h (P0-2): Guarded match writing `st <- ...` MUST NOT overwrite scrutVal read by later arms
+def testGuardedMatchCellSet(): String = {
+    let falseFlag = cell false;
+    let st1 = cell BigBox { bbA: 1, bbB: 2, bbC: 3, bbD: 4, bbE: 5, bbF: 6, bbG: 7, bbH: 8, bbTag: "g1" };
+    let r1 = match @st1 {
+        BigBox { bbA: a, bbB: _, bbC: _, bbD: _, bbE: _, bbF: _, bbG: _, bbH: _, bbTag: t }
+            if ({ st1 <- BigBox { bbA: 99, bbB: 99, bbC: 0, bbD: 0, bbE: 0, bbF: 0, bbG: 0, bbH: 0, bbTag: "bad1" }; @falseFlag }) ->
+            t + ":" + intToStr(a),
+        BigBox { bbA: a, bbB: b, bbC: _, bbD: _, bbE: _, bbF: _, bbG: _, bbH: _, bbTag: t } ->
+            intToStr(a) + ":" + intToStr(b) + ":" + t,
+    };
+    let st2 = cell BigBox { bbA: 3, bbB: 4, bbC: 5, bbD: 6, bbE: 7, bbF: 8, bbG: 9, bbH: 10, bbTag: "g2" };
+    let snap2 = @st2;
+    let r2 = match snap2 {
+        BigBox { bbA: a, bbB: _, bbC: _, bbD: _, bbE: _, bbF: _, bbG: _, bbH: _, bbTag: t }
+            if ({ st2 <- BigBox { bbA: 88, bbB: 88, bbC: 0, bbD: 0, bbE: 0, bbF: 0, bbG: 0, bbH: 0, bbTag: "bad2" }; @falseFlag }) ->
+            t + ":" + intToStr(a),
+        BigBox { bbA: a, bbB: b, bbC: _, bbD: _, bbE: _, bbF: _, bbG: _, bbH: _, bbTag: t } ->
+            intToStr(a) + ":" + intToStr(b) + ":" + t,
+    };
+    r1 + "/" + r2
+}
+
+// 2h2 (P0-2 multi-variant sequential match fallback): nested literal pattern + guard writing `st <- ...`
+// leaves post-guard match reading the original scrutinee; MUST disable reuse in-place.
+def testGuardedMultiVariantCellSet(): String = {
+    let falseFlag = cell false;
+    let st1 = cell BsA(1, 2, 3, 4, 5, "ok1");
+    let r1 = match @st1 {
+        BsA(1, a, _, _, _, _)
+            if ({ st1 <- BsB(99, 99, 99, 99, 99, "bad1"); @falseFlag }) -> "hitA:" + intToStr(a),
+        BsA(a, b, _, _, _, s) -> "fallA:" + intToStr(a) + ":" + intToStr(b) + ":" + s,
+        other -> "other1",
+    };
+    let st2 = cell BsA(3, 4, 5, 6, 7, "ok2");
+    let snap2 = @st2;
+    let r2 = match snap2 {
+        BsA(3, a, _, _, _, _)
+            if ({ st2 <- BsB(88, 88, 88, 88, 88, "bad2"); @falseFlag }) -> "hitA:" + intToStr(a),
+        BsA(a, b, _, _, _, s) -> "fallA:" + intToStr(a) + ":" + intToStr(b) + ":" + s,
+        other -> "other2",
+    };
+    r1 + "/" + r2
+}
+
+// 2i (P0-3): Inlined tiny helper producing identical (span, fp) across dead-arm & live-arm MUST NOT collide
+def mkCloneBox(x: Int, y: Int, t: String): BigBox = BigBox {
+    bbA: y + 10, bbB: x + 20, bbC: 3, bbD: 4, bbE: 5, bbF: 6, bbG: 7, bbH: 8, bbTag: t + "!"
+}
+
+def testInlineCloneCollisionOnce(flag: Int): String = {
+    let b = if ((flag & 1) == 0) {
+        BigBox {
+            bbA: 1, bbB: 2, bbC: 3, bbD: 4, bbE: 5, bbF: 6, bbG: 7, bbH: 8,
+            bbTag: "cl" + intToStr(flag),
+        }
+    } else {
+        BigBox {
+            bbA: 1, bbB: 2, bbC: 3, bbD: 4, bbE: 5, bbF: 6, bbG: 7, bbH: 8,
+            bbTag: "cl" + intToStr(flag),
+        }
+    };
+    if (flag == 0) {
+        let out = match b {
+            BigBox { bbA: x, bbB: y, bbC: _, bbD: _, bbE: _, bbF: _, bbG: _, bbH: _, bbTag: t } ->
+                mkCloneBox(x, y, t),
+        };
+        sumBox(out)
+    } else {
+        let out = match b {
+            BigBox { bbA: x, bbB: y, bbC: _, bbD: _, bbE: _, bbF: _, bbG: _, bbH: _, bbTag: t } ->
+                mkCloneBox(x, y, t),
+        };
+        sumBox(b) + "+" + sumBox(out)
+    }
+}
+
+def testInlineCloneCollision(): String =
+    testInlineCloneCollisionOnce(0) + "/" + testInlineCloneCollisionOnce(1)
+
 def main(): Void = {
     printLn(
         testParamAlias() + "|"
@@ -456,7 +550,11 @@ def main(): Void = {
         + testEscapes() + "|"
         + testCellEscapeInLoop() + "|"
         + testCellSnapLiveAcrossSet() + "|"
-        + testMismatchedLayouts()
+        + testMismatchedLayouts() + "|"
+        + testSnapCapturedInClosure() + "|"
+        + testGuardedMatchCellSet() + "|"
+        + testGuardedMultiVariantCellSet() + "|"
+        + testInlineCloneCollision()
     )
 }
 EOF
@@ -469,17 +567,17 @@ verify_ir "$TMP_DIR/p87_adv.ll"
 ADV_O0="$("$TMP_DIR/p87_adv_o0$EXE_EXT")"
 ADV_O2="$("$TMP_DIR/p87_adv_o2$EXE_EXT")"
 assert_eq "p87_adv_o0_vs_o2" "$ADV_O0" "$ADV_O2"
-assert_eq "p87_adv_exact" "1:2:orig/12:21:orig!|10:20:x/20:10:z|3:4:esc/3:4:esc/3:4:esc/103:104:new|0:10:h0/1:20:h1/2:30:h2/3:40:h3|7:8:old/70:80:new|s0:s5,a49!:59:c!:81" "$ADV_O2"
+assert_eq "p87_adv_exact" "1:2:orig/12:21:orig!|10:20:x/20:10:z|3:4:esc/3:4:esc/3:4:esc/103:104:new|0:10:h0/1:20:h1/2:30:h2/3:40:h3|7:8:old/70:80:new|s0:s5,a49!:59:c!:81|1:2:snap0/9:9:snap9|1:2:g1/3:4:g2|fallA:1:2:ok1/fallA:3:4:ok2|12:21:cl0!/1:2:cl1+12:21:cl1!" "$ADV_O2"
 
 ADV_STRESS="$(SIDRA_GC_STRESS=1 SIDRA_GC_STRESS_MAJOR=1 "$TMP_DIR/p87_adv_o2$EXE_EXT")"
 assert_eq "p87_adv_gc_stress" "$ADV_O2" "$ADV_STRESS"
 
-# Verify IR of rebuildParam & flipMismatchedVariant STILL perform fresh allocation (never reuse!)
+# Verify IR of adversarial functions STILL perform fresh allocation (never reuse!)
 "$PYTHON" - "$TMP_DIR/p87_adv.ll" << 'PYEOF'
 import re, sys
 
 ir = open(sys.argv[1], encoding="utf-8").read()
-for fname in ["rebuildParam", "flipMismatchedVariant"]:
+for fname in ["rebuildParam", "flipMismatchedVariant", "testSnapCapturedInClosure", "testGuardedMultiVariantCellSet", "testInlineCloneCollisionOnce"]:
     m = re.search(r'(define [^\n]*@"?[^"\s(]*' + fname + r'[^"\s(]*"?\([^\n]*\{.*?\n\})', ir, re.S)
     assert m, f"{fname} not found in IR"
     fn_ir = m.group(1)
@@ -643,5 +741,54 @@ EOF
     "$ABS_SIDRA_BIN" -O2 --verified-opt --no-cache -o "$TMP_DIR/p87_vopt$EXE_EXT" "$TMP_DIR/p87_vopt.sdr"
     assert_eq "p87_verified_opt" "51" "$("$TMP_DIR/p87_vopt$EXE_EXT")"
 fi
+
+# 4f (P0-4): Shadowed user `cellNew` / `cellGet` / `cellSet` MUST NOT trigger Cell reuse
+cat > "$TMP_DIR/p87_shadow.sdr" << 'EOF'
+use std.str.intToStr
+
+data BigBox {
+    a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, tag: String,
+}
+
+def gLastWrite: Cell (Option BigBox) = cell None
+
+def cellNew(x: BigBox): Cell BigBox = {
+    gLastWrite <- Some(x);
+    cell x
+}
+
+def cellGet(c: Cell BigBox): BigBox = @c
+
+def cellSet(c: Cell BigBox, v: BigBox): Void = {
+    gLastWrite <- Some(v);
+    c <- v
+}
+
+def main(): Void = {
+    let c = cellNew(BigBox { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, tag: "init" });
+    let snap = cellGet(c);
+    cellSet(c, BigBox { a: 99, b: 98, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, tag: "next" });
+    let saved = match @gLastWrite {
+        Some(v) -> intToStr(v.a) + ":" + v.tag,
+        None -> "none",
+    };
+    let cur = cellGet(c);
+    printLn(intToStr(snap.a) + ":" + snap.tag + "|" + intToStr(cur.a) + ":" + cur.tag + "|" + saved)
+}
+EOF
+SHADOW_STATS="$(SIDRA_REUSE_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/p87_shadow.ll" "$TMP_DIR/p87_shadow.sdr" 2>&1)"
+verify_ir "$TMP_DIR/p87_shadow.ll"
+"$PYTHON" - "$TMP_DIR/p87_shadow.ll" "$SHADOW_STATS" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+stats = sys.argv[2]
+assert "[sidra-reuse] match_reused=0 cell_reused=0" in stats, f"shadowed cell builtins must not reuse: {stats}"
+for fname in ["cellNew", "cellGet", "cellSet", "main"]:
+    m = re.search(r'(define [^\n]*@"?[^"\s(]*' + fname + r'[^"\s(]*"?\([^\n]*\{.*?\n\})', ir, re.S)
+    if m:
+        assert "@llvm.launder.invariant.group" not in m.group(1), f"unexpected launder in {fname}:\n{m.group(1)}"
+PYEOF
+"$ABS_SIDRA_BIN" -O2 --no-cache -o "$TMP_DIR/p87_shadow$EXE_EXT" "$TMP_DIR/p87_shadow.sdr"
+assert_eq "p87_shadow_cell_builtins" "1:init|99:next|99:next" "$("$TMP_DIR/p87_shadow$EXE_EXT")"
 
 echo "All $PASS P8.7 ADT reuse checks passed!"
