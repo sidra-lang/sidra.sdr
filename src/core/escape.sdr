@@ -12,7 +12,8 @@ use sys.gc.{pin as gcPin, unpin as gcUnpin}
 use ast.{
     Type, TyVar, TyCon, TyArr, TyTuple, TyComp,
     schemeBody, listContainsStr, patBindsName,
-    LitInt, OpAdd, OpAnd, OpOr,
+    LitInt, LitStr, OpAdd, OpAnd, OpOr,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     VarDecl,
     Plate, eachChild, anyChild
 }
@@ -406,6 +407,17 @@ def taintUnionOfTermInto(
 ): Void = match tm.tnode {
     TmVar(v) -> mergeTaintVar(v, taints, firstVar, seenOpt, acc),
     TmTuple(es) -> forEach(es, e -> taintUnionOfTermInto(e, taints, firstVar, seenOpt, acc)),
+    TmBin(OpAdd, l, r) -> match (schemeBody(l.tscm), schemeBody(r.tscm)) {
+        (TyCon("String"), _) -> {
+            taintUnionOfTermInto(l, taints, firstVar, seenOpt, acc);
+            taintUnionOfTermInto(r, taints, firstVar, seenOpt, acc)
+        },
+        (_, TyCon("String")) -> {
+            taintUnionOfTermInto(l, taints, firstVar, seenOpt, acc);
+            taintUnionOfTermInto(r, taints, firstVar, seenOpt, acc)
+        },
+        _ -> (),
+    },
     TmBlock(es) -> forEach(es, e -> taintUnionOfTermInto(e, taints, firstVar, seenOpt, acc)),
     TmApplyDir(_, es) -> forEach(es, e -> taintUnionOfTermInto(e, taints, firstVar, seenOpt, acc)),
     TmMakeData(_, _, es, _, _) -> forEach(es, e -> taintUnionOfTermInto(e, taints, firstVar, seenOpt, acc)),
@@ -505,7 +517,7 @@ verified def joinEscape(left: EscapeLevel, right: EscapeLevel): EscapeLevel
 
 // EscapeLevel stays the analysis domain. Its dense ordinal is only a storage
 // representation, so compiler fixed-point writes never require GC barriers.
-data EscapeTable { etRanks: MutArray Int }
+pub data EscapeTable { etRanks: MutArray Int }
 
 def newEscapeTable(count: Int): EscapeTable =
     EscapeTable { etRanks: arrayNew(count, escapeRank(Borrowed)) }
@@ -532,18 +544,71 @@ def callParamEffect(callee: EscapeTable, index: Int, size: Int, resultMayAlias: 
         Unrestricted -> Unrestricted,
     }
 
+def rootTyConName(ty: Type): Option String = match ty {
+    TyCon(n) -> Some(n),
+    TyComp(b, _) -> rootTyConName(b),
+    _ -> None,
+}
+
+data EscapeAdtHints {
+    ahNullAdts: Map String Bool,
+    ahNullCtors: Map String Bool,
+}
+
+def buildEscapeAdtHints(adtReg: Map String AdtInfo): EscapeAdtHints = {
+    let nullAdts: Map String Bool = mapNew();
+    let nullCtors: Map String Bool = mapNew();
+    forEach(vecToList(mapKeys(adtReg)), adtName ->
+        forEach(mapGet(adtReg, adtName), (ainfo: AdtInfo) ->
+            if (!ainfo.isCStruct) match ainfo.variants {
+                Cons(v0, Cons(v1, Nil)) -> {
+                    let e0 = match v0.fieldTypes { Nil -> true, _ -> false };
+                    let e1 = match v1.fieldTypes { Nil -> true, _ -> false };
+                    if ((e0 && !e1) || (!e0 && e1)) {
+                        mapInsert(nullAdts, adtName, true);
+                        mapInsert(nullCtors, v0.vname, true);
+                        mapInsert(nullCtors, v1.vname, true)
+                    }
+                },
+                _ -> (),
+            }
+        )
+    );
+    EscapeAdtHints { ahNullAdts: nullAdts, ahNullCtors: nullCtors }
+}
+
+def patternIsPureBind(pat: Pattern): Bool = match pat {
+    PatWild -> true,
+    PatVar(_, _) -> true,
+    _ -> false,
+}
+
+def patternMayCompareAddress(hints: EscapeAdtHints, pat: Pattern): Bool = match pat {
+    PatLit(LitStr(_)) -> true,
+    PatTuple(ps) -> any(ps, p -> patternMayCompareAddress(hints, p)),
+    PatCtor(ctorName, ps) ->
+        mapContains(hints.ahNullCtors, ctorName)
+        || any(ps, p -> patternMayCompareAddress(hints, p)),
+    PatStruct(_, fs) -> any(fs, f -> {
+        let (_, sp, _, _) = f;
+        patternMayCompareAddress(hints, sp)
+    }),
+    _ -> false,
+}
+
 def analyzeParamEscapesInTerm(
     tm: TaggedTerm,
     taints: Map String (List Int),
     escapesArr: EscapeTable,
     knownEscapes: Map String EscapeTable,
     recAdts: Map String Bool,
+    hints: EscapeAdtHints,
     inTail: Bool
 ): Void = match tm.tnode {
     TmVar(id) ->
         if (inTail) forEach(mapGet(taints, id), ts -> applyParamEscapeEffect(escapesArr, ts, Returned)),
     TmTuple(es) ->
-        forEach(es, e -> analyzeParamEscapesInTerm(e, taints, escapesArr, knownEscapes, recAdts, inTail)),
+        forEach(es, e -> analyzeParamEscapesInTerm(e, taints, escapesArr, knownEscapes, recAdts, hints, inTail)),
     TmMakeCls(vd, cls, body) -> {
         let clsTaint = cell Nil;
         forEach(cls.clsFvs, fvId ->
@@ -556,7 +621,7 @@ def analyzeParamEscapesInTerm(
             Nil -> (),
             ct -> mapInsert(taints, vd.vname, ct),
         };
-        analyzeParamEscapesInTerm(body, taints, escapesArr, knownEscapes, recAdts, inTail)
+        analyzeParamEscapesInTerm(body, taints, escapesArr, knownEscapes, recAdts, hints, inTail)
     },
     TmLet(vd, val, body) -> {
         let rhsTaint = if (scopeScalar(schemeBody(val.tscm))) Nil
@@ -565,47 +630,70 @@ def analyzeParamEscapesInTerm(
             Nil -> (),
             rt -> mapInsert(taints, vd.vname, rt),
         };
-        analyzeParamEscapesInTerm(val, taints, escapesArr, knownEscapes, recAdts, false);
-        analyzeParamEscapesInTerm(body, taints, escapesArr, knownEscapes, recAdts, inTail)
+        analyzeParamEscapesInTerm(val, taints, escapesArr, knownEscapes, recAdts, hints, false);
+        analyzeParamEscapesInTerm(body, taints, escapesArr, knownEscapes, recAdts, hints, inTail)
     },
-    TmApplyDir(vd, args) -> match mapGet(knownEscapes, vd.vname) {
-        Some(calleeEsc) -> {
-            let resultMayAlias = inTail && !scopeScalar(schemeBody(tm.tscm));
-            let cLen = arrayLen(calleeEsc.etRanks);
-            let idx = cell 0;
-            forEach(args, (arg: TaggedTerm) -> {
-                let i = @idx;
-                match callParamEffect(calleeEsc, i, cLen, resultMayAlias) {
-                    Borrowed -> (),
-                    effect if (!scopeScalar(schemeBody(arg.tscm))) ->
-                        applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arg, taints), effect),
-                    _ -> (),
-                };
-                analyzeParamEscapesInTerm(arg, taints, escapesArr, knownEscapes, recAdts, false);
-                idx <- i + 1
-            })
-        },
-        None -> forEach(args, arg -> {
-            applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arg, taints), Unrestricted);
-            analyzeParamEscapesInTerm(arg, taints, escapesArr, knownEscapes, recAdts, true)
-        }),
+    TmApplyDir(vd, args) -> {
+        if (vd.vname == "arraySet") {
+            match args {
+                Cons(arrArg, Cons(_, Cons(valArg, _))) ->
+                    if (!scopeScalar(schemeBody(valArg.tscm))) {
+                        applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arrArg, taints), Captured)
+                    },
+                _ -> (),
+            }
+        };
+        match mapGet(knownEscapes, vd.vname) {
+            Some(calleeEsc) -> {
+                let resultMayAlias = inTail && !scopeScalar(schemeBody(tm.tscm));
+                let cLen = arrayLen(calleeEsc.etRanks);
+                let idx = cell 0;
+                forEach(args, (arg: TaggedTerm) -> {
+                    let i = @idx;
+                    match callParamEffect(calleeEsc, i, cLen, resultMayAlias) {
+                        Borrowed -> (),
+                        effect if (!scopeScalar(schemeBody(arg.tscm))) ->
+                            applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arg, taints), effect),
+                        _ -> (),
+                    };
+                    analyzeParamEscapesInTerm(arg, taints, escapesArr, knownEscapes, recAdts, hints, false);
+                    idx <- i + 1
+                })
+            },
+            None -> forEach(args, arg -> {
+                applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arg, taints), Unrestricted);
+                analyzeParamEscapesInTerm(arg, taints, escapesArr, knownEscapes, recAdts, hints, true)
+            }),
+        }
     },
     TmApplyCls(c, args) -> {
-        analyzeParamEscapesInTerm(c, taints, escapesArr, knownEscapes, recAdts, false);
+        analyzeParamEscapesInTerm(c, taints, escapesArr, knownEscapes, recAdts, hints, false);
         forEach(args, arg -> {
             applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arg, taints), Unrestricted);
-            analyzeParamEscapesInTerm(arg, taints, escapesArr, knownEscapes, recAdts, true)
+            analyzeParamEscapesInTerm(arg, taints, escapesArr, knownEscapes, recAdts, hints, true)
         })
     },
     TmIf(c, t, e) -> {
-        analyzeParamEscapesInTerm(c, taints, escapesArr, knownEscapes, recAdts, false);
-        analyzeParamEscapesInTerm(t, taints, escapesArr, knownEscapes, recAdts, inTail);
-        analyzeParamEscapesInTerm(e, taints, escapesArr, knownEscapes, recAdts, inTail)
+        analyzeParamEscapesInTerm(c, taints, escapesArr, knownEscapes, recAdts, hints, false);
+        analyzeParamEscapesInTerm(t, taints, escapesArr, knownEscapes, recAdts, hints, inTail);
+        analyzeParamEscapesInTerm(e, taints, escapesArr, knownEscapes, recAdts, hints, inTail)
+    },
+    TmGetTag(s) -> {
+        applyParamEscapeEffect(escapesArr, taintUnionOfTerm(s, taints), Captured);
+        analyzeParamEscapesInTerm(s, taints, escapesArr, knownEscapes, recAdts, hints, false)
     },
     TmMatch(s, arms) -> {
         let scrutTaints = taintUnionOfTerm(s, taints);
         if (inTail) applyParamEscapeEffect(escapesArr, scrutTaints, Returned);
-        analyzeParamEscapesInTerm(s, taints, escapesArr, knownEscapes, recAdts, false);
+        let scrutIsNullAdt = match rootTyConName(schemeBody(s.tscm)) {
+            Some(n) -> mapContains(hints.ahNullAdts, n),
+            None -> false,
+        };
+        if ((scrutIsNullAdt && any(arms, (a: CoreArm) -> !patternIsPureBind(a.caPat)))
+            || any(arms, (a: CoreArm) -> patternMayCompareAddress(hints, a.caPat))) {
+            applyParamEscapeEffect(escapesArr, scrutTaints, Captured)
+        };
+        analyzeParamEscapesInTerm(s, taints, escapesArr, knownEscapes, recAdts, hints, false);
         forEach(arms, (a: CoreArm) -> {
             match scrutTaints {
                 Nil -> (),
@@ -614,17 +702,34 @@ def analyzeParamEscapesInTerm(
                     mapInsert(taints, pv, unionInts(existing, st))
                 }),
             };
-            forEach(a.caGuard, g -> analyzeParamEscapesInTerm(g, taints, escapesArr, knownEscapes, recAdts, false));
-            analyzeParamEscapesInTerm(a.caBody, taints, escapesArr, knownEscapes, recAdts, inTail)
+            forEach(a.caGuard, g -> analyzeParamEscapesInTerm(g, taints, escapesArr, knownEscapes, recAdts, hints, false));
+            analyzeParamEscapesInTerm(a.caBody, taints, escapesArr, knownEscapes, recAdts, hints, inTail)
         })
     },
     TmMakeData(tn, _, fs, _, _) -> {
         let isRec = mapContains(recAdts, tn);
-        forEach(fs, f -> analyzeParamEscapesInTerm(f, taints, escapesArr, knownEscapes, recAdts, isRec || inTail))
+        forEach(fs, f -> analyzeParamEscapesInTerm(f, taints, escapesArr, knownEscapes, recAdts, hints, isRec || inTail))
+    },
+    TmBin(op, l, r) -> {
+        let lTy = schemeBody(l.tscm);
+        let rTy = schemeBody(r.tscm);
+        let lIsStr = match lTy { TyCon("String") -> true, _ -> false };
+        let rIsStr = match rTy { TyCon("String") -> true, _ -> false };
+        let isStrAdd = match op { OpAdd -> lIsStr || rIsStr, _ -> false };
+        let mayReturnOperand = inTail && isStrAdd;
+        if (!isStrAdd) {
+            if (!scopeScalar(lTy)) applyParamEscapeEffect(escapesArr, taintUnionOfTerm(l, taints), Captured);
+            if (!scopeScalar(rTy)) applyParamEscapeEffect(escapesArr, taintUnionOfTerm(r, taints), Captured)
+        } else if (mayReturnOperand) {
+            if (lIsStr) applyParamEscapeEffect(escapesArr, taintUnionOfTerm(l, taints), Returned);
+            if (rIsStr) applyParamEscapeEffect(escapesArr, taintUnionOfTerm(r, taints), Returned)
+        };
+        analyzeParamEscapesInTerm(l, taints, escapesArr, knownEscapes, recAdts, hints, mayReturnOperand);
+        analyzeParamEscapesInTerm(r, taints, escapesArr, knownEscapes, recAdts, hints, mayReturnOperand)
     },
     TmBlock(items) ->
-        forEachBlockTail(items, (it, isLast) -> analyzeParamEscapesInTerm(it, taints, escapesArr, knownEscapes, recAdts, inTail && isLast)),
-    _ -> eachChild(tm, c -> analyzeParamEscapesInTerm(c, taints, escapesArr, knownEscapes, recAdts, false)),
+        forEachBlockTail(items, (it, isLast) -> analyzeParamEscapesInTerm(it, taints, escapesArr, knownEscapes, recAdts, hints, inTail && isLast)),
+    _ -> eachChild(tm, c -> analyzeParamEscapesInTerm(c, taints, escapesArr, knownEscapes, recAdts, hints, false)),
 }
 
 def mergeEscapeTable(previous: EscapeTable, next: EscapeTable): Bool = {
@@ -1319,6 +1424,12 @@ def addIntrinsicEffects(
             Some((index, level)) if (index < spec.spArity) -> setEscape(table, index, level),
             _ -> (),
         };
+        if (name == "strConcat") {
+            setEscape(table, 0, Returned);
+            setEscape(table, 1, Returned)
+        } else if (name == "printLn") {
+            setEscape(table, 0, Captured)
+        };
         mapInsert(effects, name, table)
     }
 })
@@ -1369,20 +1480,23 @@ def seedParamTaints(taints: Map String (List Int), params: List VarDecl, index: 
     },
 }
 
-def analyzeFunctionParamEscapes(fd: FunDef, tables: Map String EscapeTable, recAdts: Map String Bool): EscapeTable = {
+def analyzeFunctionParamEscapes(
+    fd: FunDef, tables: Map String EscapeTable, recAdts: Map String Bool, hints: EscapeAdtHints
+): EscapeTable = {
     let table = newEscapeTable(listLen(fd.fnParams));
     let taints = mapNew();
     seedParamTaints(taints, fd.fnParams, 0);
-    analyzeParamEscapesInTerm(fd.fnBody, taints, table, tables, recAdts, true);
+    analyzeParamEscapesInTerm(fd.fnBody, taints, table, tables, recAdts, hints, true);
     table
 }
 
 // Start at Borrowed and only raise levels. A change schedules the callers
 // whose input to the transfer function changed, including recursive edges.
-pub def computeParamEscapeTables(
+pub def computeParamEscapeTablesWithAdts(
     fns: Map String FunDef, fnNames: List String,
-    externs: Map String ExternDef, recAdts: Map String Bool
+    externs: Map String ExternDef, recAdts: Map String Bool, adtReg: Map String AdtInfo
 ): Map String EscapeTable = {
+    let hints = buildEscapeAdtHints(adtReg);
     let tables = mapNew();
     addIntrinsicEffects(tables, scopePrimitives(), fns, externs);
     let work = ParamEscapeWork { ewPending: vecNew(), ewQueued: mapNew(), ewCallers: mapNew() };
@@ -1395,7 +1509,7 @@ pub def computeParamEscapeTables(
         let _ = mapRemove(work.ewQueued, name);
         match (mapGet(fns, name), mapGet(tables, name)) {
             (Some(fd), Some(previous)) -> {
-                let next = analyzeFunctionParamEscapes(fd, tables, recAdts);
+                let next = analyzeFunctionParamEscapes(fd, tables, recAdts, hints);
                 if (mergeEscapeTable(previous, next)) {
                     forEach(mapGet(work.ewCallers, name), callers -> enqueueParamCallers(work, callers))
                 }
@@ -1406,7 +1520,21 @@ pub def computeParamEscapeTables(
     tables
 }
 
+pub def computeParamEscapeTables(
+    fns: Map String FunDef, fnNames: List String,
+    externs: Map String ExternDef, recAdts: Map String Bool
+): Map String EscapeTable =
+    computeParamEscapeTablesWithAdts(fns, fnNames, externs, recAdts, mapNew())
+
 pub def parameterEscapeRank(table: EscapeTable, index: Int): Int = escapeRank(escapeAt(table, index))
+
+pub def lookupParamEscapeRank(tables: Map String EscapeTable, fnName: String, index: Int): Int =
+    match mapGet(tables, fnName) {
+        None -> 3,
+        Some(table) ->
+            if (index < 0 || index >= arrayLen(table.etRanks)) 3
+            else parameterEscapeRank(table, index),
+    }
 
 pub def runEscapeLayoutOnly(
     adtReg: Map String AdtInfo,
@@ -1710,7 +1838,7 @@ pub def runEscapeAnalysis(
         && !isShadowedBuiltin("cellGet", fns, externs)
         && !isShadowedBuiltin("cellSet", fns, externs);
 
-    let paramEscapes = computeParamEscapeTables(fns, fnNames, externs, recAdts);
+    let paramEscapes = computeParamEscapeTablesWithAdts(fns, fnNames, externs, recAdts, adtReg);
 
     // Phase 2: Intraprocedural local allocation analysis + containment propagation
     let fnStackVars: Map String (Map String Bool) = mapNew();
