@@ -33868,5 +33868,9 @@ SIDRA_BIN="$SIDRA_BIN" SIDRA_TEST_PYTHON="$PYTHON" sh tests/p7_5_lsp_incremental
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_6_llvm_abi_cfg.sh
 PASS=$((PASS + 1))
 
+# 107. P7.8 Record Inline Cell Flattening
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_8_inline_cell.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
