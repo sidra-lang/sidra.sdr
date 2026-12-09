@@ -963,6 +963,7 @@ def main() = {
     while (cellGet(i) < 40000) {
         let k = cellGet(i);
         let youngStr = "y-" + intToStr(k);
+        let _ = ptrAllocBytes(256);
         if (k % 100 == 0) {
             cellSet(oldCell, youngStr);
             arraySet(oldArr, k % 16, youngStr)
@@ -33893,7 +33894,11 @@ PASS=$((PASS + 1))
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_5_cpr_accum.sh
 PASS=$((PASS + 1))
 
-# 112. P7.9 Zero-Z3 Lightweight BCE & Small Closure Devirtualization
+# 112. P8.2 String Concat & intToStr Direct-Buffer Fusion
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_2_str_fusion.sh
+PASS=$((PASS + 1))
+
+# 113. P7.9 Zero-Z3 Lightweight BCE & Small Closure Devirtualization
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_9_bce_devirt.sh
 PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
