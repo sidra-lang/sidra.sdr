@@ -81,7 +81,7 @@ verify_ir() {
 cat > "$TMP_DIR/p82_core.sdr" << 'EOF'
 use std.control.{Foldable, forEach}
 use std.str.{intToStr, i64ToStr, i32ToStr, boolToStr}
-use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushStr, bytesToString}
+use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesLen, bytesGet, bytesPushStr, bytesToString}
 
 def noInlineI64(x: Int): Int = {
     let c = cell x;
@@ -95,6 +95,11 @@ def noInlineI32(x: Int32): Int32 = {
 
 def noInlineBool(b: Bool): Bool = {
     let c = cell b;
+    @c
+}
+
+def noInlineStr(s: String): String = {
+    let c = cell s;
     @c
 }
 
@@ -140,6 +145,30 @@ def hotScopedFmt(x: Int, flag: Bool): Int = {
     let s1 = "sc:" + intToStr(x) + ":" + boolToStr(flag);
     let s2 = "" + intToStr(x);
     strLen(s1) + strLen(s2)
+}
+
+def hotBytesPushReserve(s1: String, s2: String, s3: String): String = {
+    let b = bytesWithCap(32);
+    bytesPushStr(b, "0123456789abcdef0123456789abcdef");
+    bytesPushStr(b, s1 + s2 + s3);
+    bytesToString(b)
+}
+
+def longLetChain(x: Int): Int = {
+    let k0 = "a" + intToStr(x);
+    let k1 = k0;
+    let k2 = k1;
+    let k3 = k2;
+    let k4 = k3;
+    let k5 = k4;
+    let k6 = k5;
+    let k7 = k6;
+    let k8 = k7;
+    let k9 = k8;
+    let k10 = k9;
+    let k11 = k10;
+    let k12 = k11;
+    strLen(k12)
 }
 
 def testEvalOrderAndAlias(): String = {
@@ -215,6 +244,11 @@ def main(): Void = {
     printLn(hotConstFold());
     printLn(hotStandalone(noInlineI64(min64), noInlineI32(min32), noInlineBool(true)));
     printLn(hotBytesPush("B:", noInlineI64(-10), noInlineI32(2147483647i32), noInlineBool(false), "end"));
+    let segA = noInlineStr("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    let segB = noInlineStr("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+    let segC = noInlineStr("CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC");
+    printLn(hotBytesPushReserve(segA, segB, segC));
+    printLn(intToStr(longLetChain(noInlineI64(98765))));
     printLn(intToStr(hotScopedFmt(noInlineI64(12345), noInlineBool(false))));
     printLn(testEvalOrderAndAlias());
     printLn(testNulAndUtf8(noInlineI64(707)))
@@ -278,7 +312,23 @@ bp_builder_ir = fn_body("hotBytesPushBuilder")
 assert "@std.str.intToStr" not in bp_builder_ir and "@std.str.i32ToStr" not in bp_builder_ir and "@std.str.boolToStr" not in bp_builder_ir, f"hotBytesPushBuilder still calls std.str formatters:\n{bp_builder_ir}"
 assert "@std.bytes.bytesPushInt" in bp_builder_ir or "std.bytes.bytesPushInt" in bp_builder_ir, f"hotBytesPushBuilder should directly call bytesPushInt:\n{bp_builder_ir}"
 assert "std.bytes.bytesPushStr" in bp_builder_ir, f"hotBytesPushBuilder should directly call bytesPushStr:\n{bp_builder_ir}"
+assert "std.bytes.ensureExtra" in bp_builder_ir, f"hotBytesPushBuilder should pre-reserve via ensureExtra:\n{bp_builder_ir}"
+ensure_idx = bp_builder_ir.index("std.bytes.ensureExtra")
+first_push_idx = min(bp_builder_ir.index("std.bytes.bytesPushStr"), bp_builder_ir.index("std.bytes.bytesPushInt"))
+assert ensure_idx < first_push_idx, f"hotBytesPushBuilder must call ensureExtra before pushes:\n{bp_builder_ir}"
 assert "@gc_alloc" not in bp_builder_ir and "@__sdr_tlab" not in bp_builder_ir and "@__sdr_fmt_i64_tail" not in bp_builder_ir, f"hotBytesPushBuilder must have ZERO temporary String allocations:\n{bp_builder_ir}"
+
+res_ir = fn_body("hotBytesPushReserve")
+ensure_calls = [m.start() for m in re.finditer(r'call\b[^\n]*ensureExtra"?\(', res_ir)]
+push_calls = [m.start() for m in re.finditer(r'call\b[^\n]*bytesPushStr"?\(', res_ir)]
+assert len(ensure_calls) == 1 and len(push_calls) == 4, f"hotBytesPushReserve expected 1 pre-reserve ensureExtra + 4 pushes:\n{res_ir}"
+assert push_calls[0] < ensure_calls[0] < push_calls[1] < push_calls[2] < push_calls[3], f"ensureExtra must execute strictly before the 3 fused segment pushes:\n{res_ir}"
+assert "bytesToString" not in res_ir or len(re.findall(r'@gc_alloc_atomic_uninit\(', res_ir)) <= 2, f"Unexpected temporary concat allocations in hotBytesPushReserve:\n{res_ir}"
+
+scoped_ir = fn_body("hotScopedFmt")
+assert "@__sdr_fmt_i64_tail" in scoped_ir, f"hotScopedFmt should call @__sdr_fmt_i64_tail:\n{scoped_ir}"
+assert "@std.str.intToStr" not in scoped_ir and "@std.str.boolToStr" not in scoped_ir, f"hotScopedFmt still calls std.str formatters:\n{scoped_ir}"
+assert "llvm.launder.invariant.group" in scoped_ir, f"hotScopedFmt should use ScratchStorage for scoped concat:\n{scoped_ir}"
 
 bp_ir = fn_body("hotBytesPush")
 assert "@std.str.intToStr" not in bp_ir and "@std.str.i32ToStr" not in bp_ir and "@std.str.boolToStr" not in bp_ir, f"hotBytesPush still calls std.str formatters:\n{bp_ir}"
@@ -296,6 +346,8 @@ S:0false
 k=42,neg=-7,min=-9223372036854775808,i32=-2147483648,b=true,false
 -9223372036854775808|-9223372036854775808|-2147483648|true|-123|45|false
 B:-10:2147483647:false:end|-10|2147483647|true|sc=-9
+0123456789abcdef0123456789abcdefAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
+6
 19
 A:11:B:true:C:22#first;second;third;#Xa:0:b
 15:11:0:0:55
@@ -486,14 +538,20 @@ pub extern "p82_fs_run" def fsRun(sel: Int): Int = {
     let a = if (sel != 0) "alpha" else "b";
     let b = if (sel != 0) "omega" else "c";
     let s = a + ":" + b;
-    let ok = if (sel != 0) s == "alpha:omega" else s == "b:c";
-    if (ok) strLen(s) else -1
+    let s2 = "v=" + a + "#" + b + "!";
+    let ok = if (sel != 0) s == "alpha:omega" && s2 == "v=alpha#omega!" else s == "b:c" && s2 == "v=b#c!";
+    if (ok) strLen(s) * 100 + strLen(s2) else -1
 }
 EOF
 "$ABS_SIDRA_BIN" --freestanding -O2 -e -o "$TMP_DIR/p82_fs.ll" "$TMP_DIR/p82_fs.sdr"
 verify_ir "$TMP_DIR/p82_fs.ll"
+"$PYTHON" - "$TMP_DIR/p82_fs.ll" << 'PYEOF'
+import sys
+ll = open(sys.argv[1]).read()
+assert "@gc_alloc" not in ll and "@__sdr_tlab" not in ll, f"Freestanding ScopedStorage IR leaked GC calls:\n{ll}"
+PYEOF
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/p82_fs.ll" -x c "$TMP_DIR/p82_fs_probe.c" -o "$TMP_DIR/p82_fs$EXE_EXT"
-assert_eq "p82_freestanding_str_concat" "11:3" "$("$TMP_DIR/p82_fs$EXE_EXT")"
+assert_eq "p82_freestanding_str_concat" "1114:306" "$("$TMP_DIR/p82_fs$EXE_EXT")"
 
 # Hosted collision check: user extern named "__sdr_fmt_i64_tail" + fused intToStr
 cat > "$TMP_DIR/p82_sym_col.c" << 'EOF'
