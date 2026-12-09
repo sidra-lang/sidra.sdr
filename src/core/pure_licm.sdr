@@ -1,0 +1,1716 @@
+// Core IR Pure-Call LICM & Dominator-Based Cross-Safepoint CSE (`core.pure_licm`)
+//
+// Exploits Sidra's language-level immutability and purity semantics in Core IR
+// (before match-tree compilation and escape analysis):
+//   1. Strict graded purity analysis (`PureTotal` vs `PureReadOnly` vs `Impure`)
+//      using iterative Tarjan SCCs so mutual/self recursion never poisons memoization,
+//      and recognizing strictly local non-escaping `Cell`s inside pure query helpers
+//      (e.g. `strHash`, `strStartsWith`, `strContains`, `frozenMapGet`).
+//   2. Pass A (LICM): hoists `PureTotal`, non-heavy-alloc, loop-invariant subexpressions
+//      out of `TmWhile(cond, body)` loops (0-trip safe, deduplicated per loop).
+//   3. Pass B (CSE): dominator-based pure expression reuse across GC safepoints,
+//      `printLn`, allocations, and `Cell`/`MutArray` mutations, with exact lexical
+//      shadowing eviction and branch dominance isolation.
+
+use std.control.{forEach, foldl, any, all}
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen, listMap, listFilter, listAppend}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet, vecPop, vecToList}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove}
+use std.str.{intToStr}
+use sys.env.getEnv
+use sys.io.eprintLn
+use builtins.{isFreestandingMode, isPureRuntimeMathIntrinsic}
+use ast.{
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
+    Scheme, ScmMono, schemeBody, typeToString, listContainsStr, addUniqueStr,
+    assocLookup, patBoundNames,
+    Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    UnOp, UnNot, UnNeg, UnBitNot,
+    VarDecl, MkVarDecl,
+    Span, Plate, anyChild, eachChild, mapChildren
+}
+use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap, mangleType}
+use codegen.ir.{parseSimdType}
+use core.{
+    TaggedTerm, MkTerm, CoreArm, MkCoreArm,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
+    TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
+    TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    FunDef, GlobalValDef, MkGlobalValDef, ExternDef,
+    withFunBody, adtHeadAndArgs, isTypeConcrete, isShadowedBuiltin,
+    allocFreshCoreBinder
+}
+
+// ============================================================================
+// Purity Lattice & Type Safety Predicates
+// ============================================================================
+
+data Purity {
+    PureTotal,
+    PureReadOnly,
+    Impure,
+}
+
+def joinPurity(a: Purity, b: Purity): Purity = match (a, b) {
+    (Impure, _) -> Impure,
+    (_, Impure) -> Impure,
+    (PureReadOnly, _) -> PureReadOnly,
+    (_, PureReadOnly) -> PureReadOnly,
+    (PureTotal, PureTotal) -> PureTotal,
+}
+
+def purityIsTotal(p: Purity): Bool = match p {
+    PureTotal -> true,
+    _ -> false,
+}
+
+def purityIsPure(p: Purity): Bool = match p {
+    Impure -> false,
+    _ -> true,
+}
+
+def typeBlocksPureOpt(ty: Type): Bool = match ty {
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyArr(_, _, _) -> true,
+    TyVoid -> false,
+    TyCon(n) ->
+        n == "ScopedPtr" || n == "$Scoped" || n == "$Local" || n == "$Shared"
+        || n == "CArray" || n == "Task" || n == "Ptr" || n == "ForeignPtr"
+        || n == "AtomicInt" || n == "MVar" || n == "Chan" || n == "Actor"
+        || n == "Cell" || n == "MutArray",
+    TyTuple(es) -> any(es, typeBlocksPureOpt),
+    TyComp(b, a) -> typeBlocksPureOpt(b) || typeBlocksPureOpt(a),
+}
+
+def typeIsImmutablePrim(name: String): Bool =
+    name == "Int" || name == "Int32" || name == "Int64"
+    || name == "Float" || name == "Float32"
+    || name == "Bool" || name == "Char" || name == "String"
+
+def typeHasMutableOrUnsafeRec(
+    adtReg: Map String AdtInfo,
+    cache: Map String Bool,
+    ty: Type,
+    visited: List String,
+    depth: Int
+): Bool =
+    if (depth > 16) true
+    else if (typeBlocksPureOpt(ty)) true
+    else match ty {
+        TyVoid -> false,
+        TyTuple(es) -> any(es, e -> typeHasMutableOrUnsafeRec(adtReg, cache, e, visited, depth + 1)),
+        TyCon(n) ->
+            if (typeIsImmutablePrim(n)) false
+            else match mapGet(adtReg, n) {
+                None -> true,
+                Some(ainfo) ->
+                    if (ainfo.isCStruct) true
+                    else if (listContainsStr(visited, n)) false
+                    else {
+                        let nextVis = Cons(n, visited);
+                        any(ainfo.variants, (vi: VariantInfo) ->
+                            any(vi.fieldTypes, ft -> typeHasMutableOrUnsafeRec(adtReg, cache, ft, nextVis, depth + 1))
+                        )
+                    },
+            },
+        TyComp(_, _) -> {
+            let (hOpt, targs) = adtHeadAndArgs(ty);
+            match hOpt {
+                Some("Simd") -> match parseSimdType(ty) {
+                    Some(_) -> false,
+                    None -> true,
+                },
+                Some("ImmArray") ->
+                    any(targs, ta -> typeHasMutableOrUnsafeRec(adtReg, cache, ta, visited, depth + 1)),
+                Some(adtNm) ->
+                    if (any(targs, ta -> typeHasMutableOrUnsafeRec(adtReg, cache, ta, visited, depth + 1))) true
+                    else match mapGet(adtReg, adtNm) {
+                        None -> true,
+                        Some(ainfo) ->
+                            if (ainfo.isCStruct) true
+                            else if (listContainsStr(visited, adtNm)) false
+                            else {
+                                let sub = buildPairMap(ainfo.typeParams, targs);
+                                let nextVis = Cons(adtNm, visited);
+                                any(ainfo.variants, (vi: VariantInfo) ->
+                                    any(vi.fieldTypes, ft ->
+                                        typeHasMutableOrUnsafeRec(adtReg, cache, applyExplicitSubst(ft, sub), nextVis, depth + 1)
+                                    )
+                                )
+                            },
+                    },
+                None -> true,
+            }
+        },
+        _ -> true,
+    }
+
+def typeHasMutableOrUnsafe(adtReg: Map String AdtInfo, cache: Map String Bool, ty: Type): Bool = {
+    let key = typeToString(ty);
+    match mapGet(cache, key) {
+        Some(b) -> b,
+        None -> {
+            let res = typeHasMutableOrUnsafeRec(adtReg, cache, ty, Nil, 0);
+            mapInsert(cache, key, res);
+            res
+        },
+    }
+}
+
+def varDeclBlocksPureOpt(vd: VarDecl): Bool =
+    typeBlocksPureOpt(schemeBody(vd.vscm))
+
+def isKnownVoidType(ty: Type): Bool = match ty {
+    TyVoid -> true,
+    _ -> false,
+}
+
+// ============================================================================
+// Builtin / Intrinsic Classification
+// ============================================================================
+
+def isCellNewName(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    nm == "$gs$cellNew" || (!isShadowedBuiltin(nm, fns, externs) && nm == "cellNew")
+
+def isCellGetName(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    nm == "$gs$cellGet" || (!isShadowedBuiltin(nm, fns, externs) && nm == "cellGet")
+
+def isCellSetName(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    nm == "$gs$cellSet" || (!isShadowedBuiltin(nm, fns, externs) && nm == "cellSet")
+
+def isKnownPositiveIntConst(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(LitInt(n)) -> n > 0,
+    TmLit(LitInt32(n)) -> n > 0,
+    TmLit(LitInt64(n)) -> n > 0,
+    TmLit(LitPendingInt(_, n, _)) -> n > 0,
+    _ -> false,
+}
+
+def isTotalPureIntrinsicName(name: String): Bool =
+    name == "strLen" || name == "immArrayLen" || name == "arrayLen"
+    || name == "bitAnd" || name == "bitAnd64" || name == "bitOr" || name == "bitOr64"
+    || name == "bitXor" || name == "bitXor64" || name == "bitNot" || name == "bitNot64"
+    || name == "bitShl" || name == "bitShr" || name == "bitUshr"
+    || name == "bitShl64" || name == "bitShr64" || name == "bitUshr64"
+    || name == "bitPopCount" || name == "bitPopCount64"
+    || name == "bitCtz" || name == "bitCtz64" || name == "bitClz" || name == "bitClz64"
+    || name == "charToInt" || name == "intToChar"
+    || name == "intToI32" || name == "i32ToInt" || name == "i32ToI64" || name == "i64ToI32"
+    || name == "intToI64" || name == "i64ToInt"
+    || name == "i32ToFloat" || name == "floatToI32" || name == "i64ToFloat" || name == "floatToI64"
+    || name == "intToFloat" || name == "floatToInt" || name == "floatToF32" || name == "f32ToFloat"
+    || name == "intToF32" || name == "f32ToInt" || name == "floatToBits64" || name == "bits64ToFloat"
+    || name == "f32ToBits32" || name == "bits32ToF32"
+    || name == "mathAbs" || name == "mathFloor" || name == "mathCeil" || name == "mathFma"
+    || name == "mathAbsF32" || name == "mathFloorF32" || name == "mathCeilF32" || name == "mathFmaF32"
+    || name == "__simdSplat" || name == "__simdIota" || name == "__simdExtract" || name == "__simdReplace"
+    || name == "__simdUnary" || name == "__simdShift" || name == "__simdFma" || name == "__simdCmp"
+    || name == "__simdReduce" || name == "__simdPermute" || name == "__simdConvert" || name == "__simdCombine"
+
+def isReadOnlyPureIntrinsicName(name: String): Bool =
+    name == "immArrayGet" || name == "strByteAt" || name == "strSlice" || name == "strConcat"
+    || name == "__floatToStr"
+    || name == "mathExp" || name == "mathLog" || name == "mathSqrt" || name == "mathSin"
+    || name == "mathCos" || name == "mathTanh" || name == "mathPow"
+    || name == "mathExpF32" || name == "mathLogF32" || name == "mathSqrtF32" || name == "mathSinF32"
+    || name == "mathCosF32" || name == "mathTanhF32" || name == "mathPowF32"
+    || name == "__mathAcos" || name == "__mathAtan2" || name == "__mathAcosF32" || name == "__mathAtan2F32"
+    || name == "__simdBin"
+
+def isPureStdlibFormatter(name: String): Bool =
+    name == "std.str.intToStr" || name == "std.str.i32ToStr" || name == "std.str.i64ToStr"
+    || name == "std.str.floatToStr" || name == "std.str.boolToStr"
+
+def classifyDirectCalleeIntrinsic(
+    nm: String,
+    args: List TaggedTerm,
+    fns: Map String FunDef,
+    externs: Map String ExternDef
+): Option Purity =
+    if (mapContains(externs, nm)) Some(Impure)
+    else if (mapContains(fns, nm)) (
+        if (isPureStdlibFormatter(nm)) Some(PureReadOnly) else None
+    ) else if (isTotalPureIntrinsicName(nm)) Some(PureTotal)
+    else if (isReadOnlyPureIntrinsicName(nm)) Some(PureReadOnly)
+    else if (isFreestandingMode()) {
+        if (nm == "__rtUDiv" || nm == "__rtURem") {
+            let safeConst = match args {
+                Cons(_, Cons(r, Nil)) -> isKnownPositiveIntConst(r),
+                _ -> false,
+            };
+            Some(if (safeConst) PureTotal else PureReadOnly)
+        } else if (isPureRuntimeMathIntrinsic(nm)) Some(PureTotal)
+        else Some(Impure)
+    } else Some(Impure)
+
+// ============================================================================
+// Interprocedural Function Purity Analysis (Tarjan SCC, Cycle-Safe)
+// ============================================================================
+
+def isStringCmpOp(op: BinOp): Bool = match op {
+    OpEq -> true, OpNe -> true, OpLt -> true, OpLe -> true, OpGt -> true, OpGe -> true,
+    _ -> false,
+}
+
+def binOpPurity(op: BinOp, resTy: Type, lTy: Type, rTm: TaggedTerm, baseP: Purity, strCmpPure: Bool): Purity =
+    if (!purityIsPure(baseP)) Impure
+    else match op {
+        OpDiv -> if (isKnownPositiveIntConst(rTm)) baseP else joinPurity(PureReadOnly, baseP),
+        OpRem -> if (isKnownPositiveIntConst(rTm)) baseP else joinPurity(PureReadOnly, baseP),
+        OpAdd -> match resTy {
+            TyCon("String") -> joinPurity(PureReadOnly, baseP),
+            _ -> baseP,
+        },
+        _ -> match lTy {
+            TyCon("String") if (isStringCmpOp(op) && !strCmpPure) -> Impure,
+            _ -> baseP,
+        },
+    }
+
+def analyzeFnLocalBody(
+    tm: TaggedTerm,
+    localCells: List String,
+    allowMutRef: Bool,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo,
+    tyCache: Map String Bool,
+    strCmpPure: Bool,
+    calleesOut: Cell (List String)
+): Purity =
+    if (!isTypeConcrete(schemeBody(tm.tscm))) Impure
+    else match tm.tnode {
+        TmLit(_) -> PureTotal,
+        TmVar(v) ->
+            if (listContainsStr(localCells, v)) Impure
+            else if (!allowMutRef && typeBlocksPureOpt(schemeBody(tm.tscm))) Impure
+            else PureTotal,
+        TmGlobalVar(_) -> Impure,
+        TmMakeCls(_, _, _) -> Impure,
+        TmApplyCls(_, _) -> Impure,
+        TmWhile(c, b) -> {
+            let pc = analyzeFnLocalBody(c, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+            let pb = analyzeFnLocalBody(b, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+            joinPurity(PureReadOnly, joinPurity(pc, pb))
+        },
+        TmUn(_, e) ->
+            if (!allowMutRef && typeHasMutableOrUnsafe(adtReg, tyCache, schemeBody(tm.tscm))) Impure
+            else analyzeFnLocalBody(e, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut),
+        TmGetTag(e) ->
+            analyzeFnLocalBody(e, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut),
+        TmBin(op, l, r) -> {
+            let pl = analyzeFnLocalBody(l, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+            let pr = analyzeFnLocalBody(r, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+            binOpPurity(op, schemeBody(tm.tscm), schemeBody(l.tscm), r, joinPurity(pl, pr), strCmpPure)
+        },
+        TmTuple(es) ->
+            if (!allowMutRef && typeHasMutableOrUnsafe(adtReg, tyCache, schemeBody(tm.tscm))) Impure
+            else foldl(es, PureTotal, (acc, e) ->
+                joinPurity(acc, analyzeFnLocalBody(e, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut))
+            ),
+        TmMakeData(_, _, fs, _, _) ->
+            if (!allowMutRef && typeHasMutableOrUnsafe(adtReg, tyCache, schemeBody(tm.tscm))) Impure
+            else foldl(fs, PureTotal, (acc, f) ->
+                joinPurity(acc, analyzeFnLocalBody(f, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut))
+            ),
+        TmBlock(es) ->
+            foldl(es, PureTotal, (acc, e) ->
+                joinPurity(acc, analyzeFnLocalBody(e, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut))
+            ),
+        TmIf(c, t, e) -> {
+            let pc = analyzeFnLocalBody(c, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+            let pt = analyzeFnLocalBody(t, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+            let pe = analyzeFnLocalBody(e, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+            joinPurity(pc, joinPurity(pt, pe))
+        },
+        TmLet(vd, val, body) ->
+            if (listContainsStr(localCells, vd.vname)) Impure
+            else match val.tnode {
+                TmApplyDir(cvd, Cons(initTm, Nil)) if (isCellNewName(cvd.vname, fns, externs)) ->
+                    if (typeHasMutableOrUnsafe(adtReg, tyCache, schemeBody(initTm.tscm))) Impure
+                    else {
+                        let pInit = analyzeFnLocalBody(initTm, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+                        if (!purityIsPure(pInit)) Impure
+                        else {
+                            let pBody = analyzeFnLocalBody(body, Cons(vd.vname, localCells), allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+                            joinPurity(PureReadOnly, pBody)
+                        }
+                    },
+                _ ->
+                    if (varDeclBlocksPureOpt(vd)) Impure
+                    else {
+                        let pVal = analyzeFnLocalBody(val, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+                        let pBody = analyzeFnLocalBody(body, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+                        joinPurity(pVal, pBody)
+                    },
+            },
+        TmMatch(s, arms) -> {
+            let ps = analyzeFnLocalBody(s, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+            foldl(arms, ps, (acc, arm: CoreArm) -> {
+                let pvs = patBoundNames(arm.caPat, Nil);
+                if (any(pvs, pv -> listContainsStr(localCells, pv))) Impure
+                else {
+                    let pg = match arm.caGuard {
+                        Some(g) -> analyzeFnLocalBody(g, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut),
+                        None -> PureTotal,
+                    };
+                    let pb = analyzeFnLocalBody(arm.caBody, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+                    joinPurity(acc, joinPurity(pg, pb))
+                }
+            })
+        },
+        TmApplyDir(vd, args) ->
+            if (isCellGetName(vd.vname, fns, externs)) {
+                match args {
+                    Cons(a0, Nil) -> match a0.tnode {
+                        TmVar(cNm) if (listContainsStr(localCells, cNm)) -> PureReadOnly,
+                        _ -> Impure,
+                    },
+                    _ -> Impure,
+                }
+            } else if (isCellSetName(vd.vname, fns, externs)) {
+                match args {
+                    Cons(a0, Cons(valTm, Nil)) -> match a0.tnode {
+                        TmVar(cNm) if (listContainsStr(localCells, cNm)) -> {
+                            let pv = analyzeFnLocalBody(valTm, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+                            joinPurity(PureReadOnly, pv)
+                        },
+                        _ -> Impure,
+                    },
+                    _ -> Impure,
+                }
+            } else if (isCellNewName(vd.vname, fns, externs)) {
+                Impure
+            } else if (!allowMutRef && typeHasMutableOrUnsafe(adtReg, tyCache, schemeBody(tm.tscm))) {
+                Impure
+            } else {
+                let argMutRef = vd.vname == "arrayLen" && !isShadowedBuiltin(vd.vname, fns, externs);
+                let pArgs = foldl(args, PureTotal, (acc, a) ->
+                    joinPurity(acc, analyzeFnLocalBody(a, localCells, argMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut))
+                );
+                if (!purityIsPure(pArgs)) Impure
+                else match classifyDirectCalleeIntrinsic(vd.vname, args, fns, externs) {
+                    Some(ip) -> joinPurity(ip, pArgs),
+                    None -> {
+                        calleesOut <- addUniqueStr(@calleesOut, vd.vname);
+                        pArgs
+                    },
+                }
+            },
+    }
+
+def computeFnLocalPurity(
+    fd: FunDef,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo,
+    tyCache: Map String Bool,
+    strCmpPure: Bool
+): (Purity, List String) = {
+    let fnTy = schemeBody(fd.fnScm);
+    let sigOk = match fd.fnFvs {
+        Nil -> isTypeConcrete(fnTy) && match fnTy {
+            TyArr(_, _, retTy) ->
+                !typeHasMutableOrUnsafe(adtReg, tyCache, retTy)
+                && !any(fd.fnParams, p ->
+                    match schemeBody(p.vscm) {
+                        TyComp(TyCon("MutArray"), _) -> false,
+                        pt -> typeHasMutableOrUnsafe(adtReg, tyCache, pt),
+                    }
+                ),
+            _ -> false,
+        },
+        Cons(_, _) -> false,
+    };
+    if (!sigOk) (Impure, Nil)
+    else {
+        let calleesOut: Cell (List String) = cell Nil;
+        let p = analyzeFnLocalBody(fd.fnBody, Nil, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
+        if (!purityIsPure(p)) (Impure, Nil)
+        else (p, @calleesOut)
+    }
+}
+
+def computeAllFnPurity(
+    fns: Map String FunDef,
+    fnNames: List String,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo,
+    tyCache: Map String Bool,
+    strCmpPure: Bool
+): Map String Purity = {
+    let fnPurity: Map String Purity = mapWithCapacity(listLen(fnNames) + 16);
+    let fnNamesVec: Vec String = vecNew();
+    let fnIdMap: Map String Int = mapWithCapacity(listLen(fnNames) + 16);
+
+    forEach(fnNames, fnm ->
+        if (!mapContains(fnIdMap, fnm)) {
+            match mapGet(fns, fnm) {
+                Some(_) -> {
+                    let idx = vecLen(fnNamesVec);
+                    vecPush(fnNamesVec, fnm);
+                    mapInsert(fnIdMap, fnm, idx)
+                },
+                None -> (),
+            }
+        }
+    );
+
+    let n = vecLen(fnNamesVec);
+    if (n > 0) {
+        let localPurityArr: MutArray Purity = arrayNew(n, Impure);
+        let adj: MutArray (List Int) = arrayNew(n, Nil);
+        let hasSelfArr: MutArray Int = arrayNew(n, 0);
+
+        let i = cell 0;
+        while (@i < n) {
+            let idx = @i;
+            let fnm = vecGetOr(fnNamesVec, idx, "");
+            match mapGet(fns, fnm) {
+                Some(fd) -> {
+                    let (lp, callees) = computeFnLocalPurity(fd, fns, externs, adtReg, tyCache, strCmpPure);
+                    arraySet(localPurityArr, idx, lp);
+                    if (purityIsPure(lp)) {
+                        let edgeRev: Cell (List Int) = cell Nil;
+                        let badEdge = cell false;
+                        forEach(callees, cnm -> match mapGet(fnIdMap, cnm) {
+                            Some(cid) ->
+                                if (cid == idx) arraySet(hasSelfArr, idx, 1)
+                                else edgeRev <- Cons(cid, @edgeRev),
+                            None -> badEdge <- true,
+                        });
+                        if (@badEdge) {
+                            arraySet(localPurityArr, idx, Impure);
+                            arraySet(adj, idx, Nil)
+                        } else {
+                            arraySet(adj, idx, listRev(@edgeRev))
+                        }
+                    }
+                },
+                None -> (),
+            };
+            i <- idx + 1
+        };
+
+        // Iterative Tarjan SCC emits SCCs in reverse topological order (callees before callers)
+        let disc: MutArray Int = arrayNew(n, (-1));
+        let low: MutArray Int = arrayNew(n, 0);
+        let onStack: MutArray Int = arrayNew(n, 0);
+        let nextIdx = cell 0;
+        let tarjanStack: Cell (List Int) = cell Nil;
+        let dfsStack: Cell (List (Int, List Int)) = cell Nil;
+
+        let finalizeScc = (sccNodes: List Int) -> {
+            let sccSet: Map Int Bool = mapNew();
+            let sccLen = listLen(sccNodes);
+            forEach(sccNodes, u -> mapInsert(sccSet, u, true));
+            let isRec = sccLen > 1 || match sccNodes {
+                Cons(u, Nil) -> arrayGet(hasSelfArr, u) != 0,
+                _ -> false,
+            };
+            let agg = cell (if (isRec) PureReadOnly else PureTotal);
+            forEach(sccNodes, u -> {
+                agg <- joinPurity(@agg, arrayGet(localPurityArr, u));
+                forEach(arrayGet(adj, u), v ->
+                    if (!mapContains(sccSet, v)) {
+                        let vName = vecGetOr(fnNamesVec, v, "");
+                        let vp = match mapGet(fnPurity, vName) {
+                            Some(p) -> p,
+                            None -> Impure,
+                        };
+                        agg <- joinPurity(@agg, vp)
+                    }
+                )
+            });
+            let finalP = @agg;
+            forEach(sccNodes, u -> mapInsert(fnPurity, vecGetOr(fnNamesVec, u, ""), finalP))
+        };
+
+        let start = cell 0;
+        while (@start < n) {
+            let s = @start;
+            if (arrayGet(disc, s) < 0) {
+                let ci = @nextIdx;
+                nextIdx <- ci + 1;
+                arraySet(disc, s, ci);
+                arraySet(low, s, ci);
+                arraySet(onStack, s, 1);
+                tarjanStack <- Cons(s, @tarjanStack);
+                dfsStack <- Cons((s, arrayGet(adj, s)), Nil);
+                while (match @dfsStack { Nil -> false, _ -> true }) {
+                    match @dfsStack {
+                        Cons((u, Cons(v, rest)), parentFrames) -> {
+                            dfsStack <- Cons((u, rest), parentFrames);
+                            let dv = arrayGet(disc, v);
+                            if (dv < 0) {
+                                let vi = @nextIdx;
+                                nextIdx <- vi + 1;
+                                arraySet(disc, v, vi);
+                                arraySet(low, v, vi);
+                                arraySet(onStack, v, 1);
+                                tarjanStack <- Cons(v, @tarjanStack);
+                                dfsStack <- Cons((v, arrayGet(adj, v)), @dfsStack)
+                            } else if (arrayGet(onStack, v) != 0) {
+                                let lu = arrayGet(low, u);
+                                if (dv < lu) arraySet(low, u, dv)
+                            }
+                        },
+                        Cons((u, Nil), parentFrames) -> {
+                            dfsStack <- parentFrames;
+                            match parentFrames {
+                                Cons((p, _), _) -> {
+                                    let lu = arrayGet(low, u);
+                                    let lp = arrayGet(low, p);
+                                    if (lu < lp) arraySet(low, p, lu)
+                                },
+                                Nil -> (),
+                            };
+                            if (arrayGet(low, u) == arrayGet(disc, u)) {
+                                let sccRev: Cell (List Int) = cell Nil;
+                                let popping = cell true;
+                                while (@popping) {
+                                    match @tarjanStack {
+                                        Cons(w, tsRest) -> {
+                                            tarjanStack <- tsRest;
+                                            arraySet(onStack, w, 0);
+                                            sccRev <- Cons(w, @sccRev);
+                                            if (w == u) popping <- false
+                                        },
+                                        Nil -> popping <- false,
+                                    }
+                                };
+                                finalizeScc(@sccRev)
+                            }
+                        },
+                        Nil -> (),
+                    }
+                }
+            };
+            start <- s + 1
+        }
+    };
+    fnPurity
+}
+
+// ============================================================================
+// Expression-Level Purity, Canonical Keys & Free Variables
+// ============================================================================
+
+data PureOptCtx {
+    poFns: Map String FunDef,
+    poExterns: Map String ExternDef,
+    poAdtReg: Map String AdtInfo,
+    poTyCache: Map String Bool,
+    poStrCmpPure: Bool,
+    poFnPurity: Map String Purity,
+    poNextId: Cell Int,
+    poLicmCount: Cell Int,
+    poCseCount: Cell Int,
+}
+
+def classifyExprPurity(ctx: PureOptCtx, tm: TaggedTerm, allowMutRef: Bool): Purity = {
+    let ty = schemeBody(tm.tscm);
+    if (!isTypeConcrete(ty)) Impure
+    else match tm.tnode {
+        TmLit(_) -> PureTotal,
+        TmVar(_) ->
+            if (!allowMutRef && typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, ty)) Impure
+            else PureTotal,
+        TmGlobalVar(_) -> Impure,
+        TmMakeCls(_, _, _) -> Impure,
+        TmApplyCls(_, _) -> Impure,
+        TmWhile(_, _) -> Impure,
+        TmLet(_, _, _) -> Impure,
+        TmBlock(_) -> Impure,
+        TmIf(_, _, _) -> Impure,
+        TmMatch(_, _) -> Impure,
+        TmUn(_, e) ->
+            if (!allowMutRef && typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, ty)) Impure
+            else classifyExprPurity(ctx, e, false),
+        TmGetTag(e) ->
+            classifyExprPurity(ctx, e, false),
+        TmBin(op, l, r) ->
+            if (!allowMutRef && typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, ty)) Impure
+            else {
+                let pl = classifyExprPurity(ctx, l, false);
+                let pr = classifyExprPurity(ctx, r, false);
+                binOpPurity(op, ty, schemeBody(l.tscm), r, joinPurity(pl, pr), ctx.poStrCmpPure)
+            },
+        TmTuple(es) ->
+            if (!allowMutRef && typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, ty)) Impure
+            else foldl(es, PureTotal, (acc, e) -> joinPurity(acc, classifyExprPurity(ctx, e, allowMutRef))),
+        TmMakeData(_, _, fs, _, _) ->
+            if (!allowMutRef && typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, ty)) Impure
+            else foldl(fs, PureTotal, (acc, f) -> joinPurity(acc, classifyExprPurity(ctx, f, allowMutRef))),
+        TmApplyDir(vd, args) ->
+            if (isCellNewName(vd.vname, ctx.poFns, ctx.poExterns)
+                || isCellGetName(vd.vname, ctx.poFns, ctx.poExterns)
+                || isCellSetName(vd.vname, ctx.poFns, ctx.poExterns)) Impure
+            else if (!allowMutRef && typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, ty)) Impure
+            else {
+                let argMutRef = vd.vname == "arrayLen" && !isShadowedBuiltin(vd.vname, ctx.poFns, ctx.poExterns);
+                let pArgs = foldl(args, PureTotal, (acc, a) ->
+                    joinPurity(acc, classifyExprPurity(ctx, a, argMutRef))
+                );
+                if (!purityIsPure(pArgs)) Impure
+                else match classifyDirectCalleeIntrinsic(vd.vname, args, ctx.poFns, ctx.poExterns) {
+                    Some(ip) -> joinPurity(ip, pArgs),
+                    None -> match mapGet(ctx.poFnPurity, vd.vname) {
+                        Some(fp) -> joinPurity(fp, pArgs),
+                        None -> Impure,
+                    },
+                }
+            },
+    }
+}
+
+def lenTag(tag: String, s: String): String =
+    tag + intToStr(strLen(s)) + ":" + s
+
+def binOpCode(op: BinOp): String = match op {
+    OpAdd -> "+", OpSub -> "-", OpMul -> "*", OpDiv -> "/", OpRem -> "%",
+    OpAnd -> "&&", OpOr -> "||",
+    OpBitAnd -> "&", OpBitOr -> "|", OpBitXor -> "^",
+    OpShl -> "<<", OpShr -> ">>", OpUshr -> ">>>",
+    OpEq -> "==", OpNe -> "!=", OpLt -> "<", OpLe -> "<=", OpGt -> ">", OpGe -> ">=",
+}
+
+def unOpCode(op: UnOp): String = match op {
+    UnNot -> "!", UnNeg -> "-", UnBitNot -> "~",
+}
+
+def litKey(l: Lit): String = match l {
+    LitInt(n) -> "LI:" + intToStr(n),
+    LitInt32(n) -> "LI32:" + intToStr(n),
+    LitInt64(n) -> "LI64:" + intToStr(n),
+    LitPendingInt(_, n, _) -> "LP:" + intToStr(n),
+    LitFloat(f) -> "LF:" + intToStr(floatToBits64(f)),
+    LitFloat32(f) -> "LF32:" + intToStr(f32ToBits32(f)),
+    LitChar(c) -> "LC:" + intToStr(c),
+    LitStr(s) -> lenTag("LS", s),
+    LitBool(b) -> if (b) "LB:1" else "LB:0",
+    LitUnit -> "LU",
+}
+
+def canonListKeyAndFvs(
+    es: List TaggedTerm,
+    aliases: List (String, TaggedTerm),
+    fvsOut: Cell (List String)
+): Option String = {
+    let partsRev: Cell (List String) = cell Nil;
+    let ok = cell true;
+    forEach(es, e -> if (@ok) {
+        match canonExprKeyRec(e, aliases, fvsOut) {
+            Some(k) -> partsRev <- Cons(k, @partsRev),
+            None -> ok <- false,
+        }
+    });
+    if (!@ok) None
+    else {
+        let joined = foldl(@partsRev, "", (acc, p) -> if (acc == "") p else p + "," + acc);
+        Some(joined)
+    }
+}
+
+def canonExprKeyRec(
+    tm: TaggedTerm,
+    aliases: List (String, TaggedTerm),
+    fvsOut: Cell (List String)
+): Option String = {
+    let tyS = mangleType(schemeBody(tm.tscm));
+    match tm.tnode {
+        TmLit(l) -> Some(litKey(l) + "@" + tyS),
+        TmVar(v) -> match assocLookup(aliases, v) {
+            Some(rep) -> match rep.tnode {
+                TmLit(l) -> Some(litKey(l) + "@" + tyS),
+                TmVar(src) -> {
+                    fvsOut <- addUniqueStr(@fvsOut, src);
+                    Some(lenTag("V", src) + "@" + tyS)
+                },
+                _ -> {
+                    fvsOut <- addUniqueStr(@fvsOut, v);
+                    Some(lenTag("V", v) + "@" + tyS)
+                },
+            },
+            None -> {
+                fvsOut <- addUniqueStr(@fvsOut, v);
+                Some(lenTag("V", v) + "@" + tyS)
+            },
+        },
+        TmUn(op, e) -> match canonExprKeyRec(e, aliases, fvsOut) {
+            Some(ek) -> Some("U(" + unOpCode(op) + "," + ek + ")@" + tyS),
+            None -> None,
+        },
+        TmGetTag(e) -> match canonExprKeyRec(e, aliases, fvsOut) {
+            Some(ek) -> Some("GT(" + ek + ")@" + tyS),
+            None -> None,
+        },
+        TmBin(op, l, r) -> match canonExprKeyRec(l, aliases, fvsOut) {
+            None -> None,
+            Some(lk) -> match canonExprKeyRec(r, aliases, fvsOut) {
+                None -> None,
+                Some(rk) -> Some("B(" + binOpCode(op) + "," + lk + "," + rk + ")@" + tyS),
+            },
+        },
+        TmApplyDir(vd, args) -> match canonListKeyAndFvs(args, aliases, fvsOut) {
+            Some(ak) -> Some("C(" + lenTag("F", vd.vname) + "," + ak + ")@" + tyS),
+            None -> None,
+        },
+        TmTuple(es) -> match canonListKeyAndFvs(es, aliases, fvsOut) {
+            Some(ek) -> Some("T(" + ek + ")@" + tyS),
+            None -> None,
+        },
+        TmMakeData(tn, tg, fs, _, _) -> match canonListKeyAndFvs(fs, aliases, fvsOut) {
+            Some(fk) -> Some("D(" + lenTag("N", tn) + "," + intToStr(tg) + "," + fk + ")@" + tyS),
+            None -> None,
+        },
+        _ -> None,
+    }
+}
+
+def canonKeyAndFvs(tm: TaggedTerm, aliases: List (String, TaggedTerm)): Option (String, List String) = {
+    let fvsOut: Cell (List String) = cell Nil;
+    match canonExprKeyRec(tm, aliases, fvsOut) {
+        Some(k) -> Some((k, @fvsOut)),
+        None -> None,
+    }
+}
+
+def isWorthyCandidateNode(tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(_, _) -> !isKnownVoidType(schemeBody(tm.tscm)),
+    TmGetTag(_) -> true,
+    TmBin(_, _, _) -> !isKnownVoidType(schemeBody(tm.tscm)),
+    TmUn(_, e) -> match e.tnode {
+        TmLit(_) -> false,
+        _ -> !isKnownVoidType(schemeBody(tm.tscm)),
+    },
+    _ -> false,
+}
+
+def isWorthyCseCandidate(tm: TaggedTerm): Bool = match tm.tnode {
+    TmTuple(es) -> match es { Nil -> false, _ -> !isKnownVoidType(schemeBody(tm.tscm)) },
+    TmMakeData(_, _, fs, _, _) -> match fs { Nil -> false, _ -> !isKnownVoidType(schemeBody(tm.tscm)) },
+    _ -> isWorthyCandidateNode(tm),
+}
+
+def isCheapO1TotalLicm(ctx: PureOptCtx, tm: TaggedTerm): Bool = match tm.tnode {
+    TmGetTag(_) -> true,
+    TmBin(_, _, _) -> true,
+    TmUn(_, _) -> true,
+    TmApplyDir(vd, _) ->
+        !isShadowedBuiltin(vd.vname, ctx.poFns, ctx.poExterns)
+        && isTotalPureIntrinsicName(vd.vname),
+    _ -> false,
+}
+
+def termNodeCountBounded(tm: TaggedTerm, rem: Cell Int): Bool =
+    if (@rem <= 0) false
+    else {
+        rem <- @rem - 1;
+        !anyChild(tm, c -> !termNodeCountBounded(c, rem))
+    }
+
+def termHasWhile(tm: TaggedTerm): Bool = match tm.tnode {
+    TmWhile(_, _) -> true,
+    _ -> anyChild(tm, termHasWhile),
+}
+
+def termMentionsFreeVar(tm: TaggedTerm, target: String, shadowed: List String): Bool =
+    if (listContainsStr(shadowed, target)) false
+    else match tm.tnode {
+        TmVar(v) -> v == target,
+        TmMakeCls(vd, cls, body) ->
+            listContainsStr(cls.clsFvs, target)
+            || (vd.vname != target && termMentionsFreeVar(body, target, Cons(vd.vname, shadowed))),
+        TmLet(vd, v, b) ->
+            termMentionsFreeVar(v, target, shadowed)
+            || (vd.vname != target && termMentionsFreeVar(b, target, Cons(vd.vname, shadowed))),
+        TmMatch(s, arms) ->
+            termMentionsFreeVar(s, target, shadowed)
+            || any(arms, (a: CoreArm) -> {
+                let sh2 = patBoundNames(a.caPat, shadowed);
+                (match a.caGuard { Some(g) -> termMentionsFreeVar(g, target, sh2), None -> false })
+                || termMentionsFreeVar(a.caBody, target, sh2)
+            }),
+        _ -> anyChild(tm, c -> termMentionsFreeVar(c, target, shadowed)),
+    }
+
+// ============================================================================
+// Pass A: Loop-Invariant Pure Hoisting (LICM)
+// ============================================================================
+
+def licmResolveTermAliases(tm: TaggedTerm, loopAliases: List (String, TaggedTerm)): TaggedTerm = match tm.tnode {
+    TmVar(v) -> match assocLookup(loopAliases, v) {
+        Some(rep) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: rep.tnode },
+        None -> tm,
+    },
+    _ -> mapChildren(tm, c -> licmResolveTermAliases(c, loopAliases)),
+}
+
+def licmFilterAliasesForShadow(aliases: List (String, TaggedTerm), shadowedVar: String): List (String, TaggedTerm) =
+    listFilter(aliases, entry -> {
+        let (k, rep) = entry;
+        k != shadowedVar && match rep.tnode {
+            TmVar(src) -> src != shadowedVar,
+            _ -> true,
+        }
+    })
+
+def licmFilterAliasesForShadows(aliases: List (String, TaggedTerm), shadowedVars: List String): List (String, TaggedTerm) =
+    foldl(shadowedVars, aliases, (acc, v) -> licmFilterAliasesForShadow(acc, v))
+
+def licmHoistInLoop(
+    ctx: PureOptCtx,
+    tm: TaggedTerm,
+    loopBound: List String,
+    loopAliases: List (String, TaggedTerm),
+    inCondBranch: Bool,
+    hoistedRev: Cell (List (VarDecl, TaggedTerm)),
+    hoistedMap: Map String String,
+    hoistedCount: Cell Int
+): TaggedTerm = {
+    // Try hoisting the whole subexpression first (maximal invariant PureTotal subexpression)
+    let canTryWhole =
+        isWorthyCandidateNode(tm)
+        && termNodeCountBounded(tm, cell 24)
+        && !typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, schemeBody(tm.tscm))
+        && (!inCondBranch || isCheapO1TotalLicm(ctx, tm));
+    let resolvedOpt: Option (TaggedTerm, String, List String) =
+        if (!canTryWhole) None
+        else {
+            let resolved = match loopAliases {
+                Nil -> tm,
+                _ -> licmResolveTermAliases(tm, loopAliases),
+            };
+            if (!purityIsTotal(classifyExprPurity(ctx, resolved, false))) None
+            else match canonKeyAndFvs(resolved, Nil) {
+                None -> None,
+                Some((key, fvs)) ->
+                    if (any(fvs, fv -> listContainsStr(loopBound, fv))) None
+                    else Some((resolved, key, fvs)),
+            }
+        };
+    match resolvedOpt {
+        Some((resolved, key, _)) -> match mapGet(hoistedMap, key) {
+            Some(existingVar) -> {
+                ctx.poLicmCount <- @ctx.poLicmCount + 1;
+                MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(existingVar) }
+            },
+            None ->
+                if (@hoistedCount >= 16) tm
+                else {
+                    let freshNm = allocFreshCoreBinder(ctx.poNextId, "licm", "inv");
+                    let vd = MkVarDecl { vname: freshNm, vscm: ScmMono(schemeBody(tm.tscm)) };
+                    mapInsert(hoistedMap, key, freshNm);
+                    hoistedRev <- Cons((vd, resolved), @hoistedRev);
+                    hoistedCount <- @hoistedCount + 1;
+                    ctx.poLicmCount <- @ctx.poLicmCount + 1;
+                    MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(freshNm) }
+                },
+        },
+        None -> {
+            let nnode = match tm.tnode {
+                TmLet(vd, val, body) -> {
+                    let val2 = licmHoistInLoop(ctx, val, loopBound, loopAliases, inCondBranch, hoistedRev, hoistedMap, hoistedCount);
+                    let lb2 = Cons(vd.vname, loopBound);
+                    let al1 = licmFilterAliasesForShadow(loopAliases, vd.vname);
+                    let al2 = match val2.tnode {
+                        TmLit(_) -> Cons((vd.vname, val2), al1),
+                        TmVar(src) if (!listContainsStr(lb2, src)) -> Cons((vd.vname, val2), al1),
+                        _ -> al1,
+                    };
+                    let body2 = licmHoistInLoop(ctx, body, lb2, al2, inCondBranch, hoistedRev, hoistedMap, hoistedCount);
+                    TmLet(vd, val2, body2)
+                },
+                TmMakeCls(vd, cls, body) -> {
+                    let lb2 = Cons(vd.vname, loopBound);
+                    let al2 = licmFilterAliasesForShadow(loopAliases, vd.vname);
+                    TmMakeCls(vd, cls, licmHoistInLoop(ctx, body, lb2, al2, true, hoistedRev, hoistedMap, hoistedCount))
+                },
+                TmIf(c, t, e) -> TmIf(
+                    licmHoistInLoop(ctx, c, loopBound, loopAliases, inCondBranch, hoistedRev, hoistedMap, hoistedCount),
+                    licmHoistInLoop(ctx, t, loopBound, loopAliases, true, hoistedRev, hoistedMap, hoistedCount),
+                    licmHoistInLoop(ctx, e, loopBound, loopAliases, true, hoistedRev, hoistedMap, hoistedCount)
+                ),
+                TmBin(OpAnd, l, r) -> TmBin(
+                    OpAnd,
+                    licmHoistInLoop(ctx, l, loopBound, loopAliases, inCondBranch, hoistedRev, hoistedMap, hoistedCount),
+                    licmHoistInLoop(ctx, r, loopBound, loopAliases, true, hoistedRev, hoistedMap, hoistedCount)
+                ),
+                TmBin(OpOr, l, r) -> TmBin(
+                    OpOr,
+                    licmHoistInLoop(ctx, l, loopBound, loopAliases, inCondBranch, hoistedRev, hoistedMap, hoistedCount),
+                    licmHoistInLoop(ctx, r, loopBound, loopAliases, true, hoistedRev, hoistedMap, hoistedCount)
+                ),
+                TmMatch(s, arms) -> {
+                    let s2 = licmHoistInLoop(ctx, s, loopBound, loopAliases, inCondBranch, hoistedRev, hoistedMap, hoistedCount);
+                    let arms2 = listMap(arms, (a: CoreArm) -> {
+                        let pvs = patBoundNames(a.caPat, Nil);
+                        let lb2 = listAppend(pvs, loopBound);
+                        let al2 = licmFilterAliasesForShadows(loopAliases, pvs);
+                        let g2 = match a.caGuard {
+                            Some(g) -> Some(licmHoistInLoop(ctx, g, lb2, al2, true, hoistedRev, hoistedMap, hoistedCount)),
+                            None -> None,
+                        };
+                        let b2 = licmHoistInLoop(ctx, a.caBody, lb2, al2, true, hoistedRev, hoistedMap, hoistedCount);
+                        MkCoreArm { caPat: a.caPat, caGuard: g2, caBody: b2 }
+                    });
+                    TmMatch(s2, arms2)
+                },
+                TmWhile(c, b) -> {
+                    // Inner loop was already hoisted bottom-up, so descend with `inCondBranch = true`
+                    // to avoid duplicating hoisting across nested while loops' inner headers.
+                    TmWhile(
+                        licmHoistInLoop(ctx, c, loopBound, loopAliases, true, hoistedRev, hoistedMap, hoistedCount),
+                        licmHoistInLoop(ctx, b, loopBound, loopAliases, true, hoistedRev, hoistedMap, hoistedCount)
+                    )
+                },
+                _ -> (mapChildren(tm, ch ->
+                    licmHoistInLoop(ctx, ch, loopBound, loopAliases, inCondBranch, hoistedRev, hoistedMap, hoistedCount)
+                )).tnode,
+            };
+            MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: nnode }
+        },
+    }
+}
+
+def licmRewriteTerm(ctx: PureOptCtx, tm: TaggedTerm): TaggedTerm = {
+    let mapped = mapChildren(tm, c -> licmRewriteTerm(ctx, c));
+    match mapped.tnode {
+        TmWhile(cond, body) -> {
+            let hoistedRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+            let hoistedMap: Map String String = mapNew();
+            let hoistedCount = cell 0;
+            let cond2 = licmHoistInLoop(ctx, cond, Nil, Nil, false, hoistedRev, hoistedMap, hoistedCount);
+            let body2 = licmHoistInLoop(ctx, body, Nil, Nil, false, hoistedRev, hoistedMap, hoistedCount);
+            let while2 = MkTerm { tspan: mapped.tspan, tscm: mapped.tscm, tnode: TmWhile(cond2, body2) };
+            foldl(@hoistedRev, while2, (acc, entry) -> {
+                let (vd, rhs) = entry;
+                MkTerm { tspan: mapped.tspan, tscm: mapped.tscm, tnode: TmLet(vd, rhs, acc) }
+            })
+        },
+        _ -> mapped,
+    }
+}
+
+// ============================================================================
+// Pass B: Dominator-Based Cross-Safepoint Pure CSE (Trail-Scoped)
+// ============================================================================
+
+data AvailEntry {
+    aeKey: String,
+    aeBinder: String,
+    aeFreeVars: List String,
+    aeUseCount: Cell Int,
+}
+
+data CseAlias {
+    caSrcVar: String,
+    caTerm: TaggedTerm,
+}
+
+data TrailUndo {
+    UndoAvail(String, Option AvailEntry),
+    UndoAlias(String, Option CseAlias),
+}
+
+data CseFloat {
+    cfDecl: VarDecl,
+    cfRhs: TaggedTerm,
+    cfUseCount: Cell Int,
+    cfIsOrder: Bool,
+}
+
+data CseEnv {
+    ceCtx: PureOptCtx,
+    ceRepeatCounts: Map String Int,
+    ceAvail: Map String AvailEntry,
+    ceVarDeps: Map String (List String),
+    ceAliases: Map String CseAlias,
+    ceAliasDeps: Map String (List String),
+    ceTrail: Vec TrailUndo,
+}
+
+def cseCanonExprRec(env: CseEnv, tm: TaggedTerm, fvsOut: Cell (List String)): Option String = {
+    let tyS = mangleType(schemeBody(tm.tscm));
+    match tm.tnode {
+        TmLit(l) -> Some(litKey(l) + "@" + tyS),
+        TmVar(v) -> match mapGet(env.ceAliases, v) {
+            Some(ca) -> match ca.caTerm.tnode {
+                TmLit(l) -> Some(litKey(l) + "@" + tyS),
+                TmVar(src) -> {
+                    fvsOut <- addUniqueStr(@fvsOut, src);
+                    Some(lenTag("V", src) + "@" + tyS)
+                },
+                _ -> {
+                    fvsOut <- addUniqueStr(@fvsOut, v);
+                    Some(lenTag("V", v) + "@" + tyS)
+                },
+            },
+            None -> {
+                fvsOut <- addUniqueStr(@fvsOut, v);
+                Some(lenTag("V", v) + "@" + tyS)
+            },
+        },
+        TmUn(op, e) -> match cseCanonExprRec(env, e, fvsOut) {
+            Some(ek) -> Some("U(" + unOpCode(op) + "," + ek + ")@" + tyS),
+            None -> None,
+        },
+        TmGetTag(e) -> match cseCanonExprRec(env, e, fvsOut) {
+            Some(ek) -> Some("GT(" + ek + ")@" + tyS),
+            None -> None,
+        },
+        TmBin(op, l, r) -> match cseCanonExprRec(env, l, fvsOut) {
+            None -> None,
+            Some(lk) -> match cseCanonExprRec(env, r, fvsOut) {
+                None -> None,
+                Some(rk) -> Some("B(" + binOpCode(op) + "," + lk + "," + rk + ")@" + tyS),
+            },
+        },
+        TmApplyDir(vd, args) -> match cseCanonList(env, args, fvsOut) {
+            Some(ak) -> Some("C(" + lenTag("F", vd.vname) + "," + ak + ")@" + tyS),
+            None -> None,
+        },
+        TmTuple(es) -> match cseCanonList(env, es, fvsOut) {
+            Some(ek) -> Some("T(" + ek + ")@" + tyS),
+            None -> None,
+        },
+        TmMakeData(tn, tg, fs, _, _) -> match cseCanonList(env, fs, fvsOut) {
+            Some(fk) -> Some("D(" + lenTag("N", tn) + "," + intToStr(tg) + "," + fk + ")@" + tyS),
+            None -> None,
+        },
+        _ -> None,
+    }
+}
+
+def cseCanonList(env: CseEnv, es: List TaggedTerm, fvsOut: Cell (List String)): Option String = {
+    let partsRev: Cell (List String) = cell Nil;
+    let ok = cell true;
+    forEach(es, e -> if (@ok) {
+        match cseCanonExprRec(env, e, fvsOut) {
+            Some(k) -> partsRev <- Cons(k, @partsRev),
+            None -> ok <- false,
+        }
+    });
+    if (!@ok) None
+    else {
+        let joined = foldl(@partsRev, "", (acc, p) -> if (acc == "") p else p + "," + acc);
+        Some(joined)
+    }
+}
+
+def cseCanonKeyAndFvs(env: CseEnv, tm: TaggedTerm): Option (String, List String) = {
+    let fvsOut: Cell (List String) = cell Nil;
+    match cseCanonExprRec(env, tm, fvsOut) {
+        Some(k) -> Some((k, @fvsOut)),
+        None -> None,
+    }
+}
+
+def cseTrailMark(env: CseEnv): Int = vecLen(env.ceTrail)
+
+def cseTrailRollback(env: CseEnv, mark: Int): Void = {
+    while (vecLen(env.ceTrail) > mark) {
+        match vecPop(env.ceTrail) {
+            Some(UndoAvail(k, prevOpt)) -> match prevOpt {
+                Some(entry) -> mapInsert(env.ceAvail, k, entry),
+                None -> { let _ = mapRemove(env.ceAvail, k); () },
+            },
+            Some(UndoAlias(v, prevOpt)) -> match prevOpt {
+                Some(ca) -> mapInsert(env.ceAliases, v, ca),
+                None -> { let _ = mapRemove(env.ceAliases, v); () },
+            },
+            None -> (),
+        }
+    }
+}
+
+def cseAddDepKey(depMap: Map String (List String), varNm: String, key: String): Void = {
+    let cur = match mapGet(depMap, varNm) {
+        Some(xs) -> xs,
+        None -> Nil,
+    };
+    if (!listContainsStr(cur, key)) mapInsert(depMap, varNm, Cons(key, cur))
+}
+
+def cseInsertAvail(env: CseEnv, entry: AvailEntry): Void = {
+    let prev = mapGet(env.ceAvail, entry.aeKey);
+    vecPush(env.ceTrail, UndoAvail(entry.aeKey, prev));
+    mapInsert(env.ceAvail, entry.aeKey, entry);
+    cseAddDepKey(env.ceVarDeps, entry.aeBinder, entry.aeKey);
+    forEach(entry.aeFreeVars, fv -> cseAddDepKey(env.ceVarDeps, fv, entry.aeKey))
+}
+
+def cseInsertAlias(env: CseEnv, varNm: String, ca: CseAlias): Void = {
+    let prev = mapGet(env.ceAliases, varNm);
+    vecPush(env.ceTrail, UndoAlias(varNm, prev));
+    mapInsert(env.ceAliases, varNm, ca);
+    if (ca.caSrcVar != "") cseAddDepKey(env.ceAliasDeps, ca.caSrcVar, varNm)
+}
+
+def cseEvictVar(env: CseEnv, v: String): Void = {
+    match mapGet(env.ceVarDeps, v) {
+        Some(keys) -> forEach(keys, k -> match mapGet(env.ceAvail, k) {
+            Some(entry) ->
+                if (entry.aeBinder == v || listContainsStr(entry.aeFreeVars, v)) {
+                    vecPush(env.ceTrail, UndoAvail(k, Some(entry)));
+                    let _ = mapRemove(env.ceAvail, k);
+                    ()
+                },
+            None -> (),
+        }),
+        None -> (),
+    };
+    match mapGet(env.ceAliases, v) {
+        Some(ca) -> {
+            vecPush(env.ceTrail, UndoAlias(v, Some(ca)));
+            let _ = mapRemove(env.ceAliases, v);
+            ()
+        },
+        None -> (),
+    };
+    match mapGet(env.ceAliasDeps, v) {
+        Some(aliasVars) -> forEach(aliasVars, av -> match mapGet(env.ceAliases, av) {
+            Some(ca) ->
+                if (ca.caSrcVar == v) {
+                    vecPush(env.ceTrail, UndoAlias(av, Some(ca)));
+                    let _ = mapRemove(env.ceAliases, av);
+                    ()
+                },
+            None -> (),
+        }),
+        None -> (),
+    }
+}
+
+def cseEvictVars(env: CseEnv, vs: List String): Void =
+    forEach(vs, v -> cseEvictVar(env, v))
+
+// Pre-count candidate expressions to avoid creating single-use `$cse$` lets.
+def csePreCountTerm(env: CseEnv, tm: TaggedTerm, anyRepeat: Cell Bool): Void = {
+    if (isWorthyCseCandidate(tm)
+        && !typeHasMutableOrUnsafe(env.ceCtx.poAdtReg, env.ceCtx.poTyCache, schemeBody(tm.tscm))
+        && purityIsPure(classifyExprPurity(env.ceCtx, tm, false))) {
+        match cseCanonKeyAndFvs(env, tm) {
+            Some((k, _)) -> {
+                let c = match mapGet(env.ceRepeatCounts, k) { Some(n) -> n, None -> 0 };
+                let c2 = c + 1;
+                mapInsert(env.ceRepeatCounts, k, c2);
+                if (c2 >= 2) anyRepeat <- true
+            },
+            None -> (),
+        }
+    };
+    match tm.tnode {
+        TmLet(vd, val, body) -> {
+            csePreCountTerm(env, val, anyRepeat);
+            let mark = cseTrailMark(env);
+            cseEvictVar(env, vd.vname);
+            match val.tnode {
+                TmLit(_) -> cseInsertAlias(env, vd.vname, CseAlias { caSrcVar: "", caTerm: val }),
+                TmVar(src) if (src != vd.vname) -> {
+                    let resolved = match mapGet(env.ceAliases, src) {
+                        Some(ca) -> ca,
+                        None -> CseAlias { caSrcVar: src, caTerm: val },
+                    };
+                    cseInsertAlias(env, vd.vname, resolved)
+                },
+                _ -> (),
+            };
+            csePreCountTerm(env, body, anyRepeat);
+            cseTrailRollback(env, mark)
+        },
+        TmMakeCls(vd, _, body) -> {
+            let mark = cseTrailMark(env);
+            cseEvictVar(env, vd.vname);
+            csePreCountTerm(env, body, anyRepeat);
+            cseTrailRollback(env, mark)
+        },
+        TmMatch(s, arms) -> {
+            csePreCountTerm(env, s, anyRepeat);
+            forEach(arms, (a: CoreArm) -> {
+                let mark = cseTrailMark(env);
+                cseEvictVars(env, patBoundNames(a.caPat, Nil));
+                match a.caGuard { Some(g) -> csePreCountTerm(env, g, anyRepeat), None -> () };
+                csePreCountTerm(env, a.caBody, anyRepeat);
+                cseTrailRollback(env, mark)
+            })
+        },
+        _ -> eachChild(tm, c -> csePreCountTerm(env, c, anyRepeat)),
+    }
+}
+
+def substSingleVar(tm: TaggedTerm, target: String, rep: TaggedTerm): TaggedTerm = match tm.tnode {
+    TmVar(v) -> if (v == target) rep else tm,
+    TmMakeCls(vd, cls, body) ->
+        if (vd.vname == target) tm
+        else MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeCls(vd, cls, substSingleVar(body, target, rep)) },
+    TmLet(vd, v, b) -> {
+        let v2 = substSingleVar(v, target, rep);
+        let b2 = if (vd.vname == target) b else substSingleVar(b, target, rep);
+        MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(vd, v2, b2) }
+    },
+    TmMatch(s, arms) -> {
+        let s2 = substSingleVar(s, target, rep);
+        let arms2 = listMap(arms, (a: CoreArm) ->
+            if (listContainsStr(patBoundNames(a.caPat, Nil), target)) a
+            else MkCoreArm {
+                caPat: a.caPat,
+                caGuard: match a.caGuard { Some(g) -> Some(substSingleVar(g, target, rep)), None -> None },
+                caBody: substSingleVar(a.caBody, target, rep),
+            }
+        );
+        MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(s2, arms2) }
+    },
+    _ -> mapChildren(tm, c -> substSingleVar(c, target, rep)),
+}
+
+def cseWrapFloats(sp: Span, floats: List CseFloat, body: TaggedTerm): TaggedTerm = {
+    // Any surviving real `$cse$` float activates preceding `$ord$` bindings so evaluation order holds.
+    let seenRealKept = cell false;
+    foldl(listRev(floats), body, (acc, fl: CseFloat) ->
+        if (fl.cfIsOrder) {
+            if (@seenRealKept) {
+                MkTerm { tspan: sp, tscm: acc.tscm, tnode: TmLet(fl.cfDecl, fl.cfRhs, acc) }
+            } else {
+                substSingleVar(acc, fl.cfDecl.vname, fl.cfRhs)
+            }
+        } else {
+            if (@fl.cfUseCount > 0) {
+                seenRealKept <- true;
+                MkTerm { tspan: sp, tscm: acc.tscm, tnode: TmLet(fl.cfDecl, fl.cfRhs, acc) }
+            } else {
+                substSingleVar(acc, fl.cfDecl.vname, fl.cfRhs)
+            }
+        }
+    )
+}
+
+def cseRewriteArgList(
+    env: CseEnv,
+    args: List TaggedTerm,
+    allowFloat: Bool
+): (List TaggedTerm, List CseFloat) = match args {
+    Nil -> (Nil, Nil),
+    _ -> {
+        let outVec: Vec TaggedTerm = vecNew();
+        let outFloatsRev: Cell (List CseFloat) = cell Nil;
+        let hasImpurePrefix = cell false;
+
+        forEach(args, arg -> {
+            let idx = vecLen(outVec);
+            let canBindPrefix = !@hasImpurePrefix || {
+                let ok = cell true;
+                let k = cell 0;
+                while (@k < idx && @ok) {
+                    let prev = vecGetOr(outVec, @k, arg);
+                    let isSimple = match prev.tnode {
+                        TmLit(_) -> true,
+                        TmVar(_) -> true,
+                        _ -> false,
+                    };
+                    if (!isSimple && typeBlocksPureOpt(schemeBody(prev.tscm))) ok <- false;
+                    k <- @k + 1
+                };
+                @ok
+            };
+            let argAllowFloat = allowFloat && canBindPrefix;
+            let (arg2, argFloats) = cseRewriteTerm(env, arg, argAllowFloat);
+            match argFloats {
+                Cons(_, _) -> {
+                    if (@hasImpurePrefix) {
+                        let k = cell 0;
+                        while (@k < idx) {
+                            let prev = vecGetOr(outVec, @k, arg);
+                            let isSimple = match prev.tnode {
+                                TmLit(_) -> true,
+                                TmVar(_) -> true,
+                                _ -> false,
+                            };
+                            if (!isSimple) {
+                                let ordNm = allocFreshCoreBinder(env.ceCtx.poNextId, "cse", "ord");
+                                let ordVd = MkVarDecl { vname: ordNm, vscm: ScmMono(schemeBody(prev.tscm)) };
+                                outFloatsRev <- Cons(CseFloat {
+                                    cfDecl: ordVd,
+                                    cfRhs: prev,
+                                    cfUseCount: cell 0,
+                                    cfIsOrder: true,
+                                }, @outFloatsRev);
+                                vecSet(outVec, @k, MkTerm { tspan: prev.tspan, tscm: prev.tscm, tnode: TmVar(ordNm) })
+                            };
+                            k <- @k + 1
+                        }
+                    };
+                    forEach(argFloats, fl -> outFloatsRev <- Cons(fl, @outFloatsRev))
+                },
+                Nil -> (),
+            };
+            vecPush(outVec, arg2);
+            if (!purityIsTotal(classifyExprPurity(env.ceCtx, arg2, false))) {
+                hasImpurePrefix <- true
+            }
+        });
+        (vecToList(outVec), listRev(@outFloatsRev))
+    },
+}
+
+def cseLookupHit(env: CseEnv, tm: TaggedTerm): Option TaggedTerm =
+    if (!isWorthyCseCandidate(tm)
+        || typeHasMutableOrUnsafe(env.ceCtx.poAdtReg, env.ceCtx.poTyCache, schemeBody(tm.tscm))
+        || !purityIsPure(classifyExprPurity(env.ceCtx, tm, false))) None
+    else match cseCanonKeyAndFvs(env, tm) {
+        None -> None,
+        Some((k, _)) -> match mapGet(env.ceAvail, k) {
+            Some(entry) -> {
+                entry.aeUseCount <- @entry.aeUseCount + 1;
+                env.ceCtx.poCseCount <- @env.ceCtx.poCseCount + 1;
+                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(entry.aeBinder) })
+            },
+            None -> None,
+        },
+    }
+
+def cseMaybeFloatCandidate(env: CseEnv, tm: TaggedTerm, allowFloat: Bool): (TaggedTerm, List CseFloat) =
+    if (!allowFloat
+        || !isWorthyCseCandidate(tm)
+        || typeHasMutableOrUnsafe(env.ceCtx.poAdtReg, env.ceCtx.poTyCache, schemeBody(tm.tscm))
+        || !purityIsPure(classifyExprPurity(env.ceCtx, tm, false))) (tm, Nil)
+    else match cseCanonKeyAndFvs(env, tm) {
+        None -> (tm, Nil),
+        Some((k, fvs)) -> {
+            let cnt = match mapGet(env.ceRepeatCounts, k) { Some(n) -> n, None -> 0 };
+            if (cnt < 2) (tm, Nil)
+            else {
+                let freshNm = allocFreshCoreBinder(env.ceCtx.poNextId, "cse", "val");
+                let vd = MkVarDecl { vname: freshNm, vscm: ScmMono(schemeBody(tm.tscm)) };
+                let useCell = cell 0;
+                cseInsertAvail(env, AvailEntry {
+                    aeKey: k,
+                    aeBinder: freshNm,
+                    aeFreeVars: fvs,
+                    aeUseCount: useCell,
+                });
+                let fl = CseFloat { cfDecl: vd, cfRhs: tm, cfUseCount: useCell, cfIsOrder: false };
+                (MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(freshNm) }, [fl])
+            }
+        },
+    }
+
+def cseRewriteBlockItems(env: CseEnv, es: List TaggedTerm): (List TaggedTerm, List CseFloat) = match es {
+    Nil -> (Nil, Nil),
+    Cons(head, Nil) -> {
+        let (h2, hFloats) = cseRewriteTerm(env, head, true);
+        ([h2], hFloats)
+    },
+    Cons(head, tail) -> {
+        let (h2, hFloats) = cseRewriteTerm(env, head, true);
+        let tailMark = cseTrailMark(env);
+        let (tail2, tailFloats) = cseRewriteBlockItems(env, tail);
+        cseTrailRollback(env, tailMark);
+        let tailNode = MkTerm {
+            tspan: head.tspan,
+            tscm: match listRev(tail2) {
+                Cons(last, _) -> last.tscm,
+                Nil -> head.tscm,
+            },
+            tnode: TmBlock(Cons(h2, tail2)),
+        };
+        let wrappedTail = match tailFloats {
+            Nil -> Cons(h2, tail2),
+            _ -> {
+                let tailOnly = match tail2 {
+                    Cons(single, Nil) -> single,
+                    _ -> MkTerm { tspan: tailNode.tspan, tscm: tailNode.tscm, tnode: TmBlock(tail2) },
+                };
+                [h2, cseWrapFloats(tailNode.tspan, tailFloats, tailOnly)]
+            },
+        };
+        (wrappedTail, hFloats)
+    },
+}
+
+def cseRewriteTerm(env: CseEnv, tm: TaggedTerm, allowFloat: Bool): (TaggedTerm, List CseFloat) =
+    match cseLookupHit(env, tm) {
+        Some(hitTm) -> (hitTm, Nil),
+        None -> match tm.tnode {
+            TmLit(_) -> (tm, Nil),
+            TmVar(_) -> (tm, Nil),
+            TmGlobalVar(_) -> (tm, Nil),
+            TmLet(vd, val, body) -> {
+                let (val2, valFloats) = cseRewriteTerm(env, val, allowFloat);
+                let mark = cseTrailMark(env);
+                cseEvictVar(env, vd.vname);
+                match val2.tnode {
+                    TmLit(_) -> cseInsertAlias(env, vd.vname, CseAlias { caSrcVar: "", caTerm: val2 }),
+                    TmVar(src) if (src != vd.vname) -> {
+                        let resolved = match mapGet(env.ceAliases, src) {
+                            Some(ca) -> ca,
+                            None -> CseAlias { caSrcVar: src, caTerm: val2 },
+                        };
+                        cseInsertAlias(env, vd.vname, resolved)
+                    },
+                    _ ->
+                        if (isWorthyCseCandidate(val2)
+                            && !typeHasMutableOrUnsafe(env.ceCtx.poAdtReg, env.ceCtx.poTyCache, schemeBody(vd.vscm))
+                            && purityIsPure(classifyExprPurity(env.ceCtx, val2, false))
+                            && !termMentionsFreeVar(val2, vd.vname, Nil)) {
+                            match cseCanonKeyAndFvs(env, val2) {
+                                Some((k, fvs)) -> cseInsertAvail(env, AvailEntry {
+                                    aeKey: k,
+                                    aeBinder: vd.vname,
+                                    aeFreeVars: fvs,
+                                    aeUseCount: cell 1,
+                                }),
+                                None -> (),
+                            }
+                        },
+                };
+                let (body2, bodyFloats) = cseRewriteTerm(env, body, true);
+                let bodyWrapped = cseWrapFloats(body.tspan, bodyFloats, body2);
+                cseTrailRollback(env, mark);
+                (MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(vd, val2, bodyWrapped) }, valFloats)
+            },
+            TmBlock(es) -> {
+                let mark = cseTrailMark(env);
+                let (es2, headFloats) = cseRewriteBlockItems(env, es);
+                cseTrailRollback(env, mark);
+                let blk = match es2 {
+                    Cons(single, Nil) -> single,
+                    _ -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBlock(es2) },
+                };
+                (blk, headFloats)
+            },
+            TmMakeCls(vd, cls, body) -> {
+                let mark = cseTrailMark(env);
+                cseEvictVar(env, vd.vname);
+                let (body2, bodyFloats) = cseRewriteTerm(env, body, true);
+                let body3 = cseWrapFloats(body.tspan, bodyFloats, body2);
+                cseTrailRollback(env, mark);
+                (MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeCls(vd, cls, body3) }, Nil)
+            },
+            TmIf(c, t, e) -> {
+                let (c2, cFloats) = cseRewriteTerm(env, c, allowFloat);
+                let mark = cseTrailMark(env);
+                let (t2, tFloats) = cseRewriteTerm(env, t, true);
+                let t3 = cseWrapFloats(t.tspan, tFloats, t2);
+                cseTrailRollback(env, mark);
+                let (e2, eFloats) = cseRewriteTerm(env, e, true);
+                let e3 = cseWrapFloats(e.tspan, eFloats, e2);
+                cseTrailRollback(env, mark);
+                (MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(c2, t3, e3) }, cFloats)
+            },
+            TmWhile(c, b) -> {
+                let mark = cseTrailMark(env);
+                let (c2, cFloats) = cseRewriteTerm(env, c, true);
+                let c3 = cseWrapFloats(c.tspan, cFloats, c2);
+                cseTrailRollback(env, mark);
+                let (b2, bFloats) = cseRewriteTerm(env, b, true);
+                let b3 = cseWrapFloats(b.tspan, bFloats, b2);
+                cseTrailRollback(env, mark);
+                (MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmWhile(c3, b3) }, Nil)
+            },
+            TmMatch(s, arms) -> {
+                let (s2, sFloats) = cseRewriteTerm(env, s, allowFloat);
+                let mark = cseTrailMark(env);
+                let arms2 = listMap(arms, (a: CoreArm) -> {
+                    let armMark = cseTrailMark(env);
+                    cseEvictVars(env, patBoundNames(a.caPat, Nil));
+                    let g2 = match a.caGuard {
+                        Some(g) -> {
+                            let gMark = cseTrailMark(env);
+                            let (g1, gFloats) = cseRewriteTerm(env, g, true);
+                            let gWrapped = cseWrapFloats(g.tspan, gFloats, g1);
+                            cseTrailRollback(env, gMark);
+                            Some(gWrapped)
+                        },
+                        None -> None,
+                    };
+                    let (b2, bFloats) = cseRewriteTerm(env, a.caBody, true);
+                    let b3 = cseWrapFloats(a.caBody.tspan, bFloats, b2);
+                    cseTrailRollback(env, armMark);
+                    MkCoreArm { caPat: a.caPat, caGuard: g2, caBody: b3 }
+                });
+                cseTrailRollback(env, mark);
+                (MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(s2, arms2) }, sFloats)
+            },
+            TmBin(OpAnd, l, r) -> {
+                let (l2, lFloats) = cseRewriteTerm(env, l, allowFloat);
+                let mark = cseTrailMark(env);
+                let (r2, rFloats) = cseRewriteTerm(env, r, true);
+                let r3 = cseWrapFloats(r.tspan, rFloats, r2);
+                cseTrailRollback(env, mark);
+                let rebuilt = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpAnd, l2, r3) };
+                match cseLookupHit(env, rebuilt) {
+                    Some(hit) -> (hit, lFloats),
+                    None -> {
+                        let (res, fls) = cseMaybeFloatCandidate(env, rebuilt, allowFloat);
+                        (res, listAppend(lFloats, fls))
+                    },
+                }
+            },
+            TmBin(OpOr, l, r) -> {
+                let (l2, lFloats) = cseRewriteTerm(env, l, allowFloat);
+                let mark = cseTrailMark(env);
+                let (r2, rFloats) = cseRewriteTerm(env, r, true);
+                let r3 = cseWrapFloats(r.tspan, rFloats, r2);
+                cseTrailRollback(env, mark);
+                let rebuilt = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpOr, l2, r3) };
+                match cseLookupHit(env, rebuilt) {
+                    Some(hit) -> (hit, lFloats),
+                    None -> {
+                        let (res, fls) = cseMaybeFloatCandidate(env, rebuilt, allowFloat);
+                        (res, listAppend(lFloats, fls))
+                    },
+                }
+            },
+            TmBin(op, l, r) -> {
+                let (newArgs, argFloats) = cseRewriteArgList(env, [l, r], allowFloat);
+                let rebuilt = match newArgs {
+                    Cons(l2, Cons(r2, Nil)) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(op, l2, r2) },
+                    _ -> tm,
+                };
+                match cseLookupHit(env, rebuilt) {
+                    Some(hit) -> (hit, argFloats),
+                    None -> {
+                        let (res, fls) = cseMaybeFloatCandidate(env, rebuilt, allowFloat);
+                        (res, listAppend(argFloats, fls))
+                    },
+                }
+            },
+            TmUn(op, e) -> {
+                let (e2, eFloats) = cseRewriteTerm(env, e, allowFloat);
+                let rebuilt = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(op, e2) };
+                match cseLookupHit(env, rebuilt) {
+                    Some(hit) -> (hit, eFloats),
+                    None -> {
+                        let (res, fls) = cseMaybeFloatCandidate(env, rebuilt, allowFloat);
+                        (res, listAppend(eFloats, fls))
+                    },
+                }
+            },
+            TmGetTag(e) -> {
+                let (e2, eFloats) = cseRewriteTerm(env, e, allowFloat);
+                let rebuilt = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmGetTag(e2) };
+                match cseLookupHit(env, rebuilt) {
+                    Some(hit) -> (hit, eFloats),
+                    None -> {
+                        let (res, fls) = cseMaybeFloatCandidate(env, rebuilt, allowFloat);
+                        (res, listAppend(eFloats, fls))
+                    },
+                }
+            },
+            TmApplyDir(vd, args) -> {
+                let (args2, argFloats) = cseRewriteArgList(env, args, allowFloat);
+                let rebuilt = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, args2) };
+                match cseLookupHit(env, rebuilt) {
+                    Some(hit) -> (hit, argFloats),
+                    None -> {
+                        let (res, fls) = cseMaybeFloatCandidate(env, rebuilt, allowFloat);
+                        (res, listAppend(argFloats, fls))
+                    },
+                }
+            },
+            TmApplyCls(c, args) -> {
+                let (all2, allFloats) = cseRewriteArgList(env, Cons(c, args), allowFloat);
+                let rebuilt = match all2 {
+                    Cons(c2, args2) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyCls(c2, args2) },
+                    Nil -> tm,
+                };
+                (rebuilt, allFloats)
+            },
+            TmTuple(es) -> {
+                let (es2, esFloats) = cseRewriteArgList(env, es, allowFloat);
+                let rebuilt = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmTuple(es2) };
+                match cseLookupHit(env, rebuilt) {
+                    Some(hit) -> (hit, esFloats),
+                    None -> {
+                        let (res, fls) = cseMaybeFloatCandidate(env, rebuilt, allowFloat);
+                        (res, listAppend(esFloats, fls))
+                    },
+                }
+            },
+            TmMakeData(tn, tg, fs, ftys, targs) -> {
+                let (fs2, fsFloats) = cseRewriteArgList(env, fs, allowFloat);
+                let rebuilt = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeData(tn, tg, fs2, ftys, targs) };
+                match cseLookupHit(env, rebuilt) {
+                    Some(hit) -> (hit, fsFloats),
+                    None -> {
+                        let (res, fls) = cseMaybeFloatCandidate(env, rebuilt, allowFloat);
+                        (res, listAppend(fsFloats, fls))
+                    },
+                }
+            },
+        },
+    }
+
+def cseOptimizeTerm(ctx: PureOptCtx, tm: TaggedTerm): TaggedTerm = {
+    let env = CseEnv {
+        ceCtx: ctx,
+        ceRepeatCounts: mapNew(),
+        ceAvail: mapNew(),
+        ceVarDeps: mapNew(),
+        ceAliases: mapNew(),
+        ceAliasDeps: mapNew(),
+        ceTrail: vecNew(),
+    };
+    let anyRepeat = cell false;
+    csePreCountTerm(env, tm, anyRepeat);
+    if (!@anyRepeat) tm
+    else {
+        let (rewritten, floats) = cseRewriteTerm(env, tm, true);
+        cseWrapFloats(tm.tspan, floats, rewritten)
+    }
+}
+
+// ============================================================================
+// Top-Level Pass Entry Point
+// ============================================================================
+
+pub def optimizePureLicmAndCse(
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo,
+    strCmpPure: Bool,
+    nextBinderId: Cell Int
+): List GlobalValDef = {
+    let tyCache: Map String Bool = mapNew();
+    let fnPurity = computeAllFnPurity(fns, fnNames, externs, adtReg, tyCache, strCmpPure);
+    let ctx = PureOptCtx {
+        poFns: fns,
+        poExterns: externs,
+        poAdtReg: adtReg,
+        poTyCache: tyCache,
+        poStrCmpPure: strCmpPure,
+        poFnPurity: fnPurity,
+        poNextId: nextBinderId,
+        poLicmCount: cell 0,
+        poCseCount: cell 0,
+    };
+    forEach(fnNames, fnm ->
+        forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+            let afterLicm = if (termHasWhile(fd.fnBody)) licmRewriteTerm(ctx, fd.fnBody) else fd.fnBody;
+            let afterCse = cseOptimizeTerm(ctx, afterLicm);
+            mapInsert(fns, fnm, withFunBody(fd, afterCse))
+        })
+    );
+    let outGlobs = listMap(globals, (gv: GlobalValDef) -> {
+        let afterLicm = if (termHasWhile(gv.gvInit)) licmRewriteTerm(ctx, gv.gvInit) else gv.gvInit;
+        let afterCse = cseOptimizeTerm(ctx, afterLicm);
+        MkGlobalValDef { gvName: gv.gvName, gvSpan: gv.gvSpan, gvTy: gv.gvTy, gvInit: afterCse }
+    });
+    match getEnv("SIDRA_LICM_STATS") {
+        Some("1") -> eprintLn(
+            "[sidra-licm] licm_hoisted=" + intToStr(@ctx.poLicmCount)
+            + " cse_eliminated=" + intToStr(@ctx.poCseCount)
+        ),
+        _ -> (),
+    };
+    outGlobs
+}
