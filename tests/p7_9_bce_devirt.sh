@@ -417,6 +417,80 @@ def nestedWhileMut(a: MutArray Int): Int = {
     @acc
 }
 
+def negMaskBitAnd(a: MutArray Int, h: Int): Int = {
+    let mask = -1;
+    if (arrayLen(a) > 0) arrayGet(a, h & mask) else 0
+}
+
+def subZeroMaskBitAnd(a: MutArray Int, x: Int, h: Int): Int = {
+    let mask = x - 1;
+    if (arrayLen(a) > 0 && x <= arrayLen(a)) arrayGet(a, h & mask) else 0
+}
+
+def sideEffectLhsBitAnd(a: MutArray Int, h: Int): Int = {
+    let m = cell 0;
+    if (0 <= @m && @m < arrayLen(a)) {
+        arrayGet(a, ({ m <- -1; h }) & @m)
+    } else 0
+}
+
+def incWrapWhile(a: MutArray Int): Int = {
+    let i = cell 9223372036854775807;
+    let step = cell 0;
+    let acc = cell 0;
+    while (@step < 2) {
+        if (@i < arrayLen(a)) {
+            acc <- @acc + arrayGet(a, @i)
+        };
+        i <- @i + 1;
+        step <- @step + 1
+    };
+    @acc
+}
+
+def decWrapWhile(a: MutArray Int): Int = {
+    let minVal = (-9223372036854775807) - 1;
+    let i = cell minVal;
+    let step = cell 0;
+    let acc = cell 0;
+    while (@step < 2) {
+        if (@i >= 0) {
+            acc <- @acc + arrayGet(a, @i)
+        };
+        i <- @i - 1;
+        step <- @step + 1
+    };
+    @acc
+}
+
+def matchGuardMutate(a: MutArray Int, x: Int): Int = {
+    let i = cell 0;
+    if (0 <= @i && @i < arrayLen(a)) {
+        match x {
+            k if ({ i <- -1; k == 999 }) -> 1,
+            _ -> arrayGet(a, @i),
+        }
+    } else 0
+}
+
+data BoxChain {
+    BCNil,
+    BCCons(Int, BoxChain),
+}
+
+def trmcShadowPat(a: MutArray Int, idx: Int, xs: BoxChain): BoxChain =
+    if (0 <= idx && idx < arrayLen(a)) {
+        match xs {
+            BCNil -> BCNil,
+            BCCons(idx, rest) -> BCCons(arrayGet(a, idx), trmcShadowPat(a, 0, rest)),
+        }
+    } else BCNil
+
+def sumBoxChain(xs: BoxChain): Int = match xs {
+    BCNil -> 0,
+    BCCons(h, t) -> h + sumBoxChain(t),
+}
+
 def main(): Void = {
     let mode = if (argCount() > 1) argAt(1) else "none";
     let a = arrayNew(3, 11);
@@ -430,6 +504,13 @@ def main(): Void = {
         else if (mode == "shadow") shadowVar(a)
         else if (mode == "ovf_add") overflowGuardAdd(a, 9223372036854775807)
         else if (mode == "nested_while") nestedWhileMut(a)
+        else if (mode == "neg_mask") negMaskBitAnd(a, -5)
+        else if (mode == "subzero_mask") subZeroMaskBitAnd(a, 0, -5)
+        else if (mode == "lhs_effect_mask") sideEffectLhsBitAnd(a, -5)
+        else if (mode == "inc_wrap") incWrapWhile(a)
+        else if (mode == "dec_wrap") decWrapWhile(a)
+        else if (mode == "match_guard") matchGuardMutate(a, 1)
+        else if (mode == "trmc_shadow") sumBoxChain(trmcShadowPat(a, 0, BCCons(-1, BCNil)))
         else 42;
     printLn(intToStr(res))
 }
@@ -451,6 +532,8 @@ must_keep_oob = [
     "negIdx", "eqLenIdx", "readAfterInc", "escapedCell",
     "escapedViaClosure", "stepTwoWrap", "shadowVar",
     "overflowGuardAdd", "nestedWhileMut",
+    "negMaskBitAnd", "subZeroMaskBitAnd", "sideEffectLhsBitAnd",
+    "incWrapWhile", "decWrapWhile", "matchGuardMutate", "trmcShadowPat",
 ]
 for t in must_keep_oob:
     matched = [k for k in funcs if k == t or k.endswith("." + t)]
@@ -459,13 +542,13 @@ for t in must_keep_oob:
         oob = funcs[k].count("sdr_bounds_fail64")
         assert oob >= 1, f"SAFETY BUG: {k} elided sdr_bounds_fail64 (got {oob})"
 PYEOF
-echo "PASS [p79_bce_neg_ir_retained]: all 9 adversarial kernels retained @sdr_bounds_fail64"
+echo "PASS [p79_bce_neg_ir_retained]: all 16 adversarial kernels retained @sdr_bounds_fail64"
 PASS=$((PASS + 1))
 
 "$ABS_SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p79_bce_neg$EXE_EXT" "$TMP_DIR/p79_bce_neg.sdr"
 assert_eq "p79_bce_neg_baseline_ok" "42" "$("$TMP_DIR/p79_bce_neg$EXE_EXT")"
 
-for case_name in neg eqlen after_inc escape_fn escape_cls step2 shadow ovf_add nested_while; do
+for case_name in neg eqlen after_inc escape_fn escape_cls step2 shadow ovf_add nested_while neg_mask subzero_mask lhs_effect_mask inc_wrap dec_wrap match_guard trmc_shadow; do
     set +e
     "$TMP_DIR/p79_bce_neg$EXE_EXT" "$case_name" >"$TMP_DIR/neg_out.txt" 2>"$TMP_DIR/neg_err.txt"
     rc=$?

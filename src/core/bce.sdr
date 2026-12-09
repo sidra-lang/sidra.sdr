@@ -1,6 +1,6 @@
 // Intra-Procedural Zero-Z3 Lightweight Bounds-Check Elimination (`core.bce`)
 //
-// Maintains a purely functional, linear-time relational fact environment (`BceEnv`)
+// Maintains a purely functional, persistent trie-backed relational fact environment (`BceEnv`)
 // and flow-sensitive local non-escaping `Cell Int` bounds during Native LLVM codegen.
 // Proves `0 <= idx < len(container)` for `arrayGet` / `immArrayGet` / `arraySet` / `strByteAt`
 // without modifying Core IR syntax (100% transparent to Lean 4 `sidra-check`).
@@ -9,6 +9,7 @@ use std.control.{forEach, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
+use std.hash.hash
 use ast.{
     Type, TyCon, TyComp, schemeBody, listContainsStr, assocLookup, patBoundNames,
     Lit, LitInt, LitInt64, LitStr,
@@ -25,6 +26,98 @@ use core.{
 
 def bceI64Max(): Int64 = 9223372036854775807
 def bceI64Min(): Int64 = (-9223372036854775807) - 1
+def bceRelListCap(): Int = 64
+def bceDefaultWhileBudget(): Int = 4096
+
+// ============================================================================
+// Persistent Int/String Trie Maps (`O(log N)` lookup/insert, O(1) snapshots)
+// ============================================================================
+
+data BceIntMap a {
+    BceINil,
+    BceINode(Option a, BceIntMap a, BceIntMap a),
+}
+
+def bceIntMapGet(t: BceIntMap a, key: Int): Option a =
+    if (key < 0) None
+    else match t {
+        BceINil -> None,
+        BceINode(valOpt, left, right) ->
+            if (key == 0) valOpt
+            else if ((key & 1) == 0) bceIntMapGet(left, key >> 1)
+            else bceIntMapGet(right, key >> 1),
+    }
+
+def bceIntMapSet(t: BceIntMap a, key: Int, v: a): BceIntMap a =
+    if (key < 0) t
+    else match t {
+        BceINil ->
+            if (key == 0) BceINode(Some(v), BceINil, BceINil)
+            else if ((key & 1) == 0) BceINode(None, bceIntMapSet(BceINil, key >> 1, v), BceINil)
+            else BceINode(None, BceINil, bceIntMapSet(BceINil, key >> 1, v)),
+        BceINode(valOpt, left, right) ->
+            if (key == 0) BceINode(Some(v), left, right)
+            else if ((key & 1) == 0) BceINode(valOpt, bceIntMapSet(left, key >> 1, v), right)
+            else BceINode(valOpt, left, bceIntMapSet(right, key >> 1, v)),
+    }
+
+def bceIntMapFold(t: BceIntMap a, acc: b, fn: (b, a) -> b): b = match t {
+    BceINil -> acc,
+    BceINode(valOpt, left, right) -> {
+        let a1 = match valOpt { Some(v) -> fn(acc, v), None -> acc };
+        let a2 = bceIntMapFold(left, a1, fn);
+        bceIntMapFold(right, a2, fn)
+    },
+}
+
+data BceStrMap a {
+    BceStrMap {
+        bsmBuckets: BceIntMap (List (String, a)),
+    },
+}
+
+def bceStrMapEmpty(): BceStrMap a = BceStrMap { bsmBuckets: BceINil }
+
+def bceStrHashKey(k: String): Int = hash(k) & 2147483647
+
+def bceStrMapGet(m: BceStrMap a, k: String): Option a =
+    match bceIntMapGet(m.bsmBuckets, bceStrHashKey(k)) {
+        None -> None,
+        Some(bucket) -> assocLookup(bucket, k),
+    }
+
+def bceBucketReplace(bucket: List (String, a), k: String, v: a): (List (String, a), Bool) = match bucket {
+    Nil -> (Nil, false),
+    Cons((ek, ev), rest) ->
+        if (ek == k) (Cons((k, v), rest), true)
+        else {
+            let (nextRest, found) = bceBucketReplace(rest, k, v);
+            (Cons((ek, ev), nextRest), found)
+        },
+}
+
+def bceStrMapSet(m: BceStrMap a, k: String, v: a): BceStrMap a = {
+    let hk = bceStrHashKey(k);
+    let nextBucket = match bceIntMapGet(m.bsmBuckets, hk) {
+        None -> [(k, v)],
+        Some(bucket) -> {
+            let (replaced, found) = bceBucketReplace(bucket, k, v);
+            if (found) replaced else Cons((k, v), bucket)
+        },
+    };
+    BceStrMap { bsmBuckets: bceIntMapSet(m.bsmBuckets, hk, nextBucket) }
+}
+
+def bceStrMapPairs(m: BceStrMap a): List (String, a) =
+    bceIntMapFold(m.bsmBuckets, Nil, (acc, bucket) -> {
+        let cur = cell acc;
+        forEach(bucket, pair -> cur <- Cons(pair, @cur));
+        @cur
+    })
+
+// ============================================================================
+// Relational Environment & State Types
+// ============================================================================
 
 pub data BceCmpKind { BceLt, BceLe, BceEq, BceNe }
 
@@ -49,16 +142,16 @@ pub data BceCellBounds {
 
 pub data BceEnv {
     BceEnv {
-        beVarIds: List (String, Int),
-        beMin: List (Int, Int64),
-        beMax: List (Int, Int64),
-        beLenOf: List (Int, Int),
+        beVarIds: BceStrMap Int,
+        beMin: BceIntMap Int64,
+        beMax: BceIntMap Int64,
+        beLenOf: BceIntMap Int,
         beLt: List (Int, Int),
         beLe: List (Int, Int),
         beEq: List (Int, Int),
         beSub: List (Int, Int, Int64),
         beLtOff: List (Int, Int, Int64),
-        beBoolPreds: List (Int, BcePred),
+        beBoolPreds: BceIntMap BcePred,
     },
 }
 
@@ -69,7 +162,11 @@ pub data BceFnState {
         bfFns: Map String FunDef,
         bfExterns: Map String ExternDef,
         bfEnv: Cell BceEnv,
-        bfCells: Cell (List (String, BceCellBounds)),
+        bfCells: Cell (BceStrMap BceCellBounds),
+        bfWriteLog: Cell (List String),
+        bfWriteLen: Cell Int,
+        bfDiverged: Cell Bool,
+        bfWhileBudget: Cell Int,
     },
 }
 
@@ -87,16 +184,16 @@ data BceValInfo {
 }
 
 def emptyBceEnv(): BceEnv = BceEnv {
-    beVarIds: Nil,
-    beMin: Nil,
-    beMax: Nil,
-    beLenOf: Nil,
+    beVarIds: bceStrMapEmpty(),
+    beMin: BceINil,
+    beMax: BceINil,
+    beLenOf: BceINil,
     beLt: Nil,
     beLe: Nil,
     beEq: Nil,
     beSub: Nil,
     beLtOff: Nil,
-    beBoolPreds: Nil,
+    beBoolPreds: BceINil,
 }
 
 def emptyCellBounds(): BceCellBounds = BceCellBounds {
@@ -106,6 +203,12 @@ def emptyCellBounds(): BceCellBounds = BceCellBounds {
     cbLe: Nil,
     cbLtOff: Nil,
 }
+
+def bceCellBoundsIsEmpty(cb: BceCellBounds): Bool =
+    match (cb.cbMin, cb.cbMax, cb.cbLt, cb.cbLe, cb.cbLtOff) {
+        (None, None, Nil, Nil, Nil) -> true,
+        _ -> false,
+    }
 
 def allocBceId(st: BceFnState): Int = {
     let id = @st.bfNextId;
@@ -230,7 +333,7 @@ def bceAnalyzeSafeCells(
 }
 
 // ============================================================================
-// Persistent Bound Table Helpers
+// Persistent Bound Table Helpers (Trie Maps + Capped Relation Lists)
 // ============================================================================
 
 def bceMinOptMax(a: Option Int64, b: Option Int64): Option Int64 = match (a, b) {
@@ -245,13 +348,18 @@ def bceMaxOptMin(a: Option Int64, b: Option Int64): Option Int64 = match (a, b) 
     (Some(x), Some(y)) -> Some(if (x <= y) x else y),
 }
 
-def bceAssocInt(xs: List (Int, a), key: Int): Option a = match xs {
-    Nil -> None,
-    Cons((k, v), rest) -> if (k == key) Some(v) else bceAssocInt(rest, key),
-}
+def bceTakeCap(xs: List a, n: Int): List a =
+    if (n <= 0) Nil
+    else match xs {
+        Nil -> Nil,
+        Cons(h, t) -> Cons(h, bceTakeCap(t, n - 1)),
+    }
 
-def bceGetMin(env: BceEnv, id: Int): Option Int64 = bceAssocInt(env.beMin, id)
-def bceGetMax(env: BceEnv, id: Int): Option Int64 = bceAssocInt(env.beMax, id)
+def bceConsCap(item: a, xs: List a): List a =
+    Cons(item, bceTakeCap(xs, bceRelListCap() - 1))
+
+def bceGetMin(env: BceEnv, id: Int): Option Int64 = bceIntMapGet(env.beMin, id)
+def bceGetMax(env: BceEnv, id: Int): Option Int64 = bceIntMapGet(env.beMax, id)
 
 def bceAddMin(env: BceEnv, id: Int, v: Int64): BceEnv =
     if (id <= 0) env
@@ -260,7 +368,7 @@ def bceAddMin(env: BceEnv, id: Int, v: Int64): BceEnv =
         if (!ok) env
         else BceEnv {
             beVarIds: env.beVarIds,
-            beMin: Cons((id, v), env.beMin),
+            beMin: bceIntMapSet(env.beMin, id, v),
             beMax: env.beMax,
             beLenOf: env.beLenOf,
             beLt: env.beLt,
@@ -280,7 +388,7 @@ def bceAddMax(env: BceEnv, id: Int, v: Int64): BceEnv =
         else BceEnv {
             beVarIds: env.beVarIds,
             beMin: env.beMin,
-            beMax: Cons((id, v), env.beMax),
+            beMax: bceIntMapSet(env.beMax, id, v),
             beLenOf: env.beLenOf,
             beLt: env.beLt,
             beLe: env.beLe,
@@ -291,9 +399,9 @@ def bceAddMax(env: BceEnv, id: Int, v: Int64): BceEnv =
         }
     }
 
-def bceAddPairUnique(xs: List (Int, Int), a: Int, b: Int): List (Int, Int) =
+def bceAddPairUniqueCap(xs: List (Int, Int), a: Int, b: Int): List (Int, Int) =
     if (any(xs, p -> { let (x, y) = p; x == a && y == b })) xs
-    else Cons((a, b), xs)
+    else bceConsCap((a, b), xs)
 
 def bceAddLt(env: BceEnv, a: Int, b: Int): BceEnv =
     if (a <= 0 || b <= 0 || a == b) env
@@ -302,7 +410,7 @@ def bceAddLt(env: BceEnv, a: Int, b: Int): BceEnv =
         beMin: env.beMin,
         beMax: env.beMax,
         beLenOf: env.beLenOf,
-        beLt: bceAddPairUnique(env.beLt, a, b),
+        beLt: bceAddPairUniqueCap(env.beLt, a, b),
         beLe: env.beLe,
         beEq: env.beEq,
         beSub: env.beSub,
@@ -318,7 +426,7 @@ def bceAddLe(env: BceEnv, a: Int, b: Int): BceEnv =
         beMax: env.beMax,
         beLenOf: env.beLenOf,
         beLt: env.beLt,
-        beLe: bceAddPairUnique(env.beLe, a, b),
+        beLe: bceAddPairUniqueCap(env.beLe, a, b),
         beEq: env.beEq,
         beSub: env.beSub,
         beLtOff: env.beLtOff,
@@ -335,7 +443,7 @@ def bceAddEq(env: BceEnv, a: Int, b: Int): BceEnv =
             beLenOf: env.beLenOf,
             beLt: env.beLt,
             beLe: env.beLe,
-            beEq: bceAddPairUnique(bceAddPairUnique(env.beEq, a, b), b, a),
+            beEq: bceAddPairUniqueCap(bceAddPairUniqueCap(env.beEq, a, b), b, a),
             beSub: env.beSub,
             beLtOff: env.beLtOff,
             beBoolPreds: env.beBoolPreds,
@@ -353,7 +461,7 @@ def bceAddLenOf(env: BceEnv, arrId: Int, lenId: Int): BceEnv =
             beVarIds: env.beVarIds,
             beMin: env.beMin,
             beMax: env.beMax,
-            beLenOf: bceAddPairUnique(env.beLenOf, arrId, lenId),
+            beLenOf: bceIntMapSet(env.beLenOf, arrId, lenId),
             beLt: env.beLt,
             beLe: env.beLe,
             beEq: env.beEq,
@@ -374,7 +482,7 @@ def bceAddSub(env: BceEnv, dId: Int, xId: Int, k: Int64): BceEnv =
         beLt: env.beLt,
         beLe: env.beLe,
         beEq: env.beEq,
-        beSub: Cons((dId, xId, k), env.beSub),
+        beSub: bceConsCap((dId, xId, k), env.beSub),
         beLtOff: env.beLtOff,
         beBoolPreds: env.beBoolPreds,
     }
@@ -385,7 +493,7 @@ def bceAddLtOff(env: BceEnv, xId: Int, yId: Int, k: Int64): BceEnv =
         let e1 = bceAddLt(env, xId, yId);
         let merged =
             if (any(e1.beLtOff, t -> { let (tx, ty, tk) = t; tx == xId && ty == yId && tk >= k })) e1.beLtOff
-            else Cons((xId, yId, k), e1.beLtOff);
+            else bceConsCap((xId, yId, k), e1.beLtOff);
         BceEnv {
             beVarIds: e1.beVarIds,
             beMin: e1.beMin,
@@ -401,7 +509,7 @@ def bceAddLtOff(env: BceEnv, xId: Int, yId: Int, k: Int64): BceEnv =
     }
 
 def bceAddVarId(env: BceEnv, varName: String, id: Int): BceEnv = BceEnv {
-    beVarIds: Cons((varName, id), env.beVarIds),
+    beVarIds: bceStrMapSet(env.beVarIds, varName, id),
     beMin: env.beMin,
     beMax: env.beMax,
     beLenOf: env.beLenOf,
@@ -425,13 +533,13 @@ def bceAddBoolPred(env: BceEnv, id: Int, pred: BcePred): BceEnv =
         beEq: env.beEq,
         beSub: env.beSub,
         beLtOff: env.beLtOff,
-        beBoolPreds: Cons((id, pred), env.beBoolPreds),
+        beBoolPreds: bceIntMapSet(env.beBoolPreds, id, pred),
     }
 
 def bceEnsureLenIdForVar(st: BceFnState, env: BceEnv, arrName: String): (BceEnv, Option Int) =
-    match assocLookup(env.beVarIds, arrName) {
+    match bceStrMapGet(env.beVarIds, arrName) {
         None -> (env, None),
-        Some(arrId) -> match bceAssocInt(env.beLenOf, arrId) {
+        Some(arrId) -> match bceIntMapGet(env.beLenOf, arrId) {
             Some(lenId) -> (env, Some(lenId)),
             None -> {
                 let lenId = allocBceId(st);
@@ -545,11 +653,11 @@ def bceIdLtOff(env: BceEnv, a: Int, b: Int, k: Int64): Bool =
         _ -> false,
     }
 
-def bceGetValInfo(st: BceFnState, env: BceEnv, cells: List (String, BceCellBounds), tm: TaggedTerm): (BceEnv, BceValInfo) =
+def bceGetValInfo(st: BceFnState, env: BceEnv, cells: BceStrMap BceCellBounds, tm: TaggedTerm): (BceEnv, BceValInfo) =
     match bceIntLitVal(tm) {
         Some(c) -> (env, BceValInfo { viId: None, viMin: Some(c), viMax: Some(c), viLt: Nil, viLe: Nil, viLtOff: Nil }),
         None -> match tm.tnode {
-            TmVar(v) -> match assocLookup(env.beVarIds, v) {
+            TmVar(v) -> match bceStrMapGet(env.beVarIds, v) {
                 Some(id) -> (env, BceValInfo {
                     viId: Some(id),
                     viMin: bceGetMin(env, id),
@@ -562,7 +670,7 @@ def bceGetValInfo(st: BceFnState, env: BceEnv, cells: List (String, BceCellBound
             },
             TmApplyDir(vd, Cons(arg0, Nil)) if (bceIsCellGet(vd.vname, st.bfFns, st.bfExterns)) ->
                 match arg0.tnode {
-                    TmVar(c) if (mapContains(st.bfSafeCells, c)) -> match assocLookup(cells, c) {
+                    TmVar(c) if (mapContains(st.bfSafeCells, c)) -> match bceStrMapGet(cells, c) {
                         Some(cb) -> (env, BceValInfo {
                             viId: None,
                             viMin: cb.cbMin,
@@ -647,17 +755,32 @@ def bceInfoLtOffId(env: BceEnv, vi: BceValInfo, targetId: Int, k: Int64): Bool =
     })
 
 // ============================================================================
-// Cell State Mutation & Joining
+// Cell State Mutation & Write-Log Joining
 // ============================================================================
 
-def bceSetCellBounds(cells: List (String, BceCellBounds), c: String, cb: BceCellBounds): List (String, BceCellBounds) =
-    Cons((c, cb), cells)
+def bceSetCellBounds(cells: BceStrMap BceCellBounds, c: String, cb: BceCellBounds): BceStrMap BceCellBounds =
+    bceStrMapSet(cells, c, cb)
 
-def bceClearCell(cells: List (String, BceCellBounds), c: String): List (String, BceCellBounds) =
-    match assocLookup(cells, c) {
+def bceClearCell(cells: BceStrMap BceCellBounds, c: String): BceStrMap BceCellBounds =
+    match bceStrMapGet(cells, c) {
         None -> cells,
-        Some(_) -> Cons((c, emptyCellBounds()), cells),
+        Some(cb) -> if (bceCellBoundsIsEmpty(cb)) cells else bceStrMapSet(cells, c, emptyCellBounds()),
     }
+
+pub def bceClearWrittenFromCells(cells: BceStrMap BceCellBounds, written: List String): BceStrMap BceCellBounds = {
+    let cur = cell cells;
+    forEach(written, c -> cur <- bceClearCell(@cur, c));
+    @cur
+}
+
+def bceClearAllCells(cells: BceStrMap BceCellBounds): BceStrMap BceCellBounds = {
+    let cur = cell cells;
+    forEach(bceStrMapPairs(cells), entry -> {
+        let (c, cb) = entry;
+        if (!bceCellBoundsIsEmpty(cb)) cur <- bceStrMapSet(@cur, c, emptyCellBounds())
+    });
+    @cur
+}
 
 def bceCellAddMin(cb: BceCellBounds, v: Int64): BceCellBounds = BceCellBounds {
     cbMin: bceMinOptMax(cb.cbMin, Some(v)),
@@ -680,7 +803,7 @@ def bceCellAddLt(cb: BceCellBounds, tgt: Int): BceCellBounds =
     else BceCellBounds {
         cbMin: cb.cbMin,
         cbMax: cb.cbMax,
-        cbLt: if (any(cb.cbLt, x -> x == tgt)) cb.cbLt else Cons(tgt, cb.cbLt),
+        cbLt: if (any(cb.cbLt, x -> x == tgt)) cb.cbLt else bceConsCap(tgt, cb.cbLt),
         cbLe: cb.cbLe,
         cbLtOff: cb.cbLtOff,
     }
@@ -691,7 +814,7 @@ def bceCellAddLe(cb: BceCellBounds, tgt: Int): BceCellBounds =
         cbMin: cb.cbMin,
         cbMax: cb.cbMax,
         cbLt: cb.cbLt,
-        cbLe: if (any(cb.cbLe, x -> x == tgt)) cb.cbLe else Cons(tgt, cb.cbLe),
+        cbLe: if (any(cb.cbLe, x -> x == tgt)) cb.cbLe else bceConsCap(tgt, cb.cbLe),
         cbLtOff: cb.cbLtOff,
     }
 
@@ -701,7 +824,7 @@ def bceCellAddLtOff(cb: BceCellBounds, tgt: Int, k: Int64): BceCellBounds =
         let c1 = bceCellAddLt(cb, tgt);
         let merged =
             if (any(c1.cbLtOff, p -> { let (tx, tk) = p; tx == tgt && tk >= k })) c1.cbLtOff
-            else Cons((tgt, k), c1.cbLtOff);
+            else bceConsCap((tgt, k), c1.cbLtOff);
         BceCellBounds {
             cbMin: c1.cbMin,
             cbMax: c1.cbMax,
@@ -711,25 +834,9 @@ def bceCellAddLtOff(cb: BceCellBounds, tgt: Int, k: Int64): BceCellBounds =
         }
     }
 
-def bceCollectWrittenCellsAcc(
-    st: BceFnState,
-    tm: TaggedTerm,
-    out: Map String Bool
-): Void = match tm.tnode {
-    TmApplyDir(vd, Cons(arg0, Cons(arg1, Nil))) if (bceIsCellSet(vd.vname, st.bfFns, st.bfExterns)) -> {
-        match arg0.tnode {
-            TmVar(c) if (mapContains(st.bfSafeCells, c)) -> mapInsert(out, c, true),
-            _ -> (),
-        };
-        bceCollectWrittenCellsAcc(st, arg1, out)
-    },
-    _ -> eachChild(tm, ch -> bceCollectWrittenCellsAcc(st, ch, out)),
-}
-
-def bceCollectWrittenCells(st: BceFnState, tm: TaggedTerm): Map String Bool = {
-    let out: Map String Bool = mapNew();
-    bceCollectWrittenCellsAcc(st, tm, out);
-    out
+def bceDirtyContains(dirtyOpt: Option (Map String Bool), nm: String): Bool = match dirtyOpt {
+    None -> false,
+    Some(m) -> mapContains(m, nm),
 }
 
 // ============================================================================
@@ -766,16 +873,16 @@ def bceCanAddWithoutOverflow(env: BceEnv, vi: BceValInfo, k: Int64, upperBoundId
 def bceApplyRelCmp(
     st: BceFnState,
     env: BceEnv,
-    cells: List (String, BceCellBounds),
-    dirtyCells: Map String Bool,
+    cells: BceStrMap BceCellBounds,
+    dirtyOpt: Option (Map String Bool),
     op: BceCmpKind,
     lhsTm: TaggedTerm,
     rhsTm: TaggedTerm
-): (BceEnv, List (String, BceCellBounds)) = {
+): (BceEnv, BceStrMap BceCellBounds) = {
     let isCleanCellTm = (t: TaggedTerm) -> match t.tnode {
         TmApplyDir(vd, Cons(a0, Nil)) if (bceIsCellGet(vd.vname, st.bfFns, st.bfExterns)) ->
             match a0.tnode {
-                TmVar(cn) -> mapContains(st.bfSafeCells, cn) && !mapContains(dirtyCells, cn),
+                TmVar(cn) -> mapContains(st.bfSafeCells, cn) && !bceDirtyContains(dirtyOpt, cn),
                 _ -> false,
             },
         _ -> false,
@@ -793,37 +900,34 @@ def bceApplyRelCmp(
     let cellsRef = cell cells;
 
     let applyLt = () -> {
-        // Constant bounds
         forEach(lvi.viMin, mn -> if (mn < bceI64Max()) {
             forEach(rvi.viId, rid -> envRef <- bceAddMin(@envRef, rid, mn + 1));
             forEach(rCellOpt, cn -> {
-                let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                 cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddMin(cur, mn + 1))
             })
         });
         forEach(rvi.viMax, mx -> if (mx > bceI64Min()) {
             forEach(lvi.viId, lid -> envRef <- bceAddMax(@envRef, lid, mx - 1));
             forEach(lCellOpt, cn -> {
-                let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                 cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddMax(cur, mx - 1))
             })
         });
-        // Direct id < id
         match (lvi.viId, rvi.viId) {
             (Some(lid), Some(rid)) -> envRef <- bceAddLt(@envRef, lid, rid),
             _ -> (),
         };
-        // Cell < id
         match (lCellOpt, rvi.viId) {
             (Some(cn), Some(rid)) -> {
-                let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                 cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddLt(cur, rid))
             },
             _ -> (),
         };
         // Check rhs == n - k (k >= 0) with n >= 0 => lhs + k < n (no overflow)
         match bceSplitAddLit(rhsTm) {
-            Some((baseR, offR)) if (offR <= 0) -> {
+            Some((baseR, offR)) if (offR <= 0 && offR > bceI64Min()) -> {
                 let k = 0 - offR; // >= 0
                 if (k >= 0) {
                     let (env3, bvi) = bceGetValInfo(st, @envRef, @cellsRef, baseR);
@@ -832,7 +936,7 @@ def bceApplyRelCmp(
                         forEach(bvi.viId, nid -> {
                             forEach(lvi.viId, lid -> envRef <- bceAddLtOff(@envRef, lid, nid, k));
                             forEach(lCellOpt, cn -> {
-                                let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                                let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                                 cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddLtOff(cur, nid, k))
                             })
                         })
@@ -851,7 +955,7 @@ def bceApplyRelCmp(
                         forEach(bvi.viId, bid -> envRef <- bceAddLtOff(@envRef, bid, rid, k));
                         if (isCleanCellTm(baseL)) {
                             forEach(getCellName(baseL), cn -> {
-                                let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                                let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                                 cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddLtOff(cur, rid, k))
                             })
                         }
@@ -860,7 +964,7 @@ def bceApplyRelCmp(
             },
             _ -> (),
         };
-        // Also propagate if rvi.viId has beSub(rid, nid, k) with k >= 0 and nid >= 0
+        // Propagate if rvi.viId has beSub(rid, xId, k) with k >= 0 and xId >= 0
         forEach(rvi.viId, rid -> {
             let curEnv = @envRef;
             forEach(curEnv.beSub, subEntry -> {
@@ -868,7 +972,7 @@ def bceApplyRelCmp(
                 if (dId == rid && k >= 0 && bceIdIsNonNeg(@envRef, xId)) {
                     forEach(lvi.viId, lid -> envRef <- bceAddLtOff(@envRef, lid, xId, k));
                     forEach(lCellOpt, cn -> {
-                        let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                        let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                         cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddLtOff(cur, xId, k))
                     })
                 }
@@ -880,14 +984,14 @@ def bceApplyRelCmp(
         forEach(lvi.viMin, mn -> {
             forEach(rvi.viId, rid -> envRef <- bceAddMin(@envRef, rid, mn));
             forEach(rCellOpt, cn -> {
-                let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                 cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddMin(cur, mn))
             })
         });
         forEach(rvi.viMax, mx -> {
             forEach(lvi.viId, lid -> envRef <- bceAddMax(@envRef, lid, mx));
             forEach(lCellOpt, cn -> {
-                let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                 cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddMax(cur, mx))
             })
         });
@@ -897,14 +1001,14 @@ def bceApplyRelCmp(
         };
         match (lCellOpt, rvi.viId) {
             (Some(cn), Some(rid)) -> {
-                let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                 cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddLe(cur, rid))
             },
             _ -> (),
         };
         // lhs <= n - k (k >= 1) with n >= 0 => lhs + (k - 1) < n
         match bceSplitAddLit(rhsTm) {
-            Some((baseR, offR)) if (offR < 0) -> {
+            Some((baseR, offR)) if (offR < 0 && offR > bceI64Min()) -> {
                 let k = 0 - offR; // >= 1
                 if (k >= 1) {
                     let (env3, bvi) = bceGetValInfo(st, @envRef, @cellsRef, baseR);
@@ -913,7 +1017,7 @@ def bceApplyRelCmp(
                         forEach(bvi.viId, nid -> {
                             forEach(lvi.viId, lid -> envRef <- bceAddLtOff(@envRef, lid, nid, k - 1));
                             forEach(lCellOpt, cn -> {
-                                let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                                let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                                 cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddLtOff(cur, nid, k - 1))
                             })
                         })
@@ -932,7 +1036,7 @@ def bceApplyRelCmp(
                         forEach(bvi.viId, bid -> envRef <- bceAddLtOff(@envRef, bid, rid, k - 1));
                         if (isCleanCellTm(baseL)) {
                             forEach(getCellName(baseL), cn -> {
-                                let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                                let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                                 cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddLtOff(cur, rid, k - 1))
                             })
                         }
@@ -948,7 +1052,7 @@ def bceApplyRelCmp(
                 if (dId == rid && k >= 1 && bceIdIsNonNeg(@envRef, xId)) {
                     forEach(lvi.viId, lid -> envRef <- bceAddLtOff(@envRef, lid, xId, k - 1));
                     forEach(lCellOpt, cn -> {
-                        let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                        let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                         cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddLtOff(cur, xId, k - 1))
                     })
                 }
@@ -967,39 +1071,38 @@ def bceApplyRelCmp(
             forEach(rvi.viMin, mn -> {
                 forEach(lvi.viId, lid -> envRef <- bceAddMin(@envRef, lid, mn));
                 forEach(lCellOpt, cn -> {
-                    let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                    let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                     cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddMin(cur, mn))
                 })
             });
             forEach(rvi.viMax, mx -> {
                 forEach(lvi.viId, lid -> envRef <- bceAddMax(@envRef, lid, mx));
                 forEach(lCellOpt, cn -> {
-                    let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                    let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                     cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddMax(cur, mx))
                 })
             });
             forEach(lvi.viMin, mn -> {
                 forEach(rvi.viId, rid -> envRef <- bceAddMin(@envRef, rid, mn));
                 forEach(rCellOpt, cn -> {
-                    let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                    let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                     cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddMin(cur, mn))
                 })
             });
             forEach(lvi.viMax, mx -> {
                 forEach(rvi.viId, rid -> envRef <- bceAddMax(@envRef, rid, mx));
                 forEach(rCellOpt, cn -> {
-                    let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                    let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                     cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddMax(cur, mx))
                 })
             })
         },
         BceNe -> {
-            // x != 0 when x >= 0 => x >= 1
             match (rvi.viMin, rvi.viMax) {
                 (Some(0), Some(0)) if (bceInfoIsNonNeg(@envRef, lvi)) -> {
                     forEach(lvi.viId, lid -> envRef <- bceAddMin(@envRef, lid, 1));
                     forEach(lCellOpt, cn -> {
-                        let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                        let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                         cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddMin(cur, 1))
                     })
                 },
@@ -1009,7 +1112,7 @@ def bceApplyRelCmp(
                 (Some(0), Some(0)) if (bceInfoIsNonNeg(@envRef, rvi)) -> {
                     forEach(rvi.viId, rid -> envRef <- bceAddMin(@envRef, rid, 1));
                     forEach(rCellOpt, cn -> {
-                        let cur = match assocLookup(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
+                        let cur = match bceStrMapGet(@cellsRef, cn) { Some(b) -> b, None -> emptyCellBounds() };
                         cellsRef <- bceSetCellBounds(@cellsRef, cn, bceCellAddMin(cur, 1))
                     })
                 },
@@ -1036,13 +1139,15 @@ def bceApplyStoredPred(env: BceEnv, pred: BcePred, truth: Bool): BceEnv = match 
                 if (a == 0 && b > 0 && bo == 0 && ao < bceI64Max()) bceAddMin(env, b, ao + 1)
                 else if (b == 0 && a > 0 && ao == 0 && bo > bceI64Min()) bceAddMax(env, a, bo - 1)
                 else if (a > 0 && b > 0 && ao == 0 && bo == 0) bceAddLt(env, a, b)
-                else if (a > 0 && b > 0 && ao == 0 && bo <= 0 && bceIdIsNonNeg(env, b)) bceAddLtOff(env, a, b, 0 - bo)
+                else if (a > 0 && b > 0 && ao == 0 && bo <= 0 && bo > bceI64Min() && bceIdIsNonNeg(env, b))
+                    bceAddLtOff(env, a, b, 0 - bo)
                 else env,
             BceLe ->
                 if (a == 0 && b > 0 && bo == 0) bceAddMin(env, b, ao)
                 else if (b == 0 && a > 0 && ao == 0) bceAddMax(env, a, bo)
                 else if (a > 0 && b > 0 && ao == 0 && bo == 0) bceAddLe(env, a, b)
-                else if (a > 0 && b > 0 && ao == 0 && bo < 0 && bceIdIsNonNeg(env, b)) bceAddLtOff(env, a, b, (0 - bo) - 1)
+                else if (a > 0 && b > 0 && ao == 0 && bo < 0 && bo > bceI64Min() && bceIdIsNonNeg(env, b))
+                    bceAddLtOff(env, a, b, (0 - bo) - 1)
                 else env,
             BceEq ->
                 if (a > 0 && b > 0 && ao == 0 && bo == 0) bceAddEq(env, a, b)
@@ -1073,42 +1178,42 @@ def bceIsInt64CmpOperand(tm: TaggedTerm): Bool = match schemeBody(tm.tscm) {
 def bceNarrowByCondPair(
     st: BceFnState,
     env: BceEnv,
-    cells: List (String, BceCellBounds),
-    dirtyCells: Map String Bool,
+    cells: BceStrMap BceCellBounds,
+    dirtyOpt: Option (Map String Bool),
     cond: TaggedTerm,
     truth: Bool
-): (BceEnv, List (String, BceCellBounds)) = match cond.tnode {
-    TmVar(b) -> match assocLookup(env.beVarIds, b) {
-        Some(bid) -> match bceAssocInt(env.beBoolPreds, bid) {
+): (BceEnv, BceStrMap BceCellBounds) = match cond.tnode {
+    TmVar(b) -> match bceStrMapGet(env.beVarIds, b) {
+        Some(bid) -> match bceIntMapGet(env.beBoolPreds, bid) {
             Some(pred) -> (bceApplyStoredPred(env, pred, truth), cells),
             None -> (env, cells),
         },
         None -> (env, cells),
     },
-    TmUn(UnNot, sub) -> bceNarrowByCondPair(st, env, cells, dirtyCells, sub, !truth),
+    TmUn(UnNot, sub) -> bceNarrowByCondPair(st, env, cells, dirtyOpt, sub, !truth),
     TmBin(OpAnd, lhs, rhs) ->
         if (truth) {
-            let (e1, c1) = bceNarrowByCondPair(st, env, cells, dirtyCells, lhs, true);
-            bceNarrowByCondPair(st, e1, c1, dirtyCells, rhs, true)
+            let (e1, c1) = bceNarrowByCondPair(st, env, cells, dirtyOpt, lhs, true);
+            bceNarrowByCondPair(st, e1, c1, dirtyOpt, rhs, true)
         } else (env, cells),
     TmBin(OpOr, lhs, rhs) ->
         if (!truth) {
-            let (e1, c1) = bceNarrowByCondPair(st, env, cells, dirtyCells, lhs, false);
-            bceNarrowByCondPair(st, e1, c1, dirtyCells, rhs, false)
+            let (e1, c1) = bceNarrowByCondPair(st, env, cells, dirtyOpt, lhs, false);
+            bceNarrowByCondPair(st, e1, c1, dirtyOpt, rhs, false)
         } else (env, cells),
     TmBin(op, lhs, rhs) if (bceIsInt64CmpOperand(lhs) && bceIsInt64CmpOperand(rhs)) -> match op {
-        OpLt -> if (truth) bceApplyRelCmp(st, env, cells, dirtyCells, BceLt, lhs, rhs)
-                else bceApplyRelCmp(st, env, cells, dirtyCells, BceLe, rhs, lhs),
-        OpLe -> if (truth) bceApplyRelCmp(st, env, cells, dirtyCells, BceLe, lhs, rhs)
-                else bceApplyRelCmp(st, env, cells, dirtyCells, BceLt, rhs, lhs),
-        OpGt -> if (truth) bceApplyRelCmp(st, env, cells, dirtyCells, BceLt, rhs, lhs)
-                else bceApplyRelCmp(st, env, cells, dirtyCells, BceLe, lhs, rhs),
-        OpGe -> if (truth) bceApplyRelCmp(st, env, cells, dirtyCells, BceLe, rhs, lhs)
-                else bceApplyRelCmp(st, env, cells, dirtyCells, BceLt, lhs, rhs),
-        OpEq -> if (truth) bceApplyRelCmp(st, env, cells, dirtyCells, BceEq, lhs, rhs)
-                else bceApplyRelCmp(st, env, cells, dirtyCells, BceNe, lhs, rhs),
-        OpNe -> if (truth) bceApplyRelCmp(st, env, cells, dirtyCells, BceNe, lhs, rhs)
-                else bceApplyRelCmp(st, env, cells, dirtyCells, BceEq, lhs, rhs),
+        OpLt -> if (truth) bceApplyRelCmp(st, env, cells, dirtyOpt, BceLt, lhs, rhs)
+                else bceApplyRelCmp(st, env, cells, dirtyOpt, BceLe, rhs, lhs),
+        OpLe -> if (truth) bceApplyRelCmp(st, env, cells, dirtyOpt, BceLe, lhs, rhs)
+                else bceApplyRelCmp(st, env, cells, dirtyOpt, BceLt, rhs, lhs),
+        OpGt -> if (truth) bceApplyRelCmp(st, env, cells, dirtyOpt, BceLt, rhs, lhs)
+                else bceApplyRelCmp(st, env, cells, dirtyOpt, BceLe, lhs, rhs),
+        OpGe -> if (truth) bceApplyRelCmp(st, env, cells, dirtyOpt, BceLe, rhs, lhs)
+                else bceApplyRelCmp(st, env, cells, dirtyOpt, BceLt, lhs, rhs),
+        OpEq -> if (truth) bceApplyRelCmp(st, env, cells, dirtyOpt, BceEq, lhs, rhs)
+                else bceApplyRelCmp(st, env, cells, dirtyOpt, BceNe, lhs, rhs),
+        OpNe -> if (truth) bceApplyRelCmp(st, env, cells, dirtyOpt, BceNe, lhs, rhs)
+                else bceApplyRelCmp(st, env, cells, dirtyOpt, BceEq, lhs, rhs),
         _ -> (env, cells),
     },
     _ -> (env, cells),
@@ -1118,7 +1223,7 @@ def bceExtractAtomPred(st: BceFnState, env: BceEnv, tm: TaggedTerm): Option (Bce
     match bceIntLitVal(tm) {
         Some(c) -> Some((env, 0, c)),
         None -> match tm.tnode {
-            TmVar(v) -> match assocLookup(env.beVarIds, v) {
+            TmVar(v) -> match bceStrMapGet(env.beVarIds, v) {
                 Some(id) -> Some((env, id, 0)),
                 None -> None,
             },
@@ -1134,7 +1239,7 @@ def bceExtractAtomPred(st: BceFnState, env: BceEnv, tm: TaggedTerm): Option (Bce
                     _ -> None,
                 },
             TmBin(OpSub, l, r) -> match (l.tnode, bceIntLitVal(r)) {
-                (TmVar(v), Some(k)) if (k >= 0) -> match assocLookup(env.beVarIds, v) {
+                (TmVar(v), Some(k)) if (k >= 0) -> match bceStrMapGet(env.beVarIds, v) {
                     Some(id) -> Some((env, id, 0 - k)),
                     None -> None,
                 },
@@ -1194,8 +1299,17 @@ def bceExtractPred(st: BceFnState, env: BceEnv, tm: TaggedTerm): Option (BceEnv,
 }
 
 // ============================================================================
-// `TmWhile` Induction Variable Safety Verification
+// Bounded `TmWhile` Induction Variable Safety Verification
 // ============================================================================
+
+def bceConsumeWhileBudget(budget: Cell Int): Bool = {
+    let rem = @budget;
+    if (rem <= 0) false
+    else {
+        budget <- rem - 1;
+        true
+    }
+}
 
 def bceMatchesCellSnapOrGet(
     tm: TaggedTerm,
@@ -1233,34 +1347,54 @@ def bceRemoveNameFromList(xs: List String, target: String): List String = match 
     Cons(h, t) -> if (h == target) bceRemoveNameFromList(t, target) else Cons(h, bceRemoveNameFromList(t, target)),
 }
 
-def bceTermWritesTargetCell(tm: TaggedTerm, cellName: String, fns: Map String FunDef, externs: Map String ExternDef): Bool = {
-    let hit = match tm.tnode {
-        TmApplyDir(vd, Cons(a0, _)) if (bceIsCellSet(vd.vname, fns, externs)) -> match a0.tnode {
-            TmVar(c) -> c == cellName,
+def bceTermWritesTargetCell(
+    tm: TaggedTerm,
+    cellName: String,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    budget: Cell Int
+): Bool =
+    if (!bceConsumeWhileBudget(budget)) true
+    else {
+        let hit = match tm.tnode {
+            TmApplyDir(vd, Cons(a0, _)) if (bceIsCellSet(vd.vname, fns, externs)) -> match a0.tnode {
+                TmVar(c) -> c == cellName,
+                _ -> false,
+            },
             _ -> false,
-        },
-        _ -> false,
-    };
-    hit || match tm.tnode {
-        TmLet(_, v, b) -> bceTermWritesTargetCell(v, cellName, fns, externs) || bceTermWritesTargetCell(b, cellName, fns, externs),
-        TmIf(c, t, e) -> bceTermWritesTargetCell(c, cellName, fns, externs) || bceTermWritesTargetCell(t, cellName, fns, externs) || bceTermWritesTargetCell(e, cellName, fns, externs),
-        TmWhile(c, b) -> bceTermWritesTargetCell(c, cellName, fns, externs) || bceTermWritesTargetCell(b, cellName, fns, externs),
-        TmBlock(es) -> any(es, e -> bceTermWritesTargetCell(e, cellName, fns, externs)),
-        TmTuple(es) -> any(es, e -> bceTermWritesTargetCell(e, cellName, fns, externs)),
-        TmMakeData(_, _, es, _, _) -> any(es, e -> bceTermWritesTargetCell(e, cellName, fns, externs)),
-        TmApplyDir(_, es) -> any(es, e -> bceTermWritesTargetCell(e, cellName, fns, externs)),
-        TmApplyCls(c, es) -> bceTermWritesTargetCell(c, cellName, fns, externs) || any(es, e -> bceTermWritesTargetCell(e, cellName, fns, externs)),
-        TmBin(_, l, r) -> bceTermWritesTargetCell(l, cellName, fns, externs) || bceTermWritesTargetCell(r, cellName, fns, externs),
-        TmUn(_, e) -> bceTermWritesTargetCell(e, cellName, fns, externs),
-        TmGetTag(e) -> bceTermWritesTargetCell(e, cellName, fns, externs),
-        TmMakeCls(_, _, b) -> bceTermWritesTargetCell(b, cellName, fns, externs),
-        TmMatch(s, arms) -> bceTermWritesTargetCell(s, cellName, fns, externs)
-            || any(arms, (a: CoreArm) ->
-                (match a.caGuard { Some(g) -> bceTermWritesTargetCell(g, cellName, fns, externs), None -> false })
-                || bceTermWritesTargetCell(a.caBody, cellName, fns, externs)),
-        _ -> false,
+        };
+        hit || match tm.tnode {
+            TmLet(_, v, b) ->
+                bceTermWritesTargetCell(v, cellName, fns, externs, budget)
+                || bceTermWritesTargetCell(b, cellName, fns, externs, budget),
+            TmIf(c, t, e) ->
+                bceTermWritesTargetCell(c, cellName, fns, externs, budget)
+                || bceTermWritesTargetCell(t, cellName, fns, externs, budget)
+                || bceTermWritesTargetCell(e, cellName, fns, externs, budget),
+            TmWhile(c, b) ->
+                bceTermWritesTargetCell(c, cellName, fns, externs, budget)
+                || bceTermWritesTargetCell(b, cellName, fns, externs, budget),
+            TmBlock(es) -> any(es, e -> bceTermWritesTargetCell(e, cellName, fns, externs, budget)),
+            TmTuple(es) -> any(es, e -> bceTermWritesTargetCell(e, cellName, fns, externs, budget)),
+            TmMakeData(_, _, es, _, _) -> any(es, e -> bceTermWritesTargetCell(e, cellName, fns, externs, budget)),
+            TmApplyDir(_, es) -> any(es, e -> bceTermWritesTargetCell(e, cellName, fns, externs, budget)),
+            TmApplyCls(c, es) ->
+                bceTermWritesTargetCell(c, cellName, fns, externs, budget)
+                || any(es, e -> bceTermWritesTargetCell(e, cellName, fns, externs, budget)),
+            TmBin(_, l, r) ->
+                bceTermWritesTargetCell(l, cellName, fns, externs, budget)
+                || bceTermWritesTargetCell(r, cellName, fns, externs, budget),
+            TmUn(_, e) -> bceTermWritesTargetCell(e, cellName, fns, externs, budget),
+            TmGetTag(e) -> bceTermWritesTargetCell(e, cellName, fns, externs, budget),
+            TmMakeCls(_, _, b) -> bceTermWritesTargetCell(b, cellName, fns, externs, budget),
+            TmMatch(s, arms) ->
+                bceTermWritesTargetCell(s, cellName, fns, externs, budget)
+                || any(arms, (a: CoreArm) ->
+                    (match a.caGuard { Some(g) -> bceTermWritesTargetCell(g, cellName, fns, externs, budget), None -> false })
+                    || bceTermWritesTargetCell(a.caBody, cellName, fns, externs, budget)),
+            _ -> false,
+        }
     }
-}
 
 def bceCheckLoopCellWritesList(
     es: List TaggedTerm,
@@ -1269,14 +1403,15 @@ def bceCheckLoopCellWritesList(
     wantInc: Bool,
     alreadyWritten: Bool,
     fns: Map String FunDef,
-    externs: Map String ExternDef
+    externs: Map String ExternDef,
+    budget: Cell Int
 ): (Bool, Bool) = match es {
     Nil -> (false, true),
     Cons(h, t) -> {
-        let (wh, okh) = bceCheckLoopCellWrites(h, cellName, snapNames, wantInc, alreadyWritten, fns, externs);
+        let (wh, okh) = bceCheckLoopCellWrites(h, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget);
         if (!okh) (true, false)
         else {
-            let (wt, okt) = bceCheckLoopCellWritesList(t, cellName, snapNames, wantInc, alreadyWritten || wh, fns, externs);
+            let (wt, okt) = bceCheckLoopCellWritesList(t, cellName, snapNames, wantInc, alreadyWritten || wh, fns, externs, budget);
             (wh || wt, okt)
         }
     },
@@ -1289,95 +1424,185 @@ def bceCheckLoopCellWrites(
     wantInc: Bool,
     alreadyWritten: Bool,
     fns: Map String FunDef,
-    externs: Map String ExternDef
-): (Bool, Bool) = match tm.tnode {
-    TmLit(_) -> (false, true),
-    TmVar(_) -> (false, true),
-    TmGlobalVar(_) -> (false, true),
-    TmWhile(_, _) ->
-        if (bceTermWritesTargetCell(tm, cellName, fns, externs)) (true, false)
-        else (false, true),
-    TmMakeCls(_, cls, body) ->
-        if (listContainsStr(cls.clsFvs, cellName)) (true, false)
-        else bceCheckLoopCellWrites(body, cellName, snapNames, wantInc, alreadyWritten, fns, externs),
-    TmApplyDir(vd, Cons(a0, Cons(a1, Nil))) if (bceIsCellSet(vd.vname, fns, externs)) ->
-        match a0.tnode {
-            TmVar(target) if (target == cellName) -> {
-                let (wv, okv) = bceCheckLoopCellWrites(a1, cellName, snapNames, wantInc, alreadyWritten, fns, externs);
-                if (!okv || alreadyWritten || wv) (true, false)
-                else if (bceIsUnitStepExpr(a1, cellName, snapNames, wantInc, fns, externs)) (true, true)
-                else (true, false)
-            },
-            _ -> bceCheckLoopCellWritesList([a0, a1], cellName, snapNames, wantInc, alreadyWritten, fns, externs),
-        },
-    TmApplyDir(_, args) -> bceCheckLoopCellWritesList(args, cellName, snapNames, wantInc, alreadyWritten, fns, externs),
-    TmApplyCls(callee, args) -> bceCheckLoopCellWritesList(Cons(callee, args), cellName, snapNames, wantInc, alreadyWritten, fns, externs),
-    TmTuple(es) -> bceCheckLoopCellWritesList(es, cellName, snapNames, wantInc, alreadyWritten, fns, externs),
-    TmBlock(es) -> bceCheckLoopCellWritesList(es, cellName, snapNames, wantInc, alreadyWritten, fns, externs),
-    TmMakeData(_, _, es, _, _) -> bceCheckLoopCellWritesList(es, cellName, snapNames, wantInc, alreadyWritten, fns, externs),
-    TmBin(_, l, r) -> bceCheckLoopCellWritesList([l, r], cellName, snapNames, wantInc, alreadyWritten, fns, externs),
-    TmUn(_, e) -> bceCheckLoopCellWrites(e, cellName, snapNames, wantInc, alreadyWritten, fns, externs),
-    TmGetTag(e) -> bceCheckLoopCellWrites(e, cellName, snapNames, wantInc, alreadyWritten, fns, externs),
-    TmLet(vd, rhs, body) -> {
-        let (wr, okr) = bceCheckLoopCellWrites(rhs, cellName, snapNames, wantInc, alreadyWritten, fns, externs);
-        if (!okr) (true, false)
-        else {
-            let baseSnaps = bceRemoveNameFromList(snapNames, vd.vname);
-            let isSnap = !alreadyWritten && !wr && match rhs.tnode {
-                TmApplyDir(gvd, Cons(ga0, Nil)) if (bceIsCellGet(gvd.vname, fns, externs)) -> match ga0.tnode {
-                    TmVar(c) -> c == cellName,
-                    _ -> false,
+    externs: Map String ExternDef,
+    budget: Cell Int
+): (Bool, Bool) =
+    if (!bceConsumeWhileBudget(budget)) (true, false)
+    else match tm.tnode {
+        TmLit(_) -> (false, true),
+        TmVar(_) -> (false, true),
+        TmGlobalVar(_) -> (false, true),
+        TmWhile(_, _) ->
+            if (bceTermWritesTargetCell(tm, cellName, fns, externs, budget)) (true, false)
+            else (false, true),
+        TmMakeCls(vd, cls, body) ->
+            if (listContainsStr(cls.clsFvs, cellName)) (true, false)
+            else bceCheckLoopCellWrites(
+                body, cellName, bceRemoveNameFromList(snapNames, vd.vname), wantInc, alreadyWritten, fns, externs, budget
+            ),
+        TmApplyDir(vd, Cons(a0, Cons(a1, Nil))) if (bceIsCellSet(vd.vname, fns, externs)) ->
+            match a0.tnode {
+                TmVar(target) if (target == cellName) -> {
+                    let (wv, okv) = bceCheckLoopCellWrites(a1, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget);
+                    if (!okv || alreadyWritten || wv) (true, false)
+                    else if (bceIsUnitStepExpr(a1, cellName, snapNames, wantInc, fns, externs)) (true, true)
+                    else (true, false)
                 },
-                _ -> false,
-            };
-            let bodySnaps = if (isSnap) Cons(vd.vname, baseSnaps) else baseSnaps;
-            let (wb, okb) = bceCheckLoopCellWrites(body, cellName, bodySnaps, wantInc, alreadyWritten || wr, fns, externs);
-            (wr || wb, okb)
-        }
-    },
-    TmIf(c, t, e) -> {
-        let (wc, okc) = bceCheckLoopCellWrites(c, cellName, snapNames, wantInc, alreadyWritten, fns, externs);
-        if (!okc) (true, false)
-        else {
-            let wAfterC = alreadyWritten || wc;
-            let (wt, okt) = bceCheckLoopCellWrites(t, cellName, snapNames, wantInc, wAfterC, fns, externs);
-            let (we, oke) = bceCheckLoopCellWrites(e, cellName, snapNames, wantInc, wAfterC, fns, externs);
-            (wc || wt || we, okt && oke)
-        }
-    },
-    TmMatch(scrut, arms) -> {
-        let (ws, oks) = bceCheckLoopCellWrites(scrut, cellName, snapNames, wantInc, alreadyWritten, fns, externs);
-        if (!oks) (true, false)
-        else {
-            let wBase = alreadyWritten || ws;
-            let anyW = cell ws;
-            let allOk = cell true;
-            forEach(arms, (arm: CoreArm) -> if (@allOk) {
-                let armSnaps = cell snapNames;
-                forEach(patBoundNames(arm.caPat, Nil), pnm -> armSnaps <- bceRemoveNameFromList(@armSnaps, pnm));
-                let (wg, okg) = match arm.caGuard {
-                    Some(g) -> bceCheckLoopCellWrites(g, cellName, @armSnaps, wantInc, wBase, fns, externs),
-                    None -> (false, true),
+                _ -> bceCheckLoopCellWritesList([a0, a1], cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget),
+            },
+        TmApplyDir(_, args) -> bceCheckLoopCellWritesList(args, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget),
+        TmApplyCls(callee, args) -> bceCheckLoopCellWritesList(Cons(callee, args), cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget),
+        TmTuple(es) -> bceCheckLoopCellWritesList(es, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget),
+        TmBlock(es) -> bceCheckLoopCellWritesList(es, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget),
+        TmMakeData(_, _, es, _, _) -> bceCheckLoopCellWritesList(es, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget),
+        TmBin(_, l, r) -> bceCheckLoopCellWritesList([l, r], cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget),
+        TmUn(_, e) -> bceCheckLoopCellWrites(e, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget),
+        TmGetTag(e) -> bceCheckLoopCellWrites(e, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget),
+        TmLet(vd, rhs, body) -> {
+            let (wr, okr) = bceCheckLoopCellWrites(rhs, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget);
+            if (!okr) (true, false)
+            else {
+                let baseSnaps = bceRemoveNameFromList(snapNames, vd.vname);
+                let isSnap = !alreadyWritten && !wr && match rhs.tnode {
+                    TmApplyDir(gvd, Cons(ga0, Nil)) if (bceIsCellGet(gvd.vname, fns, externs)) -> match ga0.tnode {
+                        TmVar(c) -> c == cellName,
+                        _ -> false,
+                    },
+                    _ -> false,
                 };
-                if (!okg) allOk <- false
-                else {
-                    let (wb, okb) = bceCheckLoopCellWrites(arm.caBody, cellName, @armSnaps, wantInc, wBase || wg, fns, externs);
-                    if (wg || wb) anyW <- true;
-                    if (!okb) allOk <- false
-                }
-            });
-            (@anyW, @allOk)
-        }
-    },
-}
+                let bodySnaps = if (isSnap) Cons(vd.vname, baseSnaps) else baseSnaps;
+                let (wb, okb) = bceCheckLoopCellWrites(body, cellName, bodySnaps, wantInc, alreadyWritten || wr, fns, externs, budget);
+                (wr || wb, okb)
+            }
+        },
+        TmIf(c, t, e) -> {
+            let (wc, okc) = bceCheckLoopCellWrites(c, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget);
+            if (!okc) (true, false)
+            else {
+                let wAfterC = alreadyWritten || wc;
+                let (wt, okt) = bceCheckLoopCellWrites(t, cellName, snapNames, wantInc, wAfterC, fns, externs, budget);
+                let (we, oke) = bceCheckLoopCellWrites(e, cellName, snapNames, wantInc, wAfterC, fns, externs, budget);
+                (wc || wt || we, okt && oke)
+            }
+        },
+        TmMatch(scrut, arms) -> {
+            let (ws, oks) = bceCheckLoopCellWrites(scrut, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget);
+            if (!oks) (true, false)
+            else {
+                let wAccum = cell (alreadyWritten || ws);
+                let baseSnaps = cell snapNames;
+                let anyW = cell ws;
+                let allOk = cell true;
+                forEach(arms, (arm: CoreArm) -> if (@allOk) {
+                    let armSnaps = cell (@baseSnaps);
+                    forEach(patBoundNames(arm.caPat, Nil), pnm -> armSnaps <- bceRemoveNameFromList(@armSnaps, pnm));
+                    let (wg, okg) = match arm.caGuard {
+                        Some(g) -> bceCheckLoopCellWrites(g, cellName, @armSnaps, wantInc, @wAccum, fns, externs, budget),
+                        None -> (false, true),
+                    };
+                    if (!okg) allOk <- false
+                    else {
+                        let wAfterGuard = @wAccum || wg;
+                        let (wb, okb) = bceCheckLoopCellWrites(arm.caBody, cellName, @armSnaps, wantInc, wAfterGuard, fns, externs, budget);
+                        if (wg || wb) anyW <- true;
+                        if (!okb) allOk <- false;
+                        if (wg) {
+                            wAccum <- true;
+                            baseSnaps <- Nil
+                        }
+                    }
+                });
+                (@anyW, @allOk)
+            }
+        },
+    }
 
 def bceAnalyzeLoopIndVar(st: BceFnState, cellName: String, body: TaggedTerm): BceIndKind = {
-    let (wInc, okInc) = bceCheckLoopCellWrites(body, cellName, Nil, true, false, st.bfFns, st.bfExterns);
+    let (wInc, okInc) = bceCheckLoopCellWrites(body, cellName, Nil, true, false, st.bfFns, st.bfExterns, st.bfWhileBudget);
     if (okInc && wInc) LoopIndInc
     else {
-        let (wDec, okDec) = bceCheckLoopCellWrites(body, cellName, Nil, false, false, st.bfFns, st.bfExterns);
+        let (wDec, okDec) = bceCheckLoopCellWrites(body, cellName, Nil, false, false, st.bfFns, st.bfExterns, st.bfWhileBudget);
         if (okDec && wDec) LoopIndDec
         else LoopIndNone
+    }
+}
+
+def bceScanWhileTermAcc(
+    st: BceFnState,
+    tm: TaggedTerm,
+    readsOpt: Option (Map String Bool),
+    writes: Map String Bool,
+    budget: Cell Int
+): Bool =
+    if (!bceConsumeWhileBudget(budget)) false
+    else match tm.tnode {
+        TmApplyDir(vd, Cons(arg0, Nil)) if (bceIsCellGet(vd.vname, st.bfFns, st.bfExterns)) -> {
+            match (readsOpt, arg0.tnode) {
+                (Some(reads), TmVar(c)) if (mapContains(st.bfSafeCells, c)) -> mapInsert(reads, c, true),
+                _ -> (),
+            };
+            true
+        },
+        TmApplyDir(vd, Cons(arg0, Cons(arg1, Nil))) if (bceIsCellSet(vd.vname, st.bfFns, st.bfExterns)) -> {
+            match arg0.tnode {
+                TmVar(c) if (mapContains(st.bfSafeCells, c)) -> mapInsert(writes, c, true),
+                _ -> (),
+            };
+            bceScanWhileTermAcc(st, arg1, readsOpt, writes, budget)
+        },
+        TmLet(_, v, b) -> bceScanWhileTermAcc(st, v, readsOpt, writes, budget) && bceScanWhileTermAcc(st, b, readsOpt, writes, budget),
+        TmIf(c, t, e) -> bceScanWhileTermAcc(st, c, readsOpt, writes, budget) && bceScanWhileTermAcc(st, t, readsOpt, writes, budget) && bceScanWhileTermAcc(st, e, readsOpt, writes, budget),
+        TmWhile(c, b) -> bceScanWhileTermAcc(st, c, readsOpt, writes, budget) && bceScanWhileTermAcc(st, b, readsOpt, writes, budget),
+        TmBlock(es) -> all(es, e -> bceScanWhileTermAcc(st, e, readsOpt, writes, budget)),
+        TmTuple(es) -> all(es, e -> bceScanWhileTermAcc(st, e, readsOpt, writes, budget)),
+        TmMakeData(_, _, es, _, _) -> all(es, e -> bceScanWhileTermAcc(st, e, readsOpt, writes, budget)),
+        TmApplyDir(_, es) -> all(es, e -> bceScanWhileTermAcc(st, e, readsOpt, writes, budget)),
+        TmApplyCls(c, es) -> bceScanWhileTermAcc(st, c, readsOpt, writes, budget) && all(es, e -> bceScanWhileTermAcc(st, e, readsOpt, writes, budget)),
+        TmBin(_, l, r) -> bceScanWhileTermAcc(st, l, readsOpt, writes, budget) && bceScanWhileTermAcc(st, r, readsOpt, writes, budget),
+        TmUn(_, e) -> bceScanWhileTermAcc(st, e, readsOpt, writes, budget),
+        TmGetTag(e) -> bceScanWhileTermAcc(st, e, readsOpt, writes, budget),
+        TmMakeCls(_, _, b) -> bceScanWhileTermAcc(st, b, readsOpt, writes, budget),
+        TmMatch(s, arms) ->
+            bceScanWhileTermAcc(st, s, readsOpt, writes, budget)
+            && all(arms, (a: CoreArm) ->
+                (match a.caGuard { Some(g) -> bceScanWhileTermAcc(st, g, readsOpt, writes, budget), None -> true })
+                && bceScanWhileTermAcc(st, a.caBody, readsOpt, writes, budget)),
+        _ -> true,
+    }
+
+def bceCondProvesIncSafe(
+    st: BceFnState,
+    env: BceEnv,
+    dirtyCondOpt: Option (Map String Bool),
+    cond: TaggedTerm,
+    cellName: String
+): Bool = {
+    let probe = bceStrMapSet(bceStrMapEmpty(), cellName, emptyCellBounds());
+    let (_, narrowed) = bceNarrowByCondPair(st, env, probe, dirtyCondOpt, cond, true);
+    match bceStrMapGet(narrowed, cellName) {
+        None -> false,
+        Some(ncb) ->
+            (match ncb.cbMax { Some(mx) -> mx < bceI64Max(), None -> false })
+            || (match ncb.cbLt { Cons(_, _) -> true, Nil -> false })
+            || (match ncb.cbLtOff { Cons(_, _) -> true, Nil -> false }),
+    }
+}
+
+def bceCondProvesDecSafe(
+    st: BceFnState,
+    env: BceEnv,
+    dirtyCondOpt: Option (Map String Bool),
+    cond: TaggedTerm,
+    cellName: String
+): Bool = {
+    let probe = bceStrMapSet(bceStrMapEmpty(), cellName, emptyCellBounds());
+    let (_, narrowed) = bceNarrowByCondPair(st, env, probe, dirtyCondOpt, cond, true);
+    match bceStrMapGet(narrowed, cellName) {
+        None -> false,
+        Some(ncb) -> match ncb.cbMin {
+            Some(mn) -> mn > bceI64Min(),
+            None -> false,
+        },
     }
 }
 
@@ -1398,7 +1623,11 @@ pub def bceInitFnState(
         bfFns: fns,
         bfExterns: externs,
         bfEnv: cell emptyBceEnv(),
-        bfCells: cell Nil,
+        bfCells: cell bceStrMapEmpty(),
+        bfWriteLog: cell Nil,
+        bfWriteLen: cell 0,
+        bfDiverged: cell false,
+        bfWhileBudget: cell bceDefaultWhileBudget(),
     };
     let env = cell emptyBceEnv();
     forEach(fvs, (vd: VarDecl) -> {
@@ -1415,8 +1644,28 @@ pub def bceInitFnState(
 
 pub def bceSnapshotEnv(st: BceFnState): BceEnv = @st.bfEnv
 pub def bceRestoreEnv(st: BceFnState, env: BceEnv): Void = st.bfEnv <- env
-pub def bceSnapshotCells(st: BceFnState): List (String, BceCellBounds) = @st.bfCells
-pub def bceRestoreCells(st: BceFnState, cells: List (String, BceCellBounds)): Void = st.bfCells <- cells
+pub def bceSnapshotCells(st: BceFnState): BceStrMap BceCellBounds = @st.bfCells
+pub def bceRestoreCells(st: BceFnState, cells: BceStrMap BceCellBounds): Void = st.bfCells <- cells
+
+pub def bceMarkWrites(st: BceFnState): Int = @st.bfWriteLen
+
+pub def bceWritesSince(st: BceFnState, markLen: Int): List String = {
+    let delta = @st.bfWriteLen - markLen;
+    if (delta <= 0) Nil else bceTakeCap(@st.bfWriteLog, delta)
+}
+
+pub def bceMakeDirtySet(ws: List String): Option (Map String Bool) = match ws {
+    Nil -> None,
+    _ -> {
+        let m: Map String Bool = mapNew();
+        forEach(ws, c -> mapInsert(m, c, true));
+        Some(m)
+    },
+}
+
+pub def bceMarkDiverged(st: BceFnState): Void = { st.bfDiverged <- true }
+pub def bceGetDiverged(st: BceFnState): Bool = @st.bfDiverged
+pub def bceSetDiverged(st: BceFnState, div: Bool): Void = { st.bfDiverged <- div }
 
 pub def bceBindFresh(st: BceFnState, varName: String): Void = {
     let id = allocBceId(st);
@@ -1426,7 +1675,7 @@ pub def bceBindFresh(st: BceFnState, varName: String): Void = {
 pub def bceBindPatVars(st: BceFnState, pat: Pattern): Void =
     forEach(patBoundNames(pat, Nil), nm -> bceBindFresh(st, nm))
 
-def bceCellBoundsFromInitTerm(st: BceFnState, env: BceEnv, cells: List (String, BceCellBounds), initTm: TaggedTerm): (BceEnv, BceCellBounds) = {
+def bceCellBoundsFromInitTerm(st: BceFnState, env: BceEnv, cells: BceStrMap BceCellBounds, initTm: TaggedTerm): (BceEnv, BceCellBounds) = {
     let (env1, vi) = bceGetValInfo(st, env, cells, initTm);
     let cb0 = BceCellBounds {
         cbMin: if (bceInfoIsNonNeg(env1, vi)) bceMinOptMax(vi.viMin, Some(0)) else vi.viMin,
@@ -1436,7 +1685,7 @@ def bceCellBoundsFromInitTerm(st: BceFnState, env: BceEnv, cells: List (String, 
                 let acc = cell vi.viLt;
                 forEach(env1.beLt, p -> {
                     let (x, y) = p;
-                    if (x == id && !any(@acc, z -> z == y)) acc <- Cons(y, @acc)
+                    if (x == id && !any(@acc, z -> z == y)) acc <- bceConsCap(y, @acc)
                 });
                 @acc
             },
@@ -1447,7 +1696,7 @@ def bceCellBoundsFromInitTerm(st: BceFnState, env: BceEnv, cells: List (String, 
                 let acc = cell vi.viLe;
                 forEach(env1.beLe, p -> {
                     let (x, y) = p;
-                    if (x == id && !any(@acc, z -> z == y)) acc <- Cons(y, @acc)
+                    if (x == id && !any(@acc, z -> z == y)) acc <- bceConsCap(y, @acc)
                 });
                 @acc
             },
@@ -1455,9 +1704,9 @@ def bceCellBoundsFromInitTerm(st: BceFnState, env: BceEnv, cells: List (String, 
         },
         cbLtOff: vi.viLtOff,
     };
-    // Also handle `cell (n - k)` or `cell (arrayLen(a) - k)` with `k >= 1` and `n >= 0`
+    // Handle `cell (n - k)` or `cell (arrayLen(a) - k)` with `k >= 1` and `n >= 0`
     match bceSplitAddLit(initTm) {
-        Some((baseTm, off)) if (off < 0) -> {
+        Some((baseTm, off)) if (off < 0 && off > bceI64Min()) -> {
             let k = 0 - off; // >= 1
             let (env2, bvi) = bceGetValInfo(st, env1, cells, baseTm);
             if (bceInfoIsNonNeg(env2, bvi)) {
@@ -1480,7 +1729,7 @@ pub def bceBindLet(st: BceFnState, varName: String, val: TaggedTerm): Void = {
             st.bfEnv <- bceAddVarId(env1, varName, allocBceId(st));
             st.bfCells <- bceSetCellBounds(cells0, varName, cb)
         },
-        TmVar(src) -> match assocLookup(env0.beVarIds, src) {
+        TmVar(src) -> match bceStrMapGet(env0.beVarIds, src) {
             Some(srcId) -> st.bfEnv <- bceAddVarId(env0, varName, srcId),
             None -> st.bfEnv <- bceAddVarId(env0, varName, allocBceId(st)),
         },
@@ -1526,7 +1775,7 @@ pub def bceBindLet(st: BceFnState, varName: String, val: TaggedTerm): Void = {
                     st.bfEnv <- bceAddMax(bceAddMin(e2, lenId, c), lenId, c)
                 },
                 _ -> match lenArg.tnode {
-                    TmVar(lenVar) -> match assocLookup(e1.beVarIds, lenVar) {
+                    TmVar(lenVar) -> match bceStrMapGet(e1.beVarIds, lenVar) {
                         Some(lenId) -> st.bfEnv <- bceAddLenOf(e1, arrId, lenId),
                         None -> st.bfEnv <- e1,
                     },
@@ -1539,7 +1788,7 @@ pub def bceBindLet(st: BceFnState, varName: String, val: TaggedTerm): Void = {
                 TmVar(c) if (mapContains(st.bfSafeCells, c)) -> {
                     let id = allocBceId(st);
                     let eRef = cell bceAddVarId(env0, varName, id);
-                    forEach(assocLookup(cells0, c), (cb: BceCellBounds) -> {
+                    forEach(bceStrMapGet(cells0, c), (cb: BceCellBounds) -> {
                         forEach(cb.cbMin, mn -> eRef <- bceAddMin(@eRef, id, mn));
                         forEach(cb.cbMax, mx -> eRef <- bceAddMax(@eRef, id, mx));
                         forEach(cb.cbLt, lid -> eRef <- bceAddLt(@eRef, id, lid));
@@ -1587,125 +1836,173 @@ pub def bceBindLet(st: BceFnState, varName: String, val: TaggedTerm): Void = {
 
 pub def bceOnCellSet(st: BceFnState, cellName: String): Void =
     if (mapContains(st.bfSafeCells, cellName)) {
-        st.bfCells <- bceClearCell(@st.bfCells, cellName)
+        st.bfCells <- bceClearCell(@st.bfCells, cellName);
+        st.bfWriteLog <- Cons(cellName, @st.bfWriteLog);
+        st.bfWriteLen <- @st.bfWriteLen + 1
     }
 
-pub def bceInvalidateCellsInTerm(st: BceFnState, tm: TaggedTerm): Void = {
-    let written = bceCollectWrittenCells(st, tm);
-    let cellsRef = cell @st.bfCells;
-    forEach(mapKeys(written), c -> cellsRef <- bceClearCell(@cellsRef, c));
-    st.bfCells <- @cellsRef
-}
-
-pub def bceApplyCondGuard(st: BceFnState, cond: TaggedTerm, truth: Bool, dirtyCells: Map String Bool): Void = {
-    let (e1, c1) = bceNarrowByCondPair(st, @st.bfEnv, @st.bfCells, dirtyCells, cond, truth);
+pub def bceApplyCondGuard(st: BceFnState, cond: TaggedTerm, truth: Bool, dirtyWrites: List String): Void = {
+    let dirtyOpt = bceMakeDirtySet(dirtyWrites);
+    let (e1, c1) = bceNarrowByCondPair(st, @st.bfEnv, @st.bfCells, dirtyOpt, cond, truth);
     st.bfEnv <- e1;
     st.bfCells <- c1
 }
 
-pub def bceCondWrittenCells(st: BceFnState, cond: TaggedTerm): Map String Bool =
-    bceCollectWrittenCells(st, cond)
-
-pub def bceTermAlwaysDiverges(st: BceFnState, tm: TaggedTerm): Bool = match tm.tnode {
-    TmApplyDir(vd, _) -> !isShadowedBuiltin(vd.vname, st.bfFns, st.bfExterns) && vd.vname == "panic",
-    TmBlock(es) -> any(es, e -> bceTermAlwaysDiverges(st, e)),
-    TmLet(_, v, b) -> bceTermAlwaysDiverges(st, v) || bceTermAlwaysDiverges(st, b),
-    TmMakeCls(_, _, b) -> bceTermAlwaysDiverges(st, b),
-    TmIf(_, t, e) -> bceTermAlwaysDiverges(st, t) && bceTermAlwaysDiverges(st, e),
-    TmMatch(_, Cons(a, rest)) -> all(Cons(a, rest), (arm: CoreArm) -> bceTermAlwaysDiverges(st, arm.caBody)),
-    _ -> false,
-}
-
 pub def bceJoinCellsAfterIf(
     st: BceFnState,
-    baseCells: List (String, BceCellBounds),
-    thenCells: List (String, BceCellBounds),
-    elseCells: List (String, BceCellBounds),
-    thenTerm: Bool,
-    elseTerm: Bool,
-    thenAst: TaggedTerm,
-    elseAst: TaggedTerm
+    baseCells: BceStrMap BceCellBounds,
+    thenCells: BceStrMap BceCellBounds,
+    elseCells: BceStrMap BceCellBounds,
+    thenDiv: Bool,
+    elseDiv: Bool,
+    writesThen: List String,
+    writesElse: List String
 ): Void =
-    if (thenTerm && !elseTerm) {
+    if (thenDiv && !elseDiv) {
         st.bfCells <- elseCells
-    } else if (elseTerm && !thenTerm) {
+    } else if (elseDiv && !thenDiv) {
         st.bfCells <- thenCells
     } else {
-        let wThen = bceCollectWrittenCells(st, thenAst);
-        let wElse = bceCollectWrittenCells(st, elseAst);
-        let cellsRef = cell baseCells;
-        forEach(mapKeys(wThen), c -> cellsRef <- bceClearCell(@cellsRef, c));
-        forEach(mapKeys(wElse), c -> cellsRef <- bceClearCell(@cellsRef, c));
-        st.bfCells <- @cellsRef
+        st.bfCells <- bceClearWrittenFromCells(bceClearWrittenFromCells(baseCells, writesThen), writesElse)
     }
 
-pub def bceEnterWhile(st: BceFnState, cond: TaggedTerm, body: TaggedTerm): (BceEnv, List (String, BceCellBounds), Map String Bool, Map String Bool) = {
+pub def bceEnterWhile(st: BceFnState, cond: TaggedTerm, body: TaggedTerm): (BceEnv, BceStrMap BceCellBounds, Int, List String) = {
     let savedEnv = @st.bfEnv;
     let savedCells = @st.bfCells;
-    let dirtyCond = bceCollectWrittenCells(st, cond);
-    let dirtyBody = bceCollectWrittenCells(st, body);
-    let entryCells = cell Nil;
-    let seen = mapNew();
-    forEach(savedCells, entry -> {
+    let logBeforeWhile = bceMarkWrites(st);
+    let activePairs = cell Nil;
+    forEach(bceStrMapPairs(savedCells), entry -> {
         let (c, cb) = entry;
-        if (!mapContains(seen, c)) {
-            mapInsert(seen, c, true);
-            if (mapContains(dirtyCond, c)) {
-                entryCells <- Cons((c, emptyCellBounds()), @entryCells)
-            } else if (!mapContains(dirtyBody, c)) {
-                entryCells <- Cons((c, cb), @entryCells)
-            } else match bceAnalyzeLoopIndVar(st, c, body) {
-                LoopIndInc -> {
-                    // Preserve non-negative lower bound across incrementing +1 loop
-                    let keptMin = match cb.cbMin { Some(m) if (m >= 0) -> Some(m), _ -> None };
-                    entryCells <- Cons((c, BceCellBounds {
-                        cbMin: keptMin,
-                        cbMax: None,
-                        cbLt: Nil,
-                        cbLe: Nil,
-                        cbLtOff: Nil,
-                    }), @entryCells)
-                },
-                LoopIndDec -> {
-                    // Preserve upper bounds across decrementing -1 loop (`>= 0` checked by loop guard)
-                    entryCells <- Cons((c, BceCellBounds {
-                        cbMin: None,
-                        cbMax: cb.cbMax,
-                        cbLt: cb.cbLt,
-                        cbLe: cb.cbLe,
-                        cbLtOff: cb.cbLtOff,
-                    }), @entryCells)
-                },
-                LoopIndNone -> entryCells <- Cons((c, emptyCellBounds()), @entryCells),
-            }
-        }
+        if (!bceCellBoundsIsEmpty(cb)) activePairs <- Cons((c, cb), @activePairs)
     });
-    st.bfCells <- listRev(@entryCells);
-    (savedEnv, savedCells, dirtyCond, dirtyBody)
+    match @activePairs {
+        Nil -> (savedEnv, savedCells, logBeforeWhile, Nil),
+        _ -> {
+            if (@st.bfWhileBudget <= 0) {
+                st.bfCells <- bceClearAllCells(savedCells);
+                (savedEnv, savedCells, logBeforeWhile, Nil)
+            } else {
+                let condReads: Map String Bool = mapNew();
+                let condWrites: Map String Bool = mapNew();
+                let bodyWrites: Map String Bool = mapNew();
+                let okCond = bceScanWhileTermAcc(st, cond, Some(condReads), condWrites, st.bfWhileBudget);
+                let okBody = if (okCond) bceScanWhileTermAcc(st, body, None, bodyWrites, st.bfWhileBudget) else false;
+                let dirtyCondListRev = cell Nil;
+                forEach(mapKeys(condWrites), cw -> dirtyCondListRev <- Cons(cw, @dirtyCondListRev));
+                let dirtyCondList = listRev(@dirtyCondListRev);
+                let dirtyCondOpt = bceMakeDirtySet(dirtyCondList);
+                let entryCells = cell savedCells;
+                forEach(@activePairs, entry -> {
+                    let (c, cb) = entry;
+                    if (!okCond || !okBody || mapContains(condWrites, c)) {
+                        entryCells <- bceStrMapSet(@entryCells, c, emptyCellBounds())
+                    } else if (!mapContains(bodyWrites, c)) {
+                        // Loop-invariant cell retains prior bounds
+                        ()
+                    } else if (!mapContains(condReads, c) || @st.bfWhileBudget <= 0) {
+                        entryCells <- bceStrMapSet(@entryCells, c, emptyCellBounds())
+                    } else match bceAnalyzeLoopIndVar(st, c, body) {
+                        LoopIndInc -> {
+                            // Preserve non-negative lower bound ONLY if cond proves `@c < I64_MAX` (no +1 wrap)
+                            let keptMin =
+                                if (bceCondProvesIncSafe(st, savedEnv, dirtyCondOpt, cond, c)) {
+                                    match cb.cbMin { Some(m) if (m >= 0) -> Some(m), _ -> None }
+                                } else None;
+                            entryCells <- bceStrMapSet(@entryCells, c, BceCellBounds {
+                                cbMin: keptMin,
+                                cbMax: None,
+                                cbLt: Nil,
+                                cbLe: Nil,
+                                cbLtOff: Nil,
+                            })
+                        },
+                        LoopIndDec -> {
+                            // Preserve upper bounds ONLY if cond proves `@c > I64_MIN` (no -1 wrap)
+                            if (bceCondProvesDecSafe(st, savedEnv, dirtyCondOpt, cond, c)) {
+                                entryCells <- bceStrMapSet(@entryCells, c, BceCellBounds {
+                                    cbMin: None,
+                                    cbMax: cb.cbMax,
+                                    cbLt: cb.cbLt,
+                                    cbLe: cb.cbLe,
+                                    cbLtOff: cb.cbLtOff,
+                                })
+                            } else {
+                                entryCells <- bceStrMapSet(@entryCells, c, emptyCellBounds())
+                            }
+                        },
+                        LoopIndNone -> entryCells <- bceStrMapSet(@entryCells, c, emptyCellBounds()),
+                    }
+                });
+                st.bfCells <- @entryCells;
+                (savedEnv, savedCells, logBeforeWhile, dirtyCondList)
+            }
+        },
+    }
 }
 
 pub def bceExitWhile(
     st: BceFnState,
     savedEnv: BceEnv,
-    savedCells: List (String, BceCellBounds),
-    dirtyCond: Map String Bool,
-    dirtyBody: Map String Bool
+    savedCells: BceStrMap BceCellBounds,
+    logBeforeWhile: Int
 ): Void = {
     st.bfEnv <- savedEnv;
-    let cellsRef = cell savedCells;
-    forEach(mapKeys(dirtyCond), c -> cellsRef <- bceClearCell(@cellsRef, c));
-    forEach(mapKeys(dirtyBody), c -> cellsRef <- bceClearCell(@cellsRef, c));
-    st.bfCells <- @cellsRef
+    st.bfCells <- bceClearWrittenFromCells(savedCells, bceWritesSince(st, logBeforeWhile))
 }
 
 // ============================================================================
 // Bounds Proof Check (`bceIsSafeContainerIndex`)
 // ============================================================================
 
+def bceTermReadsCell(st: BceFnState, tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, Cons(a0, Nil)) if (bceIsCellGet(vd.vname, st.bfFns, st.bfExterns)) -> match a0.tnode {
+        TmVar(c) -> mapContains(st.bfSafeCells, c),
+        _ -> true,
+    },
+    _ -> false,
+}
+
+def bceTermHasSubCellRead(st: BceFnState, tm: TaggedTerm): Bool =
+    bceTermReadsCell(st, tm) || match tm.tnode {
+        TmBin(OpSub, l, _) -> bceTermReadsCell(st, l),
+        _ -> false,
+    }
+
+def bceTermWritesCellBounded(st: BceFnState, tm: TaggedTerm, budget: Cell Int): Bool =
+    if (!bceConsumeWhileBudget(budget)) true
+    else match tm.tnode {
+        TmLit(_) -> false,
+        TmVar(_) -> false,
+        TmGlobalVar(_) -> false,
+        TmApplyDir(vd, Cons(a0, Cons(a1, Nil))) if (bceIsCellSet(vd.vname, st.bfFns, st.bfExterns)) ->
+            match a0.tnode {
+                TmVar(c) if (mapContains(st.bfSafeCells, c)) -> true,
+                _ -> true,
+            } || bceTermWritesCellBounded(st, a1, budget),
+        TmLet(_, v, b) -> bceTermWritesCellBounded(st, v, budget) || bceTermWritesCellBounded(st, b, budget),
+        TmIf(c, t, e) -> bceTermWritesCellBounded(st, c, budget) || bceTermWritesCellBounded(st, t, budget) || bceTermWritesCellBounded(st, e, budget),
+        TmWhile(c, b) -> bceTermWritesCellBounded(st, c, budget) || bceTermWritesCellBounded(st, b, budget),
+        TmBlock(es) -> any(es, e -> bceTermWritesCellBounded(st, e, budget)),
+        TmTuple(es) -> any(es, e -> bceTermWritesCellBounded(st, e, budget)),
+        TmMakeData(_, _, es, _, _) -> any(es, e -> bceTermWritesCellBounded(st, e, budget)),
+        TmApplyDir(_, es) -> any(es, e -> bceTermWritesCellBounded(st, e, budget)),
+        TmApplyCls(c, es) -> bceTermWritesCellBounded(st, c, budget) || any(es, e -> bceTermWritesCellBounded(st, e, budget)),
+        TmBin(_, l, r) -> bceTermWritesCellBounded(st, l, budget) || bceTermWritesCellBounded(st, r, budget),
+        TmUn(_, e) -> bceTermWritesCellBounded(st, e, budget),
+        TmGetTag(e) -> bceTermWritesCellBounded(st, e, budget),
+        TmMakeCls(_, _, b) -> bceTermWritesCellBounded(st, b, budget),
+        TmMatch(s, arms) ->
+            bceTermWritesCellBounded(st, s, budget)
+            || any(arms, (a: CoreArm) ->
+                (match a.caGuard { Some(g) -> bceTermWritesCellBounded(st, g, budget), None -> false })
+                || bceTermWritesCellBounded(st, a.caBody, budget)),
+        _ -> false,
+    }
+
 def bceCheckMaskSafe(
     st: BceFnState,
     env: BceEnv,
-    cells: List (String, BceCellBounds),
+    cells: BceStrMap BceCellBounds,
     lenId: Int,
     maskTm: TaggedTerm
 ): Bool = {
@@ -1715,26 +2012,30 @@ def bceCheckMaskSafe(
     else match (maskVi.viMin, maskVi.viMax) {
         (Some(mn), Some(mx)) if (mn == mx && mn >= 0) ->
             match bceGetMin(env, lenId) { Some(lm) -> mn < lm, None -> false },
-        _ -> match maskVi.viId {
-            Some(mid) ->
-                any(env.beSub, s -> { let (d, x, k) = s; d == mid && k >= 1 && bceIdLeDirect(env, x, lenId) })
-                || bceIdLt(env, mid, lenId),
-            None -> match bceSplitAddLit(maskTm) {
-                Some((baseTm, off)) if (off < 0) -> {
-                    let k = 0 - off; // >= 1
-                    let (_, bvi) = bceGetValInfo(st, env, cells, baseTm);
-                    bceInfoGe(env, bvi, k) && bceInfoLeId(env, bvi, lenId)
+        _ ->
+            (bceInfoIsNonNeg(env, maskVi) && bceInfoLtId(env, maskVi, lenId))
+            || match maskVi.viId {
+                Some(mid) ->
+                    any(env.beSub, s -> {
+                        let (d, x, k) = s;
+                        d == mid && k >= 1 && bceIdGe(env, x, k) && bceIdLeDirect(env, x, lenId)
+                    }),
+                None -> match bceSplitAddLit(maskTm) {
+                    Some((baseTm, off)) if (off < 0 && off > bceI64Min()) -> {
+                        let k = 0 - off; // >= 1
+                        let (_, bvi) = bceGetValInfo(st, env, cells, baseTm);
+                        bceInfoGe(env, bvi, k) && bceInfoLeId(env, bvi, lenId)
+                    },
+                    _ -> false,
                 },
-                _ -> false,
             },
-        },
     }
 }
 
 def bceCheckSafeIdxTerm(
     st: BceFnState,
     env: BceEnv,
-    cells: List (String, BceCellBounds),
+    cells: BceStrMap BceCellBounds,
     lenId: Int,
     idxTm: TaggedTerm
 ): Bool = match bceIntLitVal(idxTm) {
@@ -1758,7 +2059,9 @@ def bceCheckSafeIdxTerm(
                 _ -> false,
             },
         TmBin(OpBitAnd, l, r) ->
-            bceCheckMaskSafe(st, env, cells, lenId, r) || bceCheckMaskSafe(st, env, cells, lenId, l),
+            bceCheckMaskSafe(st, env, cells, lenId, l)
+            || ((!bceTermHasSubCellRead(st, r) || !bceTermWritesCellBounded(st, l, cell 64))
+                && bceCheckMaskSafe(st, env, cells, lenId, r)),
         TmBin(OpAdd, l, r) -> {
             let checkAdd = (baseTm: TaggedTerm, k: Int64) ->
                 if (k == 0) bceCheckSafeIdxTerm(st, env, cells, lenId, baseTm)
@@ -1766,7 +2069,7 @@ def bceCheckSafeIdxTerm(
                     let (_, bvi) = bceGetValInfo(st, env, cells, baseTm);
                     bceInfoIsNonNeg(env, bvi) && bceInfoLtOffId(env, bvi, lenId, k)
                 } else {
-                    let d = 0 - k; // > 0 (since k > bceI64Min() checked below)
+                    let d = 0 - k; // > 0 (since k > bceI64Min())
                     let (_, bvi) = bceGetValInfo(st, env, cells, baseTm);
                     bceInfoGe(env, bvi, d) && bceInfoLeId(env, bvi, lenId)
                 };
@@ -1800,13 +2103,12 @@ pub def bceIsSafeContainerIndex(
         TmVar(arrName) -> {
             let env = @st.bfEnv;
             let cells = @st.bfCells;
-            match assocLookup(env.beVarIds, arrName) {
+            match bceStrMapGet(env.beVarIds, arrName) {
                 None -> false,
-                Some(arrId) ->
-                    any(env.beLenOf, pair -> {
-                        let (cid, lenId) = pair;
-                        cid == arrId && bceCheckSafeIdxTerm(st, env, cells, lenId, idxTm)
-                    }),
+                Some(arrId) -> match bceIntMapGet(env.beLenOf, arrId) {
+                    None -> false,
+                    Some(lenId) -> bceCheckSafeIdxTerm(st, env, cells, lenId, idxTm),
+                },
             }
         },
         _ -> false,

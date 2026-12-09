@@ -31,10 +31,12 @@ use codegen.shared.{strLastIndexOfByte, eachListIndexed, eachZippedIndexed}
 use codegen.trmc.{TrmcCtorStep, TrmcHoleSite, TrmcPlan, analyzeTrmcFunction, tryMatchTrmcDirectCtor, tryMatchTrmcLetCtor}
 use core.escape.{EscapeTable, computeParamEscapeTablesWithAdts, InlineCellAdtSpec, InlineCellPlan, emptyInlineCellPlan, computeInlineCellPlan}
 use core.bce.{
-    BceFnState, BceEnv, BceCellBounds,
+    BceFnState,
     bceInitFnState, bceSnapshotEnv, bceRestoreEnv, bceSnapshotCells, bceRestoreCells,
-    bceBindFresh, bceBindPatVars, bceBindLet, bceInvalidateCellsInTerm,
-    bceApplyCondGuard, bceCondWrittenCells, bceJoinCellsAfterIf, bceTermAlwaysDiverges,
+    bceBindFresh, bceBindPatVars, bceBindLet,
+    bceMarkWrites, bceWritesSince, bceClearWrittenFromCells,
+    bceGetDiverged, bceSetDiverged,
+    bceApplyCondGuard, bceJoinCellsAfterIf,
     bceEnterWhile, bceExitWhile
 }
 pub use codegen.ir.{
@@ -687,15 +689,17 @@ def emitIntLitSwitchMatch(
         if (@defaultBlkCell >= 0) @defaultBlkCell
         else getOrCreateMatchFailBlk(fctx);
     let bceSnapOpt = match @fctx.fcBceState {
-        Some(st) -> Some((st, bceSnapshotEnv(st), bceSnapshotCells(st))),
+        Some(st) -> Some((st, bceSnapshotEnv(st), bceSnapshotCells(st), bceMarkWrites(st), bceGetDiverged(st))),
         None -> None,
     };
+    let allArmsDiv = cell true;
     let armEndsRev: Cell (List (Int, Int, String, Bool, Bool)) = cell Nil;
     eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
         match bceSnapOpt {
-            Some((st, sEnv, sCells)) -> {
+            Some((st, sEnv, sCells, _, _)) -> {
                 bceRestoreEnv(st, sEnv);
                 bceRestoreCells(st, sCells);
+                bceSetDiverged(st, false);
                 bceBindPatVars(st, arm.caPat)
             },
             None -> (),
@@ -710,17 +714,18 @@ def emitIntLitSwitchMatch(
         let bodyVal = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
         let bodyEnd = getInsertBlock(fctx);
         let isTerm = curBlockHasTerm(fctx);
+        match @fctx.fcBceState {
+            Some(st) -> if (!(isTerm || bceGetDiverged(st))) allArmsDiv <- false,
+            None -> (),
+        };
         let isEmpty = isBlockEmptyOpen(fctx, ablk);
         armEndsRev <- Cons((ablk, bodyEnd, bodyVal, isTerm, isEmpty), @armEndsRev)
     });
     match bceSnapOpt {
-        Some((st, sEnv, sCells)) -> {
+        Some((st, sEnv, sCells, logStart, entryDiv)) -> {
             bceRestoreEnv(st, sEnv);
-            bceRestoreCells(st, sCells);
-            forEach(arms, (arm: CoreArm) -> {
-                forEach(arm.caGuard, g -> bceInvalidateCellsInTerm(st, g));
-                bceInvalidateCellsInTerm(st, arm.caBody)
-            })
+            bceRestoreCells(st, bceClearWrittenFromCells(sCells, bceWritesSince(st, logStart)));
+            bceSetDiverged(st, entryDiv || @allArmsDiv)
         },
         None -> (),
     };
@@ -943,7 +948,7 @@ def emitAdtSwitchMatch(
                     let isNull = emitAssign(fctx, "icmp eq ptr " + scrutVal + ", " + sentinel);
                     let entryEndBlk = getInsertBlock(fctx);
                     let bceNullSnapOpt = match @fctx.fcBceState {
-                        Some(st) -> Some((st, bceSnapshotEnv(st), bceSnapshotCells(st))),
+                        Some(st) -> Some((st, bceSnapshotEnv(st), bceSnapshotCells(st), bceMarkWrites(st), bceGetDiverged(st))),
                         None -> None,
                     };
                     let emitNullableArm = (armOpt: Option CoreArm, blkPrefix: String) -> {
@@ -951,14 +956,16 @@ def emitAdtSwitchMatch(
                         setInsertBlock(fctx, ablk);
                         let resVal = match armOpt {
                             None -> {
+                                match @fctx.fcBceState { Some(st) -> bceSetDiverged(st, true), None -> () };
                                 emitTermLine(fctx, "unreachable");
                                 llvmZeroValue(getValLlvmType(resTy))
                             },
                             Some(arm) -> {
                                 match bceNullSnapOpt {
-                                    Some((st, sEnv, sCells)) -> {
+                                    Some((st, sEnv, sCells, _, _)) -> {
                                         bceRestoreEnv(st, sEnv);
                                         bceRestoreCells(st, sCells);
+                                        bceSetDiverged(st, false);
                                         bceBindPatVars(st, arm.caPat)
                                     },
                                     None -> (),
@@ -978,18 +985,18 @@ def emitAdtSwitchMatch(
                                 genExpr(mctx, fctx, arm.caBody, @armLocals, inTail)
                             },
                         };
-                        (ablk, resVal, getInsertBlock(fctx), curBlockHasTerm(fctx), isBlockEmptyOpen(fctx, ablk))
+                        let endBlk = getInsertBlock(fctx);
+                        let isTerm = curBlockHasTerm(fctx);
+                        let isDiv = isTerm || match @fctx.fcBceState { Some(st) -> bceGetDiverged(st), None -> false };
+                        (ablk, resVal, endBlk, isTerm, isBlockEmptyOpen(fctx, ablk), isDiv)
                     };
-                    let (nBlk, nVal, nEnd, nTerm, nEmpty) = emitNullableArm(nullArmEff, "br.null");
-                    let (pBlk, pVal, pEnd, pTerm, pEmpty) = emitNullableArm(payloadArmEff, "br.some");
+                    let (nBlk, nVal, nEnd, nTerm, nEmpty, nDiv) = emitNullableArm(nullArmEff, "br.null");
+                    let (pBlk, pVal, pEnd, pTerm, pEmpty, pDiv) = emitNullableArm(payloadArmEff, "br.some");
                     match bceNullSnapOpt {
-                        Some((st, sEnv, sCells)) -> {
+                        Some((st, sEnv, sCells, logStart, entryDiv)) -> {
                             bceRestoreEnv(st, sEnv);
-                            bceRestoreCells(st, sCells);
-                            forEach(arms, (arm: CoreArm) -> {
-                                forEach(arm.caGuard, g -> bceInvalidateCellsInTerm(st, g));
-                                bceInvalidateCellsInTerm(st, arm.caBody)
-                            })
+                            bceRestoreCells(st, bceClearWrittenFromCells(sCells, bceWritesSince(st, logStart)));
+                            bceSetDiverged(st, entryDiv || (nDiv && pDiv))
                         },
                         None -> (),
                     };
@@ -1040,15 +1047,17 @@ def emitAdtSwitchMatch(
                 } else (getOrCreateMatchFailBlk(fctx), ctorPairs);
 
             let bceSnapOpt = match @fctx.fcBceState {
-                Some(st) -> Some((st, bceSnapshotEnv(st), bceSnapshotCells(st))),
+                Some(st) -> Some((st, bceSnapshotEnv(st), bceSnapshotCells(st), bceMarkWrites(st), bceGetDiverged(st))),
                 None -> None,
             };
+            let allArmsDiv = cell true;
             let armEndsRev: Cell (List (Int, Int, String, Bool, Bool)) = cell Nil;
             eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
                 match bceSnapOpt {
-                    Some((st, sEnv, sCells)) -> {
+                    Some((st, sEnv, sCells, _, _)) -> {
                         bceRestoreEnv(st, sEnv);
                         bceRestoreCells(st, sCells);
+                        bceSetDiverged(st, false);
                         bceBindPatVars(st, arm.caPat)
                     },
                     None -> (),
@@ -1070,17 +1079,18 @@ def emitAdtSwitchMatch(
                 let bodyVal = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
                 let bodyEnd = getInsertBlock(fctx);
                 let isTerm = curBlockHasTerm(fctx);
+                match @fctx.fcBceState {
+                    Some(st) -> if (!(isTerm || bceGetDiverged(st))) allArmsDiv <- false,
+                    None -> (),
+                };
                 let isEmpty = isBlockEmptyOpen(fctx, ablk);
                 armEndsRev <- Cons((ablk, bodyEnd, bodyVal, isTerm, isEmpty), @armEndsRev)
             });
             match bceSnapOpt {
-                Some((st, sEnv, sCells)) -> {
+                Some((st, sEnv, sCells, logStart, entryDiv)) -> {
                     bceRestoreEnv(st, sEnv);
-                    bceRestoreCells(st, sCells);
-                    forEach(arms, (arm: CoreArm) -> {
-                        forEach(arm.caGuard, g -> bceInvalidateCellsInTerm(st, g));
-                        bceInvalidateCellsInTerm(st, arm.caBody)
-                    })
+                    bceRestoreCells(st, bceClearWrittenFromCells(sCells, bceWritesSince(st, logStart)));
+                    bceSetDiverged(st, entryDiv || @allArmsDiv)
                 },
                 None -> (),
             };
@@ -1155,6 +1165,10 @@ def emitShortCircuitBool(
     if (shouldTrackPostCont(mctx, fctx)) {
         fctx.fcPostContNeed <- savedPost || termNeedsPostPollAfter(mctx, @fctx.fcScopePlans, rhs, savedPost, cell 128)
     };
+    let bceLogLhs = match @fctx.fcBceState {
+        Some(st) -> bceMarkWrites(st),
+        None -> 0,
+    };
     let lval = genExpr(mctx, fctx, lhs, locals, false);
     fctx.fcPostContNeed <- savedPost;
     let lhsEndBlk = getInsertBlock(fctx);
@@ -1168,18 +1182,20 @@ def emitShortCircuitBool(
         Some(st) -> {
             let sEnv = bceSnapshotEnv(st);
             let sCells = bceSnapshotCells(st);
-            let dirtyLhs = bceCondWrittenCells(st, lhs);
+            let sDiv = bceGetDiverged(st);
+            let dirtyLhs = bceWritesSince(st, bceLogLhs);
+            let logRhs = bceMarkWrites(st);
             bceApplyCondGuard(st, lhs, isAnd, dirtyLhs);
-            Some((st, sEnv, sCells))
+            Some((st, sEnv, sCells, sDiv, logRhs))
         },
         None -> None,
     };
     let rval = genExpr(mctx, fctx, rhs, locals, inTail);
     match bceShortSnap {
-        Some((st, sEnv, sCells)) -> {
+        Some((st, sEnv, sCells, sDiv, logRhs)) -> {
             bceRestoreEnv(st, sEnv);
-            bceRestoreCells(st, sCells);
-            bceInvalidateCellsInTerm(st, rhs)
+            bceRestoreCells(st, bceClearWrittenFromCells(sCells, bceWritesSince(st, logRhs)));
+            bceSetDiverged(st, sDiv)
         },
         None -> (),
     };
@@ -1825,22 +1841,35 @@ def genExprWithOwnedResult(
                 let re = termNeedsPostPollAfter(mctx, @fctx.fcScopePlans, e, savedPost, cell 128);
                 fctx.fcPostContNeed <- rt || re
             };
+            let bceIfStart = match @fctx.fcBceState {
+                Some(st) -> Some((st, bceMarkWrites(st), bceGetDiverged(st))),
+                None -> None,
+            };
             let condVal = genExpr(mctx, fctx, c, locals, false);
             fctx.fcPostContNeed <- savedPost;
-            let bceIfSnapOpt = match @fctx.fcBceState {
-                Some(st) -> Some((st, bceSnapshotEnv(st), bceSnapshotCells(st), bceCondWrittenCells(st, c))),
+            let bceIfSnapOpt = match bceIfStart {
+                Some((st, logC, entryDiv)) -> {
+                    let dirtyC = bceWritesSince(st, logC);
+                    let cDiv = bceGetDiverged(st);
+                    Some((st, bceSnapshotEnv(st), bceSnapshotCells(st), dirtyC, entryDiv || cDiv))
+                },
                 None -> None,
             };
             let entryEndBlk = getInsertBlock(fctx);
             let thenBlk = appendBlock(fctx, "if.then");
             setInsertBlock(fctx, thenBlk);
-            match bceIfSnapOpt {
-                Some((st, _, _, dirtyC)) -> bceApplyCondGuard(st, c, true, dirtyC),
-                None -> (),
+            let logBeforeT = match bceIfSnapOpt {
+                Some((st, _, _, dirtyC, _)) -> {
+                    let l = bceMarkWrites(st);
+                    bceSetDiverged(st, false);
+                    bceApplyCondGuard(st, c, true, dirtyC);
+                    l
+                },
+                None -> 0,
             };
             let thenVal = genExpr(mctx, fctx, t, locals, inTail);
             let bceAfterT = match bceIfSnapOpt {
-                Some((st, _, _, _)) -> Some((bceSnapshotEnv(st), bceSnapshotCells(st))),
+                Some((st, _, _, _, _)) -> Some((bceSnapshotEnv(st), bceSnapshotCells(st), bceWritesSince(st, logBeforeT), bceGetDiverged(st))),
                 None -> None,
             };
             let thenEnd = getInsertBlock(fctx);
@@ -1849,17 +1878,20 @@ def genExprWithOwnedResult(
 
             let elseBlk = appendBlock(fctx, "if.else");
             setInsertBlock(fctx, elseBlk);
-            match bceIfSnapOpt {
-                Some((st, envC, cellsC, dirtyC)) -> {
+            let logBeforeE = match bceIfSnapOpt {
+                Some((st, envC, cellsC, dirtyC, _)) -> {
                     bceRestoreEnv(st, envC);
                     bceRestoreCells(st, cellsC);
-                    bceApplyCondGuard(st, c, false, dirtyC)
+                    bceSetDiverged(st, false);
+                    let l = bceMarkWrites(st);
+                    bceApplyCondGuard(st, c, false, dirtyC);
+                    l
                 },
-                None -> (),
+                None -> 0,
             };
             let elseVal = genExpr(mctx, fctx, e, locals, inTail);
             let bceAfterE = match bceIfSnapOpt {
-                Some((st, _, _, _)) -> Some((bceSnapshotEnv(st), bceSnapshotCells(st))),
+                Some((st, _, _, _, _)) -> Some((bceSnapshotEnv(st), bceSnapshotCells(st), bceWritesSince(st, logBeforeE), bceGetDiverged(st))),
                 None -> None,
             };
             let elseEnd = getInsertBlock(fctx);
@@ -1867,9 +1899,10 @@ def genExprWithOwnedResult(
             let elseEmpty = isBlockEmptyOpen(fctx, elseBlk);
 
             match (bceIfSnapOpt, bceAfterT, bceAfterE) {
-                (Some((st, envC, cellsC, _)), Some((envT, cellsT)), Some((envE, cellsE))) -> {
-                    let tDiv = thenTerm || bceTermAlwaysDiverges(st, t);
-                    let eDiv = elseTerm || bceTermAlwaysDiverges(st, e);
+                (Some((st, envC, cellsC, _, baseDiv)), Some((envT, cellsT, writesT, divT0)), Some((envE, cellsE, writesE, divE0))) -> {
+                    let tDiv = thenTerm || divT0;
+                    let eDiv = elseTerm || divE0;
+                    bceSetDiverged(st, baseDiv || (tDiv && eDiv));
                     if (tDiv && !eDiv) {
                         bceRestoreEnv(st, envE);
                         bceRestoreCells(st, cellsE)
@@ -1878,7 +1911,7 @@ def genExprWithOwnedResult(
                         bceRestoreCells(st, cellsT)
                     } else {
                         bceRestoreEnv(st, envC);
-                        bceJoinCellsAfterIf(st, cellsC, cellsT, cellsE, tDiv, eDiv, t, e)
+                        bceJoinCellsAfterIf(st, cellsC, cellsT, cellsE, tDiv, eDiv, writesT, writesE)
                     }
                 },
                 _ -> (),
@@ -1904,8 +1937,10 @@ def genExprWithOwnedResult(
             let hasHeaderPoll = termNeedsSafepoint(@fctx.fcScopePlans, cond) || termNeedsSafepoint(@fctx.fcScopePlans, body);
             let bceWhileOpt = match @fctx.fcBceState {
                 Some(st) -> {
-                    let (sEnv, sCells, dCond, dBody) = bceEnterWhile(st, cond, body);
-                    Some((st, sEnv, sCells, dCond, dBody))
+                    let savedDiv = bceGetDiverged(st);
+                    bceSetDiverged(st, false);
+                    let (sEnv, sCells, logBeforeWhile, dCondList) = bceEnterWhile(st, cond, body);
+                    Some((st, sEnv, sCells, logBeforeWhile, dCondList, savedDiv))
                 },
                 None -> None,
             };
@@ -1922,12 +1957,19 @@ def genExprWithOwnedResult(
                 fctx.fcPostContNeed <- savedPost || termNeedsPostPollAfter(mctx, @fctx.fcScopePlans, body, !hasHeaderPoll, cell 128)
             };
             let cval = genExpr(mctx, fctx, cond, locals, false);
+            let condDiv = match @fctx.fcBceState {
+                Some(st) -> bceGetDiverged(st),
+                None -> false,
+            };
             fctx.fcPostContNeed <- savedPost;
             emitCondBr(fctx, cval, bodyBlk, endBlk);
 
             setInsertBlock(fctx, bodyBlk);
             match bceWhileOpt {
-                Some((st, _, _, dCond, _)) -> bceApplyCondGuard(st, cond, true, dCond),
+                Some((st, _, _, _, dCondList, _)) -> {
+                    bceSetDiverged(st, false);
+                    bceApplyCondGuard(st, cond, true, dCondList)
+                },
                 None -> (),
             };
             if (shouldTrackPostCont(mctx, fctx)) fctx.fcPostContNeed <- !hasHeaderPoll;
@@ -1936,7 +1978,10 @@ def genExprWithOwnedResult(
             if (!curBlockHasTerm(fctx)) emitBr(fctx, condBlk);
 
             match bceWhileOpt {
-                Some((st, sEnv, sCells, dCond, dBody)) -> bceExitWhile(st, sEnv, sCells, dCond, dBody),
+                Some((st, sEnv, sCells, logBeforeWhile, _, savedDiv)) -> {
+                    bceExitWhile(st, sEnv, sCells, logBeforeWhile);
+                    bceSetDiverged(st, savedDiv || condDiv)
+                },
                 None -> (),
             };
 
@@ -2190,9 +2235,13 @@ def genExprWithOwnedResult(
                     emitIntLitSwitchMatch(mctx, fctx, scrutVal, scrutTy, schemeBody(tm.tscm), arms, locals, inTail)
                 } else {
             let bceMatchSnapOpt = match @fctx.fcBceState {
-                Some(st) -> Some((st, bceSnapshotEnv(st), bceSnapshotCells(st))),
+                Some(st) -> {
+                    let sCells = bceSnapshotCells(st);
+                    Some((st, bceSnapshotEnv(st), sCells, cell sCells, bceMarkWrites(st), bceGetDiverged(st)))
+                },
                 None -> None,
             };
+            let allArmsDiv = cell true;
             let contBlk = appendBlock(fctx, "match.cont");
             let lastInfallible = match lastCoreArm(arms) {
                 Some(la) -> isInfallibleArm(mctx, scrutTy, la),
@@ -2214,9 +2263,10 @@ def genExprWithOwnedResult(
             let incomingRev: Cell (List (String, String)) = cell Nil;
             eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
                 match bceMatchSnapOpt {
-                    Some((st, sEnv, sCells)) -> {
+                    Some((st, sEnv, _, guardCells, _, _)) -> {
                         bceRestoreEnv(st, sEnv);
-                        bceRestoreCells(st, sCells);
+                        bceRestoreCells(st, @guardCells);
+                        bceSetDiverged(st, false);
                         bceBindPatVars(st, arm.caPat)
                     },
                     None -> (),
@@ -2233,8 +2283,20 @@ def genExprWithOwnedResult(
 
                 match arm.caGuard {
                     Some(gTerm) -> {
+                        let gLog = match bceMatchSnapOpt {
+                            Some((st, _, _, _, _, _)) -> bceMarkWrites(st),
+                            None -> 0,
+                        };
                         if (trackMatchCont) fctx.fcPostContNeed <- gNeed;
                         let gVal = genExpr(mctx, fctx, gTerm, @armLocals, false);
+                        match bceMatchSnapOpt {
+                            Some((st, _, _, guardCells, _, _)) -> {
+                                let gWrites = bceWritesSince(st, gLog);
+                                guardCells <- bceClearWrittenFromCells(@guardCells, gWrites);
+                                bceApplyCondGuard(st, gTerm, true, gWrites)
+                            },
+                            None -> (),
+                        };
                         fctx.fcPostContNeed <- savedPost;
                         let passBlk = appendBlock(fctx, "match.body");
                         emitCondBr(fctx, gVal, passBlk, nextFail);
@@ -2246,19 +2308,21 @@ def genExprWithOwnedResult(
                 fctx.fcPostContNeed <- savedPost;
                 let bodyVal = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
                 let bodyEnd = getInsertBlock(fctx);
-                if (!curBlockHasTerm(fctx)) {
+                let isTerm = curBlockHasTerm(fctx);
+                match bceMatchSnapOpt {
+                    Some((st, _, _, _, _, _)) -> if (!(isTerm || bceGetDiverged(st))) allArmsDiv <- false,
+                    None -> (),
+                };
+                if (!isTerm) {
                     emitBr(fctx, contBlk);
                     incomingRev <- Cons((bodyVal, blockLabel(fctx, bodyEnd)), @incomingRev)
                 }
             });
             match bceMatchSnapOpt {
-                Some((st, sEnv, sCells)) -> {
+                Some((st, sEnv, sCells, _, logMatchStart, entryDiv)) -> {
                     bceRestoreEnv(st, sEnv);
-                    bceRestoreCells(st, sCells);
-                    forEach(arms, (arm: CoreArm) -> {
-                        forEach(arm.caGuard, g -> bceInvalidateCellsInTerm(st, g));
-                        bceInvalidateCellsInTerm(st, arm.caBody)
-                    })
+                    bceRestoreCells(st, bceClearWrittenFromCells(sCells, bceWritesSince(st, logMatchStart)));
+                    bceSetDiverged(st, entryDiv || @allArmsDiv)
                 },
                 None -> (),
             };
@@ -3700,9 +3764,22 @@ def emitTrmcAdtSwitchMatch(
                     let nullBlk = match nullArmEff { Some(_) -> appendBlock(fctx, "trmc.br.null"), None -> getOrCreateMatchFailBlk(fctx) };
                     let payloadBlk = match payloadArmEff { Some(_) -> appendBlock(fctx, "trmc.br.some"), None -> getOrCreateMatchFailBlk(fctx) };
                     emitCondBr(fctx, isNull, nullBlk, payloadBlk);
+                    let bceTrmcNullSnapOpt = match @fctx.fcBceState {
+                        Some(st) -> Some((st, bceSnapshotEnv(st), bceSnapshotCells(st), bceMarkWrites(st), bceGetDiverged(st))),
+                        None -> None,
+                    };
                     let emitTrmcArm = (armOpt: Option CoreArm, ablk: Int) -> match armOpt {
                         None -> (),
                         Some(arm) -> {
+                            match bceTrmcNullSnapOpt {
+                                Some((st, sEnv, sCells, _, _)) -> {
+                                    bceRestoreEnv(st, sEnv);
+                                    bceRestoreCells(st, sCells);
+                                    bceSetDiverged(st, false);
+                                    bceBindPatVars(st, arm.caPat)
+                                },
+                                None -> (),
+                            };
                             setInsertBlock(fctx, ablk);
                             let armLocals = cell locals;
                             match arm.caPat {
@@ -3720,7 +3797,15 @@ def emitTrmcAdtSwitchMatch(
                         },
                     };
                     emitTrmcArm(nullArmEff, nullBlk);
-                    emitTrmcArm(payloadArmEff, payloadBlk)
+                    emitTrmcArm(payloadArmEff, payloadBlk);
+                    match bceTrmcNullSnapOpt {
+                        Some((st, sEnv, sCells, logStart, entryDiv)) -> {
+                            bceRestoreEnv(st, sEnv);
+                            bceRestoreCells(st, bceClearWrittenFromCells(sCells, bceWritesSince(st, logStart)));
+                            bceSetDiverged(st, entryDiv)
+                        },
+                        None -> (),
+                    }
                 },
                 None -> {
             let (adtStorageTy, isTagless, tagVal) = match unboxSpecOpt {
@@ -3770,7 +3855,20 @@ def emitTrmcAdtSwitchMatch(
             let defaultLbl = blockLabel(fctx, switchDefaultBlk);
             emitTermLine(fctx, "switch i32 " + tagVal + ", label %" + defaultLbl + " [" + bytesToString(swCases) + " ]");
 
+            let bceTrmcSwSnapOpt = match @fctx.fcBceState {
+                Some(st) -> Some((st, bceSnapshotEnv(st), bceSnapshotCells(st), bceMarkWrites(st), bceGetDiverged(st))),
+                None -> None,
+            };
             eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
+                match bceTrmcSwSnapOpt {
+                    Some((st, sEnv, sCells, _, _)) -> {
+                        bceRestoreEnv(st, sEnv);
+                        bceRestoreCells(st, sCells);
+                        bceSetDiverged(st, false);
+                        bceBindPatVars(st, arm.caPat)
+                    },
+                    None -> (),
+                };
                 setInsertBlock(fctx, vecGetOr(armBlks, i, switchDefaultBlk));
                 let armLocals = cell locals;
                 match arm.caPat {
@@ -3785,7 +3883,15 @@ def emitTrmcAdtSwitchMatch(
                     _ -> (),
                 };
                 emitTrmcTail(mctx, fctx, tctx, arm.caBody, @armLocals)
-            })
+            });
+            match bceTrmcSwSnapOpt {
+                Some((st, sEnv, sCells, logStart, entryDiv)) -> {
+                    bceRestoreEnv(st, sEnv);
+                    bceRestoreCells(st, bceClearWrittenFromCells(sCells, bceWritesSince(st, logStart)));
+                    bceSetDiverged(st, entryDiv)
+                },
+                None -> (),
+            }
                 },
             }
         },
@@ -3949,9 +4055,13 @@ def emitTrmcTail(
         }
     },
     TmIf(c, t, e) -> {
+        let bceTrmcIfStart = match @fctx.fcBceState {
+            Some(st) -> Some((st, bceMarkWrites(st), bceGetDiverged(st))),
+            None -> None,
+        };
         let condVal = genExpr(mctx, fctx, c, locals, false);
-        let bceTrmcIfOpt = match @fctx.fcBceState {
-            Some(st) -> Some((st, bceSnapshotEnv(st), bceSnapshotCells(st), bceCondWrittenCells(st, c))),
+        let bceTrmcIfOpt = match bceTrmcIfStart {
+            Some((st, logC, entryDiv)) -> Some((st, bceSnapshotEnv(st), bceSnapshotCells(st), bceWritesSince(st, logC), entryDiv)),
             None -> None,
         };
         let thenBlk = appendBlock(fctx, "trmc.if.then");
@@ -3960,25 +4070,30 @@ def emitTrmcTail(
 
         setInsertBlock(fctx, thenBlk);
         match bceTrmcIfOpt {
-            Some((st, _, _, dirtyC)) -> bceApplyCondGuard(st, c, true, dirtyC),
+            Some((st, _, _, dirtyC, _)) -> {
+                bceSetDiverged(st, false);
+                bceApplyCondGuard(st, c, true, dirtyC)
+            },
             None -> (),
         };
         emitTrmcTail(mctx, fctx, tctx, t, locals);
 
         setInsertBlock(fctx, elseBlk);
         match bceTrmcIfOpt {
-            Some((st, envC, cellsC, dirtyC)) -> {
+            Some((st, envC, cellsC, dirtyC, _)) -> {
                 bceRestoreEnv(st, envC);
                 bceRestoreCells(st, cellsC);
+                bceSetDiverged(st, false);
                 bceApplyCondGuard(st, c, false, dirtyC)
             },
             None -> (),
         };
         emitTrmcTail(mctx, fctx, tctx, e, locals);
         match bceTrmcIfOpt {
-            Some((st, envC, cellsC, _)) -> {
+            Some((st, envC, cellsC, _, entryDiv)) -> {
                 bceRestoreEnv(st, envC);
-                bceRestoreCells(st, cellsC)
+                bceRestoreCells(st, cellsC);
+                bceSetDiverged(st, entryDiv)
             },
             None -> (),
         }
@@ -3990,6 +4105,13 @@ def emitTrmcTail(
         if (canEmitAdtSwitch(mctx, scrutTy, arms)) {
             emitTrmcAdtSwitchMatch(mctx, fctx, tctx, scrutVal, scrutTy, borrowedContainer, arms, locals)
         } else {
+            let bceTrmcMatchSnapOpt = match @fctx.fcBceState {
+                Some(st) -> {
+                    let sCells = bceSnapshotCells(st);
+                    Some((st, bceSnapshotEnv(st), sCells, cell sCells, bceMarkWrites(st), bceGetDiverged(st)))
+                },
+                None -> None,
+            };
             let lastInfallible = match lastCoreArm(arms) {
                 Some(la) -> isInfallibleArm(mctx, scrutTy, la),
                 None -> false,
@@ -4002,13 +4124,34 @@ def emitTrmcTail(
             else emitBr(fctx, vecGetOr(testBlks, 0, failBlk));
 
             eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
+                match bceTrmcMatchSnapOpt {
+                    Some((st, sEnv, _, guardCells, _, _)) -> {
+                        bceRestoreEnv(st, sEnv);
+                        bceRestoreCells(st, @guardCells);
+                        bceSetDiverged(st, false);
+                        bceBindPatVars(st, arm.caPat)
+                    },
+                    None -> (),
+                };
                 let nextFail = if (i + 1 < armCount) vecGetOr(testBlks, i + 1, failBlk) else failBlk;
                 setInsertBlock(fctx, vecGetOr(testBlks, i, failBlk));
                 let armLocals = cell locals;
                 emitPatternCheckWithMode(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, nextFail, borrowedContainer);
                 match arm.caGuard {
                     Some(gTerm) -> {
+                        let gLog = match bceTrmcMatchSnapOpt {
+                            Some((st, _, _, _, _, _)) -> bceMarkWrites(st),
+                            None -> 0,
+                        };
                         let gVal = genExpr(mctx, fctx, gTerm, @armLocals, false);
+                        match bceTrmcMatchSnapOpt {
+                            Some((st, _, _, guardCells, _, _)) -> {
+                                let gWrites = bceWritesSince(st, gLog);
+                                guardCells <- bceClearWrittenFromCells(@guardCells, gWrites);
+                                bceApplyCondGuard(st, gTerm, true, gWrites)
+                            },
+                            None -> (),
+                        };
                         let passBlk = appendBlock(fctx, "trmc.match.body");
                         emitCondBr(fctx, gVal, passBlk, nextFail);
                         setInsertBlock(fctx, passBlk)
@@ -4016,7 +4159,15 @@ def emitTrmcTail(
                     None -> (),
                 };
                 emitTrmcTail(mctx, fctx, tctx, arm.caBody, @armLocals)
-            })
+            });
+            match bceTrmcMatchSnapOpt {
+                Some((st, sEnv, sCells, _, logStart, entryDiv)) -> {
+                    bceRestoreEnv(st, sEnv);
+                    bceRestoreCells(st, bceClearWrittenFromCells(sCells, bceWritesSince(st, logStart)));
+                    bceSetDiverged(st, entryDiv)
+                },
+                None -> (),
+            }
         }
     },
     TmApplyDir(vd, args) if (vd.vname == tctx.ntcPlan.tpFnName && listLen(args) == tctx.ntcPlan.tpParamCount) -> {
