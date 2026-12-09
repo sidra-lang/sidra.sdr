@@ -72,8 +72,13 @@ assert_trap() {
     name="$1"
     bin="$2"
     shift 2
-    if "$@" "$bin" >/dev/null 2>&1; then
+    trap_err="$TMP_DIR/trap_${name}.err"
+    if "$@" "$bin" >/dev/null 2>"$trap_err"; then
         echo "FAIL [$name]: expected non-zero trap exit from $bin" >&2
+        exit 1
+    fi
+    if ! grep -q "Runtime error: integer division or remainder by zero" "$trap_err"; then
+        echo "FAIL [$name]: expected integer div-by-zero diagnostic, got: $(cat "$trap_err")" >&2
         exit 1
     fi
     echo "PASS [$name]: trapped as expected"
@@ -93,6 +98,7 @@ verify_ir() {
 cat > "$TMP_DIR/p84_pos.sdr" << 'EOF'
 use std.str.intToStr
 use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesLen}
+use std.simd.{I32x4, I64x2, splat, extract}
 
 def deadTarget(): Int = {
     printLn("SHOULD_BE_DEAD");
@@ -202,6 +208,13 @@ pub def whileIndDiv(): Int = {
     @acc
 }
 
+pub def simdDivPos(d: Int): Int =
+    if (d > 1 && d < 10) {
+        let v32: I32x4 = splat(100) / splat(d);
+        let v64: I64x2 = splat(100) / splat(d);
+        extract(v32, 0) + extract(v64, 1)
+    } else 0
+
 def main(): Void = {
     let arr = arrayNew(4, 1);
     let buf = bytesNew();
@@ -218,10 +231,11 @@ def main(): Void = {
     let r8 = bitopsI32(intToI32(16), intToI32(2));
     let r9 = deadBranchAndMatch(4);
     let r10 = cellBranchJoin(true, 20) + cellBranchJoin(false, 21) + whileIndDiv();
+    let r11 = simdDivPos(5);
     printLn(
         intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3) + ":" + intToStr(r4)
         + ":" + intToStr(r5) + ":" + intToStr(r6) + ":" + intToStr(r7)
-        + ":" + intToStr(r8) + ":" + intToStr(r9) + ":" + intToStr(r10)
+        + ":" + intToStr(r8) + ":" + intToStr(r9) + ":" + intToStr(r10) + ":" + intToStr(r11)
     )
 }
 EOF
@@ -258,7 +272,7 @@ zero_div_checks = [
     "guardLhsNonNeg", "guardLhsGtMin", "guardDisj64", "guardElseDeMorgan",
     "guardEarlyPanic", "guardShortCircuit", "guardLetBoolPred",
     "divI32Positive", "builtinsAndBitops", "bitopsI32",
-    "deadBranchAndMatch", "cellBranchJoin", "whileIndDiv",
+    "deadBranchAndMatch", "cellBranchJoin", "whileIndDiv", "simdDivPos",
 ]
 for t in zero_div_checks:
     matched = [k for k in funcs if k == t or k.endswith("." + t)]
@@ -269,6 +283,9 @@ for t in zero_div_checks:
         ov = body.count("div.ov") + body.count("rem.ov")
         assert dz == 0, f"Expected 0 sdr_div_zero_fail in {k}, got {dz}:\n{body}"
         assert ov == 0, f"Expected 0 div.ov/rem.ov in {k}, got {ov}:\n{body}"
+
+for k in [fn for fn in funcs if fn == "simdDivPos" or fn.endswith(".simdDivPos")]:
+    assert "icmp eq <4 x i32>" not in funcs[k] and "icmp eq <2 x i64>" not in funcs[k], f"Unexpected SIMD MIN/-1 check in {k}:\n{funcs[k]}"
 
 for k in [fn for fn in funcs if fn == "deadBranchAndMatch" or fn.endswith(".deadBranchAndMatch")]:
     assert "deadTarget" not in funcs[k], f"Dead branch/match arm was not folded in {k}:\n{funcs[k]}"
@@ -287,13 +304,14 @@ PASS=$((PASS + 1))
 # r8 = (8 + 8) + (5 + 5) = 26
 # r9 = 42 + 77 + 25 = 144
 # r10 = 10 + 7 + (0+0+0+1+1+1+2+2+2+3 + 10+5+3+2+2+1+1+1+1+1) = 17 + 38 = 55
-assert_eq "p84_pos_runtime" "3294061441733848471:-54:0:-5:-24:74:55:26:144:56" "$("$TMP_DIR/p84_pos$EXE_EXT")"
+assert_eq "p84_pos_runtime" "3294061441733848471:-54:0:-5:-24:74:55:26:144:56:40" "$("$TMP_DIR/p84_pos$EXE_EXT")"
 
 # ==============================================================================
 # 2. Zero-Z3 Adversarial Negative Tests (Must Preserve Checks & Side Effects)
 # ==============================================================================
 cat > "$TMP_DIR/p84_neg_ir.sdr" << 'EOF'
 use std.str.intToStr
+use std.simd.{I32x4, splat, extract}
 
 // Shadowed builtins MUST NOT be trusted
 def assert(_b: Bool): Void = ()
@@ -399,6 +417,30 @@ pub def negMatchImpureScrut(): Int = {
     }
 }
 
+pub def negAfterGuardCellMut(_v: Int, flag: Bool): Int = {
+    let c = cell 5;
+    match @c {
+        x if ({ c <- 7; flag }) -> x + 99,
+        5 -> if (@c == 5) 1 else 2,
+        _ -> 3,
+    }
+}
+
+pub def negAfterGuardZeroCell(flag: Bool): Int = {
+    let c = cell 5;
+    match @c {
+        _ if ({ c <- 0; flag }) -> 99,
+        5 -> 100 / @c,
+        _ -> 0,
+    }
+}
+
+pub def simdDivTruncZero(d: Int): Int =
+    if (d > 0) {
+        let q: I32x4 = splat(100) / splat(d);
+        extract(q, 0)
+    } else 0
+
 def main(): Void = {
     let i64Min = (-9223372036854775807) - 1;
     let i32Min = intToI32(-2147483648);
@@ -413,10 +455,12 @@ def main(): Void = {
     let cnt = cell 0;
     let r9 = negImpureCond(5, cnt) + negImpureAndRhs(5, cnt);
     let r10 = negMatchImpureScrut();
+    let r11 = negAfterGuardCellMut(5, false);
     printLn(
         intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3) + ":" + intToStr(r4)
         + ":" + intToStr(r5) + ":" + intToStr(r6) + ":" + intToStr(r7)
-        + ":" + intToStr(r8) + ":" + intToStr(r9) + ":" + intToStr(@cnt) + ":" + intToStr(r10)
+        + ":" + intToStr(r8) + ":" + intToStr(r9) + ":" + intToStr(@cnt)
+        + ":" + intToStr(r10) + ":" + intToStr(r11)
     )
 }
 EOF
@@ -449,7 +493,7 @@ for t in must_keep_ov:
 must_keep_dz = [
     "negWhileMutateZero", "negIfPartialWrite", "negCondMutateCell",
     "negShadowedBuiltin", "negUnverifiedReq", "negUnverifiedAssert",
-    "negMatchSingleDefaultCellMut",
+    "negMatchSingleDefaultCellMut", "negAfterGuardZeroCell", "simdDivTruncZero",
 ]
 for t in must_keep_dz:
     matched = [k for k in funcs if k == t or k.endswith("." + t)]
@@ -459,15 +503,20 @@ for t in must_keep_dz:
 PYEOF
 PASS=$((PASS + 1))
 
+"$ABS_SIDRA_BIN" -O0 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_neg_ir_o0$EXE_EXT" "$TMP_DIR/p84_neg_ir.sdr"
 "$ABS_SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_neg_ir$EXE_EXT" "$TMP_DIR/p84_neg_ir.sdr"
+assert_eq "p84_neg_intmin_and_side_effects_o0" \
+    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100:2" \
+    "$("$TMP_DIR/p84_neg_ir_o0$EXE_EXT")"
 assert_eq "p84_neg_intmin_and_side_effects" \
-    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100" \
+    "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100:2" \
     "$("$TMP_DIR/p84_neg_ir$EXE_EXT")"
 
 # Runtime trap checks for zero-division cases
-for case_idx in 1 2 3 4 5 6; do
+for case_idx in 1 2 3 4 5 6 7 8; do
     cat > "$TMP_DIR/p84_trap_${case_idx}.sdr" << EOF
 use std.str.intToStr
+use std.simd.{I32x4, splat, extract}
 
 def main(): Void = {
     let res =
@@ -495,7 +544,7 @@ def main(): Void = {
             let x = 4294967296;
             let y = intToI32(x);
             if (x > 0) i32ToInt(intToI32(100) / y) else 0
-        } else {
+        } else if ($case_idx == 6) {
             let d = cell 1;
             let x = 5;
             let _ = match x {
@@ -503,6 +552,19 @@ def main(): Void = {
                 _ -> { d <- 0; 1 },
             };
             100 / @d
+        } else if ($case_idx == 7) {
+            let c = cell 5;
+            match @c {
+                _ if ({ c <- 0; false }) -> 99,
+                5 -> 100 / @c,
+                _ -> 0,
+            }
+        } else {
+            let d = 4294967296;
+            if (d > 0) {
+                let q: I32x4 = splat(100) / splat(d);
+                extract(q, 0)
+            } else 0
         };
     printLn(intToStr(res))
 }
@@ -543,6 +605,10 @@ use std.str.intToStr
 verified def reqDiv(x: Int, d: Int): Int
     requires d > 0
 = x / d
+
+verified def assumeReqNeZero(a: Int, b: Int): Int
+    requires b != 0
+= a / b
 
 verified def loopInvDiv(n: Int): Int
     requires n >= 0 && n <= 1000000
@@ -594,7 +660,8 @@ def main(): Void = {
     let r1 = reqDiv(i64Min, 2);
     let r2 = loopInvDiv(5);
     let r3 = callerOfBoth(440, 4, -9);
-    printLn(intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3))
+    let r4 = assumeReqNeZero(100, 4);
+    printLn(intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3) + ":" + intToStr(r4))
 }
 EOF
 
@@ -632,11 +699,15 @@ for t in ["reqDiv", "loopInvDiv", "callerOfBoth"]:
 
 cb = [funcs[k] for k in funcs if k == "callerOfBoth" or k.endswith(".callerOfBoth")][0]
 assert "!range" in cb, f"Expected !range metadata on verified ensures calls in callerOfBoth:\n{cb}"
+
+an = [funcs[k] for k in funcs if k == "assumeReqNeZero" or k.endswith(".assumeReqNeZero")][0]
+assert "sdr_div_zero_fail" not in an, f"Expected 0 div.zero in assumeReqNeZero:\n{an}"
+assert re.search(r"call void @llvm\.assume\(i1 %", an), f"Expected non-trivial @llvm.assume(i1 %) in assumeReqNeZero:\n{an}"
 PYEOF
     PASS=$((PASS + 1))
 
     "$ABS_SIDRA_BIN" --verified-opt -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_vopt_pos$EXE_EXT" "$TMP_DIR/p84_vopt_pos.sdr"
-    assert_eq "p84_vopt_pos_runtime" "-4611686018427387904:6:528" "$("$TMP_DIR/p84_vopt_pos$EXE_EXT")"
+    assert_eq "p84_vopt_pos_runtime" "-4611686018427387904:6:528:25" "$("$TMP_DIR/p84_vopt_pos$EXE_EXT")"
 
     # P0 Soundness Boundary Test:
     # 1) `verified def` WITH `requires` called by an UNVERIFIED caller MUST NOT propagate `ensures`
