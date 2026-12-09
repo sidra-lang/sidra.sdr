@@ -621,7 +621,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
-# 4. `$fus$` / C `extLink` Symbol Collision Avoidance Regression
+# 4. `$fus$` / `$gs$region$` / C `extLink` Symbol Collision Avoidance Regression
 # ---------------------------------------------------------------------------
 mkdir -p "$TMP_DIR/ext_clash"
 cat > "$TMP_DIR/ext_clash/probe.sdr" << 'EOF'
@@ -631,50 +631,56 @@ use std.str.intToStr
 def sample(xs: List Int): List Int =
     listFilter(listMap(xs, x -> x + 1), x -> x > 1)
 
+extern "ordinaryRegion" def externalValue(): Int
+
 def main(): Void =
-    printLn(intToStr(listLen(sample([1, 2, 3]))))
+    printLn(intToStr(listLen(sample([1, 2, 3])) + externalValue()))
 EOF
 "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/ext_clash/probe.ll" "$TMP_DIR/ext_clash/probe.sdr"
-CLASH_SYM="$("$PYTHON" - "$TMP_DIR/ext_clash/probe.ll" << 'PYEOF'
+CLASH_SYMS="$("$PYTHON" - "$TMP_DIR/ext_clash/probe.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r'^define [^\n]*@"(sample\$fus\$[0-9]+)"\(', ir, re.M)
-assert m, f"expected synthesized sample$fus helper in probed IR"
-print(m.group(1))
+m_fus = re.search(r'^define [^\n]*@"(sample\$fus\$[0-9]+)"\(', ir, re.M)
+m_reg = re.search(r'^define [^\n]*@"(\$gs\$region\$[0-9]+\$sample\$fus\$[0-9]+)"\(', ir, re.M)
+assert m_fus, "expected synthesized sample$fus helper in probed IR"
+assert m_reg, "expected region specialization of sample$fus helper in probed IR"
+print(f"{m_fus.group(1)} {m_reg.group(1)}")
 PYEOF
 )"
-"$PYTHON" - "$TMP_DIR/ext_clash/probe.sdr" "$TMP_DIR/ext_clash/clash.sdr" "$TMP_DIR/ext_clash/helper.c" "$CLASH_SYM" << 'PYEOF'
+for CLASH_SYM in $CLASH_SYMS; do
+    CASE_TAG="$(printf '%s' "$CLASH_SYM" | tr '$' '_')"
+    "$PYTHON" - "$TMP_DIR/ext_clash/probe.sdr" "$TMP_DIR/ext_clash/${CASE_TAG}.sdr" "$TMP_DIR/ext_clash/${CASE_TAG}.c" "$CLASH_SYM" << 'PYEOF'
 import sys
 src_path, out_sdr, out_c, link_name = sys.argv[1:5]
-src = open(src_path, encoding="utf-8").read()
-src = src.replace("def main(): Void =", f'extern "{link_name}" def externalValue(): Int\n\ndef main(): Void =')
-src = src.replace("sample([1, 2, 3]))))", "sample([1, 2, 3])) + externalValue()))")
+src = open(src_path, encoding="utf-8").read().replace('"ordinaryRegion"', f'"{link_name}"')
 open(out_sdr, "w", encoding="utf-8").write(src)
 open(out_c, "w", encoding="utf-8").write(
     f"#include <stdint.h>\nint64_t {link_name}(void) {{ return 39; }}\n"
 )
 PYEOF
-"$CC" $HOST_CC_TARGET -O2 -c "$TMP_DIR/ext_clash/helper.c" -o "$TMP_DIR/ext_clash/helper.o"
-"$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/ext_clash/clash.ll" "$TMP_DIR/ext_clash/clash.sdr"
-if [ -n "$OPT_BIN" ]; then
-    "$OPT_BIN" -passes=verify -disable-output "$TMP_DIR/ext_clash/clash.ll"
-fi
-"$PYTHON" - "$TMP_DIR/ext_clash/clash.ll" "$CLASH_SYM" << 'PYEOF'
+    "$CC" $HOST_CC_TARGET -O2 -c "$TMP_DIR/ext_clash/${CASE_TAG}.c" -o "$TMP_DIR/ext_clash/${CASE_TAG}.o"
+    "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/ext_clash/${CASE_TAG}.ll" "$TMP_DIR/ext_clash/${CASE_TAG}.sdr"
+    if [ -n "$OPT_BIN" ]; then
+        "$OPT_BIN" -passes=verify -disable-output "$TMP_DIR/ext_clash/${CASE_TAG}.ll"
+    fi
+    "$PYTHON" - "$TMP_DIR/ext_clash/${CASE_TAG}.ll" "$CLASH_SYM" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 clash_sym = sys.argv[2]
 assert re.search(rf'^declare [^\n]*@"{re.escape(clash_sym)}"\(', ir, re.M), f"missing extern declare for {clash_sym}"
-assert not re.search(rf'^define [^\n]*@"{re.escape(clash_sym)}"\(', ir, re.M), f"fused helper collided with {clash_sym}!"
+assert not re.search(rf'^define [^\n]*@"{re.escape(clash_sym)}"\(', ir, re.M), f"synthesized symbol collided with {clash_sym}!"
 assert re.search(r'^define [^\n]*@"sample\$fus\$[0-9]+"\(', ir, re.M), "expected non-colliding sample$fus helper"
+assert re.search(r'^define [^\n]*@"\$gs\$region\$[0-9]+\$sample\$fus\$[0-9]+"\(', ir, re.M), "expected non-colliding region clone"
 PYEOF
-"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
-    -x ir "$TMP_DIR/ext_clash/clash.ll" -x none "$TMP_DIR/ext_clash/helper.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS \
-    -o "$TMP_DIR/ext_clash/clash$EXE_EXT"
-CLASH_OUT="$("$TMP_DIR/ext_clash/clash$EXE_EXT")"
-if [ "$CLASH_OUT" != "42" ]; then
-    echo "FAIL [p8_1_extlink_collision]: expected 42, got: $CLASH_OUT" >&2
-    exit 1
-fi
-echo "PASS [p8_1_extlink_collision]: fused helper avoided extLink collision with $CLASH_SYM (output=$CLASH_OUT)"
+    "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+        -x ir "$TMP_DIR/ext_clash/${CASE_TAG}.ll" -x none "$TMP_DIR/ext_clash/${CASE_TAG}.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS \
+        -o "$TMP_DIR/ext_clash/${CASE_TAG}$EXE_EXT"
+    CLASH_OUT="$("$TMP_DIR/ext_clash/${CASE_TAG}$EXE_EXT")"
+    if [ "$CLASH_OUT" != "42" ]; then
+        echo "FAIL [p8_1_extlink_collision]: for $CLASH_SYM expected 42, got: $CLASH_OUT" >&2
+        exit 1
+    fi
+done
+echo "PASS [p8_1_extlink_collision]: fused & region helpers avoided extLink collisions ($CLASH_SYMS -> 42)"
 
 echo "PASS [p8_1_stream_fusion]: all P8.1 stream fusion & deforestation tests passed"
