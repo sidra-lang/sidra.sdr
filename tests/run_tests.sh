@@ -33901,5 +33901,9 @@ PASS=$((PASS + 1))
 # 113. P7.9 Zero-Z3 Lightweight BCE & Small Closure Devirtualization
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_9_bce_devirt.sh
 PASS=$((PASS + 1))
+
+# 114. P8.7 Local Exclusive ADT In-Place Reuse (FBIP)
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_7_adt_reuse.sh
+PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 

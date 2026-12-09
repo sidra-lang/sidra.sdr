@@ -1,0 +1,1470 @@
+// Local Exclusive ADT In-Place Reuse Analysis (P8.7 / FBIP, `core.reuse`)
+//
+// Strictly O(N) intra-procedural static analysis identifying two 100% sound
+// heap-reuse patterns for non-escaping boxed ADTs under tracing generational GC:
+//   Scenario A: Local exclusive `TmMakeData` bindings consumed in a `match` or
+//     record-update expression where the source binding is dead after reuse.
+//   Scenario B: Local non-escaping `Cell (BoxedAdt)` containers updated in loops
+//     or sequentially via `cellSet(c, newVal)` where all snapshots `@c` neither
+//     escape while writes remain nor survive past `cellSet`.
+//
+// `FnReusePlan` is purely read-only metadata consumed during LLVM IR emission
+// (`codegen.sdr`), leaving Core IR semantics and Lean 4 `sidra-check` untouched.
+
+use std.control.{forEach, any, all}
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen}
+use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGetOr}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapKeys, mapLen}
+use std.str.{intToStr}
+use ast.{
+    Span, Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, schemeBody,
+    VarDecl, Pattern, PatVar, PatCtor, patBoundNames,
+    OpAnd, OpOr,
+    LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+    Plate, eachChild
+}
+use infer.{AdtInfo, findVariantByName, buildPairMap}
+use core.{
+    TaggedTerm, CoreArm, FunDef, ExternDef, EscapeInfo, MkEscapeInfo, ScopeRegion, regionScopeNamed, ContainerPlan,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
+    TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    isStackAlloc, isShadowedBuiltin
+}
+use core.escape.{InlineCellPlan, MkInlineCellPlan}
+
+pub data ReuseLayoutOracle {
+    ReuseLayoutOracle {
+        rloIsEligibleBoxedAdt: Type -> Bool,
+        rloVariantGcSig: (Type, String, Int, List Type) -> Option String,
+        rloIsNullableBoxed: Type -> Bool,
+    },
+}
+
+pub data ReuseSiteTarget {
+    ReuseFromVar(String, String, List Type, Bool),
+}
+
+pub data ReuseSiteEntry {
+    ReuseSiteEntry {
+        rseFingerprint: Int,
+        rseTarget: ReuseSiteTarget,
+    },
+}
+
+pub data ReuseCellSpec {
+    ReuseCellSpec {
+        rcsCellVar: String,
+        rcsAdtName: String,
+        rcsTypeArgs: List Type,
+        rcsGcSig: String,
+        rcsIsNullableBoxed: Bool,
+    },
+}
+
+pub data FnReusePlan {
+    FnReusePlan {
+        frpFnName: String,
+        frpMakeSites: Map String (List ReuseSiteEntry),
+        frpReuseCells: Map String ReuseCellSpec,
+    },
+}
+
+pub def emptyFnReusePlan(): FnReusePlan = FnReusePlan {
+    frpFnName: "",
+    frpMakeSites: mapNew(),
+    frpReuseCells: mapNew(),
+}
+
+pub def reuseMakeSiteKey(adtName: String, tag: Int, sp: Span): String =
+    adtName + "#" + intToStr(tag) + "@" + intToStr(sp.fileId) + ":" + intToStr(sp.start) + ":" + intToStr(sp.end)
+
+// ============================================================================
+// Bounded Structural Fingerprint for Disambiguating Cloned / Inlined `TmMakeData`
+// ============================================================================
+
+def mixHash(h: Int, x: Int): Int =
+    (h * 1315423911 + x + 2654435761) & 2305843009213693951
+
+def hashStr(h: Int, s: String): Int = {
+    let n = strLen(s);
+    let acc = cell (mixHash(h, n));
+    let limit = if (n < 32) n else 32;
+    let i = cell 0;
+    while (@i < limit) {
+        acc <- mixHash(@acc, strByteAt(s, @i));
+        i <- @i + 1
+    };
+    if (n > 32) {
+        acc <- mixHash(@acc, strByteAt(s, n - 1))
+    };
+    @acc
+}
+
+def reuseMakeSiteId(adtName: String, tag: Int, sp: Span, fp: Int): String =
+    reuseMakeSiteKey(adtName, tag, sp) + "#" + intToStr(fp)
+
+def hashTypeBounded(h: Int, ty: Type, budget: Cell Int): Int =
+    if (@budget <= 0) mixHash(h, 999)
+    else {
+        budget <- @budget - 1;
+        match ty {
+            TyVoid -> mixHash(h, 11),
+            TyVar(v) -> hashStr(mixHash(h, 12), v),
+            TyFresh(id) -> mixHash(mixHash(h, 13), id),
+            TyCon(nm) -> hashStr(mixHash(h, 14), nm),
+            TyComp(b, a) ->
+                hashTypeBounded(hashTypeBounded(mixHash(h, 15), b, budget), a, budget),
+            TyTuple(es) -> {
+                let acc = cell (mixHash(h, 16));
+                forEach(es, e ->
+                    if (@budget > 0) acc <- hashTypeBounded(@acc, e, budget)
+                    else acc <- mixHash(@acc, 998)
+                );
+                @acc
+            },
+            TyArr(m, ps, r) -> {
+                let acc = cell (hashTypeBounded(mixHash(h, 17), m, budget));
+                forEach(ps, p ->
+                    if (@budget > 0) acc <- hashTypeBounded(@acc, p, budget)
+                    else acc <- mixHash(@acc, 998)
+                );
+                hashTypeBounded(@acc, r, budget)
+            },
+        }
+    }
+
+def hashTypeList(h: Int, ts: List Type): Int = {
+    let budget = cell 32;
+    let acc = cell h;
+    forEach(ts, (t: Type) ->
+        if (@budget > 0) acc <- hashTypeBounded(@acc, t, budget)
+        else acc <- mixHash(@acc, 997)
+    );
+    @acc
+}
+
+def termFpDepth(tm: TaggedTerm, depth: Int): Int = {
+    let h0 = mixHash(17, tm.tspan.fileId);
+    let h1 = mixHash(mixHash(h0, tm.tspan.start), tm.tspan.end);
+    if (depth <= 0) h1
+    else match tm.tnode {
+        TmLit(lit) -> match lit {
+            LitInt(v) -> mixHash(h1, 101 + v),
+            LitInt32(v) -> mixHash(h1, 102 + v),
+            LitInt64(v) -> mixHash(h1, 103 + v),
+            LitPendingInt(_, v, _) -> mixHash(h1, 104 + v),
+            LitBool(b) -> mixHash(h1, if (b) 105 else 106),
+            LitChar(c) -> mixHash(h1, 107 + c),
+            LitStr(s) -> hashStr(mixHash(h1, 108), s),
+            LitUnit -> mixHash(h1, 109),
+            LitFloat(_) -> mixHash(h1, 110),
+            LitFloat32(_) -> mixHash(h1, 111),
+        },
+        TmVar(v) -> hashStr(mixHash(h1, 201), v),
+        TmGlobalVar(v) -> hashStr(mixHash(h1, 202), v),
+        TmTuple(es) -> {
+            let acc = cell (mixHash(h1, 203));
+            forEach(es, e -> acc <- mixHash(@acc, termFpDepth(e, depth - 1)));
+            @acc
+        },
+        TmBlock(es) -> {
+            let acc = cell (mixHash(h1, 204));
+            forEach(es, e -> acc <- mixHash(@acc, termFpDepth(e, depth - 1)));
+            @acc
+        },
+        TmMakeCls(vd, cls, body) ->
+            mixHash(hashStr(hashStr(mixHash(h1, 205), vd.vname), cls.clsEntry), termFpDepth(body, depth - 1)),
+        TmApplyCls(c, args) -> {
+            let acc = cell (mixHash(mixHash(h1, 206), termFpDepth(c, depth - 1)));
+            forEach(args, a -> acc <- mixHash(@acc, termFpDepth(a, depth - 1)));
+            @acc
+        },
+        TmApplyDir(vd, args) -> {
+            let acc = cell (hashStr(mixHash(h1, 207), vd.vname));
+            forEach(args, a -> acc <- mixHash(@acc, termFpDepth(a, depth - 1)));
+            @acc
+        },
+        TmBin(_, l, r) ->
+            mixHash(mixHash(mixHash(h1, 208), termFpDepth(l, depth - 1)), termFpDepth(r, depth - 1)),
+        TmUn(_, e) -> mixHash(mixHash(h1, 209), termFpDepth(e, depth - 1)),
+        TmLet(vd, v, b) ->
+            mixHash(mixHash(hashStr(mixHash(h1, 210), vd.vname), termFpDepth(v, depth - 1)), termFpDepth(b, depth - 1)),
+        TmIf(c, t, e) ->
+            mixHash(mixHash(mixHash(mixHash(h1, 211), termFpDepth(c, depth - 1)), termFpDepth(t, depth - 1)), termFpDepth(e, depth - 1)),
+        TmWhile(c, b) ->
+            mixHash(mixHash(mixHash(h1, 212), termFpDepth(c, depth - 1)), termFpDepth(b, depth - 1)),
+        TmMatch(s, arms) -> {
+            let acc = cell (mixHash(mixHash(h1, 213), termFpDepth(s, depth - 1)));
+            forEach(arms, (a: CoreArm) -> {
+                acc <- mixHash(@acc, termFpDepth(a.caBody, depth - 1))
+            });
+            @acc
+        },
+        TmMakeData(adtName, tag, fields, _, targs) -> {
+            let acc = cell (hashTypeList(mixHash(hashStr(mixHash(h1, 214), adtName), tag), targs));
+            forEach(fields, f -> acc <- mixHash(@acc, termFpDepth(f, depth - 1)));
+            @acc
+        },
+        TmGetTag(e) -> mixHash(mixHash(h1, 215), termFpDepth(e, depth - 1)),
+    }
+}
+
+pub def termReuseFingerprint(tm: TaggedTerm): Int = termFpDepth(tm, 5)
+
+// ============================================================================
+// Type, Producer, & Layout Helpers
+// ============================================================================
+
+def reuseTypeEqListWithin(xs: List Type, ys: List Type, budget: Cell Int): Option Bool =
+    match (xs, ys) {
+        (Nil, Nil) -> Some(true),
+        (Cons(a, ra), Cons(b, rb)) -> match reuseTypeEqWithin(a, b, budget) {
+            None -> None,
+            Some(false) -> Some(false),
+            Some(true) -> reuseTypeEqListWithin(ra, rb, budget),
+        },
+        _ -> Some(false),
+    }
+
+def reuseTypeEqWithin(a: Type, b: Type, budget: Cell Int): Option Bool =
+    if (@budget <= 0) None
+    else {
+        budget <- @budget - 1;
+        match (a, b) {
+            (TyVoid, TyVoid) -> Some(true),
+            (TyVar(va), TyVar(vb)) -> Some(va == vb),
+            (TyFresh(ia), TyFresh(ib)) -> Some(ia == ib),
+            (TyCon(na), TyCon(nb)) -> Some(na == nb),
+            (TyComp(ba, aa), TyComp(bb, ab)) -> match reuseTypeEqWithin(ba, bb, budget) {
+                None -> None,
+                Some(false) -> Some(false),
+                Some(true) -> reuseTypeEqWithin(aa, ab, budget),
+            },
+            (TyTuple(ea), TyTuple(eb)) -> reuseTypeEqListWithin(ea, eb, budget),
+            (TyArr(ma, pa, ra), TyArr(mb, pb, rb)) -> match reuseTypeEqWithin(ma, mb, budget) {
+                None -> None,
+                Some(false) -> Some(false),
+                Some(true) -> match reuseTypeEqListWithin(pa, pb, budget) {
+                    None -> None,
+                    Some(false) -> Some(false),
+                    Some(true) -> reuseTypeEqWithin(ra, rb, budget),
+                },
+            },
+            _ -> Some(false),
+        }
+    }
+
+def typeListsEqual(xs: List Type, ys: List Type): Bool =
+    match reuseTypeEqListWithin(xs, ys, cell 256) {
+        Some(eq) -> eq,
+        None -> false,
+    }
+
+def anyTypeMayMatchRegion(fams: List Type, resTy: Type): Bool =
+    any(fams, rty -> match reuseTypeEqWithin(rty, resTy, cell 256) {
+        Some(eq) -> eq,
+        None -> true,
+    })
+
+def isVoidFieldTy(ty: Type): Bool = match ty {
+    TyVoid -> true,
+    TyCon("Void") -> true,
+    _ -> false,
+}
+
+def isCellNewName(allowPlainNew: Bool, vname: String): Bool =
+    vname == "$gs$cellNew" || (allowPlainNew && vname == "cellNew")
+
+def isCellGetName(allowPlainGet: Bool, vname: String): Bool =
+    vname == "$gs$cellGet" || (allowPlainGet && vname == "cellGet")
+
+def isCellSetName(allowPlainSet: Bool, vname: String): Bool =
+    vname == "$gs$cellSet" || (allowPlainSet && vname == "cellSet")
+
+def isContainerExcludedVar(cplanOpt: Option ContainerPlan, inlineOpt: Option (Map String Bool), varName: String): Bool = {
+    let inContainer = match cplanOpt {
+        None -> false,
+        Some(cp) ->
+            mapContains(cp.cpStackCells, varName)
+            || mapContains(cp.cpOwnedCells, varName)
+            || mapContains(cp.cpOwnedValues, varName)
+            || any(cp.cpGroups, g -> g.cgOwner == varName),
+    };
+    let inDeferred = match inlineOpt {
+        Some(dm) -> mapContains(dm, varName),
+        None -> false,
+    };
+    inContainer || inDeferred
+}
+
+data ProdSummary {
+    ProdNone,
+    ProdNullary(String, List Type, Bool),
+    ProdFresh(String, List Type, Option String, Bool, Bool),
+}
+
+def joinProdSummary(a: ProdSummary, b: ProdSummary): ProdSummary = match (a, b) {
+    (ProdNone, _) -> ProdNone,
+    (_, ProdNone) -> ProdNone,
+    (ProdNullary(an, at, nbA), ProdNullary(bn, bt, _)) ->
+        if (an == bn && typeListsEqual(at, bt)) ProdNullary(an, at, nbA) else ProdNone,
+    (ProdNullary(an, at, _), ProdFresh(bn, bt, sigB, _, nbB)) ->
+        if (an == bn && typeListsEqual(at, bt)) ProdFresh(bn, bt, sigB, true, nbB) else ProdNone,
+    (ProdFresh(an, at, sigA, _, nbA), ProdNullary(bn, bt, _)) ->
+        if (an == bn && typeListsEqual(at, bt)) ProdFresh(an, at, sigA, true, nbA) else ProdNone,
+    (ProdFresh(an, at, sigA, nullA, nbA), ProdFresh(bn, bt, sigB, nullB, _)) ->
+        if (an == bn && typeListsEqual(at, bt)) {
+            let joinedSig = match (sigA, sigB) {
+                (Some(sa), Some(sb)) if (sa == sb) -> Some(sa),
+                _ -> None,
+            };
+            ProdFresh(an, at, joinedSig, nullA || nullB, nbA)
+        } else ProdNone,
+}
+
+def computeProdSummary(
+    tm: TaggedTerm,
+    oracle: ReuseLayoutOracle,
+    regionScopes: List (String, ScopeRegion),
+    activeRegionFams: List Type
+): ProdSummary = match tm.tnode {
+    TmMakeData(adtName, tag, fields, fieldTys, typeArgs) -> {
+        let resTy = schemeBody(tm.tscm);
+        if (!oracle.rloIsEligibleBoxedAdt(resTy)) ProdNone
+        else if (anyTypeMayMatchRegion(activeRegionFams, resTy)) ProdNone
+        else {
+            let isNb = oracle.rloIsNullableBoxed(resTy);
+            match fields {
+                Nil -> ProdNullary(adtName, typeArgs, isNb),
+                _ ->
+                    if (all(fieldTys, isVoidFieldTy)) ProdNone
+                    else match oracle.rloVariantGcSig(resTy, adtName, tag, fieldTys) {
+                        Some(sig) -> ProdFresh(adtName, typeArgs, Some(sig), false, isNb),
+                        None -> ProdNone,
+                    },
+            }
+        }
+    },
+    TmLet(vd, _, body) -> {
+        let nextRegs = match regionScopeNamed(regionScopes, vd.vname) {
+            Some(sr) -> Cons(sr.srFamily, activeRegionFams),
+            None -> activeRegionFams,
+        };
+        computeProdSummary(body, oracle, regionScopes, nextRegs)
+    },
+    TmBlock(items) -> {
+        let lastOpt = cell None;
+        forEach(items, it -> lastOpt <- Some(it));
+        match @lastOpt {
+            Some(last) -> computeProdSummary(last, oracle, regionScopes, activeRegionFams),
+            None -> ProdNone,
+        }
+    },
+    TmIf(_, t, e) ->
+        joinProdSummary(
+            computeProdSummary(t, oracle, regionScopes, activeRegionFams),
+            computeProdSummary(e, oracle, regionScopes, activeRegionFams)
+        ),
+    TmMatch(_, arms) -> match arms {
+        Nil -> ProdNone,
+        Cons(first, rest) -> {
+            let acc = cell (computeProdSummary(first.caBody, oracle, regionScopes, activeRegionFams));
+            forEach(rest, (a: CoreArm) ->
+                acc <- joinProdSummary(@acc, computeProdSummary(a.caBody, oracle, regionScopes, activeRegionFams))
+            );
+            @acc
+        },
+    },
+    _ -> ProdNone,
+}
+
+// ============================================================================
+// Pass 0 (O(N)): Binding Counts & Quick Candidate Bailout Check
+// ============================================================================
+
+data AdtCandInfo {
+    AdtCandInfo {
+        aciVar: String,
+        aciAdtName: String,
+        aciTypeArgs: List Type,
+        aciUniformGcSig: Option String,
+        aciHasNullary: Bool,
+        aciIsNullableBoxed: Bool,
+        aciDefWhileDepth: Int,
+    },
+}
+
+data CellCandInfo {
+    CellCandInfo {
+        cciVar: String,
+        cciAdtName: String,
+        cciTypeArgs: List Type,
+        cciGcSig: String,
+        cciIsNullableBoxed: Bool,
+    },
+}
+
+data MatchEnclosingCtx {
+    MatchEnclosingCtx {
+        mecScrutVar: String,
+        mecCtorName: String,
+    },
+}
+
+def bumpMapInt(m: Map String Int, k: String): Void = {
+    let prev = match mapGet(m, k) { Some(n) -> n, None -> 0 };
+    mapInsert(m, k, prev + 1)
+}
+
+def collectBindCountsAndHasMake(
+    tm: TaggedTerm,
+    bindCounts: Map String Int,
+    hasMakeData: Cell Bool,
+    makeSiteCounts: Map String Int
+): Void = {
+    match tm.tnode {
+        TmMakeData(adtName, tag, fs, _, _) -> {
+            match fs {
+                Nil -> (),
+                _ -> {
+                    hasMakeData <- true;
+                    let fp = termReuseFingerprint(tm);
+                    bumpMapInt(makeSiteCounts, reuseMakeSiteId(adtName, tag, tm.tspan, fp))
+                },
+            };
+            forEach(fs, f -> collectBindCountsAndHasMake(f, bindCounts, hasMakeData, makeSiteCounts))
+        },
+        TmLet(vd, val, body) -> {
+            bumpMapInt(bindCounts, vd.vname);
+            collectBindCountsAndHasMake(val, bindCounts, hasMakeData, makeSiteCounts);
+            collectBindCountsAndHasMake(body, bindCounts, hasMakeData, makeSiteCounts)
+        },
+        TmMakeCls(vd, _, body) -> {
+            bumpMapInt(bindCounts, vd.vname);
+            collectBindCountsAndHasMake(body, bindCounts, hasMakeData, makeSiteCounts)
+        },
+        TmMatch(s, arms) -> {
+            collectBindCountsAndHasMake(s, bindCounts, hasMakeData, makeSiteCounts);
+            forEach(arms, (a: CoreArm) -> {
+                forEach(patBoundNames(a.caPat, Nil), pv -> bumpMapInt(bindCounts, pv));
+                forEach(a.caGuard, g -> collectBindCountsAndHasMake(g, bindCounts, hasMakeData, makeSiteCounts));
+                collectBindCountsAndHasMake(a.caBody, bindCounts, hasMakeData, makeSiteCounts)
+            })
+        },
+        _ -> eachChild(tm, c -> collectBindCountsAndHasMake(c, bindCounts, hasMakeData, makeSiteCounts)),
+    }
+}
+
+def patIsTopLevelVar(pat: Pattern): Bool = match pat {
+    PatVar(_, _) -> true,
+    _ -> false,
+}
+
+def reuseTypeFitsBudget(ty: Type, budget: Cell Int): Bool =
+    if (@budget <= 0) false
+    else {
+        budget <- @budget - 1;
+        match ty {
+            TyComp(b, a) -> reuseTypeFitsBudget(b, budget) && reuseTypeFitsBudget(a, budget),
+            TyTuple(es) -> all(es, e -> reuseTypeFitsBudget(e, budget)),
+            TyArr(m, ps, r) ->
+                reuseTypeFitsBudget(m, budget)
+                && all(ps, p -> reuseTypeFitsBudget(p, budget))
+                && reuseTypeFitsBudget(r, budget),
+            _ -> true,
+        }
+    }
+
+def reuseApplySubstBounded(ft: Type, sub: Map String Type, budget: Cell Int): Option Type =
+    if (@budget <= 0) None
+    else {
+        budget <- @budget - 1;
+        match ft {
+            TyVar(v) -> match mapGet(sub, v) {
+                Some(rep) -> if (reuseTypeFitsBudget(rep, budget)) Some(rep) else None,
+                None -> Some(ft),
+            },
+            TyComp(b, a) -> match reuseApplySubstBounded(b, sub, budget) {
+                None -> None,
+                Some(b2) -> match reuseApplySubstBounded(a, sub, budget) {
+                    None -> None,
+                    Some(a2) -> Some(TyComp(b2, a2)),
+                },
+            },
+            TyTuple(es) -> {
+                let rev = cell Nil;
+                let ok = cell true;
+                forEach(es, e -> if (@ok) match reuseApplySubstBounded(e, sub, budget) {
+                    Some(e2) -> rev <- Cons(e2, @rev),
+                    None -> ok <- false,
+                });
+                if (@ok) Some(TyTuple(listRev(@rev))) else None
+            },
+            TyArr(m, ps, r) -> match reuseApplySubstBounded(m, sub, budget) {
+                None -> None,
+                Some(m2) -> {
+                    let rev = cell Nil;
+                    let ok = cell true;
+                    forEach(ps, p -> if (@ok) match reuseApplySubstBounded(p, sub, budget) {
+                        Some(p2) -> rev <- Cons(p2, @rev),
+                        None -> ok <- false,
+                    });
+                    if (!@ok) None
+                    else match reuseApplySubstBounded(r, sub, budget) {
+                        None -> None,
+                        Some(r2) -> Some(TyArr(m2, listRev(@rev), r2)),
+                    }
+                },
+            },
+            _ -> Some(ft),
+        }
+    }
+
+def listSubstFieldTypes(adtReg: Map String AdtInfo, adtName: String, typeArgs: List Type, rawTys: List Type): Option (List Type) =
+    match mapGet(adtReg, adtName) {
+        Some(ainfo) -> {
+            let sub = buildPairMap(ainfo.typeParams, typeArgs);
+            let budget = cell 256;
+            let rev = cell Nil;
+            let ok = cell true;
+            forEach(rawTys, ft -> if (@ok) match reuseApplySubstBounded(ft, sub, budget) {
+                Some(ft2) -> rev <- Cons(ft2, @rev),
+                None -> ok <- false,
+            });
+            if (@ok) Some(listRev(@rev)) else None
+        },
+        None -> Some(rawTys),
+    }
+
+// ============================================================================
+// Pass 1 (O(N), Right-to-Left Pre-Order on `TmWhile` for Exact `wid` Match):
+//   - Identify single-binding Scenario A (`adtCands`) & Scenario B (`cellCands`, `snapToCell`)
+//   - Validate all variable use positions (mark `badAdtVars` / `badCellVars`)
+//   - Record `whileWrittenCells[wid]` for every `cellSet` inside loops
+// ============================================================================
+
+data ReusePass1Ctx {
+    ReusePass1Ctx {
+        p1FnName: String,
+        p1Esc: EscapeInfo,
+        p1RegionScopes: List (String, ScopeRegion),
+        p1CplanOpt: Option ContainerPlan,
+        p1InlineOpt: Option (Map String Bool),
+        p1Oracle: ReuseLayoutOracle,
+        p1AllowCellNew: Bool,
+        p1AllowCellGet: Bool,
+        p1AllowCellSet: Bool,
+        p1BindCounts: Map String Int,
+        p1AdtCands: Map String AdtCandInfo,
+        p1BadAdtVars: Map String Bool,
+        p1CellCands: Map String CellCandInfo,
+        p1BadCellVars: Map String Bool,
+        p1SnapToCell: Map String String,
+        p1SnapDefWhileDepth: Map String Int,
+        p1WhileWrittenCells: Map Int (List String),
+        p1WhileRecordedSet: Map String Bool,
+        p1NextWhileId: Cell Int,
+        p1WorkBudget: Cell Int,
+        p1BudgetExhausted: Cell Bool,
+    },
+}
+
+def markAdtVarBad(ctx: ReusePass1Ctx, v: String): Void =
+    if (mapContains(ctx.p1AdtCands, v)) mapInsert(ctx.p1BadAdtVars, v, true)
+
+def markCellVarBad(ctx: ReusePass1Ctx, v: String): Void =
+    if (mapContains(ctx.p1CellCands, v)) mapInsert(ctx.p1BadCellVars, v, true)
+
+def recordWhileStackWrite(ctx: ReusePass1Ctx, stack: List Int, cv: String): Void =
+    if (!@ctx.p1BudgetExhausted) match stack {
+        Nil -> (),
+        Cons(wid, rest) -> {
+            if (@ctx.p1WorkBudget <= 0) {
+                ctx.p1BudgetExhausted <- true
+            } else {
+                ctx.p1WorkBudget <- @ctx.p1WorkBudget - 1;
+                let key = cv + "#" + intToStr(wid);
+                if (!mapContains(ctx.p1WhileRecordedSet, key)) {
+                    mapInsert(ctx.p1WhileRecordedSet, key, true);
+                    let prev = match mapGet(ctx.p1WhileWrittenCells, wid) { Some(xs) -> xs, None -> Nil };
+                    mapInsert(ctx.p1WhileWrittenCells, wid, Cons(cv, prev));
+                    recordWhileStackWrite(ctx, rest, cv)
+                }
+            }
+        },
+    }
+
+def pass1WalkRtl(
+    ctx: ReusePass1Ctx,
+    tm: TaggedTerm,
+    activeRegionFams: List Type,
+    whileDepth: Int,
+    whileStack: List Int,
+    inMatchOrGetTagScrut: Bool
+): Void = if (@ctx.p1BudgetExhausted) () else match tm.tnode {
+    TmLit(_) -> (),
+    TmGlobalVar(_) -> (),
+    TmVar(v) -> {
+        if (!inMatchOrGetTagScrut) markAdtVarBad(ctx, v)
+        else match mapGet(ctx.p1AdtCands, v) {
+            Some(aci) if (whileDepth > aci.aciDefWhileDepth) -> mapInsert(ctx.p1BadAdtVars, v, true),
+            _ -> (),
+        };
+        // Any direct `TmVar(c)` not handled by `cellGet`/`cellSet` disqualifies cell `c`!
+        markCellVarBad(ctx, v)
+    },
+    TmTuple(es) ->
+        forEach(listRev(es), e -> pass1WalkRtl(ctx, e, activeRegionFams, whileDepth, whileStack, false)),
+    TmBlock(es) ->
+        forEach(listRev(es), e -> pass1WalkRtl(ctx, e, activeRegionFams, whileDepth, whileStack, false)),
+    TmMakeCls(_, cls, body) -> {
+        forEach(cls.clsFvs, fv -> {
+            markAdtVarBad(ctx, fv);
+            markCellVarBad(ctx, fv);
+            match mapGet(ctx.p1SnapToCell, fv) {
+                Some(cv) -> mapInsert(ctx.p1BadCellVars, cv, true),
+                None -> (),
+            }
+        });
+        pass1WalkRtl(ctx, body, activeRegionFams, whileDepth, whileStack, false)
+    },
+    TmApplyCls(c, args) -> {
+        forEach(listRev(args), a -> pass1WalkRtl(ctx, a, activeRegionFams, whileDepth, whileStack, false));
+        pass1WalkRtl(ctx, c, activeRegionFams, whileDepth, whileStack, false)
+    },
+    TmUn(_, e) ->
+        pass1WalkRtl(ctx, e, activeRegionFams, whileDepth, whileStack, false),
+    TmBin(_, l, r) -> {
+        pass1WalkRtl(ctx, r, activeRegionFams, whileDepth, whileStack, false);
+        pass1WalkRtl(ctx, l, activeRegionFams, whileDepth, whileStack, false)
+    },
+    TmIf(c, t, e) -> {
+        pass1WalkRtl(ctx, e, activeRegionFams, whileDepth, whileStack, false);
+        pass1WalkRtl(ctx, t, activeRegionFams, whileDepth, whileStack, false);
+        pass1WalkRtl(ctx, c, activeRegionFams, whileDepth, whileStack, false)
+    },
+    TmMakeData(_, _, fs, _, _) ->
+        forEach(listRev(fs), f -> pass1WalkRtl(ctx, f, activeRegionFams, whileDepth, whileStack, false)),
+    TmLet(vd, val, body) -> {
+        let vname = vd.vname;
+        let uniqueBind = match mapGet(ctx.p1BindCounts, vname) { Some(1) -> true, _ -> false };
+        let nextRegs = match regionScopeNamed(ctx.p1RegionScopes, vname) {
+            Some(sr) -> Cons(sr.srFamily, activeRegionFams),
+            None -> activeRegionFams,
+        };
+        let varExcluded = !uniqueBind
+            || isStackAlloc(ctx.p1Esc, ctx.p1FnName, vname)
+            || (match regionScopeNamed(ctx.p1RegionScopes, vname) { Some(_) -> true, None -> false })
+            || isContainerExcludedVar(ctx.p1CplanOpt, ctx.p1InlineOpt, vname);
+
+        // Scenario B cell candidate (`let c = cellNew(initTm)`)
+        let isCellCand = match val.tnode {
+            TmApplyDir(fvd, Cons(initTm, Nil))
+                if (isCellNewName(ctx.p1AllowCellNew, fvd.vname) && uniqueBind && !isContainerExcludedVar(ctx.p1CplanOpt, ctx.p1InlineOpt, vname)) -> {
+                let cellElemTyOpt = match schemeBody(vd.vscm) {
+                    TyComp(TyCon("Cell"), elTy) -> Some(elTy),
+                    _ -> None,
+                };
+                match cellElemTyOpt {
+                    Some(elTy) if (ctx.p1Oracle.rloIsEligibleBoxedAdt(elTy) && !anyTypeMayMatchRegion(activeRegionFams, elTy)) ->
+                        match computeProdSummary(initTm, ctx.p1Oracle, ctx.p1RegionScopes, activeRegionFams) {
+                            ProdFresh(adtNm, targs, Some(sig), false, isNb) -> {
+                                mapInsert(ctx.p1CellCands, vname, CellCandInfo {
+                                    cciVar: vname,
+                                    cciAdtName: adtNm,
+                                    cciTypeArgs: targs,
+                                    cciGcSig: sig,
+                                    cciIsNullableBoxed: isNb,
+                                });
+                                true
+                            },
+                            _ -> false,
+                        },
+                    _ -> false,
+                }
+            },
+            _ -> false,
+        };
+
+        // Scenario B snapshot binding (`let snap = cellGet(TmVar(c))`)
+        let isSnapBind = match val.tnode {
+            TmApplyDir(fvd, Cons(arg0, Nil)) if (isCellGetName(ctx.p1AllowCellGet, fvd.vname) && uniqueBind) ->
+                match arg0.tnode {
+                    TmVar(cv) if (mapContains(ctx.p1CellCands, cv)) -> {
+                        mapInsert(ctx.p1SnapToCell, vname, cv);
+                        mapInsert(ctx.p1SnapDefWhileDepth, vname, whileDepth);
+                        true
+                    },
+                    _ -> false,
+                },
+            _ -> false,
+        };
+
+        // Scenario A local ADT candidate (`let x = freshAdtExpr`)
+        if (!isCellCand && !isSnapBind && !varExcluded) {
+            match computeProdSummary(val, ctx.p1Oracle, ctx.p1RegionScopes, activeRegionFams) {
+                ProdFresh(adtNm, targs, uniformSig, hasNull, isNb) ->
+                    mapInsert(ctx.p1AdtCands, vname, AdtCandInfo {
+                        aciVar: vname,
+                        aciAdtName: adtNm,
+                        aciTypeArgs: targs,
+                        aciUniformGcSig: uniformSig,
+                        aciHasNullary: hasNull,
+                        aciIsNullableBoxed: isNb,
+                        aciDefWhileDepth: whileDepth,
+                    }),
+                _ -> (),
+            }
+        };
+
+        // Walk `body` first (RTL), then `val` — `vname` was registered in `p1AdtCands`/`p1CellCands`/`p1SnapToCell` before `body`!
+        pass1WalkRtl(ctx, body, nextRegs, whileDepth, whileStack, false);
+        if (!isSnapBind) {
+            pass1WalkRtl(ctx, val, activeRegionFams, whileDepth, whileStack, false)
+        }
+    },
+    TmMatch(s, arms) -> {
+        let scrutAdtVar = match s.tnode {
+            TmVar(v) if (mapContains(ctx.p1AdtCands, v)) -> Some(v),
+            _ -> None,
+        };
+        let scrutIsCellGet = match s.tnode {
+            TmApplyDir(fvd, Cons(a0, Nil)) if (isCellGetName(ctx.p1AllowCellGet, fvd.vname)) ->
+                match a0.tnode { TmVar(cv) -> mapContains(ctx.p1CellCands, cv), _ -> false },
+            _ -> false,
+        };
+        let scrutIsSnap = match s.tnode {
+            TmVar(sv) -> mapContains(ctx.p1SnapToCell, sv),
+            _ -> false,
+        };
+        let hasWholePatVar = any(arms, (a: CoreArm) -> patIsTopLevelVar(a.caPat));
+        forEach(listRev(arms), (a: CoreArm) -> {
+            pass1WalkRtl(ctx, a.caBody, activeRegionFams, whileDepth, whileStack, false);
+            forEach(a.caGuard, g -> pass1WalkRtl(ctx, g, activeRegionFams, whileDepth, whileStack, false))
+        });
+        match scrutAdtVar {
+            Some(_) -> pass1WalkRtl(ctx, s, activeRegionFams, whileDepth, whileStack, true),
+            None ->
+                if (!scrutIsCellGet || hasWholePatVar) {
+                    pass1WalkRtl(ctx, s, activeRegionFams, whileDepth, whileStack, false)
+                },
+        };
+        if (scrutIsSnap && hasWholePatVar) {
+            match s.tnode {
+                TmVar(sv) -> match mapGet(ctx.p1SnapToCell, sv) {
+                    Some(cv) -> mapInsert(ctx.p1BadCellVars, cv, true),
+                    None -> (),
+                },
+                _ -> (),
+            }
+        }
+    },
+    TmGetTag(e) -> {
+        let okScrut = match e.tnode {
+            TmVar(v) -> mapContains(ctx.p1AdtCands, v),
+            TmApplyDir(fvd, Cons(a0, Nil)) if (isCellGetName(ctx.p1AllowCellGet, fvd.vname)) ->
+                match a0.tnode { TmVar(cv) -> mapContains(ctx.p1CellCands, cv), _ -> false },
+            _ -> false,
+        };
+        if (!okScrut) {
+            pass1WalkRtl(ctx, e, activeRegionFams, whileDepth, whileStack, false)
+        } else match e.tnode {
+            TmVar(_) -> pass1WalkRtl(ctx, e, activeRegionFams, whileDepth, whileStack, true),
+            _ -> (),
+        }
+    },
+    TmApplyDir(fvd, args) ->
+        if (isCellGetName(ctx.p1AllowCellGet, fvd.vname)) {
+            match args {
+                Cons(a0, Nil) -> match a0.tnode {
+                    TmVar(cv) if (mapContains(ctx.p1CellCands, cv)) -> (),
+                    _ -> forEach(listRev(args), a -> pass1WalkRtl(ctx, a, activeRegionFams, whileDepth, whileStack, false)),
+                },
+                _ -> forEach(listRev(args), a -> pass1WalkRtl(ctx, a, activeRegionFams, whileDepth, whileStack, false)),
+            }
+        } else if (isCellSetName(ctx.p1AllowCellSet, fvd.vname)) {
+            match args {
+                Cons(a0, Cons(a1, Nil)) -> {
+                    let handledCell = match a0.tnode {
+                        TmVar(cv) -> match mapGet(ctx.p1CellCands, cv) {
+                            Some(cci) -> {
+                                let validWrite = match computeProdSummary(a1, ctx.p1Oracle, ctx.p1RegionScopes, activeRegionFams) {
+                                    ProdFresh(adtNm, targs, Some(sig), false, _) ->
+                                        adtNm == cci.cciAdtName
+                                        && typeListsEqual(targs, cci.cciTypeArgs)
+                                        && sig == cci.cciGcSig,
+                                    _ -> false,
+                                };
+                                if (!validWrite) mapInsert(ctx.p1BadCellVars, cv, true)
+                                else recordWhileStackWrite(ctx, whileStack, cv);
+                                true
+                            },
+                            None -> false,
+                        },
+                        _ -> false,
+                    };
+                    pass1WalkRtl(ctx, a1, activeRegionFams, whileDepth, whileStack, false);
+                    if (!handledCell) {
+                        pass1WalkRtl(ctx, a0, activeRegionFams, whileDepth, whileStack, false)
+                    }
+                },
+                _ -> forEach(listRev(args), a -> pass1WalkRtl(ctx, a, activeRegionFams, whileDepth, whileStack, false)),
+            }
+        } else {
+            forEach(listRev(args), a -> pass1WalkRtl(ctx, a, activeRegionFams, whileDepth, whileStack, false))
+        },
+    TmWhile(cond, body) -> {
+        let wid = @ctx.p1NextWhileId;
+        ctx.p1NextWhileId <- wid + 1;
+        let nextStack = Cons(wid, whileStack);
+        pass1WalkRtl(ctx, body, activeRegionFams, whileDepth + 1, nextStack, false);
+        pass1WalkRtl(ctx, cond, activeRegionFams, whileDepth + 1, nextStack, false)
+    },
+}
+
+// ============================================================================
+// Pass 2 (Single O(N) Backward Liveness & Reuse Selection Pass)
+// ============================================================================
+
+data TrailAction {
+    TrailAddLive(String),
+    TrailRemLive(String),
+    TrailAddClaimed(String),
+    TrailRemClaimed(String),
+    TrailAddWriteCell(String),
+}
+
+data ReusePass2Ctx {
+    ReusePass2Ctx {
+        p2AdtReg: Map String AdtInfo,
+        p2Esc: EscapeInfo,
+        p2FnName: String,
+        p2RegionScopes: List (String, ScopeRegion),
+        p2CplanOpt: Option ContainerPlan,
+        p2Oracle: ReuseLayoutOracle,
+        p2AllowCellGet: Bool,
+        p2AllowCellSet: Bool,
+        p2MakeSiteCounts: Map String Int,
+        p2AdtCands: Map String AdtCandInfo,
+        p2BadAdtVars: Map String Bool,
+        p2CellCands: Map String CellCandInfo,
+        p2BadCellVars: Map String Bool,
+        p2SnapToCell: Map String String,
+        p2SnapDefWhileDepth: Map String Int,
+        p2WhileWrittenCells: Map Int (List String),
+        p2LiveVars: Map String Bool,
+        p2ClaimedVars: Map String Bool,
+        p2WriteAfterCells: Map String Bool,
+        p2LiveSnapCountByCell: Map String Int,
+        p2Trail: Vec TrailAction,
+        p2MakeSites: Map String (List ReuseSiteEntry),
+        p2NextWhileId: Cell Int,
+        p2ReplayBudget: Cell Int,
+        p2BudgetExhausted: Cell Bool,
+    },
+}
+
+def setLiveVarRaw(ctx: ReusePass2Ctx, v: String): Void =
+    if (!mapContains(ctx.p2LiveVars, v)) {
+        mapInsert(ctx.p2LiveVars, v, true);
+        match mapGet(ctx.p2SnapToCell, v) {
+            Some(cv) -> {
+                let prev = match mapGet(ctx.p2LiveSnapCountByCell, cv) { Some(n) -> n, None -> 0 };
+                mapInsert(ctx.p2LiveSnapCountByCell, cv, prev + 1)
+            },
+            None -> (),
+        }
+    }
+
+def clearLiveVarRaw(ctx: ReusePass2Ctx, v: String): Void =
+    if (mapContains(ctx.p2LiveVars, v)) {
+        let _ = mapRemove(ctx.p2LiveVars, v);
+        match mapGet(ctx.p2SnapToCell, v) {
+            Some(cv) -> {
+                let prev = match mapGet(ctx.p2LiveSnapCountByCell, cv) { Some(n) -> n, None -> 0 };
+                if (prev > 1) mapInsert(ctx.p2LiveSnapCountByCell, cv, prev - 1)
+                else { let _ = mapRemove(ctx.p2LiveSnapCountByCell, cv); () }
+            },
+            None -> (),
+        }
+    }
+
+def addLiveVar(ctx: ReusePass2Ctx, v: String): Void =
+    if (!mapContains(ctx.p2LiveVars, v)) {
+        setLiveVarRaw(ctx, v);
+        vecPush(ctx.p2Trail, TrailAddLive(v))
+    }
+
+def removeLiveVar(ctx: ReusePass2Ctx, v: String): Void =
+    if (mapContains(ctx.p2LiveVars, v)) {
+        clearLiveVarRaw(ctx, v);
+        vecPush(ctx.p2Trail, TrailRemLive(v))
+    }
+
+def addClaimedVar(ctx: ReusePass2Ctx, v: String): Void =
+    if (!mapContains(ctx.p2ClaimedVars, v)) {
+        mapInsert(ctx.p2ClaimedVars, v, true);
+        vecPush(ctx.p2Trail, TrailAddClaimed(v))
+    }
+
+def removeClaimedVar(ctx: ReusePass2Ctx, v: String): Void =
+    if (mapContains(ctx.p2ClaimedVars, v)) {
+        let _ = mapRemove(ctx.p2ClaimedVars, v);
+        vecPush(ctx.p2Trail, TrailRemClaimed(v))
+    }
+
+def addWriteCell(ctx: ReusePass2Ctx, cv: String): Void =
+    if (!mapContains(ctx.p2WriteAfterCells, cv)) {
+        mapInsert(ctx.p2WriteAfterCells, cv, true);
+        vecPush(ctx.p2Trail, TrailAddWriteCell(cv))
+    }
+
+def rollbackTrailTo(ctx: ReusePass2Ctx, mark: Int): List TrailAction = {
+    let savedFwd = cell Nil;
+    while (vecLen(ctx.p2Trail) > mark && !@ctx.p2BudgetExhausted) {
+        if (@ctx.p2ReplayBudget <= 0) {
+            ctx.p2BudgetExhausted <- true
+        } else {
+            ctx.p2ReplayBudget <- @ctx.p2ReplayBudget - 1;
+            match vecPop(ctx.p2Trail) {
+                Some(act) -> {
+                    savedFwd <- Cons(act, @savedFwd);
+                    match act {
+                        TrailAddLive(v) -> clearLiveVarRaw(ctx, v),
+                        TrailRemLive(v) -> setLiveVarRaw(ctx, v),
+                        TrailAddClaimed(v) -> { let _ = mapRemove(ctx.p2ClaimedVars, v); () },
+                        TrailRemClaimed(v) -> mapInsert(ctx.p2ClaimedVars, v, true),
+                        TrailAddWriteCell(cv) -> { let _ = mapRemove(ctx.p2WriteAfterCells, cv); () },
+                    }
+                },
+                None -> (),
+            }
+        }
+    };
+    if (@ctx.p2BudgetExhausted) Nil else @savedFwd
+}
+
+def replayTrailActions(ctx: ReusePass2Ctx, acts: List TrailAction): Void =
+    forEach(acts, act ->
+        if (!@ctx.p2BudgetExhausted) {
+            if (@ctx.p2ReplayBudget <= 0) {
+                ctx.p2BudgetExhausted <- true
+            } else {
+                ctx.p2ReplayBudget <- @ctx.p2ReplayBudget - 1;
+                match act {
+                    TrailAddLive(v) -> addLiveVar(ctx, v),
+                    TrailRemLive(v) -> removeLiveVar(ctx, v),
+                    TrailAddClaimed(v) -> addClaimedVar(ctx, v),
+                    TrailRemClaimed(v) -> removeClaimedVar(ctx, v),
+                    TrailAddWriteCell(cv) -> addWriteCell(ctx, cv),
+                }
+            }
+        }
+    )
+
+def findMatchCtorForVar(matchStack: List MatchEnclosingCtx, v: String): Option String = match matchStack {
+    Nil -> None,
+    Cons(m, rest) -> if (m.mecScrutVar == v) Some(m.mecCtorName) else findMatchCtorForVar(rest, v),
+}
+
+def tryPickScenarioASource(
+    ctx: ReusePass2Ctx,
+    tm: TaggedTerm,
+    adtName: String,
+    tag: Int,
+    fieldTys: List Type,
+    typeArgs: List Type,
+    directLetVar: Option String,
+    activeAdts: List AdtCandInfo,
+    activeRegionFams: List Type,
+    matchStack: List MatchEnclosingCtx,
+    whileDepth: Int,
+    inGuard: Bool
+): Option (String, Bool) = {
+    if (inGuard) None
+    else {
+        let resTy = schemeBody(tm.tscm);
+        if (!ctx.p2Oracle.rloIsEligibleBoxedAdt(resTy)) None
+        else if (anyTypeMayMatchRegion(activeRegionFams, resTy)) None
+        else if (all(fieldTys, isVoidFieldTy)) None
+        else {
+            let targetExcluded = match directLetVar {
+                Some(dst) ->
+                    isStackAlloc(ctx.p2Esc, ctx.p2FnName, dst)
+                    || (match regionScopeNamed(ctx.p2RegionScopes, dst) { Some(_) -> true, None -> false })
+                    || isContainerExcludedVar(ctx.p2CplanOpt, None, dst),
+                None -> false,
+            };
+            if (targetExcluded) None
+            else match ctx.p2Oracle.rloVariantGcSig(resTy, adtName, tag, fieldTys) {
+                None -> None,
+                Some(targetSig) -> {
+                    let chosen: Cell (Option (String, Bool)) = cell None;
+                    forEach(activeAdts, (aci: AdtCandInfo) ->
+                        if (match @chosen { None -> true, Some(_) -> false }) {
+                            let v = aci.aciVar;
+                            if (!mapContains(ctx.p2BadAdtVars, v)
+                                && !mapContains(ctx.p2LiveVars, v)
+                                && !mapContains(ctx.p2ClaimedVars, v)
+                                && aci.aciDefWhileDepth == whileDepth
+                                && aci.aciAdtName == adtName
+                                && typeListsEqual(aci.aciTypeArgs, typeArgs)) {
+                                let gcOk = match findMatchCtorForVar(matchStack, v) {
+                                    Some(srcCtor) -> match mapGet(ctx.p2AdtReg, adtName) {
+                                        Some(ainfo) -> match findVariantByName(ainfo.variants, srcCtor) {
+                                            Some(srcVi) -> match srcVi.fieldTypes {
+                                                Nil -> false,
+                                                _ -> match listSubstFieldTypes(ctx.p2AdtReg, adtName, typeArgs, srcVi.fieldTypes) {
+                                                    Some(srcFields) -> match ctx.p2Oracle.rloVariantGcSig(resTy, adtName, srcVi.tag, srcFields) {
+                                                        Some(srcSig) -> srcSig == targetSig,
+                                                        None -> false,
+                                                    },
+                                                    None -> false,
+                                                },
+                                            },
+                                            None -> false,
+                                        },
+                                        None -> false,
+                                    },
+                                    None ->
+                                        !aci.aciHasNullary && match aci.aciUniformGcSig {
+                                            Some(uSig) -> uSig == targetSig,
+                                            None -> false,
+                                        },
+                                };
+                                if (gcOk) chosen <- Some((v, aci.aciIsNullableBoxed))
+                            }
+                        }
+                    );
+                    @chosen
+                },
+            }
+        }
+    }
+}
+
+def recordReuseMakeSite(
+    ctx: ReusePass2Ctx,
+    key: String,
+    fp: Int,
+    adtName: String,
+    typeArgs: List Type,
+    srcVar: String,
+    isNullableBoxed: Bool
+): Void = {
+    let entry = ReuseSiteEntry {
+        rseFingerprint: fp,
+        rseTarget: ReuseFromVar(srcVar, adtName, typeArgs, isNullableBoxed),
+    };
+    let prev = match mapGet(ctx.p2MakeSites, key) { Some(xs) -> xs, None -> Nil };
+    mapInsert(ctx.p2MakeSites, key, Cons(entry, prev))
+}
+
+def capActiveAdts(xs: List AdtCandInfo, limit: Int): List AdtCandInfo =
+    if (limit <= 0) Nil
+    else match xs {
+        Nil -> Nil,
+        Cons(h, t) -> Cons(h, capActiveAdts(t, limit - 1)),
+    }
+
+def pass2WalkBackward(
+    ctx: ReusePass2Ctx,
+    tm: TaggedTerm,
+    directLetVar: Option String,
+    activeAdts: List AdtCandInfo,
+    activeRegionFams: List Type,
+    matchStack: List MatchEnclosingCtx,
+    whileDepth: Int,
+    inGuard: Bool,
+    inScrutineeContext: Bool
+): Void = if (@ctx.p2BudgetExhausted) () else match tm.tnode {
+    TmLit(_) -> (),
+    TmGlobalVar(_) -> (),
+    TmVar(v) -> {
+        if (mapContains(ctx.p2AdtCands, v) && !mapContains(ctx.p2BadAdtVars, v)) {
+            addLiveVar(ctx, v)
+        };
+        match mapGet(ctx.p2SnapToCell, v) {
+            Some(cv) -> {
+                if (!inScrutineeContext && mapContains(ctx.p2WriteAfterCells, cv)) {
+                    mapInsert(ctx.p2BadCellVars, cv, true)
+                };
+                match mapGet(ctx.p2SnapDefWhileDepth, v) {
+                    Some(defD) if (defD < whileDepth) ->
+                        if (mapContains(ctx.p2WriteAfterCells, cv)) mapInsert(ctx.p2BadCellVars, cv, true),
+                    _ -> (),
+                };
+                addLiveVar(ctx, v)
+            },
+            None -> (),
+        }
+    },
+    TmTuple(es) ->
+        forEach(listRev(es), e ->
+            pass2WalkBackward(ctx, e, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+        ),
+    TmBlock(es) -> match listRev(es) {
+        Nil -> (),
+        Cons(last, initRev) -> {
+            pass2WalkBackward(ctx, last, directLetVar, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false);
+            forEach(initRev, e ->
+                pass2WalkBackward(ctx, e, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+            )
+        },
+    },
+    TmMakeCls(vd, cls, body) -> {
+        pass2WalkBackward(ctx, body, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false);
+        removeLiveVar(ctx, vd.vname);
+        removeClaimedVar(ctx, vd.vname);
+        forEach(listRev(cls.clsFvs), fv -> {
+            if (mapContains(ctx.p2AdtCands, fv) && !mapContains(ctx.p2BadAdtVars, fv)) {
+                addLiveVar(ctx, fv)
+            };
+            match mapGet(ctx.p2SnapToCell, fv) {
+                Some(cv) -> {
+                    if (mapContains(ctx.p2WriteAfterCells, cv)) {
+                        mapInsert(ctx.p2BadCellVars, cv, true)
+                    };
+                    addLiveVar(ctx, fv)
+                },
+                None -> (),
+            }
+        })
+    },
+    TmApplyCls(c, args) -> {
+        forEach(listRev(args), a ->
+            pass2WalkBackward(ctx, a, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+        );
+        pass2WalkBackward(ctx, c, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+    },
+    TmUn(_, e) ->
+        pass2WalkBackward(ctx, e, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false),
+    TmGetTag(e) -> {
+        let okScrut = match e.tnode {
+            TmVar(v) -> mapContains(ctx.p2SnapToCell, v) || mapContains(ctx.p2AdtCands, v),
+            TmApplyDir(fvd, _) -> isCellGetName(ctx.p2AllowCellGet, fvd.vname),
+            _ -> false,
+        };
+        pass2WalkBackward(ctx, e, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, okScrut)
+    },
+    TmBin(op, l, r) -> match op {
+        OpAnd -> {
+            pass2WalkBackward(ctx, r, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false);
+            pass2WalkBackward(ctx, l, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+        },
+        OpOr -> {
+            pass2WalkBackward(ctx, r, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false);
+            pass2WalkBackward(ctx, l, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+        },
+        _ -> {
+            pass2WalkBackward(ctx, r, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false);
+            pass2WalkBackward(ctx, l, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+        },
+    },
+    TmIf(c, t, e) -> {
+        let mark = vecLen(ctx.p2Trail);
+        pass2WalkBackward(ctx, e, directLetVar, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false);
+        let actsE = rollbackTrailTo(ctx, mark);
+        pass2WalkBackward(ctx, t, directLetVar, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false);
+        replayTrailActions(ctx, actsE);
+        pass2WalkBackward(ctx, c, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+    },
+    TmLet(vd, val, body) -> {
+        let vname = vd.vname;
+        let nextRegs = match regionScopeNamed(ctx.p2RegionScopes, vname) {
+            Some(sr) -> Cons(sr.srFamily, activeRegionFams),
+            None -> activeRegionFams,
+        };
+        let bodyAdts = match mapGet(ctx.p2AdtCands, vname) {
+            Some(aci) if (!mapContains(ctx.p2BadAdtVars, vname)) ->
+                capActiveAdts(Cons(aci, activeAdts), 32),
+            _ -> activeAdts,
+        };
+        pass2WalkBackward(ctx, body, directLetVar, bodyAdts, nextRegs, matchStack, whileDepth, inGuard, false);
+        removeLiveVar(ctx, vname);
+        removeClaimedVar(ctx, vname);
+
+        let isSnapLet = match val.tnode {
+            TmApplyDir(fvd, Cons(a0, Nil)) if (isCellGetName(ctx.p2AllowCellGet, fvd.vname) && mapContains(ctx.p2SnapToCell, vname)) ->
+                match a0.tnode { TmVar(cv) -> mapContains(ctx.p2CellCands, cv), _ -> false },
+            _ -> false,
+        };
+        if (!isSnapLet) {
+            pass2WalkBackward(ctx, val, Some(vname), activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+        }
+    },
+    TmMakeData(adtName, tag, fields, fieldTys, typeArgs) -> {
+        match fields {
+            Nil -> (),
+            _ -> {
+                let key = reuseMakeSiteKey(adtName, tag, tm.tspan);
+                let fp = termReuseFingerprint(tm);
+                let isUniqueSite = match mapGet(ctx.p2MakeSiteCounts, reuseMakeSiteId(adtName, tag, tm.tspan, fp)) {
+                    Some(1) -> true,
+                    _ -> false,
+                };
+                if (isUniqueSite) {
+                    match tryPickScenarioASource(ctx, tm, adtName, tag, fieldTys, typeArgs, directLetVar, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard) {
+                        Some((srcVar, isNb)) -> {
+                            recordReuseMakeSite(ctx, key, fp, adtName, typeArgs, srcVar, isNb);
+                            addClaimedVar(ctx, srcVar)
+                        },
+                        None -> (),
+                    }
+                }
+            },
+        };
+        forEach(listRev(fields), f ->
+            pass2WalkBackward(ctx, f, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+        )
+    },
+    TmApplyDir(fvd, args) ->
+        if (isCellGetName(ctx.p2AllowCellGet, fvd.vname)) {
+            match args {
+                Cons(a0, Nil) -> match a0.tnode {
+                    TmVar(cv) if (mapContains(ctx.p2CellCands, cv)) ->
+                        if (!inScrutineeContext && mapContains(ctx.p2WriteAfterCells, cv)) {
+                            mapInsert(ctx.p2BadCellVars, cv, true)
+                        },
+                    _ -> forEach(listRev(args), a ->
+                        pass2WalkBackward(ctx, a, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+                    ),
+                },
+                _ -> forEach(listRev(args), a ->
+                    pass2WalkBackward(ctx, a, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+                ),
+            }
+        } else if (isCellSetName(ctx.p2AllowCellSet, fvd.vname)) {
+            match args {
+                Cons(a0, Cons(a1, Nil)) -> match a0.tnode {
+                    TmVar(cv) if (mapContains(ctx.p2CellCands, cv)) -> {
+                        let liveSnaps = match mapGet(ctx.p2LiveSnapCountByCell, cv) { Some(n) -> n, None -> 0 };
+                        if (liveSnaps > 0) {
+                            mapInsert(ctx.p2BadCellVars, cv, true)
+                        };
+                        addWriteCell(ctx, cv);
+                        pass2WalkBackward(ctx, a1, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+                    },
+                    _ -> forEach(listRev(args), a ->
+                        pass2WalkBackward(ctx, a, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+                    ),
+                },
+                _ -> forEach(listRev(args), a ->
+                    pass2WalkBackward(ctx, a, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+                ),
+            }
+        } else {
+            forEach(listRev(args), a ->
+                pass2WalkBackward(ctx, a, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, false)
+            )
+        },
+    TmMatch(s, arms) -> {
+        let scrutVarOpt = match s.tnode {
+            TmVar(v) if (mapContains(ctx.p2AdtCands, v) && !mapContains(ctx.p2BadAdtVars, v)) -> Some(v),
+            _ -> None,
+        };
+        let hasWholePatVar = any(arms, (a: CoreArm) -> patIsTopLevelVar(a.caPat));
+        let guardCountCell = cell 0;
+        forEach(arms, (a: CoreArm) -> match a.caGuard {
+            Some(_) -> guardCountCell <- @guardCountCell + 1,
+            None -> (),
+        });
+        let guardCount = @guardCountCell;
+        let hasGuard = guardCount > 0;
+        let scrutIsNonAliasSnap = !hasWholePatVar && !hasGuard && match s.tnode {
+            TmVar(sv) -> mapContains(ctx.p2SnapToCell, sv),
+            TmApplyDir(fvd, Cons(a0, Nil)) if (isCellGetName(ctx.p2AllowCellGet, fvd.vname)) ->
+                match a0.tnode {
+                    TmVar(cv) -> mapContains(ctx.p2CellCands, cv),
+                    _ -> false,
+                },
+            _ -> false,
+        };
+        let mark = vecLen(ctx.p2Trail);
+        let allArmActsRev = cell Nil;
+        let totalArmActs = cell 0;
+        let replayBudget = cell 1024;
+        let monotonicMode = cell (guardCount > 8);
+        forEach(listRev(arms), (a: CoreArm) -> if (!@ctx.p2BudgetExhausted) {
+            let armStack = match (scrutVarOpt, a.caPat) {
+                (Some(sv), PatCtor(cname, _)) -> Cons(MatchEnclosingCtx { mecScrutVar: sv, mecCtorName: cname }, matchStack),
+                _ -> matchStack,
+            };
+            if (patIsTopLevelVar(a.caPat)) {
+                match scrutVarOpt {
+                    Some(sv) -> addClaimedVar(ctx, sv),
+                    None -> (),
+                }
+            };
+            if (@monotonicMode) {
+                pass2WalkBackward(ctx, a.caBody, None, activeAdts, activeRegionFams, armStack, whileDepth, true, false);
+                forEach(a.caGuard, g ->
+                    pass2WalkBackward(ctx, g, None, activeAdts, activeRegionFams, matchStack, whileDepth, true, false)
+                )
+            } else {
+                pass2WalkBackward(ctx, a.caBody, directLetVar, activeAdts, activeRegionFams, armStack, whileDepth, inGuard, false);
+                if (!@ctx.p2BudgetExhausted) match a.caGuard {
+                    Some(g) -> {
+                        if (@totalArmActs > @replayBudget) {
+                            // Exceeded bounded guard replay budget: commit collected union once and continue linearly.
+                            forEach(listRev(@allArmActsRev), acts -> replayTrailActions(ctx, acts));
+                            allArmActsRev <- Nil;
+                            monotonicMode <- true;
+                            pass2WalkBackward(ctx, g, None, activeAdts, activeRegionFams, matchStack, whileDepth, true, false)
+                        } else {
+                            replayBudget <- @replayBudget - @totalArmActs;
+                            let guardMark = vecLen(ctx.p2Trail);
+                            forEach(@allArmActsRev, prevActs -> replayTrailActions(ctx, prevActs));
+                            let gStart = vecLen(ctx.p2Trail);
+                            pass2WalkBackward(ctx, g, None, activeAdts, activeRegionFams, matchStack, whileDepth, true, false);
+                            let gActs = rollbackTrailTo(ctx, gStart);
+                            let _ = rollbackTrailTo(ctx, guardMark);
+                            let bodyActs = rollbackTrailTo(ctx, mark);
+                            totalArmActs <- @totalArmActs + listLen(gActs) + listLen(bodyActs);
+                            allArmActsRev <- Cons(gActs, Cons(bodyActs, @allArmActsRev))
+                        }
+                    },
+                    None -> {
+                        let bodyActs = rollbackTrailTo(ctx, mark);
+                        totalArmActs <- @totalArmActs + listLen(bodyActs);
+                        allArmActsRev <- Cons(bodyActs, @allArmActsRev)
+                    },
+                }
+            }
+        });
+        forEach(listRev(@allArmActsRev), acts -> replayTrailActions(ctx, acts));
+        let scrutOk = match scrutVarOpt { Some(_) -> true, None -> scrutIsNonAliasSnap };
+        pass2WalkBackward(ctx, s, None, activeAdts, activeRegionFams, matchStack, whileDepth, inGuard, scrutOk)
+    },
+    TmWhile(cond, body) -> {
+        let wid = @ctx.p2NextWhileId;
+        ctx.p2NextWhileId <- wid + 1;
+        match mapGet(ctx.p2WhileWrittenCells, wid) {
+            Some(cvs) -> forEach(cvs, cv -> addWriteCell(ctx, cv)),
+            None -> (),
+        };
+        pass2WalkBackward(ctx, body, None, activeAdts, activeRegionFams, matchStack, whileDepth + 1, inGuard, false);
+        pass2WalkBackward(ctx, cond, None, activeAdts, activeRegionFams, matchStack, whileDepth + 1, inGuard, false)
+    },
+}
+
+// ============================================================================
+// Public Entry Point: `analyzeFnReuse`
+// ============================================================================
+
+pub def analyzeFnReuse(
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo,
+    esc: EscapeInfo,
+    inlinePlan: InlineCellPlan,
+    oracle: ReuseLayoutOracle,
+    fd: FunDef
+): FnReusePlan = {
+    let bindCounts: Map String Int = mapNew();
+    forEach(fd.fnParams, (p: VarDecl) -> bumpMapInt(bindCounts, p.vname));
+    forEach(fd.fnFvs, (fv: VarDecl) -> bumpMapInt(bindCounts, fv.vname));
+    let hasMakeData = cell false;
+    let makeSiteCounts: Map String Int = mapNew();
+    collectBindCountsAndHasMake(fd.fnBody, bindCounts, hasMakeData, makeSiteCounts);
+    if (!@hasMakeData) emptyFnReusePlan()
+    else {
+        let allowCellNew = !isShadowedBuiltin("cellNew", fns, externs);
+        let allowCellGet = !isShadowedBuiltin("cellGet", fns, externs);
+        let allowCellSet = !isShadowedBuiltin("cellSet", fns, externs);
+        let regionScopes = match mapGet(esc.escRegionScopes, fd.fnName) { Some(rs) -> rs, None -> Nil };
+        let cplanOpt = mapGet(esc.escContainerPlans, fd.fnName);
+        let inlineOpt = mapGet(inlinePlan.icpDeferredCells, fd.fnName);
+
+        let adtCands: Map String AdtCandInfo = mapNew();
+        let badAdtVars: Map String Bool = mapNew();
+        let cellCands: Map String CellCandInfo = mapNew();
+        let badCellVars: Map String Bool = mapNew();
+        let snapToCell: Map String String = mapNew();
+        let snapDefWhileDepth: Map String Int = mapNew();
+        let whileWrittenCells: Map Int (List String) = mapNew();
+
+        let p1 = ReusePass1Ctx {
+            p1FnName: fd.fnName,
+            p1Esc: esc,
+            p1RegionScopes: regionScopes,
+            p1CplanOpt: cplanOpt,
+            p1InlineOpt: inlineOpt,
+            p1Oracle: oracle,
+            p1AllowCellNew: allowCellNew,
+            p1AllowCellGet: allowCellGet,
+            p1AllowCellSet: allowCellSet,
+            p1BindCounts: bindCounts,
+            p1AdtCands: adtCands,
+            p1BadAdtVars: badAdtVars,
+            p1CellCands: cellCands,
+            p1BadCellVars: badCellVars,
+            p1SnapToCell: snapToCell,
+            p1SnapDefWhileDepth: snapDefWhileDepth,
+            p1WhileWrittenCells: whileWrittenCells,
+            p1WhileRecordedSet: mapNew(),
+            p1NextWhileId: cell 0,
+            p1WorkBudget: cell 4096,
+            p1BudgetExhausted: cell false,
+        };
+        pass1WalkRtl(p1, fd.fnBody, Nil, 0, Nil, false);
+
+        if (@p1.p1BudgetExhausted || (mapLen(adtCands) == 0 && mapLen(cellCands) == 0)) emptyFnReusePlan()
+        else {
+            let makeSites: Map String (List ReuseSiteEntry) = mapNew();
+            let p2 = ReusePass2Ctx {
+                p2AdtReg: adtReg,
+                p2Esc: esc,
+                p2FnName: fd.fnName,
+                p2RegionScopes: regionScopes,
+                p2CplanOpt: cplanOpt,
+                p2Oracle: oracle,
+                p2AllowCellGet: allowCellGet,
+                p2AllowCellSet: allowCellSet,
+                p2MakeSiteCounts: makeSiteCounts,
+                p2AdtCands: adtCands,
+                p2BadAdtVars: badAdtVars,
+                p2CellCands: cellCands,
+                p2BadCellVars: badCellVars,
+                p2SnapToCell: snapToCell,
+                p2SnapDefWhileDepth: snapDefWhileDepth,
+                p2WhileWrittenCells: whileWrittenCells,
+                p2LiveVars: mapNew(),
+                p2ClaimedVars: mapNew(),
+                p2WriteAfterCells: mapNew(),
+                p2LiveSnapCountByCell: mapNew(),
+                p2Trail: vecNew(),
+                p2MakeSites: makeSites,
+                p2NextWhileId: cell 0,
+                p2ReplayBudget: cell 4096,
+                p2BudgetExhausted: cell false,
+            };
+            pass2WalkBackward(p2, fd.fnBody, None, Nil, Nil, Nil, 0, false, false);
+
+            if (@p2.p2BudgetExhausted) emptyFnReusePlan()
+            else {
+                let reuseCells: Map String ReuseCellSpec = mapNew();
+                forEach(mapKeys(cellCands), cv ->
+                    if (!mapContains(badCellVars, cv)) {
+                        match mapGet(cellCands, cv) {
+                            Some(cci) -> mapInsert(reuseCells, cv, ReuseCellSpec {
+                                rcsCellVar: cv,
+                                rcsAdtName: cci.cciAdtName,
+                                rcsTypeArgs: cci.cciTypeArgs,
+                                rcsGcSig: cci.cciGcSig,
+                                rcsIsNullableBoxed: cci.cciIsNullableBoxed,
+                            }),
+                            None -> (),
+                        }
+                    }
+                );
+                FnReusePlan {
+                    frpFnName: fd.fnName,
+                    frpMakeSites: makeSites,
+                    frpReuseCells: reuseCells,
+                }
+            }
+        }
+    }
+}
