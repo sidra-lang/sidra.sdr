@@ -33298,5 +33298,8 @@ PYEOF
 echo "PASS [p73_sdri_red_conc_bfs]: .sdri red-light fast-path, concSink incremental check & reverse-dep BFS cascade verified"
 PASS=$((PASS + 1))
 
+# 103. P7.5 LSP In-Memory Incremental Frontend, Coalescing & Multi-Diagnostic Pipeline
+SIDRA_BIN="$SIDRA_BIN" SIDRA_TEST_PYTHON="$PYTHON" sh tests/p7_5_lsp_incremental.sh && PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
