@@ -27,13 +27,30 @@ elif [ -x /usr/local/opt/llvm@20/bin/opt ]; then OPT_BIN="/usr/local/opt/llvm@20
 fi
 
 UNAME_S="$(uname -s)"
+UNAME_M="$(uname -m)"
+IS_WIN=0
 HOST_CC_TARGET=""
-if [ "$UNAME_S" = "Darwin" ]; then
+HOST_CC_LIBS=""
+HOST_CC_PTHREAD="-pthread"
+if [ "${OS:-}" = "Windows_NT" ] || case "$UNAME_S" in MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
+    IS_WIN=1
+    HOST_CC_LIBS="-lws2_32 -lbcrypt -Wl,/STACK:16777216"
+    HOST_CC_PTHREAD=""
+    EXE_EXT="${EXE_EXT:-.exe}"
+elif [ "$UNAME_S" = "Darwin" ]; then
     export MACOSX_DEPLOYMENT_TARGET=14.0
-    HOST_CC_TARGET="-target arm64-apple-macosx14.0"
+    case "$UNAME_M" in
+        arm64|aarch64) HOST_CC_TARGET="-target arm64-apple-macosx14.0" ;;
+        x86_64|amd64)  HOST_CC_TARGET="-target x86_64-apple-macosx14.0" ;;
+    esac
+else
+    HOST_CC_LIBS="-lm"
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_p7_6_tests.XXXXXX")"
+if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    TMP_DIR="$(cygpath -m "$TMP_DIR")"
+fi
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 PASS=0
@@ -224,10 +241,30 @@ def callerWithPrunedPostCall(n: Int, mode: Int, f: Int -> Int): Int =
         let a = callerWithPrunedPostCall(n - 1, 0, f);
         let b = shortElided(a);
         f(b)
+    } else if (mode == 2) {
+        // Non-tail recursive call followed by pure arithmetic return chain MUST retain unwind poll
+        callerWithPrunedPostCall(n - 1, 2, f) + 7
     } else {
         let a = callerWithPrunedPostCall(n - 1, 1, f);
         // Immediately followed by entry-polled `prunedWhileLoop` -> post-call poll after `a` is pruned!
         prunedWhileLoop(a) + 1
+    }
+
+def gLoopCnt: Cell Int = cell 0
+
+def sccLoopCallee(n: Int): Int =
+    if (n <= 0) 0 else sccLoopCaller(n - 1, x -> x + 1)
+
+def sccLoopCaller(n: Int, f: Int -> Int): Int =
+    if (n <= 0) f(1)
+    else {
+        gLoopCnt <- 2;
+        while (@gLoopCnt > 0) {
+            gLoopCnt <- @gLoopCnt - 1;
+            let _ = sccLoopCallee(0);
+            ()
+        };
+        0
     }
 
 def boundedUnwindWithShort(n: Int): Int =
@@ -275,7 +312,7 @@ def main(): Void = {
     // Concurrent tasks with stack pointer cells + closures + GC pressure
     let t1 = spawn(() -> localPtrCellStress(80) + alsoClosureFn(3));
     let t2 = spawn(() -> boundedUnwindWithShort(4) + localPtrCellStress(60));
-    let cppRes = callerWithPrunedPostCall(3, 1, @dynFn) + callerWithPrunedPostCall(2, 0, @dynFn);
+    let cppRes = callerWithPrunedPostCall(3, 1, @dynFn) + callerWithPrunedPostCall(2, 0, @dynFn) + callerWithPrunedPostCall(3, 2, @dynFn) + sccLoopCaller(1, @dynFn);
     let arr = parTabulate(4, i -> alsoClosureFn(i) + localPtrCellStress(15));
     let sumConc = await(t1) + await(t2) + cppRes + immArrayGet(arr, 0) + immArrayGet(arr, 1) + immArrayGet(arr, 2) + immArrayGet(arr, 3);
     let blc = boundedLoopCond(2, false);
@@ -354,10 +391,14 @@ assert "alloca { i64, ptr }" not in lpc, f"localPtrCellStress must NOT emit boxe
 assert "alloca ptr, align 8" in lpc and "store ptr null, ptr " in lpc, f"localPtrCellStress must zero-init bare alloca ptr:\n{lpc}"
 assert "@gc_write_barrier" not in lpc, f"stack pointer Cell stores must NOT emit write barrier:\n{lpc}"
 
-# 4) Redundant post-call poll pruned before entry-polled `prunedWhileLoop` while preserved before `shortElided`
+# 4) Redundant post-call poll pruned before entry-polled `prunedWhileLoop` and inside `while` loop body,
+#    while preserved before `shortElided` AND on pure arithmetic unwind chains (`mode == 2`)
 cpp = fn_body("callerWithPrunedPostCall")
 assert re.search(r'call fastcc i64 @callerWithPrunedPostCall\(i64 %r\d+, i64 0,[^\n]+\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', cpp), f"expected post-call poll on branch followed by shortElided:\n{cpp}"
+assert re.search(r'call fastcc i64 @callerWithPrunedPostCall\(i64 %r\d+, i64 2,[^\n]+\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', cpp), f"expected post-call poll on pure arithmetic unwind chain (mode 2):\n{cpp}"
 assert re.search(r'call fastcc i64 @callerWithPrunedPostCall\(i64 %r\d+, i64 1,[^\n]+\n\s*%[^\n]*call fastcc i64 @prunedWhileLoop', cpp), f"expected NO post-call poll before entry-polled prunedWhileLoop:\n{cpp}"
+slc = fn_body("sccLoopCaller")
+assert re.search(r'call fastcc i64 @sccLoopCallee\(i64 0\)\n\s*br label %while\.cond\.', slc), f"expected NO post-call poll at end of polled while.body before back-edge:\n{slc}"
 blc = fn_body("boundedLoopCond")
 assert "@gc_safepoint_slow()" in blc, f"boundedLoopCond must keep safepoint polls:\n{blc}"
 
@@ -434,7 +475,8 @@ def main(): Void = {
     printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(c))
 }
 EOF
-cat > "$MC_DIR/cc_wrap.sh" << 'EOF'
+if [ "$IS_WIN" = "0" ]; then
+    cat > "$MC_DIR/cc_wrap.sh" << 'EOF'
 #!/bin/sh
 is_ir=0
 ir_src=""
@@ -455,12 +497,12 @@ if [ -n "$ir_src" ] && [ -n "${P76_IR_LOG_DIR:-}" ]; then
 fi
 exec "$REAL_CC" "$@"
 EOF
-chmod +x "$MC_DIR/cc_wrap.sh"
-(cd "$MC_DIR" && SIDRA_CACHE_DIR="$MC_DIR/cache" REAL_CC="$CC" P76_IR_LOG_DIR="$MC_DIR/ir" CC="$MC_DIR/cc_wrap.sh" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$MC_DIR/app$EXE_EXT")
-for llf in "$MC_DIR/ir"/*.ll; do
-    verify_ir "$llf"
-done
-"$PYTHON" - "$MC_DIR/ir" << 'PYEOF'
+    chmod +x "$MC_DIR/cc_wrap.sh"
+    (cd "$MC_DIR" && SIDRA_CACHE_DIR="$MC_DIR/cache" REAL_CC="$CC" P76_IR_LOG_DIR="$MC_DIR/ir" CC="$MC_DIR/cc_wrap.sh" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$MC_DIR/app$EXE_EXT")
+    for llf in "$MC_DIR/ir"/*.ll; do
+        verify_ir "$llf"
+    done
+    "$PYTHON" - "$MC_DIR/ir" << 'PYEOF'
 import glob, os, re, sys
 ir = "\n".join(open(f).read() for f in sorted(glob.glob(os.path.join(sys.argv[1], "*.ll"))))
 for nm in ["callee.mcDirect", "callee.mcSharedCls"]:
@@ -471,19 +513,83 @@ for nm in ["callee.mcDirect", "callee.mcSharedCls"]:
 assert re.search(r'^define internal [^\{]*\$cls"[^\{]*\{[^}]*tail call fastcc', ir, re.M | re.S), "expected on-demand $cls thunk in multi-CGU IR"
 print("OK: P7.6 multi-CGU fastcc declare/define & opt-verify invariants verified")
 PYEOF
+else
+    (cd "$MC_DIR" && SIDRA_CACHE_DIR="$MC_DIR/cache" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$MC_DIR/app$EXE_EXT")
+fi
 assert_eq "p76_mcgu_runtime" "21|30|19" "$("$MC_DIR/app$EXE_EXT")"
 
 # ==============================================================================
-# 3. Freestanding Mode Verification (`opt -passes=verify` + native probe)
+# 3. `extLink` `$cls` Collision Avoidance + Hosted & Freestanding C ABI Callback Trampolines
 # ==============================================================================
+cat > "$TMP_DIR/p76_ext_clash.sdr" << 'EOF'
+use std.str.intToStr
+use sys.env.argCount
+
+extern "main.inner.closure.helper1$cls" def cExtClash(x: Int): Int
+
+def takeF(f: Int -> Int, v: Int): Int = f(v)
+
+def main(): Void = {
+    let helper = (x: Int) -> x + 41;
+    let alt = (x: Int) -> x + 77;
+    let chosen = if (argCount() > 100) alt else helper;
+    let r = takeF(chosen, 1) + (if (argCount() < 0) cExtClash(5) else 0);
+    printLn(intToStr(r))
+}
+EOF
+"$SIDRA_BIN" -e -o "$TMP_DIR/p76_ext_clash.ll" "$TMP_DIR/p76_ext_clash.sdr"
+verify_ir "$TMP_DIR/p76_ext_clash.ll"
+"$PYTHON" - "$TMP_DIR/p76_ext_clash.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+assert re.search(r'^declare [^\n]*@"main\.inner\.closure\.helper1\$cls"\(', ir, re.M), "missing colliding extLink declare"
+assert re.search(r'^define internal [^\n]*@"main\.inner\.closure\.helper1\$cls\$0"\(', ir, re.M), f"expected collided $cls thunk to rename to main.inner.closure.helper1$cls$0"
+print("OK: P7.6 extLink $cls thunk collision avoidance verified")
+PYEOF
+
+cat > "$TMP_DIR/p76_cb_helper.c" << 'EOF'
+#include <stdint.h>
+int32_t p76_invoke_cb(int32_t (*cb)(int32_t), int32_t x) {
+    return cb(x) + 1;
+}
+EOF
+cat > "$TMP_DIR/p76_cabi_cb.sdr" << 'EOF'
+use std.str.intToStr
+use sys.ffi.fnPtrTyped
+
+extern "p76_invoke_cb" def cInvokeCb(cb: CFnPtr (Int32 -> Int32), x: Int32): Int32
+
+def cbFastTarget(a: Int32): Int32 = a * 3i32 + 2i32
+
+def main(): Void = {
+    let cb = fnPtrTyped(cbFastTarget);
+    let r1 = i32ToInt(cbFastTarget(5i32));
+    let r2 = i32ToInt(cInvokeCb(cb, 7i32));
+    printLn(intToStr(r1) + "|" + intToStr(r2))
+}
+EOF
+"$SIDRA_BIN" -e -o "$TMP_DIR/p76_cabi_cb.ll" "$TMP_DIR/p76_cabi_cb.sdr"
+verify_ir "$TMP_DIR/p76_cabi_cb.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/p76_cabi_cb.ll" -x c "$TMP_DIR/p76_cb_helper.c" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
+    -o "$TMP_DIR/p76_cabi_cb$EXE_EXT"
+assert_eq "p76_cabi_trampoline_hosted" "17|24" "$("$TMP_DIR/p76_cabi_cb$EXE_EXT")"
+assert_eq "p76_cabi_trampoline_hosted_gc_stress" "17|24" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/p76_cabi_cb$EXE_EXT")"
+
+# Freestanding Mode Verification (`opt -passes=verify` + native probe with C ABI callback trampoline)
 cat > "$TMP_DIR/p76_fs_probe.c" << 'EOF'
 #include <stdio.h>
 #include <stdint.h>
 extern int64_t p76_fs_entry(int64_t x);
+int32_t p76_fs_invoke_cb(int32_t (*cb)(int32_t), int32_t x) {
+    return cb(x) + 1;
+}
 int main(void) { printf("%lld\n", (long long)p76_fs_entry(7)); return 0; }
 EOF
 cat > "$TMP_DIR/p76_fs.sdr" << 'EOF'
+extern "p76_fs_invoke_cb" def fsInvokeCb(cb: CFnPtr (Int32 -> Int32), x: Int32): Int32
 def fsLeaf(x: Int): Int = (x * 3) + 5
+def fsCbMul(a: Int32): Int32 = a * 4i32 + 1i32
 def fsClosure(f: Int -> Int, v: Int): Int = f(v)
 pub extern "p76_fs_entry" def fsEntry(x: Int): Int = {
     let c: Cell Int = cell 10;
@@ -492,12 +598,13 @@ pub extern "p76_fs_entry" def fsEntry(x: Int): Int = {
         c <- @c + fsLeaf(@i);
         i <- @i + 1
     };
-    @c + fsClosure(fsLeaf, x)
+    let cbRes = i32ToInt(fsInvokeCb(__rtFnPtr(fsCbMul), 5i32));
+    @c + fsClosure(fsLeaf, x) + cbRes
 }
 EOF
 "$SIDRA_BIN" --freestanding -e "$TMP_DIR/p76_fs.sdr" -o "$TMP_DIR/p76_fs.ll"
 verify_ir "$TMP_DIR/p76_fs.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/p76_fs.ll" -x c "$TMP_DIR/p76_fs_probe.c" -o "$TMP_DIR/p76_fs$EXE_EXT"
-assert_eq "p76_freestanding" "60" "$("$TMP_DIR/p76_fs$EXE_EXT")"
+assert_eq "p76_freestanding" "82" "$("$TMP_DIR/p76_fs$EXE_EXT")"
 
 echo "All $PASS P7.6 tests passed!"
