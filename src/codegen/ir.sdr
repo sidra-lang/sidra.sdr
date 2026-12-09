@@ -2438,41 +2438,59 @@ def boxedAdtMinDerefSize(mctx: ModEmitCtx, ty: Type): Option Int =
                     None -> None,
                     Some(ainfo) ->
                         if (ainfo.isCStruct) None
-                        else if (any(ainfo.variants, (vi: VariantInfo) -> match vi.fieldTypes { Nil -> true, _ -> false })) Some(4)
                         else {
-                            let (_, adtByteSz) = getAdtStorageTypeAndSize(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
-                            let minSz = match boxedAdtTag0Fields(ty) {
-                                Some(v0Fts) -> {
-                                    let (_, _, ma) = getAdtStorageLayout(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
-                                    let (v0Sz, v0Align) = structSizeAndAlignFor(v0Fts, mctx.mcPtrSize);
-                                    let zSz = (if (ma >= 8 && v0Align < 8) 8 else 4) + v0Sz;
-                                    if (zSz < adtByteSz) zSz else adtByteSz
-                                },
-                                None -> adtByteSz,
+                            let (_, adtByteSz, ma) = getAdtStorageLayout(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
+                            let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                            let isSingle = match ainfo.variants {
+                                Cons(_, Nil) -> true,
+                                _ -> false,
                             };
-                            Some(if (minSz < 4) 4 else minSz)
+                            let minVarSz = cell adtByteSz;
+                            forEach(ainfo.variants, (vi: VariantInfo) -> {
+                                let vMin = match vi.fieldTypes {
+                                    Nil -> 4,
+                                    fts -> {
+                                        let instFts = substTypeList(fts, sub);
+                                        let (vSz, vAlign) = structSizeAndAlignFor(instFts, mctx.mcPtrSize);
+                                        if (isSingle) vSz
+                                        else (if (ma >= 8 && vAlign < 8) 8 else 4) + vSz
+                                    },
+                                };
+                                if (vMin < @minVarSz) minVarSz <- vMin
+                            });
+                            let rawMin = @minVarSz;
+                            let clamped = if (rawMin < adtByteSz) rawMin else adtByteSz;
+                            Some(if (clamped < 4) 4 else clamped)
                         },
                 }
             },
         },
     }
 
-pub def nonNullHeapPtrDerefSize(mctx: ModEmitCtx, ty: Type): Option Int = match ty {
+// Returns `Some((derefBytes, guaranteedNonNull))` for Sidra heap pointer types.
+// `String`, `MutArray`, `ImmArray`, GC-mode `Cell`, and ADTs with `!typeHasNonZeroDefault(ty)`
+// (e.g. recursive boxed ADTs whose tag 0 defaults to null in `llvmZeroValForType`) can
+// produce `null` across `arrayNewZeroed` / zeroed constants and must use `dereferenceable_or_null(N)`.
+def heapPtrDerefSpec(mctx: ModEmitCtx, ty: Type): Option (Int, Bool) = match ty {
     TyCon(n) ->
-        if (n == "String") Some(8)
-        else if (isAdtSidraType(ty)) boxedAdtMinDerefSize(mctx, ty)
-        else None,
+        if (n == "String") Some((8, false))
+        else if (isAdtSidraType(ty)) match boxedAdtMinDerefSize(mctx, ty) {
+            Some(sz) -> Some((sz, typeHasNonZeroDefault(ty))),
+            None -> None,
+        } else None,
     TyComp(_, elemTy) -> {
         let base = tyConName(ty);
-        if (base == "MutArray" || base == "ImmArray") Some(8)
+        if (base == "MutArray" || base == "ImmArray") Some((8, false))
         else if (base == "Cell") {
             if (isFreestandingMode()) None
             else {
                 let (sz, _) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
-                Some(if (sz < 1) 1 else sz)
+                Some((if (sz < 1) 1 else sz, false))
             }
-        } else if (isAdtSidraType(ty)) boxedAdtMinDerefSize(mctx, ty)
-        else None
+        } else if (isAdtSidraType(ty)) match boxedAdtMinDerefSize(mctx, ty) {
+            Some(sz) -> Some((sz, typeHasNonZeroDefault(ty))),
+            None -> None,
+        } else None
     },
     _ -> None,
 }
@@ -2559,6 +2577,15 @@ def isAdtNoUndefRec(ty: Type, visiting: List String): Bool =
 pub def isSidraNoUndefType(ty: Type): Bool =
     isSidraNoUndefTypeRec(ty, Nil)
 
+def isRawPtrOrHandleType(ty: Type): Bool = match ty {
+    TyCon(n) -> n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr" || n == "CFnPtr" || n == "GCHandle",
+    TyComp(_, _) -> {
+        let base = tyConName(ty);
+        base == "Ptr" || base == "ScopedPtr" || base == "ForeignPtr" || base == "CFnPtr" || base == "GCHandle"
+    },
+    _ -> false,
+}
+
 pub def formatSidraRetPrefix(mctx: ModEmitCtx, retSidraTy: Type): String =
     if (isVoidSidraType(retSidraTy)) "void"
     else {
@@ -2568,10 +2595,14 @@ pub def formatSidraRetPrefix(mctx: ModEmitCtx, retSidraTy: Type): String =
             let attrsRev = cell Nil;
             if (isSidraNoUndefType(retSidraTy)) attrsRev <- Cons("noundef", @attrsRev);
             if (retLlvm == "ptr") {
-                match nonNullHeapPtrDerefSize(mctx, retSidraTy) {
-                    Some(sz) -> {
-                        attrsRev <- Cons("nonnull", @attrsRev);
-                        attrsRev <- Cons("dereferenceable(" + intToStr(sz) + ")", @attrsRev);
+                match heapPtrDerefSpec(mctx, retSidraTy) {
+                    Some((sz, isNonNull)) -> {
+                        if (isNonNull) {
+                            attrsRev <- Cons("nonnull", @attrsRev);
+                            attrsRev <- Cons("dereferenceable(" + intToStr(sz) + ")", @attrsRev)
+                        } else {
+                            attrsRev <- Cons("dereferenceable_or_null(" + intToStr(sz) + ")", @attrsRev)
+                        };
                         attrsRev <- Cons("align 8", @attrsRev)
                     },
                     None -> (),
@@ -2592,16 +2623,20 @@ pub def formatSidraParamTypeAndAttrs(
         let attrsRev = cell Nil;
         if (isSidraNoUndefType(pSidraTy)) attrsRev <- Cons("noundef", @attrsRev);
         if (pLlvmTy == "ptr") {
-            match nonNullHeapPtrDerefSize(mctx, pSidraTy) {
-                Some(sz) -> {
-                    attrsRev <- Cons("nonnull", @attrsRev);
-                    attrsRev <- Cons("dereferenceable(" + intToStr(sz) + ")", @attrsRev);
+            match heapPtrDerefSpec(mctx, pSidraTy) {
+                Some((sz, isNonNull)) -> {
+                    if (isNonNull) {
+                        attrsRev <- Cons("nonnull", @attrsRev);
+                        attrsRev <- Cons("dereferenceable(" + intToStr(sz) + ")", @attrsRev)
+                    } else {
+                        attrsRev <- Cons("dereferenceable_or_null(" + intToStr(sz) + ")", @attrsRev)
+                    };
                     attrsRev <- Cons("align 8", @attrsRev)
                 },
                 None -> (),
             };
             if (isDeeplyImmutableType(mctx.mcAdtReg, pSidraTy)) attrsRev <- Cons("readonly", @attrsRev);
-            if (!mctx.mcIsLayoutOnly && lookupParamEscapeRank(mctx.mcParamEscapes, fnName, paramIdx) == 0) {
+            if (!mctx.mcIsLayoutOnly && !isRawPtrOrHandleType(pSidraTy) && lookupParamEscapeRank(mctx.mcParamEscapes, fnName, paramIdx) == 0) {
                 attrsRev <- Cons("nocapture", @attrsRev)
             }
         };
@@ -3770,7 +3805,7 @@ pub def unboxSidraValue(fctx: FnEmitCtx, boxPtr: String, ty: Type): String =
     if (isVoidSidraType(ty)) "0"
     else emitLoad(fctx, getValLlvmType(ty), boxPtr)
 
-pub def emitNullableBoxToPair(fctx: FnEmitCtx, boxPtr: String, pairRetTy: Type): String = {
+pub def emitNullableBoxToPair(mctx: ModEmitCtx, fctx: FnEmitCtx, boxPtr: String, pairRetTy: Type): String = {
     let elemTy = match pairRetTy {
         TyTuple(Cons(_, Cons(et, _))) -> et,
         _ -> TyVoid,
@@ -3790,7 +3825,7 @@ pub def emitNullableBoxToPair(fctx: FnEmitCtx, boxPtr: String, pairRetTy: Type):
     emitBr(fctx, mergeBlk);
 
     setInsertBlock(fctx, noneBlk);
-    let zeroVal = llvmZeroValue(elemLlvmTy);
+    let zeroVal = if (isVoidSidraType(elemTy)) "0" else llvmZeroValForType(mctx, elemTy);
     let noneEnd = getInsertBlock(fctx);
     emitBr(fctx, mergeBlk);
 

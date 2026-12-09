@@ -32721,13 +32721,23 @@ mkdir -p "$T102_DIR"
 
 cat > "$T102_DIR/p72_attrs.sdr" << 'EOF'
 use std.str.intToStr
-use std.conc.{MVar, mvarNew, mvarTake, mvarPut}
-use sys.ffi.{allocBytes, byteAt, setByte}
+use std.conc.{MVar, mvarEmpty, mvarNew, mvarTake, mvarTryTake, mvarPut}
+use sys.ffi.{toInt, allocBytes, byteAt, setByte, foreignBorrowed}
 
 pub data BoxedSum {
     SumLeaf(Int),
     SumNode(BoxedSum, BoxedSum),
     SumMix(Int, String),
+}
+
+pub data NonRecBox {
+    NrBig(Int, Int, Int),
+    NrSmall(Int32),
+}
+
+pub data RecBigSmall {
+    RbsBig(Int, RecBigSmall, Int),
+    RbsSmall(Int32),
 }
 
 pub data BoxedWithEmpty {
@@ -32813,6 +32823,35 @@ def sumListBox(xs: ListBox): Int = match xs {
 
 def checkedDiv(a: Int, b: Int): Int = a / b
 
+def isEmptyNullStr(s: String): Bool = s == ""
+
+def idBoxedSum(b: BoxedSum): BoxedSum = b
+
+def useNonRecBox(b: NonRecBox): Int = match b {
+    NrBig(a, _, c) -> a + c,
+    NrSmall(x) -> i32ToInt(x),
+}
+
+def useRecBigSmall(b: RecBigSmall): Int = match b {
+    RbsBig(a, r, c) -> a + c + useRecBigSmall(r),
+    RbsSmall(x) -> i32ToInt(x),
+}
+
+def buildRecBigSmall(n: Int): RecBigSmall =
+    if (n <= 0) RbsSmall(1i32)
+    else RbsBig(n, buildRecBigSmall(n - 1), n + 1)
+
+def localBigSmallSum(flag: Bool): Int = {
+    let x = if (flag) RbsBig(3, RbsSmall(4i32), 5) else RbsSmall(7i32);
+    useRecBigSmall(x)
+}
+
+def cmpPtrInt(a: Ptr, b: Ptr): Bool = toInt(a) == toInt(b)
+
+def readPtrOnly(a: Ptr): Int = byteAt(a, 0)
+
+def touchForeignPtr(f: ForeignPtr): Int = 1
+
 def makeClsSum(k: Int): (Int) -> Int = (x: Int) -> x + k
 
 pub extern "p72_c_str" def cStrFn(p: Ptr, s: String): Int =
@@ -32839,6 +32878,24 @@ def main(): Void = {
     let pRes = byteAt(ptrId(rawP), 0);
     let mb = match maybeBoxedId(Some(bs)) { Some(v) -> useBoxedSum(v), None -> 0 };
     let gsLen = match @escC { Some(v) -> strLen(v), None -> 0 };
+    let arrZStr: MutArray String = arrayNewZeroed(1);
+    let zStrEmpty = if (isEmptyNullStr(arrayGet(arrZStr, 0))) 1 else 0;
+    let arrZCell: MutArray (Cell Int) = arrayNewZeroed(1);
+    let zCellOpt: MutArray (Option (Cell Int)) = arrayNew(1, None);
+    arraySet(zCellOpt, 0, Some(arrayGet(arrZCell, 0)));
+    let zCellSome = match arrayGet(zCellOpt, 0) { Some(_) -> 1, None -> 0 };
+    let arrZNr: MutArray NonRecBox = arrayNewZeroed(1);
+    let zNrVal = useNonRecBox(arrayGet(arrZNr, 0));
+    let arrZBs: MutArray BoxedSum = arrayNewZeroed(1);
+    let zBsOpt: MutArray (Option BoxedSum) = arrayNew(1, None);
+    arraySet(zBsOpt, 0, Some(idBoxedSum(arrayGet(arrZBs, 0))));
+    let zBsSome = match arrayGet(zBsOpt, 0) { Some(_) -> 1, None -> 0 };
+    let mvNr: MVar NonRecBox = mvarEmpty();
+    let mvEmptyRes = match mvarTryTake(mvNr) { Some(_) -> 1, None -> 0 };
+    let rbs = buildRecBigSmall(2);
+    let rbsVal = useRecBigSmall(rbs) + localBigSmallSum(false) + useNonRecBox(NrSmall(5i32));
+    let fp = foreignBorrowed(rawP);
+    let ptrSame = if (cmpPtrInt(rawP, ptrId(rawP))) readPtrOnly(rawP) + touchForeignPtr(fp) else 0;
     printLn(
         intToStr(readStrNoCap(s)) + "|"
         + intToStr(sumImm(ia, 0) + lenMutNoCap(ma) - 3) + "|"
@@ -32850,7 +32907,14 @@ def main(): Void = {
         + intToStr(checkedDiv(84, 2)) + "|"
         + intToStr(f(6)) + "|"
         + intToStr(pRes) + "|"
-        + intToStr(gsLen)
+        + intToStr(gsLen) + "|"
+        + intToStr(zStrEmpty) + "|"
+        + intToStr(zCellSome) + "|"
+        + intToStr(zNrVal) + "|"
+        + intToStr(zBsSome) + "|"
+        + intToStr(mvEmptyRes) + "|"
+        + intToStr(rbsVal) + "|"
+        + intToStr(ptrSame)
     )
 }
 EOF
@@ -32858,7 +32922,7 @@ EOF
 "$SIDRA_BIN" -e -O2 -o "$T102_DIR/p72_attrs.ll" "$T102_DIR/p72_attrs.sdr"
 "$SIDRA_BIN" -g -e -o "$T102_DIR/p72_attrs_dbg.ll" "$T102_DIR/p72_attrs.sdr"
 "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$T102_DIR/p72_attrs_o2$EXE_EXT" "$T102_DIR/p72_attrs.sdr"
-EXPECTED_T102="109|60|15|17|18|18|20|42|15|1|5"
+EXPECTED_T102="109|60|15|17|18|18|20|42|15|1|5|0|1|0|1|0|21|2"
 assert_eq "p72_attrs_o2" "$EXPECTED_T102" "$("$T102_DIR/p72_attrs_o2$EXE_EXT")"
 assert_eq "p72_attrs_gc_stress" "$EXPECTED_T102" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T102_DIR/p72_attrs_o2$EXE_EXT")"
 
@@ -32899,10 +32963,13 @@ hdr_add = fn_def(ir, "addScalar").splitlines()[0]
 assert "noundef i64" in hdr_add and "i64 noundef %arg0" in hdr_add and "willreturn memory(none)" in hdr_add, f"bad addScalar hdr: {hdr_add}"
 
 hdr_str = fn_def(ir, "readStrNoCap").splitlines()[0]
-assert "ptr noundef nonnull dereferenceable(8) align 8 readonly nocapture %arg0" in hdr_str, f"bad readStrNoCap hdr: {hdr_str}"
+assert "ptr noundef dereferenceable_or_null(8) align 8 readonly nocapture %arg0" in hdr_str and "nonnull" not in hdr_str, f"bad readStrNoCap hdr: {hdr_str}"
+
+hdr_emp = fn_def(ir, "isEmptyNullStr").splitlines()[0]
+assert "dereferenceable_or_null(8) align 8 readonly nocapture %arg0" in hdr_emp and "nonnull" not in hdr_emp, f"bad isEmptyNullStr hdr: {hdr_emp}"
 
 hdr_esc = fn_def(ir, "escapeStr").splitlines()[0]
-assert "ptr noundef nonnull dereferenceable(8) align 8" in hdr_esc, f"escapeStr Cell should be nonnull deref(8) align 8: {hdr_esc}"
+assert "ptr noundef dereferenceable_or_null(8) align 8" in hdr_esc and "nonnull" not in hdr_esc, f"escapeStr Cell/String should be deref_or_null(8) align 8 without nonnull: {hdr_esc}"
 p0_esc, p1_esc = hdr_esc.split("(", 1)[1].rsplit(")", 1)[0].split(", ")[:2]
 assert "readonly" not in p0_esc, f"Cell param must NOT get readonly: {p0_esc}"
 assert "readonly" in p1_esc and "nocapture" not in p1_esc, f"escaping String param must keep readonly but NOT nocapture: {p1_esc}"
@@ -32911,25 +32978,36 @@ hdr_gesc = fn_def(ir, "globalEscapeStr").splitlines()[0]
 assert "nocapture" not in hdr_gesc.split("%arg0")[0], f"globally escaping String must NOT get nocapture: {hdr_gesc}"
 
 hdr_imm = fn_def(ir, "sumImm").splitlines()[0]
-assert "nonnull dereferenceable(8) align 8 readonly" in hdr_imm, f"ImmArray Int param expected nonnull deref(8) align 8 readonly: {hdr_imm}"
+assert "dereferenceable_or_null(8) align 8 readonly" in hdr_imm and "nonnull" not in hdr_imm, f"ImmArray Int param expected dereferenceable_or_null(8) align 8 readonly: {hdr_imm}"
 
 hdr_lmut = fn_def(ir, "lenMutNoCap").splitlines()[0]
-assert "nonnull dereferenceable(8) align 8 nocapture %arg0" in hdr_lmut and "readonly" not in hdr_lmut.split("%arg0")[0], f"MutArray lenMutNoCap expected nonnull deref(8) align 8 nocapture without readonly: {hdr_lmut}"
+assert "dereferenceable_or_null(8) align 8 nocapture %arg0" in hdr_lmut and "nonnull" not in hdr_lmut and "readonly" not in hdr_lmut.split("%arg0")[0], f"MutArray lenMutNoCap expected dereferenceable_or_null(8) align 8 nocapture without readonly: {hdr_lmut}"
 
 hdr_mut = fn_def(ir, "touchMut").splitlines()[0]
-assert "nonnull dereferenceable(8) align 8" in hdr_mut and "readonly" not in hdr_mut.split("%arg0")[0], f"MutArray param must NOT get readonly: {hdr_mut}"
+assert "dereferenceable_or_null(8) align 8" in hdr_mut and "nonnull" not in hdr_mut and "readonly" not in hdr_mut.split("%arg0")[0], f"MutArray param must NOT get readonly or nonnull: {hdr_mut}"
 
 hdr_bs = fn_def(ir, "useBoxedSum").splitlines()[0]
-assert "nonnull dereferenceable(24) align 8 readonly" in hdr_bs, f"BoxedSum expected nonnull deref(24) align 8 readonly: {hdr_bs}"
+assert "dereferenceable_or_null(12) align 8 readonly" in hdr_bs and "nonnull" not in hdr_bs, f"Recursive BoxedSum expected dereferenceable_or_null(12) align 8 readonly (min over all variants): {hdr_bs}"
+
+hdr_nr = fn_def(ir, "useNonRecBox").splitlines()[0]
+assert "nonnull dereferenceable(12) align 8 readonly" in hdr_nr, f"NonRecBox expected nonnull dereferenceable(12) align 8 readonly (min across Big 32B & Small 12B): {hdr_nr}"
+
+hdr_rbs = fn_def(ir, "useRecBigSmall").splitlines()[0]
+assert "dereferenceable_or_null(12) align 8 readonly" in hdr_rbs and "dereferenceable(32)" not in hdr_rbs and "nonnull" not in hdr_rbs, f"RecBigSmall expected dereferenceable_or_null(12) align 8 readonly: {hdr_rbs}"
 
 hdr_bwe = fn_def(ir, "useBoxedWithEmpty").splitlines()[0]
-assert "nonnull dereferenceable(4) align 8 readonly nocapture %arg0" in hdr_bwe, f"BoxedWithEmpty (has nullary variant) expected dereferenceable(4) nocapture: {hdr_bwe}"
+assert "nonnull dereferenceable(4) align 8 readonly nocapture %arg0" in hdr_bwe, f"BoxedWithEmpty (has nullary variant) expected nonnull dereferenceable(4) nocapture: {hdr_bwe}"
 
 # (5) Strict Soundness Negative Guards
 hdr_ptr = fn_def(ir, "ptrId").splitlines()[0]
 ret_part_ptr = hdr_ptr.split("@")[0]
 assert "noundef" not in ret_part_ptr and "nonnull" not in ret_part_ptr and "dereferenceable" not in ret_part_ptr, f"Ptr ret must NOT get noundef/nonnull/deref: {hdr_ptr}"
-assert "ptr %arg0" in hdr_ptr, f"Ptr param must NOT get noundef/nonnull/deref/readonly/nocapture (escapes via return): {hdr_ptr}"
+assert "ptr %arg0" in hdr_ptr, f"Ptr param must NOT get noundef/nonnull/deref/readonly/nocapture: {hdr_ptr}"
+
+for raw_fn in ("cmpPtrInt", "readPtrOnly", "touchForeignPtr"):
+    hdr_raw = fn_def(ir, raw_fn).splitlines()[0]
+    raw_params = ", ".join(p for p in hdr_raw.split("(", 1)[1].split(")", 1)[0].split(", ") if not p.endswith("%fvs"))
+    assert "nocapture" not in raw_params, f"raw pointer/FFI handle param in {raw_fn} must NOT get nocapture: {hdr_raw}"
 
 hdr_mb = fn_def(ir, "maybeBoxedId").splitlines()[0]
 assert "nonnull" not in hdr_mb and "dereferenceable" not in hdr_mb, f"Option BoxedSum (null-niche 0x1) must NOT get nonnull/dereferenceable: {hdr_mb}"
@@ -33051,8 +33129,9 @@ decls = re.findall(r'^declare\b[^\n]*callee\.inspectPair[^\n]*$', ir, re.M)
 assert decls, "expected cross-CGU declare for callee.inspectPair"
 for d in decls:
     assert "noundef i64" in d, f"declare missing noundef i64 return: {d}"
-    assert "nonnull dereferenceable(8) align 8 readonly nocapture" in d, f"declare missing String attrs: {d}"
-    assert "nonnull dereferenceable(24) align 8 readonly nocapture" in d, f"declare missing PairBox attrs: {d}"
+    params_d = d.split("(", 1)[1].rsplit(")", 1)[0].split(", ")
+    assert "dereferenceable_or_null(8) align 8 readonly nocapture" in params_d[0] and "nonnull" not in params_d[0], f"declare bad String attrs: {d}"
+    assert "dereferenceable_or_null(20) align 8 readonly nocapture" in params_d[1] and "nonnull" not in params_d[1], f"declare bad PairBox attrs: {d}"
     assert "willreturn memory(read)" in d, f"declare missing willreturn memory(read): {d}"
 PYEOF
 else
