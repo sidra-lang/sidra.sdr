@@ -33323,6 +33323,10 @@ pub data RecBigSmall {
     RbsSmall(Int32),
 }
 
+pub data NonReg a {
+    NR(a, List (NonReg (a, a))),
+}
+
 pub data BoxedWithEmpty {
     BwEmpty,
     BwFull(Int),
@@ -33435,6 +33439,12 @@ def readPtrOnly(a: Ptr): Int = byteAt(a, 0)
 
 def touchForeignPtr(f: ForeignPtr): Int = 1
 
+def setFirstStr(arr: MutArray String, s: String): Void = arraySet(arr, 0, s)
+
+def wrapSetFirstStr(arr: MutArray String, s: String): Void = setFirstStr(arr, s)
+
+pub def takeImmNonReg(xs: ImmArray (NonReg Int)): Int = immArrayLen(xs)
+
 def makeClsSum(k: Int): (Int) -> Int = (x: Int) -> x + k
 
 pub extern "p72_c_str" def cStrFn(p: Ptr, s: String): Int =
@@ -33479,6 +33489,8 @@ def main(): Void = {
     let rbsVal = useRecBigSmall(rbs) + localBigSmallSum(false) + useNonRecBox(NrSmall(5i32));
     let fp = foreignBorrowed(rawP);
     let ptrSame = if (cmpPtrInt(rawP, ptrId(rawP))) readPtrOnly(rawP) + touchForeignPtr(fp) else 0;
+    wrapSetFirstStr(arrZStr, "ok");
+    let nrRes = strLen(arrayGet(arrZStr, 0));
     printLn(
         intToStr(readStrNoCap(s)) + "|"
         + intToStr(sumImm(ia, 0) + lenMutNoCap(ma) - 3) + "|"
@@ -33497,7 +33509,8 @@ def main(): Void = {
         + intToStr(zBsSome) + "|"
         + intToStr(mvEmptyRes) + "|"
         + intToStr(rbsVal) + "|"
-        + intToStr(ptrSame)
+        + intToStr(ptrSame) + "|"
+        + intToStr(nrRes)
     )
 }
 EOF
@@ -33505,7 +33518,7 @@ EOF
 "$SIDRA_BIN" -e -O2 -o "$T102_DIR/p72_attrs.ll" "$T102_DIR/p72_attrs.sdr"
 "$SIDRA_BIN" -g -e -o "$T102_DIR/p72_attrs_dbg.ll" "$T102_DIR/p72_attrs.sdr"
 "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$T102_DIR/p72_attrs_o2$EXE_EXT" "$T102_DIR/p72_attrs.sdr"
-EXPECTED_T102="109|60|15|17|18|18|20|42|15|1|5|0|1|0|1|0|21|2"
+EXPECTED_T102="109|60|15|17|18|18|20|42|15|1|5|0|1|0|1|0|21|2|2"
 assert_eq "p72_attrs_o2" "$EXPECTED_T102" "$("$T102_DIR/p72_attrs_o2$EXE_EXT")"
 assert_eq "p72_attrs_gc_stress" "$EXPECTED_T102" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T102_DIR/p72_attrs_o2$EXE_EXT")"
 
@@ -33530,7 +33543,7 @@ for node in [
 
 # (2) !range metadata for ADT tags (i32 0, i32 3 for BoxedSum) and non-negative String/Array len
 assert re.search(r'!\{i32 0, i32 3\}', ir), "missing !range !{i32 0, i32 3} for BoxedSum tag"
-assert re.search(r'!\{i64 0, i64 9223372036854775807\}', ir), "missing !range !{i64 0, i64 9223372036854775807} for String/Array length"
+assert re.search(r'!\{i64 0, i64 -9223372036854775808\}', ir), "missing !range !{i64 0, i64 -9223372036854775808} for String/Array length"
 assert '!range !' in fn_def(ir, "useBoxedSum"), "expected !range on BoxedSum tag load"
 assert '!range !' in fn_def(ir, "readStrNoCap"), "expected !range on String len load"
 assert '!range !' in fn_def(ir, "sumImm"), "expected !range on ImmArray len load"
@@ -33591,6 +33604,15 @@ for raw_fn in ("cmpPtrInt", "readPtrOnly", "touchForeignPtr"):
     hdr_raw = fn_def(ir, raw_fn).splitlines()[0]
     raw_params = ", ".join(p for p in hdr_raw.split("(", 1)[1].split(")", 1)[0].split(", ") if not p.endswith("%fvs"))
     assert "nocapture" not in raw_params, f"raw pointer/FFI handle param in {raw_fn} must NOT get nocapture: {hdr_raw}"
+
+for wb_fn in ("setFirstStr", "wrapSetFirstStr"):
+    hdr_wb = fn_def(ir, wb_fn).splitlines()[0]
+    p0_wb = hdr_wb.split("(", 1)[1].split(")", 1)[0].split(", ")[0]
+    assert "nocapture" not in p0_wb, f"arraySet GC write-barrier param0 in {wb_fn} must NOT get nocapture: {hdr_wb}"
+
+hdr_nr_imm = fn_def(ir, "takeImmNonReg").splitlines()[0]
+p0_nr_imm = hdr_nr_imm.split("(", 1)[1].split(")", 1)[0].split(", ")[0]
+assert "readonly" not in p0_nr_imm, f"non-regular recursive ImmArray param0 must drop readonly cleanly without stack overflow: {hdr_nr_imm}"
 
 hdr_mb = fn_def(ir, "maybeBoxedId").splitlines()[0]
 assert "nonnull" not in hdr_mb and "dereferenceable" not in hdr_mb, f"Option BoxedSum (null-niche 0x1) must NOT get nonnull/dereferenceable: {hdr_mb}"
