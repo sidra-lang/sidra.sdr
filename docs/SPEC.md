@@ -287,7 +287,7 @@ The compiler runs **Maranget's pattern-matrix specialization algorithm** (`src/i
 Before codegen, `src/core.sdr` runs a **2-phase interprocedural escape analysis**. Non-escaping `Cell` allocations (including loop-local cells) are promoted to stack slots and freed on frame return, eliminating heap allocation and write barriers.
 
 ### 9.2 Generational Bitmap GC
-Escaping heap objects are managed by `runtime/runtime/gc_bitmap.c`:
+Escaping heap objects are managed by the pure Sidra `--freestanding` GC runtime (`runtime/src/rt_core.sdr`, `runtime/src/gc_*.sdr`):
 - **Nursery**: 256 KB thread-local allocation buffer (TLAB) with fast bump-pointer allocation; minor GC sweeps young objects.
 - **Old Generation**: 31 segregated size classes (16 B to 4096 B) + size-classed large-object cache, with sticky-mark generational write barriers and major mark-sweep collection for cyclic old-gen graphs.
 - **Exact Pointer Masks**: Every heap object carries an 8-byte header with a 40-bit exact pointer bitmap (`src/codegen.sdr`), preventing scalar values from being misinterpreted as pointers.
