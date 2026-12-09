@@ -1542,6 +1542,7 @@ pub data SatCallTarget {
         sctFnName: String,
         sctWorkerSym: String,
         sctKeepMask: List Bool,
+        sctUseFast: Bool,
     },
 }
 
@@ -1572,6 +1573,7 @@ pub data FnEmitCtx {
         fcStructTypes: Option StructTypePool,
         fcSharedMatchFailBlk: Cell Int,
         fcSatTarget: Cell (Option SatCallTarget),
+        fcPostContNeed: Cell Bool,
     },
 }
 
@@ -1609,6 +1611,7 @@ pub data ModEmitCtx {
         mcGlobalSlots: Map String VarSlot,
         mcFns: Map String FunDef,
         mcExterns: Map String ExternDef,
+        mcExternLinks: Map String Bool,
         mcMultiExternLinks: Map String Bool,
         mcAdtReg: Map String AdtInfo,
         mcEscape: EscapeInfo,
@@ -1653,6 +1656,7 @@ pub data ModEmitCtx {
         mcCanReachCallback: Cell (Map String Bool),
         mcInterprocEffects: Cell (Option (Map String Int)),
         mcCyclicScc: Cell (Map String Int),
+        mcClsThunks: Cell (List (String, String, String, String)),
     },
 }
 
@@ -2196,8 +2200,9 @@ pub def emitCAbiTrampoline(
         pIdx <- i + 1
     });
 
-    let allGsTys = listRev(Cons("ptr", @sdrArgTysRev));
-    let allGsVals = listRev(Cons("null", @sdrArgValsRev));
+    let useFast = isFastDirectFn(mctx, fd);
+    let allGsTys = if (useFast) listRev(@sdrArgTysRev) else listRev(Cons("ptr", @sdrArgTysRev));
+    let allGsVals = if (useFast) listRev(@sdrArgValsRev) else listRev(Cons("null", @sdrArgValsRev));
     let sdrCallArgs = formatTypedArgs(allGsTys, allGsVals);
     let sdrRetLlvm = getFnRetLlvmType(retSidraTy);
     let targetSym = sidraCallImplSym(mctx, fd.fnName);
@@ -2206,12 +2211,13 @@ pub def emitCAbiTrampoline(
         emitGcSafepointPoll(mctx, fctx)
     };
     let callAttr = if (freeMode) "" else " noinline";
+    let callCc = if (useFast) "call fastcc " else "call ";
     let sdrRes =
         if (sdrRetLlvm == "void") {
-            emitLine(fctx, "call void " + targetSym + "(" + sdrCallArgs + ")" + callAttr);
+            emitLine(fctx, callCc + "void " + targetSym + "(" + sdrCallArgs + ")" + callAttr);
             "0"
         } else {
-            emitAssign(fctx, "call " + sdrRetLlvm + " " + targetSym + "(" + sdrCallArgs + ")" + callAttr)
+            emitAssign(fctx, callCc + sdrRetLlvm + " " + targetSym + "(" + sdrCallArgs + ")" + callAttr)
         };
 
     match retMode {
@@ -2316,6 +2322,103 @@ pub def sidraCallImplSym(mctx: ModEmitCtx, fnName: String): String = {
         else fnName;
     recordUsedSidraFnSym(mctx, fnName, rawSym)
 }
+
+pub def isFastDirectFn(mctx: ModEmitCtx, fd: FunDef): Bool =
+    if (mctx.mcDebug || mctx.mcIsLayoutOnly) false
+    else if (fd.fnName == "main") false
+    else if (mapContains(mctx.mcCExportSyms, fd.fnName)
+        || mapContains(mctx.mcCExportFns, fd.fnName)
+        || shouldExportSymbol(mctx, fd.fnName)) false
+    else match fd.fnFvs {
+        Nil -> !mapContains(mctx.mcEscape.escRegionCallees, fd.fnName),
+        _ -> false,
+    }
+
+def isSynthNameCollision(mctx: ModEmitCtx, cand: String): Bool =
+    mapContains(mctx.mcFns, cand)
+    || mapContains(mctx.mcExterns, cand)
+    || mapContains(mctx.mcExternLinks, cand)
+    || mapContains(mctx.mcExports, cand)
+    || mapContains(mctx.mcCExportSyms, cand)
+    || mapContains(mctx.mcCExportFns, cand)
+    || mapContains(mctx.mcGlobalSlots, cand)
+    || mapContains(mctx.mcSynthSet, cand)
+    || mapContains(mctx.mcConstPool, "sat_sym:" + cand)
+    || mapContains(mctx.mcConstPool, "sat_rtsym:" + cand)
+    || mapContains(mctx.mcConstPool, "rt_sym:" + cand)
+
+def allocSynthClsThunkName(mctx: ModEmitCtx, entryName: String): String = {
+    let base = entryName + "$cls";
+    if (!isSynthNameCollision(mctx, base)) base
+    else {
+        let idx = cell 0;
+        let found = cell "";
+        while (@found == "") {
+            let cand = base + "$" + intToStr(@idx);
+            if (!isSynthNameCollision(mctx, cand)) found <- cand
+            else idx <- @idx + 1
+        };
+        @found
+    }
+}
+
+def emitFastClosureThunk(mctx: ModEmitCtx, fd: FunDef, thunkRaw: String): Void = {
+    let funTy = schemeBody(fd.fnScm);
+    let retSidraTy = match funTy {
+        TyArr(_, _, r) -> r,
+        _ -> TyVoid,
+    };
+    let retLlvm = getFnRetLlvmType(retSidraTy);
+    let paramSigPartsRev = cell Nil;
+    let callArgTysRev = cell Nil;
+    let callArgValsRev = cell Nil;
+    eachListIndexed(fd.fnParams, (i: Int, vd: VarDecl) -> {
+        let pLlvmTy = getValLlvmType(schemeBody(vd.vscm));
+        let argReg = "%arg" + intToStr(i);
+        paramSigPartsRev <- Cons(pLlvmTy + " " + argReg, @paramSigPartsRev);
+        callArgTysRev <- Cons(pLlvmTy, @callArgTysRev);
+        callArgValsRev <- Cons(argReg, @callArgValsRev)
+    });
+    paramSigPartsRev <- Cons("ptr readnone %fvs", @paramSigPartsRev);
+    let targetSym = sidraCallImplSym(mctx, fd.fnName);
+    let callArgsStr = formatTypedArgs(listRev(@callArgTysRev), listRev(@callArgValsRev));
+    let tf = newFnEmitCtx(thunkRaw);
+    if (retLlvm == "void") {
+        emitLine(tf, "tail call fastcc void " + targetSym + "(" + callArgsStr + ")");
+        emitTermLine(tf, "ret void")
+    } else {
+        let r = emitAssign(tf, "tail call fastcc " + retLlvm + " " + targetSym + "(" + callArgsStr + ")");
+        emitTermLine(tf, "ret " + retLlvm + " " + r)
+    };
+    if (!mctx.mcDebug && !mctx.mcMultiCgu) {
+        let retPrefix = "define internal " + retLlvm + " ";
+        let sigSuffix = "(" + strJoin(listRev(@paramSigPartsRev), ", ") + ") nounwind";
+        let sigAndBody = flushFunctionBodyToStr(sigSuffix, tf);
+        mctx.mcClsThunks <- Cons((llvmSym(thunkRaw), retPrefix, sigAndBody, targetSym), @mctx.mcClsThunks)
+    } else {
+        let header = "define internal " + retLlvm + " " + llvmSym(thunkRaw)
+            + "(" + strJoin(listRev(@paramSigPartsRev), ", ") + ") nounwind";
+        flushFunctionToBuf(mctx.mcSynthFns, header, tf)
+    }
+}
+
+pub def sidraClosureEntrySym(mctx: ModEmitCtx, entryName: String): String =
+    match mapGet(mctx.mcFns, entryName) {
+        Some(fd) if (isFastDirectFn(mctx, fd)) -> {
+            let key = "cls-thunk:" + entryName;
+            match mapGet(mctx.mcConstPool, key) {
+                Some(thunkRaw) -> llvmSym(thunkRaw),
+                None -> {
+                    let thunkRaw = allocSynthClsThunkName(mctx, entryName);
+                    mapInsert(mctx.mcSynthSet, thunkRaw, true);
+                    mapInsert(mctx.mcConstPool, key, thunkRaw);
+                    emitFastClosureThunk(mctx, fd, thunkRaw);
+                    llvmSym(thunkRaw)
+                },
+            }
+        },
+        _ -> sidraFnSym(mctx, entryName),
+    }
 
 extern "sdr_sys_realpath" def c_realpath(path: String): Option Ptr
 extern "free" def c_dbg_free(p: Ptr): Void
@@ -3223,6 +3326,7 @@ def buildFnEmitCtx(
         fcStructTypes: structTypes,
         fcSharedMatchFailBlk: cell (-1),
         fcSatTarget: cell None,
+        fcPostContNeed: cell true,
     }
 }
 
@@ -3287,6 +3391,11 @@ pub def blockLabel(fctx: FnEmitCtx, blkIdx: Int): String = {
 pub def curBlockHasTerm(fctx: FnEmitCtx): Bool = {
     let bb = vecGetOr(fctx.fcBlocks, @fctx.fcCurBlk, fctx.fcDummyBlk);
     @bb.bbTerm
+}
+
+pub def isBlockEmptyOpen(fctx: FnEmitCtx, blkIdx: Int): Bool = {
+    let bb = vecGetOr(fctx.fcBlocks, blkIdx, fctx.fcDummyBlk);
+    !@bb.bbTerm && bytesLen(bb.bbInstrs) == 0
 }
 
 def emitBlockLine(fctx: FnEmitCtx, line: String, terminate: Bool): Void = {
@@ -3380,6 +3489,20 @@ pub def emitEntryAllocaAlign8(fctx: FnEmitCtx, llvmTy: String): String = {
     bytesPushStr(fctx.fcAllocas, reg);
     bytesPushStr(fctx.fcAllocas, " = alloca ");
     bytesPushStr(fctx.fcAllocas, tyRef);
+    bytesPushStr(fctx.fcAllocas, ", align 8\n");
+    reg
+}
+
+pub def emitEntryAllocaZeroedAlign8(fctx: FnEmitCtx, llvmTy: String): String = {
+    let reg = emitEntryAllocaAlign8(fctx, llvmTy);
+    let tyRef = internLlvmStructType(fctx, llvmTy);
+    let zeroVal = if (llvmTy == "ptr") "null" else llvmZeroValue(llvmTy);
+    bytesPushStr(fctx.fcAllocas, "  store ");
+    bytesPushStr(fctx.fcAllocas, tyRef);
+    bytesPushStr(fctx.fcAllocas, " ");
+    bytesPushStr(fctx.fcAllocas, zeroVal);
+    bytesPushStr(fctx.fcAllocas, ", ptr ");
+    bytesPushStr(fctx.fcAllocas, reg);
     bytesPushStr(fctx.fcAllocas, ", align 8\n");
     reg
 }
@@ -3562,10 +3685,12 @@ pub def flushFunctionToBuf(out: Bytes, header: String, fctx: FnEmitCtx): Void = 
     let i = cell 1;
     while (@i < total) {
         let bb = vecGetOr(fctx.fcBlocks, @i, fctx.fcDummyBlk);
-        bytesPushByte(out, 10);
-        bytesPushStr(out, bb.bbLabel);
-        bytesPushStr(out, ":\n");
-        bytesPushBytes(out, bb.bbInstrs);
+        if (@bb.bbTerm || bytesLen(bb.bbInstrs) > 0) {
+            bytesPushByte(out, 10);
+            bytesPushStr(out, bb.bbLabel);
+            bytesPushStr(out, ":\n");
+            bytesPushBytes(out, bb.bbInstrs)
+        };
         i <- @i + 1
     };
     bytesPushStr(out, "}\n\n")
@@ -3702,7 +3827,7 @@ pub def emitStaticClosureConst(mctx: ModEmitCtx, entryName: String): String = {
             let id = @mctx.mcConstCnt;
             mctx.mcConstCnt <- id + 1;
             let sym = "@.cls." + intToStr(id);
-            let fnSym = sidraFnSym(mctx, entryName);
+            let fnSym = sidraClosureEntrySym(mctx, entryName);
             if (!mctx.mcMultiCgu && !mctx.mcDebug) {
                 mctx.mcStaticClosures <- Cons((sym, fnSym), @mctx.mcStaticClosures)
             } else {
