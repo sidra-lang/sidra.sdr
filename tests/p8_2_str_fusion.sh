@@ -81,7 +81,7 @@ verify_ir() {
 cat > "$TMP_DIR/p82_core.sdr" << 'EOF'
 use std.control.{Foldable, forEach}
 use std.str.{intToStr, i64ToStr, i32ToStr, boolToStr}
-use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesLen, bytesGet, bytesPushStr, bytesToString}
+use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesZeroed, bytesLen, bytesGet, bytesPushStr, bytesSliceToString, bytesToString}
 
 def noInlineI64(x: Int): Int = {
     let c = cell x;
@@ -154,21 +154,34 @@ def hotBytesPushReserve(s1: String, s2: String, s3: String): String = {
     bytesToString(b)
 }
 
-def longLetChain(x: Int): Int = {
-    let k0 = "a" + intToStr(x);
-    let k1 = k0;
-    let k2 = k1;
-    let k3 = k2;
-    let k4 = k3;
-    let k5 = k4;
-    let k6 = k5;
-    let k7 = k6;
-    let k8 = k7;
-    let k9 = k8;
-    let k10 = k9;
-    let k11 = k10;
-    let k12 = k11;
-    strLen(k12)
+def hotBytesPushExactIntReserve(n: Int): String = {
+    let b = bytesWithCap(32);
+    bytesPushStr(b, "0123456789abcdefghij");
+    bytesPushStr(b, "x" + intToStr(n));
+    bytesToString(b)
+}
+
+def hotBytesPushSingleIntExact(n: Int): String = {
+    let b = bytesZeroed(31);
+    bytesPushStr(b, intToStr(n));
+    intToStr(bytesLen(b)) + ":" + bytesSliceToString(b, 31, bytesLen(b) - 31)
+}
+
+def longLetChain(x: Int): String = {
+    let k0 = noInlineI64(x + 1);
+    let k1 = noInlineI64(k0 + 1);
+    let k2 = noInlineI64(k1 + 1);
+    let k3 = noInlineI64(k2 + 1);
+    let k4 = noInlineI64(k3 + 1);
+    let k5 = noInlineI64(k4 + 1);
+    let k6 = noInlineI64(k5 + 1);
+    let k7 = noInlineI64(k6 + 1);
+    let k8 = noInlineI64(k7 + 1);
+    let k9 = noInlineI64(k8 + 1);
+    let k10 = noInlineI64(k9 + 1);
+    let k11 = noInlineI64(k10 + 1);
+    let k12 = noInlineI64(k11 + 1);
+    "done:" + intToStr(k12)
 }
 
 def testEvalOrderAndAlias(): String = {
@@ -248,7 +261,9 @@ def main(): Void = {
     let segB = noInlineStr("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
     let segC = noInlineStr("CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC");
     printLn(hotBytesPushReserve(segA, segB, segC));
-    printLn(intToStr(longLetChain(noInlineI64(98765))));
+    printLn(hotBytesPushExactIntReserve(noInlineI64(1)));
+    printLn(hotBytesPushSingleIntExact(noInlineI64(-10)));
+    printLn(longLetChain(noInlineI64(1000)));
     printLn(intToStr(hotScopedFmt(noInlineI64(12345), noInlineBool(false))));
     printLn(testEvalOrderAndAlias());
     printLn(testNulAndUtf8(noInlineI64(707)))
@@ -310,13 +325,14 @@ assert "@__sdr_fmt_i64_tail" in st_ir, f"hotStandalone should call @__sdr_fmt_i6
 
 bp_builder_ir = fn_body("hotBytesPushBuilder")
 assert "@std.str.intToStr" not in bp_builder_ir and "@std.str.i32ToStr" not in bp_builder_ir and "@std.str.boolToStr" not in bp_builder_ir, f"hotBytesPushBuilder still calls std.str formatters:\n{bp_builder_ir}"
-assert "@std.bytes.bytesPushInt" in bp_builder_ir or "std.bytes.bytesPushInt" in bp_builder_ir, f"hotBytesPushBuilder should directly call bytesPushInt:\n{bp_builder_ir}"
+assert "@__sdr_fmt_i64_tail" in bp_builder_ir, f"hotBytesPushBuilder should format ints via @__sdr_fmt_i64_tail:\n{bp_builder_ir}"
+assert "bytesPushInt" not in bp_builder_ir, f"hotBytesPushBuilder must not call bytesPushInt:\n{bp_builder_ir}"
 assert "std.bytes.bytesPushStr" in bp_builder_ir, f"hotBytesPushBuilder should directly call bytesPushStr:\n{bp_builder_ir}"
 assert "std.bytes.ensureExtra" in bp_builder_ir, f"hotBytesPushBuilder should pre-reserve via ensureExtra:\n{bp_builder_ir}"
 ensure_idx = bp_builder_ir.index("std.bytes.ensureExtra")
-first_push_idx = min(bp_builder_ir.index("std.bytes.bytesPushStr"), bp_builder_ir.index("std.bytes.bytesPushInt"))
+first_push_idx = bp_builder_ir.index("std.bytes.bytesPushStr")
 assert ensure_idx < first_push_idx, f"hotBytesPushBuilder must call ensureExtra before pushes:\n{bp_builder_ir}"
-assert "@gc_alloc" not in bp_builder_ir and "@__sdr_tlab" not in bp_builder_ir and "@__sdr_fmt_i64_tail" not in bp_builder_ir, f"hotBytesPushBuilder must have ZERO temporary String allocations:\n{bp_builder_ir}"
+assert "@gc_alloc" not in bp_builder_ir and "@__sdr_tlab" not in bp_builder_ir, f"hotBytesPushBuilder must have ZERO heap String allocations:\n{bp_builder_ir}"
 
 res_ir = fn_body("hotBytesPushReserve")
 ensure_calls = [m.start() for m in re.finditer(r'call\b[^\n]*ensureExtra"?\(', res_ir)]
@@ -325,6 +341,19 @@ assert len(ensure_calls) == 1 and len(push_calls) == 4, f"hotBytesPushReserve ex
 assert push_calls[0] < ensure_calls[0] < push_calls[1] < push_calls[2] < push_calls[3], f"ensureExtra must execute strictly before the 3 fused segment pushes:\n{res_ir}"
 assert "bytesToString" not in res_ir or len(re.findall(r'@gc_alloc_atomic_uninit\(', res_ir)) <= 2, f"Unexpected temporary concat allocations in hotBytesPushReserve:\n{res_ir}"
 
+exact_int_ir = fn_body("hotBytesPushExactIntReserve")
+assert "@__sdr_fmt_i64_tail" in exact_int_ir and "bytesPushInt" not in exact_int_ir, f"hotBytesPushExactIntReserve should format int via @__sdr_fmt_i64_tail:\n{exact_int_ir}"
+m_ext = re.search(r'call\b[^\n]*ensureExtra"?\([^\n]+,\s*i64\s+(%r\d+)\)', exact_int_ir)
+assert m_ext, f"hotBytesPushExactIntReserve must pass dynamic exact length reg (not 21) to ensureExtra:\n{exact_int_ir}"
+exact_pushes = [m.start() for m in re.finditer(r'call\b[^\n]*bytesPushStr"?\(', exact_int_ir)]
+assert len(exact_pushes) == 3 and exact_pushes[0] < m_ext.start() < exact_pushes[1] < exact_pushes[2], f"ensureExtra must precede the 2 fused pushes in hotBytesPushExactIntReserve:\n{exact_int_ir}"
+
+single_int_ir = fn_body("hotBytesPushSingleIntExact")
+assert "@__sdr_fmt_i64_tail" in single_int_ir and "bytesPushInt" not in single_int_ir, f"hotBytesPushSingleIntExact must use @__sdr_fmt_i64_tail without bytesPushInt:\n{single_int_ir}"
+single_pushes = re.findall(r'call\b[^\n]*bytesPushStr"?\(', single_int_ir)
+assert len(single_pushes) == 1, f"hotBytesPushSingleIntExact should call bytesPushStr once:\n{single_int_ir}"
+assert "@__sdr_tlab" not in single_int_ir, f"Unexpected TLAB alloc in hotBytesPushSingleIntExact:\n{single_int_ir}"
+
 scoped_ir = fn_body("hotScopedFmt")
 assert "@__sdr_fmt_i64_tail" in scoped_ir, f"hotScopedFmt should call @__sdr_fmt_i64_tail:\n{scoped_ir}"
 assert "@std.str.intToStr" not in scoped_ir and "@std.str.boolToStr" not in scoped_ir, f"hotScopedFmt still calls std.str formatters:\n{scoped_ir}"
@@ -332,7 +361,7 @@ assert "llvm.launder.invariant.group" in scoped_ir, f"hotScopedFmt should use Sc
 
 bp_ir = fn_body("hotBytesPush")
 assert "@std.str.intToStr" not in bp_ir and "@std.str.i32ToStr" not in bp_ir and "@std.str.boolToStr" not in bp_ir, f"hotBytesPush still calls std.str formatters:\n{bp_ir}"
-assert ("std.bytes.bytesPushInt" in bp_ir or "@__sdr_fmt_i64_tail" in bp_ir) and "std.bytes.bytesPushStr" in bp_ir, f"hotBytesPush should directly call bytesPushInt or @__sdr_fmt_i64_tail + bytesPushStr:\n{bp_ir}"
+assert "@__sdr_fmt_i64_tail" in bp_ir and "std.bytes.bytesPushStr" in bp_ir and "bytesPushInt" not in bp_ir, f"hotBytesPush should directly call @__sdr_fmt_i64_tail + bytesPushStr:\n{bp_ir}"
 PYEOF
 
 "$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p82_core_o2$EXE_EXT" "$TMP_DIR/p82_core.sdr"
@@ -347,7 +376,9 @@ k=42,neg=-7,min=-9223372036854775808,i32=-2147483648,b=true,false
 -9223372036854775808|-9223372036854775808|-2147483648|true|-123|45|false
 B:-10:2147483647:false:end|-10|2147483647|true|sc=-9
 0123456789abcdef0123456789abcdefAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
-6
+0123456789abcdefghijx1
+34:-10
+done:1013
 19
 A:11:B:true:C:22#first;second;third;#Xa:0:b
 15:11:0:0:55
