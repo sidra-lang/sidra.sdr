@@ -2,25 +2,27 @@
 
 use std.control.{Foldable, forEach, foldl, any, all}
 use std.option.{Option, Some, None}
-use std.list.{listRev, listAppend, listLen, listFilter}
+use std.list.{listRev, listAppend, listLen, listFilter, listMap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.map.{Map, mapNew, mapWithCapacity, mapIsEmpty, mapGet, mapInsert, mapContains, mapRemove, mapLen, mapKeys}
-use std.str.{intToStr, parseInt}
+use std.str.{intToStr, parseInt, strJoin}
 use std.conc.{Task, spawn, waitAll, numCpu, chanUnbounded, chanSend, chanRecv, chanClose}
 use sys.env.getEnv
 use sys.gc.{pin as gcPin, unpin as gcUnpin}
+use builtins.stripRuntimeIntrinsicSuffix
 use ast.{
-    Type, TyVar, TyCon, TyArr, TyTuple, TyComp,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, freshSlotName,
     schemeBody, listContainsStr, patBindsName,
     LitInt, LitStr, OpAdd, OpAnd, OpOr,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     VarDecl,
     Plate, eachChild, anyChild
 }
-use infer.{AdtInfo, VariantInfo}
+use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
 use core.{
-    TaggedTerm, CoreArm, FunDef, ExternDef, ClosureSpec,
-    TmLit, TmVar, TmTuple, TmBlock, TmApplyDir, TmApplyCls,
+    TaggedTerm, CoreArm, FunDef, GlobalValDef, ExternDef, ClosureSpec,
+    CoreProgram, ContainerGroup, ContainerPlan, ScopeRegion,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmApplyDir, TmApplyCls,
     TmMakeCls, TmLet, TmIf, TmWhile, TmBin, TmUn, TmMatch, TmMakeData, TmGetTag,
     AllocStrategy, ScopeStack, ScopeScratch, ScopeFree,
     ScopedAllocKind, ScalarArray, PointerArray, RawBytes, CopiedString,
@@ -1920,5 +1922,1097 @@ pub def runEscapeAnalysis(
         escContainerPlans: mapNew(),
         escRegionScopes: mapNew(),
         escRegionCallees: mapNew(),
+    }
+}
+
+// ============================================================================
+// Whole-Program Record Inline `Cell` Flattening Analysis (P7.8)
+// ============================================================================
+
+pub data InlineCellAdtSpec {
+    MkInlineCellAdtSpec {
+        icaKey: String,
+        icaAdtName: String,
+        icaTypeArgs: List Type,
+        icaFieldElems: List (Option Type),
+    },
+}
+
+pub data InlineCellPlan {
+    MkInlineCellPlan {
+        icpSpecs: Map String InlineCellAdtSpec,
+        icpDeferredCells: Map String (Map String Bool),
+    },
+}
+
+pub def emptyInlineCellPlan(): InlineCellPlan =
+    MkInlineCellPlan { icpSpecs: mapNew(), icpDeferredCells: mapNew() }
+
+pub def adtInstKey(ty: Type): String = match ty {
+    TyVoid -> "$V",
+    TyVar(v) -> "?" + v,
+    TyFresh(slot) -> "?" + freshSlotName(slot),
+    TyCon(n) -> n,
+    TyComp(b, a) -> "(" + adtInstKey(b) + " " + adtInstKey(a) + ")",
+    TyTuple(es) -> "{" + strJoin(listMap(es, adtInstKey), ",") + "}",
+    TyArr(_, _, _) -> "$Fn",
+}
+
+def icTypeHasTyVar(ty: Type): Bool = match ty {
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyTuple(es) -> any(es, icTypeHasTyVar),
+    TyComp(b, a) -> icTypeHasTyVar(b) || icTypeHasTyVar(a),
+    TyArr(e, ps, r) -> icTypeHasTyVar(e) || any(ps, icTypeHasTyVar) || icTypeHasTyVar(r),
+    _ -> false,
+}
+
+def icCellElemType(ty: Type): Option Type = match ty {
+    TyComp(TyCon("Cell"), elemTy) if (!icTypeHasTyVar(elemTy)) -> Some(elemTy),
+    _ -> None,
+}
+
+def icCollectBlockedNominal(
+    adtReg: Map String AdtInfo,
+    ty: Type,
+    visitedNames: Map String Bool,
+    blockedNames: Map String Bool
+): Void = match ty {
+    TyCon(n) ->
+        if (mapContains(adtReg, n)) {
+            mapInsert(blockedNames, n, true);
+            if (!mapContains(visitedNames, n)) {
+                mapInsert(visitedNames, n, true);
+                match mapGet(adtReg, n) {
+                    Some(ainfo) -> forEach(ainfo.variants, (vi: VariantInfo) ->
+                        forEach(vi.fieldTypes, ft ->
+                            icCollectBlockedNominal(adtReg, ft, visitedNames, blockedNames)
+                        )
+                    ),
+                    None -> (),
+                }
+            }
+        },
+    TyComp(b, a) -> {
+        icCollectBlockedNominal(adtReg, b, visitedNames, blockedNames);
+        icCollectBlockedNominal(adtReg, a, visitedNames, blockedNames)
+    },
+    TyTuple(es) -> forEach(es, e -> icCollectBlockedNominal(adtReg, e, visitedNames, blockedNames)),
+    TyArr(_, ps, r) -> {
+        forEach(ps, p -> icCollectBlockedNominal(adtReg, p, visitedNames, blockedNames));
+        icCollectBlockedNominal(adtReg, r, visitedNames, blockedNames)
+    },
+    _ -> (),
+}
+
+def icTypeFitsBudget(ty: Type, budget: Cell Int): Bool =
+    if (@budget <= 0) false
+    else {
+        budget <- @budget - 1;
+        match ty {
+            TyComp(b, a) -> icTypeFitsBudget(b, budget) && icTypeFitsBudget(a, budget),
+            TyTuple(es) -> all(es, e -> icTypeFitsBudget(e, budget)),
+            TyArr(m, ps, r) -> icTypeFitsBudget(m, budget) && all(ps, p -> icTypeFitsBudget(p, budget)) && icTypeFitsBudget(r, budget),
+            _ -> true,
+        }
+    }
+
+def icApplySubstBounded(ft: Type, sub: Map String Type, budget: Cell Int): Option Type =
+    if (@budget <= 0) None
+    else {
+        budget <- @budget - 1;
+        match ft {
+            TyVar(v) -> match mapGet(sub, v) {
+                Some(rep) -> if (icTypeFitsBudget(rep, budget)) Some(rep) else None,
+                None -> Some(ft),
+            },
+            TyComp(b, a) -> match icApplySubstBounded(b, sub, budget) {
+                None -> None,
+                Some(b2) -> match icApplySubstBounded(a, sub, budget) {
+                    None -> None,
+                    Some(a2) -> Some(TyComp(b2, a2)),
+                },
+            },
+            TyTuple(es) -> {
+                let rev = cell Nil;
+                let ok = cell true;
+                forEach(es, e -> if (@ok) match icApplySubstBounded(e, sub, budget) {
+                    Some(e2) -> rev <- Cons(e2, @rev),
+                    None -> ok <- false,
+                });
+                if (@ok) Some(TyTuple(listRev(@rev))) else None
+            },
+            TyArr(m, ps, r) -> match icApplySubstBounded(m, sub, budget) {
+                None -> None,
+                Some(m2) -> {
+                    let rev = cell Nil;
+                    let ok = cell true;
+                    forEach(ps, p -> if (@ok) match icApplySubstBounded(p, sub, budget) {
+                        Some(p2) -> rev <- Cons(p2, @rev),
+                        None -> ok <- false,
+                    });
+                    if (!@ok) None
+                    else match icApplySubstBounded(r, sub, budget) {
+                        None -> None,
+                        Some(r2) -> Some(TyArr(m2, listRev(@rev), r2)),
+                    }
+                },
+            },
+            _ -> Some(ft),
+        }
+    }
+
+def icCollectBlockedAdtsTransitiveDepth(
+    adtReg: Map String AdtInfo,
+    ty: Type,
+    visited: Map String Bool,
+    visitedNames: Map String Bool,
+    blockedNames: Map String Bool,
+    blockedKeys: Map String Bool,
+    pathAdts: List String,
+    depth: Int,
+    budget: Cell Int
+): Void = if (depth > 32 || @budget <= 0) {
+    icCollectBlockedNominal(adtReg, ty, visitedNames, blockedNames)
+} else match ty {
+    TyCon(n) ->
+        if (mapContains(adtReg, n)) {
+            if (listContainsStr(pathAdts, n) || !icTypeFitsBudget(ty, budget)) {
+                icCollectBlockedNominal(adtReg, ty, visitedNames, blockedNames)
+            } else {
+                let k = adtInstKey(ty);
+                mapInsert(blockedKeys, k, true);
+                if (!mapContains(visited, k)) {
+                    mapInsert(visited, k, true);
+                    let nextPath = Cons(n, pathAdts);
+                    match mapGet(adtReg, n) {
+                        Some(ainfo) -> forEach(ainfo.variants, (vi: VariantInfo) ->
+                            forEach(vi.fieldTypes, ft ->
+                                icCollectBlockedAdtsTransitiveDepth(adtReg, ft, visited, visitedNames, blockedNames, blockedKeys, nextPath, depth + 1, budget)
+                            )
+                        ),
+                        None -> (),
+                    }
+                }
+            }
+        },
+    TyComp(b, a) -> {
+        let base = inlineTyHeadName(ty);
+        let handledByNominal =
+            if (base != "" && mapContains(adtReg, base)) {
+                if (listContainsStr(pathAdts, base) || !icTypeFitsBudget(ty, budget)) {
+                    icCollectBlockedNominal(adtReg, ty, visitedNames, blockedNames);
+                    true
+                } else {
+                    let k = adtInstKey(ty);
+                    if (icTypeHasTyVar(ty)) mapInsert(blockedNames, base, true)
+                    else mapInsert(blockedKeys, k, true);
+                    if (!mapContains(visited, k)) {
+                        mapInsert(visited, k, true);
+                        let nextPath = Cons(base, pathAdts);
+                        match mapGet(adtReg, base) {
+                            Some(ainfo) -> {
+                                let targs = extractTypeArgs(ty);
+                                let sub = buildPairMap(ainfo.typeParams, targs);
+                                forEach(ainfo.variants, (vi: VariantInfo) ->
+                                    forEach(vi.fieldTypes, ft ->
+                                        match icApplySubstBounded(ft, sub, budget) {
+                                            Some(instFt) ->
+                                                icCollectBlockedAdtsTransitiveDepth(adtReg, instFt, visited, visitedNames, blockedNames, blockedKeys, nextPath, depth + 1, budget),
+                                            None -> {
+                                                icCollectBlockedNominal(adtReg, ft, visitedNames, blockedNames);
+                                                forEach(targs, ta -> icCollectBlockedNominal(adtReg, ta, visitedNames, blockedNames))
+                                            },
+                                        }
+                                    )
+                                )
+                            },
+                            None -> (),
+                        }
+                    };
+                    false
+                }
+            } else false;
+        if (!handledByNominal) {
+            budget <- @budget - 1;
+            icCollectBlockedAdtsTransitiveDepth(adtReg, b, visited, visitedNames, blockedNames, blockedKeys, pathAdts, depth + 1, budget);
+            icCollectBlockedAdtsTransitiveDepth(adtReg, a, visited, visitedNames, blockedNames, blockedKeys, pathAdts, depth + 1, budget)
+        }
+    },
+    TyTuple(es) -> {
+        budget <- @budget - 1;
+        forEach(es, e -> icCollectBlockedAdtsTransitiveDepth(adtReg, e, visited, visitedNames, blockedNames, blockedKeys, pathAdts, depth + 1, budget))
+    },
+    TyArr(m, ps, r) -> {
+        budget <- @budget - 1;
+        icCollectBlockedAdtsTransitiveDepth(adtReg, m, visited, visitedNames, blockedNames, blockedKeys, pathAdts, depth + 1, budget);
+        forEach(ps, p -> icCollectBlockedAdtsTransitiveDepth(adtReg, p, visited, visitedNames, blockedNames, blockedKeys, pathAdts, depth + 1, budget));
+        icCollectBlockedAdtsTransitiveDepth(adtReg, r, visited, visitedNames, blockedNames, blockedKeys, pathAdts, depth + 1, budget)
+    },
+    _ -> {
+        budget <- @budget - 1
+    },
+}
+
+def icCollectBlockedAdtsTransitive(
+    adtReg: Map String AdtInfo,
+    ty: Type,
+    visited: Map String Bool,
+    visitedNames: Map String Bool,
+    blockedNames: Map String Bool,
+    blockedKeys: Map String Bool
+): Void = icCollectBlockedAdtsTransitiveDepth(adtReg, ty, visited, visitedNames, blockedNames, blockedKeys, Nil, 0, cell 512)
+
+data InlineCellCand {
+    MkInlineCellCand {
+        iccKey: String,
+        iccAdtName: String,
+        iccTypeArgs: List Type,
+        iccFieldElems: List (Option Type),
+        iccDisq: MutArray Bool,
+    },
+}
+
+data IcActiveWatch {
+    WatchPat(String, Int, Cell Bool, Cell Bool),
+    WatchDeferred(
+        String,
+        Int,
+        Cell Int,
+        Cell (List (String, Int)),
+        Cell (Option (String, Int, Int, Int)),
+        Cell Int,
+        Cell Int,
+        Cell Int,
+        Cell Int,
+        Cell Int,
+        Cell Bool
+    ),
+}
+
+data IcWalkCtx {
+    MkIcWalkCtx {
+        icwFnKey: String,
+        icwAdtReg: Map String AdtInfo,
+        icwAllowCellOps: Bool,
+        icwAllowArrayNewZeroed: Bool,
+        icwBlockedVisited: Map String Bool,
+        icwBlockedVisitedNames: Map String Bool,
+        icwBlockedNames: Map String Bool,
+        icwBlockedKeys: Map String Bool,
+        icwCands: Map String InlineCellCand,
+        icwStackCells: Map String Bool,
+        icwBindCounts: Map String Int,
+        icwDfsTime: Cell Int,
+        icwNextSpine: Cell Int,
+        icwActive: Map String IcActiveWatch,
+        icwCandDeferredRev: Cell (List (String, String, String, Int)),
+    },
+}
+
+def icBumpBindCount(counts: Map String Int, name: String): Void = {
+    let prev = match mapGet(counts, name) { Some(n) -> n, None -> 0 };
+    mapInsert(counts, name, prev + 1)
+}
+
+def icCollectTermBindCounts(tm: TaggedTerm, counts: Map String Int): Void = match tm.tnode {
+    TmLit(_) -> (),
+    TmVar(_) -> (),
+    TmGlobalVar(_) -> (),
+    TmTuple(es) -> forEach(es, e -> icCollectTermBindCounts(e, counts)),
+    TmBlock(es) -> forEach(es, e -> icCollectTermBindCounts(e, counts)),
+    TmUn(_, e) -> icCollectTermBindCounts(e, counts),
+    TmBin(_, l, r) -> { icCollectTermBindCounts(l, counts); icCollectTermBindCounts(r, counts) },
+    TmGetTag(e) -> icCollectTermBindCounts(e, counts),
+    TmIf(c, th, el) -> { icCollectTermBindCounts(c, counts); icCollectTermBindCounts(th, counts); icCollectTermBindCounts(el, counts) },
+    TmWhile(c, b) -> { icCollectTermBindCounts(c, counts); icCollectTermBindCounts(b, counts) },
+    TmApplyDir(_, args) -> forEach(args, a -> icCollectTermBindCounts(a, counts)),
+    TmApplyCls(c, args) -> { icCollectTermBindCounts(c, counts); forEach(args, a -> icCollectTermBindCounts(a, counts)) },
+    TmMakeData(_, _, args, _, _) -> forEach(args, a -> icCollectTermBindCounts(a, counts)),
+    TmMakeCls(vd, _, body) -> {
+        icBumpBindCount(counts, vd.vname);
+        icCollectTermBindCounts(body, counts)
+    },
+    TmLet(vd, val, body) -> {
+        icBumpBindCount(counts, vd.vname);
+        icCollectTermBindCounts(val, counts);
+        icCollectTermBindCounts(body, counts)
+    },
+    TmMatch(scrut, arms) -> {
+        icCollectTermBindCounts(scrut, counts);
+        forEach(arms, (arm: CoreArm) -> {
+            forEach(collectPatVarsList(arm.caPat, Nil), vn -> icBumpBindCount(counts, vn));
+            forEach(arm.caGuard, g -> icCollectTermBindCounts(g, counts));
+            icCollectTermBindCounts(arm.caBody, counts)
+        })
+    },
+}
+
+def icIsDupBindName(wctx: IcWalkCtx, vname: String): Bool = match mapGet(wctx.icwBindCounts, vname) {
+    Some(n) -> n > 1,
+    None -> false,
+}
+
+def icIsCellNew(wctx: IcWalkCtx, name: String): Bool =
+    name == "$gs$cellNew" || (wctx.icwAllowCellOps && name == "cellNew")
+
+def icIsCellGet(wctx: IcWalkCtx, name: String): Bool =
+    name == "$gs$cellGet" || (wctx.icwAllowCellOps && name == "cellGet")
+
+def icIsCellSet(wctx: IcWalkCtx, name: String): Bool =
+    name == "$gs$cellSet" || (wctx.icwAllowCellOps && name == "cellSet")
+
+def icIsArrayNewZeroed(wctx: IcWalkCtx, name: String): Bool =
+    wctx.icwAllowArrayNewZeroed
+    && (name == "arrayNewZeroed" || name == "$gs$scope$arrayNewZeroed" || stripRuntimeIntrinsicSuffix(name) == "arrayNewZeroed")
+
+def icEnsureCandidate(wctx: IcWalkCtx, ty: Type): Option InlineCellCand = {
+    let base = inlineTyHeadName(ty);
+    if (base == "" || mapContains(wctx.icwBlockedNames, base)) None
+    else if (icTypeHasTyVar(ty)) {
+        mapInsert(wctx.icwBlockedNames, base, true);
+        None
+    } else {
+        let key = adtInstKey(ty);
+        if (mapContains(wctx.icwBlockedKeys, key)) None
+        else match mapGet(wctx.icwCands, key) {
+            Some(c) -> Some(c),
+            None -> match mapGet(wctx.icwAdtReg, base) {
+                Some(ainfo) if (!ainfo.isCStruct) -> match ainfo.variants {
+                    Cons(vinfo, Nil) -> match vinfo.fieldTypes {
+                        Nil -> { mapInsert(wctx.icwBlockedKeys, key, true); None },
+                        fts -> {
+                            let targs = extractTypeArgs(ty);
+                            let sub = buildPairMap(ainfo.typeParams, targs);
+                            let concreteFts = listMap(fts, ft -> applyExplicitSubst(ft, sub));
+                            let fieldElems = listMap(concreteFts, icCellElemType);
+                            if (!any(fieldElems, opt -> match opt { Some(_) -> true, None -> false })) {
+                                mapInsert(wctx.icwBlockedKeys, key, true);
+                                None
+                            } else {
+                                let cand = MkInlineCellCand {
+                                    iccKey: key,
+                                    iccAdtName: base,
+                                    iccTypeArgs: targs,
+                                    iccFieldElems: fieldElems,
+                                    iccDisq: arrayNew(listLen(fieldElems), false),
+                                };
+                                mapInsert(wctx.icwCands, key, cand);
+                                Some(cand)
+                            }
+                        },
+                    },
+                    _ -> { mapInsert(wctx.icwBlockedKeys, key, true); None },
+                },
+                _ -> { mapInsert(wctx.icwBlockedKeys, key, true); None },
+            },
+        }
+    }
+}
+
+def icDisqualifyField(wctx: IcWalkCtx, adtKey: String, idx: Int): Void =
+    match mapGet(wctx.icwCands, adtKey) {
+        Some(cand) ->
+            if (idx >= 0 && idx < arrayLen(cand.iccDisq)) {
+                arraySet(cand.iccDisq, idx, true)
+            },
+        None -> (),
+    }
+
+def icDisqualifyAllFields(wctx: IcWalkCtx, adtKey: String): Void =
+    match mapGet(wctx.icwCands, adtKey) {
+        Some(cand) -> {
+            let n = arrayLen(cand.iccDisq);
+            let i = cell 0;
+            while (@i < n) {
+                arraySet(cand.iccDisq, @i, true);
+                i <- @i + 1
+            }
+        },
+        None -> (),
+    }
+
+def icMarkVarBad(wctx: IcWalkCtx, vname: String): Void =
+    match mapGet(wctx.icwActive, vname) {
+        Some(WatchPat(_, _, bad, _)) -> bad <- true,
+        Some(WatchDeferred(_, _, _, _, _, _, _, _, _, _, bad)) -> bad <- true,
+        None -> (),
+    }
+
+def icRecordDirectCellUse(wctx: IcWalkCtx, vname: String): Void = {
+    let t = @wctx.icwDfsTime;
+    wctx.icwDfsTime <- t + 1;
+    match mapGet(wctx.icwActive, vname) {
+        Some(WatchPat(_, _, _, _)) -> (),
+        Some(WatchDeferred(_, _, _, _, _, _, directCnt, minT, maxT, _, _)) -> {
+            directCnt <- @directCnt + 1;
+            if (t < @minT) minT <- t;
+            if (t > @maxT) maxT <- t
+        },
+        None -> (),
+    }
+}
+
+def icFreshSpine(wctx: IcWalkCtx): Int = {
+    let s = @wctx.icwNextSpine + 1;
+    wctx.icwNextSpine <- s;
+    s
+}
+
+def icMatchCellProjection(wctx: IcWalkCtx, a0: TaggedTerm): Option (TaggedTerm, String) =
+    match a0.tnode {
+        TmMatch(scrut, Cons(arm, Nil)) -> match arm.caGuard {
+            Some(_) -> None,
+            None -> match (arm.caPat, arm.caBody.tnode) {
+                (PatCtor(_, subPats), TmVar(resId)) -> {
+                    let scrutTy = schemeBody(scrut.tscm);
+                    match icEnsureCandidate(wctx, scrutTy) {
+                        None -> None,
+                        Some(cand) ->
+                            if (listLen(subPats) != listLen(cand.iccFieldElems)) None
+                            else {
+                                let ok = cell true;
+                                let matchCount = cell 0;
+                                let matchIdx = cell (-1);
+                                let curElems = cell cand.iccFieldElems;
+                                let idx = cell 0;
+                                forEach(subPats, sp -> {
+                                    let i = @idx;
+                                    let isCell = match @curElems {
+                                        Cons(Some(_), rest) -> { curElems <- rest; true },
+                                        Cons(None, rest) -> { curElems <- rest; false },
+                                        Nil -> false,
+                                    };
+                                    match sp {
+                                        PatWild -> (),
+                                        PatVar(vn, _) ->
+                                            if (vn == resId) {
+                                                if (!isCell) ok <- false;
+                                                matchCount <- @matchCount + 1;
+                                                matchIdx <- i
+                                            } else if (mapContains(wctx.icwActive, vn)) {
+                                                icMarkVarBad(wctx, vn)
+                                            },
+                                        _ -> ok <- false,
+                                    };
+                                    idx <- i + 1
+                                });
+                                if (@ok && @matchCount == 1 && @matchIdx >= 0) Some((scrut, resId))
+                                else None
+                            },
+                    }
+                },
+                _ -> None,
+            },
+        },
+        _ -> None,
+    }
+
+def icWalkPatAndCollect(
+    wctx: IcWalkCtx,
+    pat: Pattern,
+    patTy: Type,
+    boundRev: Cell (List (String, String, Int, IcActiveWatch, Option IcActiveWatch))
+): Void = match pat {
+    PatWild -> (),
+    PatLit(_) -> (),
+    PatVar(vn, _) ->
+        if (mapContains(wctx.icwActive, vn)) icMarkVarBad(wctx, vn),
+    PatTuple(ps) -> match patTy {
+        TyTuple(es) -> {
+            let curEs = cell es;
+            forEach(ps, p -> match @curEs {
+                Cons(et, rest) -> { curEs <- rest; icWalkPatAndCollect(wctx, p, et, boundRev) },
+                Nil -> (),
+            })
+        },
+        _ -> (),
+    },
+    PatStruct(_, _) -> {
+        let base = inlineTyHeadName(patTy);
+        if (base != "" && mapContains(wctx.icwAdtReg, base)) {
+            if (icTypeHasTyVar(patTy)) mapInsert(wctx.icwBlockedNames, base, true)
+            else mapInsert(wctx.icwBlockedKeys, adtInstKey(patTy), true)
+        }
+    },
+    PatCtor(ctorName, subPats) -> {
+        let base = inlineTyHeadName(patTy);
+        if (base != "" && mapContains(wctx.icwAdtReg, base)) {
+            if (icTypeHasTyVar(patTy)) {
+                mapInsert(wctx.icwBlockedNames, base, true)
+            } else match icEnsureCandidate(wctx, patTy) {
+                Some(cand) -> {
+                    if (listLen(subPats) != listLen(cand.iccFieldElems)) {
+                        icDisqualifyAllFields(wctx, cand.iccKey)
+                    } else {
+                        let ainfoOpt = mapGet(wctx.icwAdtReg, cand.iccAdtName);
+                        let concreteFts = match ainfoOpt {
+                            Some(ai) -> match ai.variants {
+                                Cons(vi, Nil) -> {
+                                    let sub = buildPairMap(ai.typeParams, cand.iccTypeArgs);
+                                    listMap(vi.fieldTypes, ft -> applyExplicitSubst(ft, sub))
+                                },
+                                _ -> Nil,
+                            },
+                            None -> Nil,
+                        };
+                        let curElems = cell cand.iccFieldElems;
+                        let curFts = cell concreteFts;
+                        let idx = cell 0;
+                        forEach(subPats, sp -> {
+                            let i = @idx;
+                            let elemOpt = match @curElems {
+                                Cons(e, rest) -> { curElems <- rest; e },
+                                Nil -> None,
+                            };
+                            let ft = match @curFts {
+                                Cons(f, rest) -> { curFts <- rest; f },
+                                Nil -> TyVoid,
+                            };
+                            match elemOpt {
+                                Some(_) -> match sp {
+                                    PatWild -> (),
+                                    PatVar(vn, _) -> {
+                                        let prevOpt = mapGet(wctx.icwActive, vn);
+                                        match prevOpt {
+                                            Some(_) -> {
+                                                icMarkVarBad(wctx, vn);
+                                                icDisqualifyField(wctx, cand.iccKey, i)
+                                            },
+                                            None -> {
+                                                let w = WatchPat(cand.iccKey, i, cell false, cell false);
+                                                mapInsert(wctx.icwActive, vn, w);
+                                                boundRev <- Cons((vn, cand.iccKey, i, w, None), @boundRev)
+                                            },
+                                        }
+                                    },
+                                    _ -> {
+                                        icDisqualifyField(wctx, cand.iccKey, i);
+                                        icWalkPatAndCollect(wctx, sp, ft, boundRev)
+                                    },
+                                },
+                                None -> icWalkPatAndCollect(wctx, sp, ft, boundRev),
+                            };
+                            idx <- i + 1
+                        })
+                    }
+                },
+                None -> match mapGet(wctx.icwAdtReg, base) {
+                    Some(ai) -> {
+                        let sub = buildPairMap(ai.typeParams, extractTypeArgs(patTy));
+                        forEach(ai.variants, (vi: VariantInfo) ->
+                            if (vi.vname == ctorName) {
+                                let curFts = cell (listMap(vi.fieldTypes, ft -> applyExplicitSubst(ft, sub)));
+                                forEach(subPats, sp -> match @curFts {
+                                    Cons(ft, rest) -> { curFts <- rest; icWalkPatAndCollect(wctx, sp, ft, boundRev) },
+                                    Nil -> (),
+                                })
+                            }
+                        )
+                    },
+                    None -> (),
+                },
+            }
+        }
+    },
+}
+
+def icWalkMakeData(
+    wctx: IcWalkCtx,
+    tm: TaggedTerm,
+    adtName: String,
+    tag: Int,
+    args: List TaggedTerm,
+    curSpine: Int,
+    directVarsOut: Option (Cell (List String))
+): Void = {
+    let adtTy = schemeBody(tm.tscm);
+    match icEnsureCandidate(wctx, adtTy) {
+        None -> {
+            let subSpine = icFreshSpine(wctx);
+            forEach(args, a -> icWalkTerm(wctx, a, subSpine))
+        },
+        Some(cand) -> {
+            if (tag != 0 || listLen(args) != listLen(cand.iccFieldElems)) {
+                icDisqualifyAllFields(wctx, cand.iccKey);
+                let subSpine = icFreshSpine(wctx);
+                forEach(args, a -> icWalkTerm(wctx, a, subSpine))
+            } else {
+                let curElems = cell cand.iccFieldElems;
+                let idx = cell 0;
+                forEach(args, (arg: TaggedTerm) -> {
+                    let i = @idx;
+                    let elemOpt = match @curElems {
+                        Cons(e, rest) -> { curElems <- rest; e },
+                        Nil -> None,
+                    };
+                    match elemOpt {
+                        Some(_) -> match arg.tnode {
+                            TmApplyDir(fvd, Cons(initTm, Nil)) if (icIsCellNew(wctx, fvd.vname)) -> {
+                                let subSpine = icFreshSpine(wctx);
+                                icWalkTerm(wctx, initTm, subSpine)
+                            },
+                            TmVar(vn) -> match mapGet(wctx.icwActive, vn) {
+                                Some(WatchDeferred(_, _, makeCnt, allPairs, firstMake, _, _, _, _, _, _)) -> {
+                                    makeCnt <- @makeCnt + 1;
+                                    allPairs <- Cons((cand.iccKey, i), @allPairs);
+                                    let t = @wctx.icwDfsTime;
+                                    wctx.icwDfsTime <- t + 1;
+                                    match @firstMake {
+                                        None -> firstMake <- Some((cand.iccKey, i, curSpine, t)),
+                                        Some(_) -> (),
+                                    };
+                                    match directVarsOut {
+                                        Some(outRev) -> outRev <- Cons(vn, @outRev),
+                                        None -> (),
+                                    }
+                                },
+                                Some(WatchPat(_, _, _, hasMake)) -> {
+                                    hasMake <- true;
+                                    icDisqualifyField(wctx, cand.iccKey, i)
+                                },
+                                None -> icDisqualifyField(wctx, cand.iccKey, i),
+                            },
+                            _ -> {
+                                icDisqualifyField(wctx, cand.iccKey, i);
+                                let subSpine = icFreshSpine(wctx);
+                                icWalkTerm(wctx, arg, subSpine)
+                            },
+                        },
+                        None -> {
+                            let subSpine = icFreshSpine(wctx);
+                            icWalkTerm(wctx, arg, subSpine)
+                        },
+                    };
+                    idx <- i + 1
+                })
+            }
+        },
+    }
+}
+
+def icWalkTerm(wctx: IcWalkCtx, tm: TaggedTerm, curSpine: Int): Void = {
+    let t = @wctx.icwDfsTime;
+    wctx.icwDfsTime <- t + 1;
+    match tm.tnode {
+        TmVar(vn) -> icMarkVarBad(wctx, vn),
+        TmLit(_) -> (),
+        TmGlobalVar(_) -> (),
+        TmTuple(es) -> {
+            let subSpine = icFreshSpine(wctx);
+            forEach(es, e -> icWalkTerm(wctx, e, subSpine))
+        },
+        TmBlock(items) ->
+            forEach(items, it -> icWalkTerm(wctx, it, curSpine)),
+        TmUn(_, e) -> {
+            let subSpine = icFreshSpine(wctx);
+            icWalkTerm(wctx, e, subSpine)
+        },
+        TmBin(_, l, r) -> {
+            let subSpine = icFreshSpine(wctx);
+            icWalkTerm(wctx, l, subSpine);
+            icWalkTerm(wctx, r, subSpine)
+        },
+        TmGetTag(e) -> {
+            let subSpine = icFreshSpine(wctx);
+            icWalkTerm(wctx, e, subSpine)
+        },
+        TmIf(c, th, el) -> {
+            let subSpineC = icFreshSpine(wctx);
+            icWalkTerm(wctx, c, subSpineC);
+            let subSpineT = icFreshSpine(wctx);
+            icWalkTerm(wctx, th, subSpineT);
+            let subSpineE = icFreshSpine(wctx);
+            icWalkTerm(wctx, el, subSpineE)
+        },
+        TmWhile(c, b) -> {
+            let subSpineC = icFreshSpine(wctx);
+            icWalkTerm(wctx, c, subSpineC);
+            let subSpineB = icFreshSpine(wctx);
+            icWalkTerm(wctx, b, subSpineB)
+        },
+        TmApplyCls(c, args) -> {
+            let subSpine = icFreshSpine(wctx);
+            icWalkTerm(wctx, c, subSpine);
+            forEach(args, a -> icWalkTerm(wctx, a, subSpine))
+        },
+        TmMakeCls(vd, cls, body) -> {
+            let shadowedOuter = mapGet(wctx.icwActive, vd.vname);
+            match shadowedOuter {
+                Some(_) -> {
+                    icMarkVarBad(wctx, vd.vname);
+                    let _ = mapRemove(wctx.icwActive, vd.vname);
+                    ()
+                },
+                None -> (),
+            };
+            forEach(cls.clsFvs, fv -> icMarkVarBad(wctx, fv));
+            let subSpine = icFreshSpine(wctx);
+            icWalkTerm(wctx, body, subSpine);
+            match shadowedOuter {
+                Some(ow) -> mapInsert(wctx.icwActive, vd.vname, ow),
+                None -> (),
+            }
+        },
+        TmApplyDir(vd, args) ->
+            if (icIsCellGet(wctx, vd.vname)) {
+                match args {
+                    Cons(a0, Nil) -> match a0.tnode {
+                        TmVar(vn) -> icRecordDirectCellUse(wctx, vn),
+                        _ -> match icMatchCellProjection(wctx, a0) {
+                            Some((scrut, _)) -> {
+                                let subSpine = icFreshSpine(wctx);
+                                icWalkTerm(wctx, scrut, subSpine)
+                            },
+                            None -> {
+                                let subSpine = icFreshSpine(wctx);
+                                icWalkTerm(wctx, a0, subSpine)
+                            },
+                        },
+                    },
+                    _ -> {
+                        let subSpine = icFreshSpine(wctx);
+                        forEach(args, a -> icWalkTerm(wctx, a, subSpine))
+                    },
+                }
+            } else if (icIsCellSet(wctx, vd.vname)) {
+                match args {
+                    Cons(a0, Cons(a1, Nil)) -> {
+                        match a0.tnode {
+                            TmVar(vn) -> icRecordDirectCellUse(wctx, vn),
+                            _ -> match icMatchCellProjection(wctx, a0) {
+                                Some((scrut, _)) -> {
+                                    let subSpine = icFreshSpine(wctx);
+                                    icWalkTerm(wctx, scrut, subSpine)
+                                },
+                                None -> {
+                                    let subSpine = icFreshSpine(wctx);
+                                    icWalkTerm(wctx, a0, subSpine)
+                                },
+                            },
+                        };
+                        let valSpine = icFreshSpine(wctx);
+                        icWalkTerm(wctx, a1, valSpine)
+                    },
+                    _ -> {
+                        let subSpine = icFreshSpine(wctx);
+                        forEach(args, a -> icWalkTerm(wctx, a, subSpine))
+                    },
+                }
+            } else {
+                if (icIsArrayNewZeroed(wctx, vd.vname)) {
+                    match schemeBody(tm.tscm) {
+                        TyComp(_, elemTy) ->
+                            icCollectBlockedAdtsTransitive(wctx.icwAdtReg, elemTy, wctx.icwBlockedVisited, wctx.icwBlockedVisitedNames, wctx.icwBlockedNames, wctx.icwBlockedKeys),
+                        _ -> (),
+                    }
+                };
+                let subSpine = icFreshSpine(wctx);
+                forEach(args, a -> icWalkTerm(wctx, a, subSpine))
+            },
+        TmMakeData(adtName, tag, args, _, _) ->
+            icWalkMakeData(wctx, tm, adtName, tag, args, curSpine, None),
+        TmLet(vd, val, body) -> {
+            let isCellNewBind = match val.tnode {
+                TmApplyDir(fvd, Cons(_, Nil)) -> icIsCellNew(wctx, fvd.vname),
+                _ -> false,
+            };
+            if (isCellNewBind && !icIsDupBindName(wctx, vd.vname)) {
+                match val.tnode {
+                    TmApplyDir(_, Cons(initTm, Nil)) -> {
+                        let initSpine = icFreshSpine(wctx);
+                        icWalkTerm(wctx, initTm, initSpine)
+                    },
+                    _ -> (),
+                };
+                let shadowedOuter = mapGet(wctx.icwActive, vd.vname);
+                match shadowedOuter {
+                    Some(_) -> icMarkVarBad(wctx, vd.vname),
+                    None -> (),
+                };
+                let w = WatchDeferred(
+                    vd.vname, curSpine, cell 0, cell Nil, cell None,
+                    cell (-1), cell 0, cell 2147483647, cell (-1), cell (-1), cell false
+                );
+                mapInsert(wctx.icwActive, vd.vname, w);
+                icWalkTerm(wctx, body, curSpine);
+                let _ = mapRemove(wctx.icwActive, vd.vname);
+                match shadowedOuter {
+                    Some(ow) -> mapInsert(wctx.icwActive, vd.vname, ow),
+                    None -> (),
+                };
+                match w {
+                    WatchDeferred(_, cSpine, makeCnt, allPairs, firstMake, makeExitT, directCnt, minT, maxT, rEnter, bad) -> {
+                        let rExit = match w {
+                            WatchDeferred(_, _, _, _, _, _, _, _, _, _, _) -> 0,
+                            _ -> 0,
+                        };
+                        let _ = rExit;
+                        if (@makeCnt > 0) {
+                            let ok = match @firstMake {
+                                Some((adtKey, fieldIdx, makeSpine, makeTmExit)) ->
+                                    !@bad
+                                    && @makeCnt == 1
+                                    && cSpine == makeSpine
+                                    && (@directCnt == 0
+                                        || (@rEnter >= 0
+                                            && @minT > makeTmExit
+                                            && @rEnter <= @minT
+                                            && @maxT <= @makeExitT)),
+                                None -> false,
+                            };
+                            if (ok) {
+                                match @firstMake {
+                                    Some((adtKey, fieldIdx, _, _)) ->
+                                        if (!mapContains(wctx.icwStackCells, vd.vname)) {
+                                            wctx.icwCandDeferredRev <- Cons((wctx.icwFnKey, vd.vname, adtKey, fieldIdx), @wctx.icwCandDeferredRev)
+                                        },
+                                    None -> (),
+                                }
+                            } else {
+                                forEach(@allPairs, pair -> {
+                                    let (ak, fi) = pair;
+                                    icDisqualifyField(wctx, ak, fi)
+                                })
+                            }
+                        }
+                    },
+                    _ -> (),
+                }
+            } else {
+                let patAliasOpt = match val.tnode {
+                    TmVar(srcVn) -> match mapGet(wctx.icwActive, srcVn) {
+                        Some(WatchPat(ak, fi, bad, hasMake)) -> Some(WatchPat(ak, fi, bad, hasMake)),
+                        _ -> None,
+                    },
+                    _ -> None,
+                };
+                match patAliasOpt {
+                    Some(aliasWatch) -> {
+                        let shadowedOuter = mapGet(wctx.icwActive, vd.vname);
+                        match shadowedOuter {
+                            Some(_) -> icMarkVarBad(wctx, vd.vname),
+                            None -> (),
+                        };
+                        mapInsert(wctx.icwActive, vd.vname, aliasWatch);
+                        icWalkTerm(wctx, body, curSpine);
+                        let _ = mapRemove(wctx.icwActive, vd.vname);
+                        match shadowedOuter {
+                            Some(ow) -> mapInsert(wctx.icwActive, vd.vname, ow),
+                            None -> (),
+                        }
+                    },
+                    None -> {
+                        let directMakeVarsRev: Cell (List String) = cell Nil;
+                        match val.tnode {
+                            TmMakeData(adtName, tag, args, _, _) ->
+                                icWalkMakeData(wctx, val, adtName, tag, args, curSpine, Some(directMakeVarsRev)),
+                            _ -> {
+                                let valSpine = icFreshSpine(wctx);
+                                icWalkTerm(wctx, val, valSpine)
+                            },
+                        };
+                        let rEnter = @wctx.icwDfsTime;
+                        wctx.icwDfsTime <- rEnter + 1;
+                        let shadowedOuter = mapGet(wctx.icwActive, vd.vname);
+                        match shadowedOuter {
+                            Some(_) -> {
+                                icMarkVarBad(wctx, vd.vname);
+                                let _ = mapRemove(wctx.icwActive, vd.vname);
+                                ()
+                            },
+                            None -> (),
+                        };
+                        icWalkTerm(wctx, body, curSpine);
+                        let rExit = @wctx.icwDfsTime;
+                        wctx.icwDfsTime <- rExit + 1;
+                        match shadowedOuter {
+                            Some(ow) -> mapInsert(wctx.icwActive, vd.vname, ow),
+                            None -> (),
+                        };
+                        forEach(@directMakeVarsRev, mv -> match mapGet(wctx.icwActive, mv) {
+                            Some(WatchDeferred(_, _, _, _, _, rExitCell, _, _, _, rEnterCell, _)) ->
+                                if (@rEnterCell < 0) {
+                                    rEnterCell <- rEnter;
+                                    rExitCell <- rExit
+                                },
+                            _ -> (),
+                        })
+                    },
+                }
+            }
+        },
+        TmMatch(scrut, arms) -> {
+            let scrutSpine = icFreshSpine(wctx);
+            icWalkTerm(wctx, scrut, scrutSpine);
+            let scrutTy = schemeBody(scrut.tscm);
+            forEach(arms, (arm: CoreArm) -> {
+                let boundRev = cell Nil;
+                icWalkPatAndCollect(wctx, arm.caPat, scrutTy, boundRev);
+                let armSpine = icFreshSpine(wctx);
+                forEach(arm.caGuard, g -> icWalkTerm(wctx, g, armSpine));
+                icWalkTerm(wctx, arm.caBody, armSpine);
+                forEach(@boundRev, entry -> {
+                    let (vn, ak, fi, w, _) = entry;
+                    let _ = mapRemove(wctx.icwActive, vn);
+                    match w {
+                        WatchPat(_, _, bad, hasMake) ->
+                            if (@bad || @hasMake) icDisqualifyField(wctx, ak, fi),
+                        _ -> (),
+                    }
+                })
+            })
+        },
+    }
+}
+
+pub def computeInlineCellPlan(prog: CoreProgram): InlineCellPlan = {
+    let allowCellOps =
+        !isShadowedBuiltin("cellNew", prog.coreFns, prog.coreExterns)
+        && !isShadowedBuiltin("cellGet", prog.coreFns, prog.coreExterns)
+        && !isShadowedBuiltin("cellSet", prog.coreFns, prog.coreExterns);
+    if (!allowCellOps) emptyInlineCellPlan()
+    else {
+        let allowArrayNewZeroed = !isShadowedBuiltin("arrayNewZeroed", prog.coreFns, prog.coreExterns);
+        let blockedVisited: Map String Bool = mapNew();
+        let blockedVisitedNames: Map String Bool = mapNew();
+        let blockedNames: Map String Bool = mapNew();
+        let blockedKeys: Map String Bool = mapNew();
+        forEach(prog.coreExternNames, en ->
+            forEach(mapGet(prog.coreExterns, en), (ex: ExternDef) -> {
+                let baseExt = stripRuntimeIntrinsicSuffix(en);
+                if (baseExt != "panic" && ex.extLink != "panic" && ex.extLink != "sdr_panic" && ex.extLink != "sdr_panic_len") {
+                    icCollectBlockedAdtsTransitive(prog.coreAdtReg, ex.extTy, blockedVisited, blockedVisitedNames, blockedNames, blockedKeys)
+                }
+            })
+        );
+        forEach(prog.coreCExports, entry -> {
+            let (fnm, _) = entry;
+            forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) ->
+                icCollectBlockedAdtsTransitive(prog.coreAdtReg, schemeBody(fd.fnScm), blockedVisited, blockedVisitedNames, blockedNames, blockedKeys)
+            )
+        });
+        forEach(vecToList(mapKeys(prog.coreEscape.escRegionScopes)), fnm ->
+            forEach(mapGet(prog.coreEscape.escRegionScopes, fnm), scopes ->
+                forEach(scopes, entry -> {
+                    let (_, sr) = entry;
+                    icCollectBlockedAdtsTransitive(prog.coreAdtReg, sr.srFamily, blockedVisited, blockedVisitedNames, blockedNames, blockedKeys)
+                })
+            )
+        );
+        forEach(vecToList(mapKeys(prog.coreEscape.escRegionCallees)), fnm ->
+            forEach(mapGet(prog.coreEscape.escRegionCallees, fnm), (sr: ScopeRegion) ->
+                icCollectBlockedAdtsTransitive(prog.coreAdtReg, sr.srFamily, blockedVisited, blockedVisitedNames, blockedNames, blockedKeys)
+            )
+        );
+        let cands: Map String InlineCellCand = mapNew();
+        let candDeferredRev: Cell (List (String, String, String, Int)) = cell Nil;
+        let runWalk = (fnKey: String, stackCells: Map String Bool, bindCounts: Map String Int, tm: TaggedTerm) -> {
+            let wctx = MkIcWalkCtx {
+                icwFnKey: fnKey,
+                icwAdtReg: prog.coreAdtReg,
+                icwAllowCellOps: allowCellOps,
+                icwAllowArrayNewZeroed: allowArrayNewZeroed,
+                icwBlockedVisited: blockedVisited,
+                icwBlockedVisitedNames: blockedVisitedNames,
+                icwBlockedNames: blockedNames,
+                icwBlockedKeys: blockedKeys,
+                icwCands: cands,
+                icwStackCells: stackCells,
+                icwBindCounts: bindCounts,
+                icwDfsTime: cell 1,
+                icwNextSpine: cell 0,
+                icwActive: mapNew(),
+                icwCandDeferredRev: candDeferredRev,
+            };
+            icWalkTerm(wctx, tm, 0)
+        };
+        forEach(prog.coreFnNames, fnm ->
+            forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
+                let stackCells = match mapGet(prog.coreEscape.escContainerPlans, fnm) {
+                    Some(cp) -> match cp.cpGroups {
+                        Nil -> mapNew(),
+                        _ -> cp.cpStackCells,
+                    },
+                    None -> mapNew(),
+                };
+                let bindCounts: Map String Int = mapNew();
+                forEach(fd.fnParams, (p: VarDecl) -> icBumpBindCount(bindCounts, p.vname));
+                forEach(fd.fnFvs, (fv: VarDecl) -> icBumpBindCount(bindCounts, fv.vname));
+                icCollectTermBindCounts(fd.fnBody, bindCounts);
+                runWalk(fnm, stackCells, bindCounts, fd.fnBody)
+            })
+        );
+        forEach(prog.coreGlobals, (g: GlobalValDef) -> {
+            let bindCounts: Map String Int = mapNew();
+            icCollectTermBindCounts(g.gvInit, bindCounts);
+            runWalk("$global:" + g.gvName, mapNew(), bindCounts, g.gvInit)
+        });
+        let specs: Map String InlineCellAdtSpec = mapNew();
+        forEach(vecToList(mapKeys(cands)), key ->
+            forEach(mapGet(cands, key), (cand: InlineCellCand) ->
+                if (!mapContains(blockedNames, cand.iccAdtName) && !mapContains(blockedKeys, cand.iccKey)) {
+                    let finalElemsRev = cell Nil;
+                    let hasAny = cell false;
+                    let idx = cell 0;
+                    forEach(cand.iccFieldElems, elemOpt -> {
+                        let i = @idx;
+                        let kept = match elemOpt {
+                            Some(et) if (!arrayGet(cand.iccDisq, i)) -> {
+                                hasAny <- true;
+                                Some(et)
+                            },
+                            _ -> None,
+                        };
+                        finalElemsRev <- Cons(kept, @finalElemsRev);
+                        idx <- i + 1
+                    });
+                    if (@hasAny) {
+                        mapInsert(specs, key, MkInlineCellAdtSpec {
+                            icaKey: cand.iccKey,
+                            icaAdtName: cand.iccAdtName,
+                            icaTypeArgs: cand.iccTypeArgs,
+                            icaFieldElems: listRev(@finalElemsRev),
+                        })
+                    }
+                }
+            )
+        );
+        let deferredMap: Map String (Map String Bool) = mapNew();
+        forEach(@candDeferredRev, entry -> {
+            let (fnKey, vname, adtKey, fieldIdx) = entry;
+            match mapGet(specs, adtKey) {
+                Some(spec) -> {
+                    let cur = cell spec.icaFieldElems;
+                    let i = cell 0;
+                    let isFlattened = cell false;
+                    while (@i <= fieldIdx) {
+                        match @cur {
+                            Cons(opt, rest) -> {
+                                if (@i == fieldIdx) {
+                                    match opt { Some(_) -> isFlattened <- true, None -> () }
+                                };
+                                cur <- rest
+                            },
+                            Nil -> (),
+                        };
+                        i <- @i + 1
+                    };
+                    if (@isFlattened) {
+                        let fnSet = match mapGet(deferredMap, fnKey) {
+                            Some(m) -> m,
+                            None -> {
+                                let m = mapNew();
+                                mapInsert(deferredMap, fnKey, m);
+                                m
+                            },
+                        };
+                        mapInsert(fnSet, vname, true)
+                    }
+                },
+                None -> (),
+            }
+        });
+        MkInlineCellPlan { icpSpecs: specs, icpDeferredCells: deferredMap }
     }
 }

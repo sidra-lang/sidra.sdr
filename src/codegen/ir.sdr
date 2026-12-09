@@ -32,7 +32,7 @@ use core.{
     ContainerGroup, ContainerCell, ContainerPlan, ScopeRegion, RegionVariantLayout, regionScopeNamed,
     isPureScalarAssumeTermCore
 }
-use core.escape.{EscapeTable, lookupParamEscapeRank}
+use core.escape.{EscapeTable, lookupParamEscapeRank, InlineCellAdtSpec, InlineCellPlan, emptyInlineCellPlan, adtInstKey}
 use codegen.shared.{
     strLastIndexOfByte, floatToHex16, assocLookup, eachListIndexed, isVoidTy, tyConName,
     parseSimdShape, parseCArrayType
@@ -221,6 +221,7 @@ pub def gActiveAdtReg: Cell (Map String AdtInfo) = cell (mapNew())
 pub def gActiveEscape: Cell (Option EscapeInfo) = cell None
 pub def gActivePtrSize: Cell Int = cell 8
 pub def gUnboxMemo: Cell (Map String (Option UnboxedAdtSpec)) = cell (mapNew())
+pub def gActiveInlineCellSpecs: Cell (Map String InlineCellAdtSpec) = cell (mapNew())
 
 def typeHasTyVar(ty: Type): Bool = match ty {
     TyVar(_) -> true,
@@ -231,14 +232,38 @@ def typeHasTyVar(ty: Type): Bool = match ty {
     _ -> false,
 }
 
-def unboxTypeKey(ty: Type): String = match ty {
-    TyVoid -> "$V",
-    TyVar(v) -> "?" + v,
-    TyFresh(slot) -> "?" + freshSlotName(slot),
-    TyCon(n) -> n,
-    TyComp(b, a) -> "(" + unboxTypeKey(b) + " " + unboxTypeKey(a) + ")",
-    TyTuple(es) -> "{" + strJoin(listMap(es, unboxTypeKey), ",") + "}",
-    TyArr(_, _, _) -> "$Fn",
+def unboxTypeKey(ty: Type): String = adtInstKey(ty)
+
+pub def lookupInlineCellAdtSpec(ty: Type): Option InlineCellAdtSpec =
+    if (mapLen(@gActiveInlineCellSpecs) == 0 || !isAdtSidraType(ty) || typeHasTyVar(ty)) None
+    else mapGet(@gActiveInlineCellSpecs, adtInstKey(ty))
+
+pub def isInlineCellAdt(ty: Type): Bool = match lookupInlineCellAdtSpec(ty) {
+    Some(_) -> true,
+    None -> false,
+}
+
+pub def effectiveAdtFieldTypes(adtTy: Type, concreteFields: List Type): List Type =
+    match lookupInlineCellAdtSpec(adtTy) {
+        None -> concreteFields,
+        Some(spec) -> {
+            let curElems = cell spec.icaFieldElems;
+            let rev = cell Nil;
+            forEach(concreteFields, ft -> {
+                let eff = match @curElems {
+                    Cons(Some(et), rest) -> { curElems <- rest; et },
+                    Cons(None, rest) -> { curElems <- rest; ft },
+                    Nil -> ft,
+                };
+                rev <- Cons(eff, @rev)
+            });
+            listRev(@rev)
+        },
+    }
+
+pub def inlineCellAdtHasScanned(ty: Type): Bool = match lookupInlineCellAdtSpec(ty) {
+    None -> false,
+    Some(spec) -> any(spec.icaFieldElems, opt -> match opt { Some(et) -> !isNoscanElemType(et), None -> false }),
 }
 
 pub def findUnboxedVariant(vs: List UnboxedVariantSlice, tag: Int): Option UnboxedVariantSlice =
@@ -382,7 +407,7 @@ def unboxedAdtSpecRec(ty: Type, visiting: List String): Option UnboxedAdtSpec =
                         _ -> ("", Nil),
                     };
                     let res =
-                        if (strLen(adtName) == 0 || isInlineCycleAdt(esc, adtName)) None
+                        if (strLen(adtName) == 0 || isInlineCycleAdt(esc, adtName) || isInlineCellAdt(ty)) None
                         else match mapGet(adtReg, adtName) {
                             None -> None,
                             Some(ainfo) -> match ainfo.variants {
@@ -644,7 +669,7 @@ def boxedAdtTag0Fields(ty: Type): Option (List Type) =
                         Some(esc) ->
                             if (isRecursiveAdt(esc, adtName)) None
                             else {
-                                let instFts = substTypeList(fts, buildPairMap(ainfo.typeParams, extractTypeArgs(ty)));
+                                let instFts = effectiveAdtFieldTypes(ty, substTypeList(fts, buildPairMap(ainfo.typeParams, extractTypeArgs(ty))));
                                 if (any(instFts, typeHasTyVar)) None
                                 else Some(instFts)
                             },
@@ -1339,6 +1364,7 @@ pub def initCodegenLayoutContext(prog: CoreProgram): Void = {
     gActiveAdtReg <- prog.coreAdtReg;
     gActiveEscape <- Some(prog.coreEscape);
     gActivePtrSize <- 8;
+    gActiveInlineCellSpecs <- mapNew();
     gUnboxMemo <- mapNew()
 }
 
@@ -1413,13 +1439,14 @@ def getAdtStorageLayout(adtReg: Map String AdtInfo, adtName: String, typeArgs: L
         None -> ("{ i32 }", 4, 1),
         Some(ainfo) -> {
             let sub = buildPairMap(ainfo.typeParams, typeArgs);
+            let adtTy = applyTypeArgs(TyCon(adtName), typeArgs);
             let maxBytes = cell 0;
             let maxAlign = cell 1;
             forEach(ainfo.variants, (vi: VariantInfo) -> {
                 match vi.fieldTypes {
                     Nil -> (),
                     fts -> {
-                        let instTys = substTypeList(fts, sub);
+                        let instTys = effectiveAdtFieldTypes(adtTy, substTypeList(fts, sub));
                         let (sz, al) = structSizeAndAlignFor(instTys, ptrSize);
                         if (sz > @maxBytes) maxBytes <- sz;
                         if (al > @maxAlign) maxAlign <- al
@@ -1443,6 +1470,29 @@ def getAdtStorageLayout(adtReg: Map String AdtInfo, adtName: String, typeArgs: L
 pub def getAdtStorageTypeAndSize(adtReg: Map String AdtInfo, adtName: String, typeArgs: List Type, ptrSize: Int): (String, Int) = {
     let (st, sz, _) = getAdtStorageLayout(adtReg, adtName, typeArgs, ptrSize);
     (st, sz)
+}
+
+pub def computeInlineAdtPayloadLayout(
+    adtReg: Map String AdtInfo,
+    adtTy: Type,
+    adtName: String,
+    typeArgs: List Type,
+    ptrSize: Int
+): (String, Int, List Type, String) = {
+    let (adtStorageTy, adtByteSz) = getAdtStorageTypeAndSize(adtReg, adtName, typeArgs, ptrSize);
+    let concreteFields = match mapGet(adtReg, adtName) {
+        Some(ainfo) -> match ainfo.variants {
+            Cons(vi, _) -> {
+                let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                substTypeList(vi.fieldTypes, sub)
+            },
+            Nil -> Nil,
+        },
+        None -> Nil,
+    };
+    let effFieldTys = effectiveAdtFieldTypes(adtTy, concreteFields);
+    let payloadStructTy = formatLlvmStructType(mapValLlvmTypes(effFieldTys));
+    (adtStorageTy, adtByteSz, effFieldTys, payloadStructTy)
 }
 
 // A direct recursive field has the layout of a pointer but is visited by
@@ -1508,9 +1558,17 @@ pub def optimizeNativeScopeRegions(prog: CoreProgram): CoreProgram = {
 // Module & Function IR Builder Contexts
 // ============================================================================
 
-pub data VarSlot {
-    MkVarSlot { vsPtr: String, vsLlvmTy: String, vsSidraTy: Type, vsOwnedFlag: Option String, vsIsSsa: Bool },
+pub data InlineCellSlot {
+    DeferredInlineCell(String, Type),
+    ActiveInlineCell(String, String, Type, Bool),
 }
+
+pub data VarSlot {
+    MkVarSlot { vsPtr: String, vsLlvmTy: String, vsSidraTy: Type, vsOwnedFlag: Option String, vsIsSsa: Bool, vsInlineCell: Option InlineCellSlot },
+}
+
+pub def plainVarSlot(ptr: String, llvmTy: String, sidraTy: Type, ownedFlag: Option String, isSsa: Bool): VarSlot =
+    MkVarSlot { vsPtr: ptr, vsLlvmTy: llvmTy, vsSidraTy: sidraTy, vsOwnedFlag: ownedFlag, vsIsSsa: isSsa, vsInlineCell: None }
 
 pub data BasicBlockBuf {
     MkBlockBuf { bbLabel: String, bbInstrs: Bytes, bbTerm: Cell Bool },
@@ -1574,6 +1632,8 @@ pub data FnEmitCtx {
         fcSharedMatchFailBlk: Cell Int,
         fcSatTarget: Cell (Option SatCallTarget),
         fcPostContNeed: Cell Bool,
+        fcDeferredScopeKey: Cell String,
+        fcPendingInlineHost: Cell (Option (String, Bool, List (Int, String, Type))),
     },
 }
 
@@ -1657,6 +1717,7 @@ pub data ModEmitCtx {
         mcInterprocEffects: Cell (Option (Map String Int)),
         mcCyclicScc: Cell (Map String Int),
         mcClsThunks: Cell (List (String, String, String, String)),
+        mcInlineCellPlan: InlineCellPlan,
     },
 }
 
@@ -1769,7 +1830,7 @@ def classifyX64Eightbyte(leaves: List (Int, Int, String), ebStart: Int, totalSz:
 
 def unwrapTransparentStep(ty: Type): Option Type = {
     let base = tyConName(ty);
-    if (strLen(base) == 0) None
+    if (strLen(base) == 0 || isInlineCellAdt(ty)) None
     else match mapGet(@gActiveAdtReg, base) {
         Some(ai) if (!ai.isCStruct) -> match ai.variants {
             Cons(vi, Nil) -> match vi.fieldTypes {
@@ -2553,7 +2614,7 @@ def boxedAdtMinDerefSize(mctx: ModEmitCtx, ty: Type): Option Int =
                                 let vMin = match vi.fieldTypes {
                                     Nil -> 4,
                                     fts -> {
-                                        let instFts = substTypeList(fts, sub);
+                                        let instFts = effectiveAdtFieldTypes(ty, substTypeList(fts, sub));
                                         let (vSz, vAlign) = structSizeAndAlignFor(instFts, mctx.mcPtrSize);
                                         if (isSingle) vSz
                                         else (if (ma >= 8 && vAlign < 8) 8 else 4) + vSz
@@ -3327,6 +3388,8 @@ def buildFnEmitCtx(
         fcSharedMatchFailBlk: cell (-1),
         fcSatTarget: cell None,
         fcPostContNeed: cell true,
+        fcDeferredScopeKey: cell fnName,
+        fcPendingInlineHost: cell None,
     }
 }
 
@@ -4193,6 +4256,47 @@ pub def finalOwnedSlot(fctx: FnEmitCtx, binding: String): Option (String, Type) 
     let slot = containerSlot(fctx, Some(field.ccName))?;
     Some((slot, field.ccPayloadTy))
 }
+
+pub def isContainerOwnerBinding(fctx: FnEmitCtx, bindingOpt: Option String): Bool =
+    match (@fctx.fcContainerPlan, bindingOpt) {
+        (Some(plan), Some(bname)) -> any(plan.cpGroups, (g: ContainerGroup) -> g.cgOwner == bname),
+        _ -> false,
+    }
+
+pub def isContainerBorrowedScrut(fctx: FnEmitCtx, mctx: ModEmitCtx, scrut: TaggedTerm): Bool =
+    match (@fctx.fcContainerPlan, scrut.tnode) {
+        (Some(plan), TmVar(sname)) ->
+            any(plan.cpGroups, (g: ContainerGroup) -> g.cgOwner == sname)
+            || match plan.cpBorrowParam {
+                Some(pIdx) -> match mapGet(mctx.mcFns, fctx.fcName) {
+                    Some(fd) -> {
+                        let cur = cell fd.fnParams;
+                        let idx = cell 0;
+                        let matched = cell false;
+                        while (@idx <= pIdx && !@matched) {
+                            match @cur {
+                                Cons(pvd, rest) -> {
+                                    if (@idx == pIdx && pvd.vname == sname) matched <- true;
+                                    cur <- rest
+                                },
+                                Nil -> (),
+                            };
+                            idx <- @idx + 1
+                        };
+                        @matched
+                    },
+                    None -> false,
+                },
+                None -> false,
+            },
+        _ -> false,
+    }
+
+pub def isDeferredInlineCell(mctx: ModEmitCtx, fctx: FnEmitCtx, varName: String): Bool =
+    match mapGet(mctx.mcInlineCellPlan.icpDeferredCells, @fctx.fcDeferredScopeKey) {
+        Some(vars) -> mapContains(vars, varName),
+        None -> false,
+    }
 
 def emitScopeSlot(fctx: FnEmitCtx, capacity: Int): String = {
     // Word storage keeps scalar arrays 8-byte aligned.
