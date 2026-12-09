@@ -852,4 +852,39 @@ PYEOF
 "$ABS_SIDRA_BIN" -O2 --no-cache -o "$TMP_DIR/p87_shadow$EXE_EXT" "$TMP_DIR/p87_shadow.sdr"
 assert_eq "p87_shadow_cell_builtins" "1:init|99:next|99:next" "$("$TMP_DIR/p87_shadow$EXE_EXT")"
 
+# 4g (Round 2 P1): Deeply nested if/match (128 levels) compiles linearly with bounded fcReuseConsumedBudget
+"$PYTHON" - "$TMP_DIR/p87_deep_if.sdr" << 'PYEOF'
+import sys
+lines = [
+    "use std.str.intToStr",
+    "data BigState { bsA: Int, bsB: Int, bsC: Int, bsD: Int, bsE: Int, bsF: Int, bsG: Int, bsH: Int, bsTag: String }",
+    "def deepIf(k: Int, st0: BigState): Int = {",
+]
+for i in range(128):
+    pad = "    " * (i + 1)
+    lines.append(f"{pad}let x{i} = if (((k + {i}) & 1) == 0) BigState {{ bsA: k + {i}, bsB: st0.bsB, bsC: 3, bsD: 4, bsE: 5, bsF: 6, bsG: 7, bsH: 8, bsTag: \"a\" }} else BigState {{ bsA: k + {i} + 1, bsB: st0.bsB, bsC: 3, bsD: 4, bsE: 5, bsF: 6, bsG: 7, bsH: 8, bsTag: \"b\" }};")
+    lines.append(f"{pad}let y{i} = match x{i} {{ BigState {{ bsA: a, bsB: b, bsC: c, bsD: d, bsE: e, bsF: f, bsG: g, bsH: h, bsTag: t }} -> BigState {{ bsA: a + 1, bsB: b, bsC: c, bsD: d, bsE: e, bsF: f, bsG: g, bsH: h, bsTag: t }} }};")
+    lines.append(f"{pad}if (((k ^ {i}) & 1) == 0) {{")
+pad = "    " * 129
+lines.append(f"{pad}y127.bsA")
+for i in reversed(range(128)):
+    pad = "    " * (i + 1)
+    lines.append(f"{pad}}} else {{")
+    lines.append(f"{pad}    y{i}.bsA + {i}")
+    lines.append(f"{pad}}}")
+lines.extend([
+    "}",
+    "def main(): Void = {",
+    "    let s = BigState { bsA: 1, bsB: 2, bsC: 3, bsD: 4, bsE: 5, bsF: 6, bsG: 7, bsH: 8, bsTag: \"z\" };",
+    "    printLn(intToStr(deepIf(0, s)) + \"|\" + intToStr(deepIf(1, s)))",
+    "}",
+])
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PYEOF
+"$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/p87_deep_if.ll" "$TMP_DIR/p87_deep_if.sdr"
+verify_ir "$TMP_DIR/p87_deep_if.ll"
+"$ABS_SIDRA_BIN" -O2 --no-cache -o "$TMP_DIR/p87_deep_if$EXE_EXT" "$TMP_DIR/p87_deep_if.sdr"
+"$ABS_SIDRA_BIN" --dev --no-cache -o "$TMP_DIR/p87_deep_if_o0$EXE_EXT" "$TMP_DIR/p87_deep_if.sdr"
+assert_eq "p87_deep_if_parity" "$("$TMP_DIR/p87_deep_if_o0$EXE_EXT")" "$("$TMP_DIR/p87_deep_if$EXE_EXT")"
+
 echo "All $PASS P8.7 ADT reuse checks passed!"
