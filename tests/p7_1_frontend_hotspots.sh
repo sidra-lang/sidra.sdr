@@ -452,6 +452,9 @@ mkdir -p \
     "$TMP_DIR/home3/cache/p" \
     "$TMP_DIR/cwd_a/cache/p" \
     "$TMP_DIR/cwd_b/cache/p"
+cat > "$TMP_DIR/cwd_a/cache/p/lib.sdr" << 'EOF'
+def r = 1
+EOF
 cat > "$TMP_DIR/home2/cache/p/demo-1.0/src/lib.sdr" << 'EOF'
 def x = 1
 EOF
@@ -463,11 +466,34 @@ if [ "$IS_WIN" = "1" ]; then
     ENV_EXTERNS='extern "SetEnvironmentVariableA" def c_set_env(name: String, val: String): Int32
 extern "SetCurrentDirectoryA" def c_chdir(path: String): Int32'
     SET_ENV_CALL='let _ = c_set_env'
+    POSIX_CACHE_CHECKS='    let linkOk = true;
+    let bsRelOk = true;'
 else
+    ln -s "$TMP_DIR/home1" "$TMP_DIR/link_live"
+    ln -s "$TMP_DIR/home2" "$TMP_DIR/link_next"
     ENV_EXTERNS='extern "setenv" def c_setenv(name: String, val: String, overwrite: Int32): Int32
 extern "chdir" def c_chdir(path: String): Int32
+extern "rename" def c_rename(oldPath: String, newPath: String): Int32
 def c_set_env(name: String, val: String): Int32 = c_setenv(name, val, 1)'
     SET_ENV_CALL='let _ = c_set_env'
+    POSIX_CACHE_CHECKS="    // Symlink SIDRA_HOME target swap + diagReset() must recompute resolved prefix
+    let _ = c_set_env(\"SIDRA_HOME\", \"$TMP_DIR/link_live\");
+    diagReset();
+    let pLink1 = cachedPkgPrefix();
+    let _ = c_rename(\"$TMP_DIR/link_next\", \"$TMP_DIR/link_live\");
+    diagReset();
+    let pLink2 = cachedPkgPrefix();
+    let linkOk = pLink1 != pLink2 && pLink2 == exp2;
+
+    // Leading backslash on POSIX must still be treated as relative path (not Windows UNC/root)
+    let _ = c_chdir(\"$TMP_DIR/cwd_a\");
+    let _ = c_set_env(\"SIDRA_HOME\", \"\\\\home\");
+    diagReset();
+    let pBsA = cachedPkgPrefix();
+    let _ = c_chdir(\"$TMP_DIR/cwd_b\");
+    diagReset();
+    let pBsB = cachedPkgPrefix();
+    let bsRelOk = pBsA != pBsB;"
 fi
 
 cat > "$TMP_DIR/test_builtin_span_cache.sdr" << EOF
@@ -519,15 +545,40 @@ def main(): Void = {
     warnDeprecatedOnce(ctx, MkSpan { fileId: pkgFid, start: 0, end: 1 }, "depKeyAfter", "old api", "use new");
     let wAfterSwitch = vecLen(diagTakeCapturedWarnings());
 
-    // Relative SIDRA_HOME=. + chdir + diagReset() must recompute against new cwd
+    // Relative registered file path must track cwd changes and survive mixed registrations
+    let _ = c_chdir("$TMP_DIR/cwd_a");
+    $SET_ENV_CALL("SIDRA_HOME", "$TMP_DIR/cwd_a");
+    diagReset();
+    let relFid = diagRegisterFile("cache/p/lib.sdr", "def r = 1\\n");
+    diagPrebuildLineTables();
+    let relBeforeCd = diagIsBuiltinFile(relFid);
+    let _ = c_chdir("$TMP_DIR/cwd_b");
+    let relAfterCd = !diagIsBuiltinFile(relFid);
+    $SET_ENV_CALL("SIDRA_HOME", "$TMP_DIR/cwd_b");
+    let _ = diagRegisterFile("cache/p/lib.sdr", "def r = 1\\n");
+    $SET_ENV_CALL("SIDRA_HOME", "$TMP_DIR/cwd_a");
+    let relAfterMixed = !diagIsBuiltinFile(relFid);
+
+    // Relative SIDRA_HOME=. + chdir + diagReset() must recompute against new cwd,
+    // and embedded stdlib short-circuit must stay valid even under relative SIDRA_HOME=.
     let _ = c_chdir("$TMP_DIR/cwd_a");
     $SET_ENV_CALL("SIDRA_HOME", ".");
     diagReset();
+    let stdRelFid = diagRegisterBuiltinStdlibFile("<std>/rel_fast.sdr", "def z = 3\\n");
+    diagPrebuildLineTables();
+    let nStd = cell 0;
+    while (@nStd < 10000) {
+        warnDeprecatedOnce(ctx, MkSpan { fileId: stdRelFid, start: 0, end: 1 }, "relStdKey", "old", "new");
+        nStd <- @nStd + 1
+    };
+    let stdRelOk = diagIsBuiltinFile(stdRelFid) && vecLen(diagTakeCapturedWarnings()) == 0;
     let pCwdA = cachedPkgPrefix();
     let _ = c_chdir("$TMP_DIR/cwd_b");
     diagReset();
     let pCwdB = cachedPkgPrefix();
     let expCwdB = canonicalUnifyPath("$TMP_DIR/cwd_b/cache/p") + "/";
+
+$POSIX_CACHE_CHECKS
 
     printLn(
         bStr(p1a == p1b) + "|" + bStr(p1a != p2) + "|" + bStr(p2 == exp2) + "|"
@@ -536,6 +587,8 @@ def main(): Void = {
         + bStr(stdBeforeSwitch) + "|"
         + intToStr(wAfterPkg) + "|" + intToStr(wAfterStd) + "|" + intToStr(wAfterUsr) + "|"
         + bStr(!pkgAfterSwitch) + "|" + bStr(stdAfterSwitch) + "|" + intToStr(wAfterSwitch) + "|"
+        + bStr(relBeforeCd) + "|" + bStr(relAfterCd) + "|" + bStr(relAfterMixed) + "|"
+        + bStr(stdRelOk) + "|" + bStr(linkOk) + "|" + bStr(bsRelOk) + "|"
         + bStr(pCwdA != pCwdB) + "|" + bStr(pCwdB == expCwdB)
     )
 }
@@ -566,6 +619,6 @@ PY
 fi
 
 "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/test_builtin_span_cache$EXE_EXT" "$TMP_DIR/test_builtin_span_cache.sdr"
-assert_eq "p7_1_builtin_span_cache" "1|1|1|1|0|1|0|0|1|1|1|1|1|1" "$("$TMP_DIR/test_builtin_span_cache$EXE_EXT")"
+assert_eq "p7_1_builtin_span_cache" "1|1|1|1|0|1|0|0|1|1|1|1|1|1|1|1|1|1|1|1" "$("$TMP_DIR/test_builtin_span_cache$EXE_EXT")"
 
 echo "All $PASS P7.1 regression tests passed!"
