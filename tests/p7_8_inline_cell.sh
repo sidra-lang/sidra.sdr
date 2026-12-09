@@ -662,6 +662,62 @@ PYEOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p78_deep_nest_bin$EXE_EXT" "$TMP_DIR/p78_deep_nest.sdr"
 assert_eq "p78_deep_nest_exec" "82" "$("$TMP_DIR/p78_deep_nest_bin$EXE_EXT")"
 
+# Mutual polymorphic recursion (`ChainA` <-> `ChainB` carrying `MutLeafBox`) regression:
+# Must finish in linear time via `pathAdts` + `budget` guard before `adtInstKey` and block `MutLeafBox`.
+cat > "$TMP_DIR/p78_polynest.sdr" << 'EOF'
+use std.str.intToStr
+use std.option.{Option, Some, None}
+use sys.env.argCount
+
+data MutLeafBox {
+    mlVal: Cell Int,
+    mlTag: Int,
+}
+
+data ChainA a {
+    CaEnd,
+    CaStep(a, ChainB a),
+}
+
+data ChainB a {
+    CbEnd,
+    CbStep(MutLeafBox, ChainA a),
+}
+
+def mkMutLeafBox(n: Int): MutLeafBox = {
+    let k = if (argCount() < 0) 1 else 0;
+    MutLeafBox { mlVal: cell (n + k), mlTag: n * 3 }
+}
+
+def chainTag(c: ChainA a): Int = match c {
+    CaEnd -> 0,
+    CaStep(_, _) -> 1,
+}
+
+def main(): Void = {
+    let arr: MutArray (ChainA (Option MutLeafBox)) = arrayNewZeroed(2);
+    let c0: ChainA (Option MutLeafBox) = CaEnd;
+    let b0: ChainB (Option MutLeafBox) = CbStep(mkMutLeafBox(9), c0);
+    let c1: ChainA (Option MutLeafBox) = CaStep(Some(mkMutLeafBox(5)), b0);
+    arraySet(arr, 0, c1);
+    let b = mkMutLeafBox(9);
+    b.mlVal <- @b.mlVal + 4;
+    printLn(intToStr(chainTag(arrayGet(arr, 0))) + "|" + intToStr(@b.mlVal + b.mlTag))
+}
+EOF
+"$SIDRA_BIN" -e -O2 -o "$TMP_DIR/p78_polynest.ll" "$TMP_DIR/p78_polynest.sdr"
+verify_ir "$TMP_DIR/p78_polynest.ll"
+"$PYTHON" - "$TMP_DIR/p78_polynest.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+m = re.search(r'^define [^\n]*@"?mkMutLeafBox"?\([^\n]*$', ir, re.M)
+assert m, "missing mkMutLeafBox in IR"
+assert "{ ptr, i64 }" in m.group(0), f"expected ChainA/ChainB pathAdts guard to block MutLeafBox as {{ ptr, i64 }}, got: {m.group(0)}"
+print("OK: P7.8 mutual polymorphic recursion pathAdts/nominal guard verified")
+PYEOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p78_polynest_bin$EXE_EXT" "$TMP_DIR/p78_polynest.sdr"
+assert_eq "p78_polynest_exec" "1|40" "$("$TMP_DIR/p78_polynest_bin$EXE_EXT")"
+
 # ==============================================================================
 # 4. Multi-CGU + Debug (`-g`) + Freestanding + JS + WasmGC Equivalence
 # ==============================================================================
