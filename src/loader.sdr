@@ -44,10 +44,10 @@ use ast.{
     patBoundNames,
     Plate, eachChild, anyChild, anyNode, mapChildren
 }
-use parser.{parseFileModuleInFile, parseFileModuleInFileRaw, formatRawParseFailure, RawParseFailure, defContainsTry, desugarTryInDef}
+use parser.{parseFileModuleInFile, parseFileModuleInFileMulti, parseFileModuleInFileMultiRaw, formatRawParseFailure, RawParseFailure, defContainsTry, desugarTryInDef}
 use builtins.isFreestandingMode
 use infer.{preludePrimSpecs, runtimePrimSpecs}
-use diag.{diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitWarn, diagGetFile, formatSpanWarnHint}
+use diag.{diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitWarn, diagGetFile, formatSpanWarnHint, diagSetErrors, diagTakeErrors, diagResolveErrors, diagFormatErrorList}
 use stdlib_bundle.builtinModuleSource
 
 pub data PkgSpec {
@@ -350,7 +350,13 @@ def loadCanonicalFileModRec(
         let fid = diagRegisterFile(fpath, src);
         mapInsert(@gLoaderFilePkgOwners, fid, pkg.pkgId);
         let keySegs = if (canonicalKey == "") Nil else strSplitChar(canonicalKey, '.');
-        let fm = parseFileModuleInFile(src, keySegs, fid)?;
+        let fm = match parseFileModuleInFileMulti(src, keySegs, fid) {
+            Ok(m) -> Ok(m),
+            Err(errs) -> {
+                diagSetErrors(errs);
+                Err(diagFormatErrorList(errs))
+            },
+        }?;
         let subs = registerParsedModule(pkg.pkgId, fid, canonicalKey, keySegs, fm.items, cache, orderKeys);
         loadExplicitSubmodules(pkg, subs, pkgMap, cache, orderKeys, Cons(canonicalKey, loadingStack))
     }
@@ -688,7 +694,7 @@ data WaveParseReq {
 data WaveParseDone {
     WaveParseDone {
         wpdIdx: Int,
-        wpdRes: Result FileModule RawParseFailure,
+        wpdRes: Result FileModule (List RawParseFailure),
     },
 }
 
@@ -726,8 +732,8 @@ def parseWaveParallel(
     reqs: List WaveParseReq,
     nReqs: Int,
     maxJobs: Int
-): MutArray (Option (Result FileModule RawParseFailure)) = {
-    let results: MutArray (Option (Result FileModule RawParseFailure)) = arrayNew(nReqs, None);
+): MutArray (Option (Result FileModule (List RawParseFailure))) = {
+    let results: MutArray (Option (Result FileModule (List RawParseFailure))) = arrayNew(nReqs, None);
     let workers = if (maxJobs > nReqs) nReqs else maxJobs;
     let reqCh = chanUnbounded();
     let resCh = chanUnbounded();
@@ -743,7 +749,7 @@ def parseWaveParallel(
                 match chanRecv(reqCh) {
                     None -> running <- false,
                     Some(req) -> {
-                        let parsed = parseFileModuleInFileRaw(req.wprSrc, req.wprSegs, req.wprFileId);
+                        let parsed = parseFileModuleInFileMultiRaw(req.wprSrc, req.wprSegs, req.wprFileId);
                         let _ = chanSend(resCh, WaveParseDone { wpdIdx: req.wprIdx, wpdRes: parsed });
                         ()
                     },
@@ -907,76 +913,122 @@ def loadAllReachableModules(
                     let parsedArr =
                         if (nReqs >= 2) parseWaveParallel(listRev(@parseReqsRev), nReqs, maxJobs)
                         else {
-                            let arr: MutArray (Option (Result FileModule RawParseFailure)) = arrayNew(nReqs, None);
+                            let arr: MutArray (Option (Result FileModule (List RawParseFailure))) = arrayNew(nReqs, None);
                             forEach(listRev(@parseReqsRev), req -> {
-                                arraySet(arr, req.wprIdx, Some(parseFileModuleInFileRaw(req.wprSrc, req.wprSegs, req.wprFileId)))
+                                arraySet(arr, req.wprIdx, Some(parseFileModuleInFileMultiRaw(req.wprSrc, req.wprSegs, req.wprFileId)))
                             });
                             arr
                         };
-                    match tryForEach(listRev(@preparedRev), pwi -> match pwi {
-                        PwiReadErr(e) -> Err(e),
+                    let waveErrsRev: Cell (List String) = cell Nil;
+                    let waveErrCount = cell 0;
+                    let appendWaveErrs = (newErrs: List String) ->
+                        forEach(newErrs, em ->
+                            if (@waveErrCount < 20) {
+                                waveErrsRev <- Cons(em, @waveErrsRev);
+                                waveErrCount <- @waveErrCount + 1
+                            }
+                        );
+                    forEach(listRev(@preparedRev), pwi -> match pwi {
+                        PwiReadErr(e) -> appendWaveErrs([e]),
                         PwiBuiltin(bkey, bsegs, idx, bsrc) ->
-                            if (mapContains(cache, bkey)) Ok(())
-                            else {
+                            if (!mapContains(cache, bkey)) {
                                 let bfid = diagRegisterBuiltinStdlibFile("<builtin>/" + bkey, bsrc);
                                 match arrayGet(parsedArr, idx) {
                                     Some(Ok(fm)) -> {
                                         let _ = registerParsedModule("__stdlib", bfid, bkey, bsegs, fm.items, cache, orderKeys);
-                                        Ok(())
+                                        ()
                                     },
-                                    Some(Err(rpf)) -> Err("Stdlib '" + bkey + "': " + formatRawParseFailure(rpf)),
-                                    None -> Err("Stdlib '" + bkey + "': internal parallel parse missing result"),
+                                    Some(Err(rpfs)) ->
+                                        appendWaveErrs(listMap(rpfs, rpf -> "Stdlib '" + bkey + "': " + formatRawParseFailure(rpf))),
+                                    None -> appendWaveErrs(["Stdlib '" + bkey + "': internal parallel parse missing result"]),
                                 }
                             },
                         PwiFile(tpkg, tkey, fp, keySegs, idx, src) ->
-                            if (mapContains(cache, tkey)) Ok(())
-                            else {
+                            if (!mapContains(cache, tkey)) {
                                 let fid = diagRegisterFile(fp, src);
                                 mapInsert(@gLoaderFilePkgOwners, fid, tpkg.pkgId);
                                 match arrayGet(parsedArr, idx) {
                                     Some(Ok(fm)) -> {
                                         let subs = registerParsedModule(tpkg.pkgId, fid, tkey, keySegs, fm.items, cache, orderKeys);
-                                        loadExplicitSubmodules(tpkg, subs, pkgMap, cache, orderKeys, [tkey])
+                                        let _ = diagTakeErrors();
+                                        match loadExplicitSubmodules(tpkg, subs, pkgMap, cache, orderKeys, [tkey]) {
+                                            Ok(()) -> (),
+                                            Err(e) -> appendWaveErrs(diagResolveErrors(e, diagTakeErrors())),
+                                        }
                                     },
-                                    Some(Err(rpf)) -> Err(formatRawParseFailure(rpf)),
-                                    None -> Err("Internal parallel parse missing result for module '" + tkey + "'"),
+                                    Some(Err(rpfs)) ->
+                                        appendWaveErrs(listMap(rpfs, formatRawParseFailure)),
+                                    None -> appendWaveErrs(["Internal parallel parse missing result for module '" + tkey + "'"]),
                                 }
                             },
-                    }) {
-                        Ok(_) -> (),
-                        Err(e) -> errCell <- Some(e),
-                    }
-                } else match tryForEach(pending, item -> match item {
-                    LoadBuiltin(bkey) ->
-                        if (mapContains(cache, bkey)) Ok(())
-                        else match builtinModuleSource(bkey) {
-                            None -> Ok(()),
-                            Some(bsrc) -> {
-                                let bfid = diagRegisterBuiltinStdlibFile("<builtin>/" + bkey, bsrc);
-                                let bsegs = strSplitChar(bkey, '.');
-                                match parseFileModuleInFile(bsrc, bsegs, bfid) {
-                                    Ok(fm) -> {
-                                        let _ = registerParsedModule("__stdlib", bfid, bkey, bsegs, fm.items, cache, orderKeys);
-                                        Ok(())
-                                    },
-                                    Err(e) -> Err("Stdlib '" + bkey + "': " + e),
-                                }
-                            },
+                    });
+                    match @waveErrsRev {
+                        Nil -> (),
+                        revErrs -> {
+                            let errs = listRev(revErrs);
+                            diagSetErrors(errs);
+                            errCell <- Some(diagFormatErrorList(errs))
                         },
-                    LoadPkgFile(tpkg, tkey, fp) ->
-                        loadCanonicalFileModRec(tpkg, tkey, fp, pkgMap, cache, orderKeys, Nil),
-                    LoadLegacyLib(lkey, lsegs, lroot) -> {
-                        let rootSeg = match lsegs { Cons(h, _) -> h, Nil -> lkey };
-                        mapInsert(legacyLibRoots, rootSeg, true);
-                        let legacyPkg = defaultRootPkg([lroot]);
-                        match resolveModFilePathInDir(lroot, lsegs) {
-                            Some(fp) -> loadCanonicalFileModRec(legacyPkg, lkey, fp, pkgMap, cache, orderKeys, Nil),
-                            None -> Ok(()),
-                        }
-                    },
-                }) {
-                    Ok(_) -> (),
-                    Err(e) -> errCell <- Some(e),
+                    }
+                } else {
+                    let waveErrsRev: Cell (List String) = cell Nil;
+                    let waveErrCount = cell 0;
+                    let appendWaveErrs = (newErrs: List String) ->
+                        forEach(newErrs, em ->
+                            if (@waveErrCount < 20) {
+                                waveErrsRev <- Cons(em, @waveErrsRev);
+                                waveErrCount <- @waveErrCount + 1
+                            }
+                        );
+                    forEach(pending, item -> match item {
+                        LoadBuiltin(bkey) ->
+                            if (!mapContains(cache, bkey)) {
+                                match builtinModuleSource(bkey) {
+                                    None -> (),
+                                    Some(bsrc) -> {
+                                        let bfid = diagRegisterBuiltinStdlibFile("<builtin>/" + bkey, bsrc);
+                                        let bsegs = strSplitChar(bkey, '.');
+                                        match parseFileModuleInFileMulti(bsrc, bsegs, bfid) {
+                                            Ok(fm) -> {
+                                                let _ = registerParsedModule("__stdlib", bfid, bkey, bsegs, fm.items, cache, orderKeys);
+                                                ()
+                                            },
+                                            Err(errs) -> appendWaveErrs(listMap(errs, em -> "Stdlib '" + bkey + "': " + em)),
+                                        }
+                                    },
+                                }
+                            },
+                        LoadPkgFile(tpkg, tkey, fp) -> {
+                            let _ = diagTakeErrors();
+                            match loadCanonicalFileModRec(tpkg, tkey, fp, pkgMap, cache, orderKeys, Nil) {
+                                Ok(()) -> (),
+                                Err(e) -> appendWaveErrs(diagResolveErrors(e, diagTakeErrors())),
+                            }
+                        },
+                        LoadLegacyLib(lkey, lsegs, lroot) -> {
+                            let rootSeg = match lsegs { Cons(h, _) -> h, Nil -> lkey };
+                            mapInsert(legacyLibRoots, rootSeg, true);
+                            let legacyPkg = defaultRootPkg([lroot]);
+                            match resolveModFilePathInDir(lroot, lsegs) {
+                                Some(fp) -> {
+                                    let _ = diagTakeErrors();
+                                    match loadCanonicalFileModRec(legacyPkg, lkey, fp, pkgMap, cache, orderKeys, Nil) {
+                                        Ok(()) -> (),
+                                        Err(e) -> appendWaveErrs(diagResolveErrors(e, diagTakeErrors())),
+                                    }
+                                },
+                                None -> (),
+                            }
+                        },
+                    });
+                    match @waveErrsRev {
+                        Nil -> (),
+                        revErrs -> {
+                            let errs = listRev(revErrs);
+                            diagSetErrors(errs);
+                            errCell <- Some(diagFormatErrorList(errs))
+                        },
+                    }
                 }
             },
         }
@@ -2726,7 +2778,13 @@ pub def loadSingleSourceProgramWithPkgsNamed(
     resetLoaderProbeState();
     let fid = diagRegisterFile(entryName, src);
     mapInsert(@gLoaderFilePkgOwners, fid, "");
-    let fm = parseFileModuleInFile(src, Nil, fid)?;
+    let fm = match parseFileModuleInFileMulti(src, Nil, fid) {
+        Ok(m) -> Ok(m),
+        Err(errs) -> {
+            diagSetErrors(errs);
+            Err(diagFormatErrorList(errs))
+        },
+    }?;
     let subs = registerParsedModule("", fid, "", Nil, fm.items, cache, orderKeys);
 
     loadExplicitSubmodules(rootPkg, subs, pkgMap, cache, orderKeys, [""])?;
@@ -2748,7 +2806,13 @@ pub def loadBuiltinStdlibProgram(
 
         resetLoaderProbeState();
         let fid = diagRegisterBuiltinStdlibFile("<builtin>/" + modName, src);
-        let fm = parseFileModuleInFile(src, Nil, fid)?;
+        let fm = match parseFileModuleInFileMulti(src, Nil, fid) {
+        Ok(m) -> Ok(m),
+        Err(errs) -> {
+            diagSetErrors(errs);
+            Err(diagFormatErrorList(errs))
+        },
+    }?;
         let subs = registerParsedModule("", fid, "", Nil, fm.items, cache, orderKeys);
 
         loadExplicitSubmodules(emptyRoot, subs, pkgMap, cache, orderKeys, [""])?;

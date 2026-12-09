@@ -5,7 +5,7 @@ use std.control.{Foldable, forEach, foldl, any, findMap}
 use std.option.{Option, Some, None, mapOption}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listMap}
-use std.vec.{Vec, vecLen, vecGetOr}
+use std.vec.{Vec, vecLen, vecGet, vecGetOr}
 use std.str.{intToStr, parseInt, parseFloat, strJoin}
 use std.str.{isUpperByte, isLowerByte}
 use ast.{
@@ -47,8 +47,8 @@ use lexer.{
 use diag.{hexNibbleVal, formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagEmitWarn}
 use parsec.core.{
     Span as PSpan, ParseFail, ParseError, TokEntry, TokCursor, InfixInfo,
-    curAtEnd, curOffset, newTokCursorEof, newTokCursorLazy, parseTokensFile, finishErrorFor,
-    fail, failHint, failSpan, between,
+    curAtEnd, curOffset, curSave, curRestore, newTokCursorEof, newTokCursorLazy, parseTokensFile, parseTokensRecovering, finishErrorFor,
+    fail, failHint, failSpan, between, recover,
     commit, (<|>), backtrack, opt, optOr, peek, hadNewline, spanFrom,
     many1, skipMany, sepBy1, sepEndBy, sepEndBy1, sepEndByUntil,
     prattInfix, prattPostfix,
@@ -2552,9 +2552,207 @@ def parseFileLoop(
     }
 }
 
-def parseFileModuleBody(s: SdrCursor, freshId: Cell Int, modPath: List String): SdrResult FileModule = {
-    let allowTopStmts = match modPath { Nil -> true, _ -> false };
-    let (items, stmts) = parseFileLoop(s, freshId, allowTopStmts, Nil, Nil)?;
+def maxCollectedParseErrors(): Int = 20
+
+def isNonDefTopKeyword(s: SdrCursor): Bool = match peekTok(s) {
+    Some(e) -> match e.kind {
+        TkPub -> true,
+        TkUse -> true,
+        TkExtern -> true,
+        TkData -> true,
+        TkType -> true,
+        TkConcept -> true,
+        TkInstance -> true,
+        TkIdent(_) -> isWordFollowedBy(s, "opaque", TkData),
+        _ -> false,
+    },
+    None -> false,
+}
+
+def isTopLevelKeywordSyncStart(s: SdrCursor): Bool =
+    isNonDefTopKeyword(s) || atTok(s, TkDef) || isWordFollowedBy(s, "verified", TkDef)
+
+def isConceptOrInstanceStart(s: SdrCursor): Bool = match peekTok(s) {
+    Some(t0) -> match t0.kind {
+        TkConcept -> true,
+        TkInstance -> true,
+        TkPub -> match peekNthTok(s, 1) {
+            Some(t1) -> match t1.kind {
+                TkConcept -> true,
+                TkInstance -> true,
+                _ -> false,
+            },
+            None -> false,
+        },
+        _ -> false,
+    },
+    None -> false,
+}
+
+def isAtLineStart(s: SdrCursor): Bool = match peekTok(s) {
+    None -> true,
+    Some(e) -> e.span.start <= 0 || strByteAt(s.src, e.span.start - 1) == 10,
+}
+
+def updateSyncDelimDepths(
+    tk: TokKind,
+    braceDepth: Cell Int,
+    parenDepth: Cell Int,
+    bracketDepth: Cell Int
+): Void = match tk {
+    TkLBrace -> braceDepth <- @braceDepth + 1,
+    TkRBrace -> if (@braceDepth > 0) { braceDepth <- @braceDepth - 1 },
+    TkLParen -> parenDepth <- @parenDepth + 1,
+    TkRParen -> if (@parenDepth > 0) { parenDepth <- @parenDepth - 1 },
+    TkLBracket -> bracketDepth <- @bracketDepth + 1,
+    TkRBracket -> if (@bracketDepth > 0) { bracketDepth <- @bracketDepth - 1 },
+    _ -> (),
+}
+
+def hasMatchingCloseBrace(sc: SdrCursor, startDepth: Int): Bool =
+    if (startDepth <= 0) true
+    else {
+        let snap = curSave(sc);
+        let d = cell startDepth;
+        let found = cell false;
+        let stop = cell false;
+        while (!@stop && !curAtEnd(sc)) {
+            if (isNonDefTopKeyword(sc) && isAtLineStart(sc)) {
+                stop <- true
+            } else match bumpTok(sc) {
+                Err(_) -> { stop <- true },
+                Ok(tokE) -> match tokE.kind {
+                    TkLBrace -> d <- @d + 1,
+                    TkRBrace -> {
+                        d <- @d - 1;
+                        if (@d <= 0) {
+                            found <- true;
+                            stop <- true
+                        }
+                    },
+                    _ -> (),
+                },
+            }
+        };
+        curRestore(sc, snap);
+        @found
+    }
+
+data TopFileStep {
+    TfsModItems(List ModuleItem),
+    TfsScriptStmt(BlockStmtItem),
+    TfsRecovered,
+}
+
+def parseFileLoopRecover(
+    s: SdrCursor,
+    freshId: Cell Int,
+    allowTopStmts: Bool,
+    itemsRev: List ModuleItem,
+    stmtsRev: List BlockStmtItem,
+    hadErr: Cell Bool,
+    errCount: Cell Int
+): SdrResult (List ModuleItem, List BlockStmtItem) = {
+    skipSemis(s)?;
+    if (curAtEnd(s)) Ok((listRev(itemsRev), listRev(stmtsRev)))
+    else if (@errCount >= maxCollectedParseErrors()) {
+        while (!curAtEnd(s)) {
+            let _ = bumpTok(s);
+            ()
+        };
+        Ok((listRev(itemsRev), listRev(stmtsRev)))
+    } else {
+        let isModItem = !allowTopStmts || isTopLevelModuleItemStart(s);
+        let isConceptOrInst = isModItem && isConceptOrInstanceStart(s);
+        let entrySnap = curSave(s);
+        let entryOff = curOffset(s);
+        let braceDepth = cell 0;
+        let parenDepth = cell 0;
+        let bracketDepth = cell 0;
+        let conceptHasClose = cell false;
+        let runOne = (sc: SdrCursor) -> {
+            let res =
+                if (isModItem) {
+                    match parseModuleItem(sc, freshId) {
+                        Ok(items) -> Ok(TfsModItems(items)),
+                        Err(e) -> Err(e),
+                    }
+                } else {
+                    match parseTopLevelScriptStmt(sc, freshId) {
+                        Ok(st) -> Ok(TfsScriptStmt(st)),
+                        Err(e) -> Err(e),
+                    }
+                };
+            match res {
+                Ok(v) -> Ok(v),
+                Err(e) -> {
+                    let failOff = curOffset(sc);
+                    let failSnap = curSave(sc);
+                    curRestore(sc, entrySnap);
+                    while (!curAtEnd(sc) && curOffset(sc) < failOff) {
+                        match bumpTok(sc) {
+                            Ok(tokE) -> updateSyncDelimDepths(tokE.kind, braceDepth, parenDepth, bracketDepth),
+                            Err(_) -> (),
+                        }
+                    };
+                    curRestore(sc, failSnap);
+                    conceptHasClose <- (if (isConceptOrInst && @braceDepth > 0) hasMatchingCloseBrace(sc, @braceDepth) else false);
+                    Err(e)
+                },
+            }
+        };
+        let syncUntil = (sc: SdrCursor) -> {
+            let curOff = curOffset(sc);
+            let atSync =
+                if (curOff <= entryOff) false
+                else if (isModItem) {
+                    if (@braceDepth <= 0) {
+                        isTopLevelKeywordSyncStart(sc) || (hadNewline(sc) && isTopLevelModuleItemStart(sc))
+                    } else if (isConceptOrInst) {
+                        if (@conceptHasClose) {
+                            isNonDefTopKeyword(sc) && isAtLineStart(sc)
+                        } else {
+                            isTopLevelKeywordSyncStart(sc) && isAtLineStart(sc)
+                        }
+                    } else {
+                        isNonDefTopKeyword(sc) || (isTopLevelKeywordSyncStart(sc) && isAtLineStart(sc))
+                    }
+                } else {
+                    (isTopLevelKeywordSyncStart(sc) && isAtLineStart(sc))
+                    || (@braceDepth <= 0 && @parenDepth <= 0 && @bracketDepth <= 0
+                        && (isTopLevelKeywordSyncStart(sc) || hadNewline(sc)))
+                };
+            if (atSync) Ok(())
+            else {
+                match peekTok(sc) {
+                    Some(tokE) -> updateSyncDelimDepths(tokE.kind, braceDepth, parenDepth, bracketDepth),
+                    None -> (),
+                };
+                fail("sync")(sc)
+            }
+        };
+        let step = recover(runOne, syncUntil, _ -> {
+            hadErr <- true;
+            errCount <- @errCount + 1;
+            TfsRecovered
+        })(s)?;
+        match step {
+            TfsModItems(modItems) ->
+                parseFileLoopRecover(s, freshId, allowTopStmts, prependRev(modItems, itemsRev), stmtsRev, hadErr, errCount),
+            TfsScriptStmt(st) ->
+                parseFileLoopRecover(s, freshId, allowTopStmts, itemsRev, Cons(st, stmtsRev), hadErr, errCount),
+            TfsRecovered ->
+                parseFileLoopRecover(s, freshId, allowTopStmts, itemsRev, stmtsRev, hadErr, errCount),
+        }
+    }
+}
+
+def finalizeFileModuleBody(
+    s: SdrCursor,
+    modPath: List String,
+    items: List ModuleItem,
+    stmts: List BlockStmtItem
+): SdrResult FileModule =
     match stmts {
         Nil -> Ok(MkFileModule { modPath: modPath, items: items }),
         _ -> match findMainDefSpan(items) {
@@ -2579,6 +2777,19 @@ def parseFileModuleBody(s: SdrCursor, freshId: Cell Int, modPath: List String): 
             },
         },
     }
+
+def parseFileModuleBody(s: SdrCursor, freshId: Cell Int, modPath: List String): SdrResult FileModule = {
+    let allowTopStmts = match modPath { Nil -> true, _ -> false };
+    let (items, stmts) = parseFileLoop(s, freshId, allowTopStmts, Nil, Nil)?;
+    finalizeFileModuleBody(s, modPath, items, stmts)
+}
+
+def parseFileModuleBodyRecover(s: SdrCursor, freshId: Cell Int, modPath: List String, hadErr: Cell Bool): SdrResult FileModule = {
+    let allowTopStmts = match modPath { Nil -> true, _ -> false };
+    let errCount = cell 0;
+    let (items, stmts) = parseFileLoopRecover(s, freshId, allowTopStmts, Nil, Nil, hadErr, errCount)?;
+    if (@hadErr) Ok(MkFileModule { modPath: modPath, items: items })
+    else finalizeFileModuleBody(s, modPath, items, stmts)
 }
 
 pub def parseTypeExpr(p: Parser): Result Type String =
@@ -2639,6 +2850,46 @@ pub def parseFileModuleInFile(src: String, modPath: List String, fileId: Int): R
     match parseFileModuleInFileRaw(src, modPath, fileId) {
         Ok(fm) -> Ok(fm),
         Err(err) -> Err(formatRawParseFailure(err)),
+    }
+
+pub def parseFileModuleInFileMultiRaw(src: String, modPath: List String, fileId: Int): Result FileModule (List RawParseFailure) =
+    match tokenizeInFileRaw(src, fileId) {
+        Err(le) -> Err([RpfLex(le)]),
+        Ok(toks) -> {
+            let frozen = freezeLexTokens(toks);
+            let freshId = cell 0;
+            let hadErr = cell false;
+            let (fmOpt, errsVec) = parseTokensRecovering((s) -> parseFileModuleBodyRecover(s, freshId, modPath, hadErr), src, frozen, "<module>", fileId, describeGsTok);
+            let nErrs = vecLen(errsVec);
+            if (nErrs == 0 && !@hadErr) {
+                match fmOpt {
+                    Some(fm) -> Ok(fm),
+                    None -> match parseFileModuleInFileRaw(src, modPath, fileId) {
+                        Ok(fm) -> Ok(fm),
+                        Err(e) -> Err([e]),
+                    },
+                }
+            } else {
+                let cap = maxCollectedParseErrors();
+                let limit = if (nErrs < cap) nErrs else cap;
+                let outRev = cell Nil;
+                let i = cell 0;
+                while (@i < limit) {
+                    match vecGet(errsVec, @i) {
+                        Some(pe) -> outRev <- Cons(RpfParse(pe), @outRev),
+                        None -> (),
+                    };
+                    i <- @i + 1
+                };
+                Err(listRev(@outRev))
+            }
+        },
+    }
+
+pub def parseFileModuleInFileMulti(src: String, modPath: List String, fileId: Int): Result FileModule (List String) =
+    match parseFileModuleInFileMultiRaw(src, modPath, fileId) {
+        Ok(fm) -> Ok(fm),
+        Err(errs) -> Err(listMap(errs, formatRawParseFailure)),
     }
 
 // ============================================================================

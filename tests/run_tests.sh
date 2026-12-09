@@ -33847,5 +33847,9 @@ assert_eq "p72_mcgu_warm_after_flip" "23" "$("$T102_MC/app$EXE_EXT")"
 echo "PASS [p72_llvm_ir_attrs_and_multicgu]: !tbaa, !range, !prof, contract attrs, freestanding Cell safety, TRMC parity & multi-CGU declare propagation/cache invalidation verified"
 PASS=$((PASS + 1))
 
+# 104. P7.4 Multi-Error Recovery & Collection
+SIDRA_BIN="$SIDRA_BIN" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_4_multi_error.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

@@ -10,7 +10,7 @@ use std.option.{Option, Some, None}
 use std.list.{listRev}
 use std.vec.{Vec, vecNew, vecWithCap, vecPush, vecLen, vecGetOr}
 use std.bytes.{bytesNew, bytesWithCap, bytesPushStr, bytesPushByte, bytesToString}
-use std.str.{intToStr, strStartsWith}
+use std.str.{intToStr, strStartsWith, strJoin}
 use std.path.{pathJoin, pathDirname, pathBasename}
 use std.conc.{AtomicInt, atomicNew, atomicLoad, atomicStore, MVar, mvarNew, mvarTake, mvarPut, mvarRead}
 use sys.io.eprintLn
@@ -143,6 +143,9 @@ def emptyDiagState(): DiagState = DiagState {
 
 def gDiagFiles: MVar DiagFilesState = mvarNew(emptyDiagFilesState())
 def gDiagState: MVar DiagState = mvarNew(emptyDiagState())
+def gDiagLastErrors: MVar (List String) = mvarNew(Nil)
+def gDiagLastErrorRecords: MVar (List DiagRecord) = mvarNew(Nil)
+def gDiagFormattedRecs: MVar (List (String, DiagRecord)) = mvarNew(Nil)
 def gDiagParallelActive: AtomicInt = atomicNew(0)
 
 pub def diagSetParallelActive(active: Bool): Void =
@@ -272,6 +275,12 @@ pub def diagReset(): Void = {
     mvarPut(gDiagFiles, emptyDiagFilesState());
     let _ = mvarTake(gCachedPkgPrefix);
     mvarPut(gCachedPkgPrefix, None);
+    let _ = mvarTake(gDiagLastErrors);
+    mvarPut(gDiagLastErrors, Nil);
+    let _ = mvarTake(gDiagLastErrorRecords);
+    mvarPut(gDiagLastErrorRecords, Nil);
+    let _ = mvarTake(gDiagFormattedRecs);
+    mvarPut(gDiagFormattedRecs, Nil);
     let st = mvarTake(gDiagState);
     mvarPut(gDiagState, DiagState {
         dsLastDiag: None,
@@ -532,6 +541,104 @@ pub def diagEmitWarn(msg: String): Void = {
 }
 
 pub def diagLastError(): Option DiagRecord = (mvarRead(gDiagState)).dsLastDiag
+
+def lookupFormattedDiagRec(pool: List (String, DiagRecord), formattedErr: String): Option DiagRecord = {
+    let cur = cell pool;
+    let found: Cell (Option DiagRecord) = cell None;
+    let go = cell true;
+    while (@go) {
+        match @cur {
+            Nil -> go <- false,
+            Cons((k, r), rest) ->
+                if (k == formattedErr) {
+                    found <- Some(r);
+                    go <- false
+                } else {
+                    cur <- rest
+                },
+        }
+    };
+    @found
+}
+
+pub def diagSetErrorRecords(recs: List DiagRecord): Void = {
+    let _ = mvarTake(gDiagLastErrorRecords);
+    mvarPut(gDiagLastErrorRecords, recs)
+}
+
+pub def diagTakeErrorRecords(): List DiagRecord = {
+    let recs = mvarTake(gDiagLastErrorRecords);
+    mvarPut(gDiagLastErrorRecords, Nil);
+    recs
+}
+
+pub def diagSetErrors(errs: List String): Void = {
+    let _ = mvarTake(gDiagLastErrors);
+    mvarPut(gDiagLastErrors, errs);
+    match errs {
+        Nil -> diagSetErrorRecords(Nil),
+        _ -> {
+            let pool = mvarRead(gDiagFormattedRecs);
+            let recsRev: Cell (List DiagRecord) = cell Nil;
+            let cur = cell errs;
+            let go = cell true;
+            while (@go) {
+                match @cur {
+                    Nil -> go <- false,
+                    Cons(e, rest) -> {
+                        match lookupFormattedDiagRec(pool, e) {
+                            Some(r) -> recsRev <- Cons(r, @recsRev),
+                            None -> (),
+                        };
+                        cur <- rest
+                    },
+                }
+            };
+            let recs = listRev(@recsRev);
+            diagSetErrorRecords(recs);
+            match errs {
+                Cons(e0, _) -> match lookupFormattedDiagRec(pool, e0) {
+                    Some(r0) -> diagRestoreLastError(Some(r0)),
+                    None -> diagRestoreLastError(None),
+                },
+                Nil -> (),
+            }
+        },
+    }
+}
+
+pub def diagTakeErrors(): List String = {
+    let errs = mvarTake(gDiagLastErrors);
+    mvarPut(gDiagLastErrors, Nil);
+    errs
+}
+
+pub def diagClearErrors(): Void = {
+    diagSetErrors(Nil);
+    let _ = mvarTake(gDiagFormattedRecs);
+    mvarPut(gDiagFormattedRecs, Nil)
+}
+
+pub def diagFormatErrorList(errs: List String): String = match errs {
+    Nil -> "",
+    Cons(e, Nil) -> e,
+    _ -> strJoin(errs, "\n\n"),
+}
+
+pub def diagResolveErrors(fallbackMsg: String, errs: List String): List String = match errs {
+    Nil -> [fallbackMsg],
+    _ -> errs,
+}
+
+pub def diagClearParallelRecords(): Void = ()
+
+pub def diagRestoreParallelLastError(formattedErr: String): Void = {
+    let pool = mvarRead(gDiagFormattedRecs);
+    match lookupFormattedDiagRec(pool, formattedErr) {
+        Some(r) -> diagRestoreLastError(Some(r)),
+        None -> (),
+    }
+}
 
 pub def diagRestoreLastError(recOpt: Option DiagRecord): Void = {
     let st = mvarTake(gDiagState);
@@ -982,17 +1089,21 @@ def formatDiagCommon(
 
 def formatDiagInternal(kind: String, fileId: Int, startByte: Int, endByte: Int, msg: String, hintOpt: Option String, showNear: Bool): String = {
     let tag = shortDiagKind(kind);
+    let rec = MkDiagRecord {
+        drKind: tag,
+        drFileId: fileId,
+        drStart: startByte,
+        drEnd: endByte,
+        drMsg: msg,
+        drHint: hintOpt,
+    };
+    let formatted = formatDiagCommon("error", tag, fileId, startByte, endByte, msg, hintOpt, showNear);
+    let curPool = mvarTake(gDiagFormattedRecs);
+    mvarPut(gDiagFormattedRecs, Cons((formatted, rec), curPool));
     if (atomicLoad(gDiagParallelActive) == 0) {
         let st = mvarTake(gDiagState);
         mvarPut(gDiagState, DiagState {
-            dsLastDiag: Some(MkDiagRecord {
-                drKind: tag,
-                drFileId: fileId,
-                drStart: startByte,
-                drEnd: endByte,
-                drMsg: msg,
-                drHint: hintOpt,
-            }),
+            dsLastDiag: Some(rec),
             dsCaptureWarns: st.dsCaptureWarns,
             dsWarnsRev: st.dsWarnsRev,
             dsWarnRecsRev: st.dsWarnRecsRev,
@@ -1003,7 +1114,7 @@ def formatDiagInternal(kind: String, fileId: Int, startByte: Int, endByte: Int, 
             dsWarnSeq: st.dsWarnSeq,
         })
     };
-    formatDiagCommon("error", tag, fileId, startByte, endByte, msg, hintOpt, showNear)
+    formatted
 }
 
 pub def formatDiagAtWithHint(kind: String, fileId: Int, startByte: Int, endByte: Int, msg: String, hintOpt: Option String): String =
