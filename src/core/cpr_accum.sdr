@@ -1,0 +1,1827 @@
+// Core IR CPR (Constructed Product Result) Unboxing & Associative Tail-Accumulator Transform (`core.cpr_accum`)
+//
+// Two semantics-preserving Core IR optimizations compatible with Native, JS, WasmGC,
+// and Lean 4 `sidra-check`:
+//   Sub-opt B (CPR): Worker-wrapper splitting for functions returning a single concrete
+//     constructor (1..4 fields) across all non-diverging paths, eliminating heap boxing
+//     at immediately-matched call sites.
+//   Sub-opt A (Accum): Associative tail-accumulator rewriting for direct self-recursive
+//     functions over wrapping integer ops (`Int`/`Int32`/`Int64`: +, *, &, |, ^) and
+//     short-circuiting `Bool` ops (&&, ||), preserving exact evaluation order and
+//     panic/side-effect semantics.
+
+use std.control.{Foldable, forEach, foldl, any, all}
+use std.option.{Option, Some, None, mapOption}
+use std.list.{listRev, listAppend, listLen, listMap}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
+use std.str.{intToStr, strStartsWith, strContains}
+use sys.env.getEnv
+use sys.io.eprintLn
+use builtins.{isTotalIntrinsicForBound, isCellGetBuiltin}
+use ast.{
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
+    Scheme, ScmMono,
+    schemeBody, listContainsStr, forEachZip, patBoundNames, patBindsName, typesEqual, parseCArrayLen,
+    Lit, LitInt, LitInt32, LitInt64, LitBool, LitStr, LitUnit,
+    BinOp, OpAdd, OpMul, OpDiv, OpRem, OpBitAnd, OpBitOr, OpBitXor, OpAnd, OpOr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    VarDecl, MkVarDecl,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    Span,
+    Plate, eachChild, anyChild, mapChildren
+}
+use infer.{AdtInfo, VariantInfo}
+use core.{
+    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef,
+    MkClosureSpec, MkCoreArm, MkCoreCloneOps, MkFunDef, MkGlobalValDef, MkTerm,
+    TaggedTerm, Term,
+    TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf,
+    TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile,
+    withFunBody, allocFreshCoreBinder, coreCloneTerm, isShadowedBuiltin, isTypeConcrete,
+    lookupInlineEnv
+}
+
+// ============================================================================
+// Context & Reserved Symbol Allocation
+// ============================================================================
+
+data CprAccumStats {
+    CprAccumStats {
+        stAccumRewritten: Cell Int,
+        stCprSplit: Cell Int,
+        stCprElided: Cell Int,
+    },
+}
+
+data CprAccumCtx {
+    CprAccumCtx {
+        caFns: Map String FunDef,
+        caExterns: Map String ExternDef,
+        caAdtReg: Map String AdtInfo,
+        caCExports: Map String Bool,
+        caCtors: Map String Bool,
+        caVerifiedFns: Map String Bool,
+        caSkipFns: Map String Bool,
+        caReservedSyms: Map String Bool,
+        caSymIdCnt: Cell Int,
+        caBinderIdCnt: Cell Int,
+        caNewNamesRev: Cell (List String),
+        caPureTotalMemo: Map String Bool,
+        caStrCmpPure: Bool,
+        caStats: CprAccumStats,
+    },
+}
+
+def caBuildReservedSyms(
+    fns: Map String FunDef,
+    fnNames: List String,
+    externs: Map String ExternDef,
+    cExports: List (String, String)
+): Map String Bool = {
+    let reserved: Map String Bool = mapNew();
+    forEach(fnNames, fnm -> mapInsert(reserved, fnm, true));
+    forEach(mapKeys(fns), fnm -> mapInsert(reserved, fnm, true));
+    forEach(mapKeys(externs), k -> {
+        mapInsert(reserved, k, true);
+        forEach(mapGet(externs, k), (ed: ExternDef) -> {
+            if (ed.extName != "") mapInsert(reserved, ed.extName, true);
+            if (ed.extLink != "") mapInsert(reserved, ed.extLink, true)
+        })
+    });
+    forEach(cExports, entry -> {
+        let (fnm, cSym) = entry;
+        if (fnm != "") mapInsert(reserved, fnm, true);
+        if (cSym != "") mapInsert(reserved, cSym, true)
+    });
+    reserved
+}
+
+def caAllocUniqueSym(ctx: CprAccumCtx, stem: String): String = {
+    let id = @ctx.caSymIdCnt;
+    ctx.caSymIdCnt <- id + 1;
+    let cand = cell (stem + intToStr(id));
+    while (mapContains(ctx.caReservedSyms, @cand)) {
+        let nid = @ctx.caSymIdCnt;
+        ctx.caSymIdCnt <- nid + 1;
+        cand <- stem + intToStr(nid)
+    };
+    let out = @cand;
+    mapInsert(ctx.caReservedSyms, out, true);
+    out
+}
+
+def caFreshBinder(ctx: CprAccumCtx, tag: String, hint: String): String =
+    allocFreshCoreBinder(ctx.caBinderIdCnt, tag, hint)
+
+def caRegisterNewFn(ctx: CprAccumCtx, fd: FunDef): Void = {
+    mapInsert(ctx.caFns, fd.fnName, fd);
+    ctx.caNewNamesRev <- Cons(fd.fnName, @ctx.caNewNamesRev)
+}
+
+def caCloneBodyWithFreshParams(
+    ctx: CprAccumCtx,
+    tag: String,
+    fd: FunDef,
+    extraParams: List VarDecl
+): (List VarDecl, TaggedTerm) = {
+    let envRev: Cell (List (String, String)) = cell Nil;
+    let paramsRev: Cell (List VarDecl) = cell Nil;
+    forEach(fd.fnParams, (p: VarDecl) -> {
+        let np = caFreshBinder(ctx, tag, p.vname);
+        envRev <- Cons((p.vname, np), @envRev);
+        paramsRev <- Cons(MkVarDecl { vname: np, vscm: p.vscm }, @paramsRev)
+    });
+    let env = listRev(@envRev);
+    let cloned = coreCloneTerm(
+        MkCoreCloneOps {
+            ccSpan: None,
+            ccFreshBinder: hint -> caFreshBinder(ctx, tag, hint),
+            ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) ->
+                MkTerm { tspan: origTm.tspan, tscm: origTm.tscm, tnode: TmVar(lookupInlineEnv(curEnv, v)) },
+            ccRewriteApplyDir: None,
+            ccRewriteMakeCls: None,
+        },
+        fd.fnBody,
+        env
+    );
+    (listAppend(listRev(@paramsRev), extraParams), cloned)
+}
+
+def caTypeListEqual(xs: List Type, ys: List Type): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> typesEqual(x, y) && caTypeListEqual(xr, yr),
+    _ -> false,
+}
+
+def caIsDivergingCall(ctx: CprAccumCtx, vdName: String): Bool =
+    (vdName == "panic" || vdName == "$gs$contract_fail")
+    && !isShadowedBuiltin(vdName, ctx.caFns, ctx.caExterns)
+
+def caTermMentionsFn(tm: TaggedTerm, targetFn: String): Bool = {
+    let hit = match tm.tnode {
+        TmApplyDir(vd, _) -> vd.vname == targetFn,
+        TmVar(v) -> v == targetFn,
+        TmMakeCls(_, cls, _) -> cls.clsEntry == targetFn,
+        _ -> false,
+    };
+    hit || anyChild(tm, c -> caTermMentionsFn(c, targetFn))
+}
+
+// ============================================================================
+// Strict Purity & Totality Analysis (for `f(args) op rhs` in Sub-opt A)
+// ============================================================================
+
+def caIsPureTotalIntrinsic(name: String): Bool =
+    isTotalIntrinsicForBound(name) && !isCellGetBuiltin(name)
+
+def caIsSafePositiveDivisor(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(LitInt(k)) -> k > 0,
+    TmLit(LitInt32(k)) -> k > 0,
+    TmLit(LitInt64(k)) -> k > 0i64,
+    _ -> false,
+}
+
+def caPatHasStrLit(pat: Pattern): Bool = match pat {
+    PatLit(LitStr(_)) -> true,
+    PatTuple(ps) -> any(ps, p -> caPatHasStrLit(p)),
+    PatCtor(_, ps) -> any(ps, p -> caPatHasStrLit(p)),
+    PatStruct(_, fs) -> any(fs, entry -> {
+        let (_, sub, _, _) = entry;
+        caPatHasStrLit(sub)
+    }),
+    _ -> false,
+}
+
+def caIsStringBinUnsafe(op: BinOp, lty: Type, strCmpPure: Bool): Bool = match lty {
+    TyCon("String") -> match op {
+        // String concatenation allocates on the heap; when `!strCmpPure` (freestanding or user `memcmp`/`sdr_str_cmp_len`),
+        // comparisons invoke user/extern comparator code with observable effects or traps.
+        OpAdd -> true,
+        OpEq -> !strCmpPure,
+        OpNe -> !strCmpPure,
+        OpLt -> !strCmpPure,
+        OpLe -> !strCmpPure,
+        OpGt -> !strCmpPure,
+        OpGe -> !strCmpPure,
+        _ -> false,
+    },
+    _ -> false,
+}
+
+def caIsTermPureTotal(
+    ctx: CprAccumCtx,
+    tm: TaggedTerm,
+    visiting: Map String Bool,
+    depth: Int,
+    hitLimit: Cell Bool
+): Bool =
+    if (depth > 16) {
+        hitLimit <- true;
+        false
+    }
+    else match tm.tnode {
+        TmLit(_) -> true,
+        TmVar(_) -> true,
+        TmGlobalVar(_) -> true,
+        TmTuple(es) -> all(es, e -> caIsTermPureTotal(ctx, e, visiting, depth, hitLimit)),
+        TmBlock(es) -> all(es, e -> caIsTermPureTotal(ctx, e, visiting, depth, hitLimit)),
+        TmMakeData(_, _, fs, _, _) -> all(fs, f -> caIsTermPureTotal(ctx, f, visiting, depth, hitLimit)),
+        TmGetTag(e) -> caIsTermPureTotal(ctx, e, visiting, depth, hitLimit),
+        TmUn(_, e) -> caIsTermPureTotal(ctx, e, visiting, depth, hitLimit),
+        TmBin(op, l, r) -> {
+            let strUnsafe = caIsStringBinUnsafe(op, schemeBody(l.tscm), ctx.caStrCmpPure);
+            let divSafe = match op {
+                OpDiv -> match schemeBody(tm.tscm) {
+                    TyCon("Float") -> true,
+                    TyCon("Float32") -> true,
+                    _ -> caIsSafePositiveDivisor(r),
+                },
+                OpRem -> caIsSafePositiveDivisor(r),
+                _ -> true,
+            };
+            !strUnsafe
+            && divSafe
+            && caIsTermPureTotal(ctx, l, visiting, depth, hitLimit)
+            && caIsTermPureTotal(ctx, r, visiting, depth, hitLimit)
+        },
+        TmLet(_, v, b) ->
+            caIsTermPureTotal(ctx, v, visiting, depth, hitLimit)
+            && caIsTermPureTotal(ctx, b, visiting, depth, hitLimit),
+        TmIf(c, t, e) ->
+            caIsTermPureTotal(ctx, c, visiting, depth, hitLimit)
+            && caIsTermPureTotal(ctx, t, visiting, depth, hitLimit)
+            && caIsTermPureTotal(ctx, e, visiting, depth, hitLimit),
+        TmMatch(s, arms) -> {
+            let strPatUnsafe = !ctx.caStrCmpPure;
+            caIsTermPureTotal(ctx, s, visiting, depth, hitLimit)
+            && all(arms, (a: CoreArm) -> match a.caGuard {
+                // Guarded match arms can trap via `sdr_match_fail` or guard effects; when `!caStrCmpPure`, `PatLit(LitStr)` invokes `sdr_str_cmp_len`/`memcmp`.
+                Some(_) -> false,
+                None ->
+                    (!strPatUnsafe || !caPatHasStrLit(a.caPat))
+                    && caIsTermPureTotal(ctx, a.caBody, visiting, depth, hitLimit),
+            })
+        },
+        TmMakeCls(_, _, _) -> false,
+        TmWhile(_, _) -> false,
+        TmApplyCls(_, _) -> false,
+        TmApplyDir(vd, args) ->
+            all(args, a -> caIsTermPureTotal(ctx, a, visiting, depth, hitLimit))
+            && (if (!isShadowedBuiltin(vd.vname, ctx.caFns, ctx.caExterns) && caIsPureTotalIntrinsic(vd.vname)) true
+                else if (mapContains(ctx.caExterns, vd.vname)) false
+                else caIsFnPureTotal(ctx, vd.vname, visiting, depth + 1, hitLimit)),
+    }
+
+def caIsFnPureTotal(
+    ctx: CprAccumCtx,
+    fnName: String,
+    visiting: Map String Bool,
+    depth: Int,
+    hitLimit: Cell Bool
+): Bool =
+    if (depth > 12 || mapContains(visiting, fnName)) {
+        hitLimit <- true;
+        false
+    }
+    else match mapGet(ctx.caPureTotalMemo, fnName) {
+        Some(cached) -> cached,
+        None -> match mapGet(ctx.caFns, fnName) {
+            None -> false,
+            Some(fd) -> {
+                let localHit = cell false;
+                mapInsert(visiting, fnName, true);
+                let ok = caIsTermPureTotal(ctx, fd.fnBody, visiting, depth, localHit);
+                let _ = mapRemove(visiting, fnName);
+                if (@localHit) hitLimit <- true
+                else mapInsert(ctx.caPureTotalMemo, fnName, ok);
+                ok
+            },
+        },
+    }
+
+// ============================================================================
+// Sub-optimization B: CPR (Constructed Product Result) Worker-Wrapper
+// ============================================================================
+
+data CprCtorShape {
+    CprCtorShape {
+        csAdtName: String,
+        csCtorName: String,
+        csTag: Int,
+        csFieldTys: List Type,
+        csTypeArgs: List Type,
+    },
+}
+
+data CprPathSummary {
+    CprPathDiverge,
+    CprPathSelfTail,
+    CprPathCtor(CprCtorShape),
+    CprPathBad,
+}
+
+data CprFnInfo {
+    CprFnInfo {
+        ciShape: CprCtorShape,
+        ciWorkerVd: VarDecl,
+        ciWorkerRetTy: Type,
+        ciParamCount: Int,
+        ciAdtRetTy: Type,
+    },
+}
+
+def cprTypeBlocksOpt(ty: Type): Bool = match ty {
+    TyVoid -> false,
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyCon(n) ->
+        n == "ScopedPtr" || n == "$Scoped" || n == "Task"
+        || n == "ForeignPtr" || n == "Ptr" || n == "AtomicInt"
+        || n == "GCHandle" || n == "CFnPtr" || n == "CArray"
+        || n == "Cell" || n == "MutArray" || n == "MVar" || n == "Chan" || n == "Actor"
+        || match parseCArrayLen(n) { Some(_) -> true, None -> false },
+    TyArr(_, ps, r) -> any(ps, cprTypeBlocksOpt) || cprTypeBlocksOpt(r),
+    TyTuple(es) -> any(es, cprTypeBlocksOpt),
+    TyComp(b, a) -> {
+        let blockedHead = match b {
+            TyCon(bn) ->
+                bn == "ScopedPtr" || bn == "$Scoped" || bn == "Task"
+                || bn == "ForeignPtr" || bn == "Ptr" || bn == "CArray"
+                || bn == "Simd" || bn == "GCHandle" || bn == "CFnPtr"
+                || bn == "Cell" || bn == "MutArray" || bn == "MVar" || bn == "Chan" || bn == "Actor",
+            _ -> false,
+        };
+        blockedHead || cprTypeBlocksOpt(b) || cprTypeBlocksOpt(a)
+    },
+}
+
+def cprAdtFieldHasMutContainer(
+    adtReg: Map String AdtInfo,
+    ty: Type,
+    visiting: List String,
+    depth: Int
+): Bool =
+    if (depth > 12) true
+    else match ty {
+        TyVoid -> false,
+        TyVar(_) -> true,
+        TyFresh(_) -> true,
+        TyTuple(es) -> any(es, e -> cprAdtFieldHasMutContainer(adtReg, e, visiting, depth + 1)),
+        TyArr(_, _, _) -> false,
+        TyCon(n) ->
+            if (n == "Cell" || n == "MutArray" || n == "MVar" || n == "Chan" || n == "Actor"
+                || n == "ScopedPtr" || n == "$Scoped" || n == "Task" || n == "ForeignPtr" || n == "Ptr" || n == "CArray") true
+            else if (listContainsStr(visiting, n)) false
+            else match mapGet(adtReg, n) {
+                None -> false,
+                Some(ainfo) -> {
+                    let vis2 = Cons(n, visiting);
+                    any(ainfo.variants, (vi: VariantInfo) ->
+                        any(vi.fieldTypes, ft -> cprAdtFieldHasMutContainer(adtReg, ft, vis2, depth + 1))
+                    )
+                },
+            },
+        TyComp(b, a) -> {
+            let base = match b { TyCon(bn) -> bn, _ -> "" };
+            if (base == "Cell" || base == "MutArray" || base == "MVar" || base == "Chan" || base == "Actor"
+                || base == "ScopedPtr" || base == "Task" || base == "CArray" || base == "GCHandle" || base == "CFnPtr") true
+            else cprAdtFieldHasMutContainer(adtReg, b, visiting, depth + 1)
+                || cprAdtFieldHasMutContainer(adtReg, a, visiting, depth + 1)
+        },
+    }
+
+def cprFindVariantByTag(vs: List VariantInfo, tag: Int): Option VariantInfo = match vs {
+    Nil -> None,
+    Cons(v, rest) -> if (v.tag == tag) Some(v) else cprFindVariantByTag(rest, tag),
+}
+
+def cprValidateCtor(
+    ctx: CprAccumCtx,
+    adtName: String,
+    tag: Int,
+    fields: List TaggedTerm,
+    fieldTys: List Type,
+    typeArgs: List Type
+): Option CprCtorShape = {
+    let nf = listLen(fields);
+    if (nf < 1 || nf > 4 || nf != listLen(fieldTys)) None
+    else if (!all(fieldTys, ft -> isTypeConcrete(ft) && !cprTypeBlocksOpt(ft))) None
+    else if (!all(typeArgs, ta -> isTypeConcrete(ta) && !cprTypeBlocksOpt(ta))) None
+    else if (nf >= 2 && any(fieldTys, ft -> match ft { TyVoid -> true, _ -> false })) None
+    else match mapGet(ctx.caAdtReg, adtName) {
+        None -> None,
+        Some(ainfo) ->
+            if (ainfo.isCStruct) None
+            else match cprFindVariantByTag(ainfo.variants, tag) {
+                None -> None,
+                Some(vinfo) ->
+                    if (listLen(vinfo.fieldTypes) != nf) None
+                    else if (any(fieldTys, ft -> cprAdtFieldHasMutContainer(ctx.caAdtReg, ft, Nil, 0))) None
+                    else {
+                        let fieldsMatchTys = cell true;
+                        forEachZip(fields, fieldTys, (fl: TaggedTerm, ft: Type) ->
+                            if (!typesEqual(schemeBody(fl.tscm), ft)) fieldsMatchTys <- false
+                        );
+                        if (!@fieldsMatchTys) None
+                        else Some(CprCtorShape {
+                            csAdtName: adtName,
+                            csCtorName: vinfo.vname,
+                            csTag: tag,
+                            csFieldTys: fieldTys,
+                            csTypeArgs: typeArgs,
+                        })
+                    },
+            },
+    }
+}
+
+def cprMergeSummary(s1: CprPathSummary, s2: CprPathSummary): CprPathSummary = match (s1, s2) {
+    (CprPathBad, _) -> CprPathBad,
+    (_, CprPathBad) -> CprPathBad,
+    (CprPathDiverge, s) -> s,
+    (s, CprPathDiverge) -> s,
+    (CprPathSelfTail, s) -> s,
+    (s, CprPathSelfTail) -> s,
+    (CprPathCtor(c1), CprPathCtor(c2)) ->
+        if (
+            c1.csAdtName == c2.csAdtName
+            && c1.csTag == c2.csTag
+            && c1.csCtorName == c2.csCtorName
+            && caTypeListEqual(c1.csFieldTys, c2.csFieldTys)
+            && caTypeListEqual(c1.csTypeArgs, c2.csTypeArgs)
+        ) CprPathCtor(c1)
+        else CprPathBad,
+}
+
+def cprAnalyzeBlockTail(
+    ctx: CprAccumCtx,
+    fnName: String,
+    arity: Int,
+    es: List TaggedTerm
+): CprPathSummary = match es {
+    Nil -> CprPathBad,
+    Cons(last, Nil) -> cprAnalyzeTerm(ctx, fnName, arity, last),
+    Cons(_, rest) -> cprAnalyzeBlockTail(ctx, fnName, arity, rest),
+}
+
+def cprDirectSelfCallInField(fnName: String, tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, _) -> vd.vname == fnName,
+    _ -> false,
+}
+
+def cprAnalyzeTerm(
+    ctx: CprAccumCtx,
+    fnName: String,
+    arity: Int,
+    tm: TaggedTerm
+): CprPathSummary = match tm.tnode {
+    TmApplyDir(vd, _) if (caIsDivergingCall(ctx, vd.vname)) -> CprPathDiverge,
+    TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == arity) -> CprPathSelfTail,
+    TmMakeData(adtName, tag, fields, fieldTys, typeArgs) ->
+        if (any(fields, fl -> cprDirectSelfCallInField(fnName, fl))) CprPathBad
+        else match cprValidateCtor(ctx, adtName, tag, fields, fieldTys, typeArgs) {
+            Some(shape) -> CprPathCtor(shape),
+            None -> CprPathBad,
+        },
+    TmLet(_, _, b) -> cprAnalyzeTerm(ctx, fnName, arity, b),
+    TmMakeCls(_, _, b) -> cprAnalyzeTerm(ctx, fnName, arity, b),
+    TmBlock(es) -> cprAnalyzeBlockTail(ctx, fnName, arity, es),
+    TmIf(_, t, e) -> cprMergeSummary(
+        cprAnalyzeTerm(ctx, fnName, arity, t),
+        cprAnalyzeTerm(ctx, fnName, arity, e)
+    ),
+    TmMatch(_, arms) -> match arms {
+        Nil -> CprPathDiverge,
+        _ -> foldl(arms, CprPathDiverge, (acc, a: CoreArm) ->
+            cprMergeSummary(acc, cprAnalyzeTerm(ctx, fnName, arity, a.caBody))
+        ),
+    },
+    _ -> CprPathBad,
+}
+
+def cprWorkerRetTy(shape: CprCtorShape): Type = match shape.csFieldTys {
+    Cons(t0, Nil) -> t0,
+    ts -> TyTuple(ts),
+}
+
+def cprRewriteWorkerBlockLast(
+    ctx: CprAccumCtx,
+    fnName: String,
+    workerVd: VarDecl,
+    arity: Int,
+    workerRetTy: Type,
+    es: List TaggedTerm
+): List TaggedTerm = match es {
+    Nil -> Nil,
+    Cons(last, Nil) -> [cprRewriteWorkerBody(ctx, fnName, workerVd, arity, workerRetTy, last)],
+    Cons(hd, rest) -> Cons(hd, cprRewriteWorkerBlockLast(ctx, fnName, workerVd, arity, workerRetTy, rest)),
+}
+
+def cprRewriteWorkerBody(
+    ctx: CprAccumCtx,
+    fnName: String,
+    workerVd: VarDecl,
+    arity: Int,
+    workerRetTy: Type,
+    tm: TaggedTerm
+): TaggedTerm = {
+    let wScm = ScmMono(workerRetTy);
+    match tm.tnode {
+        TmMakeData(_, _, fields, _, _) -> match fields {
+            Cons(f0, Nil) -> f0,
+            _ -> MkTerm { tspan: tm.tspan, tscm: wScm, tnode: TmTuple(fields) },
+        },
+        TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == arity) ->
+            MkTerm { tspan: tm.tspan, tscm: wScm, tnode: TmApplyDir(workerVd, args) },
+        TmApplyDir(vd, args) if (caIsDivergingCall(ctx, vd.vname)) ->
+            MkTerm { tspan: tm.tspan, tscm: wScm, tnode: TmApplyDir(vd, args) },
+        TmLet(vd, v, b) -> MkTerm {
+            tspan: tm.tspan, tscm: wScm,
+            tnode: TmLet(vd, v, cprRewriteWorkerBody(ctx, fnName, workerVd, arity, workerRetTy, b)),
+        },
+        TmMakeCls(vd, cls, b) -> MkTerm {
+            tspan: tm.tspan, tscm: wScm,
+            tnode: TmMakeCls(vd, cls, cprRewriteWorkerBody(ctx, fnName, workerVd, arity, workerRetTy, b)),
+        },
+        TmBlock(es) -> MkTerm {
+            tspan: tm.tspan, tscm: wScm,
+            tnode: TmBlock(cprRewriteWorkerBlockLast(ctx, fnName, workerVd, arity, workerRetTy, es)),
+        },
+        TmIf(c, t, e) -> MkTerm {
+            tspan: tm.tspan, tscm: wScm,
+            tnode: TmIf(
+                c,
+                cprRewriteWorkerBody(ctx, fnName, workerVd, arity, workerRetTy, t),
+                cprRewriteWorkerBody(ctx, fnName, workerVd, arity, workerRetTy, e)
+            ),
+        },
+        TmMatch(s, arms) -> MkTerm {
+            tspan: tm.tspan, tscm: wScm,
+            tnode: TmMatch(s, listMap(arms, (a: CoreArm) -> MkCoreArm {
+                caPat: a.caPat,
+                caGuard: a.caGuard,
+                caBody: cprRewriteWorkerBody(ctx, fnName, workerVd, arity, workerRetTy, a.caBody),
+            })),
+        },
+        _ -> tm,
+    }
+}
+
+def cprIsArmAlwaysMatch(pat: Pattern, guardOpt: Option TaggedTerm): Bool = match guardOpt {
+    Some(_) -> false,
+    None -> match pat {
+        PatWild -> true,
+        PatVar(_, _) -> true,
+        PatCtor(_, subPats) -> all(subPats, p -> match p { PatWild -> true, PatVar(_, _) -> true, _ -> false }),
+        _ -> false,
+    },
+}
+
+def cprFilterAndRewriteArms(
+    info: CprFnInfo,
+    arms: List CoreArm,
+    refVars: Map String Bool
+): Option (List CoreArm) = {
+    let nFields = listLen(info.ciShape.csFieldTys);
+    let ctorName = info.ciShape.csCtorName;
+    let outRev: Cell (List CoreArm) = cell Nil;
+    let ok = cell true;
+    let done = cell false;
+    forEach(arms, (arm: CoreArm) -> if (@ok && !@done) {
+        match arm.caPat {
+            PatWild -> {
+                outRev <- Cons(arm, @outRev);
+                match arm.caGuard { None -> done <- true, Some(_) -> () }
+            },
+            PatVar(v, _) ->
+                // O(1) lookup against all variables referenced anywhere in the enclosing term
+                if (mapContains(refVars, v)) ok <- false
+                else {
+                    outRev <- Cons(MkCoreArm { caPat: PatWild, caGuard: arm.caGuard, caBody: arm.caBody }, @outRev);
+                    match arm.caGuard { None -> done <- true, Some(_) -> () }
+                },
+            PatCtor(cn, subPats) ->
+                if (cn != ctorName) ()
+                else if (listLen(subPats) != nFields) ok <- false
+                else {
+                    let rwPat = match subPats {
+                        Cons(p0, Nil) -> p0,
+                        _ -> PatTuple(subPats),
+                    };
+                    outRev <- Cons(MkCoreArm { caPat: rwPat, caGuard: arm.caGuard, caBody: arm.caBody }, @outRev);
+                    if (cprIsArmAlwaysMatch(arm.caPat, arm.caGuard)) done <- true
+                },
+            _ -> ok <- false,
+        }
+    });
+    if (!@ok) None
+    else {
+        let kept = listRev(@outRev);
+        match kept {
+            Nil -> None,
+            _ -> Some(kept),
+        }
+    }
+}
+
+def cprBuildRewrittenMatch(
+    ctx: CprAccumCtx,
+    info: CprFnInfo,
+    scrutWorkerTerm: TaggedTerm,
+    rewrittenArms: List CoreArm,
+    sp: Span,
+    resScm: Scheme
+): TaggedTerm = {
+    let nFields = listLen(info.ciShape.csFieldTys);
+    match rewrittenArms {
+        Cons(onlyArm, Nil) if (match onlyArm.caGuard { None -> true, Some(_) -> false }) ->
+            if (nFields == 1) {
+                let ft0 = match info.ciShape.csFieldTys { Cons(t, _) -> t, Nil -> TyVoid };
+                match onlyArm.caPat {
+                    PatWild -> {
+                        let unusedNm = caFreshBinder(ctx, "cpr", "unused");
+                        let vd = MkVarDecl { vname: unusedNm, vscm: ScmMono(ft0) };
+                        MkTerm { tspan: sp, tscm: resScm, tnode: TmLet(vd, scrutWorkerTerm, onlyArm.caBody) }
+                    },
+                    PatVar(v, _) -> {
+                        let vd = MkVarDecl { vname: v, vscm: ScmMono(ft0) };
+                        MkTerm { tspan: sp, tscm: resScm, tnode: TmLet(vd, scrutWorkerTerm, onlyArm.caBody) }
+                    },
+                    _ -> MkTerm { tspan: sp, tscm: resScm, tnode: TmMatch(scrutWorkerTerm, rewrittenArms) },
+                }
+            } else {
+                match onlyArm.caPat {
+                    PatWild -> {
+                        let unusedNm = caFreshBinder(ctx, "cpr", "unused");
+                        let vd = MkVarDecl { vname: unusedNm, vscm: ScmMono(info.ciWorkerRetTy) };
+                        MkTerm { tspan: sp, tscm: resScm, tnode: TmLet(vd, scrutWorkerTerm, onlyArm.caBody) }
+                    },
+                    _ -> MkTerm { tspan: sp, tscm: resScm, tnode: TmMatch(scrutWorkerTerm, rewrittenArms) },
+                }
+            },
+        _ -> MkTerm { tspan: sp, tscm: resScm, tnode: TmMatch(scrutWorkerTerm, rewrittenArms) },
+    }
+}
+
+data CprBinderInfo {
+    CprBinderInfo {
+        cbBinder: String,
+        cbFnName: String,
+        cbParamCount: Int,
+        cbAdtRetTy: Type,
+        cbDefLoopDepth: Int,
+        cbMatchCnt: Cell Int,
+        cbMatchedArms: Cell (Option (List CoreArm)),
+        cbInvalid: Cell Bool,
+    },
+}
+
+data CprScanEnv {
+    CprScanEnv {
+        csCands: Map String CprFnInfo,
+        csCounts: Map String Int,
+        csAllBinders: Map String CprBinderInfo,
+        csActiveBinders: Map String CprBinderInfo,
+        csBindCount: Map String Int,
+        csShadowDepth: Map String Int,
+        csRefVars: Map String Bool,
+        csDirectMatchesRev: Cell (List (String, List CoreArm)),
+    },
+}
+
+data CprTermScanResult {
+    CprTermScanResult {
+        ctsBinders: Map String CprBinderInfo,
+        ctsRefVars: Map String Bool,
+    },
+}
+
+data CprActiveVarRepl {
+    CprActiveVarRepl {
+        arInfo: CprFnInfo,
+        arScrutVar: TaggedTerm,
+    },
+}
+
+def cprMapGetInt0(m: Map String Int, k: String): Int =
+    match mapGet(m, k) { Some(n) -> n, None -> 0 }
+
+def cprBumpCount(counts: Map String Int, fnm: String): Void = {
+    let prev = cprMapGetInt0(counts, fnm);
+    mapInsert(counts, fnm, prev + 1)
+}
+
+def cprEnterBinder(env: CprScanEnv, nm: String): Void = {
+    let cnt = cprMapGetInt0(env.csBindCount, nm) + 1;
+    let dep = cprMapGetInt0(env.csShadowDepth, nm) + 1;
+    mapInsert(env.csBindCount, nm, cnt);
+    mapInsert(env.csShadowDepth, nm, dep);
+    if (cnt > 1 || dep > 1) {
+        match mapGet(env.csAllBinders, nm) {
+            Some(bi) -> bi.cbInvalid <- true,
+            None -> (),
+        };
+        let _ = mapRemove(env.csActiveBinders, nm);
+        ()
+    }
+}
+
+def cprExitBinder(env: CprScanEnv, nm: String): Void = {
+    let dep = cprMapGetInt0(env.csShadowDepth, nm);
+    if (dep <= 1) {
+        let _ = mapRemove(env.csShadowDepth, nm);
+        ()
+    } else mapInsert(env.csShadowDepth, nm, dep - 1);
+    let _ = mapRemove(env.csActiveBinders, nm);
+    ()
+}
+
+def cprScanTerm(env: CprScanEnv, tm: TaggedTerm, loopDepth: Int): Void = {
+    let scanArms = (arms: List CoreArm, depthVal: Int) -> forEach(arms, (a: CoreArm) -> {
+        let bound = patBoundNames(a.caPat, Nil);
+        forEach(bound, bn -> cprEnterBinder(env, bn));
+        match a.caGuard { Some(g) -> cprScanTerm(env, g, depthVal), None -> () };
+        cprScanTerm(env, a.caBody, depthVal);
+        forEach(listRev(bound), bn -> cprExitBinder(env, bn))
+    });
+    match tm.tnode {
+        TmVar(v) -> {
+            mapInsert(env.csRefVars, v, true);
+            match mapGet(env.csActiveBinders, v) {
+                Some(bi) -> bi.cbInvalid <- true,
+                None -> (),
+            }
+        },
+        TmMakeCls(vd, cls, body) -> {
+            forEach(cls.clsFvs, fv -> {
+                mapInsert(env.csRefVars, fv, true);
+                match mapGet(env.csActiveBinders, fv) {
+                    Some(bi) -> bi.cbInvalid <- true,
+                    None -> (),
+                }
+            });
+            cprEnterBinder(env, vd.vname);
+            cprScanTerm(env, body, loopDepth);
+            cprExitBinder(env, vd.vname)
+        },
+        TmWhile(c, b) -> {
+            cprScanTerm(env, c, loopDepth + 1);
+            cprScanTerm(env, b, loopDepth + 1)
+        },
+        TmLet(vd, rhs, body) -> {
+            cprScanTerm(env, rhs, loopDepth);
+            cprEnterBinder(env, vd.vname);
+            if (cprMapGetInt0(env.csBindCount, vd.vname) == 1 && cprMapGetInt0(env.csShadowDepth, vd.vname) == 1) {
+                match rhs.tnode {
+                    TmApplyDir(fvd, args) -> match mapGet(env.csCands, fvd.vname) {
+                        Some(info) if (
+                            listLen(args) == info.ciParamCount
+                            && typesEqual(schemeBody(rhs.tscm), info.ciAdtRetTy)
+                        ) -> {
+                            let bi = CprBinderInfo {
+                                cbBinder: vd.vname,
+                                cbFnName: fvd.vname,
+                                cbParamCount: info.ciParamCount,
+                                cbAdtRetTy: info.ciAdtRetTy,
+                                cbDefLoopDepth: loopDepth,
+                                cbMatchCnt: cell 0,
+                                cbMatchedArms: cell None,
+                                cbInvalid: cell false,
+                            };
+                            mapInsert(env.csAllBinders, vd.vname, bi);
+                            mapInsert(env.csActiveBinders, vd.vname, bi)
+                        },
+                        _ -> (),
+                    },
+                    _ -> (),
+                }
+            };
+            cprScanTerm(env, body, loopDepth);
+            cprExitBinder(env, vd.vname)
+        },
+        TmMatch(s, arms) -> match s.tnode {
+            TmVar(sv) -> match mapGet(env.csActiveBinders, sv) {
+                Some(bi) -> {
+                    if (loopDepth != bi.cbDefLoopDepth || @bi.cbMatchCnt > 0 || @bi.cbInvalid) bi.cbInvalid <- true
+                    else {
+                        bi.cbMatchCnt <- 1;
+                        bi.cbMatchedArms <- Some(arms)
+                    };
+                    scanArms(arms, loopDepth)
+                },
+                None -> {
+                    cprScanTerm(env, s, loopDepth);
+                    scanArms(arms, loopDepth)
+                },
+            },
+            TmApplyDir(vd, args) -> {
+                match mapGet(env.csCands, vd.vname) {
+                    Some(info) if (
+                        listLen(args) == info.ciParamCount
+                        && typesEqual(schemeBody(s.tscm), info.ciAdtRetTy)
+                    ) -> env.csDirectMatchesRev <- Cons((vd.vname, arms), @env.csDirectMatchesRev),
+                    _ -> (),
+                };
+                cprScanTerm(env, s, loopDepth);
+                scanArms(arms, loopDepth)
+            },
+            _ -> {
+                cprScanTerm(env, s, loopDepth);
+                scanArms(arms, loopDepth)
+            },
+        },
+        _ -> eachChild(tm, ch -> cprScanTerm(env, ch, loopDepth)),
+    }
+}
+
+def cprCollectBindersForTerm(
+    tm: TaggedTerm,
+    cands: Map String CprFnInfo,
+    counts: Map String Int
+): CprTermScanResult = {
+    let env = CprScanEnv {
+        csCands: cands,
+        csCounts: counts,
+        csAllBinders: mapNew(),
+        csActiveBinders: mapNew(),
+        csBindCount: mapNew(),
+        csShadowDepth: mapNew(),
+        csRefVars: mapNew(),
+        csDirectMatchesRev: cell Nil,
+    };
+    cprScanTerm(env, tm, 0);
+    forEach(@env.csDirectMatchesRev, entry -> {
+        let (fnm, arms) = entry;
+        forEach(mapGet(cands, fnm), (info: CprFnInfo) ->
+            match cprFilterAndRewriteArms(info, arms, env.csRefVars) {
+                Some(_) -> cprBumpCount(counts, fnm),
+                None -> (),
+            }
+        )
+    });
+    forEach(mapKeys(env.csAllBinders), nm -> forEach(mapGet(env.csAllBinders, nm), (bi: CprBinderInfo) ->
+        if (cprMapGetInt0(env.csBindCount, nm) != 1 || @bi.cbInvalid || @bi.cbMatchCnt != 1) {
+            bi.cbInvalid <- true
+        } else {
+            match (mapGet(cands, bi.cbFnName), @bi.cbMatchedArms) {
+                (Some(info), Some(arms)) -> match cprFilterAndRewriteArms(info, arms, env.csRefVars) {
+                    Some(_) -> cprBumpCount(counts, bi.cbFnName),
+                    None -> bi.cbInvalid <- true,
+                },
+                _ -> bi.cbInvalid <- true,
+            }
+        }
+    ));
+    CprTermScanResult {
+        ctsBinders: env.csAllBinders,
+        ctsRefVars: env.csRefVars,
+    }
+}
+
+def cprRewriteArmTerms(
+    ctx: CprAccumCtx,
+    arms: List CoreArm,
+    activeCpr: Map String CprFnInfo,
+    binderInfos: Map String CprBinderInfo,
+    refVars: Map String Bool,
+    activeRepls: Map String CprActiveVarRepl,
+    rwFn: (CprAccumCtx, TaggedTerm, Map String CprFnInfo, Map String CprBinderInfo, Map String Bool, Map String CprActiveVarRepl) -> TaggedTerm
+): List CoreArm =
+    listMap(arms, (a: CoreArm) -> MkCoreArm {
+        caPat: a.caPat,
+        caGuard: mapOption(a.caGuard, g -> rwFn(ctx, g, activeCpr, binderInfos, refVars, activeRepls)),
+        caBody: rwFn(ctx, a.caBody, activeCpr, binderInfos, refVars, activeRepls),
+    })
+
+def cprRewriteTermCallSites(
+    ctx: CprAccumCtx,
+    tm: TaggedTerm,
+    activeCpr: Map String CprFnInfo,
+    binderInfos: Map String CprBinderInfo,
+    refVars: Map String Bool,
+    activeRepls: Map String CprActiveVarRepl
+): TaggedTerm = {
+    let sp = tm.tspan;
+    let sc = tm.tscm;
+    match tm.tnode {
+        TmMatch(s, arms) -> match s.tnode {
+            TmVar(sv) -> match mapGet(activeRepls, sv) {
+                Some(repl) -> match cprFilterAndRewriteArms(repl.arInfo, arms, refVars) {
+                    Some(rwArms0) -> {
+                        let rwArms = cprRewriteArmTerms(ctx, rwArms0, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
+                        cprBuildRewrittenMatch(ctx, repl.arInfo, repl.arScrutVar, rwArms, sp, sc)
+                    },
+                    None -> {
+                        let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
+                        MkTerm { tspan: sp, tscm: sc, tnode: TmMatch(s, arms2) }
+                    },
+                },
+                None -> {
+                    let s2 = cprRewriteTermCallSites(ctx, s, activeCpr, binderInfos, refVars, activeRepls);
+                    let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
+                    MkTerm { tspan: sp, tscm: sc, tnode: TmMatch(s2, arms2) }
+                },
+            },
+            TmApplyDir(vd, args) -> {
+                let args2 = listMap(args, a -> cprRewriteTermCallSites(ctx, a, activeCpr, binderInfos, refVars, activeRepls));
+                let s2 = MkTerm { tspan: s.tspan, tscm: s.tscm, tnode: TmApplyDir(vd, args2) };
+                match mapGet(activeCpr, vd.vname) {
+                    Some(info) if (
+                        listLen(args2) == info.ciParamCount
+                        && typesEqual(schemeBody(s.tscm), info.ciAdtRetTy)
+                    ) -> match cprFilterAndRewriteArms(info, arms, refVars) {
+                        Some(rwArms0) -> {
+                            let rwArms = cprRewriteArmTerms(ctx, rwArms0, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
+                            let wCall = MkTerm {
+                                tspan: s.tspan,
+                                tscm: ScmMono(info.ciWorkerRetTy),
+                                tnode: TmApplyDir(info.ciWorkerVd, args2),
+                            };
+                            ctx.caStats.stCprElided <- @ctx.caStats.stCprElided + 1;
+                            cprBuildRewrittenMatch(ctx, info, wCall, rwArms, sp, sc)
+                        },
+                        None -> {
+                            let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
+                            MkTerm { tspan: sp, tscm: sc, tnode: TmMatch(s2, arms2) }
+                        },
+                    },
+                    _ -> {
+                        let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
+                        MkTerm { tspan: sp, tscm: sc, tnode: TmMatch(s2, arms2) }
+                    },
+                }
+            },
+            _ -> {
+                let s2 = cprRewriteTermCallSites(ctx, s, activeCpr, binderInfos, refVars, activeRepls);
+                let arms2 = cprRewriteArmTerms(ctx, arms, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
+                MkTerm { tspan: sp, tscm: sc, tnode: TmMatch(s2, arms2) }
+            },
+        },
+        TmLet(vd, rhs, body) -> {
+            let rhs2 = cprRewriteTermCallSites(ctx, rhs, activeCpr, binderInfos, refVars, activeRepls);
+            let handled = match (mapGet(binderInfos, vd.vname), rhs2.tnode) {
+                (Some(bi), TmApplyDir(fvd, args2)) if (!@bi.cbInvalid && @bi.cbMatchCnt == 1) ->
+                    match mapGet(activeCpr, fvd.vname) {
+                        Some(info) if (
+                            listLen(args2) == info.ciParamCount
+                            && typesEqual(schemeBody(rhs2.tscm), info.ciAdtRetTy)
+                        ) -> {
+                            let wCall = MkTerm {
+                                tspan: rhs2.tspan,
+                                tscm: ScmMono(info.ciWorkerRetTy),
+                                tnode: TmApplyDir(info.ciWorkerVd, args2),
+                            };
+                            match body.tnode {
+                                TmMatch(bs, bArms) if (match bs.tnode { TmVar(sv) -> sv == vd.vname, _ -> false }) ->
+                                    match cprFilterAndRewriteArms(info, bArms, refVars) {
+                                        Some(rwArms0) -> {
+                                            let rwArms = cprRewriteArmTerms(ctx, rwArms0, activeCpr, binderInfos, refVars, activeRepls, cprRewriteTermCallSites);
+                                            ctx.caStats.stCprElided <- @ctx.caStats.stCprElided + 1;
+                                            Some(cprBuildRewrittenMatch(ctx, info, wCall, rwArms, sp, sc))
+                                        },
+                                        None -> None,
+                                    },
+                                _ -> {
+                                    let scrutNm = caFreshBinder(ctx, "cpr", "r");
+                                    let scrutVd = MkVarDecl { vname: scrutNm, vscm: ScmMono(info.ciWorkerRetTy) };
+                                    let scrutVar = MkTerm { tspan: rhs2.tspan, tscm: ScmMono(info.ciWorkerRetTy), tnode: TmVar(scrutNm) };
+                                    mapInsert(activeRepls, vd.vname, CprActiveVarRepl {
+                                        arInfo: info,
+                                        arScrutVar: scrutVar,
+                                    });
+                                    let body2 = cprRewriteTermCallSites(ctx, body, activeCpr, binderInfos, refVars, activeRepls);
+                                    let _ = mapRemove(activeRepls, vd.vname);
+                                    ctx.caStats.stCprElided <- @ctx.caStats.stCprElided + 1;
+                                    Some(MkTerm { tspan: sp, tscm: sc, tnode: TmLet(scrutVd, wCall, body2) })
+                                },
+                            }
+                        },
+                        _ -> None,
+                    },
+                _ -> None,
+            };
+            match handled {
+                Some(rwTerm) -> rwTerm,
+                None -> {
+                    let body2 = cprRewriteTermCallSites(ctx, body, activeCpr, binderInfos, refVars, activeRepls);
+                    MkTerm { tspan: sp, tscm: sc, tnode: TmLet(vd, rhs2, body2) }
+                },
+            }
+        },
+        _ -> mapChildren(tm, c -> cprRewriteTermCallSites(ctx, c, activeCpr, binderInfos, refVars, activeRepls)),
+    }
+}
+
+def cprIsEligibleFnMeta(ctx: CprAccumCtx, fnName: String, fd: FunDef): Bool =
+    fnName != "main"
+    && fnName != "$root.main"
+    && !mapContains(ctx.caSkipFns, fnName)
+    && !mapContains(ctx.caCExports, fnName)
+    && !mapContains(ctx.caCtors, fnName)
+    && !mapContains(ctx.caVerifiedFns, fnName)
+    && !mapContains(ctx.caExterns, fnName)
+    && !strContains(fnName, "$cpr$")
+    && !strContains(fnName, "$acc$")
+    && match fd.fnFvs { Nil -> true, Cons(_, _) -> false }
+
+def runCprWorkerWrapperPass(
+    ctx: CprAccumCtx,
+    fnNames: List String,
+    globals: List GlobalValDef
+): List GlobalValDef = {
+    let candidates: Map String CprFnInfo = mapNew();
+    forEach(fnNames, fnm -> forEach(mapGet(ctx.caFns, fnm), (fd: FunDef) ->
+        if (cprIsEligibleFnMeta(ctx, fnm, fd)) {
+            match schemeBody(fd.fnScm) {
+                TyArr(_, paramTys, retTy) if (isTypeConcrete(retTy) && all(paramTys, isTypeConcrete) && !cprTypeBlocksOpt(retTy)) -> {
+                    let arity = listLen(fd.fnParams);
+                    match cprAnalyzeTerm(ctx, fnm, arity, fd.fnBody) {
+                        CprPathCtor(shape) -> {
+                            let wRetTy = cprWorkerRetTy(shape);
+                            let wName = fnm + "$cpr$pending";
+                            let wScm = ScmMono(TyArr(TyVoid, paramTys, wRetTy));
+                            mapInsert(candidates, fnm, CprFnInfo {
+                                ciShape: shape,
+                                ciWorkerVd: MkVarDecl { vname: wName, vscm: wScm },
+                                ciWorkerRetTy: wRetTy,
+                                ciParamCount: arity,
+                                ciAdtRetTy: retTy,
+                            })
+                        },
+                        _ -> (),
+                    }
+                },
+                _ -> (),
+            }
+        }
+    ));
+    let callCounts: Map String Int = mapNew();
+    let fnScanMap: Map String CprTermScanResult = mapNew();
+    forEach(fnNames, fnm -> forEach(mapGet(ctx.caFns, fnm), (fd: FunDef) ->
+        if (!mapContains(ctx.caSkipFns, fnm) && !mapContains(ctx.caVerifiedFns, fnm)) {
+            mapInsert(fnScanMap, fnm, cprCollectBindersForTerm(fd.fnBody, candidates, callCounts))
+        }
+    ));
+    let globalScansRev: Cell (List CprTermScanResult) = cell Nil;
+    forEach(globals, (gv: GlobalValDef) -> {
+        globalScansRev <- Cons(cprCollectBindersForTerm(gv.gvInit, candidates, callCounts), @globalScansRev)
+    });
+    let globalScans = listRev(@globalScansRev);
+
+    let activeCpr: Map String CprFnInfo = mapNew();
+    let wrapperNames: Map String Bool = mapNew();
+    forEach(fnNames, fnm -> match mapGet(candidates, fnm) {
+        None -> (),
+        Some(pendingInfo) -> {
+            let hits = match mapGet(callCounts, fnm) { Some(n) -> n, None -> 0 };
+            if (hits >= 1) {
+                forEach(mapGet(ctx.caFns, fnm), (fd: FunDef) -> {
+                    let wName = caAllocUniqueSym(ctx, fnm + "$cpr$");
+                    let wVd = MkVarDecl { vname: wName, vscm: pendingInfo.ciWorkerVd.vscm };
+                    let info = CprFnInfo {
+                        ciShape: pendingInfo.ciShape,
+                        ciWorkerVd: wVd,
+                        ciWorkerRetTy: pendingInfo.ciWorkerRetTy,
+                        ciParamCount: pendingInfo.ciParamCount,
+                        ciAdtRetTy: pendingInfo.ciAdtRetTy,
+                    };
+                    let (wParams, clonedBody) = caCloneBodyWithFreshParams(ctx, "cpr", fd, Nil);
+                    let wBody = cprRewriteWorkerBody(ctx, fnm, wVd, listLen(wParams), info.ciWorkerRetTy, clonedBody);
+                    let wFd = MkFunDef {
+                        fnName: wName,
+                        fnSpan: fd.fnSpan,
+                        fnScm: wVd.vscm,
+                        fnParams: wParams,
+                        fnFvs: Nil,
+                        fnBody: wBody,
+                    };
+                    caRegisterNewFn(ctx, wFd);
+
+                    let sp = fd.fnSpan;
+                    let paramVars = listMap(fd.fnParams, (p: VarDecl) ->
+                        MkTerm { tspan: sp, tscm: p.vscm, tnode: TmVar(p.vname) }
+                    );
+                    let callWorker = MkTerm {
+                        tspan: sp,
+                        tscm: ScmMono(info.ciWorkerRetTy),
+                        tnode: TmApplyDir(wVd, paramVars),
+                    };
+                    let adtScm = ScmMono(info.ciAdtRetTy);
+                    let shape = info.ciShape;
+                    let wrapBody = match shape.csFieldTys {
+                        Cons(ft0, Nil) -> {
+                            let rNm = caFreshBinder(ctx, "cpr", "r");
+                            let rVd = MkVarDecl { vname: rNm, vscm: ScmMono(ft0) };
+                            let rVar = MkTerm { tspan: sp, tscm: ScmMono(ft0), tnode: TmVar(rNm) };
+                            let mkAdt = MkTerm {
+                                tspan: sp, tscm: adtScm,
+                                tnode: TmMakeData(shape.csAdtName, shape.csTag, [rVar], shape.csFieldTys, shape.csTypeArgs),
+                            };
+                            MkTerm { tspan: sp, tscm: adtScm, tnode: TmLet(rVd, callWorker, mkAdt) }
+                        },
+                        fts -> {
+                            let fPatsRev: Cell (List Pattern) = cell Nil;
+                            let fVarsRev: Cell (List TaggedTerm) = cell Nil;
+                            forEach(fts, ft -> {
+                                let fnm2 = caFreshBinder(ctx, "cpr", "f");
+                                fPatsRev <- Cons(PatVar(fnm2, sp), @fPatsRev);
+                                fVarsRev <- Cons(MkTerm { tspan: sp, tscm: ScmMono(ft), tnode: TmVar(fnm2) }, @fVarsRev)
+                            });
+                            let mkAdt = MkTerm {
+                                tspan: sp, tscm: adtScm,
+                                tnode: TmMakeData(shape.csAdtName, shape.csTag, listRev(@fVarsRev), shape.csFieldTys, shape.csTypeArgs),
+                            };
+                            let arm = MkCoreArm { caPat: PatTuple(listRev(@fPatsRev)), caGuard: None, caBody: mkAdt };
+                            MkTerm { tspan: sp, tscm: adtScm, tnode: TmMatch(callWorker, [arm]) }
+                        },
+                    };
+                    mapInsert(ctx.caFns, fnm, withFunBody(fd, wrapBody));
+                    mapInsert(activeCpr, fnm, info);
+                    mapInsert(wrapperNames, fnm, true);
+                    ctx.caStats.stCprSplit <- @ctx.caStats.stCprSplit + 1
+                })
+            }
+        },
+    });
+
+    if (@ctx.caStats.stCprSplit > 0) {
+        let allCurNames = listAppend(fnNames, listRev(@ctx.caNewNamesRev));
+        forEach(allCurNames, fnm ->
+            if (!mapContains(wrapperNames, fnm) && !mapContains(ctx.caSkipFns, fnm) && !mapContains(ctx.caVerifiedFns, fnm)) {
+                forEach(mapGet(ctx.caFns, fnm), (fd: FunDef) -> {
+                    let scanRes = match mapGet(fnScanMap, fnm) {
+                        Some(sr) -> sr,
+                        None -> cprCollectBindersForTerm(fd.fnBody, activeCpr, mapNew()),
+                    };
+                    let rwBody = cprRewriteTermCallSites(ctx, fd.fnBody, activeCpr, scanRes.ctsBinders, scanRes.ctsRefVars, mapNew());
+                    mapInsert(ctx.caFns, fnm, withFunBody(fd, rwBody))
+                })
+            }
+        );
+        let globalsOutRev: Cell (List GlobalValDef) = cell Nil;
+        forEachZip(globals, globalScans, (gv: GlobalValDef, scanRes: CprTermScanResult) -> {
+            globalsOutRev <- Cons(MkGlobalValDef {
+                gvName: gv.gvName,
+                gvSpan: gv.gvSpan,
+                gvTy: gv.gvTy,
+                gvInit: cprRewriteTermCallSites(ctx, gv.gvInit, activeCpr, scanRes.ctsBinders, scanRes.ctsRefVars, mapNew()),
+            }, @globalsOutRev)
+        });
+        listRev(@globalsOutRev)
+    } else globals
+}
+
+// ============================================================================
+// Sub-optimization A: Associative Tail-Accumulator Transform
+// ============================================================================
+
+def accIsSupportedType(ty: Type): Bool = match ty {
+    TyCon(n) -> n == "Int" || n == "Int32" || n == "Int64" || n == "Bool",
+    _ -> false,
+}
+
+def accBinOpsEqual(a: BinOp, b: BinOp): Bool = match (a, b) {
+    (OpAdd, OpAdd) -> true,
+    (OpMul, OpMul) -> true,
+    (OpBitAnd, OpBitAnd) -> true,
+    (OpBitOr, OpBitOr) -> true,
+    (OpBitXor, OpBitXor) -> true,
+    (OpAnd, OpAnd) -> true,
+    (OpOr, OpOr) -> true,
+    _ -> false,
+}
+
+def accIsAssocOpForType(op: BinOp, ty: Type): Bool = match ty {
+    TyCon("Bool") -> match op {
+        OpAnd -> true,
+        OpOr -> true,
+        _ -> false,
+    },
+    TyCon(n) if (n == "Int" || n == "Int32" || n == "Int64") -> match op {
+        OpAdd -> true,
+        OpMul -> true,
+        OpBitAnd -> true,
+        OpBitOr -> true,
+        OpBitXor -> true,
+        _ -> false,
+    },
+    _ -> false,
+}
+
+def accIdentityLit(op: BinOp, ty: Type): Option Lit = match ty {
+    TyCon("Bool") -> match op {
+        OpAnd -> Some(LitBool(true)),
+        OpOr -> Some(LitBool(false)),
+        _ -> None,
+    },
+    TyCon("Int") -> match op {
+        OpAdd -> Some(LitInt(0)),
+        OpMul -> Some(LitInt(1)),
+        OpBitAnd -> Some(LitInt(-1)),
+        OpBitOr -> Some(LitInt(0)),
+        OpBitXor -> Some(LitInt(0)),
+        _ -> None,
+    },
+    TyCon("Int32") -> match op {
+        OpAdd -> Some(LitInt32(0)),
+        OpMul -> Some(LitInt32(1)),
+        OpBitAnd -> Some(LitInt32(-1)),
+        OpBitOr -> Some(LitInt32(0)),
+        OpBitXor -> Some(LitInt32(0)),
+        _ -> None,
+    },
+    TyCon("Int64") -> match op {
+        OpAdd -> Some(LitInt64(0i64)),
+        OpMul -> Some(LitInt64(1i64)),
+        OpBitAnd -> Some(LitInt64(-1i64)),
+        OpBitOr -> Some(LitInt64(0i64)),
+        OpBitXor -> Some(LitInt64(0i64)),
+        _ -> None,
+    },
+    _ -> None,
+}
+
+def accIsIdentityLiteralTerm(tm: TaggedTerm, op: BinOp, ty: Type): Bool = match (tm.tnode, accIdentityLit(op, ty)) {
+    (TmLit(LitBool(a)), Some(LitBool(b))) -> a == b,
+    (TmLit(LitInt(a)), Some(LitInt(b))) -> a == b,
+    (TmLit(LitInt32(a)), Some(LitInt32(b))) -> a == b,
+    (TmLit(LitInt64(a)), Some(LitInt64(b))) -> a == b,
+    _ -> false,
+}
+
+def accIsSimpleTerm(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(_) -> true,
+    TmVar(_) -> true,
+    TmGlobalVar(_) -> true,
+    _ -> false,
+}
+
+data AccAnalysis {
+    AccAnalysis {
+        aaFnName: String,
+        aaArity: Int,
+        aaRetTy: Type,
+        aaOk: Cell Bool,
+        aaOp: Cell (Option BinOp),
+        aaNeedsAccParam: Cell Bool,
+        aaHasAssocSite: Cell Bool,
+    },
+}
+
+def accRecordOp(st: AccAnalysis, op: BinOp): Bool =
+    if (!accIsAssocOpForType(op, st.aaRetTy)) false
+    else match @st.aaOp {
+        None -> { st.aaOp <- Some(op); true },
+        Some(prev) -> accBinOpsEqual(prev, op),
+    }
+
+data AccMarkedArm {
+    AccMarkedArm {
+        amaPat: Pattern,
+        amaGuard: Option TaggedTerm,
+        amaGuardHit: Bool,
+        amaShadowFn: Bool,
+        amaBody: AccMarked,
+    },
+}
+
+data AccMarked {
+    AmOther(TaggedTerm, Bool),
+    AmApplySelf(TaggedTerm, Bool, Bool),
+    AmLet(TaggedTerm, VarDecl, TaggedTerm, Bool, AccMarked, Bool),
+    AmMakeCls(TaggedTerm, VarDecl, ClosureSpec, Bool, AccMarked, Bool),
+    AmBlock(TaggedTerm, List TaggedTerm, Bool, Option AccMarked, Bool),
+    AmIf(TaggedTerm, TaggedTerm, Bool, AccMarked, AccMarked, Bool),
+    AmMatch(TaggedTerm, TaggedTerm, Bool, List AccMarkedArm, Bool),
+    AmBin(TaggedTerm, BinOp, AccMarked, AccMarked, Bool),
+}
+
+def amMentions(m: AccMarked): Bool = match m {
+    AmOther(_, h) -> h,
+    AmApplySelf(_, _, h) -> h,
+    AmLet(_, _, _, _, _, h) -> h,
+    AmMakeCls(_, _, _, _, _, h) -> h,
+    AmBlock(_, _, _, _, h) -> h,
+    AmIf(_, _, _, _, _, h) -> h,
+    AmMatch(_, _, _, _, h) -> h,
+    AmBin(_, _, _, _, h) -> h,
+}
+
+def amOrig(m: AccMarked): TaggedTerm = match m {
+    AmOther(tm, _) -> tm,
+    AmApplySelf(tm, _, _) -> tm,
+    AmLet(tm, _, _, _, _, _) -> tm,
+    AmMakeCls(tm, _, _, _, _, _) -> tm,
+    AmBlock(tm, _, _, _, _) -> tm,
+    AmIf(tm, _, _, _, _, _) -> tm,
+    AmMatch(tm, _, _, _, _) -> tm,
+    AmBin(tm, _, _, _, _) -> tm,
+}
+
+def accMarkBlockList(fnName: String, arity: Int, es: List TaggedTerm): (List TaggedTerm, Bool, Option AccMarked, Bool) = match es {
+    Nil -> (Nil, false, None, false),
+    Cons(last, Nil) -> {
+        let mLast = accMarkTerm(fnName, arity, last);
+        (Nil, false, Some(mLast), amMentions(mLast))
+    },
+    Cons(hd, rest) -> {
+        let hdHit = caTermMentionsFn(hd, fnName);
+        let (_, restInitHit, lastOpt, lastHit) = accMarkBlockList(fnName, arity, rest);
+        (es, hdHit || restInitHit, lastOpt, hdHit || lastHit)
+    },
+}
+
+def accMarkTerm(fnName: String, arity: Int, tm: TaggedTerm): AccMarked = match tm.tnode {
+    TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == arity) -> {
+        let argsHit = any(args, a -> caTermMentionsFn(a, fnName));
+        AmApplySelf(tm, argsHit, true)
+    },
+    TmLet(vd, rhs, body) -> {
+        let nonTailHit = vd.vname == fnName || caTermMentionsFn(rhs, fnName);
+        let mb = accMarkTerm(fnName, arity, body);
+        AmLet(tm, vd, rhs, nonTailHit, mb, nonTailHit || amMentions(mb))
+    },
+    TmMakeCls(vd, cls, body) -> {
+        let nonTailHit = vd.vname == fnName || cls.clsEntry == fnName || listContainsStr(cls.clsFvs, fnName);
+        let mb = accMarkTerm(fnName, arity, body);
+        AmMakeCls(tm, vd, cls, nonTailHit, mb, nonTailHit || amMentions(mb))
+    },
+    TmBlock(es) -> {
+        let (_, initHit, lastOpt, anyHit) = accMarkBlockList(fnName, arity, es);
+        AmBlock(tm, es, initHit, lastOpt, anyHit)
+    },
+    TmIf(c, t, e) -> {
+        let cHit = caTermMentionsFn(c, fnName);
+        let mt = accMarkTerm(fnName, arity, t);
+        let me = accMarkTerm(fnName, arity, e);
+        AmIf(tm, c, cHit, mt, me, cHit || amMentions(mt) || amMentions(me))
+    },
+    TmMatch(s, arms) -> {
+        let sHit = caTermMentionsFn(s, fnName);
+        let armHit = cell sHit;
+        let mArms = listMap(arms, (a: CoreArm) -> {
+            let shadow = listContainsStr(patBoundNames(a.caPat, Nil), fnName);
+            let gHit = match a.caGuard { Some(g) -> caTermMentionsFn(g, fnName), None -> false };
+            let mb = accMarkTerm(fnName, arity, a.caBody);
+            if (shadow || gHit || amMentions(mb)) armHit <- true;
+            AccMarkedArm {
+                amaPat: a.caPat,
+                amaGuard: a.caGuard,
+                amaGuardHit: gHit,
+                amaShadowFn: shadow,
+                amaBody: mb,
+            }
+        });
+        AmMatch(tm, s, sHit, mArms, @armHit)
+    },
+    TmBin(op, l, r) -> {
+        let ml = accMarkTerm(fnName, arity, l);
+        let mr = accMarkTerm(fnName, arity, r);
+        AmBin(tm, op, ml, mr, amMentions(ml) || amMentions(mr))
+    },
+    _ -> AmOther(tm, caTermMentionsFn(tm, fnName)),
+}
+
+def accAnalyzeTail(ctx: CprAccumCtx, st: AccAnalysis, m: AccMarked): Void =
+    if (@st.aaOk) {
+        match m {
+            AmApplySelf(_, argsHit, _) -> if (argsHit) st.aaOk <- false,
+            AmLet(_, _, _, nonTailHit, mb, _) ->
+                if (nonTailHit) st.aaOk <- false
+                else accAnalyzeTail(ctx, st, mb),
+            AmMakeCls(_, _, _, nonTailHit, mb, _) ->
+                if (nonTailHit) st.aaOk <- false
+                else accAnalyzeTail(ctx, st, mb),
+            AmBlock(_, _, initHit, lastOpt, _) ->
+                if (initHit) st.aaOk <- false
+                else match lastOpt {
+                    Some(lastM) -> accAnalyzeTail(ctx, st, lastM),
+                    None -> st.aaOk <- false,
+                },
+            AmIf(_, _, cHit, mt, me, _) ->
+                if (cHit) st.aaOk <- false
+                else {
+                    accAnalyzeTail(ctx, st, mt);
+                    accAnalyzeTail(ctx, st, me)
+                },
+            AmMatch(_, _, sHit, mArms, _) ->
+                if (sHit) st.aaOk <- false
+                else forEach(mArms, (ma: AccMarkedArm) -> if (@st.aaOk) {
+                    if (ma.amaShadowFn || ma.amaGuardHit) st.aaOk <- false
+                    else accAnalyzeTail(ctx, st, ma.amaBody)
+                }),
+            AmBin(_, op, ml, mr, _) -> {
+                let lHit = amMentions(ml);
+                let rHit = amMentions(mr);
+                if (!lHit && !rHit) ()
+                else if (lHit && rHit) st.aaOk <- false
+                else if (!accRecordOp(st, op)) st.aaOk <- false
+                else {
+                    st.aaHasAssocSite <- true;
+                    match st.aaRetTy {
+                        TyCon("Bool") -> {
+                            if (rHit) {
+                                // `lhs && rec` / `lhs || rec`: strictly preserves short-circuit without needing acc
+                                accAnalyzeTail(ctx, st, mr)
+                            } else {
+                                // `rec && rhs` / `rec || rhs`: allowed ONLY when rhs is strictly pure & total
+                                if (!caIsTermPureTotal(ctx, amOrig(mr), mapNew(), 0, cell false)) st.aaOk <- false
+                                else {
+                                    st.aaNeedsAccParam <- true;
+                                    accAnalyzeTail(ctx, st, ml)
+                                }
+                            }
+                        },
+                        _ -> {
+                            st.aaNeedsAccParam <- true;
+                            if (rHit) {
+                                // `lhs op rec`: lhs evaluates before recursion, exact order preserved!
+                                accAnalyzeTail(ctx, st, mr)
+                            } else {
+                                // `rec op rhs`: allowed ONLY when rhs is strictly pure & total!
+                                if (!caIsTermPureTotal(ctx, amOrig(mr), mapNew(), 0, cell false)) st.aaOk <- false
+                                else accAnalyzeTail(ctx, st, ml)
+                            }
+                        },
+                    }
+                }
+            },
+            AmOther(_, hit) -> if (hit) st.aaOk <- false,
+        }
+    }
+
+def accRewriteNoAccBool(
+    fnName: String,
+    arity: Int,
+    op: BinOp,
+    m: AccMarked
+): TaggedTerm = {
+    let tm = amOrig(m);
+    let sp = tm.tspan;
+    let boolScm = ScmMono(TyCon("Bool"));
+    match m {
+        AmLet(_, vd, rhs, _, mb, _) -> MkTerm {
+            tspan: sp, tscm: tm.tscm,
+            tnode: TmLet(vd, rhs, accRewriteNoAccBool(fnName, arity, op, mb)),
+        },
+        AmMakeCls(_, vd, cls, _, mb, _) -> MkTerm {
+            tspan: sp, tscm: tm.tscm,
+            tnode: TmMakeCls(vd, cls, accRewriteNoAccBool(fnName, arity, op, mb)),
+        },
+        AmBlock(_, es, _, Some(lastM), _) -> {
+            let n = listLen(es);
+            let idx = cell 0;
+            let rev: Cell (List TaggedTerm) = cell Nil;
+            forEach(es, e -> {
+                let i = @idx;
+                if (i + 1 == n) rev <- Cons(accRewriteNoAccBool(fnName, arity, op, lastM), @rev)
+                else rev <- Cons(e, @rev);
+                idx <- i + 1
+            });
+            MkTerm { tspan: sp, tscm: tm.tscm, tnode: TmBlock(listRev(@rev)) }
+        },
+        AmIf(_, c, _, mt, me, _) -> MkTerm {
+            tspan: sp, tscm: tm.tscm,
+            tnode: TmIf(c, accRewriteNoAccBool(fnName, arity, op, mt), accRewriteNoAccBool(fnName, arity, op, me)),
+        },
+        AmMatch(_, s, _, mArms, _) -> MkTerm {
+            tspan: sp, tscm: tm.tscm,
+            tnode: TmMatch(s, listMap(mArms, (ma: AccMarkedArm) -> MkCoreArm {
+                caPat: ma.amaPat,
+                caGuard: ma.amaGuard,
+                caBody: accRewriteNoAccBool(fnName, arity, op, ma.amaBody),
+            })),
+        },
+        AmBin(_, bop, ml, mr, _) if (amMentions(mr)) -> {
+            let r2 = accRewriteNoAccBool(fnName, arity, op, mr);
+            match bop {
+                OpAnd -> {
+                    let fLit = MkTerm { tspan: sp, tscm: boolScm, tnode: TmLit(LitBool(false)) };
+                    MkTerm { tspan: sp, tscm: boolScm, tnode: TmIf(amOrig(ml), r2, fLit) }
+                },
+                _ -> {
+                    let tLit = MkTerm { tspan: sp, tscm: boolScm, tnode: TmLit(LitBool(true)) };
+                    MkTerm { tspan: sp, tscm: boolScm, tnode: TmIf(amOrig(ml), tLit, r2) }
+                },
+            }
+        },
+        _ -> tm,
+    }
+}
+
+def accCombineBaseWithAcc(
+    op: BinOp,
+    retTy: Type,
+    accVar: TaggedTerm,
+    baseTm: TaggedTerm
+): TaggedTerm =
+    if (accIsIdentityLiteralTerm(baseTm, op, retTy)) accVar
+    else match retTy {
+        // For Bool with `f(args) && rhs`, `baseTm` executes before `accVar`
+        TyCon("Bool") -> MkTerm { tspan: baseTm.tspan, tscm: ScmMono(retTy), tnode: TmBin(op, baseTm, accVar) },
+        _ -> MkTerm { tspan: baseTm.tspan, tscm: ScmMono(retTy), tnode: TmBin(op, accVar, baseTm) },
+    }
+
+def accStepWithExpr(
+    ctx: CprAccumCtx,
+    fnName: String,
+    accFnVd: VarDecl,
+    arity: Int,
+    op: BinOp,
+    retTy: Type,
+    accVar: TaggedTerm,
+    sideExpr: TaggedTerm,
+    recSubMarked: AccMarked,
+    sp: Span
+): TaggedTerm = {
+    let retScm = ScmMono(retTy);
+    match recSubMarked {
+        AmApplySelf(recTm, _, _) -> match recTm.tnode {
+            TmApplyDir(_, args) -> {
+                let nextAcc = MkTerm { tspan: sp, tscm: retScm, tnode: TmBin(op, accVar, sideExpr) };
+                if (accIsSimpleTerm(sideExpr) || all(args, accIsSimpleTerm)) {
+                    MkTerm { tspan: sp, tscm: retScm, tnode: TmApplyDir(accFnVd, listAppend(args, [nextAcc])) }
+                } else {
+                    // Preserve strict left-to-right evaluation: `sideExpr` executes before `args`
+                    let tmpNm = caFreshBinder(ctx, "acc", "step");
+                    let tmpVd = MkVarDecl { vname: tmpNm, vscm: retScm };
+                    let tmpVar = MkTerm { tspan: sp, tscm: retScm, tnode: TmVar(tmpNm) };
+                    let tailCall = MkTerm { tspan: sp, tscm: retScm, tnode: TmApplyDir(accFnVd, listAppend(args, [tmpVar])) };
+                    MkTerm { tspan: sp, tscm: retScm, tnode: TmLet(tmpVd, nextAcc, tailCall) }
+                }
+            },
+            _ -> recTm,
+        },
+        _ -> {
+            let nextAccNm = caFreshBinder(ctx, "acc", "a");
+            let nextAccVd = MkVarDecl { vname: nextAccNm, vscm: retScm };
+            let nextAccVar = MkTerm { tspan: sp, tscm: retScm, tnode: TmVar(nextAccNm) };
+            let nextAccRhs = MkTerm { tspan: sp, tscm: retScm, tnode: TmBin(op, accVar, sideExpr) };
+            let inner = accRewriteWithAcc(ctx, fnName, accFnVd, arity, op, retTy, nextAccVar, recSubMarked);
+            MkTerm { tspan: sp, tscm: retScm, tnode: TmLet(nextAccVd, nextAccRhs, inner) }
+        },
+    }
+}
+
+def accRewriteWithAcc(
+    ctx: CprAccumCtx,
+    fnName: String,
+    accFnVd: VarDecl,
+    arity: Int,
+    op: BinOp,
+    retTy: Type,
+    accVar: TaggedTerm,
+    m: AccMarked
+): TaggedTerm = {
+    let tm = amOrig(m);
+    let sp = tm.tspan;
+    let retScm = ScmMono(retTy);
+    match m {
+        AmApplySelf(_, _, _) -> match tm.tnode {
+            TmApplyDir(_, args) ->
+                MkTerm { tspan: sp, tscm: retScm, tnode: TmApplyDir(accFnVd, listAppend(args, [accVar])) },
+            _ -> accCombineBaseWithAcc(op, retTy, accVar, tm),
+        },
+        AmLet(_, vd, rhs, _, mb, _) -> MkTerm {
+            tspan: sp, tscm: retScm,
+            tnode: TmLet(vd, rhs, accRewriteWithAcc(ctx, fnName, accFnVd, arity, op, retTy, accVar, mb)),
+        },
+        AmMakeCls(_, vd, cls, _, mb, _) -> MkTerm {
+            tspan: sp, tscm: retScm,
+            tnode: TmMakeCls(vd, cls, accRewriteWithAcc(ctx, fnName, accFnVd, arity, op, retTy, accVar, mb)),
+        },
+        AmBlock(_, es, _, Some(lastM), _) -> {
+            let n = listLen(es);
+            let idx = cell 0;
+            let rev: Cell (List TaggedTerm) = cell Nil;
+            forEach(es, e -> {
+                let i = @idx;
+                if (i + 1 == n) rev <- Cons(accRewriteWithAcc(ctx, fnName, accFnVd, arity, op, retTy, accVar, lastM), @rev)
+                else rev <- Cons(e, @rev);
+                idx <- i + 1
+            });
+            MkTerm { tspan: sp, tscm: retScm, tnode: TmBlock(listRev(@rev)) }
+        },
+        AmIf(_, c, _, mt, me, _) -> MkTerm {
+            tspan: sp, tscm: retScm,
+            tnode: TmIf(
+                c,
+                accRewriteWithAcc(ctx, fnName, accFnVd, arity, op, retTy, accVar, mt),
+                accRewriteWithAcc(ctx, fnName, accFnVd, arity, op, retTy, accVar, me)
+            ),
+        },
+        AmMatch(_, s, _, mArms, _) -> MkTerm {
+            tspan: sp, tscm: retScm,
+            tnode: TmMatch(s, listMap(mArms, (ma: AccMarkedArm) -> MkCoreArm {
+                caPat: ma.amaPat,
+                caGuard: ma.amaGuard,
+                caBody: accRewriteWithAcc(ctx, fnName, accFnVd, arity, op, retTy, accVar, ma.amaBody),
+            })),
+        },
+        AmBin(_, bop, ml, mr, _) -> {
+            let lHit = amMentions(ml);
+            let rHit = amMentions(mr);
+            if (!lHit && !rHit) accCombineBaseWithAcc(op, retTy, accVar, tm)
+            else if (rHit) match retTy {
+                TyCon("Bool") -> {
+                    let r2 = accRewriteWithAcc(ctx, fnName, accFnVd, arity, op, retTy, accVar, mr);
+                    match bop {
+                        OpAnd -> MkTerm { tspan: sp, tscm: retScm, tnode: TmIf(amOrig(ml), r2, MkTerm { tspan: sp, tscm: retScm, tnode: TmLit(LitBool(false)) }) },
+                        _ -> MkTerm { tspan: sp, tscm: retScm, tnode: TmIf(amOrig(ml), MkTerm { tspan: sp, tscm: retScm, tnode: TmLit(LitBool(true)) }, r2) },
+                    }
+                },
+                _ -> accStepWithExpr(ctx, fnName, accFnVd, arity, op, retTy, accVar, amOrig(ml), mr, sp),
+            } else {
+                // `l op r` where `l` has recursion and `r` is strictly pure & total
+                accStepWithExpr(ctx, fnName, accFnVd, arity, op, retTy, accVar, amOrig(mr), ml, sp)
+            }
+        },
+        _ -> accCombineBaseWithAcc(op, retTy, accVar, tm),
+    }
+}
+
+def accIsEligibleFnMeta(ctx: CprAccumCtx, fnName: String, fd: FunDef): Bool =
+    !mapContains(ctx.caSkipFns, fnName)
+    && !mapContains(ctx.caCtors, fnName)
+    && !mapContains(ctx.caVerifiedFns, fnName)
+    && !mapContains(ctx.caExterns, fnName)
+    && !strContains(fnName, "$acc$")
+    && match fd.fnFvs { Nil -> true, Cons(_, _) -> false }
+
+def runAssociativeAccumPass(ctx: CprAccumCtx, fnNames: List String): Void =
+    forEach(fnNames, fnm -> forEach(mapGet(ctx.caFns, fnm), (fd: FunDef) ->
+        if (accIsEligibleFnMeta(ctx, fnm, fd)) {
+            match schemeBody(fd.fnScm) {
+                TyArr(_, paramTys, retTy) if (
+                    accIsSupportedType(retTy)
+                    && all(paramTys, isTypeConcrete)
+                ) -> {
+                    let arity = listLen(fd.fnParams);
+                    let st = AccAnalysis {
+                        aaFnName: fnm,
+                        aaArity: arity,
+                        aaRetTy: retTy,
+                        aaOk: cell true,
+                        aaOp: cell None,
+                        aaNeedsAccParam: cell false,
+                        aaHasAssocSite: cell false,
+                    };
+                    let markedBody = accMarkTerm(fnm, arity, fd.fnBody);
+                    accAnalyzeTail(ctx, st, markedBody);
+                    if (@st.aaOk && @st.aaHasAssocSite) {
+                        match @st.aaOp {
+                            None -> (),
+                            Some(op) ->
+                                if (!@st.aaNeedsAccParam) {
+                                    let rwBody = accRewriteNoAccBool(fnm, arity, op, markedBody);
+                                    mapInsert(ctx.caFns, fnm, withFunBody(fd, rwBody));
+                                    ctx.caStats.stAccumRewritten <- @ctx.caStats.stAccumRewritten + 1
+                                } else {
+                                    match accIdentityLit(op, retTy) {
+                                        None -> (),
+                                        Some(idLit) -> {
+                                            let accFnName = caAllocUniqueSym(ctx, fnm + "$acc$");
+                                            let retScm = ScmMono(retTy);
+                                            let accParamNm = caFreshBinder(ctx, "acc", "acc");
+                                            let accParamVd = MkVarDecl { vname: accParamNm, vscm: retScm };
+                                            let accParamVar = MkTerm { tspan: fd.fnSpan, tscm: retScm, tnode: TmVar(accParamNm) };
+                                            let (accParams, clonedBody) = caCloneBodyWithFreshParams(ctx, "acc", fd, [accParamVd]);
+                                            let accFnTy = TyArr(TyVoid, listAppend(paramTys, [retTy]), retTy);
+                                            let accFnScm = ScmMono(accFnTy);
+                                            let accFnVd = MkVarDecl { vname: accFnName, vscm: accFnScm };
+                                            let markedCloned = accMarkTerm(fnm, arity, clonedBody);
+                                            let accBody = accRewriteWithAcc(ctx, fnm, accFnVd, arity, op, retTy, accParamVar, markedCloned);
+                                            let accFd = MkFunDef {
+                                                fnName: accFnName,
+                                                fnSpan: fd.fnSpan,
+                                                fnScm: accFnScm,
+                                                fnParams: accParams,
+                                                fnFvs: Nil,
+                                                fnBody: accBody,
+                                            };
+                                            caRegisterNewFn(ctx, accFd);
+
+                                            let sp = fd.fnSpan;
+                                            let pVars = listMap(fd.fnParams, (p: VarDecl) ->
+                                                MkTerm { tspan: sp, tscm: p.vscm, tnode: TmVar(p.vname) }
+                                            );
+                                            let idTerm = MkTerm { tspan: sp, tscm: retScm, tnode: TmLit(idLit) };
+                                            let wrapBody = MkTerm {
+                                                tspan: sp,
+                                                tscm: retScm,
+                                                tnode: TmApplyDir(accFnVd, listAppend(pVars, [idTerm])),
+                                            };
+                                            mapInsert(ctx.caFns, fnm, withFunBody(fd, wrapBody));
+                                            ctx.caStats.stAccumRewritten <- @ctx.caStats.stAccumRewritten + 1
+                                        },
+                                    }
+                                },
+                        }
+                    }
+                },
+                _ -> (),
+            }
+        }
+    ))
+
+// ============================================================================
+// Public Entry Points (`optimizeCoreCpr`, `optimizeCoreAccum`, `optimizeCoreCprAndAccum`)
+// ============================================================================
+
+pub data CprPassOut {
+    CprPassOut {
+        cprNames: List String,
+        cprGlobals: List GlobalValDef,
+        cprSplitCount: Int,
+        cprElidedCount: Int,
+    },
+}
+
+def newCprAccumCtx(
+    fns: Map String FunDef,
+    fnNames: List String,
+    externs: Map String ExternDef,
+    cExports: List (String, String),
+    ctors: List (String, Int),
+    adtReg: Map String AdtInfo,
+    verifiedFns: Map String Bool,
+    skipFns: Map String Bool,
+    nextBinderId: Cell Int,
+    strCmpPure: Bool
+): CprAccumCtx = {
+    let cExportSet: Map String Bool = mapNew();
+    forEach(cExports, entry -> { let (fnm, _) = entry; mapInsert(cExportSet, fnm, true) });
+    let ctorSet: Map String Bool = mapNew();
+    forEach(ctors, entry -> { let (fnm, _) = entry; mapInsert(ctorSet, fnm, true) });
+    CprAccumCtx {
+        caFns: fns,
+        caExterns: externs,
+        caAdtReg: adtReg,
+        caCExports: cExportSet,
+        caCtors: ctorSet,
+        caVerifiedFns: verifiedFns,
+        caSkipFns: skipFns,
+        caReservedSyms: caBuildReservedSyms(fns, fnNames, externs, cExports),
+        caSymIdCnt: cell 0,
+        caBinderIdCnt: nextBinderId,
+        caNewNamesRev: cell Nil,
+        caPureTotalMemo: mapNew(),
+        caStrCmpPure: strCmpPure,
+        caStats: CprAccumStats {
+            stAccumRewritten: cell 0,
+            stCprSplit: cell 0,
+            stCprElided: cell 0,
+        },
+    }
+}
+
+pub def optimizeCoreCpr(
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    externs: Map String ExternDef,
+    cExports: List (String, String),
+    ctors: List (String, Int),
+    adtReg: Map String AdtInfo,
+    verifiedFns: Map String Bool,
+    skipFns: Map String Bool,
+    nextBinderId: Cell Int
+): CprPassOut = {
+    let ctx = newCprAccumCtx(fns, fnNames, externs, cExports, ctors, adtReg, verifiedFns, skipFns, nextBinderId, true);
+    let outGlobals = runCprWorkerWrapperPass(ctx, fnNames, globals);
+    let namesAfterCpr = listAppend(fnNames, listRev(@ctx.caNewNamesRev));
+    CprPassOut {
+        cprNames: namesAfterCpr,
+        cprGlobals: outGlobals,
+        cprSplitCount: @ctx.caStats.stCprSplit,
+        cprElidedCount: @ctx.caStats.stCprElided,
+    }
+}
+
+pub def optimizeCoreAccum(
+    fns: Map String FunDef,
+    fnNames: List String,
+    externs: Map String ExternDef,
+    cExports: List (String, String),
+    ctors: List (String, Int),
+    adtReg: Map String AdtInfo,
+    verifiedFns: Map String Bool,
+    skipFns: Map String Bool,
+    nextBinderId: Cell Int,
+    cprSplitCount: Int,
+    cprElidedCount: Int,
+    strCmpPure: Bool
+): List String = {
+    let ctx = newCprAccumCtx(fns, fnNames, externs, cExports, ctors, adtReg, verifiedFns, skipFns, nextBinderId, strCmpPure);
+    runAssociativeAccumPass(ctx, fnNames);
+    let finalNames = listAppend(fnNames, listRev(@ctx.caNewNamesRev));
+    match getEnv("SIDRA_CPR_ACCUM_STATS") {
+        Some("1") -> eprintLn(
+            "[sidra-cpr-accum] accum_rewritten=" + intToStr(@ctx.caStats.stAccumRewritten)
+            + " cpr_split=" + intToStr(cprSplitCount)
+            + " cpr_elided=" + intToStr(cprElidedCount)
+        ),
+        _ -> (),
+    };
+    finalNames
+}
