@@ -30,7 +30,7 @@ use infer.{
     VariantInfo, AdtInfo, applyExplicitSubst, buildPairMap, unwrapTransparentNewtype
 }
 use core.{
-    TaggedTerm, MkTerm, TmLit, TmVar, TmBlock, TmApplyDir, TmMakeData, TmLet, TmMakeCls, TmBin, TmUn, TmIf,
+    TaggedTerm, MkTerm, TmLit, TmVar, TmBlock, TmApplyDir, TmMakeData, TmTuple, TmLet, TmMakeCls, TmBin, TmUn, TmIf,
     FunDef, GlobalValDef, ExternDef, EscapeInfo, CoreProgram,
     extractTypeArgs, isRecursiveAdt, isInlineCycleAdt,
     ScopeStack, ScopeScratch, ScopeFree, ScopedAllocPlan, scopeSlotLimit, scalarStorageBytes,
@@ -42,7 +42,7 @@ use core.escape.{EscapeTable, lookupParamEscapeRank, InlineCellAdtSpec, InlineCe
 use core.reuse.{FnReusePlan, emptyFnReusePlan}
 use codegen.shared.{
     strLastIndexOfByte, floatToHex16, assocLookup, eachListIndexed, isVoidTy, tyConName,
-    parseSimdShape, parseCArrayType
+    findVariantByTag, parseSimdShape, parseCArrayType
 }
 pub use codegen.shared.{substTypeList, nthArgTerm}
 
@@ -1705,6 +1705,7 @@ pub data ModEmitCtx {
         mcSynthFns: Bytes,
         mcSynthSet: Map String Bool,
         mcGlobalSlots: Map String VarSlot,
+        mcBakedGlobals: Map String Bool,
         mcFns: Map String FunDef,
         mcExterns: Map String ExternDef,
         mcExternLinks: Map String Bool,
@@ -5705,4 +5706,454 @@ pub def emitUserExternDeclares(
     });
     bytesPushByte(out, 10)
 }
+
+// ============================================================================
+// P8.6: Static `.rodata` Constant Graph Validation & Emission
+// ============================================================================
+
+def isRodataLiteralCompatible(lit: Lit, ty: Type): Bool = match lit {
+    LitInt(_) -> match ty { TyCon("Int") -> true, TyCon("Int64") -> true, _ -> false },
+    LitInt64(_) -> match ty { TyCon("Int") -> true, TyCon("Int64") -> true, _ -> false },
+    LitPendingInt(_, _, _) -> match ty { TyCon("Int") -> true, TyCon("Int64") -> true, TyCon("Int32") -> true, _ -> false },
+    LitInt32(_) -> match ty { TyCon("Int32") -> true, _ -> false },
+    LitFloat(_) -> match ty { TyCon("Float") -> true, TyCon("Float32") -> true, _ -> false },
+    LitFloat32(_) -> match ty { TyCon("Float32") -> true, _ -> false },
+    LitChar(_) -> match ty { TyCon("Char") -> true, _ -> false },
+    LitBool(_) -> match ty { TyCon("Bool") -> true, _ -> false },
+    LitStr(_) -> match ty { TyCon("String") -> true, _ -> false },
+    LitUnit -> isVoidTy(ty),
+}
+
+def isConstantRodataTermList(
+    adtReg: Map String AdtInfo,
+    terms: List TaggedTerm,
+    tys: List Type,
+    nodesLeft: Cell Int
+): Bool = match (terms, tys) {
+    (Nil, Nil) -> true,
+    (Cons(tm, rTms), Cons(ty, rTys)) ->
+        isConstantRodataTermRec(adtReg, ty, tm, nodesLeft)
+        && isConstantRodataTermList(adtReg, rTms, rTys, nodesLeft),
+    _ -> false,
+}
+
+def isConstantRodataTermRec(
+    adtReg: Map String AdtInfo,
+    expectedTy: Type,
+    tm: TaggedTerm,
+    nodesLeft: Cell Int
+): Bool = {
+    let rem = @nodesLeft;
+    if (rem <= 0) false
+    else if (typeHasTyVar(expectedTy) || typeHasTyVar(schemeBody(tm.tscm))) false
+    else if (match parseSimdType(expectedTy) { Some(_) -> true, None -> false }) false
+    else {
+        nodesLeft <- rem - 1;
+        match tm.tnode {
+            TmLit(lit) -> isRodataLiteralCompatible(lit, expectedTy),
+            TmTuple(elems) -> match expectedTy {
+                TyTuple(elemTys) -> isConstantRodataTermList(adtReg, elems, elemTys, nodesLeft),
+                _ -> false,
+            },
+            TmMakeData(adtName, tag, fields, fieldTys, _) ->
+                if (isInlineCellAdt(expectedTy) || listLen(fields) != listLen(fieldTys)) false
+                else match mapGet(adtReg, adtName) {
+                    None -> false,
+                    Some(ainfo) ->
+                        if (ainfo.isCStruct) false
+                        else match unboxedAdtSpec(expectedTy) {
+                            Some(spec) ->
+                                if (spec.uaNullNiche) {
+                                    if (tag == spec.uaNullTag) match fields { Nil -> true, _ -> false }
+                                    else if (tag == spec.uaSomeTag) match (fields, spec.uaFlatFields) {
+                                        (Cons(f0, Nil), Cons(innerTy, Nil)) ->
+                                            getValLlvmType(innerTy) == "ptr"
+                                            && isConstantRodataTermRec(adtReg, innerTy, f0, nodesLeft),
+                                        _ -> false,
+                                    } else false
+                                } else if (!spec.uaHasTag) {
+                                    isConstantRodataTermList(adtReg, fields, spec.uaFlatFields, nodesLeft)
+                                } else {
+                                    match findUnboxedVariant(spec.uaVariants, tag) {
+                                        Some(slice) -> isConstantRodataTermList(adtReg, fields, slice.uvFieldTys, nodesLeft),
+                                        None -> false,
+                                    }
+                                },
+                            None -> match nullableBoxedAdtSpec(expectedTy) {
+                                Some(nb) ->
+                                    if (tag == nb.nbNullTag) match fields { Nil -> true, _ -> false }
+                                    else if (tag == nb.nbPayloadTag) {
+                                        match fields {
+                                            Nil -> false,
+                                            _ -> isConstantRodataTermList(adtReg, fields, nb.nbPayloadFields, nodesLeft),
+                                        }
+                                    } else false,
+                                None -> match fields {
+                                    Nil -> match findVariantByTag(ainfo.variants, tag) { Some(_) -> true, None -> false },
+                                    _ -> match findVariantByTag(ainfo.variants, tag) {
+                                        Some(_) -> isConstantRodataTermList(adtReg, fields, fieldTys, nodesLeft),
+                                        None -> false,
+                                    },
+                                },
+                            },
+                        },
+                },
+            _ -> false,
+        }
+    }
+}
+
+def isRodataImmPrimitive(n: String): Bool =
+    n == "Int" || n == "Int32" || n == "Int64"
+    || n == "Float" || n == "Float32"
+    || n == "Char" || n == "Bool" || n == "Void" || n == "String"
+
+def recordRodataRevDep(
+    revDeps: Map String (List String),
+    seenEdge: Map String Bool,
+    depAdt: String,
+    ownerAdt: String
+): Void = {
+    let ek = depAdt + "->" + ownerAdt;
+    if (!mapContains(seenEdge, ek)) {
+        mapInsert(seenEdge, ek, true);
+        let prev = match mapGet(revDeps, depAdt) { Some(xs) -> xs, None -> Nil };
+        mapInsert(revDeps, depAdt, Cons(ownerAdt, prev))
+    }
+}
+
+def scanAdtFieldTyForBadOrDeps(
+    adtReg: Map String AdtInfo,
+    revDeps: Map String (List String),
+    seenEdge: Map String Bool,
+    ownerAdt: String,
+    ty: Type
+): Bool = match ty {
+    TyVar(_) -> false,
+    TyFresh(_) -> true,
+    TyArr(_, _, _) -> true,
+    TyVoid -> false,
+    TyTuple(es) -> {
+        let bad = cell false;
+        forEach(es, e -> if (scanAdtFieldTyForBadOrDeps(adtReg, revDeps, seenEdge, ownerAdt, e)) bad <- true);
+        @bad
+    },
+    TyCon(n) ->
+        if (isRodataImmPrimitive(n)) false
+        else if (isAdtSidraType(ty) && mapContains(adtReg, n)) {
+            recordRodataRevDep(revDeps, seenEdge, n, ownerAdt);
+            false
+        } else true,
+    TyComp(_, _) -> {
+        let base = tyConName(ty);
+        let targs = extractTypeArgs(ty);
+        let badArgs = cell false;
+        forEach(targs, ta -> if (scanAdtFieldTyForBadOrDeps(adtReg, revDeps, seenEdge, ownerAdt, ta)) badArgs <- true);
+        let selfBad =
+            if (base == "ImmArray") false
+            else if (match parseSimdType(ty) { Some(_) -> true, None -> false }) false
+            else if (isAdtSidraType(ty) && mapContains(adtReg, base)) {
+                recordRodataRevDep(revDeps, seenEdge, base, ownerAdt);
+                false
+            } else true;
+        @badArgs || selfBad
+    },
+}
+
+pub def buildRodataBadAdtsMap(adtReg: Map String AdtInfo, adtNames: List String): Map String Bool = {
+    let badAdts: Map String Bool = mapNew();
+    let revDeps: Map String (List String) = mapNew();
+    let seenEdge: Map String Bool = mapNew();
+    let workRev = cell Nil;
+    forEach(adtNames, adtNm -> match mapGet(adtReg, adtNm) {
+        None -> (),
+        Some(ainfo) -> {
+            let directBad = cell ainfo.isCStruct;
+            forEach(ainfo.variants, (vi: VariantInfo) ->
+                forEach(vi.fieldTypes, ft ->
+                    if (scanAdtFieldTyForBadOrDeps(adtReg, revDeps, seenEdge, adtNm, ft)) directBad <- true
+                )
+            );
+            if (@directBad && !mapContains(badAdts, adtNm)) {
+                mapInsert(badAdts, adtNm, true);
+                workRev <- Cons(adtNm, @workRev)
+            }
+        },
+    });
+    let work = cell listRev(@workRev);
+    while (match @work { Nil -> false, _ -> true }) {
+        match @work {
+            Cons(badNm, rest) -> {
+                work <- rest;
+                match mapGet(revDeps, badNm) {
+                    None -> (),
+                    Some(parents) -> forEach(parents, pNm ->
+                        if (!mapContains(badAdts, pNm)) {
+                            mapInsert(badAdts, pNm, true);
+                            work <- Cons(pNm, @work)
+                        }
+                    ),
+                }
+            },
+            Nil -> (),
+        }
+    };
+    badAdts
+}
+
+def isRodataTypeImmutableFast(
+    adtReg: Map String AdtInfo,
+    badAdts: Map String Bool,
+    ty: Type
+): Bool = match ty {
+    TyVar(_) -> false,
+    TyFresh(_) -> false,
+    TyArr(_, _, _) -> false,
+    TyVoid -> true,
+    TyTuple(es) -> all(es, e -> isRodataTypeImmutableFast(adtReg, badAdts, e)),
+    TyCon(n) ->
+        if (isRodataImmPrimitive(n)) true
+        else if (isAdtSidraType(ty)) match mapGet(adtReg, n) {
+            None -> false,
+            Some(ainfo) -> listLen(ainfo.typeParams) == 0 && !mapContains(badAdts, n),
+        } else false,
+    TyComp(_, _) -> {
+        let base = tyConName(ty);
+        let targs = extractTypeArgs(ty);
+        if (!all(targs, ta -> isRodataTypeImmutableFast(adtReg, badAdts, ta))) false
+        else if (base == "ImmArray") true
+        else if (match parseSimdType(ty) { Some(_) -> true, None -> false }) true
+        else if (isAdtSidraType(ty)) match mapGet(adtReg, base) {
+            None -> false,
+            Some(ainfo) -> listLen(ainfo.typeParams) == listLen(targs) && !mapContains(badAdts, base),
+        } else false
+    },
+}
+
+pub def canBakeGlobalToRodata(adtReg: Map String AdtInfo, badAdts: Map String Bool, g: GlobalValDef): Bool =
+    isRodataTypeImmutableFast(adtReg, badAdts, g.gvTy)
+    && !isInlineCellAdt(g.gvTy)
+    && isConstantRodataTermRec(adtReg, g.gvTy, g.gvInit, cell 16384)
+
+def emitRodataBoxedNode(mctx: ModEmitCtx, fullTy: String, fullVal: String): String = {
+    let key = "rodata:" + fullTy + ":" + fullVal;
+    match mapGet(mctx.mcConstPool, key) {
+        Some(sym) -> sym,
+        None -> {
+            let rawName = cell "";
+            let chosenSym = cell "";
+            while (@chosenSym == "") {
+                let cid = @mctx.mcConstCnt;
+                mctx.mcConstCnt <- cid + 1;
+                let candRaw = ".rodata." + intToStr(cid);
+                let candSym = llvmSym(candRaw);
+                if (!isSynthNameCollision(mctx, candRaw) && !isSynthNameCollision(mctx, candSym)) {
+                    rawName <- candRaw;
+                    chosenSym <- candSym
+                }
+            };
+            let sym = @chosenSym;
+            mapInsert(mctx.mcSynthSet, @rawName, true);
+            mapInsert(mctx.mcConstPool, key, sym);
+            bytesPushStr(mctx.mcStrDecls, sym);
+            bytesPushStr(mctx.mcStrDecls, " = private unnamed_addr constant ");
+            bytesPushStr(mctx.mcStrDecls, fullTy);
+            bytesPushStr(mctx.mcStrDecls, " ");
+            bytesPushStr(mctx.mcStrDecls, fullVal);
+            bytesPushStr(mctx.mcStrDecls, ", align 8\n");
+            sym
+        },
+    }
+}
+
+def emitRodataStructFieldListPadded(
+    mctx: ModEmitCtx,
+    terms: List TaggedTerm,
+    fieldTys: List Type,
+    tailPadBytes: Int,
+    constNodesOut: Cell Int
+): (String, String) = {
+    let curTms = cell terms;
+    let curTys = cell fieldTys;
+    let tyPartsRev = cell Nil;
+    let valPartsRev = cell Nil;
+    while (match @curTms { Nil -> false, _ -> true }) {
+        match (@curTms, @curTys) {
+            (Cons(tm, rTms), Cons(ft, rTys)) -> {
+                curTms <- rTms;
+                curTys <- rTys;
+                let fLlvm = getStructFieldLlvmType(ft);
+                let fVal = emitRodataConstVal(mctx, ft, tm, constNodesOut);
+                tyPartsRev <- Cons(fLlvm, @tyPartsRev);
+                valPartsRev <- Cons(fLlvm + " " + fVal, @valPartsRev)
+            },
+            _ -> { curTms <- Nil },
+        }
+    };
+    if (tailPadBytes > 0) {
+        let padTy = "[" + intToStr(tailPadBytes) + " x i8]";
+        tyPartsRev <- Cons(padTy, @tyPartsRev);
+        valPartsRev <- Cons(padTy + " zeroinitializer", @valPartsRev)
+    };
+    ("{ " + strJoin(listRev(@tyPartsRev), ", ") + " }", "{ " + strJoin(listRev(@valPartsRev), ", ") + " }")
+}
+
+def emitRodataStructFieldList(
+    mctx: ModEmitCtx,
+    terms: List TaggedTerm,
+    fieldTys: List Type,
+    constNodesOut: Cell Int
+): String = {
+    let (_, valStr) = emitRodataStructFieldListPadded(mctx, terms, fieldTys, 0, constNodesOut);
+    valStr
+}
+
+def emitRodataUnboxedTaggedFields(
+    mctx: ModEmitCtx,
+    tag: Int,
+    flatFields: List Type,
+    activeStart: Int,
+    activeTerms: List TaggedTerm,
+    activeTys: List Type,
+    constNodesOut: Cell Int
+): String = {
+    let partsRev = cell Nil;
+    let curFlat = cell flatFields;
+    let curActTms = cell activeTerms;
+    let curActTys = cell activeTys;
+    let activeEnd = activeStart + listLen(activeTerms);
+    let idx = cell 0;
+    while (match @curFlat { Nil -> false, _ -> true }) {
+        match @curFlat {
+            Cons(ft, rFlat) -> {
+                curFlat <- rFlat;
+                let i = @idx;
+                let fLlvm = getStructFieldLlvmType(ft);
+                let fVal =
+                    if (i == 0) intToStr(tag)
+                    else if (i >= activeStart && i < activeEnd) {
+                        match (@curActTms, @curActTys) {
+                            (Cons(atm, rATms), Cons(aft, rATys)) -> {
+                                curActTms <- rATms;
+                                curActTys <- rATys;
+                                emitRodataConstVal(mctx, aft, atm, constNodesOut)
+                            },
+                            _ -> llvmZeroValue(fLlvm),
+                        }
+                    } else llvmZeroValue(fLlvm);
+                partsRev <- Cons(fLlvm + " " + fVal, @partsRev);
+                idx <- i + 1
+            },
+            Nil -> (),
+        }
+    };
+    "{ " + strJoin(listRev(@partsRev), ", ") + " }"
+}
+
+def emitRodataLitVal(mctx: ModEmitCtx, lit: Lit, expectedTy: Type): String = match lit {
+    LitPendingInt(_, i, _) -> match expectedTy {
+        TyCon("Int32") -> intToStr(i32ToInt(intToI32(i))),
+        _ -> intToStr(i),
+    },
+    LitInt32(i) -> intToStr(i32ToInt(intToI32(i))),
+    LitFloat(f) -> match expectedTy {
+        TyCon("Float32") -> floatToHex16(f32ToFloat(floatToF32(f))),
+        _ -> floatToHex16(f),
+    },
+    _ -> genLit(mctx, lit),
+}
+
+def emitRodataConstVal(
+    mctx: ModEmitCtx,
+    expectedTy: Type,
+    tm: TaggedTerm,
+    constNodesOut: Cell Int
+): String = {
+    constNodesOut <- @constNodesOut + 1;
+    match tm.tnode {
+        TmLit(lit) -> emitRodataLitVal(mctx, lit, expectedTy),
+        TmTuple(elems) -> match elems {
+            Nil -> "zeroinitializer",
+            _ -> {
+                let elemTys = match expectedTy {
+                    TyTuple(es) -> es,
+                    _ -> listMap(elems, el -> schemeBody(el.tscm)),
+                };
+                emitRodataStructFieldList(mctx, elems, elemTys, constNodesOut)
+            },
+        },
+        TmMakeData(adtName, tag, fields, fieldTys, typeArgs) ->
+            match unboxedAdtSpec(expectedTy) {
+                Some(spec) ->
+                    if (spec.uaNullNiche) {
+                        let sent = nullNicheSentinelVal(mctx.mcPtrSize, spec);
+                        if (tag == spec.uaNullTag) sent
+                        else match (fields, spec.uaFlatFields) {
+                            (Cons(f0, _), Cons(innerTy, _)) -> emitRodataConstVal(mctx, innerTy, f0, constNodesOut),
+                            _ -> sent,
+                        }
+                    } else if (!spec.uaHasTag) {
+                        emitRodataStructFieldList(mctx, fields, spec.uaFlatFields, constNodesOut)
+                    } else if (tag == 0 && match fields { Nil -> true, _ -> false }) {
+                        "zeroinitializer"
+                    } else {
+                        match findUnboxedVariant(spec.uaVariants, tag) {
+                            Some(slice) -> emitRodataUnboxedTaggedFields(
+                                mctx, tag, spec.uaFlatFields, slice.uvStartIdx, fields, slice.uvFieldTys, constNodesOut
+                            ),
+                            None -> "zeroinitializer",
+                        }
+                    },
+                None -> match nullableBoxedAdtSpec(expectedTy) {
+                    Some(nb) -> match fields {
+                        Nil -> "null",
+                        _ -> {
+                            let (payRawSz, _) = structSizeAndAlignFor(nb.nbPayloadFields, mctx.mcPtrSize);
+                            let pad = if (payRawSz < 8) 8 - payRawSz else 0;
+                            let (payLlvm, payVal) = emitRodataStructFieldListPadded(mctx, fields, nb.nbPayloadFields, pad, constNodesOut);
+                            emitRodataBoxedNode(mctx, payLlvm, payVal)
+                        },
+                    },
+                    None -> match fields {
+                        Nil -> emitNullaryAdtConst(mctx, tag),
+                        _ -> {
+                            let (vSz, vAlign) = structSizeAndAlignFor(fieldTys, mctx.mcPtrSize);
+                            let (_, _, ma) = getAdtStorageLayout(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
+                            let payLlvm = formatLlvmStructType(mapValLlvmTypes(fieldTys));
+                            let payVal = emitRodataStructFieldList(mctx, fields, fieldTys, constNodesOut);
+                            let hdrSz = if (ma >= 8 && vAlign < 8) 8 else 4;
+                            let structAlign = if (ma >= 8 || vAlign >= 8) 8 else if (vAlign > 4) vAlign else 4;
+                            let rawFullSz = alignUp(hdrSz + vSz, structAlign);
+                            let pad = if (rawFullSz < 8) 8 - rawFullSz else 0;
+                            let (fullTy, fullVal) =
+                                if (ma >= 8 && vAlign < 8) {
+                                    if (pad > 0) {
+                                        let padTy = "[" + intToStr(pad) + " x i8]";
+                                        ("{ i32, i32, " + payLlvm + ", " + padTy + " }",
+                                         "{ i32 " + intToStr(tag) + ", i32 0, " + payLlvm + " " + payVal + ", " + padTy + " zeroinitializer }")
+                                    } else {
+                                        ("{ i32, i32, " + payLlvm + " }", "{ i32 " + intToStr(tag) + ", i32 0, " + payLlvm + " " + payVal + " }")
+                                    }
+                                } else if (pad > 0) {
+                                    let padTy = "[" + intToStr(pad) + " x i8]";
+                                    ("{ i32, " + payLlvm + ", " + padTy + " }",
+                                     "{ i32 " + intToStr(tag) + ", " + payLlvm + " " + payVal + ", " + padTy + " zeroinitializer }")
+                                } else {
+                                    ("{ i32, " + payLlvm + " }", "{ i32 " + intToStr(tag) + ", " + payLlvm + " " + payVal + " }")
+                                };
+                            emitRodataBoxedNode(mctx, fullTy, fullVal)
+                        },
+                    },
+                },
+            },
+        _ -> llvmZeroValue(getValLlvmType(expectedTy)),
+    }
+}
+
+pub def emitRodataGlobalConst(
+    mctx: ModEmitCtx,
+    g: GlobalValDef,
+    constNodesOut: Cell Int
+): String =
+    emitRodataConstVal(mctx, g.gvTy, g.gvInit, constNodesOut)
 
