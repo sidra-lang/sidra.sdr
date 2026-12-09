@@ -356,5 +356,79 @@ warm2_j8 = run_sidra(["check"], inc_proj, inc_cache, {"SIDRA_JOBS": "8"})
 assert (warm2_j1.returncode, warm2_j1.stdout, warm2_j1.stderr) == (cold2.returncode, cold2.stdout, cold2.stderr)
 assert (warm2_j8.returncode, warm2_j8.stdout, warm2_j8.stderr) == (cold2.returncode, cold2.stdout, cold2.stderr)
 
-print("PASS [p7_7_pass6_parallel]: FrozenMap/FrozenSet unit, closed self/fwd recursion parallel Pass 6, J=1/4/8 determinism, multi-error/leak fallback, and .sdri parity verified")
+# ---------------------------------------------------------------------------
+# (e) P1 regression: intervening sequential/unannotated caller constraining a forward
+#     placeholder (`early` -> `later`, `middle` -> `later("bad")`) across J=1/4/8
+#     and warm `.sdri` incremental error (`sdri_err`) with text & --json parity
+# ---------------------------------------------------------------------------
+pad_defs = "".join(f"def padEdge{i}(x: Int): Int = x + {i}\n" for i in range(76))
+edge_fixtures = {
+    "single": (
+        'def early(): Int = later(1)\n'
+        'def middle() = later("bad")\n'
+        'def later(x: Int): Int = x\n'
+        'def main(): Int = early()\n'
+    ),
+    "multierror": (
+        'def early(): Int = later(1)\n'
+        'def middle() = later("bad")\n'
+        'def unrelated(): Bool = 2\n'
+        'def later(x: Int): Int = x\n'
+        'def main(): Int = early()\n'
+    ),
+}
+for label, body in edge_fixtures.items():
+    eproj = os.path.join(TMP_DIR, f"edge_{label}")
+    write_file(os.path.join(eproj, "sidra.toml"), f'name = "p77_edge_{label}"\nversion = "0.1.0"\nentry = "src/main.sdr"\n')
+    write_file(os.path.join(eproj, "src/main.sdr"), body + pad_defs)
+    txt_ref = None
+    json_ref = None
+    for jobs in ("1", "4", "8"):
+        rt = run_sidra(["check", "--no-cache"], eproj, os.path.join(TMP_DIR, f"c_e_{label}_t_{jobs}"), {"SIDRA_JOBS": jobs})
+        rj = run_sidra(["check", "--no-cache", "--json"], eproj, os.path.join(TMP_DIR, f"c_e_{label}_j_{jobs}"), {"SIDRA_JOBS": jobs})
+        assert rt.returncode != 0 and rj.returncode != 0
+        errs = json.loads(rj.stdout).get("errors", [])
+        assert any('later("bad")' in e for e in errs), f"expected error at middle later(\"bad\") for {label} J={jobs}, got {errs}"
+        assert not any("def later(x: Int)" in e for e in errs), f"must not blame valid later def for {label} J={jobs}, got {errs}"
+        if label == "multierror":
+            assert len(errs) >= 2 and any("unrelated" in e for e in errs), f"expected multi-error parity for {label} J={jobs}, got {errs}"
+        sig_t = (rt.returncode, rt.stdout, rt.stderr)
+        sig_j = (rj.returncode, rj.stdout, rj.stderr)
+        if txt_ref is None:
+            txt_ref = sig_t
+            json_ref = sig_j
+        else:
+            assert sig_t == txt_ref, f"edge {label} text mismatch J={jobs}: {sig_t} != {txt_ref}"
+            assert sig_j == json_ref, f"edge {label} json mismatch J={jobs}: {sig_j} != {json_ref}"
+
+# Warm `.sdri` check=sdri_err parity for forward intervening placeholder
+s_proj = os.path.join(TMP_DIR, "edge_sdri")
+write_file(os.path.join(s_proj, "sidra.toml"), 'name = "p77_edge_sdri"\nversion = "0.1.0"\nentry = "src/main.sdr"\n')
+write_file(os.path.join(s_proj, "src/main.sdr"), "use subject.early\ndef main(): Int = early()\n")
+good_sub = (
+    'pub def early(): Int = later(1)\n'
+    'def middle() = later(2)\n'
+    'def later(x: Int): Int = x\n'
+)
+for fmt in ((), ("--json",)):
+    cold_ref = None
+    for jobs in ("1", "4", "8"):
+        scache = os.path.join(TMP_DIR, f"c_es_{len(fmt)}_{jobs}")
+        write_file(os.path.join(s_proj, "src/subject.sdr"), good_sub + pad_defs)
+        p0 = run_sidra(["check", *fmt], s_proj, scache, {"SIDRA_JOBS": jobs})
+        assert p0.returncode == 0, p0.stderr
+        write_file(os.path.join(s_proj, "src/subject.sdr"), good_sub.replace("later(2)", 'later("bad")') + pad_defs)
+        warm_err = run_sidra(["check", *fmt], s_proj, scache, {"SIDRA_JOBS": jobs})
+        warm_stats = run_sidra(["check", *fmt], s_proj, scache, {"SIDRA_JOBS": jobs, "SIDRA_CACHE_STATS": "1"})
+        cold_err = run_sidra(["check", "--no-cache", *fmt], s_proj, scache, {"SIDRA_JOBS": jobs})
+        assert warm_err.returncode != 0 and cold_err.returncode != 0
+        assert "[sidra-cache] check=sdri_err" in warm_stats.stderr, f"expected sdri_err warm path J={jobs}, got {warm_stats.stderr}"
+        assert (warm_err.returncode, warm_err.stdout, warm_err.stderr) == (cold_err.returncode, cold_err.stdout, cold_err.stderr)
+        sig_c = (cold_err.returncode, cold_err.stdout, cold_err.stderr)
+        if cold_ref is None:
+            cold_ref = sig_c
+        else:
+            assert sig_c == cold_ref, f"sdri_err mismatch across J={jobs}"
+
+print("PASS [p7_7_pass6_parallel]: FrozenMap/FrozenSet unit, closed self/fwd recursion parallel Pass 6, J=1/4/8 determinism, multi-error/leak fallback, intervening fwd-ph, and .sdri parity verified")
 PYEOF
