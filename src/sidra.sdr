@@ -57,10 +57,12 @@ use build_cache.{
     tryReadCguRef, writeCguRef, setCguCachedPkgPrefix
 }
 use sdri_cache.{
-    SdriModEntry, SdriSnapshot, SdriInferHit,
+    SdriModEntry, SdriSnapshot, SdriInferHit, SdriCheckResult, SdriHitOk, SdriHitErr, SdriFallback,
     writeSdriSnapshot, tryReadSdriSnapshot,
     writeSdriSnapshotContentAddressed, tryReadSdriSnapshotByHash,
-    buildSdriSnapshotFromRun, updateSdriSnapshotAfterHit, tryIncrementalSdriInfer
+    buildSdriSnapshotFromRun, buildSdriSnapshotFromRunWithConc,
+    updateSdriSnapshotAfterHit, updateSdriSnapshotAfterCheckHit,
+    tryIncrementalSdriInfer, tryIncrementalSdriCheck
 }
 use dev_cgu_cache.{
     DevCguBucketEntry, DevCguSnapshot, DevFastPlan, DevFastZeroEdit, DevFastDirtyBucket,
@@ -71,7 +73,7 @@ use dev_cgu_cache.{
 }
 use unique_container.optimizeUniqueContainers
 use core.CoreProgram
-use core.pipeline.{lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreNativeDevMode, lowerToCoreForCheck, defsHaveConcSink, prepareVerifiedOptCore}
+use core.pipeline.{lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreNativeDevMode, lowerToCoreForCheck, lowerToCoreForCheckWithSummary, ConcCheckSummary, defsHaveConcSink, prepareVerifiedOptCore}
 use core.dump.{dumpCoreProgramSExpr, dumpCoreProgramSExprWithRoots}
 use builtins.{isFreestandingMode, setFreestandingMode}
 use codegen.ir.{optimizeNativeScopeRegions, setVerifiedSafeFns, clearVerifiedSafeFns, setPortableSimd, setCodegenLayoutOnly, validateFreestandingIr, validateFreestandingCoreLayouts}
@@ -1428,6 +1430,7 @@ def gLastCheckSnapImpure: Cell (Map String Bool) = cell mapNew()
 def gLastCheckSnapPubSigs: Cell (Map Int (List (String, String))) = cell mapNew()
 def gLastCheckSnapPurity: Cell (Map String (Bool, List String)) = cell mapNew()
 def gLastCheckSnapSchemes: Cell (Map String ast.Scheme) = cell mapNew()
+def gLastCheckSnapConcSummary: Cell (Option ConcCheckSummary) = cell None
 def gLastCheckSnapValid: Cell Bool = cell false
 
 def gLastBuildSnapTainted: Cell (Map String Bool) = cell mapNew()
@@ -1441,9 +1444,10 @@ def gLastEmittedCguBuckets: Cell (List (String, String)) = cell Nil
 
 def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCache: Bool): Result Void String = {
     gLastCheckSnapValid <- false;
-    if (!useCache || defsHaveConcSink(rawDefs) || isFreestandingMode()) {
+    gLastCheckSnapConcSummary <- None;
+    if (!useCache || isFreestandingMode()) {
         match getEnv("SIDRA_CACHE_STATS") {
-            Some("1") -> if (useCache) eprintLn("[sidra-cache] check=miss meta_pkg_hit=0 meta_pkg_miss=0 conc_bypass=1"),
+            Some("1") -> if (useCache) eprintLn("[sidra-cache] check=miss meta_pkg_hit=0 meta_pkg_miss=0"),
             _ -> (),
         };
         let inf = inferProgram(rawDefs)?;
@@ -1453,6 +1457,7 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
             validateFreestandingCoreLayouts(coreProg, 8)
         } else Ok(())
     } else {
+        let hasConc = defsHaveConcSink(rawDefs);
         let compilerFp = sdrmetaCompilerFingerprint();
         let filePkgTags: Map Int String = mapNew();
         let pkgFileIds: Map String (Cell (List Int)) = mapNew();
@@ -1524,7 +1529,7 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
         let metaHits = cell 0;
         let metaMisses = cell 0;
 
-        let onInstancesReady = (instEncoding: String) -> {
+        let onInstancesReady = (instEncoding: String) -> if (!hasConc) {
             let instFp = fastHash128Hex(instEncoding);
             let builtinHash = match mapGet(pkgFileHashes, "$builtin") {
                 Some(hc) -> {
@@ -1633,7 +1638,8 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
         } else {
             diagCommitSpeculativeWarnings();
             let inf = infRes?;
-            lowerToCoreForCheck(inf)?;
+            let concSum = lowerToCoreForCheckWithSummary(inf)?;
+            gLastCheckSnapConcSummary <- Some(concSum);
             if (@cc.ccRootSigDiverged) { gLastCheckSnapValid <- false };
             if (@didObserve && !@cc.ccRootSigDiverged) {
                 let unannMemo: Map String Bool = mapNew();
@@ -2225,17 +2231,17 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                 },
                 None -> {
                     let sdriPath = if (useCache) sdriCachePathForKey(chkKey) else "";
-                    let sdriHitOpt =
+                    let sdriRes =
                         if (useCache) match tryReadSdriSnapshot(sdriPath, chkKey) {
-                            Some(snap) -> match tryIncrementalSdriInfer(snap, rootSpec, extSpecs, useProjLoader, 8, 1, mapNew(), true, true) {
-                                Some(hit) -> Some((snap, hit)),
-                                None -> None,
-                            },
-                            None -> None,
-                        } else None;
-                    match sdriHitOpt {
-                        Some((snap, hit)) -> {
-                            let updatedSnap = updateSdriSnapshotAfterHit(snap, hit.sihUpdatedHashes, hit.sihRecordedPurity, useProjLoader, hit.sihFinalWarnings);
+                            Some(snap) -> (
+                                Some(snap),
+                                tryIncrementalSdriCheck(snap, rootSpec, extSpecs, useProjLoader, 8, 1, true)
+                            ),
+                            None -> (None, SdriFallback),
+                        } else (None, SdriFallback);
+                    match sdriRes {
+                        (Some(snap), SdriHitOk(hit)) -> {
+                            let updatedSnap = updateSdriSnapshotAfterCheckHit(snap, hit, useProjLoader);
                             writeSdriSnapshot(sdriPath, updatedSnap);
                             writeCheckSdrmetaFromSdri(chkPath, chkKey, updatedSnap, useProjLoader, hit.sihFinalWarnings);
                             statCacheFlush();
@@ -2249,7 +2255,16 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                             };
                             (entryFile, Ok(()), listAppend(preW, hit.sihFinalWarnings), true)
                         },
-                        None -> {
+                        (_, SdriHitErr(errMsg, postWarns)) -> {
+                            statCacheFlush();
+                            if (!opts.optJson) diagSetCaptureWarnings(false);
+                            match getEnv("SIDRA_CACHE_STATS") {
+                                Some("1") -> eprintLn("[sidra-cache] check=sdri_err"),
+                                _ -> (),
+                            };
+                            (entryFile, Err(errMsg), listAppend(preW, postWarns), true)
+                        },
+                        _ -> {
                             diagReset();
                             if (useCache || opts.optJson) diagSetCaptureWarnings(true);
                             let loadedOpt: Cell (Option (List ast.Def)) = cell None;
@@ -2273,12 +2288,12 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                                             match (loaderLastSnapMeta(), @loadedOpt) {
                                                 (Some(meta), Some(rawDefs)) ->
                                                     forEach(
-                                                        buildSdriSnapshotFromRun(
+                                                        buildSdriSnapshotFromRunWithConc(
                                                             chkKey, meta, rawDefs, false, useProjLoader,
                                                             loaderNegativeProbes(), postW,
                                                             @gLastCheckSnapTainted, @gLastCheckSnapImpure,
                                                             @gLastCheckSnapPubSigs, @gLastCheckSnapPurity,
-                                                            @gLastCheckSnapSchemes
+                                                            @gLastCheckSnapSchemes, @gLastCheckSnapConcSummary
                                                         ),
                                                         snap -> writeSdriSnapshot(sdriPath, snap)
                                                     ),
@@ -2314,17 +2329,17 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                 },
                 None -> {
                     let sdriPath = if (useCache) sdriCachePathForKey(chkKey) else "";
-                    let sdriHitOpt =
+                    let sdriRes =
                         if (useCache) match tryReadSdriSnapshot(sdriPath, chkKey) {
-                            Some(snap) -> match tryIncrementalSdriInfer(snap, rootSpec, extSpecs, true, 8, 1, mapNew(), true, true) {
-                                Some(hit) -> Some((snap, hit)),
-                                None -> None,
-                            },
-                            None -> None,
-                        } else None;
-                    match sdriHitOpt {
-                        Some((snap, hit)) -> {
-                            let updatedSnap = updateSdriSnapshotAfterHit(snap, hit.sihUpdatedHashes, hit.sihRecordedPurity, true, hit.sihFinalWarnings);
+                            Some(snap) -> (
+                                Some(snap),
+                                tryIncrementalSdriCheck(snap, rootSpec, extSpecs, true, 8, 1, true)
+                            ),
+                            None -> (None, SdriFallback),
+                        } else (None, SdriFallback);
+                    match sdriRes {
+                        (Some(snap), SdriHitOk(hit)) -> {
+                            let updatedSnap = updateSdriSnapshotAfterCheckHit(snap, hit, true);
                             writeSdriSnapshot(sdriPath, updatedSnap);
                             writeCheckSdrmetaFromSdri(chkPath, chkKey, updatedSnap, true, hit.sihFinalWarnings);
                             statCacheFlush();
@@ -2338,7 +2353,16 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                             };
                             (scopeDir, Ok(()), listAppend(preW, hit.sihFinalWarnings), true)
                         },
-                        None -> {
+                        (_, SdriHitErr(errMsg, postWarns)) -> {
+                            statCacheFlush();
+                            if (!opts.optJson) diagSetCaptureWarnings(false);
+                            match getEnv("SIDRA_CACHE_STATS") {
+                                Some("1") -> eprintLn("[sidra-cache] check=sdri_err"),
+                                _ -> (),
+                            };
+                            (scopeDir, Err(errMsg), listAppend(preW, postWarns), true)
+                        },
+                        _ -> {
                             diagReset();
                             if (useCache || opts.optJson) diagSetCaptureWarnings(true);
                             let loadedOpt: Cell (Option (List ast.Def)) = cell None;
@@ -2362,12 +2386,12 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                                             match (loaderLastSnapMeta(), @loadedOpt) {
                                                 (Some(meta), Some(rawDefs)) ->
                                                     forEach(
-                                                        buildSdriSnapshotFromRun(
+                                                        buildSdriSnapshotFromRunWithConc(
                                                             chkKey, meta, rawDefs, true, true,
                                                             loaderNegativeProbes(), postW,
                                                             @gLastCheckSnapTainted, @gLastCheckSnapImpure,
                                                             @gLastCheckSnapPubSigs, @gLastCheckSnapPurity,
-                                                            @gLastCheckSnapSchemes
+                                                            @gLastCheckSnapSchemes, @gLastCheckSnapConcSummary
                                                         ),
                                                         snap -> writeSdriSnapshot(sdriPath, snap)
                                                     ),
