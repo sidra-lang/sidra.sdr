@@ -1166,6 +1166,117 @@ with tempfile.TemporaryDirectory(prefix="sidra_p75_lsp_") as td:
     me_diags = client.wait_diag_for(me_u)
     assert len(me_diags) == 2 and {d["range"]["start"]["line"] for d in me_diags} == {0, 1}, f"expected 2 distinct error diagnostics from P7.4, got: {me_diags}"
 
+    # =========================================================================
+    # 22. R5 P1 #1: Warm .sdri earlyParseErr preserves multi-error syntax records
+    # =========================================================================
+    p_wsyn = root / "r5_warm_multi_syntax"
+    (p_wsyn / "src").mkdir(parents=True)
+    (p_wsyn / "sidra.toml").write_text('name = "wsyn"\nversion = "0.1.0"\nentry = "src/main.sdr"\n', encoding="utf-8")
+    ws_mods = []
+    ws_uses = []
+    for n in range(12):
+        (p_wsyn / f"src/m{n}.sdr").write_text(f"pub def f{n}(): Int = {n}\n", encoding="utf-8")
+        ws_uses.append(f"use m{n}.f{n}")
+        ws_mods.append(f"f{n}()")
+    ws_main = p_wsyn / "src/main.sdr"
+    ws_src = "\n".join(ws_uses) + "\ndef main(): Int = " + " + ".join(ws_mods) + "\n"
+    ws_main.write_text(ws_src, encoding="utf-8")
+    ws_main_u = ws_main.resolve().as_uri()
+    ws_m0_u = (p_wsyn / "src/m0.sdr").resolve().as_uri()
+
+    client.sync_clear()
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": ws_main_u, "languageId": "sidra", "version": 1, "text": ws_src}})
+    assert client.wait_diag_for(ws_main_u) == []
+
+    (p_wsyn / "src/m0.sdr").write_text("pub def f0(): Int = 0\ndef b1(: Int): Int = 0\ndef b2(: Int): Int = 0\n", encoding="utf-8")
+    client.sync_clear()
+    client.notify("textDocument/didSave", {"textDocument": {"uri": ws_main_u}})
+    assert client.wait_diag_for(ws_main_u) == []
+    ws_m0_diags = client.wait_diag_for(ws_m0_u)
+    assert len(ws_m0_diags) == 2 and {d["range"]["start"]["line"] for d in ws_m0_diags} == {1, 2}, ws_m0_diags
+
+    (p_wsyn / "src/m0.sdr").write_text("pub def f0(): Int = 0\n", encoding="utf-8")
+    client.sync_clear()
+    client.notify("textDocument/didSave", {"textDocument": {"uri": ws_main_u}})
+    assert client.wait_diag_for(ws_main_u) == []
+    assert client.wait_diag_for(ws_m0_u) == []
+
+    # =========================================================================
+    # 23. R5 P1 #2: Dep symlink delete & recreate recovers even after fallback check
+    # =========================================================================
+    p_lrec = root / "r5_link_recovery"
+    (p_lrec / "app/src/dep").mkdir(parents=True)
+    (p_lrec / "old/src").mkdir(parents=True)
+    (p_lrec / "new/src").mkdir(parents=True)
+    (p_lrec / "app/sidra.toml").write_text('name = "app"\nversion = "0.1.0"\n[deps]\ndep = { path = "../linked" }\n', encoding="utf-8")
+    (p_lrec / "app/src/dep/lib.sdr").write_text("pub def compute(): Int = 1\n", encoding="utf-8")
+    (p_lrec / "old/sidra.toml").write_text('name = "dep"\nversion = "0.1.0"\n', encoding="utf-8")
+    (p_lrec / "new/sidra.toml").write_text('name = "dep"\nversion = "0.1.0"\n', encoding="utf-8")
+    (p_lrec / "old/src/lib.sdr").write_text("pub def compute(): Int = 1\n", encoding="utf-8")
+    (p_lrec / "new/src/lib.sdr").write_text('pub def compute(): String = "new"\n', encoding="utf-8")
+    lr_src = "use dep.lib.compute\ndef main(): Int = compute()\n"
+    lr_a = p_lrec / "app/src/main.sdr"
+    lr_b = p_lrec / "app/src/other.sdr"
+    lr_a.write_text(lr_src, encoding="utf-8")
+    lr_b.write_text(lr_src, encoding="utf-8")
+    lr_a_u = lr_a.resolve().as_uri()
+    lr_b_u = lr_b.resolve().as_uri()
+    lr_link = p_lrec / "linked"
+    try:
+        lr_link.symlink_to(p_lrec / "old", target_is_directory=True)
+    except OSError:
+        pass
+    else:
+        client.sync_clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": lr_a_u, "languageId": "sidra", "version": 1, "text": lr_src}})
+        assert client.wait_diag_for(lr_a_u) == []
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": lr_b_u, "languageId": "sidra", "version": 1, "text": lr_src}})
+        assert client.wait_diag_for(lr_b_u) == []
+
+        lr_link.unlink()
+        client.sync_clear()
+        client.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": lr_link.as_uri(), "type": 3}]})
+        assert client.wait_diag_for(lr_a_u) == []
+        assert client.wait_diag_for(lr_b_u) == []
+
+        lr_link.symlink_to(p_lrec / "new", target_is_directory=True)
+        client.sync_clear()
+        client.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": lr_link.as_uri(), "type": 1}]})
+        assert len(client.wait_diag_for(lr_a_u)) == 1
+        assert len(client.wait_diag_for(lr_b_u)) == 1, "expected recreated symlink to refresh B via ssProjWatchPaths"
+
+    # =========================================================================
+    # 24. R5 P2: Preserve unspanned errors in any position alongside spanned errors
+    # =========================================================================
+    p_unsp = root / "r5_unspanned_second"
+    (p_unsp / "src").mkdir(parents=True)
+    (p_unsp / "sidra.toml").write_text('name = "unsp"\nversion = "0.1.0"\nentry = "src/main.sdr"\n', encoding="utf-8")
+    un_a = p_unsp / "src/a.sdr"
+    un_b = p_unsp / "src/b.sdr"
+    un_m = p_unsp / "src/main.sdr"
+    un_a.write_text("pub def x(): Int = 1\n", encoding="utf-8")
+    un_b.write_text("pub def y(: Int): Int = 2\n", encoding="utf-8")
+    un_m_src = "use b.y\nuse a.x\ndef main(): Int = x() + y()\n"
+    un_m.write_text(un_m_src, encoding="utf-8")
+    un_b_u = un_b.resolve().as_uri()
+    un_m_u = un_m.resolve().as_uri()
+    un_a.chmod(0)
+    try:
+        try:
+            un_a.read_bytes()
+            a_unreadable = False
+        except OSError:
+            a_unreadable = True
+        if a_unreadable:
+            client.sync_clear()
+            client.notify("textDocument/didOpen", {"textDocument": {"uri": un_m_u, "languageId": "sidra", "version": 1, "text": un_m_src}})
+            m_diags = client.wait_diag_for(un_m_u)
+            b_diags = client.wait_diag_for(un_b_u)
+            assert len(m_diags) == 1 and "failed to open" in m_diags[0]["message"], f"expected second unspanned error on main.sdr: {m_diags}"
+            assert len(b_diags) == 1 and b_diags[0]["code"] == "syntax", b_diags
+    finally:
+        un_a.chmod(0o644)
+
     shut = client.request("shutdown")
     assert shut["result"] is None
     client.notify("exit")

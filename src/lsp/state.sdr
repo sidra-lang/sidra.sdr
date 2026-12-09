@@ -3,7 +3,7 @@
 use std.control.{forEach, any, all, findMap}
 use std.option.{Option, Some, None, mapOption}
 use std.result.{Result, Ok, Err}
-use std.list.{listAppend, listFilter, listLen, listRev}
+use std.list.{listAppend, listFilter, listLen, listMap, listRev}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapRemove}
 use std.str.{intToStr, strStartsWith, strEndsWith, strSplitChar}
@@ -22,6 +22,7 @@ use diag.{
     diagLastError,
     diagTakeErrors,
     diagTakeErrorRecords,
+    diagTakeErrorEntries,
     diagSetCaptureWarnings,
     diagBeginSpeculativeWarnings,
     diagCommitSpeculativeWarnings,
@@ -120,6 +121,7 @@ pub data ServerState {
         ssRootDir: Cell (Option String),
         ssPkgCache: Map String CachedPkgEntry,
         ssPkgGenSeq: Cell Int,
+        ssProjWatchPaths: Map String (List String),
         ssPendingMap: Map String (String, Int),
         ssPendingOrderRev: Cell (List String),
         ssDiagContribs: Map String (Map String (List Value)),
@@ -135,6 +137,7 @@ pub def newServerState(): ServerState = MkServerState {
     ssRootDir: cell None,
     ssPkgCache: mapNew(),
     ssPkgGenSeq: cell 0,
+    ssProjWatchPaths: mapNew(),
     ssPendingMap: mapNew(),
     ssPendingOrderRev: cell Nil,
     ssDiagContribs: mapNew(),
@@ -316,6 +319,19 @@ def mergeSearchDirRoot(baseRoot: PkgSpec, searchDir: String): PkgSpec = {
     }
 }
 
+def mergeWatchPathsUnique(base: List String, extra: List String): List String = {
+    let seen: Map String Bool = mapNew();
+    let outRev: Cell (List String) = cell Nil;
+    let add = (wp: String) ->
+        if (strLen(wp) > 0 && !mapContains(seen, wp)) {
+            mapInsert(seen, wp, true);
+            outRev <- Cons(wp, @outRev)
+        };
+    forEach(base, add);
+    forEach(extra, add);
+    listRev(@outRev)
+}
+
 pub def resolveDocPkgSpecsCached(ss: ServerState, filePath: String): (PkgSpec, List PkgSpec, Int, String, Bool) = {
     let dir = pathDirname(filePath);
     let searchDir = if (strLen(dir) == 0) "." else dir;
@@ -341,6 +357,9 @@ pub def resolveDocPkgSpecsCached(ss: ServerState, filePath: String): (PkgSpec, L
                     Ok((rootMf, rootSpec, resolvedPkgs)) -> {
                         let (baseRoot, allExt) = buildSelfPkgGraph(rootMf, rootSpec, toLoaderPkgSpecs(resolvedPkgs), None, false);
                         let fps = collectPkgWatchFingerprints(projDir, rootMf, baseRoot, resolvedPkgs);
+                        let prevWatched = match mapGet(ss.ssProjWatchPaths, canonProj) { Some(xs) -> xs, None -> Nil };
+                        let nextWatched = mergeWatchPathsUnique(prevWatched, listMap(fps, entry -> { let (wp, _) = entry; wp }));
+                        mapInsert(ss.ssProjWatchPaths, canonProj, nextWatched);
                         let nextGen = @ss.ssPkgGenSeq + 1;
                         ss.ssPkgGenSeq <- nextGen;
                         mapInsert(ss.ssPkgCache, canonProj, CachedPkgEntry {
@@ -352,7 +371,16 @@ pub def resolveDocPkgSpecsCached(ss: ServerState, filePath: String): (PkgSpec, L
                         });
                         (mergeSearchDirRoot(baseRoot, searchDir), allExt, nextGen, canonProj, true)
                     },
-                    Err(_) ->
+                    Err(_) -> {
+                        let prevWatched = match mapGet(ss.ssProjWatchPaths, canonProj) { Some(xs) -> xs, None -> Nil };
+                        let rawLinks = listMap(pkgLastRawLocalDepPaths(), rp -> "link:" + rp);
+                        let errWatches = [
+                            pathJoin(projDir, "sidra.toml"),
+                            pathJoin(projDir, "sidra.local.toml"),
+                            pathJoin(projDir, "sidra.lock"),
+                        ];
+                        let mergedWatched = mergeWatchPathsUnique(prevWatched, listAppend(errWatches, rawLinks));
+                        mapInsert(ss.ssProjWatchPaths, canonProj, mergedWatched);
                         if (hadCachedEntry) {
                             let _ = mapRemove(ss.ssPkgCache, canonProj);
                             let nextGen = @ss.ssPkgGenSeq + 1;
@@ -360,7 +388,8 @@ pub def resolveDocPkgSpecsCached(ss: ServerState, filePath: String): (PkgSpec, L
                             (fallbackBase, Nil, nextGen, canonProj, true)
                         } else {
                             (fallbackBase, Nil, 0, canonProj, false)
-                        },
+                        }
+                    },
                 },
             }
         },
@@ -625,14 +654,32 @@ def mergeWarnRecsByCanon(
     out
 }
 
+def takeLspErrorEntries(fallbackMsgs: List String, fallbackPrimary: String): List (String, Option DiagRecord) = {
+    let entries = diagTakeErrorEntries();
+    match entries {
+        Cons(_, _) -> entries,
+        Nil -> {
+            let recs = diagTakeErrorRecords();
+            match recs {
+                Cons(_, _) -> listMap(recs, r -> ("", Some(r))),
+                Nil -> match diagLastError() {
+                    Some(r) -> [("", Some(r))],
+                    None -> match fallbackMsgs {
+                        Cons(_, _) -> listMap(fallbackMsgs, m -> (m, None)),
+                        Nil -> [(fallbackPrimary, None)],
+                    },
+                },
+            }
+        },
+    }
+}
+
 def collectGroupedDiagnostics(
     ss: ServerState,
     docUri: String,
     docPath: String,
     docText: String,
-    errMsgOpt: Option String,
-    firstErrUnspanned: Bool,
-    errRecs: List DiagRecord,
+    errEntries: List (String, Option DiagRecord),
     warnRecs: Vec DiagRecord,
     extraOwnWarns: List DiagRecord,
     files: Vec SourceFile,
@@ -642,16 +689,16 @@ def collectGroupedDiagnostics(
     let orderRev: Cell (List String) = cell Nil;
     let docCanon = loaderCanonicalPath(docPath);
 
-    match (errMsgOpt, errRecs) {
-        (Some(errMsg), Nil) ->
-            appendGroupedDiag(groupedRev, orderRev, docUri, makeDiagObj(makeLspRange(docText, 0, 1), None, errMsg)),
-        (Some(errMsg), Cons(_, _)) if (firstErrUnspanned) ->
-            appendGroupedDiag(groupedRev, orderRev, docUri, makeDiagObj(makeLspRange(docText, 0, 1), None, errMsg)),
-        _ -> (),
-    };
-    forEach(errRecs, (rec: DiagRecord) -> {
-        let (tUri, dVal) = diagTargetForRecord(ss, docUri, docPath, docText, 1, rec, files);
-        appendGroupedDiag(groupedRev, orderRev, tUri, dVal)
+    forEach(errEntries, (entry: (String, Option DiagRecord)) -> {
+        let (msg, recOpt) = entry;
+        match recOpt {
+            Some(rec) -> {
+                let (tUri, dVal) = diagTargetForRecord(ss, docUri, docPath, docText, 1, rec, files);
+                appendGroupedDiag(groupedRev, orderRev, tUri, dVal)
+            },
+            None ->
+                appendGroupedDiag(groupedRev, orderRev, docUri, makeDiagObj(makeLspRange(docText, 0, 1), None, msg)),
+        }
     });
 
     let nWarns = vecLen(warnRecs);
@@ -1229,7 +1276,7 @@ def analyzeSingleDocCore(
                     let nextFileId = if (docReloaded) fid
                         else match prevDocOpt { Some(p) -> p.dsFileId, None -> fid };
                     let (grouped, orderedUris) = collectGroupedDiagnostics(
-                        ss, uri, path, text, None, false, Nil, warnRecsSnap, extraOwnWarns, filesSnap, false
+                        ss, uri, path, text, Nil, warnRecsSnap, extraOwnWarns, filesSnap, false
                     );
                     let (pubUris, docDiags, foreignOpt) = publishGroupedDiagnostics(
                         ss, uri, grouped, orderedUris
@@ -1270,22 +1317,9 @@ def analyzeSingleDocCore(
                             Some((_, wrs)) -> wrs,
                             None -> Nil,
                         };
-                    let lastErrOpt = diagLastError();
-                    let recList = diagTakeErrorRecords();
-                    let errRecs = match recList {
-                        Nil -> match lastErrOpt { Some(r) -> [r], None -> Nil },
-                        _ -> recList,
-                    };
-                    let firstErrUnspanned = match (lastErrOpt, errRecs) {
-                        (None, Cons(_, _)) -> true,
-                        _ -> false,
-                    };
-                    let firstErrMsg = match multiErrs {
-                        Cons(firstE, _) -> firstE,
-                        Nil -> errMsg,
-                    };
+                    let errEntries = takeLspErrorEntries(multiErrs, errMsg);
                     let (grouped, orderedUris) = collectGroupedDiagnostics(
-                        ss, uri, path, text, Some(firstErrMsg), firstErrUnspanned, errRecs, warnRecsSnap, extraOwnWarns, filesSnap, false
+                        ss, uri, path, text, errEntries, warnRecsSnap, extraOwnWarns, filesSnap, false
                     );
                     let (pubUris, docDiags, foreignOpt) = publishGroupedDiagnostics(
                         ss, uri, grouped, orderedUris
@@ -1356,7 +1390,7 @@ def analyzeSingleDocCore(
                     let negProbes = buildNegProbeMap(negList, None);
                     let warnByCanon = buildWarnRecsByCanon(filesSnap, warnRecsSnap);
                     let (grouped, orderedUris) = collectGroupedDiagnostics(
-                        ss, uri, path, text, None, false, Nil, warnRecsSnap, Nil, filesSnap, false
+                        ss, uri, path, text, Nil, warnRecsSnap, Nil, filesSnap, false
                     );
                     let (pubUris, docDiags, foreignOpt) = publishGroupedDiagnostics(
                         ss, uri, grouped, orderedUris
@@ -1387,23 +1421,10 @@ def analyzeSingleDocCore(
                     }, extChanges, pkgInvalidated)
                 },
                 Err(errMsg) -> {
-                    let lastErrOpt = diagLastError();
-                    let recList = diagTakeErrorRecords();
-                    let errRecs = match recList {
-                        Nil -> match lastErrOpt { Some(r) -> [r], None -> Nil },
-                        _ -> recList,
-                    };
-                    let firstErrUnspanned = match (lastErrOpt, errRecs) {
-                        (None, Cons(_, _)) -> true,
-                        _ -> false,
-                    };
                     let extraErrs = diagTakeErrors();
-                    let firstErrMsg = match extraErrs {
-                        Cons(firstE, _) -> firstE,
-                        Nil -> errMsg,
-                    };
+                    let errEntries = takeLspErrorEntries(extraErrs, errMsg);
                     let (grouped, orderedUris) = collectGroupedDiagnostics(
-                        ss, uri, path, text, Some(firstErrMsg), firstErrUnspanned, errRecs, warnRecsSnap, Nil, filesSnap, false
+                        ss, uri, path, text, errEntries, warnRecsSnap, Nil, filesSnap, false
                     );
                     let (pubUris, docDiags, foreignOpt) = publishGroupedDiagnostics(
                         ss, uri, grouped, orderedUris
@@ -1731,6 +1752,15 @@ pub def handleWatchedFileChanges(ss: ServerState, changedUris: List String): Voi
     });
     let changedCanons = listRev(@changedCanonsRev);
 
+    let watchMatchesChanged = (wp: String) -> {
+        let rawWp =
+            if (strStartsWith(wp, "link:")) strSlice(wp, 5, strLen(wp))
+            else if (strStartsWith(wp, "dir:")) strSlice(wp, 4, strLen(wp))
+            else wp;
+        let wc = loaderCanonicalPath(rawWp);
+        any(changedCanons, cc -> cc == wc)
+    };
+
     forEach(mapKeys(ss.ssPkgCache), projRoot ->
         match mapGet(ss.ssPkgCache, projRoot) {
             None -> (),
@@ -1741,12 +1771,7 @@ pub def handleWatchedFileChanges(ss: ServerState, changedUris: List String): Voi
                 });
                 let watchPathTouched = any(cpe.cpeFingerprints, entry -> {
                     let (wp, _) = entry;
-                    let rawWp =
-                        if (strStartsWith(wp, "link:")) strSlice(wp, 5, strLen(wp))
-                        else if (strStartsWith(wp, "dir:")) strSlice(wp, 4, strLen(wp))
-                        else wp;
-                    let wc = loaderCanonicalPath(rawWp);
-                    any(changedCanons, cc -> cc == wc)
+                    watchMatchesChanged(wp)
                 });
                 let manifestDirHit = mapContains(watchedManifestDirs, projRoot);
                 if (fpDirty || watchPathTouched || manifestDirHit) {
@@ -1756,6 +1781,20 @@ pub def handleWatchedFileChanges(ss: ServerState, changedUris: List String): Voi
                     mapInsert(invPkgRoots, projRoot, bumped)
                 }
             },
+        }
+    );
+
+    forEach(mapKeys(ss.ssProjWatchPaths), projRoot ->
+        if (!mapContains(invPkgRoots, projRoot)) {
+            forEach(mapGet(ss.ssProjWatchPaths, projRoot), wps ->
+                if (any(wps, watchMatchesChanged) || mapContains(watchedManifestDirs, projRoot)) {
+                    let _ = mapRemove(ss.ssPkgCache, projRoot);
+                    let bumped = @ss.ssPkgGenSeq + 1;
+                    ss.ssPkgGenSeq <- bumped;
+                    mapInsert(invPkgRoots, projRoot, bumped);
+                    mapInsert(watchedManifestDirs, projRoot, true)
+                }
+            )
         }
     );
 
