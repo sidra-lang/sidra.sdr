@@ -576,7 +576,7 @@ print("PASS [p74_o_nested_poison_tuple_exhaustiveness]: nested tuple match check
 # ---------------------------------------------------------------------------
 # (p) Round 3 P2-1: Unmapped first error clears stale diagLastError() from later errors
 # ---------------------------------------------------------------------------
-if os.path.isfile(lsp_helper) and (not hasattr(os, "geteuid") or os.geteuid() != 0):
+if os.path.isfile(lsp_helper):
     mr_dir = os.path.join(TMP_DIR, "mixed_record_no_span")
     write_file(os.path.join(mr_dir, "sidra.toml"), 'name = "mr"\nversion = "0.1.0"\nentry = "src/main.sdr"\n')
     a_file = os.path.join(mr_dir, "src", "a.sdr")
@@ -587,31 +587,40 @@ if os.path.isfile(lsp_helper) and (not hasattr(os, "geteuid") or os.geteuid() !=
     write_file(m_file, "use a.x\nuse b.y\ndef main(): Int = x() + y()\n")
     from pathlib import Path
     os.chmod(a_file, 0)
+    a_unreadable = False
     try:
-        for j in (1, 4):
-            r_cli = run_sidra(["check", "--no-cache", "--json"], cwd=mr_dir, extra_env={"SIDRA_JOBS": str(j)})
-            assert r_cli.returncode != 0
-            j_mr = json.loads(r_cli.stdout)
-            assert len(j_mr["errors"]) == 2 and "failed to open" in j_mr["errors"][0] and "b.sdr" in j_mr["errors"][1], j_mr
-            prev_jobs = os.environ.get("SIDRA_JOBS")
-            os.environ["SIDRA_JOBS"] = str(j)
-            client = lsp_mod.LspClient(SIDRA_BIN, mr_dir)
-            try:
-                client.request("initialize", {"rootUri": Path(mr_dir).resolve().as_uri(), "capabilities": {}})
-                client.notify("initialized", {})
-                client.notify("textDocument/didOpen", {"textDocument": {"uri": Path(m_file).resolve().as_uri(), "languageId": "sidra", "version": 1, "text": Path(m_file).read_text(encoding="utf-8")}})
-                noti = client.wait_notification("textDocument/publishDiagnostics")
-                diags = noti["params"]["diagnostics"]
-                assert len(diags) == 1 and diags[0]["range"]["start"]["line"] == 0 and diags[0]["range"]["start"]["character"] == 0, f"jobs={j}: stale range leaked: {diags}"
-                assert "failed to open" in diags[0]["message"], diags
-            finally:
-                if prev_jobs is None:
-                    os.environ.pop("SIDRA_JOBS", None)
-                else:
-                    os.environ["SIDRA_JOBS"] = prev_jobs
-                client.proc.terminate()
-                client.proc.wait(timeout=5)
+        try:
+            with open(a_file, "rb") as _probe:
+                _probe.read(1)
+        except OSError:
+            a_unreadable = True
+        if a_unreadable:
+            for j in (1, 4):
+                r_cli = run_sidra(["check", "--no-cache", "--json"], cwd=mr_dir, extra_env={"SIDRA_JOBS": str(j)})
+                assert r_cli.returncode != 0
+                j_mr = json.loads(r_cli.stdout)
+                assert len(j_mr["errors"]) == 2 and "failed to open" in j_mr["errors"][0] and "b.sdr" in j_mr["errors"][1], j_mr
+                prev_jobs = os.environ.get("SIDRA_JOBS")
+                os.environ["SIDRA_JOBS"] = str(j)
+                client = lsp_mod.LspClient(SIDRA_BIN, mr_dir)
+                try:
+                    client.request("initialize", {"rootUri": Path(mr_dir).resolve().as_uri(), "capabilities": {}})
+                    client.notify("initialized", {})
+                    client.notify("textDocument/didOpen", {"textDocument": {"uri": Path(m_file).resolve().as_uri(), "languageId": "sidra", "version": 1, "text": Path(m_file).read_text(encoding="utf-8")}})
+                    noti = client.wait_notification("textDocument/publishDiagnostics")
+                    diags = noti["params"]["diagnostics"]
+                    assert len(diags) == 1 and diags[0]["range"]["start"]["line"] == 0 and diags[0]["range"]["start"]["character"] == 0, f"jobs={j}: stale range leaked: {diags}"
+                    assert "failed to open" in diags[0]["message"], diags
+                finally:
+                    if prev_jobs is None:
+                        os.environ.pop("SIDRA_JOBS", None)
+                    else:
+                        os.environ["SIDRA_JOBS"] = prev_jobs
+                    client.proc.terminate()
+                    client.proc.wait(timeout=5)
+            print("PASS [p74_p_first_err_no_span_clears_last_diag]: unmapped first error clears stale diagLastError")
+        else:
+            print("PASS [p74_p_first_err_no_span_clears_last_diag]: chmod-0 unreadable probe unsupported on this platform; skipped")
     finally:
         os.chmod(a_file, 0o644)
-    print("PASS [p74_p_first_err_no_span_clears_last_diag]: unmapped first error clears stale diagLastError")
 PYEOF
