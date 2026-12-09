@@ -33884,7 +33884,8 @@ SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON=
 PASS=$((PASS + 1))
 
 # 110. P8.5 CPR Unboxing & Associative Tail-Accumulator Transform
-SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_5_cpr_accum.sh && PASS=$((PASS + 1))
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_5_cpr_accum.sh
+PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
 

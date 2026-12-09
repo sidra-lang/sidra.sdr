@@ -392,6 +392,73 @@ assert_eq "p8_5_freestanding_str_o0_vs_o2" "$FS_O0_OUT" "$FS_O2_OUT"
 assert_eq "p8_5_freestanding_str_exact" "122122" "$FS_O2_OUT"
 echo "PASS [p8_5_freestanding_str_order]: custom sdr_str_cmp_len post-recursion evaluation order preserved ($FS_O2_OUT)"
 
+# 1d. Normal Native `pub extern "memcmp"` string comparison evaluation-order regression
+cat > "$TMP_DIR/p85_native_memcmp.sdr" << 'EOF'
+use std.str.intToStr
+use sys.ffi.byteAt
+
+def gProbe: Cell Bool = cell false
+def gTrace: Cell Int = cell 0
+
+pub extern "memcmp" def customMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = {
+    if (@gProbe) {
+        gTrace <- @gTrace * 10 + 2
+    };
+    let i = cell 0;
+    let diff = cell 0i32;
+    while (@i < n && @diff == 0i32) {
+        let ba = byteAt(a, @i);
+        let bb = byteAt(b, @i);
+        if (ba != bb) diff <- (if (ba < bb) -1i32 else 1i32);
+        i <- @i + 1
+    };
+    @diff
+}
+
+def cmpOrderRec(n: Int, s: String, t: String): Int =
+    if (n <= 0) {
+        gTrace <- @gTrace * 10 + 1;
+        0
+    } else cmpOrderRec(n - 1, s, t) + (if (s < t) 1 else 0)
+
+def main(): Void = {
+    gTrace <- 0;
+    gProbe <- true;
+    let r = cmpOrderRec(2, "ab", "ac");
+    gProbe <- false;
+    printLn(intToStr(r) + ":" + intToStr(@gTrace))
+}
+EOF
+"$ABS_SIDRA_BIN" --dev --no-cache -o "$TMP_DIR/p85_native_memcmp_dev$EXE_EXT" "$TMP_DIR/p85_native_memcmp.sdr"
+# Emit LLVM IR after full -O2 Core IR optimization (P8.5 + P8.3) and link with clang -O0
+# to verify Core IR preserves post-recursion call order without clang -O2 hoisting `@sdr_str_cmp_len`
+"$ABS_SIDRA_BIN" -O2 --no-cache --dump-core "$TMP_DIR/p85_native_memcmp.sdrcore" -e -o "$TMP_DIR/p85_native_memcmp_opt.ll" "$TMP_DIR/p85_native_memcmp.sdr"
+if grep -q 'cmpOrderRec\$acc\$' "$TMP_DIR/p85_native_memcmp.sdrcore"; then
+    echo "FAIL [p8_5_native_memcmp_order]: cmpOrderRec was rewritten to \$acc\$ under custom memcmp!" >&2
+    exit 1
+fi
+"$PYTHON" - "$TMP_DIR/p85_native_memcmp_opt.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'define [^\n]*@cmpOrderRec\b[^\n]*\{.*?\n\}', ir, re.S)
+assert m, "missing @cmpOrderRec in LLVM IR"
+body = m.group(0)
+i_rec = body.find("@cmpOrderRec(")
+i_cmp = body.find("@sdr_str_cmp_len(")
+assert i_rec >= 0 and i_cmp >= 0 and i_rec < i_cmp, f"expected @cmpOrderRec before @sdr_str_cmp_len in:\n{body}"
+PYEOF
+if [ -n "$OPT_BIN" ]; then
+    "$OPT_BIN" -passes=verify -disable-output "$TMP_DIR/p85_native_memcmp_opt.ll"
+fi
+"$CC" $HOST_CC_TARGET -O0 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/p85_native_memcmp_opt.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
+    -o "$TMP_DIR/p85_native_memcmp_opt$EXE_EXT"
+MC_DEV_OUT="$("$TMP_DIR/p85_native_memcmp_dev$EXE_EXT")"
+MC_OPT_OUT="$("$TMP_DIR/p85_native_memcmp_opt$EXE_EXT")"
+assert_eq "p8_5_native_memcmp_parity" "$MC_DEV_OUT" "$MC_OPT_OUT"
+assert_eq "p8_5_native_memcmp_exact" "2:122" "$MC_OPT_OUT"
+echo "PASS [p8_5_native_memcmp_order]: normal Native pub extern memcmp preserved post-recursion Core/LLVM call order ($MC_OPT_OUT)"
+
 # ---------------------------------------------------------------------------
 # 2. Positive Optimization, Deep Stack Safety (200k), Zero-Alloc CPR & IR Checks
 # ---------------------------------------------------------------------------
@@ -627,6 +694,105 @@ if [ -x "./formal/.lake/build/bin/sidra-check" ]; then
     echo "PASS [p8_5_lean4_core_check]: Lean 4 sidra-check verified adversarial & optimized Core IR"
 fi
 
+# 2b. Paired CPR single-use branch (`if` consumer -> elide, eval once) vs `while`-loop reuse (must NOT elide)
+cat > "$TMP_DIR/cpr_branch_vs_loop.sdr" << 'EOF'
+use std.str.intToStr
+
+data Quad {
+    Quad4(Int, Int, Int, Int),
+    QuadEmpty,
+}
+
+def gCallCnt: Cell Int = cell 0
+
+def countedStep(x: Int): Int = {
+    gCallCnt <- @gCallCnt + 1;
+    let i = cell 0;
+    let acc = cell x;
+    while (@i < 2) {
+        acc <- @acc + @i;
+        i <- @i + 1
+    };
+    @acc
+}
+
+def makeCountedQuad(a: Int, b: Int): Quad = {
+    let x = countedStep(a);
+    if (x > b) Quad4(x, b, x + b, x - b)
+    else Quad4(b, x, x + b, b - x)
+}
+
+def cprCondBranch(flag: Bool, x: Int): Int = {
+    let r = makeCountedQuad(x, x + 3);
+    // Keep cprCondBranch non-tiny so Core IR inspection sees direct worker call
+    let dummy = cell 0;
+    while (@dummy < 1) { dummy <- 1 };
+    if (flag) {
+        match r {
+            Quad4(a, b, c, d) -> a + b + c + d,
+            QuadEmpty -> 0,
+        }
+    } else 7
+}
+
+def cprLoopReuse(x: Int): Int = {
+    let r = makeCountedQuad(x, x + 3);
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < 3) {
+        let v = match r {
+            Quad4(a, b, c, d) -> a + b + c + d,
+            QuadEmpty -> 0,
+        };
+        acc <- @acc + v;
+        i <- @i + 1
+    };
+    @acc
+}
+
+def main(): Void = {
+    gCallCnt <- 0;
+    let vTrue = cprCondBranch(true, 10);
+    let cTrue = @gCallCnt;
+    gCallCnt <- 0;
+    let vFalse = cprCondBranch(false, 10);
+    let cFalse = @gCallCnt;
+    gCallCnt <- 0;
+    let vLoop = cprLoopReuse(10);
+    let cLoop = @gCallCnt;
+    printLn(
+        intToStr(vTrue) + ":" + intToStr(cTrue)
+        + "|" + intToStr(vFalse) + ":" + intToStr(cFalse)
+        + "|" + intToStr(vLoop) + ":" + intToStr(cLoop)
+    )
+}
+EOF
+"$ABS_SIDRA_BIN" --dev --no-cache -o "$TMP_DIR/cpr_branch_vs_loop_dev$EXE_EXT" "$TMP_DIR/cpr_branch_vs_loop.sdr"
+CBL_STATS="$(SIDRA_CPR_ACCUM_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache --dump-core "$TMP_DIR/cpr_branch_vs_loop.sdrcore" -o "$TMP_DIR/cpr_branch_vs_loop_opt$EXE_EXT" "$TMP_DIR/cpr_branch_vs_loop.sdr" 2>&1)"
+CBL_DEV_OUT="$("$TMP_DIR/cpr_branch_vs_loop_dev$EXE_EXT")"
+CBL_OPT_OUT="$("$TMP_DIR/cpr_branch_vs_loop_opt$EXE_EXT")"
+assert_eq "p8_5_cpr_branch_loop_parity" "$CBL_DEV_OUT" "$CBL_OPT_OUT"
+assert_eq "p8_5_cpr_branch_loop_exact" "50:1|7:1|150:1" "$CBL_OPT_OUT"
+"$PYTHON" - "$TMP_DIR/cpr_branch_vs_loop.sdrcore" "$CBL_STATS" << 'PYEOF'
+import re, sys
+
+txt = open(sys.argv[1], encoding="utf-8").read()
+stats_txt = sys.argv[2]
+m_st = re.search(r"\[sidra-cpr-accum\]\s+(.*)", stats_txt)
+assert m_st, f"missing [sidra-cpr-accum] stats in: {stats_txt}"
+kv = dict(item.split("=", 1) for item in m_st.group(1).split())
+assert kv.get("cpr_split") == "1" and kv.get("cpr_elided") == "1", f"expected cpr_split=1 cpr_elided=1, got {kv}"
+
+m_cond = re.search(r'\(fun "[^"]*cprCondBranch".*?(?=\n\s*\(fun |\n\s*\)|\Z)', txt, re.S)
+m_loop = re.search(r'\(fun "[^"]*cprLoopReuse".*?(?=\n\s*\(fun |\n\s*\)|\Z)', txt, re.S)
+assert m_cond and m_loop, "missing cprCondBranch or cprLoopReuse in Core dump"
+cond_ir, loop_ir = m_cond.group(0), m_loop.group(0)
+assert "$cpr$" in cond_ir and "(ptuple" in cond_ir, f"expected unboxed CPR tuple in cprCondBranch:\n{cond_ir}"
+assert '(make-data "Quad"' not in cond_ir, f"unexpected Quad allocation in cprCondBranch:\n{cond_ir}"
+assert "$cpr$" not in loop_ir, f"loop-reused binder must NOT be CPR-elided:\n{loop_ir}"
+PYEOF
+echo "PASS [p8_5_cpr_branch_vs_loop]: conditional single-use CPR unboxed (1 eval) & loop reuse kept boxed (1 eval)"
+
 # ---------------------------------------------------------------------------
 # 3. Cross-Backend Parity (Native == JS == WasmGC)
 # ---------------------------------------------------------------------------
@@ -721,5 +887,68 @@ PYEOF
     assert_eq "p8_5_extlink_collision_${CASE_TAG}" "42" "$CLASH_OUT"
 done
 echo "PASS [p8_5_extlink_collision]: \$acc\$ & \$cpr\$ helpers avoided extLink collisions ($CLASH_SYMS -> 42)"
+
+# 4b. Explicit `@c_export` (`pub extern "<cSym>"`) collision avoidance regression
+mkdir -p "$TMP_DIR/cexport_clash"
+cat > "$TMP_DIR/cexport_clash/probe.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+def sumSample(xs: List Int): Int = match xs {
+    Nil -> 0,
+    Cons(h, t) -> h + sumSample(t),
+}
+
+def cprSample(x: Int): Option Int = {
+    let acc = cell x;
+    let i = cell 0;
+    while (@i < 2) {
+        acc <- @acc + @i;
+        i <- @i + 1
+    };
+    let y = @acc - 1;
+    if (y > 0) Some(y) else Some(0)
+}
+
+extern "p85_call_cexport" def callCExport(): Int
+pub extern "ordinaryCExport" def cExportedVal(): Int = 39
+
+def main(): Void = {
+    let v = match cprSample(2) { Some(k) -> k, None -> 0 };
+    printLn(intToStr(sumSample([1]) + v + callCExport()))
+}
+EOF
+for CLASH_SYM in $CLASH_SYMS; do
+    CASE_TAG="cexp_$(printf '%s' "$CLASH_SYM" | tr '$' '_')"
+    "$PYTHON" - "$TMP_DIR/cexport_clash/probe.sdr" "$TMP_DIR/cexport_clash/${CASE_TAG}.sdr" "$TMP_DIR/cexport_clash/${CASE_TAG}.c" "$CLASH_SYM" << 'PYEOF'
+import sys
+src_path, out_sdr, out_c, link_name = sys.argv[1:5]
+src = open(src_path, encoding="utf-8").read().replace('"ordinaryCExport"', f'"{link_name}"')
+open(out_sdr, "w", encoding="utf-8").write(src)
+open(out_c, "w", encoding="utf-8").write(
+    f"#include <stdint.h>\nextern int64_t {link_name}(void);\nint64_t p85_call_cexport(void) {{ return {link_name}(); }}\n"
+)
+PYEOF
+    "$CC" $HOST_CC_TARGET -O2 -c "$TMP_DIR/cexport_clash/${CASE_TAG}.c" -o "$TMP_DIR/cexport_clash/${CASE_TAG}.o"
+    "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/cexport_clash/${CASE_TAG}.ll" "$TMP_DIR/cexport_clash/${CASE_TAG}.sdr"
+    if [ -n "$OPT_BIN" ]; then
+        "$OPT_BIN" -passes=verify -disable-output "$TMP_DIR/cexport_clash/${CASE_TAG}.ll"
+    fi
+    "$PYTHON" - "$TMP_DIR/cexport_clash/${CASE_TAG}.ll" "$CLASH_SYM" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+clash_sym = sys.argv[2]
+defs = re.findall(rf'^define [^\n]*@"{re.escape(clash_sym)}"\(', ir, re.M)
+assert len(defs) == 1, f"expected single @c_export definition for {clash_sym}, found {len(defs)}"
+assert re.search(r'^define [^\n]*@"sumSample\$acc\$[0-9]+"\(', ir, re.M), "expected non-colliding sumSample$acc$ helper"
+assert re.search(r'^define [^\n]*@"cprSample\$cpr\$[0-9]+"\(', ir, re.M), "expected non-colliding cprSample$cpr$ helper"
+PYEOF
+    "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+        -x ir "$TMP_DIR/cexport_clash/${CASE_TAG}.ll" -x none "$TMP_DIR/cexport_clash/${CASE_TAG}.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS \
+        -o "$TMP_DIR/cexport_clash/${CASE_TAG}$EXE_EXT"
+    CEXP_OUT="$("$TMP_DIR/cexport_clash/${CASE_TAG}$EXE_EXT")"
+    assert_eq "p8_5_cexport_collision_${CASE_TAG}" "42" "$CEXP_OUT"
+done
+echo "PASS [p8_5_cexport_collision]: \$acc\$ & \$cpr\$ helpers avoided @c_export collisions ($CLASH_SYMS -> 42)"
 
 echo "PASS [p8_5_cpr_accum]: all P8.5 CPR & associative tail-accumulator tests passed"
