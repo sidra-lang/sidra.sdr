@@ -929,6 +929,31 @@ ir = open(sys.argv[1], encoding="utf-8").read()
 assert re.search(r'@__gval_[^\s=]*cbLater\s*=\s*(?:internal|hidden)\s+global\b', ir), "cbLater after user extern + @c_export MUST remain runtime global!"
 PYEOF
 
+# Closure passed to spawn (await(spawn(() -> observeLater()))) must trace cls.clsEntry and preserve later init order
+cat > "$TMP_DIR/init_order_spawn.sdr" << 'EOF'
+use std.str.intToStr
+use std.conc.{spawn, await}
+
+def observeLater(): Int = later
+def first: Int = await(spawn(() -> observeLater()))
+def later: Int = 42
+
+def main(): Void = printLn(intToStr(first) + ":" + intToStr(later))
+EOF
+
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/init_order_spawn.sdr" -o "$TMP_DIR/init_order_spawn.ll"
+verify_ir "$TMP_DIR/init_order_spawn.ll"
+"$PYTHON" - "$TMP_DIR/init_order_spawn.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert re.search(r'@__gval_[^\s=]*later\s*=\s*(?:internal|hidden)\s+global\b', ir), "later observed via spawn(cls) MUST remain internal/hidden global!"
+PYEOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/init_order_spawn.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/init_order_spawn_o2$EXE_EXT"
+"$ABS_SIDRA_BIN" -O0 --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/init_order_spawn.sdr" -o "$TMP_DIR/init_order_spawn_o0$EXE_EXT"
+assert_eq "init_order_spawn_o2" "0:42" "$("$TMP_DIR/init_order_spawn_o2$EXE_EXT")"
+assert_eq "init_order_spawn_o0" "0:42" "$("$TMP_DIR/init_order_spawn_o0$EXE_EXT")"
+
 # ---------------------------------------------------------------------------
 # 9. P0-2 Regression: `@.rodata.N` Collision Avoidance with `extern ".rodata.0"`
 # ---------------------------------------------------------------------------
@@ -1051,5 +1076,32 @@ EOF
 EXP_FLIP2="init-rt
 107"
 assert_eq "cgu_flip_2" "$EXP_FLIP2" "$("$TMP_DIR/cgu_flip/app2$EXE_EXT")"
+
+# ---------------------------------------------------------------------------
+# 12. P1-2 Regression: 600-Element Wide Tuple Intermediate -> Scalar Int Aborts (>512 Nodes)
+# ---------------------------------------------------------------------------
+"$PYTHON" - "$TMP_DIR/wide_tuple_budget.sdr" << 'PYEOF'
+import sys
+n = 600
+ty = "(" + ", ".join(["Int"] * n) + ")"
+pat = "(x0, " + ", ".join(["_"] * (n - 2)) + ", xLast)"
+vals = "(" + ", ".join(str(i + 1) for i in range(n)) + ")"
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("use std.str.intToStr\n")
+    f.write(f"def sumWideEnds(step: Int, t: {ty}): Int = if (step <= 0) match t {{ {pat} -> x0 + xLast }} else sumWideEnds(step - 1, t)\n")
+    f.write(f"def gWideTupleScalar: Int = sumWideEnds(1, {vals})\n")
+    f.write("def main(): Void = printLn(intToStr(gWideTupleScalar))\n")
+PYEOF
+
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/wide_tuple_budget.sdr" -o "$TMP_DIR/wide_tuple_budget.ll"
+verify_ir "$TMP_DIR/wide_tuple_budget.ll"
+"$PYTHON" - "$TMP_DIR/wide_tuple_budget.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert re.search(r'@__gval_[^\s=]*gWideTupleScalar\s*=\s*(?:internal|hidden)\s+global\b', ir), "600-elem intermediate tuple MUST abort >512 node budget and keep global runtime-init!"
+PYEOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/wide_tuple_budget.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/wide_tuple_budget$EXE_EXT"
+assert_eq "wide_tuple_budget_o2" "601" "$("$TMP_DIR/wide_tuple_budget$EXE_EXT")"
 
 echo "PASS [p8_6_ctfe_rodata]: all P8.6 CTFE & .rodata static constant baking tests passed"
