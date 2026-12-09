@@ -32715,5 +32715,9 @@ fi
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
 PASS=$((PASS + 1))
 
+# 101. P7.1 Frontend Hotspots Regression Suite
+sh tests/p7_1_frontend_hotspots.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
