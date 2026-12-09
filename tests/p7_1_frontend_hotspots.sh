@@ -5,10 +5,26 @@ set -eu
 CC="${CC:-clang}"
 SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
 SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
+ABS_SIDRA_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+if [ -f "$SIDRA_RUNTIME" ]; then
+    SIDRA_RUNTIME="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+fi
 EXE_EXT="${EXE_EXT:-}"
 export SIDRA_RUNTIME
 
+UNAME_S="$(uname -s)"
+IS_WIN=0
+if [ "${OS:-}" = "Windows_NT" ] || case "$UNAME_S" in MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
+    IS_WIN=1
+    EXE_EXT="${EXE_EXT:-.exe}"
+elif [ "$UNAME_S" = "Darwin" ]; then
+    export MACOSX_DEPLOYMENT_TARGET=14.0
+fi
+
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_p7_1_tests.XXXXXX")"
+if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    TMP_DIR="$(cygpath -m "$TMP_DIR")"
+fi
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 PASS=0
@@ -17,6 +33,9 @@ assert_eq() {
     name="$1"
     expected="$2"
     actual="$3"
+    if [ "$IS_WIN" = "1" ]; then
+        actual="$(printf '%s' "$actual" | tr -d '\r')"
+    fi
     if [ "$expected" != "$actual" ]; then
         echo "FAIL [$name]: expected '$expected', got '$actual'" >&2
         exit 1
@@ -28,16 +47,25 @@ assert_eq() {
 assert_check_fails() {
     name="$1"
     file="$2"
-    shift 2
+    expected_pat="$3"
+    shift 3
     if out="$("$SIDRA_BIN" check --no-project "$@" "$file" 2>&1)"; then
         echo "FAIL [$name]: expected 'sidra check' failure, got OK" >&2
         exit 1
     fi
-    echo "PASS [$name]: rejected as expected"
-    PASS=$((PASS + 1))
+    case "$out" in
+        *"$expected_pat"*)
+            echo "PASS [$name]: rejected with '$expected_pat'"
+            PASS=$((PASS + 1))
+            ;;
+        *)
+            echo "FAIL [$name]: expected error containing '$expected_pat', got: $out" >&2
+            exit 1
+            ;;
+    esac
 }
 
-# 1. Nested multi-layer lambda captures ($Scoped, !Send, shadowing across let/match/for, contract spec pause)
+# 1. Nested multi-layer lambda captures ($Scoped, !Send, shadowing across let/match/for, contract pause, late unification)
 cat > "$TMP_DIR/nested_capture_ok.sdr" << 'EOF'
 use std.str.intToStr
 use std.option.{Option, Some, None}
@@ -99,13 +127,36 @@ def testTaintedLocal(): Int = {
     f()
 }
 
+def helperContractWithTaintedShadow(k: Int): Int
+    requires ({ let tmp = k; tmp >= 0 })
+    ensures r -> r == k + 1
+= {
+    let t = spawn(() -> {
+        let gTaintedCell = k;
+        let inner = () -> gTaintedCell + 1;
+        inner()
+    });
+    await(t)
+}
+
+def testContractPauseAndTaintedShadow(): Int =
+    withStack(8, sp -> {
+        writeI64Le(sp, 0, 5);
+        readI64Le(sp, 0) + helperContractWithTaintedShadow(11)
+    })
+
 def main(): Void =
-    printLn(intToStr(testScopedNested()) + "|" + intToStr(testShadowingInNested()) + "|" + intToStr(testTaintedLocal()))
+    printLn(
+        intToStr(testScopedNested()) + "|"
+        + intToStr(testShadowingInNested()) + "|"
+        + intToStr(testTaintedLocal()) + "|"
+        + intToStr(testContractPauseAndTaintedShadow())
+    )
 EOF
 
 "$SIDRA_BIN" check --no-project "$TMP_DIR/nested_capture_ok.sdr"
 "$SIDRA_BIN" --no-project -O2 "$TMP_DIR/nested_capture_ok.sdr" -o "$TMP_DIR/nested_capture_ok$EXE_EXT"
-assert_eq "p7_1_nested_capture_ok" "42|73|13" "$("$TMP_DIR/nested_capture_ok$EXE_EXT")"
+assert_eq "p7_1_nested_capture_ok" "42|73|13|17" "$("$TMP_DIR/nested_capture_ok$EXE_EXT")"
 
 cat > "$TMP_DIR/neg_scoped_spawn.sdr" << 'EOF'
 use std.conc.{spawn, await}
@@ -122,7 +173,30 @@ def main(): Void =
         ()
     })
 EOF
-assert_check_fails "p7_1_neg_scoped_nested_spawn" "$TMP_DIR/neg_scoped_spawn.sdr"
+assert_check_fails "p7_1_neg_scoped_nested_spawn" "$TMP_DIR/neg_scoped_spawn.sdr" "No instance of 'Send' for non-thread-safe type 'ScopedPtr'"
+
+cat > "$TMP_DIR/neg_late_scoped_unify.sdr" << 'EOF'
+use std.conc.{spawn, await}
+use sys.ffi.{withStack, writeI64Le, readI64Le}
+
+def takeScoped(p: ScopedPtr): Int = readI64Le(p, 0)
+
+def main(): Void =
+    withStack(8, sp -> {
+        writeI64Le(sp, 0, 1);
+        let useLate = (x) -> {
+            let t = spawn(() -> {
+                let y = x;
+                let _ = takeScoped(y);
+                1
+            });
+            await(t)
+        };
+        let _ = useLate(sp);
+        ()
+    })
+EOF
+assert_check_fails "p7_1_neg_late_scoped_unify" "$TMP_DIR/neg_late_scoped_unify.sdr" "cannot pass scoped closure (captures ScopedPtr)"
 
 cat > "$TMP_DIR/neg_cell_spawn.sdr" << 'EOF'
 use std.conc.{spawn, await}
@@ -140,7 +214,7 @@ def main(): Void = {
     ()
 }
 EOF
-assert_check_fails "p7_1_neg_nonsend_nested_spawn" "$TMP_DIR/neg_cell_spawn.sdr"
+assert_check_fails "p7_1_neg_nonsend_nested_spawn" "$TMP_DIR/neg_cell_spawn.sdr" "cannot pass non-Send closure (captures local mutable state)"
 
 cat > "$TMP_DIR/neg_tainted_spawn.sdr" << 'EOF'
 use std.conc.{spawn, await}
@@ -156,9 +230,23 @@ def main(): Void = {
     ()
 }
 EOF
-assert_check_fails "p7_1_neg_tainted_nested_spawn" "$TMP_DIR/neg_tainted_spawn.sdr"
+assert_check_fails "p7_1_neg_tainted_nested_spawn" "$TMP_DIR/neg_tainted_spawn.sdr" "cannot pass non-Send closure (captures local mutable state)"
 
-# 2. Cross-def $rig_ restoration with forward-referenced unannotated helper & nested polymorphic let
+# 1b. P0 #1 regression: ScmPolyConstrained with all mode constraints erased must normalize to ScmMono/ScmPoly (main symbol must exist)
+cat > "$TMP_DIR/noscoped_main.sdr" << 'EOF'
+use std.str.intToStr
+
+def someTaintedValue: Cell Int = cell 7
+def (NoScoped a) => main(): Void = {
+    someTaintedValue <- 42;
+    printLn(intToStr(@someTaintedValue))
+}
+EOF
+"$SIDRA_BIN" check --no-project "$TMP_DIR/noscoped_main.sdr"
+"$SIDRA_BIN" --no-project -O2 "$TMP_DIR/noscoped_main.sdr" -o "$TMP_DIR/noscoped_main$EXE_EXT"
+assert_eq "p7_1_noscoped_main_erased_norm" "42" "$("$TMP_DIR/noscoped_main$EXE_EXT")"
+
+# 2. Cross-def $rig_ restoration + Pass 7 baseMap final scheme write-back (forward ref + NoScoped + .sdri warm check)
 cat > "$TMP_DIR/rig_cross_def.sdr" << 'EOF'
 use std.str.intToStr
 
@@ -187,21 +275,85 @@ EOF
 "$SIDRA_BIN" --no-project -O2 "$TMP_DIR/rig_cross_def.sdr" -o "$TMP_DIR/rig_cross_def$EXE_EXT"
 assert_eq "p7_1_rig_cross_def" "hi:7|99:ok" "$("$TMP_DIR/rig_cross_def$EXE_EXT")"
 
-# 3. sidra check with concSink fallback (both valid and invalid, cached and --no-cache)
+mkdir -p "$TMP_DIR/sdri_base_proj/src" "$TMP_DIR/sdri_base_home"
+cat > "$TMP_DIR/sdri_base_proj/sidra.toml" << 'EOF'
+name = "sdri_base_proj"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$TMP_DIR/sdri_base_proj/src/defs.sdr" << 'EOF'
+pub def first = later()
+pub def later() = 1
+pub def (NoScoped a) => gen(y: a): a = y
+EOF
+cat > "$TMP_DIR/sdri_base_proj/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use defs.{first, gen}
+
+def main(): Void = printLn(intToStr(first + gen(41)))
+EOF
+(cd "$TMP_DIR/sdri_base_proj" && SIDRA_HOME="$TMP_DIR/sdri_base_home" "$ABS_SIDRA_BIN" check)
+cat > "$TMP_DIR/sdri_base_proj/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use defs.{first, gen}
+
+def main(): Void = {
+    let bad: String = first;
+    printLn(bad + intToStr(gen(40)))
+}
+EOF
+if out="$(cd "$TMP_DIR/sdri_base_proj" && SIDRA_CACHE_STATS=1 SIDRA_HOME="$TMP_DIR/sdri_base_home" "$ABS_SIDRA_BIN" check 2>&1)"; then
+    echo "FAIL [p7_1_pass7_basemap_sdri_stub_bad]: expected type mismatch on first: Int vs String, got OK" >&2
+    exit 1
+fi
+case "$out" in
+    *"\`first\` has type \`Int\`, expected \`String\`"*) ;;
+    *)
+        echo "FAIL [p7_1_pass7_basemap_sdri_stub_bad]: expected Int-vs-String diagnostic, got: $out" >&2
+        exit 1
+        ;;
+esac
+cat > "$TMP_DIR/sdri_base_proj/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use defs.{first, gen}
+
+def main(): Void = printLn(intToStr(first + gen(40) + 1))
+EOF
+out_ok="$(cd "$TMP_DIR/sdri_base_proj" && SIDRA_CACHE_STATS=1 SIDRA_HOME="$TMP_DIR/sdri_base_home" "$ABS_SIDRA_BIN" check 2>&1)"
+case "$out_ok" in
+    *"[sidra-cache] check=sdri_hit"*) ;;
+    *)
+        echo "FAIL [p7_1_pass7_basemap_sdri_stub]: expected [sidra-cache] check=sdri_hit, got: $out_ok" >&2
+        exit 1
+        ;;
+esac
+echo "PASS [p7_1_pass7_basemap_sdri_stub]: forward-ref baseMap & .sdri warm check passed (sdri_hit verified)"
+PASS=$((PASS + 1))
+
+# 3. sidra check with concSink fallback (spawn, direct parTabulate + concept method, top-level parTabulate shadow)
 cat > "$TMP_DIR/conc_sink_ok.sdr" << 'EOF'
 use std.str.intToStr
 use std.conc.{spawn, await}
+
+concept Scorable a {
+    def score(x: a): Int
+}
+
+instance Scorable Int {
+    def score(x) = x + 1
+}
 
 def main(): Void = {
     let a = 20;
     let b = 22;
     let t = spawn(() -> a + b);
-    printLn(intToStr(await(t)))
+    let arr = parTabulate(3, i -> score(i));
+    printLn(intToStr(await(t) + immArrayGet(arr, 2)))
 }
 EOF
 "$SIDRA_BIN" check --no-project "$TMP_DIR/conc_sink_ok.sdr"
 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/conc_sink_ok.sdr"
-echo "PASS [p7_1_conc_sink_check_ok]: cached and --no-cache passed"
+echo "PASS [p7_1_conc_sink_check_ok]: spawn & parTabulate+concept cached and --no-cache passed"
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/conc_sink_bad.sdr" << 'EOF'
@@ -214,13 +366,47 @@ def main(): Void = {
     ()
 }
 EOF
-assert_check_fails "p7_1_conc_sink_check_bad_cached" "$TMP_DIR/conc_sink_bad.sdr"
-assert_check_fails "p7_1_conc_sink_check_bad_nocache" "$TMP_DIR/conc_sink_bad.sdr" --no-cache
+assert_check_fails "p7_1_conc_sink_check_bad_cached" "$TMP_DIR/conc_sink_bad.sdr" "cannot pass non-Send closure (captures local mutable state)"
+assert_check_fails "p7_1_conc_sink_check_bad_nocache" "$TMP_DIR/conc_sink_bad.sdr" "cannot pass non-Send closure (captures local mutable state)" --no-cache
+
+cat > "$TMP_DIR/par_tabulate_bad.sdr" << 'EOF'
+def main(): Void = {
+    let c = cell 1;
+    let arr = parTabulate(2, i -> i + @c);
+    let _ = immArrayGet(arr, 0);
+    ()
+}
+EOF
+assert_check_fails "p7_1_partabulate_bad" "$TMP_DIR/par_tabulate_bad.sdr" "cannot pass non-Send closure (captures local mutable state)"
+
+cat > "$TMP_DIR/par_tabulate_core_concept_bad.sdr" << 'EOF'
+def state = cell 1
+concept ReadG a {
+    def readG(x: a): Int
+}
+instance ReadG Int {
+    def readG(x: Int): Int = @state + x
+}
+def main(): Void = {
+    let _ = parTabulate(2, (x: Int) -> readG(x));
+    ()
+}
+EOF
+assert_check_fails "p7_1_partabulate_core_concept_bad" "$TMP_DIR/par_tabulate_core_concept_bad.sdr" "Concurrent closure accesses non-Send global" --no-cache
+
+cat > "$TMP_DIR/top_partabulate_shadow.sdr" << 'EOF'
+use std.str.intToStr
+
+def parTabulate(x: Int): Int = x * 2
+def main(): Void = printLn(intToStr(parTabulate(21)))
+EOF
+"$SIDRA_BIN" check --no-project "$TMP_DIR/top_partabulate_shadow.sdr"
+echo "PASS [p7_1_top_partabulate_shadow]: top-level parTabulate shadow check passed"
+PASS=$((PASS + 1))
 
 # 3b. Project-mode `sidra check` (exercising checkLoadedDefsWithMeta cache miss + concSink fallback)
 mkdir -p "$TMP_DIR/proj_plain/src" "$TMP_DIR/proj_conc/src"
 cat > "$TMP_DIR/proj_plain/sidra.toml" << 'EOF'
-[pkg]
 name = "proj_plain"
 version = "0.1.0"
 entry = "src/main.sdr"
@@ -231,7 +417,6 @@ def add1(x: Int): Int = x + 1
 def main(): Void = printLn(intToStr(add1(41)))
 EOF
 cat > "$TMP_DIR/proj_conc/sidra.toml" << 'EOF'
-[pkg]
 name = "proj_conc"
 version = "0.1.0"
 entry = "src/main.sdr"
@@ -245,16 +430,28 @@ def main(): Void = {
     ()
 }
 EOF
-SIDRA_HOME="$TMP_DIR/home_proj_chk" "$SIDRA_BIN" check "$TMP_DIR/proj_plain/src/main.sdr"
-if out="$(SIDRA_HOME="$TMP_DIR/home_proj_chk" "$SIDRA_BIN" check "$TMP_DIR/proj_conc/src/main.sdr" 2>&1)"; then
+(cd "$TMP_DIR/proj_plain" && SIDRA_HOME="$TMP_DIR/home_proj_chk" "$ABS_SIDRA_BIN" check)
+if out="$(cd "$TMP_DIR/proj_conc" && SIDRA_HOME="$TMP_DIR/home_proj_chk" "$ABS_SIDRA_BIN" check 2>&1)"; then
     echo "FAIL [p7_1_proj_conc_check_bad]: expected check failure, got OK" >&2
     exit 1
 fi
+case "$out" in
+    *"cannot pass non-Send closure (captures local mutable state)"*) ;;
+    *)
+        echo "FAIL [p7_1_proj_conc_check_bad]: unexpected diagnostic: $out" >&2
+        exit 1
+        ;;
+esac
 echo "PASS [p7_1_proj_check_plain_and_conc]: plain project check passed & conc project rejected"
 PASS=$((PASS + 1))
 
-# 4. isBuiltinSpan / cachedPkgPrefix caching + SIDRA_HOME change + deprecation suppression
-mkdir -p "$TMP_DIR/home1/cache/p" "$TMP_DIR/home2/cache/p/demo-1.0/src"
+# 4. isBuiltinSpan / cachedPkgPrefix caching (cross-platform env + cwd + freeze invalidation)
+mkdir -p \
+    "$TMP_DIR/home1/cache/p" \
+    "$TMP_DIR/home2/cache/p/demo-1.0/src" \
+    "$TMP_DIR/home3/cache/p" \
+    "$TMP_DIR/cwd_a/cache/p" \
+    "$TMP_DIR/cwd_b/cache/p"
 cat > "$TMP_DIR/home2/cache/p/demo-1.0/src/lib.sdr" << 'EOF'
 def x = 1
 EOF
@@ -262,32 +459,45 @@ cat > "$TMP_DIR/user_mod.sdr" << 'EOF'
 def y = 2
 EOF
 
+if [ "$IS_WIN" = "1" ]; then
+    ENV_EXTERNS='extern "SetEnvironmentVariableA" def c_set_env(name: String, val: String): Int32
+extern "SetCurrentDirectoryA" def c_chdir(path: String): Int32'
+    SET_ENV_CALL='let _ = c_set_env'
+else
+    ENV_EXTERNS='extern "setenv" def c_setenv(name: String, val: String, overwrite: Int32): Int32
+extern "chdir" def c_chdir(path: String): Int32
+def c_set_env(name: String, val: String): Int32 = c_setenv(name, val, 1)'
+    SET_ENV_CALL='let _ = c_set_env'
+fi
+
 cat > "$TMP_DIR/test_builtin_span_cache.sdr" << EOF
 use std.str.intToStr
 use std.vec.vecLen
 use ast.{MkSpan}
 use diag.{
     diagReset, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagIsBuiltinFile,
-    diagSetCaptureWarnings, diagTakeCapturedWarnings, canonicalUnifyPath, cachedPkgPrefix
+    diagPrebuildLineTables, diagSetCaptureWarnings, diagTakeCapturedWarnings,
+    canonicalUnifyPath, cachedPkgPrefix
 }
 use infer.unify.{initInferCtx, warnDeprecatedOnce}
 
-extern "setenv" def c_setenv(name: String, val: String, overwrite: Int): Int
+$ENV_EXTERNS
 
 def bStr(b: Bool): String = if (b) "1" else "0"
 
 def main(): Void = {
     diagReset();
-    let _ = c_setenv("SIDRA_HOME", "$TMP_DIR/home1", 1);
+    $SET_ENV_CALL("SIDRA_HOME", "$TMP_DIR/home1");
     let p1a = cachedPkgPrefix();
     let p1b = cachedPkgPrefix();
-    let _ = c_setenv("SIDRA_HOME", "$TMP_DIR/home2", 1);
+    $SET_ENV_CALL("SIDRA_HOME", "$TMP_DIR/home2");
     let p2 = cachedPkgPrefix();
     let exp2 = canonicalUnifyPath("$TMP_DIR/home2/cache/p") + "/";
 
     let pkgFid = diagRegisterFile("$TMP_DIR/home2/cache/p/demo-1.0/src/lib.sdr", "def x = 1\\n");
     let usrFid = diagRegisterFile("$TMP_DIR/user_mod.sdr", "def y = 2\\n");
     let stdFid = diagRegisterBuiltinStdlibFile("<std>/dummy.sdr", "def z = 3\\n");
+    diagPrebuildLineTables();
 
     diagSetCaptureWarnings(true);
     let ctx = initInferCtx();
@@ -298,12 +508,35 @@ def main(): Void = {
     warnDeprecatedOnce(ctx, MkSpan { fileId: usrFid, start: 0, end: 1 }, "depKey", "old api", "use new");
     let wAfterUsr = vecLen(diagTakeCapturedWarnings());
 
+    let pkgBeforeSwitch = diagIsBuiltinFile(pkgFid);
+    let usrBeforeSwitch = diagIsBuiltinFile(usrFid);
+    let stdBeforeSwitch = diagIsBuiltinFile(stdFid);
+
+    // Switch SIDRA_HOME AFTER files were frozen in home2; old pkgFid must no longer be treated as builtin
+    $SET_ENV_CALL("SIDRA_HOME", "$TMP_DIR/home3");
+    let pkgAfterSwitch = diagIsBuiltinFile(pkgFid);
+    let stdAfterSwitch = diagIsBuiltinFile(stdFid);
+    warnDeprecatedOnce(ctx, MkSpan { fileId: pkgFid, start: 0, end: 1 }, "depKeyAfter", "old api", "use new");
+    let wAfterSwitch = vecLen(diagTakeCapturedWarnings());
+
+    // Relative SIDRA_HOME=. + chdir + diagReset() must recompute against new cwd
+    let _ = c_chdir("$TMP_DIR/cwd_a");
+    $SET_ENV_CALL("SIDRA_HOME", ".");
+    diagReset();
+    let pCwdA = cachedPkgPrefix();
+    let _ = c_chdir("$TMP_DIR/cwd_b");
+    diagReset();
+    let pCwdB = cachedPkgPrefix();
+    let expCwdB = canonicalUnifyPath("$TMP_DIR/cwd_b/cache/p") + "/";
+
     printLn(
         bStr(p1a == p1b) + "|" + bStr(p1a != p2) + "|" + bStr(p2 == exp2) + "|"
-        + bStr(diagIsBuiltinFile(pkgFid)) + "|"
-        + bStr(diagIsBuiltinFile(usrFid)) + "|"
-        + bStr(diagIsBuiltinFile(stdFid)) + "|"
-        + intToStr(wAfterPkg) + "|" + intToStr(wAfterStd) + "|" + intToStr(wAfterUsr)
+        + bStr(pkgBeforeSwitch) + "|"
+        + bStr(usrBeforeSwitch) + "|"
+        + bStr(stdBeforeSwitch) + "|"
+        + intToStr(wAfterPkg) + "|" + intToStr(wAfterStd) + "|" + intToStr(wAfterUsr) + "|"
+        + bStr(!pkgAfterSwitch) + "|" + bStr(stdAfterSwitch) + "|" + intToStr(wAfterSwitch) + "|"
+        + bStr(pCwdA != pCwdB) + "|" + bStr(pCwdB == expCwdB)
     )
 }
 EOF
@@ -333,6 +566,6 @@ PY
 fi
 
 "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/test_builtin_span_cache$EXE_EXT" "$TMP_DIR/test_builtin_span_cache.sdr"
-assert_eq "p7_1_builtin_span_cache" "1|1|1|1|0|1|0|0|1" "$("$TMP_DIR/test_builtin_span_cache$EXE_EXT")"
+assert_eq "p7_1_builtin_span_cache" "1|1|1|1|0|1|0|0|1|1|1|1|1|1" "$("$TMP_DIR/test_builtin_span_cache$EXE_EXT")"
 
 echo "All $PASS P7.1 regression tests passed!"
