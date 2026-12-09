@@ -549,4 +549,279 @@ EOF
     assert_eq "verified_opt_ctfe" "41" "$("$TMP_DIR/ver_ctfe$EXE_EXT")"
 fi
 
+# ---------------------------------------------------------------------------
+# 5. P0 Regression: <8B Boxed `.rodata` Padding (TinyOpt / TinyI32Opt / FiveTiny) + GC Stress + ASan
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/tiny_rodata.sdr" << 'EOF'
+use std.str.{intToStr, i32ToStr, boolToStr}
+use sys.gc.{trim as gcTrim}
+
+data TinyOpt {
+    TNone,
+    TSome(Bool),
+}
+
+data TinyI32Opt {
+    INone,
+    ISome(Int32),
+}
+
+// 5-variant ADT guarantees boxed `.rodata` allocation (tag + 1B/4B payload)
+data FiveTiny {
+    FT0,
+    FTBool(Bool),
+    FTI32(Int32),
+    FT3,
+    FT4,
+}
+
+def gTinyNone: TinyOpt = TNone
+def gTinyTrue: TinyOpt = TSome(true)
+def gTinyFalse: TinyOpt = TSome(false)
+def gI32None: TinyI32Opt = INone
+def gI32Pos: TinyI32Opt = ISome(42i32)
+def gI32Neg: TinyI32Opt = ISome(-7i32)
+def gFiveBool: FiveTiny = FTBool(true)
+def gFiveI32: FiveTiny = FTI32(42i32)
+
+def readTinyBool(opt: TinyOpt): Int = match opt {
+    TNone -> -1,
+    TSome(b) -> if (b) 1 else 0,
+}
+
+def readTinyI32(opt: TinyI32Opt): Int32 = match opt {
+    INone -> -1i32,
+    ISome(v) -> v,
+}
+
+def readFiveTiny(ft: FiveTiny): Int = match ft {
+    FT0 -> 0,
+    FTBool(b) -> if (b) 10 else 1,
+    FTI32(v) -> i32ToInt(v),
+    FT3 -> 3,
+    FT4 -> 4,
+}
+
+def main(): Void = {
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < 500) {
+        let a = readTinyBool(if (@i % 3 == 0) gTinyNone else if (@i % 2 == 0) gTinyTrue else gTinyFalse);
+        let b = i32ToInt(readTinyI32(if (@i % 5 == 0) gI32None else if (@i % 2 == 0) gI32Pos else gI2NegFix));
+        let c = readFiveTiny(if (@i % 2 == 0) gFiveBool else gFiveI32);
+        acc <- @acc + a + b + c;
+        if (@i % 100 == 0) gcTrim();
+        i <- @i + 1
+    };
+    printLn(intToStr(readTinyBool(gTinyNone)) + ":" + intToStr(readTinyBool(gTinyTrue)) + ":" + intToStr(readTinyBool(gTinyFalse))
+        + "|" + i32ToStr(readTinyI32(gI32None)) + ":" + i32ToStr(readTinyI32(gI32Pos)) + ":" + i32ToStr(readTinyI32(gI32Neg))
+        + "|" + intToStr(readFiveTiny(gFiveBool)) + ":" + intToStr(readFiveTiny(gFiveI32))
+        + "|" + intToStr(@acc))
+}
+EOF
+sed 's/gI2NegFix/gI32Neg/' "$TMP_DIR/tiny_rodata.sdr" > "$TMP_DIR/tiny_rodata_fixed.sdr"
+mv "$TMP_DIR/tiny_rodata_fixed.sdr" "$TMP_DIR/tiny_rodata.sdr"
+
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/tiny_rodata.sdr" -o "$TMP_DIR/tiny_rodata.ll"
+verify_ir "$TMP_DIR/tiny_rodata.ll"
+
+"$PYTHON" - "$TMP_DIR/tiny_rodata.ll" "$OPT_BIN" << 'PYEOF'
+import re, subprocess, sys
+ll_path, opt_bin = sys.argv[1], sys.argv[2]
+ir = open(ll_path, encoding="utf-8").read()
+
+for name in ["gTinyNone", "gTinyTrue", "gTinyFalse", "gI32None", "gI32Pos", "gI32Neg", "gFiveBool", "gFiveI32"]:
+    assert re.search(rf'@__gval_[^\s=]*{name}\s*=\s*(?:internal|hidden)\s+constant\b', ir), f"{name} must bake as constant!"
+
+def extract_first_type(s):
+    s = s.lstrip()
+    if s.startswith("{"):
+        depth, i = 0, 0
+        while i < len(s):
+            if s[i] == "{": depth += 1
+            elif s[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    return s[:i + 1]
+            i += 1
+    return s.split()[0]
+
+def llvm_scalar_size(t):
+    t = t.strip()
+    if t in ("i1", "i8"): return (1, 1)
+    if t in ("i16",): return (2, 2)
+    if t in ("i32", "float"): return (4, 4)
+    if t in ("i64", "double", "ptr"): return (8, 8)
+    m = re.match(r'^\[(\d+)\s+x\s+(.+)\]$', t)
+    if m:
+        cnt, elem = int(m.group(1)), m.group(2)
+        sz, al = llvm_scalar_size(elem)
+        return (cnt * sz, al)
+    if t.startswith("{") and t.endswith("}"):
+        inner = t[1:-1].strip()
+        if not inner: return (0, 1)
+        fields, cur, depth = [], [], 0
+        for ch in inner:
+            if ch in "{[<": depth += 1
+            elif ch in "}]>": depth -= 1
+            if ch == "," and depth == 0:
+                fields.append("".join(cur).strip()); cur = []
+            else:
+                cur.append(ch)
+        fields.append("".join(cur).strip())
+        off, max_al = 0, 1
+        for f in fields:
+            fsz, fal = llvm_scalar_size(f)
+            off = (off + fal - 1) // fal * fal + fsz
+            if fal > max_al: max_al = fal
+        return ((off + max_al - 1) // max_al * max_al, max_al)
+    raise AssertionError(f"unexpected llvm type in .rodata: {t}")
+
+rodata_defs = []
+for line in ir.splitlines():
+    m = re.match(r'^(@\.rodata\.\d+)\s*=\s*private unnamed_addr constant\s+(.+),\s*align\s+8$', line)
+    if m:
+        rodata_defs.append((m.group(1), extract_first_type(m.group(2))))
+
+assert len(rodata_defs) >= 2, f"expected >= 2 .rodata constants for FiveTiny, got {rodata_defs}"
+for sym, ty in rodata_defs:
+    sz, _ = llvm_scalar_size(ty)
+    assert sz >= 8, f"{sym} has unsafe size {sz} < 8 ({ty})"
+
+# Inject dereferenceable_or_null(8) align 8 on readFiveTiny ptr parameter and verify with opt
+deref_ir = re.sub(
+    r'(define internal (?:fastcc )?[^\n(]*@[^\n(]*readFiveTiny[^\n(]*\()ptr ([^)]*\))',
+    lambda m: m.group(1) + ('ptr readonly dereferenceable_or_null(8) align 8 ' + re.sub(r'\bdereferenceable(?:_or_null)?\(\d+\)\s*', '', m.group(2))),
+    ir,
+)
+with open(ll_path + ".deref.ll", "w", encoding="utf-8") as f:
+    f.write(deref_ir)
+if opt_bin:
+    subprocess.check_call([opt_bin, "-passes=verify", "-disable-output", ll_path + ".deref.ll"])
+PYEOF
+
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/tiny_rodata.ll.deref.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/tiny_rodata$EXE_EXT"
+EXP_TINY="-1:1:0|-1:42:-7|10:42|19899"
+TINY_STRESS="$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/tiny_rodata$EXE_EXT")"
+assert_eq "tiny_rodata_gc_stress" "$EXP_TINY" "$TINY_STRESS"
+
+# Run ASan check over dereferenceable_or_null(8) read of baked TinyOpt/TinyI32Opt/FiveTiny when host Clang supports ASan
+if [ "$IS_WIN" -eq 0 ] && "$CC" $HOST_CC_TARGET -O1 -fsanitize=address -fno-sanitize-recover=all -x c - -o "$TMP_DIR/asan_probe" >/dev/null 2>&1 << 'CEOF'
+int main(void) { return 0; }
+CEOF
+then
+    "$PYTHON" - "$TMP_DIR/tiny_rodata.ll.deref.ll" "$TMP_DIR/tiny_rodata_asan.ll" << 'PYEOF'
+import re, sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+txt = re.sub(r'^(define [^\n]+)\s+\{\s*$', r'\1 sanitize_address {', txt, flags=re.M)
+open(sys.argv[2], "w", encoding="utf-8").write(txt)
+PYEOF
+    "$CC" $HOST_CC_TARGET -O2 -g -fsanitize=address -fno-sanitize-recover=all -Wno-override-module $HOST_CC_PTHREAD \
+        -x ir "$TMP_DIR/tiny_rodata_asan.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/tiny_rodata_asan$EXE_EXT"
+    TINY_ASAN="$(ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" "$TMP_DIR/tiny_rodata_asan$EXE_EXT")"
+    assert_eq "tiny_rodata_asan" "$EXP_TINY" "$TINY_ASAN"
+fi
+
+# ---------------------------------------------------------------------------
+# 6. P1 Regression: Nominal Type Immutability (D1..D12 Doubling + Non-Regular NonReg a)
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/poly_nominal.sdr" << 'EOF'
+use std.str.intToStr
+
+data D12 a { D12Stop(Int), D12(a) }
+data D11 a { D11Stop(Int), D11(D12 (a, a)) }
+data D10 a { D10Stop(Int), D10(D11 (a, a)) }
+data D9 a  { D9Stop(Int),  D9(D10 (a, a)) }
+data D8 a  { D8Stop(Int),  D8(D9 (a, a)) }
+data D7 a  { D7Stop(Int),  D7(D8 (a, a)) }
+data D6 a  { D6Stop(Int),  D6(D7 (a, a)) }
+data D5 a  { D5Stop(Int),  D5(D6 (a, a)) }
+data D4 a  { D4Stop(Int),  D4(D5 (a, a)) }
+data D3 a  { D3Stop(Int),  D3(D4 (a, a)) }
+data D2 a  { D2Stop(Int),  D2(D3 (a, a)) }
+data D1 a  { D1Stop(Int),  D1(D2 (a, a)) }
+
+data NonReg a { NR(a, List (NonReg (a, a))) }
+data BadPoly a { BLeaf(a), BStep(MutArray Int, BadPoly a) }
+
+def sumNonReg(n: NonReg Int): Int = match n {
+    NR(v, Cons(NR((a, b), _), _)) -> v + a + b,
+    NR(v, _) -> v,
+}
+
+def gD1Val: D1 Int = D1(D2(D3Stop(19)))
+def gD12Val: D12 Int = D12(23)
+def gNonRegCtfe: Int = sumNonReg(NR(4, Cons(NR((2, 4), Nil), Nil)))
+def gBadPoly: BadPoly Int = BLeaf(7)
+
+def main(): Void = {
+    let d1v = match gD1Val {
+        D1Stop(x) -> x,
+        D1(d2) -> match d2 {
+            D2Stop(x) -> x,
+            D2(d3) -> match d3 { D3Stop(x) -> x, D3(_) -> -1 },
+        },
+    };
+    let d12v = match gD12Val { D12Stop(x) -> x, D12(x) -> x };
+    let badv = match gBadPoly { BLeaf(x) -> x, BStep(_, _) -> -1 };
+    printLn(intToStr(d1v) + ":" + intToStr(d12v) + ":" + intToStr(gNonRegCtfe) + ":" + intToStr(badv))
+}
+EOF
+
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/poly_nominal.sdr" -o "$TMP_DIR/poly_nominal.ll"
+verify_ir "$TMP_DIR/poly_nominal.ll"
+
+"$PYTHON" - "$TMP_DIR/poly_nominal.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+for name in ["gD1Val", "gD12Val", "gNonRegCtfe"]:
+    assert re.search(rf'@__gval_[^\s=]*{name}\s*=\s*(?:internal|hidden)\s+constant\b', ir), f"{name} should be baked as constant!"
+assert re.search(r'@__gval_[^\s=]*gBadPoly\s*=\s*(?:internal|hidden)\s+global\b', ir), "gBadPoly reaches MutArray via BadPoly and MUST stay mutable global!"
+PYEOF
+
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/poly_nominal.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/poly_nominal$EXE_EXT"
+EXP_POLY="19:23:10:7"
+assert_eq "poly_nominal_o2" "$EXP_POLY" "$("$TMP_DIR/poly_nominal$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA_BIN" -O2 --target js -o "$TMP_DIR/poly_nominal.mjs" "$TMP_DIR/poly_nominal.sdr"
+    assert_eq "poly_nominal_js" "$EXP_POLY" "$(node "$TMP_DIR/poly_nominal.mjs")"
+    "$ABS_SIDRA_BIN" -O2 --target wasm-gc -o "$TMP_DIR/poly_nominal_wgc.wasm" "$TMP_DIR/poly_nominal.sdr"
+    assert_eq "poly_nominal_wasmgc" "$EXP_POLY" "$(node "$TMP_DIR/poly_nominal_wgc.mjs")"
+fi
+
+# ---------------------------------------------------------------------------
+# 7. P1 Regression: TmBin / TmUn Fuel Accounting (8192 Budget Enforced)
+# ---------------------------------------------------------------------------
+"$PYTHON" - "$TMP_DIR/bin_fuel.sdr" << 'PYEOF'
+import sys
+def mk_bin_tree(depth, neg_toggle=False):
+    if depth == 0:
+        return "(-x)" if neg_toggle else "x"
+    l = mk_bin_tree(depth - 1, False)
+    r = mk_bin_tree(depth - 1, not neg_toggle)
+    return f"({l} + {r})"
+
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("use std.str.intToStr\n")
+    # Small recursive helper prevents Core copy-prop from folding away TmBin/TmUn before CTFE
+    f.write("def ctfeSeed(n: Int): Int = if (n <= 0) 1 else ctfeSeed(n - 1)\n")
+    f.write(f"def gBinFit: Int = {{ let x = ctfeSeed(4); {mk_bin_tree(10)} }}\n")
+    f.write(f"def gBinOver: Int = {{ let x = ctfeSeed(4); {mk_bin_tree(14)} }}\n")
+    f.write('def main(): Void = printLn(intToStr(gBinFit) + ":" + intToStr(gBinOver))\n')
+PYEOF
+
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/bin_fuel.sdr" -o "$TMP_DIR/bin_fuel.ll"
+verify_ir "$TMP_DIR/bin_fuel.ll"
+"$PYTHON" - "$TMP_DIR/bin_fuel.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert re.search(r'@__gval_[^\s=]*gBinFit\s*=\s*(?:internal|hidden)\s+constant\b', ir), "gBinFit should fit in 8192 fuel and fold!"
+assert re.search(r'@__gval_[^\s=]*gBinOver\s*=\s*(?:internal|hidden)\s+global\b', ir), "gBinOver (>8192 TmBin/TmUn nodes) must exceed fuel and stay global!"
+PYEOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/bin_fuel.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/bin_fuel$EXE_EXT"
+assert_eq "bin_fuel_o2" "342:5462" "$("$TMP_DIR/bin_fuel$EXE_EXT")"
+
 echo "PASS [p8_6_ctfe_rodata]: all P8.6 CTFE & .rodata static constant baking tests passed"
