@@ -89,7 +89,11 @@ def zeroTripGuard(empty: ImmArray Int, flag: Bool): Int = {
     while (flag) {
         let a = immArrayGet(empty, 0);
         let b = 1 / 0;
-        acc <- @acc + a + b
+        let c = floatToInt(0.0 / 0.0);
+        let d = i32ToInt(floatToI32(0.0 / 0.0));
+        let e = floatToI64(0.0 / 0.0);
+        let f = f32ToInt(0.0f32 / 0.0f32);
+        acc <- @acc + a + b + c + d + e + f
     };
     @acc
 }
@@ -362,6 +366,72 @@ if [ -x "./formal/.lake/build/bin/sidra-check" ]; then
     ./formal/.lake/build/bin/sidra-check "$TMP_DIR/p83_vopt.sdrcore"
     ./formal/.lake/build/bin/sidra-check "$TMP_DIR/p83_positive.sdrcore"
     echo "PASS [p83_lean_verify_core]: formal sidra-check accepted optimized Core IR"
+    PASS=$((PASS + 1))
+fi
+
+# ==============================================================================
+# 4. Trap-Order Preservation (`cseWrapFloats` non-dominated div0 before strByteAt OOB)
+# ==============================================================================
+cat > "$TMP_DIR/p83_trap_order.sdr" << 'EOF'
+def combineTwo(a: Int, b: Int): Int = {
+    let t1 = (a ^ 17) + (b ^ 31);
+    let t2 = (t1 * 3 + 5) ^ (a + b * 7);
+    let t3 = (t2 + 11) ^ (t1 * 13);
+    t1 + t2 + t3
+}
+
+def testTrapOrder(cond: Bool, x: Int, s: String): Int = {
+    let alt = if (cond) (1 / x) else 0;
+    let r = combineTwo(1 / x, strByteAt(s, 99));
+    alt + r + strByteAt(s, 99)
+}
+
+def main(): Void = {
+    let _ = testTrapOrder(false, 0, "hi");
+    ()
+}
+EOF
+
+"$ABS_SIDRA_BIN" -e -O2 -o "$TMP_DIR/p83_trap_order.ll" "$TMP_DIR/p83_trap_order.sdr"
+verify_ir "$TMP_DIR/p83_trap_order.ll"
+"$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p83_trap_order$EXE_EXT" "$TMP_DIR/p83_trap_order.sdr"
+
+set +e
+TRAP_NAT_ERR="$("$TMP_DIR/p83_trap_order$EXE_EXT" 2>&1)"
+TRAP_NAT_RC=$?
+set -e
+if [ "$TRAP_NAT_RC" -eq 0 ]; then
+    echo "FAIL [p83_trap_order_native]: expected non-zero div0 trap, exited 0" >&2
+    exit 1
+fi
+case "$TRAP_NAT_ERR" in
+    *"division or remainder by zero"*) ;;
+    *)
+        echo "FAIL [p83_trap_order_native]: expected division-by-zero panic before string OOB, got: $TRAP_NAT_ERR" >&2
+        exit 1
+        ;;
+esac
+echo "PASS [p83_trap_order_native]: preserved div0 panic before dominated strByteAt OOB"
+PASS=$((PASS + 1))
+
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA_BIN" --target js -O2 -o "$TMP_DIR/p83_trap_order.mjs" "$TMP_DIR/p83_trap_order.sdr"
+    set +e
+    TRAP_JS_ERR="$(node "$TMP_DIR/p83_trap_order.mjs" 2>&1)"
+    TRAP_JS_RC=$?
+    set -e
+    if [ "$TRAP_JS_RC" -eq 0 ]; then
+        echo "FAIL [p83_trap_order_js]: expected non-zero div0 trap, exited 0" >&2
+        exit 1
+    fi
+    case "$TRAP_JS_ERR" in
+        *"Sidra division by zero"*) ;;
+        *)
+            echo "FAIL [p83_trap_order_js]: expected Sidra division by zero before string bounds, got: $TRAP_JS_ERR" >&2
+            exit 1
+            ;;
+    esac
+    echo "PASS [p83_trap_order_js]: preserved div0 panic before dominated strByteAt OOB"
     PASS=$((PASS + 1))
 fi
 
