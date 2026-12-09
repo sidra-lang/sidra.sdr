@@ -706,20 +706,34 @@ EXP_TINY="-1:1:0|-1:42:-7|10:42|19899"
 TINY_STRESS="$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/tiny_rodata$EXE_EXT")"
 assert_eq "tiny_rodata_gc_stress" "$EXP_TINY" "$TINY_STRESS"
 
-# Run ASan check over dereferenceable_or_null(8) read of baked TinyOpt/TinyI32Opt/FiveTiny when host Clang supports ASan
-if [ "$IS_WIN" -eq 0 ] && "$CC" $HOST_CC_TARGET -O1 -fsanitize=address -fno-sanitize-recover=all -x c - -o "$TMP_DIR/asan_probe" >/dev/null 2>&1 << 'CEOF'
+# Run ASan check over dereferenceable_or_null(8) read of baked TinyOpt/TinyI32Opt/FiveTiny
+# Align flags & ASAN_OPTIONS with tests/run_sanitizers.sh (no mixed non-ASan runtime fake stack)
+if [ "$IS_WIN" -eq 0 ] && [ -f runtime/src/runtime.sdr ] && "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-address-use-after-return=never -fno-sanitize-recover=all -x c - -o "$TMP_DIR/asan_probe" >/dev/null 2>&1 << 'CEOF'
 int main(void) { return 0; }
 CEOF
 then
+    ASAN_CC_FLAGS="$HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-address-use-after-return=never -fno-sanitize-recover=all"
+    ASAN_RT_CFLAGS="$ASAN_CC_FLAGS -Iruntime/include"
+    "$ABS_SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$TMP_DIR/p86_rt_runtime.ll"
+    "$ABS_SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/sys_fs.sdr -o "$TMP_DIR/p86_rt_sys_fs.ll"
+    for rmod in runtime sys_fs; do
+        sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/p86_rt_${rmod}.ll" > "$TMP_DIR/p86_rt_${rmod}_asan.ll"
+        "$CC" $ASAN_CC_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/p86_rt_${rmod}_asan.ll" -o "$TMP_DIR/p86_asan_${rmod}.o"
+    done
+    for rsrc in runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_proc.c; do
+        "$CC" $ASAN_RT_CFLAGS -c "$rsrc" -o "$TMP_DIR/p86_asan_$(basename "$rsrc" .c).o"
+    done
+    ar rcs "$TMP_DIR/p86_libsidra_rt_asan.a" "$TMP_DIR"/p86_asan_*.o
+
     "$PYTHON" - "$TMP_DIR/tiny_rodata.ll.deref.ll" "$TMP_DIR/tiny_rodata_asan.ll" << 'PYEOF'
 import re, sys
 txt = open(sys.argv[1], encoding="utf-8").read()
 txt = re.sub(r'^(define [^\n]+)\s+\{\s*$', r'\1 sanitize_address {', txt, flags=re.M)
 open(sys.argv[2], "w", encoding="utf-8").write(txt)
 PYEOF
-    "$CC" $HOST_CC_TARGET -O2 -g -fsanitize=address -fno-sanitize-recover=all -Wno-override-module $HOST_CC_PTHREAD \
-        -x ir "$TMP_DIR/tiny_rodata_asan.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/tiny_rodata_asan$EXE_EXT"
-    TINY_ASAN="$(ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" "$TMP_DIR/tiny_rodata_asan$EXE_EXT")"
+    "$CC" $ASAN_CC_FLAGS -Wno-override-module $HOST_CC_PTHREAD \
+        -x ir "$TMP_DIR/tiny_rodata_asan.ll" -x none "$TMP_DIR/p86_libsidra_rt_asan.a" $HOST_CC_LIBS -o "$TMP_DIR/tiny_rodata_asan$EXE_EXT"
+    TINY_ASAN="$(ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=0:halt_on_error=1" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" "$TMP_DIR/tiny_rodata_asan$EXE_EXT")"
     assert_eq "tiny_rodata_asan" "$EXP_TINY" "$TINY_ASAN"
 fi
 
@@ -807,9 +821,12 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
     f.write("use std.str.intToStr\n")
     # Small recursive helper prevents Core copy-prop from folding away TmBin/TmUn before CTFE
     f.write("def ctfeSeed(n: Int): Int = if (n <= 0) 1 else ctfeSeed(n - 1)\n")
+    f.write('def mkStrAcc(n: Int, acc: String): String = if (n <= 0) acc else mkStrAcc(n - 1, acc + "0123456789abcdef")\n')
     f.write(f"def gBinFit: Int = {{ let x = ctfeSeed(4); {mk_bin_tree(10)} }}\n")
     f.write(f"def gBinOver: Int = {{ let x = ctfeSeed(4); {mk_bin_tree(14)} }}\n")
-    f.write('def main(): Void = printLn(intToStr(gBinFit) + ":" + intToStr(gBinOver))\n')
+    f.write('def gStrBudgetFit: Int = strLen(mkStrAcc(20, ""))\n')
+    f.write('def gStrBudgetOver: Int = strLen(mkStrAcc(95, ""))\n')
+    f.write('def main(): Void = printLn(intToStr(gBinFit) + ":" + intToStr(gBinOver) + ":" + intToStr(gStrBudgetFit) + ":" + intToStr(gStrBudgetOver))\n')
 PYEOF
 
 "$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/bin_fuel.sdr" -o "$TMP_DIR/bin_fuel.ll"
@@ -818,10 +835,221 @@ verify_ir "$TMP_DIR/bin_fuel.ll"
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 assert re.search(r'@__gval_[^\s=]*gBinFit\s*=\s*(?:internal|hidden)\s+constant\b', ir), "gBinFit should fit in 8192 fuel and fold!"
-assert re.search(r'@__gval_[^\s=]*gBinOver\s*=\s*(?:internal|hidden)\s+global\b', ir), "gBinOver (>8192 TmBin/TmUn nodes) must exceed fuel and stay global!"
+assert re.search(r'@__gval_[^\s=]*gStrBudgetFit\s*=\s*(?:internal|hidden)\s+constant\b', ir), "gStrBudgetFit should fold cleanly!"
+assert re.search(r'@__gval_[^\s=]*gBinOver\s*=\s*(?:internal|hidden)\s+global\b', ir), "gBinOver (>8192 fuel) must exceed fuel and stay global!"
+assert re.search(r'@__gval_[^\s=]*gStrBudgetOver\s*=\s*(?:internal|hidden)\s+global\b', ir), "gStrBudgetOver (>65536 intermediate str bytes) must abort live and stay global!"
 PYEOF
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
     -x ir "$TMP_DIR/bin_fuel.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/bin_fuel$EXE_EXT"
-assert_eq "bin_fuel_o2" "342:5462" "$("$TMP_DIR/bin_fuel$EXE_EXT")"
+assert_eq "bin_fuel_o2" "342:5462:320:1520" "$("$TMP_DIR/bin_fuel$EXE_EXT")"
+
+# ---------------------------------------------------------------------------
+# 8. P0-1 Regression: Global Init Order Preservation (Earlier Runtime Reader of Later Global)
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/init_order.sdr" << 'EOF'
+use std.str.intToStr
+
+def readLater(): Int = later
+def observeLater(): Int = {
+    let a = readLater();
+    printLn(intToStr(a));
+    a
+}
+
+def gObserve: Int = observeLater()
+def later: Int = 42
+def gAfterSafe: Int = later + 8
+
+def main(): Void = {
+    printLn(intToStr(gObserve) + ":" + intToStr(readLater()) + ":" + intToStr(gAfterSafe))
+}
+EOF
+
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/init_order.sdr" -o "$TMP_DIR/init_order.ll"
+verify_ir "$TMP_DIR/init_order.ll"
+"$PYTHON" - "$TMP_DIR/init_order.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+for name in ["gObserve", "later"]:
+    assert re.search(rf'@__gval_[^\s=]*{name}\s*=\s*(?:internal|hidden)\s+global\b', ir), f"{name} MUST remain runtime-initialized global!"
+assert re.search(r'@__gval_[^\s=]*gAfterSafe\s*=\s*(?:internal|hidden)\s+constant\b', ir), "gAfterSafe (not observed before init) should still bake as constant!"
+PYEOF
+
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/init_order.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/init_order_o2$EXE_EXT"
+"$ABS_SIDRA_BIN" -O0 --no-cache "$TMP_DIR/init_order.sdr" -o "$TMP_DIR/init_order_o0$EXE_EXT"
+EXP_ORDER="0
+0:42:50"
+assert_eq "init_order_o2" "$EXP_ORDER" "$("$TMP_DIR/init_order_o2$EXE_EXT")"
+assert_eq "init_order_o0" "$EXP_ORDER" "$("$TMP_DIR/init_order_o0$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA_BIN" -O2 --target wasm-gc -o "$TMP_DIR/init_order_wgc.wasm" "$TMP_DIR/init_order.sdr"
+    assert_eq "init_order_wasmgc" "$EXP_ORDER" "$(node "$TMP_DIR/init_order_wgc.mjs")"
+fi
+
+# Boxed List observed before its init position on Native (-O0 & -O2) must evaluate Nil (0), not pre-baked sum
+cat > "$TMP_DIR/init_order_boxed.sdr" << 'EOF'
+use std.str.intToStr
+def sumList(xs: List Int): Int = match xs { Nil -> 0, Cons(h, t) -> h + sumList(t) }
+def readList(): Int = sumList(laterList)
+def gObs: Int = readList()
+def laterList: List Int = [10, 20, 30]
+def main(): Void = printLn(intToStr(gObs) + ":" + intToStr(readList()))
+EOF
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/init_order_boxed.sdr" -o "$TMP_DIR/init_order_boxed.ll"
+verify_ir "$TMP_DIR/init_order_boxed.ll"
+"$PYTHON" - "$TMP_DIR/init_order_boxed.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert re.search(r'@__gval_[^\s=]*laterList\s*=\s*(?:internal|hidden)\s+global\b', ir), "laterList observed before init MUST remain runtime global!"
+PYEOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/init_order_boxed.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/init_order_boxed_o2$EXE_EXT"
+"$ABS_SIDRA_BIN" -O0 --no-cache "$TMP_DIR/init_order_boxed.sdr" -o "$TMP_DIR/init_order_boxed_o0$EXE_EXT"
+assert_eq "init_order_boxed_o2" "0:60" "$("$TMP_DIR/init_order_boxed_o2$EXE_EXT")"
+assert_eq "init_order_boxed_o0" "0:60" "$("$TMP_DIR/init_order_boxed_o0$EXE_EXT")"
+
+# Also check conservative halt of later constant baking after user extern / closure call
+cat > "$TMP_DIR/init_order_extern.sdr" << 'EOF'
+use std.str.intToStr
+pub extern "p86_ext_cb_check" def extCheck(): Int
+
+pub extern "p86_read_cb_later" def readCbLater(): Int = cbLater
+
+def gExtFirst: Int = extCheck()
+def cbLater: Int = 77
+
+def main(): Void = printLn(intToStr(gExtFirst) + ":" + intToStr(cbLater))
+EOF
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/init_order_extern.sdr" -o "$TMP_DIR/init_order_extern.ll"
+verify_ir "$TMP_DIR/init_order_extern.ll"
+"$PYTHON" - "$TMP_DIR/init_order_extern.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert re.search(r'@__gval_[^\s=]*cbLater\s*=\s*(?:internal|hidden)\s+global\b', ir), "cbLater after user extern + @c_export MUST remain runtime global!"
+PYEOF
+
+# ---------------------------------------------------------------------------
+# 9. P0-2 Regression: `@.rodata.N` Collision Avoidance with `extern ".rodata.0"`
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/rodata_clash.sdr" << 'EOF'
+use std.str.intToStr
+
+pub extern ".rodata.0" def cExtRodataZero(n: Int): Int
+
+data BoxTree {
+    BTZero,
+    BTNode(Int, BoxTree, BoxTree),
+}
+
+def gBoxTree: BoxTree = BTNode(5, BTNode(2, BTZero, BTZero), BTZero)
+
+def sumTree(t: BoxTree): Int = match t {
+    BTZero -> 0,
+    BTNode(v, l, r) -> v + sumTree(l) + sumTree(r),
+}
+
+def main(): Void = printLn(intToStr(cExtRodataZero(sumTree(gBoxTree))))
+EOF
+
+cat > "$TMP_DIR/rodata_ext_stub.ll" << 'EOF'
+define i64 @.rodata.0(i64 %n) {
+  %r = add i64 %n, 100
+  ret i64 %r
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$TMP_DIR/rodata_ext_stub.ll" -o "$TMP_DIR/rodata_ext_stub.o"
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/rodata_clash.sdr" -o "$TMP_DIR/rodata_clash.ll"
+verify_ir "$TMP_DIR/rodata_clash.ll"
+"$PYTHON" - "$TMP_DIR/rodata_clash.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert "declare i64 @.rodata.0(" in ir, "missing extern declare @.rodata.0"
+assert not re.search(r'^@\.rodata\.0\s*=\s*private unnamed_addr constant', ir, re.M), "@.rodata.0 collided with extern symbol!"
+assert re.search(r'^@\.rodata\.[1-9]\d*\s*=\s*private unnamed_addr constant', ir, re.M), "expected non-colliding @.rodata.N (>= 1)"
+PYEOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/rodata_clash.ll" -x none "$TMP_DIR/rodata_ext_stub.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/rodata_clash$EXE_EXT"
+assert_eq "rodata_clash_o2" "107" "$("$TMP_DIR/rodata_clash$EXE_EXT")"
+
+# ---------------------------------------------------------------------------
+# 10. P0-3 Regression: JS Bool Bitwise (`&`/`|`/`^`) Parity (`-O0` vs `-O2` vs WasmGC)
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/bool_bit.sdr" << 'EOF'
+use std.str.{boolToStr, intToStr}
+
+def gBitAnd: Bool = ((true & true) == true)
+def gBitOr: Bool = ((true | false) == true)
+def gBitXor: Bool = ((true ^ false) == true)
+def gBitXorEq: Bool = ((true ^ true) == false)
+
+def stepEval(log: Cell Int, code: Int, v: Bool): Bool = {
+    log <- @log * 10 + code;
+    v
+}
+
+def runRt(a: Bool, b: Bool): String = {
+    let log = cell 0;
+    let r1 = (stepEval(log, 1, a) & stepEval(log, 2, b)) == true;
+    let r2 = (stepEval(log, 3, a) | stepEval(log, 4, b)) == false;
+    let r3 = (stepEval(log, 5, a) ^ stepEval(log, 6, b)) == true;
+    boolToStr(r1) + ":" + boolToStr(r2) + ":" + boolToStr(r3) + ":" + intToStr(@log)
+}
+
+def main(): Void = {
+    printLn(boolToStr(gBitAnd) + ":" + boolToStr(gBitOr) + ":" + boolToStr(gBitXor) + ":" + boolToStr(gBitXorEq)
+        + "|" + runRt(true, true) + "|" + runRt(true, false))
+}
+EOF
+EXP_BOOLBIT="true:true:true:true|true:false:false:123456|false:false:true:123456"
+"$ABS_SIDRA_BIN" -O2 --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/bool_bit.sdr" -o "$TMP_DIR/bool_bit_o2$EXE_EXT"
+"$ABS_SIDRA_BIN" -O0 --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/bool_bit.sdr" -o "$TMP_DIR/bool_bit_o0$EXE_EXT"
+assert_eq "bool_bit_o2" "$EXP_BOOLBIT" "$("$TMP_DIR/bool_bit_o2$EXE_EXT")"
+assert_eq "bool_bit_o0" "$EXP_BOOLBIT" "$("$TMP_DIR/bool_bit_o0$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA_BIN" -O2 --target js -o "$TMP_DIR/bool_bit_o2.mjs" "$TMP_DIR/bool_bit.sdr"
+    "$ABS_SIDRA_BIN" -O0 --target js -o "$TMP_DIR/bool_bit_o0.mjs" "$TMP_DIR/bool_bit.sdr"
+    assert_eq "bool_bit_js_o2" "$EXP_BOOLBIT" "$(node "$TMP_DIR/bool_bit_o2.mjs")"
+    assert_eq "bool_bit_js_o0" "$EXP_BOOLBIT" "$(node "$TMP_DIR/bool_bit_o0.mjs")"
+    "$ABS_SIDRA_BIN" -O2 --target wasm-gc -o "$TMP_DIR/bool_bit_wgc.wasm" "$TMP_DIR/bool_bit.sdr"
+    assert_eq "bool_bit_wasmgc" "$EXP_BOOLBIT" "$(node "$TMP_DIR/bool_bit_wgc.mjs")"
+fi
+
+# ---------------------------------------------------------------------------
+# 11. P1-1 Regression: Incremental CGU Pre-Cache Invalidation on Global Baked <-> Runtime Flip
+# ---------------------------------------------------------------------------
+mkdir -p "$TMP_DIR/cgu_flip/src"
+cat > "$TMP_DIR/cgu_flip/sidra.toml" << 'EOF'
+[package]
+name = "cgu_flip"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/cgu_flip/src/reader.sdr" << 'EOF'
+use defs.{gSharedVal}
+pub def readPlus(x: Int): Int = gSharedVal + x
+EOF
+cat > "$TMP_DIR/cgu_flip/src/defs.sdr" << 'EOF'
+pub def gSharedVal: Int = 42
+EOF
+cat > "$TMP_DIR/cgu_flip/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use reader.readPlus
+def main(): Void = printLn(intToStr(readPlus(8)))
+EOF
+
+(cd "$TMP_DIR/cgu_flip" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$TMP_DIR/cgu_flip_cache" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_flip/app1$EXE_EXT")
+assert_eq "cgu_flip_1" "50" "$("$TMP_DIR/cgu_flip/app1$EXE_EXT")"
+
+# Flip gSharedVal from baked constant (42) to runtime-initialized (same Int type!) without touching reader.sdr
+cat > "$TMP_DIR/cgu_flip/src/defs.sdr" << 'EOF'
+pub def gSharedVal: Int = {
+    printLn("init-rt");
+    99
+}
+EOF
+(cd "$TMP_DIR/cgu_flip" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$TMP_DIR/cgu_flip_cache" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_flip/app2$EXE_EXT")
+EXP_FLIP2="init-rt
+107"
+assert_eq "cgu_flip_2" "$EXP_FLIP2" "$("$TMP_DIR/cgu_flip/app2$EXE_EXT")"
 
 echo "PASS [p8_6_ctfe_rodata]: all P8.6 CTFE & .rodata static constant baking tests passed"

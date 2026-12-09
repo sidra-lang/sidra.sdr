@@ -8,7 +8,7 @@
 use std.control.{forEach, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen, listMap}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapContains}
 use std.str.{intToStr}
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
@@ -148,6 +148,8 @@ data CtfeCtx {
         ctFoldedGlobals: Map String CtfeVal,
         ctStrCmpPure: Bool,
         ctFuel: Cell Int,
+        ctNodesLeft: Cell Int,
+        ctStrBytesLeft: Cell Int,
     },
 }
 
@@ -165,6 +167,26 @@ def consumeFuel(ctx: CtfeCtx): Bool = {
         true
     }
 }
+
+def consumeNodeBudget(ctx: CtfeCtx): Bool = {
+    let n = @ctx.ctNodesLeft;
+    if (n <= 0) false
+    else {
+        ctx.ctNodesLeft <- n - 1;
+        true
+    }
+}
+
+def consumeStrBudget(ctx: CtfeCtx, sl: Int): Bool =
+    if (sl < 0 || sl > ctfeMaxStrBytes()) false
+    else {
+        let sb = @ctx.ctStrBytesLeft;
+        if (sl > sb) false
+        else {
+            ctx.ctStrBytesLeft <- sb - sl;
+            true
+        }
+    }
 
 def isTermAlreadyConstTree(tm: TaggedTerm): Bool = match tm.tnode {
     TmLit(_) -> true,
@@ -437,7 +459,7 @@ def evalCtfeBin(ctx: CtfeCtx, op: BinOp, lv: CtfeVal, rv: CtfeVal, resTy: Type):
             },
             (CvLit(LitStr(sa), _), CvLit(LitStr(sb), _)) -> match op {
                 OpAdd ->
-                    if (strLen(sa) + strLen(sb) <= ctfeMaxStrBytes()) Some(CvLit(LitStr(sa + sb), resTy))
+                    if (consumeStrBudget(ctx, strLen(sa) + strLen(sb))) Some(CvLit(LitStr(sa + sb), resTy))
                     else None,
                 OpEq -> if (ctx.ctStrCmpPure) Some(CvLit(LitBool(sa == sb), resTy)) else None,
                 OpNe -> if (ctx.ctStrCmpPure) Some(CvLit(LitBool(sa != sb), resTy)) else None,
@@ -494,13 +516,15 @@ def matchCtfePatList(
     ctx: CtfeCtx,
     pats: List Pattern,
     vals: List CtfeVal,
-    env: List (String, CtfeVal)
+    acc: List (String, CtfeVal)
 ): CtfePatRes = match (pats, vals) {
-    (Nil, Nil) -> CpMatch(env),
-    (Cons(p, rp), Cons(v, rv)) -> match matchCtfePattern(ctx, p, v, env) {
-        CpMatch(env2) -> matchCtfePatList(ctx, rp, rv, env2),
-        other -> other,
-    },
+    (Nil, Nil) -> CpMatch(acc),
+    (Cons(p, rp), Cons(v, rv)) ->
+        if (!consumeFuel(ctx)) CpAbort
+        else match matchCtfePattern(ctx, p, v, acc) {
+            CpMatch(acc2) -> matchCtfePatList(ctx, rp, rv, acc2),
+            other -> other,
+        },
     _ -> CpAbort,
 }
 
@@ -508,36 +532,38 @@ def matchCtfePattern(
     ctx: CtfeCtx,
     pat: Pattern,
     v: CtfeVal,
-    env: List (String, CtfeVal)
-): CtfePatRes = match pat {
-    PatWild -> CpMatch(env),
-    PatVar(vn, _) -> CpMatch(Cons((vn, v), env)),
-    PatLit(lit) -> match matchCtfeLit(lit, v) {
-        Some(true) -> CpMatch(env),
-        Some(false) -> CpNoMatch,
-        None -> CpAbort,
-    },
-    PatTuple(subPats) -> match v {
-        CvTuple(elems, _) -> matchCtfePatList(ctx, subPats, elems, env),
-        _ -> CpAbort,
-    },
-    PatCtor(ctorName, subPats) -> match v {
-        CvData(adtName, tag, fieldVals, _, _, _) -> match mapGet(ctx.ctAdtReg, adtName) {
+    acc: List (String, CtfeVal)
+): CtfePatRes =
+    if (!consumeFuel(ctx)) CpAbort
+    else match pat {
+        PatWild -> CpMatch(acc),
+        PatVar(vn, _) -> CpMatch(Cons((vn, v), acc)),
+        PatLit(lit) -> match matchCtfeLit(lit, v) {
+            Some(true) -> CpMatch(acc),
+            Some(false) -> CpNoMatch,
             None -> CpAbort,
-            Some(ainfo) -> match findVariantByName(ainfo.variants, ctorName) {
-                None -> CpAbort,
-                Some(vinfo) ->
-                    if (vinfo.tag != tag) CpNoMatch
-                    else if (listLen(subPats) != listLen(fieldVals)) CpAbort
-                    else matchCtfePatList(ctx, subPats, fieldVals, env),
-            },
         },
-        _ -> CpAbort,
-    },
-    PatStruct(_, _) -> CpAbort,
-}
+        PatTuple(subPats) -> match v {
+            CvTuple(elems, _) -> matchCtfePatList(ctx, subPats, elems, acc),
+            _ -> CpAbort,
+        },
+        PatCtor(ctorName, subPats) -> match v {
+            CvData(adtName, tag, fieldVals, _, _, _) -> match mapGet(ctx.ctAdtReg, adtName) {
+                None -> CpAbort,
+                Some(ainfo) -> match findVariantByName(ainfo.variants, ctorName) {
+                    None -> CpAbort,
+                    Some(vinfo) ->
+                        if (vinfo.tag != tag) CpNoMatch
+                        else if (listLen(subPats) != listLen(fieldVals)) CpAbort
+                        else matchCtfePatList(ctx, subPats, fieldVals, acc),
+                },
+            },
+            _ -> CpAbort,
+        },
+        PatStruct(_, _) -> CpAbort,
+    }
 
-def evalCtfeBuiltin(name: String, argVals: List CtfeVal, resTy: Type): Option CtfeVal =
+def evalCtfeBuiltin(ctx: CtfeCtx, name: String, argVals: List CtfeVal, resTy: Type): Option CtfeVal =
     if (name == "strLen") {
         match argVals {
             Cons(CvLit(LitStr(s), _), Nil) -> Some(CvLit(LitInt(strLen(s)), resTy)),
@@ -546,7 +572,7 @@ def evalCtfeBuiltin(name: String, argVals: List CtfeVal, resTy: Type): Option Ct
     } else if (name == "strConcat") {
         match argVals {
             Cons(CvLit(LitStr(a), _), Cons(CvLit(LitStr(b), _), Nil)) ->
-                if (strLen(a) + strLen(b) <= ctfeMaxStrBytes()) Some(CvLit(LitStr(a + b), resTy))
+                if (consumeStrBudget(ctx, strLen(a) + strLen(b))) Some(CvLit(LitStr(a + b), resTy))
                 else None,
             _ -> None,
         }
@@ -566,7 +592,7 @@ def evalCtfeBuiltin(name: String, argVals: List CtfeVal, resTy: Type): Option Ct
                 match (extractInt64Val(stV), extractInt64Val(enV)) {
                     (Some((st, _)), Some((en, _))) -> {
                         let sl = strLen(s);
-                        if (st >= 0 && st <= en && en <= sl && (en - st) <= ctfeMaxStrBytes())
+                        if (st >= 0 && st <= en && en <= sl && consumeStrBudget(ctx, en - st))
                             Some(CvLit(LitStr(strSlice(s, st, en)), resTy))
                         else None
                     },
@@ -627,15 +653,50 @@ def evalCtfeBuiltin(name: String, argVals: List CtfeVal, resTy: Type): Option Ct
 // Core Term Evaluator
 // ============================================================================
 
-def lookupLocalEnv(env: List (String, CtfeVal), name: String): Option CtfeVal = match env {
-    Nil -> None,
-    Cons((k, v), rest) -> if (k == name) Some(v) else lookupLocalEnv(rest, name),
+def pushCtfeBindings(
+    env: Map String CtfeVal,
+    bindings: List (String, CtfeVal)
+): List (String, Option CtfeVal) = {
+    let savedRev = cell Nil;
+    let cur = cell bindings;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons((k, v), rest) -> {
+                cur <- rest;
+                let prev = mapGet(env, k);
+                mapInsert(env, k, v);
+                savedRev <- Cons((k, prev), @savedRev)
+            },
+            Nil -> (),
+        }
+    };
+    // Saved entries are already in reverse push order so pop restores LIFO accurately
+    @savedRev
+}
+
+def popCtfeBindings(
+    env: Map String CtfeVal,
+    savedLifo: List (String, Option CtfeVal)
+): Void = {
+    let cur = cell savedLifo;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons((k, prevOpt), rest) -> {
+                cur <- rest;
+                match prevOpt {
+                    Some(pv) -> mapInsert(env, k, pv),
+                    None -> { let _ = mapRemove(env, k); () },
+                }
+            },
+            Nil -> (),
+        }
+    }
 }
 
 def evalCtfeTermList(
     ctx: CtfeCtx,
     terms: List TaggedTerm,
-    env: List (String, CtfeVal),
+    env: Map String CtfeVal,
     depth: Int
 ): Option (List CtfeVal) = {
     let cur = cell terms;
@@ -656,69 +717,91 @@ def evalCtfeTermList(
     if (@ok) Some(listRev(@rev)) else None
 }
 
-def bindCtfeParams(
+def bindCtfeParamsMap(
     params: List VarDecl,
     argVals: List CtfeVal,
-    acc: List (String, CtfeVal)
-): Option (List (String, CtfeVal)) = match (params, argVals) {
-    (Nil, Nil) -> Some(acc),
-    (Cons(p, rp), Cons(v, rv)) -> bindCtfeParams(rp, rv, Cons((p.vname, v), acc)),
-    _ -> None,
+    fnEnv: Map String CtfeVal
+): Bool = match (params, argVals) {
+    (Nil, Nil) -> true,
+    (Cons(p, rp), Cons(v, rv)) -> {
+        mapInsert(fnEnv, p.vname, v);
+        bindCtfeParamsMap(rp, rv, fnEnv)
+    },
+    _ -> false,
 }
 
 def evalCtfeArms(
     ctx: CtfeCtx,
     arms: List CoreArm,
     sv: CtfeVal,
-    env: List (String, CtfeVal),
+    env: Map String CtfeVal,
     depth: Int
-): Option CtfeVal = match arms {
-    Nil -> None,
-    Cons(arm, rest) -> match matchCtfePattern(ctx, arm.caPat, sv, env) {
-        CpAbort -> None,
-        CpNoMatch -> evalCtfeArms(ctx, rest, sv, env, depth),
-        CpMatch(armEnv) -> match arm.caGuard {
-            None -> evalCtfeTerm(ctx, arm.caBody, armEnv, depth),
-            Some(gTm) -> match evalCtfeTerm(ctx, gTm, armEnv, depth) {
-                Some(CvLit(LitBool(true), _)) -> evalCtfeTerm(ctx, arm.caBody, armEnv, depth),
-                Some(CvLit(LitBool(false), _)) -> evalCtfeArms(ctx, rest, sv, env, depth),
-                _ -> None,
+): Option CtfeVal =
+    if (!consumeFuel(ctx)) None
+    else match arms {
+        Nil -> None,
+        Cons(arm, rest) -> match matchCtfePattern(ctx, arm.caPat, sv, Nil) {
+            CpAbort -> None,
+            CpNoMatch -> evalCtfeArms(ctx, rest, sv, env, depth),
+            CpMatch(armBindsRev) -> {
+                let saved = pushCtfeBindings(env, listRev(armBindsRev));
+                match arm.caGuard {
+                    None -> {
+                        let out = evalCtfeTerm(ctx, arm.caBody, env, depth);
+                        popCtfeBindings(env, saved);
+                        out
+                    },
+                    Some(gTm) -> match evalCtfeTerm(ctx, gTm, env, depth) {
+                        Some(CvLit(LitBool(true), _)) -> {
+                            let out = evalCtfeTerm(ctx, arm.caBody, env, depth);
+                            popCtfeBindings(env, saved);
+                            out
+                        },
+                        Some(CvLit(LitBool(false), _)) -> {
+                            popCtfeBindings(env, saved);
+                            evalCtfeArms(ctx, rest, sv, env, depth)
+                        },
+                        _ -> {
+                            popCtfeBindings(env, saved);
+                            None
+                        },
+                    },
+                }
             },
         },
-    },
-}
-
-def termNeedsCtfeFuel(node: Term): Bool = match node {
-    TmLit(_) -> false,
-    TmVar(_) -> false,
-    TmGlobalVar(_) -> false,
-    _ -> true,
-}
+    }
 
 def evalCtfeTerm(
     ctx: CtfeCtx,
     tm: TaggedTerm,
-    env: List (String, CtfeVal),
+    env: Map String CtfeVal,
     depth: Int
 ): Option CtfeVal =
-    if (termNeedsCtfeFuel(tm.tnode) && !consumeFuel(ctx)) None
+    if (!consumeFuel(ctx)) None
     else {
         let resTy = schemeBody(tm.tscm);
         if (!isCtfeEligibleType(ctx.ctAdtReg, ctx.ctTyCache, resTy)) None
         else match tm.tnode {
+            TmLit(LitStr(s)) ->
+                if (strLen(s) > ctfeMaxStrBytes()) None
+                else evalCtfeLit(LitStr(s), resTy),
+
             TmLit(lit) -> evalCtfeLit(lit, resTy),
 
-            TmVar(vn) -> lookupLocalEnv(env, vn),
+            TmVar(vn) -> mapGet(env, vn),
 
             TmGlobalVar(gn) -> mapGet(ctx.ctFoldedGlobals, gn),
 
-            TmTuple(elems) -> match evalCtfeTermList(ctx, elems, env, depth) {
-                Some(vs) -> Some(CvTuple(vs, resTy)),
-                None -> None,
-            },
+            TmTuple(elems) ->
+                if (!consumeNodeBudget(ctx)) None
+                else match evalCtfeTermList(ctx, elems, env, depth) {
+                    Some(vs) -> Some(CvTuple(vs, resTy)),
+                    None -> None,
+                },
 
             TmMakeData(adtName, tag, fields, fieldTys, typeArgs) ->
-                if (listLen(fields) != listLen(fieldTys)
+                if (!consumeNodeBudget(ctx)
+                    || listLen(fields) != listLen(fieldTys)
                     || !all(fieldTys, ft -> isCtfeEligibleType(ctx.ctAdtReg, ctx.ctTyCache, ft))
                     || !all(typeArgs, ta -> isTypeConcrete(ta))) None
                 else match evalCtfeTermList(ctx, fields, env, depth) {
@@ -760,7 +843,16 @@ def evalCtfeTerm(
             TmLet(vd, valTm, bodyTm) ->
                 if (!isCtfeEligibleType(ctx.ctAdtReg, ctx.ctTyCache, schemeBody(vd.vscm))) None
                 else match evalCtfeTerm(ctx, valTm, env, depth) {
-                    Some(v) -> evalCtfeTerm(ctx, bodyTm, Cons((vd.vname, v), env), depth),
+                    Some(v) -> {
+                        let prev = mapGet(env, vd.vname);
+                        mapInsert(env, vd.vname, v);
+                        let res = evalCtfeTerm(ctx, bodyTm, env, depth);
+                        match prev {
+                            Some(pv) -> mapInsert(env, vd.vname, pv),
+                            None -> { let _ = mapRemove(env, vd.vname); () },
+                        };
+                        res
+                    },
                     None -> None,
                 },
 
@@ -818,9 +910,10 @@ def evalCtfeTerm(
                             Cons(_, _) -> None,
                             Nil -> match evalCtfeTermList(ctx, args, env, depth) {
                                 None -> None,
-                                Some(argVals) -> match bindCtfeParams(fd.fnParams, argVals, Nil) {
-                                    None -> None,
-                                    Some(fnEnv) -> evalCtfeTerm(ctx, fd.fnBody, fnEnv, depth + 1),
+                                Some(argVals) -> {
+                                    let fnEnv: Map String CtfeVal = mapNew();
+                                    if (!bindCtfeParamsMap(fd.fnParams, argVals, fnEnv)) None
+                                    else evalCtfeTerm(ctx, fd.fnBody, fnEnv, depth + 1)
                                 },
                             },
                         },
@@ -828,7 +921,7 @@ def evalCtfeTerm(
                         if (isShadowedBuiltin(fnName, ctx.ctFns, ctx.ctExterns)) None
                         else match evalCtfeTermList(ctx, args, env, depth) {
                             None -> None,
-                            Some(argVals) -> evalCtfeBuiltin(fnName, argVals, resTy),
+                            Some(argVals) -> evalCtfeBuiltin(ctx, fnName, argVals, resTy),
                         },
                 }
             },
@@ -903,12 +996,16 @@ pub def optimizeCoreCtfe(
         ctFoldedGlobals: foldedGlobals,
         ctStrCmpPure: strCmpPure,
         ctFuel: cell ctfeMaxFuel(),
+        ctNodesLeft: cell ctfeMaxNodes(),
+        ctStrBytesLeft: cell ctfeMaxTotalStrBytes(),
     };
     let outGlobals = listMap(globals, (gv: GlobalValDef) ->
         if (!isCtfeEligibleType(adtReg, tyCache, gv.gvTy)) gv
         else {
             ctx.ctFuel <- ctfeMaxFuel();
-            match evalCtfeTerm(ctx, gv.gvInit, Nil, 0) {
+            ctx.ctNodesLeft <- ctfeMaxNodes();
+            ctx.ctStrBytesLeft <- ctfeMaxTotalStrBytes();
+            match evalCtfeTerm(ctx, gv.gvInit, mapNew(), 0) {
                 None -> gv,
                 Some(cv) -> {
                     let nodesLeft = cell ctfeMaxNodes();
