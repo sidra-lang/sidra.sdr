@@ -6,7 +6,8 @@ use std.result.{Result, Ok, Err}
 use std.list.{listAppend, listLen, listMap, listRev}
 use std.control.{Foldable, forEach, foldl, all, any, tryForEach, tryMap}
 use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecGetOr, vecSet}
-use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapLen, mapKeys}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapLen, mapKeys, mapEntries}
+use std.hash.hash
 use std.str.{intToStr, strJoin, strStartsWith, strContains}
 use std.bytes.{bytesNew, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
 use ast.{
@@ -27,7 +28,7 @@ use ast.{
     Def,
     Plate, anyChild, mapChildren
 }
-use sym.{SymTable, symTableNew, symIntern, symLookupOrNeg}
+use sym.{SymTable, symTableNew, symIntern, symLookupOrNeg, symResolve}
 use parser.parseTypeSchemeFromStr
 use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanWarnHint, diagSpanTerm, diagGetFile, diagIsBuiltinFile, diagEmitWarn}
 pub use diag.{canonicalUnifyPath, cachedPkgPrefix}
@@ -417,22 +418,260 @@ pub data ParInstanceSnap {
     },
 }
 
+// ============================================================================
+// Native `Send` Read-Only Open-Addressed Frozen Hash Tables (`FrozenMap`, `FrozenSet`)
+// ============================================================================
+
+def frozenCapFor(entries: Int): Int = {
+    let cap = cell 8;
+    while (@cap < entries * 2) {
+        cap <- @cap * 2
+    };
+    @cap
+}
+
+def frozenTag(h: Int): Int = (h & 536870911) + 1
+
+def frozenInsertSlot(slots: MutArray Int, mask: Int, idx: Int, h: Int): Void = {
+    let slot = cell (h & mask);
+    while (arrayGet(slots, @slot) != 0) {
+        slot <- (@slot + 1) & mask
+    };
+    arraySet(slots, @slot, (idx << 30) | frozenTag(h))
+}
+
+def frozenFindIdx(slots: ImmArray Int, keys: ImmArray String, mask: Int, key: String): Int = {
+    let h = hash(key);
+    let tag = frozenTag(h);
+    let slot = cell (h & mask);
+    let found = cell (-1);
+    let done = cell false;
+    while (!@done) {
+        let entry = immArrayGet(slots, @slot);
+        if (entry == 0) {
+            done <- true
+        } else if ((entry & 1073741823) == tag) {
+            let idx = entry >>> 30;
+            if (immArrayGet(keys, idx) == key) {
+                found <- idx;
+                done <- true
+            } else {
+                slot <- (@slot + 1) & mask
+            }
+        } else {
+            slot <- (@slot + 1) & mask
+        }
+    };
+    @found
+}
+
+/// Immutable, `Send`-safe open-addressed string map backed by `ImmArray`.
+pub opaque data FrozenMap v {
+    FrozenMap {
+        fmSlots: ImmArray Int,
+        fmKeys: ImmArray String,
+        fmVals: ImmArray v,
+        fmLen: Int,
+        fmMask: Int,
+    },
+}
+
+/// Immutable, `Send`-safe open-addressed string set backed by `ImmArray`.
+pub opaque data FrozenSet {
+    FrozenSet {
+        fsSlots: ImmArray Int,
+        fsKeys: ImmArray String,
+        fsLen: Int,
+        fsMask: Int,
+    },
+}
+
+pub def (NoScoped v) => frozenMapEmpty(): FrozenMap v = FrozenMap {
+    fmSlots: arrayFreeze(arrayNew(0, 0)),
+    fmKeys: arrayFreeze(arrayNew(0, "")),
+    fmVals: arrayFreeze(arrayNewZeroed(0)),
+    fmLen: 0,
+    fmMask: 0,
+}
+
+pub def (NoScoped v) => freezeMap(m: Map String v): FrozenMap v = {
+    let n = mapLen(m);
+    if (n <= 0) frozenMapEmpty()
+    else {
+        let cap = frozenCapFor(n);
+        let mask = cap - 1;
+        let slots = arrayNew(cap, 0);
+        let keys = arrayNew(n, "");
+        let vals = arrayNewZeroed(n);
+        let idx = cell 0;
+        forEach(mapEntries(m), entry -> {
+            let (k, v) = entry;
+            let i = @idx;
+            arraySet(keys, i, k);
+            arraySet(vals, i, v);
+            frozenInsertSlot(slots, mask, i, hash(k));
+            idx <- i + 1
+        });
+        FrozenMap {
+            fmSlots: arrayFreeze(slots),
+            fmKeys: arrayFreeze(keys),
+            fmVals: arrayFreeze(vals),
+            fmLen: n,
+            fmMask: mask,
+        }
+    }
+}
+
+pub def (NoScoped v) => freezeMapWithOverlay(base: Map String v, overlay: Map String v): FrozenMap v =
+    if (mapLen(overlay) == 0) freezeMap(base)
+    else {
+        let baseEntries = mapEntries(base);
+        let ovEntries = mapEntries(overlay);
+        let nCell = cell mapLen(overlay);
+        forEach(baseEntries, entry -> {
+            let (k, _) = entry;
+            if (!mapContains(overlay, k)) { nCell <- @nCell + 1 }
+        });
+        let n = @nCell;
+        if (n <= 0) frozenMapEmpty()
+        else {
+            let cap = frozenCapFor(n);
+            let mask = cap - 1;
+            let slots = arrayNew(cap, 0);
+            let keys = arrayNew(n, "");
+            let vals = arrayNewZeroed(n);
+            let idx = cell 0;
+            forEach(baseEntries, entry -> {
+                let (k, v) = entry;
+                if (!mapContains(overlay, k)) {
+                    let i = @idx;
+                    arraySet(keys, i, k);
+                    arraySet(vals, i, v);
+                    frozenInsertSlot(slots, mask, i, hash(k));
+                    idx <- i + 1
+                }
+            });
+            forEach(ovEntries, entry -> {
+                let (k, v) = entry;
+                let i = @idx;
+                arraySet(keys, i, k);
+                arraySet(vals, i, v);
+                frozenInsertSlot(slots, mask, i, hash(k));
+                idx <- i + 1
+            });
+            FrozenMap {
+                fmSlots: arrayFreeze(slots),
+                fmKeys: arrayFreeze(keys),
+                fmVals: arrayFreeze(vals),
+                fmLen: n,
+                fmMask: mask,
+            }
+        }
+    }
+
+pub def frozenMapLen(fm: FrozenMap v): Int = fm.fmLen
+
+pub def frozenMapGet(fm: FrozenMap v, key: String): Option v =
+    if (fm.fmLen == 0) None
+    else {
+        let idx = frozenFindIdx(fm.fmSlots, fm.fmKeys, fm.fmMask, key);
+        if (idx >= 0) Some(immArrayGet(fm.fmVals, idx)) else None
+    }
+
+pub def frozenMapContains(fm: FrozenMap v, key: String): Bool =
+    fm.fmLen > 0 && frozenFindIdx(fm.fmSlots, fm.fmKeys, fm.fmMask, key) >= 0
+
+pub def frozenSetEmpty(): FrozenSet = FrozenSet {
+    fsSlots: arrayFreeze(arrayNew(0, 0)),
+    fsKeys: arrayFreeze(arrayNew(0, "")),
+    fsLen: 0,
+    fsMask: 0,
+}
+
+pub def freezeSet(m: Map String Bool): FrozenSet = {
+    let n = mapLen(m);
+    if (n <= 0) frozenSetEmpty()
+    else {
+        let cap = frozenCapFor(n);
+        let mask = cap - 1;
+        let slots = arrayNew(cap, 0);
+        let keys = arrayNew(n, "");
+        let idx = cell 0;
+        forEach(mapKeys(m), k -> {
+            let i = @idx;
+            arraySet(keys, i, k);
+            frozenInsertSlot(slots, mask, i, hash(k));
+            idx <- i + 1
+        });
+        FrozenSet {
+            fsSlots: arrayFreeze(slots),
+            fsKeys: arrayFreeze(keys),
+            fsLen: n,
+            fsMask: mask,
+        }
+    }
+}
+
+pub def frozenSetLen(fs: FrozenSet): Int = fs.fsLen
+
+pub def frozenSetContains(fs: FrozenSet, key: String): Bool =
+    fs.fsLen > 0 && frozenFindIdx(fs.fsSlots, fs.fsKeys, fs.fsMask, key) >= 0
+
+pub def freezeVecStr(v: Vec String): ImmArray String = {
+    let n = vecLen(v);
+    if (n <= 0) arrayFreeze(arrayNew(0, ""))
+    else {
+        let arr = arrayNew(n, "");
+        let i = cell 0;
+        while (@i < n) {
+            let idx = @i;
+            arraySet(arr, idx, vecGetOr(v, idx, ""));
+            i <- idx + 1
+        };
+        arrayFreeze(arr)
+    }
+}
+
+pub data ConceptSpecInfo {
+    ConceptSpecInfo {
+        csiTypeParams: List String,
+        csiParamKinds: List Kind,
+        csiSuperclasses: List ConstraintSpec,
+        csiFundeps: List FunDep,
+    },
+}
+
+pub data FrozenInstanceInfo {
+    FrozenInstanceInfo {
+        fiiTypeParams: List String,
+        fiiConstraints: List ConstraintSpec,
+        fiiTargetTypes: List Type,
+    },
+}
+
+pub data ParFrozenCtx {
+    ParFrozenCtx {
+        pfcTyConKinds: FrozenMap Kind,
+        pfcAliasReg: FrozenMap (List String, Type),
+        pfcAdtReg: FrozenMap AdtInfo,
+        pfcAdtNames: ImmArray String,
+        pfcCtorToAdt: FrozenMap String,
+        pfcModeAdtSet: FrozenSet,
+        pfcTaintedTopSet: FrozenSet,
+        pfcGlobalValSet: FrozenSet,
+        pfcExternSet: FrozenSet,
+        pfcConceptSpecs: FrozenMap ConceptSpecInfo,
+        pfcInstByConcept: FrozenMap (List FrozenInstanceInfo),
+        pfcConceptMethods: FrozenMap (String, Int),
+        pfcDefModOwner: FrozenMap String,
+    },
+}
+
 pub data ParInferSnapshot {
     ParInferSnapshot {
-        pisTyConKinds: List (String, Kind),
-        pisAliasReg: List (String, (List String, Type)),
-        pisAdtReg: List (String, AdtInfo),
-        pisAdtNames: List String,
-        pisCtorToAdt: List (String, String),
-        pisModeAdtSet: List String,
-        pisTaintedTopSet: List String,
-        pisGlobalValSet: List String,
-        pisExternSet: List String,
-        pisConceptReg: List (String, ParConceptSnap),
-        pisInstanceReg: List ParInstanceSnap,
-        pisConceptMethods: List (String, (String, Int)),
-        pisDefModOwner: List (String, String),
-        pisBaseMap: List (String, Scheme),
+        pisCtx: ParFrozenCtx,
+        pisBase: FrozenMap Scheme,
+        pisOverlay: Option (FrozenMap Scheme),
     },
 }
 
@@ -451,27 +690,27 @@ pub data InferCtx {
         subst: TySubst,
         kindUnique: Cell Int,
         kindSubst: Map String Kind,
-        tyConKinds: Map String Kind,
+        mutTyConKinds: Map String Kind,
         wanted: Cell (List WantedConstraint),
-        aliasReg: Map String (List String, Type),
-        adtReg: Map String AdtInfo,
-        adtNames: Vec String,
-        ctorToAdt: Map String String,
-        modeAdtSet: Map String Bool,
-        taintedTopSet: Map String Bool,
-        globalValSet: Map String Bool,
-        externSet: Map String Bool,
-        conceptReg: Map String ConceptInfo,
+        mutAliasReg: Map String (List String, Type),
+        mutAdtReg: Map String AdtInfo,
+        mutAdtNames: Vec String,
+        mutCtorToAdt: Map String String,
+        mutModeAdtSet: Map String Bool,
+        mutTaintedTopSet: Map String Bool,
+        mutGlobalValSet: Map String Bool,
+        mutExternSet: Map String Bool,
+        mutConceptReg: Map String ConceptInfo,
         instanceReg: Cell (List InstanceInfo),
         syms: SymTable,
-        instanceByConcept: Map Int (List InstanceInfo),
-        conceptMethods: Map String (String, Int),
+        mutInstanceByConcept: Map Int (List InstanceInfo),
+        mutConceptMethods: Map String (String, Int),
         warnedDep: Map String Bool,
         suppressWarnDep: Cell Bool,
         curMod: Cell String,
         curGiven: Cell (List ConstraintSpec),
         curAnnotVs: Cell (List String),
-        defModOwner: Map String String,
+        mutDefModOwner: Map String String,
         scopedCache: Map String Bool,
         usedGlobalFieldInferFids: Map Int Bool,
         deferredSkipPhBySlot: Map Int String,
@@ -485,7 +724,114 @@ pub data InferCtx {
         lamDepth: Cell Int,
         specPauseMaxDepth: Cell Int,
         sawConcSink: Cell Bool,
+        frozenCtx: Option ParFrozenCtx,
     },
+}
+
+pub def ctxGetTyConKind(ctx: InferCtx, name: String): Option Kind = match ctx.frozenCtx {
+    Some(fc) -> frozenMapGet(fc.pfcTyConKinds, name),
+    None -> mapGet(ctx.mutTyConKinds, name),
+}
+
+pub def ctxHasTyConKind(ctx: InferCtx, name: String): Bool = match ctx.frozenCtx {
+    Some(fc) -> frozenMapContains(fc.pfcTyConKinds, name),
+    None -> mapContains(ctx.mutTyConKinds, name),
+}
+
+pub def ctxGetAlias(ctx: InferCtx, name: String): Option (List String, Type) = match ctx.frozenCtx {
+    Some(fc) -> frozenMapGet(fc.pfcAliasReg, name),
+    None -> mapGet(ctx.mutAliasReg, name),
+}
+
+pub def ctxGetAdt(ctx: InferCtx, name: String): Option AdtInfo = match ctx.frozenCtx {
+    Some(fc) -> frozenMapGet(fc.pfcAdtReg, name),
+    None -> mapGet(ctx.mutAdtReg, name),
+}
+
+pub def ctxContainsAdt(ctx: InferCtx, name: String): Bool = match ctx.frozenCtx {
+    Some(fc) -> frozenMapContains(fc.pfcAdtReg, name),
+    None -> mapContains(ctx.mutAdtReg, name),
+}
+
+pub def ctxAdtCount(ctx: InferCtx): Int = match ctx.frozenCtx {
+    Some(fc) -> immArrayLen(fc.pfcAdtNames),
+    None -> vecLen(ctx.mutAdtNames),
+}
+
+pub def ctxAdtNameAt(ctx: InferCtx, i: Int): String = match ctx.frozenCtx {
+    Some(fc) -> immArrayGet(fc.pfcAdtNames, i),
+    None -> vecGetOr(ctx.mutAdtNames, i, ""),
+}
+
+pub def ctxGetCtorAdt(ctx: InferCtx, name: String): Option String = match ctx.frozenCtx {
+    Some(fc) -> frozenMapGet(fc.pfcCtorToAdt, name),
+    None -> mapGet(ctx.mutCtorToAdt, name),
+}
+
+pub def ctxContainsCtor(ctx: InferCtx, name: String): Bool = match ctx.frozenCtx {
+    Some(fc) -> frozenMapContains(fc.pfcCtorToAdt, name),
+    None -> mapContains(ctx.mutCtorToAdt, name),
+}
+
+pub def ctxIsModeAdt(ctx: InferCtx, name: String): Bool = match ctx.frozenCtx {
+    Some(fc) -> frozenSetContains(fc.pfcModeAdtSet, name),
+    None -> mapContains(ctx.mutModeAdtSet, name),
+}
+
+pub def ctxIsTaintedTop(ctx: InferCtx, name: String): Bool = match ctx.frozenCtx {
+    Some(fc) -> frozenSetContains(fc.pfcTaintedTopSet, name),
+    None -> mapContains(ctx.mutTaintedTopSet, name),
+}
+
+pub def ctxIsGlobalVal(ctx: InferCtx, name: String): Bool = match ctx.frozenCtx {
+    Some(fc) -> frozenSetContains(fc.pfcGlobalValSet, name),
+    None -> mapContains(ctx.mutGlobalValSet, name),
+}
+
+pub def ctxIsExtern(ctx: InferCtx, name: String): Bool = match ctx.frozenCtx {
+    Some(fc) -> frozenSetContains(fc.pfcExternSet, name),
+    None -> mapContains(ctx.mutExternSet, name),
+}
+
+pub def ctxGetConceptSpec(ctx: InferCtx, name: String): Option ConceptSpecInfo = match ctx.frozenCtx {
+    Some(fc) -> frozenMapGet(fc.pfcConceptSpecs, name),
+    None -> match mapGet(ctx.mutConceptReg, name) {
+        Some(ci) -> Some(ConceptSpecInfo {
+            csiTypeParams: ci.typeParams,
+            csiParamKinds: ci.paramKinds,
+            csiSuperclasses: ci.superclasses,
+            csiFundeps: ci.fundeps,
+        }),
+        None -> None,
+    },
+}
+
+pub def ctxConceptCount(ctx: InferCtx): Int = match ctx.frozenCtx {
+    Some(fc) -> frozenMapLen(fc.pfcConceptSpecs),
+    None -> mapLen(ctx.mutConceptReg),
+}
+
+pub def ctxGetConceptMethod(ctx: InferCtx, name: String): Option (String, Int) = match ctx.frozenCtx {
+    Some(fc) -> frozenMapGet(fc.pfcConceptMethods, name),
+    None -> mapGet(ctx.mutConceptMethods, name),
+}
+
+pub def ctxGetDefModOwner(ctx: InferCtx, name: String): Option String = match ctx.frozenCtx {
+    Some(fc) -> frozenMapGet(fc.pfcDefModOwner, name),
+    None -> mapGet(ctx.mutDefModOwner, name),
+}
+
+pub def ctxContainsDefModOwner(ctx: InferCtx, name: String): Bool = match ctx.frozenCtx {
+    Some(fc) -> frozenMapContains(fc.pfcDefModOwner, name),
+    None -> mapContains(ctx.mutDefModOwner, name),
+}
+
+pub def ctxFrozenInstancesForConcept(ctx: InferCtx, cname: String): List FrozenInstanceInfo = match ctx.frozenCtx {
+    Some(fc) -> match frozenMapGet(fc.pfcInstByConcept, cname) {
+        Some(xs) -> xs,
+        None -> Nil,
+    },
+    None -> Nil,
 }
 
 def lastDotIndex(name: String): Int = {
@@ -511,9 +857,25 @@ pub def stripDotPrefix(name: String): String = {
     if (d >= 0 && d + 1 < n) strSlice(name, d + 1, n) else name
 }
 
-// Lexical type environment: chained list of `(name, Scheme)` frames + parallel binding depths + base `Map String Scheme`
+pub data EnvBase {
+    EnvBaseMap(Map String Scheme),
+    EnvBaseFrozen(FrozenMap Scheme, Option (FrozenMap Scheme)),
+}
+
+def envBaseGet(base: EnvBase, name: String): Option Scheme = match base {
+    EnvBaseMap(m) -> mapGet(m, name),
+    EnvBaseFrozen(fb, ovOpt) -> match ovOpt {
+        Some(ov) -> match frozenMapGet(ov, name) {
+            Some(s) -> Some(s),
+            None -> frozenMapGet(fb, name),
+        },
+        None -> frozenMapGet(fb, name),
+    },
+}
+
+// Lexical type environment: chained list of `(name, Scheme)` frames + parallel binding depths + base `EnvBase`
 pub data TypeEnv {
-    MkTypeEnv { locals: List (String, Scheme), localDepths: List Int, base: Map String Scheme },
+    MkTypeEnv { locals: List (String, Scheme), localDepths: List Int, base: EnvBase },
 }
 
 def assocLookupWithDepth(xs: List (String, Scheme), ds: List Int, key: String): Option (Scheme, Int) =
@@ -528,13 +890,13 @@ def assocLookupWithDepth(xs: List (String, Scheme), ds: List Int, key: String): 
 pub def envLookup(env: TypeEnv, name: String): Option Scheme =
     match assocLookup(env.locals, name) {
         Some(s) -> Some(s),
-        None -> mapGet(env.base, name),
+        None -> envBaseGet(env.base, name),
     }
 
 pub def envLookupWithDepth(env: TypeEnv, name: String): (Option Scheme, Int) =
     match assocLookupWithDepth(env.locals, env.localDepths, name) {
         Some((s, d)) -> (Some(s), d),
-        None -> (mapGet(env.base, name), -1),
+        None -> (envBaseGet(env.base, name), -1),
     }
 
 pub def envExtend(env: TypeEnv, name: String, scm: Scheme): TypeEnv =
@@ -1755,12 +2117,12 @@ def expandTypeWithModeRec(ctx: InferCtx, ty: Type, visiting: List String, sp: Sp
                 None -> (),
             }
         };
-        match mapGet(ctx.aliasReg, name) {
+        match ctxGetAlias(ctx, name) {
             None ->
                 if (name == "Int64") Ok(TyCon("$builtin.Int"))
-                else if ((name == "UInt16" || name == "CArray") && !ctxIsFreestanding(ctx) && !mapContains(ctx.adtReg, name)) {
+                else if ((name == "UInt16" || name == "CArray") && !ctxIsFreestanding(ctx) && !ctxContainsAdt(ctx, name)) {
                     Err(typeErr(sp, "Type '" + name + "' is only available in '--freestanding' mode"))
-                } else if (mapContains(ctx.modeAdtSet, name)) {
+                } else if (ctxIsModeAdt(ctx, name)) {
                     Ok(TyComp(TyCon(name), pickExpandedMode(ctx, fixedModeOpt)))
                 } else Ok(ty),
             Some((params, target)) ->
@@ -1796,7 +2158,7 @@ def expandTypeWithModeRec(ctx: InferCtx, ty: Type, visiting: List String, sp: Sp
         let head = @curr;
         let argList = @args;
         match head {
-            TyCon(name) -> match mapGet(ctx.aliasReg, name) {
+            TyCon(name) -> match ctxGetAlias(ctx, name) {
                 Some((params, target)) ->
                     if (listLen(params) != listLen(argList)) {
                         Err(typeErr(sp, "Type alias '" + prettySymbolName(name) + "' arity mismatch"))
@@ -1808,7 +2170,7 @@ def expandTypeWithModeRec(ctx: InferCtx, ty: Type, visiting: List String, sp: Sp
                         expandTypeWithModeRec(ctx, applied, Cons(name, visiting), sp, fixedModeOpt)
                     },
                 None ->
-                    if (mapContains(ctx.modeAdtSet, name)) {
+                    if (ctxIsModeAdt(ctx, name)) {
                         let alreadyHasMode = match argList {
                             Cons(a0, _) -> isModeTypeArg(a0),
                             Nil -> false,
@@ -1826,7 +2188,7 @@ def expandTypeWithModeRec(ctx: InferCtx, ty: Type, visiting: List String, sp: Sp
                             validateSimdAppIfConcrete(unsealBuiltinInt(comp), sp)?;
                             Ok(comp)
                         }
-                    } else if (name == "CArray" && !mapContains(ctx.adtReg, "CArray")) {
+                    } else if (name == "CArray" && !ctxContainsAdt(ctx, "CArray")) {
                         if (!ctxIsFreestanding(ctx)) {
                             Err(typeErr(sp, "Type 'CArray' is only available in '--freestanding' mode"))
                         } else if (listLen(argList) != 2) {
@@ -2037,12 +2399,12 @@ def validateSimdAppIfConcrete(ty: Type, sp: Span): Result Void String = match ty
 }
 
 def ctxIsFreestanding(ctx: InferCtx): Bool =
-    mapContains(ctx.tyConKinds, "UInt16") && !mapContains(ctx.adtReg, "UInt16")
+    ctxHasTyConKind(ctx, "UInt16") && !ctxContainsAdt(ctx, "UInt16")
 
 def validateCArrayAppIfConcrete(ctx: InferCtx, ty: Type, sp: Span): Result Void String = match ty {
     TyComp(TyComp(TyCon("CArray"), lenTy), _) ->
         if (!ctxIsFreestanding(ctx)) {
-            if (mapContains(ctx.adtReg, "CArray")) Ok(())
+            if (ctxContainsAdt(ctx, "CArray")) Ok(())
             else Err(typeErr(sp, "Type 'CArray' is only available in '--freestanding' mode"))
         } else match lenTy {
             TyVar(_) -> Ok(()),
@@ -2271,9 +2633,9 @@ def checkTypeListKindStar(ctx: InferCtx, ts: List Type, tvKinds: Map String Kind
 pub def inferTypeKind(ctx: InferCtx, ty: Type, tvKinds: Map String Kind, sp: Span): Result Kind String = match ty {
     TyVoid -> Ok(KStar),
     TyCon(name) -> {
-        if ((name == "UInt16" || name == "CArray") && !ctxIsFreestanding(ctx) && !mapContains(ctx.adtReg, name)) {
+        if ((name == "UInt16" || name == "CArray") && !ctxIsFreestanding(ctx) && !ctxContainsAdt(ctx, name)) {
             Err(typeErr(sp, "Type '" + name + "' is only available in '--freestanding' mode"))
-        } else match mapGet(ctx.tyConKinds, name) {
+        } else match ctxGetTyConKind(ctx, name) {
             Some(k) -> Ok(k),
             None ->
                 if (name == "Array") {
@@ -2327,12 +2689,12 @@ pub def checkTypeKindStar(ctx: InferCtx, ty: Type, tvKinds: Map String Kind, sp:
 }
 
 pub def checkConstraintsKinds(ctx: InferCtx, cs: List ConstraintSpec, tvKinds: Map String Kind, sp: Span): Result Void String =
-    tryForEach(cs, (c: ConstraintSpec) -> match mapGet(ctx.conceptReg, c.conceptName) {
+    tryForEach(cs, (c: ConstraintSpec) -> match ctxGetConceptSpec(ctx, c.conceptName) {
         None -> returnPatErr(sp, "Unknown concept '" + prettySymbolName(c.conceptName) + "' in constraint"),
         Some(cinfo) ->
-            if (listLen(c.typeArgs) != listLen(cinfo.paramKinds)) {
+            if (listLen(c.typeArgs) != listLen(cinfo.csiParamKinds)) {
                 returnPatErr(sp, "Concept '" + prettySymbolName(c.conceptName) + "' arity mismatch in constraint")
-            } else tryZipForEach(c.typeArgs, cinfo.paramKinds, (ta, pk) -> {
+            } else tryZipForEach(c.typeArgs, cinfo.csiParamKinds, (ta, pk) -> {
                 let ak = inferTypeKind(ctx, ta, tvKinds, sp)?;
                 unifyKinds(ctx.kindSubst, ak, pk, sp)
             }),
@@ -2347,27 +2709,27 @@ pub def checkSchemeKinds(ctx: InferCtx, scm: Scheme, sp: Span): Result Void Stri
 pub def registerInstanceAppend(ctx: InferCtx, inst: InstanceInfo): Void = {
     ctx.instanceReg <- listAppend(@ctx.instanceReg, [inst]);
     let cid = symIntern(ctx.syms, inst.conceptName);
-    let existing = match mapGet(ctx.instanceByConcept, cid) {
+    let existing = match mapGet(ctx.mutInstanceByConcept, cid) {
         Some(xs) -> xs,
         None -> Nil,
     };
-    mapInsert(ctx.instanceByConcept, cid, listAppend(existing, [inst]))
+    mapInsert(ctx.mutInstanceByConcept, cid, listAppend(existing, [inst]))
 }
 
 pub def registerInstancePrepend(ctx: InferCtx, inst: InstanceInfo): Void = {
     ctx.instanceReg <- Cons(inst, @ctx.instanceReg);
     let cid = symIntern(ctx.syms, inst.conceptName);
-    let existing = match mapGet(ctx.instanceByConcept, cid) {
+    let existing = match mapGet(ctx.mutInstanceByConcept, cid) {
         Some(xs) -> xs,
         None -> Nil,
     };
-    mapInsert(ctx.instanceByConcept, cid, Cons(inst, existing))
+    mapInsert(ctx.mutInstanceByConcept, cid, Cons(inst, existing))
 }
 
 pub def instancesForConcept(ctx: InferCtx, cname: String): List InstanceInfo = {
     let cid = symLookupOrNeg(ctx.syms, cname);
     if (cid < 0) Nil
-    else match mapGet(ctx.instanceByConcept, cid) {
+    else match mapGet(ctx.mutInstanceByConcept, cid) {
         Some(xs) -> xs,
         None -> Nil,
     }
@@ -2389,8 +2751,8 @@ def registerBuiltinArithConceptSpec(
         [MkConstraint { conceptName: conceptName, typeArgs: [tvA, tvB, tvC] }],
         methodTy
     );
-    mapInsert(ctx.conceptMethods, methodName, (conceptName, 0));
-    mapInsert(ctx.conceptReg, conceptName, MkConceptInfo {
+    mapInsert(ctx.mutConceptMethods, methodName, (conceptName, 0));
+    mapInsert(ctx.mutConceptReg, conceptName, MkConceptInfo {
         conceptName: conceptName,
         typeParams: ["a", "b", "c"],
         paramKinds: [KStar, KStar, KStar],
@@ -2424,8 +2786,8 @@ def registerBuiltinConceptSpec(
         [MkConstraint { conceptName: conceptName, typeArgs: [TyVar("a")] }],
         methodTy
     );
-    mapInsert(ctx.conceptMethods, methodName, (conceptName, 0));
-    mapInsert(ctx.conceptReg, conceptName, MkConceptInfo {
+    mapInsert(ctx.mutConceptMethods, methodName, (conceptName, 0));
+    mapInsert(ctx.mutConceptReg, conceptName, MkConceptInfo {
         conceptName: conceptName,
         typeParams: ["a"],
         paramKinds: [KStar],
@@ -2447,7 +2809,7 @@ def registerBuiltinConceptSpec(
 }
 
 def registerMarkerConcept(ctx: InferCtx, name: String, typeParams: List String, paramKinds: List Kind): Void =
-    mapInsert(ctx.conceptReg, name, MkConceptInfo {
+    mapInsert(ctx.mutConceptReg, name, MkConceptInfo {
         conceptName: name,
         typeParams: typeParams,
         paramKinds: paramKinds,
@@ -2458,15 +2820,15 @@ def registerMarkerConcept(ctx: InferCtx, name: String, typeParams: List String, 
     })
 
 def registerBuiltinAdt(ctx: InferCtx, adtName: String, typeParams: List String, variants: List VariantInfo): Void = {
-    mapInsert(ctx.adtReg, adtName, MkAdtInfo {
+    mapInsert(ctx.mutAdtReg, adtName, MkAdtInfo {
         adtName: adtName,
         typeParams: typeParams,
         variants: variants,
         isCStruct: false,
         isOpaque: false,
     });
-    vecPush(ctx.adtNames, adtName);
-    forEach(variants, (vi: VariantInfo) -> mapInsert(ctx.ctorToAdt, vi.vname, adtName))
+    vecPush(ctx.mutAdtNames, adtName);
+    forEach(variants, (vi: VariantInfo) -> mapInsert(ctx.mutCtorToAdt, vi.vname, adtName))
 }
 
 pub def initInferCtxFor(freestanding: Bool): InferCtx = {
@@ -2475,27 +2837,27 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         subst: tySubstWithCap(256),
         kindUnique: cell 0,
         kindSubst: mapNew(),
-        tyConKinds: mapWithCapacity(64),
+        mutTyConKinds: mapWithCapacity(64),
         wanted: cell Nil,
-        aliasReg: mapNew(),
-        adtReg: mapWithCapacity(128),
-        adtNames: vecWithCap(128),
-        ctorToAdt: mapWithCapacity(256),
-        modeAdtSet: mapNew(),
-        taintedTopSet: mapNew(),
-        globalValSet: mapNew(),
-        externSet: mapNew(),
-        conceptReg: mapWithCapacity(32),
+        mutAliasReg: mapNew(),
+        mutAdtReg: mapWithCapacity(128),
+        mutAdtNames: vecWithCap(128),
+        mutCtorToAdt: mapWithCapacity(256),
+        mutModeAdtSet: mapNew(),
+        mutTaintedTopSet: mapNew(),
+        mutGlobalValSet: mapNew(),
+        mutExternSet: mapNew(),
+        mutConceptReg: mapWithCapacity(32),
         instanceReg: cell Nil,
         syms: symTableNew(),
-        instanceByConcept: mapWithCapacity(64),
-        conceptMethods: mapWithCapacity(64),
+        mutInstanceByConcept: mapWithCapacity(64),
+        mutConceptMethods: mapWithCapacity(64),
         warnedDep: mapNew(),
         suppressWarnDep: cell false,
         curMod: cell "",
         curGiven: cell Nil,
         curAnnotVs: cell Nil,
-        defModOwner: mapWithCapacity(512),
+        mutDefModOwner: mapWithCapacity(512),
         scopedCache: mapWithCapacity(64),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
@@ -2509,17 +2871,18 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         lamDepth: cell 0,
         specPauseMaxDepth: cell 0,
         sawConcSink: cell false,
+        frozenCtx: None,
     };
     let kStarNames = ["Int", "Int32", "Int64", "Float", "Float32", "Char", "String", "Bool", "Void", "Ptr", "ForeignPtr", "ScopedPtr", "AtomicInt", "$Local", "$Shared", "$Scoped"];
-    forEach(kStarNames, n -> mapInsert(ctx.tyConKinds, n, KStar));
+    forEach(kStarNames, n -> mapInsert(ctx.mutTyConKinds, n, KStar));
     // `Int64` is a built-in transparent alias of 64-bit `Int` (expanded directly in
     // `expandTypeWithMode` so a user-defined `type Int = ...` in another module cannot capture it).
     let kUnaryNames = ["List", "Cell", "MutArray", "ImmArray", "MVar", "Chan", "Task", "Actor", "GCHandle", "CFnPtr"];
-    forEach(kUnaryNames, n -> mapInsert(ctx.tyConKinds, n, KArr(KStar, KStar)));
-    mapInsert(ctx.tyConKinds, "Simd", KArr(KStar, KArr(KStar, KStar)));
+    forEach(kUnaryNames, n -> mapInsert(ctx.mutTyConKinds, n, KArr(KStar, KStar)));
+    mapInsert(ctx.mutTyConKinds, "Simd", KArr(KStar, KArr(KStar, KStar)));
     if (freestanding) {
-        mapInsert(ctx.tyConKinds, "UInt16", KStar);
-        mapInsert(ctx.tyConKinds, "CArray", KArr(KStar, KArr(KStar, KStar)))
+        mapInsert(ctx.mutTyConKinds, "UInt16", KStar);
+        mapInsert(ctx.mutTyConKinds, "CArray", KArr(KStar, KArr(KStar, KStar)))
     };
     let tvA = TyVar("a");
     let tvM = TyVar(".$m_op");
@@ -2570,27 +2933,27 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
         subst: tySubstNew(),
         kindUnique: cell 0,
         kindSubst: mapNew(),
-        tyConKinds: ctx.tyConKinds,
+        mutTyConKinds: ctx.mutTyConKinds,
         wanted: cell Nil,
-        aliasReg: ctx.aliasReg,
-        adtReg: ctx.adtReg,
-        adtNames: ctx.adtNames,
-        ctorToAdt: ctx.ctorToAdt,
-        modeAdtSet: ctx.modeAdtSet,
-        taintedTopSet: ctx.taintedTopSet,
-        globalValSet: ctx.globalValSet,
-        externSet: ctx.externSet,
-        conceptReg: ctx.conceptReg,
+        mutAliasReg: ctx.mutAliasReg,
+        mutAdtReg: ctx.mutAdtReg,
+        mutAdtNames: ctx.mutAdtNames,
+        mutCtorToAdt: ctx.mutCtorToAdt,
+        mutModeAdtSet: ctx.mutModeAdtSet,
+        mutTaintedTopSet: ctx.mutTaintedTopSet,
+        mutGlobalValSet: ctx.mutGlobalValSet,
+        mutExternSet: ctx.mutExternSet,
+        mutConceptReg: ctx.mutConceptReg,
         instanceReg: cell @ctx.instanceReg,
         syms: ctx.syms,
-        instanceByConcept: ctx.instanceByConcept,
-        conceptMethods: ctx.conceptMethods,
+        mutInstanceByConcept: ctx.mutInstanceByConcept,
+        mutConceptMethods: ctx.mutConceptMethods,
         warnedDep: mapNew(),
         suppressWarnDep: cell true,
         curMod: cell "",
         curGiven: cell Nil,
         curAnnotVs: cell Nil,
-        defModOwner: ctx.defModOwner,
+        mutDefModOwner: ctx.mutDefModOwner,
         scopedCache: mapNew(),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
@@ -2604,6 +2967,7 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
         lamDepth: cell 0,
         specPauseMaxDepth: cell 0,
         sawConcSink: cell false,
+        frozenCtx: ctx.frozenCtx,
     }
 
 pub def cloneInferCtxForPass6Retry(
@@ -2617,27 +2981,27 @@ pub def cloneInferCtxForPass6Retry(
         subst: tySubstNew(),
         kindUnique: cell initKindUnique,
         kindSubst: mapNew(),
-        tyConKinds: ctx.tyConKinds,
+        mutTyConKinds: ctx.mutTyConKinds,
         wanted: cell Nil,
-        aliasReg: ctx.aliasReg,
-        adtReg: ctx.adtReg,
-        adtNames: ctx.adtNames,
-        ctorToAdt: ctx.ctorToAdt,
-        modeAdtSet: ctx.modeAdtSet,
-        taintedTopSet: ctx.taintedTopSet,
-        globalValSet: ctx.globalValSet,
-        externSet: ctx.externSet,
-        conceptReg: ctx.conceptReg,
+        mutAliasReg: ctx.mutAliasReg,
+        mutAdtReg: ctx.mutAdtReg,
+        mutAdtNames: ctx.mutAdtNames,
+        mutCtorToAdt: ctx.mutCtorToAdt,
+        mutModeAdtSet: ctx.mutModeAdtSet,
+        mutTaintedTopSet: ctx.mutTaintedTopSet,
+        mutGlobalValSet: ctx.mutGlobalValSet,
+        mutExternSet: ctx.mutExternSet,
+        mutConceptReg: ctx.mutConceptReg,
         instanceReg: cell @ctx.instanceReg,
         syms: ctx.syms,
-        instanceByConcept: ctx.instanceByConcept,
-        conceptMethods: ctx.conceptMethods,
+        mutInstanceByConcept: ctx.mutInstanceByConcept,
+        mutConceptMethods: ctx.mutConceptMethods,
         warnedDep: initWarnedDep,
         suppressWarnDep: cell @ctx.suppressWarnDep,
         curMod: cell "",
         curGiven: cell Nil,
         curAnnotVs: cell Nil,
-        defModOwner: ctx.defModOwner,
+        mutDefModOwner: ctx.mutDefModOwner,
         scopedCache: mapNew(),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
@@ -2651,158 +3015,88 @@ pub def cloneInferCtxForPass6Retry(
         lamDepth: cell 0,
         specPauseMaxDepth: cell 0,
         sawConcSink: cell false,
+        frozenCtx: ctx.frozenCtx,
     }
 
-def mapStrToEntries(m: Map String a): List (String, a) = {
-    let ks = mapKeys(m);
-    let n = vecLen(ks);
-    let rev: Cell (List (String, a)) = cell Nil;
-    let i = cell 0;
-    while (@i < n) {
-        let k = vecGetOr(ks, @i, "");
-        match mapGet(m, k) {
-            Some(v) -> rev <- Cons((k, v), @rev),
-            None -> (),
-        };
-        i <- @i + 1
-    };
-    listRev(@rev)
-}
-
-def mapStrKeysToList(m: Map String Bool): List String = {
-    let ks = mapKeys(m);
-    let n = vecLen(ks);
-    let rev: Cell (List String) = cell Nil;
-    let i = cell 0;
-    while (@i < n) {
-        rev <- Cons(vecGetOr(ks, @i, ""), @rev);
-        i <- @i + 1
-    };
-    listRev(@rev)
-}
-
-def mapStrFromEntries(xs: List (String, a), cap: Int): Map String a = {
-    let m: Map String a = mapWithCapacity(cap);
-    forEach(xs, entry -> {
-        let (k, v) = entry;
-        mapInsert(m, k, v)
-    });
-    m
-}
-
-def mapStrSetFromList(xs: List String, cap: Int): Map String Bool = {
-    let m: Map String Bool = mapWithCapacity(cap);
-    forEach(xs, k -> mapInsert(m, k, true));
-    m
-}
-
-pub def buildParInferSnapshot(ctx: InferCtx, baseMap: Map String Scheme): ParInferSnapshot = {
-    let adtN = vecLen(ctx.adtNames);
-    let adtNamesRev: Cell (List String) = cell Nil;
-    let ai = cell 0;
-    while (@ai < adtN) {
-        adtNamesRev <- Cons(vecGetOr(ctx.adtNames, @ai, ""), @adtNamesRev);
-        ai <- @ai + 1
-    };
-    let concepts = listMap(mapStrToEntries(ctx.conceptReg), entry -> {
-        let (k, ci0) = entry;
-        let ci: ConceptInfo = ci0;
-        (k, ParConceptSnap {
-            pcsName: ci.conceptName,
-            pcsTypeParams: ci.typeParams,
-            pcsParamKinds: ci.paramKinds,
-            pcsSuperclasses: ci.superclasses,
-            pcsFundeps: ci.fundeps,
-            pcsMethods: ci.methods,
-            pcsDefaultImpls: mapStrToEntries(ci.defaultImpls),
+pub def buildParFrozenCtx(ctx: InferCtx): ParFrozenCtx = {
+    let cSpecs: Map String ConceptSpecInfo = mapWithCapacity(mapLen(ctx.mutConceptReg) + 8);
+    forEach(mapEntries(ctx.mutConceptReg), (entry: (String, ConceptInfo)) -> {
+        let (k, ci) = entry;
+        mapInsert(cSpecs, k, ConceptSpecInfo {
+            csiTypeParams: ci.typeParams,
+            csiParamKinds: ci.paramKinds,
+            csiSuperclasses: ci.superclasses,
+            csiFundeps: ci.fundeps,
         })
     });
-    let instances = listMap(@ctx.instanceReg, (ii: InstanceInfo) -> ParInstanceSnap {
-        pinsConceptName: ii.conceptName,
-        pinsTypeParams: ii.typeParams,
-        pinsConstraints: ii.constraints,
-        pinsTargetTypes: ii.targetTypes,
-        pinsMethodImpls: mapStrToEntries(ii.methodImpls),
+    let instByCName: Map String (List FrozenInstanceInfo) = mapWithCapacity(mapLen(ctx.mutInstanceByConcept) + 8);
+    forEach(mapEntries(ctx.mutInstanceByConcept), (entry: (Int, List InstanceInfo)) -> {
+        let (cid, insts) = entry;
+        let cname = symResolve(ctx.syms, cid);
+        if (cname != "") {
+            let fInsts = listMap(insts, (ii: InstanceInfo) -> FrozenInstanceInfo {
+                fiiTypeParams: ii.typeParams,
+                fiiConstraints: ii.constraints,
+                fiiTargetTypes: ii.targetTypes,
+            });
+            mapInsert(instByCName, cname, fInsts)
+        }
     });
+    ParFrozenCtx {
+        pfcTyConKinds: freezeMap(ctx.mutTyConKinds),
+        pfcAliasReg: freezeMap(ctx.mutAliasReg),
+        pfcAdtReg: freezeMap(ctx.mutAdtReg),
+        pfcAdtNames: freezeVecStr(ctx.mutAdtNames),
+        pfcCtorToAdt: freezeMap(ctx.mutCtorToAdt),
+        pfcModeAdtSet: freezeSet(ctx.mutModeAdtSet),
+        pfcTaintedTopSet: freezeSet(ctx.mutTaintedTopSet),
+        pfcGlobalValSet: freezeSet(ctx.mutGlobalValSet),
+        pfcExternSet: freezeSet(ctx.mutExternSet),
+        pfcConceptSpecs: freezeMap(cSpecs),
+        pfcInstByConcept: freezeMap(instByCName),
+        pfcConceptMethods: freezeMap(ctx.mutConceptMethods),
+        pfcDefModOwner: freezeMap(ctx.mutDefModOwner),
+    }
+}
+
+pub def buildParInferSnapshot(
+    ctxSnap: ParFrozenCtx,
+    baseFrozen: FrozenMap Scheme,
+    overlayOpt: Option (FrozenMap Scheme)
+): ParInferSnapshot =
     ParInferSnapshot {
-        pisTyConKinds: mapStrToEntries(ctx.tyConKinds),
-        pisAliasReg: mapStrToEntries(ctx.aliasReg),
-        pisAdtReg: mapStrToEntries(ctx.adtReg),
-        pisAdtNames: listRev(@adtNamesRev),
-        pisCtorToAdt: mapStrToEntries(ctx.ctorToAdt),
-        pisModeAdtSet: mapStrKeysToList(ctx.modeAdtSet),
-        pisTaintedTopSet: mapStrKeysToList(ctx.taintedTopSet),
-        pisGlobalValSet: mapStrKeysToList(ctx.globalValSet),
-        pisExternSet: mapStrKeysToList(ctx.externSet),
-        pisConceptReg: concepts,
-        pisInstanceReg: instances,
-        pisConceptMethods: mapStrToEntries(ctx.conceptMethods),
-        pisDefModOwner: mapStrToEntries(ctx.defModOwner),
-        pisBaseMap: mapStrToEntries(baseMap),
+        pisCtx: ctxSnap,
+        pisBase: baseFrozen,
+        pisOverlay: overlayOpt,
     }
-}
 
-pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, Map String Scheme) = {
-    let adtNamesVec: Vec String = vecWithCap(listLen(snap.pisAdtNames) + 4);
-    forEach(snap.pisAdtNames, n -> vecPush(adtNamesVec, n));
-    let conceptReg: Map String ConceptInfo = mapWithCapacity(listLen(snap.pisConceptReg) + 8);
-    forEach(snap.pisConceptReg, entry -> {
-        let (k, pcs0) = entry;
-        let pcs: ParConceptSnap = pcs0;
-        mapInsert(conceptReg, k, MkConceptInfo {
-            conceptName: pcs.pcsName,
-            typeParams: pcs.pcsTypeParams,
-            paramKinds: pcs.pcsParamKinds,
-            superclasses: pcs.pcsSuperclasses,
-            fundeps: pcs.pcsFundeps,
-            methods: pcs.pcsMethods,
-            defaultImpls: mapStrFromEntries(pcs.pcsDefaultImpls, listLen(pcs.pcsDefaultImpls) + 4),
-        })
-    });
-    let syms = symTableNew();
-    let instByConcept: Map Int (List InstanceInfo) = mapWithCapacity(64);
-    let instsRev: Cell (List InstanceInfo) = cell Nil;
-    // Note: `@ctx.instanceReg` is stored newest-first; rebuild in exact same order and bucket order.
-    let instList = listMap(snap.pisInstanceReg, (pins: ParInstanceSnap) -> MkInstanceInfo {
-        conceptName: pins.pinsConceptName,
-        typeParams: pins.pinsTypeParams,
-        constraints: pins.pinsConstraints,
-        targetTypes: pins.pinsTargetTypes,
-        methodImpls: mapStrFromEntries(pins.pinsMethodImpls, listLen(pins.pinsMethodImpls) + 4),
-    });
-    forEach(listRev(instList), (ii: InstanceInfo) -> {
-        let cid = symIntern(syms, ii.conceptName);
-        let prev = match mapGet(instByConcept, cid) { Some(xs) -> xs, None -> Nil };
-        mapInsert(instByConcept, cid, Cons(ii, prev));
-        instsRev <- Cons(ii, @instsRev)
-    });
-    let baseMap = mapStrFromEntries(snap.pisBaseMap, listLen(snap.pisBaseMap) * 2 + 16);
+pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
     let ctx = MkInferCtx {
         unique: cell 0,
         subst: tySubstWithCap(1024),
         kindUnique: cell 0,
         kindSubst: mapNew(),
-        tyConKinds: mapStrFromEntries(snap.pisTyConKinds, listLen(snap.pisTyConKinds) * 2 + 16),
+        mutTyConKinds: mapNew(),
         wanted: cell Nil,
-        aliasReg: mapStrFromEntries(snap.pisAliasReg, listLen(snap.pisAliasReg) + 8),
-        adtReg: mapStrFromEntries(snap.pisAdtReg, listLen(snap.pisAdtReg) * 2 + 16),
-        adtNames: adtNamesVec,
-        ctorToAdt: mapStrFromEntries(snap.pisCtorToAdt, listLen(snap.pisCtorToAdt) * 2 + 16),
-        modeAdtSet: mapStrSetFromList(snap.pisModeAdtSet, listLen(snap.pisModeAdtSet) + 8),
-        taintedTopSet: mapStrSetFromList(snap.pisTaintedTopSet, listLen(snap.pisTaintedTopSet) + 8),
-        globalValSet: mapStrSetFromList(snap.pisGlobalValSet, listLen(snap.pisGlobalValSet) + 8),
-        externSet: mapStrSetFromList(snap.pisExternSet, listLen(snap.pisExternSet) + 8),
-        conceptReg: conceptReg,
-        instanceReg: cell @instsRev,
-        syms: syms,
-        instanceByConcept: instByConcept,
-        conceptMethods: mapStrFromEntries(snap.pisConceptMethods, listLen(snap.pisConceptMethods) * 2 + 8),
+        mutAliasReg: mapNew(),
+        mutAdtReg: mapNew(),
+        mutAdtNames: vecWithCap(0),
+        mutCtorToAdt: mapNew(),
+        mutModeAdtSet: mapNew(),
+        mutTaintedTopSet: mapNew(),
+        mutGlobalValSet: mapNew(),
+        mutExternSet: mapNew(),
+        mutConceptReg: mapNew(),
+        instanceReg: cell Nil,
+        syms: symTableNew(),
+        mutInstanceByConcept: mapNew(),
+        mutConceptMethods: mapNew(),
         warnedDep: mapNew(),
         suppressWarnDep: cell false,
         curMod: cell "",
         curGiven: cell Nil,
         curAnnotVs: cell Nil,
-        defModOwner: mapStrFromEntries(snap.pisDefModOwner, listLen(snap.pisDefModOwner) * 2 + 16),
+        mutDefModOwner: mapNew(),
         scopedCache: mapWithCapacity(64),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
@@ -2816,8 +3110,9 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, Map String Scheme
         lamDepth: cell 0,
         specPauseMaxDepth: cell 0,
         sawConcSink: cell false,
+        frozenCtx: Some(snap.pisCtx),
     };
-    (ctx, baseMap)
+    (ctx, EnvBaseFrozen(snap.pisBase, snap.pisOverlay))
 }
 
 def fillPreludeModes(ty: Type, counter: Cell Int, sharedParamIdxOpt: Option Int): Type = match ty {
@@ -3155,25 +3450,41 @@ pub def unrollTyComp(ty: Type, acc: List Type): (Type, List Type) = match ty {
 
 pub def returnPatErr(sp: Span, msg: String): Result Void String = Err(typeErr(sp, msg))
 
+def peelTransparentNewtypeStepFromOpt(
+    adtOpt: Option AdtInfo,
+    targs: List Type
+): Option (AdtInfo, VariantInfo, List Type, Type, Type) = match adtOpt {
+    Some(ai) if (!ai.isCStruct) -> match ai.variants {
+        Cons(vi, Nil) -> match vi.fieldTypes {
+            Cons(ft, Nil) -> {
+                let sub = buildPairMap(ai.typeParams, targs);
+                Some((ai, vi, targs, ft, applyExplicitSubst(ft, sub)))
+            },
+            _ -> None,
+        },
+        _ -> None,
+    },
+    _ -> None,
+}
+
 pub def peelTransparentNewtypeStep(
     adtReg: Map String AdtInfo,
     ty: Type
 ): Option (AdtInfo, VariantInfo, List Type, Type, Type) = {
     let (headTy, targs) = unrollTyComp(ty, Nil);
     match headTy {
-        TyCon(name) -> match mapGet(adtReg, name) {
-            Some(ai) if (!ai.isCStruct) -> match ai.variants {
-                Cons(vi, Nil) -> match vi.fieldTypes {
-                    Cons(ft, Nil) -> {
-                        let sub = buildPairMap(ai.typeParams, targs);
-                        Some((ai, vi, targs, ft, applyExplicitSubst(ft, sub)))
-                    },
-                    _ -> None,
-                },
-                _ -> None,
-            },
-            _ -> None,
-        },
+        TyCon(name) -> peelTransparentNewtypeStepFromOpt(mapGet(adtReg, name), targs),
+        _ -> None,
+    }
+}
+
+pub def ctxPeelTransparentNewtypeStep(
+    ctx: InferCtx,
+    ty: Type
+): Option (AdtInfo, VariantInfo, List Type, Type, Type) = {
+    let (headTy, targs) = unrollTyComp(ty, Nil);
+    match headTy {
+        TyCon(name) -> peelTransparentNewtypeStepFromOpt(ctxGetAdt(ctx, name), targs),
         _ -> None,
     }
 }
@@ -3189,6 +3500,18 @@ def unwrapTransparentNewtypeRec(adtReg: Map String AdtInfo, ty: Type, visiting: 
 
 pub def unwrapTransparentNewtype(adtReg: Map String AdtInfo, ty: Type): Type =
     unwrapTransparentNewtypeRec(adtReg, ty, Nil)
+
+def ctxUnwrapTransparentNewtypeRec(ctx: InferCtx, ty: Type, visiting: List String): Type = {
+    let tyKey = typeToString(ty);
+    if (listContainsStr(visiting, tyKey)) ty
+    else match ctxPeelTransparentNewtypeStep(ctx, ty) {
+        Some((_, _, _, _, instFt)) -> ctxUnwrapTransparentNewtypeRec(ctx, instFt, Cons(tyKey, visiting)),
+        None -> ty,
+    }
+}
+
+pub def ctxUnwrapTransparentNewtype(ctx: InferCtx, ty: Type): Type =
+    ctxUnwrapTransparentNewtypeRec(ctx, ty, Nil)
 
 pub def findVariantByName(vs: List VariantInfo, cname: String): Option VariantInfo = match vs {
     Nil -> None,

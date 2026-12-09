@@ -2,6 +2,7 @@
 # Regression & adversarial semantics suite for P8.1 Core IR Stream Fusion & Deforestation
 set -eu
 
+CC="${CC:-clang}"
 SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
 SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
 ABS_SIDRA_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
@@ -20,12 +21,38 @@ if [ -z "$PYTHON" ]; then
     fi
 fi
 
+OPT_BIN=""
+if command -v opt >/dev/null 2>&1; then OPT_BIN="opt"
+elif [ -x /opt/homebrew/Cellar/llvm@20/20.1.8/bin/opt ]; then OPT_BIN="/opt/homebrew/Cellar/llvm@20/20.1.8/bin/opt"
+elif [ -x /opt/homebrew/opt/llvm@20/bin/opt ]; then OPT_BIN="/opt/homebrew/opt/llvm@20/bin/opt"
+elif [ -x /usr/local/opt/llvm@20/bin/opt ]; then OPT_BIN="/usr/local/opt/llvm@20/bin/opt"
+fi
+
 UNAME_S="$(uname -s)"
-if [ "$UNAME_S" = "Darwin" ]; then
+UNAME_M="$(uname -m)"
+IS_WIN=0
+HOST_CC_TARGET=""
+HOST_CC_LIBS=""
+HOST_CC_PTHREAD="-pthread"
+if [ "${OS:-}" = "Windows_NT" ] || case "$UNAME_S" in MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
+    IS_WIN=1
+    HOST_CC_LIBS="-lws2_32 -lbcrypt -Wl,/STACK:16777216"
+    HOST_CC_PTHREAD=""
+    EXE_EXT="${EXE_EXT:-.exe}"
+elif [ "$UNAME_S" = "Darwin" ]; then
     export MACOSX_DEPLOYMENT_TARGET=14.0
+    case "$UNAME_M" in
+        arm64|aarch64) HOST_CC_TARGET="-target arm64-apple-macosx14.0" ;;
+        x86_64|amd64)  HOST_CC_TARGET="-target x86_64-apple-macosx14.0" ;;
+    esac
+else
+    HOST_CC_LIBS="-lm -ldl"
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_p8_1_tests.XXXXXX")"
+if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    TMP_DIR="$(cygpath -m "$TMP_DIR")"
+fi
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 # ---------------------------------------------------------------------------
@@ -592,5 +619,62 @@ if command -v node >/dev/null 2>&1; then
     fi
     echo "PASS [p8_1_cross_backend_parity]: Native == JS == WasmGC verified"
 fi
+
+# ---------------------------------------------------------------------------
+# 4. `$fus$` / C `extLink` Symbol Collision Avoidance Regression
+# ---------------------------------------------------------------------------
+mkdir -p "$TMP_DIR/ext_clash"
+cat > "$TMP_DIR/ext_clash/probe.sdr" << 'EOF'
+use std.list.{listMap, listFilter, listLen}
+use std.str.intToStr
+
+def sample(xs: List Int): List Int =
+    listFilter(listMap(xs, x -> x + 1), x -> x > 1)
+
+def main(): Void =
+    printLn(intToStr(listLen(sample([1, 2, 3]))))
+EOF
+"$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/ext_clash/probe.ll" "$TMP_DIR/ext_clash/probe.sdr"
+CLASH_SYM="$("$PYTHON" - "$TMP_DIR/ext_clash/probe.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'^define [^\n]*@"(sample\$fus\$[0-9]+)"\(', ir, re.M)
+assert m, f"expected synthesized sample$fus helper in probed IR"
+print(m.group(1))
+PYEOF
+)"
+"$PYTHON" - "$TMP_DIR/ext_clash/probe.sdr" "$TMP_DIR/ext_clash/clash.sdr" "$TMP_DIR/ext_clash/helper.c" "$CLASH_SYM" << 'PYEOF'
+import sys
+src_path, out_sdr, out_c, link_name = sys.argv[1:5]
+src = open(src_path, encoding="utf-8").read()
+src = src.replace("def main(): Void =", f'extern "{link_name}" def externalValue(): Int\n\ndef main(): Void =')
+src = src.replace("sample([1, 2, 3]))))", "sample([1, 2, 3])) + externalValue()))")
+open(out_sdr, "w", encoding="utf-8").write(src)
+open(out_c, "w", encoding="utf-8").write(
+    f"#include <stdint.h>\nint64_t {link_name}(void) {{ return 39; }}\n"
+)
+PYEOF
+"$CC" $HOST_CC_TARGET -O2 -c "$TMP_DIR/ext_clash/helper.c" -o "$TMP_DIR/ext_clash/helper.o"
+"$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/ext_clash/clash.ll" "$TMP_DIR/ext_clash/clash.sdr"
+if [ -n "$OPT_BIN" ]; then
+    "$OPT_BIN" -passes=verify -disable-output "$TMP_DIR/ext_clash/clash.ll"
+fi
+"$PYTHON" - "$TMP_DIR/ext_clash/clash.ll" "$CLASH_SYM" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+clash_sym = sys.argv[2]
+assert re.search(rf'^declare [^\n]*@"{re.escape(clash_sym)}"\(', ir, re.M), f"missing extern declare for {clash_sym}"
+assert not re.search(rf'^define [^\n]*@"{re.escape(clash_sym)}"\(', ir, re.M), f"fused helper collided with {clash_sym}!"
+assert re.search(r'^define [^\n]*@"sample\$fus\$[0-9]+"\(', ir, re.M), "expected non-colliding sample$fus helper"
+PYEOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/ext_clash/clash.ll" -x none "$TMP_DIR/ext_clash/helper.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS \
+    -o "$TMP_DIR/ext_clash/clash$EXE_EXT"
+CLASH_OUT="$("$TMP_DIR/ext_clash/clash$EXE_EXT")"
+if [ "$CLASH_OUT" != "42" ]; then
+    echo "FAIL [p8_1_extlink_collision]: expected 42, got: $CLASH_OUT" >&2
+    exit 1
+fi
+echo "PASS [p8_1_extlink_collision]: fused helper avoided extLink collision with $CLASH_SYM (output=$CLASH_OUT)"
 
 echo "PASS [p8_1_stream_fusion]: all P8.1 stream fusion & deforestation tests passed"
