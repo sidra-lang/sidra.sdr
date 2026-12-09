@@ -33062,9 +33062,9 @@ def check_run(proj, *args, stats=False):
         env.pop("SIDRA_CACHE_STATS", None)
     return subprocess.run([sidra, "check", *args], cwd=proj, env=env, text=True, capture_output=True)
 
-def assert_parity(proj, label):
-    rw = check_run(proj)
-    rc = check_run(proj, "--no-cache")
+def assert_parity(proj, label, *args):
+    rw = check_run(proj, *args)
+    rc = check_run(proj, "--no-cache", *args)
     if rw.returncode != rc.returncode or rw.stdout != rc.stdout or rw.stderr != rc.stderr:
         raise AssertionError(
             f"[{label}] warm/cold mismatch:\n"
@@ -33239,6 +33239,55 @@ write_mod(pro, "failure", 'pub def broken(): Int = "wrong"')
 rro = assert_parity(pro, "red_order")
 assert rro.returncode != 0 and "Cannot infer struct type for field '.reviewAmount'" in rro.stderr
 assert snap_hashes(pro) == before_ro, "red_order must not clobber cached snapshots"
+
+# (9) dirty_mid_bfs: BFS must enqueue dirty intermediates so downstream transitive dependents (guarded) still reload
+leaf_src = "pub def allowed(x: Int): Bool = x >= 0"
+relay_src = "use leaf.allowed\npub def forwarded(x: Int): Bool = allowed(x)"
+guarded_src = '''use relay.forwarded
+pub verified def guarded(x: Int): Int
+    requires forwarded(x)
+= x'''
+pdm = make_proj("dirty_mid_bfs", {
+    "leaf": leaf_src,
+    "relay": relay_src,
+    "guarded": guarded_src,
+    "side": "pub def marker(): Int = 0",
+    "main": "use guarded.guarded\nuse side.marker\nuse std.str.intToStr\ndef main(): Void = printLn(intToStr(guarded(marker())))",
+})
+assert check_run(pdm).returncode == 0
+before_dm = snap_hashes(pdm)
+write_mod(pdm, "leaf", 'pub def allowed(x: Int): Bool = { printLn("impure"); x >= 0 }\npub def added(): Int = 2')
+write_mod(pdm, "relay", relay_src + "\n// intermediate also dirty")
+rdm = assert_parity(pdm, "dirty_mid_bfs")
+assert rdm.returncode != 0 and "Purity error" in rdm.stderr
+assert snap_hashes(pdm) == before_dm, "dirty_mid_bfs must not overwrite snapshots on failure"
+rdm_json = assert_parity(pdm, "dirty_mid_bfs_json", "--json")
+assert rdm_json.returncode != 0
+
+# (10) unmono_tm_make_cls: nested closure inside uninstantiated polymorphic caller (TmMakeCls)
+worker_cls = '''
+use state.readS
+pub def compute(tag: a, i: Int): Int = {
+    printLn("work");
+    let callback = (j: Int) -> i + j;
+    let selected = if (i >= 0) callback else (j: Int) -> j;
+    selected(i)
+}
+'''
+pu = make_proj("unmono_tm_make_cls", {
+    "state": state_src,
+    "worker": worker_cls,
+    "runner": runner_src.replace("compute(i)", 'compute("tag", i)'),
+    "main": main_src,
+})
+assert check_run(pu).returncode == 0
+write_mod(pu, "worker", worker_cls.replace("i + j", "i + j + 1"))
+ru_ok = assert_parity(pu, "unmono_tm_make_cls_safe")
+assert ru_ok.returncode == 0
+write_mod(pu, "worker", worker_cls.replace("i + j", "i + j + readS(j)"))
+ru_bad = assert_parity(pu, "unmono_tm_make_cls_bad")
+assert ru_bad.returncode != 0 and "Concurrent closure accesses non-Send global" in ru_bad.stderr
+assert_parity(pu, "unmono_tm_make_cls_bad_json", "--json")
 print("PR191_P0_P1_REGRESSIONS_OK")
 PYEOF
 
