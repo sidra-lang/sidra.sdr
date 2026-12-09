@@ -1,0 +1,950 @@
+// Core IR Restricted Compile-Time Function Evaluation (`core.ctfe`)
+//
+// Evaluates strictly immutable, concrete-typed top-level `GlobalValDef` initializers
+// under bounded fuel, call-depth, and output-size budgets, folding them into standard
+// variable-free Core IR constant trees (`TmLit`, `TmTuple`, `TmMakeData`) so Native,
+// JS, and WasmGC all benefit uniformly and Lean 4 `sidra-check` validates unchanged.
+
+use std.control.{forEach, any, all}
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen, listMap}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.str.{intToStr}
+use ast.{
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
+    Scheme, ScmMono, schemeBody, typeToString, listContainsStr, Span,
+    Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    UnOp, UnNot, UnNeg, UnBitNot,
+    VarDecl, Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct
+}
+use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
+use infer.unify.{findVariantByName}
+use codegen.ir.{parseSimdType}
+use core.{
+    TaggedTerm, MkTerm, CoreArm, Term,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
+    TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
+    TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    FunDef, GlobalValDef, MkGlobalValDef, ExternDef,
+    adtHeadAndArgs, isTypeConcrete, isShadowedBuiltin
+}
+
+def gCtfeGlobalsFolded: Cell Int = cell 0
+
+pub def takeCtfeGlobalsFoldedCount(): Int = {
+    let n = @gCtfeGlobalsFolded;
+    gCtfeGlobalsFolded <- 0;
+    n
+}
+
+// ============================================================================
+// Strict Immutability & Type Eligibility Checks
+// ============================================================================
+
+def isCtfeImmutablePrim(name: String): Bool =
+    name == "Int" || name == "Int32" || name == "Int64"
+    || name == "Float" || name == "Float32"
+    || name == "Bool" || name == "Char" || name == "String" || name == "Void"
+
+def isCtfeForbiddenTyCon(name: String): Bool =
+    name == "Cell" || name == "MutArray"
+    || name == "Ptr" || name == "ScopedPtr"
+    || name == "$Scoped" || name == "$Local" || name == "$Shared"
+    || name == "ForeignPtr" || name == "AtomicInt"
+    || name == "MVar" || name == "Chan" || name == "Actor" || name == "Task"
+    || name == "GCHandle" || name == "CFnPtr" || name == "CArray"
+
+def typeBlocksCtfe(ty: Type): Bool = match ty {
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyArr(_, _, _) -> true,
+    TyVoid -> false,
+    TyCon(n) -> isCtfeForbiddenTyCon(n),
+    TyTuple(es) -> any(es, typeBlocksCtfe),
+    TyComp(b, a) -> typeBlocksCtfe(b) || typeBlocksCtfe(a),
+}
+
+def isCtfeImmutableTypeRec(
+    adtReg: Map String AdtInfo,
+    cache: Map String Bool,
+    ty: Type,
+    visited: List String,
+    depth: Int
+): Bool =
+    if (depth > 32 || typeBlocksCtfe(ty)) false
+    else match ty {
+        TyVoid -> true,
+        TyTuple(es) -> all(es, e -> isCtfeImmutableTypeRec(adtReg, cache, e, visited, depth + 1)),
+        TyCon(n) ->
+            if (isCtfeImmutablePrim(n)) true
+            else match mapGet(adtReg, n) {
+                None -> false,
+                Some(ainfo) ->
+                    if (ainfo.isCStruct) false
+                    else if (listContainsStr(visited, n)) true
+                    else {
+                        let nextVis = Cons(n, visited);
+                        all(ainfo.variants, (vi: VariantInfo) ->
+                            all(vi.fieldTypes, ft -> isCtfeImmutableTypeRec(adtReg, cache, ft, nextVis, depth + 1))
+                        )
+                    },
+            },
+        TyComp(_, _) -> {
+            let (hOpt, targs) = adtHeadAndArgs(ty);
+            match hOpt {
+                Some("Simd") -> match parseSimdType(ty) {
+                    Some(_) -> true,
+                    None -> false,
+                },
+                Some("ImmArray") ->
+                    all(targs, ta -> isCtfeImmutableTypeRec(adtReg, cache, ta, visited, depth + 1)),
+                Some(adtNm) ->
+                    if (isCtfeForbiddenTyCon(adtNm)) false
+                    else if (!all(targs, ta -> isCtfeImmutableTypeRec(adtReg, cache, ta, visited, depth + 1))) false
+                    else match mapGet(adtReg, adtNm) {
+                        None -> false,
+                        Some(ainfo) ->
+                            if (ainfo.isCStruct || listLen(targs) != listLen(ainfo.typeParams)) false
+                            else {
+                                let key = typeToString(ty);
+                                if (listContainsStr(visited, key)) true
+                                else {
+                                    let sub = buildPairMap(ainfo.typeParams, targs);
+                                    let nextVis = Cons(key, visited);
+                                    all(ainfo.variants, (vi: VariantInfo) ->
+                                        all(vi.fieldTypes, ft ->
+                                            isCtfeImmutableTypeRec(adtReg, cache, applyExplicitSubst(ft, sub), nextVis, depth + 1)
+                                        )
+                                    )
+                                }
+                            },
+                    },
+                None -> false,
+            }
+        },
+        _ -> false,
+    }
+
+def isCtfeEligibleType(adtReg: Map String AdtInfo, cache: Map String Bool, ty: Type): Bool =
+    if (!isTypeConcrete(ty)) false
+    else {
+        let key = typeToString(ty);
+        match mapGet(cache, key) {
+            Some(b) -> b,
+            None -> {
+                let res = isCtfeImmutableTypeRec(adtReg, cache, ty, Nil, 0);
+                mapInsert(cache, key, res);
+                res
+            },
+        }
+    }
+
+// ============================================================================
+// CTFE Runtime Value Domain & Evaluator Context
+// ============================================================================
+
+data CtfeVal {
+    CvLit(Lit, Type),
+    CvTuple(List CtfeVal, Type),
+    CvData(String, Int, List CtfeVal, List Type, List Type, Type),
+}
+
+data CtfeCtx {
+    CtfeCtx {
+        ctFns: Map String FunDef,
+        ctExterns: Map String ExternDef,
+        ctAdtReg: Map String AdtInfo,
+        ctTyCache: Map String Bool,
+        ctFoldedGlobals: Map String CtfeVal,
+        ctStrCmpPure: Bool,
+        ctFuel: Cell Int,
+    },
+}
+
+def ctfeMaxFuel(): Int = 2048
+def ctfeMaxDepth(): Int = 32
+def ctfeMaxNodes(): Int = 512
+def ctfeMaxStrBytes(): Int = 16384
+def ctfeMaxTotalStrBytes(): Int = 65536
+
+def consumeFuel(ctx: CtfeCtx): Bool = {
+    let f = @ctx.ctFuel;
+    if (f <= 0) false
+    else {
+        ctx.ctFuel <- f - 1;
+        true
+    }
+}
+
+def isTermAlreadyConstTree(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(_) -> true,
+    TmTuple(es) -> all(es, isTermAlreadyConstTree),
+    TmMakeData(_, _, fs, _, _) -> all(fs, isTermAlreadyConstTree),
+    _ -> false,
+}
+
+// ============================================================================
+// Exact Literal, Unary & Binary Evaluation
+// ============================================================================
+
+def wrapI32(n: Int): Int = i32ToInt(intToI32(n))
+def ctfeInt64Min(): Int64 = (-9223372036854775807i64) - 1i64
+def ctfeInt32Min(): Int = -2147483648
+
+def isFiniteF64(x: Float): Bool = (x - x) == 0.0
+def isFiniteNonZeroF64(x: Float): Bool = isFiniteF64(x) && x != 0.0
+def isFiniteF32(x: Float32): Bool = (x - x) == 0.0f32
+def isFiniteNonZeroF32(x: Float32): Bool = isFiniteF32(x) && x != 0.0f32
+
+def compareStrBytes(a: String, b: String): Int = {
+    let la = strLen(a);
+    let lb = strLen(b);
+    let m = if (la < lb) la else lb;
+    let i = cell 0;
+    let cmp = cell 0;
+    while (@i < m && @cmp == 0) {
+        let ba = strByteAt(a, @i);
+        let bb = strByteAt(b, @i);
+        if (ba < bb) cmp <- -1
+        else if (ba > bb) cmp <- 1;
+        i <- @i + 1
+    };
+    if (@cmp != 0) @cmp
+    else if (la < lb) -1
+    else if (la > lb) 1
+    else 0
+}
+
+def extractInt64Val(v: CtfeVal): Option (Int64, Bool) = match v {
+    CvLit(LitInt(n), ty) -> match ty {
+        TyCon("Int64") -> Some((n, true)),
+        _ -> Some((n, false)),
+    },
+    CvLit(LitInt64(n), _) -> Some((n, true)),
+    CvLit(LitPendingInt(_, n, _), ty) -> match ty {
+        TyCon("Int64") -> Some((n, true)),
+        _ -> Some((n, false)),
+    },
+    _ -> None,
+}
+
+def extractShiftAmt(v: CtfeVal): Option Int = match v {
+    CvLit(LitInt(n), _) -> Some(n),
+    CvLit(LitInt64(n), _) -> Some(n),
+    CvLit(LitPendingInt(_, n, _), _) -> Some(n),
+    CvLit(LitInt32(n), _) -> Some(wrapI32(n)),
+    _ -> None,
+}
+
+def makeInt64LitVal(n: Int64, isExplicitI64: Bool, resTy: Type): CtfeVal =
+    if (isExplicitI64 || match resTy { TyCon("Int64") -> true, _ -> false })
+        CvLit(LitInt64(n), resTy)
+    else
+        CvLit(LitInt(n), resTy)
+
+def evalCtfeLit(lit: Lit, ty: Type): Option CtfeVal = match lit {
+    LitInt(n) -> Some(CvLit(LitInt(n), ty)),
+    LitInt64(n) -> Some(CvLit(LitInt64(n), ty)),
+    LitPendingInt(_, n, _) -> match ty {
+        TyCon("Int64") -> Some(CvLit(LitInt64(n), ty)),
+        TyCon("Int32") -> Some(CvLit(LitInt32(wrapI32(n)), ty)),
+        _ -> Some(CvLit(LitInt(n), ty)),
+    },
+    LitInt32(n) -> Some(CvLit(LitInt32(wrapI32(n)), ty)),
+    LitFloat(f) -> Some(CvLit(LitFloat(f), ty)),
+    LitFloat32(f) -> Some(CvLit(LitFloat32(f), ty)),
+    LitChar(c) -> Some(CvLit(LitChar(c & 255), ty)),
+    LitStr(s) -> if (strLen(s) <= ctfeMaxStrBytes()) Some(CvLit(LitStr(s), ty)) else None,
+    LitBool(b) -> Some(CvLit(LitBool(b), ty)),
+    LitUnit -> Some(CvLit(LitUnit, ty)),
+}
+
+def evalCtfeUn(op: UnOp, v: CtfeVal, resTy: Type): Option CtfeVal = match (op, v) {
+    (UnNot, CvLit(LitBool(b), _)) -> Some(CvLit(LitBool(!b), resTy)),
+    (UnNeg, CvLit(LitInt32(n), _)) -> Some(CvLit(LitInt32(wrapI32(0 - n)), resTy)),
+    (UnBitNot, CvLit(LitInt32(n), _)) -> Some(CvLit(LitInt32(wrapI32(n ^ (-1))), resTy)),
+    (UnNeg, CvLit(LitFloat(f), _)) ->
+        if (isFiniteNonZeroF64(f)) Some(CvLit(LitFloat(0.0 - f), resTy)) else None,
+    (UnNeg, CvLit(LitFloat32(f), _)) ->
+        if (isFiniteNonZeroF32(f)) Some(CvLit(LitFloat32(0.0f32 - f), resTy)) else None,
+    (UnNeg, _) -> match extractInt64Val(v) {
+        Some((n, isI64)) -> Some(makeInt64LitVal(0i64 - n, isI64, resTy)),
+        None -> None,
+    },
+    (UnBitNot, _) -> match extractInt64Val(v) {
+        Some((n, isI64)) -> Some(makeInt64LitVal(n ^ (-1i64), isI64, resTy)),
+        None -> None,
+    },
+    _ -> None,
+}
+
+def evalCtfeInt64Bin(op: BinOp, a: Int64, b: Int64, isI64: Bool, resTy: Type): Option CtfeVal = match op {
+    OpAdd -> Some(makeInt64LitVal(a + b, isI64, resTy)),
+    OpSub -> Some(makeInt64LitVal(a - b, isI64, resTy)),
+    OpMul -> Some(makeInt64LitVal(a * b, isI64, resTy)),
+    OpDiv ->
+        if (b == 0i64 || (a == ctfeInt64Min() && b == -1i64)) None
+        else Some(makeInt64LitVal(a / b, isI64, resTy)),
+    OpRem ->
+        if (b == 0i64 || (a == ctfeInt64Min() && b == -1i64)) None
+        else Some(makeInt64LitVal(a % b, isI64, resTy)),
+    OpBitAnd -> Some(makeInt64LitVal(a & b, isI64, resTy)),
+    OpBitOr -> Some(makeInt64LitVal(a | b, isI64, resTy)),
+    OpBitXor -> Some(makeInt64LitVal(a ^ b, isI64, resTy)),
+    OpEq -> Some(CvLit(LitBool(a == b), resTy)),
+    OpNe -> Some(CvLit(LitBool(a != b), resTy)),
+    OpLt -> Some(CvLit(LitBool(a < b), resTy)),
+    OpLe -> Some(CvLit(LitBool(a <= b), resTy)),
+    OpGt -> Some(CvLit(LitBool(a > b), resTy)),
+    OpGe -> Some(CvLit(LitBool(a >= b), resTy)),
+    _ -> None,
+}
+
+def evalCtfeInt32Bin(op: BinOp, a0: Int, b0: Int, resTy: Type): Option CtfeVal = {
+    let a = wrapI32(a0);
+    let b = wrapI32(b0);
+    match op {
+        OpAdd -> Some(CvLit(LitInt32(wrapI32(a + b)), resTy)),
+        OpSub -> Some(CvLit(LitInt32(wrapI32(a - b)), resTy)),
+        OpMul -> Some(CvLit(LitInt32(wrapI32(a * b)), resTy)),
+        OpDiv ->
+            if (b == 0 || (a == ctfeInt32Min() && b == -1)) None
+            else Some(CvLit(LitInt32(wrapI32(a / b)), resTy)),
+        OpRem ->
+            if (b == 0 || (a == ctfeInt32Min() && b == -1)) None
+            else Some(CvLit(LitInt32(wrapI32(a % b)), resTy)),
+        OpBitAnd -> Some(CvLit(LitInt32(wrapI32(a & b)), resTy)),
+        OpBitOr -> Some(CvLit(LitInt32(wrapI32(a | b)), resTy)),
+        OpBitXor -> Some(CvLit(LitInt32(wrapI32(a ^ b)), resTy)),
+        OpEq -> Some(CvLit(LitBool(a == b), resTy)),
+        OpNe -> Some(CvLit(LitBool(a != b), resTy)),
+        OpLt -> Some(CvLit(LitBool(a < b), resTy)),
+        OpLe -> Some(CvLit(LitBool(a <= b), resTy)),
+        OpGt -> Some(CvLit(LitBool(a > b), resTy)),
+        OpGe -> Some(CvLit(LitBool(a >= b), resTy)),
+        _ -> None,
+    }
+}
+
+def evalCtfeShiftBin(op: BinOp, lv: CtfeVal, rv: CtfeVal, resTy: Type): Option CtfeVal =
+    match extractShiftAmt(rv) {
+        None -> None,
+        Some(rawAmt) -> match lv {
+            CvLit(LitInt32(a0), _) -> {
+                let a = wrapI32(a0);
+                let cnt = rawAmt & 31;
+                match op {
+                    OpShl -> Some(CvLit(LitInt32(wrapI32(a << cnt)), resTy)),
+                    OpShr -> Some(CvLit(LitInt32(wrapI32(a >> cnt)), resTy)),
+                    OpUshr -> Some(CvLit(LitInt32(wrapI32((a & 4294967295) >>> cnt)), resTy)),
+                    _ -> None,
+                }
+            },
+            _ -> match extractInt64Val(lv) {
+                Some((a, isI64)) -> {
+                    let cnt = rawAmt & 63;
+                    match op {
+                        OpShl -> Some(makeInt64LitVal(a << cnt, isI64, resTy)),
+                        OpShr -> Some(makeInt64LitVal(a >> cnt, isI64, resTy)),
+                        OpUshr -> Some(makeInt64LitVal(a >>> cnt, isI64, resTy)),
+                        _ -> None,
+                    }
+                },
+                None -> None,
+            },
+        },
+    }
+
+def evalCtfeFloat64Bin(op: BinOp, a: Float, b: Float, resTy: Type): Option CtfeVal =
+    if (!isFiniteF64(a) || !isFiniteF64(b)) None
+    else match op {
+        OpEq -> Some(CvLit(LitBool(a == b), resTy)),
+        OpNe -> Some(CvLit(LitBool(a != b), resTy)),
+        OpLt -> Some(CvLit(LitBool(a < b), resTy)),
+        OpLe -> Some(CvLit(LitBool(a <= b), resTy)),
+        OpGt -> Some(CvLit(LitBool(a > b), resTy)),
+        OpGe -> Some(CvLit(LitBool(a >= b), resTy)),
+        OpAdd -> {
+            let r = a + b;
+            if (isFiniteNonZeroF64(r)) Some(CvLit(LitFloat(r), resTy)) else None
+        },
+        OpSub -> {
+            let r = a - b;
+            if (isFiniteNonZeroF64(r)) Some(CvLit(LitFloat(r), resTy)) else None
+        },
+        OpMul -> {
+            let r = a * b;
+            if (isFiniteNonZeroF64(r)) Some(CvLit(LitFloat(r), resTy)) else None
+        },
+        OpDiv ->
+            if (b == 0.0) None
+            else {
+                let r = a / b;
+                if (isFiniteNonZeroF64(r)) Some(CvLit(LitFloat(r), resTy)) else None
+            },
+        _ -> None,
+    }
+
+def evalCtfeFloat32Bin(op: BinOp, a: Float32, b: Float32, resTy: Type): Option CtfeVal =
+    if (!isFiniteF32(a) || !isFiniteF32(b)) None
+    else match op {
+        OpEq -> Some(CvLit(LitBool(a == b), resTy)),
+        OpNe -> Some(CvLit(LitBool(a != b), resTy)),
+        OpLt -> Some(CvLit(LitBool(a < b), resTy)),
+        OpLe -> Some(CvLit(LitBool(a <= b), resTy)),
+        OpGt -> Some(CvLit(LitBool(a > b), resTy)),
+        OpGe -> Some(CvLit(LitBool(a >= b), resTy)),
+        OpAdd -> {
+            let r = a + b;
+            if (isFiniteNonZeroF32(r)) Some(CvLit(LitFloat32(r), resTy)) else None
+        },
+        OpSub -> {
+            let r = a - b;
+            if (isFiniteNonZeroF32(r)) Some(CvLit(LitFloat32(r), resTy)) else None
+        },
+        OpMul -> {
+            let r = a * b;
+            if (isFiniteNonZeroF32(r)) Some(CvLit(LitFloat32(r), resTy)) else None
+        },
+        OpDiv ->
+            if (b == 0.0f32) None
+            else {
+                let r = a / b;
+                if (isFiniteNonZeroF32(r)) Some(CvLit(LitFloat32(r), resTy)) else None
+            },
+        _ -> None,
+    }
+
+def evalCtfeBin(ctx: CtfeCtx, op: BinOp, lv: CtfeVal, rv: CtfeVal, resTy: Type): Option CtfeVal =
+    match op {
+        OpShl -> evalCtfeShiftBin(op, lv, rv, resTy),
+        OpShr -> evalCtfeShiftBin(op, lv, rv, resTy),
+        OpUshr -> evalCtfeShiftBin(op, lv, rv, resTy),
+        _ -> match (lv, rv) {
+            (CvLit(LitInt32(a), _), CvLit(LitInt32(b), _)) -> evalCtfeInt32Bin(op, a, b, resTy),
+            (CvLit(LitBool(a), _), CvLit(LitBool(b), _)) -> match op {
+                OpEq -> Some(CvLit(LitBool(a == b), resTy)),
+                OpNe -> Some(CvLit(LitBool(a != b), resTy)),
+                OpAnd -> Some(CvLit(LitBool(a && b), resTy)),
+                OpOr -> Some(CvLit(LitBool(a || b), resTy)),
+                OpBitAnd -> Some(CvLit(LitBool(a && b), resTy)),
+                OpBitOr -> Some(CvLit(LitBool(a || b), resTy)),
+                OpBitXor -> Some(CvLit(LitBool(a != b), resTy)),
+                _ -> None,
+            },
+            (CvLit(LitChar(a0), _), CvLit(LitChar(b0), _)) -> {
+                let a = a0 & 255;
+                let b = b0 & 255;
+                match op {
+                    OpEq -> Some(CvLit(LitBool(a == b), resTy)),
+                    OpNe -> Some(CvLit(LitBool(a != b), resTy)),
+                    OpLt -> Some(CvLit(LitBool(a < b), resTy)),
+                    OpLe -> Some(CvLit(LitBool(a <= b), resTy)),
+                    OpGt -> Some(CvLit(LitBool(a > b), resTy)),
+                    OpGe -> Some(CvLit(LitBool(a >= b), resTy)),
+                    _ -> None,
+                }
+            },
+            (CvLit(LitStr(sa), _), CvLit(LitStr(sb), _)) -> match op {
+                OpAdd ->
+                    if (strLen(sa) + strLen(sb) <= ctfeMaxStrBytes()) Some(CvLit(LitStr(sa + sb), resTy))
+                    else None,
+                OpEq -> if (ctx.ctStrCmpPure) Some(CvLit(LitBool(sa == sb), resTy)) else None,
+                OpNe -> if (ctx.ctStrCmpPure) Some(CvLit(LitBool(sa != sb), resTy)) else None,
+                OpLt -> if (ctx.ctStrCmpPure) Some(CvLit(LitBool(compareStrBytes(sa, sb) < 0), resTy)) else None,
+                OpLe -> if (ctx.ctStrCmpPure) Some(CvLit(LitBool(compareStrBytes(sa, sb) <= 0), resTy)) else None,
+                OpGt -> if (ctx.ctStrCmpPure) Some(CvLit(LitBool(compareStrBytes(sa, sb) > 0), resTy)) else None,
+                OpGe -> if (ctx.ctStrCmpPure) Some(CvLit(LitBool(compareStrBytes(sa, sb) >= 0), resTy)) else None,
+                _ -> None,
+            },
+            (CvLit(LitFloat(a), _), CvLit(LitFloat(b), _)) -> evalCtfeFloat64Bin(op, a, b, resTy),
+            (CvLit(LitFloat32(a), _), CvLit(LitFloat32(b), _)) -> evalCtfeFloat32Bin(op, a, b, resTy),
+            _ -> match (extractInt64Val(lv), extractInt64Val(rv)) {
+                (Some((a, isI64A)), Some((b, isI64B))) -> evalCtfeInt64Bin(op, a, b, isI64A || isI64B, resTy),
+                _ -> None,
+            },
+        },
+    }
+
+// ============================================================================
+// Pattern Matching & Pure Builtin Evaluation
+// ============================================================================
+
+data CtfePatRes {
+    CpMatch(List (String, CtfeVal)),
+    CpNoMatch,
+    CpAbort,
+}
+
+def patHasStrLitCtfe(pat: Pattern): Bool = match pat {
+    PatLit(LitStr(_)) -> true,
+    PatTuple(ps) -> any(ps, patHasStrLitCtfe),
+    PatCtor(_, ps) -> any(ps, patHasStrLitCtfe),
+    PatStruct(_, fs) -> any(fs, entry -> { let (_, sub, _, _) = entry; patHasStrLitCtfe(sub) }),
+    _ -> false,
+}
+
+def matchCtfeLit(lit: Lit, v: CtfeVal): Option Bool = match (lit, v) {
+    (LitUnit, CvLit(LitUnit, _)) -> Some(true),
+    (LitBool(a), CvLit(LitBool(b), _)) -> Some(a == b),
+    (LitChar(a), CvLit(LitChar(b), _)) -> Some((a & 255) == (b & 255)),
+    (LitStr(a), CvLit(LitStr(b), _)) -> Some(a == b),
+    (LitInt32(a), CvLit(LitInt32(b), _)) -> Some(wrapI32(a) == wrapI32(b)),
+    (LitFloat(a), CvLit(LitFloat(b), _)) ->
+        if (isFiniteF64(a) && isFiniteF64(b)) Some(a == b) else None,
+    (LitFloat32(a), CvLit(LitFloat32(b), _)) ->
+        if (isFiniteF32(a) && isFiniteF32(b)) Some(a == b) else None,
+    (LitInt(a), _) -> match extractInt64Val(v) { Some((b, _)) -> Some(a == b), None -> None },
+    (LitInt64(a), _) -> match extractInt64Val(v) { Some((b, _)) -> Some(a == b), None -> None },
+    (LitPendingInt(_, a, _), _) -> match extractInt64Val(v) { Some((b, _)) -> Some(a == b), None -> None },
+    _ -> None,
+}
+
+def matchCtfePatList(
+    ctx: CtfeCtx,
+    pats: List Pattern,
+    vals: List CtfeVal,
+    env: List (String, CtfeVal)
+): CtfePatRes = match (pats, vals) {
+    (Nil, Nil) -> CpMatch(env),
+    (Cons(p, rp), Cons(v, rv)) -> match matchCtfePattern(ctx, p, v, env) {
+        CpMatch(env2) -> matchCtfePatList(ctx, rp, rv, env2),
+        other -> other,
+    },
+    _ -> CpAbort,
+}
+
+def matchCtfePattern(
+    ctx: CtfeCtx,
+    pat: Pattern,
+    v: CtfeVal,
+    env: List (String, CtfeVal)
+): CtfePatRes = match pat {
+    PatWild -> CpMatch(env),
+    PatVar(vn, _) -> CpMatch(Cons((vn, v), env)),
+    PatLit(lit) -> match matchCtfeLit(lit, v) {
+        Some(true) -> CpMatch(env),
+        Some(false) -> CpNoMatch,
+        None -> CpAbort,
+    },
+    PatTuple(subPats) -> match v {
+        CvTuple(elems, _) -> matchCtfePatList(ctx, subPats, elems, env),
+        _ -> CpAbort,
+    },
+    PatCtor(ctorName, subPats) -> match v {
+        CvData(adtName, tag, fieldVals, _, _, _) -> match mapGet(ctx.ctAdtReg, adtName) {
+            None -> CpAbort,
+            Some(ainfo) -> match findVariantByName(ainfo.variants, ctorName) {
+                None -> CpAbort,
+                Some(vinfo) ->
+                    if (vinfo.tag != tag) CpNoMatch
+                    else if (listLen(subPats) != listLen(fieldVals)) CpAbort
+                    else matchCtfePatList(ctx, subPats, fieldVals, env),
+            },
+        },
+        _ -> CpAbort,
+    },
+    PatStruct(_, _) -> CpAbort,
+}
+
+def evalCtfeBuiltin(name: String, argVals: List CtfeVal, resTy: Type): Option CtfeVal =
+    if (name == "strLen") {
+        match argVals {
+            Cons(CvLit(LitStr(s), _), Nil) -> Some(CvLit(LitInt(strLen(s)), resTy)),
+            _ -> None,
+        }
+    } else if (name == "strConcat") {
+        match argVals {
+            Cons(CvLit(LitStr(a), _), Cons(CvLit(LitStr(b), _), Nil)) ->
+                if (strLen(a) + strLen(b) <= ctfeMaxStrBytes()) Some(CvLit(LitStr(a + b), resTy))
+                else None,
+            _ -> None,
+        }
+    } else if (name == "strByteAt") {
+        match argVals {
+            Cons(CvLit(LitStr(s), _), Cons(idxV, Nil)) -> match extractInt64Val(idxV) {
+                Some((idx, _)) ->
+                    if (idx >= 0 && idx < strLen(s)) Some(CvLit(LitInt(strByteAt(s, idx)), resTy))
+                    else None,
+                None -> None,
+            },
+            _ -> None,
+        }
+    } else if (name == "strSlice") {
+        match argVals {
+            Cons(CvLit(LitStr(s), _), Cons(stV, Cons(enV, Nil))) ->
+                match (extractInt64Val(stV), extractInt64Val(enV)) {
+                    (Some((st, _)), Some((en, _))) -> {
+                        let sl = strLen(s);
+                        if (st >= 0 && st <= en && en <= sl && (en - st) <= ctfeMaxStrBytes())
+                            Some(CvLit(LitStr(strSlice(s, st, en)), resTy))
+                        else None
+                    },
+                    _ -> None,
+                },
+            _ -> None,
+        }
+    } else if (name == "charToInt") {
+        match argVals {
+            Cons(CvLit(LitChar(c), _), Nil) -> Some(CvLit(LitInt(c & 255), resTy)),
+            _ -> None,
+        }
+    } else if (name == "intToChar") {
+        match argVals {
+            Cons(v, Nil) -> match extractInt64Val(v) {
+                Some((n, _)) -> Some(CvLit(LitChar(n & 255), resTy)),
+                None -> None,
+            },
+            _ -> None,
+        }
+    } else if (name == "intToI32" || name == "i64ToI32") {
+        match argVals {
+            Cons(v, Nil) -> match extractInt64Val(v) {
+                Some((n, _)) -> Some(CvLit(LitInt32(wrapI32(n)), resTy)),
+                None -> None,
+            },
+            _ -> None,
+        }
+    } else if (name == "i32ToInt") {
+        match argVals {
+            Cons(CvLit(LitInt32(n), _), Nil) -> Some(CvLit(LitInt(wrapI32(n)), resTy)),
+            _ -> None,
+        }
+    } else if (name == "i32ToI64") {
+        match argVals {
+            Cons(CvLit(LitInt32(n), _), Nil) -> Some(CvLit(LitInt64(wrapI32(n)), resTy)),
+            _ -> None,
+        }
+    } else if (name == "intToI64") {
+        match argVals {
+            Cons(v, Nil) -> match extractInt64Val(v) {
+                Some((n, _)) -> Some(CvLit(LitInt64(n), resTy)),
+                None -> None,
+            },
+            _ -> None,
+        }
+    } else if (name == "i64ToInt") {
+        match argVals {
+            Cons(v, Nil) -> match extractInt64Val(v) {
+                Some((n, _)) -> Some(CvLit(LitInt(n), resTy)),
+                None -> None,
+            },
+            _ -> None,
+        }
+    } else None
+
+// ============================================================================
+// Core Term Evaluator
+// ============================================================================
+
+def lookupLocalEnv(env: List (String, CtfeVal), name: String): Option CtfeVal = match env {
+    Nil -> None,
+    Cons((k, v), rest) -> if (k == name) Some(v) else lookupLocalEnv(rest, name),
+}
+
+def evalCtfeTermList(
+    ctx: CtfeCtx,
+    terms: List TaggedTerm,
+    env: List (String, CtfeVal),
+    depth: Int
+): Option (List CtfeVal) = {
+    let cur = cell terms;
+    let rev: Cell (List CtfeVal) = cell Nil;
+    let ok = cell true;
+    while (@ok && match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(t, rest) -> {
+                cur <- rest;
+                match evalCtfeTerm(ctx, t, env, depth) {
+                    Some(v) -> rev <- Cons(v, @rev),
+                    None -> ok <- false,
+                }
+            },
+            Nil -> (),
+        }
+    };
+    if (@ok) Some(listRev(@rev)) else None
+}
+
+def bindCtfeParams(
+    params: List VarDecl,
+    argVals: List CtfeVal,
+    acc: List (String, CtfeVal)
+): Option (List (String, CtfeVal)) = match (params, argVals) {
+    (Nil, Nil) -> Some(acc),
+    (Cons(p, rp), Cons(v, rv)) -> bindCtfeParams(rp, rv, Cons((p.vname, v), acc)),
+    _ -> None,
+}
+
+def evalCtfeArms(
+    ctx: CtfeCtx,
+    arms: List CoreArm,
+    sv: CtfeVal,
+    env: List (String, CtfeVal),
+    depth: Int
+): Option CtfeVal = match arms {
+    Nil -> None,
+    Cons(arm, rest) -> match matchCtfePattern(ctx, arm.caPat, sv, env) {
+        CpAbort -> None,
+        CpNoMatch -> evalCtfeArms(ctx, rest, sv, env, depth),
+        CpMatch(armEnv) -> match arm.caGuard {
+            None -> evalCtfeTerm(ctx, arm.caBody, armEnv, depth),
+            Some(gTm) -> match evalCtfeTerm(ctx, gTm, armEnv, depth) {
+                Some(CvLit(LitBool(true), _)) -> evalCtfeTerm(ctx, arm.caBody, armEnv, depth),
+                Some(CvLit(LitBool(false), _)) -> evalCtfeArms(ctx, rest, sv, env, depth),
+                _ -> None,
+            },
+        },
+    },
+}
+
+def termNeedsCtfeFuel(node: Term): Bool = match node {
+    TmLit(_) -> false,
+    TmVar(_) -> false,
+    TmGlobalVar(_) -> false,
+    TmBin(_, _, _) -> false,
+    TmUn(_, _) -> false,
+    _ -> true,
+}
+
+def evalCtfeTerm(
+    ctx: CtfeCtx,
+    tm: TaggedTerm,
+    env: List (String, CtfeVal),
+    depth: Int
+): Option CtfeVal =
+    if (termNeedsCtfeFuel(tm.tnode) && !consumeFuel(ctx)) None
+    else {
+        let resTy = schemeBody(tm.tscm);
+        if (!isCtfeEligibleType(ctx.ctAdtReg, ctx.ctTyCache, resTy)) None
+        else match tm.tnode {
+            TmLit(lit) -> evalCtfeLit(lit, resTy),
+
+            TmVar(vn) -> lookupLocalEnv(env, vn),
+
+            TmGlobalVar(gn) -> mapGet(ctx.ctFoldedGlobals, gn),
+
+            TmTuple(elems) -> match evalCtfeTermList(ctx, elems, env, depth) {
+                Some(vs) -> Some(CvTuple(vs, resTy)),
+                None -> None,
+            },
+
+            TmMakeData(adtName, tag, fields, fieldTys, typeArgs) ->
+                if (listLen(fields) != listLen(fieldTys)
+                    || !all(fieldTys, ft -> isCtfeEligibleType(ctx.ctAdtReg, ctx.ctTyCache, ft))
+                    || !all(typeArgs, ta -> isTypeConcrete(ta))) None
+                else match evalCtfeTermList(ctx, fields, env, depth) {
+                    Some(fvs) -> Some(CvData(adtName, tag, fvs, fieldTys, typeArgs, resTy)),
+                    None -> None,
+                },
+
+            TmGetTag(inner) -> match evalCtfeTerm(ctx, inner, env, depth) {
+                Some(CvData(_, tag, _, _, _, _)) -> match resTy {
+                    TyCon("Int") -> Some(CvLit(LitInt(tag), resTy)),
+                    TyCon("Int64") -> Some(CvLit(LitInt64(tag), resTy)),
+                    _ -> Some(CvLit(LitInt32(wrapI32(tag)), resTy)),
+                },
+                _ -> None,
+            },
+
+            TmBlock(items) -> match items {
+                Nil -> Some(CvLit(LitUnit, resTy)),
+                _ -> {
+                    let cur = cell items;
+                    let lastVal: Cell (Option CtfeVal) = cell None;
+                    let ok = cell true;
+                    while (@ok && match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(it, rest) -> {
+                                cur <- rest;
+                                match evalCtfeTerm(ctx, it, env, depth) {
+                                    Some(v) -> lastVal <- Some(v),
+                                    None -> ok <- false,
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    if (@ok) @lastVal else None
+                },
+            },
+
+            TmLet(vd, valTm, bodyTm) ->
+                if (!isCtfeEligibleType(ctx.ctAdtReg, ctx.ctTyCache, schemeBody(vd.vscm))) None
+                else match evalCtfeTerm(ctx, valTm, env, depth) {
+                    Some(v) -> evalCtfeTerm(ctx, bodyTm, Cons((vd.vname, v), env), depth),
+                    None -> None,
+                },
+
+            TmIf(cTm, tTm, eTm) -> match evalCtfeTerm(ctx, cTm, env, depth) {
+                Some(CvLit(LitBool(true), _)) -> evalCtfeTerm(ctx, tTm, env, depth),
+                Some(CvLit(LitBool(false), _)) -> evalCtfeTerm(ctx, eTm, env, depth),
+                _ -> None,
+            },
+
+            TmUn(op, operand) -> match evalCtfeTerm(ctx, operand, env, depth) {
+                Some(v) -> evalCtfeUn(op, v, resTy),
+                None -> None,
+            },
+
+            TmBin(OpAnd, lTm, rTm) -> match evalCtfeTerm(ctx, lTm, env, depth) {
+                Some(CvLit(LitBool(false), _)) -> Some(CvLit(LitBool(false), resTy)),
+                Some(CvLit(LitBool(true), _)) -> match evalCtfeTerm(ctx, rTm, env, depth) {
+                    Some(CvLit(LitBool(rb), _)) -> Some(CvLit(LitBool(rb), resTy)),
+                    _ -> None,
+                },
+                _ -> None,
+            },
+
+            TmBin(OpOr, lTm, rTm) -> match evalCtfeTerm(ctx, lTm, env, depth) {
+                Some(CvLit(LitBool(true), _)) -> Some(CvLit(LitBool(true), resTy)),
+                Some(CvLit(LitBool(false), _)) -> match evalCtfeTerm(ctx, rTm, env, depth) {
+                    Some(CvLit(LitBool(rb), _)) -> Some(CvLit(LitBool(rb), resTy)),
+                    _ -> None,
+                },
+                _ -> None,
+            },
+
+            TmBin(op, lTm, rTm) -> match evalCtfeTerm(ctx, lTm, env, depth) {
+                None -> None,
+                Some(lv) -> match evalCtfeTerm(ctx, rTm, env, depth) {
+                    None -> None,
+                    Some(rv) -> evalCtfeBin(ctx, op, lv, rv, resTy),
+                },
+            },
+
+            TmMatch(scrutTm, arms) ->
+                if (!ctx.ctStrCmpPure && any(arms, (arm: CoreArm) -> patHasStrLitCtfe(arm.caPat))) None
+                else match evalCtfeTerm(ctx, scrutTm, env, depth) {
+                    None -> None,
+                    Some(sv) -> evalCtfeArms(ctx, arms, sv, env, depth),
+                },
+
+            TmApplyDir(vd, args) -> {
+                let fnName = vd.vname;
+                if (mapContains(ctx.ctExterns, fnName)) None
+                else match mapGet(ctx.ctFns, fnName) {
+                    Some(fd) ->
+                        if (depth >= ctfeMaxDepth()) None
+                        else match fd.fnFvs {
+                            Cons(_, _) -> None,
+                            Nil -> match evalCtfeTermList(ctx, args, env, depth) {
+                                None -> None,
+                                Some(argVals) -> match bindCtfeParams(fd.fnParams, argVals, Nil) {
+                                    None -> None,
+                                    Some(fnEnv) -> evalCtfeTerm(ctx, fd.fnBody, fnEnv, depth + 1),
+                                },
+                            },
+                        },
+                    None ->
+                        if (isShadowedBuiltin(fnName, ctx.ctFns, ctx.ctExterns)) None
+                        else match evalCtfeTermList(ctx, args, env, depth) {
+                            None -> None,
+                            Some(argVals) -> evalCtfeBuiltin(fnName, argVals, resTy),
+                        },
+                }
+            },
+
+            TmWhile(_, _) -> None,
+            TmMakeCls(_, _, _) -> None,
+            TmApplyCls(_, _) -> None,
+        }
+    }
+
+// ============================================================================
+// Constant Materialization to Standard Core IR
+// ============================================================================
+
+def checkCtfeValBudgetRec(v: CtfeVal, nodesLeft: Cell Int, strBytesLeft: Cell Int): Bool = {
+    let nl = @nodesLeft;
+    if (nl <= 0) false
+    else {
+        nodesLeft <- nl - 1;
+        match v {
+            CvLit(LitStr(s), _) -> {
+                let sl = strLen(s);
+                let sb = @strBytesLeft;
+                if (sl > ctfeMaxStrBytes() || sl > sb) false
+                else {
+                    strBytesLeft <- sb - sl;
+                    true
+                }
+            },
+            CvLit(_, _) -> true,
+            CvTuple(es, _) -> all(es, e -> checkCtfeValBudgetRec(e, nodesLeft, strBytesLeft)),
+            CvData(_, _, fs, _, _, _) -> all(fs, f -> checkCtfeValBudgetRec(f, nodesLeft, strBytesLeft)),
+        }
+    }
+}
+
+def ctfeValToCoreTerm(sp: Span, v: CtfeVal): TaggedTerm = match v {
+    CvLit(lit, ty) -> MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(lit) },
+    CvTuple(es, ty) -> MkTerm {
+        tspan: sp,
+        tscm: ScmMono(ty),
+        tnode: TmTuple(listMap(es, e -> ctfeValToCoreTerm(sp, e))),
+    },
+    CvData(adtName, tag, fs, fieldTys, typeArgs, ty) -> MkTerm {
+        tspan: sp,
+        tscm: ScmMono(ty),
+        tnode: TmMakeData(adtName, tag, listMap(fs, f -> ctfeValToCoreTerm(sp, f)), fieldTys, typeArgs),
+    },
+}
+
+// ============================================================================
+// Top-Level Pass Entry Point
+// ============================================================================
+
+pub def optimizeCoreCtfe(
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo,
+    strCmpPure: Bool
+): List GlobalValDef = {
+    let _ = fnNames;
+    let tyCache: Map String Bool = mapNew();
+    let foldedGlobals: Map String CtfeVal = mapNew();
+    let foldedCount = cell 0;
+    let ctx = CtfeCtx {
+        ctFns: fns,
+        ctExterns: externs,
+        ctAdtReg: adtReg,
+        ctTyCache: tyCache,
+        ctFoldedGlobals: foldedGlobals,
+        ctStrCmpPure: strCmpPure,
+        ctFuel: cell ctfeMaxFuel(),
+    };
+    let outGlobals = listMap(globals, (gv: GlobalValDef) ->
+        if (!isCtfeEligibleType(adtReg, tyCache, gv.gvTy)) gv
+        else {
+            ctx.ctFuel <- ctfeMaxFuel();
+            match evalCtfeTerm(ctx, gv.gvInit, Nil, 0) {
+                None -> gv,
+                Some(cv) -> {
+                    let nodesLeft = cell ctfeMaxNodes();
+                    let strBytesLeft = cell ctfeMaxTotalStrBytes();
+                    if (!checkCtfeValBudgetRec(cv, nodesLeft, strBytesLeft)) gv
+                    else {
+                        mapInsert(foldedGlobals, gv.gvName, cv);
+                        if (!isTermAlreadyConstTree(gv.gvInit)) {
+                            foldedCount <- @foldedCount + 1;
+                            MkGlobalValDef {
+                                gvName: gv.gvName,
+                                gvSpan: gv.gvSpan,
+                                gvTy: gv.gvTy,
+                                gvInit: ctfeValToCoreTerm(gv.gvSpan, cv),
+                            }
+                        } else gv
+                    }
+                },
+            }
+        }
+    );
+    gCtfeGlobalsFolded <- @foldedCount;
+    outGlobals
+}

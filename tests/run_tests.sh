@@ -33901,5 +33901,9 @@ PASS=$((PASS + 1))
 # 113. P7.9 Zero-Z3 Lightweight BCE & Small Closure Devirtualization
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_9_bce_devirt.sh
 PASS=$((PASS + 1))
+
+# 114. P8.6 Restricted CTFE & .rodata Static Data Baking
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_6_ctfe_rodata.sh
+PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 

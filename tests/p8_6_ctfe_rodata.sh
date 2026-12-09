@@ -1,0 +1,552 @@
+#!/bin/sh
+# Regression, adversarial & cross-backend test suite for P8.6:
+# Restricted CTFE & `.rodata` Static Data Baking
+set -eu
+
+CC="${CC:-clang}"
+SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
+SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
+ABS_SIDRA_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+if [ -f "$SIDRA_RUNTIME" ]; then
+    SIDRA_RUNTIME="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+fi
+EXE_EXT="${EXE_EXT:-}"
+export SIDRA_RUNTIME
+
+PYTHON="${PYTHON:-}"
+if [ -z "$PYTHON" ]; then
+    if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+        PYTHON="python3"
+    else
+        PYTHON="python"
+    fi
+fi
+
+OPT_BIN=""
+if command -v opt >/dev/null 2>&1; then OPT_BIN="opt"
+elif [ -x /opt/homebrew/Cellar/llvm@20/20.1.8/bin/opt ]; then OPT_BIN="/opt/homebrew/Cellar/llvm@20/20.1.8/bin/opt"
+elif [ -x /opt/homebrew/opt/llvm@20/bin/opt ]; then OPT_BIN="/opt/homebrew/opt/llvm@20/bin/opt"
+elif [ -x /usr/local/opt/llvm@20/bin/opt ]; then OPT_BIN="/usr/local/opt/llvm@20/bin/opt"
+fi
+
+UNAME_S="$(uname -s)"
+UNAME_M="$(uname -m)"
+IS_WIN=0
+HOST_CC_TARGET=""
+HOST_CC_LIBS=""
+HOST_CC_PTHREAD="-pthread"
+if [ "${OS:-}" = "Windows_NT" ] || case "$UNAME_S" in MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
+    IS_WIN=1
+    HOST_CC_LIBS="-lws2_32 -lbcrypt -Wl,/STACK:16777216"
+    HOST_CC_PTHREAD=""
+    EXE_EXT="${EXE_EXT:-.exe}"
+elif [ "$UNAME_S" = "Darwin" ]; then
+    export MACOSX_DEPLOYMENT_TARGET=14.0
+    case "$UNAME_M" in
+        arm64|aarch64) HOST_CC_TARGET="-target arm64-apple-macosx14.0" ;;
+        x86_64|amd64)  HOST_CC_TARGET="-target x86_64-apple-macosx14.0" ;;
+    esac
+else
+    HOST_CC_LIBS="-lm -ldl"
+fi
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_p8_6_tests.XXXXXX")"
+if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    TMP_DIR="$(cygpath -m "$TMP_DIR")"
+fi
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+assert_eq() {
+    name="$1"
+    expected="$2"
+    actual="$3"
+    expected="$(printf '%s' "$expected" | tr -d '\r')"
+    actual="$(printf '%s' "$actual" | tr -d '\r')"
+    if [ "$expected" != "$actual" ]; then
+        echo "FAIL [$name]: expected:" >&2
+        printf '%s\n' "$expected" >&2
+        echo "got:" >&2
+        printf '%s\n' "$actual" >&2
+        exit 1
+    fi
+}
+
+verify_ir() {
+    ll="$1"
+    if [ -n "$OPT_BIN" ]; then
+        "$OPT_BIN" -passes=verify -disable-output "$ll"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 1. Positive CTFE & `.rodata` Baking + IR Verification + GC Stress
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/pos.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, i32ToStr, boolToStr}
+use sys.gc.{trim as gcTrim}
+
+data Pair { Pair(Int, Int) }
+
+data Tree {
+    Leaf,
+    Branch(Tree, Int, Tree),
+}
+
+data Expr {
+    EZero,
+    EFlag(Bool, Int),
+    ELit(Int),
+    EAdd(Expr, Expr),
+}
+
+def fact(n: Int): Int =
+    if (n <= 1) 1 else n * fact(n - 1)
+
+def fib(n: Int): Int =
+    if (n <= 1) n else fib(n - 1) + fib(n - 2)
+
+def buildStaticListLoop(i: Int, n: Int): List Int =
+    if (i >= n) Nil
+    else Cons(i * 3 + 1, buildStaticListLoop(i + 1, n))
+
+def buildStaticList(n: Int): List Int =
+    buildStaticListLoop(0, n)
+
+def evalExpr(e: Expr): Int = match e {
+    EZero -> 0,
+    EFlag(b, x) if (b) -> x * 10,
+    EFlag(_, x) -> x,
+    ELit(v) -> v,
+    EAdd(a, b) -> evalExpr(a) + evalExpr(b),
+}
+
+def sumList(xs: List Int): Int = match xs {
+    Nil -> 0,
+    Cons(h, t) -> h + sumList(t),
+}
+
+def sumTree(t: Tree): Int = match t {
+    Leaf -> 0,
+    Branch(l, v, r) -> sumTree(l) + v + sumTree(r),
+}
+
+// Scalars, wrapping Int32, bitwise, shifts, short-circuit, strings, floats
+def cInt: Int = fact(10) + fib(12)
+def cInt32Wrap: Int32 = 2147483647i32 + 1i32
+def cInt32Ushr: Int32 = (-1i32) >>> 1
+def cInt64: Int64 = (1 << 40) + (255 >>> 2)
+def cBoolShortAnd: Bool = false && (1 / 0 == 0)
+def cBoolShortOr: Bool = true || (1 / 0 == 0)
+def cCharCode: Int = charToInt('Z')
+def cStrLit: String = strSlice("hello-sidra-ctfe", 0, 11) + "-ok"
+def cStrByte: Int = strByteAt(cStrLit, 6)
+def cStrCmp: Bool = ("alpha" < "beta") && ("gamma" == "gamma")
+def cFloatVal: Float = 1.5 * 4.0 + 0.25
+def cFloat32Val: Float32 = 2.5f32 + 1.5f32
+def cUnitVal: Void = if (cBoolShortOr) () else ()
+
+// Dependent global, tuples, Option/Result, unboxed struct, nullable boxed List/Tree, regular boxed Expr
+def cDep: Int = cInt + strLen(cStrLit) + cStrByte
+def cPair: Pair = Pair(fib(8), fact(5))
+def cTuple: (Int, String, Option Int) = (cDep, cStrLit, Some(42))
+def cOptNone: Option String = None
+def cOptSome: Option String = Some("static-" + "opt")
+def cOptList: Option (List Int) = Some(buildStaticList(4))
+def cResOk: Result Int String = Ok(evalExpr(EAdd(EFlag(true, 3), ELit(7))))
+def cResErr: Result Int String = Err("err-" + strSlice("static-fail", 0, 6))
+def cStaticList: List Int = buildStaticList(16)
+def cStaticTree: Tree = Branch(Branch(Leaf, 10, Leaf), 20, Branch(Leaf, 30, Leaf))
+def cStaticExpr: Expr = EAdd(EZero, EAdd(EFlag(false, 9), EFlag(true, 4)))
+
+def main(): Void = {
+    let pairSum = match cPair { Pair(a, b) -> a + b };
+    let (tupA, tupS, tupOpt) = cTuple;
+    let tupOptV = match tupOpt { Some(v) -> v, None -> 0 };
+    let optS = match cOptSome { Some(s) -> s, None -> "" };
+    let optN = match cOptNone { Some(s) -> s, None -> "none" };
+    let optListSum = match cOptList { Some(xs) -> sumList(xs), None -> -1 };
+    let resV = match cResOk { Ok(v) -> v, Err(_) -> -1 };
+    let errS = match cResErr { Ok(_) -> "", Err(s) -> s };
+    let exprV = evalExpr(cStaticExpr);
+
+    // Allocate young-gen objects referencing `.rodata` static list/tree and trigger GCs
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < 5000) {
+        let ext = Cons(@i, cStaticList);
+        let tr = Branch(cStaticTree, @i % 7, Leaf);
+        acc <- @acc + sumList(ext) + sumTree(tr) - @i;
+        if (@i % 1000 == 0) gcTrim();
+        i <- @i + 1
+    };
+
+    let fOk = cFloatVal > 6.2 && cFloatVal < 6.3 && cFloat32Val > 3.9f32 && cFloat32Val < 4.1f32;
+    let _ = cUnitVal;
+    let _ = cInt64;
+
+    printLn("int=" + intToStr(cInt));
+    printLn("i32=" + i32ToStr(cInt32Wrap) + ":" + i32ToStr(cInt32Ushr));
+    printLn("bool=" + boolToStr(cBoolShortAnd) + ":" + boolToStr(cBoolShortOr) + ":" + boolToStr(cStrCmp) + ":" + boolToStr(fOk));
+    printLn("str=" + cStrLit + ":" + intToStr(cStrByte) + ":" + intToStr(cCharCode));
+    printLn("dep=" + intToStr(cDep) + ":" + intToStr(pairSum) + ":" + intToStr(tupA) + ":" + tupS + ":" + intToStr(tupOptV));
+    printLn("adt=" + optS + ":" + optN + ":" + intToStr(optListSum) + ":" + intToStr(resV) + ":" + errS + ":" + intToStr(exprV));
+    printLn("tree=" + intToStr(sumList(cStaticList)) + ":" + intToStr(sumTree(cStaticTree)) + ":" + intToStr(@acc))
+}
+EOF
+
+CTFE_STATS_LOG="$TMP_DIR/pos_stats.log"
+SIDRA_CTFE_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/pos.sdr" -o "$TMP_DIR/pos.ll" 2> "$CTFE_STATS_LOG"
+verify_ir "$TMP_DIR/pos.ll"
+
+"$PYTHON" - "$TMP_DIR/pos.ll" "$CTFE_STATS_LOG" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+stats = open(sys.argv[2], encoding="utf-8").read()
+
+m_stats = re.search(r'\[sidra-ctfe\] globals_folded=(\d+) rodata_baked=(\d+) const_nodes=(\d+)', stats)
+assert m_stats, f"missing [sidra-ctfe] stats line in:\n{stats}"
+folded, baked, nodes = map(int, m_stats.groups())
+assert folded >= 15, f"expected >= 15 folded globals, got {folded}: {stats}"
+assert baked >= 18, f"expected >= 18 rodata baked globals, got {baked}: {stats}"
+assert nodes >= 50, f"expected >= 50 const nodes, got {nodes}: {stats}"
+
+# All globals in pos.sdr are pure constants -> ZERO runtime init, ZERO gc_register_root, ZERO internal global @__gval_
+assert not re.search(r'@__gval_[^\s=]+\s*=\s*internal global\b', ir), "unexpected mutable internal global in pos.ll!"
+assert re.search(r'@__gval_[^\s=]+\s*=\s*internal constant\b', ir), "expected internal constant @__gval_* in pos.ll!"
+assert "@.rodata." in ir, "expected @.rodata. nodes in pos.ll!"
+assert "@__sdr_init_globals_once" not in ir, "all-baked module must not emit @__sdr_init_globals_once!"
+assert "@__sdr_init_globals_body" not in ir, "all-baked module must not emit @__sdr_init_globals_body!"
+assert "call void @gc_register_root" not in ir, "all-baked module must not register GC roots!"
+# Pure compile-time helpers `fact`, `fib`, `buildStaticList` should not be called in main
+main_m = re.search(r'define internal (?:void|i32) @__sidra_main\(\)[^\n]*\{(.*?)\n\}', ir, re.S)
+assert main_m, "missing @__sidra_main"
+main_body = main_m.group(1)
+assert "buildStaticList" not in main_body, "main should not call buildStaticList at runtime!"
+assert "@fact" not in main_body, "main should not call fact at runtime!"
+assert "@fib" not in main_body, "main should not call fib at runtime!"
+PYEOF
+
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/pos.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/pos_o2$EXE_EXT"
+"$ABS_SIDRA_BIN" -O0 --no-cache "$TMP_DIR/pos.sdr" -o "$TMP_DIR/pos_o0$EXE_EXT"
+"$ABS_SIDRA_BIN" -g --no-cache "$TMP_DIR/pos.sdr" -o "$TMP_DIR/pos_dbg$EXE_EXT"
+
+EXP_POS="int=3628944
+i32=-2147483648:2147483647
+bool=false:true:true:true
+str=hello-sidra-ok:115:90
+dep=3629073:141:3629073:hello-sidra-ok:42
+adt=static-opt:none:22:37:err-static:49
+tree=376:60:2194995"
+
+POS_O2="$("$TMP_DIR/pos_o2$EXE_EXT")"
+POS_O0="$("$TMP_DIR/pos_o0$EXE_EXT")"
+POS_DBG="$("$TMP_DIR/pos_dbg$EXE_EXT")"
+POS_STRESS="$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/pos_o2$EXE_EXT")"
+
+assert_eq "pos_o2" "$EXP_POS" "$POS_O2"
+assert_eq "pos_o0" "$EXP_POS" "$POS_O0"
+assert_eq "pos_dbg" "$EXP_POS" "$POS_DBG"
+assert_eq "pos_gc_stress" "$EXP_POS" "$POS_STRESS"
+
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA_BIN" -O2 --target js -o "$TMP_DIR/pos.mjs" "$TMP_DIR/pos.sdr"
+    assert_eq "pos_js" "$EXP_POS" "$(node "$TMP_DIR/pos.mjs")"
+    "$ABS_SIDRA_BIN" -O2 --target wasm-gc -o "$TMP_DIR/pos_wgc.wasm" "$TMP_DIR/pos.sdr"
+    assert_eq "pos_wasmgc" "$EXP_POS" "$(node "$TMP_DIR/pos_wgc.mjs")"
+fi
+echo "PASS [p8_6_positive_and_gc_stress]: CTFE, .rodata IR, GC stress & cross-backend parity passed"
+
+# ---------------------------------------------------------------------------
+# 2. Negative Safety Red-Lines (Mutable, Side-Effects, Traps, Fuel, strLitPure)
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/neg_safe.sdr" << 'EOF'
+use std.str.{intToStr, boolToStr}
+use std.vec.{Vec, vecNew, vecPush, vecGet, vecLen}
+use std.map.{Map, mapNew, mapInsert, mapGet}
+
+data MutCellBox { MutCellBox(Cell Int) }
+
+def gCell: Cell Int = cell 10
+def gArr: MutArray Int = arrayNew(3, 7)
+def gVec: Vec Int = {
+    let v = vecNew();
+    vecPush(v, 11);
+    v
+}
+def gMap: Map String Int = {
+    let m = mapNew();
+    mapInsert(m, "k", 22);
+    m
+}
+def gMutBox: MutCellBox = MutCellBox(cell 33)
+
+def gSide1: Int = { printLn("side1"); 100 }
+def gPureBetween: Int = 6 * 7
+def gDepOnSide: Int = gSide1 + 5
+def gSide2: Int = { printLn("side2"); 200 }
+
+def sumDeep(n: Int): Int = if (n <= 0) 0 else n + sumDeep(n - 1)
+def gOverFuel: Int = sumDeep(5000)
+
+def gIntMinDiv: Int = ((-9223372036854775807) - 1) / (-1)
+def gIntMinRem: Int = ((-9223372036854775807) - 1) % (-1)
+def gI32MinDiv: Int32 = (-2147483648i32) / (-1i32)
+def gI32MinRem: Int32 = (-2147483648i32) % (-1i32)
+def gCondSafePanic: Int = if (false) panic("never") else 77
+
+def main(): Void = {
+    // Mutating mutable globals must NOT segfault (must stay writable internal global)
+    gCell <- @gCell + 5;
+    arraySet(gArr, 1, 99);
+    vecPush(gVec, 12);
+    mapInsert(gMap, "k2", 23);
+    match gMutBox { MutCellBox(c) -> c <- @c + 1 };
+
+    let vg1 = match vecGet(gVec, 1) { Some(v) -> v, None -> 0 };
+    let m1 = match mapGet(gMap, "k") { Some(v) -> v, None -> 0 };
+    let m2 = match mapGet(gMap, "k2") { Some(v) -> v, None -> 0 };
+    let b = match gMutBox { MutCellBox(c) -> @c };
+    let iMinOk = gIntMinDiv == ((-9223372036854775807) - 1) && gIntMinRem == 0;
+    let i32MinOk = i32ToInt(gI32MinDiv) == (-2147483648) && i32ToInt(gI32MinRem) == 0;
+
+    printLn("mut=" + intToStr(@gCell) + ":" + intToStr(arrayGet(gArr, 1)) + ":" + intToStr(vg1) + ":" + intToStr(vecLen(gVec)) + ":" + intToStr(m1 + m2) + ":" + intToStr(b));
+    printLn("vals=" + intToStr(gPureBetween) + ":" + intToStr(gDepOnSide) + ":" + intToStr(gSide2) + ":" + intToStr(gOverFuel) + ":" + intToStr(gCondSafePanic));
+    printLn("ov=" + boolToStr(iMinOk) + ":" + boolToStr(i32MinOk))
+}
+EOF
+
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/neg_safe.sdr" -o "$TMP_DIR/neg_safe.ll"
+verify_ir "$TMP_DIR/neg_safe.ll"
+
+"$PYTHON" - "$TMP_DIR/neg_safe.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+for name in ["gCell", "gArr", "gVec", "gMap", "gMutBox", "gSide1", "gDepOnSide", "gSide2", "gOverFuel", "gIntMinDiv", "gI32MinDiv"]:
+    assert re.search(rf'@__gval_[^\s=]*{name}\s*=\s*(?:internal|hidden)\s+global\b', ir), f"{name} MUST stay writable global!"
+for name in ["gPureBetween", "gCondSafePanic"]:
+    assert re.search(rf'@__gval_[^\s=]*{name}\s*=\s*(?:internal|hidden)\s+constant\b', ir), f"{name} should be constant!"
+PYEOF
+
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/neg_safe.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/neg_safe$EXE_EXT"
+
+EXP_NEG="side1
+side2
+mut=15:99:12:2:45:34
+vals=42:105:200:12502500:77
+ov=true:true"
+
+assert_eq "neg_safe_o2" "$EXP_NEG" "$("$TMP_DIR/neg_safe$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA_BIN" -O2 --target js -o "$TMP_DIR/neg_safe.mjs" "$TMP_DIR/neg_safe.sdr"
+    assert_eq "neg_safe_js" "$EXP_NEG" "$(node "$TMP_DIR/neg_safe.mjs")"
+    "$ABS_SIDRA_BIN" -O2 --target wasm-gc -o "$TMP_DIR/neg_safe_wgc.wasm" "$TMP_DIR/neg_safe.sdr"
+    assert_eq "neg_safe_wasmgc" "$EXP_NEG" "$(node "$TMP_DIR/neg_safe_wgc.mjs")"
+fi
+
+# 2b. Runtime trap preservation: div-zero, oob strByteAt, panic must trap at runtime (not compile-time fail/fold)
+for CASE in divz oob panic; do
+    case "$CASE" in
+        divz)
+            cat > "$TMP_DIR/trap_$CASE.sdr" << 'EOF'
+use std.str.intToStr
+def gTrap: Int = 10 / 0
+def main(): Void = { printLn("ok:" + intToStr(gTrap)) }
+EOF
+            ;;
+        oob)
+            cat > "$TMP_DIR/trap_$CASE.sdr" << 'EOF'
+use std.str.intToStr
+def gTrap: Int = strByteAt("abc", 9)
+def main(): Void = { printLn("ok:" + intToStr(gTrap)) }
+EOF
+            ;;
+        panic)
+            cat > "$TMP_DIR/trap_$CASE.sdr" << 'EOF'
+use std.str.intToStr
+def gTrap: Int = if (true) panic("runtime-boom") else 1
+def main(): Void = { printLn("ok:" + intToStr(gTrap)) }
+EOF
+            ;;
+    esac
+    "$ABS_SIDRA_BIN" -O2 --no-cache "$TMP_DIR/trap_$CASE.sdr" -o "$TMP_DIR/trap_$CASE$EXE_EXT"
+    set +e
+    TRAP_OUT="$("$TMP_DIR/trap_$CASE$EXE_EXT" 2>&1)"
+    TRAP_RC=$?
+    set -e
+    if [ "$TRAP_RC" -eq 0 ]; then
+        echo "FAIL [trap_$CASE]: expected non-zero exit at runtime, got rc=0 out=$TRAP_OUT" >&2
+        exit 1
+    fi
+done
+
+# 2c. Custom `pub extern "memcmp"` (`strLitPure == false`): string comparison global must NOT fold
+cat > "$TMP_DIR/memcmp_guard.sdr" << 'EOF'
+use std.str.{intToStr, boolToStr}
+
+pub extern "memcmp" def customMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = 1i32
+
+def gStrEq: Bool = "abc" == "abc"
+def gStrMatch: Int = match strSlice("xyz!", 0, 3) {
+    "xyz" -> 10,
+    _ -> 20,
+}
+def gIntConst: Int = 21 * 2
+
+def main(): Void = {
+    printLn(boolToStr(gStrEq) + ":" + intToStr(gStrMatch) + ":" + intToStr(gIntConst))
+}
+EOF
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/memcmp_guard.sdr" -o "$TMP_DIR/memcmp_guard.ll"
+verify_ir "$TMP_DIR/memcmp_guard.ll"
+"$PYTHON" - "$TMP_DIR/memcmp_guard.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert re.search(r'@__gval_[^\s=]*gStrEq\s*=\s*internal global\b', ir), "gStrEq must NOT fold when memcmp is custom!"
+assert re.search(r'@__gval_[^\s=]*gStrMatch\s*=\s*internal global\b', ir), "gStrMatch must NOT fold when memcmp is custom!"
+assert re.search(r'@__gval_[^\s=]*gIntConst\s*=\s*internal constant\b', ir), "gIntConst should still bake!"
+PYEOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/memcmp_guard.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/memcmp_guard$EXE_EXT"
+assert_eq "memcmp_guard_run" "true:20:42" "$("$TMP_DIR/memcmp_guard$EXE_EXT")"
+echo "PASS [p8_6_negative_redlines]: mutable, side-effects, traps, fuel, and memcmp strLitPure guards passed"
+
+# ---------------------------------------------------------------------------
+# 3. Multi-CGU (`--jobs 4`) + `-g` + `--verified-opt`
+# ---------------------------------------------------------------------------
+mkdir -p "$TMP_DIR/mcgu/src"
+cat > "$TMP_DIR/mcgu/sidra.toml" << 'EOF'
+name = "p86_mcgu"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+
+cat > "$TMP_DIR/mcgu/src/table.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+
+def makeNums(n: Int): List Int =
+    if (n <= 0) Nil else Cons(n * 10, makeNums(n - 1))
+
+pub def cBakedTable: List Int = makeNums(6)
+pub def cBakedPair: (Int, Option String) = (100 + 23, Some("mcgu"))
+pub def gMutCounter: Cell Int = cell 5
+
+pub def sumBaked(): Int = {
+    let rec = (xs: List Int) -> match xs { Nil -> 0, Cons(h, t) -> h + rec(t) };
+    rec(cBakedTable)
+}
+EOF
+
+# Add extra modules so fnCount > 16 triggers multi-CGU emission cleanly
+for K in 1 2 3 4; do
+cat > "$TMP_DIR/mcgu/src/mod$K.sdr" << EOF
+use table.{cBakedTable, cBakedPair, gMutCounter, sumBaked}
+def f${K}_a(x: Int): Int = x + $K
+def f${K}_b(x: Int): Int = f${K}_a(x) * 2
+def f${K}_c(x: Int): Int = f${K}_b(x) + 1
+def f${K}_d(x: Int): Int = f${K}_c(x) - 1
+pub def readMod${K}(): Int = {
+    let (n, opt) = cBakedPair;
+    let s = match opt { Some(_) -> 1, None -> 0 };
+    f${K}_d(n) + s + sumBaked() + @gMutCounter
+}
+EOF
+done
+
+cat > "$TMP_DIR/mcgu/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use table.{cBakedPair, gMutCounter}
+use mod1.readMod1
+use mod2.readMod2
+use mod3.readMod3
+use mod4.readMod4
+
+def main(): Void = {
+    gMutCounter <- @gMutCounter + 2;
+    let (n, _) = cBakedPair;
+    printLn(intToStr(n + readMod1() + readMod2() + readMod3() + readMod4()))
+}
+EOF
+
+cat > "$TMP_DIR/mcgu_cc_wrap.sh" << 'EOF'
+#!/bin/sh
+is_ir=0
+ir_src=""
+for arg in "$@"; do
+    if [ "$is_ir" -eq 1 ]; then ir_src="$arg"; is_ir=0
+    elif [ "$arg" = "ir" ]; then is_ir=1; fi
+done
+if [ -n "$ir_src" ] && [ -n "${P86_IR_LOG_DIR:-}" ]; then
+    mkdir -p "$P86_IR_LOG_DIR"
+    tmp_ir="$P86_IR_LOG_DIR/cgu_$$_$(date +%s).ll"
+    if [ "$ir_src" = "-" ]; then cat > "$tmp_ir"; exec "$REAL_CC" "$@" < "$tmp_ir"
+    elif [ -f "$ir_src" ]; then cp "$ir_src" "$tmp_ir"; fi
+fi
+exec "$REAL_CC" "$@"
+EOF
+chmod +x "$TMP_DIR/mcgu_cc_wrap.sh"
+mkdir -p "$TMP_DIR/mcgu_irs"
+
+if [ -z "$EXE_EXT" ]; then
+    (cd "$TMP_DIR/mcgu" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$TMP_DIR/mcgu_cache" REAL_CC="$CC" P86_IR_LOG_DIR="$TMP_DIR/mcgu_irs" \
+        CC="$TMP_DIR/mcgu_cc_wrap.sh" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mcgu/app$EXE_EXT")
+
+    "$PYTHON" - "$TMP_DIR/mcgu_irs" "$OPT_BIN" << 'PYEOF'
+import glob, os, re, subprocess, sys
+ir_dir, opt_bin = sys.argv[1], sys.argv[2]
+lls = sorted(glob.glob(os.path.join(ir_dir, "*.ll")))
+assert len(lls) >= 2, f"expected multi-CGU IR files, got {lls}"
+boot_ll = None
+nonboot_lls = []
+for p in lls:
+    if opt_bin:
+        subprocess.check_call([opt_bin, "-passes=verify", "-disable-output", p])
+    txt = open(p, encoding="utf-8").read()
+    if "__boot" in os.path.basename(p) or "@__sidra_main" in txt:
+        boot_ll = txt
+    else:
+        nonboot_lls.append(txt)
+
+assert boot_ll is not None, "missing boot CGU"
+assert re.search(r'@__gval_[^\s=]*cBakedTable\s*=\s*hidden constant\b', boot_ll), "boot CGU must emit hidden constant for cBakedTable"
+assert re.search(r'@__gval_[^\s=]*cBakedPair\s*=\s*hidden constant\b', boot_ll), "boot CGU must emit hidden constant for cBakedPair"
+assert re.search(r'@__gval_[^\s=]*gMutCounter\s*=\s*hidden global\b', boot_ll), "boot CGU must emit hidden global for gMutCounter"
+
+nonboot_all = "\n".join(nonboot_lls)
+assert re.search(r'@__gval_[^\s=]*cBakedPair\s*=\s*external hidden constant\b', nonboot_all), "non-boot CGU must declare external hidden constant for cBakedPair"
+assert re.search(r'@__gval_[^\s=]*gMutCounter\s*=\s*external hidden global\b', nonboot_all), "non-boot CGU must declare external hidden global for gMutCounter"
+PYEOF
+else
+    (cd "$TMP_DIR/mcgu" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$TMP_DIR/mcgu_cache" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mcgu/app$EXE_EXT")
+fi
+
+# Expected:
+# cBakedPair.n = 123, sumBaked = 210, @gMutCounter = 7
+# fK_d(123) = (123 + K)*2 -> 248, 250, 252, 254
+# readModK = fK_d(123) + 1 + 210 + 7 = fK_d(123) + 218 -> 466, 468, 470, 472 (sum = 1876)
+# total = 123 + 1876 = 1999
+MCGU_OUT="$("$TMP_DIR/mcgu/app$EXE_EXT")"
+assert_eq "mcgu_o2" "1999" "$MCGU_OUT"
+
+(cd "$TMP_DIR/mcgu" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build -g --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mcgu/app_dbg$EXE_EXT")
+assert_eq "mcgu_dbg" "1999" "$("$TMP_DIR/mcgu/app_dbg$EXE_EXT")"
+
+if command -v z3 >/dev/null 2>&1; then
+    cat > "$TMP_DIR/ver_ctfe.sdr" << 'EOF'
+use std.str.intToStr
+verified def doublePlus(x: Int): Int
+    requires x >= 0
+    ensures r -> r == x * 2 + 1
+= x * 2 + 1
+
+def cVer: Int = doublePlus(20)
+def main(): Void = printLn(intToStr(cVer))
+EOF
+    "$ABS_SIDRA_BIN" --verified-opt -O2 --no-cache "$TMP_DIR/ver_ctfe.sdr" -o "$TMP_DIR/ver_ctfe$EXE_EXT"
+    assert_eq "verified_opt_ctfe" "41" "$("$TMP_DIR/ver_ctfe$EXE_EXT")"
+fi
+
+echo "PASS [p8_6_ctfe_rodata]: all P8.6 CTFE & .rodata static constant baking tests passed"
