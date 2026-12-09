@@ -32895,7 +32895,7 @@ fi
 T101_CONC_GLB_W="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1 || true)"
 T101_CONC_GLB_C="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1 || true)"
 assert_eq "p73_conc_global_nonsend_parity" "$T101_CONC_GLB_C" "$T101_CONC_GLB_W"
-# Invalid non-Send global via concept method `helper_bad.readS(i)` must hit Core `verifyConcurrentClosures` on `.sdri` (`check=sdri_err`) and match `--no-cache`
+# Invalid non-Send global via untouched `helper_bad.readS(i)` must conservatively verify and match `--no-cache`
 "$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("readBad() + i", "readS(i)"))' "$T101_ROOT/p2/src/conc_mod.sdr"
 T101_CONC_CLS_W="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1 || true)"
 T101_CONC_CLS_C="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1 || true)"
@@ -32904,13 +32904,18 @@ if ! printf '%s\n' "$T101_CONC_CLS_W" | grep -q "Concurrent closure accesses non
     echo "FAIL [p73_conc_global_diag]: expected non-Send global error, got: $T101_CONC_CLS_W" >&2
     exit 1
 fi
-T101_CONC_CLS_ST="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null || true)"
-if ! printf '%s\n' "$T101_CONC_CLS_ST" | grep -q "check=sdri_err"; then
-    echo "FAIL [p73_conc_concept_sdri_err]: expected check=sdri_err, got: $T101_CONC_CLS_ST" >&2
+# Invalid non-Send global inside the dirty module itself must hit Core `verifyConcurrentClosures` fast-path (`check=sdri_err`)
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text("def gDirtyBad: Cell Int = cell 5\n" + p.read_text().replace("readS(i)", "({ let _ = @gDirtyBad; i })"))' "$T101_ROOT/p2/src/conc_mod.sdr"
+T101_CONC_LOCAL_W="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1 || true)"
+T101_CONC_LOCAL_C="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1 || true)"
+assert_eq "p73_conc_local_global_nonsend_parity" "$T101_CONC_LOCAL_C" "$T101_CONC_LOCAL_W"
+T101_CONC_LOCAL_ST="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null || true)"
+if ! printf '%s\n' "$T101_CONC_LOCAL_ST" | grep -q "check=sdri_err"; then
+    echo "FAIL [p73_conc_local_global_sdri_err]: expected check=sdri_err, got: $T101_CONC_LOCAL_ST" >&2
     exit 1
 fi
 # Revert `conc_mod.sdr` back to valid -> `sdri_hit`
-"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("readS(i)", "compute(i) + 2"))' "$T101_ROOT/p2/src/conc_mod.sdr"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("def gDirtyBad: Cell Int = cell 5\n", "").replace("({ let _ = @gDirtyBad; i })", "compute(i) + 2"))' "$T101_ROOT/p2/src/conc_mod.sdr"
 T101_CONC_REC="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_101" check 2>&1 >/dev/null)"
 if ! printf '%s\n' "$T101_CONC_REC" | grep -q "check=sdri_hit"; then
     echo "FAIL [p73_conc_recover_hit]: expected check=sdri_hit, got: $T101_CONC_REC" >&2
@@ -33024,6 +33029,218 @@ if ! printf '%s\n' "$T101_BFS_WARM0" | grep -q "check=hit"; then
     echo "FAIL [p73_bfs_warm0_hit]: expected check=hit, got: $T101_BFS_WARM0" >&2
     exit 1
 fi
+
+# 102d. PR #191 P0/P1 Soundness & False-Reject Regressions:
+#   reverse_twice, reverse_generic, first_conc_transition, purity_bfs, field_bfs, new_qualified_dep, false_reject, red_order
+"$PYTHON" - "$T101_ROOT" "$ABS_SIDRA_101" << 'PYEOF'
+import hashlib, os, pathlib, subprocess, sys
+
+root = pathlib.Path(sys.argv[1]) / "pr191_regressions"
+sidra = sys.argv[2]
+
+def make_proj(name, files):
+    proj = root / name
+    (proj / "src").mkdir(parents=True, exist_ok=True)
+    (proj / "sidra.toml").write_text(f'name = "{name}"\nversion = "0.1.0"\nentry = "src/main.sdr"\n')
+    for m, txt in files.items():
+        (proj / "src" / f"{m}.sdr").write_text(txt.strip() + "\n")
+    return proj
+
+def write_mod(proj, m, txt):
+    (proj / "src" / f"{m}.sdr").write_text(txt.strip() + "\n")
+
+def check_run(proj, *args, stats=False):
+    env = dict(
+        os.environ,
+        SIDRA_CACHE_DIR=str(proj / "cache"),
+        SIDRA_HOME=str(proj / "home"),
+        SIDRA_JOBS="1",
+    )
+    if stats:
+        env["SIDRA_CACHE_STATS"] = "1"
+    else:
+        env.pop("SIDRA_CACHE_STATS", None)
+    return subprocess.run([sidra, "check", *args], cwd=proj, env=env, text=True, capture_output=True)
+
+def assert_parity(proj, label):
+    rw = check_run(proj)
+    rc = check_run(proj, "--no-cache")
+    if rw.returncode != rc.returncode or rw.stdout != rc.stdout or rw.stderr != rc.stderr:
+        raise AssertionError(
+            f"[{label}] warm/cold mismatch:\n"
+            f"  warm rc={rw.returncode} out={rw.stdout!r} err={rw.stderr!r}\n"
+            f"  cold rc={rc.returncode} out={rc.stdout!r} err={rc.stderr!r}"
+        )
+    return rw
+
+def snap_hashes(proj):
+    return {
+        f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+        for f in (proj / "cache").rglob("*")
+        if f.suffix in (".sdri", ".sdrmeta")
+    }
+
+state_src = """
+def gHidden: Cell Int = cell 7
+pub concept ReadState a {
+    def readS(x: a): Int
+}
+instance ReadState Int {
+    def readS(x: Int): Int = @gHidden + x
+}
+"""
+worker_init = '''
+use state.readS
+pub def compute(i: Int): Int = { printLn("work"); i + 1 }
+'''
+worker_clean = worker_init.replace("i + 1", "i + 2")
+worker_bad = worker_init.replace("i + 1", "readS(i)")
+runner_src = '''
+use worker.compute
+pub def go(): Void = {
+    let _ = parTabulate(4, (i: Int) -> compute(i));
+    ()
+}
+'''
+main_src = '''
+use runner.go
+def main(): Void = go()
+'''
+
+# (1) reverse_twice: 2nd edit reading non-Send global via concept method must still fail after safe 1st edit sdri_hit
+p = make_proj("reverse_twice", {"state": state_src, "worker": worker_init, "runner": runner_src, "main": main_src})
+assert check_run(p).returncode == 0
+write_mod(p, "worker", worker_clean)
+r_safe = check_run(p, stats=True)
+assert r_safe.returncode == 0 and "check=sdri_hit" in r_safe.stderr, f"reverse_twice safe: {r_safe.stderr}"
+assert_parity(p, "reverse_twice_safe")
+before_bad = snap_hashes(p)
+write_mod(p, "worker", worker_bad)
+r_bad = assert_parity(p, "reverse_twice_bad")
+assert r_bad.returncode != 0 and "Concurrent closure accesses non-Send global" in r_bad.stderr
+r_rep = assert_parity(p, "reverse_twice_repeated")
+assert r_rep.returncode != 0 and snap_hashes(p) == before_bad
+
+# (2) reverse_generic: un-instantiated polymorphic dirty callee used by untouched parTabulate must be caught
+pg = make_proj("reverse_generic", {
+    "state": state_src,
+    "worker": worker_init.replace("(i: Int)", "(tag: a, i: Int)"),
+    "runner": runner_src.replace("compute(i)", 'compute("x", i)'),
+    "main": main_src,
+})
+assert check_run(pg).returncode == 0
+write_mod(pg, "worker", worker_bad.replace("(i: Int)", "(tag: a, i: Int)"))
+rg = assert_parity(pg, "reverse_generic_bad")
+assert rg.returncode != 0 and "Concurrent closure accesses non-Send global" in rg.stderr
+
+# (3) first_conc_transition: introducing first concSink must populate ConcCheckSummary
+pf = make_proj("first_conc_transition", {
+    "state": state_src,
+    "worker": worker_init,
+    "runner": runner_src.replace("parTabulate(4, (i: Int) -> compute(i))", "compute(4)"),
+    "main": main_src,
+})
+assert check_run(pf).returncode == 0
+write_mod(pf, "runner", runner_src)
+write_mod(pf, "worker", worker_clean)
+rf1 = assert_parity(pf, "first_conc_add_sink")
+assert rf1.returncode == 0
+write_mod(pf, "worker", worker_bad)
+rf2 = assert_parity(pf, "first_conc_subsequent_bad")
+assert rf2.returncode != 0 and "Concurrent closure accesses non-Send global" in rf2.stderr
+
+# (4) purity_bfs: BFS cascade on `side` must NOT relax purity checks on untouched-interface `candidate`
+pp = make_proj("purity_bfs", {
+    "candidate": "pub def permitted(x: Int): Bool = x >= 0",
+    "checker": '''use candidate.permitted
+pub verified def runContract(x: Int): Int
+    requires permitted(x)
+= x''',
+    "side": "pub def marker(): Int = 0",
+    "main": "use checker.runContract\nuse side.marker\nuse std.str.intToStr\ndef main(): Void = printLn(intToStr(runContract(marker())))",
+})
+assert check_run(pp).returncode == 0
+write_mod(pp, "candidate", 'pub def permitted(x: Int): Bool = { printLn("impure"); x >= 0 }')
+write_mod(pp, "side", "pub def marker(): Int = 0\npub def added(): Int = 1")
+rp1 = assert_parity(pp, "purity_bfs_warm")
+assert rp1.returncode != 0 and "Purity error" in rp1.stderr
+assert_parity(pp, "purity_bfs_repeated")
+
+# (5) field_bfs: changing ADT fields in unrelated module must trigger global field ambiguity check
+pfd = make_proj("field_bfs", {
+    "shapes": "pub data Primary { reviewAmount: Int }",
+    "other": "pub data Other { loneField: Int }\npub def alive(): Int = 0",
+    "consumer": '''use shapes.Primary
+pub def consume(): Int = {
+    let get = x -> x.reviewAmount;
+    get(Primary { reviewAmount: 7 })
+}''',
+    "main": "use other.alive\nuse consumer.consume\nuse std.str.intToStr\ndef main(): Void = printLn(intToStr(alive() + consume()))",
+})
+assert check_run(pfd).returncode == 0
+write_mod(pfd, "other", "pub data Other { reviewAmount: Int }\npub def alive(): Int = 0")
+rfd = assert_parity(pfd, "field_bfs_ambiguous")
+assert rfd.returncode != 0 and "Cannot infer struct type for field '.reviewAmount'" in rfd.stderr
+assert_parity(pfd, "field_bfs_repeated")
+
+# (6) new_qualified_dep: implicit module-qualified call to existing unloaded module must succeed like `--no-cache`
+pnq = make_proj("new_qualified_dep", {
+    "base": "pub def seed(): Int = 1",
+    "worker": "use base.seed\npub def work(): Int = seed()",
+    "newly": "pub def fresh(): Int = 9",
+    "main": "use worker.work\nuse std.str.intToStr\ndef main(): Void = printLn(intToStr(work()))",
+})
+assert check_run(pnq).returncode == 0
+write_mod(pnq, "worker", "use base.seed\npub def work(): Int = seed() + newly.fresh()")
+rnq = assert_parity(pnq, "new_qualified_dep")
+assert rnq.returncode == 0
+
+# (7) false_reject: stale `ssNonSendFns` on untouched relay module must NOT falsely reject once worker is fixed
+pfr = make_proj("false_reject", {
+    "state": state_src,
+    "worker": worker_bad,
+    "relay": "use worker.compute\npub def forward(i: Int): Int = compute(i)",
+    "runner": '''use relay.forward
+pub def go(): Void = {
+    let _ = parTabulate(4, (i: Int) -> i + 1);
+    let _ = forward(4);
+    ()
+}''',
+    "main": main_src,
+})
+assert check_run(pfr).returncode == 0
+write_mod(pfr, "worker", worker_clean)
+assert check_run(pfr).returncode == 0
+write_mod(pfr, "runner", '''use relay.forward
+pub def go(): Void = {
+    let _ = parTabulate(4, (i: Int) -> forward(i));
+    let _ = forward(4);
+    ()
+}''')
+rfr = assert_parity(pfr, "false_reject_now_safe")
+assert rfr.returncode == 0
+
+# (8) red_order: multi-file dirty check must preserve cold first-error ordering and snapshots
+pro = make_proj("red_order", {
+    "shapes": "pub data Primary { reviewAmount: Int }",
+    "other": "pub data Other { loneField: Int }\npub def alive(): Int = 0",
+    "consumer": '''use shapes.Primary
+pub def consume(): Int = {
+    let get = x -> x.reviewAmount;
+    get(Primary { reviewAmount: 7 })
+}''',
+    "failure": "pub def broken(): Int = 1",
+    "main": "use other.alive\nuse consumer.consume\nuse failure.broken\nuse std.str.intToStr\ndef main(): Void = printLn(intToStr(alive() + consume() + broken()))",
+})
+assert check_run(pro).returncode == 0
+before_ro = snap_hashes(pro)
+write_mod(pro, "other", "pub data Other { reviewAmount: Int }\npub def alive(): Int = 0")
+write_mod(pro, "failure", 'pub def broken(): Int = "wrong"')
+rro = assert_parity(pro, "red_order")
+assert rro.returncode != 0 and "Cannot infer struct type for field '.reviewAmount'" in rro.stderr
+assert snap_hashes(pro) == before_ro, "red_order must not clobber cached snapshots"
+print("PR191_P0_P1_REGRESSIONS_OK")
+PYEOF
 
 echo "PASS [p73_sdri_red_conc_bfs]: .sdri red-light fast-path, concSink incremental check & reverse-dep BFS cascade verified"
 PASS=$((PASS + 1))
