@@ -718,6 +718,58 @@ PYEOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p78_polynest_bin$EXE_EXT" "$TMP_DIR/p78_polynest.sdr"
 assert_eq "p78_polynest_exec" "1|40" "$("$TMP_DIR/p78_polynest_bin$EXE_EXT")"
 
+# Acyclic argument-doubling DAG chain (`D0..D12` doubling `(a, a)` -> 4096 leaves > 512 AST node budget):
+# `D12 Int` puts `Int` in top-level `targs` and hides `DoubledLeafBox` behind `D0`, ensuring
+# `icApplySubstBounded` exhausts `budget = 512` cleanly without exponential Type/adtInstKey blowup
+# and `icCollectBlockedNominal` still transitively blocks `DoubledLeafBox`.
+cat > "$TMP_DIR/p78_doubling.sdr" << 'EOF'
+use std.str.intToStr
+use sys.env.argCount
+
+data DoubledLeafBox {
+    dlVal: Cell Int,
+    dlTag: Int,
+}
+
+data D0 a { D0Wrap(DoubledLeafBox, a) }
+data D1 a { D1Wrap(D0 (a, a)) }
+data D2 a { D2Wrap(D1 (a, a)) }
+data D3 a { D3Wrap(D2 (a, a)) }
+data D4 a { D4Wrap(D3 (a, a)) }
+data D5 a { D5Wrap(D4 (a, a)) }
+data D6 a { D6Wrap(D5 (a, a)) }
+data D7 a { D7Wrap(D6 (a, a)) }
+data D8 a { D8Wrap(D7 (a, a)) }
+data D9 a { D9Wrap(D8 (a, a)) }
+data D10 a { D10Wrap(D9 (a, a)) }
+data D11 a { D11Wrap(D10 (a, a)) }
+data D12 a { D12Wrap(D11 (a, a)) }
+
+def mkDoubledLeafBox(n: Int): DoubledLeafBox = {
+    let k = if (argCount() < 0) 1 else 0;
+    DoubledLeafBox { dlVal: cell (n + k), dlTag: n * 2 }
+}
+
+def main(): Void = {
+    let arr: MutArray (D12 Int) = arrayNewZeroed(2);
+    let b = mkDoubledLeafBox(11);
+    b.dlVal <- @b.dlVal + 7;
+    printLn(intToStr(arrayLen(arr)) + "|" + intToStr(@b.dlVal + b.dlTag))
+}
+EOF
+"$SIDRA_BIN" -e -O2 -o "$TMP_DIR/p78_doubling.ll" "$TMP_DIR/p78_doubling.sdr"
+verify_ir "$TMP_DIR/p78_doubling.ll"
+"$PYTHON" - "$TMP_DIR/p78_doubling.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+m = re.search(r'^define [^\n]*@"?mkDoubledLeafBox"?\([^\n]*$', ir, re.M)
+assert m, "missing mkDoubledLeafBox in IR"
+assert "{ ptr, i64 }" in m.group(0), f"expected budget-exhausted nominal fallback to block DoubledLeafBox as {{ ptr, i64 }}, got: {m.group(0)}"
+print("OK: P7.8 acyclic doubling-chain budget & nominal fallback guard verified")
+PYEOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p78_doubling_bin$EXE_EXT" "$TMP_DIR/p78_doubling.sdr"
+assert_eq "p78_doubling_exec" "2|40" "$("$TMP_DIR/p78_doubling_bin$EXE_EXT")"
+
 # ==============================================================================
 # 4. Multi-CGU + Debug (`-g`) + Freestanding + JS + WasmGC Equivalence
 # ==============================================================================
