@@ -10,7 +10,7 @@ use std.str.{intToStr, strStartsWith, strEndsWith, strSplitChar}
 use std.path.{isAbsPath, pathDirname, pathJoin}
 use std.codec.{Value, VInt, VStr, VArr, VObj}
 use sys.fs.{fileExists, isDir, readDir, readFile}
-use ast.{Span, Def, FileModule, ModuleItem, ModDef, ItAlg, ItConcept, VariantDef, MethodDecl}
+use ast.{Span, Def, FileModule, ModuleItem, ModDef, Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, VariantDef, MethodDecl}
 use diag.{
     SourceFile,
     MkSourceFile,
@@ -20,6 +20,8 @@ use diag.{
     diagRegisterFile,
     diagRegisteredFiles,
     diagLastError,
+    diagTakeErrors,
+    diagTakeErrorRecords,
     diagSetCaptureWarnings,
     diagBeginSpeculativeWarnings,
     diagCommitSpeculativeWarnings,
@@ -45,7 +47,7 @@ use json.{stringify as jsonStringify}
 use toml.{parse as tomlParse}
 use infer.{InferOutput, CheckCacheCtx, MkCheckCacheCtx, inferProgram, inferProgramForCheck}
 use core.pipeline.{ConcCheckSummary, lowerToCoreForCheck, lowerToCoreForCheckWithSummary}
-use pkg.{findProjectRoot, Manifest, ResolvedPkg, resolveProjectGraph, toLoaderPkgSpecs, buildSelfPkgGraph}
+use pkg.{findProjectRoot, Manifest, ResolvedPkg, resolveProjectGraph, toLoaderPkgSpecs, buildSelfPkgGraph, pkgLastRawLocalDepPaths}
 use sdri_cache.{
     SdriModEntry,
     SdriSnapshot,
@@ -292,6 +294,7 @@ def collectPkgWatchFingerprints(
     };
     addPkgCandidateWatches(projDir, rootMf, rootSpec.pkgName, rootSpec.srcRoots);
     addWatch("dir:" + pathJoin(projDir, "tests"));
+    forEach(pkgLastRawLocalDepPaths(), rawP -> addWatch("link:" + rawP));
     let visitedRaw: Map String Bool = mapNew();
     collectRawDepLinkWatchesRec(projDir, visitedRaw, addWatch);
     forEach(resolvedPkgs, (rp: ResolvedPkg) -> {
@@ -410,20 +413,24 @@ pub data ResolvedDefLoc {
     DefLocMissing,
 }
 
-def defMatchesSymName(dd: Def, sn: String, qname: String): Bool =
-    if (dd.ident == sn || dd.ident == qname) true
-    else match dd.item {
-        ItAlg(_, vs) -> any(vs, (v: VariantDef) -> v.vname == sn || v.vname == qname),
-        ItConcept(_, _, _, ms) -> any(ms, (m: MethodDecl) -> m.mname == sn || m.mname == qname),
-        _ -> false,
-    }
+def defMatchesOrigDef(dd: Def, origDef: Def, sn: String): Bool = match (origDef.item, dd.item) {
+    (ItForm(_), ItForm(_)) -> dd.ident == sn || dd.ident == origDef.ident,
+    (ItConcept(_, _, _, _), ItConcept(_, _, _, ms)) ->
+        dd.ident == sn || dd.ident == origDef.ident || any(ms, (m: MethodDecl) -> m.mname == sn || m.mname == origDef.ident),
+    (ItAlg(_, _), ItAlg(_, vs)) ->
+        dd.ident == sn || dd.ident == origDef.ident || any(vs, (v: VariantDef) -> v.vname == sn || v.vname == origDef.ident),
+    (ItAlias(_, _), ItAlias(_, _)) -> dd.ident == sn || dd.ident == origDef.ident,
+    (ItExtern(_, _, _, _), ItExtern(_, _, _, _)) -> dd.ident == sn || dd.ident == origDef.ident,
+    (ItInstance(_, _, _, _), ItInstance(_, _, _, _)) -> dd.ident == sn || dd.ident == origDef.ident,
+    _ -> false,
+}
 
-def findLiveSpanInDepDoc(depDoc: DocState, qname: String): Option Span = {
-    let sn = stateShortSymName(qname);
+def findLiveSpanInDepDoc(depDoc: DocState, origDef: Def): Option Span = {
+    let sn = stateShortSymName(origDef.ident);
     let byInfer = match depDoc.dsInfer {
         Some(depInf) if (!depDoc.dsHadErr && depDoc.dsFileId > 0) ->
             findMap(depInf.defs, (dd: Def) ->
-                if (dd.dpos.fileId == depDoc.dsFileId && (dd.ident == qname || defMatchesSymName(dd, sn, qname))) Some(dd.dpos)
+                if (dd.dpos.fileId == depDoc.dsFileId && defMatchesOrigDef(dd, origDef, sn)) Some(dd.dpos)
                 else None
             ),
         _ -> None,
@@ -435,7 +442,7 @@ def findLiveSpanInDepDoc(depDoc: DocState, qname: String): Option Span = {
                 match depDoc.dsParsed {
                     Some(fm) -> findMap(fm.items, (item: ModuleItem) -> match item {
                         ModDef(_, dd) ->
-                            if (defMatchesSymName(dd, sn, qname) && dd.dpos.start >= 0 && dd.dpos.end <= strLen(depDoc.dsText)) Some(dd.dpos)
+                            if (defMatchesOrigDef(dd, origDef, sn) && dd.dpos.start >= 0 && dd.dpos.end <= strLen(depDoc.dsText)) Some(dd.dpos)
                             else None,
                         _ -> None,
                     }),
@@ -466,7 +473,7 @@ pub def resolveDocDefSpanAndFileInServerRes(ss: ServerState, doc: DocState, d: D
                         Some(depDoc) -> {
                             let depReliable = (!depDoc.dsHadErr && depDoc.dsFileId > 0) || depDoc.dsParsedFresh;
                             if (doc.dsHadErr || depDoc.dsText != sf.sfContent || depDoc.dsFileId <= 0) {
-                                match findLiveSpanInDepDoc(depDoc, d.ident) {
+                                match findLiveSpanInDepDoc(depDoc, d) {
                                     Some(liveSp) -> DefLocFound(MkSourceFile {
                                         sfPath: depDoc.dsPath,
                                         sfContent: depDoc.dsText,
@@ -624,6 +631,7 @@ def collectGroupedDiagnostics(
     docPath: String,
     docText: String,
     errMsgOpt: Option String,
+    firstErrUnspanned: Bool,
     errRecs: List DiagRecord,
     warnRecs: Vec DiagRecord,
     extraOwnWarns: List DiagRecord,
@@ -634,15 +642,17 @@ def collectGroupedDiagnostics(
     let orderRev: Cell (List String) = cell Nil;
     let docCanon = loaderCanonicalPath(docPath);
 
+    match (errMsgOpt, errRecs) {
+        (Some(errMsg), Nil) ->
+            appendGroupedDiag(groupedRev, orderRev, docUri, makeDiagObj(makeLspRange(docText, 0, 1), None, errMsg)),
+        (Some(errMsg), Cons(_, _)) if (firstErrUnspanned) ->
+            appendGroupedDiag(groupedRev, orderRev, docUri, makeDiagObj(makeLspRange(docText, 0, 1), None, errMsg)),
+        _ -> (),
+    };
     forEach(errRecs, (rec: DiagRecord) -> {
         let (tUri, dVal) = diagTargetForRecord(ss, docUri, docPath, docText, 1, rec, files);
         appendGroupedDiag(groupedRev, orderRev, tUri, dVal)
     });
-    match (errMsgOpt, errRecs) {
-        (Some(errMsg), Nil) ->
-            appendGroupedDiag(groupedRev, orderRev, docUri, makeDiagObj(makeLspRange(docText, 0, 1), None, errMsg)),
-        _ -> (),
-    };
 
     let nWarns = vecLen(warnRecs);
     let wi = cell 0;
@@ -1219,7 +1229,7 @@ def analyzeSingleDocCore(
                     let nextFileId = if (docReloaded) fid
                         else match prevDocOpt { Some(p) -> p.dsFileId, None -> fid };
                     let (grouped, orderedUris) = collectGroupedDiagnostics(
-                        ss, uri, path, text, None, Nil, warnRecsSnap, extraOwnWarns, filesSnap, false
+                        ss, uri, path, text, None, false, Nil, warnRecsSnap, extraOwnWarns, filesSnap, false
                     );
                     let (pubUris, docDiags, foreignOpt) = publishGroupedDiagnostics(
                         ss, uri, grouped, orderedUris
@@ -1249,7 +1259,7 @@ def analyzeSingleDocCore(
                         dsPkgGen: pkgGen,
                     }, extChanges, pkgInvalidated))
                 },
-                SdriHitErr(errMsg, _) -> {
+                SdriHitErr(errMsg, multiErrs, _) -> {
                     let warnRecsSnap = diagTakeCapturedWarnRecs();
                     diagSetCaptureWarnings(false);
                     let filesSnap = diagRegisteredFiles();
@@ -1260,9 +1270,22 @@ def analyzeSingleDocCore(
                             Some((_, wrs)) -> wrs,
                             None -> Nil,
                         };
-                    let errRecs = match diagLastError() { Some(r) -> [r], None -> Nil };
+                    let lastErrOpt = diagLastError();
+                    let recList = diagTakeErrorRecords();
+                    let errRecs = match recList {
+                        Nil -> match lastErrOpt { Some(r) -> [r], None -> Nil },
+                        _ -> recList,
+                    };
+                    let firstErrUnspanned = match (lastErrOpt, errRecs) {
+                        (None, Cons(_, _)) -> true,
+                        _ -> false,
+                    };
+                    let firstErrMsg = match multiErrs {
+                        Cons(firstE, _) -> firstE,
+                        Nil -> errMsg,
+                    };
                     let (grouped, orderedUris) = collectGroupedDiagnostics(
-                        ss, uri, path, text, Some(errMsg), errRecs, warnRecsSnap, extraOwnWarns, filesSnap, false
+                        ss, uri, path, text, Some(firstErrMsg), firstErrUnspanned, errRecs, warnRecsSnap, extraOwnWarns, filesSnap, false
                     );
                     let (pubUris, docDiags, foreignOpt) = publishGroupedDiagnostics(
                         ss, uri, grouped, orderedUris
@@ -1333,7 +1356,7 @@ def analyzeSingleDocCore(
                     let negProbes = buildNegProbeMap(negList, None);
                     let warnByCanon = buildWarnRecsByCanon(filesSnap, warnRecsSnap);
                     let (grouped, orderedUris) = collectGroupedDiagnostics(
-                        ss, uri, path, text, None, Nil, warnRecsSnap, Nil, filesSnap, false
+                        ss, uri, path, text, None, false, Nil, warnRecsSnap, Nil, filesSnap, false
                     );
                     let (pubUris, docDiags, foreignOpt) = publishGroupedDiagnostics(
                         ss, uri, grouped, orderedUris
@@ -1364,9 +1387,23 @@ def analyzeSingleDocCore(
                     }, extChanges, pkgInvalidated)
                 },
                 Err(errMsg) -> {
-                    let errRecs = match diagLastError() { Some(r) -> [r], None -> Nil };
+                    let lastErrOpt = diagLastError();
+                    let recList = diagTakeErrorRecords();
+                    let errRecs = match recList {
+                        Nil -> match lastErrOpt { Some(r) -> [r], None -> Nil },
+                        _ -> recList,
+                    };
+                    let firstErrUnspanned = match (lastErrOpt, errRecs) {
+                        (None, Cons(_, _)) -> true,
+                        _ -> false,
+                    };
+                    let extraErrs = diagTakeErrors();
+                    let firstErrMsg = match extraErrs {
+                        Cons(firstE, _) -> firstE,
+                        Nil -> errMsg,
+                    };
                     let (grouped, orderedUris) = collectGroupedDiagnostics(
-                        ss, uri, path, text, Some(errMsg), errRecs, warnRecsSnap, Nil, filesSnap, false
+                        ss, uri, path, text, Some(firstErrMsg), firstErrUnspanned, errRecs, warnRecsSnap, Nil, filesSnap, false
                     );
                     let (pubUris, docDiags, foreignOpt) = publishGroupedDiagnostics(
                         ss, uri, grouped, orderedUris
@@ -1454,6 +1491,26 @@ def docHasOwnWarnings(doc: DocState): Bool = {
     })
 }
 
+def isManifestOrLockPath(p: String): Bool =
+    strEndsWith(p, "/sidra.toml")
+    || strEndsWith(p, "/sidra.local.toml")
+    || strEndsWith(p, "/sidra.lock")
+    || strEndsWith(p, "\\sidra.toml")
+    || strEndsWith(p, "\\sidra.local.toml")
+    || strEndsWith(p, "\\sidra.lock")
+    || p == "sidra.toml"
+    || p == "sidra.local.toml"
+    || p == "sidra.lock"
+
+def currentDocPkgRootCanon(filePath: String): String = {
+    let dir = pathDirname(filePath);
+    let searchDir = if (strLen(dir) == 0) "." else dir;
+    match findProjectRoot(searchDir) {
+        Some(r) -> loaderCanonicalPath(r),
+        None -> "",
+    }
+}
+
 def docIsAffectedByPkgInvalidation(doc: DocState, invPkgRoots: Map String Int): Bool =
     if (strLen(doc.dsPkgRoot) == 0) false
     else match mapGet(invPkgRoots, doc.dsPkgRoot) {
@@ -1465,14 +1522,23 @@ def refreshAffectedOpenDocsList(
     ss: ServerState,
     skipUriSet: Map String Bool,
     changes: List (String, String, String, Option DocState),
-    invPkgRoots: Map String Int
-): Void =
+    invPkgRoots: Map String Int,
+    watchedManifestDirs: Map String Bool
+): Void = {
+    let checkPkgMembership = vecLen(mapKeys(watchedManifestDirs)) > 0 || vecLen(mapKeys(invPkgRoots)) > 0;
     forEach(@ss.ssOpenUris, otherUri -> {
         if (!mapContains(skipUriSet, otherUri)) {
             match mapGet(ss.ssDocs, otherUri) {
                 None -> (),
                 Some(otherDoc) -> {
-                    let pkgHit = docIsAffectedByPkgInvalidation(otherDoc, invPkgRoots);
+                    let pkgMembershipHit =
+                        if (!checkPkgMembership) false
+                        else {
+                            let curRoot = currentDocPkgRootCanon(otherDoc.dsPath);
+                            (curRoot != otherDoc.dsPkgRoot)
+                            || (strLen(curRoot) > 0 && mapContains(watchedManifestDirs, curRoot))
+                        };
+                    let pkgHit = docIsAffectedByPkgInvalidation(otherDoc, invPkgRoots) || pkgMembershipHit;
                     let directHitOpt = findMap(changes, ((cu, cc, ch, docOpt)) ->
                         if (docIsAffectedByChange(otherDoc, cu, cc, ch)) Some((cu, cc, docOpt))
                         else None
@@ -1543,6 +1609,7 @@ def refreshAffectedOpenDocsList(
             }
         }
     })
+}
 
 pub def refreshOtherOpenDocs(ss: ServerState, skipUri: String): Void = {
     let skipCanon = loaderCanonicalPath(uriToPath(skipUri));
@@ -1570,7 +1637,7 @@ pub def analyzeAndPublish(ss: ServerState, uri: String, text: String, version: I
     let canon = loaderCanonicalPath(path);
     let newHash = fastHash128Hex(text);
     let prevDocOpt = mapGet(ss.ssDocs, uri);
-    let prevPkgGen = match prevDocOpt { Some(p) -> p.dsPkgGen, None -> 0 };
+    let (prevPkgRoot, prevPkgGen) = match prevDocOpt { Some(p) -> (p.dsPkgRoot, p.dsPkgGen), None -> ("", 0) };
     mapInsert(ss.ssCanonToUri, canon, uri);
     loaderSetOverlay(path, text);
     trackOpenUri(ss, uri);
@@ -1583,16 +1650,28 @@ pub def analyzeAndPublish(ss: ServerState, uri: String, text: String, version: I
         allChangesRev <- Cons((eu, ec, eh, None), @allChangesRev)
     );
     let invPkgRoots: Map String Int = mapNew();
-    if ((pkgInvalidated || (prevPkgGen != newDoc.dsPkgGen && prevPkgGen > 0)) && strLen(newDoc.dsPkgRoot) > 0) {
-        mapInsert(invPkgRoots, newDoc.dsPkgRoot, newDoc.dsPkgGen)
+    let watchedManifestDirs: Map String Bool = mapNew();
+    let rootChanged = match prevDocOpt {
+        Some(_) -> newDoc.dsPkgRoot != prevPkgRoot,
+        None -> false,
     };
-    refreshAffectedOpenDocsList(ss, skipSet, listRev(@allChangesRev), invPkgRoots)
+    if ((pkgInvalidated || rootChanged || (prevPkgGen != newDoc.dsPkgGen && prevPkgGen > 0))) {
+        if (strLen(newDoc.dsPkgRoot) > 0) {
+            mapInsert(invPkgRoots, newDoc.dsPkgRoot, newDoc.dsPkgGen);
+            mapInsert(watchedManifestDirs, newDoc.dsPkgRoot, true)
+        };
+        if (strLen(prevPkgRoot) > 0) {
+            mapInsert(watchedManifestDirs, prevPkgRoot, true)
+        }
+    };
+    refreshAffectedOpenDocsList(ss, skipSet, listRev(@allChangesRev), invPkgRoots, watchedManifestDirs)
 }
 
 pub def analyzeBurstAndPublish(ss: ServerState, updates: List (String, String, Int)): Void = {
     let updatedSet: Map String Bool = mapNew();
     let allChangesRev: Cell (List (String, String, String, Option DocState)) = cell Nil;
     let invPkgRoots: Map String Int = mapNew();
+    let watchedManifestDirs: Map String Bool = mapNew();
     // 1. Apply all overlays first so cross-module references see the full batch
     forEach(updates, ((uri, text, _)) -> {
         let path = uriToPath(uri);
@@ -1607,11 +1686,22 @@ pub def analyzeBurstAndPublish(ss: ServerState, updates: List (String, String, I
         let path = uriToPath(uri);
         let canon = loaderCanonicalPath(path);
         let newHash = fastHash128Hex(text);
-        let prevPkgGen = match mapGet(ss.ssDocs, uri) { Some(p) -> p.dsPkgGen, None -> 0 };
+        let prevDocOpt = mapGet(ss.ssDocs, uri);
+        let (prevPkgRoot, prevPkgGen) = match prevDocOpt { Some(p) -> (p.dsPkgRoot, p.dsPkgGen), None -> ("", 0) };
         let (newDoc, extChanges, pkgInvalidated) = analyzeSingleDocCore(ss, uri, text, ver);
         mapInsert(ss.ssDocs, uri, newDoc);
-        if ((pkgInvalidated || (prevPkgGen != newDoc.dsPkgGen && prevPkgGen > 0)) && strLen(newDoc.dsPkgRoot) > 0) {
-            mapInsert(invPkgRoots, newDoc.dsPkgRoot, newDoc.dsPkgGen)
+        let rootChanged = match prevDocOpt {
+            Some(_) -> newDoc.dsPkgRoot != prevPkgRoot,
+            None -> false,
+        };
+        if (pkgInvalidated || rootChanged || (prevPkgGen != newDoc.dsPkgGen && prevPkgGen > 0)) {
+            if (strLen(newDoc.dsPkgRoot) > 0) {
+                mapInsert(invPkgRoots, newDoc.dsPkgRoot, newDoc.dsPkgGen);
+                mapInsert(watchedManifestDirs, newDoc.dsPkgRoot, true)
+            };
+            if (strLen(prevPkgRoot) > 0) {
+                mapInsert(watchedManifestDirs, prevPkgRoot, true)
+            }
         };
         allChangesRev <- Cons((uri, canon, newHash, Some(newDoc)), @allChangesRev);
         forEach(extChanges, ((eu, ec, eh)) ->
@@ -1619,19 +1709,25 @@ pub def analyzeBurstAndPublish(ss: ServerState, updates: List (String, String, I
         )
     });
     // 3. Refresh every other affected open URI at most once
-    refreshAffectedOpenDocsList(ss, updatedSet, listRev(@allChangesRev), invPkgRoots)
+    refreshAffectedOpenDocsList(ss, updatedSet, listRev(@allChangesRev), invPkgRoots, watchedManifestDirs)
 }
 
 pub def handleWatchedFileChanges(ss: ServerState, changedUris: List String): Void = {
     let skipSet: Map String Bool = mapNew();
     let changesRev: Cell (List (String, String, String, Option DocState)) = cell Nil;
     let invPkgRoots: Map String Int = mapNew();
+    let watchedManifestDirs: Map String Bool = mapNew();
 
     // Check if any cached package root had its fingerprints or manifest/lock/link files touched
     let changedCanonsRev: Cell (List String) = cell Nil;
     forEach(changedUris, cu -> {
         let p = uriToPath(cu);
-        changedCanonsRev <- Cons(loaderCanonicalPath(p), @changedCanonsRev)
+        let c = loaderCanonicalPath(p);
+        changedCanonsRev <- Cons(c, @changedCanonsRev);
+        if (isManifestOrLockPath(p)) {
+            let mdir = loaderCanonicalPath(pathDirname(p));
+            if (strLen(mdir) > 0) mapInsert(watchedManifestDirs, mdir, true)
+        }
     });
     let changedCanons = listRev(@changedCanonsRev);
 
@@ -1652,7 +1748,8 @@ pub def handleWatchedFileChanges(ss: ServerState, changedUris: List String): Voi
                     let wc = loaderCanonicalPath(rawWp);
                     any(changedCanons, cc -> cc == wc)
                 });
-                if (fpDirty || watchPathTouched) {
+                let manifestDirHit = mapContains(watchedManifestDirs, projRoot);
+                if (fpDirty || watchPathTouched || manifestDirHit) {
                     let _ = mapRemove(ss.ssPkgCache, projRoot);
                     let bumped = @ss.ssPkgGenSeq + 1;
                     ss.ssPkgGenSeq <- bumped;
@@ -1677,10 +1774,10 @@ pub def handleWatchedFileChanges(ss: ServerState, changedUris: List String): Voi
         }
     );
 
-    let hasPkgInv = vecLen(mapKeys(invPkgRoots)) > 0;
+    let hasPkgInv = vecLen(mapKeys(invPkgRoots)) > 0 || vecLen(mapKeys(watchedManifestDirs)) > 0;
     let hasChanges = match @changesRev { Nil -> false, _ -> true };
     if (hasPkgInv || hasChanges) {
-        refreshAffectedOpenDocsList(ss, skipSet, listRev(@changesRev), invPkgRoots)
+        refreshAffectedOpenDocsList(ss, skipSet, listRev(@changesRev), invPkgRoots, watchedManifestDirs)
     }
 }
 

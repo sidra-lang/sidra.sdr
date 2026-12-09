@@ -255,7 +255,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_p75_lsp_") as td:
     assert client.wait_diag_for(core_u) == []
     assert client.wait_diag_for(mid_u) == []
     app_err = client.wait_diag_for(app_u)
-    assert len(app_err) == 1 and app_err[0]["severity"] == 1, f"expected type error in app.sdr, got: {app_err}"
+    assert len(app_err) >= 1 and all(d["severity"] == 1 for d in app_err) and any("String" in d["message"] for d in app_err), f"expected type error in app.sdr, got: {app_err}"
 
     # Verify CLI parity on disk for app.sdr
     core_p.write_text(core_iface_chg, encoding="utf-8")
@@ -1039,6 +1039,132 @@ with tempfile.TemporaryDirectory(prefix="sidra_p75_lsp_") as td:
     assert rem_def["result"] is None, f"expected null definition for removed dep symbol, got: {rem_def}"
     rem_hov = client.request("textDocument/hover", {"textDocument": {"uri": rem_a_u}, "position": {"line": 1, "character": rem_col}})
     assert "Deprecated identity docs." not in rem_hov["result"]["contents"]["value"], rem_hov
+
+    # =========================================================================
+    # 18. R4 P1 #1: Transitive root override symlink retarget
+    # =========================================================================
+    p_trans = root / "r4_transitive_override"
+    (p_trans / "app/src").mkdir(parents=True)
+    (p_trans / "layout/mid/src").mkdir(parents=True)
+    (p_trans / "old/src").mkdir(parents=True)
+    (p_trans / "new/src").mkdir(parents=True)
+    (p_trans / "app/sidra.toml").write_text('name = "app"\nversion = "0.1.0"\n[deps]\nmid = { path = "../layout/mid" }\n', encoding="utf-8")
+    (p_trans / "app/sidra.local.toml").write_text('[overrides]\nleaf = { path = "../linked" }\n', encoding="utf-8")
+    (p_trans / "layout/mid/sidra.toml").write_text('name = "mid"\nversion = "0.1.0"\n[deps]\nleaf = { path = "../unused" }\n', encoding="utf-8")
+    (p_trans / "layout/mid/src/lib.sdr").write_text("use leaf.lib.compute\npub def relay() = compute()\n", encoding="utf-8")
+    (p_trans / "old/sidra.toml").write_text('name = "leaf"\nversion = "0.1.0"\n', encoding="utf-8")
+    (p_trans / "new/sidra.toml").write_text('name = "leaf"\nversion = "0.1.0"\n', encoding="utf-8")
+    (p_trans / "old/src/lib.sdr").write_text("pub def compute(): Int = 1\n", encoding="utf-8")
+    (p_trans / "new/src/lib.sdr").write_text('pub def compute(): String = "new"\n', encoding="utf-8")
+    trans_main = p_trans / "app/src/main.sdr"
+    trans_src = "use mid.lib.relay\ndef main(): Int = relay()\n"
+    trans_main.write_text(trans_src, encoding="utf-8")
+    trans_main_u = trans_main.resolve().as_uri()
+    trans_link = p_trans / "layout/linked"
+    try:
+        trans_link.symlink_to(p_trans / "old", target_is_directory=True)
+    except OSError:
+        pass
+    else:
+        client.sync_clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": trans_main_u, "languageId": "sidra", "version": 1, "text": trans_src}})
+        assert client.wait_diag_for(trans_main_u) == []
+        trans_link.unlink()
+        trans_link.symlink_to(p_trans / "new", target_is_directory=True)
+        client.sync_clear()
+        client.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": trans_link.as_uri(), "type": 2}]})
+        trans_diags = client.wait_diag_for(trans_main_u)
+        assert len(trans_diags) == 1 and trans_diags[0]["code"] == "type", f"expected transitive override symlink watch error: {trans_diags}"
+
+    # =========================================================================
+    # 19. R4 P1 #2: Manifest delete + recreate & invalid-to-valid recovery across tabs
+    # =========================================================================
+    p_mrec = root / "r4_manifest_recreate_healthy"
+    (p_mrec / "scripts").mkdir(parents=True)
+    (p_mrec / "src").mkdir(parents=True)
+    (p_mrec / "layout/replacement").mkdir(parents=True)
+    mrec_toml_raw = 'name = "app"\nversion = "0.1.0"\nentry = "scripts/a.sdr"\nsrc_dir = "src"\n'
+    mrec_toml = p_mrec / "sidra.toml"
+    mrec_toml.write_text(mrec_toml_raw, encoding="utf-8")
+    (p_mrec / "scripts/dep.sdr").write_text("pub def compute(): Int = 1\n", encoding="utf-8")
+    (p_mrec / "src/dep.sdr").write_text("pub def compute(): Int = 1\n", encoding="utf-8")
+    (p_mrec / "layout/replacement/dep.sdr").write_text('pub def compute(): String = "new"\n', encoding="utf-8")
+    mrec_src = "use dep.compute\ndef main(): Int = compute()\n"
+    mrec_a = p_mrec / "scripts/a.sdr"
+    mrec_b = p_mrec / "scripts/b.sdr"
+    mrec_a.write_text(mrec_src, encoding="utf-8")
+    mrec_b.write_text(mrec_src, encoding="utf-8")
+    mrec_toml_u = mrec_toml.resolve().as_uri()
+    mrec_a_u = mrec_a.resolve().as_uri()
+    mrec_b_u = mrec_b.resolve().as_uri()
+
+    client.sync_clear()
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": mrec_a_u, "languageId": "sidra", "version": 1, "text": mrec_src}})
+    assert client.wait_diag_for(mrec_a_u) == []
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": mrec_b_u, "languageId": "sidra", "version": 1, "text": mrec_src}})
+    assert client.wait_diag_for(mrec_b_u) == []
+
+    mrec_toml.unlink()
+    client.sync_clear()
+    client.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": mrec_toml_u, "type": 3}]})
+    assert client.wait_diag_for(mrec_a_u) == []
+    assert client.wait_diag_for(mrec_b_u) == []
+
+    mrec_toml.write_text(mrec_toml_raw.replace('"src"', '"layout/replacement"'), encoding="utf-8")
+    client.sync_clear()
+    client.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": mrec_toml_u, "type": 1}]})
+    assert len(client.wait_diag_for(mrec_a_u)) == 1
+    assert len(client.wait_diag_for(mrec_b_u)) == 1, "expected recreated manifest to refresh healthy sibling B"
+
+    # =========================================================================
+    # 20. R4 P2: Same short name replacement across declaration kinds returns null
+    # =========================================================================
+    p_kind = root / "r4_kind_replace"
+    p_kind.mkdir(parents=True)
+    kd_dep = p_kind / "dep.sdr"
+    kd_a = p_kind / "a.sdr"
+    kd_dep.write_text("/// Original fn docs.\npub def compute(): Int = 1\n", encoding="utf-8")
+    kd_a_src = "use dep.compute\ndef main(): Int = compute()\n"
+    kd_a.write_text(kd_a_src, encoding="utf-8")
+    kd_dep_u = kd_dep.resolve().as_uri()
+    kd_a_u = kd_a.resolve().as_uri()
+
+    client.sync_clear()
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": kd_dep_u, "languageId": "sidra", "version": 1, "text": "/// Original fn docs.\npub def compute(): Int = 1\n"}})
+    assert client.wait_diag_for(kd_dep_u) == []
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": kd_a_u, "languageId": "sidra", "version": 1, "text": kd_a_src}})
+    assert client.wait_diag_for(kd_a_u) == []
+    client.sync_clear()
+    client.notify("textDocument/didChange", {"textDocument": {"uri": kd_a_u, "version": 2}, "contentChanges": [{"text": kd_a_src + "def broken(): Int = (\n"}]})
+    assert len(client.wait_diag_for(kd_a_u)) >= 1
+    kd_repl = "\n\n/// Concept method docs.\npub concept HasCompute a { def compute(x: a): String }\n"
+    kd_dep.write_text(kd_repl, encoding="utf-8")
+    client.sync_clear()
+    client.notify("textDocument/didChange", {"textDocument": {"uri": kd_dep_u, "version": 2}, "contentChanges": [{"text": kd_repl}]})
+    assert client.wait_diag_for(kd_dep_u) == []
+    client.sync()
+    kd_col = kd_a_src.splitlines()[1].index("compute") + 1
+    kd_def = client.request("textDocument/definition", {"textDocument": {"uri": kd_a_u}, "position": {"line": 1, "character": kd_col}})
+    assert kd_def["result"] is None, f"expected null definition when top def replaced by concept method: {kd_def}"
+    kd_hov = client.request("textDocument/hover", {"textDocument": {"uri": kd_a_u}, "position": {"line": 1, "character": kd_col}})
+    assert "Concept method docs." not in kd_hov["result"]["contents"]["value"] and "Original fn docs." not in kd_hov["result"]["contents"]["value"], kd_hov
+
+    # =========================================================================
+    # 21. P7.4 integration: True multi-error publishing in a single file
+    # =========================================================================
+    p_me = root / "r4_multi_err"
+    p_me.mkdir(parents=True)
+    me_f = p_me / "multi.sdr"
+    me_src = (
+        "def f1(): Int = \"e1\"\n"
+        "def f2(): Bool = 42\n"
+    )
+    me_f.write_text(me_src, encoding="utf-8")
+    me_u = me_f.resolve().as_uri()
+    client.sync_clear()
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": me_u, "languageId": "sidra", "version": 1, "text": me_src}})
+    me_diags = client.wait_diag_for(me_u)
+    assert len(me_diags) == 2 and {d["range"]["start"]["line"] for d in me_diags} == {0, 1}, f"expected 2 distinct error diagnostics from P7.4, got: {me_diags}"
 
     shut = client.request("shutdown")
     assert shut["result"] is None

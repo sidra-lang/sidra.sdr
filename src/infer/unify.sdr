@@ -105,6 +105,9 @@ pub data TySubst {
         tsWatched: Cell (Option (MutArray Bool)),
         tsWatchedSparse: Map Int Bool,
         tsTouchedSlots: Cell (List Int),
+        tsTrailActive: Cell Bool,
+        tsSlotTrail: Cell (List (Int, Option Type, Bool)),
+        tsNamedTrail: Cell (List (String, Option Type)),
     },
 }
 
@@ -121,6 +124,9 @@ pub def tySubstNew(): TySubst = TySubst {
     tsWatched: cell None,
     tsWatchedSparse: mapNew(),
     tsTouchedSlots: cell Nil,
+    tsTrailActive: cell false,
+    tsSlotTrail: cell Nil,
+    tsNamedTrail: cell Nil,
 }
 
 // Dense flat-array-backed substitution for `InferCtx.subst`, where fresh tyvar IDs grow
@@ -134,6 +140,9 @@ pub def tySubstWithCap(cap: Int): TySubst = TySubst {
     tsWatched: cell None,
     tsWatchedSparse: mapNew(),
     tsTouchedSlots: cell Nil,
+    tsTrailActive: cell false,
+    tsSlotTrail: cell Nil,
+    tsNamedTrail: cell Nil,
 }
 
 pub def tySubstSetWatched(sub: TySubst, watched: MutArray Bool): Void = {
@@ -185,23 +194,32 @@ pub def substGetSlot(sub: TySubst, slot: Int): Option Type =
     }
 
 pub def substInsertSlot(sub: TySubst, slot: Int, ty: Type): Void = {
-    match @sub.tsWatched {
+    let wasWatched = match @sub.tsWatched {
         Some(w) if (slot >= 0 && slot < arrayLen(w) && arrayGet(w, slot)) -> {
             arraySet(w, slot, false);
-            sub.tsTouchedSlots <- Cons(slot, @sub.tsTouchedSlots)
+            sub.tsTouchedSlots <- Cons(slot, @sub.tsTouchedSlots);
+            true
         },
         _ ->
             if (mapLen(sub.tsWatchedSparse) > 0 && mapContains(sub.tsWatchedSparse, slot)) {
                 let _ = mapRemove(sub.tsWatchedSparse, slot);
-                sub.tsTouchedSlots <- Cons(slot, @sub.tsTouchedSlots)
-            },
+                sub.tsTouchedSlots <- Cons(slot, @sub.tsTouchedSlots);
+                true
+            } else false,
     };
     if (!sub.tsUseFlat || slot < 0 || slot >= freshFlatMaxSlot()) {
+        if (@sub.tsTrailActive) {
+            sub.tsSlotTrail <- Cons((slot, mapGet(sub.tsFreshSparse, slot), wasWatched), @sub.tsSlotTrail)
+        };
         mapInsert(sub.tsFreshSparse, slot, ty)
     } else {
         let arr0 = @sub.tsFresh;
         let arr = if (slot < arrayLen(arr0)) arr0 else growTySubstFlat(sub.tsFresh, slot);
-        match arrayGet(arr, slot) {
+        let prevOpt = arrayGet(arr, slot);
+        if (@sub.tsTrailActive) {
+            sub.tsSlotTrail <- Cons((slot, prevOpt, wasWatched), @sub.tsSlotTrail)
+        };
+        match prevOpt {
             None -> sub.tsFreshLen <- @sub.tsFreshLen + 1,
             Some(_) -> (),
         };
@@ -211,13 +229,20 @@ pub def substInsertSlot(sub: TySubst, slot: Int, ty: Type): Void = {
 
 pub def substRemoveSlot(sub: TySubst, slot: Int): Void =
     if (!sub.tsUseFlat || slot < 0 || slot >= freshFlatMaxSlot()) {
+        if (@sub.tsTrailActive) {
+            sub.tsSlotTrail <- Cons((slot, mapGet(sub.tsFreshSparse, slot), false), @sub.tsSlotTrail)
+        };
         let _ = mapRemove(sub.tsFreshSparse, slot);
         ()
     } else {
         let arr = @sub.tsFresh;
         if (slot < arrayLen(arr)) {
-            match arrayGet(arr, slot) {
+            let prevOpt = arrayGet(arr, slot);
+            match prevOpt {
                 Some(_) -> {
+                    if (@sub.tsTrailActive) {
+                        sub.tsSlotTrail <- Cons((slot, prevOpt, false), @sub.tsSlotTrail)
+                    };
                     arraySet(arr, slot, None);
                     sub.tsFreshLen <- @sub.tsFreshLen - 1
                 },
@@ -225,6 +250,76 @@ pub def substRemoveSlot(sub: TySubst, slot: Int): Void =
             }
         }
     }
+
+def substRestoreSlotRaw(sub: TySubst, slot: Int, prevOpt: Option Type): Void =
+    if (!sub.tsUseFlat || slot < 0 || slot >= freshFlatMaxSlot()) {
+        match prevOpt {
+            Some(t) -> mapInsert(sub.tsFreshSparse, slot, t),
+            None -> { let _ = mapRemove(sub.tsFreshSparse, slot); () },
+        }
+    } else {
+        let arr = @sub.tsFresh;
+        if (slot < arrayLen(arr)) {
+            match (arrayGet(arr, slot), prevOpt) {
+                (None, Some(t)) -> {
+                    sub.tsFreshLen <- @sub.tsFreshLen + 1;
+                    arraySet(arr, slot, Some(t))
+                },
+                (Some(_), None) -> {
+                    sub.tsFreshLen <- @sub.tsFreshLen - 1;
+                    arraySet(arr, slot, None)
+                },
+                (_, Some(t)) -> arraySet(arr, slot, Some(t)),
+                (None, None) -> (),
+            }
+        }
+    }
+
+pub def tySubstBeginTxn(sub: TySubst): List Int = {
+    sub.tsTrailActive <- true;
+    sub.tsSlotTrail <- Nil;
+    sub.tsNamedTrail <- Nil;
+    @sub.tsTouchedSlots
+}
+
+pub def tySubstCommitTxn(sub: TySubst): Void = {
+    sub.tsTrailActive <- false;
+    sub.tsSlotTrail <- Nil;
+    sub.tsNamedTrail <- Nil
+}
+
+pub def tySubstRollbackTxn(sub: TySubst, savedTouched: List Int): Void = {
+    sub.tsTrailActive <- false;
+    let curSlot = cell (@sub.tsSlotTrail);
+    let goSlot = cell true;
+    while (@goSlot) {
+        match @curSlot {
+            Nil -> goSlot <- false,
+            Cons((slot, prevOpt, wasWatched), rest) -> {
+                substRestoreSlotRaw(sub, slot, prevOpt);
+                if (wasWatched) { tySubstWatchSlot(sub, slot) };
+                curSlot <- rest
+            },
+        }
+    };
+    let curNamed = cell (@sub.tsNamedTrail);
+    let goNamed = cell true;
+    while (@goNamed) {
+        match @curNamed {
+            Nil -> goNamed <- false,
+            Cons((k, prevOpt), rest) -> {
+                match prevOpt {
+                    Some(t) -> mapInsert(sub.tsNamed, k, t),
+                    None -> { let _ = mapRemove(sub.tsNamed, k); () },
+                };
+                curNamed <- rest
+            },
+        }
+    };
+    sub.tsSlotTrail <- Nil;
+    sub.tsNamedTrail <- Nil;
+    sub.tsTouchedSlots <- savedTouched
+}
 
 pub def substGet(sub: TySubst, v: String): Option Type = {
     let slot = parseFreshTyVarSlot(v);
@@ -235,13 +330,24 @@ pub def substGet(sub: TySubst, v: String): Option Type = {
 pub def substInsert(sub: TySubst, v: String, ty: Type): Void = {
     let slot = parseFreshTyVarSlot(v);
     if (slot >= 0) substInsertSlot(sub, slot, ty)
-    else mapInsert(sub.tsNamed, v, ty)
+    else {
+        if (@sub.tsTrailActive) {
+            sub.tsNamedTrail <- Cons((v, mapGet(sub.tsNamed, v)), @sub.tsNamedTrail)
+        };
+        mapInsert(sub.tsNamed, v, ty)
+    }
 }
 
 pub def substRemove(sub: TySubst, v: String): Void = {
     let slot = parseFreshTyVarSlot(v);
     if (slot >= 0) substRemoveSlot(sub, slot)
-    else { let _ = mapRemove(sub.tsNamed, v); () }
+    else {
+        if (@sub.tsTrailActive) {
+            sub.tsNamedTrail <- Cons((v, mapGet(sub.tsNamed, v)), @sub.tsNamedTrail)
+        };
+        let _ = mapRemove(sub.tsNamed, v);
+        ()
+    }
 }
 
 pub def substLen(sub: TySubst): Int = @sub.tsFreshLen + mapLen(sub.tsFreshSparse) + mapLen(sub.tsNamed)
@@ -1407,10 +1513,41 @@ pub def unifyTypeLists(subst: TySubst, xs: List Type, ys: List Type, sp: Span): 
     _ -> Err(typeErr(sp, "Arity mismatch in function or tuple types")),
 }
 
+pub def tyError(): Type = TyCon("$Error")
+
+pub def isTyError(ty: Type): Bool = match ty {
+    TyCon("$Error") -> true,
+    _ -> false,
+}
+
+pub def typeContainsError(ty: Type): Bool = match ty {
+    TyCon("$Error") -> true,
+    TyComp(b, a) -> typeContainsError(b) || typeContainsError(a),
+    TyTuple(es) -> any(es, typeContainsError),
+    TyArr(m, ps, r) -> typeContainsError(m) || any(ps, typeContainsError) || typeContainsError(r),
+    _ -> false,
+}
+
 pub def unifyTypes(subst: TySubst, a0: Type, b0: Type, sp: Span): Result Void String = {
     let a = zonkType(subst, a0);
     let b = zonkType(subst, b0);
     match (a, b) {
+        (TyCon("$Error"), _) -> {
+            match b {
+                TyFresh(sb) if (!freshSlotIsMode(sb)) -> substInsertSlot(subst, sb, a),
+                TyVar(vb) if (strLen(vb) > 0 && strByteAt(vb, 0) == 46 && !isModeVarName(vb)) -> substInsert(subst, vb, a),
+                _ -> (),
+            };
+            Ok(())
+        },
+        (_, TyCon("$Error")) -> {
+            match a {
+                TyFresh(sa) if (!freshSlotIsMode(sa)) -> substInsertSlot(subst, sa, b),
+                TyVar(va) if (strLen(va) > 0 && strByteAt(va, 0) == 46 && !isModeVarName(va)) -> substInsert(subst, va, b),
+                _ -> (),
+            };
+            Ok(())
+        },
         (TyVoid, TyVoid) -> Ok(()),
         (TyCon(voidA), TyVoid) -> if (voidA == "Void") Ok(()) else Err(typeMismatchErr(sp, prettyType(a), "Void")),
         (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErr(sp, "Void", prettyType(b))),
