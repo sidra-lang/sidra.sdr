@@ -491,6 +491,22 @@ def sumBoxChain(xs: BoxChain): Int = match xs {
     BCCons(h, t) -> h + sumBoxChain(t),
 }
 
+def whileCondMutEmptyCell(a: MutArray Int, start: Int): Int = {
+    let i = cell start;
+    let acc = cell 0;
+    while (@i >= 0 && @i < arrayLen(a) && { i <- -1; true }) {
+        acc <- @acc + arrayGet(a, @i)
+    };
+    @acc
+}
+
+def sideEffectLhsAddNegMask(a: MutArray Int, h: Int): Int = {
+    let m = cell 1;
+    if (1 <= @m && @m <= arrayLen(a)) {
+        arrayGet(a, ({ m <- -1; h }) & (@m + (-1)))
+    } else 0
+}
+
 def main(): Void = {
     let mode = if (argCount() > 1) argAt(1) else "none";
     let a = arrayNew(3, 11);
@@ -511,6 +527,8 @@ def main(): Void = {
         else if (mode == "dec_wrap") decWrapWhile(a)
         else if (mode == "match_guard") matchGuardMutate(a, 1)
         else if (mode == "trmc_shadow") sumBoxChain(trmcShadowPat(a, 0, BCCons(-1, BCNil)))
+        else if (mode == "while_cond_mut") whileCondMutEmptyCell(a, 0)
+        else if (mode == "lhs_add_neg_mask") sideEffectLhsAddNegMask(a, -5)
         else 42;
     printLn(intToStr(res))
 }
@@ -534,6 +552,7 @@ must_keep_oob = [
     "overflowGuardAdd", "nestedWhileMut",
     "negMaskBitAnd", "subZeroMaskBitAnd", "sideEffectLhsBitAnd",
     "incWrapWhile", "decWrapWhile", "matchGuardMutate", "trmcShadowPat",
+    "whileCondMutEmptyCell", "sideEffectLhsAddNegMask",
 ]
 for t in must_keep_oob:
     matched = [k for k in funcs if k == t or k.endswith("." + t)]
@@ -542,13 +561,13 @@ for t in must_keep_oob:
         oob = funcs[k].count("sdr_bounds_fail64")
         assert oob >= 1, f"SAFETY BUG: {k} elided sdr_bounds_fail64 (got {oob})"
 PYEOF
-echo "PASS [p79_bce_neg_ir_retained]: all 16 adversarial kernels retained @sdr_bounds_fail64"
+echo "PASS [p79_bce_neg_ir_retained]: all 18 adversarial kernels retained @sdr_bounds_fail64"
 PASS=$((PASS + 1))
 
 "$ABS_SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p79_bce_neg$EXE_EXT" "$TMP_DIR/p79_bce_neg.sdr"
 assert_eq "p79_bce_neg_baseline_ok" "42" "$("$TMP_DIR/p79_bce_neg$EXE_EXT")"
 
-for case_name in neg eqlen after_inc escape_fn escape_cls step2 shadow ovf_add nested_while neg_mask subzero_mask lhs_effect_mask inc_wrap dec_wrap match_guard trmc_shadow; do
+for case_name in neg eqlen after_inc escape_fn escape_cls step2 shadow ovf_add nested_while neg_mask subzero_mask lhs_effect_mask inc_wrap dec_wrap match_guard trmc_shadow while_cond_mut lhs_add_neg_mask; do
     set +e
     "$TMP_DIR/p79_bce_neg$EXE_EXT" "$case_name" >"$TMP_DIR/neg_out.txt" 2>"$TMP_DIR/neg_err.txt"
     rc=$?
@@ -698,9 +717,12 @@ PASS=$((PASS + 1))
 "$ABS_SIDRA_BIN" --src-root "$HOF_DIR/src" -O0 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p79_hof_o0$EXE_EXT" "$HOF_DIR/src/main.sdr"
 OUT_HOF_O0="$("$TMP_DIR/p79_hof_o0$EXE_EXT")"
 
-MC_WRAP="$HOF_DIR/cc_wrap.sh"
-mkdir -p "$HOF_DIR/cgu_ir"
-cat > "$MC_WRAP" << 'EOF'
+if [ "$IS_WIN" = "1" ]; then
+    (cd "$HOF_DIR" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$HOF_DIR/cache" CC="$CC" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$HOF_DIR/app_mcgu$EXE_EXT")
+else
+    MC_WRAP="$HOF_DIR/cc_wrap.sh"
+    mkdir -p "$HOF_DIR/cgu_ir"
+    cat > "$MC_WRAP" << 'EOF'
 #!/bin/sh
 is_ir=0
 has_dash=0
@@ -722,13 +744,14 @@ if [ "$is_ir" = "1" ] && [ "$has_dash" = "1" ]; then
 fi
 exec "$REAL_CC" "$@"
 EOF
-chmod +x "$MC_WRAP"
-(cd "$HOF_DIR" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$HOF_DIR/cache" REAL_CC="$CC" P79_IR_DIR="$HOF_DIR/cgu_ir" CC="$MC_WRAP" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$HOF_DIR/app_mcgu$EXE_EXT")
-set -- "$HOF_DIR/cgu_ir"/*.ll
-[ -e "$1" ] || { echo "FAIL [p79_hof_mcgu]: no CGU IR files captured" >&2; exit 1; }
-for llf in "$@"; do
-    verify_ir "$llf"
-done
+    chmod +x "$MC_WRAP"
+    (cd "$HOF_DIR" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$HOF_DIR/cache" REAL_CC="$CC" P79_IR_DIR="$HOF_DIR/cgu_ir" CC="$MC_WRAP" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$HOF_DIR/app_mcgu$EXE_EXT")
+    set -- "$HOF_DIR/cgu_ir"/*.ll
+    [ -e "$1" ] || { echo "FAIL [p79_hof_mcgu]: no CGU IR files captured" >&2; exit 1; }
+    for llf in "$@"; do
+        verify_ir "$llf"
+    done
+fi
 OUT_HOF_MCGU="$("$HOF_DIR/app_mcgu$EXE_EXT")"
 assert_eq "p79_hof_mcgu_vs_o0" "$OUT_HOF_O0" "$OUT_HOF_MCGU"
 
