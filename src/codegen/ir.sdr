@@ -38,6 +38,10 @@ use core.{
     isPureScalarAssumeTermCore
 }
 use core.bce.BceFnState
+use core.refinement.{
+    RefFnState, RefFact, RefWidth, RefW64, RefW32, VerifiedRetSummary,
+    refMinBound, refMaxBound, refWidthEqual
+}
 use core.escape.{EscapeTable, lookupParamEscapeRank, InlineCellAdtSpec, InlineCellPlan, emptyInlineCellPlan, adtInstKey}
 use core.reuse.{FnReusePlan, emptyFnReusePlan}
 use codegen.shared.{
@@ -1647,6 +1651,7 @@ pub data FnEmitCtx {
         fcReuseConsumedBudget: Cell Int,
         fcPendingCellReuse: Cell (Option (String, String, List Type, Bool)),
         fcBceState: Cell (Option BceFnState),
+        fcRefState: Cell (Option RefFnState),
     },
 }
 
@@ -1673,15 +1678,63 @@ pub def maybePrintBceStats(): Void =
         _ -> (),
     }
 
+def gRefDivZeroElided: Cell Int = cell 0
+def gRefDivOvElided: Cell Int = cell 0
+def gRefBranchFolded: Cell Int = cell 0
+def gRefContractFacts: Cell Int = cell 0
+def gRefEnsuresPropagated: Cell Int = cell 0
+
+pub def resetRefinementStats(): Void = {
+    gRefDivZeroElided <- 0;
+    gRefDivOvElided <- 0;
+    gRefBranchFolded <- 0;
+    gRefContractFacts <- 0;
+    gRefEnsuresPropagated <- 0
+}
+
+pub def recordRefDivZeroElided(): Void =
+    gRefDivZeroElided <- @gRefDivZeroElided + 1
+
+pub def recordRefDivOvElided(): Void =
+    gRefDivOvElided <- @gRefDivOvElided + 1
+
+pub def recordRefBranchFolded(): Void =
+    gRefBranchFolded <- @gRefBranchFolded + 1
+
+pub def recordRefContractFacts(): Void =
+    gRefContractFacts <- @gRefContractFacts + 1
+
+pub def recordRefEnsuresPropagated(): Void =
+    gRefEnsuresPropagated <- @gRefEnsuresPropagated + 1
+
+pub def maybePrintRefinementStats(): Void =
+    match getEnv("SIDRA_REFINEMENT_STATS") {
+        Some("1") -> eprintLn(
+            "[sidra-refinement] div_zero_elided=" + intToStr(@gRefDivZeroElided)
+            + " div_ov_elided=" + intToStr(@gRefDivOvElided)
+            + " branch_folded=" + intToStr(@gRefBranchFolded)
+            + " contract_facts=" + intToStr(@gRefContractFacts)
+            + " ensures_propagated=" + intToStr(@gRefEnsuresPropagated)
+        ),
+        _ -> (),
+    }
+
 def gVerifiedSafeFns: Cell (Map String Bool) = cell (mapNew())
+def gVerifiedRetSummaries: Cell (Map String VerifiedRetSummary) = cell (mapNew())
 
 pub def setVerifiedSafeFns(safeFns: Map String Bool): Void =
     gVerifiedSafeFns <- safeFns
 
-pub def clearVerifiedSafeFns(): Void =
-    gVerifiedSafeFns <- mapNew()
+pub def setVerifiedRetSummaries(summaries: Map String VerifiedRetSummary): Void =
+    gVerifiedRetSummaries <- summaries
+
+pub def clearVerifiedSafeFns(): Void = {
+    gVerifiedSafeFns <- mapNew();
+    gVerifiedRetSummaries <- mapNew()
+}
 
 pub def getVerifiedSafeFns(): Map String Bool = @gVerifiedSafeFns
+pub def getVerifiedRetSummaries(): Map String VerifiedRetSummary = @gVerifiedRetSummaries
 
 pub def gPortableSimd: Cell Bool = cell false
 
@@ -2623,6 +2676,38 @@ pub def rangeMetaNonNegI64(mctx: ModEmitCtx): String =
 pub def rangeMetaFmtI64Len(mctx: ModEmitCtx): String =
     "!" + intToStr(internMetaNode(mctx, "range:i64:1:21", "!{i64 1, i64 21}"))
 
+pub def rangeMetaForRefFact(mctx: ModEmitCtx, f: RefFact): String = {
+    let w = f.rfWidth;
+    let ity = match w { RefW64 -> "i64", RefW32 -> "i32" };
+    let wMin = refMinBound(w);
+    let wMax = refMaxBound(w);
+    let boundsOpt = match (f.rfMin, f.rfMax) {
+        (Some(mn), Some(mx)) ->
+            if (mn > mx || (mn == wMin && mx == wMax)) None
+            else Some((mn, if (mx == wMax) wMin else mx + 1)),
+        (Some(mn), None) ->
+            if (mn <= wMin || mn > wMax) None
+            else Some((mn, wMin)),
+        (None, Some(mx)) ->
+            if (mx >= wMax || mx < wMin) None
+            else Some((wMin, mx + 1)),
+        (None, None) ->
+            if (f.rfNeZero) Some((1, 0))
+            else if (f.rfNeNeg1) Some((0, -1))
+            else if (f.rfNeMin) Some((wMin + 1, wMin))
+            else None,
+    };
+    match boundsOpt {
+        Some((lo, hi)) if (lo != hi) ->
+            "!" + intToStr(internMetaNode(
+                mctx,
+                "range:" + ity + ":" + intToStr(lo) + ":" + intToStr(hi),
+                "!{" + ity + " " + intToStr(lo) + ", " + ity + " " + intToStr(hi) + "}"
+            )),
+        _ -> "",
+    }
+}
+
 pub def profColdTrue(mctx: ModEmitCtx): String =
     "!" + intToStr(internMetaNode(mctx, "prof:1:2000", "!{!\"branch_weights\", i32 1, i32 2000}"))
 
@@ -3436,6 +3521,7 @@ def buildFnEmitCtx(
         fcReuseConsumedBudget: cell 4096,
         fcPendingCellReuse: cell None,
         fcBceState: cell None,
+        fcRefState: cell None,
     }
 }
 
@@ -5252,11 +5338,21 @@ pub def emitStrConcat(mctx: ModEmitCtx, fctx: FnEmitCtx, storage: BindingStorage
 }
 
 def emitCheckedDivOrRem(
-    mctx: ModEmitCtx, fctx: FnEmitCtx, is32: Bool, ity: String, isDiv: Bool, lhs: String, rhs: String
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    is32: Bool,
+    ity: String,
+    isDiv: Bool,
+    lhs: String,
+    rhs: String,
+    rhsProvenNonZero: Bool,
+    ovProvenImpossible: Bool
 ): String = {
     let pfx = if (isDiv) "div" else "rem";
     let coldProf = profColdTrue(mctx);
-    if (!fctx.fcVerifiedSafe) {
+    if (rhsProvenNonZero) recordRefDivZeroElided();
+    if (ovProvenImpossible) recordRefDivOvElided();
+    if (!fctx.fcVerifiedSafe && !rhsProvenNonZero) {
         let zeroBlk = appendBlock(fctx, pfx + ".zero");
         let nonZeroBlk = appendBlock(fctx, pfx + ".nonzero");
         let isZero = emitAssign(fctx, "icmp eq " + ity + " " + rhs + ", 0");
@@ -5266,23 +5362,27 @@ def emitCheckedDivOrRem(
         emitTermLine(fctx, "unreachable");
         setInsertBlock(fctx, nonZeroBlk)
     };
-    let ovBlk = appendBlock(fctx, pfx + ".ov");
-    let normalBlk = appendBlock(fctx, pfx + ".normal");
-    let doneBlk = appendBlock(fctx, pfx + ".done");
-    let minLit = if (is32) "-2147483648" else "-9223372036854775808";
-    let isMin = emitAssign(fctx, "icmp eq " + ity + " " + lhs + ", " + minLit);
-    let isNeg1 = emitAssign(fctx, "icmp eq " + ity + " " + rhs + ", -1");
-    let isOv = emitAssign(fctx, "and i1 " + isMin + ", " + isNeg1);
-    emitCondBrProf(fctx, isOv, ovBlk, normalBlk, coldProf);
-    setInsertBlock(fctx, ovBlk);
-    emitBr(fctx, doneBlk);
-    setInsertBlock(fctx, normalBlk);
     let inst = if (isDiv) "sdiv " else "srem ";
-    let res = emitAssign(fctx, inst + ity + " " + lhs + ", " + rhs);
-    emitBr(fctx, doneBlk);
-    setInsertBlock(fctx, doneBlk);
-    let ovVal = if (isDiv) minLit else "0";
-    emitAssign(fctx, "phi " + ity + " [ " + ovVal + ", %" + blockLabel(fctx, ovBlk) + " ], [ " + res + ", %" + blockLabel(fctx, normalBlk) + " ]")
+    if (ovProvenImpossible) {
+        emitAssign(fctx, inst + ity + " " + lhs + ", " + rhs)
+    } else {
+        let ovBlk = appendBlock(fctx, pfx + ".ov");
+        let normalBlk = appendBlock(fctx, pfx + ".normal");
+        let doneBlk = appendBlock(fctx, pfx + ".done");
+        let minLit = if (is32) "-2147483648" else "-9223372036854775808";
+        let isMin = emitAssign(fctx, "icmp eq " + ity + " " + lhs + ", " + minLit);
+        let isNeg1 = emitAssign(fctx, "icmp eq " + ity + " " + rhs + ", -1");
+        let isOv = emitAssign(fctx, "and i1 " + isMin + ", " + isNeg1);
+        emitCondBrProf(fctx, isOv, ovBlk, normalBlk, coldProf);
+        setInsertBlock(fctx, ovBlk);
+        emitBr(fctx, doneBlk);
+        setInsertBlock(fctx, normalBlk);
+        let res = emitAssign(fctx, inst + ity + " " + lhs + ", " + rhs);
+        emitBr(fctx, doneBlk);
+        setInsertBlock(fctx, doneBlk);
+        let ovVal = if (isDiv) minLit else "0";
+        emitAssign(fctx, "phi " + ity + " [ " + ovVal + ", %" + blockLabel(fctx, ovBlk) + " ], [ " + res + ", %" + blockLabel(fctx, normalBlk) + " ]")
+    }
 }
 
 def emitMaskedShift(fctx: FnEmitCtx, is32: Bool, inst: String, lhs: String, rhs: String): String =
@@ -5295,8 +5395,15 @@ def emitMaskedShift(fctx: FnEmitCtx, is32: Bool, inst: String, lhs: String, rhs:
         emitAssign(fctx, inst + " i64 " + lhs + ", " + cnt64)
     }
 
-pub def emitBinOperator(
-    mctx: ModEmitCtx, fctx: FnEmitCtx, op: BinOp, lhs: String, rhs: String, operandTy: Type
+pub def emitBinOperatorWithDivSafety(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    op: BinOp,
+    lhs: String,
+    rhs: String,
+    operandTy: Type,
+    rhsProvenNonZero: Bool,
+    ovProvenImpossible: Bool
 ): String = {
     let tyName = match operandTy {
         TyCon(n) -> n,
@@ -5342,8 +5449,8 @@ pub def emitBinOperator(
         let is32 = tyName == "Int32";
         let ity = if (is32) "i32" else "i64";
         match op {
-            OpDiv -> emitCheckedDivOrRem(mctx, fctx, is32, ity, true, lhs, rhs),
-            OpRem -> emitCheckedDivOrRem(mctx, fctx, is32, ity, false, lhs, rhs),
+            OpDiv -> emitCheckedDivOrRem(mctx, fctx, is32, ity, true, lhs, rhs, rhsProvenNonZero, ovProvenImpossible),
+            OpRem -> emitCheckedDivOrRem(mctx, fctx, is32, ity, false, lhs, rhs, rhsProvenNonZero, ovProvenImpossible),
             OpShl -> emitMaskedShift(fctx, is32, "shl", lhs, rhs),
             OpShr -> emitMaskedShift(fctx, is32, "ashr", lhs, rhs),
             OpUshr -> emitMaskedShift(fctx, is32, "lshr", lhs, rhs),
@@ -5360,6 +5467,10 @@ pub def emitBinOperator(
         }
     }
 }
+
+pub def emitBinOperator(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, op: BinOp, lhs: String, rhs: String, operandTy: Type
+): String = emitBinOperatorWithDivSafety(mctx, fctx, op, lhs, rhs, operandTy, false, false)
 
 pub def isPureScalarAssumeTerm(mctx: ModEmitCtx, tm: TaggedTerm): Bool =
     isPureScalarAssumeTermCore(tm, mctx.mcFns, mctx.mcExterns)
