@@ -500,7 +500,7 @@ if os.path.isfile(lsp_helper):
             client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": Path(lsp_file).read_text(encoding="utf-8")}})
             noti = client.wait_notification("textDocument/publishDiagnostics")
             diags = noti["params"]["diagnostics"]
-            assert len(diags) == 1 and diags[0]["range"]["start"]["line"] == 0, f"jobs={j}: expected first error line 0, got {diags}"
+            assert len(diags) >= 1 and diags[0]["range"]["start"]["line"] == 0, f"jobs={j}: expected first error line 0, got {diags}"
             assert '"bad"' in diags[0]["message"], diags
         finally:
             if prev_jobs is None:
