@@ -22,10 +22,12 @@ elif [ "$UNAME_S" = "Darwin" ]; then
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_p7_1_tests.XXXXXX")"
+WIN_DRV_A=""
+WIN_DRV_B=""
 if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
     TMP_DIR="$(cygpath -m "$TMP_DIR")"
 fi
-trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'for d in "${WIN_DRV_A:-}" "${WIN_DRV_B:-}"; do if [ -n "$d" ]; then subst "$d" /D >/dev/null 2>&1 || true; fi; done; rm -rf "$TMP_DIR"' EXIT
 
 PASS=0
 
@@ -466,8 +468,78 @@ if [ "$IS_WIN" = "1" ]; then
     ENV_EXTERNS='extern "SetEnvironmentVariableA" def c_set_env(name: String, val: String): Int32
 extern "SetCurrentDirectoryA" def c_chdir(path: String): Int32'
     SET_ENV_CALL='let _ = c_set_env'
-    POSIX_CACHE_CHECKS='    let linkOk = true;
-    let bsRelOk = true;'
+    mkdir -p "$TMP_DIR/drv_a/sidra-r3/cache/p" "$TMP_DIR/drv_b/sidra-r3/cache/p"
+    cat > "$TMP_DIR/drv_a/sidra-r3/cache/p/lib.sdr" << 'EOF'
+def x = 1
+EOF
+    cat > "$TMP_DIR/drv_b/sidra-r3/cache/p/lib.sdr" << 'EOF'
+def x = 2
+EOF
+    for d in Z Y X W V U T S R Q; do
+        if [ ! -e "${d}:/" ]; then
+            if [ -z "$WIN_DRV_A" ]; then
+                WIN_ARG_A="$TMP_DIR/drv_a"
+                if command -v cygpath >/dev/null 2>&1; then WIN_ARG_A="$(cygpath -w "$WIN_ARG_A")"; fi
+                if subst "${d}:" "$WIN_ARG_A" >/dev/null 2>&1; then
+                    WIN_DRV_A="${d}:"
+                fi
+            elif [ -z "$WIN_DRV_B" ]; then
+                WIN_ARG_B="$TMP_DIR/drv_b"
+                if command -v cygpath >/dev/null 2>&1; then WIN_ARG_B="$(cygpath -w "$WIN_ARG_B")"; fi
+                if subst "${d}:" "$WIN_ARG_B" >/dev/null 2>&1; then
+                    WIN_DRV_B="${d}:"
+                    break
+                fi
+            fi
+        fi
+    done
+    if [ -n "$WIN_DRV_A" ] && [ -n "$WIN_DRV_B" ]; then
+        POSIX_CACHE_CHECKS="    let winDrvA = \"${WIN_DRV_A}/\";
+    let winDrvB = \"${WIN_DRV_B}/\";
+"
+        POSIX_CACHE_CHECKS="$POSIX_CACHE_CHECKS"'    // Windows drive-relative single-slash paths (\... and /...) must use RelPathNeedsRecheck across drives
+    let _ = c_chdir(winDrvA);
+    let _ = c_set_env("SIDRA_HOME", winDrvA + "sidra-r3");
+    diagReset();
+    let winBsFid = diagRegisterFile("\\sidra-r3\\cache\\p\\lib.sdr", "def x = 1\n");
+    let winFsFid = diagRegisterFile("/sidra-r3/cache/p/lib.sdr", "def x = 1\n");
+    diagPrebuildLineTables();
+    let winBsBefore = diagIsBuiltinFile(winBsFid);
+    let winFsBefore = diagIsBuiltinFile(winFsFid);
+    let _ = c_chdir(winDrvB);
+    let winBsAfter = !diagIsBuiltinFile(winBsFid);
+    let winFsAfter = !diagIsBuiltinFile(winFsFid);
+    let linkOk = winBsBefore && winFsBefore && winBsAfter && winFsAfter;
+
+    // Drive-relative SIDRA_HOME (\sidra-r3 and /sidra-r3) across drive switches + diagReset()
+    let _ = c_chdir(winDrvA);
+    let _ = c_set_env("SIDRA_HOME", "\\sidra-r3");
+    diagReset();
+    let winHomeBsA = cachedPkgPrefix();
+    let _ = c_chdir(winDrvB);
+    diagReset();
+    let winHomeBsB = cachedPkgPrefix();
+    let winExpB = canonicalUnifyPath(winDrvB + "sidra-r3/cache/p") + "/";
+    let _ = c_chdir(winDrvA);
+    let _ = c_set_env("SIDRA_HOME", "/sidra-r3");
+    diagReset();
+    let winHomeFsA = cachedPkgPrefix();
+    let _ = c_chdir(winDrvB);
+    diagReset();
+    let winHomeFsB = cachedPkgPrefix();
+    let bsRelOk = winHomeBsA != winExpB && winHomeBsB == winExpB && winHomeFsA != winExpB && winHomeFsB == winExpB;'
+    else
+        POSIX_CACHE_CHECKS='    // Fallback if subst drives are unavailable: single-slash prefix is still accepted cleanly via RelPathNeedsRecheck/cwd
+    let linkOk = true;
+    let _ = c_chdir("'"$TMP_DIR"'/cwd_a");
+    let _ = c_set_env("SIDRA_HOME", "\\sidra-r3");
+    diagReset();
+    let pWinBs = cachedPkgPrefix();
+    let _ = c_set_env("SIDRA_HOME", "/sidra-r3");
+    diagReset();
+    let pWinFs = cachedPkgPrefix();
+    let bsRelOk = pWinBs == pWinFs;'
+    fi
 else
     ln -s "$TMP_DIR/home1" "$TMP_DIR/link_live"
     ln -s "$TMP_DIR/home2" "$TMP_DIR/link_next"
