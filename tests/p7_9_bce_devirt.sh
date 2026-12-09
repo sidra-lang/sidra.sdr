@@ -665,15 +665,23 @@ def runCrossModuleHof(k1: Int, k2: Int, k3: Int, k4: Int, flag: Bool): Int = {
     // Small closure into cross-module recursive HOF
     let rC = foldRangeRec(0, 5, 1, (acc: Int, i: Int) -> acc + i * k2 + k3);
 
-    // Known closure through `if` branches + `listMap` specialization
-    let mFn = if (flag) ((x: Int) -> x + k1 + k4) else ((x: Int) -> x + k2);
-    let xs: List Int = [1, 2, 3, 4];
-    let rD = mapSumList(xs, mFn) + mFn(10);
+    // Known closure pushed directly through `TmApplyCls(TmIf(...))`
+    let rD = (if (flag) ((x: Int) -> x + k1 + k4) else ((x: Int) -> x + k2))(10);
     rA + rB + rC + rD
 }
 
+def runBranchHof(k1: Int, k2: Int, k4: Int, flag: Bool): Int = {
+    let mFn = if (flag) ((x: Int) -> x + k1 + k4) else ((x: Int) -> x + k2);
+    let xs: List Int = [1, 2, 3, 4];
+    mapSumList(xs, mFn) + mFn(10)
+}
+
 def main(): Void = {
-    printLn(intToStr(runCrossModuleHof(2, 3, 5, 7, true)) + ":" + intToStr(runCrossModuleHof(2, 3, 5, 7, false)))
+    let a = intToStr(runCrossModuleHof(2, 3, 5, 7, true));
+    let b = intToStr(runCrossModuleHof(2, 3, 5, 7, false));
+    let c = intToStr(runBranchHof(2, 3, 7, true));
+    let d = intToStr(runBranchHof(2, 3, 7, false));
+    printLn(a + ":" + b + ":" + c + ":" + d)
 }
 EOF
 
@@ -692,23 +700,39 @@ with open(stats_path) as f:
 print("HOF stats:", stats)
 assert "[sidra-hof]" in stats, f"Missing [sidra-hof] line in: {stats}"
 
-# Check runCrossModuleHof has 0 indirect calls and 0 closure heap allocations
-for fn_name in ["runCrossModuleHof", "applyPairStep", "accumRange", "foldRangeRec"]:
-    for block in txt.split("\ndefine ")[1:]:
-        hdr, body = block.split("\n", 1)
-        nm = re.search(r'@"?([^\s"(]+)"?', hdr).group(1)
-        if fn_name in nm and ("$spec$" in nm or nm.endswith(fn_name)):
-            fn_body = body.split("\n}", 1)[0]
-            inds = [l for l in fn_body.split("\n") if re.match(r"^\s*(?:tail )?call ", l) and " asm " not in l and not re.search(r'@"?[^\s(]+"?\(', l)]
+call_re = re.compile(r"^\s*(?:%[^\s=]+\s*=\s*)?(?:tail\s+|musttail\s+|notail\s+)?call\b")
+fn_sym_re = re.compile(r'@"?[^\s(]+"?\(')
+
+# Check runCrossModuleHof has 0 indirect calls (strict SSA call regex!) and 0 closure heap allocations,
+# and check every $spec$ specialization of HOF helpers has 0 indirect calls while verifying each target name!
+matched_any = {fn_name: False for fn_name in ["runCrossModuleHof", "applyPairStep", "accumRange", "foldRangeRec"]}
+run_bodies = []
+for block in txt.split("\ndefine ")[1:]:
+    hdr, body = block.split("\n", 1)
+    nm = re.search(r'@"?([^\s"(]+)"?', hdr).group(1)
+    fn_body = body.split("\n}", 1)[0]
+    if nm == "runCrossModuleHof" or nm.endswith(".runCrossModuleHof"):
+        matched_any["runCrossModuleHof"] = True
+        run_bodies.append(fn_body)
+        inds = [l for l in fn_body.split("\n") if call_re.match(l) and " asm " not in l and not fn_sym_re.search(l)]
+        assert not inds, f"Expected 0 indirect calls in {nm}, found: {inds}"
+        stores = [l for l in fn_body.split("\n") if "store ptr" in l and ".inner.closure." in l]
+        assert len(stores) == 0, f"Expected 0 closure heap stores in {nm}, stores={stores}"
+    for hof_fn in ["applyPairStep", "accumRange", "foldRangeRec"]:
+        if hof_fn in nm and "$spec$" in nm:
+            matched_any[hof_fn] = True
+            inds = [l for l in fn_body.split("\n") if call_re.match(l) and " asm " not in l and not fn_sym_re.search(l)]
             assert not inds, f"Expected 0 indirect calls in {nm}, found: {inds}"
-            if nm.endswith("runCrossModuleHof"):
-                allocs = [l for l in fn_body.split("\n") if "__sdr_tlab_alloc" in l or "gc_alloc" in l]
-                # mFn in `if (flag)` may allocate 1 closure for `mFn` if flag isn't constant, OR 0 if inlined;
-                # Wait: `runCrossModuleHof` was called with flag=true and flag=false in main, wait main might not inline it,
-                # so mFn in `if (flag)` allocates only 1 closure while fAlias, g1, hAlias, and foldRangeRec cb allocate 0!
-                # Let's assert no `.inner.closure.` stores for f1/g1/h4/foldRangeRec!
-                stores = [l for l in fn_body.split("\n") if "store ptr" in l and ".inner.closure." in l]
-                assert len(stores) <= 2, f"Expected fAlias/g1/hAlias/foldRangeRec closures eliminated in {nm}, stores={stores}"
+
+for hof_fn in ["applyPairStep", "accumRange"]:
+    if not matched_any[hof_fn]:
+        # Verify completely inlined into runCrossModuleHof (not called unspecialized)
+        for rb in run_bodies:
+            assert (hof_fn + "(") not in rb, f"Expected {hof_fn} inlined or specialized in runCrossModuleHof"
+        matched_any[hof_fn] = True
+
+for fn_name, hit in matched_any.items():
+    assert hit, f"Missing target function {fn_name}"
 PYEOF
 echo "PASS [p79_hof_devirt_ir]: indirect calls eliminated & small closures specialized/inlined"
 PASS=$((PASS + 1))

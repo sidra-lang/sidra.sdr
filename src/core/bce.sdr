@@ -28,6 +28,9 @@ def bceI64Max(): Int64 = 9223372036854775807
 def bceI64Min(): Int64 = (-9223372036854775807) - 1
 def bceRelListCap(): Int = 64
 def bceDefaultWhileBudget(): Int = 4096
+def bceDefaultCondBudget(): Int = 4096
+def bceDefaultWriteReplayBudget(): Int = 512
+def bceSingleWriteSliceCap(): Int = 32
 
 // ============================================================================
 // Persistent Int/String Trie Maps (`O(log N)` lookup/insert, O(1) snapshots)
@@ -60,15 +63,6 @@ def bceIntMapSet(t: BceIntMap a, key: Int, v: a): BceIntMap a =
             else if ((key & 1) == 0) BceINode(valOpt, bceIntMapSet(left, key >> 1, v), right)
             else BceINode(valOpt, left, bceIntMapSet(right, key >> 1, v)),
     }
-
-def bceIntMapFold(t: BceIntMap a, acc: b, fn: (b, a) -> b): b = match t {
-    BceINil -> acc,
-    BceINode(valOpt, left, right) -> {
-        let a1 = match valOpt { Some(v) -> fn(acc, v), None -> acc };
-        let a2 = bceIntMapFold(left, a1, fn);
-        bceIntMapFold(right, a2, fn)
-    },
-}
 
 data BceStrMap a {
     BceStrMap {
@@ -107,13 +101,6 @@ def bceStrMapSet(m: BceStrMap a, k: String, v: a): BceStrMap a = {
     };
     BceStrMap { bsmBuckets: bceIntMapSet(m.bsmBuckets, hk, nextBucket) }
 }
-
-def bceStrMapPairs(m: BceStrMap a): List (String, a) =
-    bceIntMapFold(m.bsmBuckets, Nil, (acc, bucket) -> {
-        let cur = cell acc;
-        forEach(bucket, pair -> cur <- Cons(pair, @cur));
-        @cur
-    })
 
 // ============================================================================
 // Relational Environment & State Types
@@ -155,6 +142,17 @@ pub data BceEnv {
     },
 }
 
+pub data BceWriteSummary {
+    BceWritesList(List String),
+    BceWritesAll,
+}
+
+data BceDirtyCells {
+    BceDirtyNone,
+    BceDirtySome(Map String Bool),
+    BceDirtyAll,
+}
+
 pub data BceFnState {
     BceFnState {
         bfNextId: Cell Int,
@@ -167,6 +165,8 @@ pub data BceFnState {
         bfWriteLen: Cell Int,
         bfDiverged: Cell Bool,
         bfWhileBudget: Cell Int,
+        bfCondBudget: Cell Int,
+        bfWriteReplayBudget: Cell Int,
     },
 }
 
@@ -767,19 +767,13 @@ def bceClearCell(cells: BceStrMap BceCellBounds, c: String): BceStrMap BceCellBo
         Some(cb) -> if (bceCellBoundsIsEmpty(cb)) cells else bceStrMapSet(cells, c, emptyCellBounds()),
     }
 
-pub def bceClearWrittenFromCells(cells: BceStrMap BceCellBounds, written: List String): BceStrMap BceCellBounds = {
-    let cur = cell cells;
-    forEach(written, c -> cur <- bceClearCell(@cur, c));
-    @cur
-}
-
-def bceClearAllCells(cells: BceStrMap BceCellBounds): BceStrMap BceCellBounds = {
-    let cur = cell cells;
-    forEach(bceStrMapPairs(cells), entry -> {
-        let (c, cb) = entry;
-        if (!bceCellBoundsIsEmpty(cb)) cur <- bceStrMapSet(@cur, c, emptyCellBounds())
-    });
-    @cur
+pub def bceClearWrittenFromCells(cells: BceStrMap BceCellBounds, summary: BceWriteSummary): BceStrMap BceCellBounds = match summary {
+    BceWritesAll -> bceStrMapEmpty(),
+    BceWritesList(written) -> {
+        let cur = cell cells;
+        forEach(written, c -> cur <- bceClearCell(@cur, c));
+        @cur
+    },
 }
 
 def bceCellAddMin(cb: BceCellBounds, v: Int64): BceCellBounds = BceCellBounds {
@@ -834,9 +828,10 @@ def bceCellAddLtOff(cb: BceCellBounds, tgt: Int, k: Int64): BceCellBounds =
         }
     }
 
-def bceDirtyContains(dirtyOpt: Option (Map String Bool), nm: String): Bool = match dirtyOpt {
-    None -> false,
-    Some(m) -> mapContains(m, nm),
+def bceDirtyContains(dirty: BceDirtyCells, nm: String): Bool = match dirty {
+    BceDirtyNone -> false,
+    BceDirtySome(m) -> mapContains(m, nm),
+    BceDirtyAll -> true,
 }
 
 // ============================================================================
@@ -874,7 +869,7 @@ def bceApplyRelCmp(
     st: BceFnState,
     env: BceEnv,
     cells: BceStrMap BceCellBounds,
-    dirtyOpt: Option (Map String Bool),
+    dirtyOpt: BceDirtyCells,
     op: BceCmpKind,
     lhsTm: TaggedTerm,
     rhsTm: TaggedTerm
@@ -1179,10 +1174,12 @@ def bceNarrowByCondPair(
     st: BceFnState,
     env: BceEnv,
     cells: BceStrMap BceCellBounds,
-    dirtyOpt: Option (Map String Bool),
+    dirtyOpt: BceDirtyCells,
     cond: TaggedTerm,
     truth: Bool
-): (BceEnv, BceStrMap BceCellBounds) = match cond.tnode {
+): (BceEnv, BceStrMap BceCellBounds) =
+    if (!bceConsumeWhileBudget(st.bfCondBudget)) (env, cells)
+    else match cond.tnode {
     TmVar(b) -> match bceStrMapGet(env.beVarIds, b) {
         Some(bid) -> match bceIntMapGet(env.beBoolPreds, bid) {
             Some(pred) -> (bceApplyStoredPred(env, pred, truth), cells),
@@ -1217,7 +1214,7 @@ def bceNarrowByCondPair(
         _ -> (env, cells),
     },
     _ -> (env, cells),
-}
+    }
 
 def bceExtractAtomPred(st: BceFnState, env: BceEnv, tm: TaggedTerm): Option (BceEnv, Int, Int64) =
     match bceIntLitVal(tm) {
@@ -1573,7 +1570,7 @@ def bceScanWhileTermAcc(
 def bceCondProvesIncSafe(
     st: BceFnState,
     env: BceEnv,
-    dirtyCondOpt: Option (Map String Bool),
+    dirtyCondOpt: BceDirtyCells,
     cond: TaggedTerm,
     cellName: String
 ): Bool = {
@@ -1591,7 +1588,7 @@ def bceCondProvesIncSafe(
 def bceCondProvesDecSafe(
     st: BceFnState,
     env: BceEnv,
-    dirtyCondOpt: Option (Map String Bool),
+    dirtyCondOpt: BceDirtyCells,
     cond: TaggedTerm,
     cellName: String
 ): Bool = {
@@ -1628,6 +1625,8 @@ pub def bceInitFnState(
         bfWriteLen: cell 0,
         bfDiverged: cell false,
         bfWhileBudget: cell bceDefaultWhileBudget(),
+        bfCondBudget: cell bceDefaultCondBudget(),
+        bfWriteReplayBudget: cell bceDefaultWriteReplayBudget(),
     };
     let env = cell emptyBceEnv();
     forEach(fvs, (vd: VarDecl) -> {
@@ -1649,17 +1648,23 @@ pub def bceRestoreCells(st: BceFnState, cells: BceStrMap BceCellBounds): Void = 
 
 pub def bceMarkWrites(st: BceFnState): Int = @st.bfWriteLen
 
-pub def bceWritesSince(st: BceFnState, markLen: Int): List String = {
+pub def bceWritesSince(st: BceFnState, markLen: Int): BceWriteSummary = {
     let delta = @st.bfWriteLen - markLen;
-    if (delta <= 0) Nil else bceTakeCap(@st.bfWriteLog, delta)
+    if (delta <= 0) BceWritesList(Nil)
+    else if (delta > bceSingleWriteSliceCap() || @st.bfWriteReplayBudget < delta) BceWritesAll
+    else {
+        st.bfWriteReplayBudget <- @st.bfWriteReplayBudget - delta;
+        BceWritesList(bceTakeCap(@st.bfWriteLog, delta))
+    }
 }
 
-pub def bceMakeDirtySet(ws: List String): Option (Map String Bool) = match ws {
-    Nil -> None,
-    _ -> {
+def bceMakeDirtyCells(summary: BceWriteSummary): BceDirtyCells = match summary {
+    BceWritesAll -> BceDirtyAll,
+    BceWritesList(Nil) -> BceDirtyNone,
+    BceWritesList(ws) -> {
         let m: Map String Bool = mapNew();
         forEach(ws, c -> mapInsert(m, c, true));
-        Some(m)
+        BceDirtySome(m)
     },
 }
 
@@ -1841,9 +1846,9 @@ pub def bceOnCellSet(st: BceFnState, cellName: String): Void =
         st.bfWriteLen <- @st.bfWriteLen + 1
     }
 
-pub def bceApplyCondGuard(st: BceFnState, cond: TaggedTerm, truth: Bool, dirtyWrites: List String): Void = {
-    let dirtyOpt = bceMakeDirtySet(dirtyWrites);
-    let (e1, c1) = bceNarrowByCondPair(st, @st.bfEnv, @st.bfCells, dirtyOpt, cond, truth);
+pub def bceApplyCondGuard(st: BceFnState, cond: TaggedTerm, truth: Bool, dirtyWrites: BceWriteSummary): Void = {
+    let dirty = bceMakeDirtyCells(dirtyWrites);
+    let (e1, c1) = bceNarrowByCondPair(st, @st.bfEnv, @st.bfCells, dirty, cond, truth);
     st.bfEnv <- e1;
     st.bfCells <- c1
 }
@@ -1855,8 +1860,8 @@ pub def bceJoinCellsAfterIf(
     elseCells: BceStrMap BceCellBounds,
     thenDiv: Bool,
     elseDiv: Bool,
-    writesThen: List String,
-    writesElse: List String
+    writesThen: BceWriteSummary,
+    writesElse: BceWriteSummary
 ): Void =
     if (thenDiv && !elseDiv) {
         st.bfCells <- elseCells
@@ -1870,73 +1875,66 @@ pub def bceEnterWhile(st: BceFnState, cond: TaggedTerm, body: TaggedTerm): (BceE
     let savedEnv = @st.bfEnv;
     let savedCells = @st.bfCells;
     let logBeforeWhile = bceMarkWrites(st);
-    let activePairs = cell Nil;
-    forEach(bceStrMapPairs(savedCells), entry -> {
-        let (c, cb) = entry;
-        if (!bceCellBoundsIsEmpty(cb)) activePairs <- Cons((c, cb), @activePairs)
-    });
-    match @activePairs {
-        Nil -> (savedEnv, savedCells, logBeforeWhile),
-        _ -> {
-            if (@st.bfWhileBudget <= 0) {
-                st.bfCells <- bceClearAllCells(savedCells);
-                (savedEnv, savedCells, logBeforeWhile)
-            } else {
-                let condReads: Map String Bool = mapNew();
-                let condWrites: Map String Bool = mapNew();
-                let bodyWrites: Map String Bool = mapNew();
-                let okCond = bceScanWhileTermAcc(st, cond, Some(condReads), condWrites, st.bfWhileBudget);
-                let okBody = if (okCond) bceScanWhileTermAcc(st, body, None, bodyWrites, st.bfWhileBudget) else false;
-                let dirtyCondListRev = cell Nil;
-                forEach(mapKeys(condWrites), cw -> dirtyCondListRev <- Cons(cw, @dirtyCondListRev));
-                let dirtyCondList = listRev(@dirtyCondListRev);
-                let dirtyCondOpt = bceMakeDirtySet(dirtyCondList);
-                let entryCells = cell savedCells;
-                forEach(@activePairs, entry -> {
-                    let (c, cb) = entry;
-                    if (!okCond || !okBody || mapContains(condWrites, c)) {
-                        entryCells <- bceStrMapSet(@entryCells, c, emptyCellBounds())
-                    } else if (!mapContains(bodyWrites, c)) {
-                        // Loop-invariant cell retains prior bounds
-                        ()
-                    } else if (!mapContains(condReads, c) || @st.bfWhileBudget <= 0) {
-                        entryCells <- bceStrMapSet(@entryCells, c, emptyCellBounds())
-                    } else match bceAnalyzeLoopIndVar(st, c, body) {
-                        LoopIndInc -> {
-                            // Preserve non-negative lower bound ONLY if cond proves `@c < I64_MAX` (no +1 wrap)
-                            let keptMin =
-                                if (bceCondProvesIncSafe(st, savedEnv, dirtyCondOpt, cond, c)) {
-                                    match cb.cbMin { Some(m) if (m >= 0) -> Some(m), _ -> None }
-                                } else None;
-                            entryCells <- bceStrMapSet(@entryCells, c, BceCellBounds {
-                                cbMin: keptMin,
-                                cbMax: None,
-                                cbLt: Nil,
-                                cbLe: Nil,
-                                cbLtOff: Nil,
-                            })
-                        },
-                        LoopIndDec -> {
-                            // Preserve upper bounds ONLY if cond proves `@c > I64_MIN` (no -1 wrap)
-                            if (bceCondProvesDecSafe(st, savedEnv, dirtyCondOpt, cond, c)) {
+    if (@st.bfWhileBudget <= 0) {
+        st.bfCells <- bceStrMapEmpty();
+        (savedEnv, savedCells, logBeforeWhile)
+    } else {
+        let condReads: Map String Bool = mapNew();
+        let condWrites: Map String Bool = mapNew();
+        let bodyWrites: Map String Bool = mapNew();
+        let okCond = bceScanWhileTermAcc(st, cond, Some(condReads), condWrites, st.bfWhileBudget);
+        let okBody = if (okCond) bceScanWhileTermAcc(st, body, None, bodyWrites, st.bfWhileBudget) else false;
+        if (!okCond || !okBody) {
+            st.bfCells <- bceStrMapEmpty();
+            (savedEnv, savedCells, logBeforeWhile)
+        } else {
+            let entryCells = cell savedCells;
+            forEach(mapKeys(condWrites), cw -> {
+                entryCells <- bceClearCell(@entryCells, cw)
+            });
+            let dirtyCondCells = BceDirtySome(condWrites);
+            forEach(mapKeys(bodyWrites), c -> if (!mapContains(condWrites, c)) {
+                match bceStrMapGet(savedCells, c) {
+                    Some(cb) if (!bceCellBoundsIsEmpty(cb)) ->
+                        if (!mapContains(condReads, c) || @st.bfWhileBudget <= 0) {
+                            entryCells <- bceStrMapSet(@entryCells, c, emptyCellBounds())
+                        } else match bceAnalyzeLoopIndVar(st, c, body) {
+                            LoopIndInc -> {
+                                // Preserve non-negative lower bound ONLY if cond proves `@c < I64_MAX` (no +1 wrap)
+                                let keptMin =
+                                    if (bceCondProvesIncSafe(st, savedEnv, dirtyCondCells, cond, c)) {
+                                        match cb.cbMin { Some(m) if (m >= 0) -> Some(m), _ -> None }
+                                    } else None;
                                 entryCells <- bceStrMapSet(@entryCells, c, BceCellBounds {
-                                    cbMin: None,
-                                    cbMax: cb.cbMax,
-                                    cbLt: cb.cbLt,
-                                    cbLe: cb.cbLe,
-                                    cbLtOff: cb.cbLtOff,
+                                    cbMin: keptMin,
+                                    cbMax: None,
+                                    cbLt: Nil,
+                                    cbLe: Nil,
+                                    cbLtOff: Nil,
                                 })
-                            } else {
-                                entryCells <- bceStrMapSet(@entryCells, c, emptyCellBounds())
-                            }
+                            },
+                            LoopIndDec -> {
+                                // Preserve upper bounds ONLY if cond proves `@c > I64_MIN` (no -1 wrap)
+                                if (bceCondProvesDecSafe(st, savedEnv, dirtyCondCells, cond, c)) {
+                                    entryCells <- bceStrMapSet(@entryCells, c, BceCellBounds {
+                                        cbMin: None,
+                                        cbMax: cb.cbMax,
+                                        cbLt: cb.cbLt,
+                                        cbLe: cb.cbLe,
+                                        cbLtOff: cb.cbLtOff,
+                                    })
+                                } else {
+                                    entryCells <- bceStrMapSet(@entryCells, c, emptyCellBounds())
+                                }
+                            },
+                            LoopIndNone -> entryCells <- bceStrMapSet(@entryCells, c, emptyCellBounds()),
                         },
-                        LoopIndNone -> entryCells <- bceStrMapSet(@entryCells, c, emptyCellBounds()),
-                    }
-                });
-                st.bfCells <- @entryCells;
-                (savedEnv, savedCells, logBeforeWhile)
-            }
-        },
+                    _ -> (),
+                }
+            });
+            st.bfCells <- @entryCells;
+            (savedEnv, savedCells, logBeforeWhile)
+        }
     }
 }
 
