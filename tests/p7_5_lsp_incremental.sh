@@ -770,6 +770,276 @@ with tempfile.TemporaryDirectory(prefix="sidra_p75_lsp_") as td:
     client.sync()
     assert len(client.diags_for(own_dep_u)) == 0, f"app.sdr must not overwrite open dep.sdr diagnostics: {client.notifications}"
 
+    # =========================================================================
+    # 12. R3 P1 #1: Contextual error on open consumer + merged multi-owner foreign diags
+    # =========================================================================
+    p_ctx = root / "r3_contextual"
+    p_ctx.mkdir(parents=True)
+    (p_ctx / "shapes.sdr").write_text("pub data Primary { reviewAmount: Int }\n", encoding="utf-8")
+    ctx_other_v1 = "pub data Other { loneField: Int }\npub def alive(): Int = 0\n"
+    ctx_other_v2 = "pub data Other { reviewAmount: Int }\npub def alive(): Int = 0\n"
+    ctx_other = p_ctx / "other.sdr"
+    ctx_other.write_text(ctx_other_v1, encoding="utf-8")
+    ctx_consumer = p_ctx / "consumer.sdr"
+    ctx_consumer_src = (
+        "use shapes.Primary\n"
+        "pub def consume(): Int = {\n"
+        "    let get = x -> x.reviewAmount;\n"
+        "    get(Primary { reviewAmount: 7 })\n"
+        "}\n"
+    )
+    ctx_consumer.write_text(ctx_consumer_src, encoding="utf-8")
+    ctx_app = p_ctx / "app.sdr"
+    ctx_app_src = "use other.alive\nuse consumer.consume\ndef main(): Int = alive() + consume()\n"
+    ctx_app.write_text(ctx_app_src, encoding="utf-8")
+    ctx_other_u = ctx_other.resolve().as_uri()
+    ctx_consumer_u = ctx_consumer.resolve().as_uri()
+    ctx_app_u = ctx_app.resolve().as_uri()
+
+    client.sync_clear()
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": ctx_consumer_u, "languageId": "sidra", "version": 1, "text": ctx_consumer_src}})
+    assert client.wait_diag_for(ctx_consumer_u) == []
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": ctx_app_u, "languageId": "sidra", "version": 1, "text": ctx_app_src}})
+    assert client.wait_diag_for(ctx_app_u) == []
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": ctx_other_u, "languageId": "sidra", "version": 1, "text": ctx_other_v1}})
+    assert client.wait_diag_for(ctx_other_u) == []
+
+    client.sync_clear()
+    client.notify("textDocument/didChange", {"textDocument": {"uri": ctx_other_u, "version": 2}, "contentChanges": [{"text": ctx_other_v2}]})
+    assert client.wait_diag_for(ctx_other_u) == []
+    ctx_diags = client.wait_diag_for(ctx_consumer_u)
+    assert len(ctx_diags) == 1 and ctx_diags[0]["code"] == "type", f"expected contextual ambiguity on open consumer: {ctx_diags}"
+    client.sync_clear()
+    client.notify("textDocument/didChange", {"textDocument": {"uri": ctx_other_u, "version": 3}, "contentChanges": [{"text": ctx_other_v1}]})
+    assert client.wait_diag_for(ctx_consumer_u) == [], "expected contextual error on consumer to clear cleanly"
+
+    p_three = root / "r3_three_owners"
+    p_three.mkdir(parents=True)
+    (p_three / "shapes.sdr").write_text("pub data Primary { one: Int, two: Int }\n", encoding="utf-8")
+    t_dep = p_three / "dep.sdr"
+    t_dep.write_text(
+        "use shapes.Primary\n"
+        "pub def first(): Int = {\n"
+        "    let get = x -> x.one;\n"
+        "    get(Primary { one: 7, two: 8 })\n"
+        "}\n"
+        "pub def second(): Int = {\n"
+        "    let get = x -> x.two;\n"
+        "    get(Primary { one: 7, two: 8 })\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (p_three / "extra_a.sdr").write_text("pub data Alpha { one: Int }\npub def alive(): Int = 1\n", encoding="utf-8")
+    (p_three / "extra_b.sdr").write_text("pub data Beta { two: Int }\npub def alive(): Int = 1\n", encoding="utf-8")
+    t_a = p_three / "a.sdr"
+    t_b = p_three / "b.sdr"
+    t_c = p_three / "c.sdr"
+    t_a_src = "use extra_a.alive\nuse dep.first\ndef main(): Int = alive() + first()\n"
+    t_b_src = "use extra_b.alive\nuse dep.second\ndef main(): Int = alive() + second()\n"
+    t_a.write_text(t_a_src, encoding="utf-8")
+    t_b.write_text(t_b_src, encoding="utf-8")
+    t_c.write_text(t_b_src, encoding="utf-8")
+    t_dep_u = t_dep.resolve().as_uri()
+    t_a_u = t_a.resolve().as_uri()
+    t_b_u = t_b.resolve().as_uri()
+    t_c_u = t_c.resolve().as_uri()
+
+    client.sync_clear()
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": t_b_u, "languageId": "sidra", "version": 1, "text": t_b_src}})
+    assert len(client.wait_diag_for(t_dep_u)) == 1
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": t_c_u, "languageId": "sidra", "version": 1, "text": t_b_src}})
+    assert client.wait_diag_for(t_c_u) == []
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": t_a_u, "languageId": "sidra", "version": 1, "text": t_a_src}})
+    t_merged = client.wait_diag_for(t_dep_u)
+    assert len(t_merged) == 2 and [d["range"]["start"]["line"] for d in t_merged] == [2, 6], t_merged
+
+    client.sync_clear()
+    client.notify("textDocument/didChange", {"textDocument": {"uri": t_a_u, "version": 2}, "contentChanges": [{"text": 'def main(): Int = "wrong"\n'}]})
+    assert len(client.wait_diag_for(t_a_u)) == 1
+    t_rem = client.wait_diag_for(t_dep_u)
+    assert len(t_rem) == 1 and t_rem[0]["range"]["start"]["line"] == 6, f"expected .two to remain after A dropped dep: {t_rem}"
+
+    # =========================================================================
+    # 13. R3 P1 #2: Path dependency symlink retarget & unlink invalidates PkgSpec
+    # =========================================================================
+    p_sym = root / "r3_symlink"
+    (p_sym / "proj/src").mkdir(parents=True)
+    (p_sym / "old/src").mkdir(parents=True)
+    (p_sym / "new/src").mkdir(parents=True)
+    (p_sym / "proj/sidra.toml").write_text('name = "app"\nversion = "0.1.0"\n\n[deps]\ndep = { path = "../linked-dep" }\n', encoding="utf-8")
+    (p_sym / "old/sidra.toml").write_text('name = "dep"\nversion = "0.1.0"\n', encoding="utf-8")
+    (p_sym / "new/sidra.toml").write_text('name = "dep"\nversion = "0.1.0"\n', encoding="utf-8")
+    (p_sym / "old/src/lib.sdr").write_text("pub def compute(): Int = 1\n", encoding="utf-8")
+    (p_sym / "new/src/lib.sdr").write_text('pub def compute(): String = "new"\n', encoding="utf-8")
+    sym_main = p_sym / "proj/src/main.sdr"
+    sym_main_src = "use dep.lib.compute\ndef main(): Int = compute()\n"
+    sym_main.write_text(sym_main_src, encoding="utf-8")
+    sym_main_u = sym_main.resolve().as_uri()
+    sym_alias = p_sym / "linked-dep"
+    try:
+        sym_alias.symlink_to(p_sym / "old", target_is_directory=True)
+    except OSError:
+        pass
+    else:
+        client.sync_clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": sym_main_u, "languageId": "sidra", "version": 1, "text": sym_main_src}})
+        assert client.wait_diag_for(sym_main_u) == []
+        sym_alias.unlink()
+        sym_alias.symlink_to(p_sym / "new", target_is_directory=True)
+        client.sync_clear()
+        client.notify("textDocument/didChange", {"textDocument": {"uri": sym_main_u, "version": 2}, "contentChanges": [{"text": sym_main_src + "\n"}]})
+        sym_retarget_diags = client.wait_diag_for(sym_main_u)
+        assert len(sym_retarget_diags) == 1 and sym_retarget_diags[0]["code"] == "type", sym_retarget_diags
+        sym_alias.unlink()
+        client.sync_clear()
+        client.notify("textDocument/didChange", {"textDocument": {"uri": sym_main_u, "version": 3}, "contentChanges": [{"text": sym_main_src + "// unlinked\n"}]})
+        sym_unlink_diags = client.wait_diag_for(sym_main_u)
+        assert len(sym_unlink_diags) == 1, f"expected error after unlinking dep symlink: {sym_unlink_diags}"
+
+    # =========================================================================
+    # 14. R3 P1 #3: Manifest watcher refreshes all healthy tabs in project
+    # =========================================================================
+    p_mw = root / "r3_manifest_watch"
+    (p_mw / "proj/src").mkdir(parents=True)
+    (p_mw / "old/src").mkdir(parents=True)
+    (p_mw / "new/src").mkdir(parents=True)
+    (p_mw / "old/sidra.toml").write_text('name = "dep"\nversion = "0.1.0"\n', encoding="utf-8")
+    (p_mw / "new/sidra.toml").write_text('name = "dep"\nversion = "0.1.0"\n', encoding="utf-8")
+    (p_mw / "old/src/lib.sdr").write_text("pub def compute(): Int = 1\n", encoding="utf-8")
+    (p_mw / "new/src/lib.sdr").write_text('pub def compute(): String = "new"\n', encoding="utf-8")
+    mw_toml = p_mw / "proj/sidra.toml"
+    mw_toml.write_text('name = "app"\nversion = "0.1.0"\n\n[deps]\ndep = { path = "../old" }\n', encoding="utf-8")
+    mw_src = "use dep.lib.compute\ndef main(): Int = compute()\n"
+    mw_a = p_mw / "proj/src/main.sdr"
+    mw_b = p_mw / "proj/src/other_main.sdr"
+    mw_a.write_text(mw_src, encoding="utf-8")
+    mw_b.write_text(mw_src, encoding="utf-8")
+    mw_toml_u = mw_toml.resolve().as_uri()
+    mw_a_u = mw_a.resolve().as_uri()
+    mw_b_u = mw_b.resolve().as_uri()
+
+    client.sync_clear()
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": mw_a_u, "languageId": "sidra", "version": 1, "text": mw_src}})
+    assert client.wait_diag_for(mw_a_u) == []
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": mw_b_u, "languageId": "sidra", "version": 1, "text": mw_src}})
+    assert client.wait_diag_for(mw_b_u) == []
+
+    mw_toml.write_text(mw_toml.read_text(encoding="utf-8").replace("../old", "../new"), encoding="utf-8")
+    client.sync_clear()
+    client.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": mw_toml_u, "type": 2}]})
+    assert len(client.wait_diag_for(mw_a_u)) == 1
+    assert len(client.wait_diag_for(mw_b_u)) == 1
+
+    # =========================================================================
+    # 15. R3 P1 #4: didSave propagates deleted dep & newly appearing negative probe
+    # =========================================================================
+    p_del = root / "r3_disk_delete"
+    p_del.mkdir(parents=True)
+    del_dep = p_del / "dep.sdr"
+    del_a = p_del / "a.sdr"
+    del_b = p_del / "b.sdr"
+    del_src = "use dep.compute\ndef main(): Int = compute()\n"
+    del_dep.write_text("pub def compute(): Int = 1\n", encoding="utf-8")
+    del_a.write_text(del_src, encoding="utf-8")
+    del_b.write_text(del_src, encoding="utf-8")
+    del_a_u = del_a.resolve().as_uri()
+    del_b_u = del_b.resolve().as_uri()
+
+    client.sync_clear()
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": del_a_u, "languageId": "sidra", "version": 1, "text": del_src}})
+    assert client.wait_diag_for(del_a_u) == []
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": del_b_u, "languageId": "sidra", "version": 1, "text": del_src}})
+    assert client.wait_diag_for(del_b_u) == []
+
+    del_dep.unlink()
+    client.sync_clear()
+    client.notify("textDocument/didSave", {"textDocument": {"uri": del_a_u}})
+    assert len(client.wait_diag_for(del_a_u)) == 1
+    assert len(client.wait_diag_for(del_b_u)) == 1, "expected didSave(a) to propagate deleted dep to b.sdr"
+
+    p_hi = root / "r3_higher_save"
+    (p_hi / "src").mkdir(parents=True)
+    (p_hi / "scripts").mkdir(parents=True)
+    (p_hi / "sidra.toml").write_text('name = "hi"\nversion = "0.1.0"\nentry = "scripts/a.sdr"\n', encoding="utf-8")
+    (p_hi / "scripts/dep.sdr").write_text("pub def compute(): Int = 1\n", encoding="utf-8")
+    hi_src = "use dep.compute\ndef main(): Int = compute()\n"
+    hi_a = p_hi / "scripts/a.sdr"
+    hi_b = p_hi / "scripts/b.sdr"
+    hi_a.write_text(hi_src, encoding="utf-8")
+    hi_b.write_text(hi_src, encoding="utf-8")
+    hi_a_u = hi_a.resolve().as_uri()
+    hi_b_u = hi_b.resolve().as_uri()
+
+    client.sync_clear()
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": hi_a_u, "languageId": "sidra", "version": 1, "text": hi_src}})
+    assert client.wait_diag_for(hi_a_u) == []
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": hi_b_u, "languageId": "sidra", "version": 1, "text": hi_src}})
+    assert client.wait_diag_for(hi_b_u) == []
+
+    (p_hi / "src/dep.sdr").write_text('pub def compute(): String = "new"\n', encoding="utf-8")
+    client.sync_clear()
+    client.notify("textDocument/didSave", {"textDocument": {"uri": hi_a_u}})
+    assert len(client.wait_diag_for(hi_a_u)) == 1
+    assert len(client.wait_diag_for(hi_b_u)) == 1, "expected didSave(a) to propagate higher-priority probe hit to b.sdr"
+
+    # =========================================================================
+    # 16. R3 P1 #5: Downstream doc with own warnings skips O(1) clear & keeps warnings
+    # =========================================================================
+    p_ow = root / "r3_own_warn_red_dep"
+    p_ow.mkdir(parents=True)
+    ow_dep = p_ow / "dep.sdr"
+    ow_a = p_ow / "a.sdr"
+    ow_dep.write_text("pub def compute(): Int = 1\n", encoding="utf-8")
+    ow_a_src = "use dep.compute\ndata Legacy { MkLegacy(Int) }\ndef main(): Int = compute()\n"
+    ow_a.write_text(ow_a_src, encoding="utf-8")
+    ow_dep_u = ow_dep.resolve().as_uri()
+    ow_a_u = ow_a.resolve().as_uri()
+
+    client.sync_clear()
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": ow_dep_u, "languageId": "sidra", "version": 1, "text": "pub def compute(): Int = 1\n"}})
+    assert client.wait_diag_for(ow_dep_u) == []
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": ow_a_u, "languageId": "sidra", "version": 1, "text": ow_a_src}})
+    ow_init = client.wait_diag_for(ow_a_u)
+    assert len(ow_init) == 1 and ow_init[0]["severity"] == 2, ow_init
+
+    client.sync_clear()
+    client.notify("textDocument/didChange", {"textDocument": {"uri": ow_dep_u, "version": 2}, "contentChanges": [{"text": 'pub def compute(): Int = "WRONG"\n'}]})
+    assert len(client.wait_diag_for(ow_dep_u)) == 1
+    ow_after = client.wait_diag_for(ow_a_u)
+    assert len(ow_after) == 1 and ow_after[0]["severity"] == 2, f"expected own warning retained when dep fails: {ow_after}"
+
+    # =========================================================================
+    # 17. R3 P2: Red-light nav returns null / no stale docs when symbol is removed
+    # =========================================================================
+    p_rem = root / "r3_red_removed"
+    p_rem.mkdir(parents=True)
+    rem_dep = p_rem / "dep.sdr"
+    rem_a = p_rem / "a.sdr"
+    rem_dep.write_text("/// Deprecated identity docs.\npub def compute(): Int = 1\n", encoding="utf-8")
+    rem_a_src = "use dep.compute\ndef main(): Int = compute()\n"
+    rem_a.write_text(rem_a_src, encoding="utf-8")
+    rem_dep_u = rem_dep.resolve().as_uri()
+    rem_a_u = rem_a.resolve().as_uri()
+
+    client.sync_clear()
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": rem_dep_u, "languageId": "sidra", "version": 1, "text": "/// Deprecated identity docs.\npub def compute(): Int = 1\n"}})
+    assert client.wait_diag_for(rem_dep_u) == []
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": rem_a_u, "languageId": "sidra", "version": 1, "text": rem_a_src}})
+    assert client.wait_diag_for(rem_a_u) == []
+
+    client.sync_clear()
+    client.notify("textDocument/didChange", {"textDocument": {"uri": rem_a_u, "version": 2}, "contentChanges": [{"text": rem_a_src + "def broken(): Int = (\n"}]})
+    assert len(client.wait_diag_for(rem_a_u)) >= 1
+    client.sync_clear()
+    client.notify("textDocument/didChange", {"textDocument": {"uri": rem_dep_u, "version": 2}, "contentChanges": [{"text": "\n\n/// Different declaration.\npub def replacement(): Int = 9\n"}]})
+    assert client.wait_diag_for(rem_dep_u) == []
+    client.sync()
+    rem_col = rem_a_src.splitlines()[1].index("compute") + 1
+    rem_def = client.request("textDocument/definition", {"textDocument": {"uri": rem_a_u}, "position": {"line": 1, "character": rem_col}})
+    assert rem_def["result"] is None, f"expected null definition for removed dep symbol, got: {rem_def}"
+    rem_hov = client.request("textDocument/hover", {"textDocument": {"uri": rem_a_u}, "position": {"line": 1, "character": rem_col}})
+    assert "Deprecated identity docs." not in rem_hov["result"]["contents"]["value"], rem_hov
+
     shut = client.request("shutdown")
     assert shut["result"] is None
     client.notify("exit")
