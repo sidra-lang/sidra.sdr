@@ -46,6 +46,7 @@ use diag.{
     diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings,
     diagLastError, diagRestoreLastError, diagRestoreParallelLastError, diagClearParallelRecords,
     diagSetErrors, diagTakeErrors, diagClearErrors, diagFormatErrorList,
+    diagSetErrorRecords, diagTakeErrorRecords,
     diagPrebuildLineTables, diagSetParallelActive
 }
 use builtins.{isImpureContractPrim, isMutableAllocCallee, isCFnPtrTypedIntrinsic, isFreestandingMode}
@@ -59,7 +60,7 @@ pub use infer.unify.{
     unwrapTransparentNewtype, findVariantByName,
     canonicalUnifyPath, cachedPkgPrefix
 }
-use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, TySubst, tySubstNew, cloneInferCtxForRecheck, cloneInferCtxForPass6Retry, substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots, UnannFtvTracker, PendingWarn, ParInferSnapshot, buildParInferSnapshot, initWorkerInferCtx, emitInferWarn, LamFrame, InferCtx, modulePrefixOf, instancesForConcept, TypeEnv, MkTypeEnv, envLookup, envLookupWithDepth, envExtend, envExtendAt, envExtendMany, envExtendManyAt, freshVar, freshModeVar, typeErr, typeErrHint, normalizeDiagTypeVars, pitfallNameHint, applyExplicitSubstList, applyExplicitSubstOpt, isRigVarName, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkSchemeTrackRig, zonkSchemeBodyReadOnly, zonkForm, zonkFormTrackRig, unifyTypes, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, initInferCtxFor, buildPreludeBaseMapFor, returnPatErr, unrollTyComp, peelTransparentNewtypeStep, tyError, isTyError, typeContainsError}
+use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, TySubst, tySubstNew, cloneInferCtxForRecheck, cloneInferCtxForPass6Retry, substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots, tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, UnannFtvTracker, PendingWarn, ParInferSnapshot, buildParInferSnapshot, initWorkerInferCtx, emitInferWarn, LamFrame, InferCtx, modulePrefixOf, instancesForConcept, TypeEnv, MkTypeEnv, envLookup, envLookupWithDepth, envExtend, envExtendAt, envExtendMany, envExtendManyAt, freshVar, freshModeVar, typeErr, typeErrHint, normalizeDiagTypeVars, pitfallNameHint, applyExplicitSubstList, applyExplicitSubstOpt, isRigVarName, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkSchemeTrackRig, zonkSchemeBodyReadOnly, zonkForm, zonkFormTrackRig, unifyTypes, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, initInferCtxFor, buildPreludeBaseMapFor, returnPatErr, unrollTyComp, peelTransparentNewtypeStep, tyError, isTyError, typeContainsError}
 pub use infer.concepts.{
     decomposeAdtType, canMatchInstancePattern, canMatchInstancePatList, matchInstancePattern, matchInstancePatList, isConcreteTypeSend
 }
@@ -2309,6 +2310,8 @@ def findMissingPattern(ctx: InferCtx, matrix: List (List Pattern), tys: List Typ
         Nil -> Some("_"),
         _ ->
             if (allFirstColWild(matrix)) findMissingPattern(ctx, peelFirstCol(matrix), restTys)
+            else if (match firstTy { TyTuple(_) -> false, _ -> typeContainsError(firstTy) })
+                findMissingPattern(ctx, peelFirstCol(matrix), restTys)
             else match firstTy {
                 TyVoid -> {
                     let subMRev = cell Nil;
@@ -2483,7 +2486,11 @@ def checkExhaustivenessInForm(ctx: InferCtx, f: Form): Result Void String = matc
             checkExhaustivenessInForm(ctx, a.body)
         })?;
         let scrutZ = zonkType(ctx.subst, schemeBody(scrut.ty));
-        if (typeContainsError(scrutZ)) Ok(())
+        let hasValidTarget = match scrutZ {
+            TyTuple(es) -> any(es, e -> !typeContainsError(e)),
+            _ -> !typeContainsError(scrutZ),
+        };
+        if (!hasValidTarget) Ok(())
         else match findMissingPattern(ctx, listRev(@matrixRev), [scrutZ]) {
             Some(missing) -> match scrut.node {
                 ExVar(sn) if (strStartsWith(sn, "$pat$")) ->
@@ -6875,7 +6882,8 @@ def inferProgramOnceScriptAware(rawDefs: List Def, ccOpt: Option CheckCacheCtx, 
     if (!defsHaveScriptRetResMain(rawDefs)) inferProgramOnceEx(rawDefs, ccOpt, forCheck)
     else {
         diagBeginSpeculativeWarnings();
-        match inferProgramOnceEx(rawDefs, ccOpt, forCheck) {
+        let mainFailed1 = cell false;
+        match inferProgramOnceExTrackMain(rawDefs, ccOpt, forCheck, Some(mainFailed1)) {
             Ok(out) -> {
                 diagCommitSpeculativeWarnings();
                 Ok(out)
@@ -6883,19 +6891,26 @@ def inferProgramOnceScriptAware(rawDefs: List Def, ccOpt: Option CheckCacheCtx, 
             Err(firstErr) -> {
                 let firstDiag = diagLastError();
                 let firstErrs = diagTakeErrors();
+                let firstRecs = diagTakeErrorRecords();
                 diagDiscardSpeculativeWarnings();
                 diagBeginSpeculativeWarnings();
-                match inferProgramOnceEx(rewriteDefsScriptMainResToOpt(rawDefs), ccOpt, forCheck) {
+                let mainFailed2 = cell false;
+                match inferProgramOnceExTrackMain(rewriteDefsScriptMainResToOpt(rawDefs), ccOpt, forCheck, Some(mainFailed2)) {
                     Ok(out2) -> {
                         diagCommitSpeculativeWarnings();
                         Ok(out2)
                     },
-                    Err(_) -> {
-                        diagDiscardSpeculativeWarnings();
-                        diagRestoreLastError(firstDiag);
-                        diagSetErrors(firstErrs);
-                        Err(firstErr)
-                    },
+                    Err(secondErr) ->
+                        if (@mainFailed1 && !@mainFailed2) {
+                            diagCommitSpeculativeWarnings();
+                            Err(secondErr)
+                        } else {
+                            diagDiscardSpeculativeWarnings();
+                            diagSetErrors(firstErrs);
+                            diagSetErrorRecords(firstRecs);
+                            diagRestoreLastError(firstDiag);
+                            Err(firstErr)
+                        },
                 }
             },
         }
@@ -7441,7 +7456,15 @@ def expandExplicitSigQuiet(ctx: InferCtx, d: Def, f: Form): Option Scheme = {
     }
 }
 
-def inferProgramOnceEx(rawDefs: List Def, ccOpt: Option CheckCacheCtx, forCheck: Bool): Result InferOutput String = {
+def inferProgramOnceEx(rawDefs: List Def, ccOpt: Option CheckCacheCtx, forCheck: Bool): Result InferOutput String =
+    inferProgramOnceExTrackMain(rawDefs, ccOpt, forCheck, None)
+
+def inferProgramOnceExTrackMain(
+    rawDefs: List Def,
+    ccOpt: Option CheckCacheCtx,
+    forCheck: Bool,
+    mainFailedOutOpt: Option (Cell Bool)
+): Result InferOutput String = {
     diagClearErrors();
     let ctx = initInferCtxFor(isFreestandingMode());
     let baseMap = buildPreludeBaseMapFor(isFreestandingMode());
@@ -7551,7 +7574,7 @@ def inferProgramOnceEx(rawDefs: List Def, ccOpt: Option CheckCacheCtx, forCheck:
 
     let canParallel = resolveInferMaxJobs() > 1 && listLen(allDefs) >= 64;
     if (!canParallel) {
-        inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck)
+        inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck, mainFailedOutOpt)
     } else {
         let snapUnique = @ctx.unique;
         let snapKindUnique = @ctx.kindUnique;
@@ -7562,11 +7585,11 @@ def inferProgramOnceEx(rawDefs: List Def, ccOpt: Option CheckCacheCtx, forCheck:
             forEach(mapGet(baseMap, k), v -> mapInsert(snapBaseMap, k, v))
         );
         let snapStubTouched = match ccOpt { Some(cc) -> @cc.ccStubTouched, None -> false };
-        match inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, true, forCheck) {
+        match inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, true, forCheck, mainFailedOutOpt) {
             Err("__par_named_leak_retry__") -> {
                 let retryCtx = cloneInferCtxForPass6Retry(ctx, snapUnique, snapKindUnique, snapWarnedDep);
                 forEach(ccOpt, (cc: CheckCacheCtx) -> { cc.ccStubTouched <- snapStubTouched });
-                inferProgramPass6And7(retryCtx, snapBaseMap, allDefs, expandedAnnots, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck)
+                inferProgramPass6And7(retryCtx, snapBaseMap, allDefs, expandedAnnots, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck, mainFailedOutOpt)
             },
             other -> other,
         }
@@ -7588,7 +7611,8 @@ def inferProgramPass6And7(
     explicitSkipAnnots: Map String Scheme,
     ccOpt: Option CheckCacheCtx,
     allowParallel: Bool,
-    forCheck: Bool
+    forCheck: Bool,
+    mainFailedOutOpt: Option (Cell Bool)
 ): Result InferOutput String = {
     let placeholders: Map String Type = mapNew();
     let deferredSkipPh: Map String Type = mapNew();
@@ -8279,6 +8303,13 @@ def inferProgramPass6And7(
                     let unannotatedForm = if (mapLen(renSub) > 0) substFormTypeAnnotsRespectBound(unannotatedForm0, renSub) else unannotatedForm0;
                     let env0 = MkTypeEnv { locals: Nil, localDepths: Nil, base: baseMap };
                     let annotSchemeUnchanged = cell false;
+                    trackerFlushTouchedUnann(ctx, unannTr);
+                    let savedTouched = tySubstBeginTxn(ctx.subst);
+                    let savedRigChecks = @allRigChecksRev;
+                    let savedDeferredTopWanted = @deferredTopWanted;
+                    let savedDelayedUnann = @delayedUnann;
+                    let savedPass6Constraints = @pass6Constraints;
+                    let flushedInTxn = cell false;
                     let seqInfRes = (() -> {
                         let inf0 = inferFormExpected(ctx, env0, unannotatedForm, annotBodyOpt)?;
                         ctx.curGiven <- Nil;
@@ -8304,6 +8335,7 @@ def inferProgramPass6And7(
                         let defWanted = listRev(@ctx.wanted);
                         // Always drain touched placeholder/free-var slots after inferring ANY def
                         // (annotated or unannotated) before reading blocking sets or running backfill.
+                        flushedInTxn <- true;
                         trackerFlushTouchedUnann(ctx, unannTr);
 
                         let generalScm = match annotBodyOpt {
@@ -8433,8 +8465,11 @@ def inferProgramPass6And7(
                     })();
                     match seqInfRes {
                         Err(seqErr) ->
-                            if (isSentinelInferSignal(seqErr)) Err(seqErr)
-                            else {
+                            if (isSentinelInferSignal(seqErr)) {
+                                tySubstCommitTxn(ctx.subst);
+                                Err(seqErr)
+                            } else {
+                                tySubstRollbackTxn(ctx.subst, savedTouched);
                                 ctx.curGiven <- Nil;
                                 ctx.curAnnotVs <- Nil;
                                 ctx.wanted <- Nil;
@@ -8443,8 +8478,19 @@ def inferProgramPass6And7(
                                 ctx.inLoop <- false;
                                 ctx.inContract <- false;
                                 ctx.specPauseMaxDepth <- 0;
+                                allRigChecksRev <- savedRigChecks;
+                                deferredTopWanted <- savedDeferredTopWanted;
+                                delayedUnann <- savedDelayedUnann;
+                                pass6Constraints <- savedPass6Constraints;
+                                forEach(@ctx.touchedSkipDefsRev, td -> {
+                                    let _ = mapRemove(ctx.touchedSkipDefs, td);
+                                    ()
+                                });
+                                ctx.touchedSkipDefsRev <- Nil;
                                 forEach(userAnnotVs, uv -> if (!isModeVarName(uv)) substRemove(ctx.subst, uv));
-                                trackerFlushTouchedUnann(ctx, unannTr);
+                                if (@flushedInTxn) {
+                                    forEach(vecToList(mapKeys(unannActive)), onm -> trackerIndexBoundUnann(ctx, unannTr, onm))
+                                };
                                 let _ = mapRemove(unannActive, d.ident);
                                 let fallbackScm = match expAnnot {
                                     Some(escm) -> escm,
@@ -8485,6 +8531,7 @@ def inferProgramPass6And7(
                                 })
                             },
                         Ok((inf0, generalScm)) -> {
+                    tySubstCommitTxn(ctx.subst);
                     let sawPass6Rig = cell false;
                     let infZonked = zonkFormTrackRig(ctx.subst, inf0, sawPass6Rig);
                     if (@sawPass6Rig) { mapInsert(defMayHaveRig, d.ident, true) };
@@ -9012,6 +9059,11 @@ def inferProgramPass6And7(
     let allCollectedErrs = listAppend(listRev(@orderedErrsRev), listRev(@extraErrsRev));
     match allCollectedErrs {
         Cons(_, _) -> {
+            match mapGet(defIdxByIdent, "main") {
+                Some(mi) if (arrayGet(defFailedArr, mi)) ->
+                    forEach(mainFailedOutOpt, c -> c <- true),
+                _ -> (),
+            };
             let capped = capErrorList(allCollectedErrs, maxCollectedInferErrors());
             diagSetErrors(capped);
             Err(diagFormatErrorList(capped))

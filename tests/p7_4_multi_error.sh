@@ -360,4 +360,154 @@ assert not os.path.exists(build_out), f"binary unexpectedly created: {build_out}
 assert not os.path.exists(build_ll), f"LL unexpectedly created: {build_ll}"
 assert len(rb_typ.stderr.strip()) > 0, "expected error diagnostic from sidra build"
 print("PASS [p74_g_build_gate]: sidra build exits non-zero and blocks codegen on TyError program")
+
+# ---------------------------------------------------------------------------
+# (h) Round 2 P1-1: Failing def does not pollute shared subst for later unannotated defs
+# ---------------------------------------------------------------------------
+fp_src = '''def bad(): Void = { let _ = later(0); "bad" }
+def later(x) = if (x) 1 else 2
+def main(): Int = later(true)
+'''
+fp_path = os.path.join(TMP_DIR, "forward_pollution.sdr")
+write_file(fp_path, fp_src)
+fp_large_path = os.path.join(TMP_DIR, "forward_pollution_par.sdr")
+write_file(fp_large_path, fp_src + "\n".join(f"def pad{i}(x: Int): Int = x + {i}" for i in range(72)) + "\n")
+for lbl, fpp in [("seq", fp_path), ("par", fp_large_path)]:
+    outs = [run_sidra(["check", "--no-cache", "--json", fpp], extra_env={"SIDRA_JOBS": str(j)}) for j in (1, 4, 8)]
+    assert len({(o.returncode, o.stdout) for o in outs}) == 1, f"jobs mismatch on {lbl}: {outs}"
+    assert outs[0].returncode != 0
+    jf = json.loads(outs[0].stdout)
+    assert len(jf["errors"]) == 1, f"expected 1 non-polluting error on {lbl}, got {jf['errors']}"
+    assert "later" in jf["errors"][0] and ":1:" in jf["errors"][0], jf["errors"]
+print("PASS [p74_h_subst_rollback_no_pollution]: failed def rolls back shared subst cleanly")
+
+# ---------------------------------------------------------------------------
+# (i) Round 2 P1-2: Col-0 parser recovery through unclosed parens & unclosed concept/instance
+# ---------------------------------------------------------------------------
+su_path = os.path.join(TMP_DIR, "script_unclosed.sdr")
+write_file(
+    su_path,
+    """let bad = (1 + ;
+def broken(: Int): Int = 0
+pub def brokenTwo(: Int): Int = 0
+""",
+)
+cu_path = os.path.join(TMP_DIR, "concept_unclosed.sdr")
+write_file(
+    cu_path,
+    """concept Broken a {
+    def method(: a): Int
+def broken(: Int): Int = 0
+pub def brokenTwo(: Int): Int = 0
+""",
+)
+for lbl, pth in [("script_unclosed", su_path), ("concept_unclosed", cu_path)]:
+    r_su = run_sidra(["check", "--no-cache", "--json", pth])
+    assert r_su.returncode != 0
+    js = json.loads(r_su.stdout)
+    assert len(js["errors"]) == 3, f"{lbl}: expected 3 recovered errors, got {js['errors']}"
+print("PASS [p74_i_col0_unclosed_recovery]: col-0 top-level defs recover across unclosed parens & concept")
+
+# ---------------------------------------------------------------------------
+# (j) Round 2 P1-3: Multi-module loader reports sibling syntax errors deterministically
+# ---------------------------------------------------------------------------
+syn_mod = os.path.join(TMP_DIR, "syn_siblings")
+write_file(os.path.join(syn_mod, "sidra.toml"), 'name = "syn_sib"\nversion = "0.1.0"\nentry = "src/main.sdr"\n')
+write_file(os.path.join(syn_mod, "src", "alpha.sdr"), "pub def goodA(): Int = 1\n")
+write_file(os.path.join(syn_mod, "src", "beta.sdr"), "pub def goodB(): Int = 2\n")
+write_file(os.path.join(syn_mod, "src", "main.sdr"), "use alpha.goodA\nuse beta.goodB\ndef main(): Int = goodA() + goodB()\n")
+assert run_sidra(["check", "--json"], cwd=syn_mod).returncode == 0
+write_file(os.path.join(syn_mod, "src", "alpha.sdr"), "pub def goodA(: Int): Int = 0\n")
+write_file(os.path.join(syn_mod, "src", "beta.sdr"), "pub def goodB(: Int): Int = 0\n")
+ss_runs = []
+for j in (1, 4, 8):
+    rw = run_sidra(["check", "--json"], cwd=syn_mod, extra_env={"SIDRA_JOBS": str(j)})
+    rc = run_sidra(["check", "--no-cache", "--json"], cwd=syn_mod, extra_env={"SIDRA_JOBS": str(j)})
+    assert rw.returncode != 0 and rw.returncode == rc.returncode and rw.stdout == rc.stdout, f"jobs={j} mismatch"
+    ss_runs.append(rw.stdout)
+assert len(set(ss_runs)) == 1
+jss = json.loads(ss_runs[0])
+assert len(jss["errors"]) == 2 and "alpha.sdr" in jss["errors"][0] and "beta.sdr" in jss["errors"][1], jss["errors"]
+print("PASS [p74_j_multimod_syntax_siblings]: sibling module parse errors reported deterministically")
+
+# ---------------------------------------------------------------------------
+# (k) Round 2 P1-4: Script Result->Option fallback does not retain bogus synthetic main error
+# ---------------------------------------------------------------------------
+st_src = '''use std.option.Some
+let n = Some(1)?
+printLn("ok")
+def wrong(): Int = "bad"
+def wrongTwo(): Bool = 1
+'''
+st_path = os.path.join(TMP_DIR, "script_opt_multi.sdr")
+write_file(st_path, st_src)
+st_par = os.path.join(TMP_DIR, "script_opt_multi_par.sdr")
+write_file(st_par, st_src + "\n".join(f"def pad{i}(x: Int): Int = x + {i}" for i in range(72)) + "\n")
+for lbl, pth in [("seq", st_path), ("par", st_par)]:
+    outs = [run_sidra(["check", "--no-cache", "--json", pth], extra_env={"SIDRA_JOBS": str(j)}) for j in (1, 4, 8)]
+    assert len({(o.returncode, o.stdout) for o in outs}) == 1
+    jso = json.loads(outs[0].stdout)
+    assert len(jso["errors"]) == 2, f"{lbl}: expected 2 errors without synthetic main Result noise, got {jso['errors']}"
+    assert all("TryFrom" not in e and "$gs$script_ret_res" not in e for e in jso["errors"]), jso["errors"]
+print("PASS [p74_k_script_option_multi]: script Option fallback keeps real errors cleanly")
+
+# ---------------------------------------------------------------------------
+# (l) Round 2 P2-6: Match tuple exhaustiveness only skips poisoned columns
+# ---------------------------------------------------------------------------
+pe_path = os.path.join(TMP_DIR, "poison_exhaustive.sdr")
+write_file(
+    pe_path,
+    """data Color { Red, Blue }
+def bad(x) = if (x > 0) 0 else "bad"
+def missing(c: Color): Int = match (bad(0), c) { (_, Red) -> 1 }
+def main(): Int = 0
+""",
+)
+r_pe = run_sidra(["check", "--no-cache", "--json", pe_path])
+assert r_pe.returncode != 0
+j_pe = json.loads(r_pe.stdout)
+assert len(j_pe["errors"]) == 2, j_pe["errors"]
+assert any("Non-exhaustive pattern match" in e and "Blue" in e for e in j_pe["errors"]), j_pe["errors"]
+print("PASS [p74_l_partial_poison_exhaustiveness]: non-poisoned tuple match columns checked")
+
+# ---------------------------------------------------------------------------
+# (m) Round 2 P2-5: diagLastError points to first error in LSP multi-error mode
+# ---------------------------------------------------------------------------
+lsp_helper = os.path.abspath("tests/test_lsp.py")
+if os.path.isfile(lsp_helper):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("repo_lsp", lsp_helper)
+    lsp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lsp_mod)
+    lsp_dir = os.path.join(TMP_DIR, "lsp_first_err")
+    os.makedirs(lsp_dir, exist_ok=True)
+    lsp_file = os.path.join(lsp_dir, "test.sdr")
+    write_file(
+        lsp_file,
+        'def broken(x: Int): Int = "bad"\ndef other(): Bool = 1\ndef main(): Int = 0\n'
+        + "\n".join(f"def pad{i}(x: Int): Int = x + {i}" for i in range(72))
+        + "\n",
+    )
+    from pathlib import Path
+    uri = Path(lsp_file).resolve().as_uri()
+    for j in (1, 4):
+        prev_jobs = os.environ.get("SIDRA_JOBS")
+        os.environ["SIDRA_JOBS"] = str(j)
+        client = lsp_mod.LspClient(SIDRA_BIN, lsp_dir)
+        try:
+            client.request("initialize", {"rootUri": Path(lsp_dir).resolve().as_uri(), "capabilities": {}})
+            client.notify("initialized", {})
+            client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": Path(lsp_file).read_text(encoding="utf-8")}})
+            noti = client.wait_notification("textDocument/publishDiagnostics")
+            diags = noti["params"]["diagnostics"]
+            assert len(diags) == 1 and diags[0]["range"]["start"]["line"] == 0, f"jobs={j}: expected first error line 0, got {diags}"
+            assert '"bad"' in diags[0]["message"], diags
+        finally:
+            if prev_jobs is None:
+                os.environ.pop("SIDRA_JOBS", None)
+            else:
+                os.environ["SIDRA_JOBS"] = prev_jobs
+            client.proc.terminate()
+            client.proc.wait(timeout=5)
+    print("PASS [p74_m_lsp_first_error_record]: LSP multi-error diagnostic points to first error")
 PYEOF
