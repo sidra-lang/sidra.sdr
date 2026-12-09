@@ -43,7 +43,11 @@ use codegen.ir.{
     containerSlot, isContainerCell, isContainerBorrowedScrut, isOwnedCell,
     hasScopedPlan, lowerBindingStorage, unmanagedBytes, emitAtomicBytes, emitRawBytes,
     isScopedStorage, emitScopeRelease, storeOwnerFlag, loadOwnedBuffer,
-    ConcatLit, ConcatExpr, isStringTerm, termMayUseScopedBinding, flattenStrConcatParts, emitStrConcatN,
+    ConcatLit, ConcatExpr, ConcatBool, isStringTerm, termMayUseScopedBinding,
+    flattenStrConcatPartsCounting, emitStrConcatN,
+    isBuiltinStdlibStrFmt, tryExtractConstInt64, tryExtractConstInt32, tryExtractConstBool,
+    emitIntToStrDirectAlloc, emitBoolToStrSelect,
+    recordStrFusionLitFolded, recordStrFusionStandaloneInt, recordStrFusionConcatBool,
     emitCStrToSidraString, emitGlobalStringConst, nthArgTerm, isPureScalarAssumeTerm, emitArrayAllocation, emitGcArrayAlloc, emitGcAllocForType
 }
 
@@ -1139,22 +1143,86 @@ pub def tryEmitByteAllocation(
     } else if (name == "strConcat") {
         let lhs = nthArgTerm(args, 0);
         let rhs = nthArgTerm(args, 1);
-        match flattenStrConcatParts(mctx, lhs, rhs) {
+        match flattenStrConcatPartsCounting(mctx, lhs, rhs) {
             Nil -> Some(unmanagedBytes(emitGlobalStringConst(mctx, ""))),
             Cons(ConcatLit(s), Nil) -> Some(unmanagedBytes(emitGlobalStringConst(mctx, s))),
             Cons(ConcatExpr(e), Nil) if (!termMayUseScopedBinding(fctx, e)) ->
                 Some(unmanagedBytes((hooks.behEmitTerm)(mctx, fctx, e, locals, false))),
+            Cons(ConcatBool(cond), Nil) -> {
+                let bv = (hooks.behEmitTerm)(mctx, fctx, cond, locals, false);
+                recordStrFusionConcatBool();
+                Some(unmanagedBytes(emitBoolToStrSelect(mctx, fctx, bv)))
+            },
             parts -> Some(emitStrConcatN(mctx, fctx, storage, parts,
                 (partTm: TaggedTerm) -> (hooks.behEmitTerm)(mctx, fctx, partTm, locals, false)
             )),
         }
     } else None
 
+pub def tryEmitBuiltinStrFmtAlloc(
+    hooks: BuiltinEmitHooks,
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    name: String,
+    args: List TaggedTerm,
+    locals: List (String, VarSlot),
+    storage: BindingStorage
+): Option LoweredBytes =
+    if (!isBuiltinStdlibStrFmt(mctx, name)) None
+    else match args {
+        Cons(arg0, Nil) ->
+            if (name == "std.str.intToStr" || name == "std.str.i64ToStr") {
+                match tryExtractConstInt64(arg0) {
+                    Some(n) -> {
+                        recordStrFusionLitFolded();
+                        Some(unmanagedBytes(emitGlobalStringConst(mctx, intToStr(n))))
+                    },
+                    None ->
+                        if (isFreestandingMode() && !isScopedStorage(storage)) None
+                        else {
+                            let val64 = (hooks.behEmitTerm)(mctx, fctx, arg0, locals, false);
+                            recordStrFusionStandaloneInt();
+                            Some(emitIntToStrDirectAlloc(mctx, fctx, storage, val64))
+                        },
+                }
+            } else if (name == "std.str.i32ToStr") {
+                match tryExtractConstInt32(arg0) {
+                    Some(n) -> {
+                        recordStrFusionLitFolded();
+                        Some(unmanagedBytes(emitGlobalStringConst(mctx, intToStr(n))))
+                    },
+                    None ->
+                        if (isFreestandingMode() && !isScopedStorage(storage)) None
+                        else {
+                            let val32 = (hooks.behEmitTerm)(mctx, fctx, arg0, locals, false);
+                            let val64 = emitAssign(fctx, "sext i32 " + val32 + " to i64");
+                            recordStrFusionStandaloneInt();
+                            Some(emitIntToStrDirectAlloc(mctx, fctx, storage, val64))
+                        },
+                }
+            } else {
+                match tryExtractConstBool(arg0) {
+                    Some(b) -> {
+                        recordStrFusionLitFolded();
+                        Some(unmanagedBytes(emitGlobalStringConst(mctx, if (b) "true" else "false")))
+                    },
+                    None -> {
+                        let bv = (hooks.behEmitTerm)(mctx, fctx, arg0, locals, false);
+                        Some(unmanagedBytes(emitBoolToStrSelect(mctx, fctx, bv)))
+                    },
+                }
+            },
+        _ -> None,
+    }
+
 pub def lowerOwnedInitializer(
     hooks: BuiltinEmitHooks,
     mctx: ModEmitCtx, fctx: FnEmitCtx, val: TaggedTerm, locals: List (String, VarSlot)
 ): Option LoweredBytes = match val.tnode {
-    TmApplyDir(vd, args) -> tryEmitByteAllocation(hooks, mctx, fctx, vd.vname, args, schemeBody(val.tscm), locals, OwnedStorage),
+    TmApplyDir(vd, args) -> match tryEmitByteAllocation(hooks, mctx, fctx, vd.vname, args, schemeBody(val.tscm), locals, OwnedStorage) {
+        Some(alloc) -> Some(alloc),
+        None -> tryEmitBuiltinStrFmtAlloc(hooks, mctx, fctx, vd.vname, args, locals, OwnedStorage),
+    },
     TmLet(_, _, _) -> {
         // ANF can bind arguments before an owned allocation, e.g. a map's Nil
         // initializer. Lower those bindings normally and own only the result.
@@ -1174,11 +1242,16 @@ pub def lowerScopedInitializer(
 ): Option LoweredBytes =
     if (!hasScopedPlan(fctx, name)) None else match val.tnode {
         TmBin(OpAdd, lhs, rhs) if (isStringTerm(lhs)) ->
-            match flattenStrConcatParts(mctx, lhs, rhs) {
+            match flattenStrConcatPartsCounting(mctx, lhs, rhs) {
                 Nil -> Some(unmanagedBytes(emitGlobalStringConst(mctx, ""))),
                 Cons(ConcatLit(s), Nil) -> Some(unmanagedBytes(emitGlobalStringConst(mctx, s))),
                 Cons(ConcatExpr(e), Nil) if (!termMayUseScopedBinding(fctx, e)) ->
-                Some(unmanagedBytes((hooks.behEmitTerm)(mctx, fctx, e, locals, false))),
+                    Some(unmanagedBytes((hooks.behEmitTerm)(mctx, fctx, e, locals, false))),
+                Cons(ConcatBool(cond), Nil) -> {
+                    let bv = (hooks.behEmitTerm)(mctx, fctx, cond, locals, false);
+                    recordStrFusionConcatBool();
+                    Some(unmanagedBytes(emitBoolToStrSelect(mctx, fctx, bv)))
+                },
                 parts -> {
                     let storage = lowerBindingStorage(fctx, name);
                     if (!isScopedStorage(storage)) None
@@ -1190,7 +1263,10 @@ pub def lowerScopedInitializer(
         TmApplyDir(vd, args) -> {
             let storage = lowerBindingStorage(fctx, name);
             if (!isScopedStorage(storage)) None
-            else tryEmitByteAllocation(hooks, mctx, fctx, vd.vname, args, schemeBody(val.tscm), locals, storage)
+            else match tryEmitByteAllocation(hooks, mctx, fctx, vd.vname, args, schemeBody(val.tscm), locals, storage) {
+                Some(alloc) -> Some(alloc),
+                None -> tryEmitBuiltinStrFmtAlloc(hooks, mctx, fctx, vd.vname, args, locals, storage),
+            }
         },
         _ -> None,
     }
