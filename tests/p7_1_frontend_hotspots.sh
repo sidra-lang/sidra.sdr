@@ -468,11 +468,11 @@ if [ "$IS_WIN" = "1" ]; then
     ENV_EXTERNS='extern "SetEnvironmentVariableA" def c_set_env(name: String, val: String): Int32
 extern "SetCurrentDirectoryA" def c_chdir(path: String): Int32'
     SET_ENV_CALL='let _ = c_set_env'
-    mkdir -p "$TMP_DIR/drv_a/sidra-r3/cache/p" "$TMP_DIR/drv_b/sidra-r3/cache/p"
+    mkdir -p "$TMP_DIR/drv_a/sidra-r3/cache/p" "$TMP_DIR/drv_a/shared/sidra-r3/cache/p"
     cat > "$TMP_DIR/drv_a/sidra-r3/cache/p/lib.sdr" << 'EOF'
 def x = 1
 EOF
-    cat > "$TMP_DIR/drv_b/sidra-r3/cache/p/lib.sdr" << 'EOF'
+    cat > "$TMP_DIR/drv_a/shared/sidra-r3/cache/p/lib.sdr" << 'EOF'
 def x = 2
 EOF
     for d in Z Y X W V U T S R Q; do
@@ -484,7 +484,7 @@ EOF
                     WIN_DRV_A="${d}:"
                 fi
             elif [ -z "$WIN_DRV_B" ]; then
-                WIN_ARG_B="$TMP_DIR/drv_b"
+                WIN_ARG_B="$TMP_DIR/drv_a/shared"
                 if command -v cygpath >/dev/null 2>&1; then WIN_ARG_B="$(cygpath -w "$WIN_ARG_B")"; fi
                 if subst "${d}:" "$WIN_ARG_B" >/dev/null 2>&1; then
                     WIN_DRV_B="${d}:"
@@ -511,23 +511,20 @@ EOF
     let winFsAfter = !diagIsBuiltinFile(winFsFid);
     let linkOk = winBsBefore && winFsBefore && winBsAfter && winFsAfter;
 
-    // Drive-relative SIDRA_HOME (\sidra-r3 and /sidra-r3) across drive switches + diagReset()
-    let _ = c_chdir(winDrvA);
+    // Drive-relative SIDRA_HOME (\sidra-r3 and /sidra-r3) across aliased subst cwd without diagReset()
+    let winExpA = canonicalUnifyPath(winDrvA + "sidra-r3/cache/p") + "/";
+    let winExpB = canonicalUnifyPath(winDrvB + "sidra-r3/cache/p") + "/";
+    let _ = c_chdir(winDrvA + "shared");
     let _ = c_set_env("SIDRA_HOME", "\\sidra-r3");
-    diagReset();
     let winHomeBsA = cachedPkgPrefix();
     let _ = c_chdir(winDrvB);
-    diagReset();
     let winHomeBsB = cachedPkgPrefix();
-    let winExpB = canonicalUnifyPath(winDrvB + "sidra-r3/cache/p") + "/";
-    let _ = c_chdir(winDrvA);
+    let _ = c_chdir(winDrvA + "shared");
     let _ = c_set_env("SIDRA_HOME", "/sidra-r3");
-    diagReset();
     let winHomeFsA = cachedPkgPrefix();
     let _ = c_chdir(winDrvB);
-    diagReset();
     let winHomeFsB = cachedPkgPrefix();
-    let bsRelOk = winHomeBsA != winExpB && winHomeBsB == winExpB && winHomeFsA != winExpB && winHomeFsB == winExpB;'
+    let bsRelOk = winExpA != winExpB && winHomeBsA == winExpA && winHomeBsB == winExpB && winHomeFsA == winExpA && winHomeFsB == winExpB;'
     else
         POSIX_CACHE_CHECKS='    // Fallback if subst drives are unavailable: single-slash prefix is still accepted cleanly via RelPathNeedsRecheck/cwd
     let linkOk = true;
@@ -557,13 +554,11 @@ def c_set_env(name: String, val: String): Int32 = c_setenv(name, val, 1)'
     let pLink2 = cachedPkgPrefix();
     let linkOk = pLink1 != pLink2 && pLink2 == exp2;
 
-    // Leading backslash on POSIX must still be treated as relative path (not Windows UNC/root)
+    // Leading backslash on POSIX must still be treated as relative path without needing diagReset()
     let _ = c_chdir(\"$TMP_DIR/cwd_a\");
     let _ = c_set_env(\"SIDRA_HOME\", \"\\\\home\");
-    diagReset();
     let pBsA = cachedPkgPrefix();
     let _ = c_chdir(\"$TMP_DIR/cwd_b\");
-    diagReset();
     let pBsB = cachedPkgPrefix();
     let bsRelOk = pBsA != pBsB;"
 fi
@@ -646,7 +641,6 @@ def main(): Void = {
     let stdRelOk = diagIsBuiltinFile(stdRelFid) && vecLen(diagTakeCapturedWarnings()) == 0;
     let pCwdA = cachedPkgPrefix();
     let _ = c_chdir("$TMP_DIR/cwd_b");
-    diagReset();
     let pCwdB = cachedPkgPrefix();
     let expCwdB = canonicalUnifyPath("$TMP_DIR/cwd_b/cache/p") + "/";
 
