@@ -32,7 +32,7 @@ Light as ML on the surface; exact to the metal underneath:
 - **Escape Analysis + Generational Bitmap GC**: 2-phase interprocedural escape analysis promotes non-escaping `Cell`s to the stack; escaping objects use a 256 KB TLAB nursery + 31 size classes with exact 40-bit pointer masks.
 - **Zero-Server Package Manager**: Dependencies are addressed by Git URL (or `$SIDRA_INDEX`), resolved deterministically with **Minimal Version Selection (MVS)**, and pinned by SHA-256 in `sidra.lock`.
 - **Agent-Native Tooling**: Built-in `sidra guide`, `sidra doc`, `sidra check --json`, and compact 1D diagnostics (`file:line:col: error[kind]: ...`).
-- **Machine-Checked Core**: Core Sidra's type safety, data-race freedom, exhaustiveness, stack-escape safety, `$Scoped` regions, and generational GC invariants are proved in **Lean 4** with zero `sorry`s (`formal/`).
+- **Machine-Checked Core**: All 21 `CoreSidra` modules in **Lean 4** (`v4.36.0`, `formal/`) prove type safety, data-race freedom, exhaustiveness, stack-escape safety, `$Scoped` regions, generational GC invariants, VCG soundness & `--verified-opt` elision (`VCG.lean`), higher-order optimization & positional loop specialization (`OptSoundness.lean`), and freestanding layout / 64-bit unsigned VM & budget arithmetic (`FreestandingLayout.lean`) with **zero `sorry`s**, alongside in-place `verified def` kernels (18 in `src/`, 20 in `runtime/src/`, and 273 across `stdlib/`).
 
 ---
 
@@ -82,7 +82,7 @@ sidra run hello.sdr
 
 ## Compiler Architecture
 
-`sidra.sdr` implements the complete compiler pipeline and package manager in pure Sidra (`src/`) linked with a portable C11 runtime (`runtime/`):
+`sidra.sdr` implements the complete compiler pipeline and package manager in pure Sidra (`src/`), linked with a 16-module pure Sidra `--freestanding` runtime (`runtime/src/`), a minimal C Core PAL (`runtime/sdr_pal.c`), and on-demand OS static archive units (`runtime/sdr_os_{fs,net,proc}.c`):
 
 | Module | Responsibility |
 | --- | --- |
@@ -100,18 +100,20 @@ sidra run hello.sdr
 | `src/codegen/wasmgc.sdr` (`src/codegen/wasmgc/`) | Core IR to native WebAssembly GC (`.wasm`) + companion `.mjs` / `.d.ts` emitter |
 | `src/codegen/js.sdr` | Core IR to zero-dependency ES Module JavaScript (`.mjs`) and TypeScript `.d.ts` emitter |
 | `src/pkg.sdr` | Zero-server Git/MVS package manager (`sidra.toml`, `sidra.local.toml`, `sidra.lock`), `~/.sidra/cache`, and multi-target builder |
+| `src/interp.sdr`, `src/repl.sdr` | Core IR interpreter powering fast `sidra eval` and interactive stateful `sidra repl` |
 | `src/doc.sdr` (`src/doc/site.sdr`) | Built-in `sidra doc` signature & `///` doc-comment extractor, JSON metadata, and static HTML site generator |
 | `src/fmt.sdr` | Built-in `sidra fmt` source formatter |
 | `src/doctest.sdr` | Built-in `sidra test --doc` fenced doctest runner |
 | `src/bench.sdr` | Built-in `sidra bench` microbenchmark discovery, harness synthesis, and text/`--json` runner |
 | `src/lsp.sdr` (`src/lsp/`) | Built-in `sidra lsp` JSON-RPC 2.0 Language Server over stdio (diagnostics, hover, definition, references, rename, inlay hints, code actions, document symbols, completion) |
-| `src/sidra.sdr` | Unified CLI driver (`init`, `add`, `remove`, `fetch`, `update`, `build`, `check`, `verify`, `run`, `eval`, `test`, `bench`, `doc`, `fmt`, `cache`, `guide`, `lsp`) |
+| `src/sidra.sdr` | Unified CLI driver (`init`, `add`, `remove`, `fetch`, `update`, `build`, `check`, `verify`, `run`, `eval`, `repl`, `test`, `bench`, `doc`, `fmt`, `cache`, `guide`, `lsp`) |
+| `runtime/src/` (`16` modules) + `runtime/sdr_pal.c`, `runtime/sdr_os_{fs,net,proc}.c` | Pure Sidra `--freestanding` generational bitmap GC, concurrency/actor, and `sys_fs` runtime (`libsidra_runtime.a`) layered over the minimal C Core PAL and on-demand OS archive units |
 
 ---
 
 ## Bootstrapping, Installation & Verification
 
-Run the 3-stage bootstrap and verify the fixed point (`stage2.ll == stage3.ll`). When `STAGE0` is omitted, `Makefile` compiles `bootstrap/stage0.ll.xz` into `build/sidra0` automatically:
+Run the 3-stage bootstrap and verify the fixed point (`stage2.ll == stage3.ll`, `runtime.ll == runtime_stage2.ll`, and `sys_fs.ll == sys_fs_stage2.ll`). When `STAGE0` is omitted, `Makefile` compiles `bootstrap/stage0.ll.xz`, `bootstrap/stage0_runtime.ll.xz`, and `bootstrap/stage0_sys_fs.ll.xz` into `build/sidra0` automatically:
 
 ```sh
 make runtime bootstrap
@@ -135,5 +137,5 @@ make verify-core      # Lean 4 zero-sorry proofs + full self-hosted compiler tra
 Package a relocatable release archive (`dist/sidra-<version>-<os>-<arch>.tar.gz`, or `.zip` on Windows):
 
 ```sh
-make dist VERSION=v0.4.0
+make dist VERSION=v0.6.0
 ```
