@@ -236,6 +236,44 @@ data MultiVariantBox {
     MvTag(Int),
 }
 
+data DupBox {
+    df: Cell Int,
+}
+
+data FlatDupBox {
+    fa: Cell Int,
+}
+
+data NonFlatDupBox {
+    fb: Cell Int,
+}
+
+def dupCellTwoBranches(flag: Bool): Int =
+    if (flag) {
+        let c = cell 10;
+        let b = DupBox { df: c };
+        match b { DupBox { df: x } -> @x }
+    } else {
+        let c = cell 20;
+        c <- 30;
+        @c
+    }
+
+def escapeNonFlatDup(b: NonFlatDupBox): Cell Int = match b {
+    NonFlatDupBox { fb: x } -> x,
+}
+
+def dupCellFlatVsNonFlat(flag: Bool): Int =
+    if (flag) {
+        let c = cell 11;
+        let a = FlatDupBox { fa: c };
+        @a.fa
+    } else {
+        let c = cell 22;
+        let b = NonFlatDupBox { fb: c };
+        match b { NonFlatDupBox { fb: x } -> { x <- @x + 5; @x } }
+    }
+
 def mutateViaAlias(r: LoopRec, k: Int): Void = {
     if (argCount() >= 0) {
         r.lrN <- @r.lrN + k;
@@ -336,13 +374,22 @@ def main(): Void = {
     // 6. Decision-tree tuple match (Vec Int Eq)
     let eqRes = tupleMatchVecEq();
 
+    // 7. Same-function duplicate `let c = cell ...` across two `if` branches (P0 guard)
+    let dup1 = dupCellTwoBranches(true) * 100 + dupCellTwoBranches(false);
+    let f0 = FlatDupBox { fa: cell 5 };
+    f0.fa <- 7;
+    let escNfb = escapeNonFlatDup(NonFlatDupBox { fb: cell 40 });
+    escNfb <- @escNfb + 1;
+    let dup2 = dupCellFlatVsNonFlat(true) + dupCellFlatVsNonFlat(false) + @f0.fa + @escNfb;
+
     printLn(
         lrRes + "|" +
         intToStr(shRead1) + ":" + intToStr(shRead2) + "|" +
         intToStr(escBump) + ":" + intToStr(ebFinal) + "|" +
         intToStr(pairRes) + "|" +
         intToStr(mvVal) + "|" +
-        eqRes
+        eqRes + "|" +
+        intToStr(dup1) + ":" + intToStr(dup2)
     )
 }
 EOF
@@ -366,7 +413,8 @@ verify_ir "$TMP_DIR/p78_adv.ll"
 # PairCell: 77+88 = 165
 # MvCell: 42
 # Eq: "10"
-assert_eq "p78_adversarial_O2" "385|v45->v55|99:246|38:120|165|42|10" "$("$TMP_DIR/p78_adv_bin$EXE_EXT")"
+# dup1: 10*100 + 30 = 1030; dup2: 11 + 27 + 7 + 41 = 86
+assert_eq "p78_adversarial_O2" "385|v45->v55|99:246|38:120|165|42|10|1030:86" "$("$TMP_DIR/p78_adv_bin$EXE_EXT")"
 
 # ==============================================================================
 # 3. Generational GC Stress + Write Barrier Verification (`SIDRA_GC_STRESS/POISON/VERIFY_WB`)
@@ -559,7 +607,7 @@ fi
 "$SIDRA_BIN" --debug -e -o "$TMP_DIR/p78_dbg.ll" "$TMP_DIR/p78_adv.sdr"
 verify_ir "$TMP_DIR/p78_dbg.ll"
 "$SIDRA_BIN" --debug --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p78_dbg_bin$EXE_EXT" "$TMP_DIR/p78_adv.sdr"
-assert_eq "p78_debug_exec" "385|v45->v55|99:246|38:120|165|42|10" "$("$TMP_DIR/p78_dbg_bin$EXE_EXT")"
+assert_eq "p78_debug_exec" "385|v45->v55|99:246|38:120|165|42|10|1030:86" "$("$TMP_DIR/p78_dbg_bin$EXE_EXT")"
 
 # Freestanding mode verification (`opt -passes=verify` + native probe)
 cat > "$TMP_DIR/p78_fs_probe.c" << 'EOF'
@@ -586,7 +634,7 @@ assert_eq "p78_freestanding" "30" "$("$TMP_DIR/p78_fs$EXE_EXT")"
 
 # JS + WasmGC cross-backend equivalence
 if command -v node >/dev/null 2>&1; then
-    EXP_ADV="385|v45->v55|99:246|38:120|165|42|10"
+    EXP_ADV="385|v45->v55|99:246|38:120|165|42|10|1030:86"
     "$SIDRA_BIN" --target js -o "$TMP_DIR/p78_adv.mjs" "$TMP_DIR/p78_adv.sdr"
     assert_eq "p78_js_equiv" "$EXP_ADV" "$(node "$TMP_DIR/p78_adv.mjs")"
     "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/p78_adv_wgc.wasm" "$TMP_DIR/p78_adv.sdr"
