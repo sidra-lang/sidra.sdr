@@ -10665,7 +10665,7 @@ BOOT_SCOPE_IR="$(sed -n '/^define .*@__sidra_init(/,/^}/p' "$TMP_DIR/scope_boot.
 assert_eq "custom_boot_main_planned_storage" 1 "$(printf '%s\n' "$BOOT_SCOPE_IR" | grep -c 'alloca \[13 x i64\]')"
 grep -q '^define void @scope_boot()' "$TMP_DIR/scope_boot.ll"
 TAIL_SCOPE_IR="$(sed -n '/^define .*@countTail(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
-if ! printf '%s\n' "$TAIL_SCOPE_IR" | grep -q 'tail call i64 @countTail('; then
+if ! printf '%s\n' "$TAIL_SCOPE_IR" | grep -qE 'tail call (fastcc )?i64 @countTail\('; then
     echo "FAIL [scoped_tail_call]: countTail lost its tail call" >&2
     exit 1
 fi
@@ -10693,7 +10693,7 @@ assert_eq "scoped_aggregate_pointer_write_barrier" 1 "$(printf '%s\n' "$DIRTY_AG
 POINTER_ESCAPE_IR="$(sed -n '/^define .*@escaping(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
 assert_eq "escaping_pointer_array_keeps_gc_storage" 1 "$(printf '%s\n' "$POINTER_ESCAPE_IR" | grep -cE 'call ptr @gc_alloc(_typed_array|_typed)?\(')"
 POINTER_TAIL_IR="$(sed -n '/^define .*@tail(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
-printf '%s\n' "$POINTER_TAIL_IR" | grep -q 'tail call i64 @tail('
+printf '%s\n' "$POINTER_TAIL_IR" | grep -qE 'tail call (fastcc )?i64 @tail\('
 if printf '%s\n' "$POINTER_TAIL_IR" | grep -q '@sdr_scoped_ptr_'; then
     echo "FAIL [scoped_pointer_tail_call]: a live array would cross the tail call" >&2
     exit 1
@@ -16511,24 +16511,24 @@ EOF
 EXPECTED_T67="0,1,30|N,SN,SS9|E,rev-42|22,15,14|3,5,-1,4|live-63,live-63,glob-77,none|pin-8,none,2|tsk,4"
 "$SIDRA_BIN" -e -o "$TMP_DIR/t67_niche.ll" "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr"
 for fn in optStrId optListId optFnId optArrId optNodeId; do
-    if ! grep -qE "^define .*@${fn}\(ptr ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)" "$TMP_DIR/t67_niche.ll"; then
-        echo "FAIL [t67_niche_ir_${fn}]: expected ${fn} to lower Option<non-null ptr> to ptr" >&2
+    if ! grep -qE "^define .*fastcc .*@${fn}\(ptr ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+        echo "FAIL [t67_niche_ir_${fn}]: expected ${fn} to lower Option<non-null ptr> to fastcc ptr without %fvs" >&2
         grep -E "^define .*@${fn}\(" "$TMP_DIR/t67_niche.ll" >&2 || true
         exit 1
     fi
 done
-if ! grep -qE "^define .*\{ i32, ptr \} @optOptStrId\(\{ i32, ptr \} ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)" "$TMP_DIR/t67_niche.ll"; then
-    echo "FAIL [t67_niche_ir_nested]: expected Option (Option String) to stay tagged { i32, ptr }" >&2
+if ! grep -qE "^define .*fastcc .*\{ i32, ptr \} @optOptStrId\(\{ i32, ptr \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+    echo "FAIL [t67_niche_ir_nested]: expected Option (Option String) to stay fastcc tagged { i32, ptr }" >&2
     grep -E "^define .*@optOptStrId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE "^define .*\{ i32 \} @colorId\(\{ i32 \} ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)" "$TMP_DIR/t67_niche.ll"; then
-    echo "FAIL [t67_enum_ir_color]: expected 6-variant pure nullary enum Color6 to unbox to { i32 }" >&2
+if ! grep -qE "^define .*fastcc .*\{ i32 \} @colorId\(\{ i32 \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+    echo "FAIL [t67_enum_ir_color]: expected 6-variant pure nullary enum Color6 to unbox to fastcc { i32 }" >&2
     grep -E "^define .*@colorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE "^define .*\{ i32, \{ i32 \} \} @optColorId\(\{ i32, \{ i32 \} \} ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)" "$TMP_DIR/t67_niche.ll"; then
-    echo "FAIL [t67_enum_ir_opt_color]: expected Option Color6 to stay tagged { i32, { i32 } }" >&2
+if ! grep -qE "^define .*fastcc .*\{ i32, \{ i32 \} \} @optColorId\(\{ i32, \{ i32 \} \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+    echo "FAIL [t67_enum_ir_opt_color]: expected Option Color6 to stay fastcc tagged { i32, { i32 } }" >&2
     grep -E "^define .*@optColorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
@@ -18129,8 +18129,8 @@ EOF
 EXPECTED_T71="178|1|1|40|24|1|1|45|5|1|18|11"
 "$SIDRA_BIN" -e -o "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
 # Positive IR layout checks: unboxed 16B / 8B structs and 8B null-niche
-if ! grep -qE '^define .*\{ i64, ptr \} @makeRose\(i64 ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%arg1, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_rose]: expected Rose Int to unbox to { i64, ptr }" >&2
+if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @makeRose\(i64 ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%arg1\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_rose]: expected Rose Int to unbox to fastcc { i64, ptr }" >&2
     grep -E '^define .*@makeRose\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
@@ -18144,23 +18144,23 @@ if ! grep -qE '^define .*\{ i32, \{ i64, ptr \}, ptr \} @roseResId\(' "$TMP_DIR/
     grep -E '^define .*@roseResId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i64, ptr \} @makeLink\(i64 ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%arg1, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_link]: expected Link to unbox to { i64, ptr }" >&2
+if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @makeLink\(i64 ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%arg1\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_link]: expected Link to unbox to fastcc { i64, ptr }" >&2
     grep -E '^define .*@makeLink\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ ptr \} @makeWrap\(ptr ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_wrap]: expected Wrap to unbox to { ptr } while Tree stays boxed ptr" >&2
+if ! grep -qE '^define .*fastcc .*\{ ptr \} @makeWrap\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_wrap]: expected Wrap to unbox to fastcc { ptr } while Tree stays boxed ptr" >&2
     grep -E '^define .*@makeWrap\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ ptr \} @makeLazy\(ptr ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_lazy]: expected Lazy to unbox to { ptr }" >&2
+if ! grep -qE '^define .*fastcc .*\{ ptr \} @makeLazy\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_lazy]: expected Lazy to unbox to fastcc { ptr }" >&2
     grep -E '^define .*@makeLazy\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*ptr @maybeNodeId\(ptr ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_maybe_node]: expected MaybeNode to unbox via null-niche to ptr" >&2
+if ! grep -qE '^define .*fastcc .*ptr @maybeNodeId\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_maybe_node]: expected MaybeNode to unbox via null-niche to fastcc ptr" >&2
     grep -E '^define .*@maybeNodeId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
@@ -18174,18 +18174,18 @@ if awk '/^define .*@makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll
     awk '/^define .*@makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i64, ptr \} @ribbonId\(\{ i64, ptr \} ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_ribbon]: expected non-regular Ribbon Int to unbox to { i64, ptr }" >&2
+if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @ribbonId\(\{ i64, ptr \} ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_ribbon]: expected non-regular Ribbon Int to unbox to fastcc { i64, ptr }" >&2
     grep -E '^define .*@ribbonId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i64, ptr \} @nonRegId\(\{ i64, ptr \} ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_nonreg]: expected pointer-broken NonReg Int to unbox to { i64, ptr }" >&2
+if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @nonRegId\(\{ i64, ptr \} ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_nonreg]: expected pointer-broken NonReg Int to unbox to fastcc { i64, ptr }" >&2
     grep -E '^define .*@nonRegId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i64 \} @boxIntId\(\{ i64 \} ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_box]: expected generic Box Int to stay unboxed { i64 } even though Bad uses Box Bad" >&2
+if ! grep -qE '^define .*fastcc .*\{ i64 \} @boxIntId\(\{ i64 \} ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_box]: expected generic Box Int to stay unboxed fastcc { i64 } even though Bad uses Box Bad" >&2
     grep -E '^define .*@boxIntId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
@@ -18199,8 +18199,8 @@ for fn in makeRose makeLink makeWrap makeLazy makeMaybeNone makeMaybeSome; do
 done
 # Negative / over-cap IR checks: inline cycles and >16B recursive structs must remain boxed ptr
 for fn in treeId directId mutAId badId wrapOptId optWrapOptId fixId muId bigRecId bigRecSumId; do
-    if ! grep -qE "^define .*ptr @${fn}\\(ptr ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\\)" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-        echo "FAIL [t71_ir_boxed_${fn}]: expected ${fn} to lower to boxed ptr" >&2
+    if ! grep -qE "^define .*fastcc .*ptr @${fn}\\(ptr ([^,()]|\([^)]*\))*%arg0\\)" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+        echo "FAIL [t71_ir_boxed_${fn}]: expected ${fn} to lower to fastcc boxed ptr" >&2
         grep -E "^define .*@${fn}\\(" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
         exit 1
     fi
@@ -18704,8 +18704,8 @@ if ! awk '/^define .*@isNilInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep 
     awk '/^define .*@isNilInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*ptr @optListId\(ptr ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%fvs\)' "$TMP_DIR/t72_nullable_boxed.ll"; then
-    echo "FAIL [t72_ir_opt_list]: expected Option (List Int) to stay 8B null-niched ptr" >&2
+if ! grep -qE '^define .*fastcc .*ptr @optListId\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t72_nullable_boxed.ll"; then
+    echo "FAIL [t72_ir_opt_list]: expected Option (List Int) to stay 8B null-niched fastcc ptr" >&2
     grep -E '^define .*@optListId\(' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
@@ -28254,8 +28254,10 @@ assert len(list_revs_dbg) >= 5, f"expected >=5 listRev defs in -g mode, got {len
 # (c) Identical lifted closures merge into 1 function body, while their static @.cls.N globals
 #     stay distinct non-unnamed_addr constants (preserving closure object identity) and hand-written
 #     user functions useCls1 & useCls2 keep their own symbols!
-cls_defs = re.findall(r'^define internal [^\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
+cls_defs = re.findall(r'^define internal fastcc [^\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
 assert len(cls_defs) == 1, f"expected useCls1/useCls2 lifted closures to merge into 1 def, got {len(cls_defs)}: {cls_defs}"
+cls_thunks = re.findall(r'^define internal [^\n]*useCls[12]\.inner\.closure\.[^\n]*\$cls"[^\n]*$', ir, re.M)
+assert len(cls_thunks) == 1, f"expected useCls1/useCls2 $cls thunks to merge into 1 thunk, got {len(cls_thunks)}: {cls_thunks}"
 user_defs = re.findall(r'^define internal [^\n]*@useCls[12]\(', ir, re.M)
 assert len(user_defs) == 2, f"expected hand-written useCls1/useCls2 to remain distinct symbols, got {len(user_defs)}: {user_defs}"
 cls_consts = re.findall(r'^@\.cls\.\d+ = private constant \{ ptr, \{\} \} \{ ptr @"?[^"\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
@@ -28338,8 +28340,10 @@ assert_eq "t93c_closure_cas_o2" "0" "$("$T93_DIR/closure_cas_o2$EXE_EXT")"
 python3 - "$T93_DIR/closure_cas.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
-cls_fns = re.findall(r'^define internal [^\n]*probe\.inner\.closure\.[^\n]*$', ir, re.M)
+cls_fns = re.findall(r'^define internal fastcc [^\n]*probe\.inner\.closure\.[^\n]*$', ir, re.M)
 assert len(cls_fns) == 1, f"expected 1 deduplicated closure body in closure_cas.ll, got {len(cls_fns)}"
+cls_thunks = re.findall(r'^define internal [^\n]*probe\.inner\.closure\.[^\n]*\$cls"[^\n]*$', ir, re.M)
+assert len(cls_thunks) == 1, f"expected 1 deduplicated $cls thunk in closure_cas.ll, got {len(cls_thunks)}"
 cls_globs = re.findall(r'^@\.cls\.\d+ = private constant \{ ptr, \{\} \} \{ ptr ', ir, re.M)
 assert len(cls_globs) == 2, f"expected 2 distinct non-unnamed_addr @.cls.N globals, got {len(cls_globs)}"
 PYEOF
@@ -28751,30 +28755,33 @@ assert '@gc_safepoint_slow' not in fn_body('numericLoop'), "numericLoop should s
 # (d) Non-tail recursive unwindRec MUST emit BOTH an entry poll AND an unwind exit poll after the recursive call
 unwind_body = fn_body('unwindRec')
 assert unwind_body.count('@gc_safepoint_slow()') >= 2, f"unwindRec must poll on both descent and non-tail unwind: {unwind_body}"
-rec_pos = unwind_body.find('call i64 @unwindRec(')
+rec_m = re.search(r'call (?:fastcc )?i64 @unwindRec\(', unwind_body)
+rec_pos = rec_m.start() if rec_m else -1
 ret_pos = unwind_body.rfind('ret i64')
 assert rec_pos > 0 and ret_pos > rec_pos, "expected non-tail unwindRec call before ret"
 assert '@gc_safepoint_slow()' in unwind_body[rec_pos:ret_pos], "unwindRec must poll on unwind path before ret"
-assert 'tail call i64 @shortWrap(' not in unwind_body, "unwindRec must not bypass exit poll via tail call to poll-free shortWrap"
+assert not re.search(r'tail call (?:fastcc )?i64 @shortWrap\(', unwind_body), "unwindRec must not bypass exit poll via tail call to poll-free shortWrap"
 
 # (e) Non-tail indirectCaller MUST poll on entry and unwind; indirectWalk calling hopDispatch
 #     (which transitively reaches TmApplyCls) MUST poll on unwind; tailHopWalk calling cAbs
-#     before tail hopDispatch MUST poll after cAbs while preserving `tail call i64 @hopDispatch(`!
+#     before tail hopDispatch MUST poll after cAbs while preserving `tail call [fastcc] i64 @hopDispatch(`!
 ind_body = fn_body('indirectCaller')
 assert ind_body.count('@gc_safepoint_slow()') >= 2, f"indirectCaller must poll on entry and unwind: {ind_body}"
 
 walk_body = fn_body('indirectWalk')
-hop_pos = walk_body.find('call i64 @hopDispatch(')
+hop_m = re.search(r'call (?:fastcc )?i64 @hopDispatch\(', walk_body)
+hop_pos = hop_m.start() if hop_m else -1
 walk_ret_pos = walk_body.rfind('ret i64')
 assert hop_pos > 0 and walk_ret_pos > hop_pos, f"expected non-tail hopDispatch call in indirectWalk: {walk_body}"
 assert '@gc_safepoint_slow()' in walk_body[hop_pos:walk_ret_pos], f"indirectWalk must poll on unwind after hopDispatch: {walk_body}"
-assert 'tail call i64 @shortWrap(' not in walk_body, f"indirectWalk must not bypass exit poll via tail call @shortWrap: {walk_body}"
+assert not re.search(r'tail call (?:fastcc )?i64 @shortWrap\(', walk_body), f"indirectWalk must not bypass exit poll via tail call @shortWrap: {walk_body}"
 
 tw_body = fn_body('tailHopWalk')
 assert has_entry_poll(tw_body), f"tailHopWalk must retain entry poll: {tw_body}"
 assert has_entry_poll(fn_body('hopDispatch')), "hopDispatch must retain entry poll"
 abs_pos = tw_body.find('call i32 @abs(')
-thop_pos = tw_body.find('tail call i64 @hopDispatch(')
+thop_m = re.search(r'tail call (?:fastcc )?i64 @hopDispatch\(', tw_body)
+thop_pos = thop_m.start() if thop_m else -1
 assert abs_pos > 0 and thop_pos > abs_pos, f"tailHopWalk must preserve tail call @hopDispatch after @abs: {tw_body}"
 assert '@gc_safepoint_slow()' not in tw_body[thop_pos:], f"tailHopWalk must not emit exit poll after tail call @hopDispatch: {tw_body}"
 
@@ -28782,15 +28789,17 @@ assert '@gc_safepoint_slow()' not in tw_body[thop_pos:], f"tailHopWalk must not 
 for fn_nm in ['walkAnd', 'walkMatch']:
     wb = fn_body(fn_nm)
     assert has_entry_poll(wb), f"{fn_nm} must retain entry poll"
-    rpos = wb.find(f'call i64 @{fn_nm}(')
+    rm = re.search(rf'call (?:fastcc )?i64 @{fn_nm}\(', wb)
+    rpos = rm.start() if rm else -1
     retp = wb.rfind('ret i64')
     assert rpos > 0 and retp > rpos, f"expected recursive call in {fn_nm}: {wb}"
     assert '@gc_safepoint_slow()' in wb[rpos:retp], f"{fn_nm} must retain unwind poll on skipped-RHS/mismatch path: {wb}"
-    assert 'tail call i64 @shortWrap(' not in wb, f"{fn_nm} must not bypass exit poll via tail call @shortWrap: {wb}"
+    assert not re.search(r'tail call (?:fastcc )?i64 @shortWrap\(', wb), f"{fn_nm} must not bypass exit poll via tail call @shortWrap: {wb}"
 
 wc_body = fn_body('walkClosure')
 assert has_entry_poll(wc_body), "walkClosure must retain entry poll"
-wcr = wc_body.find('call i64 @walkClosure(')
+wcr_m = re.search(r'call (?:fastcc )?i64 @walkClosure\(', wc_body)
+wcr = wcr_m.start() if wcr_m else -1
 wct = wc_body.find('tail call i64 %')
 assert wcr > 0 and wct > wcr, f"walkClosure must preserve tail closure call after recursive call: {wc_body}"
 assert '@gc_safepoint_slow()' in wc_body[wcr:wct], f"walkClosure must poll after recursive return before tail closure call: {wc_body}"
@@ -28807,9 +28816,9 @@ assert '@gc_safepoint_slow()' in cb_body, f"C callback trampoline for elided sho
 assert '@gc_safepoint_slow' not in fn_body('shortWrap'), "ordinary Sidra shortWrap stays poll-free"
 wlc_body = fn_body('walkLoopCond')
 assert has_entry_poll(wlc_body), "walkLoopCond must retain entry poll"
-assert 'tail call i64 @walkLoopCond(' in wlc_body, "walkLoopCond must preserve tail call on skip branch"
+assert re.search(r'tail call (?:fastcc )?i64 @walkLoopCond\(', wlc_body), "walkLoopCond must preserve tail call on skip branch"
 assert wlc_body.count('@gc_safepoint_slow()') >= 3, f"walkLoopCond must emit entry + while-header + post-recursive-call polls: {wlc_body}"
-assert re.search(r'call i64 @walkLoopCond\([^\n]*\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', wlc_body), f"walkLoopCond must poll immediately after non-tail recursive call in while-cond: {wlc_body}"
+assert re.search(r'call (?:fastcc )?i64 @walkLoopCond\([^\n]*\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', wlc_body), f"walkLoopCond must poll immediately after non-tail recursive call in while-cond: {wlc_body}"
 
 # (f) Renamed C export implementation (@renamedAdapter) MUST keep plain ptr %fvs and NO willreturn/memory
 ad_hdr = fn_body('renamedAdapter').splitlines()[0]
@@ -29047,23 +29056,23 @@ def fn_header(text, pat):
     assert m, f"missing function header matching {pat}"
     return m.group(0)
 
-# (a) Interprocedural memory(none) across 3 levels + ptr readnone %fvs
+# (a) Interprocedural memory(none) across 3 levels + slimmed fastcc (no dead %fvs)
 for nm in ['pureLeaf', 'pureMid', 'pureTop']:
     hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
     assert 'willreturn memory(none)' in hdr, f"{nm} expected willreturn memory(none): {hdr}"
-    assert re.search(r'ptr [^,)]*\breadnone\b[^,)]*%fvs\)', hdr), f"{nm} expected ptr readnone %fvs: {hdr}"
+    assert 'fastcc ' in hdr and '%fvs' not in hdr, f"{nm} expected fastcc without dead %fvs: {hdr}"
 
-# (b) Interprocedural memory(read) across caller/callee (incl. direct-memcmp String ==/!=) + ptr readnone %fvs
+# (b) Interprocedural memory(read) across caller/callee (incl. direct-memcmp String ==/!=) + slimmed fastcc
 for nm in ['readLeaf', 'readCaller', 'strEqLeaf', 'strEqCaller']:
     hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
     assert 'willreturn memory(read)' in hdr, f"{nm} expected willreturn memory(read): {hdr}"
-    assert re.search(r'ptr [^,)]*\breadnone\b[^,)]*%fvs\)', hdr), f"{nm} expected ptr readnone %fvs: {hdr}"
+    assert 'fastcc ' in hdr and '%fvs' not in hdr, f"{nm} expected fastcc without dead %fvs: {hdr}"
 
-# (c) Trapping / mutating / allocating / hashString callers must NOT get willreturn memory(...)
+# (c) Trapping / mutating / allocating / hashString callers must NOT get willreturn memory(...); stay fastcc without %fvs
 for nm in ['divCaller', 'mutCaller', 'allocCaller', 'hashCaller']:
     hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
     assert 'willreturn' not in hdr and 'memory(' not in hdr, f"{nm} must NOT get willreturn/memory: {hdr}"
-    assert re.search(r'ptr [^,)]*\breadnone\b[^,)]*%fvs\)', hdr), f"{nm} (fnFvs==Nil, non-region) should still get ptr readnone %fvs: {hdr}"
+    assert 'fastcc ' in hdr and '%fvs' not in hdr, f"{nm} (fnFvs==Nil, non-region) should get fastcc without %fvs: {hdr}"
 
 # (d) GC-free captured closure gets ptr readonly %fvs + willreturn memory(read); mutating closure keeps %fvs without readonly/readnone
 pure_cls_hdr = fn_header(ir, r'makePureClosure\.inner\.closure\.')
@@ -29248,7 +29257,7 @@ for nm in ['allPositive', 'anyNegative']:
     m = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + nm + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
     assert m, f"missing {nm} in IR"
     body = m.group(1)
-    assert re.search(r'tail call i1 @(?:"\$root\.)?' + nm + r'"?\(', body), f"{nm} missing tail call in IR:\n{body}"
+    assert re.search(r'tail call (?:fastcc )?i1 @(?:"\$root\.)?' + nm + r'"?\(', body), f"{nm} missing tail call in IR:\n{body}"
 print("OK: &&/|| tail calls verified in LLVM IR")
 PYEOF
 "$SIDRA_BIN" -O2 "$T96_DIR/t95_tail_bool.sdr" -o "$T96_DIR/t95_tail_bool$EXE_EXT"
@@ -29750,13 +29759,13 @@ def get_fn(name_sub):
     assert m, f"function matching {name_sub} not found"
     return m.group(1)
 
-# (a) eqListInt & zipSum: zero temporary tuple (no insertvalue/extractvalue), zero match.test, zero sdr_match_fail, uses switch
+# (a) eqListInt & zipSum: zero temporary tuple (no insertvalue/extractvalue), zero match.test, zero sdr_match_fail, uses direct br i1 on nullable List
 for fn_nm in ["eqListInt", "zipSum"]:
     fn = get_fn(fn_nm)
     assert "match.test" not in fn, f"{fn_nm} should have 0 match.test:\n{fn}"
     assert "sdr_match_fail" not in fn, f"{fn_nm} should have 0 sdr_match_fail:\n{fn}"
     assert "insertvalue" not in fn and "extractvalue" not in fn, f"{fn_nm} should unpack tuple directly with 0 insertvalue/extractvalue:\n{fn}"
-    assert "switch i32" in fn, f"{fn_nm} should use native switch:\n{fn}"
+    assert "icmp eq ptr " in fn and "br i1 " in fn and "switch i32 " not in fn, f"{fn_nm} should use direct icmp eq ptr + br i1 on List:\n{fn}"
 
 # (b) simplifyExpr, boolPairScore, intLitSwitch, int32CharSwitch, structPatMatch, bigEnumMatch: zero match.test
 for fn_nm in ["simplifyExpr", "boolPairScore", "intLitSwitch", "int32CharSwitch", "structPatMatch", "bigEnumMatch"]:
@@ -29868,8 +29877,8 @@ wild_cnt = len(re.findall(r'\bwild\b', m_core.group(0)))
 assert wild_cnt <= 24, f"wide ADT match blew up to {wild_cnt} wildcards in Core (expected O(N) <= 24)"
 m_ir = re.search(r'(define [^{]*@"?[^"\s(]*matchWide16[^"\s(]*"?\([^{]*\{.*?\n\})', ir, re.S)
 assert m_ir, "missing matchWide16 in wide_adt.ll"
-assert "match.test" not in m_ir.group(1), "matchWide16 should use switch with 0 match.test"
-assert "switch i32" in m_ir.group(1), "matchWide16 should emit native switch i32"
+assert "match.test" not in m_ir.group(1), "matchWide16 should have 0 match.test"
+assert "icmp eq ptr " in m_ir.group(1) and "br i1 " in m_ir.group(1), "matchWide16 should emit direct icmp eq ptr + br i1 for 2-variant nullable WideAdt"
 print(f"OK: wide ADT 16-tuple emitted {wild_cnt} Core wildcards (O(N)) and 0 match.test")
 PYEOF
 
@@ -29983,25 +29992,25 @@ assert 'define i64 @"walkTreeSat$sat"()' in ir, "missing C-exported walkTreeSat$
 wt_worker = fn_body(ir, "walkTreeSat$sat$1")
 wt_hdr = wt_worker.splitlines()[0]
 _pa = r'(?:[^,()]|\([^)]*\))*'
-assert re.search(rf'\(ptr {_pa}readonly{_pa}%sat\.env, ptr {_pa}%arg0, i64 noundef %arg1, i64 noundef %arg2, ptr {_pa}readnone{_pa}%fvs\)', wt_hdr), f"unexpected walkTreeSat$sat$1 sig: {wt_hdr}"
+assert re.search(rf'fastcc .*\(ptr {_pa}readonly{_pa}%sat\.env, ptr {_pa}%arg0, i64 noundef %arg1, i64 noundef %arg2\)', wt_hdr), f"unexpected walkTreeSat$sat$1 sig: {wt_hdr}"
 wt_wrap = fn_body(ir, "walkTreeSat")
 assert "alloca " in wt_wrap and ", align 8" in wt_wrap, f"wrapper must align-8 alloca %sat.env:\n{wt_wrap}"
-assert 'call i64 @"walkTreeSat$sat$1"(' in wt_wrap, f"wrapper must call non-colliding worker:\n{wt_wrap}"
-assert 'tail call i64 @"walkTreeSat$sat$1"(' not in wt_wrap, f"wrapper MUST NOT tail call worker:\n{wt_wrap}"
+assert 'call fastcc i64 @"walkTreeSat$sat$1"(' in wt_wrap, f"wrapper must fastcc call non-colliding worker:\n{wt_wrap}"
+assert 'tail call' not in wt_wrap or 'walkTreeSat$sat$1' not in wt_wrap.split('tail call', 1)[1], f"wrapper MUST NOT tail call worker:\n{wt_wrap}"
 
-# Mixed tail+non-tail tree rec preserves `tail call` inside worker
+# Mixed tail+non-tail tree rec preserves `tail call fastcc` inside worker
 mix_worker = fn_body(ir, "walkTreeMixedTail$sat")
-assert 'tail call i64 @"walkTreeMixedTail$sat"(' in mix_worker, f"worker should preserve tail self-call:\n{mix_worker}"
+assert 'tail call fastcc i64 @"walkTreeMixedTail$sat"(' in mix_worker, f"worker should preserve tail fastcc self-call:\n{mix_worker}"
 
 # Shadowed param `s` must stay varying (not packed into %sat.env)
 sh_worker = fn_body(ir, "shadowedParamSat$sat")
 sh_hdr = sh_worker.splitlines()[0]
-assert re.search(rf'\(ptr {_pa}readonly{_pa}%sat\.env, i64 noundef %arg0, ptr {_pa}%arg1, i64 noundef %arg2, ptr {_pa}readnone{_pa}%fvs\)', sh_hdr), f"shadowedParamSat$sat must keep shadowed param varying: {sh_hdr}"
+assert re.search(rf'fastcc .*\(ptr {_pa}readonly{_pa}%sat\.env, i64 noundef %arg0, ptr {_pa}%arg1, i64 noundef %arg2\)', sh_hdr), f"shadowedParamSat$sat must keep shadowed param varying: {sh_hdr}"
 
 # Large by-value (>64B) tuple and nested ScopedPtr tuple must stay varying (excluded from %sat.env) and ScopedPtr tuple must NOT get noundef
 bs_worker = fn_body(ir, "bigAndScopedSat$sat")
 bs_hdr = bs_worker.splitlines()[0]
-assert re.search(rf'\(ptr {_pa}readonly{_pa}%sat\.env, \{{ i64, i64, i64, i64, i64, i64, i64, i64, i64 \}} noundef %arg0, \{{ ptr, i64 \}} %arg1, ptr {_pa}%arg2, i64 noundef %arg3, ptr {_pa}readnone{_pa}%fvs\)', bs_hdr), f"bigAndScopedSat$sat must exclude >64B tuple and ScopedPtr tuple from %sat.env: {bs_hdr}"
+assert re.search(rf'fastcc .*\(ptr {_pa}readonly{_pa}%sat\.env, \{{ i64, i64, i64, i64, i64, i64, i64, i64, i64 \}} noundef %arg0, \{{ ptr, i64 \}} %arg1, ptr {_pa}%arg2, i64 noundef %arg3\)', bs_hdr), f"bigAndScopedSat$sat must exclude >64B tuple and ScopedPtr tuple from %sat.env: {bs_hdr}"
 
 # Pure tail-recursive function must NOT be SAT-transformed
 assert 'pureTailRecNoSat$sat' not in ir, "pureTailRecNoSat must NOT get a $sat worker"
@@ -30012,11 +30021,11 @@ assert 'ptr readonly %sat.env' not in dbg_ir and 'walkTreeSat$sat$1' not in dbg_
 # (2) Small mutual-recursion SCC folding checks
 ev = fn_body(ir, "isEven")
 assert "@isOdd(" not in ev, f"isEven should have folded isOdd:\n{ev}"
-assert "tail call i1 @isEven(" in ev, f"isEven should self-tail-call after SCC folding:\n{ev}"
+assert re.search(r'tail call (?:fastcc )?i1 @isEven\(', ev), f"isEven should self-tail-call after SCC folding:\n{ev}"
 
 ee = fn_body(ir, "evalExpr")
 assert "@evalPair(" not in ee and "@evalArg(" not in ee, f"evalExpr should collapse 3-fn SCC:\n{ee}"
-assert "call i64 @evalExpr(" in ee, f"evalExpr should be self-recursive:\n{ee}"
+assert re.search(r'call (?:fastcc )?i64 @evalExpr\(', ee), f"evalExpr should be self-recursive:\n{ee}"
 
 pg = fn_body(ir, "ping")
 assert "@pong(" not in pg, f"ping should have folded pong:\n{pg}"
@@ -30055,7 +30064,7 @@ _pa = r'(?:[^,()]|\([^)]*\))*'
 ir = open(sys.argv[1], encoding="utf-8").read()
 assert '@"walk$sat" = global i64 zeroinitializer' in ir, f"missing __rtGlobal walk$sat:\n{ir}"
 assert '@"walk$sat$1" = thread_local global i64 zeroinitializer' in ir, f"missing __rtTls walk$sat$1:\n{ir}"
-assert re.search(rf'^define internal noundef i64 @"walk\$sat\$2"\(ptr {_pa}readonly{_pa}%sat\.env, i64 noundef %arg0, ptr {_pa}readnone{_pa}%fvs\)', ir, re.M), f"expected non-colliding walk$sat$2 worker:\n{ir}"
+assert re.search(rf'^define internal fastcc noundef i64 @"walk\$sat\$2"\(ptr {_pa}readonly{_pa}%sat\.env, i64 noundef %arg0\)', ir, re.M), f"expected non-colliding walk$sat$2 worker:\n{ir}"
 print("OK: freestanding __rtGlobal/__rtTls SAT collision avoidance verified")
 PYEOF
 echo "PASS [p66_rec_sat_scc]: SAT worker-wrapper, GC pinning, shadowing/order safety, freestanding __rtGlobal/__rtTls collision avoidance & small mutual-rec SCC folding verified"
@@ -30811,13 +30820,13 @@ for substr in ["recordImpureRight", "recordLetImpureAfter"]:
 m_left = re.search(r'^define internal [^\n]*@(?:"\$root\.)?left"?\([^\n]*\n(.*?^\})', mut_ir, re.M | re.S)
 assert m_left, "missing left in trmc_mutual_tail.ll"
 assert "trmc.loop" not in m_left.group(1), "left with cross-fn tail call must skip Native TRMC"
-assert "tail call ptr @" in m_left.group(1), f"left must preserve tail call ptr:\n{m_left.group(1)}"
+assert re.search(r'tail call (?:fastcc )?ptr @', m_left.group(1)), f"left must preserve tail call ptr:\n{m_left.group(1)}"
 
 # Scoped-let cross-function tail call must ALSO skip TRMC and preserve `tail call ptr @`
 m_sleft = re.search(r'^define internal [^\n]*@(?:"\$root\.)?left"?\([^\n]*\n(.*?^\})', scoped_mut_ir, re.M | re.S)
 assert m_sleft, "missing left in trmc_scoped_mutual_tail.ll"
 assert "trmc.loop" not in m_sleft.group(1), "scoped-let left must skip TRMC"
-assert "tail call ptr @" in m_sleft.group(1), f"scoped-let left must preserve tail call ptr:\n{m_sleft.group(1)}"
+assert re.search(r'tail call (?:fastcc )?ptr @', m_sleft.group(1)), f"scoped-let left must preserve tail call ptr:\n{m_sleft.group(1)}"
 
 # Return-flowing / aggregate-projection / discarded constant-return self-calls must skip TRMC so LLVM -O2 TailCallElim keeps O(1) stack
 for fn_sub in ["walkId", "walkRebind", "walkCondBind", "walkTupleProj", "walkWrapChoose", "walkRecField", "walkDirectMatchWrap", "walkDiscardEnd", "walkDiscardOther3", "walkDiscardConstCtor"]:
@@ -33833,9 +33842,10 @@ ir = "\n".join(open(f).read() for f in sorted(glob.glob(os.path.join(sys.argv[1]
 decls = re.findall(r'^declare\b[^\n]*callee\.inspectPair[^\n]*$', ir, re.M)
 assert decls, "expected caller CGU to invalidate and re-emit declare after nocapture/effect flip"
 for d in decls:
+    assert "fastcc " in d, f"recompiled direct-only declare must keep fastcc: {d}"
     assert "willreturn" not in d and "memory(" not in d, f"recompiled declare must drop willreturn/memory: {d}"
     params = d.split("(", 1)[1].rsplit(")", 1)[0].split(", ")
-    assert len(params) == 3, f"expected 3 params in declare: {d}"
+    assert len(params) == 2, f"expected 2 params (no %fvs) in fastcc declare: {d}"
     assert "nocapture" in params[0], f"String param0 should keep nocapture: {d}"
     assert "readonly" in params[1] and "nocapture" not in params[1], f"escaping PairBox param1 must keep readonly and drop nocapture: {d}"
 PYEOF
@@ -33849,6 +33859,10 @@ PASS=$((PASS + 1))
 
 # 104. P7.4 Multi-Error Recovery & Collection
 SIDRA_BIN="$SIDRA_BIN" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_4_multi_error.sh
+PASS=$((PASS + 1))
+
+# 105. P7.6 LLVM Internal ABI, CFG Simplification, Stack Ptr Cell & Safepoint Pruning
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/p7_6_llvm_abi_cfg.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
