@@ -28265,7 +28265,8 @@ assert len(cls_consts) == 2, f"expected 2 distinct non-unnamed_addr @.cls.N cons
 
 # (d) Real `__SELF__` function must NOT cause recCount and callSelfNamed to merge
 rec_and_self = re.findall(r'^define internal [^\n]*(?:recCount|callSelfNamed)[^\n]*$', ir, re.M)
-assert len(rec_and_self) == 2, f"recCount and callSelfNamed must NOT merge (sentinel collision!): {rec_and_self}"
+rec_and_self_roots = [d for d in rec_and_self if "$acc$" not in d]
+assert len(rec_and_self_roots) == 2, f"recCount and callSelfNamed must NOT merge (sentinel collision!): {rec_and_self}"
 
 print("OK: LLVM function & closure dedup invariants verified")
 PYEOF
@@ -29762,6 +29763,8 @@ def get_fn(name_sub):
 # (a) eqListInt & zipSum: zero temporary tuple (no insertvalue/extractvalue), zero match.test, zero sdr_match_fail, uses direct br i1 on nullable List
 for fn_nm in ["eqListInt", "zipSum"]:
     fn = get_fn(fn_nm)
+    if fn_nm == "zipSum" and "$acc$" in fn:
+        fn = get_fn("zipSum$acc$")
     assert "match.test" not in fn, f"{fn_nm} should have 0 match.test:\n{fn}"
     assert "sdr_match_fail" not in fn, f"{fn_nm} should have 0 sdr_match_fail:\n{fn}"
     assert "insertvalue" not in fn and "extractvalue" not in fn, f"{fn_nm} should unpack tuple directly with 0 insertvalue/extractvalue:\n{fn}"
@@ -33578,7 +33581,8 @@ assert re.search(r'!\{i32 0, i32 3\}', ir), "missing !range !{i32 0, i32 3} for 
 assert re.search(r'!\{i64 0, i64 -9223372036854775808\}', ir), "missing !range !{i64 0, i64 -9223372036854775808} for String/Array length"
 assert '!range !' in fn_def(ir, "useBoxedSum"), "expected !range on BoxedSum tag load"
 assert '!range !' in fn_def(ir, "readStrNoCap"), "expected !range on String len load"
-assert '!range !' in fn_def(ir, "sumImm"), "expected !range on ImmArray len load"
+sum_imm_acc = re.search(r'@"([^"\s(]*sumImm\$acc\$[0-9]+)"', ir)
+assert '!range !' in fn_def(ir, sum_imm_acc.group(1) if sum_imm_acc else "sumImm"), "expected !range on ImmArray len load"
 
 # (3) Cold branch weights !prof
 assert re.search(r'!\{!"branch_weights", i32 1, i32 2000\}', ir), "missing cold !prof (1, 2000)"
@@ -33874,6 +33878,9 @@ PASS=$((PASS + 1))
 
 # 108. P8.1 Core IR Stream Fusion & Deforestation
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_1_stream_fusion.sh && PASS=$((PASS + 1))
+
+# 109. P8.5 CPR Unboxing & Associative Tail-Accumulator Transform
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_5_cpr_accum.sh && PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
 
