@@ -229,6 +229,54 @@ def runCellStructUpdateWithPtrs(iters: Int): String = {
     intToStr(out.bsA) + ":" + intToStr(out.bsB) + ":" + out.bsTag
 }
 
+// Scenario B3: 4-arm integer literal `match` updating a local `Cell BigState` in a loop (`emitIntLitSwitchMatch`)
+def runIntMatchCellLoop(iters: Int): (Int, Int, String) = {
+    let st = cell BigState {
+        bsA: 0, bsB: 1, bsC: 2, bsD: 3,
+        bsE: 4, bsF: 5, bsG: 6, bsH: 7,
+        bsTag: "init",
+    };
+    let i = cell 0;
+    while (@i < iters) {
+        let cur = @st;
+        let k = @i & 3;
+        st <- match k {
+            0 -> BigState { bsA: cur.bsA + 1, bsB: cur.bsB + 2, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k0" },
+            1 -> BigState { bsA: cur.bsA + 3, bsB: cur.bsB ^ 5, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k1" },
+            2 -> BigState { bsA: cur.bsA + 5, bsB: cur.bsB + 7, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k2" },
+            _ -> BigState { bsA: cur.bsA + 7, bsB: cur.bsB + 11, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k3" },
+        };
+        i <- @i + 1
+    };
+    let fin = @st;
+    (fin.bsA, fin.bsB, fin.bsTag)
+}
+
+def runIntIfCellLoop(iters: Int): (Int, Int, String) = {
+    let st = cell BigState {
+        bsA: 0, bsB: 1, bsC: 2, bsD: 3,
+        bsE: 4, bsF: 5, bsG: 6, bsH: 7,
+        bsTag: "init",
+    };
+    let i = cell 0;
+    while (@i < iters) {
+        let cur = @st;
+        let k = @i & 3;
+        st <- if (k == 0) {
+            BigState { bsA: cur.bsA + 1, bsB: cur.bsB + 2, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k0" }
+        } else if (k == 1) {
+            BigState { bsA: cur.bsA + 3, bsB: cur.bsB ^ 5, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k1" }
+        } else if (k == 2) {
+            BigState { bsA: cur.bsA + 5, bsB: cur.bsB + 7, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k2" }
+        } else {
+            BigState { bsA: cur.bsA + 7, bsB: cur.bsB + 11, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k3" }
+        };
+        i <- @i + 1
+    };
+    let fin = @st;
+    (fin.bsA, fin.bsB, fin.bsTag)
+}
+
 // Scenario A4: Loop repeatedly constructing & match-reusing multi-variant Expr with tag flip
 // (Add <-> Mul) and reading tag + fields back to verify tag `!invariant.group` is laundered.
 def runMatchLoop(iters: Int): String = {
@@ -260,10 +308,13 @@ def main(): Void = {
     let (sumVal, hVal, minorDelta) = runCellLoop(100000);
     let r4 = runCellStructUpdateWithPtrs(200);
     let r5 = runMatchLoop(100);
+    let (imA, imB, imT) = runIntMatchCellLoop(1000);
+    let (iiA, iiB, iiT) = runIntIfCellLoop(1000);
+    let imEq = if (imA == iiA && imB == iiB && imT == iiT) "eq" else "neq";
     printLn(
         r1 + "|" + r2 + "|" + r3 + "|"
         + intToStr(sumVal) + ":" + intToStr(hVal) + "|"
-        + r4 + "|" + r5 + "|" + intToStr(minorDelta)
+        + r4 + "|" + r5 + "|" + imEq + ":" + intToStr(imA) + ":" + imT + "|" + intToStr(minorDelta)
     )
 }
 EOF
@@ -280,7 +331,7 @@ OUT_O2="${RAW_O2%|*}"
 MINOR_O2="${RAW_O2##*|}"
 assert_eq "p87_pos_o0_vs_o2_parity" "$OUT_O0" "$OUT_O2"
 assert_eq "p87_pos_minor_gc_zero" "0" "$MINOR_O2"
-assert_eq "p87_pos_exact" "5:8:18|108:7:19:mid-7!|90:10|15000700004:100008|200:401:k192|6600" "$OUT_O2"
+assert_eq "p87_pos_exact" "5:8:18|108:7:19:mid-7!|90:10|15000700004:100008|200:401:k192|6600|eq:4000:k3" "$OUT_O2"
 
 # Check SIDRA_REUSE_STATS=1 and LLVM IR (0 allocs in runCellLoop's while body)
 "$PYTHON" - "$TMP_DIR/p87_pos.ll" "$STATS_OUT" << 'PYEOF'
@@ -294,7 +345,7 @@ assert m, f"missing [sidra-reuse] stats line in:\n{stats}"
 match_reused = int(m.group(1))
 cell_reused = int(m.group(2))
 assert match_reused >= 4, f"expected match_reused >= 4, got {match_reused}: {stats}"
-assert cell_reused >= 2, f"expected cell_reused >= 2, got {cell_reused}: {stats}"
+assert cell_reused >= 6, f"expected cell_reused >= 6, got {cell_reused}: {stats}"
 
 # Inspect runCellLoop: must have ONLY 1 gc/tlab alloc (the initial BigState before the loop) and 0 inside loop blocks!
 m_fn = re.search(r'(define [^\n]*@"?runCellLoop[^\n]*\{.*?\n\})', ir, re.S)
@@ -303,6 +354,16 @@ fn_ir = m_fn.group(1)
 allocs = re.findall(r'call ptr @(?:__sdr_tlab_alloc_|gc_alloc)[^\n]*', fn_ir)
 assert len(allocs) == 1, f"expected exactly 1 initial alloc in runCellLoop (0 in loop), got {len(allocs)}: {allocs}\n{fn_ir}"
 assert "@llvm.launder.invariant.group" in fn_ir, "expected llvm.launder.invariant.group in runCellLoop"
+
+# Inspect runIntMatchCellLoop: must use switch i64, have ONLY 1 initial alloc, and 4 llvm.launder.invariant.group (1 per arm)
+m_fn_im = re.search(r'(define [^\n]*@"?runIntMatchCellLoop[^\n]*\{.*?\n\})', ir, re.S)
+assert m_fn_im, "runIntMatchCellLoop not found in LLVM IR"
+im_ir = m_fn_im.group(1)
+assert "switch i64" in im_ir, f"expected switch i64 in runIntMatchCellLoop:\n{im_ir}"
+im_allocs = re.findall(r'call ptr @(?:__sdr_tlab_alloc_|gc_alloc)[^\n]*', im_ir)
+assert len(im_allocs) == 1, f"expected exactly 1 initial alloc in runIntMatchCellLoop, got {len(im_allocs)}: {im_allocs}\n{im_ir}"
+im_launders = re.findall(r'call ptr @llvm\.launder\.invariant\.group[^\n]*', im_ir)
+assert len(im_launders) == 4, f"expected 4 llvm.launder.invariant.group calls in runIntMatchCellLoop, got {len(im_launders)}\n{im_ir}"
 
 # Inspect runCellStructUpdateWithPtrs: must emit write barrier on reused BigState with String field
 m_fn2 = re.search(r'(define [^\n]*@"?runCellStructUpdateWithPtrs[^\n]*\{.*?\n\})', ir, re.S)
