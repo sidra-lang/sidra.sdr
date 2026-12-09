@@ -78,6 +78,7 @@ use doc.{formatScheme, formatVariant, formatDefSig, formatContractLinesFromSrc}
 use stdlib_bundle.{builtinModuleKeys, builtinModuleSource}
 use pkg.{findProjectRoot}
 use lsp.protocol.{
+    applyLspContentChanges,
     lspPosToOffset,
     makeLspPos,
     makeLspRange,
@@ -88,32 +89,40 @@ use lsp.protocol.{
     readLspMessage,
     sendRpcError,
     sendRpcResponse,
+    stdinHasPending,
     stdinReaderNew,
     toLowerAscii,
     uriToPath
 }
 use lsp.state.{
     DocState,
-    MkServerState,
     ServerState,
     analyzeAndPublish,
-    clearStaleForeignDiag,
+    analyzeBurstAndPublish,
+    DefLocFound,
+    DefLocMissing,
+    DefLocRemoved,
+    ResolvedDefLoc,
+    clearDocContribsOnClose,
     collectWorkspaceSdrFiles,
     extractDoc,
     extractDocPos,
     extractDocRange,
     getSourceFileFromVec,
-    publishDiagnostics,
+    handleWatchedFileChanges,
+    newServerState,
     refreshOtherOpenDocs,
     resolveClientUriForPath,
-    resolveDocPkgSpecs,
+    resolveDocDefSpanAndFileInServer,
+    resolveDocDefSpanAndFileInServerRes,
+    resolveDocPkgSpecsCached,
     untrackOpenUri
 }
 use lsp.nav.{
     LocalBind,
     collectPatVarNames,
     contractNonEnsForms,
-    docForDef,
+    docForDefInServerDoc,
     findIdentInSpan,
     findInnermostFormInDefs,
     findParsedDefByName,
@@ -149,12 +158,12 @@ def formatHoverBlock(codeLine: String, docMd: String): String =
     if (strLen(docMd) > 0) "```sidra\n" + codeLine + "\n```\n\n" + docMd
     else "```sidra\n" + codeLine + "\n```"
 
-def appendDefContractsToSig(doc: DocState, d: Def, baseSig: String): String =
+def appendDefContractsToSig(ss: ServerState, doc: DocState, d: Def, baseSig: String): String =
     match d.item {
         ItForm(f) -> match f.node {
             ExAbs(_, _, body) -> {
-                let srcForDef = match getSourceFileFromVec(doc.dsFiles, d.dpos.fileId) {
-                    Some(sf) -> sf.sfContent,
+                let srcForDef = match resolveDocDefSpanAndFileInServer(ss, doc, d) {
+                    Some((sf, _)) -> sf.sfContent,
                     None -> doc.dsText,
                 };
                 match formatContractLinesFromSrc(srcForDef, body) {
@@ -167,7 +176,7 @@ def appendDefContractsToSig(doc: DocState, d: Def, baseSig: String): String =
         _ -> baseSig,
     }
 
-def hoverForWordInScope(doc: DocState, inf: InferOutput, locals: List LocalBind, word: String, ws: Int, we: Int): Option Value = {
+def hoverForWordInScope(ss: ServerState, doc: DocState, inf: InferOutput, locals: List LocalBind, word: String, ws: Int, we: Int): Option Value = {
     let wrng = Some(makeLspRange(doc.dsText, ws, we));
     match lookupLocalBind(locals, word) {
         Some(lb) -> match lb.lbScheme {
@@ -180,8 +189,8 @@ def hoverForWordInScope(doc: DocState, inf: InferOutput, locals: List LocalBind,
                     ItForm(f) -> shortSymName(d.ident) + ": " + formatScheme(f.ty),
                     _ -> formatDefSig(d),
                 };
-                let sig = appendDefContractsToSig(doc, d, baseSig);
-                Some(makeHoverResult(formatHoverBlock(sig, docForDef(doc.dsFiles, d)), wrng))
+                let sig = appendDefContractsToSig(ss, doc, d, baseSig);
+                Some(makeHoverResult(formatHoverBlock(sig, docForDefInServerDoc(ss, doc, d)), wrng))
             },
             None -> None,
         },
@@ -204,21 +213,21 @@ def handleHover(ss: ServerState, params: Value): Value =
                             ExVar(qname) -> {
                                 let baseSig = shortSymName(qname) + ": " + tyStr;
                                 let (sig, docStr) = match lookupDefExact(inf.defs, qname) {
-                                    Some(d) -> (appendDefContractsToSig(doc, d, baseSig), docForDef(doc.dsFiles, d)),
+                                    Some(d) -> (appendDefContractsToSig(ss, doc, d, baseSig), docForDefInServerDoc(ss, doc, d)),
                                     None -> (baseSig, ""),
                                 };
                                 Some(makeHoverResult(formatHoverBlock(sig, docStr), rng))
                             },
                             ExStructInit(qname, _) -> {
                                 let docStr = match lookupDefExact(inf.defs, qname) {
-                                    Some(d) -> docForDef(doc.dsFiles, d),
+                                    Some(d) -> docForDefInServerDoc(ss, doc, d),
                                     None -> "",
                                 };
                                 Some(makeHoverResult(formatHoverBlock(shortSymName(qname) + ": " + tyStr, docStr), rng))
                             },
                             ExStructUpdate(qname, _, _) -> {
                                 let docStr = match lookupDefExact(inf.defs, qname) {
-                                    Some(d) -> docForDef(doc.dsFiles, d),
+                                    Some(d) -> docForDefInServerDoc(ss, doc, d),
                                     None -> "",
                                 };
                                 Some(makeHoverResult(formatHoverBlock(shortSymName(qname) + ": " + tyStr, docStr), rng))
@@ -228,7 +237,7 @@ def handleHover(ss: ServerState, params: Value): Value =
                             _ -> {
                                 // On compound nodes (let/match/abs/block/apply), prefer local binder or constructor under cursor
                                 let byWord = match wordOpt {
-                                    Some((word, ws, we)) -> hoverForWordInScope(doc, inf, ff.ffLocals, word, ws, we),
+                                    Some((word, ws, we)) -> hoverForWordInScope(ss, doc, inf, ff.ffLocals, word, ws, we),
                                     None -> None,
                                 };
                                 match byWord {
@@ -244,11 +253,11 @@ def handleHover(ss: ServerState, params: Value): Value =
                                 ItForm(f) -> d.ident + ": " + formatScheme(f.ty),
                                 _ -> formatDefSig(d),
                             };
-                            let sig = appendDefContractsToSig(doc, d, baseSig);
-                            Some(makeHoverResult(formatHoverBlock(sig, docForDef(doc.dsFiles, d)), Some(makeLspRange(doc.dsText, d.dpos.start, d.dpos.end))))
+                            let sig = appendDefContractsToSig(ss, doc, d, baseSig);
+                            Some(makeHoverResult(formatHoverBlock(sig, docForDefInServerDoc(ss, doc, d)), Some(makeLspRange(doc.dsText, d.dpos.start, d.dpos.end))))
                         },
                         None -> match wordOpt {
-                            Some((word, ws, we)) -> hoverForWordInScope(doc, inf, Nil, word, ws, we),
+                            Some((word, ws, we)) -> hoverForWordInScope(ss, doc, inf, Nil, word, ws, we),
                             None -> None,
                         },
                     },
@@ -293,12 +302,34 @@ def makeLocationFromSpan(ss: ServerState, files: Vec SourceFile, currentUri: Str
         }
     }
 
+def makeLocationFromDef(ss: ServerState, doc: DocState, d: Def): Option Value =
+    match resolveDocDefSpanAndFileInServerRes(ss, doc, d) {
+        DefLocFound(sf, sp) ->
+            if (loaderCanonicalPath(sf.sfPath) == loaderCanonicalPath(doc.dsPath)) {
+                Some(VObj([
+                    ("uri", VStr(doc.dsUri)),
+                    ("range", makeLspRange(doc.dsText, sp.start, sp.end)),
+                ]))
+            } else if (strStartsWith(sf.sfPath, "/") || strStartsWith(sf.sfPath, "//") || fileExists(sf.sfPath)) {
+                Some(VObj([
+                    ("uri", VStr(resolveClientUriForPath(ss, sf.sfPath))),
+                    ("range", makeLspRange(sf.sfContent, sp.start, sp.end)),
+                ]))
+            } else None,
+        DefLocRemoved -> None,
+        DefLocMissing ->
+            if (d.dpos.fileId > 0) {
+                makeLocationFromSpan(ss, doc.dsFiles, doc.dsUri, doc.dsText, doc.dsFileId, d.dpos)
+            } else None,
+    }
+
 def handleDefinition(ss: ServerState, params: Value): Value =
     match extractDocPos(ss, params) {
         None -> VNull,
         Some((doc, off)) -> {
             let wordOpt = identAtOffset(doc.dsText, off);
             let locFor = (sp: Span) -> makeLocationFromSpan(ss, doc.dsFiles, doc.dsUri, doc.dsText, doc.dsFileId, sp);
+            let locForDef = (d: Def) -> makeLocationFromDef(ss, doc, d);
             let fromInfer: Option Value = match doc.dsInfer {
                 None -> None,
                 Some(inf) -> {
@@ -306,10 +337,10 @@ def handleDefinition(ss: ServerState, params: Value): Value =
                         Some(ff) -> match ff.ffForm.node {
                             ExVar(qname) -> match lookupLocalBind(ff.ffLocals, qname) {
                                 Some(lb) -> locFor(lb.lbSpan),
-                                None -> match lookupDefExact(inf.defs, qname) { Some(d) -> locFor(d.dpos), None -> None },
+                                None -> match lookupDefExact(inf.defs, qname) { Some(d) -> locForDef(d), None -> None },
                             },
-                            ExStructInit(qname, _) -> match lookupDefExact(inf.defs, qname) { Some(d) -> locFor(d.dpos), None -> None },
-                            ExStructUpdate(qname, _, _) -> match lookupDefExact(inf.defs, qname) { Some(d) -> locFor(d.dpos), None -> None },
+                            ExStructInit(qname, _) -> match lookupDefExact(inf.defs, qname) { Some(d) -> locForDef(d), None -> None },
+                            ExStructUpdate(qname, _, _) -> match lookupDefExact(inf.defs, qname) { Some(d) -> locForDef(d), None -> None },
                             _ -> match wordOpt {
                                 Some((word, _, _)) -> match lookupLocalBind(ff.ffLocals, word) { Some(lb) -> locFor(lb.lbSpan), None -> None },
                                 None -> None,
@@ -320,7 +351,7 @@ def handleDefinition(ss: ServerState, params: Value): Value =
                     match byForm {
                         Some(v) -> Some(v),
                         None -> match wordOpt {
-                            Some((word, _, _)) -> match lookupDefLoose(inf.defs, word) { Some(d) -> locFor(d.dpos), None -> None },
+                            Some((word, _, _)) -> match lookupDefLoose(inf.defs, word) { Some(d) -> locForDef(d), None -> None },
                             None -> None,
                         },
                     }
@@ -617,7 +648,7 @@ def handleCompletion(ss: ServerState, params: Value): Value =
                                         ItForm(f) -> formatScheme(f.ty),
                                         _ -> formatDefSig(d),
                                     };
-                                    addUniqueComp(seen, itemsRev, shortName, completionKindForDef(d), sig, docForDef(doc.dsFiles, d), partial)
+                                    addUniqueComp(seen, itemsRev, shortName, completionKindForDef(d), sig, docForDefInServerDoc(ss, doc, d), partial)
                                 }
                             })
                         })
@@ -639,7 +670,7 @@ def handleCompletion(ss: ServerState, params: Value): Value =
                                 ItForm(f) -> formatScheme(f.ty),
                                 _ -> formatDefSig(d),
                             };
-                            addUniqueComp(seen, itemsRev, d.ident, completionKindForDef(d), sig, docForDef(doc.dsFiles, d), partial)
+                            addUniqueComp(seen, itemsRev, d.ident, completionKindForDef(d), sig, docForDefInServerDoc(ss, doc, d), partial)
                         }
                     })
                 );
@@ -1060,7 +1091,7 @@ def addImportSuggestionsForSym(
     );
     // 2. Search sibling / project `.sdr` files (and open docs)
     let docCanon = loaderCanonicalPath(doc.dsPath);
-    let (rootSpec, _) = resolveDocPkgSpecs(doc.dsPath);
+    let (rootSpec, _, _, _, _) = resolveDocPkgSpecsCached(ss, doc.dsPath);
     let candPaths: Cell (List String) = cell Nil;
     let searchDir = match findProjectRoot(pathDirname(doc.dsPath)) {
         Some(pr) -> pr,
@@ -1221,20 +1252,25 @@ def handleDidOpen(ss: ServerState, params: Value): Void =
         None -> (),
     }
 
-def handleDidChange(ss: ServerState, params: Value): Void =
+def queuePendingDidChange(ss: ServerState, params: Value): Void =
     match (objGet(params, "textDocument"), objGet(params, "contentChanges")) {
         (Some(td), Some(VArr(changes))) -> match objGetStr(td, "uri") {
             Some(uri) -> {
                 let ver = match objGetInt(td, "version") { Some(v) -> v, None -> 0 };
-                let lastText: Cell (Option String) = cell None;
-                forEach(changes, ch -> {
-                    match objGetStr(ch, "text") {
-                        Some(t) -> lastText <- Some(t),
-                        None -> (),
-                    }
-                });
-                match @lastText {
-                    Some(text) -> analyzeAndPublish(ss, uri, text, ver),
+                let baseText = match mapGet(ss.ssPendingMap, uri) {
+                    Some((pendingTxt, _)) -> pendingTxt,
+                    None -> match mapGet(ss.ssDocs, uri) {
+                        Some(doc) -> doc.dsText,
+                        None -> "",
+                    },
+                };
+                match applyLspContentChanges(baseText, changes) {
+                    Some(nextText) -> {
+                        if (!mapContains(ss.ssPendingMap, uri)) {
+                            ss.ssPendingOrderRev <- Cons(uri, @ss.ssPendingOrderRev)
+                        };
+                        mapInsert(ss.ssPendingMap, uri, (nextText, ver))
+                    },
                     None -> (),
                 }
             },
@@ -1242,6 +1278,27 @@ def handleDidChange(ss: ServerState, params: Value): Void =
         },
         _ -> (),
     }
+
+def flushPendingDidChanges(ss: ServerState): Void = match listRev(@ss.ssPendingOrderRev) {
+    Nil -> (),
+    order -> {
+        let updatesRev: Cell (List (String, String, Int)) = cell Nil;
+        forEach(order, uri -> {
+            match mapGet(ss.ssPendingMap, uri) {
+                Some((txt, ver)) -> updatesRev <- Cons((uri, txt, ver), @updatesRev),
+                None -> (),
+            };
+            let _ = mapRemove(ss.ssPendingMap, uri);
+            ()
+        });
+        ss.ssPendingOrderRev <- Nil;
+        match listRev(@updatesRev) {
+            Nil -> (),
+            Cons((u, t, v), Nil) -> analyzeAndPublish(ss, u, t, v),
+            updates -> analyzeBurstAndPublish(ss, updates),
+        }
+    },
+}
 
 def handleDidSave(ss: ServerState, params: Value): Void =
     match objGet(params, "textDocument") {
@@ -1268,14 +1325,12 @@ def handleDidClose(ss: ServerState, params: Value): Void =
     match objGet(params, "textDocument") {
         Some(td) -> match objGetStr(td, "uri") {
             Some(uri) -> {
-                let prevOpt = mapGet(ss.ssDocs, uri);
                 let path = uriToPath(uri);
-                clearStaleForeignDiag(prevOpt, uri, None);
                 let _ = mapRemove(ss.ssCanonToUri, loaderCanonicalPath(path));
                 loaderRemoveOverlay(path);
                 untrackOpenUri(ss, uri);
                 let _ = mapRemove(ss.ssDocs, uri);
-                publishDiagnostics(uri, Nil);
+                clearDocContribsOnClose(ss, uri);
                 refreshOtherOpenDocs(ss, uri)
             },
             None -> (),
@@ -1293,22 +1348,26 @@ def validateLspArgs(args: List String): Result Void String = match args {
 
 pub def cmdLsp(args: List String): Result Int String = {
     validateLspArgs(args)?;
-    let ss = MkServerState {
-        ssDocs: mapNew(),
-        ssCanonToUri: mapNew(),
-        ssOpenUris: cell Nil,
-        ssShuttingDown: cell false,
-        ssRootDir: cell None,
-    };
+    let ss = newServerState();
     let reader = stdinReaderNew();
     let running = cell true;
     let exitCode = cell 0;
 
     while (@running) {
+        let hasPending = match @ss.ssPendingOrderRev { Nil -> false, _ -> true };
+        if (hasPending && !stdinHasPending(reader)) {
+            flushPendingDidChanges(ss)
+        };
         match readLspMessage(reader) {
-            None -> running <- false,
+            None -> {
+                flushPendingDidChanges(ss);
+                running <- false
+            },
             Some(rawJson) -> match jsonParse(rawJson) {
-                Err(e) -> eprintLn("sidra lsp: invalid JSON-RPC payload: " + e),
+                Err(e) -> {
+                    flushPendingDidChanges(ss);
+                    eprintLn("sidra lsp: invalid JSON-RPC payload: " + e)
+                },
                 Ok(msg) -> {
                     let idOpt = objGet(msg, "id");
                     let methodOpt = objGetStr(msg, "method");
@@ -1319,51 +1378,64 @@ pub def cmdLsp(args: List String): Result Int String = {
                     let replyOpt = (res: Value) -> forEach(idOpt, idVal -> sendRpcResponse(idVal, res));
                     let errorOpt = (code: Int, emsg: String) -> forEach(idOpt, idVal -> sendRpcError(idVal, code, emsg));
                     forEach(methodOpt, method ->
-                        if (method == "exit") {
-                            exitCode <- if (@ss.ssShuttingDown) 0 else 1;
-                            running <- false
-                        } else if (@ss.ssShuttingDown) {
-                            errorOpt(-32600, "Server is shutting down")
-                        } else if (method == "initialize") {
-                            replyOpt(handleInitialize(ss, params))
-                        } else if (method == "initialized") {
-                            ()
-                        } else if (method == "shutdown") {
-                            ss.ssShuttingDown <- true;
-                            replyOpt(VNull)
-                        } else if (method == "textDocument/didOpen") {
-                            handleDidOpen(ss, params)
-                        } else if (method == "textDocument/didChange") {
-                            handleDidChange(ss, params)
-                        } else if (method == "textDocument/didSave") {
-                            handleDidSave(ss, params)
-                        } else if (method == "textDocument/didClose") {
-                            handleDidClose(ss, params)
-                        } else if (method == "textDocument/hover") {
-                            replyOpt(handleHover(ss, params))
-                        } else if (method == "textDocument/definition") {
-                            replyOpt(handleDefinition(ss, params))
-                        } else if (method == "textDocument/references") {
-                            replyOpt(handleReferences(ss, params))
-                        } else if (method == "textDocument/prepareRename") {
-                            replyOpt(handlePrepareRename(ss, params))
-                        } else if (method == "textDocument/rename") {
-                            match handleRename(ss, params) {
-                                Ok(res) -> replyOpt(res),
-                                Err((code, emsg)) -> errorOpt(code, emsg),
-                            }
-                        } else if (method == "textDocument/inlayHint") {
-                            replyOpt(handleInlayHint(ss, params))
-                        } else if (method == "textDocument/codeAction") {
-                            replyOpt(handleCodeAction(ss, params))
-                        } else if (method == "textDocument/documentSymbol") {
-                            replyOpt(handleDocumentSymbol(ss, params))
-                        } else if (method == "textDocument/completion") {
-                            replyOpt(handleCompletion(ss, params))
-                        } else if (strStartsWith(method, "$/")) {
-                            ()
+                        if (method == "textDocument/didChange") {
+                            if (@ss.ssShuttingDown) errorOpt(-32600, "Server is shutting down")
+                            else queuePendingDidChange(ss, params)
                         } else {
-                            errorOpt(-32601, "Method not found: " + method)
+                            flushPendingDidChanges(ss);
+                            if (method == "exit") {
+                                exitCode <- if (@ss.ssShuttingDown) 0 else 1;
+                                running <- false
+                            } else if (@ss.ssShuttingDown) {
+                                errorOpt(-32600, "Server is shutting down")
+                            } else if (method == "initialize") {
+                                replyOpt(handleInitialize(ss, params))
+                            } else if (method == "initialized") {
+                                ()
+                            } else if (method == "shutdown") {
+                                ss.ssShuttingDown <- true;
+                                replyOpt(VNull)
+                            } else if (method == "textDocument/didOpen") {
+                                handleDidOpen(ss, params)
+                            } else if (method == "workspace/didChangeWatchedFiles") {
+                                let urisRev = cell Nil;
+                                match objGet(params, "changes") {
+                                    Some(VArr(chs)) -> forEach(chs, ch ->
+                                        forEach(objGetStr(ch, "uri"), u -> urisRev <- Cons(u, @urisRev))
+                                    ),
+                                    _ -> (),
+                                };
+                                handleWatchedFileChanges(ss, listRev(@urisRev))
+                            } else if (method == "textDocument/didSave") {
+                                handleDidSave(ss, params)
+                            } else if (method == "textDocument/didClose") {
+                                handleDidClose(ss, params)
+                            } else if (method == "textDocument/hover") {
+                                replyOpt(handleHover(ss, params))
+                            } else if (method == "textDocument/definition") {
+                                replyOpt(handleDefinition(ss, params))
+                            } else if (method == "textDocument/references") {
+                                replyOpt(handleReferences(ss, params))
+                            } else if (method == "textDocument/prepareRename") {
+                                replyOpt(handlePrepareRename(ss, params))
+                            } else if (method == "textDocument/rename") {
+                                match handleRename(ss, params) {
+                                    Ok(res) -> replyOpt(res),
+                                    Err((code, emsg)) -> errorOpt(code, emsg),
+                                }
+                            } else if (method == "textDocument/inlayHint") {
+                                replyOpt(handleInlayHint(ss, params))
+                            } else if (method == "textDocument/codeAction") {
+                                replyOpt(handleCodeAction(ss, params))
+                            } else if (method == "textDocument/documentSymbol") {
+                                replyOpt(handleDocumentSymbol(ss, params))
+                            } else if (method == "textDocument/completion") {
+                                replyOpt(handleCompletion(ss, params))
+                            } else if (strStartsWith(method, "$/")) {
+                                ()
+                            } else {
+                                errorOpt(-32601, "Method not found: " + method)
+                            }
                         }
                     )
                 },
