@@ -592,6 +592,76 @@ if [ "$IS_WIN" = "0" ] && "$CC" $HOST_CC_TARGET -fsanitize=address,undefined -x 
     assert_eq "p78_gc_stress_asan_ubsan" "$EXPECTED_GC" "$(ASAN_OPTIONS=detect_leaks=0 "$TMP_DIR/p78_gc_asan$EXE_EXT")"
 fi
 
+# Depth > 32 nominal closure regression (`arrayNewZeroed` over 36 nested tuple/Option layers wrapping `DeepLeafBox`)
+"$PYTHON" - "$TMP_DIR/p78_deep_nest.sdr" << 'PYEOF'
+import sys
+
+depth = 36
+ty = "DeepLeafBox"
+expr = "mkDeepLeafBox(7)"
+for i in range(depth):
+    if i % 4 == 0:
+        ty = f"Option ({ty})"
+        expr = f"Some({expr})"
+    else:
+        ty = f"(Int, {ty})"
+        expr = f"(1, {expr})"
+
+lines = [
+    "use std.str.intToStr",
+    "use std.option.{Option, Some, None}",
+    "use sys.env.argCount",
+    "",
+    "data DeepLeafBox {",
+    "    dlbVal: Cell Int,",
+    "    dlbExtra: Int,",
+    "}",
+    "",
+    "def mkDeepLeafBox(n: Int): DeepLeafBox = {",
+    "    let k = if (argCount() < 0) 1 else 0;",
+    "    DeepLeafBox { dlbVal: cell (n + k), dlbExtra: n * 10 }",
+    "}",
+    "",
+    f"def unwrapLeaf(v0: {ty}): Int = {{",
+]
+cur = "v0"
+closes = []
+for i in reversed(range(depth)):
+    nxt = f"v_{i}"
+    if i % 4 == 0:
+        lines.append(f"    match {cur} {{ None -> 0, Some({nxt}) -> {{")
+        closes.append("    } }")
+    else:
+        lines.append(f"    let (_, {nxt}) = {cur};")
+    cur = nxt
+lines.append(f"    {cur}.dlbVal <- @{cur}.dlbVal + 5;")
+lines.append(f"    @{cur}.dlbVal + {cur}.dlbExtra")
+for c in reversed(closes):
+    lines.append(c)
+lines.extend([
+    "}",
+    "",
+    "def main(): Void = {",
+    f"    let arr: MutArray ({ty}) = arrayNewZeroed(2);",
+    f"    arraySet(arr, 0, {expr});",
+    "    printLn(intToStr(unwrapLeaf(arrayGet(arr, 0))))",
+    "}",
+])
+open(sys.argv[1], "w").write("\n".join(lines) + "\n")
+PYEOF
+"$SIDRA_BIN" -e -O2 -o "$TMP_DIR/p78_deep_nest.ll" "$TMP_DIR/p78_deep_nest.sdr"
+verify_ir "$TMP_DIR/p78_deep_nest.ll"
+"$PYTHON" - "$TMP_DIR/p78_deep_nest.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+m = re.search(r'^define [^\n]*@"?mkDeepLeafBox"?\([^\n]*$', ir, re.M)
+assert m, "missing mkDeepLeafBox in IR"
+assert "{ ptr, i64 }" in m.group(0), f"expected nominal closure to block DeepLeafBox (>32 depth) as {{ ptr, i64 }}, got: {m.group(0)}"
+print("OK: P7.8 depth > 32 nominal transitive blocking verified")
+PYEOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p78_deep_nest_bin$EXE_EXT" "$TMP_DIR/p78_deep_nest.sdr"
+assert_eq "p78_deep_nest_exec" "82" "$("$TMP_DIR/p78_deep_nest_bin$EXE_EXT")"
+
 # ==============================================================================
 # 4. Multi-CGU + Debug (`-g`) + Freestanding + JS + WasmGC Equivalence
 # ==============================================================================
