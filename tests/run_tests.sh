@@ -33298,5 +33298,9 @@ PYEOF
 echo "PASS [p73_sdri_red_conc_bfs]: .sdri red-light fast-path, concSink incremental check & reverse-dep BFS cascade verified"
 PASS=$((PASS + 1))
 
+# 103. P7.4 Multi-Error Recovery & Collection
+SIDRA_BIN="$SIDRA_BIN" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_4_multi_error.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
