@@ -30408,13 +30408,17 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # Identity-let / return-flow / aggregate-projection / discarded constant-return self-calls under -O2 & --single-cgu -O2 on 512 KiB stack
-# Note: LLVM <= 18 (e.g. Ubuntu 24.04 default clang 18.1) does not always TailCallElim aggregate-phi / discarded-constant-return / wrapped-return patterns even on baseline;
-# run 200,000-step 512 KiB stack checks on LLVM >= 19 / Apple clang, and 200-step semantic checks on LLVM <= 18 (while always asserting 0 `trmc.loop` in IR on all toolchains).
-T100_LLVM19_STEPS=200000
+# Note: LLVM < 20 (including Ubuntu 24.04 clang 18.1 and Xcode 16.4 Apple clang 17.0 / LLVM 19.1.4) bails out of
+# InstCombine FoldOpIntoSelect when neither select arm is a Constant (e.g. extractvalue(select(insertvalue, insertvalue), 0)
+# in walkWrapChoose/walkRecField), preventing TailCallElim from turning the self-call into an O(1)-stack loop.
+# LLVM >= 20 replaced the Constant guard with simplifyOperationIntoSelectOperand; run 200,000-step 512 KiB stack checks
+# on upstream/Apple clang >= 20 and 200-step semantic checks on clang < 20 (while always asserting 0 `trmc.loop` in IR
+# and keeping 200,000-step 512 KiB stack checks for walkId/walkRebind/walkCondBind/walkTupleProj on all toolchains).
+T100_LLVM20_STEPS=200000
 T100_CC_VER="$("${CC:-clang}" --version 2>/dev/null | head -n 1 || true)"
 case "$T100_CC_VER" in
-    *"Apple clang"*) ;;
-    *"clang version 1"[0-8].*) T100_LLVM19_STEPS=200 ;;
+    *"Apple clang version "[0-9].*|*"Apple clang version 1"[0-9].*) T100_LLVM20_STEPS=200 ;;
+    *"clang version "[0-9].*|*"clang version 1"[0-9].*) T100_LLVM20_STEPS=200 ;;
 esac
 cat > "$T100_DIR/trmc_identity_let_self.sdr" << EOF
 use sys.env.{argCount}
@@ -30473,7 +30477,7 @@ def main(): Void = {
     let c1 = cell 0;
     let c2 = cell 0;
     let c3 = cell 0;
-    let deep = $T100_LLVM19_STEPS;
+    let deep = $T100_LLVM20_STEPS;
     let ok = (match walkId(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
         && (match walkRebind(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
         && (match walkCondBind(200000, cut) { IdEnd -> true, IdLink(_, _) -> false })
@@ -30520,7 +30524,7 @@ def walkCloWrapped(n: Int, cut: Int, calls: Cell Int, fs: MutArray (Int -> WWrap
 
 def main(): Void = {
     let cut = argCount() - 5;
-    let deep = $T100_LLVM19_STEPS;
+    let deep = $T100_LLVM20_STEPS;
     let c1 = cell 0;
     let r1 = walkWrapped(deep, cut, c1);
     let ok1 = match r1 { WEnd -> @c1 == deep + 1, WLink(_, _) -> false };
