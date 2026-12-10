@@ -34122,5 +34122,88 @@ PYEOF
 echo "PASS [submodule_mk_style_lint]: submodule Mk* cold/sdri_hit/hit/--no-cache parity, extdep stub isolation & unqualified hint verified"
 PASS=$((PASS + 1))
 
+# 118. Wave 4 sys.net multi-chunk ptrOffset transfer & sys.fs.readFile directory error regression
+mkdir -p "$TMP_DIR/wave4_dir_probe"
+cat > "$TMP_DIR/wave4_net_fs.sdr" << 'EOF'
+use sys.net.{tcpListen, tcpLocalPort, tcpAccept, tcpConnect, tcpPeekPtr, tcpReadExactPtr, tcpWritePtr, tcpClose, tcpCloseListener}
+use sys.fs.{readFile}
+use sys.env.{argAt}
+use std.conc.{spawn, await}
+use std.str.{intToStr}
+
+def expectedByte(i: Int): Int = (i * 31 + 17) & 255
+
+def main(): Void = {
+    let dirRes = match readFile(argAt(1)) {
+        Err(_) -> "DIR_ERR",
+        Ok(s) -> "DIR_OK:" + intToStr(strLen(s)),
+    };
+    let nBytes = 524288;
+    let sendBuf = ptrAllocBytes(nBytes);
+    let i = cell 0;
+    while (@i < nBytes) {
+        let k = @i;
+        ptrSetByte(sendBuf, k, expectedByte(k));
+        i <- k + 1
+    };
+    let netRes = match tcpListen("127.0.0.1", 0) {
+        Err(e) -> "LISTEN_ERR:" + e,
+        Ok(listener) -> {
+            let port = tcpLocalPort(listener);
+            let srvTask = spawn(() -> match tcpAccept(listener) {
+                Err(e) -> "ACCEPT_ERR:" + e,
+                Ok(srv) -> {
+                    let peekBuf = ptrAllocBytes(4);
+                    let peekOk = match tcpPeekPtr(srv, peekBuf, 4) {
+                        Ok(pn) ->
+                            if (pn >= 1 && (ptrByteAt(peekBuf, 0) & 255) == expectedByte(0)) "PEEK_OK"
+                            else "PEEK_BAD",
+                        Err(e) -> "PEEK_ERR:" + e,
+                    };
+                    let recvBuf = ptrAllocBytes(nBytes);
+                    let readOk = match tcpReadExactPtr(srv, recvBuf, nBytes) {
+                        Err(e) -> "READ_ERR:" + e,
+                        Ok(()) -> {
+                            let j = cell 0;
+                            let mismatch = cell (-1);
+                            while (@j < nBytes && @mismatch < 0) {
+                                let k = @j;
+                                if ((ptrByteAt(recvBuf, k) & 255) != expectedByte(k)) {
+                                    mismatch <- k
+                                };
+                                j <- k + 1
+                            };
+                            if (@mismatch < 0) "RECV_OK" else "MISMATCH:" + intToStr(@mismatch)
+                        },
+                    };
+                    tcpClose(srv);
+                    peekOk + ":" + readOk
+                },
+            });
+            let wrRes = match tcpConnect("127.0.0.1", port) {
+                Err(e) -> "CONN_ERR:" + e,
+                Ok(cli) -> {
+                    let w = match tcpWritePtr(cli, sendBuf, nBytes) {
+                        Ok(()) -> "WR_OK",
+                        Err(e) -> "WR_ERR:" + e,
+                    };
+                    tcpClose(cli);
+                    w
+                },
+            };
+            let srvRes = await(srvTask);
+            tcpCloseListener(listener);
+            wrRes + ":" + srvRes
+        },
+    };
+    printLn(dirRes + "|" + netRes)
+}
+EOF
+"$SIDRA_BIN" check --no-cache "$TMP_DIR/wave4_net_fs.sdr" >/dev/null
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/wave4_net_fs$EXE_EXT" "$TMP_DIR/wave4_net_fs.sdr"
+assert_eq "wave4_net_ptr_offset_and_fs_dir_err" "DIR_ERR|WR_OK:PEEK_OK:RECV_OK" "$("$TMP_DIR/wave4_net_fs$EXE_EXT" "$TMP_DIR/wave4_dir_probe")"
+echo "PASS [wave4_net_ptr_offset_and_fs_dir_err]: sys.net ptrOffset loopback & sys.fs.readFile error handling verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
