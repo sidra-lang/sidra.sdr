@@ -2,26 +2,39 @@ import CoreSidra.OptSoundness
 import CoreSidra.VCG
 
 /-!
-# Core Sidra: Soundness of P8 Core IR Optimization Passes
+# Core Sidra: Model-Level Soundness & Red-Line Boundaries for P8 Core IR Passes
 
-Zero-`sorry`, zero-custom-axiom operational soundness proofs and red-line
-non-vacuity counterexamples for the Core IR optimization passes under `src/core/`:
+Zero-`sorry`, zero-custom-axiom operational proofs and non-vacuity counterexamples
+for **CoreSidra** semantic models of the Core IR rewrites and lowering patterns in
+`src/core/` and `src/codegen.sdr`. Each theorem proves operational equivalence
+(`ObsEquiv`, `Steps`↔`StepsUnchecked` parity under explicit fallback parity, or
+heap-location bisimulation) under explicit semantic premises rather than verifying
+the compiler's static/dataflow heuristics (`fuseCoreStreams`,
+`bceIsSafeContainerIndex`, `analyzeFnReuse`, etc.) themselves:
 
-1. **Stream & String Concatenation Fusion (`src/core/fusion.sdr`)**:
-   - Associativity and identity of `strConcat` under left-to-right effectful and
-     trapping evaluation (`strConcat_assoc_obsEquiv`, `strConcat_empty_left_obsEquiv`).
-   - Two-pass pure-total list mapping fusion (`stream_map_fusion_obsEquiv`)
-     eliminating intermediate ADT list allocations.
+1. **String Append Reassociation (`src/codegen.sdr`) & Stream Map Fusion (`src/core/fusion.sdr`)**:
+   - Associativity (`strConcat_assoc_obsEquiv`) and left identity
+     (`strConcat_empty_left_obsEquiv`) of `strConcat` under left-to-right
+     effectful and trapping evaluation (modeling string-append reassociation in
+     `flattenStrAddParts`/`emitStrConcatN` at `src/codegen.sdr`).
+   - Two-pass pure-total ADT list mapping fusion (`stream_map_fusion_obsEquiv`)
+     parameterized by closed element-domain predicates `P`, `Q`, `R`,
+     eliminating intermediate cons-cell allocations without requiring callbacks
+     to accept untyped values outside their domain (note: `src/core/fusion.sdr`
+     also permits an effectful outer consumer with a pure producer, which is
+     not modeled here).
    - Red-line counterexample (`fusion_impure_interleave_counterexample`) showing
      unsound store mutation reordering when impure callbacks are interleaved.
 
-2. **CPR Worker-Wrapper & Associative Tail-Accumulator (`src/core/cpr_accum.sdr`)**:
+2. **CPR Worker-Wrapper & Associative 64-Bit Tail-Accumulator (`src/core/cpr_accum.sdr`)**:
    - Known-constructor pattern elimination & recursive CPR worker-wrapper
      unboxing (`cpr_known_ctor_match_obsEquiv`, `cpr_worker_wrapper_obsEquiv`),
      plus mixed-tag non-vacuity counterexample (`cpr_mixed_tags_counterexample`).
-   - Monoid associativity of wrapping `Int`/`Int64` arithmetic & bitwise
-     operators (`evalIntOpPure_assoc`, `evalBinOp_mkIntLit`), short-circuit
-     `&&`/`||` lowering to `if_` (`short_circuit_and_obsEquiv`,
+   - Monoid associativity of 64-bit two's-complement (`Int64`) arithmetic &
+     bitwise operators (`evalIntOpPure_assoc`, `evalBinOp_mkIntLit`—matching
+     `CoreSidra`'s 64-bit `Int64` payload on both `Lit.int` and `Lit.int64`;
+     target `Int32` wrapping in `src/core/cpr_accum.sdr` is outside this model),
+     short-circuit `&&`/`||` lowering to `if_` (`short_circuit_and_obsEquiv`,
      `short_circuit_or_obsEquiv`), right-recursive associative tail-accumulator
      equivalence (`accum_right_rec_obsEquiv`), and impure RHS reordering
      counterexample (`accum_impure_rhs_order_counterexample`).
@@ -39,33 +52,38 @@ non-vacuity counterexamples for the Core IR optimization passes under `src/core/
 4. **Compile-Time Function Evaluation (`src/core/ctfe.sdr`)**:
    - Store-invariance of `storeFreeExpr` evaluation under `StoreFreeFunEnv`
      (`storeFree_steps_shift`) yielding `ObsEquiv` between a compile-time
-     evaluated closed expression and its resulting constant value
-     (`ctfe_pure_eval_obsEquiv`), plus stateful `cellNew` counterexample
-     (`ctfe_stateful_cellNew_counterexample`).
+     evaluated expression and its resulting value (`ctfe_pure_eval_obsEquiv`),
+     plus stateful `cellNew` counterexample (`ctfe_stateful_cellNew_counterexample`).
 
 5. **Interval Refinement, Branch Folding & Bounds Elision (`src/core/refinement.sdr`, `src/core/bce.sdr`)**:
    - Exact equivalence of `evalBinOp` and `evalBinOpUnchecked` under non-zero
      intervals (`refinement_interval_div_rem_agree`), constant-condition branch
      folding (`refinement_const_branch_true_obsEquiv`,
-     `refinement_const_branch_false_obsEquiv`), interval bounds-check
-     elimination (`bce_interval_guard_obsEquiv`), guarded division parity
-     between `Steps` and `StepsUnchecked` (`guarded_div_checked_eq_unchecked`),
-     and zero-in-interval / out-of-bounds counterexamples.
+     `refinement_const_branch_false_obsEquiv`), literal-premise interval
+     bounds-check folding (`bce_interval_guard_obsEquiv`, modeling the post-facto
+     check rather than deriving it from `bceIsSafeContainerIndex`), per-semantics
+     guarded division reduction (`guarded_div_fallback_reduction`), cross-semantics
+     guarded division parity under an explicit fallback parity hypothesis
+     (`guarded_div_checked_eq_unchecked`), and zero-in-interval / out-of-bounds
+     counterexamples.
 
 6. **Exclusive Local ADT In-Place Reuse / FBIP (`src/core/reuse.sdr`)**:
    - Heap-location bisimulation (`LocMapBijective`, `ExprLocRel`, `StoreLocRel`)
      proving literal/trap observational equivalence between in-place `cellSet`
-     slot reuse and fresh `cellNew` allocation when no live references alias the
-     consumed slot (`fbip_exclusive_reuse_sound`), paired with an aliased
-     snapshot corruption counterexample (`fbip_aliased_snapshot_unsound`).
+     slot reuse and fresh `cellNew` allocation under explicit non-aliasing and
+     locality hypotheses (`fbip_exclusive_reuse_sound`, not bridging to
+     `analyzeFnReuse`), paired with an aliased snapshot corruption
+     counterexample (`fbip_aliased_snapshot_unsound`).
 -/
 
 namespace CoreSidra
 
 /-! ## Shared Observational Equivalence & Evaluation Helpers -/
 
-/-- A closed expression that deterministically evaluates on every store `σ`
-    to the same closed value `v` without modifying the store or trapping. -/
+/-- An expression that deterministically evaluates on every store `σ` to the
+    same closed value `v` (`freeVars v = []`) without modifying the store or
+    trapping (the input expression itself need not be syntactically closed, e.g.
+    `if true then () else free` evaluates to closed `()`). -/
 def PureTotal (Δ : AdtEnv) (Φ : FunEnv) (e : Expr) : Prop :=
   ∃ v, IsValue v ∧ freeVars v = [] ∧ ∀ σ : Store, Steps Δ Φ e σ v σ
 
@@ -418,10 +436,10 @@ private theorem steps_strConcat_3_right {Δ : AdtEnv} {Φ : FunEnv}
               subst hval23; cases l1 <;> simp [evalBinOp] at htrp
           · exact False.elim (isValue_ne_trap hv23 _ hBad)
 
-/-- **Soundness of String Concatenation Associativity (`src/core/fusion.sdr`)**:
-    For string-typed expressions (even with side effects or runtime traps),
-    reassociating `(e1 ++ e2) ++ e3` to `e1 ++ (e2 ++ e3)` preserves exact
-    left-to-right operational equivalence `ObsEquiv`. -/
+/-- **Soundness of String Append Associativity (`flattenStrAddParts`/`emitStrConcatN`, `src/codegen.sdr`)**:
+    Models reassociating string append chains `(e1 ++ e2) ++ e3` to
+    `e1 ++ (e2 ++ e3)` (and `"" ++ e ~ e` below) under left-to-right effectful
+    and trapping Core evaluation (`ObsEquiv`). -/
 theorem strConcat_assoc_obsEquiv {Δ : AdtEnv} {Φ : FunEnv} {e1 e2 e3 : Expr}
     (hs1 : StringExpr Δ Φ e1) (hs2 : StringExpr Δ Φ e2) :
     ObsEquiv Δ Φ Φ
@@ -458,25 +476,30 @@ theorem strConcat_empty_left_obsEquiv {Δ : AdtEnv} {Φ : FunEnv} {e : Expr}
       exact Or.inr ⟨.lit (.str ""), σ, .lit _, .refl _ _,
         Or.inr ⟨.lit (.str s), .lit _, he, .binVal (by simp [evalBinOp])⟩⟩
 
-/-- Well-formed closed list ADT value using constructors `0` (Nil) and `1` (Cons). -/
-inductive IsAdtListVal (adt : Ident) : Expr → Prop where
-  | nil : IsAdtListVal adt (.makeData adt 0 [])
+/-- Well-formed closed list ADT value (`0` = Nil, `1` = Cons) whose elements satisfy `P`. -/
+inductive IsAdtListVal (adt : Ident) (P : Expr → Prop := fun _ => True) : Expr → Prop where
+  | nil : IsAdtListVal adt P (.makeData adt 0 [])
   | cons {h t : Expr} :
-      IsValue h → freeVars h = [] → IsAdtListVal adt t →
-      IsAdtListVal adt (.makeData adt 1 [h, t])
+      P h → IsValue h → freeVars h = [] → IsAdtListVal adt P t →
+      IsAdtListVal adt P (.makeData adt 1 [h, t])
 
-theorem IsAdtListVal.isValue {adt : Ident} {xs : Expr} (h : IsAdtListVal adt xs) : IsValue xs := by
+private theorem isAdtNilVal {adt : Ident} : IsValue (.makeData adt 0 []) :=
+  .makeData _ 0 (fun _ m => by cases m)
+
+theorem IsAdtListVal.isValue {adt : Ident} {P : Expr → Prop} {xs : Expr}
+    (h : IsAdtListVal adt P xs) : IsValue xs := by
   induction h with
-  | nil => exact .makeData _ 0 (fun _ m => by cases m)
-  | cons hv _ _ _ =>
+  | nil => exact isAdtNilVal
+  | cons _ hv _ _ _ =>
     refine .makeData _ 1 (fun e he => ?_)
     simp at he
     rcases he with rfl | rfl <;> assumption
 
-theorem IsAdtListVal.closed {adt : Ident} {xs : Expr} (h : IsAdtListVal adt xs) : freeVars xs = [] := by
+theorem IsAdtListVal.closed {adt : Ident} {P : Expr → Prop} {xs : Expr}
+    (h : IsAdtListVal adt P xs) : freeVars xs = [] := by
   induction h with
   | nil => rfl
-  | cons _ hcl _ ih => simp [freeVars, freeVarsList, hcl, ih]
+  | cons _ _ hcl _ ih => simp [freeVars, freeVarsList, hcl, ih]
 
 /-- Core IR recursive `map` body over an ADT list `xs`. -/
 def mkListMapBody (adt mapName fnName : Ident) : Expr :=
@@ -492,8 +515,8 @@ def mkFusedListMapBody (adt mapName fName gName : Ident) : Expr :=
      (.ctor adt 1 [.var "h", .var "t"],
       .makeData adt 1 [.applyDir gName [.applyDir fName [.var "h"]], .applyDir mapName [.var "t"]])]
 
-private theorem match_list_cons_subst {adt : Ident} {h t armH armT : Expr}
-    (hv : IsValue h) (htl : IsAdtListVal adt t)
+private theorem match_list_cons_subst {adt : Ident} {P : Expr → Prop} {h t armH armT : Expr}
+    (hv : IsValue h) (htl : IsAdtListVal adt P t)
     {Δ : AdtEnv} {Φ : FunEnv} {σ : Store} :
     Steps Δ Φ
       (.match_ (.makeData adt 1 [h, t])
@@ -511,7 +534,7 @@ private theorem match_list_cons_subst {adt : Ident} {h t armH armT : Expr}
   exact Steps.single hHit
 
 private theorem listMap_pure_eval {Δ : AdtEnv} {Φ : FunEnv} {adt mapName : Ident}
-    {stepTemplate : Expr → Expr} {bodyFn : Expr}
+    {P Q : Expr → Prop} {stepTemplate : Expr → Expr} {bodyFn : Expr}
     (hBody : Φ mapName = some { name := mapName, params := [("xs", .adt adt)], retTy := .adt adt,
                                 body := .match_ (.var "xs")
                                   [(.ctor adt 0 [], .makeData adt 0 []),
@@ -519,22 +542,23 @@ private theorem listMap_pure_eval {Δ : AdtEnv} {Φ : FunEnv} {adt mapName : Ide
                                     .makeData adt 1 [bodyFn, .applyDir mapName [.var "t"]])] })
     (hSubT : ∀ xs h t, IsValue h → freeVars h = [] → freeVars t = [] →
       subst "t" t (subst "h" h (subst "xs" xs bodyFn)) = stepTemplate h)
-    (hStep : ∀ v, IsValue v → freeVars v = [] → PureTotal Δ Φ (stepTemplate v))
-    {xs : Expr} (hxs : IsAdtListVal adt xs) :
-    ∃ res, IsAdtListVal adt res ∧ ∀ σ : Store, Steps Δ Φ (.applyDir mapName [xs]) σ res σ := by
+    (hStep : ∀ v, P v → IsValue v → freeVars v = [] →
+      ∃ vh, Q vh ∧ IsValue vh ∧ freeVars vh = [] ∧ ∀ σ : Store, Steps Δ Φ (stepTemplate v) σ vh σ)
+    {xs : Expr} (hxs : IsAdtListVal adt P xs) :
+    ∃ res, IsAdtListVal adt Q res ∧ ∀ σ : Store, Steps Δ Φ (.applyDir mapName [xs]) σ res σ := by
   induction hxs with
   | nil =>
     refine ⟨.makeData adt 0 [], .nil, fun σ => ?_⟩
-    refine .trans (.applyDirBeta hBody (fun _ m => by simp at m; subst m; exact IsAdtListVal.nil.isValue) rfl) ?_
+    refine .trans (.applyDirBeta hBody (fun _ m => by simp at m; subst m; exact isAdtNilVal) rfl) ?_
     simp [substMany, zipParams, List.map, List.zip, subst, substArms, substList, patBoundNames]
-    exact .single (.matchHit (env := []) IsAdtListVal.nil.isValue (by simp [matchPat, matchPats]))
-  | @cons h t hv hcl htail ih =>
+    exact .single (.matchHit (env := []) isAdtNilVal (by simp [matchPat, matchPats]))
+  | @cons h t hP hv hcl htail ih =>
     rcases ih with ⟨resT, hresT, hsT⟩
-    rcases hStep h hv hcl with ⟨vh, hvh, hvhCl, hsH⟩
-    refine ⟨.makeData adt 1 [vh, resT], .cons hvh hvhCl hresT, fun σ => ?_⟩
+    rcases hStep h hP hv hcl with ⟨vh, hvhQ, hvh, hvhCl, hsH⟩
+    refine ⟨.makeData adt 1 [vh, resT], .cons hvhQ hvh hvhCl hresT, fun σ => ?_⟩
     have hBeta := Step.applyDirBeta (Δ := Δ) (Φ := Φ) (pool := emptyPool) hBody
       (args := [.makeData adt 1 [h, t]]) (σ := σ)
-      (fun _ m => by simp at m; subst m; exact (IsAdtListVal.cons hv hcl htail).isValue) rfl
+      (fun _ m => by simp at m; subst m; exact (IsAdtListVal.cons hP hv hcl htail).isValue) rfl
     simp [substMany, zipParams, List.map, List.zip, subst, substArms, substList, patBoundNames] at hBeta
     refine .trans hBeta ?_
     have hMatch := match_list_cons_subst hv htail (Δ := Δ) (Φ := Φ) (σ := σ)
@@ -549,46 +573,53 @@ private theorem listMap_pure_eval {Δ : AdtEnv} {Φ : FunEnv} {adt mapName : Ide
       (Steps.liftCongr (fun e => .makeData adt 1 [vh, e])
         (fun s => .makeDataStep (.tail hvh (.head s))) (hsT σ))
 
-/-- **Stream Two-Pass Map Fusion Soundness (`fuseCoreStreams`, `src/core/fusion.sdr`)**:
-    Given `PureTotal` callbacks `f` and `g` on closed values, two-pass list mapping
-    `map_g (map_f xs)` is observationally equivalent (`ObsEquiv`) to single-pass
-    fused `map_{g ∘ f} xs` with zero intermediate cons-cell allocations. -/
+/-- **Model-Level Two-Pass Map Fusion Rewrite (`stream_map_fusion_obsEquiv`, modeled after `src/core/fusion.sdr`)**:
+    Given element-domain predicates `P`, `Q`, `R` and closed-value callbacks `f`
+    (`P ↦ Q`) and `g` (`Q ↦ R`) that preserve purity and totality on their
+    respective element domains, two-pass list mapping `map_g (map_f xs)` is
+    `ObsEquiv` to single-pass fused `map_{g ∘ f} xs`.
+    Note: this theorem models the pure-callback core rewrite; it does not prove
+    soundness of `fuseCoreStreams` heuristic selection or its effectful-outer /
+    pure-inner relaxation in `src/core/fusion.sdr`. -/
 theorem stream_map_fusion_obsEquiv {Δ : AdtEnv} {Φ : FunEnv} {adt : Ident}
-    {mapF mapG mapFG fName gName : Ident}
+    {P Q R : Expr → Prop} {mapF mapG mapFG fName gName : Ident}
     (hMapF : Φ mapF = some { name := mapF, params := [("xs", .adt adt)], retTy := .adt adt,
                              body := mkListMapBody adt mapF fName })
     (hMapG : Φ mapG = some { name := mapG, params := [("xs", .adt adt)], retTy := .adt adt,
                              body := mkListMapBody adt mapG gName })
     (hMapFG : Φ mapFG = some { name := mapFG, params := [("xs", .adt adt)], retTy := .adt adt,
                                body := mkFusedListMapBody adt mapFG fName gName })
-    (hfPure : ∀ v, IsValue v → freeVars v = [] → PureTotal Δ Φ (.applyDir fName [v]))
-    (hgPure : ∀ v, IsValue v → freeVars v = [] → PureTotal Δ Φ (.applyDir gName [v]))
-    {xs : Expr} (hxs : IsAdtListVal adt xs) :
+    (hfPure : ∀ v, P v → IsValue v → freeVars v = [] →
+      ∃ vh, Q vh ∧ IsValue vh ∧ freeVars vh = [] ∧ ∀ σ, Steps Δ Φ (.applyDir fName [v]) σ vh σ)
+    (hgPure : ∀ v, Q v → IsValue v → freeVars v = [] →
+      ∃ w, R w ∧ IsValue w ∧ freeVars w = [] ∧ ∀ σ, Steps Δ Φ (.applyDir gName [v]) σ w σ)
+    {xs : Expr} (hxs : IsAdtListVal adt P xs) :
     ObsEquiv Δ Φ Φ (.applyDir mapG [.applyDir mapF [xs]]) (.applyDir mapFG [xs]) := by
-  have hgF : ∀ v, IsValue v → freeVars v = [] → PureTotal Δ Φ (.applyDir gName [.applyDir fName [v]]) := by
-    intro v hv hcl
-    rcases hfPure v hv hcl with ⟨vh, hvh, hvhCl, hsF⟩
-    rcases hgPure vh hvh hvhCl with ⟨w, hw, hwCl, hsG⟩
-    exact ⟨w, hw, hwCl, fun σ => Steps.append
+  have hgF : ∀ v, P v → IsValue v → freeVars v = [] →
+      ∃ w, R w ∧ IsValue w ∧ freeVars w = [] ∧ ∀ σ, Steps Δ Φ (.applyDir gName [.applyDir fName [v]]) σ w σ := by
+    intro v hvP hv hcl
+    rcases hfPure v hvP hv hcl with ⟨vh, hvhQ, hvh, hvhCl, hsF⟩
+    rcases hgPure vh hvhQ hvh hvhCl with ⟨w, hwR, hw, hwCl, hsG⟩
+    exact ⟨w, hwR, hw, hwCl, fun σ => Steps.append
       (Steps.liftCongr (fun e => .applyDir gName [e]) (fun s => .applyDirArgs (.head s)) (hsF σ))
       (hsG σ)⟩
-  have hMapFSteps : ∀ (zs : Expr), IsAdtListVal adt zs →
-      ∃ res, IsAdtListVal adt res ∧ ∀ σ, Steps Δ Φ (.applyDir mapF [zs]) σ res σ :=
+  have hMapFSteps : ∀ (zs : Expr), IsAdtListVal adt P zs →
+      ∃ res, IsAdtListVal adt Q res ∧ ∀ σ, Steps Δ Φ (.applyDir mapF [zs]) σ res σ :=
     fun _ hzs => listMap_pure_eval (stepTemplate := fun v => .applyDir fName [v]) hMapF
       (fun xs h t _ hcl _ => by simp [subst, substList, subst_not_mem_freeVars _ (by simp [hcl] : "t" ∉ freeVars h)])
       hfPure hzs
-  have hMapGSteps : ∀ (zs : Expr), IsAdtListVal adt zs →
-      ∃ res, IsAdtListVal adt res ∧ ∀ σ, Steps Δ Φ (.applyDir mapG [zs]) σ res σ :=
+  have hMapGSteps : ∀ (zs : Expr), IsAdtListVal adt Q zs →
+      ∃ res, IsAdtListVal adt R res ∧ ∀ σ, Steps Δ Φ (.applyDir mapG [zs]) σ res σ :=
     fun _ hzs => listMap_pure_eval (stepTemplate := fun v => .applyDir gName [v]) hMapG
       (fun xs h t _ hcl _ => by simp [subst, substList, subst_not_mem_freeVars _ (by simp [hcl] : "t" ∉ freeVars h)])
       hgPure hzs
-  have hMapFGSteps : ∀ (zs : Expr), IsAdtListVal adt zs →
-      ∃ res, IsAdtListVal adt res ∧ ∀ σ, Steps Δ Φ (.applyDir mapFG [zs]) σ res σ :=
+  have hMapFGSteps : ∀ (zs : Expr), IsAdtListVal adt P zs →
+      ∃ res, IsAdtListVal adt R res ∧ ∀ σ, Steps Δ Φ (.applyDir mapFG [zs]) σ res σ :=
     fun _ hzs => listMap_pure_eval (stepTemplate := fun v => .applyDir gName [.applyDir fName [v]]) hMapFG
       (fun xs h t _ hcl _ => by simp [subst, substList, subst_not_mem_freeVars _ (by simp [hcl] : "t" ∉ freeVars h)])
       hgF hzs
-  suffices hSame : ∀ (zs : Expr), IsAdtListVal adt zs →
-      ∃ res, IsAdtListVal adt res ∧
+  suffices hSame : ∀ (zs : Expr), IsAdtListVal adt P zs →
+      ∃ res, IsAdtListVal adt R res ∧
         (∀ σ, Steps Δ Φ (.applyDir mapG [.applyDir mapF [zs]]) σ res σ) ∧
         (∀ σ, Steps Δ Φ (.applyDir mapFG [zs]) σ res σ) by
     rcases hSame xs hxs with ⟨res, hres, h2, h1⟩
@@ -600,25 +631,25 @@ theorem stream_map_fusion_obsEquiv {Δ : AdtEnv} {Φ : FunEnv} {adt : Ident}
     rcases hMapFGSteps (.makeData adt 0 []) .nil with ⟨resFG, hresFG, hsFG⟩
     have hNilFG : resFG = .makeData adt 0 [] := by
       have hd : Steps Δ Φ (.applyDir mapFG [.makeData adt 0 []]) [] (.makeData adt 0 []) [] := by
-        refine .trans (.applyDirBeta hMapFG (fun _ m => by simp at m; subst m; exact IsAdtListVal.nil.isValue) rfl) ?_
+        refine .trans (.applyDirBeta hMapFG (fun _ m => by simp at m; subst m; exact isAdtNilVal) rfl) ?_
         simp [mkFusedListMapBody, substMany, zipParams, List.map, List.zip, subst, substArms, substList, patBoundNames]
-        exact .single (.matchHit (env := []) IsAdtListVal.nil.isValue (by simp [matchPat, matchPats]))
-      exact (steps_terminal_det (hsFG []) (Or.inl hresFG.isValue) hd (Or.inl IsAdtListVal.nil.isValue)).1
+        exact .single (.matchHit (env := []) isAdtNilVal (by simp [matchPat, matchPats]))
+      exact (steps_terminal_det (hsFG []) (Or.inl hresFG.isValue) hd (Or.inl isAdtNilVal)).1
     subst hNilFG
     refine ⟨.makeData adt 0 [], .nil, ?_, hsFG⟩
     intro σ
     have hdF : Steps Δ Φ (.applyDir mapF [.makeData adt 0 []]) σ (.makeData adt 0 []) σ := by
-      refine .trans (.applyDirBeta hMapF (fun _ m => by simp at m; subst m; exact IsAdtListVal.nil.isValue) rfl) ?_
+      refine .trans (.applyDirBeta hMapF (fun _ m => by simp at m; subst m; exact isAdtNilVal) rfl) ?_
       simp [mkListMapBody, substMany, zipParams, List.map, List.zip, subst, substArms, substList, patBoundNames]
-      exact .single (.matchHit (env := []) IsAdtListVal.nil.isValue (by simp [matchPat, matchPats]))
+      exact .single (.matchHit (env := []) isAdtNilVal (by simp [matchPat, matchPats]))
     have hdG : Steps Δ Φ (.applyDir mapG [.makeData adt 0 []]) σ (.makeData adt 0 []) σ := by
-      refine .trans (.applyDirBeta hMapG (fun _ m => by simp at m; subst m; exact IsAdtListVal.nil.isValue) rfl) ?_
+      refine .trans (.applyDirBeta hMapG (fun _ m => by simp at m; subst m; exact isAdtNilVal) rfl) ?_
       simp [mkListMapBody, substMany, zipParams, List.map, List.zip, subst, substArms, substList, patBoundNames]
-      exact .single (.matchHit (env := []) IsAdtListVal.nil.isValue (by simp [matchPat, matchPats]))
+      exact .single (.matchHit (env := []) isAdtNilVal (by simp [matchPat, matchPats]))
     exact Steps.append
       (Steps.liftCongr (fun e => .applyDir mapG [e]) (fun s => .applyDirArgs (.head s)) hdF)
       hdG
-  | @cons h t hv hcl htail ih =>
+  | @cons h t hP hv hcl htail ih =>
     rcases ih with ⟨resT, hresT, hs2T, hs1T⟩
     rcases hMapFSteps t htail with ⟨midT, hmidT, hsMidT⟩
     rcases hMapGSteps midT hmidT with ⟨resGT, hresGT, hsGT⟩
@@ -628,13 +659,13 @@ theorem stream_map_fusion_obsEquiv {Δ : AdtEnv} {Φ : FunEnv} {adt : Ident}
         (hsGT [])
       exact (steps_terminal_det hTwo (Or.inl hresGT.isValue) (hs2T []) (Or.inl hresT.isValue)).1
     subst hResTEq
-    rcases hfPure h hv hcl with ⟨vh, hvh, hvhCl, hsH⟩
-    rcases hgPure vh hvh hvhCl with ⟨w, hw, hwCl, hsW⟩
-    refine ⟨.makeData adt 1 [w, resGT], .cons hw hwCl hresGT, ?_, ?_⟩
+    rcases hfPure h hP hv hcl with ⟨vh, hvhQ, hvh, hvhCl, hsH⟩
+    rcases hgPure vh hvhQ hvh hvhCl with ⟨w, hwR, hw, hwCl, hsW⟩
+    refine ⟨.makeData adt 1 [w, resGT], .cons hwR hw hwCl hresGT, ?_, ?_⟩
     · intro σ
       have hFCons : Steps Δ Φ (.applyDir mapF [.makeData adt 1 [h, t]]) σ (.makeData adt 1 [vh, midT]) σ := by
         refine .trans (.applyDirBeta hMapF
-          (fun _ m => by simp at m; subst m; exact (IsAdtListVal.cons hv hcl htail).isValue) rfl) ?_
+          (fun _ m => by simp at m; subst m; exact (IsAdtListVal.cons hP hv hcl htail).isValue) rfl) ?_
         simp [mkListMapBody, substMany, zipParams, List.map, List.zip, subst, substArms, substList, patBoundNames]
         have hm := match_list_cons_subst hv htail (Δ := Δ) (Φ := Φ) (σ := σ)
           (armH := .applyDir fName [.var "h"]) (armT := .applyDir mapF [.var "t"])
@@ -647,7 +678,7 @@ theorem stream_map_fusion_obsEquiv {Δ : AdtEnv} {Φ : FunEnv} {adt : Ident}
             (fun s => .makeDataStep (.tail hvh (.head s))) (hsMidT σ))
       have hGCons : Steps Δ Φ (.applyDir mapG [.makeData adt 1 [vh, midT]]) σ (.makeData adt 1 [w, resGT]) σ := by
         refine .trans (.applyDirBeta hMapG
-          (fun _ m => by simp at m; subst m; exact (IsAdtListVal.cons hvh hvhCl hmidT).isValue) rfl) ?_
+          (fun _ m => by simp at m; subst m; exact (IsAdtListVal.cons hvhQ hvh hvhCl hmidT).isValue) rfl) ?_
         simp [mkListMapBody, substMany, zipParams, List.map, List.zip, subst, substArms, substList, patBoundNames]
         have hm := match_list_cons_subst hvh hmidT (Δ := Δ) (Φ := Φ) (σ := σ)
           (armH := .applyDir gName [.var "h"]) (armT := .applyDir mapG [.var "t"])
@@ -663,7 +694,7 @@ theorem stream_map_fusion_obsEquiv {Δ : AdtEnv} {Φ : FunEnv} {adt : Ident}
         hGCons
     · intro σ
       refine .trans (.applyDirBeta hMapFG
-        (fun _ m => by simp at m; subst m; exact (IsAdtListVal.cons hv hcl htail).isValue) rfl) ?_
+        (fun _ m => by simp at m; subst m; exact (IsAdtListVal.cons hP hv hcl htail).isValue) rfl) ?_
       simp [mkFusedListMapBody, substMany, zipParams, List.map, List.zip, subst, substArms, substList, patBoundNames]
       have hm := match_list_cons_subst hv htail (Δ := Δ) (Φ := Φ) (σ := σ)
         (armH := .applyDir gName [.applyDir fName [.var "h"]]) (armT := .applyDir mapFG [.var "t"])
@@ -853,7 +884,10 @@ theorem cpr_mixed_tags_counterexample :
   exact ⟨h1, h2, not_obsEquiv_of_distinct_terminals h1 (Or.inl (.lit _)) h2 (Or.inr ⟨_, rfl⟩)
     (Or.inl (by rintro ⟨⟩))⟩
 
-/-- Associative integer / 64-bit accumulator operators supported by `cpr_accum.sdr`. -/
+/-- 64-bit two's-complement associative accumulator operators modeled in `CoreSidra`
+    (`add`, `mul`, `bitAnd`, `bitOr`, `bitXor` and their `*64` variants, which share
+    64-bit `Int64` semantics in `CoreSidra.Semantics`; native 32-bit `Int32`
+    wraparound in `src/core/cpr_accum.sdr` is outside the 64-bit `Lit.int` model). -/
 def IsAssocIntOp : BinOp → Bool
   | .add | .mul | .bitAnd | .bitOr | .bitXor => true
   | .add64 | .mul64 | .bitAnd64 | .bitOr64 | .bitXor64 => true
@@ -865,7 +899,7 @@ theorem isAssocIntOp_noAnd {op : BinOp} (hop : IsAssocIntOp op = true) : op ≠ 
 theorem isAssocIntOp_noOr {op : BinOp} (hop : IsAssocIntOp op = true) : op ≠ .or := by
   intro h; subst h; simp [IsAssocIntOp] at hop
 
-/-- Pure associative 32/64-bit two's-complement integer operation. -/
+/-- Pure associative 64-bit two's-complement integer operation (`Int64`). -/
 def evalIntOpPure : BinOp → Int64 → Int64 → Int64
   | .add, a, b => a + b
   | .add64, a, b => a + b
@@ -1010,10 +1044,10 @@ inductive IsIntAdtListVal (adt : Ident) (op : BinOp) : Expr → List Int64 → P
       IsIntAdtListVal adt op (.makeData adt 1 [.lit (mkIntLit op n), t]) (n :: ns)
 
 theorem IsIntAdtListVal.isAdtList {adt : Ident} {op : BinOp} {xs : Expr} {ns : List Int64}
-    (h : IsIntAdtListVal adt op xs ns) : IsAdtListVal adt xs := by
+    (h : IsIntAdtListVal adt op xs ns) : IsAdtListVal adt (fun _ => True) xs := by
   induction h with
   | nil => exact .nil
-  | cons _ ih => exact .cons (.lit _) rfl ih
+  | cons _ ih => exact .cons trivial (.lit _) rfl ih
 
 private theorem rightRecFold_pure_eval {Δ : AdtEnv} {Φ : FunEnv} {adt fn elemFn : Ident}
     {op : BinOp} (hop : IsAssocIntOp op = true) (base : Int64)
@@ -1026,9 +1060,9 @@ private theorem rightRecFold_pure_eval {Δ : AdtEnv} {Φ : FunEnv} {adt fn elemF
   induction hxs with
   | nil =>
     refine ⟨base, fun σ => ?_⟩
-    refine .trans (.applyDirBeta hRec (fun _ m => by simp at m; subst m; exact IsAdtListVal.nil.isValue) rfl) ?_
+    refine .trans (.applyDirBeta hRec (fun _ m => by simp at m; subst m; exact isAdtNilVal) rfl) ?_
     simp [mkRightRecFoldBody, substMany, zipParams, List.map, List.zip, subst, substArms, substList, patBoundNames]
-    exact .single (.matchHit (env := []) IsAdtListVal.nil.isValue (by simp [matchPat, matchPats]))
+    exact .single (.matchHit (env := []) isAdtNilVal (by simp [matchPat, matchPats]))
   | @cons n t ns htail ih =>
     rcases ih with ⟨rt, hsT⟩
     rcases hElem n with ⟨en, hsEn⟩
@@ -1074,9 +1108,9 @@ private theorem tailAccumFold_eq {Δ : AdtEnv} {Φ : FunEnv} {adt fn fnAcc elemF
       rcases rightRecFold_pure_eval hop base hRec hElem .nil with ⟨rb, hsRb⟩
       have hEqB : rb = base := by
         have hd : Steps Δ Φ (.applyDir fn [.makeData adt 0 []]) [] (.lit (mkIntLit op base)) [] := by
-          refine .trans (.applyDirBeta hRec (fun _ m => by simp at m; subst m; exact IsAdtListVal.nil.isValue) rfl) ?_
+          refine .trans (.applyDirBeta hRec (fun _ m => by simp at m; subst m; exact isAdtNilVal) rfl) ?_
           simp [mkRightRecFoldBody, substMany, zipParams, List.map, List.zip, subst, substArms, substList, patBoundNames]
-          exact .single (.matchHit (env := []) IsAdtListVal.nil.isValue (by simp [matchPat, matchPats]))
+          exact .single (.matchHit (env := []) isAdtNilVal (by simp [matchPat, matchPats]))
         have hdet := (steps_terminal_det (hsRb []) (Or.inl (.lit _)) hd (Or.inl (.lit _))).1
         cases op <;> simp [IsAssocIntOp] at hop <;> simp [mkIntLit] at hdet <;> exact hdet
       subst hEqB
@@ -1086,9 +1120,9 @@ private theorem tailAccumFold_eq {Δ : AdtEnv} {Φ : FunEnv} {adt fn fnAcc elemF
         (.single (.binVal (evalBinOp_mkIntLit hop acc _)))
     · intro σ
       refine .trans (.applyDirBeta hAcc (fun _ m => by
-        simp at m; rcases m with rfl | rfl <;> (first | exact IsAdtListVal.nil.isValue | exact .lit _)) rfl) ?_
+        simp at m; rcases m with rfl | rfl <;> (first | exact isAdtNilVal | exact .lit _)) rfl) ?_
       simp [mkTailAccumFoldBody, substMany, zipParams, List.map, List.zip, subst, substArms, substList, patBoundNames]
-      refine .trans (.matchHit (env := []) IsAdtListVal.nil.isValue (by simp [matchPat, matchPats])) ?_
+      refine .trans (.matchHit (env := []) isAdtNilVal (by simp [matchPat, matchPats])) ?_
       dsimp [substMany, subst]
       exact .single (.binVal (evalBinOp_mkIntLit hop acc base))
   | @cons n t ns htail ih =>
@@ -1164,11 +1198,15 @@ private theorem tailAccumFold_eq {Δ : AdtEnv} {Φ : FunEnv} {adt fn fnAcc elemF
           (fun s => .applyDirArgs (.tail htail.isAdtList.isValue (.head s))) hNewAcc)
         (hsAccIh σ)
 
-/-- **Right-Recursive Associative Tail-Accumulator Equivalence (`accum_right_rec_obsEquiv`)**:
-    For every associative integer/64-bit operator (`+`, `*`, `&`, `|`, `^`) with
-    left identity `acc₀` (`∀ x, evalIntOpPure op acc₀ x = x`) and `PureTotal`
-    element transform `elemFn`, the right-recursive fold `fn(xs)` is `ObsEquiv`
-    to the tail-recursive accumulator loop `fnAcc(xs, acc₀)`. -/
+/-- **Right-Recursive Associative Tail-Accumulator Equivalence (`accum_right_rec_obsEquiv`, modeled after `src/core/cpr_accum.sdr`)**:
+    For every associative 64-bit `Int64` operator (`+`, `*`, `&`, `|`, `^` and
+    `*64` variants in `CoreSidra`) with left identity `acc₀`
+    (`∀ x, evalIntOpPure op acc₀ x = x`) and pure/total element transform
+    `elemFn`, the right-recursive fold `fn(xs)` is `ObsEquiv` to the
+    tail-recursive accumulator loop `fnAcc(xs, acc₀)`.
+    Note: `CoreSidra` models `Lit.int` and `Lit.int64` with 64-bit `Int64`
+    arithmetic; target-level 32-bit `Int32` wrapping (cf. `int32_overflow_counterexample`)
+    is not covered by this theorem. -/
 theorem accum_right_rec_obsEquiv {Δ : AdtEnv} {Φ : FunEnv} {adt fn fnAcc elemFn : Ident}
     {op : BinOp} (hop : IsAssocIntOp op = true) (base acc0 : Int64)
     (hId : ∀ x : Int64, evalIntOpPure op acc0 x = x)
@@ -1902,9 +1940,11 @@ theorem refinement_const_branch_false_obsEquiv {Δ : AdtEnv} {Φ : FunEnv} {c t 
   · intro he
     exact Or.inr (Or.inr ⟨σ, hc σ, he⟩)
 
-/-- **Interval Bounds-Check Elimination (`bce_interval_guard_obsEquiv`, `src/core/bce.sdr`)**:
-    For integer index `i` and length `len` proved in-bounds (`0 ≤ i` and `i < len`),
-    eliminating `(0 <= i) && (i < len)` folds the bounds-check `if_` directly to `body`. -/
+/-- **Model-Level Interval Bounds-Check Folding (`bce_interval_guard_obsEquiv`, modeled after `src/core/bce.sdr`)**:
+    Given explicit proved bounds `0 ≤ i` and `i < len`, folding the guard
+    `if (0 <= i && i < len) then body else fallback` directly to `body`
+    preserves `ObsEquiv`. Note: this models the branch collapse given valid
+    bounds, without verifying `bceIsSafeContainerIndex` dataflow inference. -/
 theorem bce_interval_guard_obsEquiv (Δ : AdtEnv) (Φ : FunEnv) {i len : Int64}
     (hLo : (0 : Int64) ≤ i) (hHi : i < len) (body fallback : Expr) :
     ObsEquiv Δ Φ Φ
@@ -1919,11 +1959,14 @@ theorem bce_interval_guard_obsEquiv (Δ : AdtEnv) (Φ : FunEnv) {i len : Int64}
     simp [evalBinOp, decide_eq_true hHi]
   exact .trans (.binLeft (.binVal h1)) (.trans .binAndTrue (.single (.binVal h2)))
 
-/-- **Guarded Division `Steps` vs `StepUnchecked` Parity (`guarded_div_checked_eq_unchecked`)**:
-    Guarding `a / b` with `if (b != 0) then (a / b) else fallback` guarantees that
-    checked `Steps` and `--verified-opt` `StepsUnchecked` produce identical outcomes
-    for ALL `a b : Int64` (including `b = 0`). -/
-theorem guarded_div_checked_eq_unchecked (Δ : AdtEnv) (Φ : FunEnv) (a b : Int64) (fallback : Expr)
+/-- **Per-Semantics Guarded Division Reduction (`guarded_div_fallback_reduction`)**:
+    For `e = if (b != 0) then (a / b) else fallback`, when `b ≠ 0` both checked
+    `Steps` and `--verified-opt` `StepsUnchecked` evaluate `e` to `a / b`, and
+    when `b = 0` each semantics reduces terminal derivations of `e` to those of
+    `fallback` under that same semantics. (When `fallback` itself does not share
+    cross-semantics parity—for example `1 / 0`—checked vs. unchecked outcomes
+    still differ via `fallback`; see `guarded_div_checked_eq_unchecked`.) -/
+theorem guarded_div_fallback_reduction (Δ : AdtEnv) (Φ : FunEnv) (a b : Int64) (fallback : Expr)
     (σ : Store) :
     let e := Expr.if_ (.bin .neInt (.lit (.int b)) (.lit (.int 0)))
                (.bin .div (.lit (.int a)) (.lit (.int b))) fallback
@@ -1989,6 +2032,65 @@ theorem guarded_div_checked_eq_unchecked (Δ : AdtEnv) (Φ : FunEnv) (a b : Int6
                 | ifStep hc => cases hc
                 | ifFalse => exact hr2
             | binTrap htr => simp [evalBinOp] at htr
+
+/-- **Guarded Division `Steps` vs `StepsUnchecked` Parity (`guarded_div_checked_eq_unchecked`)**:
+    When `fallback` satisfies cross-semantics parity `hFb` (for instance a
+    constant or division-safe fallback), guarding `a / b` with
+    `if (b != 0) then (a / b) else fallback` equates checked `Steps` and
+    `--verified-opt` `StepsUnchecked` for ALL `a b : Int64`. -/
+theorem guarded_div_checked_eq_unchecked (Δ : AdtEnv) (Φ : FunEnv) (a b : Int64) (fallback : Expr)
+    (σ : Store)
+    (hFb : ∀ out σ', IsTerminal out →
+      (Steps Δ Φ fallback σ out σ' ↔ StepsUnchecked Δ Φ fallback σ out σ')) :
+    let e := Expr.if_ (.bin .neInt (.lit (.int b)) (.lit (.int 0)))
+               (.bin .div (.lit (.int a)) (.lit (.int b))) fallback
+    ∀ out σ', IsTerminal out →
+      (Steps Δ Φ e σ out σ' ↔ StepsUnchecked Δ Φ e σ out σ') := by
+  intro e out σ' hout
+  have hRed := guarded_div_fallback_reduction Δ Φ a b fallback σ
+  by_cases hnz : b = 0
+  · obtain ⟨hCh, hUn⟩ := hRed.2 hnz out σ' hout
+    exact (hCh.symm).trans ((hFb out σ' hout).trans hUn)
+  · obtain ⟨hChecked, hUnch⟩ := hRed.1 hnz
+    have hNe : evalBinOpUnchecked .neInt (.int b) (.int 0) = some (.bool true) := by
+      simp [evalBinOpUnchecked, evalBinOp, hnz]
+    have hDiv : evalBinOpUnchecked .div (.int a) (.int b) = some (.int (a / b)) := by
+      simp [evalBinOpUnchecked, evalBinOp, beq_false_of_ne hnz]
+    constructor
+    · intro h
+      rcases steps_terminal_det h hout hChecked (Or.inl (.lit _)) with ⟨rfl, rfl⟩
+      exact hUnch
+    · intro h
+      dsimp only [e] at h hChecked
+      cases h with
+      | refl => rcases hout with hv | ⟨_, htr⟩; cases hv; cases htr
+      | trans hs hr =>
+        cases hs with
+        | ifStep hsc =>
+          cases hsc with
+          | binLeft hsl => cases hsl
+          | binRight _ _ _ hsl => cases hsl
+          | binVal hval =>
+            rw [hNe] at hval; injection hval with hEq; subst hEq
+            cases hr with
+            | refl => rcases hout with hv | ⟨_, htr⟩; cases hv; cases htr
+            | trans hs2 hr2 =>
+              cases hs2 with
+              | ifStep hc => cases hc
+              | ifTrue =>
+                cases hr2 with
+                | refl => rcases hout with hv | ⟨_, htr⟩; cases hv; cases htr
+                | trans hs3 hr3 =>
+                  cases hs3 with
+                  | binLeft hsl => cases hsl
+                  | binRight _ _ _ hsl => cases hsl
+                  | binVal hval2 =>
+                    rw [hDiv] at hval2; injection hval2 with hEq2; subst hEq2
+                    cases hr3 with
+                    | refl => exact hChecked
+                    | trans hs4 _ => cases hs4
+                  | binTrap htr => simp [evalBinOp, beq_false_of_ne hnz] at htr
+          | binTrap htr => simp [evalBinOp] at htr
 
 /-- **Negative Counterexamples (`refinement_zero_in_interval_counterexample`, `bce_oob_index_counterexample`)**:
     If interval `[-1, 1]` includes `0`, `1 / 0` traps under `Steps` vs returning `0`
@@ -2774,13 +2876,15 @@ theorem steps_locRel_forward {Δ : AdtEnv} {Φ : FunEnv} (hΦ : StoreFreeFunEnv 
     rcases ih hsr1 her1 with ⟨rm', σ2', out2, hsr', her', hrest2⟩
     exact ⟨rm', σ2', out2, hsr', her', .trans hs2 hrest2⟩
 
-/-- **Exclusive Local ADT In-Place Reuse / FBIP Soundness (`fbip_exclusive_reuse_sound`, `src/core/reuse.sdr`)**:
-    When a heap ADT cell at `deadLoc < σ.length` has no remaining live references
-    in the rest of the store (`∀ i ≠ deadLoc, ...`) or in the continuation `kBody`
-    (with parameter `"x"`), overwriting `deadLoc` in place via `cellSet (.loc deadLoc) newVal`
-    is bisimular modulo `rm` to allocating fresh `cellNew newVal`, reaching the
-    exact same primitive literal `.lit c` or runtime trap `.trap t` across arbitrary
-    subsequent computation. -/
+/-- **Model-Level Exclusive Local ADT In-Place Reuse / FBIP Soundness (`fbip_exclusive_reuse_sound`, modeled after `src/core/reuse.sdr`)**:
+    Given explicit semantic non-aliasing hypotheses (`deadLoc < σ.length`,
+    `hStoreWf`, `hNewLocs`, `hContLocs`, and `"_" ∉ freeVars kBody`),
+    overwriting `deadLoc` in place via `cellSet (.loc deadLoc) newVal` is
+    bisimilar modulo `rm` to allocating fresh `cellNew newVal`, reaching the
+    exact same primitive literal `.lit c` or runtime trap `.trap t`.
+    Note: this models the semantic reuse equivalence given non-aliasing; it
+    does not prove that `analyzeFnReuse` in `src/core/reuse.sdr` establishes
+    these ownership, escape, and layout preconditions on compiler IR. -/
 theorem fbip_exclusive_reuse_sound {Δ : AdtEnv} {Φ : FunEnv} (hΦ : StoreFreeFunEnv Φ)
     {σ : Store} {deadLoc : Loc} {newVal kBody : Expr}
     (hdl : deadLoc < σ.length)
