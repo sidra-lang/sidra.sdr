@@ -1,0 +1,376 @@
+// Regression & GC stress tests for:
+//   P1-A: Shallow-dispatch HOF specialization (multi-arm Plate-style AST combinators +
+//         cascading listAny/listForEach/listMap/mapOption expansion)
+//   P1-B: Interprocedural no-escape closure stack promotion (including closures capturing
+//         heap Strings/ADTs inside loops and non-specialized HOFs under evacuating GC)
+
+use std.control.{Foldable, any, forEach}
+use std.list.{listMap, listLen, listRev}
+use std.option.{Option, Some, None, mapOption}
+use std.str.{intToStr, strJoin}
+
+data Arm {
+    Arm { aTag: String, aGuard: Option Node, aBody: Node },
+}
+
+// 12-variant AST (> 6 arms) mirroring `Plate TaggedTerm`
+data Node {
+    NInt(Int),
+    NStr(String),
+    NVar(String),
+    NUn(Node),
+    NBin(Node, Node),
+    NIf(Node, Node, Node),
+    NLet(String, Node, Node),
+    NBlock(List Node),
+    NTuple(List Node),
+    NCall(Node, List Node),
+    NWhile(Node, Node),
+    NMatch(Node, List Arm),
+}
+
+// Multi-arm shallow-dispatch HOFs (> 6 arms, forwarding `f` to `any`/`forEach`/`listMap`/`mapOption`
+// and capturing `f` in an inner `Arm` closure).
+def anyChildNode(nd: Node, f: Node -> Bool): Bool = match nd {
+    NUn(a) -> f(a),
+    NBin(a, b) -> f(a) || f(b),
+    NIf(c, t, e) -> f(c) || f(t) || f(e),
+    NLet(_, v, b) -> f(v) || f(b),
+    NBlock(es) -> any(es, f),
+    NTuple(es) -> any(es, f),
+    NCall(fnN, args) -> f(fnN) || any(args, f),
+    NWhile(c, b) -> f(c) || f(b),
+    NMatch(s, arms) ->
+        f(s) || any(arms, (a: Arm) ->
+            (match a.aGuard { Some(g) -> f(g), None -> false }) || f(a.aBody)
+        ),
+    _ -> false,
+}
+
+def eachChildNode(nd: Node, f: Node -> Void): Void = match nd {
+    NUn(a) -> f(a),
+    NBin(a, b) -> { f(a); f(b) },
+    NIf(c, t, e) -> { f(c); f(t); f(e) },
+    NLet(_, v, b) -> { f(v); f(b) },
+    NBlock(es) -> forEach(es, f),
+    NTuple(es) -> forEach(es, f),
+    NCall(fnN, args) -> { f(fnN); forEach(args, f) },
+    NWhile(c, b) -> { f(c); f(b) },
+    NMatch(s, arms) -> {
+        f(s);
+        forEach(arms, (a: Arm) -> {
+            match a.aGuard { Some(g) -> f(g), None -> () };
+            f(a.aBody)
+        })
+    },
+    _ -> (),
+}
+
+def mapChildrenNode(nd: Node, f: Node -> Node): Node = match nd {
+    NUn(a) -> NUn(f(a)),
+    NBin(a, b) -> NBin(f(a), f(b)),
+    NIf(c, t, e) -> NIf(f(c), f(t), f(e)),
+    NLet(nm, v, b) -> NLet(nm, f(v), f(b)),
+    NBlock(es) -> NBlock(listMap(es, f)),
+    NTuple(es) -> NTuple(listMap(es, f)),
+    NCall(fnN, args) -> NCall(f(fnN), listMap(args, f)),
+    NWhile(c, b) -> NWhile(f(c), f(b)),
+    NMatch(s, arms) -> NMatch(f(s), listMap(arms, (a: Arm) ->
+        Arm { aTag: a.aTag, aGuard: mapOption(a.aGuard, f), aBody: f(a.aBody) }
+    )),
+    _ -> nd,
+}
+
+def hasVar(nd: Node, target: String): Bool = match nd {
+    NVar(v) -> v == target,
+    NInt(_) -> false,
+    NStr(_) -> false,
+    NLet(nm, v, b) -> hasVar(v, target) || (nm != target && hasVar(b, target)),
+    _ -> anyChildNode(nd, c -> hasVar(c, target)),
+}
+
+def countInts(nd: Node, out: Cell Int): Void = {
+    match nd {
+        NInt(k) -> out <- @out + k,
+        _ -> (),
+    };
+    eachChildNode(nd, c -> countInts(c, out))
+}
+
+def bumpInts(nd: Node, delta: Int): Node = {
+    let mapped = mapChildrenNode(nd, c -> bumpInts(c, delta));
+    match mapped {
+        NInt(k) -> NInt(k + delta),
+        other -> other,
+    }
+}
+
+// Non-specialized HOF (> 8 captures at call site -> skips P1-A specialization, exercises P1-B stack closure!)
+// Takes a borrowed closure `f` and invokes it across a nested closure passed to `forEach`.
+def applyBorrowedViaNested(xs: List Int, f: Int -> String): Int = {
+    let acc = cell 0;
+    let run = (item: Int) -> {
+        let s = f(item);
+        acc <- @acc + strLen(s)
+    };
+    forEach(xs, run);
+    @acc
+}
+
+// Non-specialized HOF returning a non-scalar String (exercises `TmLet(_, TmApplyDir(...))` Borrowed arg)
+def buildJoinedBorrowed(xs: List Int, f: Int -> String): String = {
+    let parts = listMap(xs, f);
+    "n=" + intToStr(listLen(parts))
+}
+
+// Escaping closure helper (must remain heap-allocated; must NOT be stack-promoted)
+def makeEscapingClosure(prefix: String, base: Int): Int -> String =
+    (x: Int) -> prefix + ":" + intToStr(base + x)
+
+// Short-circuit & side-effect order test on specialized `anyChildNode`
+def checkAnyChildShortCircuit(nd: Node, target: String, visited: Cell (List String)): Bool =
+    anyChildNode(nd, c -> match c {
+        NVar(v) -> {
+            visited <- Cons(v, @visited);
+            v == target
+        },
+        _ -> false,
+    })
+
+// Negative IR test 1: two-level nested closure escaping outer param `f` (must NOT get `nocapture`)
+def nestedEscape(f: Int -> Int, out: Cell (Int -> Int)): Int = {
+    let inner1 = (x: Int) -> {
+        let inner2 = (y: Int) -> f(x + y);
+        out <- inner2;
+        x + 1
+    };
+    inner1(10)
+}
+
+// Negative IR test 2a: callback returning single-ctor ADT containing a closure (must NOT get `nocapture`)
+data FnBox(Int -> Int)
+
+def applyAndStoreFnBox(f: Int -> FnBox, out: Cell FnBox): Void = {
+    let box = f(1);
+    out <- box
+}
+
+// Negative IR test 2b: callback returning generic `Option (Int -> Int)` (must NOT get `nocapture`)
+def applyAndStoreOptFn(f: Int -> Option (Int -> Int), out: Cell (Option (Int -> Int))): Void = {
+    let opt = f(1);
+    out <- opt
+}
+
+// Negative IR test 2c: callback returning recursive ADT containing a closure (must NOT get `nocapture`)
+data RecFn {
+    RfEnd,
+    RfNode(Int -> Int, RecFn),
+}
+
+def applyAndStoreRecFn(f: Int -> RecFn, out: Cell RecFn): Void = {
+    let node = f(1);
+    out <- node
+}
+
+// Negative IR test 3a: loop closure escaping via MutArray `arraySet` (must NOT stack-promote / launder)
+def loopClosureEscapeArray(n: Int): Bool = {
+    let arr: MutArray (Int -> String) = arrayNew(n, (x: Int) -> "init:" + intToStr(x));
+    let i = cell 0;
+    while (@i < n) {
+        let k = @i;
+        let s = "arr-" + intToStr(k);
+        let f = (x: Int) -> s + ":" + intToStr(k + x);
+        arraySet(arr, k, f);
+        i <- k + 1
+    };
+    let ok = cell true;
+    let j = cell 0;
+    while (@j < n) {
+        let k = @j;
+        let fnItem = arrayGet(arr, k);
+        if (fnItem(5) != "arr-" + intToStr(k) + ":" + intToStr(k + 5)) {
+            ok <- false
+        };
+        j <- k + 1
+    };
+    @ok
+}
+
+// Negative IR test 3b: loop closure escaping via a `Returned` identity helper (must NOT stack-promote / launder)
+def idFn(f: Int -> String): Int -> String = f
+
+def loopClosureEscapeReturned(n: Int): Bool = {
+    let saved = cell ((x: Int) -> "init:" + intToStr(x));
+    let collected: Cell (List (Int -> String)) = cell Nil;
+    let i = cell 0;
+    while (@i < n) {
+        let k = @i;
+        let s = "ret-" + intToStr(k);
+        let f = (x: Int) -> s + ":" + intToStr(k + x);
+        let g = idFn(f);
+        saved <- g;
+        collected <- Cons(g, @collected);
+        i <- k + 1
+    };
+    let ok = cell ((@saved)(2) == "ret-" + intToStr(n - 1) + ":" + intToStr(n + 1));
+    let cur = cell @collected;
+    let idx = cell (n - 1);
+    while (true) {
+        match @cur {
+            Nil -> break,
+            Cons(fnItem, rest) -> {
+                let k = @idx;
+                if (fnItem(2) != "ret-" + intToStr(k) + ":" + intToStr(k + 2)) {
+                    ok <- false
+                };
+                idx <- k - 1;
+                cur <- rest
+            },
+        }
+    };
+    @ok
+}
+
+def negativeEscapeAndShortCircuitTests(): Bool = {
+    // 1. Short-circuit & side-effect evaluation order on specialized `anyChildNode`
+    let v1: Cell (List String) = cell Nil;
+    let sc1 = checkAnyChildShortCircuit(NBlock([NVar("a"), NVar("hit"), NVar("c"), NVar("d")]), "hit", v1);
+    let sc1Ok = sc1 && strJoin(listRev(@v1), ",") == "a,hit";
+
+    let matchNd = NMatch(NVar("s0"), [
+        Arm { aTag: "m0", aGuard: Some(NVar("g0")), aBody: NVar("b0") },
+        Arm { aTag: "m1", aGuard: Some(NVar("g1")), aBody: NVar("b1") },
+    ]);
+    let v2: Cell (List String) = cell Nil;
+    let sc2 = checkAnyChildShortCircuit(matchNd, "g0", v2);
+    let sc2Ok = sc2 && strJoin(listRev(@v2), ",") == "s0,g0";
+
+    let v3: Cell (List String) = cell Nil;
+    let sc3 = checkAnyChildShortCircuit(matchNd, "b0", v3);
+    let sc3Ok = sc3 && strJoin(listRev(@v3), ",") == "s0,g0,b0";
+
+    let v4: Cell (List String) = cell Nil;
+    let sc4 = checkAnyChildShortCircuit(NIf(NVar("c"), NVar("t"), NVar("e")), "c", v4);
+    let sc4Ok = sc4 && strJoin(listRev(@v4), ",") == "c";
+
+    // 2. Two-level nested closure escaping outer param
+    let base = 7;
+    let outNested: Cell (Int -> Int) = cell ((z: Int) -> z);
+    let nr = nestedEscape((a: Int) -> a + base, outNested);
+    let nestedOk = nr == 11 && (@outNested)(5) == 22;
+
+    // 3. Callbacks returning closure-bearing ADTs / generic Option (Int -> Int) / recursive ADT
+    let outBox = cell FnBox((z: Int) -> z);
+    let kBox = 4;
+    applyAndStoreFnBox((a: Int) -> FnBox((y: Int) -> a + kBox + y), outBox);
+    let boxOk = match @outBox { FnBox(fn1) -> fn1(10) == 15 };
+
+    let outOpt: Cell (Option (Int -> Int)) = cell None;
+    let kOpt = 6;
+    applyAndStoreOptFn((a: Int) -> Some((y: Int) -> a + kOpt + y), outOpt);
+    let optOk = match @outOpt { Some(fn2) -> fn2(10) == 17, None -> false };
+
+    let outRec: Cell RecFn = cell RfEnd;
+    let kRec = 8;
+    applyAndStoreRecFn((a: Int) -> RfNode((y: Int) -> a + kRec + y, RfEnd), outRec);
+    let recOk = match @outRec { RfNode(fn3, _) -> fn3(10) == 19, RfEnd -> false };
+
+    // 4. Loop closures escaping via MutArray and via Returned identity helper
+    let arrOk = loopClosureEscapeArray(16);
+    let retOk = loopClosureEscapeReturned(16);
+
+    sc1Ok && sc2Ok && sc3Ok && sc4Ok && nestedOk && boxOk && optOk && recOk && arrOk && retOk
+}
+
+def stackClosureGcStress(rounds: Int): Bool = {
+    let total = cell 0;
+    let expected = cell 0;
+    let i = cell 0;
+    while (@i < rounds) {
+        let k = @i;
+        // 9 heap/scalar captures (> 8 -> forces P1-B stack closure instead of P1-A spec!)
+        let s0 = "a" + intToStr(k);
+        let s1 = "b" + intToStr(k + 1);
+        let s2 = "c" + intToStr(k + 2);
+        let s3 = "d" + intToStr(k + 3);
+        let s4 = "e" + intToStr(k + 4);
+        let nd0 = NStr("node-" + intToStr(k));
+        let nd1 = NInt(k);
+        let tagA = k * 3;
+        let tagB = k * 5;
+        // Allocate garbage inside the callback to trigger aggressive Minor + Major evacuating GC
+        let res = applyBorrowedViaNested([1, 2, 3, 4], (x: Int) -> {
+            let tmp = listMap([0, 1, 2, 3, 4, 5], (j: Int) -> "gc-" + intToStr(k + j + x));
+            let ndLen = match nd0 { NStr(st) -> strLen(st), _ -> 0 };
+            let nVal = match nd1 { NInt(v) -> v, _ -> 0 };
+            let _ = listLen(tmp) + ndLen + nVal + tagA + tagB;
+            s0 + s1 + s2 + s3 + s4
+        });
+        let joined = buildJoinedBorrowed([1, 2], (x: Int) -> {
+            let _ = tagA + tagB + x;
+            let _ = nd0;
+            let _ = nd1;
+            s0 + s1 + s2 + s3 + s4
+        });
+        let singleLen = strLen(s0) + strLen(s1) + strLen(s2) + strLen(s3) + strLen(s4);
+        if (joined == "n=2") {
+            total <- @total + res;
+            expected <- @expected + singleLen * 4
+        };
+        i <- k + 1
+    };
+
+    // Verify escaping closures stored in Cell & List survive GC and frame return
+    let saved = cell makeEscapingClosure("init", 0);
+    let fnsRev: Cell (List (Int -> String)) = cell Nil;
+    let j = cell 0;
+    while (@j < 16) {
+        let idx = @j;
+        let lbl = "esc-" + intToStr(idx);
+        let fnVal = makeEscapingClosure(lbl, idx * 10);
+        saved <- fnVal;
+        fnsRev <- Cons(fnVal, @fnsRev);
+        j <- idx + 1
+    };
+    let escOk = cell ((@saved)(7) == "esc-15:157");
+    let checkIdx = cell 15;
+    forEach(@fnsRev, (fnItem: Int -> String) -> {
+        let ci = @checkIdx;
+        if (fnItem(3) != "esc-" + intToStr(ci) + ":" + intToStr(ci * 10 + 3)) {
+            escOk <- false
+        };
+        checkIdx <- ci - 1
+    });
+    @total == @expected && @total > 0 && @escOk
+}
+
+def main(): Void = {
+    let ast = NMatch(
+        NCall(NVar("fn"), [NInt(1), NBin(NInt(2), NVar("target"))]),
+        [
+            Arm {
+                aTag: "a0",
+                aGuard: Some(NIf(NVar("g"), NInt(3), NInt(4))),
+                aBody: NLet("shadow", NInt(5), NBlock([NTuple([NInt(6), NVar("shadow")]), NWhile(NInt(7), NUn(NInt(8)))])),
+            },
+            Arm {
+                aTag: "a1",
+                aGuard: None,
+                aBody: NLet("target", NInt(9), NVar("target")),
+            },
+        ]
+    );
+    let foundTarget = hasVar(ast, "target");
+    let foundGuard = hasVar(ast, "g");
+    let foundShadowOnly = hasVar(NLet("target", NInt(1), NVar("target")), "target");
+    let sum0 = cell 0;
+    countInts(ast, sum0);
+    let bumped = bumpInts(ast, 10);
+    let sum1 = cell 0;
+    countInts(bumped, sum1);
+    let gcOk = stackClosureGcStress(80);
+    let negOk = negativeEscapeAndShortCircuitTests();
+    // 9 NInt leaves: 1+2+3+4+5+6+7+8+9 = 45; bumped by +10 each => 45 + 90 = 135
+    let ok = foundTarget && foundGuard && !foundShadowOnly && @sum0 == 45 && @sum1 == 135 && gcOk && negOk;
+    printLn(if (ok) "PLATE_ZERO_COST_OK" else "PLATE_ZERO_COST_BAD")
+}

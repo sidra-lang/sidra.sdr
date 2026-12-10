@@ -34205,5 +34205,94 @@ assert_eq "wave4_net_ptr_offset_and_fs_dir_err" "DIR_ERR|WR_OK:PEEK_OK:RECV_OK" 
 echo "PASS [wave4_net_ptr_offset_and_fs_dir_err]: sys.net ptrOffset loopback & sys.fs.readFile error handling verified"
 PASS=$((PASS + 1))
 
+# 101. P0 + P1: termMentionsFreeVar shadowing, shallow-dispatch HOF specialization, and no-escape stack closures
+T101_DIR="$TMP_DIR/t101_plate_zero_cost"
+mkdir -p "$T101_DIR"
+"$SIDRA_BIN" check --no-cache --src-root src --pkg "parsec=$PARSEC_PKG_SRC" tests/term_mentions_free_var.sdr > "$T101_DIR/tmfv_check.out" 2>&1
+if grep -q "warning\[" "$T101_DIR/tmfv_check.out"; then
+    echo "FAIL [plate_zero_cost_tmfv_check]: unexpected warnings: $(cat "$T101_DIR/tmfv_check.out")" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --runtime "$SIDRA_RUNTIME" -O2 -o "$T101_DIR/tmfv$EXE_EXT" tests/term_mentions_free_var.sdr
+assert_eq "p0_term_mentions_free_var" "TERM_MENTIONS_FREE_VAR_OK" "$("$T101_DIR/tmfv$EXE_EXT")"
+
+"$SIDRA_BIN" check --no-cache tests/plate_zero_cost.sdr > "$T101_DIR/pzc_check.out" 2>&1
+if grep -q "warning\[" "$T101_DIR/pzc_check.out"; then
+    echo "FAIL [plate_zero_cost_check]: unexpected warnings: $(cat "$T101_DIR/pzc_check.out")" >&2
+    exit 1
+fi
+SIDRA_HOF_STATS=1 "$SIDRA_BIN" -O2 -e tests/plate_zero_cost.sdr -o "$T101_DIR/pzc.ll" 2> "$T101_DIR/pzc_hof.err"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/plate_zero_cost.sdr -o "$T101_DIR/pzc_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" tests/plate_zero_cost.sdr -o "$T101_DIR/pzc_dev$EXE_EXT"
+assert_eq "p1_plate_zero_cost_o2_gc_evac" "PLATE_ZERO_COST_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T101_DIR/pzc_o2$EXE_EXT")"
+assert_eq "p1_plate_zero_cost_dev_gc_evac" "PLATE_ZERO_COST_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T101_DIR/pzc_dev$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" -O2 --target js tests/plate_zero_cost.sdr -o "$T101_DIR/pzc_js.mjs"
+    assert_eq "p1_plate_zero_cost_js" "PLATE_ZERO_COST_OK" "$(node "$T101_DIR/pzc_js.mjs")"
+    "$SIDRA_BIN" -O2 --target wasm-gc tests/plate_zero_cost.sdr -o "$T101_DIR/pzc_wgc.wasm"
+    assert_eq "p1_plate_zero_cost_wasmgc" "PLATE_ZERO_COST_OK" "$(node "$T101_DIR/pzc_wgc.mjs")"
+fi
+cat > "$T101_DIR/foreign_escape.sdr" << 'EOF'
+use sys.ffi.foreignAlloc
+
+def applyAndStoreForeign(f: Int -> ForeignPtr, out: Cell ForeignPtr): Void = {
+    let fp = f(16);
+    out <- fp
+}
+
+def main(): Void = {
+    let out = cell foreignAlloc(8);
+    applyAndStoreForeign((sz: Int) -> foreignAlloc(sz), out);
+    let _ = @out;
+    printLn("FOREIGN_ESCAPE_OK")
+}
+EOF
+"$SIDRA_BIN" check --no-cache "$T101_DIR/foreign_escape.sdr" > "$T101_DIR/fesc_check.out" 2>&1
+if grep -q "warning\[" "$T101_DIR/fesc_check.out"; then
+    echo "FAIL [plate_zero_cost_foreign_check]: unexpected warnings: $(cat "$T101_DIR/fesc_check.out")" >&2
+    exit 1
+fi
+"$SIDRA_BIN" -O2 -e "$T101_DIR/foreign_escape.sdr" -o "$T101_DIR/foreign_escape.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T101_DIR/foreign_escape.sdr" -o "$T101_DIR/foreign_escape$EXE_EXT"
+assert_eq "p1_foreign_ptr_escape_native" "FOREIGN_ESCAPE_OK" "$("$T101_DIR/foreign_escape$EXE_EXT")"
+"$PYTHON" - "$T101_DIR/pzc.ll" "$T101_DIR/pzc_hof.err" "$T101_DIR/foreign_escape.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+stats = open(sys.argv[2], encoding="utf-8").read()
+f_ir = open(sys.argv[3], encoding="utf-8").read()
+m_ds = re.search(r"dispatch_spec=(\d+)", stats)
+assert m_ds and int(m_ds.group(1)) >= 3, f"expected dispatch_spec>=3, got: {stats!r}"
+for spec_prefix in ["anyChildNode$spec$", "eachChildNode$spec$", "mapChildrenNode$spec$"]:
+    assert spec_prefix in ir, f"missing specialized shallow-dispatch HOF {spec_prefix}"
+for fn in ["hasVar", "countInts", "checkAnyChildShortCircuit"]:
+    m = re.search(rf"define [^\n]*@{fn}\([^\n]*\n(.*?)\n\}}", ir, re.S)
+    assert m, f"missing {fn}"
+    assert "$spec$" in m.group(1), f"{fn} should call specialized Plate HOF"
+    if fn in ("hasVar", "countInts"):
+        assert "tlab_alloc" not in m.group(1), f"{fn} should allocate 0 heap closures after specialization"
+for fn in ["applyBorrowedViaNested", "buildJoinedBorrowed"]:
+    m = re.search(rf"define [^\n]*@{fn}\(([^\n]*)\)", ir)
+    assert m and "nocapture" in m.group(1), f"{fn} should infer nocapture on borrowed closure param"
+m_stress = re.search(r"define [^\n]*@stackClosureGcStress\([^\n]*\n(.*?)\n\}", ir, re.S)
+assert m_stress and "launder.invariant.group" in m_stress.group(1), "stackClosureGcStress should stack-promote non-escaping loop closures"
+# Negative IR assertions: escaping / closure-or-opaque-returning callbacks must NOT get nocapture on param 0
+for fn in ["nestedEscape", "applyAndStoreFnBox", "applyAndStoreOptFn", "applyAndStoreRecFn"]:
+    m = re.search(rf"define [^\n]*@{fn}\(([^\n]*)\)", ir)
+    assert m, f"missing {fn}"
+    first_param = m.group(1).split(",")[0]
+    assert "nocapture" not in first_param, f"{fn} param 0 must NOT be nocapture: {first_param!r}"
+m_f = re.search(r"define [^\n]*@applyAndStoreForeign\(([^\n]*)\)", f_ir)
+assert m_f, "missing applyAndStoreForeign"
+first_f_param = m_f.group(1).split(",")[0]
+assert "nocapture" not in first_f_param, f"applyAndStoreForeign param 0 must NOT be nocapture: {first_f_param!r}"
+# Negative IR assertions: loop closures escaping via MutArray or Returned helper must NOT be stack-promoted
+for fn in ["loopClosureEscapeArray", "loopClosureEscapeReturned"]:
+    m = re.search(rf"define [^\n]*@{fn}\([^\n]*\n(.*?)\n\}}", ir, re.S)
+    assert m, f"missing {fn}"
+    assert "launder.invariant.group" not in m.group(1), f"{fn} must NOT stack-promote escaping loop closures"
+PYEOF
+echo "PASS [p0_p1_plate_zero_cost]: termMentionsFreeVar shadowing, shallow-dispatch HOF specialization, and no-escape stack closure GC safety verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

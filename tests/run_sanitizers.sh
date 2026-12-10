@@ -191,10 +191,33 @@ def main(): Void = {
     let trmcAppended = listAppend(trmcFiltered, [1001, 1002]);
     let trmcOk = listLen(trmcMapped) == 1000 && listLen(trmcAppended) == 502;
 
+    // Stack-promoted non-escaping closure capturing heap Strings/Trees under forced Major GC
+    let clsGcAcc = cell 0;
+    let ci = cell 0;
+    while (@ci < 40) {
+        let k = @ci;
+        let s0 = "sc0-" + intToStr(k);
+        let s1 = "sc1-" + intToStr(k + 1);
+        let s2 = "sc2-" + intToStr(k + 2);
+        let s3 = "sc3-" + intToStr(k + 3);
+        let s4 = "sc4-" + intToStr(k + 4);
+        let s5 = "sc5-" + intToStr(k + 5);
+        let s6 = "sc6-" + intToStr(k + 6);
+        let tr = buildTree(3, k);
+        let n0 = k + 7;
+        let parts = listMap([1, 2, 3], (m: Int) -> {
+            if (m == 2 && k % 4 == 0) gcCollectMajor();
+            let _ = n0 + treeLen(tr);
+            s0 + s1 + s2 + s3 + s4 + s5 + s6
+        });
+        clsGcAcc <- @clsGcAcc + listLen(parts);
+        ci <- k + 1
+    };
+
     let (cVec, cLbl) = @simdCell;
     let ok = treeLen(@oldCell) > 40 && treeLen(@gBootTree) > 60
              && tailStr == "item-119" && simdOk && extract(cVec, 7) == ((119 & 63) + 2) && cLbl == "cell-119"
-             && @acc > 10000 && trmcOk;
+             && @acc > 10000 && trmcOk && @clsGcAcc == 120;
     printLn(if (ok) "ASAN_HEAP_OK" else "ASAN_HEAP_BAD")
 }
 EOF
