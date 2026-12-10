@@ -8,7 +8,7 @@ use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRe
 use std.str.{strContains, strStartsWith, parseInt}
 use std.conc.{Task, spawn, waitAll, numCpu, chanUnbounded, chanSend, chanRecv, chanClose}
 use sys.env.getEnv
-use sys.gc.{pin as gcPin, unpin as gcUnpin}
+use sys.gc.{pin, unpin}
 use builtins.{isCFnPtrTypedIntrinsic, isFreestandingMode}
 use ast.{
     MkSpan, Type, TyVoid, TyArr,
@@ -27,7 +27,8 @@ use infer.unify.{ParConceptSnap, ParInstanceSnap}
 use core.ir.{ClosureSpec, TaggedTerm, MkTerm, TmLit, TmVar, TmGlobalVar, TmLet, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode}
 use core.{
     ContractKeep, ContractErase, ContractCheck, parseContractMode,
-    CoreProgram, FunDef, MkFunDef, GlobalValDef, ExternDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkGlobalValDef, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures, intrinsicSendClosureArg
+    CoreProgram, FunDef, MkFunDef, GlobalValDef, ExternDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkGlobalValDef, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures, intrinsicSendClosureArg,
+    findNonSendGlobalVisit, collectLocalClosuresInTerm, resolveClosureSpecArg
 }
 use core.ir.{Instantiation, isTypeConcrete, defaultPhantomType, sanitizePhantomTerm}
 use core.mono.{rewriteCallsInTermBound, sanitizeVarDecls}
@@ -140,6 +141,59 @@ def pruneDeadOptimizedFns(
     liveNames
 }
 
+def runCoreOptPasses(
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    externs: Map String ExternDef,
+    cExports: List (String, String),
+    ctors: List (String, Int),
+    adtReg: Map String AdtInfo,
+    ctorMap: Map String (String, VariantInfo),
+    verifiedFns: Map String Bool,
+    liftedFns: Map String Bool,
+    skipFns: Map String Bool,
+    nextBinderId: Cell Int,
+    compactOpt: Bool,
+    inlineAfterAccum: Bool
+): (List String, List GlobalValDef, Int) = {
+    let (nsFus, gFus) = fuseCoreStreams(
+        fns, fnNames, globals, externs, cExports, adtReg, skipFns, nextBinderId
+    );
+    let cprOut = optimizeCoreCpr(
+        fns, nsFus, gFus, externs, cExports, ctors, adtReg, verifiedFns, skipFns, nextBinderId
+    );
+    let (nsComb, gComb) =
+        if (compactOpt) optimizeCoreCombinatorsMode(fns, cprOut.cprNames, cprOut.cprGlobals, externs, ctorMap, cExports, skipFns, nextBinderId, true)
+        else optimizeCoreCombinators(fns, cprOut.cprNames, cprOut.cprGlobals, externs, ctorMap, cExports, skipFns, nextBinderId);
+    if (!compactOpt) {
+        foldSmallMutualRecSccs(
+            fns, nsComb, gComb, externs, cExports, ctors, verifiedFns, skipFns, nextBinderId
+        )
+    };
+    let strLitPure = strLitMatchIsPure(fns, externs, cExports);
+    let nsAcc = optimizeCoreAccum(
+        fns, nsComb, externs, cExports, ctors, adtReg, verifiedFns, skipFns, nextBinderId,
+        cprOut.cprSplitCount, cprOut.cprElidedCount, strLitPure
+    );
+    let gPostAcc =
+        if (inlineAfterAccum && !compactOpt) inlineTinyLeafFns(fns, nsAcc, gComb, externs, nextBinderId)
+        else gComb;
+    let gLicm = optimizePureLicmAndCse(
+        fns, nsAcc, gPostAcc, externs, adtReg, strLitPure, nextBinderId
+    );
+    let (gCtfe, ctfeFolded) = optimizeCoreCtfe(
+        fns, nsAcc, gLicm, externs, adtReg, strLitPure
+    );
+    let nsLive = pruneDeadOptimizedFns(
+        fns, nsAcc, gCtfe, cExports, ctors, verifiedFns, liftedFns
+    );
+    let gFinal = compileMatchTreesInProgram(
+        fns, nsLive, gCtfe, adtReg, nextBinderId, strLitPure
+    );
+    (nsLive, gFinal, ctfeFolded)
+}
+
 pub def prepareVerifiedOptCore(
     prog: CoreProgram,
     safeFns: Map String Bool,
@@ -156,7 +210,7 @@ pub def prepareVerifiedOptCore(
         gvTy: gv.gvTy,
         gvInit: eraseContractsTerm(gv.gvInit, false, prog.coreFns, prog.coreExterns),
     });
-    let (finalNames, finalGlobs, finalEscape) =
+    let (finalNames, finalGlobs, finalEscape, finalCtfeFolded) =
         if (enableInline) {
             // Restrict leaf inlining into `safeFns` callers: only inline leaves that are also
             // in `safeFns` or contain no checked div/rem/array operations.
@@ -202,40 +256,14 @@ pub def prepareVerifiedOptCore(
                     None -> (),
                 }
             });
-            let (nsFus, sdrFus) = fuseCoreStreams(
-                fns2, prog.coreFnNames, @curGlobals, prog.coreExterns, prog.coreCExports, prog.coreAdtReg, safeFns, nextBinderId
+            let (nsOpt, sdrOpt2, voptCtfeFolded) = runCoreOptPasses(
+                fns2, prog.coreFnNames, @curGlobals, prog.coreExterns,
+                prog.coreCExports, prog.coreCtors, prog.coreAdtReg, voptCtorMap,
+                prog.coreVerifiedFns, prog.coreLiftedFns, safeFns, nextBinderId, false, false
             );
-            let cprOut = optimizeCoreCpr(
-                fns2, nsFus, sdrFus, prog.coreExterns,
-                prog.coreCExports, prog.coreCtors, prog.coreAdtReg, prog.coreVerifiedFns, safeFns, nextBinderId
-            );
-            let (nsOpt0, sdrOpt) = optimizeCoreCombinators(
-                fns2, cprOut.cprNames, cprOut.cprGlobals, prog.coreExterns,
-                voptCtorMap, prog.coreCExports, safeFns, nextBinderId
-            );
-            foldSmallMutualRecSccs(
-                fns2, nsOpt0, sdrOpt, prog.coreExterns,
-                prog.coreCExports, prog.coreCtors, prog.coreVerifiedFns, safeFns, nextBinderId
-            );
-            let strLitPure = strLitMatchIsPure(fns2, prog.coreExterns, prog.coreCExports);
-            let nsAcc = optimizeCoreAccum(
-                fns2, nsOpt0, prog.coreExterns,
-                prog.coreCExports, prog.coreCtors, prog.coreAdtReg, prog.coreVerifiedFns, safeFns, nextBinderId,
-                cprOut.cprSplitCount, cprOut.cprElidedCount, strLitPure
-            );
-            let sdrOptLicm = optimizePureLicmAndCse(
-                fns2, nsAcc, sdrOpt, prog.coreExterns, prog.coreAdtReg, strLitPure, nextBinderId
-            );
-            let sdrOptCtfe = optimizeCoreCtfe(
-                fns2, nsAcc, sdrOptLicm, prog.coreExterns, prog.coreAdtReg, strLitPure
-            );
-            let nsOpt = pruneDeadOptimizedFns(
-                fns2, nsAcc, sdrOptCtfe, prog.coreCExports, prog.coreCtors, prog.coreVerifiedFns, prog.coreLiftedFns
-            );
-            let sdrOpt2 = compileMatchTreesInProgram(fns2, nsOpt, sdrOptCtfe, prog.coreAdtReg, nextBinderId, strLitPure);
             let escOpt = runEscapeAnalysis(fns2, nsOpt, prog.coreExterns, prog.coreAdtReg, adtVec);
-            (nsOpt, sdrOpt2, escOpt)
-        } else (prog.coreFnNames, globs2, prog.coreEscape);
+            (nsOpt, sdrOpt2, escOpt, voptCtfeFolded)
+        } else (prog.coreFnNames, globs2, prog.coreEscape, prog.coreCtfeFolded);
     MkCoreProgram {
         coreFns: fns2,
         coreFnNames: finalNames,
@@ -252,6 +280,7 @@ pub def prepareVerifiedOptCore(
         coreLiftedFns: prog.coreLiftedFns,
         coreUnseededPolyFns: prog.coreUnseededPolyFns,
         coreAliasTys: prog.coreAliasTys,
+        coreCtfeFolded: finalCtfeFolded,
     }
 }
 
@@ -627,7 +656,7 @@ def parLowerTopForms(ctx: KCtx, tasks: List ParLowerTask, maxJobs: Int): Void = 
                 }
             }
         });
-        let tp = gcPin(t);
+        let tp = pin(t);
         pinsRev <- Cons(tp, @pinsRev);
         workerTasksRev <- Cons(t, @workerTasksRev);
         wi <- @wi + 1
@@ -644,7 +673,7 @@ def parLowerTopForms(ctx: KCtx, tasks: List ParLowerTask, maxJobs: Int): Void = 
         }
     };
     let _ = waitAll(listRev(@workerTasksRev));
-    forEach(@pinsRev, p -> gcUnpin(p));
+    forEach(@pinsRev, p -> unpin(p));
     chanClose(resCh);
     let i = cell 0;
     while (@i < nTasks) {
@@ -903,56 +932,25 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: Int, runInline: Bool, comp
             coreLiftedFns: mapNew(),
             coreUnseededPolyFns: Nil,
             coreAliasTys: Nil,
+            coreCtfeFolded: 0,
         })
     } else {
                             let cExportList = pre.lpoCExports;
                             let ctorList = pre.lpoCtors;
-                            let (concreteNames, concreteGlobals) =
+                            let (concreteNames, concreteGlobals, coreCtfeFolded) =
                                 if (runInline && match parsedContractMode { ContractKeep -> false, _ -> true }) {
                                     let nextBinderId = cell 0;
                                     let emptySkip: Map String Bool = mapNew();
                                     let g2 =
                                         if (compactOpt) concreteGlobals1
                                         else inlineTinyLeafFns(concreteFns, concreteNames1, concreteGlobals1, ctx.kExterns, nextBinderId);
-                                    let (nsFus, gFus) = fuseCoreStreams(
-                                        concreteFns, concreteNames1, g2, ctx.kExterns, cExportList, inf.adtReg, emptySkip, nextBinderId
-                                    );
-                                    let cprOut = optimizeCoreCpr(
-                                        concreteFns, nsFus, gFus, ctx.kExterns,
-                                        cExportList, ctorList, inf.adtReg, ctx.kVerifiedFns, emptySkip, nextBinderId
-                                    );
-                                    let (ns3, g3) = optimizeCoreCombinatorsMode(
-                                        concreteFns, cprOut.cprNames, cprOut.cprGlobals, ctx.kExterns, ctorMap, cExportList, emptySkip, nextBinderId, compactOpt
-                                    );
-                                    if (!compactOpt) {
-                                        foldSmallMutualRecSccs(
-                                            concreteFns, ns3, g3, ctx.kExterns,
-                                            cExportList, ctorList, ctx.kVerifiedFns, emptySkip, nextBinderId
-                                        )
-                                    };
-                                    let strLitPure = strLitMatchIsPure(concreteFns, ctx.kExterns, cExportList);
-                                    let nsAcc = optimizeCoreAccum(
-                                        concreteFns, ns3, ctx.kExterns,
-                                        cExportList, ctorList, inf.adtReg, ctx.kVerifiedFns, emptySkip, nextBinderId,
-                                        cprOut.cprSplitCount, cprOut.cprElidedCount, strLitPure
-                                    );
-                                    let g4 =
-                                        if (compactOpt) g3
-                                        else inlineTinyLeafFns(concreteFns, nsAcc, g3, ctx.kExterns, nextBinderId);
-                                    let g4Licm = optimizePureLicmAndCse(
-                                        concreteFns, nsAcc, g4, ctx.kExterns, inf.adtReg, strLitPure, nextBinderId
-                                    );
-                                    let g4Ctfe = optimizeCoreCtfe(
-                                        concreteFns, nsAcc, g4Licm, ctx.kExterns, inf.adtReg, strLitPure
-                                    );
-                                    let nsLive = pruneDeadOptimizedFns(
-                                        concreteFns, nsAcc, g4Ctfe, cExportList, ctorList, ctx.kVerifiedFns, ctx.kLiftedFnSet
-                                    );
-                                    let g5 = compileMatchTreesInProgram(
-                                        concreteFns, nsLive, g4Ctfe, inf.adtReg, nextBinderId, strLitPure
-                                    );
-                                    (nsLive, g5)
-                                } else (concreteNames1, concreteGlobals1);
+                                    runCoreOptPasses(
+                                        concreteFns, concreteNames1, g2, ctx.kExterns,
+                                        cExportList, ctorList, inf.adtReg, ctorMap,
+                                        ctx.kVerifiedFns, ctx.kLiftedFnSet, emptySkip, nextBinderId,
+                                        compactOpt, true
+                                    )
+                                } else (concreteNames1, concreteGlobals1, 0);
                             if (!runInline) {
                                 let lookupConcreteFn = (fnm: String) -> mapGet(concreteFns, fnm);
                                 match parsedContractMode {
@@ -1039,6 +1037,7 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: Int, runInline: Bool, comp
                                 coreLiftedFns: ctx.kLiftedFnSet,
                                 coreUnseededPolyFns: listRev(@ctx.kUnseededPolyRev),
                                 coreAliasTys: pre.lpoAliasTys,
+                                coreCtfeFolded: coreCtfeFolded,
                             })
                             }
 }
@@ -1217,39 +1216,6 @@ pub data DirtyConcCheckResult {
     DirtyConcFallback,
 }
 
-def ccCollectLocalClosures(tm: TaggedTerm, closures: Map String ClosureSpec, aliases: Map String String): Void = {
-    match tm.tnode {
-        TmMakeCls(vd, cls, _) -> mapInsert(closures, vd.vname, cls),
-        TmLet(vd, val, _) -> match val.tnode {
-            TmVar(rhs) -> mapInsert(aliases, vd.vname, rhs),
-            _ -> (),
-        },
-        _ -> (),
-    };
-    eachChild(tm, c -> ccCollectLocalClosures(c, closures, aliases))
-}
-
-def ccResolveAliasName(id: String, aliases: Map String String, hops: Int): String =
-    if (hops > 32) id
-    else match mapGet(aliases, id) {
-        Some(next) -> if (next == id) id else ccResolveAliasName(next, aliases, hops + 1),
-        None -> id,
-    }
-
-def ccResolveClosureSpecArg(tm: TaggedTerm, closures: Map String ClosureSpec, aliases: Map String String): Option ClosureSpec = match tm.tnode {
-    TmMakeCls(vd, cls, body) -> match body.tnode {
-        TmVar(retId) -> if (retId == vd.vname) Some(cls) else ccResolveClosureSpecArg(body, closures, aliases),
-        _ -> ccResolveClosureSpecArg(body, closures, aliases),
-    },
-    TmLet(_, _, body) -> ccResolveClosureSpecArg(body, closures, aliases),
-    TmBlock(es) -> match listRev(es) {
-        Cons(last, _) -> ccResolveClosureSpecArg(last, closures, aliases),
-        Nil -> None,
-    },
-    TmVar(id) -> mapGet(closures, ccResolveAliasName(id, aliases, 0)),
-    _ -> None,
-}
-
 def ccCollectSpawnEntriesInTerm(
     tm: TaggedTerm,
     closures: Map String ClosureSpec,
@@ -1260,7 +1226,7 @@ def ccCollectSpawnEntriesInTerm(
     match tm.tnode {
         TmApplyDir(vd, args) -> match intrinsicSendClosureArg(vd.vname) {
             Some(argIdx) -> match lookup(args, argIdx) {
-                Some(argTm) -> match ccResolveClosureSpecArg(argTm, closures, aliases) {
+                Some(argTm) -> match resolveClosureSpecArg(argTm, closures, aliases) {
                     Some(cls) -> outRev <- Cons(cls.clsEntry, @outRev),
                     None -> (),
                 },
@@ -1292,45 +1258,6 @@ def ccCollectDirectTermRefs(
         _ -> (),
     };
     eachChild(tm, c -> ccCollectDirectTermRefs(c, nonSendGlobals, conceptMethods, directGlobs, directConcept, calleesRev))
-}
-
-def ccFindFirstNonSendGlobal(
-    tm: TaggedTerm,
-    fns: Map String FunDef,
-    globalTys: Map String Type,
-    adtReg: Map String AdtInfo,
-    visitedFns: Map String Bool,
-    found: Cell (Option (String, String))
-): Bool = match tm.tnode {
-    TmGlobalVar(gn) -> match mapGet(globalTys, gn) {
-        Some(gty) ->
-            if (!isConcreteTypeSend(adtReg, gty)) {
-                found <- Some((gn, typeToString(gty)));
-                true
-            } else false,
-        None -> false,
-    },
-    TmApplyDir(vd, args) ->
-        any(args, a -> ccFindFirstNonSendGlobal(a, fns, globalTys, adtReg, visitedFns, found))
-        || if (!mapContains(visitedFns, vd.vname)) {
-            mapInsert(visitedFns, vd.vname, true);
-            match mapGet(fns, vd.vname) {
-                Some(fd) -> ccFindFirstNonSendGlobal(fd.fnBody, fns, globalTys, adtReg, visitedFns, found),
-                None -> false,
-            }
-        } else false,
-    TmMakeCls(_, cls, body) -> {
-        let inCls =
-            if (!mapContains(visitedFns, cls.clsEntry)) {
-                mapInsert(visitedFns, cls.clsEntry, true);
-                match mapGet(fns, cls.clsEntry) {
-                    Some(fd) -> ccFindFirstNonSendGlobal(fd.fnBody, fns, globalTys, adtReg, visitedFns, found),
-                    None -> false,
-                }
-            } else false;
-        inCls || ccFindFirstNonSendGlobal(body, fns, globalTys, adtReg, visitedFns, found)
-    },
-    _ -> anyChild(tm, c -> ccFindFirstNonSendGlobal(c, fns, globalTys, adtReg, visitedFns, found)),
 }
 
 def computeConcCheckSummary(
@@ -1422,9 +1349,9 @@ def computeConcCheckSummary(
         forEach(mapGet(concreteFns, fnm), (fd: FunDef) -> {
             let vis: Map String Bool = mapNew();
             mapInsert(vis, fnm, true);
-            let found: Cell (Option (String, String)) = cell None;
-            let _ = ccFindFirstNonSendGlobal(fd.fnBody, concreteFns, globalTys, adtReg, vis, found);
-            forEach(@found, ((gn, gtyStr)) -> nsFnsRev <- Cons((fnm, gn, gtyStr), @nsFnsRev))
+            let found: Cell (Option (String, Type)) = cell None;
+            let _ = findNonSendGlobalVisit(fd.fnBody, concreteFns, globalTys, adtReg, vis, found);
+            forEach(@found, ((gn, gty)) -> nsFnsRev <- Cons((fnm, gn, typeToString(gty)), @nsFnsRev))
         })
     });
 
@@ -1443,7 +1370,7 @@ def computeConcCheckSummary(
     forEach(concreteNames, fnm -> forEach(mapGet(concreteFns, fnm), (fd: FunDef) -> {
         let closures: Map String ClosureSpec = mapNew();
         let aliases: Map String String = mapNew();
-        ccCollectLocalClosures(fd.fnBody, closures, aliases);
+        collectLocalClosuresInTerm(fd.fnBody, closures, aliases);
         let entriesRev = cell Nil;
         ccCollectSpawnEntriesInTerm(fd.fnBody, closures, aliases, entriesRev);
         forEach(@entriesRev, ent -> markConc(ent))
@@ -1671,7 +1598,7 @@ def dirtyConcCallsWalk(
     else match tm.tnode {
         TmApplyDir(vd, args) -> match intrinsicSendClosureArg(vd.vname) {
             Some(argIdx) -> match lookup(args, argIdx) {
-                Some(argTm) -> match ccResolveClosureSpecArg(argTm, closures, aliases) {
+                Some(argTm) -> match resolveClosureSpecArg(argTm, closures, aliases) {
                     Some(cls) -> match mapGet(concreteFns, cls.clsEntry) {
                         None -> false,
                         Some(clsFn) -> {
@@ -2044,7 +1971,7 @@ pub def lowerDirtyDefsForConcCheck(
                                                 Some(fd) -> {
                                                     let closures: Map String ClosureSpec = mapNew();
                                                     let aliases: Map String String = mapNew();
-                                                    ccCollectLocalClosures(fd.fnBody, closures, aliases);
+                                                    collectLocalClosuresInTerm(fd.fnBody, closures, aliases);
                                                     dirtyConcCallsWalk(
                                                         fd.fnBody, closures, aliases, concreteFns, dirtyConcFnSet,
                                                         allGlobalTys, inf.adtReg, ctx.kExterns, ctx.kOrigFnNames,
@@ -2121,7 +2048,7 @@ pub def lowerDirtyDefsForConcCheck(
                                                             };
                                                             let closures: Map String ClosureSpec = mapNew();
                                                             let aliases: Map String String = mapNew();
-                                                            ccCollectLocalClosures(fd.fnBody, closures, aliases);
+                                                            collectLocalClosuresInTerm(fd.fnBody, closures, aliases);
                                                             let entriesRev = cell Nil;
                                                             ccCollectSpawnEntriesInTerm(fd.fnBody, closures, aliases, entriesRev);
                                                             forEach(@entriesRev, ent -> markDirtyConc(ent));

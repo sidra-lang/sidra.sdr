@@ -16,9 +16,17 @@ use fast_hash.{
     FastHash, fhNew, fhUpdateByte, fhUpdateBool, fhUpdateInt, fhUpdateStr, fhFinishHex,
     fastHash128Hex, fastHash128PairHex, normalizePathForCacheKey
 }
-use sys.fs.{readFile, writeFile, removeFile, mkdirAll, fileExists, fileSize, renameFile}
-use pkg.currentPid
-use std.path.{pathDirname, pathJoin}
+use cache_bin.{
+    CacheWriter, CacheReader, newCacheWriterWithFids, newCacheReaderRaw, openCachePoolReaderWithFids,
+    cwFinishStrPoolPayload, splitCacheHeaderAndBody,
+    putUvarintBytes, putTag, putBool, putUvarint, putI64, putSym, putList, putOpt, putSpan,
+    putType, putScheme, putVarDecl, putLit, binOpCode, unOpCode, putPattern,
+    chargeNode, enterDepth, leaveDepth, getByte, getUvarint, getI64, getBool, getSym,
+    getList, getOpt, getSpan, getType, getScheme, getVarDecl, getLit, decodeBinOp, decodeUnOp, getPattern
+}
+use sys.fs.{readFile, fileExists, fileSize}
+use host_ffi.writeFileAtomicQuiet
+use std.path.pathJoin
 use ast.{
     Span, MkSpan, Visibility, VisPublic, VisPrivate,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
@@ -54,202 +62,7 @@ use core.ir.{
 }
 use core.escape.{EscapeTable, lookupParamEscapeRank}
 
-def gBuildCacheTmpSeq: Cell Int = cell 0
-
-def writeFileAtomicBuild(dstPath: String, content: String): Void = {
-    let dir = pathDirname(dstPath);
-    match mkdirAll(dir) {
-        Err(_) -> (),
-        Ok(()) -> {
-            let seq = @gBuildCacheTmpSeq;
-            gBuildCacheTmpSeq <- seq + 1;
-            let tmpPath = dstPath + ".tmp." + intToStr(currentPid()) + "." + intToStr(seq);
-            match writeFile(tmpPath, content) {
-                Err(_) -> { let _ = removeFile(tmpPath); () },
-                Ok(()) ->
-                    match renameFile(tmpPath, dstPath) {
-                        Ok(_) -> (),
-                        Err(_) -> { let _ = removeFile(tmpPath); () },
-                    },
-            }
-        },
-    }
-}
-
-// ============================================================================
-// Compact Binary Writer & Checked Reader (String-Pooled)
-// ============================================================================
-
-data BinWriter {
-    bwBuf: Bytes,
-    bwPool: Map String Int,
-    bwStrsRev: Cell (List String),
-    bwStrCnt: Cell Int,
-    bwFidMap: Map Int Int,
-    bwOk: Cell Bool,
-}
-
-def newBinWriter(fidMap: Map Int Int): BinWriter = BinWriter {
-    bwBuf: bytesWithCap(4096),
-    bwPool: mapNew(),
-    bwStrsRev: cell Nil,
-    bwStrCnt: cell 0,
-    bwFidMap: fidMap,
-    bwOk: cell true,
-}
-
-def putUvarintBytes(b: Bytes, v0: Int): Void = {
-    let v = cell v0;
-    let done = cell false;
-    while (!@done) {
-        let cur = @v;
-        let lo = cur & 127;
-        let hi = cur >>> 7;
-        if (hi == 0) {
-            bytesPushByte(b, lo);
-            done <- true
-        } else {
-            bytesPushByte(b, lo | 128);
-            v <- hi
-        }
-    }
-}
-
-def putI64Bytes(b: Bytes, v: Int): Void = {
-    bytesPushByte(b, v & 255);
-    bytesPushByte(b, (v >>> 8) & 255);
-    bytesPushByte(b, (v >>> 16) & 255);
-    bytesPushByte(b, (v >>> 24) & 255);
-    bytesPushByte(b, (v >>> 32) & 255);
-    bytesPushByte(b, (v >>> 40) & 255);
-    bytesPushByte(b, (v >>> 48) & 255);
-    bytesPushByte(b, (v >>> 56) & 255)
-}
-
-def putTag(w: BinWriter, tag: Int): Void = bytesPushByte(w.bwBuf, tag)
-def putBool(w: BinWriter, b: Bool): Void = bytesPushByte(w.bwBuf, if (b) 1 else 0)
-def putUvarint(w: BinWriter, v: Int): Void = putUvarintBytes(w.bwBuf, v)
-def putI64(w: BinWriter, v: Int): Void = putI64Bytes(w.bwBuf, v)
-
-def internStr(w: BinWriter, s: String): Int =
-    match mapGet(w.bwPool, s) {
-        Some(idx) -> idx,
-        None -> {
-            let idx = @w.bwStrCnt;
-            w.bwStrCnt <- idx + 1;
-            mapInsert(w.bwPool, s, idx);
-            w.bwStrsRev <- Cons(s, @w.bwStrsRev);
-            idx
-        },
-    }
-
-def putSym(w: BinWriter, s: String): Void = putUvarint(w, internStr(w, s))
-
-def putList(w: BinWriter, xs: List a, f: a -> Void): Void = {
-    putUvarint(w, listLen(xs));
-    forEach(xs, f)
-}
-
-def putOpt(w: BinWriter, o: Option a, f: a -> Void): Void = match o {
-    None -> putTag(w, 0),
-    Some(x) -> { putTag(w, 1); f(x) },
-}
-
-def putSpan(w: BinWriter, sp: Span): Void = {
-    let localFid =
-        if (sp.fileId == 0) 0
-        else match mapGet(w.bwFidMap, sp.fileId) {
-            Some(lf) -> lf,
-            None -> {
-                w.bwOk <- false;
-                0
-            },
-        };
-    putUvarint(w, localFid);
-    putUvarint(w, if (sp.start >= 0) sp.start else 0);
-    putUvarint(w, if (sp.end >= 0) sp.end else 0)
-}
-
-def putType(w: BinWriter, ty: Type): Void = match ty {
-    TyVoid -> putTag(w, 0),
-    TyVar(v) -> { putTag(w, 1); putSym(w, v) },
-    TyFresh(slot) -> { putTag(w, 1); putSym(w, freshSlotName(slot)) },
-    TyCon(c) -> { putTag(w, 2); putSym(w, c) },
-    TyArr(m, ps, r) -> { putTag(w, 3); putType(w, m); putList(w, ps, p -> putType(w, p)); putType(w, r) },
-    TyTuple(es) -> { putTag(w, 4); putList(w, es, e -> putType(w, e)) },
-    TyComp(b, a) -> { putTag(w, 5); putType(w, b); putType(w, a) },
-}
-
-def putConstraint(w: BinWriter, c: ConstraintSpec): Void = {
-    putSym(w, c.conceptName);
-    putList(w, c.typeArgs, t -> putType(w, t))
-}
-
-def putScheme(w: BinWriter, scm: Scheme): Void = match scm {
-    ScmMono(t) -> { putTag(w, 0); putType(w, t) },
-    ScmPoly(vs, t) -> { putTag(w, 1); putList(w, vs, v -> putSym(w, v)); putType(w, t) },
-    ScmPolyConstrained(vs, cs, t) -> {
-        putTag(w, 2);
-        putList(w, vs, v -> putSym(w, v));
-        putList(w, cs, c -> putConstraint(w, c));
-        putType(w, t)
-    },
-    ScmSlot -> putTag(w, 3),
-}
-
-def putVarDecl(w: BinWriter, vd: VarDecl): Void = {
-    putSym(w, vd.vname);
-    putScheme(w, vd.vscm)
-}
-
-def putLit(w: BinWriter, lit: Lit): Void = match lit {
-    LitInt(v) -> { putTag(w, 0); putI64(w, v) },
-    LitInt32(v) -> { putTag(w, 1); putI64(w, v) },
-    LitInt64(v) -> { putTag(w, 2); putI64(w, v) },
-    LitPendingInt(raw, v, o) -> {
-        putTag(w, 3);
-        putSym(w, raw);
-        putI64(w, v);
-        putOpt(w, o, n -> putI64(w, n))
-    },
-    LitFloat(f) -> { putTag(w, 4); putI64(w, floatToBits64(f)) },
-    LitFloat32(f) -> { putTag(w, 5); putI64(w, f32ToBits32(f)) },
-    LitChar(c) -> { putTag(w, 6); putI64(w, c) },
-    LitStr(s) -> { putTag(w, 7); putSym(w, s) },
-    LitBool(b) -> { putTag(w, 8); putBool(w, b) },
-    LitUnit -> putTag(w, 9),
-}
-
-def binOpCode(op: BinOp): Int = match op {
-    OpAdd -> 0, OpSub -> 1, OpMul -> 2, OpDiv -> 3, OpRem -> 4,
-    OpAnd -> 5, OpOr -> 6, OpBitAnd -> 7, OpBitOr -> 8, OpBitXor -> 9,
-    OpShl -> 10, OpShr -> 11, OpUshr -> 12,
-    OpEq -> 13, OpNe -> 14, OpLt -> 15, OpLe -> 16, OpGt -> 17, OpGe -> 18,
-}
-
-def unOpCode(op: UnOp): Int = match op {
-    UnNot -> 0, UnNeg -> 1, UnBitNot -> 2,
-}
-
-def putPattern(w: BinWriter, pat: Pattern): Void = match pat {
-    PatVar(nm, sp) -> { putTag(w, 0); putSym(w, nm); putSpan(w, sp) },
-    PatWild -> putTag(w, 1),
-    PatLit(l) -> { putTag(w, 2); putLit(w, l) },
-    PatTuple(ps) -> { putTag(w, 3); putList(w, ps, p -> putPattern(w, p)) },
-    PatCtor(cn, ps) -> { putTag(w, 4); putSym(w, cn); putList(w, ps, p -> putPattern(w, p)) },
-    PatStruct(sn, fs) -> {
-        putTag(w, 5);
-        putSym(w, sn);
-        putList(w, fs, ((fnm, fp, fsp, fpun)) -> {
-            putSym(w, fnm);
-            putPattern(w, fp);
-            putSpan(w, fsp);
-            putBool(w, fpun)
-        })
-    },
-}
-
-def putFnContract(w: BinWriter, fc: FnContract): Void = {
+def putFnContract(w: CacheWriter, fc: FnContract): Void = {
     putList(w, fc.fcRequires, ((sp, f)) -> { putSpan(w, sp); putForm(w, f) });
     putList(w, fc.fcEnsures, (ec: EnsuresClause) -> {
         putOpt(w, ec.ecBind, b -> putSym(w, b));
@@ -260,7 +73,7 @@ def putFnContract(w: BinWriter, fc: FnContract): Void = {
     putList(w, fc.fcDecreases, ((sp, f)) -> { putSpan(w, sp); putForm(w, f) })
 }
 
-def putForm(w: BinWriter, f: Form): Void = {
+def putForm(w: CacheWriter, f: Form): Void = {
     putSpan(w, f.pos);
     putScheme(w, f.ty);
     putOpt(w, f.annot, a -> putScheme(w, a));
@@ -297,7 +110,7 @@ def putForm(w: BinWriter, f: Form): Void = {
             putTag(w, 13);
             putForm(w, sc);
             putList(w, arms, (a: MatchArm) -> {
-                putPattern(w, a.pat);
+                putPattern(w, a.pat, true);
                 putOpt(w, a.guard, g -> putForm(w, g));
                 putForm(w, a.body)
             })
@@ -313,7 +126,7 @@ def putForm(w: BinWriter, f: Form): Void = {
         },
         ExFor(pat, iter, b, stopOpt) -> {
             putTag(w, 19);
-            putPattern(w, pat);
+            putPattern(w, pat, true);
             putForm(w, iter);
             putForm(w, b);
             putOpt(w, stopOpt, sc -> putForm(w, sc))
@@ -323,267 +136,7 @@ def putForm(w: BinWriter, f: Form): Void = {
     }
 }
 
-data BinReader {
-    brData: String,
-    brLen: Int,
-    brPos: Cell Int,
-    brOk: Cell Bool,
-    brBudget: Cell Int,
-    brDepth: Cell Int,
-    brStrs: MutArray String,
-    brStrLen: Int,
-    brFidMap: MutArray Int,
-    brFidMaxLens: MutArray Int,
-    brFidLen: Int,
-}
-
-def chargeNode(r: BinReader): Bool = {
-    let rem = @r.brBudget;
-    if (!@r.brOk || rem <= 0) {
-        r.brOk <- false;
-        false
-    } else {
-        r.brBudget <- rem - 1;
-        true
-    }
-}
-
-def enterDepth(r: BinReader): Bool = {
-    let d = @r.brDepth;
-    if (!@r.brOk || d >= 512) {
-        r.brOk <- false;
-        false
-    } else {
-        r.brDepth <- d + 1;
-        true
-    }
-}
-
-def leaveDepth(r: BinReader): Void = {
-    let d = @r.brDepth;
-    if (d > 0) r.brDepth <- d - 1
-}
-
-def getByte(r: BinReader): Int = {
-    let p = @r.brPos;
-    if (p < r.brLen) {
-        r.brPos <- p + 1;
-        strByteAt(r.brData, p)
-    } else {
-        r.brOk <- false;
-        0
-    }
-}
-
-def getUvarint(r: BinReader): Int = {
-    let res = cell 0;
-    let shift = cell 0;
-    let done = cell false;
-    while (!@done && @r.brOk) {
-        let b = getByte(r);
-        let sh = @shift;
-        if (sh > 56) {
-            r.brOk <- false;
-            done <- true
-        } else {
-            res <- @res | ((b & 127) << sh);
-            if ((b & 128) == 0) done <- true
-            else shift <- sh + 7
-        }
-    };
-    @res
-}
-
-def getI64(r: BinReader): Int = {
-    let p = @r.brPos;
-    if (r.brLen - p >= 8) {
-        let d = r.brData;
-        let b0 = strByteAt(d, p);
-        let b1 = strByteAt(d, p + 1);
-        let b2 = strByteAt(d, p + 2);
-        let b3 = strByteAt(d, p + 3);
-        let b4 = strByteAt(d, p + 4);
-        let b5 = strByteAt(d, p + 5);
-        let b6 = strByteAt(d, p + 6);
-        let b7 = strByteAt(d, p + 7);
-        r.brPos <- p + 8;
-        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-            | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
-    } else {
-        r.brOk <- false;
-        0
-    }
-}
-
-def getBool(r: BinReader): Bool = {
-    let b = getByte(r);
-    if (b == 0) false
-    else if (b == 1) true
-    else { r.brOk <- false; false }
-}
-
-def getSym(r: BinReader): String = {
-    let idx = getUvarint(r);
-    if (idx >= 0 && idx < r.brStrLen) arrayGet(r.brStrs, idx)
-    else { r.brOk <- false; "" }
-}
-
-def getList(r: BinReader, f: () -> a): List a = {
-    let n = getUvarint(r);
-    let remBytes = r.brLen - @r.brPos;
-    if (!@r.brOk || n < 0 || n > 500000 || n > remBytes) {
-        r.brOk <- false;
-        Nil
-    } else {
-        let rev = cell Nil;
-        let i = cell 0;
-        while (@i < n && @r.brOk && chargeNode(r)) {
-            rev <- Cons(f(), @rev);
-            i <- @i + 1
-        };
-        listRev(@rev)
-    }
-}
-
-def getOpt(r: BinReader, f: () -> a): Option a = {
-    let tag = getByte(r);
-    if (tag == 0) None
-    else if (tag == 1) Some(f())
-    else { r.brOk <- false; None }
-}
-
-def getSpan(r: BinReader): Span = {
-    let localFid = getUvarint(r);
-    let st = getUvarint(r);
-    let en = getUvarint(r);
-    let fid =
-        if (localFid == 0) {
-            if (st < 0 || en < st) { r.brOk <- false; 0 } else 0
-        } else if (localFid > 0 && localFid <= r.brFidLen) {
-            let maxLen = arrayGet(r.brFidMaxLens, localFid - 1);
-            if (st < 0 || en < st || en > maxLen) {
-                r.brOk <- false;
-                0
-            } else arrayGet(r.brFidMap, localFid - 1)
-        } else { r.brOk <- false; 0 };
-    MkSpan { fileId: fid, start: st, end: en }
-}
-
-def getType(r: BinReader): Type =
-    if (!chargeNode(r) || !enterDepth(r)) TyVoid
-    else {
-        let tag = getByte(r);
-        let res =
-            if (tag == 0) TyVoid
-            else if (tag == 1) TyVar(getSym(r))
-            else if (tag == 2) TyCon(getSym(r))
-            else if (tag == 3) {
-                let m = getType(r);
-                let ps = getList(r, () -> getType(r));
-                let ret = getType(r);
-                TyArr(m, ps, ret)
-            } else if (tag == 4) TyTuple(getList(r, () -> getType(r)))
-            else if (tag == 5) {
-                let b = getType(r);
-                let a = getType(r);
-                TyComp(b, a)
-            } else { r.brOk <- false; TyVoid };
-        leaveDepth(r);
-        res
-    }
-
-def getConstraint(r: BinReader): ConstraintSpec = {
-    let cn = getSym(r);
-    let ts = getList(r, () -> getType(r));
-    MkConstraint { conceptName: cn, typeArgs: ts }
-}
-
-def getScheme(r: BinReader): Scheme = {
-    let tag = getByte(r);
-    if (tag == 0) ScmMono(getType(r))
-    else if (tag == 1) {
-        let vs = getList(r, () -> getSym(r));
-        let t = getType(r);
-        ScmPoly(vs, t)
-    } else if (tag == 2) {
-        let vs = getList(r, () -> getSym(r));
-        let cs = getList(r, () -> getConstraint(r));
-        let t = getType(r);
-        ScmPolyConstrained(vs, cs, t)
-    } else if (tag == 3) ScmSlot
-    else { r.brOk <- false; ScmSlot }
-}
-
-def getVarDecl(r: BinReader): VarDecl = {
-    let nm = getSym(r);
-    let scm = getScheme(r);
-    MkVarDecl { vname: nm, vscm: scm }
-}
-
-def getLit(r: BinReader): Lit = {
-    let tag = getByte(r);
-    if (tag == 0) LitInt(getI64(r))
-    else if (tag == 1) LitInt32(getI64(r))
-    else if (tag == 2) LitInt64(getI64(r))
-    else if (tag == 3) {
-        let raw = getSym(r);
-        let v = getI64(r);
-        let o = getOpt(r, () -> getI64(r));
-        LitPendingInt(raw, v, o)
-    } else if (tag == 4) LitFloat(bits64ToFloat(getI64(r)))
-    else if (tag == 5) LitFloat32(bits32ToF32(getI64(r)))
-    else if (tag == 6) LitChar(getI64(r))
-    else if (tag == 7) LitStr(getSym(r))
-    else if (tag == 8) LitBool(getBool(r))
-    else if (tag == 9) LitUnit
-    else { r.brOk <- false; LitUnit }
-}
-
-def decodeBinOp(r: BinReader, code: Int): BinOp =
-    if (code == 0) OpAdd else if (code == 1) OpSub else if (code == 2) OpMul
-    else if (code == 3) OpDiv else if (code == 4) OpRem else if (code == 5) OpAnd
-    else if (code == 6) OpOr else if (code == 7) OpBitAnd else if (code == 8) OpBitOr
-    else if (code == 9) OpBitXor else if (code == 10) OpShl else if (code == 11) OpShr
-    else if (code == 12) OpUshr else if (code == 13) OpEq else if (code == 14) OpNe
-    else if (code == 15) OpLt else if (code == 16) OpLe else if (code == 17) OpGt
-    else if (code == 18) OpGe else { r.brOk <- false; OpAdd }
-
-def decodeUnOp(r: BinReader, code: Int): UnOp =
-    if (code == 0) UnNot else if (code == 1) UnNeg else if (code == 2) UnBitNot
-    else { r.brOk <- false; UnNot }
-
-def getPattern(r: BinReader): Pattern =
-    if (!chargeNode(r) || !enterDepth(r)) PatWild
-    else {
-        let tag = getByte(r);
-        let res =
-            if (tag == 0) {
-                let nm = getSym(r);
-                let sp = getSpan(r);
-                PatVar(nm, sp)
-            } else if (tag == 1) PatWild
-            else if (tag == 2) PatLit(getLit(r))
-            else if (tag == 3) PatTuple(getList(r, () -> getPattern(r)))
-            else if (tag == 4) {
-                let cn = getSym(r);
-                let ps = getList(r, () -> getPattern(r));
-                PatCtor(cn, ps)
-            } else if (tag == 5) {
-                let sn = getSym(r);
-                let fs = getList(r, () -> {
-                    let fnm = getSym(r);
-                    let fp = getPattern(r);
-                    let fsp = getSpan(r);
-                    let fpun = getBool(r);
-                    (fnm, fp, fsp, fpun)
-                });
-                PatStruct(sn, fs)
-            } else { r.brOk <- false; PatWild };
-        leaveDepth(r);
-        res
-    }
-
-def getFnContract(r: BinReader): FnContract = {
+def getFnContract(r: CacheReader): FnContract = {
     let reqs = getList(r, () -> { let sp = getSpan(r); let f = getForm(r); (sp, f) });
     let enss = getList(r, () -> {
         let b = getOpt(r, () -> getSym(r));
@@ -596,7 +149,7 @@ def getFnContract(r: BinReader): FnContract = {
     MkFnContract { fcRequires: reqs, fcEnsures: enss, fcDecreases: decs }
 }
 
-def getForm(r: BinReader): Form =
+def getForm(r: CacheReader): Form =
     if (!chargeNode(r) || !enterDepth(r)) MkForm { pos: MkSpan { fileId: 0, start: 0, end: 0 }, ty: ScmSlot, annot: None, node: ExLit(LitUnit) }
     else {
         let sp = getSpan(r);
@@ -648,7 +201,7 @@ def getForm(r: BinReader): Form =
             } else if (tag == 13) {
                 let sc = getForm(r);
                 let arms = getList(r, () -> {
-                    let p = getPattern(r);
+                    let p = getPattern(r, true);
                     let g = getOpt(r, () -> getForm(r));
                     let b = getForm(r);
                     MkMatchArm { pat: p, guard: g, body: b }
@@ -674,7 +227,7 @@ def getForm(r: BinReader): Form =
                 let fs = getList(r, () -> { let fnm = getSym(r); let fe = getForm(r); (fnm, fe) });
                 ExStructUpdate(sn, base, fs)
             } else if (tag == 19) {
-                let pat = getPattern(r);
+                let pat = getPattern(r, true);
                 let iter = getForm(r);
                 let b = getForm(r);
                 let stopOpt = getOpt(r, () -> getForm(r));
@@ -684,7 +237,7 @@ def getForm(r: BinReader): Form =
             } else if (tag == 21) {
                 ExContinue
             } else {
-                r.brOk <- false;
+                r.crOk <- false;
                 ExLit(LitUnit)
             };
         leaveDepth(r);
@@ -700,19 +253,6 @@ pub data CachedBuildDef {
     cbdIsImpure: Bool,
     cbdCallees: List String,
     cbdForm: Form,
-}
-
-def splitHeaderAndBodyBc(raw: String): Option (String, String) = {
-    let n = strLen(raw);
-    let limit = if (n < 4096) n else 4096;
-    let i = cell 0;
-    let found = cell (-1);
-    while (@i < limit && @found < 0) {
-        if (strByteAt(raw, @i) == 10) found <- @i else i <- @i + 1
-    };
-    let nl = @found;
-    if (nl < 0) None
-    else Some((strSlice(raw, 0, nl), strSlice(raw, nl + 1, n)))
 }
 
 def splitTabFieldsBc(line: String): List String = {
@@ -815,27 +355,19 @@ pub def writeBuildCacheFile(
         mapInsert(fidMap, fid, @idx);
         idx <- @idx + 1
     });
-    let w = newBinWriter(fidMap);
+    let w = newCacheWriterWithFids(4096, fidMap);
     putList(w, defs, (d: CachedBuildDef) -> {
         putSym(w, d.cbdIdent);
         putBool(w, d.cbdIsImpure);
         putList(w, d.cbdCallees, c -> putSym(w, c));
         putForm(w, d.cbdForm)
     });
-    if (@w.bwOk) {
-        let poolBuf = bytesWithCap(1024);
-        let strs = listRev(@w.bwStrsRev);
-        putUvarintBytes(poolBuf, @w.bwStrCnt);
-        forEach(strs, s -> {
-            putUvarintBytes(poolBuf, strLen(s));
-            bytesPushStr(poolBuf, s)
-        });
-        bytesPushStr(poolBuf, bytesToString(w.bwBuf));
-        let payload = bytesToString(poolBuf);
+    if (@w.cwOk) {
+        let payload = cwFinishStrPoolPayload(w, 1024);
         let cCleanStr = if (conceptClean) "1" else "0";
         let payloadSha = buildCachePayloadSha(keyHex, cCleanStr, payload);
         let hdr = "#sdrbuild-v2\t" + keyHex + "\t" + payloadSha + "\t" + cCleanStr + "\n";
-        writeFileAtomicBuild(cachePath, hdr + payload)
+        writeFileAtomicQuiet(cachePath, hdr + payload)
     }
 }
 
@@ -849,7 +381,7 @@ pub def tryReadBuildCacheFile(
         Some(sz) if (sz <= 0 || sz > 67108864) -> None,
         Some(_) -> match readFile(cachePath) {
             Err(_) -> None,
-            Ok(raw) -> match splitHeaderAndBodyBc(raw) {
+            Ok(raw) -> match splitCacheHeaderAndBody(raw) {
                 None -> None,
                 Some((hdr, payload)) -> match splitTabFieldsBc(hdr) {
                     Cons("#sdrbuild-v2", Cons(keyGot, Cons(payloadSha, Cons(cCleanStr, Nil))))
@@ -870,51 +402,9 @@ pub def tryReadBuildCacheFile(
                             arraySet(fidLens, @fi, sl);
                             fi <- @fi + 1
                         });
-                        let r0 = BinReader {
-                            brData: payload,
-                            brLen: strLen(payload),
-                            brPos: cell 0,
-                            brOk: cell true,
-                            brBudget: cell 2000000,
-                            brDepth: cell 0,
-                            brStrs: arrayNew(0, ""),
-                            brStrLen: 0,
-                            brFidMap: fidArr,
-                            brFidMaxLens: fidLens,
-                            brFidLen: nFids,
-                        };
-                        let strCnt = getUvarint(r0);
-                        let remAfterCnt = r0.brLen - @r0.brPos;
-                        if (!@r0.brOk || strCnt < 0 || strCnt > 500000 || strCnt > remAfterCnt) None
-                        else {
-                            let strs = arrayNew(strCnt, "");
-                            let si = cell 0;
-                            while (@si < strCnt && @r0.brOk) {
-                                let slen = getUvarint(r0);
-                                let p = @r0.brPos;
-                                if (!@r0.brOk || slen < 0 || slen > r0.brLen - p) {
-                                    r0.brOk <- false
-                                } else {
-                                    arraySet(strs, @si, strSlice(payload, p, p + slen));
-                                    r0.brPos <- p + slen
-                                };
-                                si <- @si + 1
-                            };
-                            if (!@r0.brOk) None
-                            else {
-                                let r = BinReader {
-                                    brData: payload,
-                                    brLen: r0.brLen,
-                                    brPos: r0.brPos,
-                                    brOk: r0.brOk,
-                                    brBudget: r0.brBudget,
-                                    brDepth: r0.brDepth,
-                                    brStrs: strs,
-                                    brStrLen: strCnt,
-                                    brFidMap: fidArr,
-                                    brFidMaxLens: fidLens,
-                                    brFidLen: nFids,
-                                };
+                        match openCachePoolReaderWithFids(payload, 2000000, fidArr, fidLens, nFids) {
+                            None -> None,
+                            Some(r) -> {
                                 let defs = getList(r, () -> {
                                     let id = getSym(r);
                                     let imp = getBool(r);
@@ -922,9 +412,9 @@ pub def tryReadBuildCacheFile(
                                     let fm = getForm(r);
                                     CachedBuildDef { cbdIdent: id, cbdIsImpure: imp, cbdCallees: cs, cbdForm: fm }
                                 });
-                                if (@r.brOk && @r.brPos == r.brLen) Some((cCleanStr == "1", defs))
+                                if (@r.crOk && @r.crPos == r.crLen) Some((cCleanStr == "1", defs))
                                 else None
-                            }
+                            },
                         }
                     },
                     _ -> None,
@@ -963,7 +453,7 @@ pub def writeRootPubSigs(
         putStrBytes(b, enc)
     });
     let hdr = "#sdrpub-v2\t" + ifaceFp + "\t" + sigFp + "\n";
-    writeFileAtomicBuild(cachePath, hdr + bytesToString(b));
+    writeFileAtomicQuiet(cachePath, hdr + bytesToString(b));
     sigFp
 }
 
@@ -976,53 +466,41 @@ pub def tryReadRootPubSigs(
         Some(sz) if (sz <= 0 || sz > 16777216) -> None,
         Some(_) -> match readFile(cachePath) {
             Err(_) -> None,
-            Ok(raw) -> match splitHeaderAndBodyBc(raw) {
+            Ok(raw) -> match splitCacheHeaderAndBody(raw) {
                 None -> None,
                 Some((hdr, payload)) -> match splitTabFieldsBc(hdr) {
                     Cons("#sdrpub-v2", Cons(ifaceGot, Cons(sigFp, Nil)))
                         if (ifaceGot == expectedIfaceFp && strLen(sigFp) == 32) -> {
-                        let r0 = BinReader {
-                            brData: payload,
-                            brLen: strLen(payload),
-                            brPos: cell 0,
-                            brOk: cell true,
-                            brBudget: cell 1000000,
-                            brDepth: cell 0,
-                            brStrs: arrayNew(0, ""),
-                            brStrLen: 0,
-                            brFidMap: arrayNew(0, 0),
-                            brFidMaxLens: arrayNew(0, 0),
-                            brFidLen: 0,
-                        };
+                        let r0 = newCacheReaderRaw(payload, 1000000);
                         let cnt = getUvarint(r0);
-                        let rem = r0.brLen - @r0.brPos;
-                        if (!@r0.brOk || cnt < 0 || cnt > 200000 || cnt > rem) None
+                        let rem = r0.crLen - @r0.crPos;
+                        if (!@r0.crOk || cnt < 0 || cnt > 200000 || cnt > rem) None
                         else {
                             let pairsRev: Cell (List (String, String)) = cell Nil;
                             let sigMap: Map String String = mapNew();
                             let i = cell 0;
-                            while (@i < cnt && @r0.brOk) {
+                            while (@i < cnt && @r0.crOk) {
                                 let klen = getUvarint(r0);
-                                let kp = @r0.brPos;
-                                if (!@r0.brOk || klen < 0 || klen > r0.brLen - kp) {
-                                    r0.brOk <- false
+                                let kp = @r0.crPos;
+                                if (!@r0.crOk || klen < 0 || klen > r0.crLen - kp) {
+                                    r0.crOk <- false
                                 } else {
                                     let k = strSlice(payload, kp, kp + klen);
-                                    r0.brPos <- kp + klen;
+                                    r0.crPos <- kp + klen;
                                     let vlen = getUvarint(r0);
-                                    let vp = @r0.brPos;
-                                    if (!@r0.brOk || vlen < 0 || vlen > r0.brLen - vp) {
-                                        r0.brOk <- false
+                                    let vp = @r0.crPos;
+                                    if (!@r0.crOk || vlen < 0 || vlen > r0.crLen - vp) {
+                                        r0.crOk <- false
                                     } else {
                                         let v = strSlice(payload, vp, vp + vlen);
-                                        r0.brPos <- vp + vlen;
+                                        r0.crPos <- vp + vlen;
                                         pairsRev <- Cons((k, v), @pairsRev);
                                         mapInsert(sigMap, k, v)
                                     }
                                 };
                                 i <- @i + 1
                             };
-                            if (@r0.brOk && @r0.brPos == r0.brLen) {
+                            if (@r0.crOk && @r0.crPos == r0.crLen) {
                                 let pairs = listRev(@pairsRev);
                                 if (computePubSigsFp(expectedIfaceFp, pairs) == sigFp) Some((sigFp, sigMap))
                                 else None
@@ -2107,7 +1585,7 @@ pub def tryReadCguRef(refPath: String, expectedFullKey: String, cguDir: String):
         Some(sz) if (sz <= 0 || sz > 4096) -> None,
         Some(_) -> match readFile(refPath) {
             Err(_) -> None,
-            Ok(raw) -> match splitHeaderAndBodyBc(raw) {
+            Ok(raw) -> match splitCacheHeaderAndBody(raw) {
                 None -> None,
                 Some((hdr, body)) ->
                     if (strLen(body) != 0) None
@@ -2129,5 +1607,5 @@ pub def writeCguRef(refPath: String, fullKey: String, objBase: String): Void =
     if (isSafeCguObjBasename(objBase)) {
         let sha = cguRefPayloadSha(fullKey, objBase);
         let line = "#cgu-ref-v2\t" + fullKey + "\t" + objBase + "\t" + sha + "\n";
-        writeFileAtomicBuild(refPath, line)
+        writeFileAtomicQuiet(refPath, line)
     }

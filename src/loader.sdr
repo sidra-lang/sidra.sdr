@@ -18,13 +18,13 @@ use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.conc.{Task, spawn, chanUnbounded, chanSend, chanRecv, chanClose, waitAll, numCpu}
 use sys.env.{getEnv, hostOs}
-use sys.gc.{pin as gcPin, unpin as gcUnpin}
+use sys.gc.{pin, unpin}
 use sys.fs.{fileExists, readFile}
-use sys.ffi.{toString as ptrToString}
+use host_ffi.hostRealpath
 use std.str.isUpperByte
 use ast.{
     Span, Visibility, VisPublic, isPublicVis,
-    Type, TyCon, headTypeConName,
+    Type, TyCon, headTypeConName, strListsExactEqual,
     ConstraintSpec, MkConstraint,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     VarDecl, MkVarDecl,
@@ -104,9 +104,6 @@ def defaultRootPkg(srcRoots: List String): PkgSpec = MkPkgSpec {
 // Optional In-Memory Source Overlays (used by `sidra lsp` for unsaved buffers)
 // ============================================================================
 
-extern "sdr_sys_realpath" def c_loader_realpath(path: String): Option Ptr
-extern "free" def c_loader_free(p: Ptr): Void
-
 def gLoaderOverlays: Cell (Map String String) = cell mapNew()
 def gLoaderHasOverlays: Cell Bool = cell false
 def gLoaderLastExports: Cell (Map String NameInfo) = cell mapNew()
@@ -176,14 +173,8 @@ def normalizeOverlayPath(path: String): String = {
     bytesToString(b)
 }
 
-def resolveRealPathRec(p: String): String = match c_loader_realpath(p) {
-    Some(rp) -> {
-        let b = bytesNew();
-        bytesPushStr(b, ptrToString(rp));
-        let res = bytesToString(b);
-        c_loader_free(rp);
-        res
-    },
+def resolveRealPathRec(p: String): String = match hostRealpath(p) {
+    Some(res) -> res,
     None -> {
         let parent = pathDirname(p);
         let base = pathBasename(p);
@@ -760,7 +751,7 @@ def parseWaveParallel(
                 }
             }
         });
-        let tp = gcPin(t);
+        let tp = pin(t);
         pinsRev <- Cons(tp, @pinsRev);
         tasksRev <- Cons(t, @tasksRev);
         wi <- @wi + 1
@@ -776,7 +767,7 @@ def parseWaveParallel(
         }
     };
     let _ = waitAll(listRev(@tasksRev));
-    forEach(@pinsRev, p -> gcUnpin(p));
+    forEach(@pinsRev, p -> unpin(p));
     chanClose(resCh);
     results
 }
@@ -1734,6 +1725,111 @@ def registerExport(
     mapInsert(avail, key, info)
 }
 
+def buildLoaderPreludePrimSet(): Map String Bool = {
+    let s: Map String Bool = mapNew();
+    forEach(preludePrimSpecs(), entry -> { let (pnm, _) = entry; mapInsert(s, pnm, true) });
+    if (isFreestandingMode()) {
+        forEach(runtimePrimSpecs(), entry -> { let (pnm, _) = entry; mapInsert(s, pnm, true) })
+    };
+    s
+}
+
+def registerModuleDefExports(
+    defs: List (Visibility, Def),
+    pref: String,
+    pkgOwner: String,
+    preludePrimSet: Map String Bool,
+    typeOwners: Map String String,
+    conceptOwners: Map String String,
+    ownVRev: Cell (List (String, String)),
+    ownTRev: Cell (List (String, String)),
+    ownCRev: Cell (List (String, String)),
+    onExport: (String, NameInfo) -> Void
+): Void =
+    forEach(defs, entry -> {
+        let (vis, d) = entry;
+        let orig = d.ident;
+        let isRootValueShadow =
+            pref == ""
+            && (mapContains(preludePrimSet, orig) || strStartsWith(orig, "__sdr_"))
+            && match d.item {
+                ItForm(_) -> true,
+                ItExtern(_, _, _, _) -> true,
+                _ -> false,
+            };
+        let isRootTypeAliasShadow =
+            pref == ""
+            && isBuiltinTypeNameForRootShadow(orig)
+            && match d.item {
+                ItAlias(_, _) -> true,
+                _ -> false,
+            };
+        let qname = if (isRootValueShadow || isRootTypeAliasShadow) "$root." + orig else joinKeyPrefix(pref, orig);
+        let exportKey = if (isRootValueShadow || isRootTypeAliasShadow) orig else qname;
+        onExport(exportKey, MkNameInfo {
+            qualifiedName: qname,
+            isPublic: isPublicVis(vis),
+            definedInMod: pref,
+            viaExplicitAlias: false,
+        });
+        match d.item {
+            ItAlg(_, _) -> mapInsert(typeOwners, qname, pkgOwner),
+            ItConcept(_, _, _, _) -> mapInsert(conceptOwners, qname, pkgOwner),
+            _ -> (),
+        };
+        if (pref != "") {
+            ownVRev <- Cons((orig, qname), @ownVRev);
+            match d.item {
+                ItAlg(_, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
+                ItAlias(_, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
+                ItConcept(_, _, _, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
+                _ -> (),
+            }
+        } else if (isRootValueShadow) {
+            ownVRev <- Cons((orig, qname), @ownVRev)
+        } else if (isRootTypeAliasShadow) {
+            ownTRev <- Cons((orig, qname), @ownTRev)
+        };
+
+        match d.item {
+            ItAlg(_, vs) -> {
+                let isOpaque = hasAttrOpaque(d.attrs);
+                forEach(vs, (vd: VariantDef) -> {
+                    let qctor = joinKeyPrefix(pref, vd.vname);
+                    if (!(isOpaque && vd.vname == orig)) {
+                        onExport(qctor, MkNameInfo {
+                            qualifiedName: qctor,
+                            isPublic: if (isOpaque) false else isPublicVis(vis),
+                            definedInMod: pref,
+                            viaExplicitAlias: false,
+                        })
+                    };
+                    if (pref != "") {
+                        ownVRev <- Cons((vd.vname, qctor), @ownVRev);
+                        ownCRev <- Cons((vd.vname, qctor), @ownCRev)
+                    }
+                })
+            },
+            ItConcept(_, _, _, ms) -> {
+                forEach(ms, (md: MethodDecl) -> {
+                    let isRootMethodShadow = pref == "" && (mapContains(preludePrimSet, md.mname) || strStartsWith(md.mname, "__sdr_"));
+                    let qm = if (isRootMethodShadow) "$root." + md.mname else joinKeyPrefix(pref, md.mname);
+                    let mExportKey = if (isRootMethodShadow) md.mname else qm;
+                    onExport(mExportKey, MkNameInfo {
+                        qualifiedName: qm,
+                        isPublic: isPublicVis(vis),
+                        definedInMod: pref,
+                        viaExplicitAlias: false,
+                    });
+                    if (pref != "" || isRootMethodShadow) {
+                        ownVRev <- Cons((md.mname, qm), @ownVRev)
+                    }
+                })
+            },
+            _ -> (),
+        }
+    })
+
 def compileLoadedCache(
     pkgMap: Map String PkgSpec,
     cache: Map String LoadedMod,
@@ -1796,11 +1892,7 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
     let typeOwners: Map String String = mapNew();
     let aliasBodies: Map String Type = mapNew();
 
-    let preludePrimSet: Map String Bool = mapNew();
-    forEach(preludePrimSpecs(), entry -> { let (pnm, _) = entry; mapInsert(preludePrimSet, pnm, true) });
-    if (isFreestandingMode()) {
-        forEach(runtimePrimSpecs(), entry -> { let (pnm, _) = entry; mapInsert(preludePrimSet, pnm, true) })
-    };
+    let preludePrimSet = buildLoaderPreludePrimSet();
 
     forEach(topoKeys, mk -> {
         let pref = mk;
@@ -1808,89 +1900,11 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
         let ownTRev = cell Nil;
         let ownCRev = cell Nil;
         match mapGet(cache, mk) {
-            Some(m) -> forEach(m.defs, entry -> {
-                let (vis, d) = entry;
-                let orig = d.ident;
-                let isRootValueShadow =
-                    pref == ""
-                    && (mapContains(preludePrimSet, orig) || strStartsWith(orig, "__sdr_"))
-                    && match d.item {
-                        ItForm(_) -> true,
-                        ItExtern(_, _, _, _) -> true,
-                        _ -> false,
-                    };
-                let isRootTypeAliasShadow =
-                    pref == ""
-                    && isBuiltinTypeNameForRootShadow(orig)
-                    && match d.item {
-                        ItAlias(_, _) -> true,
-                        _ -> false,
-                    };
-                let qname = if (isRootValueShadow || isRootTypeAliasShadow) "$root." + orig else joinKeyPrefix(pref, orig);
-                let exportKey = if (isRootValueShadow || isRootTypeAliasShadow) orig else qname;
-                registerExport(avail, allExportKeys, exportKey, MkNameInfo {
-                    qualifiedName: qname,
-                    isPublic: isPublicVis(vis),
-                    definedInMod: pref,
-                    viaExplicitAlias: false,
-                });
-                match d.item {
-                    ItAlg(_, _) -> mapInsert(typeOwners, qname, m.pkgOwner),
-                    ItConcept(_, _, _, _) -> mapInsert(conceptOwners, qname, m.pkgOwner),
-                    _ -> (),
-                };
-                if (pref != "") {
-                    ownVRev <- Cons((orig, qname), @ownVRev);
-                    match d.item {
-                        ItAlg(_, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
-                        ItAlias(_, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
-                        ItConcept(_, _, _, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
-                        _ -> (),
-                    }
-                } else if (isRootValueShadow) {
-                    ownVRev <- Cons((orig, qname), @ownVRev)
-                } else if (isRootTypeAliasShadow) {
-                    ownTRev <- Cons((orig, qname), @ownTRev)
-                };
-
-                match d.item {
-                    ItAlg(_, vs) -> {
-                        let isOpaque = hasAttrOpaque(d.attrs);
-                        forEach(vs, (vd: VariantDef) -> {
-                            let qctor = joinKeyPrefix(pref, vd.vname);
-                            if (!(isOpaque && vd.vname == orig)) {
-                                registerExport(avail, allExportKeys, qctor, MkNameInfo {
-                                    qualifiedName: qctor,
-                                    isPublic: if (isOpaque) false else isPublicVis(vis),
-                                    definedInMod: pref,
-                                    viaExplicitAlias: false,
-                                })
-                            };
-                            if (pref != "") {
-                                ownVRev <- Cons((vd.vname, qctor), @ownVRev);
-                                ownCRev <- Cons((vd.vname, qctor), @ownCRev)
-                            }
-                        })
-                    },
-                    ItConcept(_, _, _, ms) -> {
-                        forEach(ms, (md: MethodDecl) -> {
-                            let isRootMethodShadow = pref == "" && (mapContains(preludePrimSet, md.mname) || strStartsWith(md.mname, "__sdr_"));
-                            let qm = if (isRootMethodShadow) "$root." + md.mname else joinKeyPrefix(pref, md.mname);
-                            let mExportKey = if (isRootMethodShadow) md.mname else qm;
-                            registerExport(avail, allExportKeys, mExportKey, MkNameInfo {
-                                qualifiedName: qm,
-                                isPublic: isPublicVis(vis),
-                                definedInMod: pref,
-                                viaExplicitAlias: false,
-                            });
-                            if (pref != "" || isRootMethodShadow) {
-                                ownVRev <- Cons((md.mname, qm), @ownVRev)
-                            }
-                        })
-                    },
-                    _ -> (),
-                }
-            }),
+            Some(m) -> registerModuleDefExports(
+                m.defs, pref, m.pkgOwner, preludePrimSet, typeOwners, conceptOwners,
+                ownVRev, ownTRev, ownCRev,
+                (ek, ni) -> registerExport(avail, allExportKeys, ek, ni)
+            ),
             None -> (),
         };
         mapInsert(modOwnVals, mk, listRev(@ownVRev));
@@ -2196,12 +2210,6 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
     }
 }
 
-def strListsExactEqual(a: List String, b: List String): Bool = match (a, b) {
-    (Nil, Nil) -> true,
-    (Cons(x, xs), Cons(y, ys)) -> x == y && strListsExactEqual(xs, ys),
-    _ -> false,
-}
-
 /// Parse & qualify a single dirty root module against a saved `.sdri` loader table without touching
 /// any untouched modules on disk. Returns `Ok(qualifiedDefs)` iff the module's exports and module
 /// dependency graph match the saved `.sdri` snapshot; otherwise returns `Err(...)` to trigger full reload.
@@ -2313,11 +2321,7 @@ pub def qualifyDirtyModuleWithSdriEx(
                 let aliasBodies: Map String Type = mapNew();
                 forEach(aliasBodyPairs, ((k, v)) -> mapInsert(aliasBodies, k, v));
 
-                let preludePrimSet: Map String Bool = mapNew();
-                forEach(preludePrimSpecs(), entry -> { let (pnm, _) = entry; mapInsert(preludePrimSet, pnm, true) });
-                if (isFreestandingMode()) {
-                    forEach(runtimePrimSpecs(), entry -> { let (pnm, _) = entry; mapInsert(preludePrimSet, pnm, true) })
-                };
+                let preludePrimSet = buildLoaderPreludePrimSet();
 
                 let pref = mk;
                 let ownVRev = cell Nil;
@@ -2331,88 +2335,11 @@ pub def qualifyDirtyModuleWithSdriEx(
                     mapInsert(newModExpsMap, ek, ni)
                 };
 
-                forEach(defs, entry -> {
-                    let (vis, d) = entry;
-                    let orig = d.ident;
-                    let isRootValueShadow =
-                        pref == ""
-                        && (mapContains(preludePrimSet, orig) || strStartsWith(orig, "__sdr_"))
-                        && match d.item {
-                            ItForm(_) -> true,
-                            ItExtern(_, _, _, _) -> true,
-                            _ -> false,
-                        };
-                    let isRootTypeAliasShadow =
-                        pref == ""
-                        && isBuiltinTypeNameForRootShadow(orig)
-                        && match d.item {
-                            ItAlias(_, _) -> true,
-                            _ -> false,
-                        };
-                    let qname = if (isRootValueShadow || isRootTypeAliasShadow) "$root." + orig else joinKeyPrefix(pref, orig);
-                    let exportKey = if (isRootValueShadow || isRootTypeAliasShadow) orig else qname;
-                    regDirtyExp(exportKey, MkNameInfo {
-                        qualifiedName: qname,
-                        isPublic: isPublicVis(vis),
-                        definedInMod: pref,
-                        viaExplicitAlias: false,
-                    });
-                    match d.item {
-                        ItAlg(_, _) -> mapInsert(typeOwners, qname, pkgOwner),
-                        ItConcept(_, _, _, _) -> mapInsert(conceptOwners, qname, pkgOwner),
-                        _ -> (),
-                    };
-                    if (pref != "") {
-                        ownVRev <- Cons((orig, qname), @ownVRev);
-                        match d.item {
-                            ItAlg(_, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
-                            ItAlias(_, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
-                            ItConcept(_, _, _, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
-                            _ -> (),
-                        }
-                    } else if (isRootValueShadow) {
-                        ownVRev <- Cons((orig, qname), @ownVRev)
-                    } else if (isRootTypeAliasShadow) {
-                        ownTRev <- Cons((orig, qname), @ownTRev)
-                    };
-                    match d.item {
-                        ItAlg(_, vs) -> {
-                            let isOpaque = hasAttrOpaque(d.attrs);
-                            forEach(vs, (vd: VariantDef) -> {
-                                let qctor = joinKeyPrefix(pref, vd.vname);
-                                if (!(isOpaque && vd.vname == orig)) {
-                                    regDirtyExp(qctor, MkNameInfo {
-                                        qualifiedName: qctor,
-                                        isPublic: if (isOpaque) false else isPublicVis(vis),
-                                        definedInMod: pref,
-                                        viaExplicitAlias: false,
-                                    })
-                                };
-                                if (pref != "") {
-                                    ownVRev <- Cons((vd.vname, qctor), @ownVRev);
-                                    ownCRev <- Cons((vd.vname, qctor), @ownCRev)
-                                }
-                            })
-                        },
-                        ItConcept(_, _, _, ms) -> {
-                            forEach(ms, (md: MethodDecl) -> {
-                                let isRootMethodShadow = pref == "" && (mapContains(preludePrimSet, md.mname) || strStartsWith(md.mname, "__sdr_"));
-                                let qm = if (isRootMethodShadow) "$root." + md.mname else joinKeyPrefix(pref, md.mname);
-                                let mExportKey = if (isRootMethodShadow) md.mname else qm;
-                                regDirtyExp(mExportKey, MkNameInfo {
-                                    qualifiedName: qm,
-                                    isPublic: isPublicVis(vis),
-                                    definedInMod: pref,
-                                    viaExplicitAlias: false,
-                                });
-                                if (pref != "" || isRootMethodShadow) {
-                                    ownVRev <- Cons((md.mname, qm), @ownVRev)
-                                }
-                            })
-                        },
-                        _ -> (),
-                    }
-                });
+                registerModuleDefExports(
+                    defs, pref, pkgOwner, preludePrimSet, typeOwners, conceptOwners,
+                    ownVRev, ownTRev, ownCRev,
+                    regDirtyExp
+                );
 
                 let (impPairs, modAliasPairs) = resolveModuleImports(imps, curPkg, pkgOwner, pref, cache, legacyLibRoots, avail, allExportKeys)?;
                 let symIntern: Map String String = mapWithCapacity(512);
