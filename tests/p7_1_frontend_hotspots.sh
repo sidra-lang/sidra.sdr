@@ -567,7 +567,8 @@ cat > "$TMP_DIR/test_builtin_span_cache.sdr" << EOF
 use std.str.intToStr
 use std.vec.vecLen
 use ast.{Span}
-use diag.{    diagReset, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagIsBuiltinFile,
+use diag.{
+    diagReset, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagIsBuiltinFile,
     diagPrebuildLineTables, diagSetCaptureWarnings, diagTakeCapturedWarnings,
     canonicalUnifyPath, cachedPkgPrefix
 }
