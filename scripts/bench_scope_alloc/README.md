@@ -1,6 +1,6 @@
 # Scoped allocation benchmarks
 
-Use separate baseline and candidate worktrees built with `make runtime bootstrap`. Run the scripts from the candidate checkout so both worktrees use the same workload:
+Use separate baseline and candidate worktrees built with `make runtime bootstrap` (detailed RSS/footprint profiling uses `/usr/bin/time -lp` on macOS arm64; Linux captures wall-clock comparisons via `compare.py`). Run the scripts from the candidate checkout so both worktrees use the same workload:
 
 ```sh
 bash scripts/bench_scope_alloc/measure.sh /path/to/baseline /path/to/results/baseline

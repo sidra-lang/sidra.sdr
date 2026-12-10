@@ -29,9 +29,17 @@ run_timed() {
 {
     git rev-parse HEAD
     uname -a
-    if command -v sysctl >/dev/null 2>&1; then sysctl -n hw.model hw.memsize; fi
+    if [[ "$(uname -s)" == "Darwin" ]] && command -v sysctl >/dev/null 2>&1; then
+        sysctl -n hw.model hw.memsize
+    elif [[ -r /proc/meminfo ]]; then
+        head -n 1 /proc/meminfo
+    fi
     "$CC" --version
-    shasum -a 256 build/sidra2 build/libsidra_runtime.a
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 build/sidra2 build/libsidra_runtime.a
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum build/sidra2 build/libsidra_runtime.a
+    fi
     git status --short
 } > "$out/toolchain.txt"
 "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$out/micro-normal" "$benchmark/workload.sdr"

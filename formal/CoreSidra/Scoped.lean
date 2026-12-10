@@ -27,7 +27,7 @@ and `runtime/src/conc.sdr`):
      reaches `IsDanglingScopedAccess` across arbitrary multi-step reductions (`SSteps`).
 
 3. **`parTabulate` Disjoint-Chunk Data-Race Freedom**:
-   - Models the exact chunking formula used in `rt_sdr_conc_par_tabulate` (`runtime/src/conc.sdr`).
+   - Models the exact chunking formula used in `rt_sdr_conc_par_tabulate64` (`runtime/src/conc.sdr`).
    - `parTabulate_chunks_disjoint`: distinct workers write strictly disjoint index intervals.
    - `parTabulate_chunks_cover`: every index `i < n` is covered by a unique worker.
    - `parTabulate_data_race_free`: combined with `SIsSend` read-only captures (including
@@ -1254,7 +1254,7 @@ theorem scoped_no_dangling_access {e e' : SExpr} {st' : SState} {τ : STy}
 
 /-! ## Part 4: `ImmArray` & `parTabulate` Disjoint-Chunk Data-Race Freedom -/
 
-/-- Exact chunk size formula matching `rt_sdr_conc_par_tabulate` in `runtime/src/conc.sdr`:
+/-- Exact chunk size formula matching `rt_sdr_conc_par_tabulate64` in `runtime/src/conc.sdr`:
     `chunk = (n + workers - 1) / workers`. -/
 def tabChunkSize (n workers : Nat) : Nat :=
   (n + workers - 1) / workers

@@ -56,12 +56,12 @@ def      extern   if       else     while    for      break
 continue let      cell     type     data     match    concept
 instance pub      use      as       true     false    Void
 ```
-Contextual keywords (recognized in specific syntactic positions and valid as ordinary identifiers elsewhere): `in` (`for x in xs`), `opaque` (`pub opaque data`), `verified`, `requires`, `ensures`, `invariant`, `decreases`, `noalloc`.
+Contextual keywords (recognized in specific syntactic positions and valid as ordinary identifiers elsewhere, e.g., `in` in `for x in xs`, `opaque` in `pub opaque data`, `verified`, `requires`, `ensures`, `invariant`, `decreases`, `forall`, and `exists` in §3.6, and `noalloc`, `ptr`, and `init` in §11.1).
 
 ### 2.4 Literals & Escapes
 - **Integers**: Decimal (`[0-9][0-9_]*`), hexadecimal (`0[xX][0-9a-fA-F_]+`), octal (`0[oO][0-7_]+`), and binary (`0[bB][01_]+`), defaulting to `Int` (64-bit signed integer `-9223372036854775808`..`9223372036854775807`; non-negative radix literals accept full 64-bit bit patterns `0x0000_0000_0000_0000`–`0xFFFF_FFFF_FFFF_FFFF`).
-  - Append `i32` for explicit 32-bit signed `Int32` literals (e.g. `42i32`, `-1i32`, `0xFFFFi32`), or `u16` for explicit 16-bit unsigned `UInt16` literals (e.g. `0u16`, `65535u16`). Legacy `i64` suffixes remain accepted as a deprecated alias for `Int` (`type Int64 = Int`).
-  - When the expected type is `Int32` or `UInt16`, un-suffixed integer literals in range are bidirectionally typed as `Int32`/`UInt16`. Un-suffixed out-of-range decimal literals (outside signed 64-bit range) are rejected statically.
+  - Append `i32` for explicit 32-bit signed `Int32` literals (e.g. `42i32`, `-1i32`, `0xFFFFi32`). Legacy `i64` suffixes remain accepted as a deprecated alias for `Int` (`type Int64 = Int`).
+  - When the expected type is `Int32`, in-range un-suffixed integer literals are bidirectionally typed as `Int32`. Un-suffixed out-of-range decimal literals (outside signed 64-bit range) are rejected statically. (`UInt16` values are freestanding-only and constructed via `__rtIntToU16`, not literal suffixes.)
 - **Floats**: Decimal with fractional part and optional exponent (`[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?`), defaulting to `Float` (`f64`).
   - Append `f32` for explicit 32-bit `Float32` literals (e.g. `1.5f32`, `-2.5f32`, `0f32`).
   - When the expected type is `Float32`, un-suffixed float literals are typed as `Float32`.
@@ -170,7 +170,7 @@ Sidra supports two execution forms:
 ## 5. Type System & Hindley-Milner Inference
 
 ### 5.1 Primitive & Built-in Types
-- **Scalars**: `Int` (64-bit signed integer; `type Int64 = Int`), `Int32` (32-bit signed C ABI integer), `UInt16` (16-bit unsigned integer), `Float` (IEEE 754 `f64`), `Float32` (`f32`), `Bool`, `Char`, `String`, `Void` (`()`).
+- **Scalars**: `Int` (64-bit signed integer; `type Int64 = Int`), `Int32` (32-bit signed C ABI integer), `Float` (IEEE 754 `f64`), `Float32` (`f32`), `Bool`, `Char`, `String`, `Void` (`()`), plus `--freestanding`-only `UInt16` (16-bit unsigned integer).
 - **Prelude ADTs & Containers**: `Option a` (`Some(v)`, `None`), `Result a e` (`Ok(v)`, `Err(e)`), `List a` (`Nil`, `Cons(a, List a)`), `Cell a`, `MutArray a`, `ImmArray a`.
 - **Hardware Vectors**: `Simd n e` (128-bit & 256-bit portable SIMD vectors via `std.simd`).
 - **FFI & Regions**: `Ptr` (strictly non-null; nullable C `void*` uses zero-cost `Option Ptr`), `ForeignPtr`, `ScopedPtr`, `GCHandle a`, `CFnPtr a`.
@@ -244,9 +244,15 @@ pub data User : Eq, Ord {
     name: String,
     age: Int,
 }
+```
+Or derive on an existing type without inline suffixes:
+```sidra
+pub data Member {
+    id: Int,
+    active: Bool,
+}
 
-// Or separately:
-instance Eq User
+instance Eq Member
 ```
 
 ### 6.4 Coherence & Orphan Rule
@@ -307,7 +313,7 @@ Escaping heap objects are managed by the pure Sidra `--freestanding` GC runtime 
 
 ### 10.1 Coinductive `Send` Rules
 A type `T` is `Send` if:
-- `T` is a scalar (`Int`, `Int32`, `UInt16`, `Float`, `Float32`, `Bool`, `Char`, `String`, `Void`), `AtomicInt`, or `Actor s` (unconditionally `Send`!).
+- `T` is a scalar (`Int`, `Int32`, `Float`, `Float32`, `Bool`, `Char`, `String`, `Void`, or `--freestanding`-only `UInt16`), `AtomicInt`, or `Actor s` (unconditionally `Send`!).
 - `T` is `MVar a`, `Chan a`, `Task a`, or `ImmArray a` where `a` is `Send`.
 - `T` is a tuple or ADT whose constructor fields are all `Send` (checked coinductively for recursive ADTs like `List a`).
 - `T` is a function type with mode `$Shared`.
