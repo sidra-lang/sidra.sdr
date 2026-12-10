@@ -60,6 +60,7 @@ data HofOptStats {
         hsClsDevirt: Cell Int,
         hsHofInlined: Cell Int,
         hsHofSpec: Cell Int,
+        hsDispatchSpec: Cell Int,
         hsLoopExpanded: Cell Int,
         hsCaptureProp: Cell Int,
     },
@@ -68,6 +69,8 @@ data HofOptStats {
 data CombOptCtx {
     coFns: Map String FunDef,
     coCalleesCache: Map String (List String),
+    coShallowBodyCache: Map String Bool,
+    coShallowParamCache: Map String Bool,
     coNewNamesRev: Cell (List String),
     coExterns: Map String ExternDef,
     coCtorMap: Map String (String, VariantInfo),
@@ -76,6 +79,7 @@ data CombOptCtx {
     coFlatClsMap: Map String String,
     coSpecMap: Map String String,
     coSpecCount: Cell Int,
+    coDispatchSpecCount: Cell Int,
     coFnInlines: Cell Int,
     coIdCnt: Cell Int,
     coCompact: Bool,
@@ -1035,6 +1039,228 @@ def coRewriteSelfCallsInSpecBody(
     _ -> mapChildren(tm, c -> coRewriteSelfCallsInSpecBody(c, origFnName, specFnName, specScm, paramExpansions)),
 }
 
+def coNthVarDecl(vds: List VarDecl, idx: Int): Option VarDecl = match vds {
+    Nil -> None,
+    Cons(h, t) -> if (idx == 0) Some(h) else coNthVarDecl(t, idx - 1),
+}
+
+def coCountTermNodesInArm(a: CoreArm, rem: Cell Int): Bool =
+    (match a.caGuard { Some(g) -> coCountTermNodesBounded(g, rem), None -> true })
+    && coCountTermNodesBounded(a.caBody, rem)
+
+def coCheckShallowDispatchTerm(tm: TaggedTerm, externs: Map String ExternDef, hasDispatchMatch: Cell Bool): Bool = {
+    let ty = schemeBody(tm.tscm);
+    if (!isTypeConcrete(ty) || typeBlocksOpt(ty)) false
+    else match tm.tnode {
+        TmWhile(c, b) -> coCheckShallowDispatchTerm(c, externs, hasDispatchMatch) && coCheckShallowDispatchTerm(b, externs, hasDispatchMatch),
+        TmLit(_) -> true,
+        TmVar(_) -> true,
+        TmGlobalVar(_) -> true,
+        TmMakeCls(vd, cls, body) ->
+            !listContainsStr(cls.clsFvs, vd.vname)
+            && !typeBlocksOpt(schemeBody(vd.vscm))
+            && coCheckShallowDispatchTerm(body, externs, hasDispatchMatch),
+        TmApplyDir(vd, args) ->
+            vd.vname != "$gs$contract_fail"
+            && (match intrinsicSendClosureArg(vd.vname) { Some(_) -> false, None -> true })
+            && !mapContains(externs, vd.vname)
+            && all(args, a -> coCheckShallowDispatchTerm(a, externs, hasDispatchMatch)),
+        TmLet(vd, v, b) ->
+            !typeBlocksOpt(schemeBody(vd.vscm))
+            && coCheckShallowDispatchTerm(v, externs, hasDispatchMatch)
+            && coCheckShallowDispatchTerm(b, externs, hasDispatchMatch),
+        TmMakeData(_, _, fs, fTys, tArgs) ->
+            !coTypeListBlocksOpt(fTys)
+            && !coTypeListBlocksOpt(tArgs)
+            && all(fs, f -> coCheckShallowDispatchTerm(f, externs, hasDispatchMatch)),
+        TmMatch(s, arms) -> {
+            let nArms = listLen(arms);
+            if (nArms >= 2) hasDispatchMatch <- true;
+            if (nArms > 48 || !all(arms, (a: CoreArm) -> leafPatOk(a.caPat))) false
+            else if (!coCheckShallowDispatchTerm(s, externs, hasDispatchMatch)) false
+            else {
+                let armBudgetOk =
+                    if (nArms > 6) {
+                        let rem = cell (nArms * 36);
+                        all(arms, (a: CoreArm) -> coCountTermNodesInArm(a, rem))
+                    } else true;
+                armBudgetOk
+                    && all(arms, (a: CoreArm) ->
+                        (match a.caGuard { Some(g) -> coCheckShallowDispatchTerm(g, externs, hasDispatchMatch), None -> true })
+                        && coCheckShallowDispatchTerm(a.caBody, externs, hasDispatchMatch)
+                    )
+            }
+        },
+        _ -> !anyChild(tm, c -> !coCheckShallowDispatchTerm(c, externs, hasDispatchMatch)),
+    }
+}
+
+def coIsShallowDispatchBodyOkCached(cctx: CombOptCtx, fd: FunDef): Bool =
+    match mapGet(cctx.coShallowBodyCache, fd.fnName) {
+        Some(ok) -> ok,
+        None -> {
+            let hasDispatchMatch = cell false;
+            let ok =
+                coTermNodesWithin(fd.fnBody, 640)
+                && coTermPatNodesWithin(fd.fnBody, 200)
+                && coCheckShallowDispatchTerm(fd.fnBody, cctx.coExterns, hasDispatchMatch)
+                && @hasDispatchMatch;
+            mapInsert(cctx.coShallowBodyCache, fd.fnName, ok);
+            ok
+        },
+    }
+
+def coShallowDispatchClsFvsOk(
+    cctx: CombOptCtx,
+    clsFd: FunDef,
+    callFvs: List String,
+    paramName: String,
+    depth: Int
+): Bool = {
+    let ok = cell true;
+    forEachZip(clsFd.fnFvs, callFvs, (fvd: VarDecl, cfv: String) ->
+        if (@ok && cfv == paramName) {
+            let subUses = cell 0;
+            let subFwd = cell false;
+            if (!coParamUsedInShallowDispatch(cctx, clsFd.fnBody, fvd.vname, depth, subUses, subFwd) || @subUses == 0) {
+                ok <- false
+            }
+        }
+    );
+    @ok
+}
+
+def coShallowDispatchDirArgsOk(
+    cctx: CombOptCtx,
+    calleeName: String,
+    args: List TaggedTerm,
+    curIdx: Int,
+    paramName: String,
+    depth: Int,
+    useCount: Cell Int,
+    forwardedToHof: Cell Bool
+): Bool = match args {
+    Nil -> true,
+    Cons(a, rest) -> {
+        let aOk = match a.tnode {
+            TmVar(v) if (v == paramName) -> match mapGet(cctx.coFns, calleeName) {
+                None -> false,
+                Some(subFd) -> match coNthVarDecl(subFd.fnParams, curIdx) {
+                    None -> false,
+                    Some(subParam) -> match schemeBody(subParam.vscm) {
+                        TyArr(_, _, _) ->
+                            if (
+                                coParamInvariantAndOnlyCalledInTerm(subFd.fnBody, subFd.fnName, subParam.vname, curIdx)
+                                && hlParamCalledAsClosure(subFd.fnBody, subParam.vname)
+                            ) {
+                                useCount <- @useCount + 1;
+                                forwardedToHof <- true;
+                                true
+                            } else if (depth > 0 && !termCallsFn(subFd.fnBody, subFd.fnName)) {
+                                let subUses = cell 0;
+                                let subFwd = cell false;
+                                if (coParamUsedInShallowDispatch(cctx, subFd.fnBody, subParam.vname, depth - 1, subUses, subFwd) && @subUses > 0) {
+                                    useCount <- @useCount + 1;
+                                    forwardedToHof <- true;
+                                    true
+                                } else false
+                            } else false,
+                        _ -> false,
+                    },
+                },
+            },
+            _ -> coParamUsedInShallowDispatch(cctx, a, paramName, depth, useCount, forwardedToHof),
+        };
+        aOk && coShallowDispatchDirArgsOk(cctx, calleeName, rest, curIdx + 1, paramName, depth, useCount, forwardedToHof)
+    },
+}
+
+def coParamUsedInShallowDispatch(
+    cctx: CombOptCtx,
+    tm: TaggedTerm,
+    paramName: String,
+    depth: Int,
+    useCount: Cell Int,
+    forwardedToHof: Cell Bool
+): Bool = match tm.tnode {
+    TmLit(_) -> true,
+    TmGlobalVar(_) -> true,
+    TmVar(v) -> v != paramName,
+    TmApplyCls(callee, args) -> {
+        let calleeOk = match callee.tnode {
+            TmVar(v) if (v == paramName) -> {
+                useCount <- @useCount + 1;
+                true
+            },
+            _ -> coParamUsedInShallowDispatch(cctx, callee, paramName, depth, useCount, forwardedToHof),
+        };
+        calleeOk && all(args, a -> coParamUsedInShallowDispatch(cctx, a, paramName, depth, useCount, forwardedToHof))
+    },
+    TmApplyDir(vd, args) ->
+        coShallowDispatchDirArgsOk(cctx, vd.vname, args, 0, paramName, depth, useCount, forwardedToHof),
+    TmMakeCls(vd, cls, body) ->
+        if (listContainsStr(cls.clsFvs, paramName)) {
+            if (depth <= 0 || listContainsStr(cls.clsFvs, vd.vname)) false
+            else match mapGet(cctx.coFns, cls.clsEntry) {
+                Some(clsFd) if (listLen(clsFd.fnFvs) == listLen(cls.clsFvs)) -> {
+                    let fvUsedOk = coShallowDispatchClsFvsOk(cctx, clsFd, cls.clsFvs, paramName, depth - 1);
+                    let bodyUses = cell 0;
+                    let bodyFwd = cell false;
+                    let bodyOk = fvUsedOk && coParamUsedInShallowDispatch(cctx, body, vd.vname, depth - 1, bodyUses, bodyFwd);
+                    if (bodyOk && @bodyUses > 0) {
+                        useCount <- @useCount + 1;
+                        if (@bodyFwd) forwardedToHof <- true;
+                        if (vd.vname == paramName) true
+                        else coParamUsedInShallowDispatch(cctx, body, paramName, depth, useCount, forwardedToHof)
+                    } else false
+                },
+                _ -> false,
+            }
+        } else if (vd.vname == paramName) true
+        else coParamUsedInShallowDispatch(cctx, body, paramName, depth, useCount, forwardedToHof),
+    TmLet(vd, e1, e2) ->
+        coParamUsedInShallowDispatch(cctx, e1, paramName, depth, useCount, forwardedToHof)
+        && (if (vd.vname == paramName) true else coParamUsedInShallowDispatch(cctx, e2, paramName, depth, useCount, forwardedToHof)),
+    TmMatch(s, arms) ->
+        coParamUsedInShallowDispatch(cctx, s, paramName, depth, useCount, forwardedToHof)
+        && all(arms, (a: CoreArm) ->
+            if (patBindsName(a.caPat, paramName)) true
+            else (match a.caGuard { Some(g) -> coParamUsedInShallowDispatch(cctx, g, paramName, depth, useCount, forwardedToHof), None -> true })
+                && coParamUsedInShallowDispatch(cctx, a.caBody, paramName, depth, useCount, forwardedToHof)
+        ),
+    _ -> !anyChild(tm, c -> !coParamUsedInShallowDispatch(cctx, c, paramName, depth, useCount, forwardedToHof)),
+}
+
+def coIsShallowDispatchParamOkCached(cctx: CombOptCtx, targetFd: FunDef, paramName: String, paramIdx: Int): Bool = {
+    let key = targetFd.fnName + "#" + intToStr(paramIdx);
+    match mapGet(cctx.coShallowParamCache, key) {
+        Some(ok) -> ok,
+        None -> {
+            let useCount = cell 0;
+            let forwardedToHof = cell false;
+            let ok =
+                coParamUsedInShallowDispatch(cctx, targetFd.fnBody, paramName, 3, useCount, forwardedToHof)
+                && (@useCount >= 2 || @forwardedToHof);
+            mapInsert(cctx.coShallowParamCache, key, ok);
+            ok
+        },
+    }
+}
+
+def coHasAnyKnownClosureArg(params: List VarDecl, args: List TaggedTerm, cenv: CoEnv, cctx: CombOptCtx): Bool = match (params, args) {
+    (Cons(p, pr), Cons(a, ar)) -> {
+        let hit = match schemeBody(p.vscm) {
+            TyArr(_, _, _) -> match coResolveKnownArgClosure(a, cenv, cctx) {
+                Some(_) -> true,
+                None -> false,
+            },
+            _ -> false,
+        };
+        hit || coHasAnyKnownClosureArg(pr, ar, cenv, cctx)
+    },
+    _ -> false,
+}
+
 def coTrySpecializeHofLoop(
     cctx: CombOptCtx,
     targetFd: FunDef,
@@ -1042,13 +1268,15 @@ def coTrySpecializeHofLoop(
     cenv: CoEnv,
     cExportSet: Map String Bool,
     sp: Span,
-    resScm: Scheme
+    resScm: Scheme,
+    isShallowDispatch: Bool
 ): Option TaggedTerm =
     if (
         listLen(targetFd.fnParams) != listLen(callArgs)
         || strContains(targetFd.fnName, "$spec$")
         || typeBlocksOpt(schemeBody(targetFd.fnScm))
         || !coInlineParamsMatchArgs(targetFd.fnParams, callArgs)
+        || (isShallowDispatch && (!coHasAnyKnownClosureArg(targetFd.fnParams, callArgs, cenv, cctx) || !coIsShallowDispatchBodyOkCached(cctx, targetFd)))
     ) None
     else {
         let choicesRev: Cell (List (Option (ClosureSpec, FunDef))) = cell Nil;
@@ -1061,7 +1289,15 @@ def coTrySpecializeHofLoop(
             let i = @idx;
             let specHit: Option (ClosureSpec, FunDef) = match schemeBody(pvd.vscm) {
                 TyArr(_, _, _) ->
-                    if (coParamInvariantAndOnlyCalledInTerm(targetFd.fnBody, targetFd.fnName, pvd.vname, i)) {
+                    if (isShallowDispatch) {
+                        match coResolveKnownArgClosure(argTm, cenv, cctx) {
+                            Some((cls, clsFd)) if (listLen(clsFd.fnFvs) <= 8) ->
+                                if (coIsShallowDispatchParamOkCached(cctx, targetFd, pvd.vname, i)) {
+                                    Some((cls, clsFd))
+                                } else None,
+                            _ -> None,
+                        }
+                    } else if (coParamInvariantAndOnlyCalledInTerm(targetFd.fnBody, targetFd.fnName, pvd.vname, i)) {
                         coResolveKnownArgClosure(argTm, cenv, cctx)
                     } else None,
                 _ -> None,
@@ -1113,17 +1349,26 @@ def coTrySpecializeHofLoop(
                     None -> None,
                 },
                 None -> {
-                    let maxSpecs = if (cctx.coCompact) 12 else 512;
-                    let maxSpecNodes = if (cctx.coCompact) 64 else 128;
-                    if (
-                        @cctx.coSpecCount >= maxSpecs
-                        || !coTermNodesWithin(targetFd.fnBody, maxSpecNodes)
-                        || !coTermPatNodesWithin(targetFd.fnBody, 32)
-                    ) None
+                    let budgetOk =
+                        if (isShallowDispatch) {
+                            !cctx.coCompact && @cctx.coDispatchSpecCount < 384
+                        } else {
+                            let maxSpecs = if (cctx.coCompact) 12 else 512;
+                            let maxSpecNodes = if (cctx.coCompact) 64 else 128;
+                            @cctx.coSpecCount < maxSpecs
+                                && coTermNodesWithin(targetFd.fnBody, maxSpecNodes)
+                                && coTermPatNodesWithin(targetFd.fnBody, 32)
+                        };
+                    if (!budgetOk) None
                     else {
                         let specName = coAllocUniqueFnName(cctx, targetFd.fnName, "$spec$");
-                        cctx.coSpecCount <- @cctx.coSpecCount + 1;
-                        cctx.coStats.hsHofSpec <- @cctx.coStats.hsHofSpec + 1;
+                        if (isShallowDispatch) {
+                            cctx.coDispatchSpecCount <- @cctx.coDispatchSpecCount + 1;
+                            cctx.coStats.hsDispatchSpec <- @cctx.coStats.hsDispatchSpec + 1
+                        } else {
+                            cctx.coSpecCount <- @cctx.coSpecCount + 1;
+                            cctx.coStats.hsHofSpec <- @cctx.coStats.hsHofSpec + 1
+                        };
                         mapInsert(cctx.coSpecMap, specKey, specName);
 
                         let specParamsRev: Cell (List VarDecl) = cell Nil;
@@ -2042,7 +2287,7 @@ def coOptTerm(
                             else None;
                         match loopExpOpt {
                             Some(expanded) -> expanded,
-                            None -> match coTrySpecializeHofLoop(cctx, calleeFd, args1, cenv, cExportSet, sp, sc) {
+                            None -> match coTrySpecializeHofLoop(cctx, calleeFd, args1, cenv, cExportSet, sp, sc, false) {
                                 Some(specCall) -> specCall,
                                 None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
                             },
@@ -2086,11 +2331,27 @@ def coOptTerm(
                             !cctx.coCompact
                             && callerName != calleeFd.fnName
                             && match calleeFd.fnFvs { Nil -> true, _ -> false }
-                            && hlTermHasWhile(calleeFd.fnBody)
                         ) {
-                            match coTrySpecializeHofLoop(cctx, calleeFd, args1, cenv, cExportSet, sp, sc) {
+                            let whileSpecOpt =
+                                if (hlTermHasWhile(calleeFd.fnBody)) {
+                                    coTrySpecializeHofLoop(cctx, calleeFd, args1, cenv, cExportSet, sp, sc, false)
+                                } else None;
+                            match whileSpecOpt {
                                 Some(specCall) -> specCall,
-                                None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
+                                None ->
+                                    if (
+                                        !mapContains(cctx.coSkipFns, callerName)
+                                        && !mapContains(cctx.coSkipFns, calleeFd.fnName)
+                                        && calleeFd.fnName != "main"
+                                        && !strStartsWith(calleeFd.fnName, "__ctor_")
+                                    ) {
+                                        match coTrySpecializeHofLoop(cctx, calleeFd, args1, cenv, cExportSet, sp, sc, true) {
+                                            Some(specCall) -> specCall,
+                                            None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
+                                        }
+                                    } else {
+                                        TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) }
+                                    },
                             }
                         } else {
                             TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) }
@@ -2204,6 +2465,8 @@ def optimizeCoreCombinatorsImpl(
     let cctx = CombOptCtx {
         coFns: fns,
         coCalleesCache: mapNew(),
+        coShallowBodyCache: mapNew(),
+        coShallowParamCache: mapNew(),
         coNewNamesRev: cell Nil,
         coExterns: externs,
         coCtorMap: ctorMap,
@@ -2212,6 +2475,7 @@ def optimizeCoreCombinatorsImpl(
         coFlatClsMap: mapNew(),
         coSpecMap: mapNew(),
         coSpecCount: cell 0,
+        coDispatchSpecCount: cell 0,
         coFnInlines: cell 0,
         coIdCnt: nextBinderId,
         coCompact: compactMode,
@@ -2220,6 +2484,7 @@ def optimizeCoreCombinatorsImpl(
             hsClsDevirt: cell 0,
             hsHofInlined: cell 0,
             hsHofSpec: cell 0,
+            hsDispatchSpec: cell 0,
             hsLoopExpanded: cell 0,
             hsCaptureProp: cell 0,
         },
@@ -2272,6 +2537,7 @@ def optimizeCoreCombinatorsImpl(
                 + " cls_devirt=" + intToStr(@st.hsClsDevirt)
                 + " hof_inlined=" + intToStr(@st.hsHofInlined)
                 + " hof_spec=" + intToStr(@st.hsHofSpec)
+                + " dispatch_spec=" + intToStr(@st.hsDispatchSpec)
                 + " loop_expanded=" + intToStr(@st.hsLoopExpanded)
                 + " capture_prop=" + intToStr(@st.hsCaptureProp)
             )
