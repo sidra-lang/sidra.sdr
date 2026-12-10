@@ -37,11 +37,18 @@ class LspClient:
                 break
             self._stderr_chunks.append(chunk)
 
-    def send(self, payload: dict) -> None:
+    def encode_msg(self, payload: dict) -> bytes:
         body = json.dumps(payload).encode("utf-8")
-        header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+
+    def send(self, payload: dict) -> None:
         assert self.proc.stdin is not None
-        self.proc.stdin.write(header + body)
+        self.proc.stdin.write(self.encode_msg(payload))
+        self.proc.stdin.flush()
+
+    def send_burst(self, payloads: list[dict]) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(b"".join(self.encode_msg(p) for p in payloads))
         self.proc.stdin.flush()
 
     def read_message(self) -> dict:
@@ -66,6 +73,13 @@ class LspClient:
         body = self.proc.stdout.read(content_len)
         return json.loads(body.decode("utf-8"))
 
+    def wait_response(self, req_id: int) -> dict:
+        while True:
+            resp = self.read_message()
+            if "id" in resp and resp["id"] == req_id:
+                return resp
+            self.notifications.append(resp)
+
     def request(self, method: str, params: dict | None = None) -> dict:
         req_id = self.next_id
         self.next_id += 1
@@ -73,11 +87,28 @@ class LspClient:
         if params is not None:
             msg["params"] = params
         self.send(msg)
-        while True:
-            resp = self.read_message()
-            if "id" in resp and resp["id"] == req_id:
-                return resp
-            self.notifications.append(resp)
+        return self.wait_response(req_id)
+
+    def notify_raw(self, method: str, params: dict | None = None) -> None:
+        msg: dict = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.send(msg)
+
+    def sync(self) -> None:
+        self.request("workspace/symbol", {"query": "__sync__"})
+
+    def sync_clear(self) -> None:
+        self.sync()
+        self.notifications.clear()
+
+    def diags_for(self, uri: str) -> list[list[dict]]:
+        return [
+            n["params"]["diagnostics"]
+            for n in self.notifications
+            if n.get("method") == "textDocument/publishDiagnostics"
+            and n.get("params", {}).get("uri") == uri
+        ]
 
     def notify(self, method: str, params: dict | None = None) -> None:
         if method in ("textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"):
@@ -86,10 +117,7 @@ class LspClient:
                 n for n in self.notifications
                 if n.get("method") != "textDocument/publishDiagnostics"
             ]
-        msg: dict = {"jsonrpc": "2.0", "method": method}
-        if params is not None:
-            msg["params"] = params
-        self.send(msg)
+        self.notify_raw(method, params)
 
     def wait_notification(self, method: str) -> dict:
         for i, n in enumerate(self.notifications):

@@ -29,7 +29,7 @@ void gc_leave_blocking(void);
 void gc_enter_idle(void);
 void gc_leave_idle(void);
 
-/* Internal scheduler observation hooks used by `sdr_conc.c` */
+/* Internal scheduler observation hooks used by `runtime/src/conc.sdr` */
 #define GC_SCHED_STATE_RUNNING 0u
 #define GC_SCHED_STATE_BLOCKED 1u
 #define GC_SCHED_STATE_PARKED  2u
@@ -115,7 +115,7 @@ void *gc_handle_try_get(int64_t handle);
 int32_t gc_handle_is_valid(int64_t handle);
 void gc_handle_free(int64_t handle);
 
-/* STW hooks used by `sdr_conc.c` to trace in-flight concurrent containers & finalize dead handles */
+/* STW hooks used by `runtime/src/conc.sdr` to trace in-flight concurrent containers & finalize dead handles */
 bool gc_is_obj_marked(const void *payload_ptr);
 bool gc_mark_ptr(const void *payload_ptr);
 

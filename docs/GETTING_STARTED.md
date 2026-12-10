@@ -126,7 +126,7 @@ pub data User : Eq, Ord {
 }
 ```
 
-Use `sidra doc std.generic`, `sidra doc std.show`, `sidra doc std.len`, or `sidra doc std.codec` to inspect standard concepts and derivable traits.
+Use `sidra doc std.generic`, `sidra doc std.show`, or `sidra doc std.codec` to inspect standard concepts and derivable traits.
 
 ### Error Handling with `Result`, `Option`, and `?`
 
@@ -152,16 +152,18 @@ def parsePair(a: String, b: String): Result Int String = {
 ### Zero-Copy Scoped FFI (`ForeignPtr` & `ScopedPtr`)
 
 ```sidra
+use sys.ffi.{foreignAlloc, withForeign, setByte, byteAt}
+
 def readHeader(): Int = {
-    let fp = foreignPtrAlloc(64i64);
-    withForeignPtr(fp, p -> {
-        scopedPtrSetByte(p, 0, 42);
-        scopedPtrByteAt(p, 0)
+    let fp = foreignAlloc(64);
+    withForeign(fp, p -> {
+        setByte(p, 0, 42);
+        byteAt(p, 0)
     })
 }
 ```
 
-The compiler prevents `p: ScopedPtr` or a `$Scoped` closure from escaping `withForeignPtr`.
+The compiler prevents `p: ScopedPtr` or a `$Scoped` closure from escaping `withForeign`.
 
 ---
 

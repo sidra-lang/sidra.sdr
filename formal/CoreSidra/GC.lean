@@ -19,8 +19,8 @@ Lean 4 core) of Sidra's runtime memory manager and compiler GC layout emission:
      word `0` ADT variant tags) never set mask bits (`mask.testBit idx = false`).
 
 2. **Sticky-Mark Generational GC State, Write Barrier & Invariant**
-   (`runtime/runtime/gc_bitmap.c`: `mark_bits`, `HEADER_REMEMBERED_BIT`, `remset`,
-    `gc_write_barrier`):
+   (`runtime/src/gc_*.sdr`: `mark_bits`, `headerRememberedBit`, `remset`,
+    `rt_gc_write_barrier`):
    - True semantic object-graph reachability (`Reachable`) independent of masks and
      generations.
    - Generational heap invariant (`GenHeapInv`) coupling pointer validity, exact mask
@@ -419,7 +419,7 @@ theorem checkProgramGcLayouts_sound {adts : List AdtDef}
 
 /-! ## Part 2: Sticky-Mark Generational GC State, Reachability & Invariant -/
 
-/-- Abstract generational GC state modeling `runtime/runtime/gc_bitmap.c`:
+/-- Abstract generational GC state modeling the freestanding GC (`runtime/src/gc_*.sdr`):
     - `heap`: slot-indexed table of live/allocated (`some obj`) or swept (`none`) slots;
     - `markBits`: sticky mark bitmap (`true` = Old generation, `false` = Young nursery);
     - `rememberedBit`: per-object `HEADER_REMEMBERED_BIT` deduplication flag;
@@ -651,7 +651,7 @@ theorem gcAllocCell_preserves_inv (s : GcState) (initWord : Word)
     simp only [List.mem_singleton] at hvMem
     exact hPtr v hvMem.symm
 
-/-- Sticky generational write barrier (`gc_write_barrier` in `gc_bitmap.c`):
+/-- Sticky generational write barrier (`rt_gc_write_barrier` in `runtime/src/gc_alloc.sdr`):
     if mutated container `u` is in the Old generation (`markBits[u] = true`) and not
     yet remembered (`rememberedBit[u] = false`), sets `HEADER_REMEMBERED_BIT` and
     pushes `u` onto `remset`. -/
@@ -664,7 +664,7 @@ def gcWriteBarrier (s : GcState) (u : ObjId) : GcState :=
     s
 
 /-- Mutating word store with sticky generational write barrier
-    (`cellSet` / `arraySet` + `gc_write_barrier(u)` in `gc_bitmap.c`). -/
+    (`c <- v` / `arraySet` + `rt_gc_write_barrier(u)` in `runtime/src/gc_alloc.sdr`). -/
 def gcWriteBarrierStore (s : GcState) (u : ObjId) (idx : Nat) (newWord : Word) : GcState :=
   match s.heap[u]? with
   | some (some objU) =>
@@ -852,7 +852,7 @@ theorem gcWriteBarrierStore_preserves_inv (s : GcState) (u : ObjId) (idx : Nat) 
 /-! ### Exact Mask-Guided Child Scanning (`scannedChildren`) -/
 
 /-- Scan payload words starting at `idx`, collecting target `ObjId`s at positions
-    covered by `hdrMask` (`drain_mark_stack` / `scan_object_children_only` in `gc_bitmap.c`). -/
+    covered by `hdrMask` (`drainMarkStack` / `scanObjectChildrenOnly` in `runtime/src/gc_mark.sdr`). -/
 def scannedChildrenAux (hdrMask : Option Nat) (idx : Nat) : List Word → List ObjId
   | [] => []
   | w :: ws =>
@@ -1118,9 +1118,9 @@ def isYoungObj (s : GcState) (oid : ObjId) : Bool :=
 def isOldObj (s : GcState) (oid : ObjId) : Bool :=
   isAllocated s.heap oid && decide (s.markBits[oid]? = some true)
 
-/-- Initial Young-generation mark seeds in Sticky Minor GC (`gc_bitmap.c`):
-    ONLY Young roots (`try_mark_ptr_push` skips Old roots whose `mark_bit` is already `1`)
-    and Young children of remembered Old containers (`scan_object_children_only` on `remset`). -/
+/-- Initial Young-generation mark seeds in Sticky Minor GC (`runtime/src/gc_mark.sdr`):
+    ONLY Young roots (`tryMarkPtrPush` skips Old roots whose `mark_bit` is already `1`)
+    and Young children of remembered Old containers (`scanObjectChildrenOnly` on `remset`). -/
 def minorInitYoungMarks (s : GcState) (roots : List ObjId) : List Bool :=
   (List.range s.heap.length).map fun v =>
     isYoungObj s v &&
@@ -1149,7 +1149,7 @@ def minorSurvives (s : GcState) (roots : List ObjId) : List Bool :=
     isOldObj s oid || decide (youngMarked[oid]? = some true)
 
 /-- **Executable Sticky Minor GC (`minorGcCollect`)**, faithfully modeling
-    `gc_collect_locked(..., is_major = false)` in `runtime/runtime/gc_bitmap.c`. -/
+    minor collection in `runtime/src/gc_collect.sdr`. -/
 def minorGcCollect (s : GcState) (roots : List ObjId) : GcState :=
   let n := s.heap.length
   let survived := minorSurvives s roots
@@ -1194,7 +1194,7 @@ def majorMarkClosure (heap : List (Option HeapObj)) (roots : List ObjId) : List 
   iterStep (majorMarkStep heap) heap.length (majorInitMarks heap roots)
 
 /-- **Executable Full Major GC (`majorGcCollect`)**, faithfully modeling
-    `gc_collect_locked(..., is_major = true)` in `runtime/runtime/gc_bitmap.c`. -/
+    major collection in `runtime/src/gc_collect.sdr`. -/
 def majorGcCollect (s : GcState) (roots : List ObjId) : GcState :=
   let n := s.heap.length
   let survived := majorMarkClosure s.heap roots

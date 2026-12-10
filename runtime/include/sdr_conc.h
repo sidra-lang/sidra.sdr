@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Traced & swept by `gc_bitmap.c` during stop-the-world collection */
+/* Traced & swept by `runtime/src/gc_*.sdr` during stop-the-world collection */
 void sdr_conc_mark_roots(void);
 void sdr_conc_sweep_unreachable(void);
 void sdr_conc_on_shutdown(void);

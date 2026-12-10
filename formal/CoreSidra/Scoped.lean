@@ -3,8 +3,8 @@
 # and `ImmArray` / `parTabulate` Data-Race Freedom
 
 This module provides zero-`sorry` machine-checked Lean 4 proofs for the extensions
-added to `sidra.sdr` (`src/infer.sdr`, `src/codegen.sdr`, `runtime/runtime/gc_bitmap.c`,
-and `runtime/runtime/sdr_conc.c`):
+added to `sidra.sdr` (`src/infer.sdr`, `src/codegen.sdr`, `runtime/src/gc_*.sdr`,
+and `runtime/src/conc.sdr`):
 
 1. **3-Point Capture-Mode Lattice (`SMode`: `shared <: local <: scoped`)**:
    - Proves reflexivity, transitivity, antisymmetry of `SModeSub`, and least-upper-bound
@@ -27,7 +27,7 @@ and `runtime/runtime/sdr_conc.c`):
      reaches `IsDanglingScopedAccess` across arbitrary multi-step reductions (`SSteps`).
 
 3. **`parTabulate` Disjoint-Chunk Data-Race Freedom**:
-   - Models the exact chunking formula used in `sdr_conc_par_tabulate64` (`sdr_conc.c`).
+   - Models the exact chunking formula used in `rt_sdr_conc_par_tabulate64` (`runtime/src/conc.sdr`).
    - `parTabulate_chunks_disjoint`: distinct workers write strictly disjoint index intervals.
    - `parTabulate_chunks_cover`: every index `i < n` is covered by a unique worker.
    - `parTabulate_data_race_free`: combined with `SIsSend` read-only captures (including
@@ -1254,7 +1254,7 @@ theorem scoped_no_dangling_access {e e' : SExpr} {st' : SState} {τ : STy}
 
 /-! ## Part 4: `ImmArray` & `parTabulate` Disjoint-Chunk Data-Race Freedom -/
 
-/-- Exact chunk size formula matching `sdr_conc_par_tabulate64` in `runtime/runtime/sdr_conc.c`:
+/-- Exact chunk size formula matching `rt_sdr_conc_par_tabulate64` in `runtime/src/conc.sdr`:
     `chunk = (n + workers - 1) / workers`. -/
 def tabChunkSize (n workers : Nat) : Nat :=
   (n + workers - 1) / workers
