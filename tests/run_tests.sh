@@ -7373,7 +7373,7 @@ fi
 cat > "$TMP_DIR/t39_win64_abi.sdr" << 'EOF'
 use std.option.None
 use std.result.{Ok, Err}
-use loader.{loadSingleSourceProgramWithPkgsNamed, MkPkgSpec}
+use loader.{loadSingleSourceProgramWithPkgsNamed, PkgSpec}
 use infer.inferProgram
 use core.pipeline.lowerToCore
 use codegen.emitProgramLlvmIrForTarget
@@ -7408,7 +7408,7 @@ def main(): Void = {
         + "    let _ = c_pair16(Pair16 { x: 1.0, y: 2.0 });\n"
         + "    ()\n"
         + "}\n";
-    let spec = MkPkgSpec { pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
+    let spec = PkgSpec { pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
     match loadSingleSourceProgramWithPkgsNamed("win64.sdr", src, spec, Nil, Nil) {
         Err(e) -> printLn("LOAD_ERR:" + e),
         Ok(defs) -> match inferProgram(defs) {
@@ -10542,8 +10542,8 @@ use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
 use std.str.{intToStr, i64ToStr}
 use ast.emptySpan
 use diag.{diagRegisterFile, diagReset, diagLastError}
-use lexer.{MkToken, TkEof, tokenizeInFile}
-use parser.{Parser, MkParser, newParser, parseExpr, parseDefinition, parseFileModule}
+use lexer.{Token, TkEof, tokenizeInFile}
+use parser.{Parser, newParser, parseExpr, parseDefinition, parseFileModule}
 
 extern "gc_collect_major" def collectNow(): Void
 extern "gc_heap_live_bytes" def liveNow(): Int64
@@ -10580,11 +10580,11 @@ def main(): Void = {
     let pendRes = match tokenizeInFile(dsrc, 0) {
         Err(e) -> e,
         Ok(dts) -> {
-            let p5 = MkParser {
+            let p5 = Parser {
                 tokens: dts,
                 idx: cellNew(0),
                 pushedSym: cellNew(None),
-                eofTok: MkToken { kind: TkEof, span: emptySpan(), hadNewline: true },
+                eofTok: Token { kind: TkEof, span: emptySpan(), hadNewline: true },
                 pendingItems: cellNew(Nil),
                 freshId: cellNew(0),
             };
@@ -10617,11 +10617,11 @@ def main(): Void = {
     let incRes = match tokenizeInFile(bufToString(mb), 0) {
         Err(e) -> e,
         Ok(mts) -> {
-            let mp = MkParser {
+            let mp = Parser {
                 tokens: mts,
                 idx: cellNew(0),
                 pushedSym: cellNew(None),
-                eofTok: MkToken { kind: TkEof, span: emptySpan(), hadNewline: true },
+                eofTok: Token { kind: TkEof, span: emptySpan(), hadNewline: true },
                 pendingItems: cellNew(Nil),
                 freshId: cellNew(0),
             };
@@ -34021,5 +34021,106 @@ PASS=$((PASS + 1))
 # 116. P8.4 Contract & Refinement Propagation Beyond Bounds
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_4_refinement_elide.sh
 PASS=$((PASS + 1))
+
+# 117. Submodule Mk* style warning regression (cold, dirty sdri_hit, hit, --no-cache, external dep & hint short name)
+ABS_SIDRA_117="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+MK_DEP_DIR="$TMP_DIR/mk_sub_dep"
+mkdir -p "$MK_DEP_DIR/src"
+cat > "$MK_DEP_DIR/sidra.toml" << 'EOF'
+name = "extdep"
+version = "0.1.0"
+EOF
+cat > "$MK_DEP_DIR/src/api.sdr" << 'EOF'
+pub data Box { MkExternalBox { value: Int } }
+pub def readBox(b: Box): Int = b.value
+EOF
+git -C "$MK_DEP_DIR" init -q
+git -C "$MK_DEP_DIR" add .
+git -C "$MK_DEP_DIR" -c user.email="test@example.invalid" -c user.name="Test" commit -qm "fixture"
+git -C "$MK_DEP_DIR" tag v0.1.0
+
+MK_SUB_DIR="$TMP_DIR/mk_sub_lint"
+mkdir -p "$MK_SUB_DIR/src"
+cat > "$MK_SUB_DIR/sidra.toml" << EOF
+name = "mk_sub_lint"
+version = "0.1.0"
+entry = "src/main.sdr"
+[deps]
+extdep = { git = "$FILE_URL_PREFIX$MK_DEP_DIR", version = "0.1.0" }
+EOF
+cat > "$MK_SUB_DIR/src/sub.sdr" << 'EOF'
+pub data BadSub {
+    MkBadSub { x: Int }
+}
+EOF
+cat > "$MK_SUB_DIR/src/main.sdr" << 'EOF'
+use sub.{BadSub, MkBadSub}
+use extdep.api.{MkExternalBox, readBox}
+def main(): Void = {
+    let b = MkBadSub { x: 1 };
+    let e = MkExternalBox { value: 2 };
+    let _ = b.x + readBox(e);
+    ()
+}
+EOF
+MK_CACHE_117="$TMP_DIR/mk_sub_cache"
+MK_HOME_117="$TMP_DIR/mk_sub_home"
+"$PYTHON" - "$ABS_SIDRA_117" "$MK_SUB_DIR" "$MK_CACHE_117" "$MK_HOME_117" << 'PYEOF'
+import json, os, pathlib, subprocess, sys
+
+sidra, proj_s, cache_s, home_s = sys.argv[1:5]
+proj = pathlib.Path(proj_s)
+env = dict(os.environ, SIDRA_CACHE_DIR=cache_s, SIDRA_HOME=home_s, SIDRA_CACHE_STATS="1", SIDRA_NO_COLOR="1", SIDRA_JOBS="1")
+
+def run_check(*args):
+    r = subprocess.run([sidra, "check", "--json", *args], cwd=proj, env=env, text=True, capture_output=True)
+    assert r.returncode == 0, f"check {args} failed: {r.stdout}\n{r.stderr}"
+    return json.loads(r.stdout), r.stderr
+
+# (1) Cold check with both local submodule MkBadSub and cached dependency MkExternalBox:
+#     warns on MkBadSub with unqualified hint `'data BadSub { ... }'`, NOT MkExternalBox
+d_cold, err_cold = run_check()
+assert d_cold["ok"] is True, d_cold
+ws_cold = d_cold["warnings"]
+assert len(ws_cold) == 1, f"expected 1 warning in cold check, got: {ws_cold}"
+assert "MkBadSub" in ws_cold[0] and "data BadSub { ... }" in ws_cold[0] and "sub.BadSub" not in ws_cold[0], ws_cold
+
+# (2) Clean dependency + dirty local edit -> check=sdri_hit: must NOT warn on extdep .sdri stub
+main_sdr = proj / "src" / "main.sdr"
+main_sdr.write_text(main_sdr.read_text().replace("+ readBox(e)", "+ readBox(e) + 0"))
+d_sdri, err_sdri = run_check()
+assert "check=sdri_hit" in err_sdri, f"expected check=sdri_hit, got stderr={err_sdri!r}"
+assert d_sdri["warnings"] == ws_cold, f"sdri_hit warning mismatch: {d_sdri['warnings']} vs {ws_cold}"
+
+# (3) Zero-edit warm hit -> check=hit + parity with --no-cache
+d_hit, err_hit = run_check()
+assert "check=hit" in err_hit, f"expected check=hit, got stderr={err_hit!r}"
+d_nocache, _ = run_check("--no-cache")
+assert d_hit["warnings"] == ws_cold and d_nocache["warnings"] == ws_cold, (d_hit, d_nocache)
+
+# (4) Replace MkBadSub with canonical shorthand `data GoodSub { x: Int }` -> 0 warnings across cold/sdri_hit/hit/--no-cache
+(proj / "src" / "sub.sdr").write_text("pub data GoodSub { x: Int }\n")
+main_sdr.write_text(
+    "use sub.GoodSub\n"
+    "use extdep.api.{MkExternalBox, readBox}\n"
+    "def main(): Void = {\n"
+    "    let g = GoodSub { x: 1 };\n"
+    "    let e = MkExternalBox { value: 2 };\n"
+    "    let _ = g.x + readBox(e);\n"
+    "    ()\n"
+    "}\n"
+)
+for label, args in [("clean_cold", []), ("clean_nocache", ["--no-cache"])]:
+    dc, _ = run_check(*args)
+    assert dc["ok"] is True and dc["warnings"] == [], f"{label}: {dc}"
+main_sdr.write_text(main_sdr.read_text().replace("+ readBox(e)", "+ readBox(e) + 1"))
+ds, es = run_check()
+assert "check=sdri_hit" in es and ds["warnings"] == [], f"clean_sdri_hit: {ds} {es!r}"
+dh, eh = run_check()
+assert "check=hit" in eh and dh["warnings"] == [], f"clean_hit: {dh} {eh!r}"
+PYEOF
+echo "PASS [submodule_mk_style_lint]: submodule Mk* cold/sdri_hit/hit/--no-cache parity, extdep stub isolation & unqualified hint verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
