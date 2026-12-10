@@ -83,10 +83,11 @@ use std.option.{Option, Some, None}
 use std.list.{listLen, listMap, listFilter, listAppend}
 use std.str.intToStr
 use std.simd.{U8x16, U8x32, splat, iota, extract, concatHalves, simdLoadStrTail, (==~), firstTrue}
+use sys.ffi.{foreignAlloc, withForeign, withStack, writeI32Le}
 
 extern "gc_collect_major" def gcCollectMajor(): Void
 extern "gc_trim" def gcTrim(): Void
-extern "gc_set_mem_limit" def gcSetMemLimit(bytes: Int64): Void
+extern "gc_set_mem_limit" def gcSetMemLimit(bytes: Int): Void
 extern noalloc "san_sum_i32" def c_sum_i32(p: ScopedPtr, n: Int): Int
 
 data Tree {
@@ -103,35 +104,35 @@ def treeLen(t: Tree): Int = match t {
     Branch(_, l, r) -> treeLen(l) + treeLen(r),
 }
 
-def gBootTree: Cell Tree = cellNew(buildTree(3, 77))
+def gBootTree: Cell Tree = cell buildTree(3, 77)
 
 extern init def initSanHeapBoot(): Void = {
-    cellSet(gBootTree, buildTree(4, 99))
+    gBootTree <- buildTree(4, 99)
 }
 
 def mutateOldAndShadow(box: Cell Tree, round: Int): Int = {
-    cellSet(box, buildTree(4, round));
-    let box = cellNew(round * 2);
-    cellSet(box, cellGet(box) + 1);
-    cellGet(box)
+    box <- buildTree(4, round);
+    let box = cell (round * 2);
+    box <- @box + 1;
+    @box
 }
 
 def ffiAndArenaRound(seed: Int): Int = {
-    let fp = foreignPtrAlloc(intToI64(64));
-    withForeignPtr(fp, (p) -> {
-        let i = cellNew(0);
-        while (cellGet(i) < 16) {
-            let k = cellGet(i);
-            scopedPtrWriteI32Le(p, k * 4, (seed + k) & 127);
-            cellSet(i, k + 1)
+    let fp = foreignAlloc(64);
+    withForeign(fp, (p) -> {
+        let i = cell 0;
+        while (@i < 16) {
+            let k = @i;
+            writeI32Le(p, k * 4, (seed + k) & 127);
+            i <- k + 1
         }
     });
     let s1 = c_sum_i32(fp, 16);
-    let s2 = withAlloca(128, (buf) -> {
+    let s2 = withStack(128, (buf) -> {
         let j = cell 0;
         while (@j < 16) {
             let k = @j;
-            scopedPtrWriteI32Le(buf, k * 4, 2);
+            writeI32Le(buf, k * 4, 2);
             j <- k + 1
         };
         c_sum_i32(buf, 16)
@@ -140,30 +141,30 @@ def ffiAndArenaRound(seed: Int): Int = {
 }
 
 def main(): Void = {
-    gcSetMemLimit(intToI64(12 * 1024 * 1024));
-    let oldCell = cellNew(buildTree(3, 1));
-    let stackTreeCell = cellNew(Leaf("stack-root"));
+    gcSetMemLimit(12 * 1024 * 1024);
+    let oldCell = cell buildTree(3, 1);
+    let stackTreeCell = cell Leaf("stack-root");
     let largeArr = arrayNew(1500, Some("init"));
     let simdAdtArr: MutArray (Option (Int, U8x32, String)) = arrayNew(256, None);
-    let simdCell: Cell (U8x16, String) = cellNew((iota(), "init-simd"));
+    let simdCell: Cell (U8x16, String) = cell (iota(), "init-simd");
     gcCollectMajor();
 
-    let acc = cellNew(0);
-    let r = cellNew(0);
-    while (cellGet(r) < 120) {
-        let k = cellGet(r);
+    let acc = cell 0;
+    let r = cell 0;
+    while (@r < 120) {
+        let k = @r;
         let v1 = mutateOldAndShadow(oldCell, k) + mutateOldAndShadow(stackTreeCell, k + 3);
         arraySet(largeArr, (k * 13) % 1500, Some("item-" + intToStr(k)));
         let base16: U8x16 = splat(k & 63);
         let v32: U8x32 = concatHalves(base16, base16 + splat(1));
         arraySet(simdAdtArr, k % 256, Some((k, v32, "simd-" + intToStr(k))));
-        cellSet(simdCell, (base16 + splat(2), "cell-" + intToStr(k)));
+        simdCell <- (base16 + splat(2), "cell-" + intToStr(k));
         let shortS = "t" + intToStr(k);
         let tailV: U8x16 = simdLoadStrTail(shortS, 0, strLen(shortS));
         let v2 = ffiAndArenaRound(k) + firstTrue(tailV ==~ 't');
-        cellSet(acc, cellGet(acc) + v1 + v2);
-        if (k % 40 == 39) gcTrim() else ();
-        cellSet(r, k + 1)
+        acc <- @acc + v1 + v2;
+        if (k % 40 == 39) gcTrim();
+        r <- k + 1
     };
 
     let tailStr = match arrayGet(largeArr, (119 * 13) % 1500) {
@@ -175,25 +176,25 @@ def main(): Void = {
         None -> false,
     };
     // TRMC under aggressive evacuating GC (`SIDRA_GC_HEAP_WORDS=4096` + `gcTrim()` inside closure)
-    let trmcSeed = cellNew(Nil);
-    let ti = cellNew(1000);
-    while (cellGet(ti) > 0) {
-        let v = cellGet(ti);
-        cellSet(trmcSeed, Cons(v, cellGet(trmcSeed)));
-        cellSet(ti, v - 1)
+    let trmcSeed = cell Nil;
+    let ti = cell 1000;
+    while (@ti > 0) {
+        let v = @ti;
+        trmcSeed <- Cons(v, @trmcSeed);
+        ti <- v - 1
     };
-    let trmcMapped = listMap(cellGet(trmcSeed), (x: Int) -> {
+    let trmcMapped = listMap(@trmcSeed, (x: Int) -> {
         if (x % 50 == 0) gcTrim();
         "trmc-" + intToStr(x)
     });
-    let trmcFiltered = listFilter(cellGet(trmcSeed), (x: Int) -> x % 2 == 0);
+    let trmcFiltered = listFilter(@trmcSeed, (x: Int) -> x % 2 == 0);
     let trmcAppended = listAppend(trmcFiltered, [1001, 1002]);
     let trmcOk = listLen(trmcMapped) == 1000 && listLen(trmcAppended) == 502;
 
-    let (cVec, cLbl) = cellGet(simdCell);
-    let ok = treeLen(cellGet(oldCell)) > 40 && treeLen(cellGet(gBootTree)) > 60
+    let (cVec, cLbl) = @simdCell;
+    let ok = treeLen(@oldCell) > 40 && treeLen(@gBootTree) > 60
              && tailStr == "item-119" && simdOk && extract(cVec, 7) == ((119 & 63) + 2) && cLbl == "cell-119"
-             && cellGet(acc) > 10000 && trmcOk;
+             && @acc > 10000 && trmcOk;
     printLn(if (ok) "ASAN_HEAP_OK" else "ASAN_HEAP_BAD")
 }
 EOF
@@ -201,40 +202,41 @@ EOF
 # Workload B: Multicore Concurrency + Generational Write Barrier + STW Safepoint Stress
 cat > "$TMP_DIR/san_conc_stress.sdr" << 'EOF'
 use std.option.{Option, Some, None}
-use std.task.{Task, spawn, await, par}
-use std.sync.{MVar, mvarEmpty, mvarPut, mvarTake, Chan, chanNew, chanSend, chanRecv, chanClose}
-use std.actor.{Actor, actorSpawn, actorSend, actorCall, actorStop}
+use std.conc.{
+    Task, spawn, await, par,
+    MVar, mvarEmpty, mvarPut, mvarTake,
+    Chan, chanNew, chanSend, chanRecv, chanClose,
+    Actor, actorSpawn, actorSend, actorCall, actorStop
+}
 use std.str.intToStr
 
 extern "gc_collect_major" def gcCollectMajor(): Void
 
-data Packet {
-    MkPacket(Int, String),
-}
+data Packet(Int, String)
 
 def gBootChan: Chan Packet = chanNew(8)
 
 extern init def initSanConcBoot(): Void = {
-    let _ = chanSend(gBootChan, MkPacket(42, "boot-ctor-packet"));
+    let _ = chanSend(gBootChan, Packet(42, "boot-ctor-packet"));
     ()
 }
 
 def workerLoop(id: Int, rounds: Int, ch: Chan Packet, act: Actor (Cell (List String))): Int = {
-    let localHold = cellNew("seed-" + intToStr(id));
-    let sum = cellNew(0);
-    let i = cellNew(0);
-    while (cellGet(i) < rounds) {
-        let k = cellGet(i);
+    let localHold = cell ("seed-" + intToStr(id));
+    let sum = cell 0;
+    let i = cell 0;
+    while (@i < rounds) {
+        let k = @i;
         let tag = intToStr(id) + ":" + intToStr(k);
-        cellSet(localHold, tag);
-        let _ = chanSend(ch, MkPacket(k + 1, tag));
+        localHold <- tag;
+        let _ = chanSend(ch, Packet(k + 1, tag));
         if (k % 8 == 0) {
-            actorSend(act, (st) -> cellSet(st, Cons(tag, cellGet(st))))
-        } else ();
-        cellSet(sum, cellGet(sum) + strLen(cellGet(localHold)));
-        cellSet(i, k + 1)
+            actorSend(act, (st) -> st <- Cons(tag, @st))
+        };
+        sum <- @sum + strLen(@localHold);
+        i <- k + 1
     };
-    cellGet(sum)
+    @sum
 }
 
 def main(): Void = {
@@ -243,7 +245,7 @@ def main(): Void = {
 
     let ch: Chan Packet = chanNew(16);
     let mv: MVar Int = mvarEmpty();
-    let act: Actor (Cell (List String)) = actorSpawn(() -> cellNew(Nil));
+    let act: Actor (Cell (List String)) = actorSpawn(() -> cell Nil);
 
     // Spawn 4 producer tasks + 1 consumer task while main runs parTabulate & mutates oldArr
     let t0 = spawn(() -> workerLoop(0, 80, ch, act));
@@ -252,31 +254,31 @@ def main(): Void = {
     let t3 = spawn(() -> workerLoop(3, 80, ch, act));
 
     let consumer = spawn(() -> {
-        let total = cellNew(0);
-        let seen = cellNew(0);
-        while (cellGet(seen) < 320) {
+        let total = cell 0;
+        let seen = cell 0;
+        while (@seen < 320) {
             match chanRecv(ch) {
-                Some(MkPacket(v, s)) -> {
-                    cellSet(total, cellGet(total) + v + strLen(s));
-                    cellSet(seen, cellGet(seen) + 1)
+                Some(Packet(v, s)) -> {
+                    total <- @total + v + strLen(s);
+                    seen <- @seen + 1
                 },
-                None -> cellSet(seen, 320),
+                None -> { seen <- 320 },
             }
         };
-        mvarPut(mv, cellGet(total));
-        cellGet(total)
+        mvarPut(mv, @total);
+        @total
     });
 
     // Concurrently run parTabulate allocating heap Strings across worker threads
     // AND mutate Old-generation `oldArr` triggering sticky write barriers!
-    let round = cellNew(0);
-    let tabSum = cellNew(0);
-    while (cellGet(round) < 6) {
-        let r = cellGet(round);
+    let round = cell 0;
+    let tabSum = cell 0;
+    while (@round < 6) {
+        let r = @round;
         arraySet(oldArr, r * 100, "mut-" + intToStr(r));
         let arr = parTabulate(128, (idx) -> "elem-" + intToStr(r) + "-" + intToStr(idx));
-        cellSet(tabSum, cellGet(tabSum) + immArrayLen(arr) + strLen(immArrayGet(arr, 127)));
-        cellSet(round, r + 1)
+        tabSum <- @tabSum + immArrayLen(arr) + strLen(immArrayGet(arr, 127));
+        round <- r + 1
     };
 
     let (pL, pR) = par(
@@ -288,28 +290,28 @@ def main(): Void = {
     chanClose(ch);
     let closedNone = match chanRecv(ch) { Some(_) -> false, None -> true };
     let actCount = await(actorCall(act, (st) -> {
-        let n = cellNew(0);
-        let cur = cellNew(cellGet(st));
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
+        let n = cell 0;
+        let cur = cell (@st);
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
                 Cons(_, rest) -> {
-                    cellSet(n, cellGet(n) + 1);
-                    cellSet(cur, rest)
+                    n <- @n + 1;
+                    cur <- rest
                 },
                 Nil -> (),
             }
         };
-        cellGet(n)
+        @n
     }));
     actorStop(act);
 
     let bootOk = match chanRecv(gBootChan) {
-        Some(MkPacket(v, s)) -> v == 42 && s == "boot-ctor-packet",
+        Some(Packet(v, s)) -> v == 42 && s == "boot-ctor-packet",
         None -> false,
     };
 
     let ok = bootOk && closedNone && pL > 0 && pR > 0 && consVal == mvVal && consVal > 10000
-             && actCount == 40 && cellGet(tabSum) > 768
+             && actCount == 40 && @tabSum > 768
              && arrayGet(oldArr, 500) == "mut-5";
     printLn(if (ok) "CONC_SAN_OK" else "CONC_SAN_BAD")
 }

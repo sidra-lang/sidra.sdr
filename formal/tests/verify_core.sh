@@ -858,7 +858,7 @@ EOF
 # 10. Full Language-Surface E2E Suite Translation Validation:
 #     Extract every positive standalone `.sdr` test program from `tests/run_tests.sh`
 #     (covering HKT, FunDeps, MTL, generic derive, Float32, Ptr/ScopedPtr/ForeignPtr,
-#     ImmArray/parTabulate, @repr(C) structs, cFnPtr, radix/_ literals, sys.fs, sys.proc,
+#     ImmArray/parTabulate, extern data structs, cFnPtr, radix/_ literals, sys.fs, sys.proc,
 #     std.toml.patch, codec.json, Task/MVar/Chan/Actor, etc.) and verify each with Lean 4!
 mkdir -p "$TMP_DIR/e2e_suite"
 python3 - tests/run_tests.sh "$TMP_DIR/e2e_suite" << 'PY'

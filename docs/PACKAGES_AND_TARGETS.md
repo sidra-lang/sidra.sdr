@@ -188,7 +188,7 @@ sidra build --target ios-app
 
 ---
 
-## 7. Module Layout & Package Scoping
+## 6. Module Layout & Package Scoping
 
 - **Path-as-module**: `use my_lib.math.vec2.{Vec2, dot}` loads `src/math/vec2.sdr` (or from `my_lib`'s `src_dir`).
 - **Hermeticity**: A package only sees dependencies declared in its own `sidra.toml` `[deps]`.

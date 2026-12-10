@@ -1,6 +1,6 @@
 # The Sidra Language Specification
 
-**Version:** `0.4` (matches `sidra.sdr` `v0.4.x`)
+**Version:** `0.6` (matches `sidra.sdr` `v0.6.x`)
 **Status:** Living normative reference for the Sidra programming language, type system, memory & concurrency model, package manager, and compiler targets.
 **Formal Core:** See [`formal/SPEC.md`](../formal/SPEC.md) for the machine-checked Lean 4 formalization of Core Sidra.
 
@@ -52,15 +52,16 @@ Sidra is built around five core invariants:
 ### 2.3 Keywords
 Reserved keywords:
 ```text
-def      extern   if       else     while    let      cell
-type     data     match    concept  instance pub      use
-as       true     false    Void
+def      extern   if       else     while    for      break
+continue let      cell     type     data     match    concept
+instance pub      use      as       true     false    Void
 ```
+Contextual keywords (recognized in specific syntactic positions and valid as ordinary identifiers elsewhere): `in` (`for x in xs`), `opaque` (`pub opaque data`), `verified`, `requires`, `ensures`, `invariant`, `decreases`, `noalloc`.
 
 ### 2.4 Literals & Escapes
-- **Integers**: Decimal (`[0-9][0-9_]*`), hexadecimal (`0[xX][0-9a-fA-F_]+`), octal (`0[oO][0-7_]+`), and binary (`0[bB][01_]+`), defaulting to `Int` (32-bit signed integer; non-negative radix literals accept full 32-bit bit patterns `0x00000000`–`0xFFFFFFFF`).
-  - Append `i64` for explicit 64-bit signed `Int64` literals (e.g. `10_000_000_000i64`, `-9223372036854775808i64`, `0xFFFF_FFFF_FFFFi64`).
-  - When the expected type is `Int64` (via type annotation, function parameter/return, struct field, or binary operand), un-suffixed integer literals (including 64-bit values) are typed as `Int64`. Un-suffixed out-of-range literals without an `Int64` expected type are rejected with a 32-bit range diagnostic.
+- **Integers**: Decimal (`[0-9][0-9_]*`), hexadecimal (`0[xX][0-9a-fA-F_]+`), octal (`0[oO][0-7_]+`), and binary (`0[bB][01_]+`), defaulting to `Int` (64-bit signed integer `-9223372036854775808`..`9223372036854775807`; non-negative radix literals accept full 64-bit bit patterns `0x0000_0000_0000_0000`–`0xFFFF_FFFF_FFFF_FFFF`).
+  - Append `i32` for explicit 32-bit signed `Int32` literals (e.g. `42i32`, `-1i32`, `0xFFFFi32`), or `u16` for explicit 16-bit unsigned `UInt16` literals (e.g. `0u16`, `65535u16`). Legacy `i64` suffixes remain accepted as a deprecated alias for `Int` (`type Int64 = Int`).
+  - When the expected type is `Int32` or `UInt16`, un-suffixed integer literals in range are bidirectionally typed as `Int32`/`UInt16`. Un-suffixed out-of-range decimal literals (outside signed 64-bit range) are rejected statically.
 - **Floats**: Decimal with fractional part and optional exponent (`[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?`), defaulting to `Float` (`f64`).
   - Append `f32` for explicit 32-bit `Float32` literals (e.g. `1.5f32`, `-2.5f32`, `0f32`).
   - When the expected type is `Float32`, un-suffixed float literals are typed as `Float32`.
@@ -169,12 +170,12 @@ Sidra supports two execution forms:
 ## 5. Type System & Hindley-Milner Inference
 
 ### 5.1 Primitive & Built-in Types
-- **Scalars**: `Int`, `Int64`, `Float` (IEEE 754 `f64`), `Float32` (`f32`), `Bool`, `Char`, `String`, `Void` (`()`).
+- **Scalars**: `Int` (64-bit signed integer; `type Int64 = Int`), `Int32` (32-bit signed C ABI integer), `UInt16` (16-bit unsigned integer), `Float` (IEEE 754 `f64`), `Float32` (`f32`), `Bool`, `Char`, `String`, `Void` (`()`).
 - **Prelude ADTs & Containers**: `Option a` (`Some(v)`, `None`), `Result a e` (`Ok(v)`, `Err(e)`), `List a` (`Nil`, `Cons(a, List a)`), `Cell a`, `MutArray a`, `ImmArray a`.
 - **Hardware Vectors**: `Simd n e` (128-bit & 256-bit portable SIMD vectors via `std.simd`).
 - **FFI & Regions**: `Ptr` (strictly non-null; nullable C `void*` uses zero-cost `Option Ptr`), `ForeignPtr`, `ScopedPtr`, `GCHandle a`, `CFnPtr a`.
 - **Concurrency**: `AtomicInt`, `MVar a`, `Chan a`, `Task a`, `Actor s`.
-- **Generic Representation**: `Unit`, `Named a`, `Prod a b`, `Sum a b`.
+- **Generic Representation**: `Unit`, `Field l a`, `Ctor l a`, `Datatype l a`, `CStruct l a`, `Proxy a`, `Prod a b`, `Sum a b` (`InL`/`InR`).
 
 ### 5.2 Function Types & Capture Modes
 Every function type carries an internal capture mode `m ∈ { $Shared, $Local, $Scoped }` (with subtyping `$Shared <: $Local <: $Scoped`):
@@ -209,22 +210,22 @@ Parametric ADTs are kind-checked (`*`, `* -> *`, etc.) during inference.
 ### 6.1 Concept Declarations
 ```sidra
 pub concept Eq a {
-    eq: (a, a) -> Bool
+    def (==)(x: a, y: a): Bool
 }
 
 // Superclasses & functional dependencies (prefix `(Eq a) =>` or suffix `: Eq a`)
 pub concept (Eq a) => Ord a {
-    compare: (a, a) -> Int
+    def compare(x: a, y: a): Int
 }
 
 pub concept Collect c e | c -> e {
-    empty: () -> c,
-    insert: (c, e) -> c,
+    def empty(): c,
+    def insert(col: c, elem: e): c,
 }
 
 // Concept default methods (automatically inherited by instances unless overridden)
 pub concept Greet a {
-    greet: a -> String,
+    def greet(x: a): String,
     def greetLoud(x: a): String = greet(x) + "!"
 }
 ```
@@ -233,11 +234,11 @@ pub concept Greet a {
 Binary/unary operators desugar to open Concepts, allowing user types to overload them:
 - Arithmetic: 3-parameter functional-dependency `Add a b c | a b -> c` (`+`), `Sub a b c | a b -> c` (`-`), `Mul a b c | a b -> c` (`*`), `Div a b c | a b -> c` (`/`), plus single-parameter `Rem a` (`%`), `Neg a` (`neg`)
 - Bitwise: `BitAnd` (`&`), `BitOr` (`|`), `BitXor` (`^`), `BitNot` (`~`), `Shl` (`<<`), `Shr` (`>>`), `Ushr` (`>>>`)
-- Comparison: `Eq` (`eq`), `Ord` (`compare`)
+- Comparison: `Eq` (`==`), `Ord` (`compare`)
 - Concurrency: `Send a`, `SendIf m a`
 
 ### 6.3 Generic Deriving (Zero-Keyword)
-Structural `Generic` representations (`Unit`, `Named`, `Prod`, `Sum`) are synthesized automatically by the compiler. Types can derive Concepts inline or via bodyless instances:
+Structural `Generic` representations (`Unit`, `Field`, `Ctor`, `Datatype`, `CStruct`, `Prod`, `Sum`, `Proxy`) are synthesized automatically by the compiler. Types can derive Concepts inline or via bodyless instances:
 ```sidra
 pub data User : Eq, Ord {
     name: String,
@@ -245,7 +246,7 @@ pub data User : Eq, Ord {
 }
 
 // Or separately:
-pub instance Eq User
+instance Eq User
 ```
 
 ### 6.4 Coherence & Orphan Rule
@@ -294,7 +295,7 @@ Escaping heap objects are managed by the pure Sidra `--freestanding` GC runtime 
 - **Runtime Controls**: `sys.gc.{trim, setThresholds, heapLiveBytes, externalLiveBytes}` (also available via bare prelude builtins `gcTrim()`, `gcSetThresholds(minor, major)`, `gcHeapLiveBytes()`, `gcExternalLiveBytes()`).
 
 ### 9.3 Scoped Regions (`ForeignPtr`, `ScopedPtr`)
-- `Ptr` is strictly non-null (`ptrNull`/`ptrIsNull` do not exist); nullable C pointers use `Option Ptr` with a zero-cost null-pointer niche (`None` = C `NULL`, `Some(p)` = non-null `Ptr`), and integer-to-pointer conversion uses `sys.ffi.ptrFromInt(addr: Int64): Option Ptr`.
+- `Ptr` is strictly non-null (`ptrNull`/`ptrIsNull` do not exist); nullable C pointers use `Option Ptr` with a zero-cost null-pointer niche (`None` = C `NULL`, `Some(p)` = non-null `Ptr`), and integer-to-pointer conversion uses `sys.ffi.ptrFromInt(addr: Int): Option Ptr`.
 - `ForeignPtr` wraps an unmanaged C allocation (`sys.ffi.foreignAlloc`, `sys.ffi.foreignNew`) tracked by GC finalizers and external-memory pressure, or an unowned foreign view without a finalizer (`sys.ffi.foreignBorrowed`).
 - `sys.ffi.withForeign(fp, p -> ...)` borrows a `ScopedPtr` while keeping `fp` alive across the callback; `sys.ffi.RawPtr` unifies memory reads/writes/offsets/copies across both `Ptr` and `ScopedPtr` (`readF32Le` / `writeF32Le` use `Float32`).
 - `sys.ffi.withStack(bytes, p -> ...)` allocates stack-scoped scratch memory.
@@ -306,7 +307,7 @@ Escaping heap objects are managed by the pure Sidra `--freestanding` GC runtime 
 
 ### 10.1 Coinductive `Send` Rules
 A type `T` is `Send` if:
-- `T` is a scalar (`Int`, `Int64`, `Float`, `Float32`, `Bool`, `Char`, `String`, `Void`), `AtomicInt`, or `Actor s` (unconditionally `Send`!).
+- `T` is a scalar (`Int`, `Int32`, `UInt16`, `Float`, `Float32`, `Bool`, `Char`, `String`, `Void`), `AtomicInt`, or `Actor s` (unconditionally `Send`!).
 - `T` is `MVar a`, `Chan a`, `Task a`, or `ImmArray a` where `a` is `Send`.
 - `T` is a tuple or ADT whose constructor fields are all `Send` (checked coinductively for recursive ADTs like `List a`).
 - `T` is a function type with mode `$Shared`.
@@ -314,9 +315,10 @@ A type `T` is `Send` if:
 `Ptr`, `Cell a`, `MutArray a`, `ForeignPtr`, `ScopedPtr`, `$Local` closures, and `$Scoped` closures are **never `Send`**.
 
 ### 10.2 Concurrency Primitives
-- **`std.task`**: Structured async tasks (`Task a`) and data-parallel `parTabulate(n, i -> f(i)): ImmArray a` (requires `Send a` and `$Shared` body).
-- **`std.sync`**: `MVar a` (synchronized single-slot box), `Chan a` (MPMC channel), and `AtomicInt`.
-- **`std.actor`**: `Actor s` encapsulates arbitrary `!Send` state `s` on a dedicated sequential mailbox thread. Initializers `() -> s` and message handlers `s -> r` must be `$Shared`, guaranteeing data-race freedom.
+`std.conc` provides the unified concurrency primitives (with `std.task`, `std.sync`, and `std.actor` preserved only as deprecated compatibility re-export shims):
+- **Structured tasks & data parallelism**: `Task a` (`spawn`, `await`, `waitAny`) and `parTabulate(n, i -> f(i)): ImmArray a` (requires `Send a` and `$Shared` body).
+- **Synchronization primitives**: `AtomicInt`, `MVar a` (synchronized single-slot box), and `Chan a` (MPMC channel).
+- **Actors**: `Actor s` encapsulates arbitrary `!Send` state `s` on a dedicated sequential mailbox thread. Initializers `() -> s` and message handlers `s -> r` must be `$Shared`, guaranteeing data-race freedom.
 
 ---
 
@@ -325,7 +327,7 @@ A type `T` is `Send` if:
 ### 11.1 Unified `extern` C ABI Surface
 ```sidra
 // C import (no body) & typed indirect function pointer call
-extern "strlen" def c_strlen(s: Ptr): Int64
+extern "strlen" def c_strlen(s: Ptr): Int
 extern ptr def call_imp(fn: Ptr, obj: Ptr, sel: Ptr): Ptr
 
 // C ABI value struct

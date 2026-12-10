@@ -13,7 +13,8 @@ if [ -z "$PYTHON" ]; then
     fi
 fi
 
-"$PYTHON" - "$SIDRA_BIN" << 'PYEOF'
+TEST_DIR="$(cd "$(dirname "$0")" && pwd)"
+"$PYTHON" - "$SIDRA_BIN" "$TEST_DIR" << 'PYEOF'
 import json
 import os
 import subprocess
@@ -22,102 +23,16 @@ import tempfile
 from pathlib import Path
 
 sidra_bin = os.path.abspath(sys.argv[1])
+sys.path.insert(0, sys.argv[2])
+from test_lsp import LspClient as BaseLspClient  # noqa: E402
 
 
-class LspClient:
+class LspClient(BaseLspClient):
     def __init__(self, cwd: str) -> None:
-        self.proc = subprocess.Popen(
-            [sidra_bin, "lsp"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=cwd,
-        )
-        self.next_id = 1
-        self.notifications: list[dict] = []
-
-    def encode_msg(self, payload: dict) -> bytes:
-        body = json.dumps(payload).encode("utf-8")
-        return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
-
-    def send(self, payload: dict) -> None:
-        assert self.proc.stdin is not None
-        self.proc.stdin.write(self.encode_msg(payload))
-        self.proc.stdin.flush()
-
-    def send_burst(self, payloads: list[dict]) -> None:
-        assert self.proc.stdin is not None
-        self.proc.stdin.write(b"".join(self.encode_msg(p) for p in payloads))
-        self.proc.stdin.flush()
-
-    def read_message(self) -> dict:
-        assert self.proc.stdout is not None
-        content_len = None
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                stderr_out = self.proc.stderr.read().decode("utf-8", errors="replace") if self.proc.stderr else ""
-                raise RuntimeError(f"Unexpected EOF from sidra lsp (stderr={stderr_out!r})")
-            decoded = line.decode("ascii").strip()
-            if decoded == "":
-                if content_len is not None:
-                    break
-                continue
-            if ":" in decoded:
-                k, v = decoded.split(":", 1)
-                if k.strip().lower() == "content-length":
-                    content_len = int(v.strip())
-        assert content_len is not None
-        body = self.proc.stdout.read(content_len)
-        return json.loads(body.decode("utf-8"))
-
-    def request(self, method: str, params: dict | None = None) -> dict:
-        req_id = self.next_id
-        self.next_id += 1
-        msg: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
-        if params is not None:
-            msg["params"] = params
-        self.send(msg)
-        return self.wait_response(req_id)
-
-    def wait_response(self, req_id: int) -> dict:
-        while True:
-            resp = self.read_message()
-            if resp.get("id") == req_id:
-                return resp
-            self.notifications.append(resp)
+        super().__init__(sidra_bin, cwd)
 
     def notify(self, method: str, params: dict | None = None) -> None:
-        msg: dict = {"jsonrpc": "2.0", "method": method}
-        if params is not None:
-            msg["params"] = params
-        self.send(msg)
-
-    def sync(self) -> None:
-        self.request("workspace/symbol", {"query": "__sync__"})
-
-    def sync_clear(self) -> None:
-        self.sync()
-        self.notifications.clear()
-
-    def diags_for(self, uri: str) -> list[list[dict]]:
-        return [
-            n["params"]["diagnostics"]
-            for n in self.notifications
-            if n.get("method") == "textDocument/publishDiagnostics"
-            and n.get("params", {}).get("uri") == uri
-        ]
-
-    def wait_diag_for(self, uri: str) -> list[dict]:
-        for i, n in enumerate(self.notifications):
-            if n.get("method") == "textDocument/publishDiagnostics" and n.get("params", {}).get("uri") == uri:
-                self.notifications.pop(i)
-                return n["params"]["diagnostics"]
-        while True:
-            msg = self.read_message()
-            if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == uri:
-                return msg["params"]["diagnostics"]
-            self.notifications.append(msg)
+        self.notify_raw(method, params)
 
 
 def run_cli_check_json(cwd: Path, entry: Path | None = None, src_root: Path | None = None) -> dict:
