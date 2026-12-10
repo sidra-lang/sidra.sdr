@@ -4447,6 +4447,30 @@ EOF
     echo "PASS [apple_plutil_entitlements_edges]: XML entity wildcard rejected & empty keychain array with unrelated wildcard allowed"
     PASS=$((PASS + 1))
 
+    XML_APP_DIR="$TMP_DIR/plist_xml_app"
+    mkdir -p "$XML_APP_DIR/src"
+    cat > "$XML_APP_DIR/sidra.toml" << 'EOF'
+name = "plist_xml_app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[target.macos]
+bundle_id   = "com.sidra.test.xml"
+bundle_name = "Review A&B <Tag> 'Q' \"Z\" &amp;"
+min_os      = "14.0"
+codesign    = "-"
+EOF
+    cat > "$XML_APP_DIR/src/main.sdr" << 'EOF'
+def main(): Void = ()
+EOF
+    (cd "$XML_APP_DIR" && "$ABS_SIDRA_BIN" build --target macos-app --runtime "$ABS_SIDRA_RT")
+    XML_PLIST="$XML_APP_DIR/build/Review A&B <Tag> 'Q' \"Z\" &amp;.app/Contents/Info.plist"
+    plutil -lint "$XML_PLIST" >/dev/null
+    GOT_BUNDLE_NAME="$(plutil -extract CFBundleName raw "$XML_PLIST")"
+    assert_eq "macos_plist_xml_escape_roundtrip" "Review A&B <Tag> 'Q' \"Z\" &amp;" "$GOT_BUNDLE_NAME"
+    echo "PASS [macos_plist_xml_escape_roundtrip]: Info.plist escapes XML special chars cleanly"
+    PASS=$((PASS + 1))
+
     # Also verify pure-Sidra iOS Simulator `.appex` extension packaging when iOS sim runtime is built
     if [ -f "build/libsidra_runtime_ios_sim.a" ]; then
         ABS_IOS_SIM_RT="$(pwd)/build/libsidra_runtime_ios_sim.a"
