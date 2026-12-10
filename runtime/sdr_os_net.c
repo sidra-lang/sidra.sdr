@@ -30,13 +30,12 @@ static BOOL CALLBACK sdr_wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx)
     (void)param;
     (void)ctx;
     WSADATA wsa;
-    (void)WSAStartup(MAKEWORD(2, 2), &wsa);
-    return TRUE;
+    return (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) ? TRUE : FALSE;
 }
 
-static void sdr_ensure_wsa(void)
+static int sdr_ensure_wsa(void)
 {
-    InitOnceExecuteOnce(&_wsa_once, sdr_wsa_init_cb, NULL, NULL);
+    return InitOnceExecuteOnce(&_wsa_once, sdr_wsa_init_cb, NULL, NULL) ? 1 : 0;
 }
 
 static int32_t sdr_sock_alloc_fd_ex(SOCKET s, WSAEVENT close_ev, WSAEVENT accept_ev)
@@ -123,7 +122,7 @@ static void sdr_configure_socket(SOCKET s)
 int32_t sdr_net_tcp_listen(const char *host, int32_t port, int32_t backlog)
 {
     if (port < 0 || port > 65535) return -1;
-    sdr_ensure_wsa();
+    if (!sdr_ensure_wsa()) return -1;
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return -1;
     (void)SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
@@ -254,7 +253,7 @@ int32_t sdr_net_tcp_accept(int32_t listen_fd)
 int32_t sdr_net_tcp_connect(const char *host, int32_t port)
 {
     if (host == NULL || port <= 0 || port > 65535) return -1;
-    sdr_ensure_wsa();
+    if (!sdr_ensure_wsa()) return -1;
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
 

@@ -155,10 +155,4 @@ void *sdr_region_scanned_alloc(sdr_scanned_region_t *region, uint64_t header);
 void sdr_region_scanned_release(sdr_scanned_region_t *region);
 
 
-#ifdef __DEBUG
-#ifndef __DEBUG_OUT
-#define __DEBUG_OUT stderr
-#endif
-#endif
-
 #endif
