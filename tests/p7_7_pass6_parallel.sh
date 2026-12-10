@@ -35,6 +35,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 FM_UNIT="$TMP_DIR/frozen_map_unit"
 mkdir -p "$FM_UNIT/src/infer"
 cp src/ast.sdr "$FM_UNIT/src/ast.sdr"
+cp src/host_ffi.sdr "$FM_UNIT/src/host_ffi.sdr"
 cp src/diag.sdr "$FM_UNIT/src/diag.sdr"
 cp src/sym.sdr "$FM_UNIT/src/sym.sdr"
 cp src/infer/unify.sdr "$FM_UNIT/src/infer/unify.sdr"

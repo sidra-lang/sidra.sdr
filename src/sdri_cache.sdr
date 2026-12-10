@@ -17,9 +17,9 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
 use std.bytes.{Bytes, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
 use std.str.{intToStr, strContains, strStartsWith, strSplitChar}
-use std.path.{pathDirname, pathJoin}
-use sys.fs.{readFile, writeFile, removeFile, mkdirAll, fileSize, renameFile}
-use pkg.currentPid
+use std.path.pathJoin
+use sys.fs.{readFile, fileExists, fileSize}
+use host_ffi.writeFileAtomicQuiet
 use ast.{
     Span, MkSpan, Visibility, VisPublic, VisPrivate,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, freshSlotName,
@@ -46,34 +46,19 @@ use core.pipeline.{
     DirtyConcOk, DirtyConcErr, DirtyConcFallback,
     lowerDirtyDefsForConcCheck
 }
-use build_cache.{hashFormShape}
+use build_cache.hashFormShape
+use cache_bin.{
+    CacheWriter, CacheReader, newCacheWriter, cwFinishStrPoolPayload,
+    openCachePoolReader, splitCacheHeaderAndBody,
+    putTag, putBool, putI64, putSym, putList, putOpt, putType, putConstraint, putScheme, putVarDecl,
+    getByte, getI64, getBool, getSym, getList, getOpt, getType, getConstraint, getScheme, getVarDecl
+}
 use fast_hash.{
     FastHash, fhNew, fhUpdateByte, fhUpdateBool, fhUpdateInt, fhUpdateStr, fhFinishHex,
     fastHash128Hex, fastHash128PairHex, statCacheRecordContentHash, statCachedFileHash128,
     isValidImmutableFile,
     normalizePathForCacheKey, normalizeLogicalPathForCacheKey, expandPathFromCacheKey,
     encodeWarningForCache, decodeWarningFromCache
-}
-
-def gSdriTmpSeq: Cell Int = cell 0
-
-def writeFileAtomicSdri(dstPath: String, content: String): Void = {
-    let dir = pathDirname(dstPath);
-    match mkdirAll(dir) {
-        Err(_) -> (),
-        Ok(()) -> {
-            let seq = @gSdriTmpSeq;
-            gSdriTmpSeq <- seq + 1;
-            let tmpPath = dstPath + ".tmp." + intToStr(currentPid()) + "." + intToStr(seq);
-            match writeFile(tmpPath, content) {
-                Err(_) -> { let _ = removeFile(tmpPath); () },
-                Ok(()) -> match renameFile(tmpPath, dstPath) {
-                    Ok(_) -> (),
-                    Err(_) -> { let _ = removeFile(tmpPath); () },
-                },
-            }
-        },
-    }
 }
 
 // ============================================================================
@@ -508,439 +493,188 @@ pub def computeOutBucketHashesForMod(
 // Compact String-Pooled Binary Codec (`#sdri-v1`)
 // ============================================================================
 
-data SdriWriter {
-    swBuf: Bytes,
-    swPool: Map String Int,
-    swStrsRev: Cell (List String),
-    swStrCnt: Cell Int,
-}
-
-def newSdriWriter(): SdriWriter = SdriWriter {
-    swBuf: bytesWithCap(8192),
-    swPool: mapNew(),
-    swStrsRev: cell Nil,
-    swStrCnt: cell 0,
-}
-
-def swPutUvarintBytes(b: Bytes, v0: Int): Void = {
-    let v = cell v0;
-    let done = cell false;
-    while (!@done) {
-        let cur = @v;
-        let lo = cur & 127;
-        let hi = cur >>> 7;
-        if (hi == 0) {
-            bytesPushByte(b, lo);
-            done <- true
-        } else {
-            bytesPushByte(b, lo | 128);
-            v <- hi
-        }
-    }
-}
-
-def swPutI64(w: SdriWriter, v: Int): Void = {
-    let b = w.swBuf;
-    bytesPushByte(b, v & 255);
-    bytesPushByte(b, (v >>> 8) & 255);
-    bytesPushByte(b, (v >>> 16) & 255);
-    bytesPushByte(b, (v >>> 24) & 255);
-    bytesPushByte(b, (v >>> 32) & 255);
-    bytesPushByte(b, (v >>> 40) & 255);
-    bytesPushByte(b, (v >>> 48) & 255);
-    bytesPushByte(b, (v >>> 56) & 255)
-}
-
-def swPutTag(w: SdriWriter, t: Int): Void = bytesPushByte(w.swBuf, t)
-def swPutBool(w: SdriWriter, b: Bool): Void = bytesPushByte(w.swBuf, if (b) 1 else 0)
-def swPutUvarint(w: SdriWriter, v: Int): Void = swPutUvarintBytes(w.swBuf, v)
-
-def swPutSym(w: SdriWriter, s: String): Void = {
-    let idx = match mapGet(w.swPool, s) {
-        Some(i) -> i,
-        None -> {
-            let i = @w.swStrCnt;
-            w.swStrCnt <- i + 1;
-            mapInsert(w.swPool, s, i);
-            w.swStrsRev <- Cons(s, @w.swStrsRev);
-            i
-        },
-    };
-    swPutUvarint(w, idx)
-}
-
-def swPutList(w: SdriWriter, xs: List a, f: a -> Void): Void = {
-    swPutUvarint(w, listLen(xs));
-    forEach(xs, f)
-}
-
-def swPutOpt(w: SdriWriter, o: Option a, f: a -> Void): Void = match o {
-    None -> swPutTag(w, 0),
-    Some(x) -> { swPutTag(w, 1); f(x) },
-}
-
-def swPutType(w: SdriWriter, ty: Type): Void = match ty {
-    TyVoid -> swPutTag(w, 0),
-    TyVar(v) -> { swPutTag(w, 1); swPutSym(w, v) },
-    TyFresh(slot) -> { swPutTag(w, 1); swPutSym(w, freshSlotName(slot)) },
-    TyCon(c) -> { swPutTag(w, 2); swPutSym(w, c) },
-    TyArr(m, ps, r) -> { swPutTag(w, 3); swPutType(w, m); swPutList(w, ps, p -> swPutType(w, p)); swPutType(w, r) },
-    TyTuple(es) -> { swPutTag(w, 4); swPutList(w, es, e -> swPutType(w, e)) },
-    TyComp(a, b) -> { swPutTag(w, 5); swPutType(w, a); swPutType(w, b) },
-}
-
-def swPutConstraint(w: SdriWriter, c: ConstraintSpec): Void = {
-    swPutSym(w, c.conceptName);
-    swPutList(w, c.typeArgs, t -> swPutType(w, t))
-}
-
-def swPutScheme(w: SdriWriter, scm: Scheme): Void = match scm {
-    ScmMono(t) -> { swPutTag(w, 0); swPutType(w, t) },
-    ScmPoly(vs, t) -> { swPutTag(w, 1); swPutList(w, vs, v -> swPutSym(w, v)); swPutType(w, t) },
-    ScmPolyConstrained(vs, cs, t) -> {
-        swPutTag(w, 2);
-        swPutList(w, vs, v -> swPutSym(w, v));
-        swPutList(w, cs, c -> swPutConstraint(w, c));
-        swPutType(w, t)
-    },
-    ScmSlot -> swPutTag(w, 3),
-}
-
-def swPutVarDecl(w: SdriWriter, vd: VarDecl): Void = {
-    swPutSym(w, vd.vname);
-    swPutScheme(w, vd.vscm)
-}
-
-def swPutAttrs(w: SdriWriter, attrs: List DefAttr): Void =
-    swPutList(w, attrs, a -> match a {
-        AttrExport(o) -> { swPutTag(w, 0); swPutOpt(w, o, s -> swPutSym(w, s)) },
-        AttrCtor(p) -> { swPutTag(w, 1); swPutI64(w, p) },
-        AttrCStruct -> swPutTag(w, 2),
-        AttrVerified -> swPutTag(w, 3),
-        AttrOpaque -> swPutTag(w, 4),
-        AttrDepWarn(_, s1, s2, s3) -> { swPutTag(w, 5); swPutSym(w, s1); swPutSym(w, s2); swPutSym(w, s3) },
+def swPutAttrs(w: CacheWriter, attrs: List DefAttr): Void =
+    putList(w, attrs, a -> match a {
+        AttrExport(o) -> { putTag(w, 0); putOpt(w, o, s -> putSym(w, s)) },
+        AttrCtor(p) -> { putTag(w, 1); putI64(w, p) },
+        AttrCStruct -> putTag(w, 2),
+        AttrVerified -> putTag(w, 3),
+        AttrOpaque -> putTag(w, 4),
+        AttrDepWarn(_, s1, s2, s3) -> { putTag(w, 5); putSym(w, s1); putSym(w, s2); putSym(w, s3) },
     })
 
-def swPutFieldDecls(w: SdriWriter, fs: List FieldDecl): Void =
-    swPutList(w, fs, (fd: FieldDecl) -> {
-        swPutOpt(w, fd.fname, nm -> swPutSym(w, nm));
-        swPutType(w, fd.fty)
+def swPutFieldDecls(w: CacheWriter, fs: List FieldDecl): Void =
+    putList(w, fs, (fd: FieldDecl) -> {
+        putOpt(w, fd.fname, nm -> putSym(w, nm));
+        putType(w, fd.fty)
     })
 
-def swPutStubDef(w: SdriWriter, d: Def): Void = {
-    swPutSym(w, d.ident);
-    swPutBool(w, match d.vis { VisPublic -> true, VisPrivate -> false });
+def swPutStubDef(w: CacheWriter, d: Def): Void = {
+    putSym(w, d.ident);
+    putBool(w, match d.vis { VisPublic -> true, VisPrivate -> false });
     swPutAttrs(w, d.attrs);
     match d.item {
         ItForm(f) -> {
-            swPutTag(w, 0);
-            swPutOpt(w, f.annot, a -> swPutScheme(w, a));
+            putTag(w, 0);
+            putOpt(w, f.annot, a -> putScheme(w, a));
             match f.node {
                 ExAbs(ps, rt, _) -> {
-                    swPutTag(w, 1);
-                    swPutList(w, ps, p -> swPutVarDecl(w, p));
-                    swPutOpt(w, rt, t -> swPutType(w, t))
+                    putTag(w, 1);
+                    putList(w, ps, p -> putVarDecl(w, p));
+                    putOpt(w, rt, t -> putType(w, t))
                 },
-                _ -> swPutTag(w, 0),
+                _ -> putTag(w, 0),
             }
         },
         ItExtern(lnk, scm, noAlloc, isFnPtr) -> {
-            swPutTag(w, 1);
-            swPutSym(w, lnk);
-            swPutScheme(w, scm);
-            swPutBool(w, noAlloc);
-            swPutBool(w, isFnPtr)
+            putTag(w, 1);
+            putSym(w, lnk);
+            putScheme(w, scm);
+            putBool(w, noAlloc);
+            putBool(w, isFnPtr)
         },
         ItAlias(ps, scm) -> {
-            swPutTag(w, 2);
-            swPutList(w, ps, p -> swPutSym(w, p));
-            swPutScheme(w, scm)
+            putTag(w, 2);
+            putList(w, ps, p -> putSym(w, p));
+            putScheme(w, scm)
         },
         ItAlg(ps, vs) -> {
-            swPutTag(w, 3);
-            swPutList(w, ps, p -> swPutSym(w, p));
-            swPutList(w, vs, (v: VariantDef) -> {
-                swPutSym(w, v.vname);
+            putTag(w, 3);
+            putList(w, ps, p -> putSym(w, p));
+            putList(w, vs, (v: VariantDef) -> {
+                putSym(w, v.vname);
                 match v.vbody {
-                    VarUnit -> swPutTag(w, 0),
-                    VarTuple(fs) -> { swPutTag(w, 1); swPutFieldDecls(w, fs) },
-                    VarStruct(fs) -> { swPutTag(w, 2); swPutFieldDecls(w, fs) },
+                    VarUnit -> putTag(w, 0),
+                    VarTuple(fs) -> { putTag(w, 1); swPutFieldDecls(w, fs) },
+                    VarStruct(fs) -> { putTag(w, 2); swPutFieldDecls(w, fs) },
                 }
             })
         },
         ItConcept(ps, supers, fundeps, ms) -> {
-            swPutTag(w, 4);
-            swPutList(w, ps, p -> swPutSym(w, p));
-            swPutList(w, supers, sc -> swPutConstraint(w, sc));
-            swPutList(w, fundeps, (fd: FunDep) -> {
-                swPutList(w, fd.fdLhs, s -> swPutSym(w, s));
-                swPutList(w, fd.fdRhs, s -> swPutSym(w, s))
+            putTag(w, 4);
+            putList(w, ps, p -> putSym(w, p));
+            putList(w, supers, sc -> putConstraint(w, sc));
+            putList(w, fundeps, (fd: FunDep) -> {
+                putList(w, fd.fdLhs, s -> putSym(w, s));
+                putList(w, fd.fdRhs, s -> putSym(w, s))
             });
-            swPutList(w, ms, (m: MethodDecl) -> {
-                swPutSym(w, m.mname);
-                swPutScheme(w, m.mty);
-                swPutBool(w, match m.mdefault { Some(_) -> true, None -> false });
-                swPutList(w, m.mparams, p -> swPutSym(w, p))
+            putList(w, ms, (m: MethodDecl) -> {
+                putSym(w, m.mname);
+                putScheme(w, m.mty);
+                putBool(w, match m.mdefault { Some(_) -> true, None -> false });
+                putList(w, m.mparams, p -> putSym(w, p))
             })
         },
         ItInstance(cn, targs, cs, impls) -> {
-            swPutTag(w, 5);
-            swPutSym(w, cn);
-            swPutList(w, targs, t -> swPutType(w, t));
-            swPutList(w, cs, c -> swPutConstraint(w, c));
-            swPutList(w, impls, (mi: MethodImpl) -> swPutSym(w, mi.implName))
+            putTag(w, 5);
+            putSym(w, cn);
+            putList(w, targs, t -> putType(w, t));
+            putList(w, cs, c -> putConstraint(w, c));
+            putList(w, impls, (mi: MethodImpl) -> putSym(w, mi.implName))
         },
     }
 }
 
-def swPutModEntry(w: SdriWriter, m: SdriModEntry): Void = {
-    swPutSym(w, m.smKey);
-    swPutSym(w, m.smPkgOwner);
-    swPutSym(w, m.smFileRelPath);
-    swPutSym(w, m.smCanonNorm);
-    swPutBool(w, m.smIsBuiltin);
-    swPutBool(w, m.smIsSynthetic);
-    swPutSym(w, m.smContentHash);
-    swPutSym(w, m.smModIfaceHash);
-    swPutList(w, m.smDeps, d -> swPutSym(w, d));
-    swPutList(w, m.smExports, ((ek, qn, isPub, defMod, viaAl)) -> {
-        swPutSym(w, ek);
-        swPutSym(w, qn);
-        swPutBool(w, isPub);
-        swPutSym(w, defMod);
-        swPutBool(w, viaAl)
+def swPutModEntry(w: CacheWriter, m: SdriModEntry): Void = {
+    putSym(w, m.smKey);
+    putSym(w, m.smPkgOwner);
+    putSym(w, m.smFileRelPath);
+    putSym(w, m.smCanonNorm);
+    putBool(w, m.smIsBuiltin);
+    putBool(w, m.smIsSynthetic);
+    putSym(w, m.smContentHash);
+    putSym(w, m.smModIfaceHash);
+    putList(w, m.smDeps, d -> putSym(w, d));
+    putList(w, m.smExports, ((ek, qn, isPub, defMod, viaAl)) -> {
+        putSym(w, ek);
+        putSym(w, qn);
+        putBool(w, isPub);
+        putSym(w, defMod);
+        putBool(w, viaAl)
     });
-    swPutList(w, m.smStubDefs, d -> swPutStubDef(w, d));
-    swPutList(w, m.smPubSigs, ((id, enc)) -> { swPutSym(w, id); swPutSym(w, enc) });
-    swPutList(w, m.smTransImpure, s -> swPutSym(w, s));
-    swPutList(w, m.smOutBucketHashes, ((k, v)) -> { swPutSym(w, k); swPutSym(w, v) })
+    putList(w, m.smStubDefs, d -> swPutStubDef(w, d));
+    putList(w, m.smPubSigs, ((id, enc)) -> { putSym(w, id); putSym(w, enc) });
+    putList(w, m.smTransImpure, s -> putSym(w, s));
+    putList(w, m.smOutBucketHashes, ((k, v)) -> { putSym(w, k); putSym(w, v) })
 }
 
-data SdriReader {
-    srData: String,
-    srLen: Int,
-    srPos: Cell Int,
-    srOk: Cell Bool,
-    srBudget: Cell Int,
-    srDepth: Cell Int,
-    srStrs: MutArray String,
-    srStrLen: Int,
-}
-
-def srCharge(r: SdriReader): Bool = {
-    let rem = @r.srBudget;
-    if (!@r.srOk || rem <= 0) { r.srOk <- false; false }
-    else { r.srBudget <- rem - 1; true }
-}
-
-def srEnter(r: SdriReader): Bool = {
-    let d = @r.srDepth;
-    if (!@r.srOk || d >= 512) { r.srOk <- false; false }
-    else { r.srDepth <- d + 1; true }
-}
-
-def srLeave(r: SdriReader): Void = {
-    let d = @r.srDepth;
-    if (d > 0) r.srDepth <- d - 1
-}
-
-def srGetByte(r: SdriReader): Int = {
-    let p = @r.srPos;
-    if (p < r.srLen) { r.srPos <- p + 1; strByteAt(r.srData, p) }
-    else { r.srOk <- false; 0 }
-}
-
-def srGetUvarint(r: SdriReader): Int = {
-    let res = cell 0;
-    let sh = cell 0;
-    let done = cell false;
-    while (!@done && @r.srOk) {
-        let b = srGetByte(r);
-        let s = @sh;
-        if (s > 56) { r.srOk <- false; done <- true }
-        else {
-            res <- @res | ((b & 127) << s);
-            if ((b & 128) == 0) done <- true else sh <- s + 7
-        }
-    };
-    @res
-}
-
-def srGetI64(r: SdriReader): Int = {
-    let p = @r.srPos;
-    if (r.srLen - p >= 8) {
-        let d = r.srData;
-        r.srPos <- p + 8;
-        strByteAt(d, p)
-            | (strByteAt(d, p + 1) << 8)
-            | (strByteAt(d, p + 2) << 16)
-            | (strByteAt(d, p + 3) << 24)
-            | (strByteAt(d, p + 4) << 32)
-            | (strByteAt(d, p + 5) << 40)
-            | (strByteAt(d, p + 6) << 48)
-            | (strByteAt(d, p + 7) << 56)
-    } else { r.srOk <- false; 0 }
-}
-
-def srGetBool(r: SdriReader): Bool = {
-    let b = srGetByte(r);
-    if (b == 0) false else if (b == 1) true else { r.srOk <- false; false }
-}
-
-def srGetSym(r: SdriReader): String = {
-    let idx = srGetUvarint(r);
-    if (idx >= 0 && idx < r.srStrLen) arrayGet(r.srStrs, idx)
-    else { r.srOk <- false; "" }
-}
-
-def srGetList(r: SdriReader, f: () -> a): List a = {
-    let n = srGetUvarint(r);
-    let rem = r.srLen - @r.srPos;
-    if (!@r.srOk || n < 0 || n > 500000 || n > rem) { r.srOk <- false; Nil }
-    else {
-        let rev = cell Nil;
-        let i = cell 0;
-        while (@i < n && @r.srOk && srCharge(r)) {
-            rev <- Cons(f(), @rev);
-            i <- @i + 1
-        };
-        listRev(@rev)
-    }
-}
-
-def srGetOpt(r: SdriReader, f: () -> a): Option a = {
-    let tag = srGetByte(r);
-    if (tag == 0) None else if (tag == 1) Some(f()) else { r.srOk <- false; None }
-}
-
-def srGetType(r: SdriReader): Type =
-    if (!srCharge(r) || !srEnter(r)) TyVoid
-    else {
-        let tag = srGetByte(r);
-        let res =
-            if (tag == 0) TyVoid
-            else if (tag == 1) TyVar(srGetSym(r))
-            else if (tag == 2) TyCon(srGetSym(r))
-            else if (tag == 3) {
-                let m = srGetType(r);
-                let ps = srGetList(r, () -> srGetType(r));
-                let rt = srGetType(r);
-                TyArr(m, ps, rt)
-            } else if (tag == 4) TyTuple(srGetList(r, () -> srGetType(r)))
-            else if (tag == 5) {
-                let a = srGetType(r);
-                let b = srGetType(r);
-                TyComp(a, b)
-            } else { r.srOk <- false; TyVoid };
-        srLeave(r);
-        res
-    }
-
-def srGetConstraint(r: SdriReader): ConstraintSpec = {
-    let cn = srGetSym(r);
-    let ts = srGetList(r, () -> srGetType(r));
-    MkConstraint { conceptName: cn, typeArgs: ts }
-}
-
-def srGetScheme(r: SdriReader): Scheme = {
-    let tag = srGetByte(r);
-    if (tag == 0) ScmMono(srGetType(r))
-    else if (tag == 1) {
-        let vs = srGetList(r, () -> srGetSym(r));
-        let t = srGetType(r);
-        ScmPoly(vs, t)
-    } else if (tag == 2) {
-        let vs = srGetList(r, () -> srGetSym(r));
-        let cs = srGetList(r, () -> srGetConstraint(r));
-        let t = srGetType(r);
-        ScmPolyConstrained(vs, cs, t)
-    } else if (tag == 3) ScmSlot
-    else { r.srOk <- false; ScmSlot }
-}
-
-def srGetVarDecl(r: SdriReader): VarDecl = {
-    let nm = srGetSym(r);
-    let scm = srGetScheme(r);
-    MkVarDecl { vname: nm, vscm: scm }
-}
-
-def srGetAttrs(r: SdriReader): List DefAttr =
-    srGetList(r, () -> {
-        let tag = srGetByte(r);
-        if (tag == 0) AttrExport(srGetOpt(r, () -> srGetSym(r)))
-        else if (tag == 1) AttrCtor(srGetI64(r))
+def srGetAttrs(r: CacheReader): List DefAttr =
+    getList(r, () -> {
+        let tag = getByte(r);
+        if (tag == 0) AttrExport(getOpt(r, () -> getSym(r)))
+        else if (tag == 1) AttrCtor(getI64(r))
         else if (tag == 2) AttrCStruct
         else if (tag == 3) AttrVerified
         else if (tag == 4) AttrOpaque
         else if (tag == 5) {
-            let s1 = srGetSym(r);
-            let s2 = srGetSym(r);
-            let s3 = srGetSym(r);
+            let s1 = getSym(r);
+            let s2 = getSym(r);
+            let s3 = getSym(r);
             AttrDepWarn(zeroStubSpan(), s1, s2, s3)
-        } else { r.srOk <- false; AttrOpaque }
+        } else { r.crOk <- false; AttrOpaque }
     })
 
-def srGetFieldDecls(r: SdriReader): List FieldDecl =
-    srGetList(r, () -> {
-        let fnm = srGetOpt(r, () -> srGetSym(r));
-        let fty = srGetType(r);
+def srGetFieldDecls(r: CacheReader): List FieldDecl =
+    getList(r, () -> {
+        let fnm = getOpt(r, () -> getSym(r));
+        let fty = getType(r);
         MkFieldDecl { fname: fnm, fty: fty }
     })
 
-def srGetStubDef(r: SdriReader): Def = {
+def srGetStubDef(r: CacheReader): Def = {
     let zsp = zeroStubSpan();
-    let id = srGetSym(r);
-    let vis = if (srGetBool(r)) VisPublic else VisPrivate;
+    let id = getSym(r);
+    let vis = if (getBool(r)) VisPublic else VisPrivate;
     let attrs = srGetAttrs(r);
-    let tag = srGetByte(r);
+    let tag = getByte(r);
     let item =
         if (tag == 0) {
-            let ann = srGetOpt(r, () -> srGetScheme(r));
-            let kind = srGetByte(r);
+            let ann = getOpt(r, () -> getScheme(r));
+            let kind = getByte(r);
             let node =
                 if (kind == 1) {
-                    let ps = srGetList(r, () -> srGetVarDecl(r));
-                    let rt = srGetOpt(r, () -> srGetType(r));
+                    let ps = getList(r, () -> getVarDecl(r));
+                    let rt = getOpt(r, () -> getType(r));
                     ExAbs(ps, rt, MkForm { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) })
                 } else if (kind == 0) ExLit(LitUnit)
-                else { r.srOk <- false; ExLit(LitUnit) };
+                else { r.crOk <- false; ExLit(LitUnit) };
             ItForm(MkForm { pos: zsp, ty: ScmSlot, annot: ann, node: node })
         } else if (tag == 1) {
-            let lnk = srGetSym(r);
-            let scm = srGetScheme(r);
-            let noAlloc = srGetBool(r);
-            let isFnPtr = srGetBool(r);
+            let lnk = getSym(r);
+            let scm = getScheme(r);
+            let noAlloc = getBool(r);
+            let isFnPtr = getBool(r);
             ItExtern(lnk, scm, noAlloc, isFnPtr)
         } else if (tag == 2) {
-            let ps = srGetList(r, () -> srGetSym(r));
-            let scm = srGetScheme(r);
+            let ps = getList(r, () -> getSym(r));
+            let scm = getScheme(r);
             ItAlias(ps, scm)
         } else if (tag == 3) {
-            let ps = srGetList(r, () -> srGetSym(r));
-            let vs = srGetList(r, () -> {
-                let vnm = srGetSym(r);
-                let bt = srGetByte(r);
+            let ps = getList(r, () -> getSym(r));
+            let vs = getList(r, () -> {
+                let vnm = getSym(r);
+                let bt = getByte(r);
                 let vb =
                     if (bt == 0) VarUnit
                     else if (bt == 1) VarTuple(srGetFieldDecls(r))
                     else if (bt == 2) VarStruct(srGetFieldDecls(r))
-                    else { r.srOk <- false; VarUnit };
+                    else { r.crOk <- false; VarUnit };
                 MkVariantDef { vname: vnm, vbody: vb }
             });
             ItAlg(ps, vs)
         } else if (tag == 4) {
-            let ps = srGetList(r, () -> srGetSym(r));
-            let supers = srGetList(r, () -> srGetConstraint(r));
-            let fds = srGetList(r, () -> {
-                let lhs = srGetList(r, () -> srGetSym(r));
-                let rhs = srGetList(r, () -> srGetSym(r));
+            let ps = getList(r, () -> getSym(r));
+            let supers = getList(r, () -> getConstraint(r));
+            let fds = getList(r, () -> {
+                let lhs = getList(r, () -> getSym(r));
+                let rhs = getList(r, () -> getSym(r));
                 MkFunDep { fdLhs: lhs, fdRhs: rhs }
             });
-            let ms = srGetList(r, () -> {
-                let mnm = srGetSym(r);
-                let mty = srGetScheme(r);
-                let hasDef = srGetBool(r);
-                let mps = srGetList(r, () -> srGetSym(r));
+            let ms = getList(r, () -> {
+                let mnm = getSym(r);
+                let mty = getScheme(r);
+                let hasDef = getBool(r);
+                let mps = getList(r, () -> getSym(r));
                 let mdef =
                     if (hasDef) Some(MkForm { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) })
                     else None;
@@ -948,11 +682,11 @@ def srGetStubDef(r: SdriReader): Def = {
             });
             ItConcept(ps, supers, fds, ms)
         } else if (tag == 5) {
-            let cn = srGetSym(r);
-            let targs = srGetList(r, () -> srGetType(r));
-            let cs = srGetList(r, () -> srGetConstraint(r));
-            let impls = srGetList(r, () -> {
-                let inm = srGetSym(r);
+            let cn = getSym(r);
+            let targs = getList(r, () -> getType(r));
+            let cs = getList(r, () -> getConstraint(r));
+            let impls = getList(r, () -> {
+                let inm = getSym(r);
                 MkMethodImpl {
                     implName: inm,
                     implBody: MkForm { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) },
@@ -960,34 +694,34 @@ def srGetStubDef(r: SdriReader): Def = {
             });
             ItInstance(cn, targs, cs, impls)
         } else {
-            r.srOk <- false;
+            r.crOk <- false;
             ItAlias(Nil, ScmSlot)
         };
     MkDef { ident: id, dpos: zsp, vis: vis, attrs: attrs, item: item }
 }
 
-def srGetModEntry(r: SdriReader): SdriModEntry = {
-    let mk = srGetSym(r);
-    let po = srGetSym(r);
-    let fp = srGetSym(r);
-    let cn = srGetSym(r);
-    let isB = srGetBool(r);
-    let isS = srGetBool(r);
-    let ch = srGetSym(r);
-    let ih = srGetSym(r);
-    let deps = srGetList(r, () -> srGetSym(r));
-    let exps = srGetList(r, () -> {
-        let ek = srGetSym(r);
-        let qn = srGetSym(r);
-        let isP = srGetBool(r);
-        let dm = srGetSym(r);
-        let va = srGetBool(r);
+def srGetModEntry(r: CacheReader): SdriModEntry = {
+    let mk = getSym(r);
+    let po = getSym(r);
+    let fp = getSym(r);
+    let cn = getSym(r);
+    let isB = getBool(r);
+    let isS = getBool(r);
+    let ch = getSym(r);
+    let ih = getSym(r);
+    let deps = getList(r, () -> getSym(r));
+    let exps = getList(r, () -> {
+        let ek = getSym(r);
+        let qn = getSym(r);
+        let isP = getBool(r);
+        let dm = getSym(r);
+        let va = getBool(r);
         (ek, qn, isP, dm, va)
     });
-    let stubs = srGetList(r, () -> srGetStubDef(r));
-    let psigs = srGetList(r, () -> { let id = srGetSym(r); let enc = srGetSym(r); (id, enc) });
-    let timp = srGetList(r, () -> srGetSym(r));
-    let obh = srGetList(r, () -> { let k = srGetSym(r); let v = srGetSym(r); (k, v) });
+    let stubs = getList(r, () -> srGetStubDef(r));
+    let psigs = getList(r, () -> { let id = getSym(r); let enc = getSym(r); (id, enc) });
+    let timp = getList(r, () -> getSym(r));
+    let obh = getList(r, () -> { let k = getSym(r); let v = getSym(r); (k, v) });
     SdriModEntry {
         smKey: mk,
         smPkgOwner: po,
@@ -1009,129 +743,73 @@ def srGetModEntry(r: SdriReader): SdriModEntry = {
 def sdriPayloadHash(snapKey: String, payload: String): String =
     fastHash128PairHex("sdri-v5\t" + snapKey + "\n", payload)
 
-def splitHeaderAndBodySdri(raw: String): Option (String, String) = {
-    let n = strLen(raw);
-    let limit = if (n < 4096) n else 4096;
-    let i = cell 0;
-    let found = cell (-1);
-    while (@i < limit && @found < 0) {
-        if (strByteAt(raw, @i) == 10) found <- @i else i <- @i + 1
-    };
-    let nl = @found;
-    if (nl < 0) None else Some((strSlice(raw, 0, nl), strSlice(raw, nl + 1, n)))
-}
-
 def encodeSdriSnapshotBytes(snap: SdriSnapshot): String = {
-    let w = newSdriWriter();
-    swPutList(w, snap.ssMods, m -> swPutModEntry(w, m));
-    swPutList(w, snap.ssNegProbes, s -> swPutSym(w, s));
-    swPutList(w, snap.ssWarnings, s -> swPutSym(w, s));
-    swPutList(w, snap.ssTaintedTops, s -> swPutSym(w, s));
-    swPutList(w, snap.ssDefPurity, ((id, imp, cs)) -> {
-        swPutSym(w, id);
-        swPutBool(w, imp);
-        swPutList(w, cs, c -> swPutSym(w, c))
+    let w = newCacheWriter();
+    putList(w, snap.ssMods, m -> swPutModEntry(w, m));
+    putList(w, snap.ssNegProbes, s -> putSym(w, s));
+    putList(w, snap.ssWarnings, s -> putSym(w, s));
+    putList(w, snap.ssTaintedTops, s -> putSym(w, s));
+    putList(w, snap.ssDefPurity, ((id, imp, cs)) -> {
+        putSym(w, id);
+        putBool(w, imp);
+        putList(w, cs, c -> putSym(w, c))
     });
-    swPutList(w, snap.ssConceptOwners, ((k, v)) -> { swPutSym(w, k); swPutSym(w, v) });
-    swPutList(w, snap.ssTypeOwners, ((k, v)) -> { swPutSym(w, k); swPutSym(w, v) });
-    swPutList(w, snap.ssAliasBodies, ((k, t)) -> { swPutSym(w, k); swPutType(w, t) });
-    swPutList(w, snap.ssLegacyLibRoots, s -> swPutSym(w, s));
-    swPutBool(w, snap.ssHasStdOption);
-    swPutBool(w, snap.ssHasStdResult);
-    swPutBool(w, snap.ssHasConcSummary);
-    swPutList(w, snap.ssNonSendFns, ((fnm, gn, gty)) -> {
-        swPutSym(w, fnm);
-        swPutSym(w, gn);
-        swPutSym(w, gty)
+    putList(w, snap.ssConceptOwners, ((k, v)) -> { putSym(w, k); putSym(w, v) });
+    putList(w, snap.ssTypeOwners, ((k, v)) -> { putSym(w, k); putSym(w, v) });
+    putList(w, snap.ssAliasBodies, ((k, t)) -> { putSym(w, k); putType(w, t) });
+    putList(w, snap.ssLegacyLibRoots, s -> putSym(w, s));
+    putBool(w, snap.ssHasStdOption);
+    putBool(w, snap.ssHasStdResult);
+    putBool(w, snap.ssHasConcSummary);
+    putList(w, snap.ssNonSendFns, ((fnm, gn, gty)) -> {
+        putSym(w, fnm);
+        putSym(w, gn);
+        putSym(w, gty)
     });
-    swPutList(w, snap.ssPolyMayNonSend, s -> swPutSym(w, s));
-    swPutList(w, snap.ssConcReachable, s -> swPutSym(w, s));
+    putList(w, snap.ssPolyMayNonSend, s -> putSym(w, s));
+    putList(w, snap.ssConcReachable, s -> putSym(w, s));
 
-    let poolBuf = bytesWithCap(2048);
-    let strs = listRev(@w.swStrsRev);
-    swPutUvarintBytes(poolBuf, @w.swStrCnt);
-    forEach(strs, s -> {
-        swPutUvarintBytes(poolBuf, strLen(s));
-        bytesPushStr(poolBuf, s)
-    });
-    bytesPushStr(poolBuf, bytesToString(w.swBuf));
-    let payload = bytesToString(poolBuf);
+    let payload = cwFinishStrPoolPayload(w, 2048);
     let pHash = sdriPayloadHash(snap.ssSnapKey, payload);
     let hdr = "#sdri-v5\t" + snap.ssSnapKey + "\t" + pHash + "\n";
     hdr + payload
 }
 
 def decodeSdriSnapshotBytes(raw: String, expectedKey: String): Option SdriSnapshot =
-    match splitHeaderAndBodySdri(raw) {
+    match splitCacheHeaderAndBody(raw) {
         None -> None,
         Some((hdr, payload)) -> match strSplitChar(hdr, '\t') {
             Cons("#sdri-v5", Cons(keyGot, Cons(hashGot, Nil)))
-                if (keyGot == expectedKey && strLen(hashGot) == 32 && sdriPayloadHash(keyGot, payload) == hashGot) -> {
-                let r0 = SdriReader {
-                    srData: payload,
-                    srLen: strLen(payload),
-                    srPos: cell 0,
-                    srOk: cell true,
-                    srBudget: cell 4000000,
-                    srDepth: cell 0,
-                    srStrs: arrayNew(0, ""),
-                    srStrLen: 0,
-                };
-                let strCnt = srGetUvarint(r0);
-                let rem = r0.srLen - @r0.srPos;
-                if (!@r0.srOk || strCnt < 0 || strCnt > 500000 || strCnt > rem) None
-                else {
-                    let strs = arrayNew(strCnt, "");
-                    let si = cell 0;
-                    while (@si < strCnt && @r0.srOk) {
-                        let slen = srGetUvarint(r0);
-                        let p = @r0.srPos;
-                        if (!@r0.srOk || slen < 0 || slen > r0.srLen - p) {
-                            r0.srOk <- false
-                        } else {
-                            arraySet(strs, @si, strSlice(payload, p, p + slen));
-                            r0.srPos <- p + slen
-                        };
-                        si <- @si + 1
-                    };
-                    if (!@r0.srOk) None
-                    else {
-                        let r = SdriReader {
-                            srData: payload,
-                            srLen: r0.srLen,
-                            srPos: r0.srPos,
-                            srOk: r0.srOk,
-                            srBudget: r0.srBudget,
-                            srDepth: r0.srDepth,
-                            srStrs: strs,
-                            srStrLen: strCnt,
-                        };
-                        let mods = srGetList(r, () -> srGetModEntry(r));
-                        let negs = srGetList(r, () -> srGetSym(r));
-                        let warns = srGetList(r, () -> srGetSym(r));
-                        let taints = srGetList(r, () -> srGetSym(r));
-                        let pur = srGetList(r, () -> {
-                            let id = srGetSym(r);
-                            let imp = srGetBool(r);
-                            let cs = srGetList(r, () -> srGetSym(r));
+                if (keyGot == expectedKey && strLen(hashGot) == 32 && sdriPayloadHash(keyGot, payload) == hashGot) ->
+                match openCachePoolReader(payload, 4000000) {
+                    None -> None,
+                    Some(r) -> {
+                        let mods = getList(r, () -> srGetModEntry(r));
+                        let negs = getList(r, () -> getSym(r));
+                        let warns = getList(r, () -> getSym(r));
+                        let taints = getList(r, () -> getSym(r));
+                        let pur = getList(r, () -> {
+                            let id = getSym(r);
+                            let imp = getBool(r);
+                            let cs = getList(r, () -> getSym(r));
                             (id, imp, cs)
                         });
-                        let cown = srGetList(r, () -> { let k = srGetSym(r); let v = srGetSym(r); (k, v) });
-                        let town = srGetList(r, () -> { let k = srGetSym(r); let v = srGetSym(r); (k, v) });
-                        let abod = srGetList(r, () -> { let k = srGetSym(r); let t = srGetType(r); (k, t) });
-                        let leg = srGetList(r, () -> srGetSym(r));
-                        let hasOpt = srGetBool(r);
-                        let hasRes = srGetBool(r);
-                        let hasConc = srGetBool(r);
-                        let nsFns = srGetList(r, () -> {
-                            let fnm = srGetSym(r);
-                            let gn = srGetSym(r);
-                            let gty = srGetSym(r);
+                        let cown = getList(r, () -> { let k = getSym(r); let v = getSym(r); (k, v) });
+                        let town = getList(r, () -> { let k = getSym(r); let v = getSym(r); (k, v) });
+                        let abod = getList(r, () -> { let k = getSym(r); let t = getType(r); (k, t) });
+                        let leg = getList(r, () -> getSym(r));
+                        let hasOpt = getBool(r);
+                        let hasRes = getBool(r);
+                        let hasConc = getBool(r);
+                        let nsFns = getList(r, () -> {
+                            let fnm = getSym(r);
+                            let gn = getSym(r);
+                            let gty = getSym(r);
                             (fnm, gn, gty)
                         });
-                        let polyNs = srGetList(r, () -> srGetSym(r));
-                        let concReach = srGetList(r, () -> srGetSym(r));
-                        if (@r.srOk && @r.srPos == r.srLen) {
+                        let polyNs = getList(r, () -> getSym(r));
+                        let concReach = getList(r, () -> getSym(r));
+                        if (@r.crOk && @r.crPos == r.crLen) {
                             Some(SdriSnapshot {
                                 ssSnapKey: keyGot,
                                 ssMods: mods,
@@ -1151,15 +829,14 @@ def decodeSdriSnapshotBytes(raw: String, expectedKey: String): Option SdriSnapsh
                                 ssConcReachable: concReach,
                             })
                         } else None
-                    }
-                }
-            },
+                    },
+                },
             _ -> None,
         },
     }
 
 pub def writeSdriSnapshot(path: String, snap: SdriSnapshot): Void =
-    writeFileAtomicSdri(path, encodeSdriSnapshotBytes(snap))
+    writeFileAtomicQuiet(path, encodeSdriSnapshotBytes(snap))
 
 pub def tryReadSdriSnapshot(path: String, expectedKey: String): Option SdriSnapshot =
     match fileSize(path) {
@@ -1177,7 +854,7 @@ pub def writeSdriSnapshotContentAddressed(sdriDir: String, snap: SdriSnapshot): 
     let h = fastHash128Hex(raw);
     let dst = pathJoin(sdriDir, "sdri_" + strSlice(h, 0, 24) + ".sdri");
     if (!isValidImmutableFile(dst, h, strLen(raw))) {
-        writeFileAtomicSdri(dst, raw)
+        writeFileAtomicQuiet(dst, raw)
     };
     h
 }

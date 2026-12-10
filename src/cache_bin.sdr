@@ -1,0 +1,547 @@
+// Shared String-Pooled Binary Cache Codec (`cache_bin`).
+// Provides `CacheWriter`, `CacheReader`, header/string-pool framing, and shared
+// AST/Type/Scheme/Lit/Pattern encoders & decoders for `build_cache`, `sdri_cache`, and `dev_cgu_cache`.
+
+use std.control.forEach
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.bytes.{Bytes, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
+use ast.{
+    Span, MkSpan, emptySpan,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, freshSlotName,
+    ConstraintSpec, MkConstraint,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    UnOp, UnNot, UnNeg, UnBitNot,
+    VarDecl, MkVarDecl,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct
+}
+
+pub def splitCacheHeaderAndBody(raw: String): Option (String, String) = {
+    let n = strLen(raw);
+    let limit = if (n < 4096) n else 4096;
+    let i = cell 0;
+    let found = cell (-1);
+    while (@i < limit && @found < 0) {
+        if (strByteAt(raw, @i) == 10) found <- @i else i <- @i + 1
+    };
+    let nl = @found;
+    if (nl < 0) None else Some((strSlice(raw, 0, nl), strSlice(raw, nl + 1, n)))
+}
+
+pub def putUvarintBytes(b: Bytes, v0: Int): Void = {
+    let v = cell v0;
+    let done = cell false;
+    while (!@done) {
+        let cur = @v;
+        let lo = cur & 127;
+        let hi = cur >>> 7;
+        if (hi == 0) {
+            bytesPushByte(b, lo);
+            done <- true
+        } else {
+            bytesPushByte(b, lo | 128);
+            v <- hi
+        }
+    }
+}
+
+pub def putI64Bytes(b: Bytes, v: Int): Void = {
+    bytesPushByte(b, v & 255);
+    bytesPushByte(b, (v >>> 8) & 255);
+    bytesPushByte(b, (v >>> 16) & 255);
+    bytesPushByte(b, (v >>> 24) & 255);
+    bytesPushByte(b, (v >>> 32) & 255);
+    bytesPushByte(b, (v >>> 40) & 255);
+    bytesPushByte(b, (v >>> 48) & 255);
+    bytesPushByte(b, (v >>> 56) & 255)
+}
+
+pub data CacheWriter {
+    cwBuf: Bytes,
+    cwPool: Map String Int,
+    cwStrsRev: Cell (List String),
+    cwStrCnt: Cell Int,
+    cwFidMap: Map Int Int,
+    cwOk: Cell Bool,
+}
+
+pub def newCacheWriterWithFids(bufCap: Int, fidMap: Map Int Int): CacheWriter = CacheWriter {
+    cwBuf: bytesWithCap(bufCap),
+    cwPool: mapNew(),
+    cwStrsRev: cell Nil,
+    cwStrCnt: cell 0,
+    cwFidMap: fidMap,
+    cwOk: cell true,
+}
+
+pub def newCacheWriter(): CacheWriter = newCacheWriterWithFids(8192, mapNew())
+
+pub def cwFinishStrPoolPayload(w: CacheWriter, poolCap: Int): String = {
+    let poolBuf = bytesWithCap(poolCap);
+    let strs = listRev(@w.cwStrsRev);
+    putUvarintBytes(poolBuf, @w.cwStrCnt);
+    forEach(strs, s -> {
+        putUvarintBytes(poolBuf, strLen(s));
+        bytesPushStr(poolBuf, s)
+    });
+    bytesPushStr(poolBuf, bytesToString(w.cwBuf));
+    bytesToString(poolBuf)
+}
+
+pub def putTag(w: CacheWriter, tag: Int): Void = bytesPushByte(w.cwBuf, tag)
+pub def putBool(w: CacheWriter, b: Bool): Void = bytesPushByte(w.cwBuf, if (b) 1 else 0)
+pub def putUvarint(w: CacheWriter, v: Int): Void = putUvarintBytes(w.cwBuf, v)
+pub def putI64(w: CacheWriter, v: Int): Void = putI64Bytes(w.cwBuf, v)
+
+pub def internStr(w: CacheWriter, s: String): Int =
+    match mapGet(w.cwPool, s) {
+        Some(idx) -> idx,
+        None -> {
+            let idx = @w.cwStrCnt;
+            w.cwStrCnt <- idx + 1;
+            mapInsert(w.cwPool, s, idx);
+            w.cwStrsRev <- Cons(s, @w.cwStrsRev);
+            idx
+        },
+    }
+
+pub def putSym(w: CacheWriter, s: String): Void = putUvarint(w, internStr(w, s))
+
+pub def putList(w: CacheWriter, xs: List a, f: a -> Void): Void = {
+    putUvarint(w, listLen(xs));
+    forEach(xs, f)
+}
+
+pub def putOpt(w: CacheWriter, o: Option a, f: a -> Void): Void = match o {
+    None -> putTag(w, 0),
+    Some(x) -> { putTag(w, 1); f(x) },
+}
+
+pub def putSpan(w: CacheWriter, sp: Span): Void = {
+    let localFid =
+        if (sp.fileId == 0) 0
+        else match mapGet(w.cwFidMap, sp.fileId) {
+            Some(lf) -> lf,
+            None -> {
+                w.cwOk <- false;
+                0
+            },
+        };
+    putUvarint(w, localFid);
+    putUvarint(w, if (sp.start >= 0) sp.start else 0);
+    putUvarint(w, if (sp.end >= 0) sp.end else 0)
+}
+
+pub def putType(w: CacheWriter, ty: Type): Void = match ty {
+    TyVoid -> putTag(w, 0),
+    TyVar(v) -> { putTag(w, 1); putSym(w, v) },
+    TyFresh(slot) -> { putTag(w, 1); putSym(w, freshSlotName(slot)) },
+    TyCon(c) -> { putTag(w, 2); putSym(w, c) },
+    TyArr(m, ps, r) -> { putTag(w, 3); putType(w, m); putList(w, ps, p -> putType(w, p)); putType(w, r) },
+    TyTuple(es) -> { putTag(w, 4); putList(w, es, e -> putType(w, e)) },
+    TyComp(b, a) -> { putTag(w, 5); putType(w, b); putType(w, a) },
+}
+
+pub def putConstraint(w: CacheWriter, c: ConstraintSpec): Void = {
+    putSym(w, c.conceptName);
+    putList(w, c.typeArgs, t -> putType(w, t))
+}
+
+pub def putScheme(w: CacheWriter, scm: Scheme): Void = match scm {
+    ScmMono(t) -> { putTag(w, 0); putType(w, t) },
+    ScmPoly(vs, t) -> { putTag(w, 1); putList(w, vs, v -> putSym(w, v)); putType(w, t) },
+    ScmPolyConstrained(vs, cs, t) -> {
+        putTag(w, 2);
+        putList(w, vs, v -> putSym(w, v));
+        putList(w, cs, c -> putConstraint(w, c));
+        putType(w, t)
+    },
+    ScmSlot -> putTag(w, 3),
+}
+
+pub def putVarDecl(w: CacheWriter, vd: VarDecl): Void = {
+    putSym(w, vd.vname);
+    putScheme(w, vd.vscm)
+}
+
+pub def putLit(w: CacheWriter, lit: Lit): Void = match lit {
+    LitInt(v) -> { putTag(w, 0); putI64(w, v) },
+    LitInt32(v) -> { putTag(w, 1); putI64(w, v) },
+    LitInt64(v) -> { putTag(w, 2); putI64(w, v) },
+    LitPendingInt(raw, v, o) -> {
+        putTag(w, 3);
+        putSym(w, raw);
+        putI64(w, v);
+        putOpt(w, o, n -> putI64(w, n))
+    },
+    LitFloat(f) -> { putTag(w, 4); putI64(w, floatToBits64(f)) },
+    LitFloat32(f) -> { putTag(w, 5); putI64(w, f32ToBits32(f)) },
+    LitChar(c) -> { putTag(w, 6); putI64(w, c) },
+    LitStr(s) -> { putTag(w, 7); putSym(w, s) },
+    LitBool(b) -> { putTag(w, 8); putBool(w, b) },
+    LitUnit -> putTag(w, 9),
+}
+
+pub def binOpCode(op: BinOp): Int = match op {
+    OpAdd -> 0, OpSub -> 1, OpMul -> 2, OpDiv -> 3, OpRem -> 4,
+    OpAnd -> 5, OpOr -> 6, OpBitAnd -> 7, OpBitOr -> 8, OpBitXor -> 9,
+    OpShl -> 10, OpShr -> 11, OpUshr -> 12,
+    OpEq -> 13, OpNe -> 14, OpLt -> 15, OpLe -> 16, OpGt -> 17, OpGe -> 18,
+}
+
+pub def unOpCode(op: UnOp): Int = match op {
+    UnNot -> 0, UnNeg -> 1, UnBitNot -> 2,
+}
+
+pub def putPattern(w: CacheWriter, pat: Pattern, withSpan: Bool): Void = match pat {
+    PatVar(nm, sp) -> { putTag(w, 0); putSym(w, nm); if (withSpan) putSpan(w, sp) },
+    PatWild -> putTag(w, 1),
+    PatLit(l) -> { putTag(w, 2); putLit(w, l) },
+    PatTuple(ps) -> { putTag(w, 3); putList(w, ps, p -> putPattern(w, p, withSpan)) },
+    PatCtor(cn, ps) -> { putTag(w, 4); putSym(w, cn); putList(w, ps, p -> putPattern(w, p, withSpan)) },
+    PatStruct(sn, fs) -> {
+        putTag(w, 5);
+        putSym(w, sn);
+        putList(w, fs, ((fnm, fp, fsp, fpun)) -> {
+            putSym(w, fnm);
+            putPattern(w, fp, withSpan);
+            if (withSpan) putSpan(w, fsp);
+            putBool(w, fpun)
+        })
+    },
+}
+
+pub data CacheReader {
+    crData: String,
+    crLen: Int,
+    crPos: Cell Int,
+    crOk: Cell Bool,
+    crBudget: Cell Int,
+    crDepth: Cell Int,
+    crStrs: MutArray String,
+    crStrLen: Int,
+    crFidMap: MutArray Int,
+    crFidMaxLens: MutArray Int,
+    crFidLen: Int,
+}
+
+pub def newCacheReaderRaw(payload: String, budget: Int): CacheReader = CacheReader {
+    crData: payload,
+    crLen: strLen(payload),
+    crPos: cell 0,
+    crOk: cell true,
+    crBudget: cell budget,
+    crDepth: cell 0,
+    crStrs: arrayNew(0, ""),
+    crStrLen: 0,
+    crFidMap: arrayNew(0, 0),
+    crFidMaxLens: arrayNew(0, 0),
+    crFidLen: 0,
+}
+
+pub def openCachePoolReaderWithFids(
+    payload: String,
+    budget: Int,
+    fidArr: MutArray Int,
+    fidLens: MutArray Int,
+    nFids: Int
+): Option CacheReader = {
+    let r0 = CacheReader {
+        crData: payload,
+        crLen: strLen(payload),
+        crPos: cell 0,
+        crOk: cell true,
+        crBudget: cell budget,
+        crDepth: cell 0,
+        crStrs: arrayNew(0, ""),
+        crStrLen: 0,
+        crFidMap: fidArr,
+        crFidMaxLens: fidLens,
+        crFidLen: nFids,
+    };
+    let strCnt = getUvarint(r0);
+    let rem = r0.crLen - @r0.crPos;
+    if (!@r0.crOk || strCnt < 0 || strCnt > 500000 || strCnt > rem) None
+    else {
+        let strs = arrayNew(strCnt, "");
+        let si = cell 0;
+        while (@si < strCnt && @r0.crOk) {
+            let slen = getUvarint(r0);
+            let p = @r0.crPos;
+            if (!@r0.crOk || slen < 0 || slen > r0.crLen - p) {
+                r0.crOk <- false
+            } else {
+                arraySet(strs, @si, strSlice(payload, p, p + slen));
+                r0.crPos <- p + slen
+            };
+            si <- @si + 1
+        };
+        if (!@r0.crOk) None
+        else Some(CacheReader {
+            crData: payload,
+            crLen: r0.crLen,
+            crPos: r0.crPos,
+            crOk: r0.crOk,
+            crBudget: r0.crBudget,
+            crDepth: r0.crDepth,
+            crStrs: strs,
+            crStrLen: strCnt,
+            crFidMap: fidArr,
+            crFidMaxLens: fidLens,
+            crFidLen: nFids,
+        })
+    }
+}
+
+pub def openCachePoolReader(payload: String, budget: Int): Option CacheReader =
+    openCachePoolReaderWithFids(payload, budget, arrayNew(0, 0), arrayNew(0, 0), 0)
+
+pub def chargeNode(r: CacheReader): Bool = {
+    let rem = @r.crBudget;
+    if (!@r.crOk || rem <= 0) {
+        r.crOk <- false;
+        false
+    } else {
+        r.crBudget <- rem - 1;
+        true
+    }
+}
+
+pub def enterDepth(r: CacheReader): Bool = {
+    let d = @r.crDepth;
+    if (!@r.crOk || d >= 512) {
+        r.crOk <- false;
+        false
+    } else {
+        r.crDepth <- d + 1;
+        true
+    }
+}
+
+pub def leaveDepth(r: CacheReader): Void = {
+    let d = @r.crDepth;
+    if (d > 0) r.crDepth <- d - 1
+}
+
+pub def getByte(r: CacheReader): Int = {
+    let p = @r.crPos;
+    if (p < r.crLen) {
+        r.crPos <- p + 1;
+        strByteAt(r.crData, p)
+    } else {
+        r.crOk <- false;
+        0
+    }
+}
+
+pub def getUvarint(r: CacheReader): Int = {
+    let res = cell 0;
+    let shift = cell 0;
+    let done = cell false;
+    while (!@done && @r.crOk) {
+        let b = getByte(r);
+        let sh = @shift;
+        if (sh > 56) {
+            r.crOk <- false;
+            done <- true
+        } else {
+            res <- @res | ((b & 127) << sh);
+            if ((b & 128) == 0) done <- true
+            else shift <- sh + 7
+        }
+    };
+    @res
+}
+
+pub def getI64(r: CacheReader): Int = {
+    let p = @r.crPos;
+    if (r.crLen - p >= 8) {
+        let d = r.crData;
+        r.crPos <- p + 8;
+        strByteAt(d, p)
+            | (strByteAt(d, p + 1) << 8)
+            | (strByteAt(d, p + 2) << 16)
+            | (strByteAt(d, p + 3) << 24)
+            | (strByteAt(d, p + 4) << 32)
+            | (strByteAt(d, p + 5) << 40)
+            | (strByteAt(d, p + 6) << 48)
+            | (strByteAt(d, p + 7) << 56)
+    } else {
+        r.crOk <- false;
+        0
+    }
+}
+
+pub def getBool(r: CacheReader): Bool = {
+    let b = getByte(r);
+    if (b == 0) false
+    else if (b == 1) true
+    else { r.crOk <- false; false }
+}
+
+pub def getSym(r: CacheReader): String = {
+    let idx = getUvarint(r);
+    if (idx >= 0 && idx < r.crStrLen) arrayGet(r.crStrs, idx)
+    else { r.crOk <- false; "" }
+}
+
+pub def getList(r: CacheReader, f: () -> a): List a = {
+    let n = getUvarint(r);
+    let remBytes = r.crLen - @r.crPos;
+    if (!@r.crOk || n < 0 || n > 500000 || n > remBytes) {
+        r.crOk <- false;
+        Nil
+    } else {
+        let rev = cell Nil;
+        let i = cell 0;
+        while (@i < n && @r.crOk && chargeNode(r)) {
+            rev <- Cons(f(), @rev);
+            i <- @i + 1
+        };
+        listRev(@rev)
+    }
+}
+
+pub def getOpt(r: CacheReader, f: () -> a): Option a = {
+    let tag = getByte(r);
+    if (tag == 0) None
+    else if (tag == 1) Some(f())
+    else { r.crOk <- false; None }
+}
+
+pub def getSpan(r: CacheReader): Span = {
+    let localFid = getUvarint(r);
+    let st = getUvarint(r);
+    let en = getUvarint(r);
+    let fid =
+        if (localFid == 0) {
+            if (st < 0 || en < st) { r.crOk <- false; 0 } else 0
+        } else if (localFid > 0 && localFid <= r.crFidLen) {
+            let maxLen = arrayGet(r.crFidMaxLens, localFid - 1);
+            if (st < 0 || en < st || en > maxLen) {
+                r.crOk <- false;
+                0
+            } else arrayGet(r.crFidMap, localFid - 1)
+        } else { r.crOk <- false; 0 };
+    MkSpan { fileId: fid, start: st, end: en }
+}
+
+pub def getType(r: CacheReader): Type =
+    if (!chargeNode(r) || !enterDepth(r)) TyVoid
+    else {
+        let tag = getByte(r);
+        let res =
+            if (tag == 0) TyVoid
+            else if (tag == 1) TyVar(getSym(r))
+            else if (tag == 2) TyCon(getSym(r))
+            else if (tag == 3) {
+                let m = getType(r);
+                let ps = getList(r, () -> getType(r));
+                let ret = getType(r);
+                TyArr(m, ps, ret)
+            } else if (tag == 4) TyTuple(getList(r, () -> getType(r)))
+            else if (tag == 5) {
+                let b = getType(r);
+                let a = getType(r);
+                TyComp(b, a)
+            } else { r.crOk <- false; TyVoid };
+        leaveDepth(r);
+        res
+    }
+
+pub def getConstraint(r: CacheReader): ConstraintSpec = {
+    let cn = getSym(r);
+    let ts = getList(r, () -> getType(r));
+    MkConstraint { conceptName: cn, typeArgs: ts }
+}
+
+pub def getScheme(r: CacheReader): Scheme = {
+    let tag = getByte(r);
+    if (tag == 0) ScmMono(getType(r))
+    else if (tag == 1) {
+        let vs = getList(r, () -> getSym(r));
+        let t = getType(r);
+        ScmPoly(vs, t)
+    } else if (tag == 2) {
+        let vs = getList(r, () -> getSym(r));
+        let cs = getList(r, () -> getConstraint(r));
+        let t = getType(r);
+        ScmPolyConstrained(vs, cs, t)
+    } else if (tag == 3) ScmSlot
+    else { r.crOk <- false; ScmSlot }
+}
+
+pub def getVarDecl(r: CacheReader): VarDecl = {
+    let nm = getSym(r);
+    let scm = getScheme(r);
+    MkVarDecl { vname: nm, vscm: scm }
+}
+
+pub def getLit(r: CacheReader): Lit = {
+    let tag = getByte(r);
+    if (tag == 0) LitInt(getI64(r))
+    else if (tag == 1) LitInt32(getI64(r))
+    else if (tag == 2) LitInt64(getI64(r))
+    else if (tag == 3) {
+        let raw = getSym(r);
+        let v = getI64(r);
+        let o = getOpt(r, () -> getI64(r));
+        LitPendingInt(raw, v, o)
+    } else if (tag == 4) LitFloat(bits64ToFloat(getI64(r)))
+    else if (tag == 5) LitFloat32(bits32ToF32(getI64(r)))
+    else if (tag == 6) LitChar(getI64(r))
+    else if (tag == 7) LitStr(getSym(r))
+    else if (tag == 8) LitBool(getBool(r))
+    else if (tag == 9) LitUnit
+    else { r.crOk <- false; LitUnit }
+}
+
+pub def decodeBinOp(r: CacheReader, code: Int): BinOp =
+    if (code == 0) OpAdd else if (code == 1) OpSub else if (code == 2) OpMul
+    else if (code == 3) OpDiv else if (code == 4) OpRem else if (code == 5) OpAnd
+    else if (code == 6) OpOr else if (code == 7) OpBitAnd else if (code == 8) OpBitOr
+    else if (code == 9) OpBitXor else if (code == 10) OpShl else if (code == 11) OpShr
+    else if (code == 12) OpUshr else if (code == 13) OpEq else if (code == 14) OpNe
+    else if (code == 15) OpLt else if (code == 16) OpLe else if (code == 17) OpGt
+    else if (code == 18) OpGe else { r.crOk <- false; OpAdd }
+
+pub def decodeUnOp(r: CacheReader, code: Int): UnOp =
+    if (code == 0) UnNot else if (code == 1) UnNeg else if (code == 2) UnBitNot
+    else { r.crOk <- false; UnNot }
+
+pub def getPattern(r: CacheReader, withSpan: Bool): Pattern =
+    if (!chargeNode(r) || !enterDepth(r)) PatWild
+    else {
+        let zsp = emptySpan();
+        let tag = getByte(r);
+        let res =
+            if (tag == 0) {
+                let nm = getSym(r);
+                let sp = if (withSpan) getSpan(r) else zsp;
+                PatVar(nm, sp)
+            } else if (tag == 1) PatWild
+            else if (tag == 2) PatLit(getLit(r))
+            else if (tag == 3) PatTuple(getList(r, () -> getPattern(r, withSpan)))
+            else if (tag == 4) {
+                let cn = getSym(r);
+                let ps = getList(r, () -> getPattern(r, withSpan));
+                PatCtor(cn, ps)
+            } else if (tag == 5) {
+                let sn = getSym(r);
+                let fs = getList(r, () -> {
+                    let fnm = getSym(r);
+                    let fp = getPattern(r, withSpan);
+                    let fsp = if (withSpan) getSpan(r) else zsp;
+                    let fpun = getBool(r);
+                    (fnm, fp, fsp, fpun)
+                });
+                PatStruct(sn, fs)
+            } else { r.crOk <- false; PatWild };
+        leaveDepth(r);
+        res
+    }

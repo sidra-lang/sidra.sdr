@@ -19877,6 +19877,7 @@ T80_UNIT="$TMP_DIR/t80_tysubst_unit"
 rm -rf "$T80_UNIT"
 mkdir -p "$T80_UNIT/src/infer"
 cp src/ast.sdr "$T80_UNIT/src/ast.sdr"
+cp src/host_ffi.sdr "$T80_UNIT/src/host_ffi.sdr"
 cp src/diag.sdr "$T80_UNIT/src/diag.sdr"
 cp src/sym.sdr "$T80_UNIT/src/sym.sdr"
 cp src/infer/unify.sdr "$T80_UNIT/src/infer/unify.sdr"
@@ -23569,6 +23570,7 @@ T89_SYM="$T89_ROOT/sym_unit"
 mkdir -p "$T89_SYM/src/infer"
 cp src/sym.sdr "$T89_SYM/src/sym.sdr"
 cp src/ast.sdr "$T89_SYM/src/ast.sdr"
+cp src/host_ffi.sdr "$T89_SYM/src/host_ffi.sdr"
 cp src/diag.sdr "$T89_SYM/src/diag.sdr"
 cp src/infer/unify.sdr "$T89_SYM/src/infer/unify.sdr"
 cat > "$T89_SYM/src/parser.sdr" << 'EOF'
@@ -33139,6 +33141,11 @@ def make_proj(name, files):
         (proj / "src" / f"{m}.sdr").write_text(txt.strip() + "\n")
     return proj
 
+import stat, time
+umask_a = make_proj("umask_a", {"main": "def main(): Void = ()"})
+umask_b = make_proj("umask_b", {"main": 'def main(): Void = printLn("b")'})
+umask_t0 = time.time()
+
 def write_mod(proj, m, txt):
     (proj / "src" / f"{m}.sdr").write_text(txt.strip() + "\n")
 
@@ -33381,6 +33388,27 @@ write_mod(pu, "worker", worker_cls.replace("i + j", "i + j + readS(j)"))
 ru_bad = assert_parity(pu, "unmono_tm_make_cls_bad")
 assert ru_bad.returncode != 0 and "Concurrent closure accesses non-Send global" in ru_bad.stderr
 assert_parity(pu, "unmono_tm_make_cls_bad_json", "--json")
+
+# (11) cache_umask_tighten: overwriting an existing 0644 cache index under umask 077 must tighten it to 0600
+if os.name == "posix":
+    umask_cache = root / "umask_shared_cache"
+    umask_home = root / "umask_shared_home"
+    rem = 2.2 - (time.time() - umask_t0)
+    if rem > 0:
+        time.sleep(rem)
+    for uval, proj, exp_mode, marker in [
+        (0o022, umask_a, 0o644, b"umask_a"),
+        (0o077, umask_b, 0o600, b"umask_b"),
+    ]:
+        uenv = dict(os.environ, SIDRA_CACHE_DIR=str(umask_cache), SIDRA_HOME=str(umask_home), SIDRA_JOBS="1")
+        ur = subprocess.run([sidra, "check", "--json"], cwd=proj, env=uenv, preexec_fn=lambda m=uval: os.umask(m), text=True, capture_output=True)
+        assert ur.returncode == 0, f"umask test failed ({oct(uval)}): {ur.stderr}"
+        idx = umask_cache / "stat_v1.idx"
+        assert idx.exists(), f"missing stat_v1.idx at {idx}"
+        assert marker in idx.read_bytes(), f"expected {marker!r} recorded in {idx}"
+        got_mode = stat.S_IMODE(idx.stat().st_mode)
+        assert got_mode == exp_mode, f"stat_v1.idx mode mismatch under umask {oct(uval)}: got {oct(got_mode)}, expected {oct(exp_mode)}"
+
 print("PR191_P0_P1_REGRESSIONS_OK")
 PYEOF
 

@@ -32,8 +32,8 @@ use std.codec.{VBool, VStr, VArr, VObj}
 use json.{stringify as jsonStringify, parse as jsonParse}
 use sys.env.{argCount, argAt, getEnv, hostOs, hostArch, exePath}
 use sys.fs.{readFile, writeFile, removeFile, removeDirAll, fileExists, mkdirAll, isDir, readDir, withMmap, Mmap, mmapLen, mmapByteAt, fileSize, renameFile}
-use sys.gc.{pin as gcPin, unpin as gcUnpin}
-use sys.ffi.{toString as ptrToString}
+use sys.gc.{pin, unpin, setThresholds as gcSetThresholds}
+use host_ffi.{hostFileIdentity, hostFileMtimeMsOrNeg, writeFileAtomicQuiet}
 use sys.io.{eprintLn, readStdinAll}
 use sys.time.{nowMs, sleepMs}
 use sys.proc.{
@@ -103,16 +103,12 @@ use pkg.{
 }
 
 extern "sdr_sys_is_executable" def c_raw_is_executable(path: String): Int32
-extern "sdr_sys_file_identity" def c_file_identity(path: String): Option Ptr
-extern "free" def c_free_sidra(p: Ptr): Void
-extern "sdr_sys_file_mtime_ms" def fileMtimeOrNeg(path: String): Int64
 extern "sdr_sys_touch_file" def c_raw_touch_file(path: String): Int32
 extern "sdr_proc_signal_group_only" def c_raw_proc_signal_group_only(pgid: Int32, sigKind: Int32): Int32
 extern "sdr_proc_poll_exited_no_reap" def c_raw_proc_poll_exited_no_reap(pid: Int32): Int32
 extern "sdr_watch_install_signal_handlers" def c_watch_install_signal_handlers(): Void
 extern "sdr_watch_should_stop" def c_raw_watch_should_stop(): Int32
 extern "gc_set_percent" def c_gc_set_percent(pct: Int): Void
-extern "gc_set_thresholds" def c_gc_set_thresholds(minorBytes: Int, majorBytes: Int): Void
 
 def c_is_executable(path: String): Int = i32ToInt(c_raw_is_executable(path))
 def c_touch_file(path: String): Int = i32ToInt(c_raw_touch_file(path))
@@ -121,6 +117,7 @@ def c_proc_poll_exited_no_reap(pid: Int): Int = i32ToInt(c_raw_proc_poll_exited_
 def c_watch_should_stop(): Int = i32ToInt(c_raw_watch_should_stop())
 
 def fileSizeOrNeg(path: String): Int64 = match fileSize(path) { Some(sz) -> sz, None -> (-1) }
+def fileMtimeOrNeg(path: String): Int = hostFileMtimeMsOrNeg(path)
 def renameOk(src: String, dst: String): Bool = match renameFile(src, dst) { Ok(_) -> true, Err(_) -> false }
 def currentExeDir(): String = pathDirname(match exePath() { Some(p) -> p, None -> argAt(0) })
 
@@ -873,8 +870,6 @@ def compileWithPkgSpecsToIrDebug(
         resolveNativeTargetArch(), exports, noMain, bootSymOpt, debugInfo
     )
 
-def gSdrmetaTmpSeq: Cell Int = cell 0
-
 def sdrmetaCacheDir(): String =
     pathJoin(pathJoin(defaultBuildCacheDir(), "proj"), "sdrmeta")
 
@@ -895,29 +890,6 @@ def sdrmetaBadLineField(s: String): Bool = {
             i <- @i + 1
         };
         @bad
-    }
-}
-
-def writeFileAtomicQuiet(dstPath: String, content: String): Void = {
-    let dir = pathDirname(dstPath);
-    match mkdirAll(dir) {
-        Err(_) -> (),
-        Ok(()) -> {
-            let seq = @gSdrmetaTmpSeq;
-            gSdrmetaTmpSeq <- seq + 1;
-            let tmpPath = dstPath + ".tmp." + intToStr(currentPid()) + "." + intToStr(seq);
-            match writeFile(tmpPath, content) {
-                Err(_) -> {
-                    let _ = removeFile(tmpPath);
-                    ()
-                },
-                Ok(()) ->
-                    if (!renameOk(tmpPath, dstPath)) {
-                        let _ = removeFile(tmpPath);
-                        ()
-                    },
-            }
-        },
     }
 }
 
@@ -3919,9 +3891,9 @@ def runPendingCcJobsParallel(jobs: List PendingCcJob, maxJobs: Int): Result Void
             w <- @w + 1
         };
         let tasks = listRev(@tasksRev);
-        let tasksPin = gcPin(tasks);
+        let tasksPin = pin(tasks);
         let _ = waitAll(tasks);
-        gcUnpin(tasksPin);
+        unpin(tasksPin);
         match mvarTake(errBox) {
             Some(e) -> Err(e),
             None -> Ok(()),
@@ -4019,7 +3991,7 @@ def compileCoreProgToCachedObjs(
                             }
                         }
                     });
-                    let tp = gcPin(t);
+                    let tp = pin(t);
                     pinsRev <- Cons(tp, @pinsRev);
                     tasksRev <- Cons(t, @tasksRev)
                 };
@@ -4117,7 +4089,7 @@ def compileCoreProgToCachedObjs(
                     chanClose(ch);
                     let tasks = listRev(@tasksRev);
                     let _ = waitAll(tasks);
-                    forEach(@pinsRev, p -> gcUnpin(p))
+                    forEach(@pinsRev, p -> unpin(p))
                 },
                 None -> (),
             };
@@ -5005,15 +4977,9 @@ def splitEnvPathDirs(name: String): List String = {
     else listFilter(strSplitChar(raw, if (hostOs() == "windows") ';' else ':'), d -> strLen(d) > 0)
 }
 
-def fileIdentityOrEmpty(path: String): String = match c_file_identity(path) {
+def fileIdentityOrEmpty(path: String): String = match hostFileIdentity(path) {
     None -> "",
-    Some(p) -> {
-        let b = bytesNew();
-        bytesPushStr(b, ptrToString(p));
-        let s = bytesToString(b);
-        c_free_sidra(p);
-        s
-    },
+    Some(s) -> s,
 }
 
 def scriptCompilerFingerprint(rtArchive: String): String = {
@@ -6707,7 +6673,7 @@ def tuneCompilerBatchGc(opts: CliOpts): Void = {
         && !isEnvVarSet("SIDRA_GC_HEAP_WORDS")
         && !isEnvVarSet("SIDRA_GC_STRESS")) {
         c_gc_set_percent(500);
-        c_gc_set_thresholds(33554432, 134217728)
+        gcSetThresholds(33554432, 134217728)
     }
 }
 
