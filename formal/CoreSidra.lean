@@ -15,3 +15,4 @@ import CoreSidra.ScopeRegionSafety
 import CoreSidra.VCG
 import CoreSidra.OptSoundness
 import CoreSidra.FreestandingLayout
+import CoreSidra.PassSoundness
