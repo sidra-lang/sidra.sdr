@@ -566,9 +566,8 @@ fi
 cat > "$TMP_DIR/test_builtin_span_cache.sdr" << EOF
 use std.str.intToStr
 use std.vec.vecLen
-use ast.{MkSpan}
-use diag.{
-    diagReset, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagIsBuiltinFile,
+use ast.{Span}
+use diag.{    diagReset, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagIsBuiltinFile,
     diagPrebuildLineTables, diagSetCaptureWarnings, diagTakeCapturedWarnings,
     canonicalUnifyPath, cachedPkgPrefix
 }
@@ -594,11 +593,11 @@ def main(): Void = {
 
     diagSetCaptureWarnings(true);
     let ctx = initInferCtx();
-    warnDeprecatedOnce(ctx, MkSpan { fileId: pkgFid, start: 0, end: 1 }, "depKey", "old api", "use new");
+    warnDeprecatedOnce(ctx, Span { fileId: pkgFid, start: 0, end: 1 }, "depKey", "old api", "use new");
     let wAfterPkg = vecLen(diagTakeCapturedWarnings());
-    warnDeprecatedOnce(ctx, MkSpan { fileId: stdFid, start: 0, end: 1 }, "depKey", "old api", "use new");
+    warnDeprecatedOnce(ctx, Span { fileId: stdFid, start: 0, end: 1 }, "depKey", "old api", "use new");
     let wAfterStd = vecLen(diagTakeCapturedWarnings());
-    warnDeprecatedOnce(ctx, MkSpan { fileId: usrFid, start: 0, end: 1 }, "depKey", "old api", "use new");
+    warnDeprecatedOnce(ctx, Span { fileId: usrFid, start: 0, end: 1 }, "depKey", "old api", "use new");
     let wAfterUsr = vecLen(diagTakeCapturedWarnings());
 
     let pkgBeforeSwitch = diagIsBuiltinFile(pkgFid);
@@ -609,7 +608,7 @@ def main(): Void = {
     $SET_ENV_CALL("SIDRA_HOME", "$TMP_DIR/home3");
     let pkgAfterSwitch = diagIsBuiltinFile(pkgFid);
     let stdAfterSwitch = diagIsBuiltinFile(stdFid);
-    warnDeprecatedOnce(ctx, MkSpan { fileId: pkgFid, start: 0, end: 1 }, "depKeyAfter", "old api", "use new");
+    warnDeprecatedOnce(ctx, Span { fileId: pkgFid, start: 0, end: 1 }, "depKeyAfter", "old api", "use new");
     let wAfterSwitch = vecLen(diagTakeCapturedWarnings());
 
     // Relative registered file path must track cwd changes and survive mixed registrations
@@ -635,7 +634,7 @@ def main(): Void = {
     diagPrebuildLineTables();
     let nStd = cell 0;
     while (@nStd < 10000) {
-        warnDeprecatedOnce(ctx, MkSpan { fileId: stdRelFid, start: 0, end: 1 }, "relStdKey", "old", "new");
+        warnDeprecatedOnce(ctx, Span { fileId: stdRelFid, start: 0, end: 1 }, "relStdKey", "old", "new");
         nStd <- @nStd + 1
     };
     let stdRelOk = diagIsBuiltinFile(stdRelFid) && vecLen(diagTakeCapturedWarnings()) == 0;

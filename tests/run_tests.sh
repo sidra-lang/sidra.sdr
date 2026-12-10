@@ -7373,7 +7373,7 @@ fi
 cat > "$TMP_DIR/t39_win64_abi.sdr" << 'EOF'
 use std.option.None
 use std.result.{Ok, Err}
-use loader.{loadSingleSourceProgramWithPkgsNamed, MkPkgSpec}
+use loader.{loadSingleSourceProgramWithPkgsNamed, PkgSpec}
 use infer.inferProgram
 use core.pipeline.lowerToCore
 use codegen.emitProgramLlvmIrForTarget
@@ -7408,7 +7408,7 @@ def main(): Void = {
         + "    let _ = c_pair16(Pair16 { x: 1.0, y: 2.0 });\n"
         + "    ()\n"
         + "}\n";
-    let spec = MkPkgSpec { pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
+    let spec = PkgSpec { pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
     match loadSingleSourceProgramWithPkgsNamed("win64.sdr", src, spec, Nil, Nil) {
         Err(e) -> printLn("LOAD_ERR:" + e),
         Ok(defs) -> match inferProgram(defs) {
@@ -10542,8 +10542,8 @@ use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
 use std.str.{intToStr, i64ToStr}
 use ast.emptySpan
 use diag.{diagRegisterFile, diagReset, diagLastError}
-use lexer.{MkToken, TkEof, tokenizeInFile}
-use parser.{Parser, MkParser, newParser, parseExpr, parseDefinition, parseFileModule}
+use lexer.{Token, TkEof, tokenizeInFile}
+use parser.{Parser, newParser, parseExpr, parseDefinition, parseFileModule}
 
 extern "gc_collect_major" def collectNow(): Void
 extern "gc_heap_live_bytes" def liveNow(): Int64
@@ -10580,11 +10580,11 @@ def main(): Void = {
     let pendRes = match tokenizeInFile(dsrc, 0) {
         Err(e) -> e,
         Ok(dts) -> {
-            let p5 = MkParser {
+            let p5 = Parser {
                 tokens: dts,
                 idx: cellNew(0),
                 pushedSym: cellNew(None),
-                eofTok: MkToken { kind: TkEof, span: emptySpan(), hadNewline: true },
+                eofTok: Token { kind: TkEof, span: emptySpan(), hadNewline: true },
                 pendingItems: cellNew(Nil),
                 freshId: cellNew(0),
             };
@@ -10617,11 +10617,11 @@ def main(): Void = {
     let incRes = match tokenizeInFile(bufToString(mb), 0) {
         Err(e) -> e,
         Ok(mts) -> {
-            let mp = MkParser {
+            let mp = Parser {
                 tokens: mts,
                 idx: cellNew(0),
                 pushedSym: cellNew(None),
-                eofTok: MkToken { kind: TkEof, span: emptySpan(), hadNewline: true },
+                eofTok: Token { kind: TkEof, span: emptySpan(), hadNewline: true },
                 pendingItems: cellNew(Nil),
                 freshId: cellNew(0),
             };
@@ -34021,5 +34021,56 @@ PASS=$((PASS + 1))
 # 116. P8.4 Contract & Refinement Propagation Beyond Bounds
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_4_refinement_elide.sh
 PASS=$((PASS + 1))
+
+# 117. Submodule Mk* style warning regression
+ABS_SIDRA_117="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+MK_SUB_DIR="$TMP_DIR/mk_sub_lint"
+mkdir -p "$MK_SUB_DIR/src"
+cat > "$MK_SUB_DIR/sidra.toml" << 'EOF'
+name = "mk_sub_lint"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$MK_SUB_DIR/src/sub.sdr" << 'EOF'
+pub data BadSub {
+    MkBadSub { x: Int }
+}
+EOF
+cat > "$MK_SUB_DIR/src/main.sdr" << 'EOF'
+use sub.{BadSub, MkBadSub}
+def main(): Void = {
+    let b = MkBadSub { x: 1 };
+    let _ = b.x;
+    ()
+}
+EOF
+MK_WARN_JSON="$(cd "$MK_SUB_DIR" && SIDRA_NO_COLOR=1 "$ABS_SIDRA_117" check --json --no-cache)"
+"$PYTHON" - "$MK_WARN_JSON" << 'PYEOF'
+import json, sys
+doc = json.loads(sys.argv[1])
+assert doc["ok"] is True, doc
+ws = doc["warnings"]
+assert any("MkBadSub" in w and "discouraged 'Mk' prefix" in w for w in ws), ws
+PYEOF
+cat > "$MK_SUB_DIR/src/sub.sdr" << 'EOF'
+pub data GoodSub { x: Int }
+EOF
+cat > "$MK_SUB_DIR/src/main.sdr" << 'EOF'
+use sub.GoodSub
+def main(): Void = {
+    let g = GoodSub { x: 1 };
+    let _ = g.x;
+    ()
+}
+EOF
+MK_CLEAN_JSON="$(cd "$MK_SUB_DIR" && SIDRA_NO_COLOR=1 "$ABS_SIDRA_117" check --json --no-cache)"
+"$PYTHON" - "$MK_CLEAN_JSON" << 'PYEOF'
+import json, sys
+doc = json.loads(sys.argv[1])
+assert doc["ok"] is True and doc["warnings"] == [], doc
+PYEOF
+echo "PASS [submodule_mk_style_lint]: submodule Mk* emits warning[style] and shorthand record emits 0 warnings"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
