@@ -4,6 +4,9 @@
 
 use std.result.{Result, Ok, Err}
 use std.bytes.{Bytes, bytesLen, bytesWithPtr}
+use sys.ffi.offset
+use sys.io.{IoError, IoInvalidArg, TryIo, Ready, WouldBlock, IoErr, ioErrorFromRaw}
+use sys.poll.{Pollable, PollSource, pollSourceFromNetHandle}
 
 extern "sdr_net_tcp_listen" def c_tcp_listen(host: String, port: Int32, backlog: Int32): Int32
 extern "sdr_net_tcp_local_port" def c_tcp_local_port(fd: Int32): Int32
@@ -21,12 +24,26 @@ extern "sdr_net_tcp_set_read_timeout" def c_tcp_set_read_timeout(fd: Int32, ms: 
 extern "sdr_net_tcp_set_write_timeout" def c_tcp_set_write_timeout(fd: Int32, ms: Int32): Int32
 extern "sdr_net_tcp_set_nodelay" def c_tcp_set_nodelay(fd: Int32, enabled: Int32): Int32
 extern "sdr_net_tcp_shutdown" def c_tcp_shutdown(fd: Int32, how: Int32): Int32
+extern "sdr_net_tcp_set_nonblocking" def c_tcp_set_nonblocking(fd: Int32, enabled: Int32): Int32
+extern "sdr_net_tcp_try_accept" def c_tcp_try_accept(fd: Int32): Int32
+extern "sdr_net_tcp_try_read" def c_tcp_try_read_scoped(fd: Int32, buf: ScopedPtr, cap: Int32): Int32
+extern "sdr_net_tcp_try_write" def c_tcp_try_write_scoped(fd: Int32, buf: ScopedPtr, len: Int32): Int32
+extern "sdr_net_tcp_connect_nonblocking" def c_tcp_connect_nonblocking(host: String, port: Int32): Int32
+extern "sdr_net_tcp_take_error" def c_tcp_take_error(fd: Int32): Int32
 
 /// Bound TCP listening socket.
 pub opaque data TcpListener(Int)
 
 /// Connected TCP stream socket.
 pub opaque data TcpStream(Int)
+
+instance Pollable TcpListener {
+    def pollSource(TcpListener(fd)) = pollSourceFromNetHandle(fd)
+}
+
+instance Pollable TcpStream {
+    def pollSource(TcpStream(fd)) = pollSourceFromNetHandle(fd)
+}
 
 /// Direction selector for `tcpShutdown` (half-close or full-close).
 pub data TcpShutdown {
@@ -279,5 +296,108 @@ pub def tcpShutdown(stream: TcpStream, how: TcpShutdown): Result Void String = m
         };
         if (c_tcp_shutdown(intToI32(fd), code) == 0i32) Ok(())
         else Err("failed to shutdown tcp stream")
+    },
+}
+
+// ---- Non-blocking TCP primitives (`sys.poll` + `sys.io.TryIo`) ----
+
+/// Enable or disable non-blocking mode on a connected `TcpStream`.
+pub def tcpSetNonBlocking(stream: TcpStream, enabled: Bool): Result Void IoError = match stream {
+    TcpStream(fd) -> {
+        let rc = i32ToInt(c_tcp_set_nonblocking(intToI32(fd), if (enabled) 1i32 else 0i32));
+        if (rc == 0) Ok(())
+        else Err(ioErrorFromRaw(rc, "tcpSetNonBlocking failed"))
+    },
+}
+
+/// Enable or disable non-blocking mode on a `TcpListener`.
+pub def tcpListenerSetNonBlocking(listener: TcpListener, enabled: Bool): Result Void IoError = match listener {
+    TcpListener(fd) -> {
+        let rc = i32ToInt(c_tcp_set_nonblocking(intToI32(fd), if (enabled) 1i32 else 0i32));
+        if (rc == 0) Ok(())
+        else Err(ioErrorFromRaw(rc, "tcpListenerSetNonBlocking failed"))
+    },
+}
+
+/// Attempt a non-blocking accept on `listener`.
+/// Accepted streams are configured non-blocking consistently across Linux, macOS, and Windows.
+/// Returns `Ready(stream)`, `WouldBlock` when no pending connection is queued, or `IoErr(err)`.
+pub def tcpTryAccept(listener: TcpListener): TryIo TcpStream = match listener {
+    TcpListener(fd) -> {
+        let client = i32ToInt(c_tcp_try_accept(intToI32(fd)));
+        if (client >= 0) Ready(TcpStream(client))
+        else if (client == -2) WouldBlock
+        else IoErr(ioErrorFromRaw(client, "tcpTryAccept failed"))
+    },
+}
+
+/// Attempt a single non-blocking read of up to `maxLen` bytes into `buf[off .. off + maxLen)`.
+/// Bounds-checked against `bytesLen(buf)` with zero extra copies (`Ready(0)` indicates EOF).
+pub def tcpTryReadBytesAt(stream: TcpStream, buf: Bytes, off: Int, maxLen: Int): TryIo Int = match stream {
+    TcpStream(fd) -> {
+        let cap = bytesLen(buf);
+        if (off < 0 || maxLen < 0 || off > cap - maxLen) IoErr(IoInvalidArg)
+        else if (maxLen == 0) Ready(0)
+        else {
+            let chunk = if (maxLen > 2147483647) 2147483647 else maxLen;
+            let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
+                c_tcp_try_read_scoped(intToI32(fd), offset(p, off), intToI32(chunk))
+            ));
+            if (n >= 0) Ready(n)
+            else if (n == -2) WouldBlock
+            else IoErr(ioErrorFromRaw(n, "tcpTryReadBytes failed"))
+        }
+    },
+}
+
+/// Attempt a single non-blocking read of up to `maxLen` bytes into `buf[0..maxLen)`.
+/// Bounds-checked against `bytesLen(buf)` (`Ready(0)` indicates EOF).
+pub def tcpTryReadBytes(stream: TcpStream, buf: Bytes, maxLen: Int): TryIo Int =
+    tcpTryReadBytesAt(stream, buf, 0, maxLen)
+
+/// Attempt a single non-blocking write of up to `len` bytes from `buf[off .. off + len)`.
+/// Bounds-checked against `bytesLen(buf)`; may return a partial write count `Ready(n)` (`n <= len`).
+pub def tcpTryWriteBytesAt(stream: TcpStream, buf: Bytes, off: Int, len: Int): TryIo Int = match stream {
+    TcpStream(fd) -> {
+        let cap = bytesLen(buf);
+        if (off < 0 || len < 0 || off > cap - len) IoErr(IoInvalidArg)
+        else if (len == 0) Ready(0)
+        else {
+            let chunk = if (len > 2147483647) 2147483647 else len;
+            let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
+                c_tcp_try_write_scoped(intToI32(fd), offset(p, off), intToI32(chunk))
+            ));
+            if (n >= 0) Ready(n)
+            else if (n == -2) WouldBlock
+            else IoErr(ioErrorFromRaw(n, "tcpTryWriteBytes failed"))
+        }
+    },
+}
+
+/// Attempt a single non-blocking write of up to `len` bytes from `buf[0..len)`.
+/// Bounds-checked against `bytesLen(buf)`; may return a partial write count `Ready(n)` (`n <= len`).
+pub def tcpTryWriteBytes(stream: TcpStream, buf: Bytes, len: Int): TryIo Int =
+    tcpTryWriteBytesAt(stream, buf, 0, len)
+
+/// Initiate a non-blocking TCP connection to `host:port`.
+/// Returns `Ready(stream)` once the non-blocking socket is created (whether the TCP handshake
+/// completed synchronously or is still in progress); register `stream` with a `Poller` for
+/// write readiness and call `tcpTakeError(stream)` once writable to confirm handshake success.
+/// Returns `WouldBlock` on transient local port exhaustion (`EAGAIN`), or `IoErr(err)` on immediate failure.
+pub def tcpConnectNonBlocking(host: String, port: Int): TryIo TcpStream = {
+    let fd = i32ToInt(c_tcp_connect_nonblocking(host, intToI32(port)));
+    if (fd >= 0) Ready(TcpStream(fd))
+    else if (fd == -2) WouldBlock
+    else IoErr(ioErrorFromRaw(fd, "tcpConnectNonBlocking failed"))
+}
+
+/// Inspect and clear the pending socket error (`SO_ERROR`) on `stream`.
+/// Used after a non-blocking `tcpConnectNonBlocking` becomes writable in `Poller` to verify
+/// whether the asynchronous TCP handshake succeeded (`Ok(())`) or failed (`Err(ioErr)`).
+pub def tcpTakeError(stream: TcpStream): Result Void IoError = match stream {
+    TcpStream(fd) -> {
+        let rc = i32ToInt(c_tcp_take_error(intToI32(fd)));
+        if (rc == 0) Ok(())
+        else Err(ioErrorFromRaw(rc, "tcp socket error"))
     },
 }

@@ -26113,8 +26113,8 @@ EOF
 assert_eq "t89_pal_only_run" "PAL_ISOLATED_OK" "$("$T89_DIR/t89_pal_only$EXE_EXT")"
 if [ "$IS_WIN" = "0" ]; then
     T89_PAL_SYMS="$(nm "$T89_DIR/t89_pal_only$EXE_EXT")"
-    if printf '%s\n' "$T89_PAL_SYMS" | awk '{s=$NF; sub(/^_/, "", s); print s}' | grep -E '^(sdr_os_stat|sdr_net_tcp_listen|sdr_proc_spawn)$' >/dev/null 2>&1; then
-        echo "FAIL [t89_pal_only_isolation]: minimal binary unexpectedly pulled in sdr_os_fs/net/proc" >&2
+    if printf '%s\n' "$T89_PAL_SYMS" | awk '{s=$NF; sub(/^_/, "", s); print s}' | grep -E '^(sdr_os_stat|sdr_net_tcp_listen|sdr_poll_create|sdr_proc_spawn)$' >/dev/null 2>&1; then
+        echo "FAIL [t89_pal_only_isolation]: minimal binary unexpectedly pulled in sdr_os_fs/net/poll/proc" >&2
         exit 1
     fi
 fi
@@ -34473,6 +34473,24 @@ assert dead <= opened and not dead.intersection(closed), (closed, opened)
 PYEOF
 "$SIDRA_BIN" --no-project -O2 --export requested --runtime "$SIDRA_RUNTIME" "$TMP_DIR/reach.sdr" -o "$TMP_DIR/reach$EXE_EXT"
 assert_eq "native_reachable_callback_ctor_global_closure" "42" "$("$TMP_DIR/reach$EXE_EXT")"
+
+# 122. Milestone 1: `sys.io`, `sys.poll` & non-blocking `sys.net` cross-platform netpoller suite
+T122_DIR="$TMP_DIR/t122_sys_poll"
+mkdir -p "$T122_DIR"
+"$SIDRA_BIN" check --no-cache tests/sys_poll_test.sdr > "$T122_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T122_DIR/check.out"; then
+    echo "FAIL [sys_poll_check]: unexpected warnings: $(cat "$T122_DIR/check.out")" >&2
+    exit 1
+fi
+T122_DOC="$("$SIDRA_BIN" doc sys.poll)"
+if ! printf '%s\n' "$T122_DOC" | grep -q "pub opaque data Poller"; then
+    echo "FAIL [sys_poll_doc]: missing Poller in sidra doc sys.poll" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 tests/sys_poll_test.sdr -o "$T122_DIR/sys_poll_test$EXE_EXT"
+assert_eq "sys_poll_all" "SYS_POLL_ALL_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_THREADS=4 "$T122_DIR/sys_poll_test$EXE_EXT")"
+echo "PASS [sys_poll_netpoller]: sys.io, sys.poll (Edge/Oneshot/Level/Waker/STW-GC/64-conn Echo Reactor), and non-blocking sys.net verified"
+PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
 
