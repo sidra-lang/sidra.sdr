@@ -43,7 +43,7 @@ for mod in runtime sys_fs; do
         > "$TMP_DIR/rt_${mod}_asan.ll"
     "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_asan.ll" -o "$TMP_DIR/asan_${mod}.o"
 done
-for src in runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_proc.c; do
+for src in runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c; do
     obj="$TMP_DIR/asan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $ASAN_FLAGS -c "$src" -o "$obj"
 done
@@ -55,7 +55,7 @@ for mod in runtime sys_fs; do
         > "$TMP_DIR/rt_${mod}_tsan.ll"
     "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_tsan.ll" -o "$TMP_DIR/tsan_${mod}.o"
 done
-for src in runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_proc.c; do
+for src in runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c; do
     obj="$TMP_DIR/tsan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $TSAN_FLAGS -c "$src" -o "$obj"
 done
@@ -783,5 +783,34 @@ if [ "$OUT_EL_TSAN" != "SAN_CONC_ELASTIC_OK" ]; then
     exit 1
 fi
 echo "PASS [tsan_conc_elastic]: $OUT_EL_TSAN (TSan elastic pool + idle detach + callback STW)"
+
+# Workload E: `sys.poll` + non-blocking `sys.net` + `Waker` + STW GC + 64-conn Edge Echo Reactor under ASan+UBSan & TSan
+"$SIDRA_BIN" --contracts=check -e -O1 -o "$TMP_DIR/san_sys_poll.ll" "tests/sys_poll_test.sdr"
+sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/" "$TMP_DIR/san_sys_poll.ll" \
+    > "$TMP_DIR/san_sys_poll_asan.ll"
+sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_sys_poll.ll" \
+    > "$TMP_DIR/san_sys_poll_tsan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_sys_poll_asan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_asan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_sys_poll_asan"
+"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_sys_poll_tsan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_sys_poll_tsan"
+
+OUT_POLL_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
+    SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 \
+    "$TMP_DIR/san_sys_poll_asan")"
+if [ "$OUT_POLL_ASAN" != "SYS_POLL_ALL_OK" ]; then
+    echo "FAIL [asan_sys_poll]: expected SYS_POLL_ALL_OK, got '$OUT_POLL_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_sys_poll]: $OUT_POLL_ASAN (ASan+UBSan sys.poll + non-blocking sys.net + STW GC + Echo Reactor)"
+
+OUT_POLL_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" \
+    SIDRA_GC_VERIFY_WB=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 \
+    "$TMP_DIR/san_sys_poll_tsan")"
+if [ "$OUT_POLL_TSAN" != "SYS_POLL_ALL_OK" ]; then
+    echo "FAIL [tsan_sys_poll]: expected SYS_POLL_ALL_OK, got '$OUT_POLL_TSAN'" >&2
+    exit 1
+fi
+echo "PASS [tsan_sys_poll]: $OUT_POLL_TSAN (TSan sys.poll + non-blocking sys.net + Waker + STW GC + Echo Reactor)"
 
 echo "All ASan + UBSan + TSan runtime & LLVM IR stress checks passed with zero diagnostics!"

@@ -41,6 +41,7 @@ MODULES = [
     ("sys.env", "sys/env.sdr"),
     ("sys.proc", "sys/proc.sdr"),
     ("sys.time", "sys/time.sdr"),
+    ("sys.poll", "sys/poll.sdr"),
     ("sys.net", "sys/net.sdr"),
     ("sys.ffi", "sys/ffi.sdr"),
     ("sys.gc", "sys/gc.sdr"),

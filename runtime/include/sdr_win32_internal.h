@@ -190,5 +190,14 @@ static inline int sdr_htab_drop_ref_locked(sdr_htab_t *t, int32_t tok, void **ou
     return 0;
 }
 
+/* ---- Internal Windows socket <-> poller bridge (`sdr_os_net.c` <-> `sdr_os_poll.c`) ---- */
+typedef void (*sdr_win_edge_nudge_fn)(int64_t poller_handle);
+
+SOCKET sdr_net_win_acquire_socket(int32_t tok);
+void   sdr_net_win_release_socket(int32_t tok);
+int    sdr_net_win_read_edge_seqs(int32_t tok, int64_t *out_read_seq, int64_t *out_write_seq);
+void   sdr_net_win_bind_edge_poller(int32_t tok, int64_t poller_handle);
+void   sdr_net_win_set_edge_nudge_hook(sdr_win_edge_nudge_fn fn);
+
 #endif /* defined(_WIN32) */
 #endif /* SDR_WIN32_INTERNAL_H */

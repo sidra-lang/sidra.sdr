@@ -648,7 +648,7 @@ then
         sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/p86_rt_${rmod}.ll" > "$TMP_DIR/p86_rt_${rmod}_asan.ll"
         "$CC" $ASAN_CC_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/p86_rt_${rmod}_asan.ll" -o "$TMP_DIR/p86_asan_${rmod}.o"
     done
-    for rsrc in runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_proc.c; do
+    for rsrc in runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c; do
         "$CC" $ASAN_RT_CFLAGS -c "$rsrc" -o "$TMP_DIR/p86_asan_$(basename "$rsrc" .c).o"
     done
     ar rcs "$TMP_DIR/p86_libsidra_rt_asan.a" "$TMP_DIR"/p86_asan_*.o
