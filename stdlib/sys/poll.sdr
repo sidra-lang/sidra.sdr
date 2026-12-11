@@ -1,0 +1,319 @@
+/// Cross-platform readiness event multiplexer (`sys.poll`).
+///
+/// Backed by `epoll` + `eventfd` on Linux, `kqueue` + `EVFILT_USER` on macOS/iOS/BSD,
+/// and IOCP + `IOCTL_AFD_POLL` (`\Device\Afd`) on Windows via the on-demand `sdr_os_poll` archive member.
+///
+/// Every `pollWait` runs inside the runtime GC blocking region so waiting on I/O never
+/// stalls multicore stop-the-world garbage collection, and `PollToken(Int)` keeps GC heap
+/// pointers completely out of OS kernel event tables for full compatibility with moving GC.
+
+use std.result.{Result, Ok, Err}
+use std.hash.{Hash, hash}
+use sys.ffi.{foreignAlloc, withForeign, readI64Le, readI32Le}
+use sys.io.{IoError, IoInvalidArg, ioErrorFromRaw}
+
+extern "sdr_poll_create" def c_poll_create(): Int
+extern "sdr_poll_close" def c_poll_close(handle: Int): Void
+extern "sdr_poll_wake" def c_poll_wake(handle: Int): Int32
+extern "sdr_poll_register" def c_poll_register(
+    handle: Int,
+    srcKind: Int32,
+    rawHandle: Int,
+    token: Int,
+    interestMask: Int32,
+    mode: Int32
+): Int32
+extern "sdr_poll_modify" def c_poll_modify(
+    handle: Int,
+    srcKind: Int32,
+    rawHandle: Int,
+    token: Int,
+    interestMask: Int32,
+    mode: Int32
+): Int32
+extern "sdr_poll_remove" def c_poll_remove(handle: Int, srcKind: Int32, rawHandle: Int): Int32
+extern "sdr_poll_wait" def c_poll_wait(
+    handle: Int,
+    outEvents: ScopedPtr,
+    maxEvents: Int32,
+    timeoutMs: Int
+): Int32
+
+/// Independent OS readiness event multiplexer instance (non-singleton; suitable for
+/// single-reactor loops, per-core reactors, and M:N fiber schedulers).
+pub opaque data Poller(Int)
+
+/// Cross-thread (`Send`) coalescing handle that interrupts a blocked `pollWait` on its `Poller`.
+/// Concurrent `wake` calls coalesce atomically to avoid redundant wakeup syscalls and remain
+/// safe even if `pollerClose` runs concurrently or earlier.
+pub opaque data Waker(Int)
+
+/// Low-level pollable OS handle abstraction shielding POSIX file descriptors from
+/// Windows generational socket tokens and raw `SOCKET` handles.
+/// Intended for `sys.net` and external networking libraries implementing `Pollable`.
+pub opaque data PollSource {
+    kind: Int,
+    raw: Int,
+}
+
+/// 64-bit integer registration token returned verbatim in `PollEvent`.
+/// Never stores GC heap pointers inside kernel event structures.
+pub data PollToken(Int) : Eq, Ord
+
+instance Hash PollToken {
+    def hash(PollToken(v)) = hash(v)
+}
+
+/// Extract the underlying 64-bit integer from a `PollToken`.
+pub def pollTokenValue(tok: PollToken): Int = match tok {
+    PollToken(v) -> v,
+}
+
+/// Kernel event notification trigger mode.
+pub data TriggerMode : Eq {
+    Edge,
+    Oneshot,
+    Level,
+}
+
+/// Readiness interest specification for a registered `Pollable` source.
+pub data Interest : Eq {
+    read: Bool,
+    write: Bool,
+    mode: TriggerMode,
+}
+
+/// Readiness timeout policy for `pollWait`.
+pub data PollTimeout : Eq {
+    BlockForever,
+    NonBlocking,
+    AfterMs(Int),
+}
+
+/// Single readiness event delivered by `pollWait`.
+pub data PollEvent : Eq {
+    token: PollToken,
+    readable: Bool,
+    writable: Bool,
+    readClosed: Bool,
+    writeClosed: Bool,
+    error: Bool,
+}
+
+/// Pre-allocated non-moving flat event scratch buffer for zero-allocation `pollWait` hot paths.
+pub opaque data PollEvents {
+    buf: ForeignPtr,
+    cap: Int,
+}
+
+/// Open protocol implemented by OS resources that can be monitored by a `Poller`.
+pub concept Pollable a {
+    /// Extract the low-level `PollSource` descriptor for `x`.
+    def pollSource(x: a): PollSource
+}
+
+instance Pollable PollSource {
+    def pollSource(s) = s
+}
+
+/// Construct a `PollSource` from a `sys.net` managed socket handle.
+pub def pollSourceFromNetHandle(handle: Int): PollSource =
+    PollSource { kind: 0, raw: handle }
+
+/// Construct a `PollSource` from an external raw OS socket (`int` fd on POSIX, raw `SOCKET` on Windows).
+pub def pollSourceFromRawSocket(rawSocket: Int): PollSource =
+    PollSource { kind: 1, raw: rawSocket }
+
+/// Construct a `PollSource` from a raw POSIX file descriptor (unsupported on Windows AFD).
+pub def pollSourceFromRawFd(fd: Int): PollSource =
+    PollSource { kind: 2, raw: fd }
+
+/// Edge-triggered read readiness interest (`EPOLLET` / `EV_CLEAR` / AFD edge).
+pub def interestRead(): Interest =
+    Interest { read: true, write: false, mode: Edge }
+
+/// Edge-triggered write readiness interest (`EPOLLET` / `EV_CLEAR` / AFD edge).
+pub def interestWrite(): Interest =
+    Interest { read: false, write: true, mode: Edge }
+
+/// Edge-triggered read + write readiness interest (`EPOLLET` / `EV_CLEAR` / AFD edge).
+pub def interestReadWrite(): Interest =
+    Interest { read: true, write: true, mode: Edge }
+
+/// Return a copy of `interest` using the specified `TriggerMode` (`Edge`, `Oneshot`, or `Level`).
+pub def interestWithMode(interest: Interest, mode: TriggerMode): Interest =
+    Interest { ..interest, mode: mode }
+
+/// Allocate a reusable `PollEvents` scratch buffer capable of holding up to `cap` events (clamped to `>= 1`).
+pub def pollEventsNew(cap: Int): PollEvents = {
+    let actual = if (cap < 1) 1 else cap;
+    PollEvents { buf: foreignAlloc(actual * 16), cap: actual }
+}
+
+/// Return the maximum event capacity of `evs`.
+pub def pollEventsCap(evs: PollEvents): Int = evs.cap
+
+/// Read the `idx`-th `PollEvent` (`0 <= idx < pollEventsCap(evs)`) from `evs` with zero heap allocation.
+pub def pollEventAt(evs: PollEvents, idx: Int): PollEvent =
+    if (idx < 0 || idx >= evs.cap) {
+        panic("PollEvents index out of bounds")
+    } else {
+        withForeign(evs.buf, (p) -> {
+            let base = idx * 16;
+            let tok = readI64Le(p, base);
+            let flags = readI32Le(p, base + 8);
+            PollEvent {
+                token: PollToken(tok),
+                readable: (flags & 1) != 0,
+                writable: (flags & 2) != 0,
+                readClosed: (flags & 4) != 0,
+                writeClosed: (flags & 8) != 0,
+                error: (flags & 16) != 0,
+            }
+        })
+    }
+
+/// Invoke `f` for each of the first `count` ready events in `evs` (clamped to `0..pollEventsCap(evs)`).
+pub def pollEventsForEach(evs: PollEvents, count: Int, f: PollEvent -> Void): Void = {
+    let limit = if (count < 0) 0 else if (count > evs.cap) evs.cap else count;
+    let i = cell 0;
+    while (@i < limit) {
+        let idx = @i;
+        f(pollEventAt(evs, idx));
+        i <- idx + 1
+    }
+}
+
+def encodeInterestMask(interest: Interest): Int32 = {
+    let r = if (interest.read) 1 else 0;
+    let w = if (interest.write) 2 else 0;
+    intToI32(r | w)
+}
+
+def encodeTriggerMode(mode: TriggerMode): Int32 = match mode {
+    Edge -> 0i32,
+    Oneshot -> 1i32,
+    Level -> 2i32,
+}
+
+/// Create a new independent `Poller` instance.
+pub def pollerNew(): Result Poller IoError = {
+    let h = c_poll_create();
+    if (h <= 0) Err(ioErrorFromRaw(h, "pollerNew failed"))
+    else Ok(Poller(h))
+}
+
+/// Close `poller` and release its OS handles (idempotent).
+pub def pollerClose(poller: Poller): Void = match poller {
+    Poller(h) -> c_poll_close(h),
+}
+
+/// Create a `Poller`, pass it to `f`, and close it automatically before returning `f`'s result.
+pub def withPoller(f: Poller -> Result a IoError): Result a IoError = {
+    let p = pollerNew()?;
+    let res = f(p);
+    pollerClose(p);
+    res
+}
+
+/// Obtain a `Send`-safe `Waker` associated with `poller` (zero allocation, infallible).
+pub def pollerWaker(poller: Poller): Waker = match poller {
+    Poller(h) -> Waker(h),
+}
+
+/// Wake a thread currently blocked in `pollWait` on the `Waker`'s `Poller`.
+/// Multiple concurrent calls before `pollWait` drains the wakeup coalesce atomically.
+pub def wake(waker: Waker): Result Void IoError = match waker {
+    Waker(h) -> {
+        let rc = i32ToInt(c_poll_wake(h));
+        if (rc == 0) Ok(())
+        else Err(ioErrorFromRaw(rc, "wake failed"))
+    },
+}
+
+/// Register a `Pollable` resource with `poller` under `token` and `interest`.
+pub def (Pollable a) => pollerRegister(
+    poller: Poller,
+    source: a,
+    token: PollToken,
+    interest: Interest
+): Result Void IoError = match poller {
+    Poller(h) -> {
+        let src = pollSource(source);
+        let mask = encodeInterestMask(interest);
+        if (mask == 0i32) Err(IoInvalidArg)
+        else {
+            let rc = i32ToInt(c_poll_register(
+                h,
+                intToI32(src.kind),
+                src.raw,
+                pollTokenValue(token),
+                mask,
+                encodeTriggerMode(interest.mode)
+            ));
+            if (rc == 0) Ok(())
+            else Err(ioErrorFromRaw(rc, "pollerRegister failed"))
+        }
+    },
+}
+
+/// Update `token`, `interest`, and `TriggerMode` for a registered `Pollable` source (also re-arms `Oneshot`).
+pub def (Pollable a) => pollerModify(
+    poller: Poller,
+    source: a,
+    token: PollToken,
+    interest: Interest
+): Result Void IoError = match poller {
+    Poller(h) -> {
+        let src = pollSource(source);
+        let mask = encodeInterestMask(interest);
+        if (mask == 0i32) Err(IoInvalidArg)
+        else {
+            let rc = i32ToInt(c_poll_modify(
+                h,
+                intToI32(src.kind),
+                src.raw,
+                pollTokenValue(token),
+                mask,
+                encodeTriggerMode(interest.mode)
+            ));
+            if (rc == 0) Ok(())
+            else Err(ioErrorFromRaw(rc, "pollerModify failed"))
+        }
+    },
+}
+
+/// Deregister a `Pollable` resource from `poller`.
+pub def (Pollable a) => pollerRemove(poller: Poller, source: a): Result Void IoError = match poller {
+    Poller(h) -> {
+        let src = pollSource(source);
+        let rc = i32ToInt(c_poll_remove(h, intToI32(src.kind), src.raw));
+        if (rc == 0) Ok(())
+        else Err(ioErrorFromRaw(rc, "pollerRemove failed"))
+    },
+}
+
+/// Block up to `timeout` waiting for readiness events, writing up to `pollEventsCap(events)`
+/// results into `events` with zero heap allocation. Returns the number of ready events (`0` on
+/// timeout or `Waker`-only interruption).
+pub def pollWait(poller: Poller, events: PollEvents, timeout: PollTimeout): Result Int IoError =
+    match poller {
+        Poller(h) -> {
+            let badTimeout = match timeout {
+                AfterMs(ms) -> ms < 0,
+                _ -> false,
+            };
+            if (badTimeout) Err(IoInvalidArg)
+            else {
+                let timeoutMs = match timeout {
+                    BlockForever -> -1,
+                    NonBlocking -> 0,
+                    AfterMs(ms) -> ms,
+                };
+                let maxEvs = if (events.cap > 2147483647) 2147483647 else events.cap;
+                let n = i32ToInt(withForeign(events.buf, (p) -> c_poll_wait(h, p, intToI32(maxEvs), timeoutMs)));
+                if (n < 0) Err(ioErrorFromRaw(n, "pollWait failed"))
+                else Ok(n)
+            }
+        },
+    }

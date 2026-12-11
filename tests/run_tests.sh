@@ -26021,8 +26021,8 @@ EOF
 assert_eq "t89_pal_only_run" "PAL_ISOLATED_OK" "$("$T89_DIR/t89_pal_only$EXE_EXT")"
 if [ "$IS_WIN" = "0" ]; then
     T89_PAL_SYMS="$(nm "$T89_DIR/t89_pal_only$EXE_EXT")"
-    if printf '%s\n' "$T89_PAL_SYMS" | awk '{s=$NF; sub(/^_/, "", s); print s}' | grep -E '^(sdr_os_stat|sdr_net_tcp_listen|sdr_proc_spawn)$' >/dev/null 2>&1; then
-        echo "FAIL [t89_pal_only_isolation]: minimal binary unexpectedly pulled in sdr_os_fs/net/proc" >&2
+    if printf '%s\n' "$T89_PAL_SYMS" | awk '{s=$NF; sub(/^_/, "", s); print s}' | grep -E '^(sdr_os_stat|sdr_net_tcp_listen|sdr_poll_create|sdr_proc_spawn)$' >/dev/null 2>&1; then
+        echo "FAIL [t89_pal_only_isolation]: minimal binary unexpectedly pulled in sdr_os_fs/net/poll/proc" >&2
         exit 1
     fi
 fi
@@ -34292,6 +34292,24 @@ for fn in ["loopClosureEscapeArray", "loopClosureEscapeReturned"]:
     assert "launder.invariant.group" not in m.group(1), f"{fn} must NOT stack-promote escaping loop closures"
 PYEOF
 echo "PASS [p0_p1_plate_zero_cost]: termMentionsFreeVar shadowing, shallow-dispatch HOF specialization, and no-escape stack closure GC safety verified"
+PASS=$((PASS + 1))
+
+# 119. Milestone 1: `sys.io`, `sys.poll` & non-blocking `sys.net` cross-platform netpoller suite
+T119_DIR="$TMP_DIR/t119_sys_poll"
+mkdir -p "$T119_DIR"
+"$SIDRA_BIN" check --no-cache tests/sys_poll_test.sdr > "$T119_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T119_DIR/check.out"; then
+    echo "FAIL [sys_poll_check]: unexpected warnings: $(cat "$T119_DIR/check.out")" >&2
+    exit 1
+fi
+T119_DOC="$("$SIDRA_BIN" doc sys.poll)"
+if ! printf '%s\n' "$T119_DOC" | grep -q "pub opaque data Poller"; then
+    echo "FAIL [sys_poll_doc]: missing Poller in sidra doc sys.poll" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 tests/sys_poll_test.sdr -o "$T119_DIR/sys_poll_test$EXE_EXT"
+assert_eq "sys_poll_all" "SYS_POLL_ALL_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_THREADS=4 "$T119_DIR/sys_poll_test$EXE_EXT")"
+echo "PASS [sys_poll_netpoller]: sys.io, sys.poll (Edge/Oneshot/Level/Waker/STW-GC/64-conn Echo Reactor), and non-blocking sys.net verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
