@@ -248,7 +248,7 @@ def main(): Void = {
 EOF
 
 "$ABS_SIDRA_BIN" --dev --no-cache -o "$TMP_DIR/p87_pos_o0$EXE_EXT" "$TMP_DIR/p87_pos.sdr"
-STATS_OUT="$(SIDRA_REUSE_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/p87_pos.ll" "$TMP_DIR/p87_pos.sdr" 2>&1)"
+STATS_OUT="$(SIDRA_REUSE_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache -c -e -o "$TMP_DIR/p87_pos.ll" "$TMP_DIR/p87_pos.sdr" 2>&1)"
 verify_ir "$TMP_DIR/p87_pos.ll"
 "$ABS_SIDRA_BIN" -O2 --no-cache -o "$TMP_DIR/p87_pos_o2$EXE_EXT" "$TMP_DIR/p87_pos.sdr"
 

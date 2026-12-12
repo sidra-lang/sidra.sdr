@@ -263,7 +263,7 @@ def main(): Void = {
 }
 EOF
 
-"$SIDRA_BIN" -e -o "$TMP_DIR/p76_core.ll" "$TMP_DIR/p76_core.sdr"
+"$SIDRA_BIN" -c -e -o "$TMP_DIR/p76_core.ll" "$TMP_DIR/p76_core.sdr"
 verify_ir "$TMP_DIR/p76_core.ll"
 "$SIDRA_BIN" -g -e -o "$TMP_DIR/p76_core_dbg.ll" "$TMP_DIR/p76_core.sdr"
 verify_ir "$TMP_DIR/p76_core_dbg.ll"
@@ -408,6 +408,8 @@ def main(): Void = {
     printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(c))
 }
 EOF
+# Keep this fixture above the single-CGU cutoff after reachability DCE.
+awk 'BEGIN { for (i=1; i<=16; i++) print "pub def api" i "(x: Int): Int = x + " i }' >> "$MC_DIR/src/main.sdr"
 if [ "$IS_WIN" = "0" ]; then
     cat > "$MC_DIR/cc_wrap.sh" << 'EOF'
 #!/bin/sh

@@ -756,7 +756,7 @@ cat > "$TMP_DIR/ext_clash/probe.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
-def sumSample(xs: List Int): Int = match xs {
+pub def sumSample(xs: List Int): Int = match xs {
     Nil -> 0,
     Cons(h, t) -> h + sumSample(t),
 }
@@ -829,7 +829,7 @@ cat > "$TMP_DIR/cexport_clash/probe.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
-def sumSample(xs: List Int): Int = match xs {
+pub def sumSample(xs: List Int): Int = match xs {
     Nil -> 0,
     Cons(h, t) -> h + sumSample(t),
 }

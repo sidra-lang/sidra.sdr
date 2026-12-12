@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -43,6 +44,58 @@ def _run_m1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         tmp = Path(td)
         # 1. M1: Direct & transitive purity checking
         # ------------------------------------------------------------------
+        # A deep chain feeds both sides of a diamond and a call cycle.
+        # Only the leaf changes, so the cached check must also clear stale taint.
+        chain = tmp / "chain.sdr"
+        defs = [f"def f{i}(x: Int): Int = f{i+1}(x)" for i in range(4000)]
+        defs += [
+            "def left(x: Int): Int = f0(x)",
+            "def right(x: Int): Int = f0(x)",
+            "def a(x: Int): Int = if (x == 0) left(x) else b(x - 1)",
+            "def b(x: Int): Int = if (x == 0) right(x) else a(x - 1)",
+            "def useIt(x: Int): Int\n    requires a(x) >= 0\n= x",
+        ]
+        for reverse in (False, True):
+            for dirty in (True, False):
+                leaf = '{ printLn("end"); x }' if dirty else "x"
+                lines = [*defs, f"def f4000(x: Int): Int = {leaf}"]
+                chain.write_text("\n".join(reversed(lines) if reverse else lines) + "\n", encoding="utf-8")
+                r = run([sidra, "check", "--no-project", str(chain)])
+                if dirty:
+                    assert r.returncode != 0 and "Purity error" in r.stderr, r.stderr
+                else:
+                    assert r.returncode == 0, r.stderr
+
+        # Taking a function value does not run it, but these builtins do.
+        side = 'def side(i: Int): Int = { printLn("side"); i }\n'
+        for name, helper, spec in [
+            ("direct", side, "immArrayLen(parTabulate(x, side))"),
+            ("named", side + "def via(n: Int): Int = immArrayLen(parTabulate(n, side))", "via(x)"),
+            ("lambda", side + "def via(n: Int): Int = immArrayLen(parTabulate(n, (i: Int) -> side(i)))", "via(x)"),
+            ("stack", "use sys.ffi.withStack\n" + side + "def via(n: Int): Int = withStack(8, p -> side(n))", "via(x)"),
+            ("empty", "use std.conc.{MVar, mvarEmpty}\n"
+                      "def via(n: Int): Int = { let m: MVar Int = mvarEmpty(); n }", "via(x)"),
+        ]:
+            source = tmp / f"callback_{name}.sdr"
+            source.write_text(f"{helper}\ndef probe(x: Int): Int\n    requires {spec} == x\n= x\n", encoding="utf-8")
+            r = run([sidra, "check", "--no-project", "--no-cache", str(source)])
+            assert r.returncode != 0 and "Purity error" in r.stderr, (name, r.stderr)
+
+        # Multiple edges to the same callee and a wide fanout must retain
+        # a single impure leaf, including when its cached summary changes.
+        fan = tmp / "fan.sdr"
+        calls = "".join(f"let _ = h{i}(x); let _ = h0(x);\n" for i in range(1000))
+        for dirty in (False, True):
+            helpers = "".join(f"def h{i}(x: Int): Int = x\n" for i in range(999))
+            leaf = '{ printLn("side"); x }' if dirty else "x"
+            fan.write_text(helpers + f"def h999(x: Int): Int = {leaf}\n"
+                           f"def many(x: Int): Int = {{ {calls}x }}\n"
+                           "def probe(x: Int): Int\n    requires many(x) == x\n= x\n", encoding="utf-8")
+            r = run([sidra, "check", "--no-project", str(fan)])
+            assert (r.returncode != 0) == dirty, r.stderr
+            if dirty:
+                assert "Purity error" in r.stderr, r.stderr
+
         impure_direct = tmp / "impure_direct.sdr"
         impure_direct.write_text(
             "def bad(x: Int): Int\n"
@@ -3961,6 +4014,156 @@ def _verify_one_stdlib(sidra: str, z3_bin: str, sf: Path) -> None:
     )
 
 
+def _run_shared_calls(sidra: str, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_shared_calls_") as td:
+        f = Path(td) / "probe.sdr"
+        defs = ["def f0(x: Int): Int = x + 1"]
+        for i in range(1, 21):
+            defs.append(f"def f{i}(x: Int): Int = f{i-1}(x) + f{i-1}(x)")
+
+        def verify(body: str, solver: str = z3_bin) -> dict:
+            f.write_text("\n".join(defs + [body]) + "\n", encoding="utf-8")
+            r = subprocess.run([sidra, "verify", "--no-project", str(f), "--json", "--solver", solver],
+                               capture_output=True, text=True, timeout=15)
+            assert r.stdout.strip(), r.stderr
+            return json.loads(r.stdout)
+
+        empty = verify("verified def probe(x: Int): Int = f20(x)", str(f.parent / "absent"))
+        assert empty["ok"] and empty["functions"] == 1 and empty["obligations"] == [], empty
+        for offset in (0, 1):
+            result = verify(f"verified def probe(x: Int): Int\n"
+                            f"    ensures r -> r == (x + 1) * 1048576 + {offset}\n= f20(x)")
+            assert result["proved" if offset == 0 else "failed"] == 1, result
+
+        # Each arm must have its own defining equations. A hit on a discarded
+        # branch or a different argument can lose precision or prove a false VC.
+        branch = verify("verified def probe(x: Int, b: Bool): Int\n"
+                        "    ensures r -> r == (if (b) x + 1 else x + 2)\n"
+                        "= if (b) f0(x) else f0(x + 1)")
+        assert branch["proved"] == 1, branch
+        req = verify("def partial(x: Int): Int\n    requires x > 0\n= x\n"
+                     "verified def probe(x: Int): Int = partial(x) + partial(x)")
+        assert req["failed"] == 2, req
+        sibling = verify("verified def probe(x: Int, b: Bool): Int\n"
+                         "    ensures r -> r == x + 1\n= if (b) f0(x) else f0(x)")
+        assert sibling["proved"] == 1, sibling
+        # Distinct actuals exhaust the optional unfolding budget. Neither
+        # depth nor breadth exhaustion can discharge caller obligations.
+        defs = ["def u0(x: Int): Int = x"]
+        for i in range(1, 16):
+            defs.append(f"def u{i}(x: Int): Int = u{i-1}(x + 1) + u{i-1}(x - 1)")
+        wide = verify("verified def probe(x: Int): Int = u15(x)", str(f.parent / "absent"))
+        assert wide["ok"] and wide["obligations"] == [], wide
+        defs = ["def d0(x: Int): Int = x"]
+        defs.extend(f"def d{i}(x: Int): Int = d{i-1}(x)" for i in range(1, 81))
+        limited = verify("def positive(x: Int): Int\n    requires x > 0\n= x\n"
+                         "verified def probe(x: Int, b: Bool): Int = { let y = d80(x); assert(b); positive(0) + y }")
+        assert limited["failed"] == 2 and not limited["ok"], limited
+
+        # Postconditions alone can form a binary tree even for trivial
+        # bodies. Check both the zero-VC path and mandatory checks after it.
+        defs = ["def p0(x: Int): Int = x + 1"]
+        for i in range(1, 21):
+            defs.append(f"def p{i}(x: Int): Int\n    ensures r -> p{i-1}(x) == p{i-1}(x)\n= x")
+        post = verify("verified def probe(x: Int): Int = p20(x)", str(f.parent / "absent"))
+        assert post["ok"] and post["obligations"] == [], post
+        limited = verify("def positive(x: Int): Int\n    requires x > 0\n= x\n"
+                         "verified def probe(x: Int): Int\n    ensures r -> false\n"
+                         "= { let y = p20(x); let z = positive(0); y / z }")
+        assert {o["kind"] for o in limited["obligations"] if o["status"] == "failed"} == {
+            "requires", "div_by_zero", "ensures"}, limited
+
+        # Check actual solver input (including a negative VC, so the test
+        # cannot pass by skipping the formula). Use real Z3 on all platforms.
+        solver = z3_bin
+        capture = f.parent / "vc.smt2"
+        if os.name == "posix":
+            wrapper = f.parent / "capture"
+            wrapper.write_text(f'#!/bin/sh\ncp "$2" {shlex.quote(str(capture))}\n'
+                               f'exec {shlex.quote(z3_bin)} "$@"\n', encoding="utf-8")
+            wrapper.chmod(0o700)
+            solver = str(wrapper)
+        for quantified in (False, True):
+            defs = ["def f0(x: Int): Int = x + 1"]
+            for i in range(1, 11):
+                call = f"f{i-1}(x+x+x+x)"
+                defs.append(f"def f{i}(x: Int): Int = " + (call if quantified else f"{call} + {call}"))
+            spec = "forall (j: Int) -> f10(j) == 0" if quantified else "r == 0"
+            body = "x" if quantified else "f10(x)"
+            bad = verify(f"verified def probe(x: Int): Int\n    ensures r -> {spec}\n= {body}", solver)
+            assert bad["failed"] == 1 and bad["unknown"] == 0, bad
+            if os.name == "posix":
+                assert capture.stat().st_size < 32768, capture.stat().st_size
+                if quantified:
+                    assert "(let " in capture.read_text(encoding="utf-8")
+            good = ("forall (j: Int) -> f10(j) == j * 1048576 + 1" if quantified
+                    else "r == (x * 1048576 + 1) * 1024")
+            result = verify(f"verified def probe(x: Int): Int\n    ensures r -> {good}\n= {body}")
+            assert result["proved"] == 1 and result["ok"], result
+
+        defs = ["def inc(x: Int): Int = x + 1"]
+        for delta in (1, 2):
+            scoped = verify("verified def probe(x: Int): Int\n"
+                            "    ensures r -> forall (i: Int) -> forall (j: Int) -> "
+                            f"inc(i+j) == i+j+{delta}\n= x")
+            assert scoped["proved" if delta == 1 else "failed"] == 1, scoped
+        # Quantified local lets also duplicate expressions without any
+        # function calls. Exercise the inline size bound independently.
+        defs = []
+        lets = "".join(f"let t{i+1} = t{i}+t{i}+t{i}+t{i}; " for i in range(9))
+        local = verify("verified def probe(x: Int): Int\n"
+                       f"    ensures r -> forall (t0: Int) -> {{ {lets}t9 == t0 * 262144 }}\n= x", solver)
+        assert local["proved"] == 1 and local["ok"], local
+        if os.name == "posix":
+            assert capture.stat().st_size < 32768, capture.stat().st_size
+
+        # Below and above the 4096-byte scalar sharing threshold, both
+        # decreases checks must retain their own definitions and heap reads.
+        for terms in (2, 240):
+            padding = " + 0" * terms
+            for step in (1, 0):
+                loop = verify("verified def down(): Int = {\n"
+                              "    let i = cell 4;\n"
+                              "    while (@i > 0) invariant @i >= 0\n"
+                              f"        decreases @i{padding}\n"
+                              f"    {{ i <- @i - {step} }}; @i\n}}")
+                assert [(o["kind"], o["status"]) for o in loop["obligations"]] == [
+                    ("invariant_init", "proved"), ("decreases", "proved"),
+                    ("decreases", "proved" if step else "failed"), ("invariant_preserve", "proved"),
+                ], loop
+
+        # A measure helper can allocate a return symbol even for a small
+        # term. Passing a cell to it must not havoc that cell in the body.
+        helper = verify("def measure(x: Int, c: Cell Int): Int\n"
+                        "    ensures r -> r == x\n= x\n"
+                        "verified def down(): Int = {\n"
+                        "    let i = cell 4;\n"
+                        "    while (@i > 0) invariant @i >= 0 decreases measure(@i, i)\n"
+                        "    { assert(@i > 0); i <- @i - 1 }; @i\n}")
+        assert helper["ok"] and helper["proved"] == 5, helper
+
+        # A guard may name a large subexpression too. Its definition is
+        # needed both when the guard fails and when the match result merges.
+        padding = " + 0" * 240
+        for fallback in (0, 2):
+            guarded = verify("verified def select(x: Int): Int\n"
+                             "    ensures r -> r == (if (x > 0) 1 else 0)\n"
+                             f"= match x {{ _ if (x{padding} > 0) -> 1, "
+                             f"_ -> {{ assert(x <= 0); {fallback} }} }}")
+            assert [(o["kind"], o["status"]) for o in guarded["obligations"]] == [
+                ("assert", "proved"), ("ensures", "proved" if fallback == 0 else "failed"),
+            ], guarded
+        # An unevaluated guard must not discharge an unrelated VC, even
+        # after an unconditional arm or when its own pattern does not match.
+        for arms in ("_ -> 1, _ if ({ assume(false); true }) -> 0, _ -> 0",
+                     "0 -> 1, _ if ({ assume(false); true }) -> 0, _ -> 0",
+                     "0 if ({ assume(false); true }) -> 0, _ -> 1"):
+            skipped = verify("verified def select(x: Int): Int\n    ensures r -> r != 1\n"
+                             f"= match x {{ {arms} }}")
+            assert skipped["failed"] == 1 and skipped["unknown"] == 0, skipped
+        print("PASS [shared_calls]: bounded expansion, scoped sharing, loop measures and match guards")
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: test_verify.py <sidra-bin>", file=sys.stderr)
@@ -3987,6 +4190,7 @@ def main() -> int:
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         futs = [
+            pool.submit(_run_shared_calls, sidra, z3_bin),
             pool.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root),
             pool.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(_run_d1, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),

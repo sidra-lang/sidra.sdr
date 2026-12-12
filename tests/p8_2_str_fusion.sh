@@ -201,7 +201,7 @@ def main(): Void = {
 }
 EOF
 
-SIDRA_STR_FUSION_STATS=1 "$ABS_SIDRA_BIN" -e -O2 -o "$TMP_DIR/p82_core_o2.ll" "$TMP_DIR/p82_core.sdr" 2>"$TMP_DIR/p82_stats.txt"
+SIDRA_STR_FUSION_STATS=1 "$ABS_SIDRA_BIN" -c -e -O2 -o "$TMP_DIR/p82_core_o2.ll" "$TMP_DIR/p82_core.sdr" 2>"$TMP_DIR/p82_stats.txt"
 cat "$TMP_DIR/p82_stats.txt"
 "$PYTHON" - "$TMP_DIR/p82_stats.txt" << 'PYEOF'
 import re, sys
