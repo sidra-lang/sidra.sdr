@@ -204,7 +204,7 @@ pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 ### Modules & Imports
 - **Path-as-module**: `use pkg.sub.mod.{sym1, sym2 as s2}` loads `pkg/sub/mod.sdr` on demand (no `mod.sdr` required).
 - `use foo.bar` imports `bar` qualified; `use foo.bar.*` imports all public symbols.
-- Visibility: top-level items are private by default; prefix with `pub` to export (`pub def`, `pub data`, `pub opaque data`, `pub type`, `pub concept`, `pub use`). Only names selected by that specific `pub use` are re-exported. For example, `use a.onlyA` followed by `pub use b.*` keeps `onlyA` local to the importing module. `instance` declarations are always globally coherent without `pub`.
+- Visibility: top-level items are private by default; prefix with `pub` to export (`pub def`, `pub data`, `pub opaque data`, `pub type`, `pub concept`, `pub use`). Each `pub use` re-exports only the names it selects. For example, `use a.onlyA` followed by `pub use b.*` keeps `onlyA` local to the importing module. `instance` declarations are always globally coherent without `pub`.
 - **Opaque types** (`pub opaque data Foo a { ... }`): `opaque` is a contextual modifier between `pub` and `data` (zero new reserved keywords). Exports the type name `Foo` publicly while keeping its constructors and struct fields private to the defining module (outside modules cannot construct, pattern-match constructors, or access `.field`, while inherited concept default methods defined in `Foo`'s module retain lexical access; `sidra doc` prints `pub opaque data Foo a` and `--target js` `.d.ts` emits a branded opaque type `{ readonly __opaque: "..." }` without leaking private constructors/fields).
 
 ### Concurrency & FFI
@@ -344,6 +344,7 @@ sdk        = "iphonesimulator"
 c_flags    = ["-I$SIDRA_HOME/deps/openssl-ios/iphonesimulator/include"]
 link_flags = ["-L$SIDRA_HOME/deps/openssl-ios/iphonesimulator/lib", "-lssl", "-lcrypto"]
 ```
-- `sidra add` and `sidra remove` resolve and fetch the proposed dependency graph before replacing `sidra.toml`. A resolution or fetch error leaves both `sidra.toml` and `sidra.lock` unchanged.
+- `sidra add` and `sidra remove` resolve and fetch the proposed dependency graph before replacing `sidra.toml`. A resolution or fetch error leaves both `sidra.toml` and `sidra.lock` unchanged. Local dependencies that point back to the root use the proposed graph.
+- Package edits and lock updates follow existing file symlinks and reject dangling links before writing. Removing the last Git dependency clears stale entries in an existing lockfile. A local-only graph needs no new lockfile.
 - Local overrides without touching `sidra.toml` or `sidra.lock`: put `[overrides]` or machine-local `[target.macos]` / `[target.ios]` / `[target.native]` settings (e.g. local `codesign` identity) in an untracked `sidra.local.toml`.
 - **Windows (`x86_64-pc-windows-msvc`)**: Native Windows builds use LLVM/Clang + LLD + MSVC UCRT (`make runtime bootstrap && make test` under Git Bash / MSYS2 with `clang`, `llvm-ar`, and GNU `make`), emit `.exe` binaries automatically, link `-lws2_32 -lbcrypt`, and support full UTF-8 paths/argv/env, Win64 C ABI, Winsock2 TCP, Job Object process groups, and `.zip` release bundles (`make dist`).

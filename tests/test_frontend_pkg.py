@@ -155,29 +155,116 @@ class Project(unittest.TestCase):
                 self.assertFalse(self.lock.exists())
                 self.cli("fetch")
 
-    @unittest.skipUnless(sys.platform == "darwin", "uses a user-immutable manifest")
-    def test_lock_rollback_on_manifest_write_error(self):
-        dep = self.root / "dep"
+    def git_dep(self, name):
+        dep = self.root / name
         dep.mkdir()
-        (dep / "sidra.toml").write_text('name = "dep"\n')
+        (dep / "sidra.toml").write_text(f'name = "{name}"\n')
         subprocess.run(["git", "init", "-q"], cwd=dep, check=True)
         subprocess.run(["git", "add", "sidra.toml"], cwd=dep, check=True)
         subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
-                        "commit", "-qm", "init"], cwd=dep, check=True)
+                        "commit", "--no-gpg-sign", "-qm", "init"], cwd=dep, check=True)
         rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=dep, text=True).strip()
+        return dep.as_uri(), "--as", name, "--rev", rev
+
+    def cycle(self):
+        lib = self.root / "lib"
+        lib.mkdir()
+        (lib / "sidra.toml").write_text('name = "lib"\n[deps]\napp = { path = "../app/src/.." }\n')
+        self.cli("add", "lib", "--path", "../lib")
+
+    def assert_stable_lock(self):
+        first = self.lock.read_bytes() if self.lock.exists() else None
+        self.cli("fetch")
+        self.assertEqual(self.lock.read_bytes() if self.lock.exists() else None, first)
+
+    def test_cycle_remove_missing(self):
+        self.cycle()
+        with self.manifest.open("a") as f:
+            f.write('gone = { path = "../gone" }\n')
+        self.cli("remove", "gone")
+        self.assertNotIn("gone", self.manifest.read_text())
+        self.assertFalse(self.lock.exists())
+        self.assert_stable_lock()
+
+    def test_cycle_remove_remote(self):
+        self.cycle()
+        for name in ("one", "two"):
+            self.cli("add", *self.git_dep(name))
+        self.cli("remove", "one")
+        self.assertNotIn('name = "one"', self.lock.read_text())
+        self.assertIn('name = "two"', self.lock.read_text())
+        self.assert_stable_lock()
+
+    def test_last_remote_removed(self):
+        self.cli("add", *self.git_dep("one"))
+        self.assertIn('name = "one"', self.lock.read_text())
+        self.cli("remove", "one")
+        self.assertNotIn("one", self.lock.read_text())
+        self.assert_stable_lock()
+
+    @unittest.skipIf(os.name == "nt", "requires unprivileged symlinks")
+    def test_linked_project_files(self):
+        target = self.root / "manifest"
+        self.manifest.rename(target)
+        self.manifest.symlink_to("../manifest")
+        tracked = self.root / "tracked.lock"
+        tracked.write_bytes(b"version = 2\n")
+        self.lock.symlink_to(tracked)
+        self.cli("add", *self.git_dep("one"))
+        self.assertIn("one =", target.read_text())
+        self.assertIn('name = "one"', tracked.read_text())
+        tracked.write_bytes(b"version = 2\n")
+        self.cli("fetch")
+        self.assertIn('name = "one"', tracked.read_text())
+        self.cli("remove", "one")
+        self.assertNotIn("one", tracked.read_text())
+        self.assertEqual(os.readlink(self.manifest), "../manifest")
+        self.assertEqual(os.readlink(self.lock), str(tracked))
+        self.assert_stable_lock()
+
+    @unittest.skipIf(os.name == "nt", "requires unprivileged symlinks")
+    def test_dangling_project_links(self):
+        args = self.git_dep("one")
+        original = self.manifest.read_bytes()
+        self.lock.symlink_to("../absent")
+        for cmd in [("add", *args), ("fetch",)]:
+            self.assertIn("sidra.lock", self.cli(*cmd, status=1).stderr)
+            self.assertEqual(os.readlink(self.lock), "../absent")
+            self.assertFalse((self.root / "absent").exists())
+            self.assertEqual(self.manifest.read_bytes(), original)
+        self.lock.unlink()
+        self.manifest.rename(self.root / "sidra.toml")
+        self.manifest.symlink_to("../absent")
+        self.assertIn("sidra.toml", self.cli("add", *args, status=1).stderr)
+        self.assertEqual(os.readlink(self.manifest), "../absent")
+        self.assertEqual((self.root / "sidra.toml").read_bytes(), original)
+        self.assertFalse(self.lock.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "uses a user-immutable manifest")
+    def test_lock_rollback_on_manifest_write_error(self):
+        args = self.git_dep("dep")
         before = self.manifest.read_bytes()
-        for previous in [None, b"# existing lock\nversion = 2\n"]:
-            if previous is not None:
+        tracked = self.root / "tracked.lock"
+        for previous, linked in [(None, False), (b"# existing lock\nversion = 2\n", False),
+                                 (b"# linked lock\r\nversion = 2\r\n", True)]:
+            if linked:
+                self.lock.unlink()
+                tracked.write_bytes(previous)
+                self.lock.symlink_to(tracked)
+            elif previous is not None:
                 self.lock.write_bytes(previous)
             os.chflags(self.manifest, stat.UF_IMMUTABLE)
             try:
-                result = self.cli("add", dep.as_uri(), "--as", "dep", "--rev", rev, status=1)
+                result = self.cli("add", *args, status=1)
                 self.assertIn("failed to atomically write file", result.stderr)
             finally:
                 os.chflags(self.manifest, 0)
             self.assertEqual(self.manifest.read_bytes(), before)
             self.assertEqual(self.lock.read_bytes() if self.lock.exists() else None, previous)
-            self.cli("fetch")
+            if linked:
+                self.assertEqual(os.readlink(self.lock), str(tracked))
+                self.assertEqual(tracked.read_bytes(), previous)
+            self.assert_stable_lock()
 
     def test_failed_replace_and_remove(self):
         for name in ["good", "other"]:
