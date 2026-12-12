@@ -4013,6 +4013,21 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
         req = verify("def partial(x: Int): Int\n    requires x > 0\n= x\n"
                      "verified def probe(x: Int): Int = partial(x) + partial(x)")
         assert req["failed"] == 2, req
+        sibling = verify("verified def probe(x: Int, b: Bool): Int\n"
+                         "    ensures r -> r == x + 1\n= if (b) f0(x) else f0(x)")
+        assert sibling["proved"] == 1, sibling
+        # Distinct actuals exhaust the optional unfolding budget. Neither
+        # depth nor breadth exhaustion can discharge caller obligations.
+        defs = ["def u0(x: Int): Int = x"]
+        for i in range(1, 16):
+            defs.append(f"def u{i}(x: Int): Int = u{i-1}(x + 1) + u{i-1}(x - 1)")
+        wide = verify("verified def probe(x: Int): Int = u15(x)", str(f.parent / "absent"))
+        assert wide["ok"] and wide["obligations"] == [], wide
+        defs = ["def d0(x: Int): Int = x"]
+        defs.extend(f"def d{i}(x: Int): Int = d{i-1}(x)" for i in range(1, 81))
+        limited = verify("def positive(x: Int): Int\n    requires x > 0\n= x\n"
+                         "verified def probe(x: Int, b: Bool): Int = { let y = d80(x); assert(b); positive(0) + y }")
+        assert limited["failed"] == 2 and not limited["ok"], limited
 
 
 def main() -> int:
