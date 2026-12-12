@@ -1932,20 +1932,24 @@ def resolveManifestGraph(
     // Assign clean deterministic `pkgId`s (use `mnName` when unique, else `mnName + "_" + idx`)
     let usedIds: Map String Bool = mapNew();
     let nodeToPkgId: Map String String = mapNew();
-    mapInsert(nodeToPkgId, rootKey, "");
     let idSeq = cell 1;
-    forEach(nodeOrder, nk -> forEach(mapGet(nodesMap, nk), (mn: MvsNode) -> {
-        let baseId = sanitizeIdentAlias(mn.mnName);
-        let pid =
-            if (!mapContains(usedIds, baseId) && baseId != "" && baseId != "std" && baseId != "sys") baseId
-            else {
-                let n = @idSeq + 1;
-                idSeq <- n;
-                baseId + "_" + intToStr(n)
-            };
-        mapInsert(usedIds, pid, true);
-        mapInsert(nodeToPkgId, nk, pid)
-    }));
+    let allocateId = (baseId: String) -> {
+        let pid = cell baseId;
+        while (@pid == "" || @pid == "std" || @pid == "sys" || mapContains(usedIds, @pid)) {
+            idSeq <- @idSeq + 1;
+            pid <- baseId + "_" + intToStr(@idSeq)
+        };
+        mapInsert(usedIds, @pid, true);
+        @pid
+    };
+    forEach(nodeOrder, nk -> forEach(mapGet(nodesMap, nk), (mn: MvsNode) ->
+        mapInsert(nodeToPkgId, nk, allocateId(sanitizeIdentAlias(mn.mnName)))
+    ));
+
+    // An edge to the canonical root imports its library, never the executable
+    // entry (whose loader key is ""). Allocate once for all entry points.
+    let selfId = allocateId("__self_" + sanitizeIdentAlias(rootMf.mfName));
+    mapInsert(nodeToPkgId, rootKey, selfId);
 
     let translateEdges = (rawEdges: List (String, String)) ->
         listRev(foldl(rawEdges, Nil, (acc, entry) -> {
@@ -2025,7 +2029,7 @@ def resolveManifestGraph(
     };
     let rootSrcDirs = detectPkgSrcDirs(projectDir, rootMf, rootMf.mfName);
     let rootSpec = PkgSpec {
-        pkgId: "",
+        pkgId: selfId,
         pkgName: rootMf.mfName,
         srcRoots: rootSrcDirs,
         deps: rootEdges,
@@ -2189,13 +2193,46 @@ pub def mergeTargetConfigs(
 ): TargetCfg =
     mergeTargetConfigsFor(projectDir, rootMf, resolvedPkgs, "native", cliExports, cliNoMain, cliBootSym, None, false)
 
-pub def toLoaderPkgSpecs(resolved: List ResolvedPkg): List PkgSpec =
-    listMap(resolved, (rp: ResolvedPkg) -> PkgSpec {
+// Project programs, tests, scripts and LSP overlays all have their own
+// anonymous entry. Extra search roots such as tests/ belong only to that entry.
+def loaderEntryGraph(
+    rootPkg: PkgSpec,
+    resolved: List ResolvedPkg,
+    extraSrcRoot: Option String,
+    exposeSelf: Bool
+): (PkgSpec, List PkgSpec) = {
+    let imports = listMap(resolved, (rp: ResolvedPkg) -> PkgSpec {
         pkgId: rp.rpId,
         pkgName: rp.rpName,
         srcRoots: rp.rpSrcDirs,
         deps: rp.rpDeps,
-    })
+    });
+    let entry = PkgSpec {
+        pkgId: "",
+        pkgName: if (exposeSelf) "" else rootPkg.pkgName,
+        srcRoots: match extraSrcRoot {
+            Some(d) if (d != "") -> Cons(d, rootPkg.srcRoots),
+            _ -> rootPkg.srcRoots,
+        },
+        deps: if (exposeSelf && rootPkg.pkgName != "")
+            listAppend(rootPkg.deps, [(rootPkg.pkgName, rootPkg.pkgId)])
+        else rootPkg.deps,
+    };
+    // Avoid indexing the root twice for ordinary acyclic project builds.
+    let importsRoot = (p: PkgSpec) -> any(p.deps, ((_, target)) -> target == rootPkg.pkgId);
+    let needsRoot = exposeSelf || importsRoot(rootPkg) || any(imports, importsRoot);
+    (entry, if (needsRoot) Cons(rootPkg, imports) else imports)
+}
+
+pub def buildProjectPkgGraph(rootPkg: PkgSpec, resolved: List ResolvedPkg): (PkgSpec, List PkgSpec) =
+    loaderEntryGraph(rootPkg, resolved, None, false)
+
+pub def buildSelfPkgGraph(
+    rootPkg: PkgSpec,
+    resolved: List ResolvedPkg,
+    extraSrcRoot: Option String
+): (PkgSpec, List PkgSpec) =
+    loaderEntryGraph(rootPkg, resolved, extraSrcRoot, true)
 
 pub def resolveDefaultEntryFile(projectDir: String, mf: Manifest): Result String String =
     match mf.mfEntry {
@@ -2683,8 +2720,8 @@ pub def cmdBuildProject(
     entryOverrideOpt: Option String,
     cbs: CompileCallbacks
 ): Result String String = {
-    let (rootMf, rootSpec, resolvedPkgs) = resolveProjectGraph(projectDir, false, None, true)?;
-    let extSpecs = toLoaderPkgSpecs(resolvedPkgs);
+    let (rootMf, rootPkg, resolvedPkgs) = resolveProjectGraph(projectDir, false, None, true)?;
+    let (rootSpec, extSpecs) = buildProjectPkgGraph(rootPkg, resolvedPkgs);
     let isWasmGc = target == "wasm-gc";
     let isJs = target == "js";
     let isAppleBundle = target == "macos-app" || target == "ios-app" || target == "ios-sim-app";
@@ -2807,40 +2844,6 @@ def discoverTestFiles(projectDir: String, mf: Manifest): Result (List String) St
         },
     }
 
-pub def buildSelfPkgGraph(
-    rootMf: Manifest,
-    rootSpec0: PkgSpec,
-    extSpecs0: List PkgSpec,
-    extraSrcRootOpt: Option String,
-    alwaysIncludeSelf: Bool
-): (PkgSpec, List PkgSpec) = {
-    let selfPkgId = "__self_" + sanitizeIdentAlias(rootMf.mfName);
-    let selfPkgSpec = PkgSpec {
-        pkgId: selfPkgId,
-        pkgName: rootMf.mfName,
-        srcRoots: rootSpec0.srcRoots,
-        deps: rootSpec0.deps,
-    };
-    let hasName = rootMf.mfName != "";
-    let rootDeps =
-        if (hasName) listAppend(rootSpec0.deps, [(rootMf.mfName, selfPkgId)])
-        else rootSpec0.deps;
-    let srcRoots = match extraSrcRootOpt {
-        Some(d) if (strLen(d) > 0) -> Cons(d, rootSpec0.srcRoots),
-        _ -> rootSpec0.srcRoots,
-    };
-    let rootSpec = PkgSpec {
-        pkgId: "",
-        pkgName: "",
-        srcRoots: srcRoots,
-        deps: rootDeps,
-    };
-    let allExtSpecs =
-        if (alwaysIncludeSelf || hasName) Cons(selfPkgSpec, extSpecs0)
-        else extSpecs0;
-    (rootSpec, allExtSpecs)
-}
-
 pub def buildSelfHarnessEnv(
     projDir: String,
     rootMf: Manifest,
@@ -2848,8 +2851,7 @@ pub def buildSelfHarnessEnv(
     resolvedPkgs: List ResolvedPkg,
     extraSrcRootOpt: Option String
 ): (PkgSpec, List PkgSpec, TargetCfg) = {
-    let extSpecs0 = toLoaderPkgSpecs(resolvedPkgs);
-    let (harnessRootSpec, allExtSpecs) = buildSelfPkgGraph(rootMf, rootSpec0, extSpecs0, extraSrcRootOpt, true);
+    let (harnessRootSpec, allExtSpecs) = buildSelfPkgGraph(rootSpec0, resolvedPkgs, extraSrcRootOpt);
     // Note: for test/bench executables we skip only `owns_main = true` GUI host packages
     // while keeping non-`owns_main` native C library dependencies (e.g. TLS/QUIC/SQLite).
     let mergedNative = mergeTargetConfigsFor(projDir, rootMf, resolvedPkgs, "native-harness", Nil, false, None, None, false);
@@ -3537,8 +3539,7 @@ pub def resolveScriptProjectContext(
         None -> Ok(None),
         Some(projDir) -> {
             let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(projDir, false, None, false)?;
-            let extSpecs0 = toLoaderPkgSpecs(resolvedPkgs);
-            let (scriptRootSpec, allExtSpecs) = buildSelfPkgGraph(rootMf, rootSpec0, extSpecs0, extraSrcDirOpt, false);
+            let (scriptRootSpec, allExtSpecs) = buildSelfPkgGraph(rootSpec0, resolvedPkgs, extraSrcDirOpt);
             // When the root manifest sets `owns_main = true`, exclude only the root package's
             // conflicting native entry C sources/extra units while preserving all dependencies'
             // native C sources, flags, and link inputs.

@@ -194,6 +194,54 @@ class Project(unittest.TestCase):
         (lib / "sidra.toml").write_text('name = "lib"\n[deps]\napp = { path = "../app/src/.." }\n')
         self.cli("add", "lib", "--path", "../lib")
 
+    def cycle_sources(self):
+        self.cycle()
+        lib_src = self.root / "lib" / "src"
+        lib_src.mkdir()
+        (lib_src / "lib.sdr").write_text("use app.number\npub def read(): Int = number()\n")
+        library = self.src / "app.sdr"
+        library.write_text("pub def number(): Int = 42\n")
+        return library
+
+    def test_cycle_imports_root_library_not_entry(self):
+        library = self.cycle_sources()
+        program = ("use lib.read\nuse std.str.intToStr\n"
+                   "def main(): Void = printLn(intToStr(read()))\n")
+        self.main.write_text(program)
+        tests = self.app / "tests"
+        tests.mkdir()
+        (tests / "run.sdr").write_text(program)
+        # A harness-only search root must not override the package's library.
+        (tests / "app.sdr").write_text("pub def number(): Int = 99\ndef main(): Void = ()\n")
+        runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
+        exe = self.app / ("out.exe" if os.name == "nt" else "out")
+        self.cli("check")
+        self.cli("check", "--no-cache")
+        self.cli("check", "--src-root", ".", "src/main.sdr")
+        self.cli("build", "--runtime", runtime, "-o", str(exe))
+        self.assertEqual(subprocess.check_output([exe], text=True, timeout=10), "42\n")
+        self.assertIn("42", self.cli("test", "--runtime", runtime).stdout.splitlines())
+
+        # Now the source modules really do form a cycle.
+        library.write_text("use lib.read\npub def number(): Int = read()\n")
+        for flags in [(), ("--no-cache",)]:
+            error = self.cli("check", *flags, status=1).stderr
+            self.assertIn("Circular dependency detected involving module", error)
+
+    def test_cycle_root_id_collision(self):
+        library = self.cycle_sources()
+        other = self.root / "other"
+        (other / "src").mkdir(parents=True)
+        (other / "sidra.toml").write_text('name = "__self_app"\n')
+        (other / "src" / "__self_app.sdr").write_text("pub def otherNumber(): Int = 7\n")
+        self.cli("add", "other", "--path", "../other")
+        self.main.write_text("use lib.read\nuse other.otherNumber\ndef main(): Int = read() + otherNumber()\n")
+        self.cli("check")
+        # A missing library cannot be satisfied by a public entry declaration.
+        library.unlink()
+        self.main.write_text("use lib.read\npub def number(): Int = 0\ndef main(): Int = read()\n")
+        self.assertIn("item 'number' not found", self.cli("check", status=1).stderr)
+
     def assert_stable_lock(self):
         first = self.lock.read_bytes() if self.lock.exists() else None
         self.cli("fetch")
