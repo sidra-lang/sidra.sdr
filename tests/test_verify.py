@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -64,6 +65,36 @@ def _run_m1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                     assert r.returncode != 0 and "Purity error" in r.stderr, r.stderr
                 else:
                     assert r.returncode == 0, r.stderr
+
+        # Taking a function value does not run it, but these builtins do.
+        side = 'def side(i: Int): Int = { printLn("side"); i }\n'
+        for name, helper, spec in [
+            ("direct", side, "immArrayLen(parTabulate(x, side))"),
+            ("named", side + "def via(n: Int): Int = immArrayLen(parTabulate(n, side))", "via(x)"),
+            ("lambda", side + "def via(n: Int): Int = immArrayLen(parTabulate(n, (i: Int) -> side(i)))", "via(x)"),
+            ("stack", "use sys.ffi.withStack\n" + side + "def via(n: Int): Int = withStack(8, p -> side(n))", "via(x)"),
+            ("empty", "use std.conc.{MVar, mvarEmpty}\n"
+                      "def via(n: Int): Int = { let m: MVar Int = mvarEmpty(); n }", "via(x)"),
+        ]:
+            source = tmp / f"callback_{name}.sdr"
+            source.write_text(f"{helper}\ndef probe(x: Int): Int\n    requires {spec} == x\n= x\n", encoding="utf-8")
+            r = run([sidra, "check", "--no-project", "--no-cache", str(source)])
+            assert r.returncode != 0 and "Purity error" in r.stderr, (name, r.stderr)
+
+        # Multiple edges to the same callee and a wide fanout must retain
+        # a single impure leaf, including when its cached summary changes.
+        fan = tmp / "fan.sdr"
+        calls = "".join(f"let _ = h{i}(x); let _ = h0(x);\n" for i in range(1000))
+        for dirty in (False, True):
+            helpers = "".join(f"def h{i}(x: Int): Int = x\n" for i in range(999))
+            leaf = '{ printLn("side"); x }' if dirty else "x"
+            fan.write_text(helpers + f"def h999(x: Int): Int = {leaf}\n"
+                           f"def many(x: Int): Int = {{ {calls}x }}\n"
+                           "def probe(x: Int): Int\n    requires many(x) == x\n= x\n", encoding="utf-8")
+            r = run([sidra, "check", "--no-project", str(fan)])
+            assert (r.returncode != 0) == dirty, r.stderr
+            if dirty:
+                assert "Purity error" in r.stderr, r.stderr
 
         impure_direct = tmp / "impure_direct.sdr"
         impure_direct.write_text(
@@ -4028,6 +4059,64 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
         limited = verify("def positive(x: Int): Int\n    requires x > 0\n= x\n"
                          "verified def probe(x: Int, b: Bool): Int = { let y = d80(x); assert(b); positive(0) + y }")
         assert limited["failed"] == 2 and not limited["ok"], limited
+
+        # Postconditions alone can form a binary tree even for trivial
+        # bodies. Check both the zero-VC path and mandatory checks after it.
+        defs = ["def p0(x: Int): Int = x + 1"]
+        for i in range(1, 21):
+            defs.append(f"def p{i}(x: Int): Int\n    ensures r -> p{i-1}(x) == p{i-1}(x)\n= x")
+        post = verify("verified def probe(x: Int): Int = p20(x)", str(f.parent / "absent"))
+        assert post["ok"] and post["obligations"] == [], post
+        limited = verify("def positive(x: Int): Int\n    requires x > 0\n= x\n"
+                         "verified def probe(x: Int): Int\n    ensures r -> false\n"
+                         "= { let y = p20(x); let z = positive(0); y / z }")
+        assert {o["kind"] for o in limited["obligations"] if o["status"] == "failed"} == {
+            "requires", "div_by_zero", "ensures"}, limited
+
+        # Check actual solver input (including a negative VC, so the test
+        # cannot pass by skipping the formula). Use real Z3 on all platforms.
+        solver = z3_bin
+        capture = f.parent / "vc.smt2"
+        if os.name == "posix":
+            wrapper = f.parent / "capture"
+            wrapper.write_text(f'#!/bin/sh\ncp "$2" {shlex.quote(str(capture))}\n'
+                               f'exec {shlex.quote(z3_bin)} "$@"\n', encoding="utf-8")
+            wrapper.chmod(0o700)
+            solver = str(wrapper)
+        for quantified in (False, True):
+            defs = ["def f0(x: Int): Int = x + 1"]
+            for i in range(1, 11):
+                call = f"f{i-1}(x+x+x+x)"
+                defs.append(f"def f{i}(x: Int): Int = " + (call if quantified else f"{call} + {call}"))
+            spec = "forall (j: Int) -> f10(j) == 0" if quantified else "r == 0"
+            body = "x" if quantified else "f10(x)"
+            bad = verify(f"verified def probe(x: Int): Int\n    ensures r -> {spec}\n= {body}", solver)
+            assert bad["failed"] == 1 and bad["unknown"] == 0, bad
+            if os.name == "posix":
+                assert capture.stat().st_size < 32768, capture.stat().st_size
+                if quantified:
+                    assert "(let " in capture.read_text(encoding="utf-8")
+            good = ("forall (j: Int) -> f10(j) == j * 1048576 + 1" if quantified
+                    else "r == (x * 1048576 + 1) * 1024")
+            result = verify(f"verified def probe(x: Int): Int\n    ensures r -> {good}\n= {body}")
+            assert result["proved"] == 1 and result["ok"], result
+
+        defs = ["def inc(x: Int): Int = x + 1"]
+        for delta in (1, 2):
+            scoped = verify("verified def probe(x: Int): Int\n"
+                            "    ensures r -> forall (i: Int) -> forall (j: Int) -> "
+                            f"inc(i+j) == i+j+{delta}\n= x")
+            assert scoped["proved" if delta == 1 else "failed"] == 1, scoped
+        # Quantified local lets also duplicate expressions without any
+        # function calls. Exercise the inline size bound independently.
+        defs = []
+        lets = "".join(f"let t{i+1} = t{i}+t{i}+t{i}+t{i}; " for i in range(9))
+        local = verify("verified def probe(x: Int): Int\n"
+                       f"    ensures r -> forall (t0: Int) -> {{ {lets}t9 == t0 * 262144 }}\n= x", solver)
+        assert local["proved"] == 1 and local["ok"], local
+        if os.name == "posix":
+            assert capture.stat().st_size < 32768, capture.stat().st_size
+        print("PASS [shared_calls]: bounded body and contract expansion, scoped argument sharing")
 
 
 def main() -> int:

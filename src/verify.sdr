@@ -107,7 +107,7 @@ use smt.{
     ensureStrLenDecl,
     ensureStrByteAtDecl,
     renderSmtTerm,
-    smtQuantTerm,
+    smtQuantTerm, smtLetChain, renderSmtSort,
     smtListContainsSym,
     smtDeclListContainsSym
 }
@@ -122,7 +122,7 @@ use verify.solver.{
     eachWhileNoErr,
     ctxWithOldState,
     ctxPushUnfold,
-    ctxEnterQuantifier,
+    ctxEnterQuantifier, inQuantifier,
     ctxForFn,
     assocSet,
     addUnique,
@@ -246,8 +246,8 @@ def newVerifyCtx(
         vcCallGraph: callGraph, vcFacts: facts,
         vcAliasRiskCallees: aliasRiskCallees, vcProvedFns: provedFns,
         vcBlockedByCycle: blockedByCycle,
-        vcUnfoldFuel: cell 0, vcUnfoldMemo: mapNew(),
-        vcUnfoldStack: Nil, vcOldState: None, vcInQuantifier: false,
+        vcUnfoldFuel: cell 0, vcAssumeDepth: cell 0, vcExprBytes: cell 0, vcUnfoldMemo: mapNew(),
+        vcUnfoldStack: Nil, vcOldState: None, vcQuantLets: None,
         vcCurFn: "", vcCurDecExpr: None, vcCurDecVal: None,
         vcSolver: solverBin, vcTimeoutMs: if (timeoutMs < 100) 100 else timeoutMs,
         vcCheckImplicit: checkImplicit,
@@ -291,7 +291,7 @@ def evalConstructComposite(
     ctx: VerifyCtx, st: SymState, prefix: String, tag: Int,
     fields: List TaggedTerm, emitObs: Bool
 ): (SymState, Option String) = {
-    let (st1, vs) = evalArgs(ctx, st, fields, emitObs);
+    let (st1, vs) = evalArgs(ctx, st, fields, emitObs, false);
     let sym = freshSym(ctx, prefix);
     let tagBv = bvLitForBits(tag, 32);
     let st2 = stWithData(
@@ -349,7 +349,54 @@ def smtBinOpExpr(op: BinOp, ls: String, rs: String, bits: Int, isSignedInt: Bool
 
 def evalContractTerm(ctx: VerifyCtx, st: SymState, t: TaggedTerm): (SymState, Option String) =
     evalTerm(ctx, st, t, true)
-def evalTerm(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (SymState, Option String) =
+
+// Name compound scalar actuals before substituting them into callee
+// variables, UF applications, contracts or memo keys. Keep location IDs
+// and composite values intact. The SMT sort is part of the expression key.
+def shareScalar(
+    ctx: VerifyCtx, st: SymState, ty: Type, value: Option String
+): (SymState, Option String) = match value {
+    Some(expr) if (strStartsWith(expr, "(") && !strStartsWith(expr, "(_ bv")
+                   && (isPureSmtIteType(ctx, ty) || isStringType(ty))) ->
+        match smtRepSortForType(ctx, ty) {
+            Some(sort) -> {
+                // Disjoint from UF keys, which start with '(' or '__uf_fn_'.
+                let key = "arg " + renderSmtSort(sort) + " " + expr;
+                let equation = (sym: String) -> "(= " + sym + " " + expr + ")";
+                match mapGet(ctx.vcUnfoldMemo, key) {
+                    Some(sym) if (inQuantifier(ctx) || listContainsStr(st.stPath, equation(sym))) -> (st, Some(sym)),
+                    _ -> {
+                        let sym = freshSym(ctx, "arg");
+                        mapInsert(ctx.vcUnfoldMemo, key, sym);
+                        match ctx.vcQuantLets {
+                            Some(bindings) -> {
+                                bindings <- Cons((sym, expr), @bindings);
+                                (st, Some(sym))
+                            },
+                            None -> {
+                                let decls = Cons(SmtDeclConst(sym, sort), st.stDecls);
+                                (stWithDeclsAndPath(st, decls, Cons(equation(sym), st.stPath)), Some(sym))
+                            },
+                        }
+                    },
+                }
+            },
+            None -> (st, value),
+        },
+    _ -> (st, value),
+}
+
+// Bound inline substitution even between calls (e.g. a chain of local
+// lets under a quantifier). Materialization preserves the exact value.
+// Charge optional work only. Never stop evaluating a required obligation.
+def evalTerm(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (SymState, Option String) = {
+    let (out, value) = evalTermNode(ctx, st, t, emitObs);
+    let size = match value { Some(expr) -> strLen(expr), None -> 0 };
+    if (!emitObs) ctx.vcExprBytes <- @ctx.vcExprBytes - size;
+    if (size > 4096) shareScalar(ctx, out, schemeBody(t.tscm), value)
+    else (out, value)
+}
+def evalTermNode(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (SymState, Option String) =
     match t.tnode {
         TmLit(LitInt(n)) -> (st, Some(bvLit64(n))),
         TmLit(LitInt32(n)) -> (st, Some(bvLitForBits(n, 32))),
@@ -479,7 +526,7 @@ def evalTerm(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (SymSt
         },
         TmApplyCls(callee, args) -> {
             let (st1, _) = evalTerm(ctx, st, callee, emitObs);
-            let (st2, _) = evalArgs(ctx, st1, args, emitObs);
+            let (st2, _) = evalArgs(ctx, st1, args, emitObs, false);
             // Conservative havoc: unknown closure may mutate any captured Cell or MutArray
             let allCellLocs = assocKeysUnique(st2.stCells);
             let allArrLocs = assocKeysUnique(st2.stArrMems);
@@ -510,7 +557,7 @@ def evalTerm(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (SymSt
                     let (st1, vv) = evalTerm(ctx, st, valT, emitObs);
                     let st2 = match vv {
                         Some(exprStr) ->
-                            if (ctx.vcInQuantifier || isCellType(vty) || isArrayType(vty)) {
+                            if (inQuantifier(ctx) || isCellType(vty) || isArrayType(vty)) {
                                 // Inside quantifiers (inline substitution) or mutable containers (exact locId alias)
                                 stWithVar(st1, vname, SymModeled(exprStr))
                             } else match typeToSmtSort(vty) {
@@ -623,7 +670,7 @@ def evalIf(
                     if (ts == es) (stMerged, Some(ts))
                     else if (isBoolRes) (stMerged, Some(smtBoolIte(cs, ts, es)))
                     else if (isPureSmtIteType(ctx, resTy) || isStringType(resTy)) (stMerged, Some("(ite " + cs + " " + ts + " " + es + ")"))
-                    else if (!ctx.vcInQuantifier && isModeledValueType(ctx, resTy, Nil)) {
+                    else if (!inQuantifier(ctx) && isModeledValueType(ctx, resTy, Nil)) {
                         let dstSym = freshSym(ctx, "ite_comp");
                         let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stMerged.stDecls);
                         let (decls1, path1c) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stMerged.stPath);
@@ -769,7 +816,7 @@ def evalMatch(
             }
         });
         (stOut0, @resVal)
-    } else if (!ctx.vcInQuantifier && !@hasUnknownPrev && isModeledValueType(ctx, resTy, Nil)) {
+    } else if (!inQuantifier(ctx) && !@hasUnknownPrev && isModeledValueType(ctx, resTy, Nil)) {
         let armResults = listRev(@armResultsRev);
         let allModeled = match armResults {
             Nil -> false,
@@ -801,10 +848,13 @@ def evalBlock(ctx: VerifyCtx, st: SymState, stmts: List TaggedTerm, emitObs: Boo
             evalBlock(ctx, st1, r, emitObs)
         },
     }
-def evalArgs(ctx: VerifyCtx, st: SymState, args: List TaggedTerm, emitObs: Bool): (SymState, List (Option String)) = {
+def evalArgs(
+    ctx: VerifyCtx, st: SymState, args: List TaggedTerm, emitObs: Bool, shareActuals: Bool
+): (SymState, List (Option String)) = {
     let curSt = cell st;
     let vals = listMap(args, (a: TaggedTerm) -> {
-        let (st1, av) = evalTerm(ctx, @curSt, a, emitObs);
+        let (out, value) = evalTerm(ctx, @curSt, a, emitObs);
+        let (st1, av) = if (shareActuals) shareScalar(ctx, out, schemeBody(a.tscm), value) else (out, value);
         curSt <- st1;
         av
     });
@@ -857,8 +907,13 @@ def evalQuantIntrinsic(
                     // 2. Build the SMT-LIB2 quantified formula with scoped bound variable `qBoundSym`
                     let qBoundSym = freshSym(ctx, "qv_" + qname);
                     let qStIn = stWithDeclsAndPath(stWithVar(stAfterChk, qname, SymModeled(qBoundSym)), stAfterChk.stDecls, Nil);
-                    let (stQOut, bodyOpt) = evalTerm(ctxEnterQuantifier(ctx), qStIn, qBodyTerm, false);
-                    let leakedBound = smtListContainsSym(stQOut.stPath, qBoundSym) || smtDeclListContainsSym(stQOut.stDecls, qBoundSym);
+                    let bindings: Cell (List (String, String)) = cell Nil;
+                    let (stQOut, bodyOpt) = evalTerm(ctxEnterQuantifier(ctx, bindings), qStIn, qBodyTerm, false);
+                    // Local let names depend on the binder too. Neither may
+                    // escape in path conditions merged into the outer state.
+                    let escapes = (sym: String) ->
+                        smtListContainsSym(stQOut.stPath, sym) || smtDeclListContainsSym(stQOut.stDecls, sym);
+                    let leakedBound = escapes(qBoundSym) || any(@bindings, ((sym, _)) -> escapes(sym));
                     if (leakedBound) {
                         (stAfterChk, None)
                     } else {
@@ -872,7 +927,7 @@ def evalQuantIntrinsic(
                                     Some(rg) -> Some(SmtRaw(rg)),
                                     None -> None,
                                 };
-                                let qTerm = smtQuantTerm(isForall, qBoundSym, qSort, guardTermOpt, SmtRaw(bodySmt));
+                                let qTerm = smtQuantTerm(isForall, qBoundSym, qSort, guardTermOpt, smtLetChain(@bindings, bodySmt));
                                 (stMerged, Some(renderSmtTerm(qTerm)))
                             },
                             None -> (stMerged, None),
@@ -1232,7 +1287,7 @@ def evalStringIntrinsic(
                                 None
                             )
                         };
-                        if (!ctx.vcInQuantifier) {
+                        if (!inQuantifier(ctx)) {
                             let resH = freshSym(ctx, "strslice");
                             let lenEq = "(= ((_ zero_extend 1) (__uf_strLen " + resH + ")) (ite (and (bvsge " + loS + " #x0000000000000000) (bvsle " + loS + " " + hiS + ")) (bvsub " + hiS + " " + loS + ") #x0000000000000000))";
                             let st5 = stWithPath(stWithDecls(st4, Cons(SmtDeclConst(resH, SmtBv(32)), st4.stDecls)), lenEq);
@@ -1257,7 +1312,7 @@ def evalStringIntrinsic(
                 let (st2, bv) = evalTerm(ctx, st1, bArg, emitObs);
                 match (av, bv) {
                     (Some(ha), Some(hb)) ->
-                        if (!ctx.vcInQuantifier) {
+                        if (!inQuantifier(ctx)) {
                             let resH = freshSym(ctx, "strcat");
                             let decls1 = Cons(SmtDeclConst(resH, SmtBv(32)), ensureStrLenDecl(st2.stDecls));
                             let la = "((_ zero_extend 1) (__uf_strLen " + ha + "))";
@@ -1390,7 +1445,7 @@ def evalUnsignedRuntimeIntrinsic(
         match (opSmt, av0, av1) {
             (Some(op), Some(s0), Some(s1)) ->
                 if (isDivOrRem) {
-                    if (ctx.vcInQuantifier) (st2, None)
+                    if (inQuantifier(ctx)) (st2, None)
                     else {
                         let unk = freshSym(ctx, "udiv_zero");
                         let st3 = stWithDecls(st2, Cons(SmtDeclConst(unk, SmtBv(64)), st2.stDecls));
@@ -1467,7 +1522,7 @@ def evalApplyDir(
 ): (SymState, Option String) =
     if (mapContains(ctx.vcExterns, nm)) {
         // Extern declaration: never match built-in intrinsic semantics; conservatively havoc all mutable heap
-        let (st1, _) = evalArgs(ctx, st, args, emitObs);
+        let (st1, _) = evalArgs(ctx, st, args, emitObs, false);
         let stOut = havocLocs(ctx, st1, assocKeysUnique(st1.stCells), assocKeysUnique(st1.stArrMems), "ext");
         (stOut, None)
     } else if (!strStartsWith(nm, "__sdr_") && !strStartsWith(nm, "$gs$") && mapContains(ctx.vcSpecs, nm)) {
@@ -1529,6 +1584,12 @@ def evalApplyDir(
         ], nm)) evalBitwiseIntrinsic(ctx, st, nm, args, emitObs)
         else evalUserOrUnknownCallDir(ctx, st, sp, retTy, nm, args, emitObs),
     }
+// One shared work, depth and expression budget across body reflection
+// and transitive contract assumptions, including mixed call paths.
+def canExpand(ctx: VerifyCtx): Bool =
+    @ctx.vcUnfoldFuel > 0 && @ctx.vcExprBytes > 0
+    && @ctx.vcAssumeDepth + listLen(ctx.vcUnfoldStack) < 64
+
 def assumeCalleeEnsures(
     ctx: VerifyCtx,
     calleeSt: SymState,
@@ -1538,20 +1599,29 @@ def assumeCalleeEnsures(
     ensuresList: List EnsClause,
     resBind: SmtSymKind
 ): SymState = {
+    let nested = @ctx.vcAssumeDepth > 0 || match ctx.vcUnfoldStack { Nil -> false, _ -> true };
     let callEnsCtx = ctxWithOldState(ctx, Some(calleeSt));
-    foldl(ensuresList, initSt, (sCur: SymState, ec: EnsClause) -> {
-        let ensVars = match ec.ecBind {
-            Some(bname) -> assocSet(calleeVars, bname, resBind),
-            None -> calleeVars,
-        };
-        let ensSt = stWithHeapFrom(sCur, stAfterMut, ensVars, sCur.stDecls, sCur.stPath);
-        let (stEnsOut, evOpt) = evalTerm(callEnsCtx, ensSt, ec.ecExpr, false);
-        let nextPath = match evOpt {
-            Some(es) -> Cons(es, stEnsOut.stPath),
-            None -> stEnsOut.stPath,
-        };
-        stWithHeapFrom(stEnsOut, stAfterMut, stAfterMut.stVars, stEnsOut.stDecls, nextPath)
-    })
+    foldl(ensuresList, initSt, (sCur: SymState, ec: EnsClause) ->
+        // Only discard additional assumptions. Direct contracts and
+        // verifySingleFn's own postcondition checks remain mandatory.
+        if (nested && !canExpand(ctx)) sCur
+        else {
+            if (nested) ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
+            let ensVars = match ec.ecBind {
+                Some(bname) -> assocSet(calleeVars, bname, resBind),
+                None -> calleeVars,
+            };
+            let ensSt = stWithHeapFrom(sCur, stAfterMut, ensVars, sCur.stDecls, sCur.stPath);
+            ctx.vcAssumeDepth <- @ctx.vcAssumeDepth + 1;
+            let (stEnsOut, evOpt) = evalTerm(callEnsCtx, ensSt, ec.ecExpr, false);
+            ctx.vcAssumeDepth <- @ctx.vcAssumeDepth - 1;
+            let nextPath = match evOpt {
+                Some(es) -> Cons(es, stEnsOut.stPath),
+                None -> stEnsOut.stPath,
+            };
+            stWithHeapFrom(stEnsOut, stAfterMut, stAfterMut.stVars, stEnsOut.stDecls, nextPath)
+        }
+    )
 }
 def evalUserOrUnknownCallDir(
     ctx: VerifyCtx,
@@ -1569,7 +1639,7 @@ def evalUserOrUnknownCallDir(
         // 4. Check self or mutual recursion `decreases` (via call graph SCC)
         // 5. Conservatively havoc any passed Cell / MutArray arguments
         // 6. Assume callee `ensures` on fresh return symbol
-        let (st1, argVals) = evalArgs(ctx, st, args, emitObs);
+        let (st1, argVals) = evalArgs(ctx, st, args, emitObs, true);
         let passedCellLocs: Cell (List String) = cell Nil;
         let passedMutArrLocs: Cell (List String) = cell Nil;
         let unknownMutContainer = cell false;
@@ -1764,12 +1834,9 @@ def evalUserOrUnknownCallDir(
                     && !mapContains(ctx.vcFacts.ambient, nm)
                     && !mapContains(ctx.vcFacts.noUnfold, nm);
 
-                // Fuel limits only the optional defining equation. Argument,
-                // requires, decreases, havoc and ensures processing is unchanged.
                 // Exhaustion uses the ordinary non-unfolding case (UF when
                 // eligible, otherwise a fresh result or unmodeled value).
-                let canUnfold = allowPureReflect && @ctx.vcUnfoldFuel > 0
-                    && listLen(ctx.vcUnfoldStack) < 64 && !listContainsStr(ctx.vcUnfoldStack, nm);
+                let canUnfold = allowPureReflect && canExpand(ctx) && !listContainsStr(ctx.vcUnfoldStack, nm);
 
                 // Build optional pure mathematical UF call `(__uf_fn_<lossless> a1 ... ak)` when all params & return
                 // are pure immutable values and body does not read Cell/Array containers.
@@ -1832,7 +1899,7 @@ def evalUserOrUnknownCallDir(
                     (stWithHeapFrom(stUnfOut, stAfterMut, stAfterMut.stVars, stUnfOut.stDecls, pathOut), unfOpt)
                 };
 
-                if (ctx.vcInQuantifier) {
+                if (inQuantifier(ctx)) {
                     // Inside a quantifier body: cannot declare top-level Skolem constants depending on bound vars;
                     // unfold inline (1-step, domain-guarded if `requires` present) or emit pure mathematical UF directly!
                     match smtRepSortForType(ctx, retTy) {
@@ -2227,7 +2294,11 @@ def evalWhile(
 def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
     // Per proof, including re-verification. Bound both wide trees of distinct
     // arguments and the host stack used by deeply nested optional reflection.
+    // The 1 MiB allowance tracks intermediate text, not final solver file
+    // size. Required checks still run once optional expansion is exhausted.
     ctx.vcUnfoldFuel <- 1024;
+    ctx.vcAssumeDepth <- 0;
+    ctx.vcExprBytes <- 1048576;
     let decls = cell Nil;
     let vars = cell Nil;
     let cells = cell Nil;
