@@ -64,6 +64,7 @@ pub data LoadedMod {
     modPath: List String,
     defs: List (Visibility, Def),
     imports: List (Visibility, UseItem),
+    qualifiedTypes: List (List String, Span),
     submodules: List String,
 }
 
@@ -301,12 +302,12 @@ def registerParsedModule(
     fileId: Int,
     canonicalKey: String,
     keySegs: List String,
-    items: List ModuleItem,
+    fm: FileModule,
     cache: Map String LoadedMod,
     orderKeys: Vec String
 ): List String = {
     let inlinesRev: Cell (List LoadedMod) = cell Nil;
-    let (defs, imps, subs) = extractModuleItems(pkgOwner, keySegs, items, inlinesRev);
+    let (defs, imps, subs) = extractModuleItems(pkgOwner, keySegs, fm.items, inlinesRev);
     mapInsert(cache, canonicalKey, LoadedMod {
         key: canonicalKey,
         pkgOwner: pkgOwner,
@@ -314,6 +315,7 @@ def registerParsedModule(
         modPath: keySegs,
         defs: defs,
         imports: imps,
+        qualifiedTypes: fm.qualifiedTypes,
         submodules: subs,
     });
     vecPush(orderKeys, canonicalKey);
@@ -348,7 +350,7 @@ def loadCanonicalFileModRec(
                 Err(diagFormatErrorList(errs))
             },
         }?;
-        let subs = registerParsedModule(pkg.pkgId, fid, canonicalKey, keySegs, fm.items, cache, orderKeys);
+        let subs = registerParsedModule(pkg.pkgId, fid, canonicalKey, keySegs, fm, cache, orderKeys);
         loadExplicitSubmodules(pkg, subs, pkgMap, cache, orderKeys, Cons(canonicalKey, loadingStack))
     }
 
@@ -926,7 +928,7 @@ def loadAllReachableModules(
                                 let bfid = diagRegisterBuiltinStdlibFile("<builtin>/" + bkey, bsrc);
                                 match arrayGet(parsedArr, idx) {
                                     Some(Ok(fm)) -> {
-                                        let _ = registerParsedModule("__stdlib", bfid, bkey, bsegs, fm.items, cache, orderKeys);
+                                        let _ = registerParsedModule("__stdlib", bfid, bkey, bsegs, fm, cache, orderKeys);
                                         ()
                                     },
                                     Some(Err(rpfs)) ->
@@ -940,7 +942,7 @@ def loadAllReachableModules(
                                 mapInsert(@gLoaderFilePkgOwners, fid, tpkg.pkgId);
                                 match arrayGet(parsedArr, idx) {
                                     Some(Ok(fm)) -> {
-                                        let subs = registerParsedModule(tpkg.pkgId, fid, tkey, keySegs, fm.items, cache, orderKeys);
+                                        let subs = registerParsedModule(tpkg.pkgId, fid, tkey, keySegs, fm, cache, orderKeys);
                                         let _ = diagTakeErrors();
                                         match loadExplicitSubmodules(tpkg, subs, pkgMap, cache, orderKeys, [tkey]) {
                                             Ok(()) -> (),
@@ -981,7 +983,7 @@ def loadAllReachableModules(
                                         let bsegs = strSplitChar(bkey, '.');
                                         match parseFileModuleInFileMulti(bsrc, bsegs, bfid) {
                                             Ok(fm) -> {
-                                                let _ = registerParsedModule("__stdlib", bfid, bkey, bsegs, fm.items, cache, orderKeys);
+                                                let _ = registerParsedModule("__stdlib", bfid, bkey, bsegs, fm, cache, orderKeys);
                                                 ()
                                             },
                                             Err(errs) -> appendWaveErrs(listMap(errs, em -> "Stdlib '" + bkey + "': " + em)),
@@ -1324,60 +1326,39 @@ data ModRewriteCtx {
     errors: Cell (List String),
 }
 
-def resolveQualifiedTypeName(ctx: ModRewriteCtx, name: String): String =
-    match mapGet(ctx.tyMap, name) {
-        Some(qn) -> qn,
-        None -> {
-            let parts = strSplitChar(name, '.');
-            match parts {
-                Cons(root, rest) -> match rest {
-                    Nil -> name,
-                    Cons(_, _) -> {
-                        let revRest = listRev(rest);
-                        match revRest {
-                            Nil -> name,
-                            Cons(itemName, revTail) -> {
-                                let modTail = listRev(revTail);
-                                let found: Option NameInfo = match mapGet(ctx.modAliasMap, root) {
-                                    Some(aliasedMod) -> {
-                                        let subParts = listAppend(strSplitChar(aliasedMod, '.'), modTail);
-                                        let canonMod = strJoin(subParts, ".");
-                                        if (mapContains(ctx.cache, canonMod)) {
-                                            mapGet(ctx.avail, joinKeyPrefix(canonMod, itemName))
-                                        } else None
-                                    },
-                                    None -> lookupScopedItem(
-                                        ctx.curPkg,
-                                        ctx.curPrefix,
-                                        Cons(root, modTail),
-                                        itemName,
-                                        ctx.cache,
-                                        ctx.legacyLibRoots,
-                                        ctx.avail
-                                    ),
-                                };
-                                match found {
-                                    Some(info) -> {
-                                        if (!info.isPublic && info.definedInMod != ctx.curPrefix) {
-                                            ctx.errors <- listAppend(@ctx.errors, [
-                                                "cannot access private item '" + itemName + "' from module '" + info.definedInMod + "'"
-                                            ])
-                                        };
-                                        info.qualifiedName
-                                    },
-                                    None -> name,
-                                }
-                            },
-                        }
-                    },
-                },
-                Nil -> name,
-            }
+// Bind qualified source references once, before rewriting the semantic
+// types. Multiple copies of a signature still have just one source use.
+def resolveQualifiedTypeName(ctx: ModRewriteCtx, path: List String, sp: Span): Void = {
+    let mods = listInit(path);
+    let item = listLastOr(path, "");
+    let found = match mods {
+        Nil -> None,
+        Cons(root, tail) -> match mapGet(ctx.modAliasMap, root) {
+            Some(alias) -> {
+                let canon = joinKeyPrefix(alias, strJoin(tail, "."));
+                if (mapContains(ctx.cache, canon)) mapGet(ctx.avail, joinKeyPrefix(canon, item))
+                else None
+            },
+            None -> lookupScopedItem(ctx.curPkg, ctx.curPrefix, mods, item, ctx.cache, ctx.legacyLibRoots, ctx.avail),
         },
-    }
+    };
+    forEach(found, (info: NameInfo) -> {
+        if (!info.isPublic && info.definedInMod != ctx.curPrefix) {
+            ctx.errors <- listAppend(@ctx.errors, [
+                formatSpanDiag("import", sp, "cannot access private item '" + item + "' from module '" + info.definedInMod + "'")
+            ])
+        };
+        mapInsert(ctx.tyMap, strJoin(path, "."), info.qualifiedName)
+    })
+}
+
+def boundTypeName(ctx: ModRewriteCtx, name: String): String = match mapGet(ctx.tyMap, name) {
+    Some(qn) -> qn,
+    None -> name,
+}
 
 def rewriteTypeInMod(ctx: ModRewriteCtx, ty: Type): Type = match ty {
-    TyCon(n) -> TyCon(resolveQualifiedTypeName(ctx, n)),
+    TyCon(n) -> TyCon(boundTypeName(ctx, n)),
     _ -> mapChildren(ty, t -> rewriteTypeInMod(ctx, t)),
 }
 
@@ -1392,7 +1373,7 @@ def resolveQualifiedConceptName(ctx: ModRewriteCtx, name: String): String =
                 if (ctx.curPrefix == "" && mapContains(ctx.conceptOwners, "KnownLabel")) "KnownLabel"
                 else "$builtin.KnownLabel",
         }
-    } else resolveQualifiedTypeName(ctx, name)
+    } else boundTypeName(ctx, name)
 
 def rewriteConstraintsInMod(ctx: ModRewriteCtx, cs: List ConstraintSpec): List ConstraintSpec =
     listMap(cs, (c: ConstraintSpec) -> ConstraintSpec {
@@ -2118,6 +2099,7 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                 errors: errsCell,
             };
 
+            forEach(m.qualifiedTypes, ((path, sp)) -> resolveQualifiedTypeName(rctx, path, sp));
             let assertShadowed = mapContains(valMap, "assert");
             let assumeShadowed = mapContains(valMap, "assume");
             forEach(m.defs, entry -> {
@@ -2255,6 +2237,7 @@ pub def qualifyDirtyModuleWithSdriEx(
                     modPath: if (k == "") Nil else strSplitChar(k, '.'),
                     defs: Nil,
                     imports: Nil,
+                    qualifiedTypes: Nil,
                     submodules: Nil,
                 })
             );
@@ -2265,6 +2248,7 @@ pub def qualifyDirtyModuleWithSdriEx(
                 modPath: keySegs,
                 defs: defs,
                 imports: imps,
+                qualifiedTypes: fm.qualifiedTypes,
                 submodules: Nil,
             };
             mapInsert(cache, mk, dirtyMod);
@@ -2517,6 +2501,7 @@ pub def qualifyDirtyModuleWithSdriEx(
                             allExportKeys: allExportKeys,
                             errors: errsCell,
                         };
+                        forEach(fm.qualifiedTypes, ((path, sp)) -> resolveQualifiedTypeName(rctx, path, sp));
                         let assertShadowed = mapContains(valMap, "assert");
                         let assumeShadowed = mapContains(valMap, "assume");
                         let outRev: Cell (List Def) = cell Nil;
@@ -2675,7 +2660,7 @@ pub def loadSingleSourceProgramWithPkgsNamed(
             Err(diagFormatErrorList(errs))
         },
     }?;
-    let subs = registerParsedModule("", fid, "", Nil, fm.items, cache, orderKeys);
+    let subs = registerParsedModule("", fid, "", Nil, fm, cache, orderKeys);
 
     loadExplicitSubmodules(rootPkg, subs, pkgMap, cache, orderKeys, [""])?;
     loadAllReachableModules(pkgMap, cache, orderKeys, libPaths, legacyLibRoots)?;
@@ -2703,7 +2688,7 @@ pub def loadBuiltinStdlibProgram(
             Err(diagFormatErrorList(errs))
         },
     }?;
-        let subs = registerParsedModule("", fid, "", Nil, fm.items, cache, orderKeys);
+        let subs = registerParsedModule("", fid, "", Nil, fm, cache, orderKeys);
 
         loadExplicitSubmodules(emptyRoot, subs, pkgMap, cache, orderKeys, [""])?;
         loadAllReachableModules(pkgMap, cache, orderKeys, libPaths, legacyLibRoots)?;

@@ -104,10 +104,15 @@ class Project(unittest.TestCase):
                 self.assertNotIn("at byte ", error)
 
     def test_cli_lsp_spans(self):
+        (self.src / "lib.sdr").write_text("data Secret { Hidden }\n")
         for path, text, token, line, message in [
             (self.main, "// comment\n\nuse std.str.{intToStr, missingSymbol}\n", "missingSymbol", 2, "not found"),
             (self.main, SEND, "parTabulate(2, (x: Int) -> readG(x))", 8, "accesses non-Send global"),
             (self.src / "dep.sdr", "\nuse std.str.{/* 🪐 */ absent as a}\n", "absent", 1, "not found"),
+            (self.src / "dep.sdr", "use lib\n// lib.Secret\npub type Box = /* 🌐 */ lib.Secret\n",
+             "lib.Secret", 2, "cannot access private item 'Secret'"),
+            (self.src / "dep.sdr", "use lib as l\npub def f(x: l.Secret): Int = 1\n",
+             "l.Secret", 1, "cannot access private item 'Secret'"),
         ]:
             with self.subTest(token=token):
                 path.write_text(text, encoding="utf-8")
@@ -141,6 +146,23 @@ class Project(unittest.TestCase):
                     client.proc.wait(timeout=5)
                     for stream in (client.proc.stdin, client.proc.stdout, client.proc.stderr):
                         stream.close()
+
+    def test_qualified_type_uses_after_edit(self):
+        (self.src / "lib.sdr").write_text("data Secret { Hidden }\npub data Public { Pub }\n")
+        self.main.write_text("use dep.*\ndef main(): Int = 1\n")
+        dep = self.src / "dep.sdr"
+        body = "use lib as m\npub type Box = Option m.Public\npub def f(x: m.Public): Int = 1\n"
+        dep.write_text(body)
+        self.cli("check")
+        dep.write_text(body.replace("m.Public", "m.Secret"))
+        warm = json.loads(self.cli("check", "--json", status=1).stdout)["errors"]
+        cold = json.loads(self.cli("check", "--json", "--no-cache", status=1).stdout)["errors"]
+        self.assertEqual(warm, cold)
+        # The constraint-prefix parser backtracks over Option m.Secret.
+        # Each real source use must still produce exactly one diagnostic.
+        self.assertEqual(len(warm), 2)
+        self.assertIn("dep.sdr:2:23: error[import]", warm[0])
+        self.assertIn("dep.sdr:3:14: error[import]", warm[1])
 
     def test_failed_add(self):
         broken = self.root / "broken"
