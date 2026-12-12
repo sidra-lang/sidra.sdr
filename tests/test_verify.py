@@ -43,6 +43,28 @@ def _run_m1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         tmp = Path(td)
         # 1. M1: Direct & transitive purity checking
         # ------------------------------------------------------------------
+        # A deep chain feeds both sides of a diamond and a call cycle.
+        # Only the leaf changes, so the cached check must also clear stale taint.
+        chain = tmp / "chain.sdr"
+        defs = [f"def f{i}(x: Int): Int = f{i+1}(x)" for i in range(4000)]
+        defs += [
+            "def left(x: Int): Int = f0(x)",
+            "def right(x: Int): Int = f0(x)",
+            "def a(x: Int): Int = if (x == 0) left(x) else b(x - 1)",
+            "def b(x: Int): Int = if (x == 0) right(x) else a(x - 1)",
+            "def useIt(x: Int): Int\n    requires a(x) >= 0\n= x",
+        ]
+        for reverse in (False, True):
+            for dirty in (True, False):
+                leaf = '{ printLn("end"); x }' if dirty else "x"
+                lines = [*defs, f"def f4000(x: Int): Int = {leaf}"]
+                chain.write_text("\n".join(reversed(lines) if reverse else lines) + "\n", encoding="utf-8")
+                r = run([sidra, "check", "--no-project", str(chain)])
+                if dirty:
+                    assert r.returncode != 0 and "Purity error" in r.stderr, r.stderr
+                else:
+                    assert r.returncode == 0, r.stderr
+
         impure_direct = tmp / "impure_direct.sdr"
         impure_direct.write_text(
             "def bad(x: Int): Int\n"
@@ -3961,6 +3983,38 @@ def _verify_one_stdlib(sidra: str, z3_bin: str, sf: Path) -> None:
     )
 
 
+def _run_shared_calls(sidra: str, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_shared_calls_") as td:
+        f = Path(td) / "probe.sdr"
+        defs = ["def f0(x: Int): Int = x + 1"]
+        for i in range(1, 21):
+            defs.append(f"def f{i}(x: Int): Int = f{i-1}(x) + f{i-1}(x)")
+
+        def verify(body: str, solver: str = z3_bin) -> dict:
+            f.write_text("\n".join(defs + [body]) + "\n", encoding="utf-8")
+            r = subprocess.run([sidra, "verify", "--no-project", str(f), "--json", "--solver", solver],
+                               capture_output=True, text=True, timeout=15)
+            assert r.stdout.strip(), r.stderr
+            return json.loads(r.stdout)
+
+        empty = verify("verified def probe(x: Int): Int = f20(x)", str(f.parent / "absent"))
+        assert empty["ok"] and empty["functions"] == 1 and empty["obligations"] == [], empty
+        for offset in (0, 1):
+            result = verify(f"verified def probe(x: Int): Int\n"
+                            f"    ensures r -> r == (x + 1) * 1048576 + {offset}\n= f20(x)")
+            assert result["proved" if offset == 0 else "failed"] == 1, result
+
+        # Each arm must have its own defining equations. A hit on a discarded
+        # branch or a different argument can lose precision or prove a false VC.
+        branch = verify("verified def probe(x: Int, b: Bool): Int\n"
+                        "    ensures r -> r == (if (b) x + 1 else x + 2)\n"
+                        "= if (b) f0(x) else f0(x + 1)")
+        assert branch["proved"] == 1, branch
+        req = verify("def partial(x: Int): Int\n    requires x > 0\n= x\n"
+                     "verified def probe(x: Int): Int = partial(x) + partial(x)")
+        assert req["failed"] == 2, req
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: test_verify.py <sidra-bin>", file=sys.stderr)
@@ -3987,6 +4041,7 @@ def main() -> int:
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         futs = [
+            pool.submit(_run_shared_calls, sidra, z3_bin),
             pool.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root),
             pool.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(_run_d1, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),

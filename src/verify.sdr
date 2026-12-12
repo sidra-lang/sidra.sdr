@@ -5,12 +5,13 @@
 // BitVectors (`(_ BitVec 32)` / `(_ BitVec 64)`) and truncating-toward-zero
 // signed division/remainder (`bvsdiv`/`bvsrem`), matching Sidra/LLVM semantics.
 
+use call_graph.markCallers
 use std.control.{Foldable, forEach, foldl, any, all}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap}
 use std.str.{intToStr, strStartsWith}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use builtins.isFreestandingMode
 use json.{stringify}
@@ -116,7 +117,7 @@ use verify.solver.{
     ObResult,
     ObProved, ObFailed, ObUnknown, obStatusStr,
     SymState,
-    VerifyCtx,
+    VerifyCtx, CallFacts,
     isInternalVarName,
     eachWhileNoErr,
     ctxWithOldState,
@@ -173,7 +174,7 @@ use verify.analysis.{
     bindPatEffectVars,
     isShadowedByDecl,
     isKnownLocalOnlyIntrinsic,
-    computeAmbientHeapEffectFns,
+    analyzeCalls,
     scanEffectsInTerm,
     isModeledValueType,
     smtRepSortForType,
@@ -188,11 +189,7 @@ use verify.analysis.{
     collectMutSlotCounts,
     slotsMayAlias,
     isSideEffectFreeVerifyTerm,
-    isPureUnfoldableTerm,
-    termReadsHeapContainer,
     smtQuantSortForType,
-    fnIsInCycle,
-    isTerminatingForReflect,
     quantRangeGuard,
     buildAdtVerifyMaps,
     newVerifyPathMatcher,
@@ -232,10 +229,10 @@ def newVerifyCtx(
     specs: Map String FnSpec,
     adtMaps: (Map String Int, Map String String, Map String (List Type), Map String Int, Map String (List String)),
     callGraph: Map String (List String),
-    ambientMutFns: Map String Bool,
+    facts: CallFacts,
     aliasRiskCallees: Map String Bool,
     provedFns: Option (Map String Bool),
-    termProvedFns: Map String Bool,
+    blockedByCycle: Map String Bool,
     solverBin: String,
     timeoutMs: Int,
     checkImplicit: Bool,
@@ -246,9 +243,10 @@ def newVerifyCtx(
         vcSpecs: specs, vcExterns: prog.coreExterns,
         vcCtorTags: ctorTags, vcCtorAdt: ctorAdt, vcCtorFieldTypes: ctorFtys,
         vcAdtVariantCount: adtCounts, vcAdtTypeParams: adtTps, vcAdtReg: prog.coreAdtReg,
-        vcCallGraph: callGraph, vcAmbientMutFns: ambientMutFns,
+        vcCallGraph: callGraph, vcFacts: facts,
         vcAliasRiskCallees: aliasRiskCallees, vcProvedFns: provedFns,
-        vcTermProvedFns: termProvedFns,
+        vcBlockedByCycle: blockedByCycle,
+        vcUnfoldFuel: cell 0, vcUnfoldMemo: mapNew(),
         vcUnfoldStack: Nil, vcOldState: None, vcInQuantifier: false,
         vcCurFn: "", vcCurDecExpr: None, vcCurDecVal: None,
         vcSolver: solverBin, vcTimeoutMs: if (timeoutMs < 100) 100 else timeoutMs,
@@ -268,22 +266,14 @@ def stripSpecEnsures(sp: FnSpec): FnSpec =
 def allResultsProved(results: List ObResult): Bool =
     all(results, (ob: ObResult) -> ob.obStatus == ObProved)
 
-def filterSccTermProved(
-    fnNames: List String,
-    callGraph: Map String (List String),
-    candOk: Map String Bool
-): Map String Bool = {
-    let out: Map String Bool = mapNew();
-    forEach(fnNames, (gnm: String) -> {
-        if (mapContains(candOk, gnm)) {
-            let sccOk = all(fnNames, (hnm: String) ->
-                !(hnm != gnm && canReachFn(callGraph, gnm, hnm) && canReachFn(callGraph, hnm, gnm))
-                || mapContains(candOk, hnm)
-            );
-            if (sccOk) mapInsert(out, gnm, true)
-        }
-    });
-    out
+// A single unproved member blocks the entire recursive SCC and every
+// function reaching it. This combines the old all-members filter and
+// per-call termination walk without treating an acyclic leaf as recursive.
+def blockedByRecursion(facts: CallFacts, proved: String -> Bool): Map String Bool = {
+    let blocked = mapNew();
+    forEach(mapKeys(facts.recursive), nm -> if (!proved(nm)) mapInsert(blocked, nm, true));
+    markCallers(facts.callers, blocked);
+    blocked
 }
 
 def anySlotPairAliases(slotsA: List (String, Int), slotsB: List (String, Int)): Bool =
@@ -1298,7 +1288,7 @@ def evalContractIntrinsic(
         let isAssert = nm == "assert" || nm == "$gs$assert" || isDecNonNeg || isDecStep || isInvBrk;
         match args {
             Cons(cArg, _) ->
-                if (!isSideEffectFreeVerifyTerm(ctx.vcSpecs, ctx.vcExterns, cArg, Nil)) {
+                if (!isSideEffectFreeVerifyTerm(ctx, cArg)) {
                     if (emitObs) {
                         let hint =
                             if (isAssert) "move mutations (`cellSet`/`arraySet`/allocations) outside `assert(...)`; `--contracts=erase` elides `assert`"
@@ -1719,8 +1709,8 @@ def evalUserOrUnknownCallDir(
                     })
                 };
                 // Check self-recursion OR mutual-recursion termination measure (`decreases`)
-                let isSameScc = nm == ctx.vcCurFn || canReachFn(ctx.vcCallGraph, nm, ctx.vcCurFn);
-                if (emitObs && isSameScc) {
+                if (emitObs && match ctx.vcCurDecVal { Some(_) -> true, None -> false }
+                    && (nm == ctx.vcCurFn || canReachFn(ctx.vcCallGraph, nm, ctx.vcCurFn))) {
                     match (ctx.vcCurDecExpr, ctx.vcCurDecVal) {
                         (Some(_), Some(curVal)) -> match callee.fsDecreases {
                             Some((_, calleeDecExpr)) -> {
@@ -1748,14 +1738,14 @@ def evalUserOrUnknownCallDir(
 
                 // Conservatively havoc any passed Cell or MutArray parameters (including wrapped in Tuple/ADT),
                 // and full-havoc whenever callee has transitive ambient heap effects (Z1: globals / gcHandleGet / FVs / closures)
-                let fullHavoc = @unknownMutContainer || mapContains(ctx.vcAmbientMutFns, nm);
+                let fullHavoc = @unknownMutContainer || mapContains(ctx.vcFacts.ambient, nm);
                 let havocCellList = if (fullHavoc) assocKeysUnique(st1.stCells) else @passedCellLocs;
                 let havocArrList = if (fullHavoc) assocKeysUnique(st1.stArrMems) else @passedMutArrLocs;
                 let stAfterMut = havocLocs(ctx, st1, havocCellList, havocArrList, "call");
 
                 // Pure helper reflection eligibility: side-effect-free, assertion/loop-free, no mutable aliasing,
                 // proved partial-safety in `--verified-opt` (`vcProvedFns`), AND separate termination proof
-                // (`isTerminatingForReflect`) for any reachable recursive cycle!
+                // (`vcBlockedByCycle`) for any reachable recursive cycle!
                 let provedGateOk = match ctx.vcProvedFns {
                     None -> true,
                     Some(pmap) -> match mapGet(pmap, nm) { Some(true) -> true, _ -> false },
@@ -1767,17 +1757,24 @@ def evalUserOrUnknownCallDir(
                 let hasNoFvs = match callee.fsFvs { Nil -> true, _ -> false };
                 let allowPureReflect =
                     provedGateOk
-                    && isTerminatingForReflect(ctx, nm)
+                    && !mapContains(ctx.vcBlockedByCycle, nm)
                     && !hasMutAlias
                     && noPassedMut
                     && hasNoFvs
-                    && !mapContains(ctx.vcAmbientMutFns, nm)
-                    && isPureUnfoldableTerm(ctx.vcSpecs, ctx.vcExterns, callee.fsBody, [nm]);
+                    && !mapContains(ctx.vcFacts.ambient, nm)
+                    && !mapContains(ctx.vcFacts.noUnfold, nm);
+
+                // Fuel limits only the optional defining equation. Argument,
+                // requires, decreases, havoc and ensures processing is unchanged.
+                // Exhaustion uses the ordinary non-unfolding case (UF when
+                // eligible, otherwise a fresh result or unmodeled value).
+                let canUnfold = allowPureReflect && @ctx.vcUnfoldFuel > 0
+                    && listLen(ctx.vcUnfoldStack) < 64 && !listContainsStr(ctx.vcUnfoldStack, nm);
 
                 // Build optional pure mathematical UF call `(__uf_fn_<lossless> a1 ... ak)` when all params & return
                 // are pure immutable values and body does not read Cell/Array containers.
                 let pureUfExprOpt = (declsIn: List SmtDecl, rsort: SmtSort) -> {
-                    if (!allowPureReflect || termReadsHeapContainer(ctx.vcSpecs, ctx.vcExterns, callee.fsBody, [nm])) {
+                    if (!allowPureReflect || mapContains(ctx.vcFacts.readsHeap, nm)) {
                         (declsIn, None)
                     } else {
                         let collectPure = (ps: List VarDecl, avs: List (Option String), sRev: List SmtSort, aRev: List SmtTerm) ->
@@ -1841,7 +1838,8 @@ def evalUserOrUnknownCallDir(
                     match smtRepSortForType(ctx, retTy) {
                         None -> (stAfterMut, None),
                         Some(rsort) -> {
-                            if (allowPureReflect && !listContainsStr(ctx.vcUnfoldStack, nm) && (isPureSmtIteType(ctx, retTy) || isStringType(retTy))) {
+                            if (canUnfold && (isPureSmtIteType(ctx, retTy) || isStringType(retTy))) {
+                                ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
                                 let (stDom, domOpt) = evalCalleeDomainGuard(stAfterMut);
                                 let domG = match domOpt { Some(dg) -> dg, None -> "true" };
                                 let (stUnfRestored, unfOpt) = unfoldCalleeOnce(stDom, domG);
@@ -1869,41 +1867,63 @@ def evalUserOrUnknownCallDir(
                 } else {
                     match smtRepSortForType(ctx, retTy) {
                         Some(rsort) -> {
-                            let rsym = freshSym(ctx, nm + "_ret");
-                            let rdecl = SmtDeclConst(rsym, rsort);
-                            let (decls0, initPath) = addTypeRangeInvariants(ctx, rsym, retTy, Cons(rdecl, stAfterMut.stDecls), stAfterMut.stPath);
-                            let (decls1, ufCallOpt) = pureUfExprOpt(decls0, rsort);
-                            let initPathWithUf = match ufCallOpt {
-                                Some(ufExpr) -> Cons("(= " + rsym + " " + ufExpr + ")", initPath),
-                                None -> initPath,
+                            // Reuse only completed scalar equations already licensed by
+                            // the UF rule. Its lossless application includes every actual.
+                            // Each unfold frame owns a memo. Require the unguarded binding
+                            // in the current path: declarations alone survive branch joins.
+                            let (decls0, ufCallOpt) = pureUfExprOpt(stAfterMut.stDecls, rsort);
+                            let memoKey = match (callee.fsRequires, callee.fsEnsures) {
+                                (Nil, Nil) -> ufCallOpt,
+                                _ -> None,
                             };
-                            let curCallSt = cell (stWithDeclsAndPath(stAfterMut, decls1, initPathWithUf));
+                            let hit = match memoKey {
+                                Some(key) -> match mapGet(ctx.vcUnfoldMemo, key) {
+                                    Some(sym) if (listContainsStr(stAfterMut.stPath, "(= " + sym + " " + key + ")")) -> Some(sym),
+                                    _ -> None,
+                                },
+                                None -> None,
+                            };
+                            match hit {
+                                Some(sym) -> (stAfterMut, Some(sym)),
+                                None -> {
+                                    let rsym = freshSym(ctx, nm + "_ret");
+                                    let rdecl = SmtDeclConst(rsym, rsort);
+                                    let (decls1, initPath) = addTypeRangeInvariants(ctx, rsym, retTy, Cons(rdecl, decls0), stAfterMut.stPath);
+                                    let initPathWithUf = match ufCallOpt {
+                                        Some(ufExpr) -> Cons("(= " + rsym + " " + ufExpr + ")", initPath),
+                                        None -> initPath,
+                                    };
+                                    let curCallSt = cell (stWithDeclsAndPath(stAfterMut, decls1, initPathWithUf));
 
-                            // 1-step definitional unfolding of pure helper body (domain-guarded by `callee.fsRequires`!)
-                            if (allowPureReflect && !listContainsStr(ctx.vcUnfoldStack, nm)) {
-                                let (s0, domOpt) = evalCalleeDomainGuard(@curCallSt);
-                                match domOpt {
-                                    None -> curCallSt <- s0,
-                                    Some(domG) -> {
-                                        let (stUnfRestored, unfOpt) = unfoldCalleeOnce(s0, domG);
-                                        curCallSt <- match unfOpt {
-                                            Some(bodyExpr) ->
-                                                if (isPureSmtIteType(ctx, retTy) || isStringType(retTy)) {
-                                                    stWithPath(stUnfRestored, guardImplies(domG, "(= " + rsym + " " + bodyExpr + ")"))
-                                                } else if (isModeledValueType(ctx, retTy, Nil)) {
-                                                    equateCompositeUnderGuard(ctx, stUnfRestored, domG, rsym, bodyExpr, retTy)
-                                                } else {
-                                                    stUnfRestored
-                                                },
-                                            None -> stUnfRestored,
+                                    // 1-step definitional unfolding of pure helper body (domain-guarded by `callee.fsRequires`!)
+                                    if (canUnfold) {
+                                        ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
+                                        let (s0, domOpt) = evalCalleeDomainGuard(@curCallSt);
+                                        match domOpt {
+                                            None -> curCallSt <- s0,
+                                            Some(domG) -> {
+                                                let (stUnfRestored, unfOpt) = unfoldCalleeOnce(s0, domG);
+                                                curCallSt <- match unfOpt {
+                                                    Some(bodyExpr) ->
+                                                        if (isPureSmtIteType(ctx, retTy) || isStringType(retTy)) {
+                                                            forEach(memoKey, key -> mapInsert(ctx.vcUnfoldMemo, key, rsym));
+                                                            stWithPath(stUnfRestored, guardImplies(domG, "(= " + rsym + " " + bodyExpr + ")"))
+                                                        } else if (isModeledValueType(ctx, retTy, Nil)) {
+                                                            equateCompositeUnderGuard(ctx, stUnfRestored, domG, rsym, bodyExpr, retTy)
+                                                        } else {
+                                                            stUnfRestored
+                                                        },
+                                                    None -> stUnfRestored,
+                                                }
+                                            },
                                         }
-                                    },
-                                }
-                            };
+                                    };
 
-                            // Assume callee `ensures` (with `vcOldState = Some(calleeSt)` for modular `old(...)`!)
-                            let ensList = if (hasMutAlias) Nil else callee.fsEnsures;
-                            (assumeCalleeEnsures(ctx, calleeSt, stAfterMut, @curCallSt, @calleeVars, ensList, SymModeled(rsym)), Some(rsym))
+                                    // Assume callee `ensures` (with `vcOldState = Some(calleeSt)` for modular `old(...)`!)
+                                    let ensList = if (hasMutAlias) Nil else callee.fsEnsures;
+                                    (assumeCalleeEnsures(ctx, calleeSt, stAfterMut, @curCallSt, @calleeVars, ensList, SymModeled(rsym)), Some(rsym))
+                                },
+                            }
                         },
                         None -> {
                             // Void or unmodeled return type: STILL assume callee `ensures`
@@ -2205,6 +2225,9 @@ def evalWhile(
 // Per-Function Verification Driver
 // ============================================================================
 def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
+    // Per proof, including re-verification. Bound both wide trees of distinct
+    // arguments and the host stack used by deeply nested optional reflection.
+    ctx.vcUnfoldFuel <- 1024;
     let decls = cell Nil;
     let vars = cell Nil;
     let cells = cell Nil;
@@ -2433,11 +2456,12 @@ pub def verifyCoreProgramWithScopes(
     let selectedUnseeded = listRev(@selectedUnseededRev);
 
     let adtMaps = buildAdtVerifyMaps(prog.coreAdtNames, prog.coreAdtReg);
-    let ambientMutFns = computeAmbientHeapEffectFns(prog, specs, callGraph);
+    let facts = analyzeCalls(prog, specs, callGraph);
 
     // Pre-verify termination (`decreases` + implicit safety, no `assume`) for recursive pure helpers
     // so only genuinely terminating recursive functions qualify for UF / 1-step definitional reflection!
     let assumeShadowedV = mapContains(prog.coreExterns, "assume") || mapContains(prog.coreFns, "assume");
+    let initiallyBlocked = blockedByRecursion(facts, _ -> false);
     let recCandOk: Map String Bool = mapNew();
     let preErr: Cell (Option String) = cell None;
     eachWhileNoErr(prog.coreFnNames, preErr, (gnm: String) -> {
@@ -2450,12 +2474,12 @@ pub def verifyCoreProgramWithScopes(
                     None -> false,
                 };
                 if (hasDec && hasNoFv && !hasAssm
-                    && fnIsInCycle(callGraph, gnm)
-                    && !mapContains(ambientMutFns, gnm)
-                    && isPureUnfoldableTerm(specs, prog.coreExterns, gsp.fsBody, [gnm])) {
+                    && mapContains(facts.recursive, gnm)
+                    && !mapContains(facts.ambient, gnm)
+                    && !mapContains(facts.noUnfold, gnm)) {
                     let preCtx = newVerifyCtx(
-                        prog, specs, adtMaps, callGraph, ambientMutFns,
-                        mapNew(), None, mapNew(), solverBin, timeoutMs, true, None
+                        prog, specs, adtMaps, callGraph, facts,
+                        mapNew(), None, initiallyBlocked, solverBin, timeoutMs, true, None
                     );
                     verifySingleFn(preCtx, gsp);
                     flushPendingObligations(preCtx);
@@ -2468,10 +2492,10 @@ pub def verifyCoreProgramWithScopes(
             None -> (),
         }
     });
-    let termProvedFns = filterSccTermProved(prog.coreFnNames, callGraph, recCandOk);
+    let blockedByCycle = blockedByRecursion(facts, nm -> mapContains(recCandOk, nm));
     let ctx = newVerifyCtx(
-        prog, specs, adtMaps, callGraph, ambientMutFns,
-        mapNew(), None, termProvedFns, solverBin, timeoutMs, checkImplicit, @preErr
+        prog, specs, adtMaps, callGraph, facts,
+        mapNew(), None, blockedByCycle, solverBin, timeoutMs, checkImplicit, @preErr
     );
 
     let userFns = listRev(@userFnsRev);
@@ -2672,42 +2696,34 @@ pub def computeVerifiedSafeFns(
     );
 
     let adtMaps = buildAdtVerifyMaps(prog.coreAdtNames, prog.coreAdtReg);
-    let ambientMutFns = computeAmbientHeapEffectFns(prog, specs, callGraph);
+    let facts = analyzeCalls(prog, specs, callGraph);
     let aliasRiskCallees: Map String Bool = mapNew();
     let provedMap: Map String Bool = mapNew();
-    let termProvedCell: Cell (Map String Bool) = cell (mapNew());
     let solverErr: Cell (Option String) = cell None;
-
     let isProved = (nm: String) -> match mapGet(provedMap, nm) { Some(true) -> true, _ -> false };
-
-    let refreshTermProved = () -> {
-        let candOk: Map String Bool = mapNew();
-        forEach(prog.coreFnNames, gnm -> {
-            match mapGet(specs, gnm) {
-                Some(gsp) -> {
-                    let hasDec = match gsp.fsDecreases { Some(_) -> true, None -> false };
-                    if (isProved(gnm) && hasDec && !mapContains(hasAssume, gnm) && fnIsInCycle(callGraph, gnm)) {
-                        mapInsert(candOk, gnm, true)
-                    }
-                },
-                None -> (),
-            }
-        });
-        termProvedCell <- filterSccTermProved(prog.coreFnNames, callGraph, candOk)
-    };
+    let terminationProved = (nm: String) ->
+        isProved(nm) && !mapContains(hasAssume, nm) && match mapGet(specs, nm) {
+            Some(sp) -> match sp.fsDecreases { Some(_) -> true, None -> false },
+            None -> false,
+        };
+    let blocked = cell (blockedByRecursion(facts, terminationProved));
 
     let runVerifyOne = (sp: FnSpec) -> {
         let ctx = newVerifyCtx(
-            prog, specs, adtMaps, callGraph, ambientMutFns,
-            aliasRiskCallees, Some(provedMap), @termProvedCell, solverBin, timeoutMs, true, None
+            prog, specs, adtMaps, callGraph, facts,
+            aliasRiskCallees, Some(provedMap), @blocked, solverBin, timeoutMs, true, None
         );
         verifySingleFn(ctx, sp);
         flushPendingObligations(ctx);
         match @ctx.vcSolverErr {
             Some(e) -> solverErr <- Some(e),
             None -> {
-                mapInsert(provedMap, sp.fsName, allResultsProved(@ctx.vcResultsRev));
-                refreshTermProved()
+                let wasProved = isProved(sp.fsName);
+                let proved = allResultsProved(@ctx.vcResultsRev);
+                mapInsert(provedMap, sp.fsName, proved);
+                if (wasProved != proved && mapContains(facts.recursive, sp.fsName)) {
+                    blocked <- blockedByRecursion(facts, terminationProved)
+                }
             },
         }
     };
@@ -2768,8 +2784,8 @@ pub def computeVerifiedSafeFns(
             // Upward closed call-graph fixed-point for functions with non-empty `requires`
             // OR implicit non-aliasing preconditions on mutable parameters (Iron Law 1 + V2 + W2)
             let aliasCtx = newVerifyCtx(
-                prog, specs, adtMaps, callGraph, ambientMutFns,
-                aliasRiskCallees, None, mapNew(), solverBin, 100, true, None
+                prog, specs, adtMaps, callGraph, facts,
+                aliasRiskCallees, None, @blocked, solverBin, 100, true, None
             );
             let fnHasImplicitAliasPrecond = (params: List VarDecl) -> {
                 let mutCnt = cell 0;

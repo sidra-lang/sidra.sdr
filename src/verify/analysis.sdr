@@ -3,6 +3,7 @@
 // Extracted from `verify.sdr`: contract/call-graph extraction, effect scanning,
 // ADT/composite modeling, aliasing/purity/termination checks, and scope matching.
 
+use call_graph.{reverseCalls, markCallers, recursiveFns}
 use std.control.{Foldable, Lookup, lookup, forEach, foldl, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen, listMap, listFilter}
@@ -77,7 +78,7 @@ use verify.solver.{
     EnsClause,
     FnSpec,
     SymState,
-    VerifyCtx,
+    VerifyCtx, CallFacts,
     assocSet,
     addUnique,
     sanitizeSmtIdent,
@@ -253,38 +254,6 @@ def termHasDirectAmbientEffect(t: TaggedTerm, specs: Map String FnSpec, externs:
     },
     _ -> anyChild(t, c -> termHasDirectAmbientEffect(c, specs, externs)),
 }
-pub def computeAmbientHeapEffectFns(
-    prog: CoreProgram,
-    specs: Map String FnSpec,
-    callGraph: Map String (List String)
-): Map String Bool = {
-    let ambient: Map String Bool = mapNew();
-    forEach(prog.coreFnNames, nm -> {
-        match mapGet(prog.coreFns, nm) {
-            Some(fd) -> {
-                let hasFvs = match fd.fnFvs { Nil -> false, _ -> true };
-                if (hasFvs || termHasDirectAmbientEffect(fd.fnBody, specs, prog.coreExterns)) {
-                    mapInsert(ambient, nm, true)
-                }
-            },
-            None -> (),
-        }
-    });
-    let changed = cell true;
-    while (@changed) {
-        changed <- false;
-        forEach(prog.coreFnNames, nm -> {
-            if (!mapContains(ambient, nm)) {
-                let callees = match mapGet(callGraph, nm) { Some(xs) -> xs, None -> Nil };
-                if (any(callees, calleeNm -> mapContains(ambient, calleeNm))) {
-                    mapInsert(ambient, nm, true);
-                    changed <- true
-                }
-            }
-        })
-    };
-    ambient
-}
 def recordMutArgLoc(
     args: List TaggedTerm,
     stVars: List (String, SmtSymKind),
@@ -318,7 +287,7 @@ pub def scanEffectsInTerm(
             recordMutArgLoc(args, stVars, modCells, hasOpaqueCall)
         } else if (!shadowed && nm == "arraySet") {
             recordMutArgLoc(args, stVars, modArrs, hasOpaqueCall)
-        } else if (mapContains(ctx.vcAmbientMutFns, nm) || (!mapContains(ctx.vcSpecs, nm) && !isKnownLocalOnlyIntrinsic(ctx.vcSpecs, ctx.vcExterns, nm))) {
+        } else if (mapContains(ctx.vcFacts.ambient, nm) || (!mapContains(ctx.vcSpecs, nm) && !isKnownLocalOnlyIntrinsic(ctx.vcSpecs, ctx.vcExterns, nm))) {
             hasOpaqueCall <- true
         } else if (shadowed || (nm != "cellGet" && nm != "cellNew" && nm != "$gs$cellGet" && nm != "$gs$cellNew" && nm != "arrayLen" && nm != "immArrayLen"
             && nm != "arrayGet" && nm != "immArrayGet" && nm != "arrayNew" && nm != "arrayNewZeroed"
@@ -925,12 +894,14 @@ pub def slotsMayAlias(sk1: String, sk2: String): Bool = {
         slotElemsCompatible(e1, e2)
     else false
 }
+// Scan one body only. User calls are edges, while reserved intrinsic
+// names follow the verifier's own builtin policy, even if shadowed.
+def followsSpec(specs: Map String FnSpec, nm: String): Bool =
+    !strStartsWith(nm, "__sdr_") && !strStartsWith(nm, "$gs$") && mapContains(specs, nm)
+
 def checkVerifyTermPure(
-    specs: Map String FnSpec,
-    externs: Map String ExternDef,
-    tm: TaggedTerm,
-    visited: List String,
-    strictUnfold: Bool
+    specs: Map String FnSpec, externs: Map String ExternDef, tm: TaggedTerm,
+    impure: Map String Bool, strictUnfold: Bool
 ): Bool = match tm.tnode {
     TmGlobalVar(_) if (strictUnfold) -> false,
     TmWhile(_, _) -> false,
@@ -938,52 +909,57 @@ def checkVerifyTermPure(
     TmApplyCls(_, _) -> false,
     TmApplyDir(vd, args) -> {
         let nm = vd.vname;
-        if (!all(args, a -> checkVerifyTermPure(specs, externs, a, visited, strictUnfold))) false
-        else if (mapContains(externs, nm)) false
-        else if (!strStartsWith(nm, "__sdr_") && !strStartsWith(nm, "$gs$") && mapContains(specs, nm)) {
-            if (listContainsStr(visited, nm)) true
-            else match mapGet(specs, nm) {
-                Some(sp) -> {
-                    let fvsOk = !strictUnfold || match sp.fsFvs { Nil -> true, _ -> false };
-                    fvsOk && checkVerifyTermPure(specs, externs, sp.fsBody, Cons(nm, visited), strictUnfold)
-                },
-                None -> false,
-            }
-        } else if (strictUnfold) {
-            isSideEffectFreeBuiltinIntrinsic(nm)
-        } else {
-            isSideEffectFreeBuiltinIntrinsic(nm) || (isFreestandingMode() && isPureRuntimeMathIntrinsic(nm))
-        }
+        !mapContains(externs, nm)
+        && (if (followsSpec(specs, nm)) !mapContains(impure, nm)
+            else isSideEffectFreeBuiltinIntrinsic(nm)
+                || (!strictUnfold && isFreestandingMode() && isPureRuntimeMathIntrinsic(nm)))
+        && all(args, a -> checkVerifyTermPure(specs, externs, a, impure, strictUnfold))
     },
-    _ -> !anyChild(tm, c -> !checkVerifyTermPure(specs, externs, c, visited, strictUnfold)),
+    _ -> !anyChild(tm, c -> !checkVerifyTermPure(specs, externs, c, impure, strictUnfold)),
 }
-pub def isSideEffectFreeVerifyTerm(specs: Map String FnSpec, externs: Map String ExternDef, tm: TaggedTerm, visited: List String): Bool =
-    checkVerifyTermPure(specs, externs, tm, visited, false)
 
-/// Strictly pure, assertion-free, loop-free expression safe for 1-step definitional unfolding
-/// (never contains `assert`, `assume`, `while`, closures, globals, or mutations).
-pub def isPureUnfoldableTerm(specs: Map String FnSpec, externs: Map String ExternDef, tm: TaggedTerm, visited: List String): Bool =
-    checkVerifyTermPure(specs, externs, tm, visited, true)
+pub def isSideEffectFreeVerifyTerm(ctx: VerifyCtx, tm: TaggedTerm): Bool =
+    checkVerifyTermPure(ctx.vcSpecs, ctx.vcExterns, tm, ctx.vcFacts.impure, false)
 
-/// True when `tm` reads `Cell` or `Array` contents (`cellGet`, `arrayGet`, `immArrayGet`, `arrayLen`, `immArrayLen`),
-/// so an uninterpreted function `(__uf_f args)` must NOT identify calls across heap states.
-pub def termReadsHeapContainer(specs: Map String FnSpec, externs: Map String ExternDef, tm: TaggedTerm, visited: List String): Bool = match tm.tnode {
-    TmWhile(_, _) -> false,
-    TmMakeCls(_, _, _) -> false,
-    TmApplyCls(_, _) -> false,
-    TmApplyDir(vd, args) -> {
-        let nm = vd.vname;
-        if (any(args, a -> termReadsHeapContainer(specs, externs, a, visited))) true
-        else if (!strStartsWith(nm, "__sdr_") && !strStartsWith(nm, "$gs$") && mapContains(specs, nm)) {
-            if (listContainsStr(visited, nm)) false
-            else match mapGet(specs, nm) {
-                Some(sp) -> termReadsHeapContainer(specs, externs, sp.fsBody, Cons(nm, visited)),
-                None -> true,
+def directlyReadsHeap(specs: Map String FnSpec, nm: String): Bool =
+    !followsSpec(specs, nm) && (nm == "cellGet" || nm == "$gs$cellGet" || nm == "arrayGet"
+        || nm == "immArrayGet" || nm == "arrayLen" || nm == "immArrayLen")
+
+pub def analyzeCalls(
+    prog: CoreProgram, specs: Map String FnSpec, calls: Map String (List String)
+): CallFacts = {
+    let callers = reverseCalls(calls);
+    let ambient = mapNew();
+    let impure = mapNew();
+    let noUnfold = mapNew();
+    let readsHeap = mapNew();
+    let specCalls = mapNew();
+    forEach(prog.coreFnNames, nm -> forEach(mapGet(specs, nm), (sp: FnSpec) -> {
+        let captured = match sp.fsFvs { Nil -> false, _ -> true };
+        // Ambient effects include contract markers as before.
+        forEach(mapGet(prog.coreFns, nm), (fd: FunDef) ->
+            if (captured || termHasDirectAmbientEffect(fd.fnBody, specs, prog.coreExterns)) {
+                mapInsert(ambient, nm, true)
             }
-        } else nm == "cellGet" || nm == "$gs$cellGet" || nm == "arrayGet" || nm == "immArrayGet" || nm == "arrayLen" || nm == "immArrayLen"
-    },
-    _ -> anyChild(tm, c -> termReadsHeapContainer(specs, externs, c, visited)),
+        );
+        if (!checkVerifyTermPure(specs, prog.coreExterns, sp.fsBody, impure, false)) mapInsert(impure, nm, true);
+        if (captured || !checkVerifyTermPure(specs, prog.coreExterns, sp.fsBody, noUnfold, true)) mapInsert(noUnfold, nm, true);
+        forEach(mapGet(calls, nm), callees -> {
+            if (any(callees, c -> directlyReadsHeap(specs, c))) mapInsert(readsHeap, nm, true);
+            mapInsert(specCalls, nm, listFilter(callees, c -> followsSpec(specs, c)))
+        })
+    }));
+    let specCallers = reverseCalls(specCalls);
+    markCallers(callers, ambient);
+    markCallers(specCallers, impure);
+    markCallers(specCallers, noUnfold);
+    markCallers(specCallers, readsHeap);
+    CallFacts {
+        callers: callers, recursive: recursiveFns(calls, callers), ambient: ambient,
+        impure: impure, noUnfold: noUnfold, readsHeap: readsHeap,
+    }
 }
+
 pub def smtQuantSortForType(ctx: VerifyCtx, ty: Type): Option SmtSort =
     match typeToSmtSort(ty) {
         Some(sr) -> match ty {
@@ -993,43 +969,6 @@ pub def smtQuantSortForType(ctx: VerifyCtx, ty: Type): Option SmtSort =
         None -> if (isPureSmtIteType(ctx, ty)) Some(SmtBv(32)) else None,
     }
 
-/// True iff `fnNm` participates in a non-empty call cycle (`fnNm ->+ fnNm`, 1 or more call edges).
-pub def fnIsInCycle(graph: Map String (List String), fnNm: String): Bool =
-    match mapGet(graph, fnNm) {
-        None -> false,
-        Some(nexts) -> any(nexts, nx -> canReachFn(graph, nx, fnNm)),
-    }
-
-/// True iff every recursive cycle reachable from `startFn` (0 or more steps) has proved termination (`vcTermProvedFns`).
-pub def isTerminatingForReflect(ctx: VerifyCtx, startFn: String): Bool = {
-    let visited: Map String Bool = mapNew();
-    let stack: Cell (List String) = cell ([startFn]);
-    let ok = cell true;
-    while (@ok && match @stack { Nil -> false, _ -> true }) {
-        match @stack {
-            Cons(cur, rest) -> {
-                stack <- rest;
-                if (!mapContains(visited, cur)) {
-                    mapInsert(visited, cur, true);
-                    if (fnIsInCycle(ctx.vcCallGraph, cur) && !mapContains(ctx.vcTermProvedFns, cur)) {
-                        ok <- false
-                    } else {
-                        match mapGet(ctx.vcCallGraph, cur) {
-                            Some(nexts) -> {
-                                forEach(nexts, nx -> {
-                                    if (!mapContains(visited, nx)) stack <- Cons(nx, @stack)
-                                })
-                            },
-                            None -> (),
-                        }
-                    }
-                }
-            },
-            Nil -> (),
-        }
-    };
-    @ok
-}
 pub def quantRangeGuard(ctx: VerifyCtx, qSym: String, ty: Type): Option String =
     match ty {
         TyCon("Char") -> Some("(bvult " + qSym + " #x00000100)"),
