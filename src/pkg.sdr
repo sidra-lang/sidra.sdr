@@ -23,7 +23,7 @@ use std.conc.{spawn, waitAll, numCpu, chanUnbounded, chanSend, chanRecv, chanClo
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use toml.{parse as tomlParse, stringify as tomlStringify}
 use sys.env.{getEnv, hostOs}
-use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, readFileBytes, writeFile, removeFile, renameFile, removeDirAll}
+use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, readFileBytes, writeFile, writeFileAtomic, removeFile, renameFile, removeDirAll}
 use sys.gc.{pin, unpin}
 use sys.io.{print as ioPrint, eprint as ioEprint}
 use sys.proc.{Exited, Signaled, Inherit, Null, command, cmdCwd, cmdEnv, cmdStdio, run as procRun, spawn as procSpawn, childWait}
@@ -1484,9 +1484,8 @@ def mergeLocalAppleBundleCfg(base: AppleBundleCfg, over: AppleBundleCfg): AppleB
     abCodesign: optStrOr(over.abCodesign, base.abCodesign),
 }
 
-def loadProjectManifestAndOverrides(projectDir: String): Result (Manifest, List DepDecl, List LockEntry) String = {
+def loadProjectManifestAndOverrides(projectDir: String, rawMf: String): Result (Manifest, List DepDecl) String = {
     let mfPath = pathJoin(projectDir, "sidra.toml");
-    let rawMf = readFile(mfPath)?;
     let mf0 = parseManifestTomlAt(mfPath, rawMf, pathBasename(absPath(projectDir)))?;
 
     let localMfPath = pathJoin(projectDir, "sidra.local.toml");
@@ -1515,16 +1514,7 @@ def loadProjectManifestAndOverrides(projectDir: String): Result (Manifest, List 
             (mergedMf, lmf.mfOverrides)
         } else (mf0, Nil);
 
-    let allOverrides = listAppend(localOverrides, mf.mfOverrides);
-
-    let lockPath = pathJoin(projectDir, "sidra.lock");
-    let locks =
-        if (fileExists(lockPath)) {
-            let rawLock = readFile(lockPath)?;
-            parseLockfileToml(rawLock)?
-        } else Nil;
-
-    Ok((mf, allOverrides, locks))
+    Ok((mf, listAppend(localOverrides, mf.mfOverrides)))
 }
 
 def normalizeLegacyRawFileSpec(rawSpec: String): Option (String, String) = {
@@ -1699,22 +1689,21 @@ def ensureParentDirExists(outPath: String): Result Void String = {
     else Ok(())
 }
 
-def syncLockFileIfNeeded(
-    writeLockFile: Bool,
-    localOverrideFileExists: Bool,
-    lockPath: String,
-    newLocks: List LockEntry
-): Result Void String =
-    if (!writeLockFile || localOverrideFileExists) Ok(())
-    else match newLocks {
-        Nil -> Ok(()),
+data LockEdit {
+    previous: Option String,
+    nextText: String,
+}
+
+def planLockEdit(projectDir: String, previous: Option String, newLocks: List LockEntry): Option LockEdit =
+    match newLocks {
+        Nil -> None,
+        _ if (fileExists(pathJoin(projectDir, "sidra.local.toml"))) -> None,
         _ -> {
-            let lockText = formatLockfileToml(newLocks);
-            let shouldWrite = match readFile(lockPath) {
-                Ok(existingText) -> existingText != lockText,
-                Err(_) -> true,
-            };
-            if (shouldWrite) writeFile(lockPath, lockText) else Ok(())
+            let content = formatLockfileToml(newLocks);
+            match previous {
+                Some(old) if (old == content) -> None,
+                _ -> Some(LockEdit { previous: previous, nextText: content }),
+            }
         },
     }
 
@@ -1723,19 +1712,36 @@ pub def resolveProjectGraph(
     refreshRemote: Bool,
     onlyUpdateAlias: Option String,
     writeLockFile: Bool
-): Result (Manifest, PkgSpec, List ResolvedPkg) String =
-    resolveProjectGraphWithExcl(projectDir, refreshRemote, onlyUpdateAlias, writeLockFile, None)
+): Result (Manifest, PkgSpec, List ResolvedPkg) String = {
+    let raw = readFile(pathJoin(projectDir, "sidra.toml"))?;
+    resolveManifestGraph(projectDir, raw, refreshRemote, onlyUpdateAlias, None, (previous, locks) ->
+        if (!writeLockFile) Ok(())
+        else match planLockEdit(projectDir, previous, locks) {
+            Some(lock) -> writeFileAtomic(pathJoin(projectDir, "sidra.lock"), lock.nextText),
+            None -> Ok(()),
+        }
+    )
+}
 
-def resolveProjectGraphWithExcl(
+// Resolve and materialize the entire graph before allowing any project writes.
+// The caller chooses whether to commit the lock alone or a manifest edit too.
+def resolveManifestGraph(
     projectDir: String,
+    rawManifest: String,
     refreshRemote: Bool,
     onlyUpdateAlias: Option String,
-    writeLockFile: Bool,
-    skipLegacyRootAlias: Option String
+    skipLegacyRootAlias: Option String,
+    commitFiles: (Option String, List LockEntry) -> Result Void String
 ): Result (Manifest, PkgSpec, List ResolvedPkg) String = {
     let _ = mvarTake(gPkgLastRawLocalPaths);
     mvarPut(gPkgLastRawLocalPaths, Nil);
-    let (rootMf, overrides, existingLocks) = loadProjectManifestAndOverrides(projectDir)?;
+    let (rootMf, overrides) = loadProjectManifestAndOverrides(projectDir, rawManifest)?;
+    let lockPath = pathJoin(projectDir, "sidra.lock");
+    let previous = if (fileExists(lockPath)) Some(readFile(lockPath)?) else None;
+    let existingLocks = match previous {
+        Some(raw) -> parseLockfileToml(raw)?,
+        None -> Nil,
+    };
 
     let nodesMap: Map String MvsNode = mapNew();
     let nodeOrderRev: Cell (List String) = cell Nil;
@@ -1980,11 +1986,6 @@ def resolveProjectGraphWithExcl(
         },
     })?;
 
-    let newLocks = listRev(@newLocksRev);
-    let lockPath = pathJoin(projectDir, "sidra.lock");
-    let localOverrideFileExists = fileExists(pathJoin(projectDir, "sidra.local.toml"));
-    syncLockFileIfNeeded(writeLockFile, localOverrideFileExists, lockPath, newLocks)?;
-
     let rootEdges = match mapGet(edgeBindings, "") {
         Some(es) -> translateEdges(es),
         None -> Nil,
@@ -1999,6 +2000,7 @@ def resolveProjectGraphWithExcl(
 
     let _ = mvarTake(gPkgLastRawLocalPaths);
     mvarPut(gPkgLastRawLocalPaths, listRev(@rawLocalDirsRev));
+    commitFiles(previous, listRev(@newLocksRev))?;
     Ok((rootMf, rootSpec, listRev(@resolvedRev)))
 }
 
@@ -2251,6 +2253,51 @@ def patchOrFallbackToml(rawToml: String, depKey: String, newLineOpt: Option Stri
         None -> tomlStringify(fallbackVal),
     }
 
+// The manifest is the commit point. If its atomic replacement fails, restore
+// the exact previous lock bytes (or remove the newly created lock).
+def commitManifestEdit(
+    projectDir: String,
+    original: String,
+    candidate: String,
+    edit: Option LockEdit
+): Result Void String = {
+    let mfPath = pathJoin(projectDir, "sidra.toml");
+    let lockPath = pathJoin(projectDir, "sidra.lock");
+    if (readFile(mfPath)? != original) Err("sidra.toml changed during dependency resolution")
+    else match edit {
+        None -> writeFileAtomic(mfPath, candidate),
+        Some(lock) -> {
+            writeFileAtomic(lockPath, lock.nextText)?;
+            match writeFileAtomic(mfPath, candidate) {
+                Ok(_) -> Ok(()),
+                Err(e) -> {
+                    let rollback = match lock.previous {
+                        Some(raw) -> writeFileAtomic(lockPath, raw),
+                        None -> removeFile(lockPath),
+                    };
+                    match rollback {
+                        Ok(_) -> Err(e),
+                        Err(re) -> Err(e + "; failed to restore sidra.lock: " + re),
+                    }
+                },
+            }
+        },
+    }
+}
+
+def resolveManifestEdit(
+    projectDir: String,
+    original: String,
+    candidate: String,
+    skipLegacyRootAlias: Option String
+): Result Int String = {
+    let (_, _, resolved) = resolveManifestGraph(
+        projectDir, candidate, false, None, skipLegacyRootAlias,
+        (previous, locks) -> commitManifestEdit(projectDir, original, candidate, planLockEdit(projectDir, previous, locks))
+    )?;
+    Ok(listLen(resolved))
+}
+
 pub def cmdAdd(args: List String): Result Void String = {
     let projDir = requireProjectRoot("no sidra.toml found in current or parent directories (run 'sidra init' first)")?;
 
@@ -2290,10 +2337,9 @@ pub def cmdAdd(args: List String): Result Void String = {
     let rootVal = tomlParse(rawToml)?;
     let updatedRoot = upsertDepInManifestVal(rootVal, depKey, depValObj)?;
     let depLine = formatSingleDepTomlLine(depKey, depValObj);
-    writeFile(mfPath, patchOrFallbackToml(rawToml, depKey, Some(depLine), updatedRoot))?;
-
-    let (_, _, resolved) = resolveProjectGraphWithExcl(projDir, false, None, true, Some(depKey))?;
-    printLn("Added '" + depKey + "' to sidra.toml (" + intToStr(listLen(resolved)) + " package(s) resolved)");
+    let candidate = patchOrFallbackToml(rawToml, depKey, Some(depLine), updatedRoot);
+    let count = resolveManifestEdit(projDir, rawToml, candidate, Some(depKey))?;
+    printLn("Added '" + depKey + "' to sidra.toml (" + intToStr(count) + " package(s) resolved)");
     Ok(())
 }
 
@@ -2555,8 +2601,8 @@ pub def cmdRemove(args: List String): Result Void String = {
                 ("deps", VObj(dfs)) -> ("deps", VObj(listFilter(dfs, e -> { let (k, _) = e; k != targetAlias }))),
                 _ -> pair,
             });
-            writeFile(mfPath, patchOrFallbackToml(rawToml, targetAlias, None, VObj(outFs)))?;
-            let _ = resolveProjectGraph(projDir, false, None, true)?;
+            let candidate = patchOrFallbackToml(rawToml, targetAlias, None, VObj(outFs));
+            let _ = resolveManifestEdit(projDir, rawToml, candidate, None)?;
             printLn("Removed '" + targetAlias + "' from sidra.toml");
             Ok(())
         },

@@ -1,0 +1,206 @@
+"""Cross-module visibility, source diagnostics and package edit regressions."""
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from test_lsp import LspClient
+
+
+SIDRA = str(Path(os.environ.get("SIDRA_BIN", "build/sidra2")).resolve())
+SEND = """def state = cell 1
+concept ReadG a {
+    def readG(x: a): Int
+}
+instance ReadG Int {
+    def readG(x: Int): Int = @state + x
+}
+def main(): Void = {
+    let _ = parTabulate(2, (x: Int) -> readG(x));
+    ()
+}
+"""
+
+
+class Project(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.app = self.root / "app"
+        self.src = self.app / "src"
+        self.src.mkdir(parents=True)
+        self.manifest = self.app / "sidra.toml"
+        self.manifest.write_bytes(b'# keep me\r\nname = "app"\r\nentry = "src/main.sdr"\r\n')
+        self.lock = self.app / "sidra.lock"
+        self.main = self.src / "main.sdr"
+
+    def cli(self, *args, status=0):
+        env = dict(os.environ, SIDRA_HOME=str(self.root / "home"),
+                   SIDRA_CACHE_DIR=str(self.root / "cache"), SIDRA_CACHE_STATS="1")
+        result = subprocess.run([SIDRA, *args], cwd=self.app, env=env,
+                                capture_output=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        return result
+
+    def test_reexports(self):
+        (self.src / "a.sdr").write_text("pub def onlyA(): Int = 11\n")
+        (self.src / "b.sdr").write_text("pub def onlyB(): Int = 22\n")
+        (self.src / "bridge.sdr").write_text("pub use facade.*\n")
+        facade = self.src / "facade.sdr"
+        for private, hidden in [("use a.onlyA", "onlyA"), ("use a.*", "onlyA"),
+                                ("use a.{onlyA as localA}", "localA")]:
+            for public, visible in [("pub use b.*", "onlyB"), ("pub use b.onlyB", "onlyB"),
+                                    ("pub use b.onlyB as shared", "shared")]:
+                with self.subTest(private=private, public=public):
+                    facade.write_text(f"{private}\n{public}\npub def local(): Int = {hidden}()\n")
+                    self.main.write_text(f"use bridge.{{local, {visible}}}\ndef main(): Int = local() + {visible}()\n")
+                    self.cli("check")
+                    self.main.write_text(f"use bridge.{hidden}\ndef main(): Int = {hidden}()\n")
+                    cold = self.cli("check", "--no-cache", status=1)
+                    self.assertIn(f"item '{hidden}' not found", cold.stderr)
+                    warm = self.cli("check", status=1)
+                    self.assertIn(cold.stderr.strip(), warm.stderr)
+
+    def test_reexport_target_survives_private_shadow(self):
+        (self.src / "a.sdr").write_text("pub def pick(): Int = 1\n")
+        (self.src / "b.sdr").write_text('pub def pick(): String = "b"\n')
+        self.main.write_text("use facade.pick\ndef main(): Int = pick()\n")
+        facade = self.src / "facade.sdr"
+        facade.write_text("pub use a.pick\nuse b.pick\n")
+        self.cli("check")
+        facade.write_text("pub use a.{pick}\nuse b.*\n")
+        self.assertIn("check=sdri_hit", self.cli("check").stderr)
+        self.cli("check", "--no-cache")
+
+    def test_removing_pub_invalidates_downstream_import(self):
+        (self.src / "a.sdr").write_text("pub def onlyA(): Int = 1\n")
+        (self.src / "b.sdr").write_text("pub def onlyB(): Int = 2\n")
+        facade = self.src / "facade.sdr"
+        facade.write_text("pub use a.onlyA\npub use b.*\n")
+        self.main.write_text("use facade.onlyA\ndef main(): Int = onlyA()\n")
+        self.cli("check")
+        facade.write_text("use a.onlyA\npub use b.*\n")
+        warm = self.cli("check", status=1)
+        cold = self.cli("check", "--no-cache", status=1)
+        self.assertIn("item 'onlyA' not found", cold.stderr)
+        self.assertIn(cold.stderr.strip(), warm.stderr)
+
+    def test_import_positions(self):
+        (self.src / "a.sdr").write_text("def secret(): Int = 1\n")
+        for clause, token in [("a.secret as hidden", "secret"), ("a.{secret}", "secret"),
+                              ("a.missing", "missing"), ("missing.*", "missing"),
+                              ("missing.{}", "missing")]:
+            with self.subTest(clause=clause):
+                self.main.write_text(f"// comment\n\nuse {clause}\ndef main(): Int = 1\n")
+                error = self.cli("check", status=1).stderr
+                self.assertIn(f"main.sdr:3:{5 + clause.index(token)}: error[import]", error)
+                self.assertIn("near:", error)
+                self.assertNotIn("at byte ", error)
+
+    def test_cli_lsp_spans(self):
+        for path, text, token, line, message in [
+            (self.main, "// comment\n\nuse std.str.{intToStr, missingSymbol}\n", "missingSymbol", 2, "not found"),
+            (self.main, SEND, "parTabulate(2, (x: Int) -> readG(x))", 8, "accesses non-Send global"),
+            (self.src / "dep.sdr", "\nuse std.str.{/* 🪐 */ absent as a}\n", "absent", 1, "not found"),
+        ]:
+            with self.subTest(token=token):
+                path.write_text(text, encoding="utf-8")
+                opened = text if path == self.main else "use dep.*\ndef main(): Int = 1\n"
+                self.main.write_text(opened, encoding="utf-8")
+                prefix = text.splitlines()[line].split(token)[0]
+                start = len(prefix.encode("utf-16-le")) // 2
+                col = len(prefix.encode("utf-8")) + 1
+                error = json.loads(self.cli("check", "--json", status=1).stdout)["error"]
+                self.assertIn(f"{path.name}:{line + 1}:{col}: error[", error)
+                self.assertIn(message, error)
+                self.assertIn("near:", error)
+                self.assertNotIn("at byte ", error)
+                client = LspClient(SIDRA, str(self.app), ["--stdio"])
+                try:
+                    client.request("initialize", {"rootUri": self.app.as_uri(), "capabilities": {}})
+                    client.notify("initialized", {})
+                    uri = self.main.as_uri()
+                    client.notify("textDocument/didOpen", {"textDocument": {
+                        "uri": uri, "version": 1, "languageId": "sidra", "text": opened}})
+                    client.sync()
+                    batches = client.diags_for(path.as_uri())
+                    self.assertTrue(batches, client.notifications)
+                    diag = next(d for d in batches[-1] if message in d["message"])
+                    self.assertEqual(diag["range"], {
+                        "start": {"line": line, "character": start},
+                        "end": {"line": line, "character": start + len(token)},
+                    })
+                finally:
+                    client.proc.terminate()
+                    client.proc.wait(timeout=5)
+                    for stream in (client.proc.stdin, client.proc.stdout, client.proc.stderr):
+                        stream.close()
+
+    def test_failed_add(self):
+        broken = self.root / "broken"
+        broken.mkdir()
+        (broken / "sidra.toml").write_text("name = [\n")
+        before = self.manifest.read_bytes()
+        for args in [("broken", "--path", "../broken"),
+                     ((self.root / "absent.git").as_uri(), "--rev", "deadbeef", "--as", "bad")]:
+            with self.subTest(args=args):
+                self.cli("add", *args, status=1)
+                self.assertEqual(self.manifest.read_bytes(), before)
+                self.assertFalse(self.lock.exists())
+                self.cli("fetch")
+
+    @unittest.skipUnless(sys.platform == "darwin", "uses a user-immutable manifest")
+    def test_lock_rollback_on_manifest_write_error(self):
+        dep = self.root / "dep"
+        dep.mkdir()
+        (dep / "sidra.toml").write_text('name = "dep"\n')
+        subprocess.run(["git", "init", "-q"], cwd=dep, check=True)
+        subprocess.run(["git", "add", "sidra.toml"], cwd=dep, check=True)
+        subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+                        "commit", "-qm", "init"], cwd=dep, check=True)
+        rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=dep, text=True).strip()
+        before = self.manifest.read_bytes()
+        for previous in [None, b"# existing lock\nversion = 2\n"]:
+            if previous is not None:
+                self.lock.write_bytes(previous)
+            os.chflags(self.manifest, stat.UF_IMMUTABLE)
+            try:
+                result = self.cli("add", dep.as_uri(), "--as", "dep", "--rev", rev, status=1)
+                self.assertIn("failed to atomically write file", result.stderr)
+            finally:
+                os.chflags(self.manifest, 0)
+            self.assertEqual(self.manifest.read_bytes(), before)
+            self.assertEqual(self.lock.read_bytes() if self.lock.exists() else None, previous)
+            self.cli("fetch")
+
+    def test_failed_replace_and_remove(self):
+        for name in ["good", "other"]:
+            dep = self.root / name
+            dep.mkdir()
+            (dep / "sidra.toml").write_text(f'name = "{name}"\n')
+            self.cli("add", name, "--path", "../" + name)
+        self.assertIn(b"# keep me", self.manifest.read_bytes())
+        self.lock.write_bytes(b"# keep this lock\n")
+        before = self.manifest.read_bytes(), self.lock.read_bytes()
+        broken = self.root / "broken"
+        broken.mkdir()
+        (broken / "sidra.toml").write_text("name = [\n")
+        self.cli("add", "good", "--path", "../broken", status=1)
+        self.assertEqual((self.manifest.read_bytes(), self.lock.read_bytes()), before)
+        self.cli("fetch")
+        (self.root / "other" / "sidra.toml").write_text("name = [\n")
+        for args in [("remove", "good"), ("update",)]:
+            with self.subTest(args=args):
+                self.cli(*args, status=1)
+                self.assertEqual((self.manifest.read_bytes(), self.lock.read_bytes()), before)
+
+
+if __name__ == "__main__":
+    SIDRA = str(Path(sys.argv.pop(1)).resolve())
+    unittest.main()

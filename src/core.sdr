@@ -21,6 +21,7 @@ use ast.{
     Plate, eachChild, anyChild, mapChildren
 }
 use infer.{AdtInfo, isConcreteTypeSend}
+use diag.formatSpanDiag
 pub use core.ir.{
     ClosureSpec,
     TaggedTerm,
@@ -211,47 +212,49 @@ pub def resolveClosureSpecArg(tm: TaggedTerm, closures: Map String ClosureSpec, 
 pub def listNthTerm(es: List TaggedTerm, idx: Int): Option TaggedTerm =
     lookup(es, idx)
 
+// Full and incremental checking differ only in how they follow global reads.
+// Report at the concurrency boundary, even when a callee came from a snapshot.
 def verifySinkClosureSpec(
-    cls: ClosureSpec,
-    fns: Map String FunDef,
-    globalTys: Map String Type,
-    adtReg: Map String AdtInfo
-): Result Void String =
-    match mapGet(fns, cls.clsEntry) {
+    callSpan: Span,
+    clsFn: FunDef,
+    adtReg: Map String AdtInfo,
+    findGlobal: (TaggedTerm, Map String Bool) -> Option (String, String)
+): Result Void String = {
+    tryForEach(clsFn.fnFvs, (fvd: VarDecl) -> {
+        let fvTy = schemeBody(fvd.vscm);
+        if (!isConcreteTypeSend(adtReg, fvTy)) {
+            Err(formatSpanDiag("type", callSpan, "Concurrent closure captures non-Send variable '" + fvd.vname + "' of type '" + typeToString(fvTy) + "'"))
+        } else Ok(())
+    })?;
+    let visited: Map String Bool = mapNew();
+    mapInsert(visited, clsFn.fnName, true);
+    match findGlobal(clsFn.fnBody, visited) {
+        Some((gn, gty)) -> Err(formatSpanDiag("type", callSpan, "Concurrent closure accesses non-Send global '" + gn + "' of type '" + gty + "'")),
         None -> Ok(()),
-        Some(clsFn) -> {
-            tryForEach(clsFn.fnFvs, (fvd: VarDecl) -> {
-                let fvTy = schemeBody(fvd.vscm);
-                if (!isConcreteTypeSend(adtReg, fvTy)) {
-                    Err("Concurrent closure captures non-Send variable '" + fvd.vname + "' of type '" + typeToString(fvTy) + "'")
-                } else Ok(())
-            })?;
-            let visited: Map String Bool = mapNew();
-            mapInsert(visited, cls.clsEntry, true);
-            match findNonSendGlobalInTerm(clsFn.fnBody, fns, globalTys, adtReg, visited) {
-                Some((gn, gty)) -> Err("Concurrent closure accesses non-Send global '" + gn + "' of type '" + typeToString(gty) + "'"),
-                None -> Ok(()),
-            }
-        },
     }
+}
 
-def verifyConcCallsWalk(
+pub def verifyConcCallsWalk(
     tm: TaggedTerm,
     closures: Map String ClosureSpec,
     aliases: Map String String,
     fns: Map String FunDef,
-    globalTys: Map String Type,
     adtReg: Map String AdtInfo,
-    errOut: Cell (Option String)
+    findGlobal: (TaggedTerm, Map String Bool) -> Option (String, String),
+    errOut: Cell (Option String),
+    needFallback: Cell Bool
 ): Bool =
-    if (anyChild(tm, c -> verifyConcCallsWalk(c, closures, aliases, fns, globalTys, adtReg, errOut))) true
+    if (anyChild(tm, c -> verifyConcCallsWalk(c, closures, aliases, fns, adtReg, findGlobal, errOut, needFallback))) true
     else match tm.tnode {
         TmApplyDir(vd, args) -> match intrinsicSendClosureArg(vd.vname) {
             Some(argIdx) -> match lookup(args, argIdx) {
                 Some(argTm) -> match resolveClosureSpecArg(argTm, closures, aliases) {
-                    Some(cls) -> match verifySinkClosureSpec(cls, fns, globalTys, adtReg) {
-                        Ok(_) -> false,
-                        Err(msg) -> { errOut <- Some(msg); true },
+                    Some(cls) -> match mapGet(fns, cls.clsEntry) {
+                        Some(fd) -> match verifySinkClosureSpec(tm.tspan, fd, adtReg, findGlobal) {
+                            Ok(_) -> @needFallback,
+                            Err(msg) -> { errOut <- Some(msg); true },
+                        },
+                        None -> false,
                     },
                     None -> false,
                 },
@@ -271,12 +274,18 @@ pub def verifyConcurrentClosures(
     let globalTys: Map String Type = mapNew();
     forEach(globals, (g: GlobalValDef) -> mapInsert(globalTys, g.gvName, g.gvTy));
     let errOut: Cell (Option String) = cell None;
+    let needFallback = cell false;
+    let findGlobal = (body: TaggedTerm, visited: Map String Bool) ->
+        match findNonSendGlobalInTerm(body, fns, globalTys, adtReg, visited) {
+            Some((name, ty)) -> Some((name, typeToString(ty))),
+            None -> None,
+        };
     let _ = any(fnNames, fnm -> match mapGet(fns, fnm) {
         Some(fd) -> {
             let closures: Map String ClosureSpec = mapNew();
             let aliases: Map String String = mapNew();
             collectLocalClosuresInTerm(fd.fnBody, closures, aliases);
-            verifyConcCallsWalk(fd.fnBody, closures, aliases, fns, globalTys, adtReg, errOut)
+            verifyConcCallsWalk(fd.fnBody, closures, aliases, fns, adtReg, findGlobal, errOut, needFallback)
         },
         None -> false,
     });

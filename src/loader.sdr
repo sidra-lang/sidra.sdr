@@ -47,7 +47,7 @@ use ast.{
 use parser.{parseFileModuleInFile, parseFileModuleInFileMulti, parseFileModuleInFileMultiRaw, formatRawParseFailure, RawParseFailure, defContainsTry, desugarTryInDef}
 use builtins.isFreestandingMode
 use infer.{preludePrimSpecs, runtimePrimSpecs}
-use diag.{diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitWarn, diagGetFile, formatSpanWarnHint, diagSetErrors, diagTakeErrors, diagResolveErrors, diagFormatErrorList}
+use diag.{diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitWarn, diagGetFile, formatSpanDiag, formatSpanWarnHint, diagSetErrors, diagTakeErrors, diagResolveErrors, diagFormatErrorList}
 use stdlib_bundle.builtinModuleSource
 
 pub data PkgSpec {
@@ -548,8 +548,8 @@ def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
     forEach(m.imports, entry -> {
         let (_, u) = entry;
         match u {
-            UseMulti(p, _) -> pushCand(p),
-            UseGlob(p, _) -> pushCand(p),
+            UseMulti(p, _, _) -> pushCand(p),
+            UseGlob(p, _, _) -> pushCand(p),
             UseSingle(p, _) -> {
                 if (listLen(p) >= 2) pushCand(listInit(p));
                 pushCand(p)
@@ -1139,6 +1139,16 @@ def isDepModSuppressed(curModOwner: String, spOpt: Option Span): Bool =
         None -> false,
     }
 
+// Keep each resolved item tied to its own use statement. Local shadowing
+// must never change which target an earlier public import re-exports.
+data ImportBinding {
+    localName: String,
+    targetName: String,
+    viaAlias: Bool,
+    visibility: Visibility,
+    origin: UseItem,
+}
+
 def resolveModuleImports(
     imports: List (Visibility, UseItem),
     curPkg: PkgSpec,
@@ -1147,9 +1157,19 @@ def resolveModuleImports(
     cache: Map String LoadedMod,
     legacyLibRoots: Map String Bool,
     avail: Map String NameInfo,
-    allExportKeys: Vec String
-): Result (List (String, String, Bool), List (String, String)) String = {
-    let mappingsRev: Cell (List (String, String, Bool)) = cell Nil;
+    allExportKeys: Vec String,
+    symIntern: Map String String,
+    onExport: (String, NameInfo) -> Void
+): Result (List ImportBinding, List (String, String)) String = {
+    let mappingsRev: Cell (List ImportBinding) = cell Nil;
+    let bind = (vis: Visibility, u: UseItem, name: String, info: NameInfo, aliased: Bool) ->
+        mappingsRev <- Cons(ImportBinding {
+            localName: name,
+            targetName: internLoaderStr(symIntern, info.qualifiedName),
+            viaAlias: aliased || info.viaExplicitAlias,
+            visibility: vis,
+            origin: u,
+        }, @mappingsRev);
     let modAliasesRev: Cell (List (String, String)) = cell Nil;
     let warnedMods: Map String Bool = mapNew();
     let maybeWarnDepMod = (modKey: String, spOpt: Option Span) -> {
@@ -1171,7 +1191,7 @@ def resolveModuleImports(
         }
     };
 
-    let resolveSingleOrAlias = (path: List String, localName: String, forceViaAlias: Bool, sp: Span) -> {
+    let resolveSingleOrAlias = (vis: Visibility, u: UseItem, path: List String, localName: String, forceViaAlias: Bool, sp: Span) -> {
         let modSegs = listInit(path);
         let itemName = listLastOr(path, "");
         let modStr = strJoin(modSegs, ".");
@@ -1182,30 +1202,29 @@ def resolveModuleImports(
                         Some(canonMod) -> maybeWarnDepMod(canonMod, Some(sp)),
                         None -> (),
                     };
-                    let viaAl = forceViaAlias || info.viaExplicitAlias;
-                    mappingsRev <- Cons((localName, info.qualifiedName, viaAl), @mappingsRev);
+                    bind(vis, u, localName, info, forceViaAlias);
                     Ok(())
-                } else Err("cannot import private item '" + itemName + "' from module '" + modStr + "'"),
+                } else Err(formatSpanDiag("import", sp, "cannot import private item '" + itemName + "' from module '" + modStr + "'")),
             None -> match translateModSegsForPkg(curPkg, curMod, path, cache, legacyLibRoots) {
                 Some(canonMod) -> {
                     maybeWarnDepMod(canonMod, Some(sp));
                     modAliasesRev <- Cons((localName, canonMod), @modAliasesRev);
                     Ok(())
                 },
-                None -> Err("item '" + itemName + "' not found in module '" + modStr + "'"),
+                None -> Err(formatSpanDiag("import", sp, "item '" + itemName + "' not found in module '" + modStr + "'")),
             },
         }
     };
 
     tryForEach(imports, entry -> {
-        let (_, u) = entry;
+        let (vis, u) = entry;
         match u {
-            UseSingle(path, sp) -> resolveSingleOrAlias(path, listLastOr(path, ""), false, sp),
-            UseAlias(path, alias, sp) -> resolveSingleOrAlias(path, alias, true, sp),
-            UseMulti(basePath, specs) -> {
+            UseSingle(path, sp) -> resolveSingleOrAlias(vis, u, path, listLastOr(path, ""), false, sp),
+            UseAlias(path, alias, sp) -> resolveSingleOrAlias(vis, u, path, alias, true, sp),
+            UseMulti(basePath, specs, baseSp) -> {
                 let baseStr = strJoin(basePath, ".");
                 match translateModSegsForPkg(curPkg, curMod, basePath, cache, legacyLibRoots) {
-                    None -> Err("module '" + baseStr + "' not found or not declared in [deps]"),
+                    None -> Err(formatSpanDiag("import", baseSp, "module '" + baseStr + "' not found or not declared in [deps]")),
                     Some(canonBase) -> {
                         let firstSp = match specs { Cons(s0, _) -> Some(s0.origSpan), Nil -> None };
                         maybeWarnDepMod(canonBase, firstSp);
@@ -1214,20 +1233,19 @@ def resolveModuleImports(
                             match mapGet(avail, fullKey) {
                                 Some(info) ->
                                     if (info.isPublic || info.definedInMod == curMod) {
-                                        let viaAl = match sp.alias { Some(_) -> true, None -> info.viaExplicitAlias };
-                                        mappingsRev <- Cons((useSpecLocalName(sp), info.qualifiedName, viaAl), @mappingsRev);
+                                        bind(vis, u, useSpecLocalName(sp), info, match sp.alias { Some(_) -> true, None -> false });
                                         Ok(())
-                                    } else Err("cannot import private item '" + sp.orig + "' from module '" + baseStr + "'"),
-                                None -> Err("item '" + sp.orig + "' not found in module '" + baseStr + "'"),
+                                    } else Err(formatSpanDiag("import", sp.origSpan, "cannot import private item '" + sp.orig + "' from module '" + baseStr + "'")),
+                                None -> Err(formatSpanDiag("import", sp.origSpan, "item '" + sp.orig + "' not found in module '" + baseStr + "'")),
                             }
                         })
                     },
                 }
             },
-            UseGlob(basePath, starSp) -> {
+            UseGlob(basePath, starSp, baseSp) -> {
                 let baseStr = strJoin(basePath, ".");
                 match translateModSegsForPkg(curPkg, curMod, basePath, cache, legacyLibRoots) {
-                    None -> Err("module '" + baseStr + "' not found or not declared in [deps]"),
+                    None -> Err(formatSpanDiag("import", baseSp, "module '" + baseStr + "' not found or not declared in [deps]")),
                     Some(canonBase) -> {
                         maybeWarnDepMod(canonBase, Some(starSp));
                         let pref = if (canonBase == "") "" else canonBase + ".";
@@ -1236,7 +1254,7 @@ def resolveModuleImports(
                                 if (listLen(strSplitChar(k, '.')) == 1) {
                                     match mapGet(avail, k) {
                                         Some(info) if (info.isPublic && info.definedInMod == "") ->
-                                            mappingsRev <- Cons((k, info.qualifiedName, info.viaExplicitAlias), @mappingsRev),
+                                            bind(vis, u, k, info, false),
                                         _ -> (),
                                     }
                                 }
@@ -1245,7 +1263,7 @@ def resolveModuleImports(
                                 if (rem != "" && listLen(strSplitChar(rem, '.')) == 1) {
                                     match mapGet(avail, k) {
                                         Some(info) if (info.isPublic) ->
-                                            mappingsRev <- Cons((rem, info.qualifiedName, info.viaExplicitAlias), @mappingsRev),
+                                            bind(vis, u, rem, info, false),
                                         _ -> (),
                                     }
                                 }
@@ -1257,7 +1275,38 @@ def resolveModuleImports(
             },
         }
     })?;
-    Ok((listRev(@mappingsRev), listRev(@modAliasesRev)))
+    // Publish only after resolving every import against the original scope.
+    // Globs fill gaps, while explicit re-exports name their exact target.
+    let bindings = listRev(@mappingsRev);
+    forEach(bindings, (b: ImportBinding) -> if (isPublicVis(b.visibility)) {
+        let key = joinKeyPrefix(curMod, b.localName);
+        let glob = match b.origin { UseGlob(_, _, _) -> true, _ -> false };
+        if (!glob || !mapContains(avail, key)) {
+            onExport(key, NameInfo {
+                qualifiedName: b.targetName, isPublic: true,
+                definedInMod: curMod, viaExplicitAlias: b.viaAlias,
+            })
+        }
+    });
+    Ok((bindings, listRev(@modAliasesRev)))
+}
+
+def bindLocalImports(
+    bindings: List ImportBinding,
+    modAliases: List (String, String),
+    valMap: Map String String,
+    tyMap: Map String String,
+    ctorMap: Map String String,
+    modAliasMap: Map String String
+): Void = {
+    forEach(modAliases, ((al, cm)) -> mapInsert(modAliasMap, al, cm));
+    forEach(bindings, (b: ImportBinding) -> {
+        mapInsert(valMap, b.localName, b.targetName);
+        if (strLen(b.localName) > 0 && isUpperByte(strByteAt(b.localName, 0))) {
+            mapInsert(tyMap, b.localName, b.targetName);
+            mapInsert(ctorMap, b.localName, b.targetName)
+        }
+    })
 }
 
 data ModRewriteCtx {
@@ -1464,7 +1513,7 @@ def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
                                 let (mkSp, mkName) = vecGetOr(segVec, mk, (f.pos, fname));
                                 if (!info.isPublic && info.definedInMod != ctx.curPrefix) {
                                     ctx.errors <- listAppend(@ctx.errors, [
-                                        "cannot access private item '" + mkName + "' from module '" + info.definedInMod + "'"
+                                        formatSpanDiag("import", mkSp, "cannot access private item '" + mkName + "' from module '" + info.definedInMod + "'")
                                     ])
                                 };
                                 let rebuilt = cell (mkForm(mkSp, ExVar(info.qualifiedName)));
@@ -1479,7 +1528,7 @@ def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
                             None -> match resolveChainModKeyInMod(ctx, root, segVec, totalSegs - 1, f.pos) {
                                 Some(modCand) -> {
                                     ctx.errors <- listAppend(@ctx.errors, [
-                                        "item '" + fname + "' not found in module '" + modCand + "'"
+                                        formatSpanDiag("import", f.pos, "item '" + fname + "' not found in module '" + modCand + "'")
                                     ]);
                                     Some(ExVar(fname))
                                 },
@@ -1941,59 +1990,17 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                 Some(p) -> p,
                 None -> fallbackRoot,
             };
-            let (impPairs, modAliasPairs) = resolveModuleImports(m.imports, curPkg, m.pkgOwner, pref, cache, legacyLibRoots, avail, allExportKeys)?;
-            let imapLookup: Map String (String, Bool) = mapNew();
-            forEach(impPairs, entry -> { let (ln, qn, viaAl) = entry; mapInsert(imapLookup, ln, (internLoaderStr(symIntern, qn), viaAl)) });
-
-            forEach(m.imports, entry -> match entry {
-                (VisPublic, u) -> match u {
-                    UseSingle(p, _) -> {
-                        let nm = listLastOr(p, "");
-                        match mapGet(imapLookup, nm) {
-                            Some((tq, viaAl)) -> registerExport(avail, allExportKeys, joinKeyPrefix(pref, nm), NameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: viaAl }),
-                            None -> (),
-                        }
-                    },
-                    UseAlias(_, al, _) -> match mapGet(imapLookup, al) {
-                        Some((tq, _)) -> registerExport(avail, allExportKeys, joinKeyPrefix(pref, al), NameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: true }),
-                        None -> (),
-                    },
-                    UseMulti(_, sps) -> forEach(sps, (sp: UseSpec) -> {
-                        let ln = useSpecLocalName(sp);
-                        match mapGet(imapLookup, ln) {
-                            Some((tq, viaAl)) -> {
-                                let expViaAl = match sp.alias { Some(_) -> true, None -> viaAl };
-                                registerExport(avail, allExportKeys, joinKeyPrefix(pref, ln), NameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: expViaAl })
-                            },
-                            None -> (),
-                        }
-                    }),
-                    UseGlob(_, _) -> forEach(impPairs, ip -> {
-                        let (ln, tq, viaAl) = ip;
-                        let ek = joinKeyPrefix(pref, ln);
-                        if (!mapContains(avail, ek)) {
-                            registerExport(avail, allExportKeys, ek, NameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: viaAl })
-                        }
-                    }),
-                },
-                _ -> (),
-            });
+            let (bindings, modAliasPairs) = resolveModuleImports(
+                m.imports, curPkg, m.pkgOwner, pref, cache, legacyLibRoots, avail, allExportKeys,
+                symIntern, (ek, ni) -> registerExport(avail, allExportKeys, ek, ni)
+            )?;
 
             let valMap: Map String String = mapNew();
             let tyMap: Map String String = mapNew();
             let ctorMap: Map String String = mapNew();
             let modAliasMap: Map String String = mapNew();
 
-            forEach(modAliasPairs, entry -> { let (al, cm) = entry; mapInsert(modAliasMap, al, cm) });
-            forEach(impPairs, entry -> {
-                let (ln, qn0, _) = entry;
-                let qn = internLoaderStr(symIntern, qn0);
-                mapInsert(valMap, ln, qn);
-                if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
-                    mapInsert(tyMap, ln, qn);
-                    mapInsert(ctorMap, ln, qn)
-                }
-            });
+            bindLocalImports(bindings, modAliasPairs, valMap, tyMap, ctorMap, modAliasMap);
             forEach(mapGet(modOwnVals, mk), ovs -> forEach(ovs, entry -> { let (k, v) = entry; mapInsert(valMap, k, internLoaderStr(symIntern, v)) }));
             forEach(mapGet(modOwnTys, mk), ots -> forEach(ots, entry -> { let (k, v) = entry; mapInsert(tyMap, k, internLoaderStr(symIntern, v)) }));
             forEach(mapGet(modOwnCtors, mk), ocs -> forEach(ocs, entry -> { let (k, v) = entry; mapInsert(ctorMap, k, internLoaderStr(symIntern, v)) }));
@@ -2071,12 +2078,12 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                     _ -> (),
                 }
             });
-            forEach(impPairs, entry -> {
-                let (ln, qn, _) = entry;
+            forEach(bindings, entry -> {
+                let ln = entry.localName;
                 if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
                     let k = resolveTryAliasKind(ln, localAliasHead, tyMap, modAliasMap, aliasBodies, Nil);
                     recordTryTypeName(k, ln);
-                    recordTryTypeName(k, qn)
+                    recordTryTypeName(k, entry.targetName)
                 }
             });
             forEach(mapKeys(aliasBodies), ak -> {
@@ -2132,7 +2139,7 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
 
             match @errsCell {
                 Nil -> Ok(()),
-                es -> Err(strJoin(es, "\n")),
+                es -> { diagSetErrors(es); Err(diagFormatErrorList(es)) },
             }
         },
     }) {
@@ -2335,44 +2342,11 @@ pub def qualifyDirtyModuleWithSdriEx(
                     regDirtyExp
                 );
 
-                let (impPairs, modAliasPairs) = resolveModuleImports(imps, curPkg, pkgOwner, pref, cache, legacyLibRoots, avail, allExportKeys)?;
                 let symIntern: Map String String = mapWithCapacity(512);
-                let imapLookup: Map String (String, Bool) = mapNew();
-                forEach(impPairs, entry -> { let (ln, qn, viaAl) = entry; mapInsert(imapLookup, ln, (internLoaderStr(symIntern, qn), viaAl)) });
-
-                forEach(imps, entry -> match entry {
-                    (VisPublic, u) -> match u {
-                        UseSingle(p, _) -> {
-                            let nm = listLastOr(p, "");
-                            match mapGet(imapLookup, nm) {
-                                Some((tq, viaAl)) -> regDirtyExp(joinKeyPrefix(pref, nm), NameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: viaAl }),
-                                None -> (),
-                            }
-                        },
-                        UseAlias(_, al, _) -> match mapGet(imapLookup, al) {
-                            Some((tq, _)) -> regDirtyExp(joinKeyPrefix(pref, al), NameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: true }),
-                            None -> (),
-                        },
-                        UseMulti(_, sps) -> forEach(sps, (sp: UseSpec) -> {
-                            let ln = useSpecLocalName(sp);
-                            match mapGet(imapLookup, ln) {
-                                Some((tq, viaAl)) -> {
-                                    let expViaAl = match sp.alias { Some(_) -> true, None -> viaAl };
-                                    regDirtyExp(joinKeyPrefix(pref, ln), NameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: expViaAl })
-                                },
-                                None -> (),
-                            }
-                        }),
-                        UseGlob(_, _) -> forEach(impPairs, ip -> {
-                            let (ln, tq, viaAl) = ip;
-                            let ek = joinKeyPrefix(pref, ln);
-                            if (!mapContains(avail, ek)) {
-                                regDirtyExp(ek, NameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: viaAl })
-                            }
-                        }),
-                    },
-                    _ -> (),
-                });
+                let (bindings, modAliasPairs) = resolveModuleImports(
+                    imps, curPkg, pkgOwner, pref, cache, legacyLibRoots, avail, allExportKeys,
+                    symIntern, regDirtyExp
+                )?;
 
                 // Verify that the module's PUBLIC export set is unchanged (private helpers may be added/removed freely!).
                 let expPubMap: Map String (String, Bool) = mapNew();
@@ -2429,16 +2403,7 @@ pub def qualifyDirtyModuleWithSdriEx(
                         let tyMap: Map String String = mapNew();
                         let ctorMap: Map String String = mapNew();
                         let modAliasMap: Map String String = mapNew();
-                        forEach(modAliasPairs, entry -> { let (al, cm) = entry; mapInsert(modAliasMap, al, cm) });
-                        forEach(impPairs, entry -> {
-                            let (ln, qn0, _) = entry;
-                            let qn = internLoaderStr(symIntern, qn0);
-                            mapInsert(valMap, ln, qn);
-                            if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
-                                mapInsert(tyMap, ln, qn);
-                                mapInsert(ctorMap, ln, qn)
-                            }
-                        });
+                        bindLocalImports(bindings, modAliasPairs, valMap, tyMap, ctorMap, modAliasMap);
                         forEach(listRev(@ownVRev), entry -> { let (k, v) = entry; mapInsert(valMap, k, internLoaderStr(symIntern, v)) });
                         forEach(listRev(@ownTRev), entry -> { let (k, v) = entry; mapInsert(tyMap, k, internLoaderStr(symIntern, v)) });
                         forEach(listRev(@ownCRev), entry -> { let (k, v) = entry; mapInsert(ctorMap, k, internLoaderStr(symIntern, v)) });
@@ -2513,12 +2478,12 @@ pub def qualifyDirtyModuleWithSdriEx(
                                 _ -> (),
                             }
                         });
-                        forEach(impPairs, entry -> {
-                            let (ln, qn, _) = entry;
+                        forEach(bindings, entry -> {
+                            let ln = entry.localName;
                             if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
                                 let k = resolveTryAliasKind(ln, localAliasHead, tyMap, modAliasMap, aliasBodies, Nil);
                                 recordTryTypeName(k, ln);
-                                recordTryTypeName(k, qn)
+                                recordTryTypeName(k, entry.targetName)
                             }
                         });
                         forEach(mapKeys(aliasBodies), ak -> {
@@ -2578,7 +2543,7 @@ pub def qualifyDirtyModuleWithSdriEx(
                         });
                         match @errsCell {
                             Nil -> Ok((fid, listRev(@outRev), listRev(@newModExpsRev))),
-                            es -> Err(strJoin(es, "\n")),
+                            es -> { diagSetErrors(es); Err(diagFormatErrorList(es)) },
                         }
                     }
                 }
