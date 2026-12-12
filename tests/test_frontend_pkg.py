@@ -249,6 +249,38 @@ class Project(unittest.TestCase):
                 self.assertEqual(subprocess.check_output([exe], text=True, timeout=10).strip(), expected)
                 self.assertIn(expected, self.cli("test", "--runtime", runtime).stdout.splitlines())
 
+    def test_cycle_short_import_in_package_directory(self):
+        self.cycle()
+        nested = self.src / "app"
+        nested.mkdir()
+        (nested / "model.sdr").write_text("pub def number(): Int = 42\n")
+        lib = self.root / "lib" / "src" / "lib.sdr"
+        lib.parent.mkdir()
+        tests = self.app / "tests"
+        tests.mkdir()
+        program = ("use model.number\nuse lib.read\nuse std.str.intToStr\n"
+                   "def main(): Void = printLn(intToStr(number() + read()))\n")
+        self.main.write_text(program)
+        (tests / "run.sdr").write_text(program)
+        runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
+        exe = self.app / ("out.exe" if os.name == "nt" else "out")
+
+        # Loading the library module through another package must be optional.
+        for phase, extra in [("alone", ""), ("also_imported", "use app.model.number\n"),
+                             ("alone_again", "")]:
+            with self.subTest(phase=phase):
+                lib.write_text(extra + "pub def read(): Int = 0\n")
+                self.cli("check")
+                self.cli("check", "--no-cache")
+                self.cli("build", "--runtime", runtime, "-o", str(exe))
+                self.assertEqual(subprocess.check_output([exe], text=True, timeout=10).strip(), "42")
+                self.assertIn("42", self.cli("test", "--runtime", runtime).stdout.splitlines())
+
+        # The short name can still be shadowed by a distinct test helper.
+        (tests / "model.sdr").write_text("pub def number(): Int = 9\ndef main(): Void = ()\n")
+        lib.write_text("use app.model.number\npub def read(): Int = number()\n")
+        self.assertIn("51", self.cli("test", "--runtime", runtime).stdout.splitlines())
+
     def test_cycle_shared_global(self):
         self.check_shared_model(
             "def n = cell 0\npub def inc(): Int = { n <- @n + 1; @n }\n",
