@@ -4116,7 +4116,52 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
         assert local["proved"] == 1 and local["ok"], local
         if os.name == "posix":
             assert capture.stat().st_size < 32768, capture.stat().st_size
-        print("PASS [shared_calls]: bounded body and contract expansion, scoped argument sharing")
+
+        # Below and above the 4096-byte scalar sharing threshold, both
+        # decreases checks must retain their own definitions and heap reads.
+        for terms in (2, 240):
+            padding = " + 0" * terms
+            for step in (1, 0):
+                loop = verify("verified def down(): Int = {\n"
+                              "    let i = cell 4;\n"
+                              "    while (@i > 0) invariant @i >= 0\n"
+                              f"        decreases @i{padding}\n"
+                              f"    {{ i <- @i - {step} }}; @i\n}}")
+                assert [(o["kind"], o["status"]) for o in loop["obligations"]] == [
+                    ("invariant_init", "proved"), ("decreases", "proved"),
+                    ("decreases", "proved" if step else "failed"), ("invariant_preserve", "proved"),
+                ], loop
+
+        # A measure helper can allocate a return symbol even for a small
+        # term. Passing a cell to it must not havoc that cell in the body.
+        helper = verify("def measure(x: Int, c: Cell Int): Int\n"
+                        "    ensures r -> r == x\n= x\n"
+                        "verified def down(): Int = {\n"
+                        "    let i = cell 4;\n"
+                        "    while (@i > 0) invariant @i >= 0 decreases measure(@i, i)\n"
+                        "    { assert(@i > 0); i <- @i - 1 }; @i\n}")
+        assert helper["ok"] and helper["proved"] == 5, helper
+
+        # A guard may name a large subexpression too. Its definition is
+        # needed both when the guard fails and when the match result merges.
+        padding = " + 0" * 240
+        for fallback in (0, 2):
+            guarded = verify("verified def select(x: Int): Int\n"
+                             "    ensures r -> r == (if (x > 0) 1 else 0)\n"
+                             f"= match x {{ _ if (x{padding} > 0) -> 1, "
+                             f"_ -> {{ assert(x <= 0); {fallback} }} }}")
+            assert [(o["kind"], o["status"]) for o in guarded["obligations"]] == [
+                ("assert", "proved"), ("ensures", "proved" if fallback == 0 else "failed"),
+            ], guarded
+        # An unevaluated guard must not discharge an unrelated VC, even
+        # after an unconditional arm or when its own pattern does not match.
+        for arms in ("_ -> 1, _ if ({ assume(false); true }) -> 0, _ -> 0",
+                     "0 -> 1, _ if ({ assume(false); true }) -> 0, _ -> 0",
+                     "0 if ({ assume(false); true }) -> 0, _ -> 1"):
+            skipped = verify("verified def select(x: Int): Int\n    ensures r -> r != 1\n"
+                             f"= match x {{ {arms} }}")
+            assert skipped["failed"] == 1 and skipped["unknown"] == 0, skipped
+        print("PASS [shared_calls]: bounded expansion, scoped sharing, loop measures and match guards")
 
 
 def main() -> int:
