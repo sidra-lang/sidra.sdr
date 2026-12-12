@@ -12,7 +12,7 @@ cat > "$TMP_DIR/adversarial.sdr" << 'EOF'
 use std.control.{Foldable, forEach, foldl, any, all}
 use std.list.{listMap, listFilter, listLen, listRev}
 use std.vec.{Vec, vecNew, vecPush, vecSet, vecLen, vecGetOr, vecToList}
-use std.map.{Map, mapNew, mapInsert, mapRemove, mapClear, mapLen, mapKeys}
+use std.map.{Map, mapNew, mapInsert, mapRemove, mapClear, mapLen, mapKeys, mapValues, mapEntries}
 use std.str.intToStr
 
 // Local shadowing of `listMap` / `forEach` must NOT be confused with `std.list.listMap` / `std.control.forEach`
@@ -221,11 +221,46 @@ def testMapClearAndMutualRec(): String = {
         + ":" + intToStr(@seenA) + ":" + intToStr(@seenB)
 }
 
+def testMapTraversal(): String = {
+    let m: Map Int Int = mapNew();
+    let i = cell 0;
+    while (@i < 100) {
+        mapInsert(m, @i, 2 * @i);
+        i <- @i + 1
+    };
+    let _ = mapRemove(m, 17);
+    let _ = mapRemove(m, 63);
+    mapInsert(m, 17, 500);
+    let keys = mapKeys(m);
+    let first = vecGetOr(keys, 0, -1);
+    let calls = cell 0;
+    let hit = any(mapKeys(m), k -> {
+        calls <- @calls + 1;
+        k == first
+    });
+    let vs = foldl(mapValues(m), 0, (s, v) -> s + v);
+    let sum = cell 0;
+    forEach(mapEntries(m), pair -> {
+        let (k, v) = pair;
+        sum <- @sum + k + v
+    });
+    let reversedBuild = listMap(vecToList(mapKeys(m)), k -> k + 1);
+    let head = match reversedBuild { Cons(h, _) -> h, Nil -> -1 };
+    let n = vecLen(mapValues(m));
+    let saved = listLen(vecToList(mapEntries(m)));
+    let snap = cell 0;
+    forEach(mapValues(m), v -> { mapClear(m); snap <- @snap + v });
+    intToStr(n) + ":" + intToStr(saved) + ":" + intToStr(vs) + ":" + intToStr(@sum)
+        + ":" + intToStr(@snap) + ":" + intToStr(@calls)
+        + (if (hit && head == first + 1) ":order-ok" else ":wrong-order")
+}
+
 def main(): Void = {
     printLn(testImpureMapOrder());
     printLn(testVecPushSnapshot());
     printLn(testVecSetSnapshot());
     printLn(testMapMutSnapshot());
+    printLn(testMapTraversal());
     printLn(testMultiConsumer());
     printLn(testShadowing());
     printLn(testAnfMutBarrier());
@@ -243,6 +278,7 @@ ADV_EXP="f:1|f:2|f:3|g:2|g:4|g:6|
 10,20,30,len=6
 10,20,30,v1=999
 cnt=3,left=0
+99:99:10240:15127:10240:1:order-ok
 3:60:10
 999:999
 3
@@ -258,6 +294,8 @@ if [ "$ADV_OUT" != "$ADV_EXP" ]; then
     printf '%s\n' "$ADV_OUT" >&2
     exit 1
 fi
+"$ABS_SIDRA_BIN" -O0 -o "$TMP_DIR/adversarial_dev$EXE_EXT" "$TMP_DIR/adversarial.sdr"
+assert_eq "p8_1_snapshot_O0_vs_O2" "$ADV_OUT" "$("$TMP_DIR/adversarial_dev$EXE_EXT")"
 echo "PASS [p8_1_adversarial_native]: all red-line non-fusion & snapshot tests passed"
 
 # ---------------------------------------------------------------------------

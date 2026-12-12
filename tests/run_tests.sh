@@ -22259,6 +22259,18 @@ PASS=$((PASS + 1))
 # 87. P4.1: GC Allocation Fast-Path (Uninit Masked TLAB, Inline Noscan Slab, Batch Pacer)
 T87_ROOT="$TMP_DIR/t87_p41_gc_alloc"
 mkdir -p "$T87_ROOT"
+mkdir -p "$T87_ROOT/layout/codegen"
+cp runtime/src/rt_core.sdr runtime/src/rt_externs.sdr "$T87_ROOT/layout/"
+cp src/codegen/alloc_layout.sdr "$T87_ROOT/layout/codegen/"
+"$SIDRA_BIN" --freestanding --no-project --src-root "$T87_ROOT/layout" -e tests/alloc_layout.sdr -o "$T87_ROOT/layout.ll"
+printf '%s\n' 'extern int check_alloc_layout(void);' 'int main(void) { return check_alloc_layout(); }' > "$T87_ROOT/layout.c"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD "$T87_ROOT/layout.c" "$T87_ROOT/layout.ll" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$T87_ROOT/layout_check$EXE_EXT"
+"$T87_ROOT/layout_check$EXE_EXT" || {
+    echo "FAIL [alloc_layout]: runtime ABI mismatch (1=limits 2=page 3=nursery 4=slot 5=bucket 6=noscan header 7=masked header), code $?" >&2
+    exit 1
+}
+echo "PASS [alloc_layout]: inline allocation agrees with freestanding rt_core"
+
 cat > "$T87_ROOT/p41_alloc.sdr" << 'EOF'
 use std.conc.{spawn, waitAll}
 use std.str.{intToStr}
@@ -24997,6 +25009,13 @@ EOF
 "$SIDRA_BIN" --freestanding -e "$T89_DIR/explicit_gc_ok.sdr" -o "$T89_DIR/explicit_gc_ok.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/explicit_gc_ok.ll" -o "$T89_DIR/explicit_gc_ok.o"
 
+# Debug metadata must not affect call provenance. No private marker is required.
+"$SIDRA_BIN" --freestanding -g -e "$T89_DIR/explicit_gc_ok.sdr" -o "$T89_DIR/explicit_gc_debug.ll"
+if grep -q 'freestanding-extern' "$T89_DIR/explicit_gc_debug.ll"; then
+    echo "FAIL [t89_explicit_gc_debug]: leaked call provenance into LLVM comments" >&2
+    exit 1
+fi
+
 cat > "$T89_DIR/explicit_gc_plus_implicit.sdr" << 'EOF'
 extern "gc_alloc_atomic" def c_gc_alloc_atomic(sz: Int): Ptr
 pub extern "t89_bad_mix" def t89_bad_mix(): Cell Int = {
@@ -25025,6 +25044,21 @@ T89_NEG17_RC=$?
 set -e
 if [ "$T89_NEG17_RC" -eq 0 ] || ! printf '%s' "$T89_NEG17" | grep -q "forbidden GC/runtime call '@gc_alloc_atomic_uninit('"; then
     echo "FAIL [t89_neg_freeze_with_extern]: implicit arrayFreeze must still be rejected even when gc_alloc_atomic_uninit extern is declared, got rc=$T89_NEG17_RC: $T89_NEG17" >&2
+    exit 1
+fi
+
+# A real extern call and an implicit allocation can name the very same symbol.
+cat > "$T89_DIR/mixed_freeze.sdr" << 'EOF'
+extern "gc_alloc_atomic_uninit" def explicitAlloc(sz: Int): Ptr
+pub extern "t89_mixed_freeze" def mixedFreeze(a: MutArray Int): ImmArray Int = {
+    let _ = explicitAlloc(8);
+    arrayFreeze(a)
+}
+EOF
+if "$SIDRA_BIN" --freestanding -g -e "$T89_DIR/mixed_freeze.sdr" -o "$T89_DIR/mixed_freeze.ll" 2>"$T89_DIR/mixed_freeze.err" ||
+    ! grep -q "forbidden GC/runtime call '@gc_alloc_atomic_uninit('" "$T89_DIR/mixed_freeze.err"; then
+    echo "FAIL [t89_mixed_freeze]: explicit call masked implicit allocation" >&2
+    cat "$T89_DIR/mixed_freeze.err" >&2
     exit 1
 fi
 
