@@ -228,6 +228,44 @@ class Project(unittest.TestCase):
             error = self.cli("check", *flags, status=1).stderr
             self.assertIn("Circular dependency detected involving module", error)
 
+    def check_shared_model(self, model, foreign, body, expected):
+        self.cycle()
+        lib_src = self.root / "lib" / "src"
+        lib_src.mkdir()
+        (lib_src / "lib.sdr").write_text(foreign)
+        (self.src / "model.sdr").write_text(model)
+        tests = self.app / "tests"
+        tests.mkdir()
+        runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
+        exe = self.app / ("out.exe" if os.name == "nt" else "out")
+        for prefix in ("app.model", "model"):
+            with self.subTest(prefix=prefix):
+                program = "use std.str.intToStr\nuse " + prefix + body
+                self.main.write_text(program)
+                (tests / "run.sdr").write_text(program)
+                self.cli("check")
+                self.cli("check", "--no-cache")
+                self.cli("build", "--runtime", runtime, "-o", str(exe))
+                self.assertEqual(subprocess.check_output([exe], text=True, timeout=10).strip(), expected)
+                self.assertIn(expected, self.cli("test", "--runtime", runtime).stdout.splitlines())
+
+    def test_cycle_shared_global(self):
+        self.check_shared_model(
+            "def n = cell 0\npub def inc(): Int = { n <- @n + 1; @n }\n",
+            "use app.model.inc\npub def read(): Int = inc()\n",
+            ".inc\nuse lib.read\ndef main(): Void = { let a = inc(); let b = read(); "
+            "printLn(intToStr(a * 10 + b)) }\n",
+            "12",
+        )
+
+    def test_cycle_shared_adt(self):
+        self.check_shared_model(
+            "pub data Box { val: Int }\npub def get(x: Box): Int = x.val\n",
+            "use app.model.Box\npub def make(): Box = Box { val: 42 }\n",
+            ".get\nuse lib.make\ndef main(): Void = printLn(intToStr(get(make())))\n",
+            "42",
+        )
+
     def test_cycle_root_id_collision(self):
         library = self.cycle_sources()
         other = self.root / "other"

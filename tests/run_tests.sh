@@ -7411,7 +7411,7 @@ def main(): Void = {
         + "    let _ = c_pair16(Pair16 { x: 1.0, y: 2.0 });\n"
         + "    ()\n"
         + "}\n";
-    let spec = PkgSpec { pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
+    let spec = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
     match loadSingleSourceProgramWithPkgsNamed("win64.sdr", src, spec, Nil, Nil) {
         Err(e) -> printLn("LOAD_ERR:" + e),
         Ok(defs) -> match inferProgram(defs) {
