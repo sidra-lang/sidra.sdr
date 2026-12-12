@@ -34294,5 +34294,38 @@ PYEOF
 echo "PASS [p0_p1_plate_zero_cost]: termMentionsFreeVar shadowing, shallow-dispatch HOF specialization, and no-escape stack closure GC safety verified"
 PASS=$((PASS + 1))
 
+# 119. Float32 conversion and deep listNth across native, JS and WasmGC
+check_portable() {
+    probe=$1
+    expected_output=$2
+    shift 2
+    src="tests/$probe.sdr"
+    out="$TMP_DIR/$probe-$1-${2:-default}"
+    "$SIDRA_BIN" --no-project "$@" --runtime "$SIDRA_RUNTIME" -o "$out$EXE_EXT" "$src"
+    assert_eq "$probe native $*" "$expected_output" "$("$out$EXE_EXT")"
+    if command -v node >/dev/null 2>&1; then
+        "$SIDRA_BIN" --no-project "$@" --target js -o "$out.mjs" "$src"
+        assert_eq "$probe js $*" "$expected_output" "$(node "$out.mjs")"
+        "$SIDRA_BIN" --no-project "$@" --target wasm-gc -o "$out.wasm" "$src"
+        assert_eq "$probe wasm-gc $*" "$expected_output" "$(node "$out.mjs")"
+    fi
+}
+for opt in -O0 -O2; do
+    check_portable f32_conversions "f32 checked" "$opt"
+    for mode in check erase; do
+        check_portable list_nth 'none
+none
+79999
+0
+none
+none' "$opt" "--contracts=$mode"
+    done
+done
+
+# 120. Agent docs diff guard
+"$PYTHON" tests/test_agent_docs.py
+echo "PASS [agent_docs_diff_guard]"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
