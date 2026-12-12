@@ -247,6 +247,9 @@ EOF
 "$SIDRA_BIN" --src-root "$TMP_DIR" -o "$TMP_DIR/t4_proj" "$TMP_DIR/proj/main.sdr"
 assert_eq "multifile_modules_pub_use" "40" "$("$TMP_DIR/t4_proj")"
 
+"$PYTHON" -B tests/test_frontend_pkg.py "$SIDRA_BIN"
+PASS=$((PASS + 1))
+
 # 5. Concurrency (`Task`, `Chan`, `Actor`)
 cat > "$TMP_DIR/t5_conc.sdr" << 'EOF'
 use std.task.{spawn, await}
@@ -7408,7 +7411,7 @@ def main(): Void = {
         + "    let _ = c_pair16(Pair16 { x: 1.0, y: 2.0 });\n"
         + "    ()\n"
         + "}\n";
-    let spec = PkgSpec { pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
+    let spec = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
     match loadSingleSourceProgramWithPkgsNamed("win64.sdr", src, spec, Nil, Nil) {
         Err(e) -> printLn("LOAD_ERR:" + e),
         Ok(defs) -> match inferProgram(defs) {

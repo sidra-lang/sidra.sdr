@@ -23,11 +23,11 @@ use std.conc.{spawn, waitAll, numCpu, chanUnbounded, chanSend, chanRecv, chanClo
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use toml.{parse as tomlParse, stringify as tomlStringify}
 use sys.env.{getEnv, hostOs}
-use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, readFileBytes, writeFile, removeFile, renameFile, removeDirAll}
+use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, readFileBytes, writeFile, writeFileAtomic, removeFile, renameFile, removeDirAll}
 use sys.gc.{pin, unpin}
 use sys.io.{print as ioPrint, eprint as ioEprint}
 use sys.proc.{Exited, Signaled, Inherit, Null, command, cmdCwd, cmdEnv, cmdStdio, run as procRun, spawn as procSpawn, childWait}
-use host_ffi.{hostGetPid, hostRealpath}
+use host_ffi.{hostGetPid, hostRealpath, hostLstatKind, hostFileIdentity}
 use diag.hexNibbleVal
 use ast.{
     sortUniqueStrings, listContainsStr, addUniqueStr
@@ -1484,9 +1484,8 @@ def mergeLocalAppleBundleCfg(base: AppleBundleCfg, over: AppleBundleCfg): AppleB
     abCodesign: optStrOr(over.abCodesign, base.abCodesign),
 }
 
-def loadProjectManifestAndOverrides(projectDir: String): Result (Manifest, List DepDecl, List LockEntry) String = {
+def loadProjectManifestAndOverrides(projectDir: String, rawMf: String): Result (Manifest, List DepDecl) String = {
     let mfPath = pathJoin(projectDir, "sidra.toml");
-    let rawMf = readFile(mfPath)?;
     let mf0 = parseManifestTomlAt(mfPath, rawMf, pathBasename(absPath(projectDir)))?;
 
     let localMfPath = pathJoin(projectDir, "sidra.local.toml");
@@ -1515,16 +1514,7 @@ def loadProjectManifestAndOverrides(projectDir: String): Result (Manifest, List 
             (mergedMf, lmf.mfOverrides)
         } else (mf0, Nil);
 
-    let allOverrides = listAppend(localOverrides, mf.mfOverrides);
-
-    let lockPath = pathJoin(projectDir, "sidra.lock");
-    let locks =
-        if (fileExists(lockPath)) {
-            let rawLock = readFile(lockPath)?;
-            parseLockfileToml(rawLock)?
-        } else Nil;
-
-    Ok((mf, allOverrides, locks))
+    Ok((mf, listAppend(localOverrides, mf.mfOverrides)))
 }
 
 def normalizeLegacyRawFileSpec(rawSpec: String): Option (String, String) = {
@@ -1542,6 +1532,8 @@ def hasLegacyV1LockForUrl(locks: List LockEntry, url: String, subdir: String): B
 
 def hasV2LockForRawUrl(locks: List LockEntry, rawUrl: String, subdir: String, scopeKey: String): Bool =
     any(locks, (le: LockEntry) -> le.lePctEncoded && le.leRawUrl == rawUrl && le.leSubdir == subdir && listContainsStr(le.leRawFrom, scopeKey))
+
+def localNodeKey(canonicalDir: String): String = "local:" + canonicalDir
 
 def resolveDepCoordinate(
     ownerDir: String,
@@ -1586,7 +1578,7 @@ def resolveDepCoordinate(
             if (!isDir(fullP)) {
                 Err("local path dependency '" + dep.depAlias + "' not found at '" + fullP + "'")
             } else {
-                let key = "local:" + fullP;
+                let key = localNodeKey(fullP);
                 Ok((key, key, "", "", "", "", effDep.depVersion, None, Some(fullP), Some(rawP)))
             }
         },
@@ -1699,22 +1691,55 @@ def ensureParentDirExists(outPath: String): Result Void String = {
     else Ok(())
 }
 
-def syncLockFileIfNeeded(
-    writeLockFile: Bool,
-    localOverrideFileExists: Bool,
+// Resolve the file names once. Replacing a symlink itself would silently
+// detach the project from the data that was read through it.
+data ProjectFiles {
+    projectDir: String,
+    manifestPath: String,
     lockPath: String,
-    newLocks: List LockEntry
-): Result Void String =
-    if (!writeLockFile || localOverrideFileExists) Ok(())
-    else match newLocks {
-        Nil -> Ok(()),
+    manifestText: String,
+    lockText: Option String,
+}
+
+def projectFileTarget(path: String, allowMissing: Bool): Result String String = {
+    let kind = hostLstatKind(path);
+    if (kind == 0 && allowMissing) Ok(path)
+    else match hostRealpath(path) {
+        Some(target) if (hostLstatKind(target) == 1) -> match hostFileIdentity(target) {
+            Some(_) -> Ok(target),
+            None -> Err("expected a regular project file: " + path),
+        },
+        _ -> Err("cannot resolve project file (missing, dangling link or invalid target): " + path),
+    }
+}
+
+def readProjectFiles(projectDir: String): Result ProjectFiles String = {
+    let dir = absPath(projectDir);
+    let mf = projectFileTarget(pathJoin(dir, "sidra.toml"), false)?;
+    let lock = projectFileTarget(pathJoin(dir, "sidra.lock"), true)?;
+    if (mf == lock) Err("sidra.toml and sidra.lock resolve to the same file")
+    else {
+        let raw = readFile(mf)?;
+        let previous = if (hostLstatKind(lock) == 0) None else Some(readFile(lock)?);
+        Ok(ProjectFiles {
+            projectDir: dir, manifestPath: mf, lockPath: lock,
+            manifestText: raw, lockText: previous,
+        })
+    }
+}
+
+// Preserve absent or already empty lockfiles, including comments. When
+// removing the last remote package, write a valid empty lock to the same target.
+def planLockEdit(files: ProjectFiles, existing: List LockEntry, locks: List LockEntry): Option String =
+    if (fileExists(pathJoin(files.projectDir, "sidra.local.toml"))) None
+    else match (existing, locks) {
+        (Nil, Nil) -> None,
         _ -> {
-            let lockText = formatLockfileToml(newLocks);
-            let shouldWrite = match readFile(lockPath) {
-                Ok(existingText) -> existingText != lockText,
-                Err(_) -> true,
-            };
-            if (shouldWrite) writeFile(lockPath, lockText) else Ok(())
+            let content = formatLockfileToml(locks);
+            match files.lockText {
+                Some(old) if (old == content) -> None,
+                _ -> Some(content),
+            }
         },
     }
 
@@ -1723,20 +1748,33 @@ pub def resolveProjectGraph(
     refreshRemote: Bool,
     onlyUpdateAlias: Option String,
     writeLockFile: Bool
-): Result (Manifest, PkgSpec, List ResolvedPkg) String =
-    resolveProjectGraphWithExcl(projectDir, refreshRemote, onlyUpdateAlias, writeLockFile, None)
+): Result (Manifest, PkgSpec, List ResolvedPkg) String = {
+    let files = readProjectFiles(projectDir)?;
+    resolveManifestGraph(files, None, refreshRemote, onlyUpdateAlias, None, writeLockFile)
+}
 
-def resolveProjectGraphWithExcl(
-    projectDir: String,
+// Resolve and materialize the entire graph before allowing any project writes.
+def resolveManifestGraph(
+    files: ProjectFiles,
+    manifestEdit: Option String,
     refreshRemote: Bool,
     onlyUpdateAlias: Option String,
-    writeLockFile: Bool,
-    skipLegacyRootAlias: Option String
+    skipLegacyRootAlias: Option String,
+    writeLockFile: Bool
 ): Result (Manifest, PkgSpec, List ResolvedPkg) String = {
+    let projectDir = files.projectDir;
     let _ = mvarTake(gPkgLastRawLocalPaths);
     mvarPut(gPkgLastRawLocalPaths, Nil);
-    let (rootMf, overrides, existingLocks) = loadProjectManifestAndOverrides(projectDir)?;
+    let rawManifest = match manifestEdit { Some(text) -> text, None -> files.manifestText };
+    let (rootMf, overrides) = loadProjectManifestAndOverrides(projectDir, rawManifest)?;
+    let existingLocks = match files.lockText {
+        Some(raw) -> parseLockfileToml(raw)?,
+        None -> Nil,
+    };
 
+    // A local edge back to this canonical directory refers to the existing
+    // root node, whose outgoing edges already come from the candidate manifest.
+    let rootKey = localNodeKey(projectDir);
     let nodesMap: Map String MvsNode = mapNew();
     let nodeOrderRev: Cell (List String) = cell Nil;
     let rawLocalDirsRev: Cell (List String) = cell Nil;
@@ -1765,7 +1803,7 @@ def resolveProjectGraphWithExcl(
                         mapInsert(edgeBindings, ownerKey, filteredEdges);
 
                         // Determine if we need to fetch/upgrade `nodeKey` under MVS
-                        let needResolve = match mapGet(nodesMap, nodeKey) {
+                        let needResolve = nodeKey != rootKey && match mapGet(nodesMap, nodeKey) {
                             None -> true,
                             Some(existing) -> match (minVerOpt, localDirOpt) {
                                 (Some(reqVer), None) -> cmpSemVer(reqVer, existing.mnVersion) > 0,
@@ -1895,18 +1933,23 @@ def resolveProjectGraphWithExcl(
     let usedIds: Map String Bool = mapNew();
     let nodeToPkgId: Map String String = mapNew();
     let idSeq = cell 1;
-    forEach(nodeOrder, nk -> forEach(mapGet(nodesMap, nk), (mn: MvsNode) -> {
-        let baseId = sanitizeIdentAlias(mn.mnName);
-        let pid =
-            if (!mapContains(usedIds, baseId) && baseId != "" && baseId != "std" && baseId != "sys") baseId
-            else {
-                let n = @idSeq + 1;
-                idSeq <- n;
-                baseId + "_" + intToStr(n)
-            };
-        mapInsert(usedIds, pid, true);
-        mapInsert(nodeToPkgId, nk, pid)
-    }));
+    let allocateId = (baseId: String) -> {
+        let pid = cell baseId;
+        while (@pid == "" || @pid == "std" || @pid == "sys" || mapContains(usedIds, @pid)) {
+            idSeq <- @idSeq + 1;
+            pid <- baseId + "_" + intToStr(@idSeq)
+        };
+        mapInsert(usedIds, @pid, true);
+        @pid
+    };
+    forEach(nodeOrder, nk -> forEach(mapGet(nodesMap, nk), (mn: MvsNode) ->
+        mapInsert(nodeToPkgId, nk, allocateId(sanitizeIdentAlias(mn.mnName)))
+    ));
+
+    // An edge to the canonical root imports its library, never the executable
+    // entry (whose loader key is ""). Allocate once for all entry points.
+    let selfId = allocateId("__self_" + sanitizeIdentAlias(rootMf.mfName));
+    mapInsert(nodeToPkgId, rootKey, selfId);
 
     let translateEdges = (rawEdges: List (String, String)) ->
         listRev(foldl(rawEdges, Nil, (acc, entry) -> {
@@ -1980,18 +2023,14 @@ def resolveProjectGraphWithExcl(
         },
     })?;
 
-    let newLocks = listRev(@newLocksRev);
-    let lockPath = pathJoin(projectDir, "sidra.lock");
-    let localOverrideFileExists = fileExists(pathJoin(projectDir, "sidra.local.toml"));
-    syncLockFileIfNeeded(writeLockFile, localOverrideFileExists, lockPath, newLocks)?;
-
     let rootEdges = match mapGet(edgeBindings, "") {
         Some(es) -> translateEdges(es),
         None -> Nil,
     };
     let rootSrcDirs = detectPkgSrcDirs(projectDir, rootMf, rootMf.mfName);
     let rootSpec = PkgSpec {
-        pkgId: "",
+        entryLibraryId: "",
+        pkgId: selfId,
         pkgName: rootMf.mfName,
         srcRoots: rootSrcDirs,
         deps: rootEdges,
@@ -1999,6 +2038,8 @@ def resolveProjectGraphWithExcl(
 
     let _ = mvarTake(gPkgLastRawLocalPaths);
     mvarPut(gPkgLastRawLocalPaths, listRev(@rawLocalDirsRev));
+    let lockEdit = if (writeLockFile) planLockEdit(files, existingLocks, listRev(@newLocksRev)) else None;
+    commitProjectFiles(files, manifestEdit, lockEdit)?;
     Ok((rootMf, rootSpec, listRev(@resolvedRev)))
 }
 
@@ -2012,7 +2053,7 @@ pub def findProjectRoot(startDir: String): Option String = {
     let searching = cell true;
     while (@searching) {
         let d = @cur;
-        if (fileExists(pathJoin(d, "sidra.toml"))) {
+        if (hostLstatKind(pathJoin(d, "sidra.toml")) > 0) {
             found <- Some(d);
             searching <- false
         } else {
@@ -2153,13 +2194,48 @@ pub def mergeTargetConfigs(
 ): TargetCfg =
     mergeTargetConfigsFor(projectDir, rootMf, resolvedPkgs, "native", cliExports, cliNoMain, cliBootSym, None, false)
 
-pub def toLoaderPkgSpecs(resolved: List ResolvedPkg): List PkgSpec =
-    listMap(resolved, (rp: ResolvedPkg) -> PkgSpec {
+// Project programs, tests, scripts and LSP overlays all have their own
+// anonymous entry. Extra search roots such as tests/ belong only to that entry.
+def loaderEntryGraph(
+    rootPkg: PkgSpec,
+    resolved: List ResolvedPkg,
+    extraSrcRoot: Option String,
+    exposeSelf: Bool
+): (PkgSpec, List PkgSpec) = {
+    let imports = listMap(resolved, (rp: ResolvedPkg) -> PkgSpec {
+        entryLibraryId: "",
         pkgId: rp.rpId,
         pkgName: rp.rpName,
         srcRoots: rp.rpSrcDirs,
         deps: rp.rpDeps,
-    })
+    });
+    // Avoid indexing the root twice for ordinary acyclic project builds.
+    let importsRoot = (p: PkgSpec) -> any(p.deps, ((_, target)) -> target == rootPkg.pkgId);
+    let needsRoot = exposeSelf || importsRoot(rootPkg) || any(imports, importsRoot);
+    let entry = PkgSpec {
+        entryLibraryId: if (needsRoot) rootPkg.pkgId else "",
+        pkgId: "",
+        pkgName: if (needsRoot) "" else rootPkg.pkgName,
+        srcRoots: match extraSrcRoot {
+            Some(d) if (d != "") -> Cons(d, rootPkg.srcRoots),
+            _ -> rootPkg.srcRoots,
+        },
+        deps: if (needsRoot && rootPkg.pkgName != "")
+            listAppend(rootPkg.deps, [(rootPkg.pkgName, rootPkg.pkgId)])
+        else rootPkg.deps,
+    };
+    (entry, if (needsRoot) Cons(rootPkg, imports) else imports)
+}
+
+pub def buildProjectPkgGraph(rootPkg: PkgSpec, resolved: List ResolvedPkg): (PkgSpec, List PkgSpec) =
+    loaderEntryGraph(rootPkg, resolved, None, false)
+
+pub def buildSelfPkgGraph(
+    rootPkg: PkgSpec,
+    resolved: List ResolvedPkg,
+    extraSrcRoot: Option String
+): (PkgSpec, List PkgSpec) =
+    loaderEntryGraph(rootPkg, resolved, extraSrcRoot, true)
 
 pub def resolveDefaultEntryFile(projectDir: String, mf: Manifest): Result String String =
     match mf.mfEntry {
@@ -2251,6 +2327,51 @@ def patchOrFallbackToml(rawToml: String, depKey: String, newLineOpt: Option Stri
         None -> tomlStringify(fallbackVal),
     }
 
+// Check the snapshot again after fetching, before the first replacement.
+// Roll back the same lock target if the manifest replacement fails.
+def commitProjectFiles(
+    files: ProjectFiles,
+    manifestEdit: Option String,
+    lockEdit: Option String
+): Result Void String = match (manifestEdit, lockEdit) {
+    (None, None) -> Ok(()),
+    _ -> {
+        let current = readProjectFiles(files.projectDir)?;
+        let sameLock = match (files.lockText, current.lockText) {
+            (None, None) -> true,
+            (Some(a), Some(b)) -> a == b,
+            _ -> false,
+        };
+        if (files.manifestPath != current.manifestPath || files.manifestText != current.manifestText) {
+            Err("sidra.toml changed during dependency resolution")
+        } else if (files.lockPath != current.lockPath || !sameLock) {
+            Err("sidra.lock changed during dependency resolution")
+        } else {
+            match lockEdit {
+                Some(content) -> writeFileAtomic(files.lockPath, content)?,
+                None -> (),
+            };
+            match manifestEdit {
+                None -> Ok(()),
+                Some(candidate) -> match writeFileAtomic(files.manifestPath, candidate) {
+                    Ok(_) -> Ok(()),
+                    Err(e) -> {
+                        let rollback = match (lockEdit, files.lockText) {
+                            (None, _) -> Ok(()),
+                            (Some(_), Some(raw)) -> writeFileAtomic(files.lockPath, raw),
+                            (Some(_), None) -> removeFile(files.lockPath),
+                        };
+                        match rollback {
+                            Ok(_) -> Err(e),
+                            Err(re) -> Err(e + "; failed to restore sidra.lock: " + re),
+                        }
+                    },
+                },
+            }
+        }
+    },
+}
+
 pub def cmdAdd(args: List String): Result Void String = {
     let projDir = requireProjectRoot("no sidra.toml found in current or parent directories (run 'sidra init' first)")?;
 
@@ -2285,14 +2406,13 @@ pub def cmdAdd(args: List String): Result Void String = {
 
     let (depKey, depValObj) = buildAddedDepPair(@pathOpt, @aliasOpt, @specOpt, @subdirOpt, @verOpt, @revOpt)?;
 
-    let mfPath = pathJoin(projDir, "sidra.toml");
-    let rawToml = readFile(mfPath)?;
+    let files = readProjectFiles(projDir)?;
+    let rawToml = files.manifestText;
     let rootVal = tomlParse(rawToml)?;
     let updatedRoot = upsertDepInManifestVal(rootVal, depKey, depValObj)?;
     let depLine = formatSingleDepTomlLine(depKey, depValObj);
-    writeFile(mfPath, patchOrFallbackToml(rawToml, depKey, Some(depLine), updatedRoot))?;
-
-    let (_, _, resolved) = resolveProjectGraphWithExcl(projDir, false, None, true, Some(depKey))?;
+    let candidate = patchOrFallbackToml(rawToml, depKey, Some(depLine), updatedRoot);
+    let (_, _, resolved) = resolveManifestGraph(files, Some(candidate), false, None, Some(depKey), true)?;
     printLn("Added '" + depKey + "' to sidra.toml (" + intToStr(listLen(resolved)) + " package(s) resolved)");
     Ok(())
 }
@@ -2546,8 +2666,8 @@ pub def cmdRemove(args: List String): Result Void String = {
         Cons(a, _) -> a,
         Nil -> fail("Usage: sidra remove <dep-alias>")?,
     };
-    let mfPath = pathJoin(projDir, "sidra.toml");
-    let rawToml = readFile(mfPath)?;
+    let files = readProjectFiles(projDir)?;
+    let rawToml = files.manifestText;
     let rootVal = tomlParse(rawToml)?;
     match rootVal {
         VObj(fs) -> {
@@ -2555,8 +2675,8 @@ pub def cmdRemove(args: List String): Result Void String = {
                 ("deps", VObj(dfs)) -> ("deps", VObj(listFilter(dfs, e -> { let (k, _) = e; k != targetAlias }))),
                 _ -> pair,
             });
-            writeFile(mfPath, patchOrFallbackToml(rawToml, targetAlias, None, VObj(outFs)))?;
-            let _ = resolveProjectGraph(projDir, false, None, true)?;
+            let candidate = patchOrFallbackToml(rawToml, targetAlias, None, VObj(outFs));
+            let _ = resolveManifestGraph(files, Some(candidate), false, None, None, true)?;
             printLn("Removed '" + targetAlias + "' from sidra.toml");
             Ok(())
         },
@@ -2603,8 +2723,8 @@ pub def cmdBuildProject(
     entryOverrideOpt: Option String,
     cbs: CompileCallbacks
 ): Result String String = {
-    let (rootMf, rootSpec, resolvedPkgs) = resolveProjectGraph(projectDir, false, None, true)?;
-    let extSpecs = toLoaderPkgSpecs(resolvedPkgs);
+    let (rootMf, rootPkg, resolvedPkgs) = resolveProjectGraph(projectDir, false, None, true)?;
+    let (rootSpec, extSpecs) = buildProjectPkgGraph(rootPkg, resolvedPkgs);
     let isWasmGc = target == "wasm-gc";
     let isJs = target == "js";
     let isAppleBundle = target == "macos-app" || target == "ios-app" || target == "ios-sim-app";
@@ -2681,6 +2801,7 @@ pub def cmdRun(
             mkdirAll(tmpDir)?;
             let outBin = pathJoin(tmpDir, "run_" + intToStr(currentPid()) + "_" + pathStem(sdrFile) + pkgExeExt());
             let rootSpec = PkgSpec {
+                entryLibraryId: "",
                 pkgId: "",
                 pkgName: "",
                 srcRoots: [pathDirname(sdrFile)],
@@ -2727,40 +2848,6 @@ def discoverTestFiles(projectDir: String, mf: Manifest): Result (List String) St
         },
     }
 
-pub def buildSelfPkgGraph(
-    rootMf: Manifest,
-    rootSpec0: PkgSpec,
-    extSpecs0: List PkgSpec,
-    extraSrcRootOpt: Option String,
-    alwaysIncludeSelf: Bool
-): (PkgSpec, List PkgSpec) = {
-    let selfPkgId = "__self_" + sanitizeIdentAlias(rootMf.mfName);
-    let selfPkgSpec = PkgSpec {
-        pkgId: selfPkgId,
-        pkgName: rootMf.mfName,
-        srcRoots: rootSpec0.srcRoots,
-        deps: rootSpec0.deps,
-    };
-    let hasName = rootMf.mfName != "";
-    let rootDeps =
-        if (hasName) listAppend(rootSpec0.deps, [(rootMf.mfName, selfPkgId)])
-        else rootSpec0.deps;
-    let srcRoots = match extraSrcRootOpt {
-        Some(d) if (strLen(d) > 0) -> Cons(d, rootSpec0.srcRoots),
-        _ -> rootSpec0.srcRoots,
-    };
-    let rootSpec = PkgSpec {
-        pkgId: "",
-        pkgName: "",
-        srcRoots: srcRoots,
-        deps: rootDeps,
-    };
-    let allExtSpecs =
-        if (alwaysIncludeSelf || hasName) Cons(selfPkgSpec, extSpecs0)
-        else extSpecs0;
-    (rootSpec, allExtSpecs)
-}
-
 pub def buildSelfHarnessEnv(
     projDir: String,
     rootMf: Manifest,
@@ -2768,8 +2855,7 @@ pub def buildSelfHarnessEnv(
     resolvedPkgs: List ResolvedPkg,
     extraSrcRootOpt: Option String
 ): (PkgSpec, List PkgSpec, TargetCfg) = {
-    let extSpecs0 = toLoaderPkgSpecs(resolvedPkgs);
-    let (harnessRootSpec, allExtSpecs) = buildSelfPkgGraph(rootMf, rootSpec0, extSpecs0, extraSrcRootOpt, true);
+    let (harnessRootSpec, allExtSpecs) = buildSelfPkgGraph(rootSpec0, resolvedPkgs, extraSrcRootOpt);
     // Note: for test/bench executables we skip only `owns_main = true` GUI host packages
     // while keeping non-`owns_main` native C library dependencies (e.g. TLS/QUIC/SQLite).
     let mergedNative = mergeTargetConfigsFor(projDir, rootMf, resolvedPkgs, "native-harness", Nil, false, None, None, false);
@@ -3457,8 +3543,7 @@ pub def resolveScriptProjectContext(
         None -> Ok(None),
         Some(projDir) -> {
             let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(projDir, false, None, false)?;
-            let extSpecs0 = toLoaderPkgSpecs(resolvedPkgs);
-            let (scriptRootSpec, allExtSpecs) = buildSelfPkgGraph(rootMf, rootSpec0, extSpecs0, extraSrcDirOpt, false);
+            let (scriptRootSpec, allExtSpecs) = buildSelfPkgGraph(rootSpec0, resolvedPkgs, extraSrcDirOpt);
             // When the root manifest sets `owns_main = true`, exclude only the root package's
             // conflicting native entry C sources/extra units while preserving all dependencies'
             // native C sources, flags, and link inputs.
