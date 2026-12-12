@@ -28171,6 +28171,8 @@ PYEOF
 # Now mutate helper from pure leaf to impure side-effecting function with the SAME Sidra type signature
 cat > "$T92_MCGU/src/leaf.sdr" << 'EOF'
 pub def counter: Cell Int = cell 0
+pub def delayed(x: Int): Int =
+    if (x <= 0) @counter else delayed(x - 1) + x
 pub def helper(x: Int): Int = {
     counter <- @counter + 1;
     let a = x + @counter;
@@ -28195,6 +28197,7 @@ import glob, os, re, sys
 warm_dir, exe_ext = sys.argv[1], sys.argv[2]
 if not exe_ext:
     warm_ir = "\n".join(open(f).read() for f in sorted(glob.glob(os.path.join(warm_dir, "*.ll"))))
+    assert "leaf.delayed" not in warm_ir, "unused imported pub function leaked into the native CGU"
     assert re.search(r'^define\b[^\n]*@"?(?:\$root\.)?main"?\(', warm_ir, re.M), "expected caller main CGU to invalidate and recompile after callee effect flip"
     decls = re.findall(r'^declare\b[^\n]*leaf\.helper[^\n]*$', warm_ir, re.M)
     assert decls, "expected cross-CGU declare for leaf.helper in recompiled caller CGU"
@@ -28203,6 +28206,23 @@ if not exe_ext:
 PYEOF
 # First call: counter=1, a=11; second call: counter=2, b=12; total = 11+12+2 = 25 (would be 23 if -O2 CSE'd caller!)
 assert_eq "t92c_impure_after_edit" "25" "$("$T92_MCGU/app$EXE_EXT")"
+
+# Change ONLY main. The cached leaf object lacked delayed and must be
+# regenerated when the new edge makes it reachable across the CGU boundary.
+"$PYTHON" - "$T92_MCGU/src/main.sdr" << 'PYEOF'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+p.write_text(p.read_text().replace("counter, helper", "counter, helper, delayed")
+             .replace("a + b + @counter", "a + b + delayed(@counter)"))
+PYEOF
+if [ -z "$EXE_EXT" ]; then
+    (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" REAL_CC="$CC" T92_IR_LOG_DIR="$T92_MCGU/ir_live" CC="$T92_MCGU/cc_wrap.sh" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
+    grep -q '^define .*leaf\.delayed' "$T92_MCGU/ir_live"/*.ll
+else
+    (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
+fi
+assert_eq "t92c_new_cross_cgu_edge" "28" "$("$T92_MCGU/app$EXE_EXT")"
 
 echo "PASS [p51_lean_ir_and_leaf_codegen]: %st.N interning, zero-offset GEP elimination, exhaustive/infallible zero sdr_match_fail, leaf memory(none|read), freestanding str_cmp & multi-CGU cache soundness verified"
 PASS=$((PASS + 1))
