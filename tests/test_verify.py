@@ -4006,6 +4006,13 @@ def main() -> int:
             f.result()
         print("PASS [e19_verifier_precision_multimod_and_stdlib]")
 
+    # Use the source file to select generic list functions as verification roots.
+    nth = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / "stdlib/std/list.sdr"),
+               "--fn", "listNth", "--fn", "dropPrefix"])
+    assert nth.returncode == 0, (nth.stdout, nth.stderr)
+    kinds = {o["kind"] for o in json.loads(nth.stdout)["obligations"] if o["status"] == "proved"}
+    assert {"invariant_init", "invariant_preserve", "decreases", "requires", "ensures"} <= kinds, nth.stdout
+
     test_b1_tailrec_contract_loop(sidra, runtime)
     test_d1_param_pat_verify(sidra, z3_bin)
     test_stage1b_builtin_verify_collision(sidra, z3_bin)

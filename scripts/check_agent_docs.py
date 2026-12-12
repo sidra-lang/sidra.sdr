@@ -18,16 +18,7 @@ LANGUAGE_SURFACE_FILES = {
     "src/lexer.sdr",
     "src/parser.sdr",
     "src/infer.sdr",
-    "src/infer/unify.sdr",
-    "src/infer/concepts.sdr",
     "src/core.sdr",
-    "src/core/ir.sdr",
-    "src/core/lower.sdr",
-    "src/core/mono.sdr",
-    "src/core/contracts.sdr",
-    "src/core/escape.sdr",
-    "src/core/hof.sdr",
-    "src/core/pipeline.sdr",
     "src/loader.sdr",
     "src/pkg.sdr",
     "src/sidra.sdr",
@@ -226,18 +217,25 @@ def check_no_raw_byte_errors(errors: list[str]) -> None:
                 )
 
 
+def is_language_surface(path: str) -> bool:
+    # Match the diff paths, including deleted and newly added modules.
+    return (
+        path in LANGUAGE_SURFACE_FILES
+        or path.startswith("stdlib/")
+        or (path.startswith(("src/core/", "src/infer/")) and path.endswith(".sdr"))
+    )
+
+
 def check_diff_guard(diff_range: str, errors: list[str]) -> None:
     res = subprocess.run(
-        ["git", "diff", "--name-only", diff_range],
+        ["git", "diff", "--no-renames", "--name-only", "-z", diff_range],
         cwd=ROOT,
         capture_output=True,
         text=True,
         check=True,
     )
-    changed = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    touched_lang = [
-        f for f in changed if f in LANGUAGE_SURFACE_FILES or f.startswith("stdlib/")
-    ]
+    changed = res.stdout.split("\0")
+    touched_lang = [f for f in changed if is_language_surface(f)]
     if not touched_lang or "AGENT_GUIDE.md" in changed:
         return
 
