@@ -247,6 +247,9 @@ EOF
 "$SIDRA_BIN" --src-root "$TMP_DIR" -o "$TMP_DIR/t4_proj" "$TMP_DIR/proj/main.sdr"
 assert_eq "multifile_modules_pub_use" "40" "$("$TMP_DIR/t4_proj")"
 
+"$PYTHON" -B tests/test_frontend_pkg.py "$SIDRA_BIN"
+PASS=$((PASS + 1))
+
 # 5. Concurrency (`Task`, `Chan`, `Actor`)
 cat > "$TMP_DIR/t5_conc.sdr" << 'EOF'
 use std.task.{spawn, await}
@@ -7410,7 +7413,7 @@ def main(): Void = {
         + "    let _ = c_pair16(Pair16 { x: 1.0, y: 2.0 });\n"
         + "    ()\n"
         + "}\n";
-    let spec = PkgSpec { pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
+    let spec = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
     match loadSingleSourceProgramWithPkgsNamed("win64.sdr", src, spec, Nil, Nil) {
         Err(e) -> printLn("LOAD_ERR:" + e),
         Ok(defs) -> match inferProgram(defs) {
@@ -22261,6 +22264,18 @@ PASS=$((PASS + 1))
 # 87. P4.1: GC Allocation Fast-Path (Uninit Masked TLAB, Inline Noscan Slab, Batch Pacer)
 T87_ROOT="$TMP_DIR/t87_p41_gc_alloc"
 mkdir -p "$T87_ROOT"
+mkdir -p "$T87_ROOT/layout/codegen"
+cp runtime/src/rt_core.sdr runtime/src/rt_externs.sdr "$T87_ROOT/layout/"
+cp src/codegen/alloc_layout.sdr "$T87_ROOT/layout/codegen/"
+"$SIDRA_BIN" --freestanding --no-project --src-root "$T87_ROOT/layout" -e tests/alloc_layout.sdr -o "$T87_ROOT/layout.ll"
+printf '%s\n' 'extern int check_alloc_layout(void);' 'int main(void) { return check_alloc_layout(); }' > "$T87_ROOT/layout.c"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD "$T87_ROOT/layout.c" "$T87_ROOT/layout.ll" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$T87_ROOT/layout_check$EXE_EXT"
+"$T87_ROOT/layout_check$EXE_EXT" || {
+    echo "FAIL [alloc_layout]: runtime ABI mismatch (1=limits 2=page 3=nursery 4=slot 5=bucket 6=noscan header 7=masked header), code $?" >&2
+    exit 1
+}
+echo "PASS [alloc_layout]: inline allocation agrees with freestanding rt_core"
+
 cat > "$T87_ROOT/p41_alloc.sdr" << 'EOF'
 use std.conc.{spawn, waitAll}
 use std.str.{intToStr}
@@ -24994,10 +25009,65 @@ fi
 # 89w. Explicit `extern "gc_alloc_atomic"` allowed in freestanding, while implicit heap `cell` still rejected
 cat > "$T89_DIR/explicit_gc_ok.sdr" << 'EOF'
 extern "gc_alloc_atomic" def c_gc_alloc_atomic(sz: Int): Ptr
+extern ptr def callAlloc(f: CFnPtr (Int -> Ptr), sz: Int): Ptr
 pub extern "t89_explicit_gc" def t89_explicit_gc(): Ptr = c_gc_alloc_atomic(8)
+pub extern "t89_explicit_gc_ptr" def explicitGcPtr(): Ptr = callAlloc(__rtFnPtr(c_gc_alloc_atomic), 8)
 EOF
 "$SIDRA_BIN" --freestanding -e "$T89_DIR/explicit_gc_ok.sdr" -o "$T89_DIR/explicit_gc_ok.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/explicit_gc_ok.ll" -o "$T89_DIR/explicit_gc_ok.o"
+
+# Debug metadata must not affect call provenance. No private marker is required.
+"$SIDRA_BIN" --freestanding -g -e "$T89_DIR/explicit_gc_ok.sdr" -o "$T89_DIR/explicit_gc_debug.ll"
+if grep -q 'freestanding-extern' "$T89_DIR/explicit_gc_debug.ll"; then
+    echo "FAIL [t89_explicit_gc_debug]: leaked call provenance into LLVM comments" >&2
+    exit 1
+fi
+
+# Require a diagnostic naming the forbidden symbol.
+t89_expect_forbidden() {
+    t89_sym="$1"
+    shift
+    if "$@" 2>"$T89_DIR/forbidden.err" ||
+        ! grep -Fq "forbidden GC/runtime call '@$t89_sym('" "$T89_DIR/forbidden.err"; then
+        echo "FAIL [t89_forbidden]: expected rejection of $t89_sym from $*" >&2
+        cat "$T89_DIR/forbidden.err" >&2
+        exit 1
+    fi
+}
+
+# The link name is still known when taking the address. It may be lost at the indirect call.
+T89_COMPILER="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+mkdir -p "$T89_DIR/tlab/src"
+cat > "$T89_DIR/tlab/sidra.toml" << 'EOF'
+name = "tlab"
+entry = "src/main.sdr"
+EOF
+cat > "$T89_DIR/tlab/src/main.sdr" << 'EOF'
+extern ptr def callCb(fn: CFnPtr ((Int, Int, Int, Int) -> Ptr), a: Int, b: Int, c: Int, d: Int): Ptr
+extern "__sdr_tlab_alloc_atomic" def alloc(bucket: Int, slot: Int, header: Int, bytes: Int): Ptr
+pub extern "runprobe" def runProbe(): Ptr = callCb(__rtFnPtr(alloc), 256, 16, 9, 8)
+EOF
+cat > "$T89_DIR/tlab_direct.sdr" << 'EOF'
+extern "__sdr_tlab_alloc_masked" def alloc(total: Int, header: Int, bytes: Int, mask: Int): Ptr
+pub extern "direct" def direct(): Ptr = alloc(16, 12, 8, 0)
+EOF
+cat > "$T89_DIR/tlab_address.sdr" << 'EOF'
+extern "__sdr_tlab_alloc_masked" def alloc(total: Int, header: Int, bytes: Int, mask: Int): Ptr
+pub extern "take_addr" def takeAddr(): CFnPtr ((Int, Int, Int, Int) -> Ptr) = __rtFnPtr(alloc)
+EOF
+for opt in -O0 -O2 -g; do
+    t89_expect_forbidden __sdr_tlab_alloc_masked "$SIDRA_BIN" --no-project --freestanding "$opt" \
+        -e "$T89_DIR/tlab_address.sdr" -o "$T89_DIR/address.ll"
+    for mode in -e -c; do
+        t89_expect_forbidden __sdr_tlab_alloc_masked "$SIDRA_BIN" --no-project --freestanding "$opt" \
+            "$mode" "$T89_DIR/tlab_direct.sdr" -o "$T89_DIR/direct.out"
+        t89_expect_forbidden __sdr_tlab_alloc_atomic "$SIDRA_BIN" --no-project --freestanding "$opt" \
+            "$mode" "$T89_DIR/tlab/src/main.sdr" -o "$T89_DIR/standalone.out"
+        (cd "$T89_DIR/tlab" && t89_expect_forbidden __sdr_tlab_alloc_atomic "$T89_COMPILER" \
+            build --freestanding "$opt" "$mode" -o "$T89_DIR/project.out")
+    done
+done
+echo "PASS [t89_tlab_provenance]: direct and indirect reserved externs rejected in IR and object builds"
 
 cat > "$T89_DIR/explicit_gc_plus_implicit.sdr" << 'EOF'
 extern "gc_alloc_atomic" def c_gc_alloc_atomic(sz: Int): Ptr
@@ -25029,6 +25099,26 @@ if [ "$T89_NEG17_RC" -eq 0 ] || ! printf '%s' "$T89_NEG17" | grep -q "forbidden 
     echo "FAIL [t89_neg_freeze_with_extern]: implicit arrayFreeze must still be rejected even when gc_alloc_atomic_uninit extern is declared, got rc=$T89_NEG17_RC: $T89_NEG17" >&2
     exit 1
 fi
+
+# A real extern call and an implicit allocation can name the very same symbol.
+cat > "$T89_DIR/mixed_freeze.sdr" << 'EOF'
+extern "gc_alloc_atomic_uninit" def explicitAlloc(sz: Int): Ptr
+pub extern "t89_mixed_freeze" def mixedFreeze(a: MutArray Int): ImmArray Int = {
+    let _ = explicitAlloc(8);
+    arrayFreeze(a)
+}
+EOF
+cat > "$T89_DIR/mixed_freeze_ptr.sdr" << 'EOF'
+extern "gc_alloc_atomic_uninit" def explicitAlloc(sz: Int): Ptr
+extern ptr def callAlloc(f: CFnPtr (Int -> Ptr), sz: Int): Ptr
+pub extern "t89_mixed_freeze_ptr" def mixedFreezePtr(a: MutArray Int): ImmArray Int = {
+    let _ = callAlloc(__rtFnPtr(explicitAlloc), 8);
+    arrayFreeze(a)
+}
+EOF
+for input in mixed_freeze mixed_freeze_ptr; do
+    t89_expect_forbidden gc_alloc_atomic_uninit "$SIDRA_BIN" --freestanding -g -e "$T89_DIR/$input.sdr" -o "$T89_DIR/$input.ll"
+done
 
 # 89y. `--dump-core` handles `__rtKeepAlive` cleanly (registered in `isRuntimeIntrinsic`)
 cat > "$T89_DIR/keep_dump.sdr" << 'EOF'
