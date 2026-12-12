@@ -398,6 +398,8 @@ def main(): Void = {
     printLn(intToStr(n + readMod1() + readMod2() + readMod3() + readMod4()))
 }
 EOF
+# Keep this fixture above the single-CGU cutoff after reachability DCE.
+awk 'BEGIN { for (i=1; i<=16; i++) print "pub def api" i "(x: Int): Int = x + " i }' >> "$TMP_DIR/mcgu/src/main.sdr"
 
 cat > "$TMP_DIR/mcgu_cc_wrap.sh" << 'EOF'
 #!/bin/sh

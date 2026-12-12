@@ -567,7 +567,7 @@ def main(): Void = {
 }
 EOF
 
-"$ABS_SIDRA_BIN" -e -O2 -o "$TMP_DIR/p83_alloc_licm.ll" "$TMP_DIR/p83_alloc_licm.sdr"
+"$ABS_SIDRA_BIN" -c -e -O2 -o "$TMP_DIR/p83_alloc_licm.ll" "$TMP_DIR/p83_alloc_licm.sdr"
 verify_ir "$TMP_DIR/p83_alloc_licm.ll"
 "$PYTHON" - "$TMP_DIR/p83_alloc_licm.ll" << 'PYEOF'
 import re, sys

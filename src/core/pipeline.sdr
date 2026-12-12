@@ -11,7 +11,7 @@ use sys.env.getEnv
 use sys.gc.{pin, unpin}
 use builtins.{isCFnPtrTypedIntrinsic, isFreestandingMode}
 use ast.{
-    Span, Type, TyVoid, TyArr,
+    Span, isPublicVis, Type, TyVoid, TyArr,
     ScmMono, ScmPoly, ScmPolyConstrained,
     schemeBody, schemeTypeParams, typeToString, sortUniqueStrings, listContainsStr, patBoundNames,
     LitStr, LitUnit,
@@ -95,11 +95,31 @@ def scanLiveRefsInTerm(tm: TaggedTerm, fns: Map String FunDef, live: Map String 
                 }
             }
         },
-        TmMakeCls(_, cls, _) -> mark(cls.clsEntry),
+        TmMakeCls(_, cls, _) -> { mark(cls.clsEntry); forEach(cls.clsFvs, mark) },
         TmVar(v) -> if (mapContains(fns, v)) mark(v),
         _ -> (),
     };
     eachChild(tm, c -> scanLiveRefsInTerm(c, fns, live, wl))
+}
+
+// Only a complete native executable has a closed link boundary. Module
+// visibility alone does not export an imported helper from the executable.
+// Keep the entry module's public API and both spellings accepted by
+// shouldExportSymbol. Tests/benches synthesize a main, and dispatch tables
+// lower to ordinary values, closure entries or cFnPtrTyped literals.
+def nativeLinkRoots(inf: InferOutput, exports: List String): Map String Bool = {
+    let roots = mapNew();
+    mapInsert(roots, "main", true);
+    forEach(exports, name -> {
+        mapInsert(roots, name, true);
+        mapInsert(roots, "$root." + name, true)
+    });
+    forEach(inf.defs, (d: Def) -> {
+        if (isPublicVis(d.vis) && (!strContains(d.ident, ".") || strStartsWith(d.ident, "$root."))) {
+            mapInsert(roots, d.ident, true)
+        }
+    });
+    roots
 }
 
 def pruneDeadOptimizedFns(
@@ -109,7 +129,8 @@ def pruneDeadOptimizedFns(
     cExports: List (String, String),
     ctors: List (String, Int),
     verifiedFns: Map String Bool,
-    liftedFns: Map String Bool
+    liftedFns: Map String Bool,
+    linkRoots: Option (Map String Bool)
 ): List String = {
     let live: Map String Bool = mapNew();
     let wl: Cell (List String) = cell Nil;
@@ -120,11 +141,16 @@ def pruneDeadOptimizedFns(
         };
     forEach(cExports, entry -> { let (fnm, _) = entry; mark(fnm) });
     forEach(ctors, entry -> { let (fnm, _) = entry; mark(fnm) });
+    // Verification roots are preserved in open/verification contexts.
+    // A verified annotation alone does not create a native link reference.
     forEach(fnNames, fnm -> {
-        if (mapContains(verifiedFns, fnm)) mark(fnm)
-        else forEach(mapGet(fns, fnm), (fd: FunDef) ->
-            if (!isPrunableOptimizedFn(fnm, fd, liftedFns)) mark(fnm)
-        )
+        match linkRoots {
+            Some(roots) -> if (mapContains(roots, fnm)) mark(fnm),
+            None if (mapContains(verifiedFns, fnm)) -> mark(fnm),
+            None -> forEach(mapGet(fns, fnm), (fd: FunDef) ->
+                if (!isPrunableOptimizedFn(fnm, fd, liftedFns)) mark(fnm)
+            ),
+        }
     });
     forEach(globals, (gv: GlobalValDef) -> scanLiveRefsInTerm(gv.gvInit, fns, live, wl));
     while (match @wl { Nil -> false, _ -> true }) {
@@ -155,7 +181,8 @@ def runCoreOptPasses(
     skipFns: Map String Bool,
     nextBinderId: Cell Int,
     compactOpt: Bool,
-    inlineAfterAccum: Bool
+    inlineAfterAccum: Bool,
+    linkRoots: Option (Map String Bool)
 ): (List String, List GlobalValDef, Int) = {
     let (nsFus, gFus) = fuseCoreStreams(
         fns, fnNames, globals, externs, cExports, adtReg, skipFns, nextBinderId
@@ -186,7 +213,7 @@ def runCoreOptPasses(
         fns, nsAcc, gLicm, externs, adtReg, strLitPure
     );
     let nsLive = pruneDeadOptimizedFns(
-        fns, nsAcc, gCtfe, cExports, ctors, verifiedFns, liftedFns
+        fns, nsAcc, gCtfe, cExports, ctors, verifiedFns, liftedFns, linkRoots
     );
     let gFinal = compileMatchTreesInProgram(
         fns, nsLive, gCtfe, adtReg, nextBinderId, strLitPure
@@ -259,7 +286,7 @@ pub def prepareVerifiedOptCore(
             let (nsOpt, sdrOpt2, voptCtfeFolded) = runCoreOptPasses(
                 fns2, prog.coreFnNames, @curGlobals, prog.coreExterns,
                 prog.coreCExports, prog.coreCtors, prog.coreAdtReg, voptCtorMap,
-                prog.coreVerifiedFns, prog.coreLiftedFns, safeFns, nextBinderId, false, false
+                prog.coreVerifiedFns, prog.coreLiftedFns, safeFns, nextBinderId, false, false, None
             );
             let escOpt = runEscapeAnalysis(fns2, nsOpt, prog.coreExterns, prog.coreAdtReg, adtVec);
             (nsOpt, sdrOpt2, escOpt, voptCtfeFolded)
@@ -708,10 +735,15 @@ data EscapeAnalysisMode {
 }
 
 pub def lowerToCoreOptModeCompact(inf: InferOutput, runEscape: Bool, runInline: Bool, compactOpt: Bool, contractMode: String): Result CoreProgram String =
-    lowerToCoreInternal(inf, if (runEscape) EscFull else EscDisabled, runInline, compactOpt, parseContractMode(contractMode), false)
+    lowerToCoreInternal(inf, if (runEscape) EscFull else EscDisabled, runInline, compactOpt, parseContractMode(contractMode), false, None)
+
+// Prune before escape analysis and CGU partitioning, never inside a
+// partial/incremental bucket. Keep open-world and diagnostic paths intact.
+pub def lowerToCoreNativeExecutable(inf: InferOutput, contractMode: String, exports: List String): Result CoreProgram String =
+    lowerToCoreInternal(inf, EscFull, true, false, parseContractMode(contractMode), false, Some(nativeLinkRoots(inf, exports)))
 
 pub def lowerToCoreNativeDevMode(inf: InferOutput, contractMode: String): Result CoreProgram String =
-    lowerToCoreInternal(inf, EscLayoutOnly, false, false, parseContractMode(contractMode), false)
+    lowerToCoreInternal(inf, EscLayoutOnly, false, false, parseContractMode(contractMode), false, None)
 
 data LowerPreOptOut {
     LowerPreOptOut {
@@ -902,7 +934,7 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode): Resul
     }
 }
 
-def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInline: Bool, compactOpt: Bool, parsedContractMode: ContractMode, checkConcOnly: Bool): Result CoreProgram String = {
+def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInline: Bool, compactOpt: Bool, parsedContractMode: ContractMode, checkConcOnly: Bool, linkRoots: Option (Map String Bool)): Result CoreProgram String = {
     let pre = lowerToCorePreOpt(inf, parsedContractMode)?;
     let ctx = pre.lpoCtx;
     let concreteFns = pre.lpoFns;
@@ -952,7 +984,7 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
                                         concreteFns, concreteNames1, g2, ctx.kExterns,
                                         cExportList, ctorList, inf.adtReg, ctorMap,
                                         ctx.kVerifiedFns, ctx.kLiftedFnSet, emptySkip, nextBinderId,
-                                        compactOpt, true
+                                        compactOpt, true, linkRoots
                                     )
                                 } else (concreteNames1, concreteGlobals1, 0);
                             if (!runInline) {

@@ -66,7 +66,7 @@ def main(): Void = {
 }
 EOF
 
-"$SIDRA_BIN" -e -o "$TMP_DIR/p78_ir.ll" "$TMP_DIR/p78_ir.sdr"
+"$SIDRA_BIN" -c -e -o "$TMP_DIR/p78_ir.ll" "$TMP_DIR/p78_ir.sdr"
 verify_ir "$TMP_DIR/p78_ir.ll"
 
 "$PYTHON" - "$TMP_DIR/p78_ir.ll" << 'PYEOF'
@@ -502,7 +502,7 @@ def main(): Void = {
 }
 EOF
 
-"$SIDRA_BIN" -e -O2 -o "$TMP_DIR/p78_gc_stress.ll" "$TMP_DIR/p78_gc_stress.sdr"
+"$SIDRA_BIN" -c -e -O2 -o "$TMP_DIR/p78_gc_stress.ll" "$TMP_DIR/p78_gc_stress.sdr"
 verify_ir "$TMP_DIR/p78_gc_stress.ll"
 "$PYTHON" - "$TMP_DIR/p78_gc_stress.ll" << 'PYEOF'
 import re, sys
@@ -579,7 +579,7 @@ lines.extend([
 ])
 open(sys.argv[1], "w").write("\n".join(lines) + "\n")
 PYEOF
-"$SIDRA_BIN" -e -O2 -o "$TMP_DIR/p78_deep_nest.ll" "$TMP_DIR/p78_deep_nest.sdr"
+"$SIDRA_BIN" -c -e -O2 -o "$TMP_DIR/p78_deep_nest.ll" "$TMP_DIR/p78_deep_nest.sdr"
 verify_ir "$TMP_DIR/p78_deep_nest.ll"
 "$PYTHON" - "$TMP_DIR/p78_deep_nest.ll" << 'PYEOF'
 import re, sys
@@ -635,7 +635,7 @@ def main(): Void = {
     printLn(intToStr(chainTag(arrayGet(arr, 0))) + "|" + intToStr(@b.mlVal + b.mlTag))
 }
 EOF
-"$SIDRA_BIN" -e -O2 -o "$TMP_DIR/p78_polynest.ll" "$TMP_DIR/p78_polynest.sdr"
+"$SIDRA_BIN" -c -e -O2 -o "$TMP_DIR/p78_polynest.ll" "$TMP_DIR/p78_polynest.sdr"
 verify_ir "$TMP_DIR/p78_polynest.ll"
 "$PYTHON" - "$TMP_DIR/p78_polynest.ll" << 'PYEOF'
 import re, sys
@@ -687,7 +687,7 @@ def main(): Void = {
     printLn(intToStr(arrayLen(arr)) + "|" + intToStr(@b.dlVal + b.dlTag))
 }
 EOF
-"$SIDRA_BIN" -e -O2 -o "$TMP_DIR/p78_doubling.ll" "$TMP_DIR/p78_doubling.sdr"
+"$SIDRA_BIN" -c -e -O2 -o "$TMP_DIR/p78_doubling.ll" "$TMP_DIR/p78_doubling.sdr"
 verify_ir "$TMP_DIR/p78_doubling.ll"
 "$PYTHON" - "$TMP_DIR/p78_doubling.ll" << 'PYEOF'
 import re, sys

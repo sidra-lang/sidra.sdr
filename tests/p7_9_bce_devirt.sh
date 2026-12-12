@@ -143,7 +143,7 @@ def main(): Void = {
 }
 EOF
 
-"$ABS_SIDRA_BIN" -O2 -e -o "$TMP_DIR/p79_bce_pos_o2.ll" "$TMP_DIR/p79_bce_pos.sdr" 2>"$TMP_DIR/bce_nostats.err"
+"$ABS_SIDRA_BIN" -O2 -c -e -o "$TMP_DIR/p79_bce_pos_o2.ll" "$TMP_DIR/p79_bce_pos.sdr" 2>"$TMP_DIR/bce_nostats.err"
 verify_ir "$TMP_DIR/p79_bce_pos_o2.ll"
 SIDRA_BCE_STATS=1 "$ABS_SIDRA_BIN" -O2 -e -o /dev/null "$TMP_DIR/p79_bce_pos.sdr" 2>"$TMP_DIR/bce_stats.err"
 
@@ -465,7 +465,7 @@ def main(): Void = {
 }
 EOF
 
-"$ABS_SIDRA_BIN" -O2 -e -o "$TMP_DIR/p79_bce_neg_o2.ll" "$TMP_DIR/p79_bce_neg.sdr"
+"$ABS_SIDRA_BIN" -O2 -c -e -o "$TMP_DIR/p79_bce_neg_o2.ll" "$TMP_DIR/p79_bce_neg.sdr"
 verify_ir "$TMP_DIR/p79_bce_neg_o2.ll"
 "$PYTHON" - "$TMP_DIR/p79_bce_neg_o2.ll" << 'PYEOF'
 import re, sys

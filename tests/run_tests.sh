@@ -1583,7 +1583,9 @@ def main(): Void = {
     printLn(intToStr(sum) + "|" + intToStr(vecLen(cands)) + "|" + c42.text + "|" + intToStr(floatToInt(c42.score)))
 }
 EOF
-"$SIDRA_BIN" -e -o "$TMP_DIR/t23_unbox.ll" "$TMP_DIR/t23_unbox.sdr"
+# Use compile-only IR (-c -e) for shape probes of private functions that may
+# be inlined or unreachable from main in a closed executable.
+"$SIDRA_BIN" -c -e -o "$TMP_DIR/t23_unbox.ll" "$TMP_DIR/t23_unbox.sdr"
 if awk '/define .*@makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q "gc_alloc"; then
     echo "FAIL [transparent_adt_unbox_ir]: makeView should not call gc_alloc for small non-recursive ADT" >&2
     exit 1
@@ -16534,7 +16536,7 @@ def main(): Void = {
 EOF
 
 EXPECTED_T67="0,1,30|N,SN,SS9|E,rev-42|22,15,14|3,5,-1,4|live-63,live-63,glob-77,none|pin-8,none,2|tsk,4"
-"$SIDRA_BIN" -e -o "$TMP_DIR/t67_niche.ll" "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr"
+"$SIDRA_BIN" -c -e -o "$TMP_DIR/t67_niche.ll" "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr"
 for fn in optStrId optListId optFnId optArrId optNodeId; do
     if ! grep -qE "^define .*fastcc .*@${fn}\(ptr ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
         echo "FAIL [t67_niche_ir_${fn}]: expected ${fn} to lower Option<non-null ptr> to fastcc ptr without %fvs" >&2
@@ -16842,7 +16844,7 @@ def main(): Void = {
 }
 EOF
 EXPECTED_T67_BZERO="VN/VN/VN|VN/VN/VN|VJNN/VJNN|VN/VN/VN|PPE/PPE|V/V"
-"$SIDRA_BIN" -e -o "$TMP_DIR/t67_bzero.ll" "$TMP_DIR/t67_boxed_zero_init.sdr"
+"$SIDRA_BIN" -c -e -o "$TMP_DIR/t67_bzero.ll" "$TMP_DIR/t67_boxed_zero_init.sdr"
 "$SIDRA_BIN" -e -g -o "$TMP_DIR/t67_bzero_dbg.ll" "$TMP_DIR/t67_boxed_zero_init.sdr"
 for fn in clearLayerGrow clearTreeA clearTreeB clearHkCarrier clearHkOption; do
     if ! grep -qE "^define internal .*ptr @${fn}\(" "$TMP_DIR/t67_bzero.ll"; then
@@ -18152,7 +18154,7 @@ def main(): Void = {
 }
 EOF
 EXPECTED_T71="178|1|1|40|24|1|1|45|5|1|18|11"
-"$SIDRA_BIN" -e -o "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
+"$SIDRA_BIN" -c -e -o "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
 # Positive IR layout checks: unboxed 16B / 8B structs and 8B null-niche
 if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @makeRose\(i64 ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%arg1\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_rose]: expected Rose Int to unbox to fastcc { i64, ptr }" >&2
@@ -18705,7 +18707,7 @@ def main(): Void = {
 }
 EOF
 EXPECTED_T72="7|1210|12|11|66|12|1|111"
-"$SIDRA_BIN" -e -o "$TMP_DIR/t72_nullable_boxed.ll" "$TMP_DIR/t72_nullable_boxed.sdr"
+"$SIDRA_BIN" -c -e -o "$TMP_DIR/t72_nullable_boxed.ll" "$TMP_DIR/t72_nullable_boxed.sdr"
 # Verify Nil lowers to `null`, Cons(Int, List Int) allocates 16B with mask 2 (word 1 = tail),
 # Cons(String, List String) allocates 16B with mask 3 (word 0 = String, word 1 = tail),
 # and isNilInt checks `icmp eq ptr ..., null` without any load.
@@ -22349,7 +22351,7 @@ def main(): Void = {
     printLn(intToStr(s1) + "|" + intToStr(t1) + "|" + intToStr(@wsum) + "|" + intToStr(@listLenSum))
 }
 EOF
-"$SIDRA_BIN" -e -o "$T87_ROOT/p41_alloc.ll" "$T87_ROOT/p41_alloc.sdr"
+"$SIDRA_BIN" -c -e -o "$T87_ROOT/p41_alloc.ll" "$T87_ROOT/p41_alloc.sdr"
 # Verify @__sdr_tlab_alloc_masked has NO zloop and falls back to @gc_alloc_masked_uninit
 T87_MASKED_IR="$(awk '/^define internal noalias nonnull ptr @__sdr_tlab_alloc_masked\(/,/^}/' "$T87_ROOT/p41_alloc.ll")"
 if printf "%s\n" "$T87_MASKED_IR" | grep -q "zloop\|llvm.cttz"; then
@@ -26704,7 +26706,7 @@ def main(): Void = {
     match arrayGet(a, 0) { ValueU(s) -> printLn(s), NoU -> () }
 }
 EOF
-"$SIDRA_BIN" --no-project -e "$T89_DIR/t89_a3_user_u16_gc.sdr" -o "$T89_DIR/t89_a3_user_u16_gc.ll"
+"$SIDRA_BIN" --no-project -c -e "$T89_DIR/t89_a3_user_u16_gc.sdr" -o "$T89_DIR/t89_a3_user_u16_gc.ll"
 assert_eq "t89_a3_user_u16_typed_array" "1" "$(awk '/^define .*@mkArr\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_user_u16_gc.ll" | grep -c "call .*@gc_alloc_typed_array" | awk '{print ($1 >= 1)}')"
 
 cat > "$T89_DIR/t89_a3_user_u16_ffi.sdr" << 'EOF'
@@ -27971,7 +27973,7 @@ def main(): Void = {
 }
 EOF
 
-"$SIDRA_BIN" -e "$T92_DIR/lean_ir.sdr" -o "$T92_DIR/lean_ir.ll"
+"$SIDRA_BIN" -c -e "$T92_DIR/lean_ir.sdr" -o "$T92_DIR/lean_ir.ll"
 "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T92_DIR/lean_ir.sdr" -o "$T92_DIR/lean_ir_o2"
 "$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T92_DIR/lean_ir.sdr" -o "$T92_DIR/lean_ir_dev"
 "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T92_DIR/lean_ir.sdr" -o "$T92_DIR/lean_ir_dbg"
@@ -28104,6 +28106,8 @@ def main(): Void = {
     printLn(intToStr(a + b + @counter))
 }
 EOF
+# Keep this fixture above the single-CGU cutoff after reachability DCE.
+awk 'BEGIN { for (i=1; i<=16; i++) print "pub def api" i "(x: Int): Int = x + " i }' >> "$T92_MCGU/src/main.sdr"
 T92_SIDRA_ABS="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 T92_RT_ABS="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 if [ -z "$EXE_EXT" ]; then
@@ -28295,7 +28299,7 @@ def main(): Void = {
 }
 EOF
 
-"$SIDRA_BIN" -e "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup.ll"
+"$SIDRA_BIN" -c -e "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup.ll"
 "$SIDRA_BIN" -e -g "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup_dbg.ll"
 "$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T93_DIR/dedup.sdr" -o "$T93_DIR/dedup_dev$EXE_EXT"
@@ -28382,7 +28386,7 @@ def main(): Void = {
     printLn(intToStr(distinct) + "|" + intToStr(cbA(5) + cbB(6)))
 }
 EOF
-"$SIDRA_BIN" -e "$T93_DIR/cexport_dedup.sdr" -o "$T93_DIR/cexport_dedup.ll"
+"$SIDRA_BIN" -c -e "$T93_DIR/cexport_dedup.sdr" -o "$T93_DIR/cexport_dedup.ll"
 "$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T93_DIR/cexport_dedup.sdr" -o "$T93_DIR/cexport_dedup_o2$EXE_EXT"
 assert_eq "t93b_trampoline_and_cexport" "1|35" "$("$T93_DIR/cexport_dedup_o2$EXE_EXT")"
 python3 - "$T93_DIR/cexport_dedup.ll" << 'PYEOF'
@@ -28796,7 +28800,7 @@ def main(): Void = {
     printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9) + "|" + intToStr(r10))
 }
 EOF
-"$SIDRA_BIN" -e "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag.ll"
+"$SIDRA_BIN" -c -e "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag.ll"
 "$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag_dev$EXE_EXT"
 "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T94_DIR/safepoint_dag.sdr" -o "$T94_DIR/safepoint_dag_dbg$EXE_EXT"
@@ -29118,7 +29122,7 @@ def main(): Void = {
     printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(@c))
 }
 EOF
-"$SIDRA_BIN" -e "$T94_DIR/interproc_attrs.sdr" -o "$T94_DIR/interproc_attrs.ll"
+"$SIDRA_BIN" -c -e "$T94_DIR/interproc_attrs.sdr" -o "$T94_DIR/interproc_attrs.ll"
 "$SIDRA_BIN" -g -e "$T94_DIR/interproc_attrs.sdr" -o "$T94_DIR/interproc_attrs_dbg.ll"
 "$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T94_DIR/interproc_attrs.sdr" -o "$T94_DIR/interproc_attrs_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --opt=2 --no-cache --runtime "$SIDRA_RUNTIME" "$T94_DIR/interproc_attrs.sdr" -o "$T94_DIR/interproc_attrs_mc$EXE_EXT"
@@ -29233,7 +29237,7 @@ if grep -q "warning\[" "$T95_DIR/check.out"; then
     echo "FAIL [p62_str_concat_n_check_clean]: unexpected warnings: $(cat "$T95_DIR/check.out")" >&2
     exit 1
 fi
-"$SIDRA_BIN" -e tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n.ll"
+"$SIDRA_BIN" -c -e tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n.ll"
 "$SIDRA_BIN" -g -e tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n_dbg.ll"
 "$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --opt=2 --no-cache --runtime "$SIDRA_RUNTIME" tests/str_concat_n.sdr -o "$T95_DIR/str_concat_n_mc$EXE_EXT"
@@ -29379,7 +29383,7 @@ def main() = {
     printLn(intToStr(computeFolded(5)))
 }
 EOF
-"$SIDRA_BIN" -e "$T96_DIR/t95_const_fold.sdr" -o "$T96_DIR/t95_const_fold.ll"
+"$SIDRA_BIN" -c -e "$T96_DIR/t95_const_fold.sdr" -o "$T96_DIR/t95_const_fold.ll"
 "$PYTHON" - "$T96_DIR/t95_const_fold.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
@@ -29817,7 +29821,7 @@ def main(): Void = {
     )
 }
 EOF
-"$SIDRA_BIN" -e "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree.ll"
+"$SIDRA_BIN" -c -e "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree.ll"
 "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T97_DIR/match_tree.sdr" -o "$T97_DIR/match_tree_dev$EXE_EXT"
 T95_EXPECTED="31|140|1947|1353|33240|656|4321|194|74|85|68|51|156|true"
@@ -33659,7 +33663,7 @@ def main(): Void = {
 }
 EOF
 
-"$SIDRA_BIN" -e -O2 -o "$T102_DIR/p72_attrs.ll" "$T102_DIR/p72_attrs.sdr"
+"$SIDRA_BIN" -c -e -O2 -o "$T102_DIR/p72_attrs.ll" "$T102_DIR/p72_attrs.sdr"
 "$SIDRA_BIN" -g -e -o "$T102_DIR/p72_attrs_dbg.ll" "$T102_DIR/p72_attrs.sdr"
 "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$T102_DIR/p72_attrs_o2$EXE_EXT" "$T102_DIR/p72_attrs.sdr"
 EXPECTED_T102="109|60|15|17|18|18|20|42|15|1|5|0|1|0|1|0|21|2|2"
@@ -33880,6 +33884,8 @@ def main(): Void = {
     printLn(intToStr(r1 + r2 + s))
 }
 EOF
+# Keep this fixture above the single-CGU cutoff after reachability DCE.
+awk 'BEGIN { for (i=1; i<=16; i++) print "pub def api" i "(x: Int): Int = x + " i }' >> "$T102_MC/src/main.sdr"
 T102_SIDRA_ABS="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 T102_RT_ABS="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 if [ -z "$EXE_EXT" ]; then
@@ -34221,7 +34227,7 @@ if grep -q "warning\[" "$T101_DIR/pzc_check.out"; then
     echo "FAIL [plate_zero_cost_check]: unexpected warnings: $(cat "$T101_DIR/pzc_check.out")" >&2
     exit 1
 fi
-SIDRA_HOF_STATS=1 "$SIDRA_BIN" -O2 -e tests/plate_zero_cost.sdr -o "$T101_DIR/pzc.ll" 2> "$T101_DIR/pzc_hof.err"
+SIDRA_HOF_STATS=1 "$SIDRA_BIN" -O2 -c -e tests/plate_zero_cost.sdr -o "$T101_DIR/pzc.ll" 2> "$T101_DIR/pzc_hof.err"
 "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/plate_zero_cost.sdr -o "$T101_DIR/pzc_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" tests/plate_zero_cost.sdr -o "$T101_DIR/pzc_dev$EXE_EXT"
 assert_eq "p1_plate_zero_cost_o2_gc_evac" "PLATE_ZERO_COST_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T101_DIR/pzc_o2$EXE_EXT")"
@@ -34252,7 +34258,7 @@ if grep -q "warning\[" "$T101_DIR/fesc_check.out"; then
     echo "FAIL [plate_zero_cost_foreign_check]: unexpected warnings: $(cat "$T101_DIR/fesc_check.out")" >&2
     exit 1
 fi
-"$SIDRA_BIN" -O2 -e "$T101_DIR/foreign_escape.sdr" -o "$T101_DIR/foreign_escape.ll"
+"$SIDRA_BIN" -O2 -c -e "$T101_DIR/foreign_escape.sdr" -o "$T101_DIR/foreign_escape.ll"
 "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T101_DIR/foreign_escape.sdr" -o "$T101_DIR/foreign_escape$EXE_EXT"
 assert_eq "p1_foreign_ptr_escape_native" "FOREIGN_ESCAPE_OK" "$("$T101_DIR/foreign_escape$EXE_EXT")"
 "$PYTHON" - "$T101_DIR/pzc.ll" "$T101_DIR/pzc_hof.err" "$T101_DIR/foreign_escape.ll" << 'PYEOF'
