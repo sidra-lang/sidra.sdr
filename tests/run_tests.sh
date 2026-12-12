@@ -34333,5 +34333,36 @@ done
 echo "PASS [agent_docs_diff_guard]"
 PASS=$((PASS + 1))
 
+# 121. Native reachability: closed executable vs open compile-only IR
+cat > "$TMP_DIR/reach.sdr" <<'EOF'
+use std.str.intToStr
+use sys.ffi.{fnPtrTyped, fnPtrRaw}
+extern ptr def invoke(fp: Ptr, x: Int): Int
+def neverA(x: Int): Int = neverB(x + 1)
+def neverB(x: Int): Int = neverA(x + 2)
+pub def publicApi(x: Int): Int = x + 3
+def requested(x: Int): Int = x + 4
+extern "host_entry" def entry(x: Int): Int = x + 5
+def callback(x: Int): Int = x + 6
+def saved: Cell Int = cell 0
+extern init(100) def initialize(): Void = saved <- 12
+def table: Cell (Int -> Int) = cell ((x: Int) -> @saved + x)
+def main(): Void = printLn(intToStr((@table)(invoke(fnPtrRaw(fnPtrTyped(callback)), 24))))
+EOF
+"$SIDRA_BIN" --no-project -O2 -e --export requested "$TMP_DIR/reach.sdr" -o "$TMP_DIR/reach.ll"
+"$SIDRA_BIN" --no-project -O2 -c -e "$TMP_DIR/reach.sdr" -o "$TMP_DIR/open.ll"
+"$PYTHON" - "$TMP_DIR/reach.ll" "$TMP_DIR/open.ll" <<'PYEOF'
+import re, sys
+def symbols(path):
+    with open(path, encoding="utf-8") as f:
+        return set(re.findall(r'^define [^@\n]*@"?([^"(]+)"?\(', f.read(), re.M))
+closed, opened = map(symbols, sys.argv[1:])
+assert {"publicApi", "requested", "host_entry", "callback", "initialize"} <= closed, closed
+dead = {"neverA", "neverB"}
+assert dead <= opened and not dead.intersection(closed), (closed, opened)
+PYEOF
+"$SIDRA_BIN" --no-project -O2 --export requested --runtime "$SIDRA_RUNTIME" "$TMP_DIR/reach.sdr" -o "$TMP_DIR/reach$EXE_EXT"
+assert_eq "native_reachable_callback_ctor_global_closure" "42" "$("$TMP_DIR/reach$EXE_EXT")"
+
 echo "All $PASS end-to-end test suites passed!"
 
