@@ -30496,7 +30496,7 @@ def walkDiscardOther3(n: Int, cut: Int, calls: Cell Int): IdChain3 = {
     else if (n == cut) IdLink3(n, walkDiscardOther3(n - 1, cut, calls))
     else { let _ = walkDiscardOther3(n - 1, cut, calls); IdOther3 }
 }
-def walkDiscardConstCtor(n: Int, cut: Int, calls: Cell Int): IdChain = {
+pub def walkDiscardConstCtor(n: Int, cut: Int, calls: Cell Int): IdChain = {
     calls <- @calls + 1;
     if (n <= 0) IdEnd
     else if (n == cut) IdLink(n, walkDiscardConstCtor(n - 1, cut, calls))
