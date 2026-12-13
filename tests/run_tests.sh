@@ -19257,6 +19257,27 @@ assert_eq "conc_p1_wmax1_self_help" "conc_p1_wmax1_par_ok" "$T78C_OUT"
 T78C2_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c_p1_wmax1_par.sdr")"
 assert_eq "conc_p2_wmax2_deep_self_help" "conc_p1_wmax1_par_ok" "$T78C2_OUT"
 
+# 78c3. B3 regression: SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 nested awaitCancel must make forward progress (no pool deadlock)
+cat > "$TMP_DIR/t78c3_p1_wmax1_await_cancel.sdr" << 'EOF'
+use std.conc.{spawn, await, awaitCancel, cancelSourceNew, cancelToken, Completed}
+
+def main(): Void = {
+    let src = cancelSourceNew();
+    let tok = cancelToken(src);
+    let outer = spawn(() -> {
+        let inner = spawn(() -> 12345);
+        match awaitCancel(inner, tok) {
+            Completed(v) -> v,
+            _ -> -1,
+        }
+    });
+    if (await(outer) != 12345) panic("bad wmax1 nested awaitCancel");
+    printLn("conc_p1_wmax1_await_cancel_ok")
+}
+EOF
+T78C3_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c3_p1_wmax1_await_cancel.sdr")"
+assert_eq "conc_p1_wmax1_await_cancel" "conc_p1_wmax1_await_cancel_ok" "$T78C3_OUT"
+
 # 78g. Soft-depth cap transition (P=1 -> W_max=2) with mixed queue [B, T] where B waits on MVar filled by T
 cat > "$TMP_DIR/t78g_soft_depth_cap_transition.sdr" << 'EOF'
 use std.conc.{spawn, await, mvarEmpty, mvarPut, mvarTake}

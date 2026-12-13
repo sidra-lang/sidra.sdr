@@ -74,6 +74,7 @@ typedef struct {
     WSAEVENT write_wake_ev; /* lazily-created stream write wakeup relay */
     int is_listener;
     int is_udp;
+    int family;
     int nonblocking;
     int32_t read_timeout_ms;
     int32_t write_timeout_ms;
@@ -178,6 +179,7 @@ static int64_t sdr_sock_alloc_fd_full(SOCKET s, WSAEVENT close_ev, WSAEVENT acce
         chosen->write_wake_ev = WSA_INVALID_EVENT;
         chosen->is_listener = is_listener;
         chosen->is_udp = 0;
+        chosen->family = AF_INET;
         chosen->nonblocking = nonblocking ? 1 : 0;
         chosen->read_timeout_ms = 0;
         chosen->write_timeout_ms = 0;
@@ -253,6 +255,7 @@ static int32_t sdr_sock_release(int64_t tok)
             slot->write_ready_seq = 0ULL;
             slot->owner_poller_handle = 0;
             slot->is_udp = 0;
+            slot->family = AF_INET;
             slot->in_use = 0;
             slot->closing = 0;
             slot->gen = sdr_net_tok_next_gen(slot->gen);
@@ -1501,16 +1504,29 @@ static void sdr_win_format_sockaddr(
     }
 }
 
-static int64_t sdr_win_sock_alloc_udp(SOCKET s)
+static int64_t sdr_win_sock_alloc_udp(SOCKET s, int family)
 {
     int64_t tok = sdr_sock_alloc_fd_full(s, WSA_INVALID_EVENT, WSA_INVALID_EVENT, 0, 0);
     if (tok > 0) {
         AcquireSRWLockExclusive(&g_win_tab_mu);
         sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
-        if (slot != NULL) slot->is_udp = 1;
+        if (slot != NULL) {
+            slot->is_udp = 1;
+            slot->family = family;
+        }
         ReleaseSRWLockExclusive(&g_win_tab_mu);
     }
     return tok;
+}
+
+static int sdr_win_sock_get_family(int64_t tok)
+{
+    int fam = AF_UNSPEC;
+    AcquireSRWLockShared(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
+    if (slot != NULL) fam = slot->family;
+    ReleaseSRWLockShared(&g_win_tab_mu);
+    return fam;
 }
 
 int64_t sdr_net_udp_bind(const char *host, int32_t port)
@@ -1534,13 +1550,16 @@ int64_t sdr_net_udp_bind(const char *host, int32_t port)
     /* Suppress spurious ICMP Port Unreachable WSAECONNRESET on unconnected UDP sockets */
     BOOL conn_reset = FALSE;
     DWORD bytes_ret = 0;
-    (void)WSAIoctl(s, SIO_UDP_CONNRESET, &conn_reset, sizeof(conn_reset), NULL, 0, &bytes_ret, NULL, NULL);
+    if (WSAIoctl(s, SIO_UDP_CONNRESET, &conn_reset, sizeof(conn_reset), NULL, 0, &bytes_ret, NULL, NULL) != 0) {
+        /* Best-effort: older/non-standard providers may not implement SIO_UDP_CONNRESET */
+        (void)WSAGetLastError();
+    }
 
     if (bind(s, (const struct sockaddr *)&ss, sslen) != 0) {
         closesocket(s);
         return -1;
     }
-    int64_t tok = sdr_win_sock_alloc_udp(s);
+    int64_t tok = sdr_win_sock_alloc_udp(s, ss.ss_family);
     if (tok < 0) closesocket(s);
     return tok;
 }
@@ -1574,10 +1593,12 @@ int32_t sdr_net_udp_connect_iter(int64_t fd, void *iter_raw)
 {
     sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)iter_raw;
     if (it == NULL || it->count == 0) return SDR_IO_INVALID_ARG;
+    int fam = sdr_win_sock_get_family(fd);
     SOCKET s = sdr_sock_acquire(fd);
     if (s == INVALID_SOCKET) return SDR_IO_CLOSED;
-    int32_t rc = SDR_IO_ERR_GENERIC;
+    int32_t rc = SDR_IO_INVALID_ARG;
     for (uint32_t i = 0; i < it->count; i++) {
+        if (fam != AF_UNSPEC && it->cands[i].family != fam) continue;
         if (connect(s, (const struct sockaddr *)&it->cands[i].addr, it->cands[i].addrlen) == 0) {
             rc = SDR_IO_OK;
             break;
@@ -1852,6 +1873,82 @@ int32_t sdr_net_udp_send_to(int64_t fd, const void *buf, int32_t len, const char
     return out;
 }
 
+int32_t sdr_net_udp_try_send_to_iter(int64_t fd, const void *buf, int32_t len, void *iter_raw)
+{
+    sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)iter_raw;
+    if (buf == NULL || len < 0 || it == NULL || it->count == 0) return SDR_IO_INVALID_ARG;
+    int fam = sdr_win_sock_get_family(fd);
+    const sdr_win_addr_cand_t *chosen = NULL;
+    for (uint32_t i = 0; i < it->count; i++) {
+        if (fam == AF_UNSPEC || it->cands[i].family == fam) {
+            chosen = &it->cands[i];
+            break;
+        }
+    }
+    if (chosen == NULL) return SDR_IO_INVALID_ARG;
+    SOCKET s = sdr_sock_acquire(fd);
+    if (s == INVALID_SOCKET) return SDR_IO_CLOSED;
+    int32_t out = SDR_IO_ERR_GENERIC;
+    for (;;) {
+        int n = sendto(s, (const char *)buf, len, 0, (const struct sockaddr *)&chosen->addr, chosen->addrlen);
+        if (n >= 0) {
+            sdr_win_note_write_progress(fd);
+            out = (int32_t)n;
+            break;
+        }
+        int err = WSAGetLastError();
+        if (err == WSAEINTR) continue;
+        if (err == WSAEWOULDBLOCK) {
+            sdr_sock_note_wouldblock(fd, 1);
+            out = SDR_IO_WOULDBLOCK;
+            break;
+        }
+        out = sdr_io_err_from_wsa(err);
+        break;
+    }
+    (void)sdr_sock_release(fd);
+    return out;
+}
+
+int32_t sdr_net_udp_send_to_iter(int64_t fd, const void *buf, int32_t len, void *iter_raw)
+{
+    sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)iter_raw;
+    if (buf == NULL || len < 0 || it == NULL || it->count == 0) return -1;
+    int fam = sdr_win_sock_get_family(fd);
+    const sdr_win_addr_cand_t *chosen = NULL;
+    for (uint32_t i = 0; i < it->count; i++) {
+        if (fam == AF_UNSPEC || it->cands[i].family == fam) {
+            chosen = &it->cands[i];
+            break;
+        }
+    }
+    if (chosen == NULL) return -1;
+    int user_nb = 0;
+    SOCKET s = sdr_sock_acquire_ex(fd, NULL, NULL, &user_nb);
+    if (s == INVALID_SOCKET) return -1;
+
+    int32_t tms = sdr_win_sock_get_timeout_ms(fd, 1);
+    int has_deadline = (tms > 0);
+    ULONGLONG deadline = has_deadline ? (GetTickCount64() + (ULONGLONG)tms) : 0ULL;
+    int32_t out = -1;
+    for (;;) {
+        uint64_t pre_wseq = 0ULL;
+        if (!sdr_win_sock_begin_write_attempt(fd, &pre_wseq)) break;
+        int n = sendto(s, (const char *)buf, len, 0, (const struct sockaddr *)&chosen->addr, chosen->addrlen);
+        if (n >= 0) { sdr_win_note_write_progress(fd); out = (int32_t)n; break; }
+        int err = WSAGetLastError();
+        if (err == WSAEINTR) continue;
+        if (err == WSAEWOULDBLOCK) {
+            if (user_nb || sdr_win_sock_is_closing(fd)) break;
+            if (sdr_win_wait_ready(fd, s, 1, deadline, has_deadline, pre_wseq) > 0) continue;
+            break;
+        }
+        break;
+    }
+    (void)sdr_sock_release(fd);
+    return out;
+}
+
 int32_t sdr_net_udp_send(int64_t fd, const void *buf, int32_t len)
 {
     if (buf == NULL || len < 0) return -1;
@@ -2053,6 +2150,11 @@ void *sdr_net_resolve_host_iter_sync(const char *host)
     return (void *)sdr_win_resolve_connect_iter_ex(host, 0, 0);
 }
 
+void *sdr_net_resolve_udp_iter_sync(const char *host, int32_t port)
+{
+    return (void *)sdr_win_resolve_connect_iter_ex(host, port, 1);
+}
+
 int64_t sdr_net_tcp_connect_timeout(const char *host, int32_t port, int32_t timeout_ms)
 {
     if (timeout_ms <= 0) return sdr_net_tcp_connect(host, port);
@@ -2119,6 +2221,7 @@ typedef struct sdr_win_dns_job {
     int32_t port;
     int32_t is_udp;
     volatile LONG cancelled;
+    int in_queue;
     int refs;
     void *result_iter;
     sdr_dns_wake_fn wake_fn;
@@ -2127,14 +2230,34 @@ typedef struct sdr_win_dns_job {
 } sdr_win_dns_job_t;
 
 #define SDR_DNS_MAX_WORKERS 8
+#define SDR_DNS_MAX_QUEUE   1024
 #define SDR_DNS_IDLE_MS     30000u
 
 static SRWLOCK g_win_dns_mu = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_win_dns_cv = CONDITION_VARIABLE_INIT;
 static sdr_win_dns_job_t *g_win_dns_head = NULL;
 static sdr_win_dns_job_t *g_win_dns_tail = NULL;
-static int g_win_dns_workers = 0;
+static int g_win_dns_qlen = 0;
+static int g_win_dns_live_workers = 0;
+static int g_win_dns_starting_workers = 0;
 static int g_win_dns_idle = 0;
+static volatile LONG g_win_dns_test_fail_spawns = 0;
+
+void sdr_net_test_set_dns_fail_spawn(int32_t count)
+{
+    InterlockedExchange(&g_win_dns_test_fail_spawns, (LONG)(count > 0 ? count : 0));
+}
+
+static int sdr_win_dns_consume_fail_spawn(void)
+{
+    LONG cur = InterlockedCompareExchange(&g_win_dns_test_fail_spawns, 0, 0);
+    while (cur > 0) {
+        LONG prev = InterlockedCompareExchange(&g_win_dns_test_fail_spawns, cur - 1, cur);
+        if (prev == cur) return 1;
+        cur = prev;
+    }
+    return 0;
+}
 
 static void sdr_win_dns_job_unref(sdr_win_dns_job_t *job)
 {
@@ -2158,6 +2281,10 @@ static void sdr_win_dns_job_unref(sdr_win_dns_job_t *job)
 static DWORD WINAPI sdr_win_dns_worker_main(LPVOID arg)
 {
     (void)arg;
+    AcquireSRWLockExclusive(&g_win_dns_mu);
+    g_win_dns_starting_workers--;
+    g_win_dns_live_workers++;
+    ReleaseSRWLockExclusive(&g_win_dns_mu);
     for (;;) {
         AcquireSRWLockExclusive(&g_win_dns_mu);
         while (g_win_dns_head == NULL) {
@@ -2165,7 +2292,7 @@ static DWORD WINAPI sdr_win_dns_worker_main(LPVOID arg)
             BOOL ok = SleepConditionVariableSRW(&g_win_dns_cv, &g_win_dns_mu, SDR_DNS_IDLE_MS, 0);
             g_win_dns_idle--;
             if (!ok && GetLastError() == ERROR_TIMEOUT && g_win_dns_head == NULL) {
-                g_win_dns_workers--;
+                g_win_dns_live_workers--;
                 ReleaseSRWLockExclusive(&g_win_dns_mu);
                 return 0;
             }
@@ -2174,6 +2301,8 @@ static DWORD WINAPI sdr_win_dns_worker_main(LPVOID arg)
         g_win_dns_head = job->next;
         if (g_win_dns_head == NULL) g_win_dns_tail = NULL;
         job->next = NULL;
+        job->in_queue = 0;
+        if (g_win_dns_qlen > 0) g_win_dns_qlen--;
         ReleaseSRWLockExclusive(&g_win_dns_mu);
 
         void *iter = NULL;
@@ -2228,45 +2357,60 @@ void *sdr_net_dns_submit(const char *host, int32_t port, int32_t is_udp, sdr_dns
     job->wake_ctx = wake_ctx;
 
     int need_spawn = 0;
+    int queue_full = 0;
     AcquireSRWLockExclusive(&g_win_dns_mu);
-    if (g_win_dns_tail != NULL) g_win_dns_tail->next = job;
-    else g_win_dns_head = job;
-    g_win_dns_tail = job;
-    if (g_win_dns_idle > 0) {
-        WakeConditionVariable(&g_win_dns_cv);
-    } else if (g_win_dns_workers < SDR_DNS_MAX_WORKERS) {
-        g_win_dns_workers++;
-        need_spawn = 1;
+    if (g_win_dns_qlen >= SDR_DNS_MAX_QUEUE) {
+        queue_full = 1;
+    } else {
+        job->in_queue = 1;
+        if (g_win_dns_tail != NULL) g_win_dns_tail->next = job;
+        else g_win_dns_head = job;
+        g_win_dns_tail = job;
+        g_win_dns_qlen++;
+        if (g_win_dns_idle > 0) {
+            WakeConditionVariable(&g_win_dns_cv);
+        } else if ((g_win_dns_live_workers + g_win_dns_starting_workers) < SDR_DNS_MAX_WORKERS) {
+            g_win_dns_starting_workers++;
+            need_spawn = 1;
+        }
     }
     ReleaseSRWLockExclusive(&g_win_dns_mu);
 
+    if (queue_full) {
+        free(job->host);
+        free(job);
+        return NULL;
+    }
+
     if (need_spawn) {
-        HANDLE th = CreateThread(NULL, 0, sdr_win_dns_worker_main, NULL, 0, NULL);
+        HANDLE th = sdr_win_dns_consume_fail_spawn()
+            ? NULL
+            : CreateThread(NULL, 0, sdr_win_dns_worker_main, NULL, 0, NULL);
         if (th != NULL) {
+            /* Worker atomically transitions starting_workers -> live_workers on entry */
             CloseHandle(th);
         } else {
+            sdr_win_dns_job_t *orphaned = NULL;
             AcquireSRWLockExclusive(&g_win_dns_mu);
-            g_win_dns_workers--;
-            int no_workers = (g_win_dns_workers == 0);
-            if (no_workers) {
-                /* Unlink job if zero workers exist to service it */
-                sdr_win_dns_job_t **pp = &g_win_dns_head;
-                sdr_win_dns_job_t *prev = NULL;
-                while (*pp != NULL) {
-                    if (*pp == job) {
-                        *pp = job->next;
-                        if (g_win_dns_tail == job) g_win_dns_tail = prev;
-                        break;
-                    }
-                    prev = *pp;
-                    pp = &(*pp)->next;
+            g_win_dns_starting_workers--;
+            if (g_win_dns_live_workers == 0 && g_win_dns_starting_workers == 0) {
+                orphaned = g_win_dns_head;
+                g_win_dns_head = NULL;
+                g_win_dns_tail = NULL;
+                g_win_dns_qlen = 0;
+                for (sdr_win_dns_job_t *cur = orphaned; cur != NULL; cur = cur->next) {
+                    cur->in_queue = 0;
                 }
             }
             ReleaseSRWLockExclusive(&g_win_dns_mu);
-            if (no_workers) {
-                free(job->host);
-                free(job);
-                return NULL;
+            while (orphaned != NULL) {
+                sdr_win_dns_job_t *nxt = orphaned->next;
+                orphaned->next = NULL;
+                if (orphaned->wake_fn != NULL) {
+                    orphaned->wake_fn(orphaned->wake_ctx);
+                }
+                sdr_win_dns_job_unref(orphaned);
+                orphaned = nxt;
             }
         }
     }
@@ -2289,6 +2433,34 @@ void sdr_net_dns_release(void *job_raw)
     sdr_win_dns_job_t *job = (sdr_win_dns_job_t *)job_raw;
     if (job == NULL) return;
     InterlockedExchange(&job->cancelled, 1);
+    int unlinked_from_queue = 0;
+    sdr_dns_wake_fn wake_fn = NULL;
+    void *wake_ctx = NULL;
+    AcquireSRWLockExclusive(&g_win_dns_mu);
+    if (job->in_queue) {
+        sdr_win_dns_job_t **pp = &g_win_dns_head;
+        sdr_win_dns_job_t *prev = NULL;
+        while (*pp != NULL) {
+            if (*pp == job) {
+                *pp = job->next;
+                if (g_win_dns_tail == job) g_win_dns_tail = prev;
+                job->next = NULL;
+                job->in_queue = 0;
+                if (g_win_dns_qlen > 0) g_win_dns_qlen--;
+                unlinked_from_queue = 1;
+                wake_fn = job->wake_fn;
+                wake_ctx = job->wake_ctx;
+                break;
+            }
+            prev = *pp;
+            pp = &(*pp)->next;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_win_dns_mu);
+    if (unlinked_from_queue) {
+        if (wake_fn != NULL) wake_fn(wake_ctx);
+        sdr_win_dns_job_unref(job);
+    }
     sdr_win_dns_job_unref(job);
 }
 
@@ -2345,6 +2517,7 @@ typedef struct {
     int wake_w;
     int is_listener;
     int is_udp;
+    int family;
     int nonblocking;
 } sdr_posix_sock_slot_t;
 
@@ -2409,6 +2582,7 @@ static int64_t sdr_posix_sock_alloc(int fd, int wake_r, int wake_w, int is_liste
         chosen->wake_w = wake_w;
         chosen->is_listener = is_listener;
         chosen->is_udp = 0;
+        chosen->family = AF_INET;
         chosen->nonblocking = nonblocking ? 1 : 0;
         tok = sdr_net_tok_make(chosen->idx, chosen->gen);
     }
@@ -2462,6 +2636,7 @@ static int sdr_posix_sock_release(sdr_posix_sock_slot_t *slot)
         slot->wake_w = -1;
         slot->is_listener = 0;
         slot->is_udp = 0;
+        slot->family = AF_INET;
         slot->nonblocking = 0;
         slot->gen = sdr_net_tok_next_gen(slot->gen);
         slot->in_use = 0;
@@ -2507,6 +2682,7 @@ void sdr_net_posix_release_fd(int64_t tok)
             slot->wake_w = -1;
             slot->is_listener = 0;
             slot->is_udp = 0;
+            slot->family = AF_INET;
             slot->nonblocking = 0;
             slot->gen = sdr_net_tok_next_gen(slot->gen);
             slot->in_use = 0;
@@ -3653,9 +3829,24 @@ int64_t sdr_net_udp_bind(const char *host, int32_t port)
     sdr_posix_sock_slot_t *slot = sdr_posix_slot_by_idx_locked(sdr_net_tok_idx(tok));
     if (slot != NULL && slot->in_use && slot->gen == sdr_net_tok_gen(tok)) {
         slot->is_udp = 1;
+        slot->family = ss.ss_family;
     }
     pthread_mutex_unlock(&g_posix_tab_mu);
     return tok;
+}
+
+static int sdr_posix_sock_get_family(int64_t tok)
+{
+    if (!sdr_net_tok_is_canonical(tok)) return AF_UNSPEC;
+    int fam = AF_UNSPEC;
+    pthread_mutex_lock(&g_posix_tab_mu);
+    sdr_posix_sock_slot_t *slot = sdr_posix_slot_by_idx_locked(sdr_net_tok_idx(tok));
+    if (slot != NULL && slot->in_use && slot->gen == sdr_net_tok_gen(tok)
+        && !__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE)) {
+        fam = slot->family;
+    }
+    pthread_mutex_unlock(&g_posix_tab_mu);
+    return fam;
 }
 
 int32_t sdr_net_udp_local_port(int64_t tok)
@@ -3692,14 +3883,16 @@ int32_t sdr_net_udp_connect_iter(int64_t tok, void *iter_raw)
 {
     sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)iter_raw;
     if (it == NULL || it->count == 0) return SDR_IO_INVALID_ARG;
+    int fam = sdr_posix_sock_get_family(tok);
     int fd = -1;
     sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
     if (slot == NULL || fd < 0) {
         if (slot != NULL) (void)sdr_posix_sock_release(slot);
         return SDR_IO_CLOSED;
     }
-    int32_t rc = SDR_IO_ERR_GENERIC;
+    int32_t rc = SDR_IO_INVALID_ARG;
     for (uint32_t i = 0; i < it->count; i++) {
+        if (fam != AF_UNSPEC && it->cands[i].family != fam) continue;
         if (connect(fd, (const struct sockaddr *)&it->cands[i].addr, it->cands[i].addrlen) == 0) {
             rc = SDR_IO_OK;
             break;
@@ -4038,6 +4231,102 @@ int32_t sdr_net_udp_send_to(int64_t tok, const void *buf, int32_t len, const cha
     return out;
 }
 
+int32_t sdr_net_udp_try_send_to_iter(int64_t tok, const void *buf, int32_t len, void *iter_raw)
+{
+    sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)iter_raw;
+    if (buf == NULL || len < 0 || it == NULL || it->count == 0) return SDR_IO_INVALID_ARG;
+    int fam = sdr_posix_sock_get_family(tok);
+    const sdr_posix_addr_cand_t *chosen = NULL;
+    for (uint32_t i = 0; i < it->count; i++) {
+        if (fam == AF_UNSPEC || it->cands[i].family == fam) {
+            chosen = &it->cands[i];
+            break;
+        }
+    }
+    if (chosen == NULL) return SDR_IO_INVALID_ARG;
+    int fd = -1;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return SDR_IO_CLOSED;
+    }
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_DONTWAIT
+    flags |= MSG_DONTWAIT;
+#endif
+    int32_t res = SDR_IO_ERR_GENERIC;
+    for (;;) {
+        if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) {
+            res = SDR_IO_CLOSED;
+            break;
+        }
+        ssize_t n = sendto(fd, buf, (size_t)len, flags, (const struct sockaddr *)&chosen->addr, chosen->addrlen);
+        if (n >= 0) { res = (int32_t)n; break; }
+        int err = errno;
+        if (err == EINTR) continue;
+        res = sdr_io_err_from_errno(err);
+        break;
+    }
+    (void)sdr_posix_sock_release(slot);
+    return res;
+}
+
+int32_t sdr_net_udp_send_to_iter(int64_t tok, const void *buf, int32_t len, void *iter_raw)
+{
+    sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)iter_raw;
+    if (buf == NULL || len < 0 || it == NULL || it->count == 0) return -1;
+    int fam = sdr_posix_sock_get_family(tok);
+    const sdr_posix_addr_cand_t *chosen = NULL;
+    for (uint32_t i = 0; i < it->count; i++) {
+        if (fam == AF_UNSPEC || it->cands[i].family == fam) {
+            chosen = &it->cands[i];
+            break;
+        }
+    }
+    if (chosen == NULL) return -1;
+    int fd = -1, wake_r = -1, user_nb = 0;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, &wake_r, &user_nb);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return -1;
+    }
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    int tms = -1, tms_loaded = 0, has_deadline = 0;
+    int64_t deadline = 0;
+    int32_t out = -1;
+    for (;;) {
+        if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) break;
+        ssize_t n = sendto(fd, buf, (size_t)len, flags, (const struct sockaddr *)&chosen->addr, chosen->addrlen);
+        if (n >= 0) { out = (int32_t)n; break; }
+        int err = errno;
+        if (err == EINTR) {
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
+            continue;
+        }
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            if (user_nb || __atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) break;
+            if (!tms_loaded) {
+                tms = sdr_posix_get_timeout_ms(fd, SO_SNDTIMEO);
+                has_deadline = (tms > 0);
+                if (has_deadline) deadline = sdr_net_mono_now_ms() + (int64_t)tms;
+                tms_loaded = 1;
+            }
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
+            if (sdr_posix_wait_fd_wake(slot, fd, wake_r, POLLOUT, has_deadline, deadline) > 0) continue;
+            break;
+        }
+        break;
+    }
+    (void)sdr_posix_sock_release(slot);
+    return out;
+}
+
 int32_t sdr_net_udp_send(int64_t tok, const void *buf, int32_t len)
 {
     if (buf == NULL || len < 0) return -1;
@@ -4247,6 +4536,11 @@ void *sdr_net_resolve_host_iter_sync(const char *host)
     return (void *)sdr_posix_resolve_connect_iter_ex(host, 0, 0);
 }
 
+void *sdr_net_resolve_udp_iter_sync(const char *host, int32_t port)
+{
+    return (void *)sdr_posix_resolve_connect_iter_ex(host, port, 1);
+}
+
 int64_t sdr_net_tcp_connect_timeout(const char *host, int32_t port, int32_t timeout_ms)
 {
     if (timeout_ms <= 0) return sdr_net_tcp_connect(host, port);
@@ -4329,6 +4623,7 @@ typedef struct sdr_posix_dns_job {
     int32_t port;
     int32_t is_udp;
     int cancelled;
+    int in_queue;
     int refs;
     void *result_iter;
     sdr_dns_wake_fn wake_fn;
@@ -4337,14 +4632,34 @@ typedef struct sdr_posix_dns_job {
 } sdr_posix_dns_job_t;
 
 #define SDR_DNS_MAX_WORKERS 8
+#define SDR_DNS_MAX_QUEUE   1024
 #define SDR_DNS_IDLE_SEC    30
 
 static pthread_mutex_t g_posix_dns_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_posix_dns_cv = PTHREAD_COND_INITIALIZER;
 static sdr_posix_dns_job_t *g_posix_dns_head = NULL;
 static sdr_posix_dns_job_t *g_posix_dns_tail = NULL;
-static int g_posix_dns_workers = 0;
+static int g_posix_dns_qlen = 0;
+static int g_posix_dns_live_workers = 0;
+static int g_posix_dns_starting_workers = 0;
 static int g_posix_dns_idle = 0;
+static int32_t g_posix_dns_test_fail_spawns = 0;
+
+void sdr_net_test_set_dns_fail_spawn(int32_t count)
+{
+    __atomic_store_n(&g_posix_dns_test_fail_spawns, count > 0 ? count : 0, __ATOMIC_RELEASE);
+}
+
+static int sdr_posix_dns_consume_fail_spawn(void)
+{
+    int32_t cur = __atomic_load_n(&g_posix_dns_test_fail_spawns, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&g_posix_dns_test_fail_spawns, &cur, cur - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static void sdr_posix_dns_job_unref(sdr_posix_dns_job_t *job)
 {
@@ -4368,6 +4683,10 @@ static void sdr_posix_dns_job_unref(sdr_posix_dns_job_t *job)
 static void *sdr_posix_dns_worker_main(void *arg)
 {
     (void)arg;
+    pthread_mutex_lock(&g_posix_dns_mu);
+    g_posix_dns_starting_workers--;
+    g_posix_dns_live_workers++;
+    pthread_mutex_unlock(&g_posix_dns_mu);
     for (;;) {
         pthread_mutex_lock(&g_posix_dns_mu);
         while (g_posix_dns_head == NULL) {
@@ -4378,7 +4697,7 @@ static void *sdr_posix_dns_worker_main(void *arg)
             int wr = pthread_cond_timedwait(&g_posix_dns_cv, &g_posix_dns_mu, &ts);
             g_posix_dns_idle--;
             if (wr == ETIMEDOUT && g_posix_dns_head == NULL) {
-                g_posix_dns_workers--;
+                g_posix_dns_live_workers--;
                 pthread_mutex_unlock(&g_posix_dns_mu);
                 return NULL;
             }
@@ -4387,6 +4706,8 @@ static void *sdr_posix_dns_worker_main(void *arg)
         g_posix_dns_head = job->next;
         if (g_posix_dns_head == NULL) g_posix_dns_tail = NULL;
         job->next = NULL;
+        job->in_queue = 0;
+        if (g_posix_dns_qlen > 0) g_posix_dns_qlen--;
         pthread_mutex_unlock(&g_posix_dns_mu);
 
         void *iter = NULL;
@@ -4441,49 +4762,68 @@ void *sdr_net_dns_submit(const char *host, int32_t port, int32_t is_udp, sdr_dns
     job->wake_ctx = wake_ctx;
 
     int need_spawn = 0;
+    int queue_full = 0;
     pthread_mutex_lock(&g_posix_dns_mu);
-    if (g_posix_dns_tail != NULL) g_posix_dns_tail->next = job;
-    else g_posix_dns_head = job;
-    g_posix_dns_tail = job;
-    if (g_posix_dns_idle > 0) {
-        pthread_cond_signal(&g_posix_dns_cv);
-    } else if (g_posix_dns_workers < SDR_DNS_MAX_WORKERS) {
-        g_posix_dns_workers++;
-        need_spawn = 1;
+    if (g_posix_dns_qlen >= SDR_DNS_MAX_QUEUE) {
+        queue_full = 1;
+    } else {
+        job->in_queue = 1;
+        if (g_posix_dns_tail != NULL) g_posix_dns_tail->next = job;
+        else g_posix_dns_head = job;
+        g_posix_dns_tail = job;
+        g_posix_dns_qlen++;
+        if (g_posix_dns_idle > 0) {
+            pthread_cond_signal(&g_posix_dns_cv);
+        } else if ((g_posix_dns_live_workers + g_posix_dns_starting_workers) < SDR_DNS_MAX_WORKERS) {
+            g_posix_dns_starting_workers++;
+            need_spawn = 1;
+        }
     }
     pthread_mutex_unlock(&g_posix_dns_mu);
 
+    if (queue_full) {
+        free(job->host);
+        free(job);
+        return NULL;
+    }
+
     if (need_spawn) {
-        pthread_t tid;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        if (pthread_create(&tid, &attr, sdr_posix_dns_worker_main, NULL) != 0) {
+        int spawn_ok = 0;
+        if (!sdr_posix_dns_consume_fail_spawn()) {
+            pthread_t tid;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&tid, &attr, sdr_posix_dns_worker_main, NULL) == 0) {
+                spawn_ok = 1;
+            }
             pthread_attr_destroy(&attr);
+        }
+        if (spawn_ok) {
+            /* Worker atomically transitions starting_workers -> live_workers on entry */
+        } else {
+            sdr_posix_dns_job_t *orphaned = NULL;
             pthread_mutex_lock(&g_posix_dns_mu);
-            g_posix_dns_workers--;
-            int no_workers = (g_posix_dns_workers == 0);
-            if (no_workers) {
-                sdr_posix_dns_job_t **pp = &g_posix_dns_head;
-                sdr_posix_dns_job_t *prev = NULL;
-                while (*pp != NULL) {
-                    if (*pp == job) {
-                        *pp = job->next;
-                        if (g_posix_dns_tail == job) g_posix_dns_tail = prev;
-                        break;
-                    }
-                    prev = *pp;
-                    pp = &(*pp)->next;
+            g_posix_dns_starting_workers--;
+            if (g_posix_dns_live_workers == 0 && g_posix_dns_starting_workers == 0) {
+                orphaned = g_posix_dns_head;
+                g_posix_dns_head = NULL;
+                g_posix_dns_tail = NULL;
+                g_posix_dns_qlen = 0;
+                for (sdr_posix_dns_job_t *cur = orphaned; cur != NULL; cur = cur->next) {
+                    cur->in_queue = 0;
                 }
             }
             pthread_mutex_unlock(&g_posix_dns_mu);
-            if (no_workers) {
-                free(job->host);
-                free(job);
-                return NULL;
+            while (orphaned != NULL) {
+                sdr_posix_dns_job_t *nxt = orphaned->next;
+                orphaned->next = NULL;
+                if (orphaned->wake_fn != NULL) {
+                    orphaned->wake_fn(orphaned->wake_ctx);
+                }
+                sdr_posix_dns_job_unref(orphaned);
+                orphaned = nxt;
             }
-        } else {
-            pthread_attr_destroy(&attr);
         }
     }
     return (void *)job;
@@ -4505,6 +4845,34 @@ void sdr_net_dns_release(void *job_raw)
     sdr_posix_dns_job_t *job = (sdr_posix_dns_job_t *)job_raw;
     if (job == NULL) return;
     __atomic_store_n(&job->cancelled, 1, __ATOMIC_RELEASE);
+    int unlinked_from_queue = 0;
+    sdr_dns_wake_fn wake_fn = NULL;
+    void *wake_ctx = NULL;
+    pthread_mutex_lock(&g_posix_dns_mu);
+    if (job->in_queue) {
+        sdr_posix_dns_job_t **pp = &g_posix_dns_head;
+        sdr_posix_dns_job_t *prev = NULL;
+        while (*pp != NULL) {
+            if (*pp == job) {
+                *pp = job->next;
+                if (g_posix_dns_tail == job) g_posix_dns_tail = prev;
+                job->next = NULL;
+                job->in_queue = 0;
+                if (g_posix_dns_qlen > 0) g_posix_dns_qlen--;
+                unlinked_from_queue = 1;
+                wake_fn = job->wake_fn;
+                wake_ctx = job->wake_ctx;
+                break;
+            }
+            prev = *pp;
+            pp = &(*pp)->next;
+        }
+    }
+    pthread_mutex_unlock(&g_posix_dns_mu);
+    if (unlinked_from_queue) {
+        if (wake_fn != NULL) wake_fn(wake_ctx);
+        sdr_posix_dns_job_unref(job);
+    }
     sdr_posix_dns_job_unref(job);
 }
 

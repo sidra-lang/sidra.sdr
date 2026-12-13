@@ -281,7 +281,9 @@ pub def fiberYield(): Void = __concFiberYield()
 /// Return `true` when executing inside a scheduled M:N Fiber.
 pub def isInFiber(): Bool = __concFiberInFiber()
 
-/// Lightweight point-in-time snapshot of M:N Fiber runtime scheduler counters.
+/// Lightweight approximate snapshot of M:N Fiber runtime scheduler counters.
+/// Counters are sampled lock-free without a global freeze; `runnable` includes currently
+/// executing Fibers (`active - parked`), and `steals` counts total Fibers stolen across workers.
 pub data FiberStats : Eq {
     workers: Int,
     active: Int,
@@ -363,6 +365,8 @@ pub def waitCancelled(tok: CancelToken): Void = match tok {
 /// Run `body` with `tok` installed as the current Fiber's ambient `CancelToken`, restoring the
 /// previous token before returning. While active inside a Fiber, `sys.time.sleepMs`, `sys.net`
 /// TCP/UDP/DNS operations, and `sys.proc` pipe operations wake immediately when `tok` cancels.
+/// Outside a Fiber (on a plain OS thread), `withCancel` has no ambient fiber slot and simply
+/// runs `body()` directly (use explicit `*Cancel` operations on OS threads).
 pub def withCancel(tok: CancelToken, body: () -> a): a = match tok {
     CancelToken(c) -> {
         let (hasPrev, prev) = __concFiberCancelSwap(true, c);
@@ -433,6 +437,9 @@ pub def chanRecvCancel(ch: Chan a, tok: CancelToken): WaitResult (Option a) = ma
 }
 
 /// Await `Task t`, waking immediately with `Cancelled` if `tok` cancels before `t` completes.
+/// Cancelling the wait does not abort `t` itself (it continues running on its worker). When an
+/// OS thread-pool worker awaits a queued inner task at pool saturation (`SIDRA_THREADS ==
+/// SIDRA_MAX_THREADS`), the runtime self-helps the inner task inline to guarantee forward progress.
 pub def awaitCancel(t: Task a, tok: CancelToken): WaitResult a = match tok {
     CancelToken(c) -> match __concTaskAwaitCancel(t, c) {
         (ok, v) -> if (ok) Completed(v) else Cancelled,
@@ -477,25 +484,15 @@ def scopeTryAcquireSlot(active: AtomicInt): Bool = {
     @ok
 }
 
-def scopeReleaseSlot(active: AtomicInt, doneMv: MVar Void): Void =
-    if (atomicAdd(active, -1) == 1) {
-        mvarPut(doneMv, ())
-    } else ()
-
 /// Spawn `f` as a child Fiber owned by `scope`. The child inherits `scopeToken(scope)`
-/// as its ambient `CancelToken` and is guaranteed to finish before `fiberScope` returns.
+/// as its ambient `CancelToken` and is guaranteed to finish AND publish its `Task` result
+/// (`fiberIsReady(child) == true`) before `fiberScope` returns.
 pub def scopeSpawn(scope: FiberScope, f: () -> a): Fiber a =
     if (!scopeTryAcquireSlot(scope.active)) {
         panic("scopeSpawn: cannot spawn into an already-finished FiberScope")
     } else {
         let tok = scopeToken(scope);
-        let activeRef = scope.active;
-        let doneRef = scope.done;
-        fiberSpawn(() -> {
-            let res = withCancel(tok, f);
-            scopeReleaseSlot(activeRef, doneRef);
-            res
-        })
+        Fiber(__concFiberSpawnScoped(() -> withCancel(tok, f), scope.active, scope.done))
     }
 
 def runFiberScopeWithSource(src: CancelSource, body: FiberScope -> a): a = {
@@ -531,8 +528,18 @@ pub def fiberScopeWithCancel(parentTok: CancelToken, body: FiberScope -> a): a =
     runFiberScopeWithSource(cancelChild(parentTok), body)
 
 /// Execute `body` with a `FiberScope` that automatically triggers cancellation after
-/// `timeoutMs` milliseconds, still waiting for all spawned children to converge before returning.
+/// `timeoutMs` milliseconds (and also inherits cancellation from any enclosing Fiber's
+/// ambient `CancelToken`), still waiting for all spawned children to converge before returning.
 pub def fiberScopeWithTimeout(timeoutMs: Int, body: FiberScope -> a): a = {
-    let src = cancelSourceWithTimeout(timeoutMs);
+    let src = match currentCancelToken() {
+        Some(parentTok) -> {
+            let ch = cancelChild(parentTok);
+            match ch {
+                CancelSource(c) -> __concCancelArmTimeout(c, timeoutMs),
+            };
+            ch
+        },
+        None -> cancelSourceWithTimeout(timeoutMs),
+    };
     runFiberScopeWithSource(src, body)
 }

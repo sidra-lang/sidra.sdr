@@ -99,6 +99,7 @@ extern noalloc "sdr_net_connect_iter_addr_str" def c_net_iter_addr_str(
     cap: Int32
 ): Int32
 extern "sdr_net_resolve_host_iter_sync" def c_net_resolve_host_sync(host: String): Option Ptr
+extern "sdr_net_resolve_udp_iter_sync" def c_net_resolve_udp_sync(host: String, port: Int32): Option Ptr
 extern noalloc "sdr_fiber_notify_new" def c_fiber_notify_new(): Ptr
 extern noalloc "sdr_fiber_notify_signal_fn" def c_fiber_notify_signal_fn(): CFnPtr (Ptr -> Void)
 extern noalloc "sdr_fiber_notify_wait" def c_fiber_notify_wait(ev: Ptr, deadlineNs: Int): Int32
@@ -127,6 +128,12 @@ extern "sdr_net_udp_try_send_to" def c_udp_try_send_to_scoped(
     host: String,
     port: Int32
 ): Int32
+extern "sdr_net_udp_try_send_to_iter" def c_udp_try_send_to_iter_scoped(
+    fd: Int,
+    buf: ScopedPtr,
+    len: Int32,
+    iter: Ptr
+): Int32
 extern "sdr_net_udp_try_send" def c_udp_try_send_scoped(fd: Int, buf: ScopedPtr, len: Int32): Int32
 extern "sdr_net_udp_recv_from" def c_udp_recv_from_scoped(
     fd: Int,
@@ -144,6 +151,12 @@ extern "sdr_net_udp_send_to" def c_udp_send_to_scoped(
     len: Int32,
     host: String,
     port: Int32
+): Int32
+extern "sdr_net_udp_send_to_iter" def c_udp_send_to_iter_scoped(
+    fd: Int,
+    buf: ScopedPtr,
+    len: Int32,
+    iter: Ptr
 ): Int32
 extern "sdr_net_udp_send" def c_udp_send_scoped(fd: Int, buf: ScopedPtr, len: Int32): Int32
 
@@ -1345,31 +1358,20 @@ pub def udpRecvBytes(sock: UdpSocket, buf: Bytes, maxLen: Int): Result Int Strin
     },
 }
 
-def resolveSingleIpForUdp(host: String, port: Int, deadlineNs: Int): Result String String =
-    match c_net_resolve_numeric_iter(host, intToI32(port), 1i32) {
-        Some(it) -> {
-            c_tcp_connect_iter_close(it);
-            Ok(host)
-        },
-        None -> {
-            let iter =
-                if (c_in_fiber() != 0i32) fiberResolveIter(host, port, true, deadlineNs)?
-                else match c_net_resolve_host_sync(host) {
-                    Some(it) -> it,
-                    None -> returnErr("failed to resolve " + host)?,
-                };
-            let addrs = extractIterHosts(iter);
-            c_tcp_connect_iter_close(iter);
-            match addrs {
-                Cons(first, _) -> Ok(first),
-                Nil -> Err("failed to resolve " + host),
-            }
+def resolveUdpIter(host: String, port: Int, deadlineNs: Int): Result Ptr String =
+    if (c_in_fiber() != 0i32) {
+        fiberResolveIter(host, port, true, deadlineNs)
+    } else match c_net_resolve_numeric_iter(host, intToI32(port), 1i32) {
+        Some(it) -> Ok(it),
+        None -> match c_net_resolve_udp_sync(host, intToI32(port)) {
+            Some(it) -> Ok(it),
+            None -> Err("failed to resolve " + host),
         },
     }
 
-def returnErr(msg: String): Result Ptr String = Err(msg)
-
 /// Send `buf[0..len)` as a single UDP datagram to `host:port` (Fiber-aware uncolored I/O).
+/// Selects the first resolved address matching `sock`'s bound address family (IPv4 or IPv6),
+/// preserving original `sockaddr` metadata (including IPv6 scope IDs).
 pub def udpSendToBytes(sock: UdpSocket, buf: Bytes, len: Int, host: String, port: Int): Result Int String = match sock {
     UdpSocket(fd) -> {
         let cap = bytesLen(buf);
@@ -1380,47 +1382,54 @@ pub def udpSendToBytes(sock: UdpSocket, buf: Bytes, len: Int, host: String, port
             if (c_in_fiber() != 0i32) {
                 let (isNb, toMs) = fiberNetMeta(fd, true)?;
                 let deadlineNs = if (toMs > 0) c_mono_ns() + toMs * 1000000 else 0;
-                let targetHost = resolveSingleIpForUdp(host, port, deadlineNs)?;
-                let registered = cell false;
-                let done = cell false;
-                let outN = cell 0;
-                let err = cell "";
-                while (!@done) {
-                    let seq = if (@registered) c_fiber_io_seq(0i32, fd, 1i32) else 0;
-                    let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
-                        c_udp_try_send_to_scoped(fd, p, intToI32(chunk), targetHost, intToI32(port))
-                    ));
-                    if (n >= 0) { outN <- n; done <- true }
-                    else if (n == -2) {
-                        if (isNb) {
-                            err <- "udp send failed";
-                            done <- true
-                        } else if (!@registered) {
-                            match fiberEnsureNetReg(fd, false) {
-                                Err(e) -> { err <- e; done <- true },
-                                Ok(()) -> registered <- true,
-                            }
-                        } else if (seq < 0) {
-                            err <- "udp send failed";
-                            done <- true
-                        } else {
-                            let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 1i32, seq, deadlineNs));
-                            if (wrc != 0) {
-                                err <- fiberWaitErrMsg("udp send", wrc);
+                let iter = resolveUdpIter(host, port, deadlineNs)?;
+                if (deadlineNs > 0 && c_mono_ns() >= deadlineNs) {
+                    c_tcp_connect_iter_close(iter);
+                    Err("udp send timed out")
+                } else {
+                    let registered = cell false;
+                    let done = cell false;
+                    let outN = cell 0;
+                    let err = cell "";
+                    while (!@done) {
+                        let seq = if (@registered) c_fiber_io_seq(0i32, fd, 1i32) else 0;
+                        let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
+                            c_udp_try_send_to_iter_scoped(fd, p, intToI32(chunk), iter)
+                        ));
+                        if (n >= 0) { outN <- n; done <- true }
+                        else if (n == -2) {
+                            if (isNb) {
+                                err <- "udp send failed";
                                 done <- true
+                            } else if (!@registered) {
+                                match fiberEnsureNetReg(fd, false) {
+                                    Err(e) -> { err <- e; done <- true },
+                                    Ok(()) -> registered <- true,
+                                }
+                            } else if (seq < 0) {
+                                err <- "udp send failed";
+                                done <- true
+                            } else {
+                                let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 1i32, seq, deadlineNs));
+                                if (wrc != 0) {
+                                    err <- fiberWaitErrMsg("udp send", wrc);
+                                    done <- true
+                                }
                             }
+                        } else {
+                            err <- "udp send failed";
+                            done <- true
                         }
-                    } else {
-                        err <- "udp send failed";
-                        done <- true
-                    }
-                };
-                if (strLen(@err) > 0) Err(@err) else Ok(@outN)
+                    };
+                    c_tcp_connect_iter_close(iter);
+                    if (strLen(@err) > 0) Err(@err) else Ok(@outN)
+                }
             } else {
-                let targetHost = resolveSingleIpForUdp(host, port, 0)?;
+                let iter = resolveUdpIter(host, port, 0)?;
                 let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
-                    c_udp_send_to_scoped(fd, p, intToI32(chunk), targetHost, intToI32(port))
+                    c_udp_send_to_iter_scoped(fd, p, intToI32(chunk), iter)
                 ));
+                c_tcp_connect_iter_close(iter);
                 if (n < 0) Err("udp send failed")
                 else Ok(n)
             }
