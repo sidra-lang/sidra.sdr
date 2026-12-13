@@ -15,8 +15,6 @@
 
 /* ---- Winsock2 TCP socket helpers (`sys.net`) with generational refcounted table ---- */
 
-#define SDR_WIN_INLINE_POLLERS 4u
-
 typedef struct {
     sdr_hslot_hdr_t hdr;
     SOCKET sock;
@@ -28,10 +26,7 @@ typedef struct {
     int32_t write_timeout_ms;
     int64_t read_wb_seq;
     int64_t write_wb_seq;
-    int64_t inline_pollers[SDR_WIN_INLINE_POLLERS];
-    int64_t *extra_pollers;
-    uint32_t poller_count;
-    uint32_t extra_cap;
+    int64_t owner_poller_handle;
 } sdr_win_sock_slot_t;
 
 static INIT_ONCE _wsa_once = INIT_ONCE_STATIC_INIT;
@@ -68,10 +63,7 @@ static int32_t sdr_sock_alloc_fd_full(SOCKET s, WSAEVENT close_ev, WSAEVENT acce
         slot->write_timeout_ms = 0;
         slot->read_wb_seq = 0;
         slot->write_wb_seq = 0;
-        memset(slot->inline_pollers, 0, sizeof(slot->inline_pollers));
-        slot->extra_pollers = NULL;
-        slot->poller_count = 0u;
-        slot->extra_cap = 0u;
+        slot->owner_poller_handle = 0;
     }
     ReleaseSRWLockExclusive(&_sock_tab.mu);
     return tok;
@@ -114,7 +106,6 @@ static int32_t sdr_sock_release(int32_t tok)
     SOCKET to_close = INVALID_SOCKET;
     WSAEVENT ev_close = WSA_INVALID_EVENT;
     WSAEVENT ev_accept = WSA_INVALID_EVENT;
-    int64_t *to_free_pollers = NULL;
     void *raw = NULL;
     AcquireSRWLockExclusive(&_sock_tab.mu);
     if (sdr_htab_drop_ref_locked(&_sock_tab, tok, &raw)) {
@@ -122,16 +113,12 @@ static int32_t sdr_sock_release(int32_t tok)
         to_close = slot->sock;
         ev_close = slot->close_ev;
         ev_accept = slot->accept_ev;
-        to_free_pollers = slot->extra_pollers;
         slot->sock = INVALID_SOCKET;
         slot->close_ev = WSA_INVALID_EVENT;
         slot->accept_ev = WSA_INVALID_EVENT;
-        slot->extra_pollers = NULL;
-        slot->poller_count = 0u;
-        slot->extra_cap = 0u;
+        slot->owner_poller_handle = 0;
     }
     ReleaseSRWLockExclusive(&_sock_tab.mu);
-    free(to_free_pollers);
     if (to_close != INVALID_SOCKET) {
         (void)WSAEventSelect(to_close, NULL, 0);
     }
@@ -173,75 +160,32 @@ int sdr_net_win_read_edge_seqs(int32_t tok, int64_t *out_read_seq, int64_t *out_
     return ok;
 }
 
-static int64_t sdr_win_slot_poller_at(const sdr_win_sock_slot_t *slot, uint32_t i)
+int32_t sdr_net_win_bind_poller(int32_t tok, int64_t poller_handle)
 {
-    if (i < SDR_WIN_INLINE_POLLERS) return slot->inline_pollers[i];
-    return slot->extra_pollers[i - SDR_WIN_INLINE_POLLERS];
-}
-
-static void sdr_win_slot_poller_set(sdr_win_sock_slot_t *slot, uint32_t i, int64_t h)
-{
-    if (i < SDR_WIN_INLINE_POLLERS) slot->inline_pollers[i] = h;
-    else slot->extra_pollers[i - SDR_WIN_INLINE_POLLERS] = h;
-}
-
-int sdr_net_win_subscribe_edge_poller(int32_t tok, int64_t poller_handle)
-{
-    if (poller_handle <= 0) return 0;
-    int ok = 0;
+    if (poller_handle <= 0) return SDR_IO_INVALID_ARG;
+    int32_t rc = SDR_IO_CLOSED;
     AcquireSRWLockExclusive(&_sock_tab.mu);
     sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 1);
     if (slot != NULL) {
-        int exists = 0;
-        for (uint32_t i = 0; i < slot->poller_count; i++) {
-            if (sdr_win_slot_poller_at(slot, i) == poller_handle) {
-                exists = 1;
-                break;
-            }
-        }
-        if (exists) {
-            ok = 1;
-        } else if (slot->poller_count < SDR_WIN_INLINE_POLLERS) {
-            slot->inline_pollers[slot->poller_count++] = poller_handle;
-            ok = 1;
+        if (slot->owner_poller_handle == 0 || slot->owner_poller_handle == poller_handle) {
+            slot->owner_poller_handle = poller_handle;
+            rc = SDR_IO_OK;
         } else {
-            uint32_t extra_idx = slot->poller_count - SDR_WIN_INLINE_POLLERS;
-            if (extra_idx >= slot->extra_cap) {
-                uint32_t ncap = (slot->extra_cap == 0u) ? 8u : (slot->extra_cap * 2u);
-                int64_t *np = (int64_t *)realloc(slot->extra_pollers, (size_t)ncap * sizeof(int64_t));
-                if (np != NULL) {
-                    slot->extra_pollers = np;
-                    slot->extra_cap = ncap;
-                }
-            }
-            if (extra_idx < slot->extra_cap) {
-                slot->extra_pollers[extra_idx] = poller_handle;
-                slot->poller_count++;
-                ok = 1;
-            }
+            /* Windows AFD IOCTL_AFD_POLL supports single-Poller ownership per socket. */
+            rc = SDR_IO_INVALID_ARG;
         }
     }
     ReleaseSRWLockExclusive(&_sock_tab.mu);
-    return ok;
+    return rc;
 }
 
-void sdr_net_win_unsubscribe_edge_poller(int32_t tok, int64_t poller_handle)
+void sdr_net_win_unbind_poller(int32_t tok, int64_t poller_handle)
 {
     if (poller_handle <= 0) return;
     AcquireSRWLockExclusive(&_sock_tab.mu);
     sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 0);
-    if (slot != NULL) {
-        for (uint32_t i = 0; i < slot->poller_count; i++) {
-            if (sdr_win_slot_poller_at(slot, i) == poller_handle) {
-                uint32_t last = slot->poller_count - 1u;
-                if (i != last) {
-                    sdr_win_slot_poller_set(slot, i, sdr_win_slot_poller_at(slot, last));
-                }
-                sdr_win_slot_poller_set(slot, last, 0);
-                slot->poller_count--;
-                break;
-            }
-        }
+    if (slot != NULL && slot->owner_poller_handle == poller_handle) {
+        slot->owner_poller_handle = 0;
     }
     ReleaseSRWLockExclusive(&_sock_tab.mu);
 }
@@ -253,37 +197,20 @@ void sdr_net_win_set_edge_nudge_hook(sdr_win_edge_nudge_fn fn)
 
 static void sdr_sock_note_wouldblock(int32_t tok, int is_write)
 {
-    int64_t stack_targets[16];
-    int64_t *targets = stack_targets;
-    uint32_t ntargets = 0u;
-
+    int64_t target_poller = 0;
     AcquireSRWLockExclusive(&_sock_tab.mu);
     sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 1);
     if (slot != NULL) {
         if (is_write) slot->write_wb_seq++;
         else slot->read_wb_seq++;
-        if (slot->poller_count > 0u) {
-            if (slot->poller_count > 16u) {
-                targets = (int64_t *)malloc((size_t)slot->poller_count * sizeof(int64_t));
-            }
-            if (targets != NULL) {
-                for (uint32_t i = 0; i < slot->poller_count; i++) {
-                    targets[ntargets++] = sdr_win_slot_poller_at(slot, i);
-                }
-            }
-        }
+        target_poller = slot->owner_poller_handle;
     }
     ReleaseSRWLockExclusive(&_sock_tab.mu);
 
-    if (ntargets > 0u) {
+    if (target_poller > 0) {
         sdr_win_edge_nudge_fn fn = (sdr_win_edge_nudge_fn)InterlockedCompareExchangePointer(&_edge_nudge_hook, NULL, NULL);
-        if (fn != NULL) {
-            for (uint32_t i = 0; i < ntargets; i++) {
-                if (targets[i] != 0) fn(targets[i]);
-            }
-        }
+        if (fn != NULL) fn(target_poller);
     }
-    if (targets != NULL && targets != stack_targets) free(targets);
 }
 
 static int sdr_win_sock_is_user_nb(int32_t tok)
