@@ -201,5 +201,24 @@ int32_t sdr_net_win_bind_poller(int64_t tok, int64_t poller_handle);
 void    sdr_net_win_unbind_poller(int64_t tok, int64_t poller_handle);
 void    sdr_net_win_set_edge_nudge_hook(sdr_win_edge_nudge_fn fn);
 
+/* ---- Internal Windows overlapped pipe <-> IOCP poller bridge (`sdr_os_proc.c` <-> `sdr_os_poll.c`) ---- */
+typedef int  (*sdr_win_pipe_op_enter_fn)(int64_t poller_handle);
+typedef void (*sdr_win_pipe_op_abort_fn)(int64_t poller_handle);
+
+int     sdr_proc_win_is_canonical_pipe(int64_t tok);
+int     sdr_proc_win_is_open(int64_t tok);
+int32_t sdr_proc_win_bind_iocp(
+    int64_t tok,
+    HANDLE iocp,
+    int64_t poller_handle,
+    int64_t poll_token,
+    ULONG_PTR comp_key,
+    sdr_win_pipe_op_enter_fn enter_fn,
+    sdr_win_pipe_op_abort_fn abort_fn
+);
+void    sdr_proc_win_unbind_iocp(int64_t tok, int64_t poller_handle);
+void    sdr_proc_win_cancel_all(int64_t tok);
+int     sdr_proc_win_on_iocp_complete(OVERLAPPED *ov, DWORD bytes, DWORD win_err, int64_t *out_token, uint32_t *out_flags);
+
 #endif /* defined(_WIN32) */
 #endif /* SDR_WIN32_INTERNAL_H */

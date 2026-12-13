@@ -855,4 +855,33 @@ if [ "$OUT_FIBER_TSAN" != "FIBER_RUNTIME_ALL_OK" ]; then
 fi
 echo "PASS [tsan_fiber_runtime]: $OUT_FIBER_TSAN (TSan M:N Fiber runtime + Work-Stealing + Netpoller + Evacuating STW GC)"
 
+# Workload G: Fiber Phase 2 (UDP Netpoller + Subprocess Pipe Netpoller + Async DNS Offload + CancelToken/fiberScope + Evacuating STW GC) under ASan+UBSan & TSan
+"$SIDRA_BIN" --contracts=check -e -O1 -o "$TMP_DIR/san_fiber_phase2.ll" "tests/fiber_phase2_test.sdr"
+sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/" "$TMP_DIR/san_fiber_phase2.ll" \
+    > "$TMP_DIR/san_fiber_phase2_asan.ll"
+sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_fiber_phase2.ll" \
+    > "$TMP_DIR/san_fiber_phase2_tsan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_fiber_phase2_asan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_asan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_fiber_phase2_asan"
+"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_fiber_phase2_tsan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_fiber_phase2_tsan"
+
+OUT_P2_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
+    SIDRA_FIBER_THREADS=4 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_GC_HEAP_WORDS=4096 \
+    "$TMP_DIR/san_fiber_phase2_asan")"
+if [ "$OUT_P2_ASAN" != "FIBER_PHASE2_ALL_OK" ]; then
+    echo "FAIL [asan_fiber_phase2]: expected FIBER_PHASE2_ALL_OK, got '$OUT_P2_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_fiber_phase2]: $OUT_P2_ASAN (ASan+UBSan Fiber Phase 2: UDP + Pipe + Async DNS + CancelToken/fiberScope)"
+
+OUT_P2_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" \
+    SIDRA_FIBER_THREADS=4 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_HEAP_WORDS=4096 \
+    "$TMP_DIR/san_fiber_phase2_tsan")"
+if [ "$OUT_P2_TSAN" != "FIBER_PHASE2_ALL_OK" ]; then
+    echo "FAIL [tsan_fiber_phase2]: expected FIBER_PHASE2_ALL_OK, got '$OUT_P2_TSAN'" >&2
+    exit 1
+fi
+echo "PASS [tsan_fiber_phase2]: $OUT_P2_TSAN (TSan Fiber Phase 2: UDP + Pipe + Async DNS + CancelToken/fiberScope)"
+
 echo "All ASan + UBSan + TSan runtime & LLVM IR stress checks passed with zero diagnostics!"

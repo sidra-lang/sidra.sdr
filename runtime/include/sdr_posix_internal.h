@@ -14,5 +14,15 @@
 int  sdr_net_posix_acquire_fd(int64_t tok);
 void sdr_net_posix_release_fd(int64_t tok);
 
+/* ---- Internal POSIX managed pipe <-> poller bridge (`sdr_os_proc.c` <-> `sdr_os_poll.c`) ----
+ *
+ * Subprocess parent-side pipes (`sys.proc.Pipe`) use 31-bit generational refcounted tokens
+ * (`tok >= 16384`, leaving `0..2` for raw stdio) so closing a pipe can never race with
+ * concurrent reads/writes, netpoller registration, or OS fd reuse.
+ */
+int  sdr_proc_posix_is_canonical_pipe(int64_t tok);
+int  sdr_proc_posix_acquire_fd(int64_t tok);
+void sdr_proc_posix_release_fd(int64_t tok);
+
 #endif /* !defined(_WIN32) */
 #endif /* SDR_POSIX_INTERNAL_H */

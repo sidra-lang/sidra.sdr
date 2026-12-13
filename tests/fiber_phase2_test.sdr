@@ -1,0 +1,881 @@
+// Sidra Fiber Runtime Phase 2 Comprehensive Regression & Stress Suite (`tests/fiber_phase2_test.sdr`)
+//
+// Covers all 4 Phase 2 capabilities across 1-worker & 4-worker schedulers and evacuating GC:
+//   1. `sys.net.UdpSocket`: `Pollable`, non-blocking `TryIo`, Fiber uncolored recv/send/connect,
+//      timeouts, concurrent close wakeup, non-blocking mode, and ambient `CancelToken`.
+//   2. `sys.proc.Pipe`: Fiber uncolored Netpoller pipe read/write (including >192KB backpressure),
+//      non-blocking 1-worker proof, concurrent close wakeup, `runCapture`/`runTimeout` inside Fibers,
+//      `Pollable` Pipe on POSIX, and ambient `CancelToken`.
+//   3. Non-blocking Fiber DNS: numeric IP fast-path, `resolveHost("localhost")`, `tcpConnect("localhost")`,
+//      deterministic delayed DNS proving 1-worker non-blocking progress, `tcpConnectTimeout`, and cancel.
+//   4. Structured concurrency & cancellation: `CancelSource`/`CancelToken`, timeout cancel, parent->child
+//      tree propagation, `sleepMsCancel`, ambient `withCancel`, `mvar*Cancel`, `chan*Cancel` (including
+//      cancel-vs-signal wakeup relay), `fiberAwaitCancel`, `fiberScope` + transitive spawns,
+//      `fiberScopeWithTimeout`, `fiberStats`, and 5x moving/evacuating GC stress.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listLen}
+use std.str.{intToStr}
+use std.path.isWinHost
+use std.bytes.{
+    Bytes, bytesNew, bytesZeroed, bytesFromString, bytesLen,
+    bytesGet, bytesSet, bytesToString, bytesSliceToString, bytesPushStr
+}
+use std.conc.{
+    Task, Fiber, spawn, await,
+    fiberSpawn, fiberAwait, fiberIsReady, fiberWaitAll, fiberYield, isInFiber,
+    FiberStats, fiberStats,
+    WaitResult, Completed, Cancelled,
+    CancelSource, CancelToken,
+    cancelSourceNew, cancelSourceWithTimeout, cancelChild, cancelToken,
+    cancel, cancelClose, isCancelled, waitCancelled,
+    withCancel, currentCancelToken, isCurrentCancelled,
+    sleepMsCancel, mvarTakeCancel, mvarPutCancel, mvarReadCancel,
+    chanSendCancel, chanRecvCancel, awaitCancel, fiberAwaitCancel,
+    FiberScope, fiberScope, fiberScopeWithCancel, fiberScopeWithTimeout,
+    scopeSpawn, scopeToken, scopeCancel,
+    AtomicInt, atomicNew, atomicLoad, atomicStore, atomicAdd,
+    MVar, mvarNew, mvarEmpty, mvarPut, mvarTake, mvarRead,
+    Chan, chanNew, chanUnbounded, chanSend, chanRecv, chanClose
+}
+use sys.time.{monotonicMs, sleepMs}
+use sys.io.{IoError, IoCancelled, TryIo, Ready, WouldBlock, IoErr, ioErrorToString, ioErrorFromRaw}
+use sys.poll.{
+    Poller, PollToken, PollEvents, PollEvent,
+    Edge, BlockForever, NonBlocking, AfterMs,
+    interestRead, interestWithMode,
+    pollerNew, pollerClose, pollEventsNew, pollEventAt,
+    pollerRegister, pollerRemove, pollWait
+}
+use sys.net.{
+    TcpListener, TcpStream, UdpSocket, UdpAddr,
+    tcpListen, tcpLocalPort, tcpAccept, tcpCloseListener,
+    tcpConnect, tcpConnectTimeout, tcpClose, tcpReadBytes, tcpWriteBytes,
+    resolveHost,
+    udpBind, udpLocalPort, udpConnect, udpClose,
+    udpSetReadTimeout, udpSetWriteTimeout, udpSetNonBlocking, udpSetBroadcast,
+    udpTryRecvFromBytes, udpTryRecvBytes, udpTrySendToBytes, udpTrySendBytes,
+    udpRecvFromBytes, udpRecvBytes, udpSendToBytes, udpSendBytes,
+    udpRecvFrom, udpSendTo
+}
+use sys.proc.{
+    Stdio, Null, Piped, ExitStatus, Exited, Output, Pipe, Child,
+    command, cmdStdio, spawn as procSpawn, run as procRun, runCapture, runTimeout,
+    childStdin, childStdout, childStderr, childWait, childSignal, SigKill,
+    pipeTryReadBytes, pipeReadBytes, pipeWriteBytes, pipeReadAll, pipeWrite, pipeClose
+}
+
+extern "gc_collect_major" def gcCollectMajor(): Void
+extern noalloc "sdr_net_test_set_dns_delay" def rtNetTestSetDnsDelay(host: String, delayMs: Int32): Void
+
+def fail(msg: String): a = panic("fiber_phase2_test FAIL: " + msg)
+
+def assertTrue(cond: Bool, msg: String): Void =
+    if (!cond) { let _: Void = fail(msg); () } else ()
+
+def unwrapOk(r: Result a String, ctx: String): a = match r {
+    Ok(v) -> v,
+    Err(e) -> fail(ctx + ": " + e),
+}
+
+def unwrapIo(r: Result a IoError, ctx: String): a = match r {
+    Ok(v) -> v,
+    Err(e) -> fail(ctx + ": " + ioErrorToString(e)),
+}
+
+def detectPython(): String =
+    if (isWinHost()) {
+        match procRun(command("python", ["-c", "pass"])) {
+            Ok(out) -> match out.status { Exited(0) -> "python", _ -> "python3" },
+            Err(_) -> "python3",
+        }
+    } else {
+        match procRun(command("python3", ["-c", "pass"])) {
+            Ok(out) -> match out.status { Exited(0) -> "python3", _ -> "python" },
+            Err(_) -> "python",
+        }
+    }
+
+// ============================================================================
+// 1. UDP Socket: Pollable + TryIo + Fiber Uncolored I/O + Timeouts + Cancel
+// ============================================================================
+
+def testUdpPollableAndTryIo(): Void = {
+    assertTrue(ioErrorFromRaw(-9, "c") == IoCancelled, "IoCancelled raw mapping");
+    assertTrue(ioErrorToString(IoCancelled) == "operation cancelled", "IoCancelled string");
+
+    let rx = unwrapOk(udpBind("127.0.0.1", 0), "udpBind rx");
+    let tx = unwrapOk(udpBind("127.0.0.1", 0), "udpBind tx");
+    let rxPort = udpLocalPort(rx);
+    let txPort = udpLocalPort(tx);
+    assertTrue(rxPort > 0 && txPort > 0, "udp local ports positive");
+    unwrapOk(udpSetBroadcast(tx, false), "udpSetBroadcast");
+
+    let scratch = bytesZeroed(128);
+    assertTrue(match udpTryRecvFromBytes(rx, scratch, 128) { WouldBlock -> true, _ -> false }, "udpTryRecvFrom empty WouldBlock");
+
+    let poller = unwrapIo(pollerNew(), "pollerNew udp");
+    let evs = pollEventsNew(8);
+    unwrapIo(pollerRegister(poller, rx, PollToken(101), interestRead()), "pollerRegister udp");
+
+    let payload = bytesFromString("hello-udp-poll");
+    let sent = match udpTrySendToBytes(tx, payload, bytesLen(payload), "127.0.0.1", rxPort) {
+        Ready(n) -> n,
+        _ -> fail("udpTrySendToBytes expected Ready"),
+    };
+    assertTrue(sent == bytesLen(payload), "udpTrySendToBytes sent len");
+
+    let nev = unwrapIo(pollWait(poller, evs, AfterMs(2000)), "pollWait udp");
+    assertTrue(nev >= 1, "pollWait udp woke");
+    let ev0 = pollEventAt(evs, 0);
+    assertTrue(ev0.token == PollToken(101) && ev0.readable, "udp readable event");
+
+    let (gotN, addr) = match udpTryRecvFromBytes(rx, scratch, 128) {
+        Ready(p) -> p,
+        _ -> fail("udpTryRecvFromBytes expected Ready"),
+    };
+    assertTrue(gotN == bytesLen(payload), "udp recv len match");
+    assertTrue(bytesSliceToString(scratch, 0, gotN) == "hello-udp-poll", "udp recv payload match");
+    assertTrue(addr.host == "127.0.0.1" && addr.port == txPort, "udp peer addr match");
+
+    // Connected UDP TryIo
+    unwrapOk(udpConnect(tx, "127.0.0.1", rxPort), "udpConnect tx->rx");
+    unwrapOk(udpConnect(rx, "127.0.0.1", txPort), "udpConnect rx->tx");
+    let p2 = bytesFromString("conn-dgram");
+    let s2 = match udpTrySendBytes(tx, p2, bytesLen(p2)) { Ready(n) -> n, _ -> fail("udpTrySendBytes") };
+    assertTrue(s2 == bytesLen(p2), "udpTrySendBytes len");
+    let _ = unwrapIo(pollWait(poller, evs, AfterMs(2000)), "pollWait udp connected");
+    let r2 = match udpTryRecvBytes(rx, scratch, 128) { Ready(n) -> n, _ -> fail("udpTryRecvBytes") };
+    assertTrue(bytesSliceToString(scratch, 0, r2) == "conn-dgram", "udp connected payload");
+
+    unwrapIo(pollerRemove(poller, rx), "pollerRemove udp");
+    pollerClose(poller);
+    udpClose(rx);
+    udpClose(tx)
+}
+
+def testUdpFiberUncolored(): Void = {
+    let srv = unwrapOk(udpBind("127.0.0.1", 0), "udpBind fiber srv");
+    let srvPort = udpLocalPort(srv);
+    let echoed = atomicNew(0);
+
+    // 1a. Multi-client Fiber UDP echo (20 datagrams)
+    fiberScope((sc) -> {
+        let _ = scopeSpawn(sc, () -> {
+            let buf = bytesZeroed(256);
+            let i = cell 0;
+            while (@i < 20) {
+                let (n, peer) = unwrapOk(udpRecvFromBytes(srv, buf, 256), "fiber udpRecvFromBytes");
+                let _ = unwrapOk(udpSendToBytes(srv, buf, n, peer.host, peer.port), "fiber udpSendToBytes");
+                let _ = atomicAdd(echoed, 1);
+                i <- @i + 1
+            }
+        });
+
+        let c = cell 0;
+        while (@c < 4) {
+            let cid = @c;
+            let _ = scopeSpawn(sc, () -> {
+                let cli = unwrapOk(udpBind("127.0.0.1", 0), "udpBind cli");
+                let k = cell 0;
+                while (@k < 5) {
+                    let msg = "u-" + intToStr(cid) + "-" + intToStr(@k);
+                    let _ = unwrapOk(udpSendTo(cli, msg, "127.0.0.1", srvPort), "fiber udpSendTo");
+                    let (rep, raddr) = unwrapOk(udpRecvFrom(cli, 128), "fiber udpRecvFrom");
+                    assertTrue(rep == msg && raddr.port == srvPort, "fiber udp echo mismatch");
+                    k <- @k + 1
+                };
+                udpClose(cli)
+            });
+            c <- cid + 1
+        };
+        ()
+    });
+    assertTrue(atomicLoad(echoed) == 20, "all 20 udp echoes completed");
+    udpClose(srv);
+
+    // 1b. UDP Fiber read timeout, non-blocking mode, concurrent close wakeup, and CancelToken
+    let f = fiberSpawn(() -> {
+        // Timeout
+        let s1 = unwrapOk(udpBind("127.0.0.1", 0), "udpBind timeout");
+        unwrapOk(udpSetReadTimeout(s1, 45), "udpSetReadTimeout");
+        let t0 = monotonicMs();
+        let b1 = bytesZeroed(64);
+        let r1 = udpRecvFromBytes(s1, b1, 64);
+        let elapsed = monotonicMs() - t0;
+        assertTrue(match r1 { Err(_) -> true, Ok(_) -> false }, "udp fiber read must time out");
+        assertTrue(elapsed >= 25 && elapsed < 2500, "udp fiber read timeout bounds");
+
+        // Explicit non-blocking mode must NOT park inside Fiber
+        unwrapOk(udpSetReadTimeout(s1, 0), "clear udp timeout");
+        unwrapIo(udpSetNonBlocking(s1, true), "udpSetNonBlocking true");
+        let tNb = monotonicMs();
+        let rNb = udpRecvFromBytes(s1, b1, 64);
+        assertTrue(match rNb { Err(_) -> true, Ok(_) -> false }, "udp nonblocking immediate Err");
+        assertTrue(monotonicMs() - tNb < 150, "udp nonblocking did not park");
+        udpClose(s1);
+
+        // Concurrent udpClose wakes parked Fiber receiver
+        let s2 = unwrapOk(udpBind("127.0.0.1", 0), "udpBind close wake");
+        let waker = fiberSpawn(() -> {
+            sleepMs(35);
+            udpClose(s2)
+        });
+        let tClose = monotonicMs();
+        let rClose = udpRecvFromBytes(s2, b1, 64);
+        assertTrue(match rClose { Err(_) -> true, Ok(_) -> false }, "udpClose must wake parked fiber");
+        assertTrue(monotonicMs() - tClose < 2000, "udpClose wakeup timely");
+        fiberAwait(waker);
+
+        // Ambient CancelToken wakes parked Fiber UDP receiver immediately
+        let s3 = unwrapOk(udpBind("127.0.0.1", 0), "udpBind cancel wake");
+        let csrc = cancelSourceNew();
+        let ctok = cancelToken(csrc);
+        let canceller = fiberSpawn(() -> {
+            sleepMs(35);
+            cancel(csrc)
+        });
+        let tCan = monotonicMs();
+        let rCan = withCancel(ctok, () -> udpRecvFromBytes(s3, b1, 64));
+        let dtCan = monotonicMs() - tCan;
+        assertTrue(match rCan { Err(e) -> e == "udp recv cancelled", Ok(_) -> false }, "udp ambient cancel error");
+        assertTrue(dtCan < 2000, "udp cancel wakeup timely");
+        fiberAwait(canceller);
+        udpClose(s3);
+
+        // Connected UDP inside Fiber
+        let a = unwrapOk(udpBind("127.0.0.1", 0), "udpBind conn a");
+        let b = unwrapOk(udpBind("127.0.0.1", 0), "udpBind conn b");
+        unwrapOk(udpConnect(a, "127.0.0.1", udpLocalPort(b)), "udpConnect a->b");
+        unwrapOk(udpConnect(b, "127.0.0.1", udpLocalPort(a)), "udpConnect b->a");
+        let sender = fiberSpawn(() -> {
+            sleepMs(15);
+            let p = bytesFromString("fiber-conn-udp");
+            let _ = unwrapOk(udpSendBytes(a, p, bytesLen(p)), "fiber udpSendBytes");
+            ()
+        });
+        let rb = bytesZeroed(64);
+        let rn = unwrapOk(udpRecvBytes(b, rb, 64), "fiber udpRecvBytes");
+        assertTrue(bytesSliceToString(rb, 0, rn) == "fiber-conn-udp", "fiber connected udp payload");
+        fiberAwait(sender);
+        udpClose(a);
+        udpClose(b)
+    });
+    fiberAwait(f)
+}
+
+// ============================================================================
+// 2. `sys.proc` Subprocess Pipes in Netpoller & Fiber Uncolored I/O
+// ============================================================================
+
+def testProcPipeFiber(py: String): Void = {
+    // 2a. Non-blocking 1-worker proof: Fiber A waits on silent child stdout while Fiber B makes progress
+    let fNonBlock = fiberSpawn(() -> {
+        let cmd = cmdStdio(
+            command(py, ["-u", "-c", "import time, sys; time.sleep(0.12); sys.stdout.write('PIPE_READY'); sys.stdout.flush()"]),
+            Null, Piped, Null
+        );
+        let child = unwrapOk(procSpawn(cmd), "spawn silent child");
+        let outP = match childStdout(child) { Some(p) -> p, None -> fail("missing stdout pipe") };
+        let bDone = atomicNew(0);
+        let tStart = monotonicMs();
+
+        let fb = fiberSpawn(() -> {
+            let k = cell 0;
+            while (@k < 30) {
+                fiberYield();
+                let _ = atomicAdd(bDone, 1);
+                k <- @k + 1
+            };
+            monotonicMs() - tStart
+        });
+
+        let txt = unwrapOk(pipeReadAll(outP), "fiber pipeReadAll");
+        let bMs = fiberAwait(fb);
+        let st = unwrapOk(childWait(child), "fiber childWait");
+        assertTrue(txt == "PIPE_READY", "fiber pipeReadAll content: " + txt);
+        assertTrue(st == Exited(0), "fiber childWait exit 0");
+        assertTrue(atomicLoad(bDone) == 30, "sibling fiber ran while pipe was parked");
+        assertTrue(bMs < 110, "sibling fiber finished before child wrote (proves zero worker stall), ms=" + intToStr(bMs))
+    });
+    fiberAwait(fNonBlock);
+
+    // 2b. Bidirectional large-payload backpressure (>200KB exceeds 64KB pipe buffer, exercises write-side parking!)
+    let fBackpressure = fiberSpawn(() -> {
+        let cmd = cmdStdio(
+            command(py, ["-c", "import sys; data = sys.stdin.buffer.read(); sys.stdout.buffer.write(data); sys.stdout.buffer.flush()"]),
+            Piped, Piped, Null
+        );
+        let child = unwrapOk(procSpawn(cmd), "spawn echo child");
+        let inP = match childStdin(child) { Some(p) -> p, None -> fail("missing stdin pipe") };
+        let outP = match childStdout(child) { Some(p) -> p, None -> fail("missing stdout pipe") };
+
+        let expectedLen = 3200 * 64; // 204800 bytes
+
+        let writer = fiberSpawn(() -> {
+            let big = bytesNew();
+            let block = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; // 64 bytes
+            let i = cell 0;
+            while (@i < 3200) {
+                bytesPushStr(big, block);
+                i <- @i + 1
+            };
+            unwrapOk(pipeWriteBytes(inP, big, expectedLen), "fiber big pipeWriteBytes");
+            pipeClose(inP)
+        });
+        let echoed = unwrapOk(pipeReadAll(outP), "fiber big pipeReadAll");
+        fiberAwait(writer);
+        let st = unwrapOk(childWait(child), "fiber big childWait");
+        assertTrue(st == Exited(0), "big echo child exit 0");
+        assertTrue(strLen(echoed) == expectedLen, "big pipe echo exact length");
+        assertTrue(strByteAt(echoed, 0) == 48 && strByteAt(echoed, expectedLen - 1) == 102, "big pipe echo edge bytes")
+    });
+    fiberAwait(fBackpressure);
+
+    // 2c. Concurrent pipeClose & ambient CancelToken wake parked Fiber pipe reader
+    let fCloseAndCancel = fiberSpawn(() -> {
+        // Cancel wakeup on silent pipe
+        let cmd1 = cmdStdio(
+            command(py, ["-u", "-c", "import time; time.sleep(5)"]),
+            Null, Piped, Null
+        );
+        let c1 = unwrapOk(procSpawn(cmd1), "spawn cancel child");
+        let p1 = match childStdout(c1) { Some(p) -> p, None -> fail("missing p1") };
+        let csrc = cancelSourceNew();
+        let ctok = cancelToken(csrc);
+        let trig = fiberSpawn(() -> {
+            sleepMs(35);
+            cancel(csrc)
+        });
+        let scratch = bytesZeroed(64);
+        let t0 = monotonicMs();
+        let rCan = withCancel(ctok, () -> pipeReadBytes(p1, scratch, 64));
+        let dt = monotonicMs() - t0;
+        assertTrue(match rCan { Err(e) -> e == "pipe read cancelled", Ok(_) -> false }, "pipe read cancel err");
+        assertTrue(dt < 2000, "pipe read cancel woke promptly");
+        fiberAwait(trig);
+        pipeClose(p1);
+        let _ = childSignal(c1, SigKill);
+        let _ = childWait(c1);
+
+        // Concurrent pipeClose wakes parked Fiber reader
+        let cmd2 = cmdStdio(
+            command(py, ["-u", "-c", "import time; time.sleep(5)"]),
+            Null, Piped, Null
+        );
+        let c2 = unwrapOk(procSpawn(cmd2), "spawn close child");
+        let p2 = match childStdout(c2) { Some(p) -> p, None -> fail("missing p2") };
+        let closer = fiberSpawn(() -> {
+            sleepMs(35);
+            pipeClose(p2)
+        });
+        let t1 = monotonicMs();
+        let rCls = pipeReadBytes(p2, scratch, 64);
+        assertTrue(match rCls { Err(_) -> true, Ok(_) -> false }, "pipeClose must wake parked fiber reader");
+        assertTrue(monotonicMs() - t1 < 2000, "pipeClose wakeup timely");
+        fiberAwait(closer);
+        let _ = childSignal(c2, SigKill);
+        let _ = childWait(c2);
+
+        // runCapture & runTimeout inside a Fiber
+        let out = unwrapOk(
+            runCapture(command(py, ["-c", "import sys; sys.stdout.write('OUT_OK'); sys.stderr.write('ERR_OK')"])),
+            "fiber runCapture"
+        );
+        assertTrue(out.status == Exited(0) && out.stdout == "OUT_OK" && out.stderr == "ERR_OK", "fiber runCapture output");
+
+        let toRes = unwrapOk(
+            runTimeout(command(py, ["-c", "import time; time.sleep(5)"]), 70),
+            "fiber runTimeout"
+        );
+        assertTrue(match toRes { None -> true, Some(_) -> false }, "fiber runTimeout must return None")
+    });
+    fiberAwait(fCloseAndCancel);
+
+    // 2d. Direct `Pollable Pipe` with `sys.poll.Poller` on POSIX
+    if (!isWinHost()) {
+        let cmd = cmdStdio(
+            command(py, ["-u", "-c", "import time, sys; time.sleep(0.03); sys.stdout.write('POLL_PIPE'); sys.stdout.flush()"]),
+            Null, Piped, Null
+        );
+        let ch = unwrapOk(procSpawn(cmd), "spawn pollable pipe child");
+        let p = match childStdout(ch) { Some(pp) -> pp, None -> fail("missing pollable pipe") };
+        let poller = unwrapIo(pollerNew(), "pollerNew pipe");
+        let evs = pollEventsNew(4);
+        unwrapIo(pollerRegister(poller, p, PollToken(202), interestRead()), "pollerRegister pipe");
+        let nev = unwrapIo(pollWait(poller, evs, AfterMs(3000)), "pollWait pipe");
+        assertTrue(nev >= 1 && pollEventAt(evs, 0).token == PollToken(202), "pollWait pipe event");
+        let buf = bytesZeroed(64);
+        let got = match pipeTryReadBytes(p, buf, 64) { Ready(n) -> n, _ -> fail("pipeTryReadBytes after poll") };
+        assertTrue(bytesSliceToString(buf, 0, got) == "POLL_PIPE", "pollable pipe payload");
+        unwrapIo(pollerRemove(poller, p), "pollerRemove pipe");
+        pollerClose(poller);
+        pipeClose(p);
+        let _ = childWait(ch);
+        ()
+    }
+}
+
+// ============================================================================
+// 3. Non-Blocking Fiber DNS Resolution (`tcpConnect`, `tcpConnectTimeout`, `resolveHost`)
+// ============================================================================
+
+def testAsyncDnsInFibers(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "tcpListen dns");
+    let port = tcpLocalPort(listener);
+
+    // Accept loop for 2 test connections
+    let srv = fiberSpawn(() -> {
+        let k = cell 0;
+        while (@k < 2) {
+            let s = unwrapOk(tcpAccept(listener), "dns srv accept");
+            let buf = bytesZeroed(32);
+            let n = unwrapOk(tcpReadBytes(s, buf, 32), "dns srv read");
+            unwrapOk(tcpWriteBytes(s, buf, n), "dns srv echo");
+            tcpClose(s);
+            k <- @k + 1
+        }
+    });
+
+    // 3a. Real hostname `localhost` resolve & connect inside Fiber
+    let fLocal = fiberSpawn(() -> {
+        let ips = unwrapOk(resolveHost("localhost"), "resolveHost localhost");
+        assertTrue(listLen(ips) >= 1, "resolveHost localhost returned >=1 address");
+        let numIps = unwrapOk(resolveHost("127.0.0.1"), "resolveHost numeric");
+        assertTrue(listLen(numIps) == 1, "resolveHost numeric returned 1 address");
+
+        let s = unwrapOk(tcpConnect("localhost", port), "tcpConnect localhost");
+        let req = bytesFromString("dns-loc");
+        unwrapOk(tcpWriteBytes(s, req, bytesLen(req)), "dns loc write");
+        let rep = bytesZeroed(32);
+        let n = unwrapOk(tcpReadBytes(s, rep, 32), "dns loc read");
+        assertTrue(bytesSliceToString(rep, 0, n) == "dns-loc", "dns loc echo");
+        tcpClose(s)
+    });
+    fiberAwait(fLocal);
+
+    // 3b. Deterministic non-blocking DNS offload proof on 1-worker scheduler:
+    //     Inject 180ms DNS delay on `slow-dns.test`; verify sibling fiber finishes in <100ms!
+    rtNetTestSetDnsDelay("slow-dns.test", 180i32);
+    let fSlowProof = fiberSpawn(() -> {
+        let t0 = monotonicMs();
+        let sibTicks = atomicNew(0);
+        let fa = fiberSpawn(() -> {
+            let s = unwrapOk(tcpConnect("slow-dns.test", port), "tcpConnect slow-dns.test");
+            let req = bytesFromString("dns-off");
+            unwrapOk(tcpWriteBytes(s, req, bytesLen(req)), "dns off write");
+            let rep = bytesZeroed(32);
+            let n = unwrapOk(tcpReadBytes(s, rep, 32), "dns off read");
+            assertTrue(bytesSliceToString(rep, 0, n) == "dns-off", "dns off echo");
+            tcpClose(s);
+            monotonicMs() - t0
+        });
+        let fb = fiberSpawn(() -> {
+            let i = cell 0;
+            while (@i < 40) {
+                fiberYield();
+                let _ = atomicAdd(sibTicks, 1);
+                i <- @i + 1
+            };
+            monotonicMs() - t0
+        });
+        let fbMs = fiberAwait(fb);
+        let faMs = fiberAwait(fa);
+        assertTrue(atomicLoad(sibTicks) == 40, "sibling fiber ran during slow DNS");
+        assertTrue(fbMs < 120, "sibling fiber was NOT blocked by slow DNS, ms=" + intToStr(fbMs));
+        assertTrue(faMs >= 140, "slow DNS actually delayed connect, ms=" + intToStr(faMs))
+    });
+    fiberAwait(fSlowProof);
+    fiberAwait(srv);
+    tcpCloseListener(listener);
+
+    // 3c. `tcpConnectTimeout` expires promptly during slow DNS
+    rtNetTestSetDnsDelay("slow-dns.test", 450i32);
+    let fTimeout = fiberSpawn(() -> {
+        let t0 = monotonicMs();
+        let r = tcpConnectTimeout("slow-dns.test", port, 55);
+        let dt = monotonicMs() - t0;
+        assertTrue(match r { Err(e) -> e == "dns resolution timed out", Ok(_) -> false }, "dns timeout err");
+        assertTrue(dt >= 30 && dt < 350, "dns timeout woke promptly, ms=" + intToStr(dt))
+    });
+    fiberAwait(fTimeout);
+
+    // 3d. Ambient `CancelToken` cancels slow DNS immediately with zero leak
+    let fCancel = fiberSpawn(() -> {
+        let csrc = cancelSourceNew();
+        let ctok = cancelToken(csrc);
+        let trig = fiberSpawn(() -> {
+            sleepMs(40);
+            cancel(csrc)
+        });
+        let t0 = monotonicMs();
+        let r = withCancel(ctok, () -> tcpConnect("slow-dns.test", port));
+        let dt = monotonicMs() - t0;
+        assertTrue(match r { Err(e) -> e == "dns resolution cancelled", Ok(_) -> false }, "dns cancel err");
+        assertTrue(dt < 300, "dns cancel woke promptly, ms=" + intToStr(dt));
+        fiberAwait(trig)
+    });
+    fiberAwait(fCancel);
+    rtNetTestSetDnsDelay("", 0i32)
+}
+
+// ============================================================================
+// 4. Structured Concurrency (`CancelSource`/`CancelToken`, `fiberScope`, `fiberStats`)
+// ============================================================================
+
+def testCancelPrimitivesAndRelay(): Void = {
+    // 4a. Basic CancelSource/CancelToken, tree propagation, cancelClose, timeout source
+    let root = cancelSourceNew();
+    let rootTok = cancelToken(root);
+    let mid = cancelChild(rootTok);
+    let midTok = cancelToken(mid);
+    let leaf = cancelChild(midTok);
+    let leafTok = cancelToken(leaf);
+    let detached = cancelChild(rootTok);
+    let detachedTok = cancelToken(detached);
+
+    assertTrue(!isCancelled(rootTok) && !isCancelled(midTok) && !isCancelled(leafTok), "fresh tokens uncancelled");
+    cancelClose(detached);
+
+    // Cancelling child does NOT cancel parent
+    let indep = cancelChild(rootTok);
+    cancel(indep);
+    assertTrue(isCancelled(cancelToken(indep)) && !isCancelled(rootTok), "child cancel isolated from parent");
+
+    // waitCancelled in Fiber + on OS thread
+    let wf = fiberSpawn(() -> {
+        waitCancelled(leafTok);
+        isCancelled(leafTok)
+    });
+    let wt = spawn(() -> {
+        waitCancelled(midTok);
+        isCancelled(midTok)
+    });
+    sleepMs(20);
+    cancel(root);
+    cancel(root); // idempotent double cancel
+    assertTrue(fiberAwait(wf), "fiber waitCancelled woke on tree propagation");
+    assertTrue(await(wt), "os thread waitCancelled woke on tree propagation");
+    assertTrue(!isCancelled(detachedTok), "cancelClose detached child from parent propagation");
+
+    // Creating a child of an already-cancelled token is immediately cancelled
+    let lateChild = cancelChild(rootTok);
+    assertTrue(isCancelled(cancelToken(lateChild)), "child of cancelled parent immediately cancelled");
+
+    // Timeout cancel source
+    let t0 = monotonicMs();
+    let tSrc = cancelSourceWithTimeout(50);
+    let tTok = cancelToken(tSrc);
+    let tw = fiberSpawn(() -> { waitCancelled(tTok); 1 });
+    assertTrue(fiberAwait(tw) == 1, "timeout cancel woke fiber");
+    let dtTo = monotonicMs() - t0;
+    assertTrue(dtTo >= 25 && dtTo < 2000, "timeout cancel duration, ms=" + intToStr(dtTo));
+
+    // 4b. sleepMsCancel + ambient withCancel on sleepMs + nested withCancel restoration
+    let fSleep = fiberSpawn(() -> {
+        let s1 = cancelSourceNew();
+        let t1 = cancelToken(s1);
+        assertTrue(match sleepMsCancel(15, t1) { Completed(()) -> true, Cancelled -> false }, "sleepMsCancel completes normally");
+
+        let s2 = cancelSourceNew();
+        let t2 = cancelToken(s2);
+        let trig = fiberSpawn(() -> { sleepMs(35); cancel(s2) });
+        let st = monotonicMs();
+        let r = sleepMsCancel(5000, t2);
+        assertTrue(match r { Cancelled -> true, Completed(()) -> false }, "sleepMsCancel cancelled early");
+        assertTrue(monotonicMs() - st < 1500, "sleepMsCancel woke promptly");
+        fiberAwait(trig);
+
+        // Ambient withCancel wakes plain sleepMs and restores outer token
+        let outer = cancelSourceNew();
+        let inner = cancelSourceNew();
+        let trigIn = fiberSpawn(() -> { sleepMs(35); cancel(inner) });
+        withCancel(cancelToken(outer), () -> {
+            assertTrue(!isCurrentCancelled(), "outer uncancelled");
+            let tA = monotonicMs();
+            withCancel(cancelToken(inner), () -> {
+                sleepMs(5000);
+                assertTrue(isCurrentCancelled(), "inner cancelled during sleepMs")
+            });
+            assertTrue(monotonicMs() - tA < 1500, "ambient sleepMs woke promptly");
+            assertTrue(!isCurrentCancelled(), "outer token restored after nested withCancel");
+            assertTrue(match currentCancelToken() { Some(_) -> true, None -> false }, "outer token still present")
+        });
+        assertTrue(match currentCancelToken() { None -> true, Some(_) -> false }, "ambient token cleared after exit");
+        fiberAwait(trigIn)
+    });
+    fiberAwait(fSleep);
+
+    // OS-thread sleepMsCancel
+    let osS = cancelSourceNew();
+    let osT = cancelToken(osS);
+    let osTrig = spawn(() -> { sleepMs(35); cancel(osS) });
+    let osT0 = monotonicMs();
+    assertTrue(match sleepMsCancel(5000, osT) { Cancelled -> true, Completed(()) -> false }, "OS thread sleepMsCancel cancelled");
+    assertTrue(monotonicMs() - osT0 < 1500, "OS thread sleepMsCancel woke promptly");
+    await(osTrig);
+
+    // 4c. mvar*Cancel, chan*Cancel, fiberAwaitCancel (Fiber + OS thread)
+    let fSync = fiberSpawn(() -> {
+        let mv: MVar Int = mvarEmpty();
+        let s1 = cancelSourceNew();
+        let tr1 = fiberSpawn(() -> { sleepMs(25); cancel(s1) });
+        assertTrue(mvarTakeCancel(mv, cancelToken(s1)) == Cancelled, "mvarTakeCancel cancelled");
+        fiberAwait(tr1);
+
+        let s2 = cancelSourceNew();
+        let tr2 = fiberSpawn(() -> { sleepMs(25); cancel(s2) });
+        assertTrue(mvarReadCancel(mv, cancelToken(s2)) == Cancelled, "mvarReadCancel cancelled");
+        fiberAwait(tr2);
+
+        mvarPut(mv, 123);
+        let s3 = cancelSourceNew();
+        let tr3 = fiberSpawn(() -> { sleepMs(25); cancel(s3) });
+        assertTrue(match mvarPutCancel(mv, 456, cancelToken(s3)) { Cancelled -> true, Completed(()) -> false }, "mvarPutCancel full cancelled");
+        fiberAwait(tr3);
+
+        let sOk = cancelSourceNew();
+        assertTrue(mvarReadCancel(mv, cancelToken(sOk)) == Completed(123), "mvarReadCancel completed");
+        assertTrue(mvarTakeCancel(mv, cancelToken(sOk)) == Completed(123), "mvarTakeCancel completed");
+        assertTrue(match mvarPutCancel(mv, 789, cancelToken(sOk)) { Completed(()) -> true, Cancelled -> false }, "mvarPutCancel completed");
+        assertTrue(mvarTake(mv) == 789, "mvarTake after putCancel");
+
+        // Bounded Chan cancel
+        let ch: Chan Int = chanNew(1);
+        assertTrue(chanSendCancel(ch, 10, cancelToken(sOk)) == Completed(true), "chanSendCancel ok");
+        let s4 = cancelSourceNew();
+        let tr4 = fiberSpawn(() -> { sleepMs(25); cancel(s4) });
+        assertTrue(chanSendCancel(ch, 20, cancelToken(s4)) == Cancelled, "chanSendCancel full cancelled");
+        fiberAwait(tr4);
+        assertTrue(chanRecvCancel(ch, cancelToken(sOk)) == Completed(Some(10)), "chanRecvCancel item");
+
+        let s5 = cancelSourceNew();
+        let tr5 = fiberSpawn(() -> { sleepMs(25); cancel(s5) });
+        assertTrue(chanRecvCancel(ch, cancelToken(s5)) == Cancelled, "chanRecvCancel empty cancelled");
+        fiberAwait(tr5);
+
+        chanClose(ch);
+        assertTrue(chanRecvCancel(ch, cancelToken(sOk)) == Completed(None), "chanRecvCancel closed");
+        assertTrue(chanSendCancel(ch, 30, cancelToken(sOk)) == Completed(false), "chanSendCancel closed");
+
+        // fiberAwaitCancel
+        let gate: MVar Int = mvarEmpty();
+        let slowF = fiberSpawn(() -> mvarTake(gate));
+        let s6 = cancelSourceNew();
+        let tr6 = fiberSpawn(() -> { sleepMs(25); cancel(s6) });
+        assertTrue(fiberAwaitCancel(slowF, cancelToken(s6)) == Cancelled, "fiberAwaitCancel cancelled");
+        fiberAwait(tr6);
+        mvarPut(gate, 999);
+        assertTrue(fiberAwait(slowF) == 999, "fiberAwait still retrieves value after cancelled await")
+    });
+    fiberAwait(fSync);
+
+    // OS-thread mvarTakeCancel & chanRecvCancel
+    let osMv: MVar Int = mvarEmpty();
+    let osC1 = cancelSourceNew();
+    let osTr1 = spawn(() -> { sleepMs(25); cancel(osC1) });
+    assertTrue(mvarTakeCancel(osMv, cancelToken(osC1)) == Cancelled, "OS mvarTakeCancel cancelled");
+    await(osTr1);
+
+    let osCh: Chan Int = chanUnbounded();
+    let osC2 = cancelSourceNew();
+    let osTr2 = spawn(() -> { sleepMs(25); cancel(osC2) });
+    assertTrue(chanRecvCancel(osCh, cancelToken(osC2)) == Cancelled, "OS chanRecvCancel cancelled");
+    await(osTr2);
+
+    // 4d. Cancel-vs-Signal Wakeup Relay Regression (50 rounds)
+    //     Fiber 1 waits with chanRecvCancel; Fiber 2 waits with plain chanRecv;
+    //     simultaneously cancel Fiber 1 AND send 1 item -> item MUST be delivered (zero lost wakeup!)
+    let fRelay = fiberSpawn(() -> {
+        let round = cell 0;
+        while (@round < 50) {
+            let r = @round;
+            let ch: Chan Int = chanUnbounded();
+            let cs = cancelSourceNew();
+            let delivered = atomicNew(0);
+            let f1 = fiberSpawn(() -> {
+                match chanRecvCancel(ch, cancelToken(cs)) {
+                    Completed(Some(v)) -> { let _ = atomicAdd(delivered, v); () },
+                    _ -> (),
+                }
+            });
+            let f2 = fiberSpawn(() -> {
+                match chanRecv(ch) {
+                    Some(v) -> { let _ = atomicAdd(delivered, v); () },
+                    None -> (),
+                }
+            });
+            fiberYield();
+            let _ = chanSend(ch, 7);
+            cancel(cs);
+            fiberAwait(f1);
+            // Close channel after f1 exits so f2 exits if f1 already won the item
+            chanClose(ch);
+            fiberAwait(f2);
+            assertTrue(atomicLoad(delivered) == 7, "wakeup relay lost item on round " + intToStr(r));
+            round <- r + 1
+        }
+    });
+    fiberAwait(fRelay);
+
+    // 4e. Ambient withCancel cancels parked TCP accept & TCP read immediately
+    let fTcpCancel = fiberSpawn(() -> {
+        let l = unwrapOk(tcpListen("127.0.0.1", 0), "tcpListen cancel");
+        let port = tcpLocalPort(l);
+        let cs1 = cancelSourceNew();
+        let tr1 = fiberSpawn(() -> { sleepMs(35); cancel(cs1) });
+        let t0 = monotonicMs();
+        let rAcc = withCancel(cancelToken(cs1), () -> tcpAccept(l));
+        assertTrue(match rAcc { Err(e) -> e == "tcp accept cancelled", Ok(_) -> false }, "tcpAccept cancelled");
+        assertTrue(monotonicMs() - t0 < 1500, "tcpAccept cancel timely");
+        fiberAwait(tr1);
+
+        // Connect pair and cancel parked tcpReadBytes
+        let accF = fiberSpawn(() -> unwrapOk(tcpAccept(l), "accept for read cancel"));
+        let cli = unwrapOk(tcpConnect("127.0.0.1", port), "connect for read cancel");
+        let srv = fiberAwait(accF);
+        let cs2 = cancelSourceNew();
+        let tr2 = fiberSpawn(() -> { sleepMs(35); cancel(cs2) });
+        let buf = bytesZeroed(32);
+        let t1 = monotonicMs();
+        let rRd = withCancel(cancelToken(cs2), () -> tcpReadBytes(srv, buf, 32));
+        assertTrue(match rRd { Err(e) -> e == "tcp read cancelled", Ok(_) -> false }, "tcpRead cancelled");
+        assertTrue(monotonicMs() - t1 < 1500, "tcpRead cancel timely");
+        fiberAwait(tr2);
+        tcpClose(cli);
+        tcpClose(srv);
+        tcpCloseListener(l)
+    });
+    fiberAwait(fTcpCancel)
+}
+
+def testFiberScopeStatsAndGcStress(): Void = {
+    // 4f. fiberScope waits for all spawned + transitively spawned children
+    let finished = atomicNew(0);
+    let scopeVal = fiberScope((sc) -> {
+        let i = cell 0;
+        while (@i < 30) {
+            let id = @i;
+            let _ = scopeSpawn(sc, () -> {
+                sleepMs((id % 5) + 1);
+                if (id < 10) {
+                    // Transitive sibling spawn inside the same scope
+                    let _ = scopeSpawn(sc, () -> {
+                        sleepMs(5);
+                        let _ = atomicAdd(finished, 1);
+                        ()
+                    });
+                    ()
+                };
+                let _ = atomicAdd(finished, 1);
+                ()
+            });
+            i <- id + 1
+        };
+        "scope-done"
+    });
+    assertTrue(scopeVal == "scope-done", "fiberScope return value");
+    assertTrue(atomicLoad(finished) == 40, "fiberScope joined all 30 direct + 10 transitive children");
+
+    // 4g. fiberScopeWithTimeout cancels parked children and waits for clean convergence
+    let exitedAfterCancel = atomicNew(0);
+    let t0 = monotonicMs();
+    fiberScopeWithTimeout(60, (sc) -> {
+        let i = cell 0;
+        while (@i < 6) {
+            let _ = scopeSpawn(sc, () -> {
+                sleepMs(5000);
+                if (isCurrentCancelled()) {
+                    let _ = atomicAdd(exitedAfterCancel, 1);
+                    ()
+                }
+            });
+            i <- @i + 1
+        }
+    });
+    let dt = monotonicMs() - t0;
+    assertTrue(atomicLoad(exitedAfterCancel) == 6, "all 6 scoped fibers observed timeout cancel");
+    assertTrue(dt >= 30 && dt < 2000, "fiberScopeWithTimeout converged promptly, ms=" + intToStr(dt));
+
+    // 4h. fiberScopeWithCancel propagates parent cancel
+    let parentSrc = cancelSourceNew();
+    let pExited = atomicNew(0);
+    let pTrig = fiberSpawn(() -> { sleepMs(40); cancel(parentSrc) });
+    fiberScopeWithCancel(cancelToken(parentSrc), (sc) -> {
+        let _ = scopeSpawn(sc, () -> {
+            waitCancelled(scopeToken(sc));
+            let _ = atomicAdd(pExited, 1);
+            ()
+        });
+        let _ = scopeSpawn(sc, () -> {
+            sleepMs(5000);
+            let _ = atomicAdd(pExited, 1);
+            ()
+        });
+        ()
+    });
+    fiberAwait(pTrig);
+    assertTrue(atomicLoad(pExited) == 2, "fiberScopeWithCancel propagated parent cancel");
+
+    // 4i. fiberStats() observability
+    let gate: MVar Int = mvarEmpty();
+    let entered = atomicNew(0);
+    let p1 = fiberSpawn(() -> {
+        let _ = atomicAdd(entered, 1);
+        mvarTake(gate)
+    });
+    let p2 = fiberSpawn(() -> {
+        let _ = atomicAdd(entered, 1);
+        mvarTake(gate)
+    });
+    while (atomicLoad(entered) < 2) { sleepMs(1) };
+    sleepMs(15);
+    let stParked = fiberStats();
+    assertTrue(stParked.workers >= 1, "fiberStats.workers >= 1");
+    assertTrue(stParked.active >= 2, "fiberStats.active >= 2");
+    assertTrue(stParked.parked >= 2, "fiberStats.parked >= 2 while parked in mvarTake");
+    mvarPut(gate, 1);
+    mvarPut(gate, 2);
+    assertTrue(fiberAwait(p1) + fiberAwait(p2) == 3, "parked fibers resumed cleanly");
+
+    // 4j. 5x Moving / Evacuating GC Stress across Cancel trees, fiberScope & UDP
+    let gcRound = cell 0;
+    while (@gcRound < 5) {
+        let r = @gcRound;
+        let root = cancelSourceNew();
+        let c1 = cancelChild(cancelToken(root));
+        let c2 = cancelChild(cancelToken(c1));
+        let sum = atomicNew(0);
+        fiberScopeWithCancel(cancelToken(c2), (sc) -> {
+            let k = cell 0;
+            while (@k < 12) {
+                let idx = @k;
+                let _ = scopeSpawn(sc, () -> {
+                    let s = "gc-" + intToStr(r) + "-" + intToStr(idx);
+                    if (idx % 3 == 0) gcCollectMajor();
+                    let _ = sleepMsCancel(3, scopeToken(sc));
+                    let _ = atomicAdd(sum, strLen(s));
+                    ()
+                });
+                k <- idx + 1
+            };
+            gcCollectMajor()
+        });
+        cancel(root);
+        assertTrue(isCancelled(cancelToken(c2)), "GC stress preserved cancel tree");
+        assertTrue(atomicLoad(sum) > 0, "GC stress sum positive");
+        gcRound <- r + 1
+    }
+}
+
+def main(): Void = {
+    let py = detectPython();
+    testUdpPollableAndTryIo();
+    testUdpFiberUncolored();
+    testProcPipeFiber(py);
+    testAsyncDnsInFibers();
+    testCancelPrimitivesAndRelay();
+    testFiberScopeStatsAndGcStress();
+    printLn("FIBER_PHASE2_ALL_OK")
+}

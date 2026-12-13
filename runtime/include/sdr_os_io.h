@@ -18,6 +18,7 @@
 #define SDR_IO_TIMED_OUT     (-6)
 #define SDR_IO_CLOSED        (-7)
 #define SDR_IO_INVALID_ARG   (-8)
+#define SDR_IO_CANCELLED     (-9)
 #define SDR_IO_OS_BASE       (-1000)
 
 /* ---- Poller ABI constants & 16-byte flat event record ---- */
@@ -41,6 +42,7 @@
 #define SDR_POLL_SRC_NET_HANDLE   0
 #define SDR_POLL_SRC_RAW_SOCKET   1
 #define SDR_POLL_SRC_RAW_FD       2
+#define SDR_POLL_SRC_PIPE_HANDLE  3
 
 typedef struct {
     int64_t  token;

@@ -37,6 +37,8 @@ void sdr_net_set_fiber_close_hook(sdr_net_fiber_close_fn fn)
     __atomic_store_n(&_sdr_net_fiber_close_hook, fn, __ATOMIC_RELEASE);
 }
 
+typedef void (*sdr_dns_wake_fn)(void *ctx);
+
 #if defined(_WIN32)
 
 #include "include/sdr_os_io.h"
@@ -71,6 +73,7 @@ typedef struct {
     WSAEVENT read_wake_ev;  /* lazily-created stream read/EOF wakeup relay */
     WSAEVENT write_wake_ev; /* lazily-created stream write wakeup relay */
     int is_listener;
+    int is_udp;
     int nonblocking;
     int32_t read_timeout_ms;
     int32_t write_timeout_ms;
@@ -174,6 +177,7 @@ static int64_t sdr_sock_alloc_fd_full(SOCKET s, WSAEVENT close_ev, WSAEVENT acce
         chosen->read_wake_ev = WSA_INVALID_EVENT;
         chosen->write_wake_ev = WSA_INVALID_EVENT;
         chosen->is_listener = is_listener;
+        chosen->is_udp = 0;
         chosen->nonblocking = nonblocking ? 1 : 0;
         chosen->read_timeout_ms = 0;
         chosen->write_timeout_ms = 0;
@@ -248,6 +252,7 @@ static int32_t sdr_sock_release(int64_t tok)
             slot->write_waiters = 0u;
             slot->write_ready_seq = 0ULL;
             slot->owner_poller_handle = 0;
+            slot->is_udp = 0;
             slot->in_use = 0;
             slot->closing = 0;
             slot->gen = sdr_net_tok_next_gen(slot->gen);
@@ -485,7 +490,7 @@ static int sdr_win_ensure_stream_events(
             *out_read_w = slot->read_wake_ev;
             *out_write_w = slot->write_wake_ev;
             ok = 1;
-        } else if (WSAEventSelect(s, i_ev, FD_READ | FD_WRITE | FD_CONNECT | FD_CLOSE) == 0) {
+        } else if (WSAEventSelect(s, i_ev, slot->is_udp ? (FD_READ | FD_WRITE) : (FD_READ | FD_WRITE | FD_CONNECT | FD_CLOSE)) == 0) {
             slot->close_ev = c_ev;
             slot->accept_ev = i_ev;
             slot->read_wake_ev = r_ev;
@@ -1171,6 +1176,7 @@ int32_t sdr_net_tcp_close(int64_t fd)
     SOCKET to_cancel = INVALID_SOCKET;
     WSAEVENT to_wake = WSA_INVALID_EVENT;
     int owned = 0;
+    int is_udp = 0;
     AcquireSRWLockExclusive(&g_win_tab_mu);
     sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(fd, 1);
     if (slot != NULL) {
@@ -1178,6 +1184,7 @@ int32_t sdr_net_tcp_close(int64_t fd)
         /* Retain the owner ref across shutdown/WSASetEvent so no concurrent release can closesocket early */
         to_cancel = slot->sock;
         to_wake = slot->close_ev;
+        is_udp = slot->is_udp;
         owned = 1;
     }
     ReleaseSRWLockExclusive(&g_win_tab_mu);
@@ -1186,7 +1193,7 @@ int32_t sdr_net_tcp_close(int64_t fd)
     if (close_hook != NULL) {
         close_hook(SDR_POLL_SRC_NET_HANDLE, fd, -1);
     }
-    if (to_cancel != INVALID_SOCKET) {
+    if (to_cancel != INVALID_SOCKET && !is_udp) {
         (void)shutdown(to_cancel, SD_BOTH);
     }
     if (to_wake != WSA_INVALID_EVENT && to_wake != NULL) {
@@ -1430,6 +1437,861 @@ int32_t sdr_net_tcp_take_error(int64_t fd)
     return sdr_io_err_from_wsa(err);
 }
 
+/* ---- Windows UDP Sockets (`sys.net.UdpSocket`) & Bounded Async DNS Offload ---- */
+
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+
+static int sdr_win_parse_ip_sockaddr(const char *host, int32_t port, struct sockaddr_storage *out_ss, int *out_len)
+{
+    if (host == NULL || port < 0 || port > 65535) return 0;
+    memset(out_ss, 0, sizeof(*out_ss));
+    if (strchr(host, ':') != NULL) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)out_ss;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons((uint16_t)port);
+        if (strcmp(host, "::") == 0) {
+            s6->sin6_addr = in6addr_any;
+        } else if (inet_pton(AF_INET6, host, &s6->sin6_addr) != 1) {
+            return 0;
+        }
+        *out_len = (int)sizeof(*s6);
+        return 1;
+    }
+    struct sockaddr_in *s4 = (struct sockaddr_in *)out_ss;
+    s4->sin_family = AF_INET;
+    s4->sin_port = htons((uint16_t)port);
+    if (host[0] == '\0' || strcmp(host, "0.0.0.0") == 0) {
+        s4->sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (inet_pton(AF_INET, host, &s4->sin_addr) != 1) {
+        return 0;
+    }
+    *out_len = (int)sizeof(*s4);
+    return 1;
+}
+
+static void sdr_win_format_sockaddr(
+    const struct sockaddr_storage *ss,
+    char *out_host,
+    int32_t host_cap,
+    int32_t *out_host_len,
+    int32_t *out_port
+)
+{
+    if (out_host_len != NULL) *out_host_len = 0;
+    if (out_port != NULL) *out_port = 0;
+    if (out_host != NULL && host_cap > 0) out_host[0] = '\0';
+    if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)ss;
+        if (out_port != NULL) *out_port = (int32_t)ntohs(s4->sin_port);
+        if (out_host != NULL && host_cap > 0) {
+            if (inet_ntop(AF_INET, &s4->sin_addr, out_host, (size_t)host_cap) != NULL) {
+                if (out_host_len != NULL) *out_host_len = (int32_t)strlen(out_host);
+            }
+        }
+    } else if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)ss;
+        if (out_port != NULL) *out_port = (int32_t)ntohs(s6->sin6_port);
+        if (out_host != NULL && host_cap > 0) {
+            if (inet_ntop(AF_INET6, &s6->sin6_addr, out_host, (size_t)host_cap) != NULL) {
+                if (out_host_len != NULL) *out_host_len = (int32_t)strlen(out_host);
+            }
+        }
+    }
+}
+
+static int64_t sdr_win_sock_alloc_udp(SOCKET s)
+{
+    int64_t tok = sdr_sock_alloc_fd_full(s, WSA_INVALID_EVENT, WSA_INVALID_EVENT, 0, 0);
+    if (tok > 0) {
+        AcquireSRWLockExclusive(&g_win_tab_mu);
+        sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
+        if (slot != NULL) slot->is_udp = 1;
+        ReleaseSRWLockExclusive(&g_win_tab_mu);
+    }
+    return tok;
+}
+
+int64_t sdr_net_udp_bind(const char *host, int32_t port)
+{
+    if (port < 0 || port > 65535) return -1;
+    if (!sdr_ensure_wsa()) return -1;
+    struct sockaddr_storage ss;
+    int sslen = 0;
+    const char *bind_host = (host == NULL) ? "" : host;
+    if (!sdr_win_parse_ip_sockaddr(bind_host, port, &ss, &sslen)) return -1;
+
+    SOCKET s = socket(ss.ss_family, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return -1;
+    (void)SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+
+    u_long nb = 1u;
+    if (ioctlsocket(s, FIONBIO, &nb) != 0) {
+        closesocket(s);
+        return -1;
+    }
+    /* Suppress spurious ICMP Port Unreachable WSAECONNRESET on unconnected UDP sockets */
+    BOOL conn_reset = FALSE;
+    DWORD bytes_ret = 0;
+    (void)WSAIoctl(s, SIO_UDP_CONNRESET, &conn_reset, sizeof(conn_reset), NULL, 0, &bytes_ret, NULL, NULL);
+
+    if (bind(s, (const struct sockaddr *)&ss, sslen) != 0) {
+        closesocket(s);
+        return -1;
+    }
+    int64_t tok = sdr_win_sock_alloc_udp(s);
+    if (tok < 0) closesocket(s);
+    return tok;
+}
+
+int32_t sdr_net_udp_local_port(int64_t fd)
+{
+    SOCKET s = sdr_sock_acquire(fd);
+    if (s == INVALID_SOCKET) return -1;
+    struct sockaddr_storage ss;
+    int len = (int)sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    int rc = getsockname(s, (struct sockaddr *)&ss, &len);
+    (void)sdr_sock_release(fd);
+    if (rc != 0) return -1;
+    if (ss.ss_family == AF_INET) return (int32_t)ntohs(((struct sockaddr_in *)&ss)->sin_port);
+    if (ss.ss_family == AF_INET6) return (int32_t)ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+    return -1;
+}
+
+int32_t sdr_net_udp_set_broadcast(int64_t fd, int32_t enabled)
+{
+    SOCKET s = sdr_sock_acquire(fd);
+    if (s == INVALID_SOCKET) return -1;
+    BOOL flag = enabled ? TRUE : FALSE;
+    int rc = setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&flag, (int)sizeof(flag));
+    (void)sdr_sock_release(fd);
+    return (rc == 0) ? 0 : -1;
+}
+
+int32_t sdr_net_udp_connect_iter(int64_t fd, void *iter_raw)
+{
+    sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)iter_raw;
+    if (it == NULL || it->count == 0) return SDR_IO_INVALID_ARG;
+    SOCKET s = sdr_sock_acquire(fd);
+    if (s == INVALID_SOCKET) return SDR_IO_CLOSED;
+    int32_t rc = SDR_IO_ERR_GENERIC;
+    for (uint32_t i = 0; i < it->count; i++) {
+        if (connect(s, (const struct sockaddr *)&it->cands[i].addr, it->cands[i].addrlen) == 0) {
+            rc = SDR_IO_OK;
+            break;
+        }
+        rc = sdr_io_err_from_wsa(WSAGetLastError());
+    }
+    (void)sdr_sock_release(fd);
+    return rc;
+}
+
+int32_t sdr_net_udp_connect(int64_t fd, const char *host, int32_t port)
+{
+    if (host == NULL || port <= 0 || port > 65535) return SDR_IO_INVALID_ARG;
+    if (!sdr_ensure_wsa()) return SDR_IO_ERR_GENERIC;
+    SOCKET s = sdr_sock_acquire(fd);
+    if (s == INVALID_SOCKET) return SDR_IO_CLOSED;
+
+    struct sockaddr_storage ss;
+    int sslen = 0;
+    int32_t rc = SDR_IO_ERR_GENERIC;
+    if (sdr_win_parse_ip_sockaddr(host, port, &ss, &sslen)) {
+        rc = (connect(s, (const struct sockaddr *)&ss, sslen) == 0)
+            ? SDR_IO_OK
+            : sdr_io_err_from_wsa(WSAGetLastError());
+    } else {
+        char port_str[16];
+        snprintf(port_str, sizeof(port_str), "%d", port);
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_DGRAM;
+        struct addrinfo *res = NULL;
+        if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
+            rc = SDR_IO_INVALID_ARG;
+        } else {
+            for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+                if (connect(s, p->ai_addr, (int)p->ai_addrlen) == 0) {
+                    rc = SDR_IO_OK;
+                    break;
+                }
+                rc = sdr_io_err_from_wsa(WSAGetLastError());
+            }
+            freeaddrinfo(res);
+        }
+    }
+    (void)sdr_sock_release(fd);
+    return rc;
+}
+
+int32_t sdr_net_udp_try_recv_from(
+    int64_t fd,
+    void *buf,
+    int32_t cap,
+    char *out_host,
+    int32_t host_cap,
+    int32_t *out_host_len,
+    int32_t *out_port
+)
+{
+    if (out_host_len != NULL) *out_host_len = 0;
+    if (out_port != NULL) *out_port = 0;
+    if (buf == NULL || cap < 0) return SDR_IO_INVALID_ARG;
+    SOCKET s = sdr_sock_acquire(fd);
+    if (s == INVALID_SOCKET) return SDR_IO_CLOSED;
+    int32_t out = SDR_IO_ERR_GENERIC;
+    for (;;) {
+        struct sockaddr_storage ss;
+        int sslen = (int)sizeof(ss);
+        memset(&ss, 0, sizeof(ss));
+        int n = recvfrom(s, (char *)buf, cap, 0, (struct sockaddr *)&ss, &sslen);
+        if (n >= 0) {
+            sdr_win_format_sockaddr(&ss, out_host, host_cap, out_host_len, out_port);
+            out = (int32_t)n;
+            break;
+        }
+        int err = WSAGetLastError();
+        if (err == WSAEINTR) continue;
+        if (err == WSAEWOULDBLOCK) {
+            sdr_sock_note_wouldblock(fd, 0);
+            out = SDR_IO_WOULDBLOCK;
+            break;
+        }
+        out = sdr_io_err_from_wsa(err);
+        break;
+    }
+    (void)sdr_sock_release(fd);
+    return out;
+}
+
+int32_t sdr_net_udp_try_recv(int64_t fd, void *buf, int32_t cap)
+{
+    if (buf == NULL || cap < 0) return SDR_IO_INVALID_ARG;
+    SOCKET s = sdr_sock_acquire(fd);
+    if (s == INVALID_SOCKET) return SDR_IO_CLOSED;
+    int32_t out = SDR_IO_ERR_GENERIC;
+    for (;;) {
+        int n = recv(s, (char *)buf, cap, 0);
+        if (n >= 0) { out = (int32_t)n; break; }
+        int err = WSAGetLastError();
+        if (err == WSAEINTR) continue;
+        if (err == WSAEWOULDBLOCK) {
+            sdr_sock_note_wouldblock(fd, 0);
+            out = SDR_IO_WOULDBLOCK;
+            break;
+        }
+        out = sdr_io_err_from_wsa(err);
+        break;
+    }
+    (void)sdr_sock_release(fd);
+    return out;
+}
+
+int32_t sdr_net_udp_try_send_to(int64_t fd, const void *buf, int32_t len, const char *host, int32_t port)
+{
+    if (buf == NULL || len < 0 || host == NULL || port <= 0 || port > 65535) return SDR_IO_INVALID_ARG;
+    struct sockaddr_storage ss;
+    int sslen = 0;
+    if (!sdr_win_parse_ip_sockaddr(host, port, &ss, &sslen)) return SDR_IO_INVALID_ARG;
+    SOCKET s = sdr_sock_acquire(fd);
+    if (s == INVALID_SOCKET) return SDR_IO_CLOSED;
+    int32_t out = SDR_IO_ERR_GENERIC;
+    for (;;) {
+        int n = sendto(s, (const char *)buf, len, 0, (const struct sockaddr *)&ss, sslen);
+        if (n >= 0) {
+            sdr_win_note_write_progress(fd);
+            out = (int32_t)n;
+            break;
+        }
+        int err = WSAGetLastError();
+        if (err == WSAEINTR) continue;
+        if (err == WSAEWOULDBLOCK) {
+            sdr_sock_note_wouldblock(fd, 1);
+            out = SDR_IO_WOULDBLOCK;
+            break;
+        }
+        out = sdr_io_err_from_wsa(err);
+        break;
+    }
+    (void)sdr_sock_release(fd);
+    return out;
+}
+
+int32_t sdr_net_udp_try_send(int64_t fd, const void *buf, int32_t len)
+{
+    if (buf == NULL || len < 0) return SDR_IO_INVALID_ARG;
+    SOCKET s = sdr_sock_acquire(fd);
+    if (s == INVALID_SOCKET) return SDR_IO_CLOSED;
+    int32_t out = SDR_IO_ERR_GENERIC;
+    for (;;) {
+        int n = send(s, (const char *)buf, len, 0);
+        if (n >= 0) {
+            sdr_win_note_write_progress(fd);
+            out = (int32_t)n;
+            break;
+        }
+        int err = WSAGetLastError();
+        if (err == WSAEINTR) continue;
+        if (err == WSAEWOULDBLOCK) {
+            sdr_sock_note_wouldblock(fd, 1);
+            out = SDR_IO_WOULDBLOCK;
+            break;
+        }
+        out = sdr_io_err_from_wsa(err);
+        break;
+    }
+    (void)sdr_sock_release(fd);
+    return out;
+}
+
+int32_t sdr_net_udp_recv_from(
+    int64_t fd,
+    void *buf,
+    int32_t cap,
+    char *out_host,
+    int32_t host_cap,
+    int32_t *out_host_len,
+    int32_t *out_port
+)
+{
+    if (out_host_len != NULL) *out_host_len = 0;
+    if (out_port != NULL) *out_port = 0;
+    if (buf == NULL || cap < 0) return -1;
+    int user_nb = 0;
+    SOCKET s = sdr_sock_acquire_ex(fd, NULL, NULL, &user_nb);
+    if (s == INVALID_SOCKET) return -1;
+
+    int32_t tms = sdr_win_sock_get_timeout_ms(fd, 0);
+    int has_deadline = (tms > 0);
+    ULONGLONG deadline = has_deadline ? (GetTickCount64() + (ULONGLONG)tms) : 0ULL;
+    int32_t out = -1;
+    for (;;) {
+        if (sdr_win_sock_is_closing(fd)) break;
+        struct sockaddr_storage ss;
+        int sslen = (int)sizeof(ss);
+        memset(&ss, 0, sizeof(ss));
+        int n = recvfrom(s, (char *)buf, cap, 0, (struct sockaddr *)&ss, &sslen);
+        if (n >= 0) {
+            sdr_win_format_sockaddr(&ss, out_host, host_cap, out_host_len, out_port);
+            out = (int32_t)n;
+            break;
+        }
+        int err = WSAGetLastError();
+        if (err == WSAEINTR) continue;
+        if (err == WSAEWOULDBLOCK) {
+            if (user_nb || sdr_win_sock_is_closing(fd)) break;
+            if (sdr_win_wait_ready(fd, s, 0, deadline, has_deadline, 0ULL) > 0) continue;
+            break;
+        }
+        break;
+    }
+    (void)sdr_sock_release(fd);
+    return out;
+}
+
+int32_t sdr_net_udp_recv(int64_t fd, void *buf, int32_t cap)
+{
+    if (buf == NULL || cap < 0) return -1;
+    int user_nb = 0;
+    SOCKET s = sdr_sock_acquire_ex(fd, NULL, NULL, &user_nb);
+    if (s == INVALID_SOCKET) return -1;
+
+    int32_t tms = sdr_win_sock_get_timeout_ms(fd, 0);
+    int has_deadline = (tms > 0);
+    ULONGLONG deadline = has_deadline ? (GetTickCount64() + (ULONGLONG)tms) : 0ULL;
+    int32_t out = -1;
+    for (;;) {
+        if (sdr_win_sock_is_closing(fd)) break;
+        int n = recv(s, (char *)buf, cap, 0);
+        if (n >= 0) { out = (int32_t)n; break; }
+        int err = WSAGetLastError();
+        if (err == WSAEINTR) continue;
+        if (err == WSAEWOULDBLOCK) {
+            if (user_nb || sdr_win_sock_is_closing(fd)) break;
+            if (sdr_win_wait_ready(fd, s, 0, deadline, has_deadline, 0ULL) > 0) continue;
+            break;
+        }
+        break;
+    }
+    (void)sdr_sock_release(fd);
+    return out;
+}
+
+int32_t sdr_net_udp_send_to(int64_t fd, const void *buf, int32_t len, const char *host, int32_t port)
+{
+    if (buf == NULL || len < 0 || host == NULL || port <= 0 || port > 65535) return -1;
+    struct sockaddr_storage ss;
+    int sslen = 0;
+    if (!sdr_win_parse_ip_sockaddr(host, port, &ss, &sslen)) return -1;
+    int user_nb = 0;
+    SOCKET s = sdr_sock_acquire_ex(fd, NULL, NULL, &user_nb);
+    if (s == INVALID_SOCKET) return -1;
+
+    int32_t tms = sdr_win_sock_get_timeout_ms(fd, 1);
+    int has_deadline = (tms > 0);
+    ULONGLONG deadline = has_deadline ? (GetTickCount64() + (ULONGLONG)tms) : 0ULL;
+    int32_t out = -1;
+    for (;;) {
+        uint64_t pre_wseq = 0ULL;
+        if (!sdr_win_sock_begin_write_attempt(fd, &pre_wseq)) break;
+        int n = sendto(s, (const char *)buf, len, 0, (const struct sockaddr *)&ss, sslen);
+        if (n >= 0) { sdr_win_note_write_progress(fd); out = (int32_t)n; break; }
+        int err = WSAGetLastError();
+        if (err == WSAEINTR) continue;
+        if (err == WSAEWOULDBLOCK) {
+            if (user_nb || sdr_win_sock_is_closing(fd)) break;
+            if (sdr_win_wait_ready(fd, s, 1, deadline, has_deadline, pre_wseq) > 0) continue;
+            break;
+        }
+        break;
+    }
+    (void)sdr_sock_release(fd);
+    return out;
+}
+
+int32_t sdr_net_udp_send(int64_t fd, const void *buf, int32_t len)
+{
+    if (buf == NULL || len < 0) return -1;
+    int user_nb = 0;
+    SOCKET s = sdr_sock_acquire_ex(fd, NULL, NULL, &user_nb);
+    if (s == INVALID_SOCKET) return -1;
+
+    int32_t tms = sdr_win_sock_get_timeout_ms(fd, 1);
+    int has_deadline = (tms > 0);
+    ULONGLONG deadline = has_deadline ? (GetTickCount64() + (ULONGLONG)tms) : 0ULL;
+    int32_t out = -1;
+    for (;;) {
+        uint64_t pre_wseq = 0ULL;
+        if (!sdr_win_sock_begin_write_attempt(fd, &pre_wseq)) break;
+        int n = send(s, (const char *)buf, len, 0);
+        if (n >= 0) { sdr_win_note_write_progress(fd); out = (int32_t)n; break; }
+        int err = WSAGetLastError();
+        if (err == WSAEINTR) continue;
+        if (err == WSAEWOULDBLOCK) {
+            if (user_nb || sdr_win_sock_is_closing(fd)) break;
+            if (sdr_win_wait_ready(fd, s, 1, deadline, has_deadline, pre_wseq) > 0) continue;
+            break;
+        }
+        break;
+    }
+    (void)sdr_sock_release(fd);
+    return out;
+}
+
+/* ---- Windows Bounded Async DNS Resolver Pool ---- */
+
+static volatile LONG _win_dns_delay_active = 0;
+static char _win_dns_delay_host[128] = {0};
+static int32_t _win_dns_delay_ms = 0;
+
+void sdr_net_test_set_dns_delay(const char *host, int32_t delay_ms)
+{
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    if (host == NULL || host[0] == '\0' || delay_ms <= 0) {
+        _win_dns_delay_host[0] = '\0';
+        _win_dns_delay_ms = 0;
+        InterlockedExchange(&_win_dns_delay_active, 0);
+    } else {
+        snprintf(_win_dns_delay_host, sizeof(_win_dns_delay_host), "%s", host);
+        _win_dns_delay_ms = delay_ms;
+        InterlockedExchange(&_win_dns_delay_active, 1);
+    }
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
+}
+
+static int32_t sdr_win_get_dns_test_delay(const char *host)
+{
+    if (InterlockedCompareExchange(&_win_dns_delay_active, 0, 0) == 0) return 0;
+    int32_t ms = 0;
+    AcquireSRWLockShared(&g_win_tab_mu);
+    if (_win_dns_delay_host[0] != '\0' && strcmp(_win_dns_delay_host, host) == 0) {
+        ms = _win_dns_delay_ms;
+    }
+    ReleaseSRWLockShared(&g_win_tab_mu);
+    return ms;
+}
+
+void *sdr_net_resolve_numeric_iter(const char *host, int32_t port, int32_t is_udp)
+{
+    if (host == NULL || host[0] == '\0' || port < 0 || port > 65535) return NULL;
+    if (!sdr_ensure_wsa()) return NULL;
+    /* Do not bypass injected test DNS delay */
+    if (sdr_win_get_dns_test_delay(host) > 0) return NULL;
+    /* Fast-path test pair hook (TCP only) */
+    if (!is_udp && InterlockedCompareExchange(&_win_test_pair_active, 0, 0) != 0) {
+        int match = 0;
+        AcquireSRWLockShared(&g_win_tab_mu);
+        if (_win_test_pair_host[0] != '\0' && strcmp(_win_test_pair_host, host) == 0) match = 1;
+        ReleaseSRWLockShared(&g_win_tab_mu);
+        if (match && port > 0) return (void *)sdr_win_resolve_connect_iter(host, port);
+    }
+    struct sockaddr_storage ss;
+    int sslen = 0;
+    if (!sdr_win_parse_ip_sockaddr(host, port, &ss, &sslen)) return NULL;
+    sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)calloc(1, sizeof(*it));
+    if (it == NULL) return NULL;
+    it->cands = (sdr_win_addr_cand_t *)calloc(1, sizeof(*it->cands));
+    if (it->cands == NULL) { free(it); return NULL; }
+    memcpy(&it->cands[0].addr, &ss, (size_t)sslen);
+    it->cands[0].addrlen = sslen;
+    it->cands[0].family = ss.ss_family;
+    it->cands[0].socktype = is_udp ? SOCK_DGRAM : SOCK_STREAM;
+    it->cands[0].protocol = is_udp ? IPPROTO_UDP : IPPROTO_TCP;
+    it->count = 1;
+    it->next_idx = 0;
+    it->last_err = WSAECONNREFUSED;
+    return (void *)it;
+}
+
+static sdr_win_connect_iter_t *sdr_win_resolve_connect_iter_ex(const char *host, int32_t port, int32_t is_udp)
+{
+    if (host == NULL || host[0] == '\0' || port < 0 || port > 65535) return NULL;
+    if (!sdr_ensure_wsa()) return NULL;
+    if (!is_udp && port > 0 && InterlockedCompareExchange(&_win_test_pair_active, 0, 0) != 0) {
+        int match = 0;
+        AcquireSRWLockShared(&g_win_tab_mu);
+        if (_win_test_pair_host[0] != '\0' && strcmp(_win_test_pair_host, host) == 0) match = 1;
+        ReleaseSRWLockShared(&g_win_tab_mu);
+        if (match) return sdr_win_resolve_connect_iter(host, port);
+    }
+    /* Synthetic test host with delay resolves to loopback */
+    if (sdr_win_get_dns_test_delay(host) > 0 && strcmp(host, "slow-dns.test") == 0) {
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((uint16_t)port);
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)calloc(1, sizeof(*it));
+        if (it == NULL) return NULL;
+        it->cands = (sdr_win_addr_cand_t *)calloc(1, sizeof(*it->cands));
+        if (it->cands == NULL) { free(it); return NULL; }
+        memcpy(&it->cands[0].addr, &sa, sizeof(sa));
+        it->cands[0].addrlen = (int)sizeof(sa);
+        it->cands[0].family = AF_INET;
+        it->cands[0].socktype = is_udp ? SOCK_DGRAM : SOCK_STREAM;
+        it->cands[0].protocol = is_udp ? IPPROTO_UDP : IPPROTO_TCP;
+        it->count = 1;
+        it->next_idx = 0;
+        it->last_err = WSAECONNREFUSED;
+        return it;
+    }
+
+    char port_str[16];
+    const char *serv = NULL;
+    if (port > 0) {
+        snprintf(port_str, sizeof(port_str), "%d", port);
+        serv = port_str;
+    }
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = is_udp ? SOCK_DGRAM : SOCK_STREAM;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, serv, &hints, &res) != 0 || res == NULL) {
+        return NULL;
+    }
+
+    uint32_t cnt = 0;
+    for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+        if ((p->ai_family == AF_INET || p->ai_family == AF_INET6)
+            && p->ai_addr != NULL && p->ai_addrlen > 0
+            && p->ai_addrlen <= sizeof(struct sockaddr_storage)) {
+            cnt++;
+        }
+    }
+    if (cnt == 0) { freeaddrinfo(res); return NULL; }
+    sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)calloc(1, sizeof(*it));
+    if (it == NULL) { freeaddrinfo(res); return NULL; }
+    it->cands = (sdr_win_addr_cand_t *)calloc(cnt, sizeof(*it->cands));
+    if (it->cands == NULL) { free(it); freeaddrinfo(res); return NULL; }
+    uint32_t idx = 0;
+    /* Place IPv4 first, then IPv6 for deterministic dual-stack fallback */
+    for (int pass = 0; pass < 2; pass++) {
+        int want_fam = (pass == 0) ? AF_INET : AF_INET6;
+        for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+            if (p->ai_family == want_fam
+                && p->ai_addr != NULL && p->ai_addrlen > 0
+                && p->ai_addrlen <= sizeof(struct sockaddr_storage)) {
+                memcpy(&it->cands[idx].addr, p->ai_addr, p->ai_addrlen);
+                it->cands[idx].addrlen = (int)p->ai_addrlen;
+                it->cands[idx].family = p->ai_family;
+                it->cands[idx].socktype = p->ai_socktype;
+                it->cands[idx].protocol = p->ai_protocol;
+                idx++;
+            }
+        }
+    }
+    freeaddrinfo(res);
+    it->count = idx;
+    it->next_idx = 0;
+    it->last_err = WSAECONNREFUSED;
+    return it;
+}
+
+int32_t sdr_net_connect_iter_count(void *iter_raw)
+{
+    sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)iter_raw;
+    return (it == NULL) ? 0 : (int32_t)it->count;
+}
+
+int32_t sdr_net_connect_iter_addr_str(void *iter_raw, int32_t idx, char *out_buf, int32_t cap)
+{
+    sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)iter_raw;
+    if (it == NULL || idx < 0 || (uint32_t)idx >= it->count || out_buf == NULL || cap <= 0) return -1;
+    int32_t hlen = 0;
+    sdr_win_format_sockaddr(&it->cands[idx].addr, out_buf, cap, &hlen, NULL);
+    return hlen;
+}
+
+void *sdr_net_resolve_host_iter_sync(const char *host)
+{
+    return (void *)sdr_win_resolve_connect_iter_ex(host, 0, 0);
+}
+
+int64_t sdr_net_tcp_connect_timeout(const char *host, int32_t port, int32_t timeout_ms)
+{
+    if (timeout_ms <= 0) return sdr_net_tcp_connect(host, port);
+    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
+    sdr_win_connect_iter_t *it = sdr_win_resolve_connect_iter_ex(host, port, 0);
+    if (it == NULL) return -1;
+    if (GetTickCount64() >= deadline) {
+        sdr_net_tcp_connect_iter_close(it);
+        return (int64_t)SDR_IO_TIMED_OUT;
+    }
+
+    int64_t res = (int64_t)SDR_IO_ERR_GENERIC;
+    for (uint32_t i = 0; i < it->count; i++) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) { res = (int64_t)SDR_IO_TIMED_OUT; break; }
+        sdr_win_addr_cand_t *c = &it->cands[i];
+        SOCKET cand = socket(c->family, c->socktype, c->protocol);
+        if (cand == INVALID_SOCKET) continue;
+        (void)SetHandleInformation((HANDLE)cand, HANDLE_FLAG_INHERIT, 0);
+        u_long nb = 1u;
+        if (ioctlsocket(cand, FIONBIO, &nb) != 0) { closesocket(cand); continue; }
+        sdr_configure_socket(cand);
+        if (connect(cand, (const struct sockaddr *)&c->addr, c->addrlen) == 0) {
+            int64_t tok = sdr_sock_alloc_fd_full(cand, WSA_INVALID_EVENT, WSA_INVALID_EVENT, 0, 0);
+            if (tok > 0) { res = tok; break; }
+            closesocket(cand);
+            continue;
+        }
+        int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+            closesocket(cand);
+            res = (int64_t)sdr_io_err_from_wsa(err);
+            continue;
+        }
+        ULONGLONG rem_ms = (deadline > GetTickCount64()) ? (deadline - GetTickCount64()) : 0ULL;
+        fd_set wfds, efds;
+        FD_ZERO(&wfds); FD_ZERO(&efds);
+        FD_SET(cand, &wfds); FD_SET(cand, &efds);
+        struct timeval tv;
+        tv.tv_sec = (long)(rem_ms / 1000ULL);
+        tv.tv_usec = (long)((rem_ms % 1000ULL) * 1000ULL);
+        int sr = select(0, NULL, &wfds, &efds, &tv);
+        if (sr <= 0) {
+            closesocket(cand);
+            res = (sr == 0) ? (int64_t)SDR_IO_TIMED_OUT : (int64_t)SDR_IO_ERR_GENERIC;
+            if (sr == 0) break;
+            continue;
+        }
+        int so_err = 0;
+        int slen = (int)sizeof(so_err);
+        if (getsockopt(cand, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) == 0 && so_err == 0) {
+            int64_t tok = sdr_sock_alloc_fd_full(cand, WSA_INVALID_EVENT, WSA_INVALID_EVENT, 0, 0);
+            if (tok > 0) { res = tok; break; }
+        }
+        closesocket(cand);
+        res = (so_err != 0) ? (int64_t)sdr_io_err_from_wsa(so_err) : (int64_t)SDR_IO_CONN_REFUSED;
+    }
+    sdr_net_tcp_connect_iter_close(it);
+    return res;
+}
+
+typedef struct sdr_win_dns_job {
+    char *host;
+    int32_t port;
+    int32_t is_udp;
+    volatile LONG cancelled;
+    int refs;
+    void *result_iter;
+    sdr_dns_wake_fn wake_fn;
+    void *wake_ctx;
+    struct sdr_win_dns_job *next;
+} sdr_win_dns_job_t;
+
+#define SDR_DNS_MAX_WORKERS 8
+#define SDR_DNS_IDLE_MS     30000u
+
+static SRWLOCK g_win_dns_mu = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_win_dns_cv = CONDITION_VARIABLE_INIT;
+static sdr_win_dns_job_t *g_win_dns_head = NULL;
+static sdr_win_dns_job_t *g_win_dns_tail = NULL;
+static int g_win_dns_workers = 0;
+static int g_win_dns_idle = 0;
+
+static void sdr_win_dns_job_unref(sdr_win_dns_job_t *job)
+{
+    void *iter_to_free = NULL;
+    int free_job = 0;
+    AcquireSRWLockExclusive(&g_win_dns_mu);
+    job->refs--;
+    if (job->refs <= 0) {
+        iter_to_free = job->result_iter;
+        job->result_iter = NULL;
+        free_job = 1;
+    }
+    ReleaseSRWLockExclusive(&g_win_dns_mu);
+    if (iter_to_free != NULL) sdr_net_tcp_connect_iter_close(iter_to_free);
+    if (free_job) {
+        free(job->host);
+        free(job);
+    }
+}
+
+static DWORD WINAPI sdr_win_dns_worker_main(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        AcquireSRWLockExclusive(&g_win_dns_mu);
+        while (g_win_dns_head == NULL) {
+            g_win_dns_idle++;
+            BOOL ok = SleepConditionVariableSRW(&g_win_dns_cv, &g_win_dns_mu, SDR_DNS_IDLE_MS, 0);
+            g_win_dns_idle--;
+            if (!ok && GetLastError() == ERROR_TIMEOUT && g_win_dns_head == NULL) {
+                g_win_dns_workers--;
+                ReleaseSRWLockExclusive(&g_win_dns_mu);
+                return 0;
+            }
+        }
+        sdr_win_dns_job_t *job = g_win_dns_head;
+        g_win_dns_head = job->next;
+        if (g_win_dns_head == NULL) g_win_dns_tail = NULL;
+        job->next = NULL;
+        ReleaseSRWLockExclusive(&g_win_dns_mu);
+
+        void *iter = NULL;
+        if (InterlockedCompareExchange(&job->cancelled, 0, 0) == 0) {
+            int32_t delay_ms = sdr_win_get_dns_test_delay(job->host);
+            if (delay_ms > 0) {
+                ULONGLONG end_t = GetTickCount64() + (ULONGLONG)delay_ms;
+                while (InterlockedCompareExchange(&job->cancelled, 0, 0) == 0) {
+                    ULONGLONG now = GetTickCount64();
+                    if (now >= end_t) break;
+                    DWORD sl = (DWORD)((end_t - now > 10ULL) ? 10ULL : (end_t - now));
+                    Sleep(sl);
+                }
+            }
+            if (InterlockedCompareExchange(&job->cancelled, 0, 0) == 0) {
+                iter = (void *)sdr_win_resolve_connect_iter_ex(job->host, job->port, job->is_udp);
+            }
+        }
+
+        int caller_cancelled = 0;
+        AcquireSRWLockExclusive(&g_win_dns_mu);
+        if (InterlockedCompareExchange(&job->cancelled, 0, 0) != 0) {
+            caller_cancelled = 1;
+        } else {
+            job->result_iter = iter;
+        }
+        ReleaseSRWLockExclusive(&g_win_dns_mu);
+
+        if (caller_cancelled && iter != NULL) {
+            sdr_net_tcp_connect_iter_close(iter);
+        }
+        if (job->wake_fn != NULL) {
+            job->wake_fn(job->wake_ctx);
+        }
+        sdr_win_dns_job_unref(job);
+    }
+}
+
+void *sdr_net_dns_submit(const char *host, int32_t port, int32_t is_udp, sdr_dns_wake_fn wake_fn, void *wake_ctx)
+{
+    if (host == NULL || host[0] == '\0' || port < 0 || port > 65535) return NULL;
+    sdr_win_dns_job_t *job = (sdr_win_dns_job_t *)calloc(1, sizeof(*job));
+    if (job == NULL) return NULL;
+    size_t hlen = strlen(host);
+    job->host = (char *)malloc(hlen + 1u);
+    if (job->host == NULL) { free(job); return NULL; }
+    memcpy(job->host, host, hlen + 1u);
+    job->port = port;
+    job->is_udp = is_udp;
+    job->refs = 2; /* caller + worker */
+    job->wake_fn = wake_fn;
+    job->wake_ctx = wake_ctx;
+
+    int need_spawn = 0;
+    AcquireSRWLockExclusive(&g_win_dns_mu);
+    if (g_win_dns_tail != NULL) g_win_dns_tail->next = job;
+    else g_win_dns_head = job;
+    g_win_dns_tail = job;
+    if (g_win_dns_idle > 0) {
+        WakeConditionVariable(&g_win_dns_cv);
+    } else if (g_win_dns_workers < SDR_DNS_MAX_WORKERS) {
+        g_win_dns_workers++;
+        need_spawn = 1;
+    }
+    ReleaseSRWLockExclusive(&g_win_dns_mu);
+
+    if (need_spawn) {
+        HANDLE th = CreateThread(NULL, 0, sdr_win_dns_worker_main, NULL, 0, NULL);
+        if (th != NULL) {
+            CloseHandle(th);
+        } else {
+            AcquireSRWLockExclusive(&g_win_dns_mu);
+            g_win_dns_workers--;
+            int no_workers = (g_win_dns_workers == 0);
+            if (no_workers) {
+                /* Unlink job if zero workers exist to service it */
+                sdr_win_dns_job_t **pp = &g_win_dns_head;
+                sdr_win_dns_job_t *prev = NULL;
+                while (*pp != NULL) {
+                    if (*pp == job) {
+                        *pp = job->next;
+                        if (g_win_dns_tail == job) g_win_dns_tail = prev;
+                        break;
+                    }
+                    prev = *pp;
+                    pp = &(*pp)->next;
+                }
+            }
+            ReleaseSRWLockExclusive(&g_win_dns_mu);
+            if (no_workers) {
+                free(job->host);
+                free(job);
+                return NULL;
+            }
+        }
+    }
+    return (void *)job;
+}
+
+void *sdr_net_dns_take_iter(void *job_raw)
+{
+    sdr_win_dns_job_t *job = (sdr_win_dns_job_t *)job_raw;
+    if (job == NULL) return NULL;
+    AcquireSRWLockExclusive(&g_win_dns_mu);
+    void *it = job->result_iter;
+    job->result_iter = NULL;
+    ReleaseSRWLockExclusive(&g_win_dns_mu);
+    return it;
+}
+
+void sdr_net_dns_release(void *job_raw)
+{
+    sdr_win_dns_job_t *job = (sdr_win_dns_job_t *)job_raw;
+    if (job == NULL) return;
+    InterlockedExchange(&job->cancelled, 1);
+    sdr_win_dns_job_unref(job);
+}
+
 #else /* !defined(_WIN32) */
 
 #include "include/sdr_os_io.h"
@@ -1482,6 +2344,7 @@ typedef struct {
     int wake_r;
     int wake_w;
     int is_listener;
+    int is_udp;
     int nonblocking;
 } sdr_posix_sock_slot_t;
 
@@ -1545,6 +2408,7 @@ static int64_t sdr_posix_sock_alloc(int fd, int wake_r, int wake_w, int is_liste
         chosen->wake_r = wake_r;
         chosen->wake_w = wake_w;
         chosen->is_listener = is_listener;
+        chosen->is_udp = 0;
         chosen->nonblocking = nonblocking ? 1 : 0;
         tok = sdr_net_tok_make(chosen->idx, chosen->gen);
     }
@@ -1597,6 +2461,7 @@ static int sdr_posix_sock_release(sdr_posix_sock_slot_t *slot)
         slot->wake_r = -1;
         slot->wake_w = -1;
         slot->is_listener = 0;
+        slot->is_udp = 0;
         slot->nonblocking = 0;
         slot->gen = sdr_net_tok_next_gen(slot->gen);
         slot->in_use = 0;
@@ -1641,6 +2506,7 @@ void sdr_net_posix_release_fd(int64_t tok)
             slot->wake_r = -1;
             slot->wake_w = -1;
             slot->is_listener = 0;
+            slot->is_udp = 0;
             slot->nonblocking = 0;
             slot->gen = sdr_net_tok_next_gen(slot->gen);
             slot->in_use = 0;
@@ -2254,6 +3120,7 @@ int32_t sdr_net_tcp_close(int64_t tok)
     int wake_w = -1;
     int fd_to_shut = -1;
     int is_listener = 0;
+    int is_udp = 0;
 
     pthread_mutex_lock(&g_posix_tab_mu);
     sdr_posix_sock_slot_t *cand = sdr_posix_slot_by_idx_locked(idx);
@@ -2264,6 +3131,7 @@ int32_t sdr_net_tcp_close(int64_t tok)
         cand->wake_w = -1;
         fd_to_shut = cand->fd;
         is_listener = cand->is_listener;
+        is_udp = cand->is_udp;
         /* Keep owner ref pinned across wake_w close / shutdown so physical close(fd) waits */
         slot = cand;
     }
@@ -2275,10 +3143,10 @@ int32_t sdr_net_tcp_close(int64_t tok)
         close_hook(SDR_POLL_SRC_NET_HANDLE, tok, -1);
     }
     if (wake_w >= 0) {
-        /* Closing the write end of the listener pipe broadcasts POLLHUP to all blocked tcpAccept waiters */
+        /* Closing the write end of the listener/udp pipe broadcasts POLLHUP to all blocked waiters */
         (void)close(wake_w);
     }
-    if (!is_listener && fd_to_shut >= 0) {
+    if (!is_listener && !is_udp && fd_to_shut >= 0) {
         /* Wake any thread blocked inside poll() on a connected stream socket */
         (void)shutdown(fd_to_shut, SHUT_RDWR);
     }
@@ -2626,6 +3494,1018 @@ int32_t sdr_net_tcp_take_error(int64_t tok)
     (void)sdr_posix_sock_release(slot);
     if (err == 0) return SDR_IO_OK;
     return sdr_io_err_from_errno(err);
+}
+
+/* ---- POSIX UDP Sockets (`sys.net.UdpSocket`) & Bounded Async DNS Offload ---- */
+
+static int sdr_posix_parse_ip_sockaddr(const char *host, int32_t port, struct sockaddr_storage *out_ss, socklen_t *out_len)
+{
+    if (host == NULL || port < 0 || port > 65535) return 0;
+    memset(out_ss, 0, sizeof(*out_ss));
+    if (strchr(host, ':') != NULL) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)out_ss;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons((uint16_t)port);
+        if (strcmp(host, "::") == 0) {
+            s6->sin6_addr = in6addr_any;
+        } else if (inet_pton(AF_INET6, host, &s6->sin6_addr) != 1) {
+            return 0;
+        }
+        *out_len = (socklen_t)sizeof(*s6);
+        return 1;
+    }
+    struct sockaddr_in *s4 = (struct sockaddr_in *)out_ss;
+    s4->sin_family = AF_INET;
+    s4->sin_port = htons((uint16_t)port);
+    if (host[0] == '\0' || strcmp(host, "0.0.0.0") == 0) {
+        s4->sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (inet_pton(AF_INET, host, &s4->sin_addr) != 1) {
+        return 0;
+    }
+    *out_len = (socklen_t)sizeof(*s4);
+    return 1;
+}
+
+static void sdr_posix_format_sockaddr(
+    const struct sockaddr_storage *ss,
+    char *out_host,
+    int32_t host_cap,
+    int32_t *out_host_len,
+    int32_t *out_port
+)
+{
+    if (out_host_len != NULL) *out_host_len = 0;
+    if (out_port != NULL) *out_port = 0;
+    if (out_host != NULL && host_cap > 0) out_host[0] = '\0';
+    if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)ss;
+        if (out_port != NULL) *out_port = (int32_t)ntohs(s4->sin_port);
+        if (out_host != NULL && host_cap > 0) {
+            if (inet_ntop(AF_INET, &s4->sin_addr, out_host, (socklen_t)host_cap) != NULL) {
+                if (out_host_len != NULL) *out_host_len = (int32_t)strlen(out_host);
+            }
+        }
+    } else if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)ss;
+        if (out_port != NULL) *out_port = (int32_t)ntohs(s6->sin6_port);
+        if (out_host != NULL && host_cap > 0) {
+            if (inet_ntop(AF_INET6, &s6->sin6_addr, out_host, (socklen_t)host_cap) != NULL) {
+                if (out_host_len != NULL) *out_host_len = (int32_t)strlen(out_host);
+            }
+        }
+    }
+}
+
+static int sdr_posix_wait_fd_wake(
+    sdr_posix_sock_slot_t *slot,
+    int fd,
+    int wake_r,
+    short events,
+    int has_deadline,
+    int64_t deadline
+)
+{
+    for (;;) {
+        if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) return -1;
+        int wait_ms = -1;
+        if (has_deadline) {
+            int64_t rem = deadline - sdr_net_mono_now_ms();
+            if (rem <= 0) return 0;
+            wait_ms = (rem > (int64_t)INT_MAX) ? INT_MAX : (int)rem;
+        }
+        struct pollfd pfds[2];
+        pfds[0].fd = fd;
+        pfds[0].events = events;
+        pfds[0].revents = 0;
+        nfds_t nfds = 1;
+        if (wake_r >= 0) {
+            pfds[1].fd = wake_r;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
+        int r = poll(pfds, nfds, wait_ms);
+        if (r > 0) {
+            if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) return -1;
+            if (nfds == 2 && pfds[1].revents != 0) return -1;
+            return 1;
+        }
+        if (r == 0) return 0;
+        if (errno == EINTR) {
+            if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) return -1;
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) return 0;
+            continue;
+        }
+        return -1;
+    }
+}
+
+int64_t sdr_net_udp_bind(const char *host, int32_t port)
+{
+    if (port < 0 || port > 65535) return -1;
+    struct sockaddr_storage ss;
+    socklen_t sslen = 0;
+    const char *bind_host = (host == NULL) ? "" : host;
+    if (!sdr_posix_parse_ip_sockaddr(bind_host, port, &ss, &sslen)) return -1;
+
+    int sock_type = SOCK_DGRAM;
+#ifdef SOCK_CLOEXEC
+    sock_type |= SOCK_CLOEXEC;
+#endif
+#ifdef SOCK_NONBLOCK
+    sock_type |= SOCK_NONBLOCK;
+#endif
+    int fd = socket(ss.ss_family, sock_type, 0);
+    if (fd < 0) return -1;
+    sdr_set_cloexec(fd);
+#ifndef SOCK_NONBLOCK
+    if (sdr_set_nonblocking_fd(fd, 1) != SDR_IO_OK) {
+        close(fd);
+        return -1;
+    }
+#endif
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    if (bind(fd, (const struct sockaddr *)&ss, sslen) != 0) {
+        close(fd);
+        return -1;
+    }
+    int pfd[2] = { -1, -1 };
+    if (pipe(pfd) != 0) {
+        close(fd);
+        return -1;
+    }
+    sdr_set_cloexec(pfd[0]);
+    sdr_set_cloexec(pfd[1]);
+    (void)sdr_set_nonblocking_fd(pfd[0], 1);
+    (void)sdr_set_nonblocking_fd(pfd[1], 1);
+
+    int64_t tok = sdr_posix_sock_alloc(fd, pfd[0], pfd[1], 0, 0);
+    if (tok < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        close(fd);
+        return -1;
+    }
+    pthread_mutex_lock(&g_posix_tab_mu);
+    sdr_posix_sock_slot_t *slot = sdr_posix_slot_by_idx_locked(sdr_net_tok_idx(tok));
+    if (slot != NULL && slot->in_use && slot->gen == sdr_net_tok_gen(tok)) {
+        slot->is_udp = 1;
+    }
+    pthread_mutex_unlock(&g_posix_tab_mu);
+    return tok;
+}
+
+int32_t sdr_net_udp_local_port(int64_t tok)
+{
+    int fd = -1;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
+    if (slot == NULL || fd < 0) return -1;
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    int rc = getsockname(fd, (struct sockaddr *)&ss, &len);
+    (void)sdr_posix_sock_release(slot);
+    if (rc != 0) return -1;
+    if (ss.ss_family == AF_INET) return (int32_t)ntohs(((struct sockaddr_in *)&ss)->sin_port);
+    if (ss.ss_family == AF_INET6) return (int32_t)ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+    return -1;
+}
+
+int32_t sdr_net_udp_set_broadcast(int64_t tok, int32_t enabled)
+{
+    int fd = -1;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return -1;
+    }
+    int flag = enabled ? 1 : 0;
+    int rc = setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &flag, sizeof(flag));
+    (void)sdr_posix_sock_release(slot);
+    return (rc == 0) ? 0 : -1;
+}
+
+int32_t sdr_net_udp_connect_iter(int64_t tok, void *iter_raw)
+{
+    sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)iter_raw;
+    if (it == NULL || it->count == 0) return SDR_IO_INVALID_ARG;
+    int fd = -1;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return SDR_IO_CLOSED;
+    }
+    int32_t rc = SDR_IO_ERR_GENERIC;
+    for (uint32_t i = 0; i < it->count; i++) {
+        if (connect(fd, (const struct sockaddr *)&it->cands[i].addr, it->cands[i].addrlen) == 0) {
+            rc = SDR_IO_OK;
+            break;
+        }
+        rc = sdr_io_err_from_errno(errno);
+    }
+    (void)sdr_posix_sock_release(slot);
+    return rc;
+}
+
+int32_t sdr_net_udp_connect(int64_t tok, const char *host, int32_t port)
+{
+    if (host == NULL || port <= 0 || port > 65535) return SDR_IO_INVALID_ARG;
+    int fd = -1;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return SDR_IO_CLOSED;
+    }
+    struct sockaddr_storage ss;
+    socklen_t sslen = 0;
+    int32_t rc = SDR_IO_ERR_GENERIC;
+    if (sdr_posix_parse_ip_sockaddr(host, port, &ss, &sslen)) {
+        rc = (connect(fd, (const struct sockaddr *)&ss, sslen) == 0)
+            ? SDR_IO_OK
+            : sdr_io_err_from_errno(errno);
+    } else {
+        char port_str[16];
+        snprintf(port_str, sizeof(port_str), "%d", port);
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_DGRAM;
+        struct addrinfo *res = NULL;
+        if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
+            rc = SDR_IO_INVALID_ARG;
+        } else {
+            for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+                if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
+                    rc = SDR_IO_OK;
+                    break;
+                }
+                rc = sdr_io_err_from_errno(errno);
+            }
+            freeaddrinfo(res);
+        }
+    }
+    (void)sdr_posix_sock_release(slot);
+    return rc;
+}
+
+int32_t sdr_net_udp_try_recv_from(
+    int64_t tok,
+    void *buf,
+    int32_t cap,
+    char *out_host,
+    int32_t host_cap,
+    int32_t *out_host_len,
+    int32_t *out_port
+)
+{
+    if (out_host_len != NULL) *out_host_len = 0;
+    if (out_port != NULL) *out_port = 0;
+    if (buf == NULL || cap < 0) return SDR_IO_INVALID_ARG;
+    int fd = -1;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return SDR_IO_CLOSED;
+    }
+    int flags = 0;
+#ifdef MSG_DONTWAIT
+    flags |= MSG_DONTWAIT;
+#endif
+    int32_t res = SDR_IO_ERR_GENERIC;
+    for (;;) {
+        if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) {
+            res = SDR_IO_CLOSED;
+            break;
+        }
+        struct sockaddr_storage ss;
+        socklen_t sslen = sizeof(ss);
+        memset(&ss, 0, sizeof(ss));
+        ssize_t n = recvfrom(fd, buf, (size_t)cap, flags, (struct sockaddr *)&ss, &sslen);
+        if (n >= 0) {
+            sdr_posix_format_sockaddr(&ss, out_host, host_cap, out_host_len, out_port);
+            res = (int32_t)n;
+            break;
+        }
+        int err = errno;
+        if (err == EINTR) continue;
+        res = sdr_io_err_from_errno(err);
+        break;
+    }
+    (void)sdr_posix_sock_release(slot);
+    return res;
+}
+
+int32_t sdr_net_udp_try_recv(int64_t tok, void *buf, int32_t cap)
+{
+    if (buf == NULL || cap < 0) return SDR_IO_INVALID_ARG;
+    int fd = -1;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return SDR_IO_CLOSED;
+    }
+    int flags = 0;
+#ifdef MSG_DONTWAIT
+    flags |= MSG_DONTWAIT;
+#endif
+    int32_t res = SDR_IO_ERR_GENERIC;
+    for (;;) {
+        if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) {
+            res = SDR_IO_CLOSED;
+            break;
+        }
+        ssize_t n = recv(fd, buf, (size_t)cap, flags);
+        if (n >= 0) { res = (int32_t)n; break; }
+        int err = errno;
+        if (err == EINTR) continue;
+        res = sdr_io_err_from_errno(err);
+        break;
+    }
+    (void)sdr_posix_sock_release(slot);
+    return res;
+}
+
+int32_t sdr_net_udp_try_send_to(int64_t tok, const void *buf, int32_t len, const char *host, int32_t port)
+{
+    if (buf == NULL || len < 0 || host == NULL || port <= 0 || port > 65535) return SDR_IO_INVALID_ARG;
+    struct sockaddr_storage ss;
+    socklen_t sslen = 0;
+    if (!sdr_posix_parse_ip_sockaddr(host, port, &ss, &sslen)) return SDR_IO_INVALID_ARG;
+    int fd = -1;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return SDR_IO_CLOSED;
+    }
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_DONTWAIT
+    flags |= MSG_DONTWAIT;
+#endif
+    int32_t res = SDR_IO_ERR_GENERIC;
+    for (;;) {
+        if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) {
+            res = SDR_IO_CLOSED;
+            break;
+        }
+        ssize_t n = sendto(fd, buf, (size_t)len, flags, (const struct sockaddr *)&ss, sslen);
+        if (n >= 0) { res = (int32_t)n; break; }
+        int err = errno;
+        if (err == EINTR) continue;
+        res = sdr_io_err_from_errno(err);
+        break;
+    }
+    (void)sdr_posix_sock_release(slot);
+    return res;
+}
+
+int32_t sdr_net_udp_try_send(int64_t tok, const void *buf, int32_t len)
+{
+    if (buf == NULL || len < 0) return SDR_IO_INVALID_ARG;
+    int fd = -1;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return SDR_IO_CLOSED;
+    }
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_DONTWAIT
+    flags |= MSG_DONTWAIT;
+#endif
+    int32_t res = SDR_IO_ERR_GENERIC;
+    for (;;) {
+        if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) {
+            res = SDR_IO_CLOSED;
+            break;
+        }
+        ssize_t n = send(fd, buf, (size_t)len, flags);
+        if (n >= 0) { res = (int32_t)n; break; }
+        int err = errno;
+        if (err == EINTR) continue;
+        res = sdr_io_err_from_errno(err);
+        break;
+    }
+    (void)sdr_posix_sock_release(slot);
+    return res;
+}
+
+int32_t sdr_net_udp_recv_from(
+    int64_t tok,
+    void *buf,
+    int32_t cap,
+    char *out_host,
+    int32_t host_cap,
+    int32_t *out_host_len,
+    int32_t *out_port
+)
+{
+    if (out_host_len != NULL) *out_host_len = 0;
+    if (out_port != NULL) *out_port = 0;
+    if (buf == NULL || cap < 0) return -1;
+    int fd = -1, wake_r = -1, user_nb = 0;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, &wake_r, &user_nb);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return -1;
+    }
+    int tms = -1, tms_loaded = 0, has_deadline = 0;
+    int64_t deadline = 0;
+    int32_t out = -1;
+    for (;;) {
+        if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) break;
+        struct sockaddr_storage ss;
+        socklen_t sslen = sizeof(ss);
+        memset(&ss, 0, sizeof(ss));
+        ssize_t n = recvfrom(fd, buf, (size_t)cap, 0, (struct sockaddr *)&ss, &sslen);
+        if (n >= 0) {
+            sdr_posix_format_sockaddr(&ss, out_host, host_cap, out_host_len, out_port);
+            out = (int32_t)n;
+            break;
+        }
+        int err = errno;
+        if (err == EINTR) {
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
+            continue;
+        }
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            if (user_nb || __atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) break;
+            if (!tms_loaded) {
+                tms = sdr_posix_get_timeout_ms(fd, SO_RCVTIMEO);
+                has_deadline = (tms > 0);
+                if (has_deadline) deadline = sdr_net_mono_now_ms() + (int64_t)tms;
+                tms_loaded = 1;
+            }
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
+            if (sdr_posix_wait_fd_wake(slot, fd, wake_r, POLLIN, has_deadline, deadline) > 0) continue;
+            break;
+        }
+        break;
+    }
+    (void)sdr_posix_sock_release(slot);
+    return out;
+}
+
+int32_t sdr_net_udp_recv(int64_t tok, void *buf, int32_t cap)
+{
+    if (buf == NULL || cap < 0) return -1;
+    int fd = -1, wake_r = -1, user_nb = 0;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, &wake_r, &user_nb);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return -1;
+    }
+    int tms = -1, tms_loaded = 0, has_deadline = 0;
+    int64_t deadline = 0;
+    int32_t out = -1;
+    for (;;) {
+        if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) break;
+        ssize_t n = recv(fd, buf, (size_t)cap, 0);
+        if (n >= 0) { out = (int32_t)n; break; }
+        int err = errno;
+        if (err == EINTR) {
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
+            continue;
+        }
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            if (user_nb || __atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) break;
+            if (!tms_loaded) {
+                tms = sdr_posix_get_timeout_ms(fd, SO_RCVTIMEO);
+                has_deadline = (tms > 0);
+                if (has_deadline) deadline = sdr_net_mono_now_ms() + (int64_t)tms;
+                tms_loaded = 1;
+            }
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
+            if (sdr_posix_wait_fd_wake(slot, fd, wake_r, POLLIN, has_deadline, deadline) > 0) continue;
+            break;
+        }
+        break;
+    }
+    (void)sdr_posix_sock_release(slot);
+    return out;
+}
+
+int32_t sdr_net_udp_send_to(int64_t tok, const void *buf, int32_t len, const char *host, int32_t port)
+{
+    if (buf == NULL || len < 0 || host == NULL || port <= 0 || port > 65535) return -1;
+    struct sockaddr_storage ss;
+    socklen_t sslen = 0;
+    if (!sdr_posix_parse_ip_sockaddr(host, port, &ss, &sslen)) return -1;
+    int fd = -1, wake_r = -1, user_nb = 0;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, &wake_r, &user_nb);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return -1;
+    }
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    int tms = -1, tms_loaded = 0, has_deadline = 0;
+    int64_t deadline = 0;
+    int32_t out = -1;
+    for (;;) {
+        if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) break;
+        ssize_t n = sendto(fd, buf, (size_t)len, flags, (const struct sockaddr *)&ss, sslen);
+        if (n >= 0) { out = (int32_t)n; break; }
+        int err = errno;
+        if (err == EINTR) {
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
+            continue;
+        }
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            if (user_nb || __atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) break;
+            if (!tms_loaded) {
+                tms = sdr_posix_get_timeout_ms(fd, SO_SNDTIMEO);
+                has_deadline = (tms > 0);
+                if (has_deadline) deadline = sdr_net_mono_now_ms() + (int64_t)tms;
+                tms_loaded = 1;
+            }
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
+            if (sdr_posix_wait_fd_wake(slot, fd, wake_r, POLLOUT, has_deadline, deadline) > 0) continue;
+            break;
+        }
+        break;
+    }
+    (void)sdr_posix_sock_release(slot);
+    return out;
+}
+
+int32_t sdr_net_udp_send(int64_t tok, const void *buf, int32_t len)
+{
+    if (buf == NULL || len < 0) return -1;
+    int fd = -1, wake_r = -1, user_nb = 0;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, &wake_r, &user_nb);
+    if (slot == NULL || fd < 0) {
+        if (slot != NULL) (void)sdr_posix_sock_release(slot);
+        return -1;
+    }
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    int tms = -1, tms_loaded = 0, has_deadline = 0;
+    int64_t deadline = 0;
+    int32_t out = -1;
+    for (;;) {
+        if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) break;
+        ssize_t n = send(fd, buf, (size_t)len, flags);
+        if (n >= 0) { out = (int32_t)n; break; }
+        int err = errno;
+        if (err == EINTR) {
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
+            continue;
+        }
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            if (user_nb || __atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) break;
+            if (!tms_loaded) {
+                tms = sdr_posix_get_timeout_ms(fd, SO_SNDTIMEO);
+                has_deadline = (tms > 0);
+                if (has_deadline) deadline = sdr_net_mono_now_ms() + (int64_t)tms;
+                tms_loaded = 1;
+            }
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
+            if (sdr_posix_wait_fd_wake(slot, fd, wake_r, POLLOUT, has_deadline, deadline) > 0) continue;
+            break;
+        }
+        break;
+    }
+    (void)sdr_posix_sock_release(slot);
+    return out;
+}
+
+/* ---- POSIX Bounded Async DNS Resolver Pool ---- */
+
+static int32_t _posix_dns_delay_active = 0;
+static char _posix_dns_delay_host[128] = {0};
+static int32_t _posix_dns_delay_ms = 0;
+
+void sdr_net_test_set_dns_delay(const char *host, int32_t delay_ms)
+{
+    pthread_mutex_lock(&g_posix_tab_mu);
+    if (host == NULL || host[0] == '\0' || delay_ms <= 0) {
+        _posix_dns_delay_host[0] = '\0';
+        _posix_dns_delay_ms = 0;
+        __atomic_store_n(&_posix_dns_delay_active, 0, __ATOMIC_RELEASE);
+    } else {
+        snprintf(_posix_dns_delay_host, sizeof(_posix_dns_delay_host), "%s", host);
+        _posix_dns_delay_ms = delay_ms;
+        __atomic_store_n(&_posix_dns_delay_active, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_posix_tab_mu);
+}
+
+static int32_t sdr_posix_get_dns_test_delay(const char *host)
+{
+    if (__atomic_load_n(&_posix_dns_delay_active, __ATOMIC_ACQUIRE) == 0) return 0;
+    int32_t ms = 0;
+    pthread_mutex_lock(&g_posix_tab_mu);
+    if (_posix_dns_delay_host[0] != '\0' && strcmp(_posix_dns_delay_host, host) == 0) {
+        ms = _posix_dns_delay_ms;
+    }
+    pthread_mutex_unlock(&g_posix_tab_mu);
+    return ms;
+}
+
+void *sdr_net_resolve_numeric_iter(const char *host, int32_t port, int32_t is_udp)
+{
+    if (host == NULL || host[0] == '\0' || port < 0 || port > 65535) return NULL;
+    if (sdr_posix_get_dns_test_delay(host) > 0) return NULL;
+    if (!is_udp && __atomic_load_n(&_posix_test_pair_active, __ATOMIC_ACQUIRE) != 0) {
+        int match = 0;
+        pthread_mutex_lock(&g_posix_tab_mu);
+        if (_posix_test_pair_host[0] != '\0' && strcmp(_posix_test_pair_host, host) == 0) match = 1;
+        pthread_mutex_unlock(&g_posix_tab_mu);
+        if (match && port > 0) return (void *)sdr_posix_resolve_connect_iter(host, port);
+    }
+    struct sockaddr_storage ss;
+    socklen_t sslen = 0;
+    if (!sdr_posix_parse_ip_sockaddr(host, port, &ss, &sslen)) return NULL;
+    sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)calloc(1, sizeof(*it));
+    if (it == NULL) return NULL;
+    it->cands = (sdr_posix_addr_cand_t *)calloc(1, sizeof(*it->cands));
+    if (it->cands == NULL) { free(it); return NULL; }
+    memcpy(&it->cands[0].addr, &ss, sslen);
+    it->cands[0].addrlen = sslen;
+    it->cands[0].family = ss.ss_family;
+    it->cands[0].socktype = is_udp ? SOCK_DGRAM : SOCK_STREAM;
+    it->cands[0].protocol = is_udp ? IPPROTO_UDP : IPPROTO_TCP;
+    it->count = 1;
+    it->next_idx = 0;
+    it->last_err = ECONNREFUSED;
+    return (void *)it;
+}
+
+static sdr_posix_connect_iter_t *sdr_posix_resolve_connect_iter_ex(const char *host, int32_t port, int32_t is_udp)
+{
+    if (host == NULL || host[0] == '\0' || port < 0 || port > 65535) return NULL;
+    if (!is_udp && port > 0 && __atomic_load_n(&_posix_test_pair_active, __ATOMIC_ACQUIRE) != 0) {
+        int match = 0;
+        pthread_mutex_lock(&g_posix_tab_mu);
+        if (_posix_test_pair_host[0] != '\0' && strcmp(_posix_test_pair_host, host) == 0) match = 1;
+        pthread_mutex_unlock(&g_posix_tab_mu);
+        if (match) return sdr_posix_resolve_connect_iter(host, port);
+    }
+    if (sdr_posix_get_dns_test_delay(host) > 0 && strcmp(host, "slow-dns.test") == 0) {
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((uint16_t)port);
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)calloc(1, sizeof(*it));
+        if (it == NULL) return NULL;
+        it->cands = (sdr_posix_addr_cand_t *)calloc(1, sizeof(*it->cands));
+        if (it->cands == NULL) { free(it); return NULL; }
+        memcpy(&it->cands[0].addr, &sa, sizeof(sa));
+        it->cands[0].addrlen = (socklen_t)sizeof(sa);
+        it->cands[0].family = AF_INET;
+        it->cands[0].socktype = is_udp ? SOCK_DGRAM : SOCK_STREAM;
+        it->cands[0].protocol = is_udp ? IPPROTO_UDP : IPPROTO_TCP;
+        it->count = 1;
+        it->next_idx = 0;
+        it->last_err = ECONNREFUSED;
+        return it;
+    }
+
+    char port_str[16];
+    const char *serv = NULL;
+    if (port > 0) {
+        snprintf(port_str, sizeof(port_str), "%d", port);
+        serv = port_str;
+    }
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = is_udp ? SOCK_DGRAM : SOCK_STREAM;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, serv, &hints, &res) != 0 || res == NULL) {
+        return NULL;
+    }
+
+    uint32_t cnt = 0;
+    for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+        if ((p->ai_family == AF_INET || p->ai_family == AF_INET6)
+            && p->ai_addr != NULL && p->ai_addrlen > 0
+            && p->ai_addrlen <= sizeof(struct sockaddr_storage)) {
+            cnt++;
+        }
+    }
+    if (cnt == 0) { freeaddrinfo(res); return NULL; }
+    sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)calloc(1, sizeof(*it));
+    if (it == NULL) { freeaddrinfo(res); return NULL; }
+    it->cands = (sdr_posix_addr_cand_t *)calloc(cnt, sizeof(*it->cands));
+    if (it->cands == NULL) { free(it); freeaddrinfo(res); return NULL; }
+    uint32_t idx = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        int want_fam = (pass == 0) ? AF_INET : AF_INET6;
+        for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+            if (p->ai_family == want_fam
+                && p->ai_addr != NULL && p->ai_addrlen > 0
+                && p->ai_addrlen <= sizeof(struct sockaddr_storage)) {
+                memcpy(&it->cands[idx].addr, p->ai_addr, p->ai_addrlen);
+                it->cands[idx].addrlen = p->ai_addrlen;
+                it->cands[idx].family = p->ai_family;
+                it->cands[idx].socktype = p->ai_socktype;
+                it->cands[idx].protocol = p->ai_protocol;
+                idx++;
+            }
+        }
+    }
+    freeaddrinfo(res);
+    it->count = idx;
+    it->next_idx = 0;
+    it->last_err = ECONNREFUSED;
+    return it;
+}
+
+int32_t sdr_net_connect_iter_count(void *iter_raw)
+{
+    sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)iter_raw;
+    return (it == NULL) ? 0 : (int32_t)it->count;
+}
+
+int32_t sdr_net_connect_iter_addr_str(void *iter_raw, int32_t idx, char *out_buf, int32_t cap)
+{
+    sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)iter_raw;
+    if (it == NULL || idx < 0 || (uint32_t)idx >= it->count || out_buf == NULL || cap <= 0) return -1;
+    int32_t hlen = 0;
+    sdr_posix_format_sockaddr(&it->cands[idx].addr, out_buf, cap, &hlen, NULL);
+    return hlen;
+}
+
+void *sdr_net_resolve_host_iter_sync(const char *host)
+{
+    return (void *)sdr_posix_resolve_connect_iter_ex(host, 0, 0);
+}
+
+int64_t sdr_net_tcp_connect_timeout(const char *host, int32_t port, int32_t timeout_ms)
+{
+    if (timeout_ms <= 0) return sdr_net_tcp_connect(host, port);
+    int64_t deadline = sdr_net_mono_now_ms() + (int64_t)timeout_ms;
+    sdr_posix_connect_iter_t *it = sdr_posix_resolve_connect_iter_ex(host, port, 0);
+    if (it == NULL) return -1;
+    if (sdr_net_mono_now_ms() >= deadline) {
+        sdr_net_tcp_connect_iter_close(it);
+        return (int64_t)SDR_IO_TIMED_OUT;
+    }
+
+    int64_t res = (int64_t)SDR_IO_ERR_GENERIC;
+    for (uint32_t i = 0; i < it->count; i++) {
+        if (sdr_net_mono_now_ms() >= deadline) { res = (int64_t)SDR_IO_TIMED_OUT; break; }
+        sdr_posix_addr_cand_t *c = &it->cands[i];
+        int sock_type = c->socktype;
+#ifdef SOCK_CLOEXEC
+        sock_type |= SOCK_CLOEXEC;
+#endif
+#ifdef SOCK_NONBLOCK
+        sock_type |= SOCK_NONBLOCK;
+#endif
+        int cand = socket(c->family, sock_type, c->protocol);
+        if (cand < 0) continue;
+        sdr_set_cloexec(cand);
+        sdr_configure_socket(cand);
+#ifndef SOCK_NONBLOCK
+        if (sdr_set_nonblocking_fd(cand, 1) != SDR_IO_OK) { close(cand); continue; }
+#endif
+        if (connect(cand, (const struct sockaddr *)&c->addr, c->addrlen) == 0) {
+            int64_t tok = sdr_posix_sock_alloc(cand, -1, -1, 0, 0);
+            if (tok > 0) { res = tok; break; }
+            close(cand);
+            continue;
+        }
+        int err = errno;
+        if (err != EINPROGRESS) {
+            close(cand);
+            res = (int64_t)sdr_io_err_from_errno(err);
+            continue;
+        }
+        int timed_out = 0;
+        int connected = 0;
+        for (;;) {
+            int64_t rem = deadline - sdr_net_mono_now_ms();
+            if (rem <= 0) { timed_out = 1; break; }
+            struct pollfd pfd;
+            pfd.fd = cand;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, (rem > (int64_t)INT_MAX) ? INT_MAX : (int)rem);
+            if (pr > 0) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if (getsockopt(cand, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                    connected = 1;
+                } else {
+                    res = (so_err != 0) ? (int64_t)sdr_io_err_from_errno(so_err) : (int64_t)SDR_IO_CONN_REFUSED;
+                }
+                break;
+            }
+            if (pr == 0) { timed_out = 1; break; }
+            if (errno == EINTR) continue;
+            res = (int64_t)sdr_io_err_from_errno(errno);
+            break;
+        }
+        if (connected) {
+            int64_t tok = sdr_posix_sock_alloc(cand, -1, -1, 0, 0);
+            if (tok > 0) { res = tok; break; }
+        }
+        close(cand);
+        if (timed_out) { res = (int64_t)SDR_IO_TIMED_OUT; break; }
+    }
+    sdr_net_tcp_connect_iter_close(it);
+    return res;
+}
+
+typedef struct sdr_posix_dns_job {
+    char *host;
+    int32_t port;
+    int32_t is_udp;
+    int cancelled;
+    int refs;
+    void *result_iter;
+    sdr_dns_wake_fn wake_fn;
+    void *wake_ctx;
+    struct sdr_posix_dns_job *next;
+} sdr_posix_dns_job_t;
+
+#define SDR_DNS_MAX_WORKERS 8
+#define SDR_DNS_IDLE_SEC    30
+
+static pthread_mutex_t g_posix_dns_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_posix_dns_cv = PTHREAD_COND_INITIALIZER;
+static sdr_posix_dns_job_t *g_posix_dns_head = NULL;
+static sdr_posix_dns_job_t *g_posix_dns_tail = NULL;
+static int g_posix_dns_workers = 0;
+static int g_posix_dns_idle = 0;
+
+static void sdr_posix_dns_job_unref(sdr_posix_dns_job_t *job)
+{
+    void *iter_to_free = NULL;
+    int free_job = 0;
+    pthread_mutex_lock(&g_posix_dns_mu);
+    job->refs--;
+    if (job->refs <= 0) {
+        iter_to_free = job->result_iter;
+        job->result_iter = NULL;
+        free_job = 1;
+    }
+    pthread_mutex_unlock(&g_posix_dns_mu);
+    if (iter_to_free != NULL) sdr_net_tcp_connect_iter_close(iter_to_free);
+    if (free_job) {
+        free(job->host);
+        free(job);
+    }
+}
+
+static void *sdr_posix_dns_worker_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_posix_dns_mu);
+        while (g_posix_dns_head == NULL) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += SDR_DNS_IDLE_SEC;
+            g_posix_dns_idle++;
+            int wr = pthread_cond_timedwait(&g_posix_dns_cv, &g_posix_dns_mu, &ts);
+            g_posix_dns_idle--;
+            if (wr == ETIMEDOUT && g_posix_dns_head == NULL) {
+                g_posix_dns_workers--;
+                pthread_mutex_unlock(&g_posix_dns_mu);
+                return NULL;
+            }
+        }
+        sdr_posix_dns_job_t *job = g_posix_dns_head;
+        g_posix_dns_head = job->next;
+        if (g_posix_dns_head == NULL) g_posix_dns_tail = NULL;
+        job->next = NULL;
+        pthread_mutex_unlock(&g_posix_dns_mu);
+
+        void *iter = NULL;
+        if (__atomic_load_n(&job->cancelled, __ATOMIC_ACQUIRE) == 0) {
+            int32_t delay_ms = sdr_posix_get_dns_test_delay(job->host);
+            if (delay_ms > 0) {
+                int64_t end_t = sdr_net_mono_now_ms() + (int64_t)delay_ms;
+                while (__atomic_load_n(&job->cancelled, __ATOMIC_ACQUIRE) == 0) {
+                    int64_t now = sdr_net_mono_now_ms();
+                    if (now >= end_t) break;
+                    int sl = (int)((end_t - now > 10) ? 10 : (end_t - now));
+                    (void)poll(NULL, 0, sl);
+                }
+            }
+            if (__atomic_load_n(&job->cancelled, __ATOMIC_ACQUIRE) == 0) {
+                iter = (void *)sdr_posix_resolve_connect_iter_ex(job->host, job->port, job->is_udp);
+            }
+        }
+
+        int caller_cancelled = 0;
+        pthread_mutex_lock(&g_posix_dns_mu);
+        if (__atomic_load_n(&job->cancelled, __ATOMIC_ACQUIRE) != 0) {
+            caller_cancelled = 1;
+        } else {
+            job->result_iter = iter;
+        }
+        pthread_mutex_unlock(&g_posix_dns_mu);
+
+        if (caller_cancelled && iter != NULL) {
+            sdr_net_tcp_connect_iter_close(iter);
+        }
+        if (job->wake_fn != NULL) {
+            job->wake_fn(job->wake_ctx);
+        }
+        sdr_posix_dns_job_unref(job);
+    }
+}
+
+void *sdr_net_dns_submit(const char *host, int32_t port, int32_t is_udp, sdr_dns_wake_fn wake_fn, void *wake_ctx)
+{
+    if (host == NULL || host[0] == '\0' || port < 0 || port > 65535) return NULL;
+    sdr_posix_dns_job_t *job = (sdr_posix_dns_job_t *)calloc(1, sizeof(*job));
+    if (job == NULL) return NULL;
+    size_t hlen = strlen(host);
+    job->host = (char *)malloc(hlen + 1u);
+    if (job->host == NULL) { free(job); return NULL; }
+    memcpy(job->host, host, hlen + 1u);
+    job->port = port;
+    job->is_udp = is_udp;
+    job->refs = 2; /* caller + worker */
+    job->wake_fn = wake_fn;
+    job->wake_ctx = wake_ctx;
+
+    int need_spawn = 0;
+    pthread_mutex_lock(&g_posix_dns_mu);
+    if (g_posix_dns_tail != NULL) g_posix_dns_tail->next = job;
+    else g_posix_dns_head = job;
+    g_posix_dns_tail = job;
+    if (g_posix_dns_idle > 0) {
+        pthread_cond_signal(&g_posix_dns_cv);
+    } else if (g_posix_dns_workers < SDR_DNS_MAX_WORKERS) {
+        g_posix_dns_workers++;
+        need_spawn = 1;
+    }
+    pthread_mutex_unlock(&g_posix_dns_mu);
+
+    if (need_spawn) {
+        pthread_t tid;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&tid, &attr, sdr_posix_dns_worker_main, NULL) != 0) {
+            pthread_attr_destroy(&attr);
+            pthread_mutex_lock(&g_posix_dns_mu);
+            g_posix_dns_workers--;
+            int no_workers = (g_posix_dns_workers == 0);
+            if (no_workers) {
+                sdr_posix_dns_job_t **pp = &g_posix_dns_head;
+                sdr_posix_dns_job_t *prev = NULL;
+                while (*pp != NULL) {
+                    if (*pp == job) {
+                        *pp = job->next;
+                        if (g_posix_dns_tail == job) g_posix_dns_tail = prev;
+                        break;
+                    }
+                    prev = *pp;
+                    pp = &(*pp)->next;
+                }
+            }
+            pthread_mutex_unlock(&g_posix_dns_mu);
+            if (no_workers) {
+                free(job->host);
+                free(job);
+                return NULL;
+            }
+        } else {
+            pthread_attr_destroy(&attr);
+        }
+    }
+    return (void *)job;
+}
+
+void *sdr_net_dns_take_iter(void *job_raw)
+{
+    sdr_posix_dns_job_t *job = (sdr_posix_dns_job_t *)job_raw;
+    if (job == NULL) return NULL;
+    pthread_mutex_lock(&g_posix_dns_mu);
+    void *it = job->result_iter;
+    job->result_iter = NULL;
+    pthread_mutex_unlock(&g_posix_dns_mu);
+    return it;
+}
+
+void sdr_net_dns_release(void *job_raw)
+{
+    sdr_posix_dns_job_t *job = (sdr_posix_dns_job_t *)job_raw;
+    if (job == NULL) return;
+    __atomic_store_n(&job->cancelled, 1, __ATOMIC_RELEASE);
+    sdr_posix_dns_job_unref(job);
 }
 
 #endif /* !defined(_WIN32) */

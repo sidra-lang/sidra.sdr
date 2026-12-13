@@ -24,12 +24,32 @@
 int64_t sdr_sys_time_mono_ns(void);
 int64_t sdr_sys_fd_write(int32_t fd, const void *buf, int64_t len);
 
+/* Authoritative close notification hook registered lazily by the Fiber netpoller
+ * bridge (`stdlib/sys/proc.sdr`). Invoked inside `sdr_pipe_close` AFTER `closing`
+ * is published and BEFORE the owner reference drops so the native pipe fd/HANDLE
+ * stays pinned while the netpoller removes it and wakes parked fiber waiters. */
+typedef void (*sdr_proc_fiber_close_fn)(int32_t src_kind, int64_t tok, int32_t action);
+static sdr_proc_fiber_close_fn _sdr_proc_fiber_close_hook = 0;
+
+void sdr_proc_set_fiber_close_hook(sdr_proc_fiber_close_fn fn)
+{
+    __atomic_store_n(&_sdr_proc_fiber_close_hook, fn, __ATOMIC_RELEASE);
+}
+
 #if defined(_WIN32)
 
+#include "include/sdr_os_io.h"
 #include "include/sdr_win32_internal.h"
 #include <fcntl.h>
 #include <io.h>
 #include <stdio.h>
+
+#ifndef FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
+#define FILE_SKIP_COMPLETION_PORT_ON_SUCCESS 0x01
+#endif
+#ifndef FILE_SKIP_SET_EVENT_ON_HANDLE
+#define FILE_SKIP_SET_EVENT_ON_HANDLE 0x02
+#endif
 
 int32_t sdr_pipe_close(int32_t fd);
 
@@ -43,9 +63,39 @@ typedef struct {
     DWORD term_exit_code;
 } sdr_win_proc_slot_t;
 
+typedef struct sdr_win_pipe_op {
+    OVERLAPPED ov; /* Must be first field for IOCP lpOverlapped cast */
+    int32_t pipe_tok;
+    int is_write;
+    int abandoned;
+    int64_t poller_handle;
+    int64_t poll_token;
+    uint32_t buf_cap;
+    unsigned char *buf;
+} sdr_win_pipe_op_t;
+
 typedef struct {
     sdr_hslot_hdr_t hdr;
     HANDLE hPipe;
+    HANDLE close_ev;
+    int is_write_end;
+    int skip_iocp_on_success;
+    int iocp_bound;
+    int64_t iocp_poller_handle;
+    int64_t poll_token;
+    sdr_win_pipe_op_enter_fn op_enter_fn;
+    sdr_win_pipe_op_abort_fn op_abort_fn;
+    unsigned char *rx_buf;
+    uint32_t rx_pos;
+    uint32_t rx_len;
+    int rx_in_flight;
+    int rx_eof;
+    int32_t rx_err;
+    sdr_win_pipe_op_t *cur_rx_op;
+    int tx_in_flight;
+    int tx_completed;
+    int32_t tx_res;
+    sdr_win_pipe_op_t *cur_tx_op;
 } sdr_win_pipe_slot_t;
 
 static sdr_htab_t _proc_tab = { SRWLOCK_INIT, NULL, 0u, sizeof(sdr_win_proc_slot_t), 1u };
@@ -133,22 +183,119 @@ static void sdr_proc_release(int32_t tok, int mark_reaped, int32_t *out_term_sig
     if (hJobClose != NULL) CloseHandle(hJobClose);
 }
 
-/* Pipe slot indices start at 3 so 0/1/2 map directly to stdin/stdout/stderr (used by `sidra lsp`) */
-static int32_t sdr_pipe_alloc_slot(HANDLE h)
+static volatile LONG64 g_win_pipe_seq = 0;
+
+static int sdr_win_create_overlapped_pipe(
+    HANDLE *out_parent,
+    HANDLE *out_child,
+    int parent_is_write,
+    SECURITY_ATTRIBUTES *child_sa,
+    int *out_skip_iocp
+)
 {
+    *out_parent = INVALID_HANDLE_VALUE;
+    *out_child = INVALID_HANDLE_VALUE;
+    if (out_skip_iocp != NULL) *out_skip_iocp = 0;
+
+    DWORD pid = GetCurrentProcessId();
+    ULONGLONG tick = GetTickCount64();
+    for (int attempt = 0; attempt < 32; attempt++) {
+        LONG64 seq = InterlockedIncrement64(&g_win_pipe_seq);
+        wchar_t name[128];
+        _snwprintf(
+            name,
+            sizeof(name) / sizeof(name[0]),
+            L"\\\\.\\pipe\\sidra-pipe-%lu-%llx-%llx",
+            (unsigned long)pid,
+            (unsigned long long)tick,
+            (unsigned long long)seq
+        );
+        name[(sizeof(name) / sizeof(name[0])) - 1] = L'\0';
+
+        DWORD open_mode = (parent_is_write ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND)
+            | FILE_FLAG_OVERLAPPED
+            | FILE_FLAG_FIRST_PIPE_INSTANCE;
+        HANDLE parent = CreateNamedPipeW(
+            name,
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,
+            65536,
+            65536,
+            0,
+            NULL
+        );
+        if (parent == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_PIPE_BUSY) {
+                continue;
+            }
+            return 0;
+        }
+        HANDLE child = CreateFileW(
+            name,
+            parent_is_write ? GENERIC_READ : GENERIC_WRITE,
+            0,
+            child_sa,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            NULL
+        );
+        if (child == INVALID_HANDLE_VALUE) {
+            CloseHandle(parent);
+            return 0;
+        }
+        int skip = SetFileCompletionNotificationModes(
+            parent,
+            FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE
+        ) ? 1 : 0;
+        if (out_skip_iocp != NULL) *out_skip_iocp = skip;
+        *out_parent = parent;
+        *out_child = child;
+        return 1;
+    }
+    return 0;
+}
+
+/* Pipe slot indices start at 3 so 0/1/2 map directly to stdin/stdout/stderr (used by `sidra lsp`) */
+static int32_t sdr_pipe_alloc_slot_ex(HANDLE h, int is_write_end, int skip_iocp)
+{
+    HANDLE close_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (close_ev == NULL) return -1;
     void *raw = NULL;
     AcquireSRWLockExclusive(&_pipe_tab.mu);
     int32_t tok = sdr_htab_alloc_locked(&_pipe_tab, &raw);
     if (tok >= 0) {
-        ((sdr_win_pipe_slot_t *)raw)->hPipe = h;
+        sdr_win_pipe_slot_t *s = (sdr_win_pipe_slot_t *)raw;
+        s->hPipe = h;
+        s->close_ev = close_ev;
+        s->is_write_end = is_write_end ? 1 : 0;
+        s->skip_iocp_on_success = skip_iocp ? 1 : 0;
+        s->iocp_bound = 0;
+        s->iocp_poller_handle = 0;
+        s->poll_token = 0;
+        s->op_enter_fn = NULL;
+        s->op_abort_fn = NULL;
+        s->rx_buf = NULL;
+        s->rx_pos = 0;
+        s->rx_len = 0;
+        s->rx_in_flight = 0;
+        s->rx_eof = 0;
+        s->rx_err = 0;
+        s->cur_rx_op = NULL;
+        s->tx_in_flight = 0;
+        s->tx_completed = 0;
+        s->tx_res = 0;
+        s->cur_tx_op = NULL;
     }
     ReleaseSRWLockExclusive(&_pipe_tab.mu);
+    if (tok < 0) CloseHandle(close_ev);
     return tok;
 }
 
-static HANDLE sdr_pipe_acquire(int32_t tok, int *is_stdio)
+static HANDLE sdr_pipe_acquire_ex(int32_t tok, int *is_stdio, HANDLE *out_close_ev)
 {
     if (is_stdio != NULL) *is_stdio = 0;
+    if (out_close_ev != NULL) *out_close_ev = NULL;
     if (tok == 0) {
         static int stdin_bin = 0;
         if (!__atomic_load_n(&stdin_bin, __ATOMIC_ACQUIRE)) {
@@ -180,23 +327,43 @@ static HANDLE sdr_pipe_acquire(int32_t tok, int *is_stdio)
     if (slot != NULL) {
         slot->hdr.refs++;
         h = slot->hPipe;
+        if (out_close_ev != NULL) *out_close_ev = slot->close_ev;
     }
     ReleaseSRWLockExclusive(&_pipe_tab.mu);
     return h;
+}
+
+static HANDLE sdr_pipe_acquire(int32_t tok, int *is_stdio)
+{
+    return sdr_pipe_acquire_ex(tok, is_stdio, NULL);
 }
 
 static void sdr_pipe_release(int32_t tok, int is_stdio)
 {
     if (is_stdio) return;
     HANDLE to_close = INVALID_HANDLE_VALUE;
+    HANDLE ev_close = NULL;
+    unsigned char *rx_free = NULL;
     void *raw = NULL;
     AcquireSRWLockExclusive(&_pipe_tab.mu);
     if (sdr_htab_drop_ref_locked(&_pipe_tab, tok, &raw)) {
         sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)raw;
         to_close = slot->hPipe;
+        ev_close = slot->close_ev;
+        rx_free = slot->rx_buf;
         slot->hPipe = INVALID_HANDLE_VALUE;
+        slot->close_ev = NULL;
+        slot->rx_buf = NULL;
+        slot->rx_pos = 0;
+        slot->rx_len = 0;
+        slot->iocp_bound = 0;
+        slot->iocp_poller_handle = 0;
+        slot->op_enter_fn = NULL;
+        slot->op_abort_fn = NULL;
     }
     ReleaseSRWLockExclusive(&_pipe_tab.mu);
+    free(rx_free);
+    if (ev_close != NULL) CloseHandle(ev_close);
     if (to_close != INVALID_HANDLE_VALUE && to_close != NULL) {
         CloseHandle(to_close);
     }
@@ -424,6 +591,7 @@ int32_t sdr_proc_spawn(
     HANDLE in_r = INVALID_HANDLE_VALUE, in_w = INVALID_HANDLE_VALUE;
     HANDLE out_r = INVALID_HANDLE_VALUE, out_w = INVALID_HANDLE_VALUE;
     HANDLE err_r = INVALID_HANDLE_VALUE, err_w = INVALID_HANDLE_VALUE;
+    int in_skip = 0, out_skip = 0, err_skip = 0;
     HANDLE nul_r = INVALID_HANDLE_VALUE, nul_w = INVALID_HANDLE_VALUE;
     HANDLE dup_std[3] = { INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE };
     LPPROC_THREAD_ATTRIBUTE_LIST attr_list = NULL;
@@ -437,20 +605,17 @@ int32_t sdr_proc_spawn(
     AcquireSRWLockExclusive(&_spawn_inherit_mu);
 
     if (stdin_mode == 2) {
-        if (!CreatePipe(&in_r, &in_w, &sa, 0)) goto fail_spawn;
-        if (!SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0)) goto fail_spawn;
+        if (!sdr_win_create_overlapped_pipe(&in_w, &in_r, 1, &sa, &in_skip)) goto fail_spawn;
     } else if (stdin_mode == 1) {
         nul_r = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
         if (nul_r == INVALID_HANDLE_VALUE) goto fail_spawn;
     }
 
     if (stdout_mode == 2) {
-        if (!CreatePipe(&out_r, &out_w, &sa, 0)) goto fail_spawn;
-        if (!SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0)) goto fail_spawn;
+        if (!sdr_win_create_overlapped_pipe(&out_r, &out_w, 0, &sa, &out_skip)) goto fail_spawn;
     }
     if (stderr_mode == 2) {
-        if (!CreatePipe(&err_r, &err_w, &sa, 0)) goto fail_spawn;
-        if (!SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0)) goto fail_spawn;
+        if (!sdr_win_create_overlapped_pipe(&err_r, &err_w, 0, &sa, &err_skip)) goto fail_spawn;
     }
     if (stdout_mode == 1 || stderr_mode == 1) {
         nul_w = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
@@ -550,17 +715,17 @@ int32_t sdr_proc_spawn(
     if (proc_id < 0) goto fail_after_create;
 
     if (in_w != INVALID_HANDLE_VALUE) {
-        in_fd = sdr_pipe_alloc_slot(in_w);
+        in_fd = sdr_pipe_alloc_slot_ex(in_w, 1, in_skip);
         if (in_fd < 0) goto fail_after_create;
         in_w = INVALID_HANDLE_VALUE; /* owned by pipe table */
     }
     if (out_r != INVALID_HANDLE_VALUE) {
-        out_fd = sdr_pipe_alloc_slot(out_r);
+        out_fd = sdr_pipe_alloc_slot_ex(out_r, 0, out_skip);
         if (out_fd < 0) goto fail_after_create;
         out_r = INVALID_HANDLE_VALUE;
     }
     if (err_r != INVALID_HANDLE_VALUE) {
-        err_fd = sdr_pipe_alloc_slot(err_r);
+        err_fd = sdr_pipe_alloc_slot_ex(err_r, 0, err_skip);
         if (err_fd < 0) goto fail_after_create;
         err_r = INVALID_HANDLE_VALUE;
     }
@@ -699,19 +864,133 @@ int32_t sdr_proc_signal(int32_t pid, int32_t sig_kind, int32_t own_group)
     return rc;
 }
 
+static int32_t sdr_win_overlapped_read_sync(HANDLE h, HANDLE close_ev, void *buf, int32_t cap)
+{
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (ev == NULL) return -1;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    /* Setting LSB of hEvent suppresses IOCP completion posting for this synchronous call */
+    ov.hEvent = (HANDLE)((uintptr_t)ev | (uintptr_t)1u);
+    DWORD n = 0;
+    int32_t rc = -1;
+    if (ReadFile(h, buf, (DWORD)cap, &n, &ov)) {
+        rc = (int32_t)n;
+    } else {
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING) {
+            HANDLE hs[2] = { ev, close_ev };
+            DWORD nh = (close_ev != NULL) ? 2u : 1u;
+            DWORD w = WaitForMultipleObjects(nh, hs, FALSE, INFINITE);
+            if (w == WAIT_OBJECT_0) {
+                if (GetOverlappedResult(h, &ov, &n, TRUE)) {
+                    rc = (int32_t)n;
+                } else {
+                    DWORD oerr = GetLastError();
+                    if (oerr == ERROR_BROKEN_PIPE || oerr == ERROR_HANDLE_EOF) rc = 0;
+                }
+            } else {
+                (void)CancelIoEx(h, &ov);
+                (void)GetOverlappedResult(h, &ov, &n, TRUE);
+                rc = -1;
+            }
+        } else if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF) {
+            rc = 0;
+        }
+    }
+    CloseHandle(ev);
+    return rc;
+}
+
+static int32_t sdr_win_overlapped_write_sync(HANDLE h, HANDLE close_ev, const void *buf, int32_t len)
+{
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (ev == NULL) return -1;
+    const unsigned char *p = (const unsigned char *)buf;
+    int32_t rem = len;
+    int32_t rc = len;
+    while (rem > 0) {
+        ResetEvent(ev);
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.hEvent = (HANDLE)((uintptr_t)ev | (uintptr_t)1u);
+        DWORD written = 0;
+        if (!WriteFile(h, p, (DWORD)rem, &written, &ov)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                HANDLE hs[2] = { ev, close_ev };
+                DWORD nh = (close_ev != NULL) ? 2u : 1u;
+                DWORD w = WaitForMultipleObjects(nh, hs, FALSE, INFINITE);
+                if (w != WAIT_OBJECT_0 || !GetOverlappedResult(h, &ov, &written, TRUE)) {
+                    if (w != WAIT_OBJECT_0) {
+                        (void)CancelIoEx(h, &ov);
+                        (void)GetOverlappedResult(h, &ov, &written, TRUE);
+                    }
+                    rc = -1;
+                    break;
+                }
+            } else {
+                rc = -1;
+                break;
+            }
+        }
+        if (written == 0) {
+            rc = -1;
+            break;
+        }
+        p += written;
+        rem -= (int32_t)written;
+    }
+    CloseHandle(ev);
+    return rc;
+}
+
 int32_t sdr_pipe_read(int32_t fd, void *buf, int32_t cap)
 {
     if (fd < 0 || buf == NULL || cap <= 0) return -1;
     int is_stdio = 0;
-    HANDLE h = sdr_pipe_acquire(fd, &is_stdio);
+    HANDLE close_ev = NULL;
+    HANDLE h = sdr_pipe_acquire_ex(fd, &is_stdio, &close_ev);
     if (h == INVALID_HANDLE_VALUE || h == NULL) return -1;
-    DWORD n = 0;
     int32_t rc = -1;
-    if (ReadFile(h, buf, (DWORD)cap, &n, NULL)) {
-        rc = (int32_t)n;
+    if (is_stdio) {
+        DWORD n = 0;
+        if (ReadFile(h, buf, (DWORD)cap, &n, NULL)) {
+            rc = (int32_t)n;
+        } else {
+            DWORD err = GetLastError();
+            if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF) rc = 0;
+        }
     } else {
-        DWORD err = GetLastError();
-        if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF) rc = 0;
+        /* Drain any bytes previously staged by IOCP async read */
+        int drained = 0;
+        unsigned char *to_free = NULL;
+        AcquireSRWLockExclusive(&_pipe_tab.mu);
+        sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 1);
+        if (slot != NULL) {
+            if (slot->rx_pos < slot->rx_len) {
+                uint32_t avail = slot->rx_len - slot->rx_pos;
+                uint32_t take = ((uint32_t)cap < avail) ? (uint32_t)cap : avail;
+                memcpy(buf, slot->rx_buf + slot->rx_pos, take);
+                slot->rx_pos += take;
+                if (slot->rx_pos >= slot->rx_len) {
+                    to_free = slot->rx_buf;
+                    slot->rx_buf = NULL;
+                    slot->rx_pos = 0;
+                    slot->rx_len = 0;
+                }
+                rc = (int32_t)take;
+                drained = 1;
+            } else if (slot->rx_eof) {
+                rc = 0;
+                drained = 1;
+            }
+        }
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        free(to_free);
+        if (!drained) {
+            rc = sdr_win_overlapped_read_sync(h, close_ev, buf, cap);
+        }
     }
     sdr_pipe_release(fd, is_stdio);
     return rc;
@@ -722,41 +1001,546 @@ int32_t sdr_pipe_write(int32_t fd, const void *buf, int32_t len)
     if (fd < 0) return -1;
     if (buf == NULL || len <= 0) return 0;
     int is_stdio = 0;
-    HANDLE h = sdr_pipe_acquire(fd, &is_stdio);
+    HANDLE close_ev = NULL;
+    HANDLE h = sdr_pipe_acquire_ex(fd, &is_stdio, &close_ev);
     if (h == INVALID_HANDLE_VALUE || h == NULL) return -1;
-    const unsigned char *p = (const unsigned char *)buf;
-    int32_t rem = len;
-    int32_t rc = len;
-    while (rem > 0) {
-        DWORD written = 0;
-        if (!WriteFile(h, p, (DWORD)rem, &written, NULL) || written == 0) {
-            rc = -1;
-            break;
+    int32_t rc = -1;
+    if (is_stdio) {
+        const unsigned char *p = (const unsigned char *)buf;
+        int32_t rem = len;
+        rc = len;
+        while (rem > 0) {
+            DWORD written = 0;
+            if (!WriteFile(h, p, (DWORD)rem, &written, NULL) || written == 0) {
+                rc = -1;
+                break;
+            }
+            p += written;
+            rem -= (int32_t)written;
         }
-        p += written;
-        rem -= (int32_t)written;
+    } else {
+        rc = sdr_win_overlapped_write_sync(h, close_ev, buf, len);
     }
     sdr_pipe_release(fd, is_stdio);
     return rc;
 }
 
+int32_t sdr_pipe_try_read(int32_t fd, void *buf, int32_t cap)
+{
+    if (buf == NULL || cap < 0) return SDR_IO_INVALID_ARG;
+    if (cap == 0) return 0;
+    if (fd < 3) return SDR_IO_INVALID_ARG;
+
+    HANDLE h = INVALID_HANDLE_VALUE;
+    HANDLE close_ev = NULL;
+    int iocp_bound = 0;
+    int skip_iocp = 0;
+    int64_t poller_handle = 0;
+    int64_t poll_token = 0;
+    sdr_win_pipe_op_enter_fn enter_fn = NULL;
+    sdr_win_pipe_op_abort_fn abort_fn = NULL;
+    unsigned char *to_free = NULL;
+
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
+    sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 1);
+    if (slot == NULL) {
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        return SDR_IO_CLOSED;
+    }
+    if (slot->rx_pos < slot->rx_len) {
+        uint32_t avail = slot->rx_len - slot->rx_pos;
+        uint32_t take = ((uint32_t)cap < avail) ? (uint32_t)cap : avail;
+        memcpy(buf, slot->rx_buf + slot->rx_pos, take);
+        slot->rx_pos += take;
+        if (slot->rx_pos >= slot->rx_len) {
+            to_free = slot->rx_buf;
+            slot->rx_buf = NULL;
+            slot->rx_pos = 0;
+            slot->rx_len = 0;
+        }
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        free(to_free);
+        return (int32_t)take;
+    }
+    if (slot->rx_eof) {
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        return 0;
+    }
+    if (slot->rx_err != 0) {
+        int32_t err = slot->rx_err;
+        slot->rx_err = 0;
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        return err;
+    }
+    if (slot->rx_in_flight) {
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        return SDR_IO_WOULDBLOCK;
+    }
+    slot->hdr.refs++;
+    h = slot->hPipe;
+    close_ev = slot->close_ev;
+    iocp_bound = slot->iocp_bound;
+    skip_iocp = slot->skip_iocp_on_success;
+    poller_handle = slot->iocp_poller_handle;
+    poll_token = slot->poll_token;
+    enter_fn = slot->op_enter_fn;
+    abort_fn = slot->op_abort_fn;
+    if (!iocp_bound) {
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+            DWORD err = GetLastError();
+            sdr_pipe_release(fd, 0);
+            if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF) return 0;
+            return sdr_io_err_from_win32(err);
+        }
+        if (avail == 0) {
+            sdr_pipe_release(fd, 0);
+            return SDR_IO_WOULDBLOCK;
+        }
+        int32_t want = ((DWORD)cap < avail) ? cap : (int32_t)avail;
+        int32_t n = sdr_win_overlapped_read_sync(h, close_ev, buf, want);
+        sdr_pipe_release(fd, 0);
+        return (n < 0) ? SDR_IO_ERR_GENERIC : n;
+    }
+    /* Reserve async read slot before releasing lock */
+    sdr_win_pipe_op_t *op = (sdr_win_pipe_op_t *)calloc(1, sizeof(*op));
+    unsigned char *rx_mem = (op != NULL) ? (unsigned char *)malloc(16384u) : NULL;
+    if (op == NULL || rx_mem == NULL) {
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        free(rx_mem);
+        free(op);
+        sdr_pipe_release(fd, 0);
+        return SDR_IO_ERR_GENERIC;
+    }
+    op->pipe_tok = fd;
+    op->is_write = 0;
+    op->abandoned = 0;
+    op->poller_handle = poller_handle;
+    op->poll_token = poll_token;
+    op->buf_cap = 16384u;
+    op->buf = rx_mem;
+    slot->rx_in_flight = 1;
+    slot->cur_rx_op = op;
+    slot->hdr.refs++; /* ref owned by IOCP op */
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
+
+    if (enter_fn == NULL || !enter_fn(poller_handle)) {
+        AcquireSRWLockExclusive(&_pipe_tab.mu);
+        sdr_win_pipe_slot_t *s2 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 0);
+        if (s2 != NULL && s2->cur_rx_op == op) {
+            s2->rx_in_flight = 0;
+            s2->cur_rx_op = NULL;
+        }
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        free(op->buf);
+        free(op);
+        sdr_pipe_release(fd, 0);
+        sdr_pipe_release(fd, 0);
+        return SDR_IO_CLOSED;
+    }
+
+    DWORD sync_n = 0;
+    BOOL ok = ReadFile(h, op->buf, op->buf_cap, &sync_n, &op->ov);
+    if (ok && skip_iocp) {
+        if (abort_fn != NULL) abort_fn(poller_handle);
+        int32_t ret = 0;
+        AcquireSRWLockExclusive(&_pipe_tab.mu);
+        sdr_win_pipe_slot_t *s2 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 0);
+        if (s2 != NULL && s2->cur_rx_op == op) {
+            s2->rx_in_flight = 0;
+            s2->cur_rx_op = NULL;
+            if (sync_n == 0) {
+                s2->rx_eof = 1;
+                ret = 0;
+            } else {
+                uint32_t take = ((uint32_t)cap < sync_n) ? (uint32_t)cap : sync_n;
+                memcpy(buf, op->buf, take);
+                if (take < sync_n && !s2->hdr.closing) {
+                    free(s2->rx_buf);
+                    s2->rx_buf = op->buf;
+                    s2->rx_pos = take;
+                    s2->rx_len = sync_n;
+                    op->buf = NULL;
+                }
+                ret = (int32_t)take;
+            }
+        }
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        free(op->buf);
+        free(op);
+        sdr_pipe_release(fd, 0);
+        sdr_pipe_release(fd, 0);
+        return ret;
+    }
+    if (!ok) {
+        DWORD err = GetLastError();
+        if (err != ERROR_IO_PENDING) {
+            if (abort_fn != NULL) abort_fn(poller_handle);
+            int32_t ret = (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF)
+                ? 0
+                : sdr_io_err_from_win32(err);
+            AcquireSRWLockExclusive(&_pipe_tab.mu);
+            sdr_win_pipe_slot_t *s2 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 0);
+            if (s2 != NULL && s2->cur_rx_op == op) {
+                s2->rx_in_flight = 0;
+                s2->cur_rx_op = NULL;
+                if (ret == 0) s2->rx_eof = 1;
+            }
+            ReleaseSRWLockExclusive(&_pipe_tab.mu);
+            free(op->buf);
+            free(op);
+            sdr_pipe_release(fd, 0);
+            sdr_pipe_release(fd, 0);
+            return ret;
+        }
+    }
+    /* If sdr_pipe_close raced between unlocking _pipe_tab.mu and ReadFile, cancel promptly */
+    if (!sdr_proc_win_is_open((int64_t)fd)) {
+        (void)CancelIoEx(h, &op->ov);
+    }
+    /* IOCP now owns `op` and its slot ref; drop caller's ref */
+    sdr_pipe_release(fd, 0);
+    return SDR_IO_WOULDBLOCK;
+}
+
+int32_t sdr_pipe_try_write(int32_t fd, const void *buf, int32_t len)
+{
+    if (buf == NULL || len < 0) return SDR_IO_INVALID_ARG;
+    if (len == 0) return 0;
+    if (fd < 3) return SDR_IO_INVALID_ARG;
+
+    HANDLE h = INVALID_HANDLE_VALUE;
+    int skip_iocp = 0;
+    int64_t poller_handle = 0;
+    int64_t poll_token = 0;
+    sdr_win_pipe_op_enter_fn enter_fn = NULL;
+    sdr_win_pipe_op_abort_fn abort_fn = NULL;
+
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
+    sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 1);
+    if (slot == NULL) {
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        return SDR_IO_CLOSED;
+    }
+    if (slot->tx_completed) {
+        int32_t res = slot->tx_res;
+        slot->tx_completed = 0;
+        slot->tx_res = 0;
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        return res;
+    }
+    if (slot->tx_in_flight || !slot->iocp_bound) {
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        return SDR_IO_WOULDBLOCK;
+    }
+    uint32_t chunk = (len > 65536) ? 65536u : (uint32_t)len;
+    sdr_win_pipe_op_t *op = (sdr_win_pipe_op_t *)calloc(1, sizeof(*op));
+    unsigned char *tx_mem = (op != NULL) ? (unsigned char *)malloc(chunk) : NULL;
+    if (op == NULL || tx_mem == NULL) {
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        free(tx_mem);
+        free(op);
+        return SDR_IO_ERR_GENERIC;
+    }
+    memcpy(tx_mem, buf, chunk);
+    op->pipe_tok = fd;
+    op->is_write = 1;
+    op->abandoned = 0;
+    op->poller_handle = slot->iocp_poller_handle;
+    op->poll_token = slot->poll_token;
+    op->buf_cap = chunk;
+    op->buf = tx_mem;
+
+    slot->tx_in_flight = 1;
+    slot->cur_tx_op = op;
+    slot->hdr.refs += 2u; /* caller ref + IOCP op ref */
+    h = slot->hPipe;
+    skip_iocp = slot->skip_iocp_on_success;
+    poller_handle = slot->iocp_poller_handle;
+    poll_token = slot->poll_token;
+    enter_fn = slot->op_enter_fn;
+    abort_fn = slot->op_abort_fn;
+    (void)poll_token;
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
+
+    if (enter_fn == NULL || !enter_fn(poller_handle)) {
+        AcquireSRWLockExclusive(&_pipe_tab.mu);
+        sdr_win_pipe_slot_t *s2 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 0);
+        if (s2 != NULL && s2->cur_tx_op == op) {
+            s2->tx_in_flight = 0;
+            s2->cur_tx_op = NULL;
+        }
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        free(op->buf);
+        free(op);
+        sdr_pipe_release(fd, 0);
+        sdr_pipe_release(fd, 0);
+        return SDR_IO_CLOSED;
+    }
+
+    DWORD sync_n = 0;
+    BOOL ok = WriteFile(h, op->buf, chunk, &sync_n, &op->ov);
+    if (ok && skip_iocp) {
+        if (abort_fn != NULL) abort_fn(poller_handle);
+        AcquireSRWLockExclusive(&_pipe_tab.mu);
+        sdr_win_pipe_slot_t *s2 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 0);
+        if (s2 != NULL && s2->cur_tx_op == op) {
+            s2->tx_in_flight = 0;
+            s2->cur_tx_op = NULL;
+        }
+        ReleaseSRWLockExclusive(&_pipe_tab.mu);
+        free(op->buf);
+        free(op);
+        sdr_pipe_release(fd, 0);
+        sdr_pipe_release(fd, 0);
+        return (int32_t)sync_n;
+    }
+    if (!ok) {
+        DWORD err = GetLastError();
+        if (err != ERROR_IO_PENDING) {
+            if (abort_fn != NULL) abort_fn(poller_handle);
+            AcquireSRWLockExclusive(&_pipe_tab.mu);
+            sdr_win_pipe_slot_t *s2 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 0);
+            if (s2 != NULL && s2->cur_tx_op == op) {
+                s2->tx_in_flight = 0;
+                s2->cur_tx_op = NULL;
+            }
+            ReleaseSRWLockExclusive(&_pipe_tab.mu);
+            free(op->buf);
+            free(op);
+            sdr_pipe_release(fd, 0);
+            sdr_pipe_release(fd, 0);
+            return sdr_io_err_from_win32(err);
+        }
+    }
+    if (!sdr_proc_win_is_open((int64_t)fd)) {
+        (void)CancelIoEx(h, &op->ov);
+    }
+    sdr_pipe_release(fd, 0);
+    return SDR_IO_WOULDBLOCK;
+}
+
+int32_t sdr_pipe_cancel_write(int32_t fd)
+{
+    if (fd < 3) return 0;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    OVERLAPPED *ov_cancel = NULL;
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
+    sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 1);
+    if (slot != NULL && slot->tx_in_flight && slot->cur_tx_op != NULL) {
+        slot->cur_tx_op->abandoned = 1;
+        h = slot->hPipe;
+        ov_cancel = &slot->cur_tx_op->ov;
+        slot->hdr.refs++;
+    }
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
+    if (h != INVALID_HANDLE_VALUE && ov_cancel != NULL) {
+        (void)CancelIoEx(h, ov_cancel);
+        sdr_pipe_release(fd, 0);
+    }
+    return 0;
+}
+
+/* ---- Internal Windows pipe <-> IOCP bridge for `sdr_os_poll.c` ---- */
+
+int sdr_proc_win_is_canonical_pipe(int64_t tok)
+{
+    if (tok < 3 || tok > (int64_t)INT32_MAX) return 0;
+    int32_t t = (int32_t)tok;
+    return (sdr_handle_idx(t) >= 3u && sdr_handle_gen(t) != 0u) ? 1 : 0;
+}
+
+int sdr_proc_win_is_open(int64_t tok)
+{
+    if (!sdr_proc_win_is_canonical_pipe(tok)) return 0;
+    int open = 0;
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
+    if (sdr_htab_lookup_locked(&_pipe_tab, (int32_t)tok, 1) != NULL) open = 1;
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
+    return open;
+}
+
+int32_t sdr_proc_win_bind_iocp(
+    int64_t tok,
+    HANDLE iocp,
+    int64_t poller_handle,
+    int64_t poll_token,
+    ULONG_PTR comp_key,
+    sdr_win_pipe_op_enter_fn enter_fn,
+    sdr_win_pipe_op_abort_fn abort_fn
+)
+{
+    if (!sdr_proc_win_is_canonical_pipe(tok) || iocp == NULL || poller_handle <= 0) {
+        return SDR_IO_INVALID_ARG;
+    }
+    int32_t rc = SDR_IO_CLOSED;
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
+    sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, (int32_t)tok, 1);
+    if (slot != NULL) {
+        if (slot->iocp_bound) {
+            if (slot->iocp_poller_handle == poller_handle) {
+                slot->poll_token = poll_token;
+                rc = SDR_IO_OK;
+            } else {
+                rc = SDR_IO_INVALID_ARG;
+            }
+        } else {
+            if (CreateIoCompletionPort(slot->hPipe, iocp, comp_key, 0) != NULL) {
+                slot->iocp_bound = 1;
+                slot->iocp_poller_handle = poller_handle;
+                slot->poll_token = poll_token;
+                slot->op_enter_fn = enter_fn;
+                slot->op_abort_fn = abort_fn;
+                rc = SDR_IO_OK;
+            } else {
+                rc = sdr_io_err_from_win32(GetLastError());
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
+    return rc;
+}
+
+void sdr_proc_win_unbind_iocp(int64_t tok, int64_t poller_handle)
+{
+    if (!sdr_proc_win_is_canonical_pipe(tok)) return;
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
+    sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, (int32_t)tok, 0);
+    if (slot != NULL && slot->iocp_poller_handle == poller_handle) {
+        slot->iocp_bound = 0;
+        slot->iocp_poller_handle = 0;
+        slot->op_enter_fn = NULL;
+        slot->op_abort_fn = NULL;
+    }
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
+}
+
+void sdr_proc_win_cancel_all(int64_t tok)
+{
+    if (!sdr_proc_win_is_canonical_pipe(tok)) return;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
+    sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, (int32_t)tok, 0);
+    if (slot != NULL && slot->hPipe != INVALID_HANDLE_VALUE && slot->hPipe != NULL) {
+        h = slot->hPipe;
+        slot->hdr.refs++;
+    }
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
+    if (h != INVALID_HANDLE_VALUE) {
+        (void)CancelIoEx(h, NULL);
+        sdr_pipe_release((int32_t)tok, 0);
+    }
+}
+
+int sdr_proc_win_on_iocp_complete(
+    OVERLAPPED *ov,
+    DWORD bytes,
+    DWORD win_err,
+    int64_t *out_token,
+    uint32_t *out_flags
+)
+{
+    if (out_token != NULL) *out_token = 0;
+    if (out_flags != NULL) *out_flags = 0;
+    if (ov == NULL) return 0;
+    sdr_win_pipe_op_t *op = (sdr_win_pipe_op_t *)(void *)ov;
+    int32_t pipe_tok = op->pipe_tok;
+    int emit = 0;
+    int64_t tok_emit = op->poll_token;
+    uint32_t flags_emit = 0u;
+
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
+    sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, pipe_tok, 0);
+    if (slot != NULL) {
+        if (!op->is_write) {
+            if (slot->cur_rx_op == op) {
+                slot->rx_in_flight = 0;
+                slot->cur_rx_op = NULL;
+                if (win_err == 0) {
+                    if (bytes == 0) {
+                        slot->rx_eof = 1;
+                        flags_emit = SDR_POLL_EVT_READABLE | SDR_POLL_EVT_READ_CLOSED;
+                    } else if (!slot->hdr.closing) {
+                        free(slot->rx_buf);
+                        slot->rx_buf = op->buf;
+                        slot->rx_pos = 0;
+                        slot->rx_len = (uint32_t)bytes;
+                        op->buf = NULL;
+                        flags_emit = SDR_POLL_EVT_READABLE;
+                    }
+                } else if (win_err == ERROR_BROKEN_PIPE || win_err == ERROR_HANDLE_EOF) {
+                    slot->rx_eof = 1;
+                    flags_emit = SDR_POLL_EVT_READABLE | SDR_POLL_EVT_READ_CLOSED;
+                } else if (win_err != ERROR_OPERATION_ABORTED) {
+                    slot->rx_err = sdr_io_err_from_win32(win_err);
+                    flags_emit = SDR_POLL_EVT_READABLE | SDR_POLL_EVT_ERROR;
+                }
+                if (slot->iocp_bound && !slot->hdr.closing && flags_emit != 0u) {
+                    tok_emit = slot->poll_token;
+                    emit = 1;
+                }
+            }
+        } else {
+            if (slot->cur_tx_op == op) {
+                slot->tx_in_flight = 0;
+                slot->cur_tx_op = NULL;
+                if (!op->abandoned) {
+                    slot->tx_completed = 1;
+                    if (win_err == 0) {
+                        slot->tx_res = (int32_t)bytes;
+                        flags_emit = SDR_POLL_EVT_WRITABLE;
+                    } else {
+                        slot->tx_res = sdr_io_err_from_win32(win_err);
+                        flags_emit = SDR_POLL_EVT_WRITABLE | SDR_POLL_EVT_WRITE_CLOSED;
+                    }
+                    if (slot->iocp_bound && !slot->hdr.closing) {
+                        tok_emit = slot->poll_token;
+                        emit = 1;
+                    }
+                }
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
+
+    free(op->buf);
+    free(op);
+    sdr_pipe_release(pipe_tok, 0);
+
+    if (emit) {
+        if (out_token != NULL) *out_token = tok_emit;
+        if (out_flags != NULL) *out_flags = flags_emit;
+        return 1;
+    }
+    return 0;
+}
+
 int32_t sdr_pipe_close(int32_t fd)
 {
     if (fd < 3) return 0;
-    HANDLE to_close = INVALID_HANDLE_VALUE;
+    HANDLE h_cancel = INVALID_HANDLE_VALUE;
+    HANDLE ev_wake = NULL;
+    int owned = 0;
     AcquireSRWLockExclusive(&_pipe_tab.mu);
     sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 1);
     if (slot != NULL) {
         slot->hdr.closing = 1;
-        if (sdr_htab_drop_ref_locked(&_pipe_tab, fd, NULL)) {
-            to_close = slot->hPipe;
-            slot->hPipe = INVALID_HANDLE_VALUE;
-        }
+        h_cancel = slot->hPipe;
+        ev_wake = slot->close_ev;
+        owned = 1;
     }
     ReleaseSRWLockExclusive(&_pipe_tab.mu);
-    if (to_close != INVALID_HANDLE_VALUE && to_close != NULL) {
-        return CloseHandle(to_close) ? 0 : -1;
+    if (!owned) return 0;
+    sdr_proc_fiber_close_fn hook = __atomic_load_n(&_sdr_proc_fiber_close_hook, __ATOMIC_ACQUIRE);
+    if (hook != NULL) {
+        hook(SDR_POLL_SRC_PIPE_HANDLE, (int64_t)fd, -1);
     }
+    if (ev_wake != NULL) (void)SetEvent(ev_wake);
+    if (h_cancel != INVALID_HANDLE_VALUE && h_cancel != NULL) {
+        (void)CancelIoEx(h_cancel, NULL);
+    }
+    sdr_pipe_release(fd, 0);
     return 0;
 }
 
@@ -850,8 +1634,11 @@ int32_t sdr_watch_should_stop(void)
 
 #else /* !defined(_WIN32) */
 
+#include "include/sdr_os_io.h"
+#include "include/sdr_posix_internal.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -890,6 +1677,188 @@ int32_t sdr_sys_shell(const char *cmd)
 }
 
 /* ---- Subprocess & Pipe Primitives (`sys.proc`) ---- */
+
+/* ---- POSIX Generational Pipe Table (0..2 = stdio, >= 16384 = refcounted non-blocking pipes) ---- */
+
+#define SDR_PPIPE_IDX_BITS 14
+#define SDR_PPIPE_IDX_MASK ((1u << SDR_PPIPE_IDX_BITS) - 1u)
+#define SDR_PPIPE_GEN_MASK 0x1FFFFu
+#define SDR_PPIPE_MIN_IDX  3u
+
+typedef struct {
+    uint32_t gen;
+    uint32_t refs;
+    int in_use;
+    int closing;
+    int fd;
+} sdr_posix_pipe_slot_t;
+
+static pthread_mutex_t g_ppipe_mu = PTHREAD_MUTEX_INITIALIZER;
+static sdr_posix_pipe_slot_t *g_ppipe_slots = NULL;
+static uint32_t g_ppipe_cap = 0u;
+
+#if !(defined(__APPLE__) && TARGET_OS_IPHONE)
+static inline int32_t sdr_ppipe_make(uint32_t idx, uint32_t gen)
+{
+    return (int32_t)(((gen & SDR_PPIPE_GEN_MASK) << SDR_PPIPE_IDX_BITS) | (idx & SDR_PPIPE_IDX_MASK));
+}
+#endif
+
+static inline uint32_t sdr_ppipe_idx(int32_t tok)
+{
+    return ((uint32_t)tok) & SDR_PPIPE_IDX_MASK;
+}
+
+static inline uint32_t sdr_ppipe_gen(int32_t tok)
+{
+    return (((uint32_t)tok) >> SDR_PPIPE_IDX_BITS) & SDR_PPIPE_GEN_MASK;
+}
+
+static inline uint32_t sdr_ppipe_next_gen(uint32_t g)
+{
+    return (g >= SDR_PPIPE_GEN_MASK) ? 1u : (g + 1u);
+}
+
+#if !(defined(__APPLE__) && TARGET_OS_IPHONE)
+static int sdr_ppipe_set_nonblock(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    if ((flags & O_NONBLOCK) == 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return -1;
+    return 0;
+}
+
+static int32_t sdr_ppipe_alloc(int fd)
+{
+    if (fd < 0) return -1;
+    if (sdr_ppipe_set_nonblock(fd) != 0) return -1;
+    pthread_mutex_lock(&g_ppipe_mu);
+    for (uint32_t i = SDR_PPIPE_MIN_IDX; i < g_ppipe_cap; i++) {
+        if (!g_ppipe_slots[i].in_use) {
+            if (g_ppipe_slots[i].gen == 0u) g_ppipe_slots[i].gen = 1u;
+            g_ppipe_slots[i].refs = 1u;
+            g_ppipe_slots[i].in_use = 1;
+            __atomic_store_n(&g_ppipe_slots[i].closing, 0, __ATOMIC_RELEASE);
+            g_ppipe_slots[i].fd = fd;
+            int32_t tok = sdr_ppipe_make(i, g_ppipe_slots[i].gen);
+            pthread_mutex_unlock(&g_ppipe_mu);
+            return tok;
+        }
+    }
+    if (g_ppipe_cap >= (1u << SDR_PPIPE_IDX_BITS)) {
+        pthread_mutex_unlock(&g_ppipe_mu);
+        return -1;
+    }
+    uint32_t ncap = (g_ppipe_cap == 0u) ? 64u : (g_ppipe_cap * 2u);
+    if (ncap > (1u << SDR_PPIPE_IDX_BITS)) ncap = (1u << SDR_PPIPE_IDX_BITS);
+    sdr_posix_pipe_slot_t *ns = (sdr_posix_pipe_slot_t *)realloc(g_ppipe_slots, (size_t)ncap * sizeof(*ns));
+    if (ns == NULL) {
+        pthread_mutex_unlock(&g_ppipe_mu);
+        return -1;
+    }
+    memset(ns + g_ppipe_cap, 0, (size_t)(ncap - g_ppipe_cap) * sizeof(*ns));
+    for (uint32_t i = g_ppipe_cap; i < ncap; i++) {
+        ns[i].gen = 1u;
+        ns[i].fd = -1;
+    }
+    uint32_t idx = (g_ppipe_cap < SDR_PPIPE_MIN_IDX) ? SDR_PPIPE_MIN_IDX : g_ppipe_cap;
+    g_ppipe_slots = ns;
+    g_ppipe_cap = ncap;
+    ns[idx].refs = 1u;
+    ns[idx].in_use = 1;
+    __atomic_store_n(&ns[idx].closing, 0, __ATOMIC_RELEASE);
+    ns[idx].fd = fd;
+    int32_t tok = sdr_ppipe_make(idx, ns[idx].gen);
+    pthread_mutex_unlock(&g_ppipe_mu);
+    return tok;
+}
+#endif
+
+static int sdr_ppipe_acquire(int32_t tok, int *out_is_stdio, sdr_posix_pipe_slot_t **out_slot)
+{
+    if (out_is_stdio != NULL) *out_is_stdio = 0;
+    if (out_slot != NULL) *out_slot = NULL;
+    if (tok >= 0 && tok < 3) {
+        if (out_is_stdio != NULL) *out_is_stdio = 1;
+        return (int)tok;
+    }
+    if (tok < 3) return -1;
+    uint32_t idx = sdr_ppipe_idx(tok);
+    uint32_t gen = sdr_ppipe_gen(tok);
+    if (idx < SDR_PPIPE_MIN_IDX || gen == 0u) return -1;
+    int fd = -1;
+    pthread_mutex_lock(&g_ppipe_mu);
+    if (idx < g_ppipe_cap) {
+        sdr_posix_pipe_slot_t *s = &g_ppipe_slots[idx];
+        if (s->in_use && s->gen == gen && !__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE)) {
+            s->refs++;
+            fd = s->fd;
+            if (out_slot != NULL) *out_slot = s;
+        }
+    }
+    pthread_mutex_unlock(&g_ppipe_mu);
+    return fd;
+}
+
+static int sdr_ppipe_release_tok(int32_t tok, int is_stdio)
+{
+    if (is_stdio || tok < 3) return 0;
+    uint32_t idx = sdr_ppipe_idx(tok);
+    uint32_t gen = sdr_ppipe_gen(tok);
+    int fd_to_close = -1;
+    pthread_mutex_lock(&g_ppipe_mu);
+    if (idx >= SDR_PPIPE_MIN_IDX && idx < g_ppipe_cap) {
+        sdr_posix_pipe_slot_t *s = &g_ppipe_slots[idx];
+        if (s->in_use && s->gen == gen && s->refs > 0u) {
+            s->refs--;
+            if (s->refs == 0u && __atomic_load_n(&s->closing, __ATOMIC_ACQUIRE) != 0) {
+                fd_to_close = s->fd;
+                s->fd = -1;
+                s->in_use = 0;
+                __atomic_store_n(&s->closing, 0, __ATOMIC_RELEASE);
+                s->gen = sdr_ppipe_next_gen(s->gen);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_ppipe_mu);
+    if (fd_to_close >= 0) return close(fd_to_close);
+    return 0;
+}
+
+int sdr_proc_posix_is_canonical_pipe(int64_t tok)
+{
+    if (tok < 3 || tok > (int64_t)INT32_MAX) return 0;
+    int32_t t = (int32_t)tok;
+    return (sdr_ppipe_idx(t) >= SDR_PPIPE_MIN_IDX && sdr_ppipe_gen(t) != 0u) ? 1 : 0;
+}
+
+int sdr_proc_posix_acquire_fd(int64_t tok)
+{
+    if (!sdr_proc_posix_is_canonical_pipe(tok)) return -1;
+    return sdr_ppipe_acquire((int32_t)tok, NULL, NULL);
+}
+
+void sdr_proc_posix_release_fd(int64_t tok)
+{
+    if (!sdr_proc_posix_is_canonical_pipe(tok)) return;
+    (void)sdr_ppipe_release_tok((int32_t)tok, 0);
+}
+
+static int sdr_ppipe_is_closing(int32_t tok)
+{
+    uint32_t idx = sdr_ppipe_idx(tok);
+    uint32_t gen = sdr_ppipe_gen(tok);
+    int closing = 1;
+    pthread_mutex_lock(&g_ppipe_mu);
+    if (idx >= SDR_PPIPE_MIN_IDX && idx < g_ppipe_cap) {
+        sdr_posix_pipe_slot_t *s = &g_ppipe_slots[idx];
+        if (s->in_use && s->gen == gen && !__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE)) {
+            closing = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_ppipe_mu);
+    return closing;
+}
 
 static pthread_once_t sdr_sigpipe_once = PTHREAD_ONCE_INIT;
 
@@ -1150,11 +2119,25 @@ int32_t sdr_proc_spawn(
     if (out_pipe[1] >= 0) close(out_pipe[1]);
     if (err_pipe[1] >= 0) close(err_pipe[1]);
 
+    int32_t in_tok = -1, out_tok = -1, err_tok = -1;
+    if (in_pipe[1] >= 0) {
+        in_tok = sdr_ppipe_alloc(in_pipe[1]);
+        if (in_tok < 0) { close(in_pipe[1]); in_pipe[1] = -1; }
+    }
+    if (out_pipe[0] >= 0) {
+        out_tok = sdr_ppipe_alloc(out_pipe[0]);
+        if (out_tok < 0) { close(out_pipe[0]); out_pipe[0] = -1; }
+    }
+    if (err_pipe[0] >= 0) {
+        err_tok = sdr_ppipe_alloc(err_pipe[0]);
+        if (err_tok < 0) { close(err_pipe[0]); err_pipe[0] = -1; }
+    }
+
     int32_t *out = (int32_t *)out_ints;
     out[0] = (int32_t)pid;
-    out[1] = in_pipe[1];
-    out[2] = out_pipe[0];
-    out[3] = err_pipe[0];
+    out[1] = in_tok;
+    out[2] = out_tok;
+    out[3] = err_tok;
     return 0;
 
 fail_pipes:
@@ -1302,12 +2285,30 @@ int32_t sdr_proc_signal(int32_t pid, int32_t sig_kind, int32_t own_group)
 int32_t sdr_pipe_read(int32_t fd, void *buf, int32_t cap)
 {
     if (fd < 0 || buf == NULL || cap <= 0) return -1;
+    int is_stdio = 0;
+    int os_fd = sdr_ppipe_acquire(fd, &is_stdio, NULL);
+    if (os_fd < 0) return -1;
+    int32_t out = -1;
     for (;;) {
-        ssize_t n = read(fd, buf, (size_t)cap);
-        if (n >= 0) return (int32_t)n;
-        if (errno == EINTR) continue;
-        return -1;
+        if (!is_stdio && sdr_ppipe_is_closing(fd)) break;
+        ssize_t n = read(os_fd, buf, (size_t)cap);
+        if (n >= 0) { out = (int32_t)n; break; }
+        int err = errno;
+        if (err == EINTR) continue;
+        if (!is_stdio && (err == EAGAIN || err == EWOULDBLOCK)) {
+            struct pollfd pfd;
+            pfd.fd = os_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int r = poll(&pfd, 1, -1);
+            if (r > 0) continue;
+            if (r < 0 && errno == EINTR) continue;
+            break;
+        }
+        break;
     }
+    (void)sdr_ppipe_release_tok(fd, is_stdio);
+    return out;
 }
 
 int32_t sdr_pipe_write(int32_t fd, const void *buf, int32_t len)
@@ -1315,41 +2316,152 @@ int32_t sdr_pipe_write(int32_t fd, const void *buf, int32_t len)
     if (fd < 0) return -1;
     if (buf == NULL || len <= 0) return 0;
     sdr_ensure_sigpipe_ignored();
-    return (sdr_sys_fd_write(fd, buf, (int64_t)len) == (int64_t)len) ? len : -1;
+    int is_stdio = 0;
+    int os_fd = sdr_ppipe_acquire(fd, &is_stdio, NULL);
+    if (os_fd < 0) return -1;
+    if (is_stdio) {
+        return (sdr_sys_fd_write(os_fd, buf, (int64_t)len) == (int64_t)len) ? len : -1;
+    }
+    const unsigned char *p = (const unsigned char *)buf;
+    int32_t rem = len;
+    int32_t out = len;
+    while (rem > 0) {
+        if (sdr_ppipe_is_closing(fd)) { out = -1; break; }
+        ssize_t n = write(os_fd, p, (size_t)rem);
+        if (n > 0) {
+            p += n;
+            rem -= (int32_t)n;
+            continue;
+        }
+        if (n == 0) { out = -1; break; }
+        int err = errno;
+        if (err == EINTR) continue;
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            struct pollfd pfd;
+            pfd.fd = os_fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int r = poll(&pfd, 1, -1);
+            if (r > 0) continue;
+            if (r < 0 && errno == EINTR) continue;
+            out = -1;
+            break;
+        }
+        out = -1;
+        break;
+    }
+    (void)sdr_ppipe_release_tok(fd, is_stdio);
+    return out;
+}
+
+int32_t sdr_pipe_try_read(int32_t fd, void *buf, int32_t cap)
+{
+    if (buf == NULL || cap < 0) return SDR_IO_INVALID_ARG;
+    if (cap == 0) return 0;
+    if (fd < 3) return SDR_IO_INVALID_ARG;
+    int os_fd = sdr_ppipe_acquire(fd, NULL, NULL);
+    if (os_fd < 0) return SDR_IO_CLOSED;
+    int32_t out = SDR_IO_ERR_GENERIC;
+    for (;;) {
+        if (sdr_ppipe_is_closing(fd)) { out = SDR_IO_CLOSED; break; }
+        ssize_t n = read(os_fd, buf, (size_t)cap);
+        if (n >= 0) { out = (int32_t)n; break; }
+        int err = errno;
+        if (err == EINTR) continue;
+        out = sdr_io_err_from_errno(err);
+        break;
+    }
+    (void)sdr_ppipe_release_tok(fd, 0);
+    return out;
+}
+
+int32_t sdr_pipe_try_write(int32_t fd, const void *buf, int32_t len)
+{
+    if (buf == NULL || len < 0) return SDR_IO_INVALID_ARG;
+    if (len == 0) return 0;
+    if (fd < 3) return SDR_IO_INVALID_ARG;
+    sdr_ensure_sigpipe_ignored();
+    int os_fd = sdr_ppipe_acquire(fd, NULL, NULL);
+    if (os_fd < 0) return SDR_IO_CLOSED;
+    int32_t out = SDR_IO_ERR_GENERIC;
+    for (;;) {
+        if (sdr_ppipe_is_closing(fd)) { out = SDR_IO_CLOSED; break; }
+        ssize_t n = write(os_fd, buf, (size_t)len);
+        if (n >= 0) { out = (int32_t)n; break; }
+        int err = errno;
+        if (err == EINTR) continue;
+        out = sdr_io_err_from_errno(err);
+        break;
+    }
+    (void)sdr_ppipe_release_tok(fd, 0);
+    return out;
+}
+
+int32_t sdr_pipe_cancel_write(int32_t fd)
+{
+    (void)fd;
+    return 0;
 }
 
 int32_t sdr_pipe_close(int32_t fd)
 {
-    if (fd < 0) return 0;
-    return (close(fd) == 0) ? 0 : -1;
+    if (fd < 3) return 0;
+    uint32_t idx = sdr_ppipe_idx(fd);
+    uint32_t gen = sdr_ppipe_gen(fd);
+    if (idx < SDR_PPIPE_MIN_IDX || gen == 0u) return 0;
+    int owned = 0;
+    pthread_mutex_lock(&g_ppipe_mu);
+    if (idx < g_ppipe_cap) {
+        sdr_posix_pipe_slot_t *s = &g_ppipe_slots[idx];
+        if (s->in_use && s->gen == gen && !__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&s->closing, 1, __ATOMIC_RELEASE);
+            owned = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_ppipe_mu);
+    if (!owned) return 0;
+    sdr_proc_fiber_close_fn hook = __atomic_load_n(&_sdr_proc_fiber_close_hook, __ATOMIC_ACQUIRE);
+    if (hook != NULL) {
+        hook(SDR_POLL_SRC_PIPE_HANDLE, (int64_t)fd, -1);
+    }
+    return (sdr_ppipe_release_tok(fd, 0) == 0) ? 0 : -1;
 }
 
 int32_t sdr_pipe_poll2(int32_t fd0, int32_t fd1, int32_t timeout_ms)
 {
+    int is_std0 = 0, is_std1 = 0;
+    int os0 = (fd0 >= 0) ? sdr_ppipe_acquire(fd0, &is_std0, NULL) : -1;
+    int os1 = (fd1 >= 0) ? sdr_ppipe_acquire(fd1, &is_std1, NULL) : -1;
+
     struct pollfd pfds[2];
     int map[2] = {0, 0};
     nfds_t nfds = 0;
 
-    if (fd0 >= 0) {
-        pfds[nfds].fd = fd0;
+    if (os0 >= 0) {
+        pfds[nfds].fd = os0;
         pfds[nfds].events = POLLIN;
         pfds[nfds].revents = 0;
         map[nfds] = 1;
         nfds++;
     }
-    if (fd1 >= 0) {
-        pfds[nfds].fd = fd1;
+    if (os1 >= 0) {
+        pfds[nfds].fd = os1;
         pfds[nfds].events = POLLIN;
         pfds[nfds].revents = 0;
         map[nfds] = 2;
         nfds++;
     }
-    if (nfds == 0) return 0;
+    if (nfds == 0) {
+        if (os0 >= 0) (void)sdr_ppipe_release_tok(fd0, is_std0);
+        if (os1 >= 0) (void)sdr_ppipe_release_tok(fd1, is_std1);
+        return 0;
+    }
 
     int64_t deadline_ns = (timeout_ms >= 0)
         ? (sdr_sys_time_mono_ns() + (int64_t)timeout_ms * 1000000LL)
         : -1;
 
+    int32_t ret = 0;
     for (;;) {
         int wait_ms = -1;
         if (deadline_ns >= 0) {
@@ -1365,12 +2477,17 @@ int32_t sdr_pipe_poll2(int32_t fd0, int32_t fd1, int32_t timeout_ms)
                     mask |= map[i];
                 }
             }
-            return mask;
+            ret = mask;
+            break;
         }
-        if (r == 0) return 0;
+        if (r == 0) { ret = 0; break; }
         if (errno == EINTR) continue;
-        return -1;
+        ret = -1;
+        break;
     }
+    if (os0 >= 0) (void)sdr_ppipe_release_tok(fd0, is_std0);
+    if (os1 >= 0) (void)sdr_ppipe_release_tok(fd1, is_std1);
+    return ret;
 }
 
 int32_t sdr_proc_signal_group_only(int32_t pgid, int32_t sig_kind)

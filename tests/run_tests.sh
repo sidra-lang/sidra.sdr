@@ -34913,13 +34913,48 @@ if "$CC" -target aarch64-unknown-linux-gnu -O2 -x c -c /dev/null -o /dev/null 2>
     "$PYTHON" - "$T123_DIR/rt_check.s" << 'PYEOF'
 import re, sys
 asm = open(sys.argv[1], encoding="utf-8").read()
-for fn in ["sdr_mvar_take", "sdr_mvar_put", "sdr_mvar_read", "sdr_chan_send", "sdr_chan_recv", "sdr_fiber_io_wait_seq", "sdr_conc_sleep_ms64", "sdr_fiber_yield"]:
+for fn in [
+    "sdr_mvar_take", "sdr_mvar_put", "sdr_mvar_read", "sdr_chan_send", "sdr_chan_recv",
+    "sdr_fiber_io_wait_seq", "sdr_conc_sleep_ms64", "sdr_fiber_yield",
+    "sdr_cancel_wait", "sdr_conc_sleep_ms_cancel",
+    "sdr_mvar_take_cancel", "sdr_mvar_put_cancel", "sdr_mvar_read_cancel",
+    "sdr_chan_send_cancel", "sdr_chan_recv_cancel", "sdr_task_await_cancel",
+    "sdr_fiber_notify_wait"
+]:
     m = re.search(rf"^{fn}:(.*?)^\.Lfunc_end", asm, re.M | re.S)
     assert m, f"missing {fn} in linux-arm64 asm"
     assert "TPIDR_EL0" not in m.group(1), f"unexpected hoisted TPIDR_EL0 in {fn}"
 PYEOF
 fi
 echo "PASS [fiber_runtime]: M:N work-stealing Fibers, Timer Heap, Fiber-aware MVar/Chan/waitAny/sleepMs, Uncolored Netpoller TCP Echo, NonBlocking/Deadlines/Callbacks, TLS audit & Evacuating STW GC verified"
+PASS=$((PASS + 1))
+
+# 124. Fiber Phase 2: UDP Netpoller, Subprocess Pipe Netpoller, Async DNS Offload, Structured Concurrency (`CancelToken` / `fiberScope`) & `fiberStats`
+T124_DIR="$TMP_DIR/t124_fiber_phase2"
+mkdir -p "$T124_DIR"
+"$SIDRA_BIN" check --no-cache tests/fiber_phase2_test.sdr > "$T124_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T124_DIR/check.out"; then
+    echo "FAIL [fiber_phase2_check]: unexpected warnings: $(cat "$T124_DIR/check.out")" >&2
+    exit 1
+fi
+T124_CONC_DOC="$("$SIDRA_BIN" doc std.conc)"
+if ! printf '%s\n' "$T124_CONC_DOC" | grep -q "pub opaque data CancelSource" \
+   || ! printf '%s\n' "$T124_CONC_DOC" | grep -q "pub opaque data CancelToken" \
+   || ! printf '%s\n' "$T124_CONC_DOC" | grep -q "pub opaque data FiberScope" \
+   || ! printf '%s\n' "$T124_CONC_DOC" | grep -q "fiberStats"; then
+    echo "FAIL [fiber_phase2_doc]: missing CancelSource/CancelToken/FiberScope/fiberStats in sidra doc std.conc" >&2
+    exit 1
+fi
+T124_NET_DOC="$("$SIDRA_BIN" doc sys.net)"
+if ! printf '%s\n' "$T124_NET_DOC" | grep -q "pub opaque data UdpSocket" \
+   || ! printf '%s\n' "$T124_NET_DOC" | grep -q "resolveHost"; then
+    echo "FAIL [fiber_phase2_net_doc]: missing UdpSocket/resolveHost in sidra doc sys.net" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 tests/fiber_phase2_test.sdr -o "$T124_DIR/fiber_phase2_test$EXE_EXT"
+assert_eq "fiber_phase2_4w_evac" "FIBER_PHASE2_ALL_OK" "$(SIDRA_FIBER_THREADS=4 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T124_DIR/fiber_phase2_test$EXE_EXT")"
+assert_eq "fiber_phase2_1w_evac" "FIBER_PHASE2_ALL_OK" "$(SIDRA_FIBER_THREADS=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T124_DIR/fiber_phase2_test$EXE_EXT")"
+echo "PASS [fiber_phase2]: UDP Netpoller, Subprocess Pipe Netpoller, Non-blocking Async DNS Offload, CancelToken/fiberScope/fiberStats & Evacuating STW GC verified"
 PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 
