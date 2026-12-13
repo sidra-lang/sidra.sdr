@@ -486,6 +486,8 @@ static int sdr_win_wait_ready(
     uint64_t pre_wseq
 )
 {
+    if (has_deadline && GetTickCount64() >= deadline) return 0;
+
     WSAEVENT close_ev = WSA_INVALID_EVENT;
     WSAEVENT io_ev = WSA_INVALID_EVENT;
     WSAEVENT read_ev = WSA_INVALID_EVENT;
@@ -495,6 +497,7 @@ static int sdr_win_wait_ready(
         return -1;
     }
     if (just_attached) {
+        if (has_deadline && GetTickCount64() >= deadline) return 0;
         /* Retry recv/send once immediately after WSAEventSelect attaches so no edge is missed */
         return 1;
     }
@@ -506,6 +509,9 @@ static int sdr_win_wait_ready(
 
     for (;;) {
         if (WaitForSingleObject(close_ev, 0) == WAIT_OBJECT_0) return -1;
+        /* Enforce absolute deadline BEFORE any immediate readiness retry (write_ready_seq,
+         * my_ev, peer_eof, or WSAEnumNetworkEvents) so contention can never bypass timeouts. */
+        if (has_deadline && GetTickCount64() >= deadline) return 0;
 
         int ready_now = 0;
         int failed = 0;
@@ -799,9 +805,13 @@ static int32_t sdr_net_tcp_recv_flags(int64_t fd, void *buf, int32_t cap, int fl
             break;
         }
         int err = WSAGetLastError();
-        if (err == WSAEINTR) continue;
+        if (err == WSAEINTR) {
+            if (has_deadline && GetTickCount64() >= deadline) break;
+            continue;
+        }
         if (err == WSAEWOULDBLOCK) {
             if (user_nb || sdr_win_sock_is_closing(fd)) break;
+            if (has_deadline && GetTickCount64() >= deadline) break;
             int w = sdr_win_wait_ready(fd, s, 0, deadline, has_deadline, 0ULL);
             if (w > 0) continue;
             break;
@@ -842,9 +852,13 @@ int32_t sdr_net_tcp_write(int64_t fd, const void *buf, int32_t len)
             break;
         }
         int err = WSAGetLastError();
-        if (err == WSAEINTR) continue;
+        if (err == WSAEINTR) {
+            if (has_deadline && GetTickCount64() >= deadline) break;
+            continue;
+        }
         if (err == WSAEWOULDBLOCK) {
             if (user_nb || sdr_win_sock_is_closing(fd)) break;
+            if (has_deadline && GetTickCount64() >= deadline) break;
             int w = sdr_win_wait_ready(fd, s, 1, deadline, has_deadline, pre_wseq);
             if (w > 0) continue;
             break;
@@ -1670,7 +1684,10 @@ static int32_t sdr_net_tcp_recv_flags(int64_t tok, void *buf, int32_t cap, int f
         ssize_t n = recv(fd, buf, (size_t)cap, flags);
         if (n >= 0) { out = (int32_t)n; break; }
         int err = errno;
-        if (err == EINTR) continue;
+        if (err == EINTR) {
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
+            continue;
+        }
         if (err == EAGAIN || err == EWOULDBLOCK) {
             if (user_nb || __atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) break;
             if (!tms_loaded) {
@@ -1679,6 +1696,7 @@ static int32_t sdr_net_tcp_recv_flags(int64_t tok, void *buf, int32_t cap, int f
                 if (has_deadline) deadline = sdr_net_mono_now_ms() + (int64_t)tms;
                 tms_loaded = 1;
             }
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
             if (sdr_posix_wait_fd(slot, fd, POLLIN, has_deadline, deadline) > 0) continue;
             break;
         }
@@ -1725,7 +1743,10 @@ int32_t sdr_net_tcp_write(int64_t tok, const void *buf, int32_t len)
         ssize_t n = send(fd, buf, (size_t)len, flags);
         if (n >= 0) { out = (int32_t)n; break; }
         int err = errno;
-        if (err == EINTR) continue;
+        if (err == EINTR) {
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
+            continue;
+        }
         if (err == EAGAIN || err == EWOULDBLOCK) {
             if (user_nb || __atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) break;
             if (!tms_loaded) {
@@ -1734,6 +1755,7 @@ int32_t sdr_net_tcp_write(int64_t tok, const void *buf, int32_t len)
                 if (has_deadline) deadline = sdr_net_mono_now_ms() + (int64_t)tms;
                 tms_loaded = 1;
             }
+            if (has_deadline && sdr_net_mono_now_ms() >= deadline) break;
             if (sdr_posix_wait_fd(slot, fd, POLLOUT, has_deadline, deadline) > 0) continue;
             break;
         }

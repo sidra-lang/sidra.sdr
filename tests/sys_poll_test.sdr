@@ -25,7 +25,7 @@ use sys.poll.{
 use sys.net.{
     TcpListener, TcpStream, ShutdownWrite,
     tcpListen, tcpLocalPort, tcpCloseListener, tcpClose, tcpShutdown,
-    tcpAccept, tcpReadBytes, tcpSetReadTimeout,
+    tcpAccept, tcpReadBytes, tcpSetReadTimeout, tcpSetWriteTimeout,
     tcpSetNonBlocking, tcpListenerSetNonBlocking,
     tcpTryAccept, tcpTryReadBytes, tcpTryReadBytesAt, tcpTryWriteBytes, tcpTryWriteBytesAt,
     tcpConnectNonBlocking, tcpTakeError,
@@ -2070,6 +2070,163 @@ def testHighGenerationManagedHandleAboveInt32Max(): Void = {
     tcpCloseListener(hiL)
 }
 
+def saturateSendBuffer(stream: TcpStream): Void = {
+    let fill = bytesZeroed(65536);
+    let stableWb = cell 0;
+    let dl = monotonicMs() + 5000;
+    while (@stableWb < 3 && monotonicMs() < dl) {
+        let progressed = cell false;
+        let hitWb = cell false;
+        while (!@hitWb && monotonicMs() < dl) {
+            match tcpTryWriteBytes(stream, fill, 65536) {
+                Ready(n) -> if (n > 0) progressed <- true else hitWb <- true,
+                WouldBlock -> hitWb <- true,
+                IoErr(e) -> panic("saturateSendBuffer failed: " + ioErrorToString(e)),
+            }
+        };
+        if (@progressed) {
+            stableWb <- 0;
+            sleepMs(5)
+        } else {
+            stableWb <- @stableWb + 1;
+            sleepMs(10)
+        }
+    };
+    assert(@stableWb >= 3)
+}
+
+def testWriteTimeoutUnderCompetingWriter(): Void = {
+    // Round 5 Blocker regression: finite SO_SNDTIMEO write timeout must be strictly enforced
+    // both on a stalled full send buffer and under a competing writer continuously advancing
+    // Windows write_ready_seq via partial/try writes under backpressure.
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "wto listen");
+    let port = tcpLocalPort(listener);
+
+    // Case 1: Pure full-buffer write timeout with no peer drain (blocking client stream)
+    {
+        let client = unwrapOk(tcpConnect("127.0.0.1", port), "wto case1 connect");
+        let server = unwrapOk(tcpAccept(listener), "wto case1 accept");
+        saturateSendBuffer(client);
+        let fill = bytesZeroed(65536);
+
+        let _ = unwrapOk(tcpSetWriteTimeout(client, 80), "wto case1 set timeout");
+        let done = atomicNew(0);
+        let tripped = atomicNew(0);
+        let watchdog = spawn(() -> {
+            let dl = monotonicMs() + 4000;
+            while (atomicLoad(done) == 0 && monotonicMs() < dl) { sleepMs(5) };
+            if (atomicLoad(done) == 0) {
+                atomicStore(tripped, 1);
+                tcpClose(client);
+                tcpClose(server)
+            } else ();
+            ()
+        });
+
+        let t0 = monotonicMs();
+        let res = tcpWriteBytes(client, fill, 65536);
+        let elapsed = monotonicMs() - t0;
+        atomicStore(done, 1);
+        let _ = await(watchdog);
+
+        assert(atomicLoad(tripped) == 0);
+        let timedOut = match res {
+            Err(_) -> true,
+            Ok(()) -> false,
+        };
+        assert(timedOut);
+        assert(elapsed >= 20 && elapsed < 2500);
+
+        tcpClose(client);
+        tcpClose(server)
+    };
+
+    // Case 2: Finite write timeout under competing writers making continuous progress
+    // (advancing write_ready_seq on Windows while send buffer stays backpressured).
+    let round = cell 0;
+    while (@round < 3) {
+        let client = unwrapOk(tcpConnect("127.0.0.1", port), "wto case2 connect");
+        let server = unwrapOk(tcpAccept(listener), "wto case2 accept");
+        saturateSendBuffer(client);
+        let big = bytesZeroed(524288);
+
+        let _ = unwrapOk(tcpSetWriteTimeout(client, 80), "wto case2 set timeout");
+        let stopWorkers = atomicNew(0);
+        let compProgress = atomicNew(0);
+        let done = atomicNew(0);
+        let tripped = atomicNew(0);
+
+        let drainer = spawn(() -> {
+            let rbuf = bytesZeroed(16);
+            let dl = monotonicMs() + 500;
+            while (atomicLoad(stopWorkers) == 0 && monotonicMs() < dl) {
+                match tcpTryReadBytes(server, rbuf, 16) {
+                    Ready(n) -> if (n <= 0) break else (),
+                    WouldBlock -> (),
+                    IoErr(_) -> break,
+                };
+                sleepMs(5)
+            };
+            ()
+        });
+
+        let spawnCompetitor = () -> spawn(() -> {
+            let chunk = bytesZeroed(4096);
+            while (atomicLoad(stopWorkers) == 0) {
+                match tcpTryWriteBytes(client, chunk, 4096) {
+                    Ready(n) -> if (n > 0) { let _ = atomicAdd(compProgress, 1); () } else sleepMs(1),
+                    WouldBlock -> sleepMs(1),
+                    IoErr(_) -> break,
+                }
+            };
+            ()
+        });
+        let comp1 = spawnCompetitor();
+        let comp2 = spawnCompetitor();
+
+        let watchdog = spawn(() -> {
+            let dl = monotonicMs() + 4000;
+            while (atomicLoad(done) == 0 && monotonicMs() < dl) { sleepMs(5) };
+            if (atomicLoad(done) == 0) {
+                atomicStore(tripped, 1);
+                atomicStore(stopWorkers, 1);
+                tcpClose(client);
+                tcpClose(server)
+            } else ();
+            ()
+        });
+
+        // Give drainer + competitors a brief head start so write_ready_seq is actively advancing
+        sleepMs(15);
+
+        let t0 = monotonicMs();
+        let res = tcpWriteBytes(client, big, 524288);
+        let elapsed = monotonicMs() - t0;
+
+        atomicStore(stopWorkers, 1);
+        atomicStore(done, 1);
+        let _ = await(comp1);
+        let _ = await(comp2);
+        let _ = await(drainer);
+        let _ = await(watchdog);
+
+        assert(atomicLoad(tripped) == 0);
+        let timedOut = match res {
+            Err(_) -> true,
+            Ok(()) -> false,
+        };
+        assert(timedOut);
+        assert(elapsed >= 20 && elapsed < 2500);
+        let _ = atomicLoad(compProgress);
+
+        tcpClose(client);
+        tcpClose(server);
+        round <- @round + 1
+    };
+
+    tcpCloseListener(listener)
+}
+
 def testPollEventsCapacityBounds(): Void = {
     let maxCap = pollEventsMaxCap();
     assert(maxCap == 65536);
@@ -2113,6 +2270,7 @@ def main(): Void = {
     testConcurrentWritersAfterBackpressure();
     testConcurrentPollerCloseAndImmediateMigration();
     testHighGenerationManagedHandleAboveInt32Max();
+    testWriteTimeoutUnderCompetingWriter();
     testPollEventsCapacityBounds();
     testMulticoreStwGcDuringPollWait();
     testEdgeEchoReactorStress(64);
