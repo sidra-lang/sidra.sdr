@@ -719,11 +719,305 @@ def testEdgeEchoReactorStress(numClients: Int): Void = {
     tcpCloseListener(listener)
 }
 
+def readExactNonBlocking(stream: TcpStream, expectedLen: Int, scratch: Bytes): Bytes = {
+    let out = bytesNew();
+    let cap = bytesLen(scratch);
+    let deadline = monotonicMs() + 5000;
+    while (bytesLen(out) < expectedLen && monotonicMs() < deadline) {
+        let want = expectedLen - bytesLen(out);
+        let chunk = if (want < cap) want else cap;
+        match tcpTryReadBytes(stream, scratch, chunk) {
+            Ready(0) -> panic("readExactNonBlocking unexpected EOF"),
+            Ready(n) -> bytesPushSlice(out, scratch, 0, n),
+            WouldBlock -> sleepMs(1),
+            IoErr(e) -> panic("readExactNonBlocking err: " + ioErrorToString(e)),
+        }
+    };
+    assert(bytesLen(out) == expectedLen);
+    out
+}
+
+def testReregisterTokenIsolation(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "tcpListen rereg");
+    let port = tcpLocalPort(listener);
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, true), "listenerSetNB rereg");
+
+    // 1. Single-threaded remove + drain + re-register under new token must not emit stale event
+    {
+        let (server, client) = makeLoopbackPair(listener, port);
+        let scratch = bytesZeroed(64);
+        let _ = unwrapIo(withPoller((p) -> {
+            let evs = pollEventsNew(8);
+            pollerRegister(p, server, PollToken(1001), interestRead())?;
+            writeAllNonBlocking(client, bytesFromString("stale_payload"));
+            // Wait until the bytes actually arrive and drain them completely before re-registering
+            let staleStr = bytesToString(readExactNonBlocking(server, 13, scratch));
+            assert(staleStr == "stale_payload");
+            let _ = drainToWouldBlock(server, scratch);
+            pollerRemove(p, server)?;
+            pollerRegister(p, server, PollToken(1002), interestRead())?;
+            // Must NOT deliver any stale event carrying PollToken(1002)
+            let n0 = pollWait(p, evs, AfterMs(50))?;
+            assert(n0 == 0);
+            // Fresh data MUST deliver PollToken(1002)
+            writeAllNonBlocking(client, bytesFromString("fresh_payload"));
+            let n1 = pollWait(p, evs, AfterMs(2000))?;
+            assert(n1 == 1 && pollEventAt(evs, 0).token == PollToken(1002) && pollEventAt(evs, 0).readable);
+            let freshStr = bytesToString(readExactNonBlocking(server, 13, scratch));
+            assert(freshStr == "fresh_payload");
+            let _ = drainToWouldBlock(server, scratch);
+            pollerRemove(p, server)?;
+            Ok(())
+        }), "rereg single-thread");
+        tcpClose(server);
+        tcpClose(client)
+    };
+
+    // 2. Concurrent dequeue + drain + remove + re-register race (must NEVER deliver old event with new token)
+    {
+        let (server, client) = makeLoopbackPair(listener, port);
+        let p = unwrapIo(pollerNew(), "rereg race pollerNew");
+        let scratch = bytesZeroed(64);
+        let badNewTokenSeen = atomicNew(0);
+        let round = cell 0;
+        while (@round < 40) {
+            let r = @round;
+            let oldTok = 20000 + r * 2;
+            let newTok = oldTok + 1;
+            let _ = unwrapIo(pollerRegister(p, server, PollToken(oldTok), interestWithMode(interestRead(), Level)), "race reg old");
+            writeAllNonBlocking(client, bytesFromString("x"));
+
+            let entered = atomicNew(0);
+            let waiter = spawn(() -> {
+                let evs = pollEventsNew(8);
+                atomicStore(entered, 1);
+                let n = unwrapIo(pollWait(p, evs, AfterMs(40)), "race pollWait");
+                let i = cell 0;
+                while (@i < n) {
+                    let ev = pollEventAt(evs, @i);
+                    if (ev.token == PollToken(newTok)) {
+                        let _ = atomicAdd(badNewTokenSeen, 1);
+                        ()
+                    } else ();
+                    i <- @i + 1
+                };
+                n
+            });
+
+            while (atomicLoad(entered) == 0) { () };
+            // Guarantee the 1 byte actually arrived and is completely drained BEFORE re-registering newTok
+            let got = readExactNonBlocking(server, 1, scratch);
+            assert(bytesToString(got) == "x");
+            let _ = drainToWouldBlock(server, scratch);
+            let _ = unwrapIo(pollerRemove(p, server), "race remove old");
+            let _ = unwrapIo(pollerRegister(p, server, PollToken(newTok), interestRead()), "race reg new");
+
+            let _ = await(waiter);
+            let _ = unwrapIo(pollerRemove(p, server), "race remove new");
+            round <- r + 1
+        };
+        assert(atomicLoad(badNewTokenSeen) == 0);
+        pollerClose(p);
+        tcpClose(server);
+        tcpClose(client)
+    };
+
+    // 3. Close + OS fd reuse with a fresh socket must not leak old socket readiness under new token
+    {
+        let p = unwrapIo(pollerNew(), "reuse pollerNew");
+        let evs = pollEventsNew(8);
+        let (srv1, cli1) = makeLoopbackPair(listener, port);
+        let _ = unwrapIo(pollerRegister(p, srv1, PollToken(5001), interestWithMode(interestRead(), Level)), "reuse reg 1");
+        writeAllNonBlocking(cli1, bytesFromString("leftover"));
+        let nOld = unwrapIo(pollWait(p, evs, AfterMs(2000)), "reuse wait old");
+        assert(nOld == 1 && pollEventAt(evs, 0).token == PollToken(5001));
+        let _ = unwrapIo(pollerRemove(p, srv1), "reuse rem 1");
+        tcpClose(srv1);
+        tcpClose(cli1);
+
+        let (srv2, cli2) = makeLoopbackPair(listener, port);
+        let _ = unwrapIo(pollerRegister(p, srv2, PollToken(5002), interestRead()), "reuse reg 2");
+        let n0 = unwrapIo(pollWait(p, evs, AfterMs(50)), "reuse wait quiet");
+        assert(n0 == 0);
+        writeAllNonBlocking(cli2, bytesFromString("hello2"));
+        let n1 = unwrapIo(pollWait(p, evs, AfterMs(2000)), "reuse wait live");
+        assert(n1 == 1 && pollEventAt(evs, 0).token == PollToken(5002) && pollEventAt(evs, 0).readable);
+        let _ = unwrapIo(pollerRemove(p, srv2), "reuse rem 2");
+        pollerClose(p);
+        tcpClose(srv2);
+        tcpClose(cli2)
+    };
+
+    tcpCloseListener(listener)
+}
+
+def testModifyTriggerModeTransitions(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "tcpListen mod transitions");
+    let port = tcpLocalPort(listener);
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, true), "listenerSetNB mod transitions");
+    let (server, client) = makeLoopbackPair(listener, port);
+    let scratch = bytesZeroed(64);
+    let b4 = bytesZeroed(4);
+    let b1 = bytesZeroed(1);
+
+    let _ = unwrapIo(withPoller((p) -> {
+        let evs = pollEventsNew(8);
+
+        // 1. Edge -> Level (must clear EV_CLEAR / edge latch so unread bytes fire repeatedly)
+        pollerRegister(p, server, PollToken(101), interestWithMode(interestRead(), Edge))?;
+        writeAllNonBlocking(client, bytesFromString("0123456789abcdef"));
+        let n1 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n1 == 1 && pollEventAt(evs, 0).token == PollToken(101) && pollEventAt(evs, 0).readable);
+        match tcpTryReadBytes(server, b4, 4) {
+            Ready(k) -> assert(k == 4 && bytesToString(b4) == "0123"),
+            _ -> panic("expected 4 bytes in Edge->Level step"),
+        };
+        let nEdgeQuiet = pollWait(p, evs, AfterMs(40))?;
+        assert(nEdgeQuiet == 0);
+
+        pollerModify(p, server, PollToken(102), interestWithMode(interestRead(), Level))?;
+        let n2 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n2 == 1 && pollEventAt(evs, 0).token == PollToken(102) && pollEventAt(evs, 0).readable);
+        match tcpTryReadBytes(server, b4, 4) {
+            Ready(k) -> assert(k == 4 && bytesToString(b4) == "4567"),
+            _ -> panic("expected 4 bytes in Level after Edge->Level"),
+        };
+        let n3 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n3 == 1 && pollEventAt(evs, 0).token == PollToken(102) && pollEventAt(evs, 0).readable);
+
+        // 2. Level -> Edge (8 bytes still unread: must fire once, then stay silent on partial read)
+        pollerModify(p, server, PollToken(103), interestWithMode(interestRead(), Edge))?;
+        let n4 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n4 == 1 && pollEventAt(evs, 0).token == PollToken(103) && pollEventAt(evs, 0).readable);
+        match tcpTryReadBytes(server, b4, 4) {
+            Ready(k) -> assert(k == 4 && bytesToString(b4) == "89ab"),
+            _ -> panic("expected 4 bytes in Level->Edge step"),
+        };
+        let nLvlToEdgeQuiet = pollWait(p, evs, AfterMs(50))?;
+        assert(nLvlToEdgeQuiet == 0);
+        let restCdef = bytesToString(drainToWouldBlock(server, scratch));
+        assert(restCdef == "cdef");
+
+        // 3. Edge -> Oneshot (must fire once and disarm)
+        pollerModify(p, server, PollToken(104), interestWithMode(interestRead(), Oneshot))?;
+        writeAllNonBlocking(client, bytesFromString("one1"));
+        let n5 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n5 == 1 && pollEventAt(evs, 0).token == PollToken(104) && pollEventAt(evs, 0).readable);
+        let one1 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(one1 == "one1");
+        writeAllNonBlocking(client, bytesFromString("one2"));
+        let nOsQuiet = pollWait(p, evs, AfterMs(50))?;
+        assert(nOsQuiet == 0);
+        let one2 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(one2 == "one2");
+
+        // 4. Unfired Oneshot -> Level (must purge EV_ONESHOT so it fires repeatedly)
+        pollerModify(p, server, PollToken(105), interestWithMode(interestRead(), Oneshot))?;
+        pollerModify(p, server, PollToken(106), interestWithMode(interestRead(), Level))?;
+        writeAllNonBlocking(client, bytesFromString("lvl1lvl2"));
+        let n6 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n6 == 1 && pollEventAt(evs, 0).token == PollToken(106) && pollEventAt(evs, 0).readable);
+        match tcpTryReadBytes(server, b4, 4) {
+            Ready(k) -> assert(k == 4 && bytesToString(b4) == "lvl1"),
+            _ -> panic("expected 4 bytes in unfired Oneshot->Level"),
+        };
+        let n7 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n7 == 1 && pollEventAt(evs, 0).token == PollToken(106) && pollEventAt(evs, 0).readable);
+        let lvl2 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(lvl2 == "lvl2");
+
+        // 5. Unfired Oneshot -> Edge (must purge EV_ONESHOT so subsequent edges keep firing)
+        pollerModify(p, server, PollToken(107), interestWithMode(interestRead(), Oneshot))?;
+        pollerModify(p, server, PollToken(108), interestWithMode(interestRead(), Edge))?;
+        writeAllNonBlocking(client, bytesFromString("edge1"));
+        let n8 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n8 == 1 && pollEventAt(evs, 0).token == PollToken(108) && pollEventAt(evs, 0).readable);
+        let edge1 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(edge1 == "edge1");
+        writeAllNonBlocking(client, bytesFromString("edge2"));
+        let n9 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n9 == 1 && pollEventAt(evs, 0).token == PollToken(108) && pollEventAt(evs, 0).readable);
+        let edge2 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(edge2 == "edge2");
+
+        // 6. Level -> Oneshot (must disarm even when unread bytes remain)
+        pollerModify(p, server, PollToken(109), interestWithMode(interestRead(), Level))?;
+        writeAllNonBlocking(client, bytesFromString("lo1"));
+        let n10 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n10 == 1 && pollEventAt(evs, 0).token == PollToken(109) && pollEventAt(evs, 0).readable);
+        let lo1 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(lo1 == "lo1");
+        pollerModify(p, server, PollToken(110), interestWithMode(interestRead(), Oneshot))?;
+        writeAllNonBlocking(client, bytesFromString("lo2"));
+        let n11 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n11 == 1 && pollEventAt(evs, 0).token == PollToken(110) && pollEventAt(evs, 0).readable);
+        match tcpTryReadBytes(server, b1, 1) {
+            Ready(k) -> assert(k == 1 && bytesToString(b1) == "l"),
+            _ -> panic("expected 1 byte in Level->Oneshot"),
+        };
+        let nLoQuiet = pollWait(p, evs, AfterMs(50))?;
+        assert(nLoQuiet == 0);
+        let o2 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(o2 == "o2");
+
+        pollerRemove(p, server)?;
+        Ok(())
+    }), "modify trigger mode transitions");
+
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testMultiThreadPollWaitClose(): Void = {
+    let round = cell 0;
+    while (@round < 5) {
+        let p = unwrapIo(pollerNew(), "mt close pollerNew");
+        let entered = atomicNew(0);
+        let closedOk = atomicNew(0);
+
+        let spawnWaiter = () -> spawn(() -> {
+            let evs = pollEventsNew(8);
+            let _ = atomicAdd(entered, 1);
+            match pollWait(p, evs, BlockForever) {
+                Err(IoClosed) -> {
+                    let _ = atomicAdd(closedOk, 1);
+                    1
+                },
+                Ok(n) -> panic("expected Err(IoClosed) on pollerClose, got Ok(" + intToStr(n) + ")"),
+                Err(e) -> panic("expected Err(IoClosed) on pollerClose, got: " + ioErrorToString(e)),
+            }
+        });
+
+        let t0 = spawnWaiter();
+        let t1 = spawnWaiter();
+        let t2 = spawnWaiter();
+        let t3 = spawnWaiter();
+
+        while (atomicLoad(entered) < 4) { sleepMs(1) };
+        // Give all 4 threads time to block inside kevent / epoll_wait / GetQueuedCompletionStatusEx
+        sleepMs(30);
+
+        let tStart = monotonicMs();
+        pollerClose(p);
+
+        let sum = await(t0) + await(t1) + await(t2) + await(t3);
+        let elapsed = monotonicMs() - tStart;
+        assert(sum == 4);
+        assert(atomicLoad(closedOk) == 4);
+        assert(elapsed < 4000);
+        round <- @round + 1
+    }
+}
+
 def main(): Void = {
     testSysIoAdts();
     testTimeoutsAndWaker();
     testNonBlockingPrimitivesAndBackpressure();
     testTriggerModesAndRemove();
+    testReregisterTokenIsolation();
+    testModifyTriggerModeTransitions();
+    testMultiThreadPollWaitClose();
     testMulticoreStwGcDuringPollWait();
     testEdgeEchoReactorStress(64);
     printLn("SYS_POLL_ALL_OK")

@@ -432,7 +432,19 @@ def taintUnionOfTermInto(
     },
     TmBlock(es) -> forEach(es, e -> taintUnionOfTermInto(e, taints, knownEscapes, hints, clsVarsOpt, firstVar, seenOpt, acc)),
     TmApplyDir(vd, es) ->
-        if (any(es, e -> termMayTouchTaint(e, taints))) match mapGet(knownEscapes, vd.vname) {
+        if (isScopedCallbackIntrinsic(hints, vd.vname)) {
+            match es {
+                Cons(_, Cons(cb, Nil)) -> {
+                    let calleeMayFlowToRet = match cb.tnode {
+                        TmVar(cv) if (match clsVarsOpt { Some(cvMap) -> !mapContains(cvMap, cv), None -> true }) ->
+                            mapContains(taints, cv) && typeMayContainClosure(hints, schemeBody(tm.tscm)),
+                        _ -> true,
+                    };
+                    if (calleeMayFlowToRet) taintUnionOfTermInto(cb, taints, knownEscapes, hints, clsVarsOpt, firstVar, seenOpt, acc)
+                },
+                _ -> forEach(es, e -> taintUnionOfTermInto(e, taints, knownEscapes, hints, clsVarsOpt, firstVar, seenOpt, acc)),
+            }
+        } else if (any(es, e -> termMayTouchTaint(e, taints))) match mapGet(knownEscapes, vd.vname) {
             Some(calleeEsc) -> {
                 let cLen = arrayLen(calleeEsc.etRanks);
                 let idx = cell 0;
@@ -628,7 +640,13 @@ data EscapeAdtHints {
     ahNullCtors: Map String Bool,
     ahKnownAdts: Map String Bool,
     ahClosureAdts: Map String Bool,
+    ahWithForeignBuiltin: Bool,
+    ahWithAllocaBuiltin: Bool,
 }
+
+def isScopedCallbackIntrinsic(hints: EscapeAdtHints, name: String): Bool =
+    (name == "withForeignPtr" && hints.ahWithForeignBuiltin)
+    || (name == "withAlloca" && hints.ahWithAllocaBuiltin)
 
 def isKnownClosureFreeHead(n: String): Bool =
     n == "Int" || n == "Int32" || n == "Int64" || n == "UInt16"
@@ -664,7 +682,11 @@ def typeMayContainClosure(hints: EscapeAdtHints, ty: Type): Bool = match ty {
     TyTuple(es) -> any(es, e -> typeMayContainClosure(hints, e)),
 }
 
-def buildEscapeAdtHints(adtReg: Map String AdtInfo): EscapeAdtHints = {
+def buildEscapeAdtHints(
+    adtReg: Map String AdtInfo,
+    fns: Map String FunDef,
+    externs: Map String ExternDef
+): EscapeAdtHints = {
     let nullAdts: Map String Bool = mapNew();
     let nullCtors: Map String Bool = mapNew();
     let knownAdts: Map String Bool = mapNew();
@@ -709,6 +731,8 @@ def buildEscapeAdtHints(adtReg: Map String AdtInfo): EscapeAdtHints = {
         ahNullCtors: nullCtors,
         ahKnownAdts: knownAdts,
         ahClosureAdts: closureAdts,
+        ahWithForeignBuiltin: !isShadowedBuiltin("withForeignPtr", fns, externs),
+        ahWithAllocaBuiltin: !isShadowedBuiltin("withAlloca", fns, externs),
     }
 }
 
@@ -811,7 +835,7 @@ def analyzeParamEscapesInTerm(
         if (!scopeScalar(schemeBody(val.tscm)) && termTouchesClsVarOpt(val, clsVarsOpt)) {
             // Known direct calls handle per-argument `clsVarsOpt` escape effects when analyzing `val`.
             let isKnownDirCall = match val.tnode {
-                TmApplyDir(fvd, _) -> mapContains(knownEscapes, fvd.vname),
+                TmApplyDir(fvd, _) -> mapContains(knownEscapes, fvd.vname) || isScopedCallbackIntrinsic(hints, fvd.vname),
                 _ -> false,
             };
             if (!isKnownDirCall) applyParamEscapeEffect(escapesArr, rhsTaint, Captured)
@@ -820,44 +844,60 @@ def analyzeParamEscapesInTerm(
         analyzeParamEscapesInTerm(body, taints, escapesArr, knownEscapes, recAdts, hints, clsVarsOpt, boundNamesOpt, inTail)
     },
     TmApplyDir(vd, args) -> {
-        if (vd.vname == "arraySet") {
+        if (isScopedCallbackIntrinsic(hints, vd.vname)) {
             match args {
-                Cons(arrArg, Cons(_, Cons(valArg, _))) ->
-                    if (!scopeScalar(schemeBody(valArg.tscm))) {
-                        applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arrArg, taints, knownEscapes, hints, clsVarsOpt), Captured)
-                    },
-                _ -> (),
-            }
-        };
-        match mapGet(knownEscapes, vd.vname) {
-            Some(calleeEsc) -> {
-                let resultMayAlias = inTail && !scopeScalar(schemeBody(tm.tscm));
-                let cLen = arrayLen(calleeEsc.etRanks);
-                let idx = cell 0;
-                forEach(args, (arg: TaggedTerm) -> {
-                    let i = @idx;
-                    let rawEff = if (i >= cLen) Unrestricted else escapeAt(calleeEsc, i);
-                    match rawEff {
-                        Borrowed -> (),
-                        _ -> {
-                            if (termTouchesClsVarOpt(arg, clsVarsOpt)) {
-                                applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arg, taints, knownEscapes, hints, clsVarsOpt), joinEscape(Captured, rawEff))
-                            } else match callParamEffect(calleeEsc, i, cLen, resultMayAlias) {
-                                Borrowed -> (),
-                                effect if (!scopeScalar(schemeBody(arg.tscm))) ->
-                                    applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arg, taints, knownEscapes, hints, clsVarsOpt), effect),
-                                _ -> (),
-                            }
-                        },
+                Cons(resArg, Cons(cbArg, Nil)) -> {
+                    analyzeParamEscapesInTerm(resArg, taints, escapesArr, knownEscapes, recAdts, hints, clsVarsOpt, boundNamesOpt, false);
+                    if (inTail && typeMayContainClosure(hints, schemeBody(tm.tscm))) {
+                        applyParamEscapeEffect(escapesArr, taintUnionOfTerm(cbArg, taints, knownEscapes, hints, clsVarsOpt), Returned)
                     };
-                    analyzeParamEscapesInTerm(arg, taints, escapesArr, knownEscapes, recAdts, hints, clsVarsOpt, boundNamesOpt, false);
-                    idx <- i + 1
-                })
-            },
-            None -> forEach(args, arg -> {
-                applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arg, taints, knownEscapes, hints, clsVarsOpt), Unrestricted);
-                analyzeParamEscapesInTerm(arg, taints, escapesArr, knownEscapes, recAdts, hints, clsVarsOpt, boundNamesOpt, true)
-            }),
+                    analyzeParamEscapesInTerm(cbArg, taints, escapesArr, knownEscapes, recAdts, hints, clsVarsOpt, boundNamesOpt, false)
+                },
+                _ -> forEach(args, arg -> {
+                    applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arg, taints, knownEscapes, hints, clsVarsOpt), Unrestricted);
+                    analyzeParamEscapesInTerm(arg, taints, escapesArr, knownEscapes, recAdts, hints, clsVarsOpt, boundNamesOpt, true)
+                }),
+            }
+        } else {
+            if (vd.vname == "arraySet") {
+                match args {
+                    Cons(arrArg, Cons(_, Cons(valArg, _))) ->
+                        if (!scopeScalar(schemeBody(valArg.tscm))) {
+                            applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arrArg, taints, knownEscapes, hints, clsVarsOpt), Captured)
+                        },
+                    _ -> (),
+                }
+            };
+            match mapGet(knownEscapes, vd.vname) {
+                Some(calleeEsc) -> {
+                    let resultMayAlias = inTail && !scopeScalar(schemeBody(tm.tscm));
+                    let cLen = arrayLen(calleeEsc.etRanks);
+                    let idx = cell 0;
+                    forEach(args, (arg: TaggedTerm) -> {
+                        let i = @idx;
+                        let rawEff = if (i >= cLen) Unrestricted else escapeAt(calleeEsc, i);
+                        match rawEff {
+                            Borrowed -> (),
+                            _ -> {
+                                if (termTouchesClsVarOpt(arg, clsVarsOpt)) {
+                                    applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arg, taints, knownEscapes, hints, clsVarsOpt), joinEscape(Captured, rawEff))
+                                } else match callParamEffect(calleeEsc, i, cLen, resultMayAlias) {
+                                    Borrowed -> (),
+                                    effect if (!scopeScalar(schemeBody(arg.tscm))) ->
+                                        applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arg, taints, knownEscapes, hints, clsVarsOpt), effect),
+                                    _ -> (),
+                                }
+                            },
+                        };
+                        analyzeParamEscapesInTerm(arg, taints, escapesArr, knownEscapes, recAdts, hints, clsVarsOpt, boundNamesOpt, false);
+                        idx <- i + 1
+                    })
+                },
+                None -> forEach(args, arg -> {
+                    applyParamEscapeEffect(escapesArr, taintUnionOfTerm(arg, taints, knownEscapes, hints, clsVarsOpt), Unrestricted);
+                    analyzeParamEscapesInTerm(arg, taints, escapesArr, knownEscapes, recAdts, hints, clsVarsOpt, boundNamesOpt, true)
+                }),
+            }
         }
     },
     TmApplyCls(c, args) -> {
@@ -1774,7 +1814,7 @@ pub def computeParamEscapeTablesWithAdts(
     fns: Map String FunDef, fnNames: List String,
     externs: Map String ExternDef, recAdts: Map String Bool, adtReg: Map String AdtInfo
 ): Map String EscapeTable = {
-    let hints = buildEscapeAdtHints(adtReg);
+    let hints = buildEscapeAdtHints(adtReg, fns, externs);
     let tables = mapNew();
     addIntrinsicEffects(tables, scopePrimitives(), fns, externs);
     let work = ParamEscapeWork { ewPending: vecNew(), ewQueued: mapNew(), ewCallers: mapNew() };

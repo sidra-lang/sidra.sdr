@@ -34488,8 +34488,20 @@ if ! printf '%s\n' "$T122_DOC" | grep -q "pub opaque data Poller"; then
     exit 1
 fi
 "$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 tests/sys_poll_test.sdr -o "$T122_DIR/sys_poll_test$EXE_EXT"
+"$SIDRA_BIN" --no-project -O2 -e tests/sys_poll_test.sdr -o "$T122_DIR/sys_poll_test.ll"
+"$PYTHON" - "$T122_DIR/sys_poll_test.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+for fn in ["sys.poll.pollWait", "sys.poll.pollEventAt"]:
+    m = re.search(rf"define [^\n]*@{re.escape(fn)}\([^\n]*\n(.*?)\n\}}", ir, re.S)
+    assert m, f"missing {fn} in LLVM IR"
+    body = m.group(1)
+    assert "tlab_alloc" not in body and "gc_alloc" not in body, (
+        f"{fn} must not heap-allocate on hot path:\n{body}"
+    )
+PYEOF
 assert_eq "sys_poll_all" "SYS_POLL_ALL_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_THREADS=4 "$T122_DIR/sys_poll_test$EXE_EXT")"
-echo "PASS [sys_poll_netpoller]: sys.io, sys.poll (Edge/Oneshot/Level/Waker/STW-GC/64-conn Echo Reactor), and non-blocking sys.net verified"
+echo "PASS [sys_poll_netpoller]: sys.io, sys.poll (Edge/Oneshot/Level/ModeSwitch/TokenGen/MultiClose/ZeroAlloc/STW-GC/64-conn Echo Reactor), and non-blocking sys.net verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
