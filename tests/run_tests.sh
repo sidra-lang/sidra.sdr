@@ -34913,7 +34913,7 @@ if "$CC" -target aarch64-unknown-linux-gnu -O2 -x c -c /dev/null -o /dev/null 2>
     "$PYTHON" - "$T123_DIR/rt_check.s" << 'PYEOF'
 import re, sys
 asm = open(sys.argv[1], encoding="utf-8").read()
-for fn in ["sdr_mvar_take", "sdr_mvar_put", "sdr_mvar_read", "sdr_chan_send", "sdr_chan_recv", "sdr_fiber_io_wait_seq", "sdr_fiber_io_wait_deadline", "sdr_conc_sleep_ms64", "sdr_fiber_yield"]:
+for fn in ["sdr_mvar_take", "sdr_mvar_put", "sdr_mvar_read", "sdr_chan_send", "sdr_chan_recv", "sdr_fiber_io_wait_seq", "sdr_conc_sleep_ms64", "sdr_fiber_yield"]:
     m = re.search(rf"^{fn}:(.*?)^\.Lfunc_end", asm, re.M | re.S)
     assert m, f"missing {fn} in linux-arm64 asm"
     assert "TPIDR_EL0" not in m.group(1), f"unexpected hoisted TPIDR_EL0 in {fn}"

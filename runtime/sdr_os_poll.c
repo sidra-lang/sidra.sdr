@@ -1034,6 +1034,23 @@ int32_t sdr_poll_remove(int64_t handle, int32_t src_kind, int64_t raw_handle)
     return SDR_IO_OK;
 }
 
+static volatile LONG _sdr_win_test_fail_rearm_count = 0;
+static volatile LONG64 _sdr_win_test_fail_rearm_handle = 0;
+
+static int sdr_win_test_consume_fail_rearm(int64_t raw_handle)
+{
+    LONG cur = InterlockedCompareExchange(&_sdr_win_test_fail_rearm_count, 0, 0);
+    if (cur <= 0) return 0;
+    LONG64 target = InterlockedCompareExchange64(&_sdr_win_test_fail_rearm_handle, 0, 0);
+    if (target != 0 && target != raw_handle) return 0;
+    while (cur > 0) {
+        LONG prev = InterlockedCompareExchange(&_sdr_win_test_fail_rearm_count, cur - 1, cur);
+        if (prev == cur) return 1;
+        cur = prev;
+    }
+    return 0;
+}
+
 static void sdr_win_rearm_report_err_locked(
     sdr_poll_slot_t *slot,
     sdr_win_entry_t *e,
@@ -1045,7 +1062,7 @@ static void sdr_win_rearm_report_err_locked(
 {
     if (rc == SDR_IO_OK || rc == SDR_IO_CLOSED) return;
     if (*out_count < max_events) {
-        uint32_t flags = SDR_POLL_EVT_ERROR;
+        uint32_t flags = SDR_POLL_EVT_ERROR | SDR_POLL_EVT_REG_LOST;
         if ((e->interest & SDR_POLL_INT_READ) != 0) flags |= SDR_POLL_EVT_READABLE;
         if ((e->interest & SDR_POLL_INT_WRITE) != 0) flags |= SDR_POLL_EVT_WRITABLE;
         out[*out_count].token = e->token;
@@ -1122,7 +1139,9 @@ static void sdr_win_rearm_pending_locked(
                 changed = 1;
             }
             if (changed || (e->needs_rearm && !e->armed)) {
-                int32_t rc = sdr_win_submit_entry_locked(slot, i);
+                int32_t rc = sdr_win_test_consume_fail_rearm(e->raw_handle)
+                    ? SDR_IO_ERR_GENERIC
+                    : sdr_win_submit_entry_locked(slot, i);
                 sdr_win_rearm_report_err_locked(slot, e, rc, out, max_events, out_count);
                 if (e->active && e->needs_rearm && !e->armed && out_deferred_rearm != NULL) {
                     *out_deferred_rearm = 1;
@@ -2942,4 +2961,19 @@ void sdr_poll_fiber_ensure(void)
     if (ok != 0) {
         __atomic_store_n(&_sdr_poll_fiber_bound, 1, __ATOMIC_RELEASE);
     }
+}
+
+/* Windows-only deterministic one-shot Edge rearm failure trigger for regression tests.
+ * Returns 1 on Windows (supported), 0 on POSIX (no-op). */
+int32_t sdr_poll_win_test_arm_rearm_fail(int64_t raw_handle, int32_t count)
+{
+#if defined(_WIN32)
+    InterlockedExchange64(&_sdr_win_test_fail_rearm_handle, (LONG64)(count > 0 ? raw_handle : 0));
+    InterlockedExchange(&_sdr_win_test_fail_rearm_count, (LONG)(count > 0 ? count : 0));
+    return 1;
+#else
+    (void)raw_handle;
+    (void)count;
+    return 0;
+#endif
 }

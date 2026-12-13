@@ -796,6 +796,7 @@ typedef struct {
     int last_err;
 } sdr_win_connect_iter_t;
 
+static volatile LONG _win_test_pair_active = 0;
 static char _win_test_pair_host[128] = {0};
 static int32_t _win_test_pair_p1 = 0;
 static int32_t _win_test_pair_p2 = 0;
@@ -807,10 +808,12 @@ void sdr_net_test_set_connect_pair(const char *host, int32_t port1, int32_t port
         _win_test_pair_host[0] = '\0';
         _win_test_pair_p1 = 0;
         _win_test_pair_p2 = 0;
+        InterlockedExchange(&_win_test_pair_active, 0);
     } else {
         snprintf(_win_test_pair_host, sizeof(_win_test_pair_host), "%s", host);
         _win_test_pair_p1 = port1;
         _win_test_pair_p2 = port2;
+        InterlockedExchange(&_win_test_pair_active, 1);
     }
     ReleaseSRWLockExclusive(&g_win_tab_mu);
 }
@@ -822,13 +825,15 @@ static sdr_win_connect_iter_t *sdr_win_resolve_connect_iter(const char *host, in
 
     int32_t tp1 = 0, tp2 = 0;
     int use_pair = 0;
-    AcquireSRWLockShared(&g_win_tab_mu);
-    if (_win_test_pair_host[0] != '\0' && strcmp(_win_test_pair_host, host) == 0) {
-        tp1 = _win_test_pair_p1;
-        tp2 = _win_test_pair_p2;
-        use_pair = 1;
+    if (InterlockedCompareExchange(&_win_test_pair_active, 0, 0) != 0) {
+        AcquireSRWLockShared(&g_win_tab_mu);
+        if (_win_test_pair_host[0] != '\0' && strcmp(_win_test_pair_host, host) == 0) {
+            tp1 = _win_test_pair_p1;
+            tp2 = _win_test_pair_p2;
+            use_pair = 1;
+        }
+        ReleaseSRWLockShared(&g_win_tab_mu);
     }
-    ReleaseSRWLockShared(&g_win_tab_mu);
 
     if (use_pair) {
         sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)calloc(1, sizeof(*it));
@@ -1921,6 +1926,7 @@ typedef struct {
     int last_err;
 } sdr_posix_connect_iter_t;
 
+static int32_t _posix_test_pair_active = 0;
 static char _posix_test_pair_host[128] = {0};
 static int32_t _posix_test_pair_p1 = 0;
 static int32_t _posix_test_pair_p2 = 0;
@@ -1932,10 +1938,12 @@ void sdr_net_test_set_connect_pair(const char *host, int32_t port1, int32_t port
         _posix_test_pair_host[0] = '\0';
         _posix_test_pair_p1 = 0;
         _posix_test_pair_p2 = 0;
+        __atomic_store_n(&_posix_test_pair_active, 0, __ATOMIC_RELEASE);
     } else {
         snprintf(_posix_test_pair_host, sizeof(_posix_test_pair_host), "%s", host);
         _posix_test_pair_p1 = port1;
         _posix_test_pair_p2 = port2;
+        __atomic_store_n(&_posix_test_pair_active, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_posix_tab_mu);
 }
@@ -1946,13 +1954,15 @@ static sdr_posix_connect_iter_t *sdr_posix_resolve_connect_iter(const char *host
 
     int32_t tp1 = 0, tp2 = 0;
     int use_pair = 0;
-    pthread_mutex_lock(&g_posix_tab_mu);
-    if (_posix_test_pair_host[0] != '\0' && strcmp(_posix_test_pair_host, host) == 0) {
-        tp1 = _posix_test_pair_p1;
-        tp2 = _posix_test_pair_p2;
-        use_pair = 1;
+    if (__atomic_load_n(&_posix_test_pair_active, __ATOMIC_ACQUIRE) != 0) {
+        pthread_mutex_lock(&g_posix_tab_mu);
+        if (_posix_test_pair_host[0] != '\0' && strcmp(_posix_test_pair_host, host) == 0) {
+            tp1 = _posix_test_pair_p1;
+            tp2 = _posix_test_pair_p2;
+            use_pair = 1;
+        }
+        pthread_mutex_unlock(&g_posix_tab_mu);
     }
-    pthread_mutex_unlock(&g_posix_tab_mu);
 
     if (use_pair) {
         sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)calloc(1, sizeof(*it));

@@ -32,9 +32,15 @@ extern noalloc "sdr_poll_fiber_ensure" def rtPollFiberEnsure(): Void
 extern noalloc "sdr_fiber_io_register" def rtFiberIoRegister(
     srcKind: Int32, rawHandle: Int, isListener: Int32, rto: Int32, wto: Int32
 ): Int32
+extern noalloc "sdr_fiber_io_register_seq" def rtFiberIoRegisterSeq(
+    srcKind: Int32, rawHandle: Int, isListener: Int32, isWrite: Int32
+): Int
 extern noalloc "sdr_fiber_io_seq" def rtFiberIoSeq(srcKind: Int32, rawHandle: Int, isWrite: Int32): Int
 extern noalloc "sdr_fiber_io_wait_seq" def rtFiberIoWaitSeq(
     srcKind: Int32, rawHandle: Int, isWrite: Int32, observedSeq: Int, deadlineNs: Int
+): Int32
+extern noalloc "sdr_poll_win_test_arm_rearm_fail" def rtPollWinTestArmRearmFail(
+    rawHandle: Int, count: Int32
 ): Int32
 extern "sdr_net_tcp_listen" def rtTcpListen(host: String, port: Int32, backlog: Int32): Int
 extern "sdr_net_tcp_local_port" def rtTcpLocalPort(fd: Int): Int32
@@ -1042,12 +1048,13 @@ def testRound2Regressions(): Void = {
     tcpCloseListener(lc);
 
     // 10d. Multi-address async tcpConnect fallback parity (OS thread vs Fiber)
+    // Allocate BOTH listeners before closing lDead so deadPort and livePort are guaranteed distinct.
     let lDead = match tcpListen("127.0.0.1", 0) { Ok(x) -> x, Err(_) -> panic("10d dead listen") };
-    let deadPort = tcpLocalPort(lDead);
-    tcpCloseListener(lDead);
-
     let lLive = match tcpListen("127.0.0.1", 0) { Ok(x) -> x, Err(_) -> panic("10d live listen") };
+    let deadPort = tcpLocalPort(lDead);
     let livePort = tcpLocalPort(lLive);
+    assertTrue(deadPort != livePort, "10d deadPort and livePort must be distinct");
+    tcpCloseListener(lDead);
     let magicHost = "sidra-multi-fallback.test";
 
     rtNetTestSetConnectPair(magicHost, intToI32(deadPort), intToI32(livePort));
@@ -1055,10 +1062,13 @@ def testRound2Regressions(): Void = {
     // OS-thread tcpConnect must fall back from deadPort -> livePort
     let accOs = fiberSpawn(() -> {
         let srv = match tcpAccept(lLive) { Ok(x) -> x, Err(_) -> panic("10d os accept") };
-        let b = bytesZeroed(8);
-        let n = match tcpReadBytes(srv, b, 8) { Ok(k) -> k, Err(_) -> -1 };
+        let b = bytesZeroed(5);
+        let ok = match tcpReadExactBytes(srv, b, 5) {
+            Ok(()) -> bytesToString(b) == "os-ok",
+            Err(_) -> false,
+        };
         tcpClose(srv);
-        n == 5 && bytesToString(b) == "os-ok\0\0\0"
+        ok
     });
     let osCli = match tcpConnect(magicHost, 1) {
         Ok(x) -> x,
@@ -1072,10 +1082,13 @@ def testRound2Regressions(): Void = {
     // Fiber tcpConnect must fall back from async-refused deadPort -> livePort
     let accFib = fiberSpawn(() -> {
         let srv = match tcpAccept(lLive) { Ok(x) -> x, Err(_) -> panic("10d fib accept") };
-        let b = bytesZeroed(8);
-        let n = match tcpReadBytes(srv, b, 8) { Ok(k) -> k, Err(_) -> -1 };
+        let b = bytesZeroed(6);
+        let ok = match tcpReadExactBytes(srv, b, 6) {
+            Ok(()) -> bytesToString(b) == "fib-ok",
+            Err(_) -> false,
+        };
         tcpClose(srv);
-        n == 6 && bytesToString(b) == "fib-ok\0\0"
+        ok
     });
     let fibConnectOk = fiberAwait(fiberSpawn(() -> {
         let cli = match tcpConnect(magicHost, 1) {
@@ -1097,7 +1110,94 @@ def testRound2Regressions(): Void = {
     ));
     rtNetTestSetConnectPair("", 0i32, 0i32);
     assertTrue(osBothDead && fibBothDead, "10d all-dead candidate fallback must fail cleanly in both OS & Fiber");
-    tcpCloseListener(lLive)
+    tcpCloseListener(lLive);
+
+    // 10e. Windows AFD one-shot rearm failure -> SDR_POLL_EVT_REG_LOST recovery
+    // Runs on Windows CI (rtPollWinTestArmRearmFail returns 1 on _WIN32, 0 on POSIX).
+    if (i32ToInt(rtPollWinTestArmRearmFail(0, 0i32)) != 0) {
+        // Subcase 1: High-level untimed tcpReadBytes parked when initial write-readiness rearm fails,
+        // followed by a subsequent untimed tcpReadExactBytes receiving data without closing the socket.
+        let lHi = match tcpListen("127.0.0.1", 0) { Ok(x) -> x, Err(_) -> panic("10e hi listen") };
+        let cHi = match tcpConnect("127.0.0.1", tcpLocalPort(lHi)) { Ok(x) -> x, Err(_) -> panic("10e hi connect") };
+        let sHi = match tcpAccept(lHi) { Ok(x) -> x, Err(_) -> panic("10e hi accept") };
+        tcpCloseListener(lHi);
+
+        let _ = rtPollWinTestArmRearmFail(0, 1i32);
+        let fHi1 = fiberSpawn(() -> {
+            let b = bytesZeroed(8);
+            match tcpReadBytes(sHi, b, 8) {
+                Ok(_) -> false,
+                Err(_) -> true,
+            }
+        });
+        let (rdHi1, _) = waitAny([fiberToTask(fHi1)], 1, 3000);
+        assertTrue(listLen(rdHi1) == 1, "10e watchdog: untimed tcpReadBytes must not hang after Windows AFD rearm failure");
+        assertTrue(fiberAwait(fHi1), "10e untimed tcpReadBytes must observe explicit failure on REG_LOST");
+        let _ = rtPollWinTestArmRearmFail(0, 0i32);
+
+        // Without closing sHi, send data after a fresh untimed reader starts and verify recovery
+        let fHi2 = fiberSpawn(() -> {
+            let b = bytesZeroed(4);
+            match tcpReadExactBytes(sHi, b, 4) {
+                Ok(()) -> bytesToString(b) == "hi4!",
+                Err(_) -> false,
+            }
+        });
+        sleepMs(25);
+        let hiPayload = bytesFromString("hi4!");
+        assertTrue(match tcpWriteBytes(cHi, hiPayload, 4) { Ok(()) -> true, Err(_) -> false }, "10e hi write");
+        let (rdHi2, _) = waitAny([fiberToTask(fHi2)], 1, 3000);
+        assertTrue(listLen(rdHi2) == 1 && fiberAwait(fHi2), "10e subsequent read without close must re-register and read 'hi4!'");
+        tcpClose(sHi);
+        tcpClose(cHi);
+
+        // Subcase 2: Rearm failure occurring strictly between Try(WouldBlock) and final queue insertion
+        let lw = rtTcpListen("127.0.0.1", 0i32, 16i32);
+        assertTrue(lw >= 0, "10e sub2 listen");
+        let cw = rtTcpConnect("127.0.0.1", rtTcpLocalPort(lw));
+        assertTrue(cw >= 0, "10e sub2 connect");
+        let sw = rtTcpAccept(lw);
+        assertTrue(sw >= 0, "10e sub2 accept");
+        let _ = rtTcpClose(lw);
+
+        let _ = rtPollWinTestArmRearmFail(sw, 1i32);
+        let fPreQ = fiberSpawn(() -> {
+            rtPollFiberEnsure();
+            let seq0 = rtFiberIoRegisterSeq(0i32, sw, 0i32, 0i32);
+            assertTrue(seq0 > 0, "10e sub2 initial register");
+            let b = bytesZeroed(4);
+            let n0 = i32ToInt(bytesWithPtr(b, (p, _) -> rtTcpTryRead(sw, p, 4i32)));
+            assertTrue(n0 == -2, "10e sub2 Try must WouldBlock");
+            // Pause between Try and wait_seq so AFD delivers initial WRITABLE and fails rearm first
+            sleepMs(30);
+            i32ToInt(rtFiberIoWaitSeq(0i32, sw, 0i32, seq0, 0))
+        });
+        let (rdPreQ, _) = waitAny([fiberToTask(fPreQ)], 1, 3000);
+        assertTrue(listLen(rdPreQ) == 1, "10e sub2 watchdog: pre-queue waiter must not hang after REG_LOST");
+        assertTrue(fiberAwait(fPreQ) < 0, "10e sub2 pre-queue waiter must receive explicit error (< 0)");
+        let _ = rtPollWinTestArmRearmFail(0, 0i32);
+
+        // Without closing sw, re-register and receive data cleanly
+        let fRec = fiberSpawn(() -> {
+            let seq1 = rtFiberIoRegisterSeq(0i32, sw, 0i32, 0i32);
+            assertTrue(seq1 > 0, "10e sub2 re-register must succeed");
+            let b = bytesZeroed(4);
+            let n = cell (i32ToInt(bytesWithPtr(b, (p, _) -> rtTcpTryRead(sw, p, 4i32))));
+            if (@n == -2) {
+                let wrc = i32ToInt(rtFiberIoWaitSeq(0i32, sw, 0i32, seq1, 0));
+                assertTrue(wrc == 0, "10e sub2 recovered wait must wake on data");
+                n <- i32ToInt(bytesWithPtr(b, (p, _) -> rtTcpTryRead(sw, p, 4i32)))
+            };
+            @n > 0 && bytesGet(b, 0) == 111
+        });
+        sleepMs(25);
+        assertTrue(i32ToInt(rtTcpWriteStr(cw, "ok3!", 4i32)) == 4, "10e sub2 write");
+        let (rdRec, _) = waitAny([fiberToTask(fRec)], 1, 3000);
+        assertTrue(listLen(rdRec) == 1 && fiberAwait(fRec), "10e sub2 recovered read must receive data without closing");
+        let _ = rtTcpClose(sw);
+        let _ = rtTcpClose(cw);
+        ()
+    }
 }
 
 def main(): Void = {
