@@ -547,6 +547,9 @@ static int32_t sdr_win_submit_entry_locked(sdr_poll_slot_t *slot, uint32_t idx)
     int32_t rc = sdr_win_prepare_op_locked(idx, e, next_op_gen, &prep);
     if (rc != SDR_IO_OK) {
         if (rc == SDR_IO_CLOSED) {
+            if (e->src_kind == SDR_POLL_SRC_NET_HANDLE && sdr_net_win_is_open(e->raw_handle)) {
+                return SDR_IO_ERR_GENERIC;
+            }
             sdr_win_cancel_entry_op_locked(slot, e);
             if (e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
                 sdr_net_win_unbind_poller(e->raw_handle, sdr_handle_encode(slot->idx, slot->gen));
@@ -567,6 +570,11 @@ static int32_t sdr_win_submit_entry_locked(sdr_poll_slot_t *slot, uint32_t idx)
     rc = sdr_win_commit_prepared_op_locked(slot, &prep, &new_op);
     if (rc != SDR_IO_OK) {
         if (rc == SDR_IO_CLOSED) {
+            /* Authoritative socket table check: if the managed handle is still open,
+             * report registration loss instead of silently dropping the entry. */
+            if (e->src_kind == SDR_POLL_SRC_NET_HANDLE && sdr_net_win_is_open(e->raw_handle)) {
+                return SDR_IO_ERR_GENERIC;
+            }
             if (e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
                 sdr_net_win_unbind_poller(e->raw_handle, sdr_handle_encode(slot->idx, slot->gen));
             }
@@ -1029,6 +1037,7 @@ int32_t sdr_poll_remove(int64_t handle, int32_t src_kind, int64_t raw_handle)
     }
     e->active = 0;
     e->gen++;
+    e->needs_rearm = 0;
     ReleaseSRWLockExclusive(&slot->state_mu);
     sdr_slot_release(slot);
     return SDR_IO_OK;
@@ -1036,13 +1045,14 @@ int32_t sdr_poll_remove(int64_t handle, int32_t src_kind, int64_t raw_handle)
 
 static volatile LONG _sdr_win_test_fail_rearm_count = 0;
 static volatile LONG64 _sdr_win_test_fail_rearm_handle = 0;
+static volatile LONG _sdr_win_test_full_batch_defers = 0;
 
-static int sdr_win_test_consume_fail_rearm(int64_t raw_handle)
+static int sdr_win_test_consume_fail_rearm(int64_t raw_handle, int64_t token)
 {
     LONG cur = InterlockedCompareExchange(&_sdr_win_test_fail_rearm_count, 0, 0);
     if (cur <= 0) return 0;
     LONG64 target = InterlockedCompareExchange64(&_sdr_win_test_fail_rearm_handle, 0, 0);
-    if (target != 0 && target != raw_handle) return 0;
+    if (target != 0 && target != raw_handle && target != token) return 0;
     while (cur > 0) {
         LONG prev = InterlockedCompareExchange(&_sdr_win_test_fail_rearm_count, cur - 1, cur);
         if (prev == cur) return 1;
@@ -1077,7 +1087,11 @@ static void sdr_win_rearm_report_err_locked(
         e->gen++;
         e->needs_rearm = 0;
     } else {
+        /* Batch is full: preserve `needs_rearm = 1` independently of `armed` so the
+         * next scan retries replacement (or emits `REG_LOST` if failure persists) even
+         * when an older reduced-mask AFD request is still armed. */
         e->needs_rearm = 1;
+        InterlockedIncrement(&_sdr_win_test_full_batch_defers);
     }
 }
 
@@ -1138,12 +1152,12 @@ static void sdr_win_rearm_pending_locked(
                 e->seen_write_wb_seq = wseq;
                 changed = 1;
             }
-            if (changed || (e->needs_rearm && !e->armed)) {
-                int32_t rc = sdr_win_test_consume_fail_rearm(e->raw_handle)
+            if (changed || e->needs_rearm) {
+                int32_t rc = sdr_win_test_consume_fail_rearm(e->raw_handle, e->token)
                     ? SDR_IO_ERR_GENERIC
                     : sdr_win_submit_entry_locked(slot, i);
                 sdr_win_rearm_report_err_locked(slot, e, rc, out, max_events, out_count);
-                if (e->active && e->needs_rearm && !e->armed && out_deferred_rearm != NULL) {
+                if (e->active && e->needs_rearm && out_deferred_rearm != NULL) {
                     *out_deferred_rearm = 1;
                 }
             }
@@ -2974,6 +2988,16 @@ int32_t sdr_poll_win_test_arm_rearm_fail(int64_t raw_handle, int32_t count)
 #else
     (void)raw_handle;
     (void)count;
+    return 0;
+#endif
+}
+
+/* Windows-only counter of full-batch deferred rearm errors for deterministic regression assertions. */
+int32_t sdr_poll_win_test_full_batch_defer_count(void)
+{
+#if defined(_WIN32)
+    return (int32_t)InterlockedCompareExchange(&_sdr_win_test_full_batch_defers, 0, 0);
+#else
     return 0;
 #endif
 }
