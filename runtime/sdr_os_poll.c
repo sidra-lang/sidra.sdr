@@ -222,6 +222,7 @@ typedef struct {
     uint32_t refs;
     int in_use;
     volatile LONG closed;
+    int ownership_released;
     int woken;
     int nudge_pending;
     uint32_t iocp_waiters;
@@ -280,7 +281,7 @@ static int sdr_slot_destroy_resources(sdr_poll_slot_t *slot)
     if (slot->entries != NULL) {
         for (uint32_t i = 0; i < slot->entries_cap; i++) {
             if (slot->entries[i].active && slot->entries[i].src_kind == SDR_POLL_SRC_NET_HANDLE) {
-                sdr_net_win_unbind_poller((int32_t)slot->entries[i].raw_handle, self_handle);
+                sdr_net_win_unbind_poller(slot->entries[i].raw_handle, self_handle);
             }
         }
     }
@@ -362,6 +363,7 @@ static void sdr_slot_release(sdr_poll_slot_t *slot)
             slot->gen = (slot->gen >= 0x3FFFFFFFFFFFULL) ? 1ULL : (slot->gen + 1ULL);
             slot->in_use = 0;
             InterlockedExchange(&slot->closed, 0);
+            slot->ownership_released = 0;
             slot->woken = 0;
             slot->nudge_pending = 0;
             slot->iocp_waiters = 0u;
@@ -683,6 +685,7 @@ int64_t sdr_poll_create(void)
                 if (chosen->gen == 0u) chosen->gen = 1u;
                 chosen->in_use = 1;
                 InterlockedExchange(&chosen->closed, 0);
+                chosen->ownership_released = 0;
                 chosen->woken = 0;
                 chosen->nudge_pending = 0;
                 chosen->iocp_waiters = 0u;
@@ -735,39 +738,52 @@ void sdr_poll_close(int64_t handle)
     if (slot == NULL) return;
 
     int marked_closed = 0;
+    int pinned_temp = 0;
     AcquireSRWLockExclusive(&slot->wake_mu);
-    if (slot->in_use && !slot->closed && slot->gen == gen) {
-        InterlockedExchange(&slot->closed, 1);
-        marked_closed = 1;
-        /* Wake all concurrent waiters (refs > 1 means active waiters beyond owner ref) */
-        if (slot->iocp != NULL && slot->refs > 1u) {
-            for (uint32_t k = 1u; k < slot->refs; k++) {
-                sdr_win_close_broadcast_locked(slot);
+    if (slot->in_use && slot->gen == gen) {
+        if (!slot->closed) {
+            InterlockedExchange(&slot->closed, 1);
+            marked_closed = 1;
+            /* Wake all concurrent waiters (refs > 1 means active waiters beyond owner ref) */
+            if (slot->iocp != NULL && slot->refs > 1u) {
+                for (uint32_t k = 1u; k < slot->refs; k++) {
+                    sdr_win_close_broadcast_locked(slot);
+                }
             }
+        } else if (!slot->ownership_released && slot->refs > 0u) {
+            /* Another thread initiated close but has not yet finished unbinding sockets under
+             * state_mu: pin slot temporarily and synchronize on state_mu before returning. */
+            slot->refs++;
+            pinned_temp = 1;
         }
     }
     ReleaseSRWLockExclusive(&slot->wake_mu);
-    if (!marked_closed) return;
+    if (!marked_closed && !pinned_temp) return;
 
-    /* Owner ref still pins `slot` alive here: immediately cancel active AFD polls and release
-     * socket ownership so sockets can be migrated to another Poller right after pollerClose. */
+    /* Owner or temporary ref pins `slot` alive here: ensure all active AFD polls are cancelled
+     * and socket ownership is fully released before ANY concurrent pollerClose returns. */
     AcquireSRWLockExclusive(&slot->state_mu);
-    if (slot->entries != NULL) {
-        for (uint32_t i = 0; i < slot->entries_cap; i++) {
-            sdr_win_entry_t *e = &slot->entries[i];
-            if (!e->active) continue;
-            sdr_win_cancel_entry_op_locked(slot, e);
-            if (e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
-                sdr_net_win_unbind_poller(e->raw_handle, handle);
+    if (!slot->ownership_released) {
+        if (slot->entries != NULL) {
+            for (uint32_t i = 0; i < slot->entries_cap; i++) {
+                sdr_win_entry_t *e = &slot->entries[i];
+                if (!e->active) continue;
+                sdr_win_cancel_entry_op_locked(slot, e);
+                if (e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
+                    sdr_net_win_unbind_poller(e->raw_handle, handle);
+                }
+                e->active = 0;
+                e->gen++;
+                e->needs_rearm = 0;
             }
-            e->active = 0;
-            e->gen++;
-            e->needs_rearm = 0;
         }
+        AcquireSRWLockExclusive(&slot->wake_mu);
+        slot->ownership_released = 1;
+        ReleaseSRWLockExclusive(&slot->wake_mu);
     }
     ReleaseSRWLockExclusive(&slot->state_mu);
 
-    /* Drop the owner reference (destroys resources and retires slot once all waiters exit) */
+    /* Drop owner ref (or temporary ref); destroys IOCP/AFD once all waiters exit */
     sdr_slot_release(slot);
 }
 
@@ -1535,6 +1551,7 @@ typedef struct {
     uint32_t refs;
     int in_use;
     int closed;
+    int ownership_released;
     int woken;
 
     int os_fd;
@@ -1647,6 +1664,7 @@ static void sdr_slot_release(sdr_poll_slot_t *slot)
         slot->gen = (slot->gen >= 0x3FFFFFFFFFFFULL) ? 1ULL : (slot->gen + 1ULL);
         slot->in_use = 0;
         __atomic_store_n(&slot->closed, 0, __ATOMIC_RELEASE);
+        slot->ownership_released = 0;
         slot->woken = 0;
         pthread_mutex_unlock(&slot->wake_mu);
     }
@@ -1829,6 +1847,7 @@ int64_t sdr_poll_create(void)
                 if (chosen->gen == 0u) chosen->gen = 1u;
                 chosen->in_use = 1;
                 __atomic_store_n(&chosen->closed, 0, __ATOMIC_RELEASE);
+                chosen->ownership_released = 0;
                 chosen->woken = 0;
                 chosen->refs = 1u;
                 chosen->os_fd = os_fd;
@@ -1888,30 +1907,41 @@ void sdr_poll_close(int64_t handle)
     if (slot == NULL) return;
 
     int marked_closed = 0;
+    int pinned_temp = 0;
     pthread_mutex_lock(&slot->wake_mu);
-    if (slot->in_use && !slot->closed && slot->gen == gen) {
-        __atomic_store_n(&slot->closed, 1, __ATOMIC_RELEASE);
-        marked_closed = 1;
-        if (slot->refs > 1u && slot->os_fd >= 0) {
-            sdr_close_broadcast_locked(slot);
+    if (slot->in_use && slot->gen == gen) {
+        if (!slot->closed) {
+            __atomic_store_n(&slot->closed, 1, __ATOMIC_RELEASE);
+            marked_closed = 1;
+            if (slot->refs > 1u && slot->os_fd >= 0) {
+                sdr_close_broadcast_locked(slot);
+            }
+        } else if (!slot->ownership_released && slot->refs > 0u) {
+            slot->refs++;
+            pinned_temp = 1;
         }
     }
     pthread_mutex_unlock(&slot->wake_mu);
-    if (!marked_closed) return;
+    if (!marked_closed && !pinned_temp) return;
 
-    /* Owner ref still pins `slot` alive here: serialize with in-flight register/modify/remove
-     * under state_mu and retire all active entries before dropping the owner reference. */
+    /* Owner or temporary ref pins `slot` alive here: serialize with in-flight register/modify/remove
+     * under state_mu and retire all active entries before ANY concurrent pollerClose returns. */
     pthread_mutex_lock(&slot->state_mu);
-    if (slot->entries != NULL) {
-        for (int i = 0; i < slot->entries_cap; i++) {
-            if (slot->entries[i].active) {
-                sdr_posix_retire_entry_locked(&slot->entries[i]);
+    if (!slot->ownership_released) {
+        if (slot->entries != NULL) {
+            for (int i = 0; i < slot->entries_cap; i++) {
+                if (slot->entries[i].active) {
+                    sdr_posix_retire_entry_locked(&slot->entries[i]);
+                }
             }
         }
+        pthread_mutex_lock(&slot->wake_mu);
+        slot->ownership_released = 1;
+        pthread_mutex_unlock(&slot->wake_mu);
     }
     pthread_mutex_unlock(&slot->state_mu);
 
-    /* Drop owner ref (destroys os_fd/entries once all waiters exit, else re-broadcasts close) */
+    /* Drop owner ref (or temporary ref); destroys os_fd/entries once all waiters exit */
     sdr_slot_release(slot);
 }
 

@@ -1867,6 +1867,209 @@ def testRepeatedOneshotCloseWithoutRemove(): Void = {
     tcpCloseListener(listener)
 }
 
+def testConcurrentWritersAfterBackpressure(): Void = {
+    // Round 4 Blocker #1 regression: TWO concurrent blocking writers hit backpressure
+    // (WSAEWOULDBLOCK on Windows) on the same stream; a single peer drain making room for
+    // both small writes must wake BOTH writers without stranding Writer 2.
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "conc writers listen");
+    let port = tcpLocalPort(listener);
+    let round = cell 0;
+    while (@round < 6) {
+        let client = unwrapOk(tcpConnect("127.0.0.1", port), "conc writers connect");
+        let server = unwrapOk(tcpAccept(listener), "conc writers accept");
+
+        // Fill client send buffer until WouldBlock using non-blocking tcpTryWriteBytes
+        let fill = bytesZeroed(65536);
+        let preSent = cell 0;
+        let hitWb = cell false;
+        let iters = cell 0;
+        while (!@hitWb && @iters < 512) {
+            match tcpTryWriteBytes(client, fill, 65536) {
+                Ready(n) -> preSent <- @preSent + n,
+                WouldBlock -> hitWb <- true,
+                IoErr(e) -> panic("conc writers prefill err: " + ioErrorToString(e)),
+            };
+            iters <- @iters + 1
+        };
+        assert(@hitWb);
+
+        let entered = atomicNew(0);
+        let done = atomicNew(0);
+        let tripped = atomicNew(0);
+
+        let spawnWriter = (tag: String) -> spawn(() -> {
+            let payload = bytesFromString(tag);
+            let _ = atomicAdd(entered, 1);
+            match tcpWriteBytes(client, payload, 16) {
+                Ok(()) -> 1,
+                Err(_) -> 0,
+            }
+        });
+
+        let w1 = spawnWriter("WRITER_ONE_00001");
+        let w2 = spawnWriter("WRITER_TWO_00002");
+
+        let watchdog = spawn(() -> {
+            let dl = monotonicMs() + 4000;
+            while (atomicLoad(done) == 0 && monotonicMs() < dl) { sleepMs(5) };
+            if (atomicLoad(done) == 0) {
+                atomicStore(tripped, 1);
+                tcpClose(client);
+                tcpClose(server)
+            } else ();
+            ()
+        });
+
+        while (atomicLoad(entered) < 2) { sleepMs(1) };
+        sleepMs(30);
+
+        // Drain from server: first large read frees >= 64KiB so both 16-byte writers can succeed
+        let expectedTotal = @preSent + 32;
+        let rbuf = bytesZeroed(65536);
+        let totalRead = cell 0;
+        let rdl = monotonicMs() + 4000;
+        while (@totalRead < expectedTotal && atomicLoad(tripped) == 0 && monotonicMs() < rdl) {
+            match tcpTryReadBytes(server, rbuf, 65536) {
+                Ready(n) -> if (n > 0) totalRead <- @totalRead + n else break,
+                WouldBlock -> sleepMs(1),
+                IoErr(_) -> break,
+            }
+        };
+
+        let wroteOk = await(w1) + await(w2);
+        atomicStore(done, 1);
+        let _ = await(watchdog);
+
+        assert(atomicLoad(tripped) == 0);
+        assert(wroteOk == 2);
+        assert(@totalRead == expectedTotal);
+
+        tcpClose(client);
+        tcpClose(server);
+        round <- @round + 1
+    };
+    tcpCloseListener(listener)
+}
+
+def testConcurrentPollerCloseAndImmediateMigration(): Void = {
+    // Round 4 Blocker #2 regression: TWO concurrent callers race on pollerClose(p1) while
+    // p1 owns multiple sockets; NEITHER caller may return before socket ownership is released,
+    // so immediate migration of the socket to p2 right after EITHER closer returns must succeed.
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "conc close mig listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+
+    // Extra open listeners to make p1's state_mu unbind sweep non-trivial
+    let d0 = unwrapOk(tcpListen("127.0.0.1", 0), "conc close d0");
+    let d1 = unwrapOk(tcpListen("127.0.0.1", 0), "conc close d1");
+    let d2 = unwrapOk(tcpListen("127.0.0.1", 0), "conc close d2");
+    let d3 = unwrapOk(tcpListen("127.0.0.1", 0), "conc close d3");
+
+    let round = cell 0;
+    while (@round < 20) {
+        let p1 = unwrapIo(pollerNew(), "conc close p1");
+        let _ = unwrapIo(pollerRegister(p1, d0, PollToken(10), interestRead()), "conc close reg d0");
+        let _ = unwrapIo(pollerRegister(p1, d1, PollToken(11), interestRead()), "conc close reg d1");
+        let _ = unwrapIo(pollerRegister(p1, d2, PollToken(12), interestRead()), "conc close reg d2");
+        let _ = unwrapIo(pollerRegister(p1, d3, PollToken(13), interestRead()), "conc close reg d3");
+        let _ = unwrapIo(pollerRegister(p1, server, PollToken(14), interestRead()), "conc close reg server");
+
+        let go = atomicNew(0);
+        let c1 = spawn(() -> {
+            while (atomicLoad(go) == 0) { () };
+            pollerClose(p1);
+            1
+        });
+        let c2 = spawn(() -> {
+            let localScratch = bytesZeroed(32);
+            while (atomicLoad(go) == 0) { () };
+            pollerClose(p1);
+            // Immediately migrate server to p2 right after c2's pollerClose returns!
+            let p2 = unwrapIo(pollerNew(), "conc close p2");
+            let ev2 = pollEventsNew(4);
+            let _ = unwrapIo(pollerRegister(p2, server, PollToken(24), interestRead()), "conc close migrate p2");
+            writeAllNonBlocking(client, bytesFromString("c"));
+            let n2 = unwrapIo(pollWait(p2, ev2, AfterMs(2000)), "conc close wait p2");
+            assert(n2 == 1 && pollEventAt(ev2, 0).token == PollToken(24) && pollEventAt(ev2, 0).readable);
+            let got = bytesToString(readExactNonBlocking(server, 1, localScratch));
+            assert(got == "c");
+            let _ = drainToWouldBlock(server, localScratch);
+            let _ = unwrapIo(pollerRemove(p2, server), "conc close rem p2");
+            pollerClose(p2);
+            1
+        });
+
+        atomicStore(go, 1);
+        let okCount = await(c1) + await(c2);
+        assert(okCount == 2);
+        round <- @round + 1
+    };
+
+    tcpCloseListener(d0);
+    tcpCloseListener(d1);
+    tcpCloseListener(d2);
+    tcpCloseListener(d3);
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testHighGenerationManagedHandleAboveInt32Max(): Void = {
+    // Round 4 Cleanup #3 regression: advance slot 0 generation past 2048 so its 62-bit managed
+    // handle `(gen << 20) | 0` strictly exceeds INT32_MAX (2,147,483,647), then verify register,
+    // pollWait, accept, pollerClose unbind (no 32-bit truncation), and migration to a second Poller.
+    let i = cell 0;
+    while (@i < 2060) {
+        let tmp = unwrapOk(tcpListen("127.0.0.1", 0), "hi-gen cycle listen");
+        tcpCloseListener(tmp);
+        i <- @i + 1
+    };
+
+    let hiL = unwrapOk(tcpListen("127.0.0.1", 0), "hi-gen final listen");
+    let hiPort = tcpLocalPort(hiL);
+    assert(hiPort > 0);
+
+    let p1 = unwrapIo(pollerNew(), "hi-gen p1");
+    let ev1 = pollEventsNew(4);
+    let _ = unwrapIo(pollerRegister(p1, hiL, PollToken(64001), interestRead()), "hi-gen reg p1");
+
+    let hiC = unwrapOk(tcpConnect("127.0.0.1", hiPort), "hi-gen connect");
+    let n1 = unwrapIo(pollWait(p1, ev1, AfterMs(2000)), "hi-gen wait accept");
+    assert(n1 == 1 && pollEventAt(ev1, 0).token == PollToken(64001) && pollEventAt(ev1, 0).readable);
+    let hiS = match tcpTryAccept(hiL) {
+        Ready(s) -> s,
+        _ -> panic("expected Ready(stream) from high-generation listener"),
+    };
+    let _ = unwrapIo(tcpSetNonBlocking(hiC, true), "hi-gen setNB hiC");
+    let _ = unwrapIo(pollerRegister(p1, hiS, PollToken(64002), interestRead()), "hi-gen reg hiS");
+    writeAllNonBlocking(hiC, bytesFromString("hi64"));
+    let n2 = unwrapIo(pollWait(p1, ev1, AfterMs(2000)), "hi-gen wait stream");
+    assert(n2 == 1 && pollEventAt(ev1, 0).token == PollToken(64002) && pollEventAt(ev1, 0).readable);
+    let scratch = bytesZeroed(16);
+    let got = bytesToString(readExactNonBlocking(hiS, 4, scratch));
+    assert(got == "hi64");
+    let _ = drainToWouldBlock(hiS, scratch);
+
+    // Close p1 WITHOUT pollerRemove: must unbind full 62-bit handles cleanly (no int32 truncation)
+    pollerClose(p1);
+
+    // Re-registering hiL and hiS on a brand-new Poller p2 must succeed on Windows AFD & POSIX!
+    let p2 = unwrapIo(pollerNew(), "hi-gen p2");
+    let ev2 = pollEventsNew(4);
+    let _ = unwrapIo(pollerRegister(p2, hiL, PollToken(64003), interestRead()), "hi-gen migrate hiL");
+    let _ = unwrapIo(pollerRegister(p2, hiS, PollToken(64004), interestRead()), "hi-gen migrate hiS");
+    writeAllNonBlocking(hiC, bytesFromString("ok"));
+    let n3 = unwrapIo(pollWait(p2, ev2, AfterMs(2000)), "hi-gen wait p2");
+    assert(n3 == 1 && pollEventAt(ev2, 0).token == PollToken(64004) && pollEventAt(ev2, 0).readable);
+
+    let _ = unwrapIo(pollerRemove(p2, hiS), "hi-gen rem hiS");
+    let _ = unwrapIo(pollerRemove(p2, hiL), "hi-gen rem hiL");
+    pollerClose(p2);
+    tcpClose(hiS);
+    tcpClose(hiC);
+    tcpCloseListener(hiL)
+}
+
 def testPollEventsCapacityBounds(): Void = {
     let maxCap = pollEventsMaxCap();
     assert(maxCap == 65536);
@@ -1907,6 +2110,9 @@ def main(): Void = {
     testConcurrentReadersPeerEof();
     testConcurrentLevelWaitersNoStall();
     testRepeatedOneshotCloseWithoutRemove();
+    testConcurrentWritersAfterBackpressure();
+    testConcurrentPollerCloseAndImmediateMigration();
+    testHighGenerationManagedHandleAboveInt32Max();
     testPollEventsCapacityBounds();
     testMulticoreStwGcDuringPollWait();
     testEdgeEchoReactorStress(64);

@@ -41,6 +41,8 @@ typedef struct {
     int32_t write_timeout_ms;
     int64_t read_wb_seq;
     int64_t write_wb_seq;
+    uint32_t write_waiters;
+    uint64_t write_ready_seq;
     int64_t owner_poller_handle;
 } sdr_win_sock_slot_t;
 
@@ -141,6 +143,8 @@ static int64_t sdr_sock_alloc_fd_full(SOCKET s, WSAEVENT close_ev, WSAEVENT acce
         chosen->write_timeout_ms = 0;
         chosen->read_wb_seq = 0;
         chosen->write_wb_seq = 0;
+        chosen->write_waiters = 0u;
+        chosen->write_ready_seq = 0ULL;
         chosen->owner_poller_handle = 0;
         tok = sdr_net_tok_make(chosen->idx, chosen->gen);
     }
@@ -205,6 +209,8 @@ static int32_t sdr_sock_release(int64_t tok)
             slot->read_wake_ev = WSA_INVALID_EVENT;
             slot->write_wake_ev = WSA_INVALID_EVENT;
             slot->peer_eof = 0;
+            slot->write_waiters = 0u;
+            slot->write_ready_seq = 0ULL;
             slot->owner_poller_handle = 0;
             slot->in_use = 0;
             slot->closing = 0;
@@ -336,6 +342,36 @@ static void sdr_win_note_peer_eof(int64_t tok)
     ReleaseSRWLockExclusive(&g_win_tab_mu);
 }
 
+static int sdr_win_sock_begin_write_attempt(int64_t tok, uint64_t *out_wseq)
+{
+    int open = 0;
+    uint64_t wseq = 0ULL;
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
+    if (slot != NULL) {
+        open = 1;
+        wseq = slot->write_ready_seq;
+    }
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
+    if (out_wseq != NULL) *out_wseq = wseq;
+    return open;
+}
+
+static void sdr_win_note_write_progress(int64_t tok)
+{
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
+    if (slot != NULL) {
+        slot->write_ready_seq++;
+        if (slot->write_waiters > 0u
+            && slot->write_wake_ev != WSA_INVALID_EVENT
+            && slot->write_wake_ev != NULL) {
+            (void)WSASetEvent(slot->write_wake_ev);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
+}
+
 static int sdr_win_sock_is_closing(int64_t tok)
 {
     int closing = 1;
@@ -441,7 +477,14 @@ static int sdr_win_ensure_stream_events(
     return ok;
 }
 
-static int sdr_win_wait_ready(int64_t tok, SOCKET s, int is_write, ULONGLONG deadline, int has_deadline)
+static int sdr_win_wait_ready(
+    int64_t tok,
+    SOCKET s,
+    int is_write,
+    ULONGLONG deadline,
+    int has_deadline,
+    uint64_t pre_wseq
+)
 {
     WSAEVENT close_ev = WSA_INVALID_EVENT;
     WSAEVENT io_ev = WSA_INVALID_EVENT;
@@ -466,6 +509,7 @@ static int sdr_win_wait_ready(int64_t tok, SOCKET s, int is_write, ULONGLONG dea
 
         int ready_now = 0;
         int failed = 0;
+        int registered_writer = 0;
         AcquireSRWLockExclusive(&g_win_tab_mu);
         sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
         if (slot == NULL) {
@@ -474,6 +518,10 @@ static int sdr_win_wait_ready(int64_t tok, SOCKET s, int is_write, ULONGLONG dea
             /* Sticky peer EOF: keep read_ev permanently signaled so ALL concurrent readers wake
              * and observe EOF (0) from recv() even though Winsock only delivers FD_CLOSE once. */
             (void)WSASetEvent(read_ev);
+            ready_now = 1;
+        } else if (is_write && slot->write_ready_seq != pre_wseq) {
+            /* Write readiness (FD_WRITE or another writer's successful send) occurred after
+             * our send() snapshot: retry send() immediately so Winsock FD_WRITE is never lost. */
             ready_now = 1;
         } else if (WaitForSingleObject(my_ev, 0) == WAIT_OBJECT_0) {
             (void)WSAResetEvent(my_ev);
@@ -486,6 +534,12 @@ static int sdr_win_wait_ready(int64_t tok, SOCKET s, int is_write, ULONGLONG dea
                     slot->peer_eof = 1;
                     (void)WSASetEvent(read_ev);
                 }
+                if ((ne.lNetworkEvents & (FD_WRITE | FD_CONNECT | FD_CLOSE)) != 0) {
+                    slot->write_ready_seq++;
+                    if (slot->write_waiters > 0u) {
+                        (void)WSASetEvent(write_ev);
+                    }
+                }
                 if ((ne.lNetworkEvents & peer_mask) != 0) {
                     (void)WSASetEvent(peer_ev);
                 }
@@ -496,6 +550,11 @@ static int sdr_win_wait_ready(int64_t tok, SOCKET s, int is_write, ULONGLONG dea
                 failed = 1;
             }
         }
+        if (!failed && !ready_now && is_write) {
+            /* Publish waiting-writer intent under g_win_tab_mu BEFORE sleeping */
+            slot->write_waiters++;
+            registered_writer = 1;
+        }
         ReleaseSRWLockExclusive(&g_win_tab_mu);
         if (failed) return -1;
         if (ready_now) return 1;
@@ -503,7 +562,15 @@ static int sdr_win_wait_ready(int64_t tok, SOCKET s, int is_write, ULONGLONG dea
         DWORD wait_ms = WSA_INFINITE;
         if (has_deadline) {
             ULONGLONG now = GetTickCount64();
-            if (now >= deadline) return 0;
+            if (now >= deadline) {
+                if (registered_writer) {
+                    AcquireSRWLockExclusive(&g_win_tab_mu);
+                    sdr_win_sock_slot_t *s2 = sdr_win_lookup_locked(tok, 0);
+                    if (s2 != NULL && s2->write_waiters > 0u) s2->write_waiters--;
+                    ReleaseSRWLockExclusive(&g_win_tab_mu);
+                }
+                return 0;
+            }
             ULONGLONG rem = deadline - now;
             wait_ms = (rem > (ULONGLONG)0x7FFFFFFFu) ? (DWORD)0x7FFFFFFFu : (DWORD)rem;
         }
@@ -513,9 +580,17 @@ static int sdr_win_wait_ready(int64_t tok, SOCKET s, int is_write, ULONGLONG dea
         evs[1] = io_ev;
         evs[2] = my_ev;
         DWORD w = WSAWaitForMultipleEvents(3, evs, FALSE, wait_ms, FALSE);
+
+        if (registered_writer) {
+            AcquireSRWLockExclusive(&g_win_tab_mu);
+            sdr_win_sock_slot_t *s2 = sdr_win_lookup_locked(tok, 0);
+            if (s2 != NULL && s2->write_waiters > 0u) s2->write_waiters--;
+            ReleaseSRWLockExclusive(&g_win_tab_mu);
+        }
+
         if (w == WSA_WAIT_EVENT_0) return -1;          /* close_ev signaled */
         if (w == WSA_WAIT_EVENT_0 + 1) continue;       /* io_ev signaled: re-enumerate under lock */
-        if (w == WSA_WAIT_EVENT_0 + 2) continue;       /* peer relayed my_ev or sticky peer EOF */
+        if (w == WSA_WAIT_EVENT_0 + 2) continue;       /* peer relayed my_ev, writer handoff, or sticky EOF */
         if (w == WSA_WAIT_TIMEOUT) return 0;
         return -1;
     }
@@ -727,7 +802,7 @@ static int32_t sdr_net_tcp_recv_flags(int64_t fd, void *buf, int32_t cap, int fl
         if (err == WSAEINTR) continue;
         if (err == WSAEWOULDBLOCK) {
             if (user_nb || sdr_win_sock_is_closing(fd)) break;
-            int w = sdr_win_wait_ready(fd, s, 0, deadline, has_deadline);
+            int w = sdr_win_wait_ready(fd, s, 0, deadline, has_deadline, 0ULL);
             if (w > 0) continue;
             break;
         }
@@ -758,14 +833,19 @@ int32_t sdr_net_tcp_write(int64_t fd, const void *buf, int32_t len)
     ULONGLONG deadline = has_deadline ? (GetTickCount64() + (ULONGLONG)tms) : 0ULL;
     int32_t out = -1;
     for (;;) {
-        if (sdr_win_sock_is_closing(fd)) break;
+        uint64_t pre_wseq = 0ULL;
+        if (!sdr_win_sock_begin_write_attempt(fd, &pre_wseq)) break;
         int n = send(s, (const char *)buf, len, 0);
-        if (n >= 0) { out = (int32_t)n; break; }
+        if (n >= 0) {
+            if (n > 0) sdr_win_note_write_progress(fd);
+            out = (int32_t)n;
+            break;
+        }
         int err = WSAGetLastError();
         if (err == WSAEINTR) continue;
         if (err == WSAEWOULDBLOCK) {
             if (user_nb || sdr_win_sock_is_closing(fd)) break;
-            int w = sdr_win_wait_ready(fd, s, 1, deadline, has_deadline);
+            int w = sdr_win_wait_ready(fd, s, 1, deadline, has_deadline, pre_wseq);
             if (w > 0) continue;
             break;
         }
@@ -944,7 +1024,11 @@ int32_t sdr_net_tcp_try_write(int64_t fd, const void *buf, int32_t len)
     int32_t out = SDR_IO_ERR_GENERIC;
     for (;;) {
         int n = send(s, (const char *)buf, len, 0);
-        if (n >= 0) { out = (int32_t)n; break; }
+        if (n >= 0) {
+            if (n > 0) sdr_win_note_write_progress(fd);
+            out = (int32_t)n;
+            break;
+        }
         int err = WSAGetLastError();
         if (err == WSAEINTR) continue;
         if (err == WSAEWOULDBLOCK) {
