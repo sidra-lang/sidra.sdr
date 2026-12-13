@@ -34706,6 +34706,169 @@ int main(void) {
 CEOF
 "$CC" -O2 -Wall -Wextra -Iruntime/include "$T122_DIR/kq_partial_add_test.c" "$SIDRA_RUNTIME" -pthread -o "$T122_DIR/kq_partial_add_test"
 assert_eq "kq_partial_add" "KQ_PARTIAL_ADD_OK" "$("$T122_DIR/kq_partial_add_test")"
+
+cat > "$T122_DIR/kq_mixed_rollback_test.c" << 'CEOF'
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/event.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static int g_target_fd = -1;
+static atomic_int g_pause_on_wait = 0;
+static atomic_int g_waiter_dequeued = 0;
+static atomic_int g_allow_waiter_resume = 0;
+static atomic_int g_fail_modify_add = 0;
+
+static int test_kevent_hook(
+    int kq,
+    const struct kevent *changelist,
+    int nchanges,
+    struct kevent *eventlist,
+    int nevents,
+    const struct timespec *timeout
+)
+{
+    if (atomic_load(&g_fail_modify_add) && nchanges > 0 && changelist != NULL && eventlist != NULL) {
+        atomic_store(&g_fail_modify_add, 0);
+        int del_n = 0;
+        struct kevent del_ch[4];
+        struct kevent del_rec[4];
+        for (int i = 0; i < nchanges; i++) {
+            if ((changelist[i].flags & EV_DELETE) != 0u && del_n < 4) {
+                del_ch[del_n++] = changelist[i];
+            }
+        }
+        int dr = (del_n > 0) ? kevent(kq, del_ch, del_n, del_rec, del_n, NULL) : 0;
+        assert(dr == del_n);
+        int di = 0;
+        for (int i = 0; i < nchanges && i < nevents; i++) {
+            if ((changelist[i].flags & EV_DELETE) != 0u) {
+                eventlist[i] = del_rec[di++];
+            } else {
+                eventlist[i] = changelist[i];
+                eventlist[i].flags = EV_ERROR;
+                eventlist[i].data = ENOMEM;
+            }
+        }
+        return nchanges;
+    }
+
+    int r = kevent(kq, changelist, nchanges, eventlist, nevents, timeout);
+    if (atomic_load(&g_pause_on_wait) && nchanges == 0 && r > 0 && eventlist != NULL) {
+        for (int i = 0; i < r; i++) {
+            if ((int)eventlist[i].ident == g_target_fd && eventlist[i].filter == EVFILT_READ) {
+                atomic_store(&g_pause_on_wait, 0);
+                atomic_store(&g_waiter_dequeued, 1);
+                while (!atomic_load(&g_allow_waiter_resume)) {
+                    usleep(500);
+                }
+                break;
+            }
+        }
+    }
+    return r;
+}
+
+#define kevent(...) test_kevent_hook(__VA_ARGS__)
+#include "sdr_os_poll.c"
+#undef kevent
+
+typedef struct {
+    int64_t poller;
+    int32_t n;
+    sdr_poll_event_t ev;
+} mixed_waiter_t;
+
+static void *mixed_waiter_fn(void *arg)
+{
+    mixed_waiter_t *w = (mixed_waiter_t *)arg;
+    sdr_poll_event_t evs[4];
+    w->n = sdr_poll_wait(w->poller, evs, 4, 2000);
+    if (w->n > 0) w->ev = evs[0];
+    return NULL;
+}
+
+int main(void)
+{
+    int sv[2] = { -1, -1 };
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    assert(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0);
+    assert(fcntl(sv[1], F_SETFL, O_NONBLOCK) == 0);
+
+    /* Fill sv[0] send buffer so EVFILT_WRITE is NOT immediately ready */
+    char fill[4096];
+    memset(fill, 'A', sizeof(fill));
+    while (write(sv[0], fill, sizeof(fill)) > 0) { }
+    assert(errno == EAGAIN || errno == EWOULDBLOCK);
+
+    /* Make sv[0] readable so ONLY EVFILT_READ fires in kevent() */
+    assert(write(sv[1], "x", 1) == 1);
+
+    int64_t p = sdr_poll_create();
+    assert(p > 0);
+    g_target_fd = sv[0];
+
+    /* Register bidirectional Oneshot (READ | WRITE) under token 401 */
+    assert(sdr_poll_register(
+        p, SDR_POLL_SRC_RAW_FD, sv[0], 401,
+        SDR_POLL_INT_READ | SDR_POLL_INT_WRITE, SDR_POLL_MODE_ONESHOT
+    ) == SDR_IO_OK);
+
+    /* Waiter dequeues EVFILT_READ (kernel auto-deletes READ; WRITE stays armed) and pauses before state_mu */
+    atomic_store(&g_pause_on_wait, 1);
+    mixed_waiter_t w;
+    memset(&w, 0, sizeof(w));
+    w.poller = p;
+    pthread_t th;
+    assert(pthread_create(&th, NULL, mixed_waiter_fn, &w) == 0);
+    while (!atomic_load(&g_waiter_dequeued)) {
+        usleep(500);
+    }
+
+    /* Modify triggers real EV_DELETE(READ)->ENOENT, real EV_DELETE(WRITE)->0, then failed EV_ADD */
+    atomic_store(&g_fail_modify_add, 1);
+    int32_t mrc = sdr_poll_modify(
+        p, SDR_POLL_SRC_RAW_FD, sv[0], 402,
+        SDR_POLL_INT_READ | SDR_POLL_INT_WRITE, SDR_POLL_MODE_ONESHOT
+    );
+    assert(mrc != SDR_IO_OK);
+
+    /* Resume waiter: pending Oneshot READ (token 401) MUST still deliver cleanly */
+    atomic_store(&g_allow_waiter_resume, 1);
+    assert(pthread_join(th, NULL) == 0);
+    assert(w.n == 1 && w.ev.token == 401 && (w.ev.flags & SDR_POLL_EVT_READABLE) != 0u);
+
+    /* Drain sv[1] so sv[0] becomes writable; companion WRITE must NOT double-deliver */
+    char drain[4096];
+    while (read(sv[1], drain, sizeof(drain)) > 0) { }
+    sdr_poll_event_t evs[4];
+    assert(sdr_poll_wait(p, evs, 4, 20) == 0);
+
+    /* Registration must remain active=1 and accept subsequent pollerModify re-arm */
+    assert(sdr_poll_modify(
+        p, SDR_POLL_SRC_RAW_FD, sv[0], 403,
+        SDR_POLL_INT_WRITE, SDR_POLL_MODE_ONESHOT
+    ) == SDR_IO_OK);
+    int32_t n2 = sdr_poll_wait(p, evs, 4, 500);
+    assert(n2 == 1 && evs[0].token == 403 && (evs[0].flags & SDR_POLL_EVT_WRITABLE) != 0u);
+
+    assert(sdr_poll_remove(p, SDR_POLL_SRC_RAW_FD, sv[0]) == SDR_IO_OK);
+    sdr_poll_close(p);
+    close(sv[0]);
+    close(sv[1]);
+    puts("KQ_MIXED_ROLLBACK_OK");
+    return 0;
+}
+CEOF
+"$CC" -O2 -Wall -Wextra -Iruntime -Iruntime/include "$T122_DIR/kq_mixed_rollback_test.c" "$SIDRA_RUNTIME" -pthread -o "$T122_DIR/kq_mixed_rollback_test"
+assert_eq "kq_mixed_rollback" "KQ_MIXED_ROLLBACK_OK" "$("$T122_DIR/kq_mixed_rollback_test")"
 fi
 echo "PASS [sys_poll_netpoller]: sys.io, sys.poll (Edge/Oneshot/Level/ModeSwitch/TokenGen/MultiClose/DualOneshot/ZeroAlloc/EscapeNeg/CapBounds/STW-GC/64-conn Echo Reactor), and non-blocking sys.net verified"
 PASS=$((PASS + 1))

@@ -416,7 +416,7 @@ static ULONG sdr_win_compute_afd_mask(const sdr_win_entry_t *e)
 
 typedef struct {
     sdr_afd_op_t *op;
-    int32_t       net_handle;
+    int64_t       net_handle;
     int           release_net;
     int           noop;
 } sdr_win_prepared_op_t;
@@ -454,11 +454,11 @@ static int32_t sdr_win_prepare_op_locked(
 
     SOCKET raw_s = INVALID_SOCKET;
     if (spec->src_kind == SDR_POLL_SRC_NET_HANDLE) {
-        raw_s = sdr_net_win_acquire_socket((int32_t)spec->raw_handle);
+        raw_s = sdr_net_win_acquire_socket(spec->raw_handle);
         if (raw_s == INVALID_SOCKET) {
             return SDR_IO_CLOSED;
         }
-        prep->net_handle = (int32_t)spec->raw_handle;
+        prep->net_handle = spec->raw_handle;
         prep->release_net = 1;
     } else if (spec->src_kind == SDR_POLL_SRC_RAW_SOCKET) {
         raw_s = (SOCKET)(uintptr_t)spec->raw_handle;
@@ -547,7 +547,7 @@ static int32_t sdr_win_submit_entry_locked(sdr_poll_slot_t *slot, uint32_t idx)
         if (rc == SDR_IO_CLOSED) {
             sdr_win_cancel_entry_op_locked(slot, e);
             if (e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
-                sdr_net_win_unbind_poller((int32_t)e->raw_handle, sdr_handle_encode(slot->idx, slot->gen));
+                sdr_net_win_unbind_poller(e->raw_handle, sdr_handle_encode(slot->idx, slot->gen));
             }
             e->active = 0;
             e->gen++;
@@ -566,7 +566,7 @@ static int32_t sdr_win_submit_entry_locked(sdr_poll_slot_t *slot, uint32_t idx)
     if (rc != SDR_IO_OK) {
         if (rc == SDR_IO_CLOSED) {
             if (e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
-                sdr_net_win_unbind_poller((int32_t)e->raw_handle, sdr_handle_encode(slot->idx, slot->gen));
+                sdr_net_win_unbind_poller(e->raw_handle, sdr_handle_encode(slot->idx, slot->gen));
             }
             e->active = 0;
             e->gen++;
@@ -598,6 +598,22 @@ static int sdr_win_alloc_entry_locked(sdr_poll_slot_t *slot)
     for (uint32_t i = 0; i < slot->entries_cap; i++) {
         if (!slot->entries[i].active) return (int)i;
     }
+    /* Before growing the entry table, reclaim any closed managed socket entries (including
+     * disarmed Oneshot registrations whose sockets were closed without pollerRemove). */
+    int64_t self_handle = sdr_handle_encode(slot->idx, slot->gen);
+    int reclaimed = -1;
+    for (uint32_t i = 0; i < slot->entries_cap; i++) {
+        sdr_win_entry_t *e = &slot->entries[i];
+        if (e->active && e->src_kind == SDR_POLL_SRC_NET_HANDLE && !sdr_net_win_is_open(e->raw_handle)) {
+            sdr_win_cancel_entry_op_locked(slot, e);
+            sdr_net_win_unbind_poller(e->raw_handle, self_handle);
+            e->active = 0;
+            e->gen++;
+            e->needs_rearm = 0;
+            if (reclaimed < 0) reclaimed = (int)i;
+        }
+    }
+    if (reclaimed >= 0) return reclaimed;
     uint32_t ncap = (slot->entries_cap == 0u) ? 32u : (slot->entries_cap * 2u);
     sdr_win_entry_t *ne = (sdr_win_entry_t *)realloc(slot->entries, (size_t)ncap * sizeof(sdr_win_entry_t));
     if (ne == NULL) return -1;
@@ -742,7 +758,7 @@ void sdr_poll_close(int64_t handle)
             if (!e->active) continue;
             sdr_win_cancel_entry_op_locked(slot, e);
             if (e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
-                sdr_net_win_unbind_poller((int32_t)e->raw_handle, handle);
+                sdr_net_win_unbind_poller(e->raw_handle, handle);
             }
             e->active = 0;
             e->gen++;
@@ -784,7 +800,7 @@ int32_t sdr_poll_register(int64_t handle, int32_t src_kind, int64_t raw_handle, 
     if ((interest & (SDR_POLL_INT_READ | SDR_POLL_INT_WRITE)) == 0) return SDR_IO_INVALID_ARG;
     if (mode < SDR_POLL_MODE_EDGE || mode > SDR_POLL_MODE_LEVEL) return SDR_IO_INVALID_ARG;
     if (src_kind != SDR_POLL_SRC_NET_HANDLE && src_kind != SDR_POLL_SRC_RAW_SOCKET) return SDR_IO_INVALID_ARG;
-    if (src_kind == SDR_POLL_SRC_NET_HANDLE && (raw_handle < 0 || raw_handle > (int64_t)INT32_MAX)) {
+    if (src_kind == SDR_POLL_SRC_NET_HANDLE && !sdr_net_tok_is_canonical(raw_handle)) {
         return SDR_IO_INVALID_ARG;
     }
     /* External raw SOCKET handles cannot report WouldBlock back to AFD edge latches */
@@ -825,7 +841,7 @@ int32_t sdr_poll_register(int64_t handle, int32_t src_kind, int64_t raw_handle, 
 
     int bound = 0;
     if (src_kind == SDR_POLL_SRC_NET_HANDLE) {
-        int32_t bind_rc = sdr_net_win_bind_poller((int32_t)raw_handle, handle);
+        int32_t bind_rc = sdr_net_win_bind_poller(raw_handle, handle);
         if (bind_rc != SDR_IO_OK) {
             e->active = 0;
             ReleaseSRWLockExclusive(&slot->state_mu);
@@ -833,8 +849,8 @@ int32_t sdr_poll_register(int64_t handle, int32_t src_kind, int64_t raw_handle, 
             return bind_rc;
         }
         bound = 1;
-        if (!sdr_net_win_read_edge_seqs((int32_t)raw_handle, &e->seen_read_wb_seq, &e->seen_write_wb_seq)) {
-            sdr_net_win_unbind_poller((int32_t)raw_handle, handle);
+        if (!sdr_net_win_read_edge_seqs(raw_handle, &e->seen_read_wb_seq, &e->seen_write_wb_seq)) {
+            sdr_net_win_unbind_poller(raw_handle, handle);
             e->active = 0;
             ReleaseSRWLockExclusive(&slot->state_mu);
             sdr_slot_release(slot);
@@ -845,7 +861,7 @@ int32_t sdr_poll_register(int64_t handle, int32_t src_kind, int64_t raw_handle, 
     int32_t rc = sdr_win_submit_entry_locked(slot, (uint32_t)idx);
     if (rc != SDR_IO_OK) {
         if (bound) {
-            sdr_net_win_unbind_poller((int32_t)raw_handle, handle);
+            sdr_net_win_unbind_poller(raw_handle, handle);
         }
         e->active = 0;
     }
@@ -858,7 +874,7 @@ int32_t sdr_poll_modify(int64_t handle, int32_t src_kind, int64_t raw_handle, in
 {
     if ((interest & (SDR_POLL_INT_READ | SDR_POLL_INT_WRITE)) == 0) return SDR_IO_INVALID_ARG;
     if (mode < SDR_POLL_MODE_EDGE || mode > SDR_POLL_MODE_LEVEL) return SDR_IO_INVALID_ARG;
-    if (src_kind == SDR_POLL_SRC_NET_HANDLE && (raw_handle < 0 || raw_handle > (int64_t)INT32_MAX)) {
+    if (src_kind == SDR_POLL_SRC_NET_HANDLE && !sdr_net_tok_is_canonical(raw_handle)) {
         return SDR_IO_INVALID_ARG;
     }
     if (src_kind == SDR_POLL_SRC_RAW_SOCKET && mode == SDR_POLL_MODE_EDGE) return SDR_IO_INVALID_ARG;
@@ -894,9 +910,9 @@ int32_t sdr_poll_modify(int64_t handle, int32_t src_kind, int64_t raw_handle, in
     candidate.edge_latched_disconnect = 0;
     candidate.edge_latched_abort = 0;
     if (src_kind == SDR_POLL_SRC_NET_HANDLE) {
-        if (!sdr_net_win_read_edge_seqs((int32_t)raw_handle, &candidate.seen_read_wb_seq, &candidate.seen_write_wb_seq)) {
+        if (!sdr_net_win_read_edge_seqs(raw_handle, &candidate.seen_read_wb_seq, &candidate.seen_write_wb_seq)) {
             sdr_win_cancel_entry_op_locked(slot, e);
-            sdr_net_win_unbind_poller((int32_t)raw_handle, handle);
+            sdr_net_win_unbind_poller(raw_handle, handle);
             e->active = 0;
             e->gen++;
             ReleaseSRWLockExclusive(&slot->state_mu);
@@ -912,7 +928,7 @@ int32_t sdr_poll_modify(int64_t handle, int32_t src_kind, int64_t raw_handle, in
         if (rc == SDR_IO_CLOSED) {
             sdr_win_cancel_entry_op_locked(slot, e);
             if (src_kind == SDR_POLL_SRC_NET_HANDLE) {
-                sdr_net_win_unbind_poller((int32_t)raw_handle, handle);
+                sdr_net_win_unbind_poller(raw_handle, handle);
             }
             e->active = 0;
             e->gen++;
@@ -932,7 +948,7 @@ int32_t sdr_poll_modify(int64_t handle, int32_t src_kind, int64_t raw_handle, in
     if (rc != SDR_IO_OK) {
         if (rc == SDR_IO_CLOSED) {
             if (src_kind == SDR_POLL_SRC_NET_HANDLE) {
-                sdr_net_win_unbind_poller((int32_t)raw_handle, handle);
+                sdr_net_win_unbind_poller(raw_handle, handle);
             }
             e->active = 0;
             e->gen++;
@@ -947,7 +963,7 @@ int32_t sdr_poll_modify(int64_t handle, int32_t src_kind, int64_t raw_handle, in
                 int32_t rb_rc = sdr_win_submit_entry_locked(slot, (uint32_t)idx);
                 if (rb_rc != SDR_IO_OK && e->active) {
                     if (src_kind == SDR_POLL_SRC_NET_HANDLE) {
-                        sdr_net_win_unbind_poller((int32_t)raw_handle, handle);
+                        sdr_net_win_unbind_poller(raw_handle, handle);
                     }
                     e->active = 0;
                     e->gen++;
@@ -972,7 +988,7 @@ int32_t sdr_poll_modify(int64_t handle, int32_t src_kind, int64_t raw_handle, in
 
 int32_t sdr_poll_remove(int64_t handle, int32_t src_kind, int64_t raw_handle)
 {
-    if (src_kind == SDR_POLL_SRC_NET_HANDLE && (raw_handle < 0 || raw_handle > (int64_t)INT32_MAX)) {
+    if (src_kind == SDR_POLL_SRC_NET_HANDLE && !sdr_net_tok_is_canonical(raw_handle)) {
         return SDR_IO_INVALID_ARG;
     }
     sdr_poll_slot_t *slot = sdr_slot_acquire(handle);
@@ -993,7 +1009,7 @@ int32_t sdr_poll_remove(int64_t handle, int32_t src_kind, int64_t raw_handle)
     sdr_win_entry_t *e = &slot->entries[idx];
     sdr_win_cancel_entry_op_locked(slot, e);
     if (src_kind == SDR_POLL_SRC_NET_HANDLE) {
-        sdr_net_win_unbind_poller((int32_t)raw_handle, handle);
+        sdr_net_win_unbind_poller(raw_handle, handle);
     }
     e->active = 0;
     e->gen++;
@@ -1022,7 +1038,7 @@ static void sdr_win_rearm_report_err_locked(
         (*out_count)++;
         sdr_win_cancel_entry_op_locked(slot, e);
         if (e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
-            sdr_net_win_unbind_poller((int32_t)e->raw_handle, sdr_handle_encode(slot->idx, slot->gen));
+            sdr_net_win_unbind_poller(e->raw_handle, sdr_handle_encode(slot->idx, slot->gen));
         }
         e->active = 0;
         e->gen++;
@@ -1046,6 +1062,16 @@ static void sdr_win_rearm_pending_locked(
         sdr_win_entry_t *e = &slot->entries[i];
         if (!e->active) continue;
 
+        /* Reclaim closed managed sockets regardless of trigger mode (including disarmed Oneshot) */
+        if (e->src_kind == SDR_POLL_SRC_NET_HANDLE && !sdr_net_win_is_open(e->raw_handle)) {
+            sdr_win_cancel_entry_op_locked(slot, e);
+            sdr_net_win_unbind_poller(e->raw_handle, self_handle);
+            e->active = 0;
+            e->gen++;
+            e->needs_rearm = 0;
+            continue;
+        }
+
         if (e->mode == SDR_POLL_MODE_LEVEL && e->needs_rearm && !e->armed) {
             if (include_level) {
                 int32_t rc = sdr_win_submit_entry_locked(slot, i);
@@ -1059,12 +1085,13 @@ static void sdr_win_rearm_pending_locked(
 
         if (e->mode == SDR_POLL_MODE_EDGE && e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
             int64_t rseq = 0, wseq = 0;
-            if (!sdr_net_win_read_edge_seqs((int32_t)e->raw_handle, &rseq, &wseq)) {
-                /* Socket was closed */
+            if (!sdr_net_win_read_edge_seqs(e->raw_handle, &rseq, &wseq)) {
+                /* Socket closed concurrently */
                 sdr_win_cancel_entry_op_locked(slot, e);
-                sdr_net_win_unbind_poller((int32_t)e->raw_handle, self_handle);
+                sdr_net_win_unbind_poller(e->raw_handle, self_handle);
                 e->active = 0;
                 e->gen++;
+                e->needs_rearm = 0;
                 continue;
             }
             int changed = 0;
@@ -1091,10 +1118,11 @@ static void sdr_win_rearm_pending_locked(
 
 static void sdr_win_relay_nudge_if_waiters_locked(sdr_poll_slot_t *slot)
 {
-    /* Caller holds state_mu; wake_mu always nests inside state_mu. */
+    /* Caller holds state_mu, which strictly serializes slot->iocp_waiters against every waiter's
+     * pre-IOCP rearm scan so no waiter can enter GetQueuedCompletionStatusEx unobserved. */
+    if (slot->iocp_waiters == 0u) return;
     AcquireSRWLockExclusive(&slot->wake_mu);
-    if (slot->in_use && !slot->closed && slot->iocp != NULL
-        && slot->iocp_waiters > 0u && !slot->nudge_pending) {
+    if (slot->in_use && !slot->closed && slot->iocp != NULL && !slot->nudge_pending) {
         slot->nudge_pending = 1;
         if (!PostQueuedCompletionStatus(slot->iocp, 0, SDR_WIN_KEY_NUDGE, NULL)) {
             slot->nudge_pending = 0;
@@ -1144,16 +1172,32 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
         ReleaseSRWLockExclusive(&slot->wake_mu);
 
         int top_deferred = 0;
+        int closed_top = 0;
+        int waiting_published = 0;
         AcquireSRWLockExclusive(&slot->state_mu);
-        if (InterlockedCompareExchange(&slot->closed, 0, 0) == 0) {
+        if (InterlockedCompareExchange(&slot->closed, 0, 0) != 0) {
+            closed_top = 1;
+        } else {
             sdr_win_rearm_pending_locked(slot, out, max_events, &out_count, 1, &top_deferred);
-            if (top_deferred && out_count > 0) {
-                sdr_win_relay_nudge_if_waiters_locked(slot);
+            if (out_count > 0) {
+                if (top_deferred) {
+                    sdr_win_relay_nudge_if_waiters_locked(slot);
+                }
+            } else {
+                /* Publish waiter intent under state_mu BEFORE releasing it so no concurrent
+                 * waiter consuming a Level completion can skip relaying SDR_WIN_KEY_NUDGE. */
+                slot->iocp_waiters++;
+                waiting_published = 1;
             }
         }
         ReleaseSRWLockExclusive(&slot->state_mu);
 
-        if (InterlockedCompareExchange(&slot->closed, 0, 0) != 0) {
+        if (closed_top || InterlockedCompareExchange(&slot->closed, 0, 0) != 0) {
+            if (waiting_published) {
+                AcquireSRWLockExclusive(&slot->state_mu);
+                if (slot->iocp_waiters > 0u) slot->iocp_waiters--;
+                ReleaseSRWLockExclusive(&slot->state_mu);
+            }
             err_rc = SDR_IO_CLOSED;
             break;
         }
@@ -1174,19 +1218,14 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
             }
         }
 
-        AcquireSRWLockExclusive(&slot->wake_mu);
-        slot->iocp_waiters++;
-        ReleaseSRWLockExclusive(&slot->wake_mu);
-
         ULONG removed = 0;
         BOOL ok = GetQueuedCompletionStatusEx(slot->iocp, cq, want, &removed, wait_ms, FALSE);
 
-        AcquireSRWLockExclusive(&slot->wake_mu);
-        if (slot->iocp_waiters > 0u) slot->iocp_waiters--;
-        ReleaseSRWLockExclusive(&slot->wake_mu);
-
         if (!ok) {
             DWORD err = GetLastError();
+            AcquireSRWLockExclusive(&slot->state_mu);
+            if (slot->iocp_waiters > 0u) slot->iocp_waiters--;
+            ReleaseSRWLockExclusive(&slot->state_mu);
             if (err == WAIT_TIMEOUT) {
                 if (InterlockedCompareExchange(&slot->closed, 0, 0) != 0) {
                     err_rc = SDR_IO_CLOSED;
@@ -1206,6 +1245,7 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
         int64_t self_handle = sdr_handle_encode(slot->idx, slot->gen);
 
         AcquireSRWLockExclusive(&slot->state_mu);
+        if (slot->iocp_waiters > 0u) slot->iocp_waiters--;
         for (ULONG i = 0; i < removed; i++) {
             ULONG_PTR key = cq[i].lpCompletionKey;
             if (key == SDR_WIN_KEY_CLOSE) {
@@ -1255,10 +1295,11 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
             if ((ev_bits & SDR_AFD_POLL_LOCAL_CLOSE) != 0u) {
                 /* Local socket closed: disarm entry */
                 if (e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
-                    sdr_net_win_unbind_poller((int32_t)e->raw_handle, self_handle);
+                    sdr_net_win_unbind_poller(e->raw_handle, self_handle);
                 }
                 e->active = 0;
                 e->gen++;
+                e->needs_rearm = 0;
                 stale_seen = 1;
                 continue;
             }
@@ -1297,7 +1338,7 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
                 level_fired = 1;
             } else if (e->mode == SDR_POLL_MODE_EDGE && e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
                 int64_t cur_rseq = 0, cur_wseq = 0;
-                (void)sdr_net_win_read_edge_seqs((int32_t)e->raw_handle, &cur_rseq, &cur_wseq);
+                (void)sdr_net_win_read_edge_seqs(e->raw_handle, &cur_rseq, &cur_wseq);
                 /* Only update seen_*_wb_seq for the specific direction(s) latched on this delivery,
                  * never clobbering an unacknowledged WouldBlock in the opposite direction. */
                 if ((flags & SDR_POLL_EVT_READABLE) != 0u
@@ -1328,7 +1369,8 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
         /* Before returning (or looping), immediately re-arm remaining unlatched Edge interests
          * and process any coalesced NUDGE so another waiter already blocked in IOCP can never
          * stall with unmonitored readiness. Level entries stay deferred until the next wait when
-         * single-waiter, or relay a nudge to wake an already-blocked peer waiter. */
+         * single-waiter, or relay a nudge to wake an already-blocked peer waiter on exit. */
+        int deadline_expired = (has_deadline && GetTickCount64() >= deadline);
         if (!closed_seen && InterlockedCompareExchange(&slot->closed, 0, 0) == 0) {
             int deferred_rearm = level_fired;
             if (nudge_seen) {
@@ -1339,7 +1381,8 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
             if (edge_fired || nudge_seen) {
                 sdr_win_rearm_pending_locked(slot, out, max_events, &out_count, 0, &deferred_rearm);
             }
-            if (deferred_rearm && (out_count > 0 || woken_seen)) {
+            int will_exit = (out_count > 0) || woken_seen || deadline_expired;
+            if (deferred_rearm && will_exit) {
                 sdr_win_relay_nudge_if_waiters_locked(slot);
             }
         }
@@ -1353,7 +1396,7 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
         if (out_count > 0) break;
         if (woken_seen) break;
         if (timeout_ms == 0 && !nudge_seen && !stale_seen) break;
-        if (has_deadline && GetTickCount64() >= deadline) break;
+        if (deadline_expired) break;
     }
 
     if (cq != stack_cq) free(cq);
@@ -1640,10 +1683,10 @@ static int32_t sdr_posix_acquire_source(int32_t src_kind, int64_t raw_handle, in
     *out_fd = -1;
     *out_pinned = 0;
     if (src_kind == SDR_POLL_SRC_NET_HANDLE) {
-        if (raw_handle < 0 || raw_handle > (int64_t)INT32_MAX) {
+        if (!sdr_net_tok_is_canonical(raw_handle)) {
             return SDR_IO_INVALID_ARG;
         }
-        int fd = sdr_net_posix_acquire_fd((int32_t)raw_handle);
+        int fd = sdr_net_posix_acquire_fd(raw_handle);
         if (fd < 0) {
             return SDR_IO_CLOSED;
         }
@@ -1664,7 +1707,7 @@ static int32_t sdr_posix_acquire_source(int32_t src_kind, int64_t raw_handle, in
 static void sdr_posix_release_source(int32_t src_kind, int64_t raw_handle, int pinned)
 {
     if (pinned && src_kind == SDR_POLL_SRC_NET_HANDLE) {
-        sdr_net_posix_release_fd((int32_t)raw_handle);
+        sdr_net_posix_release_fd(raw_handle);
     }
 }
 
@@ -1702,9 +1745,9 @@ static int sdr_posix_prepare_register_slot_locked(
     }
 
     if (e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
-        int probe_fd = sdr_net_posix_acquire_fd((int32_t)e->net_tok);
+        int probe_fd = sdr_net_posix_acquire_fd(e->net_tok);
         if (probe_fd >= 0) {
-            sdr_net_posix_release_fd((int32_t)e->net_tok);
+            sdr_net_posix_release_fd(e->net_tok);
             return SDR_IO_INVALID_ARG;
         }
         /* The previously registered managed socket is already closed and its fd was reused */
@@ -2387,7 +2430,20 @@ static int32_t sdr_kq_apply_interest_locked(
         if (read_ok) sdr_kq_delete_filter_ignore_enoent(slot->os_fd, fd, EVFILT_READ);
         if (write_ok) sdr_kq_delete_filter_ignore_enoent(slot->os_fd, fd, EVFILT_WRITE);
         if (is_modify) {
-            if (was_deleted_read || was_deleted_write) {
+            int oneshot_pending = (old_mode == SDR_POLL_MODE_ONESHOT)
+                                  && ((old_armed_read && !was_deleted_read)
+                                      || (old_armed_write && !was_deleted_write));
+            if (fail_err == EBADF) {
+                sdr_posix_retire_entry_locked(e);
+            } else if (oneshot_pending) {
+                /* At least one armed Oneshot filter returned ENOENT on EV_DELETE, meaning a
+                 * concurrent waiter has ALREADY dequeued it with udata == old e->reg_gen and is
+                 * waiting on state_mu to claim single delivery. Preserve active=1 and old e->reg_gen
+                 * without restoring the deleted companion filter so the pending Oneshot delivers
+                 * cleanly and is neither lost nor double-delivered. */
+                e->armed_read = 0;
+                e->armed_write = 0;
+            } else if (was_deleted_read || was_deleted_write) {
                 uintptr_t restore_gen = sdr_kq_alloc_gen(e);
                 if (sdr_kq_restore_filters_locked(slot->os_fd, fd, was_deleted_read, was_deleted_write, old_mode, restore_gen)) {
                     e->reg_gen = restore_gen;
@@ -2397,12 +2453,8 @@ static int32_t sdr_kq_apply_interest_locked(
                     /* Rollback also failed: explicitly deactivate so no zombie active=1/armed=0 remains */
                     sdr_posix_retire_entry_locked(e);
                 }
-            } else if (fail_err == EBADF) {
-                sdr_posix_retire_entry_locked(e);
             } else if (old_mode == SDR_POLL_MODE_ONESHOT) {
-                /* Already-consumed Oneshot (or Oneshot whose kernel event is already dequeued
-                 * by a concurrent waiter waiting on state_mu): keep active=1 and reg_gen intact
-                 * while marking armed flags 0 to match kernel state. */
+                /* Already-consumed Oneshot (old_armed_read == 0 && old_armed_write == 0) */
                 e->armed_read = 0;
                 e->armed_write = 0;
             } else if (old_armed_read || old_armed_write) {
@@ -2476,7 +2528,15 @@ static int32_t sdr_kq_apply_interest_locked(
         if (read_ok) sdr_kq_delete_filter_ignore_enoent(slot->os_fd, fd, EVFILT_READ);
         if (write_ok) sdr_kq_delete_filter_ignore_enoent(slot->os_fd, fd, EVFILT_WRITE);
         if (is_modify) {
-            if (was_deleted_read || was_deleted_write) {
+            int oneshot_pending = (old_mode == SDR_POLL_MODE_ONESHOT)
+                                  && ((old_armed_read && !was_deleted_read)
+                                      || (old_armed_write && !was_deleted_write));
+            if (add_err == EBADF) {
+                sdr_posix_retire_entry_locked(e);
+            } else if (oneshot_pending) {
+                e->armed_read = 0;
+                e->armed_write = 0;
+            } else if (was_deleted_read || was_deleted_write) {
                 uintptr_t restore_gen = sdr_kq_alloc_gen(e);
                 if (sdr_kq_restore_filters_locked(slot->os_fd, fd, was_deleted_read, was_deleted_write, old_mode, restore_gen)) {
                     e->reg_gen = restore_gen;
@@ -2485,8 +2545,6 @@ static int32_t sdr_kq_apply_interest_locked(
                 } else {
                     sdr_posix_retire_entry_locked(e);
                 }
-            } else if (add_err == EBADF) {
-                sdr_posix_retire_entry_locked(e);
             } else if (old_mode == SDR_POLL_MODE_ONESHOT) {
                 e->armed_read = 0;
                 e->armed_write = 0;

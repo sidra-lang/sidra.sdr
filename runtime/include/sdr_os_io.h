@@ -44,6 +44,51 @@ typedef struct {
     uint32_t reserved;
 } sdr_poll_event_t;
 
+/* ---- 62-bit generational managed socket handle layout (`sys.net` <-> `sys.poll`) ----
+ * Positive 62-bit integer: (gen << 20) | idx
+ *   - Lower 20 bits: slot index (0 .. 1,048,575; 4096 chunks x 256 slots)
+ *   - Next 42 bits:  generation (1 .. 0x3FFFFFFFFFFULL, ~4.4 trillion retirements/slot)
+ *   - Top 2 bits:    always 0 (strictly positive int64_t, distinct from negative SDR_IO_* codes)
+ */
+#define SDR_NET_TOK_IDX_BITS   20
+#define SDR_NET_TOK_IDX_MASK   ((1ULL << SDR_NET_TOK_IDX_BITS) - 1ULL)
+#define SDR_NET_TOK_GEN_BITS   42
+#define SDR_NET_TOK_GEN_MASK   ((1ULL << SDR_NET_TOK_GEN_BITS) - 1ULL)
+#define SDR_NET_TOK_CHUNK_BITS 8
+#define SDR_NET_TOK_CHUNK_SIZE (1u << SDR_NET_TOK_CHUNK_BITS)
+#define SDR_NET_TOK_MAX_CHUNKS (1u << (SDR_NET_TOK_IDX_BITS - SDR_NET_TOK_CHUNK_BITS))
+#define SDR_NET_TOK_MAX_SLOTS  (SDR_NET_TOK_CHUNK_SIZE * SDR_NET_TOK_MAX_CHUNKS)
+
+static inline int64_t sdr_net_tok_make(uint32_t idx, uint64_t gen)
+{
+    return (int64_t)(((gen & SDR_NET_TOK_GEN_MASK) << SDR_NET_TOK_IDX_BITS)
+                     | ((uint64_t)idx & SDR_NET_TOK_IDX_MASK));
+}
+
+static inline int sdr_net_tok_is_canonical(int64_t tok)
+{
+    if (tok <= 0) return 0;
+    uint64_t u = (uint64_t)tok;
+    if ((u >> (SDR_NET_TOK_IDX_BITS + SDR_NET_TOK_GEN_BITS)) != 0ULL) return 0;
+    uint64_t gen = u >> SDR_NET_TOK_IDX_BITS;
+    return gen != 0ULL;
+}
+
+static inline uint32_t sdr_net_tok_idx(int64_t tok)
+{
+    return (uint32_t)(((uint64_t)tok) & SDR_NET_TOK_IDX_MASK);
+}
+
+static inline uint64_t sdr_net_tok_gen(int64_t tok)
+{
+    return (((uint64_t)tok) >> SDR_NET_TOK_IDX_BITS) & SDR_NET_TOK_GEN_MASK;
+}
+
+static inline uint64_t sdr_net_tok_next_gen(uint64_t g)
+{
+    return (g >= SDR_NET_TOK_GEN_MASK) ? 1ULL : (g + 1ULL);
+}
+
 #if defined(_WIN32)
 
 #include "sdr_win32_internal.h"

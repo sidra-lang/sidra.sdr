@@ -13,14 +13,27 @@
 #pragma comment(lib, "ws2_32.lib")
 #endif
 
-/* ---- Winsock2 TCP socket helpers (`sys.net`) with generational refcounted table ---- */
+/* ---- Winsock2 TCP socket helpers (`sys.net`) with 62-bit chunked generational handle table ----
+ *
+ * Every managed `sys.net` socket (`TcpListener` / `TcpStream`) is represented by a positive
+ * 62-bit generational token `(gen << 20) | idx` (up to 1,048,576 simultaneous sockets across
+ * 4096 chunks of 256 slots, ~4.4 trillion retirements per slot, O(1) free-list alloc/release).
+ */
+
+#define SDR_WIN_SOCK_FREE_NONE UINT32_MAX
 
 typedef struct {
-    sdr_hslot_hdr_t hdr;
+    uint32_t idx;
+    uint32_t next_free;
+    uint64_t gen;
+    uint32_t refs;
+    int in_use;
+    int closing;
+    int peer_eof;
     SOCKET sock;
     WSAEVENT close_ev;
     WSAEVENT accept_ev;     /* listener accept_ev OR lazily-created stream io_ev */
-    WSAEVENT read_wake_ev;  /* lazily-created stream read wakeup relay */
+    WSAEVENT read_wake_ev;  /* lazily-created stream read/EOF wakeup relay */
     WSAEVENT write_wake_ev; /* lazily-created stream write wakeup relay */
     int is_listener;
     int nonblocking;
@@ -32,7 +45,10 @@ typedef struct {
 } sdr_win_sock_slot_t;
 
 static INIT_ONCE _wsa_once = INIT_ONCE_STATIC_INIT;
-static sdr_htab_t _sock_tab = { SRWLOCK_INIT, NULL, 0u, sizeof(sdr_win_sock_slot_t), 0u };
+static SRWLOCK g_win_tab_mu = SRWLOCK_INIT;
+static sdr_win_sock_slot_t *g_win_chunks[SDR_NET_TOK_MAX_CHUNKS];
+static uint32_t g_win_num_chunks = 0;
+static uint32_t g_win_free_head = SDR_WIN_SOCK_FREE_NONE;
 static volatile PVOID _edge_nudge_hook = NULL;
 
 static BOOL CALLBACK sdr_wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx)
@@ -49,88 +65,155 @@ static int sdr_ensure_wsa(void)
     return InitOnceExecuteOnce(&_wsa_once, sdr_wsa_init_cb, NULL, NULL) ? 1 : 0;
 }
 
-static int32_t sdr_sock_alloc_fd_full(SOCKET s, WSAEVENT close_ev, WSAEVENT accept_ev, int is_listener, int nonblocking)
+static inline sdr_win_sock_slot_t *sdr_win_slot_by_idx_locked(uint32_t idx)
 {
-    void *raw = NULL;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    int32_t tok = sdr_htab_alloc_locked(&_sock_tab, &raw);
-    if (tok >= 0) {
-        sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)raw;
-        slot->sock = s;
-        slot->close_ev = close_ev;
-        slot->accept_ev = accept_ev;
-        slot->read_wake_ev = WSA_INVALID_EVENT;
-        slot->write_wake_ev = WSA_INVALID_EVENT;
-        slot->is_listener = is_listener;
-        slot->nonblocking = nonblocking;
-        slot->read_timeout_ms = 0;
-        slot->write_timeout_ms = 0;
-        slot->read_wb_seq = 0;
-        slot->write_wb_seq = 0;
-        slot->owner_poller_handle = 0;
+    uint32_t ci = idx >> SDR_NET_TOK_CHUNK_BITS;
+    if (ci >= g_win_num_chunks) return NULL;
+    sdr_win_sock_slot_t *chunk = g_win_chunks[ci];
+    if (chunk == NULL) return NULL;
+    return &chunk[idx & (SDR_NET_TOK_CHUNK_SIZE - 1u)];
+}
+
+static inline sdr_win_sock_slot_t *sdr_win_lookup_locked(int64_t tok, int require_open)
+{
+    if (!sdr_net_tok_is_canonical(tok)) return NULL;
+    uint32_t idx = sdr_net_tok_idx(tok);
+    uint64_t gen = sdr_net_tok_gen(tok);
+    sdr_win_sock_slot_t *slot = sdr_win_slot_by_idx_locked(idx);
+    if (slot == NULL || !slot->in_use || slot->gen != gen) return NULL;
+    if (require_open && slot->closing) return NULL;
+    return slot;
+}
+
+static int64_t sdr_sock_alloc_fd_full(SOCKET s, WSAEVENT close_ev, WSAEVENT accept_ev, int is_listener, int nonblocking)
+{
+    int64_t tok = -1;
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *chosen = NULL;
+    if (g_win_free_head != SDR_WIN_SOCK_FREE_NONE) {
+        chosen = sdr_win_slot_by_idx_locked(g_win_free_head);
+        if (chosen != NULL) {
+            g_win_free_head = chosen->next_free;
+            chosen->next_free = SDR_WIN_SOCK_FREE_NONE;
+            if (chosen->gen == 0ULL) chosen->gen = 1ULL;
+        }
     }
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    if (chosen == NULL && g_win_num_chunks < SDR_NET_TOK_MAX_CHUNKS) {
+        sdr_win_sock_slot_t *chunk = (sdr_win_sock_slot_t *)calloc(
+            SDR_NET_TOK_CHUNK_SIZE,
+            sizeof(sdr_win_sock_slot_t)
+        );
+        if (chunk != NULL) {
+            uint32_t ci = g_win_num_chunks;
+            uint32_t base = ci << SDR_NET_TOK_CHUNK_BITS;
+            for (uint32_t j = 0; j < SDR_NET_TOK_CHUNK_SIZE; j++) {
+                chunk[j].idx = base | j;
+                chunk[j].gen = 1ULL;
+                chunk[j].sock = INVALID_SOCKET;
+                chunk[j].close_ev = WSA_INVALID_EVENT;
+                chunk[j].accept_ev = WSA_INVALID_EVENT;
+                chunk[j].read_wake_ev = WSA_INVALID_EVENT;
+                chunk[j].write_wake_ev = WSA_INVALID_EVENT;
+                chunk[j].next_free = (j + 1u < SDR_NET_TOK_CHUNK_SIZE)
+                    ? (base | (j + 1u))
+                    : g_win_free_head;
+            }
+            g_win_chunks[ci] = chunk;
+            g_win_num_chunks = ci + 1u;
+            chosen = &chunk[0];
+            g_win_free_head = (SDR_NET_TOK_CHUNK_SIZE > 1u) ? (base | 1u) : g_win_free_head;
+            chosen->next_free = SDR_WIN_SOCK_FREE_NONE;
+        }
+    }
+    if (chosen != NULL) {
+        chosen->in_use = 1;
+        chosen->closing = 0;
+        chosen->peer_eof = 0;
+        chosen->refs = 1u;
+        chosen->sock = s;
+        chosen->close_ev = close_ev;
+        chosen->accept_ev = accept_ev;
+        chosen->read_wake_ev = WSA_INVALID_EVENT;
+        chosen->write_wake_ev = WSA_INVALID_EVENT;
+        chosen->is_listener = is_listener;
+        chosen->nonblocking = nonblocking ? 1 : 0;
+        chosen->read_timeout_ms = 0;
+        chosen->write_timeout_ms = 0;
+        chosen->read_wb_seq = 0;
+        chosen->write_wb_seq = 0;
+        chosen->owner_poller_handle = 0;
+        tok = sdr_net_tok_make(chosen->idx, chosen->gen);
+    }
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
     return tok;
 }
 
-static int32_t sdr_sock_alloc_fd_ex(SOCKET s, WSAEVENT close_ev, WSAEVENT accept_ev)
+static int64_t sdr_sock_alloc_fd_ex(SOCKET s, WSAEVENT close_ev, WSAEVENT accept_ev)
 {
     return sdr_sock_alloc_fd_full(s, close_ev, accept_ev, 1, 0);
 }
 
-static int32_t sdr_sock_alloc_fd(SOCKET s)
+static int64_t sdr_sock_alloc_fd(SOCKET s)
 {
     return sdr_sock_alloc_fd_full(s, WSA_INVALID_EVENT, WSA_INVALID_EVENT, 0, 0);
 }
 
-static SOCKET sdr_sock_acquire_ex(int32_t tok, WSAEVENT *out_close_ev, WSAEVENT *out_accept_ev, int *out_user_nb)
+static SOCKET sdr_sock_acquire_ex(int64_t tok, WSAEVENT *out_close_ev, WSAEVENT *out_accept_ev, int *out_user_nb)
 {
     if (out_close_ev != NULL) *out_close_ev = WSA_INVALID_EVENT;
     if (out_accept_ev != NULL) *out_accept_ev = WSA_INVALID_EVENT;
     if (out_user_nb != NULL) *out_user_nb = 0;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
     SOCKET s = INVALID_SOCKET;
-    sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 1);
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
     if (slot != NULL) {
-        slot->hdr.refs++;
+        slot->refs++;
         s = slot->sock;
         if (out_close_ev != NULL) *out_close_ev = slot->close_ev;
         if (out_accept_ev != NULL) *out_accept_ev = slot->accept_ev;
         if (out_user_nb != NULL) *out_user_nb = slot->nonblocking;
     }
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
     return s;
 }
 
-static SOCKET sdr_sock_acquire(int32_t tok)
+static SOCKET sdr_sock_acquire(int64_t tok)
 {
     return sdr_sock_acquire_ex(tok, NULL, NULL, NULL);
 }
 
-static int32_t sdr_sock_release(int32_t tok)
+static int32_t sdr_sock_release(int64_t tok)
 {
     SOCKET to_close = INVALID_SOCKET;
     WSAEVENT ev_close = WSA_INVALID_EVENT;
     WSAEVENT ev_accept = WSA_INVALID_EVENT;
     WSAEVENT ev_read_wake = WSA_INVALID_EVENT;
     WSAEVENT ev_write_wake = WSA_INVALID_EVENT;
-    void *raw = NULL;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    if (sdr_htab_drop_ref_locked(&_sock_tab, tok, &raw)) {
-        sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)raw;
-        to_close = slot->sock;
-        ev_close = slot->close_ev;
-        ev_accept = slot->accept_ev;
-        ev_read_wake = slot->read_wake_ev;
-        ev_write_wake = slot->write_wake_ev;
-        slot->sock = INVALID_SOCKET;
-        slot->close_ev = WSA_INVALID_EVENT;
-        slot->accept_ev = WSA_INVALID_EVENT;
-        slot->read_wake_ev = WSA_INVALID_EVENT;
-        slot->write_wake_ev = WSA_INVALID_EVENT;
-        slot->owner_poller_handle = 0;
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 0);
+    if (slot != NULL && slot->refs > 0u) {
+        slot->refs--;
+        if (slot->refs == 0u && slot->closing) {
+            to_close = slot->sock;
+            ev_close = slot->close_ev;
+            ev_accept = slot->accept_ev;
+            ev_read_wake = slot->read_wake_ev;
+            ev_write_wake = slot->write_wake_ev;
+            slot->sock = INVALID_SOCKET;
+            slot->close_ev = WSA_INVALID_EVENT;
+            slot->accept_ev = WSA_INVALID_EVENT;
+            slot->read_wake_ev = WSA_INVALID_EVENT;
+            slot->write_wake_ev = WSA_INVALID_EVENT;
+            slot->peer_eof = 0;
+            slot->owner_poller_handle = 0;
+            slot->in_use = 0;
+            slot->closing = 0;
+            slot->gen = sdr_net_tok_next_gen(slot->gen);
+            slot->next_free = g_win_free_head;
+            g_win_free_head = slot->idx;
+        }
     }
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
     if (to_close != INVALID_SOCKET) {
         (void)WSAEventSelect(to_close, NULL, 0);
     }
@@ -154,36 +237,45 @@ static int32_t sdr_sock_release(int32_t tok)
 
 /* ---- Internal bridge exported for `sdr_os_poll.c` on Windows ---- */
 
-SOCKET sdr_net_win_acquire_socket(int32_t tok)
+SOCKET sdr_net_win_acquire_socket(int64_t tok)
 {
     return sdr_sock_acquire(tok);
 }
 
-void sdr_net_win_release_socket(int32_t tok)
+void sdr_net_win_release_socket(int64_t tok)
 {
     (void)sdr_sock_release(tok);
 }
 
-int sdr_net_win_read_edge_seqs(int32_t tok, int64_t *out_read_seq, int64_t *out_write_seq)
+int sdr_net_win_is_open(int64_t tok)
+{
+    int open = 0;
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    if (sdr_win_lookup_locked(tok, 1) != NULL) open = 1;
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
+    return open;
+}
+
+int sdr_net_win_read_edge_seqs(int64_t tok, int64_t *out_read_seq, int64_t *out_write_seq)
 {
     int ok = 0;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 1);
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
     if (slot != NULL) {
         if (out_read_seq != NULL) *out_read_seq = slot->read_wb_seq;
         if (out_write_seq != NULL) *out_write_seq = slot->write_wb_seq;
         ok = 1;
     }
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
     return ok;
 }
 
-int32_t sdr_net_win_bind_poller(int32_t tok, int64_t poller_handle)
+int32_t sdr_net_win_bind_poller(int64_t tok, int64_t poller_handle)
 {
     if (poller_handle <= 0) return SDR_IO_INVALID_ARG;
     int32_t rc = SDR_IO_CLOSED;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 1);
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
     if (slot != NULL) {
         if (slot->owner_poller_handle == 0 || slot->owner_poller_handle == poller_handle) {
             slot->owner_poller_handle = poller_handle;
@@ -193,19 +285,19 @@ int32_t sdr_net_win_bind_poller(int32_t tok, int64_t poller_handle)
             rc = SDR_IO_INVALID_ARG;
         }
     }
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
     return rc;
 }
 
-void sdr_net_win_unbind_poller(int32_t tok, int64_t poller_handle)
+void sdr_net_win_unbind_poller(int64_t tok, int64_t poller_handle)
 {
     if (poller_handle <= 0) return;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 0);
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 0);
     if (slot != NULL && slot->owner_poller_handle == poller_handle) {
         slot->owner_poller_handle = 0;
     }
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
 }
 
 void sdr_net_win_set_edge_nudge_hook(sdr_win_edge_nudge_fn fn)
@@ -213,17 +305,17 @@ void sdr_net_win_set_edge_nudge_hook(sdr_win_edge_nudge_fn fn)
     InterlockedExchangePointer(&_edge_nudge_hook, (PVOID)fn);
 }
 
-static void sdr_sock_note_wouldblock(int32_t tok, int is_write)
+static void sdr_sock_note_wouldblock(int64_t tok, int is_write)
 {
     int64_t target_poller = 0;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 1);
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
     if (slot != NULL) {
         if (is_write) slot->write_wb_seq++;
         else slot->read_wb_seq++;
         target_poller = slot->owner_poller_handle;
     }
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
 
     if (target_poller > 0) {
         sdr_win_edge_nudge_fn fn = (sdr_win_edge_nudge_fn)InterlockedCompareExchangePointer(&_edge_nudge_hook, NULL, NULL);
@@ -231,28 +323,40 @@ static void sdr_sock_note_wouldblock(int32_t tok, int is_write)
     }
 }
 
-static int sdr_win_sock_is_closing(int32_t tok)
+static void sdr_win_note_peer_eof(int64_t tok)
+{
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
+    if (slot != NULL) {
+        slot->peer_eof = 1;
+        if (slot->read_wake_ev != WSA_INVALID_EVENT && slot->read_wake_ev != NULL) {
+            (void)WSASetEvent(slot->read_wake_ev);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
+}
+
+static int sdr_win_sock_is_closing(int64_t tok)
 {
     int closing = 1;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 1);
-    if (slot != NULL) closing = 0;
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    if (sdr_win_lookup_locked(tok, 1) != NULL) closing = 0;
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
     return closing;
 }
 
-static int32_t sdr_win_sock_get_timeout_ms(int32_t tok, int is_write)
+static int32_t sdr_win_sock_get_timeout_ms(int64_t tok, int is_write)
 {
     int32_t ms = 0;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 1);
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
     if (slot != NULL) ms = is_write ? slot->write_timeout_ms : slot->read_timeout_ms;
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
     return ms;
 }
 
 static int sdr_win_ensure_stream_events(
-    int32_t tok,
+    int64_t tok,
     SOCKET s,
     WSAEVENT *out_close,
     WSAEVENT *out_io,
@@ -267,10 +371,10 @@ static int sdr_win_ensure_stream_events(
     *out_write_w = WSA_INVALID_EVENT;
     *out_just_attached = 0;
 
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 1);
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
     if (slot == NULL) {
-        ReleaseSRWLockExclusive(&_sock_tab.mu);
+        ReleaseSRWLockExclusive(&g_win_tab_mu);
         return 0;
     }
     if (slot->close_ev != WSA_INVALID_EVENT && slot->accept_ev != WSA_INVALID_EVENT
@@ -279,10 +383,10 @@ static int sdr_win_ensure_stream_events(
         *out_io = slot->accept_ev;
         *out_read_w = slot->read_wake_ev;
         *out_write_w = slot->write_wake_ev;
-        ReleaseSRWLockExclusive(&_sock_tab.mu);
+        ReleaseSRWLockExclusive(&g_win_tab_mu);
         return 1;
     }
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
 
     /* Lazily create wait events only when a blocking stream read/write actually hits WSAEWOULDBLOCK,
      * keeping non-blocking / sys.poll Fiber streams at zero extra kernel event handles. */
@@ -299,8 +403,8 @@ static int sdr_win_ensure_stream_events(
 
     int ok = 0;
     int used_new = 0;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 1);
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    slot = sdr_win_lookup_locked(tok, 1);
     if (slot != NULL) {
         if (slot->close_ev != WSA_INVALID_EVENT && slot->accept_ev != WSA_INVALID_EVENT
             && slot->read_wake_ev != WSA_INVALID_EVENT && slot->write_wake_ev != WSA_INVALID_EVENT) {
@@ -314,6 +418,9 @@ static int sdr_win_ensure_stream_events(
             slot->accept_ev = i_ev;
             slot->read_wake_ev = r_ev;
             slot->write_wake_ev = w_ev;
+            if (slot->peer_eof) {
+                (void)WSASetEvent(r_ev);
+            }
             *out_close = c_ev;
             *out_io = i_ev;
             *out_read_w = r_ev;
@@ -323,7 +430,7 @@ static int sdr_win_ensure_stream_events(
             ok = 1;
         }
     }
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
 
     if (!used_new) {
         (void)WSACloseEvent(w_ev);
@@ -334,7 +441,7 @@ static int sdr_win_ensure_stream_events(
     return ok;
 }
 
-static int sdr_win_wait_ready(int32_t tok, SOCKET s, int is_write, ULONGLONG deadline, int has_deadline)
+static int sdr_win_wait_ready(int64_t tok, SOCKET s, int is_write, ULONGLONG deadline, int has_deadline)
 {
     WSAEVENT close_ev = WSA_INVALID_EVENT;
     WSAEVENT io_ev = WSA_INVALID_EVENT;
@@ -359,9 +466,15 @@ static int sdr_win_wait_ready(int32_t tok, SOCKET s, int is_write, ULONGLONG dea
 
         int ready_now = 0;
         int failed = 0;
-        AcquireSRWLockExclusive(&_sock_tab.mu);
-        if (sdr_htab_lookup_locked(&_sock_tab, tok, 1) == NULL) {
+        AcquireSRWLockExclusive(&g_win_tab_mu);
+        sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 1);
+        if (slot == NULL) {
             failed = 1;
+        } else if (!is_write && slot->peer_eof) {
+            /* Sticky peer EOF: keep read_ev permanently signaled so ALL concurrent readers wake
+             * and observe EOF (0) from recv() even though Winsock only delivers FD_CLOSE once. */
+            (void)WSASetEvent(read_ev);
+            ready_now = 1;
         } else if (WaitForSingleObject(my_ev, 0) == WAIT_OBJECT_0) {
             (void)WSAResetEvent(my_ev);
             ready_now = 1;
@@ -369,6 +482,10 @@ static int sdr_win_wait_ready(int32_t tok, SOCKET s, int is_write, ULONGLONG dea
             WSANETWORKEVENTS ne;
             memset(&ne, 0, sizeof(ne));
             if (WSAEnumNetworkEvents(s, io_ev, &ne) == 0) {
+                if ((ne.lNetworkEvents & FD_CLOSE) != 0) {
+                    slot->peer_eof = 1;
+                    (void)WSASetEvent(read_ev);
+                }
                 if ((ne.lNetworkEvents & peer_mask) != 0) {
                     (void)WSASetEvent(peer_ev);
                 }
@@ -379,7 +496,7 @@ static int sdr_win_wait_ready(int32_t tok, SOCKET s, int is_write, ULONGLONG dea
                 failed = 1;
             }
         }
-        ReleaseSRWLockExclusive(&_sock_tab.mu);
+        ReleaseSRWLockExclusive(&g_win_tab_mu);
         if (failed) return -1;
         if (ready_now) return 1;
 
@@ -398,7 +515,7 @@ static int sdr_win_wait_ready(int32_t tok, SOCKET s, int is_write, ULONGLONG dea
         DWORD w = WSAWaitForMultipleEvents(3, evs, FALSE, wait_ms, FALSE);
         if (w == WSA_WAIT_EVENT_0) return -1;          /* close_ev signaled */
         if (w == WSA_WAIT_EVENT_0 + 1) continue;       /* io_ev signaled: re-enumerate under lock */
-        if (w == WSA_WAIT_EVENT_0 + 2) continue;       /* peer relayed my_ev: consume under lock */
+        if (w == WSA_WAIT_EVENT_0 + 2) continue;       /* peer relayed my_ev or sticky peer EOF */
         if (w == WSA_WAIT_TIMEOUT) return 0;
         return -1;
     }
@@ -411,7 +528,7 @@ static void sdr_configure_socket(SOCKET s)
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (int)sizeof(one));
 }
 
-int32_t sdr_net_tcp_listen(const char *host, int32_t port, int32_t backlog)
+int64_t sdr_net_tcp_listen(const char *host, int32_t port, int32_t backlog)
 {
     if (port < 0 || port > 65535) return -1;
     if (!sdr_ensure_wsa()) return -1;
@@ -460,7 +577,7 @@ int32_t sdr_net_tcp_listen(const char *host, int32_t port, int32_t backlog)
         closesocket(s);
         return -1;
     }
-    int32_t fd = sdr_sock_alloc_fd_ex(s, close_ev, accept_ev);
+    int64_t fd = sdr_sock_alloc_fd_ex(s, close_ev, accept_ev);
     if (fd < 0) {
         (void)WSAEventSelect(s, NULL, 0);
         (void)WSACloseEvent(accept_ev);
@@ -470,7 +587,7 @@ int32_t sdr_net_tcp_listen(const char *host, int32_t port, int32_t backlog)
     return fd;
 }
 
-int32_t sdr_net_tcp_local_port(int32_t fd)
+int32_t sdr_net_tcp_local_port(int64_t fd)
 {
     SOCKET s = sdr_sock_acquire(fd);
     if (s == INVALID_SOCKET) return -1;
@@ -483,7 +600,7 @@ int32_t sdr_net_tcp_local_port(int32_t fd)
     return (int32_t)ntohs(addr.sin_port);
 }
 
-int32_t sdr_net_tcp_accept(int32_t listen_fd)
+int64_t sdr_net_tcp_accept(int64_t listen_fd)
 {
     WSAEVENT close_ev = WSA_INVALID_EVENT;
     WSAEVENT accept_ev = WSA_INVALID_EVENT;
@@ -495,7 +612,7 @@ int32_t sdr_net_tcp_accept(int32_t listen_fd)
         return -1;
     }
 
-    int32_t res = -1;
+    int64_t res = -1;
     for (;;) {
         if (close_ev != WSA_INVALID_EVENT && close_ev != NULL
             && WaitForSingleObject(close_ev, 0) == WAIT_OBJECT_0) {
@@ -547,7 +664,7 @@ int32_t sdr_net_tcp_accept(int32_t listen_fd)
     return res;
 }
 
-int32_t sdr_net_tcp_connect(const char *host, int32_t port)
+int64_t sdr_net_tcp_connect(const char *host, int32_t port)
 {
     if (host == NULL || port <= 0 || port > 65535) return -1;
     if (!sdr_ensure_wsa()) return -1;
@@ -583,12 +700,12 @@ int32_t sdr_net_tcp_connect(const char *host, int32_t port)
     }
     freeaddrinfo(res);
     if (connected == INVALID_SOCKET) return -1;
-    int32_t fd = sdr_sock_alloc_fd(connected);
+    int64_t fd = sdr_sock_alloc_fd(connected);
     if (fd < 0) closesocket(connected);
     return fd;
 }
 
-static int32_t sdr_net_tcp_recv_flags(int32_t fd, void *buf, int32_t cap, int flags)
+static int32_t sdr_net_tcp_recv_flags(int64_t fd, void *buf, int32_t cap, int flags)
 {
     if (buf == NULL || cap <= 0) return 0;
     int user_nb = 0;
@@ -601,7 +718,11 @@ static int32_t sdr_net_tcp_recv_flags(int32_t fd, void *buf, int32_t cap, int fl
     for (;;) {
         if (sdr_win_sock_is_closing(fd)) break;
         int n = recv(s, (char *)buf, cap, flags);
-        if (n >= 0) { out = (int32_t)n; break; }
+        if (n >= 0) {
+            if (n == 0) sdr_win_note_peer_eof(fd);
+            out = (int32_t)n;
+            break;
+        }
         int err = WSAGetLastError();
         if (err == WSAEINTR) continue;
         if (err == WSAEWOULDBLOCK) {
@@ -616,17 +737,17 @@ static int32_t sdr_net_tcp_recv_flags(int32_t fd, void *buf, int32_t cap, int fl
     return out;
 }
 
-int32_t sdr_net_tcp_read(int32_t fd, void *buf, int32_t cap)
+int32_t sdr_net_tcp_read(int64_t fd, void *buf, int32_t cap)
 {
     return sdr_net_tcp_recv_flags(fd, buf, cap, 0);
 }
 
-int32_t sdr_net_tcp_peek(int32_t fd, void *buf, int32_t cap)
+int32_t sdr_net_tcp_peek(int64_t fd, void *buf, int32_t cap)
 {
     return sdr_net_tcp_recv_flags(fd, buf, cap, MSG_PEEK);
 }
 
-int32_t sdr_net_tcp_write(int32_t fd, const void *buf, int32_t len)
+int32_t sdr_net_tcp_write(int64_t fd, const void *buf, int32_t len)
 {
     if (buf == NULL || len <= 0) return 0;
     int user_nb = 0;
@@ -654,19 +775,19 @@ int32_t sdr_net_tcp_write(int32_t fd, const void *buf, int32_t len)
     return out;
 }
 
-static int32_t sdr_net_tcp_set_timeout_opt(int32_t fd, int optname, int32_t ms)
+static int32_t sdr_net_tcp_set_timeout_opt(int64_t fd, int optname, int32_t ms)
 {
     int32_t norm_ms = (ms <= 0) ? 0 : ms;
     SOCKET s = INVALID_SOCKET;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, fd, 1);
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(fd, 1);
     if (slot != NULL) {
-        slot->hdr.refs++;
+        slot->refs++;
         s = slot->sock;
         if (optname == SO_RCVTIMEO) slot->read_timeout_ms = norm_ms;
         else if (optname == SO_SNDTIMEO) slot->write_timeout_ms = norm_ms;
     }
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
     if (s == INVALID_SOCKET) return -1;
     DWORD timeout_ms = (DWORD)norm_ms;
     int rc = setsockopt(s, SOL_SOCKET, optname, (const char *)&timeout_ms, (int)sizeof(timeout_ms));
@@ -674,17 +795,17 @@ static int32_t sdr_net_tcp_set_timeout_opt(int32_t fd, int optname, int32_t ms)
     return (rc == 0) ? 0 : -1;
 }
 
-int32_t sdr_net_tcp_set_read_timeout(int32_t fd, int32_t ms)
+int32_t sdr_net_tcp_set_read_timeout(int64_t fd, int32_t ms)
 {
     return sdr_net_tcp_set_timeout_opt(fd, SO_RCVTIMEO, ms);
 }
 
-int32_t sdr_net_tcp_set_write_timeout(int32_t fd, int32_t ms)
+int32_t sdr_net_tcp_set_write_timeout(int64_t fd, int32_t ms)
 {
     return sdr_net_tcp_set_timeout_opt(fd, SO_SNDTIMEO, ms);
 }
 
-int32_t sdr_net_tcp_set_nodelay(int32_t fd, int32_t enabled)
+int32_t sdr_net_tcp_set_nodelay(int64_t fd, int32_t enabled)
 {
     SOCKET s = sdr_sock_acquire(fd);
     if (s == INVALID_SOCKET) return -1;
@@ -694,7 +815,7 @@ int32_t sdr_net_tcp_set_nodelay(int32_t fd, int32_t enabled)
     return (rc == 0) ? 0 : -1;
 }
 
-int32_t sdr_net_tcp_shutdown(int32_t fd, int32_t how)
+int32_t sdr_net_tcp_shutdown(int64_t fd, int32_t how)
 {
     int sd_how;
     if (how == 0) sd_how = SD_RECEIVE;
@@ -708,22 +829,22 @@ int32_t sdr_net_tcp_shutdown(int32_t fd, int32_t how)
     return (rc == 0) ? 0 : -1;
 }
 
-int32_t sdr_net_tcp_close(int32_t fd)
+int32_t sdr_net_tcp_close(int64_t fd)
 {
-    if (fd < 0) return 0;
+    if (!sdr_net_tok_is_canonical(fd)) return 0;
     SOCKET to_cancel = INVALID_SOCKET;
     WSAEVENT to_wake = WSA_INVALID_EVENT;
     int owned = 0;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, fd, 1);
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(fd, 1);
     if (slot != NULL) {
-        slot->hdr.closing = 1;
+        slot->closing = 1;
         /* Retain the owner ref across shutdown/WSASetEvent so no concurrent release can closesocket early */
         to_cancel = slot->sock;
         to_wake = slot->close_ev;
         owned = 1;
     }
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
     if (!owned) return 0;
     if (to_cancel != INVALID_SOCKET) {
         (void)shutdown(to_cancel, SD_BOTH);
@@ -734,27 +855,27 @@ int32_t sdr_net_tcp_close(int32_t fd)
     return sdr_sock_release(fd);
 }
 
-int32_t sdr_net_tcp_set_nonblocking(int32_t fd, int32_t enabled)
+int32_t sdr_net_tcp_set_nonblocking(int64_t fd, int32_t enabled)
 {
     /* All managed Windows sockets remain permanently non-blocking at the OS level
      * (FIONBIO=1, and listeners keep their WSAEventSelect intact for concurrent tcpAccept).
      * Toggling logical nonblocking updates only the PAL slot state with zero mode-switch race. */
     int32_t res = SDR_IO_CLOSED;
-    AcquireSRWLockExclusive(&_sock_tab.mu);
-    sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, fd, 1);
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(fd, 1);
     if (slot != NULL) {
         slot->nonblocking = enabled ? 1 : 0;
         res = SDR_IO_OK;
     }
-    ReleaseSRWLockExclusive(&_sock_tab.mu);
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
     return res;
 }
 
-int32_t sdr_net_tcp_try_accept(int32_t listen_fd)
+int64_t sdr_net_tcp_try_accept(int64_t listen_fd)
 {
     SOCKET ls = sdr_sock_acquire(listen_fd);
-    if (ls == INVALID_SOCKET) return SDR_IO_CLOSED;
-    int32_t res = SDR_IO_ERR_GENERIC;
+    if (ls == INVALID_SOCKET) return (int64_t)SDR_IO_CLOSED;
+    int64_t res = (int64_t)SDR_IO_ERR_GENERIC;
     for (;;) {
         SOCKET client = accept(ls, NULL, NULL);
         if (client != INVALID_SOCKET) {
@@ -763,14 +884,14 @@ int32_t sdr_net_tcp_try_accept(int32_t listen_fd)
             if (ioctlsocket(client, FIONBIO, &nb) != 0) {
                 int nb_err = WSAGetLastError();
                 closesocket(client);
-                res = sdr_io_err_from_wsa(nb_err);
+                res = (int64_t)sdr_io_err_from_wsa(nb_err);
                 break;
             }
             sdr_configure_socket(client);
             res = sdr_sock_alloc_fd_full(client, WSA_INVALID_EVENT, WSA_INVALID_EVENT, 0, 1);
             if (res < 0) {
                 closesocket(client);
-                res = SDR_IO_ERR_GENERIC;
+                res = (int64_t)SDR_IO_ERR_GENERIC;
             }
             break;
         }
@@ -778,17 +899,17 @@ int32_t sdr_net_tcp_try_accept(int32_t listen_fd)
         if (err == WSAEINTR) continue;
         if (err == WSAEWOULDBLOCK) {
             sdr_sock_note_wouldblock(listen_fd, 0);
-            res = SDR_IO_WOULDBLOCK;
+            res = (int64_t)SDR_IO_WOULDBLOCK;
             break;
         }
-        res = sdr_io_err_from_wsa(err);
+        res = (int64_t)sdr_io_err_from_wsa(err);
         break;
     }
     (void)sdr_sock_release(listen_fd);
     return res;
 }
 
-int32_t sdr_net_tcp_try_read(int32_t fd, void *buf, int32_t cap)
+int32_t sdr_net_tcp_try_read(int64_t fd, void *buf, int32_t cap)
 {
     if (buf == NULL || cap <= 0) return 0;
     SOCKET s = sdr_sock_acquire(fd);
@@ -796,7 +917,11 @@ int32_t sdr_net_tcp_try_read(int32_t fd, void *buf, int32_t cap)
     int32_t out = SDR_IO_ERR_GENERIC;
     for (;;) {
         int n = recv(s, (char *)buf, cap, 0);
-        if (n >= 0) { out = (int32_t)n; break; }
+        if (n >= 0) {
+            if (n == 0) sdr_win_note_peer_eof(fd);
+            out = (int32_t)n;
+            break;
+        }
         int err = WSAGetLastError();
         if (err == WSAEINTR) continue;
         if (err == WSAEWOULDBLOCK) {
@@ -811,7 +936,7 @@ int32_t sdr_net_tcp_try_read(int32_t fd, void *buf, int32_t cap)
     return out;
 }
 
-int32_t sdr_net_tcp_try_write(int32_t fd, const void *buf, int32_t len)
+int32_t sdr_net_tcp_try_write(int64_t fd, const void *buf, int32_t len)
 {
     if (buf == NULL || len <= 0) return 0;
     SOCKET s = sdr_sock_acquire(fd);
@@ -834,10 +959,10 @@ int32_t sdr_net_tcp_try_write(int32_t fd, const void *buf, int32_t len)
     return out;
 }
 
-int32_t sdr_net_tcp_connect_nonblocking(const char *host, int32_t port)
+int64_t sdr_net_tcp_connect_nonblocking(const char *host, int32_t port)
 {
-    if (host == NULL || port <= 0 || port > 65535) return SDR_IO_INVALID_ARG;
-    if (!sdr_ensure_wsa()) return SDR_IO_ERR_GENERIC;
+    if (host == NULL || port <= 0 || port > 65535) return (int64_t)SDR_IO_INVALID_ARG;
+    if (!sdr_ensure_wsa()) return (int64_t)SDR_IO_ERR_GENERIC;
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
 
@@ -848,7 +973,7 @@ int32_t sdr_net_tcp_connect_nonblocking(const char *host, int32_t port)
 
     struct addrinfo *res = NULL;
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
-        return SDR_IO_INVALID_ARG;
+        return (int64_t)SDR_IO_INVALID_ARG;
     }
 
     SOCKET connected = INVALID_SOCKET;
@@ -880,16 +1005,16 @@ int32_t sdr_net_tcp_connect_nonblocking(const char *host, int32_t port)
         closesocket(cand);
     }
     freeaddrinfo(res);
-    if (connected == INVALID_SOCKET) return sdr_io_err_from_wsa(last_err);
-    int32_t fd = sdr_sock_alloc_fd_full(connected, WSA_INVALID_EVENT, WSA_INVALID_EVENT, 0, 1);
+    if (connected == INVALID_SOCKET) return (int64_t)sdr_io_err_from_wsa(last_err);
+    int64_t fd = sdr_sock_alloc_fd_full(connected, WSA_INVALID_EVENT, WSA_INVALID_EVENT, 0, 1);
     if (fd < 0) {
         closesocket(connected);
-        return SDR_IO_ERR_GENERIC;
+        return (int64_t)SDR_IO_ERR_GENERIC;
     }
     return fd;
 }
 
-int32_t sdr_net_tcp_take_error(int32_t fd)
+int32_t sdr_net_tcp_take_error(int64_t fd)
 {
     SOCKET s = sdr_sock_acquire(fd);
     if (s == INVALID_SOCKET) return SDR_IO_CLOSED;
@@ -937,11 +1062,12 @@ int32_t sdr_net_tcp_take_error(int32_t fd)
 #include <time.h>
 #include <unistd.h>
 
-/* ---- POSIX TCP socket helpers (`sys.net`) with generational refcounted handle table ----
+/* ---- POSIX TCP socket helpers (`sys.net`) with 62-bit chunked generational handle table ----
  *
- * Every managed `sys.net` socket (`TcpListener` / `TcpStream`) is represented by a 31-bit
- * generational token `(gen << 14) | idx` backed by a stable chunked slot table (identical in
- * spirit to the Windows Winsock2 table).
+ * Every managed `sys.net` socket (`TcpListener` / `TcpStream`) is represented by a positive
+ * 62-bit generational token `(gen << 20) | idx` backed by a stable chunked slot table
+ * (up to 1,048,576 simultaneous sockets across 4096 chunks of 256 slots, ~4.4 trillion
+ * retirements per slot, O(1) free-list alloc/release — matching the Windows Winsock2 table).
  *
  * - All managed sockets remain permanently `O_NONBLOCK` at the OS kernel level so `tcpTryAccept` /
  *   `tcpTryRead` / `tcpTryWrite` NEVER block regardless of logical mode toggles.
@@ -953,17 +1079,12 @@ int32_t sdr_net_tcp_take_error(int32_t fd)
  *   exits — eliminating concurrent close/fd-reuse races across all POSIX operations.
  */
 
-#define SDR_POSIX_SOCK_CHUNK_BITS 6
-#define SDR_POSIX_SOCK_CHUNK_SIZE (1u << SDR_POSIX_SOCK_CHUNK_BITS)
-#define SDR_POSIX_SOCK_MAX_CHUNKS 256u
-#define SDR_POSIX_SOCK_IDX_BITS   14
-#define SDR_POSIX_SOCK_IDX_MASK   ((1u << SDR_POSIX_SOCK_IDX_BITS) - 1u)
-#define SDR_POSIX_SOCK_GEN_MASK   0x1FFFFu
-#define SDR_POSIX_SOCK_MAX_SLOTS  (SDR_POSIX_SOCK_CHUNK_SIZE * SDR_POSIX_SOCK_MAX_CHUNKS)
+#define SDR_POSIX_SOCK_FREE_NONE UINT32_MAX
 
 typedef struct {
     uint32_t idx;
-    uint32_t gen;
+    uint32_t next_free;
+    uint64_t gen;
     uint32_t refs;
     int in_use;
     int closing;
@@ -975,68 +1096,57 @@ typedef struct {
 } sdr_posix_sock_slot_t;
 
 static pthread_mutex_t g_posix_tab_mu = PTHREAD_MUTEX_INITIALIZER;
-static sdr_posix_sock_slot_t *g_posix_chunks[SDR_POSIX_SOCK_MAX_CHUNKS];
+static sdr_posix_sock_slot_t *g_posix_chunks[SDR_NET_TOK_MAX_CHUNKS];
 static uint32_t g_posix_num_chunks = 0;
-
-static inline int32_t sdr_posix_tok_make(uint32_t idx, uint32_t gen)
-{
-    return (int32_t)(((gen & SDR_POSIX_SOCK_GEN_MASK) << SDR_POSIX_SOCK_IDX_BITS)
-        | (idx & SDR_POSIX_SOCK_IDX_MASK));
-}
-
-static inline uint32_t sdr_posix_tok_idx(int32_t tok)
-{
-    return ((uint32_t)tok) & SDR_POSIX_SOCK_IDX_MASK;
-}
-
-static inline uint32_t sdr_posix_tok_gen(int32_t tok)
-{
-    return (((uint32_t)tok) >> SDR_POSIX_SOCK_IDX_BITS) & SDR_POSIX_SOCK_GEN_MASK;
-}
+static uint32_t g_posix_free_head = SDR_POSIX_SOCK_FREE_NONE;
 
 static inline sdr_posix_sock_slot_t *sdr_posix_slot_by_idx_locked(uint32_t idx)
 {
-    uint32_t ci = idx >> SDR_POSIX_SOCK_CHUNK_BITS;
+    uint32_t ci = idx >> SDR_NET_TOK_CHUNK_BITS;
     if (ci >= g_posix_num_chunks) return NULL;
     sdr_posix_sock_slot_t *chunk = g_posix_chunks[ci];
     if (chunk == NULL) return NULL;
-    return &chunk[idx & (SDR_POSIX_SOCK_CHUNK_SIZE - 1u)];
+    return &chunk[idx & (SDR_NET_TOK_CHUNK_SIZE - 1u)];
 }
 
-static int32_t sdr_posix_sock_alloc(int fd, int wake_r, int wake_w, int is_listener, int nonblocking)
+static int64_t sdr_posix_sock_alloc(int fd, int wake_r, int wake_w, int is_listener, int nonblocking)
 {
     pthread_mutex_lock(&g_posix_tab_mu);
     sdr_posix_sock_slot_t *chosen = NULL;
-    for (uint32_t ci = 0; ci < g_posix_num_chunks && chosen == NULL; ci++) {
-        sdr_posix_sock_slot_t *chunk = g_posix_chunks[ci];
-        for (uint32_t j = 0; j < SDR_POSIX_SOCK_CHUNK_SIZE; j++) {
-            if (!chunk[j].in_use) {
-                chosen = &chunk[j];
-                if (chosen->gen == 0u) chosen->gen = 1u;
-                break;
-            }
+    if (g_posix_free_head != SDR_POSIX_SOCK_FREE_NONE) {
+        chosen = sdr_posix_slot_by_idx_locked(g_posix_free_head);
+        if (chosen != NULL) {
+            g_posix_free_head = chosen->next_free;
+            chosen->next_free = SDR_POSIX_SOCK_FREE_NONE;
+            if (chosen->gen == 0ULL) chosen->gen = 1ULL;
         }
     }
-    if (chosen == NULL && g_posix_num_chunks < SDR_POSIX_SOCK_MAX_CHUNKS) {
+    if (chosen == NULL && g_posix_num_chunks < SDR_NET_TOK_MAX_CHUNKS) {
         sdr_posix_sock_slot_t *chunk = (sdr_posix_sock_slot_t *)calloc(
-            SDR_POSIX_SOCK_CHUNK_SIZE,
+            SDR_NET_TOK_CHUNK_SIZE,
             sizeof(sdr_posix_sock_slot_t)
         );
         if (chunk != NULL) {
             uint32_t ci = g_posix_num_chunks;
-            for (uint32_t j = 0; j < SDR_POSIX_SOCK_CHUNK_SIZE; j++) {
-                chunk[j].idx = (ci << SDR_POSIX_SOCK_CHUNK_BITS) | j;
-                chunk[j].gen = 1u;
+            uint32_t base = ci << SDR_NET_TOK_CHUNK_BITS;
+            for (uint32_t j = 0; j < SDR_NET_TOK_CHUNK_SIZE; j++) {
+                chunk[j].idx = base | j;
+                chunk[j].gen = 1ULL;
                 chunk[j].fd = -1;
                 chunk[j].wake_r = -1;
                 chunk[j].wake_w = -1;
+                chunk[j].next_free = (j + 1u < SDR_NET_TOK_CHUNK_SIZE)
+                    ? (base | (j + 1u))
+                    : g_posix_free_head;
             }
             g_posix_chunks[ci] = chunk;
             g_posix_num_chunks = ci + 1u;
             chosen = &chunk[0];
+            g_posix_free_head = (SDR_NET_TOK_CHUNK_SIZE > 1u) ? (base | 1u) : g_posix_free_head;
+            chosen->next_free = SDR_POSIX_SOCK_FREE_NONE;
         }
     }
-    int32_t tok = -1;
+    int64_t tok = -1;
     if (chosen != NULL) {
         chosen->in_use = 1;
         __atomic_store_n(&chosen->closing, 0, __ATOMIC_RELEASE);
@@ -1046,14 +1156,14 @@ static int32_t sdr_posix_sock_alloc(int fd, int wake_r, int wake_w, int is_liste
         chosen->wake_w = wake_w;
         chosen->is_listener = is_listener;
         chosen->nonblocking = nonblocking ? 1 : 0;
-        tok = sdr_posix_tok_make(chosen->idx, chosen->gen);
+        tok = sdr_net_tok_make(chosen->idx, chosen->gen);
     }
     pthread_mutex_unlock(&g_posix_tab_mu);
     return tok;
 }
 
 static sdr_posix_sock_slot_t *sdr_posix_sock_acquire(
-    int32_t tok,
+    int64_t tok,
     int *out_fd,
     int *out_wake_r,
     int *out_user_nb
@@ -1062,10 +1172,9 @@ static sdr_posix_sock_slot_t *sdr_posix_sock_acquire(
     if (out_fd != NULL) *out_fd = -1;
     if (out_wake_r != NULL) *out_wake_r = -1;
     if (out_user_nb != NULL) *out_user_nb = 0;
-    if (tok < 0) return NULL;
-    uint32_t idx = sdr_posix_tok_idx(tok);
-    uint32_t gen = sdr_posix_tok_gen(tok);
-    if (gen == 0u || idx >= SDR_POSIX_SOCK_MAX_SLOTS) return NULL;
+    if (!sdr_net_tok_is_canonical(tok)) return NULL;
+    uint32_t idx = sdr_net_tok_idx(tok);
+    uint64_t gen = sdr_net_tok_gen(tok);
 
     sdr_posix_sock_slot_t *res = NULL;
     pthread_mutex_lock(&g_posix_tab_mu);
@@ -1099,9 +1208,11 @@ static int sdr_posix_sock_release(sdr_posix_sock_slot_t *slot)
         slot->wake_w = -1;
         slot->is_listener = 0;
         slot->nonblocking = 0;
-        slot->gen = (slot->gen >= SDR_POSIX_SOCK_GEN_MASK) ? 1u : (slot->gen + 1u);
+        slot->gen = sdr_net_tok_next_gen(slot->gen);
         slot->in_use = 0;
         __atomic_store_n(&slot->closing, 0, __ATOMIC_RELEASE);
+        slot->next_free = g_posix_free_head;
+        g_posix_free_head = slot->idx;
     }
     pthread_mutex_unlock(&g_posix_tab_mu);
     if (ww_to_close >= 0) (void)close(ww_to_close);
@@ -1112,19 +1223,18 @@ static int sdr_posix_sock_release(sdr_posix_sock_slot_t *slot)
 
 /* ---- Internal bridge exported for `sdr_os_poll.c` on POSIX ---- */
 
-int sdr_net_posix_acquire_fd(int32_t tok)
+int sdr_net_posix_acquire_fd(int64_t tok)
 {
     int fd = -1;
     sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
     return (slot != NULL) ? fd : -1;
 }
 
-void sdr_net_posix_release_fd(int32_t tok)
+void sdr_net_posix_release_fd(int64_t tok)
 {
-    if (tok < 0) return;
-    uint32_t idx = sdr_posix_tok_idx(tok);
-    uint32_t gen = sdr_posix_tok_gen(tok);
-    if (gen == 0u || idx >= SDR_POSIX_SOCK_MAX_SLOTS) return;
+    if (!sdr_net_tok_is_canonical(tok)) return;
+    uint32_t idx = sdr_net_tok_idx(tok);
+    uint64_t gen = sdr_net_tok_gen(tok);
 
     int fd_to_close = -1;
     int wr_to_close = -1;
@@ -1142,9 +1252,11 @@ void sdr_net_posix_release_fd(int32_t tok)
             slot->wake_w = -1;
             slot->is_listener = 0;
             slot->nonblocking = 0;
-            slot->gen = (slot->gen >= SDR_POSIX_SOCK_GEN_MASK) ? 1u : (slot->gen + 1u);
+            slot->gen = sdr_net_tok_next_gen(slot->gen);
             slot->in_use = 0;
             __atomic_store_n(&slot->closing, 0, __ATOMIC_RELEASE);
+            slot->next_free = g_posix_free_head;
+            g_posix_free_head = slot->idx;
         }
     }
     pthread_mutex_unlock(&g_posix_tab_mu);
@@ -1239,7 +1351,7 @@ static void sdr_configure_socket(int fd)
 #endif
 }
 
-int32_t sdr_net_tcp_listen(const char *host, int32_t port, int32_t backlog)
+int64_t sdr_net_tcp_listen(const char *host, int32_t port, int32_t backlog)
 {
     if (port < 0 || port > 65535) return -1;
     int sock_type = SOCK_STREAM;
@@ -1295,7 +1407,7 @@ int32_t sdr_net_tcp_listen(const char *host, int32_t port, int32_t backlog)
     (void)sdr_set_nonblocking_fd(pfd[0], 1);
     (void)sdr_set_nonblocking_fd(pfd[1], 1);
 
-    int32_t tok = sdr_posix_sock_alloc(fd, pfd[0], pfd[1], 1, 0);
+    int64_t tok = sdr_posix_sock_alloc(fd, pfd[0], pfd[1], 1, 0);
     if (tok < 0) {
         close(pfd[0]);
         close(pfd[1]);
@@ -1305,7 +1417,7 @@ int32_t sdr_net_tcp_listen(const char *host, int32_t port, int32_t backlog)
     return tok;
 }
 
-int32_t sdr_net_tcp_local_port(int32_t tok)
+int32_t sdr_net_tcp_local_port(int64_t tok)
 {
     int fd = -1;
     sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
@@ -1319,7 +1431,7 @@ int32_t sdr_net_tcp_local_port(int32_t tok)
     return (int32_t)ntohs(addr.sin_port);
 }
 
-int32_t sdr_net_tcp_accept(int32_t listen_tok)
+int64_t sdr_net_tcp_accept(int64_t listen_tok)
 {
     int listen_fd = -1;
     int wake_r = -1;
@@ -1334,7 +1446,7 @@ int32_t sdr_net_tcp_accept(int32_t listen_tok)
     int tms_loaded = 0;
     int has_deadline = 0;
     int64_t deadline = 0;
-    int32_t res = -1;
+    int64_t res = -1;
 
     for (;;) {
         if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) {
@@ -1409,7 +1521,7 @@ int32_t sdr_net_tcp_accept(int32_t listen_tok)
     return res;
 }
 
-int32_t sdr_net_tcp_connect(const char *host, int32_t port)
+int64_t sdr_net_tcp_connect(const char *host, int32_t port)
 {
     if (host == NULL || port <= 0 || port > 65535) return -1;
     char port_str[16];
@@ -1447,12 +1559,12 @@ int32_t sdr_net_tcp_connect(const char *host, int32_t port)
     }
     freeaddrinfo(res);
     if (fd < 0) return -1;
-    int32_t tok = sdr_posix_sock_alloc(fd, -1, -1, 0, 0);
+    int64_t tok = sdr_posix_sock_alloc(fd, -1, -1, 0, 0);
     if (tok < 0) close(fd);
     return tok;
 }
 
-static int32_t sdr_net_tcp_recv_flags(int32_t tok, void *buf, int32_t cap, int flags)
+static int32_t sdr_net_tcp_recv_flags(int64_t tok, void *buf, int32_t cap, int flags)
 {
     if (buf == NULL || cap <= 0) return 0;
     int fd = -1;
@@ -1493,17 +1605,17 @@ static int32_t sdr_net_tcp_recv_flags(int32_t tok, void *buf, int32_t cap, int f
     return out;
 }
 
-int32_t sdr_net_tcp_read(int32_t tok, void *buf, int32_t cap)
+int32_t sdr_net_tcp_read(int64_t tok, void *buf, int32_t cap)
 {
     return sdr_net_tcp_recv_flags(tok, buf, cap, 0);
 }
 
-int32_t sdr_net_tcp_peek(int32_t tok, void *buf, int32_t cap)
+int32_t sdr_net_tcp_peek(int64_t tok, void *buf, int32_t cap)
 {
     return sdr_net_tcp_recv_flags(tok, buf, cap, MSG_PEEK);
 }
 
-int32_t sdr_net_tcp_write(int32_t tok, const void *buf, int32_t len)
+int32_t sdr_net_tcp_write(int64_t tok, const void *buf, int32_t len)
 {
     if (buf == NULL || len <= 0) return 0;
     int fd = -1;
@@ -1548,12 +1660,11 @@ int32_t sdr_net_tcp_write(int32_t tok, const void *buf, int32_t len)
     return out;
 }
 
-int32_t sdr_net_tcp_close(int32_t tok)
+int32_t sdr_net_tcp_close(int64_t tok)
 {
-    if (tok < 0) return 0;
-    uint32_t idx = sdr_posix_tok_idx(tok);
-    uint32_t gen = sdr_posix_tok_gen(tok);
-    if (gen == 0u || idx >= SDR_POSIX_SOCK_MAX_SLOTS) return 0;
+    if (!sdr_net_tok_is_canonical(tok)) return 0;
+    uint32_t idx = sdr_net_tok_idx(tok);
+    uint64_t gen = sdr_net_tok_gen(tok);
 
     sdr_posix_sock_slot_t *slot = NULL;
     int wake_w = -1;
@@ -1587,7 +1698,7 @@ int32_t sdr_net_tcp_close(int32_t tok)
     return (int32_t)sdr_posix_sock_release(slot);
 }
 
-static int32_t sdr_net_tcp_set_timeout_opt(int32_t tok, int optname, int32_t ms)
+static int32_t sdr_net_tcp_set_timeout_opt(int64_t tok, int optname, int32_t ms)
 {
     int fd = -1;
     sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
@@ -1608,17 +1719,17 @@ static int32_t sdr_net_tcp_set_timeout_opt(int32_t tok, int optname, int32_t ms)
     return (rc == 0) ? 0 : -1;
 }
 
-int32_t sdr_net_tcp_set_read_timeout(int32_t tok, int32_t ms)
+int32_t sdr_net_tcp_set_read_timeout(int64_t tok, int32_t ms)
 {
     return sdr_net_tcp_set_timeout_opt(tok, SO_RCVTIMEO, ms);
 }
 
-int32_t sdr_net_tcp_set_write_timeout(int32_t tok, int32_t ms)
+int32_t sdr_net_tcp_set_write_timeout(int64_t tok, int32_t ms)
 {
     return sdr_net_tcp_set_timeout_opt(tok, SO_SNDTIMEO, ms);
 }
 
-int32_t sdr_net_tcp_set_nodelay(int32_t tok, int32_t enabled)
+int32_t sdr_net_tcp_set_nodelay(int64_t tok, int32_t enabled)
 {
     int fd = -1;
     sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
@@ -1632,7 +1743,7 @@ int32_t sdr_net_tcp_set_nodelay(int32_t tok, int32_t enabled)
     return (rc == 0) ? 0 : -1;
 }
 
-int32_t sdr_net_tcp_shutdown(int32_t tok, int32_t how)
+int32_t sdr_net_tcp_shutdown(int64_t tok, int32_t how)
 {
     int sd_how;
     if (how == 0) sd_how = SHUT_RD;
@@ -1650,12 +1761,11 @@ int32_t sdr_net_tcp_shutdown(int32_t tok, int32_t how)
     return (rc == 0) ? 0 : -1;
 }
 
-int32_t sdr_net_tcp_set_nonblocking(int32_t tok, int32_t enabled)
+int32_t sdr_net_tcp_set_nonblocking(int64_t tok, int32_t enabled)
 {
-    if (tok < 0) return SDR_IO_CLOSED;
-    uint32_t idx = sdr_posix_tok_idx(tok);
-    uint32_t gen = sdr_posix_tok_gen(tok);
-    if (gen == 0u || idx >= SDR_POSIX_SOCK_MAX_SLOTS) return SDR_IO_CLOSED;
+    if (!sdr_net_tok_is_canonical(tok)) return SDR_IO_CLOSED;
+    uint32_t idx = sdr_net_tok_idx(tok);
+    uint64_t gen = sdr_net_tok_gen(tok);
 
     int32_t rc = SDR_IO_CLOSED;
     pthread_mutex_lock(&g_posix_tab_mu);
@@ -1670,18 +1780,18 @@ int32_t sdr_net_tcp_set_nonblocking(int32_t tok, int32_t enabled)
     return rc;
 }
 
-int32_t sdr_net_tcp_try_accept(int32_t listen_tok)
+int64_t sdr_net_tcp_try_accept(int64_t listen_tok)
 {
     int listen_fd = -1;
     sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(listen_tok, &listen_fd, NULL, NULL);
     if (slot == NULL || listen_fd < 0) {
         if (slot != NULL) (void)sdr_posix_sock_release(slot);
-        return SDR_IO_CLOSED;
+        return (int64_t)SDR_IO_CLOSED;
     }
-    int32_t res = SDR_IO_ERR_GENERIC;
+    int64_t res = (int64_t)SDR_IO_ERR_GENERIC;
     for (;;) {
         if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) {
-            res = SDR_IO_CLOSED;
+            res = (int64_t)SDR_IO_CLOSED;
             break;
         }
 #if defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
@@ -1694,7 +1804,7 @@ int32_t sdr_net_tcp_try_accept(int32_t listen_tok)
         if (client >= 0) {
             if (__atomic_load_n(&slot->closing, __ATOMIC_ACQUIRE) != 0) {
                 close(client);
-                res = SDR_IO_CLOSED;
+                res = (int64_t)SDR_IO_CLOSED;
                 break;
             }
             sdr_configure_socket(client);
@@ -1702,27 +1812,27 @@ int32_t sdr_net_tcp_try_accept(int32_t listen_tok)
             int32_t nb_rc = sdr_set_nonblocking_fd(client, 1);
             if (nb_rc != SDR_IO_OK) {
                 close(client);
-                res = nb_rc;
+                res = (int64_t)nb_rc;
                 break;
             }
 #endif
             res = sdr_posix_sock_alloc(client, -1, -1, 0, 1);
             if (res < 0) {
                 close(client);
-                res = SDR_IO_ERR_GENERIC;
+                res = (int64_t)SDR_IO_ERR_GENERIC;
             }
             break;
         }
         int err = errno;
         if (err == EINTR) continue;
-        res = sdr_io_err_from_errno(err);
+        res = (int64_t)sdr_io_err_from_errno(err);
         break;
     }
     (void)sdr_posix_sock_release(slot);
     return res;
 }
 
-int32_t sdr_net_tcp_try_read(int32_t tok, void *buf, int32_t cap)
+int32_t sdr_net_tcp_try_read(int64_t tok, void *buf, int32_t cap)
 {
     if (buf == NULL || cap <= 0) return 0;
     int fd = -1;
@@ -1752,7 +1862,7 @@ int32_t sdr_net_tcp_try_read(int32_t tok, void *buf, int32_t cap)
     return res;
 }
 
-int32_t sdr_net_tcp_try_write(int32_t tok, const void *buf, int32_t len)
+int32_t sdr_net_tcp_try_write(int64_t tok, const void *buf, int32_t len)
 {
     if (buf == NULL || len <= 0) return 0;
     int fd = -1;
@@ -1785,9 +1895,9 @@ int32_t sdr_net_tcp_try_write(int32_t tok, const void *buf, int32_t len)
     return res;
 }
 
-int32_t sdr_net_tcp_connect_nonblocking(const char *host, int32_t port)
+int64_t sdr_net_tcp_connect_nonblocking(const char *host, int32_t port)
 {
-    if (host == NULL || port <= 0 || port > 65535) return SDR_IO_INVALID_ARG;
+    if (host == NULL || port <= 0 || port > 65535) return (int64_t)SDR_IO_INVALID_ARG;
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
 
@@ -1798,7 +1908,7 @@ int32_t sdr_net_tcp_connect_nonblocking(const char *host, int32_t port)
 
     struct addrinfo *res = NULL;
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
-        return SDR_IO_INVALID_ARG;
+        return (int64_t)SDR_IO_INVALID_ARG;
     }
 
     int fd = -1;
@@ -1838,18 +1948,18 @@ int32_t sdr_net_tcp_connect_nonblocking(const char *host, int32_t port)
     }
     freeaddrinfo(res);
     if (fd >= 0) {
-        int32_t tok = sdr_posix_sock_alloc(fd, -1, -1, 0, 1);
+        int64_t tok = sdr_posix_sock_alloc(fd, -1, -1, 0, 1);
         if (tok < 0) {
             close(fd);
-            return SDR_IO_ERR_GENERIC;
+            return (int64_t)SDR_IO_ERR_GENERIC;
         }
         return tok;
     }
-    if (last_err == EAGAIN) return SDR_IO_WOULDBLOCK;
-    return sdr_io_err_from_errno(last_err);
+    if (last_err == EAGAIN) return (int64_t)SDR_IO_WOULDBLOCK;
+    return (int64_t)sdr_io_err_from_errno(last_err);
 }
 
-int32_t sdr_net_tcp_take_error(int32_t tok)
+int32_t sdr_net_tcp_take_error(int64_t tok)
 {
     int fd = -1;
     sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);

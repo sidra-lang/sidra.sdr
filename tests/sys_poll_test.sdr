@@ -1647,13 +1647,18 @@ def testManagedSocketCloseWithoutRemoveReuse(): Void = {
         let evs = pollEventsNew(8);
 
         // 1. Reject non-canonical managed socket handles upfront on all platforms
+        //    (valid tokens are positive 62-bit `(gen << 20) | idx` with non-zero generation)
         let badNeg = pollSourceFromNetHandle(-1);
-        let badWide = pollSourceFromNetHandle(2147483648);
+        let badZero = pollSourceFromNetHandle(0);
+        let badZeroGen = pollSourceFromNetHandle(1);
+        let badWide = pollSourceFromNetHandle(4611686018427387904);
         let rNeg = match pollerRegister(p, badNeg, PollToken(1), interestRead()) { Err(IoInvalidArg) -> true, _ -> false };
-        let rWide = match pollerRegister(p, badWide, PollToken(2), interestRead()) { Err(IoInvalidArg) -> true, _ -> false };
-        let mNeg = match pollerModify(p, badNeg, PollToken(3), interestRead()) { Err(IoInvalidArg) -> true, _ -> false };
+        let rZero = match pollerRegister(p, badZero, PollToken(2), interestRead()) { Err(IoInvalidArg) -> true, _ -> false };
+        let rZeroGen = match pollerRegister(p, badZeroGen, PollToken(3), interestRead()) { Err(IoInvalidArg) -> true, _ -> false };
+        let rWide = match pollerRegister(p, badWide, PollToken(4), interestRead()) { Err(IoInvalidArg) -> true, _ -> false };
+        let mNeg = match pollerModify(p, badNeg, PollToken(5), interestRead()) { Err(IoInvalidArg) -> true, _ -> false };
         let dWide = match pollerRemove(p, badWide) { Err(IoInvalidArg) -> true, _ -> false };
-        assert(rNeg && rWide && mNeg && dWide);
+        assert(rNeg && rZero && rZeroGen && rWide && mNeg && dWide);
 
         // 2. Register managed stream, close it WITHOUT pollerRemove, immediately open replacement
         //    stream (reusing the same OS fd on POSIX) and register on the SAME Poller!
@@ -1717,6 +1722,151 @@ def testManagedSocketCloseWithoutRemoveReuse(): Void = {
     tcpCloseListener(listener)
 }
 
+def testConcurrentReadersPeerEof(): Void = {
+    // Round 3 Finding #1 regression: TWO concurrent blocking readers on the same stream must
+    // BOTH wake and observe clean EOF (Ok(0)) on peer graceful ShutdownWrite, while local writes
+    // remain functional after peer half-close.
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "eof readers listen");
+    let port = tcpLocalPort(listener);
+    let round = cell 0;
+    while (@round < 10) {
+        let client = unwrapOk(tcpConnect("127.0.0.1", port), "eof readers connect");
+        let server = unwrapOk(tcpAccept(listener), "eof readers accept");
+        let entered = atomicNew(0);
+        let done = atomicNew(0);
+        let tripped = atomicNew(0);
+
+        let spawnReader = () -> spawn(() -> {
+            let b = bytesZeroed(16);
+            let _ = atomicAdd(entered, 1);
+            match tcpReadBytes(server, b, 16) {
+                Ok(0) -> 1,
+                _ -> 0,
+            }
+        });
+
+        let r1 = spawnReader();
+        let r2 = spawnReader();
+        let watchdog = spawn(() -> {
+            let dl = monotonicMs() + 3000;
+            while (atomicLoad(done) == 0 && monotonicMs() < dl) { sleepMs(5) };
+            if (atomicLoad(done) == 0) {
+                atomicStore(tripped, 1);
+                tcpClose(server)
+            } else ();
+            ()
+        });
+
+        while (atomicLoad(entered) < 2) { sleepMs(1) };
+        sleepMs(20);
+
+        // Graceful peer half-close (FIN): both readers must wake with Ok(0)
+        let _ = unwrapOk(tcpShutdown(client, ShutdownWrite), "eof readers peer shutdownWrite");
+        let eofCount = await(r1) + await(r2);
+        atomicStore(done, 1);
+        let _ = await(watchdog);
+
+        assert(atomicLoad(tripped) == 0);
+        assert(eofCount == 2);
+
+        // Peer half-close must still allow local writes from server -> client
+        let _ = unwrapOk(tcpWriteBytes(server, bytesFromString("ok"), 2), "eof readers server write");
+        let reply = bytesZeroed(2);
+        let _ = unwrapOk(tcpReadExactBytes(client, reply, 2), "eof readers client read");
+        assert(bytesToString(reply) == "ok");
+
+        tcpClose(server);
+        tcpClose(client);
+        round <- @round + 1
+    };
+    tcpCloseListener(listener)
+}
+
+def testConcurrentLevelWaitersNoStall(): Void = {
+    // Round 3 Finding #2 regression: concurrent Level waiters must NEVER miss a rearm
+    // wakeup even when one waiter consumes the Level completion while another is entering pollWait.
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "lvl waiters listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+    writeAllNonBlocking(client, bytesFromString("level_ready"));
+
+    let round = cell 0;
+    while (@round < 20) {
+        let p = unwrapIo(pollerNew(), "lvl waiters pollerNew");
+        let _ = unwrapIo(pollerRegister(p, server, PollToken(8888), interestWithMode(interestRead(), Level)), "lvl waiters reg");
+        let done = atomicNew(0);
+        let tripped = atomicNew(0);
+
+        let spawnLvlWaiter = () -> spawn(() -> {
+            let ev = pollEventsNew(4);
+            match pollWait(p, ev, BlockForever) {
+                Ok(n) -> if (n >= 1 && pollEventAt(ev, 0).token == PollToken(8888) && pollEventAt(ev, 0).readable) 1 else 0,
+                _ -> 0,
+            }
+        });
+
+        let watchdog = spawn(() -> {
+            let dl = monotonicMs() + 3000;
+            while (atomicLoad(done) == 0 && monotonicMs() < dl) { sleepMs(5) };
+            if (atomicLoad(done) == 0) {
+                atomicStore(tripped, 1);
+                pollerClose(p)
+            } else ();
+            ()
+        });
+
+        let w1 = spawnLvlWaiter();
+        let w2 = spawnLvlWaiter();
+        let got = await(w1) + await(w2);
+        atomicStore(done, 1);
+        let _ = await(watchdog);
+
+        assert(atomicLoad(tripped) == 0);
+        assert(got == 2);
+        pollerClose(p);
+        round <- @round + 1
+    };
+
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testRepeatedOneshotCloseWithoutRemove(): Void = {
+    // Round 3 Finding #3 regression: repeated register(Oneshot) -> deliver -> tcpClose without
+    // pollerRemove on a long-lived Poller must reclaim closed disarmed entries instead of leaking.
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "oneshot gc listen");
+    let port = tcpLocalPort(listener);
+    let _ = unwrapIo(withPoller((p) -> {
+        let evs = pollEventsNew(8);
+        let round = cell 0;
+        while (@round < 80) {
+            let r = @round;
+            let (s, c) = makeLoopbackPair(listener, port);
+            let tok = PollToken(9000 + r);
+            pollerRegister(p, s, tok, interestWithMode(interestRead(), Oneshot))?;
+            writeAllNonBlocking(c, bytesFromString("1"));
+            let n = pollWait(p, evs, AfterMs(2000))?;
+            assert(n == 1 && pollEventAt(evs, 0).token == tok && pollEventAt(evs, 0).readable);
+            // Close without pollerRemove while Oneshot entry is active=1, armed=0
+            tcpClose(s);
+            tcpClose(c);
+            round <- r + 1
+        };
+        // Final live socket on the same Poller must register & fire cleanly after reclamation
+        let (sFinal, cFinal) = makeLoopbackPair(listener, port);
+        pollerRegister(p, sFinal, PollToken(9999), interestRead())?;
+        writeAllNonBlocking(cFinal, bytesFromString("ok"));
+        let nf = pollWait(p, evs, AfterMs(2000))?;
+        assert(nf == 1 && pollEventAt(evs, 0).token == PollToken(9999) && pollEventAt(evs, 0).readable);
+        pollerRemove(p, sFinal)?;
+        tcpClose(sFinal);
+        tcpClose(cFinal);
+        Ok(())
+    }), "repeated oneshot close without remove");
+    tcpCloseListener(listener)
+}
+
 def testPollEventsCapacityBounds(): Void = {
     let maxCap = pollEventsMaxCap();
     assert(maxCap == 65536);
@@ -1754,6 +1904,9 @@ def main(): Void = {
     testConcurrentRegisterCloseAndMigration();
     testConcurrentWaitersNoExtraPollWait();
     testManagedSocketCloseWithoutRemoveReuse();
+    testConcurrentReadersPeerEof();
+    testConcurrentLevelWaitersNoStall();
+    testRepeatedOneshotCloseWithoutRemove();
     testPollEventsCapacityBounds();
     testMulticoreStwGcDuringPollWait();
     testEdgeEchoReactorStress(64);
