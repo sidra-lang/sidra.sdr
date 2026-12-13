@@ -33,6 +33,10 @@ use sys.net.{
 }
 
 extern "gc_collect_major" def gcCollectMajor(): Void
+extern noalloc "sdr_poll_win_test_arm_rearm_fail" def rtPollWinTestArmRearmFail(
+    rawHandle: Int, count: Int32
+): Int32
+extern noalloc "sdr_poll_win_test_full_batch_defer_count" def rtPollWinTestFullBatchDeferCount(): Int32
 
 def unwrapOk(res: Result a e, label: String): a = match res {
     Ok(v) -> v,
@@ -2247,6 +2251,186 @@ def testPollEventsCapacityBounds(): Void = {
     ()
 }
 
+// Windows full-batch (max_events=1) deferred Edge rearm regression:
+// Proves that when replacement preparation fails on stream X (which has armed=1 with a
+// reduced mask excluding RECEIVE) while the output batch is already full, `needs_rearm`
+// remains eligible on the next scan despite `armed == 1`, either re-establishing RECEIVE
+// interest (Case A) or emitting REG_LOST (Case B) so untimed readers never strand.
+def testWinFullBatchDeferredEdgeRearm(): Void =
+    if (i32ToInt(rtPollWinTestArmRearmFail(0, 0i32)) != 0) {
+        let l = unwrapOk(tcpListen("127.0.0.1", 0), "win-fb listen");
+        let port = tcpLocalPort(l);
+        let p = unwrapIo(pollerNew(), "win-fb poller");
+        let evs8 = pollEventsNew(8);
+        let evs1 = pollEventsNew(1);
+
+        // Case A: transient 1-shot failure on full batch -> next scan re-arms RECEIVE
+        let cY = unwrapOk(tcpConnect("127.0.0.1", port), "win-fb cY");
+        let sY = unwrapOk(tcpAccept(l), "win-fb sY");
+        let cX = unwrapOk(tcpConnect("127.0.0.1", port), "win-fb cX");
+        let sX = unwrapOk(tcpAccept(l), "win-fb sX");
+
+        // Register Y at slot 0, X at slot 1
+        unwrapIo(pollerRegister(p, sY, PollToken(90001), interestWithMode(interestRead(), Edge)), "win-fb reg Y");
+        unwrapIo(pollerRegister(p, sX, PollToken(90002), interestWithMode(interestReadWrite(), Edge)), "win-fb reg X");
+
+        let _ = unwrapOk(tcpWriteBytes(cY, bytesFromString("y"), 1), "win-fb seed Y");
+        let _ = unwrapOk(tcpWriteBytes(cX, bytesFromString("x"), 1), "win-fb seed X");
+
+        // Latch Y read and X read+write so X is armed with reduced mask excluding RECEIVE
+        let yRd = cell false;
+        let xRd = cell false;
+        let xWr = cell false;
+        let rounds = cell 0;
+        while ((!@yRd || !@xRd || !@xWr) && @rounds < 16) {
+            let n = unwrapIo(pollWait(p, evs8, AfterMs(1000)), "win-fb latch wait");
+            let i = cell 0;
+            while (@i < n) {
+                let ev = pollEventAt(evs8, @i);
+                let tv = pollTokenValue(ev.token);
+                if (tv == 90001 && ev.readable) yRd <- true;
+                if (tv == 90002 && ev.readable) xRd <- true;
+                if (tv == 90002 && ev.writable) xWr <- true;
+                i <- @i + 1
+            };
+            rounds <- @rounds + 1
+        };
+        assert(@yRd && @xRd && @xWr);
+
+        // Drain both sockets until WouldBlock so both Y and X have changed=1 (X still armed with reduced mask!)
+        let drainBuf = bytesZeroed(8);
+        let drainedY = cell false;
+        while (!@drainedY) {
+            match tcpTryReadBytes(sY, drainBuf, 8) {
+                WouldBlock -> drainedY <- true,
+                Ready(k) if (k > 0) -> (),
+                _ -> panic("win-fb unexpected Y drain"),
+            }
+        };
+        let drainedX = cell false;
+        while (!@drainedX) {
+            match tcpTryReadBytes(sX, drainBuf, 8) {
+                WouldBlock -> drainedX <- true,
+                Ready(k) if (k > 0) -> (),
+                _ -> panic("win-fb unexpected X drain"),
+            }
+        };
+
+        // Fail Y (fills max_events=1 batch) and fail X (defers on full batch while X->armed==1!)
+        let defersBefore = i32ToInt(rtPollWinTestFullBatchDeferCount());
+        let _ = rtPollWinTestArmRearmFail(0, 2i32);
+        let n1 = unwrapIo(pollWait(p, evs1, AfterMs(1000)), "win-fb full-batch step1");
+        assert(n1 == 1);
+        let ev1 = pollEventAt(evs1, 0);
+        assert(pollTokenValue(ev1.token) == 90001 && ev1.error);
+        let defersAfter = i32ToInt(rtPollWinTestFullBatchDeferCount());
+        assert(defersAfter > defersBefore);
+        let _ = rtPollWinTestArmRearmFail(0, 0i32);
+
+        // Send 1 byte 'Z' on X without closing; next pollWait MUST honor X->needs_rearm despite X->armed==1
+        let _ = unwrapOk(tcpWriteBytes(cX, bytesFromString("Z"), 1), "win-fb send Z");
+        let n2 = unwrapIo(pollWait(p, evs1, AfterMs(1000)), "win-fb recover Z");
+        assert(n2 == 1);
+        let ev2 = pollEventAt(evs1, 0);
+        assert(pollTokenValue(ev2.token) == 90002 && ev2.readable && !ev2.error);
+        let gotZ = match tcpTryReadBytes(sX, drainBuf, 8) {
+            Ready(1) -> bytesGet(drainBuf, 0) == 90,
+            _ -> false,
+        };
+        assert(gotZ);
+        // Verify subsequent read on the same handle works cleanly after WouldBlock
+        let _ = tcpTryReadBytes(sX, drainBuf, 8);
+        let _ = unwrapOk(tcpWriteBytes(cX, bytesFromString("Q"), 1), "win-fb send Q");
+        let n3 = unwrapIo(pollWait(p, evs1, AfterMs(1000)), "win-fb recover Q");
+        assert(n3 == 1 && pollTokenValue(pollEventAt(evs1, 0).token) == 90002 && pollEventAt(evs1, 0).readable);
+        let gotQ = match tcpTryReadBytes(sX, drainBuf, 8) {
+            Ready(1) -> bytesGet(drainBuf, 0) == 81,
+            _ -> false,
+        };
+        assert(gotQ);
+        tcpClose(sY);
+        tcpClose(cY);
+        tcpClose(sX);
+        tcpClose(cX);
+
+        // Case B: persistent failure on full batch -> next scan delivers REG_LOST -> re-register & read
+        let cY2 = unwrapOk(tcpConnect("127.0.0.1", port), "win-fb2 cY2");
+        let sY2 = unwrapOk(tcpAccept(l), "win-fb2 sY2");
+        let cX2 = unwrapOk(tcpConnect("127.0.0.1", port), "win-fb2 cX2");
+        let sX2 = unwrapOk(tcpAccept(l), "win-fb2 sX2");
+
+        unwrapIo(pollerRegister(p, sY2, PollToken(90011), interestWithMode(interestRead(), Edge)), "win-fb2 reg Y2");
+        unwrapIo(pollerRegister(p, sX2, PollToken(90012), interestWithMode(interestReadWrite(), Edge)), "win-fb2 reg X2");
+
+        let _ = unwrapOk(tcpWriteBytes(cY2, bytesFromString("a"), 1), "win-fb2 seed Y2");
+        let _ = unwrapOk(tcpWriteBytes(cX2, bytesFromString("b"), 1), "win-fb2 seed X2");
+
+        let y2Rd = cell false;
+        let x2Rd = cell false;
+        let x2Wr = cell false;
+        let r2 = cell 0;
+        while ((!@y2Rd || !@x2Rd || !@x2Wr) && @r2 < 16) {
+            let n = unwrapIo(pollWait(p, evs8, AfterMs(1000)), "win-fb2 latch wait");
+            let i = cell 0;
+            while (@i < n) {
+                let ev = pollEventAt(evs8, @i);
+                let tv = pollTokenValue(ev.token);
+                if (tv == 90011 && ev.readable) y2Rd <- true;
+                if (tv == 90012 && ev.readable) x2Rd <- true;
+                if (tv == 90012 && ev.writable) x2Wr <- true;
+                i <- @i + 1
+            };
+            r2 <- @r2 + 1
+        };
+        assert(@y2Rd && @x2Rd && @x2Wr);
+
+        let dY2 = cell false;
+        while (!@dY2) {
+            match tcpTryReadBytes(sY2, drainBuf, 8) {
+                WouldBlock -> dY2 <- true,
+                Ready(k) if (k > 0) -> (),
+                _ -> panic("win-fb2 unexpected Y2 drain"),
+            }
+        };
+        let dX2 = cell false;
+        while (!@dX2) {
+            match tcpTryReadBytes(sX2, drainBuf, 8) {
+                WouldBlock -> dX2 <- true,
+                Ready(k) if (k > 0) -> (),
+                _ -> panic("win-fb2 unexpected X2 drain"),
+            }
+        };
+
+        let defersBefore2 = i32ToInt(rtPollWinTestFullBatchDeferCount());
+        let _ = rtPollWinTestArmRearmFail(0, 3i32);
+        let m1 = unwrapIo(pollWait(p, evs1, AfterMs(1000)), "win-fb2 step1");
+        assert(m1 == 1 && pollTokenValue(pollEventAt(evs1, 0).token) == 90011 && pollEventAt(evs1, 0).error);
+        assert(i32ToInt(rtPollWinTestFullBatchDeferCount()) > defersBefore2);
+
+        // Next scan retries X2's deferred rearm, hits failure #3 with room in evs1, and reports REG_LOST!
+        let m2 = unwrapIo(pollWait(p, evs1, AfterMs(1000)), "win-fb2 step2 REG_LOST");
+        assert(m2 == 1 && pollTokenValue(pollEventAt(evs1, 0).token) == 90012 && pollEventAt(evs1, 0).error);
+        let _ = rtPollWinTestArmRearmFail(0, 0i32);
+
+        // Re-register X2 without closing, send 'W', and verify working read
+        unwrapIo(pollerRegister(p, sX2, PollToken(90013), interestWithMode(interestRead(), Edge)), "win-fb2 rereg X2");
+        let _ = unwrapOk(tcpWriteBytes(cX2, bytesFromString("W"), 1), "win-fb2 send W");
+        let m3 = unwrapIo(pollWait(p, evs1, AfterMs(1000)), "win-fb2 read W");
+        assert(m3 == 1 && pollTokenValue(pollEventAt(evs1, 0).token) == 90013 && pollEventAt(evs1, 0).readable);
+        let gotW = match tcpTryReadBytes(sX2, drainBuf, 8) {
+            Ready(1) -> bytesGet(drainBuf, 0) == 87,
+            _ -> false,
+        };
+        assert(gotW);
+
+        tcpClose(sY2);
+        tcpClose(cY2);
+        tcpClose(sX2);
+        tcpClose(cX2);
+        pollerClose(p);
+        tcpCloseListener(l)
+    } else ()
+
 def main(): Void = {
     testSysIoAdts();
     testTimeoutsAndWaker();
@@ -2272,6 +2456,7 @@ def main(): Void = {
     testHighGenerationManagedHandleAboveInt32Max();
     testWriteTimeoutUnderCompetingWriter();
     testPollEventsCapacityBounds();
+    testWinFullBatchDeferredEdgeRearm();
     testMulticoreStwGcDuringPollWait();
     testEdgeEchoReactorStress(64);
     printLn("SYS_POLL_ALL_OK")

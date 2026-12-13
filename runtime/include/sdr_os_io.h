@@ -26,6 +26,10 @@
 #define SDR_POLL_EVT_READ_CLOSED  (1u << 2)
 #define SDR_POLL_EVT_WRITE_CLOSED (1u << 3)
 #define SDR_POLL_EVT_ERROR        (1u << 4)
+/* Internal PAL-to-runtime signal (bit 5, mask 32): native registration was dropped
+ * after a rearm failure while the underlying managed handle remains open. Public
+ * `sys.poll` accessors only expose bits 0..4. */
+#define SDR_POLL_EVT_REG_LOST     (1u << 5)
 
 #define SDR_POLL_INT_READ         (1u << 0)
 #define SDR_POLL_INT_WRITE        (1u << 1)

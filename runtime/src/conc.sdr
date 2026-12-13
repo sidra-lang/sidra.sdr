@@ -18,6 +18,8 @@ use gc_aux.{
     rt_gc_stw_epoch,
     rt_gc_stw_is_requested,
 }
+use gc_mark.{markStackRange, markScopedPtrArrays, markScannedRegions, markSavedBlocks}
+use gc_evac.{evacFixupScopedAndRegions}
 use gc_collect.{rt_gc_mark_ptr}
 use gc_alloc.{rt_gc_alloc_atomic}
 
@@ -25,6 +27,12 @@ use gc_alloc.{rt_gc_alloc_atomic}
 extern ptr def callThunkRunner(fn: Ptr, cls: Option Ptr): Option Ptr
 extern ptr def callActorRunner(fn: Ptr, state: Option Ptr, cls: Option Ptr): Option Ptr
 extern ptr def callTabulateChunk(fn: Ptr, arr: Ptr, lo: Int, hi: Int, cls: Option Ptr): Void
+extern ptr def callPollCreate(fn: Ptr): Int
+extern ptr def callPollClose(fn: Ptr, handle: Int): Void
+extern ptr def callPollWake(fn: Ptr, handle: Int): Int32
+extern ptr def callPollReg(fn: Ptr, handle: Int, srcKind: Int32, rawHandle: Int, token: Int, mask: Int32, mode: Int32): Int32
+extern ptr def callPollRem(fn: Ptr, handle: Int, srcKind: Int32, rawHandle: Int): Int32
+extern ptr def callPollWait(fn: Ptr, handle: Int, outEvents: Ptr, maxEvents: Int32, timeoutMs: Int): Int32
 
 // ============================================================================
 // Constants & Static OS Sync IDs
@@ -32,8 +40,14 @@ extern ptr def callTabulateChunk(fn: Ptr, arr: Ptr, lo: Int, hi: Int, cls: Optio
 
 def muReg(): Ptr = c_static_mutex(0i32)
 def muPool(): Ptr = c_static_mutex(1i32)
+def muFiberSched(): Ptr = c_static_mutex(9i32)
+def muFiberReg(): Ptr = c_static_mutex(10i32)
+def muFiberTimer(): Ptr = c_static_mutex(11i32)
+def muFiberPoll(): Ptr = c_static_mutex(12i32)
+def muFiberStackPool(): Ptr = c_static_mutex(13i32)
 def cvTaskDone(): Ptr = c_static_cond(0i32)
 def cvWaitAny(): Ptr = c_static_cond(1i32)
+def onceFiberSched(): Int32 = 3i32
 
 def gcSchedRunning(): Int = 0
 def gcSchedBlocked(): Int = 1
@@ -147,6 +161,51 @@ def taskQUnlink(head: Cell (Option (Cell SdrTask)), tail: Cell (Option (Cell Sdr
     node.q_next <- None
 }
 
+def fiberWaitPushBack(
+    head: Cell (Option (Cell SdrFiber)),
+    tail: Cell (Option (Cell SdrFiber)),
+    f: Cell SdrFiber
+): Void = {
+    f.wait_next <- None;
+    match @tail {
+        Some(tl) -> {
+            tl.wait_next <- Some(f);
+            tail <- Some(f)
+        },
+        None -> {
+            head <- Some(f);
+            tail <- Some(f)
+        },
+    }
+}
+
+def fiberWaitPopFront(
+    head: Cell (Option (Cell SdrFiber)),
+    tail: Cell (Option (Cell SdrFiber))
+): Option (Cell SdrFiber) = match @head {
+    None -> None,
+    Some(f) -> {
+        let nxt = @f.wait_next;
+        f.wait_next <- None;
+        head <- nxt;
+        match nxt {
+            None -> tail <- None,
+            Some(_) -> (),
+        };
+        Some(f)
+    },
+}
+
+def fiberWaitDetachAll(
+    head: Cell (Option (Cell SdrFiber)),
+    tail: Cell (Option (Cell SdrFiber))
+): Option (Cell SdrFiber) = {
+    let h = @head;
+    head <- None;
+    tail <- None;
+    h
+}
+
 // ============================================================================
 // Core Concurrent Runtime Structs & Enums
 // ============================================================================
@@ -166,6 +225,145 @@ extern data ConcHdr {
     prev: Option (Cell ConcHdr),
 }
 
+extern data FiberCtx {
+    words: CArray N48 Int,
+}
+
+data FiberParkAction {
+    ActYield,
+    ActPark,
+    ActSleep,
+    ActIoWait,
+    ActWaitAny,
+    ActExit,
+}
+
+extern data FiberStackNode {
+    stack_base: Ptr,
+    stack_usable_lo: Int,
+    stack_top: Int,
+    stack_total_bytes: Int,
+    next: Option (Cell FiberStackNode),
+}
+
+extern data RtPollEvent {
+    token: Int,
+    flags: Int32,
+    reserved: Int32,
+}
+
+extern data WaitAnySub {
+    group: Option (Cell WaitAnyGroup),
+    task: Option (Cell SdrTask),
+    linked: Bool,
+    prev: Option (Cell WaitAnySub),
+    next: Option (Cell WaitAnySub),
+}
+
+extern data WaitAnyGroup {
+    fiber: Option (Cell SdrFiber),
+    park_gen: Int,
+    target: Int32,
+    ready_cnt: Int32,
+    woken: Bool,
+    refs: Int32,
+    timer_node: Option (Cell TimerNode),
+    subs: Option (Cell WaitAnySub),
+    sub_count: Int32,
+}
+
+// Unified heap-allocated refcounted wait/timer record.
+// Kind: 0 = FiberSleep, 1 = IoWait, 2 = WaitAny.
+// State: 0 = Pending, 1 = WonReady, 2 = WonTimeout, 3 = WonClosed.
+// TimerState (under muFiberTimer): 0 = NotInserted, 1 = InHeap, 2 = PoppedByDrain, 3 = Cancelled.
+// Lifetime-protected by `refs` under the owning mutex (`muFiberTimer` for Sleep,
+// `muFiberPoll` for IoWait, `muPool` for WaitAny) so expired timers can never
+// dereference an exited/freed fiber or clobber a reparked waiter.
+extern data TimerNode {
+    deadline_ns: Int,
+    heap_idx: Int32,
+    timer_state: Int32,
+    timer_armed: Bool,
+    kind: Int32,
+    state: Int32,
+    refs: Int32,
+    fiber: Option (Cell SdrFiber),
+    park_gen: Int,
+    q_prev: Option (Cell TimerNode),
+    q_next: Option (Cell TimerNode),
+    io_pd: Option (Cell PollDesc),
+    io_is_write: Bool,
+    io_expected_seq: Int,
+    result_code: Int32,
+    wait_group: Option (Cell WaitAnyGroup),
+}
+
+extern data PollDesc {
+    in_use: Bool,
+    closing: Bool,
+    reg_failed: Bool,
+    is_listener: Bool,
+    src_kind: Int32,
+    raw_handle: Int,
+    gen: Int,
+    slot_idx: Int,
+    rg_seq: Int,
+    wg_seq: Int,
+    rg_head: Option (Cell TimerNode),
+    rg_tail: Option (Cell TimerNode),
+    wg_head: Option (Cell TimerNode),
+    wg_tail: Option (Cell TimerNode),
+    refs: Int32,
+    free_next: Int,
+    hash_next: Int,
+}
+
+extern data SdrFiber {
+    ctx: FiberCtx,
+    stack_base: Option Ptr,
+    stack_usable_lo: Int,
+    stack_top: Int,
+    stack_total_bytes: Int,
+    task: Option (Cell SdrTask),
+    park_word: Int,
+    is_on_thread: Int32,
+    started: Int32,
+    exited: Int32,
+    park_action: FiberParkAction,
+    scoped_ptr_arrays: Option (Cell ScopedPtrArray),
+    scoped_ptr_bytes: Int,
+    scanned_regions: Option (Cell ScannedRegion),
+    scanned_region_slabs: Int,
+    ginit_active: Option Ptr,
+    saved_blocks: Option (Cell HostSavedBlock),
+    pinned_worker_id: Int32,
+    all_prev: Option (Cell SdrFiber),
+    all_next: Option (Cell SdrFiber),
+    rq_next: Option (Cell SdrFiber),
+    wait_next: Option (Cell SdrFiber),
+    wait_park_gen: Int,
+    sleep_timer: Option (Cell TimerNode),
+    io_waiter: Option (Cell TimerNode),
+    wait_any_timer: Option (Cell TimerNode),
+}
+
+extern data FiberWorker {
+    id: Int32,
+    sched_ctx: FiberCtx,
+    os_root_start: Int,
+    q_mu: Ptr,
+    q_head: Int,
+    q_tail: Int,
+    q_len: Int,
+    q_buf: CArray N256 (Option (Cell SdrFiber)),
+    pinned_head: Option (Cell SdrFiber),
+    pinned_tail: Option (Cell SdrFiber),
+    pinned_len: Int,
+    rng_state: Int,
+    sched_tick: Int,
+    current_fiber: Option (Cell SdrFiber),
+}
+
 extern data SdrMVar {
     hdr: ConcHdr,
     mu: Ptr,
@@ -173,6 +371,10 @@ extern data SdrMVar {
     empty_cv: Ptr,
     is_full: Bool,
     val_box: Option Ptr,
+    full_fhead: Option (Cell SdrFiber),
+    full_ftail: Option (Cell SdrFiber),
+    empty_fhead: Option (Cell SdrFiber),
+    empty_ftail: Option (Cell SdrFiber),
 }
 
 extern data SdrChan {
@@ -187,6 +389,10 @@ extern data SdrChan {
     head: Int,
     len: Int,
     buf: Option (Cell (Option Ptr)),
+    not_empty_fhead: Option (Cell SdrFiber),
+    not_empty_ftail: Option (Cell SdrFiber),
+    not_full_fhead: Option (Cell SdrFiber),
+    not_full_ftail: Option (Cell SdrFiber),
 }
 
 data TaskState {
@@ -208,6 +414,9 @@ extern data SdrTask {
     waiting_readers: Int32,
     q_prev: Option (Cell SdrTask),
     q_next: Option (Cell SdrTask),
+    wait_fhead: Option (Cell SdrFiber),
+    wait_ftail: Option (Cell SdrFiber),
+    wait_any_head: Option (Cell WaitAnySub),
 }
 
 // Public C ABI struct matching `sdr_conc_mon_slot_t` in `runtime/include/sdr_conc.h`
@@ -331,6 +540,28 @@ def tlsIsPoolWorker(): Cell Bool = __rtTls("__sdr_conc_tls_is_pool_worker")
 def tlsSelfHelpDepth(): Cell Int32 = __rtTls("__sdr_conc_tls_self_help_depth")
 def tlsWorkerWait(): Cell (Option (Cell WorkerWait)) = __rtTls("__sdr_conc_tls_worker_wait")
 
+// Migration-safe opaque TLS accessors (non-inlinable C PAL boundary in `sdr_pal.c`).
+// Guarantees LLVM never hoists `TPIDR_EL0` / `%fs:0` / `%gs:0` across fiber switches.
+def curFiberOpt(): Option (Cell SdrFiber) = match c_os_tls_get_current_fiber() {
+    Some(p) -> Some(__rtPtrToCell(p)),
+    None -> None,
+}
+
+def setCurFiberOpt(fOpt: Option (Cell SdrFiber)): Void = match fOpt {
+    Some(f) -> c_os_tls_set_current_fiber(Some(__rtCellToPtr(f))),
+    None -> c_os_tls_set_current_fiber(None),
+}
+
+def curFiberWorkerOpt(): Option (Cell FiberWorker) = match c_os_tls_get_fiber_worker() {
+    Some(p) -> Some(__rtPtrToCell(p)),
+    None -> None,
+}
+
+def setCurFiberWorkerOpt(wOpt: Option (Cell FiberWorker)): Void = match wOpt {
+    Some(w) -> c_os_tls_set_fiber_worker(Some(__rtCellToPtr(w))),
+    None -> c_os_tls_set_fiber_worker(None),
+}
+
 // ============================================================================
 // GC-Tracked Concurrent Object Registry & Safe Condvar Waits
 // ============================================================================
@@ -425,38 +656,79 @@ pub extern "sdr_mvar_new" def rt_sdr_mvar_new(initBox: Option Ptr, isFull: Int32
 
 pub extern "sdr_mvar_take" def rt_sdr_mvar_take(mvarHandle: Ptr): Option Ptr = {
     let m: Cell SdrMVar = __rtPtrToCell(derefHandle(mvarHandle));
+    let curFiber = curFiberOpt();
     c_mutex_lock(@m.mu);
     while (!@m.is_full) {
-        condWaitGcSafe(@m.full_cv, @m.mu)
+        match curFiber {
+            Some(f) -> {
+                let gen = fiberBeginPark(f);
+                f.wait_park_gen <- gen;
+                fiberWaitPushBack(m.full_fhead, m.full_ftail, f);
+                c_mutex_unlock(@m.mu);
+                fiberSwitchOut(f, ActPark, false);
+                c_mutex_lock(@m.mu)
+            },
+            None -> condWaitGcSafe(@m.full_cv, @m.mu),
+        }
     };
     let out = @m.val_box;
     m.val_box <- None;
     m.is_full <- false;
+    let wakePut = fiberWaitPopFront(m.empty_fhead, m.empty_ftail);
+    let wakePutGen = match wakePut { Some(wf) -> @wf.wait_park_gen, None -> 0 };
     c_cond_signal(@m.empty_cv);
     c_mutex_unlock(@m.mu);
+    match wakePut {
+        Some(wf) -> fiberUnparkGen(wf, wakePutGen),
+        None -> (),
+    };
     __rtKeepAlive(mvarHandle);
     out
 }
 
 pub extern "sdr_mvar_put" def rt_sdr_mvar_put(mvarHandle: Ptr, valBox: Option Ptr): Void = {
     let m: Cell SdrMVar = __rtPtrToCell(derefHandle(mvarHandle));
+    let curFiber = curFiberOpt();
     c_mutex_lock(@m.mu);
     while (@m.is_full) {
-        condWaitGcSafe(@m.empty_cv, @m.mu)
+        match curFiber {
+            Some(f) -> {
+                let gen = fiberBeginPark(f);
+                f.wait_park_gen <- gen;
+                fiberWaitPushBack(m.empty_fhead, m.empty_ftail, f);
+                c_mutex_unlock(@m.mu);
+                fiberSwitchOut(f, ActPark, false);
+                c_mutex_lock(@m.mu)
+            },
+            None -> condWaitGcSafe(@m.empty_cv, @m.mu),
+        }
     };
     m.val_box <- valBox;
     m.is_full <- true;
+    let wakeList = fiberWaitDetachAll(m.full_fhead, m.full_ftail);
     c_cond_broadcast(@m.full_cv);
     c_mutex_unlock(@m.mu);
+    fiberUnparkList(wakeList);
     __rtKeepAlive(mvarHandle);
     keepOptPtr(valBox)
 }
 
 pub extern "sdr_mvar_read" def rt_sdr_mvar_read(mvarHandle: Ptr): Option Ptr = {
     let m: Cell SdrMVar = __rtPtrToCell(derefHandle(mvarHandle));
+    let curFiber = curFiberOpt();
     c_mutex_lock(@m.mu);
     while (!@m.is_full) {
-        condWaitGcSafe(@m.full_cv, @m.mu)
+        match curFiber {
+            Some(f) -> {
+                let gen = fiberBeginPark(f);
+                f.wait_park_gen <- gen;
+                fiberWaitPushBack(m.full_fhead, m.full_ftail, f);
+                c_mutex_unlock(@m.mu);
+                fiberSwitchOut(f, ActPark, false);
+                c_mutex_lock(@m.mu)
+            },
+            None -> condWaitGcSafe(@m.full_cv, @m.mu),
+        }
     };
     let out = @m.val_box;
     c_mutex_unlock(@m.mu);
@@ -467,15 +739,26 @@ pub extern "sdr_mvar_read" def rt_sdr_mvar_read(mvarHandle: Ptr): Option Ptr = {
 pub extern "sdr_mvar_try_take" def rt_sdr_mvar_try_take(mvarHandle: Ptr): Option Ptr = {
     let m: Cell SdrMVar = __rtPtrToCell(derefHandle(mvarHandle));
     c_mutex_lock(@m.mu);
+    let wakePut: Cell (Option (Cell SdrFiber)) = cell None;
+    let wakePutGen = cell 0;
     let out =
         if (@m.is_full) {
             let v = @m.val_box;
             m.val_box <- None;
             m.is_full <- false;
+            let wp = fiberWaitPopFront(m.empty_fhead, m.empty_ftail);
+            match wp {
+                Some(wf) -> { wakePut <- Some(wf); wakePutGen <- @wf.wait_park_gen },
+                None -> (),
+            };
             c_cond_signal(@m.empty_cv);
             v
         } else None;
     c_mutex_unlock(@m.mu);
+    match @wakePut {
+        Some(wf) -> fiberUnparkGen(wf, @wakePutGen),
+        None -> (),
+    };
     __rtKeepAlive(mvarHandle);
     out
 }
@@ -534,9 +817,20 @@ def chanGrowLocked(ch: Cell SdrChan): Void = {
 
 pub extern "sdr_chan_send" def rt_sdr_chan_send(chanHandle: Ptr, valBox: Option Ptr): Int32 = {
     let ch: Cell SdrChan = __rtPtrToCell(derefHandle(chanHandle));
+    let curFiber = curFiberOpt();
     c_mutex_lock(@ch.mu);
     while (!@ch.closed && @ch.bounded && @ch.len >= @ch.max_cap) {
-        condWaitGcSafe(@ch.not_full_cv, @ch.mu)
+        match curFiber {
+            Some(f) -> {
+                let gen = fiberBeginPark(f);
+                f.wait_park_gen <- gen;
+                fiberWaitPushBack(ch.not_full_fhead, ch.not_full_ftail, f);
+                c_mutex_unlock(@ch.mu);
+                fiberSwitchOut(f, ActPark, false);
+                c_mutex_lock(@ch.mu)
+            },
+            None -> condWaitGcSafe(@ch.not_full_cv, @ch.mu),
+        }
     };
     if (@ch.closed) {
         c_mutex_unlock(@ch.mu);
@@ -555,8 +849,14 @@ pub extern "sdr_chan_send" def rt_sdr_chan_send(chanHandle: Ptr, valBox: Option 
             None -> (),
         };
         ch.len <- @ch.len + 1;
+        let wakeRecv = fiberWaitPopFront(ch.not_empty_fhead, ch.not_empty_ftail);
+        let wakeRecvGen = match wakeRecv { Some(wf) -> @wf.wait_park_gen, None -> 0 };
         c_cond_signal(@ch.not_empty_cv);
         c_mutex_unlock(@ch.mu);
+        match wakeRecv {
+            Some(wf) -> fiberUnparkGen(wf, wakeRecvGen),
+            None -> (),
+        };
         __rtKeepAlive(chanHandle);
         keepOptPtr(valBox);
         1i32
@@ -565,10 +865,21 @@ pub extern "sdr_chan_send" def rt_sdr_chan_send(chanHandle: Ptr, valBox: Option 
 
 def chanRecvImpl(chanHandle: Ptr, blocking: Bool): Option Ptr = {
     let ch: Cell SdrChan = __rtPtrToCell(derefHandle(chanHandle));
+    let curFiber = curFiberOpt();
     c_mutex_lock(@ch.mu);
     if (blocking) {
         while (@ch.len == 0 && !@ch.closed) {
-            condWaitGcSafe(@ch.not_empty_cv, @ch.mu)
+            match curFiber {
+                Some(f) -> {
+                    let gen = fiberBeginPark(f);
+                    f.wait_park_gen <- gen;
+                    fiberWaitPushBack(ch.not_empty_fhead, ch.not_empty_ftail, f);
+                    c_mutex_unlock(@ch.mu);
+                    fiberSwitchOut(f, ActPark, false);
+                    c_mutex_lock(@ch.mu)
+                },
+                None -> condWaitGcSafe(@ch.not_empty_cv, @ch.mu),
+            }
         }
     };
     if (@ch.len == 0) {
@@ -588,10 +899,21 @@ def chanRecvImpl(chanHandle: Ptr, blocking: Bool): Option Ptr = {
         };
         ch.head <- (@ch.head + 1) % @ch.buf_cap;
         ch.len <- @ch.len - 1;
+        let wakeSend: Cell (Option (Cell SdrFiber)) = cell None;
+        let wakeSendGen = cell 0;
         if (@ch.bounded) {
+            let ws = fiberWaitPopFront(ch.not_full_fhead, ch.not_full_ftail);
+            match ws {
+                Some(wf) -> { wakeSend <- Some(wf); wakeSendGen <- @wf.wait_park_gen },
+                None -> (),
+            };
             c_cond_signal(@ch.not_full_cv)
         };
         c_mutex_unlock(@ch.mu);
+        match @wakeSend {
+            Some(wf) -> fiberUnparkGen(wf, @wakeSendGen),
+            None -> (),
+        };
         __rtKeepAlive(chanHandle);
         item
     }
@@ -607,9 +929,13 @@ pub extern "sdr_chan_close" def rt_sdr_chan_close(chanHandle: Ptr): Void = {
     let ch: Cell SdrChan = __rtPtrToCell(derefHandle(chanHandle));
     c_mutex_lock(@ch.mu);
     ch.closed <- true;
+    let wakeRecv = fiberWaitDetachAll(ch.not_empty_fhead, ch.not_empty_ftail);
+    let wakeSend = fiberWaitDetachAll(ch.not_full_fhead, ch.not_full_ftail);
     c_cond_broadcast(@ch.not_empty_cv);
     c_cond_broadcast(@ch.not_full_cv);
     c_mutex_unlock(@ch.mu);
+    fiberUnparkList(wakeRecv);
+    fiberUnparkList(wakeSend);
     __rtKeepAlive(chanHandle)
 }
 
@@ -626,8 +952,10 @@ pub extern "sdr_chan_is_closed" def rt_sdr_chan_is_closed(chanHandle: Ptr): Int3
 // Elastic Thread Pool Status & CPU Discovery
 // ============================================================================
 
-pub extern "sdr_conc_on_shutdown" def rt_sdr_conc_on_shutdown(): Void =
-    __rtAtomicStore(gPoolShuttingDown(), 1i32, ordRelease())
+pub extern "sdr_conc_on_shutdown" def rt_sdr_conc_on_shutdown(): Void = {
+    __rtAtomicStore(gPoolShuttingDown(), 1i32, ordRelease());
+    fiberSchedShutdown()
+}
 
 pub extern "sdr_conc_pool_worker_count" def rt_sdr_conc_pool_worker_count(): Int32 = {
     c_mutex_lock(muPool());
@@ -852,6 +1180,36 @@ def poolCheckHardDepthExhaustedLocked(): PoolExhaust = {
     }
 }
 
+def waitAnySubLinkLocked(t: Cell SdrTask, sub: Cell WaitAnySub): Void = {
+    let oldHead = @t.wait_any_head;
+    sub.prev <- None;
+    sub.next <- oldHead;
+    sub.linked <- true;
+    match oldHead {
+        Some(h) -> h.prev <- Some(sub),
+        None -> (),
+    };
+    t.wait_any_head <- Some(sub)
+}
+
+def waitAnySubUnlinkLocked(t: Cell SdrTask, sub: Cell WaitAnySub): Void = {
+    if (@sub.linked) {
+        let prevOpt = @sub.prev;
+        let nextOpt = @sub.next;
+        match prevOpt {
+            Some(p) -> p.next <- nextOpt,
+            None -> t.wait_any_head <- nextOpt,
+        };
+        match nextOpt {
+            Some(nx) -> nx.prev <- prevOpt,
+            None -> (),
+        };
+        sub.prev <- None;
+        sub.next <- None;
+        sub.linked <- false
+    }
+}
+
 def taskComplete(t: Cell SdrTask, resBox: Option Ptr): Void = {
     c_mutex_lock(muPool());
     t.res_box <- resBox;
@@ -859,13 +1217,50 @@ def taskComplete(t: Cell SdrTask, resBox: Option Ptr): Void = {
     t.state <- TaskDone;
     __rtAtomicStore(t.done, 1i32, ordRelease());
     t.hdr.pinned_active <- false;
+    let fwaiters = fiberWaitDetachAll(t.wait_fhead, t.wait_ftail);
+    let waWakeHead: Cell (Option (Cell SdrFiber)) = __rtAlloca();
+    let waWakeTail: Cell (Option (Cell SdrFiber)) = __rtAlloca();
+    waWakeHead <- None;
+    waWakeTail <- None;
+    let subCur: Cell (Option (Cell WaitAnySub)) = cell (@t.wait_any_head);
+    t.wait_any_head <- None;
+    while (match @subCur { Some(_) -> true, None -> false }) {
+        match @subCur {
+            Some(sub) -> {
+                let nxt = @sub.next;
+                sub.prev <- None;
+                sub.next <- None;
+                sub.linked <- false;
+                match @sub.group {
+                    Some(g) -> {
+                        g.ready_cnt <- @g.ready_cnt + 1i32;
+                        if (!@g.woken && @g.ready_cnt >= @g.target) {
+                            g.woken <- true;
+                            match @g.fiber {
+                                Some(wf) -> {
+                                    g.fiber <- None;
+                                    fiberWaitPushBack(waWakeHead, waWakeTail, wf)
+                                },
+                                None -> (),
+                            }
+                        }
+                    },
+                    None -> (),
+                };
+                subCur <- nxt
+            },
+            None -> (),
+        }
+    };
     if (@t.waiting_readers > 0i32) {
         c_cond_broadcast(cvTaskDone())
     };
     if (@gWaitAnyWaiters() > 0i32) {
         c_cond_broadcast(cvWaitAny())
     };
-    c_mutex_unlock(muPool())
+    c_mutex_unlock(muPool());
+    fiberUnparkList(fwaiters);
+    fiberUnparkList(@waWakeHead)
 }
 
 def executeTask(t: Cell SdrTask): Void = {
@@ -1432,52 +1827,156 @@ pub extern "sdr_task_await" def rt_sdr_task_await(taskHandle: Ptr): Option Ptr =
         let res = @t.res_box;
         __rtKeepAlive(taskHandle);
         res
-    } else {
-        c_mutex_lock(muPool());
-        if (__rtAtomicLoad(t.done, ordAcquire()) != 0i32) {
-            let res = @t.res_box;
-            c_mutex_unlock(muPool());
-            __rtKeepAlive(taskHandle);
-            res
-        } else if (@tlsIsPoolWorker() && isTaskQueued(@t.state) && @tlsSelfHelpDepth() < maxSelfHelpDepth()) {
-            poolUnlinkLocked(t);
-            t.state <- TaskRunning;
-            t.active_refs <- @t.active_refs + 1i32;
-            c_mutex_unlock(muPool());
-
-            tlsSelfHelpDepth() <- @tlsSelfHelpDepth() + 1i32;
-            executeTask(t);
-            tlsSelfHelpDepth() <- @tlsSelfHelpDepth() - 1i32;
-
+    } else match curFiberOpt() {
+        Some(f) -> {
             c_mutex_lock(muPool());
-            let res = @t.res_box;
-            t.active_refs <- @t.active_refs - 1i32;
-            c_mutex_unlock(muPool());
-            __rtKeepAlive(taskHandle);
-            res
-        } else {
-            t.active_refs <- @t.active_refs + 1i32;
-            t.waiting_readers <- @t.waiting_readers + 1i32;
-            gPoolActiveWaiters() <- @gPoolActiveWaiters() + 1i32;
-            match @tlsWorkerWait() {
-                Some(tw) -> {
-                    tw.kind <- WaitAwait;
-                    tw.await_task <- Some(t);
-                    tw.self_help_depth <- @tlsSelfHelpDepth()
-                },
-                None -> (),
-            };
-            let countedSoft = cell false;
-            let countedHard = cell false;
-            let selfHelped = cell false;
-            let resultOpt: Cell (Option Ptr) = cell None;
+            if (__rtAtomicLoad(t.done, ordAcquire()) != 0i32) {
+                let res = @t.res_box;
+                c_mutex_unlock(muPool());
+                __rtKeepAlive(taskHandle);
+                res
+            } else {
+                t.active_refs <- @t.active_refs + 1i32;
+                while (__rtAtomicLoad(t.done, ordAcquire()) == 0i32) {
+                    let gen = fiberBeginPark(f);
+                    f.wait_park_gen <- gen;
+                    fiberWaitPushBack(t.wait_fhead, t.wait_ftail, f);
+                    c_mutex_unlock(muPool());
+                    fiberSwitchOut(f, ActPark, false);
+                    c_mutex_lock(muPool())
+                };
+                let res = @t.res_box;
+                t.active_refs <- @t.active_refs - 1i32;
+                c_mutex_unlock(muPool());
+                __rtKeepAlive(taskHandle);
+                res
+            }
+        },
+        None -> {
+            c_mutex_lock(muPool());
+            if (__rtAtomicLoad(t.done, ordAcquire()) != 0i32) {
+                let res = @t.res_box;
+                c_mutex_unlock(muPool());
+                __rtKeepAlive(taskHandle);
+                res
+            } else if (@tlsIsPoolWorker() && isTaskQueued(@t.state) && @tlsSelfHelpDepth() < maxSelfHelpDepth()) {
+                poolUnlinkLocked(t);
+                t.state <- TaskRunning;
+                t.active_refs <- @t.active_refs + 1i32;
+                c_mutex_unlock(muPool());
 
-            while (!@selfHelped && __rtAtomicLoad(t.done, ordAcquire()) == 0i32) {
-                let atCapNoSpare =
-                    @gPoolWorkersTotal() >= @gPoolMaxWorkers()
-                    && @gPoolIdleCount() == 0i32
-                    && @gPoolWorkersStarting() == 0i32;
-                if (@tlsIsPoolWorker() && isTaskQueued(@t.state) && atCapNoSpare && @tlsSelfHelpDepth() < hardSelfHelpDepth()) {
+                tlsSelfHelpDepth() <- @tlsSelfHelpDepth() + 1i32;
+                executeTask(t);
+                tlsSelfHelpDepth() <- @tlsSelfHelpDepth() - 1i32;
+
+                c_mutex_lock(muPool());
+                let res = @t.res_box;
+                t.active_refs <- @t.active_refs - 1i32;
+                c_mutex_unlock(muPool());
+                __rtKeepAlive(taskHandle);
+                res
+            } else {
+                t.active_refs <- @t.active_refs + 1i32;
+                t.waiting_readers <- @t.waiting_readers + 1i32;
+                gPoolActiveWaiters() <- @gPoolActiveWaiters() + 1i32;
+                match @tlsWorkerWait() {
+                    Some(tw) -> {
+                        tw.kind <- WaitAwait;
+                        tw.await_task <- Some(t);
+                        tw.self_help_depth <- @tlsSelfHelpDepth()
+                    },
+                    None -> (),
+                };
+                let countedSoft = cell false;
+                let countedHard = cell false;
+                let selfHelped = cell false;
+                let resultOpt: Cell (Option Ptr) = cell None;
+
+                while (!@selfHelped && __rtAtomicLoad(t.done, ordAcquire()) == 0i32) {
+                    let atCapNoSpare =
+                        @gPoolWorkersTotal() >= @gPoolMaxWorkers()
+                        && @gPoolIdleCount() == 0i32
+                        && @gPoolWorkersStarting() == 0i32;
+                    if (@tlsIsPoolWorker() && isTaskQueued(@t.state) && atCapNoSpare && @tlsSelfHelpDepth() < hardSelfHelpDepth()) {
+                        if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
+                        if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
+                        match @tlsWorkerWait() {
+                            Some(tw) -> {
+                                tw.kind <- WaitNone;
+                                tw.await_task <- None
+                            },
+                            None -> (),
+                        };
+                        gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
+                        t.waiting_readers <- @t.waiting_readers - 1i32;
+                        poolUnlinkLocked(t);
+                        t.state <- TaskRunning;
+                        c_mutex_unlock(muPool());
+
+                        tlsSelfHelpDepth() <- @tlsSelfHelpDepth() + 1i32;
+                        executeTask(t);
+                        tlsSelfHelpDepth() <- @tlsSelfHelpDepth() - 1i32;
+
+                        c_mutex_lock(muPool());
+                        resultOpt <- @t.res_box;
+                        t.active_refs <- @t.active_refs - 1i32;
+                        c_mutex_unlock(muPool());
+                        selfHelped <- true
+                    } else {
+                        let wantSoft = @tlsIsPoolWorker() && isTaskQueued(@t.state) && @tlsSelfHelpDepth() < hardSelfHelpDepth();
+                        let wantHard = @tlsIsPoolWorker() && isTaskQueued(@t.state) && @tlsSelfHelpDepth() >= hardSelfHelpDepth();
+                        if (wantSoft != @countedSoft) {
+                            if (wantSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() + 1i32
+                            else gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
+                            countedSoft <- wantSoft
+                        };
+                        if (wantHard != @countedHard) {
+                            if (wantHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() + 1i32
+                            else gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
+                            countedHard <- wantHard
+                        };
+                        if (@gPoolHardDepthWaiters() > 0i32 && atCapNoSpare) {
+                            match poolCheckHardDepthExhaustedLocked() {
+                                ExhaustWakeSoft -> c_cond_broadcast(cvTaskDone()),
+                                ExhaustConfirmed -> {
+                                    let cap = @gPoolMaxWorkers();
+                                    if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
+                                    if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
+                                    match @tlsWorkerWait() {
+                                        Some(tw) -> {
+                                            tw.kind <- WaitNone;
+                                            tw.await_task <- None
+                                        },
+                                        None -> (),
+                                    };
+                                    gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
+                                    t.waiting_readers <- @t.waiting_readers - 1i32;
+                                    t.active_refs <- @t.active_refs - 1i32;
+                                    c_mutex_unlock(muPool());
+                                    abortHardDepthExhausted(cap)
+                                },
+                                ExhaustNo -> (),
+                            }
+                        };
+                        if (isTaskQueued(@t.state)) {
+                            if (@gPoolIdleCount() > 0i32) {
+                                match @gPoolWorkCv() {
+                                    Some(wcv) -> c_mono_cond_signal(wcv),
+                                    None -> (),
+                                }
+                            } else if (@gPoolWorkersTotal() < @gPoolMaxWorkers()) {
+                                poolWakeMonitorLocked()
+                            }
+                        };
+                        condWaitGcSafe(cvTaskDone(), muPool())
+                    }
+                };
+
+                if (@selfHelped) {
+                    __rtKeepAlive(taskHandle);
+                    @resultOpt
+                } else {
+                    let res = @t.res_box;
                     if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
                     if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
                     match @tlsWorkerWait() {
@@ -1489,91 +1988,13 @@ pub extern "sdr_task_await" def rt_sdr_task_await(taskHandle: Ptr): Option Ptr =
                     };
                     gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
                     t.waiting_readers <- @t.waiting_readers - 1i32;
-                    poolUnlinkLocked(t);
-                    t.state <- TaskRunning;
-                    c_mutex_unlock(muPool());
-
-                    tlsSelfHelpDepth() <- @tlsSelfHelpDepth() + 1i32;
-                    executeTask(t);
-                    tlsSelfHelpDepth() <- @tlsSelfHelpDepth() - 1i32;
-
-                    c_mutex_lock(muPool());
-                    resultOpt <- @t.res_box;
                     t.active_refs <- @t.active_refs - 1i32;
                     c_mutex_unlock(muPool());
-                    selfHelped <- true
-                } else {
-                    let wantSoft = @tlsIsPoolWorker() && isTaskQueued(@t.state) && @tlsSelfHelpDepth() < hardSelfHelpDepth();
-                    let wantHard = @tlsIsPoolWorker() && isTaskQueued(@t.state) && @tlsSelfHelpDepth() >= hardSelfHelpDepth();
-                    if (wantSoft != @countedSoft) {
-                        if (wantSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() + 1i32
-                        else gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
-                        countedSoft <- wantSoft
-                    };
-                    if (wantHard != @countedHard) {
-                        if (wantHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() + 1i32
-                        else gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
-                        countedHard <- wantHard
-                    };
-                    if (@gPoolHardDepthWaiters() > 0i32 && atCapNoSpare) {
-                        match poolCheckHardDepthExhaustedLocked() {
-                            ExhaustWakeSoft -> c_cond_broadcast(cvTaskDone()),
-                            ExhaustConfirmed -> {
-                                let cap = @gPoolMaxWorkers();
-                                if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
-                                if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
-                                match @tlsWorkerWait() {
-                                    Some(tw) -> {
-                                        tw.kind <- WaitNone;
-                                        tw.await_task <- None
-                                    },
-                                    None -> (),
-                                };
-                                gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
-                                t.waiting_readers <- @t.waiting_readers - 1i32;
-                                t.active_refs <- @t.active_refs - 1i32;
-                                c_mutex_unlock(muPool());
-                                abortHardDepthExhausted(cap)
-                            },
-                            ExhaustNo -> (),
-                        }
-                    };
-                    if (isTaskQueued(@t.state)) {
-                        if (@gPoolIdleCount() > 0i32) {
-                            match @gPoolWorkCv() {
-                                Some(wcv) -> c_mono_cond_signal(wcv),
-                                None -> (),
-                            }
-                        } else if (@gPoolWorkersTotal() < @gPoolMaxWorkers()) {
-                            poolWakeMonitorLocked()
-                        }
-                    };
-                    condWaitGcSafe(cvTaskDone(), muPool())
+                    __rtKeepAlive(taskHandle);
+                    res
                 }
-            };
-
-            if (@selfHelped) {
-                __rtKeepAlive(taskHandle);
-                @resultOpt
-            } else {
-                let res = @t.res_box;
-                if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
-                if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
-                match @tlsWorkerWait() {
-                    Some(tw) -> {
-                        tw.kind <- WaitNone;
-                        tw.await_task <- None
-                    },
-                    None -> (),
-                };
-                gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
-                t.waiting_readers <- @t.waiting_readers - 1i32;
-                t.active_refs <- @t.active_refs - 1i32;
-                c_mutex_unlock(muPool());
-                __rtKeepAlive(taskHandle);
-                res
             }
-        }
+        },
     }
 }
 
@@ -1593,147 +2014,267 @@ pub extern "sdr_task_wait_any64" def rt_sdr_task_wait_any64(mutArrPtr: Ptr, coun
 
     if (n <= 0i32 || c32 <= 0i32) {
         __rtKeepAlive(mutArrPtr)
-    } else {
-        let ni = i32ToInt(n);
-        let target = if (c32 < n) c32 else n;
-        let hasDeadline = t32 >= 0i32;
-        let deadlineNs = if (hasDeadline) c_time_mono_ns() + i32ToInt(t32) * 1000000 else 0;
+    } else match curFiberOpt() {
+        Some(f) -> {
+            let ni = i32ToInt(n);
+            let target = if (c32 < n) c32 else n;
+            let hasDeadline = t32 >= 0i32;
+            let deadlineNs = if (hasDeadline) c_time_mono_ns() + i32ToInt(t32) * 1000000 else 0;
 
-        let twOpt = @tlsWorkerWait();
-        let registerWorkerWait = match twOpt { Some(_) -> !hasDeadline, None -> false };
-        let stackTasks: Cell (Cell SdrTask) = __rtAllocaArray(16);
-        let heapTasks: Cell (Option Ptr) = cell None;
-        let waitTasks: Cell (Option (Cell (Cell SdrTask))) = cell None;
-
-        if (registerWorkerWait) {
-            let wt: Cell (Cell SdrTask) =
-                if (ni <= 16) stackTasks
-                else match c_malloc(ni * 8) {
-                    Some(p) -> {
-                        heapTasks <- Some(p);
-                        __rtPtrToCell(p)
-                    },
-                    None -> {
-                        fatalMsg("Sidra runtime error: failed to allocate waitAny task snapshot\n");
-                        stackTasks
-                    },
+            c_mutex_lock(muPool());
+            let readyNow = cell 0i32;
+            let ci = cell 0;
+            while (@ci < ni) {
+                let tk: Cell SdrTask = __rtPtrToCell(derefHandle(@__rtIndex(handles, @ci)));
+                if (__rtAtomicLoad(tk.done, ordAcquire()) != 0i32) {
+                    readyNow <- @readyNow + 1i32
                 };
-            let i = cell 0;
-            while (@i < ni) {
-                let k = @i;
-                let h = @__rtIndex(handles, k);
-                __rtIndex(wt, k) <- __rtPtrToCell(derefHandle(h));
-                i <- k + 1
+                ci <- @ci + 1
             };
-            waitTasks <- Some(wt)
-        };
+            if (@readyNow >= target || (hasDeadline && t32 == 0i32)) {
+                c_mutex_unlock(muPool());
+                __rtKeepAlive(mutArrPtr)
+            } else {
+                let dummyG: Cell WaitAnyGroup = __rtPtrToCell(__rtIntToPtr(0));
+                let g: Cell WaitAnyGroup = __rtPtrToCell(callocOrAbort(1, __rtSizeOf(dummyG), "Sidra runtime error: out of memory allocating WaitAnyGroup\n"));
+                let dummyS: Cell WaitAnySub = __rtPtrToCell(__rtIntToPtr(0));
+                let subs: Cell WaitAnySub = __rtPtrToCell(callocOrAbort(ni, __rtSizeOf(dummyS), "Sidra runtime error: out of memory allocating WaitAnySub\n"));
 
-        c_mutex_lock(muPool());
-        gWaitAnyWaiters() <- @gWaitAnyWaiters() + 1i32;
-        gPoolActiveWaiters() <- @gPoolActiveWaiters() + 1i32;
-        if (registerWorkerWait) {
-            match (@waitTasks, twOpt) {
-                (Some(wt), Some(tw)) -> {
-                    let i = cell 0;
-                    while (@i < ni) {
-                        let k = @i;
-                        let tk = @__rtIndex(wt, k);
-                        tk.active_refs <- @tk.active_refs + 1i32;
-                        i <- k + 1
+                let gen = fiberBeginPark(f);
+                f.wait_park_gen <- gen;
+                g.fiber <- Some(f);
+                g.park_gen <- gen;
+                g.target <- target;
+                g.ready_cnt <- @readyNow;
+                g.woken <- false;
+                g.refs <- if (hasDeadline) 2i32 else 1i32;
+                g.subs <- Some(subs);
+                g.sub_count <- n;
+
+                let si = cell 0;
+                while (@si < ni) {
+                    let k = @si;
+                    let tk: Cell SdrTask = __rtPtrToCell(derefHandle(@__rtIndex(handles, k)));
+                    tk.active_refs <- @tk.active_refs + 1i32;
+                    let sub = __rtIndex(subs, k);
+                    sub.group <- Some(g);
+                    sub.task <- Some(tk);
+                    sub.linked <- false;
+                    if (__rtAtomicLoad(tk.done, ordAcquire()) == 0i32) {
+                        waitAnySubLinkLocked(tk, sub)
                     };
-                    tw.kind <- WaitAnyUntimed;
-                    tw.wait_any_tasks <- Some(wt);
-                    tw.wait_any_n <- n;
-                    tw.wait_any_target <- target
-                },
-                _ -> (),
-            }
-        };
+                    si <- k + 1
+                };
 
-        let loopDone = cell false;
-        while (!@loopDone) {
-            let readyCnt = cell 0i32;
-            let i = cell 0;
-            while (@i < ni) {
-                let k = @i;
-                let ti: Cell SdrTask = match @waitTasks {
-                    Some(wt) if (registerWorkerWait) -> @__rtIndex(wt, k),
-                    _ -> __rtPtrToCell(derefHandle(@__rtIndex(handles, k))),
+                let tnodeOpt: Option (Cell TimerNode) =
+                    if (hasDeadline) {
+                        let dummyT: Cell TimerNode = __rtPtrToCell(__rtIntToPtr(0));
+                        let tn: Cell TimerNode = __rtPtrToCell(callocOrAbort(1, __rtSizeOf(dummyT), "Sidra runtime error: out of memory allocating WaitAny timer\n"));
+                        tn.deadline_ns <- deadlineNs;
+                        tn.heap_idx <- -1i32;
+                        tn.timer_state <- 0i32;
+                        tn.timer_armed <- true;
+                        tn.kind <- 2i32;
+                        tn.state <- 0i32;
+                        tn.refs <- 2i32;
+                        tn.wait_group <- Some(g);
+                        g.timer_node <- Some(tn);
+                        Some(tn)
+                    } else None;
+
+                f.wait_any_timer <- tnodeOpt;
+                c_mutex_unlock(muPool());
+
+                fiberSwitchOut(f, ActWaitAny, false);
+                f.wait_any_timer <- None;
+
+                let removedTimer = match tnodeOpt {
+                    Some(tn) -> fiberTimerCancelNode(tn),
+                    None -> false,
                 };
-                if (__rtAtomicLoad(ti.done, ordAcquire()) != 0i32) {
-                    readyCnt <- @readyCnt + 1i32
-                };
-                i <- k + 1
-            };
-            if (@readyCnt >= target || (hasDeadline && t32 == 0i32)) {
-                loopDone <- true
-            } else if (!hasDeadline) {
-                if (registerWorkerWait && @gPoolHardDepthWaiters() > 0i32) {
-                    match poolCheckHardDepthExhaustedLocked() {
-                        ExhaustWakeSoft -> c_cond_broadcast(cvTaskDone()),
-                        ExhaustConfirmed -> {
-                            let cap = @gPoolMaxWorkers();
-                            match (@waitTasks, twOpt) {
-                                (Some(wt), Some(tw)) -> {
-                                    tw.kind <- WaitNone;
-                                    tw.wait_any_tasks <- None;
-                                    tw.wait_any_n <- 0i32;
-                                    tw.wait_any_target <- 0i32;
-                                    let j = cell 0;
-                                    while (@j < ni) {
-                                        let tk = @__rtIndex(wt, @j);
-                                        tk.active_refs <- @tk.active_refs - 1i32;
-                                        j <- @j + 1
-                                    }
-                                },
-                                _ -> (),
-                            };
-                            gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
-                            gWaitAnyWaiters() <- @gWaitAnyWaiters() - 1i32;
-                            c_mutex_unlock(muPool());
-                            c_free(@heapTasks);
-                            abortHardDepthExhausted(cap)
+
+                c_mutex_lock(muPool());
+                let ui = cell 0;
+                while (@ui < ni) {
+                    let sub = __rtIndex(subs, @ui);
+                    match @sub.task {
+                        Some(tk) -> {
+                            waitAnySubUnlinkLocked(tk, sub);
+                            tk.active_refs <- @tk.active_refs - 1i32
                         },
-                        ExhaustNo -> (),
+                        None -> (),
+                    };
+                    ui <- @ui + 1
+                };
+                g.fiber <- None;
+                let dropG = if (removedTimer) 2i32 else 1i32;
+                g.refs <- @g.refs - dropG;
+                let freeG = @g.refs == 0i32;
+                let freeT = match tnodeOpt {
+                    Some(tn) -> {
+                        let dropT = if (removedTimer) 2i32 else 1i32;
+                        tn.refs <- @tn.refs - dropT;
+                        @tn.refs == 0i32
+                    },
+                    None -> false,
+                };
+                c_mutex_unlock(muPool());
+
+                if (freeG) {
+                    c_free(Some(__rtCellToPtr(subs)));
+                    c_free(Some(__rtCellToPtr(g)))
+                };
+                if (freeT) {
+                    match tnodeOpt {
+                        Some(tn) -> c_free(Some(__rtCellToPtr(tn))),
+                        None -> (),
                     }
                 };
-                condWaitGcSafe(cvWaitAny(), muPool())
-            } else {
-                let remNs = deadlineNs - c_time_mono_ns();
-                if (remNs <= 0) {
+                __rtKeepAlive(mutArrPtr)
+            }
+        },
+        None -> {
+            let ni = i32ToInt(n);
+            let target = if (c32 < n) c32 else n;
+            let hasDeadline = t32 >= 0i32;
+            let deadlineNs = if (hasDeadline) c_time_mono_ns() + i32ToInt(t32) * 1000000 else 0;
+
+            let twOpt = @tlsWorkerWait();
+            let registerWorkerWait = match twOpt { Some(_) -> !hasDeadline, None -> false };
+            let stackTasks: Cell (Cell SdrTask) = __rtAllocaArray(16);
+            let heapTasks: Cell (Option Ptr) = cell None;
+            let waitTasks: Cell (Option (Cell (Cell SdrTask))) = cell None;
+
+            if (registerWorkerWait) {
+                let wt: Cell (Cell SdrTask) =
+                    if (ni <= 16) stackTasks
+                    else match c_malloc(ni * 8) {
+                        Some(p) -> {
+                            heapTasks <- Some(p);
+                            __rtPtrToCell(p)
+                        },
+                        None -> {
+                            fatalMsg("Sidra runtime error: failed to allocate waitAny task snapshot\n");
+                            stackTasks
+                        },
+                    };
+                let i = cell 0;
+                while (@i < ni) {
+                    let k = @i;
+                    let h = @__rtIndex(handles, k);
+                    __rtIndex(wt, k) <- __rtPtrToCell(derefHandle(h));
+                    i <- k + 1
+                };
+                waitTasks <- Some(wt)
+            };
+
+            c_mutex_lock(muPool());
+            gWaitAnyWaiters() <- @gWaitAnyWaiters() + 1i32;
+            gPoolActiveWaiters() <- @gPoolActiveWaiters() + 1i32;
+            if (registerWorkerWait) {
+                match (@waitTasks, twOpt) {
+                    (Some(wt), Some(tw)) -> {
+                        let i = cell 0;
+                        while (@i < ni) {
+                            let k = @i;
+                            let tk = @__rtIndex(wt, k);
+                            tk.active_refs <- @tk.active_refs + 1i32;
+                            i <- k + 1
+                        };
+                        tw.kind <- WaitAnyUntimed;
+                        tw.wait_any_tasks <- Some(wt);
+                        tw.wait_any_n <- n;
+                        tw.wait_any_target <- target
+                    },
+                    _ -> (),
+                }
+            };
+
+            let loopDone = cell false;
+            while (!@loopDone) {
+                let readyCnt = cell 0i32;
+                let i = cell 0;
+                while (@i < ni) {
+                    let k = @i;
+                    let ti: Cell SdrTask = match @waitTasks {
+                        Some(wt) if (registerWorkerWait) -> @__rtIndex(wt, k),
+                        _ -> __rtPtrToCell(derefHandle(@__rtIndex(handles, k))),
+                    };
+                    if (__rtAtomicLoad(ti.done, ordAcquire()) != 0i32) {
+                        readyCnt <- @readyCnt + 1i32
+                    };
+                    i <- k + 1
+                };
+                if (@readyCnt >= target || (hasDeadline && t32 == 0i32)) {
                     loopDone <- true
+                } else if (!hasDeadline) {
+                    if (registerWorkerWait && @gPoolHardDepthWaiters() > 0i32) {
+                        match poolCheckHardDepthExhaustedLocked() {
+                            ExhaustWakeSoft -> c_cond_broadcast(cvTaskDone()),
+                            ExhaustConfirmed -> {
+                                let cap = @gPoolMaxWorkers();
+                                match (@waitTasks, twOpt) {
+                                    (Some(wt), Some(tw)) -> {
+                                        tw.kind <- WaitNone;
+                                        tw.wait_any_tasks <- None;
+                                        tw.wait_any_n <- 0i32;
+                                        tw.wait_any_target <- 0i32;
+                                        let j = cell 0;
+                                        while (@j < ni) {
+                                            let tk = @__rtIndex(wt, @j);
+                                            tk.active_refs <- @tk.active_refs - 1i32;
+                                            j <- @j + 1
+                                        }
+                                    },
+                                    _ -> (),
+                                };
+                                gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
+                                gWaitAnyWaiters() <- @gWaitAnyWaiters() - 1i32;
+                                c_mutex_unlock(muPool());
+                                c_free(@heapTasks);
+                                abortHardDepthExhausted(cap)
+                            },
+                            ExhaustNo -> (),
+                        }
+                    };
+                    condWaitGcSafe(cvWaitAny(), muPool())
                 } else {
-                    let waitMs64 = (remNs + 999999) / 1000000;
-                    let waitMs = if (waitMs64 > 2147483647) 2147483647i32 else intToI32(waitMs64);
-                    if (condTimedwaitMsGcSafe(cvWaitAny(), muPool(), waitMs)) {
+                    let remNs = deadlineNs - c_time_mono_ns();
+                    if (remNs <= 0) {
                         loopDone <- true
+                    } else {
+                        let waitMs64 = (remNs + 999999) / 1000000;
+                        let waitMs = if (waitMs64 > 2147483647) 2147483647i32 else intToI32(waitMs64);
+                        if (condTimedwaitMsGcSafe(cvWaitAny(), muPool(), waitMs)) {
+                            loopDone <- true
+                        }
                     }
                 }
-            }
-        };
+            };
 
-        if (registerWorkerWait) {
-            match (@waitTasks, twOpt) {
-                (Some(wt), Some(tw)) -> {
-                    tw.kind <- WaitNone;
-                    tw.wait_any_tasks <- None;
-                    tw.wait_any_n <- 0i32;
-                    tw.wait_any_target <- 0i32;
-                    let j = cell 0;
-                    while (@j < ni) {
-                        let tk = @__rtIndex(wt, @j);
-                        tk.active_refs <- @tk.active_refs - 1i32;
-                        j <- @j + 1
-                    }
-                },
-                _ -> (),
-            }
-        };
-        gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
-        gWaitAnyWaiters() <- @gWaitAnyWaiters() - 1i32;
-        c_mutex_unlock(muPool());
-        c_free(@heapTasks);
-        __rtKeepAlive(mutArrPtr)
+            if (registerWorkerWait) {
+                match (@waitTasks, twOpt) {
+                    (Some(wt), Some(tw)) -> {
+                        tw.kind <- WaitNone;
+                        tw.wait_any_tasks <- None;
+                        tw.wait_any_n <- 0i32;
+                        tw.wait_any_target <- 0i32;
+                        let j = cell 0;
+                        while (@j < ni) {
+                            let tk = @__rtIndex(wt, @j);
+                            tk.active_refs <- @tk.active_refs - 1i32;
+                            j <- @j + 1
+                        }
+                    },
+                    _ -> (),
+                }
+            };
+            gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
+            gWaitAnyWaiters() <- @gWaitAnyWaiters() - 1i32;
+            c_mutex_unlock(muPool());
+            c_free(@heapTasks);
+            __rtKeepAlive(mutArrPtr)
+        },
     }
 }
 
@@ -1743,9 +2284,14 @@ pub extern "sdr_task_wait_any64" def rt_sdr_task_wait_any64(mutArrPtr: Ptr, coun
 
 pub extern "sdr_conc_sleep_ms64" def rt_sdr_conc_sleep_ms64(ms: Int): Void = {
     if (ms > 0) {
-        c_gc_enter_blocking_capture();
-        c_sys_sleep_ms(ms);
-        rt_gc_leave_blocking()
+        match curFiberOpt() {
+            Some(f) -> fiberSleepMs(f, ms),
+            None -> {
+                c_gc_enter_blocking_capture();
+                c_sys_sleep_ms(ms);
+                rt_gc_leave_blocking()
+            },
+        }
     }
 }
 
@@ -2145,6 +2691,2190 @@ pub extern "sdr_conc_sweep_unreachable" def rt_sdr_conc_sweep_unreachable(): Voi
                     }
                 };
                 curOpt <- nextOpt
+            },
+            None -> (),
+        }
+    }
+}
+
+
+// ============================================================================
+// M:N Stackful Fiber Runtime, Work-Stealing Scheduler, Timer Heap & Netpoller
+// ============================================================================
+
+def psRunning(): Int = 0
+def psParking(): Int = 1
+def psParked(): Int = 2
+def psWoken(): Int = 3
+
+def fiberLocalQCap(): Int = 256
+def fiberLocalQMask(): Int = 255
+def fiberStackPoolLimit(): Int = 256
+def fiberStackPoolSanLimit(): Int = 64
+def pollChunkSize(): Int = 256
+def pollMaxChunks(): Int = 1024
+def pollHashBuckets(): Int = 4096
+def pollHashMask(): Int = 4095
+def pollBatchCap(): Int = 128
+
+// Fiber Runtime Globals
+def gFiberSchedInited(): Cell Int32 = __rtGlobal("__sdr_fiber_sched_inited")
+def gFiberShuttingDown(): Cell Int32 = __rtGlobal("__sdr_fiber_shutting_down")
+def gFiberWorkers(): Cell (Option (Cell FiberWorker)) = __rtGlobal("__sdr_fiber_workers")
+def gFiberWorkerCount(): Cell Int32 = __rtGlobal("__sdr_fiber_worker_count")
+def gFiberWorkCv(): Cell (Option Ptr) = __rtGlobal("__sdr_fiber_work_cv")
+def gFiberIdleWorkers(): Cell Int32 = __rtGlobal("__sdr_fiber_idle_workers")
+def gFiberGlobalHead(): Cell (Option (Cell SdrFiber)) = __rtGlobal("__sdr_fiber_global_head")
+def gFiberGlobalTail(): Cell (Option (Cell SdrFiber)) = __rtGlobal("__sdr_fiber_global_tail")
+def gFiberGlobalLen(): Cell Int = __rtGlobal("__sdr_fiber_global_len")
+def gFiberAllHead(): Cell (Option (Cell SdrFiber)) = __rtGlobal("__sdr_fiber_all_head")
+def gFiberActiveCount(): Cell Int = __rtGlobal("__sdr_fiber_active_count")
+def gFiberStackSizeBytes(): Cell Int = __rtGlobal("__sdr_fiber_stack_size_bytes")
+def gFiberStackPoolHead(): Cell (Option (Cell FiberStackNode)) = __rtGlobal("__sdr_fiber_stack_pool_head")
+def gFiberStackPoolCount(): Cell Int = __rtGlobal("__sdr_fiber_stack_pool_count")
+def gFiberStealCount(): Cell Int = __rtGlobal("__sdr_fiber_steal_count")
+
+// Timer Min-Heap Globals (stores refcounted `Cell TimerNode` records)
+def gTimerHeap(): Cell (Option (Cell (Cell TimerNode))) = __rtGlobal("__sdr_fiber_timer_heap")
+def gTimerLen(): Cell Int = __rtGlobal("__sdr_fiber_timer_len")
+def gTimerCap(): Cell Int = __rtGlobal("__sdr_fiber_timer_cap")
+def gTimerNextNs(): Cell Int = __rtGlobal("__sdr_fiber_timer_next_ns")
+
+// On-Demand Netpoller Vtable & Non-Moving PollDesc Pool Globals
+def gNetpollBound(): Cell Int32 = __rtGlobal("__sdr_fiber_netpoll_bound")
+def gNetpollHandle(): Cell Int = __rtGlobal("__sdr_fiber_netpoll_handle")
+def gNetpollActive(): Cell Int32 = __rtGlobal("__sdr_fiber_netpoll_active")
+def gPollFnCreate(): Cell (Option Ptr) = __rtGlobal("__sdr_fiber_poll_fn_create")
+def gPollFnClose(): Cell (Option Ptr) = __rtGlobal("__sdr_fiber_poll_fn_close")
+def gPollFnWake(): Cell (Option Ptr) = __rtGlobal("__sdr_fiber_poll_fn_wake")
+def gPollFnReg(): Cell (Option Ptr) = __rtGlobal("__sdr_fiber_poll_fn_reg")
+def gPollFnMod(): Cell (Option Ptr) = __rtGlobal("__sdr_fiber_poll_fn_mod")
+def gPollFnRem(): Cell (Option Ptr) = __rtGlobal("__sdr_fiber_poll_fn_rem")
+def gPollFnWait(): Cell (Option Ptr) = __rtGlobal("__sdr_fiber_poll_fn_wait")
+
+def gPollChunks(): Cell (Option (Cell (Option (Cell PollDesc)))) = __rtGlobal("__sdr_fiber_poll_chunks")
+def gPollChunkCount(): Cell Int = __rtGlobal("__sdr_fiber_poll_chunk_count")
+def gPollFreeHead(): Cell Int = __rtGlobal("__sdr_fiber_poll_free_head")
+def gPollHashTab(): Cell (Option (Cell Int)) = __rtGlobal("__sdr_fiber_poll_hash_tab")
+def gPollTabInited(): Cell Int32 = __rtGlobal("__sdr_fiber_poll_tab_inited")
+def gPollSeq(): Cell Int = __rtGlobal("__sdr_fiber_poll_seq")
+
+def pollNextSeqLocked(): Int = {
+    let nxt = @gPollSeq() + 1;
+    gPollSeq() <- nxt;
+    nxt
+}
+
+def fiberUnparkList(headOpt: Option (Cell SdrFiber)): Void = {
+    let cur: Cell (Option (Cell SdrFiber)) = cell headOpt;
+    while (match @cur { Some(_) -> true, None -> false }) {
+        match @cur {
+            Some(f) -> {
+                let nxt = @f.wait_next;
+                let gen = @f.wait_park_gen;
+                f.wait_next <- None;
+                fiberUnparkGen(f, gen);
+                cur <- nxt
+            },
+            None -> (),
+        }
+    }
+}
+
+// ---- Global Live Fiber Registry Helpers (for STW GC Stack Scanning) ----
+
+def fiberAllPushFront(f: Cell SdrFiber): Void = {
+    c_mutex_lock(muFiberReg());
+    let oldHead = @gFiberAllHead();
+    f.all_prev <- None;
+    f.all_next <- oldHead;
+    match oldHead {
+        Some(h) -> h.all_prev <- Some(f),
+        None -> (),
+    };
+    gFiberAllHead() <- Some(f);
+    let _ = __rtAtomicFetchAdd(gFiberActiveCount(), 1, ordRelaxed());
+    c_mutex_unlock(muFiberReg())
+}
+
+def fiberAllUnlink(f: Cell SdrFiber): Void = {
+    c_mutex_lock(muFiberReg());
+    let prevOpt = @f.all_prev;
+    let nextOpt = @f.all_next;
+    match prevOpt {
+        Some(p) -> p.all_next <- nextOpt,
+        None -> gFiberAllHead() <- nextOpt,
+    };
+    match nextOpt {
+        Some(nx) -> nx.all_prev <- prevOpt,
+        None -> (),
+    };
+    f.all_prev <- None;
+    f.all_next <- None;
+    let _ = __rtAtomicFetchAdd(gFiberActiveCount(), -1, ordRelaxed());
+    c_mutex_unlock(muFiberReg())
+}
+
+// ---- Guard-Paged Fiber Stack Pool ----
+
+def fiberResolveStackSize(): Int = {
+    let defKb = if (c_os_sanitizer_active() != 0i32) 256 else 128;
+    let envKb = match getenvLit("SIDRA_FIBER_STACK_KB") {
+        Some(p) if (cstrNonEmpty(p)) -> {
+            let v = c_atoll(p);
+            if (v >= 32 && v <= 8192) v else defKb
+        },
+        _ -> defKb,
+    };
+    envKb * 1024
+}
+
+def fiberStackAcquire(
+    outBase: Cell (Option Ptr),
+    outUsableLo: Cell Int,
+    outTop: Cell Int,
+    outTotal: Cell Int
+): Void = {
+    c_mutex_lock(muFiberStackPool());
+    let cached = @gFiberStackPoolHead();
+    match cached {
+        Some(n) -> {
+            gFiberStackPoolHead() <- @n.next;
+            gFiberStackPoolCount() <- @gFiberStackPoolCount() - 1;
+            c_mutex_unlock(muFiberStackPool());
+            outBase <- Some(@n.stack_base);
+            outUsableLo <- @n.stack_usable_lo;
+            outTop <- @n.stack_top;
+            outTotal <- @n.stack_total_bytes;
+            c_free(Some(__rtCellToPtr(n)))
+        },
+        None -> {
+            c_mutex_unlock(muFiberStackPool());
+            let want = @gFiberStackSizeBytes();
+            let totalOut: Cell Int = __rtAlloca();
+            let usableOut: Cell (Option Ptr) = __rtAlloca();
+            totalOut <- 0;
+            usableOut <- None;
+            match c_os_stack_alloc(want, totalOut, usableOut) {
+                None -> fatalMsg("Sidra runtime error: out of memory allocating fiber stack\n"),
+                Some(base) -> match @usableOut {
+                    None -> fatalMsg("Sidra runtime error: invalid fiber stack bounds\n"),
+                    Some(ulo) -> {
+                        let tot = @totalOut;
+                        let loInt = __rtPtrToInt(ulo);
+                        let topInt = (__rtPtrToInt(base) + tot) & (-16);
+                        outBase <- Some(base);
+                        outUsableLo <- loInt;
+                        outTop <- topInt;
+                        outTotal <- tot
+                    },
+                },
+            }
+        },
+    }
+}
+
+def fiberStackRelease(baseOpt: Option Ptr, usableLo: Int, top: Int, total: Int): Void =
+    match baseOpt {
+        None -> (),
+        Some(base) -> {
+            let lim = if (c_os_sanitizer_active() != 0i32) fiberStackPoolSanLimit() else fiberStackPoolLimit();
+            c_mutex_lock(muFiberStackPool());
+            let keep = @gFiberStackPoolCount() < lim;
+            if (keep) {
+                let dummy: Cell FiberStackNode = __rtPtrToCell(__rtIntToPtr(0));
+                match c_malloc(__rtSizeOf(dummy)) {
+                    Some(raw) -> {
+                        let n: Cell FiberStackNode = __rtPtrToCell(raw);
+                        n.stack_base <- base;
+                        n.stack_usable_lo <- usableLo;
+                        n.stack_top <- top;
+                        n.stack_total_bytes <- total;
+                        n.next <- @gFiberStackPoolHead();
+                        gFiberStackPoolHead() <- Some(n);
+                        gFiberStackPoolCount() <- @gFiberStackPoolCount() + 1;
+                        c_mutex_unlock(muFiberStackPool())
+                    },
+                    None -> {
+                        c_mutex_unlock(muFiberStackPool());
+                        c_os_stack_free(base, total)
+                    },
+                }
+            } else {
+                c_mutex_unlock(muFiberStackPool());
+                c_os_stack_free(base, total)
+            }
+        },
+    }
+
+// ---- Fiber Park / Unpark Generation-Guarded State Machine ----
+
+def fiberBeginPark(f: Cell SdrFiber): Int = {
+    let prev = __rtAtomicLoad(f.park_word, ordRelaxed());
+    let nextGen = (prev >>> 2) + 1;
+    let word = (nextGen << 2) | psParking();
+    __rtAtomicStore(f.park_word, word, ordRelease());
+    nextGen
+}
+
+def fiberNetpollWakeNow(): Void = {
+    let h = __rtAtomicLoad(gNetpollHandle(), ordAcquire());
+    if (h > 0) {
+        match @gPollFnWake() {
+            Some(fn) -> { let _ = callPollWake(fn, h); () },
+            None -> (),
+        }
+    }
+}
+
+def fiberWakeSched(forceNetpollWake: Bool, broadcastAll: Bool): Void = {
+    let idle = __rtAtomicLoad(gFiberIdleWorkers(), ordSeqCst());
+    if (idle > 0i32) {
+        c_mutex_lock(muFiberSched());
+        match @gFiberWorkCv() {
+            Some(cv) ->
+                if (broadcastAll) c_mono_cond_broadcast(cv)
+                else c_mono_cond_signal(cv),
+            None -> (),
+        };
+        c_mutex_unlock(muFiberSched())
+    };
+    if (forceNetpollWake || broadcastAll || idle == 0i32) {
+        if (__rtAtomicLoad(gNetpollActive(), ordSeqCst()) != 0i32) {
+            fiberNetpollWakeNow()
+        }
+    }
+}
+
+def fiberGlobalPush(f: Cell SdrFiber): Void = {
+    c_mutex_lock(muFiberSched());
+    f.rq_next <- None;
+    match @gFiberGlobalTail() {
+        Some(tl) -> {
+            tl.rq_next <- Some(f);
+            gFiberGlobalTail() <- Some(f)
+        },
+        None -> {
+            gFiberGlobalHead() <- Some(f);
+            gFiberGlobalTail() <- Some(f)
+        },
+    };
+    let _ = __rtAtomicFetchAdd(gFiberGlobalLen(), 1, ordSeqCst());
+    match @gFiberWorkCv() {
+        Some(cv) ->
+            if (__rtAtomicLoad(gFiberIdleWorkers(), ordRelaxed()) > 0i32) {
+                c_mono_cond_signal(cv)
+            },
+        None -> (),
+    };
+    c_mutex_unlock(muFiberSched());
+    if (__rtAtomicLoad(gNetpollActive(), ordSeqCst()) != 0i32
+        && __rtAtomicLoad(gFiberIdleWorkers(), ordSeqCst()) == 0i32) {
+        fiberNetpollWakeNow()
+    }
+}
+
+def fiberGlobalPushBatch(headOpt: Option (Cell SdrFiber), tailOpt: Option (Cell SdrFiber), count: Int): Void =
+    match (headOpt, tailOpt) {
+        (Some(hd), Some(tl)) if (count > 0) -> {
+            tl.rq_next <- None;
+            c_mutex_lock(muFiberSched());
+            match @gFiberGlobalTail() {
+                Some(gtl) -> {
+                    gtl.rq_next <- Some(hd);
+                    gFiberGlobalTail() <- Some(tl)
+                },
+                None -> {
+                    gFiberGlobalHead() <- Some(hd);
+                    gFiberGlobalTail() <- Some(tl)
+                },
+            };
+            let _ = __rtAtomicFetchAdd(gFiberGlobalLen(), count, ordSeqCst());
+            match @gFiberWorkCv() {
+                Some(cv) ->
+                    if (__rtAtomicLoad(gFiberIdleWorkers(), ordRelaxed()) > 0i32) {
+                        c_mono_cond_broadcast(cv)
+                    },
+                None -> (),
+            };
+            c_mutex_unlock(muFiberSched());
+            if (__rtAtomicLoad(gNetpollActive(), ordSeqCst()) != 0i32) {
+                fiberNetpollWakeNow()
+            }
+        },
+        _ -> (),
+    }
+
+def workerPinnedPush(targetW: Cell FiberWorker, f: Cell SdrFiber): Void = {
+    c_mutex_lock(@targetW.q_mu);
+    f.rq_next <- None;
+    match @targetW.pinned_tail {
+        Some(tl) -> {
+            tl.rq_next <- Some(f);
+            targetW.pinned_tail <- Some(f)
+        },
+        None -> {
+            targetW.pinned_head <- Some(f);
+            targetW.pinned_tail <- Some(f)
+        },
+    };
+    let _ = __rtAtomicFetchAdd(targetW.pinned_len, 1, ordSeqCst());
+    c_mutex_unlock(@targetW.q_mu);
+    // Broadcast so the exact pinned OS worker wakes up even if other workers are idle or polling.
+    fiberWakeSched(true, true)
+}
+
+def workerPinnedPop(w: Cell FiberWorker): Option (Cell SdrFiber) =
+    if (__rtAtomicLoad(w.pinned_len, ordAcquire()) <= 0) None
+    else {
+        c_mutex_lock(@w.q_mu);
+        let out = match @w.pinned_head {
+            None -> None,
+            Some(f) -> {
+                let nxt = @f.rq_next;
+                f.rq_next <- None;
+                w.pinned_head <- nxt;
+                match nxt {
+                    None -> w.pinned_tail <- None,
+                    Some(_) -> (),
+                };
+                let _ = __rtAtomicFetchAdd(w.pinned_len, -1, ordRelease());
+                Some(f)
+            },
+        };
+        c_mutex_unlock(@w.q_mu);
+        out
+    }
+
+def workerLocalPush(w: Cell FiberWorker, f: Cell SdrFiber): Void = {
+    c_mutex_lock(@w.q_mu);
+    let qlen = __rtAtomicLoad(w.q_len, ordRelaxed());
+    if (qlen < fiberLocalQCap()) {
+        let idx = @w.q_tail & fiberLocalQMask();
+        let buf = __rtArrayDecay(w.q_buf);
+        __rtIndex(buf, idx) <- Some(f);
+        w.q_tail <- @w.q_tail + 1;
+        __rtAtomicStore(w.q_len, qlen + 1, ordSeqCst());
+        c_mutex_unlock(@w.q_mu);
+        if (__rtAtomicLoad(gFiberIdleWorkers(), ordSeqCst()) > 0i32
+            || __rtAtomicLoad(gNetpollActive(), ordSeqCst()) != 0i32) {
+            fiberWakeSched(false, false)
+        }
+    } else {
+        // Overflow half of local deque + `f` into the global run queue (never hold q_mu while locking muFiberSched)
+        let moveN = fiberLocalQCap() / 2;
+        let buf = __rtArrayDecay(w.q_buf);
+        let bHead: Cell (Option (Cell SdrFiber)) = cell None;
+        let bTail: Cell (Option (Cell SdrFiber)) = cell None;
+        let i = cell 0;
+        while (@i < moveN) {
+            let hIdx = @w.q_head & fiberLocalQMask();
+            let slot = __rtIndex(buf, hIdx);
+            match @slot {
+                Some(item) -> {
+                    slot <- None;
+                    item.rq_next <- None;
+                    match @bTail {
+                        Some(tl) -> { tl.rq_next <- Some(item); bTail <- Some(item) },
+                        None -> { bHead <- Some(item); bTail <- Some(item) },
+                    }
+                },
+                None -> (),
+            };
+            w.q_head <- @w.q_head + 1;
+            i <- @i + 1
+        };
+        __rtAtomicStore(w.q_len, qlen - moveN, ordSeqCst());
+        c_mutex_unlock(@w.q_mu);
+
+        f.rq_next <- None;
+        match @bTail {
+            Some(tl) -> { tl.rq_next <- Some(f); bTail <- Some(f) },
+            None -> { bHead <- Some(f); bTail <- Some(f) },
+        };
+        fiberGlobalPushBatch(@bHead, @bTail, moveN + 1)
+    }
+}
+
+def fiberEnqueueRunnable(f: Cell SdrFiber): Void = {
+    let pid = @f.pinned_worker_id;
+    if (pid >= 0i32) {
+        let nW = @gFiberWorkerCount();
+        match @gFiberWorkers() {
+            Some(workers) if (pid < nW) -> workerPinnedPush(__rtIndex(workers, i32ToInt(pid)), f),
+            _ -> fiberGlobalPush(f),
+        }
+    } else match curFiberWorkerOpt() {
+        Some(w) -> workerLocalPush(w, f),
+        None -> fiberGlobalPush(f),
+    }
+}
+
+def fiberUnparkGen(f: Cell SdrFiber, expectedGen: Int): Void = {
+    let done = cell false;
+    while (!@done) {
+        let cur = __rtAtomicLoad(f.park_word, ordAcquire());
+        let curGen = cur >>> 2;
+        let curSt = cur & 3;
+        if (curGen != expectedGen) {
+            done <- true
+        } else if (curSt == psParking()) {
+            let want = (expectedGen << 2) | psWoken();
+            if (__rtAtomicCas(f.park_word, cur, want, ordSeqCst(), ordAcquire())) {
+                done <- true
+            }
+        } else if (curSt == psParked()) {
+            let want = (expectedGen << 2) | psRunning();
+            if (__rtAtomicCas(f.park_word, cur, want, ordSeqCst(), ordAcquire())) {
+                fiberEnqueueRunnable(f);
+                done <- true
+            }
+        } else {
+            done <- true
+        }
+    }
+}
+
+def fiberFinalizePark(f: Cell SdrFiber, expectedGen: Int): Void = {
+    let exp = (expectedGen << 2) | psParking();
+    let parked = (expectedGen << 2) | psParked();
+    if (!__rtAtomicCas(f.park_word, exp, parked, ordSeqCst(), ordAcquire())) {
+        // Waker already arrived (`psWoken`) before we finished switching off `f`'s stack!
+        __rtAtomicStore(f.park_word, (expectedGen << 2) | psRunning(), ordRelease());
+        fiberEnqueueRunnable(f)
+    }
+}
+
+// ---- Refcounted Timer Min-Heap (`TimerNode`: Sleep, IoWait, WaitAny) ----
+
+def timerHeapSwapLocked(heap: Cell (Cell TimerNode), i: Int, j: Int): Void = {
+    let ni = @__rtIndex(heap, i);
+    let nj = @__rtIndex(heap, j);
+    __rtIndex(heap, i) <- nj;
+    __rtIndex(heap, j) <- ni;
+    nj.heap_idx <- intToI32(i);
+    ni.heap_idx <- intToI32(j)
+}
+
+def timerHeapSiftUpLocked(heap: Cell (Cell TimerNode), startIdx: Int): Void = {
+    let idx = cell startIdx;
+    let cont = cell true;
+    while (@cont && @idx > 0) {
+        let cur = @idx;
+        let parent = (cur - 1) / 2;
+        let nc = @__rtIndex(heap, cur);
+        let np = @__rtIndex(heap, parent);
+        if (@nc.deadline_ns < @np.deadline_ns) {
+            timerHeapSwapLocked(heap, cur, parent);
+            idx <- parent
+        } else {
+            cont <- false
+        }
+    }
+}
+
+def timerHeapSiftDownLocked(heap: Cell (Cell TimerNode), startIdx: Int, len: Int): Void = {
+    let idx = cell startIdx;
+    let cont = cell true;
+    while (@cont) {
+        let cur = @idx;
+        let left = cur * 2 + 1;
+        if (left >= len) {
+            cont <- false
+        } else {
+            let best = cell left;
+            let right = left + 1;
+            if (right < len) {
+                let nl = @__rtIndex(heap, left);
+                let nr = @__rtIndex(heap, right);
+                if (@nr.deadline_ns < @nl.deadline_ns) {
+                    best <- right
+                }
+            };
+            let b = @best;
+            let nc = @__rtIndex(heap, cur);
+            let nb = @__rtIndex(heap, b);
+            if (@nb.deadline_ns < @nc.deadline_ns) {
+                timerHeapSwapLocked(heap, cur, b);
+                idx <- b
+            } else {
+                cont <- false
+            }
+        }
+    }
+}
+
+def timerRefreshNextLocked(): Void = {
+    let n = @gTimerLen();
+    if (n <= 0) {
+        __rtAtomicStore(gTimerNextNs(), 0, ordSeqCst())
+    } else match @gTimerHeap() {
+        Some(h) -> {
+            let top = @__rtIndex(h, 0);
+            __rtAtomicStore(gTimerNextNs(), @top.deadline_ns, ordSeqCst())
+        },
+        None -> __rtAtomicStore(gTimerNextNs(), 0, ordSeqCst()),
+    }
+}
+
+// Insert a refcounted TimerNode into the global min-heap.
+// If the caller already cancelled before insertion (`timer_state == 3`), skips cleanly.
+def fiberTimerInsertNode(node: Cell TimerNode): Void = {
+    c_mutex_lock(muFiberTimer());
+    if (@node.timer_state == 3i32) {
+        c_mutex_unlock(muFiberTimer())
+    } else {
+        let prevTopNs = __rtAtomicLoad(gTimerNextNs(), ordRelaxed());
+        let n = @gTimerLen();
+        let cap = @gTimerCap();
+        if (n >= cap) {
+            let ncap = if (cap == 0) 64 else cap * 2;
+            let oldPtr: Option Ptr = match @gTimerHeap() {
+                Some(h) -> Some(__rtCellToPtr(h)),
+                None -> None,
+            };
+            match c_realloc(oldPtr, ncap * 8) {
+                None -> { c_mutex_unlock(muFiberTimer()); fatalMsg("Sidra runtime error: out of memory growing fiber timer heap\n") },
+                Some(nh) -> {
+                    gTimerHeap() <- Some(__rtPtrToCell(nh));
+                    gTimerCap() <- ncap
+                },
+            }
+        };
+        let dl = @node.deadline_ns;
+        match @gTimerHeap() {
+            Some(h) -> {
+                __rtIndex(h, n) <- node;
+                node.heap_idx <- intToI32(n);
+                node.timer_state <- 1i32;
+                gTimerLen() <- n + 1;
+                timerHeapSiftUpLocked(h, n)
+            },
+            None -> (),
+        };
+        timerRefreshNextLocked();
+        let isNewEarliest = prevTopNs == 0 || dl < prevTopNs;
+        c_mutex_unlock(muFiberTimer());
+        if (isNewEarliest) {
+            fiberWakeSched(true, false)
+        }
+    }
+}
+
+// Synchronized cancellation: returns `true` iff the caller reclaimed the timer's reference
+// (either by removing from heap or cancelling before insertion), `false` iff `fiberTimersDrain`
+// already popped the node and owns dropping the timer reference.
+def fiberTimerCancelNode(node: Cell TimerNode): Bool = {
+    c_mutex_lock(muFiberTimer());
+    let st = @node.timer_state;
+    let reclaimed =
+        if (st == 1i32) {
+            let idx = i32ToInt(@node.heap_idx);
+            let n = @gTimerLen();
+            if (idx >= 0 && idx < n) {
+                match @gTimerHeap() {
+                    Some(h) -> {
+                        let last = n - 1;
+                        gTimerLen() <- last;
+                        node.heap_idx <- -1i32;
+                        if (idx < last) {
+                            let tailN = @__rtIndex(h, last);
+                            __rtIndex(h, idx) <- tailN;
+                            tailN.heap_idx <- intToI32(idx);
+                            timerHeapSiftUpLocked(h, idx);
+                            timerHeapSiftDownLocked(h, i32ToInt(@tailN.heap_idx), last)
+                        };
+                        timerRefreshNextLocked()
+                    },
+                    None -> (),
+                }
+            };
+            node.timer_state <- 3i32;
+            true
+        } else if (st == 0i32) {
+            node.timer_state <- 3i32;
+            true
+        } else {
+            false
+        };
+    c_mutex_unlock(muFiberTimer());
+    reclaimed
+}
+
+def pdWaitPushBackLocked(
+    head: Cell (Option (Cell TimerNode)),
+    tail: Cell (Option (Cell TimerNode)),
+    node: Cell TimerNode
+): Void = {
+    let oldTail = @tail;
+    node.q_prev <- oldTail;
+    node.q_next <- None;
+    match oldTail {
+        Some(tl) -> {
+            tl.q_next <- Some(node);
+            tail <- Some(node)
+        },
+        None -> {
+            head <- Some(node);
+            tail <- Some(node)
+        },
+    }
+}
+
+def pdWaitUnlinkLocked(
+    head: Cell (Option (Cell TimerNode)),
+    tail: Cell (Option (Cell TimerNode)),
+    node: Cell TimerNode
+): Void = {
+    let prevOpt = @node.q_prev;
+    let nextOpt = @node.q_next;
+    match prevOpt {
+        Some(p) -> p.q_next <- nextOpt,
+        None -> head <- nextOpt,
+    };
+    match nextOpt {
+        Some(nx) -> nx.q_prev <- prevOpt,
+        None -> tail <- prevOpt,
+    };
+    node.q_prev <- None;
+    node.q_next <- None
+}
+
+def pdWakeAllLocked(
+    head: Cell (Option (Cell TimerNode)),
+    tail: Cell (Option (Cell TimerNode)),
+    winState: Int32,
+    resCode: Int32,
+    wakeHead: Cell (Option (Cell SdrFiber)),
+    wakeTail: Cell (Option (Cell SdrFiber))
+): Void = {
+    let cur: Cell (Option (Cell TimerNode)) = cell (@head);
+    head <- None;
+    tail <- None;
+    while (match @cur { Some(_) -> true, None -> false }) {
+        match @cur {
+            Some(node) -> {
+                let nxt = @node.q_next;
+                node.q_prev <- None;
+                node.q_next <- None;
+                if (@node.state == 0i32) {
+                    node.state <- winState;
+                    node.result_code <- resCode;
+                    match @node.fiber {
+                        Some(wf) -> {
+                            node.fiber <- None;
+                            fiberWaitPushBack(wakeHead, wakeTail, wf)
+                        },
+                        None -> (),
+                    }
+                };
+                // Drop the queue's reference (caller still holds its own ref until after waking)
+                node.refs <- @node.refs - 1i32;
+                cur <- nxt
+            },
+            None -> (),
+        }
+    }
+}
+
+def fiberTimersDrain(nowNs: Int): Int = {
+    let nextNs = __rtAtomicLoad(gTimerNextNs(), ordAcquire());
+    if (nextNs == 0 || nowNs < nextNs) 0
+    else {
+        let batch: Cell (Cell TimerNode) = __rtAllocaArray(64);
+        let totalFired = cell 0;
+        let more = cell true;
+        while (@more) {
+            let cnt = cell 0;
+            c_mutex_lock(muFiberTimer());
+            match @gTimerHeap() {
+                Some(h) -> {
+                    let popping = cell true;
+                    while (@popping && @cnt < 64 && @gTimerLen() > 0) {
+                        let top = @__rtIndex(h, 0);
+                        if (@top.deadline_ns <= nowNs) {
+                            let last = @gTimerLen() - 1;
+                            gTimerLen() <- last;
+                            top.heap_idx <- -1i32;
+                            top.timer_state <- 2i32;
+                            if (last > 0) {
+                                let tailN = @__rtIndex(h, last);
+                                __rtIndex(h, 0) <- tailN;
+                                tailN.heap_idx <- 0i32;
+                                timerHeapSiftDownLocked(h, 0, last)
+                            };
+                            let k = @cnt;
+                            __rtIndex(batch, k) <- top;
+                            cnt <- k + 1
+                        } else {
+                            popping <- false
+                        }
+                    };
+                    timerRefreshNextLocked()
+                },
+                None -> (),
+            };
+            c_mutex_unlock(muFiberTimer());
+            let n = @cnt;
+            if (n == 0) {
+                more <- false
+            } else {
+                // Unpark in reverse order so earliest deadline lands on top of LIFO local deque
+                let wf: Cell (Option (Cell SdrFiber)) = __rtAlloca();
+                let wgen: Cell Int = __rtAlloca();
+                let freeG: Cell Bool = __rtAlloca();
+                let gToFree: Cell (Option (Cell WaitAnyGroup)) = __rtAlloca();
+                let subsToFree: Cell (Option (Cell WaitAnySub)) = __rtAlloca();
+                let i = cell (n - 1);
+                while (@i >= 0) {
+                    let k = @i;
+                    let node = @__rtIndex(batch, k);
+                    let kind = @node.kind;
+                    if (kind == 0i32) {
+                        // KindSleep: unpark fiber and drop timer ref under muFiberTimer
+                        let wfOpt = @node.fiber;
+                        let sgen = @node.park_gen;
+                        node.fiber <- None;
+                        c_mutex_lock(muFiberTimer());
+                        node.refs <- @node.refs - 1i32;
+                        let doFree = @node.refs == 0i32;
+                        c_mutex_unlock(muFiberTimer());
+                        if (doFree) {
+                            c_free(Some(__rtCellToPtr(node)))
+                        };
+                        match wfOpt {
+                            Some(f) -> fiberUnparkGen(f, sgen),
+                            None -> (),
+                        }
+                    } else if (kind == 1i32) {
+                        // KindIoWait: synchronize winner & lifetime under muFiberPoll
+                        wf <- None;
+                        wgen <- 0;
+                        c_mutex_lock(muFiberPoll());
+                        if (@node.state == 0i32) {
+                            node.state <- 2i32;
+                            node.result_code <- -6i32;
+                            match @node.io_pd {
+                                Some(pd) -> {
+                                    if (@node.io_is_write) pdWaitUnlinkLocked(pd.wg_head, pd.wg_tail, node)
+                                    else pdWaitUnlinkLocked(pd.rg_head, pd.rg_tail, node);
+                                    // Drop queue reference
+                                    node.refs <- @node.refs - 1i32
+                                },
+                                None -> (),
+                            };
+                            wf <- @node.fiber;
+                            wgen <- @node.park_gen;
+                            node.fiber <- None
+                        };
+                        // Drop timer reference (safe even if caller already reparked or exited!)
+                        node.refs <- @node.refs - 1i32;
+                        let doFree = @node.refs == 0i32;
+                        c_mutex_unlock(muFiberPoll());
+                        if (doFree) {
+                            c_free(Some(__rtCellToPtr(node)))
+                        };
+                        match @wf {
+                            Some(f) -> fiberUnparkGen(f, @wgen),
+                            None -> (),
+                        }
+                    } else {
+                        // KindWaitAny: synchronize winner & lifetime under muPool
+                        wf <- None;
+                        wgen <- 0;
+                        freeG <- false;
+                        gToFree <- None;
+                        subsToFree <- None;
+                        c_mutex_lock(muPool());
+                        match @node.wait_group {
+                            Some(g) -> {
+                                if (!@g.woken) {
+                                    g.woken <- true;
+                                    wf <- @g.fiber;
+                                    wgen <- @g.park_gen;
+                                    g.fiber <- None
+                                };
+                                g.refs <- @g.refs - 1i32;
+                                if (@g.refs == 0i32) {
+                                    freeG <- true;
+                                    gToFree <- Some(g);
+                                    subsToFree <- @g.subs
+                                }
+                            },
+                            None -> (),
+                        };
+                        node.refs <- @node.refs - 1i32;
+                        let freeN = @node.refs == 0i32;
+                        c_mutex_unlock(muPool());
+                        if (@freeG) {
+                            match @subsToFree {
+                                Some(s) -> c_free(Some(__rtCellToPtr(s))),
+                                None -> (),
+                            };
+                            match @gToFree {
+                                Some(g) -> c_free(Some(__rtCellToPtr(g))),
+                                None -> (),
+                            }
+                        };
+                        if (freeN) {
+                            c_free(Some(__rtCellToPtr(node)))
+                        };
+                        match @wf {
+                            Some(f) -> fiberUnparkGen(f, @wgen),
+                            None -> (),
+                        }
+                    };
+                    i <- k - 1
+                };
+                totalFired <- @totalFired + n;
+                if (n < 64) more <- false
+            }
+        };
+        @totalFired
+    }
+}
+
+def fiberNextTimerTimeoutMs(): Int = {
+    let nextNs = __rtAtomicLoad(gTimerNextNs(), ordSeqCst());
+    if (nextNs == 0) -1
+    else {
+        let nowNs = c_time_mono_ns();
+        let diff = nextNs - nowNs;
+        if (diff <= 0) 0
+        else {
+            let ms = (diff + 999999) / 1000000;
+            if (ms < 1) 1 else if (ms > 60000) 60000 else ms
+        }
+    }
+}
+
+// ---- Non-Moving PollDesc Pool & Netpoller Integration ----
+
+def pollHashKey(srcKind: Int32, rawHandle: Int): Int =
+    ((rawHandle * 2654435761) ^ (i32ToInt(srcKind) * 40503)) & pollHashMask()
+
+def pollTabInitLocked(): Void = {
+    if (@gPollTabInited() == 0i32) {
+        let chunksRaw = callocOrAbort(pollMaxChunks(), 8, "Sidra runtime error: out of memory allocating poll chunks\n");
+        let hashRaw = callocOrAbort(pollHashBuckets(), 8, "Sidra runtime error: out of memory allocating poll hash table\n");
+        let htab: Cell Int = __rtPtrToCell(hashRaw);
+        let i = cell 0;
+        while (@i < pollHashBuckets()) {
+            __rtIndex(htab, @i) <- -1;
+            i <- @i + 1
+        };
+        gPollChunks() <- Some(__rtPtrToCell(chunksRaw));
+        gPollHashTab() <- Some(htab);
+        gPollFreeHead() <- -1;
+        gPollChunkCount() <- 0;
+        __rtAtomicStore(gPollTabInited(), 1i32, ordRelease())
+    }
+}
+
+def pollDescAtSlot(slotIdx: Int): Option (Cell PollDesc) =
+    if (slotIdx < 0) None
+    else {
+        let ci = slotIdx >>> 8;
+        let off = slotIdx & 255;
+        if (ci < 0 || ci >= pollMaxChunks()) None
+        else match @gPollChunks() {
+            None -> None,
+            Some(chunks) -> match __rtAtomicLoad(__rtIndex(chunks, ci), ordAcquire()) {
+                None -> None,
+                Some(chunk) -> Some(__rtIndex(chunk, off)),
+            },
+        }
+    }
+
+def pollDescLookupLocked(srcKind: Int32, rawHandle: Int): Option (Cell PollDesc) =
+    match @gPollHashTab() {
+        None -> None,
+        Some(htab) -> {
+            let b = pollHashKey(srcKind, rawHandle);
+            let curIdx = cell (@__rtIndex(htab, b));
+            let found: Cell (Option (Cell PollDesc)) = cell None;
+            while (@curIdx >= 0 && match @found { None -> true, Some(_) -> false }) {
+                match pollDescAtSlot(@curIdx) {
+                    Some(pd) ->
+                        if (@pd.src_kind == srcKind && @pd.raw_handle == rawHandle) {
+                            found <- Some(pd)
+                        } else {
+                            curIdx <- @pd.hash_next
+                        },
+                    None -> curIdx <- -1,
+                }
+            };
+            @found
+        },
+    }
+
+def pollDescAllocLocked(): Option (Cell PollDesc) = {
+    pollTabInitLocked();
+    if (@gPollFreeHead() < 0) {
+        let ci = @gPollChunkCount();
+        if (ci >= pollMaxChunks()) None
+        else {
+            let dummy: Cell PollDesc = __rtPtrToCell(__rtIntToPtr(0));
+            let chunkRaw = callocOrAbort(pollChunkSize(), __rtSizeOf(dummy), "Sidra runtime error: out of memory allocating PollDesc chunk\n");
+            let chunk: Cell PollDesc = __rtPtrToCell(chunkRaw);
+            let baseSlot = ci * pollChunkSize();
+            let i = cell (pollChunkSize() - 1);
+            while (@i >= 0) {
+                let k = @i;
+                let pd = __rtIndex(chunk, k);
+                pd.slot_idx <- baseSlot + k;
+                pd.gen <- 1;
+                pd.hash_next <- -1;
+                pd.free_next <- @gPollFreeHead();
+                gPollFreeHead() <- baseSlot + k;
+                i <- k - 1
+            };
+            match @gPollChunks() {
+                Some(chunks) -> __rtAtomicStore(__rtIndex(chunks, ci), Some(chunk), ordRelease()),
+                None -> (),
+            };
+            gPollChunkCount() <- ci + 1;
+            pollDescAllocLocked()
+        }
+    } else {
+        let idx = @gPollFreeHead();
+        match pollDescAtSlot(idx) {
+            None -> None,
+            Some(pd) -> {
+                gPollFreeHead() <- @pd.free_next;
+                pd.free_next <- -1;
+                Some(pd)
+            },
+        }
+    }
+}
+
+def pollDescRecycleLocked(pd: Cell PollDesc): Void = {
+    pd.in_use <- false;
+    pd.closing <- false;
+    pd.reg_failed <- false;
+    pd.rg_head <- None;
+    pd.rg_tail <- None;
+    pd.wg_head <- None;
+    pd.wg_tail <- None;
+    pd.refs <- 0i32;
+    pd.hash_next <- -1;
+    // Permanently retire slot if 40-bit token generation space is exhausted.
+    if (@pd.gen < 1099511627775) {
+        pd.free_next <- @gPollFreeHead();
+        gPollFreeHead() <- @pd.slot_idx
+    } else {
+        pd.free_next <- -1
+    }
+}
+
+def pollHashUnlinkLocked(pd: Cell PollDesc): Void = match @gPollHashTab() {
+    Some(htab) -> {
+        let b = pollHashKey(@pd.src_kind, @pd.raw_handle);
+        let targetSlot = @pd.slot_idx;
+        let prevSlot = cell (-1);
+        let curSlot = cell (@__rtIndex(htab, b));
+        let done = cell false;
+        while (@curSlot >= 0 && !@done) {
+            if (@curSlot == targetSlot) {
+                let nxt = @pd.hash_next;
+                if (@prevSlot < 0) {
+                    __rtIndex(htab, b) <- nxt
+                } else match pollDescAtSlot(@prevSlot) {
+                    Some(ppd) -> ppd.hash_next <- nxt,
+                    None -> (),
+                };
+                pd.hash_next <- -1;
+                done <- true
+            } else match pollDescAtSlot(@curSlot) {
+                None -> curSlot <- -1,
+                Some(cand) -> {
+                    prevSlot <- @curSlot;
+                    curSlot <- @cand.hash_next
+                },
+            }
+        }
+    },
+    None -> (),
+}
+
+def pollTokenEncode(pd: Cell PollDesc): Int =
+    (@pd.gen << 24) | (@pd.slot_idx & 16777215)
+
+// Generation-safe event dispatch: validates exact `(slotIdx, gen)`, handles explicit
+// native registration loss (`SDR_POLL_EVT_REG_LOST`, bit 5 = 32) by retiring the dead
+// descriptor and failing all waiters with `-1` (`SDR_IO_ERR_GENERIC`), or unconditionally
+// advances globally unique monotonic sequence numbers for ordinary readiness/error events
+// and claims waiters atomically under `muFiberPoll()`. All unparks run outside the lock.
+def pollHandleReadyEvents(evBuf: Cell RtPollEvent, count: Int): Void = {
+    let wakeHead: Cell (Option (Cell SdrFiber)) = __rtAlloca();
+    let wakeTail: Cell (Option (Cell SdrFiber)) = __rtAlloca();
+    wakeHead <- None;
+    wakeTail <- None;
+    c_mutex_lock(muFiberPoll());
+    let i = cell 0;
+    while (@i < count) {
+        let ev = __rtIndex(evBuf, @i);
+        let tok = @ev.token;
+        let flags = i32ToInt(@ev.flags);
+        let slotIdx = tok & 16777215;
+        let gen = tok >>> 24;
+        match pollDescAtSlot(slotIdx) {
+            Some(pd) ->
+                if (@pd.in_use && !@pd.closing && @pd.gen == gen) {
+                    if ((flags & 32) != 0) {
+                        // SDR_POLL_EVT_REG_LOST: native poller already cancelled/unbound/dropped
+                        // this registration (e.g. Windows AFD rearm failure). Unlink and fail all
+                        // waiters with an explicit error so no waiter can sleep on a dead PollDesc.
+                        // Subsequent operations on the still-open handle can re-register a fresh
+                        // PollDesc with globally unique `rg_seq`/`wg_seq` (zero ABA).
+                        pollHashUnlinkLocked(pd);
+                        pd.closing <- true;
+                        pd.reg_failed <- true;
+                        pd.in_use <- false;
+                        pd.gen <- @pd.gen + 1;
+                        pd.rg_seq <- pollNextSeqLocked();
+                        pd.wg_seq <- pollNextSeqLocked();
+                        pdWakeAllLocked(pd.rg_head, pd.rg_tail, 3i32, -1i32, wakeHead, wakeTail);
+                        pdWakeAllLocked(pd.wg_head, pd.wg_tail, 3i32, -1i32, wakeHead, wakeTail);
+                        if (@pd.refs == 0i32) {
+                            pollDescRecycleLocked(pd)
+                        }
+                    } else {
+                        if ((flags & 21) != 0) {
+                            // readable (1) | readClosed (4) | error (16)
+                            pd.rg_seq <- pollNextSeqLocked();
+                            pdWakeAllLocked(pd.rg_head, pd.rg_tail, 1i32, 0i32, wakeHead, wakeTail)
+                        };
+                        if ((flags & 26) != 0) {
+                            // writable (2) | writeClosed (8) | error (16)
+                            pd.wg_seq <- pollNextSeqLocked();
+                            pdWakeAllLocked(pd.wg_head, pd.wg_tail, 1i32, 0i32, wakeHead, wakeTail)
+                        }
+                    }
+                },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    c_mutex_unlock(muFiberPoll());
+    fiberUnparkList(@wakeHead)
+}
+
+def fiberNetpollTryPoll(w: Cell FiberWorker, evBuf: Cell RtPollEvent, timeoutMs: Int, enterIdle: Bool): Int = {
+    let h = __rtAtomicLoad(gNetpollHandle(), ordAcquire());
+    if (h <= 0) 0
+    else match @gPollFnWait() {
+        None -> 0,
+        Some(waitFn) ->
+            if (!__rtAtomicCas(gNetpollActive(), 0i32, 1i32, ordSeqCst(), ordAcquire())) 0
+            else {
+                // Re-check work and earliest timer AFTER publishing `gNetpollActive = 1` (SeqCst)
+                // so a concurrent `fiberTimerInsertNode`, `workerLocalPush`, or `workerPinnedPush` cannot be missed.
+                let effToMs =
+                    if (timeoutMs == 0) 0
+                    else fiberNextTimerTimeoutMs();
+                let doWait =
+                    if (timeoutMs == 0) true
+                    else if (__rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) != 0i32) false
+                    else if (effToMs == 0) false
+                    else !workerHasAvailableWork(w);
+                if (!doWait) {
+                    __rtAtomicStore(gNetpollActive(), 0i32, ordRelease());
+                    0
+                } else {
+                    if (enterIdle) rt_gc_enter_idle();
+                    let n32 = callPollWait(waitFn, h, __rtCellToPtr(evBuf), intToI32(pollBatchCap()), effToMs);
+                    if (enterIdle) rt_gc_leave_idle();
+                    __rtAtomicStore(gNetpollActive(), 0i32, ordRelease());
+                    let n = i32ToInt(n32);
+                    if (n > 0) {
+                        pollHandleReadyEvents(evBuf, n);
+                        n
+                    } else if (n < 0) {
+                        // Hard poll failure (e.g. closed poller): avoid tight spin
+                        if (__rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) == 0i32) {
+                            c_thread_yield()
+                        };
+                        0
+                    } else 0
+                }
+            },
+    }
+}
+
+pub extern "sdr_fiber_netpoll_bind_ops" def rt_sdr_fiber_netpoll_bind_ops(
+    createFn: Ptr,
+    closeFn: Ptr,
+    wakeFn: Ptr,
+    regFn: Ptr,
+    modFn: Ptr,
+    remFn: Ptr,
+    waitFn: Ptr
+): Int32 = {
+    if (__rtAtomicLoad(gNetpollBound(), ordAcquire()) != 0i32) 1i32
+    else {
+        c_mutex_lock(muFiberPoll());
+        let ok =
+            if (__rtAtomicLoad(gNetpollBound(), ordRelaxed()) != 0i32) 1i32
+            else {
+                gPollFnCreate() <- Some(createFn);
+                gPollFnClose() <- Some(closeFn);
+                gPollFnWake() <- Some(wakeFn);
+                gPollFnReg() <- Some(regFn);
+                gPollFnMod() <- Some(modFn);
+                gPollFnRem() <- Some(remFn);
+                gPollFnWait() <- Some(waitFn);
+                pollTabInitLocked();
+                let h = callPollCreate(createFn);
+                if (h > 0) {
+                    __rtAtomicStore(gNetpollHandle(), h, ordRelease());
+                    __rtAtomicStore(gNetpollBound(), 1i32, ordRelease());
+                    1i32
+                } else 0i32
+            };
+        c_mutex_unlock(muFiberPoll());
+        if (ok != 0i32) {
+            fiberWakeSched(false, false)
+        };
+        ok
+    }
+}
+
+pub extern "sdr_fiber_io_has_pd" def rt_sdr_fiber_io_has_pd(srcKind: Int32, rawHandle: Int): Int32 =
+    if (__rtAtomicLoad(gPollTabInited(), ordAcquire()) == 0i32) 0i32
+    else {
+        c_mutex_lock(muFiberPoll());
+        let found = match pollDescLookupLocked(srcKind, rawHandle) {
+            Some(pd) -> if (!@pd.closing) 1i32 else 0i32,
+            None -> 0i32,
+        };
+        c_mutex_unlock(muFiberPoll());
+        found
+    }
+
+def fiberIoRegisterLocked(
+    regFn: Ptr,
+    h: Int,
+    srcKind: Int32,
+    rawHandle: Int,
+    isListener: Int32,
+    isWrite: Bool
+): Int = match pollDescLookupLocked(srcKind, rawHandle) {
+    Some(existing) ->
+        if (@existing.closing) -7
+        else if (isWrite) @existing.wg_seq
+        else @existing.rg_seq,
+    None -> match pollDescAllocLocked() {
+        None -> -1,
+        Some(pd) -> {
+            let isList = isListener != 0i32;
+            let initRg = pollNextSeqLocked();
+            let initWg = pollNextSeqLocked();
+            pd.in_use <- true;
+            pd.closing <- false;
+            pd.reg_failed <- false;
+            pd.is_listener <- isList;
+            pd.src_kind <- srcKind;
+            pd.raw_handle <- rawHandle;
+            pd.rg_seq <- initRg;
+            pd.wg_seq <- initWg;
+            pd.rg_head <- None;
+            pd.rg_tail <- None;
+            pd.wg_head <- None;
+            pd.wg_tail <- None;
+            pd.refs <- 0i32;
+            let tok = pollTokenEncode(pd);
+            let mask = if (isList) 1i32 else 3i32; // Read for listener, Read|Write for stream
+            // Note: for managed net handles (`srcKind == 0`), `sdr_poll_register`
+            // acquires the socket under the authoritative socket table lock, so if
+            // `sdr_net_tcp_close` already published `slot->closing = 1`, this fails
+            // immediately with `SDR_IO_CLOSED (-7)` and no stale PollDesc is inserted.
+            let regRc = callPollReg(regFn, h, srcKind, rawHandle, tok, mask, 0i32); // 0 = Edge
+            if (regRc != 0i32) {
+                pd.gen <- @pd.gen + 1;
+                pollDescRecycleLocked(pd);
+                i32ToInt(regRc)
+            } else {
+                match @gPollHashTab() {
+                    Some(htab) -> {
+                        let b = pollHashKey(srcKind, rawHandle);
+                        pd.hash_next <- @__rtIndex(htab, b);
+                        __rtIndex(htab, b) <- @pd.slot_idx
+                    },
+                    None -> (),
+                };
+                if (isWrite) initWg else initRg
+            }
+        },
+    },
+}
+
+pub extern "sdr_fiber_io_register_seq" def rt_sdr_fiber_io_register_seq(
+    srcKind: Int32,
+    rawHandle: Int,
+    isListener: Int32,
+    isWrite: Int32
+): Int = {
+    let h = __rtAtomicLoad(gNetpollHandle(), ordAcquire());
+    if (h <= 0) -1
+    else match @gPollFnReg() {
+        None -> -1,
+        Some(regFn) -> {
+            c_mutex_lock(muFiberPoll());
+            let seq = fiberIoRegisterLocked(regFn, h, srcKind, rawHandle, isListener, isWrite != 0i32);
+            c_mutex_unlock(muFiberPoll());
+            seq
+        },
+    }
+}
+
+pub extern "sdr_fiber_io_register" def rt_sdr_fiber_io_register(
+    srcKind: Int32,
+    rawHandle: Int,
+    isListener: Int32,
+    _readTimeoutMs: Int32,
+    _writeTimeoutMs: Int32
+): Int32 = {
+    let seq = rt_sdr_fiber_io_register_seq(srcKind, rawHandle, isListener, 0i32);
+    if (seq > 0) 0i32 else intToI32(seq)
+}
+
+pub extern "sdr_fiber_io_closing" def rt_sdr_fiber_io_closing(srcKind: Int32, rawHandle: Int): Void = {
+    if (__rtAtomicLoad(gPollTabInited(), ordAcquire()) != 0i32) {
+        let wakeHead: Cell (Option (Cell SdrFiber)) = __rtAlloca();
+        let wakeTail: Cell (Option (Cell SdrFiber)) = __rtAlloca();
+        wakeHead <- None;
+        wakeTail <- None;
+        c_mutex_lock(muFiberPoll());
+        match pollDescLookupLocked(srcKind, rawHandle) {
+            Some(pd) -> {
+                pollHashUnlinkLocked(pd);
+                pd.closing <- true;
+                pd.reg_failed <- false;
+                pd.in_use <- false;
+                pd.gen <- @pd.gen + 1;
+                pd.rg_seq <- pollNextSeqLocked();
+                pd.wg_seq <- pollNextSeqLocked();
+                let h = __rtAtomicLoad(gNetpollHandle(), ordAcquire());
+                if (h > 0) {
+                    match @gPollFnRem() {
+                        Some(remFn) -> { let _ = callPollRem(remFn, h, srcKind, rawHandle); () },
+                        None -> (),
+                    }
+                };
+                pdWakeAllLocked(pd.rg_head, pd.rg_tail, 3i32, -7i32, wakeHead, wakeTail);
+                pdWakeAllLocked(pd.wg_head, pd.wg_tail, 3i32, -7i32, wakeHead, wakeTail);
+                if (@pd.refs == 0i32) {
+                    pollDescRecycleLocked(pd)
+                }
+            },
+            None -> (),
+        };
+        c_mutex_unlock(muFiberPoll());
+        fiberUnparkList(@wakeHead)
+    }
+}
+
+pub extern "sdr_fiber_io_notify" def rt_sdr_fiber_io_notify(srcKind: Int32, rawHandle: Int, action: Int32): Void =
+    if (action < 0i32) {
+        rt_sdr_fiber_io_closing(srcKind, rawHandle)
+    } else if (__rtAtomicLoad(gPollTabInited(), ordAcquire()) != 0i32) {
+        let wakeHead: Cell (Option (Cell SdrFiber)) = __rtAlloca();
+        let wakeTail: Cell (Option (Cell SdrFiber)) = __rtAlloca();
+        wakeHead <- None;
+        wakeTail <- None;
+        c_mutex_lock(muFiberPoll());
+        match pollDescLookupLocked(srcKind, rawHandle) {
+            Some(pd) if (!@pd.closing) -> {
+                if (action == 0i32 || action == 2i32) {
+                    pd.rg_seq <- pollNextSeqLocked();
+                    pdWakeAllLocked(pd.rg_head, pd.rg_tail, 1i32, 0i32, wakeHead, wakeTail)
+                };
+                if (action == 1i32 || action == 2i32) {
+                    pd.wg_seq <- pollNextSeqLocked();
+                    pdWakeAllLocked(pd.wg_head, pd.wg_tail, 1i32, 0i32, wakeHead, wakeTail)
+                }
+            },
+            _ -> (),
+        };
+        c_mutex_unlock(muFiberPoll());
+        fiberUnparkList(@wakeHead)
+    }
+
+pub extern "sdr_fiber_io_closing_fn" def rt_sdr_fiber_io_closing_fn(): CFnPtr ((Int32, Int, Int32) -> Void) =
+    __rtFnPtr(rt_sdr_fiber_io_notify)
+
+pub extern "sdr_fiber_io_seq" def rt_sdr_fiber_io_seq(
+    srcKind: Int32,
+    rawHandle: Int,
+    isWrite: Int32
+): Int =
+    if (__rtAtomicLoad(gPollTabInited(), ordAcquire()) == 0i32) -7
+    else {
+        c_mutex_lock(muFiberPoll());
+        let seq = match pollDescLookupLocked(srcKind, rawHandle) {
+            Some(pd) if (!@pd.closing) ->
+                if (isWrite != 0i32) @pd.wg_seq else @pd.rg_seq,
+            _ -> -7,
+        };
+        c_mutex_unlock(muFiberPoll());
+        seq
+    }
+
+pub extern "sdr_fiber_io_wait_seq" def rt_sdr_fiber_io_wait_seq(
+    srcKind: Int32,
+    rawHandle: Int,
+    isWrite: Int32,
+    observedSeq: Int,
+    deadlineNs: Int
+): Int32 = match curFiberOpt() {
+    None -> -1i32,
+    Some(f) -> {
+        let isW = isWrite != 0i32;
+        c_mutex_lock(muFiberPoll());
+        let pdOpt = pollDescLookupLocked(srcKind, rawHandle);
+        let fastRes = cell (-99i32);
+        let acquiredPd: Cell (Option (Cell PollDesc)) = cell None;
+        match pdOpt {
+            Some(pd) if (!@pd.closing) -> {
+                // Always check deadline expiration BEFORE accepting a new readiness sequence
+                // so a contending reader/writer cannot keep an expired no-progress call
+                // retrying past its finite deadline indefinitely.
+                let curSeq = if (isW) @pd.wg_seq else @pd.rg_seq;
+                if (deadlineNs > 0 && deadlineNs <= c_time_mono_ns()) {
+                    fastRes <- -6i32
+                } else if (observedSeq > 0 && curSeq != observedSeq) {
+                    fastRes <- 0i32
+                } else {
+                    pd.refs <- @pd.refs + 1i32;
+                    acquiredPd <- Some(pd)
+                }
+            },
+            _ -> fastRes <- -7i32,
+        };
+        c_mutex_unlock(muFiberPoll());
+
+        match @acquiredPd {
+            None -> @fastRes,
+            Some(pd) -> {
+                let gen = fiberBeginPark(f);
+                f.wait_park_gen <- gen;
+                let dummyN: Cell TimerNode = __rtPtrToCell(__rtIntToPtr(0));
+                let node: Cell TimerNode = __rtPtrToCell(callocOrAbort(1, __rtSizeOf(dummyN), "Sidra runtime error: out of memory allocating IoWaiter\n"));
+                node.deadline_ns <- deadlineNs;
+                node.heap_idx <- -1i32;
+                node.timer_state <- 0i32;
+                node.timer_armed <- false;
+                node.kind <- 1i32;
+                node.state <- 0i32;
+                node.refs <- 1i32;
+                node.fiber <- Some(f);
+                node.park_gen <- gen;
+                node.io_pd <- Some(pd);
+                node.io_is_write <- isW;
+                node.io_expected_seq <- observedSeq;
+                node.result_code <- 0i32;
+
+                f.io_waiter <- Some(node);
+                fiberSwitchOut(f, ActIoWait, false);
+                f.io_waiter <- None;
+
+                let removedTimer =
+                    if (@node.timer_armed) fiberTimerCancelNode(node)
+                    else false;
+
+                c_mutex_lock(muFiberPoll());
+                let res = @node.result_code;
+                node.fiber <- None;
+                let dropCnt = if (removedTimer) 2i32 else 1i32;
+                node.refs <- @node.refs - dropCnt;
+                let freeN = @node.refs == 0i32;
+                pd.refs <- @pd.refs - 1i32;
+                if (@pd.closing && @pd.refs == 0i32) {
+                    pollDescRecycleLocked(pd)
+                };
+                c_mutex_unlock(muFiberPoll());
+
+                if (freeN) {
+                    c_free(Some(__rtCellToPtr(node)))
+                };
+                res
+            },
+        }
+    },
+}
+
+// ---- Core Context Switching & Scheduler Loop ----
+
+def fiberSwitchIn(w: Cell FiberWorker, f: Cell SdrFiber): Void = {
+    match c_os_tls_get_thread() {
+        Some(thr) -> {
+            let tm = threadMeta(thr);
+            tm.root_start <- @f.stack_top - wordSize();
+            tm.scoped_ptr_arrays <- @f.scoped_ptr_arrays;
+            tm.scoped_ptr_bytes <- @f.scoped_ptr_bytes;
+            tm.scanned_regions <- @f.scanned_regions;
+            tm.scanned_region_slabs <- @f.scanned_region_slabs;
+            tm.saved_blocks <- @f.saved_blocks;
+            f.saved_blocks <- None;
+            let _ = c_os_tls_swap_ginit_active(@f.ginit_active);
+            ()
+        },
+        None -> (),
+    };
+    w.current_fiber <- Some(f);
+    setCurFiberOpt(Some(f));
+    __rtAtomicStore(f.is_on_thread, 1i32, ordRelease());
+    c_fiber_switch(__rtCellToPtr(w.sched_ctx), __rtCellToPtr(f.ctx), 0i32);
+    __rtAtomicStore(f.is_on_thread, 0i32, ordRelease());
+    w.current_fiber <- None;
+    setCurFiberOpt(None)
+}
+
+def fiberSwitchOut(f: Cell SdrFiber, act: FiberParkAction, exiting: Bool): Void = {
+    match curFiberWorkerOpt() {
+        None -> c_abort(),
+        Some(w) -> {
+            f.park_action <- act;
+            match c_os_tls_get_thread() {
+                Some(thr) -> {
+                    let tm = threadMeta(thr);
+                    f.scoped_ptr_arrays <- @tm.scoped_ptr_arrays;
+                    f.scoped_ptr_bytes <- @tm.scoped_ptr_bytes;
+                    f.scanned_regions <- @tm.scanned_regions;
+                    f.scanned_region_slabs <- @tm.scanned_region_slabs;
+                    f.ginit_active <- c_os_tls_swap_ginit_active(None);
+                    let sb = @tm.saved_blocks;
+                    f.saved_blocks <- sb;
+                    tm.saved_blocks <- None;
+                    // Enforce OS thread affinity while native FFI callback frames are live on stack
+                    f.pinned_worker_id <- match sb {
+                        Some(_) -> @w.id,
+                        None -> -1i32,
+                    };
+                    tm.scoped_ptr_arrays <- None;
+                    tm.scoped_ptr_bytes <- 0;
+                    tm.scanned_regions <- None;
+                    tm.scanned_region_slabs <- 0;
+                    tm.root_start <- @w.os_root_start
+                },
+                None -> (),
+            };
+            c_fiber_switch(
+                __rtCellToPtr(f.ctx),
+                __rtCellToPtr(w.sched_ctx),
+                if (exiting) 1i32 else 0i32
+            )
+        },
+    }
+}
+
+def fiberSleepMs(f: Cell SdrFiber, ms: Int): Void = {
+    let gen = fiberBeginPark(f);
+    let dl = c_time_mono_ns() + ms * 1000000;
+    let dummyN: Cell TimerNode = __rtPtrToCell(__rtIntToPtr(0));
+    let node: Cell TimerNode = __rtPtrToCell(callocOrAbort(1, __rtSizeOf(dummyN), "Sidra runtime error: out of memory allocating sleep timer\n"));
+    node.deadline_ns <- dl;
+    node.heap_idx <- -1i32;
+    node.timer_state <- 0i32;
+    node.timer_armed <- true;
+    node.kind <- 0i32;
+    node.state <- 0i32;
+    node.refs <- 2i32;
+    node.fiber <- Some(f);
+    node.park_gen <- gen;
+
+    f.sleep_timer <- Some(node);
+    fiberSwitchOut(f, ActSleep, false);
+    f.sleep_timer <- None;
+
+    c_mutex_lock(muFiberTimer());
+    node.refs <- @node.refs - 1i32;
+    let doFree = @node.refs == 0i32;
+    c_mutex_unlock(muFiberTimer());
+    if (doFree) {
+        c_free(Some(__rtCellToPtr(node)))
+    }
+}
+
+def fiberEntryMain(argOpt: Option Ptr): Void = match argOpt {
+    None -> c_abort(),
+    Some(raw) -> {
+        let f: Cell SdrFiber = __rtPtrToCell(raw);
+        __rtAtomicStore(f.started, 1i32, ordRelease());
+        match @f.task {
+            Some(t) -> executeTask(t),
+            None -> (),
+        };
+        f.task <- None;
+        fiberSwitchOut(f, ActExit, true)
+    },
+}
+
+def fiberPostSwitch(w: Cell FiberWorker, f: Cell SdrFiber): Void = match @f.park_action {
+    ActYield ->
+        // Route voluntarily yielded fibers behind existing local runnable children (FIFO global queue,
+        // or the worker's FIFO pinned queue when thread-pinned inside a native FFI callback).
+        if (@f.pinned_worker_id >= 0i32) workerPinnedPush(w, f)
+        else fiberGlobalPush(f),
+    ActPark -> {
+        let gen = @f.wait_park_gen;
+        fiberFinalizePark(f, gen)
+    },
+    ActSleep -> match @f.sleep_timer {
+        None -> fiberEnqueueRunnable(f),
+        Some(node) -> {
+            let dl = @node.deadline_ns;
+            let gen = @node.park_gen;
+            if (dl <= c_time_mono_ns()) {
+                // Skip heap insertion: drop timer ref so caller frees `node` immediately on resume
+                c_mutex_lock(muFiberTimer());
+                node.refs <- @node.refs - 1i32;
+                c_mutex_unlock(muFiberTimer());
+                __rtAtomicStore(f.park_word, (gen << 2) | psRunning(), ordRelease());
+                fiberEnqueueRunnable(f)
+            } else {
+                fiberTimerInsertNode(node);
+                fiberFinalizePark(f, gen)
+            }
+        },
+    },
+    ActWaitAny -> {
+        let gen = @f.wait_park_gen;
+        match @f.wait_any_timer {
+            Some(tn) -> fiberTimerInsertNode(tn),
+            None -> (),
+        };
+        fiberFinalizePark(f, gen)
+    },
+    ActIoWait -> match @f.io_waiter {
+        None -> fiberEnqueueRunnable(f),
+        Some(node) -> {
+            let gen = @node.park_gen;
+            match @node.io_pd {
+                None -> {
+                    node.state <- 3i32;
+                    node.result_code <- -7i32;
+                    node.fiber <- None;
+                    __rtAtomicStore(f.park_word, (gen << 2) | psRunning(), ordRelease());
+                    fiberEnqueueRunnable(f)
+                },
+                Some(pd) -> {
+                    let isW = @node.io_is_write;
+                    let dl = @node.deadline_ns;
+                    let needPark = cell false;
+                    let armTimer = cell false;
+                    c_mutex_lock(muFiberPoll());
+                    if (@pd.closing) {
+                        node.state <- 3i32;
+                        node.result_code <- if (@pd.reg_failed) -1i32 else -7i32;
+                        node.fiber <- None
+                    } else if (dl > 0 && dl <= c_time_mono_ns()) {
+                        node.state <- 2i32;
+                        node.result_code <- -6i32;
+                        node.fiber <- None
+                    } else {
+                        let curSeq = if (isW) @pd.wg_seq else @pd.rg_seq;
+                        let expSeq = @node.io_expected_seq;
+                        if (expSeq > 0 && curSeq != expSeq) {
+                            node.state <- 1i32;
+                            node.result_code <- 0i32;
+                            node.fiber <- None
+                        } else {
+                            if (isW) pdWaitPushBackLocked(pd.wg_head, pd.wg_tail, node)
+                            else pdWaitPushBackLocked(pd.rg_head, pd.rg_tail, node);
+                            // Queue owns 1 ref; timer owns 1 ref if deadline > 0
+                            if (dl > 0) {
+                                node.refs <- @node.refs + 2i32;
+                                node.timer_armed <- true;
+                                armTimer <- true
+                            } else {
+                                node.refs <- @node.refs + 1i32
+                            };
+                            needPark <- true
+                        }
+                    };
+                    c_mutex_unlock(muFiberPoll());
+                    if (@needPark) {
+                        if (@armTimer) {
+                            fiberTimerInsertNode(node)
+                        };
+                        fiberFinalizePark(f, gen)
+                    } else {
+                        __rtAtomicStore(f.park_word, (gen << 2) | psRunning(), ordRelease());
+                        fiberEnqueueRunnable(f)
+                    }
+                },
+            }
+        },
+    },
+    ActExit -> {
+        __rtAtomicStore(f.exited, 1i32, ordRelease());
+        fiberAllUnlink(f);
+        // Defensive cleanup if any HostSavedBlock remained attached
+        let sbCur: Cell (Option (Cell HostSavedBlock)) = cell (@f.saved_blocks);
+        f.saved_blocks <- None;
+        while (match @sbCur { Some(_) -> true, None -> false }) {
+            match @sbCur {
+                Some(sb) -> {
+                    let prev = @sb.prev;
+                    c_free(Some(__rtCellToPtr(sb)));
+                    sbCur <- prev
+                },
+                None -> (),
+            }
+        };
+        c_fiber_ctx_destroy(__rtCellToPtr(f.ctx));
+        fiberStackRelease(@f.stack_base, @f.stack_usable_lo, @f.stack_top, @f.stack_total_bytes);
+        c_free(Some(__rtCellToPtr(f)))
+    },
+}
+
+// ---- Work-Stealing Worker Queue Operations ----
+
+def workerLocalPop(w: Cell FiberWorker): Option (Cell SdrFiber) =
+    if (__rtAtomicLoad(w.q_len, ordRelaxed()) <= 0) None
+    else {
+        c_mutex_lock(@w.q_mu);
+        let qlen = __rtAtomicLoad(w.q_len, ordRelaxed());
+        let out: Option (Cell SdrFiber) =
+            if (qlen > 0) {
+                let ntail = @w.q_tail - 1;
+                let idx = ntail & fiberLocalQMask();
+                let buf = __rtArrayDecay(w.q_buf);
+                let slot = __rtIndex(buf, idx);
+                let v = @slot;
+                slot <- None;
+                w.q_tail <- ntail;
+                __rtAtomicStore(w.q_len, qlen - 1, ordRelease());
+                v
+            } else None;
+        c_mutex_unlock(@w.q_mu);
+        out
+    }
+
+def fiberGlobalPopOne(): Option (Cell SdrFiber) =
+    if (__rtAtomicLoad(gFiberGlobalLen(), ordAcquire()) <= 0) None
+    else {
+        c_mutex_lock(muFiberSched());
+        let out = match @gFiberGlobalHead() {
+            None -> None,
+            Some(f) -> {
+                let nxt = @f.rq_next;
+                f.rq_next <- None;
+                gFiberGlobalHead() <- nxt;
+                match nxt {
+                    None -> gFiberGlobalTail() <- None,
+                    Some(_) -> (),
+                };
+                let _ = __rtAtomicFetchAdd(gFiberGlobalLen(), -1, ordRelease());
+                Some(f)
+            },
+        };
+        c_mutex_unlock(muFiberSched());
+        out
+    }
+
+def fiberGlobalPopBatch(w: Cell FiberWorker): Option (Cell SdrFiber) =
+    if (__rtAtomicLoad(gFiberGlobalLen(), ordAcquire()) <= 0) None
+    else {
+        let batch: Cell (Cell SdrFiber) = __rtAllocaArray(16);
+        let popped = cell 0;
+        let stop = cell false;
+        c_mutex_lock(muFiberSched());
+        let avail = __rtAtomicLoad(gFiberGlobalLen(), ordRelaxed());
+        let nW = i32ToInt(@gFiberWorkerCount());
+        let want0 = if (nW > 1) avail / nW + 1 else 16;
+        let want = if (want0 < 1) 1 else if (want0 > 16) 16 else want0;
+        while (!@stop && @popped < want) {
+            match @gFiberGlobalHead() {
+                None -> stop <- true,
+                Some(f) -> {
+                    let nxt = @f.rq_next;
+                    f.rq_next <- None;
+                    gFiberGlobalHead() <- nxt;
+                    match nxt {
+                        None -> gFiberGlobalTail() <- None,
+                        Some(_) -> (),
+                    };
+                    let _ = __rtAtomicFetchAdd(gFiberGlobalLen(), -1, ordRelease());
+                    __rtIndex(batch, @popped) <- f;
+                    popped <- @popped + 1
+                },
+            }
+        };
+        c_mutex_unlock(muFiberSched());
+        let actual = @popped;
+        if (actual == 0) None
+        else {
+            let first = @__rtIndex(batch, 0);
+            let i = cell 1;
+            while (@i < actual) {
+                workerLocalPush(w, @__rtIndex(batch, @i));
+                i <- @i + 1
+            };
+            Some(first)
+        }
+    }
+
+def workerNextRand(w: Cell FiberWorker): Int = {
+    let x0 = @w.rng_state;
+    let x1 = x0 ^ (x0 << 13);
+    let x2 = x1 ^ (x1 >>> 7);
+    let x3 = x2 ^ (x2 << 17);
+    let res = if (x3 == 0) 88172645463325252 else x3;
+    w.rng_state <- res;
+    if (res < 0) 0 - res else res
+}
+
+def workerStealFrom(self: Cell FiberWorker, victim: Cell FiberWorker): Option (Cell SdrFiber) =
+    if (__rtAtomicLoad(victim.q_len, ordAcquire()) <= 0) None
+    else {
+        let stolen: Cell (Cell SdrFiber) = __rtAllocaArray(32);
+        let got = cell 0;
+        c_mutex_lock(@victim.q_mu);
+        let avail = __rtAtomicLoad(victim.q_len, ordRelaxed());
+        if (avail > 0) {
+            let half = (avail + 1) / 2;
+            let want = if (half > 32) 32 else half;
+            let buf = __rtArrayDecay(victim.q_buf);
+            let i = cell 0;
+            while (@i < want) {
+                let hIdx = @victim.q_head & fiberLocalQMask();
+                let slot = __rtIndex(buf, hIdx);
+                match @slot {
+                    Some(item) -> {
+                        slot <- None;
+                        __rtIndex(stolen, @got) <- item;
+                        got <- @got + 1
+                    },
+                    None -> (),
+                };
+                victim.q_head <- @victim.q_head + 1;
+                i <- @i + 1
+            };
+            __rtAtomicStore(victim.q_len, avail - want, ordRelease())
+        };
+        c_mutex_unlock(@victim.q_mu);
+        let cnt = @got;
+        if (cnt == 0) None
+        else {
+            let _ = __rtAtomicFetchAdd(gFiberStealCount(), cnt, ordRelaxed());
+            let first = @__rtIndex(stolen, 0);
+            let i = cell 1;
+            while (@i < cnt) {
+                workerLocalPush(self, @__rtIndex(stolen, @i));
+                i <- @i + 1
+            };
+            Some(first)
+        }
+    }
+
+def workerStealAny(w: Cell FiberWorker): Option (Cell SdrFiber) = {
+    let n = i32ToInt(@gFiberWorkerCount());
+    if (n <= 1) None
+    else match @gFiberWorkers() {
+        None -> None,
+        Some(workers) -> {
+            let myId = i32ToInt(@w.id);
+            let start = workerNextRand(w) % n;
+            let found: Cell (Option (Cell SdrFiber)) = cell None;
+            let round = cell 0;
+            while (@round < 2 && match @found { None -> true, Some(_) -> false }) {
+                let i = cell 0;
+                while (@i < n && match @found { None -> true, Some(_) -> false }) {
+                    let idx = (start + @i) % n;
+                    if (idx != myId) {
+                        found <- workerStealFrom(w, __rtIndex(workers, idx))
+                    };
+                    i <- @i + 1
+                };
+                round <- @round + 1
+            };
+            @found
+        },
+    }
+}
+
+def workerHasAvailableWork(w: Cell FiberWorker): Bool =
+    if (__rtAtomicLoad(w.pinned_len, ordSeqCst()) > 0) true
+    else if (__rtAtomicLoad(gFiberGlobalLen(), ordSeqCst()) > 0) true
+    else match @gFiberWorkers() {
+        None -> false,
+        Some(workers) -> {
+            let n = i32ToInt(@gFiberWorkerCount());
+            let found = cell false;
+            let i = cell 0;
+            while (@i < n && !@found) {
+                let wk = __rtIndex(workers, @i);
+                if (__rtAtomicLoad(wk.q_len, ordSeqCst()) > 0) found <- true;
+                i <- @i + 1
+            };
+            @found
+        },
+    }
+
+def workerFindWork(w: Cell FiberWorker, evBuf: Cell RtPollEvent): Option (Cell SdrFiber) = {
+    let tick = @w.sched_tick + 1;
+    w.sched_tick <- tick;
+
+    // 1. Fast timer expiration check
+    let nextNs = __rtAtomicLoad(gTimerNextNs(), ordAcquire());
+    if (nextNs > 0) {
+        let nowNs = c_time_mono_ns();
+        if (nowNs >= nextNs) {
+            let _ = fiberTimersDrain(nowNs);
+            ()
+        }
+    };
+
+    // 2. Bounded fairness across netpoll, global queue, and pinned callbacks:
+    //    - Every 64 ticks: non-blocking netpoll check + reserved global-queue turn
+    //    - Every 32 ticks (tick & 31 == 0): reserved global-queue turn (never shadowed by pinned/local!)
+    //    - Every 32 ticks (tick & 31 == 16): reserved pinned-queue turn (never shadowed by local!)
+    let fairPick: Option (Cell SdrFiber) =
+        if ((tick & 63) == 0) {
+            let _ = fiberNetpollTryPoll(w, evBuf, 0, false);
+            fiberGlobalPopOne()
+        } else if ((tick & 31) == 0) {
+            fiberGlobalPopOne()
+        } else if ((tick & 31) == 16) {
+            workerPinnedPop(w)
+        } else None;
+
+    match fairPick {
+        Some(f) -> Some(f),
+        None -> match workerLocalPop(w) {
+            Some(f) -> Some(f),
+            None -> match workerPinnedPop(w) {
+                Some(f) -> Some(f),
+                None -> match fiberGlobalPopBatch(w) {
+                    Some(f) -> Some(f),
+                    None -> {
+                        let polled = fiberNetpollTryPoll(w, evBuf, 0, false);
+                        let afterPoll =
+                            if (polled > 0) {
+                                match workerLocalPop(w) {
+                                    Some(f) -> Some(f),
+                                    None -> match workerPinnedPop(w) {
+                                        Some(f) -> Some(f),
+                                        None -> fiberGlobalPopBatch(w),
+                                    },
+                                }
+                            } else None;
+                        match afterPoll {
+                            Some(f) -> Some(f),
+                            None -> workerStealAny(w),
+                        }
+                    },
+                },
+            },
+        },
+    }
+}
+
+def fiberWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
+    None -> None,
+    Some(argRaw) -> {
+        let w: Cell FiberWorker = __rtPtrToCell(argRaw);
+        rt_gc_thread_attach(Some(__rtFrameAddr()));
+        match c_os_tls_get_thread() {
+            Some(thr) -> w.os_root_start <- @threadMeta(thr).root_start,
+            None -> (),
+        };
+        c_fiber_ctx_init_sched(__rtCellToPtr(w.sched_ctx));
+        setCurFiberWorkerOpt(Some(w));
+
+        let dummyEv: Cell RtPollEvent = __rtPtrToCell(__rtIntToPtr(0));
+        let evBufRaw = callocOrAbort(pollBatchCap(), __rtSizeOf(dummyEv), "Sidra runtime error: out of memory allocating fiber poll buffer\n");
+        let evBuf: Cell RtPollEvent = __rtPtrToCell(evBufRaw);
+
+        let running = cell true;
+        while (@running) {
+            match workerFindWork(w, evBuf) {
+                Some(f) -> {
+                    fiberSwitchIn(w, f);
+                    fiberPostSwitch(w, f)
+                },
+                None -> {
+                    if (__rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) != 0i32) {
+                        running <- false
+                    } else {
+                        let _ = fiberTimersDrain(c_time_mono_ns());
+                        if (!workerHasAvailableWork(w)) {
+                            let toMs = fiberNextTimerTimeoutMs();
+                            if (toMs != 0) {
+                                let netpollH = __rtAtomicLoad(gNetpollHandle(), ordAcquire());
+                                let didNetpoll =
+                                    if (netpollH > 0 && __rtAtomicLoad(gNetpollActive(), ordAcquire()) == 0i32) {
+                                        let _ = fiberNetpollTryPoll(w, evBuf, toMs, true);
+                                        true
+                                    } else false;
+                                if (!didNetpoll) {
+                                    c_mutex_lock(muFiberSched());
+                                    let _ = __rtAtomicFetchAdd(gFiberIdleWorkers(), 1i32, ordSeqCst());
+                                    let slept = cell false;
+                                    if (__rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) == 0i32 && !workerHasAvailableWork(w)) {
+                                        let toMs2 = fiberNextTimerTimeoutMs();
+                                        if (toMs2 != 0) {
+                                            match @gFiberWorkCv() {
+                                                Some(cv) -> {
+                                                    rt_gc_enter_idle();
+                                                    if (toMs2 > 0) {
+                                                        let clamped = if (toMs2 > 2147483647) 2147483647i32 else intToI32(toMs2);
+                                                        let _ = c_mono_cond_timedwait_ms(cv, muFiberSched(), clamped);
+                                                        ()
+                                                    } else {
+                                                        c_mono_cond_wait(cv, muFiberSched())
+                                                    };
+                                                    let _ = __rtAtomicFetchAdd(gFiberIdleWorkers(), -1i32, ordSeqCst());
+                                                    c_mutex_unlock(muFiberSched());
+                                                    rt_gc_leave_idle();
+                                                    slept <- true
+                                                },
+                                                None -> (),
+                                            }
+                                        }
+                                    };
+                                    if (!@slept) {
+                                        let _ = __rtAtomicFetchAdd(gFiberIdleWorkers(), -1i32, ordSeqCst());
+                                        c_mutex_unlock(muFiberSched())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        };
+
+        c_free(Some(evBufRaw));
+        setCurFiberWorkerOpt(None);
+        rt_gc_thread_detach();
+        None
+    },
+}
+
+def fiberResolveWorkerCount(): Int32 = {
+    let fromFiberEnv = match getenvLit("SIDRA_FIBER_THREADS") {
+        Some(p) if (cstrNonEmpty(p)) -> {
+            let n = c_atoi(p);
+            if (n >= 1i32 && n <= 64i32) n else 0i32
+        },
+        _ -> 0i32,
+    };
+    if (fromFiberEnv > 0i32) fromFiberEnv
+    else {
+        let fromThreadsEnv = match getenvLit("SIDRA_THREADS") {
+            Some(p) if (cstrNonEmpty(p)) -> {
+                let n = c_atoi(p);
+                if (n >= 1i32 && n <= 64i32) n else 0i32
+            },
+            _ -> 0i32,
+        };
+        if (fromThreadsEnv > 0i32) fromThreadsEnv
+        else {
+            let cpus = rt_sdr_conc_num_cpu();
+            if (cpus < 2i32) 2i32 else if (cpus > 32i32) 32i32 else cpus
+        }
+    }
+}
+
+def fiberSchedInitOnce(): Void = {
+    let nW32 = fiberResolveWorkerCount();
+    let nW = i32ToInt(nW32);
+    gFiberStackSizeBytes() <- fiberResolveStackSize();
+    match c_mono_cond_new() {
+        Some(cv) -> gFiberWorkCv() <- Some(cv),
+        None -> fatalMsg("Failed to initialize Sidra fiber scheduler condvar\n"),
+    };
+    let dummyW: Cell FiberWorker = __rtPtrToCell(__rtIntToPtr(0));
+    let wRaw = callocOrAbort(nW, __rtSizeOf(dummyW), "Failed to allocate Sidra fiber workers\n");
+    let workers: Cell FiberWorker = __rtPtrToCell(wRaw);
+    let seedBase = c_time_mono_ns() ^ 1469598103934665603;
+    let i = cell 0;
+    while (@i < nW) {
+        let k = @i;
+        let w = __rtIndex(workers, k);
+        w.id <- intToI32(k);
+        w.q_mu <- c_mutex_new();
+        w.rng_state <- seedBase + (k + 1) * 1099511628211;
+        i <- k + 1
+    };
+    gFiberWorkers() <- Some(workers);
+    gFiberWorkerCount() <- nW32;
+    __rtAtomicStore(gFiberSchedInited(), 1i32, ordRelease());
+
+    let j = cell 0;
+    while (@j < nW) {
+        let k = @j;
+        let w = __rtIndex(workers, k);
+        match c_thread_spawn(__rtFnPtr(fiberWorkerMain), Some(__rtCellToPtr(w)), 1i32) {
+            Some(_) -> (),
+            None -> fatalMsg("Failed to spawn Sidra fiber worker thread\n"),
+        };
+        j <- k + 1
+    }
+}
+
+// Process-exit shutdown hook (called from `atexit` via `sdr_conc_on_shutdown`).
+// Fiber workers are detached process-lifetime daemon threads; callers must explicitly
+// `fiberAwait` / `fiberWaitAll` work that needs to finish before `main` returns.
+def fiberSchedShutdown(): Void = {
+    __rtAtomicStore(gFiberShuttingDown(), 1i32, ordRelease());
+    if (__rtAtomicLoad(gFiberSchedInited(), ordAcquire()) != 0i32) {
+        c_mutex_lock(muFiberSched());
+        match @gFiberWorkCv() {
+            Some(cv) -> c_mono_cond_broadcast(cv),
+            None -> (),
+        };
+        c_mutex_unlock(muFiberSched());
+        fiberNetpollWakeNow()
+    }
+}
+
+// ---- Public Runtime Entry Points for Fibers ----
+
+pub extern "sdr_fiber_spawn" def rt_sdr_fiber_spawn(runner: Option Ptr, clsPtr: Option Ptr): Ptr = {
+    c_static_once(onceFiberSched(), __rtFnPtr(fiberSchedInitOnce));
+    let outHandle: Cell Ptr = __rtAlloca();
+    let t = allocEmptyTaskWithHandle(outHandle);
+    t.runner <- runner;
+    t.cls_ptr <- clsPtr;
+    t.is_pool_task <- false;
+
+    let dummyF: Cell SdrFiber = __rtPtrToCell(__rtIntToPtr(0));
+    let f: Cell SdrFiber = __rtPtrToCell(callocOrAbort(1, __rtSizeOf(dummyF), "Sidra runtime error: out of memory allocating fiber\n"));
+    let sBase: Cell (Option Ptr) = __rtAlloca();
+    let sLo: Cell Int = __rtAlloca();
+    let sTop: Cell Int = __rtAlloca();
+    let sTot: Cell Int = __rtAlloca();
+    sBase <- None;
+    sLo <- 0;
+    sTop <- 0;
+    sTot <- 0;
+    fiberStackAcquire(sBase, sLo, sTop, sTot);
+
+    f.stack_base <- @sBase;
+    f.stack_usable_lo <- @sLo;
+    f.stack_top <- @sTop;
+    f.stack_total_bytes <- @sTot;
+    f.task <- Some(t);
+    f.pinned_worker_id <- -1i32;
+    __rtAtomicStore(f.park_word, psRunning(), ordRelaxed());
+
+    match @sBase {
+        Some(base) ->
+            c_fiber_ctx_init(
+                __rtCellToPtr(f.ctx),
+                base,
+                __rtIntToPtr(@sLo),
+                @sTop - @sLo,
+                __rtFnPtr(fiberEntryMain),
+                Some(__rtCellToPtr(f))
+            ),
+        None -> c_abort(),
+    };
+
+    fiberAllPushFront(f);
+    fiberEnqueueRunnable(f);
+    keepOptPtr(clsPtr);
+    @outHandle
+}
+
+pub extern "sdr_fiber_yield" def rt_sdr_fiber_yield(): Void =
+    match curFiberOpt() {
+        Some(f) -> fiberSwitchOut(f, ActYield, false),
+        None -> c_thread_yield(),
+    }
+
+pub extern "sdr_fiber_is_in_fiber" def rt_sdr_fiber_is_in_fiber(): Int32 =
+    match curFiberOpt() {
+        Some(_) -> 1i32,
+        None -> 0i32,
+    }
+
+pub extern "sdr_fiber_worker_count" def rt_sdr_fiber_worker_count(): Int32 =
+    if (__rtAtomicLoad(gFiberSchedInited(), ordAcquire()) == 0i32) 0i32
+    else @gFiberWorkerCount()
+
+pub extern "sdr_fiber_active_count" def rt_sdr_fiber_active_count(): Int =
+    __rtAtomicLoad(gFiberActiveCount(), ordAcquire())
+
+pub extern "sdr_fiber_steal_count" def rt_sdr_fiber_steal_count(): Int =
+    __rtAtomicLoad(gFiberStealCount(), ordAcquire())
+
+pub extern "sdr_fiber_current_worker_id" def rt_sdr_fiber_current_worker_id(): Int32 =
+    match curFiberWorkerOpt() {
+        Some(w) -> @w.id,
+        None -> -1i32,
+    }
+
+// ---- Stop-The-World GC Root Scanning & Evacuation Fixup for Suspended Fibers ----
+
+pub extern "sdr_conc_mark_fiber_roots" def rt_sdr_conc_mark_fiber_roots(isMajorI32: Int32): Void = {
+    let isMajor = isMajorI32 != 0i32;
+    let regOff = i32ToInt(c_fiber_ctx_gc_reg_offset());
+    let regWords = i32ToInt(c_fiber_ctx_gc_reg_words());
+    let curOpt: Cell (Option (Cell SdrFiber)) = cell (@gFiberAllHead());
+    while (match @curOpt { Some(_) -> true, None -> false }) {
+        match @curOpt {
+            Some(f) -> {
+                if (__rtAtomicLoad(f.is_on_thread, ordAcquire()) == 0i32
+                    && __rtAtomicLoad(f.started, ordAcquire()) != 0i32
+                    && __rtAtomicLoad(f.exited, ordAcquire()) == 0i32) {
+                    if (regWords > 0) {
+                        let regLo = __rtPtrToInt(__rtCellToPtr(f.ctx)) + regOff;
+                        let regHi = regLo + (regWords - 1) * wordSize();
+                        markStackRange(regLo, regHi)
+                    };
+                    let spRaw = c_fiber_ctx_sp(__rtCellToPtr(f.ctx));
+                    let sLo = @f.stack_usable_lo;
+                    let sTop = @f.stack_top;
+                    if (sTop > sLo && spRaw != 0) {
+                        let maxHi = sTop - wordSize();
+                        let lo = if (uLt(spRaw, sLo)) sLo else spRaw;
+                        if (uLe(lo, maxHi)) {
+                            markStackRange(lo, maxHi)
+                        }
+                    };
+                    markScopedPtrArrays(@f.scoped_ptr_arrays, isMajor);
+                    markScannedRegions(@f.scanned_regions, isMajor);
+                    markSavedBlocks(@f.saved_blocks)
+                };
+                curOpt <- @f.all_next
+            },
+            None -> (),
+        }
+    }
+}
+
+pub extern "sdr_conc_evac_fixup_fibers" def rt_sdr_conc_evac_fixup_fibers(
+    evacBase: Int,
+    evacSpan: Int,
+    evacBmapRaw: Option Ptr
+): Void = {
+    let bmap: Option (Cell Int) = match evacBmapRaw {
+        Some(p) -> Some(__rtPtrToCell(p)),
+        None -> None,
+    };
+    let curOpt: Cell (Option (Cell SdrFiber)) = cell (@gFiberAllHead());
+    while (match @curOpt { Some(_) -> true, None -> false }) {
+        match @curOpt {
+            Some(f) -> {
+                if (__rtAtomicLoad(f.is_on_thread, ordAcquire()) == 0i32
+                    && __rtAtomicLoad(f.started, ordAcquire()) != 0i32
+                    && __rtAtomicLoad(f.exited, ordAcquire()) == 0i32) {
+                    evacFixupScopedAndRegions(
+                        @f.scoped_ptr_arrays,
+                        @f.scanned_regions,
+                        evacBase,
+                        evacSpan,
+                        bmap
+                    )
+                };
+                curOpt <- @f.all_next
             },
             None -> (),
         }

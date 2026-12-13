@@ -34873,5 +34873,53 @@ fi
 echo "PASS [sys_poll_netpoller]: sys.io, sys.poll (Edge/Oneshot/Level/ModeSwitch/TokenGen/MultiClose/DualOneshot/ZeroAlloc/EscapeNeg/CapBounds/STW-GC/64-conn Echo Reactor), and non-blocking sys.net verified"
 PASS=$((PASS + 1))
 
+# 123. Milestone 2: Pure M:N Stackful Fiber Runtime & Uncolored Netpoller Async I/O Suite
+T123_DIR="$TMP_DIR/t123_fiber_runtime"
+mkdir -p "$T123_DIR"
+"$SIDRA_BIN" check --no-cache tests/fiber_runtime_test.sdr > "$T123_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T123_DIR/check.out"; then
+    echo "FAIL [fiber_runtime_check]: unexpected warnings: $(cat "$T123_DIR/check.out")" >&2
+    exit 1
+fi
+T123_DOC="$("$SIDRA_BIN" doc std.conc)"
+if ! printf '%s\n' "$T123_DOC" | grep -q "pub opaque data Fiber" || ! printf '%s\n' "$T123_DOC" | grep -q "fiberSpawn"; then
+    echo "FAIL [fiber_runtime_doc]: missing Fiber/fiberSpawn in sidra doc std.conc" >&2
+    exit 1
+fi
+cat > "$T123_DIR/fiber_local_capture_neg.sdr" << 'EOF'
+use std.conc.{fiberSpawn, fiberAwait}
+def main(): Void = {
+    let local = cell 1;
+    let f = fiberSpawn(() -> @local);
+    let _ = fiberAwait(f);
+    ()
+}
+EOF
+set +e
+T123_NS_OUT="$("$SIDRA_BIN" check --no-cache "$T123_DIR/fiber_local_capture_neg.sdr" 2>&1)"
+T123_NS_RC=$?
+set -e
+if [ "$T123_NS_RC" -eq 0 ] || ! printf '%s\n' "$T123_NS_OUT" | grep -qi "Send"; then
+    echo "FAIL [fiber_send_constraint]: expected non-Send closure in fiberSpawn to fail with Send error, rc=$T123_NS_RC out=$T123_NS_OUT" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 tests/fiber_runtime_test.sdr -o "$T123_DIR/fiber_runtime_test$EXE_EXT"
+assert_eq "fiber_runtime_4w_evac" "FIBER_RUNTIME_ALL_OK" "$(SIDRA_FIBER_THREADS=4 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T123_DIR/fiber_runtime_test$EXE_EXT")"
+assert_eq "fiber_runtime_1w_evac" "FIBER_RUNTIME_ALL_OK" "$(SIDRA_FIBER_THREADS=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T123_DIR/fiber_runtime_test$EXE_EXT")"
+# Verify Linux arm64 codegen never caches TPIDR_EL0 across suspending fiber operations
+if "$CC" -target aarch64-unknown-linux-gnu -O2 -x c -c /dev/null -o /dev/null 2>/dev/null; then
+    "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$T123_DIR/rt_check.ll"
+    "$CC" -target aarch64-unknown-linux-gnu -O2 -Wno-override-module -x ir -S "$T123_DIR/rt_check.ll" -o "$T123_DIR/rt_check.s"
+    "$PYTHON" - "$T123_DIR/rt_check.s" << 'PYEOF'
+import re, sys
+asm = open(sys.argv[1], encoding="utf-8").read()
+for fn in ["sdr_mvar_take", "sdr_mvar_put", "sdr_mvar_read", "sdr_chan_send", "sdr_chan_recv", "sdr_fiber_io_wait_seq", "sdr_conc_sleep_ms64", "sdr_fiber_yield"]:
+    m = re.search(rf"^{fn}:(.*?)^\.Lfunc_end", asm, re.M | re.S)
+    assert m, f"missing {fn} in linux-arm64 asm"
+    assert "TPIDR_EL0" not in m.group(1), f"unexpected hoisted TPIDR_EL0 in {fn}"
+PYEOF
+fi
+echo "PASS [fiber_runtime]: M:N work-stealing Fibers, Timer Heap, Fiber-aware MVar/Chan/waitAny/sleepMs, Uncolored Netpoller TCP Echo, NonBlocking/Deadlines/Callbacks, TLS audit & Evacuating STW GC verified"
+PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 
