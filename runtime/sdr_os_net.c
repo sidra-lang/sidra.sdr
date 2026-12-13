@@ -19,7 +19,9 @@ typedef struct {
     sdr_hslot_hdr_t hdr;
     SOCKET sock;
     WSAEVENT close_ev;
-    WSAEVENT accept_ev;
+    WSAEVENT accept_ev;     /* listener accept_ev OR lazily-created stream io_ev */
+    WSAEVENT read_wake_ev;  /* lazily-created stream read wakeup relay */
+    WSAEVENT write_wake_ev; /* lazily-created stream write wakeup relay */
     int is_listener;
     int nonblocking;
     int32_t read_timeout_ms;
@@ -57,6 +59,8 @@ static int32_t sdr_sock_alloc_fd_full(SOCKET s, WSAEVENT close_ev, WSAEVENT acce
         slot->sock = s;
         slot->close_ev = close_ev;
         slot->accept_ev = accept_ev;
+        slot->read_wake_ev = WSA_INVALID_EVENT;
+        slot->write_wake_ev = WSA_INVALID_EVENT;
         slot->is_listener = is_listener;
         slot->nonblocking = nonblocking;
         slot->read_timeout_ms = 0;
@@ -108,6 +112,8 @@ static int32_t sdr_sock_release(int32_t tok)
     SOCKET to_close = INVALID_SOCKET;
     WSAEVENT ev_close = WSA_INVALID_EVENT;
     WSAEVENT ev_accept = WSA_INVALID_EVENT;
+    WSAEVENT ev_read_wake = WSA_INVALID_EVENT;
+    WSAEVENT ev_write_wake = WSA_INVALID_EVENT;
     void *raw = NULL;
     AcquireSRWLockExclusive(&_sock_tab.mu);
     if (sdr_htab_drop_ref_locked(&_sock_tab, tok, &raw)) {
@@ -115,9 +121,13 @@ static int32_t sdr_sock_release(int32_t tok)
         to_close = slot->sock;
         ev_close = slot->close_ev;
         ev_accept = slot->accept_ev;
+        ev_read_wake = slot->read_wake_ev;
+        ev_write_wake = slot->write_wake_ev;
         slot->sock = INVALID_SOCKET;
         slot->close_ev = WSA_INVALID_EVENT;
         slot->accept_ev = WSA_INVALID_EVENT;
+        slot->read_wake_ev = WSA_INVALID_EVENT;
+        slot->write_wake_ev = WSA_INVALID_EVENT;
         slot->owner_poller_handle = 0;
     }
     ReleaseSRWLockExclusive(&_sock_tab.mu);
@@ -126,6 +136,12 @@ static int32_t sdr_sock_release(int32_t tok)
     }
     if (ev_accept != WSA_INVALID_EVENT && ev_accept != NULL) {
         (void)WSACloseEvent(ev_accept);
+    }
+    if (ev_read_wake != WSA_INVALID_EVENT && ev_read_wake != NULL) {
+        (void)WSACloseEvent(ev_read_wake);
+    }
+    if (ev_write_wake != WSA_INVALID_EVENT && ev_write_wake != NULL) {
+        (void)WSACloseEvent(ev_write_wake);
     }
     if (ev_close != WSA_INVALID_EVENT && ev_close != NULL) {
         (void)WSACloseEvent(ev_close);
@@ -235,30 +251,155 @@ static int32_t sdr_win_sock_get_timeout_ms(int32_t tok, int is_write)
     return ms;
 }
 
-static int sdr_win_wait_ready(SOCKET s, int is_write, ULONGLONG deadline, int has_deadline)
+static int sdr_win_ensure_stream_events(
+    int32_t tok,
+    SOCKET s,
+    WSAEVENT *out_close,
+    WSAEVENT *out_io,
+    WSAEVENT *out_read_w,
+    WSAEVENT *out_write_w,
+    int *out_just_attached
+)
 {
+    *out_close = WSA_INVALID_EVENT;
+    *out_io = WSA_INVALID_EVENT;
+    *out_read_w = WSA_INVALID_EVENT;
+    *out_write_w = WSA_INVALID_EVENT;
+    *out_just_attached = 0;
+
+    AcquireSRWLockExclusive(&_sock_tab.mu);
+    sdr_win_sock_slot_t *slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 1);
+    if (slot == NULL) {
+        ReleaseSRWLockExclusive(&_sock_tab.mu);
+        return 0;
+    }
+    if (slot->close_ev != WSA_INVALID_EVENT && slot->accept_ev != WSA_INVALID_EVENT
+        && slot->read_wake_ev != WSA_INVALID_EVENT && slot->write_wake_ev != WSA_INVALID_EVENT) {
+        *out_close = slot->close_ev;
+        *out_io = slot->accept_ev;
+        *out_read_w = slot->read_wake_ev;
+        *out_write_w = slot->write_wake_ev;
+        ReleaseSRWLockExclusive(&_sock_tab.mu);
+        return 1;
+    }
+    ReleaseSRWLockExclusive(&_sock_tab.mu);
+
+    /* Lazily create wait events only when a blocking stream read/write actually hits WSAEWOULDBLOCK,
+     * keeping non-blocking / sys.poll Fiber streams at zero extra kernel event handles. */
+    WSAEVENT c_ev = WSACreateEvent();
+    WSAEVENT i_ev = (c_ev != WSA_INVALID_EVENT) ? WSACreateEvent() : WSA_INVALID_EVENT;
+    WSAEVENT r_ev = (i_ev != WSA_INVALID_EVENT) ? WSACreateEvent() : WSA_INVALID_EVENT;
+    WSAEVENT w_ev = (r_ev != WSA_INVALID_EVENT) ? WSACreateEvent() : WSA_INVALID_EVENT;
+    if (w_ev == WSA_INVALID_EVENT) {
+        if (r_ev != WSA_INVALID_EVENT) (void)WSACloseEvent(r_ev);
+        if (i_ev != WSA_INVALID_EVENT) (void)WSACloseEvent(i_ev);
+        if (c_ev != WSA_INVALID_EVENT) (void)WSACloseEvent(c_ev);
+        return 0;
+    }
+
+    int ok = 0;
+    int used_new = 0;
+    AcquireSRWLockExclusive(&_sock_tab.mu);
+    slot = (sdr_win_sock_slot_t *)sdr_htab_lookup_locked(&_sock_tab, tok, 1);
+    if (slot != NULL) {
+        if (slot->close_ev != WSA_INVALID_EVENT && slot->accept_ev != WSA_INVALID_EVENT
+            && slot->read_wake_ev != WSA_INVALID_EVENT && slot->write_wake_ev != WSA_INVALID_EVENT) {
+            *out_close = slot->close_ev;
+            *out_io = slot->accept_ev;
+            *out_read_w = slot->read_wake_ev;
+            *out_write_w = slot->write_wake_ev;
+            ok = 1;
+        } else if (WSAEventSelect(s, i_ev, FD_READ | FD_WRITE | FD_CONNECT | FD_CLOSE) == 0) {
+            slot->close_ev = c_ev;
+            slot->accept_ev = i_ev;
+            slot->read_wake_ev = r_ev;
+            slot->write_wake_ev = w_ev;
+            *out_close = c_ev;
+            *out_io = i_ev;
+            *out_read_w = r_ev;
+            *out_write_w = w_ev;
+            *out_just_attached = 1;
+            used_new = 1;
+            ok = 1;
+        }
+    }
+    ReleaseSRWLockExclusive(&_sock_tab.mu);
+
+    if (!used_new) {
+        (void)WSACloseEvent(w_ev);
+        (void)WSACloseEvent(r_ev);
+        (void)WSACloseEvent(i_ev);
+        (void)WSACloseEvent(c_ev);
+    }
+    return ok;
+}
+
+static int sdr_win_wait_ready(int32_t tok, SOCKET s, int is_write, ULONGLONG deadline, int has_deadline)
+{
+    WSAEVENT close_ev = WSA_INVALID_EVENT;
+    WSAEVENT io_ev = WSA_INVALID_EVENT;
+    WSAEVENT read_ev = WSA_INVALID_EVENT;
+    WSAEVENT write_ev = WSA_INVALID_EVENT;
+    int just_attached = 0;
+    if (!sdr_win_ensure_stream_events(tok, s, &close_ev, &io_ev, &read_ev, &write_ev, &just_attached)) {
+        return -1;
+    }
+    if (just_attached) {
+        /* Retry recv/send once immediately after WSAEventSelect attaches so no edge is missed */
+        return 1;
+    }
+
+    WSAEVENT my_ev = is_write ? write_ev : read_ev;
+    WSAEVENT peer_ev = is_write ? read_ev : write_ev;
+    long my_mask = is_write ? (FD_WRITE | FD_CONNECT | FD_CLOSE) : (FD_READ | FD_CLOSE);
+    long peer_mask = is_write ? (FD_READ | FD_CLOSE) : (FD_WRITE | FD_CONNECT | FD_CLOSE);
+
     for (;;) {
-        fd_set rwset;
-        fd_set eset;
-        FD_ZERO(&rwset);
-        FD_ZERO(&eset);
-        FD_SET(s, &rwset);
-        FD_SET(s, &eset);
-        struct timeval tv;
-        struct timeval *tv_ptr = NULL;
+        if (WaitForSingleObject(close_ev, 0) == WAIT_OBJECT_0) return -1;
+
+        int ready_now = 0;
+        int failed = 0;
+        AcquireSRWLockExclusive(&_sock_tab.mu);
+        if (sdr_htab_lookup_locked(&_sock_tab, tok, 1) == NULL) {
+            failed = 1;
+        } else if (WaitForSingleObject(my_ev, 0) == WAIT_OBJECT_0) {
+            (void)WSAResetEvent(my_ev);
+            ready_now = 1;
+        } else {
+            WSANETWORKEVENTS ne;
+            memset(&ne, 0, sizeof(ne));
+            if (WSAEnumNetworkEvents(s, io_ev, &ne) == 0) {
+                if ((ne.lNetworkEvents & peer_mask) != 0) {
+                    (void)WSASetEvent(peer_ev);
+                }
+                if ((ne.lNetworkEvents & my_mask) != 0) {
+                    ready_now = 1;
+                }
+            } else {
+                failed = 1;
+            }
+        }
+        ReleaseSRWLockExclusive(&_sock_tab.mu);
+        if (failed) return -1;
+        if (ready_now) return 1;
+
+        DWORD wait_ms = WSA_INFINITE;
         if (has_deadline) {
             ULONGLONG now = GetTickCount64();
             if (now >= deadline) return 0;
             ULONGLONG rem = deadline - now;
-            tv.tv_sec = (long)(rem / 1000ULL);
-            tv.tv_usec = (long)((rem % 1000ULL) * 1000ULL);
-            tv_ptr = &tv;
+            wait_ms = (rem > (ULONGLONG)0x7FFFFFFFu) ? (DWORD)0x7FFFFFFFu : (DWORD)rem;
         }
-        int rc = is_write ? select(0, NULL, &rwset, &eset, tv_ptr)
-                          : select(0, &rwset, NULL, &eset, tv_ptr);
-        if (rc > 0) return 1;
-        if (rc == 0) return 0;
-        if (WSAGetLastError() == WSAEINTR) continue;
+
+        WSAEVENT evs[3];
+        evs[0] = close_ev;
+        evs[1] = io_ev;
+        evs[2] = my_ev;
+        DWORD w = WSAWaitForMultipleEvents(3, evs, FALSE, wait_ms, FALSE);
+        if (w == WSA_WAIT_EVENT_0) return -1;          /* close_ev signaled */
+        if (w == WSA_WAIT_EVENT_0 + 1) continue;       /* io_ev signaled: re-enumerate under lock */
+        if (w == WSA_WAIT_EVENT_0 + 2) continue;       /* peer relayed my_ev: consume under lock */
+        if (w == WSA_WAIT_TIMEOUT) return 0;
         return -1;
     }
 }
@@ -465,7 +606,7 @@ static int32_t sdr_net_tcp_recv_flags(int32_t fd, void *buf, int32_t cap, int fl
         if (err == WSAEINTR) continue;
         if (err == WSAEWOULDBLOCK) {
             if (user_nb || sdr_win_sock_is_closing(fd)) break;
-            int w = sdr_win_wait_ready(s, 0, deadline, has_deadline);
+            int w = sdr_win_wait_ready(fd, s, 0, deadline, has_deadline);
             if (w > 0) continue;
             break;
         }
@@ -503,7 +644,7 @@ int32_t sdr_net_tcp_write(int32_t fd, const void *buf, int32_t len)
         if (err == WSAEINTR) continue;
         if (err == WSAEWOULDBLOCK) {
             if (user_nb || sdr_win_sock_is_closing(fd)) break;
-            int w = sdr_win_wait_ready(s, 1, deadline, has_deadline);
+            int w = sdr_win_wait_ready(fd, s, 1, deadline, has_deadline);
             if (w > 0) continue;
             break;
         }
