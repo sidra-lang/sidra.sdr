@@ -34561,6 +34561,152 @@ m_wf = re.search(r'define [^\n]*@"?(?:\$root\.)?withForeignPtr"?\(([^\n]*)\)', n
 assert m_wf and "nocapture" not in m_wf.group(1), f"shadowed withForeignPtr param must NOT be nocapture: {m_wf.group(1) if m_wf else None}"
 PYEOF
 assert_eq "sys_poll_all" "SYS_POLL_ALL_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_THREADS=4 "$T122_DIR/sys_poll_test$EXE_EXT")"
+if [ "$(uname -s)" = "Darwin" ]; then
+cat > "$T122_DIR/kq_partial_add_test.c" << 'CEOF'
+#include "sdr_os_io.h"
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/event.h>
+#include <unistd.h>
+
+extern int64_t sdr_poll_create(void);
+extern void    sdr_poll_close(int64_t handle);
+extern int32_t sdr_poll_register(int64_t handle, int32_t src_kind, int64_t raw_handle, int64_t token, int32_t interest, int32_t mode);
+extern int32_t sdr_poll_modify(int64_t handle, int32_t src_kind, int64_t raw_handle, int64_t token, int32_t interest, int32_t mode);
+extern int32_t sdr_poll_remove(int64_t handle, int32_t src_kind, int64_t raw_handle);
+extern int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int64_t timeout_ms);
+
+static void trigger_nested_kq(int nkq) {
+    struct kevent ev;
+    EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    assert(kevent(nkq, &ev, 1, NULL, 0, NULL) == 0);
+}
+
+static void drain_nested_kq(int nkq) {
+    struct kevent out[4];
+    struct timespec zero = { 0, 0 };
+    while (kevent(nkq, NULL, 0, out, 4, &zero) > 0) { }
+}
+
+typedef struct {
+    int64_t poller;
+    atomic_int stop;
+    atomic_int bad_tok_seen;
+    int64_t forbidden_a;
+    int64_t forbidden_b;
+} waiter_ctx_t;
+
+static void *waiter_fn(void *arg) {
+    waiter_ctx_t *ctx = (waiter_ctx_t *)arg;
+    sdr_poll_event_t evs[8];
+    while (!atomic_load(&ctx->stop)) {
+        int32_t n = sdr_poll_wait(ctx->poller, evs, 8, 1);
+        for (int32_t i = 0; i < n; i++) {
+            if (evs[i].token == ctx->forbidden_a || evs[i].token == ctx->forbidden_b) {
+                atomic_fetch_add(&ctx->bad_tok_seen, 1);
+            }
+        }
+    }
+    return NULL;
+}
+
+int main(void) {
+    /* On Darwin/BSD kqueue, a nested kqueue fd accepts EVFILT_READ (err=0) and rejects
+     * EVFILT_WRITE (EINVAL), exercising genuine kernel-level partial EV_ADD failures. */
+    int nkq = kqueue();
+    assert(nkq >= 0);
+    struct kevent init_ev;
+    EV_SET(&init_ev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    assert(kevent(nkq, &init_ev, 1, NULL, 0, NULL) == 0);
+
+    int64_t p = sdr_poll_create();
+    assert(p > 0);
+    sdr_poll_event_t evs[8];
+
+    /* 1. Live registration rollback on partial-ADD failure */
+    assert(sdr_poll_register(p, SDR_POLL_SRC_RAW_FD, nkq, 101, SDR_POLL_INT_READ, SDR_POLL_MODE_LEVEL) == SDR_IO_OK);
+    trigger_nested_kq(nkq);
+    int32_t mrc = sdr_poll_modify(p, SDR_POLL_SRC_RAW_FD, nkq, 102, SDR_POLL_INT_READ | SDR_POLL_INT_WRITE, SDR_POLL_MODE_LEVEL);
+    assert(mrc == SDR_IO_INVALID_ARG);
+    int32_t n1 = sdr_poll_wait(p, evs, 8, 500);
+    assert(n1 == 1 && evs[0].token == 101 && (evs[0].flags & SDR_POLL_EVT_READABLE) != 0u);
+    drain_nested_kq(nkq);
+    assert(sdr_poll_remove(p, SDR_POLL_SRC_RAW_FD, nkq) == SDR_IO_OK);
+
+    /* 2. Failed initial partial-ADD must never reuse attempt_gen on immediate retry */
+    for (int r = 0; r < 30; r++) {
+        waiter_ctx_t ctx;
+        ctx.poller = p;
+        atomic_init(&ctx.stop, 0);
+        atomic_init(&ctx.bad_tok_seen, 0);
+        ctx.forbidden_a = 201;
+        ctx.forbidden_b = 202;
+
+        trigger_nested_kq(nkq);
+        pthread_t th;
+        assert(pthread_create(&th, NULL, waiter_fn, &ctx) == 0);
+
+        int32_t rrc = sdr_poll_register(p, SDR_POLL_SRC_RAW_FD, nkq, 201, SDR_POLL_INT_READ | SDR_POLL_INT_WRITE, SDR_POLL_MODE_EDGE);
+        assert(rrc == SDR_IO_INVALID_ARG);
+        drain_nested_kq(nkq);
+        assert(sdr_poll_register(p, SDR_POLL_SRC_RAW_FD, nkq, 202, SDR_POLL_INT_READ, SDR_POLL_MODE_EDGE) == SDR_IO_OK);
+
+        usleep(2000);
+        atomic_store(&ctx.stop, 1);
+        assert(pthread_join(th, NULL) == 0);
+        assert(atomic_load(&ctx.bad_tok_seen) == 0);
+        assert(sdr_poll_remove(p, SDR_POLL_SRC_RAW_FD, nkq) == SDR_IO_OK);
+    }
+
+    /* 3. Consumed Oneshot failed partial-ADD + immediate retry generation isolation */
+    for (int r = 0; r < 30; r++) {
+        assert(sdr_poll_register(p, SDR_POLL_SRC_RAW_FD, nkq, 300, SDR_POLL_INT_READ, SDR_POLL_MODE_ONESHOT) == SDR_IO_OK);
+        trigger_nested_kq(nkq);
+        int32_t n_init = sdr_poll_wait(p, evs, 8, 500);
+        assert(n_init == 1 && evs[0].token == 300);
+
+        waiter_ctx_t ctx;
+        ctx.poller = p;
+        atomic_init(&ctx.stop, 0);
+        atomic_init(&ctx.bad_tok_seen, 0);
+        ctx.forbidden_a = 301;
+        ctx.forbidden_b = 302;
+
+        /* nkq is still ready (not yet drained): concurrent waiter can race with partial ADD */
+        pthread_t th;
+        assert(pthread_create(&th, NULL, waiter_fn, &ctx) == 0);
+
+        int32_t m_fail = sdr_poll_modify(p, SDR_POLL_SRC_RAW_FD, nkq, 301, SDR_POLL_INT_READ | SDR_POLL_INT_WRITE, SDR_POLL_MODE_ONESHOT);
+        assert(m_fail == SDR_IO_INVALID_ARG);
+        drain_nested_kq(nkq);
+        assert(sdr_poll_modify(p, SDR_POLL_SRC_RAW_FD, nkq, 302, SDR_POLL_INT_READ, SDR_POLL_MODE_ONESHOT) == SDR_IO_OK);
+
+        usleep(2000);
+        atomic_store(&ctx.stop, 1);
+        assert(pthread_join(th, NULL) == 0);
+        assert(atomic_load(&ctx.bad_tok_seen) == 0);
+
+        /* New Oneshot (token 302) must still be armed and fire once when triggered */
+        trigger_nested_kq(nkq);
+        int32_t n_live = sdr_poll_wait(p, evs, 8, 500);
+        assert(n_live == 1 && evs[0].token == 302 && (evs[0].flags & SDR_POLL_EVT_READABLE) != 0u);
+        drain_nested_kq(nkq);
+        assert(sdr_poll_remove(p, SDR_POLL_SRC_RAW_FD, nkq) == SDR_IO_OK);
+    }
+
+    sdr_poll_close(p);
+    close(nkq);
+    puts("KQ_PARTIAL_ADD_OK");
+    return 0;
+}
+CEOF
+"$CC" -O2 -Wall -Wextra -Iruntime/include "$T122_DIR/kq_partial_add_test.c" "$SIDRA_RUNTIME" -pthread -o "$T122_DIR/kq_partial_add_test"
+assert_eq "kq_partial_add" "KQ_PARTIAL_ADD_OK" "$("$T122_DIR/kq_partial_add_test")"
+fi
 echo "PASS [sys_poll_netpoller]: sys.io, sys.poll (Edge/Oneshot/Level/ModeSwitch/TokenGen/MultiClose/DualOneshot/ZeroAlloc/EscapeNeg/CapBounds/STW-GC/64-conn Echo Reactor), and non-blocking sys.net verified"
 PASS=$((PASS + 1))
 
