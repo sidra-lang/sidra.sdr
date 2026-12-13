@@ -513,12 +513,14 @@ void sdr_bench_black_box_void(void)
 
 /* ---- Portable OS Thread / Mutex / Cond / Once wrappers for freestanding runtime ---- */
 
-static sdr_mutex_t _sdr_os_static_mu[9] = {
+static sdr_mutex_t _sdr_os_static_mu[16] = {
     SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT,
     SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT,
-    SDR_MUTEX_INIT
+    SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT,
+    SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT, SDR_MUTEX_INIT
 };
-static sdr_cond_t _sdr_os_static_cv[8] = {
+static sdr_cond_t _sdr_os_static_cv[12] = {
+    SDR_COND_INIT, SDR_COND_INIT, SDR_COND_INIT, SDR_COND_INIT,
     SDR_COND_INIT, SDR_COND_INIT, SDR_COND_INIT, SDR_COND_INIT,
     SDR_COND_INIT, SDR_COND_INIT, SDR_COND_INIT, SDR_COND_INIT
 };
@@ -529,12 +531,12 @@ static sdr_once_t _sdr_os_static_once[8] = {
 
 void *sdr_os_static_mutex(int32_t id)
 {
-    return (id >= 0 && id < 9) ? (void *)&_sdr_os_static_mu[id] : NULL;
+    return (id >= 0 && id < 16) ? (void *)&_sdr_os_static_mu[id] : NULL;
 }
 
 void *sdr_os_static_cond(int32_t id)
 {
-    return (id >= 0 && id < 8) ? (void *)&_sdr_os_static_cv[id] : NULL;
+    return (id >= 0 && id < 12) ? (void *)&_sdr_os_static_cv[id] : NULL;
 }
 
 void sdr_os_static_once(int32_t id, void (*fn)(void))
@@ -1084,4 +1086,420 @@ void gc_init(size_t init_size_words)
     void *frame = __builtin_frame_address(0);
 #endif
     gc_init_with_stack(init_size_words, frame);
+}
+
+/* ---- Cross-Platform Stackful Fiber PAL (guard-paged stacks + asm context switch) ---- */
+
+#if defined(__SANITIZE_ADDRESS__)
+#define SDR_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define SDR_HAS_ASAN 1
+#else
+#define SDR_HAS_ASAN 0
+#endif
+#else
+#define SDR_HAS_ASAN 0
+#endif
+
+#if defined(__SANITIZE_THREAD__)
+#define SDR_HAS_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define SDR_HAS_TSAN 1
+#else
+#define SDR_HAS_TSAN 0
+#endif
+#else
+#define SDR_HAS_TSAN 0
+#endif
+
+#if SDR_HAS_ASAN
+extern void __sanitizer_start_switch_fiber(void **fake_stack_save, const void *bottom, size_t size);
+extern void __sanitizer_finish_switch_fiber(void *fake_stack_save, const void **bottom_old, size_t *size_old);
+#endif
+
+#if SDR_HAS_TSAN
+extern void *__tsan_get_current_fiber(void);
+extern void *__tsan_create_fiber(unsigned flags);
+extern void __tsan_destroy_fiber(void *fiber);
+extern void __tsan_switch_to_fiber(void *fiber, unsigned flags);
+#endif
+
+int32_t sdr_os_sanitizer_active(void)
+{
+    return (SDR_HAS_ASAN || SDR_HAS_TSAN) ? 1 : 0;
+}
+
+void *sdr_os_stack_alloc(size_t usable_bytes, size_t *out_total_bytes, void **out_usable_lo)
+{
+    size_t ps = sdr_os_page_size();
+    size_t min_usable = (SDR_HAS_ASAN || SDR_HAS_TSAN) ? 131072u : 32768u;
+    if (usable_bytes < min_usable) usable_bytes = min_usable;
+    usable_bytes = (usable_bytes + ps - 1u) & ~(ps - 1u);
+    size_t total = ps + usable_bytes;
+#if defined(_WIN32)
+    void *base = VirtualAlloc(NULL, total, MEM_RESERVE, PAGE_NOACCESS);
+    if (base == NULL) return NULL;
+    void *usable = (void *)((char *)base + ps);
+    if (VirtualAlloc(usable, usable_bytes, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+        VirtualFree(base, 0, MEM_RELEASE);
+        return NULL;
+    }
+    if (out_total_bytes != NULL) *out_total_bytes = total;
+    if (out_usable_lo != NULL) *out_usable_lo = usable;
+    return base;
+#else
+    void *base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (base == MAP_FAILED) return NULL;
+    if (mprotect(base, ps, PROT_NONE) != 0) {
+        munmap(base, total);
+        return NULL;
+    }
+    if (out_total_bytes != NULL) *out_total_bytes = total;
+    if (out_usable_lo != NULL) *out_usable_lo = (void *)((char *)base + ps);
+    return base;
+#endif
+}
+
+void sdr_os_stack_free(void *base, size_t total_bytes)
+{
+    if (base == NULL) return;
+#if defined(_WIN32)
+    (void)total_bytes;
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, total_bytes);
+#endif
+}
+
+typedef struct sdr_fiber_ctx {
+    uint64_t sp;                 /* offset   0: saved hardware stack pointer */
+    const void *stack_bottom;    /* offset   8: usable stack low bound */
+    size_t stack_size;           /* offset  16: usable stack byte length */
+    void *asan_fake_stack;       /* offset  24: ASan saved fake stack */
+    void *tsan_fiber;            /* offset  32: TSan fiber handle */
+    void (*entry_fn)(void *);    /* offset  40: fiber entry function */
+    void *entry_arg;             /* offset  48: fiber entry argument */
+    uint64_t pad0;               /* offset  56: 16-byte alignment padding */
+    uint64_t arch[40];           /* offset  64..383: arch callee-saved regs + FP/SIMD (+ Win64 TIB) */
+} sdr_fiber_ctx_t;
+
+_Static_assert(sizeof(sdr_fiber_ctx_t) == 384, "sdr_fiber_ctx_t must be 384 bytes (48 x i64)");
+_Static_assert(offsetof(sdr_fiber_ctx_t, sp) == 0, "sdr_fiber_ctx_t.sp must be at offset 0");
+_Static_assert(offsetof(sdr_fiber_ctx_t, arch) == 64, "sdr_fiber_ctx_t.arch must be at offset 64");
+
+extern void sdr_fiber_switch_raw(sdr_fiber_ctx_t *from, const sdr_fiber_ctx_t *to);
+extern void sdr_fiber_trampoline(void);
+
+#if SDR_HAS_ASAN
+static _Thread_local sdr_fiber_ctx_t *_sdr_tls_asan_from_ctx = NULL;
+#endif
+
+static SDR_NO_SANITIZE_STACK void sdr_fiber_entry_c(sdr_fiber_ctx_t *ctx)
+{
+#if SDR_HAS_ASAN
+    const void *old_bottom = NULL;
+    size_t old_size = 0;
+    __sanitizer_finish_switch_fiber(ctx->asan_fake_stack, &old_bottom, &old_size);
+    sdr_fiber_ctx_t *prev = _sdr_tls_asan_from_ctx;
+    _sdr_tls_asan_from_ctx = NULL;
+    if (prev != NULL && prev->stack_bottom == NULL && old_bottom != NULL) {
+        prev->stack_bottom = old_bottom;
+        prev->stack_size = old_size;
+    }
+#endif
+    void (*fn)(void *) = ctx->entry_fn;
+    void *arg = ctx->entry_arg;
+    fn(arg);
+    abort();
+}
+
+#if defined(__aarch64__)
+
+__asm__(
+    ".text\n\t"
+    ".globl " SDR_ASM_SYM(sdr_fiber_switch_raw) "\n\t"
+    ".p2align 2\n\t"
+    SDR_ASM_SYM(sdr_fiber_switch_raw) ":\n\t"
+    "mov x9, sp\n\t"
+    "str x9,       [x0, #0]\n\t"
+    "stp x19, x20, [x0, #64]\n\t"
+    "stp x21, x22, [x0, #80]\n\t"
+    "stp x23, x24, [x0, #96]\n\t"
+    "stp x25, x26, [x0, #112]\n\t"
+    "stp x27, x28, [x0, #128]\n\t"
+    "stp x29, x30, [x0, #144]\n\t"
+    "stp d8,  d9,  [x0, #160]\n\t"
+    "stp d10, d11, [x0, #176]\n\t"
+    "stp d12, d13, [x0, #192]\n\t"
+    "stp d14, d15, [x0, #208]\n\t"
+    "ldr x9,       [x1, #0]\n\t"
+    "mov sp, x9\n\t"
+    "ldp x19, x20, [x1, #64]\n\t"
+    "ldp x21, x22, [x1, #80]\n\t"
+    "ldp x23, x24, [x1, #96]\n\t"
+    "ldp x25, x26, [x1, #112]\n\t"
+    "ldp x27, x28, [x1, #128]\n\t"
+    "ldp x29, x30, [x1, #144]\n\t"
+    "ldp d8,  d9,  [x1, #160]\n\t"
+    "ldp d10, d11, [x1, #176]\n\t"
+    "ldp d12, d13, [x1, #192]\n\t"
+    "ldp d14, d15, [x1, #208]\n\t"
+    "ret\n\t"
+    ".globl " SDR_ASM_SYM(sdr_fiber_trampoline) "\n\t"
+    ".p2align 2\n\t"
+    SDR_ASM_SYM(sdr_fiber_trampoline) ":\n\t"
+    "mov x0, x20\n\t"
+    "blr x19\n\t"
+    "brk #0\n"
+#if defined(__linux__)
+    ".section .note.GNU-stack,\"\",@progbits\n\t"
+    ".previous\n"
+#endif
+);
+
+#elif defined(__x86_64__) && defined(_WIN32)
+
+__asm__(
+    ".text\n\t"
+    ".globl sdr_fiber_switch_raw\n\t"
+    ".def sdr_fiber_switch_raw; .scl 2; .type 32; .endef\n\t"
+    ".p2align 4\n\t"
+    "sdr_fiber_switch_raw:\n\t"
+    "movq %rsp, 0(%rcx)\n\t"
+    "movq %rbx, 64(%rcx)\n\t"
+    "movq %rbp, 72(%rcx)\n\t"
+    "movq %rdi, 80(%rcx)\n\t"
+    "movq %rsi, 88(%rcx)\n\t"
+    "movq %r12, 96(%rcx)\n\t"
+    "movq %r13, 104(%rcx)\n\t"
+    "movq %r14, 112(%rcx)\n\t"
+    "movq %r15, 120(%rcx)\n\t"
+    "stmxcsr    128(%rcx)\n\t"
+    "fnstcw     132(%rcx)\n\t"
+    "movq %gs:0x08, %rax\n\t"
+    "movq %rax, 136(%rcx)\n\t"
+    "movq %gs:0x10, %rax\n\t"
+    "movq %rax, 144(%rcx)\n\t"
+    "movq %gs:0x1478, %rax\n\t"
+    "movq %rax, 152(%rcx)\n\t"
+    "movups %xmm6,  160(%rcx)\n\t"
+    "movups %xmm7,  176(%rcx)\n\t"
+    "movups %xmm8,  192(%rcx)\n\t"
+    "movups %xmm9,  208(%rcx)\n\t"
+    "movups %xmm10, 224(%rcx)\n\t"
+    "movups %xmm11, 240(%rcx)\n\t"
+    "movups %xmm12, 256(%rcx)\n\t"
+    "movups %xmm13, 272(%rcx)\n\t"
+    "movups %xmm14, 288(%rcx)\n\t"
+    "movups %xmm15, 304(%rcx)\n\t"
+    "movq 136(%rdx), %rax\n\t"
+    "movq %rax, %gs:0x08\n\t"
+    "movq 144(%rdx), %rax\n\t"
+    "movq %rax, %gs:0x10\n\t"
+    "movq 152(%rdx), %rax\n\t"
+    "movq %rax, %gs:0x1478\n\t"
+    "movups 160(%rdx), %xmm6\n\t"
+    "movups 176(%rdx), %xmm7\n\t"
+    "movups 192(%rdx), %xmm8\n\t"
+    "movups 208(%rdx), %xmm9\n\t"
+    "movups 224(%rdx), %xmm10\n\t"
+    "movups 240(%rdx), %xmm11\n\t"
+    "movups 256(%rdx), %xmm12\n\t"
+    "movups 272(%rdx), %xmm13\n\t"
+    "movups 288(%rdx), %xmm14\n\t"
+    "movups 304(%rdx), %xmm15\n\t"
+    "ldmxcsr    128(%rdx)\n\t"
+    "fldcw      132(%rdx)\n\t"
+    "movq 64(%rdx),  %rbx\n\t"
+    "movq 72(%rdx),  %rbp\n\t"
+    "movq 80(%rdx),  %rdi\n\t"
+    "movq 88(%rdx),  %rsi\n\t"
+    "movq 96(%rdx),  %r12\n\t"
+    "movq 104(%rdx), %r13\n\t"
+    "movq 112(%rdx), %r14\n\t"
+    "movq 120(%rdx), %r15\n\t"
+    "movq 0(%rdx),   %rsp\n\t"
+    "ret\n\t"
+    ".globl sdr_fiber_trampoline\n\t"
+    ".def sdr_fiber_trampoline; .scl 2; .type 32; .endef\n\t"
+    ".p2align 4\n\t"
+    "sdr_fiber_trampoline:\n\t"
+    "movq %r12, %rcx\n\t"
+    "andq $-16, %rsp\n\t"
+    "subq $32, %rsp\n\t"
+    "call *%r13\n\t"
+    "ud2\n"
+);
+
+#elif defined(__x86_64__)
+
+__asm__(
+    ".text\n\t"
+    ".globl " SDR_ASM_SYM(sdr_fiber_switch_raw) "\n\t"
+    ".p2align 4\n\t"
+    SDR_ASM_SYM(sdr_fiber_switch_raw) ":\n\t"
+    "movq %rsp, 0(%rdi)\n\t"
+    "movq %rbx, 64(%rdi)\n\t"
+    "movq %rbp, 72(%rdi)\n\t"
+    "movq %r12, 80(%rdi)\n\t"
+    "movq %r13, 88(%rdi)\n\t"
+    "movq %r14, 96(%rdi)\n\t"
+    "movq %r15, 104(%rdi)\n\t"
+    "stmxcsr    112(%rdi)\n\t"
+    "fnstcw     116(%rdi)\n\t"
+    "movq 0(%rsi),   %rsp\n\t"
+    "movq 64(%rsi),  %rbx\n\t"
+    "movq 72(%rsi),  %rbp\n\t"
+    "movq 80(%rsi),  %r12\n\t"
+    "movq 88(%rsi),  %r13\n\t"
+    "movq 96(%rsi),  %r14\n\t"
+    "movq 104(%rsi), %r15\n\t"
+    "ldmxcsr    112(%rsi)\n\t"
+    "fldcw      116(%rsi)\n\t"
+    "ret\n\t"
+    ".globl " SDR_ASM_SYM(sdr_fiber_trampoline) "\n\t"
+    ".p2align 4\n\t"
+    SDR_ASM_SYM(sdr_fiber_trampoline) ":\n\t"
+    "movq %r12, %rdi\n\t"
+    "andq $-16, %rsp\n\t"
+    "call *%r13\n\t"
+    "ud2\n"
+#if defined(__linux__)
+    ".section .note.GNU-stack,\"\",@progbits\n\t"
+    ".previous\n"
+#endif
+);
+
+#else
+#error "Unsupported architecture for Sidra fiber context switch"
+#endif
+
+void sdr_fiber_ctx_init_sched(void *ctx_raw)
+{
+    sdr_fiber_ctx_t *ctx = (sdr_fiber_ctx_t *)ctx_raw;
+    memset(ctx, 0, sizeof(*ctx));
+#if SDR_HAS_TSAN
+    ctx->tsan_fiber = __tsan_get_current_fiber();
+#endif
+}
+
+void sdr_fiber_ctx_init(
+    void *ctx_raw,
+    void *mapping_base,
+    void *stack_bottom,
+    size_t stack_size,
+    void (*entry)(void *),
+    void *arg)
+{
+    sdr_fiber_ctx_t *ctx = (sdr_fiber_ctx_t *)ctx_raw;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->stack_bottom = stack_bottom;
+    ctx->stack_size = stack_size;
+    ctx->entry_fn = entry;
+    ctx->entry_arg = arg;
+#if SDR_HAS_TSAN
+    ctx->tsan_fiber = __tsan_create_fiber(0);
+#endif
+    uintptr_t top = ((uintptr_t)stack_bottom + stack_size) & ~(uintptr_t)15u;
+#if defined(__aarch64__)
+    (void)mapping_base;
+    ctx->sp = (uint64_t)top;
+    ctx->arch[0] = (uint64_t)(uintptr_t)sdr_fiber_entry_c;   /* x19 */
+    ctx->arch[1] = (uint64_t)(uintptr_t)ctx;                 /* x20 */
+    ctx->arch[10] = 0;                                       /* x29 (fp) */
+    ctx->arch[11] = (uint64_t)(uintptr_t)sdr_fiber_trampoline; /* x30 (lr) */
+#elif defined(__x86_64__) && defined(_WIN32)
+    uint64_t *sp_slot = (uint64_t *)(top - 16u);
+    sp_slot[0] = (uint64_t)(uintptr_t)sdr_fiber_trampoline;
+    sp_slot[1] = 0; /* unwind terminator */
+    ctx->sp = (uint64_t)(uintptr_t)sp_slot;
+    ctx->arch[1] = 0;                                        /* rbp */
+    ctx->arch[4] = (uint64_t)(uintptr_t)ctx;                 /* r12 */
+    ctx->arch[5] = (uint64_t)(uintptr_t)sdr_fiber_entry_c;   /* r13 */
+    ctx->arch[8] = ((uint64_t)0x037Fu << 32) | 0x1F80u;      /* fcw | mxcsr */
+    ctx->arch[9] = (uint64_t)top;                            /* TIB StackBase */
+    ctx->arch[10] = (uint64_t)(uintptr_t)stack_bottom;       /* TIB StackLimit */
+    ctx->arch[11] = (uint64_t)(uintptr_t)mapping_base;       /* TIB DeallocationStack */
+#elif defined(__x86_64__)
+    (void)mapping_base;
+    uint64_t *sp_slot = (uint64_t *)(top - 16u);
+    sp_slot[0] = (uint64_t)(uintptr_t)sdr_fiber_trampoline;
+    sp_slot[1] = 0; /* unwind terminator */
+    ctx->sp = (uint64_t)(uintptr_t)sp_slot;
+    ctx->arch[1] = 0;                                        /* rbp */
+    ctx->arch[2] = (uint64_t)(uintptr_t)ctx;                 /* r12 */
+    ctx->arch[3] = (uint64_t)(uintptr_t)sdr_fiber_entry_c;   /* r13 */
+    ctx->arch[6] = ((uint64_t)0x037Fu << 32) | 0x1F80u;      /* fcw | mxcsr */
+#endif
+}
+
+void sdr_fiber_ctx_destroy(void *ctx_raw)
+{
+    sdr_fiber_ctx_t *ctx = (sdr_fiber_ctx_t *)ctx_raw;
+#if SDR_HAS_TSAN
+    if (ctx != NULL && ctx->tsan_fiber != NULL) {
+        __tsan_destroy_fiber(ctx->tsan_fiber);
+        ctx->tsan_fiber = NULL;
+    }
+#else
+    (void)ctx;
+#endif
+}
+
+SDR_NO_SANITIZE_STACK void sdr_fiber_switch(void *from_raw, void *to_raw, int32_t from_exiting)
+{
+    sdr_fiber_ctx_t *from = (sdr_fiber_ctx_t *)from_raw;
+    sdr_fiber_ctx_t *to = (sdr_fiber_ctx_t *)to_raw;
+#if SDR_HAS_ASAN
+    _sdr_tls_asan_from_ctx = (from_exiting != 0) ? NULL : from;
+    __sanitizer_start_switch_fiber(
+        (from_exiting != 0) ? NULL : &from->asan_fake_stack,
+        to->stack_bottom,
+        to->stack_size);
+#else
+    (void)from_exiting;
+#endif
+#if SDR_HAS_TSAN
+    if (to->tsan_fiber != NULL) {
+        __tsan_switch_to_fiber(to->tsan_fiber, 0);
+    }
+#endif
+    sdr_fiber_switch_raw(from, to);
+#if SDR_HAS_ASAN
+    const void *old_bottom = NULL;
+    size_t old_size = 0;
+    __sanitizer_finish_switch_fiber(from->asan_fake_stack, &old_bottom, &old_size);
+    sdr_fiber_ctx_t *prev = _sdr_tls_asan_from_ctx;
+    _sdr_tls_asan_from_ctx = NULL;
+    if (prev != NULL && prev->stack_bottom == NULL && old_bottom != NULL) {
+        prev->stack_bottom = old_bottom;
+        prev->stack_size = old_size;
+    }
+#endif
+}
+
+uintptr_t sdr_fiber_ctx_sp(const void *ctx_raw)
+{
+    const sdr_fiber_ctx_t *ctx = (const sdr_fiber_ctx_t *)ctx_raw;
+    return (uintptr_t)ctx->sp;
+}
+
+int32_t sdr_fiber_ctx_gc_reg_offset(void)
+{
+    return (int32_t)offsetof(sdr_fiber_ctx_t, arch);
+}
+
+int32_t sdr_fiber_ctx_gc_reg_words(void)
+{
+#if defined(__aarch64__)
+    return 11; /* x19..x29 */
+#elif defined(__x86_64__) && defined(_WIN32)
+    return 8;  /* rbx, rbp, rdi, rsi, r12..r15 */
+#elif defined(__x86_64__)
+    return 6;  /* rbx, rbp, r12..r15 */
+#else
+    return 0;
+#endif
 }

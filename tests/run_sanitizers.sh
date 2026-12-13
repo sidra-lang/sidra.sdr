@@ -813,4 +813,33 @@ if [ "$OUT_POLL_TSAN" != "SYS_POLL_ALL_OK" ]; then
 fi
 echo "PASS [tsan_sys_poll]: $OUT_POLL_TSAN (TSan sys.poll + non-blocking sys.net + Waker + STW GC + Echo Reactor)"
 
+# Workload F: M:N Stackful Fiber Runtime + Work-Stealing + Timers + Sync + Uncolored Netpoller TCP Echo + Evacuating STW GC under ASan+UBSan & TSan
+"$SIDRA_BIN" --contracts=check -e -O1 -o "$TMP_DIR/san_fiber_runtime.ll" "tests/fiber_runtime_test.sdr"
+sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/" "$TMP_DIR/san_fiber_runtime.ll" \
+    > "$TMP_DIR/san_fiber_runtime_asan.ll"
+sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_fiber_runtime.ll" \
+    > "$TMP_DIR/san_fiber_runtime_tsan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_fiber_runtime_asan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_asan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_fiber_runtime_asan"
+"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_fiber_runtime_tsan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_fiber_runtime_tsan"
+
+OUT_FIBER_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
+    SIDRA_FIBER_THREADS=4 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_GC_HEAP_WORDS=4096 \
+    "$TMP_DIR/san_fiber_runtime_asan")"
+if [ "$OUT_FIBER_ASAN" != "FIBER_RUNTIME_ALL_OK" ]; then
+    echo "FAIL [asan_fiber_runtime]: expected FIBER_RUNTIME_ALL_OK, got '$OUT_FIBER_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_fiber_runtime]: $OUT_FIBER_ASAN (ASan+UBSan M:N Fiber runtime + Netpoller + Evacuating STW GC)"
+
+OUT_FIBER_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" \
+    SIDRA_FIBER_THREADS=4 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_HEAP_WORDS=4096 \
+    "$TMP_DIR/san_fiber_runtime_tsan")"
+if [ "$OUT_FIBER_TSAN" != "FIBER_RUNTIME_ALL_OK" ]; then
+    echo "FAIL [tsan_fiber_runtime]: expected FIBER_RUNTIME_ALL_OK, got '$OUT_FIBER_TSAN'" >&2
+    exit 1
+fi
+echo "PASS [tsan_fiber_runtime]: $OUT_FIBER_TSAN (TSan M:N Fiber runtime + Work-Stealing + Netpoller + Evacuating STW GC)"
+
 echo "All ASan + UBSan + TSan runtime & LLVM IR stress checks passed with zero diagnostics!"

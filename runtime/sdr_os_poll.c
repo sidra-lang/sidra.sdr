@@ -2914,3 +2914,30 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
 #endif /* SDR_POLL_USE_EPOLL / SDR_POLL_USE_KQUEUE */
 
 #endif /* !defined(_WIN32) */
+
+/* ---- On-demand Fiber Runtime Netpoller Binding (shared POSIX + Win32) ---- */
+
+extern void sdr_fiber_netpoll_bind_ops(
+    int64_t (*create_fn)(void),
+    void (*close_fn)(int64_t),
+    int32_t (*wake_fn)(int64_t),
+    int32_t (*reg_fn)(int64_t, int32_t, int64_t, int64_t, int32_t, int32_t),
+    int32_t (*mod_fn)(int64_t, int32_t, int64_t, int64_t, int32_t, int32_t),
+    int32_t (*rem_fn)(int64_t, int32_t, int64_t),
+    int32_t (*wait_fn)(int64_t, void *, int32_t, int64_t));
+
+static int32_t _sdr_poll_fiber_bound = 0;
+
+void sdr_poll_fiber_ensure(void)
+{
+    if (__atomic_load_n(&_sdr_poll_fiber_bound, __ATOMIC_ACQUIRE) != 0) return;
+    sdr_fiber_netpoll_bind_ops(
+        sdr_poll_create,
+        sdr_poll_close,
+        sdr_poll_wake,
+        sdr_poll_register,
+        sdr_poll_modify,
+        sdr_poll_remove,
+        sdr_poll_wait);
+    __atomic_store_n(&_sdr_poll_fiber_bound, 1, __ATOMIC_RELEASE);
+}

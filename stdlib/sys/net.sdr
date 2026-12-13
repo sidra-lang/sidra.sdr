@@ -1,10 +1,13 @@
-// Blocking-safe POSIX TCP sockets (`sys.net`)
-// Every `extern` call runs inside the runtime GC blocking region so concurrent
-// `accept` / `read` / `write` calls never stall multicore STW collection.
+// Blocking-safe & Fiber-aware TCP sockets (`sys.net`)
+// On OS threads, `extern` calls run inside the runtime GC blocking region so
+// concurrent `accept` / `read` / `write` calls never stall multicore STW GC.
+// Inside M:N Fibers (`std.conc.fiberSpawn`), synchronous TCP operations
+// automatically use non-blocking optimistic try + Netpoller parking with zero
+// `async` coloring.
 
 use std.result.{Result, Ok, Err}
 use std.bytes.{Bytes, bytesLen, bytesWithPtr}
-use sys.ffi.offset
+use sys.ffi.{offset, withStack, readI32Le}
 use sys.io.{IoError, IoInvalidArg, TryIo, Ready, WouldBlock, IoErr, ioErrorFromRaw}
 use sys.poll.{Pollable, PollSource, pollSourceFromNetHandle}
 
@@ -27,9 +30,39 @@ extern "sdr_net_tcp_shutdown" def c_tcp_shutdown(fd: Int, how: Int32): Int32
 extern "sdr_net_tcp_set_nonblocking" def c_tcp_set_nonblocking(fd: Int, enabled: Int32): Int32
 extern "sdr_net_tcp_try_accept" def c_tcp_try_accept(fd: Int): Int
 extern "sdr_net_tcp_try_read" def c_tcp_try_read_scoped(fd: Int, buf: ScopedPtr, cap: Int32): Int32
+extern "sdr_net_tcp_try_read" def c_tcp_try_read_raw(fd: Int, buf: Ptr, cap: Int32): Int32
+extern "sdr_net_tcp_try_peek" def c_tcp_try_peek_scoped(fd: Int, buf: ScopedPtr, cap: Int32): Int32
+extern "sdr_net_tcp_try_peek" def c_tcp_try_peek_raw(fd: Int, buf: Ptr, cap: Int32): Int32
 extern "sdr_net_tcp_try_write" def c_tcp_try_write_scoped(fd: Int, buf: ScopedPtr, len: Int32): Int32
+extern "sdr_net_tcp_try_write" def c_tcp_try_write_raw(fd: Int, buf: Ptr, len: Int32): Int32
+extern "sdr_net_tcp_try_write" def c_tcp_try_write_str(fd: Int, buf: String, len: Int32): Int32
 extern "sdr_net_tcp_connect_nonblocking" def c_tcp_connect_nonblocking(host: String, port: Int32): Int
+extern "sdr_net_tcp_connect_nonblocking_ex" def c_tcp_connect_nonblocking_ex(
+    host: String,
+    port: Int32,
+    logicalNonBlocking: Int32,
+    outInProgress: ScopedPtr
+): Int
 extern "sdr_net_tcp_take_error" def c_tcp_take_error(fd: Int): Int32
+extern noalloc "sdr_net_tcp_get_timeout" def c_tcp_get_timeout(fd: Int, isWrite: Int32): Int32
+extern noalloc "sdr_poll_fiber_ensure" def c_poll_fiber_ensure(): Void
+extern noalloc "sdr_fiber_is_in_fiber" def c_in_fiber(): Int32
+extern noalloc "sdr_fiber_io_has_pd" def c_fiber_io_has_pd(srcKind: Int32, rawHandle: Int): Int32
+extern noalloc "sdr_fiber_io_register" def c_fiber_io_register(
+    srcKind: Int32,
+    rawHandle: Int,
+    isListener: Int32,
+    readTimeoutMs: Int32,
+    writeTimeoutMs: Int32
+): Int32
+extern noalloc "sdr_fiber_io_set_timeout" def c_fiber_io_set_timeout(
+    srcKind: Int32,
+    rawHandle: Int,
+    isWrite: Int32,
+    timeoutMs: Int32
+): Void
+extern noalloc "sdr_fiber_io_closing" def c_fiber_io_closing(srcKind: Int32, rawHandle: Int): Void
+extern noalloc "sdr_fiber_io_wait" def c_fiber_io_wait(srcKind: Int32, rawHandle: Int, isWrite: Int32): Int32
 
 /// Bound TCP listening socket.
 pub opaque data TcpListener(Int)
@@ -52,6 +85,91 @@ pub data TcpShutdown {
     ShutdownBoth,
 }
 
+def fiberEnsureNetReg(fd: Int, isListener: Bool): Result Void String =
+    if (c_fiber_io_has_pd(0i32, fd) != 0i32) Ok(())
+    else {
+        c_poll_fiber_ensure();
+        let rto = if (isListener) 0i32 else c_tcp_get_timeout(fd, 0i32);
+        let wto = if (isListener) 0i32 else c_tcp_get_timeout(fd, 1i32);
+        let rc = i32ToInt(c_fiber_io_register(
+            0i32, fd, if (isListener) 1i32 else 0i32, rto, wto
+        ));
+        if (rc < 0) Err("failed to register socket with fiber netpoller")
+        else Ok(())
+    }
+
+def fiberTcpReadChunk(fd: Int, buf: Bytes, off: Int, chunk: Int): Result Int String = {
+    fiberEnsureNetReg(fd, false)?;
+    let done = cell false;
+    let out = cell 0;
+    let err = cell "";
+    while (!@done) {
+        let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
+            c_tcp_try_read_scoped(fd, offset(p, off), intToI32(chunk))
+        ));
+        if (n >= 0) { out <- n; done <- true }
+        else if (n == -2) {
+            let wrc = i32ToInt(c_fiber_io_wait(0i32, fd, 0i32));
+            if (wrc != 0) {
+                err <- if (wrc == -6) "tcp read timed out" else "tcp read failed";
+                done <- true
+            }
+        } else {
+            err <- "tcp read failed";
+            done <- true
+        }
+    };
+    if (strLen(@err) > 0) Err(@err) else Ok(@out)
+}
+
+def fiberTcpPeekChunk(fd: Int, buf: Bytes, off: Int, chunk: Int): Result Int String = {
+    fiberEnsureNetReg(fd, false)?;
+    let done = cell false;
+    let out = cell 0;
+    let err = cell "";
+    while (!@done) {
+        let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
+            c_tcp_try_peek_scoped(fd, offset(p, off), intToI32(chunk))
+        ));
+        if (n >= 0) { out <- n; done <- true }
+        else if (n == -2) {
+            let wrc = i32ToInt(c_fiber_io_wait(0i32, fd, 0i32));
+            if (wrc != 0) {
+                err <- if (wrc == -6) "tcp peek timed out" else "tcp peek failed";
+                done <- true
+            }
+        } else {
+            err <- "tcp peek failed";
+            done <- true
+        }
+    };
+    if (strLen(@err) > 0) Err(@err) else Ok(@out)
+}
+
+def fiberTcpWriteChunk(fd: Int, buf: Bytes, off: Int, chunk: Int): Result Int String = {
+    fiberEnsureNetReg(fd, false)?;
+    let done = cell false;
+    let out = cell 0;
+    let err = cell "";
+    while (!@done) {
+        let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
+            c_tcp_try_write_scoped(fd, offset(p, off), intToI32(chunk))
+        ));
+        if (n > 0) { out <- n; done <- true }
+        else if (n == -2) {
+            let wrc = i32ToInt(c_fiber_io_wait(0i32, fd, 1i32));
+            if (wrc != 0) {
+                err <- if (wrc == -6) "tcp write timed out" else "tcp write failed";
+                done <- true
+            }
+        } else {
+            err <- "tcp write failed";
+            done <- true
+        }
+    };
+    if (strLen(@err) > 0) Err(@err) else Ok(@out)
+}
+
 pub def tcpListen(host: String, port: Int): Result TcpListener String = {
     let fd = c_tcp_listen(host, intToI32(port), 128i32);
     if (fd < 0) Err("failed to listen on " + host)
@@ -63,28 +181,86 @@ pub def tcpLocalPort(listener: TcpListener): Int = match listener {
 }
 
 pub def tcpAccept(listener: TcpListener): Result TcpStream String = match listener {
-    TcpListener(fd) -> {
-        let client = c_tcp_accept(fd);
-        if (client < 0) Err("tcp accept failed")
-        else Ok(TcpStream(client))
-    },
+    TcpListener(fd) ->
+        if (c_in_fiber() != 0i32) {
+            fiberEnsureNetReg(fd, true)?;
+            let done = cell false;
+            let outFd = cell (-1);
+            let err = cell "";
+            while (!@done) {
+                let client = c_tcp_try_accept(fd);
+                if (client >= 0) {
+                    // Restore logical blocking mode so accepted streams behave identically across Fiber & OS threads
+                    let _ = c_tcp_set_nonblocking(client, 0i32);
+                    outFd <- client;
+                    done <- true
+                } else if (client == -2) {
+                    let wrc = i32ToInt(c_fiber_io_wait(0i32, fd, 0i32));
+                    if (wrc != 0) {
+                        err <- "tcp accept failed";
+                        done <- true
+                    }
+                } else {
+                    err <- "tcp accept failed";
+                    done <- true
+                }
+            };
+            if (strLen(@err) > 0) Err(@err)
+            else Ok(TcpStream(@outFd))
+        } else {
+            let client = c_tcp_accept(fd);
+            if (client < 0) Err("tcp accept failed")
+            else Ok(TcpStream(client))
+        },
 }
 
 pub def tcpCloseListener(listener: TcpListener): Void = match listener {
     TcpListener(fd) -> {
+        c_fiber_io_closing(0i32, fd);
         let _ = c_tcp_close(fd);
         ()
     },
 }
 
-pub def tcpConnect(host: String, port: Int): Result TcpStream String = {
-    let fd = c_tcp_connect(host, intToI32(port));
-    if (fd < 0) Err("failed to connect to " + host)
-    else Ok(TcpStream(fd))
-}
+pub def tcpConnect(host: String, port: Int): Result TcpStream String =
+    if (c_in_fiber() != 0i32) {
+        let (fd, inProg) = withStack(4, (p) -> {
+            let rawFd = c_tcp_connect_nonblocking_ex(host, intToI32(port), 0i32, p);
+            let prog = if (rawFd >= 0) readI32Le(p, 0) else 0;
+            (rawFd, prog)
+        });
+        if (fd < 0) Err("failed to connect to " + host)
+        else if (inProg == 0) Ok(TcpStream(fd))
+        else {
+            match fiberEnsureNetReg(fd, false) {
+                Err(e) -> {
+                    c_fiber_io_closing(0i32, fd);
+                    let _ = c_tcp_close(fd);
+                    Err(e)
+                },
+                Ok(()) -> {
+                    let wrc = i32ToInt(c_fiber_io_wait(0i32, fd, 1i32));
+                    if (wrc != 0) {
+                        c_fiber_io_closing(0i32, fd);
+                        let _ = c_tcp_close(fd);
+                        Err("failed to connect to " + host)
+                    } else if (c_tcp_take_error(fd) != 0i32) {
+                        c_fiber_io_closing(0i32, fd);
+                        let _ = c_tcp_close(fd);
+                        Err("failed to connect to " + host)
+                    } else Ok(TcpStream(fd))
+                },
+            }
+        }
+    } else {
+        let fd = c_tcp_connect(host, intToI32(port));
+        if (fd < 0) Err("failed to connect to " + host)
+        else Ok(TcpStream(fd))
+    }
 
 pub def tcpClose(stream: TcpStream): Void = match stream {
     TcpStream(fd) -> {
+        c_fiber_io_closing(0i32, fd);
         let _ = c_tcp_close(fd);
         ()
     },
@@ -98,9 +274,13 @@ pub def tcpReadBytes(stream: TcpStream, buf: Bytes, maxLen: Int): Result Int Str
         else if (maxLen == 0) Ok(0)
         else {
             let chunk = if (maxLen > 2147483647) 2147483647 else maxLen;
-            let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tcp_read_scoped(fd, p, intToI32(chunk))));
-            if (n < 0) Err("tcp read failed")
-            else Ok(n)
+            if (c_in_fiber() != 0i32) {
+                fiberTcpReadChunk(fd, buf, 0, chunk)
+            } else {
+                let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tcp_read_scoped(fd, p, intToI32(chunk))));
+                if (n < 0) Err("tcp read failed")
+                else Ok(n)
+            }
         }
     },
 }
@@ -113,9 +293,13 @@ pub def tcpPeekBytes(stream: TcpStream, buf: Bytes, maxLen: Int): Result Int Str
         else if (maxLen == 0) Ok(0)
         else {
             let chunk = if (maxLen > 2147483647) 2147483647 else maxLen;
-            let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tcp_peek_scoped(fd, p, intToI32(chunk))));
-            if (n < 0) Err("tcp peek failed")
-            else Ok(n)
+            if (c_in_fiber() != 0i32) {
+                fiberTcpPeekChunk(fd, buf, 0, chunk)
+            } else {
+                let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tcp_peek_scoped(fd, p, intToI32(chunk))));
+                if (n < 0) Err("tcp peek failed")
+                else Ok(n)
+            }
         }
     },
 }
@@ -126,6 +310,7 @@ pub def tcpReadExactBytes(stream: TcpStream, buf: Bytes, count: Int): Result Voi
     else if (count == 0) Ok(())
     else match stream {
         TcpStream(fd) -> {
+            let inFiber = c_in_fiber() != 0i32;
             let got = cell 0;
             let failed = cell false;
             let err = cell "";
@@ -133,10 +318,18 @@ pub def tcpReadExactBytes(stream: TcpStream, buf: Bytes, count: Int): Result Voi
                 let base = @got;
                 let rem = count - base;
                 let chunk = if (rem > 2147483647) 2147483647 else rem;
-                let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tcp_read_scoped(fd, scopedPtrOffset(p, base), intToI32(chunk))));
-                if (n < 0) { err <- "tcp read failed"; failed <- true }
-                else if (n == 0) { err <- "unexpected EOF on tcp stream"; failed <- true }
-                else { got <- base + n }
+                if (inFiber) {
+                    match fiberTcpReadChunk(fd, buf, base, chunk) {
+                        Err(e) -> { err <- e; failed <- true },
+                        Ok(0) -> { err <- "unexpected EOF on tcp stream"; failed <- true },
+                        Ok(n) -> got <- base + n,
+                    }
+                } else {
+                    let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tcp_read_scoped(fd, offset(p, base), intToI32(chunk))));
+                    if (n < 0) { err <- "tcp read failed"; failed <- true }
+                    else if (n == 0) { err <- "unexpected EOF on tcp stream"; failed <- true }
+                    else { got <- base + n }
+                }
             };
             if (@failed) Err(@err) else Ok(())
         },
@@ -148,36 +341,87 @@ pub def tcpWriteBytes(stream: TcpStream, buf: Bytes, len: Int): Result Void Stri
     else if (len == 0) Ok(())
     else match stream {
         TcpStream(fd) -> {
+            let inFiber = c_in_fiber() != 0i32;
             let sent = cell 0;
             let failed = cell false;
+            let err = cell "";
             while (@sent < len && !@failed) {
                 let off = @sent;
                 let rem = len - off;
                 let chunk = if (rem > 2147483647) 2147483647 else rem;
-                let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tcp_write_scoped(fd, scopedPtrOffset(p, off), intToI32(chunk))));
-                if (n <= 0) failed <- true
-                else sent <- off + n
+                if (inFiber) {
+                    match fiberTcpWriteChunk(fd, buf, off, chunk) {
+                        Err(e) -> { err <- e; failed <- true },
+                        Ok(n) -> sent <- off + n,
+                    }
+                } else {
+                    let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tcp_write_scoped(fd, offset(p, off), intToI32(chunk))));
+                    if (n <= 0) { err <- "tcp write failed"; failed <- true }
+                    else sent <- off + n
+                }
             };
-            if (@failed) Err("tcp write failed") else Ok(())
+            if (@failed) Err(@err) else Ok(())
         },
     }
 
 /// Deprecated: use `tcpReadBytes` instead.
 pub def tcpReadPtr(stream: TcpStream, buf: Ptr, cap: Int): Result Int String = match stream {
-    TcpStream(fd) -> {
-        let n = i32ToInt(c_tcp_read(fd, buf, intToI32(cap)));
-        if (n < 0) Err("tcp read failed")
-        else Ok(n)
-    },
+    TcpStream(fd) ->
+        if (c_in_fiber() != 0i32) {
+            fiberEnsureNetReg(fd, false)?;
+            let done = cell false;
+            let out = cell 0;
+            let err = cell "";
+            while (!@done) {
+                let n = i32ToInt(c_tcp_try_read_raw(fd, buf, intToI32(cap)));
+                if (n >= 0) { out <- n; done <- true }
+                else if (n == -2) {
+                    let wrc = i32ToInt(c_fiber_io_wait(0i32, fd, 0i32));
+                    if (wrc != 0) {
+                        err <- if (wrc == -6) "tcp read timed out" else "tcp read failed";
+                        done <- true
+                    }
+                } else {
+                    err <- "tcp read failed";
+                    done <- true
+                }
+            };
+            if (strLen(@err) > 0) Err(@err) else Ok(@out)
+        } else {
+            let n = i32ToInt(c_tcp_read(fd, buf, intToI32(cap)));
+            if (n < 0) Err("tcp read failed")
+            else Ok(n)
+        },
 }
 
 /// Deprecated: use `tcpPeekBytes` instead.
 pub def tcpPeekPtr(stream: TcpStream, buf: Ptr, cap: Int): Result Int String = match stream {
-    TcpStream(fd) -> {
-        let n = i32ToInt(c_tcp_peek(fd, buf, intToI32(cap)));
-        if (n < 0) Err("tcp peek failed")
-        else Ok(n)
-    },
+    TcpStream(fd) ->
+        if (c_in_fiber() != 0i32) {
+            fiberEnsureNetReg(fd, false)?;
+            let done = cell false;
+            let out = cell 0;
+            let err = cell "";
+            while (!@done) {
+                let n = i32ToInt(c_tcp_try_peek_raw(fd, buf, intToI32(cap)));
+                if (n >= 0) { out <- n; done <- true }
+                else if (n == -2) {
+                    let wrc = i32ToInt(c_fiber_io_wait(0i32, fd, 0i32));
+                    if (wrc != 0) {
+                        err <- if (wrc == -6) "tcp peek timed out" else "tcp peek failed";
+                        done <- true
+                    }
+                } else {
+                    err <- "tcp peek failed";
+                    done <- true
+                }
+            };
+            if (strLen(@err) > 0) Err(@err) else Ok(@out)
+        } else {
+            let n = i32ToInt(c_tcp_peek(fd, buf, intToI32(cap)));
+            if (n < 0) Err("tcp peek failed")
+            else Ok(n)
+        },
 }
 
 /// Deprecated: use `tcpReadExactBytes` instead.
@@ -218,15 +462,29 @@ pub def tcpWritePtr(stream: TcpStream, buf: Ptr, len: Int): Result Void String =
     TcpStream(fd) ->
         if (len <= 0) Ok(())
         else {
+            let inFiber = c_in_fiber() != 0i32;
             let sent = cell 0;
             let failed = cell false;
             while (@sent < len && !@failed) {
                 let off = @sent;
                 let rem = len - off;
                 let chunk = if (rem > 2147483647) 2147483647 else rem;
-                let n = i32ToInt(c_tcp_write(fd, ptrOffset(buf, off), intToI32(chunk)));
-                if (n <= 0) failed <- true
-                else sent <- off + n
+                if (inFiber) {
+                    match fiberEnsureNetReg(fd, false) {
+                        Err(_) -> failed <- true,
+                        Ok(()) -> {
+                            let n = i32ToInt(c_tcp_try_write_raw(fd, ptrOffset(buf, off), intToI32(chunk)));
+                            if (n > 0) sent <- off + n
+                            else if (n == -2) {
+                                if (c_fiber_io_wait(0i32, fd, 1i32) != 0i32) failed <- true
+                            } else failed <- true
+                        },
+                    }
+                } else {
+                    let n = i32ToInt(c_tcp_write(fd, ptrOffset(buf, off), intToI32(chunk)));
+                    if (n <= 0) failed <- true
+                    else sent <- off + n
+                }
             };
             if (@failed) Err("tcp write failed")
             else Ok(())
@@ -235,6 +493,7 @@ pub def tcpWritePtr(stream: TcpStream, buf: Ptr, len: Int): Result Void String =
 
 pub def tcpWrite(stream: TcpStream, payload: String): Result Void String = match stream {
     TcpStream(fd) -> {
+        let inFiber = c_in_fiber() != 0i32;
         let total = strLen(payload);
         let sent = cell 0;
         let err = cell "";
@@ -244,9 +503,23 @@ pub def tcpWrite(stream: TcpStream, payload: String): Result Void String = match
                 err <- "invalid tcp write offset"
             } else {
                 let slice = if (off == 0) payload else strSlice(payload, off, total);
-                let n = i32ToInt(c_tcp_write_str(fd, slice, intToI32(total - off)));
-                if (n <= 0) err <- "tcp write failed"
-                else sent <- off + n
+                if (inFiber) {
+                    match fiberEnsureNetReg(fd, false) {
+                        Err(e) -> err <- e,
+                        Ok(()) -> {
+                            let n = i32ToInt(c_tcp_try_write_str(fd, slice, intToI32(total - off)));
+                            if (n > 0) sent <- off + n
+                            else if (n == -2) {
+                                let wrc = i32ToInt(c_fiber_io_wait(0i32, fd, 1i32));
+                                if (wrc != 0) err <- if (wrc == -6) "tcp write timed out" else "tcp write failed"
+                            } else err <- "tcp write failed"
+                        },
+                    }
+                } else {
+                    let n = i32ToInt(c_tcp_write_str(fd, slice, intToI32(total - off)));
+                    if (n <= 0) err <- "tcp write failed"
+                    else sent <- off + n
+                }
             }
         };
         if (strLen(@err) > 0) Err(@err)
@@ -256,24 +529,34 @@ pub def tcpWrite(stream: TcpStream, payload: String): Result Void String = match
 
 /// Set the socket read timeout (`SO_RCVTIMEO`) in milliseconds.
 /// Pass `ms <= 0` to clear the timeout (blocking reads wait indefinitely).
-/// Note: on Windows (Winsock2), once a blocking receive times out, the socket is
+/// Inside Fibers, configures the Fiber netpoller read deadline as well.
+/// Note: on Windows (Winsock2), once a blocking receive times out on an OS thread, the socket is
 /// left in an indeterminate state and callers should close and reconnect rather
 /// than reusing the stream.
 pub def tcpSetReadTimeout(stream: TcpStream, ms: Int): Result Void String = match stream {
-    TcpStream(fd) ->
-        if (c_tcp_set_read_timeout(fd, intToI32(ms)) == 0i32) Ok(())
-        else Err("failed to set tcp read timeout"),
+    TcpStream(fd) -> {
+        let rc = c_tcp_set_read_timeout(fd, intToI32(ms));
+        if (rc == 0i32) {
+            c_fiber_io_set_timeout(0i32, fd, 0i32, intToI32(ms));
+            Ok(())
+        } else Err("failed to set tcp read timeout")
+    },
 }
 
 /// Set the socket write timeout (`SO_SNDTIMEO`) in milliseconds.
 /// Pass `ms <= 0` to clear the timeout (blocking writes wait indefinitely).
-/// Note: on Windows (Winsock2), once a blocking send times out, the socket is
+/// Inside Fibers, configures the Fiber netpoller write deadline as well.
+/// Note: on Windows (Winsock2), once a blocking send times out on an OS thread, the socket is
 /// left in an indeterminate state and callers should close and reconnect rather
 /// than reusing the stream.
 pub def tcpSetWriteTimeout(stream: TcpStream, ms: Int): Result Void String = match stream {
-    TcpStream(fd) ->
-        if (c_tcp_set_write_timeout(fd, intToI32(ms)) == 0i32) Ok(())
-        else Err("failed to set tcp write timeout"),
+    TcpStream(fd) -> {
+        let rc = c_tcp_set_write_timeout(fd, intToI32(ms));
+        if (rc == 0i32) {
+            c_fiber_io_set_timeout(0i32, fd, 1i32, intToI32(ms));
+            Ok(())
+        } else Err("failed to set tcp write timeout")
+    },
 }
 
 /// Set `TCP_NODELAY` on a connected stream: pass `true` to disable Nagle's
