@@ -34489,9 +34489,57 @@ if ! printf '%s\n' "$T122_DOC" | grep -q "pub opaque data Poller"; then
 fi
 "$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 tests/sys_poll_test.sdr -o "$T122_DIR/sys_poll_test$EXE_EXT"
 "$SIDRA_BIN" --no-project -O2 -e tests/sys_poll_test.sdr -o "$T122_DIR/sys_poll_test.ll"
-"$PYTHON" - "$T122_DIR/sys_poll_test.ll" << 'PYEOF'
+cat > "$T122_DIR/with_foreign_escape_neg.sdr" << 'EOF'
+use sys.ffi.{foreignAlloc, withForeign}
+use std.str.intToStr
+
+data Wrap(Int, String)
+
+extern "gc_collect_major" def gcCollectMajor(): Void
+
+// 1. Returning a nested closure from withForeign: callback param must NOT be nocapture
+pub def returnNestedCls(fp: ForeignPtr, x: Int): Int -> Int =
+    withForeign(fp, (_) -> ((y: Int) -> x + y))
+
+// 2. Side-effect escape of captured local allocation inside withForeign
+pub def sideEffectCapture(fp: ForeignPtr, sink: Cell Wrap, n: Int): Int = {
+    let w = Wrap(n, "captured-" + intToStr(n));
+    withForeign(fp, (_) -> {
+        sink <- w;
+        n + 1
+    })
+}
+
+// 3. Same-name shadowing of withForeignPtr must NOT falsely assume builtin Borrowed
+pub def withForeignPtr(sink: Cell (Int -> Int), f: Int -> Int): Int = {
+    sink <- f;
+    f(1)
+}
+
+pub def shadowedWithForeign(sink: Cell (Int -> Int), k: Int): Int =
+    withForeignPtr(sink, (x: Int) -> x + k)
+
+def main(): Void = {
+    let fp = foreignAlloc(16);
+    let f = returnNestedCls(fp, 40);
+    let sinkW: Cell Wrap = cell Wrap(0, "");
+    let r1 = sideEffectCapture(fp, sinkW, 7);
+    let sinkF: Cell (Int -> Int) = cell ((x: Int) -> x);
+    let r2 = shadowedWithForeign(sinkF, 9);
+    gcCollectMajor();
+    let wv = match @sinkW { Wrap(a, s) -> a + strLen(s) };
+    let fv = (@sinkF)(10);
+    assert(f(2) == 42 && r1 == 8 && r2 == 10 && wv == 17 && fv == 19);
+    printLn("WITH_FOREIGN_NEG_OK")
+}
+EOF
+"$SIDRA_BIN" --no-project -O2 -c -e "$T122_DIR/with_foreign_escape_neg.sdr" -o "$T122_DIR/with_foreign_escape_neg.ll"
+"$SIDRA_BIN" --no-project --contracts=check --runtime "$SIDRA_RUNTIME" -O2 "$T122_DIR/with_foreign_escape_neg.sdr" -o "$T122_DIR/with_foreign_escape_neg$EXE_EXT"
+assert_eq "with_foreign_escape_neg_run" "WITH_FOREIGN_NEG_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T122_DIR/with_foreign_escape_neg$EXE_EXT")"
+"$PYTHON" - "$T122_DIR/sys_poll_test.ll" "$T122_DIR/with_foreign_escape_neg.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
+neg_ir = open(sys.argv[2], encoding="utf-8").read()
 for fn in ["sys.poll.pollWait", "sys.poll.pollEventAt"]:
     m = re.search(rf"define [^\n]*@{re.escape(fn)}\([^\n]*\n(.*?)\n\}}", ir, re.S)
     assert m, f"missing {fn} in LLVM IR"
@@ -34499,9 +34547,21 @@ for fn in ["sys.poll.pollWait", "sys.poll.pollEventAt"]:
     assert "tlab_alloc" not in body and "gc_alloc" not in body, (
         f"{fn} must not heap-allocate on hot path:\n{body}"
     )
+# Negative IR assertions for withForeign/withForeignPtr escape analysis soundness
+m_ret = re.search(r"define [^\n]*@returnNestedCls\([^\n]*\n(.*?)\n\}", neg_ir, re.S)
+assert m_ret, "missing returnNestedCls"
+assert "tlab_alloc" in m_ret.group(1) or "gc_alloc" in m_ret.group(1), "returnNestedCls must heap-allocate escaping closure"
+m_se = re.search(r"define [^\n]*@sideEffectCapture\([^\n]*\n(.*?)\n\}", neg_ir, re.S)
+assert m_se, "missing sideEffectCapture"
+assert "tlab_alloc" in m_se.group(1) or "gc_alloc" in m_se.group(1), "sideEffectCapture must heap-allocate captured Wrap"
+m_sh = re.search(r"define [^\n]*@shadowedWithForeign\([^\n]*\n(.*?)\n\}", neg_ir, re.S)
+assert m_sh, "missing shadowedWithForeign"
+assert "launder.invariant.group" not in m_sh.group(1), "shadowed withForeignPtr must NOT stack-promote escaping closure"
+m_wf = re.search(r'define [^\n]*@"?(?:\$root\.)?withForeignPtr"?\(([^\n]*)\)', neg_ir)
+assert m_wf and "nocapture" not in m_wf.group(1), f"shadowed withForeignPtr param must NOT be nocapture: {m_wf.group(1) if m_wf else None}"
 PYEOF
 assert_eq "sys_poll_all" "SYS_POLL_ALL_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_THREADS=4 "$T122_DIR/sys_poll_test$EXE_EXT")"
-echo "PASS [sys_poll_netpoller]: sys.io, sys.poll (Edge/Oneshot/Level/ModeSwitch/TokenGen/MultiClose/ZeroAlloc/STW-GC/64-conn Echo Reactor), and non-blocking sys.net verified"
+echo "PASS [sys_poll_netpoller]: sys.io, sys.poll (Edge/Oneshot/Level/ModeSwitch/TokenGen/MultiClose/DualOneshot/ZeroAlloc/EscapeNeg/CapBounds/STW-GC/64-conn Echo Reactor), and non-blocking sys.net verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

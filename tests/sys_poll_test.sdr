@@ -17,13 +17,14 @@ use sys.poll.{
     TriggerMode, Edge, Oneshot, Level,
     Interest, interestRead, interestWrite, interestReadWrite, interestWithMode,
     PollTimeout, BlockForever, NonBlocking, AfterMs,
-    PollEvent, PollEvents, pollEventsNew, pollEventsCap, pollEventAt, pollEventsForEach,
+    PollEvent, PollEvents, pollEventsMaxCap, pollEventsNew, pollEventsCap, pollEventAt, pollEventsForEach,
     pollerNew, pollerClose, withPoller, pollerWaker, wake,
     pollerRegister, pollerModify, pollerRemove, pollWait
 }
 use sys.net.{
     TcpListener, TcpStream, ShutdownWrite,
     tcpListen, tcpLocalPort, tcpCloseListener, tcpClose, tcpShutdown,
+    tcpAccept, tcpReadBytes, tcpSetReadTimeout,
     tcpSetNonBlocking, tcpListenerSetNonBlocking,
     tcpTryAccept, tcpTryReadBytes, tcpTryReadBytesAt, tcpTryWriteBytes, tcpTryWriteBytesAt,
     tcpConnectNonBlocking, tcpTakeError,
@@ -1010,6 +1011,349 @@ def testMultiThreadPollWaitClose(): Void = {
     }
 }
 
+def testDefaultSocketTryNeverBlocks(): Void = {
+    // 1. Default listener (WITHOUT tcpListenerSetNonBlocking) must return WouldBlock immediately on tcpTryAccept
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "default nb listen");
+    let port = tcpLocalPort(listener);
+    let t0 = monotonicMs();
+    assert(match tcpTryAccept(listener) { WouldBlock -> true, _ -> false });
+    assert(monotonicMs() - t0 < 500);
+
+    // Toggle non-blocking on then off: tcpTryAccept must STILL never block
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, true), "listener nb on");
+    assert(match tcpTryAccept(listener) { WouldBlock -> true, _ -> false });
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, false), "listener nb off");
+    let t1 = monotonicMs();
+    assert(match tcpTryAccept(listener) { WouldBlock -> true, _ -> false });
+    assert(monotonicMs() - t1 < 500);
+
+    // 2. Concurrent blocking tcpAccept while another thread toggles listener non-blocking mode
+    let entered = atomicNew(0);
+    let acceptTask = spawn(() -> {
+        atomicStore(entered, 1);
+        match tcpAccept(listener) {
+            Ok(s) -> {
+                let buf = bytesZeroed(4);
+                let _ = unwrapOk(tcpReadExactBytes(s, buf, 4), "acceptTask read");
+                let ok = bytesToString(buf) == "ping";
+                tcpClose(s);
+                ok
+            },
+            Err(_) -> false,
+        }
+    });
+    while (atomicLoad(entered) == 0) { sleepMs(1) };
+    sleepMs(20);
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, true), "toggle during accept on");
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, false), "toggle during accept off");
+    let c0 = unwrapOk(tcpConnect("127.0.0.1", port), "connect during accept");
+    let _ = unwrapOk(tcpWriteBytes(c0, bytesFromString("ping"), 4), "write ping");
+    assert(await(acceptTask));
+    tcpClose(c0);
+
+    // 3. Default blocking stream (WITHOUT tcpSetNonBlocking): tcpTryReadBytes & tcpTryWriteBytes never block
+    let c1 = unwrapOk(tcpConnect("127.0.0.1", port), "default stream connect");
+    let s1 = unwrapOk(tcpAccept(listener), "default stream accept");
+    let scratch = bytesZeroed(64);
+    let t2 = monotonicMs();
+    assert(match tcpTryReadBytes(s1, scratch, 64) { WouldBlock -> true, _ -> false });
+    assert(monotonicMs() - t2 < 500);
+
+    // Fill send buffer on default blocking stream via tcpTryWriteBytes -> must hit WouldBlock without blocking
+    let chunk = bytesZeroed(65536);
+    let hitWb = cell false;
+    let totalSent = cell 0;
+    let iters = cell 0;
+    let t3 = monotonicMs();
+    while (!@hitWb && @iters < 512) {
+        match tcpTryWriteBytes(c1, chunk, 65536) {
+            Ready(n) -> totalSent <- @totalSent + n,
+            WouldBlock -> hitWb <- true,
+            IoErr(e) -> panic("default stream tryWrite err: " + ioErrorToString(e)),
+        };
+        iters <- @iters + 1
+    };
+    assert(@hitWb);
+    assert(monotonicMs() - t3 < 2000);
+
+    // Drain everything from s1 so buffers are clean
+    let bigRecv = bytesZeroed(65536);
+    let gotBytes = cell 0;
+    let deadline = monotonicMs() + 5000;
+    while (@gotBytes < @totalSent && monotonicMs() < deadline) {
+        match tcpTryReadBytes(s1, bigRecv, 65536) {
+            Ready(n) -> gotBytes <- @gotBytes + n,
+            WouldBlock -> sleepMs(1),
+            IoErr(e) -> panic("default stream drain err: " + ioErrorToString(e)),
+        }
+    };
+    assert(@gotBytes == @totalSent);
+
+    // Toggle tcpSetNonBlocking on then off, then verify tcpTryReadBytes still returns WouldBlock
+    // AND blocking tcpReadBytes still honors tcpSetReadTimeout!
+    let _ = unwrapIo(tcpSetNonBlocking(s1, true), "stream nb on");
+    let _ = unwrapIo(tcpSetNonBlocking(s1, false), "stream nb off");
+    assert(match tcpTryReadBytes(s1, scratch, 64) { WouldBlock -> true, _ -> false });
+    let _ = unwrapOk(tcpSetReadTimeout(s1, 60), "setReadTimeout");
+    let t4 = monotonicMs();
+    match tcpReadBytes(s1, scratch, 64) {
+        Err(_) -> (),
+        Ok(_) -> panic("expected read timeout Err on quiet stream"),
+    };
+    let dt4 = monotonicMs() - t4;
+    assert(dt4 >= 30 && dt4 < 4000);
+
+    tcpClose(s1);
+    tcpClose(c1);
+    tcpCloseListener(listener)
+}
+
+def testDualPollerAndBidirectionalEdge(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "dual poller listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+    let scratch = bytesZeroed(64);
+
+    // 1. Two independent Pollers watching the same socket in Edge mode
+    let p1 = unwrapIo(pollerNew(), "dual p1");
+    let p2 = unwrapIo(pollerNew(), "dual p2");
+    let ev1 = pollEventsNew(8);
+    let ev2 = pollEventsNew(8);
+    let _ = unwrapIo(pollerRegister(p1, server, PollToken(301), interestRead()), "dual reg p1");
+    let _ = unwrapIo(pollerRegister(p2, server, PollToken(302), interestRead()), "dual reg p2");
+
+    writeAllNonBlocking(client, bytesFromString("dual1"));
+    let n1 = unwrapIo(pollWait(p1, ev1, AfterMs(2000)), "dual wait p1 #1");
+    let n2 = unwrapIo(pollWait(p2, ev2, AfterMs(2000)), "dual wait p2 #1");
+    assert(n1 == 1 && pollEventAt(ev1, 0).token == PollToken(301) && pollEventAt(ev1, 0).readable);
+    assert(n2 == 1 && pollEventAt(ev2, 0).token == PollToken(302) && pollEventAt(ev2, 0).readable);
+
+    let d1 = bytesToString(readExactNonBlocking(server, 5, scratch));
+    assert(d1 == "dual1");
+    let _ = drainToWouldBlock(server, scratch);
+
+    // Remove & close p2: MUST NOT clobber p1's edge wakeup subscription!
+    let _ = unwrapIo(pollerRemove(p2, server), "dual remove p2");
+    pollerClose(p2);
+
+    writeAllNonBlocking(client, bytesFromString("dual2"));
+    let n3 = unwrapIo(pollWait(p1, ev1, AfterMs(2000)), "dual wait p1 #2");
+    assert(n3 == 1 && pollEventAt(ev1, 0).token == PollToken(301) && pollEventAt(ev1, 0).readable);
+    let d2 = bytesToString(readExactNonBlocking(server, 5, scratch));
+    assert(d2 == "dual2");
+    let _ = drainToWouldBlock(server, scratch);
+
+    // 2. Bidirectional Edge (Read+Write) + concurrent WouldBlock unlatching (Dekker race regression)
+    let _ = unwrapIo(pollerModify(p1, server, PollToken(303), interestReadWrite()), "bidir mod rw");
+    let round = cell 0;
+    while (@round < 20) {
+        let r = @round;
+        writeAllNonBlocking(client, bytesFromString("b"));
+        let gotRead = cell false;
+        let dl = monotonicMs() + 2000;
+        while (!@gotRead && monotonicMs() < dl) {
+            let k = unwrapIo(pollWait(p1, ev1, AfterMs(200)), "bidir initial wait");
+            let i = cell 0;
+            while (@i < k) {
+                if (pollEventAt(ev1, @i).readable) gotRead <- true else ();
+                i <- @i + 1
+            }
+        };
+        assert(@gotRead);
+
+        // Spawn waiter that enters BlockForever/AfterMs(3000) while main concurrently drains to WouldBlock
+        // and sends the next byte — verifies Dekker ordering + WRITE never swallowing READ WouldBlock.
+        let waiter = spawn(() -> {
+            let wev = pollEventsNew(8);
+            let sawR = cell false;
+            let wdl = monotonicMs() + 3000;
+            while (!@sawR && monotonicMs() < wdl) {
+                let wn = unwrapIo(pollWait(p1, wev, AfterMs(500)), "bidir race wait");
+                let j = cell 0;
+                while (@j < wn) {
+                    if (pollEventAt(wev, @j).readable) sawR <- true else ();
+                    j <- @j + 1
+                }
+            };
+            @sawR
+        });
+
+        let g1 = bytesToString(readExactNonBlocking(server, 1, scratch));
+        assert(g1 == "b");
+        let _ = drainToWouldBlock(server, scratch);
+        writeAllNonBlocking(client, bytesFromString("n"));
+        assert(await(waiter));
+        let g2 = bytesToString(readExactNonBlocking(server, 1, scratch));
+        assert(g2 == "n");
+        let _ = drainToWouldBlock(server, scratch);
+        round <- r + 1
+    };
+
+    let _ = unwrapIo(pollerRemove(p1, server), "dual remove p1");
+    pollerClose(p1);
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testConcurrentDualOneshotSingleDelivery(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "oneshot conc listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+    let scratch = bytesZeroed(64);
+    let p = unwrapIo(pollerNew(), "oneshot conc pollerNew");
+    let _ = unwrapIo(pollerRegister(p, server, PollToken(600), interestWithMode(interestReadWrite(), Oneshot)), "oneshot conc reg");
+    // Consume initial registration
+    let initEv = pollEventsNew(4);
+    let _ = unwrapIo(pollWait(p, initEv, AfterMs(2000)), "oneshot conc init wait");
+
+    // 40 rounds: both READ and WRITE are simultaneously ready, and TWO concurrent waiters
+    // each use a capacity-1 PollEvents buffer. Total deliveries per generation MUST be EXACTLY 1!
+    let round = cell 0;
+    while (@round < 40) {
+        let r = @round;
+        let tok = PollToken(7000 + r);
+        writeAllNonBlocking(client, bytesFromString("q"));
+        // Wait briefly so loopback byte is in server's recvbuf (both READ and WRITE ready together)
+        sleepMs(1);
+        let _ = unwrapIo(pollerModify(p, server, tok, interestWithMode(interestReadWrite(), Oneshot)), "oneshot conc mod");
+
+        let w1 = spawn(() -> {
+            let e1 = pollEventsNew(1);
+            let n = unwrapIo(pollWait(p, e1, AfterMs(40)), "oneshot conc w1");
+            if (n > 0) assert(pollEventAt(e1, 0).token == tok) else ();
+            n
+        });
+        let w2 = spawn(() -> {
+            let e2 = pollEventsNew(1);
+            let n = unwrapIo(pollWait(p, e2, AfterMs(40)), "oneshot conc w2");
+            if (n > 0) assert(pollEventAt(e2, 0).token == tok) else ();
+            n
+        });
+        let totalDelivered = await(w1) + await(w2);
+        assert(totalDelivered == 1);
+
+        let g = bytesToString(readExactNonBlocking(server, 1, scratch));
+        assert(g == "q");
+        let _ = drainToWouldBlock(server, scratch);
+        round <- r + 1
+    };
+
+    let _ = unwrapIo(pollerRemove(p, server), "oneshot conc rem");
+    pollerClose(p);
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testDuplicateRegisterAndModifyFailure(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "dup mod listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+    let scratch = bytesZeroed(64);
+
+    let _ = unwrapIo(withPoller((p) -> {
+        let evs = pollEventsNew(8);
+        pollerRegister(p, server, PollToken(801), interestRead())?;
+
+        // Duplicate register on active source must fail with IoInvalidArg across all platforms
+        match pollerRegister(p, server, PollToken(802), interestRead()) {
+            Err(IoInvalidArg) -> (),
+            Ok(()) -> panic("expected Err(IoInvalidArg) on duplicate pollerRegister"),
+            Err(e) -> panic("expected IoInvalidArg on duplicate pollerRegister, got: " + ioErrorToString(e)),
+        };
+
+        // Invalid modify (empty interest) must fail and preserve original PollToken(801) registration
+        let emptyInt = Interest { read: false, write: false, mode: Level };
+        match pollerModify(p, server, PollToken(803), emptyInt) {
+            Err(IoInvalidArg) -> (),
+            _ -> panic("expected Err(IoInvalidArg) on empty-interest pollerModify"),
+        };
+        writeAllNonBlocking(client, bytesFromString("still_alive"));
+        let n1 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n1 == 1 && pollEventAt(evs, 0).token == PollToken(801) && pollEventAt(evs, 0).readable);
+        let got = bytesToString(readExactNonBlocking(server, 11, scratch));
+        assert(got == "still_alive");
+        let _ = drainToWouldBlock(server, scratch);
+
+        // Close server without pollerRemove, then attempt pollerModify -> must fail cleanly (no zombie)
+        tcpClose(server);
+        match pollerModify(p, server, PollToken(804), interestRead()) {
+            Err(_) -> (),
+            Ok(()) -> panic("expected Err on pollerModify of closed stream"),
+        };
+        Ok(())
+    }), "dup and mod failure");
+
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testClosePriorityWithReadyIoAndWaker(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "close prio listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+
+    // 1. Ready Level I/O + Waker + pollerClose: every waiter observing close MUST get Err(IoClosed)
+    writeAllNonBlocking(client, bytesFromString("always_ready"));
+    let round = cell 0;
+    while (@round < 5) {
+        let p = unwrapIo(pollerNew(), "close prio pollerNew");
+        let w = pollerWaker(p);
+        let _ = unwrapIo(pollerRegister(p, server, PollToken(901), interestWithMode(interestRead(), Level)), "close prio reg");
+
+        let entered = atomicNew(0);
+        let spawnLoopWaiter = () -> spawn(() -> {
+            let evs = pollEventsNew(8);
+            let _ = atomicAdd(entered, 1);
+            let done = cell false;
+            let dl = monotonicMs() + 4000;
+            while (!@done && monotonicMs() < dl) {
+                match pollWait(p, evs, BlockForever) {
+                    Err(IoClosed) -> done <- true,
+                    Ok(_) -> (),
+                    Err(e) -> panic("unexpected err in close prio waiter: " + ioErrorToString(e)),
+                }
+            };
+            if (@done) 1 else 0
+        });
+
+        let t0 = spawnLoopWaiter();
+        let t1 = spawnLoopWaiter();
+        let t2 = spawnLoopWaiter();
+        while (atomicLoad(entered) < 3) { sleepMs(1) };
+        sleepMs(10);
+        let _ = wake(w);
+        pollerClose(p);
+        assert(await(t0) + await(t1) + await(t2) == 3);
+        round <- @round + 1
+    };
+
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testPollEventsCapacityBounds(): Void = {
+    let maxCap = pollEventsMaxCap();
+    assert(maxCap == 65536);
+    assert(pollEventsCap(pollEventsNew(0)) == 1);
+    assert(pollEventsCap(pollEventsNew(-999)) == 1);
+    assert(pollEventsCap(pollEventsNew(1)) == 1);
+    assert(pollEventsCap(pollEventsNew(32)) == 32);
+    assert(pollEventsCap(pollEventsNew(maxCap)) == maxCap);
+    assert(pollEventsCap(pollEventsNew(maxCap + 123)) == maxCap);
+    // Overflow-guard: Int64 max must clamp cleanly to maxCap with matching backing allocation
+    let huge = pollEventsNew(9223372036854775807);
+    assert(pollEventsCap(huge) == maxCap);
+    let _ = unwrapIo(withPoller((p) -> {
+        let n = pollWait(p, huge, NonBlocking)?;
+        assert(n == 0);
+        Ok(())
+    }), "huge PollEvents wait");
+    ()
+}
+
 def main(): Void = {
     testSysIoAdts();
     testTimeoutsAndWaker();
@@ -1018,6 +1362,12 @@ def main(): Void = {
     testReregisterTokenIsolation();
     testModifyTriggerModeTransitions();
     testMultiThreadPollWaitClose();
+    testDefaultSocketTryNeverBlocks();
+    testDualPollerAndBidirectionalEdge();
+    testConcurrentDualOneshotSingleDelivery();
+    testDuplicateRegisterAndModifyFailure();
+    testClosePriorityWithReadyIoAndWaker();
+    testPollEventsCapacityBounds();
     testMulticoreStwGcDuringPollWait();
     testEdgeEchoReactorStress(64);
     printLn("SYS_POLL_ALL_OK")
