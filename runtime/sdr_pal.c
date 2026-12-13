@@ -1217,6 +1217,9 @@ static SDR_NO_SANITIZE_STACK void sdr_fiber_entry_c(sdr_fiber_ctx_t *ctx)
 
 #if defined(__aarch64__)
 
+/* AArch64 AAPCS64 fiber context switch: saves/restores SP, callee-saved GPRs x19..x30,
+ * and callee-saved SIMD/FP registers d8..d15. Fibers inherit the OS worker's default
+ * IEEE-754 FPCR rounding/control environment (per-fiber FPCR mutation is not isolated). */
 __asm__(
     ".text\n\t"
     ".globl " SDR_ASM_SYM(sdr_fiber_switch_raw) "\n\t"
@@ -1502,4 +1505,53 @@ int32_t sdr_fiber_ctx_gc_reg_words(void)
 #else
     return 0;
 #endif
+}
+
+/* ---- Non-Inlinable TLS Accessors Across Fiber Migration Points ----
+ * Kept in this separate C translation unit (compiled without LTO) with `noinline`
+ * so LLVM optimizing `runtime.ll` cannot hoist `TPIDR_EL0` / `%fs:0` / `%gs:0` or
+ * cached worker/thread TLS addresses across `sdr_fiber_switch` suspension loops. */
+extern _Thread_local void *__sdr_gc_tls_ginit_active;
+static _Thread_local void *_sdr_tls_fiber_worker = NULL;
+static _Thread_local void *_sdr_tls_current_fiber = NULL;
+
+__attribute__((noinline)) void *sdr_os_tls_get_thread(void)
+{
+    void *v = __sdr_tls_thread;
+    __asm__ volatile("" : "+r"(v) : : "memory");
+    return v;
+}
+
+__attribute__((noinline)) void *sdr_os_tls_get_fiber_worker(void)
+{
+    void *v = _sdr_tls_fiber_worker;
+    __asm__ volatile("" : "+r"(v) : : "memory");
+    return v;
+}
+
+__attribute__((noinline)) void sdr_os_tls_set_fiber_worker(void *w)
+{
+    _sdr_tls_fiber_worker = w;
+    __asm__ volatile("" : : "r"(w) : "memory");
+}
+
+__attribute__((noinline)) void *sdr_os_tls_get_current_fiber(void)
+{
+    void *v = _sdr_tls_current_fiber;
+    __asm__ volatile("" : "+r"(v) : : "memory");
+    return v;
+}
+
+__attribute__((noinline)) void sdr_os_tls_set_current_fiber(void *f)
+{
+    _sdr_tls_current_fiber = f;
+    __asm__ volatile("" : : "r"(f) : "memory");
+}
+
+__attribute__((noinline)) void *sdr_os_tls_swap_ginit_active(void *next)
+{
+    void *prev = __sdr_gc_tls_ginit_active;
+    __sdr_gc_tls_ginit_active = next;
+    __asm__ volatile("" : "+r"(prev) : "r"(next) : "memory");
+    return prev;
 }

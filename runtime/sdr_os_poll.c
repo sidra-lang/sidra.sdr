@@ -2917,7 +2917,7 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
 
 /* ---- On-demand Fiber Runtime Netpoller Binding (shared POSIX + Win32) ---- */
 
-extern void sdr_fiber_netpoll_bind_ops(
+extern int32_t sdr_fiber_netpoll_bind_ops(
     int64_t (*create_fn)(void),
     void (*close_fn)(int64_t),
     int32_t (*wake_fn)(int64_t),
@@ -2931,7 +2931,7 @@ static int32_t _sdr_poll_fiber_bound = 0;
 void sdr_poll_fiber_ensure(void)
 {
     if (__atomic_load_n(&_sdr_poll_fiber_bound, __ATOMIC_ACQUIRE) != 0) return;
-    sdr_fiber_netpoll_bind_ops(
+    int32_t ok = sdr_fiber_netpoll_bind_ops(
         sdr_poll_create,
         sdr_poll_close,
         sdr_poll_wake,
@@ -2939,5 +2939,7 @@ void sdr_poll_fiber_ensure(void)
         sdr_poll_modify,
         sdr_poll_remove,
         sdr_poll_wait);
-    __atomic_store_n(&_sdr_poll_fiber_bound, 1, __ATOMIC_RELEASE);
+    if (ok != 0) {
+        __atomic_store_n(&_sdr_poll_fiber_bound, 1, __ATOMIC_RELEASE);
+    }
 }

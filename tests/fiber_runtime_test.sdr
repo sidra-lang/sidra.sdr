@@ -9,21 +9,25 @@ use std.bytes.{Bytes, bytesZeroed, bytesLen, bytesGet, bytesSet, bytesFromString
 use std.conc.{
     Task, Fiber, spawn, await, waitAny,
     fiberSpawn, fiberAwait, fiberIsReady, fiberWaitAll, fiberToTask, fiberYield, isInFiber,
-    AtomicInt, atomicNew, atomicLoad, atomicAdd,
+    AtomicInt, atomicNew, atomicLoad, atomicStore, atomicAdd,
     MVar, mvarEmpty, mvarPut, mvarTake, mvarRead,
     Chan, chanNew, chanUnbounded, chanSend, chanRecv, chanClose
 }
-use sys.time.{monotonicMs, sleepMs}
+use sys.time.{monotonicMs, monotonicNanos, sleepMs}
+use sys.ffi.fnPtrTyped
 use sys.net.{
-    TcpListener, TcpStream, ShutdownWrite,
+    TcpListener, TcpStream, ShutdownRead, ShutdownWrite,
     tcpListen, tcpLocalPort, tcpAccept, tcpCloseListener,
     tcpConnect, tcpClose, tcpReadBytes, tcpPeekBytes, tcpReadExactBytes,
-    tcpWriteBytes, tcpSetReadTimeout, tcpShutdown
+    tcpWriteBytes, tcpSetReadTimeout, tcpSetWriteTimeout, tcpShutdown,
+    tcpSetNonBlocking, tcpListenerSetNonBlocking
 }
 
 extern "gc_collect_major" def gcCollectMajor(): Void
 extern noalloc "sdr_fiber_worker_count" def rtFiberWorkerCount(): Int32
 extern noalloc "sdr_fiber_steal_count" def rtFiberStealCount(): Int
+extern noalloc "sdr_fiber_current_worker_id" def rtFiberWorkerId(): Int32
+extern ptr def invokeCallback(fn: CFnPtr (Int -> Int), x: Int): Int
 
 def fail(msg: String): Void = panic("fiber_runtime_test FAIL: " + msg)
 
@@ -64,20 +68,30 @@ def deepYieldRec(depth: Int, fAcc: Float, label: String): (Int, Float, String) =
 
 def testBasicAndRegs(): Void = {
     assertTrue(!isInFiber(), "main thread must not report isInFiber()");
+    // Derive runtime non-constant seed so LLVM cannot constant-fold callee-saved FP/GPR values
+    let dynSeed = (monotonicNanos() & 7) + 1;
     let f1 = fiberSpawn(() -> {
         assertTrue(isInFiber(), "fiber must report isInFiber()");
-        let x0 = 1.5;
-        let x1 = 2.25;
-        let x2 = 3.75;
-        let x3 = 4.5;
-        let x4 = 5.125;
-        let x5 = 6.25;
-        let x6 = 7.5;
-        let x7 = 8.75;
+        let base = intToFloat(dynSeed) * 0.25;
+        let x0 = 1.5 + base;
+        let x1 = 2.25 + base * 2.0;
+        let x2 = 3.75 + base * 3.0;
+        let x3 = 4.5 + base * 4.0;
+        let x4 = 5.125 + base * 5.0;
+        let x5 = 6.25 + base * 6.0;
+        let x6 = 7.5 + base * 7.0;
+        let x7 = 8.75 + base * 8.0;
+        let g0 = dynSeed * 11 + 3;
+        let g1 = dynSeed * 13 + 5;
+        let g2 = dynSeed * 17 + 7;
+        let g3 = dynSeed * 19 + 11;
         fiberYield();
-        let (d, fsum, lbl) = deepYieldRec(48, x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7, "ok-fp");
+        let sum0 = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+        let (d, fsum, lbl) = deepYieldRec(48, sum0, "ok-fp-" + intToStr(dynSeed));
         fiberYield();
-        let ok = d == 48 && fsum > 39.0 && lbl == "ok-fp";
+        let gSum = g0 + g1 + g2 + g3;
+        let expG = dynSeed * 60 + 26;
+        let ok = d == 48 && fsum > sum0 && gSum == expG && lbl == "ok-fp-" + intToStr(dynSeed);
         if (ok) 42 else -1
     });
     assertTrue(fiberAwait(f1) == 42, "basic fiber FP & recursion check");
@@ -130,28 +144,125 @@ def testManyFibersAndStealing(): Void = {
     let workers = i32ToInt(rtFiberWorkerCount());
     assertTrue(workers >= 1, "fiber scheduler must have >= 1 worker");
     if (workers >= 2) {
-        // Trigger a burst from inside a single fiber to exercise work-stealing across workers
+        // Deterministic work-stealing proof: parent fiber occupies its own worker while
+        // 32 local children (< local deque cap) sit in its deque, so another OS worker
+        // MUST steal at least one child before the parent yields or awaits.
+        let stealsBefore = rtFiberStealCount();
+        let stolenStarted = atomicNew(0);
+        let otherWorkerHits = atomicNew(0);
         let burstSum = fiberAwait(fiberSpawn(() -> {
+            let parentW = i32ToInt(rtFiberWorkerId());
             let fs = cell Nil;
             let k = cell 0;
-            while (@k < 128) {
+            while (@k < 32) {
                 let idx = @k;
                 fs <- Cons(fiberSpawn(() -> {
+                    let cw = i32ToInt(rtFiberWorkerId());
+                    if (cw != parentW) {
+                        let _ = atomicAdd(otherWorkerHits, 1);
+                        ()
+                    };
+                    let _ = atomicAdd(stolenStarted, 1);
                     let s = cell 0;
                     let r = cell 0;
                     while (@r < 200) {
                         s <- @s + (idx ^ @r);
+                        if (@r == 100) fiberYield();
                         r <- @r + 1
                     };
                     @s
                 }), @fs);
                 k <- idx + 1
             };
+            let stealDeadline = monotonicMs() + 3000;
+            while (atomicLoad(stolenStarted) == 0 && monotonicMs() < stealDeadline) {
+                ()
+            };
             listLen(fiberWaitAll(@fs))
         }));
-        assertTrue(burstSum == 128, "work-stealing burst must complete all 128 fibers");
-        let _ = rtFiberStealCount();
-        ()
+        assertTrue(burstSum == 32, "work-stealing burst must complete all 32 fibers");
+        assertTrue(
+            atomicLoad(stolenStarted) > 0 && atomicLoad(otherWorkerHits) > 0 && rtFiberStealCount() > stealsBefore,
+            "multi-worker burst must observe work stealing onto another OS worker"
+        );
+
+        // Deterministic single-fiber cross-worker migration + post-migration repark proof:
+        // force the same fiber to park on worker w0, hold w0 occupied with a local blocker
+        // while waking the fiber from the main OS thread, verify w1 != w0, then repark it
+        // again under evacuating GC to stress TLS re-fetch after migration.
+        let migratedCnt = atomicNew(0);
+        let attempt = cell 0;
+        while (@attempt < 8 && atomicLoad(migratedCnt) == 0) {
+            let mv0: MVar Int = mvarEmpty();
+            let mv1: MVar Int = mvarEmpty();
+            let blockerReady = atomicNew(0);
+            let blockerDone = atomicNew(0);
+            let takerDone = atomicNew(0);
+            let holder = fiberSpawn(() -> {
+                let w0 = i32ToInt(rtFiberWorkerId());
+                let blk = fiberSpawn(() -> {
+                    if (i32ToInt(rtFiberWorkerId()) == w0) {
+                        atomicStore(blockerReady, 1);
+                        let blkDeadline = monotonicMs() + 2000;
+                        while (atomicLoad(takerDone) == 0 && monotonicMs() < blkDeadline) {
+                            ()
+                        }
+                    };
+                    atomicStore(blockerDone, 1);
+                    0
+                });
+                let v0 = mvarTake(mv0);
+                let w1 = i32ToInt(rtFiberWorkerId());
+                if (w1 != w0) {
+                    let _ = atomicAdd(migratedCnt, 1);
+                    ()
+                };
+                atomicStore(takerDone, 1);
+                // Immediately exercise another park/resume + GC after migration
+                let v1 = mvarTake(mv1);
+                fiberYield();
+                gcCollectMajor();
+                let _ = fiberAwait(blk);
+                v0 + v1
+            });
+            let waitBlk = monotonicMs() + 100;
+            while (atomicLoad(blockerReady) == 0 && atomicLoad(blockerDone) == 0 && monotonicMs() < waitBlk) {
+                sleepMs(1)
+            };
+            mvarPut(mv0, 20);
+            mvarPut(mv1, 22);
+            let sum = fiberAwait(holder);
+            assertTrue(sum == 42, "migrated fiber must preserve MVar values across reparks");
+            attempt <- @attempt + 1
+        };
+        assertTrue(atomicLoad(migratedCnt) > 0, "multi-worker run must observe single-fiber cross-worker migration");
+
+        // Migrated losing MVar takers & Chan waiters reparking across workers under evacuating GC
+        let mv: MVar Int = mvarEmpty();
+        let ch: Chan Int = chanNew(1);
+        let reparkDone = atomicNew(0);
+        let takers = cell Nil;
+        let ti = cell 0;
+        while (@ti < 16) {
+            takers <- Cons(fiberSpawn(() -> {
+                let v = mvarTake(mv);
+                let c = match chanRecv(ch) { Some(x) -> x, None -> -1 };
+                let _ = atomicAdd(reparkDone, 1);
+                v + c
+            }), @takers);
+            ti <- @ti + 1
+        };
+        sleepMs(10);
+        let pi = cell 0;
+        while (@pi < 16) {
+            mvarPut(mv, @pi + 1);
+            let _ = chanSend(ch, (@pi + 1) * 10);
+            if (@pi % 4 == 0) gcCollectMajor();
+            sleepMs(2);
+            pi <- @pi + 1
+        };
+        let tRes = fiberWaitAll(@takers);
+        assertTrue(listLen(tRes) == 16 && atomicLoad(reparkDone) == 16, "migrated MVar/Chan repark stress")
     }
 }
 
@@ -183,21 +294,21 @@ def testFiberTimers(): Void = {
     let fLate = fiberSpawn(() -> {
         let _ = atomicAdd(readyCnt, 1);
         let _ = mvarRead(startGate);
-        sleepMs(240);
+        sleepMs(400);
         let _ = chanSend(orderCh, 3);
         ()
     });
     let fEarly = fiberSpawn(() -> {
         let _ = atomicAdd(readyCnt, 1);
         let _ = mvarRead(startGate);
-        sleepMs(20);
+        sleepMs(10);
         let _ = chanSend(orderCh, 1);
         ()
     });
     let fMid = fiberSpawn(() -> {
         let _ = atomicAdd(readyCnt, 1);
         let _ = mvarRead(startGate);
-        sleepMs(120);
+        sleepMs(200);
         let _ = chanSend(orderCh, 2);
         ()
     });
@@ -550,6 +661,214 @@ def testEvacGcParkedFibers(): Void = {
     assertTrue(listLen(results) == nFibs, "all 96 GC stress fibers must succeed")
 }
 
+// 7. Regression: fiberYield fairness & Fiber-aware waitAny (untimed, timed, count > 1, duplicates)
+def testYieldFairnessAndFiberWaitAny(): Void = {
+    let ok = fiberAwait(fiberSpawn(() -> {
+        // 7a. Parent yielding in a tight loop MUST let spawned local child finish (even on 1 worker!)
+        let child = fiberSpawn(() -> 42);
+        let yields = cell 0;
+        while (!fiberIsReady(child) && @yields < 500) {
+            fiberYield();
+            yields <- @yields + 1
+        };
+        assertTrue(fiberIsReady(child) && @yields < 100, "fiberYield starved local child: yields=" + intToStr(@yields));
+        let v1 = fiberAwait(child);
+
+        // 7b. Untimed waitAny inside a Fiber (must park cooperatively, never deadlock 1 worker)
+        let c2 = fiberSpawn(() -> { fiberYield(); 15 });
+        let (rd2, _) = waitAny([fiberToTask(c2)], 1, -1);
+        assertTrue(listLen(rd2) == 1, "untimed waitAny inside fiber must observe child");
+
+        // 7c. count > 1 inside a Fiber
+        let g1 = mvarEmpty();
+        let g2 = mvarEmpty();
+        let fA = fiberSpawn(() -> mvarTake(g1));
+        let fB = fiberSpawn(() -> mvarTake(g2));
+        let fC = fiberSpawn(() -> { sleepMs(10); mvarPut(g1, 1); mvarPut(g2, 2); 3 });
+        let (rdMulti, _) = waitAny([fiberToTask(fA), fiberToTask(fB), fiberToTask(fC)], 2, 2000);
+        assertTrue(listLen(rdMulti) >= 2, "waitAny count=2 inside fiber must return >= 2 ready");
+        let _ = fiberAwait(fA);
+        let _ = fiberAwait(fB);
+        let _ = fiberAwait(fC);
+
+        // 7d. Duplicate task handles in waitAny inside a Fiber + timed timeout race
+        let gateDup = mvarEmpty();
+        let fDup = fiberSpawn(() -> mvarTake(gateDup));
+        let tDup = fiberToTask(fDup);
+        let (rdTo, _) = waitAny([tDup, tDup], 2, 25);
+        assertTrue(listLen(rdTo) == 0, "timed waitAny on parked duplicate handles must time out with 0 ready");
+        let _ = fiberSpawn(() -> { sleepMs(10); mvarPut(gateDup, 77); () });
+        let (rdDup, _) = waitAny([tDup, tDup], 2, 2000);
+        assertTrue(listLen(rdDup) == 2, "waitAny on duplicate handles [t, t] count=2 must return 2 ready");
+        v1 + fiberAwait(c2) + fiberAwait(fDup)
+    }));
+    assertTrue(ok == 134, "testYieldFairnessAndFiberWaitAny mismatch: " + intToStr(ok))
+}
+
+// 8. Regression: Explicit nonblocking mode, concurrent same-direction deadlines,
+//    local half-shutdown, close-vs-register race, and timer-cancel-vs-readiness storm
+def testNonBlockingDeadlinesShutdownAndCloseRaces(): Void = {
+    // 8a. Explicit logical nonblocking mode parity (OS thread vs Fiber)
+    let l = match tcpListen("127.0.0.1", 0) { Ok(x) -> x, Err(e) -> { fail("8a listen: " + e); panic("u") } };
+    let port = tcpLocalPort(l);
+    let c = match tcpConnect("127.0.0.1", port) { Ok(x) -> x, Err(e) -> { fail("8a connect: " + e); panic("u") } };
+    let s = match tcpAccept(l) { Ok(x) -> x, Err(e) -> { fail("8a accept: " + e); panic("u") } };
+    assertTrue(match tcpListenerSetNonBlocking(l, true) { Ok(()) -> true, Err(_) -> false }, "enable NB listener");
+    let osNbErr = match tcpAccept(l) { Ok(x) -> { tcpClose(x); false }, Err(_) -> true };
+    assertTrue(osNbErr, "OS accept on empty NB listener must error immediately");
+    let fibNbAccept = fiberSpawn(() -> match tcpAccept(l) { Ok(x) -> { tcpClose(x); false }, Err(_) -> true });
+    assertTrue(fiberAwait(fibNbAccept), "Fiber accept on empty NB listener must return immediate error");
+    // Re-disable NB on listener and verify Fiber accept returns a default logical-blocking stream
+    assertTrue(match tcpListenerSetNonBlocking(l, false) { Ok(()) -> true, Err(_) -> false }, "disable NB listener");
+    let c2F = fiberSpawn(() -> match tcpConnect("127.0.0.1", port) { Ok(x) -> x, Err(_) -> panic("c2") });
+    let s2 = fiberAwait(fiberSpawn(() -> match tcpAccept(l) { Ok(x) -> x, Err(_) -> panic("s2") }));
+    let c2 = fiberAwait(c2F);
+    assertTrue(match tcpSetNonBlocking(s2, true) { Ok(()) -> true, Err(_) -> false }, "enable NB stream");
+    let fibNbRead = fiberAwait(fiberSpawn(() -> {
+        let b = bytesZeroed(8);
+        match tcpReadBytes(s2, b, 8) { Ok(_) -> false, Err(_) -> true }
+    }));
+    assertTrue(fibNbRead, "Fiber read on empty NB stream must return immediate error");
+    tcpClose(s2);
+    tcpClose(c2);
+    tcpCloseListener(l);
+
+    // 8b. Concurrent same-direction readers with independent finite deadline (deadline.sdr scenario)
+    assertTrue(match tcpSetReadTimeout(s, 0) { Ok(()) -> true, Err(_) -> false }, "clear s timeout");
+    let r1Started = atomicNew(0);
+    let r1 = fiberSpawn(() -> {
+        let b = bytesZeroed(8);
+        let _ = atomicAdd(r1Started, 1);
+        match tcpReadBytes(s, b, 8) { Ok(n) -> n, Err(_) -> -1 }
+    });
+    while (atomicLoad(r1Started) < 1) { sleepMs(1) };
+    sleepMs(20);
+    assertTrue(match tcpSetReadTimeout(s, 40) { Ok(()) -> true, Err(_) -> false }, "set 40ms s timeout");
+    let r2 = fiberSpawn(() -> {
+        let b = bytesZeroed(8);
+        let t0 = monotonicMs();
+        let res = tcpReadBytes(s, b, 8);
+        let dt = monotonicMs() - t0;
+        match res {
+            Err(_) -> dt >= 15 && dt < 1500,
+            Ok(_) -> false,
+        }
+    });
+    assertTrue(fiberAwait(r2), "second concurrent reader with 40ms timeout must time out independently of first reader");
+    assertTrue(!fiberIsReady(r1), "first reader without timeout must remain parked until data or close");
+    // Local half-shutdown ShutdownRead must wake parked r1 without closing
+    assertTrue(match tcpShutdown(c, ShutdownWrite) { Ok(()) -> true, Err(_) -> false }, "peer ShutdownWrite");
+    assertTrue(fiberAwait(r1) == 0, "peer FIN must wake parked r1 with EOF (0)");
+    tcpClose(s);
+    tcpClose(c);
+
+    // 8c. Local ShutdownRead waking parked reader + close-vs-first-registration race storm
+    let lShut = match tcpListen("127.0.0.1", 0) { Ok(x) -> x, Err(_) -> panic("lShut") };
+    let cShut = match tcpConnect("127.0.0.1", tcpLocalPort(lShut)) { Ok(x) -> x, Err(_) -> panic("cShut") };
+    let sShut = match tcpAccept(lShut) { Ok(x) -> x, Err(_) -> panic("sShut") };
+    let rdParked = fiberSpawn(() -> {
+        let b = bytesZeroed(16);
+        match tcpReadBytes(sShut, b, 16) { Ok(0) -> true, Err(_) -> true, Ok(_) -> false }
+    });
+    sleepMs(15);
+    let _ = tcpShutdown(sShut, ShutdownRead);
+    assertTrue(fiberAwait(rdParked), "local ShutdownRead must wake parked fiber reader");
+    tcpClose(sShut);
+    tcpClose(cShut);
+    tcpCloseListener(lShut);
+
+    let raceIter = cell 0;
+    while (@raceIter < 24) {
+        let rl = match tcpListen("127.0.0.1", 0) { Ok(x) -> x, Err(_) -> panic("rl") };
+        let af = fiberSpawn(() -> match tcpAccept(rl) { Ok(x) -> { tcpClose(x); 1 }, Err(_) -> 0 });
+        let cf = fiberSpawn(() -> { tcpCloseListener(rl); 0 });
+        let _ = fiberAwait(cf);
+        let _ = fiberAwait(af);
+        raceIter <- @raceIter + 1
+    };
+
+    // 8d. Timer cancellation vs I/O readiness + immediate repark/exit storm under moving GC
+    let lt = match tcpListen("127.0.0.1", 0) { Ok(x) -> x, Err(_) -> panic("lt") };
+    let pt = tcpLocalPort(lt);
+    let ct = match tcpConnect("127.0.0.1", pt) { Ok(x) -> x, Err(_) -> panic("ct") };
+    let st = match tcpAccept(lt) { Ok(x) -> x, Err(_) -> panic("st") };
+    assertTrue(match tcpSetReadTimeout(st, 5) { Ok(()) -> true, Err(_) -> false }, "set 5ms race timeout");
+    let stormFs = cell Nil;
+    let si = cell 0;
+    while (@si < 32) {
+        let id = @si;
+        stormFs <- Cons(fiberSpawn(() -> {
+            let b = bytesZeroed(8);
+            let _ = tcpReadBytes(st, b, 8);
+            if (id % 2 == 0) {
+                // Immediately repark on another short timer then exit
+                sleepMs(3)
+            };
+            id
+        }), @stormFs);
+        if (id % 3 == 0) {
+            let ping = bytesFromString("x");
+            let _ = tcpWriteBytes(ct, ping, 1);
+            ()
+        };
+        si <- id + 1
+    };
+    let stormRes = fiberWaitAll(@stormFs);
+    assertTrue(listLen(stormRes) == 32, "timer-cancel vs readiness storm must complete all 32 fibers cleanly");
+    tcpClose(st);
+    tcpClose(ct);
+    tcpCloseListener(lt)
+}
+
+// 9. Regression: Reentrant FFI callback root isolation (`HostSavedBlock`), moving GC, and OS thread affinity
+def ffiCallbackB(seed: Int): Int = {
+    let wBefore = i32ToInt(rtFiberWorkerId());
+    let treeB = buildTree(4, seed * 31 + 7);
+    let tagB = "cb-B-" + intToStr(seed);
+    sleepMs(45);
+    let wAfter = i32ToInt(rtFiberWorkerId());
+    assertTrue(wBefore == wAfter, "fiber inside reentrant FFI callback B must preserve OS worker affinity");
+    assertTrue(checkTree(treeB, 4, seed * 31 + 7) && tagB == "cb-B-" + intToStr(seed), "callback B GC root corrupted");
+    seed * 10 + 2
+}
+
+def ffiCallbackA(seed: Int): Int = {
+    let wBefore = i32ToInt(rtFiberWorkerId());
+    let treeA = buildTree(4, seed * 29 + 3);
+    let tagA = "cb-A-" + intToStr(seed);
+    let childB = fiberSpawn(() -> invokeCallback(fnPtrTyped(ffiCallbackB), seed + 1));
+    sleepMs(20);
+    let wAfter = i32ToInt(rtFiberWorkerId());
+    assertTrue(wBefore == wAfter, "fiber inside reentrant FFI callback A must preserve OS worker affinity");
+    assertTrue(checkTree(treeA, 4, seed * 29 + 3) && tagA == "cb-A-" + intToStr(seed), "callback A GC root corrupted");
+    let bRes = fiberAwait(childB);
+    seed * 100 + bRes
+}
+
+def testReentrantFfiCallbacksAndPinning(): Void = {
+    let done = atomicNew(0);
+    let gcTask = spawn(() -> {
+        let r = cell 0;
+        while (atomicLoad(done) == 0 && @r < 12) {
+            gcCollectMajor();
+            sleepMs(5);
+            r <- @r + 1
+        };
+        @r
+    });
+    let fs = cell Nil;
+    let i = cell 0;
+    while (@i < 8) {
+        let id = @i + 1;
+        fs <- Cons(fiberSpawn(() -> invokeCallback(fnPtrTyped(ffiCallbackA), id)), @fs);
+        i <- @i + 1
+    };
+    let res = fiberWaitAll(listRev(@fs));
+    let _ = atomicAdd(done, 1);
+    let _ = await(gcTask);
+    assertTrue(listLen(res) == 8, "all 8 overlapping reentrant FFI callback fibers must complete cleanly")
+}
+
 def main(): Void = {
     testBasicAndRegs();
     testManyFibersAndStealing();
@@ -557,5 +876,8 @@ def main(): Void = {
     testFiberSyncPrimitives();
     testUncoloredTcpEchoAndTimeouts();
     testEvacGcParkedFibers();
+    testYieldFairnessAndFiberWaitAny();
+    testNonBlockingDeadlinesShutdownAndCloseRaces();
+    testReentrantFfiCallbacksAndPinning();
     printLn("FIBER_RUNTIME_ALL_OK")
 }

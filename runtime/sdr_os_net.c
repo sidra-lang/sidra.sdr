@@ -3,6 +3,40 @@
  * Independent static-archive member pulled in only when a program uses `sys.net`.
  */
 
+#if !defined(_WIN32)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
+#include <stdint.h>
+
+/* Authoritative close & shutdown notification hook registered lazily by the Fiber
+ * netpoller bridge (`stdlib/sys/net.sdr`).
+ *   - `action < 0` (-1): invoked inside `sdr_net_tcp_close` AFTER `slot->closing` is
+ *     published (blocking all future acquires/registrations) and BEFORE the owner
+ *     reference drops (keeping the native fd/SOCKET pinned during netpoller removal).
+ *   - `action == 0` (ShutdownRead), `1` (ShutdownWrite), `2` (ShutdownBoth): invoked
+ *     after `shutdown(s, how)` succeeds so parked fiber waiters wake immediately even
+ *     on platforms (e.g. Windows AFD `SD_RECEIVE`) where local shutdown does not raise
+ *     an OS readiness event. */
+typedef void (*sdr_net_fiber_close_fn)(int32_t src_kind, int64_t tok, int32_t action);
+static sdr_net_fiber_close_fn _sdr_net_fiber_close_hook = 0;
+
+void sdr_net_set_fiber_close_hook(sdr_net_fiber_close_fn fn)
+{
+    __atomic_store_n(&_sdr_net_fiber_close_hook, fn, __ATOMIC_RELEASE);
+}
+
 #if defined(_WIN32)
 
 #include "include/sdr_os_io.h"
@@ -30,6 +64,7 @@ typedef struct {
     int in_use;
     int closing;
     int peer_eof;
+    int shut_rd;
     SOCKET sock;
     WSAEVENT close_ev;
     WSAEVENT accept_ev;     /* listener accept_ev OR lazily-created stream io_ev */
@@ -131,6 +166,7 @@ static int64_t sdr_sock_alloc_fd_full(SOCKET s, WSAEVENT close_ev, WSAEVENT acce
         chosen->in_use = 1;
         chosen->closing = 0;
         chosen->peer_eof = 0;
+        chosen->shut_rd = 0;
         chosen->refs = 1u;
         chosen->sock = s;
         chosen->close_ev = close_ev;
@@ -909,6 +945,16 @@ int32_t sdr_net_tcp_set_nodelay(int64_t fd, int32_t enabled)
     return (rc == 0) ? 0 : -1;
 }
 
+static int sdr_win_is_shut_rd(int64_t tok)
+{
+    int shut = 0;
+    AcquireSRWLockShared(&g_win_tab_mu);
+    sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(tok, 0);
+    if (slot != NULL) shut = slot->shut_rd;
+    ReleaseSRWLockShared(&g_win_tab_mu);
+    return shut;
+}
+
 int32_t sdr_net_tcp_shutdown(int64_t fd, int32_t how)
 {
     int sd_how;
@@ -919,6 +965,25 @@ int32_t sdr_net_tcp_shutdown(int64_t fd, int32_t how)
     SOCKET s = sdr_sock_acquire(fd);
     if (s == INVALID_SOCKET) return -1;
     int rc = shutdown(s, sd_how);
+    if (rc == 0) {
+        if (how == 0 || how == 2) {
+            WSAEVENT rd_wake = WSA_INVALID_EVENT;
+            AcquireSRWLockExclusive(&g_win_tab_mu);
+            sdr_win_sock_slot_t *slot = sdr_win_lookup_locked(fd, 0);
+            if (slot != NULL) {
+                slot->shut_rd = 1;
+                rd_wake = slot->read_wake_ev;
+            }
+            ReleaseSRWLockExclusive(&g_win_tab_mu);
+            if (rd_wake != WSA_INVALID_EVENT && rd_wake != NULL) {
+                (void)WSASetEvent(rd_wake);
+            }
+        }
+        sdr_net_fiber_close_fn hook = __atomic_load_n(&_sdr_net_fiber_close_hook, __ATOMIC_ACQUIRE);
+        if (hook != NULL) {
+            hook(SDR_POLL_SRC_NET_HANDLE, fd, how);
+        }
+    }
     (void)sdr_sock_release(fd);
     return (rc == 0) ? 0 : -1;
 }
@@ -940,6 +1005,10 @@ int32_t sdr_net_tcp_close(int64_t fd)
     }
     ReleaseSRWLockExclusive(&g_win_tab_mu);
     if (!owned) return 0;
+    sdr_net_fiber_close_fn close_hook = __atomic_load_n(&_sdr_net_fiber_close_hook, __ATOMIC_ACQUIRE);
+    if (close_hook != NULL) {
+        close_hook(SDR_POLL_SRC_NET_HANDLE, fd, -1);
+    }
     if (to_cancel != INVALID_SOCKET) {
         (void)shutdown(to_cancel, SD_BOTH);
     }
@@ -1019,6 +1088,10 @@ int32_t sdr_net_tcp_try_read(int64_t fd, void *buf, int32_t cap)
         int err = WSAGetLastError();
         if (err == WSAEINTR) continue;
         if (err == WSAEWOULDBLOCK) {
+            if (sdr_win_is_shut_rd(fd)) {
+                out = 0;
+                break;
+            }
             sdr_sock_note_wouldblock(fd, 0);
             out = SDR_IO_WOULDBLOCK;
             break;
@@ -1046,6 +1119,10 @@ int32_t sdr_net_tcp_try_peek(int64_t fd, void *buf, int32_t cap)
         int err = WSAGetLastError();
         if (err == WSAEINTR) continue;
         if (err == WSAEWOULDBLOCK) {
+            if (sdr_win_is_shut_rd(fd)) {
+                out = 0;
+                break;
+            }
             sdr_sock_note_wouldblock(fd, 0);
             out = SDR_IO_WOULDBLOCK;
             break;
@@ -1149,9 +1226,18 @@ int64_t sdr_net_tcp_connect_nonblocking(const char *host, int32_t port)
     return sdr_net_tcp_connect_nonblocking_ex(host, port, 1, NULL);
 }
 
-int32_t sdr_net_tcp_get_timeout(int64_t fd, int32_t is_write)
+int32_t sdr_net_tcp_fiber_meta(int64_t fd, int32_t is_write, int32_t *out_nonblocking, int32_t *out_timeout_ms)
 {
-    return sdr_win_sock_get_timeout_ms(fd, is_write != 0);
+    if (out_nonblocking != NULL) *out_nonblocking = 0;
+    if (out_timeout_ms != NULL) *out_timeout_ms = 0;
+    int user_nb = 0;
+    SOCKET s = sdr_sock_acquire_ex(fd, NULL, NULL, &user_nb);
+    if (s == INVALID_SOCKET) return SDR_IO_CLOSED;
+    int32_t tms = sdr_win_sock_get_timeout_ms(fd, is_write != 0);
+    (void)sdr_sock_release(fd);
+    if (out_nonblocking != NULL) *out_nonblocking = user_nb ? 1 : 0;
+    if (out_timeout_ms != NULL) *out_timeout_ms = (tms > 0) ? tms : 0;
+    return SDR_IO_OK;
 }
 
 int32_t sdr_net_tcp_take_error(int64_t fd)
@@ -1168,19 +1254,6 @@ int32_t sdr_net_tcp_take_error(int64_t fd)
 }
 
 #else /* !defined(_WIN32) */
-
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE
-#endif
-#ifndef _DEFAULT_SOURCE
-#define _DEFAULT_SOURCE
-#endif
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#endif
 
 #include "include/sdr_os_io.h"
 #include "include/sdr_posix_internal.h"
@@ -1834,6 +1907,10 @@ int32_t sdr_net_tcp_close(int64_t tok)
     pthread_mutex_unlock(&g_posix_tab_mu);
 
     if (slot == NULL) return 0;
+    sdr_net_fiber_close_fn close_hook = __atomic_load_n(&_sdr_net_fiber_close_hook, __ATOMIC_ACQUIRE);
+    if (close_hook != NULL) {
+        close_hook(SDR_POLL_SRC_NET_HANDLE, tok, -1);
+    }
     if (wake_w >= 0) {
         /* Closing the write end of the listener pipe broadcasts POLLHUP to all blocked tcpAccept waiters */
         (void)close(wake_w);
@@ -1905,6 +1982,12 @@ int32_t sdr_net_tcp_shutdown(int64_t tok, int32_t how)
         return -1;
     }
     int rc = shutdown(fd, sd_how);
+    if (rc == 0) {
+        sdr_net_fiber_close_fn hook = __atomic_load_n(&_sdr_net_fiber_close_hook, __ATOMIC_ACQUIRE);
+        if (hook != NULL) {
+            hook(SDR_POLL_SRC_NET_HANDLE, tok, how);
+        }
+    }
     (void)sdr_posix_sock_release(slot);
     return (rc == 0) ? 0 : -1;
 }
@@ -2147,24 +2230,22 @@ int64_t sdr_net_tcp_connect_nonblocking(const char *host, int32_t port)
     return sdr_net_tcp_connect_nonblocking_ex(host, port, 1, NULL);
 }
 
-int32_t sdr_net_tcp_get_timeout(int64_t tok, int32_t is_write)
+int32_t sdr_net_tcp_fiber_meta(int64_t tok, int32_t is_write, int32_t *out_nonblocking, int32_t *out_timeout_ms)
 {
+    if (out_nonblocking != NULL) *out_nonblocking = 0;
+    if (out_timeout_ms != NULL) *out_timeout_ms = 0;
     int fd = -1;
-    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
+    int user_nb = 0;
+    sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, &user_nb);
     if (slot == NULL || fd < 0) {
         if (slot != NULL) (void)sdr_posix_sock_release(slot);
-        return 0;
+        return SDR_IO_CLOSED;
     }
-    struct timeval tv;
-    memset(&tv, 0, sizeof(tv));
-    socklen_t len = sizeof(tv);
-    int opt = is_write ? SO_SNDTIMEO : SO_RCVTIMEO;
-    int rc = getsockopt(fd, SOL_SOCKET, opt, &tv, &len);
+    int32_t tms = sdr_posix_get_timeout_ms(fd, is_write ? SO_SNDTIMEO : SO_RCVTIMEO);
     (void)sdr_posix_sock_release(slot);
-    if (rc != 0) return 0;
-    int64_t ms = (int64_t)tv.tv_sec * 1000LL + (int64_t)(tv.tv_usec / 1000);
-    if (ms <= 0) return 0;
-    return (ms > 0x7FFFFFFFLL) ? 0x7FFFFFFF : (int32_t)ms;
+    if (out_nonblocking != NULL) *out_nonblocking = user_nb ? 1 : 0;
+    if (out_timeout_ms != NULL) *out_timeout_ms = (tms > 0) ? tms : 0;
+    return SDR_IO_OK;
 }
 
 int32_t sdr_net_tcp_take_error(int64_t tok)
