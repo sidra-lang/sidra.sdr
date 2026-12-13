@@ -395,9 +395,15 @@ static ULONG sdr_win_compute_afd_mask(const sdr_win_entry_t *e)
     return m;
 }
 
-static void sdr_win_cancel_entry_op_locked(sdr_poll_slot_t *slot, sdr_win_entry_t *e)
+typedef struct {
+    sdr_afd_op_t *op;
+    int32_t       net_handle;
+    int           release_net;
+    int           noop;
+} sdr_win_prepared_op_t;
+
+static void sdr_win_cancel_cur_op_only_locked(sdr_poll_slot_t *slot, sdr_win_entry_t *e)
 {
-    e->op_gen++;
     if (e->cur_op != NULL) {
         SDR_IO_STATUS_BLOCK cancel_iosb;
         memset(&cancel_iosb, 0, sizeof(cancel_iosb));
@@ -407,28 +413,34 @@ static void sdr_win_cancel_entry_op_locked(sdr_poll_slot_t *slot, sdr_win_entry_
     e->armed = 0;
 }
 
-static int32_t sdr_win_prepare_and_submit_op_locked(
-    sdr_poll_slot_t *slot,
+static void sdr_win_cancel_entry_op_locked(sdr_poll_slot_t *slot, sdr_win_entry_t *e)
+{
+    e->op_gen++;
+    sdr_win_cancel_cur_op_only_locked(slot, e);
+}
+
+static int32_t sdr_win_prepare_op_locked(
     uint32_t idx,
     const sdr_win_entry_t *spec,
     uint64_t op_gen,
-    sdr_afd_op_t **out_op
+    sdr_win_prepared_op_t *prep
 )
 {
-    *out_op = NULL;
+    memset(prep, 0, sizeof(*prep));
     ULONG mask = sdr_win_compute_afd_mask(spec);
     if (mask == SDR_AFD_POLL_LOCAL_CLOSE && spec->edge_latched_abort) {
+        prep->noop = 1;
         return SDR_IO_OK;
     }
 
     SOCKET raw_s = INVALID_SOCKET;
-    int release_net = 0;
     if (spec->src_kind == SDR_POLL_SRC_NET_HANDLE) {
         raw_s = sdr_net_win_acquire_socket((int32_t)spec->raw_handle);
         if (raw_s == INVALID_SOCKET) {
             return SDR_IO_CLOSED;
         }
-        release_net = 1;
+        prep->net_handle = (int32_t)spec->raw_handle;
+        prep->release_net = 1;
     } else if (spec->src_kind == SDR_POLL_SRC_RAW_SOCKET) {
         raw_s = (SOCKET)(uintptr_t)spec->raw_handle;
         if (raw_s == INVALID_SOCKET) return SDR_IO_CLOSED;
@@ -439,7 +451,10 @@ static int32_t sdr_win_prepare_and_submit_op_locked(
     SOCKET base_s = sdr_win_get_base_socket(raw_s);
     sdr_afd_op_t *op = (sdr_afd_op_t *)calloc(1, sizeof(sdr_afd_op_t));
     if (op == NULL) {
-        if (release_net) sdr_net_win_release_socket((int32_t)spec->raw_handle);
+        if (prep->release_net) {
+            sdr_net_win_release_socket(prep->net_handle);
+            prep->release_net = 0;
+        }
         return SDR_IO_ERR_GENERIC;
     }
 
@@ -454,6 +469,24 @@ static int32_t sdr_win_prepare_and_submit_op_locked(
     op->poll_info.Handles[0].Events = mask;
     op->poll_info.Handles[0].Status = 0;
 
+    prep->op = op;
+    return SDR_IO_OK;
+}
+
+static int32_t sdr_win_commit_prepared_op_locked(
+    sdr_poll_slot_t *slot,
+    sdr_win_prepared_op_t *prep,
+    sdr_afd_op_t **out_op
+)
+{
+    *out_op = NULL;
+    if (prep->noop) {
+        return SDR_IO_OK;
+    }
+
+    sdr_afd_op_t *op = prep->op;
+    prep->op = NULL;
+
     SDR_NTSTATUS st = g_NtDeviceIoControlFile(
         slot->afd_handle,
         NULL,
@@ -467,7 +500,10 @@ static int32_t sdr_win_prepare_and_submit_op_locked(
         (ULONG)sizeof(op->poll_info)
     );
 
-    if (release_net) sdr_net_win_release_socket((int32_t)spec->raw_handle);
+    if (prep->release_net) {
+        sdr_net_win_release_socket(prep->net_handle);
+        prep->release_net = 0;
+    }
 
     if (st == SDR_STATUS_SUCCESS || st == SDR_STATUS_PENDING) {
         slot->in_flight_ops++;
@@ -486,8 +522,8 @@ static int32_t sdr_win_submit_entry_locked(sdr_poll_slot_t *slot, uint32_t idx)
     if (!e->active) return SDR_IO_OK;
 
     uint64_t next_op_gen = e->op_gen + 1u;
-    sdr_afd_op_t *new_op = NULL;
-    int32_t rc = sdr_win_prepare_and_submit_op_locked(slot, idx, e, next_op_gen, &new_op);
+    sdr_win_prepared_op_t prep;
+    int32_t rc = sdr_win_prepare_op_locked(idx, e, next_op_gen, &prep);
     if (rc != SDR_IO_OK) {
         if (rc == SDR_IO_CLOSED) {
             sdr_win_cancel_entry_op_locked(slot, e);
@@ -501,12 +537,25 @@ static int32_t sdr_win_submit_entry_locked(sdr_poll_slot_t *slot, uint32_t idx)
         return rc;
     }
 
-    if (e->cur_op != NULL) {
-        SDR_IO_STATUS_BLOCK cancel_iosb;
-        memset(&cancel_iosb, 0, sizeof(cancel_iosb));
-        (void)g_NtCancelIoFileEx(slot->afd_handle, &e->cur_op->iosb, &cancel_iosb);
-    }
+    /* Cancel any prior pending AFD poll on this entry BEFORE submitting the replacement so
+     * afd.sys never observes overlapping pending IOCTL_AFD_POLL IRPs on the same (afd_handle, base_s). */
+    sdr_win_cancel_cur_op_only_locked(slot, e);
     e->op_gen = next_op_gen;
+
+    sdr_afd_op_t *new_op = NULL;
+    rc = sdr_win_commit_prepared_op_locked(slot, &prep, &new_op);
+    if (rc != SDR_IO_OK) {
+        if (rc == SDR_IO_CLOSED) {
+            if (e->src_kind == SDR_POLL_SRC_NET_HANDLE) {
+                sdr_net_win_unsubscribe_edge_poller((int32_t)e->raw_handle, sdr_handle_encode(slot->idx, slot->gen));
+            }
+            e->active = 0;
+            e->gen++;
+            e->needs_rearm = 0;
+        }
+        return rc;
+    }
+
     e->cur_op = new_op;
     e->armed = (new_op != NULL) ? 1 : 0;
     e->needs_rearm = 0;
@@ -779,9 +828,10 @@ int32_t sdr_poll_modify(int64_t handle, int32_t src_kind, int64_t raw_handle, in
     }
     sdr_win_entry_t *e = &slot->entries[idx];
 
-    /* Prepare & submit the new AFD poll BEFORE cancelling the old op or mutating `e`,
-     * so any failure leaves the existing registration completely intact (or cleanly deactivated
-     * on SDR_IO_CLOSED) with zero zombie-entry window. */
+    /* Validate & prepare the new AFD poll BEFORE cancelling the old op so validation/OOM/CLOSED
+     * failures never disturb an intact active registration. Then cancel the old op BEFORE submitting
+     * the new op so afd.sys never holds overlapping pending IOCTL_AFD_POLL IRPs on the same
+     * (afd_handle, base_s), and roll back/re-arm the previous registration if submission fails. */
     sdr_win_entry_t candidate = *e;
     candidate.token = token;
     candidate.interest = interest;
@@ -804,8 +854,8 @@ int32_t sdr_poll_modify(int64_t handle, int32_t src_kind, int64_t raw_handle, in
     }
 
     uint64_t next_op_gen = e->op_gen + 1u;
-    sdr_afd_op_t *new_op = NULL;
-    int32_t rc = sdr_win_prepare_and_submit_op_locked(slot, (uint32_t)idx, &candidate, next_op_gen, &new_op);
+    sdr_win_prepared_op_t prep;
+    int32_t rc = sdr_win_prepare_op_locked((uint32_t)idx, &candidate, next_op_gen, &prep);
     if (rc != SDR_IO_OK) {
         if (rc == SDR_IO_CLOSED) {
             sdr_win_cancel_entry_op_locked(slot, e);
@@ -820,17 +870,49 @@ int32_t sdr_poll_modify(int64_t handle, int32_t src_kind, int64_t raw_handle, in
         return rc;
     }
 
-    sdr_afd_op_t *old_op = e->cur_op;
+    sdr_win_entry_t prev = *e;
+    int prev_was_armed = prev.armed;
+    sdr_win_cancel_cur_op_only_locked(slot, e);
+    e->op_gen = next_op_gen;
+
+    sdr_afd_op_t *new_op = NULL;
+    rc = sdr_win_commit_prepared_op_locked(slot, &prep, &new_op);
+    if (rc != SDR_IO_OK) {
+        if (rc == SDR_IO_CLOSED) {
+            if (src_kind == SDR_POLL_SRC_NET_HANDLE) {
+                sdr_net_win_unsubscribe_edge_poller((int32_t)raw_handle, handle);
+            }
+            e->active = 0;
+            e->gen++;
+        } else {
+            /* Restore previous registration metadata and re-arm if it was armed; if re-arm
+             * also fails, explicitly deactivate so no active=1 zombie entry can remain. */
+            *e = prev;
+            e->cur_op = NULL;
+            e->armed = 0;
+            e->op_gen = next_op_gen;
+            if (prev_was_armed) {
+                int32_t rb_rc = sdr_win_submit_entry_locked(slot, (uint32_t)idx);
+                if (rb_rc != SDR_IO_OK && e->active) {
+                    if (src_kind == SDR_POLL_SRC_NET_HANDLE) {
+                        sdr_net_win_unsubscribe_edge_poller((int32_t)raw_handle, handle);
+                    }
+                    e->active = 0;
+                    e->gen++;
+                    e->needs_rearm = 0;
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&slot->state_mu);
+        sdr_slot_release(slot);
+        return rc;
+    }
+
     *e = candidate;
     e->op_gen = next_op_gen;
     e->cur_op = new_op;
     e->armed = (new_op != NULL) ? 1 : 0;
     e->needs_rearm = 0;
-    if (old_op != NULL) {
-        SDR_IO_STATUS_BLOCK cancel_iosb;
-        memset(&cancel_iosb, 0, sizeof(cancel_iosb));
-        (void)g_NtCancelIoFileEx(slot->afd_handle, &old_op->iosb, &cancel_iosb);
-    }
     ReleaseSRWLockExclusive(&slot->state_mu);
     sdr_slot_release(slot);
     return SDR_IO_OK;
