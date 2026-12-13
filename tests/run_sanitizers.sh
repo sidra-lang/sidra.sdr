@@ -47,6 +47,19 @@ for src in runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sd
     obj="$TMP_DIR/asan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $ASAN_FLAGS -c "$src" -o "$obj"
 done
+# Verify ASan fiber context-switch functions never touch/cache TLS across raw stack switch
+"$CC" $RT_CFLAGS $ASAN_FLAGS -S runtime/sdr_pal.c -o "$TMP_DIR/asan_sdr_pal.s"
+python3 - "$TMP_DIR/asan_sdr_pal.s" << 'PYEOF'
+import re, sys
+asm = open(sys.argv[1], encoding="utf-8").read()
+for name in ["sdr_fiber_switch", "sdr_fiber_entry_c", "sdr_asan_finish_switch"]:
+    m = re.search(rf"^_?{name}:(.*?)(?:^\s*\.cfi_endproc|^\.Lfunc_end)", asm, re.M | re.S)
+    assert m, f"missing {name} in ASan sdr_pal.s"
+    body = m.group(1)
+    bad = re.findall(r"(?:tlv_get_addr|__tls_get_addr|TPIDR_EL0|%fs:|_sdr_tls_asan_from_ctx)", body)
+    assert not bad, f"unexpected TLS access in ASan {name}: {bad}"
+PYEOF
+echo "PASS [asan_pal_zero_tls_switch]: ASan sdr_fiber_switch / sdr_fiber_entry_c use context handoff with zero TLS"
 ar rcs "$TMP_DIR/libsidra_rt_asan.a" "$TMP_DIR"/asan_*.o
 
 echo "[2/5] Building runtime with TSan..."

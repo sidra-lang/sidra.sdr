@@ -781,10 +781,79 @@ int64_t sdr_net_tcp_accept(int64_t listen_fd)
     return res;
 }
 
-int64_t sdr_net_tcp_connect(const char *host, int32_t port)
+typedef struct {
+    struct sockaddr_storage addr;
+    int addrlen;
+    int family;
+    int socktype;
+    int protocol;
+} sdr_win_addr_cand_t;
+
+typedef struct {
+    sdr_win_addr_cand_t *cands;
+    uint32_t count;
+    uint32_t next_idx;
+    int last_err;
+} sdr_win_connect_iter_t;
+
+static char _win_test_pair_host[128] = {0};
+static int32_t _win_test_pair_p1 = 0;
+static int32_t _win_test_pair_p2 = 0;
+
+void sdr_net_test_set_connect_pair(const char *host, int32_t port1, int32_t port2)
 {
-    if (host == NULL || port <= 0 || port > 65535) return -1;
-    if (!sdr_ensure_wsa()) return -1;
+    AcquireSRWLockExclusive(&g_win_tab_mu);
+    if (host == NULL || host[0] == '\0') {
+        _win_test_pair_host[0] = '\0';
+        _win_test_pair_p1 = 0;
+        _win_test_pair_p2 = 0;
+    } else {
+        snprintf(_win_test_pair_host, sizeof(_win_test_pair_host), "%s", host);
+        _win_test_pair_p1 = port1;
+        _win_test_pair_p2 = port2;
+    }
+    ReleaseSRWLockExclusive(&g_win_tab_mu);
+}
+
+static sdr_win_connect_iter_t *sdr_win_resolve_connect_iter(const char *host, int32_t port)
+{
+    if (host == NULL || port <= 0 || port > 65535) return NULL;
+    if (!sdr_ensure_wsa()) return NULL;
+
+    int32_t tp1 = 0, tp2 = 0;
+    int use_pair = 0;
+    AcquireSRWLockShared(&g_win_tab_mu);
+    if (_win_test_pair_host[0] != '\0' && strcmp(_win_test_pair_host, host) == 0) {
+        tp1 = _win_test_pair_p1;
+        tp2 = _win_test_pair_p2;
+        use_pair = 1;
+    }
+    ReleaseSRWLockShared(&g_win_tab_mu);
+
+    if (use_pair) {
+        sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)calloc(1, sizeof(*it));
+        if (it == NULL) return NULL;
+        it->cands = (sdr_win_addr_cand_t *)calloc(2, sizeof(*it->cands));
+        if (it->cands == NULL) { free(it); return NULL; }
+        int32_t ports[2] = { tp1, tp2 };
+        for (int i = 0; i < 2; i++) {
+            struct sockaddr_in sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons((uint16_t)ports[i]);
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            memcpy(&it->cands[i].addr, &sa, sizeof(sa));
+            it->cands[i].addrlen = (int)sizeof(sa);
+            it->cands[i].family = AF_INET;
+            it->cands[i].socktype = SOCK_STREAM;
+            it->cands[i].protocol = IPPROTO_TCP;
+        }
+        it->count = 2;
+        it->next_idx = 0;
+        it->last_err = WSAECONNREFUSED;
+        return it;
+    }
+
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
 
@@ -795,15 +864,118 @@ int64_t sdr_net_tcp_connect(const char *host, int32_t port)
 
     struct addrinfo *res = NULL;
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
-        return -1;
+        return NULL;
     }
 
-    SOCKET connected = INVALID_SOCKET;
+    uint32_t cnt = 0;
     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
-        SOCKET cand = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (p->ai_addr != NULL && p->ai_addrlen > 0 && p->ai_addrlen <= sizeof(struct sockaddr_storage)) {
+            cnt++;
+        }
+    }
+    if (cnt == 0) {
+        freeaddrinfo(res);
+        return NULL;
+    }
+    sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)calloc(1, sizeof(*it));
+    if (it == NULL) {
+        freeaddrinfo(res);
+        return NULL;
+    }
+    it->cands = (sdr_win_addr_cand_t *)calloc(cnt, sizeof(*it->cands));
+    if (it->cands == NULL) {
+        free(it);
+        freeaddrinfo(res);
+        return NULL;
+    }
+    uint32_t idx = 0;
+    for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+        if (p->ai_addr != NULL && p->ai_addrlen > 0 && p->ai_addrlen <= sizeof(struct sockaddr_storage)) {
+            memcpy(&it->cands[idx].addr, p->ai_addr, p->ai_addrlen);
+            it->cands[idx].addrlen = (int)p->ai_addrlen;
+            it->cands[idx].family = p->ai_family;
+            it->cands[idx].socktype = p->ai_socktype;
+            it->cands[idx].protocol = p->ai_protocol;
+            idx++;
+        }
+    }
+    freeaddrinfo(res);
+    it->count = idx;
+    it->next_idx = 0;
+    it->last_err = WSAECONNREFUSED;
+    return it;
+}
+
+void *sdr_net_tcp_connect_iter_open(const char *host, int32_t port)
+{
+    return (void *)sdr_win_resolve_connect_iter(host, port);
+}
+
+int64_t sdr_net_tcp_connect_iter_next(void *iter_raw, int32_t logical_nonblocking, int32_t *out_in_progress)
+{
+    if (out_in_progress != NULL) *out_in_progress = 0;
+    sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)iter_raw;
+    if (it == NULL) return (int64_t)SDR_IO_INVALID_ARG;
+    while (it->next_idx < it->count) {
+        sdr_win_addr_cand_t *c = &it->cands[it->next_idx++];
+        SOCKET cand = socket(c->family, c->socktype, c->protocol);
+        if (cand == INVALID_SOCKET) {
+            it->last_err = WSAGetLastError();
+            continue;
+        }
+        (void)SetHandleInformation((HANDLE)cand, HANDLE_FLAG_INHERIT, 0);
+        u_long nb = 1u;
+        if (ioctlsocket(cand, FIONBIO, &nb) != 0) {
+            it->last_err = WSAGetLastError();
+            closesocket(cand);
+            continue;
+        }
+        sdr_configure_socket(cand);
+        if (connect(cand, (const struct sockaddr *)&c->addr, c->addrlen) == 0) {
+            int64_t fd = sdr_sock_alloc_fd_full(cand, WSA_INVALID_EVENT, WSA_INVALID_EVENT, 0, logical_nonblocking ? 1 : 0);
+            if (fd < 0) {
+                closesocket(cand);
+                return (int64_t)SDR_IO_ERR_GENERIC;
+            }
+            if (out_in_progress != NULL) *out_in_progress = 0;
+            return fd;
+        }
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
+            int64_t fd = sdr_sock_alloc_fd_full(cand, WSA_INVALID_EVENT, WSA_INVALID_EVENT, 0, logical_nonblocking ? 1 : 0);
+            if (fd < 0) {
+                closesocket(cand);
+                return (int64_t)SDR_IO_ERR_GENERIC;
+            }
+            if (out_in_progress != NULL) *out_in_progress = 1;
+            return fd;
+        }
+        it->last_err = err;
+        closesocket(cand);
+    }
+    return (int64_t)sdr_io_err_from_wsa(it->last_err);
+}
+
+void sdr_net_tcp_connect_iter_close(void *iter_raw)
+{
+    sdr_win_connect_iter_t *it = (sdr_win_connect_iter_t *)iter_raw;
+    if (it == NULL) return;
+    free(it->cands);
+    free(it);
+}
+
+int64_t sdr_net_tcp_connect(const char *host, int32_t port)
+{
+    sdr_win_connect_iter_t *it = sdr_win_resolve_connect_iter(host, port);
+    if (it == NULL) return -1;
+
+    SOCKET connected = INVALID_SOCKET;
+    for (uint32_t i = 0; i < it->count; i++) {
+        sdr_win_addr_cand_t *c = &it->cands[i];
+        SOCKET cand = socket(c->family, c->socktype, c->protocol);
         if (cand == INVALID_SOCKET) continue;
         (void)SetHandleInformation((HANDLE)cand, HANDLE_FLAG_INHERIT, 0);
-        if (connect(cand, p->ai_addr, (int)p->ai_addrlen) == 0) {
+        if (connect(cand, (const struct sockaddr *)&c->addr, c->addrlen) == 0) {
             u_long nb = 1u;
             if (ioctlsocket(cand, FIONBIO, &nb) != 0) {
                 closesocket(cand);
@@ -815,7 +987,7 @@ int64_t sdr_net_tcp_connect(const char *host, int32_t port)
         }
         closesocket(cand);
     }
-    freeaddrinfo(res);
+    sdr_net_tcp_connect_iter_close(it);
     if (connected == INVALID_SOCKET) return -1;
     int64_t fd = sdr_sock_alloc_fd(connected);
     if (fd < 0) closesocket(connected);
@@ -1734,9 +1906,78 @@ int64_t sdr_net_tcp_accept(int64_t listen_tok)
     return res;
 }
 
-int64_t sdr_net_tcp_connect(const char *host, int32_t port)
+typedef struct {
+    struct sockaddr_storage addr;
+    socklen_t addrlen;
+    int family;
+    int socktype;
+    int protocol;
+} sdr_posix_addr_cand_t;
+
+typedef struct {
+    sdr_posix_addr_cand_t *cands;
+    uint32_t count;
+    uint32_t next_idx;
+    int last_err;
+} sdr_posix_connect_iter_t;
+
+static char _posix_test_pair_host[128] = {0};
+static int32_t _posix_test_pair_p1 = 0;
+static int32_t _posix_test_pair_p2 = 0;
+
+void sdr_net_test_set_connect_pair(const char *host, int32_t port1, int32_t port2)
 {
-    if (host == NULL || port <= 0 || port > 65535) return -1;
+    pthread_mutex_lock(&g_posix_tab_mu);
+    if (host == NULL || host[0] == '\0') {
+        _posix_test_pair_host[0] = '\0';
+        _posix_test_pair_p1 = 0;
+        _posix_test_pair_p2 = 0;
+    } else {
+        snprintf(_posix_test_pair_host, sizeof(_posix_test_pair_host), "%s", host);
+        _posix_test_pair_p1 = port1;
+        _posix_test_pair_p2 = port2;
+    }
+    pthread_mutex_unlock(&g_posix_tab_mu);
+}
+
+static sdr_posix_connect_iter_t *sdr_posix_resolve_connect_iter(const char *host, int32_t port)
+{
+    if (host == NULL || port <= 0 || port > 65535) return NULL;
+
+    int32_t tp1 = 0, tp2 = 0;
+    int use_pair = 0;
+    pthread_mutex_lock(&g_posix_tab_mu);
+    if (_posix_test_pair_host[0] != '\0' && strcmp(_posix_test_pair_host, host) == 0) {
+        tp1 = _posix_test_pair_p1;
+        tp2 = _posix_test_pair_p2;
+        use_pair = 1;
+    }
+    pthread_mutex_unlock(&g_posix_tab_mu);
+
+    if (use_pair) {
+        sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)calloc(1, sizeof(*it));
+        if (it == NULL) return NULL;
+        it->cands = (sdr_posix_addr_cand_t *)calloc(2, sizeof(*it->cands));
+        if (it->cands == NULL) { free(it); return NULL; }
+        int32_t ports[2] = { tp1, tp2 };
+        for (int i = 0; i < 2; i++) {
+            struct sockaddr_in sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons((uint16_t)ports[i]);
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            memcpy(&it->cands[i].addr, &sa, sizeof(sa));
+            it->cands[i].addrlen = (socklen_t)sizeof(sa);
+            it->cands[i].family = AF_INET;
+            it->cands[i].socktype = SOCK_STREAM;
+            it->cands[i].protocol = IPPROTO_TCP;
+        }
+        it->count = 2;
+        it->next_idx = 0;
+        it->last_err = ECONNREFUSED;
+        return it;
+    }
+
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
 
@@ -1747,19 +1988,131 @@ int64_t sdr_net_tcp_connect(const char *host, int32_t port)
 
     struct addrinfo *res = NULL;
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
-        return -1;
+        return NULL;
     }
 
-    int fd = -1;
+    uint32_t cnt = 0;
     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
-        int sock_type = p->ai_socktype;
+        if (p->ai_addr != NULL && p->ai_addrlen > 0 && p->ai_addrlen <= sizeof(struct sockaddr_storage)) {
+            cnt++;
+        }
+    }
+    if (cnt == 0) {
+        freeaddrinfo(res);
+        return NULL;
+    }
+    sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)calloc(1, sizeof(*it));
+    if (it == NULL) {
+        freeaddrinfo(res);
+        return NULL;
+    }
+    it->cands = (sdr_posix_addr_cand_t *)calloc(cnt, sizeof(*it->cands));
+    if (it->cands == NULL) {
+        free(it);
+        freeaddrinfo(res);
+        return NULL;
+    }
+    uint32_t idx = 0;
+    for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+        if (p->ai_addr != NULL && p->ai_addrlen > 0 && p->ai_addrlen <= sizeof(struct sockaddr_storage)) {
+            memcpy(&it->cands[idx].addr, p->ai_addr, p->ai_addrlen);
+            it->cands[idx].addrlen = p->ai_addrlen;
+            it->cands[idx].family = p->ai_family;
+            it->cands[idx].socktype = p->ai_socktype;
+            it->cands[idx].protocol = p->ai_protocol;
+            idx++;
+        }
+    }
+    freeaddrinfo(res);
+    it->count = idx;
+    it->next_idx = 0;
+    it->last_err = ECONNREFUSED;
+    return it;
+}
+
+void *sdr_net_tcp_connect_iter_open(const char *host, int32_t port)
+{
+    return (void *)sdr_posix_resolve_connect_iter(host, port);
+}
+
+int64_t sdr_net_tcp_connect_iter_next(void *iter_raw, int32_t logical_nonblocking, int32_t *out_in_progress)
+{
+    if (out_in_progress != NULL) *out_in_progress = 0;
+    sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)iter_raw;
+    if (it == NULL) return (int64_t)SDR_IO_INVALID_ARG;
+    while (it->next_idx < it->count) {
+        sdr_posix_addr_cand_t *c = &it->cands[it->next_idx++];
+        int sock_type = c->socktype;
 #ifdef SOCK_CLOEXEC
         sock_type |= SOCK_CLOEXEC;
 #endif
-        int cand = socket(p->ai_family, sock_type, p->ai_protocol);
+#ifdef SOCK_NONBLOCK
+        sock_type |= SOCK_NONBLOCK;
+#endif
+        int cand = socket(c->family, sock_type, c->protocol);
+        if (cand < 0) {
+            it->last_err = errno;
+            continue;
+        }
+        sdr_set_cloexec(cand);
+        sdr_configure_socket(cand);
+#ifndef SOCK_NONBLOCK
+        if (sdr_set_nonblocking_fd(cand, 1) != SDR_IO_OK) {
+            it->last_err = errno;
+            close(cand);
+            continue;
+        }
+#endif
+        if (connect(cand, (const struct sockaddr *)&c->addr, c->addrlen) == 0) {
+            int64_t tok = sdr_posix_sock_alloc(cand, -1, -1, 0, logical_nonblocking ? 1 : 0);
+            if (tok < 0) {
+                close(cand);
+                return (int64_t)SDR_IO_ERR_GENERIC;
+            }
+            if (out_in_progress != NULL) *out_in_progress = 0;
+            return tok;
+        }
+        int err = errno;
+        if (err == EINPROGRESS) {
+            int64_t tok = sdr_posix_sock_alloc(cand, -1, -1, 0, logical_nonblocking ? 1 : 0);
+            if (tok < 0) {
+                close(cand);
+                return (int64_t)SDR_IO_ERR_GENERIC;
+            }
+            if (out_in_progress != NULL) *out_in_progress = 1;
+            return tok;
+        }
+        it->last_err = err;
+        close(cand);
+    }
+    if (it->last_err == EAGAIN) return (int64_t)SDR_IO_WOULDBLOCK;
+    return (int64_t)sdr_io_err_from_errno(it->last_err);
+}
+
+void sdr_net_tcp_connect_iter_close(void *iter_raw)
+{
+    sdr_posix_connect_iter_t *it = (sdr_posix_connect_iter_t *)iter_raw;
+    if (it == NULL) return;
+    free(it->cands);
+    free(it);
+}
+
+int64_t sdr_net_tcp_connect(const char *host, int32_t port)
+{
+    sdr_posix_connect_iter_t *it = sdr_posix_resolve_connect_iter(host, port);
+    if (it == NULL) return -1;
+
+    int fd = -1;
+    for (uint32_t i = 0; i < it->count; i++) {
+        sdr_posix_addr_cand_t *c = &it->cands[i];
+        int sock_type = c->socktype;
+#ifdef SOCK_CLOEXEC
+        sock_type |= SOCK_CLOEXEC;
+#endif
+        int cand = socket(c->family, sock_type, c->protocol);
         if (cand < 0) continue;
         sdr_set_cloexec(cand);
-        if (connect(cand, p->ai_addr, p->ai_addrlen) == 0) {
+        if (connect(cand, (const struct sockaddr *)&c->addr, c->addrlen) == 0) {
             sdr_configure_socket(cand);
             if (sdr_set_nonblocking_fd(cand, 1) != SDR_IO_OK) {
                 close(cand);
@@ -1770,7 +2123,7 @@ int64_t sdr_net_tcp_connect(const char *host, int32_t port)
         }
         close(cand);
     }
-    freeaddrinfo(res);
+    sdr_net_tcp_connect_iter_close(it);
     if (fd < 0) return -1;
     int64_t tok = sdr_posix_sock_alloc(fd, -1, -1, 0, 0);
     if (tok < 0) close(fd);

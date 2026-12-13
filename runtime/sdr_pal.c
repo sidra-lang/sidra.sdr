@@ -1181,7 +1181,7 @@ typedef struct sdr_fiber_ctx {
     void *tsan_fiber;            /* offset  32: TSan fiber handle */
     void (*entry_fn)(void *);    /* offset  40: fiber entry function */
     void *entry_arg;             /* offset  48: fiber entry argument */
-    uint64_t pad0;               /* offset  56: 16-byte alignment padding */
+    struct sdr_fiber_ctx *asan_from_ctx; /* offset  56: ASan switch-source handoff (replaces TLS) */
     uint64_t arch[40];           /* offset  64..383: arch callee-saved regs + FP/SIMD (+ Win64 TIB) */
 } sdr_fiber_ctx_t;
 
@@ -1193,21 +1193,24 @@ extern void sdr_fiber_switch_raw(sdr_fiber_ctx_t *from, const sdr_fiber_ctx_t *t
 extern void sdr_fiber_trampoline(void);
 
 #if SDR_HAS_ASAN
-static _Thread_local sdr_fiber_ctx_t *_sdr_tls_asan_from_ctx = NULL;
+static SDR_NO_SANITIZE_STACK void sdr_asan_finish_switch(sdr_fiber_ctx_t *cur)
+{
+    const void *old_bottom = NULL;
+    size_t old_size = 0;
+    __sanitizer_finish_switch_fiber(cur->asan_fake_stack, &old_bottom, &old_size);
+    sdr_fiber_ctx_t *prev = cur->asan_from_ctx;
+    cur->asan_from_ctx = NULL;
+    if (prev != NULL && prev->stack_bottom == NULL && old_bottom != NULL) {
+        prev->stack_bottom = old_bottom;
+        prev->stack_size = old_size;
+    }
+}
 #endif
 
 static SDR_NO_SANITIZE_STACK void sdr_fiber_entry_c(sdr_fiber_ctx_t *ctx)
 {
 #if SDR_HAS_ASAN
-    const void *old_bottom = NULL;
-    size_t old_size = 0;
-    __sanitizer_finish_switch_fiber(ctx->asan_fake_stack, &old_bottom, &old_size);
-    sdr_fiber_ctx_t *prev = _sdr_tls_asan_from_ctx;
-    _sdr_tls_asan_from_ctx = NULL;
-    if (prev != NULL && prev->stack_bottom == NULL && old_bottom != NULL) {
-        prev->stack_bottom = old_bottom;
-        prev->stack_size = old_size;
-    }
+    sdr_asan_finish_switch(ctx);
 #endif
     void (*fn)(void *) = ctx->entry_fn;
     void *arg = ctx->entry_arg;
@@ -1456,7 +1459,9 @@ SDR_NO_SANITIZE_STACK void sdr_fiber_switch(void *from_raw, void *to_raw, int32_
     sdr_fiber_ctx_t *from = (sdr_fiber_ctx_t *)from_raw;
     sdr_fiber_ctx_t *to = (sdr_fiber_ctx_t *)to_raw;
 #if SDR_HAS_ASAN
-    _sdr_tls_asan_from_ctx = (from_exiting != 0) ? NULL : from;
+    /* Pass the switch-source context directly on `to` so migration across OS workers
+     * never touches TLS or caches a stale worker TLS address across `sdr_fiber_switch_raw`. */
+    to->asan_from_ctx = (from_exiting != 0) ? NULL : from;
     __sanitizer_start_switch_fiber(
         (from_exiting != 0) ? NULL : &from->asan_fake_stack,
         to->stack_bottom,
@@ -1471,15 +1476,8 @@ SDR_NO_SANITIZE_STACK void sdr_fiber_switch(void *from_raw, void *to_raw, int32_
 #endif
     sdr_fiber_switch_raw(from, to);
 #if SDR_HAS_ASAN
-    const void *old_bottom = NULL;
-    size_t old_size = 0;
-    __sanitizer_finish_switch_fiber(from->asan_fake_stack, &old_bottom, &old_size);
-    sdr_fiber_ctx_t *prev = _sdr_tls_asan_from_ctx;
-    _sdr_tls_asan_from_ctx = NULL;
-    if (prev != NULL && prev->stack_bottom == NULL && old_bottom != NULL) {
-        prev->stack_bottom = old_bottom;
-        prev->stack_size = old_size;
-    }
+    __asm__ volatile("" : "+r"(from) : : "memory");
+    sdr_asan_finish_switch(from);
 #endif
 }
 

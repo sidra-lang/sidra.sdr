@@ -293,6 +293,7 @@ extern data TimerNode {
     q_next: Option (Cell TimerNode),
     io_pd: Option (Cell PollDesc),
     io_is_write: Bool,
+    io_expected_seq: Int,
     result_code: Int32,
     wait_group: Option (Cell WaitAnyGroup),
 }
@@ -305,8 +306,8 @@ extern data PollDesc {
     raw_handle: Int,
     gen: Int,
     slot_idx: Int,
-    rg_ready: Bool,
-    wg_ready: Bool,
+    rg_seq: Int,
+    wg_seq: Int,
     rg_head: Option (Cell TimerNode),
     rg_tail: Option (Cell TimerNode),
     wg_head: Option (Cell TimerNode),
@@ -3643,24 +3644,29 @@ def pollDescAllocLocked(): Option (Cell PollDesc) = {
 def pollDescRecycleLocked(pd: Cell PollDesc): Void = {
     pd.in_use <- false;
     pd.closing <- false;
-    pd.rg_ready <- false;
-    pd.wg_ready <- false;
     pd.rg_head <- None;
     pd.rg_tail <- None;
     pd.wg_head <- None;
     pd.wg_tail <- None;
     pd.refs <- 0i32;
     pd.hash_next <- -1;
-    pd.free_next <- @gPollFreeHead();
-    gPollFreeHead() <- @pd.slot_idx
+    // Permanently retire slot if 40-bit token generation space is exhausted.
+    if (@pd.gen < 1099511627775) {
+        pd.free_next <- @gPollFreeHead();
+        gPollFreeHead() <- @pd.slot_idx
+    } else {
+        pd.free_next <- -1
+    }
 }
 
 def pollTokenEncode(pd: Cell PollDesc): Int =
     (@pd.gen << 24) | (@pd.slot_idx & 16777215)
 
-// Generation-safe event dispatch: validates exact `(slotIdx, gen)` AND claims waiters /
-// sets readiness flags atomically under `muFiberPoll()` (the retirement lock), then
-// unparks all winners strictly outside the lock.
+// Generation-safe event dispatch: validates exact `(slotIdx, gen)`, unconditionally
+// advances per-direction monotonic sequence numbers (so concurrent `Try -> WouldBlock -> Park`
+// racers never miss an edge even when another waiter like `peek` drains the queue without
+// draining kernel bytes), claims waiters atomically under `muFiberPoll()`, and unparks
+// all winners strictly outside the lock.
 def pollHandleReadyEvents(evBuf: Cell RtPollEvent, count: Int): Void = {
     let wakeHead: Cell (Option (Cell SdrFiber)) = __rtAlloca();
     let wakeTail: Cell (Option (Cell SdrFiber)) = __rtAlloca();
@@ -3679,17 +3685,13 @@ def pollHandleReadyEvents(evBuf: Cell RtPollEvent, count: Int): Void = {
                 if (@pd.in_use && !@pd.closing && @pd.gen == gen) {
                     if ((flags & 21) != 0) {
                         // readable (1) | readClosed (4) | error (16)
-                        match @pd.rg_head {
-                            Some(_) -> pdWakeAllLocked(pd.rg_head, pd.rg_tail, 1i32, 0i32, wakeHead, wakeTail),
-                            None -> pd.rg_ready <- true,
-                        }
+                        pd.rg_seq <- @pd.rg_seq + 1;
+                        pdWakeAllLocked(pd.rg_head, pd.rg_tail, 1i32, 0i32, wakeHead, wakeTail)
                     };
                     if ((flags & 26) != 0) {
                         // writable (2) | writeClosed (8) | error (16)
-                        match @pd.wg_head {
-                            Some(_) -> pdWakeAllLocked(pd.wg_head, pd.wg_tail, 1i32, 0i32, wakeHead, wakeTail),
-                            None -> pd.wg_ready <- true,
-                        }
+                        pd.wg_seq <- @pd.wg_seq + 1;
+                        pdWakeAllLocked(pd.wg_head, pd.wg_tail, 1i32, 0i32, wakeHead, wakeTail)
                     }
                 },
             None -> (),
@@ -3818,8 +3820,8 @@ pub extern "sdr_fiber_io_register" def rt_sdr_fiber_io_register(
                         pd.is_listener <- isList;
                         pd.src_kind <- srcKind;
                         pd.raw_handle <- rawHandle;
-                        pd.rg_ready <- false;
-                        pd.wg_ready <- false;
+                        pd.rg_seq <- 1;
+                        pd.wg_seq <- 1;
                         pd.rg_head <- None;
                         pd.rg_tail <- None;
                         pd.wg_head <- None;
@@ -3886,8 +3888,8 @@ pub extern "sdr_fiber_io_closing" def rt_sdr_fiber_io_closing(srcKind: Int32, ra
                                 pd.closing <- true;
                                 pd.in_use <- false;
                                 pd.gen <- @pd.gen + 1;
-                                pd.rg_ready <- false;
-                                pd.wg_ready <- false;
+                                pd.rg_seq <- @pd.rg_seq + 1;
+                                pd.wg_seq <- @pd.wg_seq + 1;
                                 let h = __rtAtomicLoad(gNetpollHandle(), ordAcquire());
                                 if (h > 0) {
                                     match @gPollFnRem() {
@@ -3926,11 +3928,11 @@ pub extern "sdr_fiber_io_notify" def rt_sdr_fiber_io_notify(srcKind: Int32, rawH
         match pollDescLookupLocked(srcKind, rawHandle) {
             Some(pd) if (!@pd.closing) -> {
                 if (action == 0i32 || action == 2i32) {
-                    pd.rg_ready <- true;
+                    pd.rg_seq <- @pd.rg_seq + 1;
                     pdWakeAllLocked(pd.rg_head, pd.rg_tail, 1i32, 0i32, wakeHead, wakeTail)
                 };
                 if (action == 1i32 || action == 2i32) {
-                    pd.wg_ready <- true;
+                    pd.wg_seq <- @pd.wg_seq + 1;
                     pdWakeAllLocked(pd.wg_head, pd.wg_tail, 1i32, 0i32, wakeHead, wakeTail)
                 }
             },
@@ -3943,10 +3945,28 @@ pub extern "sdr_fiber_io_notify" def rt_sdr_fiber_io_notify(srcKind: Int32, rawH
 pub extern "sdr_fiber_io_closing_fn" def rt_sdr_fiber_io_closing_fn(): CFnPtr ((Int32, Int, Int32) -> Void) =
     __rtFnPtr(rt_sdr_fiber_io_notify)
 
-pub extern "sdr_fiber_io_wait_deadline" def rt_sdr_fiber_io_wait_deadline(
+pub extern "sdr_fiber_io_seq" def rt_sdr_fiber_io_seq(
+    srcKind: Int32,
+    rawHandle: Int,
+    isWrite: Int32
+): Int =
+    if (__rtAtomicLoad(gPollTabInited(), ordAcquire()) == 0i32) -7
+    else {
+        c_mutex_lock(muFiberPoll());
+        let seq = match pollDescLookupLocked(srcKind, rawHandle) {
+            Some(pd) if (!@pd.closing) ->
+                if (isWrite != 0i32) @pd.wg_seq else @pd.rg_seq,
+            _ -> -7,
+        };
+        c_mutex_unlock(muFiberPoll());
+        seq
+    }
+
+pub extern "sdr_fiber_io_wait_seq" def rt_sdr_fiber_io_wait_seq(
     srcKind: Int32,
     rawHandle: Int,
     isWrite: Int32,
+    observedSeq: Int,
     deadlineNs: Int
 ): Int32 = match curFiberOpt() {
     None -> -1i32,
@@ -3958,15 +3978,14 @@ pub extern "sdr_fiber_io_wait_deadline" def rt_sdr_fiber_io_wait_deadline(
         let acquiredPd: Cell (Option (Cell PollDesc)) = cell None;
         match pdOpt {
             Some(pd) if (!@pd.closing) -> {
-                let qEmpty =
-                    if (isW) match @pd.wg_head { None -> true, Some(_) -> false }
-                    else match @pd.rg_head { None -> true, Some(_) -> false };
-                let readyFlag = if (isW) @pd.wg_ready else @pd.rg_ready;
-                if (readyFlag && qEmpty) {
-                    if (isW) pd.wg_ready <- false else pd.rg_ready <- false;
-                    fastRes <- 0i32
-                } else if (deadlineNs > 0 && deadlineNs <= c_time_mono_ns()) {
+                // Always check deadline expiration BEFORE accepting a new readiness sequence
+                // so a contending reader/writer cannot keep an expired no-progress call
+                // retrying past its finite deadline indefinitely.
+                let curSeq = if (isW) @pd.wg_seq else @pd.rg_seq;
+                if (deadlineNs > 0 && deadlineNs <= c_time_mono_ns()) {
                     fastRes <- -6i32
+                } else if (observedSeq > 0 && curSeq != observedSeq) {
+                    fastRes <- 0i32
                 } else {
                     pd.refs <- @pd.refs + 1i32;
                     acquiredPd <- Some(pd)
@@ -3994,6 +4013,7 @@ pub extern "sdr_fiber_io_wait_deadline" def rt_sdr_fiber_io_wait_deadline(
                 node.park_gen <- gen;
                 node.io_pd <- Some(pd);
                 node.io_is_write <- isW;
+                node.io_expected_seq <- observedSeq;
                 node.result_code <- 0i32;
 
                 f.io_waiter <- Some(node);
@@ -4024,6 +4044,13 @@ pub extern "sdr_fiber_io_wait_deadline" def rt_sdr_fiber_io_wait_deadline(
         }
     },
 }
+
+pub extern "sdr_fiber_io_wait_deadline" def rt_sdr_fiber_io_wait_deadline(
+    srcKind: Int32,
+    rawHandle: Int,
+    isWrite: Int32,
+    deadlineNs: Int
+): Int32 = rt_sdr_fiber_io_wait_seq(srcKind, rawHandle, isWrite, 0, deadlineNs)
 
 pub extern "sdr_fiber_io_wait" def rt_sdr_fiber_io_wait(
     srcKind: Int32,
@@ -4196,19 +4223,16 @@ def fiberPostSwitch(w: Cell FiberWorker, f: Cell SdrFiber): Void = match @f.park
                         node.state <- 3i32;
                         node.result_code <- -7i32;
                         node.fiber <- None
+                    } else if (dl > 0 && dl <= c_time_mono_ns()) {
+                        node.state <- 2i32;
+                        node.result_code <- -6i32;
+                        node.fiber <- None
                     } else {
-                        let qEmpty =
-                            if (isW) match @pd.wg_head { None -> true, Some(_) -> false }
-                            else match @pd.rg_head { None -> true, Some(_) -> false };
-                        let readyFlag = if (isW) @pd.wg_ready else @pd.rg_ready;
-                        if (readyFlag && qEmpty) {
-                            if (isW) pd.wg_ready <- false else pd.rg_ready <- false;
+                        let curSeq = if (isW) @pd.wg_seq else @pd.rg_seq;
+                        let expSeq = @node.io_expected_seq;
+                        if (expSeq > 0 && curSeq != expSeq) {
                             node.state <- 1i32;
                             node.result_code <- 0i32;
-                            node.fiber <- None
-                        } else if (dl > 0 && dl <= c_time_mono_ns()) {
-                            node.state <- 2i32;
-                            node.result_code <- -6i32;
                             node.fiber <- None
                         } else {
                             if (isW) pdWaitPushBackLocked(pd.wg_head, pd.wg_tail, node)
@@ -4458,14 +4482,18 @@ def workerFindWork(w: Cell FiberWorker, evBuf: Cell RtPollEvent): Option (Cell S
         }
     };
 
-    // 2. Periodic global queue & non-blocking netpoll fairness check (every 61 ticks)
+    // 2. Bounded fairness across netpoll, global queue, and pinned callbacks:
+    //    - Every 64 ticks: non-blocking netpoll check + reserved global-queue turn
+    //    - Every 32 ticks (tick & 31 == 0): reserved global-queue turn (never shadowed by pinned/local!)
+    //    - Every 32 ticks (tick & 31 == 16): reserved pinned-queue turn (never shadowed by local!)
     let fairPick: Option (Cell SdrFiber) =
-        if (tick % 61 == 0) {
+        if ((tick & 63) == 0) {
             let _ = fiberNetpollTryPoll(w, evBuf, 0, false);
-            match workerPinnedPop(w) {
-                Some(f) -> Some(f),
-                None -> fiberGlobalPopOne(),
-            }
+            fiberGlobalPopOne()
+        } else if ((tick & 31) == 0) {
+            fiberGlobalPopOne()
+        } else if ((tick & 31) == 16) {
+            workerPinnedPop(w)
         } else None;
 
     match fairPick {
