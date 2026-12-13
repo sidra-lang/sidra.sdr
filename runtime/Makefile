@@ -14,8 +14,8 @@ SYS_FS_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(SYS_FS_SEED))
 RUNTIME_SRCS := $(wildcard src/*.sdr)
 
 # Source files
-SRCS = $(RUNTIME_SRCS) sdr_pal.c sdr_os_fs.c sdr_os_net.c sdr_os_proc.c
-OBJS = runtime_sdr.o sys_fs_sdr.o sdr_pal.o sdr_os_fs.o sdr_os_net.o sdr_os_proc.o
+SRCS = $(RUNTIME_SRCS) sdr_pal.c sdr_os_fs.c sdr_os_net.c sdr_os_poll.c sdr_os_proc.c
+OBJS = runtime_sdr.o sys_fs_sdr.o sdr_pal.o sdr_os_fs.o sdr_os_net.o sdr_os_poll.o sdr_os_proc.o
 
 # Output directory (project root)
 OUT_DIR = ../..

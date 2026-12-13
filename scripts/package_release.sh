@@ -136,10 +136,12 @@ if [ "${PACKAGE_DARWIN_X86_64:-0}" = "1" ] && [ "$OS_NAME" = "darwin" ] && [ "$A
     p4=$!
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_os_net.c -o "$X64_DIR/sdr_os_net.o" &
     p5=$!
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_os_proc.c -o "$X64_DIR/sdr_os_proc.o" &
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_os_poll.c -o "$X64_DIR/sdr_os_poll.o" &
     p6=$!
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_os_proc.c -o "$X64_DIR/sdr_os_proc.o" &
+    p7=$!
     wait_rc=0
-    for pid in "$p1" "$p2" "$p3" "$p4" "$p5" "$p6"; do
+    for pid in "$p1" "$p2" "$p3" "$p4" "$p5" "$p6" "$p7"; do
         wait "$pid" || wait_rc=$?
     done
     if [ "$wait_rc" -ne 0 ]; then
@@ -147,7 +149,7 @@ if [ "${PACKAGE_DARWIN_X86_64:-0}" = "1" ] && [ "$OS_NAME" = "darwin" ] && [ "$A
     fi
     ar rcs "$X64_DIR/libsidra_runtime.a" \
         "$X64_DIR/runtime.o" "$X64_DIR/sys_fs.o" \
-        "$X64_DIR/sdr_pal.o" "$X64_DIR/sdr_os_fs.o" "$X64_DIR/sdr_os_net.o" "$X64_DIR/sdr_os_proc.o"
+        "$X64_DIR/sdr_pal.o" "$X64_DIR/sdr_os_fs.o" "$X64_DIR/sdr_os_net.o" "$X64_DIR/sdr_os_poll.o" "$X64_DIR/sdr_os_proc.o"
 
     SIDRA_TARGET_ARCH=x86_64 CC="$CC" "$PKG_BIN" build --runtime "$X64_DIR/libsidra_runtime.a" -O2 -o "$X64_DIR/sidra"
     package_one "darwin" "x86_64" "$X64_DIR/sidra" "$X64_DIR/libsidra_runtime.a"

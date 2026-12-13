@@ -1,0 +1,2278 @@
+// End-to-end verification suite for `sys.io`, `sys.poll`, and non-blocking `sys.net`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesLen, bytesGet, bytesSet, bytesPushStr, bytesPushSlice, bytesToString, bytesSliceToString, bytesFromString}
+use std.str.intToStr
+use std.path.isWinHost
+use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove}
+use std.conc.{spawn, await, atomicNew, atomicLoad, atomicStore, atomicAdd}
+use sys.time.{monotonicMs, sleepMs}
+use sys.io.{
+    IoError, IoBrokenPipe, IoConnReset, IoConnRefused, IoTimedOut, IoClosed, IoInvalidArg, IoOs,
+    TryIo, Ready, WouldBlock, IoErr,
+    ioErrorToString, ioErrorFromRaw, tryIoIsWouldBlock, tryIoToResult
+}
+use sys.poll.{
+    Poller, Waker, PollSource, pollSourceFromNetHandle, PollToken, pollTokenValue,
+    TriggerMode, Edge, Oneshot, Level,
+    Interest, interestRead, interestWrite, interestReadWrite, interestWithMode,
+    PollTimeout, BlockForever, NonBlocking, AfterMs,
+    PollEvent, PollEvents, pollEventsMaxCap, pollEventsNew, pollEventsCap, pollEventAt, pollEventsForEach,
+    pollerNew, pollerClose, withPoller, pollerWaker, wake,
+    pollerRegister, pollerModify, pollerRemove, pollWait
+}
+use sys.net.{
+    TcpListener, TcpStream, ShutdownWrite,
+    tcpListen, tcpLocalPort, tcpCloseListener, tcpClose, tcpShutdown,
+    tcpAccept, tcpReadBytes, tcpSetReadTimeout, tcpSetWriteTimeout,
+    tcpSetNonBlocking, tcpListenerSetNonBlocking,
+    tcpTryAccept, tcpTryReadBytes, tcpTryReadBytesAt, tcpTryWriteBytes, tcpTryWriteBytesAt,
+    tcpConnectNonBlocking, tcpTakeError,
+    tcpConnect, tcpWriteBytes, tcpReadExactBytes
+}
+
+extern "gc_collect_major" def gcCollectMajor(): Void
+
+def unwrapOk(res: Result a e, label: String): a = match res {
+    Ok(v) -> v,
+    Err(_) -> panic("unexpected Err in " + label),
+}
+
+def unwrapIo(res: Result a IoError, label: String): a = match res {
+    Ok(v) -> v,
+    Err(e) -> panic(label + ": " + ioErrorToString(e)),
+}
+
+def makeLoopbackPair(listener: TcpListener, port: Int): (TcpStream, TcpStream) = {
+    let client = match tcpConnectNonBlocking("127.0.0.1", port) {
+        Ready(s) -> s,
+        WouldBlock -> panic("makeLoopbackPair connect WouldBlock"),
+        IoErr(e) -> panic("makeLoopbackPair connect failed: " + ioErrorToString(e)),
+    };
+    let srvOpt: Cell (Option TcpStream) = cell None;
+    let connected = cell false;
+    let _ = unwrapIo(withPoller((p) -> {
+        let evs = pollEventsNew(16);
+        pollerRegister(p, listener, PollToken(1), interestRead())?;
+        pollerRegister(p, client, PollToken(2), interestWrite())?;
+        let deadline = monotonicMs() + 5000;
+        while ((match @srvOpt { None -> true, Some(_) -> false } || !@connected) && monotonicMs() < deadline) {
+            let n = pollWait(p, evs, AfterMs(200))?;
+            pollEventsForEach(evs, n, (ev) -> {
+                if (ev.token == PollToken(1) && ev.readable) {
+                    let accepting = cell true;
+                    while (@accepting) {
+                        match tcpTryAccept(listener) {
+                            Ready(s) -> srvOpt <- Some(s),
+                            WouldBlock -> accepting <- false,
+                            IoErr(e) -> panic("makeLoopbackPair accept err: " + ioErrorToString(e)),
+                        }
+                    }
+                } else if (ev.token == PollToken(2) && (ev.writable || ev.error)) {
+                    let _ = unwrapIo(tcpTakeError(client), "makeLoopbackPair takeError");
+                    connected <- true
+                } else ()
+            })
+        };
+        pollerRemove(p, listener)?;
+        pollerRemove(p, client)?;
+        Ok(())
+    }), "makeLoopbackPair");
+    if (!@connected) panic("makeLoopbackPair client connect timed out");
+    match @srvOpt {
+        Some(srv) -> (srv, client),
+        None -> panic("makeLoopbackPair accept timed out"),
+    }
+}
+
+def writeAllNonBlocking(stream: TcpStream, payload: Bytes): Void = {
+    let total = bytesLen(payload);
+    let sent = cell 0;
+    let _ = unwrapIo(withPoller((p) -> {
+        let evs = pollEventsNew(8);
+        pollerRegister(p, stream, PollToken(1), interestWrite())?;
+        let deadline = monotonicMs() + 5000;
+        while (@sent < total && monotonicMs() < deadline) {
+            match tcpTryWriteBytesAt(stream, payload, @sent, total - @sent) {
+                Ready(n) -> {
+                    if (n <= 0) panic("writeAllNonBlocking wrote 0 bytes");
+                    sent <- @sent + n
+                },
+                WouldBlock -> {
+                    let _ = pollWait(p, evs, AfterMs(200))?;
+                    ()
+                },
+                IoErr(e) -> panic("writeAllNonBlocking err: " + ioErrorToString(e)),
+            }
+        };
+        pollerRemove(p, stream)?;
+        Ok(())
+    }), "writeAllNonBlocking");
+    if (@sent != total) panic("writeAllNonBlocking timed out")
+}
+
+def drainToWouldBlock(stream: TcpStream, scratch: Bytes): Bytes = {
+    let out = bytesNew();
+    let cap = bytesLen(scratch);
+    let draining = cell true;
+    while (@draining) {
+        match tcpTryReadBytes(stream, scratch, cap) {
+            Ready(0) -> draining <- false,
+            Ready(n) -> bytesPushSlice(out, scratch, 0, n),
+            WouldBlock -> draining <- false,
+            IoErr(e) -> panic("drainToWouldBlock err: " + ioErrorToString(e)),
+        }
+    };
+    out
+}
+
+def testSysIoAdts(): Void = {
+    assert(IoBrokenPipe == IoBrokenPipe);
+    assert(IoConnReset != IoConnRefused);
+    assert(ioErrorToString(IoBrokenPipe) == "broken pipe");
+    assert(ioErrorToString(IoConnReset) == "connection reset by peer");
+    assert(ioErrorToString(IoConnRefused) == "connection refused");
+    assert(ioErrorToString(IoTimedOut) == "operation timed out");
+    assert(ioErrorToString(IoClosed) == "resource closed");
+    assert(ioErrorToString(IoInvalidArg) == "invalid argument");
+    assert(ioErrorToString(IoOs(42, "disk")) == "disk (os error 42)");
+    assert(ioErrorToString(IoOs(99, "")) == "os error 99");
+    assert(ioErrorFromRaw(-3, "x") == IoBrokenPipe);
+    assert(ioErrorFromRaw(-4, "x") == IoConnReset);
+    assert(ioErrorFromRaw(-5, "x") == IoConnRefused);
+    assert(ioErrorFromRaw(-6, "x") == IoTimedOut);
+    assert(ioErrorFromRaw(-7, "x") == IoClosed);
+    assert(ioErrorFromRaw(-8, "x") == IoInvalidArg);
+    assert(ioErrorFromRaw(-1013, "perm") == IoOs(13, "perm"));
+
+    let t1: TryIo Int = Ready(7);
+    let t2: TryIo Int = WouldBlock;
+    let t3: TryIo Int = IoErr(IoClosed);
+    assert(t1 == Ready(7));
+    assert(t2 == WouldBlock);
+    assert(t3 == IoErr(IoClosed));
+    assert(!tryIoIsWouldBlock(t1));
+    assert(tryIoIsWouldBlock(t2));
+    assert(!tryIoIsWouldBlock(t3));
+    assert(tryIoToResult(t1) == Ok(Some(7)));
+    assert(tryIoToResult(t2) == Ok(None));
+    assert(tryIoToResult(t3) == Err(IoClosed));
+
+    // PollToken Eq, Ord, Hash in Map
+    let m: Map PollToken String = mapNew();
+    mapInsert(m, PollToken(100), "a");
+    mapInsert(m, PollToken(-5), "b");
+    assert(pollTokenValue(PollToken(100)) == 100);
+    assert(PollToken(-5) < PollToken(100));
+    assert(mapGet(m, PollToken(100)) == Some("a"));
+    assert(mapGet(m, PollToken(-5)) == Some("b"));
+}
+
+def testTimeoutsAndWaker(): Void = {
+    let p = unwrapIo(pollerNew(), "pollerNew");
+    let evs = pollEventsNew(16);
+    assert(pollEventsCap(evs) == 16);
+
+    // NonBlocking returns 0 immediately
+    let n0 = unwrapIo(pollWait(p, evs, NonBlocking), "pollWait NonBlocking");
+    assert(n0 == 0);
+
+    // Negative AfterMs rejected
+    match pollWait(p, evs, AfterMs(-5)) {
+        Err(IoInvalidArg) -> (),
+        _ -> panic("expected IoInvalidArg for AfterMs(-5)"),
+    };
+
+    // AfterMs(70) sleeps ~70ms and returns 0
+    let t0 = monotonicMs();
+    let n1 = unwrapIo(pollWait(p, evs, AfterMs(70)), "pollWait AfterMs");
+    let dt = monotonicMs() - t0;
+    assert(n1 == 0);
+    assert(dt >= 35);
+
+    // Waker coalescing: 5 wakes before pollWait collapse to 1 wakeup
+    let w = pollerWaker(p);
+    let preDone = atomicNew(0);
+    let preTask = spawn(() -> {
+        let i = cell 0;
+        while (@i < 5) {
+            let _ = unwrapIo(wake(w), "pre wake");
+            i <- @i + 1
+        };
+        atomicStore(preDone, 1);
+        1
+    });
+    while (atomicLoad(preDone) == 0) { sleepMs(1) };
+    let _ = await(preTask);
+    let n2 = unwrapIo(pollWait(p, evs, BlockForever), "pollWait after pre-wake");
+    assert(n2 == 0);
+    // No lingering second wakeup
+    let n3 = unwrapIo(pollWait(p, evs, NonBlocking), "pollWait after drained wake");
+    assert(n3 == 0);
+
+    // Cross-thread Waker interrupts a live BlockForever wait
+    let wakeTask = spawn(() -> {
+        sleepMs(40);
+        let _ = unwrapIo(wake(w), "live wake 1");
+        let _ = unwrapIo(wake(w), "live wake 2");
+        1
+    });
+    let t1 = monotonicMs();
+    let n4 = unwrapIo(pollWait(p, evs, BlockForever), "pollWait live BlockForever");
+    let dt2 = monotonicMs() - t1;
+    let _ = await(wakeTask);
+    assert(n4 == 0);
+    assert(dt2 < 4000);
+
+    // Close poller (idempotent), then wake returns Err(IoClosed)
+    pollerClose(p);
+    pollerClose(p);
+    match wake(w) {
+        Err(IoClosed) -> (),
+        _ -> panic("expected Err(IoClosed) after pollerClose"),
+    }
+}
+
+def testNonBlockingPrimitivesAndBackpressure(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "tcpListen");
+    let port = tcpLocalPort(listener);
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, true), "listenerSetNB");
+
+    // Empty listener returns WouldBlock
+    assert(match tcpTryAccept(listener) { WouldBlock -> true, _ -> false });
+
+    let (server, client) = makeLoopbackPair(listener, port);
+    let scratch = bytesZeroed(64);
+    assert(match tcpTryReadBytes(server, scratch, 64) { WouldBlock -> true, _ -> false });
+    assert(match tcpTryReadBytes(server, scratch, 65) { IoErr(IoInvalidArg) -> true, _ -> false });
+    assert(match tcpTryReadBytes(server, scratch, -1) { IoErr(IoInvalidArg) -> true, _ -> false });
+    assert(match tcpTryWriteBytes(client, scratch, 65) { IoErr(IoInvalidArg) -> true, _ -> false });
+    assert(match tcpTryWriteBytes(client, scratch, -1) { IoErr(IoInvalidArg) -> true, _ -> false });
+
+    // Large payload (384 KB) with backpressure on non-blocking write + Poller driven read/write
+    let totalBytes = 384 * 1024;
+    let sendBuf = bytesZeroed(totalBytes);
+    let bi = cell 0;
+    while (@bi < totalBytes) {
+        let k = @bi;
+        bytesSet(sendBuf, k, (k * 31 + 7) & 255);
+        bi <- k + 1
+    };
+
+    let recvBuf = bytesZeroed(16384);
+    let written = cell 0;
+    let received = cell 0;
+    let badByte = cell false;
+    let sawReadClosed = cell false;
+    let sawEof = cell false;
+    let shutSent = cell false;
+
+    let _ = unwrapIo(withPoller((p) -> {
+        let evs = pollEventsNew(16);
+        pollerRegister(p, client, PollToken(1), interestWrite())?;
+        pollerRegister(p, server, PollToken(2), interestRead())?;
+        let deadline = monotonicMs() + 10000;
+        while (@received < totalBytes && monotonicMs() < deadline) {
+            let n = pollWait(p, evs, AfterMs(200))?;
+            pollEventsForEach(evs, n, (ev) -> {
+                if (ev.token == PollToken(1) && ev.writable) {
+                    let writing = cell true;
+                    while (@writing && @written < totalBytes) {
+                        match tcpTryWriteBytesAt(client, sendBuf, @written, totalBytes - @written) {
+                            Ready(k) -> {
+                                if (k <= 0) writing <- false
+                                else written <- @written + k
+                            },
+                            WouldBlock -> writing <- false,
+                            IoErr(e) -> panic("backpressure write err: " + ioErrorToString(e)),
+                        }
+                    };
+                    if (@written >= totalBytes && !@shutSent) {
+                        shutSent <- true;
+                        let _ = unwrapIo(pollerRemove(p, client), "remove client");
+                        ()
+                    } else ()
+                } else if (ev.token == PollToken(2)) {
+                    let reading = cell true;
+                    while (@reading) {
+                        match tcpTryReadBytes(server, recvBuf, 16384) {
+                            Ready(0) -> reading <- false,
+                            Ready(k) -> {
+                                let j = cell 0;
+                                while (@j < k) {
+                                    let idx = @received + @j;
+                                    let exp = (idx * 31 + 7) & 255;
+                                    if (bytesGet(recvBuf, @j) != exp) badByte <- true else ();
+                                    j <- @j + 1
+                                };
+                                received <- @received + k
+                            },
+                            WouldBlock -> reading <- false,
+                            IoErr(e) -> panic("backpressure read err: " + ioErrorToString(e)),
+                        }
+                    }
+                } else ()
+            })
+        };
+
+        // Drain server to WouldBlock, then half-close client write side to verify `readClosed` + EOF
+        let _ = drainToWouldBlock(server, recvBuf);
+        let _ = unwrapOk(tcpShutdown(client, ShutdownWrite), "shutdownWrite");
+        let eofDeadline = monotonicMs() + 3000;
+        while ((!@sawReadClosed || !@sawEof) && monotonicMs() < eofDeadline) {
+            let n = pollWait(p, evs, AfterMs(200))?;
+            pollEventsForEach(evs, n, (ev) -> {
+                if (ev.token == PollToken(2)) {
+                    if (ev.readClosed) sawReadClosed <- true else ();
+                    match tcpTryReadBytes(server, recvBuf, 64) {
+                        Ready(0) -> sawEof <- true,
+                        WouldBlock -> (),
+                        Ready(_) -> (),
+                        IoErr(e) -> panic("eof read err: " + ioErrorToString(e)),
+                    }
+                } else ()
+            })
+        };
+        pollerRemove(p, server)?;
+        Ok(())
+    }), "backpressure");
+
+    assert(@written == totalBytes);
+    assert(@received == totalBytes);
+    assert(!@badByte);
+    assert(@sawEof);
+    assert(@sawReadClosed);
+
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener);
+
+    // Verify tcpConnectNonBlocking + tcpTakeError observes connection refused on closed port
+    let deadListener = unwrapOk(tcpListen("127.0.0.1", 0), "deadListener");
+    let deadPort = tcpLocalPort(deadListener);
+    tcpCloseListener(deadListener);
+    match tcpConnectNonBlocking("127.0.0.1", deadPort) {
+        IoErr(IoConnRefused) -> (),
+        IoErr(e) -> panic("expected IoConnRefused, got: " + ioErrorToString(e)),
+        WouldBlock -> panic("unexpected WouldBlock on closed port connect"),
+        Ready(deadSock) -> {
+            let gotRefused = cell false;
+            let _ = unwrapIo(withPoller((p) -> {
+                let evs = pollEventsNew(8);
+                pollerRegister(p, deadSock, PollToken(77), interestWrite())?;
+                let deadline = monotonicMs() + 5000;
+                while (!@gotRefused && monotonicMs() < deadline) {
+                    let n = pollWait(p, evs, AfterMs(500))?;
+                    if (n > 0) {
+                        match tcpTakeError(deadSock) {
+                            Err(IoConnRefused) -> gotRefused <- true,
+                            Err(e) -> panic("expected IoConnRefused from tcpTakeError, got: " + ioErrorToString(e)),
+                            Ok(()) -> panic("expected error on closed port, got Ok(())"),
+                        }
+                    } else ()
+                };
+                let _ = pollerRemove(p, deadSock);
+                Ok(())
+            }), "refused connect poll");
+            tcpClose(deadSock);
+            assert(@gotRefused)
+        },
+    }
+}
+
+def testTriggerModesAndRemove(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "tcpListen modes");
+    let port = tcpLocalPort(listener);
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, true), "listenerSetNB modes");
+
+    // 1. Edge mode: partial read does NOT re-trigger; drain to WouldBlock + new data DOES re-trigger
+    {
+        let (server, client) = makeLoopbackPair(listener, port);
+        let _ = unwrapIo(withPoller((p) -> {
+            let evs = pollEventsNew(8);
+            pollerRegister(p, server, PollToken(10), interestRead())?;
+            writeAllNonBlocking(client, bytesFromString("0123456789abcdef0123456789abcdef"));
+
+            let n1 = pollWait(p, evs, AfterMs(2000))?;
+            assert(n1 == 1);
+            let ev1 = pollEventAt(evs, 0);
+            assert(ev1.token == PollToken(10) && ev1.readable);
+
+            // Read ONLY 8 bytes (24 bytes still unread; do NOT drain to WouldBlock)
+            let part = bytesZeroed(8);
+            match tcpTryReadBytes(server, part, 8) {
+                Ready(k) -> assert(k == 8 && bytesToString(part) == "01234567"),
+                _ -> panic("expected 8 bytes on Edge partial read"),
+            };
+
+            // Must NOT re-trigger while unread bytes remain
+            let n2 = pollWait(p, evs, AfterMs(60))?;
+            assert(n2 == 0);
+
+            // Drain remaining 24 bytes until WouldBlock
+            let scratch = bytesZeroed(64);
+            let rest = drainToWouldBlock(server, scratch);
+            assert(bytesToString(rest) == "89abcdef0123456789abcdef");
+
+            // Now send 16 fresh bytes -> MUST trigger again!
+            writeAllNonBlocking(client, bytesFromString("FRESH_EDGE_DATA!"));
+            let n3 = pollWait(p, evs, AfterMs(2000))?;
+            assert(n3 == 1);
+            assert(pollEventAt(evs, 0).token == PollToken(10) && pollEventAt(evs, 0).readable);
+            let fresh = drainToWouldBlock(server, scratch);
+            assert(bytesToString(fresh) == "FRESH_EDGE_DATA!");
+
+            pollerRemove(p, server)?;
+            Ok(())
+        }), "edge mode");
+        tcpClose(server);
+        tcpClose(client)
+    };
+
+    // 2. Oneshot mode (read-only AND read+write dual-filter disarm)
+    {
+        let (server, client) = makeLoopbackPair(listener, port);
+        let _ = unwrapIo(withPoller((p) -> {
+            let evs = pollEventsNew(8);
+            let scratch = bytesZeroed(64);
+            pollerRegister(p, server, PollToken(20), interestWithMode(interestRead(), Oneshot))?;
+
+            writeAllNonBlocking(client, bytesFromString("first"));
+            let n1 = pollWait(p, evs, AfterMs(2000))?;
+            assert(n1 == 1 && pollEventAt(evs, 0).token == PollToken(20) && pollEventAt(evs, 0).readable);
+            let firstStr = bytesToString(drainToWouldBlock(server, scratch));
+            assert(firstStr == "first");
+
+            // Send second batch while Oneshot is disarmed -> MUST NOT fire
+            writeAllNonBlocking(client, bytesFromString("second"));
+            let n2 = pollWait(p, evs, AfterMs(60))?;
+            assert(n2 == 0);
+
+            // Re-arm via pollerModify -> MUST fire now!
+            pollerModify(p, server, PollToken(21), interestWithMode(interestRead(), Oneshot))?;
+            let n3 = pollWait(p, evs, AfterMs(2000))?;
+            assert(n3 == 1 && pollEventAt(evs, 0).token == PollToken(21) && pollEventAt(evs, 0).readable);
+            let secondStr = bytesToString(drainToWouldBlock(server, scratch));
+            assert(secondStr == "second");
+
+            // Dual-filter Oneshot (read+write): fires once on writable and disarms read too
+            pollerModify(p, server, PollToken(22), interestWithMode(interestReadWrite(), Oneshot))?;
+            let n4 = pollWait(p, evs, AfterMs(2000))?;
+            assert(n4 == 1 && pollEventAt(evs, 0).token == PollToken(22) && pollEventAt(evs, 0).writable);
+            writeAllNonBlocking(client, bytesFromString("third"));
+            let n5 = pollWait(p, evs, AfterMs(60))?;
+            assert(n5 == 0);
+
+            pollerRemove(p, server)?;
+            Ok(())
+        }), "oneshot mode");
+        tcpClose(server);
+        tcpClose(client)
+    };
+
+    // 3. Level mode: unread bytes keep firing on subsequent pollWait until drained
+    {
+        let (server, client) = makeLoopbackPair(listener, port);
+        let _ = unwrapIo(withPoller((p) -> {
+            let evs = pollEventsNew(8);
+            pollerRegister(p, server, PollToken(30), interestWithMode(interestRead(), Level))?;
+
+            writeAllNonBlocking(client, bytesFromString("12345678"));
+            let n1 = pollWait(p, evs, AfterMs(2000))?;
+            assert(n1 == 1 && pollEventAt(evs, 0).token == PollToken(30) && pollEventAt(evs, 0).readable);
+
+            // Read only 3 bytes -> 5 bytes remain
+            let b3 = bytesZeroed(3);
+            match tcpTryReadBytes(server, b3, 3) {
+                Ready(k) -> assert(k == 3 && bytesToString(b3) == "123"),
+                _ -> panic("expected 3 bytes in Level mode"),
+            };
+
+            // Must fire AGAIN immediately in Level mode
+            let n2 = pollWait(p, evs, AfterMs(1000))?;
+            assert(n2 == 1 && pollEventAt(evs, 0).token == PollToken(30) && pollEventAt(evs, 0).readable);
+
+            let scratch = bytesZeroed(32);
+            let tailStr = bytesToString(drainToWouldBlock(server, scratch));
+            assert(tailStr == "45678");
+
+            // After draining, Level mode stays quiet
+            let n3 = pollWait(p, evs, AfterMs(60))?;
+            assert(n3 == 0);
+
+            // 4. pollerRemove silences further events
+            pollerRemove(p, server)?;
+            writeAllNonBlocking(client, bytesFromString("ignored"));
+            let n4 = pollWait(p, evs, AfterMs(60))?;
+            assert(n4 == 0);
+            Ok(())
+        }), "level and remove");
+        tcpClose(server);
+        tcpClose(client)
+    };
+
+    tcpCloseListener(listener)
+}
+
+def testMulticoreStwGcDuringPollWait(): Void = {
+    let p = unwrapIo(pollerNew(), "gc pollerNew");
+    let w = pollerWaker(p);
+    let entered = atomicNew(0);
+
+    let waiter = spawn(() -> {
+        let evs = pollEventsNew(8);
+        let keep = "gc-live-across-poll-wait-payload-" + intToStr(12345);
+        atomicStore(entered, 1);
+        let n = unwrapIo(pollWait(p, evs, BlockForever), "gc pollWait");
+        n == 0 && keep == "gc-live-across-poll-wait-payload-12345"
+    });
+
+    while (atomicLoad(entered) == 0) { sleepMs(1) };
+    sleepMs(20);
+
+    let allocWorker = (seed: Int) -> {
+        let acc = cell 0;
+        let i = cell 0;
+        while (@i < 2000) {
+            let s = "alloc-" + intToStr(seed) + "-" + intToStr(@i);
+            acc <- @acc + strLen(s);
+            if (@i % 250 == 0) gcCollectMajor() else ();
+            i <- @i + 1
+        };
+        @acc
+    };
+
+    let t1 = spawn(() -> allocWorker(1));
+    let t2 = spawn(() -> allocWorker(2));
+    let mAcc = allocWorker(0);
+    let _ = await(t1) + await(t2) + mAcc;
+
+    let _ = unwrapIo(wake(w), "gc wake");
+    let waiterOk = await(waiter);
+    assert(waiterOk);
+    pollerClose(p)
+}
+
+data ConnState {
+    stream: TcpStream,
+    outBuf: Bytes,
+    outOff: Cell Int,
+    peerClosed: Cell Bool,
+}
+
+def testEdgeEchoReactorStress(numClients: Int): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "reactor listen");
+    let port = tcpLocalPort(listener);
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, true), "reactor listener NB");
+
+    let reactorDone = atomicNew(0);
+    let totalEchoed = atomicNew(0);
+
+    let reactor = spawn(() -> {
+        let _ = unwrapIo(withPoller((p) -> {
+            let evs = pollEventsNew(128);
+            let conns: Map PollToken ConnState = mapNew();
+            let nextTok = cell 100;
+            let closedCount = cell 0;
+            let scratch = bytesZeroed(8192);
+
+            pollerRegister(p, listener, PollToken(1), interestRead())?;
+            let deadline = monotonicMs() + 20000;
+
+            while (@closedCount < numClients && monotonicMs() < deadline) {
+                let n = pollWait(p, evs, AfterMs(200))?;
+                pollEventsForEach(evs, n, (ev) -> {
+                    if (ev.token == PollToken(1)) {
+                        let accepting = cell true;
+                        while (@accepting) {
+                            match tcpTryAccept(listener) {
+                                Ready(cs) -> {
+                                    let tok = PollToken(@nextTok);
+                                    nextTok <- @nextTok + 1;
+                                    let st = ConnState {
+                                        stream: cs,
+                                        outBuf: bytesNew(),
+                                        outOff: cell 0,
+                                        peerClosed: cell false,
+                                    };
+                                    mapInsert(conns, tok, st);
+                                    let _ = unwrapIo(pollerRegister(p, cs, tok, interestRead()), "reg conn");
+                                    ()
+                                },
+                                WouldBlock -> accepting <- false,
+                                IoErr(e) -> panic("reactor accept err: " + ioErrorToString(e)),
+                            }
+                        }
+                    } else match mapGet(conns, ev.token) {
+                        None -> (),
+                        Some(st) -> {
+                            let fatal = cell false;
+                            if (ev.readable || ev.readClosed) {
+                                let reading = cell true;
+                                while (@reading) {
+                                    match tcpTryReadBytes(st.stream, scratch, 8192) {
+                                        Ready(0) -> {
+                                            st.peerClosed <- true;
+                                            reading <- false
+                                        },
+                                        Ready(k) -> bytesPushSlice(st.outBuf, scratch, 0, k),
+                                        WouldBlock -> reading <- false,
+                                        IoErr(_) -> {
+                                            fatal <- true;
+                                            reading <- false
+                                        },
+                                    }
+                                }
+                            } else ();
+
+                            // Flush pending echo output non-blockingly
+                            if (!@fatal) {
+                                let flushing = cell true;
+                                while (@flushing && @(st.outOff) < bytesLen(st.outBuf)) {
+                                    let off = @(st.outOff);
+                                    let rem = bytesLen(st.outBuf) - off;
+                                    match tcpTryWriteBytesAt(st.stream, st.outBuf, off, rem) {
+                                        Ready(k) -> {
+                                            if (k <= 0) flushing <- false
+                                            else {
+                                                st.outOff <- off + k;
+                                                let _ = atomicAdd(totalEchoed, k);
+                                                ()
+                                            }
+                                        },
+                                        WouldBlock -> flushing <- false,
+                                        IoErr(_) -> {
+                                            fatal <- true;
+                                            flushing <- false
+                                        },
+                                    }
+                                }
+                            } else ();
+
+                            let hasPending = @(st.outOff) < bytesLen(st.outBuf);
+                            if (@fatal || (@(st.peerClosed) && !hasPending)) {
+                                let _ = pollerRemove(p, st.stream);
+                                let _ = mapRemove(conns, ev.token);
+                                tcpClose(st.stream);
+                                closedCount <- @closedCount + 1
+                            } else if (hasPending) {
+                                let _ = unwrapIo(pollerModify(p, st.stream, ev.token, interestReadWrite()), "mod rw");
+                                ()
+                            } else if (ev.writable) {
+                                let _ = unwrapIo(pollerModify(p, st.stream, ev.token, interestRead()), "mod r");
+                                ()
+                            } else ()
+                        },
+                    }
+                })
+            };
+            pollerRemove(p, listener)?;
+            assert(@closedCount == numClients);
+            Ok(())
+        }), "echo reactor");
+        atomicStore(reactorDone, 1);
+        1
+    });
+
+    // Build 3 payloads per client: 48B, 700B, 4096B
+    let makePayload = (cid: Int, size: Int) -> {
+        let b = bytesZeroed(size);
+        let i = cell 0;
+        while (@i < size) {
+            bytesSet(b, @i, (cid * 17 + @i * 13 + 5) & 255);
+            i <- @i + 1
+        };
+        b
+    };
+
+    let runBatch = (startId: Int, count: Int) -> {
+        let batchBytes = cell 0;
+        let i = cell 0;
+        while (@i < count) {
+            let cid = startId + @i;
+            let s = unwrapOk(tcpConnect("127.0.0.1", port), "client connect " + intToStr(cid));
+            let p1 = makePayload(cid, 48);
+            let p2 = makePayload(cid + 100, 700);
+            let p3 = makePayload(cid + 200, 4096);
+            let allSent = bytesNew();
+            bytesPushSlice(allSent, p1, 0, bytesLen(p1));
+            bytesPushSlice(allSent, p2, 0, bytesLen(p2));
+            bytesPushSlice(allSent, p3, 0, bytesLen(p3));
+            let _ = unwrapOk(tcpWriteBytes(s, p1, bytesLen(p1)), "c write p1");
+            let _ = unwrapOk(tcpWriteBytes(s, p2, bytesLen(p2)), "c write p2");
+            let _ = unwrapOk(tcpWriteBytes(s, p3, bytesLen(p3)), "c write p3");
+            let _ = unwrapOk(tcpShutdown(s, ShutdownWrite), "c shutdown");
+            let got = bytesZeroed(bytesLen(allSent));
+            let _ = unwrapOk(tcpReadExactBytes(s, got, bytesLen(allSent)), "c readExact");
+            assert(got == allSent);
+            tcpClose(s);
+            batchBytes <- @batchBytes + bytesLen(allSent);
+            i <- @i + 1
+        };
+        @batchBytes
+    };
+
+    let q = numClients / 4;
+    let c0 = spawn(() -> runBatch(0, q));
+    let c1 = spawn(() -> runBatch(q, q));
+    let c2 = spawn(() -> runBatch(q * 2, q));
+    let c3 = spawn(() -> runBatch(q * 3, numClients - q * 3));
+    let expectedTotal = await(c0) + await(c1) + await(c2) + await(c3);
+    let _ = await(reactor);
+    assert(atomicLoad(reactorDone) == 1);
+    assert(atomicLoad(totalEchoed) == expectedTotal);
+    tcpCloseListener(listener)
+}
+
+def readExactNonBlocking(stream: TcpStream, expectedLen: Int, scratch: Bytes): Bytes = {
+    let out = bytesNew();
+    let cap = bytesLen(scratch);
+    let deadline = monotonicMs() + 5000;
+    while (bytesLen(out) < expectedLen && monotonicMs() < deadline) {
+        let want = expectedLen - bytesLen(out);
+        let chunk = if (want < cap) want else cap;
+        match tcpTryReadBytes(stream, scratch, chunk) {
+            Ready(0) -> panic("readExactNonBlocking unexpected EOF"),
+            Ready(n) -> bytesPushSlice(out, scratch, 0, n),
+            WouldBlock -> sleepMs(1),
+            IoErr(e) -> panic("readExactNonBlocking err: " + ioErrorToString(e)),
+        }
+    };
+    assert(bytesLen(out) == expectedLen);
+    out
+}
+
+def testReregisterTokenIsolation(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "tcpListen rereg");
+    let port = tcpLocalPort(listener);
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, true), "listenerSetNB rereg");
+
+    // 1. Single-threaded remove + drain + re-register under new token must not emit stale event
+    {
+        let (server, client) = makeLoopbackPair(listener, port);
+        let scratch = bytesZeroed(64);
+        let _ = unwrapIo(withPoller((p) -> {
+            let evs = pollEventsNew(8);
+            pollerRegister(p, server, PollToken(1001), interestRead())?;
+            writeAllNonBlocking(client, bytesFromString("stale_payload"));
+            // Wait until the bytes actually arrive and drain them completely before re-registering
+            let staleStr = bytesToString(readExactNonBlocking(server, 13, scratch));
+            assert(staleStr == "stale_payload");
+            let _ = drainToWouldBlock(server, scratch);
+            pollerRemove(p, server)?;
+            pollerRegister(p, server, PollToken(1002), interestRead())?;
+            // Must NOT deliver any stale event carrying PollToken(1002)
+            let n0 = pollWait(p, evs, AfterMs(50))?;
+            assert(n0 == 0);
+            // Fresh data MUST deliver PollToken(1002)
+            writeAllNonBlocking(client, bytesFromString("fresh_payload"));
+            let n1 = pollWait(p, evs, AfterMs(2000))?;
+            assert(n1 == 1 && pollEventAt(evs, 0).token == PollToken(1002) && pollEventAt(evs, 0).readable);
+            let freshStr = bytesToString(readExactNonBlocking(server, 13, scratch));
+            assert(freshStr == "fresh_payload");
+            let _ = drainToWouldBlock(server, scratch);
+            pollerRemove(p, server)?;
+            Ok(())
+        }), "rereg single-thread");
+        tcpClose(server);
+        tcpClose(client)
+    };
+
+    // 2. Concurrent dequeue + drain + remove + re-register race (must NEVER deliver old event with new token)
+    {
+        let (server, client) = makeLoopbackPair(listener, port);
+        let p = unwrapIo(pollerNew(), "rereg race pollerNew");
+        let scratch = bytesZeroed(64);
+        let badNewTokenSeen = atomicNew(0);
+        let round = cell 0;
+        while (@round < 40) {
+            let r = @round;
+            let oldTok = 20000 + r * 2;
+            let newTok = oldTok + 1;
+            let _ = unwrapIo(pollerRegister(p, server, PollToken(oldTok), interestWithMode(interestRead(), Level)), "race reg old");
+            writeAllNonBlocking(client, bytesFromString("x"));
+
+            let entered = atomicNew(0);
+            let waiter = spawn(() -> {
+                let evs = pollEventsNew(8);
+                atomicStore(entered, 1);
+                let n = unwrapIo(pollWait(p, evs, AfterMs(40)), "race pollWait");
+                let i = cell 0;
+                while (@i < n) {
+                    let ev = pollEventAt(evs, @i);
+                    if (ev.token == PollToken(newTok)) {
+                        let _ = atomicAdd(badNewTokenSeen, 1);
+                        ()
+                    } else ();
+                    i <- @i + 1
+                };
+                n
+            });
+
+            while (atomicLoad(entered) == 0) { () };
+            // Guarantee the 1 byte actually arrived and is completely drained BEFORE re-registering newTok
+            let got = readExactNonBlocking(server, 1, scratch);
+            assert(bytesToString(got) == "x");
+            let _ = drainToWouldBlock(server, scratch);
+            let _ = unwrapIo(pollerRemove(p, server), "race remove old");
+            let _ = unwrapIo(pollerRegister(p, server, PollToken(newTok), interestRead()), "race reg new");
+
+            let _ = await(waiter);
+            let _ = unwrapIo(pollerRemove(p, server), "race remove new");
+            round <- r + 1
+        };
+        assert(atomicLoad(badNewTokenSeen) == 0);
+        pollerClose(p);
+        tcpClose(server);
+        tcpClose(client)
+    };
+
+    // 3. Close + OS fd reuse with a fresh socket must not leak old socket readiness under new token
+    {
+        let p = unwrapIo(pollerNew(), "reuse pollerNew");
+        let evs = pollEventsNew(8);
+        let (srv1, cli1) = makeLoopbackPair(listener, port);
+        let _ = unwrapIo(pollerRegister(p, srv1, PollToken(5001), interestWithMode(interestRead(), Level)), "reuse reg 1");
+        writeAllNonBlocking(cli1, bytesFromString("leftover"));
+        let nOld = unwrapIo(pollWait(p, evs, AfterMs(2000)), "reuse wait old");
+        assert(nOld == 1 && pollEventAt(evs, 0).token == PollToken(5001));
+        let _ = unwrapIo(pollerRemove(p, srv1), "reuse rem 1");
+        tcpClose(srv1);
+        tcpClose(cli1);
+
+        let (srv2, cli2) = makeLoopbackPair(listener, port);
+        let _ = unwrapIo(pollerRegister(p, srv2, PollToken(5002), interestRead()), "reuse reg 2");
+        let n0 = unwrapIo(pollWait(p, evs, AfterMs(50)), "reuse wait quiet");
+        assert(n0 == 0);
+        writeAllNonBlocking(cli2, bytesFromString("hello2"));
+        let n1 = unwrapIo(pollWait(p, evs, AfterMs(2000)), "reuse wait live");
+        assert(n1 == 1 && pollEventAt(evs, 0).token == PollToken(5002) && pollEventAt(evs, 0).readable);
+        let _ = unwrapIo(pollerRemove(p, srv2), "reuse rem 2");
+        pollerClose(p);
+        tcpClose(srv2);
+        tcpClose(cli2)
+    };
+
+    tcpCloseListener(listener)
+}
+
+def testModifyTriggerModeTransitions(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "tcpListen mod transitions");
+    let port = tcpLocalPort(listener);
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, true), "listenerSetNB mod transitions");
+    let (server, client) = makeLoopbackPair(listener, port);
+    let scratch = bytesZeroed(64);
+    let b4 = bytesZeroed(4);
+    let b1 = bytesZeroed(1);
+
+    let _ = unwrapIo(withPoller((p) -> {
+        let evs = pollEventsNew(8);
+
+        // 1. Edge -> Level (must clear EV_CLEAR / edge latch so unread bytes fire repeatedly)
+        pollerRegister(p, server, PollToken(101), interestWithMode(interestRead(), Edge))?;
+        writeAllNonBlocking(client, bytesFromString("0123456789abcdef"));
+        let n1 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n1 == 1 && pollEventAt(evs, 0).token == PollToken(101) && pollEventAt(evs, 0).readable);
+        match tcpTryReadBytes(server, b4, 4) {
+            Ready(k) -> assert(k == 4 && bytesToString(b4) == "0123"),
+            _ -> panic("expected 4 bytes in Edge->Level step"),
+        };
+        let nEdgeQuiet = pollWait(p, evs, AfterMs(40))?;
+        assert(nEdgeQuiet == 0);
+
+        pollerModify(p, server, PollToken(102), interestWithMode(interestRead(), Level))?;
+        let n2 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n2 == 1 && pollEventAt(evs, 0).token == PollToken(102) && pollEventAt(evs, 0).readable);
+        match tcpTryReadBytes(server, b4, 4) {
+            Ready(k) -> assert(k == 4 && bytesToString(b4) == "4567"),
+            _ -> panic("expected 4 bytes in Level after Edge->Level"),
+        };
+        let n3 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n3 == 1 && pollEventAt(evs, 0).token == PollToken(102) && pollEventAt(evs, 0).readable);
+
+        // 2. Level -> Edge (8 bytes still unread: must fire once, then stay silent on partial read)
+        pollerModify(p, server, PollToken(103), interestWithMode(interestRead(), Edge))?;
+        let n4 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n4 == 1 && pollEventAt(evs, 0).token == PollToken(103) && pollEventAt(evs, 0).readable);
+        match tcpTryReadBytes(server, b4, 4) {
+            Ready(k) -> assert(k == 4 && bytesToString(b4) == "89ab"),
+            _ -> panic("expected 4 bytes in Level->Edge step"),
+        };
+        let nLvlToEdgeQuiet = pollWait(p, evs, AfterMs(50))?;
+        assert(nLvlToEdgeQuiet == 0);
+        let restCdef = bytesToString(drainToWouldBlock(server, scratch));
+        assert(restCdef == "cdef");
+
+        // 3. Edge -> Oneshot (must fire once and disarm)
+        pollerModify(p, server, PollToken(104), interestWithMode(interestRead(), Oneshot))?;
+        writeAllNonBlocking(client, bytesFromString("one1"));
+        let n5 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n5 == 1 && pollEventAt(evs, 0).token == PollToken(104) && pollEventAt(evs, 0).readable);
+        let one1 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(one1 == "one1");
+        writeAllNonBlocking(client, bytesFromString("one2"));
+        let nOsQuiet = pollWait(p, evs, AfterMs(50))?;
+        assert(nOsQuiet == 0);
+        let one2 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(one2 == "one2");
+
+        // 4. Unfired Oneshot -> Level (must purge EV_ONESHOT so it fires repeatedly)
+        pollerModify(p, server, PollToken(105), interestWithMode(interestRead(), Oneshot))?;
+        pollerModify(p, server, PollToken(106), interestWithMode(interestRead(), Level))?;
+        writeAllNonBlocking(client, bytesFromString("lvl1lvl2"));
+        let n6 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n6 == 1 && pollEventAt(evs, 0).token == PollToken(106) && pollEventAt(evs, 0).readable);
+        match tcpTryReadBytes(server, b4, 4) {
+            Ready(k) -> assert(k == 4 && bytesToString(b4) == "lvl1"),
+            _ -> panic("expected 4 bytes in unfired Oneshot->Level"),
+        };
+        let n7 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n7 == 1 && pollEventAt(evs, 0).token == PollToken(106) && pollEventAt(evs, 0).readable);
+        let lvl2 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(lvl2 == "lvl2");
+
+        // 5. Unfired Oneshot -> Edge (must purge EV_ONESHOT so subsequent edges keep firing)
+        pollerModify(p, server, PollToken(107), interestWithMode(interestRead(), Oneshot))?;
+        pollerModify(p, server, PollToken(108), interestWithMode(interestRead(), Edge))?;
+        writeAllNonBlocking(client, bytesFromString("edge1"));
+        let n8 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n8 == 1 && pollEventAt(evs, 0).token == PollToken(108) && pollEventAt(evs, 0).readable);
+        let edge1 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(edge1 == "edge1");
+        writeAllNonBlocking(client, bytesFromString("edge2"));
+        let n9 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n9 == 1 && pollEventAt(evs, 0).token == PollToken(108) && pollEventAt(evs, 0).readable);
+        let edge2 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(edge2 == "edge2");
+
+        // 6. Level -> Oneshot (must disarm even when unread bytes remain)
+        pollerModify(p, server, PollToken(109), interestWithMode(interestRead(), Level))?;
+        writeAllNonBlocking(client, bytesFromString("lo1"));
+        let n10 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n10 == 1 && pollEventAt(evs, 0).token == PollToken(109) && pollEventAt(evs, 0).readable);
+        let lo1 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(lo1 == "lo1");
+        pollerModify(p, server, PollToken(110), interestWithMode(interestRead(), Oneshot))?;
+        writeAllNonBlocking(client, bytesFromString("lo2"));
+        let n11 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n11 == 1 && pollEventAt(evs, 0).token == PollToken(110) && pollEventAt(evs, 0).readable);
+        match tcpTryReadBytes(server, b1, 1) {
+            Ready(k) -> assert(k == 1 && bytesToString(b1) == "l"),
+            _ -> panic("expected 1 byte in Level->Oneshot"),
+        };
+        let nLoQuiet = pollWait(p, evs, AfterMs(50))?;
+        assert(nLoQuiet == 0);
+        let o2 = bytesToString(drainToWouldBlock(server, scratch));
+        assert(o2 == "o2");
+
+        pollerRemove(p, server)?;
+        Ok(())
+    }), "modify trigger mode transitions");
+
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testMultiThreadPollWaitClose(): Void = {
+    let round = cell 0;
+    while (@round < 5) {
+        let p = unwrapIo(pollerNew(), "mt close pollerNew");
+        let entered = atomicNew(0);
+        let closedOk = atomicNew(0);
+
+        let spawnWaiter = () -> spawn(() -> {
+            let evs = pollEventsNew(8);
+            let _ = atomicAdd(entered, 1);
+            match pollWait(p, evs, BlockForever) {
+                Err(IoClosed) -> {
+                    let _ = atomicAdd(closedOk, 1);
+                    1
+                },
+                Ok(n) -> panic("expected Err(IoClosed) on pollerClose, got Ok(" + intToStr(n) + ")"),
+                Err(e) -> panic("expected Err(IoClosed) on pollerClose, got: " + ioErrorToString(e)),
+            }
+        });
+
+        let t0 = spawnWaiter();
+        let t1 = spawnWaiter();
+        let t2 = spawnWaiter();
+        let t3 = spawnWaiter();
+
+        while (atomicLoad(entered) < 4) { sleepMs(1) };
+        // Give all 4 threads time to block inside kevent / epoll_wait / GetQueuedCompletionStatusEx
+        sleepMs(30);
+
+        let tStart = monotonicMs();
+        pollerClose(p);
+
+        let sum = await(t0) + await(t1) + await(t2) + await(t3);
+        let elapsed = monotonicMs() - tStart;
+        assert(sum == 4);
+        assert(atomicLoad(closedOk) == 4);
+        assert(elapsed < 4000);
+        round <- @round + 1
+    }
+}
+
+def testDefaultSocketTryNeverBlocks(): Void = {
+    // 1. Default listener (WITHOUT tcpListenerSetNonBlocking) must return WouldBlock immediately on tcpTryAccept
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "default nb listen");
+    let port = tcpLocalPort(listener);
+    let t0 = monotonicMs();
+    assert(match tcpTryAccept(listener) { WouldBlock -> true, _ -> false });
+    assert(monotonicMs() - t0 < 500);
+
+    // Toggle non-blocking on then off: tcpTryAccept must STILL never block
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, true), "listener nb on");
+    assert(match tcpTryAccept(listener) { WouldBlock -> true, _ -> false });
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, false), "listener nb off");
+    let t1 = monotonicMs();
+    assert(match tcpTryAccept(listener) { WouldBlock -> true, _ -> false });
+    assert(monotonicMs() - t1 < 500);
+
+    // 2. Concurrent blocking tcpAccept while another thread toggles listener non-blocking mode
+    let entered = atomicNew(0);
+    let acceptTask = spawn(() -> {
+        atomicStore(entered, 1);
+        match tcpAccept(listener) {
+            Ok(s) -> {
+                let buf = bytesZeroed(4);
+                let _ = unwrapOk(tcpReadExactBytes(s, buf, 4), "acceptTask read");
+                let ok = bytesToString(buf) == "ping";
+                tcpClose(s);
+                ok
+            },
+            Err(_) -> false,
+        }
+    });
+    while (atomicLoad(entered) == 0) { sleepMs(1) };
+    sleepMs(20);
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, true), "toggle during accept on");
+    let _ = unwrapIo(tcpListenerSetNonBlocking(listener, false), "toggle during accept off");
+    let c0 = unwrapOk(tcpConnect("127.0.0.1", port), "connect during accept");
+    let _ = unwrapOk(tcpWriteBytes(c0, bytesFromString("ping"), 4), "write ping");
+    let acceptOk = await(acceptTask);
+    assert(acceptOk);
+    tcpClose(c0);
+
+    // 3. Default blocking stream (WITHOUT tcpSetNonBlocking): tcpTryReadBytes & tcpTryWriteBytes never block
+    let c1 = unwrapOk(tcpConnect("127.0.0.1", port), "default stream connect");
+    let s1 = unwrapOk(tcpAccept(listener), "default stream accept");
+    let scratch = bytesZeroed(64);
+    let t2 = monotonicMs();
+    assert(match tcpTryReadBytes(s1, scratch, 64) { WouldBlock -> true, _ -> false });
+    assert(monotonicMs() - t2 < 500);
+
+    // Fill send buffer on default blocking stream via tcpTryWriteBytes -> must hit WouldBlock without blocking
+    let chunk = bytesZeroed(65536);
+    let hitWb = cell false;
+    let totalSent = cell 0;
+    let iters = cell 0;
+    let t3 = monotonicMs();
+    while (!@hitWb && @iters < 512) {
+        match tcpTryWriteBytes(c1, chunk, 65536) {
+            Ready(n) -> totalSent <- @totalSent + n,
+            WouldBlock -> hitWb <- true,
+            IoErr(e) -> panic("default stream tryWrite err: " + ioErrorToString(e)),
+        };
+        iters <- @iters + 1
+    };
+    assert(@hitWb);
+    assert(monotonicMs() - t3 < 2000);
+
+    // Drain everything from s1 so buffers are clean
+    let bigRecv = bytesZeroed(65536);
+    let gotBytes = cell 0;
+    let deadline = monotonicMs() + 5000;
+    while (@gotBytes < @totalSent && monotonicMs() < deadline) {
+        match tcpTryReadBytes(s1, bigRecv, 65536) {
+            Ready(n) -> gotBytes <- @gotBytes + n,
+            WouldBlock -> sleepMs(1),
+            IoErr(e) -> panic("default stream drain err: " + ioErrorToString(e)),
+        }
+    };
+    assert(@gotBytes == @totalSent);
+
+    // Toggle tcpSetNonBlocking on then off, then verify tcpTryReadBytes still returns WouldBlock
+    // AND blocking tcpReadBytes still honors tcpSetReadTimeout!
+    let _ = unwrapIo(tcpSetNonBlocking(s1, true), "stream nb on");
+    let _ = unwrapIo(tcpSetNonBlocking(s1, false), "stream nb off");
+    assert(match tcpTryReadBytes(s1, scratch, 64) { WouldBlock -> true, _ -> false });
+    let _ = unwrapOk(tcpSetReadTimeout(s1, 60), "setReadTimeout");
+    let t4 = monotonicMs();
+    match tcpReadBytes(s1, scratch, 64) {
+        Err(_) -> (),
+        Ok(_) -> panic("expected read timeout Err on quiet stream"),
+    };
+    let dt4 = monotonicMs() - t4;
+    assert(dt4 >= 30 && dt4 < 4000);
+
+    tcpClose(s1);
+    tcpClose(c1);
+    tcpCloseListener(listener);
+
+    // 4. Closing a listening socket wakes a concurrently blocked tcpAccept immediately (POSIX + Windows)
+    let closeL = unwrapOk(tcpListen("127.0.0.1", 0), "close-wake listen");
+    let closeEntered = atomicNew(0);
+    let closeAcceptTask = spawn(() -> {
+        atomicStore(closeEntered, 1);
+        match tcpAccept(closeL) {
+            Err(_) -> true,
+            Ok(s) -> {
+                tcpClose(s);
+                false
+            },
+        }
+    });
+    while (atomicLoad(closeEntered) == 0) { sleepMs(1) };
+    sleepMs(25);
+    let tClose = monotonicMs();
+    tcpCloseListener(closeL);
+    let closeAcceptOk = await(closeAcceptTask);
+    assert(closeAcceptOk);
+    assert(monotonicMs() - tClose < 1500)
+}
+
+def testDualPollerAndBidirectionalEdge(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "dual poller listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+    let scratch = bytesZeroed(64);
+
+    // 1. Multi-Poller interaction & cross-Poller migration in Edge mode:
+    //    - POSIX epoll/kqueue supports registering the same socket on two Pollers simultaneously;
+    //    - Windows AFD enforces single-Poller ownership per socket (rejects second Poller with IoInvalidArg
+    //      without disturbing p1's edge wakeup subscription, and permits migration after pollerRemove/pollerClose).
+    let p1 = unwrapIo(pollerNew(), "dual p1");
+    let p2 = unwrapIo(pollerNew(), "dual p2");
+    let ev1 = pollEventsNew(8);
+    let ev2 = pollEventsNew(8);
+    let onWin = isWinHost();
+    let _ = unwrapIo(pollerRegister(p1, server, PollToken(301), interestRead()), "dual reg p1");
+    let sharedSupported = match pollerRegister(p2, server, PollToken(302), interestRead()) {
+        Ok(()) -> {
+            assert(!onWin);
+            true
+        },
+        Err(IoInvalidArg) -> {
+            assert(onWin);
+            false
+        },
+        Err(e) -> panic("unexpected err registering p2: " + ioErrorToString(e)),
+    };
+
+    writeAllNonBlocking(client, bytesFromString("dual1"));
+    let n1 = unwrapIo(pollWait(p1, ev1, AfterMs(2000)), "dual wait p1 #1");
+    assert(n1 == 1 && pollEventAt(ev1, 0).token == PollToken(301) && pollEventAt(ev1, 0).readable);
+    if (sharedSupported) {
+        let n2 = unwrapIo(pollWait(p2, ev2, AfterMs(2000)), "dual wait p2 #1");
+        assert(n2 == 1 && pollEventAt(ev2, 0).token == PollToken(302) && pollEventAt(ev2, 0).readable)
+    } else ();
+
+    let d1 = bytesToString(readExactNonBlocking(server, 5, scratch));
+    assert(d1 == "dual1");
+    let _ = drainToWouldBlock(server, scratch);
+
+    // Removing/closing p2 MUST NOT clobber p1's edge wakeup subscription on any platform!
+    if (sharedSupported) {
+        let _ = unwrapIo(pollerRemove(p2, server), "dual remove p2");
+        ()
+    } else ();
+    pollerClose(p2);
+
+    writeAllNonBlocking(client, bytesFromString("dual2"));
+    let n3 = unwrapIo(pollWait(p1, ev1, AfterMs(2000)), "dual wait p1 #2");
+    assert(n3 == 1 && pollEventAt(ev1, 0).token == PollToken(301) && pollEventAt(ev1, 0).readable);
+    let d2 = bytesToString(readExactNonBlocking(server, 5, scratch));
+    assert(d2 == "dual2");
+    let _ = drainToWouldBlock(server, scratch);
+
+    // Migrating server from p1 -> p3 -> p1 after pollerRemove/pollerClose must work cleanly everywhere
+    let _ = unwrapIo(pollerRemove(p1, server), "migrate remove p1");
+    let p3 = unwrapIo(pollerNew(), "migrate p3");
+    let ev3 = pollEventsNew(8);
+    let _ = unwrapIo(pollerRegister(p3, server, PollToken(304), interestRead()), "migrate reg p3");
+    writeAllNonBlocking(client, bytesFromString("mig3"));
+    let nMig = unwrapIo(pollWait(p3, ev3, AfterMs(2000)), "migrate wait p3");
+    assert(nMig == 1 && pollEventAt(ev3, 0).token == PollToken(304) && pollEventAt(ev3, 0).readable);
+    let d3 = bytesToString(readExactNonBlocking(server, 4, scratch));
+    assert(d3 == "mig3");
+    let _ = drainToWouldBlock(server, scratch);
+    // Closing p3 without pollerRemove must immediately release ownership so p1 can re-register
+    pollerClose(p3);
+    let _ = unwrapIo(pollerRegister(p1, server, PollToken(301), interestRead()), "migrate re-reg p1");
+
+    // 2. Bidirectional Edge (Read+Write) + concurrent WouldBlock unlatching (Dekker race regression)
+    let _ = unwrapIo(pollerModify(p1, server, PollToken(303), interestReadWrite()), "bidir mod rw");
+    let round = cell 0;
+    while (@round < 20) {
+        let r = @round;
+        writeAllNonBlocking(client, bytesFromString("b"));
+        let gotRead = cell false;
+        let dl = monotonicMs() + 2000;
+        while (!@gotRead && monotonicMs() < dl) {
+            let k = unwrapIo(pollWait(p1, ev1, AfterMs(200)), "bidir initial wait");
+            let i = cell 0;
+            while (@i < k) {
+                if (pollEventAt(ev1, @i).readable) gotRead <- true else ();
+                i <- @i + 1
+            }
+        };
+        assert(@gotRead);
+
+        // Spawn waiter that enters BlockForever/AfterMs(3000) while main concurrently drains to WouldBlock
+        // and sends the next byte — verifies Dekker ordering + WRITE never swallowing READ WouldBlock.
+        let waiter = spawn(() -> {
+            let wev = pollEventsNew(8);
+            let sawR = cell false;
+            let wdl = monotonicMs() + 3000;
+            while (!@sawR && monotonicMs() < wdl) {
+                let wn = unwrapIo(pollWait(p1, wev, AfterMs(500)), "bidir race wait");
+                let j = cell 0;
+                while (@j < wn) {
+                    if (pollEventAt(wev, @j).readable) sawR <- true else ();
+                    j <- @j + 1
+                }
+            };
+            @sawR
+        });
+
+        let g1 = bytesToString(readExactNonBlocking(server, 1, scratch));
+        assert(g1 == "b");
+        let _ = drainToWouldBlock(server, scratch);
+        writeAllNonBlocking(client, bytesFromString("n"));
+        let bidirOk = await(waiter);
+        assert(bidirOk);
+        let g2 = bytesToString(readExactNonBlocking(server, 1, scratch));
+        assert(g2 == "n");
+        let _ = drainToWouldBlock(server, scratch);
+        round <- r + 1
+    };
+
+    let _ = unwrapIo(pollerRemove(p1, server), "dual remove p1");
+    pollerClose(p1);
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testConcurrentDualOneshotSingleDelivery(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "oneshot conc listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+    let scratch = bytesZeroed(64);
+    let p = unwrapIo(pollerNew(), "oneshot conc pollerNew");
+    let _ = unwrapIo(pollerRegister(p, server, PollToken(600), interestWithMode(interestReadWrite(), Oneshot)), "oneshot conc reg");
+    // Consume initial registration
+    let initEv = pollEventsNew(4);
+    let _ = unwrapIo(pollWait(p, initEv, AfterMs(2000)), "oneshot conc init wait");
+
+    // 40 rounds: both READ and WRITE are simultaneously ready, and TWO concurrent waiters
+    // each use a capacity-1 PollEvents buffer. Total deliveries per generation MUST be EXACTLY 1!
+    let round = cell 0;
+    while (@round < 40) {
+        let r = @round;
+        let tok = PollToken(7000 + r);
+        writeAllNonBlocking(client, bytesFromString("q"));
+        // Wait briefly so loopback byte is in server's recvbuf (both READ and WRITE ready together)
+        sleepMs(1);
+        let _ = unwrapIo(pollerModify(p, server, tok, interestWithMode(interestReadWrite(), Oneshot)), "oneshot conc mod");
+
+        let w1 = spawn(() -> {
+            let e1 = pollEventsNew(1);
+            let n = unwrapIo(pollWait(p, e1, AfterMs(40)), "oneshot conc w1");
+            if (n > 0) assert(pollEventAt(e1, 0).token == tok) else ();
+            n
+        });
+        let w2 = spawn(() -> {
+            let e2 = pollEventsNew(1);
+            let n = unwrapIo(pollWait(p, e2, AfterMs(40)), "oneshot conc w2");
+            if (n > 0) assert(pollEventAt(e2, 0).token == tok) else ();
+            n
+        });
+        let totalDelivered = await(w1) + await(w2);
+        assert(totalDelivered == 1);
+
+        let g = bytesToString(readExactNonBlocking(server, 1, scratch));
+        assert(g == "q");
+        let _ = drainToWouldBlock(server, scratch);
+        round <- r + 1
+    };
+
+    let _ = unwrapIo(pollerRemove(p, server), "oneshot conc rem");
+    pollerClose(p);
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testDuplicateRegisterAndModifyFailure(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "dup mod listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+    let scratch = bytesZeroed(64);
+
+    let _ = unwrapIo(withPoller((p) -> {
+        let evs = pollEventsNew(8);
+        pollerRegister(p, server, PollToken(801), interestRead())?;
+
+        // Duplicate register on active source must fail with IoInvalidArg across all platforms
+        match pollerRegister(p, server, PollToken(802), interestRead()) {
+            Err(IoInvalidArg) -> (),
+            Ok(()) -> panic("expected Err(IoInvalidArg) on duplicate pollerRegister"),
+            Err(e) -> panic("expected IoInvalidArg on duplicate pollerRegister, got: " + ioErrorToString(e)),
+        };
+
+        // Invalid modify (empty interest) must fail and preserve original PollToken(801) registration
+        let emptyInt = Interest { read: false, write: false, mode: Level };
+        match pollerModify(p, server, PollToken(803), emptyInt) {
+            Err(IoInvalidArg) -> (),
+            _ -> panic("expected Err(IoInvalidArg) on empty-interest pollerModify"),
+        };
+        writeAllNonBlocking(client, bytesFromString("still_alive"));
+        let n1 = pollWait(p, evs, AfterMs(2000))?;
+        assert(n1 == 1 && pollEventAt(evs, 0).token == PollToken(801) && pollEventAt(evs, 0).readable);
+        let got = bytesToString(readExactNonBlocking(server, 11, scratch));
+        assert(got == "still_alive");
+        let _ = drainToWouldBlock(server, scratch);
+
+        // Close server without pollerRemove, then attempt pollerModify -> must fail cleanly (no zombie)
+        tcpClose(server);
+        match pollerModify(p, server, PollToken(804), interestRead()) {
+            Err(_) -> (),
+            Ok(()) -> panic("expected Err on pollerModify of closed stream"),
+        };
+        Ok(())
+    }), "dup and mod failure");
+
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testClosePriorityWithReadyIoAndWaker(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "close prio listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+
+    // 1. Ready Level I/O + Waker + pollerClose: every waiter observing close MUST get Err(IoClosed)
+    writeAllNonBlocking(client, bytesFromString("always_ready"));
+    let round = cell 0;
+    while (@round < 5) {
+        let p = unwrapIo(pollerNew(), "close prio pollerNew");
+        let w = pollerWaker(p);
+        let _ = unwrapIo(pollerRegister(p, server, PollToken(901), interestWithMode(interestRead(), Level)), "close prio reg");
+
+        let entered = atomicNew(0);
+        let spawnLoopWaiter = () -> spawn(() -> {
+            let evs = pollEventsNew(8);
+            let _ = atomicAdd(entered, 1);
+            let done = cell false;
+            let dl = monotonicMs() + 4000;
+            while (!@done && monotonicMs() < dl) {
+                match pollWait(p, evs, BlockForever) {
+                    Err(IoClosed) -> done <- true,
+                    Ok(_) -> (),
+                    Err(e) -> panic("unexpected err in close prio waiter: " + ioErrorToString(e)),
+                }
+            };
+            if (@done) 1 else 0
+        });
+
+        let t0 = spawnLoopWaiter();
+        let t1 = spawnLoopWaiter();
+        let t2 = spawnLoopWaiter();
+        while (atomicLoad(entered) < 3) { sleepMs(1) };
+        sleepMs(10);
+        let _ = wake(w);
+        pollerClose(p);
+        let closedCount = await(t0) + await(t1) + await(t2);
+        assert(closedCount == 3);
+        let postCloseEvs = pollEventsNew(4);
+        let postCloseIsClosed = match pollWait(p, postCloseEvs, NonBlocking) {
+            Err(IoClosed) -> true,
+            _ -> false,
+        };
+        assert(postCloseIsClosed);
+        round <- @round + 1
+    };
+
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testPosixCloseAndFdReuseLifetime(): Void = {
+    // 1. Concurrent tcpCloseListener while tcpAccept is active, followed immediately by a replacement
+    //    listener reusing the freed OS fd and accepting its own client without theft.
+    let round = cell 0;
+    while (@round < 16) {
+        let l1 = unwrapOk(tcpListen("127.0.0.1", 0), "reuse lifetime l1");
+        let entered = atomicNew(0);
+        let oldAcc = spawn(() -> {
+            atomicStore(entered, 1);
+            match tcpAccept(l1) {
+                Err(_) -> true,
+                Ok(s) -> {
+                    tcpClose(s);
+                    false
+                },
+            }
+        });
+        while (atomicLoad(entered) == 0) { sleepMs(1) };
+        if (@round % 2 == 0) sleepMs(5) else ();
+        tcpCloseListener(l1);
+
+        // Immediately allocate replacement listener (reusing lowest fd on POSIX) & connect client
+        let l2 = unwrapOk(tcpListen("127.0.0.1", 0), "reuse lifetime l2");
+        let port2 = tcpLocalPort(l2);
+        let c2 = unwrapOk(tcpConnect("127.0.0.1", port2), "reuse lifetime c2");
+        let _ = unwrapOk(tcpWriteBytes(c2, bytesFromString("L2OK"), 4), "reuse lifetime write L2OK");
+        let s2 = unwrapOk(tcpAccept(l2), "reuse lifetime accept l2");
+        let b2 = bytesZeroed(4);
+        let _ = unwrapOk(tcpReadExactBytes(s2, b2, 4), "reuse lifetime read L2OK");
+        assert(bytesToString(b2) == "L2OK");
+
+        let oldClosed = await(oldAcc);
+        assert(oldClosed);
+
+        tcpClose(s2);
+        tcpClose(c2);
+        tcpCloseListener(l2);
+        round <- @round + 1
+    };
+
+    // 2. Concurrent tcpClose while blocking tcpReadBytes is active, followed immediately by a
+    //    replacement stream pair carrying data (old reader must never steal replacement bytes).
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "reuse stream listen");
+    let port = tcpLocalPort(listener);
+    let sround = cell 0;
+    while (@sround < 16) {
+        let c1 = unwrapOk(tcpConnect("127.0.0.1", port), "reuse stream c1");
+        let s1 = unwrapOk(tcpAccept(listener), "reuse stream s1");
+        let rEntered = atomicNew(0);
+        let oldReader = spawn(() -> {
+            let b1 = bytesZeroed(16);
+            atomicStore(rEntered, 1);
+            match tcpReadBytes(s1, b1, 16) {
+                Ok(0) -> true,
+                Err(_) -> true,
+                Ok(_) -> false,
+            }
+        });
+        while (atomicLoad(rEntered) == 0) { sleepMs(1) };
+        if (@sround % 2 == 0) sleepMs(5) else ();
+        tcpClose(s1);
+
+        // Immediately open replacement stream pair and send payload
+        let c2 = unwrapOk(tcpConnect("127.0.0.1", port), "reuse stream c2");
+        let s2 = unwrapOk(tcpAccept(listener), "reuse stream s2");
+        let _ = unwrapOk(tcpWriteBytes(c2, bytesFromString("S2DATA"), 6), "reuse stream write S2DATA");
+        let b2 = bytesZeroed(6);
+        let _ = unwrapOk(tcpReadExactBytes(s2, b2, 6), "reuse stream read S2DATA");
+        assert(bytesToString(b2) == "S2DATA");
+
+        let oldReaderExitedClean = await(oldReader);
+        assert(oldReaderExitedClean);
+
+        tcpClose(c1);
+        tcpClose(s2);
+        tcpClose(c2);
+        sround <- @sround + 1
+    };
+    tcpCloseListener(listener)
+}
+
+def testConcurrentRegisterCloseAndMigration(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "reg-close listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+    let scratch = bytesZeroed(32);
+
+    // Race pollerRegister(p1, server) against pollerClose(p1) while an active BlockForever waiter
+    // holds a slot ref delaying p1 destruction; immediate migration to p2 must ALWAYS succeed!
+    let round = cell 0;
+    while (@round < 20) {
+        let p1 = unwrapIo(pollerNew(), "reg-close p1");
+        let wEntered = atomicNew(0);
+        let waiter = spawn(() -> {
+            let ev = pollEventsNew(4);
+            atomicStore(wEntered, 1);
+            match pollWait(p1, ev, BlockForever) {
+                Err(IoClosed) -> true,
+                _ -> false,
+            }
+        });
+        while (atomicLoad(wEntered) == 0) { sleepMs(1) };
+        sleepMs(2);
+
+        let regGo = atomicNew(0);
+        let racer = spawn(() -> {
+            while (atomicLoad(regGo) == 0) { () };
+            match pollerRegister(p1, server, PollToken(4001), interestRead()) {
+                Ok(()) -> true,
+                Err(IoClosed) -> true,
+                Err(e) -> panic("unexpected err in reg-close racer: " + ioErrorToString(e)),
+            }
+        });
+
+        atomicStore(regGo, 1);
+        pollerClose(p1);
+        let racerOk = await(racer);
+        assert(racerOk);
+
+        // Immediately register server on a brand-new Poller p2 even while waiter is exiting p1
+        let p2 = unwrapIo(pollerNew(), "reg-close p2");
+        let ev2 = pollEventsNew(4);
+        let _ = unwrapIo(pollerRegister(p2, server, PollToken(4002), interestRead()), "reg-close migrate p2");
+        writeAllNonBlocking(client, bytesFromString("m"));
+        let n2 = unwrapIo(pollWait(p2, ev2, AfterMs(2000)), "reg-close wait p2");
+        assert(n2 == 1 && pollEventAt(ev2, 0).token == PollToken(4002) && pollEventAt(ev2, 0).readable);
+        let got = bytesToString(readExactNonBlocking(server, 1, scratch));
+        assert(got == "m");
+        let _ = drainToWouldBlock(server, scratch);
+
+        let waiterClosed = await(waiter);
+        assert(waiterClosed);
+        let _ = unwrapIo(pollerRemove(p2, server), "reg-close remove p2");
+        pollerClose(p2);
+        round <- @round + 1
+    };
+
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testConcurrentWaitersNoExtraPollWait(): Void = {
+    // Finding C regression: TWO BlockForever waiters already blocked in pollWait on an empty Poller.
+    // Register an idle connected socket for Edge Read+Write -> Waiter 1 wakes on initial writable
+    // and exits (NO further pollWait calls, NO Waker, NO local WouldBlock). Peer then sends data ->
+    // Waiter 2 MUST wake on readable!
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "two-waiter listen");
+    let port = tcpLocalPort(listener);
+    let scratch = bytesZeroed(32);
+
+    let round = cell 0;
+    while (@round < 12) {
+        let (server, client) = makeLoopbackPair(listener, port);
+        let p = unwrapIo(pollerNew(), "two-waiter pollerNew");
+        let entered = atomicNew(0);
+        let sawWrite = atomicNew(0);
+        let sawRead = atomicNew(0);
+        let done = atomicNew(0);
+        let watchdogTripped = atomicNew(0);
+
+        let spawnOneWait = () -> spawn(() -> {
+            let ev = pollEventsNew(4);
+            let _ = atomicAdd(entered, 1);
+            match pollWait(p, ev, BlockForever) {
+                Ok(n) -> {
+                    let i = cell 0;
+                    while (@i < n) {
+                        let e = pollEventAt(ev, @i);
+                        if (e.token == PollToken(5555)) {
+                            if (e.writable) { let _ = atomicAdd(sawWrite, 1); () } else ();
+                            if (e.readable) { let _ = atomicAdd(sawRead, 1); () } else ()
+                        } else ();
+                        i <- @i + 1
+                    };
+                    1
+                },
+                Err(IoClosed) -> 0,
+                Err(e) -> panic("two-waiter pollWait err: " + ioErrorToString(e)),
+            }
+        });
+
+        let w1 = spawnOneWait();
+        let w2 = spawnOneWait();
+
+        // Bounded watchdog ensures regression fails deterministically instead of hanging forever
+        let watchdog = spawn(() -> {
+            let dl = monotonicMs() + 3000;
+            while (atomicLoad(done) == 0 && monotonicMs() < dl) { sleepMs(5) };
+            if (atomicLoad(done) == 0) {
+                atomicStore(watchdogTripped, 1);
+                pollerClose(p)
+            } else ();
+            ()
+        });
+
+        while (atomicLoad(entered) < 2) { sleepMs(1) };
+        sleepMs(20);
+
+        // Register idle socket for Edge Read+Write while both waiters are blocked inside OS wait
+        let _ = unwrapIo(pollerRegister(p, server, PollToken(5555), interestReadWrite()), "two-waiter reg");
+
+        // Wait for one waiter to consume initial writable readiness (no new pollWait calls!)
+        let wdl = monotonicMs() + 2000;
+        while (atomicLoad(sawWrite) == 0 && atomicLoad(watchdogTripped) == 0 && monotonicMs() < wdl) {
+            sleepMs(1)
+        };
+        assert(atomicLoad(sawWrite) >= 1);
+
+        // Now send data from peer alone: the remaining blocked waiter MUST wake for readable!
+        writeAllNonBlocking(client, bytesFromString("hi"));
+
+        let r1 = await(w1);
+        let r2 = await(w2);
+        atomicStore(done, 1);
+        let _ = await(watchdog);
+
+        assert(atomicLoad(watchdogTripped) == 0);
+        assert(r1 == 1 && r2 == 1);
+        assert(atomicLoad(sawWrite) >= 1);
+        assert(atomicLoad(sawRead) >= 1);
+
+        let got = bytesToString(readExactNonBlocking(server, 2, scratch));
+        assert(got == "hi");
+        let _ = drainToWouldBlock(server, scratch);
+        let _ = unwrapIo(pollerRemove(p, server), "two-waiter remove");
+        pollerClose(p);
+        tcpClose(server);
+        tcpClose(client);
+        round <- @round + 1
+    };
+
+    tcpCloseListener(listener)
+}
+
+def testManagedSocketCloseWithoutRemoveReuse(): Void = {
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "reuse-no-rem listen");
+    let port = tcpLocalPort(listener);
+    let scratch = bytesZeroed(32);
+
+    let _ = unwrapIo(withPoller((p) -> {
+        let evs = pollEventsNew(8);
+
+        // 1. Reject non-canonical managed socket handles upfront on all platforms
+        //    (valid tokens are positive 62-bit `(gen << 20) | idx` with non-zero generation)
+        let badNeg = pollSourceFromNetHandle(-1);
+        let badZero = pollSourceFromNetHandle(0);
+        let badZeroGen = pollSourceFromNetHandle(1);
+        let badWide = pollSourceFromNetHandle(4611686018427387904);
+        let rNeg = match pollerRegister(p, badNeg, PollToken(1), interestRead()) { Err(IoInvalidArg) -> true, _ -> false };
+        let rZero = match pollerRegister(p, badZero, PollToken(2), interestRead()) { Err(IoInvalidArg) -> true, _ -> false };
+        let rZeroGen = match pollerRegister(p, badZeroGen, PollToken(3), interestRead()) { Err(IoInvalidArg) -> true, _ -> false };
+        let rWide = match pollerRegister(p, badWide, PollToken(4), interestRead()) { Err(IoInvalidArg) -> true, _ -> false };
+        let mNeg = match pollerModify(p, badNeg, PollToken(5), interestRead()) { Err(IoInvalidArg) -> true, _ -> false };
+        let dWide = match pollerRemove(p, badWide) { Err(IoInvalidArg) -> true, _ -> false };
+        assert(rNeg && rZero && rZeroGen && rWide && mNeg && dWide);
+
+        // 2. Register managed stream, close it WITHOUT pollerRemove, immediately open replacement
+        //    stream (reusing the same OS fd on POSIX) and register on the SAME Poller!
+        let round = cell 0;
+        while (@round < 16) {
+            let r = @round;
+            let (s1, c1) = makeLoopbackPair(listener, port);
+            let oldTok = PollToken(6000 + r);
+            let newTok = PollToken(6500 + r);
+            pollerRegister(p, s1, oldTok, interestRead())?;
+            writeAllNonBlocking(c1, bytesFromString("old"));
+            let nOld = pollWait(p, evs, AfterMs(2000))?;
+            assert(nOld == 1 && pollEventAt(evs, 0).token == oldTok && pollEventAt(evs, 0).readable);
+            let gotOld = bytesToString(readExactNonBlocking(s1, 3, scratch));
+            assert(gotOld == "old");
+
+            // Close s1 WITHOUT calling pollerRemove(p, s1)
+            tcpClose(s1);
+            tcpClose(c1);
+
+            // Replacement stream must register cleanly even when OS reuses s1's exact fd number
+            let (s2, c2) = makeLoopbackPair(listener, port);
+            pollerRegister(p, s2, newTok, interestRead())?;
+
+            // True duplicate on s2 must STILL be rejected with IoInvalidArg
+            let dupRejected = match pollerRegister(p, s2, PollToken(6999), interestRead()) {
+                Err(IoInvalidArg) -> true,
+                _ -> false,
+            };
+            assert(dupRejected);
+
+            // Stale s1 handle must NEVER succeed on s2's slot: either IoInvalidArg (slot recycled
+            // by s2) or IoClosed (stale s1 entry retired without touching s2), and subsequent remove
+            // must return IoInvalidArg without disturbing s2.
+            let staleModRejected = match pollerModify(p, s1, PollToken(6998), interestRead()) {
+                Err(IoInvalidArg) -> true,
+                Err(IoClosed) -> true,
+                _ -> false,
+            };
+            let staleRemRejected = match pollerRemove(p, s1) {
+                Err(IoInvalidArg) -> true,
+                _ -> false,
+            };
+            assert(staleModRejected && staleRemRejected);
+
+            writeAllNonBlocking(c2, bytesFromString("new"));
+            let nNew = pollWait(p, evs, AfterMs(2000))?;
+            assert(nNew == 1 && pollEventAt(evs, 0).token == newTok && pollEventAt(evs, 0).readable);
+            let gotNew = bytesToString(readExactNonBlocking(s2, 3, scratch));
+            assert(gotNew == "new");
+            let _ = drainToWouldBlock(s2, scratch);
+
+            pollerRemove(p, s2)?;
+            tcpClose(s2);
+            tcpClose(c2);
+            round <- r + 1
+        };
+        Ok(())
+    }), "managed close-without-remove reuse");
+
+    tcpCloseListener(listener)
+}
+
+def testConcurrentReadersPeerEof(): Void = {
+    // Round 3 Finding #1 regression: TWO concurrent blocking readers on the same stream must
+    // BOTH wake and observe clean EOF (Ok(0)) on peer graceful ShutdownWrite, while local writes
+    // remain functional after peer half-close.
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "eof readers listen");
+    let port = tcpLocalPort(listener);
+    let round = cell 0;
+    while (@round < 10) {
+        let client = unwrapOk(tcpConnect("127.0.0.1", port), "eof readers connect");
+        let server = unwrapOk(tcpAccept(listener), "eof readers accept");
+        let entered = atomicNew(0);
+        let done = atomicNew(0);
+        let tripped = atomicNew(0);
+
+        let spawnReader = () -> spawn(() -> {
+            let b = bytesZeroed(16);
+            let _ = atomicAdd(entered, 1);
+            match tcpReadBytes(server, b, 16) {
+                Ok(0) -> 1,
+                _ -> 0,
+            }
+        });
+
+        let r1 = spawnReader();
+        let r2 = spawnReader();
+        let watchdog = spawn(() -> {
+            let dl = monotonicMs() + 3000;
+            while (atomicLoad(done) == 0 && monotonicMs() < dl) { sleepMs(5) };
+            if (atomicLoad(done) == 0) {
+                atomicStore(tripped, 1);
+                tcpClose(server)
+            } else ();
+            ()
+        });
+
+        while (atomicLoad(entered) < 2) { sleepMs(1) };
+        sleepMs(20);
+
+        // Graceful peer half-close (FIN): both readers must wake with Ok(0)
+        let _ = unwrapOk(tcpShutdown(client, ShutdownWrite), "eof readers peer shutdownWrite");
+        let eofCount = await(r1) + await(r2);
+        atomicStore(done, 1);
+        let _ = await(watchdog);
+
+        assert(atomicLoad(tripped) == 0);
+        assert(eofCount == 2);
+
+        // Peer half-close must still allow local writes from server -> client
+        let _ = unwrapOk(tcpWriteBytes(server, bytesFromString("ok"), 2), "eof readers server write");
+        let reply = bytesZeroed(2);
+        let _ = unwrapOk(tcpReadExactBytes(client, reply, 2), "eof readers client read");
+        assert(bytesToString(reply) == "ok");
+
+        tcpClose(server);
+        tcpClose(client);
+        round <- @round + 1
+    };
+    tcpCloseListener(listener)
+}
+
+def testConcurrentLevelWaitersNoStall(): Void = {
+    // Round 3 Finding #2 regression: concurrent Level waiters must NEVER miss a rearm
+    // wakeup even when one waiter consumes the Level completion while another is entering pollWait.
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "lvl waiters listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+    writeAllNonBlocking(client, bytesFromString("level_ready"));
+
+    let round = cell 0;
+    while (@round < 20) {
+        let p = unwrapIo(pollerNew(), "lvl waiters pollerNew");
+        let _ = unwrapIo(pollerRegister(p, server, PollToken(8888), interestWithMode(interestRead(), Level)), "lvl waiters reg");
+        let done = atomicNew(0);
+        let tripped = atomicNew(0);
+
+        let spawnLvlWaiter = () -> spawn(() -> {
+            let ev = pollEventsNew(4);
+            match pollWait(p, ev, BlockForever) {
+                Ok(n) -> if (n >= 1 && pollEventAt(ev, 0).token == PollToken(8888) && pollEventAt(ev, 0).readable) 1 else 0,
+                _ -> 0,
+            }
+        });
+
+        let watchdog = spawn(() -> {
+            let dl = monotonicMs() + 3000;
+            while (atomicLoad(done) == 0 && monotonicMs() < dl) { sleepMs(5) };
+            if (atomicLoad(done) == 0) {
+                atomicStore(tripped, 1);
+                pollerClose(p)
+            } else ();
+            ()
+        });
+
+        let w1 = spawnLvlWaiter();
+        let w2 = spawnLvlWaiter();
+        let got = await(w1) + await(w2);
+        atomicStore(done, 1);
+        let _ = await(watchdog);
+
+        assert(atomicLoad(tripped) == 0);
+        assert(got == 2);
+        pollerClose(p);
+        round <- @round + 1
+    };
+
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testRepeatedOneshotCloseWithoutRemove(): Void = {
+    // Round 3 Finding #3 regression: repeated register(Oneshot) -> deliver -> tcpClose without
+    // pollerRemove on a long-lived Poller must reclaim closed disarmed entries instead of leaking.
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "oneshot gc listen");
+    let port = tcpLocalPort(listener);
+    let _ = unwrapIo(withPoller((p) -> {
+        let evs = pollEventsNew(8);
+        let round = cell 0;
+        while (@round < 80) {
+            let r = @round;
+            let (s, c) = makeLoopbackPair(listener, port);
+            let tok = PollToken(9000 + r);
+            pollerRegister(p, s, tok, interestWithMode(interestRead(), Oneshot))?;
+            writeAllNonBlocking(c, bytesFromString("1"));
+            let n = pollWait(p, evs, AfterMs(2000))?;
+            assert(n == 1 && pollEventAt(evs, 0).token == tok && pollEventAt(evs, 0).readable);
+            // Close without pollerRemove while Oneshot entry is active=1, armed=0
+            tcpClose(s);
+            tcpClose(c);
+            round <- r + 1
+        };
+        // Final live socket on the same Poller must register & fire cleanly after reclamation
+        let (sFinal, cFinal) = makeLoopbackPair(listener, port);
+        pollerRegister(p, sFinal, PollToken(9999), interestRead())?;
+        writeAllNonBlocking(cFinal, bytesFromString("ok"));
+        let nf = pollWait(p, evs, AfterMs(2000))?;
+        assert(nf == 1 && pollEventAt(evs, 0).token == PollToken(9999) && pollEventAt(evs, 0).readable);
+        pollerRemove(p, sFinal)?;
+        tcpClose(sFinal);
+        tcpClose(cFinal);
+        Ok(())
+    }), "repeated oneshot close without remove");
+    tcpCloseListener(listener)
+}
+
+def testConcurrentWritersAfterBackpressure(): Void = {
+    // Round 4 Blocker #1 regression: TWO concurrent blocking writers hit backpressure
+    // (WSAEWOULDBLOCK on Windows) on the same stream; a single peer drain making room for
+    // both small writes must wake BOTH writers without stranding Writer 2.
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "conc writers listen");
+    let port = tcpLocalPort(listener);
+    let round = cell 0;
+    while (@round < 6) {
+        let client = unwrapOk(tcpConnect("127.0.0.1", port), "conc writers connect");
+        let server = unwrapOk(tcpAccept(listener), "conc writers accept");
+
+        // Fill client send buffer until WouldBlock using non-blocking tcpTryWriteBytes
+        let fill = bytesZeroed(65536);
+        let preSent = cell 0;
+        let hitWb = cell false;
+        let iters = cell 0;
+        while (!@hitWb && @iters < 512) {
+            match tcpTryWriteBytes(client, fill, 65536) {
+                Ready(n) -> preSent <- @preSent + n,
+                WouldBlock -> hitWb <- true,
+                IoErr(e) -> panic("conc writers prefill err: " + ioErrorToString(e)),
+            };
+            iters <- @iters + 1
+        };
+        assert(@hitWb);
+
+        let entered = atomicNew(0);
+        let done = atomicNew(0);
+        let tripped = atomicNew(0);
+
+        let spawnWriter = (tag: String) -> spawn(() -> {
+            let payload = bytesFromString(tag);
+            let _ = atomicAdd(entered, 1);
+            match tcpWriteBytes(client, payload, 16) {
+                Ok(()) -> 1,
+                Err(_) -> 0,
+            }
+        });
+
+        let w1 = spawnWriter("WRITER_ONE_00001");
+        let w2 = spawnWriter("WRITER_TWO_00002");
+
+        let watchdog = spawn(() -> {
+            let dl = monotonicMs() + 4000;
+            while (atomicLoad(done) == 0 && monotonicMs() < dl) { sleepMs(5) };
+            if (atomicLoad(done) == 0) {
+                atomicStore(tripped, 1);
+                tcpClose(client);
+                tcpClose(server)
+            } else ();
+            ()
+        });
+
+        while (atomicLoad(entered) < 2) { sleepMs(1) };
+        sleepMs(30);
+
+        // Drain from server: first large read frees >= 64KiB so both 16-byte writers can succeed
+        let expectedTotal = @preSent + 32;
+        let rbuf = bytesZeroed(65536);
+        let totalRead = cell 0;
+        let rdl = monotonicMs() + 4000;
+        while (@totalRead < expectedTotal && atomicLoad(tripped) == 0 && monotonicMs() < rdl) {
+            match tcpTryReadBytes(server, rbuf, 65536) {
+                Ready(n) -> if (n > 0) totalRead <- @totalRead + n else break,
+                WouldBlock -> sleepMs(1),
+                IoErr(_) -> break,
+            }
+        };
+
+        let wroteOk = await(w1) + await(w2);
+        atomicStore(done, 1);
+        let _ = await(watchdog);
+
+        assert(atomicLoad(tripped) == 0);
+        assert(wroteOk == 2);
+        assert(@totalRead == expectedTotal);
+
+        tcpClose(client);
+        tcpClose(server);
+        round <- @round + 1
+    };
+    tcpCloseListener(listener)
+}
+
+def testConcurrentPollerCloseAndImmediateMigration(): Void = {
+    // Round 4 Blocker #2 regression: TWO concurrent callers race on pollerClose(p1) while
+    // p1 owns multiple sockets; NEITHER caller may return before socket ownership is released,
+    // so immediate migration of the socket to p2 right after EITHER closer returns must succeed.
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "conc close mig listen");
+    let port = tcpLocalPort(listener);
+    let (server, client) = makeLoopbackPair(listener, port);
+
+    // Extra open listeners to make p1's state_mu unbind sweep non-trivial
+    let d0 = unwrapOk(tcpListen("127.0.0.1", 0), "conc close d0");
+    let d1 = unwrapOk(tcpListen("127.0.0.1", 0), "conc close d1");
+    let d2 = unwrapOk(tcpListen("127.0.0.1", 0), "conc close d2");
+    let d3 = unwrapOk(tcpListen("127.0.0.1", 0), "conc close d3");
+
+    let round = cell 0;
+    while (@round < 20) {
+        let p1 = unwrapIo(pollerNew(), "conc close p1");
+        let _ = unwrapIo(pollerRegister(p1, d0, PollToken(10), interestRead()), "conc close reg d0");
+        let _ = unwrapIo(pollerRegister(p1, d1, PollToken(11), interestRead()), "conc close reg d1");
+        let _ = unwrapIo(pollerRegister(p1, d2, PollToken(12), interestRead()), "conc close reg d2");
+        let _ = unwrapIo(pollerRegister(p1, d3, PollToken(13), interestRead()), "conc close reg d3");
+        let _ = unwrapIo(pollerRegister(p1, server, PollToken(14), interestRead()), "conc close reg server");
+
+        let go = atomicNew(0);
+        let c1 = spawn(() -> {
+            while (atomicLoad(go) == 0) { () };
+            pollerClose(p1);
+            1
+        });
+        let c2 = spawn(() -> {
+            let localScratch = bytesZeroed(32);
+            while (atomicLoad(go) == 0) { () };
+            pollerClose(p1);
+            // Immediately migrate server to p2 right after c2's pollerClose returns!
+            let p2 = unwrapIo(pollerNew(), "conc close p2");
+            let ev2 = pollEventsNew(4);
+            let _ = unwrapIo(pollerRegister(p2, server, PollToken(24), interestRead()), "conc close migrate p2");
+            writeAllNonBlocking(client, bytesFromString("c"));
+            let n2 = unwrapIo(pollWait(p2, ev2, AfterMs(2000)), "conc close wait p2");
+            assert(n2 == 1 && pollEventAt(ev2, 0).token == PollToken(24) && pollEventAt(ev2, 0).readable);
+            let got = bytesToString(readExactNonBlocking(server, 1, localScratch));
+            assert(got == "c");
+            let _ = drainToWouldBlock(server, localScratch);
+            let _ = unwrapIo(pollerRemove(p2, server), "conc close rem p2");
+            pollerClose(p2);
+            1
+        });
+
+        atomicStore(go, 1);
+        let okCount = await(c1) + await(c2);
+        assert(okCount == 2);
+        round <- @round + 1
+    };
+
+    tcpCloseListener(d0);
+    tcpCloseListener(d1);
+    tcpCloseListener(d2);
+    tcpCloseListener(d3);
+    tcpClose(server);
+    tcpClose(client);
+    tcpCloseListener(listener)
+}
+
+def testHighGenerationManagedHandleAboveInt32Max(): Void = {
+    // Round 4 Cleanup #3 regression: advance slot 0 generation past 2048 so its 62-bit managed
+    // handle `(gen << 20) | 0` strictly exceeds INT32_MAX (2,147,483,647), then verify register,
+    // pollWait, accept, pollerClose unbind (no 32-bit truncation), and migration to a second Poller.
+    let i = cell 0;
+    while (@i < 2060) {
+        let tmp = unwrapOk(tcpListen("127.0.0.1", 0), "hi-gen cycle listen");
+        tcpCloseListener(tmp);
+        i <- @i + 1
+    };
+
+    let hiL = unwrapOk(tcpListen("127.0.0.1", 0), "hi-gen final listen");
+    let hiPort = tcpLocalPort(hiL);
+    assert(hiPort > 0);
+
+    let p1 = unwrapIo(pollerNew(), "hi-gen p1");
+    let ev1 = pollEventsNew(4);
+    let _ = unwrapIo(pollerRegister(p1, hiL, PollToken(64001), interestRead()), "hi-gen reg p1");
+
+    let hiC = unwrapOk(tcpConnect("127.0.0.1", hiPort), "hi-gen connect");
+    let n1 = unwrapIo(pollWait(p1, ev1, AfterMs(2000)), "hi-gen wait accept");
+    assert(n1 == 1 && pollEventAt(ev1, 0).token == PollToken(64001) && pollEventAt(ev1, 0).readable);
+    let hiS = match tcpTryAccept(hiL) {
+        Ready(s) -> s,
+        _ -> panic("expected Ready(stream) from high-generation listener"),
+    };
+    let _ = unwrapIo(tcpSetNonBlocking(hiC, true), "hi-gen setNB hiC");
+    let _ = unwrapIo(pollerRegister(p1, hiS, PollToken(64002), interestRead()), "hi-gen reg hiS");
+    writeAllNonBlocking(hiC, bytesFromString("hi64"));
+    let n2 = unwrapIo(pollWait(p1, ev1, AfterMs(2000)), "hi-gen wait stream");
+    assert(n2 == 1 && pollEventAt(ev1, 0).token == PollToken(64002) && pollEventAt(ev1, 0).readable);
+    let scratch = bytesZeroed(16);
+    let got = bytesToString(readExactNonBlocking(hiS, 4, scratch));
+    assert(got == "hi64");
+    let _ = drainToWouldBlock(hiS, scratch);
+
+    // Close p1 WITHOUT pollerRemove: must unbind full 62-bit handles cleanly (no int32 truncation)
+    pollerClose(p1);
+
+    // Re-registering hiL and hiS on a brand-new Poller p2 must succeed on Windows AFD & POSIX!
+    let p2 = unwrapIo(pollerNew(), "hi-gen p2");
+    let ev2 = pollEventsNew(4);
+    let _ = unwrapIo(pollerRegister(p2, hiL, PollToken(64003), interestRead()), "hi-gen migrate hiL");
+    let _ = unwrapIo(pollerRegister(p2, hiS, PollToken(64004), interestRead()), "hi-gen migrate hiS");
+    writeAllNonBlocking(hiC, bytesFromString("ok"));
+    let n3 = unwrapIo(pollWait(p2, ev2, AfterMs(2000)), "hi-gen wait p2");
+    assert(n3 == 1 && pollEventAt(ev2, 0).token == PollToken(64004) && pollEventAt(ev2, 0).readable);
+
+    let _ = unwrapIo(pollerRemove(p2, hiS), "hi-gen rem hiS");
+    let _ = unwrapIo(pollerRemove(p2, hiL), "hi-gen rem hiL");
+    pollerClose(p2);
+    tcpClose(hiS);
+    tcpClose(hiC);
+    tcpCloseListener(hiL)
+}
+
+def saturateSendBuffer(stream: TcpStream): Void = {
+    let fill = bytesZeroed(65536);
+    let stableWb = cell 0;
+    let dl = monotonicMs() + 5000;
+    while (@stableWb < 3 && monotonicMs() < dl) {
+        let progressed = cell false;
+        let hitWb = cell false;
+        while (!@hitWb && monotonicMs() < dl) {
+            match tcpTryWriteBytes(stream, fill, 65536) {
+                Ready(n) -> if (n > 0) progressed <- true else hitWb <- true,
+                WouldBlock -> hitWb <- true,
+                IoErr(e) -> panic("saturateSendBuffer failed: " + ioErrorToString(e)),
+            }
+        };
+        if (@progressed) {
+            stableWb <- 0;
+            sleepMs(5)
+        } else {
+            stableWb <- @stableWb + 1;
+            sleepMs(10)
+        }
+    };
+    assert(@stableWb >= 3)
+}
+
+def testWriteTimeoutUnderCompetingWriter(): Void = {
+    // Round 5 Blocker regression: finite SO_SNDTIMEO write timeout must be strictly enforced
+    // both on a stalled full send buffer and under a competing writer continuously advancing
+    // Windows write_ready_seq via partial/try writes under backpressure.
+    let listener = unwrapOk(tcpListen("127.0.0.1", 0), "wto listen");
+    let port = tcpLocalPort(listener);
+
+    // Case 1: Pure full-buffer write timeout with no peer drain (blocking client stream)
+    {
+        let client = unwrapOk(tcpConnect("127.0.0.1", port), "wto case1 connect");
+        let server = unwrapOk(tcpAccept(listener), "wto case1 accept");
+        saturateSendBuffer(client);
+        let fill = bytesZeroed(65536);
+
+        let _ = unwrapOk(tcpSetWriteTimeout(client, 80), "wto case1 set timeout");
+        let done = atomicNew(0);
+        let tripped = atomicNew(0);
+        let watchdog = spawn(() -> {
+            let dl = monotonicMs() + 4000;
+            while (atomicLoad(done) == 0 && monotonicMs() < dl) { sleepMs(5) };
+            if (atomicLoad(done) == 0) {
+                atomicStore(tripped, 1);
+                tcpClose(client);
+                tcpClose(server)
+            } else ();
+            ()
+        });
+
+        let t0 = monotonicMs();
+        let res = tcpWriteBytes(client, fill, 65536);
+        let elapsed = monotonicMs() - t0;
+        atomicStore(done, 1);
+        let _ = await(watchdog);
+
+        assert(atomicLoad(tripped) == 0);
+        let timedOut = match res {
+            Err(_) -> true,
+            Ok(()) -> false,
+        };
+        assert(timedOut);
+        assert(elapsed >= 20 && elapsed < 2500);
+
+        tcpClose(client);
+        tcpClose(server)
+    };
+
+    // Case 2: Finite write timeout under competing writers making continuous progress
+    // (advancing write_ready_seq on Windows while send buffer stays backpressured).
+    let round = cell 0;
+    while (@round < 3) {
+        let client = unwrapOk(tcpConnect("127.0.0.1", port), "wto case2 connect");
+        let server = unwrapOk(tcpAccept(listener), "wto case2 accept");
+        saturateSendBuffer(client);
+        let big = bytesZeroed(524288);
+
+        let _ = unwrapOk(tcpSetWriteTimeout(client, 80), "wto case2 set timeout");
+        let stopWorkers = atomicNew(0);
+        let compProgress = atomicNew(0);
+        let done = atomicNew(0);
+        let tripped = atomicNew(0);
+
+        let drainer = spawn(() -> {
+            let rbuf = bytesZeroed(16);
+            let dl = monotonicMs() + 500;
+            while (atomicLoad(stopWorkers) == 0 && monotonicMs() < dl) {
+                match tcpTryReadBytes(server, rbuf, 16) {
+                    Ready(n) -> if (n <= 0) break else (),
+                    WouldBlock -> (),
+                    IoErr(_) -> break,
+                };
+                sleepMs(5)
+            };
+            ()
+        });
+
+        let spawnCompetitor = () -> spawn(() -> {
+            let chunk = bytesZeroed(4096);
+            while (atomicLoad(stopWorkers) == 0) {
+                match tcpTryWriteBytes(client, chunk, 4096) {
+                    Ready(n) -> if (n > 0) { let _ = atomicAdd(compProgress, 1); () } else sleepMs(1),
+                    WouldBlock -> sleepMs(1),
+                    IoErr(_) -> break,
+                }
+            };
+            ()
+        });
+        let comp1 = spawnCompetitor();
+        let comp2 = spawnCompetitor();
+
+        let watchdog = spawn(() -> {
+            let dl = monotonicMs() + 4000;
+            while (atomicLoad(done) == 0 && monotonicMs() < dl) { sleepMs(5) };
+            if (atomicLoad(done) == 0) {
+                atomicStore(tripped, 1);
+                atomicStore(stopWorkers, 1);
+                tcpClose(client);
+                tcpClose(server)
+            } else ();
+            ()
+        });
+
+        // Give drainer + competitors a brief head start so write_ready_seq is actively advancing
+        sleepMs(15);
+
+        let t0 = monotonicMs();
+        let res = tcpWriteBytes(client, big, 524288);
+        let elapsed = monotonicMs() - t0;
+
+        atomicStore(stopWorkers, 1);
+        atomicStore(done, 1);
+        let _ = await(comp1);
+        let _ = await(comp2);
+        let _ = await(drainer);
+        let _ = await(watchdog);
+
+        assert(atomicLoad(tripped) == 0);
+        let timedOut = match res {
+            Err(_) -> true,
+            Ok(()) -> false,
+        };
+        assert(timedOut);
+        assert(elapsed >= 20 && elapsed < 2500);
+        let _ = atomicLoad(compProgress);
+
+        tcpClose(client);
+        tcpClose(server);
+        round <- @round + 1
+    };
+
+    tcpCloseListener(listener)
+}
+
+def testPollEventsCapacityBounds(): Void = {
+    let maxCap = pollEventsMaxCap();
+    assert(maxCap == 65536);
+    assert(pollEventsCap(pollEventsNew(0)) == 1);
+    assert(pollEventsCap(pollEventsNew(-999)) == 1);
+    assert(pollEventsCap(pollEventsNew(1)) == 1);
+    assert(pollEventsCap(pollEventsNew(32)) == 32);
+    assert(pollEventsCap(pollEventsNew(maxCap)) == maxCap);
+    assert(pollEventsCap(pollEventsNew(maxCap + 123)) == maxCap);
+    // Overflow-guard: Int64 max must clamp cleanly to maxCap with matching backing allocation
+    let huge = pollEventsNew(9223372036854775807);
+    assert(pollEventsCap(huge) == maxCap);
+    let _ = unwrapIo(withPoller((p) -> {
+        let n = pollWait(p, huge, NonBlocking)?;
+        assert(n == 0);
+        Ok(())
+    }), "huge PollEvents wait");
+    ()
+}
+
+def main(): Void = {
+    testSysIoAdts();
+    testTimeoutsAndWaker();
+    testNonBlockingPrimitivesAndBackpressure();
+    testTriggerModesAndRemove();
+    testReregisterTokenIsolation();
+    testModifyTriggerModeTransitions();
+    testMultiThreadPollWaitClose();
+    testDefaultSocketTryNeverBlocks();
+    testDualPollerAndBidirectionalEdge();
+    testConcurrentDualOneshotSingleDelivery();
+    testDuplicateRegisterAndModifyFailure();
+    testClosePriorityWithReadyIoAndWaker();
+    testPosixCloseAndFdReuseLifetime();
+    testConcurrentRegisterCloseAndMigration();
+    testConcurrentWaitersNoExtraPollWait();
+    testManagedSocketCloseWithoutRemoveReuse();
+    testConcurrentReadersPeerEof();
+    testConcurrentLevelWaitersNoStall();
+    testRepeatedOneshotCloseWithoutRemove();
+    testConcurrentWritersAfterBackpressure();
+    testConcurrentPollerCloseAndImmediateMigration();
+    testHighGenerationManagedHandleAboveInt32Max();
+    testWriteTimeoutUnderCompetingWriter();
+    testPollEventsCapacityBounds();
+    testMulticoreStwGcDuringPollWait();
+    testEdgeEchoReactorStress(64);
+    printLn("SYS_POLL_ALL_OK")
+}
