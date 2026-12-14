@@ -35144,8 +35144,8 @@ check_r5_twice_panic() {
     "$T125_DIR/${tw_name}$EXE_EXT" > "$T125_DIR/${tw_name}.stdout" 2> "$T125_DIR/${tw_name}.stderr"
     tw_rc=$?
     set -e
-    tw_stdout="$(cat "$T125_DIR/${tw_name}.stdout")"
-    tw_stderr="$(cat "$T125_DIR/${tw_name}.stderr")"
+    tw_stdout="$(tr -d '\r' < "$T125_DIR/${tw_name}.stdout")"
+    tw_stderr="$(tr -d '\r' < "$T125_DIR/${tw_name}.stderr")"
     if [ "$tw_rc" -eq 0 ] || [ "$tw_stdout" != "$tw_exp_out" ] || ! printf '%s\n' "$tw_stderr" | grep -qF "cannot await a Task"; then
         echo "FAIL [defer_drop_${tw_name}]: expected panic on 2nd await with stdout='$tw_exp_out', got rc=$tw_rc stdout='$tw_stdout' stderr='$tw_stderr'" >&2
         exit 1
