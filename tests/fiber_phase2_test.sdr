@@ -77,6 +77,8 @@ extern noalloc "sdr_proc_test_set_win_submit_delay_ms" def rtProcTestSetWinSubmi
 extern noalloc "sdr_proc_test_set_win_pre_begin_delay_ms" def rtProcTestSetWinPreBeginDelayMs(ms: Int32): Void
 extern noalloc "sdr_proc_test_set_win_post_submit_delay_ms" def rtProcTestSetWinPostSubmitDelayMs(ms: Int32): Void
 extern noalloc "sdr_proc_test_set_win_sync_read_delay_ms" def rtProcTestSetWinSyncReadDelayMs(ms: Int32): Void
+extern noalloc "sdr_poll_win_test_set_deferred_alloc_fail" def rtPollWinTestSetDeferredAllocFail(count: Int32): Void
+extern noalloc "sdr_poll_win_test_set_wait_entry_delay_ms" def rtPollWinTestSetWaitEntryDelayMs(ms: Int32): Void
 
 def fail(msg: String): a = panic("fiber_phase2_test FAIL: " + msg)
 
@@ -1881,6 +1883,319 @@ def testFiberScopeStatsAndGcStress(): Void = {
     }
 }
 
+// ============================================================================
+// 5. Round 4 Regression Suite (R4-1..R4-4 Windows IOCP/Pipe + R4-6 Linearizability)
+// ============================================================================
+
+def testRound4PollAndLinearizability(py: String): Void = {
+    // R4-1 (P0): Concurrent pollerClose vs pollWait while deferred_cq holds AFD + Pipe packets
+    let r41 = cell 0;
+    while (@r41 < 4) {
+        let l41 = unwrapOk(tcpListen("127.0.0.1", 0), "r4-1 tcpListen");
+        let port41 = tcpLocalPort(l41);
+        let acc41 = spawn(() -> unwrapOk(tcpAccept(l41), "r4-1 tcpAccept"));
+        let cli41 = unwrapOk(tcpConnect("127.0.0.1", port41), "r4-1 tcpConnect");
+        let srv41 = await(acc41);
+        let chA41 = unwrapOk(procSpawn(cmdStdio(
+            command(py, ["-u", "-c", "import sys, time; sys.stdin.read(1); sys.stdout.write('A_R41'); sys.stdout.flush(); time.sleep(2)"]),
+            Piped, Piped, Null
+        )), "r4-1 spawn chA");
+        let chB41 = unwrapOk(procSpawn(cmdStdio(
+            command(py, ["-u", "-c", "import sys, time; sys.stdin.read(1); sys.stdout.write('B_R41'); sys.stdout.flush(); time.sleep(2)"]),
+            Piped, Piped, Null
+        )), "r4-1 spawn chB");
+        let inA41 = match childStdin(chA41) { Some(pp) -> pp, None -> fail("r4-1 missing inA") };
+        let inB41 = match childStdin(chB41) { Some(pp) -> pp, None -> fail("r4-1 missing inB") };
+        let pA41 = match childStdout(chA41) { Some(pp) -> pp, None -> fail("r4-1 missing pA") };
+        let pB41 = match childStdout(chB41) { Some(pp) -> pp, None -> fail("r4-1 missing pB") };
+        let pl41 = unwrapIo(pollerNew(), "r4-1 pollerNew");
+        unwrapIo(pollerRegister(pl41, srv41, PollToken(901), interestWithMode(interestRead(), Level)), "r4-1 reg srv");
+        unwrapIo(pollerRegister(pl41, pA41, PollToken(902), interestWithMode(interestRead(), Level)), "r4-1 reg pA");
+        unwrapIo(pollerRegister(pl41, pB41, PollToken(903), interestWithMode(interestRead(), Level)), "r4-1 reg pB");
+        let tmpA41 = bytesZeroed(16);
+        let tmpB41 = bytesZeroed(16);
+        assertTrue(match pipeTryReadBytes(pA41, tmpA41, 16) { WouldBlock -> true, _ -> false }, "r4-1 pA armed WouldBlock");
+        assertTrue(match pipeTryReadBytes(pB41, tmpB41, 16) { WouldBlock -> true, _ -> false }, "r4-1 pB armed WouldBlock");
+        let msg41 = bytesFromString("TCP_R41");
+        unwrapOk(tcpWriteBytes(cli41, msg41, bytesLen(msg41)), "r4-1 write tcp");
+        unwrapOk(pipeWrite(inB41, "G"), "r4-1 trigger chB");
+        sleepMs(15);
+        unwrapOk(pipeWrite(inA41, "G"), "r4-1 trigger chA");
+        // Sync-read pA pumps TCP (AFD) and pB (Pipe) completions into deferred_cq
+        let gotA41 = unwrapOk(pipeReadBytes(pA41, tmpA41, 16), "r4-1 sync read pA");
+        assertTrue(bytesSliceToString(tmpA41, 0, gotA41) == "A_R41", "r4-1 pA payload");
+        // Race pollWait and pollerClose concurrently with non-empty deferred_cq
+        if (@r41 % 2 == 1) { rtPollWinTestSetWaitEntryDelayMs(15i32) };
+        let tWait41 = spawn(() -> {
+            let ev = pollEventsNew(8);
+            let _ = pollWait(pl41, ev, AfterMs(2000));
+            ()
+        });
+        let tClose41 = spawn(() -> {
+            let t0 = monotonicMs();
+            pollerClose(pl41);
+            monotonicMs() - t0
+        });
+        await(tWait41);
+        let closeMs41 = await(tClose41);
+        rtPollWinTestSetWaitEntryDelayMs(0i32);
+        assertTrue(closeMs41 < 2000, "r4-1 pollerClose finished promptly, ms=" + intToStr(closeMs41));
+        tcpClose(cli41);
+        tcpClose(srv41);
+        tcpCloseListener(l41);
+        pipeClose(inA41);
+        pipeClose(inB41);
+        pipeClose(pA41);
+        pipeClose(pB41);
+        let _ = childSignal(chA41, SigKill);
+        let _ = childSignal(chB41, SigKill);
+        let _ = childWait(chA41);
+        let _ = childWait(chB41);
+        r41 <- @r41 + 1
+    };
+
+    // R4-2a (P1): Dual-pipe sequential sync takeover WITHOUT calling pollWait
+    let chA42 = unwrapOk(procSpawn(cmdStdio(
+        command(py, ["-u", "-c", "import sys; sys.stdin.read(1); sys.stdout.write('A_SEQ'); sys.stdout.flush()"]),
+        Piped, Piped, Null
+    )), "r4-2a spawn chA");
+    let chB42 = unwrapOk(procSpawn(cmdStdio(
+        command(py, ["-u", "-c", "import sys; sys.stdin.read(1); sys.stdout.write('B_SEQ'); sys.stdout.flush()"]),
+        Piped, Piped, Null
+    )), "r4-2a spawn chB");
+    let inA42 = match childStdin(chA42) { Some(pp) -> pp, None -> fail("r4-2a missing inA") };
+    let inB42 = match childStdin(chB42) { Some(pp) -> pp, None -> fail("r4-2a missing inB") };
+    let pA42 = match childStdout(chA42) { Some(pp) -> pp, None -> fail("r4-2a missing pA") };
+    let pB42 = match childStdout(chB42) { Some(pp) -> pp, None -> fail("r4-2a missing pB") };
+    let pl42 = unwrapIo(pollerNew(), "r4-2a pollerNew");
+    unwrapIo(pollerRegister(pl42, pA42, PollToken(911), interestWithMode(interestRead(), Level)), "r4-2a reg pA");
+    unwrapIo(pollerRegister(pl42, pB42, PollToken(912), interestWithMode(interestRead(), Level)), "r4-2a reg pB");
+    let bA42 = bytesZeroed(32);
+    let bB42 = bytesZeroed(32);
+    assertTrue(match pipeTryReadBytes(pA42, bA42, 32) { WouldBlock -> true, _ -> false }, "r4-2a pA armed WouldBlock");
+    assertTrue(match pipeTryReadBytes(pB42, bB42, 32) { WouldBlock -> true, _ -> false }, "r4-2a pB armed WouldBlock");
+    unwrapOk(pipeWrite(inB42, "G"), "r4-2a trigger chB");
+    sleepMs(20); // B_SEQ completed in IOCP before A_SEQ; NO pollWait called!
+    unwrapOk(pipeWrite(inA42, "G"), "r4-2a trigger chA");
+    let nA42 = unwrapOk(pipeReadBytes(pA42, bA42, 32), "r4-2a sync read pA");
+    assertTrue(bytesSliceToString(bA42, 0, nA42) == "A_SEQ", "r4-2a pA payload");
+    let nB42 = unwrapOk(pipeReadBytes(pB42, bB42, 32), "r4-2a sync read pB from deferred_cq");
+    assertTrue(bytesSliceToString(bB42, 0, nB42) == "B_SEQ", "r4-2a pB payload");
+    pollerClose(pl42);
+    pipeClose(inA42);
+    pipeClose(inB42);
+    pipeClose(pA42);
+    pipeClose(pB42);
+    let _ = childWait(chA42);
+    let _ = childWait(chB42);
+
+    // R4-2b (P1): Dual-thread concurrent cross-takeover WITHOUT calling pollWait (4 rounds)
+    let r42b = cell 0;
+    while (@r42b < 4) {
+        let chX = unwrapOk(procSpawn(cmdStdio(
+            command(py, ["-u", "-c", "import sys; sys.stdin.read(1); sys.stdout.write('CROSS_A'); sys.stdout.flush()"]),
+            Piped, Piped, Null
+        )), "r4-2b spawn X");
+        let chY = unwrapOk(procSpawn(cmdStdio(
+            command(py, ["-u", "-c", "import sys; sys.stdin.read(1); sys.stdout.write('CROSS_B'); sys.stdout.flush()"]),
+            Piped, Piped, Null
+        )), "r4-2b spawn Y");
+        let inX = match childStdin(chX) { Some(pp) -> pp, None -> fail("r4-2b missing inX") };
+        let inY = match childStdin(chY) { Some(pp) -> pp, None -> fail("r4-2b missing inY") };
+        let pX = match childStdout(chX) { Some(pp) -> pp, None -> fail("r4-2b missing pX") };
+        let pY = match childStdout(chY) { Some(pp) -> pp, None -> fail("r4-2b missing pY") };
+        let plXY = unwrapIo(pollerNew(), "r4-2b pollerNew");
+        unwrapIo(pollerRegister(plXY, pX, PollToken(921), interestWithMode(interestRead(), Level)), "r4-2b reg X");
+        unwrapIo(pollerRegister(plXY, pY, PollToken(922), interestWithMode(interestRead(), Level)), "r4-2b reg Y");
+        assertTrue(match pipeTryReadBytes(pX, bytesZeroed(16), 16) { WouldBlock -> true, _ -> false }, "r4-2b pX armed WouldBlock");
+        assertTrue(match pipeTryReadBytes(pY, bytesZeroed(16), 16) { WouldBlock -> true, _ -> false }, "r4-2b pY armed WouldBlock");
+        let tX = spawn(() -> {
+            let b = bytesZeroed(32);
+            let n = unwrapOk(pipeReadBytes(pX, b, 32), "r4-2b read pX");
+            bytesSliceToString(b, 0, n)
+        });
+        let tY = spawn(() -> {
+            let b = bytesZeroed(32);
+            let n = unwrapOk(pipeReadBytes(pY, b, 32), "r4-2b read pY");
+            bytesSliceToString(b, 0, n)
+        });
+        unwrapOk(pipeWrite(inX, "G"), "r4-2b trigger X");
+        unwrapOk(pipeWrite(inY, "G"), "r4-2b trigger Y");
+        assertTrue(await(tX) == "CROSS_A", "r4-2b cross A payload");
+        assertTrue(await(tY) == "CROSS_B", "r4-2b cross B payload");
+        pollerClose(plXY);
+        pipeClose(inX);
+        pipeClose(inY);
+        pipeClose(pX);
+        pipeClose(pY);
+        let _ = childWait(chX);
+        let _ = childWait(chY);
+        r42b <- @r42b + 1
+    };
+
+    // R4-3 (P1): Sync pump swallows NUDGE then leaves tail bytes; pollWait(BlockForever) MUST wake promptly!
+    let ch43 = unwrapOk(procSpawn(cmdStdio(
+        command(py, ["-u", "-c", "import sys, time; sys.stdin.read(1); sys.stdout.write('12345678'); sys.stdout.flush(); time.sleep(4)"]),
+        Piped, Piped, Null
+    )), "r4-3 spawn ch43");
+    let in43 = match childStdin(ch43) { Some(pp) -> pp, None -> fail("r4-3 missing in43") };
+    let p43 = match childStdout(ch43) { Some(pp) -> pp, None -> fail("r4-3 missing p43") };
+    let pl43 = unwrapIo(pollerNew(), "r4-3 pollerNew");
+    unwrapIo(pollerRegister(pl43, p43, PollToken(930), interestWithMode(interestRead(), Level)), "r4-3 reg p43");
+    rtPollWinTestSetWaitEntryDelayMs(80i32);
+    let wEntered43 = atomicNew(0);
+    let tWait43 = spawn(() -> {
+        let ev = pollEventsNew(4);
+        let _ = atomicAdd(wEntered43, 1);
+        let t0 = monotonicMs();
+        let n = unwrapIo(pollWait(pl43, ev, BlockForever), "r4-3 pollWait BlockForever");
+        let tokOk = n >= 1 && pollEventAt(ev, 0).token == PollToken(930);
+        assertTrue(tokOk, "r4-3 pollWait delivered PollToken(930)");
+        monotonicMs() - t0
+    });
+    while (atomicLoad(wEntered43) == 0) { sleepMs(1) };
+    sleepMs(15); // tWait43 published iocp_waiters=1 and is paused before IOCP wait
+    // Post NUDGE (sets nudge_pending=1), then trigger child & sync-read 1 byte so pump swallows NUDGE & leaves 7-byte tail!
+    let bTmp43 = bytesZeroed(4);
+    assertTrue(match pipeTryReadBytes(p43, bTmp43, 1) { WouldBlock -> true, _ -> false }, "r4-3 armed WouldBlock");
+    unwrapOk(pipeWrite(in43, "G"), "r4-3 trigger ch43");
+    let bOne43 = bytesZeroed(4);
+    let nOne43 = unwrapOk(pipeReadBytes(p43, bOne43, 1), "r4-3 sync read 1 byte");
+    assertTrue(nOne43 == 1 && bytesSliceToString(bOne43, 0, 1) == "1", "r4-3 first byte '1'");
+    rtPollWinTestSetWaitEntryDelayMs(0i32);
+    let waitMs43 = await(tWait43);
+    assertTrue(waitMs43 < 2000, "r4-3 pollWait(BlockForever) woke promptly after swallowed NUDGE, ms=" + intToStr(waitMs43));
+    let bTail43 = bytesZeroed(16);
+    let nTail43 = match pipeTryReadBytes(p43, bTail43, 16) { Ready(n) -> n, _ -> fail("r4-3 read 7-byte tail") };
+    assertTrue(bytesSliceToString(bTail43, 0, nTail43) == "2345678", "r4-3 7-byte tail intact");
+    pollerClose(pl43);
+    pipeClose(in43);
+    pipeClose(p43);
+    let _ = childSignal(ch43, SigKill);
+    let _ = childWait(ch43);
+
+    // R4-4 (P1): deferred_cq first-alloc OOM settles active AFD + Pipe cleanly without dangling cur_op
+    let l44 = unwrapOk(tcpListen("127.0.0.1", 0), "r4-4 tcpListen");
+    let port44 = tcpLocalPort(l44);
+    let acc44 = spawn(() -> unwrapOk(tcpAccept(l44), "r4-4 tcpAccept"));
+    let cli44 = unwrapOk(tcpConnect("127.0.0.1", port44), "r4-4 tcpConnect");
+    let srv44 = await(acc44);
+    let chA44 = unwrapOk(procSpawn(cmdStdio(
+        command(py, ["-u", "-c", "import sys; sys.stdin.read(1); sys.stdout.write('PA_OOM'); sys.stdout.flush()"]),
+        Piped, Piped, Null
+    )), "r4-4 spawn chA");
+    let chB44 = unwrapOk(procSpawn(cmdStdio(
+        command(py, ["-u", "-c", "import sys, time; sys.stdin.read(1); sys.stdout.write('PB_OOM'); sys.stdout.flush(); time.sleep(2)"]),
+        Piped, Piped, Null
+    )), "r4-4 spawn chB");
+    let inA44 = match childStdin(chA44) { Some(pp) -> pp, None -> fail("r4-4 missing inA") };
+    let inB44 = match childStdin(chB44) { Some(pp) -> pp, None -> fail("r4-4 missing inB") };
+    let pA44 = match childStdout(chA44) { Some(pp) -> pp, None -> fail("r4-4 missing pA") };
+    let pB44 = match childStdout(chB44) { Some(pp) -> pp, None -> fail("r4-4 missing pB") };
+    let pl44 = unwrapIo(pollerNew(), "r4-4 pollerNew");
+    unwrapIo(pollerRegister(pl44, srv44, PollToken(940), interestWithMode(interestRead(), Level)), "r4-4 reg srv");
+    unwrapIo(pollerRegister(pl44, pA44, PollToken(941), interestWithMode(interestRead(), Level)), "r4-4 reg pA");
+    unwrapIo(pollerRegister(pl44, pB44, PollToken(942), interestWithMode(interestRead(), Level)), "r4-4 reg pB");
+    assertTrue(match pipeTryReadBytes(pA44, bytesZeroed(16), 16) { WouldBlock -> true, _ -> false }, "r4-4 pA armed WouldBlock");
+    assertTrue(match pipeTryReadBytes(pB44, bytesZeroed(16), 16) { WouldBlock -> true, _ -> false }, "r4-4 pB armed WouldBlock");
+    let m44 = bytesFromString("AFD_OOM");
+    unwrapOk(tcpWriteBytes(cli44, m44, bytesLen(m44)), "r4-4 write tcp");
+    unwrapOk(pipeWrite(inB44, "G"), "r4-4 trigger chB");
+    sleepMs(20);
+    // Inject deferred_cq allocation failure so pump hits OOM on BOTH pre-reserve and per-packet push
+    rtPollWinTestSetDeferredAllocFail(16i32);
+    unwrapOk(pipeWrite(inA44, "G"), "r4-4 trigger chA");
+    let bA44 = bytesZeroed(32);
+    let nA44 = unwrapOk(pipeReadBytes(pA44, bA44, 32), "r4-4 sync read pA under OOM");
+    rtPollWinTestSetDeferredAllocFail(0i32);
+    assertTrue(bytesSliceToString(bA44, 0, nA44) == "PA_OOM", "r4-4 pA payload under OOM");
+    // Poll must deliver events cleanly (Pipe B readable + AFD REG_LOST/readable) with zero dangling cur_op!
+    let ev44 = pollEventsNew(8);
+    let saw940 = cell false;
+    let saw942 = cell false;
+    let drained940 = cell false;
+    let drained942 = cell false;
+    let p44i = cell 0;
+    while (@p44i < 4 && (!@saw940 || !@saw942)) {
+        let n44 = unwrapIo(pollWait(pl44, ev44, AfterMs(500)), "r4-4 pollWait after OOM");
+        let k = cell 0;
+        while (@k < n44) {
+            let tok = pollEventAt(ev44, @k).token;
+            if (tok == PollToken(940)) saw940 <- true;
+            if (tok == PollToken(942)) saw942 <- true;
+            k <- @k + 1
+        };
+        if (@saw942 && !@drained942) {
+            let bB44 = bytesZeroed(32);
+            let _ = pipeTryReadBytes(pB44, bB44, 32);
+            drained942 <- true
+        };
+        if (@saw940 && !@drained940) {
+            let bS44 = bytesZeroed(32);
+            let _ = tcpReadBytes(srv44, bS44, 32);
+            drained940 <- true
+        };
+        p44i <- @p44i + 1
+    };
+    assertTrue(@saw940 && @saw942, "r4-4 both AFD (REG_LOST/readable) and Pipe B delivered after OOM");
+    pollerClose(pl44);
+    tcpClose(cli44);
+    tcpClose(srv44);
+    tcpCloseListener(l44);
+    pipeClose(inA44);
+    pipeClose(inB44);
+    pipeClose(pA44);
+    pipeClose(pB44);
+    let _ = childSignal(chB44, SigKill);
+    let _ = childWait(chA44);
+    let _ = childWait(chB44);
+
+    // R4-6 (P1): Strict linearizability between taskComplete (t.done=1) and cancel (node.cancelled=1)
+    let r46 = cell 0;
+    while (@r46 < 64) {
+        let round = @r46;
+        let g46: MVar Int = mvarEmpty();
+        let t46 = spawn(() -> mvarTake(g46));
+        let cs46 = cancelSourceNew();
+        let tok46 = cancelToken(cs46);
+        let ent46 = atomicNew(0);
+        let fw1 = fiberSpawn(() -> { let _ = atomicAdd(ent46, 1); awaitCancel(t46, tok46) });
+        let fw2 = fiberSpawn(() -> { let _ = atomicAdd(ent46, 1); awaitCancel(t46, tok46) });
+        let ow1 = spawn(() -> { let _ = atomicAdd(ent46, 1); awaitCancel(t46, tok46) });
+        let ow2 = spawn(() -> { let _ = atomicAdd(ent46, 1); awaitCancel(t46, tok46) });
+        while (atomicLoad(ent46) < 4) { sleepMs(0) };
+        sleepMs(2);
+        let readyAfterCancel = atomicNew(-1);
+        let canAfterDone = atomicNew(-1);
+        let tCan = spawn(() -> {
+            if (round % 2 == 1) { sleepMs(0) };
+            cancel(cs46);
+            atomicStore(readyAfterCancel, if (isReady(t46)) 1 else 0)
+        });
+        let tPut = spawn(() -> {
+            if (round % 2 == 0) { sleepMs(0) };
+            mvarPut(g46, 9900 + round);
+            while (!isReady(t46)) { sleepMs(0) };
+            atomicStore(canAfterDone, if (isCancelled(tok46)) 1 else 0)
+        });
+        let v1 = fiberAwait(fw1);
+        let v2 = fiberAwait(fw2);
+        let v3 = await(ow1);
+        let v4 = await(ow2);
+        await(tCan);
+        await(tPut);
+        assertTrue(v1 == v2 && v2 == v3 && v3 == v4, "r4-6 all 4 waiters must reach unanimous verdict");
+        if (v1 == Completed(9900 + round)) {
+            assertTrue(atomicLoad(readyAfterCancel) == 1, "r4-6 Completed won -> isReady(t) MUST be true immediately after cancel returns")
+        } else {
+            assertTrue(v1 == Cancelled, "r4-6 verdict must be Completed or Cancelled");
+            assertTrue(atomicLoad(canAfterDone) == 1, "r4-6 Cancelled won -> isCancelled(tok) MUST be true immediately after isReady(t) becomes true")
+        };
+        r46 <- round + 1
+    };
+    ()
+}
+
 def main(): Void = {
     let py = detectPython();
     testDnsColdSpawnFail();
@@ -1890,5 +2205,6 @@ def main(): Void = {
     testAsyncDnsInFibers();
     testCancelPrimitivesAndRelay();
     testFiberScopeStatsAndGcStress();
+    testRound4PollAndLinearizability(py);
     printLn("FIBER_PHASE2_ALL_OK")
 }

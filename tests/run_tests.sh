@@ -19507,6 +19507,104 @@ if p.returncode == 0 or "nested task self-help depth limit" not in combined:
 print("PASS [conc_p2_wmax2_helper_hard_depth]: core=max=2 helper hard-depth exhaustion verified")
 PY
 
+# 78c7. R4-5 regression: c_thread_spawn failure AFTER poolUnlinkLocked must requeue and wake idle workers/waiters
+cat > "$TMP_DIR/t78c7_p2_wmax2_spawn_fail_requeue_wake.sdr" << 'EOF'
+use std.conc.{
+    spawn, await, awaitCancel, cancelSourceNew, cancelToken,
+    Completed, MVar, mvarEmpty, mvarPut, mvarTake
+}
+use sys.time.sleepMs
+use std.str.intToStr
+
+extern noalloc "sdr_conc_test_set_helper_spawn_fail" def rtConcTestSetHelperSpawnFail(count: Int32): Void
+
+def main(): Void = {
+    let round = cell 0;
+    while (@round < 8) {
+        let r = @round;
+        let bStarted: MVar Int = mvarEmpty();
+        let aQueued: MVar Int = mvarEmpty();
+        rtConcTestSetHelperSpawnFail(20i32);
+        let tB = spawn(() -> {
+            mvarPut(bStarted, 1);
+            let _ = mvarTake(aQueued);
+            sleepMs(8);
+            100 + r
+        });
+        let _ = mvarTake(bStarted);
+        let tA = spawn(() -> {
+            let inner = spawn(() -> 4200 + r);
+            mvarPut(aQueued, 1);
+            let cs = cancelSourceNew();
+            match awaitCancel(inner, cancelToken(cs)) {
+                Completed(v) -> v,
+                _ -> -1,
+            }
+        });
+        let va = await(tA);
+        let vb = await(tB);
+        rtConcTestSetHelperSpawnFail(0i32);
+        if (va != 4200 + r || vb != 100 + r) {
+            panic("bad requeue wake round=" + intToStr(r) + " va=" + intToStr(va) + " vb=" + intToStr(vb))
+        };
+        round <- r + 1
+    };
+    printLn("conc_p2_wmax2_spawn_fail_requeue_ok")
+}
+EOF
+T78C7_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c7_p2_wmax2_spawn_fail_requeue_wake.sdr")"
+assert_eq "conc_p2_wmax2_spawn_fail_requeue_wake" "conc_p2_wmax2_spawn_fail_requeue_ok" "$T78C7_OUT"
+
+# 78c8. R4-5 regression: mixed waiting (worker A sleeping in soft awaitCancel + worker B hitting hard depth 256)
+# must wake A via ExhaustWakeSoft to spawn a helper instead of false-positive hard-depth abort!
+cat > "$TMP_DIR/t78c8_p2_wmax2_mixed_soft_cancel_and_hard.sdr" << 'EOF'
+use std.conc.{
+    spawn, await, awaitCancel, cancelSourceNew, cancelToken,
+    Completed, MVar, mvarEmpty, mvarPut, mvarTake
+}
+use std.str.intToStr
+
+extern noalloc "sdr_conc_test_set_helper_spawn_fail" def rtConcTestSetHelperSpawnFail(count: Int32): Void
+
+def deepHardAwait(depth: Int, readyGate: MVar Int): Int =
+    if (depth <= 0) {
+        let leaf = spawn(() -> 88);
+        await(leaf)
+    } else {
+        if (depth == 256) { mvarPut(readyGate, 1) };
+        let child = spawn(() -> deepHardAwait(depth - 1, readyGate));
+        await(child)
+    }
+
+def main(): Void = {
+    let round = cell 0;
+    while (@round < 4) {
+        let hardStarted: MVar Int = mvarEmpty();
+        rtConcTestSetHelperSpawnFail(1i32);
+        let tHard = spawn(() -> deepHardAwait(256, hardStarted));
+        let _ = mvarTake(hardStarted);
+        let tSoft = spawn(() -> {
+            let softChild = spawn(() -> 77);
+            let cs = cancelSourceNew();
+            match awaitCancel(softChild, cancelToken(cs)) {
+                Completed(v) -> v,
+                _ -> -1,
+            }
+        });
+        let vh = await(tHard);
+        let vs = await(tSoft);
+        rtConcTestSetHelperSpawnFail(0i32);
+        if (vh != 88 || vs != 77) {
+            panic("bad mixed soft cancel + hard depth vh=" + intToStr(vh) + " vs=" + intToStr(vs))
+        };
+        round <- @round + 1
+    };
+    printLn("conc_p2_wmax2_mixed_soft_cancel_ok")
+}
+EOF
+T78C8_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c8_p2_wmax2_mixed_soft_cancel_and_hard.sdr")"
+assert_eq "conc_p2_wmax2_mixed_soft_cancel_and_hard" "conc_p2_wmax2_mixed_soft_cancel_ok" "$T78C8_OUT"
+
 # 78g. Soft-depth cap transition (P=1 -> W_max=2) with mixed queue [B, T] where B waits on MVar filled by T
 cat > "$TMP_DIR/t78g_soft_depth_cap_transition.sdr" << 'EOF'
 use std.conc.{spawn, await, mvarEmpty, mvarPut, mvarTake}
