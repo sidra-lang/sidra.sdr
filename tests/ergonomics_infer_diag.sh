@@ -4210,4 +4210,197 @@ for mode in ["poly_tuple_lr", "poly_tuple_rl", "poly_tuple_alias", "poly_tuple_a
 print("PASS [r19_p1_2_poly_container]: " + ", ".join(summary))
 PYEOF
 
+# ==============================================================================
+# 26. Round 20 regressions: generic-forwarding expected-type tracking (P1-1)
+#     and component-wise function expected types with polymorphic returns (P1-2)
+# ==============================================================================
+
+# 26a. P1-1: Generic forwarding (id, id(id(...)), wrap, mapCb, choose, fst, let g = id,
+#      IIFE, higher-order makeId(), swapped signatures, shared-var args) preserves
+#      result->arg expected-type dependency and poly-origin propagation
+cat > "$TMP_DIR/r20_callee_id.sdr" << 'EOF'
+data Box { value: Void }
+data Flag { tick: Int }
+data Item { x: Int }
+data ItemStr { x: String }
+data Tag { t: Void }
+data Wrap a { cb: a }
+
+def (<#>)(i: Int, f: ((Int -> Void) -> Void) -> a): Bool = false
+def (<##>)(i: Int, f: ((String -> Void) -> Void) -> a): Bool = false
+def (<**>)(i: Int, f: ((Wrap (Int -> Void)) -> Void) -> a): Bool = false
+def (<+>)(b: a, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def (<|>)(a: a, b: b): Void = ()
+def (<@@>)(i: Int, f: (Int -> Void) -> a): Bool = false
+
+def outerStr(f: String -> Void): Void = f("x")
+def outerInt(f: Int -> Void): Void = f(0)
+def outerWrapStr(w: Wrap (String -> Void)): Void = ()
+def id(v: a): a = v
+def wrap(v: a): Wrap a = Wrap { cb: v }
+def mapCb(f: a -> Void): a -> Void = f
+def choose(c: Bool, a: t, b: t): t = if (c) a else b
+def fst(p: (a, b)): a = { let (x, _) = p; x }
+def makeId(): a -> a = id
+def dropFnArg(f: Int -> b, x: b): Void = ()
+def dropFnArgRev(x: b, f: Int -> b): Void = ()
+
+def direct(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u(x -> while 0 <#> z -> Item { x } <|> Tag { t })) === Flag { tick }
+
+def grouped(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while (0 <#> u -> Box { value } <+> (u(id(x -> while 0 <#> z -> Item { x } <|> Tag { t }))) === Flag) { tick }
+
+def annotated(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u(id((x: Int) -> while 0 <#> z -> Item { x } <|> Tag { t }))) === Flag { tick }
+
+def shorthand(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u(id(x -> while 0 <#> z -> Item { x } <|> Tag { t }))) === Flag { tick }
+
+def twoLayerId(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u(id(id(x -> while 0 <#> z -> Item { x } <|> Tag { t })))) === Flag { tick }
+
+def swapped(u: (Int -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <##> u -> Box { value } <+> (u(id(id(x -> while 0 <#> z -> ItemStr { x } <|> Tag { t })))) === Flag { tick }
+
+def viaWrap(u: Wrap (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <**> u -> Box { value } <+> (u(wrap(x -> while 0 <#> z -> Item { x } <|> Tag { t }))) === Flag { tick }
+
+def viaMapCb(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u(mapCb(x -> while 0 <#> z -> Item { x } <|> Tag { t }))) === Flag { tick }
+
+def viaChoose(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u(choose(true, x -> while 0 <#> z -> Item { x } <|> Tag { t }, _ -> ()))) === Flag { tick }
+
+def viaFst(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u(fst((x -> while 0 <#> z -> Item { x } <|> Tag { t }, 1)))) === Flag { tick }
+
+def viaLetId(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u({ let g = id; g(x -> while 0 <#> z -> Item { x } <|> Tag { t }) })) === Flag { tick }
+
+def viaIife(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u((f -> f)(x -> while 0 <#> z -> Item { x } <|> Tag { t }))) === Flag { tick }
+
+def viaMakeId(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u(makeId()(x -> while 0 <#> z -> Item { x } <|> Tag { t }))) === Flag { tick }
+
+def viaSharedB(u: String -> Void, value: Void, tick: Void, t: Void): Void = {
+    while 0 <@@> u -> Box { value } <+> (dropFnArg(_ -> x -> while 0 <#> z -> Item { x } <|> Tag { t }, u)) === Flag { tick };
+    while 0 <@@> u -> Box { value } <+> (dropFnArgRev(u, _ -> x -> while 0 <#> z -> Item { x } <|> Tag { t })) === Flag { tick }
+}
+
+def main(): Void = {
+    direct(outerStr, (), (), ());
+    grouped(outerStr, (), (), ());
+    annotated(outerStr, (), (), ());
+    shorthand(outerStr, (), (), ());
+    twoLayerId(outerStr, (), (), ());
+    swapped(outerInt, (), (), ());
+    viaWrap(outerWrapStr, (), (), ());
+    viaMapCb(outerStr, (), (), ());
+    viaChoose(outerStr, (), (), ());
+    viaFst(outerStr, (), (), ());
+    viaLetId(outerStr, (), (), ());
+    viaIife(outerStr, (), (), ());
+    viaMakeId(outerStr, (), (), ());
+    viaSharedB((s: String) -> (), (), (), ());
+    printLn("r20_p1_1_ok")
+}
+EOF
+assert_fmt_invariant "r20_callee_id" "$TMP_DIR/r20_callee_id.sdr" "r20_p1_1_ok"
+
+# 26b. P1-2: Component-wise function expected types preserve concrete inputs even when
+#      the return type is polymorphic `b` (and ordinary fixed-callback fns still hoist in O(N))
+"$PYTHON" - "$ABS_SIDRA" "$TMP_DIR" << 'PYEOF'
+import os, re, subprocess, sys, time
+sidra, tmp = sys.argv[1], sys.argv[2]
+
+def check_counts(name, src, expect_calls):
+    p = os.path.join(tmp, f"{name}.sdr")
+    with open(p, "w") as f:
+        f.write(src)
+    env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1")
+    t0 = time.monotonic()
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env, timeout=10)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [{name}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    mc = re.search(r"\[ambig\] calls=(\d+)", r.stderr)
+    calls = int(mc.group(1)) if mc else -1
+    if calls != expect_calls or dt > 2.0:
+        sys.stderr.write(f"FAIL [{name}]: expected calls={expect_calls}, got {calls} ({dt:.3f}s)\n")
+        sys.exit(1)
+    return calls, dt
+
+def gen_poly_ret(depth, mode):
+    if mode == "abs_descent":
+        inner = "while 0 <#> u -> Box { value } <+> ({ useInt(k); for x in u { () } }) === Flag { tick }"
+    else:
+        inner = "while 0 <#> u -> Box { value } <+> ({ for x in u { () } }) === Flag { tick }"
+    for _ in range(depth - 1):
+        if mode == "poly_ret_lr":
+            body = f"dropPolyRet((u -> {inner}, for x in u {{ () }}))"
+        elif mode == "poly_ret_rl":
+            body = f"dropPolyRetR((for x in u {{ () }}, u -> {inner}))"
+        elif mode == "poly_ret_alias":
+            body = f"dropAlias((u -> {inner}, for x in u {{ () }}))"
+        elif mode == "poly_ret_alias_rev":
+            body = f"dropAliasR((for x in u {{ () }}, u -> {inner}))"
+        elif mode == "poly_ret_cb_alias":
+            body = f"dropCbAlias((u -> {inner}, for x in u {{ () }}))"
+        elif mode == "poly_ret_rec":
+            body = f"dropMixRet(MixRet {{ cb: u -> {inner}, extra: for x in u {{ () }} }})"
+        elif mode == "poly_ret_id_wrap":
+            body = f"dropPolyRet((id(u -> {inner}), for x in u {{ () }}))"
+        elif mode == "poly_ret_curried":
+            body = f"dropCurried((u -> s -> {inner}, for x in u {{ () }}))"
+        elif mode == "poly_ret_shared_b":
+            body = f"dropSameB((u -> {inner}, for x in u {{ () }}))"
+        elif mode == "abs_descent":
+            body = f"dropPolyRet((k -> {{ let _ = {inner}; for x in u {{ () }} }}, ()))"
+        elif mode == "fixed_cb_indep":
+            body = f"dropFixedPair((withInt(u -> {inner}), for x in u {{ () }}))"
+        inner = f"while 0 <#> u -> Box {{ value }} <+> ({body}) === Flag {{ tick }}"
+    sig = "def test(k: Int, u: Int, value: Void, tick: Void): Void =" if mode == "abs_descent" else "def test(u: Int, value: Void, tick: Void): Void ="
+    call = "test(0, 0, (), ())" if mode == "abs_descent" else "test(0, (), ())"
+    return f"""data Box {{ value: Void }}
+data Flag {{ tick: Int }}
+data MixRet a b {{ cb: Int -> b, extra: a }}
+type PolyRet a b = ((Int -> b), a)
+type PolyRetR a b = (a, (Int -> b))
+type CbRet b = Int -> b
+def (<#>)(i: Int, f: (List Int) -> t): Bool = false
+def (<+>)(b: t, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def id(v: a): a = v
+def useInt(n: Int): Void = ()
+def withInt(f: Int -> Void): Void = f(0)
+def dropPolyRet(p: ((Int -> b), a)): Void = ()
+def dropPolyRetR(p: (a, (Int -> b))): Void = ()
+def dropAlias(p: PolyRet a b): Void = ()
+def dropAliasR(p: PolyRetR a b): Void = ()
+def dropCbAlias(p: (CbRet b, a)): Void = ()
+def dropMixRet(m: MixRet a b): Void = ()
+def dropCurried(p: ((Int -> (String -> b)), a)): Void = ()
+def dropSameB(p: ((Int -> b), b)): Void = ()
+def dropFixedPair(p: (Void, a)): Void = ()
+{sig}
+    {inner}
+def main(): Void = {call}
+"""
+
+summary = []
+for mode in [
+    "poly_ret_lr", "poly_ret_rl", "poly_ret_alias", "poly_ret_alias_rev",
+    "poly_ret_cb_alias", "poly_ret_rec", "poly_ret_id_wrap", "poly_ret_curried",
+    "poly_ret_shared_b", "abs_descent", "fixed_cb_indep"
+]:
+    c4, _ = check_counts(f"r20_{mode}_4", gen_poly_ret(4, mode), 4)
+    c14, dt14 = check_counts(f"r20_{mode}_14", gen_poly_ret(14, mode), 14)
+    summary.append(f"{mode}={c4}/{c14}({dt14:.3f}s)")
+print("PASS [r20_p1_2_poly_return]: " + ", ".join(summary))
+PYEOF
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
