@@ -75,7 +75,7 @@ use infer.unify.{
     tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, tySubstMarkNumLit, prettyTypeForOrigin, UnannFtvTracker, PendingWarn,
     TySubstTxnMark, tySubstPushTxn, tySubstCommitNestedTxn, tySubstRollbackNestedTxn,
     tySubstAddPolyOrigin, tySubstPropagatePolyOrigin, tySubstGetPolyOrigins, tySubstClearPolyOrigins, tySubstSlotTrailLen, tySubstCollectBoundPolySince,
-    importTrialType, importTrialTypeRec,
+    freshSlotOwnedBefore, importTrialType, importTrialTypeRec,
     freezeMap, freezeMapWithOverlay, frozenMapEmpty,
     ParFrozenCtx, buildParFrozenCtx, ParInferSnapshot, buildParInferSnapshot, initWorkerInferCtx, emitInferWarn, LamFrame, InferCtx,
     modulePrefixOf, instancesForConcept, TypeEnv, EnvBase, EnvBaseMap,
@@ -1866,6 +1866,78 @@ def ambigRightEdgeCrossesLambda(f: Form): Bool = match f.node {
     _ -> false,
 }
 
+def ambigAbstractTrialTypeRec(
+    baseUnique: Int,
+    remap: Map Int Type,
+    qvsRev: Cell (List String),
+    qSeq: Cell Int,
+    ty: Type
+): Type = match ty {
+    TyVoid -> TyVoid,
+    TyCon(_) -> ty,
+    TyVar(_) -> ty,
+    TyFresh(slot) ->
+        if (freshSlotOwnedBefore(slot, baseUnique)) ty
+        else match mapGet(remap, slot) {
+            Some(mapped) -> mapped,
+            None -> {
+                let nt = if (freshSlotIsMode(slot)) {
+                    let k = @qSeq + 1;
+                    qSeq <- k;
+                    let mnm = ".$m_p" + intToStr(k);
+                    qvsRev <- Cons(mnm, @qvsRev);
+                    TyVar(mnm)
+                } else {
+                    let k = @qSeq + 1;
+                    qSeq <- k;
+                    let vnm = "$pt$" + intToStr(k);
+                    qvsRev <- Cons(vnm, @qvsRev);
+                    TyVar(vnm)
+                };
+                mapInsert(remap, slot, nt);
+                nt
+            },
+        },
+    TyComp(a, b) -> TyComp(
+        ambigAbstractTrialTypeRec(baseUnique, remap, qvsRev, qSeq, a),
+        ambigAbstractTrialTypeRec(baseUnique, remap, qvsRev, qSeq, b)
+    ),
+    TyTuple(es) -> TyTuple(listMap(es, e -> ambigAbstractTrialTypeRec(baseUnique, remap, qvsRev, qSeq, e))),
+    TyArr(m, ps, r) -> TyArr(
+        ambigAbstractTrialTypeRec(baseUnique, remap, qvsRev, qSeq, m),
+        listMap(ps, p -> ambigAbstractTrialTypeRec(baseUnique, remap, qvsRev, qSeq, p)),
+        ambigAbstractTrialTypeRec(baseUnique, remap, qvsRev, qSeq, r)
+    ),
+}
+
+def ambigProbeExprSchemeTemplateInEnv(ctx: InferCtx, env: TypeEnv, e: Form, inLoopVal: Bool): Option (Type, List String) = {
+    let wBefore = diagWarnSeq();
+    let prevDiag = diagLastError();
+    diagBeginSpeculativeWarnings();
+    let baseUnique = @ctx.unique;
+    let trialCtx = cloneInferCtxForAmbigProbe(ctx, ctx.probeUnwrapTry, inLoopVal);
+    ambigCopyConstraintsToTrial(ctx, trialCtx);
+    let probeEnv = makeAmbigProbeEnv(ctx, env);
+    let out = match inferForm(trialCtx, probeEnv, e) {
+        Ok(infE) -> {
+            let zt0 = zonkTypeReadOnly(trialCtx.subst, schemeBody(infE.ty));
+            let zt = match expandType(trialCtx, zt0, e.pos) {
+                Ok(et) -> zonkTypeReadOnly(trialCtx.subst, et),
+                Err(_) -> zt0,
+            };
+            let qvsRev: Cell (List String) = cell Nil;
+            let qSeq = cell 0;
+            let absTy = ambigAbstractTrialTypeRec(baseUnique, mapNew(), qvsRev, qSeq, zt);
+            Some((absTy, listRev(@qvsRev)))
+        },
+        Err(_) -> None,
+    };
+    diagDiscardSpeculativeWarnings();
+    diagRestoreLastError(prevDiag);
+    diagRestoreWarnSeq(wBefore);
+    out
+}
+
 def ambigProbeExprTypeInEnv(ctx: InferCtx, env: TypeEnv, e: Form, inLoopVal: Bool): Option Type = {
     let wBefore = diagWarnSeq();
     let prevDiag = diagLastError();
@@ -1957,32 +2029,34 @@ def ambigHoistSharedInLhs(
     collectEdgeDecls: Bool,
     edgeDeclsOut: Cell (List VarDecl),
     withSharedPhs: TypeEnv -> TypeEnv,
-    hoistFn: (Form, Bool, TypeEnv, List VarDecl) -> Result (Form, Option Type) String
+    opLhsExpFn: (Form, Span, Bool, TypeEnv, List VarDecl) -> (Option Type, List String),
+    hoistFn: (Form, Bool, TypeEnv, List VarDecl, Option Type, List String) -> Result (Form, Option Type) String
 ): Result Form String = match f.node {
     ExVar(_) -> {
         if (collectEdgeDecls) { edgeDeclsOut <- boundDecls };
         Ok(f)
     },
     ExUn(uop, inner) if (f.pos.end == inner.pos.end) -> {
-        let ni: Form = ambigHoistSharedInLhs(ctx, inner, inLoop, realEnv, boundDecls, None, collectEdgeDecls, edgeDeclsOut, withSharedPhs, hoistFn)?;
+        let ni: Form = ambigHoistSharedInLhs(ctx, inner, inLoop, realEnv, boundDecls, None, collectEdgeDecls, edgeDeclsOut, withSharedPhs, opLhsExpFn, hoistFn)?;
         Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExUn(uop, ni) })
     },
     ExBin(bop, l, r) if (ambigIsUnparenInfix(f, l, r)) -> {
-        let (nl, _) = hoistFn(l, inLoop, realEnv, boundDecls)?;
-        let nr: Form = ambigHoistSharedInLhs(ctx, r, inLoop, realEnv, boundDecls, None, collectEdgeDecls, edgeDeclsOut, withSharedPhs, hoistFn)?;
+        let (nl, _) = hoistFn(l, inLoop, realEnv, boundDecls, None, Nil)?;
+        let nr: Form = ambigHoistSharedInLhs(ctx, r, inLoop, realEnv, boundDecls, None, collectEdgeDecls, edgeDeclsOut, withSharedPhs, opLhsExpFn, hoistFn)?;
         Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBin(bop, nl, nr) })
     },
     ExApply(fnF, args) -> match (fnF.node, args) {
         (ExVar(fnm), Cons(arg, Nil)) if ((fnm == "$gs$cellGet" || fnm == "$gs$cellNew") && f.pos.end == arg.pos.end) -> {
-            let na: Form = ambigHoistSharedInLhs(ctx, arg, inLoop, realEnv, boundDecls, None, collectEdgeDecls, edgeDeclsOut, withSharedPhs, hoistFn)?;
+            let na: Form = ambigHoistSharedInLhs(ctx, arg, inLoop, realEnv, boundDecls, None, collectEdgeDecls, edgeDeclsOut, withSharedPhs, opLhsExpFn, hoistFn)?;
             Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(fnF, [na]) })
         },
         (ExVar(fnm), Cons(l, Cons(r, Nil)))
             if ((fnm == "$gs$cellSet" || strStartsWith(shortSymName(fnm), "$op$")) && ambigIsUnparenInfix(f, l, r)) -> {
-            let (nl, nlTyOpt) = hoistFn(l, inLoop, realEnv, boundDecls)?;
+            let (lExp, lQVs) = opLhsExpFn(fnF, f.pos, inLoop, realEnv, boundDecls);
+            let (nl, nlTyOpt) = hoistFn(l, inLoop, realEnv, boundDecls, lExp, lQVs)?;
             let needExpR = collectEdgeDecls || ambigHasNestedAmbig(r);
             let expR = if (needExpR) ambigExpectedBinOpRhsType(ctx, withSharedPhs(realEnv), fnF, nl, nlTyOpt, inLoop, f.pos) else None;
-            let nr: Form = ambigHoistSharedInLhs(ctx, r, inLoop, realEnv, boundDecls, expR, collectEdgeDecls, edgeDeclsOut, withSharedPhs, hoistFn)?;
+            let nr: Form = ambigHoistSharedInLhs(ctx, r, inLoop, realEnv, boundDecls, expR, collectEdgeDecls, edgeDeclsOut, withSharedPhs, opLhsExpFn, hoistFn)?;
             Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(fnF, [nl, nr]) })
         },
         _ -> {
@@ -1992,21 +2066,21 @@ def ambigHoistSharedInLhs(
     },
     ExIf(c, t, e) ->
         if (ambigIsImplies(f, c, t, e) || ambigIsUnparenIfNoElse(f, c, t, e)) {
-            let (nc, _) = hoistFn(c, inLoop, realEnv, boundDecls)?;
-            let nt: Form = ambigHoistSharedInLhs(ctx, t, inLoop, realEnv, boundDecls, expOpt, collectEdgeDecls, edgeDeclsOut, withSharedPhs, hoistFn)?;
+            let (nc, _) = hoistFn(c, inLoop, realEnv, boundDecls, Some(TyCon("Bool")), Nil)?;
+            let nt: Form = ambigHoistSharedInLhs(ctx, t, inLoop, realEnv, boundDecls, expOpt, collectEdgeDecls, edgeDeclsOut, withSharedPhs, opLhsExpFn, hoistFn)?;
             Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExIf(nc, nt, e) })
         } else if (ambigIsUnparenIfWithElse(f, c, t, e)) {
-            let (nc, _) = hoistFn(c, inLoop, realEnv, boundDecls)?;
-            let (nt, _) = hoistFn(t, inLoop, realEnv, boundDecls)?;
-            let ne: Form = ambigHoistSharedInLhs(ctx, e, inLoop, realEnv, boundDecls, expOpt, collectEdgeDecls, edgeDeclsOut, withSharedPhs, hoistFn)?;
+            let (nc, _) = hoistFn(c, inLoop, realEnv, boundDecls, Some(TyCon("Bool")), Nil)?;
+            let (nt, _) = hoistFn(t, inLoop, realEnv, boundDecls, expOpt, Nil)?;
+            let ne: Form = ambigHoistSharedInLhs(ctx, e, inLoop, realEnv, boundDecls, expOpt, collectEdgeDecls, edgeDeclsOut, withSharedPhs, opLhsExpFn, hoistFn)?;
             Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExIf(nc, nt, ne) })
         } else {
             if (collectEdgeDecls) { edgeDeclsOut <- boundDecls };
             Ok(f)
         },
     ExWhile(c, b) if (f.pos.end == b.pos.end) -> {
-        let (nc, _) = hoistFn(c, true, realEnv, boundDecls)?;
-        let nb: Form = ambigHoistSharedInLhs(ctx, b, true, realEnv, boundDecls, None, collectEdgeDecls, edgeDeclsOut, withSharedPhs, hoistFn)?;
+        let (nc, _) = hoistFn(c, true, realEnv, boundDecls, Some(TyCon("Bool")), Nil)?;
+        let nb: Form = ambigHoistSharedInLhs(ctx, b, true, realEnv, boundDecls, None, collectEdgeDecls, edgeDeclsOut, withSharedPhs, opLhsExpFn, hoistFn)?;
         Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExWhile(nc, nb) })
     },
     ExAbs(ps, rt, body) if (f.pos.end == body.pos.end) -> {
@@ -2062,7 +2136,7 @@ def ambigHoistSharedInLhs(
                     },
                 };
                 ctx.lamDepth <- savedLamDepth + 1;
-                let nbRes = ambigHoistSharedInLhs(ctx, body, false, innerEnv, bound2, bodyExpOpt, collectEdgeDecls, edgeDeclsOut, withSharedPhs, hoistFn);
+                let nbRes = ambigHoistSharedInLhs(ctx, body, false, innerEnv, bound2, bodyExpOpt, collectEdgeDecls, edgeDeclsOut, withSharedPhs, opLhsExpFn, hoistFn);
                 ctx.lamDepth <- savedLamDepth;
                 let nb: Form = nbRes?;
                 Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, nb) })
@@ -2097,7 +2171,7 @@ def ambigHoistSharedInLhs(
                                         VarDecl { vname: nm, vscm: ScmMono(zonkType(ctx.subst, schemeBody(scm))) }
                                     });
                                     let bound2 = listAppend(listRev(pdecls), boundDecls);
-                                    let nb: Form = ambigHoistSharedInLhs(ctx, arm.body, inLoop, armEnv, bound2, expOpt, collectEdgeDecls, edgeDeclsOut, withSharedPhs, hoistFn)?;
+                                    let nb: Form = ambigHoistSharedInLhs(ctx, arm.body, inLoop, armEnv, bound2, expOpt, collectEdgeDecls, edgeDeclsOut, withSharedPhs, opLhsExpFn, hoistFn)?;
                                     Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(scrut, [MatchArm { pat: arm.pat, guard: None, body: nb }]) })
                                 },
                                 Err(_) -> {
@@ -2118,15 +2192,22 @@ def ambigHoistSharedInLhs(
         if (strStartsWith(vd.vname, ".iff_l_")) {
             match b.node {
                 ExLet(vdR, r, eq) if (strStartsWith(vdR.vname, ".iff_r_") && ambigIsUnparenInfix(f, v, r)) -> {
-                    let (nl, _) = hoistFn(v, inLoop, realEnv, boundDecls)?;
-                    let nr: Form = ambigHoistSharedInLhs(ctx, r, inLoop, realEnv, boundDecls, None, collectEdgeDecls, edgeDeclsOut, withSharedPhs, hoistFn)?;
+                    let (nl, _) = hoistFn(v, inLoop, realEnv, boundDecls, Some(TyCon("Bool")), Nil)?;
+                    let nr: Form = ambigHoistSharedInLhs(ctx, r, inLoop, realEnv, boundDecls, Some(TyCon("Bool")), collectEdgeDecls, edgeDeclsOut, withSharedPhs, opLhsExpFn, hoistFn)?;
                     let nb = Form { pos: b.pos, ty: b.ty, annot: b.annot, node: ExLet(vdR, nr, eq) };
                     Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nl, nb) })
                 },
                 _ -> Ok(f),
             }
         } else if (f.pos.end == b.pos.end) {
-            let (nv, nvTyOpt) = hoistFn(v, inLoop, realEnv, boundDecls)?;
+            let vExpOpt = match vd.vscm {
+                ScmSlot -> None,
+                existing -> match expandScheme(ctx, existing, f.pos) {
+                    Ok(es) -> Some(zonkTypeReadOnly(ctx.subst, schemeBody(es))),
+                    Err(_) -> None,
+                },
+            };
+            let (nv, nvTyOpt) = hoistFn(v, inLoop, realEnv, boundDecls, vExpOpt, Nil)?;
             if (!collectEdgeDecls && !ambigHasNestedAmbig(b)) {
                 Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nv, b) })
             } else {
@@ -2150,7 +2231,7 @@ def ambigHoistSharedInLhs(
                             ScmMono(_) -> Cons(VarDecl { vname: vd.vname, vscm: letScm }, boundDecls),
                             _ -> boundDecls,
                         };
-                        let nb: Form = ambigHoistSharedInLhs(ctx, b, inLoop, innerEnv, bound2, expOpt, collectEdgeDecls, edgeDeclsOut, withSharedPhs, hoistFn)?;
+                        let nb: Form = ambigHoistSharedInLhs(ctx, b, inLoop, innerEnv, bound2, expOpt, collectEdgeDecls, edgeDeclsOut, withSharedPhs, opLhsExpFn, hoistFn)?;
                         Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nv, nb) })
                     },
                     None -> Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nv, b) }),
@@ -2290,12 +2371,19 @@ def ambigHoistTailShared(
     inLoop: Bool,
     realEnv: TypeEnv,
     withSharedPhs: TypeEnv -> TypeEnv,
-    hoistFn: (Form, Bool, TypeEnv, List VarDecl) -> Result (Form, Option Type) String
+    opLhsExpFn: (Form, Span, Bool, TypeEnv, List VarDecl) -> (Option Type, List String),
+    tailRhsExpFn: (AmbigTailItem, Option AmbigTailItem, Bool, TypeEnv) -> (Option Type, List String),
+    hoistFn: (Form, Bool, TypeEnv, List VarDecl, Option Type, List String) -> Result (Form, Option Type) String
 ): Result (List AmbigTailItem) String = match items {
     Nil -> Ok(Nil),
     Cons(ti, Nil) -> {
         let dummyEdge: Cell (List VarDecl) = cell Nil;
-        let nr = ambigHoistSharedInLhs(ctx, ti.atiRhs, inLoop, realEnv, Nil, None, false, dummyEdge, withSharedPhs, hoistFn)?;
+        let (rExp, rQVs) = tailRhsExpFn(ti, None, inLoop, realEnv);
+        let rExpConcrete = match rExp {
+            Some(et) if (!ambigTypeHasUndetVar(et, rQVs)) -> Some(et),
+            _ -> None,
+        };
+        let nr = ambigHoistSharedInLhs(ctx, ti.atiRhs, inLoop, realEnv, Nil, rExpConcrete, false, dummyEdge, withSharedPhs, opLhsExpFn, hoistFn)?;
         Ok([AmbigTailItem {
             atiOp: ti.atiOp,
             atiSpan: ti.atiSpan,
@@ -2304,8 +2392,10 @@ def ambigHoistTailShared(
         }])
     },
     Cons(ti, rest) -> {
-        let (nr, _) = hoistFn(ti.atiRhs, inLoop, realEnv, Nil)?;
-        let nrest = ambigHoistTailShared(ctx, rest, inLoop, realEnv, withSharedPhs, hoistFn)?;
+        let nextTiOpt = match rest { Cons(nt, _) -> Some(nt), Nil -> None };
+        let (rExp, rQVs) = tailRhsExpFn(ti, nextTiOpt, inLoop, realEnv);
+        let (nr, _) = hoistFn(ti.atiRhs, inLoop, realEnv, Nil, rExp, rQVs)?;
+        let nrest = ambigHoistTailShared(ctx, rest, inLoop, realEnv, withSharedPhs, opLhsExpFn, tailRhsExpFn, hoistFn)?;
         Ok(Cons(AmbigTailItem {
             atiOp: ti.atiOp,
             atiSpan: ti.atiSpan,
@@ -3003,71 +3093,436 @@ def inferAmbigCond(
                     let qOpt = if (isCandA) candAQualMapOpt else None;
                     ambigReplaceMultiPlaceholders(inferred, Nil, sharedValRepls, sharedCallRepls, suffixReplNames, qOpt)
                 } else inferred;
-            let hoistShared = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl) -> {
+            let aqSeq = cell 0;
+            let instSchemeForExpected = (quantVs: List String, ty: Type) -> {
+                let sub: Map String Type = mapNew();
+                let nonModeRev: Cell (List String) = cell Nil;
+                forEach(quantVs, v ->
+                    if (isModeVarName(v)) {
+                        mapInsert(sub, v, freshModeVar(ctx))
+                    } else if (!mapContains(sub, v)) {
+                        let k = @aqSeq + 1;
+                        aqSeq <- k;
+                        let qnm = "$aq$" + intToStr(k);
+                        mapInsert(sub, v, TyVar(qnm));
+                        nonModeRev <- Cons(qnm, @nonModeRev)
+                    }
+                );
+                let ty2 = if (mapLen(sub) > 0) applyExplicitSubst(ty, sub) else ty;
+                (ty2, listRev(@nonModeRev))
+            };
+            let instExpForLeaf = (expOpt: Option Type, expQuantVs: List String) -> match expOpt {
+                None -> None,
+                Some(et) -> match expQuantVs {
+                    Nil -> Some(et),
+                    _ -> {
+                        let qSub: Map String Type = mapNew();
+                        forEach(ftvOrdered(et), v ->
+                            if (!isModeVarName(v) && listContainsStr(expQuantVs, v) && !mapContains(qSub, v)) {
+                                mapInsert(qSub, v, freshVar(ctx))
+                            }
+                        );
+                        Some(applyExplicitSubst(et, qSub))
+                    },
+                },
+            };
+            let normExpectedType = (expOpt: Option Type, sp0: Span) -> mapOption(expOpt, t -> {
+                let zt = zonkTypeReadOnly(ctx.subst, t);
+                match expandType(ctx, zt, sp0) {
+                    Ok(et) -> zonkTypeReadOnly(ctx.subst, et),
+                    Err(_) -> zt,
+                }
+            });
+            let calleeProbeCache: Map String (Option (Type, List String)) = mapNew();
+            let resolveCommonCallArgExpsWith = (
+                diffSet: Map String Bool,
+                aQuals: List (String, String),
+                hasLoopDiff: Bool,
+                inLoopVal: Bool,
+                fnF: Form,
+                argCount: Int,
+                sp0: Span,
+                realEnv: TypeEnv,
+                innerBoundSet: Map String Bool,
+                extraBound: List String,
+                blockedNames: List String,
+                zExpOpt: Option Type,
+                expQuantVs: List String
+            ) -> {
+                let isCommonName = (nm: String) ->
+                    !listContainsStr(blockedNames, nm)
+                    && (mapContains(innerBoundSet, nm)
+                        || listContainsStr(extraBound, nm)
+                        || (!mapContains(diffSet, nm)
+                            && !any(aQuals, entry -> { let (k, _) = entry; k == nm || strStartsWith(k, nm + ".") })));
+                let rawFnOpt: Option (Type, List String) = match fnF.node {
+                    ExVar(fnm) ->
+                        if (!isCommonName(fnm)) None
+                        else match envLookup(withSharedPhs(realEnv), fnm) {
+                            Some(scm) -> {
+                                let fnVs = schemeTypeParams(scm);
+                                let zFn0 = zonkTypeReadOnly(ctx.subst, schemeBody(scm));
+                                let zFn1 = match expandType(ctx, zFn0, sp0) {
+                                    Ok(et) -> zonkTypeReadOnly(ctx.subst, et),
+                                    Err(_) -> zFn0,
+                                };
+                                Some((zFn1, fnVs))
+                            },
+                            None -> None,
+                        },
+                    _ ->
+                        if (ambigHasNestedAmbig(fnF)
+                            || (hasDeferredTry && formContainsTry(fnF))
+                            || (hasLoopDiff && ambigFormHasLoopControl(fnF))) None
+                        else {
+                            let fnRefs: Map String Bool = mapNew();
+                            collectFormFreeVarNames(fnF, Nil, fnRefs);
+                            let freeNames = mapKeys(fnRefs);
+                            if (any(freeNames, nm -> !isCommonName(nm))) None
+                            else {
+                                let usesLocal = any(freeNames, nm -> mapContains(innerBoundSet, nm) || listContainsStr(extraBound, nm));
+                                if (!usesLocal && fnF.pos.end > fnF.pos.start) {
+                                    let ckey = intToStr(fnF.pos.start) + ":" + intToStr(fnF.pos.end);
+                                    match mapGet(calleeProbeCache, ckey) {
+                                        Some(cached) -> cached,
+                                        None -> {
+                                            let probed = ambigProbeExprSchemeTemplateInEnv(ctx, withSharedPhs(realEnv), fnF, inLoopVal);
+                                            mapInsert(calleeProbeCache, ckey, probed);
+                                            probed
+                                        },
+                                    }
+                                } else {
+                                    ambigProbeExprSchemeTemplateInEnv(ctx, withSharedPhs(realEnv), fnF, inLoopVal)
+                                }
+                            }
+                        },
+                };
+                match rawFnOpt {
+                    Some((rawTy, rawVs)) -> {
+                        let (zFn, fnNonModeVs) = instSchemeForExpected(rawVs, rawTy);
+                        match zFn {
+                            TyArr(_, pts, retTy) if (listLen(pts) == argCount) -> {
+                                let callSub: Map String Type = mapNew();
+                                forEach(zExpOpt, expTy -> collectExpectedBindings(retTy, expTy, callSub));
+                                let unmappedFnVs = listFilter(fnNonModeVs, v -> !mapContains(callSub, v));
+                                let callQVs = listAppend(unmappedFnVs, expQuantVs);
+                                let hintPts = listMap(pts, pt -> applyExplicitSubst(pt, callSub));
+                                Some((hintPts, callQVs))
+                            },
+                            _ -> None,
+                        }
+                    },
+                    None -> None,
+                }
+            };
+            let resolveStructFieldExps = (
+                cn: String,
+                sp0: Span,
+                zExpOpt: Option Type,
+                expQuantVs: List String
+            ) -> {
+                let fieldExpMap: Map String (Type, List String) = mapNew();
+                match lookupVisibleVariant(ctx, cn, sp0, "", "") {
+                    Ok(vinfo) -> match vinfo.fieldNames {
+                        Some(declNames) -> {
+                            let ctorVs = schemeTypeParams(vinfo.ctorScm);
+                            let (ctorBody, ctorNonModeVs) = instSchemeForExpected(ctorVs, schemeBody(vinfo.ctorScm));
+                            match ctorBody {
+                                TyArr(_, expectedTys, resTy) -> {
+                                    let expFieldSub: Map String Type = mapNew();
+                                    forEach(zExpOpt, expTy -> collectExpectedBindings(resTy, expTy, expFieldSub));
+                                    let unmappedCtorVs = listFilter(ctorNonModeVs, v -> !mapContains(expFieldSub, v));
+                                    let fieldQVs = listAppend(unmappedCtorVs, expQuantVs);
+                                    let idx = cell 0;
+                                    forEach(declNames, fnm -> {
+                                        let i = @idx;
+                                        idx <- i + 1;
+                                        let rawFty = unwrapOr(lookup(expectedTys, i), TyVoid);
+                                        let hintFty = applyExplicitSubst(rawFty, expFieldSub);
+                                        mapInsert(fieldExpMap, fnm, (hintFty, fieldQVs))
+                                    })
+                                },
+                                _ -> (),
+                            }
+                        },
+                        None -> (),
+                    },
+                    Err(_) -> (),
+                };
+                fieldExpMap
+            };
+            let ambigFormNeedsExpectedWith = (
+                diffSet: Map String Bool,
+                aQuals: List (String, String),
+                hasLoopDiff: Bool,
+                inLoopVal: Bool,
+                f: Form,
+                expOpt: Option Type,
+                expQuantVs: List String,
+                realEnv: TypeEnv,
+                innerBoundSet: Map String Bool,
+                extraBound: List String,
+                blockedNames: List String
+            ) -> match f.node {
+                ExAbs(ps, rt, body) -> {
+                    let zExpOpt = normExpectedType(expOpt, f.pos);
+                    let expArrOpt = match zExpOpt {
+                        Some(TyArr(_, expPs, expRet)) if (listLen(expPs) == listLen(ps)) -> Some((expPs, expRet)),
+                        _ -> None,
+                    };
+                    let curExpPs = cell (match expArrOpt { Some((eps, _)) -> eps, None -> Nil });
+                    let hasExpPs = match expArrOpt { Some(_) -> true, None -> false };
+                    let missingParam = cell false;
+                    let envAcc = cell realEnv;
+                    let extraAcc = cell extraBound;
+                    let blockedAcc = cell blockedNames;
+                    forEach(ps, (p: VarDecl) -> {
+                        let epOpt = if (hasExpPs) match @curExpPs {
+                            Cons(ep, rest) -> { curExpPs <- rest; Some(zonkTypeReadOnly(ctx.subst, ep)) },
+                            Nil -> None,
+                        } else None;
+                        if (!@missingParam) {
+                            match p.vscm {
+                                ScmSlot -> match epOpt {
+                                    Some(ep) if (!ambigTypeHasUndetVar(ep, expQuantVs)) -> {
+                                        envAcc <- envExtendAt(@envAcc, p.vname, ScmMono(ep), @ctx.lamDepth);
+                                        extraAcc <- Cons(p.vname, @extraAcc);
+                                        blockedAcc <- listFilter(@blockedAcc, nm -> nm != p.vname)
+                                    },
+                                    _ -> missingParam <- true,
+                                },
+                                existing -> match expandScheme(ctx, existing, f.pos) {
+                                    Ok(es) -> {
+                                        let zpt = zonkTypeReadOnly(ctx.subst, schemeBody(es));
+                                        if (!ambigTypeHasUndetVar(zpt, expQuantVs)) {
+                                            envAcc <- envExtendAt(@envAcc, p.vname, ScmMono(zpt), @ctx.lamDepth);
+                                            extraAcc <- Cons(p.vname, @extraAcc);
+                                            blockedAcc <- listFilter(@blockedAcc, nm -> nm != p.vname)
+                                        } else {
+                                            blockedAcc <- Cons(p.vname, @blockedAcc)
+                                        }
+                                    },
+                                    Err(_) -> blockedAcc <- Cons(p.vname, @blockedAcc),
+                                },
+                            }
+                        }
+                    });
+                    if (@missingParam) true
+                    else {
+                        let (bodyExpOpt, bodyQVs) = match rt {
+                            Some(rtTy) -> (normExpectedType(Some(rtTy), f.pos), Nil),
+                            None -> match expArrOpt {
+                                Some((_, expRet)) -> (Some(expRet), expQuantVs),
+                                None -> (None, Nil),
+                            },
+                        };
+                        ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, false, body, bodyExpOpt, bodyQVs, @envAcc, innerBoundSet, @extraAcc, @blockedAcc)
+                    }
+                },
+                ExApply(fnF, args) ->
+                    if (ambigHasNestedAmbig(fnF) && ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, fnF, None, Nil, realEnv, innerBoundSet, extraBound, blockedNames)) true
+                    else {
+                        let zExpOpt = normExpectedType(expOpt, f.pos);
+                        match resolveCommonCallArgExpsWith(diffSet, aQuals, hasLoopDiff, inLoopVal, fnF, listLen(args), f.pos, realEnv, innerBoundSet, extraBound, blockedNames, zExpOpt, expQuantVs) {
+                            Some((hintPts, callQVs)) -> {
+                                let curPts = cell hintPts;
+                                any(args, a -> {
+                                    let aExp = match @curPts {
+                                        Cons(pt, rest) -> { curPts <- rest; Some(pt) },
+                                        Nil -> None,
+                                    };
+                                    ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, a, aExp, callQVs, realEnv, innerBoundSet, extraBound, blockedNames)
+                                })
+                            },
+                            None -> any(args, a -> ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, a, None, Nil, realEnv, innerBoundSet, extraBound, blockedNames)),
+                        }
+                    },
+                ExTuple(es) -> {
+                    let zExpOpt = normExpectedType(expOpt, f.pos);
+                    match zExpOpt {
+                        Some(TyTuple(ets)) if (listLen(ets) == listLen(es)) -> {
+                            let curElems = cell ets;
+                            any(es, x -> {
+                                let xExp = match @curElems {
+                                    Cons(et, rest) -> { curElems <- rest; Some(et) },
+                                    Nil -> None,
+                                };
+                                ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, x, xExp, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames)
+                            })
+                        },
+                        _ -> any(es, x -> ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, x, None, Nil, realEnv, innerBoundSet, extraBound, blockedNames)),
+                    }
+                },
+                ExList(es) -> {
+                    let zExpOpt = normExpectedType(expOpt, f.pos);
+                    let (elemExpOpt, elemQVs) = match zExpOpt {
+                        Some(TyComp(TyCon("List"), et)) -> (Some(et), expQuantVs),
+                        _ -> (None, Nil),
+                    };
+                    any(es, x -> ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, x, elemExpOpt, elemQVs, realEnv, innerBoundSet, extraBound, blockedNames))
+                },
+                ExStructInit(cn, fs) -> {
+                    let zExpOpt = normExpectedType(expOpt, f.pos);
+                    let fieldExpMap = resolveStructFieldExps(cn, f.pos, zExpOpt, expQuantVs);
+                    any(fs, entry -> {
+                        let (fnm, fv) = entry;
+                        let (fExp, fQVs) = match mapGet(fieldExpMap, fnm) {
+                            Some((ft, qvs)) -> (Some(ft), qvs),
+                            None -> (None, Nil),
+                        };
+                        ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, fv, fExp, fQVs, realEnv, innerBoundSet, extraBound, blockedNames)
+                    })
+                },
+                ExStructUpdate(cn, base, fs) -> {
+                    let zExpOpt = normExpectedType(expOpt, f.pos);
+                    if (ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, base, zExpOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames)) true
+                    else {
+                        let fieldExpMap = resolveStructFieldExps(cn, f.pos, zExpOpt, expQuantVs);
+                        any(fs, entry -> {
+                            let (fnm, fv) = entry;
+                            let (fExp, fQVs) = match mapGet(fieldExpMap, fnm) {
+                                Some((ft, qvs)) -> (Some(ft), qvs),
+                                None -> (None, Nil),
+                            };
+                            ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, fv, fExp, fQVs, realEnv, innerBoundSet, extraBound, blockedNames)
+                        })
+                    }
+                },
+                ExField(base, _) ->
+                    ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, base, None, Nil, realEnv, innerBoundSet, extraBound, blockedNames),
+                ExBlock(stmts) -> match listRev(stmts) {
+                    Cons(last, _) -> ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, last, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames),
+                    Nil -> false,
+                },
+                ExIf(_, t, el) ->
+                    ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, t, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames)
+                    || ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, el, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames),
+                ExLet(vd, _, b) ->
+                    ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, b, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, Cons(vd.vname, blockedNames)),
+                ExMatch(_, arms) ->
+                    any(arms, (arm: MatchArm) -> {
+                        let aBlocked = listAppend(patBoundNames(arm.pat, Nil), blockedNames);
+                        ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, arm.body, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, aBlocked)
+                    }),
+                ExAmbigCond(subInfo) ->
+                    if (!subInfo.aciIsWhile) {
+                        ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, subInfo.aciBlockExpr, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames)
+                        || any(subInfo.aciElse, el -> ambigFormNeedsExpectedWith(diffSet, aQuals, hasLoopDiff, inLoopVal, el, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames))
+                    } else false,
+                _ -> false,
+            };
+            let resolveInfixOpArgExpWith = (
+                diffSet: Map String Bool,
+                aQuals: List (String, String),
+                hasLoopDiff: Bool,
+                inLoopVal: Bool,
+                opStr: String,
+                opSp: Span,
+                fnOpt: Option Form,
+                argIdx: Int,
+                realEnv: TypeEnv,
+                boundDecls: List VarDecl
+            ) -> {
+                let isBuiltinOp = opStr == "==>" || opStr == "<==>" || opStr == "||" || opStr == "&&"
+                    || match builtinBinOpFromStr(opStr) { Some(_) -> true, None -> false };
+                if (isBuiltinOp) (None, Nil)
+                else {
+                    let innerBoundSet: Map String Bool = mapNew();
+                    forEach(boundDecls, (vd: VarDecl) -> mapInsert(innerBoundSet, vd.vname, true));
+                    let fnF = match fnOpt { Some(x) -> x, None -> mkForm(opSp, ExVar(encodeOpName(opStr))) };
+                    match resolveCommonCallArgExpsWith(diffSet, aQuals, hasLoopDiff, inLoopVal, fnF, 2, opSp, realEnv, innerBoundSet, Nil, Nil, None, Nil) {
+                        Some((pts, qvs)) -> match lookup(pts, argIdx) {
+                            Some(pt) -> (Some(pt), qvs),
+                            None -> (None, Nil),
+                        },
+                        None -> (None, Nil),
+                    }
+                }
+            };
+            let emptyDiffSet: Map String Bool = mapNew();
+            let lhsOpArg0Exp = (fnF: Form, sp0: Span, inLoopVal: Bool, realEnv: TypeEnv, boundDecls: List VarDecl) -> {
+                let innerBoundSet: Map String Bool = mapNew();
+                forEach(boundDecls, (vd: VarDecl) -> mapInsert(innerBoundSet, vd.vname, true));
+                match resolveCommonCallArgExpsWith(emptyDiffSet, Nil, false, inLoopVal, fnF, 2, sp0, realEnv, innerBoundSet, Nil, Nil, None, Nil) {
+                    Some((pts, qvs)) -> match pts { Cons(p0, _) -> (Some(p0), qvs), Nil -> (None, Nil) },
+                    None -> (None, Nil),
+                }
+            };
+            let hoistShared = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl, expOpt: Option Type, expQVs: List String) -> {
                 if (!ambigHasNestedAmbig(e) || (hasDeferredTry && formContainsTry(e))) Ok((e, None))
                 else {
-                    let capDecls = ambigReferencedBoundDecls(e, boundDecls);
-                    let savedInLoop = @ctx.inLoop;
-                    ctx.inLoop <- inLoopFlag;
-                    let inferEnv = withSharedPhs(realEnv);
-                    match capDecls {
-                        Nil -> {
-                            let ieRes = inferForm(ctx, inferEnv, e);
-                            ctx.inLoop <- savedInLoop;
-                            let ie = ieRes?;
-                            let id = @ctx.unique;
-                            ctx.unique <- id + 1;
-                            let nm = "$ambig_sh$" + intToStr(id);
-                            let ieTy = zonkType(ctx.subst, schemeBody(ie.ty));
-                            let shScm = ScmMono(ieTy);
-                            sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, shScm, @ctx.lamDepth);
-                            sharedPhBindsRev <- Cons((nm, shScm), @sharedPhBindsRev);
-                            mapInsert(sharedValRepls, nm, ie);
-                            hasSharedHoist <- true;
-                            Ok((mkForm(ie.pos, ExVar(nm)), Some(ieTy)))
-                        },
-                        _ ->
-                            if (inLoopFlag) {
-                                let ieRes = inferForm(ctx, inferEnv, e);
+                    let innerBoundSet: Map String Bool = mapNew();
+                    forEach(boundDecls, (vd: VarDecl) -> mapInsert(innerBoundSet, vd.vname, true));
+                    if (ambigFormNeedsExpectedWith(emptyDiffSet, Nil, false, inLoopFlag, e, expOpt, expQVs, realEnv, innerBoundSet, Nil, Nil)) {
+                        Ok((e, None))
+                    } else {
+                        let leafExpOpt = instExpForLeaf(expOpt, expQVs);
+                        let capDecls = ambigReferencedBoundDecls(e, boundDecls);
+                        let savedInLoop = @ctx.inLoop;
+                        ctx.inLoop <- inLoopFlag;
+                        let inferEnv = withSharedPhs(realEnv);
+                        match capDecls {
+                            Nil -> {
+                                let ieRes = inferFormExpected(ctx, inferEnv, e, leafExpOpt);
                                 ctx.inLoop <- savedInLoop;
                                 let ie = ieRes?;
                                 let id = @ctx.unique;
                                 ctx.unique <- id + 1;
                                 let nm = "$ambig_sh$" + intToStr(id);
-                                let capTys = listMap(capDecls, (vd: VarDecl) -> zonkType(ctx.subst, schemeBody(vd.vscm)));
-                                let resTy = zonkType(ctx.subst, schemeBody(ie.ty));
-                                let fnTy = TyArr(freshModeVar(ctx), capTys, resTy);
-                                let shScm = ScmMono(fnTy);
+                                let ieTy = zonkType(ctx.subst, schemeBody(ie.ty));
+                                let shScm = ScmMono(ieTy);
                                 sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, shScm, @ctx.lamDepth);
                                 sharedPhBindsRev <- Cons((nm, shScm), @sharedPhBindsRev);
-                                mapInsert(sharedCallRepls, nm, ie);
+                                mapInsert(sharedValRepls, nm, ie);
                                 hasSharedHoist <- true;
-                                let capArgs = listMap(capDecls, (vd: VarDecl) -> mkForm(e.pos, ExVar(vd.vname)));
-                                Ok((mkForm(e.pos, ExApply(mkForm(e.pos, ExVar(nm)), capArgs)), Some(resTy)))
-                            } else {
-                                let liftedAbs = mkForm(e.pos, ExAbs(capDecls, None, e));
-                                let ieRes = inferForm(ctx, inferEnv, liftedAbs);
-                                ctx.inLoop <- savedInLoop;
-                                let infAbs = ieRes?;
-                                let infBody = match infAbs.node { ExAbs(_, _, b) -> b, _ -> infAbs };
-                                let id = @ctx.unique;
-                                ctx.unique <- id + 1;
-                                let nm = "$ambig_sh$" + intToStr(id);
-                                let absTy = zonkType(ctx.subst, schemeBody(infAbs.ty));
-                                let resTy = zonkType(ctx.subst, schemeBody(infBody.ty));
-                                let shScm = ScmMono(absTy);
-                                sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, shScm, @ctx.lamDepth);
-                                sharedPhBindsRev <- Cons((nm, shScm), @sharedPhBindsRev);
-                                mapInsert(sharedCallRepls, nm, infBody);
-                                hasSharedHoist <- true;
-                                let capArgs = listMap(capDecls, (vd: VarDecl) -> mkForm(e.pos, ExVar(vd.vname)));
-                                Ok((mkForm(e.pos, ExApply(mkForm(e.pos, ExVar(nm)), capArgs)), Some(resTy)))
+                                Ok((mkForm(ie.pos, ExVar(nm)), Some(ieTy)))
                             },
+                            _ ->
+                                if (inLoopFlag) {
+                                    let ieRes = inferFormExpected(ctx, inferEnv, e, leafExpOpt);
+                                    ctx.inLoop <- savedInLoop;
+                                    let ie = ieRes?;
+                                    let id = @ctx.unique;
+                                    ctx.unique <- id + 1;
+                                    let nm = "$ambig_sh$" + intToStr(id);
+                                    let capTys = listMap(capDecls, (vd: VarDecl) -> zonkType(ctx.subst, schemeBody(vd.vscm)));
+                                    let resTy = zonkType(ctx.subst, schemeBody(ie.ty));
+                                    let fnTy = TyArr(freshModeVar(ctx), capTys, resTy);
+                                    let shScm = ScmMono(fnTy);
+                                    sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, shScm, @ctx.lamDepth);
+                                    sharedPhBindsRev <- Cons((nm, shScm), @sharedPhBindsRev);
+                                    mapInsert(sharedCallRepls, nm, ie);
+                                    hasSharedHoist <- true;
+                                    let capArgs = listMap(capDecls, (vd: VarDecl) -> mkForm(e.pos, ExVar(vd.vname)));
+                                    Ok((mkForm(e.pos, ExApply(mkForm(e.pos, ExVar(nm)), capArgs)), Some(resTy)))
+                                } else {
+                                    let liftedAbs = mkForm(e.pos, ExAbs(capDecls, None, e));
+                                    let liftExpOpt = mapOption(leafExpOpt, et ->
+                                        TyArr(freshModeVar(ctx), listMap(capDecls, (vd: VarDecl) -> schemeBody(vd.vscm)), et)
+                                    );
+                                    let ieRes = inferFormExpected(ctx, inferEnv, liftedAbs, liftExpOpt);
+                                    ctx.inLoop <- savedInLoop;
+                                    let infAbs = ieRes?;
+                                    let infBody = match infAbs.node { ExAbs(_, _, b) -> b, _ -> infAbs };
+                                    let id = @ctx.unique;
+                                    ctx.unique <- id + 1;
+                                    let nm = "$ambig_sh$" + intToStr(id);
+                                    let absTy = zonkType(ctx.subst, schemeBody(infAbs.ty));
+                                    let resTy = zonkType(ctx.subst, schemeBody(infBody.ty));
+                                    let shScm = ScmMono(absTy);
+                                    sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, shScm, @ctx.lamDepth);
+                                    sharedPhBindsRev <- Cons((nm, shScm), @sharedPhBindsRev);
+                                    mapInsert(sharedCallRepls, nm, infBody);
+                                    hasSharedHoist <- true;
+                                    let capArgs = listMap(capDecls, (vd: VarDecl) -> mkForm(e.pos, ExVar(vd.vname)));
+                                    Ok((mkForm(e.pos, ExApply(mkForm(e.pos, ExVar(nm)), capArgs)), Some(resTy)))
+                                },
+                        }
                     }
                 }
             };
             let edgeDeclsCell: Cell (List VarDecl) = cell Nil;
-            let lhsUse = ambigHoistSharedInLhs(ctx, info.aciLhs, outerInLoop, env, Nil, None, hasLhsEdgeBound, edgeDeclsCell, withSharedPhs, hoistShared)?;
+            let lhsUse = ambigHoistSharedInLhs(ctx, info.aciLhs, outerInLoop, env, Nil, None, hasLhsEdgeBound, edgeDeclsCell, withSharedPhs, lhsOpArg0Exp, hoistShared)?;
             let edgeDecls = @edgeDeclsCell;
             let diffEdgeSet: Map String Bool = mapNew();
             forEach(edgeDecls, (vd: VarDecl) -> {
@@ -3339,47 +3794,9 @@ def inferAmbigCond(
                     }
                 }
             };
-            let aqSeq = cell 0;
-            let instSchemeForExpected = (quantVs: List String, ty: Type) -> {
-                let sub: Map String Type = mapNew();
-                let nonModeRev: Cell (List String) = cell Nil;
-                forEach(quantVs, v ->
-                    if (isModeVarName(v)) {
-                        mapInsert(sub, v, freshModeVar(ctx))
-                    } else if (!mapContains(sub, v)) {
-                        let k = @aqSeq + 1;
-                        aqSeq <- k;
-                        let qnm = "$aq$" + intToStr(k);
-                        mapInsert(sub, v, TyVar(qnm));
-                        nonModeRev <- Cons(qnm, @nonModeRev)
-                    }
-                );
-                let ty2 = if (mapLen(sub) > 0) applyExplicitSubst(ty, sub) else ty;
-                (ty2, listRev(@nonModeRev))
-            };
-            let instExpForLeaf = (expOpt: Option Type, expQuantVs: List String) -> match expOpt {
-                None -> None,
-                Some(et) -> match expQuantVs {
-                    Nil -> Some(et),
-                    _ -> {
-                        let qSub: Map String Type = mapNew();
-                        forEach(ftvOrdered(et), v ->
-                            if (!isModeVarName(v) && listContainsStr(expQuantVs, v) && !mapContains(qSub, v)) {
-                                mapInsert(qSub, v, freshVar(ctx))
-                            }
-                        );
-                        Some(applyExplicitSubst(et, qSub))
-                    },
-                },
-            };
-            let normExpectedType = (expOpt: Option Type, sp0: Span) -> mapOption(expOpt, t -> {
-                let zt = zonkTypeReadOnly(ctx.subst, t);
-                match expandType(ctx, zt, sp0) {
-                    Ok(et) -> zonkTypeReadOnly(ctx.subst, et),
-                    Err(_) -> zt,
-                }
-            });
+            let suffixLoopDiff = candAInLoop != candBInLoop;
             let resolveCommonCallArgExps = (
+                inLoopVal: Bool,
                 fnF: Form,
                 argCount: Int,
                 sp0: Span,
@@ -3389,78 +3806,12 @@ def inferAmbigCond(
                 blockedNames: List String,
                 zExpOpt: Option Type,
                 expQuantVs: List String
-            ) -> match fnF.node {
-                ExVar(fnm) -> {
-                    let calleeIsCommon =
-                        !listContainsStr(blockedNames, fnm)
-                        && (mapContains(innerBoundSet, fnm)
-                            || listContainsStr(extraBound, fnm)
-                            || (!mapContains(diffEdgeSet, fnm)
-                                && !any(candAQuals, entry -> { let (k, _) = entry; k == fnm })));
-                    if (!calleeIsCommon) None
-                    else match envLookup(withSharedPhs(realEnv), fnm) {
-                        Some(scm) -> {
-                            let fnVs = schemeTypeParams(scm);
-                            let zFn0 = zonkTypeReadOnly(ctx.subst, schemeBody(scm));
-                            let zFn1 = match expandType(ctx, zFn0, sp0) {
-                                Ok(et) -> zonkTypeReadOnly(ctx.subst, et),
-                                Err(_) -> zFn0,
-                            };
-                            let (zFn, fnNonModeVs) = instSchemeForExpected(fnVs, zFn1);
-                            match zFn {
-                                TyArr(_, pts, retTy) if (listLen(pts) == argCount) -> {
-                                    let callSub: Map String Type = mapNew();
-                                    forEach(zExpOpt, expTy -> collectExpectedBindings(retTy, expTy, callSub));
-                                    let unmappedFnVs = listFilter(fnNonModeVs, v -> !mapContains(callSub, v));
-                                    let callQVs = listAppend(unmappedFnVs, expQuantVs);
-                                    let hintPts = listMap(pts, pt -> applyExplicitSubst(pt, callSub));
-                                    Some((hintPts, callQVs))
-                                },
-                                _ -> None,
-                            }
-                        },
-                        None -> None,
-                    }
-                },
-                _ -> None,
-            };
-            let resolveStructFieldExps = (
-                cn: String,
-                sp0: Span,
-                zExpOpt: Option Type,
-                expQuantVs: List String
-            ) -> {
-                let fieldExpMap: Map String (Type, List String) = mapNew();
-                match lookupVisibleVariant(ctx, cn, sp0, "", "") {
-                    Ok(vinfo) -> match vinfo.fieldNames {
-                        Some(declNames) -> {
-                            let ctorVs = schemeTypeParams(vinfo.ctorScm);
-                            let (ctorBody, ctorNonModeVs) = instSchemeForExpected(ctorVs, schemeBody(vinfo.ctorScm));
-                            match ctorBody {
-                                TyArr(_, expectedTys, resTy) -> {
-                                    let expFieldSub: Map String Type = mapNew();
-                                    forEach(zExpOpt, expTy -> collectExpectedBindings(resTy, expTy, expFieldSub));
-                                    let unmappedCtorVs = listFilter(ctorNonModeVs, v -> !mapContains(expFieldSub, v));
-                                    let fieldQVs = listAppend(unmappedCtorVs, expQuantVs);
-                                    let idx = cell 0;
-                                    forEach(declNames, fnm -> {
-                                        let i = @idx;
-                                        idx <- i + 1;
-                                        let rawFty = unwrapOr(lookup(expectedTys, i), TyVoid);
-                                        let hintFty = applyExplicitSubst(rawFty, expFieldSub);
-                                        mapInsert(fieldExpMap, fnm, (hintFty, fieldQVs))
-                                    })
-                                },
-                                _ -> (),
-                            }
-                        },
-                        None -> (),
-                    },
-                    Err(_) -> (),
-                };
-                fieldExpMap
-            };
+            ) -> resolveCommonCallArgExpsWith(
+                diffEdgeSet, candAQuals, suffixLoopDiff, inLoopVal,
+                fnF, argCount, sp0, realEnv, innerBoundSet, extraBound, blockedNames, zExpOpt, expQuantVs
+            );
             let ambigFormNeedsExpected = (
+                inLoopVal: Bool,
                 f: Form,
                 expOpt: Option Type,
                 expQuantVs: List String,
@@ -3468,154 +3819,10 @@ def inferAmbigCond(
                 innerBoundSet: Map String Bool,
                 extraBound: List String,
                 blockedNames: List String
-            ) -> match f.node {
-                ExAbs(ps, rt, body) -> {
-                    let zExpOpt = normExpectedType(expOpt, f.pos);
-                    let expArrOpt = match zExpOpt {
-                        Some(TyArr(_, expPs, expRet)) if (listLen(expPs) == listLen(ps)) -> Some((expPs, expRet)),
-                        _ -> None,
-                    };
-                    let curExpPs = cell (match expArrOpt { Some((eps, _)) -> eps, None -> Nil });
-                    let hasExpPs = match expArrOpt { Some(_) -> true, None -> false };
-                    let missingParam = cell false;
-                    let envAcc = cell realEnv;
-                    let extraAcc = cell extraBound;
-                    let blockedAcc = cell blockedNames;
-                    forEach(ps, (p: VarDecl) -> {
-                        let epOpt = if (hasExpPs) match @curExpPs {
-                            Cons(ep, rest) -> { curExpPs <- rest; Some(zonkTypeReadOnly(ctx.subst, ep)) },
-                            Nil -> None,
-                        } else None;
-                        if (!@missingParam) {
-                            match p.vscm {
-                                ScmSlot -> match epOpt {
-                                    Some(ep) if (!ambigTypeHasUndetVar(ep, expQuantVs)) -> {
-                                        envAcc <- envExtendAt(@envAcc, p.vname, ScmMono(ep), @ctx.lamDepth);
-                                        extraAcc <- Cons(p.vname, @extraAcc);
-                                        blockedAcc <- listFilter(@blockedAcc, nm -> nm != p.vname)
-                                    },
-                                    _ -> missingParam <- true,
-                                },
-                                existing -> match expandScheme(ctx, existing, f.pos) {
-                                    Ok(es) -> {
-                                        let zpt = zonkTypeReadOnly(ctx.subst, schemeBody(es));
-                                        if (!ambigTypeHasUndetVar(zpt, expQuantVs)) {
-                                            envAcc <- envExtendAt(@envAcc, p.vname, ScmMono(zpt), @ctx.lamDepth);
-                                            extraAcc <- Cons(p.vname, @extraAcc);
-                                            blockedAcc <- listFilter(@blockedAcc, nm -> nm != p.vname)
-                                        } else {
-                                            blockedAcc <- Cons(p.vname, @blockedAcc)
-                                        }
-                                    },
-                                    Err(_) -> blockedAcc <- Cons(p.vname, @blockedAcc),
-                                },
-                            }
-                        }
-                    });
-                    if (@missingParam) true
-                    else {
-                        let (bodyExpOpt, bodyQVs) = match rt {
-                            Some(rtTy) -> (normExpectedType(Some(rtTy), f.pos), Nil),
-                            None -> match expArrOpt {
-                                Some((_, expRet)) -> (Some(expRet), expQuantVs),
-                                None -> (None, Nil),
-                            },
-                        };
-                        ambigFormNeedsExpected(body, bodyExpOpt, bodyQVs, @envAcc, innerBoundSet, @extraAcc, @blockedAcc)
-                    }
-                },
-                ExApply(fnF, args) ->
-                    if (ambigFormNeedsExpected(fnF, None, Nil, realEnv, innerBoundSet, extraBound, blockedNames)) true
-                    else {
-                        let zExpOpt = normExpectedType(expOpt, f.pos);
-                        match resolveCommonCallArgExps(fnF, listLen(args), f.pos, realEnv, innerBoundSet, extraBound, blockedNames, zExpOpt, expQuantVs) {
-                            Some((hintPts, callQVs)) -> {
-                                let curPts = cell hintPts;
-                                any(args, a -> {
-                                    let aExp = match @curPts {
-                                        Cons(pt, rest) -> { curPts <- rest; Some(pt) },
-                                        Nil -> None,
-                                    };
-                                    ambigFormNeedsExpected(a, aExp, callQVs, realEnv, innerBoundSet, extraBound, blockedNames)
-                                })
-                            },
-                            None -> any(args, a -> ambigFormNeedsExpected(a, None, Nil, realEnv, innerBoundSet, extraBound, blockedNames)),
-                        }
-                    },
-                ExTuple(es) -> {
-                    let zExpOpt = normExpectedType(expOpt, f.pos);
-                    match zExpOpt {
-                        Some(TyTuple(ets)) if (listLen(ets) == listLen(es)) -> {
-                            let curElems = cell ets;
-                            any(es, x -> {
-                                let xExp = match @curElems {
-                                    Cons(et, rest) -> { curElems <- rest; Some(et) },
-                                    Nil -> None,
-                                };
-                                ambigFormNeedsExpected(x, xExp, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames)
-                            })
-                        },
-                        _ -> any(es, x -> ambigFormNeedsExpected(x, None, Nil, realEnv, innerBoundSet, extraBound, blockedNames)),
-                    }
-                },
-                ExList(es) -> {
-                    let zExpOpt = normExpectedType(expOpt, f.pos);
-                    let (elemExpOpt, elemQVs) = match zExpOpt {
-                        Some(TyComp(TyCon("List"), et)) -> (Some(et), expQuantVs),
-                        _ -> (None, Nil),
-                    };
-                    any(es, x -> ambigFormNeedsExpected(x, elemExpOpt, elemQVs, realEnv, innerBoundSet, extraBound, blockedNames))
-                },
-                ExStructInit(cn, fs) -> {
-                    let zExpOpt = normExpectedType(expOpt, f.pos);
-                    let fieldExpMap = resolveStructFieldExps(cn, f.pos, zExpOpt, expQuantVs);
-                    any(fs, entry -> {
-                        let (fnm, fv) = entry;
-                        let (fExp, fQVs) = match mapGet(fieldExpMap, fnm) {
-                            Some((ft, qvs)) -> (Some(ft), qvs),
-                            None -> (None, Nil),
-                        };
-                        ambigFormNeedsExpected(fv, fExp, fQVs, realEnv, innerBoundSet, extraBound, blockedNames)
-                    })
-                },
-                ExStructUpdate(cn, base, fs) -> {
-                    let zExpOpt = normExpectedType(expOpt, f.pos);
-                    if (ambigFormNeedsExpected(base, zExpOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames)) true
-                    else {
-                        let fieldExpMap = resolveStructFieldExps(cn, f.pos, zExpOpt, expQuantVs);
-                        any(fs, entry -> {
-                            let (fnm, fv) = entry;
-                            let (fExp, fQVs) = match mapGet(fieldExpMap, fnm) {
-                                Some((ft, qvs)) -> (Some(ft), qvs),
-                                None -> (None, Nil),
-                            };
-                            ambigFormNeedsExpected(fv, fExp, fQVs, realEnv, innerBoundSet, extraBound, blockedNames)
-                        })
-                    }
-                },
-                ExField(base, _) ->
-                    ambigFormNeedsExpected(base, None, Nil, realEnv, innerBoundSet, extraBound, blockedNames),
-                ExBlock(stmts) -> match listRev(stmts) {
-                    Cons(last, _) -> ambigFormNeedsExpected(last, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames),
-                    Nil -> false,
-                },
-                ExIf(_, t, el) ->
-                    ambigFormNeedsExpected(t, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames)
-                    || ambigFormNeedsExpected(el, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames),
-                ExLet(vd, _, b) ->
-                    ambigFormNeedsExpected(b, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, Cons(vd.vname, blockedNames)),
-                ExMatch(_, arms) ->
-                    any(arms, (arm: MatchArm) -> {
-                        let aBlocked = listAppend(patBoundNames(arm.pat, Nil), blockedNames);
-                        ambigFormNeedsExpected(arm.body, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, aBlocked)
-                    }),
-                ExAmbigCond(subInfo) ->
-                    if (!subInfo.aciIsWhile) {
-                        ambigFormNeedsExpected(subInfo.aciBlockExpr, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames)
-                        || any(subInfo.aciElse, el -> ambigFormNeedsExpected(el, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames))
-                    } else false,
-                _ -> false,
-            };
+            ) -> ambigFormNeedsExpectedWith(
+                diffEdgeSet, candAQuals, suffixLoopDiff, inLoopVal,
+                f, expOpt, expQuantVs, realEnv, innerBoundSet, extraBound, blockedNames
+            );
             let hoistIndepSubtrees = (
                 sub: Form,
                 inLoopFlag: Bool,
@@ -3638,13 +3845,13 @@ def inferAmbigCond(
                         && !mapContains(innerBoundSet, vd.vname)
                         && mapContains(diffEdgeSet, vd.vname)
                     );
-                    let loopConflict = candAInLoop != candBInLoop && ambigFormHasLoopControl(sub);
+                    let loopConflict = suffixLoopDiff && ambigFormHasLoopControl(sub);
                     let isSubAmbig = match sub.node { ExAmbigCond(_) -> true, _ -> false };
                     let canHoistLeaf =
                         !usesBlocked
                         && !loopConflict
                         && (!usesDiffEdge || isSubAmbig)
-                        && !ambigFormNeedsExpected(sub, expOpt, expQuantVs, realEnv, innerBoundSet, Nil, blockedNames);
+                        && !ambigFormNeedsExpected(inLoopFlag, sub, expOpt, expQuantVs, realEnv, innerBoundSet, Nil, blockedNames);
                     if (canHoistLeaf) {
                         let leafExpOpt = instExpForLeaf(expOpt, expQuantVs);
                         let (nsub, hoistedOpt) = hoistSuffixLeaf(sub, inLoopFlag, realEnv, boundDecls, leafExpOpt, false)?;
@@ -3665,7 +3872,7 @@ def inferAmbigCond(
                         ExApply(fnF, args) -> {
                             let nfn = hoistIndepSubtrees(fnF, inLoopFlag, realEnv, boundDecls, blockedNames, None, Nil, didHoist)?;
                             let zExpOpt = normExpectedType(expOpt, sub.pos);
-                            let argExpsOpt = resolveCommonCallArgExps(nfn, listLen(args), sub.pos, realEnv, innerBoundSet, Nil, blockedNames, zExpOpt, expQuantVs);
+                            let argExpsOpt = resolveCommonCallArgExps(inLoopFlag, nfn, listLen(args), sub.pos, realEnv, innerBoundSet, Nil, blockedNames, zExpOpt, expQuantVs);
                             let (initPts, callQVs, hasExps) = match argExpsOpt {
                                 Some((pts, qvs)) -> (pts, qvs, true),
                                 None -> (Nil, Nil, false),
@@ -3948,7 +4155,28 @@ def inferAmbigCond(
                     }
                 }
             };
-            let hoistSuffixShared = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl) -> {
+            let suffixOpArg0Exp = (fnF: Form, sp0: Span, inLoopVal: Bool, realEnv: TypeEnv, boundDecls: List VarDecl) -> {
+                let innerBoundSet: Map String Bool = mapNew();
+                forEach(boundDecls, (vd: VarDecl) -> mapInsert(innerBoundSet, vd.vname, true));
+                match resolveCommonCallArgExps(inLoopVal, fnF, 2, sp0, realEnv, innerBoundSet, Nil, Nil, None, Nil) {
+                    Some((pts, qvs)) -> match pts { Cons(p0, _) -> (Some(p0), qvs), Nil -> (None, Nil) },
+                    None -> (None, Nil),
+                }
+            };
+            let tailRhsExp = (ti: AmbigTailItem, nextTiOpt: Option AmbigTailItem, inLoopVal: Bool, realEnv: TypeEnv) ->
+                match nextTiOpt {
+                    None -> resolveInfixOpArgExpWith(diffEdgeSet, candAQuals, suffixLoopDiff, inLoopVal, ti.atiOp, ti.atiSpan, ti.atiFn, 1, realEnv, Nil),
+                    Some(nextTi) -> {
+                        let prec = infixPrecedence(ti.atiOp);
+                        let nextMin = if (isRightAssocOp(ti.atiOp)) prec else prec + 1;
+                        if (infixPrecedence(nextTi.atiOp) < nextMin) {
+                            resolveInfixOpArgExpWith(diffEdgeSet, candAQuals, suffixLoopDiff, inLoopVal, ti.atiOp, ti.atiSpan, ti.atiFn, 1, realEnv, Nil)
+                        } else {
+                            resolveInfixOpArgExpWith(diffEdgeSet, candAQuals, suffixLoopDiff, inLoopVal, nextTi.atiOp, nextTi.atiSpan, nextTi.atiFn, 0, realEnv, Nil)
+                        }
+                    },
+                };
+            let hoistSuffixShared = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl, expOpt: Option Type, expQVs: List String) -> {
                 if (!ambigHasNestedAmbig(e) || (hasDeferredTry && formContainsTry(e))) Ok((e, None))
                 else {
                     let refs: Map String Bool = mapNew();
@@ -3960,25 +4188,31 @@ def inferAmbigCond(
                         && !mapContains(innerBoundSet, vd.vname)
                         && mapContains(diffEdgeSet, vd.vname)
                     );
-                    let loopConflict = candAInLoop != candBInLoop && ambigFormHasLoopControl(e);
-                    if (!usesDiffEdge && !loopConflict) {
-                        hoistSuffixLeaf(e, inLoopFlag, realEnv, boundDecls, None, false)
+                    let loopConflict = suffixLoopDiff && ambigFormHasLoopControl(e);
+                    let needsExp = ambigFormNeedsExpected(inLoopFlag, e, expOpt, expQVs, realEnv, innerBoundSet, Nil, Nil);
+                    if (!usesDiffEdge && !loopConflict && !needsExp) {
+                        let leafExpOpt = instExpForLeaf(expOpt, expQVs);
+                        hoistSuffixLeaf(e, inLoopFlag, realEnv, boundDecls, leafExpOpt, false)
                     } else {
                         let didHoist = cell false;
-                        let e1 = hoistIndepSubtrees(e, inLoopFlag, realEnv, boundDecls, Nil, None, Nil, didHoist)?;
-                        if (!ambigHasNestedAmbig(e1) || (candAInLoop != candBInLoop && ambigFormHasLoopControl(e1))) {
+                        let e1 = hoistIndepSubtrees(e, inLoopFlag, realEnv, boundDecls, Nil, expOpt, expQVs, didHoist)?;
+                        let e1NeedsExp = ambigFormNeedsExpected(inLoopFlag, e1, expOpt, expQVs, realEnv, innerBoundSet, Nil, Nil);
+                        if (!ambigHasNestedAmbig(e1)
+                            || (suffixLoopDiff && ambigFormHasLoopControl(e1))
+                            || e1NeedsExp) {
                             Ok((e1, None))
                         } else {
-                            hoistSuffixLeaf(e1, inLoopFlag, realEnv, boundDecls, None, @didHoist)
+                            let leafExpOpt = instExpForLeaf(expOpt, expQVs);
+                            hoistSuffixLeaf(e1, inLoopFlag, realEnv, boundDecls, leafExpOpt, @didHoist)
                         }
                     }
                 }
             };
             let pfsUse = ambigHoistPostfixes(pfs, e -> {
-                let (ne, _) = hoistSuffixShared(e, suffixInLoop, env, Nil)?;
+                let (ne, _) = hoistSuffixShared(e, suffixInLoop, env, Nil, None, Nil)?;
                 Ok(ne)
             })?;
-            let tailUse = ambigHoistTailShared(ctx, info.aciTail, suffixInLoop, env, withSharedPhs, hoistSuffixShared)?;
+            let tailUse = ambigHoistTailShared(ctx, info.aciTail, suffixInLoop, env, withSharedPhs, suffixOpArg0Exp, tailRhsExp, hoistSuffixShared)?;
             let probeEnvCell: Cell TypeEnv = cell @sharedEnvCell;
             let probePhBindsRev: Cell (List (String, Scheme)) = cell @sharedPhBindsRev;
             let hasProbeHoist = cell false;
@@ -3986,7 +4220,7 @@ def inferAmbigCond(
                 Nil -> baseEnv,
                 bs -> envExtendManyAt(baseEnv, listRev(bs), @ctx.lamDepth),
             };
-            let hoistProbeOnly = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl) -> {
+            let hoistProbeOnly = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl, _expOpt: Option Type, _expQVs: List String) -> {
                 if (!ambigHasNestedAmbig(e) || !hasDeferredTry || !formContainsTry(e)) Ok((e, None))
                 else {
                     let capDecls = ambigReferencedBoundDecls(e, boundDecls);
@@ -4025,20 +4259,22 @@ def inferAmbigCond(
                     }
                 }
             };
-            let hoistSuffixProbeOnly = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl) ->
+            let hoistSuffixProbeOnly = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl, expOpt: Option Type, expQVs: List String) ->
                 if (candAInLoop != candBInLoop && ambigFormHasLoopControl(e)) Ok((e, None))
-                else hoistProbeOnly(e, inLoopFlag, realEnv, boundDecls);
+                else hoistProbeOnly(e, inLoopFlag, realEnv, boundDecls, expOpt, expQVs);
+            let dummyOpArg0Exp = (_fnF: Form, _sp0: Span, _inLoopVal: Bool, _realEnv: TypeEnv, _boundDecls: List VarDecl) -> (None, Nil);
+            let dummyTailRhsExp = (_ti: AmbigTailItem, _nextTiOpt: Option AmbigTailItem, _inLoopVal: Bool, _realEnv: TypeEnv) -> (None, Nil);
             let dummyProbeEdge: Cell (List VarDecl) = cell Nil;
             let lhsProbe =
-                if (hasDeferredTry) ambigHoistSharedInLhs(ctx, lhsUse, outerInLoop, env, Nil, None, false, dummyProbeEdge, withProbePhs, hoistProbeOnly)?
+                if (hasDeferredTry) ambigHoistSharedInLhs(ctx, lhsUse, outerInLoop, env, Nil, None, false, dummyProbeEdge, withProbePhs, dummyOpArg0Exp, hoistProbeOnly)?
                 else lhsUse;
             let (pfsProbe, tailProbe) =
                 if (hasDeferredTry && !hasLhsEdgeBound) {
                     let pP = ambigHoistPostfixes(pfsUse, e -> {
-                        let (ne, _) = hoistSuffixProbeOnly(e, suffixInLoop, env, Nil)?;
+                        let (ne, _) = hoistSuffixProbeOnly(e, suffixInLoop, env, Nil, None, Nil)?;
                         Ok(ne)
                     })?;
-                    let tP = ambigHoistTailShared(ctx, tailUse, suffixInLoop, env, withProbePhs, hoistSuffixProbeOnly)?;
+                    let tP = ambigHoistTailShared(ctx, tailUse, suffixInLoop, env, withProbePhs, dummyOpArg0Exp, dummyTailRhsExp, hoistSuffixProbeOnly)?;
                     (pP, tP)
                 } else (pfsUse, tailUse);
             if (@hasProbeHoist) {

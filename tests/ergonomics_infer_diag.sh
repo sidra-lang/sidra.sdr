@@ -4403,4 +4403,183 @@ for mode in [
 print("PASS [r20_p1_2_poly_return]: " + ", ".join(summary))
 PYEOF
 
+# ==============================================================================
+# 27. Round 21 regressions: operator RHS expected-type propagation & universal
+#     needsExpected guard (P1-1), and general candidate-common callee probing (P1-2)
+# ==============================================================================
+
+# 27a. P1-1: Operator RHS without diffEdge names must still respect operator expected
+#      types and `ambigFormNeedsExpected` on all shared submission paths (direct,
+#      fallback, left spine, polymorphic op, tighter next op, bare/1-layer/2-layer forwarding)
+cat > "$TMP_DIR/r21_operator_cb.sdr" << 'EOF'
+data Box { value: Void }
+data Flag { tick: Int }
+data Item { x: Int }
+data ItemBox { x: Box }
+data Tag { t: Void }
+
+def (<#>)(i: Int, f: ((Int -> Void) -> Void) -> a): Bool = false
+def (<##>)(i: Int, f: (List Int) -> t): Bool = false
+def (<+>)(b: a, f: Int -> Void): Box = Box(())
+def (<++>)(b: a, f: a -> Void): Box = Box(())
+def (<**>)(f: Int -> Void, g: ((Int -> Void) -> Void) -> a): Bool = false
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def (<@@>)(f: Int -> Void, g: Int -> Flag): Bool = false
+def (==!)(b: Box, c: Bool): Bool = false
+def (<|>)(a: a, b: b): Void = ()
+def id(v: a): a = v
+def makeId(): a -> a = id
+
+def grouped(value: Void, tick: Void, t: Void): Void =
+    while (0 <#> u -> Box { value } <+> (id(x -> while 0 <#> z -> Item { x } <|> Tag { t })) === Flag) { tick }
+
+def annotated(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (id((x: Int) -> while 0 <#> z -> Item { x } <|> Tag { t })) === Flag { tick }
+
+def shorthand(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (id(x -> while 0 <#> z -> Item { x } <|> Tag { t })) === Flag { tick }
+
+def bareLam(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (x -> while 0 <#> z -> Item { x } <|> Tag { t }) === Flag { tick }
+
+def twoLayerId(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (id(id(x -> while 0 <#> z -> Item { x } <|> Tag { t }))) === Flag { tick }
+
+def viaMakeId(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (makeId()(x -> while 0 <#> z -> Item { x } <|> Tag { t })) === Flag { tick }
+
+def viaIife(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> ((f -> f)(x -> while 0 <#> z -> Item { x } <|> Tag { t })) === Flag { tick }
+
+def polyOpId(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <++> (id(x -> while 0 <#> z -> ItemBox { x } <|> Tag { t })) === Flag { tick }
+
+def polyOpBare(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <++> (x -> while 0 <#> z -> ItemBox { x } <|> Tag { t }) === Flag { tick }
+
+def tighterNextOp(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } ==! (id(x -> while 0 <#> z -> Item { x } <|> Tag { t })) <@@> Flag { tick }
+
+def lhsSpineId(value: Void, tick: Void, t: Void): Void =
+    while (id(x -> while 0 <#> z -> Item { x } <|> Tag { t })) <**> u -> Box { value } === Flag { tick }
+
+def lhsSpineId2(value: Void, tick: Void, t: Void): Void =
+    while (id(id(x -> while 0 <#> z -> Item { x } <|> Tag { t }))) <**> u -> Box { value } === Flag { tick }
+
+def mixedDiffEdgeOp(u: Int, value: Void, tick: Void, t: Void): Void =
+    while 0 <##> u -> Box { value } <+> ({ for x in u { () }; id(x -> while 0 <#> z -> Item { x } <|> Tag { t }) }) === Flag { tick }
+
+def main(): Void = {
+    grouped((), (), ());
+    annotated((), (), ());
+    shorthand((), (), ());
+    bareLam((), (), ());
+    twoLayerId((), (), ());
+    viaMakeId((), (), ());
+    viaIife((), (), ());
+    polyOpId((), (), ());
+    polyOpBare((), (), ());
+    tighterNextOp((), (), ());
+    lhsSpineId((), (), ());
+    lhsSpineId2((), (), ());
+    mixedDiffEdgeOp(0, (), (), ());
+    printLn("r21_p1_1_ok")
+}
+EOF
+assert_fmt_invariant "r21_operator_cb" "$TMP_DIR/r21_operator_cb.sdr" "r21_p1_1_ok"
+
+# 27b. P1-2: General candidate-common callee expressions (makeId(), IIFE, alias, field,
+#      conditional, nested makeId, let-bound, makeWrap, direct op) propagate expected
+#      types in O(N) with exact 4/14 disambiguation counts
+"$PYTHON" - "$ABS_SIDRA" "$TMP_DIR" << 'PYEOF'
+import os, re, subprocess, sys, time
+sidra, tmp = sys.argv[1], sys.argv[2]
+
+def check_counts(name, src, expect_calls):
+    p = os.path.join(tmp, f"{name}.sdr")
+    with open(p, "w") as f:
+        f.write(src)
+    env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1")
+    t0 = time.monotonic()
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env, timeout=10)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [{name}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    mc = re.search(r"\[ambig\] calls=(\d+)", r.stderr)
+    calls = int(mc.group(1)) if mc else -1
+    if calls != expect_calls or dt > 2.0:
+        sys.stderr.write(f"FAIL [{name}]: expected calls={expect_calls}, got {calls} ({dt:.3f}s)\n")
+        sys.exit(1)
+    return calls, dt
+
+def gen_poly_callee(depth, mode):
+    inner = "while 0 <#> u -> Box { value } <+> ({ for x in u { () } }) === Flag { tick }"
+    for _ in range(depth - 1):
+        if mode == "make_id_lr":
+            body = f"dropPairFn((makeId()(u -> {inner}), for x in u {{ () }}))"
+        elif mode == "make_id_rl":
+            body = f"dropPairRev((for x in u {{ () }}, makeId()(u -> {inner})))"
+        elif mode == "iife_lr":
+            body = f"dropPairFn(((f -> f)(u -> {inner}), for x in u {{ () }}))"
+        elif mode == "iife_rl":
+            body = f"dropPairRev((for x in u {{ () }}, (f -> f)(u -> {inner})))"
+        elif mode == "iife_eta":
+            body = f"dropPairFn(((f -> x -> f(x))(u -> {inner}), for x in u {{ () }}))"
+        elif mode == "alias_lr":
+            body = f"dropAlias((makeIdAlias()(u -> {inner}), for x in u {{ () }}))"
+        elif mode == "alias_rl":
+            body = f"dropAliasR((for x in u {{ () }}, makeIdAlias()(u -> {inner})))"
+        elif mode == "make_id2":
+            body = f"dropPairFn((makeId()(makeId()(u -> {inner})), for x in u {{ () }}))"
+        elif mode == "field_callee":
+            body = f"dropPairFn(((Ops {{ fwd: id }}).fwd(u -> {inner}), for x in u {{ () }}))"
+        elif mode == "if_callee":
+            body = f"dropPairFn(((if (true) id else id)(u -> {inner}), for x in u {{ () }}))"
+        elif mode == "let_make_id":
+            body = f"dropPairFn(({{ let g = makeId(); g(u -> {inner}) }}, for x in u {{ () }}))"
+        elif mode == "make_wrap":
+            body = f"dropWrapPair((makeWrap()(u -> {inner}), for x in u {{ () }}))"
+        elif mode == "op_direct_poly":
+            inner = f"while 0 <#> u -> Box {{ value }} <++> (makeId()(u -> {inner})) === Flag {{ tick }}"
+            continue
+        inner = f"while 0 <#> u -> Box {{ value }} <+> ({body}) === Flag {{ tick }}"
+    return f"""data Box {{ value: Void }}
+data Flag {{ tick: Int }}
+data Wrap a {{ cb: a }}
+data Ops a {{ fwd: a -> a }}
+type PolyRet a b = ((Int -> b), a)
+type PolyRetR a b = (a, (Int -> b))
+type MakeIdTy a = a -> a
+def (<#>)(i: Int, f: (List Int) -> t): Bool = false
+def (<+>)(b: t, v: Void): Box = Box(())
+def (<++>)(b: t, f: Int -> b2): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def id(v: a): a = v
+def makeId(): a -> a = id
+def makeIdAlias(): MakeIdTy a = id
+def wrap(v: a): Wrap a = Wrap {{ cb: v }}
+def makeWrap(): a -> Wrap a = wrap
+def dropPairFn(p: ((Int -> b), a)): Void = ()
+def dropPairRev(p: (a, (Int -> b))): Void = ()
+def dropAlias(p: PolyRet a b): Void = ()
+def dropAliasR(p: PolyRetR a b): Void = ()
+def dropWrapPair(p: (Wrap (Int -> b), a)): Void = ()
+def test(u: Int, value: Void, tick: Void): Void =
+    {inner}
+def main(): Void = test(0, (), ())
+"""
+
+summary = []
+for mode in [
+    "make_id_lr", "make_id_rl", "iife_lr", "iife_rl", "iife_eta",
+    "alias_lr", "alias_rl", "make_id2", "field_callee", "if_callee",
+    "let_make_id", "make_wrap", "op_direct_poly"
+]:
+    c4, _ = check_counts(f"r21_{mode}_4", gen_poly_callee(4, mode), 4)
+    c14, dt14 = check_counts(f"r21_{mode}_14", gen_poly_callee(14, mode), 14)
+    summary.append(f"{mode}={c4}/{c14}({dt14:.3f}s)")
+print("PASS [r21_p1_2_poly_callee]: " + ", ".join(summary))
+PYEOF
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
