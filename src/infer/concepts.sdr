@@ -6,7 +6,7 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap}
 use std.control.{Foldable, Lookup, lookup, forEach, foldl, any, all, findMap, tryForEach, tryMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
-use std.str.{intToStr, strJoin, strEndsWith}
+use std.str.{intToStr, strJoin, strStartsWith, strEndsWith}
 use builtins.isFreestandingMode
 use ast.{
     Span, emptySpan,
@@ -32,6 +32,7 @@ use ast.{
     Def,
     Plate, anyChild, mapChildren
 }
+use diag.{DiagNote, findClosestName}
 use infer.unify.{
     warnDeprecatedOnce,
     normalizeDiagTypeVars,
@@ -41,13 +42,14 @@ use infer.unify.{
     ConceptInfo,
     InstanceInfo,
     WantedConstraint,
+    PendingFieldConstraint,
     TySubst, tySubstNew, substInsert, substInsertSlot, substLen,
     InferCtx, modulePrefixOf, stripDotPrefix,
-    ConceptSpecInfo, FrozenInstanceInfo, ctxGetAdt, ctxContainsAdt, ctxGetConceptSpec, ctxConceptCount, ctxFrozenInstancesForConcept,
+    ConceptSpecInfo, FrozenInstanceInfo, ctxGetAdt, ctxContainsAdt, ctxAdtCount, ctxAdtNameAt, ctxGetConceptSpec, ctxConceptCount, ctxFrozenInstancesForConcept,
     registerInstancePrepend, instancesForConcept,
     TypeEnv,
     mangleType, replaceDots, joinMangledTypes,
-    freshVar, freshModeVar, typeErr, typeErrHint, returnPatErr,
+    freshVar, freshModeVar, typeErr, typeErrHint, typeErrNotes, returnPatErr,
     applyExplicitSubst, applyExplicitSubstList,
     zonkType, zonkTypeList, zonkScheme,
     unifyTypeLists, unifyTypes,
@@ -55,7 +57,7 @@ use infer.unify.{
     expandTypeListInner, expandScheme, buildPairMap,
     freshKindVar, zonkKind, unifyKinds, defaultKindToStar,
     inferTypeKind, checkTypeKindStar, checkConstraintsKinds,
-    unrollTyComp, typeContainsError
+    unrollTyComp, tyError, isTyError, typeContainsError
 }
 
 def freshInstSub(ctx: InferCtx, tvs: List String): Map String Type =
@@ -70,6 +72,7 @@ pub def instantiateScheme(ctx: InferCtx, scm: Scheme, sp: Span): Type = match sc
             wcConcept: c.conceptName,
             wcArgs: applyExplicitSubstList(c.typeArgs, sub),
             wcSpan: sp,
+            wcChain: Nil,
         });
         match newWanted {
             Nil -> (),
@@ -289,10 +292,47 @@ def hasGivenConstraint(ctx: InferCtx, given: List ConstraintSpec, cname: String,
 def hasResidualWanted(ws: List WantedConstraint, cname: String, args: List Type): Bool =
     any(ws, (w: WantedConstraint) -> w.wcConcept == cname && typeListsEqual(w.wcArgs, args))
 
-def pushResidualWanted(residual: Cell (List WantedConstraint), cname: String, args: List Type, sp: Span): Void = {
+def pushResidualWantedWithChain(residual: Cell (List WantedConstraint), cname: String, args: List Type, sp: Span, chain: List String): Void = {
     let cur = @residual;
     if (!hasResidualWanted(cur, cname, args)) {
-        residual <- Cons(WantedConstraint { wcConcept: cname, wcArgs: args, wcSpan: sp }, cur)
+        residual <- Cons(WantedConstraint { wcConcept: cname, wcArgs: args, wcSpan: sp, wcChain: chain }, cur)
+    }
+}
+
+def pushResidualWanted(residual: Cell (List WantedConstraint), cname: String, args: List Type, sp: Span): Void =
+    pushResidualWantedWithChain(residual, cname, args, sp, Nil)
+
+def formatConceptArgForChain(t: Type): String = match t {
+    TyComp(_, _) -> "(" + prettyType(t) + ")",
+    TyArr(_, _, _) -> "(" + prettyType(t) + ")",
+    _ -> prettyType(t),
+}
+
+def formatConceptObligation(cname: String, args: List Type): String =
+    prettySymbolName(cname) + " " + strJoin(listMap(args, formatConceptArgForChain), " ")
+
+def chainToNotes(chain: List String): List DiagNote =
+    listMap(chain, item -> DiagNote { dnSpan: emptySpan(), dnMsg: "required for `" + item + "`" })
+
+def missingConceptInstanceHint(ctx: InferCtx, cname: String, zArgs: List Type): Option String = {
+    let prettyC = prettySymbolName(cname);
+    match zArgs {
+        Cons(singleTy, Nil) if (prettyC == "Eq" || prettyC == "Ord") -> match ctxDecomposeAdtType(ctx, singleTy) {
+            Some((adtName, _)) ->
+                if (adtName == "List") {
+                    Some("import `std.list` (e.g. `use std.list.listLen`) to bring `instance (" + prettyC + " a) => " + prettyC + " (List a)` into scope")
+                } else if (adtName == "std.option.Option") {
+                    Some("import `std.option` to bring `instance (" + prettyC + " a) => " + prettyC + " (Option a)` into scope")
+                } else if (adtName == "std.result.Result") {
+                    Some("import `std.result` to bring `instance (" + prettyC + " a, " + prettyC + " e) => " + prettyC + " (Result a e)` into scope")
+                } else if (!strStartsWith(adtName, "std.") && !strStartsWith(adtName, "sys.")) {
+                    Some("consider adding `: " + prettyC + "` to `data " + prettySymbolName(adtName) + "` or defining `instance " + prettyC + " " + formatConceptArgForChain(singleTy) + "`")
+                } else {
+                    Some("define `instance " + prettyC + " " + formatConceptArgForChain(singleTy) + "`")
+                },
+            None -> None,
+        },
+        _ -> None,
     }
 }
 
@@ -724,17 +764,17 @@ def dischargeConstraint(
                 Cons(zty, _) -> match zty {
                     TyVar(v) -> {
                         if (!hasGivenConstraint(ctx, given, "Send", [TyVar(v)])) {
-                            pushResidualWanted(residual, "Send", [TyVar(v)], wc.wcSpan)
+                            pushResidualWantedWithChain(residual, "Send", [TyVar(v)], wc.wcSpan, wc.wcChain)
                         };
                         Ok(())
                     },
                     TyFresh(slot) -> {
                         if (!hasGivenConstraint(ctx, given, "Send", [TyFresh(slot)])) {
-                            pushResidualWanted(residual, "Send", [TyFresh(slot)], wc.wcSpan)
+                            pushResidualWantedWithChain(residual, "Send", [TyFresh(slot)], wc.wcSpan, wc.wcChain)
                         };
                         Ok(())
                     },
-                    _ -> dischargeSendConstraint(ctx, zty, wc.wcSpan, given, residual, mapNew(), depth),
+                    _ -> dischargeSendConstraint(ctx, zty, wc.wcSpan, given, residual, mapNew(), wc.wcChain, depth),
                 },
                 Nil -> Ok(()),
             }
@@ -796,7 +836,8 @@ def dischargeConstraint(
                 match findMatchedConceptInst(ctx, wc.wcConcept, zArgs) {
                     Some((instCs, instTargetTys, sub)) -> {
                         bindMatchedModesList(ctx.subst, applyExplicitSubstList(instTargetTys, sub), zArgs, wc.wcSpan)?;
-                        dischargeSubConstraints(ctx, instCs, sub, wc.wcSpan, given, residual, depth + 1)
+                        let nextChain = Cons(formatConceptObligation(wc.wcConcept, zArgs), wc.wcChain);
+                        dischargeSubConstraints(ctx, instCs, sub, wc.wcSpan, given, residual, nextChain, depth + 1)
                     },
                     None -> {
                         let hasGroundUnsatisfiableFunDep = match ctxGetConceptSpec(ctx, wc.wcConcept) {
@@ -815,10 +856,17 @@ def dischargeConstraint(
                             None -> false,
                         };
                         if (hasAnyTyVarInList(zArgs) && !hasGroundUnsatisfiableFunDep) {
-                            pushResidualWanted(residual, wc.wcConcept, zArgs, wc.wcSpan);
+                            pushResidualWantedWithChain(residual, wc.wcConcept, zArgs, wc.wcSpan, wc.wcChain);
                             Ok(())
                         } else {
-                            Err(typeErr(wc.wcSpan, "No instance of '" + prettySymbolName(wc.wcConcept) + "' for (" + joinTypeListStr(zArgs) + ")"))
+                            let notes = chainToNotes(wc.wcChain);
+                            let hintOpt = missingConceptInstanceHint(ctx, wc.wcConcept, zArgs);
+                            Err(typeErrNotes(
+                                wc.wcSpan,
+                                "No instance of '" + prettySymbolName(wc.wcConcept) + "' for (" + joinTypeListStr(zArgs) + ")",
+                                notes,
+                                hintOpt
+                            ))
                         }
                     },
                 }
@@ -833,13 +881,14 @@ def dischargeSubConstraints(
     sp: Span,
     given: List ConstraintSpec,
     residual: Cell (List WantedConstraint),
+    chain: List String,
     depth: Int
 ): Result Void String = match cs {
     Nil -> Ok(()),
     Cons(c, r) -> {
         let subArgs = applyExplicitSubstList(c.typeArgs, sub);
-        dischargeConstraint(ctx, WantedConstraint { wcConcept: c.conceptName, wcArgs: subArgs, wcSpan: sp }, given, residual, depth)?;
-        dischargeSubConstraints(ctx, r, sub, sp, given, residual, depth)
+        dischargeConstraint(ctx, WantedConstraint { wcConcept: c.conceptName, wcArgs: subArgs, wcSpan: sp, wcChain: chain }, given, residual, depth)?;
+        dischargeSubConstraints(ctx, r, sub, sp, given, residual, chain, depth)
     },
 }
 
@@ -974,7 +1023,7 @@ pub def dischargeSendIf(
         match m {
             TyCon(mn) ->
                 if (mn == "$Local" || mn == "$Scoped") Ok(())
-                else if (mn == "$Shared") dischargeSendConstraint(ctx, t, sp, given, residual, mapNew(), depth + 1)
+                else if (mn == "$Shared") dischargeSendConstraint(ctx, t, sp, given, residual, mapNew(), Nil, depth + 1)
                 else Ok(()),
             _ -> {
                 let assumeOpt = match m {
@@ -1003,6 +1052,7 @@ def dischargeSendConstraint(
     given: List ConstraintSpec,
     residual: Cell (List WantedConstraint),
     visited: Map String Bool,
+    chain: List String,
     depth: Int
 ): Result Void String =
     if (depth > 32) Ok(())
@@ -1013,19 +1063,22 @@ def dischargeSendConstraint(
             TyVoid -> Ok(()),
             TyArr(m, _, _) -> unifyTypes(ctx.subst, m, TyCon("$Shared"), sp),
             TyVar(v) -> {
-                pushResidualWanted(residual, "Send", [TyVar(v)], sp);
+                pushResidualWantedWithChain(residual, "Send", [TyVar(v)], sp, chain);
                 Ok(())
             },
             TyFresh(slot) -> {
-                pushResidualWanted(residual, "Send", [TyFresh(slot)], sp);
+                pushResidualWantedWithChain(residual, "Send", [TyFresh(slot)], sp, chain);
                 Ok(())
             },
-            TyTuple(es) -> dischargeSendList(ctx, es, sp, given, residual, visited, depth + 1),
+            TyTuple(es) -> {
+                let nextChain = Cons(formatConceptObligation("Send", [ty]), chain);
+                dischargeSendList(ctx, es, sp, given, residual, visited, nextChain, depth + 1)
+            },
             TyCon(name) ->
                 if (isSkolemTypeName(name)) {
-                    Err(typeErr(sp, "Unsatisfied constraint 'Send' for (" + prettyType(TyCon(name)) + ")"))
+                    Err(typeErrNotes(sp, "Unsatisfied constraint 'Send' for (" + prettyType(TyCon(name)) + ")", chainToNotes(chain), None))
                 } else match classifySendCon(name) {
-                SendConNo -> Err(typeErr(sp, "No instance of 'Send' for non-thread-safe type '" + name + "'")),
+                SendConNo -> Err(typeErrNotes(sp, "No instance of 'Send' for non-thread-safe type '" + name + "'", chainToNotes(chain), None)),
                 SendConYes -> Ok(()),
                 SendConAdt ->
                     if (mapContains(visited, name)) Ok(())
@@ -1033,7 +1086,8 @@ def dischargeSendConstraint(
                         Some(ainfo) -> {
                             mapInsert(visited, name, true);
                             let emptySub: Map String Type = mapNew();
-                            dischargeAdtFieldsSend(ctx, ainfo.variants, emptySub, sp, given, residual, visited, depth + 1)
+                            let nextChain = Cons(formatConceptObligation("Send", [ty]), chain);
+                            dischargeAdtFieldsSend(ctx, ainfo.variants, emptySub, sp, given, residual, visited, nextChain, depth + 1)
                         },
                         None -> Ok(()),
                     },
@@ -1042,9 +1096,12 @@ def dischargeSendConstraint(
                 let (headTy, targs) = unrollTyComp(ty, Nil);
                 match headTy {
                     TyCon(baseName) -> match classifySendComp(baseName) {
-                        SendCompNo -> Err(typeErr(sp, "No instance of 'Send' for mutable container '" + typeToString(normalizeDiagTypeVars(ty)) + "'")),
+                        SendCompNo -> Err(typeErrNotes(sp, "No instance of 'Send' for mutable container '" + typeToString(normalizeDiagTypeVars(ty)) + "'", chainToNotes(chain), None)),
                         SendCompYes -> Ok(()),
-                        SendCompElem -> dischargeSendList(ctx, targs, sp, given, residual, visited, depth + 1),
+                        SendCompElem -> {
+                            let nextChain = Cons(formatConceptObligation("Send", [ty]), chain);
+                            dischargeSendList(ctx, targs, sp, given, residual, visited, nextChain, depth + 1)
+                        },
                         SendCompAdt -> match ctxGetAdt(ctx, baseName) {
                             Some(ainfo) -> {
                                 let key = mangleType(ty);
@@ -1052,25 +1109,26 @@ def dischargeSendConstraint(
                                 else {
                                     mapInsert(visited, key, true);
                                     let sub = buildPairMap(ainfo.typeParams, targs);
-                                    dischargeAdtFieldsSend(ctx, ainfo.variants, sub, sp, given, residual, visited, depth + 1)
+                                    let nextChain = Cons(formatConceptObligation("Send", [ty]), chain);
+                                    dischargeAdtFieldsSend(ctx, ainfo.variants, sub, sp, given, residual, visited, nextChain, depth + 1)
                                 }
                             },
-                            None -> Err(typeErr(sp, "No instance of 'Send' for '" + typeToString(normalizeDiagTypeVars(ty)) + "'")),
+                            None -> Err(typeErrNotes(sp, "No instance of 'Send' for '" + typeToString(normalizeDiagTypeVars(ty)) + "'", chainToNotes(chain), None)),
                         },
                     },
                     TyVar(_) -> {
                         if (!hasGivenConstraint(ctx, given, "Send", [ty])) {
-                            pushResidualWanted(residual, "Send", [ty], sp)
+                            pushResidualWantedWithChain(residual, "Send", [ty], sp, chain)
                         };
                         Ok(())
                     },
                     TyFresh(_) -> {
                         if (!hasGivenConstraint(ctx, given, "Send", [ty])) {
-                            pushResidualWanted(residual, "Send", [ty], sp)
+                            pushResidualWantedWithChain(residual, "Send", [ty], sp, chain)
                         };
                         Ok(())
                     },
-                    _ -> Err(typeErr(sp, "No instance of 'Send' for '" + typeToString(normalizeDiagTypeVars(ty)) + "'")),
+                    _ -> Err(typeErrNotes(sp, "No instance of 'Send' for '" + typeToString(normalizeDiagTypeVars(ty)) + "'", chainToNotes(chain), None)),
                 }
             },
         }
@@ -1083,12 +1141,13 @@ def dischargeSendList(
     given: List ConstraintSpec,
     residual: Cell (List WantedConstraint),
     visited: Map String Bool,
+    chain: List String,
     depth: Int
 ): Result Void String = match ts {
     Nil -> Ok(()),
     Cons(h, t) -> {
-        dischargeSendConstraint(ctx, h, sp, given, residual, visited, depth)?;
-        dischargeSendList(ctx, t, sp, given, residual, visited, depth)
+        dischargeSendConstraint(ctx, h, sp, given, residual, visited, chain, depth)?;
+        dischargeSendList(ctx, t, sp, given, residual, visited, chain, depth)
     },
 }
 
@@ -1100,13 +1159,14 @@ def dischargeAdtFieldsSend(
     given: List ConstraintSpec,
     residual: Cell (List WantedConstraint),
     visited: Map String Bool,
+    chain: List String,
     depth: Int
 ): Result Void String = match vs {
     Nil -> Ok(()),
     Cons(v, rest) -> {
         let instFields = applyExplicitSubstList(v.fieldTypes, sub);
-        dischargeSendList(ctx, instFields, sp, given, residual, visited, depth)?;
-        dischargeAdtFieldsSend(ctx, rest, sub, sp, given, residual, visited, depth)
+        dischargeSendList(ctx, instFields, sp, given, residual, visited, chain, depth)?;
+        dischargeAdtFieldsSend(ctx, rest, sub, sp, given, residual, visited, chain, depth)
     },
 }
 
@@ -1213,7 +1273,7 @@ def dischargeTryFromConstraint(
                 match findMatchedConceptInst(ctx, "std.result.From", zArgs) {
                     Some((instCs, instTargetTys, sub)) -> {
                         bindMatchedModesList(ctx.subst, applyExplicitSubstList(instTargetTys, sub), zArgs, sp)?;
-                        dischargeSubConstraints(ctx, instCs, sub, sp, given, residual, depth + 1)
+                        dischargeSubConstraints(ctx, instCs, sub, sp, given, residual, [formatConceptObligation("std.result.From", zArgs)], depth + 1)
                     },
                     None ->
                         if (hasFreshUnifNonModeVar(e1) || hasFreshUnifNonModeVar(e2)) {
@@ -1308,22 +1368,176 @@ def tryUniqueInstanceImprove(
     },
 }
 
+pub def fieldNotFoundHint(fieldName: String, declNames: List String): String = {
+    let availStr = "available fields: " + strJoin(declNames, ", ");
+    match findClosestName(fieldName, declNames) {
+        Some(best) -> "did you mean `" + best + "`? (" + availStr + ")",
+        None -> availStr,
+    }
+}
+
+pub def solvePendingFieldsStep(ctx: InferCtx): Result Bool String = match @ctx.pendingFields {
+    Nil -> Ok(false),
+    pfcs -> {
+        let remRev: Cell (List PendingFieldConstraint) = cell Nil;
+        let progressed = cell false;
+        tryForEach(pfcs, (pfc: PendingFieldConstraint) -> {
+            let resolvedBase = zonkType(ctx.subst, pfc.pfcBaseTy);
+            let (isCellProj, targetStructTy) =
+                if (isFreestandingMode()) match resolvedBase {
+                    TyComp(TyCon("Cell"), innerTy) -> (true, zonkType(ctx.subst, innerTy)),
+                    _ -> (pfc.pfcIsCellProj, resolvedBase),
+                } else (pfc.pfcIsCellProj, resolvedBase);
+            if (isTyError(targetStructTy)) {
+                unifyTypes(ctx.subst, pfc.pfcResTy, tyError(), pfc.pfcSpan)?;
+                progressed <- true;
+                Ok(())
+            } else match ctxDecomposeAdtType(ctx, targetStructTy) {
+                Some((adtName, typeArgs)) -> match ctxGetAdt(ctx, adtName) {
+                    None -> Err(typeErr(pfc.pfcSpan, "Unknown struct type '" + adtName + "'")),
+                    Some(ainfo) ->
+                        if (ainfo.isOpaque && modulePrefixOf(adtName) != pfc.pfcCurMod) {
+                            Err(typeErr(pfc.pfcSpan, "cannot access field '." + pfc.pfcField + "' of opaque type '" + prettySymbolName(adtName) + "' outside its defining module"))
+                        } else if (isCellProj && !ainfo.isCStruct) {
+                            Err(typeErr(pfc.pfcSpan, "Cell field projection '." + pfc.pfcField + "' requires an 'extern data' struct, got '" + adtName + "'"))
+                        } else if (listLen(ainfo.variants) != 1) {
+                            Err(typeErr(pfc.pfcSpan, "Dot field access '." + pfc.pfcField + "' requires a single-variant struct, got '" + adtName + "'"))
+                        } else match ainfo.variants {
+                            Cons(vinfo, _) -> match vinfo.fieldNames {
+                                None -> Err(typeErr(pfc.pfcSpan, "Type '" + adtName + "' is not a struct variant")),
+                                Some(declNames) -> match findStrIndex(declNames, pfc.pfcField) {
+                                    None -> Err(typeErrHint(pfc.pfcSpan, "struct `" + adtName + "` has no field `" + pfc.pfcField + "`", fieldNotFoundHint(pfc.pfcField, declNames))),
+                                    Some(idx) -> {
+                                        let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                                        let fty = zonkType(ctx.subst, applyExplicitSubst(unwrapOr(lookup(vinfo.fieldTypes, idx), TyVoid), sub));
+                                        let resTy = if (isCellProj) TyComp(TyCon("Cell"), fty) else fty;
+                                        unifyTypes(ctx.subst, pfc.pfcResTy, resTy, pfc.pfcSpan)?;
+                                        progressed <- true;
+                                        Ok(())
+                                    },
+                                },
+                            },
+                            Nil -> Err(typeErr(pfc.pfcSpan, "Empty ADT '" + adtName + "'")),
+                        },
+                },
+                None -> if (match targetStructTy { TyVar(_) -> true, TyFresh(_) -> true, _ -> false }) {
+                    remRev <- Cons(pfc, @remRev);
+                    Ok(())
+                } else {
+                    Err(typeErr(pfc.pfcSpan, "Cannot access field '." + pfc.pfcField + "' on non-struct type '" + typeToString(normalizeDiagTypeVars(targetStructTy)) + "'"))
+                },
+            }
+        })?;
+        ctx.pendingFields <- listRev(@remRev);
+        Ok(@progressed)
+    },
+}
+
+def dischargePendingFieldsFinal(ctx: InferCtx): Result Bool String = match @ctx.pendingFields {
+    Nil -> Ok(false),
+    pfcs -> {
+        let progressed = cell false;
+        let remRev: Cell (List PendingFieldConstraint) = cell Nil;
+        tryForEach(pfcs, (pfc: PendingFieldConstraint) -> {
+            let resolvedBase = zonkType(ctx.subst, pfc.pfcBaseTy);
+            if (isTyError(resolvedBase)) {
+                unifyTypes(ctx.subst, pfc.pfcResTy, tyError(), pfc.pfcSpan)?;
+                progressed <- true;
+                Ok(())
+            } else match ctxDecomposeAdtType(ctx, resolvedBase) {
+                Some(_) -> {
+                    remRev <- Cons(pfc, @remRev);
+                    progressed <- true;
+                    Ok(())
+                },
+                None -> if (match resolvedBase { TyVar(_) -> true, TyFresh(_) -> true, _ -> false }) {
+                    mapInsert(ctx.usedGlobalFieldInferFids, pfc.pfcSpan.fileId, true);
+                    let matchesRev: Cell (List (AdtInfo, VariantInfo, Int)) = cell Nil;
+                    let allFieldNamesRev: Cell (List String) = cell Nil;
+                    let k = cell 0;
+                    let adtCnt = ctxAdtCount(ctx);
+                    while (@k < adtCnt) {
+                        let anm = ctxAdtNameAt(ctx, @k);
+                        match ctxGetAdt(ctx, anm) {
+                            Some(ai) if (listLen(ai.variants) == 1 && !(ai.isOpaque && modulePrefixOf(ai.adtName) != pfc.pfcCurMod)) ->
+                                match ai.variants {
+                                    Cons(vi, _) -> match vi.fieldNames {
+                                        Some(fns) -> {
+                                            forEach(fns, fn0 -> allFieldNamesRev <- Cons(fn0, @allFieldNamesRev));
+                                            match findStrIndex(fns, pfc.pfcField) {
+                                                Some(idx) -> matchesRev <- Cons((ai, vi, idx), @matchesRev),
+                                                None -> (),
+                                            }
+                                        },
+                                        None -> (),
+                                    },
+                                    Nil -> (),
+                                },
+                            _ -> (),
+                        };
+                        k <- @k + 1
+                    };
+                    match @matchesRev {
+                        Cons((ai, vi, idx), Nil) -> {
+                            let fargs = listMap(ai.typeParams, tp -> if (isModeVarName(tp)) freshModeVar(ctx) else freshVar(ctx));
+                            let targetAdt = composeTypes(Cons(TyCon(ai.adtName), fargs));
+                            unifyTypes(ctx.subst, resolvedBase, targetAdt, pfc.pfcBaseSpan)?;
+                            let sub = buildPairMap(ai.typeParams, fargs);
+                            let fty = zonkType(ctx.subst, applyExplicitSubst(unwrapOr(lookup(vi.fieldTypes, idx), TyVoid), sub));
+                            unifyTypes(ctx.subst, pfc.pfcResTy, fty, pfc.pfcSpan)?;
+                            progressed <- true;
+                            Ok(())
+                        },
+                        Cons(_, Cons(_, _)) -> {
+                            let candNames = listMap(listRev(@matchesRev), item -> {
+                                let (ai, _, _) = item;
+                                prettySymbolName(ai.adtName)
+                            });
+                            Err(typeErrHint(
+                                pfc.pfcSpan,
+                                "Cannot infer struct type for field '." + pfc.pfcField + "'; add a type annotation",
+                                "multiple structs have field `" + pfc.pfcField + "`: " + strJoin(candNames, ", ")
+                            ))
+                        },
+                        Nil -> {
+                            let hint = match findClosestName(pfc.pfcField, @allFieldNamesRev) {
+                                Some(best) -> "did you mean `." + best + "`? (no visible struct has field `" + pfc.pfcField + "`)",
+                                None -> "no visible struct has field `" + pfc.pfcField + "`",
+                            };
+                            Err(typeErrHint(
+                                pfc.pfcSpan,
+                                "Cannot infer struct type for field '." + pfc.pfcField + "'; add a type annotation",
+                                hint
+                            ))
+                        },
+                    }
+                } else {
+                    Err(typeErr(pfc.pfcSpan, "Cannot access field '." + pfc.pfcField + "' on non-struct type '" + typeToString(normalizeDiagTypeVars(resolvedBase)) + "'"))
+                },
+            }
+        })?;
+        ctx.pendingFields <- listRev(@remRev);
+        Ok(@progressed)
+    },
+}
+
 def dischargeWantedUntilStable(
     ctx: InferCtx,
     ws: List WantedConstraint,
     given: List ConstraintSpec
 ): Result (List WantedConstraint) String = {
     let cur = cell ws;
-    let maxRounds = listLen(ws) * 2 + 64;
+    let maxRounds = listLen(ws) * 2 + listLen(@ctx.pendingFields) * 2 + 64;
     let round = cell 0;
     let keepGoing = cell true;
     while (@keepGoing && @round < maxRounds) {
         let prevLen = listLen(@cur);
         let prevSubLen = substLen(ctx.subst);
+        let didField = solvePendingFieldsStep(ctx)?;
         let next = dischargeWantedPass(ctx, @cur, given)?;
         cur <- next;
         round <- @round + 1;
-        keepGoing <- listLen(next) != prevLen || substLen(ctx.subst) != prevSubLen
+        keepGoing <- didField || listLen(next) != prevLen || substLen(ctx.subst) != prevSubLen
     };
     if (@keepGoing) {
         let sp = match @cur { Cons(w, _) -> w.wcSpan, Nil -> emptySpan() };
@@ -1462,8 +1676,23 @@ pub def dischargeWantedFixedPointCore(
     let r3 = if (@defaultedAny) dischargeWantedUntilStable(ctx, r2Final, given)?
         else r2Final;
     let defaultedTryFrom = dischargeTryFromIdentityDefaults(ctx, r3, liveFtvs, allowTryFromDefault)?;
-    if (defaultedTryFrom) dischargeWantedUntilStable(ctx, r3, given)
-    else Ok(r3)
+    let r4 = if (defaultedTryFrom) dischargeWantedUntilStable(ctx, r3, given)?
+        else r3;
+    if (allowTryFromDefault && match @ctx.pendingFields { Nil -> false, Cons(_, _) -> true }) {
+        let fRound = cell 0;
+        let fLoop = cell true;
+        let curR = cell r4;
+        while (@fLoop && @fRound < 16 && match @ctx.pendingFields { Nil -> false, Cons(_, _) -> true }) {
+            fRound <- @fRound + 1;
+            let didResolve = dischargePendingFieldsFinal(ctx)?;
+            if (didResolve) {
+                curR <- dischargeWantedUntilStable(ctx, @curR, given)?
+            } else {
+                fLoop <- false
+            }
+        };
+        Ok(@curR)
+    } else Ok(r4)
 }
 
 pub def dischargeWantedFixedPoint(
@@ -1492,6 +1721,12 @@ pub def generalizeTypeWithTryDefault(
     // constraints (`Send`, `SendIf`, `NoScoped`) decompose across tuples/fields and do NOT tie
     // unrelated local parameters to outer variables (e.g. `NoScoped (x, y)` must keep `y` polymorphic).
     let outerNonModeFtvs = cell envFtvs;
+    forEach(@ctx.pendingFields, (pfc: PendingFieldConstraint) -> {
+        let pfvs = collectFtvsInTypeList([zonkType(ctx.subst, pfc.pfcBaseTy), zonkType(ctx.subst, pfc.pfcResTy)]);
+        forEach(pfvs, fv -> if (!isModeVarName(fv) && !listContainsStr(@outerNonModeFtvs, fv)) {
+            outerNonModeFtvs <- Cons(fv, @outerNonModeFtvs)
+        })
+    });
     let grewOuterNm = cell true;
     while (@grewOuterNm) {
         grewOuterNm <- false;
@@ -1577,7 +1812,7 @@ pub def generalizeTypeWithTryDefault(
                     localCs <- addUniqueConstraint(@localCs, ConstraintSpec { conceptName: rw.wcConcept, typeArgs: zArgs });
                     Ok(())
                 } else if (anyVarInList(fvs, reachableOuterFtvs)) {
-                    outerWantedRev <- Cons(WantedConstraint { wcConcept: rw.wcConcept, wcArgs: zArgs, wcSpan: rw.wcSpan }, @outerWantedRev);
+                    outerWantedRev <- Cons(WantedConstraint { wcConcept: rw.wcConcept, wcArgs: zArgs, wcSpan: rw.wcSpan, wcChain: rw.wcChain }, @outerWantedRev);
                     Ok(())
                 } else if (rw.wcConcept == "NoScoped") {
                     Ok(())
@@ -2943,7 +3178,7 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                 supers -> {
                     let paramSub = buildPairMap(cinfo.typeParams, instInfo.targetTypes);
                     let supRes: Cell (List WantedConstraint) = cell Nil;
-                    dischargeSubConstraints(ctx, supers, paramSub, sp, instInfo.constraints, supRes, 0)?;
+                    dischargeSubConstraints(ctx, supers, paramSub, sp, instInfo.constraints, supRes, [formatConceptObligation(instInfo.conceptName, instInfo.targetTypes)], 0)?;
                     match @supRes {
                         Cons(unmet, _) -> returnPatErr(sp, "Instance '" + prettySymbolName(instInfo.conceptName) + "' is missing superclass instance '" + prettySymbolName(unmet.wcConcept) + "' for (" + joinTypeListStr(unmet.wcArgs) + ")"),
                         Nil -> Ok(()),

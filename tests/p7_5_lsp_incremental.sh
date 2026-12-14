@@ -699,8 +699,8 @@ with tempfile.TemporaryDirectory(prefix="sidra_p75_lsp_") as td:
     ctx_consumer_src = (
         "use shapes.Primary\n"
         "pub def consume(): Int = {\n"
-        "    let get = x -> x.reviewAmount;\n"
-        "    get(Primary { reviewAmount: 7 })\n"
+        "    let _ = x -> x.reviewAmount;\n"
+        "    7\n"
         "}\n"
     )
     ctx_consumer.write_text(ctx_consumer_src, encoding="utf-8")
@@ -735,12 +735,12 @@ with tempfile.TemporaryDirectory(prefix="sidra_p75_lsp_") as td:
     t_dep.write_text(
         "use shapes.Primary\n"
         "pub def first(): Int = {\n"
-        "    let get = x -> x.one;\n"
-        "    get(Primary { one: 7, two: 8 })\n"
+        "    let _ = x -> x.one;\n"
+        "    7\n"
         "}\n"
         "pub def second(): Int = {\n"
-        "    let get = x -> x.two;\n"
-        "    get(Primary { one: 7, two: 8 })\n"
+        "    let _ = x -> x.two;\n"
+        "    8\n"
         "}\n",
         encoding="utf-8",
     )

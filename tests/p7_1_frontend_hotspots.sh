@@ -175,7 +175,7 @@ def main(): Void =
         ()
     })
 EOF
-assert_check_fails "p7_1_neg_scoped_nested_spawn" "$TMP_DIR/neg_scoped_spawn.sdr" "No instance of 'Send' for non-thread-safe type 'ScopedPtr'"
+assert_check_fails "p7_1_neg_scoped_nested_spawn" "$TMP_DIR/neg_scoped_spawn.sdr" "cannot pass scoped closure (captures ScopedPtr)"
 
 cat > "$TMP_DIR/neg_late_scoped_unify.sdr" << 'EOF'
 use std.conc.{spawn, await}

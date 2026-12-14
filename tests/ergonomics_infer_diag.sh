@@ -1,0 +1,570 @@
+#!/bin/sh
+# Comprehensive regression & diagnostic snapshot suite for:
+# 1. Bidirectional type inference (ExAbs, ExApply, Int32/Float32) & deferred .field solving
+# 2. Syntax unification (trailing `;`, record shorthand & `..base`, optional `if`/`while`/guard parens + fmt)
+# 3. Wildcard import conflict diagnostics (`use a.*; use b.*`)
+# 4. CLI `sidra build file.sdr` inside a project directory
+# 5. Monomorphization recursion depth guard for polymorphic recursion
+# 6. Diagnostics: secondary Span provenance (`note:`), Levenshtein "did you mean", Concept derivation chains
+
+set -eu
+
+SIDRA_BIN="${SIDRA_BIN:-build/sidra2}"
+SIDRA_RUNTIME="${SIDRA_RUNTIME:-build/libsidra_runtime.a}"
+PYTHON="${PYTHON:-python3}"
+
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) EXE_EXT=".exe" ;;
+    *) EXE_EXT="" ;;
+esac
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_erg_infer_diag.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Make absolute paths so subshells `cd`ing into temp project dirs still find SIDRA_BIN / SIDRA_RUNTIME
+ABS_SIDRA="$("$PYTHON" -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$SIDRA_BIN")"
+ABS_RT="$("$PYTHON" -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$SIDRA_RUNTIME")"
+
+export SIDRA_NO_COLOR=1
+export SIDRA_HOME="$TMP_DIR/sidra_home"
+export SIDRA_CACHE_DIR="$TMP_DIR/sidra_cache"
+mkdir -p "$SIDRA_HOME" "$SIDRA_CACHE_DIR"
+
+assert_eq() {
+    label="$1"
+    expected="$2"
+    actual="$3"
+    if [ "$expected" != "$actual" ]; then
+        echo "FAIL [$label]: expected '$expected', got '$actual'" >&2
+        exit 1
+    fi
+    echo "PASS [$label]: $actual"
+}
+
+assert_diag() {
+    label="$1"
+    file="$2"
+    shift 2
+    set +e
+    out="$("$ABS_SIDRA" check --no-cache --no-project "$file" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        echo "FAIL [$label]: expected non-zero exit from sidra check, got rc=0" >&2
+        exit 1
+    fi
+    for needle in "$@"; do
+        if ! printf '%s\n' "$out" | grep -Fq -- "$needle"; then
+            echo "FAIL [$label]: expected diagnostic containing:" >&2
+            echo "  $needle" >&2
+            echo "actual output:" >&2
+            printf '%s\n' "$out" >&2
+            exit 1
+        fi
+    done
+    echo "PASS [$label]: diagnostic snapshot matched"
+}
+
+# =========================================================================
+# 1. Bidirectional Type Inference & Deferred `.field` Solving
+# =========================================================================
+cat > "$TMP_DIR/bidir_and_fields.sdr" << 'EOF'
+use std.list.listMap
+use std.control.foldl
+use std.str.{intToStr, i32ToStr, strJoin}
+
+data Inner { val: Int }
+data User { name: String, age: Int, inner: Inner }
+data Org { name: String, age: Int, inner: Inner }
+
+def applyTo(f: a -> b, x: a): b = f(x)
+def id(x: a): a = x
+def (Eq a) => same(x: a, y: a): Bool = x == y
+
+def testBidirAndFields(): String = {
+    let users = [
+        User { name: "ada", age: 30, inner: Inner { val: 10 } },
+        User { name: "lin", age: 25, inner: Inner { val: 20 } },
+    ];
+    // Lambda parameter inference + deferred .field with ambiguous `.name` / `.age` across User & Org
+    let names = listMap(users, u -> u.name);
+    let totalAge = foldl(users, 0, (acc, u) -> acc + u.age);
+    // Lambda-first two-wave inference
+    let firstOrgName = applyTo(o -> o.name, Org { name: "acme", age: 5, inner: Inner { val: 1 } });
+    // Chained deferred field access (`it.inner.val`)
+    let innerSum = foldl(listMap(users, it -> it.inner.val), 0, (a, b) -> a + b);
+    // Deferred local lambda unified at call site (despite Org also having `.name`)
+    let getName = x -> x.name;
+    let picked = getName(User { name: "kai", age: 1, inner: Inner { val: 0 } });
+
+    // Int32 / Float32 bidirectional propagation across match, list, polymorphic calls, nested arith, if
+    let x32: Int32 = 10i32;
+    let m1 = match true { true -> x32, false -> 0 };
+    let m2 = match false { true -> 0, false -> x32 };
+    let l1 = [x32, 2, 3];
+    let l2 = [1, 2, x32];
+    let poly32: Int32 = id(42);
+    let eq32 = same(x32, 10) && same(10, x32);
+    let nested32 = (1 + 2) + x32;
+    let negNested32 = -(1 + 2) + x32;
+    let if32 = if (false) 1 + 2 else x32;
+
+    let f32: Float32 = 1.5f32;
+    let mf1 = match true { true -> f32, false -> 2.5 };
+    let mf2 = match false { true -> 2.5, false -> f32 };
+    let lf = [2.5, f32];
+    let nestedF32 = (1.0 + 2.0) + f32;
+    let fOk = mf1 == 1.5f32 && mf2 == 1.5f32 && nestedF32 == 4.5f32 && match lf { Cons(h, _) -> h == 2.5f32, Nil -> false };
+
+    let listSum32 = foldl(l1, 0i32, (a, b) -> a + b) + foldl(l2, 0i32, (a, b) -> a + b);
+    strJoin(names, ",")
+        + "|" + intToStr(totalAge)
+        + "|" + firstOrgName
+        + "|" + intToStr(innerSum)
+        + "|" + picked
+        + "|" + i32ToStr(m1 + m2 + poly32 + nested32 + negNested32 + if32 + listSum32)
+        + "|" + (if (eq32 && fOk) "ok" else "bad")
+}
+
+def main(): Void = printLn(testBidirAndFields())
+EOF
+
+"$ABS_SIDRA" check --no-cache --no-project "$TMP_DIR/bidir_and_fields.sdr"
+"$ABS_SIDRA" --no-project --runtime "$ABS_RT" -O2 "$TMP_DIR/bidir_and_fields.sdr" -o "$TMP_DIR/bidir_and_fields$EXE_EXT"
+assert_eq "bidir_and_fields_native" "ada,lin|55|acme|30|kai|120|ok" "$("$TMP_DIR/bidir_and_fields$EXE_EXT")"
+
+# =========================================================================
+# 2. Syntax Unification: Trailing `;`, Record Shorthand & `..base`, Optional Parens, Formatter
+# =========================================================================
+cat > "$TMP_DIR/syntax_ergonomics.sdr" << 'EOF'
+use std.str.intToStr
+use std.control.any
+
+data Pt { x: Int, y: Int }
+data Pt3 { x: Int, y: Int, z: Int }
+data Box1 { v: Int }
+data Flag { On, Off }
+
+def sideVoid(c: Cell Int): Void = {
+    c <- @c + 1;
+}
+
+def letTrailingSemi(): Void = {
+    let tmp = 123;
+}
+
+def bump(n: Int): Int = n + 1
+
+def testSyntax(): String = {
+    let c = cell 0;
+    sideVoid(c);
+    letTrailingSemi();
+
+    // Record shorthand & `..base` anywhere
+    let x = 10;
+    let y = 20;
+    let p1 = Pt { x, y };
+    let p2 = Pt { x: 99, ..p1 };
+    let p3 = Pt { y, ..p2 };
+    let p4 = Pt { ..p1, x };
+    let base3 = Pt3 { x: 1, y: 2, z: 3 };
+    let mid3 = Pt3 { x: 7, ..base3, z: 9 };
+    let v = 42;
+    let b1 = Box1 { v };
+
+    // Optional parens for `if` / `while` / `match` guard + backward compat
+    let a = if p2.x > 50 {
+        1
+    } else if p2.x == 50 {
+        2
+    } else {
+        3
+    };
+    let b = if (a == 1 || a == 2) && p1.y == 20 { 10 } else { 0 };
+    let d = if (a + b) - 11 == 0 { 5 } else { 0 };
+    let compat1 = if (a == 1) -1 else 1;
+    let compat2 = if (a == 1) (10 + 5) else 0;
+    let compat3 = if (a == 1) @c else 0;
+
+    let i = cell 0;
+    let sum = cell 0;
+    while @i < 4 {
+        sum <- @sum + @i;
+        i <- @i + 1;
+    };
+    let j = cell 0;
+    while (@j < 2) && true {
+        j <- @j + 1;
+    };
+
+    // Disambiguate `Upper { lower }` inside paren-less `if`/`for` headers
+    let flagRes = match On {
+        On -> if true { v } else { 0 },
+        Off -> 0,
+    };
+    let forRes = cell 0;
+    for _ in Nil { forRes <- v };
+
+    // Pattern guards without parens (including lambda inside guard call)
+    let xs = [1, 2, 3];
+    let g1 = match Some(2) {
+        Some(n) if any(xs, k -> k == n) -> n * 10,
+        Some(n) if n > 0 -> n,
+        Some(n) if (n < 0) -> -n,
+        _ -> 0,
+    };
+    let g2 = match Some(true) {
+        Some(fl) if fl -> 7,
+        _ -> 0,
+    };
+
+    // Unparenthesized `if` with function call and binary `-` (also formatter test target)
+    let fTest = if bump(2) - 1 == 2 { 1 } else { 0 };
+
+    intToStr(@c)
+        + "|" + intToStr(p2.x + p2.y + p3.x + p3.y + p4.x + p4.y)
+        + "|" + intToStr(mid3.x + mid3.y + mid3.z + b1.v)
+        + "|" + intToStr(a + b + d + compat1 + compat2 + compat3)
+        + "|" + intToStr(@sum + @j + flagRes + @forRes + g1 + g2 + fTest)
+}
+
+def main(): Void = printLn(testSyntax())
+EOF
+
+"$ABS_SIDRA" check --no-cache --no-project "$TMP_DIR/syntax_ergonomics.sdr"
+"$ABS_SIDRA" --no-project --runtime "$ABS_RT" -O2 "$TMP_DIR/syntax_ergonomics.sdr" -o "$TMP_DIR/syntax_ergonomics$EXE_EXT"
+assert_eq "syntax_ergonomics_native" "1|268|60|31|78" "$("$TMP_DIR/syntax_ergonomics$EXE_EXT")"
+
+# Verify `sidra fmt --stdout` preserves binary `-` after paren-less `if f(x) - 1`
+FMT_OUT="$("$ABS_SIDRA" fmt --stdout "$TMP_DIR/syntax_ergonomics.sdr")"
+if ! printf '%s\n' "$FMT_OUT" | grep -Fq "if bump(2) - 1 == 2 {"; then
+    echo "FAIL [fmt_parenless_if_minus]: formatter corrupted binary minus in paren-less if:" >&2
+    printf '%s\n' "$FMT_OUT" | grep "bump(2)" >&2
+    exit 1
+fi
+echo "PASS [fmt_parenless_if_minus]: formatter preserved binary minus"
+
+# Negative: trailing semicolon on non-Void expression returns clear diagnostic note (never silently returns value)
+cat > "$TMP_DIR/neg_trailing_semi.sdr" << 'EOF'
+def add(a: Int, b: Int): Int = {
+    a + b;
+}
+def main(): Void = ()
+EOF
+assert_diag "neg_trailing_semi_nonvoid" "$TMP_DIR/neg_trailing_semi.sdr" \
+    "error[type]:" \
+    "expected \`Void\`" \
+    "note: trailing \`;\` turns this expression into a statement returning \`Void\`; remove \`;\` to return its value"
+
+# Negative: multiple `..base` spreads in one record update
+cat > "$TMP_DIR/neg_multi_spread.sdr" << 'EOF'
+data Pt { x: Int, y: Int }
+def main(): Void = {
+    let p = Pt { x: 1, y: 2 };
+    let _ = Pt { ..p, x: 3, ..p };
+    ()
+}
+EOF
+assert_diag "neg_multi_spread" "$TMP_DIR/neg_multi_spread.sdr" \
+    "error[syntax]: multiple '..base' expressions in record update"
+
+# =========================================================================
+# 3. Wildcard Import Conflict Diagnostics (`use a.*; use b.*`)
+# =========================================================================
+WILD_DIR="$TMP_DIR/wild_test"
+mkdir -p "$WILD_DIR"
+cat > "$WILD_DIR/shared.sdr" << 'EOF'
+pub def sameSym(): Int = 100
+EOF
+cat > "$WILD_DIR/a.sdr" << 'EOF'
+pub use shared.sameSym
+pub def dup(): Int = 1
+pub def onlyA(): Int = 10
+EOF
+cat > "$WILD_DIR/b.sdr" << 'EOF'
+pub use shared.sameSym
+pub def dup(): Int = 2
+pub def onlyB(): Int = 20
+EOF
+
+# 3a: Conflicting `use a.*; use b.*` must fail with primary + secondary span + hint
+cat > "$WILD_DIR/conflict.sdr" << 'EOF'
+use a.*
+use b.*
+def main(): Int = onlyA() + onlyB()
+EOF
+set +e
+WILD_OUT="$("$ABS_SIDRA" check --no-cache --src-root "$WILD_DIR" "$WILD_DIR/conflict.sdr" 2>&1)"
+WILD_RC=$?
+set -e
+if [ "$WILD_RC" -eq 0 ] \
+    || ! printf '%s\n' "$WILD_OUT" | grep -Fq "error[import]: ambiguous wildcard import for \`dup\`: imported from both \`a\` and \`b\`" \
+    || ! printf '%s\n' "$WILD_OUT" | grep -Fq "note: first wildcard import of \`dup\` from \`a\`" \
+    || ! printf '%s\n' "$WILD_OUT" | grep -Fq "hint: disambiguate with an explicit import"; then
+    echo "FAIL [wildcard_conflict]: unexpected output rc=$WILD_RC:" >&2
+    printf '%s\n' "$WILD_OUT" >&2
+    exit 1
+fi
+echo "PASS [wildcard_conflict]: diagnostic snapshot matched"
+
+# 3b: Explicit import before or after `use b.*` disambiguates and takes precedence
+cat > "$WILD_DIR/disambig_explicit.sdr" << 'EOF'
+use std.str.intToStr
+use a.dup
+use a.*
+use b.*
+def main(): Void = printLn(intToStr(dup() + onlyA() + onlyB() + sameSym()))
+EOF
+"$ABS_SIDRA" check --no-cache --src-root "$WILD_DIR" "$WILD_DIR/disambig_explicit.sdr"
+"$ABS_SIDRA" --src-root "$WILD_DIR" --runtime "$ABS_RT" -O2 "$WILD_DIR/disambig_explicit.sdr" -o "$WILD_DIR/disambig_explicit$EXE_EXT"
+assert_eq "wildcard_disambig_explicit" "131" "$("$WILD_DIR/disambig_explicit$EXE_EXT")"
+
+# 3c: Local definition shadows and disambiguates
+cat > "$WILD_DIR/disambig_local.sdr" << 'EOF'
+use std.str.intToStr
+use a.*
+use b.*
+def dup(): Int = 7
+def main(): Void = printLn(intToStr(dup() + onlyA() + onlyB()))
+EOF
+"$ABS_SIDRA" check --no-cache --src-root "$WILD_DIR" "$WILD_DIR/disambig_local.sdr"
+"$ABS_SIDRA" --src-root "$WILD_DIR" --runtime "$ABS_RT" -O2 "$WILD_DIR/disambig_local.sdr" -o "$WILD_DIR/disambig_local$EXE_EXT"
+assert_eq "wildcard_disambig_local" "37" "$("$WILD_DIR/disambig_local$EXE_EXT")"
+
+# =========================================================================
+# 4. CLI `sidra build file.sdr` inside a project directory
+# =========================================================================
+CLI_PROJ="$TMP_DIR/cli_build_proj"
+mkdir -p "$CLI_PROJ/src"
+cat > "$CLI_PROJ/sidra.toml" << 'EOF'
+name = "cli_build_proj"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$CLI_PROJ/src/main.sdr" << 'EOF'
+def main(): Void = printLn("FROM_PROJECT")
+EOF
+cat > "$CLI_PROJ/standalone.sdr" << 'EOF'
+def main(): Void = printLn("FROM_STANDALONE")
+EOF
+
+(cd "$CLI_PROJ" && "$ABS_SIDRA" build standalone.sdr --runtime "$ABS_RT" -o "$TMP_DIR/out_standalone$EXE_EXT")
+assert_eq "cli_build_file_in_project" "FROM_STANDALONE" "$("$TMP_DIR/out_standalone$EXE_EXT")"
+
+(cd "$CLI_PROJ" && "$ABS_SIDRA" build --runtime "$ABS_RT" -o "$TMP_DIR/out_project$EXE_EXT")
+assert_eq "cli_build_project_default" "FROM_PROJECT" "$("$TMP_DIR/out_project$EXE_EXT")"
+
+set +e
+EXTRA_OUT="$(cd "$CLI_PROJ" && "$ABS_SIDRA" build standalone.sdr extra.sdr 2>&1)"
+EXTRA_RC=$?
+set -e
+if [ "$EXTRA_RC" -eq 0 ] || ! printf '%s\n' "$EXTRA_OUT" | grep -Fq "unexpected argument to 'sidra build'"; then
+    echo "FAIL [cli_build_extra_arg]: expected error for extra arg, rc=$EXTRA_RC out=$EXTRA_OUT" >&2
+    exit 1
+fi
+echo "PASS [cli_build_extra_arg]: rejected extra positional argument"
+
+# =========================================================================
+# 5. Monomorphization Recursion Depth Guard (Direct & Mutual Polymorphic Recursion)
+# =========================================================================
+cat > "$TMP_DIR/poly_rec_direct.sdr" << 'EOF'
+def (Eq a) => dive(n: Int, x: a): Int =
+    if (n <= 0) 0 else 1 + dive(n - 1, Some(x))
+
+def main(): Void = {
+    let _ = dive(2, 1);
+    ()
+}
+EOF
+set +e
+MONO_DIR_OUT="$("$ABS_SIDRA" --no-project -e "$TMP_DIR/poly_rec_direct.sdr" 2>&1)"
+MONO_DIR_RC=$?
+set -e
+if [ "$MONO_DIR_RC" -eq 0 ] \
+    || ! printf '%s\n' "$MONO_DIR_OUT" | grep -Fq "error[monomorphize]: monomorphization recursion limit (128) exceeded for \`dive\`" \
+    || ! printf '%s\n' "$MONO_DIR_OUT" | grep -Fq "polymorphic recursion produced unbounded type instantiations"; then
+    echo "FAIL [mono_poly_rec_direct]: expected monomorphize depth error, rc=$MONO_DIR_RC out=$MONO_DIR_OUT" >&2
+    exit 1
+fi
+echo "PASS [mono_poly_rec_direct]: caught direct polymorphic recursion cleanly without hang"
+
+cat > "$TMP_DIR/poly_rec_mutual.sdr" << 'EOF'
+def (Eq a) => ping(n: Int, x: a): Int =
+    if (n <= 0) 0 else 1 + pong(n - 1, Some(x))
+
+def (Eq a) => pong(n: Int, x: a): Int =
+    if (n <= 0) 0 else 1 + ping(n - 1, Some(x))
+
+def main(): Void = {
+    let _ = ping(2, 1);
+    ()
+}
+EOF
+set +e
+MONO_OUT="$("$ABS_SIDRA" --no-project -e "$TMP_DIR/poly_rec_mutual.sdr" 2>&1)"
+MONO_RC=$?
+set -e
+if [ "$MONO_RC" -eq 0 ] \
+    || ! printf '%s\n' "$MONO_OUT" | grep -Fq "error[monomorphize]: monomorphization recursion limit (128) exceeded for \`ping\`" \
+    || ! printf '%s\n' "$MONO_OUT" | grep -Fq "polymorphic recursion produced unbounded type instantiations"; then
+    echo "FAIL [mono_poly_rec_mutual]: expected monomorphize depth error, rc=$MONO_RC out=$MONO_OUT" >&2
+    exit 1
+fi
+echo "PASS [mono_poly_rec_mutual]: caught mutual polymorphic recursion cleanly without hang"
+
+# =========================================================================
+# 6. Diagnostic Snapshot Tests: Secondary Spans, Levenshtein, Concept Chains
+# =========================================================================
+
+# 6a. Secondary span provenance on return annotation mismatch
+cat > "$TMP_DIR/diag_ret_origin.sdr" << 'EOF'
+def compute(): Int = {
+    let x = 1;
+    "oops"
+}
+def main(): Void = ()
+EOF
+assert_diag "diag_ret_origin" "$TMP_DIR/diag_ret_origin.sdr" \
+    "error[type]: \`\"oops\"\` has type \`String\`, expected \`Int\`" \
+    "note: expected \`Int\` because of return type annotation (" \
+    "line 1: def compute(): Int = {"
+
+# 6b. Secondary span provenance on `if` branch mismatch
+cat > "$TMP_DIR/diag_if_origin.sdr" << 'EOF'
+def pick(c: Bool): Int = {
+    let v = if (c) {
+        42
+    } else {
+        "nope"
+    };
+    v
+}
+def main(): Void = ()
+EOF
+assert_diag "diag_if_origin" "$TMP_DIR/diag_if_origin.sdr" \
+    "error[type]:" \
+    "note: \`if\` branches must have compatible types; \`then\` branch has type \`Int\` ("
+
+# 6c. Secondary span provenance on `match` arm mismatch
+cat > "$TMP_DIR/diag_match_origin.sdr" << 'EOF'
+def pick(x: Int): Int = match x {
+    0 -> 1,
+    _ -> "bad",
+}
+def main(): Void = ()
+EOF
+assert_diag "diag_match_origin" "$TMP_DIR/diag_match_origin.sdr" \
+    "error[type]:" \
+    "note: \`match\` arms must have compatible types; first arm has type \`Int\` ("
+
+# 6d. Secondary span provenance on list element mismatch
+cat > "$TMP_DIR/diag_list_origin.sdr" << 'EOF'
+def badList(): Void = {
+    let _ = [1, "bad"];
+    ()
+}
+def main(): Void = ()
+EOF
+assert_diag "diag_list_origin" "$TMP_DIR/diag_list_origin.sdr" \
+    "error[type]:" \
+    "note: list elements must have the same type; first element has type \`Int\` ("
+
+# 6e. Secondary span provenance on call argument mismatch
+cat > "$TMP_DIR/diag_call_origin.sdr" << 'EOF'
+def takesInt(n: Int): Int = n + 1
+def main(): Void = {
+    let _ = takesInt("wrong");
+    ()
+}
+EOF
+assert_diag "diag_call_origin" "$TMP_DIR/diag_call_origin.sdr" \
+    "error[type]: \`\"wrong\"\` has type \`String\`, expected \`Int\`" \
+    "note: argument 1 in call to \`takesInt\` ("
+
+# 6f. Levenshtein fuzzy suggestion for unbound local variable
+cat > "$TMP_DIR/diag_typo_local.sdr" << 'EOF'
+def main(): Void = {
+    let totalCount = 10;
+    let _ = totalCoumt + 1;
+    ()
+}
+EOF
+assert_diag "diag_typo_local" "$TMP_DIR/diag_typo_local.sdr" \
+    "error[type]: undefined name \`totalCoumt\`" \
+    "hint: did you mean \`totalCount\`?"
+
+# 6g. Levenshtein fuzzy suggestion for unbound top-level function & prelude
+cat > "$TMP_DIR/diag_typo_fn.sdr" << 'EOF'
+def computeTotal(x: Int): Int = x + 1
+def main(): Void = {
+    let _ = computeTotl(1);
+    ()
+}
+EOF
+assert_diag "diag_typo_fn" "$TMP_DIR/diag_typo_fn.sdr" \
+    "error[type]: undefined name \`computeTotl\`" \
+    "hint: did you mean \`computeTotal\`?"
+
+cat > "$TMP_DIR/diag_typo_prelude.sdr" << 'EOF'
+def main(): Void = {
+    let _ = strln("hi");
+    ()
+}
+EOF
+assert_diag "diag_typo_prelude" "$TMP_DIR/diag_typo_prelude.sdr" \
+    "error[type]: undefined name \`strln\`" \
+    "hint: did you mean \`strLen\`?"
+
+# 6h. Levenshtein fuzzy suggestion for unknown record field (.field, literal, update, pattern)
+cat > "$TMP_DIR/diag_typo_field_dot.sdr" << 'EOF'
+data Profile { userName: String, userAge: Int }
+def get(p: Profile): String = p.usrName
+def main(): Void = ()
+EOF
+assert_diag "diag_typo_field_dot" "$TMP_DIR/diag_typo_field_dot.sdr" \
+    "has no field \`usrName\`" \
+    "hint: did you mean \`userName\`?"
+
+cat > "$TMP_DIR/diag_typo_field_init.sdr" << 'EOF'
+data Profile { userName: String, userAge: Int }
+def mk(): Profile = Profile { usrName: "a", userAge: 1 }
+def main(): Void = ()
+EOF
+assert_diag "diag_typo_field_init" "$TMP_DIR/diag_typo_field_init.sdr" \
+    "has no field 'usrName'" \
+    "hint: did you mean \`userName\`?"
+
+cat > "$TMP_DIR/diag_typo_field_update.sdr" << 'EOF'
+data Profile { userName: String, userAge: Int }
+def upd(p: Profile): Profile = Profile { usrName: "b", ..p }
+def main(): Void = ()
+EOF
+assert_diag "diag_typo_field_update" "$TMP_DIR/diag_typo_field_update.sdr" \
+    "has no field 'usrName'" \
+    "hint: did you mean \`userName\`?"
+
+# 6i. Concept derivation chain (`Eq (List (Option NoEq))` -> `Eq (Option NoEq)` -> `Eq NoEq`)
+cat > "$TMP_DIR/diag_concept_chain.sdr" << 'EOF'
+use std.list.listLen
+use std.option.Option
+data NoEq { x: Int }
+def sameLists(a: List (Option NoEq), b: List (Option NoEq)): Bool = a == b
+def main(): Void = ()
+EOF
+assert_diag "diag_concept_chain" "$TMP_DIR/diag_concept_chain.sdr" \
+    "No instance of 'Eq' for (NoEq)" \
+    "note: required for \`Eq (std.option.Option NoEq)\`" \
+    "note: required for \`Eq (List (std.option.Option NoEq))\`" \
+    "hint: consider adding \`: Eq\` to \`data NoEq\`"
+
+# 6j. Send derivation chain (`Send (List (Cell Int))` -> `Cell Int`)
+cat > "$TMP_DIR/diag_send_chain.sdr" << 'EOF'
+def (Send a) => sendOnly(x: a): Void = ()
+def bad(xs: List (Cell Int)): Void = sendOnly(xs)
+def main(): Void = ()
+EOF
+assert_diag "diag_send_chain" "$TMP_DIR/diag_send_chain.sdr" \
+    "No instance of 'Send' for mutable container 'Cell (Int)'" \
+    "note: required for \`Send (List (Cell Int))\`"
+
+echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"

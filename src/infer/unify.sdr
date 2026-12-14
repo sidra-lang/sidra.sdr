@@ -30,7 +30,7 @@ use ast.{
 }
 use sym.{SymTable, symTableNew, symIntern, symLookupOrNeg, symResolve}
 use parser.parseTypeSchemeFromStr
-use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanWarnHint, diagSpanTerm, diagGetFile, diagIsBuiltinFile, diagEmitWarn}
+use diag.{DiagNote, formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanDiagNotes, formatSpanDiagNoNearNotes, formatSpanWarnHint, diagSpanTerm, diagGetFile, diagIsBuiltinFile, diagEmitWarn}
 pub use diag.{canonicalUnifyPath, cachedPkgPrefix}
 
 pub data VariantInfo {
@@ -74,7 +74,27 @@ pub data InstanceInfo {
 }
 
 pub data WantedConstraint {
-    WantedConstraint { wcConcept: String, wcArgs: List Type, wcSpan: Span },
+    WantedConstraint { wcConcept: String, wcArgs: List Type, wcSpan: Span, wcChain: List String },
+}
+
+pub def mkWanted(cname: String, args: List Type, sp: Span): WantedConstraint =
+    WantedConstraint { wcConcept: cname, wcArgs: args, wcSpan: sp, wcChain: Nil }
+
+pub data PendingFieldConstraint {
+    PendingFieldConstraint {
+        pfcBaseTy: Type,
+        pfcField: String,
+        pfcResTy: Type,
+        pfcSpan: Span,
+        pfcBaseSpan: Span,
+        pfcCurMod: String,
+        pfcIsCellProj: Bool,
+    },
+}
+
+pub data ExpectedOrigin {
+    EoNone,
+    EoAt(Span, String),
 }
 
 pub data InferOutput {
@@ -681,6 +701,7 @@ pub data InferCtx {
     kindSubst: Map String Kind,
     mutTyConKinds: Map String Kind,
     wanted: Cell (List WantedConstraint),
+    pendingFields: Cell (List PendingFieldConstraint),
     mutAliasReg: Map String (List String, Type),
     mutAdtReg: Map String AdtInfo,
     mutAdtNames: Vec String,
@@ -875,6 +896,64 @@ def assocLookupWithDepth(xs: List (String, Scheme), ds: List Int, key: String): 
         _ -> None,
     }
 
+def maybePushCandKey(curMod: String, wantQual: Bool, rawKey: String, outRev: Cell (List String)): Void = {
+    if (strLen(rawKey) == 0 || strByteAt(rawKey, 0) == 46 || strStartsWith(rawKey, "__") || strStartsWith(rawKey, "$gs$")) {
+        ()
+    } else if (strStartsWith(rawKey, "$root.")) {
+        if (curMod == "") {
+            let shortNm = strSlice(rawKey, 6, strLen(rawKey));
+            if (strLen(shortNm) > 0 && strByteAt(shortNm, 0) != 36) outRev <- Cons(shortNm, @outRev)
+        }
+    } else if (strByteAt(rawKey, 0) == 36) {
+        ()
+    } else if (wantQual) {
+        outRev <- Cons(rawKey, @outRev)
+    } else {
+        let d = lastDotIndex(rawKey);
+        if (d < 0) {
+            outRev <- Cons(rawKey, @outRev)
+        } else if (curMod != "" && strSlice(rawKey, 0, d) == curMod) {
+            let shortNm = strSlice(rawKey, d + 1, strLen(rawKey));
+            if (strLen(shortNm) > 0 && strByteAt(shortNm, 0) != 36) outRev <- Cons(shortNm, @outRev)
+        } else ()
+    }
+}
+
+pub def envCandidateNames(ctx: InferCtx, env: TypeEnv, target: String): List String = {
+    let curMod = @ctx.curMod;
+    let wantQual = lastDotIndex(target) >= 0;
+    let outRev: Cell (List String) = cell Nil;
+    forEach(env.locals, pair -> {
+        let (nm, _) = pair;
+        if (strLen(nm) > 0 && strByteAt(nm, 0) != 46 && strByteAt(nm, 0) != 36) {
+            outRev <- Cons(nm, @outRev)
+        }
+    });
+    match env.base {
+        EnvBaseMap(m) -> forEach(mapKeys(m), k -> maybePushCandKey(curMod, wantQual, k, outRev)),
+        EnvBaseFrozen(fb, ovOpt) -> {
+            let i = cell 0;
+            while (@i < fb.fmLen) {
+                let idx = @i;
+                maybePushCandKey(curMod, wantQual, immArrayGet(fb.fmKeys, idx), outRev);
+                i <- idx + 1
+            };
+            match ovOpt {
+                Some(ov) -> {
+                    let j = cell 0;
+                    while (@j < ov.fmLen) {
+                        let idx = @j;
+                        maybePushCandKey(curMod, wantQual, immArrayGet(ov.fmKeys, idx), outRev);
+                        j <- idx + 1
+                    }
+                },
+                None -> (),
+            }
+        },
+    };
+    @outRev
+}
+
 pub def envLookup(env: TypeEnv, name: String): Option Scheme =
     match assocLookup(env.locals, name) {
         Some(s) -> Some(s),
@@ -1011,11 +1090,24 @@ pub def typeErr(sp: Span, msg: String): String =
 pub def typeErrHint(sp: Span, msg: String, hint: String): String =
     formatSpanDiagHint("Type error", sp, msg, hint)
 
-def typeMismatchErr(sp: Span, expected: String, found: String): String =
+pub def typeErrNotes(sp: Span, msg: String, notes: List DiagNote, hintOpt: Option String): String =
+    formatSpanDiagNotes("Type error", sp, msg, notes, hintOpt)
+
+def originToNotes(origin: ExpectedOrigin): List DiagNote = match origin {
+    EoNone -> Nil,
+    EoAt(osp, omsg) -> [DiagNote { dnSpan: osp, dnMsg: omsg }],
+}
+
+def typeMismatchErrWithOrigin(sp: Span, expected: String, found: String, origin: ExpectedOrigin): String = {
+    let notes = originToNotes(origin);
     match diagSpanTerm(sp) {
-        Some(term) -> formatSpanDiagNoNear("Type error", sp, "`" + term + "` has type `" + found + "`, expected `" + expected + "`"),
-        None -> typeErr(sp, "expected `" + expected + "`, found `" + found + "`"),
+        Some(term) -> formatSpanDiagNoNearNotes("Type error", sp, "`" + term + "` has type `" + found + "`, expected `" + expected + "`", notes, None),
+        None -> formatSpanDiagNotes("Type error", sp, "expected `" + expected + "`, found `" + found + "`", notes, None),
     }
+}
+
+def typeMismatchErr(sp: Span, expected: String, found: String): String =
+    typeMismatchErrWithOrigin(sp, expected, found, EoNone)
 
 pub def pitfallNameHint(name: String): Option String =
     if (name == "Some" || name == "None") Some("import with `use std.option.{Option, Some, None}`")
@@ -1838,16 +1930,20 @@ def bindTypeVar(subst: TySubst, v: String, ty: Type, sp: Span): Result Void Stri
     }
 }
 
-pub def unifyTypeLists(subst: TySubst, xs: List Type, ys: List Type, sp: Span): Result Void String
+pub def unifyTypeListsWithOrigin(subst: TySubst, xs: List Type, ys: List Type, sp: Span, origin: ExpectedOrigin): Result Void String
     ensures res -> match res { Ok(_) -> listLen(xs) == listLen(ys), Err(_) -> true }
 = match (xs, ys) {
     (Nil, Nil) -> Ok(()),
     (Cons(x, xr), Cons(y, yr)) -> {
-        unifyTypes(subst, x, y, sp)?;
-        unifyTypeLists(subst, xr, yr, sp)
+        unifyTypesWithOrigin(subst, x, y, sp, origin)?;
+        unifyTypeListsWithOrigin(subst, xr, yr, sp, origin)
     },
-    _ -> Err(typeErr(sp, "Arity mismatch in function or tuple types")),
+    _ -> Err(typeErrNotes(sp, "Arity mismatch in function or tuple types", originToNotes(origin), None)),
 }
+
+pub def unifyTypeLists(subst: TySubst, xs: List Type, ys: List Type, sp: Span): Result Void String
+    ensures res -> match res { Ok(_) -> listLen(xs) == listLen(ys), Err(_) -> true }
+= unifyTypeListsWithOrigin(subst, xs, ys, sp, EoNone)
 
 pub def tyError(): Type = TyCon("$Error")
 
@@ -1864,7 +1960,7 @@ pub def typeContainsError(ty: Type): Bool = match ty {
     _ -> false,
 }
 
-pub def unifyTypes(subst: TySubst, a0: Type, b0: Type, sp: Span): Result Void String = {
+pub def unifyTypesWithOrigin(subst: TySubst, a0: Type, b0: Type, sp: Span, origin: ExpectedOrigin): Result Void String = {
     let a = zonkType(subst, a0);
     let b = zonkType(subst, b0);
     match (a, b) {
@@ -1885,17 +1981,17 @@ pub def unifyTypes(subst: TySubst, a0: Type, b0: Type, sp: Span): Result Void St
             Ok(())
         },
         (TyVoid, TyVoid) -> Ok(()),
-        (TyCon(voidA), TyVoid) -> if (voidA == "Void") Ok(()) else Err(typeMismatchErr(sp, prettyType(a), "Void")),
-        (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErr(sp, "Void", prettyType(b))),
+        (TyCon(voidA), TyVoid) -> if (voidA == "Void") Ok(()) else Err(typeMismatchErrWithOrigin(sp, prettyType(a), "Void", origin)),
+        (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErrWithOrigin(sp, "Void", prettyType(b), origin)),
         (TyCon(na), TyCon(nb)) ->
             if (na == nb) Ok(())
             else if ((na == "$Local" && nb == "$Shared") || (na == "$Shared" && nb == "$Local")) {
-                Err(typeErr(sp, "cannot pass non-Send closure (captures local mutable state) where a thread-safe `Send` function is required"))
+                Err(typeErrNotes(sp, "cannot pass non-Send closure (captures local mutable state) where a thread-safe `Send` function is required", originToNotes(origin), None))
             } else if ((na == "$Scoped" && nb == "$Shared") || (na == "$Shared" && nb == "$Scoped")) {
-                Err(typeErr(sp, "cannot pass scoped closure (captures ScopedPtr) where a thread-safe `Send` function is required"))
+                Err(typeErrNotes(sp, "cannot pass scoped closure (captures ScopedPtr) where a thread-safe `Send` function is required", originToNotes(origin), None))
             } else if ((na == "$Scoped" && nb == "$Local") || (na == "$Local" && nb == "$Scoped")) {
-                Err(typeErr(sp, "cannot pass scoped closure (captures ScopedPtr) where an escaping closure is required"))
-            } else Err(typeMismatchErr(sp, prettyType(a), prettyType(b))),
+                Err(typeErrNotes(sp, "cannot pass scoped closure (captures ScopedPtr) where an escaping closure is required", originToNotes(origin), None))
+            } else Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
         (TyFresh(sa), TyFresh(sb)) ->
             if (sa == sb) Ok(())
             else bindFreshVar(subst, sa, b, sp),
@@ -1922,25 +2018,28 @@ pub def unifyTypes(subst: TySubst, a0: Type, b0: Type, sp: Span): Result Void St
         (_, TyVar(vb)) -> bindTypeVar(subst, vb, a, sp),
         (TyArr(m1, ps1, r1), TyArr(m2, ps2, r2)) -> {
             if (listLen(ps1) != listLen(ps2)) {
-                Err(typeErr(sp, "expected " + intToStr(listLen(ps1)) + " argument(s), found " + intToStr(listLen(ps2))))
+                Err(typeErrNotes(sp, "expected " + intToStr(listLen(ps1)) + " argument(s), found " + intToStr(listLen(ps2)), originToNotes(origin), None))
             } else {
-                unifyTypes(subst, m1, m2, sp)?;
-                unifyTypeLists(subst, ps1, ps2, sp)?;
-                unifyTypes(subst, r1, r2, sp)
+                unifyTypesWithOrigin(subst, m1, m2, sp, origin)?;
+                unifyTypeListsWithOrigin(subst, ps1, ps2, sp, origin)?;
+                unifyTypesWithOrigin(subst, r1, r2, sp, origin)
             }
         },
         (TyTuple(es1), TyTuple(es2)) -> {
             if (listLen(es1) != listLen(es2)) {
-                Err(typeErr(sp, "tuple has " + intToStr(listLen(es2)) + " element(s), expected " + intToStr(listLen(es1))))
-            } else unifyTypeLists(subst, es1, es2, sp)
+                Err(typeErrNotes(sp, "tuple has " + intToStr(listLen(es2)) + " element(s), expected " + intToStr(listLen(es1)), originToNotes(origin), None))
+            } else unifyTypeListsWithOrigin(subst, es1, es2, sp, origin)
         },
         (TyComp(b1, a1), TyComp(b2, a2)) -> {
-            unifyTypes(subst, b1, b2, sp)?;
-            unifyTypes(subst, a1, a2, sp)
+            unifyTypesWithOrigin(subst, b1, b2, sp, origin)?;
+            unifyTypesWithOrigin(subst, a1, a2, sp, origin)
         },
-        _ -> Err(typeMismatchErr(sp, prettyType(a), prettyType(b))),
+        _ -> Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
     }
 }
+
+pub def unifyTypes(subst: TySubst, a0: Type, b0: Type, sp: Span): Result Void String =
+    unifyTypesWithOrigin(subst, a0, b0, sp, EoNone)
 
 pub def renameTypeVarsForOverlap(ty: Type, prefix: String): Type = match ty {
     TyVar(v) -> TyVar(prefix + v),
@@ -2810,6 +2909,7 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         kindSubst: mapNew(),
         mutTyConKinds: mapWithCapacity(64),
         wanted: cell Nil,
+        pendingFields: cell Nil,
         mutAliasReg: mapNew(),
         mutAdtReg: mapWithCapacity(128),
         mutAdtNames: vecWithCap(128),
@@ -2906,6 +3006,7 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
         kindSubst: mapNew(),
         mutTyConKinds: ctx.mutTyConKinds,
         wanted: cell Nil,
+        pendingFields: cell Nil,
         mutAliasReg: ctx.mutAliasReg,
         mutAdtReg: ctx.mutAdtReg,
         mutAdtNames: ctx.mutAdtNames,
@@ -2954,6 +3055,7 @@ pub def cloneInferCtxForPass6Retry(
         kindSubst: mapNew(),
         mutTyConKinds: ctx.mutTyConKinds,
         wanted: cell Nil,
+        pendingFields: cell Nil,
         mutAliasReg: ctx.mutAliasReg,
         mutAdtReg: ctx.mutAdtReg,
         mutAdtNames: ctx.mutAdtNames,
@@ -3049,6 +3151,7 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
         kindSubst: mapNew(),
         mutTyConKinds: mapNew(),
         wanted: cell Nil,
+        pendingFields: cell Nil,
         mutAliasReg: mapNew(),
         mutAdtReg: mapNew(),
         mutAdtNames: vecWithCap(0),

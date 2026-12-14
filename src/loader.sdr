@@ -47,7 +47,7 @@ use ast.{
 use parser.{parseFileModuleInFile, parseFileModuleInFileMulti, parseFileModuleInFileMultiRaw, formatRawParseFailure, RawParseFailure, defContainsTry, desugarTryInDef}
 use builtins.isFreestandingMode
 use infer.{preludePrimSpecs, runtimePrimSpecs}
-use diag.{diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitWarn, diagGetFile, formatSpanDiag, formatSpanWarnHint, diagSetErrors, diagTakeErrors, diagResolveErrors, diagFormatErrorList}
+use diag.{DiagNote, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitWarn, diagGetFile, formatSpanDiag, formatSpanDiagNotes, formatSpanWarnHint, diagSetErrors, diagTakeErrors, diagResolveErrors, diagFormatErrorList}
 use stdlib_bundle.builtinModuleSource
 
 pub data PkgSpec {
@@ -1330,22 +1330,83 @@ def resolveModuleImports(
     Ok((bindings, listRev(@modAliasesRev)))
 }
 
+def collectOwnDefNames(defs: List (Visibility, Def)): Map String Bool = {
+    let out: Map String Bool = mapNew();
+    forEach(defs, entry -> {
+        let (_, d) = entry;
+        match d.item {
+            ItInstance(_, _, _, _) -> (),
+            ItAlg(_, vs) -> {
+                mapInsert(out, d.ident, true);
+                forEach(vs, (vd: VariantDef) -> mapInsert(out, vd.vname, true))
+            },
+            ItConcept(_, _, _, ms) -> {
+                mapInsert(out, d.ident, true);
+                forEach(ms, (md: MethodDecl) -> mapInsert(out, md.mname, true))
+            },
+            _ -> mapInsert(out, d.ident, true),
+        }
+    });
+    out
+}
+
 def bindLocalImports(
     bindings: List ImportBinding,
     modAliases: List (String, String),
+    ownNames: Map String Bool,
     valMap: Map String String,
     tyMap: Map String String,
     ctorMap: Map String String,
     modAliasMap: Map String String
-): Void = {
+): Result Void String = {
     forEach(modAliases, ((al, cm)) -> mapInsert(modAliasMap, al, cm));
-    forEach(bindings, (b: ImportBinding) -> {
-        mapInsert(valMap, b.localName, b.targetName);
-        if (strLen(b.localName) > 0 && isUpperByte(strByteAt(b.localName, 0))) {
-            mapInsert(tyMap, b.localName, b.targetName);
-            mapInsert(ctorMap, b.localName, b.targetName)
-        }
-    })
+    let explicitNames: Map String Bool = mapNew();
+    forEach(bindings, (b: ImportBinding) -> match b.origin {
+        UseGlob(_, _, _) -> (),
+        _ -> mapInsert(explicitNames, b.localName, true),
+    });
+    let globSeen: Map String (String, Span, String) = mapNew();
+    // Apply wildcard imports first and detect conflicting symbols across distinct `use a.*; use b.*`
+    // unless disambiguated by an explicit import or a local definition in this module.
+    tryForEach(bindings, (b: ImportBinding) -> match b.origin {
+        UseGlob(basePath, starSp, _) -> {
+            let modStr = strJoin(basePath, ".");
+            if (!strStartsWith(b.localName, "instance_") && !strStartsWith(b.localName, "$") && !mapContains(explicitNames, b.localName) && !mapContains(ownNames, b.localName)) {
+                match mapGet(globSeen, b.localName) {
+                    Some((prevTarget, prevSp, prevMod)) if (prevTarget != b.targetName) ->
+                        Err(formatSpanDiagNotes(
+                            "import",
+                            starSp,
+                            "ambiguous wildcard import for `" + b.localName + "`: imported from both `" + prevMod + "` and `" + modStr + "`",
+                            [DiagNote { dnSpan: prevSp, dnMsg: "first wildcard import of `" + b.localName + "` from `" + prevMod + "`" }],
+                            Some("disambiguate with an explicit import (e.g. `use " + prevMod + "." + b.localName + "` or `use " + modStr + "." + b.localName + "`) or qualified access")
+                        )),
+                    _ -> {
+                        mapInsert(globSeen, b.localName, (b.targetName, starSp, modStr));
+                        mapInsert(valMap, b.localName, b.targetName);
+                        if (strLen(b.localName) > 0 && isUpperByte(strByteAt(b.localName, 0))) {
+                            mapInsert(tyMap, b.localName, b.targetName);
+                            mapInsert(ctorMap, b.localName, b.targetName)
+                        };
+                        Ok(())
+                    },
+                }
+            } else Ok(())
+        },
+        _ -> Ok(()),
+    })?;
+    // Explicit imports always take precedence over wildcard imports regardless of order.
+    forEach(bindings, (b: ImportBinding) -> match b.origin {
+        UseGlob(_, _, _) -> (),
+        _ -> {
+            mapInsert(valMap, b.localName, b.targetName);
+            if (strLen(b.localName) > 0 && isUpperByte(strByteAt(b.localName, 0))) {
+                mapInsert(tyMap, b.localName, b.targetName);
+                mapInsert(ctorMap, b.localName, b.targetName)
+            }
+        },
+    });
+    Ok(())
 }
 
 data ModRewriteCtx {
@@ -1827,12 +1888,15 @@ def registerModuleDefExports(
             };
         let qname = if (isRootValueShadow || isRootTypeAliasShadow) "$root." + orig else joinKeyPrefix(pref, orig);
         let exportKey = if (isRootValueShadow || isRootTypeAliasShadow) orig else qname;
-        onExport(exportKey, NameInfo {
-            qualifiedName: qname,
-            isPublic: isPublicVis(vis),
-            definedInMod: pref,
-            viaExplicitAlias: false,
-        });
+        let isAnonInstance = match d.item { ItInstance(_, _, _, _) -> true, _ -> false };
+        if (!isAnonInstance) {
+            onExport(exportKey, NameInfo {
+                qualifiedName: qname,
+                isPublic: isPublicVis(vis),
+                definedInMod: pref,
+                viaExplicitAlias: false,
+            })
+        };
         match d.item {
             ItAlg(_, _) -> mapInsert(typeOwners, qname, pkgOwner),
             ItConcept(_, _, _, _) -> mapInsert(conceptOwners, qname, pkgOwner),
@@ -2018,7 +2082,8 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
             let ctorMap: Map String String = mapNew();
             let modAliasMap: Map String String = mapNew();
 
-            bindLocalImports(bindings, modAliasPairs, valMap, tyMap, ctorMap, modAliasMap);
+            let ownNames = collectOwnDefNames(m.defs);
+            bindLocalImports(bindings, modAliasPairs, ownNames, valMap, tyMap, ctorMap, modAliasMap)?;
             forEach(mapGet(modOwnVals, mk), ovs -> forEach(ovs, entry -> { let (k, v) = entry; mapInsert(valMap, k, internLoaderStr(symIntern, v)) }));
             forEach(mapGet(modOwnTys, mk), ots -> forEach(ots, entry -> { let (k, v) = entry; mapInsert(tyMap, k, internLoaderStr(symIntern, v)) }));
             forEach(mapGet(modOwnCtors, mk), ocs -> forEach(ocs, entry -> { let (k, v) = entry; mapInsert(ctorMap, k, internLoaderStr(symIntern, v)) }));
@@ -2424,7 +2489,8 @@ pub def qualifyDirtyModuleWithSdriEx(
                         let tyMap: Map String String = mapNew();
                         let ctorMap: Map String String = mapNew();
                         let modAliasMap: Map String String = mapNew();
-                        bindLocalImports(bindings, modAliasPairs, valMap, tyMap, ctorMap, modAliasMap);
+                        let ownNames = collectOwnDefNames(defs);
+                        bindLocalImports(bindings, modAliasPairs, ownNames, valMap, tyMap, ctorMap, modAliasMap)?;
                         forEach(listRev(@ownVRev), entry -> { let (k, v) = entry; mapInsert(valMap, k, internLoaderStr(symIntern, v)) });
                         forEach(listRev(@ownTRev), entry -> { let (k, v) = entry; mapInsert(tyMap, k, internLoaderStr(symIntern, v)) });
                         forEach(listRev(@ownCRev), entry -> { let (k, v) = entry; mapInsert(ctorMap, k, internLoaderStr(symIntern, v)) });
