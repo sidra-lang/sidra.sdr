@@ -4062,4 +4062,152 @@ for mode in ["tuple_fn_lr", "tuple_fn_rl", "tuple_alias_lr", "list_fn", "struct_
 print("PASS [r18_p1_2_container_exp]: " + ", ".join(summary))
 PYEOF
 
+# =====================================================================
+# 25. Round 19 regressions (P1-1 bidirectional poly-slot pre-unification
+#     across ExApply/ExAbs/ExTuple/ExList/ExStructInit + container unann
+#     lambda guard; P1-2 deferred quant-var filtering after container
+#     decomposition for polymorphic tuples/aliases/records/nested boxes)
+# =====================================================================
+
+# 25a. P1-1: Captured callee's callback param (direct, swapped, let, tuple/list/struct/curried/if)
+cat > "$TMP_DIR/r19_callee_param.sdr" << 'EOF'
+data Box { value: Void }
+data Flag { tick: Int }
+data ItemInt { x: Int }
+data ItemStr { x: String }
+data Tag { t: Void }
+data Wrap a { inner: a }
+type TupCb = ((Int -> Void), Int)
+def (<#>)(i: Int, f: ((Int -> Void) -> Void) -> a): Bool = false
+def (<#@>)(i: Int, f: ((String -> Void) -> Void) -> a): Bool = false
+def (<#$>)(i: Int, f: (TupCb -> Void) -> a): Bool = false
+def (<#%>)(i: Int, f: ((List (Int -> Void)) -> Void) -> a): Bool = false
+def (<#&>)(i: Int, f: ((Wrap (Int -> Void)) -> Void) -> a): Bool = false
+def (<#*>)(i: Int, f: ((Int -> (Int -> Void)) -> Void) -> a): Bool = false
+def (<+>)(b: a, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def (<|>)(a: a, b: b): Void = ()
+def outerStr(f: String -> Void): Void = f("x")
+def outerInt(f: Int -> Void): Void = f(1)
+
+def grouped(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while (0 <#> u -> Box { value } <+> (u(x -> while 0 <#> z -> ItemInt { x } <|> Tag { t })) === Flag) { tick }
+
+def annotated(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u((x: Int) -> while 0 <#> z -> ItemInt { x } <|> Tag { t })) === Flag { tick }
+
+def shorthand(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u(x -> while 0 <#> z -> ItemInt { x } <|> Tag { t })) === Flag { tick }
+
+def swapped(u: (Int -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#@> u -> Box { value } <+> (u(x -> while 0 <#> z -> ItemStr { x } <|> Tag { t })) === Flag { tick }
+
+def viaLet(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> ({
+        let f = u;
+        f(x -> while 0 <#> z -> ItemInt { x } <|> Tag { t })
+    }) === Flag { tick }
+
+def viaTupleArg(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#$> u -> Box { value } <+> (u((x -> while 0 <#> z -> ItemInt { x } <|> Tag { t }, 1))) === Flag { tick }
+
+def viaListArg(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#%> u -> Box { value } <+> (u([x -> while 0 <#> z -> ItemInt { x } <|> Tag { t }])) === Flag { tick }
+
+def viaStructArg(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#&> u -> Box { value } <+> (u(Wrap { inner: x -> while 0 <#> z -> ItemInt { x } <|> Tag { t } })) === Flag { tick }
+
+def viaCurried(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#*> u -> Box { value } <+> (u(_ -> x -> while 0 <#> z -> ItemInt { x } <|> Tag { t })) === Flag { tick }
+
+def viaIfBranch(u: (String -> Void) -> Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (u(if (true) (x -> while 0 <#> z -> ItemInt { x } <|> Tag { t }) else (_ -> ()))) === Flag { tick }
+
+def main(): Void = {
+    grouped(outerStr, (), (), ());
+    annotated(outerStr, (), (), ());
+    shorthand(outerStr, (), (), ());
+    swapped(outerInt, (), (), ());
+    viaLet(outerStr, (), (), ());
+    viaTupleArg(outerStr, (), (), ());
+    viaListArg(outerStr, (), (), ());
+    viaStructArg(outerStr, (), (), ());
+    viaCurried(outerStr, (), (), ());
+    viaIfBranch(outerStr, (), (), ());
+    printLn("r19_p1_1_ok")
+}
+EOF
+assert_fmt_invariant "r19_callee_param" "$TMP_DIR/r19_callee_param.sdr" "r19_p1_1_ok"
+
+# 25b. P1-2: Polymorphic tuple/alias/record/nested containers preserve concrete components in O(N)
+"$PYTHON" - "$ABS_SIDRA" "$TMP_DIR" << 'PYEOF'
+import os, re, subprocess, sys, time
+sidra, tmp = sys.argv[1], sys.argv[2]
+
+def check_counts(name, src, expect_calls):
+    p = os.path.join(tmp, f"{name}.sdr")
+    with open(p, "w") as f:
+        f.write(src)
+    env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1")
+    t0 = time.monotonic()
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env, timeout=10)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [{name}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    mc = re.search(r"\[ambig\] calls=(\d+)", r.stderr)
+    calls = int(mc.group(1)) if mc else -1
+    if calls != expect_calls or dt > 2.0:
+        sys.stderr.write(f"FAIL [{name}]: expected calls={expect_calls}, got {calls} ({dt:.3f}s)\n")
+        sys.exit(1)
+    return calls, dt
+
+def gen_poly(depth, mode):
+    inner = "while 0 <#> u -> Box { value } <+> ({ for x in u { () } }) === Flag { tick }"
+    for _ in range(depth - 1):
+        if mode == "poly_tuple_lr":
+            body = f"dropPolyPair((u -> {inner}, for x in u {{ () }}))"
+        elif mode == "poly_tuple_rl":
+            body = f"dropPolyPairR((for x in u {{ () }}, u -> {inner}))"
+        elif mode == "poly_tuple_alias":
+            body = f"dropPolyAlias((u -> {inner}, for x in u {{ () }}))"
+        elif mode == "poly_tuple_alias_rev":
+            body = f"dropPolyAliasR((for x in u {{ () }}, u -> {inner}))"
+        elif mode == "poly_rec_unconstrained":
+            body = f"dropMix(Mix {{ cb: u -> {inner}, extra: for x in u {{ () }} }})"
+        elif mode == "poly_rec_direct":
+            body = f"dropAny(Mix {{ cb: u -> {inner}, extra: for x in u {{ () }} }})"
+        elif mode == "poly_nested_gen":
+            body = f"dropNestedPoly(([Mix {{ cb: u -> {inner}, extra: for x in u {{ () }} }}], for x in u {{ () }}))"
+        elif mode == "poly_struct_upd":
+            body = f"dropMix(Mix {{ ..Mix {{ cb: _ -> (), extra: for x in u {{ () }} }}, cb: u -> {inner} }})"
+        inner = f"while 0 <#> u -> Box {{ value }} <+> ({body}) === Flag {{ tick }}"
+    return f"""data Box {{ value: Void }}
+data Flag {{ tick: Int }}
+data Mix a {{ cb: Int -> Void, extra: a }}
+type PolyPair a = ((Int -> Void), a)
+type PolyPairR a = (a, (Int -> Void))
+def (<#>)(i: Int, f: (List Int) -> t): Bool = false
+def (<+>)(b: t, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def dropPolyPair(p: ((Int -> Void), a)): Void = ()
+def dropPolyPairR(p: (a, (Int -> Void))): Void = ()
+def dropPolyAlias(p: PolyPair a): Void = ()
+def dropPolyAliasR(p: PolyPairR a): Void = ()
+def dropMix(m: Mix a): Void = ()
+def dropAny(x: a): Void = ()
+def dropNestedPoly(p: (List (Mix a), b)): Void = ()
+def test(u: Int, value: Void, tick: Void): Void =
+    {inner}
+def main(): Void = test(0, (), ())
+"""
+
+summary = []
+for mode in ["poly_tuple_lr", "poly_tuple_rl", "poly_tuple_alias", "poly_tuple_alias_rev", "poly_rec_unconstrained", "poly_rec_direct", "poly_nested_gen", "poly_struct_upd"]:
+    c4, _ = check_counts(f"r19_{mode}_4", gen_poly(4, mode), 4)
+    c14, dt14 = check_counts(f"r19_{mode}_14", gen_poly(14, mode), 14)
+    summary.append(f"{mode}={c4}/{c14}({dt14:.3f}s)")
+print("PASS [r19_p1_2_poly_container]: " + ", ".join(summary))
+PYEOF
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
