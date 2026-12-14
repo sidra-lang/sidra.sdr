@@ -443,8 +443,11 @@ ir = "\n".join(open(f).read() for f in sorted(glob.glob(os.path.join(sys.argv[1]
 for nm in ["callee.mcDirect", "callee.mcSharedCls"]:
     decls = re.findall(r'^declare [^\n]*@"?[^"\s(]*' + re.escape(nm) + r'"?\([^\n]*$', ir, re.M)
     defs = re.findall(r'^define [^\n]*@"?[^"\s(]*' + re.escape(nm) + r'"?\([^\n]*$', ir, re.M)
-    assert defs and all("fastcc " in d and "%fvs" not in d for d in defs), f"expected fastcc def for {nm}: {defs}"
-    assert decls and all("fastcc " in d and "%fvs" not in d for d in decls), f"expected fastcc declare for {nm}: {decls}"
+    own_defs = [d for d in defs if "available_externally" not in d]
+    avail_defs = [d for d in defs if "available_externally" in d]
+    cross_refs = decls + avail_defs
+    assert own_defs and all("fastcc " in d and "%fvs" not in d for d in own_defs), f"expected fastcc def for {nm}: {own_defs}"
+    assert cross_refs and all("fastcc " in d and "%fvs" not in d for d in cross_refs), f"expected fastcc declare or available_externally def for {nm}: {cross_refs}"
 assert re.search(r'^define internal [^\{]*\$cls"[^\{]*\{[^}]*tail call fastcc', ir, re.M | re.S), "expected on-demand $cls thunk in multi-CGU IR"
 print("OK: P7.6 multi-CGU fastcc declare/define & opt-verify invariants verified")
 PYEOF
