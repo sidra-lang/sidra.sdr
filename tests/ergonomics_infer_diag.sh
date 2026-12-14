@@ -1270,4 +1270,65 @@ EOF
 assert_diag "if_chained_unary_i32_oob" "$TMP_DIR/if_chained_unary_i32_oob.sdr" \
     "out of 32-bit Int32 range"
 
+# =========================================================================
+# 11. Round 5 Regression Guards (Single-Field Struct Shorthand Inside
+#     Cross-Line / Same-Line Unary `if`/`while` Branches vs True Block Bodies)
+# =========================================================================
+
+cat > "$TMP_DIR/if_while_struct_shorthand_unary.sdr" << 'EOF'
+use std.str.intToStr
+data Box : Eq { value: Int }
+data Tag { Ready, Done }
+
+def (@@)(a: Int, b: Tag): Bool = match b { Ready -> a == 1, Done -> false }
+
+def fNeg(flag: Bool, c: Cell Int, x: Box, value: Int): Bool =
+    if (flag)
+        -@c == 0 && Box { value } == x else false
+
+def fNotNot(flag: Bool, b: Bool, x: Box, value: Int): Bool =
+    if (flag)
+        !!b && Box { value } == x else false
+
+def fRhsBox(flag: Bool, c: Cell Int, x: Box, value: Int): Bool =
+    if (flag)
+        -@c == 0 && x == Box { value } else false
+
+def fUnparenCmp(x: Box, value: Int): Int =
+    if Box { value } == x { 1 } else { 0 }
+
+def fTrueBlock(n: Int, value: Int): Int = if (n)
+    @@ Ready { value } else 0
+
+def gWhileFlag: Cell Bool = cell true
+def gWhileRes: Cell String = cell "bad"
+def (<+>)(a: Int, b: Box): Void = {
+    gWhileFlag <- false;
+    gWhileRes <- if (a == b.value) "ok" else "bad"
+}
+def runWhileShort(c: Cell Int, value: Int): Void = {
+    while (@gWhileFlag)
+        -@c <+> Box { value }
+}
+
+def main(): Void = {
+    let b1 = Box { value: 1 };
+    let r1 = if (fNeg(true, cell 0, b1, 1)) "1" else "0";
+    let r2 = if (fNotNot(true, true, b1, 1)) "1" else "0";
+    let r3 = if (fRhsBox(true, cell 0, b1, 1)) "1" else "0";
+    let r4 = intToStr(fUnparenCmp(b1, 1));
+    let r5 = intToStr(fTrueBlock(1, 7)) + ":" + intToStr(fTrueBlock(2, 7));
+    runWhileShort(cell 2, -2);
+    printLn(r1 + "|" + r2 + "|" + r3 + "|" + r4 + "|" + r5 + "|" + @gWhileRes)
+}
+EOF
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/if_while_struct_shorthand_unary.sdr" -o "$TMP_DIR/if_while_struct_shorthand_unary$EXE_EXT"
+assert_eq "if_while_struct_shorthand_unary" "1|1|1|1|7:0|ok" "$("$TMP_DIR/if_while_struct_shorthand_unary$EXE_EXT")"
+
+"$ABS_SIDRA" fmt --stdout "$TMP_DIR/if_while_struct_shorthand_unary.sdr" > "$TMP_DIR/if_while_struct_shorthand_unary_fmt1.sdr"
+"$ABS_SIDRA" fmt --stdout "$TMP_DIR/if_while_struct_shorthand_unary_fmt1.sdr" > "$TMP_DIR/if_while_struct_shorthand_unary_fmt2.sdr"
+diff -u "$TMP_DIR/if_while_struct_shorthand_unary_fmt1.sdr" "$TMP_DIR/if_while_struct_shorthand_unary_fmt2.sdr"
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/if_while_struct_shorthand_unary_fmt1.sdr" -o "$TMP_DIR/if_while_struct_shorthand_unary_fmt$EXE_EXT"
+assert_eq "if_while_struct_shorthand_unary_fmt" "1|1|1|1|7:0|ok" "$("$TMP_DIR/if_while_struct_shorthand_unary_fmt$EXE_EXT")"
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
