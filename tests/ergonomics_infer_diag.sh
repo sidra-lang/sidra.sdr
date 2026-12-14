@@ -4423,6 +4423,8 @@ type CbPoly a r = a -> r
 
 def (<#>)(i: Int, f: ((Int -> Void) -> Void) -> a): Bool = false
 def (<##>)(i: Int, f: (List Int) -> t): Bool = false
+def (<#!>)(i: Int, f: Box -> a): Bool = false
+def (<#?>)(i: Int, f: ((Box, Int)) -> a): Bool = false
 def (<+>)(b: a, f: Int -> Void): Box = Box(())
 def (<++>)(b: a, f: a -> Void): Box = Box(())
 def (<**>)(f: Int -> Void, g: ((Int -> Void) -> Void) -> a): Bool = false
@@ -4431,6 +4433,7 @@ def (==?)(b: Void, f: Int -> Flag): Bool = false
 def (<@@>)(f: Int -> Void, g: Int -> Flag): Bool = false
 def (==!)(b: Box, c: Bool): Bool = false
 def (<=>)(b: a, f: Int -> r): Bool = false
+def (<==!>)(b: a, f: Box -> r): Bool = false
 def (<-->)(b: a, f: Int -> Bool): Bool = false
 def (<$$>)(b: a, f: a -> r): Bool = false
 def (<%%>)(b: a, f: CbRet r): Bool = false
@@ -4522,6 +4525,40 @@ def termShadowPoly(x: String, value: Void, tick: Void, t: Void): Void =
 def termShadowConcrete(x: String, value: Void, tick: Void, t: Void): Void =
     while 0 <#> u -> Box { value } <=> x -> (while 0 <#> z -> Item { x } <|> Tag { t }) ==? Flag { tick }
 
+// Round 23 P1: nested operator / match / let probing on spine must guard against diffEdgeSet & candAQuals
+def edgeGrouped(u: Void, value: Void, tick: Void, t: Void): Void =
+    while (0 <#!> u -> Box { value } <=> k -> u <$$> x -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag) { tick }
+
+def edgeAnnotated(u: Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#!> u -> Box { value } <=> k -> u <$$> (x: Box) -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+
+def edgeRenamed(v: Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#!> u -> Box { value } <=> k -> u <$$> x -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+
+def edgeShorthand(u: Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#!> u -> Box { value } <=> k -> u <$$> x -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+
+def edgeCallLhs(u: Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#!> u -> Box { value } <=> k -> id(u) <$$> x -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+
+def edgeShadowedU(u: Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#!> u -> Box { value } <==!> u -> u <$$> x -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+
+def edgeFixedRhs(u: Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#!> u -> Box { value } <=> k -> u <=> x -> (while 0 <#> z -> Item { x } <|> Tag { t }) ==? Flag { tick }
+
+def edgeMatchDestr(u: Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#!> u -> Box { value } <=> k -> (match (u, 1) { (x, _) -> while 0 <#> z -> ItemBox { x } <|> Tag { t } }) ==? Flag { tick }
+
+def edgeLetRhs(u: Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#!> u -> Box { value } <=> k -> ({ let x = u; while 0 <#> z -> ItemBox { x } <|> Tag { t } }) ==? Flag { tick }
+
+def edgeLetCallRhs(u: Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#!> u -> Box { value } <=> k -> ({ let x = id(u); while 0 <#> z -> ItemBox { x } <|> Tag { t } }) ==? Flag { tick }
+
+def edgeDestrSpine(u: (Void, Int), value: Void, tick: Void, t: Void): Void =
+    while 0 <#?> u -> Box { value } <=> k -> u <$$> ((x, _)) -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+
 def main(): Void = {
     grouped((), (), ());
     annotated((), (), ());
@@ -4549,10 +4586,85 @@ def main(): Void = {
     termLetPoly((), (), ());
     termShadowPoly("s", (), (), ());
     termShadowConcrete("s", (), (), ());
+    edgeGrouped((), (), (), ());
+    edgeAnnotated((), (), (), ());
+    edgeRenamed((), (), (), ());
+    edgeShorthand((), (), (), ());
+    edgeCallLhs((), (), (), ());
+    edgeShadowedU((), (), (), ());
+    edgeFixedRhs((), (), (), ());
+    edgeMatchDestr((), (), (), ());
+    edgeLetRhs((), (), (), ());
+    edgeLetCallRhs((), (), (), ());
+    edgeDestrSpine(((), 0), (), (), ());
     printLn("r21_p1_1_ok")
 }
 EOF
 assert_fmt_invariant "r21_operator_cb" "$TMP_DIR/r21_operator_cb.sdr" "r21_p1_1_ok"
+
+# Exact exit-0 + disambiguation count guard for R22 terminal_cb (calls=7) and R23 terminal_edge (calls=8)
+"$PYTHON" - "$ABS_SIDRA" "$TMP_DIR" << 'PYEOF'
+import os, re, subprocess, sys
+sidra, tmp = sys.argv[1], sys.argv[2]
+
+cases = [
+    ("r22_terminal_cb", 7, """data Box { value: Void }
+data Flag { tick: Int }
+data Item { x: Int }
+data Tag { t: Void }
+def (<#>)(i: Int, f: ((Int -> Void) -> Void) -> a): Bool = false
+def (<+>)(b: a, f: Int -> r): Bool = false
+def (<++>)(b: a, f: Int -> Bool): Bool = false
+def (===)(b: Void, f: Int -> Flag): Bool = false
+def (<|>)(a: a, b: b): Void = ()
+def grouped(value: Void, tick: Void, t: Void): Void =
+    while (0 <#> u -> Box { value } <+> x -> (while 0 <#> z -> Item { x } <|> Tag { t }) === Flag) { tick }
+def annotated(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> (x: Int) -> (while 0 <#> z -> Item { x } <|> Tag { t }) === Flag { tick }
+def concrete(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <++> x -> (while 0 <#> z -> Item { x } <|> Tag { t }) === Flag { tick }
+def shorthand(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <+> x -> (while 0 <#> z -> Item { x } <|> Tag { t }) === Flag { tick }
+def main(): Void = { grouped((), (), ()); annotated((), (), ()); concrete((), (), ()); shorthand((), (), ()) }
+"""),
+    ("r23_terminal_edge", 8, """data Box { value: Void }
+data Flag { tick: Int }
+data ItemBox { x: Box }
+data Tag { t: Void }
+def (<#>)(i: Int, f: Box -> a): Bool = false
+def (<=>)(b: a, f: Int -> r): Bool = false
+def (<$$>)(b: a, f: a -> r): Bool = false
+def (==?)(b: Void, f: Int -> Flag): Bool = false
+def (<|>)(a: a, b: b): Void = ()
+def grouped(u: Void, value: Void, tick: Void, t: Void): Void =
+    while (0 <#> u -> Box { value } <=> k -> u <$$> x -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag) { tick }
+def annotated(u: Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <=> k -> u <$$> (x: Box) -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+def renamed(v: Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <=> k -> u <$$> x -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+def shorthand(u: Void, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <=> k -> u <$$> x -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+def main(): Void = { grouped((), (), (), ()); annotated((), (), (), ()); renamed((), (), (), ()); shorthand((), (), (), ()) }
+"""),
+]
+env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1")
+out_parts = []
+for name, expect_calls, src in cases:
+    p = os.path.join(tmp, f"{name}.sdr")
+    with open(p, "w") as f:
+        f.write(src)
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env, timeout=10)
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [{name}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    mc = re.search(r"\[ambig\] calls=(\d+)", r.stderr)
+    calls = int(mc.group(1)) if mc else -1
+    if calls != expect_calls:
+        sys.stderr.write(f"FAIL [{name}]: expected calls={expect_calls}, got {calls}\n")
+        sys.exit(1)
+    out_parts.append(f"{name}=ok(calls={calls})")
+print("PASS [r22_r23_terminal_counts]: " + ", ".join(out_parts))
+PYEOF
 
 # 27b. P1-2: General candidate-common callee expressions (makeId(), IIFE, alias, field,
 #      conditional, nested makeId, let-bound, makeWrap, direct op) propagate expected
