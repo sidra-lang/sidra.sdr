@@ -338,7 +338,7 @@ assert "@gc_safepoint_slow()" in blc, f"boundedLoopCond must keep safepoint poll
 print("OK: P7.6 single-CGU IR invariants verified")
 PYEOF
 
-"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p76_core$EXE_EXT" "$TMP_DIR/p76_core.sdr"
+"$SIDRA_BIN" -O2 --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p76_core$EXE_EXT" "$TMP_DIR/p76_core.sdr"
 "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p76_core_dbg$EXE_EXT" "$TMP_DIR/p76_core.sdr"
 P76_OUT="$("$TMP_DIR/p76_core$EXE_EXT")"
 assert_eq "p76_core_dbg_parity" "$P76_OUT" "$("$TMP_DIR/p76_core_dbg$EXE_EXT")"
@@ -503,7 +503,7 @@ def main(): Void = {
     printLn(intToStr(r1) + "|" + intToStr(r2))
 }
 EOF
-"$SIDRA_BIN" -e -o "$TMP_DIR/p76_cabi_cb.ll" "$TMP_DIR/p76_cabi_cb.sdr"
+"$SIDRA_BIN" --gc-verify -e -o "$TMP_DIR/p76_cabi_cb.ll" "$TMP_DIR/p76_cabi_cb.sdr"
 verify_ir "$TMP_DIR/p76_cabi_cb.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
     -x ir "$TMP_DIR/p76_cabi_cb.ll" -x c "$TMP_DIR/p76_cb_helper.c" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \

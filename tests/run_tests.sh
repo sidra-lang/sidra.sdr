@@ -609,7 +609,7 @@ fi
 echo "PASS [missing_superclass_rejected]: rejected missing superclass instance"
 PASS=$((PASS + 1))
 
-# 12. Retired `wasm32` target & flag diagnostics (`--target wasm32`, `--strip`, `--slim-runtime`, `[target.wasm32]`)
+# 12. Retired `wasm32` target & flag diagnostics (`--target wasm32`, `--slim-runtime`, `[target.wasm32]`, `slim_runtime`)
 cat > "$TMP_DIR/t12_retire.sdr" << 'EOF'
 def main(): Void = ()
 EOF
@@ -622,7 +622,7 @@ if ! printf '%s\n' "$T12_ERR" | grep -q "retired" || ! printf '%s\n' "$T12_ERR" 
     echo "FAIL [wasm32_retired_cli_msg]: unexpected error: $T12_ERR" >&2
     exit 1
 fi
-for bad_flag in --strip --slim-runtime; do
+for bad_flag in --slim-runtime; do
     F_ERR="$("$SIDRA_BIN" "$bad_flag" "$TMP_DIR/t12_retire.sdr" 2>&1 || true)"
     if "$SIDRA_BIN" "$bad_flag" "$TMP_DIR/t12_retire.sdr" >/dev/null 2>&1; then
         echo "FAIL [wasm32_retired_flag]: expected $bad_flag to fail" >&2
@@ -693,7 +693,7 @@ if ! printf '%s\n' "$T12_DEP_ERR" | grep -q "t12_retire_dep" || ! printf '%s\n' 
     echo "FAIL [wasm32_retired_dep_toml_msg]: unexpected error: $T12_DEP_ERR" >&2
     exit 1
 fi
-for bad_key in "strip = true" "slim_runtime = true"; do
+for bad_key in "slim_runtime = true"; do
     cat > "$T12_PROJ/sidra.toml" << EOF
 name = "t12_retire_proj"
 version = "0.1.0"
@@ -711,7 +711,7 @@ EOF
         exit 1
     fi
 done
-echo "PASS [wasm32_retired_diagnostics]: --target wasm32, --strip, --slim-runtime, [target.wasm32], strip & slim_runtime rejected cleanly"
+echo "PASS [wasm32_retired_diagnostics]: --target wasm32, --slim-runtime, [target.wasm32] & slim_runtime rejected cleanly"
 PASS=$((PASS + 1))
 
 # 13. Mode-Polymorphic `Send` Closures & Implicit Mode-Lifted ADTs (Positive + 8 Negative Soundness Checks)
@@ -14968,7 +14968,7 @@ fi
 "$SIDRA_BIN" --no-cache -e -o "$TMP_DIR/t_wide_tdesc.ll" tests/gc_wide_typedesc.sdr
 grep -q "@gc_alloc_typed" "$TMP_DIR/t_wide_tdesc.ll" || fail "gc_wide_typedesc_ir" "missing @gc_alloc_typed"
 grep -q "\[2 x i64\]" "$TMP_DIR/t_wide_tdesc.ll" || fail "gc_wide_typedesc_ir" "missing [2 x i64] multi-word bitmap"
-"$SIDRA_BIN" --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wide_tdesc$EXE_EXT" tests/gc_wide_typedesc.sdr
+"$SIDRA_BIN" --no-cache -O2 --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wide_tdesc$EXE_EXT" tests/gc_wide_typedesc.sdr
 WIDE_OUT="$(SIDRA_GC_VERIFY_WB=1 SIDRA_GC_MARK_THREADS=4 "$TMP_DIR/t_wide_tdesc$EXE_EXT")"
 assert_eq "gc_wide_typedesc_exec" "67751378" "$WIDE_OUT"
 
@@ -15047,6 +15047,7 @@ static int run_case(int use_slot_wb) {
 int main(void) {
     volatile int anchor = 0;
     gc_init_with_stack(262144, (void *)&anchor);
+    gc_verify_register_hooks();
     gc_enable_generational();
     gc_register_root((void **)&g_root_slot);
     if (run_case(1) != 0) return 1;
@@ -16569,7 +16570,7 @@ if ! awk '/^define .*@makeColorArr\(/,/^}/' "$TMP_DIR/t67_niche.ll" | grep -q "g
 fi
 PASS=$((PASS + 1))
 
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_niche$EXE_EXT" "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr"
+"$SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_niche$EXE_EXT" "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr"
 assert_eq "t67_niche_native" "$EXPECTED_T67" "$("$TMP_DIR/t67_niche$EXE_EXT")"
 assert_eq "t67_niche_gc_stress" "$EXPECTED_T67" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t67_niche$EXE_EXT")"
 
@@ -16715,7 +16716,7 @@ def main(): Void = {
 }
 EOF
 EXPECTED_T67_EDGE="SSSSSSSSSSSS|SS|NNN|0N|WN|J|B2|SPSN"
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_edge$EXE_EXT" "$TMP_DIR/t67_sentinel_and_edge.sdr"
+"$SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_edge$EXE_EXT" "$TMP_DIR/t67_sentinel_and_edge.sdr"
 assert_eq "t67_sentinel_edge_native" "$EXPECTED_T67_EDGE" "$("$TMP_DIR/t67_edge$EXE_EXT")"
 assert_eq "t67_sentinel_edge_gc_stress" "$EXPECTED_T67_EDGE" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t67_edge$EXE_EXT")"
 
@@ -16873,7 +16874,7 @@ if ! awk '/^define internal .*@.*vecPop.*RevSix/,/^}/' "$TMP_DIR/t67_bzero_dbg.l
     exit 1
 fi
 PASS=$((PASS + 1))
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_bzero$EXE_EXT" "$TMP_DIR/t67_boxed_zero_init.sdr"
+"$SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_bzero$EXE_EXT" "$TMP_DIR/t67_boxed_zero_init.sdr"
 assert_eq "t67_boxed_zero_init_native" "$EXPECTED_T67_BZERO" "$("$TMP_DIR/t67_bzero$EXE_EXT")"
 assert_eq "t67_boxed_zero_init_gc_stress" "$EXPECTED_T67_BZERO" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t67_bzero$EXE_EXT")"
 
@@ -17110,7 +17111,7 @@ for flag_stride in -2147483647 -2147483645 -2147483582; do
         exit 1
     fi
 done
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT" "$TMP_DIR/t69_exact_array_bitmaps.sdr"
+"$SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT" "$TMP_DIR/t69_exact_array_bitmaps.sdr"
 assert_eq "t69_exact_array_native" "$EXPECTED_T69" "$("$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT")"
 assert_eq "t69_exact_array_gc_stress" "$EXPECTED_T69" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
@@ -18235,7 +18236,7 @@ for fn in treeId directId mutAId badId wrapOptId optWrapOptId fixId muId bigRecI
         exit 1
     fi
 done
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t71_ptr_broken_rec_unbox$EXE_EXT" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
+"$SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t71_ptr_broken_rec_unbox$EXE_EXT" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
 assert_eq "t71_ptr_broken_rec_native" "$EXPECTED_T71" "$("$TMP_DIR/t71_ptr_broken_rec_unbox$EXE_EXT")"
 assert_eq "t71_ptr_broken_rec_gc_stress" "$EXPECTED_T71" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t71_ptr_broken_rec_unbox$EXE_EXT")"
 "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t71_ptr_broken_rec_dbg$EXE_EXT" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
@@ -18739,7 +18740,7 @@ if ! grep -qE '^define .*fastcc .*ptr @optListId\(ptr ([^,()]|\([^)]*\))*%arg0\)
     grep -E '^define .*@optListId\(' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_nullable_boxed$EXE_EXT" "$TMP_DIR/t72_nullable_boxed.sdr"
+"$SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_nullable_boxed$EXE_EXT" "$TMP_DIR/t72_nullable_boxed.sdr"
 assert_eq "t72_nullable_boxed_native" "$EXPECTED_T72" "$("$TMP_DIR/t72_nullable_boxed$EXE_EXT")"
 assert_eq "t72_nullable_boxed_gc_stress" "$EXPECTED_T72" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t72_nullable_boxed$EXE_EXT")"
 "$SIDRA_BIN" -g -e -o "$TMP_DIR/t72_nullable_boxed_dbg.ll" "$TMP_DIR/t72_nullable_boxed.sdr"
@@ -22265,7 +22266,7 @@ PASS=$((PASS + 1))
 T87_ROOT="$TMP_DIR/t87_p41_gc_alloc"
 mkdir -p "$T87_ROOT"
 mkdir -p "$T87_ROOT/layout/codegen"
-cp runtime/src/rt_core.sdr runtime/src/rt_externs.sdr "$T87_ROOT/layout/"
+cp runtime/src/rt_types.sdr runtime/src/rt_externs.sdr "$T87_ROOT/layout/"
 cp src/codegen/alloc_layout.sdr "$T87_ROOT/layout/codegen/"
 "$SIDRA_BIN" --freestanding --no-project --src-root "$T87_ROOT/layout" -e tests/alloc_layout.sdr -o "$T87_ROOT/layout.ll"
 printf '%s\n' 'extern int check_alloc_layout(void);' 'int main(void) { return check_alloc_layout(); }' > "$T87_ROOT/layout.c"
@@ -22438,7 +22439,7 @@ if [ "$T87_LINK_RC" -eq 0 ] || ! printf "%s\n" "$T87_LINK_ERR" | grep -q "gc_all
     exit 1
 fi
 
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$T87_ROOT/p41_alloc$EXE_EXT" "$T87_ROOT/p41_alloc.sdr"
+"$SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -o "$T87_ROOT/p41_alloc$EXE_EXT" "$T87_ROOT/p41_alloc.sdr"
 T87_EXPECTED="483600|4234|1101765|690"
 assert_eq "p41_alloc_native" "$T87_EXPECTED" "$("$T87_ROOT/p41_alloc$EXE_EXT")"
 assert_eq "p41_alloc_stress_poison" "$T87_EXPECTED" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T87_ROOT/p41_alloc$EXE_EXT")"
@@ -22453,6 +22454,7 @@ cat > "$T87_ROOT/test_masked_c_api.c" << 'EOF'
 
 int main(void) {
     int anchor = 0;
+    gc_verify_register_hooks();
     gc_init_with_stack(131072, &anchor);
     gc_enable_generational();
     /* Force nursery creation and recycle under poison so reused memory contains 0xDE */
@@ -22507,6 +22509,7 @@ __attribute__((noinline)) static void make_12mib_garbage(void) {
 
 int main(void) {
     int anchor = 0;
+    gc_verify_register_hooks();
     gc_init_with_stack(131072, &anchor);
     gc_enable_generational();
     gc_set_thresholds(256u * mib, 512u * mib);
@@ -25218,6 +25221,7 @@ __attribute__((noinline)) static void clobber_stack(void) {
 
 int main(int argc, char **argv) {
     int anchor = 0;
+    gc_verify_register_hooks();
     gc_init_with_stack(131072, &anchor);
     gc_enable_generational();
 
@@ -25567,6 +25571,7 @@ static void *g_root_slots[300];
 
 int main(int argc, char **argv) {
     int anchor = 0;
+    gc_verify_register_hooks();
     gc_init_with_stack(131072, &anchor);
     gc_enable_generational();
 
@@ -26061,6 +26066,7 @@ __attribute__((noinline)) static void build_sparse_nurseries(void) {
 
 int main(void) {
     int anchor = 0;
+    gc_verify_register_hooks();
     gc_init_with_stack(32768, &anchor);
     gc_enable_generational_atomic();
     gc_register_root((void **)&g_keep_head);
@@ -26113,8 +26119,8 @@ EOF
 assert_eq "t89_pal_only_run" "PAL_ISOLATED_OK" "$("$T89_DIR/t89_pal_only$EXE_EXT")"
 if [ "$IS_WIN" = "0" ]; then
     T89_PAL_SYMS="$(nm "$T89_DIR/t89_pal_only$EXE_EXT")"
-    if printf '%s\n' "$T89_PAL_SYMS" | awk '{s=$NF; sub(/^_/, "", s); print s}' | grep -E '^(sdr_os_stat|sdr_net_tcp_listen|sdr_poll_create|sdr_proc_spawn)$' >/dev/null 2>&1; then
-        echo "FAIL [t89_pal_only_isolation]: minimal binary unexpectedly pulled in sdr_os_fs/net/poll/proc" >&2
+    if printf '%s\n' "$T89_PAL_SYMS" | awk '{s=$NF; sub(/^_/, "", s); print s}' | grep -E '^(sdr_os_stat|sdr_net_tcp_listen|sdr_poll_create|sdr_proc_spawn|sdr_task_spawn|sdr_fiber_spawn|sdr_mvar_new|sdr_chan_new64|gc_verify_register_hooks|rt_gc_verify_wb_impl|gc_verify_wb_impl)$' >/dev/null 2>&1; then
+        echo "FAIL [t89_pal_only_isolation]: minimal binary unexpectedly pulled in sdr_os_fs/net/poll/proc/conc/gc_verify" >&2
         exit 1
     fi
 fi
@@ -26435,7 +26441,7 @@ assert_eq "t89_escaping_cell_neg_msg" "1" "$(grep -c "freestanding mode forbids 
 
 # 89ak. Track A3: freestanding native unsigned 64-bit intrinsics (__rtULt..__rtURem), UInt16 fields & C-ABI, CArray inline arrays, real runtime struct layout parity (non-null base), SysV x86_64 CAbiPair spill, & non-freestanding isolation
 cat > "$T89_DIR/t89_a3_layout.sdr" << 'EOF'
-use rt_core.*
+use rt_types.*
 
 extern data PairArr {
     xs: CArray N2 Int,
@@ -30965,7 +30971,7 @@ def main(): Void = {
     printLn(if (ok) "TRMC_GC_EVAC_OK" else "TRMC_GC_EVAC_FAIL")
 }
 EOF
-"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_gc_evac.sdr" -o "$T100_DIR/trmc_gc_evac_o2$EXE_EXT"
+"$SIDRA_BIN" -O2 --gc-verify --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_gc_evac.sdr" -o "$T100_DIR/trmc_gc_evac_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_gc_evac.sdr" -o "$T100_DIR/trmc_gc_evac_dev$EXE_EXT"
 assert_eq "p65_trmc_gc_evac_o2" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_o2$EXE_EXT")"
 assert_eq "p65_trmc_gc_evac_dev" "TRMC_GC_EVAC_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T100_DIR/trmc_gc_evac_dev$EXE_EXT")"
@@ -33775,7 +33781,7 @@ EOF
 
 "$SIDRA_BIN" -c -e -O2 -o "$T102_DIR/p72_attrs.ll" "$T102_DIR/p72_attrs.sdr"
 "$SIDRA_BIN" -g -e -o "$T102_DIR/p72_attrs_dbg.ll" "$T102_DIR/p72_attrs.sdr"
-"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$T102_DIR/p72_attrs_o2$EXE_EXT" "$T102_DIR/p72_attrs.sdr"
+"$SIDRA_BIN" -O2 --gc-verify --runtime "$SIDRA_RUNTIME" -o "$T102_DIR/p72_attrs_o2$EXE_EXT" "$T102_DIR/p72_attrs.sdr"
 EXPECTED_T102="109|60|15|17|18|18|20|42|15|1|5|0|1|0|1|0|21|2|2"
 assert_eq "p72_attrs_o2" "$EXPECTED_T102" "$("$T102_DIR/p72_attrs_o2$EXE_EXT")"
 assert_eq "p72_attrs_gc_stress" "$EXPECTED_T102" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T102_DIR/p72_attrs_o2$EXE_EXT")"
@@ -34338,7 +34344,7 @@ if grep -q "warning\[" "$T101_DIR/pzc_check.out"; then
     exit 1
 fi
 SIDRA_HOF_STATS=1 "$SIDRA_BIN" -O2 -c -e tests/plate_zero_cost.sdr -o "$T101_DIR/pzc.ll" 2> "$T101_DIR/pzc_hof.err"
-"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/plate_zero_cost.sdr -o "$T101_DIR/pzc_o2$EXE_EXT"
+"$SIDRA_BIN" -O2 --gc-verify --runtime "$SIDRA_RUNTIME" tests/plate_zero_cost.sdr -o "$T101_DIR/pzc_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" tests/plate_zero_cost.sdr -o "$T101_DIR/pzc_dev$EXE_EXT"
 assert_eq "p1_plate_zero_cost_o2_gc_evac" "PLATE_ZERO_COST_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T101_DIR/pzc_o2$EXE_EXT")"
 assert_eq "p1_plate_zero_cost_dev_gc_evac" "PLATE_ZERO_COST_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T101_DIR/pzc_dev$EXE_EXT")"
@@ -34487,7 +34493,7 @@ if ! printf '%s\n' "$T122_DOC" | grep -q "pub opaque data Poller"; then
     echo "FAIL [sys_poll_doc]: missing Poller in sidra doc sys.poll" >&2
     exit 1
 fi
-"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 tests/sys_poll_test.sdr -o "$T122_DIR/sys_poll_test$EXE_EXT"
+"$SIDRA_BIN" --contracts=check --gc-verify --runtime "$SIDRA_RUNTIME" -O2 tests/sys_poll_test.sdr -o "$T122_DIR/sys_poll_test$EXE_EXT"
 "$SIDRA_BIN" --no-project -O2 -e tests/sys_poll_test.sdr -o "$T122_DIR/sys_poll_test.ll"
 cat > "$T122_DIR/with_foreign_escape_neg.sdr" << 'EOF'
 use sys.ffi.{foreignAlloc, withForeign}
@@ -34534,7 +34540,7 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" --no-project -O2 -c -e "$T122_DIR/with_foreign_escape_neg.sdr" -o "$T122_DIR/with_foreign_escape_neg.ll"
-"$SIDRA_BIN" --no-project --contracts=check --runtime "$SIDRA_RUNTIME" -O2 "$T122_DIR/with_foreign_escape_neg.sdr" -o "$T122_DIR/with_foreign_escape_neg$EXE_EXT"
+"$SIDRA_BIN" --no-project --contracts=check --gc-verify --runtime "$SIDRA_RUNTIME" -O2 "$T122_DIR/with_foreign_escape_neg.sdr" -o "$T122_DIR/with_foreign_escape_neg$EXE_EXT"
 assert_eq "with_foreign_escape_neg_run" "WITH_FOREIGN_NEG_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T122_DIR/with_foreign_escape_neg$EXE_EXT")"
 "$PYTHON" - "$T122_DIR/sys_poll_test.ll" "$T122_DIR/with_foreign_escape_neg.ll" << 'PYEOF'
 import re, sys
@@ -34903,12 +34909,12 @@ if [ "$T123_NS_RC" -eq 0 ] || ! printf '%s\n' "$T123_NS_OUT" | grep -qi "Send"; 
     echo "FAIL [fiber_send_constraint]: expected non-Send closure in fiberSpawn to fail with Send error, rc=$T123_NS_RC out=$T123_NS_OUT" >&2
     exit 1
 fi
-"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 tests/fiber_runtime_test.sdr -o "$T123_DIR/fiber_runtime_test$EXE_EXT"
+"$SIDRA_BIN" --contracts=check --gc-verify --runtime "$SIDRA_RUNTIME" -O2 tests/fiber_runtime_test.sdr -o "$T123_DIR/fiber_runtime_test$EXE_EXT"
 assert_eq "fiber_runtime_4w_evac" "FIBER_RUNTIME_ALL_OK" "$(SIDRA_FIBER_THREADS=4 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T123_DIR/fiber_runtime_test$EXE_EXT")"
 assert_eq "fiber_runtime_1w_evac" "FIBER_RUNTIME_ALL_OK" "$(SIDRA_FIBER_THREADS=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T123_DIR/fiber_runtime_test$EXE_EXT")"
 # Verify Linux arm64 codegen never caches TPIDR_EL0 across suspending fiber operations
 if "$CC" -target aarch64-unknown-linux-gnu -O2 -x c -c /dev/null -o /dev/null 2>/dev/null; then
-    "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$T123_DIR/rt_check.ll"
+    "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/conc.sdr -o "$T123_DIR/rt_check.ll"
     "$CC" -target aarch64-unknown-linux-gnu -O2 -Wno-override-module -x ir -S "$T123_DIR/rt_check.ll" -o "$T123_DIR/rt_check.s"
     "$PYTHON" - "$T123_DIR/rt_check.s" << 'PYEOF'
 import re, sys
@@ -34920,6 +34926,171 @@ for fn in ["sdr_mvar_take", "sdr_mvar_put", "sdr_mvar_read", "sdr_chan_send", "s
 PYEOF
 fi
 echo "PASS [fiber_runtime]: M:N work-stealing Fibers, Timer Heap, Fiber-aware MVar/Chan/waitAny/sleepMs, Uncolored Netpoller TCP Echo, NonBlocking/Deadlines/Callbacks, TLS audit & Evacuating STW GC verified"
+PASS=$((PASS + 1))
+
+# 124. Binary Size Optimizations: Runtime Decoupling (conc.o/gc_verify.o), Native Dead-Strip & --strip, @llvm.used Exports, --no-main Pruning, WasmGC Dedup & Glue Pruning, JS Reachability DCE & Prelude Tree-Shaking
+T124_DIR="$TMP_DIR/t124_binary_size_opt"
+mkdir -p "$T124_DIR"
+
+# 124a. Allocating non-concurrent CLI omits conc.o and gc_verify.o; --gc-verify links gc_verify.o; --strip & [target.native].strip = true work
+cat > "$T124_DIR/alloc_cli.sdr" << 'EOF'
+use std.str.{intToStr}
+
+def unusedHelper(n: Int): Int = if (n <= 1) 1 else n * unusedHelper(n - 1)
+def deadPureGlobal: Int = 1234567
+
+def listStrLen(l: List String, acc: Int): Int = match l {
+    Nil -> acc,
+    Cons(h, t) -> listStrLen(t, acc + strLen(h))
+}
+
+def main(): Void = {
+    let xs = Cons("alpha", Cons("beta", Cons("gamma", Nil)));
+    printLn("ALLOC_CLI:" + intToStr(listStrLen(xs, 0)))
+}
+EOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" -o "$T124_DIR/alloc_cli_o2$EXE_EXT"
+"$SIDRA_BIN" -O2 --strip --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" -o "$T124_DIR/alloc_cli_strip$EXE_EXT"
+"$SIDRA_BIN" -O2 --gc-verify --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" -o "$T124_DIR/alloc_cli_gcv$EXE_EXT"
+assert_eq "t124_alloc_cli_o2" "ALLOC_CLI:14" "$("$T124_DIR/alloc_cli_o2$EXE_EXT")"
+assert_eq "t124_alloc_cli_strip" "ALLOC_CLI:14" "$("$T124_DIR/alloc_cli_strip$EXE_EXT")"
+assert_eq "t124_alloc_cli_gcv" "ALLOC_CLI:14" "$(SIDRA_GC_VERIFY_WB=1 SIDRA_GC_STRESS=1 "$T124_DIR/alloc_cli_gcv$EXE_EXT")"
+# Verify unlinked gc_verify warns once on SIDRA_GC_VERIFY_WB=1 instead of failing silently
+T124_WARN="$(SIDRA_GC_STRESS=1 SIDRA_GC_VERIFY_WB=1 "$T124_DIR/alloc_cli_o2$EXE_EXT" 2>&1 >/dev/null || true)"
+if ! printf '%s\n' "$T124_WARN" | grep -q "gc_verify is not linked"; then
+    echo "FAIL [t124_gc_verify_warn]: expected one-time warning when SIDRA_GC_VERIFY_WB=1 without --gc-verify, got: $T124_WARN" >&2
+    exit 1
+fi
+if [ "$IS_WIN" = "0" ]; then
+    T124_O2_SYMS="$(nm "$T124_DIR/alloc_cli_o2$EXE_EXT" | awk '{s=$NF; sub(/^_/, "", s); print s}')"
+    if printf '%s\n' "$T124_O2_SYMS" | grep -E '^(sdr_task_spawn|sdr_fiber_spawn|sdr_mvar_new|sdr_chan_new64|gc_verify_register_hooks|rt_gc_verify_wb_impl|gc_verify_wb_impl|gc_verify_major_impl)$' >/dev/null 2>&1; then
+        echo "FAIL [t124_runtime_decouple]: allocating non-concurrent release binary unexpectedly pulled in conc.o or gc_verify.o" >&2
+        exit 1
+    fi
+    T124_GCV_SYMS="$(nm "$T124_DIR/alloc_cli_gcv$EXE_EXT" | awk '{s=$NF; sub(/^_/, "", s); print s}')"
+    if ! printf '%s\n' "$T124_GCV_SYMS" | grep -q '^gc_verify_register_hooks$'; then
+        echo "FAIL [t124_gc_verify_linked]: expected --gc-verify binary to link gc_verify_register_hooks" >&2
+        exit 1
+    fi
+    T124_SZ_O2="$(wc -c < "$T124_DIR/alloc_cli_o2$EXE_EXT")"
+    T124_SZ_STRIP="$(wc -c < "$T124_DIR/alloc_cli_strip$EXE_EXT")"
+    if [ "$T124_SZ_STRIP" -gt "$T124_SZ_O2" ]; then
+        echo "FAIL [t124_strip_size]: expected --strip ($T124_SZ_STRIP) <= unstripped ($T124_SZ_O2)" >&2
+        exit 1
+    fi
+fi
+
+# 124b. [target.native].strip = true + @llvm.used export preservation + --no-main pruning
+T124_PROJ="$T124_DIR/strip_proj"
+mkdir -p "$T124_PROJ/src"
+cat > "$T124_PROJ/sidra.toml" << 'EOF'
+name = "strip_proj"
+version = "0.1.0"
+
+[target.native]
+strip = true
+exports = ["keepViaExportFlag"]
+EOF
+cat > "$T124_PROJ/src/main.sdr" << 'EOF'
+extern "keep_c_export_sym" def keepCExport(x: Int): Int = x + 10
+pub def keepViaExportFlag(x: Int): Int = x + 20
+def deadInternalFn(x: Int): Int = x * 999
+def deadPureConst: Int = 77777
+
+def main(): Void = printLn("STRIP_PROJ_OK")
+EOF
+ABS_SIDRA_124="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_124="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+(cd "$T124_PROJ" && "$ABS_SIDRA_124" build --release --runtime "$ABS_RT_124" -o "$T124_DIR/strip_proj_bin$EXE_EXT")
+assert_eq "t124_strip_proj_run" "STRIP_PROJ_OK" "$("$T124_DIR/strip_proj_bin$EXE_EXT")"
+"$SIDRA_BIN" -O2 -e --export keepViaExportFlag "$T124_PROJ/src/main.sdr" -o "$T124_DIR/strip_proj.ll"
+if ! grep -q "@llvm.used" "$T124_DIR/strip_proj.ll" || ! grep -q "keep_c_export_sym" "$T124_DIR/strip_proj.ll" || ! grep -q "keepViaExportFlag" "$T124_DIR/strip_proj.ll"; then
+    echo "FAIL [t124_llvm_used]: expected @llvm.used to preserve keep_c_export_sym and keepViaExportFlag" >&2
+    exit 1
+fi
+# Verify --no-main (iOS/appex/owns_main) runs pruneNativeExecutable (drops dead private helper & dead pure global, retains extern & pub def)
+cat > "$T124_DIR/nomain_appex.sdr" << 'EOF'
+def deadPrivateHelper(x: Int): Int = x * 31337
+def deadPureGlobalNomain: Int = 424242
+extern "appex_entry_sym" def appexEntry(x: Int): Int = x + 1
+pub def keptPubApi(x: Int): Int = x + 2
+EOF
+"$SIDRA_BIN" -O2 --no-main -e "$T124_DIR/nomain_appex.sdr" -o "$T124_DIR/nomain_appex.ll"
+if grep -q "deadPrivateHelper" "$T124_DIR/nomain_appex.ll" || grep -q "deadPureGlobalNomain" "$T124_DIR/nomain_appex.ll"; then
+    echo "FAIL [t124_nomain_prune]: expected --no-main to prune deadPrivateHelper and deadPureGlobalNomain" >&2
+    exit 1
+fi
+if ! grep -q "appex_entry_sym" "$T124_DIR/nomain_appex.ll" || ! grep -q "keptPubApi" "$T124_DIR/nomain_appex.ll"; then
+    echo "FAIL [t124_nomain_keep]: expected --no-main to retain appex_entry_sym and keptPubApi" >&2
+    exit 1
+fi
+
+# 124c. WasmGC duplicate function deduplication + companion .mjs glue pruning + JS reachability DCE & prelude tree-shaking
+cat > "$T124_DIR/wgc_dedup.sdr" << 'EOF'
+use std.str.{intToStr}
+
+def dupA(n: Int): Int = if (n <= 0) 0 else n + dupA(n - 1)
+def dupB(n: Int): Int = if (n <= 0) 0 else n + dupB(n - 1)
+def dupC(n: Int): Int = if (n <= 0) 0 else n + dupC(n - 1)
+def dupD(n: Int): Int = if (n <= 0) 0 else n + dupD(n - 1)
+def wrap1(n: Int): Int = dupA(n) + 1
+def wrap2(n: Int): Int = dupB(n) + 1
+def wrap3(n: Int): Int = dupC(n) + 1
+def wrap4(n: Int): Int = dupD(n) + 1
+def deadJsFn(x: Int): Int = x * 123456
+def deadJsGlobal: Int = 987654
+
+def main(): Void = {
+    let s = wrap1(5) + wrap2(5) + wrap3(5) + wrap4(5);
+    printLn("DEDUP:" + intToStr(s))
+}
+EOF
+"$SIDRA_BIN" --target wasm-gc -o "$T124_DIR/wgc_dedup.wasm" "$T124_DIR/wgc_dedup.sdr"
+"$SIDRA_BIN" --target js -o "$T124_DIR/wgc_dedup_js.mjs" "$T124_DIR/wgc_dedup.sdr"
+# WasmGC glue should omit unused fmt_f64 import
+if grep -q "fmt_f64" "$T124_DIR/wgc_dedup.mjs"; then
+    echo "FAIL [t124_wgc_glue_prune]: expected minimal wasm-gc glue to omit unused fmt_f64" >&2
+    exit 1
+fi
+# JS backend should prune deadJsFn, deadJsGlobal, and unused SIMD/FMA prelude helpers
+if grep -q "deadJsFn\|deadJsGlobal\|_sdr_simd\|_sdr_fma\|_sdr_ptr_alloc" "$T124_DIR/wgc_dedup_js.mjs"; then
+    echo "FAIL [t124_js_dce]: expected JS output to prune deadJsFn, deadJsGlobal, and unused prelude helpers" >&2
+    exit 1
+fi
+# Verify WasmGC binary actually merged the 4 identical recursive dup* and 4 identical wrap* functions
+"$PYTHON" - "$T124_DIR/wgc_dedup.wasm" << 'PYEOF'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert data[:8] == b"\x00asm\x01\x00\x00\x00", "bad wasm header"
+i = 8
+def uleb():
+    global i
+    val = shift = 0
+    while True:
+        b = data[i]; i += 1
+        val |= (b & 0x7f) << shift
+        if (b & 0x80) == 0:
+            return val
+        shift += 7
+fn_bodies = []
+while i < len(data):
+    sec_id = data[i]; i += 1
+    sec_len = uleb()
+    end = i + sec_len
+    if sec_id == 10:
+        cnt = uleb()
+        for _ in range(cnt):
+            bsz = uleb()
+            fn_bodies.append(data[i:i+bsz])
+            i += bsz
+    i = end
+assert len(fn_bodies) == len(set(fn_bodies)), f"expected zero exact duplicate wasm-gc function bodies, found {len(fn_bodies)} total vs {len(set(fn_bodies))} unique"
+PYEOF
+if command -v node >/dev/null 2>&1; then
+    assert_eq "t124_wgc_dedup_run" "DEDUP:64" "$(node "$T124_DIR/wgc_dedup.mjs")"
+    assert_eq "t124_js_dce_run" "DEDUP:64" "$(node "$T124_DIR/wgc_dedup_js.mjs")"
+fi
+echo "PASS [binary_size_opt]: runtime decoupling, native dead-strip/--strip/@llvm.used, --no-main pruning, WasmGC dedup & glue pruning, and JS DCE/prelude tree-shaking verified"
 PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 
