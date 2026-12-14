@@ -48,7 +48,7 @@ use ast.{
 }
 use parser.{desugarResolvedAmbigTry, formContainsTry}
 use diag.{
-    DiagNote, findClosestName, didYouMeanHint,
+    DiagNote, DiagRecord, findClosestName, didYouMeanHint,
     formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagGetFile, diagEmitWarn, diagWarnSeq, diagRestoreWarnSeq,
     diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings,
     diagLastError, diagRestoreLastError, diagRestoreParallelLastError, diagClearParallelRecords,
@@ -73,6 +73,8 @@ use infer.unify.{
     ConceptQueryDep, recordConceptQuery, TySubst, tySubstNew, cloneInferCtxForRecheck, cloneInferCtxForAmbigProbe, makeAmbigProbeEnv, typeContainsFresh, cloneInferCtxForPass6Retry,
     substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots,
     tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, tySubstMarkNumLit, prettyTypeForOrigin, UnannFtvTracker, PendingWarn,
+    TySubstTxnMark, tySubstPushTxn, tySubstCommitNestedTxn, tySubstRollbackNestedTxn,
+    importTrialType, importTrialTypeRec,
     freezeMap, freezeMapWithOverlay, frozenMapEmpty,
     ParFrozenCtx, buildParFrozenCtx, ParInferSnapshot, buildParInferSnapshot, initWorkerInferCtx, emitInferWarn, LamFrame, InferCtx,
     modulePrefixOf, instancesForConcept, TypeEnv, EnvBase, EnvBaseMap,
@@ -1610,100 +1612,316 @@ def ambigReferencedBoundDecls(f: Form, boundDecls: List VarDecl): List VarDecl =
     },
 }
 
-def ambigZipConcreteParamHints(ps: List VarDecl, expPs: List Type): List VarDecl = match (ps, expPs) {
-    (Cons(vd, pr), Cons(et, er)) -> {
-        let nvd = match vd.vscm {
-            ScmSlot if (!typeContainsFresh(et) && match ftvOrdered(et) { Nil -> true, _ -> false }) ->
-                VarDecl { vname: vd.vname, vscm: ScmMono(et) },
-            _ -> vd,
-        };
-        Cons(nvd, ambigZipConcreteParamHints(pr, er))
+def ambigWithQualOverlay(ctx: InferCtx, quals: List (String, String), body: () -> t): t = match quals {
+    Nil -> body(),
+    _ -> {
+        let prev = @ctx.ambigQualMap;
+        let next: Map String String = mapWithCapacity(mapLen(prev) + listLen(quals));
+        forEach(mapEntries(prev), entry -> { let (k, v) = entry; mapInsert(next, k, v) });
+        forEach(quals, entry -> { let (k, v) = entry; mapInsert(next, k, v) });
+        ctx.ambigQualMap <- next;
+        let res = body();
+        ctx.ambigQualMap <- prev;
+        res
     },
-    _ -> ps,
 }
 
+def ambigExprFreeOfNames(e: Form, names: List String): Bool = match names {
+    Nil -> true,
+    _ -> {
+        let refs: Map String Bool = mapNew();
+        collectFormFreeVarNames(e, Nil, refs);
+        !any(names, nm -> mapContains(refs, nm))
+    },
+}
+
+def ambigHasNestedAmbig(e: Form): Bool =
+    anyNode(e, n -> match n.node { ExAmbigCond(_) -> true, _ -> false })
+
+def ambigRightEdgeCrossesLambda(f: Form): Bool = match f.node {
+    ExUn(_, inner) if (f.pos.end == inner.pos.end) -> ambigRightEdgeCrossesLambda(inner),
+    ExBin(_, l, r) if (ambigIsUnparenInfix(f, l, r)) -> ambigRightEdgeCrossesLambda(r),
+    ExApply(fnF, args) -> match (fnF.node, args) {
+        (ExVar(fnm), Cons(arg, Nil)) if ((fnm == "$gs$cellGet" || fnm == "$gs$cellNew") && f.pos.end == arg.pos.end) ->
+            ambigRightEdgeCrossesLambda(arg),
+        (ExVar(fnm), Cons(l, Cons(r, Nil)))
+            if ((fnm == "$gs$cellSet" || strStartsWith(shortSymName(fnm), "$op$")) && ambigIsUnparenInfix(f, l, r)) ->
+            ambigRightEdgeCrossesLambda(r),
+        _ -> false,
+    },
+    ExIf(c, t, e) ->
+        if (ambigIsImplies(f, c, t, e) || ambigIsUnparenIfNoElse(f, c, t, e)) ambigRightEdgeCrossesLambda(t)
+        else if (ambigIsUnparenIfWithElse(f, c, t, e)) ambigRightEdgeCrossesLambda(e)
+        else false,
+    ExWhile(_, b) if (f.pos.end == b.pos.end) -> ambigRightEdgeCrossesLambda(b),
+    ExAbs(_, _, body) if (f.pos.end == body.pos.end) -> true,
+    ExMatch(_, Cons(arm, Nil)) if (match arm.guard { None -> true, Some(_) -> false } && f.pos.end == arm.body.pos.end) ->
+        ambigRightEdgeCrossesLambda(arm.body),
+    ExLet(vd, v, b) ->
+        if (strStartsWith(vd.vname, ".iff_l_")) {
+            match b.node {
+                ExLet(vdR, r, _) if (strStartsWith(vdR.vname, ".iff_r_") && ambigIsUnparenInfix(f, v, r)) ->
+                    ambigRightEdgeCrossesLambda(r),
+                _ -> false,
+            }
+        } else if (f.pos.end == b.pos.end) ambigRightEdgeCrossesLambda(b)
+        else false,
+    _ -> false,
+}
+
+def ambigProbeExprTypeInEnv(ctx: InferCtx, env: TypeEnv, e: Form, inLoopVal: Bool): Option Type = {
+    let wBefore = diagWarnSeq();
+    let prevDiag = diagLastError();
+    diagBeginSpeculativeWarnings();
+    let baseUnique = @ctx.unique;
+    let trialCtx = cloneInferCtxForAmbigProbe(ctx, ctx.probeUnwrapTry, inLoopVal);
+    ambigCopyConstraintsToTrial(ctx, trialCtx);
+    let probeEnv = makeAmbigProbeEnv(ctx, env);
+    let out = match inferForm(trialCtx, probeEnv, e) {
+        Ok(infE) -> {
+            let zt = zonkTypeReadOnly(trialCtx.subst, schemeBody(infE.ty));
+            Some(importTrialType(ctx, baseUnique, zt))
+        },
+        Err(_) -> None,
+    };
+    diagDiscardSpeculativeWarnings();
+    diagRestoreLastError(prevDiag);
+    diagRestoreWarnSeq(wBefore);
+    out
+}
+
+def ambigExpectedBinOpRhsType(ctx: InferCtx, env: TypeEnv, fnF: Form, lhsForm: Form, inLoopVal: Bool, sp: Span): Option Type =
+    match fnF.node {
+        ExVar(fnNm) -> match ambigLookupEffectiveScheme(ctx, env, fnNm) {
+            Some(opScm) -> {
+                let wBefore = diagWarnSeq();
+                let prevDiag = diagLastError();
+                diagBeginSpeculativeWarnings();
+                let baseUnique = @ctx.unique;
+                let trialCtx = cloneInferCtxForAmbigProbe(ctx, ctx.probeUnwrapTry, inLoopVal);
+                ambigCopyConstraintsToTrial(ctx, trialCtx);
+                let instOp = instantiateScheme(trialCtx, opScm, sp);
+                let out = match zonkTypeReadOnly(trialCtx.subst, instOp) {
+                    TyArr(_, Cons(p0, Cons(p1, Nil)), _) -> {
+                        let needLhs = typeContainsFresh(p1) || match ftvOrdered(p1) { Nil -> false, _ -> true };
+                        if (needLhs) {
+                            let probeEnv = makeAmbigProbeEnv(ctx, env);
+                            match inferForm(trialCtx, probeEnv, lhsForm) {
+                                Ok(infL) -> {
+                                    let _ = unifyTypes(trialCtx.subst, p0, schemeBody(infL.ty), lhsForm.pos);
+                                    ()
+                                },
+                                Err(_) -> (),
+                            }
+                        };
+                        let zp1 = zonkTypeReadOnly(trialCtx.subst, p1);
+                        Some(importTrialType(ctx, baseUnique, zp1))
+                    },
+                    _ -> None,
+                };
+                diagDiscardSpeculativeWarnings();
+                diagRestoreLastError(prevDiag);
+                diagRestoreWarnSeq(wBefore);
+                out
+            },
+            None -> None,
+        },
+        _ -> None,
+    }
+
 def ambigHoistSharedInLhs(
+    ctx: InferCtx,
     f: Form,
     inLoop: Bool,
+    realEnv: TypeEnv,
     boundDecls: List VarDecl,
-    hintLamParams: (Form, List VarDecl) -> List VarDecl,
-    hoistFn: (Form, Bool, List VarDecl) -> Result Form String
+    expOpt: Option Type,
+    hoistFn: (Form, Bool, TypeEnv, List VarDecl) -> Result Form String
 ): Result Form String = match f.node {
     ExVar(_) -> Ok(f),
     ExUn(uop, inner) if (f.pos.end == inner.pos.end) -> {
-        let ni: Form = ambigHoistSharedInLhs(inner, inLoop, boundDecls, hintLamParams, hoistFn)?;
+        let ni: Form = ambigHoistSharedInLhs(ctx, inner, inLoop, realEnv, boundDecls, None, hoistFn)?;
         Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExUn(uop, ni) })
     },
     ExBin(bop, l, r) if (ambigIsUnparenInfix(f, l, r)) -> {
-        let nl = hoistFn(l, inLoop, boundDecls)?;
-        let nr: Form = ambigHoistSharedInLhs(r, inLoop, boundDecls, hintLamParams, hoistFn)?;
+        let nl = hoistFn(l, inLoop, realEnv, boundDecls)?;
+        let nr: Form = ambigHoistSharedInLhs(ctx, r, inLoop, realEnv, boundDecls, None, hoistFn)?;
         Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBin(bop, nl, nr) })
     },
     ExApply(fnF, args) -> match (fnF.node, args) {
         (ExVar(fnm), Cons(arg, Nil)) if ((fnm == "$gs$cellGet" || fnm == "$gs$cellNew") && f.pos.end == arg.pos.end) -> {
-            let na: Form = ambigHoistSharedInLhs(arg, inLoop, boundDecls, hintLamParams, hoistFn)?;
+            let na: Form = ambigHoistSharedInLhs(ctx, arg, inLoop, realEnv, boundDecls, None, hoistFn)?;
             Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(fnF, [na]) })
         },
         (ExVar(fnm), Cons(l, Cons(r, Nil)))
             if ((fnm == "$gs$cellSet" || strStartsWith(shortSymName(fnm), "$op$")) && ambigIsUnparenInfix(f, l, r)) -> {
-            let nl = hoistFn(l, inLoop, boundDecls)?;
-            let nr: Form = match r.node {
-                ExAbs(ps, rt, body) if (r.pos.end == body.pos.end) -> {
-                    let hintedPs = hintLamParams(fnF, ps);
-                    let bound2 = listAppend(listRev(hintedPs), boundDecls);
-                    let nb: Form = ambigHoistSharedInLhs(body, false, bound2, hintLamParams, hoistFn)?;
-                    Ok(Form { pos: r.pos, ty: r.ty, annot: r.annot, node: ExAbs(ps, rt, nb) })
-                },
-                _ -> ambigHoistSharedInLhs(r, inLoop, boundDecls, hintLamParams, hoistFn),
-            }?;
+            let nl = hoistFn(l, inLoop, realEnv, boundDecls)?;
+            let expR = if (ambigHasNestedAmbig(r)) ambigExpectedBinOpRhsType(ctx, realEnv, fnF, nl, inLoop, f.pos) else None;
+            let nr: Form = ambigHoistSharedInLhs(ctx, r, inLoop, realEnv, boundDecls, expR, hoistFn)?;
             Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(fnF, [nl, nr]) })
         },
         _ -> Ok(f),
     },
     ExIf(c, t, e) ->
         if (ambigIsImplies(f, c, t, e) || ambigIsUnparenIfNoElse(f, c, t, e)) {
-            let nc = hoistFn(c, inLoop, boundDecls)?;
-            let nt: Form = ambigHoistSharedInLhs(t, inLoop, boundDecls, hintLamParams, hoistFn)?;
+            let nc = hoistFn(c, inLoop, realEnv, boundDecls)?;
+            let nt: Form = ambigHoistSharedInLhs(ctx, t, inLoop, realEnv, boundDecls, expOpt, hoistFn)?;
             Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExIf(nc, nt, e) })
         } else if (ambigIsUnparenIfWithElse(f, c, t, e)) {
-            let nc = hoistFn(c, inLoop, boundDecls)?;
-            let nt = hoistFn(t, inLoop, boundDecls)?;
-            let ne: Form = ambigHoistSharedInLhs(e, inLoop, boundDecls, hintLamParams, hoistFn)?;
+            let nc = hoistFn(c, inLoop, realEnv, boundDecls)?;
+            let nt = hoistFn(t, inLoop, realEnv, boundDecls)?;
+            let ne: Form = ambigHoistSharedInLhs(ctx, e, inLoop, realEnv, boundDecls, expOpt, hoistFn)?;
             Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExIf(nc, nt, ne) })
         } else Ok(f),
     ExWhile(c, b) if (f.pos.end == b.pos.end) -> {
-        let nc = hoistFn(c, true, boundDecls)?;
-        let nb: Form = ambigHoistSharedInLhs(b, true, boundDecls, hintLamParams, hoistFn)?;
+        let nc = hoistFn(c, true, realEnv, boundDecls)?;
+        let nb: Form = ambigHoistSharedInLhs(ctx, b, true, realEnv, boundDecls, None, hoistFn)?;
         Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExWhile(nc, nb) })
     },
     ExAbs(ps, rt, body) if (f.pos.end == body.pos.end) -> {
-        let bound2 = listAppend(listRev(ps), boundDecls);
-        let nb: Form = ambigHoistSharedInLhs(body, false, bound2, hintLamParams, hoistFn)?;
-        Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, nb) })
+        if (!ambigHasNestedAmbig(body)) Ok(f)
+        else {
+            let expArrOpt = match resolveExpectedType(ctx, expOpt) {
+                Some(TyArr(_, expPs, expRet)) -> Some((expPs, expRet)),
+                _ -> None,
+            };
+            let expParamTysOpt = match expArrOpt {
+                Some((expPs, _)) if (listLen(expPs) == listLen(ps)) -> Some(expPs),
+                _ -> None,
+            };
+            let curExpPs = cell (match expParamTysOpt { Some(eps) -> eps, None -> Nil });
+            let bindsRev: Cell (List (String, Scheme)) = cell Nil;
+            let declsRev: Cell (List VarDecl) = cell Nil;
+            let bindOk = cell true;
+            forEach(ps, (vd: VarDecl) ->
+                if (@bindOk) {
+                    let expP = match @curExpPs {
+                        Cons(ep, rest) -> { curExpPs <- rest; Some(zonkType(ctx.subst, ep)) },
+                        Nil -> None,
+                    };
+                    let pscmRes = match vd.vscm {
+                        ScmSlot -> Ok(match expP {
+                            Some(ep) if (!isTyError(ep)) -> ScmMono(ep),
+                            _ -> ScmMono(freshVar(ctx)),
+                        }),
+                        existing -> expandScheme(ctx, existing, f.pos),
+                    };
+                    match pscmRes {
+                        Ok(pscm) -> {
+                            bindsRev <- Cons((vd.vname, pscm), @bindsRev);
+                            declsRev <- Cons(VarDecl { vname: vd.vname, vscm: pscm }, @declsRev)
+                        },
+                        Err(_) -> bindOk <- false,
+                    }
+                }
+            );
+            if (!@bindOk) Ok(f)
+            else {
+                let savedLamDepth = @ctx.lamDepth;
+                let innerEnv = envExtendManyAt(realEnv, listRev(@bindsRev), savedLamDepth + 1);
+                let bound2 = listAppend(@declsRev, boundDecls);
+                let bodyExpOpt = match rt {
+                    Some(rtTy) -> match expandType(ctx, rtTy, f.pos) {
+                        Ok(ert) -> Some(ert),
+                        Err(_) -> None,
+                    },
+                    None -> match expArrOpt {
+                        Some((_, expRet)) -> Some(zonkType(ctx.subst, expRet)),
+                        None -> None,
+                    },
+                };
+                ctx.lamDepth <- savedLamDepth + 1;
+                let nbRes = ambigHoistSharedInLhs(ctx, body, false, innerEnv, bound2, bodyExpOpt, hoistFn);
+                ctx.lamDepth <- savedLamDepth;
+                let nb: Form = nbRes?;
+                Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, nb) })
+            }
+        }
     },
     ExMatch(scrut, Cons(arm, Nil)) if (match arm.guard { None -> true, Some(_) -> false } && f.pos.end == arm.body.pos.end) -> {
-        let pnames = patBoundNames(arm.pat, Nil);
-        let pdecls = listMap(pnames, nm -> VarDecl { vname: nm, vscm: ScmSlot });
-        let bound2 = listAppend(pdecls, boundDecls);
-        let nb: Form = ambigHoistSharedInLhs(arm.body, inLoop, bound2, hintLamParams, hoistFn)?;
-        Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(scrut, [MatchArm { pat: arm.pat, guard: None, body: nb }]) })
+        if (!ambigHasNestedAmbig(arm.body)) Ok(f)
+        else {
+            let scrutTyOpt = match scrut.node {
+                ExVar(snm) -> match envLookup(realEnv, snm) {
+                    Some(scm) -> Some(zonkType(ctx.subst, schemeBody(scm))),
+                    None -> None,
+                },
+                _ -> ambigProbeExprTypeInEnv(ctx, realEnv, scrut, inLoop),
+            };
+            match scrutTyOpt {
+                None -> Ok(f),
+                Some(scrutTy) -> {
+                    let subMark = tySubstPushTxn(ctx.subst);
+                    let seenVars = cell Nil;
+                    let scrutZ = zonkType(ctx.subst, scrutTy);
+                    let patRes = inferPatternInner(ctx, arm.pat, Some(scrutZ), seenVars, f.pos);
+                    match patRes {
+                        Ok((_, patTy, patBinds)) ->
+                            match unifyTypes(ctx.subst, scrutTy, patTy, f.pos) {
+                                Ok(_) -> {
+                                    tySubstCommitNestedTxn(ctx.subst, subMark);
+                                    let armEnv = envExtendManyAt(realEnv, patBinds, @ctx.lamDepth);
+                                    let pdecls = listMap(patBinds, pair -> {
+                                        let (nm, scm) = pair;
+                                        VarDecl { vname: nm, vscm: ScmMono(zonkType(ctx.subst, schemeBody(scm))) }
+                                    });
+                                    let bound2 = listAppend(listRev(pdecls), boundDecls);
+                                    let nb: Form = ambigHoistSharedInLhs(ctx, arm.body, inLoop, armEnv, bound2, expOpt, hoistFn)?;
+                                    Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(scrut, [MatchArm { pat: arm.pat, guard: None, body: nb }]) })
+                                },
+                                Err(_) -> {
+                                    tySubstRollbackNestedTxn(ctx.subst, subMark);
+                                    Ok(f)
+                                },
+                            },
+                        Err(_) -> {
+                            tySubstRollbackNestedTxn(ctx.subst, subMark);
+                            Ok(f)
+                        },
+                    }
+                },
+            }
+        }
     },
     ExLet(vd, v, b) ->
         if (strStartsWith(vd.vname, ".iff_l_")) {
             match b.node {
                 ExLet(vdR, r, eq) if (strStartsWith(vdR.vname, ".iff_r_") && ambigIsUnparenInfix(f, v, r)) -> {
-                    let nl = hoistFn(v, inLoop, boundDecls)?;
-                    let nr: Form = ambigHoistSharedInLhs(r, inLoop, boundDecls, hintLamParams, hoistFn)?;
+                    let nl = hoistFn(v, inLoop, realEnv, boundDecls)?;
+                    let nr: Form = ambigHoistSharedInLhs(ctx, r, inLoop, realEnv, boundDecls, None, hoistFn)?;
                     let nb = Form { pos: b.pos, ty: b.ty, annot: b.annot, node: ExLet(vdR, nr, eq) };
                     Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nl, nb) })
                 },
                 _ -> Ok(f),
             }
         } else if (f.pos.end == b.pos.end) {
-            let nv = hoistFn(v, inLoop, boundDecls)?;
-            let letDecl = VarDecl { vname: vd.vname, vscm: ScmSlot };
-            let nb: Form = ambigHoistSharedInLhs(b, inLoop, Cons(letDecl, boundDecls), hintLamParams, hoistFn)?;
-            Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nv, nb) })
+            let nv = hoistFn(v, inLoop, realEnv, boundDecls)?;
+            if (!ambigHasNestedAmbig(b)) {
+                Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nv, b) })
+            } else {
+                let letScmOpt = match vd.vscm {
+                    ScmSlot -> match ambigProbeExprTypeInEnv(ctx, realEnv, nv, inLoop) {
+                        Some(vt) -> Some(ScmMono(vt)),
+                        None -> None,
+                    },
+                    existing -> match expandScheme(ctx, existing, f.pos) {
+                        Ok(es) -> Some(es),
+                        Err(_) -> None,
+                    },
+                };
+                match letScmOpt {
+                    Some(letScm) -> {
+                        let innerEnv = envExtendAt(realEnv, vd.vname, letScm, @ctx.lamDepth);
+                        let bound2 = match letScm {
+                            ScmMono(_) -> Cons(VarDecl { vname: vd.vname, vscm: letScm }, boundDecls),
+                            _ -> boundDecls,
+                        };
+                        let nb: Form = ambigHoistSharedInLhs(ctx, b, inLoop, innerEnv, bound2, expOpt, hoistFn)?;
+                        Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nv, nb) })
+                    },
+                    None -> Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nv, b) }),
+                }
+            }
         } else Ok(f),
     _ -> Ok(f),
 }
@@ -1725,14 +1943,15 @@ def ambigReplaceMultiPlaceholders(f: Form, valRepls: Map String Form, callRepls:
     }
 
 def ambigHoistTailShared(
+    ctx: InferCtx,
     items: List AmbigTailItem,
     inLoop: Bool,
-    hintLamParams: (Form, List VarDecl) -> List VarDecl,
-    hoistFn: (Form, Bool, List VarDecl) -> Result Form String
+    realEnv: TypeEnv,
+    hoistFn: (Form, Bool, TypeEnv, List VarDecl) -> Result Form String
 ): Result (List AmbigTailItem) String = match items {
     Nil -> Ok(Nil),
     Cons(ti, Nil) -> {
-        let nr = ambigHoistSharedInLhs(ti.atiRhs, inLoop, Nil, hintLamParams, hoistFn)?;
+        let nr = ambigHoistSharedInLhs(ctx, ti.atiRhs, inLoop, realEnv, Nil, None, hoistFn)?;
         Ok([AmbigTailItem {
             atiOp: ti.atiOp,
             atiSpan: ti.atiSpan,
@@ -1741,8 +1960,8 @@ def ambigHoistTailShared(
         }])
     },
     Cons(ti, rest) -> {
-        let nr = hoistFn(ti.atiRhs, inLoop, Nil)?;
-        let nrest = ambigHoistTailShared(rest, inLoop, hintLamParams, hoistFn)?;
+        let nr = hoistFn(ti.atiRhs, inLoop, realEnv, Nil)?;
+        let nrest = ambigHoistTailShared(ctx, rest, inLoop, realEnv, hoistFn)?;
         Ok(Cons(AmbigTailItem {
             atiOp: ti.atiOp,
             atiSpan: ti.atiSpan,
@@ -1764,19 +1983,31 @@ def ambigHoistPostfixes(
         _ -> Ok(pf),
     })
 
-def ambigLookupEffectiveScheme(ctx: InferCtx, env: TypeEnv, nm: String): Option Scheme =
-    match envLookupWithDepth(env, nm) {
-        (Some(scm), depth) -> {
+def ambigLookupEffectiveScheme(ctx: InferCtx, env: TypeEnv, nm: String): Option Scheme = {
+    let (found0, depth0) = envLookupWithDepth(env, nm);
+    let (effNm, found, depth) =
+        if (depth0 < 0 && mapLen(@ctx.ambigQualMap) > 0) {
+            match mapGet(@ctx.ambigQualMap, nm) {
+                Some(qn) -> {
+                    let (qf, qd) = envLookupWithDepth(env, qn);
+                    (qn, qf, qd)
+                },
+                None -> (nm, found0, depth0),
+            }
+        } else (nm, found0, depth0);
+    match found {
+        Some(scm) -> {
             let zbody = zonkTypeReadOnly(ctx.subst, schemeBody(scm));
             if (depth < 0 && typeContainsFresh(zbody)) {
-                match ctxGetExplicitFnSig(ctx, nm) {
+                match ctxGetExplicitFnSig(ctx, effNm) {
                     Some(escm) -> Some(escm),
                     None -> Some(scm),
                 }
             } else Some(scm)
         },
-        _ -> None,
+        None -> None,
     }
+}
 
 def ambigUnwrapTryResultTy(ty: Type): Option Type = match ty {
     TyComp(TyCon(cn), inner) if (shortSymName(cn) == "Option") -> Some(inner),
@@ -1792,34 +2023,143 @@ def ambigSlotTouchedByList(ctx: InferCtx, slotName: String, ws: List WantedConst
         listContainsStr(ftvOrdered(zonkTypeReadOnly(ctx.subst, pfc.pfcResTy)), slotName)
     )
 
-def ambigImportTrialTypeRec(ctx: InferCtx, baseUnique: Int, remap: Map Int Type, ty: Type): Type = match ty {
-    TyVoid -> TyVoid,
-    TyCon(_) -> ty,
-    TyVar(_) -> ty,
-    TyFresh(slot) ->
-        if (slot < baseUnique) ty
-        else match mapGet(remap, slot) {
-            Some(mapped) -> mapped,
-            None -> {
-                let nt = if (freshSlotIsMode(slot)) freshModeVar(ctx) else freshVar(ctx);
-                mapInsert(remap, slot, nt);
-                nt
-            },
-        },
-    TyComp(a, b) -> TyComp(
-        ambigImportTrialTypeRec(ctx, baseUnique, remap, a),
-        ambigImportTrialTypeRec(ctx, baseUnique, remap, b)
-    ),
-    TyTuple(es) -> TyTuple(listMap(es, e -> ambigImportTrialTypeRec(ctx, baseUnique, remap, e))),
-    TyArr(m, ps, r) -> TyArr(
-        ambigImportTrialTypeRec(ctx, baseUnique, remap, m),
-        listMap(ps, p -> ambigImportTrialTypeRec(ctx, baseUnique, remap, p)),
-        ambigImportTrialTypeRec(ctx, baseUnique, remap, r)
-    ),
+data InferTxnSnap {
+    InferTxnSnap {
+        itsSubstMark: TySubstTxnMark,
+        itsWanted: List WantedConstraint,
+        itsPendingFields: List PendingFieldConstraint,
+        itsPendingNumLits: List PendingNumLit,
+        itsLamFrames: List (LamFrame, Bool, List Type, List Type),
+        itsInLoop: Bool,
+        itsInContract: Bool,
+        itsLamDepth: Int,
+        itsSpecPauseMaxDepth: Int,
+        itsSawConcSink: Bool,
+        itsSuppressWarnDep: Bool,
+        itsForwardPhEntries: List (String, Type),
+        itsTouchedSkipDefsRev: List String,
+        itsPendingWarnsRev: Option (List PendingWarn),
+        itsWarnedDepKeys: List String,
+        itsKindSubstEntries: List (String, Kind),
+        itsQualMap: Map String String,
+        itsWarnSeq: Int,
+        itsLastDiag: Option DiagRecord,
+    },
 }
 
-def ambigImportTrialType(ctx: InferCtx, baseUnique: Int, ty: Type): Type =
-    ambigImportTrialTypeRec(ctx, baseUnique, mapNew(), ty)
+def ambigBeginTxn(ctx: InferCtx): InferTxnSnap = {
+    let wSeq = diagWarnSeq();
+    let lastD = diagLastError();
+    diagBeginSpeculativeWarnings();
+    let subMark = tySubstPushTxn(ctx.subst);
+    let lamFrames = listMap(@ctx.lamStack, (fr: LamFrame) ->
+        (fr, @fr.lfTainted, @fr.lfTaintedScopedRev, @fr.lfCapturesRev)
+    );
+    let pwSnap = mapOption(ctx.pendingWarnsRev, c -> @c);
+    let wdKeys = if (mapLen(ctx.warnedDep) > 0) vecToList(mapKeys(ctx.warnedDep)) else Nil;
+    let ksEntries = if (mapLen(ctx.kindSubst) > 0) vecToList(mapEntries(ctx.kindSubst)) else Nil;
+    InferTxnSnap {
+        itsSubstMark: subMark,
+        itsWanted: @ctx.wanted,
+        itsPendingFields: @ctx.pendingFields,
+        itsPendingNumLits: @ctx.pendingNumLits,
+        itsLamFrames: lamFrames,
+        itsInLoop: @ctx.inLoop,
+        itsInContract: @ctx.inContract,
+        itsLamDepth: @ctx.lamDepth,
+        itsSpecPauseMaxDepth: @ctx.specPauseMaxDepth,
+        itsSawConcSink: @ctx.sawConcSink,
+        itsSuppressWarnDep: @ctx.suppressWarnDep,
+        itsForwardPhEntries: @ctx.mutForwardPhEntries,
+        itsTouchedSkipDefsRev: @ctx.touchedSkipDefsRev,
+        itsPendingWarnsRev: pwSnap,
+        itsWarnedDepKeys: wdKeys,
+        itsKindSubstEntries: ksEntries,
+        itsQualMap: @ctx.ambigQualMap,
+        itsWarnSeq: wSeq,
+        itsLastDiag: lastD,
+    }
+}
+
+def ambigCommitTxn(ctx: InferCtx, snap: InferTxnSnap): Void = {
+    tySubstCommitNestedTxn(ctx.subst, snap.itsSubstMark);
+    diagCommitSpeculativeWarnings()
+}
+
+def ambigRollbackTxn(ctx: InferCtx, snap: InferTxnSnap): Void = {
+    tySubstRollbackNestedTxn(ctx.subst, snap.itsSubstMark);
+    ctx.wanted <- snap.itsWanted;
+    ctx.pendingFields <- snap.itsPendingFields;
+    ctx.pendingNumLits <- snap.itsPendingNumLits;
+    forEach(snap.itsLamFrames, entry -> {
+        let (fr, tnt, tSc, caps) = entry;
+        fr.lfTainted <- tnt;
+        fr.lfTaintedScopedRev <- tSc;
+        fr.lfCapturesRev <- caps
+    });
+    ctx.inLoop <- snap.itsInLoop;
+    ctx.inContract <- snap.itsInContract;
+    ctx.lamDepth <- snap.itsLamDepth;
+    ctx.specPauseMaxDepth <- snap.itsSpecPauseMaxDepth;
+    ctx.sawConcSink <- snap.itsSawConcSink;
+    ctx.suppressWarnDep <- snap.itsSuppressWarnDep;
+    ctx.mutForwardPhEntries <- snap.itsForwardPhEntries;
+    let savedSkipLen = listLen(snap.itsTouchedSkipDefsRev);
+    let curSkipLen = listLen(@ctx.touchedSkipDefsRev);
+    if (curSkipLen > savedSkipLen) {
+        let rem = cell (curSkipLen - savedSkipLen);
+        let cur = cell (@ctx.touchedSkipDefsRev);
+        while (@rem > 0) {
+            match @cur {
+                Cons(td, tl) -> {
+                    let _ = mapRemove(ctx.touchedSkipDefs, td);
+                    cur <- tl;
+                    rem <- @rem - 1
+                },
+                Nil -> rem <- 0,
+            }
+        }
+    };
+    ctx.touchedSkipDefsRev <- snap.itsTouchedSkipDefsRev;
+    match (ctx.pendingWarnsRev, snap.itsPendingWarnsRev) {
+        (Some(pwCell), Some(savedPw)) -> pwCell <- savedPw,
+        _ -> (),
+    };
+    if (mapLen(ctx.warnedDep) != listLen(snap.itsWarnedDepKeys)) {
+        forEach(vecToList(mapKeys(ctx.warnedDep)), k -> { let _ = mapRemove(ctx.warnedDep, k); () });
+        forEach(snap.itsWarnedDepKeys, k -> mapInsert(ctx.warnedDep, k, true))
+    };
+    if (mapLen(ctx.kindSubst) != listLen(snap.itsKindSubstEntries)) {
+        forEach(vecToList(mapKeys(ctx.kindSubst)), k -> { let _ = mapRemove(ctx.kindSubst, k); () });
+        forEach(snap.itsKindSubstEntries, entry -> { let (k, v) = entry; mapInsert(ctx.kindSubst, k, v) })
+    };
+    ctx.ambigQualMap <- snap.itsQualMap;
+    diagDiscardSpeculativeWarnings();
+    diagRestoreLastError(snap.itsLastDiag);
+    diagRestoreWarnSeq(snap.itsWarnSeq)
+}
+
+def ambigCheckFeasible(ctx: InferCtx, env: TypeEnv, sp: Span): Bool = {
+    let wBefore = diagWarnSeq();
+    let prevDiag = diagLastError();
+    diagBeginSpeculativeWarnings();
+    let trialCtx = cloneInferCtxForAmbigProbe(ctx, ctx.probeUnwrapTry, @ctx.inLoop);
+    ambigCopyConstraintsToTrial(ctx, trialCtx);
+    let probeEnv = makeAmbigProbeEnv(ctx, env);
+    let ok =
+        if (!ambigBindForwardPhsInTrial(ctx, env, trialCtx, sp)) false
+        else {
+            let envFtvs = collectEnvFtv(trialCtx, probeEnv);
+            match dischargeWantedFixedPointCore(trialCtx, listRev(@trialCtx.wanted), @ctx.curGiven, envFtvs, envFtvs, false) {
+                Ok(_) -> true,
+                Err(_) -> false,
+            }
+        };
+    diagDiscardSpeculativeWarnings();
+    diagRestoreLastError(prevDiag);
+    diagRestoreWarnSeq(wBefore);
+    ok
+}
 
 // Single-pass inference of an `ExAmbigCond` sub-expression (`aciLhs` or `u1`) directly in `ctx`.
 // When the inferred result is a `TyFresh` constrained by newly-emitted (or enclosing `match`/outer)
@@ -2050,7 +2390,7 @@ def ambigResolveInTrial(
                 match disRes {
                     Ok(_) -> match zonkTypeReadOnly(trialCtx.subst, TyFresh(targetSlot)) {
                         TyFresh(_) -> None,
-                        resolved -> Some(ambigImportTrialType(ctx, baseUnique, resolved)),
+                        resolved -> Some(importTrialType(ctx, baseUnique, resolved)),
                     },
                     Err(_) -> None,
                 }
@@ -2085,7 +2425,7 @@ def ambigProbeTryExprType(
             else {
                 let envFtvs = collectEnvFtv(probeCtx, probeEnv);
                 match dischargeWantedFixedPointCore(probeCtx, listRev(@probeCtx.wanted), @ctx.curGiven, envFtvs, envFtvs, false) {
-                    Ok(_) -> Some(ambigImportTrialType(ctx, baseUnique, zonkTypeReadOnly(probeCtx.subst, schemeBody(infF.ty)))),
+                    Ok(_) -> Some(importTrialType(ctx, baseUnique, zonkTypeReadOnly(probeCtx.subst, schemeBody(infF.ty)))),
                     Err(_) -> None,
                 }
             },
@@ -2228,15 +2568,11 @@ def inferAmbigCond(
 ): Result Form String = {
     ctx.ambigCallCount <- @ctx.ambigCallCount + 1;
     match info.aciHead {
-    AchHeader(hk, fpatOpt, hsp, fnm1, fexpr1Outer, fexpr1Body, fexpr2Body, bsp1, pfs, candBScopeOpt) -> {
+    AchHeader(hk, fpatOpt, hsp, fnm1, fexpr1Outer, fexpr1Body, fexpr2Body, bsp1, pfs, candAQuals) -> {
         let qUpper1 = ambigExtractRightmostExprVar(info.aciLhs);
         let qUpper2 = ambigLastTailVar(info.aciTail);
         let (_, u1Exact) = ambigCheckStructCtor(ctx, qUpper1, fnm1, sp);
         let (_, u2Exact) = ambigCheckStructCtor(ctx, qUpper2, info.aciFieldName, sp);
-        let (pfsB0, tailB0) = match candBScopeOpt {
-            Some((pb, tb)) -> (pb, tb),
-            None -> (pfs, info.aciTail),
-        };
         let buildCandBWith = (lhsUse: Form, pfsUse: List AmbigPostfix, tailUse: List AmbigTailItem) -> {
             let condB = match ambigAttachToRightmost(ctx, lhsUse, fnm1, fexpr1Outer, bsp1, pfsUse, tailUse) {
                 Some(cb) -> Ok(cb),
@@ -2278,99 +2614,135 @@ def inferAmbigCond(
                 None -> Ok(rawCand),
             };
         if (u1Exact && !u2Exact) {
-            let rawB = buildCandBWith(info.aciLhs, pfsB0, tailB0)?;
+            let rawB = buildCandBWith(info.aciLhs, pfs, info.aciTail)?;
             let finalForm = desugarCand(rawB)?;
             inferFormExpected(ctx, env, finalForm, expectedOpt)
         } else if (u1Exact && u2Exact) {
             let hasDeferredTry = !ctx.probeUnwrapTry && match info.aciTry { Some(_) -> true, None -> false };
             let lhsEdgeBound = ambigLhsRightEdgeBoundNames(info.aciLhs);
-            let shareTailAndPfs = match lhsEdgeBound { Nil -> true, _ -> false };
+            let hasLhsEdgeBound = match lhsEdgeBound { Nil -> false, _ -> true };
             let outerInLoop = @ctx.inLoop || (hk == 1);
+            let candAInLoop = @ctx.inLoop;
+            let candBInLoop = if (ambigRightEdgeCrossesLambda(info.aciLhs)) false else outerInLoop;
             let sharedEnvCell: Cell TypeEnv = cell env;
+            let sharedPhBindsRev: Cell (List (String, Scheme)) = cell Nil;
             let sharedValRepls: Map String Form = mapNew();
             let sharedCallRepls: Map String Form = mapNew();
             let hasSharedHoist = cell false;
-            let hintLamParams = (fnF: Form, ps: List VarDecl) -> match fnF.node {
-                ExVar(fnNm) -> match ambigLookupEffectiveScheme(ctx, @sharedEnvCell, fnNm) {
-                    Some(opScm) -> match zonkTypeReadOnly(ctx.subst, schemeBody(opScm)) {
-                        TyArr(_, Cons(_, Cons(TyArr(_, expLamPs, _), Nil)), _) ->
-                            ambigZipConcreteParamHints(ps, expLamPs),
-                        _ -> ps,
-                    },
-                    None -> ps,
-                },
-                _ -> ps,
+            let withSharedPhs = (baseEnv: TypeEnv) -> match @sharedPhBindsRev {
+                Nil -> baseEnv,
+                bs -> envExtendManyAt(baseEnv, listRev(bs), @ctx.lamDepth),
             };
-            let hoistShared = (e: Form, inLoopFlag: Bool, boundDecls: List VarDecl) -> {
-                let hasNested = anyNode(e, n -> match n.node { ExAmbigCond(_) -> true, _ -> false });
-                if (!hasNested || (hasDeferredTry && formContainsTry(e))) Ok(e)
+            let hoistShared = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl) -> {
+                if (!ambigHasNestedAmbig(e) || (hasDeferredTry && formContainsTry(e))) Ok(e)
                 else {
                     let capDecls = ambigReferencedBoundDecls(e, boundDecls);
                     let savedInLoop = @ctx.inLoop;
                     ctx.inLoop <- inLoopFlag;
+                    let inferEnv = withSharedPhs(realEnv);
                     match capDecls {
                         Nil -> {
-                            let ieRes = inferForm(ctx, @sharedEnvCell, e);
+                            let ieRes = inferForm(ctx, inferEnv, e);
                             ctx.inLoop <- savedInLoop;
                             let ie = ieRes?;
                             let id = @ctx.unique;
                             ctx.unique <- id + 1;
                             let nm = "$ambig_sh$" + intToStr(id);
-                            sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, ScmMono(zonkType(ctx.subst, schemeBody(ie.ty))), @ctx.lamDepth);
+                            let shScm = ScmMono(zonkType(ctx.subst, schemeBody(ie.ty)));
+                            sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, shScm, @ctx.lamDepth);
+                            sharedPhBindsRev <- Cons((nm, shScm), @sharedPhBindsRev);
                             mapInsert(sharedValRepls, nm, ie);
                             hasSharedHoist <- true;
                             Ok(mkForm(ie.pos, ExVar(nm)))
                         },
-                        _ -> {
-                            let liftedAbs = mkForm(e.pos, ExAbs(capDecls, None, e));
-                            let ieRes = inferForm(ctx, @sharedEnvCell, liftedAbs);
-                            ctx.inLoop <- savedInLoop;
-                            let infAbs = ieRes?;
-                            let infBody = match infAbs.node { ExAbs(_, _, b) -> b, _ -> infAbs };
-                            let id = @ctx.unique;
-                            ctx.unique <- id + 1;
-                            let nm = "$ambig_sh$" + intToStr(id);
-                            sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, ScmMono(zonkType(ctx.subst, schemeBody(infAbs.ty))), @ctx.lamDepth);
-                            mapInsert(sharedCallRepls, nm, infBody);
-                            hasSharedHoist <- true;
-                            let capArgs = listMap(capDecls, (vd: VarDecl) -> mkForm(e.pos, ExVar(vd.vname)));
-                            Ok(mkForm(e.pos, ExApply(mkForm(e.pos, ExVar(nm)), capArgs)))
-                        },
+                        _ ->
+                            if (inLoopFlag) {
+                                let ieRes = inferForm(ctx, inferEnv, e);
+                                ctx.inLoop <- savedInLoop;
+                                let ie = ieRes?;
+                                let id = @ctx.unique;
+                                ctx.unique <- id + 1;
+                                let nm = "$ambig_sh$" + intToStr(id);
+                                let capTys = listMap(capDecls, (vd: VarDecl) -> zonkType(ctx.subst, schemeBody(vd.vscm)));
+                                let fnTy = TyArr(freshModeVar(ctx), capTys, zonkType(ctx.subst, schemeBody(ie.ty)));
+                                let shScm = ScmMono(fnTy);
+                                sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, shScm, @ctx.lamDepth);
+                                sharedPhBindsRev <- Cons((nm, shScm), @sharedPhBindsRev);
+                                mapInsert(sharedCallRepls, nm, ie);
+                                hasSharedHoist <- true;
+                                let capArgs = listMap(capDecls, (vd: VarDecl) -> mkForm(e.pos, ExVar(vd.vname)));
+                                Ok(mkForm(e.pos, ExApply(mkForm(e.pos, ExVar(nm)), capArgs)))
+                            } else {
+                                let liftedAbs = mkForm(e.pos, ExAbs(capDecls, None, e));
+                                let ieRes = inferForm(ctx, inferEnv, liftedAbs);
+                                ctx.inLoop <- savedInLoop;
+                                let infAbs = ieRes?;
+                                let infBody = match infAbs.node { ExAbs(_, _, b) -> b, _ -> infAbs };
+                                let id = @ctx.unique;
+                                ctx.unique <- id + 1;
+                                let nm = "$ambig_sh$" + intToStr(id);
+                                let shScm = ScmMono(zonkType(ctx.subst, schemeBody(infAbs.ty)));
+                                sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, shScm, @ctx.lamDepth);
+                                sharedPhBindsRev <- Cons((nm, shScm), @sharedPhBindsRev);
+                                mapInsert(sharedCallRepls, nm, infBody);
+                                hasSharedHoist <- true;
+                                let capArgs = listMap(capDecls, (vd: VarDecl) -> mkForm(e.pos, ExVar(vd.vname)));
+                                Ok(mkForm(e.pos, ExApply(mkForm(e.pos, ExVar(nm)), capArgs)))
+                            },
                     }
                 }
             };
-            let lhsUse = ambigHoistSharedInLhs(info.aciLhs, outerInLoop, Nil, hintLamParams, hoistShared)?;
-            let (pfsAUse, tailAUse, pfsBUse, tailBUse) =
-                if (shareTailAndPfs) {
-                    let pU = ambigHoistPostfixes(pfs, e -> hoistShared(e, outerInLoop, Nil))?;
-                    let tU = ambigHoistTailShared(info.aciTail, outerInLoop, hintLamParams, hoistShared)?;
-                    (pU, tU, pU, tU)
-                } else (pfs, info.aciTail, pfsB0, tailB0);
+            let lhsUse = ambigHoistSharedInLhs(ctx, info.aciLhs, outerInLoop, env, Nil, None, hoistShared)?;
+            let canShareOuterSuffix = (e: Form) ->
+                !hasLhsEdgeBound
+                || (candAInLoop == candBInLoop && ambigExprFreeOfNames(e, lhsEdgeBound));
+            let hoistSuffixShared = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl) ->
+                if (canShareOuterSuffix(e)) hoistShared(e, inLoopFlag, realEnv, boundDecls)
+                else Ok(e);
+            let (pfsUse, tailUse) =
+                if (!hasLhsEdgeBound) {
+                    let pU = ambigHoistPostfixes(pfs, e -> hoistShared(e, outerInLoop, env, Nil))?;
+                    let tU = ambigHoistTailShared(ctx, info.aciTail, outerInLoop, env, hoistShared)?;
+                    (pU, tU)
+                } else if (candAInLoop == candBInLoop) {
+                    let pU = ambigHoistPostfixes(pfs, e -> hoistSuffixShared(e, candAInLoop, env, Nil))?;
+                    let tU = ambigHoistTailShared(ctx, info.aciTail, candAInLoop, env, hoistSuffixShared)?;
+                    (pU, tU)
+                } else (pfs, info.aciTail);
             let probeEnvCell: Cell TypeEnv = cell @sharedEnvCell;
+            let probePhBindsRev: Cell (List (String, Scheme)) = cell @sharedPhBindsRev;
             let hasProbeHoist = cell false;
-            let hoistProbeOnly = (e: Form, inLoopFlag: Bool, boundDecls: List VarDecl) -> {
-                let hasNested = anyNode(e, n -> match n.node { ExAmbigCond(_) -> true, _ -> false });
-                if (!hasNested || !hasDeferredTry || !formContainsTry(e)) Ok(e)
+            let withProbePhs = (baseEnv: TypeEnv) -> match @probePhBindsRev {
+                Nil -> baseEnv,
+                bs -> envExtendManyAt(baseEnv, listRev(bs), @ctx.lamDepth),
+            };
+            let hoistProbeOnly = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl) -> {
+                if (!ambigHasNestedAmbig(e) || !hasDeferredTry || !formContainsTry(e)) Ok(e)
                 else {
                     let capDecls = ambigReferencedBoundDecls(e, boundDecls);
+                    let probeBase = withProbePhs(realEnv);
                     match capDecls {
-                        Nil -> match ambigProbeTryExprType(ctx, @probeEnvCell, e, inLoopFlag) {
+                        Nil -> match ambigProbeTryExprType(ctx, probeBase, e, inLoopFlag) {
                             Some(pt) -> {
                                 let id = @ctx.unique;
                                 ctx.unique <- id + 1;
                                 let nm = "$ambig_pr$" + intToStr(id);
-                                probeEnvCell <- envExtendAt(@probeEnvCell, nm, ScmMono(zonkTypeReadOnly(ctx.subst, pt)), @ctx.lamDepth);
+                                let prScm = ScmMono(zonkTypeReadOnly(ctx.subst, pt));
+                                probeEnvCell <- envExtendAt(@probeEnvCell, nm, prScm, @ctx.lamDepth);
+                                probePhBindsRev <- Cons((nm, prScm), @probePhBindsRev);
                                 hasProbeHoist <- true;
                                 Ok(mkForm(e.pos, ExVar(nm)))
                             },
                             None -> Ok(e),
                         },
-                        _ -> match ambigProbeTryExprType(ctx, @probeEnvCell, mkForm(e.pos, ExAbs(capDecls, None, e)), false) {
+                        _ -> match ambigProbeTryExprType(ctx, probeBase, mkForm(e.pos, ExAbs(capDecls, None, e)), false) {
                             Some(pt) -> {
                                 let id = @ctx.unique;
                                 ctx.unique <- id + 1;
                                 let nm = "$ambig_pr$" + intToStr(id);
-                                probeEnvCell <- envExtendAt(@probeEnvCell, nm, ScmMono(zonkTypeReadOnly(ctx.subst, pt)), @ctx.lamDepth);
+                                let prScm = ScmMono(zonkTypeReadOnly(ctx.subst, pt));
+                                probeEnvCell <- envExtendAt(@probeEnvCell, nm, prScm, @ctx.lamDepth);
+                                probePhBindsRev <- Cons((nm, prScm), @probePhBindsRev);
                                 hasProbeHoist <- true;
                                 let capArgs = listMap(capDecls, (vd: VarDecl) -> mkForm(e.pos, ExVar(vd.vname)));
                                 Ok(mkForm(e.pos, ExApply(mkForm(e.pos, ExVar(nm)), capArgs)))
@@ -2380,49 +2752,124 @@ def inferAmbigCond(
                     }
                 }
             };
-            let lhsProbe = ambigHoistSharedInLhs(lhsUse, outerInLoop, Nil, hintLamParams, hoistProbeOnly)?;
-            let (pfsAProbe, tailAProbe, pfsBProbe, tailBProbe) =
-                if (shareTailAndPfs) {
-                    let pP = ambigHoistPostfixes(pfsAUse, e -> hoistProbeOnly(e, outerInLoop, Nil))?;
-                    let tP = ambigHoistTailShared(tailAUse, outerInLoop, hintLamParams, hoistProbeOnly)?;
-                    (pP, tP, pP, tP)
-                } else (pfsAUse, tailAUse, pfsBUse, tailBUse);
-            let candBProbeRes = match buildCandBWith(lhsProbe, pfsBProbe, tailBProbe) {
-                Ok(rawB) -> desugarCand(rawB),
-                Err(e) -> Err(e),
-            };
-            let candAProbeRes = match buildCandAWith(lhsProbe, pfsAProbe, tailAProbe) {
-                Ok(rawA) -> desugarCand(rawA),
-                Err(e) -> Err(e),
-            };
-            let copyConstraints = @hasSharedHoist;
-            let okB = match candBProbeRes {
-                Ok(cb) -> ambigCandidateTypechecks(ctx, @probeEnvCell, cb, expectedOpt, copyConstraints),
-                Err(_) -> false,
-            };
-            let okA = match candAProbeRes {
-                Ok(ca) -> ambigCandidateTypechecks(ctx, @probeEnvCell, ca, expectedOpt, copyConstraints),
-                Err(_) -> false,
-            };
-            let finalForm =
-                if (@hasProbeHoist) {
-                    if (okB && !okA) {
-                        let rawB = buildCandBWith(lhsUse, pfsBUse, tailBUse)?;
-                        desugarCand(rawB)?
-                    } else {
-                        let rawA = buildCandAWith(lhsUse, pfsAUse, tailAUse)?;
-                        desugarCand(rawA)?
-                    }
-                } else {
-                    if (okB && !okA) candBProbeRes? else candAProbeRes?
+            let lhsProbe =
+                if (hasDeferredTry) ambigHoistSharedInLhs(ctx, lhsUse, outerInLoop, env, Nil, None, hoistProbeOnly)?
+                else lhsUse;
+            let (pfsProbe, tailProbe) =
+                if (hasDeferredTry && !hasLhsEdgeBound) {
+                    let pP = ambigHoistPostfixes(pfsUse, e -> hoistProbeOnly(e, outerInLoop, env, Nil))?;
+                    let tP = ambigHoistTailShared(ctx, tailUse, outerInLoop, env, hoistProbeOnly)?;
+                    (pP, tP)
+                } else (pfsUse, tailUse);
+            if (@hasProbeHoist) {
+                let candBProbeRes = match buildCandBWith(lhsProbe, pfsProbe, tailProbe) {
+                    Ok(rawB) -> desugarCand(rawB),
+                    Err(e) -> Err(e),
                 };
-            let inferred = inferFormExpected(ctx, @sharedEnvCell, finalForm, expectedOpt)?;
-            if (@hasSharedHoist) Ok(ambigReplaceMultiPlaceholders(inferred, sharedValRepls, sharedCallRepls))
-            else Ok(inferred)
+                let candAProbeRes = match buildCandAWith(lhsProbe, pfsProbe, tailProbe) {
+                    Ok(rawA) -> desugarCand(rawA),
+                    Err(e) -> Err(e),
+                };
+                let copyConstraints = @hasSharedHoist;
+                let okA = match candAProbeRes {
+                    Ok(ca) -> ambigWithQualOverlay(ctx, candAQuals, () ->
+                        ambigCandidateTypechecks(ctx, @probeEnvCell, ca, expectedOpt, copyConstraints)
+                    ),
+                    Err(_) -> false,
+                };
+                let pickB =
+                    if (okA) false
+                    else match candBProbeRes {
+                        Ok(cb) -> ambigCandidateTypechecks(ctx, @probeEnvCell, cb, expectedOpt, copyConstraints),
+                        Err(_) -> false,
+                    };
+                let inferred =
+                    if (pickB) {
+                        let rawB = buildCandBWith(lhsUse, pfsUse, tailUse)?;
+                        let finalB = desugarCand(rawB)?;
+                        inferFormExpected(ctx, @sharedEnvCell, finalB, expectedOpt)?
+                    } else {
+                        let rawA = buildCandAWith(lhsUse, pfsUse, tailUse)?;
+                        let finalA = desugarCand(rawA)?;
+                        ambigWithQualOverlay(ctx, candAQuals, () ->
+                            inferFormExpected(ctx, @sharedEnvCell, finalA, expectedOpt)
+                        )?
+                    };
+                if (@hasSharedHoist) Ok(ambigReplaceMultiPlaceholders(inferred, sharedValRepls, sharedCallRepls))
+                else Ok(inferred)
+            } else {
+                // Transactional A-first inference + direct commit:
+                // - If Candidate A typechecks & is constraint-feasible: commit A directly (B never runs).
+                // - Otherwise roll back A cleanly and try Candidate B in a transaction: if feasible, commit B directly.
+                // - Otherwise roll back B and report A's exact diagnostic.
+                let candARes = match buildCandAWith(lhsUse, pfsUse, tailUse) {
+                    Ok(rawA) -> desugarCand(rawA),
+                    Err(e) -> Err(e),
+                };
+                let snapA = ambigBeginTxn(ctx);
+                let resA = match candARes {
+                    Ok(ca) -> ambigWithQualOverlay(ctx, candAQuals, () ->
+                        inferFormExpected(ctx, @sharedEnvCell, ca, expectedOpt)
+                    ),
+                    Err(e) -> Err(e),
+                };
+                let okA = match resA {
+                    Ok(infA) -> ambigWithQualOverlay(ctx, candAQuals, () ->
+                        ambigCheckFeasible(ctx, @sharedEnvCell, infA.pos)
+                    ),
+                    Err(_) -> false,
+                };
+                if (okA) {
+                    ambigCommitTxn(ctx, snapA);
+                    let infA = resA?;
+                    if (@hasSharedHoist) Ok(ambigReplaceMultiPlaceholders(infA, sharedValRepls, sharedCallRepls))
+                    else Ok(infA)
+                } else {
+                    let errDiagA = diagLastError();
+                    ambigRollbackTxn(ctx, snapA);
+                    let candBRes = match buildCandBWith(lhsUse, pfsUse, tailUse) {
+                        Ok(rawB) -> desugarCand(rawB),
+                        Err(e) -> Err(e),
+                    };
+                    let snapB = ambigBeginTxn(ctx);
+                    let resB = match candBRes {
+                        Ok(cb) -> inferFormExpected(ctx, @sharedEnvCell, cb, expectedOpt),
+                        Err(e) -> Err(e),
+                    };
+                    let okB = match resB {
+                        Ok(infB) -> ambigCheckFeasible(ctx, @sharedEnvCell, infB.pos),
+                        Err(_) -> false,
+                    };
+                    if (okB) {
+                        ambigCommitTxn(ctx, snapB);
+                        let infB = resB?;
+                        if (@hasSharedHoist) Ok(ambigReplaceMultiPlaceholders(infB, sharedValRepls, sharedCallRepls))
+                        else Ok(infB)
+                    } else {
+                        ambigRollbackTxn(ctx, snapB);
+                        match resA {
+                            Err(errA) -> {
+                                diagRestoreLastError(errDiagA);
+                                Err(errA)
+                            },
+                            Ok(_) -> {
+                                let finalA = candARes?;
+                                let infA2 = ambigWithQualOverlay(ctx, candAQuals, () ->
+                                    inferFormExpected(ctx, @sharedEnvCell, finalA, expectedOpt)
+                                )?;
+                                if (@hasSharedHoist) Ok(ambigReplaceMultiPlaceholders(infA2, sharedValRepls, sharedCallRepls))
+                                else Ok(infA2)
+                            },
+                        }
+                    }
+                }
+            }
         } else {
             let rawA = buildCandAWith(info.aciLhs, pfs, info.aciTail)?;
             let finalForm = desugarCand(rawA)?;
-            inferFormExpected(ctx, env, finalForm, expectedOpt)
+            ambigWithQualOverlay(ctx, candAQuals, () ->
+                inferFormExpected(ctx, env, finalForm, expectedOpt)
+            )
         }
     },
     _ -> {
@@ -2621,7 +3068,7 @@ def inferAmbigCond(
                     },
                     AchHeader(_, _, _, _, _, _, _, _, _, _) -> effLhs,
                 };
-                let blockForm = mkForm(info.aciBlockSpan, ExBlock([info.aciFieldExpr]));
+                let blockForm = mkForm(info.aciBlockSpan, ExBlock([info.aciBlockExpr]));
                 if (info.aciIsWhile) {
                     Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExWhile(condForm, blockForm) }
                 } else {
@@ -2671,8 +3118,18 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             let (resLit, resTy) = inferLitExpected(ctx, lit, expectedOpt, sp)?;
             Ok(Form { pos: sp, ty: ScmMono(resTy), annot: f.annot, node: ExLit(resLit) })
         },
-        ExVar(name) -> {
-            let (foundOpt, localDepth) = envLookupWithDepth(env, name);
+        ExVar(name0) -> {
+            let (foundOpt0, localDepth0) = envLookupWithDepth(env, name0);
+            let (name, foundOpt, localDepth) =
+                if (localDepth0 < 0 && mapLen(@ctx.ambigQualMap) > 0) {
+                    match mapGet(@ctx.ambigQualMap, name0) {
+                        Some(qn) -> {
+                            let (qf, qd) = envLookupWithDepth(env, qn);
+                            (qn, qf, qd)
+                        },
+                        None -> (name0, foundOpt0, localDepth0),
+                    }
+                } else (name0, foundOpt0, localDepth0);
             let isLocalShadow = localDepth >= 0;
             let isTopShadow = !strContains(name, ".") && ctxContainsDefModOwner(ctx, name);
             if (!isLocalShadow && !isTopShadow && isCFnPtrTypedIntrinsic(name)) {
@@ -3536,6 +3993,18 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             Ok(Form { pos: sp, ty: ScmMono(resTy), annot: f.annot, node: ExUn(op, io) })
         },
         ExField(base, fieldName) -> {
+            let modAliasQualOpt =
+                if (mapLen(@ctx.ambigQualMap) > 0) match base.node {
+                    ExVar(root) -> {
+                        let (_, rDepth) = envLookupWithDepth(env, root);
+                        if (rDepth < 0) mapGet(@ctx.ambigQualMap, root + "." + fieldName)
+                        else None
+                    },
+                    _ -> None,
+                } else None;
+            match modAliasQualOpt {
+                Some(qn) -> inferFormExpected(ctx, env, Form { pos: sp, ty: f.ty, annot: f.annot, node: ExVar(qn) }, expectedOpt),
+                None -> {
             let ib = inferForm(ctx, env, base)?;
             let resolvedBase = zonkType(ctx.subst, schemeBody(ib.ty));
             let (isCellProj, targetStructTy) =
@@ -3585,6 +4054,8 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     Ok(Form { pos: sp, ty: ScmMono(resTy), annot: f.annot, node: ExField(ib, fieldName) })
                 } else {
                     Err(typeErr(sp, "Cannot access field '." + fieldName + "' on non-struct type '" + typeToString(normalizeDiagTypeVars(targetStructTy)) + "'"))
+                },
+            }
                 },
             }
         },

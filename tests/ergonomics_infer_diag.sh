@@ -2653,4 +2653,307 @@ def main(): Void = test((), 1)
 EOF
 assert_diag "r13_nested_loop_lam_cont" "$TMP_DIR/r13_nested_loop_lam_cont.sdr" "Control-flow error" "continue"
 
+# ==============================================================================
+# 20. Round 14 regressions:
+#     20a. P1-1: Real-env spine hoisting for destructured params (Bool, generic, nested, shadow, curried, let, B-wins)
+#     20b. P1-2: Dual-scope postfix / non-final infix / poly linear `calls=N` + single-tree linear loader rewrites
+#     20c. P1-3: Second right-edge lambda param shadowing module import (`AchHeader`, `AchCall`, `AchOp`, String import, bpkg roundtrip)
+#     20d. P2-1: `freshSlotOwnedBefore` & `importTrialType` unit test (boundary n vs n+1, mode bits, isolation, subst linkage)
+# ==============================================================================
+
+# 20a. P1-1: Exact `pattern_bool.sdr` + generic, nested destructuring, shadowing, curried, block-let, B-wins
+cat > "$TMP_DIR/r14_pattern_bool.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+def (<++>)(u: Void, f: Flag): Void = ()
+def (<#>)(i: Int, f: ((Bool, Int)) -> (Int -> Box)): Bool = false
+def (<*>)(b: Bool, x: t): t = x
+def pass(u: Void): Bool = false
+def grouped(value: Void, tick: Int): Void =
+    while (0 <#> ((a, b)) -> pass(while (a) () <++> Flag { tick }) <*> Box) { value } <++> Flag { tick }
+def shorthand(value: Void, tick: Int): Void =
+    while 0 <#> ((a, b)) -> pass(while (a) () <++> Flag { tick }) <*> Box { value } <++> Flag { tick }
+def main(): Void = { grouped((), 1); shorthand((), 1); printLn("ok") }
+EOF
+assert_fmt_invariant "r14_pattern_bool" "$TMP_DIR/r14_pattern_bool.sdr" "ok"
+
+cat > "$TMP_DIR/r14_pattern_variants.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+data Wrap { inner: Bool }
+def (<++>)(u: Void, f: Flag): Void = ()
+def (<#>)(i: Int, f: ((Bool, Int)) -> (Int -> Box)): Bool = false
+def (<##>)(x: t, f: t -> (Int -> Box)): Bool = false
+def (<###>)(i: Int, f: ((Int, (Bool, Wrap))) -> (Int -> Box)): Bool = false
+def (<####>)(i: Int, f: Int -> ((Bool, Int)) -> (Int -> Box)): Bool = false
+def (<$$>)(i: Int, f: ((Bool, Int)) -> Bool): Bool = false
+def (<*>)(b: Bool, x: t): t = x
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def pass(u: Void): Bool = false
+
+def testGeneric(value: Void, tick: Int): Void =
+    while (true, 1) <##> ((a, b)) -> pass(while (a) () <++> Flag { tick }) <*> Box { value } <++> Flag { tick }
+def testGenericParam(p: (Bool, u), value: Void, tick: Int): Void =
+    while p <##> ((a, b)) -> pass(while (a) () <++> Flag { tick }) <*> Box { value } <++> Flag { tick }
+def testLocalTuple(value: Void, tick: Int): Void = {
+    let p = (true, "hi");
+    while p <##> ((a, b)) -> pass(while (a) () <++> Flag { tick }) <*> Box { value } <++> Flag { tick }
+}
+def testNestedPat(value: Void, tick: Int): Void =
+    while 0 <###> ((x, (a, Wrap { inner: w }))) -> pass(while (a && w) () <++> Flag { tick }) <*> Box { value } <++> Flag { tick }
+def testShadow(a: Int, value: Void, tick: Int): Void =
+    while 0 <#> ((a, b)) -> pass(while (a) () <++> Flag { tick }) <*> Box { value } <++> Flag { tick }
+def testCurried(value: Void, tick: Int): Void =
+    while 0 <####> x -> ((a, b)) -> pass(while (a) () <++> Flag { tick }) <*> Box { value } <++> Flag { tick }
+def testLetBlock(flag: Int, value: Void, tick: Int): Void =
+    while 0 <#> ((x, y)) -> pass({ let flag = x; while (flag) () <++> Flag { tick } }) <*> Box { value } <++> Flag { tick }
+def testBWinsBoth(value: Int, tick: Void): Void =
+    while 0 <$$> ((a, tick)) -> pass(while (a) () <++> Flag { tick }) <*> Box { value } === Flag { tick }
+
+def main(): Void = {
+    testGeneric((), 1);
+    testGenericParam((true, "x"), (), 1);
+    testLocalTuple((), 1);
+    testNestedPat((), 1);
+    testShadow(99, (), 1);
+    testCurried((), 1);
+    testLetBlock(99, (), 1);
+    testBWinsBoth(1, ());
+    printLn("ok")
+}
+EOF
+assert_fmt_invariant "r14_pattern_variants" "$TMP_DIR/r14_pattern_variants.sdr" "ok"
+
+# 20b. P1-2: Linear `calls=N` + linear `[loader] rewrites` for nested postfix, non-final infix, and poly `<#>`
+"$PYTHON" - "$ABS_SIDRA" "$TMP_DIR" << 'PYEOF'
+import os, re, subprocess, sys, time
+sidra, tmp = sys.argv[1], sys.argv[2]
+
+def check_counts(name, src, expect_calls):
+    p = os.path.join(tmp, f"{name}.sdr")
+    with open(p, "w") as f:
+        f.write(src)
+    env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1", SIDRA_TRACE_LOADER_REWRITE_COUNT="1")
+    t0 = time.monotonic()
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [{name}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    mc = re.search(r"\[ambig\] calls=(\d+)", r.stderr)
+    mr = re.search(r"\[loader\] mod= rewrites=(\d+)", r.stderr)
+    calls = int(mc.group(1)) if mc else -1
+    rw = int(mr.group(1)) if mr else -1
+    if calls != expect_calls:
+        sys.stderr.write(f"FAIL [{name}]: expected calls={expect_calls}, got {calls}\n")
+        sys.exit(1)
+    if dt > 2.0:
+        sys.stderr.write(f"FAIL [{name}]: exceeded 2s budget ({dt:.3f}s)\n")
+        sys.exit(1)
+    return calls, rw, dt
+
+def gen_postfix(depth, poly=False):
+    op_sig = "def (<#>)(i: Int, f: Int -> t): Bool = false" if poly else "def (<#>)(i: Int, f: Int -> Bool): Bool = false"
+    inner = "()"
+    for i in range(depth - 1, -1, -1):
+        prev = "0" if (poly or i == 0) else f"v{i-1}"
+        inner = f"while {prev} <#> v{i} -> FnBox {{ value }}.value({inner}) === Flag {{ tick }}"
+    return f"""data Box {{ n: Int }}
+data FnBox {{ value: (Void) -> Box }}
+data Flag {{ tick: Int }}
+{op_sig}
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def make(x: Void): Box = Box(1)
+def test(value: (Void) -> Box, tick: Void): Void =
+    {inner}
+def main(): Void = test(make, ())
+"""
+
+def gen_nonfinal(depth):
+    inner = "()"
+    for i in range(depth - 1, -1, -1):
+        prev = "0" if i == 0 else f"v{i-1}"
+        inner = f"while {prev} <#> v{i} -> Box {{ value }} <+> ({inner}) === Flag {{ tick }}"
+    return f"""data Box {{ value: Int }}
+data Flag {{ tick: Int }}
+def (<#>)(i: Int, f: Int -> Bool): Bool = false
+def (<+>)(b: Box, u: Void): Box = b
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def test(value: Int, tick: Void): Void =
+    {inner}
+def main(): Void = test(1, ())
+"""
+
+c4, rw4, dt4 = check_counts("r14_postfix4", gen_postfix(4, False), 4)
+c14, rw14, dt14 = check_counts("r14_postfix14", gen_postfix(14, False), 14)
+assert rw14 > 0 and rw14 < rw4 * 4, f"non-linear postfix loader rewrites: rw4={rw4}, rw14={rw14}"
+print(f"PASS [r14_postfix]: d=4 calls={c4} rw={rw4} ({dt4:.3f}s), d=14 calls={c14} rw={rw14} ({dt14:.3f}s)")
+
+ci4, rwi4, dti4 = check_counts("r14_nonfinal4", gen_nonfinal(4), 4)
+ci14, rwi14, dti14 = check_counts("r14_nonfinal14", gen_nonfinal(14), 14)
+assert rwi14 > 0 and rwi14 < rwi4 * 4, f"non-linear nonfinal loader rewrites: rwi4={rwi4}, rwi14={rwi14}"
+print(f"PASS [r14_nonfinal]: d=4 calls={ci4} rw={rwi4} ({dti4:.3f}s), d=14 calls={ci14} rw={rwi14} ({dti14:.3f}s)")
+
+cp4, rwp4, dtp4 = check_counts("r14_poly_postfix4", gen_postfix(4, True), 4)
+cp14, rwp14, dtp14 = check_counts("r14_poly_postfix14", gen_postfix(14, True), 14)
+assert rwp14 > 0 and rwp14 < rwp4 * 4, f"non-linear poly postfix loader rewrites: rwp4={rwp4}, rwp14={rwp14}"
+print(f"PASS [r14_poly_postfix]: d=4 calls={cp4} rw={rwp4} ({dtp4:.3f}s), d=14 calls={cp14} rw={rwp14} ({dtp14:.3f}s)")
+PYEOF
+
+# 20c. P1-3: Second right-edge lambda param shadowing module import + String import + real bpkg roundtrip
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT" << 'PYEOF'
+import os, subprocess, sys
+sidra, rt, tmp, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+root = os.path.join(tmp, "r14_p1_3")
+up_dir = os.path.join(root, "up")
+app_dir = os.path.join(root, "app")
+os.makedirs(os.path.join(up_dir, "src"), exist_ok=True)
+os.makedirs(os.path.join(app_dir, "src"), exist_ok=True)
+with open(os.path.join(up_dir, "sidra.toml"), "w") as f:
+    f.write('[package]\nname = "up"\nversion = "0.1.0"\n')
+with open(os.path.join(up_dir, "src", "mod_tick.sdr"), "w") as f:
+    f.write('pub def tick: Int = 99\n')
+with open(os.path.join(up_dir, "src", "mod_str.sdr"), "w") as f:
+    f.write('pub def tick: String = "nope"\n')
+with open(os.path.join(up_dir, "src", "mod_u.sdr"), "w") as f:
+    f.write('pub def u: Int = 55\n')
+with open(os.path.join(up_dir, "src", "mod_alias.sdr"), "w") as f:
+    f.write('pub def val: Int = 77\n')
+pad = "\n".join(f"pub def pad_{i}(x: Int): Int = x + {i}" for i in range(40))
+with open(os.path.join(up_dir, "src", "lib.sdr"), "w") as f:
+    f.write("""use up.mod_tick.tick
+use up.mod_u.u
+use up.mod_alias as a
+use std.str.intToStr
+data Box { value: Int }
+data Flag { tick: Int }
+def (<+>)(x: Int, f: Int -> Box): Bool = false
+def (<++>)(v: Void, f: Int -> Flag): String =
+    if (f(7).tick == 7) "local" else "wrong"
+def (<#>)(i: Int, f: Int -> (Int -> Box)): Bool = false
+def (<===>)(v: Void, x: Int): String = "u:" + intToStr(x)
+def (<->)(i: Int, f: Int -> Flag): String =
+    if (f(7).tick == 7) "op_local" else "op_wrong"
+pub def runAll(value: Void, flag: Bool, ffn: Int -> Bool): String = {
+    let c1 = while 0 <+> Box { value } <++> tick -> Flag { tick };
+    let c2 = while 0 <+> Box { value } <++> tick -> Flag { tick: tick };
+    let d1 = while 0 <#> u -> Box { value } <===> u;
+    let d2 = while 0 <#> a -> Box { value } <===> a.val;
+    let e1 = if (flag) () <++> tick -> Flag { tick } else "no";
+    let e2 = if (flag) - 1 <-> tick -> Flag { tick } else "no";
+    let g1 = if (ffn) (1) { tick } else 0;
+    c1 + "|" + c2 + "|" + d1 + "|" + d2 + "|" + e1 + "|" + e2 + "|" + intToStr(g1)
+}
+""" + "\n" + pad + "\n")
+with open(os.path.join(up_dir, "src", "str_mod.sdr"), "w") as f:
+    f.write("""use up.mod_str.tick
+data Box { value: Int }
+data Flag { tick: Int }
+def (<+>)(x: Int, f: Int -> Box): Bool = false
+def (<++>)(v: Void, f: Int -> Flag): String =
+    if (f(7).tick == 7) "str_local" else "str_wrong"
+pub def runStr(value: Void): String =
+    while 0 <+> Box { value } <++> tick -> Flag { tick }
+""")
+up_toml_path = up_dir.replace("\\", "/")
+with open(os.path.join(app_dir, "sidra.toml"), "w") as f:
+    f.write(f'[package]\nname = "app"\nversion = "0.1.0"\nentry = "src/main.sdr"\n\n[deps]\nup = {{ path = "{up_toml_path}" }}\n')
+with open(os.path.join(app_dir, "src", "main.sdr"), "w") as f:
+    f.write('use up.lib.runAll\nuse up.str_mod.runStr\ndef main(): Void = printLn(runAll((), true, _ -> true) + "|" + runStr(()))\n')
+home_dir = os.path.join(root, "home")
+cache_dir = os.path.join(root, "cache")
+os.makedirs(cache_dir, exist_ok=True)
+env = dict(os.environ, HOME=home_dir, USERPROFILE=home_dir, SIDRA_HOME=os.path.join(home_dir, ".sidra"), SIDRA_CACHE_DIR=cache_dir)
+bin1 = os.path.join(root, "app1" + exe_ext)
+r1 = subprocess.run([sidra, "build", "--runtime", rt, "-o", bin1], cwd=app_dir, capture_output=True, text=True, env=env)
+if r1.returncode != 0:
+    sys.stderr.write(f"FAIL [r14_p1_3 cold]: {r1.stderr}\n")
+    sys.exit(1)
+expected = "local|local|u:55|u:77|local|op_local|99|str_local"
+o1 = subprocess.check_output([bin1], text=True).replace("\r\n", "\n").strip()
+if o1 != expected:
+    sys.stderr.write(f"FAIL [r14_p1_3 cold]: expected {expected!r}, got {o1!r}\n")
+    sys.exit(1)
+bpkgs = [fn for r, _, fs in os.walk(root) for fn in fs if fn.startswith("bpkg_")]
+if not bpkgs:
+    sys.stderr.write("FAIL [r14_p1_3]: expected bpkg_*.sdrbuild cache file\n")
+    sys.exit(1)
+with open(os.path.join(app_dir, "src", "main.sdr"), "w") as f:
+    f.write('use up.lib.runAll\nuse up.str_mod.runStr\ndef main(): Void = printLn("warm:" + runAll((), true, _ -> true) + "|" + runStr(()))\n')
+bin2 = os.path.join(root, "app2" + exe_ext)
+r2 = subprocess.run([sidra, "build", "--runtime", rt, "-o", bin2], cwd=app_dir, capture_output=True, text=True, env=env)
+if r2.returncode != 0:
+    sys.stderr.write(f"FAIL [r14_p1_3 warm]: {r2.stderr}\n")
+    sys.exit(1)
+o2 = subprocess.check_output([bin2], text=True).replace("\r\n", "\n").strip()
+if o2 != "warm:" + expected:
+    sys.stderr.write(f"FAIL [r14_p1_3 warm]: expected {'warm:' + expected!r}, got {o2!r}\n")
+    sys.exit(1)
+print(f"PASS [r14_p1_3_bpkg]: {o1} (warm hit verified, {len(bpkgs)} bpkg files)")
+PYEOF
+
+# 20d. P2-1: Direct unit test of `freshSlotOwnedBefore` & `importTrialType`
+cat > "$TMP_DIR/r14_p2_1_slots.sdr" << 'EOF'
+use ast.{Span, Type, TyFresh, TyTuple, TyArr, TyCon, typesEqual}
+use infer.unify.{initInferCtx, freshVar, freshModeVar, freshSlotOwnedBefore, importTrialType, unifyTypes, zonkType}
+use std.result.{Ok, Err}
+
+def slotOf(t: Type): Int = match t { TyFresh(s) -> s, _ -> -1 }
+
+def main(): Void = {
+    let ctx = initInferCtx();
+    let i = cell 0;
+    let lastTy = cell (TyCon("Void"));
+    while (@i < 9) {
+        lastTy <- freshVar(ctx);
+        i <- @i + 1
+    };
+    let outerMode = freshModeVar(ctx);
+    let baseUnique = @ctx.unique;
+    let outerTy = @lastTy;
+    if (baseUnique != 10) panic("expected baseUnique=10");
+    if (!freshSlotOwnedBefore(slotOf(outerTy), baseUnique)) panic("outerTy n=9 must be owned");
+    if (!freshSlotOwnedBefore(slotOf(outerMode), baseUnique)) panic("outerMode n=10 must be owned");
+    let privTySlot = (baseUnique + 1) * 2;
+    let privModeSlot = (baseUnique + 2) * 2 + 1;
+    if (freshSlotOwnedBefore(privTySlot, baseUnique)) panic("privTy n=11 must not be owned");
+    if (freshSlotOwnedBefore(privModeSlot, baseUnique)) panic("privMode n=12 must not be owned");
+    let trialTy = TyTuple([
+        outerTy,
+        TyArr(outerMode, [TyFresh(privTySlot)], TyFresh(privTySlot)),
+        TyArr(TyFresh(privModeSlot), [outerTy], TyFresh(privModeSlot))
+    ]);
+    let imp1 = importTrialType(ctx, baseUnique, trialTy);
+    let imp2 = importTrialType(ctx, baseUnique, trialTy);
+    match (imp1, imp2) {
+        (TyTuple(Cons(o1, Cons(TyArr(om1, Cons(p1a, Nil), p1b), Cons(TyArr(pm1a, Cons(o1b, Nil), pm1b), Nil)))),
+         TyTuple(Cons(o2, Cons(TyArr(om2, Cons(p2a, Nil), p2b), Cons(TyArr(pm2a, Cons(o2b, Nil), pm2b), Nil))))) -> {
+            if (!typesEqual(o1, outerTy) || !typesEqual(o1b, outerTy) || !typesEqual(o2, outerTy)) panic("outerTy remapped");
+            if (!typesEqual(om1, outerMode) || !typesEqual(om2, outerMode)) panic("outerMode remapped");
+            if (!typesEqual(p1a, p1b)) panic("repeated privTy diverged");
+            if (!typesEqual(pm1a, pm1b)) panic("repeated privMode diverged");
+            if (typesEqual(p1a, p2a)) panic("two trials shared privTy");
+            if (typesEqual(pm1a, pm2a)) panic("two trials shared privMode");
+            if ((slotOf(p1a) & 1) != 0) panic("remapped normal slot got mode bit");
+            if ((slotOf(pm1a) & 1) != 1) panic("remapped mode slot lost mode bit");
+            let sp = Span { fileId: 0, start: 0, end: 0 };
+            match unifyTypes(ctx.subst, outerTy, TyCon("Bool"), sp) {
+                Ok(_) -> (),
+                Err(e) -> panic("unify failed: " + e),
+            };
+            if (!typesEqual(zonkType(ctx.subst, o1), TyCon("Bool"))) panic("imported outerTy lost subst linkage");
+            printLn("p2_1_ok")
+        },
+        _ -> panic("unexpected shape"),
+    }
+}
+EOF
+"$ABS_SIDRA" build --no-cache --runtime "$ABS_RT" "$TMP_DIR/r14_p2_1_slots.sdr" -o "$TMP_DIR/r14_p2_1_slots$EXE_EXT"
+R14_P2_1_OUT="$("$TMP_DIR/r14_p2_1_slots$EXE_EXT" | tr -d '\r')"
+if [ "$R14_P2_1_OUT" != "p2_1_ok" ]; then
+    echo "FAIL [r14_p2_1_slots]: expected 'p2_1_ok', got '$R14_P2_1_OUT'" >&2
+    exit 1
+fi
+echo "PASS [r14_p2_1_slots]: $R14_P2_1_OUT"
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"

@@ -340,6 +340,93 @@ pub def prettyTypeForOrigin(sub: TySubst, ty: Type): String = {
     } else prettyType(zt)
 }
 
+pub data TySubstTxnMark {
+    TySubstTxnMark {
+        tstmPrevActive: Bool,
+        tstmPrevSlotTrail: List (Int, Option Type, Bool),
+        tstmPrevNamedTrail: List (String, Option Type),
+        tstmPrevNumLitTrail: List (Int, Option Bool),
+        tstmPrevTouched: List Int,
+    },
+}
+
+pub def tySubstPushTxn(sub: TySubst): TySubstTxnMark = {
+    let mark = TySubstTxnMark {
+        tstmPrevActive: @sub.tsTrailActive,
+        tstmPrevSlotTrail: @sub.tsSlotTrail,
+        tstmPrevNamedTrail: @sub.tsNamedTrail,
+        tstmPrevNumLitTrail: @sub.tsNumLitTrail,
+        tstmPrevTouched: @sub.tsTouchedSlots,
+    };
+    sub.tsTrailActive <- true;
+    sub.tsSlotTrail <- Nil;
+    sub.tsNamedTrail <- Nil;
+    sub.tsNumLitTrail <- Nil;
+    mark
+}
+
+pub def tySubstCommitNestedTxn(sub: TySubst, mark: TySubstTxnMark): Void =
+    if (mark.tstmPrevActive) {
+        sub.tsSlotTrail <- listAppend(@sub.tsSlotTrail, mark.tstmPrevSlotTrail);
+        sub.tsNamedTrail <- listAppend(@sub.tsNamedTrail, mark.tstmPrevNamedTrail);
+        sub.tsNumLitTrail <- listAppend(@sub.tsNumLitTrail, mark.tstmPrevNumLitTrail);
+        sub.tsTrailActive <- true
+    } else {
+        sub.tsTrailActive <- false;
+        sub.tsSlotTrail <- Nil;
+        sub.tsNamedTrail <- Nil;
+        sub.tsNumLitTrail <- Nil
+    }
+
+pub def tySubstRollbackNestedTxn(sub: TySubst, mark: TySubstTxnMark): Void = {
+    sub.tsTrailActive <- false;
+    let curSlot = cell (@sub.tsSlotTrail);
+    let goSlot = cell true;
+    while (@goSlot) {
+        match @curSlot {
+            Nil -> goSlot <- false,
+            Cons((slot, prevOpt, wasWatched), rest) -> {
+                substRestoreSlotRaw(sub, slot, prevOpt);
+                if (wasWatched) { tySubstWatchSlot(sub, slot) };
+                curSlot <- rest
+            },
+        }
+    };
+    let curNamed = cell (@sub.tsNamedTrail);
+    let goNamed = cell true;
+    while (@goNamed) {
+        match @curNamed {
+            Nil -> goNamed <- false,
+            Cons((k, prevOpt), rest) -> {
+                match prevOpt {
+                    Some(t) -> mapInsert(sub.tsNamed, k, t),
+                    None -> { let _ = mapRemove(sub.tsNamed, k); () },
+                };
+                curNamed <- rest
+            },
+        }
+    };
+    let curNumLit = cell (@sub.tsNumLitTrail);
+    let goNumLit = cell true;
+    while (@goNumLit) {
+        match @curNumLit {
+            Nil -> goNumLit <- false,
+            Cons((slot, prevOpt), rest) -> {
+                match prevOpt {
+                    Some(b) -> mapInsert(sub.tsNumLitKind, slot, b),
+                    None -> { let _ = mapRemove(sub.tsNumLitKind, slot); () },
+                };
+                curNumLit <- rest
+            },
+        }
+    };
+    sub.tsTrailActive <- mark.tstmPrevActive;
+    sub.tsSlotTrail <- mark.tstmPrevSlotTrail;
+    sub.tsNamedTrail <- mark.tstmPrevNamedTrail;
+    sub.tsNumLitTrail <- mark.tstmPrevNumLitTrail;
+    sub.tsTouchedSlots <- mark.tstmPrevTouched
+}
+
 pub def tySubstBeginTxn(sub: TySubst): List Int = {
     sub.tsTrailActive <- true;
     sub.tsSlotTrail <- Nil;
@@ -798,6 +885,7 @@ pub data InferCtx {
     mutExplicitFnSigs: Map String Scheme,
     mutForwardPhEntries: Cell (List (String, Type)),
     ambigCallCount: Cell Int,
+    ambigQualMap: Cell (Map String String),
     scopedCache: Map String Bool,
     usedGlobalFieldInferFids: Map Int Bool,
     deferredSkipPhBySlot: Map Int String,
@@ -1255,6 +1343,40 @@ pub def freshModeVar(ctx: InferCtx): Type
     ctx.unique <- n;
     TyFresh(n * 2 + 1)
 }
+
+// Ownership predicate kept next to `freshVar` / `freshModeVar` so encoding (`2*n` / `2*n+1`)
+// and ownership comparison (`(slot >> 1) <= baseUnique`) share a single source of truth.
+pub def freshSlotOwnedBefore(slot: Int, baseUnique: Int): Bool =
+    slot < 0 || (slot >> 1) <= baseUnique
+
+pub def importTrialTypeRec(ctx: InferCtx, baseUnique: Int, remap: Map Int Type, ty: Type): Type = match ty {
+    TyVoid -> TyVoid,
+    TyCon(_) -> ty,
+    TyVar(_) -> ty,
+    TyFresh(slot) ->
+        if (freshSlotOwnedBefore(slot, baseUnique)) ty
+        else match mapGet(remap, slot) {
+            Some(mapped) -> mapped,
+            None -> {
+                let nt = if (freshSlotIsMode(slot)) freshModeVar(ctx) else freshVar(ctx);
+                mapInsert(remap, slot, nt);
+                nt
+            },
+        },
+    TyComp(a, b) -> TyComp(
+        importTrialTypeRec(ctx, baseUnique, remap, a),
+        importTrialTypeRec(ctx, baseUnique, remap, b)
+    ),
+    TyTuple(es) -> TyTuple(listMap(es, e -> importTrialTypeRec(ctx, baseUnique, remap, e))),
+    TyArr(m, ps, r) -> TyArr(
+        importTrialTypeRec(ctx, baseUnique, remap, m),
+        listMap(ps, p -> importTrialTypeRec(ctx, baseUnique, remap, p)),
+        importTrialTypeRec(ctx, baseUnique, remap, r)
+    ),
+}
+
+pub def importTrialType(ctx: InferCtx, baseUnique: Int, ty: Type): Type =
+    importTrialTypeRec(ctx, baseUnique, mapNew(), ty)
 
 pub def typeErr(sp: Span, msg: String): String =
     formatSpanDiag("Type error", sp, msg)
@@ -3191,6 +3313,7 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         mutExplicitFnSigs: mapNew(),
         mutForwardPhEntries: cell Nil,
         ambigCallCount: cell 0,
+        ambigQualMap: cell mapNew(),
         scopedCache: mapWithCapacity(64),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
@@ -3295,6 +3418,7 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
         mutExplicitFnSigs: ctx.mutExplicitFnSigs,
         mutForwardPhEntries: cell Nil,
         ambigCallCount: ctx.ambigCallCount,
+        ambigQualMap: cell mapNew(),
         scopedCache: mapNew(),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
@@ -3358,6 +3482,7 @@ pub def cloneInferCtxForAmbigProbe(ctx: InferCtx, allowTryUnwrap: Bool, inLoopVa
         mutExplicitFnSigs: ctx.mutExplicitFnSigs,
         mutForwardPhEntries: cell Nil,
         ambigCallCount: ctx.ambigCallCount,
+        ambigQualMap: cell @ctx.ambigQualMap,
         scopedCache: mapNew(),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
@@ -3414,6 +3539,7 @@ pub def cloneInferCtxForPass6Retry(
         mutExplicitFnSigs: ctx.mutExplicitFnSigs,
         mutForwardPhEntries: cell Nil,
         ambigCallCount: ctx.ambigCallCount,
+        ambigQualMap: cell mapNew(),
         scopedCache: mapNew(),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
@@ -3518,6 +3644,7 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
         mutExplicitFnSigs: mapNew(),
         mutForwardPhEntries: cell Nil,
         ambigCallCount: cell 0,
+        ambigQualMap: cell mapNew(),
         scopedCache: mapWithCapacity(64),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
