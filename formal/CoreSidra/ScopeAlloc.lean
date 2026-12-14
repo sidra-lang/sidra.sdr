@@ -74,14 +74,26 @@ def scopeAllocation (externs : List ExternDecl) : Expr → Option (ScopeAllocKin
     | _, _ => none
   | _ => none
 
-def scopeBorrow (kind : ScopeAllocKind) (fn : Ident) (index : Nat) : Bool :=
+def scopeBorrow (kind : ScopeAllocKind) (fn : Ident) (arity : Nat) (index : Nat) : Bool :=
   match kind, scopeBuiltin fn with
   | .array, some name | .pointerArray, some name =>
-    index == 0 && ["arrayLen", "arrayGet", "arraySet", "__arrayClearSlot"].contains name
-  | .bytes, some name => index == 0 && ["ptrByteAt", "ptrSetByte"].contains name
+    index == 0 &&
+      ((name == "arrayLen" && arity == 1)
+        || (name == "arrayGet" && arity == 2)
+        || (name == "arraySet" && arity == 3)
+        || (name == "__arrayClearSlot" && arity == 2))
+  | .bytes, some name =>
+    index == 0 &&
+      ((name == "ptrByteAt" && arity == 2)
+        || (name == "ptrSetByte" && arity == 3)
+        || (name == "__ptrFillBytes" && arity == 4))
   | .string, some name =>
-    (index == 0 && ["strLen", "strByteAt", "strSlice", "printLn"].contains name)
-      || (index < 2 && name == "strConcat")
+    (index == 0 &&
+      ((name == "strLen" && arity == 1)
+        || (name == "strByteAt" && arity == 2)
+        || (name == "strSlice" && arity == 3)
+        || (name == "printLn" && arity == 1)))
+      || (index < 2 && name == "strConcat" && arity == 2)
   | _, _ => false
 
 private def stringBin : BinOp → Bool
@@ -90,7 +102,7 @@ private def stringBin : BinOp → Bool
 
 mutual
 def scopedUses (kind : ScopeAllocKind) (x : Ident) : Expr → Bool
-  | .applyDir f args => scopedArguments kind x f 0 args
+  | .applyDir f args => scopedArguments kind x f args.length 0 args
   | .bin op left right =>
     let borrow := kind == .string && stringBin op
     ((borrow && asVar? left == some x) || scopedUses kind x left)
@@ -107,11 +119,11 @@ def scopedUses (kind : ScopeAllocKind) (x : Ident) : Expr → Bool
   | .lam m ps ret body => !((freeVars (.lam m ps ret body)).contains x)
   | .lit _ | .loc _ | .taskRef _ | .syncRef _ _ | .trap _ => true
 
-def scopedArguments (kind : ScopeAllocKind) (x f : Ident) (i : Nat) : List Expr → Bool
+def scopedArguments (kind : ScopeAllocKind) (x f : Ident) (arity i : Nat) : List Expr → Bool
   | [] => true
   | e :: es =>
-    ((scopeBorrow kind f i && asVar? e == some x) || scopedUses kind x e)
-      && scopedArguments kind x f (i + 1) es
+    ((scopeBorrow kind f arity i && asVar? e == some x) || scopedUses kind x e)
+      && scopedArguments kind x f arity (i + 1) es
 
 def scopedTerms (kind : ScopeAllocKind) (x : Ident) : List Expr → Bool
   | [] => true
@@ -164,9 +176,9 @@ theorem scoped_pointer_array_needs_traced_storage
     · simp [hs, hp] at h
 
 theorem scoped_argument_requires_borrow {kind : ScopeAllocKind} {x f : Ident}
-    {i : Nat} {before after : List Expr}
-    (h : scopedArguments kind x f i (before ++ .var x :: after) = true) :
-    scopeBorrow kind f (i + before.length) = true := by
+    {arity i : Nat} {before after : List Expr}
+    (h : scopedArguments kind x f arity i (before ++ .var x :: after) = true) :
+    scopeBorrow kind f arity (i + before.length) = true := by
   induction before generalizing i with
   | nil =>
     simp [scopedArguments, scopedUses, asVar?] at h
@@ -278,10 +290,30 @@ theorem scope_used_as_array_store_value_is_rejected :
     scopedUses .array "buffer"
       (.applyDir "$gs$scope$arraySet" [.var "destination", .lit (.int 0), .var "buffer"]) =
       false := by
-  have h : scopeBorrow .array "$gs$scope$arraySet" 2 = false := by
+  have h : scopeBorrow .array "$gs$scope$arraySet" 3 2 = false := by
     unfold scopeBorrow
     split <;> simp
   simp [scopedUses, scopedArguments, asVar?, h]
+
+theorem bytes_fill_borrows_dest_only {fn : Ident} (h : scopeBuiltin fn = some "__ptrFillBytes") :
+    scopedUses .bytes "p"
+      (.applyDir fn
+        [.var "p", .lit (.int 0), .lit (.int 42), .lit (.int 4)]) = true := by
+  simp [scopedUses, scopedArguments, scopeBorrow, asVar?, h]
+
+theorem bytes_fill_rejects_wrong_position_arity_or_identity {fn rawFn : Ident}
+    (hFill : scopeBuiltin fn = some "__ptrFillBytes")
+    (hRaw : scopeBuiltin rawFn = none) :
+    scopedUses .bytes "p"
+      (.applyDir fn
+        [.var "dst", .var "p", .lit (.int 42), .lit (.int 4)]) = false ∧
+    scopedUses .bytes "p"
+      (.applyDir fn
+        [.var "p", .lit (.int 0), .lit (.int 42)]) = false ∧
+    scopedUses .bytes "p"
+      (.applyDir rawFn
+        [.var "p", .lit (.int 0), .lit (.int 42), .lit (.int 4)]) = false := by
+  simp [scopedUses, scopedArguments, scopeBorrow, asVar?, hFill, hRaw]
 
 /-! ## Lifetime projection of Core evaluation
 
@@ -295,14 +327,14 @@ those decisions, so it also covers any number of loop back-edges.
 inductive ScopeFocus where
   | expression (expr : Expr)
   | terms (exprs : List Expr)
-  | arguments (fn : Ident) (index : Nat) (exprs : List Expr)
+  | arguments (fn : Ident) (arity : Nat) (index : Nat) (exprs : List Expr)
   | operand (borrows : Bool) (expr : Expr)
   | borrow
 
 private def ScopeFocus.approved (kind : ScopeAllocKind) (x : Ident) : ScopeFocus → Bool
   | .expression e => scopedUses kind x e
   | .terms es => scopedTerms kind x es
-  | .arguments f i es => scopedArguments kind x f i es
+  | .arguments f arity i es => scopedArguments kind x f arity i es
   | .operand allowed e => (allowed && asVar? e == some x) || scopedUses kind x e
   | .borrow => true
 
@@ -349,7 +381,7 @@ private def scopeAdvance (kind : ScopeAllocKind) (x : Ident) (decision : ScopeDe
       (.silent, if decision.takeBranch then [.expression c, .expression b, .expression (.while_ c b)]
                 else [.expression c])
   | .expression (.match_ s arms) => (.silent, .expression s :: focusArms arms decision.armIndex)
-  | .expression (.applyDir f args) => (.silent, [.arguments f 0 args])
+  | .expression (.applyDir f args) => (.silent, [.arguments f args.length 0 args])
   | .expression (.apply f args) => (.silent, [.expression f, .terms args])
   | .expression (.bin op l r) =>
       let allowed := kind == .string && stringBin op
@@ -364,11 +396,11 @@ private def scopeAdvance (kind : ScopeAllocKind) (x : Ident) (decision : ScopeDe
   | .expression (.cellSet l r) => (.silent, [.expression l, .expression r])
   | .expression (.lit _) | .expression (.loc _) | .expression (.taskRef _)
   | .expression (.syncRef _ _) | .expression (.trap _) => (.silent, [])
-  | .terms [] | .arguments _ _ [] => (.silent, [])
+  | .terms [] | .arguments _ _ _ [] => (.silent, [])
   | .terms (e :: es) => (.silent, [.expression e, .terms es])
-  | .arguments f i (e :: es) =>
-      let allowed := scopeBorrow kind f i
-      (.silent, [.operand allowed e, .arguments f (i + 1) es] ++
+  | .arguments f arity i (e :: es) =>
+      let allowed := scopeBorrow kind f arity i
+      (.silent, [.operand allowed e, .arguments f arity (i + 1) es] ++
         (if allowed && asVar? e == some x then [.borrow] else []))
   | .operand allowed e =>
       (.silent, if allowed && asVar? e == some x then [] else [.expression e])
@@ -404,7 +436,7 @@ private theorem scopeAdvance_preserves {kind : ScopeAllocKind} {x : Ident}
     all_goals first | exact ok | trivial
   | terms es =>
     cases es <;> simp_all [scopeAdvance, ScopeFocus.approved, ScopeAction.isLocal, scopedTerms]
-  | arguments f i es =>
+  | arguments f arity i es =>
     cases es with
     | nil => simp [scopeAdvance, ScopeAction.isLocal]
     | cons e rest =>
@@ -812,7 +844,7 @@ theorem pointer_array_rejects_escape :
     scopedUses .pointerArray "buffer"
       (.applyDir "$gs$scope$arraySet" [.var "destination", .lit (.int 0), .var "buffer"]) = false ∧
     scopedUses .pointerArray "buffer" (.spawn (.var "buffer")) = false := by
-  have blocked : scopeBorrow .pointerArray "$gs$scope$arraySet" 2 = false := by
+  have blocked : scopeBorrow .pointerArray "$gs$scope$arraySet" 3 2 = false := by
     unfold scopeBorrow
     split <;> simp
   simp [scopedUses, scopedArguments, asVar?, blocked]
