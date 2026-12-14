@@ -513,7 +513,7 @@ assert m, "missing mkRegPayload in IR"
 assert "{ ptr, i64 }" in m.group(0), f"expected unflattened RegPayload returning {{ ptr, i64 }}, got: {m.group(0)}"
 print("OK: P7.8 P1 RegPayload transitive region block & arrayNewZeroed IR verified")
 PYEOF
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p78_gc_stress_bin$EXE_EXT" "$TMP_DIR/p78_gc_stress.sdr"
+"$SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p78_gc_stress_bin$EXE_EXT" "$TMP_DIR/p78_gc_stress.sdr"
 EXPECTED_GC="121|step-119-gen:extra-119:arr-119|step-219-gen:extra-219:arr-219|833|122|1506|203"
 assert_eq "p78_gc_stress_normal" "$EXPECTED_GC" "$("$TMP_DIR/p78_gc_stress_bin$EXE_EXT")"
 assert_eq "p78_gc_stress_verified" "$EXPECTED_GC" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/p78_gc_stress_bin$EXE_EXT")"

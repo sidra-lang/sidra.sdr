@@ -739,6 +739,20 @@ void *sdr_dlopen(const char *path)
     return (void *)h;
 }
 
+static INIT_ONCE g_sdr_crt_dl_once = INIT_ONCE_STATIC_INIT;
+static HMODULE g_sdr_crt_dl_mod = NULL;
+
+static BOOL CALLBACK sdr_crt_dl_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    (void)once;
+    (void)param;
+    (void)ctx;
+    HMODULE m = LoadLibraryW(L"ucrtbase.dll");
+    if (m == NULL) m = LoadLibraryW(L"msvcrt.dll");
+    g_sdr_crt_dl_mod = m;
+    return TRUE;
+}
+
 void *sdr_dlsym(void *handle, const char *symbol)
 {
     if (symbol == NULL || symbol[0] == '\0') return NULL;
@@ -749,7 +763,7 @@ void *sdr_dlsym(void *handle, const char *symbol)
     if (h == self) {
         static const wchar_t *const kMods[] = {
             L"ucrtbase.dll", L"api-ms-win-crt-string-l1-1-0.dll",
-            L"msvcrt.dll", L"kernel32.dll"
+            L"msvcrt.dll", L"kernel32.dll", L"ntdll.dll"
         };
         for (size_t i = 0; i < sizeof(kMods) / sizeof(kMods[0]); i++) {
             HMODULE m = GetModuleHandleW(kMods[i]);
@@ -757,6 +771,14 @@ void *sdr_dlsym(void *handle, const char *symbol)
                 p = GetProcAddress(m, symbol);
                 if (p != NULL) return (void *)(uintptr_t)p;
             }
+        }
+        /* Static CRT executables that dead-strip unused DLL imports (e.g. bcrypt.dll)
+           may not have ucrtbase.dll mapped yet; lazily load it once so dlOpenSelf()
+           matches POSIX RTLD_DEFAULT C-runtime symbol visibility. */
+        InitOnceExecuteOnce(&g_sdr_crt_dl_once, sdr_crt_dl_init_cb, NULL, NULL);
+        if (g_sdr_crt_dl_mod != NULL) {
+            p = GetProcAddress(g_sdr_crt_dl_mod, symbol);
+            if (p != NULL) return (void *)(uintptr_t)p;
         }
     }
     return NULL;
