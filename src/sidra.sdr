@@ -49,9 +49,11 @@ use loader.{
     loadSingleSourceProgramWithPkgsNamed, loadBuiltinStdlibProgram, loadProjectProgramWithPkgs
 }
 use stdlib_bundle.builtinModuleSource
-use infer.{inferProgram, inferProgramForCheck, InferOutput, CheckCacheCtx, InstanceInfo, canonicalUnifyPath, cachedPkgPrefix}
+use infer.{inferProgram, inferProgramForCheck, InferOutput, CheckCacheCtx, AdtInfo, ConceptInfo, InstanceInfo, canonicalUnifyPath, cachedPkgPrefix}
+use infer.unify.ConceptQueryDep
 use build_cache.{
     CachedBuildDef, formAllSpansAllowed, writeBuildCacheFile, tryReadBuildCacheFile,
+    dedupConceptQueryDeps, computeQueryDepsFp,
     writeRootPubSigs, tryReadRootPubSigs,
     computeProgramIfaceFp, computePkgEnvFpForClosure, pkgHasExternalRef, hashQualifiedDefsForFile,
     tryReadCguRef, writeCguRef, setCguCachedPkgPrefix
@@ -1671,6 +1673,7 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
             ccWatchPkgs: watchPkgs,
             ccPkgHasUnann: pkgHasUnann,
             ccRecordedDefs: recordedDefs,
+            ccRecordedQueries: mapNew(),
             ccRecordedPurity: recordedPurity,
             ccConceptClean: conceptClean,
             ccDidObserve: didObserve,
@@ -1845,9 +1848,12 @@ def inferLoadedDefsWithBuildCache(
         let watchPkgs: Map String Bool = mapNew();
         let pkgHasUnann: Map String Bool = mapNew();
         let recordedDefs: Map String (Cell (List String)) = mapNew();
+        let recordedQueries: Map String (Cell (List ConceptQueryDep)) = mapNew();
         let recordedPurity: Map String (Bool, List String) = mapNew();
         let conceptClean: Map String (Cell Bool) = mapNew();
         let didObserve: Cell Bool = cell false;
+        let adtRegCell: Cell (Map String AdtInfo) = cell mapNew();
+        let conceptRegCell: Cell (Map String ConceptInfo) = cell mapNew();
         let erasedFormsByIdent: Map String ast.Form = mapNew();
         let dupErasedIdents: Map String Bool = mapNew();
         let cacheBase = pathJoin(pathJoin(cacheDir, "proj"), "sdrbuild");
@@ -1862,6 +1868,8 @@ def inferLoadedDefsWithBuildCache(
         };
 
         let onPass5Ready = (allDefs, expandedAnnots, taintedTopSet, adtReg, adtNamesVec, conceptReg) -> {
+            adtRegCell <- adtReg;
+            conceptRegCell <- conceptReg;
             // Compute closure-scoped package environment fingerprints so each upstream package
             // (and `$builtin` stdlib) hashes ONLY instances, ADTs, concepts, globals, externs,
             // and `!Send` taints visible within its own dependency closure.
@@ -1879,7 +1887,7 @@ def inferLoadedDefsWithBuildCache(
                 Some(fp) -> fp,
                 None -> {
                     let fp = computePkgEnvFpForClosure(
-                        closureFidsFor(pt), @instListCell, allDefs, expandedAnnots, taintedTopSet, adtReg, adtNamesVec, conceptReg
+                        closureFidsFor(pt), @instListCell, allDefs, taintedTopSet, adtReg, adtNamesVec, conceptReg
                     );
                     mapInsert(pkgEnvFpMemo, pt, fp);
                     fp
@@ -1931,13 +1939,17 @@ def inferLoadedDefsWithBuildCache(
                 }
             });
             let extRefMemo: Map String Bool = mapNew();
+            let pkgHitCands: Map String (Bool, List Int, List CachedBuildDef) = mapNew();
+            let pkgMissedSet: Map String Bool = mapNew();
+            let pkgExtBlockedSet: Map String Bool = mapNew();
             forEach(@pkgTagsCell, pt -> match mapGet(pkgClosureHashes, pt) {
                 Some(ch) -> {
                     let extBlocked =
                         if (pt == "$builtin") mapContains(pkgHasExtRef, "$builtin")
                         else checkPkgUnannClosureRec(pt, specById, pkgHasExtRef, extRefMemo, Nil);
                     if (extBlocked) {
-                        pkgMisses <- @pkgMisses + 1;
+                        mapInsert(pkgMissedSet, pt, true);
+                        mapInsert(pkgExtBlockedSet, pt, true);
                         // Include this non-cacheable package's files in rootFidSet so its cross-file-visible
                         // post-Pass-6 schemes are tracked by the `bpub` soundness guard too.
                         forEach(mapGet(pkgFileIds, pt), fc -> forEach(@fc, fid -> mapInsert(rootFidSet, fid, true)))
@@ -1945,24 +1957,50 @@ def inferLoadedDefsWithBuildCache(
                         let sFids = sortedPkgFidsFor(pt);
                         let pPath = pathJoin(cacheBase, "bpkg_" + strSlice(ch, 0, 24) + ".sdrbuild");
                         match tryReadBuildCacheFile(pPath, ch, sFids) {
-                            Some((cClean, cdefs)) -> {
-                                pkgHits <- @pkgHits + 1;
-                                forEach(cdefs, (cd: CachedBuildDef) -> {
-                                    mapInsert(skipDefs, cd.cbdIdent, true);
-                                    mapInsert(skipPurity, cd.cbdIdent, (cd.cbdIsImpure, cd.cbdCallees));
-                                    mapInsert(cachedForms, cd.cbdIdent, cd.cbdForm)
-                                });
-                                if (cClean) {
-                                    forEach(sFids, fid -> mapInsert(skipConceptFiles, fid, true))
+                            Some((cClean, qdeps, savedQDepFp, cdefs)) -> {
+                                let curQDepFp = computeQueryDepsFp(qdeps, @instListCell, adtReg, conceptReg);
+                                if (curQDepFp == savedQDepFp) {
+                                    mapInsert(pkgHitCands, pt, (cClean, sFids, cdefs))
+                                } else {
+                                    mapInsert(pkgMissedSet, pt, true)
                                 }
                             },
-                            None -> {
-                                pkgMisses <- @pkgMisses + 1;
+                            None -> mapInsert(pkgMissedSet, pt, true),
+                        }
+                    }
+                },
+                None -> (),
+            });
+            // Propagate misses topologically: if an upstream dependency missed (e.g. its
+            // solver-recorded query digest changed), no dependent package may reuse a stale `bpkg`.
+            let builtinMissed = mapContains(pkgMissedSet, "$builtin");
+            let missPropMemo: Map String Bool = mapNew();
+            forEach(@pkgTagsCell, pt -> match mapGet(pkgClosureHashes, pt) {
+                Some(_) -> {
+                    let depMissed =
+                        (pt != "$builtin" && builtinMissed)
+                        || checkPkgUnannClosureRec(pt, specById, pkgMissedSet, missPropMemo, Nil);
+                    match mapGet(pkgHitCands, pt) {
+                        Some((cClean, sFids, cdefs)) if (!depMissed) -> {
+                            pkgHits <- @pkgHits + 1;
+                            forEach(cdefs, (cd: CachedBuildDef) -> {
+                                mapInsert(skipDefs, cd.cbdIdent, true);
+                                mapInsert(skipPurity, cd.cbdIdent, (cd.cbdIsImpure, cd.cbdCallees));
+                                mapInsert(cachedForms, cd.cbdIdent, cd.cbdForm)
+                            });
+                            if (cClean) {
+                                forEach(sFids, fid -> mapInsert(skipConceptFiles, fid, true))
+                            }
+                        },
+                        _ -> {
+                            pkgMisses <- @pkgMisses + 1;
+                            if (!mapContains(pkgExtBlockedSet, pt)) {
                                 mapInsert(watchPkgs, pt, true);
                                 mapInsert(recordedDefs, pt, cell Nil);
+                                mapInsert(recordedQueries, pt, cell Nil);
                                 mapInsert(conceptClean, pt, cell true)
-                            },
-                        }
+                            }
+                        },
                     }
                 },
                 None -> (),
@@ -2012,7 +2050,7 @@ def inferLoadedDefsWithBuildCache(
                                         tryReadBuildCacheFile(mPath, modKey, [fid])
                                     } else None;
                                 match hitOpt {
-                                    Some((cClean, cdefs)) -> {
+                                    Some((cClean, _, _, cdefs)) -> {
                                         modHits <- @modHits + 1;
                                         forEach(cdefs, (cd: CachedBuildDef) -> {
                                             mapInsert(skipDefs, cd.cbdIdent, true);
@@ -2066,6 +2104,7 @@ def inferLoadedDefsWithBuildCache(
             ccWatchPkgs: watchPkgs,
             ccPkgHasUnann: pkgHasUnann,
             ccRecordedDefs: recordedDefs,
+            ccRecordedQueries: recordedQueries,
             ccRecordedPurity: recordedPurity,
             ccConceptClean: conceptClean,
             ccDidObserve: didObserve,
@@ -2143,8 +2182,14 @@ def inferLoadedDefsWithBuildCache(
                         (Some(ch), Some(recCell), Some(cleanCell)) -> {
                             let sFids = sortedPkgFidsFor(pt);
                             let cdefs = buildDefsFor(@recCell, sFids);
+                            let rawQs = match mapGet(recordedQueries, pt) {
+                                Some(qc) -> @qc,
+                                None -> Nil,
+                            };
+                            let qdeps = dedupConceptQueryDeps(rawQs);
+                            let qdepFp = computeQueryDepsFp(qdeps, @instListCell, @adtRegCell, @conceptRegCell);
                             let pPath = pathJoin(cacheBase, "bpkg_" + strSlice(ch, 0, 24) + ".sdrbuild");
-                            writeBuildCacheFile(pPath, ch, @cleanCell, sFids, cdefs)
+                            writeBuildCacheFile(pPath, ch, @cleanCell, sFids, qdeps, qdepFp, cdefs)
                         },
                         _ -> (),
                     }
@@ -2172,7 +2217,7 @@ def inferLoadedDefsWithBuildCache(
                                     "sdrbuild-mod-v2|" + @ifaceFpCell + "|" + modPubFp + "|" + isCachedPkg + "|" + sfPath + "|" + canonPath + "|" + contentSha + "|" + qFileFp
                                 );
                                 let mPath = pathJoin(cacheBase, "bmod_" + strSlice(modKey, 0, 24) + ".sdrbuild");
-                                writeBuildCacheFile(mPath, modKey, @cleanCell, [fid], cdefs)
+                                writeBuildCacheFile(mPath, modKey, @cleanCell, [fid], Nil, "", cdefs)
                             },
                             _ -> (),
                         }

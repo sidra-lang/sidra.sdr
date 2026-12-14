@@ -921,4 +921,280 @@ for tgt in ["native", "js", "wasm-gc"]:
         assert ps_rest.returncode == 0, f"[side/{tgt}/j={jobs}] restore side SubGate Int failed:\n{ps_rest.stderr}"
 PYEOF
 
-echo "PASS [build_cache_codegen_opt]: dev_cgu_cache (test & -g), wasm-gc/js caching & artifact verification, pkgName rename, unique-instance & transitive-prereq bpkg invalidation, canonical callback trampolines, scoped cguPreCache, and multi-CGU safepoints/availExt/inbounds/lifetime/TLAB/x86-64 features verified"
+# ==============================================================================
+# 8. Astra R3 P1: Solver-Recorded Query Dependencies (`#sdrbuild-v3`) for
+#    Implicit & Explicit HKT Queries (`Pick (?f Int)`), Cross-Pkg, Stdlib-HKT,
+#    and Argument-Level Precision (`Pick (Bar String)` Still Hits `bpkg`)
+# ==============================================================================
+HKT_ROOT="$TMP_DIR/hkt_qdep"
+mkdir -p "$HKT_ROOT/up/src" "$HKT_ROOT/side/src" "$HKT_ROOT/app/src" "$HKT_ROOT/app_side/src" "$HKT_ROOT/up_exp/src" "$HKT_ROOT/app_exp/src" "$HKT_ROOT/up_std/src" "$HKT_ROOT/app_std/src"
+
+cat > "$HKT_ROOT/up/sidra.toml" << 'EOF'
+name = "up"
+version = "0.1.0"
+EOF
+cat > "$HKT_ROOT/up/src/lib.sdr" << 'EOF'
+pub concept Pick a {
+    def get(k: Int): a
+}
+def accept(x: f Int): Int = 11
+pub def run(): Int = accept(get(0))
+EOF
+
+cat > "$HKT_ROOT/side/sidra.toml" << 'EOF'
+name = "side"
+version = "0.1.0"
+
+[deps]
+up = { path = "../up" }
+EOF
+
+cat > "$HKT_ROOT/app/sidra.toml" << 'EOF'
+name = "hktapp"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+up = { path = "../up" }
+EOF
+
+cat > "$HKT_ROOT/app_side/sidra.toml" << 'EOF'
+name = "hktappside"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+up = { path = "../up" }
+side = { path = "../side" }
+EOF
+cat > "$HKT_ROOT/app_side/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use up.lib.{Pick, run}
+use side.lib.sideTouch
+pub data Foo a { x: a }
+instance Pick (Foo Int) {
+    def get(k) = Foo { x: k }
+}
+def main(): Void = printLn(intToStr(run() + sideTouch()))
+EOF
+
+cat > "$HKT_ROOT/up_exp/sidra.toml" << 'EOF'
+name = "up_exp"
+version = "0.1.0"
+EOF
+cat > "$HKT_ROOT/up_exp/src/lib.sdr" << 'EOF'
+pub concept Pick a {
+    def get(k: Int): a
+}
+def accept(x: f Int): Int = 11
+def (Pick (f Int)) => fetch(k: Int): f Int = get(k)
+pub def run(): Int = accept(fetch(0))
+EOF
+cat > "$HKT_ROOT/app_exp/sidra.toml" << 'EOF'
+name = "hktexp"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+up_exp = { path = "../up_exp" }
+EOF
+
+cat > "$HKT_ROOT/up_std/sidra.toml" << 'EOF'
+name = "up_std"
+version = "0.1.0"
+EOF
+cat > "$HKT_ROOT/up_std/src/lib.sdr" << 'EOF'
+use std.control.contains
+pub concept Pick a {
+    def get(k: Int): a
+}
+pub def run(): Bool = contains(get(0), 1)
+EOF
+cat > "$HKT_ROOT/app_std/sidra.toml" << 'EOF'
+name = "hktstd"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+up_std = { path = "../up_std" }
+EOF
+
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$HKT_ROOT" "$EXE_EXT" << 'PYEOF'
+import os, re, shutil, subprocess, sys
+from pathlib import Path
+
+sidra, rt, root_str, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+root = Path(root_str)
+has_node = shutil.which("node") is not None
+
+prefix = """use std.str.intToStr
+use up.lib.{Pick, run}
+pub data Foo a { x: a }
+"""
+inst_foo = """instance Pick (Foo Int) {
+    def get(k) = Foo { x: k }
+}
+"""
+main_fn = "def main(): Void = printLn(intToStr(run()))\n"
+inst_bar_int = """pub data Bar a { y: a }
+instance Pick (Bar Int) {
+    def get(k) = Bar { y: k }
+}
+"""
+inst_bar_str = """pub data BarStr a { z: a }
+instance Pick (BarStr String) {
+    def get(_) = BarStr { z: "s" }
+}
+"""
+
+def first_err(stderr_s):
+    for ln in stderr_s.splitlines():
+        if "error[" in ln or "error:" in ln:
+            return ln.strip()
+    return stderr_s.strip()
+
+def run_out(tgt, out_path, cwd):
+    if tgt == "native":
+        p = subprocess.run([str(out_path)], cwd=cwd, text=True, capture_output=True)
+        assert p.returncode == 0, f"native run failed: {p.stderr}"
+        return p.stdout.strip()
+    if not has_node:
+        return None
+    js_path = out_path if tgt == "js" else out_path.with_suffix(".mjs")
+    p = subprocess.run(["node", str(js_path)], cwd=cwd, text=True, capture_output=True)
+    assert p.returncode == 0, f"node run failed ({tgt}): {p.stderr}"
+    return p.stdout.strip()
+
+app = root / "app"
+app_side = root / "app_side"
+side = root / "side"
+
+for tgt in ["native", "js", "wasm-gc"]:
+    ext = exe_ext if tgt == "native" else (".mjs" if tgt == "js" else ".wasm")
+    for jobs in ["1", "6"]:
+        # (A) Root-pkg implicit HKT: 1->2 add, 1->0 remove, restore, Pick (BarStr String) precision hit
+        for variant, edited_src in [("add", prefix + inst_foo + main_fn + inst_bar_int), ("remove", prefix + main_fn)]:
+            cdir = root / f"c_{tgt}_{jobs}_{variant}"
+            outp = root / f"o_{tgt}_{jobs}_{variant}{ext}"
+            env = os.environ.copy()
+            env["SIDRA_CACHE_DIR"] = str(cdir)
+            env["SIDRA_CACHE_STATS"] = "1"
+            env["SIDRA_JOBS"] = jobs
+            cmd = [sidra, "build", "--release", "--target", tgt, "--runtime", rt, "-o", str(outp)]
+
+            (app / "src" / "main.sdr").write_text(prefix + inst_foo + main_fn, encoding="utf-8")
+            outp.unlink(missing_ok=True)
+            p_init = subprocess.run(cmd, cwd=app, env=env, text=True, capture_output=True)
+            assert p_init.returncode == 0, f"[{tgt}/{jobs}/{variant}] init failed:\n{p_init.stderr}"
+            got0 = run_out(tgt, outp, app)
+            assert got0 is None or got0 == "11", f"expected 11, got {got0!r}"
+
+            (app / "src" / "main.sdr").write_text(edited_src, encoding="utf-8")
+            outp.unlink(missing_ok=True)
+            p_warm = subprocess.run(cmd, cwd=app, env=env, text=True, capture_output=True)
+            outp.unlink(missing_ok=True)
+            p_cold = subprocess.run(cmd + ["--no-cache"], cwd=app, env=env, text=True, capture_output=True)
+            assert p_warm.returncode == 1 and p_cold.returncode == 1, (
+                f"[{tgt}/{jobs}/{variant}] warm vs cold rc mismatch: warm={p_warm.returncode} cold={p_cold.returncode}\nwarm={p_warm.stderr}\ncold={p_cold.stderr}"
+            )
+            assert "Ambiguous constraint 'up.lib.Pick' for (_ Int)" in first_err(p_warm.stderr), (
+                f"[{tgt}/{jobs}/{variant}] wrong warm diag: {p_warm.stderr}"
+            )
+            assert first_err(p_warm.stderr) == first_err(p_cold.stderr), (
+                f"[{tgt}/{jobs}/{variant}] diag mismatch:\nwarm={p_warm.stderr}\ncold={p_cold.stderr}"
+            )
+
+            # Restore + unrelated Pick (BarStr String) -> must recover AND hit bpkg=2/miss=0
+            (app / "src" / "main.sdr").write_text(prefix + inst_foo + main_fn + inst_bar_str, encoding="utf-8")
+            outp.unlink(missing_ok=True)
+            p_prec = subprocess.run(cmd, cwd=app, env=env, text=True, capture_output=True)
+            assert p_prec.returncode == 0, f"[{tgt}/{jobs}/{variant}] restore+BarStr failed:\n{p_prec.stderr}"
+            m_pkg = re.search(r"build_pkg_hit=(\d+)\s+build_pkg_miss=(\d+)", p_prec.stderr)
+            assert m_pkg and int(m_pkg.group(1)) >= 2 and int(m_pkg.group(2)) == 0, (
+                f"[{tgt}/{jobs}/{variant}] unrelated Pick (BarStr String) should keep bpkg hit=2 miss=0:\n{p_prec.stderr}"
+            )
+            got1 = run_out(tgt, outp, app)
+            assert got1 is None or got1 == "11", f"expected 11 after restore, got {got1!r}"
+
+        # (B) Cross-package implicit HKT (side adds Pick (Bar Int), app untouched)
+        cdir_s = root / f"cs_{tgt}_{jobs}"
+        outp_s = root / f"os_{tgt}_{jobs}{ext}"
+        env_s = os.environ.copy()
+        env_s["SIDRA_CACHE_DIR"] = str(cdir_s)
+        env_s["SIDRA_JOBS"] = jobs
+        cmd_s = [sidra, "build", "--release", "--target", tgt, "--runtime", rt, "-o", str(outp_s)]
+        side_lib = side / "src" / "lib.sdr"
+        side_lib.write_text("pub def sideTouch(): Int = 1\n", encoding="utf-8")
+        outp_s.unlink(missing_ok=True)
+        ps0 = subprocess.run(cmd_s, cwd=app_side, env=env_s, text=True, capture_output=True)
+        assert ps0.returncode == 0, f"[side/{tgt}/{jobs}] init failed:\n{ps0.stderr}"
+        gots0 = run_out(tgt, outp_s, app_side)
+        assert gots0 is None or gots0 == "12", f"expected 12, got {gots0!r}"
+
+        side_lib.write_text("use up.lib.Pick\npub data Bar a { y: a }\ninstance Pick (Bar Int) {\n    def get(k) = Bar { y: k }\n}\npub def sideTouch(): Int = 1\n", encoding="utf-8")
+        outp_s.unlink(missing_ok=True)
+        ps_w = subprocess.run(cmd_s, cwd=app_side, env=env_s, text=True, capture_output=True)
+        outp_s.unlink(missing_ok=True)
+        ps_c = subprocess.run(cmd_s + ["--no-cache"], cwd=app_side, env=env_s, text=True, capture_output=True)
+        assert ps_w.returncode == 1 and ps_c.returncode == 1 and first_err(ps_w.stderr) == first_err(ps_c.stderr), (
+            f"[side/{tgt}/{jobs}] mismatch:\nwarm={ps_w.stderr}\ncold={ps_c.stderr}"
+        )
+        assert "Ambiguous constraint 'up.lib.Pick' for (_ Int)" in first_err(ps_w.stderr)
+
+# (C) Explicit HKT control + Pick (BarStr String) precision hit
+app_exp = root / "app_exp"
+env_e = os.environ.copy()
+env_e["SIDRA_CACHE_DIR"] = str(root / "c_exp")
+env_e["SIDRA_CACHE_STATS"] = "1"
+out_e = root / f"o_exp{exe_ext}"
+cmd_e = [sidra, "build", "--release", "--runtime", rt, "-o", str(out_e)]
+exp_pfx = "use std.str.intToStr\nuse up_exp.lib.{Pick, run}\npub data Foo a { x: a }\n"
+(app_exp / "src" / "main.sdr").write_text(exp_pfx + inst_foo + main_fn, encoding="utf-8")
+pe0 = subprocess.run(cmd_e, cwd=app_exp, env=env_e, text=True, capture_output=True)
+assert pe0.returncode == 0, pe0.stderr
+(app_exp / "src" / "main.sdr").write_text(exp_pfx + inst_foo + main_fn + inst_bar_str, encoding="utf-8")
+pe_prec = subprocess.run(cmd_e, cwd=app_exp, env=env_e, text=True, capture_output=True)
+assert pe_prec.returncode == 0, pe_prec.stderr
+m_e = re.search(r"build_pkg_hit=(\d+)\s+build_pkg_miss=(\d+)", pe_prec.stderr)
+assert m_e and int(m_e.group(1)) >= 2 and int(m_e.group(2)) == 0, f"explicit HKT BarStr should hit bpkg=2/miss=0:\n{pe_prec.stderr}"
+(app_exp / "src" / "main.sdr").write_text(exp_pfx + inst_foo + main_fn + inst_bar_int, encoding="utf-8")
+pe_w = subprocess.run(cmd_e, cwd=app_exp, env=env_e, text=True, capture_output=True)
+pe_c = subprocess.run(cmd_e + ["--no-cache"], cwd=app_exp, env=env_e, text=True, capture_output=True)
+assert pe_w.returncode == 1 and first_err(pe_w.stderr) == first_err(pe_c.stderr)
+
+# (D) Stdlib-induced implicit HKT (`std.control.contains`, zero HKT syntax in `up_std`)
+app_std = root / "app_std"
+env_st = os.environ.copy()
+env_st["SIDRA_CACHE_DIR"] = str(root / "c_std")
+out_st = root / f"o_std{exe_ext}"
+cmd_st = [sidra, "build", "--release", "--runtime", rt, "-o", str(out_st)]
+std_src_1 = """use std.control.Foldable
+use up_std.lib.{Pick, run}
+pub data Foo a { x: a }
+instance Foldable Foo {
+    def foldl(fa, init, step) = step(init, fa.x)
+}
+instance Pick (Foo Int) {
+    def get(k) = Foo { x: k + 1 }
+}
+def main(): Void = printLn(if (run()) "true" else "false")
+"""
+std_src_2 = std_src_1 + """pub data Bar a { y: a }
+instance Pick (Bar Int) {
+    def get(k) = Bar { y: k }
+}
+"""
+(app_std / "src" / "main.sdr").write_text(std_src_1, encoding="utf-8")
+pst0 = subprocess.run(cmd_st, cwd=app_std, env=env_st, text=True, capture_output=True)
+assert pst0.returncode == 0, pst0.stderr
+assert run_out("native", out_st, app_std) == "true"
+(app_std / "src" / "main.sdr").write_text(std_src_2, encoding="utf-8")
+pst_w = subprocess.run(cmd_st, cwd=app_std, env=env_st, text=True, capture_output=True)
+pst_c = subprocess.run(cmd_st + ["--no-cache"], cwd=app_std, env=env_st, text=True, capture_output=True)
+assert pst_w.returncode == 1 and pst_c.returncode == 1 and first_err(pst_w.stderr) == first_err(pst_c.stderr), (
+    f"[std-hkt] mismatch:\nwarm={pst_w.stderr}\ncold={pst_c.stderr}"
+)
+assert "Ambiguous constraint" in first_err(pst_w.stderr), f"expected Ambiguous constraint, got: {pst_w.stderr}"
+PYEOF
+
+echo "PASS [build_cache_codegen_opt]: dev_cgu_cache (test & -g), wasm-gc/js caching & artifact verification, pkgName rename, unique-instance & transitive-prereq & solver-query HKT bpkg invalidation, canonical callback trampolines, scoped cguPreCache, and multi-CGU safepoints/availExt/inbounds/lifetime/TLAB/x86-64 features verified"
