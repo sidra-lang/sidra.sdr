@@ -543,7 +543,7 @@ if [ "$IS_WIN" = "0" ] && command -v nm >/dev/null 2>&1; then
 fi
 
 # Edit owning module (callback x + 7 -> x + 17) and verify warm == cold
-"$PYTHON" -c 'p="'"$PTR_DIR"'/src/cb_base.sdr"; s=open(p).read(); open(p,"w").write(s.replace("x + 7", "x + 17"))'
+"$PYTHON" -c 'import sys; p=sys.argv[1]; s=open(p, encoding="utf-8").read(); open(p, "w", encoding="utf-8").write(s.replace("x + 7", "x + 17"))' "$PTR_DIR/src/cb_base.sdr"
 (cd "$PTR_DIR" && SIDRA_CACHE_DIR="$PTR_CACHE" "$ABS_SIDRA" build --release --runtime "$ABS_RT" -o "$TMP_DIR/ptr_rel$EXE_EXT")
 assert_eq "cb_ptr_warm_edit_rel" "same|distinct|52" "$("$TMP_DIR/ptr_rel$EXE_EXT")"
 (cd "$PTR_DIR" && SIDRA_CACHE_DIR="$PTR_CACHE" "$ABS_SIDRA" build --dev --runtime "$ABS_RT" -o "$TMP_DIR/ptr_dev$EXE_EXT")
