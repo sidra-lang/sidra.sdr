@@ -1072,4 +1072,144 @@ EOF
 (cd "$CLI_OWN_PROJ" && "$ABS_SIDRA" build --no-cache --runtime "$ABS_RT" -o "$TMP_DIR/owns_main_bin$EXE_EXT")
 assert_eq "cli_proj_owns_main_exe" "OWNS_MAIN=99" "$("$TMP_DIR/owns_main_bin$EXE_EXT")"
 
+# =========================================================================
+# 9. Round 3 Regression Guards (P0 Forward-Call Soundness, P1 Chained Unary
+#    Prefixes in `if`/`while`, P1 Project `-c --target ios/ios-sim`)
+# =========================================================================
+
+# 9a. Blocker 1 (P0): forward-declared function/val `.cargo` inside local `let` must NEVER over-generalize
+cat > "$TMP_DIR/fwd_overgen_unann.sdr" << 'EOF'
+data Box a { cargo: a }
+def bad() = {
+    let get = () -> stored().cargo;
+    let a: Int = get();
+    let b: String = get();
+    (a, b)
+}
+def stored() = Box { cargo: 5 }
+def main(): Void = { let _ = bad(); () }
+EOF
+SIDRA_JOBS=1 assert_diag "fwd_overgen_unann_j1" "$TMP_DIR/fwd_overgen_unann.sdr" \
+    "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
+SIDRA_JOBS=4 assert_diag "fwd_overgen_unann_j4" "$TMP_DIR/fwd_overgen_unann.sdr" \
+    "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
+
+cat > "$TMP_DIR/fwd_overgen_inline_ret.sdr" << 'EOF'
+data Box a { cargo: a }
+def bad() = {
+    let get = () -> stored().cargo;
+    let a: Int = get();
+    let b: String = get();
+    (a, b)
+}
+def stored(): Box Int = Box { cargo: 5 }
+def main(): Void = { let _ = bad(); () }
+EOF
+assert_diag "fwd_overgen_inline_ret" "$TMP_DIR/fwd_overgen_inline_ret.sdr" \
+    "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
+
+cat > "$TMP_DIR/fwd_overgen_inside_let.sdr" << 'EOF'
+data Box a { cargo: a }
+def bad() = {
+    let get = () -> { let v = stored(); v.cargo };
+    let a: Int = get();
+    let b: String = get();
+    (a, b)
+}
+def stored() = Box { cargo: 5 }
+def main(): Void = { let _ = bad(); () }
+EOF
+assert_diag "fwd_overgen_inside_let" "$TMP_DIR/fwd_overgen_inside_let.sdr" \
+    "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
+
+cat > "$TMP_DIR/fwd_overgen_mut_rec.sdr" << 'EOF'
+data Box a { cargo: a }
+def bad(n: Int) = {
+    let get = () -> stored(n).cargo;
+    let a: Int = get();
+    let b: String = get();
+    (a, b)
+}
+def stored(n: Int) = if (n <= 0) Box { cargo: 5 } else { let _ = bad(n - 1); Box { cargo: 5 } }
+def main(): Void = { let _ = bad(0); () }
+EOF
+assert_diag "fwd_overgen_mut_rec" "$TMP_DIR/fwd_overgen_mut_rec.sdr" \
+    "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
+
+cat > "$TMP_DIR/fwd_overgen_global_val.sdr" << 'EOF'
+data Box a { cargo: a }
+def bad() = {
+    let get = () -> gBox.cargo;
+    let a: Int = get();
+    let b: String = get();
+    (a, b)
+}
+def gBox = Box { cargo: 5 }
+def main(): Void = { let _ = bad(); () }
+EOF
+assert_diag "fwd_overgen_global_val" "$TMP_DIR/fwd_overgen_global_val.sdr" \
+    "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
+
+# 9b. Blocker 2 (P1): chained unary prefixes (`-@c`, `!!b`, `!@c`, `~@c`, `--x`, `@@outer <-`) vs custom infix `@@`
+cat > "$TMP_DIR/if_chained_unary_vs_infix.sdr" << 'EOF'
+use std.str.intToStr
+def (@@)(a: Int, b: Int): Bool = a == b
+def main(): Void = {
+    let c = cell 7;
+    let bc = cell false;
+    let inner = cell 0;
+    let mid = cell inner;
+    let outer = cell mid;
+    let r1 = if (true) -@c else 5;
+    let r2 = if (true) !!true else false;
+    let r3 = if (true) !@bc else false;
+    let r4 = if (true) ~@c else 0;
+    let r5 = if (true) --9 else 0;
+    let r6 = if (7) @@ 7 { 1 } else { 0 };
+    let r7 = if (true)
+        -@c else 0;
+    let done = cell false;
+    while (!@done) {
+        while (@(@(@outer)) < 3) @@outer <- @(@(@outer)) + 1;
+        done <- true
+    };
+    printLn(intToStr(r1) + "|" + (if r2 && r3 { "t" } else { "f" }) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(@inner))
+}
+EOF
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/if_chained_unary_vs_infix.sdr" -o "$TMP_DIR/if_chained_unary_vs_infix$EXE_EXT"
+assert_eq "if_chained_unary_vs_infix" "-7|t|-8|9|1|-7|3" "$("$TMP_DIR/if_chained_unary_vs_infix$EXE_EXT")"
+
+# 9c. Blocker 3 (P1): project `-c --target ios/ios-sim` emits real iOS/iOS-sim objects & rejects `-c --target js/macos-app`
+set +e
+BAD_C_JS="$(cd "$CLI_ARC_PROJ" && "$ABS_SIDRA" build --no-cache --target js -c lib.sdr -o "$TMP_DIR/bad_js.o" 2>&1)"
+BAD_C_JS_RC=$?
+BAD_C_APP="$(cd "$CLI_ARC_PROJ" && "$ABS_SIDRA" build --no-cache --target macos-app -c lib.sdr -o "$TMP_DIR/bad_app.o" 2>&1)"
+BAD_C_APP_RC=$?
+set -e
+if [ "$BAD_C_JS_RC" -eq 0 ] || ! printf '%s\n' "$BAD_C_JS" | grep -Fq "cannot combine '-c' with '--target js'"; then
+    echo "FAIL [cli_proj_c_js_rejected]: rc=$BAD_C_JS_RC out=$BAD_C_JS" >&2
+    exit 1
+fi
+if [ "$BAD_C_APP_RC" -eq 0 ] || ! printf '%s\n' "$BAD_C_APP" | grep -Fq "cannot combine '-c' with '--target macos-app'"; then
+    echo "FAIL [cli_proj_c_app_rejected]: rc=$BAD_C_APP_RC out=$BAD_C_APP" >&2
+    exit 1
+fi
+echo "PASS [cli_proj_c_unsupported_targets]: rejected -c with js and macos-app"
+
+if [ "$(uname -s)" = "Darwin" ]; then
+    (cd "$CLI_ARC_PROJ" && "$ABS_SIDRA" build --no-cache --target ios --no-main -c lib.sdr -o "$TMP_DIR/proj_device.o")
+    (cd "$CLI_ARC_PROJ" && "$ABS_SIDRA" build --no-cache --target ios-sim --no-main -c lib.sdr -o "$TMP_DIR/proj_sim.o")
+    DEV_PLAT="$(otool -l "$TMP_DIR/proj_device.o" | grep -A3 LC_BUILD_VERSION)"
+    SIM_PLAT="$(otool -l "$TMP_DIR/proj_sim.o" | grep -A3 LC_BUILD_VERSION)"
+    if ! printf '%s\n' "$DEV_PLAT" | grep -Fq "platform 2"; then
+        echo "FAIL [cli_proj_ios_obj_platform]: expected platform 2 (iOS), got: $DEV_PLAT" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$SIM_PLAT" | grep -Fq "platform 7"; then
+        echo "FAIL [cli_proj_iossim_obj_platform]: expected platform 7 (iOS Simulator), got: $SIM_PLAT" >&2
+        exit 1
+    fi
+    echo "PASS [cli_proj_ios_obj_platforms]: ios=platform 2, ios-sim=platform 7"
+fi
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
