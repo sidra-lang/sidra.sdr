@@ -337,9 +337,11 @@ EOF
         # Also test via project CGU path if clang supports x86_64 target
         if [ -d "$CAP_X64_V3" ] && [ -n "$(ls -A "$CAP_X64_V3" 2>/dev/null)" ]; then
             "$PYTHON" - "$CAP_X64_V3" << 'PYEOF'
-import glob, os, sys
+import glob, os, re, sys
 ir = "\n".join(open(f, encoding="utf-8").read() for f in sorted(glob.glob(os.path.join(sys.argv[1], "*.ll"))))
 assert '"target-features"="+sse4.2,+popcnt,+avx2,+fma"' in ir, "expected default x86_64 target-features +sse4.2,+popcnt,+avx2,+fma"
+for d in re.findall(r'^define [^\n]*$', ir, re.M):
+    assert '"target-features"="+sse4.2,+popcnt,+avx2,+fma"' in d, f"every x86_64 function (incl. __sidra_main/thunks) must share consistent target-features to avoid 256-bit YMM ABI mismatch: {d}"
 PYEOF
             SIDRA_TARGET_ARCH=x86_64 SIDRA_TARGET_CPU=v2 SIDRA_CACHE_DIR="$TMP_DIR/c_v2" REAL_CC="$CC" CAP_IR_DIR="$CAP_X64_V2" CC="$TMP_DIR/cc_cap.sh" "$ABS_SIDRA" -O2 -c "$TMP_DIR/x64_probe.sdr" -o "$TMP_DIR/x64_v2.o" 2>/dev/null || true
             "$PYTHON" - "$CAP_X64_V2" << 'PYEOF'
