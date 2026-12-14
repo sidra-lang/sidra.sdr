@@ -1772,9 +1772,9 @@ PYEOF
 # ==============================================================================
 
 # 15a. P1-1 & P1-2: AchHeader `for` pattern binding scope & external-ref cache gate
-python3 - "$ABS_SIDRA" "$ABS_RUNTIME" "$TMP_DIR" << 'PYEOF'
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT" << 'PYEOF'
 import glob, os, subprocess, sys
-sidra, runtime, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+sidra, runtime, tmp, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 def make_pkg_pair(root_dir, up_src, app_src):
     up = os.path.join(root_dir, "up")
@@ -1804,12 +1804,12 @@ app_int = 'use up.lib.test\ndef value: Int = 42\ndef main(): Void = test(())\n'
 up, app = make_pkg_pair(noown_dir, up_noown, app_int)
 env = dict(os.environ, SIDRA_JOBS="1", SIDRA_CACHE_DIR=noown_cache)
 
-exe1 = os.path.join(noown_dir, "seed_exe")
+exe1 = os.path.join(noown_dir, "seed_exe" + exe_ext)
 r = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", exe1], cwd=app, env=env, capture_output=True, text=True)
 if r.returncode != 0:
     sys.stderr.write(f"FAIL [r9_noown_seed]: {r.stderr}\n")
     sys.exit(1)
-out1 = subprocess.check_output([exe1], text=True).strip()
+out1 = subprocess.check_output([exe1], text=True).replace("\r\n", "\n").strip()
 if out1 != "42":
     sys.stderr.write(f"FAIL [r9_noown_seed]: expected 42, got {out1!r}\n")
     sys.exit(1)
@@ -1821,14 +1821,14 @@ if up_bpkgs:
 
 with open(os.path.join(app, "src", "main.sdr"), "w") as f:
     f.write('use up.lib.test\ndef value: String = "s"\ndef main(): Void = test(())\n')
-r_edit = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", os.path.join(noown_dir, "edit_exe")], cwd=app, env=env, capture_output=True, text=True)
+r_edit = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", os.path.join(noown_dir, "edit_exe" + exe_ext)], cwd=app, env=env, capture_output=True, text=True)
 if r_edit.returncode == 0 or "String" not in r_edit.stderr or "Int" not in r_edit.stderr:
     sys.stderr.write(f"FAIL [r9_noown_edit]: rc={r_edit.returncode} stderr={r_edit.stderr}\n")
     sys.exit(1)
 
 with open(os.path.join(app, "src", "main.sdr"), "w") as f:
     f.write('use up.lib.test\ndef main(): Void = test(())\n')
-r_rem = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", os.path.join(noown_dir, "rem_exe")], cwd=app, env=env, capture_output=True, text=True)
+r_rem = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", os.path.join(noown_dir, "rem_exe" + exe_ext)], cwd=app, env=env, capture_output=True, text=True)
 if r_rem.returncode == 0 or "undefined name `value`" not in r_rem.stderr:
     sys.stderr.write(f"FAIL [r9_noown_removed]: rc={r_rem.returncode} stderr={r_rem.stderr}\n")
     sys.exit(1)
@@ -1869,24 +1869,24 @@ pub def test(): Void = {
     up, app = make_pkg_pair(sdir, up_src, f"use up.lib.test\ndef value: Int = 42\ndef main(): Void = {app_call}\n")
     senv = dict(os.environ, SIDRA_JOBS="1", SIDRA_CACHE_DIR=scache)
     for tag, extra in [("cold", ["--no-cache"]), ("warm", [])]:
-        exe = os.path.join(sdir, f"{tag}_exe")
+        exe = os.path.join(sdir, f"{tag}_exe" + exe_ext)
         rs = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", exe] + extra, cwd=app, env=senv, capture_output=True, text=True)
         if rs.returncode != 0:
             sys.stderr.write(f"FAIL [r9_shadow_{layout_name}_{tag}]: {rs.stderr}\n")
             sys.exit(1)
-        got = subprocess.check_output([exe], text=True).strip()
+        got = subprocess.check_output([exe], text=True).replace("\r\n", "\n").strip()
         if got != expected:
             sys.stderr.write(f"FAIL [r9_shadow_{layout_name}_{tag}]: expected {expected!r}, got {got!r}\n")
             sys.exit(1)
     # Removing entry `value` must still compile cleanly (warm & cold)
     with open(os.path.join(app, "src", "main.sdr"), "w") as f:
         f.write(f"use up.lib.test\ndef main(): Void = {app_call}\n")
-    exe_rm = os.path.join(sdir, "rm_exe")
+    exe_rm = os.path.join(sdir, "rm_exe" + exe_ext)
     rs_rm = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", exe_rm], cwd=app, env=senv, capture_output=True, text=True)
     if rs_rm.returncode != 0:
         sys.stderr.write(f"FAIL [r9_shadow_{layout_name}_removed]: {rs_rm.stderr}\n")
         sys.exit(1)
-    got_rm = subprocess.check_output([exe_rm], text=True).strip()
+    got_rm = subprocess.check_output([exe_rm], text=True).replace("\r\n", "\n").strip()
     if got_rm != expected:
         sys.stderr.write(f"FAIL [r9_shadow_{layout_name}_removed]: expected {expected!r}, got {got_rm!r}\n")
         sys.exit(1)
@@ -1984,7 +1984,7 @@ def ok(): Option Bool = Some(true)
 def f(n: Int, value: Int): Option Int = Some(if (n) @@ Ready { value } else { assert(ok()?); 0 })
 def main(): Void = ()
 EOF
-assert_diag_contains "r9_deferred_try_assert_diag" "$TMP_DIR/r9_badassert.sdr" \
+assert_diag "r9_deferred_try_assert_diag" "$TMP_DIR/r9_badassert.sdr" \
     "error[Contract error]: '?' operator is not allowed inside \`assert(...)\`" \
     "evaluate the '?' expression in a \`let\` binding before \`assert(...)\`"
 
@@ -1995,7 +1995,7 @@ def ok(): Option Bool = Some(true)
 def f(n: Int, value: Int): Option Int = Some(if (n) @@ Ready { value } else { assume(ok()?); 0 })
 def main(): Void = ()
 EOF
-assert_diag_contains "r9_deferred_try_assume_diag" "$TMP_DIR/r9_badassume.sdr" \
+assert_diag "r9_deferred_try_assume_diag" "$TMP_DIR/r9_badassume.sdr" \
     "error[Contract error]: '?' operator is not allowed inside \`assume(...)\`" \
     "evaluate the '?' expression in a \`let\` binding before \`assume(...)\`"
 
