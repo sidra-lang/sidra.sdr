@@ -20,6 +20,8 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesLen, bytesGet, bytesPushByte, bytesPushBytes, bytesPushSlice, bytesToString}
 use sys.fs.writeFileBytes
+use sys.env.getEnv
+use sys.io.eprintLn
 use std.str.{strStartsWith, intToStr}
 use fast_hash.fastHash128Hex
 use ast.{
@@ -1637,21 +1639,45 @@ def wgcBytesEqual(a: Bytes, b: Bytes): Bool = {
     }
 }
 
-def wgcCanonicalBody(df: WgcDefinedFn, ownFidx: Int): Bytes = {
+def wgcUfFind(parent: MutArray Int, x: Int): Int = {
+    let cur = cell x;
+    while (arrayGet(parent, @cur) != @cur) {
+        cur <- arrayGet(parent, @cur)
+    };
+    let root = @cur;
+    let p = cell x;
+    while (arrayGet(parent, @p) != root) {
+        let next = arrayGet(parent, @p);
+        arraySet(parent, @p, root);
+        p <- next
+    };
+    root
+}
+
+def wgcCanonicalBodyWithReps(df: WgcDefinedFn, ownRep: Int, numImp: Int, parent: MutArray Int): Bytes = {
     let body = @df.dfBody;
     let rels = @df.dfRelocs;
-    let hasSelf = cell false;
-    forEach(rels, (r: WgcFnReloc) -> if (r.wfrFidx == ownFidx) hasSelf <- true);
-    if (!@hasSelf) body
+    let needCanon = cell false;
+    forEach(rels, (r: WgcFnReloc) -> {
+        if (r.wfrFidx >= numImp) {
+            let tRep = wgcUfFind(parent, r.wfrFidx - numImp);
+            if (tRep == ownRep || numImp + tRep != r.wfrFidx) needCanon <- true
+        }
+    });
+    if (!@needCanon) body
     else {
         let out = bytesWithCap(bytesLen(body) + 8);
         let cur = cell 0;
         forEach(rels, (r: WgcFnReloc) -> {
-            if (r.wfrFidx == ownFidx) {
-                let c0 = @cur;
-                if (r.wfrOff > c0) bytesPushSlice(out, body, c0, r.wfrOff - c0);
-                emitUleb(out, 2147483647);
-                cur <- r.wfrOff + r.wfrLen
+            if (r.wfrFidx >= numImp) {
+                let tRep = wgcUfFind(parent, r.wfrFidx - numImp);
+                let target = if (tRep == ownRep) 2147483647 else numImp + tRep;
+                if (target != r.wfrFidx) {
+                    let c0 = @cur;
+                    if (r.wfrOff > c0) bytesPushSlice(out, body, c0, r.wfrOff - c0);
+                    emitUleb(out, target);
+                    cur <- r.wfrOff + r.wfrLen
+                }
             }
         });
         let tail = @cur;
@@ -1699,85 +1725,185 @@ def wgcRewriteDefinedFn(df: WgcDefinedFn, numImp: Int, remapDef: Vec Int): WgcDe
     }
 }
 
-// Iterative fixed-point structured deduplication of identical WasmGC defined functions.
-// Merges any two defined functions with equal type index and byte-identical bodies
-// (up to self-recursive index alpha-equivalence), remapping all call/return_call/ref.func
-// targets, exports, start index, and declarative element entries until no further merges occur.
+// Worklist-based fixed-point structured deduplication of identical WasmGC defined functions.
+// Maintains equivalence classes (union-find) and O(1)-spliced reverse caller lists over stable
+// original defined-function IDs, re-checking only callers of absorbed representatives until true
+// fixed point, then performs a single dense renumbering and relocation/export/start/elem rewrite.
 def dedupWasmGcFunctions(wm: WgcModule): (Vec WgcDefinedFn, Vec WgcExport, Option Int, Vec Int) = {
     let numImp = @wm.wmNumImports;
-    let curFns: Cell (Vec WgcDefinedFn) = cell wm.wmDefinedFns;
-    let curExps: Cell (Vec WgcExport) = cell wm.wmExports;
-    let curStart: Cell (Option Int) = cell @wm.wmStartFunc;
-    let curRefs: Cell (Vec Int) = cell wm.wmRefFuncList;
-    let dummyFn = WgcDefinedFn { dfTypeIdx: 0, dfBody: cell (bytesNew()), dfRelocs: cell (vecNew()) };
+    let fns = wm.wmDefinedFns;
+    let n = vecLen(fns);
+    if (n <= 1) {
+        match getEnv("SIDRA_WGC_DEDUP_STATS") {
+            Some("1") -> eprintLn("[sidra-wgc-dedup] init_fns=" + intToStr(n) + " final_fns=" + intToStr(n) + " merged=0 visits=" + intToStr(n)),
+            _ -> (),
+        };
+        (fns, wm.wmExports, @wm.wmStartFunc, wm.wmRefFuncList)
+    } else {
+        let dummyFn = WgcDefinedFn { dfTypeIdx: 0, dfBody: cell (bytesNew()), dfRelocs: cell (vecNew()) };
+        let parent: MutArray Int = arrayNew(n, 0);
+        let revHead: MutArray Int = arrayNew(n, -1);
+        let revTail: MutArray Int = arrayNew(n, -1);
+        let revCount: MutArray Int = arrayNew(n, 0);
+        let edgeCaller: Vec Int = vecNew();
+        let edgeNext: Vec Int = vecNew();
 
-    let maxRounds = vecLen(wm.wmDefinedFns) + 1;
-    let round = cell 0;
-    let keepGoing = cell true;
-    while (@keepGoing && @round < maxRounds) {
-        let fns = @curFns;
-        let n = vecLen(fns);
-        let canonBodies: Vec Bytes = vecNew();
-        let canonOf: Vec Int = vecNew();
-        let buckets: Map String (List Int) = mapNew();
-        let merged = cell 0;
-
-        let i = cell 0;
-        while (@i < n) {
-            let idx = @i;
+        let initI = cell 0;
+        while (@initI < n) {
+            let idx = @initI;
+            arraySet(parent, idx, idx);
             let df = vecGetOr(fns, idx, dummyFn);
-            let cb = wgcCanonicalBody(df, numImp + idx);
-            vecPush(canonBodies, cb);
-            let hkey = intToStr(df.dfTypeIdx) + ":" + fastHash128Hex(bytesToString(cb));
-            let matched = cell (-1);
-            match mapGet(buckets, hkey) {
-                Some(cands) -> forEach(cands, candIdx -> {
-                    if (@matched < 0) {
-                        let cdf = vecGetOr(fns, candIdx, dummyFn);
-                        if (cdf.dfTypeIdx == df.dfTypeIdx && wgcBytesEqual(vecGetOr(canonBodies, candIdx, bytesNew()), cb)) {
-                            matched <- candIdx
-                        }
+            forEach(@df.dfRelocs, (r: WgcFnReloc) -> {
+                if (r.wfrFidx >= numImp) {
+                    let callee = r.wfrFidx - numImp;
+                    if (callee >= 0 && callee < n && callee != idx) {
+                        let eIdx = vecLen(edgeCaller);
+                        vecPush(edgeCaller, idx);
+                        vecPush(edgeNext, arrayGet(revHead, callee));
+                        arraySet(revHead, callee, eIdx);
+                        if (arrayGet(revTail, callee) < 0) arraySet(revTail, callee, eIdx);
+                        arraySet(revCount, callee, arrayGet(revCount, callee) + 1)
                     }
-                }),
-                None -> (),
-            };
-            if (@matched >= 0) {
-                vecPush(canonOf, @matched);
-                merged <- @merged + 1
-            } else {
-                vecPush(canonOf, idx);
-                let prev = match mapGet(buckets, hkey) { Some(xs) -> xs, None -> Nil };
-                mapInsert(buckets, hkey, Cons(idx, prev))
-            };
-            i <- idx + 1
+                }
+            });
+            initI <- idx + 1
         };
 
-        if (@merged == 0) {
-            keepGoing <- false
+        let qCap = n + 1;
+        let wlBuf: MutArray Int = arrayNew(qCap, 0);
+        let inWl: MutArray Bool = arrayNew(n, false);
+        let wlHead = cell 0;
+        let wlTail = cell 0;
+        let enqueueRep = (r: Int) -> {
+            let rep = wgcUfFind(parent, r);
+            if (!arrayGet(inWl, rep)) {
+                arraySet(inWl, rep, true);
+                let t = @wlTail;
+                arraySet(wlBuf, t, rep);
+                wlTail <- if (t + 1 == qCap) 0 else t + 1
+            }
+        };
+
+        let seedI = cell 0;
+        while (@seedI < n) {
+            let idx = @seedI;
+            enqueueRep(idx);
+            seedI <- idx + 1
+        };
+
+        let curCanon: MutArray Bytes = arrayNew(n, bytesNew());
+        let curHkey: MutArray String = arrayNew(n, "");
+        let buckets: Map String (List Int) = mapNew();
+        let totalMerged = cell 0;
+        let visits = cell 0;
+
+        while (@wlHead != @wlTail) {
+            let h = @wlHead;
+            let idx = arrayGet(wlBuf, h);
+            wlHead <- if (h + 1 == qCap) 0 else h + 1;
+            arraySet(inWl, idx, false);
+            if (wgcUfFind(parent, idx) == idx) {
+                visits <- @visits + 1;
+                let df = vecGetOr(fns, idx, dummyFn);
+                let cb = wgcCanonicalBodyWithReps(df, idx, numImp, parent);
+                let hkey = intToStr(df.dfTypeIdx) + ":" + fastHash128Hex(bytesToString(cb));
+                let matched = cell (-1);
+                let keptRev: Cell (List Int) = cell Nil;
+                match mapGet(buckets, hkey) {
+                    Some(cands) -> forEach(cands, candIdx -> {
+                        if (candIdx != idx && wgcUfFind(parent, candIdx) == candIdx && !arrayGet(inWl, candIdx) && arrayGet(curHkey, candIdx) == hkey) {
+                            keptRev <- Cons(candIdx, @keptRev);
+                            if (@matched < 0) {
+                                let cdf = vecGetOr(fns, candIdx, dummyFn);
+                                if (cdf.dfTypeIdx == df.dfTypeIdx && wgcBytesEqual(arrayGet(curCanon, candIdx), cb)) {
+                                    matched <- candIdx
+                                }
+                            }
+                        }
+                    }),
+                    None -> (),
+                };
+                if (@matched >= 0) {
+                    let cand = @matched;
+                    totalMerged <- @totalMerged + 1;
+                    let idxCnt = arrayGet(revCount, idx);
+                    let candCnt = arrayGet(revCount, cand);
+                    let (winner, loser, replaceBucket) =
+                        if (idxCnt <= candCnt) (cand, idx, false)
+                        else (idx, cand, true);
+                    arraySet(parent, loser, winner);
+                    if (replaceBucket) {
+                        arraySet(curCanon, winner, cb);
+                        arraySet(curHkey, winner, hkey);
+                        let cleanedRev: Cell (List Int) = cell Nil;
+                        forEach(@keptRev, c -> if (c != loser) cleanedRev <- Cons(c, @cleanedRev));
+                        mapInsert(buckets, hkey, Cons(winner, @cleanedRev))
+                    } else {
+                        mapInsert(buckets, hkey, listRev(@keptRev))
+                    };
+                    // Notify all callers of the absorbed representative
+                    let eCur = cell (arrayGet(revHead, loser));
+                    while (@eCur >= 0) {
+                        let e = @eCur;
+                        enqueueRep(vecGetOr(edgeCaller, e, 0));
+                        eCur <- vecGetOr(edgeNext, e, -1)
+                    };
+                    // O(1) splice loser's reverse caller list onto winner
+                    let lHead = arrayGet(revHead, loser);
+                    if (lHead >= 0) {
+                        let wTail = arrayGet(revTail, winner);
+                        if (wTail >= 0) {
+                            vecSet(edgeNext, wTail, lHead);
+                            arraySet(revTail, winner, arrayGet(revTail, loser))
+                        } else {
+                            arraySet(revHead, winner, lHead);
+                            arraySet(revTail, winner, arrayGet(revTail, loser))
+                        };
+                        arraySet(revCount, winner, arrayGet(revCount, winner) + arrayGet(revCount, loser));
+                        arraySet(revHead, loser, -1);
+                        arraySet(revTail, loser, -1);
+                        arraySet(revCount, loser, 0)
+                    }
+                } else {
+                    arraySet(curCanon, idx, cb);
+                    arraySet(curHkey, idx, hkey);
+                    mapInsert(buckets, hkey, Cons(idx, listRev(@keptRev)))
+                }
+            }
+        };
+
+        let mergedCnt = @totalMerged;
+        let finalCnt = n - mergedCnt;
+        match getEnv("SIDRA_WGC_DEDUP_STATS") {
+            Some("1") -> eprintLn(
+                "[sidra-wgc-dedup] init_fns=" + intToStr(n)
+                + " final_fns=" + intToStr(finalCnt)
+                + " merged=" + intToStr(mergedCnt)
+                + " visits=" + intToStr(@visits)
+            ),
+            _ -> (),
+        };
+
+        if (mergedCnt == 0) {
+            (fns, wm.wmExports, @wm.wmStartFunc, wm.wmRefFuncList)
         } else {
-            // Assign dense indices to surviving canonical functions
-            let newDefOf: Vec Int = vecNew();
+            let newDefOf: MutArray Int = arrayNew(n, -1);
             let nextNew = cell 0;
             let j = cell 0;
             while (@j < n) {
                 let idx = @j;
-                let cIdx = vecGetOr(canonOf, idx, idx);
-                if (cIdx == idx) {
-                    vecPush(newDefOf, @nextNew);
+                if (wgcUfFind(parent, idx) == idx) {
+                    arraySet(newDefOf, idx, @nextNew);
                     nextNew <- @nextNew + 1
-                } else {
-                    vecPush(newDefOf, -1)
                 };
                 j <- idx + 1
             };
-            // Compose oldDef -> canonDef -> newDef
             let fullRemapDef: Vec Int = vecNew();
             let k = cell 0;
             while (@k < n) {
                 let idx = @k;
-                let cIdx = vecGetOr(canonOf, idx, idx);
-                let nd = vecGetOr(newDefOf, cIdx, 0);
-                vecPush(fullRemapDef, nd);
+                let rep = wgcUfFind(parent, idx);
+                vecPush(fullRemapDef, arrayGet(newDefOf, rep));
                 k <- idx + 1
             };
             let remapFidx = (oldFi: Int) ->
@@ -1788,28 +1914,26 @@ def dedupWasmGcFunctions(wm: WgcModule): (Vec WgcDefinedFn, Vec WgcExport, Optio
             let m = cell 0;
             while (@m < n) {
                 let idx = @m;
-                if (vecGetOr(canonOf, idx, idx) == idx) {
+                if (wgcUfFind(parent, idx) == idx) {
                     let df = vecGetOr(fns, idx, dummyFn);
                     vecPush(nextFns, wgcRewriteDefinedFn(df, numImp, fullRemapDef))
                 };
                 m <- idx + 1
             };
-            curFns <- nextFns;
 
             let nextExps: Vec WgcExport = vecNew();
-            forEach(@curExps, (ex: WgcExport) ->
+            forEach(wm.wmExports, (ex: WgcExport) ->
                 vecPush(nextExps, WgcExport { expName: ex.expName, expFuncIdx: remapFidx(ex.expFuncIdx) })
             );
-            curExps <- nextExps;
 
-            curStart <- match @curStart {
+            let nextStart = match @wm.wmStartFunc {
                 Some(si) -> Some(remapFidx(si)),
                 None -> None,
             };
 
             let nextRefs: Vec Int = vecNew();
             let refSeen: Map String Bool = mapNew();
-            forEach(@curRefs, fi -> {
+            forEach(wm.wmRefFuncList, fi -> {
                 let nfi = remapFidx(fi);
                 let rk = intToStr(nfi);
                 if (!mapContains(refSeen, rk)) {
@@ -1817,11 +1941,10 @@ def dedupWasmGcFunctions(wm: WgcModule): (Vec WgcDefinedFn, Vec WgcExport, Optio
                     vecPush(nextRefs, nfi)
                 }
             });
-            curRefs <- nextRefs;
-            round <- @round + 1
+
+            (nextFns, nextExps, nextStart, nextRefs)
         }
-    };
-    (@curFns, @curExps, @curStart, @curRefs)
+    }
 }
 
 def assembleWasmGcBinary(wm: WgcModule): Bytes = {

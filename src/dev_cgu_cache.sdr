@@ -29,7 +29,7 @@ use ast.{
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     VarDecl, ItForm, Def, sortUniqueStrings
 }
-use diag.{diagGetFile, diagRegisterBuiltinStdlibFile}
+use diag.{SourceFile, diagGetFile, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagRegisteredFiles}
 use infer.{canonicalUnifyPath, cachedPkgPrefix}
 use loader.PkgSpec
 use core.ir.{
@@ -42,13 +42,14 @@ use core.ir.{
 use core.pipeline.lowerDirtyDefsToCoreIncremental
 use core.mono.monoLastClsOwner
 use codegen.shared.{cguHashStr, resolveFnOwnerName, cguUserModKey, estimateTermWeight}
+use codegen.{collectCallbackFnsInTerm, collectCallbackFnsInProg}
 use sdri_cache.{
     SdriModEntry, SdriSnapshot, SdriInferHit,
-    computeOutBucketHashesForMod, tryIncrementalSdriInfer
+    computeOutBucketHashesForModEx, tryIncrementalSdriInfer, isEditableModOwner
 }
 use fast_hash.{
     fastHash128Hex, fastHash128PairHex, statCachedFileHash128, isValidImmutableFile,
-    normalizePathForCacheKey, expandPathFromCacheKey
+    normalizePathForCacheKey, normalizeLogicalPathForCacheKey, expandPathFromCacheKey
 }
 use cache_bin.{
     CacheWriter, CacheReader, newCacheWriter, cwFinishStrPoolPayload,
@@ -101,6 +102,7 @@ pub data DevCguSnapshot {
     dcsRecAdts: List String,
     dcsInlineCycleAdts: List String,
     dcsExtraLifted: List String,
+    dcsCallbackFns: List String,
 }
 
 pub data DevFastPlan {
@@ -258,6 +260,7 @@ pub def buildDevCguSnapshot(
             dcsRecAdts: sortUniqueStrings(vecToList(mapKeys(esc.escRecAdts))),
             dcsInlineCycleAdts: sortUniqueStrings(vecToList(mapKeys(esc.escInlineCycleAdts))),
             dcsExtraLifted: sortUniqueStrings(@extraLiftedRev),
+            dcsCallbackFns: collectCallbackFnsInProg(prog),
         };
         Some((snap, coreMapToWrite))
     }
@@ -266,160 +269,223 @@ pub def buildDevCguSnapshot(
 // Compact String-Pooled Binary Codec (`#sdrcgu-v4` & `#sdrcore-bkt-v1`)
 // ============================================================================
 
-def dwPutTerm(w: CacheWriter, tm: TaggedTerm): Void = {
+def dwPutSpan(w: CacheWriter, sp: Span, cPkgPfx: String): Void =
+    if (sp.fileId <= 0) {
+        putSym(w, "");
+        putI64(w, 0);
+        putI64(w, 0)
+    } else match diagGetFile(sp.fileId) {
+        Some(sf) if (sf.sfIsBuiltinStdlib) -> {
+            putSym(w, "B:" + sf.sfPath);
+            putI64(w, sp.start);
+            putI64(w, sp.end)
+        },
+        Some(sf) -> {
+            putSym(w, "F:" + normalizeLogicalPathForCacheKey(sf.sfPath, cPkgPfx));
+            putI64(w, sp.start);
+            putI64(w, sp.end)
+        },
+        None -> {
+            putSym(w, "");
+            putI64(w, 0);
+            putI64(w, 0)
+        },
+    }
+
+def drGetSpan(r: CacheReader, pathToFid: Map String Int, cPkgPfx: String): Span = {
+    let key = getSym(r);
+    let st = getI64(r);
+    let en = getI64(r);
+    if (strLen(key) == 0) Span { fileId: 0, start: 0, end: 0 }
+    else match mapGet(pathToFid, key) {
+        Some(fid) -> Span { fileId: fid, start: st, end: en },
+        None ->
+            if (strStartsWith(key, "B:")) {
+                let bp = strSlice(key, 2, strLen(key));
+                let fid = diagRegisterBuiltinStdlibFile(bp, "");
+                mapInsert(pathToFid, key, fid);
+                Span { fileId: fid, start: st, end: en }
+            } else if (strStartsWith(key, "F:")) {
+                let rel = strSlice(key, 2, strLen(key));
+                let rp = expandPathFromCacheKey(rel, cPkgPfx);
+                match readFile(rp) {
+                    Ok(src) -> {
+                        let fid = diagRegisterFile(rp, src);
+                        mapInsert(pathToFid, key, fid);
+                        Span { fileId: fid, start: st, end: en }
+                    },
+                    Err(_) -> {
+                        r.crOk <- false;
+                        Span { fileId: 0, start: 0, end: 0 }
+                    },
+                }
+            } else {
+                r.crOk <- false;
+                Span { fileId: 0, start: 0, end: 0 }
+            },
+    }
+}
+
+def dwPutTerm(w: CacheWriter, tm: TaggedTerm, withSpans: Bool, cPkgPfx: String): Void = {
+    if (withSpans) dwPutSpan(w, tm.tspan, cPkgPfx);
     putScheme(w, tm.tscm);
     match tm.tnode {
         TmLit(l) -> { putTag(w, 0); putLit(w, l) },
         TmVar(nm) -> { putTag(w, 1); putSym(w, nm) },
         TmGlobalVar(nm) -> { putTag(w, 2); putSym(w, nm) },
-        TmTuple(ts) -> { putTag(w, 3); putList(w, ts, t -> dwPutTerm(w, t)) },
-        TmBlock(ts) -> { putTag(w, 4); putList(w, ts, t -> dwPutTerm(w, t)) },
+        TmTuple(ts) -> { putTag(w, 3); putList(w, ts, t -> dwPutTerm(w, t, withSpans, cPkgPfx)) },
+        TmBlock(ts) -> { putTag(w, 4); putList(w, ts, t -> dwPutTerm(w, t, withSpans, cPkgPfx)) },
         TmMakeCls(vd, cs, bd) -> {
             putTag(w, 5);
             putVarDecl(w, vd);
             putSym(w, cs.clsEntry);
             putList(w, cs.clsFvs, fv -> putSym(w, fv));
-            dwPutTerm(w, bd)
+            dwPutTerm(w, bd, withSpans, cPkgPfx)
         },
         TmApplyCls(c, args) -> {
             putTag(w, 6);
-            dwPutTerm(w, c);
-            putList(w, args, a -> dwPutTerm(w, a))
+            dwPutTerm(w, c, withSpans, cPkgPfx);
+            putList(w, args, a -> dwPutTerm(w, a, withSpans, cPkgPfx))
         },
         TmApplyDir(vd, args) -> {
             putTag(w, 7);
             putVarDecl(w, vd);
-            putList(w, args, a -> dwPutTerm(w, a))
+            putList(w, args, a -> dwPutTerm(w, a, withSpans, cPkgPfx))
         },
-        TmBin(op, l, r) -> { putTag(w, 8); putTag(w, binOpCode(op)); dwPutTerm(w, l); dwPutTerm(w, r) },
-        TmUn(op, e) -> { putTag(w, 9); putTag(w, unOpCode(op)); dwPutTerm(w, e) },
-        TmLet(vd, v, b) -> { putTag(w, 10); putVarDecl(w, vd); dwPutTerm(w, v); dwPutTerm(w, b) },
-        TmIf(c, t, e) -> { putTag(w, 11); dwPutTerm(w, c); dwPutTerm(w, t); dwPutTerm(w, e) },
-        TmWhile(c, b) -> { putTag(w, 12); dwPutTerm(w, c); dwPutTerm(w, b) },
+        TmBin(op, l, r) -> { putTag(w, 8); putTag(w, binOpCode(op)); dwPutTerm(w, l, withSpans, cPkgPfx); dwPutTerm(w, r, withSpans, cPkgPfx) },
+        TmUn(op, e) -> { putTag(w, 9); putTag(w, unOpCode(op)); dwPutTerm(w, e, withSpans, cPkgPfx) },
+        TmLet(vd, v, b) -> { putTag(w, 10); putVarDecl(w, vd); dwPutTerm(w, v, withSpans, cPkgPfx); dwPutTerm(w, b, withSpans, cPkgPfx) },
+        TmIf(c, t, e) -> { putTag(w, 11); dwPutTerm(w, c, withSpans, cPkgPfx); dwPutTerm(w, t, withSpans, cPkgPfx); dwPutTerm(w, e, withSpans, cPkgPfx) },
+        TmWhile(c, b) -> { putTag(w, 12); dwPutTerm(w, c, withSpans, cPkgPfx); dwPutTerm(w, b, withSpans, cPkgPfx) },
         TmMatch(s, arms) -> {
             putTag(w, 13);
-            dwPutTerm(w, s);
+            dwPutTerm(w, s, withSpans, cPkgPfx);
             putList(w, arms, (a: CoreArm) -> {
                 putPattern(w, a.caPat, false);
-                putOpt(w, a.caGuard, g -> dwPutTerm(w, g));
-                dwPutTerm(w, a.caBody)
+                putOpt(w, a.caGuard, g -> dwPutTerm(w, g, withSpans, cPkgPfx));
+                dwPutTerm(w, a.caBody, withSpans, cPkgPfx)
             })
         },
         TmMakeData(adt, tag, args, fTys, tArgs) -> {
             putTag(w, 14);
             putSym(w, adt);
             putI64(w, tag);
-            putList(w, args, a -> dwPutTerm(w, a));
+            putList(w, args, a -> dwPutTerm(w, a, withSpans, cPkgPfx));
             putList(w, fTys, t -> putType(w, t));
             putList(w, tArgs, t -> putType(w, t))
         },
-        TmGetTag(e) -> { putTag(w, 15); dwPutTerm(w, e) },
+        TmGetTag(e) -> { putTag(w, 15); dwPutTerm(w, e, withSpans, cPkgPfx) },
     }
 }
 
-def dwPutFunDef(w: CacheWriter, fd: FunDef): Void = {
+def dwPutFunDef(w: CacheWriter, fd: FunDef, withSpans: Bool, cPkgPfx: String): Void = {
+    if (withSpans) dwPutSpan(w, fd.fnSpan, cPkgPfx);
     putSym(w, fd.fnName);
     putScheme(w, fd.fnScm);
     putList(w, fd.fnParams, p -> putVarDecl(w, p));
     putList(w, fd.fnFvs, v -> putVarDecl(w, v));
-    dwPutTerm(w, fd.fnBody)
+    dwPutTerm(w, fd.fnBody, withSpans, cPkgPfx)
 }
 
-def drGetTerm(r: CacheReader): TaggedTerm = {
+def drGetTerm(r: CacheReader, withSpans: Bool, pathToFid: Map String Int, cPkgPfx: String): TaggedTerm = {
     let zsp = Span { fileId: 0, start: 0, end: 0 };
     if (!chargeNode(r) || !enterDepth(r)) TaggedTerm { tspan: zsp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
     else {
+        let sp = if (withSpans) drGetSpan(r, pathToFid, cPkgPfx) else zsp;
         let scm = getScheme(r);
         let tag = getByte(r);
         let node =
             if (tag == 0) TmLit(getLit(r))
             else if (tag == 1) TmVar(getSym(r))
             else if (tag == 2) TmGlobalVar(getSym(r))
-            else if (tag == 3) TmTuple(getList(r, () -> drGetTerm(r)))
-            else if (tag == 4) TmBlock(getList(r, () -> drGetTerm(r)))
+            else if (tag == 3) TmTuple(getList(r, () -> drGetTerm(r, withSpans, pathToFid, cPkgPfx)))
+            else if (tag == 4) TmBlock(getList(r, () -> drGetTerm(r, withSpans, pathToFid, cPkgPfx)))
             else if (tag == 5) {
                 let vd = getVarDecl(r);
                 let ent = getSym(r);
                 let fvs = getList(r, () -> getSym(r));
-                let bd = drGetTerm(r);
+                let bd = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
                 TmMakeCls(vd, ClosureSpec { clsEntry: ent, clsFvs: fvs }, bd)
             } else if (tag == 6) {
-                let c = drGetTerm(r);
-                let args = getList(r, () -> drGetTerm(r));
+                let c = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
+                let args = getList(r, () -> drGetTerm(r, withSpans, pathToFid, cPkgPfx));
                 TmApplyCls(c, args)
             } else if (tag == 7) {
                 let vd = getVarDecl(r);
-                let args = getList(r, () -> drGetTerm(r));
+                let args = getList(r, () -> drGetTerm(r, withSpans, pathToFid, cPkgPfx));
                 TmApplyDir(vd, args)
             } else if (tag == 8) {
                 let op = decodeBinOp(r, getByte(r));
-                let l = drGetTerm(r);
-                let rt = drGetTerm(r);
+                let l = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
+                let rt = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
                 TmBin(op, l, rt)
             } else if (tag == 9) {
                 let op = decodeUnOp(r, getByte(r));
-                let e = drGetTerm(r);
+                let e = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
                 TmUn(op, e)
             } else if (tag == 10) {
                 let vd = getVarDecl(r);
-                let v = drGetTerm(r);
-                let b = drGetTerm(r);
+                let v = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
+                let b = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
                 TmLet(vd, v, b)
             } else if (tag == 11) {
-                let c = drGetTerm(r);
-                let t = drGetTerm(r);
-                let e = drGetTerm(r);
+                let c = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
+                let t = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
+                let e = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
                 TmIf(c, t, e)
             } else if (tag == 12) {
-                let c = drGetTerm(r);
-                let b = drGetTerm(r);
+                let c = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
+                let b = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
                 TmWhile(c, b)
             } else if (tag == 13) {
-                let s = drGetTerm(r);
+                let s = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
                 let arms = getList(r, () -> {
                     let pat = getPattern(r, false);
-                    let gd = getOpt(r, () -> drGetTerm(r));
-                    let bd = drGetTerm(r);
+                    let gd = getOpt(r, () -> drGetTerm(r, withSpans, pathToFid, cPkgPfx));
+                    let bd = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
                     CoreArm { caPat: pat, caGuard: gd, caBody: bd }
                 });
                 TmMatch(s, arms)
             } else if (tag == 14) {
                 let adt = getSym(r);
                 let dtag = getI64(r);
-                let args = getList(r, () -> drGetTerm(r));
+                let args = getList(r, () -> drGetTerm(r, withSpans, pathToFid, cPkgPfx));
                 let fTys = getList(r, () -> getType(r));
                 let tArgs = getList(r, () -> getType(r));
                 TmMakeData(adt, dtag, args, fTys, tArgs)
-            } else if (tag == 15) TmGetTag(drGetTerm(r))
+            } else if (tag == 15) TmGetTag(drGetTerm(r, withSpans, pathToFid, cPkgPfx))
             else { r.crOk <- false; TmLit(LitUnit) };
         leaveDepth(r);
-        TaggedTerm { tspan: zsp, tscm: scm, tnode: node }
+        TaggedTerm { tspan: sp, tscm: scm, tnode: node }
     }
 }
 
-def drGetFunDef(r: CacheReader): FunDef = {
+def drGetFunDef(r: CacheReader, withSpans: Bool, pathToFid: Map String Int, cPkgPfx: String): FunDef = {
     let zsp = Span { fileId: 0, start: 0, end: 0 };
+    let sp = if (withSpans) drGetSpan(r, pathToFid, cPkgPfx) else zsp;
     let nm = getSym(r);
     let scm = getScheme(r);
     let ps = getList(r, () -> getVarDecl(r));
     let fvs = getList(r, () -> getVarDecl(r));
-    let bd = drGetTerm(r);
-    FunDef { fnName: nm, fnSpan: zsp, fnScm: scm, fnParams: ps, fnFvs: fvs, fnBody: bd }
+    let bd = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
+    FunDef { fnName: nm, fnSpan: sp, fnScm: scm, fnParams: ps, fnFvs: fvs, fnBody: bd }
 }
 
 def devCguPayloadHash(key: String, payload: String): String =
-    fastHash128PairHex("sdrcgu-v6\t" + key + "\n", payload)
+    fastHash128PairHex("sdrcgu-v7\t" + key + "\n", payload)
 
 def devBucketCorePayloadHash(bktKey: String, payload: String): String =
-    fastHash128PairHex("sdrcore-bkt-v1\t" + bktKey + "\n", payload)
+    fastHash128PairHex("sdrcore-bkt-v2\t" + bktKey + "\n", payload)
 
 def devManifestPayloadHash(devKey: String, sdriHash: String, devHash: String): String =
     fastHash128Hex("devman-v1\t" + devKey + "\t" + sdriHash + "\t" + devHash + "\n")
 
-def encodeDevBucketCoreBytes(devKey: String, bName: String, fns: List DevBucketCoreFn): String = {
+def encodeDevBucketCoreBytes(devKey: String, bName: String, fns: List DevBucketCoreFn, withSpans: Bool): String = {
+    let cPkgPfx = cachedPkgPrefix();
     let w = newCacheWriter();
+    putBool(w, withSpans);
     putList(w, fns, (e: DevBucketCoreFn) -> {
-        dwPutFunDef(w, e.dbfDef);
+        dwPutFunDef(w, e.dbfDef, withSpans, cPkgPfx);
         putBool(w, e.dbfIsLifted);
         putBool(w, e.dbfIsAux);
         putSym(w, e.dbfOwnerMod)
@@ -427,29 +493,55 @@ def encodeDevBucketCoreBytes(devKey: String, bName: String, fns: List DevBucketC
     let payload = cwFinishStrPoolPayload(w, 2048);
     let bktKey = devKey + "|" + bName;
     let pHash = devBucketCorePayloadHash(bktKey, payload);
-    let hdr = "#sdrcore-bkt-v1\t" + bktKey + "\t" + pHash + "\n";
+    let hdr = "#sdrcore-bkt-v2\t" + bktKey + "\t" + pHash + "\n";
     hdr + payload
 }
 
-def decodeDevBucketCoreBytes(raw: String, devKey: String, bName: String): Option (List DevBucketCoreFn) =
+def decodeDevBucketCoreBytes(raw: String, devKey: String, bName: String, expectSpans: Bool): Option (List DevBucketCoreFn) =
     match splitCacheHeaderAndBody(raw) {
         None -> None,
         Some((hdr, payload)) -> {
             let expectedKey = devKey + "|" + bName;
             match strSplitChar(hdr, '\t') {
-                Cons("#sdrcore-bkt-v1", Cons(keyGot, Cons(hashGot, Nil)))
+                Cons("#sdrcore-bkt-v2", Cons(keyGot, Cons(hashGot, Nil)))
                     if (keyGot == expectedKey && strLen(hashGot) == 32 && devBucketCorePayloadHash(keyGot, payload) == hashGot) ->
                     match openCachePoolReader(payload, 8000000) {
                         None -> None,
                         Some(r) -> {
-                            let fns = getList(r, () -> {
-                                let fd = drGetFunDef(r);
-                                let il = getBool(r);
-                                let ia = getBool(r);
-                                let om = getSym(r);
-                                DevBucketCoreFn { dbfDef: fd, dbfIsLifted: il, dbfIsAux: ia, dbfOwnerMod: om }
-                            });
-                            if (@r.crOk && @r.crPos == r.crLen) Some(fns) else None
+                            let withSpans = getBool(r);
+                            if (withSpans != expectSpans) None
+                            else {
+                                let cPkgPfx = cachedPkgPrefix();
+                                let pathToFid: Map String Int = mapNew();
+                                if (withSpans) {
+                                    let regFiles = diagRegisteredFiles();
+                                    let fi = cell 0;
+                                    let nf = listLen(vecToList(regFiles));
+                                    let cur = cell vecToList(regFiles);
+                                    while (@fi < nf) {
+                                        match @cur {
+                                            Cons(sf, rest) -> {
+                                                let fid = @fi + 1;
+                                                let k =
+                                                    if (sf.sfIsBuiltinStdlib) "B:" + sf.sfPath
+                                                    else "F:" + normalizeLogicalPathForCacheKey(sf.sfPath, cPkgPfx);
+                                                if (!mapContains(pathToFid, k)) mapInsert(pathToFid, k, fid);
+                                                cur <- rest
+                                            },
+                                            Nil -> (),
+                                        };
+                                        fi <- @fi + 1
+                                    }
+                                };
+                                let fns = getList(r, () -> {
+                                    let fd = drGetFunDef(r, withSpans, pathToFid, cPkgPfx);
+                                    let il = getBool(r);
+                                    let ia = getBool(r);
+                                    let om = getSym(r);
+                                    DevBucketCoreFn { dbfDef: fd, dbfIsLifted: il, dbfIsAux: ia, dbfOwnerMod: om }
+                                });
+                                if (@r.crOk && @r.crPos == r.crLen) Some(fns) else None
+                            }
                         },
                     },
                 _ -> None,
@@ -458,8 +550,8 @@ def decodeDevBucketCoreBytes(raw: String, devKey: String, bName: String): Option
     }
 
 /// Write an immutable content-addressed bucket Core IR file under `sdriDir` and return its 128-bit hex hash.
-pub def writeDevBucketCoreContentAddressed(sdriDir: String, devKey: String, bName: String, fns: List DevBucketCoreFn): String = {
-    let raw = encodeDevBucketCoreBytes(devKey, bName, fns);
+pub def writeDevBucketCoreContentAddressed(sdriDir: String, devKey: String, bName: String, fns: List DevBucketCoreFn, withSpans: Bool): String = {
+    let raw = encodeDevBucketCoreBytes(devKey, bName, fns, withSpans);
     let h = fastHash128Hex(raw);
     let dst = pathJoin(sdriDir, "bkt_" + strSlice(h, 0, 24) + ".sdrcore");
     if (!isValidImmutableFile(dst, h, strLen(raw))) {
@@ -473,7 +565,8 @@ pub def tryReadDevBucketCoreByHash(
     sdriDir: String,
     devKey: String,
     bName: String,
-    expectedHash: String
+    expectedHash: String,
+    expectSpans: Bool
 ): Option (List DevBucketCoreFn) =
     if (strLen(expectedHash) != 32) None
     else {
@@ -485,7 +578,7 @@ pub def tryReadDevBucketCoreByHash(
                 Err(_) -> None,
                 Ok(raw) ->
                     if (fastHash128Hex(raw) != expectedHash) None
-                    else decodeDevBucketCoreBytes(raw, devKey, bName),
+                    else decodeDevBucketCoreBytes(raw, devKey, bName, expectSpans),
             },
         }
     }
@@ -516,6 +609,7 @@ pub def attachDevBucketCoreHashes(snap: DevCguSnapshot, coreHashByBkt: Map Strin
         dcsRecAdts: snap.dcsRecAdts,
         dcsInlineCycleAdts: snap.dcsInlineCycleAdts,
         dcsExtraLifted: snap.dcsExtraLifted,
+        dcsCallbackFns: snap.dcsCallbackFns,
     }
 }
 
@@ -553,10 +647,11 @@ def encodeDevCguSnapshotBytes(snap: DevCguSnapshot): String = {
     putList(w, snap.dcsRecAdts, s -> putSym(w, s));
     putList(w, snap.dcsInlineCycleAdts, s -> putSym(w, s));
     putList(w, snap.dcsExtraLifted, s -> putSym(w, s));
+    putList(w, snap.dcsCallbackFns, s -> putSym(w, s));
 
     let payload = cwFinishStrPoolPayload(w, 2048);
     let pHash = devCguPayloadHash(snap.dcsKey, payload);
-    let hdr = "#sdrcgu-v6\t" + snap.dcsKey + "\t" + pHash + "\n";
+    let hdr = "#sdrcgu-v7\t" + snap.dcsKey + "\t" + pHash + "\n";
     hdr + payload
 }
 
@@ -564,7 +659,7 @@ def decodeDevCguSnapshotBytes(raw: String, expectedKey: String): Option DevCguSn
     match splitCacheHeaderAndBody(raw) {
         None -> None,
         Some((hdr, payload)) -> match strSplitChar(hdr, '\t') {
-            Cons("#sdrcgu-v6", Cons(keyGot, Cons(hashGot, Nil)))
+            Cons("#sdrcgu-v7", Cons(keyGot, Cons(hashGot, Nil)))
                 if (keyGot == expectedKey && strLen(hashGot) == 32 && devCguPayloadHash(keyGot, payload) == hashGot) ->
                 match openCachePoolReader(payload, 8000000) {
                     None -> None,
@@ -611,6 +706,7 @@ def decodeDevCguSnapshotBytes(raw: String, expectedKey: String): Option DevCguSn
                         let radts = getList(r, () -> getSym(r));
                         let cadts = getList(r, () -> getSym(r));
                         let exLifted = getList(r, () -> getSym(r));
+                        let cbFns = getList(r, () -> getSym(r));
                         if (@r.crOk && @r.crPos == r.crLen) {
                             Some(DevCguSnapshot {
                                 dcsKey: keyGot,
@@ -624,6 +720,7 @@ def decodeDevCguSnapshotBytes(raw: String, expectedKey: String): Option DevCguSn
                                 dcsRecAdts: radts,
                                 dcsInlineCycleAdts: cadts,
                                 dcsExtraLifted: exLifted,
+                                dcsCallbackFns: cbFns,
                             })
                         } else None
                     },
@@ -740,10 +837,12 @@ pub def tryPrepareIncrementalDevBuild(
     extSpecs: List PkgSpec,
     cguDir: String,
     sdriDir: String,
-    contractMode: String
+    contractMode: String,
+    debugInfo: Bool
 ): Option DevFastPlan = {
     let cPkgPfx = cachedPkgPrefix();
     let resolvePath = (rel: String) -> expandPathFromCacheKey(rel, cPkgPfx);
+    let includeOutSpans = contractMode == "check" || debugInfo;
 
     // 1. Verify every cached `.o` file in `devSnap.dcsBuckets` exists and has safe basename
     let allObjsExist = all(devSnap.dcsBuckets, (b: DevCguBucketEntry) ->
@@ -765,7 +864,7 @@ pub def tryPrepareIncrementalDevBuild(
                 None -> { scanOk <- false },
                 Some(h) ->
                     if (h != m.smContentHash) {
-                        if (m.smPkgOwner != "") scanOk <- false
+                        if (!isEditableModOwner(m.smPkgOwner, rootSpec)) scanOk <- false
                         else dirtyKeysRev <- Cons(m.smKey, @dirtyKeysRev)
                     },
             }
@@ -778,10 +877,6 @@ pub def tryPrepareIncrementalDevBuild(
                 let objs = listMap(devSnap.dcsBuckets, (b: DevCguBucketEntry) -> pathJoin(cguDir, b.dbeObjBase));
                 Some(DevFastZeroEdit(objs))
             },
-            _ if (contractMode == "check") ->
-                // Under `--contracts=check`, spans (file:line:col) are baked into Core IR contract strings
-                // even for comment-only line shifts on polymorphic templates; fall back cleanly to full lowering.
-                None,
             _ -> {
                 // Find the unique non-boot bucket owning ALL dirty modules
                 let modToBucket: Map String DevCguBucketEntry = mapNew();
@@ -802,37 +897,39 @@ pub def tryPrepareIncrementalDevBuild(
                     }
                 });
                 match (@sameBucketOk, @targetOpt) {
-                    (true, Some(targetBkt)) -> {
-                        // Load immutable content-addressed bucket Core IR if this bucket has untouched modules or aux functions
-                        let cachedBktCoreOpt: Option (List DevBucketCoreFn) =
-                            if (targetBkt.dbeHasCachedCore)
-                                tryReadDevBucketCoreByHash(sdriDir, devSnap.dcsKey, targetBkt.dbeName, targetBkt.dbeCoreHash)
-                            else Some(Nil);
-                        match cachedBktCoreOpt {
+                    (true, Some(targetBkt)) ->
+                        // Parse & typecheck ONLY the edited module(s)!
+                        match tryIncrementalSdriInfer(sdriSnap, rootSpec, extSpecs, true, 8, 1, mapNew(), false, false) {
                             None -> None,
-                            Some(cachedBktCore) ->
-                                // Parse & typecheck ONLY the edited module(s)!
-                                match tryIncrementalSdriInfer(sdriSnap, rootSpec, extSpecs, true, 8, 1, mapNew(), false, false) {
+                            Some(hit) -> {
+                                // Verify out-of-bucket AST shape hashes (globals, main, poly templates including
+                                // private unannotated ones inferred polymorphic, and instance impls).
+                                // Under `--contracts=check` or `-g`, `(line, col)` locations are hashed too so
+                                // comment-only line shifts above out-of-bucket templates fall back cleanly.
+                                let dirtyInferredSchemes: Map String Scheme = mapNew();
+                                forEach(hit.sihInferOut.defs, (d: Def) -> match d.item {
+                                    ItForm(f) -> mapInsert(dirtyInferredSchemes, d.ident, f.ty),
+                                    _ -> (),
+                                });
+                                let modSnapByKey: Map String SdriModEntry = mapNew();
+                                forEach(sdriSnap.ssMods, (m: SdriModEntry) -> mapInsert(modSnapByKey, m.smKey, m));
+                                let outBktOk = all(hit.sihDirtyKeys, dk ->
+                                    match (mapGet(modSnapByKey, dk), mapGet(hit.sihLoadedModRawDefs, dk)) {
+                                        (Some(ms), Some(qDefs)) ->
+                                            pairsExactEqual(computeOutBucketHashesForModEx(qDefs, dirtyInferredSchemes, includeOutSpans), ms.smOutBucketHashes),
+                                        _ -> false,
+                                    }
+                                );
+                                // Load immutable content-addressed bucket Core IR AFTER `tryIncrementalSdriInfer`
+                                // (which calls `diagReset()`) so debug span fileIds stay registered in `diag`.
+                                let cachedBktCoreOpt: Option (List DevBucketCoreFn) =
+                                    if (!outBktOk) None
+                                    else if (targetBkt.dbeHasCachedCore)
+                                        tryReadDevBucketCoreByHash(sdriDir, devSnap.dcsKey, targetBkt.dbeName, targetBkt.dbeCoreHash, debugInfo)
+                                    else Some(Nil);
+                                match cachedBktCoreOpt {
                                     None -> None,
-                                    Some(hit) -> {
-                                        // Verify out-of-bucket AST shape hashes (globals, main, poly templates including
-                                        // private unannotated ones inferred polymorphic, and instance impls)
-                                        let dirtyInferredSchemes: Map String Scheme = mapNew();
-                                        forEach(hit.sihInferOut.defs, (d: Def) -> match d.item {
-                                            ItForm(f) -> mapInsert(dirtyInferredSchemes, d.ident, f.ty),
-                                            _ -> (),
-                                        });
-                                        let modSnapByKey: Map String SdriModEntry = mapNew();
-                                        forEach(sdriSnap.ssMods, (m: SdriModEntry) -> mapInsert(modSnapByKey, m.smKey, m));
-                                        let outBktOk = all(hit.sihDirtyKeys, dk ->
-                                            match (mapGet(modSnapByKey, dk), mapGet(hit.sihLoadedModRawDefs, dk)) {
-                                                (Some(ms), Some(qDefs)) ->
-                                                    pairsExactEqual(computeOutBucketHashesForMod(qDefs, dirtyInferredSchemes), ms.smOutBucketHashes),
-                                                _ -> false,
-                                            }
-                                        );
-                                        if (!outBktOk) None
-                                        else {
+                                    Some(cachedBktCore) -> {
                                             // Reconstruct saved concrete FunDef stubs (with exact builtin stdlib fids)
                                             let zsp = Span { fileId: 0, start: 0, end: 0 };
                                             let dummyBody = TaggedTerm { tspan: zsp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
@@ -1015,23 +1112,40 @@ pub def tryPrepareIncrementalDevBuild(
                                                                     coreAliasTys: Nil,
                                                                     coreCtfeFolded: 0,
                                                                 };
-                                                                let updatedCoreOpt =
-                                                                    if (targetBkt.dbeHasCachedCore) Some(listRev(@mergedEntriesRev))
-                                                                    else None;
-                                                                Some(DevFastDirtyBucket(
-                                                                    sdriSnap, hit, devSnap, targetBkt, partialProg,
-                                                                    dirtyNames, dirtyLifted, updatedCoreOpt
-                                                                ))
+                                                                let prevCbSet: Map String Bool = mapNew();
+                                                                forEach(devSnap.dcsCallbackFns, s -> mapInsert(prevCbSet, s, true));
+                                                                let ownMergedSet: Map String Bool = mapNew();
+                                                                forEach(mergedNames, s -> mapInsert(ownMergedSet, s, true));
+                                                                let dirtyCbSet: Map String Bool = mapNew();
+                                                                forEach(dirtyNames, fnm -> match mapGet(savedConcreteFns, fnm) {
+                                                                    Some(fd) -> collectCallbackFnsInTerm(fd.fnBody, savedConcreteFns, dirtyCbSet),
+                                                                    None -> (),
+                                                                });
+                                                                let needExtCb = cell false;
+                                                                forEach(vecToList(mapKeys(dirtyCbSet)), cbTarget ->
+                                                                    if (!mapContains(ownMergedSet, cbTarget) && !mapContains(prevCbSet, cbTarget)) {
+                                                                        needExtCb <- true
+                                                                    }
+                                                                );
+                                                                if (@needExtCb) None
+                                                                else {
+                                                                    let updatedCoreOpt =
+                                                                        if (targetBkt.dbeHasCachedCore) Some(listRev(@mergedEntriesRev))
+                                                                        else None;
+                                                                    Some(DevFastDirtyBucket(
+                                                                        sdriSnap, hit, devSnap, targetBkt, partialProg,
+                                                                        dirtyNames, dirtyLifted, updatedCoreOpt
+                                                                    ))
+                                                                }
                                                             },
                                                         }
                                                     }
                                                 },
                                             }
-                                        }
                                     },
                                 }
-                        }
-                    },
+                            },
+                        },
                     _ -> None,
                 }
             },
@@ -1106,5 +1220,6 @@ pub def updateDevCguSnapshotAfterHit(
         dcsRecAdts: devSnap.dcsRecAdts,
         dcsInlineCycleAdts: devSnap.dcsInlineCycleAdts,
         dcsExtraLifted: devSnap.dcsExtraLifted,
+        dcsCallbackFns: devSnap.dcsCallbackFns,
     }
 }

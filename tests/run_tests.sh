@@ -28240,11 +28240,14 @@ assert files, "expected captured multi-CGU .ll files during --dev --opt=2 build"
 all_ir = "\n".join(open(f).read() for f in files)
 defs = re.findall(r'^define\b[^\n]*leaf\.helper[^\n]*$', all_ir, re.M)
 decls = re.findall(r'^declare\b[^\n]*leaf\.helper[^\n]*$', all_ir, re.M)
-assert defs, "expected define for leaf.helper in its own CGU"
-assert any("willreturn memory(none)" in d for d in defs), f"expected leaf.helper define to carry willreturn memory(none): {defs}"
-assert decls, "expected cross-CGU declare for leaf.helper in caller CGU"
-for d in decls:
-    assert "nounwind willreturn memory(none)" in d, f"expected nounwind willreturn memory(none) on cross-CGU declare: {d}"
+avail_defs = [d for d in defs if "available_externally" in d]
+own_defs = [d for d in defs if "available_externally" not in d]
+cross_refs = decls + avail_defs
+assert own_defs, "expected define for leaf.helper in its own CGU"
+assert any("willreturn memory(none)" in d for d in own_defs), f"expected leaf.helper define to carry willreturn memory(none): {own_defs}"
+assert cross_refs, "expected cross-CGU declare or available_externally define for leaf.helper in caller CGU"
+for d in cross_refs:
+    assert "nounwind willreturn memory(none)" in d, f"expected nounwind willreturn memory(none) on cross-CGU ref: {d}"
 PYEOF
 else
     (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
@@ -28296,9 +28299,11 @@ if not exe_ext:
     assert "leaf.delayed" not in warm_ir, "unused imported pub function leaked into the native CGU"
     assert re.search(r'^define\b[^\n]*@"?(?:\$root\.)?main"?\(', warm_ir, re.M), "expected caller main CGU to invalidate and recompile after callee effect flip"
     decls = re.findall(r'^declare\b[^\n]*leaf\.helper[^\n]*$', warm_ir, re.M)
-    assert decls, "expected cross-CGU declare for leaf.helper in recompiled caller CGU"
-    for d in decls:
-        assert "nounwind" in d and "willreturn" not in d and "memory(" not in d, f"recompiled caller declare must drop willreturn/memory: {d}"
+    avail_defs = re.findall(r'^define\s+available_externally\b[^\n]*leaf\.helper[^\n]*$', warm_ir, re.M)
+    cross_refs = decls + avail_defs
+    assert cross_refs, "expected cross-CGU declare or available_externally define for leaf.helper in recompiled caller CGU"
+    for d in cross_refs:
+        assert "nounwind" in d and "willreturn" not in d and "memory(" not in d, f"recompiled caller ref must drop willreturn/memory: {d}"
 PYEOF
 # First call: counter=1, a=11; second call: counter=2, b=12; total = 11+12+2 = 25 (would be 23 if -O2 CSE'd caller!)
 assert_eq "t92c_impure_after_edit" "25" "$("$T92_MCGU/app$EXE_EXT")"
@@ -34928,7 +34933,11 @@ fi
 echo "PASS [fiber_runtime]: M:N work-stealing Fibers, Timer Heap, Fiber-aware MVar/Chan/waitAny/sleepMs, Uncolored Netpoller TCP Echo, NonBlocking/Deadlines/Callbacks, TLS audit & Evacuating STW GC verified"
 PASS=$((PASS + 1))
 
-# 124. Binary Size Optimizations: Runtime Decoupling (conc.o/gc_verify.o), Native Dead-Strip & --strip, @llvm.used Exports, --no-main Pruning, WasmGC Dedup & Glue Pruning, JS Reachability DCE & Prelude Tree-Shaking
+# 124. Build Cache Coverage & Multi-CGU Codegen Optimizations
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" CC="$CC" sh tests/build_cache_codegen_opt.sh
+PASS=$((PASS + 1))
+
+# 125. Binary Size Optimizations: Runtime Decoupling (conc.o/gc_verify.o), Native Dead-Strip & --strip, @llvm.used Exports, --no-main Pruning, WasmGC Dedup & Glue Pruning, JS Reachability DCE & Prelude Tree-Shaking
 T124_DIR="$TMP_DIR/t124_binary_size_opt"
 mkdir -p "$T124_DIR"
 
@@ -35346,6 +35355,23 @@ for cand in "$T124_SHOME"/cache/scripts/s_*.v*"$EXE_EXT"; do
 done
 assert_eq "t124i_cache_gcv_bin_count" "1" "$T124_GCV_BIN_FOUND"
 assert_eq "t124i_cache_plain_bin_count" "2" "$T124_PLAIN_BIN_FOUND"
+# Verify --dev and --dev --gc-verify share a single normalized script cache entry (0, 1, 1, 1)
+T124_DEV_HOME="$T124_DIR/script_dev_home"
+mkdir -p "$T124_DEV_HOME"
+T124_D1="$(SIDRA_HOME="$T124_DEV_HOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --dev --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
+T124_D2="$(SIDRA_HOME="$T124_DEV_HOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --dev --gc-verify --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
+T124_D3="$(SIDRA_HOME="$T124_DEV_HOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --dev --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
+T124_D4="$(SIDRA_HOME="$T124_DEV_HOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --dev --gc-verify --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
+assert_eq "t124i_dev_miss_1" "1" "$(printf '%s\n' "$T124_D1" | grep -c 'script_hit=0')"
+assert_eq "t124i_dev_hit_gcv" "1" "$(printf '%s\n' "$T124_D2" | grep -c 'script_hit=1')"
+assert_eq "t124i_dev_hit_3" "1" "$(printf '%s\n' "$T124_D3" | grep -c 'script_hit=1')"
+assert_eq "t124i_dev_hit_4" "1" "$(printf '%s\n' "$T124_D4" | grep -c 'script_hit=1')"
+T124_DEV_BINS=0
+for cand in "$T124_DEV_HOME"/cache/scripts/s_*.v*"$EXE_EXT"; do
+    case "$cand" in *.deps|*.tmp.*) continue ;; esac
+    if [ -f "$cand" ]; then T124_DEV_BINS=$((T124_DEV_BINS + 1)); fi
+done
+assert_eq "t124i_dev_single_cached_bin" "1" "$T124_DEV_BINS"
 
 # 124j. WasmGC dedup true fixed-point convergence on >16-layer isomorphic recursive chain (20 layers)
 "$PYTHON" - "$T124_DIR/chain20_pair.sdr" "$T124_DIR/chain20_single.sdr" << 'PYEOF'
@@ -35395,6 +35421,51 @@ PYEOF
 if command -v node >/dev/null 2>&1; then
     assert_eq "t124j_wgc_chain20_run" "42" "$(node "$T124_DIR/chain20_pair.mjs")"
 fi
+# 124k. Round 2 P2: Worklist WasmGC dedup linear visit complexity on 64 & 256-layer twin chains + 1-byte difference control
+"$PYTHON" - "$T124_DIR" "$SIDRA_BIN" << 'PYEOF'
+import os, re, subprocess, sys
+d, sidra_bin = sys.argv[1], sys.argv[2]
+has_node = subprocess.run(["sh", "-c", "command -v node >/dev/null 2>&1"]).returncode == 0
+for n in (64, 256):
+    parts = []
+    for pre in ("a", "b"):
+        for i in range(n):
+            nm = f"{pre}{i}"
+            prev = f"{pre}{i-1}(x + 1)" if i else "3"
+            pub = "pub " if i == n - 1 else ""
+            parts.append(f"{pub}def {nm}(x: Int): Int = if (x <= 0) {prev} else 1 + {nm}(x - 1)\n")
+    same_src = "".join(parts)
+    diff_src = same_src.replace("def b0(x: Int): Int = if (x <= 0) 3", "def b0(x: Int): Int = if (x <= 0) 4", 1)
+    for lab, body in (("different", diff_src), ("same", same_src)):
+        sdr = os.path.join(d, f"twin_{lab}_{n}.sdr")
+        wasm = os.path.join(d, f"twin_{lab}_{n}.wasm")
+        open(sdr, "w", encoding="utf-8").write(body)
+        env = dict(os.environ, SIDRA_WGC_DEDUP_STATS="1", SIDRA_JOBS="1")
+        p = subprocess.run(
+            [sidra_bin, "--no-project", "--target", "wasm-gc", "--no-cache", "--no-main",
+             sdr, "-o", wasm, "--export", f"a{n-1}", "--export", f"b{n-1}"],
+            env=env, text=True, capture_output=True, check=True,
+        )
+        m = re.search(r"init_fns=(\d+)\s+final_fns=(\d+)\s+merged=(\d+)\s+visits=(\d+)", p.stderr)
+        assert m, f"missing dedup stats for {lab} {n}: {p.stderr}"
+        init_fns, final_fns, merged, visits = map(int, m.groups())
+        if lab == "same":
+            assert final_fns * 2 == init_fns, f"expected full 2x collapse for same {n}: init={init_fns} final={final_fns}"
+            assert visits <= 3 * init_fns, f"non-linear worklist visits for same {n}: visits={visits} init={init_fns}"
+        else:
+            assert merged == 0 and final_fns == init_fns, f"unexpected merge for different {n}: merged={merged}"
+            assert visits == init_fns, f"expected single pass for different {n}: visits={visits} init={init_fns}"
+        if has_node:
+            js = (
+                "const fs=require('fs'), bytes=fs.readFileSync(process.argv[1]);"
+                "const ex=new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;"
+                "const n=+process.argv[2], a=ex['a'+(n-1)], b=ex['b'+(n-1)];"
+                "console.log(WebAssembly.validate(bytes), a===b, String(a(1n)), String(b(1n)));"
+            )
+            out = subprocess.check_output(["node", "-e", js, wasm, str(n)], text=True).strip()
+            exp = f"true true {n+3} {n+3}" if lab == "same" else f"true false {n+3} {n+4}"
+            assert out == exp, f"twin {lab} {n}: expected {exp!r}, got {out!r}"
+PYEOF
 
 echo "PASS [binary_size_opt]: runtime decoupling, native dead-strip/--strip/@llvm.used, --no-main/owns_main boot, early GC verify, script cache keys, WasmGC fixed-point dedup & glue closure, and JS DCE verified"
 PASS=$((PASS + 1))

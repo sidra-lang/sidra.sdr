@@ -926,10 +926,12 @@ def emitInlineNurseryAlloc(
             let cls = allocNoscanClass(totalBytes);
             let slotSz = allocSlotBytes(cls);
             let bucketOff = allocNoscanBucket(cls);
-            emitAssign(fctx, "call ptr " + gcCallee("__sdr_tlab_alloc_atomic") + "(i64 " + intToStr(bucketOff) + ", i64 " + intToStr(slotSz) + ", i64 " + intToStr(hdrConst) + ", i64 " + intToStr(byteSz) + ")")
+            let tlabCallAttr = if (@fctx.fcLoopDepth > 0 || @fctx.fcAllowTlabInline) "" else " noinline";
+            emitAssign(fctx, "call ptr " + gcCallee("__sdr_tlab_alloc_atomic") + "(i64 " + intToStr(bucketOff) + ", i64 " + intToStr(slotSz) + ", i64 " + intToStr(hdrConst) + ", i64 " + intToStr(byteSz) + ")" + tlabCallAttr)
         } else {
             let hdrConst = allocMaskedHeader(payloadWords, ptrMask);
-            emitAssign(fctx, "call ptr " + gcCallee("__sdr_tlab_alloc_masked") + "(i64 " + intToStr(totalBytes) + ", i64 " + intToStr(hdrConst) + ", i64 " + intToStr(byteSz) + ", i64 " + intToStr(ptrMask) + ")")
+            let tlabCallAttr = if (@fctx.fcLoopDepth > 0 || @fctx.fcAllowTlabInline) "" else " noinline";
+            emitAssign(fctx, "call ptr " + gcCallee("__sdr_tlab_alloc_masked") + "(i64 " + intToStr(totalBytes) + ", i64 " + intToStr(hdrConst) + ", i64 " + intToStr(byteSz) + ", i64 " + intToStr(ptrMask) + ")" + tlabCallAttr)
         }
     }
 }
@@ -1529,9 +1531,9 @@ pub data BasicBlockBuf {
 
 // Lowered storage for this single initializer. Child expressions start with
 // GC storage unless they have a scoped binding of their own.
-pub data BindingStorage { GcStorage, StackStorage(String), ScratchStorage(String), HeapStorage, OwnedStorage }
+pub data BindingStorage { GcStorage, StackStorage(String, Int), ScratchStorage(String, Int), HeapStorage, OwnedStorage }
 
-pub data LoweredBytes { lbPtr: String, lbReleaseCond: Option String }
+pub data LoweredBytes { lbPtr: String, lbReleaseCond: Option String, lbStackSlot: Option (String, Int) }
 
 pub data StructTypePool {
     StructTypePool {
@@ -1593,6 +1595,8 @@ pub data FnEmitCtx {
     fcPendingCellReuse: Cell (Option (String, String, List Type, Bool)),
     fcBceState: Cell (Option BceFnState),
     fcRefState: Cell (Option RefFnState),
+    fcLoopDepth: Cell Int,
+    fcAllowTlabInline: Cell Bool,
 }
 
 def gBceArrElided: Cell Int = cell 0
@@ -1688,6 +1692,19 @@ pub def setLinkGcVerify(v: Bool): Void =
 
 pub def isLinkGcVerifyEnabled(): Bool = @gLinkGcVerify
 
+pub def gX64TargetFeatures: Cell String = cell "+sse4.2,+popcnt,+avx2,+fma"
+
+pub def setX64TargetFeatures(feats: String): Void =
+    gX64TargetFeatures <- feats
+
+pub def getX64TargetFeatures(): String = @gX64TargetFeatures
+
+pub def formatX64SimdAttr(mctx: ModEmitCtx): String =
+    if (!@gPortableSimd && mctx.mcTargetArch == "x86_64") {
+        let feats = getX64TargetFeatures();
+        if (strLen(feats) > 0) " \"target-features\"=\"" + feats + "\"" else ""
+    } else ""
+
 pub def gCodegenLayoutOnly: Cell Bool = cell false
 
 pub def setCodegenLayoutOnly(v: Bool): Void =
@@ -1755,6 +1772,7 @@ pub data ModEmitCtx {
     mcMultiCgu: Bool,
     mcIsBootCgu: Bool,
     mcDefinedInCgu: Map String Bool,
+    mcOwnCguFns: Map String Bool,
     mcUsedFnSet: Map String Bool,
     mcUsedFnList: Cell (List (String, String)),
     mcUsedGlobalSet: Map String Bool,
@@ -1775,6 +1793,7 @@ pub data ModEmitCtx {
     mcCyclicScc: Cell (Map String Int),
     mcClsThunks: Cell (List (String, String, String, String)),
     mcInlineCellPlan: InlineCellPlan,
+    mcUsesFibers: Bool,
 }
 
 // ============================================================================
@@ -2190,9 +2209,12 @@ def emitStackBitcast(fctx: FnEmitCtx, srcTy: String, srcVal: String, dstTy: Stri
     if (srcTy == dstTy) srcVal
     else {
         let buf = emitEntryAlloca(fctx, "[4 x i64]");
+        emitLifetimeStart(fctx, 32, buf);
         emitLine(fctx, "store [4 x i64] zeroinitializer, ptr " + buf + ", align 8");
         emitLine(fctx, "store " + srcTy + " " + srcVal + ", ptr " + buf + ", align 8");
-        emitAssign(fctx, "load " + dstTy + ", ptr " + buf + ", align 8")
+        let res = emitAssign(fctx, "load " + dstTy + ", ptr " + buf + ", align 8");
+        emitLifetimeEnd(fctx, 32, buf);
+        res
     }
 
 pub def emitMarshalStructToDirect(fctx: FnEmitCtx, sidraTy: Type, rawVal: String, cTy: String): String =
@@ -2204,22 +2226,27 @@ pub def emitUnmarshalDirectToStruct(fctx: FnEmitCtx, sidraTy: Type, cVal: String
 pub def emitMarshalStructToPair(fctx: FnEmitCtx, sidraTy: Type, rawVal: String, t0: String, t1: String): (String, String) = {
     let sTy = getValLlvmType(sidraTy);
     let buf = emitEntryAlloca(fctx, "[2 x i64]");
+    emitLifetimeStart(fctx, 16, buf);
     emitLine(fctx, "store [2 x i64] zeroinitializer, ptr " + buf + ", align 8");
     emitLine(fctx, "store " + sTy + " " + rawVal + ", ptr " + buf + ", align 8");
     let v0 = emitAssign(fctx, "load " + t0 + ", ptr " + buf + ", align 8");
     let p1 = emitAssign(fctx, "getelementptr inbounds i8, ptr " + buf + ", i64 8");
     let v1 = emitAssign(fctx, "load " + t1 + ", ptr " + p1 + ", align 8");
+    emitLifetimeEnd(fctx, 16, buf);
     (v0, v1)
 }
 
 pub def emitUnmarshalPairToStruct(fctx: FnEmitCtx, sidraTy: Type, v0: String, t0: String, v1: String, t1: String): String = {
     let sTy = getValLlvmType(sidraTy);
     let buf = emitEntryAlloca(fctx, "[2 x i64]");
+    emitLifetimeStart(fctx, 16, buf);
     emitLine(fctx, "store [2 x i64] zeroinitializer, ptr " + buf + ", align 8");
     emitLine(fctx, "store " + t0 + " " + v0 + ", ptr " + buf + ", align 8");
     let p1 = emitAssign(fctx, "getelementptr inbounds i8, ptr " + buf + ", i64 8");
     emitLine(fctx, "store " + t1 + " " + v1 + ", ptr " + p1 + ", align 8");
-    emitAssign(fctx, "load " + sTy + ", ptr " + buf + ", align 8")
+    let res = emitAssign(fctx, "load " + sTy + ", ptr " + buf + ", align 8");
+    emitLifetimeEnd(fctx, 16, buf);
+    res
 }
 
 pub def emitManagedHostEnter(fctx: FnEmitCtx, anchorReg: String): String = {
@@ -2235,8 +2262,9 @@ pub def emitCAbiTrampoline(
     mctx: ModEmitCtx,
     fd: FunDef,
     cSymName: String,
-    isExternal: Bool
+    linkageMode: Int
 ): Void = {
+    let isExternal = linkageMode == 1;
     let fctx = newFnEmitCtx(cSymName);
     let funTy = schemeBody(fd.fnScm);
     let retSidraTy = match funTy {
@@ -2331,7 +2359,7 @@ pub def emitCAbiTrampoline(
     let sdrRetLlvm = getFnRetLlvmType(retSidraTy);
     let targetSym = sidraCallImplSym(mctx, fd.fnName);
 
-    if (!freeMode && !isExternal && !mctx.mcMultiCgu && mapContains(@mctx.mcElidedFns, fd.fnName)) {
+    if (!freeMode && !isExternal && mapContains(@mctx.mcElidedFns, fd.fnName)) {
         emitGcSafepointPoll(mctx, fctx)
     };
     let callAttr = if (freeMode) "" else " noinline";
@@ -2371,9 +2399,59 @@ pub def emitCAbiTrampoline(
         },
     };
 
-    let linkage = if (isExternal) "" else "internal ";
-    let header = "define " + linkage + retLlvm + " " + llvmSym(cSymName) + "(" + strJoin(listRev(@sigPartsRev), ", ") + ") nounwind";
+    let linkage = if (linkageMode == 1) "" else if (linkageMode == 2) "hidden " else "internal ";
+    let header = "define " + linkage + retLlvm + " " + llvmSym(cSymName) + "(" + strJoin(listRev(@sigPartsRev), ", ") + ") nounwind" + formatX64SimdAttr(mctx);
     flushFunctionToBuf(out, header, fctx)
+}
+
+pub def emitCAbiTrampolineDeclare(
+    out: Bytes,
+    mctx: ModEmitCtx,
+    fd: FunDef,
+    cSymName: String
+): Void = {
+    let funTy = schemeBody(fd.fnScm);
+    let retSidraTy = match funTy {
+        TyArr(_, _, r) -> r,
+        _ -> TyVoid,
+    };
+    let retMode = classifyCAbiRet(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, retSidraTy);
+    let sigPartsRev = cell Nil;
+    match retMode {
+        CAbiRetSret(sTy, aln) -> sigPartsRev <- Cons("ptr sret(" + sTy + ") align " + intToStr(aln), @sigPartsRev),
+        _ -> (),
+    };
+    let retExtAttr = cAbiRetExtAttr(mctx.mcTargetArch, mctx.mcTargetOs, retSidraTy);
+    let retLlvm = match retMode {
+        CAbiRetVoid -> "void",
+        CAbiRetDirect(rt) -> if (retExtAttr != "") retExtAttr + " " + rt else rt,
+        CAbiRetSret(_, _) -> "void",
+    };
+    let fnParamTys = listMap(fd.fnParams, (vd: VarDecl) -> schemeBody(vd.vscm));
+    let paramModes = cell (classifyCAbiParams(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, retMode, fnParamTys));
+    forEach(fd.fnParams, (vd: VarDecl) -> {
+        let pTy = schemeBody(vd.vscm);
+        let pExtAttr = cAbiScalarExtAttr(mctx.mcTargetArch, mctx.mcTargetOs, pTy);
+        let pMode = match @paramModes {
+            Cons(pm, rest) -> { paramModes <- rest; pm },
+            Nil -> classifyCAbiParam(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, pTy),
+        };
+        match pMode {
+            CAbiDirect(cTy) -> {
+                let paramDecl = if (pExtAttr != "") cTy + " " + pExtAttr else cTy;
+                sigPartsRev <- Cons(paramDecl, @sigPartsRev)
+            },
+            CAbiPair(t0, t1) -> {
+                sigPartsRev <- Cons(t0, @sigPartsRev);
+                sigPartsRev <- Cons(t1, @sigPartsRev)
+            },
+            CAbiIndirectPtr(sTy, aln, useByval) -> {
+                let pDecl = if (useByval) "ptr byval(" + sTy + ") align " + intToStr(aln) else "ptr";
+                sigPartsRev <- Cons(pDecl, @sigPartsRev)
+            },
+        }
+    });
+    bytesPushStr(out, "declare " + retLlvm + " " + llvmSym(cSymName) + "(" + strJoin(listRev(@sigPartsRev), ", ") + ") nounwind\n")
 }
 
 pub def ensureCCallbackTrampoline(mctx: ModEmitCtx, fnName: String): String = {
@@ -2381,7 +2459,10 @@ pub def ensureCCallbackTrampoline(mctx: ModEmitCtx, fnName: String): String = {
     if (!mapContains(mctx.mcSynthSet, cbName)) {
         mapInsert(mctx.mcSynthSet, cbName, true);
         match mapGet(mctx.mcFns, fnName) {
-            Some(fd) -> emitCAbiTrampoline(mctx.mcSynthFns, mctx, fd, cbName, false),
+            Some(fd) ->
+                if (!mctx.mcMultiCgu) emitCAbiTrampoline(mctx.mcSynthFns, mctx, fd, cbName, 0)
+                else if (mapContains(mctx.mcOwnCguFns, fnName)) emitCAbiTrampoline(mctx.mcSynthFns, mctx, fd, cbName, 2)
+                else emitCAbiTrampolineDeclare(mctx.mcSynthFns, mctx, fd, cbName),
             None -> (),
         }
     };
@@ -2514,14 +2595,15 @@ def emitFastClosureThunk(mctx: ModEmitCtx, fd: FunDef, thunkRaw: String): Void =
         let r = emitAssign(tf, "tail call fastcc " + retLlvm + " " + targetSym + "(" + callArgsStr + ")");
         emitTermLine(tf, "ret " + retLlvm + " " + r)
     };
+    let x64Attr = formatX64SimdAttr(mctx);
     if (!mctx.mcDebug && !mctx.mcMultiCgu) {
         let retPrefix = "define internal " + retLlvm + " ";
-        let sigSuffix = "(" + strJoin(listRev(@paramSigPartsRev), ", ") + ") nounwind";
+        let sigSuffix = "(" + strJoin(listRev(@paramSigPartsRev), ", ") + ") nounwind" + x64Attr;
         let sigAndBody = flushFunctionBodyToStr(sigSuffix, tf);
         mctx.mcClsThunks <- Cons((llvmSym(thunkRaw), retPrefix, sigAndBody, targetSym), @mctx.mcClsThunks)
     } else {
         let header = "define internal " + retLlvm + " " + llvmSym(thunkRaw)
-            + "(" + strJoin(listRev(@paramSigPartsRev), ", ") + ") nounwind";
+            + "(" + strJoin(listRev(@paramSigPartsRev), ", ") + ") nounwind" + x64Attr;
         flushFunctionToBuf(mctx.mcSynthFns, header, tf)
     }
 }
@@ -3488,6 +3570,8 @@ def buildFnEmitCtx(
         fcPendingCellReuse: cell None,
         fcBceState: cell None,
         fcRefState: cell None,
+        fcLoopDepth: cell 0,
+        fcAllowTlabInline: cell false,
     }
 }
 
@@ -3660,11 +3744,28 @@ pub def emitStructFieldPtr(fctx: FnEmitCtx, structTy: String, basePtr: String, f
         emitAssign(fctx, "getelementptr inbounds " + tyRef + ", ptr " + basePtr + ", i32 0, i32 " + intToStr(fieldIdx))
     }
 
-pub def emitGep(fctx: FnEmitCtx, elemTy: String, basePtr: String, idx64Val: String): String =
+pub def emitLifetimeStart(fctx: FnEmitCtx, sizeBytes: Int, ptrReg: String): Void =
+    if (sizeBytes > 0) {
+        emitLine(fctx, "call void @llvm.lifetime.start.p0(i64 " + intToStr(sizeBytes) + ", ptr " + ptrReg + ")")
+    }
+
+pub def emitLifetimeEnd(fctx: FnEmitCtx, sizeBytes: Int, ptrReg: String): Void =
+    if (sizeBytes > 0 && !curBlockHasTerm(fctx)) {
+        emitLine(fctx, "call void @llvm.lifetime.end.p0(i64 " + intToStr(sizeBytes) + ", ptr " + ptrReg + ")")
+    }
+
+pub def emitGepRaw(fctx: FnEmitCtx, elemTy: String, basePtr: String, idx64Val: String): String =
     if (idx64Val == "0") basePtr
     else {
         let tyRef = internLlvmStructType(fctx, elemTy);
         emitAssign(fctx, "getelementptr " + tyRef + ", ptr " + basePtr + ", i64 " + idx64Val)
+    }
+
+pub def emitGep(fctx: FnEmitCtx, elemTy: String, basePtr: String, idx64Val: String): String =
+    if (idx64Val == "0") basePtr
+    else {
+        let tyRef = internLlvmStructType(fctx, elemTy);
+        emitAssign(fctx, "getelementptr inbounds " + tyRef + ", ptr " + basePtr + ", i64 " + idx64Val)
     }
 
 pub def getOrCreateMatchFailBlk(fctx: FnEmitCtx): Int = {
@@ -4124,7 +4225,7 @@ def getOrEmitSynthRunner(mctx: ModEmitCtx, rawSym: String, retSig: String, param
         mapInsert(mctx.mcSynthSet, rawSym, true);
         let rf = newFnEmitCtx(rawSym);
         buildBody(rf);
-        flushFunctionToBuf(mctx.mcSynthFns, "define internal " + retSig + " " + sym + "(" + paramsSig + ") nounwind", rf)
+        flushFunctionToBuf(mctx.mcSynthFns, "define internal " + retSig + " " + sym + "(" + paramsSig + ") nounwind" + formatX64SimdAttr(mctx), rf)
     };
     sym
 }
@@ -4370,10 +4471,10 @@ pub def isDeferredInlineCell(mctx: ModEmitCtx, fctx: FnEmitCtx, varName: String)
         None -> false,
     }
 
-def emitScopeSlot(fctx: FnEmitCtx, capacity: Int): String = {
+def emitScopeSlot(fctx: FnEmitCtx, capacity: Int): (String, Int) = {
     // Word storage keeps scalar arrays 8-byte aligned.
     let words = if (capacity == 0) 1 else (capacity + 7) / 8;
-    emitEntryAlloca(fctx, "[" + intToStr(words) + " x i64]")
+    (emitEntryAlloca(fctx, "[" + intToStr(words) + " x i64]"), words * 8)
 }
 
 pub def hasScopedPlan(fctx: FnEmitCtx, name: String): Bool = match @fctx.fcScopePlans {
@@ -4388,8 +4489,14 @@ pub def lowerBindingStorage(fctx: FnEmitCtx, name: String): BindingStorage = {
     };
     match plan {
         Some(plan) -> match plan.sapStrategy {
-            ScopeStack(capacity) -> StackStorage(emitScopeSlot(fctx, capacity)),
-            ScopeScratch -> ScratchStorage(emitScopeSlot(fctx, scopeSlotLimit())),
+            ScopeStack(capacity) -> {
+                let (slot, bytes) = emitScopeSlot(fctx, capacity);
+                StackStorage(slot, bytes)
+            },
+            ScopeScratch -> {
+                let (slot, bytes) = emitScopeSlot(fctx, scopeSlotLimit());
+                ScratchStorage(slot, bytes)
+            },
             ScopeFree -> HeapStorage,
         },
         None -> GcStorage,
@@ -4399,7 +4506,7 @@ pub def lowerBindingStorage(fctx: FnEmitCtx, name: String): BindingStorage = {
 def emitScopedAlloc(fctx: FnEmitCtx, byteSize: String): String =
     emitAssign(fctx, "call ptr @sdr_scoped_alloc(i64 " + byteSize + ")")
 
-pub def unmanagedBytes(ptr: String): LoweredBytes = LoweredBytes { lbPtr: ptr, lbReleaseCond: None }
+pub def unmanagedBytes(ptr: String): LoweredBytes = LoweredBytes { lbPtr: ptr, lbReleaseCond: None, lbStackSlot: None }
 
 pub def emitAtomicBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: String, gcAllocator: String): LoweredBytes =
     match storage {
@@ -4409,10 +4516,18 @@ pub def emitAtomicBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: Stri
             };
             unmanagedBytes(emitAssign(fctx, "call ptr " + gcCallee(gcAllocator) + "(i64 " + byteSize + ")"))
         },
-        HeapStorage -> LoweredBytes { lbPtr: emitScopedAlloc(fctx, byteSize), lbReleaseCond: Some("true") },
-        OwnedStorage -> LoweredBytes { lbPtr: emitScopedAlloc(fctx, byteSize), lbReleaseCond: Some("true") },
-        StackStorage(slot) -> unmanagedBytes(emitLaunderInvariantGroup(fctx, slot)),
-        ScratchStorage(slot) -> {
+        HeapStorage -> LoweredBytes { lbPtr: emitScopedAlloc(fctx, byteSize), lbReleaseCond: Some("true"), lbStackSlot: None },
+        OwnedStorage -> LoweredBytes { lbPtr: emitScopedAlloc(fctx, byteSize), lbReleaseCond: Some("true"), lbStackSlot: None },
+        StackStorage(slot, slotBytes) -> {
+            emitLifetimeStart(fctx, slotBytes, slot);
+            LoweredBytes {
+                lbPtr: emitLaunderInvariantGroup(fctx, slot),
+                lbReleaseCond: None,
+                lbStackSlot: if (slotBytes > 0) Some((slot, slotBytes)) else None,
+            }
+        },
+        ScratchStorage(slot, slotBytes) -> {
+            emitLifetimeStart(fctx, slotBytes, slot);
             let heapRequired = emitAssign(fctx, "icmp ugt i64 " + byteSize + ", " + intToStr(scopeSlotLimit()));
             let launderedSlot = emitLaunderInvariantGroup(fctx, slot);
             let start = getInsertBlock(fctx);
@@ -4425,19 +4540,30 @@ pub def emitAtomicBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: Stri
             setInsertBlock(fctx, ready);
             let chosen = emitAssign(fctx, "phi ptr [ " + launderedSlot + ", %" + blockLabel(fctx, start)
                 + " ], [ " + ptr + ", %" + blockLabel(fctx, heap) + " ]");
-            LoweredBytes { lbPtr: chosen, lbReleaseCond: Some(heapRequired) }
+            LoweredBytes {
+                lbPtr: chosen,
+                lbReleaseCond: Some(heapRequired),
+                lbStackSlot: if (slotBytes > 0) Some((slot, slotBytes)) else None,
+            }
         },
     }
 
 // Negative raw byte counts keep their legacy GC allocation and ownership.
 pub def emitRawBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: String): LoweredBytes =
     match storage {
-        ScratchStorage(_) -> emitSignedRawBytes(fctx, storage, byteSize),
+        ScratchStorage(_, _) -> emitSignedRawBytes(fctx, storage, byteSize),
         OwnedStorage -> emitSignedRawBytes(fctx, storage, byteSize),
         _ -> emitAtomicBytes(fctx, storage, byteSize, "gc_alloc_atomic_uninit"),
     }
 
 def emitSignedRawBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: String): LoweredBytes = {
+    let (innerStorage, outerSlotOpt) = match storage {
+        ScratchStorage(slot, slotBytes) if (slotBytes > 0) -> {
+            emitLifetimeStart(fctx, slotBytes, slot);
+            (ScratchStorage(slot, 0), Some((slot, slotBytes)))
+        },
+        _ -> (storage, None),
+    };
     let isNegative = emitAssign(fctx, "icmp slt i64 " + byteSize + ", 0");
     let legacy = appendBlock(fctx, "scope.legacy");
     let valid = appendBlock(fctx, "scope.valid");
@@ -4447,7 +4573,7 @@ def emitSignedRawBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: Strin
     let gc = emitAtomicBytes(fctx, GcStorage, byteSize, "gc_alloc_atomic_uninit");
     emitBr(fctx, ready);
     setInsertBlock(fctx, valid);
-    let scoped = emitAtomicBytes(fctx, storage, byteSize, "gc_alloc_atomic_uninit");
+    let scoped = emitAtomicBytes(fctx, innerStorage, byteSize, "gc_alloc_atomic_uninit");
     let scopedEnd = getInsertBlock(fctx);
     emitBr(fctx, ready);
     setInsertBlock(fctx, ready);
@@ -4458,7 +4584,7 @@ def emitSignedRawBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: Strin
         None -> "false",
     };
     let ptr = emitAssign(fctx, "phi ptr [ " + gc.lbPtr + branches + scoped.lbPtr + tail);
-    LoweredBytes { lbPtr: ptr, lbReleaseCond: Some(release) }
+    LoweredBytes { lbPtr: ptr, lbReleaseCond: Some(release), lbStackSlot: outerSlotOpt }
 }
 
 pub def isScopedStorage(storage: BindingStorage): Bool = match storage {
@@ -4485,7 +4611,8 @@ pub def emitScopeRelease(mctx: ModEmitCtx, fctx: FnEmitCtx, alloc: LoweredBytes,
             setInsertBlock(fctx, done)
         },
         None -> (),
-    }
+    };
+    forEach(alloc.lbStackSlot, ((slot, slotBytes)) -> emitLifetimeEnd(fctx, slotBytes, slot))
 }
 
 // The prefix belongs to the compiler's stack record. It records whether
@@ -4503,7 +4630,7 @@ pub def loadOwnedBuffer(fctx: FnEmitCtx, cellPtr: String): LoweredBytes = {
     let ptr = emitLoad(fctx, "ptr", cellPtr);
     let marker = emitLoad(fctx, "i64", containerCellPrefix(fctx, cellPtr));
     let release = emitAssign(fctx, "icmp ne i64 " + marker + ", 0");
-    LoweredBytes { lbPtr: ptr, lbReleaseCond: Some(release) }
+    LoweredBytes { lbPtr: ptr, lbReleaseCond: Some(release), lbStackSlot: None }
 }
 
 pub data StrConcatPart {
@@ -4676,10 +4803,11 @@ pub def ensureFmtI64TailHelper(mctx: ModEmitCtx): String = {
             let sym = llvmSym(rawName);
             mapInsert(mctx.mcConstPool, poolKey, sym);
             let b = mctx.mcSynthFns;
+            let x64Attr = formatX64SimdAttr(mctx);
             if (mctx.mcDebug)
-                bytesPushStr(b, "define internal fastcc i64 " + sym + "(i64 %val, ptr %endPtr) nounwind {\n")
+                bytesPushStr(b, "define internal fastcc i64 " + sym + "(i64 %val, ptr %endPtr) nounwind" + x64Attr + " {\n")
             else
-                bytesPushStr(b, "define internal fastcc i64 " + sym + "(i64 noundef %val, ptr noundef nocapture %endPtr) nounwind willreturn memory(argmem: write) {\n");
+                bytesPushStr(b, "define internal fastcc i64 " + sym + "(i64 noundef %val, ptr noundef nocapture %endPtr) nounwind willreturn memory(argmem: write)" + x64Attr + " {\n");
             bytesPushStr(b, "entry:\n");
             bytesPushStr(b, "  %is_neg = icmp slt i64 %val, 0\n");
             bytesPushStr(b, "  %neg_val = sub i64 0, %val\n");
@@ -4714,12 +4842,13 @@ pub def ensureFmtI64TailHelper(mctx: ModEmitCtx): String = {
     }
 }
 
-def emitFormatI64ToStack(mctx: ModEmitCtx, fctx: FnEmitCtx, int64Val: String): (String, String) = {
+def emitFormatI64ToStack(mctx: ModEmitCtx, fctx: FnEmitCtx, int64Val: String): (String, String, String) = {
     let bufPtr = emitEntryAllocaBytes24(fctx);
+    emitLifetimeStart(fctx, 24, bufPtr);
     let endPtr = emitAssign(fctx, "getelementptr inbounds [24 x i8], ptr " + bufPtr + ", i64 0, i64 24");
     let fmtSym = ensureFmtI64TailHelper(mctx);
     let fmtLen = emitAssign(fctx, "call fastcc i64 " + fmtSym + "(i64 " + int64Val + ", ptr " + endPtr + "), !range " + rangeMetaFmtI64Len(mctx));
-    (endPtr, fmtLen)
+    (bufPtr, endPtr, fmtLen)
 }
 
 def emitWriteFormattedI64(
@@ -4728,7 +4857,7 @@ def emitWriteFormattedI64(
     storage: BindingStorage,
     int64Val: String
 ): (LoweredBytes, String) = {
-    let (endPtr, fmtLen) = emitFormatI64ToStack(mctx, fctx, int64Val);
+    let (bufPtr, endPtr, fmtLen) = emitFormatI64ToStack(mctx, fctx, int64Val);
     let allocSz = emitAssign(fctx, "add i64 " + fmtLen + ", 9");
     let dst = emitAtomicBytes(fctx, storage, allocSz, "gc_alloc_atomic_uninit");
     emitInvariantStoreMeta(fctx, "i64", fmtLen, dst.lbPtr, tbaaStrLen(mctx));
@@ -4736,6 +4865,7 @@ def emitWriteFormattedI64(
     let negLen = emitAssign(fctx, "sub i64 0, " + fmtLen);
     let srcPtr = emitAssign(fctx, "getelementptr inbounds i8, ptr " + endPtr + ", i64 " + negLen);
     emitLlvmMemcpy(fctx, dstData, srcPtr, fmtLen);
+    emitLifetimeEnd(fctx, 24, bufPtr);
     let termPtr = emitGep(fctx, "i8", dstData, fmtLen);
     emitStoreMeta(fctx, "i8", "0", termPtr, tbaaStrBytes(mctx));
     (dst, fmtLen)
@@ -4757,7 +4887,7 @@ pub def emitIntToStrStackWithLen(
     slotPtr: String,
     int64Val: String
 ): (String, String) = {
-    let (dst, fmtLen) = emitWriteFormattedI64(mctx, fctx, StackStorage(slotPtr), int64Val);
+    let (dst, fmtLen) = emitWriteFormattedI64(mctx, fctx, StackStorage(slotPtr, 0), int64Val);
     (dst.lbPtr, fmtLen)
 }
 
@@ -4776,14 +4906,14 @@ data PendingLitAcc {
 data StagedConcatPart {
     StagedLit { scPtr: String, scLen: Int },
     StagedDyn(String),
-    StagedFmt { sfEndPtr: String, sfLen: String },
+    StagedFmt { sfBufPtr: String, sfEndPtr: String, sfLen: String },
     StagedBool(String),
 }
 
 data EvalConcatPart {
     EvalLit { ecPtr: String, ecLen: Int },
     EvalDyn { ecPtr: String, ecLen: String },
-    EvalFmt { efEndPtr: String, efLen: String },
+    EvalFmt { efBufPtr: String, efEndPtr: String, efLen: String },
 }
 
 pub def isStringTerm(tm: TaggedTerm): Bool = match schemeBody(tm.tscm) {
@@ -5150,16 +5280,16 @@ def stageConcatParts(
     },
     Cons(ConcatInt(argTm), rest) -> {
         let intVal = evalExpr(argTm);
-        let (endPtr, fmtLen) = emitFormatI64ToStack(mctx, fctx, intVal);
+        let (bufPtr, endPtr, fmtLen) = emitFormatI64ToStack(mctx, fctx, intVal);
         recordStrFusionConcatInt();
-        stageConcatParts(mctx, fctx, rest, evalExpr, Cons(StagedFmt { sfEndPtr: endPtr, sfLen: fmtLen }, acc))
+        stageConcatParts(mctx, fctx, rest, evalExpr, Cons(StagedFmt { sfBufPtr: bufPtr, sfEndPtr: endPtr, sfLen: fmtLen }, acc))
     },
     Cons(ConcatI32(argTm), rest) -> {
         let i32Val = evalExpr(argTm);
         let intVal = emitAssign(fctx, "sext i32 " + i32Val + " to i64");
-        let (endPtr, fmtLen) = emitFormatI64ToStack(mctx, fctx, intVal);
+        let (bufPtr, endPtr, fmtLen) = emitFormatI64ToStack(mctx, fctx, intVal);
         recordStrFusionConcatInt();
-        stageConcatParts(mctx, fctx, rest, evalExpr, Cons(StagedFmt { sfEndPtr: endPtr, sfLen: fmtLen }, acc))
+        stageConcatParts(mctx, fctx, rest, evalExpr, Cons(StagedFmt { sfBufPtr: bufPtr, sfEndPtr: endPtr, sfLen: fmtLen }, acc))
     },
     Cons(ConcatBool(argTm), rest) -> {
         let boolVal = evalExpr(argTm);
@@ -5190,9 +5320,9 @@ def loadConcatParts(
         let nextDyn = appendDynLen(fctx, dynTotal, lenReg);
         loadConcatParts(mctx, fctx, rest, constTotal, nextDyn, Cons(EvalDyn { ecPtr: ptrVal, ecLen: lenReg }, acc))
     },
-    Cons(StagedFmt { sfEndPtr: endPtr, sfLen: fmtLen }, rest) -> {
+    Cons(StagedFmt { sfBufPtr: bufPtr, sfEndPtr: endPtr, sfLen: fmtLen }, rest) -> {
         let nextDyn = appendDynLen(fctx, dynTotal, fmtLen);
-        loadConcatParts(mctx, fctx, rest, constTotal, nextDyn, Cons(EvalFmt { efEndPtr: endPtr, efLen: fmtLen }, acc))
+        loadConcatParts(mctx, fctx, rest, constTotal, nextDyn, Cons(EvalFmt { efBufPtr: bufPtr, efEndPtr: endPtr, efLen: fmtLen }, acc))
     },
     Cons(StagedBool(boolVal), rest) -> {
         let selPtr = emitBoolToStrSelect(mctx, fctx, boolVal);
@@ -5222,11 +5352,12 @@ def copyConcatParts(mctx: ModEmitCtx, fctx: FnEmitCtx, parts: List EvalConcatPar
             let nextBase = emitGep(fctx, "i8", dstPtr, lenReg);
             copyConcatParts(mctx, fctx, rest, nextBase, 0)
         },
-        Cons(EvalFmt { efEndPtr: endPtr, efLen: lenReg }, rest) -> {
+        Cons(EvalFmt { efBufPtr: bufPtr, efEndPtr: endPtr, efLen: lenReg }, rest) -> {
             let dstPtr = emitGep(fctx, "i8", basePtr, intToStr(constOff));
             let negLen = emitAssign(fctx, "sub i64 0, " + lenReg);
             let srcPtr = emitAssign(fctx, "getelementptr inbounds i8, ptr " + endPtr + ", i64 " + negLen);
             emitLlvmMemcpy(fctx, dstPtr, srcPtr, lenReg);
+            emitLifetimeEnd(fctx, 24, bufPtr);
             let nextBase = emitGep(fctx, "i8", dstPtr, lenReg);
             copyConcatParts(mctx, fctx, rest, nextBase, 0)
         },
@@ -5501,7 +5632,7 @@ pub def emitArrayAllocation(
             let count = listLen(layout.salPointerOffsets);
             let offsets = emitArrayPointerTable(mctx, layout.salPointerOffsets, count);
             let ptr = emitRegisteredArray(fctx, layout.salStride, length, offsets, count);
-            LoweredBytes { lbPtr: ptr, lbReleaseCond: Some("true") }
+            LoweredBytes { lbPtr: ptr, lbReleaseCond: Some("true"), lbStackSlot: None }
         },
         None -> unmanagedBytes(emitGcArrayAlloc(mctx, fctx, elemTy, totalBytes)),
     }
@@ -5564,6 +5695,8 @@ def commonRuntimeDeclares(): List (String, String) = [
     ("llvm.ctpop.i64", "declare i64 @llvm.ctpop.i64(i64) nounwind willreturn memory(none)"),
     ("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0() nounwind"),
     ("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr) nounwind"),
+    ("llvm.lifetime.start.p0", "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind"),
+    ("llvm.lifetime.end.p0", "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind"),
     ("llvm.launder.invariant.group.p0", "declare ptr @llvm.launder.invariant.group.p0(ptr)"),
     ("tanh", "declare double @tanh(double) nounwind willreturn memory(none)"),
     ("tanhf", "declare float @tanhf(float) nounwind willreturn memory(none)"),
@@ -5674,6 +5807,8 @@ pub def emitFreestandingDeclares(out: Bytes, declaredSyms: Map String Bool, defi
         ("llvm.ctpop.i64", "declare i64 @llvm.ctpop.i64(i64) nounwind willreturn memory(none)"),
         ("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0() nounwind"),
         ("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr) nounwind"),
+        ("llvm.lifetime.start.p0", "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind"),
+        ("llvm.lifetime.end.p0", "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind"),
         ("llvm.launder.invariant.group.p0", "declare ptr @llvm.launder.invariant.group.p0(ptr)")
     ];
     emitDeclareEntries(out, declaredSyms, definedFns, llvmPrims);
