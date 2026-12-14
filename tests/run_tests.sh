@@ -35007,6 +35007,22 @@ check_defer_drop_neg "drop_builtin_int" "cannot implement \`Drop\` for built-in"
 def main(): Void = ()'
 check_defer_drop_neg "drop_blanket_tyvar" "cannot implement \`Drop\` for non-nominal" 'instance Drop a { def drop(_) = () }
 def main(): Void = ()'
+# Non-regular polymorphic recursive Drop growth must be rejected with `Drop error`
+cat > "$T124_DIR/neg_nonreg_growth.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+data T { x: Int }
+instance Drop T { def drop(_) = () }
+data Grow a { Leaf(a), More(Grow (Option a)) }
+def main(): Void = { let _g: Grow T = Leaf(T { x: 1 }); () }
+EOF
+set +e
+growth_out="$("$SIDRA_BIN" --no-project --no-cache -e -o "$T124_DIR/neg_nonreg_growth.ll" "$T124_DIR/neg_nonreg_growth.sdr" 2>&1)"
+growth_rc=$?
+set -e
+if [ "$growth_rc" -eq 0 ] || ! printf '%s\n' "$growth_out" | grep -qF "Drop error"; then
+    echo "FAIL [defer_drop_neg_nonreg_growth]: expected Drop error, rc=$growth_rc out=$growth_out" >&2
+    exit 1
+fi
 # Formatter preserves `defer` cleanly
 "$SIDRA_BIN" fmt --stdout tests/defer_drop_test.sdr > "$T124_DIR/formatted.sdr"
 "$SIDRA_BIN" check --no-cache --no-project "$T124_DIR/formatted.sdr" >/dev/null
