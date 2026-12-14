@@ -2171,4 +2171,146 @@ def main(): Void = {
 EOF
 assert_fmt_invariant "r10_achheader_both_exact" "$TMP_DIR/r10_achheader_both_exact.sdr" "ok"
 
+# ---------------------------------------------------------------------------
+# 17. Round 11 regressions: P1-1 soundness/91g/mono/badfield, P1-2 AchHeader
+#     precedence & short-circuit, P1-3 dual-exact nested O(N) hoisting,
+#     P2 un-defaulted Int32/Float32 local disambiguation
+# ---------------------------------------------------------------------------
+# 17a. P1-1: Pre-inferred failures & non-fn values must not bypass formal env / 91g
+cat > "$TMP_DIR/r11_badfield.sdr" << 'EOF'
+data Box : Eq { value: Int }
+data Rec { flag: Bool }
+data Rec2 { flag: Int }
+def test(n: Int, x: Box, value: Int): Bool = {
+    let y: Bool = read(42);
+    if (true) -n == 0 && x == Box { value } else false
+}
+def regular(): Bool = read(Rec { flag: true })
+def read(r) = r.flag
+def main(): Void = { let _ = test(0, Box { value: 1 }, 1); () }
+EOF
+assert_diag "r11_badfield" "$TMP_DIR/r11_badfield.sdr" "error[type]:" "expected \`Int\`"
+
+cat > "$TMP_DIR/r11_mono.sdr" << 'EOF'
+data Box : Eq { value: Int }
+def store = Nil
+def pin(): List Int = store
+def test(n: Int, x: Box, value: Int): Bool = {
+    let xs: List Bool = store;
+    if (true) -n == 0 && x == Box { value } else false
+}
+def main(): Void = ()
+EOF
+assert_diag "r11_mono" "$TMP_DIR/r11_mono.sdr" "error[type]:" "expected \`Bool\`"
+
+cat > "$TMP_DIR/r11_t91g.sdr" << 'EOF'
+data Box : Eq { value: Int }
+def early(): Bool = {
+    let value = 1;
+    let _ = if (true) -1 == 0 && Box { value: 1 } == Box { value } else false;
+    let _ = later(1);
+    later(true)
+}
+def later(x: a): a = x
+def main(): Void = printLn(if (early()) "yes" else "no")
+EOF
+assert_diag "r11_t91g" "$TMP_DIR/r11_t91g.sdr" "error[type]:" "expected \`Int\`"
+
+cat > "$TMP_DIR/r11_chain.sdr" << 'EOF'
+data Box : Eq { value: Int }
+def early(): Int = {
+    let value = 1;
+    let _ = if (true) -1 == 0 && Box { value: 1 } == Box { value } else false;
+    later(1)
+}
+def later(x: a): a = x
+def evenLater(): Bool = later(true)
+def main(): Void = printLn(if (evenLater() && early() == 1) "ok" else "bad")
+EOF
+assert_diag "r11_chain" "$TMP_DIR/r11_chain.sdr" "error[type]:" "expected \`Int\`"
+
+# 17b. P1-2: AchHeader preserves operator precedence & && short-circuiting
+cat > "$TMP_DIR/r11_assoc_shortcircuit.sdr" << 'EOF'
+data Box { value: Int }
+data Tag { Ready, Done }
+data Flag { tick: Int }
+def (===)(a: t, b: u): Bool = { printLn("called"); false }
+def tSingle(value: Int, tick: Void): Void = if false && 0 === Box { value } === Ready { tick }
+def tDual(value: Int, tick: Void): Void = if false && 0 === Box { value } === Flag { tick }
+def main(): Void = {
+    tSingle(1, ());
+    tDual(1, ());
+    printLn("end")
+}
+EOF
+assert_fmt_invariant "r11_assoc_shortcircuit" "$TMP_DIR/r11_assoc_shortcircuit.sdr" "end"
+
+cat > "$TMP_DIR/r11_plainchain.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+def (===)(a: Box, b: Int -> Flag): Bool = false
+def test(value: Int, tick: Void): Void = while false && Box { value } === Flag { tick }
+def main(): Void = { test(1, ()); printLn("ok") }
+EOF
+assert_fmt_invariant "r11_plainchain" "$TMP_DIR/r11_plainchain.sdr" "ok"
+
+# 17c. P1-3: Nested dual-exact AchHeader stays linear O(N) (14 levels < 2.0s)
+"$PYTHON" - "$ABS_SIDRA" "$TMP_DIR" << 'PYEOF'
+import os, subprocess, sys, time
+sidra, tmp = sys.argv[1], sys.argv[2]
+env = dict(os.environ, SIDRA_JOBS="1")
+pre = """data Box { value: Int }
+data Flag { tick: Int }
+def (===)(a: Box, b: Int -> Flag): Bool = false
+def (<+>)(a: Int, b: Int -> Box): Bool = false
+def (<++>)(u: Void, f: Flag): Void = ()
+def (*>)(a: Int, b: Box): Box = b
+def touch(u: Void): Int = 1
+def touchOpt(u: Void): Option Int = Some(1)
+def pass(u: Void): Bool = false
+"""
+for mode in ("early", "late", "chain", "late_try"):
+    expr = "()"
+    for _ in range(14):
+        if mode == "early":
+            expr = f"while touch({expr}) <+> Box {{ value }} <++> Flag {{ tick }}"
+        elif mode == "late":
+            expr = f"while touch({expr}) *> Box {{ value }} === Flag {{ tick }}"
+        elif mode == "chain":
+            expr = f"while pass({expr}) && Box {{ value }} === Flag {{ tick }}"
+        else:
+            expr = f"while touchOpt({expr})? *> Box {{ value }} === Flag {{ tick }}"
+    if mode == "early":
+        sig = "def test(value: Void, tick: Int): Void = " + expr + "\ndef main(): Void = { test((), 1); printLn(\"ok\") }\n"
+    elif mode == "late_try":
+        sig = "def test(value: Int, tick: Void): Option Void = { " + expr + "; Some(()) }\ndef main(): Void = { let _ = test(1, ()); printLn(\"ok\") }\n"
+    else:
+        sig = "def test(value: Int, tick: Void): Void = " + expr + "\ndef main(): Void = { test(1, ()); printLn(\"ok\") }\n"
+    p = os.path.join(tmp, f"r11_nested14_{mode}.sdr")
+    with open(p, "w") as f:
+        f.write(pre + sig)
+    t0 = time.monotonic()
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], env=env, capture_output=True, text=True, timeout=10)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [r11_nested14_{mode}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    if dt > 2.0:
+        sys.stderr.write(f"FAIL [r11_nested14_{mode}]: took {dt:.3f}s (> 2.0s)\n")
+        sys.exit(1)
+    print(f"PASS [r11_nested14_{mode}]: {dt:.3f}s")
+PYEOF
+
+# 17d. P2: Local disambiguation does not prematurely default Int32/Float32 literals
+cat > "$TMP_DIR/r11_num_float32.sdr" << 'EOF'
+data Box { value: Bool }
+def (===)(a: Int, b: t): Bool = true
+def tInt32(n: Int32, value: Bool): Bool =
+    if (0 + 1) - n == 0i32 && 0 === Box { value } else false
+def tFloat32(n: Float32, value: Bool): Bool =
+    if (0.0 + 1.0) - n == 0.0f32 && 0 === Box { value } else false
+def main(): Void = printLn(if (tInt32(1i32, true) && tFloat32(1.0f32, true)) "true" else "false")
+EOF
+assert_fmt_invariant "r11_num_float32" "$TMP_DIR/r11_num_float32.sdr" "true"
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
