@@ -4416,7 +4416,10 @@ data Box { value: Void }
 data Flag { tick: Int }
 data Item { x: Int }
 data ItemBox { x: Box }
+data ItemBoxY { y: Box }
 data Tag { t: Void }
+type CbRet r = Int -> r
+type CbPoly a r = a -> r
 
 def (<#>)(i: Int, f: ((Int -> Void) -> Void) -> a): Bool = false
 def (<##>)(i: Int, f: (List Int) -> t): Bool = false
@@ -4424,8 +4427,17 @@ def (<+>)(b: a, f: Int -> Void): Box = Box(())
 def (<++>)(b: a, f: a -> Void): Box = Box(())
 def (<**>)(f: Int -> Void, g: ((Int -> Void) -> Void) -> a): Bool = false
 def (===)(b: Box, f: Int -> Flag): Bool = false
+def (==?)(b: Void, f: Int -> Flag): Bool = false
 def (<@@>)(f: Int -> Void, g: Int -> Flag): Bool = false
 def (==!)(b: Box, c: Bool): Bool = false
+def (<=>)(b: a, f: Int -> r): Bool = false
+def (<-->)(b: a, f: Int -> Bool): Bool = false
+def (<$$>)(b: a, f: a -> r): Bool = false
+def (<%%>)(b: a, f: CbRet r): Bool = false
+def (<&&>)(b: a, f: CbPoly a r): Bool = false
+def (<^^>)(b: a, f: ((Int, String)) -> r): Bool = false
+def (<~~>)(b: a, f: ((a, String)) -> r): Bool = false
+def (<!!>)(b: a, f: Int -> (a -> r)): Bool = false
 def (<|>)(a: a, b: b): Void = ()
 def id(v: a): a = v
 def makeId(): a -> a = id
@@ -4469,6 +4481,47 @@ def lhsSpineId2(value: Void, tick: Void, t: Void): Void =
 def mixedDiffEdgeOp(u: Int, value: Void, tick: Void, t: Void): Void =
     while 0 <##> u -> Box { value } <+> ({ for x in u { () }; id(x -> while 0 <#> z -> Item { x } <|> Tag { t }) }) === Flag { tick }
 
+// Round 22 P1: terminal unparenthesized lambda with polymorphic return `Int -> r`
+// and left-operand-dependent input `a -> r` (plus alias, destructuring, curried, let, shadowing)
+def termGrouped(value: Void, tick: Void, t: Void): Void =
+    while (0 <#> u -> Box { value } <=> x -> (while 0 <#> z -> Item { x } <|> Tag { t }) ==? Flag) { tick }
+
+def termAnnotated(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <=> (x: Int) -> (while 0 <#> z -> Item { x } <|> Tag { t }) ==? Flag { tick }
+
+def termConcrete(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <--> x -> (while 0 <#> z -> Item { x } <|> Tag { t }) ==? Flag { tick }
+
+def termShorthand(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <=> x -> (while 0 <#> z -> Item { x } <|> Tag { t }) ==? Flag { tick }
+
+def termPolyInput(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <$$> x -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+
+def termAliasRet(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <%%> x -> (while 0 <#> z -> Item { x } <|> Tag { t }) ==? Flag { tick }
+
+def termAliasPoly(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <&&> x -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+
+def termDestrConcrete(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <^^> ((x, _)) -> (while 0 <#> z -> Item { x } <|> Tag { t }) ==? Flag { tick }
+
+def termDestrPoly(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <~~> ((x, _)) -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+
+def termCurriedMixed(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <!!> k -> x -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+
+def termLetPoly(value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <$$> x -> ({ let y = x; while 0 <#> z -> ItemBoxY { y } <|> Tag { t } }) ==? Flag { tick }
+
+def termShadowPoly(x: String, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <$$> x -> (while 0 <#> z -> ItemBox { x } <|> Tag { t }) ==? Flag { tick }
+
+def termShadowConcrete(x: String, value: Void, tick: Void, t: Void): Void =
+    while 0 <#> u -> Box { value } <=> x -> (while 0 <#> z -> Item { x } <|> Tag { t }) ==? Flag { tick }
+
 def main(): Void = {
     grouped((), (), ());
     annotated((), (), ());
@@ -4483,6 +4536,19 @@ def main(): Void = {
     lhsSpineId((), (), ());
     lhsSpineId2((), (), ());
     mixedDiffEdgeOp(0, (), (), ());
+    termGrouped((), (), ());
+    termAnnotated((), (), ());
+    termConcrete((), (), ());
+    termShorthand((), (), ());
+    termPolyInput((), (), ());
+    termAliasRet((), (), ());
+    termAliasPoly((), (), ());
+    termDestrConcrete((), (), ());
+    termDestrPoly((), (), ());
+    termCurriedMixed((), (), ());
+    termLetPoly((), (), ());
+    termShadowPoly("s", (), (), ());
+    termShadowConcrete("s", (), (), ());
     printLn("r21_p1_1_ok")
 }
 EOF
@@ -4543,6 +4609,9 @@ def gen_poly_callee(depth, mode):
         elif mode == "op_direct_poly":
             inner = f"while 0 <#> u -> Box {{ value }} <++> (makeId()(u -> {inner})) === Flag {{ tick }}"
             continue
+        elif mode == "term_poly_ret":
+            inner = f"while 0 <#> u -> Box {{ value }} <**> x -> ({{ useInt(x); {inner} }}) ==? Flag {{ tick }}"
+            continue
         inner = f"while 0 <#> u -> Box {{ value }} <+> ({body}) === Flag {{ tick }}"
     return f"""data Box {{ value: Void }}
 data Flag {{ tick: Int }}
@@ -4554,7 +4623,10 @@ type MakeIdTy a = a -> a
 def (<#>)(i: Int, f: (List Int) -> t): Bool = false
 def (<+>)(b: t, v: Void): Box = Box(())
 def (<++>)(b: t, f: Int -> b2): Box = Box(())
+def (<**>)(b: t, f: Int -> b2): Bool = false
 def (===)(b: Box, f: Int -> Flag): Bool = false
+def (==?)(b: Void, f: Int -> Flag): Bool = false
+def useInt(n: Int): Void = ()
 def id(v: a): a = v
 def makeId(): a -> a = id
 def makeIdAlias(): MakeIdTy a = id
@@ -4574,7 +4646,7 @@ summary = []
 for mode in [
     "make_id_lr", "make_id_rl", "iife_lr", "iife_rl", "iife_eta",
     "alias_lr", "alias_rl", "make_id2", "field_callee", "if_callee",
-    "let_make_id", "make_wrap", "op_direct_poly"
+    "let_make_id", "make_wrap", "op_direct_poly", "term_poly_ret"
 ]:
     c4, _ = check_counts(f"r21_{mode}_4", gen_poly_callee(4, mode), 4)
     c14, dt14 = check_counts(f"r21_{mode}_14", gen_poly_callee(14, mode), 14)
