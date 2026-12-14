@@ -37,8 +37,10 @@ TSAN_FLAGS="-fsanitize=thread -fno-sanitize-recover=all"
 
 echo "[1/5] Building runtime with ASan + UBSan..."
 "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$TMP_DIR/rt_runtime.ll"
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/conc.sdr -o "$TMP_DIR/rt_conc.ll"
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/gc_verify.sdr -o "$TMP_DIR/rt_gc_verify.ll"
 "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/sys_fs.sdr -o "$TMP_DIR/rt_sys_fs.ll"
-for mod in runtime sys_fs; do
+for mod in runtime conc gc_verify sys_fs; do
     sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/rt_${mod}.ll" \
         > "$TMP_DIR/rt_${mod}_asan.ll"
     "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_asan.ll" -o "$TMP_DIR/asan_${mod}.o"
@@ -63,7 +65,7 @@ echo "PASS [asan_pal_zero_tls_switch]: ASan sdr_fiber_switch / sdr_fiber_entry_c
 ar rcs "$TMP_DIR/libsidra_rt_asan.a" "$TMP_DIR"/asan_*.o
 
 echo "[2/5] Building runtime with TSan..."
-for mod in runtime sys_fs; do
+for mod in runtime conc gc_verify sys_fs; do
     sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/rt_${mod}.ll" \
         > "$TMP_DIR/rt_${mod}_tsan.ll"
     "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_tsan.ll" -o "$TMP_DIR/tsan_${mod}.o"
@@ -353,8 +355,8 @@ def main(): Void = {
 }
 EOF
 
-"$SIDRA_BIN" -e -o "$TMP_DIR/san_heap_stress.ll" "$TMP_DIR/san_heap_stress.sdr"
-"$SIDRA_BIN" -e -o "$TMP_DIR/san_conc_stress.ll" "$TMP_DIR/san_conc_stress.sdr"
+"$SIDRA_BIN" --gc-verify -e -o "$TMP_DIR/san_heap_stress.ll" "$TMP_DIR/san_heap_stress.sdr"
+"$SIDRA_BIN" --gc-verify -e -o "$TMP_DIR/san_conc_stress.ll" "$TMP_DIR/san_conc_stress.sdr"
 
 echo "[3/5] Compiling & running ASan + UBSan stress suite (heap + FFI + concurrency + WB verifier)..."
 sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_heap_stress.ll" \
@@ -417,7 +419,7 @@ for program in scope_alloc pointer_array_scope warm33 owned_container container_
         scope_region) expected=SCOPE_REGION_OK ;;
         scanned_region) expected=SCANNED_REGION_OK ;;
     esac
-    "$SIDRA_BIN" -e -o "$TMP_DIR/$program.ll" "tests/$program.sdr"
+    "$SIDRA_BIN" --gc-verify -e -o "$TMP_DIR/$program.ll" "tests/$program.sdr"
     for sanitizer in asan tsan; do
         if [ "$sanitizer" = asan ]; then
             attribute=sanitize_address
@@ -769,7 +771,7 @@ def main(): Void = {
     printLn("SAN_CONC_ELASTIC_OK")
 }
 EOF
-"$SIDRA_BIN" -e -O1 -o "$TMP_DIR/san_conc_elastic.ll" "$TMP_DIR/san_conc_elastic.sdr"
+"$SIDRA_BIN" --gc-verify -e -O1 -o "$TMP_DIR/san_conc_elastic.ll" "$TMP_DIR/san_conc_elastic.sdr"
 sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/" "$TMP_DIR/san_conc_elastic.ll" \
     > "$TMP_DIR/san_conc_elastic_asan.ll"
 sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_conc_elastic.ll" \
@@ -798,7 +800,7 @@ fi
 echo "PASS [tsan_conc_elastic]: $OUT_EL_TSAN (TSan elastic pool + idle detach + callback STW)"
 
 # Workload E: `sys.poll` + non-blocking `sys.net` + `Waker` + STW GC + 64-conn Edge Echo Reactor under ASan+UBSan & TSan
-"$SIDRA_BIN" --contracts=check -e -O1 -o "$TMP_DIR/san_sys_poll.ll" "tests/sys_poll_test.sdr"
+"$SIDRA_BIN" --gc-verify --contracts=check -e -O1 -o "$TMP_DIR/san_sys_poll.ll" "tests/sys_poll_test.sdr"
 sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/" "$TMP_DIR/san_sys_poll.ll" \
     > "$TMP_DIR/san_sys_poll_asan.ll"
 sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_sys_poll.ll" \
@@ -827,7 +829,7 @@ fi
 echo "PASS [tsan_sys_poll]: $OUT_POLL_TSAN (TSan sys.poll + non-blocking sys.net + Waker + STW GC + Echo Reactor)"
 
 # Workload F: M:N Stackful Fiber Runtime + Work-Stealing + Timers + Sync + Uncolored Netpoller TCP Echo + Evacuating STW GC under ASan+UBSan & TSan
-"$SIDRA_BIN" --contracts=check -e -O1 -o "$TMP_DIR/san_fiber_runtime.ll" "tests/fiber_runtime_test.sdr"
+"$SIDRA_BIN" --gc-verify --contracts=check -e -O1 -o "$TMP_DIR/san_fiber_runtime.ll" "tests/fiber_runtime_test.sdr"
 sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/" "$TMP_DIR/san_fiber_runtime.ll" \
     > "$TMP_DIR/san_fiber_runtime_asan.ll"
 sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_fiber_runtime.ll" \
@@ -856,7 +858,7 @@ fi
 echo "PASS [tsan_fiber_runtime]: $OUT_FIBER_TSAN (TSan M:N Fiber runtime + Work-Stealing + Netpoller + Evacuating STW GC)"
 
 # Workload G: Fiber Phase 2 (UDP Netpoller + Subprocess Pipe Netpoller + Async DNS Offload + CancelToken/fiberScope + Evacuating STW GC) under ASan+UBSan & TSan
-"$SIDRA_BIN" --contracts=check -e -O1 -o "$TMP_DIR/san_fiber_phase2.ll" "tests/fiber_phase2_test.sdr"
+"$SIDRA_BIN" --gc-verify --contracts=check -e -O1 -o "$TMP_DIR/san_fiber_phase2.ll" "tests/fiber_phase2_test.sdr"
 sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/" "$TMP_DIR/san_fiber_phase2.ll" \
     > "$TMP_DIR/san_fiber_phase2_asan.ll"
 sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_fiber_phase2.ll" \

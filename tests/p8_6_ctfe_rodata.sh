@@ -125,7 +125,7 @@ def main(): Void = {
 EOF
 
 CTFE_STATS_LOG="$TMP_DIR/pos_stats.log"
-SIDRA_CTFE_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/pos.sdr" -o "$TMP_DIR/pos.ll" 2> "$CTFE_STATS_LOG"
+SIDRA_CTFE_STATS=1 "$ABS_SIDRA_BIN" -O2 --gc-verify --no-cache -e "$TMP_DIR/pos.sdr" -o "$TMP_DIR/pos.ll" 2> "$CTFE_STATS_LOG"
 verify_ir "$TMP_DIR/pos.ll"
 
 "$PYTHON" - "$TMP_DIR/pos.ll" "$CTFE_STATS_LOG" << 'PYEOF'
@@ -552,7 +552,7 @@ EOF
 sed 's/gI2NegFix/gI32Neg/' "$TMP_DIR/tiny_rodata.sdr" > "$TMP_DIR/tiny_rodata_fixed.sdr"
 mv "$TMP_DIR/tiny_rodata_fixed.sdr" "$TMP_DIR/tiny_rodata.sdr"
 
-"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/tiny_rodata.sdr" -o "$TMP_DIR/tiny_rodata.ll"
+"$ABS_SIDRA_BIN" -O2 --gc-verify --no-cache -e "$TMP_DIR/tiny_rodata.sdr" -o "$TMP_DIR/tiny_rodata.ll"
 verify_ir "$TMP_DIR/tiny_rodata.ll"
 
 "$PYTHON" - "$TMP_DIR/tiny_rodata.ll" "$OPT_BIN" << 'PYEOF'
@@ -645,8 +645,10 @@ then
     ASAN_CC_FLAGS="$HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-address-use-after-return=never -fno-sanitize-recover=all"
     ASAN_RT_CFLAGS="$ASAN_CC_FLAGS -Iruntime/include"
     "$ABS_SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$TMP_DIR/p86_rt_runtime.ll"
+    "$ABS_SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/conc.sdr -o "$TMP_DIR/p86_rt_conc.ll"
+    "$ABS_SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/gc_verify.sdr -o "$TMP_DIR/p86_rt_gc_verify.ll"
     "$ABS_SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/sys_fs.sdr -o "$TMP_DIR/p86_rt_sys_fs.ll"
-    for rmod in runtime sys_fs; do
+    for rmod in runtime conc gc_verify sys_fs; do
         sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/p86_rt_${rmod}.ll" > "$TMP_DIR/p86_rt_${rmod}_asan.ll"
         "$CC" $ASAN_CC_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/p86_rt_${rmod}_asan.ll" -o "$TMP_DIR/p86_asan_${rmod}.o"
     done

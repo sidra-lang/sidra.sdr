@@ -90,6 +90,7 @@ size_t gc_minor_collection_count(void);
 size_t gc_major_collection_count(void);
 size_t gc_heap_live_bytes(void);
 size_t gc_wb_verify_count(void);
+void gc_verify_register_hooks(void);
 size_t gc_inc_mark_slice_count(void);
 void gc_enable_conc_mark(void);
 size_t gc_conc_mark_cycle_count(void);
