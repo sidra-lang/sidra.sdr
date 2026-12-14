@@ -2029,7 +2029,7 @@ use std.str.intToStr
 
 extern noalloc "vec_axpy_f32" def c_axpy(w: ScopedPtr, x: ScopedPtr, out: ScopedPtr, n: Int): Void
 
-def runAxpy(): Int = {
+pub def runAxpy(): Int = {
     let w = foreignPtrAlloc(intToI64(16));
     let out = foreignPtrAlloc(intToI64(16));
     withForeignPtr(w, (pw) -> {
@@ -34499,7 +34499,7 @@ if ! printf '%s\n' "$T122_DOC" | grep -q "pub opaque data Poller"; then
     exit 1
 fi
 "$SIDRA_BIN" --contracts=check --gc-verify --runtime "$SIDRA_RUNTIME" -O2 tests/sys_poll_test.sdr -o "$T122_DIR/sys_poll_test$EXE_EXT"
-"$SIDRA_BIN" --no-project -O2 -e tests/sys_poll_test.sdr -o "$T122_DIR/sys_poll_test.ll"
+"$SIDRA_BIN" --no-project -O2 -c -e tests/sys_poll_test.sdr -o "$T122_DIR/sys_poll_test.ll"
 cat > "$T122_DIR/with_foreign_escape_neg.sdr" << 'EOF'
 use sys.ffi.{foreignAlloc, withForeign}
 use std.str.intToStr
@@ -35579,6 +35579,197 @@ if has_node:
 PYEOF
 
 echo "PASS [binary_size_opt]: runtime decoupling, native dead-strip/--strip/@llvm.used, --no-main/owns_main boot, early GC verify, script cache keys, WasmGC fixed-point dedup & glue closure, and JS DCE verified"
+PASS=$((PASS + 1))
+
+# 126. Compiler Core Optimizations: Entry-Block `withStack` Alloca + `llvm.lifetime`, Colliding `cell` Binder Promotion,
+#      Zero-Alloc `withForeign`/`withStack` Lowering, `RawPtr.{fillBytes,zeroBytes}` (`llvm.memset`), & Cross-Module SROA
+T124_DIR="$TMP_DIR/t124_compiler_opt"
+mkdir -p "$T124_DIR"
+"$SIDRA_BIN" check --no-cache tests/compiler_opt_stack_cls_ffi.sdr > "$T124_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T124_DIR/check.out"; then
+    echo "FAIL [t124_check]: unexpected warnings: $(cat "$T124_DIR/check.out")" >&2
+    exit 1
+fi
+# Negative check: internal __ptrFillBytes / __scopedPtrFillBytes must be rejected in user code
+cat > "$T124_DIR/neg_internal_fill.sdr" << 'EOF'
+use sys.ffi.allocBytes
+def main(): Void = { let p = allocBytes(8); __ptrFillBytes(p, 0, 0, 8) }
+EOF
+set +e
+T124_NEG_OUT="$("$SIDRA_BIN" check --no-cache "$T124_DIR/neg_internal_fill.sdr" 2>&1)"
+T124_NEG_RC=$?
+set -e
+if [ "$T124_NEG_RC" -eq 0 ] || ! printf '%s\n' "$T124_NEG_OUT" | grep -q "sys.ffi.fillBytes"; then
+    echo "FAIL [t124_neg_internal_fill]: expected __ptrFillBytes to be rejected with sys.ffi.fillBytes hint, rc=$T124_NEG_RC out=$T124_NEG_OUT" >&2
+    exit 1
+fi
+# 124a. -O0 1M-iteration loop stack safety + -O2 GC-evac run
+"$SIDRA_BIN" -O0 --contracts=check --runtime "$SIDRA_RUNTIME" tests/compiler_opt_stack_cls_ffi.sdr -o "$T124_DIR/t124_o0$EXE_EXT"
+assert_eq "t124_o0_1m_stack" "1600|700|5500000|585|15|396|112|42|90|FILL_OK" "$("$T124_DIR/t124_o0$EXE_EXT")"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/compiler_opt_stack_cls_ffi.sdr -o "$T124_DIR/t124_o2$EXE_EXT"
+assert_eq "t124_o2_gc_evac" "1600|700|5500000|585|15|396|112|42|90|FILL_OK" "$(SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_HEAP_WORDS=4096 "$T124_DIR/t124_o2$EXE_EXT")"
+# 124b. LLVM IR assertions (-O2)
+"$SIDRA_BIN" -O2 -e tests/compiler_opt_stack_cls_ffi.sdr -o "$T124_DIR/t124_o2.ll"
+"$PYTHON" - "$T124_DIR/t124_o2.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+def get_fn(name):
+    m = re.search(rf'^define [^\n]*@{re.escape(name)}\(.*?\n\}}', ir, re.M | re.S)
+    assert m, f"missing function {name}"
+    return m.group(0)
+
+f = get_fn("constWithStackLoop")
+assert "alloca [64 x i8], align 16" in f, f"expected hoisted entry alloca in constWithStackLoop:\n{f}"
+assert "@llvm.lifetime.start.p0(i64 64," in f and "@llvm.lifetime.end.p0(i64 64," in f, f"missing lifetime intrinsics:\n{f}"
+assert "stacksave" not in f and "tlab_alloc" not in f, f"unexpected stacksave/tlab_alloc in constWithStackLoop:\n{f}"
+cur_blk = None
+for l in f.splitlines():
+    if re.match(r'^[A-Za-z0-9_.$]+:$', l.strip()):
+        cur_blk = l.strip()[:-1]
+    if " = alloca " in l:
+        assert cur_blk == "entry", f"non-entry alloca in constWithStackLoop [{cur_blk}]: {l}"
+
+f = get_fn("collidingCellLoops")
+assert "tlab_alloc" not in f and "gc_alloc" not in f, f"colliding local cells fell back to heap:\n{f}"
+
+f = get_fn("makeEscapingCell")
+assert "tlab_alloc" in f or "gc_alloc" in f, f"escaping cell must stay heap-allocated:\n{f}"
+
+f = get_fn("nestedWithForeignAdd")
+assert "tlab_alloc" not in f and "gc_alloc" not in f, f"nested withForeign heap-allocated closure:\n{f}"
+assert not re.search(r'call .* %r\d+\(', f), f"nested withForeign kept indirect call:\n{f}"
+assert "asm sideeffect" in f, f"missing ForeignPtr keep-alive barrier:\n{f}"
+
+f = get_fn("callDynamicForeign")
+assert "tlab_alloc" not in f and "gc_alloc" not in f, f"dynamic withForeign caller closure escaped to heap:\n{f}"
+
+f = get_fn("makeEscapingClosure")
+assert "tlab_alloc" in f or "gc_alloc" in f, f"escaping closure must stay heap-allocated:\n{f}"
+
+f = get_fn("innerLoopLocalClosures")
+assert "tlab_alloc" not in f and "gc_alloc" not in f, f"inner-loop local closures heap-allocated:\n{f}"
+
+f = get_fn("testFillAndZeroPrimitives")
+assert "@llvm.memset.p0.i64(" in f, f"expected llvm.memset in testFillAndZeroPrimitives:\n{f}"
+assert "__inst_sys$ffi$RawPtr_ScopedPtr_" not in ir, "expected RawPtr ScopedPtr methods to inline cleanly"
+
+f = get_fn("std.bytes.bytesZeroed")
+assert "@llvm.memset.p0.i64(" in f, f"expected llvm.memset in std.bytes.bytesZeroed:\n{f}"
+PYEOF
+# 124c. Multi-module cross-CGU inlining + Result/withForeign SROA verification
+T124_PROJ="$T124_DIR/cross_mod"
+mkdir -p "$T124_PROJ/src"
+cat > "$T124_PROJ/sidra.toml" << 'EOF'
+name = "t124_cross_mod"
+version = "0.1.0"
+EOF
+cat > "$T124_PROJ/src/slice_mod.sdr" << 'EOF'
+use std.result.{Result, Ok, Err}
+use sys.ffi.{withForeign, readF64Le, writeF64Le, zeroBytes}
+
+pub data MutSlice {
+    fp: ForeignPtr,
+    len: Int,
+}
+
+pub def sliceGet(s: MutSlice, i: Int): Result Float String =
+    if (i < 0 || i >= s.len) Err("oob")
+    else Ok(withForeign(s.fp, p -> readF64Le(p, i * 8)))
+
+pub def sliceSet(s: MutSlice, i: Int, v: Float): Result Void String =
+    if (i < 0 || i >= s.len) Err("oob")
+    else Ok(withForeign(s.fp, p -> writeF64Le(p, i * 8, v)))
+
+pub def panelGet(s: MutSlice, i: Int): Float =
+    match sliceGet(s, i) {
+        Ok(v) -> v,
+        Err(_) -> 0.0,
+    }
+
+pub def sliceZero(s: MutSlice): Void =
+    withForeign(s.fp, p -> zeroBytes(p, 0, s.len * 8))
+EOF
+cat > "$T124_PROJ/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use sys.ffi.foreignAlloc
+use slice_mod.{MutSlice, sliceSet, panelGet, sliceZero}
+
+pub def sumPanel(s: MutSlice, n: Int): Float = {
+    let acc = cell 0.0;
+    let i = cell 0;
+    while (@i < n) {
+        let k = @i;
+        acc <- @acc + panelGet(s, k);
+        i <- k + 1
+    };
+    @acc
+}
+
+def main(): Void = {
+    let n = 64;
+    let s = MutSlice { fp: foreignAlloc(n * 8), len: n };
+    sliceZero(s);
+    let i = cell 0;
+    while (@i < n) {
+        let k = @i;
+        let _ = sliceSet(s, k, intToFloat(k));
+        i <- k + 1
+    };
+    printLn(intToStr(floatToInt(sumPanel(s, n))))
+}
+EOF
+ABS_SIDRA_124="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_124="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+(cd "$T124_PROJ" && "$ABS_SIDRA_124" build --runtime "$ABS_RT_124" -O2 --no-cache >/dev/null)
+assert_eq "t124_cross_mod_run" "2016" "$("$T124_PROJ/build/t124_cross_mod$EXE_EXT")"
+(cd "$T124_PROJ" && "$ABS_SIDRA_124" build -e -O2 -o "$T124_DIR/cross_mod.ll")
+"$PYTHON" - "$T124_DIR/cross_mod.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'^define [^\n]*@sumPanel\(.*?\n\}', ir, re.M | re.S)
+assert m, "missing sumPanel"
+body = m.group(0)
+assert "@slice_mod.panelGet" not in body and "@slice_mod.sliceGet" not in body, f"cross-module wrapper not inlined:\n{body}"
+assert "tlab_alloc" not in body and "switch " not in body, f"unexpected allocation or Result switch in sumPanel:\n{body}"
+assert "gc_safepoint_slow" not in body, f"unexpected safepoint poll in leaf loop sumPanel:\n{body}"
+assert "load double" in body, f"expected inline load double in sumPanel:\n{body}"
+PYEOF
+# 124d. Core interpreter + JS + WasmGC parity for fillBytes/zeroBytes & lowered scoped callbacks
+assert_eq "t124_interp_fill" "171171" "$("$SIDRA_BIN" eval 'use sys.ffi.{allocBytes, fillBytes, zeroBytes, byteAt}; let p = allocBytes(8); fillBytes(p, 0, 0xAB, 8); zeroBytes(p, 2, 3); byteAt(p, 1) * 1000 + byteAt(p, 2) * 100 + byteAt(p, 5)')"
+if command -v node >/dev/null 2>&1; then
+    cat > "$T124_DIR/portable_fill.sdr" << 'EOF'
+use std.bytes.{bytesZeroed, bytesLen, bytesGet, bytesSet}
+use sys.ffi.{allocBytes, foreignAlloc, withForeign, withStack, byteAt, writeI64Le, readI64Le, fillBytes, zeroBytes}
+def main(): Void = {
+    let p = allocBytes(16);
+    fillBytes(p, 0, 0x55, 16);
+    fillBytes(p, 4, 0x1AB, 6);
+    zeroBytes(p, 6, 2);
+    let ok1 = byteAt(p, 3) == 0x55 && byteAt(p, 4) == 0xAB && byteAt(p, 6) == 0 && byteAt(p, 8) == 0xAB;
+    let fp = foreignAlloc(16);
+    let ok2 = withForeign(fp, (sp: ScopedPtr) -> {
+        fillBytes(sp, 0, 0x22, 16);
+        zeroBytes(sp, 4, 4);
+        writeI64Le(sp, 8, 98765);
+        byteAt(sp, 3) == 0x22 && byteAt(sp, 4) == 0 && readI64Le(sp, 8) == 98765
+    });
+    let ok3 = withStack(16, (sp: ScopedPtr) -> {
+        fillBytes(sp, 0, 0x7E, 16);
+        zeroBytes(sp, 0, 4);
+        byteAt(sp, 0) == 0 && byteAt(sp, 4) == 0x7E
+    });
+    let bz = bytesZeroed(32);
+    bytesSet(bz, 10, 99);
+    let ok4 = bytesLen(bz) == 32 && bytesGet(bz, 0) == 0 && bytesGet(bz, 10) == 99;
+    printLn(if (ok1 && ok2 && ok3 && ok4) "PORTABLE_OK" else "PORTABLE_FAIL")
+}
+EOF
+    "$SIDRA_BIN" --target js -O2 -o "$T124_DIR/portable_fill.mjs" "$T124_DIR/portable_fill.sdr"
+    assert_eq "t124_js_fill_scoped" "PORTABLE_OK" "$(node "$T124_DIR/portable_fill.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -O2 -o "$T124_DIR/portable_fill_wasm.wasm" "$T124_DIR/portable_fill.sdr"
+    assert_eq "t124_wasmgc_fill_scoped" "PORTABLE_OK" "$(node "$T124_DIR/portable_fill_wasm.mjs")"
+fi
+echo "PASS [compiler_opt_stack_cls_ffi]: -O0 1M stack safety, entry-block withStack + lifetime, colliding cell promotion, zero-alloc withForeign/withStack, RawPtr fillBytes/zeroBytes (llvm.memset), & cross-CGU SROA verified"
 PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 

@@ -566,12 +566,27 @@ assert_eq "p87_adv_gc_stress" "$ADV_O2" "$ADV_STRESS"
 import re, sys
 
 ir = open(sys.argv[1], encoding="utf-8").read()
-for fname in ["rebuildParam", "flipMismatchedVariant", "testSnapCapturedInClosure", "testGuardedMultiVariantCellSet", "testInlineCloneCollisionOnce"]:
+for fname in ["rebuildParam", "flipMismatchedVariant", "testSnapCapturedInClosure", "testGuardedMultiVariantCellSet"]:
     m = re.search(r'(define [^\n]*@"?[^"\s(]*' + fname + r'[^"\s(]*"?\([^\n]*\{.*?\n\})', ir, re.S)
     assert m, f"{fname} not found in IR"
     fn_ir = m.group(1)
     assert "@llvm.launder.invariant.group" not in fn_ir, f"{fname} must NOT reuse in-place:\n{fn_ir}"
     assert re.search(r'call ptr @(?:__sdr_tlab_alloc_|gc_alloc)', fn_ir), f"{fname} must still allocate freshly:\n{fn_ir}"
+
+# In testInlineCloneCollisionOnce, the dead arm (`flag == 0`) may soundly reuse `b` because
+# inlining stamps distinct call-site spans, whereas the live arm (`else`, reading both `b` and `out`)
+# MUST NEVER reuse `b` and MUST still allocate `out` freshly.
+m_col = re.search(r'(define [^\n]*@"?[^"\s(]*testInlineCloneCollisionOnce[^"\s(]*"?\([^\n]*\{.*?\n\})', ir, re.S)
+assert m_col, "testInlineCloneCollisionOnce not found in IR"
+col_ir = m_col.group(1)
+m_br = re.search(r'icmp eq i64 %arg0, 0\s+br i1 %\w+, label %(\S+), label %(\S+)', col_ir)
+assert m_br, f"expected flag == 0 branch in testInlineCloneCollisionOnce:\n{col_ir}"
+live_lbl = m_br.group(2)
+m_live = re.search(r'\n' + re.escape(live_lbl) + r':\n(.*?)(?:\n[A-Za-z0-9_.-]+:|\n\})', col_ir, re.S)
+assert m_live, f"missing live-arm block {live_lbl} in testInlineCloneCollisionOnce:\n{col_ir}"
+live_ir = m_live.group(1)
+assert "@llvm.launder.invariant.group" not in live_ir, f"testInlineCloneCollisionOnce live arm must NOT reuse in-place:\n{live_ir}"
+assert re.search(r'call ptr @(?:__sdr_tlab_alloc_|gc_alloc)', live_ir), f"testInlineCloneCollisionOnce live arm must allocate freshly:\n{live_ir}"
 PYEOF
 echo "PASS [p87_adv_ir]: adversarial functions preserved fresh allocations"
 PASS=$((PASS + 1))
