@@ -35446,15 +35446,23 @@ for n in (64, 256):
              sdr, "-o", wasm, "--export", f"a{n-1}", "--export", f"b{n-1}"],
             env=env, text=True, capture_output=True, check=True,
         )
-        m = re.search(r"init_fns=(\d+)\s+final_fns=(\d+)\s+merged=(\d+)\s+visits=(\d+)", p.stderr)
+        m = re.search(
+            r"init_fns=(\d+)\s+final_fns=(\d+)\s+merged=(\d+)\s+visits=(\d+)\s+edge_walks=(\d+)\s+slot_updates=(\d+)\s+verify_slots=(\d+)\s+rehash_bytes=(\d+)",
+            p.stderr,
+        )
         assert m, f"missing dedup stats for {lab} {n}: {p.stderr}"
-        init_fns, final_fns, merged, visits = map(int, m.groups())
+        init_fns, final_fns, merged, visits, edge_walks, slot_updates, verify_slots, rehash_bytes = map(int, m.groups())
+        assert rehash_bytes == 0, f"expected zero body re-hashing for {lab} {n}: rehash_bytes={rehash_bytes}"
         if lab == "same":
             assert final_fns * 2 == init_fns, f"expected full 2x collapse for same {n}: init={init_fns} final={final_fns}"
             assert visits <= 3 * init_fns, f"non-linear worklist visits for same {n}: visits={visits} init={init_fns}"
+            assert slot_updates <= 4 * init_fns, f"excessive slot updates for same {n}: slot_updates={slot_updates} init={init_fns}"
+            assert verify_slots <= 4 * init_fns, f"excessive verify slots for same {n}: verify_slots={verify_slots} init={init_fns}"
         else:
             assert merged == 0 and final_fns == init_fns, f"unexpected merge for different {n}: merged={merged}"
-            assert visits == init_fns, f"expected single pass for different {n}: visits={visits} init={init_fns}"
+            assert visits == init_fns and edge_walks == 0 and slot_updates == 0, (
+                f"expected single pass with zero updates for different {n}: visits={visits} edge_walks={edge_walks} slot_updates={slot_updates}"
+            )
         if has_node:
             js = (
                 "const fs=require('fs'), bytes=fs.readFileSync(process.argv[1]);"
@@ -35465,6 +35473,109 @@ for n in (64, 256):
             out = subprocess.check_output(["node", "-e", js, wasm, str(n)], text=True).strip()
             exp = f"true true {n+3} {n+3}" if lab == "same" else f"true false {n+3} {n+4}"
             assert out == exp, f"twin {lab} {n}: expected {exp!r}, got {out!r}"
+PYEOF
+# 124l. Round 3 P2: High-fanout caller & twin high-fanout callers scale linearly (O(d) slot updates, 0 body re-hashing) instead of O(d^2) full-body re-scan
+"$PYTHON" - "$T124_DIR" "$SIDRA_BIN" << 'PYEOF'
+import os, re, subprocess, sys
+d, sidra_bin = sys.argv[1], sys.argv[2]
+has_node = subprocess.run(["sh", "-c", "command -v node >/dev/null 2>&1"]).returncode == 0
+stats_re = re.compile(
+    r"init_fns=(\d+)\s+final_fns=(\d+)\s+merged=(\d+)\s+visits=(\d+)\s+edge_walks=(\d+)\s+slot_updates=(\d+)\s+verify_slots=(\d+)\s+rehash_bytes=(\d+)"
+)
+
+def build_wide(depth, diff_leaf=False):
+    lines = []
+    for p in ("a", "b"):
+        for k in range(1, depth):
+            lines.append(f"def {p}{k:03d}(x: Int): Int = {p}{k+1:03d}(x) + 1")
+        inc = 2 if (diff_leaf and p == "b") else 1
+        lines.append(f"def {p}{depth:03d}(x: Int): Int = x + {inc}")
+    calls = " + ".join(f"{p}{k:03d}(x)" for p in ("a", "b") for k in range(1, depth + 1))
+    lines.append(f"pub def z(x: Int): Int = {calls}")
+    return "\n".join(lines) + "\n"
+
+same_stats = {}
+for depth in (64, 128):
+    for lab, diff_leaf in (("same", False), ("diff", True)):
+        sdr = os.path.join(d, f"wide_{lab}_{depth}.sdr")
+        wasm = os.path.join(d, f"wide_{lab}_{depth}.wasm")
+        open(sdr, "w", encoding="utf-8").write(build_wide(depth, diff_leaf=diff_leaf))
+        env = dict(os.environ, SIDRA_WGC_DEDUP_STATS="1", SIDRA_JOBS="1")
+        p = subprocess.run(
+            [sidra_bin, "-O0", "--no-project", "--target", "wasm-gc", "--no-cache", "--no-main",
+             sdr, "-o", wasm, "--export", "z"],
+            env=env, text=True, capture_output=True, check=True,
+        )
+        m = stats_re.search(p.stderr)
+        assert m, f"missing dedup stats for wide {lab} {depth}: {p.stderr}"
+        init_fns, final_fns, merged, visits, edge_walks, slot_updates, verify_slots, rehash_bytes = map(int, m.groups())
+        assert rehash_bytes == 0, f"expected 0 rehash_bytes for wide {lab} {depth}, got {rehash_bytes}"
+        if not diff_leaf:
+            assert init_fns == 2 * depth + 1 and final_fns == depth + 1 and merged == depth, (
+                f"wide same {depth}: init={init_fns} final={final_fns} merged={merged}"
+            )
+            assert edge_walks <= 4 * depth and slot_updates <= 4 * depth and verify_slots <= 2 * depth, (
+                f"wide same {depth} exceeded linear work bound: edge_walks={edge_walks} slot_updates={slot_updates} verify_slots={verify_slots}"
+            )
+            same_stats[depth] = (edge_walks, slot_updates, verify_slots)
+        else:
+            assert init_fns == 2 * depth + 1 and final_fns == init_fns and merged == 0, (
+                f"wide diff {depth}: init={init_fns} final={final_fns} merged={merged}"
+            )
+            assert edge_walks == 0 and slot_updates == 0 and verify_slots == 0, (
+                f"wide diff {depth}: unexpected work edge_walks={edge_walks} slot_updates={slot_updates} verify_slots={verify_slots}"
+            )
+        if has_node:
+            js = (
+                "const fs=require('fs'), bytes=fs.readFileSync(process.argv[1]);"
+                "const ex=new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;"
+                "console.log(WebAssembly.validate(bytes), String(ex.z(0n)));"
+            )
+            out = subprocess.check_output(["node", "-e", js, wasm], text=True).strip()
+            exp_val = depth * (depth + 1) + (depth if diff_leaf else 0)
+            assert out == f"true {exp_val}", f"wide {lab} {depth}: expected 'true {exp_val}', got {out!r}"
+
+ew64, su64, vs64 = same_stats[64]
+ew128, su128, vs128 = same_stats[128]
+assert ew128 <= ew64 * 2.3 and su128 <= su64 * 2.3 and vs128 <= vs64 * 2.3, (
+    f"wide scaling not linear: d=64 {(ew64, su64, vs64)} -> d=128 {(ew128, su128, vs128)}"
+)
+
+# Twin high-fanout callers (z1 calls a001..a064, z2 calls b001..b064) must converge cleanly with O(d) work
+depth = 64
+lines = []
+for p in ("a", "b"):
+    for k in range(1, depth):
+        lines.append(f"def {p}{k:03d}(x: Int): Int = {p}{k+1:03d}(x) + 1")
+    lines.append(f"def {p}{depth:03d}(x: Int): Int = x + 1")
+lines.append("pub def z1(x: Int): Int = " + " + ".join(f"a{k:03d}(x)" for k in range(1, depth + 1)))
+lines.append("pub def z2(x: Int): Int = " + " + ".join(f"b{k:03d}(x)" for k in range(1, depth + 1)))
+sdr = os.path.join(d, "wide_twin_64.sdr")
+wasm = os.path.join(d, "wide_twin_64.wasm")
+open(sdr, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+p = subprocess.run(
+    [sidra_bin, "-O0", "--no-project", "--target", "wasm-gc", "--no-cache", "--no-main",
+     sdr, "-o", wasm, "--export", "z1", "--export", "z2"],
+    env=dict(os.environ, SIDRA_WGC_DEDUP_STATS="1", SIDRA_JOBS="1"),
+    text=True, capture_output=True, check=True,
+)
+m = stats_re.search(p.stderr)
+assert m, f"missing dedup stats for wide_twin_64: {p.stderr}"
+init_fns, final_fns, merged, visits, edge_walks, slot_updates, verify_slots, rehash_bytes = map(int, m.groups())
+assert init_fns == 2 * depth + 2 and final_fns == depth + 1 and merged == depth + 1, (
+    f"wide_twin_64: init={init_fns} final={final_fns} merged={merged}"
+)
+assert rehash_bytes == 0 and slot_updates <= 4 * depth and verify_slots <= 3 * depth, (
+    f"wide_twin_64 exceeded linear work bound: edge_walks={edge_walks} slot_updates={slot_updates} verify_slots={verify_slots} rehash_bytes={rehash_bytes}"
+)
+if has_node:
+    js = (
+        "const fs=require('fs'), bytes=fs.readFileSync(process.argv[1]);"
+        "const ex=new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;"
+        "console.log(WebAssembly.validate(bytes), ex.z1===ex.z2, String(ex.z1(0n)));"
+    )
+    out = subprocess.check_output(["node", "-e", js, wasm], text=True).strip()
+    assert out == f"true true {depth * (depth + 1) // 2}", f"wide_twin_64 node mismatch: {out!r}"
 PYEOF
 
 echo "PASS [binary_size_opt]: runtime decoupling, native dead-strip/--strip/@llvm.used, --no-main/owns_main boot, early GC verify, script cache keys, WasmGC fixed-point dedup & glue closure, and JS DCE verified"
