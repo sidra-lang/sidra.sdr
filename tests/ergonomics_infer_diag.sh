@@ -1292,7 +1292,7 @@ def fNotNot(flag: Bool, b: Bool, x: Box, value: Int): Bool =
 
 def fRhsBox(flag: Bool, c: Cell Int, x: Box, value: Int): Bool =
     if (flag)
-        -@c == 0 && x == (Box { value }) else false
+        -@c == 0 && x == Box { value } else false
 
 def fUnparenCmp(x: Box, value: Int): Int =
     if Box { value } == x { 1 } else { 0 }
@@ -1308,7 +1308,7 @@ def (<+>)(a: Int, b: Box): Void = {
 }
 def runWhileShort(c: Cell Int, value: Int): Void = {
     while (@gWhileFlag)
-        -@c <+> Box { value: value }
+        -@c <+> Box { value }
 }
 
 def main(): Void = {
@@ -1418,5 +1418,144 @@ def fCondStruct(x: Box, value: Int): Int = if Box { value } == x { 1 } else { 0 
 def main(): Void = printLn(intToStr(fFor(())) + "|" + intToStr(fIf(Ready, ())) + "|" + intToStr(fWhile(Ready, ())) + "|" + intToStr(fCondStruct(Box { value: 5 }, 5)))
 EOF
 assert_fmt_invariant "r6_outer_infix_after_blocks" "$TMP_DIR/r6_outer_infix_after_blocks.sdr" "7|8|9|1"
+
+# =========================================================================
+# 13. Round 7 Regression Guards (Outer Infix with `match`/Shorthand RHS,
+#     Branch-End Single-Field Struct Shorthand, Builtin `-` + Bool LHS,
+#     and Linear-Time Chained Shorthand Lookahead)
+# =========================================================================
+
+cat > "$TMP_DIR/r7_afterfor_match.sdr" << 'EOF'
+def (<+>)(x: Void, y: Int): Int = y
+def test(tick: Void): Int = for _ in Nil { tick } <+> match true { true -> 7, false -> 0 }
+def main(): Void = printLn(if (test(()) == 7) "ok" else "bad")
+EOF
+assert_fmt_invariant "r7_afterfor_match" "$TMP_DIR/r7_afterfor_match.sdr" "ok"
+
+cat > "$TMP_DIR/r7_after_match.sdr" << 'EOF'
+data Tag : Eq { Ready, Done }
+def (<+>)(x: Void, y: Int): Int = y
+def test(t: Tag, tick: Void): Int = if t == Ready { tick } <+> match true { true -> 7, false -> 0 }
+def main(): Void = printLn(if (test(Ready, ()) == 7) "ok" else "bad")
+EOF
+assert_fmt_invariant "r7_after_match" "$TMP_DIR/r7_after_match.sdr" "ok"
+
+cat > "$TMP_DIR/r7_afterloop_match.sdr" << 'EOF'
+data Tag : Eq { Ready, Done }
+def (<+>)(x: Void, y: Int): Int = y
+def test(t: Tag, tick: Void): Int = while t == Ready { tick } <+> match true { true -> 7, false -> 0 }
+def main(): Void = printLn(if (test(Done, ()) == 7) "ok" else "bad")
+EOF
+assert_fmt_invariant "r7_afterloop_match" "$TMP_DIR/r7_afterloop_match.sdr" "ok"
+
+cat > "$TMP_DIR/r7_afterbox.sdr" << 'EOF'
+data Box { value: Int }
+def (<+>)(x: Void, y: Box): Int = y.value
+def test(tick: Void, value: Int): Int = for _ in Nil { tick } <+> Box { value }
+def main(): Void = printLn(if (test((), 7) == 7) "ok" else "bad")
+EOF
+assert_fmt_invariant "r7_afterbox" "$TMP_DIR/r7_afterbox.sdr" "ok"
+
+cat > "$TMP_DIR/r7_afterfor_mparen.sdr" << 'EOF'
+def (<+>)(x: Void, y: Int): Int = y
+def test(tick: Void): Int = for _ in Nil { tick } <+> (match true { true -> 7, false -> 0 })
+def main(): Void = printLn(if (test(()) == 7) "ok" else "bad")
+EOF
+assert_fmt_invariant "r7_afterfor_mparen" "$TMP_DIR/r7_afterfor_mparen.sdr" "ok"
+
+cat > "$TMP_DIR/r7_abox_full.sdr" << 'EOF'
+data Box { value: Int }
+def (<+>)(x: Void, y: Box): Int = y.value
+def test(tick: Void, value: Int): Int = for _ in Nil { tick } <+> Box { value: value }
+def main(): Void = printLn(if (test((), 7) == 7) "ok" else "bad")
+EOF
+assert_fmt_invariant "r7_abox_full" "$TMP_DIR/r7_abox_full.sdr" "ok"
+
+cat > "$TMP_DIR/r7_rhs.sdr" << 'EOF'
+data Box : Eq { value: Int }
+def f(flag: Bool, c: Cell Int, x: Box, value: Int): Bool =
+    if (flag)
+        -@c == 0 && x == Box { value } else false
+def main(): Void = printLn(if (f(true, cell 0, Box { value: 1 }, 1)) "ok" else "bad")
+EOF
+assert_fmt_invariant "r7_rhs" "$TMP_DIR/r7_rhs.sdr" "ok"
+
+cat > "$TMP_DIR/r7_shortwhile.sdr" << 'EOF'
+data Box { value: Int }
+def flag: Cell Bool = cell true
+def (<+>)(a: Int, b: Box): Void = {
+    flag <- false;
+    printLn(if (a == b.value) "ok" else "bad")
+}
+def run(c: Cell Int, value: Int): Void = {
+    while (@flag)
+        -@c <+> Box { value }
+}
+def main(): Void = run(cell 2, -2)
+EOF
+assert_fmt_invariant "r7_shortwhile" "$TMP_DIR/r7_shortwhile.sdr" "ok"
+
+cat > "$TMP_DIR/r7_rhs_paren.sdr" << 'EOF'
+data Box : Eq { value: Int }
+def f(flag: Bool, c: Cell Int, x: Box, value: Int): Bool =
+    if (flag)
+        -@c == 0 && x == (Box { value }) else false
+def main(): Void = printLn(if (f(true, cell 0, Box { value: 1 }, 1)) "ok" else "bad")
+EOF
+assert_fmt_invariant "r7_rhs_paren" "$TMP_DIR/r7_rhs_paren.sdr" "ok"
+
+cat > "$TMP_DIR/r7_whilefull.sdr" << 'EOF'
+data Box { value: Int }
+def flag: Cell Bool = cell true
+def (<+>)(a: Int, b: Box): Void = {
+    flag <- false;
+    printLn(if (a == b.value) "ok" else "bad")
+}
+def run(c: Cell Int, value: Int): Void = {
+    while (@flag)
+        -@c <+> Box { value: value }
+}
+def main(): Void = run(cell 2, -2)
+EOF
+assert_fmt_invariant "r7_whilefull" "$TMP_DIR/r7_whilefull.sdr" "ok"
+
+cat > "$TMP_DIR/r7_extended_edges.sdr" << 'EOF'
+use std.str.intToStr
+data Tag : Eq { Ready, Done }
+data Box : Eq { value: Int }
+data FlagWrap { flag: Bool }
+
+def (<+>)(x: Void, y: Box): Int = y.value
+def (<*>)(x: Void, y: Int): Int = y
+
+def fIfBox(t: Tag, tick: Void, value: Int): Int = if t == Ready { tick } <+> Box { value }
+def fWhileBox(t: Tag, tick: Void, value: Int): Int = while t == Done { tick } <+> Box { value }
+def fForMatchBox(tick: Void, value: Int): Int = for _ in Nil { tick } <*> match Box { value } { Box { value } -> value }
+def fForIf(tick: Void): Int = for _ in Nil { tick } <*> if true { 7 } else { 0 }
+def fMinusBoolField(w: FlagWrap, n: Int, x: Box, value: Int): Bool =
+    if (w.flag)
+        -n == -5 && x == Box { value } else false
+def fParenCallBool(flag: Bool, x: Box, value: Int): Bool =
+    if (flag) (x) == Box { value } else false
+def fMinI32Box(flag: Bool, x: Box, value: Int): Bool =
+    if (flag)
+        -2147483648i32 < 0i32 && x == Box { value } else false
+def fChainBoxes(value: Int): Int =
+    if Box { value } == Box { value } && Box { value } == Box { value } { 1 } else { 0 }
+
+def main(): Void = {
+    let b = Box { value: 7 };
+    let r1 = intToStr(fIfBox(Ready, (), 7));
+    let r2 = intToStr(fWhileBox(Ready, (), 8));
+    let r3 = intToStr(fForMatchBox((), 9));
+    let r4 = intToStr(fForIf(()));
+    let r5 = if (fMinusBoolField(FlagWrap { flag: true }, 5, b, 7)) "1" else "0";
+    let r6 = if (fParenCallBool(true, b, 7)) "1" else "0";
+    let r7 = if (fMinI32Box(true, b, 7)) "1" else "0";
+    let r8 = intToStr(fChainBoxes(7));
+    printLn(r1 + "|" + r2 + "|" + r3 + "|" + r4 + "|" + r5 + "|" + r6 + "|" + r7 + "|" + r8)
+}
+EOF
+assert_fmt_invariant "r7_extended_edges" "$TMP_DIR/r7_extended_edges.sdr" "7|8|9|7|1|1|1|1"
 
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"

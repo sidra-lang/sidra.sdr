@@ -24,6 +24,8 @@ use ast.{
     Expr, ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExMatch, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause, FnContract, hasFnContract,
+    AmbigPostfix, ApfCall, ApfField, ApfTry, AmbigTailItem, AmbigCondHead, AchOp, AchCall, AmbigCondInfo, ExAmbigCond,
+    wrapUnaryPrefixChain,
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl, MethodImpl,
     FunDep,
@@ -61,60 +63,51 @@ type SdrResult a = Result a ParseFail
 
 // Keep source uses on the parsed file, separate from the semantic Type
 // values that can be copied by desugaring, inference and specialization.
+// `headerMode`: 0 = normal, 1 = unparen `if` cond, 2 = `while`/`for` header, 3 = ambig `if (lhs) ...` tail.
 data ParseState {
     nextId: Cell Int,
     typeRefsRev: Cell (List (List String, Span)),
-    noStructInit: Cell Bool,
-    allowElseStruct: Cell Bool,
+    headerMode: Cell Int,
+    shorthandMemo: Cell (List (Int, Bool)),
     forbidTopArrow: Cell Bool,
 }
 
 def newParseState(ids: Cell Int): ParseState =
-    ParseState { nextId: ids, typeRefsRev: cell Nil, noStructInit: cell false, allowElseStruct: cell false, forbidTopArrow: cell false }
+    ParseState {
+        nextId: ids,
+        typeRefsRev: cell Nil,
+        headerMode: cell 0,
+        shorthandMemo: cell Nil,
+        forbidTopArrow: cell false,
+    }
 
-def withParseFlags(state: ParseState, noStruct: Bool, noArrow: Bool, f: () -> SdrResult a): SdrResult a = {
-    let savedNoStruct = @state.noStructInit;
-    let savedAllowElse = @state.allowElseStruct;
+def withHeaderMode(state: ParseState, hm: Int, noArrow: Bool, f: () -> SdrResult a): SdrResult a = {
+    let savedHm = @state.headerMode;
     let savedNoArrow = @state.forbidTopArrow;
-    state.noStructInit <- noStruct;
-    state.allowElseStruct <- false;
+    state.headerMode <- hm;
     state.forbidTopArrow <- noArrow;
     let res = f();
-    state.noStructInit <- savedNoStruct;
-    state.allowElseStruct <- savedAllowElse;
+    state.headerMode <- savedHm;
     state.forbidTopArrow <- savedNoArrow;
     res
 }
 
-def withCondTailFlags(state: ParseState, allowElse: Bool, f: () -> SdrResult a): SdrResult a = {
-    let savedNoStruct = @state.noStructInit;
-    let savedAllowElse = @state.allowElseStruct;
-    let savedNoArrow = @state.forbidTopArrow;
-    state.noStructInit <- true;
-    state.allowElseStruct <- allowElse;
-    state.forbidTopArrow <- false;
-    let res = f();
-    state.noStructInit <- savedNoStruct;
-    state.allowElseStruct <- savedAllowElse;
-    state.forbidTopArrow <- savedNoArrow;
-    res
-}
+def withParseFlags(state: ParseState, noStruct: Bool, noArrow: Bool, f: () -> SdrResult a): SdrResult a =
+    withHeaderMode(state, if (noStruct) 1 else 0, noArrow, f)
 
 // Speculative parses must roll back the recorded uses with the token cursor.
 def backtrackWithState(state: ParseState, parse: (SdrCursor, ParseState) -> SdrResult a): SdrCursor -> SdrResult a =
     backtrack((s: SdrCursor) -> {
         let refs = @state.typeRefsRev;
         let id = @state.nextId;
-        let savedNoStruct = @state.noStructInit;
-        let savedAllowElse = @state.allowElseStruct;
+        let savedHm = @state.headerMode;
         let savedNoArrow = @state.forbidTopArrow;
         match parse(s, state) {
             Ok(v) -> Ok(v),
             Err(e) -> {
                 state.typeRefsRev <- refs;
                 state.nextId <- id;
-                state.noStructInit <- savedNoStruct;
-                state.allowElseStruct <- savedAllowElse;
+                state.headerMode <- savedHm;
                 state.forbidTopArrow <- savedNoArrow;
                 Err(e)
             },
@@ -1272,144 +1265,86 @@ def isStructFieldIdentStart(s: String): Bool =
         (isLowerByte(b0) || b0 == 95) && s != "_"
     }
 
-def isExplicitStructBraceAt(s: SdrCursor, braceOffset: Int): Bool =
-    match (peekNthTok(s, braceOffset + 1), peekNthTok(s, braceOffset + 2)) {
-        (Some(t1), Some(t2)) -> match (t1.kind, t2.kind) {
-            (TkDotDot, _) -> true,
-            (TkIdent(fn0), TkSym(colon)) -> isStructFieldIdentStart(fn0) && colon == ":",
-            (TkIdent(fn0), TkComma) -> isStructFieldIdentStart(fn0),
-            _ -> false,
-        },
-        (Some(t1), None) -> match t1.kind {
-            TkDotDot -> true,
-            _ -> false,
-        },
-        _ -> false,
-    }
+def lookupShorthandMemo(xs: List (Int, Bool), key: Int): Option Bool = match xs {
+    Nil -> None,
+    Cons((k, v), rest) -> if (k == key) Some(v) else lookupShorthandMemo(rest, key),
+}
 
-// Decide purely from the token stream whether a single-field `Upper { lower }`
-// inside a condition/iterable header (`noStructInit == true`) is followed by an
-// expression continuation that reaches a real enclosing header boundary (`{`,
-// `invariant`/`decreases`, or a matching `else` when inside an ambiguous `if` tail).
-// Prevents outer postfix/infix operators after a real loop/if block (e.g.
-// `for _ in Nil { tick } <+> 7`) from hijacking `{ tick }` as a struct literal.
-def exprTailReachesHeaderBoundary(s: SdrCursor, allowElse: Bool): Bool =
-    match peekNthTok(s, 3) {
-        None -> false,
-        Some(t3) -> match t3.kind {
-            TkLBrace -> true,
-            TkIdent(kw) if (kw == "invariant" || kw == "decreases") -> true,
-            _ -> {
-                let startsExprCont = match t3.kind {
-                    TkDot -> true,
-                    TkQuestion -> true,
-                    TkSym(op) -> infixPrecedence(op) > 0 && !(op == "@" && t3.hadNewline),
-                    _ -> false,
-                };
-                if (!startsExprCont) false
-                else {
-                    let k = cell 3;
-                    let depth = cell 0;
-                    let ifDepth = cell 0;
-                    let prevCanEndExpr = cell true;
-                    let prevWasUpper = cell false;
-                    let done = cell false;
-                    let found = cell false;
-                    while (!@done) {
-                        let idx = @k;
-                        match peekNthTok(s, idx) {
-                            None -> done <- true,
-                            Some(tk) -> {
-                                if (@depth > 0) {
-                                    match tk.kind {
-                                        TkLParen -> depth <- @depth + 1,
-                                        TkLBracket -> depth <- @depth + 1,
-                                        TkLBrace -> depth <- @depth + 1,
-                                        TkRParen -> {
-                                            depth <- @depth - 1;
-                                            if (@depth == 0) { prevCanEndExpr <- true; prevWasUpper <- false }
-                                        },
-                                        TkRBracket -> {
-                                            depth <- @depth - 1;
-                                            if (@depth == 0) { prevCanEndExpr <- true; prevWasUpper <- false }
-                                        },
-                                        TkRBrace -> {
-                                            depth <- @depth - 1;
-                                            if (@depth == 0) { prevCanEndExpr <- true; prevWasUpper <- false }
-                                        },
-                                        _ -> (),
-                                    }
-                                } else {
-                                    match tk.kind {
-                                        TkRParen -> done <- true,
-                                        TkRBracket -> done <- true,
-                                        TkRBrace -> done <- true,
-                                        TkSemi -> done <- true,
-                                        TkComma -> done <- true,
-                                        TkEof -> done <- true,
-                                        TkDef -> done <- true,
-                                        TkPub -> done <- true,
-                                        TkData -> done <- true,
-                                        TkType -> done <- true,
-                                        TkUse -> done <- true,
-                                        TkConcept -> done <- true,
-                                        TkInstance -> done <- true,
-                                        TkExtern -> done <- true,
-                                        TkLet -> done <- true,
-                                        TkLParen -> { depth <- 1; prevCanEndExpr <- false; prevWasUpper <- false },
-                                        TkLBracket -> { depth <- 1; prevCanEndExpr <- false; prevWasUpper <- false },
-                                        TkLBrace ->
-                                            if (@prevCanEndExpr && @ifDepth == 0 && !(@prevWasUpper && isExplicitStructBraceAt(s, idx))) {
-                                                found <- true;
-                                                done <- true
-                                            } else {
-                                                depth <- 1;
-                                                prevCanEndExpr <- false;
-                                                prevWasUpper <- false
-                                            },
-                                        TkIf -> { ifDepth <- @ifDepth + 1; prevCanEndExpr <- false; prevWasUpper <- false },
-                                        TkElse ->
-                                            if (@ifDepth > 0) {
-                                                ifDepth <- @ifDepth - 1;
-                                                prevCanEndExpr <- false;
-                                                prevWasUpper <- false
-                                            } else if (allowElse) {
-                                                found <- true;
-                                                done <- true
-                                            } else {
-                                                done <- true
-                                            },
-                                        TkIdent(kw) if (@ifDepth == 0 && @prevCanEndExpr && (kw == "invariant" || kw == "decreases")) -> {
-                                            found <- true;
-                                            done <- true
-                                        },
-                                        TkIdent(nm) -> {
-                                            prevCanEndExpr <- true;
-                                            prevWasUpper <- strLen(nm) > 0 && isUpperByte(strByteAt(nm, 0))
-                                        },
-                                        TkInt(_) -> { prevCanEndExpr <- true; prevWasUpper <- false },
-                                        TkInt32(_) -> { prevCanEndExpr <- true; prevWasUpper <- false },
-                                        TkInt64(_) -> { prevCanEndExpr <- true; prevWasUpper <- false },
-                                        TkFloat(_) -> { prevCanEndExpr <- true; prevWasUpper <- false },
-                                        TkFloat32(_) -> { prevCanEndExpr <- true; prevWasUpper <- false },
-                                        TkStr(_) -> { prevCanEndExpr <- true; prevWasUpper <- false },
-                                        TkChar(_) -> { prevCanEndExpr <- true; prevWasUpper <- false },
-                                        TkTrue -> { prevCanEndExpr <- true; prevWasUpper <- false },
-                                        TkFalse -> { prevCanEndExpr <- true; prevWasUpper <- false },
-                                        TkVoid -> { prevCanEndExpr <- true; prevWasUpper <- false },
-                                        TkQuestion -> { prevCanEndExpr <- true; prevWasUpper <- false },
-                                        _ -> { prevCanEndExpr <- false; prevWasUpper <- false },
-                                    }
-                                };
-                                k <- idx + 1
-                            },
-                        }
-                    };
-                    @found
-                }
+// Decide whether a single-field `Upper { lower }` inside a header (`headerMode != 0`)
+// is followed by a real expression continuation that reaches an unambiguous enclosing
+// header boundary (`{`, `invariant`/`decreases`, or `else` for `HmIfParenTail`).
+// Uses the real expression parser via `peek` (with per-offset memoization) so nested
+// `match`/`if`/`while`/`for` blocks are consumed accurately, and rejects hijacking a
+// trailing ambiguous `Upper { lower }` (e.g. `for _ in Nil { tick } <+> Box { value }`).
+def exprEndsWithBareUpperVar(f: Form): Bool = match f.node {
+    ExVar(nm) ->
+        strLen(nm) > 0
+        && isUpperByte(strByteAt(nm, 0))
+        && (f.pos.end - f.pos.start == strLen(nm)),
+    ExUn(_, inner) -> exprEndsWithBareUpperVar(inner),
+    ExBin(_, _, rhs) -> exprEndsWithBareUpperVar(rhs),
+    ExApply(fnF, args) -> match (fnF.node, args) {
+        (ExVar(fnm), Cons(arg, Nil)) if (fnm == "$gs$cellGet") -> exprEndsWithBareUpperVar(arg),
+        (ExVar(fnm), Cons(_, Cons(rhs, Nil))) if (strLen(fnm) >= 4 && strSlice(fnm, 0, 4) == "$op$") ->
+            exprEndsWithBareUpperVar(rhs),
+        _ -> false,
+    },
+    ExIf(_, t, e) ->
+        if (e.pos.start == t.pos.start && e.pos.end == t.pos.end) exprEndsWithBareUpperVar(t)
+        else exprEndsWithBareUpperVar(e),
+    ExLet(vd, v, b) ->
+        if (strLen(vd.vname) >= 7 && strSlice(vd.vname, 0, 7) == ".iff_l_") exprEndsWithBareUpperVar(b)
+        else if (strLen(vd.vname) >= 7 && strSlice(vd.vname, 0, 7) == ".iff_r_") exprEndsWithBareUpperVar(v)
+        else exprEndsWithBareUpperVar(b),
+    _ -> false,
+}
+
+def probeHeaderBoundary(sc: SdrCursor, state: ParseState, hm: Int): SdrResult Bool = {
+    let _ = bumpTok(sc)?;
+    let _ = bumpTok(sc)?;
+    let _ = bumpTok(sc)?;
+    let dummy = mkForm(emptySpan(), ExStructInit("$spec", Nil));
+    let contForm = continueExprFromLhs(sc, state, dummy)?;
+    if (hm == 3 && atTok(sc, TkElse)) Ok(true)
+    else if (hm == 2 && (atTok(sc, TkIdent("invariant")) || atTok(sc, TkIdent("decreases")))) Ok(true)
+    else if (atTok(sc, TkLBrace)) {
+        let braceIsSingleField = match (peekNthTok(sc, 1), peekNthTok(sc, 2)) {
+            (Some(t1), Some(t2)) -> match (t1.kind, t2.kind) {
+                (TkIdent(fn1), TkRBrace) -> isStructFieldIdentStart(fn1),
+                _ -> false,
             },
+            _ -> false,
+        };
+        if (braceIsSingleField && exprEndsWithBareUpperVar(contForm)) {
+            // Trailing `Upper { lower }` is ambiguous unless `else` proves it is an `if` block body.
+            let hasElseAfter = hm == 1 && match peekNthTok(sc, 3) {
+                Some(t3) -> match t3.kind { TkElse -> true, _ -> false },
+                None -> false,
+            };
+            Ok(hasElseAfter)
+        } else Ok(true)
+    } else Ok(false)
+}
+
+def speculateHeaderBoundary(s: SdrCursor, state: ParseState, hm: Int): Bool = {
+    let savedOffset = curOffset(s);
+    let memoKey = savedOffset * 4 + hm;
+    match lookupShorthandMemo(@state.shorthandMemo, memoKey) {
+        Some(cached) -> cached,
+        None -> {
+            let savedRefs = @state.typeRefsRev;
+            let savedId = @state.nextId;
+            let reached = match peek((sc) -> probeHeaderBoundary(sc, state, hm))(s) {
+                Ok(v) -> v,
+                Err(_) -> false,
+            };
+            state.typeRefsRev <- savedRefs;
+            state.nextId <- savedId;
+            state.shorthandMemo <- Cons((memoKey, reached), @state.shorthandMemo);
+            reached
         },
     }
+}
 
 def looksLikeStructInitAfterBrace(s: SdrCursor, state: ParseState): Bool =
     match (peekNthTok(s, 1), peekNthTok(s, 2)) {
@@ -1418,8 +1353,23 @@ def looksLikeStructInitAfterBrace(s: SdrCursor, state: ParseState): Bool =
             (TkIdent(fn0), TkSym(colon)) -> isStructFieldIdentStart(fn0) && colon == ":",
             (TkIdent(fn0), TkComma) -> isStructFieldIdentStart(fn0),
             (TkIdent(fn0), TkRBrace) ->
-                isStructFieldIdentStart(fn0)
-                && (!@state.noStructInit || exprTailReachesHeaderBoundary(s, @state.allowElseStruct)),
+                if (!isStructFieldIdentStart(fn0)) false
+                else {
+                    let hm = @state.headerMode;
+                    if (hm == 0) true
+                    else match peekNthTok(s, 3) {
+                        None -> false,
+                        Some(t3) -> match t3.kind {
+                            TkLBrace -> true,
+                            TkIdent(kw) if (hm == 2 && (kw == "invariant" || kw == "decreases")) -> true,
+                            TkDot -> speculateHeaderBoundary(s, state, hm),
+                            TkQuestion -> speculateHeaderBoundary(s, state, hm),
+                            TkSym(op) if (infixPrecedence(op) > 0 && !(op == "@" && t3.hadNewline)) ->
+                                speculateHeaderBoundary(s, state, hm),
+                            _ -> false,
+                        },
+                    }
+                },
             _ -> false,
         },
         (Some(t1), None) -> match t1.kind {
@@ -1442,27 +1392,6 @@ def isUnaryPrefixChain(sym: String): Bool = {
         };
         @ok
     }
-}
-
-def wrapUnaryPrefixChain(op: String, opSp: Span, operand: Form, skipLastChar: Bool): Form = {
-    let n = strLen(op);
-    let endIdx = if (skipLastChar && n > 0) n - 1 else n;
-    let i = cell (endIdx - 1);
-    let acc = cell operand;
-    while (@i >= 0) {
-        let idx = @i;
-        let b = strByteAt(op, idx);
-        let charSp = Span { fileId: opSp.fileId, start: opSp.start + idx, end: opSp.start + idx + 1 };
-        let cur = @acc;
-        let next =
-            if (b == 33) mkForm(unionSpan(charSp, cur.pos), ExUn(UnNot, cur))
-            else if (b == 126) mkForm(unionSpan(charSp, cur.pos), ExUn(UnBitNot, cur))
-            else if (b == 64) mkForm(unionSpan(charSp, cur.pos), ExApply(mkForm(charSp, ExVar("$gs$cellGet")), [cur]))
-            else mkForm(unionSpan(charSp, cur.pos), ExUn(UnNeg, cur));
-        acc <- next;
-        i <- idx - 1
-    };
-    @acc
 }
 
 def isUnambiguousCondContinuation(s: SdrCursor): Bool = match peekTok(s) {
@@ -1680,10 +1609,89 @@ def isCondBlockBoundary(s: SdrCursor, kwName: String): Bool =
         atTok(s, TkLBrace)
     }
 
+def formEndsWithBareUpperVar(f: Form): Bool = match f.node {
+    ExVar(nm) ->
+        strLen(nm) > 0
+        && isUpperByte(strByteAt(nm, 0))
+        && (f.pos.end - f.pos.start == strLen(nm)),
+    ExUn(_, inner) -> formEndsWithBareUpperVar(inner),
+    ExApply(fnF, Cons(arg, Nil)) -> match fnF.node {
+        ExVar(fnm) if (fnm == "$gs$cellGet") -> formEndsWithBareUpperVar(arg),
+        _ -> false,
+    },
+    _ -> false,
+}
+
+def tailEndsWithBareUpperVar(head: Form, tail: List ((String, Span), Form)): Bool = match tail {
+    Nil -> formEndsWithBareUpperVar(head),
+    Cons((_, rhs), Nil) -> formEndsWithBareUpperVar(rhs),
+    Cons(_, rest) -> tailEndsWithBareUpperVar(head, rest),
+}
+
+def replaceRightmostUpperWithStruct(f: Form, fieldName: String, fieldExpr: Form, blockSp: Span): Form = match f.node {
+    ExVar(nm) -> mkForm(unionSpan(f.pos, blockSp), ExStructInit(nm, [(fieldName, fieldExpr)])),
+    ExUn(uop, inner) -> {
+        let ni = replaceRightmostUpperWithStruct(inner, fieldName, fieldExpr, blockSp);
+        mkForm(unionSpan(f.pos, blockSp), ExUn(uop, ni))
+    },
+    ExApply(fnF, Cons(arg, Nil)) -> {
+        let na = replaceRightmostUpperWithStruct(arg, fieldName, fieldExpr, blockSp);
+        mkForm(unionSpan(f.pos, blockSp), ExApply(fnF, [na]))
+    },
+    _ -> f,
+}
+
+def replaceLastTailUpperWithStruct(
+    tail: List ((String, Span), Form),
+    fieldName: String,
+    fieldExpr: Form,
+    blockSp: Span
+): List ((String, Span), Form) = match tail {
+    Nil -> Nil,
+    Cons((opInfo, rhs), Nil) -> [(opInfo, replaceRightmostUpperWithStruct(rhs, fieldName, fieldExpr, blockSp))],
+    Cons(h, rest) -> Cons(h, replaceLastTailUpperWithStruct(rest, fieldName, fieldExpr, blockSp)),
+}
+
+def tryEatSingleFieldBlock(s: SdrCursor): SdrResult (Option (String, Form, Span)) =
+    if (!atTok(s, TkLBrace)) Ok(None)
+    else match (peekNthTok(s, 1), peekNthTok(s, 2)) {
+        (Some(t1), Some(t2)) -> match (t1.kind, t2.kind) {
+            (TkIdent(fnm), TkRBrace) if (isStructFieldIdentStart(fnm)) -> {
+                let openSp = toAstSpan(bumpTok(s)?.span);
+                let fsp = toAstSpan(bumpTok(s)?.span);
+                let closeSp = toAstSpan(bumpTok(s)?.span);
+                Ok(Some((fnm, mkForm(fsp, ExVar(fnm)), unionSpan(openSp, closeSp))))
+            },
+            _ -> Ok(None),
+        },
+        _ -> Ok(None),
+    }
+
+def toAmbigOpFn(op: String, opSp: Span): Option Form =
+    if (op == "==>" || op == "<==>" || op == "||" || op == "&&") None
+    else match builtinBinOpFromStr(op) {
+        Some(_) -> None,
+        None -> Some(mkForm(opSp, ExVar(encodeOpName(op)))),
+    }
+
+def toAmbigTail(tail: List ((String, Span), Form)): List AmbigTailItem =
+    listMap(tail, entry -> {
+        let ((op, opSp), rhs) = entry;
+        AmbigTailItem { atiOp: op, atiSpan: opSp, atiFn: toAmbigOpFn(op, opSp), atiRhs: rhs }
+    })
+
+def toAmbigPostfixes(pfs: List PostfixOp): List AmbigPostfix =
+    listMap(pfs, (pf: PostfixOp) -> match pf {
+        PfCall(args, sp) -> ApfCall(args, sp),
+        PfField(nm, sp) -> ApfField(nm, sp),
+        PfTry(sp) -> ApfTry(sp),
+    })
+
 data CondParseRes {
     CpUnparen(Form),
     CpParen(Form),
     CpParenWithThen(Form, Form),
+    CpAmbigBlock(AmbigCondInfo),
 }
 
 def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): SdrResult CondParseRes =
@@ -1692,8 +1700,10 @@ def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): Sd
         let pg = parseParenGroupAfterLParen(s, state, openSp)?;
         let lhsAtom = parenGroupToAtom(pg);
         let isOpSec = match pg { PgOpSec(_) -> true, _ -> false };
+        let unparenHm = if (kwName == "while") 2 else 1;
+        let tailHm = if (kwName == "if") 3 else 2;
         if (isOpSec || isUnambiguousCondContinuation(s)) {
-            let cond = withParseFlags(state, true, false, () -> continueExprFromLhs(s, state, lhsAtom))?;
+            let cond = withHeaderMode(state, unparenHm, false, () -> continueExprFromLhs(s, state, lhsAtom))?;
             Ok(CpUnparen(cond))
         } else if (!isAmbiguousCondContinuation(s)) {
             Ok(CpParen(lhsAtom))
@@ -1727,13 +1737,28 @@ def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): Sd
                             };
                             let condHead0 = mkForm(unionSpan(lhsAtom.pos, grpSp2), ExApply(lhsAtom, args2));
                             let thenHead0 = parenGroupToAtom(pg2);
-                            let allowElseTail = kwName == "if";
-                            let pfs = withCondTailFlags(state, allowElseTail, () -> collectPostfixOps(s, state))?;
+                            let pfs = withHeaderMode(state, tailHm, false, () -> collectPostfixOps(s, state))?;
                             let condHead = applyPostfixOps(condHead0, pfs);
                             let thenHead = applyPostfixOps(thenHead0, pfs);
-                            let tail = withCondTailFlags(state, allowElseTail, () -> collectInfixTail(s, state))?;
+                            let tail = withHeaderMode(state, tailHm, false, () -> collectInfixTail(s, state))?;
                             if (isCondBlockBoundary(s, kwName)) {
-                                Ok(CpUnparen(foldInfixPairs(state, condHead, tail)))
+                                let hasTail = match tail { Nil -> false, _ -> true };
+                                let ambigOpt =
+                                    if (hasTail && tailEndsWithBareUpperVar(thenHead, tail)) tryEatSingleFieldBlock(s)?
+                                    else None;
+                                match ambigOpt {
+                                    Some((fnm, fexpr, bsp)) -> Ok(CpAmbigBlock(AmbigCondInfo {
+                                        aciIsWhile: kwName == "while",
+                                        aciLhs: lhsAtom,
+                                        aciHead: AchCall(args2, grpSp2, toAmbigPostfixes(pfs)),
+                                        aciTail: toAmbigTail(tail),
+                                        aciFieldName: fnm,
+                                        aciFieldExpr: fexpr,
+                                        aciBlockSpan: bsp,
+                                        aciElse: None,
+                                    })),
+                                    None -> Ok(CpUnparen(foldInfixPairs(state, condHead, tail))),
+                                }
                             } else {
                                 let thenLhs = foldInfixPairs(state, thenHead, tail);
                                 let thenE = maybeFinishAssign(s, state, thenLhs)?;
@@ -1751,7 +1776,6 @@ def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): Sd
             let opSp = toAstSpan(opTok.span);
             let opLen = strLen(op);
             let endsWithMinus = opLen > 0 && strByteAt(op, opLen - 1) == 45;
-            let allowElseTail = kwName == "if";
             let adjNumOpt =
                 if (endsWithMinus) match peekTok(s) {
                     Some(ne) if (!ne.hadNewline && ne.span.start == opTok.span.end && isNumTokKind(ne.kind)) -> {
@@ -1765,15 +1789,58 @@ def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): Sd
             match adjNumOpt {
                 Some((neKind, neSp, fullSp)) -> {
                     let _ = bumpTok(s)?;
-                    let pfs = withCondTailFlags(state, allowElseTail, () -> collectPostfixOps(s, state))?;
-                    let tail = withCondTailFlags(state, allowElseTail, () -> collectInfixTail(s, state))?;
+                    let pfs = withHeaderMode(state, tailHm, false, () -> collectPostfixOps(s, state))?;
+                    let tail = withHeaderMode(state, tailHm, false, () -> collectInfixTail(s, state))?;
                     if (isCondBlockBoundary(s, kwName)) {
-                        let posLit = match parseNumTokLit(s, neKind, false, neSp) {
-                            Some(res) -> res?,
-                            None -> fail("number literal")(s)?,
-                        };
-                        let posU = applyPostfixOps(mkForm(neSp, ExLit(posLit)), pfs);
-                        Ok(CpUnparen(foldInfixPairs(state, lhsAtom, Cons(((op, opSp), posU), tail))))
+                        let hasTail = match tail { Nil -> false, _ -> true };
+                        let ambigOpt =
+                            if (hasTail && tailEndsWithBareUpperVar(mkForm(neSp, ExLit(LitUnit)), tail)) tryEatSingleFieldBlock(s)?
+                            else None;
+                        match ambigOpt {
+                            Some((fnm, fexpr, bsp)) -> {
+                                let posRes = match parseNumTokLit(s, neKind, false, neSp) {
+                                    Some(res) -> res,
+                                    None -> fail("number literal")(s),
+                                };
+                                let negRes = match parseNumTokLit(s, neKind, true, fullSp) {
+                                    Some(res) -> res,
+                                    None -> fail("number literal")(s),
+                                };
+                                match (posRes, negRes) {
+                                    (Ok(posLit), Ok(negLit)) -> {
+                                        let posU = applyPostfixOps(mkForm(neSp, ExLit(posLit)), pfs);
+                                        Ok(CpAmbigBlock(AmbigCondInfo {
+                                            aciIsWhile: kwName == "while",
+                                            aciLhs: lhsAtom,
+                                            aciHead: AchOp(op, opSp, toAmbigOpFn(op, opSp), posU, Some((negLit, fullSp))),
+                                            aciTail: toAmbigTail(tail),
+                                            aciFieldName: fnm,
+                                            aciFieldExpr: fexpr,
+                                            aciBlockSpan: bsp,
+                                            aciElse: None,
+                                        }))
+                                    },
+                                    (Err(_), Ok(negLit)) -> {
+                                        let negInner = applyPostfixOps(mkForm(fullSp, ExLit(negLit)), pfs);
+                                        let negU = wrapUnaryPrefixChain(op, opSp, negInner, true);
+                                        let tail2 = replaceLastTailUpperWithStruct(tail, fnm, fexpr, bsp);
+                                        let thenLhs = foldInfixPairs(state, negU, tail2);
+                                        let thenE = maybeFinishAssign(s, state, thenLhs)?;
+                                        Ok(CpParenWithThen(lhsAtom, thenE))
+                                    },
+                                    (Err(e), _) -> Err(e),
+                                    (_, Err(e)) -> Err(e),
+                                }
+                            },
+                            None -> {
+                                let posLit = match parseNumTokLit(s, neKind, false, neSp) {
+                                    Some(res) -> res?,
+                                    None -> fail("number literal")(s)?,
+                                };
+                                let posU = applyPostfixOps(mkForm(neSp, ExLit(posLit)), pfs);
+                                Ok(CpUnparen(foldInfixPairs(state, lhsAtom, Cons(((op, opSp), posU), tail))))
+                            },
+                        }
                     } else {
                         let negLit = match parseNumTokLit(s, neKind, true, fullSp) {
                             Some(res) -> res?,
@@ -1787,10 +1854,25 @@ def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): Sd
                     }
                 },
                 None -> {
-                    let u1 = withCondTailFlags(state, allowElseTail, () -> parseUnaryExpr(s, state))?;
-                    let tail = withCondTailFlags(state, allowElseTail, () -> collectInfixTail(s, state))?;
+                    let u1 = withHeaderMode(state, tailHm, false, () -> parseUnaryExpr(s, state))?;
+                    let tail = withHeaderMode(state, tailHm, false, () -> collectInfixTail(s, state))?;
                     if (isCondBlockBoundary(s, kwName)) {
-                        Ok(CpUnparen(foldInfixPairs(state, lhsAtom, Cons(((op, opSp), u1), tail))))
+                        let ambigOpt =
+                            if (tailEndsWithBareUpperVar(u1, tail)) tryEatSingleFieldBlock(s)?
+                            else None;
+                        match ambigOpt {
+                            Some((fnm, fexpr, bsp)) -> Ok(CpAmbigBlock(AmbigCondInfo {
+                                aciIsWhile: kwName == "while",
+                                aciLhs: lhsAtom,
+                                aciHead: AchOp(op, opSp, toAmbigOpFn(op, opSp), u1, None),
+                                aciTail: toAmbigTail(tail),
+                                aciFieldName: fnm,
+                                aciFieldExpr: fexpr,
+                                aciBlockSpan: bsp,
+                                aciElse: None,
+                            })),
+                            None -> Ok(CpUnparen(foldInfixPairs(state, lhsAtom, Cons(((op, opSp), u1), tail)))),
+                        }
                     } else {
                         let unHead = wrapUnaryPrefixChain(op, opSp, u1, false);
                         let thenLhs = foldInfixPairs(state, unHead, tail);
@@ -1801,7 +1883,8 @@ def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): Sd
             }
         }
     } else {
-        let cond = withParseFlags(state, true, false, () -> parseExprCur(s, state))?;
+        let unparenHm = if (kwName == "while") 2 else 1;
+        let cond = withHeaderMode(state, unparenHm, false, () -> parseExprCur(s, state))?;
         Ok(CpUnparen(cond))
     }
 
@@ -1853,67 +1936,96 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
             TkIf -> {
                 let _ = bumpTok(s)?;
                 commit(s);
-                let (cond, thenE) = match parseCondParenOrUnparen(s, state, "if")? {
-                    CpParenWithThen(c, te) -> (c, te),
-                    CpParen(c) -> (c, parseExprCur(s, state)?),
-                    CpUnparen(c) -> {
-                        let te =
-                            if (atTok(s, TkLBrace)) parseBlockExpr(s, state)?
-                            else {
-                                let gotDesc = match peekTok(s) {
-                                    Some(nt) -> describeGsTok(nt.kind),
-                                    None -> "end of file",
-                                };
-                                failSpanMsgHint(
-                                    s,
-                                    curAstSpan(s),
-                                    "expected '{' after `if` condition, found " + gotDesc,
-                                    "conditions require parentheses unless the body is a `{ ... }` block, e.g. `if (cond) expr` or `if cond { ... }`"
-                                )?
+                match parseCondParenOrUnparen(s, state, "if")? {
+                    CpAmbigBlock(info) -> {
+                        if (tryEatTok(s, TkElse)) {
+                            let elseE: Form = parseExprCur(s, state)?;
+                            let fullInfo = AmbigCondInfo {
+                                aciIsWhile: false,
+                                aciLhs: info.aciLhs,
+                                aciHead: info.aciHead,
+                                aciTail: info.aciTail,
+                                aciFieldName: info.aciFieldName,
+                                aciFieldExpr: info.aciFieldExpr,
+                                aciBlockSpan: info.aciBlockSpan,
+                                aciElse: Some(elseE),
                             };
-                        (c, te)
+                            Ok(mkForm(unionSpan(tSp, elseE.pos), ExAmbigCond(fullInfo)))
+                        } else {
+                            Ok(mkForm(unionSpan(tSp, info.aciBlockSpan), ExAmbigCond(info)))
+                        }
                     },
-                };
-                if (tryEatTok(s, TkElse)) {
-                    let elseE: Form = parseExprCur(s, state)?;
-                    Ok(mkForm(unionSpan(tSp, elseE.pos), ExIf(cond, thenE, elseE)))
-                } else {
-                    Ok(mkForm(unionSpan(tSp, thenE.pos), ExIf(cond, thenE, mkForm(thenE.pos, ExLit(LitUnit)))))
+                    otherRes -> {
+                        let (cond, thenE) = match otherRes {
+                            CpParenWithThen(c, te) -> (c, te),
+                            CpParen(c) -> (c, withHeaderMode(state, 0, false, () -> parseExprCur(s, state))?),
+                            CpUnparen(c) -> {
+                                let te =
+                                    if (atTok(s, TkLBrace)) parseBlockExpr(s, state)?
+                                    else {
+                                        let gotDesc = match peekTok(s) {
+                                            Some(nt) -> describeGsTok(nt.kind),
+                                            None -> "end of file",
+                                        };
+                                        failSpanMsgHint(
+                                            s,
+                                            curAstSpan(s),
+                                            "expected '{' after `if` condition, found " + gotDesc,
+                                            "conditions require parentheses unless the body is a `{ ... }` block, e.g. `if (cond) expr` or `if cond { ... }`"
+                                        )?
+                                    };
+                                (c, te)
+                            },
+                            CpAmbigBlock(_) -> fail("if condition")(s)?,
+                        };
+                        if (tryEatTok(s, TkElse)) {
+                            let elseE: Form = parseExprCur(s, state)?;
+                            Ok(mkForm(unionSpan(tSp, elseE.pos), ExIf(cond, thenE, elseE)))
+                        } else {
+                            Ok(mkForm(unionSpan(tSp, thenE.pos), ExIf(cond, thenE, mkForm(thenE.pos, ExLit(LitUnit)))))
+                        }
+                    },
                 }
             },
             TkWhile -> {
                 let _ = bumpTok(s)?;
                 commit(s);
-                let (cond, invs, decs, rawBody) = match parseCondParenOrUnparen(s, state, "while")? {
-                    CpParenWithThen(c, rb) -> (c, Nil, Nil, rb),
-                    CpParen(c) -> {
-                        let (is0, ds0) = parseWhileSpecsLoop(s, state, Nil, Nil)?;
-                        (c, is0, ds0, parseExprCur(s, state)?)
+                match parseCondParenOrUnparen(s, state, "while")? {
+                    CpAmbigBlock(info) -> Ok(mkForm(unionSpan(tSp, info.aciBlockSpan), ExAmbigCond(info))),
+                    otherRes -> {
+                        let (cond, invs, decs, rawBody) = match otherRes {
+                            CpParenWithThen(c, rb) -> (c, Nil, Nil, rb),
+                            CpParen(c) -> {
+                                let (is0, ds0) = parseWhileSpecsLoop(s, state, Nil, Nil)?;
+                                (c, is0, ds0, parseExprCur(s, state)?)
+                            },
+                            CpUnparen(c) -> {
+                                let (is0, ds0) = parseWhileSpecsLoop(s, state, Nil, Nil)?;
+                                let rb =
+                                    if (atTok(s, TkLBrace)) parseBlockExpr(s, state)?
+                                    else {
+                                        let gotDesc = match peekTok(s) {
+                                            Some(nt) -> describeGsTok(nt.kind),
+                                            None -> "end of file",
+                                        };
+                                        failSpanMsgHint(
+                                            s,
+                                            curAstSpan(s),
+                                            "expected '{' after `while` condition, found " + gotDesc,
+                                            "conditions require parentheses unless the body is a `{ ... }` block, e.g. `while (cond) { ... }` or `while cond { ... }`"
+                                        )?
+                                    };
+                                (c, is0, ds0, rb)
+                            },
+                            CpAmbigBlock(_) -> fail("while condition")(s)?,
+                        };
+                        let body = match (invs, decs) {
+                            (Nil, Nil) -> rawBody,
+                            _ -> mkForm(rawBody.pos, ExLoopContract(invs, decs, rawBody)),
+                        };
+                        Ok(mkForm(unionSpan(tSp, rawBody.pos), ExWhile(cond, body)))
                     },
-                    CpUnparen(c) -> {
-                        let (is0, ds0) = parseWhileSpecsLoop(s, state, Nil, Nil)?;
-                        let rb =
-                            if (atTok(s, TkLBrace)) parseBlockExpr(s, state)?
-                            else {
-                                let gotDesc = match peekTok(s) {
-                                    Some(nt) -> describeGsTok(nt.kind),
-                                    None -> "end of file",
-                                };
-                                failSpanMsgHint(
-                                    s,
-                                    curAstSpan(s),
-                                    "expected '{' after `while` condition, found " + gotDesc,
-                                    "conditions require parentheses unless the body is a `{ ... }` block, e.g. `while (cond) { ... }` or `while cond { ... }`"
-                                )?
-                            };
-                        (c, is0, ds0, rb)
-                    },
-                };
-                let body = match (invs, decs) {
-                    (Nil, Nil) -> rawBody,
-                    _ -> mkForm(rawBody.pos, ExLoopContract(invs, decs, rawBody)),
-                };
-                Ok(mkForm(unionSpan(tSp, rawBody.pos), ExWhile(cond, body)))
+                }
             },
             TkFor -> {
                 let _ = bumpTok(s)?;
@@ -1936,7 +2048,7 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
                         "write `for <pat> in <iterable> { ... }`"
                     ),
                 }?;
-                let iter = withParseFlags(state, true, false, () -> parseExprCur(s, state))?;
+                let iter = withHeaderMode(state, 2, false, () -> parseExprCur(s, state))?;
                 let (invs, decs) = parseWhileSpecsLoop(s, state, Nil, Nil)?;
                 let rawBody: Form = parseBlockExpr(s, state)?;
                 let body = match (invs, decs) {
@@ -1972,9 +2084,11 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
             TkMatch -> {
                 let _ = bumpTok(s)?;
                 commit(s);
-                let scrut = parseExprCur(s, state)?;
+                let scrut = withHeaderMode(state, 0, false, () -> parseExprCur(s, state))?;
                 let _ = eatTok(s, TkLBrace)?;
-                let (arms, rawClose) = sepEndByUntil((sc) -> parseMatchArm(sc, state), skipTok(TkComma), tok(TkRBrace))(s)?;
+                let (arms, rawClose) = withHeaderMode(state, 0, false, () ->
+                    sepEndByUntil((sc) -> parseMatchArm(sc, state), skipTok(TkComma), tok(TkRBrace))(s)
+                )?;
                 let closeSp = toAstSpan(rawClose);
                 Ok(mkForm(unionSpan(tSp, closeSp), ExMatch(scrut, arms)))
             },

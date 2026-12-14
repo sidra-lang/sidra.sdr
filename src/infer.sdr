@@ -16,7 +16,7 @@ use sys.io.eprintLn
 use sys.time.monotonicNanos
 use sys.gc.{pin, unpin}
 use ast.{
-    Span, VisPublic,
+    Span, unionSpan, VisPublic,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     isModeVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen,
     materializeFreshVarsInType, materializeFreshVarsInConstraints,
@@ -32,10 +32,12 @@ use ast.{
     VarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     MatchArm,
-    Form, Expr, mkTypedForm,
+    Form, Expr, mkForm, mkTypedForm,
     ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExMatch, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause, FnContract,
+    AmbigPostfix, ApfCall, ApfField, ApfTry, AmbigTailItem, AmbigCondHead, AchOp, AchCall, AmbigCondInfo, ExAmbigCond,
+    encodeOpName, builtinBinOpFromStr, infixPrecedence, isRightAssocOp, wrapUnaryPrefixChain,
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl,
     ItForm, ItExtern, ItAlias, ItAlg, ItConcept,
@@ -1232,6 +1234,295 @@ def recordClosureVarCapture(ctx: InferCtx, name: String, instTy: Type, localDept
         },
     }
 
+def ambigCombineInfix(ctx: InferCtx, lhs: Form, op: String, opSp: Span, fnOpt: Option Form, rhs: Form): Form = {
+    let sp = unionSpan(lhs.pos, rhs.pos);
+    if (op == "==>") {
+        mkForm(sp, ExIf(lhs, rhs, mkForm(rhs.pos, ExLit(LitBool(true)))))
+    } else if (op == "<==>") {
+        let id = @ctx.unique;
+        ctx.unique <- id + 1;
+        let lnm = ".iff_l_" + intToStr(id);
+        let rnm = ".iff_r_" + intToStr(id);
+        let boolScm = ScmMono(TyCon("Bool"));
+        let eqForm = mkForm(sp, ExBin(OpEq, mkForm(lhs.pos, ExVar(lnm)), mkForm(rhs.pos, ExVar(rnm))));
+        let innerLet = mkForm(sp, ExLet(VarDecl { vname: rnm, vscm: boolScm }, rhs, eqForm));
+        mkForm(sp, ExLet(VarDecl { vname: lnm, vscm: boolScm }, lhs, innerLet))
+    } else if (op == "||") mkForm(sp, ExBin(OpOr, lhs, rhs))
+    else if (op == "&&") mkForm(sp, ExBin(OpAnd, lhs, rhs))
+    else match builtinBinOpFromStr(op) {
+        Some(bop) -> mkForm(sp, ExBin(bop, lhs, rhs)),
+        None -> {
+            let fnF = match fnOpt { Some(x) -> x, None -> mkForm(opSp, ExVar(encodeOpName(op))) };
+            mkForm(sp, ExApply(fnF, [lhs, rhs]))
+        },
+    }
+}
+
+def ambigFoldInfixMin(ctx: InferCtx, lhs0: Form, rem: Cell (List AmbigTailItem), minPrec: Int): Form = {
+    let lhs = cell lhs0;
+    let go = cell true;
+    while (@go) {
+        match @rem {
+            Cons(ti, rest) -> {
+                let prec = infixPrecedence(ti.atiOp);
+                if (prec >= minPrec) {
+                    rem <- rest;
+                    let nextMin = if (isRightAssocOp(ti.atiOp)) prec else prec + 1;
+                    let rhs = ambigFoldInfixMin(ctx, ti.atiRhs, rem, nextMin);
+                    lhs <- ambigCombineInfix(ctx, @lhs, ti.atiOp, ti.atiSpan, ti.atiFn, rhs)
+                } else {
+                    go <- false
+                }
+            },
+            Nil -> go <- false,
+        }
+    };
+    @lhs
+}
+
+def ambigFoldInfix(ctx: InferCtx, lhs0: Form, items: List AmbigTailItem): Form =
+    ambigFoldInfixMin(ctx, lhs0, cell items, 1)
+
+def ambigApplyPostfixes(head0: Form, pfs: List AmbigPostfix): Form =
+    foldl(pfs, head0, (prev: Form, pf: AmbigPostfix) -> match pf {
+        ApfCall(args, closeSp) -> mkForm(unionSpan(prev.pos, closeSp), ExApply(prev, args)),
+        ApfField(fname, fsp) -> mkForm(unionSpan(prev.pos, fsp), ExField(prev, fname)),
+        ApfTry(qsp) -> mkForm(unionSpan(prev.pos, qsp), ExTry(prev)),
+    })
+
+def ambigReplaceLeftmostLit(f: Form, negLit: Lit, fullSp: Span): Form = match f.node {
+    ExLit(_) -> mkForm(fullSp, ExLit(negLit)),
+    ExApply(fnF, args) -> mkForm(unionSpan(fullSp, f.pos), ExApply(ambigReplaceLeftmostLit(fnF, negLit, fullSp), args)),
+    ExField(e, fld) -> mkForm(unionSpan(fullSp, f.pos), ExField(ambigReplaceLeftmostLit(e, negLit, fullSp), fld)),
+    ExTry(e) -> mkForm(unionSpan(fullSp, f.pos), ExTry(ambigReplaceLeftmostLit(e, negLit, fullSp))),
+    _ -> f,
+}
+
+def ambigExtractRightmostVar(f: Form): Option String = match f.node {
+    ExVar(nm) -> Some(nm),
+    ExUn(_, inner) -> ambigExtractRightmostVar(inner),
+    ExApply(fnF, Cons(arg, Nil)) -> match fnF.node {
+        ExVar(fnm) if (fnm == "$gs$cellGet") -> ambigExtractRightmostVar(arg),
+        _ -> None,
+    },
+    _ -> None,
+}
+
+def ambigReplaceRightmostVarWithStruct(f: Form, fieldName: String, fieldExpr: Form, blockSp: Span): Form = match f.node {
+    ExVar(nm) -> mkForm(unionSpan(f.pos, blockSp), ExStructInit(nm, [(fieldName, fieldExpr)])),
+    ExUn(uop, inner) -> {
+        let ni = ambigReplaceRightmostVarWithStruct(inner, fieldName, fieldExpr, blockSp);
+        mkForm(unionSpan(f.pos, blockSp), ExUn(uop, ni))
+    },
+    ExApply(fnF, Cons(arg, Nil)) -> {
+        let na = ambigReplaceRightmostVarWithStruct(arg, fieldName, fieldExpr, blockSp);
+        mkForm(unionSpan(f.pos, blockSp), ExApply(fnF, [na]))
+    },
+    _ -> f,
+}
+
+def ambigLastTailVar(tail: List AmbigTailItem): Option String = match tail {
+    Nil -> None,
+    Cons(ti, Nil) -> ambigExtractRightmostVar(ti.atiRhs),
+    Cons(_, rest) -> ambigLastTailVar(rest),
+}
+
+def ambigReplaceLastTailWithStruct(
+    tail: List AmbigTailItem,
+    fieldName: String,
+    fieldExpr: Form,
+    blockSp: Span
+): List AmbigTailItem = match tail {
+    Nil -> Nil,
+    Cons(ti, Nil) -> [AmbigTailItem {
+        atiOp: ti.atiOp,
+        atiSpan: ti.atiSpan,
+        atiFn: ti.atiFn,
+        atiRhs: ambigReplaceRightmostVarWithStruct(ti.atiRhs, fieldName, fieldExpr, blockSp),
+    }],
+    Cons(h, rest) -> Cons(h, ambigReplaceLastTailWithStruct(rest, fieldName, fieldExpr, blockSp)),
+}
+
+def ambigLhsDefinitelyBool(ctx: InferCtx, env: TypeEnv, lhs: Form): Bool = match lhs.node {
+    ExLit(LitBool(_)) -> true,
+    ExUn(UnNot, _) -> true,
+    ExBin(op, _, _) -> match op {
+        OpAnd -> true,
+        OpOr -> true,
+        OpEq -> true,
+        OpNe -> true,
+        OpLt -> true,
+        OpLe -> true,
+        OpGt -> true,
+        OpGe -> true,
+        _ -> false,
+    },
+    ExVar(nm) -> match envLookupWithDepth(env, nm) {
+        (Some(scm), _) -> match zonkType(ctx.subst, schemeBody(scm)) {
+            TyCon("Bool") -> true,
+            _ -> false,
+        },
+        _ -> false,
+    },
+    ExApply(fnF, args) -> match fnF.node {
+        ExVar(fnm) if (fnm == "$gs$cellGet") -> match args {
+            Cons(arg, Nil) -> match arg.node {
+                ExVar(cnm) -> match envLookupWithDepth(env, cnm) {
+                    (Some(scm), _) -> match zonkType(ctx.subst, schemeBody(scm)) {
+                        TyComp(TyCon("Cell"), TyCon("Bool")) -> true,
+                        _ -> false,
+                    },
+                    _ -> false,
+                },
+                _ -> false,
+            },
+            _ -> false,
+        },
+        ExVar(fnm) -> match envLookupWithDepth(env, fnm) {
+            (Some(scm), _) -> match zonkType(ctx.subst, schemeBody(scm)) {
+                TyArr(_, _, ret) -> match zonkType(ctx.subst, ret) {
+                    TyCon("Bool") -> true,
+                    _ -> false,
+                },
+                _ -> false,
+            },
+            _ -> false,
+        },
+        _ -> false,
+    },
+    _ -> false,
+}
+
+def ambigSchemeRejectsBoolFirstParam(ctx: InferCtx, scm: Scheme): Bool =
+    match zonkType(ctx.subst, schemeBody(scm)) {
+        TyArr(_, Cons(p0, _), _) -> match zonkType(ctx.subst, p0) {
+            TyVar(_) -> false,
+            TyFresh(_) -> false,
+            TyCon("Bool") -> false,
+            _ -> true,
+        },
+        _ -> false,
+    }
+
+def resolveAmbigCondForm(
+    ctx: InferCtx,
+    env: TypeEnv,
+    sp: Span,
+    fAnnot: Option Scheme,
+    info: AmbigCondInfo
+): Result Form String = {
+    let qUpperOpt = match info.aciTail {
+        Nil -> match info.aciHead {
+            AchOp(_, _, _, u1, _) -> ambigExtractRightmostVar(u1),
+            AchCall(_, _, _) -> None,
+        },
+        _ -> ambigLastTailVar(info.aciTail),
+    };
+    let (isAnyStruct, isExactSingleFieldStruct) = match qUpperOpt {
+        Some(cname) -> match lookupVisibleVariant(ctx, cname, sp, "", "") {
+            Ok(vinfo) -> match vinfo.fieldNames {
+                Some(Cons(onlyField, Nil)) -> (true, onlyField == info.aciFieldName),
+                Some(_) -> (true, false),
+                None -> (false, false),
+            },
+            Err(_) -> (false, false),
+        },
+        None -> (false, false),
+    };
+    let checkLhsIsBool = () -> {
+        if (ambigLhsDefinitelyBool(ctx, env, info.aciLhs)) Ok(true)
+        else {
+            let iLhs = inferForm(ctx, env, info.aciLhs)?;
+            Ok(match zonkType(ctx.subst, schemeBody(iLhs.ty)) {
+                TyCon("Bool") -> true,
+                _ -> false,
+            })
+        }
+    };
+    let chooseAlt =
+        if (!isAnyStruct) false
+        else match info.aciHead {
+            AchCall(_, _, _) ->
+                if (!isExactSingleFieldStruct) false
+                else checkLhsIsBool()?,
+            AchOp(op, _, opFnOpt, _, _) -> match opFnOpt {
+                None ->
+                    if (op == "-" && isExactSingleFieldStruct) checkLhsIsBool()?
+                    else false,
+                Some(fnF) -> match fnF.node {
+                    ExVar(fnNm) -> {
+                        let (foundOpt, _) = envLookupWithDepth(env, fnNm);
+                        match foundOpt {
+                            None -> true,
+                            Some(opScm) ->
+                                if (isExactSingleFieldStruct && ambigSchemeRejectsBoolFirstParam(ctx, opScm)) {
+                                    checkLhsIsBool()?
+                                } else false,
+                        }
+                    },
+                    _ -> false,
+                },
+            },
+        };
+    if (chooseAlt) {
+        let thenBranch = match info.aciHead {
+            AchCall(args2, grpSp2, pfs) -> {
+                let thenHead0 = match args2 {
+                    Nil -> mkForm(grpSp2, ExLit(LitUnit)),
+                    Cons(e, Nil) -> Form { pos: grpSp2, ty: e.ty, annot: e.annot, node: e.node },
+                    es -> mkForm(grpSp2, ExTuple(es)),
+                };
+                let thenHead = ambigApplyPostfixes(thenHead0, pfs);
+                let tail2 = ambigReplaceLastTailWithStruct(info.aciTail, info.aciFieldName, info.aciFieldExpr, info.aciBlockSpan);
+                ambigFoldInfix(ctx, thenHead, tail2)
+            },
+            AchOp(op, opSp, _, u1, adjNegOpt) -> {
+                let (u1Alt, tailAlt) = match info.aciTail {
+                    Nil -> (ambigReplaceRightmostVarWithStruct(u1, info.aciFieldName, info.aciFieldExpr, info.aciBlockSpan), Nil),
+                    _ -> (u1, ambigReplaceLastTailWithStruct(info.aciTail, info.aciFieldName, info.aciFieldExpr, info.aciBlockSpan)),
+                };
+                let unHead = match adjNegOpt {
+                    Some((negLit, fullSp)) ->
+                        wrapUnaryPrefixChain(op, opSp, ambigReplaceLeftmostLit(u1Alt, negLit, fullSp), true),
+                    None -> wrapUnaryPrefixChain(op, opSp, u1Alt, false),
+                };
+                ambigFoldInfix(ctx, unHead, tailAlt)
+            },
+        };
+        if (info.aciIsWhile) {
+            Ok(Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExWhile(info.aciLhs, thenBranch) })
+        } else {
+            let elseF = match info.aciElse {
+                Some(e) -> e,
+                None -> mkForm(thenBranch.pos, ExLit(LitUnit)),
+            };
+            Ok(Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExIf(info.aciLhs, thenBranch, elseF) })
+        }
+    } else {
+        let condForm = match info.aciHead {
+            AchCall(args2, grpSp2, pfs) -> {
+                let condHead0 = mkForm(unionSpan(info.aciLhs.pos, grpSp2), ExApply(info.aciLhs, args2));
+                let condHead = ambigApplyPostfixes(condHead0, pfs);
+                ambigFoldInfix(ctx, condHead, info.aciTail)
+            },
+            AchOp(op, opSp, opFnOpt, u1, _) -> {
+                let firstItem = AmbigTailItem { atiOp: op, atiSpan: opSp, atiFn: opFnOpt, atiRhs: u1 };
+                ambigFoldInfix(ctx, info.aciLhs, Cons(firstItem, info.aciTail))
+            },
+        };
+        let blockForm = mkForm(info.aciBlockSpan, ExBlock([info.aciFieldExpr]));
+        if (info.aciIsWhile) {
+            Ok(Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExWhile(condForm, blockForm) })
+        } else {
+            let elseF = match info.aciElse {
+                Some(e) -> e,
+                None -> mkForm(blockForm.pos, ExLit(LitUnit)),
+            };
+            Ok(Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExIf(condForm, blockForm, elseF) })
+        }
+    }
+}
+
 def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String =
     inferFormExpected(ctx, env, f, None)
 
@@ -2322,6 +2613,10 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             unifyTypes(ctx.subst, TyCon("Bool"), schemeBody(ic.ty), ic.pos)?;
             unifyTypes(ctx.subst, TyVoid, schemeBody(ib.ty), ib.pos)?;
             Ok(Form { pos: sp, ty: ScmMono(TyVoid), annot: f.annot, node: ExWhile(ic, ib) })
+        },
+        ExAmbigCond(info) -> {
+            let resolved = resolveAmbigCondForm(ctx, env, sp, f.annot, info)?;
+            inferFormExpected(ctx, env, resolved, expectedOpt)
         },
         ExFor(pat, iter, body, stopOpt) -> {
             let ii = inferForm(ctx, env, iter)?;
@@ -3657,6 +3952,7 @@ def checkContractExprCtx(
     },
     ExField(e, _) -> checkContractExprCtx(env, entryVars, mode, bound, e),
     ExTry(e) -> checkContractExprCtx(env, entryVars, mode, bound, e),
+    ExAmbigCond(_) -> tryEachChild(f, c -> checkContractExprCtx(env, entryVars, mode, bound, c)),
 }
 
 def checkContractExprList(
@@ -4521,6 +4817,7 @@ def unrenameFormOptImpl(
                     )),
                 }
             },
+            ExAmbigCond(_) -> None,
         };
         let tyo = unrenameSchemeSimpleOptTrack(f.ty, unrenSub, rigOrigName, trackForeign, sawForeign);
         let anno = match f.annot {
@@ -4691,6 +4988,7 @@ def collectFormFreeVarNames(f: Form, bound: List String, out: Map String Bool): 
         collectSpannedFormsFreeVarNames(decs, bound, out);
         collectFormFreeVarNames(body, bound, out)
     },
+    ExAmbigCond(_) -> eachChild(f, c -> collectFormFreeVarNames(c, bound, out)),
 }
 
 def collectFormListFreeVarNames(fs: List Form, bound: List String, out: Map String Bool): Void = match fs {
@@ -5939,6 +6237,7 @@ def collectFormTopRefs(
     },
     ExField(e, _) -> collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps),
     ExTry(e) -> collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps),
+    ExAmbigCond(_) -> eachChild(f, c -> collectFormTopRefs(c, caller, bound, allTopSet, seenRef, revDeps)),
 }
 
 def collectFormListTopRefs(
@@ -6549,6 +6848,7 @@ def eraseFormModesOpt(modeAdtSet: Map String Bool, f: Form): Option Form = {
                 )),
             }
         },
+        ExAmbigCond(_) -> None,
     };
     let tyo = eraseSchemeModesOpt(modeAdtSet, f.ty);
     let anno = match f.annot {
@@ -8034,6 +8334,7 @@ def scanFormRecForPar(
         scanFormRecForPar(e, bound, hasContract, hasField, refsMap, nonDirectMap)
     },
     ExTry(e) -> scanFormRecForPar(e, bound, hasContract, hasField, refsMap, nonDirectMap),
+    ExAmbigCond(_) -> eachChild(f, c -> scanFormRecForPar(c, bound, hasContract, hasField, refsMap, nonDirectMap)),
 }
 
 def scanFormListForPar(
