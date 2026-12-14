@@ -1946,6 +1946,76 @@ EOF
 "$SIDRA_BIN" --dump-core "$TMP_DIR/opt_gc_niche_and_enum.sdrcore" -o "$TMP_DIR/opt_gc_niche_and_enum" "$TMP_DIR/opt_gc_niche_and_enum.sdr"
 "$TMP_DIR/opt_gc_niche_and_enum"
 "$CHECKER_BIN" "$TMP_DIR/opt_gc_niche_and_enum.sdrcore"
+
+# Live Lean 4 cross-check for scope-promoted local bytes buffers with fillBytes/zeroBytes ($gs$scope$__ptrFillBytes)
+cat > "$TMP_DIR/opt_scope_bytes_fill.sdr" << 'EOF'
+use sys.ffi.{allocBytes, fillBytes, zeroBytes, byteAt}
+
+pub def sampleFillZero(v: Int): Int = {
+    let p = allocBytes(16);
+    fillBytes(p, 0, v, 8);
+    zeroBytes(p, 8, 8);
+    byteAt(p, 0) + byteAt(p, 7) + byteAt(p, 8)
+}
+
+def main(): Void =
+    if (sampleFillZero(42) != 84) panic("scope bytes fill mismatch")
+EOF
+"$SIDRA_BIN" -O2 --no-cache --dump-core "$TMP_DIR/opt_scope_bytes_fill.sdrcore" -o "$TMP_DIR/opt_scope_bytes_fill" "$TMP_DIR/opt_scope_bytes_fill.sdr"
+"$TMP_DIR/opt_scope_bytes_fill"
+"$CHECKER_BIN" "$TMP_DIR/opt_scope_bytes_fill.sdrcore"
+python3 - "$TMP_DIR/opt_scope_bytes_fill.sdrcore" "$TMP_DIR" <<'PYTHON'
+from pathlib import Path
+import re, sys
+
+core = Path(sys.argv[1]).read_text()
+out = Path(sys.argv[2])
+assert "(scope-let bytes " in core, f"expected scope-let bytes promotion:\n{core}"
+assert '"$gs$scope$__ptrFillBytes"' in core, f"expected reserved $gs$scope$__ptrFillBytes call:\n{core}"
+
+# Negative 1: wrong argument position (borrowing scoped ptr in arg 1 instead of arg 0) must be rejected
+bad_pos, n1 = re.subn(
+    r'\(apply-dir "\$gs\$scope\$__ptrFillBytes" \(var "p"\) (\([^)]+\))',
+    r'(apply-dir "$gs$scope$__ptrFillBytes" \1 (var "p")',
+    core,
+    count=1,
+)
+assert n1 == 1, f"failed to forge wrong-pos fill:\n{core}"
+(out / "opt_scope_bytes_fill_bad1.sdrcore").write_text(bad_pos)
+
+# Negative 2: wrong arity (3 args instead of 4 args) must be rejected
+bad_arity, n2 = re.subn(
+    r'\(apply-dir "\$gs\$scope\$__ptrFillBytes" \(var "p"\) (\([^)]+\)) (\([^)]+\)) (\([^)]+\))\)',
+    r'(apply-dir "$gs$scope$__ptrFillBytes" (var "p") \1 \2)',
+    core,
+    count=1,
+)
+assert n2 == 1, f"failed to forge wrong-arity fill:\n{core}"
+(out / "opt_scope_bytes_fill_bad2.sdrcore").write_text(bad_arity)
+
+# Negative 3: unreserved identity ("__ptrFillBytes" instead of "$gs$scope$__ptrFillBytes") must be rejected
+bad_id = core.replace('"$gs$scope$__ptrFillBytes"', '"__ptrFillBytes"')
+assert bad_id != core
+(out / "opt_scope_bytes_fill_bad3.sdrcore").write_text(bad_id)
+
+# Negative 4: escaping scoped bytes buffer out of scope-let must be rejected
+bad_esc, n4 = re.subn(
+    r'\(apply-dir "\$gs\$scope\$ptrByteAt" \(var "p"\) \([^)]+\)\)',
+    '(apply-dir "panic" (var "p"))',
+    core,
+    count=1,
+)
+assert n4 == 1, f"failed to forge escaping bytes fill:\n{core}"
+(out / "opt_scope_bytes_fill_bad4.sdrcore").write_text(bad_esc)
+PYTHON
+for i in 1 2 3 4; do
+    bad="$TMP_DIR/opt_scope_bytes_fill_bad${i}.sdrcore"
+    if "$CHECKER_BIN" "$bad" > "$TMP_DIR/opt_scope_bytes_fill_bad${i}.log" 2>&1; then
+        echo "FAIL [opt_scope_bytes_fill_neg_${i}]: Lean sidra-check accepted forged fill in $bad" >&2
+        exit 1
+    fi
+done
+echo "PASS [opt_scope_bytes_fill_lean]: Lean sidra-check verified scope-let bytes + \$gs\$scope\$__ptrFillBytes and rejected wrong-pos/wrong-arity/unreserved-id/escape forgeries"
 python3 - "$TMP_DIR/opt_gc_niche_and_enum.sdrcore" "$TMP_DIR/opt_gc_niche_bad.sdrcore" <<'PYTHON'
 from pathlib import Path
 import re

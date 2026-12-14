@@ -56,7 +56,7 @@ private def bufferOperand (k : BufferFlavor) (f : Ident) (i : Nat) : Bool :=
   | .array, some name | .pointerArray, some name =>
     i == 0 && ["arrayLen", "arrayGet", "arraySet", "__arrayClearSlot"].contains name
   | .bytes, some name =>
-    (i == 0 && ["ptrSetByte", "ptrByteAt", "ptrCopyFromStr", "ptrCopyBytes", "ptrSliceToString"].contains name)
+    (i == 0 && ["ptrSetByte", "ptrByteAt", "ptrCopyFromStr", "ptrCopyBytes", "__ptrFillBytes", "ptrSliceToString"].contains name)
       || (i == 2 && name == "ptrCopyBytes")
   | _, _ => false
 

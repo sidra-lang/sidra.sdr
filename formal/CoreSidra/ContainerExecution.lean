@@ -199,6 +199,10 @@ def containerPrimitive (callee : Ident) (i : Nat) (args : List Expr) (aux : Arra
     return .copyRange (← wordIndex dstOff) (← wordIndex srcOff) (← wordIndex size) aux
   | some "ptrCopyFromStr", 0, [_, off, .lit (.str s), size] => do
     return .copyRange (← wordIndex off) 0 (← wordIndex size) (s.toUTF8.data.map rawByte)
+  | some "__ptrFillBytes", 0, [_, off, val, size] => do
+    let count ← wordIndex size
+    let b ← wordByte val
+    return .copyRange (← wordIndex off) 0 count (List.replicate count.toNat (rawByte b)).toArray
   | _, _, _ => none
 
 private def rangeFits (offset count : Int) (size : Nat) : Prop :=

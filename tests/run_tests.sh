@@ -35769,7 +35769,236 @@ EOF
     "$SIDRA_BIN" --target wasm-gc -O2 -o "$T124_DIR/portable_fill_wasm.wasm" "$T124_DIR/portable_fill.sdr"
     assert_eq "t124_wasmgc_fill_scoped" "PORTABLE_OK" "$(node "$T124_DIR/portable_fill_wasm.mjs")"
 fi
-echo "PASS [compiler_opt_stack_cls_ffi]: -O0 1M stack safety, entry-block withStack + lifetime, colliding cell promotion, zero-alloc withForeign/withStack, RawPtr fillBytes/zeroBytes (llvm.memset), & cross-CGU SROA verified"
+
+# Astra R1 P1-1 regression: user-defined functions/externs sharing old internal names must NOT hijack lowered scoped ops
+cat > "$T124_DIR/p1_1_internal_names.sdr" << 'EOF'
+use sys.ffi.{withForeign, foreignAlloc, withStack, writeI64Le, readI64Le}
+use std.result.{Result, Ok, Err}
+use std.str.intToStr
+
+pub def __foreignPtrRaw(fp: ForeignPtr): Int = 901
+pub def __foreignPtrTouch(fp: ForeignPtr): Void = printLn("USER_TOUCH")
+pub def __stackSave(): Int = 902
+pub def __stackAlloca(n: Int): Int = 903 + n
+pub def __stackRestore(p: Int): Void = printLn("USER_RESTORE")
+pub def __stackAllocaConst(n: Int): Int = 904 + n
+pub def __stackEndConst(n: Int, p: ScopedPtr): Void = printLn("USER_END")
+
+def checkChoice(k: Int): Result Int String = if (k < 0) Err("neg") else Ok(k)
+
+pub def scopedConstAndEarly(k: Int): Result Int String =
+    withStack(16, (p: ScopedPtr) -> {
+        let x = checkChoice(k)?;
+        writeI64Le(p, 0, x + 10);
+        Ok(readI64Le(p, 0))
+    })
+
+pub def scopedDynamic(n: Int): Int =
+    withStack(n, (p: ScopedPtr) -> {
+        writeI64Le(p, 0, n + 7);
+        readI64Le(p, 0)
+    })
+
+pub def scopedForeignCheck(k: Int): Result Int String =
+    withForeign(foreignAlloc(16), (p: ScopedPtr) -> {
+        let x = checkChoice(k)?;
+        writeI64Le(p, 0, x + 20);
+        Ok(readI64Le(p, 0))
+    })
+
+def main(): Void = {
+    let fp = foreignAlloc(8);
+    let r1 = withForeign(fp, (_) -> 8);
+    let r2 = withStack(16, (_) -> 16);
+    let r3 = match scopedConstAndEarly(5) { Ok(v) -> v, Err(_) -> -1 };
+    let r4 = match scopedConstAndEarly(-1) { Ok(v) -> v, Err(_) -> -2 };
+    let r5 = scopedDynamic(24);
+    let r6 = match scopedForeignCheck(3) { Ok(v) -> v, Err(_) -> -3 };
+    let r7 = match scopedForeignCheck(-1) { Ok(v) -> v, Err(_) -> -4 };
+    // Explicit user calls to all 7 same-named user functions must still work normally
+    let u = __foreignPtrRaw(fp) + __stackSave() + __stackAlloca(1) + __stackAllocaConst(2);
+    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(u));
+    __foreignPtrTouch(fp);
+    __stackRestore(0);
+    withStack(8, (p: ScopedPtr) -> __stackEndConst(8, p))
+}
+EOF
+"$SIDRA_BIN" --no-project -O0 --no-cache --runtime "$SIDRA_RUNTIME" "$T124_DIR/p1_1_internal_names.sdr" -o "$T124_DIR/p1_1_o0$EXE_EXT"
+"$SIDRA_BIN" --no-project -O2 --no-cache --runtime "$SIDRA_RUNTIME" "$T124_DIR/p1_1_internal_names.sdr" -o "$T124_DIR/p1_1_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project -O2 --no-cache -c -e "$T124_DIR/p1_1_internal_names.sdr" -o "$T124_DIR/p1_1_o2.ll"
+P1_1_EXP="$(printf '8|16|15|-2|31|23|-4|3613\nUSER_TOUCH\nUSER_RESTORE\nUSER_END')"
+assert_eq "t124_p1_1_native_o0" "$P1_1_EXP" "$("$T124_DIR/p1_1_o0$EXE_EXT")"
+assert_eq "t124_p1_1_native_o2" "$P1_1_EXP" "$("$T124_DIR/p1_1_o2$EXE_EXT")"
+"$PYTHON" - "$T124_DIR/p1_1_o2.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+def fn_body(name):
+    m = re.search(rf'define [^\n]*@"?{re.escape(name)}"?\([^\n]*\n(.*?)\n\}}', ir, re.S)
+    assert m, f"missing @{name}"
+    return m.group(1)
+def check_every_ret_has(body, marker, fn_name):
+    # Split into basic blocks and verify every block containing a `ret ` instruction
+    # either contains `marker` itself or has all paths through a single join block containing `marker`
+    blocks = re.split(r'\n(?=[^\s;][^:\n]*:)', "\n" + body)
+    ret_blocks = [b for b in blocks if re.search(r'^\s+ret\b', b, re.M)]
+    assert ret_blocks, f"no ret in {fn_name}"
+    for rb in ret_blocks:
+        assert marker in rb, f"ret block in {fn_name} missing {marker}:\n{rb}"
+b_const = fn_body("scopedConstAndEarly")
+assert "llvm.lifetime.start.p0(i64 16" in b_const and "llvm.lifetime.end.p0(i64 16" in b_const, b_const
+check_every_ret_has(b_const, "llvm.lifetime.end.p0(i64 16", "scopedConstAndEarly")
+assert "__stackEndConst" not in b_const, b_const
+b_dyn = fn_body("scopedDynamic")
+assert "llvm.stacksave.p0" in b_dyn and "llvm.stackrestore.p0" in b_dyn, b_dyn
+check_every_ret_has(b_dyn, "llvm.stackrestore.p0", "scopedDynamic")
+assert "__stackRestore" not in b_dyn, b_dyn
+b_for = fn_body("scopedForeignCheck")
+assert "asm sideeffect" in b_for and "__foreignPtrTouch" not in b_for, b_for
+check_every_ret_has(b_for, "asm sideeffect", "scopedForeignCheck")
+PYEOF
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js -O2 --no-cache "$T124_DIR/p1_1_internal_names.sdr" -o "$T124_DIR/p1_1_o2.mjs"
+    assert_eq "t124_p1_1_js_o2" "$P1_1_EXP" "$(node "$T124_DIR/p1_1_o2.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc -O2 --no-cache "$T124_DIR/p1_1_internal_names.sdr" -o "$T124_DIR/p1_1_o2_w.wasm"
+    assert_eq "t124_p1_1_wasmgc_o2" "$P1_1_EXP" "$(node "$T124_DIR/p1_1_o2_w.mjs")"
+fi
+
+# Astra R1 P1-1 extern collision check (same-name extern must NOT hijack lowered $gs$ ops)
+cat > "$T124_DIR/p1_1_extern_c.c" << 'EOF'
+#include <stdint.h>
+void __foreignPtrTouch(void *p) { (void)p; __builtin_trap(); }
+void __stackEndConst(int64_t n, void *p) { (void)n; (void)p; __builtin_trap(); }
+EOF
+cat > "$T124_DIR/p1_1_extern.sdr" << 'EOF'
+use sys.ffi.{withForeign, foreignAlloc, withStack}
+use std.str.intToStr
+extern "__foreignPtrTouch" def __foreignPtrTouch(fp: ForeignPtr): Void
+extern "__stackEndConst" def __stackEndConst(n: Int, p: ScopedPtr): Void
+def main(): Void = {
+    let a = withForeign(foreignAlloc(8), (_) -> 11);
+    let b = withStack(16, (_) -> 22);
+    printLn(intToStr(a + b))
+}
+EOF
+"$SIDRA_BIN" --no-project -O2 --no-cache -e "$T124_DIR/p1_1_extern.sdr" -o "$T124_DIR/p1_1_extern.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$T124_DIR/p1_1_extern.ll" -x c "$T124_DIR/p1_1_extern_c.c" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
+    -o "$T124_DIR/p1_1_extern$EXE_EXT"
+assert_eq "t124_p1_1_extern_o2" "33" "$("$T124_DIR/p1_1_extern$EXE_EXT")"
+
+# Astra R1 P1-2 regression: 64-bit Int low-byte preservation in fillBytes across Ptr/withStack/withForeign & all backends
+cat > "$T124_DIR/p1_2_fill_bigint.sdr" << 'EOF'
+use sys.ffi.{allocBytes, foreignAlloc, withForeign, withStack, fillBytes, byteAt, setByte}
+
+def checkFill(v: Int): Bool = {
+    let exp = v & 255;
+    let p = allocBytes(5);
+    setByte(p, 0, 0xAA);
+    setByte(p, 4, 0xBB);
+    fillBytes(p, 1, v, 3);
+    let ok1 = byteAt(p, 0) == 0xAA && byteAt(p, 1) == exp && byteAt(p, 2) == exp && byteAt(p, 3) == exp && byteAt(p, 4) == 0xBB;
+    let ok2 = withStack(5, (sp: ScopedPtr) -> {
+        setByte(sp, 0, 0xCC);
+        setByte(sp, 4, 0xDD);
+        fillBytes(sp, 1, v, 3);
+        byteAt(sp, 0) == 0xCC && byteAt(sp, 1) == exp && byteAt(sp, 2) == exp && byteAt(sp, 3) == exp && byteAt(sp, 4) == 0xDD
+    });
+    let fp = foreignAlloc(5);
+    let ok3 = withForeign(fp, (sp: ScopedPtr) -> {
+        setByte(sp, 0, 0xEE);
+        setByte(sp, 4, 0x11);
+        fillBytes(sp, 1, v, 3);
+        byteAt(sp, 0) == 0xEE && byteAt(sp, 1) == exp && byteAt(sp, 2) == exp && byteAt(sp, 3) == exp && byteAt(sp, 4) == 0x11
+    });
+    ok1 && ok2 && ok3
+}
+
+def main(): Void = {
+    let vals = [0, 255, 511, -1, 9007199254740991, 9007199254740993, -9007199254740993, 9223372036854775807, -9223372036854775807 - 1];
+    let ok = cell true;
+    let cur = cell vals;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Cons(h, t) -> {
+                if (!checkFill(h)) ok <- false;
+                cur <- t
+            },
+            Nil -> (),
+        }
+    };
+    printLn(if (@ok) "P1_2_OK" else "P1_2_FAIL")
+}
+EOF
+"$SIDRA_BIN" --no-project -O2 --no-cache --runtime "$SIDRA_RUNTIME" "$T124_DIR/p1_2_fill_bigint.sdr" -o "$T124_DIR/p1_2_o2$EXE_EXT"
+assert_eq "t124_p1_2_native_o2" "P1_2_OK" "$("$T124_DIR/p1_2_o2$EXE_EXT")"
+assert_eq "t124_p1_2_interp" "true" "$("$SIDRA_BIN" eval 'use sys.ffi.{allocBytes, fillBytes, byteAt, setByte}; let chk = (v: Int) -> { let exp = v & 255; let p = allocBytes(5); setByte(p, 0, 0xAA); setByte(p, 4, 0xBB); fillBytes(p, 1, v, 3); byteAt(p, 0) == 0xAA && byteAt(p, 1) == exp && byteAt(p, 2) == exp && byteAt(p, 3) == exp && byteAt(p, 4) == 0xBB }; chk(0) && chk(255) && chk(511) && chk(-1) && chk(9007199254740991) && chk(9007199254740993) && chk(-9007199254740993) && chk(9223372036854775807) && chk(-9223372036854775807 - 1)')"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js -O0 --no-cache "$T124_DIR/p1_2_fill_bigint.sdr" -o "$T124_DIR/p1_2_o0.mjs"
+    assert_eq "t124_p1_2_js_o0" "P1_2_OK" "$(node "$T124_DIR/p1_2_o0.mjs")"
+    "$SIDRA_BIN" --no-project --target js -O2 --no-cache "$T124_DIR/p1_2_fill_bigint.sdr" -o "$T124_DIR/p1_2_o2.mjs"
+    assert_eq "t124_p1_2_js_o2" "P1_2_OK" "$(node "$T124_DIR/p1_2_o2.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc -O2 --no-cache "$T124_DIR/p1_2_fill_bigint.sdr" -o "$T124_DIR/p1_2_o2_w.wasm"
+    assert_eq "t124_p1_2_wasmgc_o2" "P1_2_OK" "$(node "$T124_DIR/p1_2_o2_w.mjs")"
+fi
+
+# Astra R1 P1-4 regression: deep nested match (if { sideEffect; Ok } else { sideEffect; Err }) must stay linear (no 2^N blowup)
+"$PYTHON" - "$T124_DIR/p1_4_nested_match_if.sdr" << 'PYEOF'
+import sys
+body = "0"
+for i in range(1, 17):
+    body = (
+        f"match (if ((x & {1 << (i - 1)}) != 0) {{ c <- @c + 1; Ok({i}) }} "
+        f"else {{ c <- @c + 2; Err({i}) }}) {{\n"
+        f"  Ok(a) -> a + ({body}),\n"
+        f"  Err(b) -> b + 100\n"
+        f"}}"
+    )
+# Also a 12-level nested non-reducible nested-pattern match(if ...) to ensure zero duplication when reduction is unknown
+body2 = "0"
+for i in range(1, 13):
+    body2 = (
+        f"match (if ((x & {1 << (i - 1)}) != 0) {{ c <- @c + 1; Ok(o) }} "
+        f"else {{ c <- @c + 2; Err({i}) }}) {{\n"
+        f"  Ok(Some(v)) -> v + ({body2}),\n"
+        f"  _ -> {i}\n"
+        f"}}"
+    )
+open(sys.argv[1], "w", encoding="utf-8").write(f'''use std.result.{{Result, Ok, Err}}
+use std.option.{{Option, Some, None}}
+use std.str.intToStr
+
+pub def deepChain(x: Int): Int = {{
+    let c = cell 0;
+    let r = {body};
+    r + @c
+}}
+
+pub def deepNestedPat(x: Int, o: Option Int): Int = {{
+    let c = cell 0;
+    let r = {body2};
+    r + @c
+}}
+
+def main(): Void =
+    printLn(intToStr(deepChain(65535)) + "|" + intToStr(deepChain(0)) + "|" + intToStr(deepNestedPat(4095, Some(2))) + "|" + intToStr(deepNestedPat(4095, None)))
+''')
+PYEOF
+"$SIDRA_BIN" --no-project -O2 --no-cache --runtime "$SIDRA_RUNTIME" "$T124_DIR/p1_4_nested_match_if.sdr" -o "$T124_DIR/p1_4_o2$EXE_EXT"
+assert_eq "t124_p1_4_native_o2" "152|118|36|13" "$("$T124_DIR/p1_4_o2$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js -O2 --no-cache "$T124_DIR/p1_4_nested_match_if.sdr" -o "$T124_DIR/p1_4_o2.mjs"
+    assert_eq "t124_p1_4_js_o2" "152|118|36|13" "$(node "$T124_DIR/p1_4_o2.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc -O2 --no-cache "$T124_DIR/p1_4_nested_match_if.sdr" -o "$T124_DIR/p1_4_o2_w.wasm"
+    assert_eq "t124_p1_4_wasmgc_o2" "152|118|36|13" "$(node "$T124_DIR/p1_4_o2_w.mjs")"
+    "$PYTHON" - "$T124_DIR/p1_4_o2.mjs" "$T124_DIR/p1_4_o2_w.wasm" << 'PYEOF'
+import os, sys
+js_sz = os.path.getsize(sys.argv[1])
+wasm_sz = os.path.getsize(sys.argv[2])
+assert js_sz < 150000, f"P1-4 JS blowup: {js_sz} bytes"
+assert wasm_sz < 20000, f"P1-4 WasmGC blowup: {wasm_sz} bytes"
+PYEOF
+fi
+echo "PASS [compiler_opt_stack_cls_ffi]: -O0 1M stack safety, entry-block withStack + lifetime, colliding cell promotion, zero-alloc withForeign/withStack, RawPtr fillBytes/zeroBytes (llvm.memset), cross-CGU SROA, and Astra R1 P1-1/P1-2/P1-4 regressions verified"
 PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 
