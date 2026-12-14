@@ -1939,7 +1939,7 @@ def main(): Void = {
     let aHolder: MutArray Holder = arrayNew(2, HLeaf);
     arraySet(aHolder, 1, HBox(arrayGet(aStr, 1), arrayGet(aColor, 2), 99, Some(Cons(7, Nil)), arrayGet(aNested, 1)));
     let total = readHolder(arrayGet(aHolder, 1));
-    let fRes = withAlloca(8, p -> echoFrame(makeFrame(p, "ok")));
+    let fRes = withAlloca(8, p -> echoFrame(if (total == 0) NoFrame else makeFrame(p, "ok")));
     if (total != 217 || fRes != "ok") panic("holder/frame mismatch")
 }
 EOF
