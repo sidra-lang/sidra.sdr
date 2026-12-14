@@ -2313,4 +2313,132 @@ def main(): Void = printLn(if (tInt32(1i32, true) && tFloat32(1.0f32, true)) "tr
 EOF
 assert_fmt_invariant "r11_num_float32" "$TMP_DIR/r11_num_float32.sdr" "true"
 
+# ---------------------------------------------------------------------------
+# 18. Round 12 regressions: P1-1 AchHeader right-edge ordinary `if ... else`
+#     (and `&&`/`!`/`cell`/postfixes/`.f(x)`/`?`), P1-2 deterministic O(N)
+#     disambiguation call count on nested `if ... else` / lambda dual-exact
+# ---------------------------------------------------------------------------
+# 18a. P1-1 negative: `while if (c) Box else Box { value } === Ready { tick }` MUST reject undefined `value`
+cat > "$TMP_DIR/r12_nested_else_undef.sdr" << 'EOF'
+data Box { value: Int }
+data Tag { Ready, Done }
+def (===)(a: Int -> Box, b: Tag): Bool = false
+def test(c: Bool, tick: Void): Void =
+    while if (c) Box else Box { value } === Ready { tick }
+def main(): Void = test(false, ())
+EOF
+assert_diag "r12_nested_else_undef" "$TMP_DIR/r12_nested_else_undef.sdr" ":5:33: error[type]:" "undefined name \`value\`"
+
+# 18b. P1-1 positive controls: `if ... else` short-circuit (0 side effects on then),
+#      postfixes (`.value`, `.value(1)`, `.value?`), `&&`, `!`, `cell`, and `fmt` invariance
+cat > "$TMP_DIR/r12_ifelse_controls.sdr" << 'EOF'
+data Box { value: Int }
+data FnBox { value: Int -> Int }
+data OptBox { value: Option Int }
+data Tag { Ready, Done }
+def log = cell ""
+def emit(s: String): Void = { log <- @log + s }
+def (===)(a: Box, b: Tag): Bool = { emit("eqB|"); false }
+def (<~>)(a: Int, b: Tag): Bool = { emit("eqI|"); false }
+def (<+>)(a: Cell Box, b: Tag): Bool = { emit("eqC|"); false }
+def (<=>)(a: Box, b: Tag): Bool = { emit("eqN|"); true }
+
+def tShort(c: Bool, value: Int, tick: Void): Void =
+    while if (c) false else Box { value } === Ready { tick }
+def tExplicit(c: Bool, value: Int, tick: Void): Void =
+    while if (c) false else Box { value: value } === Ready { tick }
+def tAnd(c: Bool, value: Int, tick: Void): Void =
+    while true && if (c) false else Box { value } === Ready { tick }
+def tNot(c: Bool, value: Int, tick: Void): Void =
+    while !if (c) true else Box { value } <=> Ready { tick }
+def tField(c: Bool, value: Int, tick: Void): Void =
+    while if (c) false else Box { value }.value <~> Ready { tick }
+def tCall(c: Bool, value: Int -> Int, tick: Void): Void =
+    while if (c) false else FnBox { value }.value(1) <~> Ready { tick }
+def tCell(c: Bool, value: Int, tick: Void): Void =
+    while if (c) false else cell Box { value } <+> Ready { tick }
+def tTry(c: Bool, value: Option Int, tick: Void): Option Void = {
+    while if (c) false else OptBox { value }.value? <~> Ready { tick };
+    Some(())
+}
+
+def main(): Void = {
+    tShort(true, 1, ());
+    tExplicit(true, 1, ());
+    tAnd(true, 1, ());
+    tNot(true, 1, ());
+    tField(true, 1, ());
+    tCall(true, x -> x + 1, ());
+    tCell(true, 1, ());
+    let r1 = tTry(true, None, ());
+    emit(match r1 { Some(_) -> "s1|", None -> "n1|" });
+    tShort(false, 1, ());
+    tNot(false, 1, ());
+    tField(false, 1, ());
+    tCall(false, x -> x + 1, ());
+    tCell(false, 1, ());
+    let r2 = tTry(false, None, ());
+    emit(match r2 { Some(_) -> "s2|", None -> "n2|" });
+    let r3 = tTry(false, Some(7), ());
+    emit(match r3 { Some(_) -> "s3", None -> "n3" });
+    printLn(@log)
+}
+EOF
+assert_fmt_invariant "r12_ifelse_controls" "$TMP_DIR/r12_ifelse_controls.sdr" "s1|eqB|eqN|eqI|eqI|eqC|n2|eqI|s3"
+
+# 18c. P1-2: Deterministic O(N) disambiguation call-count assertions (calls == 14 at depth 14)
+"$PYTHON" - "$ABS_SIDRA" "$TMP_DIR" << 'PYEOF'
+import os, subprocess, sys, time
+sidra, tmp = sys.argv[1], sys.argv[2]
+env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1")
+pre = """data Box { value: Int }
+data Flag { tick: Int }
+def (===)(a: Box, b: Int -> Flag): Bool = false
+def (<+>)(a: Int, b: Int -> Box): Bool = false
+def (<++>)(u: Void, f: Flag): Void = ()
+def (*>)(a: Int, b: Box): Box = b
+def (<#>)(a: Int, f: Int -> (Int -> Box)): Bool = false
+def (<*>)(b: Bool, x: t): t = x
+def touch(u: Void): Int = 1
+def pass(u: Void): Bool = false
+"""
+cases = [
+    ("early", "while touch({e}) <+> Box {{ value }} <++> Flag {{ tick }}", True),
+    ("late", "while touch({e}) *> Box {{ value }} === Flag {{ tick }}", False),
+    ("chain", "while pass({e}) && Box {{ value }} === Flag {{ tick }}", False),
+    ("ifelse_early", "while if (pass({e})) false else 0 <+> Box {{ value }} <++> Flag {{ tick }}", True),
+    ("ifelse_then_early", "while if (false) pass({e}) else 0 <+> Box {{ value }} <++> Flag {{ tick }}", True),
+    ("and_ifelse_early", "while true && if (pass({e})) false else 0 <+> Box {{ value }} <++> Flag {{ tick }}", True),
+    ("ifelse_late", "while if (pass({e})) false else 0 *> Box {{ value }} === Flag {{ tick }}", False),
+    ("not_ifelse_early", "while !if (pass({e})) false else 0 <+> Box {{ value }} <++> Flag {{ tick }}", True),
+    ("lam_early", "while 0 <#> u -> pass({e}) <*> Box {{ value }} <++> Flag {{ tick }}", True),
+]
+for name, tmpl, is_early in cases:
+    expr = "()"
+    for _ in range(14):
+        expr = tmpl.format(e=expr)
+    sig = (
+        f"def test(value: Void, tick: Int): Void = {expr}\ndef main(): Void = {{ test((), 1); printLn(\"ok\") }}\n"
+        if is_early else
+        f"def test(value: Int, tick: Void): Void = {expr}\ndef main(): Void = {{ test(1, ()); printLn(\"ok\") }}\n"
+    )
+    p = os.path.join(tmp, f"r12_nest14_{name}.sdr")
+    with open(p, "w") as f:
+        f.write(pre + sig)
+    t0 = time.monotonic()
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], env=env, capture_output=True, text=True, timeout=10)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [r12_nest14_{name}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    lines = [ln for ln in r.stderr.splitlines() if ln.startswith("[ambig] calls=")]
+    if lines != ["[ambig] calls=14"]:
+        sys.stderr.write(f"FAIL [r12_nest14_{name}]: expected calls=14, got {lines} ({r.stderr})\n")
+        sys.exit(1)
+    if dt > 2.0:
+        sys.stderr.write(f"FAIL [r12_nest14_{name}]: took {dt:.3f}s (> 2.0s)\n")
+        sys.exit(1)
+    print(f"PASS [r12_nest14_{name}]: {dt:.3f}s, {lines[0]}")
+PYEOF
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"

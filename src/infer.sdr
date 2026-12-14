@@ -78,7 +78,7 @@ use infer.unify.{
     modulePrefixOf, instancesForConcept, TypeEnv, EnvBase, EnvBaseMap,
     envLookup, envLookupWithDepth, envCandidateNames, envExtendAt, envExtendManyAt,
     freshVar, freshModeVar, typeErr, typeErrHint, typeErrNotes, normalizeDiagTypeVars, pitfallNameHint, applyExplicitSubstList, isRigVarName,
-    zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkSchemeTrackRig, zonkSchemeBodyReadOnly, zonkForm, zonkFormTrackRig,
+    zonkType, zonkTypeReadOnly, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkSchemeTrackRig, zonkSchemeBodyReadOnly, zonkForm, zonkFormTrackRig,
     unifyTypes, unifyTypesWithOrigin, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme,
     collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint,
     inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, initInferCtxFor, buildPreludeBaseMapFor, returnPatErr,
@@ -1344,22 +1344,45 @@ def ambigReplaceLastTailWithStruct(
     Cons(h, rest) -> Cons(h, ambigReplaceLastTailWithStruct(rest, fieldName, fieldExpr, blockSp)),
 }
 
+def ambigIsUnparenInfix(f: Form, l: Form, r: Form): Bool =
+    f.pos.start == l.pos.start && f.pos.end == r.pos.end
+
+def ambigIsImplies(f: Form, c: Form, t: Form, e: Form): Bool =
+    ambigIsUnparenInfix(f, c, t) && e.pos.start == t.pos.start && e.pos.end == t.pos.end
+
+def ambigIsUnparenIfNoElse(f: Form, c: Form, t: Form, e: Form): Bool =
+    f.pos.start < c.pos.start && f.pos.end == t.pos.end && e.pos.start == t.pos.start && e.pos.end == t.pos.end
+
+def ambigIsUnparenIfWithElse(f: Form, c: Form, t: Form, e: Form): Bool =
+    f.pos.start < c.pos.start && f.pos.end == e.pos.end && !(e.pos.start == t.pos.start && e.pos.end == t.pos.end)
+
 def ambigExtractRightmostExprVar(f: Form): Option String = match f.node {
     ExVar(nm) -> Some(nm),
-    ExUn(_, inner) -> ambigExtractRightmostExprVar(inner),
-    ExBin(_, _, rhs) -> ambigExtractRightmostExprVar(rhs),
+    ExUn(_, inner) if (f.pos.end == inner.pos.end) -> ambigExtractRightmostExprVar(inner),
+    ExBin(_, l, rhs) if (ambigIsUnparenInfix(f, l, rhs)) -> ambigExtractRightmostExprVar(rhs),
     ExApply(fnF, args) -> match (fnF.node, args) {
-        (ExVar(fnm), Cons(arg, Nil)) if (fnm == "$gs$cellGet") -> ambigExtractRightmostExprVar(arg),
-        (ExVar(fnm), Cons(_, Cons(rhs, Nil))) if (strStartsWith(shortSymName(fnm), "$op$")) -> ambigExtractRightmostExprVar(rhs),
+        (ExVar(fnm), Cons(arg, Nil)) if ((fnm == "$gs$cellGet" || fnm == "$gs$cellNew") && f.pos.end == arg.pos.end) ->
+            ambigExtractRightmostExprVar(arg),
+        (ExVar(fnm), Cons(l, Cons(rhs, Nil)))
+            if ((fnm == "$gs$cellSet" || strStartsWith(shortSymName(fnm), "$op$")) && ambigIsUnparenInfix(f, l, rhs)) ->
+            ambigExtractRightmostExprVar(rhs),
         _ -> None,
     },
-    ExIf(_, t, e) ->
-        if (e.pos.start == t.pos.start && e.pos.end == t.pos.end) ambigExtractRightmostExprVar(t)
-        else ambigExtractRightmostExprVar(e),
+    ExIf(c, t, e) ->
+        if (ambigIsImplies(f, c, t, e) || ambigIsUnparenIfNoElse(f, c, t, e)) ambigExtractRightmostExprVar(t)
+        else if (ambigIsUnparenIfWithElse(f, c, t, e)) ambigExtractRightmostExprVar(e)
+        else None,
+    ExWhile(_, b) if (f.pos.end == b.pos.end) -> ambigExtractRightmostExprVar(b),
+    ExAbs(_, _, body) if (f.pos.end == body.pos.end) -> ambigExtractRightmostExprVar(body),
     ExLet(vd, v, b) ->
-        if (strStartsWith(vd.vname, ".iff_l_")) ambigExtractRightmostExprVar(b)
-        else if (strStartsWith(vd.vname, ".iff_r_")) ambigExtractRightmostExprVar(v)
-        else ambigExtractRightmostExprVar(b),
+        if (strStartsWith(vd.vname, ".iff_l_")) {
+            match b.node {
+                ExLet(vdR, r, _) if (strStartsWith(vdR.vname, ".iff_r_") && ambigIsUnparenInfix(f, v, r)) ->
+                    ambigExtractRightmostExprVar(r),
+                _ -> None,
+            }
+        } else if (f.pos.end == b.pos.end) ambigExtractRightmostExprVar(b)
+        else None,
     _ -> None,
 }
 
@@ -1396,32 +1419,61 @@ def ambigEncodedOpToStr(fnm: String): Option String = {
     } else None
 }
 
-def ambigIsUnparenInfix(f: Form, l: Form, r: Form): Bool =
-    f.pos.start == l.pos.start && f.pos.end == r.pos.end
+// True iff `f`'s unparenthesized right edge reaches a `parseExprCur`-tailed construct
+// (ordinary `if`/`if..else`, `while (c) b`, `x -> body`, `l <- r`, or non-`<==>` `let`)
+// whose tail absorbs all subsequent postfixes and infix operators without escaping outward.
+def ambigRightEdgeHasOpenTail(f: Form): Bool = match f.node {
+    ExUn(_, inner) if (f.pos.end == inner.pos.end) -> ambigRightEdgeHasOpenTail(inner),
+    ExBin(_, l, rhs) if (ambigIsUnparenInfix(f, l, rhs)) -> ambigRightEdgeHasOpenTail(rhs),
+    ExApply(fnF, args) -> match (fnF.node, args) {
+        (ExVar(fnm), Cons(arg, Nil)) if ((fnm == "$gs$cellGet" || fnm == "$gs$cellNew") && f.pos.end == arg.pos.end) ->
+            ambigRightEdgeHasOpenTail(arg),
+        (ExVar(fnm), Cons(l, Cons(rhs, Nil))) if (fnm == "$gs$cellSet" && ambigIsUnparenInfix(f, l, rhs)) -> true,
+        (ExVar(fnm), Cons(l, Cons(rhs, Nil)))
+            if (strStartsWith(shortSymName(fnm), "$op$") && ambigIsUnparenInfix(f, l, rhs)) ->
+            ambigRightEdgeHasOpenTail(rhs),
+        _ -> false,
+    },
+    ExIf(c, t, e) ->
+        if (ambigIsImplies(f, c, t, e)) ambigRightEdgeHasOpenTail(t)
+        else if (ambigIsUnparenIfNoElse(f, c, t, e) || ambigIsUnparenIfWithElse(f, c, t, e)) true
+        else false,
+    ExWhile(_, b) if (f.pos.end == b.pos.end) -> true,
+    ExAbs(_, _, body) if (f.pos.end == body.pos.end) -> true,
+    ExLet(vd, v, b) ->
+        if (strStartsWith(vd.vname, ".iff_l_")) {
+            match b.node {
+                ExLet(vdR, r, _) if (strStartsWith(vdR.vname, ".iff_r_") && ambigIsUnparenInfix(f, v, r)) ->
+                    ambigRightEdgeHasOpenTail(r),
+                _ -> false,
+            }
+        } else f.pos.end == b.pos.end,
+    _ -> false,
+}
 
-def ambigApplyPostfixesToRightmostStruct(
+def ambigApplyPostfixesToRightmostLeaf(
     f: Form,
     fieldName: String,
     fieldExpr: Form,
     blockSp: Span,
     pfs: List AmbigPostfix
-): Form = match f.node {
+): Option Form = match f.node {
     ExVar(nm) -> {
         let st = mkForm(unionSpan(f.pos, blockSp), ExStructInit(nm, [(fieldName, fieldExpr)]));
-        ambigApplyPostfixes(st, pfs)
+        Some(ambigApplyPostfixes(st, pfs))
     },
-    ExUn(uop, inner) -> {
-        let ni: Form = ambigApplyPostfixesToRightmostStruct(inner, fieldName, fieldExpr, blockSp, pfs);
-        mkForm(unionSpan(f.pos, ni.pos), ExUn(uop, ni))
+    ExUn(uop, inner) if (f.pos.end == inner.pos.end) ->
+        mapOption(ambigApplyPostfixesToRightmostLeaf(inner, fieldName, fieldExpr, blockSp, pfs), (ni: Form) ->
+            mkForm(unionSpan(f.pos, ni.pos), ExUn(uop, ni))
+        ),
+    ExApply(fnF, Cons(arg, Nil)) if (f.pos.end == arg.pos.end) -> match fnF.node {
+        ExVar(fnm) if (fnm == "$gs$cellGet" || fnm == "$gs$cellNew") ->
+            mapOption(ambigApplyPostfixesToRightmostLeaf(arg, fieldName, fieldExpr, blockSp, pfs), (na: Form) ->
+                mkForm(unionSpan(f.pos, na.pos), ExApply(fnF, [na]))
+            ),
+        _ -> None,
     },
-    ExApply(fnF, Cons(arg, Nil)) -> match fnF.node {
-        ExVar(fnm) if (fnm == "$gs$cellGet") -> {
-            let na: Form = ambigApplyPostfixesToRightmostStruct(arg, fieldName, fieldExpr, blockSp, pfs);
-            mkForm(unionSpan(f.pos, na.pos), ExApply(fnF, [na]))
-        },
-        _ -> f,
-    },
-    _ -> f,
+    _ -> None,
 }
 
 def ambigUnflattenRightSpine(f: Form): (Form, List AmbigTailItem) = match f.node {
@@ -1439,7 +1491,7 @@ def ambigUnflattenRightSpine(f: Form): (Form, List AmbigTailItem) = match f.node
         },
         _ -> (f, Nil),
     },
-    ExIf(l, r, e) if (ambigIsUnparenInfix(f, l, r) && e.pos.start == r.pos.start && e.pos.end == r.pos.end) -> {
+    ExIf(l, r, e) if (ambigIsImplies(f, l, r, e)) -> {
         let (rHead, rTail) = ambigUnflattenRightSpine(r);
         (l, Cons(AmbigTailItem { atiOp: "==>", atiSpan: f.pos, atiFn: None, atiRhs: rHead }, rTail))
     },
@@ -1453,21 +1505,224 @@ def ambigUnflattenRightSpine(f: Form): (Form, List AmbigTailItem) = match f.node
     _ -> (f, Nil),
 }
 
-def ambigReplaceLastTailWithStructPostfixes(
+def ambigReplaceLastTailWithStructPostfixesOpt(
     tail: List AmbigTailItem,
     fieldName: String,
     fieldExpr: Form,
     blockSp: Span,
     pfs: List AmbigPostfix
-): List AmbigTailItem = match tail {
-    Nil -> Nil,
-    Cons(ti, Nil) -> [AmbigTailItem {
-        atiOp: ti.atiOp,
-        atiSpan: ti.atiSpan,
-        atiFn: ti.atiFn,
-        atiRhs: ambigApplyPostfixesToRightmostStruct(ti.atiRhs, fieldName, fieldExpr, blockSp, pfs),
-    }],
-    Cons(h, rest) -> Cons(h, ambigReplaceLastTailWithStructPostfixes(rest, fieldName, fieldExpr, blockSp, pfs)),
+): Option (List AmbigTailItem) = match tail {
+    Nil -> None,
+    Cons(ti, Nil) ->
+        mapOption(ambigApplyPostfixesToRightmostLeaf(ti.atiRhs, fieldName, fieldExpr, blockSp, pfs), (nr: Form) -> [AmbigTailItem {
+            atiOp: ti.atiOp,
+            atiSpan: ti.atiSpan,
+            atiFn: ti.atiFn,
+            atiRhs: nr,
+        }]),
+    Cons(h, rest) ->
+        mapOption(ambigReplaceLastTailWithStructPostfixesOpt(rest, fieldName, fieldExpr, blockSp, pfs), (nrest: List AmbigTailItem) ->
+            Cons(h, nrest)
+        ),
+}
+
+def ambigAttachToRightmost(
+    ctx: InferCtx,
+    f: Form,
+    fieldName: String,
+    fieldExpr: Form,
+    blockSp: Span,
+    pfs: List AmbigPostfix,
+    tail: List AmbigTailItem
+): Option Form =
+    if (!ambigRightEdgeHasOpenTail(f)) {
+        let (sh, sitems) = ambigUnflattenRightSpine(f);
+        match sitems {
+            Nil ->
+                mapOption(ambigApplyPostfixesToRightmostLeaf(sh, fieldName, fieldExpr, blockSp, pfs), (headB: Form) ->
+                    ambigFoldInfix(ctx, headB, tail)
+                ),
+            _ ->
+                mapOption(ambigReplaceLastTailWithStructPostfixesOpt(sitems, fieldName, fieldExpr, blockSp, pfs), (sitemsB: List AmbigTailItem) ->
+                    ambigFoldInfix(ctx, sh, listAppend(sitemsB, tail))
+                ),
+        }
+    } else match f.node {
+        ExUn(uop, inner) if (f.pos.end == inner.pos.end) ->
+            mapOption(ambigAttachToRightmost(ctx, inner, fieldName, fieldExpr, blockSp, pfs, tail), (ni: Form) ->
+                mkForm(unionSpan(f.pos, ni.pos), ExUn(uop, ni))
+            ),
+        ExBin(bop, l, r) if (ambigIsUnparenInfix(f, l, r)) ->
+            mapOption(ambigAttachToRightmost(ctx, r, fieldName, fieldExpr, blockSp, pfs, tail), (nr: Form) ->
+                mkForm(unionSpan(f.pos, nr.pos), ExBin(bop, l, nr))
+            ),
+        ExApply(fnF, args) -> match (fnF.node, args) {
+            (ExVar(fnm), Cons(arg, Nil)) if ((fnm == "$gs$cellGet" || fnm == "$gs$cellNew") && f.pos.end == arg.pos.end) ->
+                mapOption(ambigAttachToRightmost(ctx, arg, fieldName, fieldExpr, blockSp, pfs, tail), (na: Form) ->
+                    mkForm(unionSpan(f.pos, na.pos), ExApply(fnF, [na]))
+                ),
+            (ExVar(fnm), Cons(l, Cons(r, Nil)))
+                if ((fnm == "$gs$cellSet" || strStartsWith(shortSymName(fnm), "$op$")) && ambigIsUnparenInfix(f, l, r)) ->
+                mapOption(ambigAttachToRightmost(ctx, r, fieldName, fieldExpr, blockSp, pfs, tail), (nr: Form) ->
+                    mkForm(unionSpan(f.pos, nr.pos), ExApply(fnF, [l, nr]))
+                ),
+            _ -> None,
+        },
+        ExIf(c, t, e) ->
+            if (ambigIsImplies(f, c, t, e) || ambigIsUnparenIfNoElse(f, c, t, e)) {
+                mapOption(ambigAttachToRightmost(ctx, t, fieldName, fieldExpr, blockSp, pfs, tail), (nt: Form) ->
+                    mkForm(unionSpan(f.pos, nt.pos), ExIf(c, nt, mkForm(nt.pos, e.node)))
+                )
+            } else if (ambigIsUnparenIfWithElse(f, c, t, e)) {
+                mapOption(ambigAttachToRightmost(ctx, e, fieldName, fieldExpr, blockSp, pfs, tail), (ne: Form) ->
+                    mkForm(unionSpan(f.pos, ne.pos), ExIf(c, t, ne))
+                )
+            } else None,
+        ExWhile(c, b) if (f.pos.end == b.pos.end) ->
+            mapOption(ambigAttachToRightmost(ctx, b, fieldName, fieldExpr, blockSp, pfs, tail), (nb: Form) ->
+                mkForm(unionSpan(f.pos, nb.pos), ExWhile(c, nb))
+            ),
+        ExAbs(ps, rt, body) if (f.pos.end == body.pos.end) ->
+            mapOption(ambigAttachToRightmost(ctx, body, fieldName, fieldExpr, blockSp, pfs, tail), (nb: Form) ->
+                mkForm(unionSpan(f.pos, nb.pos), ExAbs(ps, rt, nb))
+            ),
+        ExLet(vd, v, b) ->
+            if (strStartsWith(vd.vname, ".iff_l_")) {
+                match b.node {
+                    ExLet(vdR, r, _) if (strStartsWith(vdR.vname, ".iff_r_") && ambigIsUnparenInfix(f, v, r)) ->
+                        mapOption(ambigAttachToRightmost(ctx, r, fieldName, fieldExpr, blockSp, pfs, tail), (nr: Form) ->
+                            ambigCombineInfix(ctx, v, "<==>", f.pos, None, nr)
+                        ),
+                    _ -> None,
+                }
+            } else if (f.pos.end == b.pos.end) {
+                mapOption(ambigAttachToRightmost(ctx, b, fieldName, fieldExpr, blockSp, pfs, tail), (nb: Form) ->
+                    mkForm(unionSpan(f.pos, nb.pos), ExLet(vd, v, nb))
+                )
+            } else None,
+        _ -> None,
+    }
+
+def ambigFormMentionsAny(f: Form, boundNames: List String): Bool = match boundNames {
+    Nil -> false,
+    _ -> {
+        let refs: Map String Bool = mapNew();
+        collectFormFreeVarNames(f, Nil, refs);
+        any(boundNames, bn -> mapContains(refs, bn))
+    },
+}
+
+def ambigHoistClosedSubexpr(
+    e: Form,
+    inLoop: Bool,
+    boundNames: List String,
+    hoistFn: (Form, Bool) -> Result Form String
+): Result Form String =
+    if (!anyNode(e, n -> match n.node { ExAmbigCond(_) -> true, _ -> false })) Ok(e)
+    else if (!ambigFormMentionsAny(e, boundNames)) hoistFn(e, inLoop)
+    else match e.node {
+        ExApply(fnF, args) -> {
+            let nfn = ambigHoistClosedSubexpr(fnF, inLoop, boundNames, hoistFn)?;
+            let nargs = tryMap(args, a -> ambigHoistClosedSubexpr(a, inLoop, boundNames, hoistFn))?;
+            Ok(Form { pos: e.pos, ty: e.ty, annot: e.annot, node: ExApply(nfn, nargs) })
+        },
+        ExBin(bop, l, r) -> {
+            let nl = ambigHoistClosedSubexpr(l, inLoop, boundNames, hoistFn)?;
+            let nr = ambigHoistClosedSubexpr(r, inLoop, boundNames, hoistFn)?;
+            Ok(Form { pos: e.pos, ty: e.ty, annot: e.annot, node: ExBin(bop, nl, nr) })
+        },
+        ExUn(uop, inner) -> {
+            let ni = ambigHoistClosedSubexpr(inner, inLoop, boundNames, hoistFn)?;
+            Ok(Form { pos: e.pos, ty: e.ty, annot: e.annot, node: ExUn(uop, ni) })
+        },
+        ExField(obj, fld) -> {
+            let no = ambigHoistClosedSubexpr(obj, inLoop, boundNames, hoistFn)?;
+            Ok(Form { pos: e.pos, ty: e.ty, annot: e.annot, node: ExField(no, fld) })
+        },
+        ExTuple(es) -> {
+            let nes = tryMap(es, x -> ambigHoistClosedSubexpr(x, inLoop, boundNames, hoistFn))?;
+            Ok(Form { pos: e.pos, ty: e.ty, annot: e.annot, node: ExTuple(nes) })
+        },
+        ExList(es) -> {
+            let nes = tryMap(es, x -> ambigHoistClosedSubexpr(x, inLoop, boundNames, hoistFn))?;
+            Ok(Form { pos: e.pos, ty: e.ty, annot: e.annot, node: ExList(nes) })
+        },
+        ExIf(c, t, ef) -> {
+            let nc = ambigHoistClosedSubexpr(c, inLoop, boundNames, hoistFn)?;
+            let nt = ambigHoistClosedSubexpr(t, inLoop, boundNames, hoistFn)?;
+            let ne = ambigHoistClosedSubexpr(ef, inLoop, boundNames, hoistFn)?;
+            Ok(Form { pos: e.pos, ty: e.ty, annot: e.annot, node: ExIf(nc, nt, ne) })
+        },
+        _ -> Ok(e),
+    }
+
+def ambigHoistSharedInLhs(
+    f: Form,
+    inLoop: Bool,
+    boundNames: List String,
+    hoistFn: (Form, Bool) -> Result Form String
+): Result Form String = match f.node {
+    ExVar(_) -> Ok(f),
+    ExUn(uop, inner) if (f.pos.end == inner.pos.end) -> {
+        let ni: Form = ambigHoistSharedInLhs(inner, inLoop, boundNames, hoistFn)?;
+        Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExUn(uop, ni) })
+    },
+    ExBin(bop, l, r) if (ambigIsUnparenInfix(f, l, r)) -> {
+        let nl = ambigHoistClosedSubexpr(l, inLoop, boundNames, hoistFn)?;
+        let nr: Form = ambigHoistSharedInLhs(r, inLoop, boundNames, hoistFn)?;
+        Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBin(bop, nl, nr) })
+    },
+    ExApply(fnF, args) -> match (fnF.node, args) {
+        (ExVar(fnm), Cons(arg, Nil)) if ((fnm == "$gs$cellGet" || fnm == "$gs$cellNew") && f.pos.end == arg.pos.end) -> {
+            let na: Form = ambigHoistSharedInLhs(arg, inLoop, boundNames, hoistFn)?;
+            Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(fnF, [na]) })
+        },
+        (ExVar(fnm), Cons(l, Cons(r, Nil)))
+            if ((fnm == "$gs$cellSet" || strStartsWith(shortSymName(fnm), "$op$")) && ambigIsUnparenInfix(f, l, r)) -> {
+            let nl = ambigHoistClosedSubexpr(l, inLoop, boundNames, hoistFn)?;
+            let nr: Form = ambigHoistSharedInLhs(r, inLoop, boundNames, hoistFn)?;
+            Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(fnF, [nl, nr]) })
+        },
+        _ -> Ok(f),
+    },
+    ExIf(c, t, e) ->
+        if (ambigIsImplies(f, c, t, e) || ambigIsUnparenIfNoElse(f, c, t, e)) {
+            let nc = ambigHoistClosedSubexpr(c, inLoop, boundNames, hoistFn)?;
+            let nt: Form = ambigHoistSharedInLhs(t, inLoop, boundNames, hoistFn)?;
+            Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExIf(nc, nt, e) })
+        } else if (ambigIsUnparenIfWithElse(f, c, t, e)) {
+            let nc = ambigHoistClosedSubexpr(c, inLoop, boundNames, hoistFn)?;
+            let nt = ambigHoistClosedSubexpr(t, inLoop, boundNames, hoistFn)?;
+            let ne: Form = ambigHoistSharedInLhs(e, inLoop, boundNames, hoistFn)?;
+            Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExIf(nc, nt, ne) })
+        } else Ok(f),
+    ExWhile(c, b) if (f.pos.end == b.pos.end) -> {
+        let nc = ambigHoistClosedSubexpr(c, true, boundNames, hoistFn)?;
+        let nb: Form = ambigHoistSharedInLhs(b, true, boundNames, hoistFn)?;
+        Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExWhile(nc, nb) })
+    },
+    ExAbs(ps, rt, body) if (f.pos.end == body.pos.end) -> {
+        let bound2 = listAppend(listMap(ps, (p: VarDecl) -> p.vname), boundNames);
+        let nb: Form = ambigHoistSharedInLhs(body, false, bound2, hoistFn)?;
+        Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, nb) })
+    },
+    ExLet(vd, v, b) ->
+        if (strStartsWith(vd.vname, ".iff_l_")) {
+            match b.node {
+                ExLet(vdR, r, eq) if (strStartsWith(vdR.vname, ".iff_r_") && ambigIsUnparenInfix(f, v, r)) -> {
+                    let nl = ambigHoistClosedSubexpr(v, inLoop, boundNames, hoistFn)?;
+                    let nr: Form = ambigHoistSharedInLhs(r, inLoop, boundNames, hoistFn)?;
+                    let nb = Form { pos: b.pos, ty: b.ty, annot: b.annot, node: ExLet(vdR, nr, eq) };
+                    Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nl, nb) })
+                },
+                _ -> Ok(f),
+            }
+        } else if (f.pos.end == b.pos.end) {
+            let nv = ambigHoistClosedSubexpr(v, inLoop, boundNames, hoistFn)?;
+            let nb: Form = ambigHoistSharedInLhs(b, inLoop, Cons(vd.vname, boundNames), hoistFn)?;
+            Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nv, nb) })
+        } else Ok(f),
+    _ -> Ok(f),
 }
 
 def ambigReplaceMultiPlaceholders(f: Form, repls: Map String Form): Form =
@@ -1649,7 +1904,7 @@ def ambigBindForwardPhsInTrial(ctx: InferCtx, env: TypeEnv, trialCtx: InferCtx, 
         forEach(@ctx.mutForwardPhEntries, entry -> if (@allOk) {
             let (fname, ph) = entry;
             if (!mapContains(boundFwd, fname) && ambigEnvStillPlaceholder(env, fname, ph)) {
-                let zPh = zonkType(trialCtx.subst, zonkType(ctx.subst, ph));
+                let zPh = zonkType(trialCtx.subst, zonkTypeReadOnly(ctx.subst, ph));
                 let isTouched = match (ph, zPh) {
                     (TyFresh(ps), TyFresh(zs)) -> ps != zs,
                     _ -> true,
@@ -1675,7 +1930,7 @@ def ambigBindForwardPhsInTrial(ctx: InferCtx, env: TypeEnv, trialCtx: InferCtx, 
 }
 
 def ambigSlotIsDirectNumLit(ctx: InferCtx, slot: Int): Bool =
-    any(@ctx.pendingNumLits, (pnl: PendingNumLit) -> match zonkType(ctx.subst, pnl.pnlTy) {
+    any(@ctx.pendingNumLits, (pnl: PendingNumLit) -> match zonkTypeReadOnly(ctx.subst, pnl.pnlTy) {
         TyFresh(s) -> s == slot,
         _ -> false,
     })
@@ -1685,7 +1940,7 @@ def ambigCopyConstraintsToTrial(ctx: InferCtx, trialCtx: InferCtx): Void = {
     forEach(listRev(@ctx.wanted), (wc: WantedConstraint) ->
         initWantedRev <- Cons(WantedConstraint {
             wcConcept: wc.wcConcept,
-            wcArgs: zonkTypeList(ctx.subst, wc.wcArgs),
+            wcArgs: listMap(wc.wcArgs, t -> zonkTypeReadOnly(ctx.subst, t)),
             wcSpan: wc.wcSpan,
             wcChain: wc.wcChain,
             wcOrigin: wc.wcOrigin,
@@ -1695,9 +1950,9 @@ def ambigCopyConstraintsToTrial(ctx: InferCtx, trialCtx: InferCtx): Void = {
     let initFieldsRev: Cell (List PendingFieldConstraint) = cell Nil;
     forEach(@ctx.pendingFields, (pfc: PendingFieldConstraint) ->
         initFieldsRev <- Cons(PendingFieldConstraint {
-            pfcBaseTy: zonkType(ctx.subst, pfc.pfcBaseTy),
+            pfcBaseTy: zonkTypeReadOnly(ctx.subst, pfc.pfcBaseTy),
             pfcField: pfc.pfcField,
-            pfcResTy: zonkType(ctx.subst, pfc.pfcResTy),
+            pfcResTy: zonkTypeReadOnly(ctx.subst, pfc.pfcResTy),
             pfcSpan: pfc.pfcSpan,
             pfcBaseSpan: pfc.pfcBaseSpan,
             pfcCurMod: pfc.pfcCurMod,
@@ -1708,7 +1963,7 @@ def ambigCopyConstraintsToTrial(ctx: InferCtx, trialCtx: InferCtx): Void = {
     let initNumsRev: Cell (List PendingNumLit) = cell Nil;
     forEach(@ctx.pendingNumLits, (pnl: PendingNumLit) ->
         initNumsRev <- Cons(PendingNumLit {
-            pnlTy: zonkType(ctx.subst, pnl.pnlTy),
+            pnlTy: zonkTypeReadOnly(ctx.subst, pnl.pnlTy),
             pnlIsFloat: pnl.pnlIsFloat,
             pnlRawDisp: pnl.pnlRawDisp,
             pnlVal64: pnl.pnlVal64,
@@ -1719,10 +1974,10 @@ def ambigCopyConstraintsToTrial(ctx: InferCtx, trialCtx: InferCtx): Void = {
     trialCtx.pendingNumLits <- listRev(@initNumsRev)
 }
 
-// Read-only, zero-AST trial resolution of a `TyFresh` slot for `ExAmbigCond` disambiguation.
-// Unifies touched still-pending forward placeholders against their pre-collected signatures and
-// runs constraint discharge inside a throwaway `trialCtx` (sharing `ctx.queryLogRev` for cache
-// soundness) without ever mutating `ctx.subst` or bypassing 91g/monomorphic formal inference.
+// Strictly read-only (zero writes to `ctx.subst`), zero-AST trial resolution of a `TyFresh`
+// slot for `ExAmbigCond` disambiguation. Unifies touched still-pending forward placeholders
+// against their pre-collected signatures and discharges constraints in a throwaway `trialCtx`
+// (sharing `ctx.queryLogRev` for cache soundness) without bypassing 91g formal inference.
 def ambigResolveInTrial(
     ctx: InferCtx,
     env: TypeEnv,
@@ -1735,7 +1990,7 @@ def ambigResolveInTrial(
         let (fname, ph) = entry;
         if (!ambigEnvStillPlaceholder(env, fname, ph)) false
         else match ctxGetExplicitFnSig(ctx, fname) {
-            Some(_) -> match zonkType(ctx.subst, ph) {
+            Some(_) -> match zonkTypeReadOnly(ctx.subst, ph) {
                 TyFresh(s) -> match ph { TyFresh(ps) -> s != ps, _ -> true },
                 _ -> true,
             },
@@ -1753,18 +2008,27 @@ def ambigResolveInTrial(
         diagBeginSpeculativeWarnings();
         let trialCtx = cloneInferCtxForAmbigProbe(ctx, false, false);
         ambigCopyConstraintsToTrial(ctx, trialCtx);
-        let _ = ambigBindForwardPhsInTrial(ctx, env, trialCtx, sp);
-        let ws = listRev(@trialCtx.wanted);
-        let _ = if (allowNumDefault) {
-            dischargeWantedFixedPointCore(trialCtx, ws, @ctx.curGiven, Nil, Nil, false)
-        } else {
-            dischargeWantedFixedPointNoNumDefault(trialCtx, ws, @ctx.curGiven, Nil, Nil)
-        };
-        let resolved = zonkType(trialCtx.subst, TyFresh(targetSlot));
+        let resOpt =
+            if (!ambigBindForwardPhsInTrial(ctx, env, trialCtx, sp)) None
+            else {
+                let ws = listRev(@trialCtx.wanted);
+                let disRes = if (allowNumDefault) {
+                    dischargeWantedFixedPointCore(trialCtx, ws, @ctx.curGiven, Nil, Nil, false)
+                } else {
+                    dischargeWantedFixedPointNoNumDefault(trialCtx, ws, @ctx.curGiven, Nil, Nil)
+                };
+                match disRes {
+                    Ok(_) -> match zonkTypeReadOnly(trialCtx.subst, TyFresh(targetSlot)) {
+                        TyFresh(_) -> None,
+                        resolved -> Some(resolved),
+                    },
+                    Err(_) -> None,
+                }
+            };
         diagDiscardSpeculativeWarnings();
         diagRestoreLastError(prevDiag);
         diagRestoreWarnSeq(wBefore);
-        Some(resolved)
+        resOpt
     }
 }
 
@@ -1785,12 +2049,15 @@ def ambigProbeTryExprType(
     ambigCopyConstraintsToTrial(ctx, probeCtx);
     let probeEnv = makeAmbigProbeEnv(ctx, env);
     let out = match inferForm(probeCtx, probeEnv, expr) {
-        Ok(infF) -> {
-            let _ = ambigBindForwardPhsInTrial(ctx, env, probeCtx, expr.pos);
-            let envFtvs = collectEnvFtv(probeCtx, probeEnv);
-            let _ = dischargeWantedFixedPointCore(probeCtx, listRev(@probeCtx.wanted), @ctx.curGiven, envFtvs, envFtvs, false);
-            Some(zonkType(probeCtx.subst, schemeBody(infF.ty)))
-        },
+        Ok(infF) ->
+            if (!ambigBindForwardPhsInTrial(ctx, env, probeCtx, expr.pos)) None
+            else {
+                let envFtvs = collectEnvFtv(probeCtx, probeEnv);
+                match dischargeWantedFixedPointCore(probeCtx, listRev(@probeCtx.wanted), @ctx.curGiven, envFtvs, envFtvs, false) {
+                    Ok(_) -> Some(zonkTypeReadOnly(probeCtx.subst, schemeBody(infF.ty))),
+                    Err(_) -> None,
+                }
+            },
         Err(_) -> None,
     };
     diagDiscardSpeculativeWarnings();
@@ -1925,32 +2192,27 @@ def inferAmbigCond(
     fAnnot: Option Scheme,
     info: AmbigCondInfo,
     expectedOpt: Option Type
-): Result Form String = match info.aciHead {
+): Result Form String = {
+    ctx.ambigCallCount <- @ctx.ambigCallCount + 1;
+    match info.aciHead {
     AchHeader(hk, fpatOpt, hsp, fnm1, fexpr1Outer, fexpr1Body, fexpr2Body, bsp1, pfs) -> {
         let qUpper1 = ambigExtractRightmostExprVar(info.aciLhs);
         let qUpper2 = ambigLastTailVar(info.aciTail);
         let (_, u1Exact) = ambigCheckStructCtor(ctx, qUpper1, fnm1, sp);
         let (_, u2Exact) = ambigCheckStructCtor(ctx, qUpper2, info.aciFieldName, sp);
-        let (spineHead0, spineItems0) = ambigUnflattenRightSpine(info.aciLhs);
-        let buildCandBWith = (sh: Form, sitems: List AmbigTailItem, pfsUse: List AmbigPostfix, tailUse: List AmbigTailItem) -> {
-            let condB = match sitems {
-                Nil -> {
-                    let headB = ambigApplyPostfixesToRightmostStruct(sh, fnm1, fexpr1Outer, bsp1, pfsUse);
-                    ambigFoldInfix(ctx, headB, tailUse)
-                },
-                _ -> {
-                    let sitemsB = ambigReplaceLastTailWithStructPostfixes(sitems, fnm1, fexpr1Outer, bsp1, pfsUse);
-                    ambigFoldInfix(ctx, sh, listAppend(sitemsB, tailUse))
-                },
-            };
+        let buildCandBWith = (lhsUse: Form, pfsUse: List AmbigPostfix, tailUse: List AmbigTailItem) -> {
+            let condB = match ambigAttachToRightmost(ctx, lhsUse, fnm1, fexpr1Outer, bsp1, pfsUse, tailUse) {
+                Some(cb) -> Ok(cb),
+                None -> Err(typeErr(sp, "internal error: could not rebuild ambiguous struct header candidate")),
+            }?;
             let block2 = mkForm(info.aciBlockSpan, ExBlock([fexpr2Body]));
             if (hk == 0) {
-                Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExIf(condB, block2, mkForm(block2.pos, ExLit(LitUnit))) }
+                Ok(Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExIf(condB, block2, mkForm(block2.pos, ExLit(LitUnit))) })
             } else if (hk == 1) {
-                Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExWhile(condB, block2) }
+                Ok(Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExWhile(condB, block2) })
             } else {
                 let pat = match fpatOpt { Some(p) -> p, None -> PatWild };
-                Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExFor(pat, condB, block2, None) }
+                Ok(Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExFor(pat, condB, block2, None) })
             }
         };
         let buildCandAWith = (lhsA: Form, pfsUse: List AmbigPostfix, tailUse: List AmbigTailItem) -> {
@@ -1976,19 +2238,20 @@ def inferAmbigCond(
                 None -> Ok(rawCand),
             };
         if (u1Exact && !u2Exact) {
-            let finalForm = desugarCand(buildCandBWith(spineHead0, spineItems0, pfs, info.aciTail))?;
+            let rawB = buildCandBWith(info.aciLhs, pfs, info.aciTail)?;
+            let finalForm = desugarCand(rawB)?;
             inferFormExpected(ctx, env, finalForm, expectedOpt)
         } else if (u1Exact && u2Exact) {
             let hasDeferredTry = !ctx.probeUnwrapTry && match info.aciTry { Some(_) -> true, None -> false };
             let sharedEnvCell: Cell TypeEnv = cell env;
             let sharedRepls: Map String Form = mapNew();
             let hasSharedHoist = cell false;
-            let hoistShared = (e: Form) -> {
+            let hoistShared = (e: Form, inLoopFlag: Bool) -> {
                 let hasNested = anyNode(e, n -> match n.node { ExAmbigCond(_) -> true, _ -> false });
                 if (!hasNested || (hasDeferredTry && formContainsTry(e))) Ok(e)
                 else {
                     let savedInLoop = @ctx.inLoop;
-                    if (hk == 1) { ctx.inLoop <- true };
+                    if (inLoopFlag) { ctx.inLoop <- true };
                     let ieRes = inferForm(ctx, @sharedEnvCell, e);
                     ctx.inLoop <- savedInLoop;
                     let ie = ieRes?;
@@ -2001,23 +2264,15 @@ def inferAmbigCond(
                     Ok(mkForm(ie.pos, ExVar(nm)))
                 }
             };
-            let (shUse, sitemsUse, lhsAUse) = match spineItems0 {
-                Nil -> (spineHead0, Nil, info.aciLhs),
-                _ -> {
-                    let sh1 = hoistShared(spineHead0)?;
-                    let si1 = ambigHoistTailNonLast(spineItems0, hoistShared)?;
-                    let lhsA1 = if (@hasSharedHoist) ambigFoldInfix(ctx, sh1, si1) else info.aciLhs;
-                    (sh1, si1, lhsA1)
-                },
-            };
-            let pfsUse = ambigHoistPostfixes(pfs, hoistShared)?;
-            let tailUse = ambigHoistTailNonLast(info.aciTail, hoistShared)?;
+            let lhsUse = ambigHoistSharedInLhs(info.aciLhs, hk == 1, Nil, hoistShared)?;
+            let pfsUse = ambigHoistPostfixes(pfs, e -> hoistShared(e, hk == 1))?;
+            let tailUse = ambigHoistTailNonLast(info.aciTail, e -> hoistShared(e, hk == 1))?;
             let probeEnvCell: Cell TypeEnv = cell @sharedEnvCell;
             let hasProbeHoist = cell false;
-            let hoistProbeOnly = (e: Form) -> {
+            let hoistProbeOnly = (e: Form, inLoopFlag: Bool) -> {
                 let hasNested = anyNode(e, n -> match n.node { ExAmbigCond(_) -> true, _ -> false });
                 if (!hasNested || !hasDeferredTry || !formContainsTry(e)) Ok(e)
-                else match ambigProbeTryExprType(ctx, @probeEnvCell, e, hk == 1) {
+                else match ambigProbeTryExprType(ctx, @probeEnvCell, e, inLoopFlag) {
                     Some(pt) -> {
                         let id = @ctx.unique;
                         ctx.unique <- id + 1;
@@ -2029,19 +2284,14 @@ def inferAmbigCond(
                     None -> Ok(e),
                 }
             };
-            let (shProbe, sitemsProbe, lhsAProbe) = match sitemsUse {
-                Nil -> (shUse, Nil, lhsAUse),
-                _ -> {
-                    let shP = hoistProbeOnly(shUse)?;
-                    let siP = ambigHoistTailNonLast(sitemsUse, hoistProbeOnly)?;
-                    let lhsAP = if (@hasProbeHoist) ambigFoldInfix(ctx, shP, siP) else lhsAUse;
-                    (shP, siP, lhsAP)
-                },
+            let lhsProbe = ambigHoistSharedInLhs(lhsUse, hk == 1, Nil, hoistProbeOnly)?;
+            let pfsProbe = ambigHoistPostfixes(pfsUse, e -> hoistProbeOnly(e, hk == 1))?;
+            let tailProbe = ambigHoistTailNonLast(tailUse, e -> hoistProbeOnly(e, hk == 1))?;
+            let candBProbeRes = match buildCandBWith(lhsProbe, pfsProbe, tailProbe) {
+                Ok(rawB) -> desugarCand(rawB),
+                Err(e) -> Err(e),
             };
-            let pfsProbe = ambigHoistPostfixes(pfsUse, hoistProbeOnly)?;
-            let tailProbe = ambigHoistTailNonLast(tailUse, hoistProbeOnly)?;
-            let candBProbeRes = desugarCand(buildCandBWith(shProbe, sitemsProbe, pfsProbe, tailProbe));
-            let candAProbeRes = desugarCand(buildCandAWith(lhsAProbe, pfsProbe, tailProbe));
+            let candAProbeRes = desugarCand(buildCandAWith(lhsProbe, pfsProbe, tailProbe));
             let okB = match candBProbeRes {
                 Ok(cb) -> ambigCandidateTypechecks(ctx, @probeEnvCell, cb, expectedOpt),
                 Err(_) -> false,
@@ -2052,8 +2302,10 @@ def inferAmbigCond(
             };
             let finalForm =
                 if (@hasProbeHoist) {
-                    if (okB && !okA) desugarCand(buildCandBWith(shUse, sitemsUse, pfsUse, tailUse))?
-                    else desugarCand(buildCandAWith(lhsAUse, pfsUse, tailUse))?
+                    if (okB && !okA) {
+                        let rawB = buildCandBWith(lhsUse, pfsUse, tailUse)?;
+                        desugarCand(rawB)?
+                    } else desugarCand(buildCandAWith(lhsUse, pfsUse, tailUse))?
                 } else {
                     if (okB && !okA) candBProbeRes? else candAProbeRes?
                 };
@@ -2283,6 +2535,7 @@ def inferAmbigCond(
             }
         }
     },
+    }
 }
 
 def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String =
@@ -9516,7 +9769,7 @@ def inferProgramOnceExTrackMain(
         eprintLn("[phase] pass1_4_ms=" + intToStr((tP14 - tInf0) / 1000000) + " pass5_ms=" + intToStr((tP5 - tP14) / 1000000))
     };
     let canParallel = resolveInferMaxJobs() > 1 && listLen(allDefs) >= 64;
-    if (!canParallel) {
+    let outRes = if (!canParallel) {
         inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck, mainFailedOutOpt)
     } else {
         let snapUnique = @ctx.unique;
@@ -9550,7 +9803,12 @@ def inferProgramOnceExTrackMain(
             },
             other -> other,
         }
-    }
+    };
+    match getEnv("SIDRA_TRACE_AMBIG_COUNT") {
+        Some("1") -> eprintLn("[ambig] calls=" + intToStr(@ctx.ambigCallCount)),
+        _ -> (),
+    };
+    outRes
 }
 
 def ufFindRoot(parent: MutArray Int, x0: Int): Int = {
@@ -9928,6 +10186,7 @@ def inferProgramPass6And7(
                     preCtx.wanted <- Nil;
                     preCtx.pendingFields <- Nil;
                     preCtx.pendingNumLits <- Nil;
+                    let savedPreTouched = tySubstBeginTxn(preCtx.subst);
                     let sccOk = cell true;
                     forEach(orderedMembers, unm -> match mapGet(unannMap, unm) {
                         Some((d, f)) -> {
@@ -9965,8 +10224,9 @@ def inferProgramPass6And7(
                             }
                         } else None;
                     match remWsOpt {
-                        None -> (),
-                        Some(remWs) ->
+                        None -> tySubstRollbackTxn(preCtx.subst, savedPreTouched),
+                        Some(remWs) -> {
+                            tySubstCommitTxn(preCtx.subst);
                             forEach(sccNodes, snm ->
                                 forEach(mapGet(prePh, snm), ph -> {
                                     let zt = zonkType(preCtx.subst, ph);
@@ -10006,7 +10266,8 @@ def inferProgramPass6And7(
                                         },
                                     }
                                 })
-                            ),
+                            )
+                        },
                     }
                 });
                 diagDiscardSpeculativeWarnings();
