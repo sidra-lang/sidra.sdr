@@ -1,0 +1,160 @@
+// Native stdlib deterministic resource cleanup test (`sys.net`, `sys.poll`, `sys.gc`, `sys.fs`, `sys.proc`)
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.conc.{spawn, await}
+use sys.env.{argCount, argAt}
+use sys.net.{tcpListen, tcpLocalPort, tcpAccept, tcpConnect, tcpRead, tcpWrite, tcpCloseListener}
+use sys.poll.{pollerNew, pollerClose, pollerWaker, wake}
+use sys.gc.{scopedPin, scopedPinDeref, scopedPinTryDeref, scopedPinIsValid, scopedPinRelease}
+use sys.fs.{writeFile, readFile, readFileBytes, removeFile, withMmap, mmapLen}
+use sys.proc.{command, cmdStdio, Piped, Null, spawn as procSpawn, childStdout, childWait, scopedPipe, scopedPipeReadBytes, scopedPipeClose}
+use std.bytes.{bytesLen, bytesZeroed, bytesSliceToString}
+use std.str.{intToStr}
+
+def mustOk(r: Result a String, label: String): a = match r {
+    Ok(v) -> v,
+    Err(e) -> panic(label + ": " + e),
+}
+
+def failEarly(msg: String): Result Int String = Err(msg)
+
+def earlyFailTcp(portOut: Cell Int): Result Int String = {
+    let listener = tcpListen("127.0.0.1", 0)?;
+    portOut <- tcpLocalPort(listener);
+    // `?` early return must deterministically drop & close `listener`!
+    let _ = failEarly("intentional early exit")?;
+    Ok(0)
+}
+
+def testTcpDrop(): Void = {
+    // 1. TcpListener dropped automatically on `?` early return -> port immediately rebindable
+    let portCell = cell 0;
+    let _ = earlyFailTcp(portCell);
+    let port = @portCell;
+    if (port <= 0) panic("expected valid bound port");
+    {
+        let rebound = mustOk(tcpListen("127.0.0.1", port), "rebind after Drop");
+        let p2 = tcpLocalPort(rebound);
+        if (p2 != port) panic("rebound port mismatch")
+    };
+
+    // 2. TcpStream dropped automatically at scope exit -> server observes EOF cleanly
+    let listener = mustOk(tcpListen("127.0.0.1", 0), "tcpListen2");
+    let p = tcpLocalPort(listener);
+    let srv = spawn(() -> {
+        let s = mustOk(tcpAccept(listener), "tcpAccept");
+        let first = mustOk(tcpRead(s, 64), "tcpRead1");
+        let eof = mustOk(tcpRead(s, 64), "tcpRead2");
+        first + "|" + intToStr(strLen(eof))
+    });
+    {
+        let cli = mustOk(tcpConnect("127.0.0.1", p), "tcpConnect");
+        let _ = mustOk(tcpWrite(cli, "raii"), "tcpWrite");
+        ()
+    };
+    let srvOut = await(srv);
+    if (srvOut != "raii|0") panic("expected raii|0, got: " + srvOut);
+    // Explicit close remains idempotent alongside Drop
+    tcpCloseListener(listener);
+    tcpCloseListener(listener)
+}
+
+def returnPollPanic(): sys.poll.Poller = panic("pollerNew failed")
+
+def earlyFailPoller(): Result Int String = {
+    let _p = match pollerNew() {
+        Ok(p) -> p,
+        Err(_) -> returnPollPanic(),
+    };
+    let _ = failEarly("early")?;
+    Ok(0)
+}
+
+def testPollerDrop(): Void = {
+    let i = cell 0;
+    while (@i < 64) {
+        let p = match pollerNew() {
+            Ok(x) -> x,
+            Err(_) -> panic("pollerNew loop failed at " + intToStr(@i)),
+        };
+        let w = pollerWaker(p);
+        let _ = wake(w);
+        i <- @i + 1
+    };
+    let _ = earlyFailPoller();
+    let p2 = match pollerNew() {
+        Ok(x) -> x,
+        Err(_) -> panic("pollerNew2 failed"),
+    };
+    pollerClose(p2);
+    pollerClose(p2)
+}
+
+def earlyFailPin(wasValidInside: Cell Bool): Result Int String = {
+    let sp = scopedPin("pinned-payload");
+    wasValidInside <- (scopedPinIsValid(sp) && scopedPinDeref(sp) == "pinned-payload");
+    let _ = failEarly("fail")?;
+    Ok(0)
+}
+
+def testScopedPinDrop(): Void = {
+    let validIn = cell false;
+    let _ = earlyFailPin(validIn);
+    if (!@validIn) panic("ScopedPin was not valid inside scope");
+    let sp = scopedPin(12345);
+    if (!scopedPinIsValid(sp)) panic("sp should be valid");
+    if (scopedPinDeref(sp) != 12345) panic("sp deref mismatch");
+    scopedPinRelease(sp);
+    if (scopedPinIsValid(sp)) panic("sp should be invalid after release");
+    match scopedPinTryDeref(sp) {
+        None -> (),
+        Some(_) -> panic("sp tryDeref should be None after release"),
+    };
+    scopedPinRelease(sp)
+}
+
+def testFsDeferAndMmapDrop(tmpPath: String): Void = {
+    mustOk(writeFile(tmpPath, "hello-defer-drop"), "writeFile");
+    defer { let _ = removeFile(tmpPath); () };
+    let txt = mustOk(readFile(tmpPath), "readFile");
+    if (txt != "hello-defer-drop") panic("readFile mismatch: " + txt);
+    let bs = mustOk(readFileBytes(tmpPath), "readFileBytes");
+    if (bytesLen(bs) != 16) panic("readFileBytes len mismatch");
+    let mmLen = mustOk(withMmap(tmpPath, m -> mmapLen(m)), "withMmap");
+    if (mmLen != 16) panic("withMmap len mismatch")
+}
+
+def testScopedPipeDrop(): Void = {
+    let cmd = cmdStdio(command("sh", ["-c", "printf 'scoped-pipe-ok'"]), Null, Piped, Null);
+    match procSpawn(cmd) {
+        Err(_) -> (),
+        Ok(child) -> {
+            match childStdout(child) {
+                None -> panic("expected piped stdout"),
+                Some(rawPipe) -> {
+                    let sp = scopedPipe(rawPipe);
+                    let buf = bytesZeroed(64);
+                    let n = mustOk(scopedPipeReadBytes(sp, buf, 64), "scopedPipeReadBytes");
+                    let s = bytesSliceToString(buf, 0, n);
+                    if (s != "scoped-pipe-ok") panic("scoped pipe mismatch: " + s);
+                    // Explicit close is idempotent alongside Drop
+                    scopedPipeClose(sp);
+                    scopedPipeClose(sp)
+                },
+            };
+            let _ = childWait(child);
+            ()
+        },
+    }
+}
+
+def main(): Void = {
+    testTcpDrop();
+    testPollerDrop();
+    testScopedPinDrop();
+    let tmp = if (argCount() > 1) argAt(1) else "/tmp/sidra_defer_drop_stdlib_test.txt";
+    testFsDeferAndMmapDrop(tmp);
+    testScopedPipeDrop();
+    printLn("DEFER_DROP_STDLIB_OK")
+}

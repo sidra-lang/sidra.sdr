@@ -1,0 +1,1620 @@
+// Deterministic Scope-Exit `Drop` Elaboration & Structural Drop Glue (`core.drop`)
+//
+// Runs immediately after monomorphization (when all types and concept instances are
+// concrete) and before Core optimization passes, so Native/iOS (LLVM), WasmGC, JS,
+// Core Interpreter, and SMT Verification all share identical deterministic drop semantics.
+
+use std.option.{Option, Some, None, mapOption, unwrapOr}
+use std.list.{listRev, listAppend, listLen, listMap, listFilter}
+use std.control.{Foldable, forEach, foldl, any, all}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove}
+use std.str.{intToStr, strStartsWith}
+use ast.{
+    Span, Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
+    Scheme, ScmMono,
+    schemeBody, listContainsStr, sortUniqueStrings, assocLookup,
+    LitBool, LitUnit,
+    UnNot,
+    VarDecl,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct, patBoundNames,
+    Plate, eachChild, anyNode, mapChildren
+}
+use infer.{
+    AdtInfo, VariantInfo, InstanceInfo,
+    mangleType, applyExplicitSubst, buildPairMap
+}
+use core.ir.{
+    ClosureSpec, TaggedTerm, CoreArm,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
+    TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
+    TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    FunDef, withFunBody, GlobalValDef, Instantiation,
+    adtHeadAndArgs,
+    KCtx, kInstancesForConcept
+}
+use core.mono.{resolveDropMethod, drainAdditionalInstantiations}
+
+// ============================================================================
+// Strip `$gs$drop_exit` Markers (Fast Path When No `Drop` Instances Exist)
+// ============================================================================
+
+def termHasDropExitMarker(tm: TaggedTerm): Bool =
+    anyNode(tm, n -> match n.tnode {
+        TmApplyDir(vd, _) -> vd.vname == "$gs$drop_exit",
+        _ -> false,
+    })
+
+pub def stripDropExitMarkers(tm: TaggedTerm): TaggedTerm =
+    if (!termHasDropExitMarker(tm)) tm
+    else match tm.tnode {
+        TmApplyDir(vd, _) if (vd.vname == "$gs$drop_exit") ->
+            TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+        _ -> mapChildren(tm, stripDropExitMarkers),
+    }
+
+// ============================================================================
+// Context, Type-Needs-Drop Cache & Structural Drop Glue Synthesis
+// ============================================================================
+
+data DropCtx {
+    dcKCtx: KCtx,
+    dcFns: Map String FunDef,
+    dcNewFnNamesRev: Cell (List String),
+    dcNeedsDropCache: Map String Bool,
+    dcGlueByMangled: Map String String,
+    dcDropImplSet: Map String Bool,
+    dcDiscoveredInstsRev: Cell (List Instantiation),
+    dcParamConsumes: Map String (MutArray Bool),
+    dcFvConsumes: Map String (MutArray Bool),
+    dcReturnsBorrowed: Map String Bool,
+    dcNextId: Cell Int,
+}
+
+def dcFreshId(dc: DropCtx): Int = {
+    let n = @dc.dcNextId + 1;
+    dc.dcNextId <- n;
+    n
+}
+
+def isBuiltinNonRecDropHead(name: String): Bool =
+    name == "Int" || name == "Int32" || name == "Int64" || name == "UInt16"
+    || name == "Float" || name == "Float32" || name == "Bool" || name == "Char"
+    || name == "String" || name == "Void" || name == "Ptr" || name == "ScopedPtr"
+    || name == "ForeignPtr" || name == "AtomicInt" || name == "Cell"
+    || name == "MutArray" || name == "ImmArray" || name == "MVar" || name == "Chan"
+    || name == "Task" || name == "Actor" || name == "GCHandle" || name == "CFnPtr"
+    || name == "Simd" || name == "CArray"
+
+def hasDirectDropInstance(dc: DropCtx, ty: Type): Bool =
+    match resolveDropMethod(dc.dcKCtx, ty) {
+        Some(_) -> true,
+        None -> false,
+    }
+
+def instantiateVariantFieldTypes(ainfo: AdtInfo, targs: List Type, vi: VariantInfo): List Type =
+    match ainfo.typeParams {
+        Nil -> vi.fieldTypes,
+        tps -> {
+            let sub = buildPairMap(tps, targs);
+            listMap(vi.fieldTypes, ft -> applyExplicitSubst(ft, sub))
+        },
+    }
+
+def isVisitingKey(visiting: Map String Bool, key: String): Bool =
+    match mapGet(visiting, key) {
+        Some(true) -> true,
+        _ -> false,
+    }
+
+def typeNeedsDropRec(
+    dc: DropCtx,
+    ty: Type,
+    visitingHeads: Map String Bool,
+    hitCycle: Cell Bool
+): Bool = {
+    let key = mangleType(ty);
+    match mapGet(dc.dcNeedsDropCache, key) {
+        Some(v) -> v,
+        None ->
+            if (hasDirectDropInstance(dc, ty)) {
+                mapInsert(dc.dcNeedsDropCache, key, true);
+                true
+            } else match ty {
+                TyTuple(es) -> {
+                    let subCycle = cell false;
+                    let anySub = any(es, e -> typeNeedsDropRec(dc, e, visitingHeads, subCycle));
+                    if (@subCycle) hitCycle <- true;
+                    if (anySub || !@subCycle) mapInsert(dc.dcNeedsDropCache, key, anySub);
+                    anySub
+                },
+                _ -> match adtHeadAndArgs(ty) {
+                    (Some(head), targs) ->
+                        if (isBuiltinNonRecDropHead(head)) {
+                            mapInsert(dc.dcNeedsDropCache, key, false);
+                            false
+                        } else if (isVisitingKey(visitingHeads, head)) {
+                            // Already expanding this ADT head (handles both regular & non-regular recursive ADTs):
+                            // do not re-expand `head`'s variants; only check newly introduced type arguments.
+                            hitCycle <- true;
+                            let argCycle = cell false;
+                            any(targs, ta -> typeNeedsDropRec(dc, ta, visitingHeads, argCycle))
+                        } else match mapGet(dc.dcKCtx.kAdtReg, head) {
+                            None -> {
+                                mapInsert(dc.dcNeedsDropCache, key, false);
+                                false
+                            },
+                            Some(ainfo) -> {
+                                mapInsert(visitingHeads, head, true);
+                                let subCycle = cell false;
+                                let anySub = any(ainfo.variants, (vi: VariantInfo) -> {
+                                    let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                                    any(fts, ft -> typeNeedsDropRec(dc, ft, visitingHeads, subCycle))
+                                });
+                                mapInsert(visitingHeads, head, false);
+                                if (@subCycle) hitCycle <- true;
+                                if (anySub || !@subCycle) mapInsert(dc.dcNeedsDropCache, key, anySub);
+                                anySub
+                            },
+                        },
+                    (None, _) -> {
+                        mapInsert(dc.dcNeedsDropCache, key, false);
+                        false
+                    },
+                },
+            },
+    }
+}
+
+def typeNeedsDrop(dc: DropCtx, ty: Type): Bool = {
+    let key = mangleType(ty);
+    match mapGet(dc.dcNeedsDropCache, key) {
+        Some(v) -> v,
+        None -> {
+            let visitingHeads: Map String Bool = mapNew();
+            let hitCycle = cell false;
+            let res = typeNeedsDropRec(dc, ty, visitingHeads, hitCycle);
+            mapInsert(dc.dcNeedsDropCache, key, res);
+            res
+        },
+    }
+}
+
+def typeHasDropFields(dc: DropCtx, ty: Type): Bool = match ty {
+    TyTuple(es) -> any(es, e -> typeNeedsDrop(dc, e)),
+    _ -> match adtHeadAndArgs(ty) {
+        (Some(head), targs) ->
+            if (isBuiltinNonRecDropHead(head)) false
+            else match mapGet(dc.dcKCtx.kAdtReg, head) {
+                None -> false,
+                Some(ainfo) -> any(ainfo.variants, (vi: VariantInfo) -> {
+                    let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                    any(fts, ft -> typeNeedsDrop(dc, ft))
+                }),
+            },
+        (None, _) -> false,
+    },
+}
+
+def mkDropCallDirect(sp: Span, fnName: String, argTy: Type, argTm: TaggedTerm): TaggedTerm =
+    TaggedTerm {
+        tspan: sp,
+        tscm: ScmMono(TyVoid),
+        tnode: TmApplyDir(
+            VarDecl { vname: fnName, vscm: ScmMono(TyArr(TyVoid, [argTy], TyVoid)) },
+            [argTm]
+        ),
+    }
+
+def prependVoidTm(sp: Span, first: TaggedTerm, second: TaggedTerm): TaggedTerm =
+    match first.tnode {
+        TmLit(LitUnit) -> second,
+        _ -> match second.tnode {
+            TmLit(LitUnit) -> match schemeBody(first.tscm) {
+                TyVoid -> first,
+                _ -> TaggedTerm { tspan: sp, tscm: second.tscm, tnode: TmBlock([first, second]) },
+            },
+            TmBlock(xs) -> TaggedTerm { tspan: sp, tscm: second.tscm, tnode: TmBlock(Cons(first, xs)) },
+            _ -> TaggedTerm { tspan: sp, tscm: second.tscm, tnode: TmBlock([first, second]) },
+        },
+    }
+
+def sequenceVoidList(sp: Span, stmts: List TaggedTerm): TaggedTerm = match stmts {
+    Nil -> TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+    Cons(only, Nil) -> only,
+    _ -> TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmBlock(stmts) },
+}
+
+/// Ensure drop glue function exists for `ty` (which must satisfy `typeNeedsDrop(dc, ty)`),
+/// returning the callable function name (`implName` directly when no fields need drop,
+/// or `__sdr_drop_glue_<mangled>` when structural field drops are needed).
+def ensureDropGlueFnDepth(dc: DropCtx, sp: Span, ty: Type, headDepth: Map String Int): String = {
+    let mangled = mangleType(ty);
+    match mapGet(dc.dcGlueByMangled, mangled) {
+        Some(existing) -> existing,
+        None -> {
+            let directOpt = resolveDropMethod(dc.dcKCtx, ty);
+            let directFnOpt: Option String = match directOpt {
+                Some((implName, _, instOpt)) -> {
+                    mapInsert(dc.dcDropImplSet, implName, true);
+                    forEach(instOpt, inst -> dc.dcDiscoveredInstsRev <- Cons(inst, @dc.dcDiscoveredInstsRev));
+                    Some(implName)
+                },
+                None -> None,
+            };
+            let hasFields = typeHasDropFields(dc, ty);
+            match (directFnOpt, hasFields) {
+                (Some(implName), false) -> {
+                    mapInsert(dc.dcGlueByMangled, mangled, implName);
+                    implName
+                },
+                _ -> {
+                    let glueName = "__sdr_drop_glue_" + mangled;
+                    mapInsert(dc.dcGlueByMangled, mangled, glueName);
+                    mapInsert(dc.dcDropImplSet, glueName, true);
+                    let selfName = ".drop_self";
+                    let selfVd = VarDecl { vname: selfName, vscm: ScmMono(ty) };
+                    let selfVar = TaggedTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmVar(selfName) };
+                    let preStmts: List TaggedTerm = match directFnOpt {
+                        Some(implName) -> [mkDropCallDirect(sp, implName, ty, selfVar)],
+                        None -> Nil,
+                    };
+                    let fieldDropTerm: TaggedTerm = match ty {
+                        TyTuple(es) -> {
+                            let idx = cell 0;
+                            let patsRev: Cell (List Pattern) = cell Nil;
+                            let callsRev: Cell (List TaggedTerm) = cell Nil;
+                            forEach(es, et -> {
+                                let k = @idx;
+                                idx <- k + 1;
+                                if (typeNeedsDrop(dc, et)) {
+                                    let fnm = ".df_" + intToStr(k);
+                                    let gfn = ensureDropGlueFnDepth(dc, sp, et, headDepth);
+                                    patsRev <- Cons(PatVar(fnm, sp), @patsRev);
+                                    callsRev <- Cons(
+                                        mkDropCallDirect(sp, gfn, et, TaggedTerm { tspan: sp, tscm: ScmMono(et), tnode: TmVar(fnm) }),
+                                        @callsRev
+                                    )
+                                } else {
+                                    patsRev <- Cons(PatWild, @patsRev)
+                                }
+                            });
+                            let arm = CoreArm {
+                                caPat: PatTuple(listRev(@patsRev)),
+                                caGuard: None,
+                                caBody: sequenceVoidList(sp, listRev(@callsRev)),
+                            };
+                            TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmMatch(selfVar, [arm]) }
+                        },
+                        _ -> match adtHeadAndArgs(ty) {
+                            (Some(head), targs) -> {
+                                let curD = match mapGet(headDepth, head) { Some(d) -> d, None -> 0 };
+                                if (curD >= 4) {
+                                    TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
+                                } else match mapGet(dc.dcKCtx.kAdtReg, head) {
+                                    None -> TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+                                    Some(ainfo) -> {
+                                        mapInsert(headDepth, head, curD + 1);
+                                        let arms = listMap(ainfo.variants, (vi: VariantInfo) -> {
+                                            let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                                            let idx = cell 0;
+                                            let patsRev: Cell (List Pattern) = cell Nil;
+                                            let callsRev: Cell (List TaggedTerm) = cell Nil;
+                                            forEach(fts, ft -> {
+                                                let k = @idx;
+                                                idx <- k + 1;
+                                                if (typeNeedsDrop(dc, ft)) {
+                                                    let fnm = ".df_" + intToStr(k);
+                                                    let gfn = ensureDropGlueFnDepth(dc, sp, ft, headDepth);
+                                                    patsRev <- Cons(PatVar(fnm, sp), @patsRev);
+                                                    callsRev <- Cons(
+                                                        mkDropCallDirect(sp, gfn, ft, TaggedTerm { tspan: sp, tscm: ScmMono(ft), tnode: TmVar(fnm) }),
+                                                        @callsRev
+                                                    )
+                                                } else {
+                                                    patsRev <- Cons(PatWild, @patsRev)
+                                                }
+                                            });
+                                            CoreArm {
+                                                caPat: PatCtor(vi.vname, listRev(@patsRev)),
+                                                caGuard: None,
+                                                caBody: sequenceVoidList(sp, listRev(@callsRev)),
+                                            }
+                                        });
+                                        mapInsert(headDepth, head, curD);
+                                        TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmMatch(selfVar, arms) }
+                                    },
+                                }
+                            },
+                            (None, _) -> TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+                        },
+                    };
+                    let fullBody = match preStmts {
+                        Nil -> fieldDropTerm,
+                        _ -> sequenceVoidList(sp, listAppend(preStmts, [fieldDropTerm])),
+                    };
+                    let glueFd = FunDef {
+                        fnName: glueName,
+                        fnSpan: sp,
+                        fnScm: ScmMono(TyArr(TyVoid, [ty], TyVoid)),
+                        fnParams: [selfVd],
+                        fnFvs: Nil,
+                        fnBody: fullBody,
+                    };
+                    mapInsert(dc.dcFns, glueName, glueFd);
+                    mapInsert(dc.dcKCtx.kGlobalFns, glueName, glueFd);
+                    mapInsert(dc.dcKCtx.kTopDirect, glueName, glueName);
+                    dc.dcNewFnNamesRev <- Cons(glueName, @dc.dcNewFnNamesRev);
+                    glueName
+                },
+            }
+        },
+    }
+}
+
+def ensureDropGlueFn(dc: DropCtx, sp: Span, ty: Type): String =
+    ensureDropGlueFnDepth(dc, sp, ty, mapNew())
+
+// ============================================================================
+// Interprocedural Ownership / Escape Summary (Fixed-Point Over Concrete Fns)
+// ============================================================================
+
+def isDirectDropCallee(dc: DropCtx, fnName: String): Bool =
+    fnName == "drop"
+    || strStartsWith(fnName, "__sdr_drop_glue_")
+    || mapContains(dc.dcDropImplSet, fnName)
+    || match mapGet(dc.dcKCtx.kOrigFnNames, fnName) {
+        Some(orig) -> mapContains(dc.dcDropImplSet, orig),
+        None -> false,
+    }
+
+def isEscapingBuiltinCallArg(fnName: String, argIdx: Int): Bool =
+    if (fnName == "cellNew" || fnName == "$gs$cellNew") argIdx == 0
+    else if (fnName == "cellSet" || fnName == "$gs$cellSet") argIdx == 1
+    else if (fnName == "arrayNew") argIdx == 1
+    else if (fnName == "arraySet") argIdx == 2
+    else if (fnName == "gcPin" || fnName == "sys.gc.pin") argIdx == 0
+    else if (fnName == "mvarNew" || fnName == "mvarPut" || fnName == "chanSend") argIdx >= 0
+    else if (strStartsWith(fnName, "__conc")) true
+    else false
+
+def isBorrowedReadCall(fnName: String): Bool =
+    fnName == "cellGet"
+    || fnName == "$gs$cellGet"
+    || fnName == "arrayGet"
+    || fnName == "immArrayGet"
+    || fnName == "gcDeref"
+    || fnName == "__gcUnboxHandlePtr"
+
+def isParamConsumedInSummary(dc: DropCtx, fnName: String, argIdx: Int): Bool =
+    if (isDirectDropCallee(dc, fnName) || isEscapingBuiltinCallArg(fnName, argIdx)) true
+    else match mapGet(dc.dcParamConsumes, fnName) {
+        Some(arr) -> if (argIdx >= 0 && argIdx < arrayLen(arr)) arrayGet(arr, argIdx) else false,
+        None -> false,
+    }
+
+def isFvConsumedInSummary(dc: DropCtx, fnName: String, fvIdx: Int): Bool =
+    match mapGet(dc.dcFvConsumes, fnName) {
+        Some(arr) -> if (fvIdx >= 0 && fvIdx < arrayLen(arr)) arrayGet(arr, fvIdx) else false,
+        None -> false,
+    }
+
+// Origin tags: >= 0 denotes param index; < 0 denotes fv index `-(tag + 1)`.
+def addUniqueInt(xs: List Int, v: Int): List Int =
+    if (any(xs, x -> x == v)) xs else Cons(v, xs)
+
+def unionIntLists(a: List Int, b: List Int): List Int =
+    foldl(b, a, (acc, x) -> addUniqueInt(acc, x))
+
+def collectTermOrigins(dc: DropCtx, tm: TaggedTerm, varOrigins: Map String (List Int)): List Int = match tm.tnode {
+    TmVar(v) -> match mapGet(varOrigins, v) { Some(os) -> os, None -> Nil },
+    TmTuple(es) -> foldl(es, Nil, (acc, e) -> unionIntLists(acc, collectTermOrigins(dc, e, varOrigins))),
+    TmMakeData(_, _, fs, _, _) -> foldl(fs, Nil, (acc, f) -> unionIntLists(acc, collectTermOrigins(dc, f, varOrigins))),
+    TmIf(_, t, e) -> unionIntLists(collectTermOrigins(dc, t, varOrigins), collectTermOrigins(dc, e, varOrigins)),
+    TmBlock(es) -> match listRev(es) {
+        Cons(last, _) -> collectTermOrigins(dc, last, varOrigins),
+        Nil -> Nil,
+    },
+    TmLet(vd, rhs, body) -> {
+        let rhsOrig = collectTermOrigins(dc, rhs, varOrigins);
+        let prev = mapGet(varOrigins, vd.vname);
+        mapInsert(varOrigins, vd.vname, rhsOrig);
+        let out = collectTermOrigins(dc, body, varOrigins);
+        match prev { Some(p) -> mapInsert(varOrigins, vd.vname, p), None -> mapInsert(varOrigins, vd.vname, Nil) };
+        out
+    },
+    TmMatch(sc, arms) -> {
+        let scOrig = collectTermOrigins(dc, sc, varOrigins);
+        let scTy = schemeBody(sc.tscm);
+        foldl(arms, Nil, (acc, a: CoreArm) -> {
+            let pvTypesRev = cell Nil;
+            collectPatVarTypesInto(dc, a.caPat, scTy, pvTypesRev);
+            let pvs = patBoundNames(a.caPat, Nil);
+            let saved = listMap(pvs, pv -> (pv, mapGet(varOrigins, pv)));
+            forEach(pvs, pv -> mapInsert(varOrigins, pv, Nil));
+            forEach(@pvTypesRev, ((pv, pty)) -> if (typeNeedsDrop(dc, pty)) mapInsert(varOrigins, pv, scOrig));
+            let res = collectTermOrigins(dc, a.caBody, varOrigins);
+            forEach(saved, ((pv, prev)) -> match prev {
+                Some(p) -> mapInsert(varOrigins, pv, p),
+                None -> mapInsert(varOrigins, pv, Nil),
+            });
+            unionIntLists(acc, res)
+        })
+    },
+    _ -> Nil,
+}
+
+def markOriginsConsumed(
+    origins: List Int,
+    paramArr: MutArray Bool,
+    fvArr: MutArray Bool,
+    changed: Cell Bool
+): Void =
+    forEach(origins, tag -> {
+        if (tag >= 0) {
+            if (tag < arrayLen(paramArr) && !arrayGet(paramArr, tag)) {
+                arraySet(paramArr, tag, true);
+                changed <- true
+            }
+        } else {
+            let fi = -(tag + 1);
+            if (fi >= 0 && fi < arrayLen(fvArr) && !arrayGet(fvArr, fi)) {
+                arraySet(fvArr, fi, true);
+                changed <- true
+            }
+        }
+    })
+
+def scanSummaryTerm(
+    dc: DropCtx,
+    tm: TaggedTerm,
+    inTailPos: Bool,
+    varOrigins: Map String (List Int),
+    paramArr: MutArray Bool,
+    fvArr: MutArray Bool,
+    changed: Cell Bool
+): Void = match tm.tnode {
+    TmLit(_) -> (),
+    TmGlobalVar(_) -> (),
+    TmVar(v) ->
+        if (inTailPos) {
+            forEach(mapGet(varOrigins, v), os -> markOriginsConsumed(os, paramArr, fvArr, changed))
+        },
+    TmTuple(es) ->
+        forEach(es, e -> scanSummaryTerm(dc, e, inTailPos, varOrigins, paramArr, fvArr, changed)),
+    TmMakeData(_, _, fs, _, _) ->
+        forEach(fs, f -> scanSummaryTerm(dc, f, inTailPos, varOrigins, paramArr, fvArr, changed)),
+    TmUn(_, e) ->
+        scanSummaryTerm(dc, e, false, varOrigins, paramArr, fvArr, changed),
+    TmBin(_, l, r) -> {
+        scanSummaryTerm(dc, l, false, varOrigins, paramArr, fvArr, changed);
+        scanSummaryTerm(dc, r, false, varOrigins, paramArr, fvArr, changed)
+    },
+    TmGetTag(e) ->
+        scanSummaryTerm(dc, e, false, varOrigins, paramArr, fvArr, changed),
+    TmWhile(c, b) -> {
+        scanSummaryTerm(dc, c, false, varOrigins, paramArr, fvArr, changed);
+        scanSummaryTerm(dc, b, false, varOrigins, paramArr, fvArr, changed)
+    },
+    TmIf(c, t, e) -> {
+        scanSummaryTerm(dc, c, false, varOrigins, paramArr, fvArr, changed);
+        scanSummaryTerm(dc, t, inTailPos, varOrigins, paramArr, fvArr, changed);
+        scanSummaryTerm(dc, e, inTailPos, varOrigins, paramArr, fvArr, changed)
+    },
+    TmBlock(stmts) -> {
+        let total = listLen(stmts);
+        let i = cell 0;
+        forEach(stmts, st -> {
+            let idx = @i;
+            i <- idx + 1;
+            scanSummaryTerm(dc, st, inTailPos && idx + 1 == total, varOrigins, paramArr, fvArr, changed)
+        })
+    },
+    TmLet(vd, rhs, body) -> {
+        scanSummaryTerm(dc, rhs, false, varOrigins, paramArr, fvArr, changed);
+        let rhsOrig = collectTermOrigins(dc, rhs, varOrigins);
+        let prev = mapGet(varOrigins, vd.vname);
+        mapInsert(varOrigins, vd.vname, rhsOrig);
+        scanSummaryTerm(dc, body, inTailPos, varOrigins, paramArr, fvArr, changed);
+        match prev {
+            Some(p) -> mapInsert(varOrigins, vd.vname, p),
+            None -> mapInsert(varOrigins, vd.vname, Nil),
+        }
+    },
+    TmMakeCls(vd, cls, cont) -> {
+        let fIdx = cell 0;
+        let capOrig = cell Nil;
+        forEach(cls.clsFvs, fv -> {
+            let k = @fIdx;
+            fIdx <- k + 1;
+            match mapGet(varOrigins, fv) {
+                Some(os) -> {
+                    capOrig <- unionIntLists(@capOrig, os);
+                    if (isFvConsumedInSummary(dc, cls.clsEntry, k)) {
+                        markOriginsConsumed(os, paramArr, fvArr, changed)
+                    }
+                },
+                None -> (),
+            }
+        });
+        let prev = mapGet(varOrigins, vd.vname);
+        mapInsert(varOrigins, vd.vname, @capOrig);
+        scanSummaryTerm(dc, cont, inTailPos, varOrigins, paramArr, fvArr, changed);
+        match prev {
+            Some(p) -> mapInsert(varOrigins, vd.vname, p),
+            None -> mapInsert(varOrigins, vd.vname, Nil),
+        }
+    },
+    TmApplyDir(callee, args) -> {
+        let idx = cell 0;
+        forEach(args, a -> {
+            let k = @idx;
+            idx <- k + 1;
+            let consumes = isParamConsumedInSummary(dc, callee.vname, k);
+            scanSummaryTerm(dc, a, consumes, varOrigins, paramArr, fvArr, changed);
+            if (consumes) {
+                markOriginsConsumed(collectTermOrigins(dc, a, varOrigins), paramArr, fvArr, changed)
+            }
+        })
+    },
+    TmApplyCls(clsTm, args) -> {
+        // Calling a closure does NOT escape the closure itself; its args may be stored/consumed.
+        scanSummaryTerm(dc, clsTm, false, varOrigins, paramArr, fvArr, changed);
+        forEach(args, a -> {
+            scanSummaryTerm(dc, a, true, varOrigins, paramArr, fvArr, changed);
+            markOriginsConsumed(collectTermOrigins(dc, a, varOrigins), paramArr, fvArr, changed)
+        })
+    },
+    TmMatch(sc, arms) -> {
+        scanSummaryTerm(dc, sc, false, varOrigins, paramArr, fvArr, changed);
+        let scOrig = collectTermOrigins(dc, sc, varOrigins);
+        let scTy = schemeBody(sc.tscm);
+        forEach(arms, (a: CoreArm) -> {
+            let pvTypesRev = cell Nil;
+            collectPatVarTypesInto(dc, a.caPat, scTy, pvTypesRev);
+            let pvs = patBoundNames(a.caPat, Nil);
+            let saved = listMap(pvs, pv -> (pv, mapGet(varOrigins, pv)));
+            forEach(pvs, pv -> mapInsert(varOrigins, pv, Nil));
+            forEach(@pvTypesRev, ((pv, pty)) -> if (typeNeedsDrop(dc, pty)) mapInsert(varOrigins, pv, scOrig));
+            forEach(a.caGuard, g -> scanSummaryTerm(dc, g, false, varOrigins, paramArr, fvArr, changed));
+            scanSummaryTerm(dc, a.caBody, inTailPos, varOrigins, paramArr, fvArr, changed);
+            forEach(saved, ((pv, prev)) -> match prev {
+                Some(p) -> mapInsert(varOrigins, pv, p),
+                None -> mapInsert(varOrigins, pv, Nil),
+            })
+        })
+    },
+}
+
+def termProducesBorrowedDrop(dc: DropCtx, tm: TaggedTerm, varBorrowed: Map String Bool): Bool =
+    if (!typeNeedsDrop(dc, schemeBody(tm.tscm))) false
+    else match tm.tnode {
+        TmGlobalVar(_) -> true,
+        TmVar(v) -> match mapGet(varBorrowed, v) { Some(true) -> true, _ -> false },
+        TmApplyDir(callee, _) ->
+            isBorrowedReadCall(callee.vname) || mapContains(dc.dcReturnsBorrowed, callee.vname),
+        TmTuple(es) -> any(es, e -> termProducesBorrowedDrop(dc, e, varBorrowed)),
+        TmMakeData(_, _, fs, _, _) -> any(fs, f -> termProducesBorrowedDrop(dc, f, varBorrowed)),
+        TmIf(_, t, e) -> termProducesBorrowedDrop(dc, t, varBorrowed) || termProducesBorrowedDrop(dc, e, varBorrowed),
+        TmBlock(stmts) -> match listRev(stmts) {
+            Cons(last, _) -> termProducesBorrowedDrop(dc, last, varBorrowed),
+            Nil -> false,
+        },
+        TmLet(vd, rhs, body) -> {
+            let rb = termProducesBorrowedDrop(dc, rhs, varBorrowed);
+            let prev = mapGet(varBorrowed, vd.vname);
+            mapInsert(varBorrowed, vd.vname, rb);
+            let res = termProducesBorrowedDrop(dc, body, varBorrowed);
+            match prev { Some(p) -> mapInsert(varBorrowed, vd.vname, p), None -> mapInsert(varBorrowed, vd.vname, false) };
+            res
+        },
+        TmMatch(sc, arms) -> {
+            let scB = termProducesBorrowedDrop(dc, sc, varBorrowed);
+            let scTy = schemeBody(sc.tscm);
+            any(arms, (a: CoreArm) -> {
+                let pvTypesRev = cell Nil;
+                collectPatVarTypesInto(dc, a.caPat, scTy, pvTypesRev);
+                let pvs = patBoundNames(a.caPat, Nil);
+                let saved = listMap(pvs, pv -> (pv, mapGet(varBorrowed, pv)));
+                forEach(pvs, pv -> mapInsert(varBorrowed, pv, false));
+                if (scB) {
+                    forEach(@pvTypesRev, ((pv, pty)) -> if (typeNeedsDrop(dc, pty)) mapInsert(varBorrowed, pv, true))
+                };
+                let res = termProducesBorrowedDrop(dc, a.caBody, varBorrowed);
+                forEach(saved, ((pv, prev)) -> match prev {
+                    Some(p) -> mapInsert(varBorrowed, pv, p),
+                    None -> mapInsert(varBorrowed, pv, false),
+                });
+                res
+            })
+        },
+        _ -> false,
+    }
+
+def computeParamEscapeSummary(dc: DropCtx, fnNames: List String): Void = {
+    forEach(fnNames, fnm -> forEach(mapGet(dc.dcFns, fnm), (fd: FunDef) -> {
+        if (!mapContains(dc.dcParamConsumes, fnm)) {
+            mapInsert(dc.dcParamConsumes, fnm, arrayNew(listLen(fd.fnParams), false))
+        };
+        if (!mapContains(dc.dcFvConsumes, fnm)) {
+            mapInsert(dc.dcFvConsumes, fnm, arrayNew(listLen(fd.fnFvs), false))
+        }
+    }));
+    let changed = cell true;
+    let iter = cell 0;
+    while (@changed && @iter < 64) {
+        changed <- false;
+        iter <- @iter + 1;
+        forEach(fnNames, fnm -> forEach(mapGet(dc.dcFns, fnm), (fd: FunDef) -> {
+            if (!mapContains(dc.dcReturnsBorrowed, fnm)) {
+                let varBorrowed: Map String Bool = mapNew();
+                if (termProducesBorrowedDrop(dc, fd.fnBody, varBorrowed)) {
+                    mapInsert(dc.dcReturnsBorrowed, fnm, true);
+                    changed <- true
+                }
+            };
+            match (mapGet(dc.dcParamConsumes, fnm), mapGet(dc.dcFvConsumes, fnm)) {
+                (Some(pArr), Some(fvArr)) -> {
+                    let varOrigins: Map String (List Int) = mapNew();
+                    let pi = cell 0;
+                    forEach(fd.fnParams, (p: VarDecl) -> {
+                        mapInsert(varOrigins, p.vname, [@pi]);
+                        pi <- @pi + 1
+                    });
+                    let fi = cell 0;
+                    forEach(fd.fnFvs, (fv: VarDecl) -> {
+                        mapInsert(varOrigins, fv.vname, [-(@fi + 1)]);
+                        fi <- @fi + 1
+                    });
+                    scanSummaryTerm(dc, fd.fnBody, true, varOrigins, pArr, fvArr, changed)
+                },
+                _ -> (),
+            }
+        }))
+    }
+}
+
+// ============================================================================
+// Move / Escape Analysis for a Single Owned Local Variable Within Its Scope
+// ============================================================================
+
+def isSingleArmFieldProjection(tm: TaggedTerm): Option String = match tm.tnode {
+    TmMatch(sc, Cons(arm, Nil)) -> match (sc.tnode, arm.caPat, arm.caGuard, arm.caBody.tnode) {
+        (TmVar(src), PatCtor(_, _), None, TmVar(fld)) if (patBindsSingleVar(arm.caPat, fld)) -> Some(src),
+        _ -> None,
+    },
+    _ -> None,
+}
+
+def patBindsSingleVar(p: Pattern, target: String): Bool = match patBoundNames(p, Nil) {
+    Cons(only, Nil) -> only == target,
+    _ -> false,
+}
+
+/// Check if a local variable `varName` (e.g. a closure variable) escapes anywhere in `tm`.
+def varEscapesInTerm(dc: DropCtx, varName: String, tm: TaggedTerm, inMovePos: Bool): Bool = match tm.tnode {
+    TmLit(_) -> false,
+    TmGlobalVar(_) -> false,
+    TmVar(v) -> inMovePos && v == varName,
+    TmTuple(es) -> any(es, e -> varEscapesInTerm(dc, varName, e, true)),
+    TmMakeData(_, _, fs, _, _) -> any(fs, f -> varEscapesInTerm(dc, varName, f, true)),
+    TmUn(_, e) -> varEscapesInTerm(dc, varName, e, false),
+    TmBin(_, l, r) -> varEscapesInTerm(dc, varName, l, false) || varEscapesInTerm(dc, varName, r, false),
+    TmGetTag(e) -> varEscapesInTerm(dc, varName, e, false),
+    TmWhile(c, b) -> varEscapesInTerm(dc, varName, c, false) || varEscapesInTerm(dc, varName, b, false),
+    TmIf(c, t, e) ->
+        varEscapesInTerm(dc, varName, c, false)
+        || varEscapesInTerm(dc, varName, t, inMovePos)
+        || varEscapesInTerm(dc, varName, e, inMovePos),
+    TmBlock(stmts) -> {
+        let total = listLen(stmts);
+        let idx = cell 0;
+        any(stmts, st -> {
+            let k = @idx;
+            idx <- k + 1;
+            varEscapesInTerm(dc, varName, st, inMovePos && k + 1 == total)
+        })
+    },
+    TmLet(vd, rhs, body) -> {
+        let rhsIsVar = match rhs.tnode { TmVar(x) -> x == varName, _ -> false };
+        if (rhsIsVar) {
+            if (vd.vname == varName) true
+            else varEscapesInTerm(dc, vd.vname, body, inMovePos) || varEscapesInTerm(dc, varName, body, inMovePos)
+        } else {
+            varEscapesInTerm(dc, varName, rhs, true)
+            || (if (vd.vname == varName) false else varEscapesInTerm(dc, varName, body, inMovePos))
+        }
+    },
+    TmMakeCls(vd, cls, cont) -> {
+        let capIdx = cell 0;
+        let captured = cell false;
+        let capConsumed = cell false;
+        forEach(cls.clsFvs, fv -> {
+            let k = @capIdx;
+            capIdx <- k + 1;
+            if (fv == varName) {
+                captured <- true;
+                if (isFvConsumedInSummary(dc, cls.clsEntry, k)) capConsumed <- true
+            }
+        });
+        if (@capConsumed) true
+        else if (@captured && varEscapesInTerm(dc, vd.vname, cont, inMovePos)) true
+        else if (vd.vname == varName) false
+        else varEscapesInTerm(dc, varName, cont, inMovePos)
+    },
+    TmApplyDir(callee, args) -> {
+        let idx = cell 0;
+        any(args, a -> {
+            let k = @idx;
+            idx <- k + 1;
+            varEscapesInTerm(dc, varName, a, isParamConsumedInSummary(dc, callee.vname, k))
+        })
+    },
+    TmApplyCls(clsTm, args) ->
+        varEscapesInTerm(dc, varName, clsTm, false)
+        || any(args, a -> varEscapesInTerm(dc, varName, a, true)),
+    TmMatch(sc, arms) -> {
+        let scEsc = varEscapesInTerm(dc, varName, sc, false);
+        scEsc || any(arms, (a: CoreArm) -> {
+            let pvs = patBoundNames(a.caPat, Nil);
+            if (listContainsStr(pvs, varName)) false
+            else {
+                let gEsc = match a.caGuard { Some(g) -> varEscapesInTerm(dc, varName, g, false), None -> false };
+                gEsc || varEscapesInTerm(dc, varName, a.caBody, inMovePos)
+            }
+        })
+    },
+}
+
+/// Returns `(alwaysMoved, everMoved)` for owned local `varName` across `tm`.
+/// If `$gs$drop_exit(varName)` appears anywhere in `tm`, forces `everMoved = true, alwaysMoved = false`
+/// so `varName` receives a drop flag and drops cleanly at `$gs$drop_exit` (normal) or scope exit (`break`/`continue`).
+def analyzeVarMove(dc: DropCtx, varName: String, tm: TaggedTerm, inMovePos: Bool): (Bool, Bool) =
+    match tm.tnode {
+        TmLit(_) -> (false, false),
+        TmGlobalVar(_) -> (false, false),
+        TmVar(v) ->
+            if (inMovePos && v == varName) (true, true)
+            else (false, false),
+        TmTuple(es) -> analyzeVarMoveSeq(dc, varName, es, true),
+        TmMakeData(_, _, fs, _, _) -> analyzeVarMoveSeq(dc, varName, fs, true),
+        TmUn(_, e) -> analyzeVarMove(dc, varName, e, false),
+        TmBin(_, l, r) -> {
+            let (al, el) = analyzeVarMove(dc, varName, l, false);
+            let (ar, er) = analyzeVarMove(dc, varName, r, false);
+            (al || ar, el || er)
+        },
+        TmGetTag(e) -> analyzeVarMove(dc, varName, e, false),
+        TmWhile(c, b) -> {
+            let (ac, ec) = analyzeVarMove(dc, varName, c, false);
+            let (_, eb) = analyzeVarMove(dc, varName, b, false);
+            (ac, ec || eb)
+        },
+        TmIf(c, t, e) -> {
+            let (ac, ec) = analyzeVarMove(dc, varName, c, false);
+            let (at, et) = analyzeVarMove(dc, varName, t, inMovePos);
+            let (ae, ee) = analyzeVarMove(dc, varName, e, inMovePos);
+            (ac || (at && ae), ec || et || ee)
+        },
+        TmBlock(stmts) -> {
+            let total = listLen(stmts);
+            let idx = cell 0;
+            let alw = cell false;
+            let evr = cell false;
+            forEach(stmts, st -> {
+                let k = @idx;
+                idx <- k + 1;
+                let (a, e) = analyzeVarMove(dc, varName, st, inMovePos && k + 1 == total);
+                if (a) alw <- true;
+                if (e) evr <- true
+            });
+            (@alw, @evr)
+        },
+        TmLet(vd, rhs, body) -> {
+            // `let _ = x` does not consume `x`; `let y = x` DOES move `x` into `y`.
+            let rhsMovePos = vd.vname != "_";
+            let (ar, er) = analyzeVarMove(dc, varName, rhs, rhsMovePos);
+            if (vd.vname == varName) (ar, er)
+            else {
+                let (ab, eb) = analyzeVarMove(dc, varName, body, inMovePos);
+                (ar || ab, er || eb)
+            }
+        },
+        TmMakeCls(vd, cls, cont) -> {
+            let capIdx = cell 0;
+            let captured = cell false;
+            let capConsumed = cell false;
+            forEach(cls.clsFvs, fv -> {
+                let k = @capIdx;
+                capIdx <- k + 1;
+                if (fv == varName) {
+                    captured <- true;
+                    if (isFvConsumedInSummary(dc, cls.clsEntry, k)) capConsumed <- true
+                }
+            });
+            let clsEscapes = @captured && varEscapesInTerm(dc, vd.vname, cont, inMovePos);
+            if (@capConsumed || clsEscapes) (true, true)
+            else if (vd.vname == varName) (false, false)
+            else analyzeVarMove(dc, varName, cont, inMovePos)
+        },
+        TmApplyDir(callee, args) ->
+            if (callee.vname == "$gs$drop_exit") {
+                match args {
+                    Cons(a0, Nil) -> match a0.tnode {
+                        TmVar(v) if (v == varName) -> (false, true),
+                        _ -> (false, false),
+                    },
+                    _ -> (false, false),
+                }
+            } else {
+                let idx = cell 0;
+                let alw = cell false;
+                let evr = cell false;
+                forEach(args, a -> {
+                    let k = @idx;
+                    idx <- k + 1;
+                    let (am, em) = analyzeVarMove(dc, varName, a, isParamConsumedInSummary(dc, callee.vname, k));
+                    if (am) alw <- true;
+                    if (em) evr <- true
+                });
+                (@alw, @evr)
+            },
+        TmApplyCls(clsTm, args) -> {
+            let (ac, ec) = analyzeVarMove(dc, varName, clsTm, false);
+            let (aa, ea) = analyzeVarMoveSeq(dc, varName, args, true);
+            (ac || aa, ec || ea)
+        },
+        TmMatch(sc, arms) -> {
+            // Check whether matching on `varName` consumes `varName` (because an arm moves a Drop-needing field)
+            let isFieldProj = match isSingleArmFieldProjection(tm) { Some(_) -> true, None -> false };
+            let matchConsumesVar =
+                !isFieldProj
+                && !hasDirectDropInstance(dc, schemeBody(sc.tscm))
+                && match sc.tnode {
+                    TmVar(v) if (v == varName) -> matchArmsMoveAnyDropPatVar(dc, schemeBody(sc.tscm), arms, inMovePos),
+                    _ -> false,
+                };
+            if (matchConsumesVar) (true, true)
+            else {
+                let (asc, esc) = analyzeVarMove(dc, varName, sc, false);
+                let allArmsAlw = cell (match arms { Nil -> false, _ -> true });
+                let anyArmEvr = cell false;
+                forEach(arms, (a: CoreArm) -> {
+                    let pvs = patBoundNames(a.caPat, Nil);
+                    if (listContainsStr(pvs, varName)) {
+                        allArmsAlw <- false
+                    } else {
+                        let (ag, eg) = match a.caGuard {
+                            Some(g) -> analyzeVarMove(dc, varName, g, false),
+                            None -> (false, false),
+                        };
+                        let (ab, eb) = analyzeVarMove(dc, varName, a.caBody, inMovePos);
+                        if (!(ag || ab)) allArmsAlw <- false;
+                        if (eg || eb) anyArmEvr <- true
+                    }
+                });
+                (asc || @allArmsAlw, esc || @anyArmEvr)
+            }
+        },
+    }
+
+def analyzeVarMoveSeq(dc: DropCtx, varName: String, es: List TaggedTerm, inMovePos: Bool): (Bool, Bool) = {
+    let alw = cell false;
+    let evr = cell false;
+    forEach(es, e -> {
+        let (a, m) = analyzeVarMove(dc, varName, e, inMovePos);
+        if (a) alw <- true;
+        if (m) evr <- true
+    });
+    (@alw, @evr)
+}
+
+// ============================================================================
+// Pattern Variable Typing & Wildcard Drop Binding for Owned `TmMatch`
+// ============================================================================
+
+def collectPatVarTypesInto(dc: DropCtx, pat: Pattern, patTy: Type, outRev: Cell (List (String, Type))): Void =
+    match pat {
+        PatVar(nm, _) -> outRev <- Cons((nm, patTy), @outRev),
+        PatWild -> (),
+        PatLit(_) -> (),
+        PatTuple(ps) -> match patTy {
+            TyTuple(ets) -> collectPatListTypesInto(dc, ps, ets, outRev),
+            _ -> (),
+        },
+        PatCtor(cname, ps) -> match adtHeadAndArgs(patTy) {
+            (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
+                Some(ainfo) -> forEach(ainfo.variants, (vi: VariantInfo) ->
+                    if (vi.vname == cname) {
+                        let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                        collectPatListTypesInto(dc, ps, fts, outRev)
+                    }
+                ),
+                None -> (),
+            },
+            (None, _) -> (),
+        },
+        PatStruct(cname, fs) -> match adtHeadAndArgs(patTy) {
+            (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
+                Some(ainfo) -> forEach(ainfo.variants, (vi: VariantInfo) ->
+                    if (vi.vname == cname) {
+                        let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                        let fns = unwrapOr(vi.fieldNames, Nil);
+                        let pairs = zipStrTypes(fns, fts);
+                        forEach(fs, ((fnm, subPat, _, _)) ->
+                            forEach(assocLookup(pairs, fnm), ft -> collectPatVarTypesInto(dc, subPat, ft, outRev))
+                        )
+                    }
+                ),
+                None -> (),
+            },
+            (None, _) -> (),
+        },
+    }
+
+def collectPatListTypesInto(dc: DropCtx, ps: List Pattern, ts: List Type, outRev: Cell (List (String, Type))): Void =
+    match (ps, ts) {
+        (Cons(p, pr), Cons(t, tr)) -> {
+            collectPatVarTypesInto(dc, p, t, outRev);
+            collectPatListTypesInto(dc, pr, tr, outRev)
+        },
+        _ -> (),
+    }
+
+def zipStrTypes(ns: List String, ts: List Type): List (String, Type) = match (ns, ts) {
+    (Cons(n, nr), Cons(t, tr)) -> Cons((n, t), zipStrTypes(nr, tr)),
+    _ -> Nil,
+}
+
+def rewriteOwnedPatWildcards(
+    dc: DropCtx,
+    sp: Span,
+    pat: Pattern,
+    patTy: Type,
+    ownedBindsRev: Cell (List (String, Type))
+): Pattern = match pat {
+    PatVar(nm, psp) -> {
+        if (typeNeedsDrop(dc, patTy)) ownedBindsRev <- Cons((nm, patTy), @ownedBindsRev);
+        PatVar(nm, psp)
+    },
+    PatWild ->
+        if (typeNeedsDrop(dc, patTy)) {
+            let wn = ".drop_wild_" + intToStr(dcFreshId(dc));
+            ownedBindsRev <- Cons((wn, patTy), @ownedBindsRev);
+            PatVar(wn, sp)
+        } else PatWild,
+    PatLit(l) -> PatLit(l),
+    PatTuple(ps) -> match patTy {
+        TyTuple(ets) -> PatTuple(rewriteOwnedPatList(dc, sp, ps, ets, ownedBindsRev)),
+        _ -> pat,
+    },
+    PatCtor(cname, ps) -> match adtHeadAndArgs(patTy) {
+        (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
+            Some(ainfo) -> {
+                let res = cell pat;
+                forEach(ainfo.variants, (vi: VariantInfo) ->
+                    if (vi.vname == cname) {
+                        let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                        res <- PatCtor(cname, rewriteOwnedPatList(dc, sp, ps, fts, ownedBindsRev))
+                    }
+                );
+                @res
+            },
+            None -> pat,
+        },
+        (None, _) -> pat,
+    },
+    PatStruct(cname, fs) -> match adtHeadAndArgs(patTy) {
+        (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
+            Some(ainfo) -> {
+                let res = cell pat;
+                forEach(ainfo.variants, (vi: VariantInfo) ->
+                    if (vi.vname == cname) {
+                        let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                        let fns = unwrapOr(vi.fieldNames, Nil);
+                        let pairs = zipStrTypes(fns, fts);
+                        let newFs = listMap(fs, ((fnm, subPat, fsp, sh)) -> match assocLookup(pairs, fnm) {
+                            Some(ft) -> (fnm, rewriteOwnedPatWildcards(dc, fsp, subPat, ft, ownedBindsRev), fsp, sh),
+                            None -> (fnm, subPat, fsp, sh),
+                        });
+                        res <- PatStruct(cname, newFs)
+                    }
+                );
+                @res
+            },
+            None -> pat,
+        },
+        (None, _) -> pat,
+    },
+}
+
+def rewriteOwnedPatList(
+    dc: DropCtx,
+    sp: Span,
+    ps: List Pattern,
+    ts: List Type,
+    ownedBindsRev: Cell (List (String, Type))
+): List Pattern = match (ps, ts) {
+    (Cons(p, pr), Cons(t, tr)) ->
+        Cons(rewriteOwnedPatWildcards(dc, sp, p, t, ownedBindsRev), rewriteOwnedPatList(dc, sp, pr, tr, ownedBindsRev)),
+    _ -> ps,
+}
+
+def matchArmsMoveAnyDropPatVar(dc: DropCtx, scrutTy: Type, arms: List CoreArm, inMovePos: Bool): Bool =
+    any(arms, (a: CoreArm) -> {
+        let pvTypesRev = cell Nil;
+        collectPatVarTypesInto(dc, a.caPat, scrutTy, pvTypesRev);
+        any(@pvTypesRev, ((pv, pty)) ->
+            if (!typeNeedsDrop(dc, pty)) false
+            else {
+                let (_, evr) = analyzeVarMove(dc, pv, a.caBody, inMovePos);
+                evr
+            }
+        )
+    })
+
+// ============================================================================
+// Per-Term Drop Elaboration
+// ============================================================================
+
+data OwnedVar {
+    ovTy: Type,
+    ovFlagOpt: Option String,
+}
+
+def mkFlagCellNew(sp: Span): TaggedTerm = {
+    let boolTy = TyCon("Bool");
+    let cellTy = TyComp(TyCon("Cell"), boolTy);
+    TaggedTerm {
+        tspan: sp,
+        tscm: ScmMono(cellTy),
+        tnode: TmApplyDir(
+            VarDecl { vname: "cellNew", vscm: ScmMono(TyArr(TyVoid, [boolTy], cellTy)) },
+            [TaggedTerm { tspan: sp, tscm: ScmMono(boolTy), tnode: TmLit(LitBool(true)) }]
+        ),
+    }
+}
+
+def mkFlagCellGet(sp: Span, flagName: String): TaggedTerm = {
+    let boolTy = TyCon("Bool");
+    let cellTy = TyComp(TyCon("Cell"), boolTy);
+    TaggedTerm {
+        tspan: sp,
+        tscm: ScmMono(boolTy),
+        tnode: TmApplyDir(
+            VarDecl { vname: "cellGet", vscm: ScmMono(TyArr(TyVoid, [cellTy], boolTy)) },
+            [TaggedTerm { tspan: sp, tscm: ScmMono(cellTy), tnode: TmVar(flagName) }]
+        ),
+    }
+}
+
+def mkFlagCellSetFalse(sp: Span, flagName: String): TaggedTerm = {
+    let boolTy = TyCon("Bool");
+    let cellTy = TyComp(TyCon("Cell"), boolTy);
+    TaggedTerm {
+        tspan: sp,
+        tscm: ScmMono(TyVoid),
+        tnode: TmApplyDir(
+            VarDecl { vname: "cellSet", vscm: ScmMono(TyArr(TyVoid, [cellTy, boolTy], TyVoid)) },
+            [
+                TaggedTerm { tspan: sp, tscm: ScmMono(cellTy), tnode: TmVar(flagName) },
+                TaggedTerm { tspan: sp, tscm: ScmMono(boolTy), tnode: TmLit(LitBool(false)) },
+            ]
+        ),
+    }
+}
+
+def wrapScopeDrop(dc: DropCtx, sp: Span, varName: String, varTy: Type, flagOpt: Option String, bodyTm: TaggedTerm): TaggedTerm = {
+    let glueFn = ensureDropGlueFn(dc, sp, varTy);
+    let dropCall = mkDropCallDirect(sp, glueFn, varTy, TaggedTerm { tspan: sp, tscm: ScmMono(varTy), tnode: TmVar(varName) });
+    let dropAction = match flagOpt {
+        None -> dropCall,
+        Some(fnm) -> TaggedTerm {
+            tspan: sp,
+            tscm: ScmMono(TyVoid),
+            tnode: TmIf(
+                mkFlagCellGet(sp, fnm),
+                dropCall,
+                TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
+            ),
+        },
+    };
+    let bodyTy = schemeBody(bodyTm.tscm);
+    match bodyTy {
+        TyVoid -> prependVoidTm(sp, bodyTm, dropAction),
+        _ -> {
+            let retNm = ".drop_ret_" + intToStr(dcFreshId(dc));
+            let retVd = VarDecl { vname: retNm, vscm: bodyTm.tscm };
+            let retVar = TaggedTerm { tspan: sp, tscm: bodyTm.tscm, tnode: TmVar(retNm) };
+            TaggedTerm {
+                tspan: sp,
+                tscm: bodyTm.tscm,
+                tnode: TmLet(retVd, bodyTm, prependVoidTm(sp, dropAction, retVar)),
+            }
+        },
+    }
+}
+
+def isOwnedProducerRhs(dc: DropCtx, rhs: TaggedTerm, owned: Map String OwnedVar): Bool = match rhs.tnode {
+    TmVar(x) -> mapContains(owned, x),
+    TmGlobalVar(_) -> false,
+    TmLit(_) -> false,
+    TmApplyDir(callee, _) ->
+        !isBorrowedReadCall(callee.vname) && !mapContains(dc.dcReturnsBorrowed, callee.vname),
+    TmIf(_, t, e) -> isOwnedProducerRhs(dc, t, owned) && isOwnedProducerRhs(dc, e, owned),
+    TmBlock(stmts) -> match listRev(stmts) {
+        Cons(last, _) -> isOwnedProducerRhs(dc, last, owned),
+        Nil -> false,
+    },
+    TmMatch(_, _) -> match isSingleArmFieldProjection(rhs) {
+        Some(_) -> false,
+        None -> true,
+    },
+    _ -> true,
+}
+
+def ownedLookup(owned: Map String OwnedVar, nm: String): Option OwnedVar = mapGet(owned, nm)
+
+def wrapOwnedBindingsAroundBody(
+    dc: DropCtx,
+    sp: Span,
+    binds: List (String, Type),
+    rawBody: TaggedTerm,
+    inMovePos: Bool,
+    owned: Map String OwnedVar,
+    inGlueFn: Bool
+): TaggedTerm = match binds {
+    Nil -> elaborateTerm(dc, rawBody, inMovePos, owned, inGlueFn),
+    Cons((bName, bTy), rest) -> {
+        let (alw, evr) = analyzeVarMove(dc, bName, rawBody, inMovePos);
+        let prevOpt = mapGet(owned, bName);
+        if (alw) {
+            mapInsert(owned, bName, OwnedVar { ovTy: bTy, ovFlagOpt: None });
+            let out = wrapOwnedBindingsAroundBody(dc, sp, rest, rawBody, inMovePos, owned, inGlueFn);
+            match prevOpt { Some(p) -> mapInsert(owned, bName, p), None -> { let _ = mapRemove(owned, bName); () } };
+            out
+        } else if (!evr) {
+            mapInsert(owned, bName, OwnedVar { ovTy: bTy, ovFlagOpt: None });
+            let inner = wrapOwnedBindingsAroundBody(dc, sp, rest, rawBody, inMovePos, owned, inGlueFn);
+            match prevOpt { Some(p) -> mapInsert(owned, bName, p), None -> { let _ = mapRemove(owned, bName); () } };
+            wrapScopeDrop(dc, sp, bName, bTy, None, inner)
+        } else {
+            let flagName = ".drop_alive_" + intToStr(dcFreshId(dc));
+            mapInsert(owned, bName, OwnedVar { ovTy: bTy, ovFlagOpt: Some(flagName) });
+            let inner = wrapOwnedBindingsAroundBody(dc, sp, rest, rawBody, inMovePos, owned, inGlueFn);
+            match prevOpt { Some(p) -> mapInsert(owned, bName, p), None -> { let _ = mapRemove(owned, bName); () } };
+            let dropped = wrapScopeDrop(dc, sp, bName, bTy, Some(flagName), inner);
+            let flagVd = VarDecl { vname: flagName, vscm: ScmMono(TyComp(TyCon("Cell"), TyCon("Bool"))) };
+            TaggedTerm {
+                tspan: sp,
+                tscm: dropped.tscm,
+                tnode: TmLet(flagVd, mkFlagCellNew(sp), dropped),
+            }
+        }
+    },
+}
+
+def elaborateTerm(
+    dc: DropCtx,
+    tm: TaggedTerm,
+    inMovePos: Bool,
+    owned: Map String OwnedVar,
+    inGlueFn: Bool
+): TaggedTerm = match tm.tnode {
+    TmLit(_) -> tm,
+    TmGlobalVar(_) -> tm,
+    TmVar(v) ->
+        if (inMovePos) {
+            match mapGet(owned, v) {
+                Some(ov) -> match ov.ovFlagOpt {
+                    Some(flagName) -> prependVoidTm(tm.tspan, mkFlagCellSetFalse(tm.tspan, flagName), tm),
+                    None -> tm,
+                },
+                None -> tm,
+            }
+        } else tm,
+    TmTuple(es) -> TaggedTerm {
+        tspan: tm.tspan,
+        tscm: tm.tscm,
+        tnode: TmTuple(listMap(es, e -> elaborateTerm(dc, e, true, owned, inGlueFn))),
+    },
+    TmMakeData(an, tag, fs, ftys, tas) -> TaggedTerm {
+        tspan: tm.tspan,
+        tscm: tm.tscm,
+        tnode: TmMakeData(an, tag, listMap(fs, f -> elaborateTerm(dc, f, true, owned, inGlueFn)), ftys, tas),
+    },
+    TmUn(op, e) -> TaggedTerm {
+        tspan: tm.tspan,
+        tscm: tm.tscm,
+        tnode: TmUn(op, elaborateTerm(dc, e, false, owned, inGlueFn)),
+    },
+    TmBin(op, l, r) -> TaggedTerm {
+        tspan: tm.tspan,
+        tscm: tm.tscm,
+        tnode: TmBin(op, elaborateTerm(dc, l, false, owned, inGlueFn), elaborateTerm(dc, r, false, owned, inGlueFn)),
+    },
+    TmGetTag(e) -> TaggedTerm {
+        tspan: tm.tspan,
+        tscm: tm.tscm,
+        tnode: TmGetTag(elaborateTerm(dc, e, false, owned, inGlueFn)),
+    },
+    TmWhile(c, b) -> TaggedTerm {
+        tspan: tm.tspan,
+        tscm: tm.tscm,
+        tnode: TmWhile(elaborateTerm(dc, c, false, owned, inGlueFn), elaborateTerm(dc, b, false, owned, inGlueFn)),
+    },
+    TmIf(c, t, e) -> TaggedTerm {
+        tspan: tm.tspan,
+        tscm: tm.tscm,
+        tnode: TmIf(
+            elaborateTerm(dc, c, false, owned, inGlueFn),
+            elaborateTerm(dc, t, inMovePos, owned, inGlueFn),
+            elaborateTerm(dc, e, inMovePos, owned, inGlueFn)
+        ),
+    },
+    TmBlock(stmts) -> {
+        let total = listLen(stmts);
+        let idx = cell 0;
+        let out = listMap(stmts, st -> {
+            let k = @idx;
+            idx <- k + 1;
+            let isLast = k + 1 == total;
+            if (isLast) {
+                elaborateTerm(dc, st, inMovePos, owned, inGlueFn)
+            } else {
+                let stTy = schemeBody(st.tscm);
+                let elabSt = elaborateTerm(dc, st, false, owned, inGlueFn);
+                if (typeNeedsDrop(dc, stTy) && isOwnedProducerRhs(dc, st, owned)) {
+                    let tmpNm = ".drop_stmt_" + intToStr(dcFreshId(dc));
+                    let tmpVd = VarDecl { vname: tmpNm, vscm: st.tscm };
+                    let glueFn = ensureDropGlueFn(dc, st.tspan, stTy);
+                    let dropCall = mkDropCallDirect(st.tspan, glueFn, stTy, TaggedTerm { tspan: st.tspan, tscm: st.tscm, tnode: TmVar(tmpNm) });
+                    TaggedTerm { tspan: st.tspan, tscm: ScmMono(TyVoid), tnode: TmLet(tmpVd, elabSt, dropCall) }
+                } else elabSt
+            }
+        });
+        TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBlock(out) }
+    },
+    TmLet(vd, rhs, body) -> {
+        let vTy = schemeBody(vd.vscm);
+        let rhsIsOwned = typeNeedsDrop(dc, vTy) && isOwnedProducerRhs(dc, rhs, owned);
+        if (vd.vname == "_") {
+            let rhsElab = elaborateTerm(dc, rhs, false, owned, inGlueFn);
+            let bodyElab = elaborateTerm(dc, body, inMovePos, owned, inGlueFn);
+            if (rhsIsOwned) {
+                let tmpNm = ".drop_wild_" + intToStr(dcFreshId(dc));
+                let tmpVd = VarDecl { vname: tmpNm, vscm: vd.vscm };
+                let glueFn = ensureDropGlueFn(dc, tm.tspan, vTy);
+                let dropCall = mkDropCallDirect(tm.tspan, glueFn, vTy, TaggedTerm { tspan: tm.tspan, tscm: vd.vscm, tnode: TmVar(tmpNm) });
+                TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(tmpVd, rhsElab, prependVoidTm(tm.tspan, dropCall, bodyElab)) }
+            } else {
+                TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(vd, rhsElab, bodyElab) }
+            }
+        } else {
+            let rhsElab = elaborateTerm(dc, rhs, true, owned, inGlueFn);
+            if (!rhsIsOwned) {
+                let prevOpt = mapGet(owned, vd.vname);
+                let _ = mapRemove(owned, vd.vname);
+                let bodyElab = elaborateTerm(dc, body, inMovePos, owned, inGlueFn);
+                match prevOpt { Some(p) -> mapInsert(owned, vd.vname, p), None -> () };
+                TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(vd, rhsElab, bodyElab) }
+            } else {
+                let movedSrcOpt = match rhs.tnode {
+                    TmVar(src) if (src != vd.vname) -> match mapGet(owned, src) {
+                        Some(ov) -> Some((src, ov)),
+                        None -> None,
+                    },
+                    _ -> None,
+                };
+                forEach(movedSrcOpt, ((src, _)) -> { let _ = mapRemove(owned, src); () });
+                let wrappedBody = wrapOwnedBindingsAroundBody(dc, tm.tspan, [(vd.vname, vTy)], body, inMovePos, owned, inGlueFn);
+                forEach(movedSrcOpt, ((src, ov)) -> mapInsert(owned, src, ov));
+                TaggedTerm { tspan: tm.tspan, tscm: wrappedBody.tscm, tnode: TmLet(vd, rhsElab, wrappedBody) }
+            }
+        }
+    },
+    TmMakeCls(vd, cls, cont) -> {
+        let clsEscapes = varEscapesInTerm(dc, vd.vname, cont, inMovePos);
+        let preSetsRev: Cell (List TaggedTerm) = cell Nil;
+        let fIdx = cell 0;
+        forEach(cls.clsFvs, fv -> {
+            let k = @fIdx;
+            fIdx <- k + 1;
+            if (clsEscapes || isFvConsumedInSummary(dc, cls.clsEntry, k)) {
+                match mapGet(owned, fv) {
+                    Some(ov) -> match ov.ovFlagOpt {
+                        Some(flagName) -> preSetsRev <- Cons(mkFlagCellSetFalse(tm.tspan, flagName), @preSetsRev),
+                        None -> (),
+                    },
+                    None -> (),
+                }
+            }
+        });
+        let prevOpt = mapGet(owned, vd.vname);
+        let _ = mapRemove(owned, vd.vname);
+        let contElab = elaborateTerm(dc, cont, inMovePos, owned, inGlueFn);
+        match prevOpt { Some(p) -> mapInsert(owned, vd.vname, p), None -> () };
+        let clsTm = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeCls(vd, cls, contElab) };
+        match listRev(@preSetsRev) {
+            Nil -> clsTm,
+            ps -> prependVoidTm(tm.tspan, sequenceVoidList(tm.tspan, ps), clsTm),
+        }
+    },
+    TmApplyDir(callee, args) ->
+        if (callee.vname == "$gs$drop_exit") {
+            match args {
+                Cons(a0, Nil) -> match a0.tnode {
+                    TmVar(v) -> match mapGet(owned, v) {
+                        Some(ov) -> match ov.ovFlagOpt {
+                            Some(flagName) -> {
+                                let glueFn = ensureDropGlueFn(dc, tm.tspan, ov.ovTy);
+                                let dropCall = mkDropCallDirect(tm.tspan, glueFn, ov.ovTy, TaggedTerm { tspan: tm.tspan, tscm: ScmMono(ov.ovTy), tnode: TmVar(v) });
+                                TaggedTerm {
+                                    tspan: tm.tspan,
+                                    tscm: ScmMono(TyVoid),
+                                    tnode: TmIf(
+                                        mkFlagCellGet(tm.tspan, flagName),
+                                        prependVoidTm(tm.tspan, mkFlagCellSetFalse(tm.tspan, flagName), dropCall),
+                                        TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
+                                    ),
+                                }
+                            },
+                            None -> TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+                        },
+                        None -> TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+                    },
+                    _ -> TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+                },
+                _ -> TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+            }
+        } else {
+            // Upgrade explicit `drop(x)` calls (outside drop glue itself) to full structural drop glue
+            // when the argument type also has `Drop`-needing fields!
+            let effCallee =
+                if (!inGlueFn && isDirectDropCallee(dc, callee.vname)) {
+                    match args {
+                        Cons(a0, Nil) -> {
+                            let a0Ty = schemeBody(a0.tscm);
+                            if (typeNeedsDrop(dc, a0Ty) && typeHasDropFields(dc, a0Ty)) {
+                                let glueFn = ensureDropGlueFn(dc, tm.tspan, a0Ty);
+                                VarDecl { vname: glueFn, vscm: callee.vscm }
+                            } else callee
+                        },
+                        _ -> callee,
+                    }
+                } else callee;
+            let idx = cell 0;
+            let tempBindsRev: Cell (List (VarDecl, TaggedTerm, Type)) = cell Nil;
+            let newArgs = listMap(args, a -> {
+                let k = @idx;
+                idx <- k + 1;
+                let consumes = isParamConsumedInSummary(dc, effCallee.vname, k);
+                let aTy = schemeBody(a.tscm);
+                if (!consumes && typeNeedsDrop(dc, aTy) && isOwnedProducerRhs(dc, a, owned)) {
+                    // Anonymous owned temporary passed to a borrowing call: bind & drop right after call!
+                    let isPlainVar = match a.tnode { TmVar(_) -> true, _ -> false };
+                    if (isPlainVar) {
+                        elaborateTerm(dc, a, false, owned, inGlueFn)
+                    } else {
+                        let tmpNm = ".drop_arg_" + intToStr(dcFreshId(dc));
+                        let tmpVd = VarDecl { vname: tmpNm, vscm: a.tscm };
+                        let elabA = elaborateTerm(dc, a, true, owned, inGlueFn);
+                        tempBindsRev <- Cons((tmpVd, elabA, aTy), @tempBindsRev);
+                        TaggedTerm { tspan: a.tspan, tscm: a.tscm, tnode: TmVar(tmpNm) }
+                    }
+                } else {
+                    elaborateTerm(dc, a, consumes, owned, inGlueFn)
+                }
+            });
+            let callTm = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(effCallee, newArgs) };
+            match @tempBindsRev {
+                Nil -> callTm,
+                tBindsRev -> {
+                    // Drop anonymous borrowed temporaries in LIFO order immediately after the call
+                    let drops = listMap(tBindsRev, (entry: (VarDecl, TaggedTerm, Type)) -> {
+                        let (tvd, _, tty) = entry;
+                        let glueFn = ensureDropGlueFn(dc, tm.tspan, tty);
+                        mkDropCallDirect(tm.tspan, glueFn, tty, TaggedTerm { tspan: tm.tspan, tscm: ScmMono(tty), tnode: TmVar(tvd.vname) })
+                    });
+                    let dropSeq = sequenceVoidList(tm.tspan, drops);
+                    let wrappedCall = match schemeBody(tm.tscm) {
+                        TyVoid -> prependVoidTm(tm.tspan, callTm, dropSeq),
+                        _ -> {
+                            let resNm = ".drop_cres_" + intToStr(dcFreshId(dc));
+                            let resVd = VarDecl { vname: resNm, vscm: tm.tscm };
+                            let resVar = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(resNm) };
+                            TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(resVd, callTm, prependVoidTm(tm.tspan, dropSeq, resVar)) }
+                        },
+                    };
+                    let acc = cell wrappedCall;
+                    forEach(tBindsRev, ((tvd, tval, _)) -> {
+                        acc <- TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(tvd, tval, @acc) }
+                    });
+                    @acc
+                },
+            }
+        },
+    TmApplyCls(clsTm, args) -> TaggedTerm {
+        tspan: tm.tspan,
+        tscm: tm.tscm,
+        tnode: TmApplyCls(
+            elaborateTerm(dc, clsTm, false, owned, inGlueFn),
+            listMap(args, a -> elaborateTerm(dc, a, true, owned, inGlueFn))
+        ),
+    },
+    TmMatch(sc, arms) -> {
+        let scrutTy = schemeBody(sc.tscm);
+        let isFieldProj = match isSingleArmFieldProjection(tm) { Some(_) -> true, None -> false };
+        let scrutIsNamedVar = match sc.tnode { TmVar(_) -> true, _ -> false };
+        if (!scrutIsNamedVar && hasDirectDropInstance(dc, scrutTy) && isOwnedProducerRhs(dc, sc, owned)) {
+            // Matching on an anonymous rvalue whose type directly implements `Drop` (e.g. `match makeGuard() { ... }`):
+            // bind it to a temporary so its `Drop.drop` still runs deterministically after the match!
+            let tmpNm = ".drop_scrut_" + intToStr(dcFreshId(dc));
+            let tmpVd = VarDecl { vname: tmpNm, vscm: sc.tscm };
+            let tmpVar = TaggedTerm { tspan: sc.tspan, tscm: sc.tscm, tnode: TmVar(tmpNm) };
+            let rewritten = TaggedTerm {
+                tspan: tm.tspan,
+                tscm: tm.tscm,
+                tnode: TmLet(tmpVd, sc, TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(tmpVar, arms) }),
+            };
+            elaborateTerm(dc, rewritten, inMovePos, owned, inGlueFn)
+        } else {
+        let scrutOwnedConsume =
+            !isFieldProj
+            && !hasDirectDropInstance(dc, scrutTy)
+            && typeNeedsDrop(dc, scrutTy)
+            && (if (scrutIsNamedVar) {
+                match sc.tnode {
+                    TmVar(v) -> mapContains(owned, v) && matchArmsMoveAnyDropPatVar(dc, scrutTy, arms, inMovePos),
+                    _ -> false,
+                }
+            } else {
+                isOwnedProducerRhs(dc, sc, owned)
+            });
+        let elabSc = elaborateTerm(dc, sc, scrutOwnedConsume, owned, inGlueFn);
+        let newArms = listMap(arms, (a: CoreArm) -> {
+            if (scrutOwnedConsume) {
+                let armOwnedRev: Cell (List (String, Type)) = cell Nil;
+                let newPat = rewriteOwnedPatWildcards(dc, a.caBody.tspan, a.caPat, scrutTy, armOwnedRev);
+                let allPvs = patBoundNames(newPat, Nil);
+                let savedShadow = listMap(allPvs, pv -> (pv, mapGet(owned, pv)));
+                forEach(allPvs, pv -> { let _ = mapRemove(owned, pv); () });
+                let elabGuard = mapOption(a.caGuard, g -> elaborateTerm(dc, g, false, owned, inGlueFn));
+                // `armOwnedRev` is in reverse order, so `listRev` gives declaration order and
+                // recursive wrapping drops in LIFO (reverse) order!
+                let elabBody = wrapOwnedBindingsAroundBody(dc, a.caBody.tspan, listRev(@armOwnedRev), a.caBody, inMovePos, owned, inGlueFn);
+                forEach(savedShadow, ((pv, prev)) -> match prev {
+                    Some(p) -> mapInsert(owned, pv, p),
+                    None -> { let _ = mapRemove(owned, pv); () },
+                });
+                CoreArm { caPat: newPat, caGuard: elabGuard, caBody: elabBody }
+            } else {
+                let allPvs = patBoundNames(a.caPat, Nil);
+                let savedShadow = listMap(allPvs, pv -> (pv, mapGet(owned, pv)));
+                forEach(allPvs, pv -> { let _ = mapRemove(owned, pv); () });
+                let elabGuard = mapOption(a.caGuard, g -> elaborateTerm(dc, g, false, owned, inGlueFn));
+                let elabBody = elaborateTerm(dc, a.caBody, inMovePos, owned, inGlueFn);
+                forEach(savedShadow, ((pv, prev)) -> match prev {
+                    Some(p) -> mapInsert(owned, pv, p),
+                    None -> { let _ = mapRemove(owned, pv); () },
+                });
+                CoreArm { caPat: a.caPat, caGuard: elabGuard, caBody: elabBody }
+            }
+        });
+        TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(elabSc, newArms) }
+        }
+    },
+}
+
+// ============================================================================
+// Top-Level Entry Point (`elaborateDropsInProgram`)
+// ============================================================================
+
+pub def elaborateDropsInProgram(
+    ctx: KCtx,
+    concreteFns: Map String FunDef,
+    concreteNames: List String,
+    concreteGlobals: List GlobalValDef
+): (Map String FunDef, List String, List GlobalValDef) =
+    match kInstancesForConcept(ctx, "Drop") {
+        Nil -> {
+            // Fast path: no `Drop` instances in program; just strip any `$gs$drop_exit` markers.
+            forEach(concreteNames, fnm -> forEach(mapGet(concreteFns, fnm), (fd: FunDef) -> {
+                if (termHasDropExitMarker(fd.fnBody)) {
+                    mapInsert(concreteFns, fnm, withFunBody(fd, stripDropExitMarkers(fd.fnBody)))
+                }
+            }));
+            let cleanGlobs = listMap(concreteGlobals, (gv: GlobalValDef) -> GlobalValDef {
+                gvName: gv.gvName,
+                gvSpan: gv.gvSpan,
+                gvTy: gv.gvTy,
+                gvInit: stripDropExitMarkers(gv.gvInit),
+            });
+            (concreteFns, concreteNames, cleanGlobs)
+        },
+        dropInsts -> {
+            let dropImplSet: Map String Bool = mapNew();
+            forEach(dropInsts, (inst: InstanceInfo) ->
+                forEach(mapGet(inst.methodImpls, "drop"), implNm -> mapInsert(dropImplSet, implNm, true))
+            );
+            let dc = DropCtx {
+                dcKCtx: ctx,
+                dcFns: concreteFns,
+                dcNewFnNamesRev: cell Nil,
+                dcNeedsDropCache: mapNew(),
+                dcGlueByMangled: mapNew(),
+                dcDropImplSet: dropImplSet,
+                dcDiscoveredInstsRev: cell Nil,
+                dcParamConsumes: mapNew(),
+                dcFvConsumes: mapNew(),
+                dcReturnsBorrowed: mapNew(),
+                dcNextId: cell 0,
+            };
+
+            let allNames = cell concreteNames;
+            computeParamEscapeSummary(dc, @allNames);
+
+            let elaboratedSet: Map String Bool = mapNew();
+            let elaborateFnList = (targets: List String) ->
+                forEach(targets, fnm ->
+                    if (!mapContains(elaboratedSet, fnm) && !strStartsWith(fnm, "__sdr_drop_glue_")) {
+                        mapInsert(elaboratedSet, fnm, true);
+                        forEach(mapGet(dc.dcFns, fnm), (fd: FunDef) -> {
+                            let owned: Map String OwnedVar = mapNew();
+                            let newBody = elaborateTerm(dc, fd.fnBody, true, owned, false);
+                            mapInsert(dc.dcFns, fnm, withFunBody(fd, newBody))
+                        })
+                    }
+                );
+
+            elaborateFnList(@allNames);
+
+            let newGlobs = listMap(concreteGlobals, (gv: GlobalValDef) -> {
+                let owned: Map String OwnedVar = mapNew();
+                // Top-level global value itself lives for process lifetime (`inMovePos = true`),
+                // while local Drop bindings inside its initializer block still drop cleanly!
+                GlobalValDef {
+                    gvName: gv.gvName,
+                    gvSpan: gv.gvSpan,
+                    gvTy: gv.gvTy,
+                    gvInit: elaborateTerm(dc, gv.gvInit, true, owned, false),
+                }
+            });
+
+            // Drain any polymorphic `Drop` instance methods discovered during drop glue synthesis,
+            // then run summary + drop elaboration on newly materialized functions until fixed point.
+            let draining = cell true;
+            let rounds = cell 0;
+            while (@draining && @rounds < 16) {
+                rounds <- @rounds + 1;
+                let pending = listRev(@dc.dcDiscoveredInstsRev);
+                dc.dcDiscoveredInstsRev <- Nil;
+                let newGlues = listRev(@dc.dcNewFnNamesRev);
+                dc.dcNewFnNamesRev <- Nil;
+                match newGlues {
+                    Nil -> (),
+                    _ -> allNames <- sortUniqueStrings(listAppend(@allNames, newGlues)),
+                };
+                match pending {
+                    Nil -> draining <- false,
+                    _ -> {
+                        let (updatedNames, addedFns) = drainAdditionalInstantiations(ctx, dc.dcFns, @allNames, pending);
+                        allNames <- updatedNames;
+                        match addedFns {
+                            Nil -> draining <- false,
+                            _ -> {
+                                computeParamEscapeSummary(dc, @allNames);
+                                elaborateFnList(addedFns)
+                            },
+                        }
+                    },
+                }
+            };
+
+            let trailingGlues = listRev(@dc.dcNewFnNamesRev);
+            let finalNames = match trailingGlues {
+                Nil -> @allNames,
+                _ -> sortUniqueStrings(listAppend(@allNames, trailingGlues)),
+            };
+            (dc.dcFns, finalNames, newGlobs)
+        },
+    }

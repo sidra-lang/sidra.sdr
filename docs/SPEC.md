@@ -53,8 +53,9 @@ Sidra is built around five core invariants:
 Reserved keywords:
 ```text
 def      extern   if       else     while    for      break
-continue let      cell     type     data     match    concept
-instance pub      use      as       true     false    Void
+continue defer    let      cell     type     data     match
+concept  instance pub      use      as       true     false
+Void
 ```
 Contextual keywords (recognized in specific syntactic positions and valid as ordinary identifiers elsewhere, e.g., `in` in `for x in xs`, `opaque` in `pub opaque data`, `verified`, `requires`, `ensures`, `invariant`, `decreases`, `forall`, and `exists` in §3.6, and `noalloc`, `ptr`, and `init` in §11.1).
 
@@ -94,6 +95,10 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
   - When `else` is omitted, `if (cond) thenExpr` desugars to `if (cond) thenExpr else ()` (so `thenExpr` must have type `Void`). Standard dangling-else resolution attaches `else` to the nearest enclosing `if`.
 - **Loop**: `while (cond) bodyExpr`
   - Parentheses around `cond` are **required**. Evaluates to `Void`.
+- **Lexical `defer` Statement**: `defer expr` / `defer { ... }` inside any `{ ... }` block (or top-level script) registers a `Void` cleanup action that executes deterministically in LIFO order when control leaves that lexical block — whether via normal completion (after evaluating the block's result expression), `?` error/absence propagation, `break`, or `continue`.
+  - Multiple `defer` statements and `Drop`-implementing `let` bindings in the same block execute in exact reverse declaration (LIFO) order; unreached `defer` statements after an early exit never run.
+  - `?`, `break`, and `continue` cannot escape a `defer` body (loops and lambdas nested inside `defer { ... }` remain valid), and `defer` is disallowed inside contract clauses (`requires`/`ensures`/`invariant`/`decreases`) and `assert`/`assume`.
+  - Lowered uniformly in Core IR across all compilation targets (`native`, `ios`, `wasm-gc`, `js`, and Core interpreter).
 - **Pattern Match**:
   ```sidra
   match scrutinee {
@@ -235,6 +240,7 @@ Binary/unary operators desugar to open Concepts, allowing user types to overload
 - Arithmetic: 3-parameter functional-dependency `Add a b c | a b -> c` (`+`), `Sub a b c | a b -> c` (`-`), `Mul a b c | a b -> c` (`*`), `Div a b c | a b -> c` (`/`), plus single-parameter `Rem a` (`%`), `Neg a` (`neg`)
 - Bitwise: `BitAnd` (`&`), `BitOr` (`|`), `BitXor` (`^`), `BitNot` (`~`), `Shl` (`<<`), `Shr` (`>>`), `Ushr` (`>>>`)
 - Comparison: `Eq` (`==`), `Ord` (`compare`)
+- Resource Destruction: `Drop` (`drop(x: a): Void`)
 - Concurrency: `Send a`, `SendIf m a`
 
 ### 6.3 Generic Deriving (Zero-Keyword)
@@ -306,6 +312,20 @@ Escaping heap objects are managed by the pure Sidra `--freestanding` GC runtime 
 - `sys.ffi.withForeign(fp, p -> ...)` borrows a `ScopedPtr` while keeping `fp` alive across the callback; `sys.ffi.RawPtr` unifies memory reads/writes/offsets/copies across both `Ptr` and `ScopedPtr` (`readF32Le` / `writeF32Le` use `Float32`).
 - `sys.ffi.withStack(bytes, p -> ...)` allocates stack-scoped scratch memory.
 - The compiler's `NoScoped` constraint forbids `ScopedPtr` or `$Scoped` closures from escaping their callback or being stored in `Cell`/`MutArray`.
+
+### 9.4 Deterministic Resource Destruction (`Drop` Concept & `defer`)
+Alongside Tracing GC for heap memory, Sidra provides deterministic lexical resource cleanup across all targets (`native`, `ios`, `wasm-gc`, `js`, and Core interpreter) via `defer` (§3.2) and the built-in `Drop` concept:
+```sidra
+// Built-in prelude concept (available without imports)
+pub concept Drop a {
+    def drop(x: a): Void,
+}
+```
+- **Nominal restriction**: `Drop` may only be implemented for user/stdlib nominal `data` types (never for primitive scalars, bare type variables, or built-in containers like `Int`, `List`, `Option`, `Result`, `Cell`, `MutArray`).
+- **Scope-exit & LIFO ordering**: Locally owned values whose type implements `Drop` (or transitively contains `Drop` fields via tuples, `Option`, `Result`, `List`, or user ADTs) are deterministically destroyed when leaving their lexical scope — including on `?`, `break`, and `continue` — strictly interleaved in LIFO order with `defer` statements. `let _ = expr` drops immediately; named bindings (`let _guard = expr`) drop at scope exit; anonymous owned temporaries passed to borrowing functions drop immediately after the call.
+- **Structural drop glue**: When dropping a value of type `T`, its `instance Drop T` method (if any) executes first, followed recursively by dropping any `Drop`-needing fields in declaration order.
+- **Ownership transfer & borrow-by-default**: Function parameters are borrowed by default (allowing repeated `tcpWrite(s, ...); tcpRead(s, ...)` without reference syntax). A whole-program interprocedural ownership pass tracks whether each callee parameter or captured closure variable consumes/escapes its argument (`return`, struct/tuple/`Ok`/`Some` construction, `let y = x` rebinding, explicit `drop(x)`, storage into `Cell`/`MutArray`/`Vec`/`Map`/channels, or escaping closures such as `spawn`). Unconditionally moved bindings emit zero drop code; unconditionally non-moved bindings emit direct static drops; conditionally moved bindings (such as `let r = acquire(); step()?; Ok(r)` or `if (c) Some(r) else None`) use a stack-promoted `Cell Bool` drop flag so every resource is destroyed at most once and never double-dropped.
+- **Standard library integration**: Generational OS handles (`sys.net.TcpListener`, `sys.net.TcpStream`, `sys.poll.Poller`) and guarded handles (`sys.fs.MmapOwner`, `sys.proc.ScopedPipe`, `sys.gc.ScopedPin a`, `sys.ffi.ScopedLib`) implement `Drop` idempotently; `sys.fs`, `sys.net`, `sys.poll`, and `sys.proc` also use `defer` internally for leak-free cleanup.
 
 ---
 

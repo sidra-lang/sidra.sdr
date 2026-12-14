@@ -34921,5 +34921,74 @@ PYEOF
 fi
 echo "PASS [fiber_runtime]: M:N work-stealing Fibers, Timer Heap, Fiber-aware MVar/Chan/waitAny/sleepMs, Uncolored Netpoller TCP Echo, NonBlocking/Deadlines/Callbacks, TLS audit & Evacuating STW GC verified"
 PASS=$((PASS + 1))
+
+# 124. Full-Target `defer` + `Drop` Deterministic Resource Destruction (Native, WasmGC, JS, Core Interp & Stdlib RAII)
+T124_DIR="$TMP_DIR/t124_defer_drop"
+mkdir -p "$T124_DIR"
+"$SIDRA_BIN" check --no-cache --no-project tests/defer_drop_test.sdr > "$T124_DIR/check_core.out" 2>&1
+if grep -q "warning\[" "$T124_DIR/check_core.out"; then
+    echo "FAIL [defer_drop_check_core]: unexpected warnings: $(cat "$T124_DIR/check_core.out")" >&2
+    exit 1
+fi
+"$SIDRA_BIN" check --no-cache --no-project tests/defer_drop_stdlib_test.sdr > "$T124_DIR/check_stdlib.out" 2>&1
+if grep -q "warning\[" "$T124_DIR/check_stdlib.out"; then
+    echo "FAIL [defer_drop_check_stdlib]: unexpected warnings: $(cat "$T124_DIR/check_stdlib.out")" >&2
+    exit 1
+fi
+# Native (-O0 and -O2), Core Interpreter (`eval`), JS, and WasmGC must all agree 100%
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O0 tests/defer_drop_test.sdr -o "$T124_DIR/defer_drop_o0$EXE_EXT"
+assert_eq "defer_drop_native_o0" "DEFER_DROP_ALL_OK" "$("$T124_DIR/defer_drop_o0$EXE_EXT")"
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O2 tests/defer_drop_test.sdr -o "$T124_DIR/defer_drop_o2$EXE_EXT"
+assert_eq "defer_drop_native_o2" "DEFER_DROP_ALL_OK" "$("$T124_DIR/defer_drop_o2$EXE_EXT")"
+assert_eq "defer_drop_eval" "DEFER_DROP_ALL_OK" "$("$SIDRA_BIN" eval --no-project - < tests/defer_drop_test.sdr)"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js tests/defer_drop_test.sdr -o "$T124_DIR/defer_drop_js.mjs"
+    assert_eq "defer_drop_js" "DEFER_DROP_ALL_OK" "$(node "$T124_DIR/defer_drop_js.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc tests/defer_drop_test.sdr -o "$T124_DIR/defer_drop_wgc.wasm"
+    assert_eq "defer_drop_wasmgc" "DEFER_DROP_ALL_OK" "$(node "$T124_DIR/defer_drop_wgc.mjs")"
+fi
+# Stdlib RAII OS handles (TcpListener/TcpStream/Poller/ScopedPin/MmapOwner/sys.fs defer)
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O2 tests/defer_drop_stdlib_test.sdr -o "$T124_DIR/defer_drop_stdlib$EXE_EXT"
+assert_eq "defer_drop_stdlib_native" "DEFER_DROP_STDLIB_OK" "$("$T124_DIR/defer_drop_stdlib$EXE_EXT" "$T124_DIR/fs_defer_drop.txt")"
+# Script-mode top-level `defer`
+cat > "$T124_DIR/script_defer.sdr" << 'EOF'
+let c = cell 0
+defer printLn("script_defer:" + std.str.intToStr(@c))
+c <- 77
+EOF
+assert_eq "defer_script_mode" "script_defer:77" "$("$SIDRA_BIN" run --no-project "$T124_DIR/script_defer.sdr")"
+# Negative compile-fail diagnostics
+for neg_spec in \
+    "try_in_defer|cannot escape a \`defer\`|use std.result.{Result, Ok, Err}
+def f(): Result Int String = Err(\"e\")
+def main(): Result Int String = { defer { let _ = f()?; () }; Ok(0) }" \
+    "break_in_defer|inside a \`for\` or \`while\`|def main(): Void = { while (true) { defer break; () } }" \
+    "nonvoid_defer|expected \`Void\`|def main(): Void = { defer 42; () }" \
+    "defer_outside_block|only allowed inside|def main(): Void = defer ()" \
+    "defer_in_contract|not allowed inside contract|def f(x: Int): Int requires { defer (); x > 0 } = x
+def main(): Void = ()" \
+    "drop_builtin_int|cannot implement \`Drop\` for built-in|instance Drop Int { def drop(_) = () }
+def main(): Void = ()" \
+    "drop_blanket_tyvar|cannot implement \`Drop\` for non-nominal|instance Drop a { def drop(_) = () }
+def main(): Void = ()"
+do
+    neg_name="$(printf '%s' "$neg_spec" | cut -d'|' -f1)"
+    neg_pat="$(printf '%s' "$neg_spec" | cut -d'|' -f2)"
+    neg_src="$(printf '%s' "$neg_spec" | cut -d'|' -f3-)"
+    printf '%s\n' "$neg_src" > "$T124_DIR/neg_${neg_name}.sdr"
+    set +e
+    neg_out="$("$SIDRA_BIN" check --no-cache --no-project "$T124_DIR/neg_${neg_name}.sdr" 2>&1)"
+    neg_rc=$?
+    set -e
+    if [ "$neg_rc" -eq 0 ] || ! printf '%s\n' "$neg_out" | grep -qF "$neg_pat"; then
+        echo "FAIL [defer_drop_neg_${neg_name}]: expected failure matching '$neg_pat', rc=$neg_rc out=$neg_out" >&2
+        exit 1
+    fi
+done
+# Formatter preserves `defer` cleanly
+"$SIDRA_BIN" fmt --stdout tests/defer_drop_test.sdr > "$T124_DIR/formatted.sdr"
+"$SIDRA_BIN" check --no-cache --no-project "$T124_DIR/formatted.sdr" >/dev/null
+echo "PASS [defer_drop_all_targets]: lexical defer + Drop verified across Native (-O0/-O2), Core Interp, JS, WasmGC, stdlib RAII handles, script mode, fmt, and negative diagnostics"
+PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 
