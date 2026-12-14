@@ -2441,4 +2441,216 @@ for name, tmpl, is_early in cases:
     print(f"PASS [r12_nest14_{name}]: {dt:.3f}s, {lines[0]}")
 PYEOF
 
+# ---------------------------------------------------------------------------
+# 19. Round 13 regressions: P1-1 unified second right-edge (`cell Ready` / `cell Flag`),
+#     P1-2 captured lambda/pattern param shared hoisting (`calls=4` / `calls=14` / shadowing),
+#     P1-3 Candidate A vs B lexical & module scoping for postfixes/infix tail,
+#     plus nested-loop lambda `break`/`continue` rejection
+# ---------------------------------------------------------------------------
+# 19a. P1-1: `cell Ready` (Cand B) + `cell Flag` (Cand A) + `for` / `AchOp` with `cell`
+cat > "$TMP_DIR/r13_cell_tail.sdr" << 'EOF'
+data Box { value: Int }
+data Tag { Ready, Done }
+data Flag { tick: Int }
+def log = cell ""
+def (===)(x: Box, y: Cell Tag): Bool = false
+def (<+>)(a: Int, b: Int -> Box): Bool = false
+def (<++>)(u: Void, f: Cell Flag): Void = { log <- @log + (if ((@f).tick == 7) "candA|" else "bad|") }
+def (<~>)(b: Box, t: Cell Tag): List Int = [b.value]
+def (<#>)(a: Int, b: Cell Box): Bool = (@b).value == a
+
+def tExplicit(value: Int, tick: Void): Void =
+    while Box { value: value } === cell Ready { tick }
+def tShorthand(value: Int, tick: Void): Void =
+    while Box { value } === cell Ready { tick }
+def tReverseCandA(value: Void, tick: Int): Void =
+    while 1 <+> Box { value } <++> cell Flag { tick }
+def tForCell(value: Int, tick: Void): Void =
+    for _ in Box { value } <~> cell Ready { tick }
+def tAchOpCell(value: Int): Bool =
+    if (true) -1 == 0 || 7 <#> cell Box { value } else false
+
+def main(): Void = {
+    tExplicit(1, ());
+    tShorthand(1, ());
+    tReverseCandA((), 7);
+    tForCell(1, ());
+    printLn(@log + (if (tAchOpCell(7)) "ok" else "bad"))
+}
+EOF
+assert_fmt_invariant "r13_cell_tail" "$TMP_DIR/r13_cell_tail.sdr" "candA|ok"
+
+# 19b. P1-2: Captured outer lambda/pattern parameters share inference cleanly (`calls == depth`)
+"$PYTHON" - "$ABS_SIDRA" "$TMP_DIR" << 'PYEOF'
+import os, subprocess, sys, time
+sidra, tmp = sys.argv[1], sys.argv[2]
+env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1")
+pre = """data Box { value: Int }
+data Flag { tick: Int }
+def (<++>)(u: Void, f: Flag): Void = ()
+def (<#>)(a: Int, f: Int -> (Int -> Box)): Bool = false
+def (<*>)(b: Bool, x: t): t = x
+def pass(u: Void): Bool = false
+"""
+
+def build_captured(depth, shadow):
+    expr = "pass(())"
+    for lvl in range(depth, 0, -1):
+        lv = "0" if lvl == 1 else ("a" if shadow else f"v{lvl-1}")
+        pv = "a" if shadow else f"v{lvl}"
+        expr = f"while {lv} <#> {pv} -> {expr} <*> Box {{ value }} <++> Flag {{ tick }}"
+        if lvl > 1:
+            expr = f"pass({expr})"
+    if shadow:
+        return pre + f"def test(a: String, value: Void, tick: Int): Void = {expr}\ndef main(): Void = test(\"outer\", (), 1)\n"
+    return pre + f"def test(value: Void, tick: Int): Void = {expr}\ndef main(): Void = test((), 1)\n"
+
+def build_pat_captured(depth):
+    pre_p = """data Box { value: Int }
+data Flag { tick: Int }
+def (<++>)(u: Void, f: Flag): Void = ()
+def (<#>)(a: Int, f: ((Int, Int)) -> (Int -> Box)): Bool = false
+def (<*>)(b: Bool, x: t): t = x
+def pass(u: Void): Bool = false
+"""
+    expr = "pass(())"
+    for lvl in range(depth, 0, -1):
+        lv = "0" if lvl == 1 else f"a{lvl-1}"
+        expr = f"while {lv} <#> ((a{lvl}, b{lvl})) -> {expr} <*> Box {{ value }} <++> Flag {{ tick }}"
+        if lvl > 1:
+            expr = f"pass({expr})"
+    return pre_p + f"def test(value: Void, tick: Int): Void = {expr}\ndef main(): Void = test((), 1)\n"
+
+for name, depth, src in [
+    ("cap4", 4, build_captured(4, False)),
+    ("cap14", 14, build_captured(14, False)),
+    ("cap14_shadow", 14, build_captured(14, True)),
+    ("cap8_pat", 8, build_pat_captured(8)),
+]:
+    p = os.path.join(tmp, f"r13_{name}.sdr")
+    with open(p, "w") as f:
+        f.write(src)
+    t0 = time.monotonic()
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], env=env, capture_output=True, text=True, timeout=10)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [r13_{name}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    lines = [ln for ln in r.stderr.splitlines() if ln.startswith("[ambig] calls=")]
+    want = f"[ambig] calls={depth}"
+    if lines != [want]:
+        sys.stderr.write(f"FAIL [r13_{name}]: expected {want}, got {lines} ({r.stderr})\n")
+        sys.exit(1)
+    if dt > 2.0:
+        sys.stderr.write(f"FAIL [r13_{name}]: took {dt:.3f}s (> 2.0s)\n")
+        sys.exit(1)
+    print(f"PASS [r13_{name}]: {dt:.3f}s, {lines[0]}")
+PYEOF
+
+# 19c. P1-3: Postfix call & non-last infix arg scoping (single-file + outer shadow + multi-module)
+cat > "$TMP_DIR/r13_candb_scope.sdr" << 'EOF'
+data Box { n: Int }
+data FnBox { value: (Void) -> Box }
+data Flag { tick: Int }
+def (<#>)(i: Int, f: Int -> Bool): Bool = false
+def (<++>)(i: Int, b: Box): Void = ()
+def (<~>)(fb: FnBox, u: Void): Box = fb.value(u)
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def make(x: Void): Box = Box(1)
+
+def tOrig(value: (Void) -> Box, tick: Void, n: Int): Void =
+    while 0 <#> u -> FnBox { value }.value(while (false) (u) <++> Box { n }) === Flag { tick }
+def tExplicit(value: (Void) -> Box, tick: Void, n: Int): Void =
+    while 0 <#> u -> FnBox { value: value }.value(while (false) (u) <++> Box { n }) === Flag { tick }
+def tOuterShadow(u: String, value: (Void) -> Box, tick: Void, n: Int): Void =
+    while 0 <#> u -> FnBox { value }.value(while (false) (u) <++> Box { n }) === Flag { tick }
+def tNonLastInfix(u: String, value: (Void) -> Box, tick: Void, n: Int): Void =
+    while 0 <#> u -> FnBox { value } <~> (while (false) (u) <++> Box { n }) === Flag { tick }
+
+def main(): Void = {
+    tOrig(make, (), 1);
+    tExplicit(make, (), 1);
+    tOuterShadow("outer", make, (), 1);
+    tNonLastInfix("outer", make, (), 1);
+    printLn("ok")
+}
+EOF
+assert_fmt_invariant "r13_candb_scope" "$TMP_DIR/r13_candb_scope.sdr" "ok"
+
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT" << 'PYEOF'
+import os, subprocess, sys
+sidra, rt, tmp, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+proj = os.path.join(tmp, "r13_mod_scope")
+os.makedirs(os.path.join(proj, "src"), exist_ok=True)
+with open(os.path.join(proj, "sidra.toml"), "w") as f:
+    f.write('[package]\nname = "r13_mod_scope"\nversion = "0.1.0"\n')
+with open(os.path.join(proj, "src", "mod_u.sdr"), "w") as f:
+    f.write('pub def u: String = "mod"\n')
+with open(os.path.join(proj, "src", "main.sdr"), "w") as f:
+    f.write("""use mod_u.u
+data Box { n: Int }
+data FnBox { value: (Void) -> Box }
+data Flag { tick: Int }
+def (<#>)(i: Int, f: Int -> Bool): Bool = false
+def (<++>)(i: Int, b: Box): Void = ()
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def (<+>)(i: Int, f: Int -> (((Void) -> Box) -> FnBox)): Bool = false
+def (<*>)(v: Void, s: String): Void = printLn(s)
+def (<|>)(v: Void, f: Flag): Void = ()
+def make(x: Void): Box = Box(1)
+
+def tCandB(value: (Void) -> Box, tick: Void, n: Int): Void =
+    while 0 <#> u -> FnBox { value }.value(while (false) (u) <++> Box { n }) === Flag { tick }
+def tCandA(value: Void, tick: Int): Void =
+    while 0 <+> u -> FnBox { value } <*> u <|> Flag { tick }
+
+def main(): Void = {
+    tCandB(make, (), 1);
+    tCandA((), 1);
+    printLn("done")
+}
+""")
+exe = os.path.join(tmp, "r13_mod_scope_bin" + exe_ext)
+r = subprocess.run([sidra, "build", "--no-cache", "--runtime", rt, "-O2", "-o", exe], cwd=proj, capture_output=True, text=True)
+if r.returncode != 0:
+    sys.stderr.write(f"FAIL [r13_mod_scope]: rc={r.returncode} {r.stderr}\n")
+    sys.exit(1)
+got = "|".join(subprocess.check_output([exe], text=True).replace("\r\n", "\n").strip().splitlines())
+if got != "mod|done":
+    sys.stderr.write(f"FAIL [r13_mod_scope]: expected 'mod|done', got {got!r}\n")
+    sys.exit(1)
+print(f"PASS [r13_mod_scope]: {got}")
+PYEOF
+
+# 19d. Nested loop -> lambda `inLoop` reset rejects `break` and `continue`
+cat > "$TMP_DIR/r13_nested_loop_lam_break.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+def (<++>)(u: Void, f: Flag): Void = ()
+def (<#>)(a: Int, f: Int -> (Int -> Box)): Bool = false
+def (<*>)(b: Bool, x: t): t = x
+def pass(u: Void): Bool = false
+def test(value: Void, tick: Int): Void =
+    while (true) {
+        while 0 <#> a -> pass({ break; while a <#> b -> pass(()) <*> Box { value } <++> Flag { tick } }) <*> Box { value } <++> Flag { tick }
+    }
+def main(): Void = test((), 1)
+EOF
+assert_diag "r13_nested_loop_lam_break" "$TMP_DIR/r13_nested_loop_lam_break.sdr" "Control-flow error" "break"
+
+cat > "$TMP_DIR/r13_nested_loop_lam_cont.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+def (<++>)(u: Void, f: Flag): Void = ()
+def (<#>)(a: Int, f: Int -> (Int -> Box)): Bool = false
+def (<*>)(b: Bool, x: t): t = x
+def pass(u: Void): Bool = false
+def test(value: Void, tick: Int): Void =
+    while (true) {
+        while 0 <#> a -> pass({ continue; while a <#> b -> pass(()) <*> Box { value } <++> Flag { tick } }) <*> Box { value } <++> Flag { tick }
+    }
+def main(): Void = test((), 1)
+EOF
+assert_diag "r13_nested_loop_lam_cont" "$TMP_DIR/r13_nested_loop_lam_cont.sdr" "Control-flow error" "continue"
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
