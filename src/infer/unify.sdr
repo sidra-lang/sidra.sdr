@@ -22,6 +22,7 @@ use ast.{
     VarDecl,
     MatchArm, EnsuresClause, FnContract,
     Form, Expr,
+    Lit, LitPendingInt, LitInt, LitInt32, LitFloat, LitFloat32,
     ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExMatch, ExField, ExTry,
     ExContract, ExLoopContract,
@@ -92,6 +93,17 @@ pub data PendingFieldConstraint {
     },
 }
 
+pub data PendingNumLit {
+    PendingNumLit {
+        pnlTy: Type,
+        pnlIsFloat: Bool,
+        pnlRawDisp: String,
+        pnlVal64: Int64,
+        pnlOpt32: Option Int,
+        pnlSpan: Span,
+    },
+}
+
 pub data ExpectedOrigin {
     EoNone,
     EoAt(Span, String),
@@ -119,6 +131,8 @@ pub data TySubst {
         tsTrailActive: Cell Bool,
         tsSlotTrail: Cell (List (Int, Option Type, Bool)),
         tsNamedTrail: Cell (List (String, Option Type)),
+        tsNumLitKind: Map Int Bool,
+        tsNumLitTrail: Cell (List (Int, Option Bool)),
     },
 }
 
@@ -138,6 +152,8 @@ pub def tySubstNew(): TySubst = TySubst {
     tsTrailActive: cell false,
     tsSlotTrail: cell Nil,
     tsNamedTrail: cell Nil,
+    tsNumLitKind: mapNew(),
+    tsNumLitTrail: cell Nil,
 }
 
 // Dense flat-array-backed substitution for `InferCtx.subst`, where fresh tyvar IDs grow
@@ -154,6 +170,8 @@ pub def tySubstWithCap(cap: Int): TySubst = TySubst {
     tsTrailActive: cell false,
     tsSlotTrail: cell Nil,
     tsNamedTrail: cell Nil,
+    tsNumLitKind: mapNew(),
+    tsNumLitTrail: cell Nil,
 }
 
 pub def tySubstSetWatched(sub: TySubst, watched: MutArray Bool): Void = {
@@ -286,17 +304,42 @@ def substRestoreSlotRaw(sub: TySubst, slot: Int, prevOpt: Option Type): Void =
         }
     }
 
+pub def tySubstMarkNumLit(sub: TySubst, ty: Type, isFloat: Bool): Void = match ty {
+    TyFresh(slot) -> {
+        if (@sub.tsTrailActive) {
+            sub.tsNumLitTrail <- Cons((slot, mapGet(sub.tsNumLitKind, slot)), @sub.tsNumLitTrail)
+        };
+        mapInsert(sub.tsNumLitKind, slot, isFloat)
+    },
+    _ -> (),
+}
+
+pub def prettyTypeForOrigin(sub: TySubst, ty: Type): String = {
+    let zt = zonkType(sub, ty);
+    if (mapLen(sub.tsNumLitKind) > 0) {
+        match zt {
+            TyFresh(slot) -> match mapGet(sub.tsNumLitKind, slot) {
+                Some(isFl) -> if (isFl) "Float" else "Int",
+                None -> prettyType(zt),
+            },
+            _ -> prettyType(zt),
+        }
+    } else prettyType(zt)
+}
+
 pub def tySubstBeginTxn(sub: TySubst): List Int = {
     sub.tsTrailActive <- true;
     sub.tsSlotTrail <- Nil;
     sub.tsNamedTrail <- Nil;
+    sub.tsNumLitTrail <- Nil;
     @sub.tsTouchedSlots
 }
 
 pub def tySubstCommitTxn(sub: TySubst): Void = {
     sub.tsTrailActive <- false;
     sub.tsSlotTrail <- Nil;
-    sub.tsNamedTrail <- Nil
+    sub.tsNamedTrail <- Nil;
+    sub.tsNumLitTrail <- Nil
 }
 
 pub def tySubstRollbackTxn(sub: TySubst, savedTouched: List Int): Void = {
@@ -327,8 +370,23 @@ pub def tySubstRollbackTxn(sub: TySubst, savedTouched: List Int): Void = {
             },
         }
     };
+    let curNumLit = cell (@sub.tsNumLitTrail);
+    let goNumLit = cell true;
+    while (@goNumLit) {
+        match @curNumLit {
+            Nil -> goNumLit <- false,
+            Cons((slot, prevOpt), rest) -> {
+                match prevOpt {
+                    Some(b) -> mapInsert(sub.tsNumLitKind, slot, b),
+                    None -> { let _ = mapRemove(sub.tsNumLitKind, slot); () },
+                };
+                curNumLit <- rest
+            },
+        }
+    };
     sub.tsSlotTrail <- Nil;
     sub.tsNamedTrail <- Nil;
+    sub.tsNumLitTrail <- Nil;
     sub.tsTouchedSlots <- savedTouched
 }
 
@@ -702,6 +760,7 @@ pub data InferCtx {
     mutTyConKinds: Map String Kind,
     wanted: Cell (List WantedConstraint),
     pendingFields: Cell (List PendingFieldConstraint),
+    pendingNumLits: Cell (List PendingNumLit),
     mutAliasReg: Map String (List String, Type),
     mutAdtReg: Map String AdtInfo,
     mutAdtNames: Vec String,
@@ -1607,7 +1666,24 @@ def zonkEnsuresOptTrack(subst: TySubst, ecs: List EnsuresClause, trackRig: Bool,
 
 def zonkFormOptTrack(subst: TySubst, f: Form, trackRig: Bool, sawRig: Cell Bool): Option Form = {
     let nodeOpt: Option Expr = match f.node {
-        ExLit(_) -> None,
+        ExLit(lit) -> match lit {
+            LitPendingInt(_, v64, opt32) -> match zonkType(subst, schemeBody(f.ty)) {
+                TyCon("Int32") -> Some(ExLit(LitInt32(match opt32 { Some(n) -> n, None -> v64 }))),
+                TyCon("Int") -> Some(ExLit(LitInt(v64))),
+                TyVar(_) -> None,
+                TyFresh(_) -> None,
+                _ -> Some(ExLit(LitInt(v64))),
+            },
+            LitInt(v64) -> match zonkType(subst, schemeBody(f.ty)) {
+                TyCon("Int32") -> Some(ExLit(LitInt32(v64))),
+                _ -> None,
+            },
+            LitFloat(fv) -> match zonkType(subst, schemeBody(f.ty)) {
+                TyCon("Float32") -> Some(ExLit(LitFloat32(floatToF32(fv)))),
+                _ -> None,
+            },
+            _ -> None,
+        },
         ExVar(_) -> None,
         ExBreak -> None,
         ExContinue -> None,
@@ -1898,6 +1974,53 @@ pub def normalizeDiagTypePair(t1: Type, t2: Type): (Type, Type) = {
     (n1, n2)
 }
 
+def bindFreshVarWithOrigin(
+    subst: TySubst,
+    slot: Int,
+    ty: Type,
+    sp: Span,
+    origin: ExpectedOrigin,
+    slotIsExpected: Bool
+): Result Void String =
+    if (mapLen(subst.tsNumLitKind) == 0) bindFreshVar(subst, slot, ty, sp)
+    else match mapGet(subst.tsNumLitKind, slot) {
+        None -> bindFreshVar(subst, slot, ty, sp),
+        Some(isFl) -> {
+            let z = zonkType(subst, ty);
+            match z {
+                TyFresh(s2) ->
+                    if (slot == s2) Ok(())
+                    else match mapGet(subst.tsNumLitKind, s2) {
+                        Some(isFl2) if (isFl2 != isFl) -> {
+                            let s1Disp = if (isFl) "Float" else "Int";
+                            let s2Disp = if (isFl2) "Float" else "Int";
+                            if (slotIsExpected) Err(typeMismatchErrWithOrigin(sp, s1Disp, s2Disp, origin))
+                            else Err(typeMismatchErrWithOrigin(sp, s2Disp, s1Disp, origin))
+                        },
+                        _ -> {
+                            tySubstMarkNumLit(subst, z, isFl);
+                            substInsertSlot(subst, slot, z);
+                            Ok(())
+                        },
+                    },
+                TyVar(v2) ->
+                    if (parseFreshTyVarSlot(v2) == slot) Ok(())
+                    else { substInsertSlot(subst, slot, z); Ok(()) },
+                TyCon("$Error") -> { substInsertSlot(subst, slot, z); Ok(()) },
+                TyCon(n) if ((!isFl && (n == "Int" || n == "Int32")) || (isFl && (n == "Float" || n == "Float32"))) -> {
+                    substInsertSlot(subst, slot, z);
+                    Ok(())
+                },
+                _ -> {
+                    let litDisp = if (isFl) "Float" else "Int";
+                    let otherDisp = prettyType(z);
+                    if (slotIsExpected) Err(typeMismatchErrWithOrigin(sp, litDisp, otherDisp, origin))
+                    else Err(typeMismatchErrWithOrigin(sp, otherDisp, litDisp, origin))
+                },
+            }
+        },
+    }
+
 def bindFreshVar(subst: TySubst, slot: Int, ty: Type, sp: Span): Result Void String = {
     let z = zonkType(subst, ty);
     match z {
@@ -1994,19 +2117,19 @@ pub def unifyTypesWithOrigin(subst: TySubst, a0: Type, b0: Type, sp: Span, origi
             } else Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
         (TyFresh(sa), TyFresh(sb)) ->
             if (sa == sb) Ok(())
-            else bindFreshVar(subst, sa, b, sp),
+            else bindFreshVarWithOrigin(subst, sa, b, sp, origin, true),
         (TyVar(va), TyFresh(sb)) ->
             if (parseFreshTyVarSlot(va) == sb) Ok(())
             else if (strLen(va) > 0 && strByteAt(va, 0) != 46) {
-                bindFreshVar(subst, sb, a, sp)
+                bindFreshVarWithOrigin(subst, sb, a, sp, origin, false)
             } else {
                 bindTypeVar(subst, va, b, sp)
             },
         (TyFresh(sa), TyVar(vb)) ->
             if (parseFreshTyVarSlot(vb) == sa) Ok(())
-            else bindFreshVar(subst, sa, b, sp),
-        (TyFresh(sa), _) -> bindFreshVar(subst, sa, b, sp),
-        (_, TyFresh(sb)) -> bindFreshVar(subst, sb, a, sp),
+            else bindFreshVarWithOrigin(subst, sa, b, sp, origin, true),
+        (TyFresh(sa), _) -> bindFreshVarWithOrigin(subst, sa, b, sp, origin, true),
+        (_, TyFresh(sb)) -> bindFreshVarWithOrigin(subst, sb, a, sp, origin, false),
         (TyVar(va), TyVar(vb)) ->
             if (va == vb) Ok(())
             else if (strLen(va) > 0 && strByteAt(va, 0) != 46 && strLen(vb) > 0 && strByteAt(vb, 0) == 46) {
@@ -2910,6 +3033,7 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         mutTyConKinds: mapWithCapacity(64),
         wanted: cell Nil,
         pendingFields: cell Nil,
+        pendingNumLits: cell Nil,
         mutAliasReg: mapNew(),
         mutAdtReg: mapWithCapacity(128),
         mutAdtNames: vecWithCap(128),
@@ -3007,6 +3131,7 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
         mutTyConKinds: ctx.mutTyConKinds,
         wanted: cell Nil,
         pendingFields: cell Nil,
+        pendingNumLits: cell Nil,
         mutAliasReg: ctx.mutAliasReg,
         mutAdtReg: ctx.mutAdtReg,
         mutAdtNames: ctx.mutAdtNames,
@@ -3056,6 +3181,7 @@ pub def cloneInferCtxForPass6Retry(
         mutTyConKinds: ctx.mutTyConKinds,
         wanted: cell Nil,
         pendingFields: cell Nil,
+        pendingNumLits: cell Nil,
         mutAliasReg: ctx.mutAliasReg,
         mutAdtReg: ctx.mutAdtReg,
         mutAdtNames: ctx.mutAdtNames,
@@ -3152,6 +3278,7 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
         mutTyConKinds: mapNew(),
         wanted: cell Nil,
         pendingFields: cell Nil,
+        pendingNumLits: cell Nil,
         mutAliasReg: mapNew(),
         mutAdtReg: mapNew(),
         mutAdtNames: vecWithCap(0),

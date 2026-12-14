@@ -1258,7 +1258,12 @@ def looksLikeStructInitAfterBrace(s: SdrCursor, state: ParseState): Bool =
             (TkDotDot, _) -> true,
             (TkIdent(fn0), TkSym(colon)) -> isStructFieldIdentStart(fn0) && colon == ":",
             (TkIdent(fn0), TkComma) -> isStructFieldIdentStart(fn0),
-            (TkIdent(fn0), TkRBrace) -> isStructFieldIdentStart(fn0) && !@state.noStructInit,
+            (TkIdent(fn0), TkRBrace) ->
+                isStructFieldIdentStart(fn0)
+                && (!@state.noStructInit || match peekNthTok(s, 3) {
+                    Some(t3) -> match t3.kind { TkDot -> true, _ -> false },
+                    None -> false,
+                }),
             _ -> false,
         },
         (Some(t1), None) -> match t1.kind {
@@ -1292,46 +1297,91 @@ def isAmbiguousCondContinuation(s: SdrCursor): Bool = match peekTok(s) {
     None -> false,
 }
 
+def parsePostfixFromLhs(s: SdrCursor, state: ParseState, lhs0: Form): SdrResult Form = {
+    let cur = cell lhs0;
+    let go = cell true;
+    while (@go) {
+        match parsePostfixStep(s, state, @cur)? {
+            Some(next) -> cur <- next,
+            None -> go <- false,
+        }
+    };
+    Ok(@cur)
+}
+
+def peekSidraInfixInfo(s: SdrCursor): Option (InfixInfo (String, Span)) = match peekTok(s) {
+    Some(e) -> match e.kind {
+        TkSym(op) -> {
+            let prec = infixPrecedence(op);
+            if (prec <= 0 || (op == "@" && e.hadNewline)) None
+            else Some(InfixInfo { op: (op, toAstSpan(e.span)), prec: prec, rightAssoc: isRightAssocOp(op) })
+        },
+        _ -> None,
+    },
+    None -> None,
+}
+
+def parseInfixFromLhs(s: SdrCursor, state: ParseState, lhs0: Form, minPrec: Int): SdrResult Form = {
+    let lhs = cell lhs0;
+    let go = cell true;
+    while (@go) {
+        match peekSidraInfixInfo(s) {
+            Some(info) if (info.prec >= minPrec) -> {
+                let _ = bumpTok(s)?;
+                let rhs0 = parseUnaryExpr(s, state)?;
+                let nextMin = if (info.rightAssoc) info.prec else info.prec + 1;
+                let rhs = parseInfixFromLhs(s, state, rhs0, nextMin)?;
+                lhs <- combineSidraInfix(state, @lhs, info.op, rhs)
+            },
+            _ -> go <- false,
+        }
+    };
+    Ok(@lhs)
+}
+
+def continueExprFromLhs(s: SdrCursor, state: ParseState, lhs0: Form): SdrResult Form = {
+    let post = parsePostfixFromLhs(s, state, lhs0)?;
+    parseInfixFromLhs(s, state, post, 1)
+}
+
 def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): SdrResult (Form, Bool) =
     if (atTok(s, TkLParen)) {
-        let specFullOpt = opt(backtrackWithState(state, (sc, st) -> {
-            let _ = eatTok(sc, TkLParen)?;
-            let inner = withParseFlags(st, false, false, () -> parseExprCur(sc, st))?;
-            if (atTok(sc, TkComma)) {
-                fail("tuple condition")(sc)
+        let openSp = toAstSpan(bumpTok(s)?.span);
+        let (lhsAtom, isTuple) =
+            if (atTok(s, TkRParen)) {
+                let closeSp = toAstSpan(bumpTok(s)?.span);
+                (mkForm(unionSpan(openSp, closeSp), ExLit(LitUnit)), false)
             } else {
-                let _ = eatTok(sc, TkRParen)?;
-                if (isUnambiguousCondContinuation(sc) || isAmbiguousCondContinuation(sc)) {
-                    fail("continued condition")(sc)
+                let first: Form = withParseFlags(state, false, false, () -> parseExprCur(s, state))?;
+                if (tryEatTok(s, TkComma)) {
+                    let (rest, rawClose) = withParseFlags(state, false, false, () ->
+                        sepEndByUntil((sc) -> parseExprCur(sc, state), skipTok(TkComma), tok(TkRParen))(s)
+                    )?;
+                    let closeSp = toAstSpan(rawClose);
+                    (mkForm(unionSpan(openSp, closeSp), ExTuple(Cons(first, rest))), true)
                 } else {
-                    Ok(inner)
+                    let closeSp = toAstSpan(eatTok(s, TkRParen)?);
+                    (Form { pos: unionSpan(openSp, closeSp), ty: first.ty, annot: first.annot, node: first.node }, false)
                 }
+            };
+        if (!isTuple && !isUnambiguousCondContinuation(s) && !isAmbiguousCondContinuation(s)) {
+            Ok((lhsAtom, true))
+        } else {
+            let specContOpt = opt(backtrackWithState(state, (sc, st) -> {
+                let cond = withParseFlags(st, true, false, () -> continueExprFromLhs(sc, st, lhsAtom))?;
+                let okBoundary =
+                    if (kwName == "while") {
+                        atTok(sc, TkLBrace) || atTok(sc, TkIdent("invariant")) || atTok(sc, TkIdent("decreases"))
+                    } else {
+                        atTok(sc, TkLBrace)
+                    };
+                if (okBoundary) Ok(cond)
+                else fail("block after unparenthesized condition")(sc)
+            }))(s)?;
+            match specContOpt {
+                Some(cond) -> Ok((cond, false)),
+                None -> Ok((lhsAtom, true)),
             }
-        }))(s)?;
-        match specFullOpt {
-            Some(cond) -> Ok((cond, true)),
-            None -> {
-                let specContOpt = opt(backtrackWithState(state, (sc, st) -> {
-                    let cond = withParseFlags(st, true, false, () -> parseExprCur(sc, st))?;
-                    let okBoundary =
-                        if (kwName == "while") {
-                            atTok(sc, TkLBrace) || atTok(sc, TkIdent("invariant")) || atTok(sc, TkIdent("decreases"))
-                        } else {
-                            atTok(sc, TkLBrace)
-                        };
-                    if (okBoundary) Ok(cond)
-                    else fail("block after unparenthesized condition")(sc)
-                }))(s)?;
-                match specContOpt {
-                    Some(cond) -> Ok((cond, false)),
-                    None -> {
-                        let _ = eatTok(s, TkLParen)?;
-                        let cond = withParseFlags(state, false, false, () -> parseExprCur(s, state))?;
-                        let _ = eatTok(s, TkRParen)?;
-                        Ok((cond, true))
-                    },
-                }
-            },
         }
     } else {
         let cond = withParseFlags(state, true, false, () -> parseExprCur(s, state))?;

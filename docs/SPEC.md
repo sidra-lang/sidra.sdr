@@ -99,6 +99,7 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
   match scrutinee {
       Some(x) if x > 0 -> x,
       Some(x) if (x < 0) -> -x,
+      Some(_) -> 0,
       None -> 0,
   }
   ```

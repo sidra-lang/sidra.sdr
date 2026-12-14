@@ -384,7 +384,7 @@ MONO_DIR_RC=$?
 set -e
 if [ "$MONO_DIR_RC" -eq 0 ] \
     || ! printf '%s\n' "$MONO_DIR_OUT" | grep -Fq "error[monomorphize]: monomorphization recursion limit (128) exceeded for \`dive\`" \
-    || ! printf '%s\n' "$MONO_DIR_OUT" | grep -Fq "polymorphic recursion produced unbounded type instantiations"; then
+    || ! printf '%s\n' "$MONO_DIR_OUT" | grep -Fq "polymorphic recursion or type expansion exceeded monomorphization limit"; then
     echo "FAIL [mono_poly_rec_direct]: expected monomorphize depth error, rc=$MONO_DIR_RC out=$MONO_DIR_OUT" >&2
     exit 1
 fi
@@ -408,7 +408,7 @@ MONO_RC=$?
 set -e
 if [ "$MONO_RC" -eq 0 ] \
     || ! printf '%s\n' "$MONO_OUT" | grep -Fq "error[monomorphize]: monomorphization recursion limit (128) exceeded for \`ping\`" \
-    || ! printf '%s\n' "$MONO_OUT" | grep -Fq "polymorphic recursion produced unbounded type instantiations"; then
+    || ! printf '%s\n' "$MONO_OUT" | grep -Fq "polymorphic recursion or type expansion exceeded monomorphization limit"; then
     echo "FAIL [mono_poly_rec_mutual]: expected monomorphize depth error, rc=$MONO_RC out=$MONO_OUT" >&2
     exit 1
 fi
@@ -568,5 +568,339 @@ EOF
 assert_diag "diag_send_chain" "$TMP_DIR/diag_send_chain.sdr" \
     "No instance of 'Send' for mutable container 'Cell (Int)'" \
     "note: required for \`Send (List (Cell Int))\`"
+
+# =========================================================================
+# 7. Round 1 Regression Guards (Blockers 1-7 & Parser/Fmt/Loader Polish)
+# =========================================================================
+
+# 7a. Blocker 1: 8- and 9-template mutual recursion rings, type-size guard, finite poly-rec positive
+python3 - "$TMP_DIR" "$ABS_SIDRA" << 'PYEOF'
+import pathlib, subprocess, sys
+tmp = pathlib.Path(sys.argv[1])
+sidra = sys.argv[2]
+lens = [4, 5, 7]
+order = []
+for length in lens:
+    offset = len(order)
+    order.extend([offset + (i + 1) % length for i in range(length)])
+names = [chr(97 + i) for i in range(len(order))]
+args = ', '.join(f'x{i}: {name}' for i, name in enumerate(names))
+cons = ', '.join(f'Eq {name}' for name in names)
+seeds = ', '.join(', '.join(['true'] + ['1'] * (length - 1)) for length in lens)
+for n in (8, 9):
+    lines = []
+    for j in range(n):
+        actual = ', '.join(f'x{i}' for i in (range(len(order)) if j else order))
+        lines.append(f'def ({cons}) => f{j}(z: Int, {args}): Int = if (z == 0) 0 else 1 + f{(j+1)%n}(z - 1, {actual})')
+    lines.append(f'def main(): Int = f0(2, {seeds})')
+    sdr = tmp / f'rot_{n}.sdr'
+    sdr.write_text('\n'.join(lines) + '\n')
+    p = subprocess.run([sidra, '-e', '--no-project', '--no-cache', str(sdr), '-o', str(tmp / f'rot_{n}.ll')],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
+    if p.returncode == 0 or 'error[monomorphize]: monomorphization recursion limit (128) exceeded for `f0`' not in p.stdout:
+        sys.stderr.write(f'FAIL [mono_rot_{n}]: rc={p.returncode} out={p.stdout}\n')
+        sys.exit(1)
+    print(f'PASS [mono_rot_{n}]: caught {n}-template mutual recursion ring at depth 128')
+PYEOF
+
+cat > "$TMP_DIR/mono_type_size.sdr" << 'EOF'
+data Pair a b : Eq { Pair(a, b) }
+def (Eq a) => dbl(n: Int, x: a): Int =
+    if (n <= 0) 0 else 1 + dbl(n - 1, Pair(x, x))
+def main(): Int = dbl(20, 1)
+EOF
+set +e
+MONO_SZ_OUT="$("$ABS_SIDRA" --no-project --no-cache -e "$TMP_DIR/mono_type_size.sdr" 2>&1)"
+MONO_SZ_RC=$?
+set -e
+if [ "$MONO_SZ_RC" -eq 0 ] \
+    || ! printf '%s\n' "$MONO_SZ_OUT" | grep -Fq "error[monomorphize]: monomorphization type size limit (2048 nodes) exceeded for \`dbl\`"; then
+    echo "FAIL [mono_type_size]: expected type-size limit error, rc=$MONO_SZ_RC out=$MONO_SZ_OUT" >&2
+    exit 1
+fi
+echo "PASS [mono_type_size]: caught exponential Pair-doubling type size expansion"
+
+cat > "$TMP_DIR/mono_finite_poly.sdr" << 'EOF'
+def (Eq a) => step(n: Int, x: a): String =
+    if (n <= 0) "ok"
+    else if (x == x) step(n - 1, "done")
+    else "bad"
+def main(): Void = printLn(step(3, 1))
+EOF
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/mono_finite_poly.sdr" -o "$TMP_DIR/mono_finite_poly$EXE_EXT"
+assert_eq "mono_finite_poly" "ok" "$("$TMP_DIR/mono_finite_poly$EXE_EXT")"
+
+# 7b. Blocker 2: linear O(N) nested paren-condition parsing + fmt binary/unary minus + struct shorthand in if
+python3 - "$TMP_DIR" "$ABS_SIDRA" << 'PYEOF'
+import pathlib, subprocess, sys, time
+tmp = pathlib.Path(sys.argv[1])
+sidra = sys.argv[2]
+e = 'true'
+for _ in range(12):
+    e = f'(if ({e}) -1 else 1) > 0'
+fn = tmp / 'nested_cond12.sdr'
+fn.write_text(f'def f(): Bool = {e}\ndef main(): Void = ()\n')
+t0 = time.monotonic()
+p = subprocess.run([sidra, 'check', '--no-project', '--no-cache', str(fn)],
+                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5)
+dt = time.monotonic() - t0
+if p.returncode != 0 or dt > 1.5:
+    sys.stderr.write(f'FAIL [nested_cond12_linear]: rc={p.returncode} dt={dt:.3f}s out={p.stdout}\n')
+    sys.exit(1)
+print(f'PASS [nested_cond12_linear]: 12-level nested paren-if checked in {dt:.3f}s')
+PYEOF
+
+cat > "$TMP_DIR/fmt_paren_minus.sdr" << 'EOF'
+def f(x: Int, flag: Bool): Int = {
+    if (x + 2) - 3 > 0 {
+        if (flag) -3 else 2
+    } else {
+        0
+    }
+}
+EOF
+FMT_PAREN_OUT="$("$ABS_SIDRA" fmt --stdout "$TMP_DIR/fmt_paren_minus.sdr")"
+if ! printf '%s\n' "$FMT_PAREN_OUT" | grep -Fq "if (x + 2) - 3 > 0 {" \
+    || ! printf '%s\n' "$FMT_PAREN_OUT" | grep -Fq "if (flag) -3 else 2"; then
+    echo "FAIL [fmt_paren_cond_minus]: unexpected fmt output: $FMT_PAREN_OUT" >&2
+    exit 1
+fi
+echo "PASS [fmt_paren_cond_minus]: preserved binary minus after paren condition and unary minus in body"
+
+cat > "$TMP_DIR/if_struct_shorthand.sdr" << 'EOF'
+use std.str.intToStr
+data P { n: Int }
+def test(n: Int): Int = if P { n }.n == 3 { 1 } else { 0 }
+def main(): Void = printLn(intToStr(test(3)) + "|" + intToStr(test(2)))
+EOF
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/if_struct_shorthand.sdr" -o "$TMP_DIR/if_struct_shorthand$EXE_EXT"
+assert_eq "if_struct_shorthand" "1|0" "$("$TMP_DIR/if_struct_shorthand$EXE_EXT")"
+
+# 7c. Blocker 3: stratified field resolution (chained + same-base both orders + genuine ambiguity)
+cat > "$TMP_DIR/field_stratified.sdr" << 'EOF'
+use std.str.intToStr
+data A { uniqueInner: Int, value: Int }
+data B { value: Int }
+data Holder { holderInner: A }
+
+def readChain(x) = x.holderInner.value
+def readOrder1(x) = x.uniqueInner + x.value
+def readOrder2(x) = x.value + x.uniqueInner
+
+def main(): Void = {
+    let a = A { uniqueInner: 10, value: 32 };
+    let h = Holder { holderInner: a };
+    printLn(intToStr(readChain(h)) + "|" + intToStr(readOrder1(a)) + "|" + intToStr(readOrder2(a)))
+}
+EOF
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/field_stratified.sdr" -o "$TMP_DIR/field_stratified$EXE_EXT"
+assert_eq "field_stratified" "32|42|42" "$("$TMP_DIR/field_stratified$EXE_EXT")"
+
+cat > "$TMP_DIR/field_true_ambig.sdr" << 'EOF'
+data A { value: Int }
+data B { value: Int }
+def bad(x) = x.value
+def main(): Void = ()
+EOF
+assert_diag "field_true_ambig" "$TMP_DIR/field_true_ambig.sdr" \
+    "Cannot infer struct type for field '.value'" \
+    "multiple structs have field \`value\`"
+
+# 7d. Blocker 4: local let-polymorphism for unique generic struct field + two-struct call-site disambiguation
+cat > "$TMP_DIR/let_poly_field.sdr" << 'EOF'
+use std.str.intToStr
+data Box a { cargo: a }
+data Dog { name: String }
+data Cat { name: String }
+
+def main(): Void = {
+    let get = x -> x.cargo;
+    let a: Int = get(Box { cargo: 42 });
+    let b: String = get(Box { cargo: "ok" });
+    let get2 = x -> x.cargo;
+    let c: String = get2(Box { cargo: "first" });
+    let d: Int = get2(Box { cargo: 7 });
+    let getName = x -> x.name;
+    let dn = getName(Dog { name: "rex" });
+    let getName2 = x -> x.name;
+    let cn = getName2(Cat { name: "mimi" });
+    printLn(intToStr(a) + "|" + b + "|" + c + "|" + intToStr(d) + "|" + dn + "|" + cn)
+}
+EOF
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/let_poly_field.sdr" -o "$TMP_DIR/let_poly_field$EXE_EXT"
+assert_eq "let_poly_field" "42|ok|first|7|rex|mimi" "$("$TMP_DIR/let_poly_field$EXE_EXT")"
+
+# 7e. Blocker 5: deferred numeric literals with Int32/Float32 fields, nested arith, blocks & generic calls
+cat > "$TMP_DIR/deferred_num_lits.sdr" << 'EOF'
+use std.list.listLen
+use std.str.intToStr
+
+data Sample { amount: Int32, rate: Float32 }
+
+def inc(x) = x.amount + 1
+def more(x) = 1.0 + x.rate
+def nested(x) = (1 + 2) + x.amount
+def id(x: a): a = x
+def listCount(xs: List a): Int = listLen(xs)
+
+def main(): Void = {
+    let s = Sample { amount: 10i32, rate: 2.5f32 };
+    let add = x -> x.amount + 1;
+    let x32: Int32 = 5i32;
+    let f32v: Float32 = 1.5f32;
+    let b1 = if true { 0 } else { x32 };
+    let b2 = id(if (true) x32 else 0);
+    let b3 = id(match true { true -> 0, false -> x32 });
+    let b4 = (1 << 2) + x32;
+    let cnt = listCount([0, x32]);
+    let bf = id(if (true) 0.0 else f32v);
+    let r1 = i32ToInt(inc(s));
+    let r2 = i32ToInt(add(s));
+    let r3 = i32ToInt(nested(s));
+    let r4 = i32ToInt(b1 + b2 + b3 + b4);
+    let rf = if (more(s) > 3.0f32 && bf < 1.0f32) "f_ok" else "f_bad";
+    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(cnt) + "|" + rf)
+}
+EOF
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/deferred_num_lits.sdr" -o "$TMP_DIR/deferred_num_lits$EXE_EXT"
+assert_eq "deferred_num_lits" "11|11|13|14|2|f_ok" "$("$TMP_DIR/deferred_num_lits$EXE_EXT")"
+
+cat > "$TMP_DIR/deferred_num_oob.sdr" << 'EOF'
+data Sample { amount: Int32 }
+def bad(x) = x.amount + 2147483648
+def main(): Void = ()
+EOF
+assert_diag "deferred_num_oob" "$TMP_DIR/deferred_num_oob.sdr" \
+    "out of 32-bit Int32 range"
+
+cat > "$TMP_DIR/deferred_num_i64_no_narrow.sdr" << 'EOF'
+data Sample { amount: Int32 }
+def bad(x) = x.amount + 1i64
+def main(): Void = ()
+EOF
+assert_diag "deferred_num_i64_no_narrow" "$TMP_DIR/deferred_num_i64_no_narrow.sdr" \
+    "No instance of 'Add' for (Int32, Int"
+
+# 7f. Blocker 6: CLI `sidra build file.sdr` with project modules across targets + Apple bundle guard
+CLI_PROJ2="$TMP_DIR/cli_proj_targets"
+mkdir -p "$CLI_PROJ2/src"
+cat > "$CLI_PROJ2/sidra.toml" << 'EOF'
+name = "cli_proj_targets"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$CLI_PROJ2/src/helper.sdr" << 'EOF'
+pub def msg(): String = "ALT_HELPER_OK"
+EOF
+cat > "$CLI_PROJ2/src/main.sdr" << 'EOF'
+def main(): Void = printLn("DEFAULT_MAIN")
+EOF
+cat > "$CLI_PROJ2/alt.sdr" << 'EOF'
+use helper.msg
+def main(): Void = printLn(msg())
+EOF
+
+(cd "$CLI_PROJ2" && "$ABS_SIDRA" build --target js alt.sdr --no-cache -o "$TMP_DIR/alt_proj.mjs")
+if [ ! -s "$TMP_DIR/alt_proj.mjs" ]; then
+    echo "FAIL [cli_build_file_js_project]: missing JS output" >&2
+    exit 1
+fi
+echo "PASS [cli_build_file_js_project]: resolved src/helper.sdr under --target js"
+
+set +e
+NOPROJ_IOS_OUT="$(cd "$CLI_PROJ2" && "$ABS_SIDRA" build --no-project --target ios-app alt.sdr --no-cache -o "$TMP_DIR/should_not_exist.app" 2>&1)"
+NOPROJ_IOS_RC=$?
+set -e
+if [ "$NOPROJ_IOS_RC" -eq 0 ] || [ -e "$TMP_DIR/should_not_exist.app" ] \
+    || ! printf '%s\n' "$NOPROJ_IOS_OUT" | grep -Fq "requires a sidra.toml project"; then
+    echo "FAIL [cli_build_noproject_ios_app]: expected explicit project error, rc=$NOPROJ_IOS_RC out=$NOPROJ_IOS_OUT" >&2
+    exit 1
+fi
+echo "PASS [cli_build_noproject_ios_app]: rejected --no-project --target ios-app cleanly"
+
+if [ "$(uname -s)" = "Darwin" ]; then
+    (cd "$CLI_PROJ2" && "$ABS_SIDRA" build --target macos-app alt.sdr --runtime "$ABS_RT" --no-cache -o "$TMP_DIR/alt_bundle.app")
+    if [ ! -d "$TMP_DIR/alt_bundle.app/Contents/MacOS" ]; then
+        echo "FAIL [cli_build_macos_app_file]: expected .app bundle directory" >&2
+        exit 1
+    fi
+    assert_eq "cli_build_macos_app_file" "ALT_HELPER_OK" "$("$TMP_DIR/alt_bundle.app/Contents/MacOS/cli_proj_targets")"
+fi
+
+# 7g. Blocker 7: wildcard import preserves user `instance_*` functions, detects their conflicts, fixes op hint
+GLOB_INST_DIR="$TMP_DIR/glob_inst"
+mkdir -p "$GLOB_INST_DIR"
+cat > "$GLOB_INST_DIR/lib1.sdr" << 'EOF'
+pub data T1 : Eq { T1(Int) }
+pub def instance_count(): Int = 7
+pub def (|>)(x: Int, y: Int): Int = x + y
+EOF
+cat > "$GLOB_INST_DIR/lib2.sdr" << 'EOF'
+pub data T2 : Eq { T2(Int) }
+pub def instance_count(): Int = 9
+pub def (|>)(x: Int, y: Int): Int = x * y
+EOF
+cat > "$GLOB_INST_DIR/lib3.sdr" << 'EOF'
+pub data T3 { T3(Int) }
+instance Eq T3 {
+    def (==)(a: T3, b: T3): Bool = match (a, b) { (T3(x), T3(y)) -> x == y }
+}
+EOF
+cat > "$GLOB_INST_DIR/ok_inst_fn.sdr" << 'EOF'
+use std.str.intToStr
+use lib1.*
+use lib3.*
+def main(): Void = {
+    let eqOk = T1(1) == T1(1) && T3(2) == T3(2);
+    printLn(intToStr(instance_count()) + "|" + (if eqOk { "eq" } else { "no" }))
+}
+EOF
+"$ABS_SIDRA" build --no-project --no-cache --src-root "$GLOB_INST_DIR" --runtime "$ABS_RT" "$GLOB_INST_DIR/ok_inst_fn.sdr" -o "$TMP_DIR/ok_inst_fn$EXE_EXT"
+assert_eq "glob_user_instance_prefix" "7|eq" "$("$TMP_DIR/ok_inst_fn$EXE_EXT")"
+
+cat > "$GLOB_INST_DIR/conflict_inst_fn.sdr" << 'EOF'
+use lib1.*
+use lib2.*
+def main(): Int = instance_count()
+EOF
+set +e
+INST_CONF_OUT="$("$ABS_SIDRA" check --no-project --no-cache --src-root "$GLOB_INST_DIR" "$GLOB_INST_DIR/conflict_inst_fn.sdr" 2>&1)"
+INST_CONF_RC=$?
+set -e
+if [ "$INST_CONF_RC" -eq 0 ] \
+    || ! printf '%s\n' "$INST_CONF_OUT" | grep -Fq "ambiguous wildcard import for \`instance_count\`"; then
+    echo "FAIL [glob_instance_prefix_conflict]: expected conflict for instance_count, rc=$INST_CONF_RC out=$INST_CONF_OUT" >&2
+    exit 1
+fi
+echo "PASS [glob_instance_prefix_conflict]: detected ambiguous wildcard import for instance_count"
+
+cat > "$GLOB_INST_DIR/conflict_op.sdr" << 'EOF'
+use lib1.*
+use lib2.*
+use lib1.instance_count
+def main(): Int = 2 |> 3
+EOF
+set +e
+OP_CONF_OUT="$("$ABS_SIDRA" check --no-project --no-cache --src-root "$GLOB_INST_DIR" "$GLOB_INST_DIR/conflict_op.sdr" 2>&1)"
+OP_CONF_RC=$?
+set -e
+if [ "$OP_CONF_RC" -eq 0 ] \
+    || ! printf '%s\n' "$OP_CONF_OUT" | grep -Fq "use lib1.{(|>)}" \
+    || ! printf '%s\n' "$OP_CONF_OUT" | grep -Fq "use lib2.{(|>)}"; then
+    echo "FAIL [glob_operator_conflict_hint]: expected valid operator import hint, rc=$OP_CONF_RC out=$OP_CONF_OUT" >&2
+    exit 1
+fi
+echo "PASS [glob_operator_conflict_hint]: suggested valid \`use lib1.{(|>)}\` syntax"
+
+cat > "$GLOB_INST_DIR/disambig_op.sdr" << 'EOF'
+use std.str.intToStr
+use lib1.*
+use lib2.*
+use lib1.instance_count
+use lib1.{(|>)}
+def main(): Void = printLn(intToStr(2 |> 3))
+EOF
+"$ABS_SIDRA" build --no-project --no-cache --src-root "$GLOB_INST_DIR" --runtime "$ABS_RT" "$GLOB_INST_DIR/disambig_op.sdr" -o "$TMP_DIR/disambig_op$EXE_EXT"
+assert_eq "glob_operator_disambig_hint_valid" "5" "$("$TMP_DIR/disambig_op$EXE_EXT")"
 
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
