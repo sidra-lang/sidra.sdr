@@ -35023,6 +35023,48 @@ if [ "$growth_rc" -eq 0 ] || ! printf '%s\n' "$growth_out" | grep -qF "Drop erro
     echo "FAIL [defer_drop_neg_nonreg_growth]: expected Drop error, rc=$growth_rc out=$growth_out" >&2
     exit 1
 fi
+# Mutually recursive non-regular infinite growth must also be rejected with `Drop error` (R3 P2 #10)
+cat > "$T124_DIR/neg_mutinfinite.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+data T { x: Int }
+instance Drop T { def drop(_) = () }
+data MutA a { EndA(a), StepA(MutB (Option a)) }
+data MutB a { EndB(a), StepB(MutA a) }
+def main(): Void = { let _v: MutA T = EndA(T { x: 1 }); () }
+EOF
+set +e
+mutinf_out="$("$SIDRA_BIN" --no-project --no-cache -e -o "$T124_DIR/neg_mutinfinite.ll" "$T124_DIR/neg_mutinfinite.sdr" 2>&1)"
+mutinf_rc=$?
+set -e
+if [ "$mutinf_rc" -eq 0 ] || ! printf '%s\n' "$mutinf_out" | grep -qF "Drop error"; then
+    echo "FAIL [defer_drop_neg_mutinfinite]: expected Drop error, rc=$mutinf_rc out=$mutinf_out" >&2
+    exit 1
+fi
+# Deep 135-hop call chains must converge in worklist summary without hitting a 128-round cap (R3 P1 #8)
+python3 - "$T124_DIR/r3_chain135.sdr" << 'PY'
+import sys
+lines = [
+    'data T { tag: String }',
+    'instance Drop T { def drop(t: T): Void = printLn("D" + t.tag) }',
+    'def c0(t: T): Void = drop(t)',
+]
+for i in range(1, 136):
+    lines.append(f'def c{i}(t: T): Void = c{i-1}(t)')
+lines.append('def main(): Void = { let t = T { tag: "x" }; c135(t); printLn("end") }')
+with open(sys.argv[1], "w") as f:
+    f.write("\n".join(lines) + "\n")
+PY
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O2 "$T124_DIR/r3_chain135.sdr" -o "$T124_DIR/r3_chain135$EXE_EXT"
+assert_eq "defer_drop_r3_chain135" "$(printf 'Dx\nend')" "$("$T124_DIR/r3_chain135$EXE_EXT")"
+# `--no-main` static archive with inlined `Bytes` in `main` + `Drop` must compile cleanly
+cat > "$T124_DIR/r3_nomain.sdr" << 'EOF'
+use std.str.intToStr
+data T { tag: String }
+instance Drop T { def drop(t: T): Void = printLn("D" + t.tag) }
+pub extern "r3_nomain_export" def runExport(x: Int): Int = { let _t = T { tag: "e" }; x + 1 }
+def main(): Void = printLn(intToStr(runExport(41)))
+EOF
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" --no-main -O2 "$T124_DIR/r3_nomain.sdr" -o "$T124_DIR/libr3_nomain.a"
 # Formatter preserves `defer` cleanly
 "$SIDRA_BIN" fmt --stdout tests/defer_drop_test.sdr > "$T124_DIR/formatted.sdr"
 "$SIDRA_BIN" check --no-cache --no-project "$T124_DIR/formatted.sdr" >/dev/null
