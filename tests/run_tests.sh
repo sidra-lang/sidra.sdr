@@ -35049,6 +35049,51 @@ if [ "$mutinf_rc" -eq 0 ] || ! printf '%s\n' "$mutinf_out" | grep -qF "Drop erro
     echo "FAIL [defer_drop_neg_mutinfinite]: expected Drop error, rc=$mutinf_rc out=$mutinf_out" >&2
     exit 1
 fi
+# R4 P2-1: non-regular recursion guarded by non-Drop containers (`Cell`/`MutArray`) must compile & drop cleanly,
+# whereas `Option`-wrapped non-regular recursive growth must still be rejected with `Drop error`.
+cat > "$T124_DIR/r4_finite_cell.sdr" << 'EOF'
+use std.option.{Option}
+data T { tag: String }
+instance Drop T { def drop(t: T): Void = printLn("D" + t.tag) }
+data R a { Stop(a), More(Cell (R (Option a))) }
+def main(): Void = { let _s: R T = Stop(T { tag: "x" }); printLn("end") }
+EOF
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O2 "$T124_DIR/r4_finite_cell.sdr" -o "$T124_DIR/r4_finite_cell$EXE_EXT"
+assert_eq "defer_drop_r4_finite_cell_native" "$(printf 'end\nDx')" "$("$T124_DIR/r4_finite_cell$EXE_EXT")"
+assert_eq "defer_drop_r4_finite_cell_eval" "$(printf 'end\nDx')" "$("$SIDRA_BIN" eval --no-project - < "$T124_DIR/r4_finite_cell.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T124_DIR/r4_finite_cell.sdr" -o "$T124_DIR/r4_finite_cell.mjs"
+    assert_eq "defer_drop_r4_finite_cell_js" "$(printf 'end\nDx')" "$(node "$T124_DIR/r4_finite_cell.mjs")"
+fi
+cat > "$T124_DIR/r4_finite_mutarray.sdr" << 'EOF'
+use std.option.{Option}
+data T { tag: String }
+instance Drop T { def drop(t: T): Void = printLn("D" + t.tag) }
+data R a { Stop(a), More(MutArray (R (Option a))) }
+def main(): Void = { let _s: R T = Stop(T { tag: "x" }); printLn("end") }
+EOF
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O2 "$T124_DIR/r4_finite_mutarray.sdr" -o "$T124_DIR/r4_finite_mutarray$EXE_EXT"
+assert_eq "defer_drop_r4_finite_mutarray_native" "$(printf 'end\nDx')" "$("$T124_DIR/r4_finite_mutarray$EXE_EXT")"
+assert_eq "defer_drop_r4_finite_mutarray_eval" "$(printf 'end\nDx')" "$("$SIDRA_BIN" eval --no-project - < "$T124_DIR/r4_finite_mutarray.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js "$T124_DIR/r4_finite_mutarray.sdr" -o "$T124_DIR/r4_finite_mutarray.mjs"
+    assert_eq "defer_drop_r4_finite_mutarray_js" "$(printf 'end\nDx')" "$(node "$T124_DIR/r4_finite_mutarray.mjs")"
+fi
+cat > "$T124_DIR/r4_neg_finite_option.sdr" << 'EOF'
+use std.option.{Option}
+data T { tag: String }
+instance Drop T { def drop(t: T): Void = printLn("D" + t.tag) }
+data R a { Stop(a), More(Option (R (Option a))) }
+def main(): Void = { let _s: R T = Stop(T { tag: "x" }); printLn("end") }
+EOF
+set +e
+finopt_out="$("$SIDRA_BIN" --no-project --no-cache -e -o "$T124_DIR/r4_neg_finite_option.ll" "$T124_DIR/r4_neg_finite_option.sdr" 2>&1)"
+finopt_rc=$?
+set -e
+if [ "$finopt_rc" -eq 0 ] || ! printf '%s\n' "$finopt_out" | grep -qF "Drop error"; then
+    echo "FAIL [defer_drop_r4_neg_finite_option]: expected Drop error, rc=$finopt_rc out=$finopt_out" >&2
+    exit 1
+fi
 # Deep 135-hop call chains must converge in worklist summary without hitting a 128-round cap (R3 P1 #8)
 python3 - "$T124_DIR/r3_chain135.sdr" << 'PY'
 import sys
