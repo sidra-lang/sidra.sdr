@@ -485,6 +485,169 @@ def typeHasDropFields(dc: DropCtx, ty: Type): Bool = match ty {
 def isCompositeDirectDrop(dc: DropCtx, ty: Type): Bool =
     hasDirectDropInstance(dc, ty) && typeHasDropFields(dc, ty)
 
+def typeOrFieldHasDirectDropRec(dc: DropCtx, ty: Type, visiting: Map String Bool): Bool =
+    if (!typeNeedsDrop(dc, ty)) false
+    else if (hasDirectDropInstance(dc, ty)) true
+    else {
+        let mk = mangleType(ty);
+        if (mapContains(visiting, mk)) false
+        else {
+            mapInsert(visiting, mk, true);
+            match ty {
+                TyTuple(es) -> any(es, e -> typeOrFieldHasDirectDropRec(dc, e, visiting)),
+                _ -> match adtHeadAndArgs(ty) {
+                    (Some(head), targs) ->
+                        if (isBuiltinNonRecDropHead(head)) false
+                        else match mapGet(dc.dcKCtx.kAdtReg, head) {
+                            None -> false,
+                            Some(ainfo) -> any(ainfo.variants, (vi: VariantInfo) -> {
+                                let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                                any(fts, ft -> typeOrFieldHasDirectDropRec(dc, ft, visiting))
+                            }),
+                        },
+                    (None, _) -> false,
+                },
+            }
+        }
+    }
+
+/// True iff `ty` itself or any reachable Drop-bearing field/variant has an explicit `Drop` instance
+/// (Fixes R7 P1-1: nested direct-Drop patterns inside plain wrappers share recursive `OwnTree` matching!).
+def typeOrFieldHasDirectDrop(dc: DropCtx, ty: Type): Bool =
+    typeOrFieldHasDirectDropRec(dc, ty, mapNew())
+
+/// True iff `pat` directly destructures a `PatStruct`/`PatCtor` whose type has an explicit `Drop` instance
+/// (at the root OR nested inside plain structs/tuples/ADTs). Plain `let (x, y) = ...` returns false!
+def patDestructuresDirectDrop(dc: DropCtx, curTy: Type, pat: Pattern): Bool = match pat {
+    PatWild -> false,
+    PatLit(_) -> false,
+    PatVar(_, _) -> false,
+    PatTuple(ps) -> match curTy {
+        TyTuple(ets) -> {
+            let found = cell false;
+            let curP = cell ps;
+            let curT = cell ets;
+            while (!@found && match (@curP, @curT) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                match (@curP, @curT) {
+                    (Cons(p, pr), Cons(et, tr)) -> {
+                        curP <- pr;
+                        curT <- tr;
+                        if (patDestructuresDirectDrop(dc, et, p)) found <- true
+                    },
+                    _ -> (),
+                }
+            };
+            @found
+        },
+        _ -> false,
+    },
+    PatStruct(cname, fs) ->
+        if (hasDirectDropInstance(dc, curTy)) true
+        else match adtHeadAndArgs(curTy) {
+            (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
+                Some(ainfo) -> {
+                    let foundVi: Cell (Option VariantInfo) = cell None;
+                    forEach(ainfo.variants, (vi: VariantInfo) -> if (vi.vname == cname) foundVi <- Some(vi));
+                    match @foundVi {
+                        Some(vi) -> {
+                            let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                            let fns = unwrapOr(vi.fieldNames, Nil);
+                            any(fs, ((fnm, subPat, _, _)) -> match listIndexOfStr(fns, fnm, 0) {
+                                Some(k) -> patDestructuresDirectDrop(dc, unwrapOr(listNthType(fts, k), TyVoid), subPat),
+                                None -> false,
+                            })
+                        },
+                        None -> false,
+                    }
+                },
+                None -> false,
+            },
+            _ -> false,
+        },
+    PatCtor(cname, ps) ->
+        if (hasDirectDropInstance(dc, curTy)) true
+        else match adtHeadAndArgs(curTy) {
+            (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
+                Some(ainfo) -> {
+                    let foundFts: Cell (Option (List Type)) = cell None;
+                    forEach(ainfo.variants, (vi: VariantInfo) ->
+                        if (vi.vname == cname) foundFts <- Some(instantiateVariantFieldTypes(ainfo, targs, vi))
+                    );
+                    match @foundFts {
+                        Some(fts) -> {
+                            let found = cell false;
+                            let curP = cell ps;
+                            let curT = cell fts;
+                            while (!@found && match (@curP, @curT) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                                match (@curP, @curT) {
+                                    (Cons(p, pr), Cons(ft, tr)) -> {
+                                        curP <- pr;
+                                        curT <- tr;
+                                        if (patDestructuresDirectDrop(dc, ft, p)) found <- true
+                                    },
+                                    _ -> (),
+                                }
+                            };
+                            @found
+                        },
+                        None -> false,
+                    }
+                },
+                None -> false,
+            },
+            _ -> false,
+        },
+}
+
+def armsDestructureDirectDrop(dc: DropCtx, scrutTy: Type, arms: List CoreArm): Bool =
+    any(arms, (arm: CoreArm) -> patDestructuresDirectDrop(dc, scrutTy, arm.caPat))
+
+/// True iff `tm` contains a `TmMatch` destructuring `(targetVar, targetPath)` with a nested direct-Drop pattern.
+def termHasMatchDestructuringAtPath(dc: DropCtx, targetVar: String, targetPath: List Int, tm: TaggedTerm): Bool =
+    match tm.tnode {
+        TmVar(_) -> false,
+        TmGlobalVar(_) -> false,
+        TmLit(_) -> false,
+        TmLet(vd, rhs, body) ->
+            termHasMatchDestructuringAtPath(dc, targetVar, targetPath, rhs)
+            || (vd.vname != targetVar && termHasMatchDestructuringAtPath(dc, targetVar, targetPath, body)),
+        TmBlock(stmts) -> any(stmts, s -> termHasMatchDestructuringAtPath(dc, targetVar, targetPath, s)),
+        TmIf(c, t, e) ->
+            termHasMatchDestructuringAtPath(dc, targetVar, targetPath, c)
+            || termHasMatchDestructuringAtPath(dc, targetVar, targetPath, t)
+            || termHasMatchDestructuringAtPath(dc, targetVar, targetPath, e),
+        TmWhile(c, b) ->
+            termHasMatchDestructuringAtPath(dc, targetVar, targetPath, c)
+            || termHasMatchDestructuringAtPath(dc, targetVar, targetPath, b),
+        TmMatch(scrut, arms) -> {
+            let hitsHere = match fieldProjectionPath(dc, scrut) {
+                Some((rv, rp)) if (rv == targetVar && intListEq(rp, targetPath)) ->
+                    armsDestructureDirectDrop(dc, schemeBody(scrut.tscm), arms),
+                _ -> false,
+            };
+            hitsHere
+            || termHasMatchDestructuringAtPath(dc, targetVar, targetPath, scrut)
+            || any(arms, (arm: CoreArm) -> {
+                let bnds = patBoundNames(arm.caPat, Nil);
+                if (listContainsStr(bnds, targetVar)) false
+                else (match arm.caGuard { Some(g) -> termHasMatchDestructuringAtPath(dc, targetVar, targetPath, g), None -> false })
+                    || termHasMatchDestructuringAtPath(dc, targetVar, targetPath, arm.caBody)
+            })
+        },
+        TmTuple(es) -> any(es, e -> termHasMatchDestructuringAtPath(dc, targetVar, targetPath, e)),
+        TmMakeData(_, _, args, _, _) -> any(args, a -> termHasMatchDestructuringAtPath(dc, targetVar, targetPath, a)),
+        TmMakeCls(vd, _, cont) -> vd.vname != targetVar && termHasMatchDestructuringAtPath(dc, targetVar, targetPath, cont),
+        TmApplyDir(_, args) -> any(args, a -> termHasMatchDestructuringAtPath(dc, targetVar, targetPath, a)),
+        TmApplyCls(c, args) ->
+            termHasMatchDestructuringAtPath(dc, targetVar, targetPath, c)
+            || any(args, a -> termHasMatchDestructuringAtPath(dc, targetVar, targetPath, a)),
+        TmGetTag(e) -> termHasMatchDestructuringAtPath(dc, targetVar, targetPath, e),
+        TmBin(_, l, r) ->
+            termHasMatchDestructuringAtPath(dc, targetVar, targetPath, l)
+            || termHasMatchDestructuringAtPath(dc, targetVar, targetPath, r),
+        TmUn(_, e) -> termHasMatchDestructuringAtPath(dc, targetVar, targetPath, e),
+    }
+
 // ============================================================================
 // Pure, Order-Independent Drop Glue Finiteness Proof (Fix P2 #10)
 // ============================================================================
@@ -3592,7 +3755,7 @@ def clampOriginPathRec(
     else match path {
         Nil -> Some(Nil),
         Cons(k, rest) ->
-            if (hasDirectDropInstance(dc, ty)) Some(Nil)
+            if (hasDirectDropInstance(dc, ty) && !typeHasDropFields(dc, ty)) Some(Nil)
             else match ty {
                 TyTuple(ets) -> match listNthType(ets, k) {
                     Some(ft) -> match clampOriginPathRec(dc, ft, rest, visitingMangled) {
@@ -5075,7 +5238,7 @@ def bindPatSummaryOrigins(
             Some(ainfo) -> {
                 let isSingle = match ainfo.variants { Cons(_, Nil) -> true, _ -> false };
                 let patDrop = typeNeedsDrop(dc, patTy);
-                let canSplit = isSingle && patDrop && !hasDirectDropInstance(dc, patTy);
+                let canSplit = isSingle && patDrop && (!hasDirectDropInstance(dc, patTy) || typeHasDropFields(dc, patTy));
                 forEach(ainfo.variants, (vi: VariantInfo) -> if (vi.vname == cname) {
                     let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
                     let idx = cell 0;
@@ -5139,7 +5302,7 @@ def bindPatSummaryOrigins(
             Some(ainfo) -> {
                 let isSingle = match ainfo.variants { Cons(_, Nil) -> true, _ -> false };
                 let patDrop = typeNeedsDrop(dc, patTy);
-                let canSplit = isSingle && patDrop && !hasDirectDropInstance(dc, patTy);
+                let canSplit = isSingle && patDrop && (!hasDirectDropInstance(dc, patTy) || typeHasDropFields(dc, patTy));
                 forEach(ainfo.variants, (vi: VariantInfo) -> if (vi.vname == cname) {
                     let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
                     let fns = unwrapOr(vi.fieldNames, Nil);
@@ -6400,7 +6563,14 @@ def fieldPathUsedInTerm(dc: DropCtx, varName: String, path: List Int, tm: Tagged
         Some((rv, rp)) if (rv == varName) ->
             intListIsPrefix(rp, path) || intListIsPrefix(path, rp),
         _ -> match tm.tnode {
-            TmVar(nm) -> nm == varName,
+            TmVar(nm) ->
+                nm == varName
+                || match mapGet(dc.dcClosureGates, nm) {
+                    Some(cgi) -> any(cgi.cgiAllCapPaths, ((cfv, cp)) ->
+                        cfv == varName && (intListIsPrefix(cp, path) || intListIsPrefix(path, cp))
+                    ),
+                    None -> false,
+                },
             TmGlobalVar(_) -> false,
             TmLit(_) -> false,
             TmLet(vd, rhs, body) ->
@@ -6512,7 +6682,8 @@ def termNeedsFieldSplitAtPath(dc: DropCtx, targetVar: String, targetPath: List I
                     idx <- k + 1;
                     if (fv == targetVar) {
                         if (fvOriginListHasStrictSubpath(getOriginList(dc.dcFvMaybeConsumes, cls.clsEntry), k, targetPath)
-                            || fvOriginListHasStrictSubpath(getOriginList(dc.dcFvMaybeReturns, cls.clsEntry), k, targetPath)) {
+                            || fvOriginListHasStrictSubpath(getOriginList(dc.dcFvMaybeReturns, cls.clsEntry), k, targetPath)
+                            || any(collectClosureFvReadPaths(dc, cls.clsEntry, k), rp -> intListIsPrefix(targetPath, rp) && listLen(rp) > listLen(targetPath))) {
                             fvNeeds <- true
                         }
                     }
@@ -6800,6 +6971,67 @@ def closureInvocationCount(aliases: List String, tm: TaggedTerm): Int = match tm
     TmUn(_, e) -> closureInvocationCount(aliases, e),
 }
 
+/// Collect closure gate & read-path info from an expression (`TmVar`, `TmIf`, `TmMatch`, `TmBlock`)
+/// so conditional / block-selected closure aliases (`let g = if (c) f1 else f2`) preserve both
+/// read-path liveness and per-path transfer gates (Fixes R7 P1-2 conditional alias edge case).
+def collectClosureGatesFromExprRec(dc: DropCtx, tm: TaggedTerm): List ClosureGateInfo = match tm.tnode {
+    TmVar(src) -> match mapGet(dc.dcClosureGates, src) {
+        Some(cgi) -> [cgi],
+        None -> Nil,
+    },
+    TmIf(_, t, e) ->
+        listAppend(collectClosureGatesFromExprRec(dc, t), collectClosureGatesFromExprRec(dc, e)),
+    TmMatch(_, arms) ->
+        foldl(arms, Nil, (acc, arm: CoreArm) -> listAppend(acc, collectClosureGatesFromExprRec(dc, arm.caBody))),
+    TmBlock(stmts) -> {
+        let lastOpt: Cell (Option TaggedTerm) = cell None;
+        forEach(stmts, s -> lastOpt <- Some(s));
+        match @lastOpt {
+            Some(last) -> collectClosureGatesFromExprRec(dc, last),
+            None -> Nil,
+        }
+    },
+    _ -> Nil,
+}
+
+def collectClosureGateInfoForRhs(
+    dc: DropCtx,
+    aliasName: String,
+    rhs: TaggedTerm
+): (Option ClosureGateInfo, List ClosureGateInfo) = {
+    let srcs = collectClosureGatesFromExprRec(dc, rhs);
+    match srcs {
+        Nil -> (None, Nil),
+        Cons(single, Nil) -> (Some(single), [single]),
+        _ -> {
+            let aliasesRev: Cell (List String) = cell [aliasName];
+            let gatesRev: Cell (List ClosurePathGate) = cell Nil;
+            let pathsRev: Cell (List (String, List Int)) = cell Nil;
+            forEach(srcs, (cgi: ClosureGateInfo) -> {
+                forEach(@(cgi.cgiAliases), a ->
+                    if (!listContainsStr(@aliasesRev, a)) aliasesRev <- Cons(a, @aliasesRev)
+                );
+                forEach(cgi.cgiPathGates, (cpg: ClosurePathGate) ->
+                    if (!any(@gatesRev, (g: ClosurePathGate) -> g.cpgGateCell == cpg.cpgGateCell)) {
+                        gatesRev <- Cons(cpg, @gatesRev)
+                    }
+                );
+                forEach(cgi.cgiAllCapPaths, ((fv, p)) ->
+                    if (!any(@pathsRev, ((ev, ep)) -> ev == fv && intListEq(ep, p))) {
+                        pathsRev <- Cons((fv, p), @pathsRev)
+                    }
+                )
+            });
+            let merged = ClosureGateInfo {
+                cgiAliases: cell listRev(@aliasesRev),
+                cgiPathGates: listRev(@gatesRev),
+                cgiAllCapPaths: listRev(@pathsRev),
+            };
+            (Some(merged), srcs)
+        },
+    }
+}
+
 def closureCalledAtMostOnce(clsName: String, cont: TaggedTerm): Bool =
     closureInvocationCount([clsName], cont) <= 1
 
@@ -6923,7 +7155,17 @@ def analyzeMoveTarget(
                         let m1 = analyzeMoveTarget(dc, targetVar, targetPath, rhs, rhsMk, rhsLive, deferProtected);
                         if (vd.vname == targetVar) m1
                         else {
+                            let prevGate = mapGet(dc.dcClosureGates, vd.vname);
+                            let (aliasGateOpt, _) = collectClosureGateInfoForRhs(dc, vd.vname, rhs);
+                            match aliasGateOpt {
+                                Some(cgi) -> mapInsert(dc.dcClosureGates, vd.vname, cgi),
+                                None -> { let _ = mapRemove(dc.dcClosureGates, vd.vname); () },
+                            };
                             let m2 = analyzeMoveTarget(dc, targetVar, targetPath, body, mk, liveAfter, deferProtected);
+                            match prevGate {
+                                Some(g) -> mapInsert(dc.dcClosureGates, vd.vname, g),
+                                None -> { let _ = mapRemove(dc.dcClosureGates, vd.vname); () },
+                            };
                             seqMoveTriples(m1, m2)
                         }
                     }
@@ -6946,11 +7188,12 @@ def analyzeMoveTarget(
                 (false, ec || eb, nc || nb || ec || eb)
             },
             TmMatch(scrut, arms) -> {
+                // Guards only borrow the scrutinee while testing; they do not prevent
+                // matched arms from taking ownership once a guard succeeds (Fixes R7 P1-4).
                 let armsUse = any(arms, (arm: CoreArm) -> {
                     let bnds = patBoundNames(arm.caPat, Nil);
                     if (listContainsStr(bnds, targetVar)) false
-                    else (match arm.caGuard { Some(g) -> fieldPathUsedInTerm(dc, targetVar, targetPath, g), None -> false })
-                        || fieldPathUsedInTerm(dc, targetVar, targetPath, arm.caBody)
+                    else fieldPathUsedInTerm(dc, targetVar, targetPath, arm.caBody)
                 });
                 let scrutIsTarget = match fieldProjectionPath(dc, scrut) {
                     Some((rv, rp)) -> rv == targetVar && intListIsPrefix(rp, targetPath),
@@ -6987,10 +7230,28 @@ def analyzeMoveTarget(
             TmMakeCls(vd, cls, cont) -> {
                 let clsEscapes = varEscapesInTerm(dc, vd.vname, cont, moveKindIsMove(mk));
                 let fvMove = cell (false, false, false);
+                let allCapPathsRev: Cell (List (String, List Int)) = cell Nil;
+                let fvMayRetOrigs = getOriginList(dc.dcFvMaybeReturns, cls.clsEntry);
+                let fvMayConsOrigs = getOriginList(dc.dcFvMaybeConsumes, cls.clsEntry);
                 let idx = cell 0;
                 forEach(cls.clsFvs, fv -> {
                     let k = @idx;
                     idx <- k + 1;
+                    if (!clsEscapes) {
+                        let fvReadPs = collectClosureFvReadPaths(dc, cls.clsEntry, k);
+                        let fvPsRev: Cell (List (List Int)) = cell fvReadPs;
+                        forEach(fvMayRetOrigs, o -> match o {
+                            OrigFv(ki, p) if (ki == k) ->
+                                if (!pathListContains(@fvPsRev, p)) fvPsRev <- Cons(p, @fvPsRev),
+                            _ -> (),
+                        });
+                        forEach(fvMayConsOrigs, o -> match o {
+                            OrigFv(ki, p) if (ki == k) ->
+                                if (!pathListContains(@fvPsRev, p)) fvPsRev <- Cons(p, @fvPsRev),
+                            _ -> (),
+                        });
+                        forEach(listRev(@fvPsRev), p -> allCapPathsRev <- Cons((fv, p), @allCapPathsRev))
+                    };
                     if (fv == targetVar) {
                         if (clsEscapes) {
                             fvMove <- seqMoveTriples(@fvMove, (true, true, false))
@@ -7007,7 +7268,24 @@ def analyzeMoveTarget(
                 });
                 let contMove =
                     if (vd.vname == targetVar) (false, false, false)
-                    else analyzeMoveTarget(dc, targetVar, targetPath, cont, mk, liveAfter, deferProtected);
+                    else {
+                        let prevGate = mapGet(dc.dcClosureGates, vd.vname);
+                        let allCapPaths = listRev(@allCapPathsRev);
+                        match allCapPaths {
+                            Cons(_, _) -> mapInsert(dc.dcClosureGates, vd.vname, ClosureGateInfo {
+                                cgiAliases: cell [vd.vname],
+                                cgiPathGates: Nil,
+                                cgiAllCapPaths: allCapPaths,
+                            }),
+                            Nil -> { let _ = mapRemove(dc.dcClosureGates, vd.vname); () },
+                        };
+                        let m = analyzeMoveTarget(dc, targetVar, targetPath, cont, mk, liveAfter, deferProtected);
+                        match prevGate {
+                            Some(g) -> mapInsert(dc.dcClosureGates, vd.vname, g),
+                            None -> { let _ = mapRemove(dc.dcClosureGates, vd.vname); () },
+                        };
+                        m
+                    };
                 seqMoveTriples(@fvMove, contMove)
             },
             TmApplyDir(callee, args) ->
@@ -8139,7 +8417,8 @@ def splitStateForScopeRec(
         else (OwnVariants(vs), OwnVariants(vs))
     },
     OwnWhole(Some(fnm)) ->
-        if (isCompositeDirectDrop(dc, curTy) && termNeedsFieldSplitAtPath(dc, bName, path, rawBody)) {
+        if ((isCompositeDirectDrop(dc, curTy) && termNeedsFieldSplitAtPath(dc, bName, path, rawBody))
+            || (typeOrFieldHasDirectDrop(dc, curTy) && termHasMatchDestructuringAtPath(dc, bName, path, rawBody))) {
             ensureOwnTreeRuntime(dc, sp);
             let tc = ".drop_tr_" + intToStr(dcFreshId(dc));
             let initVal = TaggedTerm {
@@ -8157,7 +8436,8 @@ def splitStateForScopeRec(
     OwnTree(tc) -> (OwnTree(tc), OwnTree(tc)),
     OwnWhole(None) -> {
         if (!typeNeedsDrop(dc, curTy)) (OwnNone, OwnNone)
-        else if (isCompositeDirectDrop(dc, curTy) && termNeedsFieldSplitAtPath(dc, bName, path, rawBody)) {
+        else if ((isCompositeDirectDrop(dc, curTy) && termNeedsFieldSplitAtPath(dc, bName, path, rawBody))
+            || (typeOrFieldHasDirectDrop(dc, curTy) && termHasMatchDestructuringAtPath(dc, bName, path, rawBody))) {
             ensureOwnTreeRuntime(dc, sp);
             let tc = ".drop_tr_" + intToStr(dcFreshId(dc));
             preFlagsRev <- Cons((VarDecl { vname: tc, vscm: ScmMono(cellOwnTreeTy()) }, mkOwnTreeCellNew(sp, mkOwnTreeAll(sp))), @preFlagsRev);
@@ -8348,7 +8628,6 @@ def prepareTrackedArgForCall(
     argTm: TaggedTerm,
     argTy: Type,
     lay: OwnLayout,
-    argLive: Bool,
     owned: Map String OwnedVar,
     ownedNames: List String,
     liveAfter: Map String (List (List Int)),
@@ -8374,24 +8653,39 @@ def prepareTrackedArgForCall(
         });
         listRev(@nmsRev)
     };
-    // Check if arg is a direct variable or field projection of an owned variable
-    let isTreeProj = match fieldProjectionPath(dc, argTm) {
-        Some((rv, rp)) -> match mapGet(owned, rv) {
-            Some(ov) -> match findTreeInOwnStateAtPath(dc, ov.ovTy, ov.ovState, rp) {
-                Some((_, _, Cons(_, _))) -> true,
-                _ -> false,
-            },
-            None -> false,
-        },
-        _ -> false,
+    let materializeArgViaElaborate = () -> {
+        let (tmpOs, tmpTgt, tmpBindsRev) = materializeLayout(dc, sp, lay);
+        forEach(listRev(tmpBindsRev), b -> preBindsRev <- Cons(b, @preBindsRev));
+        let argElab = elaborateTerm(dc, argTm, MvSoft, owned, ownedNames, liveAfter, tmpTgt, tmpTgt, inGlueFn);
+        let argVarNm = ".arg_tmp_" + intToStr(dcFreshId(dc));
+        let argVd = VarDecl { vname: argVarNm, vscm: ScmMono(argTy) };
+        preBindsRev <- Cons((argVd, argElab), @preBindsRev);
+        postDropsRev <- Cons(emitDropForOwnState(dc, sp, argVarNm, argTy, tmpOs), @postDropsRev);
+        (TaggedTerm { tspan: sp, tscm: ScmMono(argTy), tnode: TmVar(argVarNm) }, collectTargetTypedFlags(tmpTgt))
     };
-    match (isTreeProj, fieldProjectionPath(dc, argTm)) {
-        (false, Some((rv, rp))) -> match mapGet(owned, rv) {
+    // Unified 3-way path partition for tracked call arguments (Fixes R7 P1-5):
+    // 1. Ancestor or self live -> pure borrow (`makeFalseFlags()`).
+    // 2. Strict descendants live OR OwnTree field projection -> delegate to `elaborateTerm`
+    //    so it runs the exact same recursive tree/field split & write-back as bare projections!
+    // 3. Disjoint -> fast-path flag forwarding or value-carrying transfer into `lay`.
+    match fieldProjectionPath(dc, argTm) {
+        Some((rv, rp)) -> match mapGet(owned, rv) {
             Some(ov) -> {
-                let argElab = elaborateTerm(dc, argTm, MvBorrow, owned, ownedNames, liveAfter, OtNone, OtNone, inGlueFn);
-                if (argLive) {
+                let livePaths = unwrapOr(mapGet(liveAfter, rv), Nil);
+                let ancOrSelfLive = isPathAncestorOrSelfLive(livePaths, rp);
+                let strictRel = if (ancOrSelfLive) Nil else strictDescendantRelativePaths(livePaths, rp);
+                let hasStrictLive = match strictRel { Cons(_, _) -> true, Nil -> false };
+                let isTreeProj = match findTreeInOwnStateAtPath(dc, ov.ovTy, ov.ovState, rp) {
+                    Some((_, _, Cons(_, _))) -> true,
+                    _ -> false,
+                };
+                if (ancOrSelfLive) {
+                    let argElab = elaborateTerm(dc, argTm, MvBorrow, owned, ownedNames, liveAfter, OtNone, OtNone, inGlueFn);
                     (argElab, makeFalseFlags())
+                } else if (hasStrictLive || isTreeProj) {
+                    materializeArgViaElaborate()
                 } else {
+                    let argElab = elaborateTerm(dc, argTm, MvBorrow, owned, ownedNames, liveAfter, OtNone, OtNone, inGlueFn);
                     let subOs = ownStateAtPath(ov.ovState, rp);
                     if (ownIsEmpty(subOs)) {
                         (argElab, makeFalseFlags())
@@ -8434,22 +8728,7 @@ def prepareTrackedArgForCall(
                 (argElab, makeFalseFlags())
             },
         },
-        _ -> {
-            // Temporary / compound / OwnTree-projection argument expression: evaluate with `materializeLayout`!
-            if (isTreeProj && argLive) {
-                let argElab = elaborateTerm(dc, argTm, MvBorrow, owned, ownedNames, liveAfter, OtNone, OtNone, inGlueFn);
-                (argElab, makeFalseFlags())
-            } else {
-                let (tmpOs, tmpTgt, tmpBindsRev) = materializeLayout(dc, sp, lay);
-                forEach(listRev(tmpBindsRev), b -> preBindsRev <- Cons(b, @preBindsRev));
-                let argElab = elaborateTerm(dc, argTm, MvSoft, owned, ownedNames, liveAfter, tmpTgt, tmpTgt, inGlueFn);
-                let argVarNm = ".arg_tmp_" + intToStr(dcFreshId(dc));
-                let argVd = VarDecl { vname: argVarNm, vscm: ScmMono(argTy) };
-                preBindsRev <- Cons((argVd, argElab), @preBindsRev);
-                postDropsRev <- Cons(emitDropForOwnState(dc, sp, argVarNm, argTy, tmpOs), @postDropsRev);
-                (TaggedTerm { tspan: sp, tscm: ScmMono(argTy), tnode: TmVar(argVarNm) }, collectTargetTypedFlags(tmpTgt))
-            }
-        },
+        None -> materializeArgViaElaborate(),
     }
 }
 
@@ -8632,12 +8911,8 @@ def elaborateApplyDir(
                         withExtraLivePaths(ownedNames, liveAfter, restLiveFn, () -> {
                             match lookupTrackedParamLayout(spec.dcsTrackedParams, k) {
                                 Some(lay) -> {
-                                    let aLive = match fieldProjectionPath(dc, a) {
-                                        Some((rv, rp)) -> isVarPathLive(liveAfter, rv, rp),
-                                        None -> false,
-                                    };
                                     let (aElab, fFlags) = prepareTrackedArgForCall(
-                                        dc, sp, a, aTy, lay, aLive, owned, ownedNames, liveAfter, preBindsRev, postDropsRev, inGlueFn
+                                        dc, sp, a, aTy, lay, owned, ownedNames, liveAfter, preBindsRev, postDropsRev, inGlueFn
                                     );
                                     elabArgsRev <- Cons(aElab, @elabArgsRev);
                                     forEach(fFlags, ((fnm, fty)) ->
@@ -8902,8 +9177,28 @@ def elaborateNonTrackedCallArg(
                 TaggedTerm { tspan: sp, tscm: ScmMono(argTy), tnode: TmVar(nm) }
             };
         (resTm, OwnNone)
-    } else match fieldProjectionPath(dc, argTm) {
-        Some((rv, rp)) -> {
+    } else {
+        let shouldSplitProj = match fieldProjectionPath(dc, argTm) {
+            Some((rv, rp)) -> match mapGet(owned, rv) {
+                Some(ov) -> {
+                    let livePaths = unwrapOr(mapGet(liveAfter, rv), Nil);
+                    let ancOrSelfLive = isPathAncestorOrSelfLive(livePaths, rp);
+                    let hasStrictLive = match (if (ancOrSelfLive) Nil else strictDescendantRelativePaths(livePaths, rp)) {
+                        Cons(_, _) -> true,
+                        Nil -> false,
+                    };
+                    let isTreeProj = match findTreeInOwnStateAtPath(dc, ov.ovTy, ov.ovState, rp) {
+                        Some((_, _, Cons(_, _))) -> true,
+                        _ -> false,
+                    };
+                    !ancOrSelfLive && (hasStrictLive || isTreeProj) && (alwCons || alwRet)
+                },
+                None -> false,
+            },
+            None -> false,
+        };
+        match (shouldSplitProj, fieldProjectionPath(dc, argTm)) {
+        (false, Some((rv, rp))) -> {
             let aLive = isVarPathLive(liveAfter, rv, rp);
             let argOsForRet = match mapGet(owned, rv) {
                 Some(ov) -> if (aLive) OwnNone else ownStateAtPath(ov.ovState, rp),
@@ -8961,8 +9256,8 @@ def elaborateNonTrackedCallArg(
                 };
             (resTm, argOsForRet)
         },
-        None -> {
-            // Temporary Drop-bearing argument: evaluate into a named temp and drop after call unless consumed/returned!
+        _ -> {
+            // Temporary / split-projection Drop-bearing argument: evaluate into a named temp and drop after call unless consumed/returned!
             let sh = exprOwnShape(dc, argTm, owned, liveAfter, ownedNames);
             if (shapeIsEmpty(sh)) {
                 let e = elaborateTerm(dc, argTm, MvSoft, owned, ownedNames, liveAfter, OtNone, OtNone, inGlueFn);
@@ -8997,6 +9292,7 @@ def elaborateNonTrackedCallArg(
                 (TaggedTerm { tspan: sp, tscm: ScmMono(argTy), tnode: TmVar(nm) }, tmpOs)
             }
         },
+        }
     }
 }
 
@@ -9061,12 +9357,8 @@ def elaborateApplyCls(
                 withExtraLivePaths(ownedNames, liveAfter, restLiveFn, () -> {
                     match lookupTrackedParamLayout(pSlots, k) {
                         Some(lay) -> {
-                            let aLive = match fieldProjectionPath(dc, a) {
-                                Some((rv, rp)) -> isVarPathLive(liveAfter, rv, rp),
-                                None -> false,
-                            };
                             let (aElab, fFlags) = prepareTrackedArgForCall(
-                                dc, sp, a, aTy, lay, aLive, owned, ownedNames, liveAfter, preBindsRev, postDropsRev, inGlueFn
+                                dc, sp, a, aTy, lay, owned, ownedNames, liveAfter, preBindsRev, postDropsRev, inGlueFn
                             );
                             elabArgsRev <- Cons(aElab, @elabArgsRev);
                             forEach(fFlags, ((fnm, fty)) ->
@@ -9361,6 +9653,23 @@ def filterOwnStateForFvRec(
     },
 }
 
+/// Collect ALL field paths of free variable `fvIdx` that `clsEntry` may read, borrow, consume,
+/// or return when invoked (Fixes R7 P1-2 `readsSibling()` — decouples read-liveness from transfer gates!).
+def collectClosureFvReadPaths(dc: DropCtx, clsEntry: String, fvIdx: Int): List (List Int) =
+    match mapGet(dc.dcOrigFns, clsEntry) {
+        None -> [Nil],
+        Some(origFd) -> {
+            let findNth = (xs: List VarDecl, i: Int) -> match xs {
+                Nil -> None,
+                Cons(h, t) -> if (i <= 0) Some(h.vname) else findNth(t, i - 1),
+            };
+            match findNth(origFd.fnFvs, fvIdx) {
+                Some(fvParamName) -> collectLivePathsForVar(dc, fvParamName, origFd.fnBody),
+                None -> [Nil],
+            }
+        },
+    }
+
 /// Look up the conjunction of active `.cap_take` gate cells covering `(varName, path)` inside a closure body
 /// (Fixes R6 P1-2: per-path gating allows disjoint branches `if (c) p.a else p.b` to transfer independently!).
 def findCapTakeGateExpr(dc: DropCtx, sp: Span, varName: String, path: List Int): Option TaggedTerm = {
@@ -9380,6 +9689,213 @@ def findCapTakeGateExpr(dc: DropCtx, sp: Span, varName: String, path: List Int):
                     tnode: TmBin(OpAnd, acc, mkFlagCellGet(sp, g)),
                 }
             )),
+    }
+}
+
+/// Recursively extract explicit pattern bindings from an `OwnTree` cell (`parentCell`) at ANY nesting depth
+/// (plain records, tuples, ADTs, leaf direct-Drop, and composite direct-Drop) while preserving `selfTr` and
+/// omitted/unmoved fields inside each layer's remainder tree and emitting inner-to-outer post-arm write-backs
+/// (Fixes R7 P1-1 `nested_match.sdr` & P1-4 per-arm guard/body liveness!).
+def bindDirectTreePatRec(
+    dc: DropCtx,
+    sp: Span,
+    pat: Pattern,
+    curTy: Type,
+    parentCell: String,
+    isTopLevel: Bool,
+    namedPathOpt: Option (String, List Int),
+    armPatBnds: List String,
+    armBody: TaggedTerm,
+    liveAfter: Map String (List (List Int)),
+    callerOwnedFieldsRev: Cell (List (String, Type, String)),
+    armTakeBindsRev: Cell (List (VarDecl, TaggedTerm)),
+    postWriteBacksRev: Cell (List TaggedTerm)
+): Pattern = {
+    let pathOverlapsLiveOrBody = (pOpt: Option (String, List Int)) -> match pOpt {
+        Some((rv, fp)) ->
+            isVarPathLive(liveAfter, rv, fp)
+            || (!listContainsStr(armPatBnds, rv) && fieldPathUsedInTerm(dc, rv, fp, armBody)),
+        None -> false,
+    };
+    let pathAncestorLiveOrBody = (pOpt: Option (String, List Int)) -> match pOpt {
+        Some((rv, fp)) -> {
+            let extPs = unwrapOr(mapGet(liveAfter, rv), Nil);
+            let bodyPs = if (listContainsStr(armPatBnds, rv)) Nil else collectLivePathsForVar(dc, rv, armBody);
+            isPathAncestorOrSelfLive(extPs, fp) || isPathAncestorOrSelfLive(bodyPs, fp)
+        },
+        None -> false,
+    };
+    match pat {
+        PatWild -> PatWild,
+        PatLit(l) -> PatLit(l),
+        PatVar(nm, psp) -> {
+            if (typeNeedsDrop(dc, curTy) && !pathOverlapsLiveOrBody(namedPathOpt)) {
+                if (isTopLevel) {
+                    let cf = ".pat_tc_" + intToStr(dcFreshId(dc));
+                    let initWhole = mkOwnTreeCellNew(sp, mkOwnTreeTakeCall(dc, sp, parentCell));
+                    armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initWhole), @armTakeBindsRev);
+                    callerOwnedFieldsRev <- Cons((nm, curTy, cf), @callerOwnedFieldsRev);
+                    postWriteBacksRev <- Cons(mkOwnTreeCellSet(sp, parentCell, mkOwnTreeCellGet(sp, cf)), @postWriteBacksRev)
+                } else {
+                    // `parentCell` is already a fresh child cell whose write-back to its parent is registered by the caller!
+                    callerOwnedFieldsRev <- Cons((nm, curTy, parentCell), @callerOwnedFieldsRev)
+                }
+            };
+            PatVar(nm, psp)
+        },
+        PatTuple(ps) -> match curTy {
+            TyTuple(ets) -> {
+                let arity = listLen(ets);
+                let newPsRev: Cell (List Pattern) = cell Nil;
+                let curP = cell ps;
+                let curT = cell ets;
+                let idx = cell 0;
+                while (match (@curP, @curT) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                    match (@curP, @curT) {
+                        (Cons(subPat, pr), Cons(ft, tr)) -> {
+                            let k = @idx;
+                            idx <- k + 1;
+                            curP <- pr;
+                            curT <- tr;
+                            let isWildOrLit = match subPat { PatWild -> true, PatLit(_) -> true, _ -> false };
+                            let childNamedOpt = mapOption(namedPathOpt, ((rv, bp)) -> (rv, listAppend(bp, [k])));
+                            if (!typeNeedsDrop(dc, ft) || isWildOrLit || pathAncestorLiveOrBody(childNamedOpt)) {
+                                newPsRev <- Cons(subPat, @newPsRev)
+                            } else {
+                                let cf = ".pat_dfc_" + intToStr(dcFreshId(dc));
+                                let initF = mkOwnTreeCellNew(sp, mkOwnTreeTakeFieldCall(dc, sp, curTy, parentCell, k, arity));
+                                armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initF), @armTakeBindsRev);
+                                let newSub = bindDirectTreePatRec(
+                                    dc, sp, subPat, ft, cf, false, childNamedOpt, armPatBnds, armBody, liveAfter,
+                                    callerOwnedFieldsRev, armTakeBindsRev, postWriteBacksRev
+                                );
+                                postWriteBacksRev <- Cons(
+                                    mkOwnTreeCellSet(
+                                        sp,
+                                        parentCell,
+                                        mkOwnTreeSetFieldCall(dc, sp, curTy, mkOwnTreeCellGet(sp, parentCell), k, mkOwnTreeCellGet(sp, cf), arity)
+                                    ),
+                                    @postWriteBacksRev
+                                );
+                                newPsRev <- Cons(newSub, @newPsRev)
+                            }
+                        },
+                        _ -> (),
+                    }
+                };
+                PatTuple(listRev(@newPsRev))
+            },
+            _ -> PatTuple(ps),
+        },
+        PatStruct(cname, fs) ->
+            if (!typeHasDropFields(dc, curTy)) PatStruct(cname, fs)
+            else match adtHeadAndArgs(curTy) {
+                (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
+                    Some(ainfo) -> {
+                        let foundVi: Cell (Option VariantInfo) = cell None;
+                        forEach(ainfo.variants, (vi: VariantInfo) -> if (vi.vname == cname) foundVi <- Some(vi));
+                        match @foundVi {
+                            Some(vi) -> {
+                                let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                                let fns = unwrapOr(vi.fieldNames, Nil);
+                                let arity = listLen(fts);
+                                let newFsRev: Cell (List (String, Pattern, Span, Bool)) = cell Nil;
+                                forEach(fs, ((fnm, subPat, fsp, isPun)) -> match listIndexOfStr(fns, fnm, 0) {
+                                    Some(k) -> {
+                                        let ft = unwrapOr(listNthType(fts, k), TyVoid);
+                                        let isWildOrLit = match subPat { PatWild -> true, PatLit(_) -> true, _ -> false };
+                                        let childNamedOpt = mapOption(namedPathOpt, ((rv, bp)) -> (rv, listAppend(bp, [k])));
+                                        if (!typeNeedsDrop(dc, ft) || isWildOrLit || pathAncestorLiveOrBody(childNamedOpt)) {
+                                            newFsRev <- Cons((fnm, subPat, fsp, isPun), @newFsRev)
+                                        } else {
+                                            let cf = ".pat_dfc_" + intToStr(dcFreshId(dc));
+                                            let initF = mkOwnTreeCellNew(sp, mkOwnTreeTakeFieldCall(dc, sp, curTy, parentCell, k, arity));
+                                            armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initF), @armTakeBindsRev);
+                                            let newSub = bindDirectTreePatRec(
+                                                dc, sp, subPat, ft, cf, false, childNamedOpt, armPatBnds, armBody, liveAfter,
+                                                callerOwnedFieldsRev, armTakeBindsRev, postWriteBacksRev
+                                            );
+                                            postWriteBacksRev <- Cons(
+                                                mkOwnTreeCellSet(
+                                                    sp,
+                                                    parentCell,
+                                                    mkOwnTreeSetFieldCall(dc, sp, curTy, mkOwnTreeCellGet(sp, parentCell), k, mkOwnTreeCellGet(sp, cf), arity)
+                                                ),
+                                                @postWriteBacksRev
+                                            );
+                                            let keepPun = match subPat { PatVar(_, _) -> isPun, _ -> false };
+                                            newFsRev <- Cons((fnm, newSub, fsp, keepPun), @newFsRev)
+                                        }
+                                    },
+                                    None -> newFsRev <- Cons((fnm, subPat, fsp, isPun), @newFsRev),
+                                });
+                                PatStruct(cname, listRev(@newFsRev))
+                            },
+                            None -> PatStruct(cname, fs),
+                        }
+                    },
+                    None -> PatStruct(cname, fs),
+                },
+                _ -> PatStruct(cname, fs),
+            },
+        PatCtor(cname, ps) ->
+            if (!typeHasDropFields(dc, curTy)) PatCtor(cname, ps)
+            else match adtHeadAndArgs(curTy) {
+                (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
+                    Some(ainfo) -> {
+                        let foundFts: Cell (Option (List Type)) = cell None;
+                        forEach(ainfo.variants, (vi: VariantInfo) ->
+                            if (vi.vname == cname) foundFts <- Some(instantiateVariantFieldTypes(ainfo, targs, vi))
+                        );
+                        match @foundFts {
+                            Some(fts) -> {
+                                let arity = listLen(fts);
+                                let newPsRev: Cell (List Pattern) = cell Nil;
+                                let curP = cell ps;
+                                let curT = cell fts;
+                                let idx = cell 0;
+                                while (match (@curP, @curT) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                                    match (@curP, @curT) {
+                                        (Cons(subPat, pr), Cons(ft, tr)) -> {
+                                            let k = @idx;
+                                            idx <- k + 1;
+                                            curP <- pr;
+                                            curT <- tr;
+                                            let isWildOrLit = match subPat { PatWild -> true, PatLit(_) -> true, _ -> false };
+                                            let childNamedOpt = mapOption(namedPathOpt, ((rv, bp)) -> (rv, listAppend(bp, [k])));
+                                            if (!typeNeedsDrop(dc, ft) || isWildOrLit || pathAncestorLiveOrBody(childNamedOpt)) {
+                                                newPsRev <- Cons(subPat, @newPsRev)
+                                            } else {
+                                                let cf = ".pat_dfc_" + intToStr(dcFreshId(dc));
+                                                let initF = mkOwnTreeCellNew(sp, mkOwnTreeTakeFieldCall(dc, sp, curTy, parentCell, k, arity));
+                                                armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initF), @armTakeBindsRev);
+                                                let newSub = bindDirectTreePatRec(
+                                                    dc, sp, subPat, ft, cf, false, childNamedOpt, armPatBnds, armBody, liveAfter,
+                                                    callerOwnedFieldsRev, armTakeBindsRev, postWriteBacksRev
+                                                );
+                                                postWriteBacksRev <- Cons(
+                                                    mkOwnTreeCellSet(
+                                                        sp,
+                                                        parentCell,
+                                                        mkOwnTreeSetFieldCall(dc, sp, curTy, mkOwnTreeCellGet(sp, parentCell), k, mkOwnTreeCellGet(sp, cf), arity)
+                                                    ),
+                                                    @postWriteBacksRev
+                                                );
+                                                newPsRev <- Cons(newSub, @newPsRev)
+                                            }
+                                        },
+                                        _ -> (),
+                                    }
+                                };
+                                PatCtor(cname, listRev(@newPsRev))
+                            },
+                            None -> PatCtor(cname, ps),
+                        }
+                    },
+                    None -> PatCtor(cname, ps),
+                },
+                _ -> PatCtor(cname, ps),
+            },
     }
 }
 
@@ -9430,7 +9946,12 @@ def elaborateTerm(
                                 Some(prependVoidTm(tm.tspan, xfer, tm))
                             } else {
                                 let hasStrictLive = match strictRel { Cons(_, _) -> true, Nil -> false };
-                                // Walk typed path `treeRemPath` from `(treeRootTy, sc)` respecting `isCompositeDirectDrop` at every step!
+                                // Bind projected value ONCE outside the gate so `tm` is evaluated exactly once
+                                // and `OtVariants` / nested variant targets ALWAYS receive `Some((projVNm, projTy))` (Fixes R6 P1-6 & R7 P1-3)!
+                                let projVNm = ".proj_val_" + intToStr(dcFreshId(dc));
+                                let projValVar = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(projVNm) };
+                                // Walk typed path `treeRemPath` from `(treeRootTy, sc)` respecting `isCompositeDirectDrop` at every step,
+                                // returning a pure `TyVoid` ownership-mutation effect so the capture gate wraps the ENTIRE mutation!
                                 let recStep = (curTy: Type, curCell: String, remPath: List Int, contFn: String -> TaggedTerm) ->
                                     match remPath {
                                         Nil -> contFn(curCell),
@@ -9454,7 +9975,7 @@ def elaborateTerm(
                                                     let cf = ".proj_tr_" + intToStr(dcFreshId(dc));
                                                     TaggedTerm {
                                                         tspan: tm.tspan,
-                                                        tscm: tm.tscm,
+                                                        tscm: ScmMono(TyVoid),
                                                         tnode: TmLet(
                                                             VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) },
                                                             mkOwnTreeCellNew(tm.tspan, mkOwnTreeTakeFieldCall(dc, tm.tspan, curTy, curCell, fi, arity)),
@@ -9466,7 +9987,6 @@ def elaborateTerm(
                                                     let cf = ".proj_tr_" + intToStr(dcFreshId(dc));
                                                     let initSub = mkOwnTreeCellNew(tm.tspan, mkOwnTreeFieldNthCall(dc, tm.tspan, curTy, mkOwnTreeCellGet(tm.tspan, curCell), fi));
                                                     let innerTm = recStep(nextTy, cf, rest, contFn);
-                                                    let resNm = ".proj_rv_" + intToStr(dcFreshId(dc));
                                                     let setBack = mkOwnTreeCellSet(
                                                         tm.tspan,
                                                         curCell,
@@ -9474,73 +9994,63 @@ def elaborateTerm(
                                                     );
                                                     TaggedTerm {
                                                         tspan: tm.tspan,
-                                                        tscm: tm.tscm,
+                                                        tscm: ScmMono(TyVoid),
                                                         tnode: TmLet(
                                                             VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) },
                                                             initSub,
-                                                            TaggedTerm {
-                                                                tspan: tm.tspan,
-                                                                tscm: tm.tscm,
-                                                                tnode: TmLet(
-                                                                    VarDecl { vname: resNm, vscm: tm.tscm },
-                                                                    innerTm,
-                                                                    prependVoidTm(tm.tspan, setBack, TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(resNm) })
-                                                                ),
-                                                            }
+                                                            prependVoidTm(tm.tspan, innerTm, setBack)
                                                         ),
                                                     }
                                                 },
                                             }
                                         },
                                     };
-                                Some(recStep(treeRootTy, sc, treeRemPath, leafCell -> {
-                                    // Bind projected value once so `OtVariants` / nested variant targets ALWAYS receive `Some((projVNm, projTy))` (Fixes R6 P1-6)!
-                                    let projVNm = ".proj_val_" + intToStr(dcFreshId(dc));
-                                    let projValVar = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(projVNm) };
-                                    let rawXfer =
-                                        if (hasStrictLive) {
-                                            let splitCell = ".ex_pr_" + intToStr(dcFreshId(dc));
-                                            let splitInit = mkOwnTreeCellNew(
-                                                tm.tspan,
-                                                emitTakeTreeExcludingLivePaths(dc, tm.tspan, projTy, leafCell, Nil, strictRel)
-                                            );
-                                            let splitXfer = match effInitTarget {
-                                                OtNone -> TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
-                                                _ -> emitTransferTreeCellToTarget(dc, tm.tspan, Some((projVNm, projTy)), splitCell, effInitTarget),
-                                            };
-                                            TaggedTerm {
-                                                tspan: tm.tspan,
-                                                tscm: ScmMono(TyVoid),
-                                                tnode: TmLet(
-                                                    VarDecl { vname: splitCell, vscm: ScmMono(cellOwnTreeTy()) },
-                                                    splitInit,
-                                                    splitXfer
-                                                ),
-                                            }
-                                        } else match effInitTarget {
-                                            OtNone -> emitDisarmOwnState(tm.tspan, OwnTree(leafCell)),
-                                            _ -> emitTransferTreeCellToTarget(dc, tm.tspan, Some((projVNm, projTy)), leafCell, effInitTarget),
+                                let doMutationTm = recStep(treeRootTy, sc, treeRemPath, leafCell ->
+                                    if (hasStrictLive) {
+                                        let splitCell = ".ex_pr_" + intToStr(dcFreshId(dc));
+                                        let splitInit = mkOwnTreeCellNew(
+                                            tm.tspan,
+                                            emitTakeTreeExcludingLivePaths(dc, tm.tspan, projTy, leafCell, Nil, strictRel)
+                                        );
+                                        let splitXfer = match effInitTarget {
+                                            OtNone -> TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+                                            _ -> emitTransferTreeCellToTarget(dc, tm.tspan, Some((projVNm, projTy)), splitCell, effInitTarget),
                                         };
-                                    let xfer = match (effInitTarget, findCapTakeGateExpr(dc, tm.tspan, rv, rp)) {
-                                        (OtNone, _) -> rawXfer,
-                                        (_, Some(gateCond)) ->
-                                            TaggedTerm {
-                                                tspan: tm.tspan,
-                                                tscm: ScmMono(TyVoid),
-                                                tnode: TmIf(gateCond, rawXfer, emitSetTargetBool(tm.tspan, effInitTarget, false)),
-                                            },
-                                        (_, None) -> rawXfer,
-                                    };
-                                    TaggedTerm {
-                                        tspan: tm.tspan,
-                                        tscm: tm.tscm,
-                                        tnode: TmLet(
-                                            VarDecl { vname: projVNm, vscm: tm.tscm },
-                                            tm,
-                                            prependVoidTm(tm.tspan, xfer, projValVar)
-                                        ),
+                                        TaggedTerm {
+                                            tspan: tm.tspan,
+                                            tscm: ScmMono(TyVoid),
+                                            tnode: TmLet(
+                                                VarDecl { vname: splitCell, vscm: ScmMono(cellOwnTreeTy()) },
+                                                splitInit,
+                                                splitXfer
+                                            ),
+                                        }
+                                    } else match effInitTarget {
+                                        OtNone -> emitDisarmOwnState(tm.tspan, OwnTree(leafCell)),
+                                        _ -> emitTransferTreeCellToTarget(dc, tm.tspan, Some((projVNm, projTy)), leafCell, effInitTarget),
                                     }
-                                }))
+                                );
+                                // Gate wraps the ENTIRE source tree mutation + transfer so when the gate is closed,
+                                // NO source tree slot is modified and only the target is cleared (Fixes R7 P1-3 `gated()`!)
+                                let gatedEffect = match (effInitTarget, findCapTakeGateExpr(dc, tm.tspan, rv, rp)) {
+                                    (OtNone, _) -> doMutationTm,
+                                    (_, Some(gateCond)) ->
+                                        TaggedTerm {
+                                            tspan: tm.tspan,
+                                            tscm: ScmMono(TyVoid),
+                                            tnode: TmIf(gateCond, doMutationTm, emitSetTargetBool(tm.tspan, effInitTarget, false)),
+                                        },
+                                    (_, None) -> doMutationTm,
+                                };
+                                Some(TaggedTerm {
+                                    tspan: tm.tspan,
+                                    tscm: tm.tscm,
+                                    tnode: TmLet(
+                                        VarDecl { vname: projVNm, vscm: tm.tscm },
+                                        tm,
+                                        prependVoidTm(tm.tspan, gatedEffect, projValVar)
+                                    ),
+                                })
                             }
                         },
                         None -> {
@@ -9923,21 +10433,22 @@ def elaborateTerm(
                     } else match fieldProjectionPath(dc, scrut) {
                         Some((rv, rp)) -> match mapGet(owned, rv) {
                             Some(ov) -> {
-                                let armsUse = any(arms, (arm: CoreArm) -> {
+                                // Only arm BODIES (never guards!) conflict with post-guard disarming (Fixes R7 P1-4)!
+                                // Guards execute BEFORE any ownership is taken, so a failed guard leaves the scrutinee untouched.
+                                let armsBodyUse = any(arms, (arm: CoreArm) -> {
                                     let bnds = patBoundNames(arm.caPat, Nil);
                                     if (listContainsStr(bnds, rv)) false
-                                    else (match arm.caGuard { Some(g) -> fieldPathUsedInTerm(dc, rv, rp, g), None -> false })
-                                        || fieldPathUsedInTerm(dc, rv, rp, arm.caBody)
+                                    else fieldPathUsedInTerm(dc, rv, rp, arm.caBody)
                                 });
                                 let liveOutside = isVarPathLive(liveAfter, rv, rp);
                                 let se = withExtraLivePaths(ownedNames, liveAfter, armsLiveFn, () ->
                                     elaborateTerm(dc, scrut, MvBorrow, owned, ownedNames, liveAfter, OtNone, OtNone, inGlueFn)
                                 );
                                 let subOs = ownStateAtPath(ov.ovState, rp);
-                                let isDirectTreeSub =
-                                    hasDirectDropInstance(dc, scrutTy)
-                                    && (match subOs { OwnTree(_) -> true, _ -> false });
-                                if (isDirectTreeSub && !armsUse && matchArmsMoveAnyBinding(dc, arms, mk)) {
+                                let isTreeScrut =
+                                    (match subOs { OwnTree(_) -> true, _ -> false })
+                                    && (hasDirectDropInstance(dc, scrutTy) || armsDestructureDirectDrop(dc, scrutTy, arms));
+                                if (isTreeScrut && matchArmsMoveAnyBinding(dc, arms, mk)) {
                                     match (ov.ovState, rp, subOs) {
                                         (OwnTree(rootSc), Cons(_, _), _) -> {
                                             let subCell = ".mproj_tc_" + intToStr(dcFreshId(dc));
@@ -9949,7 +10460,7 @@ def elaborateTerm(
                                         _ -> (),
                                     };
                                     (se, None, TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }, Nil)
-                                } else if (liveOutside || armsUse || !matchArmsMoveAnyBinding(dc, arms, mk)) {
+                                } else if (liveOutside || armsBodyUse || !matchArmsMoveAnyBinding(dc, arms, mk)) {
                                     (se, None, TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }, Nil)
                                 } else {
                                     if (ownIsEmpty(subOs) && !ownStateHasSelf(subOs)) {
@@ -9980,10 +10491,10 @@ def elaborateTerm(
                                 let res = if (shapeIsEmpty(sh)) {
                                     let se = elaborateTerm(dc, scrut, MvSoft, owned, ownedNames, liveAfter, OtNone, OtNone, inGlueFn);
                                     (se, None, TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }, Nil)
-                                } else if (hasDirectDropInstance(dc, scrutTy)) {
-                                    // Direct `Drop` temporary scrutinee (both leaf & composite):
+                                } else if (hasDirectDropInstance(dc, scrutTy) || armsDestructureDirectDrop(dc, scrutTy, arms)) {
+                                    // Direct-Drop temporary scrutinee (or plain wrapper containing nested direct-Drop):
                                     // materialize as `OwnTree(sc)` bound to `.match_scrut_N` and share the EXACT
-                                    // same arm transfer logic as named direct-Drop scrutinees (Fixes R6 P1-1)!
+                                    // same recursive tree pattern extraction + write-back logic (Fixes R6 P1-1 & R7 P1-1)!
                                     let (os, tgt, pfRev) = materializeShape(dc, tm.tspan, ShTree);
                                     let se = elaborateTerm(dc, scrut, MvSoft, owned, ownedNames, liveAfter, tgt, tgt, inGlueFn);
                                     let tmpNm = ".match_scrut_" + intToStr(dcFreshId(dc));
@@ -10022,8 +10533,10 @@ def elaborateTerm(
                         };
                         match @directTreeScrutOpt {
                             Some((sc, namedVarOpt)) -> {
-                                // Direct-Drop `OwnTree(sc)` arm transfer (Fixes R6 P1-1 & P1-3):
-                                // Guard runs FIRST without touching `sc`; arm body runs AFTER guard succeeds!
+                                // Unified recursive `OwnTree(sc)` arm transfer (Fixes R6 P1-1/P1-3 & R7 P1-1/P1-4):
+                                // Guard runs FIRST without touching `sc`; arm body runs AFTER guard succeeds,
+                                // extracting only explicit bindings at every nesting level and writing remainders
+                                // back inner-to-outer so every parent `Drop.drop` and unmoved field drops in order!
                                 let newGuard = mapOption(arm.caGuard, g ->
                                     withExtraLivePaths(ownedNames, liveAfter, guardLiveFn, () -> {
                                         let savedTD = @dc.dcTargetDepth;
@@ -10033,144 +10546,17 @@ def elaborateTerm(
                                         ge
                                     })
                                 );
-                                let bndsRev: Cell (List (String, Type, OwnState)) = cell Nil;
+                                let armPatBnds = patBoundNames(arm.caPat, Nil);
                                 let callerOwnedFieldsRev: Cell (List (String, Type, String)) = cell Nil;
-                                let writeBacksRev: Cell (List (Int, Int, String)) = cell Nil;
                                 let armTakeBindsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-                                let armNestedPreRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-                                let armNestedDisarmRev: Cell (List TaggedTerm) = cell Nil;
-                                let newPat = match arm.caPat {
-                                    PatVar(nm, psp) -> {
-                                        let canTakeWhole = match namedVarOpt {
-                                            Some((rv, rp)) -> !isVarPathLive(liveAfter, rv, rp),
-                                            None -> true,
-                                        };
-                                        if (canTakeWhole) {
-                                            let cf = ".pat_tc_" + intToStr(dcFreshId(dc));
-                                            let initWhole = mkOwnTreeCellNew(tm.tspan, mkOwnTreeTakeCall(dc, tm.tspan, sc));
-                                            armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initWhole), @armTakeBindsRev);
-                                            bndsRev <- Cons((nm, scrutTy, OwnTree(cf)), @bndsRev)
-                                        };
-                                        PatVar(nm, psp)
-                                    },
-                                    PatWild -> PatWild,
-                                    PatStruct(cname, fs) ->
-                                        if (!isCompositeDirectDrop(dc, scrutTy)) PatStruct(cname, fs)
-                                        else match adtHeadAndArgs(scrutTy) {
-                                            (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
-                                                Some(ainfo) -> {
-                                                    let foundVi: Cell (Option VariantInfo) = cell None;
-                                                    forEach(ainfo.variants, (vi: VariantInfo) -> if (vi.vname == cname) foundVi <- Some(vi));
-                                                    match @foundVi {
-                                                        Some(vi) -> {
-                                                            let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
-                                                            let fns = unwrapOr(vi.fieldNames, Nil);
-                                                            let arity = listLen(fts);
-                                                            let newFsRev: Cell (List (String, Pattern, Span, Bool)) = cell Nil;
-                                                            forEach(fs, ((fnm, subPat, fsp, isPun)) -> match listIndexOfStr(fns, fnm, 0) {
-                                                                Some(k) -> {
-                                                                    let ft = unwrapOr(listNthType(fts, k), TyVoid);
-                                                                    let fieldLiveOut = match namedVarOpt {
-                                                                        Some((rv, rp)) -> isVarPathLive(liveAfter, rv, listAppend(rp, [k])),
-                                                                        None -> false,
-                                                                    };
-                                                                    let isWild = match subPat { PatWild -> true, _ -> false };
-                                                                    if (!typeNeedsDrop(dc, ft) || isWild || fieldLiveOut) {
-                                                                        newFsRev <- Cons((fnm, subPat, fsp, isPun), @newFsRev)
-                                                                    } else {
-                                                                        let cf = ".pat_dfc_" + intToStr(dcFreshId(dc));
-                                                                        let initF = mkOwnTreeCellNew(tm.tspan, mkOwnTreeTakeFieldCall(dc, tm.tspan, scrutTy, sc, k, arity));
-                                                                        armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initF), @armTakeBindsRev);
-                                                                        match subPat {
-                                                                            PatVar(vnm, psp2) -> {
-                                                                                callerOwnedFieldsRev <- Cons((vnm, ft, cf), @callerOwnedFieldsRev);
-                                                                                writeBacksRev <- Cons((k, arity, cf), @writeBacksRev);
-                                                                                newFsRev <- Cons((fnm, PatVar(vnm, psp2), fsp, isPun), @newFsRev)
-                                                                            },
-                                                                            _ -> {
-                                                                                let newSub = rewriteOwnedPatWithState(dc, tm.tspan, subPat, ft, OwnTree(cf), OwnTree(cf), bndsRev, armNestedPreRev);
-                                                                                armNestedDisarmRev <- Cons(mkOwnTreeCellSet(tm.tspan, cf, mkOwnTreeNone(tm.tspan)), @armNestedDisarmRev);
-                                                                                newFsRev <- Cons((fnm, newSub, fsp, false), @newFsRev)
-                                                                            },
-                                                                        }
-                                                                    }
-                                                                },
-                                                                None -> newFsRev <- Cons((fnm, subPat, fsp, isPun), @newFsRev),
-                                                            });
-                                                            PatStruct(cname, listRev(@newFsRev))
-                                                        },
-                                                        None -> PatStruct(cname, fs),
-                                                    }
-                                                },
-                                                None -> PatStruct(cname, fs),
-                                            },
-                                            _ -> PatStruct(cname, fs),
-                                        },
-                                    PatCtor(cname, ps) ->
-                                        if (!isCompositeDirectDrop(dc, scrutTy)) PatCtor(cname, ps)
-                                        else match adtHeadAndArgs(scrutTy) {
-                                            (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
-                                                Some(ainfo) -> {
-                                                    let foundFts: Cell (Option (List Type)) = cell None;
-                                                    forEach(ainfo.variants, (vi: VariantInfo) ->
-                                                        if (vi.vname == cname) foundFts <- Some(instantiateVariantFieldTypes(ainfo, targs, vi))
-                                                    );
-                                                    match @foundFts {
-                                                        Some(fts) -> {
-                                                            let arity = listLen(fts);
-                                                            let newPsRev: Cell (List Pattern) = cell Nil;
-                                                            let curP = cell ps;
-                                                            let curT = cell fts;
-                                                            let idx = cell 0;
-                                                            while (match (@curP, @curT) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                                                                match (@curP, @curT) {
-                                                                    (Cons(subPat, pr), Cons(ft, tr)) -> {
-                                                                        let k = @idx;
-                                                                        idx <- k + 1;
-                                                                        curP <- pr;
-                                                                        curT <- tr;
-                                                                        let fieldLiveOut = match namedVarOpt {
-                                                                            Some((rv, rp)) -> isVarPathLive(liveAfter, rv, listAppend(rp, [k])),
-                                                                            None -> false,
-                                                                        };
-                                                                        let isWild = match subPat { PatWild -> true, _ -> false };
-                                                                        if (!typeNeedsDrop(dc, ft) || isWild || fieldLiveOut) {
-                                                                            newPsRev <- Cons(subPat, @newPsRev)
-                                                                        } else {
-                                                                            let cf = ".pat_dfc_" + intToStr(dcFreshId(dc));
-                                                                            let initF = mkOwnTreeCellNew(tm.tspan, mkOwnTreeTakeFieldCall(dc, tm.tspan, scrutTy, sc, k, arity));
-                                                                            armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initF), @armTakeBindsRev);
-                                                                            match subPat {
-                                                                                PatVar(vnm, psp2) -> {
-                                                                                    callerOwnedFieldsRev <- Cons((vnm, ft, cf), @callerOwnedFieldsRev);
-                                                                                    writeBacksRev <- Cons((k, arity, cf), @writeBacksRev);
-                                                                                    newPsRev <- Cons(PatVar(vnm, psp2), @newPsRev)
-                                                                                },
-                                                                                _ -> {
-                                                                                    let newSub = rewriteOwnedPatWithState(dc, tm.tspan, subPat, ft, OwnTree(cf), OwnTree(cf), bndsRev, armNestedPreRev);
-                                                                                    armNestedDisarmRev <- Cons(mkOwnTreeCellSet(tm.tspan, cf, mkOwnTreeNone(tm.tspan)), @armNestedDisarmRev);
-                                                                                    newPsRev <- Cons(newSub, @newPsRev)
-                                                                                },
-                                                                            }
-                                                                        }
-                                                                    },
-                                                                    _ -> (),
-                                                                }
-                                                            };
-                                                            PatCtor(cname, listRev(@newPsRev))
-                                                        },
-                                                        None -> PatCtor(cname, ps),
-                                                    }
-                                                },
-                                                None -> PatCtor(cname, ps),
-                                            },
-                                            _ -> PatCtor(cname, ps),
-                                        },
-                                    otherPat -> otherPat,
-                                };
-                                // Bind direct `PatVar` fields as caller-owned (`ovCallerOwned: true`) so unmoved
-                                // fields write back to `sc` and drop AFTER parent `Drop.drop`, while moved fields
-                                // write back `None` so they are never double-dropped!
+                                let postWriteBacksRev: Cell (List TaggedTerm) = cell Nil;
+                                let newPat = bindDirectTreePatRec(
+                                    dc, tm.tspan, arm.caPat, scrutTy, sc, true, namedVarOpt, armPatBnds, arm.caBody,
+                                    liveAfter, callerOwnedFieldsRev, armTakeBindsRev, postWriteBacksRev
+                                );
+                                // Bind extracted `PatVar` fields as caller-owned (`ovCallerOwned: true`) so unmoved
+                                // fields write back inner-to-outer into `sc` and drop AFTER parent `Drop.drop`,
+                                // while moved fields write back `None` so they are never double-dropped!
                                 let pNames = patBoundNames(newPat, Nil);
                                 let savedPat: Cell (List (String, Option OwnedVar, Option (List (List Int)), Option Int)) = cell Nil;
                                 forEach(pNames, pn -> {
@@ -10190,30 +10576,17 @@ def elaborateTerm(
                                     mapInsert(dc.dcVarScopeDepth, vnm, fieldDepth);
                                     if (!listContainsStr(@nextNames, vnm)) nextNames <- Cons(vnm, @nextNames)
                                 });
-                                let rawBnds = listRev(@bndsRev);
-                                let coreBody = match rawBnds {
-                                    Nil -> elaborateTerm(dc, arm.caBody, mk, owned, @nextNames, liveAfter, effInitTarget, parentSelfTarget, inGlueFn),
-                                    _ -> wrapOwnedBindingsAroundBody(
-                                        dc, tm.tspan, rawBnds, arm.caBody, mk, owned, @nextNames, liveAfter, effInitTarget, parentSelfTarget, inGlueFn
-                                    ),
-                                };
+                                let coreBody = elaborateTerm(dc, arm.caBody, mk, owned, @nextNames, liveAfter, effInitTarget, parentSelfTarget, inGlueFn);
                                 forEach(@savedPat, ((pn, po, pl, pd)) -> {
                                     match po { Some(p) -> mapInsert(owned, pn, p), None -> { let _ = mapRemove(owned, pn); () } };
                                     match pl { Some(l) -> mapInsert(liveAfter, pn, l), None -> { let _ = mapRemove(liveAfter, pn); () } };
                                     match pd { Some(d) -> mapInsert(dc.dcVarScopeDepth, pn, d), None -> { let _ = mapRemove(dc.dcVarScopeDepth, pn); () } }
                                 });
-                                // Emit post-arm write-backs of remaining field trees into `sc` (preserving `selfTr`)!
-                                let wbList = listRev(@writeBacksRev);
-                                let bodyWithWb = match wbList {
+                                // Emit post-arm write-backs in inner-to-outer order (`listRev(@postWriteBacksRev)`)!
+                                let wbStmts = listRev(@postWriteBacksRev);
+                                let bodyWithWb = match wbStmts {
                                     Nil -> coreBody,
                                     _ -> {
-                                        let wbStmts = listMap(wbList, ((k, arity, cf)) ->
-                                            mkOwnTreeCellSet(
-                                                tm.tspan,
-                                                sc,
-                                                mkOwnTreeSetFieldCall(dc, tm.tspan, scrutTy, mkOwnTreeCellGet(tm.tspan, sc), k, mkOwnTreeCellGet(tm.tspan, cf), arity)
-                                            )
-                                        );
                                         let wbSeq = sequenceVoidList(tm.tspan, wbStmts);
                                         match schemeBody(coreBody.tscm) {
                                             TyVoid -> prependVoidTm(tm.tspan, coreBody, wbSeq),
@@ -10232,11 +10605,7 @@ def elaborateTerm(
                                         }
                                     },
                                 };
-                                let afterNestedDisarm = prependVoidTm(tm.tspan, sequenceVoidList(tm.tspan, listRev(@armNestedDisarmRev)), bodyWithWb);
-                                let acc = cell afterNestedDisarm;
-                                forEach(@armNestedPreRev, ((fvd, finit)) -> {
-                                    acc <- TaggedTerm { tspan: tm.tspan, tscm: (@acc).tscm, tnode: TmLet(fvd, finit, @acc) }
-                                });
+                                let acc = cell bodyWithWb;
                                 forEach(@armTakeBindsRev, ((fvd, finit)) -> {
                                     acc <- TaggedTerm { tspan: tm.tspan, tscm: (@acc).tscm, tnode: TmLet(fvd, finit, @acc) }
                                 });
@@ -10499,19 +10868,19 @@ def elaborateTerm(
                             });
                             dc.dcTargetDepth <- savedRhsTD;
                             restoreDeferProt(@addedProtNames);
-                            // Propagate closure transfer gate across local aliases `let g = f` (Fixes R5 P1-2)!
-                            let aliasGateOpt: Option ClosureGateInfo = match rhs.tnode {
-                                TmVar(src) -> mapGet(dc.dcClosureGates, src),
-                                _ -> None,
-                            };
+                            // Propagate closure transfer gate & read-path liveness across local aliases
+                            // (`let g = f`, `let g = if (c) f1 else f2`, etc.) (Fixes R5 P1-2 & R7 P1-2)!
+                            let (aliasGateOpt, aliasSrcGis) = collectClosureGateInfoForRhs(dc, vd.vname, rhs);
                             let prevVdGate = mapGet(dc.dcClosureGates, vd.vname);
-                            let prevAliasesOpt: Cell (Option (List String)) = cell None;
+                            let savedSrcAliasesRev: Cell (List (ClosureGateInfo, List String)) = cell Nil;
                             let bodyOwnedNames = match aliasGateOpt {
                                 Some(cgi) -> {
-                                    prevAliasesOpt <- Some(@(cgi.cgiAliases));
-                                    if (!listContainsStr(@(cgi.cgiAliases), vd.vname)) {
-                                        cgi.cgiAliases <- Cons(vd.vname, @(cgi.cgiAliases))
-                                    };
+                                    forEach(aliasSrcGis, (scgi: ClosureGateInfo) -> {
+                                        savedSrcAliasesRev <- Cons((scgi, @(scgi.cgiAliases)), @savedSrcAliasesRev);
+                                        if (!listContainsStr(@(scgi.cgiAliases), vd.vname)) {
+                                            scgi.cgiAliases <- Cons(vd.vname, @(scgi.cgiAliases))
+                                        }
+                                    });
                                     mapInsert(dc.dcClosureGates, vd.vname, cgi);
                                     if (listContainsStr(ownedNames, vd.vname)) ownedNames else Cons(vd.vname, ownedNames)
                                 },
@@ -10549,9 +10918,7 @@ def elaborateTerm(
                                 if (isDeferRes) {
                                     withExtraLiveAfter(bodyOwnedNames, liveAfter, nm -> nm != vd.vname, runBody)
                                 } else runBody();
-                            forEach(aliasGateOpt, (cgi: ClosureGateInfo) ->
-                                forEach(@prevAliasesOpt, origA -> cgi.cgiAliases <- origA)
-                            );
+                            forEach(@savedSrcAliasesRev, ((scgi, origA)) -> scgi.cgiAliases <- origA);
                             match prevVdGate {
                                 Some(g) -> mapInsert(dc.dcClosureGates, vd.vname, g),
                                 None -> { let _ = mapRemove(dc.dcClosureGates, vd.vname); () },
@@ -10587,6 +10954,10 @@ def elaborateTerm(
                         })
                     } else {
                         forEach(mapGet(owned, fv), (ov: OwnedVar) -> {
+                            // Collect ALL paths read/borrowed by the closure body (including read-only sibling fields!)
+                            // independently of whether ownership is transferred or consumed (Fixes R7 P1-2 `readsSibling()`)!
+                            let fvReadPs = collectClosureFvReadPaths(dc, cls.clsEntry, k);
+                            let fvAllPsRev: Cell (List (List Int)) = cell fvReadPs;
                             let filtered =
                                 if (isDropCls) {
                                     // Always capture returnable Drop subpaths; per-captured-path `.cap_take` gates
@@ -10606,21 +10977,26 @@ def elaborateTerm(
                                     _ -> (),
                                 });
                                 let fvRetPs = listRev(@fvRetPsRev);
-                                let fvAllPsRev: Cell (List (List Int)) = cell fvRetPs;
+                                forEach(fvRetPs, p ->
+                                    if (!pathListContains(@fvAllPsRev, p)) fvAllPsRev <- Cons(p, @fvAllPsRev)
+                                );
                                 forEach(fvMayConsOrigs, o -> match o {
                                     OrigFv(ki, p) if (ki == k) ->
                                         if (!pathListContains(@fvAllPsRev, p)) fvAllPsRev <- Cons(p, @fvAllPsRev),
                                     _ -> (),
                                 });
-                                let fvAllPs = match @fvAllPsRev { Nil -> [Nil], ps -> ps };
-                                forEach(fvAllPs, p -> allCapPathsRev <- Cons((fv, p), @allCapPathsRev));
                                 forEach(fvRetPs, p -> {
                                     retGateCandsRev <- Cons((fv, p, fvD), @retGateCandsRev);
                                     if (fieldPathUsedInTerm(dc, fv, p, cont) || isVarPathLive(liveAfter, fv, p)) {
                                         anyRetPathUsedInCont <- true
                                     }
                                 })
-                            }
+                            };
+                            let fvAllPs = match @fvAllPsRev {
+                                Nil -> if (!ownIsEmpty(filtered)) [Nil] else Nil,
+                                ps -> ps,
+                            };
+                            forEach(fvAllPs, p -> allCapPathsRev <- Cons((fv, p), @allCapPathsRev))
                         })
                     }
                 });
@@ -10665,12 +11041,14 @@ def elaborateTerm(
                 let prevGate = mapGet(dc.dcClosureGates, vd.vname);
                 let _ = mapRemove(owned, vd.vname);
                 let _ = mapRemove(liveAfter, vd.vname);
+                let allCapPaths = listRev(@allCapPathsRev);
+                let hasAnyCapPaths = match allCapPaths { Cons(_, _) -> true, Nil -> false };
                 let contOwnedNames =
-                    if (hasCaps) {
+                    if (hasCaps || hasAnyCapPaths) {
                         mapInsert(dc.dcClosureGates, vd.vname, ClosureGateInfo {
                             cgiAliases: cell [vd.vname],
                             cgiPathGates: pathGates,
-                            cgiAllCapPaths: listRev(@allCapPathsRev),
+                            cgiAllCapPaths: allCapPaths,
                         });
                         if (listContainsStr(ownedNames, vd.vname)) ownedNames else Cons(vd.vname, ownedNames)
                     } else {

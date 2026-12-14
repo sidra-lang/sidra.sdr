@@ -35216,18 +35216,34 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O2 "$T125_DIR/r6_twice_concurrent_race.sdr" -o "$T125_DIR/r6_twice_concurrent_race$EXE_EXT"
-set +e
-"$T125_DIR/r6_twice_concurrent_race$EXE_EXT" > "$T125_DIR/r6_twice_concurrent_race.stdout" 2> "$T125_DIR/r6_twice_concurrent_race.stderr"
-r6_race_rc=$?
-set -e
-r6_race_out="$(tr -d '\r' < "$T125_DIR/r6_twice_concurrent_race.stdout")"
-r6_race_err="$(tr -d '\r' < "$T125_DIR/r6_twice_concurrent_race.stderr")"
-r6_race_wins="$(printf '%s\n' "$r6_race_out" | grep -c '^W[12]:race$' || true)"
-r6_race_drops="$(printf '%s\n' "$r6_race_out" | grep -c '^Drace$' || true)"
-if [ "$r6_race_rc" -eq 0 ] || [ "$r6_race_wins" -gt 1 ] || [ "$r6_race_drops" -gt 1 ] || ! printf '%s\n' "$r6_race_err" | grep -qF "cannot await a Task"; then
-    echo "FAIL [defer_drop_r6_twice_concurrent_race]: expected at most 1 winner & 1 drop + panic, got rc=$r6_race_rc wins=$r6_race_wins drops=$r6_race_drops out='$r6_race_out' err='$r6_race_err'" >&2
-    exit 1
-fi
+# R7 P2-1: explicitly grant >=2 worker threads and an independent timeout+kill guard so the
+# start-barrier race test never deadlocks even if the outer test harness sets SIDRA_THREADS=1.
+python3 - "$T125_DIR/r6_twice_concurrent_race$EXE_EXT" << 'PY'
+import os, subprocess, sys
+exe = sys.argv[1]
+env = os.environ.copy()
+env["SIDRA_THREADS"] = "4"
+env["SIDRA_MAX_THREADS"] = "4"
+p = subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+try:
+    out, err = p.communicate(timeout=15)
+except subprocess.TimeoutExpired:
+    p.kill()
+    out, err = p.communicate()
+    sys.stderr.write(f"FAIL [defer_drop_r6_twice_concurrent_race]: timed out after 15s (out={out!r} err={err!r})\n")
+    sys.exit(1)
+out_norm = out.replace("\r", "")
+err_norm = err.replace("\r", "")
+lines = [l for l in out_norm.splitlines() if l]
+wins = sum(1 for l in lines if l in ("W1:race", "W2:race"))
+drops = sum(1 for l in lines if l == "Drace")
+if p.returncode == 0 or wins > 1 or drops > 1 or "cannot await a Task" not in err_norm:
+    sys.stderr.write(
+        f"FAIL [defer_drop_r6_twice_concurrent_race]: expected at most 1 winner & 1 drop + panic, "
+        f"got rc={p.returncode} wins={wins} drops={drops} out={out_norm!r} err={err_norm!r}\n"
+    )
+    sys.exit(1)
+PY
 # Deep 135-hop call chains must converge in worklist summary without hitting a 128-round cap (R3 P1 #8)
 python3 - "$T125_DIR/r3_chain135.sdr" << 'PY'
 import sys
