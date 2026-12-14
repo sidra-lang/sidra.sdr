@@ -1292,7 +1292,7 @@ def fNotNot(flag: Bool, b: Bool, x: Box, value: Int): Bool =
 
 def fRhsBox(flag: Bool, c: Cell Int, x: Box, value: Int): Bool =
     if (flag)
-        -@c == 0 && x == Box { value } else false
+        -@c == 0 && x == (Box { value }) else false
 
 def fUnparenCmp(x: Box, value: Int): Int =
     if Box { value } == x { 1 } else { 0 }
@@ -1308,7 +1308,7 @@ def (<+>)(a: Int, b: Box): Void = {
 }
 def runWhileShort(c: Cell Int, value: Int): Void = {
     while (@gWhileFlag)
-        -@c <+> Box { value }
+        -@c <+> Box { value: value }
 }
 
 def main(): Void = {
@@ -1330,5 +1330,93 @@ assert_eq "if_while_struct_shorthand_unary" "1|1|1|1|7:0|ok" "$("$TMP_DIR/if_whi
 diff -u "$TMP_DIR/if_while_struct_shorthand_unary_fmt1.sdr" "$TMP_DIR/if_while_struct_shorthand_unary_fmt2.sdr"
 "$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/if_while_struct_shorthand_unary_fmt1.sdr" -o "$TMP_DIR/if_while_struct_shorthand_unary_fmt$EXE_EXT"
 assert_eq "if_while_struct_shorthand_unary_fmt" "1|1|1|1|7:0|ok" "$("$TMP_DIR/if_while_struct_shorthand_unary_fmt$EXE_EXT")"
+
+# =========================================================================
+# 12. Round 6 Regression Guards (Whitespace-Independent `fmt` Semantic
+#     Invariance & Outer Infix After `for`/`if`/`while` `{ tick }` Blocks)
+# =========================================================================
+
+assert_fmt_invariant() {
+    local name="$1"
+    local file="$2"
+    local expected="$3"
+    "$ABS_SIDRA" check --no-project --no-cache "$file" >/dev/null
+    "$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" -O2 "$file" -o "$TMP_DIR/${name}_orig$EXE_EXT"
+    local orig_out
+    orig_out="$("$TMP_DIR/${name}_orig$EXE_EXT")"
+    cp "$file" "$TMP_DIR/${name}_fmt.sdr"
+    "$ABS_SIDRA" fmt --write "$TMP_DIR/${name}_fmt.sdr"
+    "$ABS_SIDRA" fmt --check "$TMP_DIR/${name}_fmt.sdr"
+    "$ABS_SIDRA" check --no-project --no-cache "$TMP_DIR/${name}_fmt.sdr" >/dev/null
+    "$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" -O2 "$TMP_DIR/${name}_fmt.sdr" -o "$TMP_DIR/${name}_fmt$EXE_EXT"
+    local fmt_out
+    fmt_out="$("$TMP_DIR/${name}_fmt$EXE_EXT")"
+    if [ "$orig_out" != "$expected" ] || [ "$fmt_out" != "$expected" ]; then
+        echo "FAIL [$name]: expected '$expected', got orig='$orig_out' fmt='$fmt_out'" >&2
+        exit 1
+    fi
+    echo "PASS [$name]: $orig_out -> $fmt_out (fmt semantically invariant)"
+}
+
+cat > "$TMP_DIR/r6_flip_cross.sdr" << 'EOF'
+data Box { value: Bool }
+def (!!)(a: Bool, b: t): Bool = a
+def test(flag: Bool, b: Bool, value: Bool): Bool =
+    if (flag)
+        !! b !! Box { value } else false
+def main(): Void = printLn(if (test(true, true, false)) "true" else "false")
+EOF
+assert_fmt_invariant "r6_flip_cross" "$TMP_DIR/r6_flip_cross.sdr" "false"
+
+cat > "$TMP_DIR/r6_flip_inline.sdr" << 'EOF'
+data Box { value: Bool }
+def (!!)(a: Bool, b: t): Bool = a
+def test(flag: Bool, b: Bool, value: Bool): Bool =
+    if (flag) !!b !! Box { value } else false
+def main(): Void = printLn(if (test(true, true, false)) "true" else "false")
+EOF
+assert_fmt_invariant "r6_flip_inline" "$TMP_DIR/r6_flip_inline.sdr" "false"
+
+cat > "$TMP_DIR/r6_dual_cross.sdr" << 'EOF'
+data Box { value: Bool }
+def (@@)(a: Bool, b: Cell (Cell Bool)): Bool = a
+def (===)(a: Int, b: t): Bool = true
+def test(flag: Bool, z: Cell (Cell Bool), value: Bool): Bool =
+    if (flag)
+        @@ z && 0 === Box { value } else false
+def main(): Void = printLn(if (test(true, cell (cell true), false)) "true" else "false")
+EOF
+assert_fmt_invariant "r6_dual_cross" "$TMP_DIR/r6_dual_cross.sdr" "false"
+
+cat > "$TMP_DIR/r6_minus_spaced.sdr" << 'EOF'
+data Tag : Eq { Ready, Done }
+def test(n: Int, tag: Tag, value: Int): Int =
+    if (n)
+        - 1 == 0 && tag == Ready { value } else 0
+def main(): Void = printLn(if (test(1, Ready, 7) == 7 && test(2, Ready, 7) == 0) "ok" else "bad")
+EOF
+assert_fmt_invariant "r6_minus_spaced" "$TMP_DIR/r6_minus_spaced.sdr" "ok"
+
+cat > "$TMP_DIR/r6_minus_tight.sdr" << 'EOF'
+data Tag : Eq { Ready, Done }
+def test(n: Int, tag: Tag, value: Int): Int =
+    if (n)
+        -1 == 0 && tag == Ready { value } else 0
+def main(): Void = printLn(if (test(1, Ready, 7) == 7 && test(2, Ready, 7) == 0) "ok" else "bad")
+EOF
+assert_fmt_invariant "r6_minus_tight" "$TMP_DIR/r6_minus_tight.sdr" "ok"
+
+cat > "$TMP_DIR/r6_outer_infix_after_blocks.sdr" << 'EOF'
+use std.str.intToStr
+data Tag : Eq { Ready, Done }
+data Box : Eq { value: Int }
+def (<+>)(x: Void, y: Int): Int = y
+def fFor(tick: Void): Int = for _ in Nil { tick } <+> 7
+def fIf(t: Tag, tick: Void): Int = if t == Ready { tick } <+> 8
+def fWhile(t: Tag, tick: Void): Int = while t == Done { tick } <+> 9
+def fCondStruct(x: Box, value: Int): Int = if Box { value } == x { 1 } else { 0 }
+def main(): Void = printLn(intToStr(fFor(())) + "|" + intToStr(fIf(Ready, ())) + "|" + intToStr(fWhile(Ready, ())) + "|" + intToStr(fCondStruct(Box { value: 5 }, 5)))
+EOF
+assert_fmt_invariant "r6_outer_infix_after_blocks" "$TMP_DIR/r6_outer_infix_after_blocks.sdr" "7|8|9|1"
 
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
