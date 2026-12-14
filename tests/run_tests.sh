@@ -28234,11 +28234,14 @@ assert files, "expected captured multi-CGU .ll files during --dev --opt=2 build"
 all_ir = "\n".join(open(f).read() for f in files)
 defs = re.findall(r'^define\b[^\n]*leaf\.helper[^\n]*$', all_ir, re.M)
 decls = re.findall(r'^declare\b[^\n]*leaf\.helper[^\n]*$', all_ir, re.M)
-assert defs, "expected define for leaf.helper in its own CGU"
-assert any("willreturn memory(none)" in d for d in defs), f"expected leaf.helper define to carry willreturn memory(none): {defs}"
-assert decls, "expected cross-CGU declare for leaf.helper in caller CGU"
-for d in decls:
-    assert "nounwind willreturn memory(none)" in d, f"expected nounwind willreturn memory(none) on cross-CGU declare: {d}"
+avail_defs = [d for d in defs if "available_externally" in d]
+own_defs = [d for d in defs if "available_externally" not in d]
+cross_refs = decls + avail_defs
+assert own_defs, "expected define for leaf.helper in its own CGU"
+assert any("willreturn memory(none)" in d for d in own_defs), f"expected leaf.helper define to carry willreturn memory(none): {own_defs}"
+assert cross_refs, "expected cross-CGU declare or available_externally define for leaf.helper in caller CGU"
+for d in cross_refs:
+    assert "nounwind willreturn memory(none)" in d, f"expected nounwind willreturn memory(none) on cross-CGU ref: {d}"
 PYEOF
 else
     (cd "$T92_MCGU" && SIDRA_CACHE_DIR="$T92_MCGU/cache" "$T92_SIDRA_ABS" build --dev --opt=2 --runtime "$T92_RT_ABS" -o "$T92_MCGU/app$EXE_EXT")
@@ -28290,9 +28293,11 @@ if not exe_ext:
     assert "leaf.delayed" not in warm_ir, "unused imported pub function leaked into the native CGU"
     assert re.search(r'^define\b[^\n]*@"?(?:\$root\.)?main"?\(', warm_ir, re.M), "expected caller main CGU to invalidate and recompile after callee effect flip"
     decls = re.findall(r'^declare\b[^\n]*leaf\.helper[^\n]*$', warm_ir, re.M)
-    assert decls, "expected cross-CGU declare for leaf.helper in recompiled caller CGU"
-    for d in decls:
-        assert "nounwind" in d and "willreturn" not in d and "memory(" not in d, f"recompiled caller declare must drop willreturn/memory: {d}"
+    avail_defs = re.findall(r'^define\s+available_externally\b[^\n]*leaf\.helper[^\n]*$', warm_ir, re.M)
+    cross_refs = decls + avail_defs
+    assert cross_refs, "expected cross-CGU declare or available_externally define for leaf.helper in recompiled caller CGU"
+    for d in cross_refs:
+        assert "nounwind" in d and "willreturn" not in d and "memory(" not in d, f"recompiled caller ref must drop willreturn/memory: {d}"
 PYEOF
 # First call: counter=1, a=11; second call: counter=2, b=12; total = 11+12+2 = 25 (would be 23 if -O2 CSE'd caller!)
 assert_eq "t92c_impure_after_edit" "25" "$("$T92_MCGU/app$EXE_EXT")"
@@ -34920,6 +34925,10 @@ for fn in ["sdr_mvar_take", "sdr_mvar_put", "sdr_mvar_read", "sdr_chan_send", "s
 PYEOF
 fi
 echo "PASS [fiber_runtime]: M:N work-stealing Fibers, Timer Heap, Fiber-aware MVar/Chan/waitAny/sleepMs, Uncolored Netpoller TCP Echo, NonBlocking/Deadlines/Callbacks, TLS audit & Evacuating STW GC verified"
+PASS=$((PASS + 1))
+
+# 124. Build Cache Coverage & Multi-CGU Codegen Optimizations
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" CC="$CC" sh tests/build_cache_codegen_opt.sh
 PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 
