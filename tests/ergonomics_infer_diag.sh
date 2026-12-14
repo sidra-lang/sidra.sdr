@@ -319,17 +319,19 @@ EOF
 "$ABS_SIDRA" --src-root "$WILD_DIR" --runtime "$ABS_RT" -O2 "$WILD_DIR/disambig_explicit.sdr" -o "$WILD_DIR/disambig_explicit$EXE_EXT"
 assert_eq "wildcard_disambig_explicit" "131" "$("$WILD_DIR/disambig_explicit$EXE_EXT")"
 
-# 3c: Local definition shadows and disambiguates
+# 3c: Local definition shadows and disambiguates; wildcard import preserves custom operators like `|>`
 cat > "$WILD_DIR/disambig_local.sdr" << 'EOF'
 use std.str.intToStr
+use std.control.*
 use a.*
 use b.*
 def dup(): Int = 7
-def main(): Void = printLn(intToStr(dup() + onlyA() + onlyB()))
+def add1(x: Int): Int = x + 1
+def main(): Void = printLn(intToStr((dup() + onlyA() + onlyB()) |> add1))
 EOF
 "$ABS_SIDRA" check --no-cache --src-root "$WILD_DIR" "$WILD_DIR/disambig_local.sdr"
 "$ABS_SIDRA" --src-root "$WILD_DIR" --runtime "$ABS_RT" -O2 "$WILD_DIR/disambig_local.sdr" -o "$WILD_DIR/disambig_local$EXE_EXT"
-assert_eq "wildcard_disambig_local" "37" "$("$WILD_DIR/disambig_local$EXE_EXT")"
+assert_eq "wildcard_disambig_local" "38" "$("$WILD_DIR/disambig_local$EXE_EXT")"
 
 # =========================================================================
 # 4. CLI `sidra build file.sdr` inside a project directory
