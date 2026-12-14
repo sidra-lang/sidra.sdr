@@ -152,6 +152,7 @@ data DropCtx {
     dcOrigFns: Map String FunDef,
     dcNewFnNamesRev: Cell (List String),
     dcNeedsDropCache: Map String Bool,
+    dcMayContainClosureCache: Map String Bool,
     dcFiniteTypeCache: Map String Bool,
     dcGlueByMangled: Map String String,
     dcDropImplSet: Map String Bool,
@@ -344,6 +345,91 @@ def typeNeedsDrop(dc: DropCtx, ty: Type): Bool = {
             let hitCycle = cell false;
             let res = typeNeedsDropRec(dc, ty, visitingHeads, hitCycle);
             mapInsert(dc.dcNeedsDropCache, key, res);
+            res
+        },
+    }
+}
+
+def isBuiltinPrimitiveNoClosureHead(name: String): Bool =
+    name == "Int" || name == "Int32" || name == "Int64" || name == "UInt16"
+    || name == "Float" || name == "Float32" || name == "Bool" || name == "Char"
+    || name == "String" || name == "Void" || name == "Ptr" || name == "ScopedPtr"
+    || name == "ForeignPtr" || name == "AtomicInt" || name == "GCHandle"
+    || name == "CFnPtr" || name == "Simd" || name == "CArray"
+
+def typeMayContainClosureRec(
+    dc: DropCtx,
+    ty: Type,
+    visitingHeads: Map String Bool,
+    hitCycle: Cell Bool
+): Bool = {
+    let key = mangleType(ty);
+    match mapGet(dc.dcMayContainClosureCache, key) {
+        Some(v) -> v,
+        None -> match ty {
+            TyArr(_, _, _) -> {
+                mapInsert(dc.dcMayContainClosureCache, key, true);
+                true
+            },
+            TyVar(_) -> true,
+            TyTuple(es) -> {
+                let subCycle = cell false;
+                let anySub = any(es, e -> typeMayContainClosureRec(dc, e, visitingHeads, subCycle));
+                if (@subCycle) hitCycle <- true;
+                if (anySub || !@subCycle) mapInsert(dc.dcMayContainClosureCache, key, anySub);
+                anySub
+            },
+            _ -> match adtHeadAndArgs(ty) {
+                (Some(head), targs) ->
+                    if (isBuiltinPrimitiveNoClosureHead(head)) {
+                        mapInsert(dc.dcMayContainClosureCache, key, false);
+                        false
+                    } else if (isBuiltinNonRecDropHead(head)) {
+                        let subCycle = cell false;
+                        let anyArg = any(targs, ta -> typeMayContainClosureRec(dc, ta, visitingHeads, subCycle));
+                        if (@subCycle) hitCycle <- true;
+                        if (anyArg || !@subCycle) mapInsert(dc.dcMayContainClosureCache, key, anyArg);
+                        anyArg
+                    } else if (isVisitingKey(visitingHeads, head)) {
+                        hitCycle <- true;
+                        let argCycle = cell false;
+                        any(targs, ta -> typeMayContainClosureRec(dc, ta, visitingHeads, argCycle))
+                    } else match mapGet(dc.dcKCtx.kAdtReg, head) {
+                        None -> {
+                            mapInsert(dc.dcMayContainClosureCache, key, false);
+                            false
+                        },
+                        Some(ainfo) -> {
+                            mapInsert(visitingHeads, head, true);
+                            let subCycle = cell false;
+                            let anySub = any(ainfo.variants, (vi: VariantInfo) -> {
+                                let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                                any(fts, ft -> typeMayContainClosureRec(dc, ft, visitingHeads, subCycle))
+                            });
+                            mapInsert(visitingHeads, head, false);
+                            if (@subCycle) hitCycle <- true;
+                            if (anySub || !@subCycle) mapInsert(dc.dcMayContainClosureCache, key, anySub);
+                            anySub
+                        },
+                    },
+                (None, _) -> {
+                    mapInsert(dc.dcMayContainClosureCache, key, false);
+                    false
+                },
+            },
+        },
+    }
+}
+
+def typeMayContainClosure(dc: DropCtx, ty: Type): Bool = {
+    let key = mangleType(ty);
+    match mapGet(dc.dcMayContainClosureCache, key) {
+        Some(v) -> v,
+        None -> {
+            let visitingHeads: Map String Bool = mapNew();
+            let hitCycle = cell false;
+            let res = typeMayContainClosureRec(dc, ty, visitingHeads, hitCycle);
+            mapInsert(dc.dcMayContainClosureCache, key, res);
             res
         },
     }
@@ -894,18 +980,38 @@ def ownStateAtPath(os: OwnState, path: List Int): OwnState = match path {
     },
 }
 
-def setOwnStateAtPath(os: OwnState, path: List Int, newVal: OwnState): OwnState = match path {
+def setOwnStateAtPath(dc: DropCtx, ty: Type, os: OwnState, path: List Int, newVal: OwnState): OwnState = match path {
     Nil -> newVal,
     Cons(fi, rest) -> match os {
         OwnFields(c, fTys, fs) -> {
             let idx = cell 0;
+            let curT = cell fTys;
             let nfs = listMap(fs, f -> {
                 let k = @idx;
                 idx <- k + 1;
-                if (k == fi) setOwnStateAtPath(f, rest, newVal) else f
+                let ft = match @curT {
+                    Cons(t0, tr) -> { curT <- tr; t0 },
+                    Nil -> TyCon("Void"),
+                };
+                if (k == fi) setOwnStateAtPath(dc, ft, f, rest, newVal) else f
             });
             OwnFields(c, fTys, nfs)
         },
+        OwnWhole(fOpt) ->
+            if (hasDirectDropInstance(dc, ty)) os
+            else match ty {
+                TyTuple(ets) -> {
+                    let expanded = OwnFields("$tuple", ets, listMap(ets, et -> if (typeNeedsDrop(dc, et)) OwnWhole(fOpt) else OwnNone));
+                    setOwnStateAtPath(dc, ty, expanded, path, newVal)
+                },
+                _ -> match singleCtorInfo(dc, ty) {
+                    Some((cname, fts)) -> {
+                        let expanded = OwnFields(cname, fts, listMap(fts, ft -> if (typeNeedsDrop(dc, ft)) OwnWhole(fOpt) else OwnNone));
+                        setOwnStateAtPath(dc, ty, expanded, path, newVal)
+                    },
+                    None -> os,
+                },
+            },
         other -> other,
     },
 }
@@ -1746,7 +1852,108 @@ def originListSubset(a: List OriginPath, b: List OriginPath): Bool =
     all(a, x -> any(b, y -> originPathEq(x, y)))
 
 def originListSameSet(a: List OriginPath, b: List OriginPath): Bool =
-    originListSubset(a, b) && originListSubset(b, a)
+    listLen(a) == listLen(b) && originListSubset(a, b) && originListSubset(b, a)
+
+def typeListToArray(xs: List Type): MutArray Type = {
+    let arr = arrayNew(listLen(xs), TyCon("Void"));
+    let i = cell 0;
+    forEach(xs, t -> {
+        let k = @i;
+        i <- k + 1;
+        arraySet(arr, k, t)
+    });
+    arr
+}
+
+/// Clamp an OriginPath field projection to the finite single-ctor Drop layout tree of `ty`.
+/// Prevents bogus subpath accumulation (e.g. `appendPathToOrigin([0], [0])` on a direct-Drop
+/// leaf or non-Drop field) so origin sets stay provably bounded by `|OwnLayout(ty)|`.
+def clampOriginPathRec(
+    dc: DropCtx,
+    ty: Type,
+    path: List Int,
+    visitingHeads: Map String Bool
+): Option (List Int) =
+    if (!typeNeedsDrop(dc, ty)) None
+    else match path {
+        Nil -> Some(Nil),
+        Cons(k, rest) ->
+            if (hasDirectDropInstance(dc, ty)) Some(Nil)
+            else match ty {
+                TyTuple(ets) -> match listNthType(ets, k) {
+                    Some(ft) -> match clampOriginPathRec(dc, ft, rest, visitingHeads) {
+                        Some(sub) -> Some(Cons(k, sub)),
+                        None -> None,
+                    },
+                    None -> Some(Nil),
+                },
+                _ -> match adtHeadAndArgs(ty) {
+                    (Some(head), _) ->
+                        if (isVisitingKey(visitingHeads, head)) Some(Nil)
+                        else match singleCtorInfo(dc, ty) {
+                            Some((_, fts)) -> match listNthType(fts, k) {
+                                Some(ft) -> {
+                                    mapInsert(visitingHeads, head, true);
+                                    let res = match clampOriginPathRec(dc, ft, rest, visitingHeads) {
+                                        Some(sub) -> Some(Cons(k, sub)),
+                                        None -> None,
+                                    };
+                                    mapInsert(visitingHeads, head, false);
+                                    res
+                                },
+                                None -> Some(Nil),
+                            },
+                            None -> Some(Nil),
+                        },
+                    (None, _) -> Some(Nil),
+                },
+            },
+    }
+
+def clampOriginToTypes(
+    dc: DropCtx,
+    paramTys: MutArray Type,
+    fvTys: MutArray Type,
+    o: OriginPath
+): Option OriginPath = match o {
+    OrigParam(i, path) ->
+        if (i < 0 || i >= arrayLen(paramTys)) None
+        else {
+            let pty = arrayGet(paramTys, i);
+            if (typeNeedsDrop(dc, pty)) {
+                let vis: Map String Bool = mapNew();
+                match clampOriginPathRec(dc, pty, path, vis) {
+                    Some(cp) -> Some(OrigParam(i, cp)),
+                    None -> None,
+                }
+            } else if (typeMayContainClosure(dc, pty)) Some(OrigParam(i, Nil))
+            else None
+        },
+    OrigFv(i, path) ->
+        if (i < 0 || i >= arrayLen(fvTys)) None
+        else {
+            let fty = arrayGet(fvTys, i);
+            if (typeNeedsDrop(dc, fty)) {
+                let vis: Map String Bool = mapNew();
+                match clampOriginPathRec(dc, fty, path, vis) {
+                    Some(cp) -> Some(OrigFv(i, cp)),
+                    None -> None,
+                }
+            } else if (typeMayContainClosure(dc, fty)) Some(OrigFv(i, Nil))
+            else None
+        },
+}
+
+def clampOriginsToTypes(
+    dc: DropCtx,
+    paramTys: MutArray Type,
+    fvTys: MutArray Type,
+    xs: List OriginPath
+): List OriginPath =
+    foldl(xs, Nil, (acc, o) -> match clampOriginToTypes(dc, paramTys, fvTys, o) {
+        Some(co) -> addUniqueOrigin(acc, co),
+        None -> acc,
+    })
 
 def isDirectDropCallee(dc: DropCtx, fnName: String): Bool =
     fnName == "drop"
@@ -1970,6 +2177,38 @@ def collectRetShapeOrigins(rs: RetShape): List OriginPath = match rs {
     _ -> Nil,
 }
 
+def collectRetShapeAlwaysOrigins(rs: RetShape): List OriginPath = match rs {
+    RsOrigin(os) -> os,
+    RsFields(_, _, fs) -> foldl(fs, Nil, (acc, f) -> unionOrigins(acc, collectRetShapeAlwaysOrigins(f))),
+    _ -> Nil,
+}
+
+def clampRetShapeOrigins(
+    dc: DropCtx,
+    paramTys: MutArray Type,
+    fvTys: MutArray Type,
+    rs: RetShape
+): RetShape = match rs {
+    RsBot -> RsBot,
+    RsNone -> RsNone,
+    RsFresh -> RsFresh,
+    RsOrigin(os) -> match clampOriginsToTypes(dc, paramTys, fvTys, os) {
+        Nil -> RsNone,
+        cos -> RsOrigin(cos),
+    },
+    RsMixed(os) -> RsMixed(clampOriginsToTypes(dc, paramTys, fvTys, os)),
+    RsFields(c, fTys, fs) -> RsFields(c, fTys, listMap(fs, f -> clampRetShapeOrigins(dc, paramTys, fvTys, f))),
+    RsVariants(vs) -> RsVariants(listMap(vs, ((vn, fTys, fs)) -> (vn, fTys, listMap(fs, f -> clampRetShapeOrigins(dc, paramTys, fvTys, f))))),
+}
+
+def expandAtomicRetToVariantFields(dc: DropCtx, fTys: List Type, rs: RetShape): List RetShape =
+    match rs {
+        RsOrigin(os) -> listMap(fTys, ft -> if (typeNeedsDrop(dc, ft)) RsMixed(os) else RsNone),
+        RsMixed(os) -> listMap(fTys, ft -> if (typeNeedsDrop(dc, ft)) RsMixed(os) else RsNone),
+        RsFresh -> listMap(fTys, ft -> if (typeNeedsDrop(dc, ft)) RsFresh else RsNone),
+        _ -> listMap(fTys, _ -> RsNone),
+    }
+
 def expandAtomicRetToFields(dc: DropCtx, fTys: List Type, rs: RetShape): List RetShape =
     match rs {
         RsOrigin(os) -> {
@@ -2060,14 +2299,14 @@ def joinRetShapeDepth(dc: DropCtx, ty: Type, a: RetShape, b: RetShape, depth: In
                 },
                 (RsVariants(_), other) -> match multiCtorInfo(dc, ty) {
                     Some(allVs) -> {
-                        let vsB = listMap(allVs, ((vn, fTys)) -> (vn, fTys, expandAtomicRetToFields(dc, fTys, other)));
+                        let vsB = listMap(allVs, ((vn, fTys)) -> (vn, fTys, expandAtomicRetToVariantFields(dc, fTys, other)));
                         joinRetShapeDepth(dc, ty, a, RsVariants(vsB), depth + 1)
                     },
                     None -> RsMixed(unionOrigins(collectRetShapeOrigins(a), collectRetShapeOrigins(b))),
                 },
                 (other, RsVariants(_)) -> match multiCtorInfo(dc, ty) {
                     Some(allVs) -> {
-                        let vsA = listMap(allVs, ((vn, fTys)) -> (vn, fTys, expandAtomicRetToFields(dc, fTys, other)));
+                        let vsA = listMap(allVs, ((vn, fTys)) -> (vn, fTys, expandAtomicRetToVariantFields(dc, fTys, other)));
                         joinRetShapeDepth(dc, ty, RsVariants(vsA), b, depth + 1)
                     },
                     None -> RsMixed(unionOrigins(collectRetShapeOrigins(a), collectRetShapeOrigins(b))),
@@ -2255,8 +2494,29 @@ def branchSumEffect(dc: DropCtx, ty: Type, t: SumEffect, e: SumEffect): SumEffec
     seRetFromHo: t.seRetFromHo || e.seRetFromHo,
 }
 
+def argOriginsAtSubpath(
+    ae: SumEffect,
+    subPath: List Int,
+    isAlways: Bool
+): List OriginPath =
+    match subPath {
+        Nil -> if (isAlways) ae.seAlwaysRet else ae.seMaybeRet,
+        Cons(_, _) -> match ae.seRetShape {
+            RsBot -> Nil,
+            RsNone -> Nil,
+            RsFresh -> Nil,
+            _ -> {
+                let sub = retShapeAtPath(ae.seRetShape, subPath);
+                if (isAlways) collectRetShapeAlwaysOrigins(sub)
+                else collectRetShapeOrigins(sub)
+            },
+        },
+    }
+
 def bindPatSummaryOrigins(
     dc: DropCtx,
+    paramTys: MutArray Type,
+    fvTys: MutArray Type,
     pat: Pattern,
     patTy: Type,
     baseShape: RetShape,
@@ -2268,11 +2528,14 @@ def bindPatSummaryOrigins(
         if (typeNeedsDrop(dc, patTy)) {
             mapInsert(varOrigins, nm, baseOrigins);
             mapInsert(varRetShapes, nm, baseShape)
+        } else if (typeMayContainClosure(dc, patTy)) {
+            mapInsert(varOrigins, nm, baseOrigins)
         },
     PatWild -> (),
     PatLit(_) -> (),
     PatTuple(ps) -> match patTy {
         TyTuple(ets) -> {
+            let patDrop = typeNeedsDrop(dc, patTy);
             let idx = cell 0;
             let curP = cell ps;
             let curT = cell ets;
@@ -2283,9 +2546,15 @@ def bindPatSummaryOrigins(
                         idx <- k + 1;
                         curP <- pr;
                         curT <- tr;
-                        let childOrig = listMap(baseOrigins, o -> appendPathToOrigin(o, [k]));
-                        let childSh = retShapeAtPath(baseShape, [k]);
-                        bindPatSummaryOrigins(dc, p, et, childSh, childOrig, varOrigins, varRetShapes)
+                        let childOrig =
+                            if (typeNeedsDrop(dc, et))
+                                clampOriginsToTypes(dc, paramTys, fvTys, listMap(baseOrigins, o -> appendPathToOrigin(o, [k])))
+                            else if (!patDrop && typeMayContainClosure(dc, et)) baseOrigins
+                            else Nil;
+                        let childSh =
+                            if (typeNeedsDrop(dc, et)) clampRetShapeOrigins(dc, paramTys, fvTys, retShapeAtPath(baseShape, [k]))
+                            else RsNone;
+                        bindPatSummaryOrigins(dc, paramTys, fvTys, p, et, childSh, childOrig, varOrigins, varRetShapes)
                     },
                     _ -> (),
                 }
@@ -2297,6 +2566,8 @@ def bindPatSummaryOrigins(
         (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
             Some(ainfo) -> {
                 let isSingle = match ainfo.variants { Cons(_, Nil) -> true, _ -> false };
+                let patDrop = typeNeedsDrop(dc, patTy);
+                let canSplit = isSingle && patDrop && !hasDirectDropInstance(dc, patTy);
                 forEach(ainfo.variants, (vi: VariantInfo) -> if (vi.vname == cname) {
                     let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
                     let idx = cell 0;
@@ -2309,11 +2580,16 @@ def bindPatSummaryOrigins(
                                 idx <- k + 1;
                                 curP <- pr;
                                 curT <- tr;
+                                let ftDrop = typeNeedsDrop(dc, ft);
                                 let childOrig =
-                                    if (isSingle) listMap(baseOrigins, o -> appendPathToOrigin(o, [k]))
-                                    else baseOrigins;
+                                    if (ftDrop) (
+                                        if (canSplit) clampOriginsToTypes(dc, paramTys, fvTys, listMap(baseOrigins, o -> appendPathToOrigin(o, [k])))
+                                        else baseOrigins
+                                    ) else if (!patDrop && typeMayContainClosure(dc, ft)) baseOrigins
+                                    else Nil;
                                 let childSh =
-                                    if (isSingle) retShapeAtPath(baseShape, [k])
+                                    if (!ftDrop) RsNone
+                                    else if (canSplit) clampRetShapeOrigins(dc, paramTys, fvTys, retShapeAtPath(baseShape, [k]))
                                     else match baseShape {
                                         RsVariants(vs) -> match assocLookupRetVariant(vs, cname) {
                                             Some((_, fshs)) -> retShapeListNth(fshs, k),
@@ -2327,9 +2603,9 @@ def bindPatSummaryOrigins(
                                         // of substituting parent `Chain` variants into child type `T`!
                                         RsOrigin(os) -> RsMixed(os),
                                         RsMixed(os) -> RsMixed(os),
-                                        RsFields(_, _, _) -> retShapeAtPath(baseShape, [k]),
+                                        RsFields(_, _, _) -> clampRetShapeOrigins(dc, paramTys, fvTys, retShapeAtPath(baseShape, [k])),
                                     };
-                                bindPatSummaryOrigins(dc, p, ft, childSh, childOrig, varOrigins, varRetShapes)
+                                bindPatSummaryOrigins(dc, paramTys, fvTys, p, ft, childSh, childOrig, varOrigins, varRetShapes)
                             },
                             _ -> (),
                         }
@@ -2344,6 +2620,8 @@ def bindPatSummaryOrigins(
         (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
             Some(ainfo) -> {
                 let isSingle = match ainfo.variants { Cons(_, Nil) -> true, _ -> false };
+                let patDrop = typeNeedsDrop(dc, patTy);
+                let canSplit = isSingle && patDrop && !hasDirectDropInstance(dc, patTy);
                 forEach(ainfo.variants, (vi: VariantInfo) -> if (vi.vname == cname) {
                     let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
                     let fns = unwrapOr(vi.fieldNames, Nil);
@@ -2359,11 +2637,16 @@ def bindPatSummaryOrigins(
                                     curN <- nr;
                                     curT <- tr;
                                     if (n == fnm) {
+                                        let ftDrop = typeNeedsDrop(dc, ft);
                                         let childOrig =
-                                            if (isSingle) listMap(baseOrigins, o -> appendPathToOrigin(o, [k]))
-                                            else baseOrigins;
+                                            if (ftDrop) (
+                                                if (canSplit) clampOriginsToTypes(dc, paramTys, fvTys, listMap(baseOrigins, o -> appendPathToOrigin(o, [k])))
+                                                else baseOrigins
+                                            ) else if (!patDrop && typeMayContainClosure(dc, ft)) baseOrigins
+                                            else Nil;
                                         let childSh =
-                                            if (isSingle) retShapeAtPath(baseShape, [k])
+                                            if (!ftDrop) RsNone
+                                            else if (canSplit) clampRetShapeOrigins(dc, paramTys, fvTys, retShapeAtPath(baseShape, [k]))
                                             else match baseShape {
                                                 RsVariants(vs) -> match assocLookupRetVariant(vs, cname) {
                                                     Some((_, fshs)) -> retShapeListNth(fshs, k),
@@ -2374,9 +2657,9 @@ def bindPatSummaryOrigins(
                                                 RsNone -> RsNone,
                                                 RsOrigin(os) -> RsMixed(os),
                                                 RsMixed(os) -> RsMixed(os),
-                                                RsFields(_, _, _) -> retShapeAtPath(baseShape, [k]),
+                                                RsFields(_, _, _) -> clampRetShapeOrigins(dc, paramTys, fvTys, retShapeAtPath(baseShape, [k])),
                                             };
-                                        bindPatSummaryOrigins(dc, subPat, ft, childSh, childOrig, varOrigins, varRetShapes)
+                                        bindPatSummaryOrigins(dc, paramTys, fvTys, subPat, ft, childSh, childOrig, varOrigins, varRetShapes)
                                     }
                                 },
                                 _ -> (),
@@ -2400,6 +2683,8 @@ def markParamArr(arr: MutArray Bool, idx: Int, changed: Cell Bool): Void =
 def analyzeSummaryTerm(
     dc: DropCtx,
     fnName: String,
+    paramTys: MutArray Type,
+    fvTys: MutArray Type,
     tm: TaggedTerm,
     varOrigins: Map String (List OriginPath),
     varRetShapes: Map String RetShape,
@@ -2424,7 +2709,7 @@ def analyzeSummaryTerm(
             }
         },
         TmTuple(es) -> {
-            let effs = listMap(es, e -> analyzeSummaryTerm(dc, fnName, e, varOrigins, varRetShapes, passedToHoArr, changed));
+            let effs = listMap(es, e -> analyzeSummaryTerm(dc, fnName, paramTys, fvTys, e, varOrigins, varRetShapes, passedToHoArr, changed));
             let alwC = foldl(effs, Nil, (a, e) -> unionOrigins(a, e.seAlwaysCons));
             let mayC = foldl(effs, Nil, (a, e) -> unionOrigins(a, e.seMaybeCons));
             let heapC = foldl(effs, Nil, (a, e) -> unionOrigins(a, e.seHeapEsc));
@@ -2444,7 +2729,7 @@ def analyzeSummaryTerm(
             }
         },
         TmMakeData(_, tag, fs, _, _) -> {
-            let effs = listMap(fs, f -> analyzeSummaryTerm(dc, fnName, f, varOrigins, varRetShapes, passedToHoArr, changed));
+            let effs = listMap(fs, f -> analyzeSummaryTerm(dc, fnName, paramTys, fvTys, f, varOrigins, varRetShapes, passedToHoArr, changed));
             let alwC = foldl(effs, Nil, (a, e) -> unionOrigins(a, e.seAlwaysCons));
             let mayC = foldl(effs, Nil, (a, e) -> unionOrigins(a, e.seMaybeCons));
             let heapC = foldl(effs, Nil, (a, e) -> unionOrigins(a, e.seHeapEsc));
@@ -2473,7 +2758,7 @@ def analyzeSummaryTerm(
             }
         },
         TmUn(_, e) -> {
-            let se = analyzeSummaryTerm(dc, fnName, e, varOrigins, varRetShapes, passedToHoArr, changed);
+            let se = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, e, varOrigins, varRetShapes, passedToHoArr, changed);
             SumEffect {
                 seAlwaysCons: se.seAlwaysCons,
                 seMaybeCons: se.seMaybeCons,
@@ -2485,8 +2770,8 @@ def analyzeSummaryTerm(
             }
         },
         TmBin(op, l, r) -> {
-            let sl = analyzeSummaryTerm(dc, fnName, l, varOrigins, varRetShapes, passedToHoArr, changed);
-            let sr = analyzeSummaryTerm(dc, fnName, r, varOrigins, varRetShapes, passedToHoArr, changed);
+            let sl = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, l, varOrigins, varRetShapes, passedToHoArr, changed);
+            let sr = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, r, varOrigins, varRetShapes, passedToHoArr, changed);
             let isSc = match op { OpAnd -> true, OpOr -> true, _ -> false };
             SumEffect {
                 seAlwaysCons: if (isSc) sl.seAlwaysCons else unionOrigins(sl.seAlwaysCons, sr.seAlwaysCons),
@@ -2499,7 +2784,7 @@ def analyzeSummaryTerm(
             }
         },
         TmGetTag(e) -> {
-            let se = analyzeSummaryTerm(dc, fnName, e, varOrigins, varRetShapes, passedToHoArr, changed);
+            let se = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, e, varOrigins, varRetShapes, passedToHoArr, changed);
             SumEffect {
                 seAlwaysCons: se.seAlwaysCons,
                 seMaybeCons: se.seMaybeCons,
@@ -2511,8 +2796,8 @@ def analyzeSummaryTerm(
             }
         },
         TmWhile(c, b) -> {
-            let sc = analyzeSummaryTerm(dc, fnName, c, varOrigins, varRetShapes, passedToHoArr, changed);
-            let sb = analyzeSummaryTerm(dc, fnName, b, varOrigins, varRetShapes, passedToHoArr, changed);
+            let sc = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, c, varOrigins, varRetShapes, passedToHoArr, changed);
+            let sb = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, b, varOrigins, varRetShapes, passedToHoArr, changed);
             SumEffect {
                 seAlwaysCons: sc.seAlwaysCons,
                 seMaybeCons: unionOrigins(sc.seMaybeCons, sb.seMaybeCons),
@@ -2524,25 +2809,25 @@ def analyzeSummaryTerm(
             }
         },
         TmIf(c, t, e) -> {
-            let sc = analyzeSummaryTerm(dc, fnName, c, varOrigins, varRetShapes, passedToHoArr, changed);
-            let st = analyzeSummaryTerm(dc, fnName, t, varOrigins, varRetShapes, passedToHoArr, changed);
-            let se = analyzeSummaryTerm(dc, fnName, e, varOrigins, varRetShapes, passedToHoArr, changed);
+            let sc = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, c, varOrigins, varRetShapes, passedToHoArr, changed);
+            let st = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, t, varOrigins, varRetShapes, passedToHoArr, changed);
+            let se = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, e, varOrigins, varRetShapes, passedToHoArr, changed);
             seqSumEffect(sc, branchSumEffect(dc, tmTy, st, se))
         },
         TmBlock(stmts) -> match stmts {
             Nil -> emptySumEffect(),
             Cons(first, rest) ->
-                foldl(rest, analyzeSummaryTerm(dc, fnName, first, varOrigins, varRetShapes, passedToHoArr, changed), (acc, st) ->
-                    seqSumEffect(acc, analyzeSummaryTerm(dc, fnName, st, varOrigins, varRetShapes, passedToHoArr, changed))
+                foldl(rest, analyzeSummaryTerm(dc, fnName, paramTys, fvTys, first, varOrigins, varRetShapes, passedToHoArr, changed), (acc, st) ->
+                    seqSumEffect(acc, analyzeSummaryTerm(dc, fnName, paramTys, fvTys, st, varOrigins, varRetShapes, passedToHoArr, changed))
                 ),
         },
         TmLet(vd, rhs, body) -> {
-            let sr = analyzeSummaryTerm(dc, fnName, rhs, varOrigins, varRetShapes, passedToHoArr, changed);
+            let sr = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, rhs, varOrigins, varRetShapes, passedToHoArr, changed);
             let prevOrig = mapGet(varOrigins, vd.vname);
             let prevSh = mapGet(varRetShapes, vd.vname);
             mapInsert(varOrigins, vd.vname, sr.seMaybeRet);
             mapInsert(varRetShapes, vd.vname, sr.seRetShape);
-            let sb = analyzeSummaryTerm(dc, fnName, body, varOrigins, varRetShapes, passedToHoArr, changed);
+            let sb = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, body, varOrigins, varRetShapes, passedToHoArr, changed);
             match prevOrig { Some(p) -> mapInsert(varOrigins, vd.vname, p), None -> { let _ = mapRemove(varOrigins, vd.vname); () } };
             match prevSh { Some(s) -> mapInsert(varRetShapes, vd.vname, s), None -> { let _ = mapRemove(varRetShapes, vd.vname); () } };
             seqSumEffect(sr, sb)
@@ -2558,10 +2843,16 @@ def analyzeSummaryTerm(
                 match mapGet(varOrigins, fv) {
                     Some(os) -> {
                         capOrig <- unionOrigins(@capOrig, os);
+                        let fvSh = unwrapOr(mapGet(varRetShapes, fv), match os { Nil -> RsNone, _ -> RsOrigin(os) });
                         let fvConsPaths = getOriginList(dc.dcFvMaybeConsumes, cls.clsEntry);
                         forEach(fvConsPaths, fo -> match fo {
-                            OrigFv(fi, subPath) if (fi == k) ->
-                                forEach(os, o -> maybeCapCons <- addUniqueOrigin(@maybeCapCons, appendPathToOrigin(o, subPath))),
+                            OrigFv(fi, subPath) if (fi == k) -> {
+                                let mapped = match subPath {
+                                    Nil -> os,
+                                    Cons(_, _) -> clampOriginsToTypes(dc, paramTys, fvTys, collectRetShapeOrigins(retShapeAtPath(fvSh, subPath))),
+                                };
+                                maybeCapCons <- unionOrigins(@maybeCapCons, mapped)
+                            },
                             _ -> (),
                         })
                     },
@@ -2577,7 +2868,7 @@ def analyzeSummaryTerm(
             let prevSh = mapGet(varRetShapes, vd.vname);
             mapInsert(varOrigins, vd.vname, @capOrig);
             mapInsert(varRetShapes, vd.vname, RsNone);
-            let sc = analyzeSummaryTerm(dc, fnName, cont, varOrigins, varRetShapes, passedToHoArr, changed);
+            let sc = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, cont, varOrigins, varRetShapes, passedToHoArr, changed);
             match prevOrig { Some(p) -> mapInsert(varOrigins, vd.vname, p), None -> { let _ = mapRemove(varOrigins, vd.vname); () } };
             match prevSh { Some(s) -> mapInsert(varRetShapes, vd.vname, s), None -> { let _ = mapRemove(varRetShapes, vd.vname); () } };
             SumEffect {
@@ -2596,7 +2887,7 @@ def analyzeSummaryTerm(
             let heapC = cell Nil;
             let alwR = cell Nil;
             let mayR = cell Nil;
-            let argEffects = listMap(args, a -> analyzeSummaryTerm(dc, fnName, a, varOrigins, varRetShapes, passedToHoArr, changed));
+            let argEffects = listMap(args, a -> analyzeSummaryTerm(dc, fnName, paramTys, fvTys, a, varOrigins, varRetShapes, passedToHoArr, changed));
             let argShapes = listMap(argEffects, e -> e.seRetShape);
             let calleeAlwC = getOriginList(dc.dcParamAlwaysConsumes, callee.vname);
             let calleeMayC = getOriginList(dc.dcParamMaybeConsumes, callee.vname);
@@ -2617,31 +2908,31 @@ def analyzeSummaryTerm(
                 } else {
                     forEach(calleeAlwC, co -> match co {
                         OrigParam(pi, subPath) if (pi == k) -> {
-                            forEach(ae.seAlwaysRet, ao -> alwC <- addUniqueOrigin(@alwC, appendPathToOrigin(ao, subPath)));
-                            forEach(ae.seMaybeRet, ao -> mayC <- addUniqueOrigin(@mayC, appendPathToOrigin(ao, subPath)))
+                            alwC <- unionOrigins(@alwC, clampOriginsToTypes(dc, paramTys, fvTys, argOriginsAtSubpath(ae, subPath, true)));
+                            mayC <- unionOrigins(@mayC, clampOriginsToTypes(dc, paramTys, fvTys, argOriginsAtSubpath(ae, subPath, false)))
                         },
                         _ -> (),
                     });
                     forEach(calleeMayC, co -> match co {
                         OrigParam(pi, subPath) if (pi == k) ->
-                            forEach(ae.seMaybeRet, ao -> mayC <- addUniqueOrigin(@mayC, appendPathToOrigin(ao, subPath))),
+                            mayC <- unionOrigins(@mayC, clampOriginsToTypes(dc, paramTys, fvTys, argOriginsAtSubpath(ae, subPath, false))),
                         _ -> (),
                     });
                     forEach(calleeHeapC, co -> match co {
                         OrigParam(pi, subPath) if (pi == k) ->
-                            forEach(ae.seMaybeRet, ao -> heapC <- addUniqueOrigin(@heapC, appendPathToOrigin(ao, subPath))),
+                            heapC <- unionOrigins(@heapC, clampOriginsToTypes(dc, paramTys, fvTys, argOriginsAtSubpath(ae, subPath, false))),
                         _ -> (),
                     });
                     forEach(calleeAlwR, co -> match co {
                         OrigParam(pi, subPath) if (pi == k) -> {
-                            forEach(ae.seAlwaysRet, ao -> alwR <- addUniqueOrigin(@alwR, appendPathToOrigin(ao, subPath)));
-                            forEach(ae.seMaybeRet, ao -> mayR <- addUniqueOrigin(@mayR, appendPathToOrigin(ao, subPath)))
+                            alwR <- unionOrigins(@alwR, clampOriginsToTypes(dc, paramTys, fvTys, argOriginsAtSubpath(ae, subPath, true)));
+                            mayR <- unionOrigins(@mayR, clampOriginsToTypes(dc, paramTys, fvTys, argOriginsAtSubpath(ae, subPath, false)))
                         },
                         _ -> (),
                     });
                     forEach(calleeMayR, co -> match co {
                         OrigParam(pi, subPath) if (pi == k) ->
-                            forEach(ae.seMaybeRet, ao -> mayR <- addUniqueOrigin(@mayR, appendPathToOrigin(ao, subPath))),
+                            mayR <- unionOrigins(@mayR, clampOriginsToTypes(dc, paramTys, fvTys, argOriginsAtSubpath(ae, subPath, false))),
                         _ -> (),
                     });
                     if (isParamPassedToHoCls(dc, callee.vname, k)) {
@@ -2659,7 +2950,7 @@ def analyzeSummaryTerm(
                 else if (!mapContains(dc.dcFns, callee.vname)) RsFresh
                 else if (retFromHo) RsMixed(@mayR)
                 else match mapGet(dc.dcRetShape, callee.vname) {
-                    Some(calleeRsh) -> substRetShapeWithArgs(dc, tmTy, calleeRsh, argShapes),
+                    Some(calleeRsh) -> clampRetShapeOrigins(dc, paramTys, fvTys, substRetShapeWithArgs(dc, tmTy, calleeRsh, argShapes)),
                     None -> RsBot,
                 };
             SumEffect {
@@ -2673,14 +2964,14 @@ def analyzeSummaryTerm(
             }
         },
         TmApplyCls(clsTm, args) -> {
-            let sc = analyzeSummaryTerm(dc, fnName, clsTm, varOrigins, varRetShapes, passedToHoArr, changed);
+            let sc = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, clsTm, varOrigins, varRetShapes, passedToHoArr, changed);
             let alwC = cell sc.seAlwaysCons;
             let mayC = cell sc.seMaybeCons;
             let heapC = cell sc.seHeapEsc;
             let clsIsDropHo = isDirectDropClosureType(dc, schemeBody(clsTm.tscm));
             let argEffectsRev: Cell (List SumEffect) = cell Nil;
             forEach(args, a -> {
-                let ae = analyzeSummaryTerm(dc, fnName, a, varOrigins, varRetShapes, passedToHoArr, changed);
+                let ae = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, a, varOrigins, varRetShapes, passedToHoArr, changed);
                 argEffectsRev <- Cons(ae, @argEffectsRev);
                 alwC <- unionOrigins(@alwC, ae.seAlwaysCons);
                 mayC <- unionOrigins(@mayC, ae.seMaybeCons);
@@ -2695,7 +2986,7 @@ def analyzeSummaryTerm(
             let argEffects = listRev(@argEffectsRev);
             let retFromHo = clsIsDropHo && typeNeedsDrop(dc, tmTy);
             let mayR =
-                if (!typeNeedsDrop(dc, tmTy)) Nil
+                if (!typeNeedsDrop(dc, tmTy) && !typeMayContainClosure(dc, tmTy)) Nil
                 else foldl(argEffects, sc.seMaybeRet, (acc, ae) -> unionOrigins(acc, ae.seMaybeRet));
             let rsh =
                 if (!typeNeedsDrop(dc, tmTy)) RsNone
@@ -2711,7 +3002,7 @@ def analyzeSummaryTerm(
             }
         },
         TmMatch(sc, arms) -> {
-            let ssc = analyzeSummaryTerm(dc, fnName, sc, varOrigins, varRetShapes, passedToHoArr, changed);
+            let ssc = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, sc, varOrigins, varRetShapes, passedToHoArr, changed);
             let scTy = schemeBody(sc.tscm);
             let armEffects = listMap(arms, (a: CoreArm) -> {
                 let pvs = patBoundNames(a.caPat, Nil);
@@ -2722,12 +3013,12 @@ def analyzeSummaryTerm(
                     let _ = mapRemove(varRetShapes, pv);
                     ()
                 });
-                bindPatSummaryOrigins(dc, a.caPat, scTy, ssc.seRetShape, ssc.seMaybeRet, varOrigins, varRetShapes);
+                bindPatSummaryOrigins(dc, paramTys, fvTys, a.caPat, scTy, ssc.seRetShape, ssc.seMaybeRet, varOrigins, varRetShapes);
                 let sg = match a.caGuard {
-                    Some(g) -> analyzeSummaryTerm(dc, fnName, g, varOrigins, varRetShapes, passedToHoArr, changed),
+                    Some(g) -> analyzeSummaryTerm(dc, fnName, paramTys, fvTys, g, varOrigins, varRetShapes, passedToHoArr, changed),
                     None -> emptySumEffect(),
                 };
-                let sb = analyzeSummaryTerm(dc, fnName, a.caBody, varOrigins, varRetShapes, passedToHoArr, changed);
+                let sb = analyzeSummaryTerm(dc, fnName, paramTys, fvTys, a.caBody, varOrigins, varRetShapes, passedToHoArr, changed);
                 forEach(savedO, ((pv, prev)) -> match prev {
                     Some(p) -> mapInsert(varOrigins, pv, p),
                     None -> { let _ = mapRemove(varOrigins, pv); () },
@@ -2748,6 +3039,9 @@ def analyzeSummaryTerm(
 }
 
 def updateOriginMap(
+    dc: DropCtx,
+    paramTys: MutArray Type,
+    fvTys: MutArray Type,
     m: Map String (List OriginPath),
     fnm: String,
     incoming: List OriginPath,
@@ -2755,7 +3049,8 @@ def updateOriginMap(
     onlyFvs: Bool,
     changed: Cell Bool
 ): Void = {
-    let filtered = listFilter(incoming, o -> match o {
+    let clamped = clampOriginsToTypes(dc, paramTys, fvTys, incoming);
+    let filtered = listFilter(clamped, o -> match o {
         OrigParam(_, _) -> !onlyFvs,
         OrigFv(_, _) -> !onlyParams,
     });
@@ -2866,39 +3161,48 @@ def computeParamEscapeSummary(dc: DropCtx, fnNames: List String): Void = {
                     let changed = cell false;
                     let varOrigins: Map String (List OriginPath) = mapNew();
                     let varRetShapes: Map String RetShape = mapNew();
+                    let paramTys = typeListToArray(listMap(fd.fnParams, (p: VarDecl) -> schemeBody(p.vscm)));
+                    let fvTys = typeListToArray(listMap(fd.fnFvs, (fv: VarDecl) -> schemeBody(fv.vscm)));
                     let pi = cell 0;
                     forEach(fd.fnParams, (p: VarDecl) -> {
                         let k = @pi;
                         pi <- k + 1;
-                        let o = OrigParam(k, Nil);
-                        mapInsert(varOrigins, p.vname, [o]);
-                        if (typeNeedsDrop(dc, schemeBody(p.vscm))) {
+                        let pTy = schemeBody(p.vscm);
+                        if (typeNeedsDrop(dc, pTy)) {
+                            let o = OrigParam(k, Nil);
+                            mapInsert(varOrigins, p.vname, [o]);
                             mapInsert(varRetShapes, p.vname, RsOrigin([o]))
+                        } else if (typeMayContainClosure(dc, pTy)) {
+                            mapInsert(varOrigins, p.vname, [OrigParam(k, Nil)])
                         }
                     });
                     let fi = cell 0;
                     forEach(fd.fnFvs, (fv: VarDecl) -> {
                         let k = @fi;
                         fi <- k + 1;
-                        let o = OrigFv(k, Nil);
-                        mapInsert(varOrigins, fv.vname, [o]);
-                        if (typeNeedsDrop(dc, schemeBody(fv.vscm))) {
+                        let fvTy = schemeBody(fv.vscm);
+                        if (typeNeedsDrop(dc, fvTy)) {
+                            let o = OrigFv(k, Nil);
+                            mapInsert(varOrigins, fv.vname, [o]);
                             mapInsert(varRetShapes, fv.vname, RsOrigin([o]))
+                        } else if (typeMayContainClosure(dc, fvTy)) {
+                            mapInsert(varOrigins, fv.vname, [OrigFv(k, Nil)])
                         }
                     });
                     let passedHoArr = unwrapOr(mapGet(dc.dcParamPassedToHoCls, fnm), arrayNew(0, false));
-                    let se = analyzeSummaryTerm(dc, fnm, fd.fnBody, varOrigins, varRetShapes, passedHoArr, changed);
-                    updateOriginMap(dc.dcParamAlwaysConsumes, fnm, se.seAlwaysCons, true, false, changed);
-                    updateOriginMap(dc.dcParamMaybeConsumes, fnm, se.seMaybeCons, true, false, changed);
-                    updateOriginMap(dc.dcFvMaybeConsumes, fnm, se.seMaybeCons, false, true, changed);
-                    updateOriginMap(dc.dcFvMaybeReturns, fnm, se.seMaybeRet, false, true, changed);
-                    updateOriginMap(dc.dcParamEscapesHeap, fnm, se.seHeapEsc, true, false, changed);
-                    updateOriginMap(dc.dcParamAlwaysReturns, fnm, se.seAlwaysRet, true, false, changed);
-                    updateOriginMap(dc.dcParamMaybeReturns, fnm, se.seMaybeRet, true, false, changed);
+                    let se = analyzeSummaryTerm(dc, fnm, paramTys, fvTys, fd.fnBody, varOrigins, varRetShapes, passedHoArr, changed);
+                    updateOriginMap(dc, paramTys, fvTys, dc.dcParamAlwaysConsumes, fnm, se.seAlwaysCons, true, false, changed);
+                    updateOriginMap(dc, paramTys, fvTys, dc.dcParamMaybeConsumes, fnm, se.seMaybeCons, true, false, changed);
+                    updateOriginMap(dc, paramTys, fvTys, dc.dcFvMaybeConsumes, fnm, se.seMaybeCons, false, true, changed);
+                    updateOriginMap(dc, paramTys, fvTys, dc.dcFvMaybeReturns, fnm, se.seMaybeRet, false, true, changed);
+                    updateOriginMap(dc, paramTys, fvTys, dc.dcParamEscapesHeap, fnm, se.seHeapEsc, true, false, changed);
+                    updateOriginMap(dc, paramTys, fvTys, dc.dcParamAlwaysReturns, fnm, se.seAlwaysRet, true, false, changed);
+                    updateOriginMap(dc, paramTys, fvTys, dc.dcParamMaybeReturns, fnm, se.seMaybeRet, true, false, changed);
                     let retTy = match schemeBody(fd.fnScm) { TyArr(_, _, r) -> r, other -> other };
                     let prevRshOpt = mapGet(dc.dcRetShape, fnm);
                     let prevRsh = unwrapOr(prevRshOpt, RsBot);
-                    let newRsh = joinRetShape(dc, retTy, prevRsh, se.seRetShape);
+                    let clampedSeRsh = clampRetShapeOrigins(dc, paramTys, fvTys, se.seRetShape);
+                    let newRsh = joinRetShape(dc, retTy, prevRsh, clampedSeRsh);
                     let rshChanged = match prevRshOpt {
                         None -> true,
                         Some(p) -> !retShapeEq(p, newRsh),
@@ -5018,7 +5322,7 @@ def elaborateApplyDir(
                                     )
                                 },
                                 None -> {
-                                    let aElab = elaborateNonTrackedCallArg(
+                                    let (aElab, _) = elaborateNonTrackedCallArg(
                                         dc, sp, callee.vname, k, a, aTy, mk, true, true, owned, ownedNames, liveAfter, preBindsRev, postDropsRev, inGlueFn
                                     );
                                     elabArgsRev <- Cons(aElab, @elabArgsRev)
@@ -5124,24 +5428,12 @@ def elaborateApplyDir(
                         let restLiveFn = (nm: String) ->
                             foldl(rest, Nil, (acc, r) -> unionPathLists(acc, collectLivePathsForVar(dc, nm, r)));
                         withExtraLivePaths(ownedNames, liveAfter, restLiveFn, () -> {
-                            // Record arg ownership state BEFORE disarming, in case `callee` returns this arg into `initTarget`!
-                            let argOsForRet =
-                                if (!typeNeedsDrop(dc, aTy)) OwnNone
-                                else match fieldProjectionPath(dc, a) {
-                                    Some((rv, rp)) -> match mapGet(owned, rv) {
-                                        Some(ov) ->
-                                            if (isVarPathLive(liveAfter, rv, rp)) OwnNone
-                                            else ownStateAtPath(ov.ovState, rp),
-                                        None -> OwnNone,
-                                    },
-                                    None -> OwnWhole(None),
-                                };
-                            argOwnStatesRev <- Cons(argOsForRet, @argOwnStatesRev);
                             // When `hasRetTgt` is true, `emitTransferOwnStateToTarget` below copies & disarms
-                            // returned arg flags atomically AFTER the call — do NOT prematurely disarm them here!
-                            let aElab = elaborateNonTrackedCallArg(
+                            // returned arg flags atomically AFTER the call — do NOT prematurely disarm named locals here!
+                            let (aElab, argOsForRet) = elaborateNonTrackedCallArg(
                                 dc, sp, callee.vname, k, a, aTy, mk, !hasRetTgt, anyDropArg, owned, ownedNames, liveAfter, preBindsRev, postDropsRev, inGlueFn
                             );
+                            argOwnStatesRev <- Cons(argOsForRet, @argOwnStatesRev);
                             elabArgsRev <- Cons(aElab, @elabArgsRev)
                         })
                     },
@@ -5188,7 +5480,7 @@ def elaborateNonTrackedCallArg(
     preBindsRev: Cell (List (VarDecl, TaggedTerm)),
     postDropsRev: Cell (List TaggedTerm),
     inGlueFn: Bool
-): TaggedTerm = {
+): (TaggedTerm, OwnState) = {
     let directCons = isDirectDropCallee(dc, calleeName) || isEscapingBuiltinCallArg(calleeName, argIdx);
     let alwCons = directCons || isParamPathAlwaysConsumed(dc, calleeName, argIdx, Nil);
     let alwRet = moveKindIsMove(parentMk) && isParamPathAlwaysReturns(dc, calleeName, argIdx, Nil);
@@ -5200,15 +5492,21 @@ def elaborateNonTrackedCallArg(
             || (moveKindIsMove(parentMk) && isParamAnyReturns(dc, calleeName, argIdx))
             || (!mapContains(dc.dcFns, calleeName) && !isDirectDropCallee(dc, calleeName));
         let e = elaborateTerm(dc, argTm, if (argEsc) MvHard else MvBorrow, owned, ownedNames, liveAfter, OtNone, OtNone, inGlueFn);
-        if (!hoistNonDrop || isTrivialDropTerm(e)) e
-        else {
-            let nm = ".arg_v_" + intToStr(dcFreshId(dc));
-            preBindsRev <- Cons((VarDecl { vname: nm, vscm: ScmMono(argTy) }, e), @preBindsRev);
-            TaggedTerm { tspan: sp, tscm: ScmMono(argTy), tnode: TmVar(nm) }
-        }
+        let resTm =
+            if (!hoistNonDrop || isTrivialDropTerm(e)) e
+            else {
+                let nm = ".arg_v_" + intToStr(dcFreshId(dc));
+                preBindsRev <- Cons((VarDecl { vname: nm, vscm: ScmMono(argTy) }, e), @preBindsRev);
+                TaggedTerm { tspan: sp, tscm: ScmMono(argTy), tnode: TmVar(nm) }
+            };
+        (resTm, OwnNone)
     } else match fieldProjectionPath(dc, argTm) {
         Some((rv, rp)) -> {
             let aLive = isVarPathLive(liveAfter, rv, rp);
+            let argOsForRet = match mapGet(owned, rv) {
+                Some(ov) -> if (aLive) OwnNone else ownStateAtPath(ov.ovState, rp),
+                None -> OwnNone,
+            };
             // Disarm consumed or returned subpaths of `rv`!
             forEach(mapGet(owned, rv), (ov: OwnedVar) -> {
                 if (alwCons) {
@@ -5251,14 +5549,15 @@ def elaborateNonTrackedCallArg(
                 }
             });
             let _ = alwRet;
-            let _ = aLive;
             let e = elaborateTerm(dc, argTm, MvBorrow, owned, ownedNames, liveAfter, OtNone, OtNone, inGlueFn);
-            if (isTrivialDropTerm(e)) e
-            else {
-                let nm = ".arg_p_" + intToStr(dcFreshId(dc));
-                preBindsRev <- Cons((VarDecl { vname: nm, vscm: ScmMono(argTy) }, e), @preBindsRev);
-                TaggedTerm { tspan: sp, tscm: ScmMono(argTy), tnode: TmVar(nm) }
-            }
+            let resTm =
+                if (isTrivialDropTerm(e)) e
+                else {
+                    let nm = ".arg_p_" + intToStr(dcFreshId(dc));
+                    preBindsRev <- Cons((VarDecl { vname: nm, vscm: ScmMono(argTy) }, e), @preBindsRev);
+                    TaggedTerm { tspan: sp, tscm: ScmMono(argTy), tnode: TmVar(nm) }
+                };
+            (resTm, argOsForRet)
         },
         None -> {
             // Temporary Drop-bearing argument: evaluate into a named temp and drop after call unless consumed/returned!
@@ -5267,7 +5566,7 @@ def elaborateNonTrackedCallArg(
                 let e = elaborateTerm(dc, argTm, MvSoft, owned, ownedNames, liveAfter, OtNone, OtNone, inGlueFn);
                 let nm = ".arg_tb_" + intToStr(dcFreshId(dc));
                 preBindsRev <- Cons((VarDecl { vname: nm, vscm: ScmMono(argTy) }, e), @preBindsRev);
-                TaggedTerm { tspan: sp, tscm: ScmMono(argTy), tnode: TmVar(nm) }
+                (TaggedTerm { tspan: sp, tscm: ScmMono(argTy), tnode: TmVar(nm) }, OwnNone)
             } else {
                 let (tmpOs, tmpTgt, tmpFlagsRev) = materializeShape(dc, sp, sh);
                 forEach(listRev(tmpFlagsRev), b -> preBindsRev <- Cons(b, @preBindsRev));
@@ -5279,13 +5578,13 @@ def elaborateNonTrackedCallArg(
                     let remOs = cell tmpOs;
                     forEach(getOriginList(dc.dcParamAlwaysConsumes, calleeName), o -> match o {
                         OrigParam(pi, subP) if (pi == argIdx) ->
-                            remOs <- setOwnStateAtPath(@remOs, subP, OwnNone),
+                            remOs <- setOwnStateAtPath(dc, argTy, @remOs, subP, OwnNone),
                         _ -> (),
                     });
-                    if (disarmRetArgs && moveKindIsMove(parentMk)) {
+                    if (moveKindIsMove(parentMk)) {
                         forEach(getOriginList(dc.dcParamAlwaysReturns, calleeName), o -> match o {
                             OrigParam(pi, subP) if (pi == argIdx) ->
-                                remOs <- setOwnStateAtPath(@remOs, subP, OwnNone),
+                                remOs <- setOwnStateAtPath(dc, argTy, @remOs, subP, OwnNone),
                             _ -> (),
                         })
                     };
@@ -5293,7 +5592,7 @@ def elaborateNonTrackedCallArg(
                         postDropsRev <- Cons(emitDropForOwnState(dc, sp, nm, argTy, @remOs), @postDropsRev)
                     }
                 };
-                TaggedTerm { tspan: sp, tscm: ScmMono(argTy), tnode: TmVar(nm) }
+                (TaggedTerm { tspan: sp, tscm: ScmMono(argTy), tnode: TmVar(nm) }, tmpOs)
             }
         },
     }
@@ -6420,6 +6719,7 @@ pub def elaborateDropsInProgram(
                 dcOrigFns: origFns,
                 dcNewFnNamesRev: cell Nil,
                 dcNeedsDropCache: mapNew(),
+                dcMayContainClosureCache: mapNew(),
                 dcFiniteTypeCache: mapNew(),
                 dcGlueByMangled: mapNew(),
                 dcDropImplSet: dropImplSet,
