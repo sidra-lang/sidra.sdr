@@ -1197,4 +1197,222 @@ assert pst_w.returncode == 1 and pst_c.returncode == 1 and first_err(pst_w.stder
 assert "Ambiguous constraint" in first_err(pst_w.stderr), f"expected Ambiguous constraint, got: {pst_w.stderr}"
 PYEOF
 
-echo "PASS [build_cache_codegen_opt]: dev_cgu_cache (test & -g), wasm-gc/js caching & artifact verification, pkgName rename, unique-instance & transitive-prereq & solver-query HKT bpkg invalidation, canonical callback trampolines, scoped cguPreCache, and multi-CGU safepoints/availExt/inbounds/lifetime/TLAB/x86-64 features verified"
+# ==============================================================================
+# 9. Astra R4 P2: Per-Component Deferred Top-Level Constraint Attribution
+#    (Entry forward-ref deferred queries never leak into `$builtin` or upstream
+#    `bpkg`s, while genuine upstream deferred queries still invalidate only
+#    their owning package + dependents and match cold diagnostics)
+# ==============================================================================
+DEF_ROOT="$TMP_DIR/deferred_origin"
+mkdir -p "$DEF_ROOT"
+
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$DEF_ROOT" "$EXE_EXT" << 'PYEOF'
+import os, re, shutil, subprocess, sys
+from pathlib import Path
+
+sidra, rt, root_str, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+root = Path(root_str)
+has_node = shutil.which("node") is not None
+
+def mk_pkg(base, name, deps, src=None, is_entry=False):
+    p = base / name
+    (p / "src").mkdir(parents=True, exist_ok=True)
+    toml = (
+        f'name = "{name}"\nversion = "0.1.0"\n'
+        + ('entry = "src/main.sdr"\n' if is_entry else "")
+        + "[deps]\n"
+        + "".join(f'{d} = {{ path = "../{d}" }}\n' for d in deps)
+    )
+    (p / "sidra.toml").write_text(toml, encoding="utf-8")
+    if src is not None:
+        (p / "src" / "lib.sdr").write_text(src + "\n", encoding="utf-8")
+    return p
+
+def run_out(tgt, out_path, cwd):
+    if tgt == "native":
+        p = subprocess.run([str(out_path)], cwd=cwd, text=True, capture_output=True)
+        assert p.returncode == 0, f"native run failed: {p.stderr}"
+        return p.stdout.strip()
+    if not has_node:
+        return None
+    js_path = out_path if tgt == "js" else out_path.with_suffix(".mjs")
+    p = subprocess.run(["node", str(js_path)], cwd=cwd, text=True, capture_output=True)
+    assert p.returncode == 0, f"node run failed ({tgt}): {p.stderr}"
+    return p.stdout.strip()
+
+def first_err(stderr_s):
+    for ln in stderr_s.splitlines():
+        if "error[" in ln or "error:" in ln:
+            return ln.strip()
+    return stderr_s.strip()
+
+def pkg_stats(stderr_s):
+    m = re.search(r"build_pkg_hit=(\d+)\s+build_pkg_miss=(\d+)", stderr_s)
+    assert m, f"missing build_pkg stats in stderr:\n{stderr_s}"
+    return (int(m.group(1)), int(m.group(2)))
+
+# --- (A) Exact Round 4 regression: entry forward-ref `Gate Token` must NOT leak into 6 upstream bpkgs ---
+r4_dir = root / "entry_deferred"
+mk_pkg(r4_dir, "up", [], "pub def run(): Int = 11")
+mk_pkg(r4_dir, "left", ["up"], "use up.lib.run\npub def left(): Int = run()")
+mk_pkg(r4_dir, "right", ["up"], "use up.lib.run\npub def right(): Int = run()")
+mk_pkg(r4_dir, "joiner", ["left", "right"], "use left.lib.left\nuse right.lib.right\npub def join(): Int = left() + right()")
+mk_pkg(r4_dir, "side", [], "pub def side(): Int = 1")
+r4_app = mk_pkg(r4_dir, "app", ["joiner", "side"], is_entry=True)
+
+r4_prefix = """use std.str.intToStr
+use joiner.lib.join
+use side.lib.side
+pub concept Gate a { def allow(x: a): Bool }
+pub data Token { Ready }
+instance Gate Token { def allow(_) = true }
+"""
+r4_first = "def first() = allow(later())\n"
+r4_later = "def later() = Ready\n"
+r4_end = 'def main(): Void = printLn(if (first()) intToStr(join() + side()) else "bad")\n'
+
+for layout, order in [
+    ("forward", r4_first + r4_later),
+    ("ordered", r4_later + r4_first),
+    ("typed", r4_first + r4_later.replace("later()", "later(): Token")),
+]:
+    for tgt in ["native", "js", "wasm-gc"]:
+        ext = exe_ext if tgt == "native" else (".mjs" if tgt == "js" else ".wasm")
+        for jobs in ["1", "6"]:
+            cdir = root / f"c_r4_{layout}_{tgt}_{jobs}"
+            outp = r4_app / f"o_{layout}_{tgt}_{jobs}{ext}"
+            env = os.environ.copy()
+            env["SIDRA_CACHE_DIR"] = str(cdir)
+            env["SIDRA_CACHE_STATS"] = "1"
+            env["SIDRA_JOBS"] = jobs
+            cmd = [sidra, "build", "--release", "--runtime", rt, "--target", tgt, "-o", str(outp)]
+            original = r4_prefix + order + r4_end
+            for stage, src, expect in [
+                ("seed", original, (0, 6)),
+                ("hit", original, (6, 0)),
+                ("edit", original.replace("{ Ready }", "{ Ready, Spare }"), (6, 0)),
+                ("back", original, (6, 0)),
+            ]:
+                (r4_app / "src" / "main.sdr").write_text(src, encoding="utf-8")
+                outp.unlink(missing_ok=True)
+                p = subprocess.run(cmd, cwd=r4_app, env=env, text=True, capture_output=True)
+                assert p.returncode == 0, f"[r4/{layout}/{tgt}/j={jobs}/{stage}] failed:\n{p.stderr}"
+                got = run_out(tgt, outp, r4_app)
+                assert got is None or got == "23", f"[r4/{layout}/{tgt}/j={jobs}/{stage}] expected 23, got {got!r}"
+                st = pkg_stats(p.stderr)
+                assert st == expect, f"[r4/{layout}/{tgt}/j={jobs}/{stage}] expected {expect}, got {st}:\n{p.stderr}"
+            bpkgs = list(cdir.glob("**/bpkg_*.sdrbuild"))
+            leaked = [str(bp) for bp in bpkgs if b"Gate" in bp.read_bytes() or b"Token" in bp.read_bytes()]
+            assert len(bpkgs) == 6 and not leaked, f"[r4/{layout}/{tgt}/j={jobs}] leaked Gate/Token into bpkg: {leaked}"
+
+# --- (B) Soundness + isolation: genuine upstream deferred constraint MUST still record & propagate ---
+up_dir = root / "upstream_deferred"
+mk_pkg(
+    up_dir,
+    "up",
+    [],
+    """pub concept UpGate a { def uallow(x: a): Bool }
+pub data UpToken { UReady }
+pub def ufirst(): Bool = uallow(ulater())
+pub def ulater(): UpToken = UReady
+pub def run(): Int = if (ufirst()) 11 else 0""",
+)
+mk_pkg(up_dir, "left", ["up"], "use up.lib.run\npub def left(): Int = run()")
+mk_pkg(up_dir, "right", ["up"], "use up.lib.run\npub def right(): Int = run()")
+mk_pkg(up_dir, "joiner", ["left", "right"], "use left.lib.left\nuse right.lib.right\npub def join(): Int = left() + right()")
+mk_pkg(up_dir, "side", [], "pub def side(): Int = 1")
+up_app = mk_pkg(up_dir, "app", ["up", "joiner", "side"], is_entry=True)
+
+up_app_base = """use std.str.intToStr
+use up.lib.{UpGate, UpToken}
+use joiner.lib.join
+use side.lib.side
+pub concept AppGate a { def aallow(x: a): Bool }
+pub data AppToken { AReady }
+instance AppGate AppToken { def aallow(_) = true }
+def afirst() = aallow(alater())
+def alater() = AReady
+def main(): Void = printLn(if (afirst()) intToStr(join() + side()) else "bad")
+"""
+up_inst = "instance UpGate UpToken { def uallow(_) = true }\n"
+up_prereq_inst = """pub concept SubGate a { def subOk(x: a): Bool }
+instance (SubGate a) => UpGate a { def uallow(x) = subOk(x) }
+"""
+up_sub_inst = "instance SubGate UpToken { def subOk(_) = true }\n"
+
+for tgt in ["native", "js", "wasm-gc"]:
+    ext = exe_ext if tgt == "native" else (".mjs" if tgt == "js" else ".wasm")
+    for jobs in ["1", "6"]:
+        cdir = root / f"c_updef_{tgt}_{jobs}"
+        outp = up_app / f"o_updef_{tgt}_{jobs}{ext}"
+        env = os.environ.copy()
+        env["SIDRA_CACHE_DIR"] = str(cdir)
+        env["SIDRA_CACHE_STATS"] = "1"
+        env["SIDRA_JOBS"] = jobs
+        cmd = [sidra, "build", "--release", "--runtime", rt, "--target", tgt, "-o", str(outp)]
+
+        # 1. Seed & hit
+        (up_app / "src" / "main.sdr").write_text(up_app_base + up_inst, encoding="utf-8")
+        outp.unlink(missing_ok=True)
+        p0 = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
+        assert p0.returncode == 0 and pkg_stats(p0.stderr) == (0, 6), p0.stderr
+        got0 = run_out(tgt, outp, up_app)
+        assert got0 is None or got0 == "23", got0
+
+        outp.unlink(missing_ok=True)
+        p1 = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
+        assert p1.returncode == 0 and pkg_stats(p1.stderr) == (6, 0), p1.stderr
+
+        # 2. Edit unrelated entry AppToken -> all 6 upstream bpkgs stay HIT!
+        (up_app / "src" / "main.sdr").write_text(
+            up_app_base.replace("{ AReady }", "{ AReady, ASpare }") + up_inst, encoding="utf-8"
+        )
+        outp.unlink(missing_ok=True)
+        p_unrel = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
+        assert p_unrel.returncode == 0 and pkg_stats(p_unrel.stderr) == (6, 0), (
+            f"[updef/{tgt}/j={jobs}] unrelated AppToken edit must stay 6/0:\n{p_unrel.stderr}"
+        )
+
+        # 3. Delete `instance UpGate UpToken` -> `up` + dependents miss (2/4), warm == cold error!
+        (up_app / "src" / "main.sdr").write_text(up_app_base, encoding="utf-8")
+        outp.unlink(missing_ok=True)
+        p_rm_w = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
+        outp.unlink(missing_ok=True)
+        p_rm_c = subprocess.run(cmd + ["--no-cache"], cwd=up_app, env=env, text=True, capture_output=True)
+        assert p_rm_w.returncode != 0 and p_rm_c.returncode != 0, (
+            f"[updef/{tgt}/j={jobs}] removing UpGate UpToken must fail warm!\nwarm={p_rm_w.stderr}\ncold={p_rm_c.stderr}"
+        )
+        assert pkg_stats(p_rm_w.stderr) == (2, 4), (
+            f"[updef/{tgt}/j={jobs}] expected $builtin+side hit (2,4):\n{p_rm_w.stderr}"
+        )
+        assert "No instance of 'up.lib.UpGate' for (up.lib.UpToken)" in first_err(p_rm_w.stderr)
+        assert first_err(p_rm_w.stderr) == first_err(p_rm_c.stderr), (
+            f"[updef/{tgt}/j={jobs}] diag mismatch:\nwarm={p_rm_w.stderr}\ncold={p_rm_c.stderr}"
+        )
+
+        # 4. Restore `instance UpGate UpToken` -> 6/0 hit again!
+        (up_app / "src" / "main.sdr").write_text(up_app_base + up_inst, encoding="utf-8")
+        outp.unlink(missing_ok=True)
+        p_rest = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
+        assert p_rest.returncode == 0 and pkg_stats(p_rest.stderr) == (6, 0), p_rest.stderr
+
+        # 5. Switch to prerequisite-bearing `instance (SubGate a) => UpGate a`, then remove `SubGate UpToken`
+        (up_app / "src" / "main.sdr").write_text(up_app_base + up_prereq_inst + up_sub_inst, encoding="utf-8")
+        outp.unlink(missing_ok=True)
+        p_pre = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
+        assert p_pre.returncode == 0 and pkg_stats(p_pre.stderr) == (2, 4), p_pre.stderr
+
+        (up_app / "src" / "main.sdr").write_text(up_app_base + up_prereq_inst, encoding="utf-8")
+        outp.unlink(missing_ok=True)
+        p_sub_w = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
+        outp.unlink(missing_ok=True)
+        p_sub_c = subprocess.run(cmd + ["--no-cache"], cwd=up_app, env=env, text=True, capture_output=True)
+        assert p_sub_w.returncode != 0 and p_sub_c.returncode != 0, (
+            f"[updef/{tgt}/j={jobs}] removing SubGate UpToken must fail warm!\nwarm={p_sub_w.stderr}\ncold={p_sub_c.stderr}"
+        )
+        assert pkg_stats(p_sub_w.stderr) == (2, 4), p_sub_w.stderr
+        assert "No instance of 'SubGate' for (up.lib.UpToken)" in first_err(p_sub_w.stderr)
+        assert first_err(p_sub_w.stderr) == first_err(p_sub_c.stderr)
+PYEOF
+
+echo "PASS [build_cache_codegen_opt]: dev_cgu_cache (test & -g), wasm-gc/js caching & artifact verification, pkgName rename, unique-instance & transitive-prereq & solver-query HKT & deferred-origin bpkg invalidation, canonical callback trampolines, scoped cguPreCache, and multi-CGU safepoints/availExt/inbounds/lifetime/TLAB/x86-64 features verified"
