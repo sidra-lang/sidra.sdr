@@ -79,7 +79,7 @@ use core.pipeline.{lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompac
 use core.dump.{dumpCoreProgramSExpr, dumpCoreProgramSExprWithRoots}
 use builtins.{isFreestandingMode, setFreestandingMode}
 use core.refinement.collectVerifiedRetSummaries
-use codegen.ir.{optimizeNativeScopeRegions, setVerifiedSafeFns, setVerifiedRetSummaries, clearVerifiedSafeFns, setPortableSimd, setX64TargetFeatures, setCodegenLayoutOnly, validateFreestandingEmission, validateFreestandingCoreLayouts, resolveDbgCwd}
+use codegen.ir.{optimizeNativeScopeRegions, setVerifiedSafeFns, setVerifiedRetSummaries, clearVerifiedSafeFns, setPortableSimd, setLinkGcVerify, setX64TargetFeatures, setCodegenLayoutOnly, validateFreestandingEmission, validateFreestandingCoreLayouts, resolveDbgCwd}
 use codegen.{CguIr, emitProgramLlvmIrForTargetDebug, emitProgramLlvmIrCgusForTargetDebug, emitProgramLlvmIrCgusStreamCached, setExtraCallbackFns, clearExtraCallbackFns}
 use codegen.js.{emitProgramJs, emitProgramDts, collectRootPubFnNames}
 use codegen.wasmgc.{emitProgramWasmGc, writeWasmGcBinary, emitProgramWasmGcGlue, emitProgramWasmGcDts}
@@ -135,6 +135,8 @@ data CliOpts {
     optExports: List String,
     optNoMain: Bool,
     optFreestanding: Bool,
+    optStrip: Bool,
+    optGcVerify: Bool,
     optBootSym: Option String,
     optNoDts: Bool,
     optOutPath: Option String,
@@ -165,25 +167,43 @@ def gContractMode: Cell String = cell "erase"
 def gOptLevel: Cell String = cell "2"
 def gVerifiedOpt: Cell Bool = cell false
 def gCompileOnly: Cell Bool = cell false
+def gStrip: Cell Bool = cell false
+def gGcVerify: Cell Bool = cell false
+def gDebugMode: Cell Bool = cell false
 def gVerifySolver: Cell String = cell "z3"
 def gVerifyTimeoutMs: Cell Int = cell 5000
+
+def effectiveGcVerifyFlag(optGcVerify: Bool, optDebug: Bool, effOptLevel: String): Bool =
+    optGcVerify || optDebug || effOptLevel == "0"
+
+def effectiveStripFlag(tcStrip: Bool, cliStrip: Bool, optDebug: Bool): Bool =
+    (tcStrip || cliStrip) && !optDebug
+
+def updateLinkGcVerify(effOptLevel: String): Void =
+    setLinkGcVerify(effectiveGcVerifyFlag(@gGcVerify, @gDebugMode, effOptLevel))
 
 def initDriverState(opts: CliOpts, effOptLevel: String): Void = {
     gContractMode <- opts.optContracts;
     gVerifiedOpt <- opts.optVerifiedOpt;
     gCompileOnly <- opts.optCompileOnly;
+    gStrip <- opts.optStrip;
+    gGcVerify <- opts.optGcVerify;
+    gDebugMode <- opts.optDebug;
     gVerifySolver <- opts.optSolver;
     gVerifyTimeoutMs <- opts.optTimeoutMs;
     gOptLevel <- effOptLevel;
     setX64TargetFeatures(x64FeaturesForCpuMode(resolveTargetCpuMode()));
-    setFreestandingMode(opts.optFreestanding)
+    setFreestandingMode(opts.optFreestanding);
+    updateLinkGcVerify(effOptLevel)
 }
 
 def withDriverOptLevel(lvl: String, body: () -> a): a = {
     let prevLvl = @gOptLevel;
     gOptLevel <- lvl;
+    updateLinkGcVerify(lvl);
     let res = body();
     gOptLevel <- prevLvl;
+    updateLinkGcVerify(prevLvl);
     res
 }
 
@@ -261,6 +281,8 @@ def parseCliArgs(): Result CliOpts String = {
     let exportsRev: Cell (List String) = cell Nil;
     let noMain = cell false;
     let freestanding = cell false;
+    let stripBin = cell false;
+    let gcVerify = cell false;
     let bootSym: Cell (Option String) = cell None;
     let noDts = cell false;
     let outPath: Cell (Option String) = cell None;
@@ -310,7 +332,8 @@ def parseCliArgs(): Result CliOpts String = {
         else if (a == "--no-main") { noMain <- true; Some(idx + 1) }
         else if (a == "--freestanding") { freestanding <- true; noMain <- true; singleCgu <- true; noCache <- true; Some(idx + 1) }
         else if (a == "--boot-sym") takeArg("Missing symbol after '--boot-sym'", v -> bootSym <- Some(v))
-        else if (a == "--strip") { errOpt <- Some("Flag '--strip' was removed with the wasm32 target"); Some(idx + 1) }
+        else if (a == "--strip") { stripBin <- true; Some(idx + 1) }
+        else if (a == "--gc-verify") { gcVerify <- true; Some(idx + 1) }
         else if (a == "--slim-runtime") { errOpt <- Some("Flag '--slim-runtime' was removed with the wasm32 target"); Some(idx + 1) }
         else if (a == "--no-dts") { noDts <- true; Some(idx + 1) }
         else if (a == "--dump-core") takeArg("Missing output path after '--dump-core'", v -> dumpCore <- Some(v))
@@ -494,6 +517,8 @@ def parseCliArgs(): Result CliOpts String = {
             optExports: listRev(@exportsRev),
             optNoMain: @noMain,
             optFreestanding: @freestanding,
+            optStrip: @stripBin,
+            optGcVerify: @gcVerify,
             optBootSym: @bootSym,
             optNoDts: @noDts,
             optOutPath: @outPath,
@@ -624,6 +649,50 @@ def nativeSysLibArgs(): List String =
     else if (hostOs() == "windows") ["-lws2_32", "-lbcrypt", "-ladvapi32", "-Wl,/STACK:16777216"]
     else ["-lm"]
 
+def nativeSectionCompileArgsForHost(hostOsStr: String): List String =
+    if (hostOsStr == "macos" || hostOsStr == "ios") Nil
+    else ["-ffunction-sections", "-fdata-sections"]
+
+def nativeFastLdArgs(linkFlags: List String): (List String, Bool) = {
+    let hasCustomCc = match getEnv("CC") {
+        Some(c) if (strLen(c) > 0) -> true,
+        _ -> false,
+    };
+    if (hostOs() == "linux"
+        && !hasCustomCc
+        && !any(linkFlags, f -> strStartsWith(f, "-fuse-ld="))
+        && (fileExists("/usr/bin/ld.lld") || fileExists("/usr/local/bin/ld.lld"))) {
+        (["-fuse-ld=lld"], true)
+    } else {
+        let userLld = any(linkFlags, f -> f == "-fuse-ld=lld");
+        (Nil, userLld)
+    }
+}
+
+def nativeDeadStripLinkArgs(
+    targetOs: String,
+    optLevel: String,
+    optDebug: Bool,
+    useLld: Bool,
+    effStrip: Bool
+): List String = {
+    let doDeadStrip = !optDebug && optLevel != "0";
+    if (targetOs == "macos" || targetOs == "ios") {
+        if (doDeadStrip) ["-Wl,-dead_strip"] else Nil
+    } else if (targetOs == "windows") {
+        if (doDeadStrip) ["-Wl,/OPT:REF", "-Wl,/OPT:NOICF"] else Nil
+    } else {
+        let base = if (doDeadStrip) ["-Wl,--gc-sections"] else Nil;
+        let withIcf = if (doDeadStrip && useLld) listAppend(base, ["-Wl,--icf=safe"]) else base;
+        if (effStrip && !optDebug) listAppend(withIcf, ["-Wl,-s"]) else withIcf
+    }
+}
+
+def stripNativeBinaryIfNeeded(outBin: String, targetOs: String, optDebug: Bool, effStrip: Bool): Int =
+    if (effStrip && !optDebug && (targetOs == "macos" || targetOs == "ios")) {
+        runHostProc("strip", ["-x", outBin], Nil)
+    } else 0
+
 def hostExeExt(): String =
     if (hostOs() == "windows") ".exe" else ""
 
@@ -693,7 +762,7 @@ def lowerInferOutToOptCore(
     // Container/region specialization redirects calls and can orphan the
     // original bodies. Trace the final Core graph before partitioning it,
     // never an individual CGU or a partial incremental snapshot.
-    let closed = doOpt && !isFreestandingMode() && !noMain && !@gCompileOnly && !@gVerifiedOpt
+    let closed = doOpt && !isFreestandingMode() && !@gCompileOnly && !@gVerifiedOpt
         && match dumpCoreOpt { None -> true, _ -> false };
     let coreProg =
         if (closed) {
@@ -2701,6 +2770,11 @@ def emitNativeExecutableFromIrDebug(
     let envVars = nativeEnvVars();
     let targetArgs = nativeTargetArgs();
     let effOptArg = trimLeadingSpace(match tc.tcOptLevel { Some(lvl) -> "-O" + lvl, None -> optFlag });
+    let effOptLvl = if (strStartsWith(effOptArg, "-O") && strLen(effOptArg) >= 3) strSlice(effOptArg, 2, strLen(effOptArg)) else "2";
+    let effStrip = tc.tcStrip || @gStrip;
+    let secArgs = nativeSectionCompileArgsForHost(hostOs());
+    let (fastLdArgs, useLld) = nativeFastLdArgs(tc.tcLinkFlags);
+    let deadStripArgs = nativeDeadStripLinkArgs(hostOs(), effOptLvl, debugInfo, useLld, effStrip);
     let pthreadArgs = nativePthreadArgs();
     let sysLibArgs = nativeSysLibArgs();
     let isMac = hostOs() == "macos";
@@ -2778,25 +2852,31 @@ def emitNativeExecutableFromIrDebug(
             if (!needsObjStage) {
                 let args = concatArgLists([
                     targetArgs,
+                    secArgs,
                     [effOptArg, "-Wno-override-module"],
+                    fastLdArgs,
                     pthreadArgs,
                     ["-x", "ir", absPath(tmpLl), "-x", "none", absPath(rtArchive)],
                     tc.tcLinkFlags,
+                    deadStripArgs,
                     sysLibArgs,
                     ["-o", absPath(outBin)]
                 ]);
                 let rc = runHostProcCwd(ccProg, args, envVars, @gNativeCompileCwd);
                 let _ = removeFile(tmpLl);
-                if (rc == 0) {
+                let rcStrip = if (rc == 0) stripNativeBinaryIfNeeded(outBin, hostOs(), debugInfo, effStrip) else 0;
+                if (rc == 0 && rcStrip == 0) {
                     recordLinkFlagFiles();
                     Ok(())
                 }
+                else if (rcStrip != 0) Err("strip failed while stripping executable '" + outBin + "'")
                 else Err("C/LLVM backend failed while linking executable '" + outBin + "'")
             } else {
                 // Compile IR to `.o` first (required for ObjC/C host files and macOS `dsymutil` DWARF extraction)
                 let tmpObj = outBin + ".sdr.tmp.o";
                 let irArgs = concatArgLists([
                     targetArgs,
+                    secArgs,
                     [effOptArg, "-Wno-override-module", "-x", "ir", "-c", absPath(tmpLl), "-o", absPath(tmpObj)]
                 ]);
                 let rc1 = runHostProcCwd(resolveNativeCcBin(), irArgs, envVars, @gNativeCompileCwd);
@@ -2808,14 +2888,17 @@ def emitNativeExecutableFromIrDebug(
                 } else {
                     let linkArgs = concatArgLists([
                         targetArgs,
+                        secArgs,
                         [effOptArg],
                         dbgArgs,
+                        fastLdArgs,
                         pthreadArgs,
                         tc.tcCFlags,
                         tc.tcCSources,
                         @extraObjs,
                         [absPath(tmpObj), absPath(rtArchive)],
                         tc.tcLinkFlags,
+                        deadStripArgs,
                         sysLibArgs,
                         ["-o", absPath(outBin)]
                     ]);
@@ -2832,13 +2915,15 @@ def emitNativeExecutableFromIrDebug(
                             },
                         }
                     };
+                    let rcStrip = if (rc2 == 0) stripNativeBinaryIfNeeded(outBin, hostOs(), debugInfo, effStrip) else 0;
                     let rcDsym =
-                        if (rc2 == 0 && debugInfo && isMac) {
+                        if (rc2 == 0 && rcStrip == 0 && debugInfo && isMac) {
                             runHostProc("dsymutil", [outBin], Nil)
                         } else 0;
                     let _ = removeFile(tmpObj);
                     cleanupExtraObjs();
                     if (rc2 != 0) Err("C/LLVM backend failed while linking native host & executable '" + outBin + "'")
+                    else if (rcStrip != 0) Err("strip failed while stripping executable '" + outBin + "'")
                     else if (rcDsym != 0) Err("dsymutil failed while generating dSYM bundle for '" + outBin + "'")
                     else Ok(())
                 }
@@ -2874,6 +2959,7 @@ def emitTargetObjFromIrOpt(llText: String, outObj: String, target: String, optFl
         } else {
             let args = concatArgLists([
                 nativeTargetArgs(),
+                nativeSectionCompileArgsForHost(hostOs()),
                 [optArg, "-Wno-override-module", "-x", "ir", "-c", tmpLl, "-o", outObj]
             ]);
             runHostProc(resolveNativeCc(), args, nativeEnvVars())
@@ -3547,8 +3633,10 @@ def finalizeAppleBundle(
 ): Result String String = {
     let extLinkFlags = if (lay.ablIsExt) " -fapplication-extension -e _NSExtensionMain" else "";
     let cDbgFlag = if (debugInfo) " -g" else "";
+    let deadStripFlag = if (!debugInfo && effOptFlag != " -O0") " -Wl,-dead_strip" else "";
+    let effStrip = tc.tcStrip || @gStrip;
     let cmdLink =
-        lay.ablCompilePrefix + extLinkFlags + effOptFlag + cDbgFlag + " -pthread"
+        lay.ablCompilePrefix + extLinkFlags + effOptFlag + cDbgFlag + deadStripFlag + " -pthread"
         + shellQuoteArgs(tc.tcCFlags)
         + shellQuoteArgs(tc.tcCSources)
         + shellQuoteArgs(objPaths)
@@ -3556,10 +3644,13 @@ def finalizeAppleBundle(
         + shellQuoteArgs(tc.tcLinkFlags)
         + " -o " + shellQuote(lay.ablBinPath);
     let rc2 = shell(cmdLink);
-    let rcDsym = if (rc2 == 0 && debugInfo) shell("dsymutil " + shellQuote(lay.ablBinPath)) else 0;
+    let rcStrip = if (rc2 == 0) stripNativeBinaryIfNeeded(lay.ablBinPath, if (lay.ablIsMacos) "macos" else "ios", debugInfo, effStrip) else 0;
+    let rcDsym = if (rc2 == 0 && rcStrip == 0 && debugInfo) shell("dsymutil " + shellQuote(lay.ablBinPath)) else 0;
     if (cleanupObjs) forEach(objPaths, op -> { let _ = removeFile(op); () });
     if (rc2 != 0) {
         Err("Linker failed while building Apple bundle '" + lay.ablBundlePath + "'")
+    } else if (rcStrip != 0) {
+        Err("strip failed while stripping Apple bundle binary '" + lay.ablBinPath + "'")
     } else if (rcDsym != 0) {
         Err("dsymutil failed while generating dSYM bundle for '" + lay.ablBinPath + "'")
     } else {
@@ -3937,20 +4028,22 @@ def makeCompileIrJobWithHost(
         )
     } else {
         let isMac = hostOsStr == "macos";
+        let secArgs = nativeSectionCompileArgsForHost(hostOsStr);
         let hasSpace = match strIndexOfByte(ccBin, 32, 0) { Some(_) -> true, None -> false };
         let macEnv = if (isMac) [("MACOSX_DEPLOYMENT_TARGET", minOs)] else Nil;
         let cpuArgs = nativeCpuArgs(hostArchStr);
         if (hasSpace && !fileExists(ccBin) && hostOsStr != "windows") {
             let tgtFlag = if (isMac && (hostArchStr == "arm64" || hostArchStr == "x86_64")) " -target " + hostArchStr + "-apple-macosx" + minOs else "";
             let cpuFlag = match cpuArgs { Cons(f, _) -> " " + f, Nil -> "" };
+            let secStr = match secArgs { Nil -> "", xs -> " " + strJoin(xs, " ") };
             let dbgStr = if (optDebug) " -g" else "";
-            let shCmd = ccBin + tgtFlag + cpuFlag + " " + optFlag + dbgStr + " -Wno-override-module -x ir - -c -o " + shellQuote(tmpObjPath);
+            let shCmd = ccBin + tgtFlag + cpuFlag + secStr + " " + optFlag + dbgStr + " -Wno-override-module -x ir - -c -o " + shellQuote(tmpObjPath);
             mkJob("/bin/sh", ["-c", shCmd], macEnv)
         } else {
             let macPrefix =
                 if (isMac && (hostArchStr == "arm64" || hostArchStr == "x86_64")) ["-target", hostArchStr + "-apple-macosx" + minOs]
                 else Nil;
-            mkJob(ccBin, concatArgLists([macPrefix, cpuArgs, [optFlag], dbgArgs, irTail]), macEnv)
+            mkJob(ccBin, concatArgLists([macPrefix, cpuArgs, secArgs, [optFlag], dbgArgs, irTail]), macEnv)
         }
     }
 }
@@ -4028,8 +4121,9 @@ def cguCacheKeyPrefix(
     let ccFp = ccBin + "|" + fileIdentityOrEmpty(ccBin) + "|" + hostOsStr + "|" + hostArchStr;
     let voptTag = if (@gVerifiedOpt) "1" else "0";
     let wtScope = if (optDebug || @gContractMode == "check") "|" + getActiveCacheWorktreeRootCanon() else "";
-    "cgu-v8|" + target + "|cpu:" + resolveTargetCpuMode() + "|O" + optLevel + "|dbg" + (if (optDebug) "1" else "0")
+    "cgu-v9|" + target + "|cpu:" + resolveTargetCpuMode() + "|O" + optLevel + "|dbg" + (if (optDebug) "1" else "0")
         + "|contracts:" + @gContractMode + wtScope + "|vopt:" + voptTag
+        + "|gcv:" + (if (effectiveGcVerifyFlag(@gGcVerify, optDebug, optLevel)) "1" else "0")
         + "|" + minOs + "|" + (if (isExt) "ext" else "app") + "|" + ccFp + "\n"
 }
 
@@ -4275,7 +4369,7 @@ def compileNativeUnitCached(
     } else {
         let srcBytes = match readFile(srcPath) { Ok(s) -> s, Err(_) -> "" };
         let keyStr =
-            "nat-v4|" + compiler + "|" + fileIdentityOrEmpty(compiler) + "|" + envPfx + "|dbg" + (if (optDebug) "1" else "0") + "|" + strJoin(effFlags, "\n")
+            "nat-v5|" + compiler + "|" + fileIdentityOrEmpty(compiler) + "|" + envPfx + "|dbg" + (if (optDebug) "1" else "0") + "|" + strJoin(effFlags, "\n")
             + "|" + srcPath + "\n" + srcBytes;
         let h = strSlice(fastHash128Hex(keyStr), 0, 24);
         let objPath = pathJoin(natDir, "nat_" + h + ".o");
@@ -4359,7 +4453,7 @@ def compileTargetNativeSourcesCached(
                 None
             },
         };
-    let cFlagsAll = listAppend(targetFlags, Cons(optFlag, tc.tcCFlags));
+    let cFlagsAll = concatArgLists([targetFlags, nativeSectionCompileArgsForHost(hostOs()), [optFlag], tc.tcCFlags]);
     let err1 = findMap(tc.tcCSources, srcPath -> compileOne(ccBin, cFlagsAll, srcPath));
     let errOpt = match err1 {
         Some(e) -> Some(e),
@@ -4412,17 +4506,9 @@ def linkNativeExecutableFromObjs(
     maybePrintCacheStats(cguCount, cguHit, cguMiss, natHit, natMiss, optLevel);
 
     let dbgArgs = if (optDebug) ["-g"] else Nil;
-    let hasCustomCc = match getEnv("CC") {
-        Some(c) if (strLen(c) > 0) -> true,
-        _ -> false,
-    };
-    let fastLdArgs =
-        if (hostOs() == "linux"
-            && !hasCustomCc
-            && !any(tc.tcLinkFlags, f -> strStartsWith(f, "-fuse-ld="))
-            && (fileExists("/usr/bin/ld.lld") || fileExists("/usr/local/bin/ld.lld"))) {
-            ["-fuse-ld=lld"]
-        } else Nil;
+    let effStrip = tc.tcStrip || @gStrip;
+    let (fastLdArgs, useLld) = nativeFastLdArgs(tc.tcLinkFlags);
+    let deadStripArgs = nativeDeadStripLinkArgs(hostOs(), optLevel, optDebug, useLld, effStrip);
     let linkArgs = concatArgLists([
         targetArgs,
         [optFlag],
@@ -4433,18 +4519,21 @@ def linkNativeExecutableFromObjs(
         cguObjs,
         [rtArchive],
         tc.tcLinkFlags,
+        deadStripArgs,
         nativeSysLibArgs(),
         ["-o", outBin]
     ]);
     let rc = runHostProc(ccBin, linkArgs, nativeEnvVars());
+    let rcStrip = if (rc == 0) stripNativeBinaryIfNeeded(outBin, hostOs(), optDebug, effStrip) else 0;
     let rcDsym =
-        if (rc == 0 && optDebug && hostOs() == "macos") {
+        if (rc == 0 && rcStrip == 0 && optDebug && hostOs() == "macos") {
             runHostProc("dsymutil", [outBin], Nil)
         } else 0;
     if (!natCacheable) {
         forEach(natObjs, op -> if (strStartsWith(pathBasename(op), "uncached_")) { let _ = removeFile(op); () })
     };
     if (rc != 0) Err("C/LLVM backend failed while linking executable '" + outBin + "'")
+    else if (rcStrip != 0) Err("strip failed while stripping executable '" + outBin + "'")
     else if (rcDsym != 0) Err("dsymutil failed while generating dSYM bundle for '" + outBin + "'")
     else Ok((natCacheable, natDepPaths))
 }
@@ -4755,6 +4844,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
     cbCompileNativeExe: (entryFile, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt, rtOpt, cacheDirOpt) -> {
         let outBin = match outOpt { Some(p) -> p, None -> pathStem(entryFile) + hostExeExt() };
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
+        updateLinkGcVerify(effOpt);
         let cacheDir = effectiveCacheDir(cacheDirOpt);
         let wtRoot = match findProjectRoot(pathDirname(entryFile)) {
             Some(pd) -> pd,
@@ -4771,6 +4861,8 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                 + "|" + resolveNativeTargetArch() + "|cpu:" + resolveTargetCpuMode()
                 + "|O" + effOpt
                 + "|dbg" + (if (debugInfo) "1" else "0")
+                + "|strip" + (if (effectiveStripFlag(tc.tcStrip, @gStrip, debugInfo)) "1" else "0")
+                + "|gcv" + (if (effectiveGcVerifyFlag(@gGcVerify, debugInfo, effOpt)) "1" else "0")
                 + "|contracts:" + @gContractMode + "|vopt:" + (if (@gVerifiedOpt) "1" else "0")
                 + "|" + (if (singleCgu) "scgu" else "mcgu")
                 + "|" + toForwardSep(entryFile) + "|" + toForwardSep(absPath(entryFile)) + "|" + toForwardSep(absPath(outBin)) + "\n"
@@ -4999,6 +5091,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         let noMainFlag = tc.tcOwnsMain || (target != "macos-app" && ab.abIsExtension);
         let arch = resolveTargetArch(target);
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
+        updateLinkGcVerify(effOpt);
         let effCache = effectiveCacheDir(cacheDirOpt);
         if (!noCache) statCacheInit(effCache);
         let coreProg = lowerWithPkgSpecsToOptCoreCached(
@@ -6211,10 +6304,14 @@ def prepareScriptCache(
     let cacheDir = pathJoin(pathJoin(sidraHomeDir(), "cache"), "scripts");
     mkdirAll(cacheDir)?;
     let canCache = !opts.optNoCache && envFpIsCacheable(envFp);
+    let effGcVerify = effectiveGcVerifyFlag(opts.optGcVerify, opts.optDebug, optLevel);
+    let effStrip = effectiveStripFlag(scriptTc.tcStrip, opts.optStrip, opts.optDebug);
     let key = strSlice(
         fastHash128Hex(
             keyTag + "\n" + scriptCompilerFingerprint(rtArchive)
             + "\nO" + optLevel + "|dbg" + (if (opts.optDebug) "1" else "0")
+            + "|gcv" + keySep + (if (effGcVerify) "1" else "0")
+            + "|strip" + keySep + (if (effStrip) "1" else "0")
             + "|contracts" + keySep + @gContractMode + "|vopt" + keySep + (if (@gVerifiedOpt) "1" else "0")
             + "\n" + envFp + "\n" + label + "\n" + sourceText
         ),
@@ -6282,7 +6379,7 @@ def buildCachedScriptBin(
 ): Result (String, Bool) String = {
     let entrySrc = readFile(sdrFile)?;
     let dir = pathDirname(sdrFile);
-    let prep = prepareScriptCache(dir, Some(dir), "script-v3", "=", "s_", sdrFile, entrySrc, opts, optLevel)?;
+    let prep = prepareScriptCache(dir, Some(dir), "script-v4", "=", "s_", sdrFile, entrySrc, opts, optLevel)?;
     let watchBin = nextWatchLiveBinPath()?;
     let compileFresh = () -> {
         diagReset();
@@ -6378,7 +6475,7 @@ def runCachedScriptFile(
 ): Result Int String = {
     let entrySrc = readFile(sdrFile)?;
     let dir = pathDirname(sdrFile);
-    let prep = prepareScriptCache(dir, Some(dir), "script-v3", "=", "s_", sdrFile, entrySrc, opts, optLevel)?;
+    let prep = prepareScriptCache(dir, Some(dir), "script-v4", "=", "s_", sdrFile, entrySrc, opts, optLevel)?;
     runCachedPreparedScript(prep, sdrFile, appArgs, opts, optLevel, true, () ->
         compileWithPkgSpecsToIrDebug(
             sdrFile, true, prep.scRootSpec, prep.scExtSpecs, opts.optLibPaths, None, Nil, false, None, opts.optDebug
@@ -6393,7 +6490,7 @@ def runInlineSource(
     opts: CliOpts,
     optLevel: String
 ): Result Int String = {
-    let prep = prepareScriptCache(".", Some("."), "eval-v3", ":", "e_", virtName, code, opts, optLevel)?;
+    let prep = prepareScriptCache(".", Some("."), "eval-v4", ":", "e_", virtName, code, opts, optLevel)?;
     runCachedPreparedScript(prep, virtName, appArgs, opts, optLevel, false, () -> {
         let rawDefs = loadSingleSourceProgramWithPkgsNamed(virtName, code, prep.scRootSpec, prep.scExtSpecs, opts.optLibPaths)?;
         compileLoadedDefsToIrForArchDebug(rawDefs, None, resolveNativeTargetArch(), Nil, false, None, opts.optDebug)
@@ -6525,6 +6622,8 @@ def printUsage(): Void = {
     printLn("  --no-dts                       Skip TypeScript .d.ts generation on --target js / wasm-gc");
     printLn("  --no-main                      Omit C main() wrapper (for custom native host entry)");
     printLn("  --boot-sym <sym>               Emit custom native global initializer symbol");
+    printLn("  --strip                        Strip symbol tables from non-debug native/Apple release binaries");
+    printLn("  --gc-verify                    Link optional GC write-barrier/closure verifier into release builds");
     printLn("  -c, --compile-only             Compile to object file (.o) without linking");
     printLn("  -o <output>                    Write output to <output>");
     printLn("  --src-root <dir>               Multi-file module source root directory");
@@ -6974,6 +7073,7 @@ def runDriver(): Result Int String = {
                         tcCSources: Nil, tcCFlags: Nil, tcLinkFlags: Nil, tcExtraUnits: Nil,
                         tcExports: opts.optExports, tcWebAssets: Nil, tcOwnsMain: opts.optNoMain,
                         tcBootSymbol: opts.optBootSym, tcOptLevel: opts.optLevel,
+                        tcStrip: opts.optStrip,
                         tcEmitDts: !opts.optNoDts,
                     };
                     let compileIr = (targetArch: String, targetOs: String) -> compileWithPkgSpecsToIrForTargetDebug(

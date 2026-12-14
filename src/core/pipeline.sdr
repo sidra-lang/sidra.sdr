@@ -24,7 +24,7 @@ use diag.diagGetFile
 use sym.{SymTable, symTableNew, symIntern}
 use infer.{InferOutput, AdtInfo, VariantInfo, ConceptInfo, InstanceInfo, isConcreteTypeSend}
 use infer.unify.{ParConceptSnap, ParInstanceSnap}
-use core.ir.{ClosureSpec, TaggedTerm, TmLit, TmVar, TmGlobalVar, TmLet, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode}
+use core.ir.{ClosureSpec, TaggedTerm, TmLit, TmVar, TmGlobalVar, TmLet, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode, coreTermMayHaveSideEffectsWithMemo}
 use core.{
     ContractKeep, ContractErase, ContractCheck, parseContractMode,
     CoreProgram, FunDef, GlobalValDef, ExternDef, KCtx, EscapeInfo, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures, intrinsicSendClosureArg,
@@ -77,37 +77,57 @@ def isPrunableOptimizedFn(fnName: String, fd: FunDef, liftedFns: Map String Bool
             || strContains(fnName, "$acc$"),
     }
 
-def scanLiveRefsInTerm(tm: TaggedTerm, fns: Map String FunDef, live: Map String Bool, wl: Cell (List String)): Void = {
-    let mark = (nm: String) ->
+def scanLiveRefsInTerm(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    globMap: Map String GlobalValDef,
+    live: Map String Bool,
+    liveGlobs: Map String Bool,
+    wl: Cell (List String),
+    gwl: Cell (List String)
+): Void = {
+    let markFn = (nm: String) ->
         if (!mapContains(live, nm) && mapContains(fns, nm)) {
             mapInsert(live, nm, true);
             wl <- Cons(nm, @wl)
         };
+    let markGlob = (nm: String) ->
+        if (!mapContains(liveGlobs, nm) && mapContains(globMap, nm)) {
+            mapInsert(liveGlobs, nm, true);
+            gwl <- Cons(nm, @gwl)
+        };
     match tm.tnode {
         TmApplyDir(vd, args) -> {
-            mark(vd.vname);
+            markFn(vd.vname);
             if (isCFnPtrTypedIntrinsic(vd.vname)) {
                 match args {
                     Cons(a0, _) -> match a0.tnode {
-                        TmLit(LitStr(targetFn)) -> mark(targetFn),
+                        TmLit(LitStr(targetFn)) -> markFn(targetFn),
                         _ -> (),
                     },
                     Nil -> (),
                 }
             }
         },
-        TmMakeCls(_, cls, _) -> { mark(cls.clsEntry); forEach(cls.clsFvs, mark) },
-        TmVar(v) -> if (mapContains(fns, v)) mark(v),
+        TmMakeCls(_, cls, _) -> {
+            markFn(cls.clsEntry);
+            forEach(cls.clsFvs, fv -> { markFn(fv); markGlob(fv) })
+        },
+        TmGlobalVar(g) -> markGlob(g),
+        TmVar(v) -> {
+            if (mapContains(fns, v)) markFn(v);
+            if (mapContains(globMap, v)) markGlob(v)
+        },
         _ -> (),
     };
-    eachChild(tm, c -> scanLiveRefsInTerm(c, fns, live, wl))
+    eachChild(tm, c -> scanLiveRefsInTerm(c, fns, globMap, live, liveGlobs, wl, gwl))
 }
 
-// Only a complete native executable has a closed link boundary. Module
-// visibility alone does not export an imported helper from the executable.
-// Keep the entry module's public API and both spellings accepted by
-// shouldExportSymbol. Tests/benches synthesize a main, and dispatch tables
-// lower to ordinary values, closure entries or cFnPtrTyped literals.
+// A closed link boundary (native executable, Apple .app/.appex bundle, or
+// standalone static archive) exposes only `main`, explicit exports, root `pub`
+// APIs, `extern "sym" def` trampolines, `extern init` ctors, and any global
+// whose initializer may have side effects. Unreachable functions and pure dead
+// globals are pruned before CGU partitioning.
 pub def pruneNativeExecutable(prog: CoreProgram, exports: List String): CoreProgram = {
     let roots = mapNew();
     mapInsert(roots, "main", true);
@@ -119,12 +139,12 @@ pub def pruneNativeExecutable(prog: CoreProgram, exports: List String): CoreProg
     forEach(prog.coreExternNames, name -> forEach(mapGet(prog.coreExterns, name), (ed: ExternDef) ->
         mapInsert(roots, ed.extLink, true)
     ));
-    let names = pruneDeadOptimizedFns(
-        prog.coreFns, prog.coreFnNames, prog.coreGlobals, prog.coreCExports, prog.coreCtors,
+    let (names, liveGlobals) = pruneDeadOptimizedFnsAndGlobals(
+        prog.coreFns, prog.coreFnNames, prog.coreGlobals, prog.coreExterns, prog.coreCExports, prog.coreCtors,
         prog.coreVerifiedFns, prog.coreLiftedFns, Some(roots)
     );
     CoreProgram {
-        coreFns: prog.coreFns, coreFnNames: names, coreGlobals: prog.coreGlobals,
+        coreFns: prog.coreFns, coreFnNames: names, coreGlobals: liveGlobals,
         coreExterns: prog.coreExterns, coreExternNames: prog.coreExternNames,
         coreCExports: prog.coreCExports, coreCtors: prog.coreCtors, coreAdtReg: prog.coreAdtReg,
         coreAdtNames: prog.coreAdtNames, coreEscape: prog.coreEscape, coreVerifiedFns: prog.coreVerifiedFns,
@@ -138,45 +158,95 @@ def pruneDeadOptimizedFns(
     fns: Map String FunDef,
     fnNames: List String,
     globals: List GlobalValDef,
+    externs: Map String ExternDef,
     cExports: List (String, String),
     ctors: List (String, Int),
     verifiedFns: Map String Bool,
     liftedFns: Map String Bool,
     linkRoots: Option (Map String Bool)
 ): List String = {
+    let (liveNames, _) = pruneDeadOptimizedFnsAndGlobals(
+        fns, fnNames, globals, externs, cExports, ctors, verifiedFns, liftedFns, linkRoots
+    );
+    liveNames
+}
+
+def pruneDeadOptimizedFnsAndGlobals(
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    externs: Map String ExternDef,
+    cExports: List (String, String),
+    ctors: List (String, Int),
+    verifiedFns: Map String Bool,
+    liftedFns: Map String Bool,
+    linkRoots: Option (Map String Bool)
+): (List String, List GlobalValDef) = {
+    let globMap: Map String GlobalValDef = mapNew();
+    forEach(globals, (gv: GlobalValDef) -> mapInsert(globMap, gv.gvName, gv));
     let live: Map String Bool = mapNew();
+    let liveGlobs: Map String Bool = mapNew();
     let wl: Cell (List String) = cell Nil;
-    let mark = (nm: String) ->
+    let gwl: Cell (List String) = cell Nil;
+    let markFn = (nm: String) ->
         if (!mapContains(live, nm) && mapContains(fns, nm)) {
             mapInsert(live, nm, true);
             wl <- Cons(nm, @wl)
         };
-    forEach(cExports, entry -> { let (fnm, _) = entry; mark(fnm) });
-    forEach(ctors, entry -> { let (fnm, _) = entry; mark(fnm) });
+    let markGlob = (nm: String) ->
+        if (!mapContains(liveGlobs, nm) && mapContains(globMap, nm)) {
+            mapInsert(liveGlobs, nm, true);
+            gwl <- Cons(nm, @gwl)
+        };
+    forEach(cExports, entry -> { let (fnm, _) = entry; markFn(fnm) });
+    forEach(ctors, entry -> { let (fnm, _) = entry; markFn(fnm) });
     // Verification roots are preserved in open/verification contexts.
     // A verified annotation alone does not create a native link reference.
     forEach(fnNames, fnm -> {
         match linkRoots {
-            Some(roots) -> if (mapContains(roots, fnm)) mark(fnm),
-            None if (mapContains(verifiedFns, fnm)) -> mark(fnm),
+            Some(roots) -> if (mapContains(roots, fnm)) markFn(fnm),
+            None if (mapContains(verifiedFns, fnm)) -> markFn(fnm),
             None -> forEach(mapGet(fns, fnm), (fd: FunDef) ->
-                if (!isPrunableOptimizedFn(fnm, fd, liftedFns)) mark(fnm)
+                if (!isPrunableOptimizedFn(fnm, fd, liftedFns)) markFn(fnm)
             ),
         }
     });
-    forEach(globals, (gv: GlobalValDef) -> scanLiveRefsInTerm(gv.gvInit, fns, live, wl));
-    while (match @wl { Nil -> false, _ -> true }) {
+    match linkRoots {
+        Some(_) -> {
+            let purityMemo: Map String Bool = mapNew();
+            forEach(globals, (gv: GlobalValDef) ->
+                if (coreTermMayHaveSideEffectsWithMemo(gv.gvInit, fns, externs, purityMemo)) markGlob(gv.gvName)
+            )
+        },
+        None -> forEach(globals, (gv: GlobalValDef) -> markGlob(gv.gvName)),
+    };
+    while ((match @wl { Nil -> false, _ -> true }) || (match @gwl { Nil -> false, _ -> true })) {
         match @wl {
             Cons(cur, rest) -> {
                 wl <- rest;
-                forEach(mapGet(fns, cur), (fd: FunDef) -> scanLiveRefsInTerm(fd.fnBody, fns, live, wl))
+                forEach(mapGet(fns, cur), (fd: FunDef) ->
+                    scanLiveRefsInTerm(fd.fnBody, fns, globMap, live, liveGlobs, wl, gwl)
+                )
+            },
+            Nil -> (),
+        };
+        match @gwl {
+            Cons(gcur, grest) -> {
+                gwl <- grest;
+                forEach(mapGet(globMap, gcur), (gv: GlobalValDef) ->
+                    scanLiveRefsInTerm(gv.gvInit, fns, globMap, live, liveGlobs, wl, gwl)
+                )
             },
             Nil -> (),
         }
     };
     let liveNames = listFilter(fnNames, fnm -> mapContains(live, fnm));
     forEach(fnNames, fnm -> if (!mapContains(live, fnm)) { let _ = mapRemove(fns, fnm); () });
-    liveNames
+    let liveGlobals = match linkRoots {
+        Some(_) -> listFilter(globals, (gv: GlobalValDef) -> mapContains(liveGlobs, gv.gvName)),
+        None -> globals,
+    };
+    (liveNames, liveGlobals)
 }
 
 def runCoreOptPasses(
@@ -225,7 +295,7 @@ def runCoreOptPasses(
         fns, nsAcc, gLicm, externs, adtReg, strLitPure
     );
     let nsLive = pruneDeadOptimizedFns(
-        fns, nsAcc, gCtfe, cExports, ctors, verifiedFns, liftedFns, None
+        fns, nsAcc, gCtfe, externs, cExports, ctors, verifiedFns, liftedFns, None
     );
     let gFinal = compileMatchTreesInProgram(
         fns, nsLive, gCtfe, adtReg, nextBinderId, strLitPure
