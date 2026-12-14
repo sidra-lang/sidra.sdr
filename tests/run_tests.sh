@@ -35187,6 +35187,47 @@ def main(): Void = {
     { let b = await(t); printLn("U" + b.tag) };
     actorStop(act)
 }'
+# R6 concurrent Task racing regression: two synchronized waiters racing to await the same owned Drop Task
+# must let at most one succeed and the loser panic cleanly without double-dropping.
+cat > "$T125_DIR/r6_twice_concurrent_race.sdr" << 'EOF'
+use std.conc.{spawn, await, atomicNew, atomicAdd, atomicLoad}
+data R { tag: String }
+instance Drop R { def drop(r: R): Void = printLn("D" + r.tag) }
+def main(): Void = {
+    let t = spawn(() -> R { tag: "race" });
+    let ready = atomicNew(0);
+    let go = atomicNew(0);
+    let w1 = spawn(() -> {
+        let _ = atomicAdd(ready, 1);
+        while (atomicLoad(go) == 0) { () };
+        let r = await(t);
+        printLn("W1:" + r.tag)
+    });
+    let w2 = spawn(() -> {
+        let _ = atomicAdd(ready, 1);
+        while (atomicLoad(go) == 0) { () };
+        let r = await(t);
+        printLn("W2:" + r.tag)
+    });
+    while (atomicLoad(ready) < 2) { () };
+    let _ = atomicAdd(go, 1);
+    await(w1);
+    await(w2)
+}
+EOF
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O2 "$T125_DIR/r6_twice_concurrent_race.sdr" -o "$T125_DIR/r6_twice_concurrent_race$EXE_EXT"
+set +e
+"$T125_DIR/r6_twice_concurrent_race$EXE_EXT" > "$T125_DIR/r6_twice_concurrent_race.stdout" 2> "$T125_DIR/r6_twice_concurrent_race.stderr"
+r6_race_rc=$?
+set -e
+r6_race_out="$(tr -d '\r' < "$T125_DIR/r6_twice_concurrent_race.stdout")"
+r6_race_err="$(tr -d '\r' < "$T125_DIR/r6_twice_concurrent_race.stderr")"
+r6_race_wins="$(printf '%s\n' "$r6_race_out" | grep -c '^W[12]:race$' || true)"
+r6_race_drops="$(printf '%s\n' "$r6_race_out" | grep -c '^Drace$' || true)"
+if [ "$r6_race_rc" -eq 0 ] || [ "$r6_race_wins" -gt 1 ] || [ "$r6_race_drops" -gt 1 ] || ! printf '%s\n' "$r6_race_err" | grep -qF "cannot await a Task"; then
+    echo "FAIL [defer_drop_r6_twice_concurrent_race]: expected at most 1 winner & 1 drop + panic, got rc=$r6_race_rc wins=$r6_race_wins drops=$r6_race_drops out='$r6_race_out' err='$r6_race_err'" >&2
+    exit 1
+fi
 # Deep 135-hop call chains must converge in worklist summary without hitting a 128-round cap (R3 P1 #8)
 python3 - "$T125_DIR/r3_chain135.sdr" << 'PY'
 import sys
