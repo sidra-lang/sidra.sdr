@@ -1,0 +1,285 @@
+// Regression suite for:
+// 1. Entry-block alloca hoisting for constant-size `withStack` (`llvm.lifetime`) & `-O0` O(1) stack loops
+// 2. Colliding local `cell` binder alpha-renaming for stack promotion
+// 3. Zero-allocation `withForeign` / `withStack` callback lowering & non-escaping closure stack promotion
+// 4. `sys.ffi.{fillBytes, zeroBytes}` (`llvm.memset`) on `Ptr` & `ScopedPtr`, and `std.bytes.bytesZeroed`
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.intToStr
+use std.simd.{F64x2, splat, extract}
+use std.bytes.{bytesZeroed, bytesLen, bytesGet, bytesSet}
+use sys.ffi.{
+    allocBytes, foreignAlloc, withForeign, withStack,
+    byteAt, setByte, readI64Le, writeI64Le, readF64Le, writeF64Le,
+    copyBytes, fillBytes, zeroBytes
+}
+
+data LoopRec {
+    a: Int,
+    b: Int,
+    c: Float,
+    d: Float,
+    e: Option Int,
+}
+
+def fallibleStep(i: Int): Result Int String =
+    if (i < 0) Err("neg") else Ok(i + 1)
+
+def optStep(i: Int): Option Int =
+    if (i < 0) None else Some(i)
+
+pub def constWithStackLoop(n: Int): Int = {
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let cur = @i;
+        let v = withStack(64, (p: ScopedPtr) -> {
+            writeI64Le(p, 0, cur);
+            writeI64Le(p, 8, cur + 3);
+            readI64Le(p, 0) + readI64Le(p, 8)
+        });
+        acc <- @acc + (v & 15);
+        i <- cur + 1
+    };
+    @acc
+}
+
+pub def dynWithStackLoop(n: Int, sz: Int): Int = {
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let cur = @i;
+        let v = withStack(sz, (p: ScopedPtr) -> {
+            writeI64Le(p, 0, cur);
+            readI64Le(p, 0)
+        });
+        acc <- @acc + (v & 7);
+        i <- cur + 1
+    };
+    @acc
+}
+
+pub def o0StackStressLoop(n: Int): Result Int String = {
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let cur = @i;
+        let c1 = cell cur;
+        let c2: Cell F64x2 = cell splat(1.0);
+        c1 <- @c1 + 1;
+        c2 <- @c2 + splat(2.0);
+        let v = if ((cur & 1) == 0) {
+            let x = fallibleStep(cur)?;
+            x
+        } else {
+            let y = fallibleStep(cur + 1)?;
+            y
+        };
+        let r = LoopRec { a: v, b: @c1, c: extract(@c2, 0), d: 2.0, e: optStep(cur) };
+        let m = match r {
+            LoopRec { a, b, c, d, e: Some(ev) } -> a + b + ev + (if (c > d) 1 else 0),
+            LoopRec { a, b, c: _, d: _, e: None } -> a + b,
+        };
+        let s = withStack(32, (p: ScopedPtr) -> {
+            writeI64Le(p, 0, cur);
+            readI64Le(p, 0)
+        });
+        acc <- @acc + (m & 7) + (s & 3);
+        i <- cur + 1
+    };
+    Ok(@acc)
+}
+
+// Colliding local `cell` binder name `i` across sequential loops + plain `let i = ...`
+pub def collidingCellLoops(n: Int): Int = {
+    let sum = cell 0;
+    let outer = cell 0;
+    while (@outer < 4) {
+        let i = cell 0;
+        while (@i < n) {
+            let k = @i;
+            sum <- @sum + k;
+            i <- k + 1
+        };
+        outer <- @outer + 1
+    };
+    let outer2 = cell 0;
+    while (@outer2 < 4) {
+        let i = cell 0;
+        while (@i < n) {
+            let k = @i;
+            sum <- @sum + k * 2;
+            i <- k + 1
+        };
+        outer2 <- @outer2 + 1
+    };
+    // Plain non-cell binding named `i` in the same function previously disqualified all `cell` bindings named `i`
+    let idx = cell 0;
+    while (@idx < n) {
+        let i = @idx;
+        sum <- @sum + i;
+        idx <- i + 1
+    };
+    @sum
+}
+
+// Negative control: escaping cell MUST still heap-allocate and preserve mutations
+pub def makeEscapingCell(init: Int): Cell Int = {
+    let c = cell init;
+    c <- @c + 5;
+    c
+}
+
+// Nested 3-level `withForeign` callbacks (like BLAS gemv) must lower with zero closure allocations
+pub def nestedWithForeignAdd(fa: ForeignPtr, fb: ForeignPtr, fc: ForeignPtr, n: Int): Float =
+    withForeign(fa, (pa: ScopedPtr) ->
+        withForeign(fb, (pb: ScopedPtr) ->
+            withForeign(fc, (pc: ScopedPtr) -> {
+                let acc = cell 0.0;
+                let i = cell 0;
+                while (@i < n) {
+                    let k = @i;
+                    let v = readF64Le(pa, k * 8) + readF64Le(pb, k * 8);
+                    writeF64Le(pc, k * 8, v);
+                    acc <- @acc + v;
+                    i <- k + 1
+                };
+                @acc
+            })
+        )
+    )
+
+// Dynamic higher-order wrapper over `withForeign`: caller closure must stack-promote (not heap-allocate)
+pub def dynamicForeignApply(fp: ForeignPtr, f: ScopedPtr -> Int): Int =
+    withForeign(fp, f)
+
+pub def callDynamicForeign(fp: ForeignPtr, base: Int): Int = {
+    let delta = base + 7;
+    dynamicForeignApply(fp, (p: ScopedPtr) -> readI64Le(p, 0) + delta)
+}
+
+// Negative control: escaping closure stored in MutArray must remain heap-allocated and GC-safe
+pub def makeEscapingClosure(k: Int): MutArray (Int -> Int) = {
+    let arr = arrayNew(1, (x: Int) -> x);
+    let f = (x: Int) -> x + k;
+    arraySet(arr, 0, f);
+    arr
+}
+
+// Inner-loop local closures (crypto_cta_sleeve pattern) must remain zero-heap-allocation at -O2
+pub def innerLoopLocalClosures(arr: MutArray Float, n: Int): Float = {
+    let acc = cell 0.0;
+    let i = cell 0;
+    while (@i < n) {
+        let cur = @i;
+        let base = arrayGet(arr, cur);
+        let addOne = (x: Float) -> x + base;
+        let mulTwo = (x: Float) -> x * 2.0 + base;
+        let combine = (a: Float, b: Float) -> addOne(a) + mulTwo(b);
+        acc <- @acc + combine(1.0, 2.0);
+        i <- cur + 1
+    };
+    @acc
+}
+
+pub def testFillAndZeroPrimitives(): String = {
+    // 1. Ptr fillBytes & zeroBytes (offset, masking, len<=0 no-op, boundary preservation)
+    let p = allocBytes(32);
+    fillBytes(p, 0, 0x55, 32);
+    fillBytes(p, 4, 0x1AB, 10);
+    fillBytes(p, 4, 0x99, 0);
+    fillBytes(p, 4, 0x99, -5);
+    zeroBytes(p, 8, 4);
+    zeroBytes(p, 8, 0);
+    zeroBytes(p, 8, -3);
+    let ptrOk =
+        byteAt(p, 3) == 0x55
+        && byteAt(p, 4) == 0xAB
+        && byteAt(p, 7) == 0xAB
+        && byteAt(p, 8) == 0
+        && byteAt(p, 11) == 0
+        && byteAt(p, 12) == 0xAB
+        && byteAt(p, 13) == 0xAB
+        && byteAt(p, 14) == 0x55;
+
+    // 2. ScopedPtr fillBytes & zeroBytes via ForeignPtr + withStack
+    let fp = foreignAlloc(24);
+    let scopedOk = withForeign(fp, (sp: ScopedPtr) -> {
+        fillBytes(sp, 0, 0x33, 24);
+        fillBytes(sp, 2, 0x2FE, 8);
+        zeroBytes(sp, 4, 3);
+        zeroBytes(sp, 0, -1);
+        byteAt(sp, 1) == 0x33
+            && byteAt(sp, 2) == 0xFE
+            && byteAt(sp, 3) == 0xFE
+            && byteAt(sp, 4) == 0
+            && byteAt(sp, 6) == 0
+            && byteAt(sp, 7) == 0xFE
+            && byteAt(sp, 9) == 0xFE
+            && byteAt(sp, 10) == 0x33
+    });
+    let stackOk = withStack(24, (sp: ScopedPtr) -> {
+        fillBytes(sp, 0, 0x77, 24);
+        zeroBytes(sp, 8, 8);
+        byteAt(sp, 7) == 0x77 && byteAt(sp, 8) == 0 && byteAt(sp, 15) == 0 && byteAt(sp, 16) == 0x77
+    });
+
+    // 3. std.bytes.bytesZeroed (now backed by llvm.memset)
+    let bz = bytesZeroed(128);
+    let bzOk = cell (bytesLen(bz) == 128);
+    let bi = cell 0;
+    while (@bi < 128) {
+        let k = @bi;
+        if (bytesGet(bz, k) != 0) bzOk <- false;
+        bi <- k + 1
+    };
+    bytesSet(bz, 64, 42);
+    let bzMutOk = @bzOk && bytesGet(bz, 64) == 42 && bytesGet(bz, 63) == 0 && bytesGet(bz, 65) == 0;
+
+    // 4. Copy + fill roundtrip
+    let p2 = allocBytes(16);
+    zeroBytes(p2, 0, 16);
+    copyBytes(p2, 0, p, 4, 10);
+    let copyOk = byteAt(p2, 0) == 0xAB && byteAt(p2, 4) == 0 && byteAt(p2, 8) == 0xAB && byteAt(p2, 10) == 0;
+
+    if (ptrOk && scopedOk && stackOk && bzMutOk && copyOk) "FILL_OK" else "FILL_FAIL"
+}
+
+def main(): Void = {
+    let s1 = constWithStackLoop(200);
+    let s2 = dynWithStackLoop(200, 32);
+    let s3 = match o0StackStressLoop(1000000) {
+        Ok(v) -> v,
+        Err(_) -> -1,
+    };
+    let s4 = collidingCellLoops(10);
+    let ec = makeEscapingCell(10);
+    let s5 = @ec;
+    let fa = foreignAlloc(64);
+    let fb = foreignAlloc(64);
+    let fc = foreignAlloc(64);
+    withForeign(fa, (p: ScopedPtr) -> {
+        let i = cell 0;
+        while (@i < 8) { let k = @i; writeF64Le(p, k * 8, intToFloat(k + 1)); i <- k + 1 }
+    });
+    withForeign(fb, (p: ScopedPtr) -> {
+        let i = cell 0;
+        while (@i < 8) { let k = @i; writeF64Le(p, k * 8, intToFloat((k + 1) * 10)); i <- k + 1 }
+    });
+    let s6 = floatToInt(nestedWithForeignAdd(fa, fb, fc, 8));
+    let fd = foreignAlloc(16);
+    withForeign(fd, (p: ScopedPtr) -> writeI64Le(p, 0, 100));
+    let s7 = callDynamicForeign(fd, 5);
+    let escArr = makeEscapingClosure(33);
+    let escFn = arrayGet(escArr, 0);
+    let s8 = escFn(9);
+    let lcArr = arrayNew(10, 2.0);
+    let s9 = floatToInt(innerLoopLocalClosures(lcArr, 10));
+    let fillTag = testFillAndZeroPrimitives();
+    printLn(
+        intToStr(s1) + "|" + intToStr(s2) + "|" + intToStr(s3) + "|"
+        + intToStr(s4) + "|" + intToStr(s5) + "|" + intToStr(s6) + "|"
+        + intToStr(s7) + "|" + intToStr(s8) + "|" + intToStr(s9) + "|" + fillTag
+    )
+}

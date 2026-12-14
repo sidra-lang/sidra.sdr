@@ -16,19 +16,19 @@ use ast.{
     LitInt, LitStr, OpAdd, OpAnd, OpOr,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     VarDecl,
-    Plate, eachChild, anyChild
+    Plate, eachChild, anyChild, mapChildren
 }
 use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
 use core.{
     TaggedTerm, CoreArm, FunDef, GlobalValDef, ExternDef, ClosureSpec,
-    CoreProgram, ContainerGroup, ContainerPlan, ScopeRegion,
+    CoreProgram, ContainerGroup, ContainerPlan, ScopeRegion, withFunBody,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmApplyDir, TmApplyCls,
     TmMakeCls, TmLet, TmIf, TmWhile, TmBin, TmUn, TmMatch, TmMakeData, TmGetTag,
     AllocStrategy, ScopeStack, ScopeScratch, ScopeFree,
     ScopedAllocKind, ScalarArray, PointerArray, RawBytes, CopiedString,
     ScopedAllocPlan, EscapeInfo,
     extractTypeArgs,
-    collectPatVarsList, coComputeDirectCallees, isShadowedBuiltin,
+    assocLookupStr, collectPatVarsList, coComputeDirectCallees, isShadowedBuiltin,
     scalarStorageBytes, scopeScalar, scopedBytes, fixedArraySlot, mayHaveArrayPointers
 }
 
@@ -1118,6 +1118,10 @@ def checkDirectCellOps(fnsOpt: Option (Map String FunDef), tm: TaggedTerm, x: St
 def collectPureLoopCells(b: TaggedTerm, loopKeys: List String): List String =
     listFilter(loopKeys, k -> !checkDirectCellOps(None, b, k))
 
+def isScopedCallbackName(name: String, allowWithForeign: Bool, allowWithAlloca: Bool): Bool =
+    (name == "withForeignPtr" && allowWithForeign)
+    || (name == "withAlloca" && allowWithAlloca)
+
 def analyzeAllocEscapes(
     tm: TaggedTerm,
     allocMap: Map String (Bool, List String),
@@ -1126,11 +1130,13 @@ def analyzeAllocEscapes(
     allParamEscapes: Map String EscapeTable,
     recAdts: Map String Bool,
     inTail: Bool,
-    allowCellOps: Bool
+    allowCellOps: Bool,
+    allowWithForeign: Bool,
+    allowWithAlloca: Bool
 ): Void = match tm.tnode {
     TmVar(id) -> if (inTail) markEscaping(id, allocMap, escaping, escList),
     TmTuple(es) ->
-        forEach(es, e -> analyzeAllocEscapes(e, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps)),
+        forEach(es, e -> analyzeAllocEscapes(e, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps, allowWithForeign, allowWithAlloca)),
     TmMakeCls(vd, cls, body) -> {
         if (listContainsStr(cls.clsFvs, vd.vname)) {
             markEscaping(vd.vname, allocMap, escaping, escList);
@@ -1148,20 +1154,24 @@ def analyzeAllocEscapes(
                 fvIdx <- k + 1
             })
         };
-        analyzeAllocEscapes(body, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps)
+        analyzeAllocEscapes(body, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps, allowWithForeign, allowWithAlloca)
     },
     TmLet(_, val, body) -> {
         match val.tnode {
             TmMakeData(_, _, fs, _, _) ->
-                forEach(fs, f -> analyzeAllocEscapes(f, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps)),
+                forEach(fs, f -> analyzeAllocEscapes(f, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca)),
             TmApplyDir(fvd, args) if (fvd.vname == "$gs$cellNew" || (allowCellOps && fvd.vname == "cellNew")) ->
                 forEach(args, a -> {
                     let aIsScalar = scopeScalar(schemeBody(a.tscm));
                     if (!aIsScalar) markTermVarsEscaping(a, allocMap, escaping, escList, allowCellOps);
-                    analyzeAllocEscapes(a, allocMap, escaping, escList, allParamEscapes, recAdts, !aIsScalar, allowCellOps)
+                    analyzeAllocEscapes(a, allocMap, escaping, escList, allParamEscapes, recAdts, !aIsScalar, allowCellOps, allowWithForeign, allowWithAlloca)
                 }),
             TmApplyDir(fvd, _) if (fvd.vname == "$gs$cellGet" || (allowCellOps && fvd.vname == "cellGet")) ->
-                analyzeAllocEscapes(val, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps),
+                analyzeAllocEscapes(val, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca),
+            TmApplyDir(fvd, Cons(resArg, Cons(cbArg, Nil))) if (isScopedCallbackName(fvd.vname, allowWithForeign, allowWithAlloca)) -> {
+                analyzeAllocEscapes(resArg, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca);
+                analyzeAllocEscapes(cbArg, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca)
+            },
             TmApplyDir(fvd, args) -> match mapGet(allParamEscapes, fvd.vname) {
                 Some(calleeEsc) -> {
                     let valIsScalar = scopeScalar(schemeBody(val.tscm));
@@ -1179,43 +1189,55 @@ def analyzeAllocEscapes(
                                 }
                             } else true;
                         if (argEscapes) markTermVarsEscaping(arg, allocMap, escaping, escList, allowCellOps);
-                        analyzeAllocEscapes(arg, allocMap, escaping, escList, allParamEscapes, recAdts, argEscapes, allowCellOps);
+                        analyzeAllocEscapes(arg, allocMap, escaping, escList, allParamEscapes, recAdts, argEscapes, allowCellOps, allowWithForeign, allowWithAlloca);
                         idx <- i + 1
                     })
                 },
                 None -> {
                     if (!scopeScalar(schemeBody(val.tscm))) markTermVarsEscaping(val, allocMap, escaping, escList, allowCellOps);
-                    analyzeAllocEscapes(val, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps)
+                    analyzeAllocEscapes(val, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca)
                 },
             },
             TmBin(_, _, _) ->
-                analyzeAllocEscapes(val, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps),
+                analyzeAllocEscapes(val, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca),
             TmUn(_, _) ->
-                analyzeAllocEscapes(val, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps),
+                analyzeAllocEscapes(val, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca),
             TmGetTag(_) ->
-                analyzeAllocEscapes(val, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps),
+                analyzeAllocEscapes(val, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca),
             _ -> {
                 if (!scopeScalar(schemeBody(val.tscm))) markTermVarsEscaping(val, allocMap, escaping, escList, allowCellOps);
-                analyzeAllocEscapes(val, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps)
+                analyzeAllocEscapes(val, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca)
             },
         };
-        analyzeAllocEscapes(body, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps)
+        analyzeAllocEscapes(body, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps, allowWithForeign, allowWithAlloca)
     },
     TmApplyDir(vd, args) ->
         if (vd.vname == "$gs$cellGet" || (allowCellOps && vd.vname == "cellGet")) {
             match args {
-                Cons(cellArg, _) -> analyzeAllocEscapes(cellArg, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps),
+                Cons(cellArg, _) -> analyzeAllocEscapes(cellArg, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca),
                 Nil -> (),
             }
         } else if (vd.vname == "$gs$cellSet" || (allowCellOps && vd.vname == "cellSet")) {
             match args {
                 Cons(cellArg, Cons(valArg, _)) -> {
-                    analyzeAllocEscapes(cellArg, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps);
+                    analyzeAllocEscapes(cellArg, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca);
                     let valIsScalar = scopeScalar(schemeBody(valArg.tscm));
                     if (!valIsScalar) markTermVarsEscaping(valArg, allocMap, escaping, escList, allowCellOps);
-                    analyzeAllocEscapes(valArg, allocMap, escaping, escList, allParamEscapes, recAdts, !valIsScalar, allowCellOps)
+                    analyzeAllocEscapes(valArg, allocMap, escaping, escList, allParamEscapes, recAdts, !valIsScalar, allowCellOps, allowWithForeign, allowWithAlloca)
                 },
                 _ -> (),
+            }
+        } else if (isScopedCallbackName(vd.vname, allowWithForeign, allowWithAlloca)) {
+            match args {
+                Cons(resArg, Cons(cbArg, Nil)) -> {
+                    analyzeAllocEscapes(resArg, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca);
+                    analyzeAllocEscapes(cbArg, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca)
+                },
+                _ -> forEach(args, arg -> {
+                    let argIsScalar = scopeScalar(schemeBody(arg.tscm));
+                    if (!argIsScalar) markTermVarsEscaping(arg, allocMap, escaping, escList, allowCellOps);
+                    analyzeAllocEscapes(arg, allocMap, escaping, escList, allParamEscapes, recAdts, !argIsScalar, allowCellOps, allowWithForeign, allowWithAlloca)
+                }),
             }
         } else match mapGet(allParamEscapes, vd.vname) {
         Some(calleeEsc) -> {
@@ -1233,45 +1255,45 @@ def analyzeAllocEscapes(
                         }
                     } else true;
                 if (argEscapes) markTermVarsEscaping(arg, allocMap, escaping, escList, allowCellOps);
-                analyzeAllocEscapes(arg, allocMap, escaping, escList, allParamEscapes, recAdts, argEscapes, allowCellOps);
+                analyzeAllocEscapes(arg, allocMap, escaping, escList, allParamEscapes, recAdts, argEscapes, allowCellOps, allowWithForeign, allowWithAlloca);
                 idx <- i + 1
             })
         },
         None -> forEach(args, arg -> {
             let argIsScalar = scopeScalar(schemeBody(arg.tscm));
             if (!argIsScalar) markTermVarsEscaping(arg, allocMap, escaping, escList, allowCellOps);
-            analyzeAllocEscapes(arg, allocMap, escaping, escList, allParamEscapes, recAdts, !argIsScalar, allowCellOps)
+            analyzeAllocEscapes(arg, allocMap, escaping, escList, allParamEscapes, recAdts, !argIsScalar, allowCellOps, allowWithForeign, allowWithAlloca)
         }),
     },
     TmApplyCls(c, args) -> {
-        analyzeAllocEscapes(c, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps);
+        analyzeAllocEscapes(c, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca);
         forEach(args, arg -> {
             markTermVarsEscaping(arg, allocMap, escaping, escList, allowCellOps);
-            analyzeAllocEscapes(arg, allocMap, escaping, escList, allParamEscapes, recAdts, true, allowCellOps)
+            analyzeAllocEscapes(arg, allocMap, escaping, escList, allParamEscapes, recAdts, true, allowCellOps, allowWithForeign, allowWithAlloca)
         })
     },
     TmIf(c, t, e) -> {
-        analyzeAllocEscapes(c, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps);
-        analyzeAllocEscapes(t, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps);
-        analyzeAllocEscapes(e, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps)
+        analyzeAllocEscapes(c, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca);
+        analyzeAllocEscapes(t, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps, allowWithForeign, allowWithAlloca);
+        analyzeAllocEscapes(e, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps, allowWithForeign, allowWithAlloca)
     },
     TmBin(OpAnd, l, r) -> {
-        analyzeAllocEscapes(l, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps);
-        analyzeAllocEscapes(r, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps)
+        analyzeAllocEscapes(l, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca);
+        analyzeAllocEscapes(r, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps, allowWithForeign, allowWithAlloca)
     },
     TmBin(OpOr, l, r) -> {
-        analyzeAllocEscapes(l, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps);
-        analyzeAllocEscapes(r, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps)
+        analyzeAllocEscapes(l, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca);
+        analyzeAllocEscapes(r, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps, allowWithForeign, allowWithAlloca)
     },
     TmWhile(c, b) -> {
-        analyzeAllocEscapes(c, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps);
+        analyzeAllocEscapes(c, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca);
         let loopMap: Map String (Bool, List String) = mapNew();
         let loopKeys = cell Nil;
         let loopNonCls: Map String Bool = mapNew();
         collectLocalAllocsTracked(b, recAdts, loopMap, loopKeys, Some(loopNonCls), allowCellOps);
         let nonClsLoopKeys = listFilter(@loopKeys, k -> mapContains(loopNonCls, k));
         markVarsEscaping(collectPureLoopCells(b, nonClsLoopKeys), allocMap, escaping, escList);
-        analyzeAllocEscapes(b, allocMap, escaping, escList, allParamEscapes, recAdts, true, allowCellOps)
+        analyzeAllocEscapes(b, allocMap, escaping, escList, allParamEscapes, recAdts, true, allowCellOps, allowWithForeign, allowWithAlloca)
     },
     TmMatch(s, arms) -> {
         if (!mapIsEmpty(allocMap)) {
@@ -1286,20 +1308,20 @@ def analyzeAllocEscapes(
                 })
             )
         };
-        analyzeAllocEscapes(s, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps);
+        analyzeAllocEscapes(s, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca);
         forEach(arms, (a: CoreArm) -> {
-            forEach(a.caGuard, g -> analyzeAllocEscapes(g, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps));
-            analyzeAllocEscapes(a.caBody, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps)
+            forEach(a.caGuard, g -> analyzeAllocEscapes(g, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca));
+            analyzeAllocEscapes(a.caBody, allocMap, escaping, escList, allParamEscapes, recAdts, inTail, allowCellOps, allowWithForeign, allowWithAlloca)
         })
     },
     TmMakeData(_, _, fs, _, _) ->
         forEach(fs, f -> {
             markTermVarsEscaping(f, allocMap, escaping, escList, allowCellOps);
-            analyzeAllocEscapes(f, allocMap, escaping, escList, allParamEscapes, recAdts, true, allowCellOps)
+            analyzeAllocEscapes(f, allocMap, escaping, escList, allParamEscapes, recAdts, true, allowCellOps, allowWithForeign, allowWithAlloca)
         }),
     TmBlock(items) ->
-        forEachBlockTail(items, (it, isLast) -> analyzeAllocEscapes(it, allocMap, escaping, escList, allParamEscapes, recAdts, inTail && isLast, allowCellOps)),
-    _ -> eachChild(tm, c -> analyzeAllocEscapes(c, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps)),
+        forEachBlockTail(items, (it, isLast) -> analyzeAllocEscapes(it, allocMap, escaping, escList, allParamEscapes, recAdts, inTail && isLast, allowCellOps, allowWithForeign, allowWithAlloca)),
+    _ -> eachChild(tm, c -> analyzeAllocEscapes(c, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps, allowWithForeign, allowWithAlloca)),
 }
 
 def escTermMentionsVar(fns: Map String FunDef, tm: TaggedTerm, x: String, visitedCls: Map String Bool): Bool = match tm.tnode {
@@ -1427,6 +1449,7 @@ def scopePrimitives(): List (String, ScopePrimitive) = [
     ("__arrayClearSlot", borrowingPrimitive(ScalarArray, 2)),
     ("ptrByteAt", borrowingPrimitive(RawBytes, 2)),
     ("ptrSetByte", borrowingPrimitive(RawBytes, 3)),
+    ("__ptrFillBytes", borrowingPrimitive(RawBytes, 4)),
     ("strLen", borrowingPrimitive(CopiedString, 1)),
     ("strByteAt", borrowingPrimitive(CopiedString, 2)),
     ("printLn", borrowingPrimitive(CopiedString, 1)),
@@ -1449,6 +1472,7 @@ def lookupScopePrimitive(name: String): Option ScopePrimitive = match name {
     "__arrayClearSlot" -> Some(borrowingPrimitive(ScalarArray, 2)),
     "ptrByteAt" -> Some(borrowingPrimitive(RawBytes, 2)),
     "ptrSetByte" -> Some(borrowingPrimitive(RawBytes, 3)),
+    "__ptrFillBytes" -> Some(borrowingPrimitive(RawBytes, 4)),
     "strLen" -> Some(borrowingPrimitive(CopiedString, 1)),
     "strByteAt" -> Some(borrowingPrimitive(CopiedString, 2)),
     "printLn" -> Some(borrowingPrimitive(CopiedString, 1)),
@@ -1873,6 +1897,8 @@ data ParEscapeSnapshot {
         pesRecAdts: List String,
         pesParamEscapes: List (String, (ImmArray Int, ImmArray Int)),
         pesAllowCellOps: Bool,
+        pesAllowWithForeign: Bool,
+        pesAllowWithAlloca: Bool,
     },
 }
 
@@ -1909,7 +1935,9 @@ def analyzeOneFnEscape(
     externs: Map String ExternDef,
     recAdts: Map String Bool,
     paramEscapes: Map String EscapeTable,
-    allowCellOps: Bool
+    allowCellOps: Bool,
+    allowWithForeign: Bool,
+    allowWithAlloca: Bool
 ): ParEscapeFnResult = {
     let nonAlloc: Map String Bool = mapNew();
     forEach(fd.fnParams, (pvd: VarDecl) -> mapInsert(nonAlloc, pvd.vname, true));
@@ -1944,7 +1972,7 @@ def analyzeOneFnEscape(
         }
     });
 
-    analyzeAllocEscapes(fd.fnBody, allocMap, escaping, escList, paramEscapes, recAdts, true, allowCellOps);
+    analyzeAllocEscapes(fd.fnBody, allocMap, escaping, escList, paramEscapes, recAdts, true, allowCellOps, allowWithForeign, allowWithAlloca);
 
     // Containment fixed-point propagation
     let propChanged = cell true;
@@ -2009,6 +2037,8 @@ def runEscapePhase2Parallel(
     recAdts: Map String Bool,
     paramEscapes: Map String EscapeTable,
     allowCellOps: Bool,
+    allowWithForeign: Bool,
+    allowWithAlloca: Bool,
     maxJobs: Int,
     fnStackVars: Map String (Map String Bool),
     fnHasStack: Map String Bool,
@@ -2034,6 +2064,8 @@ def runEscapePhase2Parallel(
         pesRecAdts: vecToList(mapKeys(recAdts)),
         pesParamEscapes: listRev(@peRev),
         pesAllowCellOps: allowCellOps,
+        pesAllowWithForeign: allowWithForeign,
+        pesAllowWithAlloca: allowWithAlloca,
     };
     let tasksRev = cell Nil;
     let idxCell = cell 0;
@@ -2098,7 +2130,7 @@ def runEscapePhase2Parallel(
                         forEach(chunk, item -> {
                             let (idx, fnm) = item;
                             forEach(mapGet(wFns, fnm), (fd: FunDef) ->
-                                outRev <- Cons(analyzeOneFnEscape(idx, fnm, fd, wFns, wExt, wRec, wPe, snap.pesAllowCellOps), @outRev)
+                                outRev <- Cons(analyzeOneFnEscape(idx, fnm, fd, wFns, wExt, wRec, wPe, snap.pesAllowCellOps, snap.pesAllowWithForeign, snap.pesAllowWithAlloca), @outRev)
                             )
                         });
                         let _ = chanSend(resCh, listRev(@outRev));
@@ -2144,6 +2176,170 @@ def runEscapePhase2Parallel(
     }
 }
 
+def bumpBinderCount(counts: Map String Int, name: String): Void =
+    match mapGet(counts, name) {
+        Some(n) -> mapInsert(counts, name, n + 1),
+        None -> mapInsert(counts, name, 1),
+    }
+
+def isCellNewTerm(tm: TaggedTerm, allowCellOps: Bool): Bool = match tm.tnode {
+    TmApplyDir(fvd, Cons(_, Nil)) -> fvd.vname == "$gs$cellNew" || (allowCellOps && fvd.vname == "cellNew"),
+    _ -> false,
+}
+
+def collectBindCountsAndCells(
+    tm: TaggedTerm,
+    allowCellOps: Bool,
+    counts: Map String Int,
+    cellBinds: Map String Bool,
+    usedNames: Map String Bool
+): Void = {
+    match tm.tnode {
+        TmVar(v) -> mapInsert(usedNames, v, true),
+        TmLet(vd, val, _) -> {
+            bumpBinderCount(counts, vd.vname);
+            mapInsert(usedNames, vd.vname, true);
+            if (isCellNewTerm(val, allowCellOps)) mapInsert(cellBinds, vd.vname, true)
+        },
+        TmMakeCls(vd, cls, _) -> {
+            bumpBinderCount(counts, vd.vname);
+            mapInsert(usedNames, vd.vname, true);
+            forEach(cls.clsFvs, fv -> mapInsert(usedNames, fv, true))
+        },
+        TmMatch(_, arms) ->
+            forEach(arms, (a: CoreArm) ->
+                forEach(collectPatVarsList(a.caPat, Nil), pv -> {
+                    bumpBinderCount(counts, pv);
+                    mapInsert(usedNames, pv, true)
+                })
+            ),
+        _ -> (),
+    };
+    eachChild(tm, c -> collectBindCountsAndCells(c, allowCellOps, counts, cellBinds, usedNames))
+}
+
+def termClosureFvsMention(tm: TaggedTerm, name: String): Bool = match tm.tnode {
+    TmMakeCls(vd, cls, body) ->
+        listContainsStr(cls.clsFvs, name)
+        || (vd.vname != name && termClosureFvsMention(body, name)),
+    TmLet(vd, e1, e2) ->
+        termClosureFvsMention(e1, name)
+        || (vd.vname != name && termClosureFvsMention(e2, name)),
+    TmMatch(s, arms) ->
+        termClosureFvsMention(s, name)
+        || any(arms, (a: CoreArm) ->
+            !patBindsName(a.caPat, name)
+            && ((match a.caGuard { Some(g) -> termClosureFvsMention(g, name), None -> false })
+                || termClosureFvsMention(a.caBody, name))
+        ),
+    _ -> anyChild(tm, c -> termClosureFvsMention(c, name)),
+}
+
+def allocFreshCellBinderName(base: String, usedNames: Map String Bool, counter: Cell Int): String = {
+    let found = cell "";
+    while (@found == "") {
+        let id = @counter + 1;
+        counter <- id;
+        let cand = base + "$sc$" + intToStr(id);
+        if (!mapContains(usedNames, cand)) {
+            mapInsert(usedNames, cand, true);
+            found <- cand
+        }
+    };
+    @found
+}
+
+def renameCollidingCellsInTerm(
+    tm: TaggedTerm,
+    allowCellOps: Bool,
+    counts: Map String Int,
+    usedNames: Map String Bool,
+    counter: Cell Int,
+    subst: List (String, String)
+): TaggedTerm = match tm.tnode {
+    TmVar(v) -> match assocLookupStr(subst, v) {
+        Some(nv) if (nv != v) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(nv) },
+        _ -> tm,
+    },
+    TmLet(vd, e1, e2) -> {
+        let e1r = renameCollidingCellsInTerm(e1, allowCellOps, counts, usedNames, counter, subst);
+        let isCollidingCell =
+            isCellNewTerm(e1, allowCellOps)
+            && (match mapGet(counts, vd.vname) { Some(n) -> n > 1, None -> false })
+            && !termClosureFvsMention(e2, vd.vname);
+        if (isCollidingCell) {
+            let nv = allocFreshCellBinderName(vd.vname, usedNames, counter);
+            let e2r = renameCollidingCellsInTerm(e2, allowCellOps, counts, usedNames, counter, Cons((vd.vname, nv), subst));
+            TaggedTerm {
+                tspan: tm.tspan,
+                tscm: tm.tscm,
+                tnode: TmLet(VarDecl { vname: nv, vscm: vd.vscm }, e1r, e2r),
+            }
+        } else {
+            let e2r = renameCollidingCellsInTerm(e2, allowCellOps, counts, usedNames, counter, Cons((vd.vname, vd.vname), subst));
+            TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(vd, e1r, e2r) }
+        }
+    },
+    TmMakeCls(vd, cls, body) -> {
+        let bodyR = renameCollidingCellsInTerm(body, allowCellOps, counts, usedNames, counter, Cons((vd.vname, vd.vname), subst));
+        TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeCls(vd, cls, bodyR) }
+    },
+    TmMatch(s, arms) -> {
+        let sr = renameCollidingCellsInTerm(s, allowCellOps, counts, usedNames, counter, subst);
+        let armsR = listMap(arms, (a: CoreArm) -> {
+            let pvs = collectPatVarsList(a.caPat, Nil);
+            let armSubst = foldl(pvs, subst, (acc, pv) -> Cons((pv, pv), acc));
+            let gr = match a.caGuard {
+                Some(g) -> Some(renameCollidingCellsInTerm(g, allowCellOps, counts, usedNames, counter, armSubst)),
+                None -> None,
+            };
+            let br = renameCollidingCellsInTerm(a.caBody, allowCellOps, counts, usedNames, counter, armSubst);
+            CoreArm { caPat: a.caPat, caGuard: gr, caBody: br }
+        });
+        TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(sr, armsR) }
+    },
+    _ -> mapChildren(tm, c -> renameCollidingCellsInTerm(c, allowCellOps, counts, usedNames, counter, subst)),
+}
+
+/// Alpha-rename local `cellNew` bindings whose binder name collides with another
+/// binding in the same function (e.g. `let i = cell 0` in one loop and `let i = @k`
+/// in another). Preserves semantics and allows `isVerifiedStackCellInFn` to stack-promote
+/// each non-escaping local cell independently without name-collision fallback to GC heap.
+pub def uniquifyCollidingCellBinders(
+    fns: Map String FunDef,
+    fnNames: List String,
+    externs: Map String ExternDef
+): Void = {
+    let allowCellOps =
+        !isShadowedBuiltin("cellNew", fns, externs)
+        && !isShadowedBuiltin("cellGet", fns, externs)
+        && !isShadowedBuiltin("cellSet", fns, externs);
+    forEach(fnNames, fnm ->
+        forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+            let counts: Map String Int = mapNew();
+            let cellBinds: Map String Bool = mapNew();
+            let usedNames: Map String Bool = mapNew();
+            forEach(fd.fnParams, (pvd: VarDecl) -> {
+                bumpBinderCount(counts, pvd.vname);
+                mapInsert(usedNames, pvd.vname, true)
+            });
+            forEach(fd.fnFvs, (fvd: VarDecl) -> {
+                bumpBinderCount(counts, fvd.vname);
+                mapInsert(usedNames, fvd.vname, true)
+            });
+            collectBindCountsAndCells(fd.fnBody, allowCellOps, counts, cellBinds, usedNames);
+            let hasCollision = any(vecToList(mapKeys(cellBinds)), cn ->
+                match mapGet(counts, cn) { Some(n) -> n > 1, None -> false }
+            );
+            if (hasCollision) {
+                let counter = cell 0;
+                let newBody = renameCollidingCellsInTerm(fd.fnBody, allowCellOps, counts, usedNames, counter, Nil);
+                mapInsert(fns, fnm, withFunBody(fd, newBody))
+            }
+        })
+    )
+}
+
 pub def runEscapeAnalysis(
     fns: Map String FunDef,
     fnNames: List String,
@@ -2157,6 +2353,8 @@ pub def runEscapeAnalysis(
         !isShadowedBuiltin("cellNew", fns, externs)
         && !isShadowedBuiltin("cellGet", fns, externs)
         && !isShadowedBuiltin("cellSet", fns, externs);
+    let allowWithForeign = !isShadowedBuiltin("withForeignPtr", fns, externs);
+    let allowWithAlloca = !isShadowedBuiltin("withAlloca", fns, externs);
 
     let paramEscapes = computeParamEscapeTablesWithAdts(fns, fnNames, externs, recAdts, adtReg);
 
@@ -2166,7 +2364,7 @@ pub def runEscapeAnalysis(
     let fnScopedAllocs: Map String (Map String ScopedAllocPlan) = mapNew();
     let maxEscapeJobs = resolveEscapeMaxJobs();
     if (maxEscapeJobs > 1 && listLen(fnNames) >= 64) {
-        runEscapePhase2Parallel(fns, fnNames, externs, recAdts, paramEscapes, allowCellOps, maxEscapeJobs, fnStackVars, fnHasStack, fnScopedAllocs)
+        runEscapePhase2Parallel(fns, fnNames, externs, recAdts, paramEscapes, allowCellOps, allowWithForeign, allowWithAlloca, maxEscapeJobs, fnStackVars, fnHasStack, fnScopedAllocs)
     } else {
         forEach(fnNames, fnm ->
             forEach(mapGet(fns, fnm), (fd: FunDef) -> {
@@ -2196,7 +2394,7 @@ pub def runEscapeAnalysis(
                     }
                 });
 
-                analyzeAllocEscapes(fd.fnBody, allocMap, escaping, escList, paramEscapes, recAdts, true, allowCellOps);
+                analyzeAllocEscapes(fd.fnBody, allocMap, escaping, escList, paramEscapes, recAdts, true, allowCellOps, allowWithForeign, allowWithAlloca);
 
                 // Containment fixed-point propagation
                 let propChanged = cell true;
