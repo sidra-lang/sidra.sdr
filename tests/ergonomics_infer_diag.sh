@@ -3641,4 +3641,271 @@ if not mc or int(mc.group(1)) != 14:
 print(f"PASS [r16_p1_3_multimodule]: {out} (alias14 calls={mc.group(1)})")
 PYEOF
 
+# =====================================================================
+# 23. Round 17 regressions (P1-1 derived poly-slot provenance across
+#     tuple/record/Option/alias/cell/field projection + no $ambig_sh$
+#     diagnostic leak; P1-2 structural candidate-independent subtree
+#     hoisting for block/call/tuple/let/mod-alias)
+# =====================================================================
+
+# 23a. P1-1: Projected/derived components of captured poly-slots preserve provenance
+cat > "$TMP_DIR/r17_projected.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+data Box { value: Int }
+data Flag { tick: Int }
+data Item { v: Int }
+data Tag { t: Void }
+data Wrap a { inner: a }
+def id(x: a): a = x
+def (<#>)(i: Int, f: String -> a): Bool = false
+def (<~>)(a: Void, b: Void): Void = ()
+def (<++>)(a: Void, b: Flag): Void = ()
+def (<|>)(a: a, b: b): Void = ()
+
+def grouped(u: (Int, Int), value: Void, tick: Int, t: Void): Void =
+    while (0 <#> u -> Box) { value } <~> ({
+        let (v, _) = u;
+        while 0 <#> z -> Item { v } <|> Tag { t }
+    }) <++> Flag { tick }
+
+def shorthand(u: (Int, Int), value: Void, tick: Int, t: Void): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        let (v, _) = u;
+        while 0 <#> z -> Item { v } <|> Tag { t }
+    }) <++> Flag { tick }
+
+def nestedTuple(u: ((Int, Int), Int), value: Void, tick: Int, t: Void): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        let ((v, _), _) = u;
+        while 0 <#> z -> Item { v } <|> Tag { t }
+    }) <++> Flag { tick }
+
+def twoStepTuple(u: ((Int, Int), Int), value: Void, tick: Int, t: Void): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        let (p1, _) = u;
+        let (v, _) = p1;
+        while 0 <#> z -> Item { v } <|> Tag { t }
+    }) <++> Flag { tick }
+
+def genericRecord(u: Wrap Int, value: Void, tick: Int, t: Void): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        let Wrap { inner: v } = u;
+        while 0 <#> z -> Item { v } <|> Tag { t }
+    }) <++> Flag { tick }
+
+def localAliasDestr(u: (Int, Int), value: Void, tick: Int, t: Void): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        let w = id(u);
+        let (v, _) = w;
+        while 0 <#> z -> Item { v } <|> Tag { t }
+    }) <++> Flag { tick }
+
+def cellIndirect(u: (Int, Int), value: Void, tick: Int, t: Void): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        let c = cell u;
+        let (v, _) = @c;
+        while 0 <#> z -> Item { v } <|> Tag { t }
+    }) <++> Flag { tick }
+
+def fieldProj(u: Wrap Int, value: Void, tick: Int, t: Void): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        let v = u.inner;
+        while 0 <#> z -> Item { v } <|> Tag { t }
+    }) <++> Flag { tick }
+
+def optionMatch(u: Option Int, value: Void, tick: Int, t: Void): Void =
+    while 0 <#> u -> Box { value } <~> (match u {
+        Some(v) -> while 0 <#> z -> Item { v } <|> Tag { t },
+        None -> (),
+    }) <++> Flag { tick }
+
+def projAchCall(u: (Bool, Int), value: Void, tick: Int): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        let (v, _) = u;
+        while (v) () <++> Flag { tick }
+    }) <++> Flag { tick }
+
+def main(): Void = {
+    grouped((1, 2), (), 1, ());
+    shorthand((1, 2), (), 1, ());
+    nestedTuple(((1, 2), 3), (), 1, ());
+    twoStepTuple(((1, 2), 3), (), 1, ());
+    genericRecord(Wrap(1), (), 1, ());
+    localAliasDestr((1, 2), (), 1, ());
+    cellIndirect((1, 2), (), 1, ());
+    fieldProj(Wrap(1), (), 1, ());
+    optionMatch(Some(1), (), 1, ());
+    projAchCall((false, 1), (), 1);
+    printLn("r17_p1_1_ok")
+}
+EOF
+assert_fmt_invariant "r17_projected" "$TMP_DIR/r17_projected.sdr" "r17_p1_1_ok"
+
+# Error path hygiene: genuine type error with hoisted suffix must NOT leak synthetic `$ambig_sh$`
+cat > "$TMP_DIR/r17_err_no_synth.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+def (<#>)(i: Int, f: String -> a): Bool = false
+def (<~>)(a: Void, b: Void): Void = ()
+def (<++>)(a: Void, b: Flag): Void = ()
+def needStr(s: String): Void = ()
+def bad(u: Int, value: Void, tick: Int): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        while (false) () <++> Flag { tick };
+        needStr(u)
+    }) <++> Flag { tick }
+def main(): Void = bad(1, (), 1)
+EOF
+set +e
+R17_ERR_OUT="$("$ABS_SIDRA" check --no-project --no-cache "$TMP_DIR/r17_err_no_synth.sdr" 2>&1)"
+R17_ERR_RC=$?
+set -e
+if [ "$R17_ERR_RC" -eq 0 ] || echo "$R17_ERR_OUT" | grep -q '\$ambig_sh\$'; then
+    echo "FAIL [r17_err_no_synth]: expected error without synthetic \$ambig_sh\$, got rc=$R17_ERR_RC: $R17_ERR_OUT" >&2
+    exit 1
+fi
+echo "PASS [r17_err_no_synth]: error diagnostic contains no synthetic \$ambig_sh\$ name"
+
+# 23b. P1-2: Structural candidate-independent subtree hoisting stays strictly O(N)
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT" << 'PYEOF'
+import os, re, subprocess, sys, time
+sidra, rt, tmp, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+def check_counts(name, src, expect_calls):
+    p = os.path.join(tmp, f"{name}.sdr")
+    with open(p, "w") as f:
+        f.write(src)
+    env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1")
+    t0 = time.monotonic()
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env, timeout=10)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [{name}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    mc = re.search(r"\[ambig\] calls=(\d+)", r.stderr)
+    calls = int(mc.group(1)) if mc else -1
+    if calls != expect_calls or dt > 2.0:
+        sys.stderr.write(f"FAIL [{name}]: expected calls={expect_calls}, got {calls} ({dt:.3f}s)\n")
+        sys.exit(1)
+    return calls, dt
+
+def gen_iter(depth, mode):
+    inner = "while 0 <#> u -> Box { value } <+> ({ for x in u { () } }) === Flag { tick }"
+    for _ in range(depth - 1):
+        if mode == "after":
+            body = f"{{ withInt(u -> {inner}); for x in u {{ () }} }}"
+        elif mode == "before":
+            body = f"{{ for x in u {{ () }}; withInt(u -> {inner}) }}"
+        elif mode == "call_lr":
+            body = f"combine(withInt(u -> {inner}), for x in u {{ () }})"
+        elif mode == "call_rl":
+            body = f"combine(for x in u {{ () }}, withInt(u -> {inner}))"
+        elif mode == "call_bare_lam":
+            body = f"combineFn(u -> {inner}, for x in u {{ () }})"
+        elif mode == "tuple_lr":
+            body = f"dropPair((withInt(u -> {inner}), for x in u {{ () }}))"
+        elif mode == "let_indep":
+            body = f"{{ let k = 0; withInt(u -> {{ let _ = k; {inner} }}); needI32(k); for x in u {{ () }} }}"
+        elif mode == "destr_indep":
+            body = f"{{ let (k, _) = (0, 1); withInt(u -> {{ let _ = k; {inner} }}); for x in u {{ () }} }}"
+        inner = f"while 0 <#> u -> Box {{ value }} <+> ({body}) === Flag {{ tick }}"
+    return f"""data Box {{ value: Void }}
+data Flag {{ tick: Int }}
+def (<#>)(i: Int, f: (List Int) -> t): Bool = false
+def (<+>)(b: t, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def withInt(f: Int -> Void): Void = f(0)
+def combine(a: Void, b: Void): Void = ()
+def combineFn(f: Int -> Void, b: Void): Void = f(0)
+def dropPair(p: (Void, Void)): Void = ()
+def needI32(x: Int32): Void = ()
+def test(u: Int, value: Void, tick: Void): Void =
+    {inner}
+def main(): Void = test(0, (), ())
+"""
+
+summary = []
+for mode in ["after", "before", "call_lr", "call_rl", "call_bare_lam", "tuple_lr", "let_indep", "destr_indep"]:
+    c4, _ = check_counts(f"r17_{mode}_4", gen_iter(4, mode), 4)
+    c14, dt14 = check_counts(f"r17_{mode}_14", gen_iter(14, mode), 14)
+    summary.append(f"{mode}={c4}/{c14}({dt14:.3f}s)")
+
+# Cross-module alias in same function call (both arg orders): 14-layer O(N) + Candidate A runtime check
+for order in ["lr", "rl"]:
+    proj = os.path.join(tmp, f"r17_alias_call_{order}")
+    os.makedirs(os.path.join(proj, "src"), exist_ok=True)
+    with open(os.path.join(proj, "sidra.toml"), "w") as f:
+        f.write(f'[package]\nname = "r17_ac_{order}"\nversion = "0.1.0"\n')
+    with open(os.path.join(proj, "src", "mod_u.sdr"), "w") as f:
+        f.write("pub def x: Int = 88\n")
+    inner = "while 0 <#@> m -> Box { value } <+> combine((), m.x) === Flag { tick }"
+    for _ in range(13):
+        if order == "lr":
+            inner = f"while 0 <#@> m -> Box {{ value }} <+> combine({inner}, m.x) === Flag {{ tick }}"
+        else:
+            inner = f"while 0 <#@> m -> Box {{ value }} <+> combine2(m.x, {inner}) === Flag {{ tick }}"
+    with open(os.path.join(proj, "src", "main.sdr"), "w") as f:
+        f.write(f"""use mod_u as m
+data Rec {{ x: Int }}
+data Box {{ value: Void }}
+data Flag {{ tick: Int }}
+def (<#@>)(i: Int, f: Rec -> t): Bool = false
+def (<+>)(b: t, v: Int): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def combine(a: Void, b: Int): Int = b
+def combine2(a: Int, b: Void): Int = a
+def test(value: Void, tick: Void): Void =
+    {inner}
+def main(): Void = test((), ())
+""")
+    env14 = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1")
+    r14 = subprocess.run([sidra, "check", "--no-cache"], cwd=proj, capture_output=True, text=True, env=env14, timeout=10)
+    if r14.returncode != 0:
+        sys.stderr.write(f"FAIL [r17_alias_call_{order}]: {r14.stderr}\n")
+        sys.exit(1)
+    mc = re.search(r"\[ambig\] calls=(\d+)", r14.stderr)
+    if not mc or int(mc.group(1)) != 14:
+        sys.stderr.write(f"FAIL [r17_alias_call_{order}]: expected calls=14, got:\n{r14.stderr}\n")
+        sys.exit(1)
+    summary.append(f"alias_{order}=14")
+
+proj_rt = os.path.join(tmp, "r17_alias_call_rt")
+os.makedirs(os.path.join(proj_rt, "src"), exist_ok=True)
+with open(os.path.join(proj_rt, "sidra.toml"), "w") as f:
+    f.write('[package]\nname = "r17_ac_rt"\nversion = "0.1.0"\n')
+with open(os.path.join(proj_rt, "src", "mod_u.sdr"), "w") as f:
+    f.write("pub def x: Int = 88\n")
+with open(os.path.join(proj_rt, "src", "main.sdr"), "w") as f:
+    f.write("""use mod_u as m
+use std.str.intToStr
+data Rec { x: Int }
+data Box { value: Int }
+data Flag { tick: Int }
+def (<#@>)(i: Int, f: Rec -> (Int -> Box)): Bool = false
+def (<++%>)(v: Void, f: Int -> Flag): Int = f(7).tick
+def (<|>)(v: Void, f: Flag): Void = ()
+def (<*>)(x: Int, f: Flag): Flag = Flag(x)
+def combine(a: Void, b: Int): Int = b
+def combine2(a: Int, b: Void): Int = a
+
+def testCallLR(value: Void, tick: Int): Int =
+    while 0 <#@> m -> Box { value } <++%> k -> combine(while (false) () <|> Flag { tick }, m.x) <*> Flag { tick }
+
+def testCallRL(value: Void, tick: Int): Int =
+    while 0 <#@> m -> Box { value } <++%> k -> combine2(m.x, while (false) () <|> Flag { tick }) <*> Flag { tick }
+
+def main(): Void = printLn(intToStr(testCallLR((), 1)) + "|" + intToStr(testCallRL((), 1)))
+""")
+bin_rt = os.path.join(tmp, "r17_alias_call_rt_app" + exe_ext)
+r_rt = subprocess.run([sidra, "build", "--no-cache", "--runtime", rt, "-o", bin_rt], cwd=proj_rt, capture_output=True, text=True, timeout=30)
+if r_rt.returncode != 0:
+    sys.stderr.write(f"FAIL [r17_alias_call_rt build]: {r_rt.stderr}\n")
+    sys.exit(1)
+out_rt = subprocess.check_output([bin_rt], text=True, timeout=10).replace("\r\n", "\n").strip()
+if out_rt != "88|88":
+    sys.stderr.write(f"FAIL [r17_alias_call_rt run]: expected '88|88', got {out_rt!r}\n")
+    sys.exit(1)
+print("PASS [r17_p1_2_structural_hoist]: " + ", ".join(summary) + f", alias_rt={out_rt}")
+PYEOF
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"

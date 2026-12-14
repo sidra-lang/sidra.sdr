@@ -74,6 +74,7 @@ use infer.unify.{
     substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots,
     tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, tySubstMarkNumLit, prettyTypeForOrigin, UnannFtvTracker, PendingWarn,
     TySubstTxnMark, tySubstPushTxn, tySubstCommitNestedTxn, tySubstRollbackNestedTxn,
+    tySubstAddPolyOrigin, tySubstPropagatePolyOrigin, tySubstGetPolyOrigins, tySubstClearPolyOrigins, tySubstSlotTrailLen, tySubstCollectBoundPolySince,
     importTrialType, importTrialTypeRec,
     freezeMap, freezeMapWithOverlay, frozenMapEmpty,
     ParFrozenCtx, buildParFrozenCtx, ParInferSnapshot, buildParInferSnapshot, initWorkerInferCtx, emitInferWarn, LamFrame, InferCtx,
@@ -1613,17 +1614,20 @@ def ambigReferencedBoundDecls(f: Form, boundDecls: List VarDecl): List VarDecl =
 }
 
 def ambigRecordPolySlotsInType(ctx: InferCtx, ty: Type, recordRef: Bool, recordLive: Bool): Void = match ty {
-    TyFresh(slot) ->
-        if (mapContains(ctx.ambigActivePolySlots, slot)) {
-            if (recordRef) {
-                ctx.ambigPolyRefSlots <- Cons(slot, @ctx.ambigPolyRefSlots);
-                ctx.ambigPolyRefLen <- @ctx.ambigPolyRefLen + 1
-            };
-            if (recordLive && typeContainsFresh(zonkTypeReadOnly(ctx.subst, TyFresh(slot)))) {
-                ctx.ambigPolyLiveUseSlots <- Cons(slot, @ctx.ambigPolyLiveUseSlots);
-                ctx.ambigPolyLiveUseLen <- @ctx.ambigPolyLiveUseLen + 1
-            }
-        },
+    TyFresh(slot) -> {
+        if (recordRef && mapContains(ctx.ambigActivePolySlots, slot)) {
+            ctx.ambigPolyRefSlots <- Cons(slot, @ctx.ambigPolyRefSlots);
+            ctx.ambigPolyRefLen <- @ctx.ambigPolyRefLen + 1
+        };
+        if (recordLive && typeContainsFresh(zonkTypeReadOnly(ctx.subst, TyFresh(slot)))) {
+            forEach(tySubstGetPolyOrigins(ctx.subst, slot), rootPs ->
+                if (mapContains(ctx.ambigActivePolySlots, rootPs)) {
+                    ctx.ambigPolyLiveUseSlots <- Cons((rootPs, slot), @ctx.ambigPolyLiveUseSlots);
+                    ctx.ambigPolyLiveUseLen <- @ctx.ambigPolyLiveUseLen + 1
+                }
+            )
+        }
+    },
     TyComp(f, x) -> {
         ambigRecordPolySlotsInType(ctx, f, recordRef, recordLive);
         ambigRecordPolySlotsInType(ctx, x, recordRef, recordLive)
@@ -1644,7 +1648,7 @@ def ambigTaintLiveUsesSince(ctx: InferCtx, startLen: Int, onlyIfUnresolved: Bool
         let cur = cell (@ctx.ambigPolyLiveUseSlots);
         while (@rem > 0) {
             match @cur {
-                Cons(ps, tl) -> {
+                Cons((ps, usedSlot), tl) -> {
                     let isPolyA = match mapGet(ctx.ambigActivePolySlots, ps) {
                         Some(b) -> b,
                         None -> false,
@@ -1653,7 +1657,7 @@ def ambigTaintLiveUsesSince(ctx: InferCtx, startLen: Int, onlyIfUnresolved: Bool
                         if (onlyIfPolyA) isPolyA
                         else !onlyIfUnresolved
                             || isPolyA
-                            || typeContainsFresh(zonkTypeReadOnly(ctx.subst, TyFresh(ps)));
+                            || typeContainsFresh(zonkTypeReadOnly(ctx.subst, TyFresh(usedSlot)));
                     if (shouldTaint) {
                         mapInsert(ctx.ambigTaintedPolySlots, ps, true)
                     };
@@ -1665,6 +1669,24 @@ def ambigTaintLiveUsesSince(ctx: InferCtx, startLen: Int, onlyIfUnresolved: Bool
         }
     }
 }
+
+def ambigTaintBoundPolySince(ctx: InferCtx, slotTrailStart: Int, onlyIfUnresolved: Bool, onlyIfPolyA: Bool): Void =
+    forEach(tySubstCollectBoundPolySince(ctx.subst, slotTrailStart), entry -> {
+        let (ps, usedSlot) = entry;
+        match mapGet(ctx.ambigActivePolySlots, ps) {
+            Some(isPolyA) -> {
+                let shouldTaint =
+                    if (onlyIfPolyA) isPolyA
+                    else !onlyIfUnresolved
+                        || isPolyA
+                        || typeContainsFresh(zonkTypeReadOnly(ctx.subst, TyFresh(usedSlot)));
+                if (shouldTaint) {
+                    mapInsert(ctx.ambigTaintedPolySlots, ps, true)
+                }
+            },
+            None -> (),
+        }
+    })
 
 def ambigSlotRefdSince(ctx: InferCtx, startLen: Int, targetSlot: Int): Bool = {
     let curLen = @ctx.ambigPolyRefLen;
@@ -2356,7 +2378,7 @@ data InferTxnSnap {
         itsQualMap: Map String String,
         itsPolyRefSlots: List Int,
         itsPolyRefLen: Int,
-        itsPolyLiveUseSlots: List Int,
+        itsPolyLiveUseSlots: List (Int, Int),
         itsPolyLiveUseLen: Int,
         itsWarnSeq: Int,
         itsLastDiag: Option DiagRecord,
@@ -3037,8 +3059,37 @@ def inferAmbigCond(
             let edgeDeclsCell: Cell (List VarDecl) = cell Nil;
             let lhsUse = ambigHoistSharedInLhs(ctx, info.aciLhs, outerInLoop, env, Nil, None, hasLhsEdgeBound, edgeDeclsCell, withSharedPhs, hoistShared)?;
             let edgeDecls = @edgeDeclsCell;
+            let diffEdgeSet: Map String Bool = mapNew();
+            forEach(edgeDecls, (vd: VarDecl) -> {
+                let isModAlias = any(candAQuals, entry -> { let (k, _) = entry; strStartsWith(k, vd.vname + ".") });
+                if (isModAlias) {
+                    mapInsert(diffEdgeSet, vd.vname, true)
+                } else {
+                    let tyB = zonkType(ctx.subst, schemeBody(vd.vscm));
+                    let optScmA = ambigWithQualOverlay(ctx, candAQuals, () ->
+                        ambigLookupEffectiveScheme(ctx, env, vd.vname)
+                    );
+                    let isSameMono = match optScmA {
+                        Some(scmA) -> match scmA {
+                            ScmMono(_) -> typesEqual(zonkType(ctx.subst, schemeBody(scmA)), tyB),
+                            _ -> false,
+                        },
+                        None -> false,
+                    };
+                    if (!isSameMono) {
+                        mapInsert(diffEdgeSet, vd.vname, true)
+                    }
+                }
+            });
             let suffixInLoop = candAInLoop;
-            let hoistSuffixShared = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl) -> {
+            let hoistSuffixLeaf = (
+                e: Form,
+                inLoopFlag: Bool,
+                realEnv: TypeEnv,
+                boundDecls: List VarDecl,
+                expOpt: Option Type,
+                expandInnerPhs: Bool
+            ) -> {
                 if (!ambigHasNestedAmbig(e) || (hasDeferredTry && formContainsTry(e))) Ok((e, None))
                 else if (candAInLoop != candBInLoop && ambigFormHasLoopControl(e)) Ok((e, None))
                 else {
@@ -3047,17 +3098,22 @@ def inferAmbigCond(
                         _ -> listAppend(boundDecls, edgeDecls),
                     };
                     let capDecls = ambigReferencedBoundDecls(e, allDecls);
+                    let finalizeBody = (infBody: Form) ->
+                        if (expandInnerPhs) {
+                            ambigReplaceMultiPlaceholders(infBody, Nil, sharedValRepls, sharedCallRepls, mapNew(), None)
+                        } else infBody;
                     match capDecls {
                         Nil -> {
                             let liftSnap = ambigBeginTxn(ctx);
                             let savedInLoop = @ctx.inLoop;
                             ctx.inLoop <- inLoopFlag;
                             let inferEnv = withSharedPhs(realEnv);
-                            let ieRes = inferForm(ctx, inferEnv, e);
+                            let ieRes = inferFormExpected(ctx, inferEnv, e, expOpt);
                             ctx.inLoop <- savedInLoop;
                             match ieRes {
-                                Ok(ie) -> {
+                                Ok(ie0) -> {
                                     ambigCommitTxn(ctx, liftSnap);
+                                    let ie = finalizeBody(ie0);
                                     let id = @ctx.unique;
                                     ctx.unique <- id + 1;
                                     let nm = "$ambig_sh$" + intToStr(id);
@@ -3082,19 +3138,6 @@ def inferAmbigCond(
                             let isModAliasEdgeName = (vname: String) ->
                                 !mapContains(innerBoundSet, vname)
                                 && any(candAQuals, entry -> { let (k, _) = entry; strStartsWith(k, vname + ".") });
-                            let hasModAliasEdgeCap = any(capDecls, (vd: VarDecl) -> isModAliasEdgeName(vd.vname));
-                            if (hasModAliasEdgeCap && match e.node { ExBlock(_) -> true, _ -> false }) {
-                                match e.node {
-                                    ExBlock(stmts) -> {
-                                        let nstmts = tryMap(stmts, st -> {
-                                            let (nst, _) = hoistSuffixShared(st, inLoopFlag, realEnv, boundDecls)?;
-                                            Ok(nst)
-                                        })?;
-                                        Ok((Form { pos: e.pos, ty: e.ty, annot: e.annot, node: ExBlock(nstmts) }, None))
-                                    },
-                                    _ -> Ok((e, None)),
-                                }
-                            } else {
                             // Parameterize `e` over captured right-edge / local bindings so both Candidate A
                             // and Candidate B reuse a single inference pass without cross-candidate AST leakage.
                             let liftSnap = ambigBeginTxn(ctx);
@@ -3161,7 +3204,8 @@ def inferAmbigCond(
                             let polySlotEntries = @polySlotEntriesRev;
                             forEach(polySlotEntries, entry -> {
                                 let (ps, isPolyA, _) = entry;
-                                mapInsert(ctx.ambigActivePolySlots, ps, isPolyA)
+                                mapInsert(ctx.ambigActivePolySlots, ps, isPolyA);
+                                tySubstAddPolyOrigin(ctx.subst, ps, [ps])
                             });
                             let refLenBefore = @ctx.ambigPolyRefLen;
                             let savedInLoop = @ctx.inLoop;
@@ -3171,7 +3215,7 @@ def inferAmbigCond(
                                 if (inLoopFlag && ambigFormHasLoopControl(e)) {
                                     let extBinds = listMap(liftDecls, (vd: VarDecl) -> (vd.vname, vd.vscm));
                                     let loopEnv = envExtendManyAt(inferEnv, extBinds, @ctx.lamDepth);
-                                    match inferForm(ctx, loopEnv, e) {
+                                    match inferFormExpected(ctx, loopEnv, e, expOpt) {
                                         Ok(ie) -> {
                                             let capTys = listMap(liftDecls, (vd: VarDecl) -> zonkType(ctx.subst, schemeBody(vd.vscm)));
                                             let resTy = zonkType(ctx.subst, schemeBody(ie.ty));
@@ -3181,7 +3225,10 @@ def inferAmbigCond(
                                     }
                                 } else {
                                     let liftedAbs = mkForm(e.pos, ExAbs(liftDecls, None, e));
-                                    match inferForm(ctx, inferEnv, liftedAbs) {
+                                    let liftExpOpt = mapOption(expOpt, et ->
+                                        TyArr(freshModeVar(ctx), listMap(liftDecls, (vd: VarDecl) -> schemeBody(vd.vscm)), et)
+                                    );
+                                    match inferFormExpected(ctx, inferEnv, liftedAbs, liftExpOpt) {
                                         Ok(infAbs) -> {
                                             let infBody = match infAbs.node { ExAbs(_, _, b) -> b, _ -> infAbs };
                                             Ok((infBody, zonkType(ctx.subst, schemeBody(infAbs.ty)), zonkType(ctx.subst, schemeBody(infBody.ty))))
@@ -3204,9 +3251,13 @@ def inferAmbigCond(
                                 }
                             });
                             match liftRes {
-                                Ok((infBody, fnTy, resTy)) -> {
+                                Ok((infBody0, fnTy, resTy)) -> {
                                     if (!@polyTainted) {
                                         ambigCommitTxn(ctx, liftSnap);
+                                        if (mapLen(ctx.ambigActivePolySlots) == 0) {
+                                            tySubstClearPolyOrigins(ctx.subst)
+                                        };
+                                        let infBody = finalizeBody(infBody0);
                                         let id = @ctx.unique;
                                         ctx.unique <- id + 1;
                                         let nm = "$ambig_sh$" + intToStr(id);
@@ -3260,16 +3311,311 @@ def inferAmbigCond(
                                         }
                                     } else {
                                         ambigRollbackTxn(ctx, liftSnap);
+                                        if (mapLen(ctx.ambigActivePolySlots) == 0) {
+                                            tySubstClearPolyOrigins(ctx.subst)
+                                        };
                                         Ok((e, None))
                                     }
                                 },
                                 Err(_) -> {
                                     ambigRollbackTxn(ctx, liftSnap);
+                                    if (mapLen(ctx.ambigActivePolySlots) == 0) {
+                                        tySubstClearPolyOrigins(ctx.subst)
+                                    };
                                     Ok((e, None))
                                 },
                             }
+                        },
+                    }
+                }
+            };
+            let hoistIndepSubtrees = (
+                sub: Form,
+                inLoopFlag: Bool,
+                realEnv: TypeEnv,
+                boundDecls: List VarDecl,
+                blockedNames: List String,
+                expOpt: Option Type,
+                didHoist: Cell Bool
+            ) -> {
+                if (!ambigHasNestedAmbig(sub) || (hasDeferredTry && formContainsTry(sub))) Ok(sub)
+                else {
+                    let refs: Map String Bool = mapNew();
+                    collectFormFreeVarNames(sub, Nil, refs);
+                    let innerBoundSet: Map String Bool = mapNew();
+                    forEach(boundDecls, (vd: VarDecl) -> mapInsert(innerBoundSet, vd.vname, true));
+                    let usesBlocked = any(blockedNames, nm -> mapContains(refs, nm));
+                    let usesDiffEdge = any(edgeDecls, (vd: VarDecl) ->
+                        mapContains(refs, vd.vname)
+                        && !mapContains(innerBoundSet, vd.vname)
+                        && mapContains(diffEdgeSet, vd.vname)
+                    );
+                    let loopConflict = candAInLoop != candBInLoop && ambigFormHasLoopControl(sub);
+                    let isBareUnannAbs = match sub.node {
+                        ExAbs(ps, _, _) -> match expOpt {
+                            None -> any(ps, (p: VarDecl) -> match p.vscm { ScmSlot -> true, _ -> false }),
+                            Some(_) -> false,
+                        },
+                        _ -> false,
+                    };
+                    if (!usesBlocked && !usesDiffEdge && !loopConflict && !isBareUnannAbs) {
+                        let (nsub, hoistedOpt) = hoistSuffixLeaf(sub, inLoopFlag, realEnv, boundDecls, expOpt, false)?;
+                        match hoistedOpt { Some(_) -> didHoist <- true, None -> () };
+                        Ok(nsub)
+                    } else if (!usesBlocked && !loopConflict && match sub.node { ExAmbigCond(_) -> true, _ -> false }) {
+                        let (nsub, hoistedOpt) = hoistSuffixLeaf(sub, inLoopFlag, realEnv, boundDecls, expOpt, false)?;
+                        match hoistedOpt { Some(_) -> didHoist <- true, None -> () };
+                        Ok(nsub)
+                    } else match sub.node {
+                        ExBlock(stmts) -> {
+                            let nStmts = listLen(stmts);
+                            let idx = cell 0;
+                            let nstmts = tryMap(stmts, st -> {
+                                let i = @idx;
+                                idx <- i + 1;
+                                let stExp = if (i + 1 == nStmts) expOpt else None;
+                                hoistIndepSubtrees(st, inLoopFlag, realEnv, boundDecls, blockedNames, stExp, didHoist)
+                            })?;
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExBlock(nstmts) })
+                        },
+                        ExApply(fnF, args) -> {
+                            let nfn = hoistIndepSubtrees(fnF, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                            let paramTysOpt: Option (List Type) = match nfn.node {
+                                ExVar(fnm) -> match envLookup(withSharedPhs(realEnv), fnm) {
+                                    Some(ScmMono(fnTy)) -> match zonkTypeReadOnly(ctx.subst, fnTy) {
+                                        TyArr(_, pts, _) if (listLen(pts) == listLen(args)) -> Some(pts),
+                                        _ -> None,
+                                    },
+                                    _ -> None,
+                                },
+                                _ -> None,
+                            };
+                            let curPts = cell (match paramTysOpt { Some(pts) -> pts, None -> Nil });
+                            let hasPts = match paramTysOpt { Some(_) -> true, None -> false };
+                            let nargs = tryMap(args, a -> {
+                                let aExp = if (hasPts) match @curPts {
+                                    Cons(pt, rest) -> { curPts <- rest; Some(pt) },
+                                    Nil -> None,
+                                } else None;
+                                hoistIndepSubtrees(a, inLoopFlag, realEnv, boundDecls, blockedNames, aExp, didHoist)
+                            })?;
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExApply(nfn, nargs) })
+                        },
+                        ExTuple(es) -> {
+                            let nes = tryMap(es, x -> hoistIndepSubtrees(x, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist))?;
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExTuple(nes) })
+                        },
+                        ExList(es) -> {
+                            let nes = tryMap(es, x -> hoistIndepSubtrees(x, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist))?;
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExList(nes) })
+                        },
+                        ExStructInit(cn, fs) -> {
+                            let nfs = tryMap(fs, entry -> {
+                                let (fnm, fv) = entry;
+                                let nfv = hoistIndepSubtrees(fv, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                                Ok((fnm, nfv))
+                            })?;
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExStructInit(cn, nfs) })
+                        },
+                        ExStructUpdate(cn, base, fs) -> {
+                            let nbase = hoistIndepSubtrees(base, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                            let nfs = tryMap(fs, entry -> {
+                                let (fnm, fv) = entry;
+                                let nfv = hoistIndepSubtrees(fv, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                                Ok((fnm, nfv))
+                            })?;
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExStructUpdate(cn, nbase, nfs) })
+                        },
+                        ExBin(op, l, r) -> {
+                            let nl = hoistIndepSubtrees(l, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                            let nr = hoistIndepSubtrees(r, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExBin(op, nl, nr) })
+                        },
+                        ExUn(op, x) -> {
+                            let nx = hoistIndepSubtrees(x, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExUn(op, nx) })
+                        },
+                        ExField(base, fld) -> {
+                            let nbase = hoistIndepSubtrees(base, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExField(nbase, fld) })
+                        },
+                        ExIf(c, t, el) -> {
+                            let nc = hoistIndepSubtrees(c, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                            let nt = hoistIndepSubtrees(t, inLoopFlag, realEnv, boundDecls, blockedNames, expOpt, didHoist)?;
+                            let nel = hoistIndepSubtrees(el, inLoopFlag, realEnv, boundDecls, blockedNames, expOpt, didHoist)?;
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExIf(nc, nt, nel) })
+                        },
+                        ExWhile(c, b) -> {
+                            let nc = hoistIndepSubtrees(c, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                            let nb = hoistIndepSubtrees(b, true, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExWhile(nc, nb) })
+                        },
+                        ExFor(pat, iter, b, stopOpt) -> {
+                            let niter = hoistIndepSubtrees(iter, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                            let nstop = match stopOpt {
+                                Some(sc) -> Some(hoistIndepSubtrees(sc, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?),
+                                None -> None,
+                            };
+                            let bBlocked = listAppend(patBoundNames(pat, Nil), blockedNames);
+                            let nb = match b.node {
+                                ExLoopContract(invs, decs, innerB) -> {
+                                    let ninvs = tryMap(invs, entry -> {
+                                        let (sp0, ef) = entry;
+                                        let nef = hoistIndepSubtrees(ef, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                                        Ok((sp0, nef))
+                                    })?;
+                                    let ndecs = tryMap(decs, entry -> {
+                                        let (sp0, ef) = entry;
+                                        let nef = hoistIndepSubtrees(ef, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                                        Ok((sp0, nef))
+                                    })?;
+                                    let ninner = hoistIndepSubtrees(innerB, true, realEnv, boundDecls, bBlocked, None, didHoist)?;
+                                    Form { pos: b.pos, ty: b.ty, annot: b.annot, node: ExLoopContract(ninvs, ndecs, ninner) }
+                                },
+                                _ -> hoistIndepSubtrees(b, true, realEnv, boundDecls, bBlocked, None, didHoist)?,
+                            };
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExFor(pat, niter, nb, nstop) })
+                        },
+                        ExAbs(ps, rt, body) -> {
+                            let bBlocked = listAppend(listMap(ps, (p: VarDecl) -> p.vname), blockedNames);
+                            let nbody = hoistIndepSubtrees(body, false, realEnv, boundDecls, bBlocked, None, didHoist)?;
+                            Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExAbs(ps, rt, nbody) })
+                        },
+                        ExLet(vd, v, b) -> {
+                            let vBlocked = match v.node { ExAbs(_, _, _) -> Cons(vd.vname, blockedNames), _ -> blockedNames };
+                            let nv = hoistIndepSubtrees(v, inLoopFlag, realEnv, boundDecls, vBlocked, None, didHoist)?;
+                            if (!ambigHasNestedAmbig(b)) {
+                                Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExLet(vd, nv, b) })
+                            } else {
+                                let vRefs: Map String Bool = mapNew();
+                                collectFormFreeVarNames(nv, Nil, vRefs);
+                                let vUsesBlocked = any(vBlocked, nm -> mapContains(vRefs, nm));
+                                let vUsesDiffEdge = any(edgeDecls, (ed: VarDecl) ->
+                                    mapContains(vRefs, ed.vname)
+                                    && !mapContains(innerBoundSet, ed.vname)
+                                    && mapContains(diffEdgeSet, ed.vname)
+                                );
+                                let vLoopConflict = candAInLoop != candBInLoop && ambigFormHasLoopControl(nv);
+                                let letScmOpt =
+                                    if (!vUsesBlocked && !vUsesDiffEdge && !vLoopConflict) {
+                                        match vd.vscm {
+                                            ScmSlot -> match ambigProbeExprTypeInEnv(ctx, withSharedPhs(realEnv), nv, inLoopFlag) {
+                                                Some(vt) -> Some(ScmMono(vt)),
+                                                None -> None,
+                                            },
+                                            existing -> match expandScheme(ctx, existing, sub.pos) {
+                                                Ok(es) -> Some(es),
+                                                Err(_) -> None,
+                                            },
+                                        }
+                                    } else None;
+                                match letScmOpt {
+                                    Some(letScm) -> {
+                                        let innerEnv = envExtendAt(realEnv, vd.vname, letScm, @ctx.lamDepth);
+                                        let bound2 = match letScm {
+                                            ScmMono(_) -> Cons(VarDecl { vname: vd.vname, vscm: letScm }, boundDecls),
+                                            _ -> boundDecls,
+                                        };
+                                        let bBlocked2 = listFilter(blockedNames, nm -> nm != vd.vname);
+                                        let nb = hoistIndepSubtrees(b, inLoopFlag, innerEnv, bound2, bBlocked2, expOpt, didHoist)?;
+                                        Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExLet(vd, nv, nb) })
+                                    },
+                                    None -> {
+                                        let bBlocked = Cons(vd.vname, blockedNames);
+                                        let nb = hoistIndepSubtrees(b, inLoopFlag, realEnv, boundDecls, bBlocked, expOpt, didHoist)?;
+                                        Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExLet(vd, nv, nb) })
+                                    },
+                                }
                             }
                         },
+                        ExMatch(scrut, arms) -> {
+                            let nscrut = hoistIndepSubtrees(scrut, inLoopFlag, realEnv, boundDecls, blockedNames, None, didHoist)?;
+                            let singleDestrRes = match arms {
+                                Cons(arm, Nil) if (match arm.guard { None -> true, Some(_) -> false } && ambigHasNestedAmbig(arm.body)) -> {
+                                    let sRefs: Map String Bool = mapNew();
+                                    collectFormFreeVarNames(nscrut, Nil, sRefs);
+                                    let sUsesBlocked = any(blockedNames, nm -> mapContains(sRefs, nm));
+                                    let sUsesDiffEdge = any(edgeDecls, (ed: VarDecl) ->
+                                        mapContains(sRefs, ed.vname)
+                                        && !mapContains(innerBoundSet, ed.vname)
+                                        && mapContains(diffEdgeSet, ed.vname)
+                                    );
+                                    if (!sUsesBlocked && !sUsesDiffEdge) {
+                                        match ambigProbeExprTypeInEnv(ctx, withSharedPhs(realEnv), nscrut, inLoopFlag) {
+                                            Some(scrutTy) -> {
+                                                let subMark = tySubstPushTxn(ctx.subst);
+                                                let seenVars = cell Nil;
+                                                match inferPatternInner(ctx, arm.pat, Some(scrutTy), seenVars, sub.pos) {
+                                                    Ok((_, patTy, patBinds)) -> match unifyTypes(ctx.subst, scrutTy, patTy, sub.pos) {
+                                                        Ok(_) -> {
+                                                            tySubstCommitNestedTxn(ctx.subst, subMark);
+                                                            let pnames = patBoundNames(arm.pat, Nil);
+                                                            let pdecls = listMap(patBinds, pair -> {
+                                                                let (nm, scm) = pair;
+                                                                VarDecl { vname: nm, vscm: ScmMono(zonkType(ctx.subst, schemeBody(scm))) }
+                                                            });
+                                                            let armEnv = envExtendManyAt(realEnv, patBinds, @ctx.lamDepth);
+                                                            let bound2 = listAppend(listRev(pdecls), boundDecls);
+                                                            let bBlocked2 = listFilter(blockedNames, nm -> !listContainsStr(pnames, nm));
+                                                            Some((arm, armEnv, bound2, bBlocked2))
+                                                        },
+                                                        Err(_) -> { tySubstRollbackNestedTxn(ctx.subst, subMark); None },
+                                                    },
+                                                    Err(_) -> { tySubstRollbackNestedTxn(ctx.subst, subMark); None },
+                                                }
+                                            },
+                                            _ -> None,
+                                        }
+                                    } else None
+                                },
+                                _ -> None,
+                            };
+                            match singleDestrRes {
+                                Some((arm, armEnv, bound2, bBlocked2)) -> {
+                                    let nb = hoistIndepSubtrees(arm.body, inLoopFlag, armEnv, bound2, bBlocked2, expOpt, didHoist)?;
+                                    Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExMatch(nscrut, [MatchArm { pat: arm.pat, guard: None, body: nb }]) })
+                                },
+                                None -> {
+                                    let narms = tryMap(arms, (arm: MatchArm) -> {
+                                        let aBlocked = listAppend(patBoundNames(arm.pat, Nil), blockedNames);
+                                        let ng = match arm.guard {
+                                            Some(g) -> Some(hoistIndepSubtrees(g, inLoopFlag, realEnv, boundDecls, aBlocked, None, didHoist)?),
+                                            None -> None,
+                                        };
+                                        let nb = hoistIndepSubtrees(arm.body, inLoopFlag, realEnv, boundDecls, aBlocked, expOpt, didHoist)?;
+                                        Ok(MatchArm { pat: arm.pat, guard: ng, body: nb })
+                                    })?;
+                                    Ok(Form { pos: sub.pos, ty: sub.ty, annot: sub.annot, node: ExMatch(nscrut, narms) })
+                                },
+                            }
+                        },
+                        _ -> Ok(sub),
+                    }
+                }
+            };
+            let hoistSuffixShared = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl) -> {
+                if (!ambigHasNestedAmbig(e) || (hasDeferredTry && formContainsTry(e))) Ok((e, None))
+                else {
+                    let refs: Map String Bool = mapNew();
+                    collectFormFreeVarNames(e, Nil, refs);
+                    let innerBoundSet: Map String Bool = mapNew();
+                    forEach(boundDecls, (vd: VarDecl) -> mapInsert(innerBoundSet, vd.vname, true));
+                    let usesDiffEdge = any(edgeDecls, (vd: VarDecl) ->
+                        mapContains(refs, vd.vname)
+                        && !mapContains(innerBoundSet, vd.vname)
+                        && mapContains(diffEdgeSet, vd.vname)
+                    );
+                    let loopConflict = candAInLoop != candBInLoop && ambigFormHasLoopControl(e);
+                    if (!usesDiffEdge && !loopConflict) {
+                        hoistSuffixLeaf(e, inLoopFlag, realEnv, boundDecls, None, false)
+                    } else {
+                        let didHoist = cell false;
+                        let e1 = hoistIndepSubtrees(e, inLoopFlag, realEnv, boundDecls, Nil, None, didHoist)?;
+                        if (!ambigHasNestedAmbig(e1) || (candAInLoop != candBInLoop && ambigFormHasLoopControl(e1))) {
+                            Ok((e1, None))
+                        } else {
+                            hoistSuffixLeaf(e1, inLoopFlag, realEnv, boundDecls, None, @didHoist)
+                        }
                     }
                 }
             };
@@ -3390,6 +3736,7 @@ def inferAmbigCond(
                 };
                 let liveBeforeA = @ctx.ambigPolyLiveUseLen;
                 let snapA = ambigBeginTxn(ctx);
+                let slotMarkBeforeA = tySubstSlotTrailLen(ctx.subst);
                 let resA = match candARes {
                     Ok(ca) -> ambigWithQualOverlay(ctx, candAQuals, () ->
                         inferFormExpected(ctx, @sharedEnvCell, ca, expectedOpt)
@@ -3404,7 +3751,8 @@ def inferAmbigCond(
                 };
                 let resAIsOk = match resA { Ok(_) -> true, Err(_) -> false };
                 if (mapLen(ctx.ambigActivePolySlots) > 0) {
-                    ambigTaintLiveUsesSince(ctx, liveBeforeA, !okA, !resAIsOk)
+                    ambigTaintLiveUsesSince(ctx, liveBeforeA, !okA, !resAIsOk);
+                    ambigTaintBoundPolySince(ctx, slotMarkBeforeA, !okA, !resAIsOk)
                 };
                 if (okA) {
                     ambigCommitTxn(ctx, snapA);
@@ -3433,10 +3781,17 @@ def inferAmbigCond(
                     } else {
                         ambigRollbackTxn(ctx, snapB);
                         match resA {
-                            Err(errA) -> {
-                                diagRestoreLastError(errDiagA);
-                                Err(errA)
-                            },
+                            Err(errA) ->
+                                if (@hasSharedHoist && strContains(errA, "$ambig_sh$")) {
+                                    let origCandA = buildCandAWith(info.aciLhs, pfs, info.aciTail)?;
+                                    let finalOrigA = desugarCand(origCandA)?;
+                                    ambigWithQualOverlay(ctx, candAQuals, () ->
+                                        inferFormExpected(ctx, env, finalOrigA, expectedOpt)
+                                    )
+                                } else {
+                                    diagRestoreLastError(errDiagA);
+                                    Err(errA)
+                                },
                             Ok(_) -> {
                                 let finalA = candARes?;
                                 let infA2 = ambigWithQualOverlay(ctx, candAQuals, () ->
@@ -4662,6 +5017,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 },
                 None -> if (match targetStructTy { TyVar(_) -> true, TyFresh(_) -> true, _ -> false }) {
                     let resTy = freshVar(ctx);
+                    tySubstPropagatePolyOrigin(ctx.subst, targetStructTy, resTy);
                     ctx.pendingFields <- Cons(PendingFieldConstraint {
                         pfcBaseTy: targetStructTy,
                         pfcField: fieldName,

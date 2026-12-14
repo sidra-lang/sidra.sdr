@@ -5,8 +5,8 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listAppend, listLen, listMap, listRev}
 use std.control.{forEach, foldl, any, tryForEach, tryMap}
-use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecPop, vecClear, vecGetOr}
-use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapLen, mapKeys, mapEntries}
+use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecPop, vecClear, vecGet, vecGetOr}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapClear, mapLen, mapKeys, mapEntries}
 use std.hash.hash
 use std.str.{intToStr, strJoin, strStartsWith}
 use std.bytes.{bytesNew, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
@@ -148,6 +148,8 @@ pub data TySubst {
         tsNamedTrail: Vec (String, Option Type),
         tsNumLitKind: Map Int Bool,
         tsNumLitTrail: Vec (Int, Option Bool),
+        tsPolyOrigin: Map Int (List Int),
+        tsPolyOriginTrail: Vec (Int, Option (List Int)),
     },
 }
 
@@ -171,6 +173,8 @@ pub def tySubstNew(): TySubst = TySubst {
     tsNamedTrail: vecNew(),
     tsNumLitKind: mapNew(),
     tsNumLitTrail: vecNew(),
+    tsPolyOrigin: mapNew(),
+    tsPolyOriginTrail: vecNew(),
 }
 
 // Dense flat-array-backed substitution for `InferCtx.subst`, where fresh tyvar IDs grow
@@ -191,6 +195,8 @@ pub def tySubstWithCap(cap: Int): TySubst = TySubst {
     tsNamedTrail: vecNew(),
     tsNumLitKind: mapNew(),
     tsNumLitTrail: vecNew(),
+    tsPolyOrigin: mapNew(),
+    tsPolyOriginTrail: vecNew(),
 }
 
 pub def tySubstTrailOps(sub: TySubst): Int = @sub.tsTrailOps
@@ -243,7 +249,133 @@ pub def substGetSlot(sub: TySubst, slot: Int): Option Type =
         if (slot < arrayLen(arr)) arrayGet(arr, slot) else None
     }
 
+def intListContains(xs: List Int, target: Int): Bool = match xs {
+    Nil -> false,
+    Cons(h, t) -> if (h == target) true else intListContains(t, target),
+}
+
+def intListMergeUnique(base: List Int, extras: List Int): (List Int, Bool) = match extras {
+    Nil -> (base, false),
+    Cons(h, t) ->
+        if (intListContains(base, h)) intListMergeUnique(base, t)
+        else {
+            let (merged, _) = intListMergeUnique(Cons(h, base), t);
+            (merged, true)
+        },
+}
+
+pub def tySubstAddPolyOrigin(sub: TySubst, slot: Int, origins: List Int): Void =
+    match origins {
+        Nil -> (),
+        _ -> {
+            let prevOpt = mapGet(sub.tsPolyOrigin, slot);
+            let prev = match prevOpt { Some(xs) -> xs, None -> Nil };
+            let (merged, changed) = intListMergeUnique(prev, origins);
+            if (changed) {
+                if (@sub.tsTrailActive) {
+                    vecPush(sub.tsPolyOriginTrail, (slot, prevOpt));
+                    sub.tsTrailOps <- @sub.tsTrailOps + 1
+                };
+                mapInsert(sub.tsPolyOrigin, slot, merged)
+            }
+        },
+    }
+
+def tySubstCollectPolyOriginsRec(sub: TySubst, ty: Type, acc: Cell (List Int)): Void = match ty {
+    TyFresh(s) -> match mapGet(sub.tsPolyOrigin, s) {
+        Some(os) -> {
+            let (merged, _) = intListMergeUnique(@acc, os);
+            acc <- merged
+        },
+        None -> (),
+    },
+    TyComp(f, x) -> {
+        tySubstCollectPolyOriginsRec(sub, f, acc);
+        tySubstCollectPolyOriginsRec(sub, x, acc)
+    },
+    TyTuple(ts) -> forEach(ts, t -> tySubstCollectPolyOriginsRec(sub, t, acc)),
+    TyArr(m, ps, r) -> {
+        tySubstCollectPolyOriginsRec(sub, m, acc);
+        forEach(ps, t -> tySubstCollectPolyOriginsRec(sub, t, acc));
+        tySubstCollectPolyOriginsRec(sub, r, acc)
+    },
+    _ -> (),
+}
+
+def tySubstPropagateOriginsToTypeRec(sub: TySubst, ty: Type, origins: List Int): Void = match ty {
+    TyFresh(s) -> tySubstAddPolyOrigin(sub, s, origins),
+    TyComp(f, x) -> {
+        tySubstPropagateOriginsToTypeRec(sub, f, origins);
+        tySubstPropagateOriginsToTypeRec(sub, x, origins)
+    },
+    TyTuple(ts) -> forEach(ts, t -> tySubstPropagateOriginsToTypeRec(sub, t, origins)),
+    TyArr(m, ps, r) -> {
+        tySubstPropagateOriginsToTypeRec(sub, m, origins);
+        forEach(ps, t -> tySubstPropagateOriginsToTypeRec(sub, t, origins));
+        tySubstPropagateOriginsToTypeRec(sub, r, origins)
+    },
+    _ -> (),
+}
+
+pub def tySubstPropagatePolyOrigin(sub: TySubst, srcTy: Type, dstTy: Type): Void =
+    if (mapLen(sub.tsPolyOrigin) > 0) {
+        let acc: Cell (List Int) = cell Nil;
+        tySubstCollectPolyOriginsRec(sub, srcTy, acc);
+        tySubstCollectPolyOriginsRec(sub, zonkTypeReadOnly(sub, srcTy), acc);
+        match @acc {
+            Nil -> (),
+            os -> tySubstPropagateOriginsToTypeRec(sub, zonkTypeReadOnly(sub, dstTy), os),
+        }
+    }
+
+pub def tySubstGetPolyOrigins(sub: TySubst, slot: Int): List Int =
+    if (mapLen(sub.tsPolyOrigin) == 0) Nil
+    else match mapGet(sub.tsPolyOrigin, slot) {
+        Some(os) -> os,
+        None -> Nil,
+    }
+
+pub def tySubstClearPolyOrigins(sub: TySubst): Void =
+    if (!@sub.tsTrailActive && mapLen(sub.tsPolyOrigin) > 0) {
+        mapClear(sub.tsPolyOrigin)
+    }
+
+pub def tySubstSlotTrailLen(sub: TySubst): Int = vecLen(sub.tsSlotTrail)
+
+pub def tySubstCollectBoundPolySince(sub: TySubst, startIdx: Int): List (Int, Int) =
+    if (mapLen(sub.tsPolyOrigin) == 0) Nil
+    else {
+        let n = vecLen(sub.tsSlotTrail);
+        let i = cell startIdx;
+        let out: Cell (List (Int, Int)) = cell Nil;
+        while (@i < n) {
+            let idx = @i;
+            match vecGet(sub.tsSlotTrail, idx) {
+                Some((slot, None, _)) -> match mapGet(sub.tsPolyOrigin, slot) {
+                    Some(os) -> forEach(os, rootPs -> out <- Cons((rootPs, slot), @out)),
+                    None -> (),
+                },
+                _ -> (),
+            };
+            i <- idx + 1
+        };
+        @out
+    }
+
 pub def substInsertSlot(sub: TySubst, slot: Int, ty: Type): Void = {
+    if (mapLen(sub.tsPolyOrigin) > 0) {
+        let zty = zonkTypeReadOnly(sub, ty);
+        match mapGet(sub.tsPolyOrigin, slot) {
+            Some(slotOrigins) -> tySubstPropagateOriginsToTypeRec(sub, zty, slotOrigins),
+            None -> (),
+        };
+        let tyOrigins: Cell (List Int) = cell Nil;
+        tySubstCollectPolyOriginsRec(sub, zty, tyOrigins);
+        match @tyOrigins {
+            Nil -> (),
+            os -> tySubstAddPolyOrigin(sub, slot, os),
+        }
+    };
     let wasWatched = match @sub.tsWatched {
         Some(w) if (slot >= 0 && slot < arrayLen(w) && arrayGet(w, slot)) -> {
             arraySet(w, slot, false);
@@ -358,11 +490,12 @@ pub data TySubstTxnMark {
         tstmSlotLen: Int,
         tstmNamedLen: Int,
         tstmNumLitLen: Int,
+        tstmPolyOriginLen: Int,
         tstmPrevTouched: List Int,
     },
 }
 
-def tySubstUnwindToMarks(sub: TySubst, slotMark: Int, namedMark: Int, numLitMark: Int): Void = {
+def tySubstUnwindToMarks(sub: TySubst, slotMark: Int, namedMark: Int, numLitMark: Int, polyOriginMark: Int): Void = {
     while (vecLen(sub.tsSlotTrail) > slotMark) {
         match vecPop(sub.tsSlotTrail) {
             Some((slot, prevOpt, wasWatched)) -> {
@@ -396,6 +529,18 @@ def tySubstUnwindToMarks(sub: TySubst, slotMark: Int, namedMark: Int, numLitMark
             },
             None -> (),
         }
+    };
+    while (vecLen(sub.tsPolyOriginTrail) > polyOriginMark) {
+        match vecPop(sub.tsPolyOriginTrail) {
+            Some((slot, prevOpt)) -> {
+                sub.tsTrailOps <- @sub.tsTrailOps + 1;
+                match prevOpt {
+                    Some(os) -> mapInsert(sub.tsPolyOrigin, slot, os),
+                    None -> { let _ = mapRemove(sub.tsPolyOrigin, slot); () },
+                }
+            },
+            None -> (),
+        }
     }
 }
 
@@ -404,6 +549,7 @@ pub def tySubstPushTxn(sub: TySubst): TySubstTxnMark = {
         tstmSlotLen: vecLen(sub.tsSlotTrail),
         tstmNamedLen: vecLen(sub.tsNamedTrail),
         tstmNumLitLen: vecLen(sub.tsNumLitTrail),
+        tstmPolyOriginLen: vecLen(sub.tsPolyOriginTrail),
         tstmPrevTouched: @sub.tsTouchedSlots,
     };
     sub.tsTrailDepth <- @sub.tsTrailDepth + 1;
@@ -418,7 +564,8 @@ pub def tySubstCommitNestedTxn(sub: TySubst, _mark: TySubstTxnMark): Void = {
         sub.tsTrailActive <- false;
         vecClear(sub.tsSlotTrail);
         vecClear(sub.tsNamedTrail);
-        vecClear(sub.tsNumLitTrail)
+        vecClear(sub.tsNumLitTrail);
+        vecClear(sub.tsPolyOriginTrail)
     } else {
         sub.tsTrailDepth <- nextDepth;
         sub.tsTrailActive <- true
@@ -427,7 +574,7 @@ pub def tySubstCommitNestedTxn(sub: TySubst, _mark: TySubstTxnMark): Void = {
 
 pub def tySubstRollbackNestedTxn(sub: TySubst, mark: TySubstTxnMark): Void = {
     sub.tsTrailActive <- false;
-    tySubstUnwindToMarks(sub, mark.tstmSlotLen, mark.tstmNamedLen, mark.tstmNumLitLen);
+    tySubstUnwindToMarks(sub, mark.tstmSlotLen, mark.tstmNamedLen, mark.tstmNumLitLen, mark.tstmPolyOriginLen);
     let nextDepth = @sub.tsTrailDepth - 1;
     if (nextDepth <= 0) {
         sub.tsTrailDepth <- 0;
@@ -443,6 +590,7 @@ pub def tySubstBeginTxn(sub: TySubst): List Int = {
     vecClear(sub.tsSlotTrail);
     vecClear(sub.tsNamedTrail);
     vecClear(sub.tsNumLitTrail);
+    vecClear(sub.tsPolyOriginTrail);
     sub.tsTrailDepth <- 1;
     sub.tsTrailActive <- true;
     @sub.tsTouchedSlots
@@ -453,12 +601,13 @@ pub def tySubstCommitTxn(sub: TySubst): Void = {
     sub.tsTrailActive <- false;
     vecClear(sub.tsSlotTrail);
     vecClear(sub.tsNamedTrail);
-    vecClear(sub.tsNumLitTrail)
+    vecClear(sub.tsNumLitTrail);
+    vecClear(sub.tsPolyOriginTrail)
 }
 
 pub def tySubstRollbackTxn(sub: TySubst, savedTouched: List Int): Void = {
     sub.tsTrailActive <- false;
-    tySubstUnwindToMarks(sub, 0, 0, 0);
+    tySubstUnwindToMarks(sub, 0, 0, 0, 0);
     sub.tsTrailDepth <- 0;
     sub.tsTouchedSlots <- savedTouched
 }
@@ -865,7 +1014,7 @@ pub data InferCtx {
     ambigTaintedPolySlots: Map Int Bool,
     ambigPolyRefSlots: Cell (List Int),
     ambigPolyRefLen: Cell Int,
-    ambigPolyLiveUseSlots: Cell (List Int),
+    ambigPolyLiveUseSlots: Cell (List (Int, Int)),
     ambigPolyLiveUseLen: Cell Int,
     scopedCache: Map String Bool,
     usedGlobalFieldInferFids: Map Int Bool,
@@ -3442,10 +3591,17 @@ pub def makeAmbigProbeEnv(ctx: InferCtx, env: TypeEnv): TypeEnv = {
     }
 }
 
-pub def cloneInferCtxForAmbigProbe(ctx: InferCtx, allowTryUnwrap: Bool, inLoopVal: Bool): InferCtx =
+pub def cloneInferCtxForAmbigProbe(ctx: InferCtx, allowTryUnwrap: Bool, inLoopVal: Bool): InferCtx = {
+    let pSub = tySubstNew();
+    if (mapLen(ctx.subst.tsPolyOrigin) > 0) {
+        forEach(mapEntries(ctx.subst.tsPolyOrigin), entry -> {
+            let (k, v) = entry;
+            mapInsert(pSub.tsPolyOrigin, k, v)
+        })
+    };
     InferCtx {
         unique: cell @ctx.unique,
-        subst: tySubstNew(),
+        subst: pSub,
         kindUnique: cell @ctx.kindUnique,
         kindSubst: mapNew(),
         mutTyConKinds: ctx.mutTyConKinds,
@@ -3499,6 +3655,7 @@ pub def cloneInferCtxForAmbigProbe(ctx: InferCtx, allowTryUnwrap: Bool, inLoopVa
         probeUnwrapTry: allowTryUnwrap,
         frozenCtx: ctx.frozenCtx,
     }
+}
 
 pub def cloneInferCtxForPass6Retry(
     ctx: InferCtx,
