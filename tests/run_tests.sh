@@ -34957,24 +34957,11 @@ defer printLn("script_defer:" + std.str.intToStr(@c))
 c <- 77
 EOF
 assert_eq "defer_script_mode" "script_defer:77" "$("$SIDRA_BIN" run --no-project "$T124_DIR/script_defer.sdr")"
-# Negative compile-fail diagnostics
-for neg_spec in \
-    "try_in_defer|cannot escape a \`defer\`|use std.result.{Result, Ok, Err}
-def f(): Result Int String = Err(\"e\")
-def main(): Result Int String = { defer { let _ = f()?; () }; Ok(0) }" \
-    "break_in_defer|inside a \`for\` or \`while\`|def main(): Void = { while (true) { defer break; () } }" \
-    "nonvoid_defer|expected \`Void\`|def main(): Void = { defer 42; () }" \
-    "defer_outside_block|only allowed inside|def main(): Void = defer ()" \
-    "defer_in_contract|not allowed inside contract|def f(x: Int): Int requires { defer (); x > 0 } = x
-def main(): Void = ()" \
-    "drop_builtin_int|cannot implement \`Drop\` for built-in|instance Drop Int { def drop(_) = () }
-def main(): Void = ()" \
-    "drop_blanket_tyvar|cannot implement \`Drop\` for non-nominal|instance Drop a { def drop(_) = () }
-def main(): Void = ()"
-do
-    neg_name="$(printf '%s' "$neg_spec" | cut -d'|' -f1)"
-    neg_pat="$(printf '%s' "$neg_spec" | cut -d'|' -f2)"
-    neg_src="$(printf '%s' "$neg_spec" | cut -d'|' -f3-)"
+# Negative compile-fail diagnostics (3-arg helper avoids multi-line `cut` / `grep -F` pattern splitting)
+check_defer_drop_neg() {
+    neg_name="$1"
+    neg_pat="$2"
+    neg_src="$3"
     printf '%s\n' "$neg_src" > "$T124_DIR/neg_${neg_name}.sdr"
     set +e
     neg_out="$("$SIDRA_BIN" check --no-cache --no-project "$T124_DIR/neg_${neg_name}.sdr" 2>&1)"
@@ -34984,7 +34971,42 @@ do
         echo "FAIL [defer_drop_neg_${neg_name}]: expected failure matching '$neg_pat', rc=$neg_rc out=$neg_out" >&2
         exit 1
     fi
-done
+}
+check_defer_drop_neg "try_in_defer" "cannot escape a \`defer\`" 'use std.result.{Result, Ok, Err}
+def f(): Result Int String = Err("e")
+def main(): Result Int String = { defer { let _ = f()?; () }; Ok(0) }'
+check_defer_drop_neg "break_in_defer" "inside a \`for\` or \`while\`" 'def main(): Void = { while (true) { defer break; () } }'
+check_defer_drop_neg "continue_in_defer" "inside a \`for\` or \`while\`" 'def main(): Void = { while (true) { defer continue; () } }'
+check_defer_drop_neg "nonvoid_defer" "expected \`Void\`" 'def main(): Void = { defer 42; () }'
+check_defer_drop_neg "defer_outside_block" "only allowed inside" 'def main(): Void = defer ()'
+check_defer_drop_neg "defer_in_requires" "Contract error" 'def f(x: Int): Int
+  requires { defer (); x > 0 }
+= x
+def main(): Void = ()'
+check_defer_drop_neg "defer_in_ensures" "Contract error" 'def f(x: Int): Int
+  ensures r -> { defer (); r == x }
+= x
+def main(): Void = ()'
+check_defer_drop_neg "defer_in_decreases" "Contract error" 'def f(n: Int): Int
+  decreases { defer (); n }
+= if (n <= 0) 0 else f(n - 1)
+def main(): Void = ()'
+check_defer_drop_neg "defer_in_invariant" "Contract error" 'def main(): Void = {
+    let i = cell 0;
+    while (@i < 1)
+      invariant { defer (); @i >= 0 }
+    { i <- @i + 1 }
+}'
+check_defer_drop_neg "defer_in_assert" "Contract error" 'def main(): Void = assert({ defer (); true })'
+check_defer_drop_neg "defer_in_assume" "Contract error" 'def main(): Void = assume({ defer (); true })'
+check_defer_drop_neg "assert_first_class_alias" "cannot be used as a first-class value" 'def main(): Void = { let f = assert; f({ defer (); true }) }'
+check_defer_drop_neg "assert_first_class_arg" "cannot be used as a first-class value" 'def apply(f: Bool -> Void): Void = f(true)
+def main(): Void = apply(assert)'
+check_defer_drop_neg "assume_first_class_alias" "cannot be used as a first-class value" 'def main(): Void = { let f = assume; f(true) }'
+check_defer_drop_neg "drop_builtin_int" "cannot implement \`Drop\` for built-in" 'instance Drop Int { def drop(_) = () }
+def main(): Void = ()'
+check_defer_drop_neg "drop_blanket_tyvar" "cannot implement \`Drop\` for non-nominal" 'instance Drop a { def drop(_) = () }
+def main(): Void = ()'
 # Formatter preserves `defer` cleanly
 "$SIDRA_BIN" fmt --stdout tests/defer_drop_test.sdr > "$T124_DIR/formatted.sdr"
 "$SIDRA_BIN" check --no-cache --no-project "$T124_DIR/formatted.sdr" >/dev/null
