@@ -35100,6 +35100,93 @@ if [ "$finopt_rc" -eq 0 ] || ! printf '%s\n' "$finopt_out" | grep -qF "Drop erro
     echo "FAIL [defer_drop_r4_neg_finite_option]: expected Drop error, rc=$finopt_rc out=$finopt_out" >&2
     exit 1
 fi
+# R5 P1-8: mixed/closure/async non-regular recursive growth via LayTree must fail fast with `Drop error`
+check_r5_growth_neg() {
+    g_name="$1"
+    g_src="$2"
+    printf '%s\n' "$g_src" > "$T125_DIR/${g_name}.sdr"
+    set +e
+    g_out="$("$SIDRA_BIN" --no-project --no-cache -e -o "$T125_DIR/${g_name}.ll" "$T125_DIR/${g_name}.sdr" 2>&1)"
+    g_rc=$?
+    set -e
+    if [ "$g_rc" -eq 0 ] || ! printf '%s\n' "$g_out" | grep -qF "Drop error"; then
+        echo "FAIL [defer_drop_${g_name}]: expected Drop error, rc=$g_rc out=$g_out" >&2
+        exit 1
+    fi
+}
+check_r5_growth_neg "r5_growth_mixed" 'use std.option.Option
+data T { x: Int }
+instance Drop T { def drop(t: T): Void = printLn("drop") }
+data Grow a { Leaf(a), More(Grow (Option a)) }
+def choose(x: T, c: Bool): Grow T = if (c) Leaf(x) else Leaf(T { x: 2 })
+def main(): Void = { let t = T { x: 1 }; { let _g = choose(t, true); () }; () }'
+check_r5_growth_neg "r5_growth_closure" 'use std.option.Option
+data T { x: Int }
+instance Drop T { def drop(t: T): Void = printLn("drop") }
+data Grow a { Leaf(a), More(Grow (Option a)) }
+def main(): Void = { let t = T { x: 1 }; let f = (c: Bool) -> if (c) Leaf(t) else Leaf(T { x: 2 }); let _g = f(true); () }'
+check_r5_growth_neg "r5_growth_async" 'use std.option.Option
+use std.conc.{spawn, await}
+data T { x: Int }
+instance Drop T { def drop(t: T): Void = printLn("drop") }
+data Grow a { Leaf(a), More(Grow (Option a)) }
+def mkGrow(): Grow T = Leaf(T { x: 1 })
+def main(): Void = { let _g = await(spawn(mkGrow)); () }'
+# R5 P1-6: awaiting the same Task with an owned Drop result twice (same var, alias, fiberToTask, actorCall)
+# must drop once and panic cleanly on the second await before returning a moved/dropped value
+check_r5_twice_panic() {
+    tw_name="$1"
+    tw_exp_out="$2"
+    tw_src="$3"
+    printf '%s\n' "$tw_src" > "$T125_DIR/${tw_name}.sdr"
+    "$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O2 "$T125_DIR/${tw_name}.sdr" -o "$T125_DIR/${tw_name}$EXE_EXT"
+    set +e
+    "$T125_DIR/${tw_name}$EXE_EXT" > "$T125_DIR/${tw_name}.stdout" 2> "$T125_DIR/${tw_name}.stderr"
+    tw_rc=$?
+    set -e
+    tw_stdout="$(cat "$T125_DIR/${tw_name}.stdout")"
+    tw_stderr="$(cat "$T125_DIR/${tw_name}.stderr")"
+    if [ "$tw_rc" -eq 0 ] || [ "$tw_stdout" != "$tw_exp_out" ] || ! printf '%s\n' "$tw_stderr" | grep -qF "cannot await a Task"; then
+        echo "FAIL [defer_drop_${tw_name}]: expected panic on 2nd await with stdout='$tw_exp_out', got rc=$tw_rc stdout='$tw_stdout' stderr='$tw_stderr'" >&2
+        exit 1
+    fi
+}
+check_r5_twice_panic "r5_twice_same" "$(printf 'Ux\nDx')" 'use std.conc.{spawn, await}
+data R { tag: String }
+instance Drop R { def drop(r: R): Void = printLn("D" + r.tag) }
+def main(): Void = {
+    let t = spawn(() -> R { tag: "x" });
+    { let a = await(t); printLn("U" + a.tag) };
+    { let b = await(t); printLn("U" + b.tag) }
+}'
+check_r5_twice_panic "r5_twice_alias" "$(printf 'Ux\nDx')" 'use std.conc.{spawn, await}
+data R { tag: String }
+instance Drop R { def drop(r: R): Void = printLn("D" + r.tag) }
+def main(): Void = {
+    let t = spawn(() -> R { tag: "x" });
+    let t2 = t;
+    { let a = await(t); printLn("U" + a.tag) };
+    { let b = await(t2); printLn("U" + b.tag) }
+}'
+check_r5_twice_panic "r5_twice_fiber" "$(printf 'Uf\nDf')" 'use std.conc.{fiberSpawn, fiberAwait, fiberToTask, await}
+data R { tag: String }
+instance Drop R { def drop(r: R): Void = printLn("D" + r.tag) }
+def main(): Void = {
+    let f = fiberSpawn(() -> R { tag: "f" });
+    let t = fiberToTask(f);
+    { let a = fiberAwait(f); printLn("U" + a.tag) };
+    { let b = await(t); printLn("U" + b.tag) }
+}'
+check_r5_twice_panic "r5_twice_actor_fresh" "$(printf 'Ur\nDr')" 'use std.conc.{actorSpawn, actorCall, actorStop, await}
+data R { tag: String }
+instance Drop R { def drop(r: R): Void = printLn("D" + r.tag) }
+def main(): Void = {
+    let act = actorSpawn(() -> R { tag: "s" });
+    let t = actorCall(act, _ -> R { tag: "r" });
+    { let a = await(t); printLn("U" + a.tag) };
+    { let b = await(t); printLn("U" + b.tag) };
+    actorStop(act)
+}'
 # Deep 135-hop call chains must converge in worklist summary without hitting a 128-round cap (R3 P1 #8)
 python3 - "$T125_DIR/r3_chain135.sdr" << 'PY'
 import sys
@@ -35775,7 +35862,7 @@ PYEOF
 echo "PASS [binary_size_opt]: runtime decoupling, native dead-strip/--strip/@llvm.used, --no-main/owns_main boot, early GC verify, script cache keys, WasmGC fixed-point dedup & glue closure, and JS DCE verified"
 PASS=$((PASS + 1))
 
-# 126. Compiler Core Optimizations: Entry-Block `withStack` Alloca + `llvm.lifetime`, Colliding `cell` Binder Promotion,
+# 127. Compiler Core Optimizations: Entry-Block `withStack` Alloca + `llvm.lifetime`, Colliding `cell` Binder Promotion,
 #      Zero-Alloc `withForeign`/`withStack` Lowering, `RawPtr.{fillBytes,zeroBytes}` (`llvm.memset`), & Cross-Module SROA
 T124_DIR="$TMP_DIR/t124_compiler_opt"
 mkdir -p "$T124_DIR"
