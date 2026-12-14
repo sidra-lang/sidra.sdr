@@ -235,6 +235,8 @@ typedef struct {
 
     sdr_win_entry_t *entries;
     uint32_t entries_cap;
+    uint32_t pipe_scan_cursor;
+    uint32_t poll_fair_turn;
 } sdr_poll_slot_t;
 
 static SRWLOCK g_table_mu = SRWLOCK_INIT;
@@ -311,7 +313,7 @@ static int sdr_slot_destroy_resources(sdr_poll_slot_t *slot)
                         SDR_NTSTATUS pst = (SDR_NTSTATUS)tmp[i].lpOverlapped->Internal;
                         DWORD werr = (pst == SDR_STATUS_SUCCESS) ? 0u
                             : ((g_RtlNtStatusToDosError != NULL) ? g_RtlNtStatusToDosError(pst) : ERROR_OPERATION_ABORTED);
-                        (void)sdr_proc_win_on_iocp_complete(tmp[i].lpOverlapped, tmp[i].dwNumberOfBytesTransferred, werr, NULL, NULL);
+                        (void)sdr_proc_win_on_iocp_complete(tmp[i].lpOverlapped, tmp[i].dwNumberOfBytesTransferred, werr, NULL, NULL, NULL, NULL);
                         if (slot->in_flight_ops > 0) slot->in_flight_ops--;
                     }
                 }
@@ -379,37 +381,60 @@ static void sdr_slot_release(sdr_poll_slot_t *slot)
             slot->woken = 0;
             slot->nudge_pending = 0;
             slot->iocp_waiters = 0u;
+            slot->pipe_scan_cursor = 0u;
+            slot->poll_fair_turn = 0u;
             ReleaseSRWLockExclusive(&slot->wake_mu);
         }
     }
 }
 
-/* Submit-phase Poller pin for Windows overlapped pipe IRPs (fixes B8):
- * Acquires a Poller ref AND reserves `in_flight_ops++` while holding `slot->refs`
- * across the `ReadFile`/`WriteFile` syscall so `sdr_poll_close` cannot enter
- * `sdr_slot_destroy_resources` before the IRP is either submitted or rolled back. */
-static void *sdr_poll_win_pipe_op_begin_cb(int64_t poller_handle)
+static int sdr_win_find_entry_locked(const sdr_poll_slot_t *slot, int32_t src_kind, int64_t raw_handle);
+
+/* Submit-phase Poller pin for Windows overlapped pipe IRPs (fixes B8 & R2-7):
+ * Acquires a Poller ref, verifies the target pipe registration is STILL active under
+ * the exact `reg_gen`, and reserves `in_flight_ops++` across `ReadFile`/`WriteFile`.
+ * If the Poller closes or the pipe is removed/re-registered during submission, `end_cb`
+ * cancels the newly-submitted IRP before releasing the Poller pin. */
+static int sdr_poll_win_pipe_op_begin_cb(
+    int64_t poller_handle,
+    int64_t pipe_tok,
+    uint64_t reg_gen,
+    sdr_win_pipe_pin_t *out_pin
+)
 {
+    if (out_pin == NULL || reg_gen == 0u) return 0;
+    memset(out_pin, 0, sizeof(*out_pin));
     sdr_poll_slot_t *slot = sdr_slot_acquire(poller_handle);
-    if (slot == NULL) return NULL;
+    if (slot == NULL) return 0;
     int ok = 0;
     AcquireSRWLockExclusive(&slot->state_mu);
     if (InterlockedCompareExchange(&slot->closed, 0, 0) == 0) {
-        slot->in_flight_ops++;
-        ok = 1;
+        int eidx = sdr_win_find_entry_locked(slot, SDR_POLL_SRC_PIPE_HANDLE, pipe_tok);
+        if (eidx >= 0 && slot->entries[eidx].active && slot->entries[eidx].gen == reg_gen) {
+            slot->in_flight_ops++;
+            ok = 1;
+        }
     }
     ReleaseSRWLockExclusive(&slot->state_mu);
     if (!ok) {
         sdr_slot_release(slot);
-        return NULL;
+        return 0;
     }
-    return (void *)slot;
+    out_pin->slot = (void *)slot;
+    out_pin->pipe_tok = pipe_tok;
+    out_pin->reg_gen = reg_gen;
+    return 1;
 }
 
-static void sdr_poll_win_pipe_op_end_cb(void *pin, int submitted_async, HANDLE hPipe, OVERLAPPED *ov)
+static void sdr_poll_win_pipe_op_end_cb(
+    sdr_win_pipe_pin_t *pin,
+    int submitted_async,
+    HANDLE hPipe,
+    OVERLAPPED *ov
+)
 {
-    sdr_poll_slot_t *slot = (sdr_poll_slot_t *)pin;
-    if (slot == NULL) return;
+    if (pin == NULL || pin->slot == NULL) return;
+    sdr_poll_slot_t *slot = (sdr_poll_slot_t *)pin->slot;
     int need_cancel = 0;
     AcquireSRWLockExclusive(&slot->state_mu);
     if (!submitted_async) {
@@ -419,12 +444,72 @@ static void sdr_poll_win_pipe_op_end_cb(void *pin, int submitted_async, HANDLE h
     } else if (InterlockedCompareExchange(&slot->closed, 0, 0) != 0) {
         /* Poller closed while we were inside ReadFile/WriteFile: cancel this newly-submitted IRP */
         need_cancel = 1;
+    } else {
+        /* Pipe removed (or removed + re-registered under a newer gen) while inside ReadFile/WriteFile:
+         * cancel the orphaned IRP now so a later sdr_poll_close never hangs draining it (fixes R2-7). */
+        int eidx = sdr_win_find_entry_locked(slot, SDR_POLL_SRC_PIPE_HANDLE, pin->pipe_tok);
+        if (eidx < 0 || !slot->entries[eidx].active || slot->entries[eidx].gen != pin->reg_gen) {
+            need_cancel = 1;
+        }
     }
     ReleaseSRWLockExclusive(&slot->state_mu);
     if (need_cancel && hPipe != INVALID_HANDLE_VALUE && hPipe != NULL && ov != NULL) {
         (void)CancelIoEx(hPipe, ov);
     }
+    pin->slot = NULL;
     sdr_slot_release(slot);
+}
+
+/* Targeted lossless IOCP completion pump for synchronous pipe read takeover (fixes R2-5):
+ * Dequeues completions from `poller_handle`'s IOCP, consumes ONLY completions belonging
+ * to `target_pipe_tok`, and losslessly re-posts all other packets (AFD, WAKE, NUDGE, CLOSE,
+ * and other pipes) back to the IOCP queue. */
+static int sdr_poll_win_pump_pipe_completion(int64_t poller_handle, int64_t target_pipe_tok, DWORD timeout_ms)
+{
+    sdr_poll_slot_t *slot = sdr_slot_acquire(poller_handle);
+    if (slot == NULL) return 0;
+    HANDLE iocp = slot->iocp;
+    int consumed = 0;
+    if (iocp != NULL && iocp != INVALID_HANDLE_VALUE) {
+        OVERLAPPED_ENTRY tmp[64];
+        for (int pass = 0; pass < 4 && consumed == 0; pass++) {
+            DWORD wait = (pass == 0) ? timeout_ms : 0u;
+            ULONG removed = 0;
+            BOOL ok = GetQueuedCompletionStatusEx(iocp, tmp, 64u, &removed, wait, FALSE);
+            if (!ok || removed == 0u) break;
+            for (ULONG i = 0; i < removed; i++) {
+                if (tmp[i].lpCompletionKey == SDR_WIN_KEY_PIPE
+                    && tmp[i].lpOverlapped != NULL
+                    && sdr_proc_win_ov_pipe_tok(tmp[i].lpOverlapped) == target_pipe_tok) {
+                    AcquireSRWLockExclusive(&slot->state_mu);
+                    if (slot->in_flight_ops > 0) slot->in_flight_ops--;
+                    ReleaseSRWLockExclusive(&slot->state_mu);
+                    SDR_NTSTATUS pst = (SDR_NTSTATUS)tmp[i].lpOverlapped->Internal;
+                    DWORD werr = (pst == SDR_STATUS_SUCCESS) ? 0u
+                        : ((g_RtlNtStatusToDosError != NULL)
+                            ? g_RtlNtStatusToDosError(pst)
+                            : ERROR_OPERATION_ABORTED);
+                    (void)sdr_proc_win_on_iocp_complete(
+                        tmp[i].lpOverlapped,
+                        tmp[i].dwNumberOfBytesTransferred,
+                        werr,
+                        NULL, NULL, NULL, NULL
+                    );
+                    consumed++;
+                } else {
+                    (void)PostQueuedCompletionStatus(
+                        iocp,
+                        tmp[i].dwNumberOfBytesTransferred,
+                        tmp[i].lpCompletionKey,
+                        tmp[i].lpOverlapped
+                    );
+                }
+            }
+            if (removed < 64u) break;
+        }
+    }
+    sdr_slot_release(slot);
+    return consumed;
 }
 
 static void sdr_poll_win_nudge_poller(int64_t poller_handle)
@@ -756,6 +841,8 @@ int64_t sdr_poll_create(void)
                 chosen->iocp = iocp;
                 chosen->afd_handle = afd;
                 chosen->in_flight_ops = 0;
+                chosen->pipe_scan_cursor = 0u;
+                chosen->poll_fair_turn = 0u;
                 ReleaseSRWLockExclusive(&chunk[j].wake_mu);
                 break;
             }
@@ -932,12 +1019,14 @@ int32_t sdr_poll_register(int64_t handle, int32_t src_kind, int64_t raw_handle, 
             slot->iocp,
             handle,
             token,
+            e->gen,
             interest,
             mode,
             SDR_WIN_KEY_PIPE,
             sdr_poll_win_pipe_op_begin_cb,
             sdr_poll_win_pipe_op_end_cb,
-            sdr_poll_win_nudge_poller
+            sdr_poll_win_nudge_poller,
+            sdr_poll_win_pump_pipe_completion
         );
         if (bind_rc != SDR_IO_OK) {
             e->active = 0;
@@ -1023,12 +1112,14 @@ int32_t sdr_poll_modify(int64_t handle, int32_t src_kind, int64_t raw_handle, in
             slot->iocp,
             handle,
             token,
+            e->gen,
             interest,
             mode,
             SDR_WIN_KEY_PIPE,
             sdr_poll_win_pipe_op_begin_cb,
             sdr_poll_win_pipe_op_end_cb,
-            sdr_poll_win_nudge_poller
+            sdr_poll_win_nudge_poller,
+            sdr_poll_win_pump_pipe_completion
         );
         if (mrc == SDR_IO_OK) {
             e->token = token;
@@ -1244,15 +1335,21 @@ static void sdr_win_rearm_pending_locked(
     int32_t max_events,
     int32_t *out_count,
     int include_level,
-    int *out_deferred_rearm
+    int emit_pipes,
+    int *out_deferred_rearm,
+    int *out_any_write_full
 )
 {
     int64_t self_handle = sdr_handle_encode(slot->idx, slot->gen);
-    for (uint32_t i = 0; i < slot->entries_cap; i++) {
+    uint32_t cap = slot->entries_cap;
+    if (cap == 0u) return;
+    uint32_t start = slot->pipe_scan_cursor % cap;
+    for (uint32_t k = 0; k < cap; k++) {
+        uint32_t i = (start + k) % cap;
         sdr_win_entry_t *e = &slot->entries[i];
         if (!e->active) continue;
 
-        /* Reclaim closed managed sockets/pipes and arm/check Windows pipe readiness */
+        /* Reclaim closed managed sockets/pipes and arm/check Windows pipe readiness (fixes R2-6) */
         if (e->src_kind == SDR_POLL_SRC_PIPE_HANDLE) {
             if (!sdr_proc_win_is_open(e->raw_handle)) {
                 sdr_proc_win_unbind_iocp(e->raw_handle, self_handle);
@@ -1264,9 +1361,9 @@ static void sdr_win_rearm_pending_locked(
             if (e->mode == SDR_POLL_MODE_ONESHOT && e->pipe_disarmed) {
                 continue;
             }
-            if (e->mode == SDR_POLL_MODE_LEVEL && !include_level) {
-                if (out_deferred_rearm != NULL) *out_deferred_rearm = 1;
-                continue;
+            int can_emit_level = (e->mode != SDR_POLL_MODE_LEVEL) || include_level;
+            if (!can_emit_level && out_deferred_rearm != NULL) {
+                *out_deferred_rearm = 1;
             }
             if (e->mode == SDR_POLL_MODE_EDGE) {
                 int64_t rseq = 0, wseq = 0;
@@ -1286,37 +1383,49 @@ static void sdr_win_rearm_pending_locked(
             int check_write = ((e->interest & SDR_POLL_INT_WRITE) != 0)
                 && (e->mode != SDR_POLL_MODE_EDGE || !e->edge_latched_write);
             if (!check_read && !check_write) continue;
-            if (*out_count >= max_events) {
-                if (out_deferred_rearm != NULL) *out_deferred_rearm = 1;
-                continue;
+
+            int allow_emit = emit_pipes && can_emit_level && (*out_count < max_events);
+            if (*out_count >= max_events && out_deferred_rearm != NULL) {
+                *out_deferred_rearm = 1;
             }
+            /* Always call poll_prepare even when !allow_emit so unarmed read pipes still arm
+             * their background ReadFile IRP into IOCP instead of starving behind max_events. */
             uint32_t pflags = 0u;
             int sub_async = 0;
+            int write_full = 0;
+            int64_t prep_rseq = 0, prep_wseq = 0;
             int prc = sdr_proc_win_poll_prepare(
                 e->raw_handle, self_handle, e->interest, e->mode,
-                check_read, check_write, &pflags, &sub_async
+                check_read, check_write, allow_emit,
+                &pflags, &sub_async, &write_full, &prep_rseq, &prep_wseq
             );
             if (sub_async) {
                 slot->in_flight_ops++;
+            }
+            if (write_full && out_any_write_full != NULL) {
+                *out_any_write_full = 1;
             }
             if (prc < 0) {
                 sdr_proc_win_unbind_iocp(e->raw_handle, self_handle);
                 e->active = 0;
                 e->gen++;
                 e->needs_rearm = 0;
-            } else if (prc > 0 && pflags != 0u) {
+            } else if (allow_emit && prc > 0 && pflags != 0u) {
                 out[*out_count].token = e->token;
                 out[*out_count].flags = pflags;
                 out[*out_count].reserved = 0u;
                 (*out_count)++;
+                slot->pipe_scan_cursor = (i + 1u) % cap;
                 if (e->mode == SDR_POLL_MODE_ONESHOT) {
                     e->pipe_disarmed = 1;
                 } else if (e->mode == SDR_POLL_MODE_EDGE) {
                     if ((pflags & (SDR_POLL_EVT_READABLE | SDR_POLL_EVT_READ_CLOSED)) != 0u) {
                         e->edge_latched_read = 1;
+                        e->seen_read_wb_seq = prep_rseq;
                     }
                     if ((pflags & (SDR_POLL_EVT_WRITABLE | SDR_POLL_EVT_WRITE_CLOSED)) != 0u) {
                         e->edge_latched_write = 1;
+                        e->seen_write_wb_seq = prep_wseq;
                     }
                 }
             }
@@ -1407,9 +1516,9 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
 
     OVERLAPPED_ENTRY stack_cq[256];
     OVERLAPPED_ENTRY *cq = stack_cq;
-    uint32_t want = (uint32_t)max_events;
-    if (want > 256u) {
-        cq = (OVERLAPPED_ENTRY *)malloc((size_t)want * sizeof(OVERLAPPED_ENTRY));
+    uint32_t cq_cap = (uint32_t)max_events;
+    if (cq_cap > 256u) {
+        cq = (OVERLAPPED_ENTRY *)malloc((size_t)cq_cap * sizeof(OVERLAPPED_ENTRY));
         if (cq == NULL) {
             sdr_slot_release(slot);
             return SDR_IO_ERR_GENERIC;
@@ -1418,6 +1527,8 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
 
     int32_t out_count = 0;
     int32_t err_rc = 0;
+    int iocp_first_turn = -1;
+    int did_iocp_first = 0;
 
     for (;;) {
         if (InterlockedCompareExchange(&slot->closed, 0, 0) != 0) {
@@ -1433,17 +1544,44 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
         ReleaseSRWLockExclusive(&slot->wake_mu);
 
         int top_deferred = 0;
+        int any_write_full = 0;
         int closed_top = 0;
         int waiting_published = 0;
+        int force_zero_wait = 0;
+        int did_probe_only = 0;
         AcquireSRWLockExclusive(&slot->state_mu);
         if (InterlockedCompareExchange(&slot->closed, 0, 0) != 0) {
             closed_top = 1;
         } else {
-            sdr_win_rearm_pending_locked(slot, out, max_events, &out_count, 1, &top_deferred);
-            if (out_count > 0) {
+            if (iocp_first_turn < 0) {
+                /* Alternate pipe-first vs IOCP-first turns so an always-ready Level pipe
+                 * can NEVER starve queued AFD socket or async pipe completions even at max_events==1. */
+                iocp_first_turn = (int)((slot->poll_fair_turn++) & 1u);
+            }
+            int emit_pipes_now = (iocp_first_turn && !did_iocp_first) ? 0 : 1;
+            sdr_win_rearm_pending_locked(
+                slot, out, max_events, &out_count, 1, emit_pipes_now, &top_deferred, &any_write_full
+            );
+            if (!emit_pipes_now) {
+                did_iocp_first = 1;
+                if (out_count >= max_events) {
+                    if (top_deferred) sdr_win_relay_nudge_if_waiters_locked(slot);
+                } else {
+                    /* Probe IOCP non-blockingly first; if empty we loop to emit ready pipes. */
+                    force_zero_wait = 1;
+                    did_probe_only = (out_count == 0) ? 1 : 0;
+                    slot->iocp_waiters++;
+                    waiting_published = 1;
+                }
+            } else if (out_count >= max_events) {
                 if (top_deferred) {
                     sdr_win_relay_nudge_if_waiters_locked(slot);
                 }
+            } else if (out_count > 0) {
+                /* Still room in out[]: share the batch with any already-queued IOCP completions! */
+                force_zero_wait = 1;
+                slot->iocp_waiters++;
+                waiting_published = 1;
             } else {
                 /* Publish waiter intent under state_mu BEFORE releasing it so no concurrent
                  * waiter consuming a Level completion can skip relaying SDR_WIN_KEY_NUDGE. */
@@ -1462,11 +1600,13 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
             err_rc = SDR_IO_CLOSED;
             break;
         }
-        if (out_count > 0) break;
+        if (out_count >= max_events) break;
 
         DWORD wait_ms;
-        if (timeout_ms < 0) {
-            wait_ms = INFINITE;
+        if (force_zero_wait) {
+            wait_ms = 0u;
+        } else if (timeout_ms < 0) {
+            wait_ms = any_write_full ? 5u : INFINITE;
         } else if (timeout_ms == 0) {
             wait_ms = 0u;
         } else {
@@ -1476,9 +1616,11 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
             } else {
                 ULONGLONG rem = deadline - now;
                 wait_ms = (rem > (ULONGLONG)0x7FFFFFFFu) ? (DWORD)0x7FFFFFFFu : (DWORD)rem;
+                if (any_write_full && wait_ms > 5u) wait_ms = 5u;
             }
         }
 
+        uint32_t want = (uint32_t)(max_events - out_count);
         ULONG removed = 0;
         BOOL ok = GetQueuedCompletionStatusEx(slot->iocp, cq, want, &removed, wait_ms, FALSE);
 
@@ -1486,13 +1628,27 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
             DWORD err = GetLastError();
             AcquireSRWLockExclusive(&slot->state_mu);
             if (slot->iocp_waiters > 0u) slot->iocp_waiters--;
+            if (out_count > 0 && top_deferred) {
+                sdr_win_relay_nudge_if_waiters_locked(slot);
+            }
             ReleaseSRWLockExclusive(&slot->state_mu);
             if (err == WAIT_TIMEOUT) {
                 if (InterlockedCompareExchange(&slot->closed, 0, 0) != 0) {
                     err_rc = SDR_IO_CLOSED;
+                    break;
+                }
+                if (out_count > 0) break;
+                if (did_probe_only) {
+                    /* IOCP-first non-blocking probe found no queued completions: loop to check ready pipes */
+                    continue;
+                }
+                if (any_write_full && timeout_ms != 0 && !(has_deadline && GetTickCount64() >= deadline)) {
+                    /* Full write-end pipe 5ms slice expired before caller deadline: re-check quota */
+                    continue;
                 }
                 break;
             }
+            if (out_count > 0) break;
             err_rc = sdr_io_err_from_win32(err);
             break;
         }
@@ -1531,7 +1687,10 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
                     : ((g_RtlNtStatusToDosError != NULL) ? g_RtlNtStatusToDosError(pst) : ERROR_BROKEN_PIPE);
                 int64_t pipe_tok = 0;
                 uint32_t raw_flags = 0u;
-                if (sdr_proc_win_on_iocp_complete(cq[i].lpOverlapped, cq[i].dwNumberOfBytesTransferred, werr, &pipe_tok, &raw_flags)) {
+                int64_t comp_rseq = 0, comp_wseq = 0;
+                if (sdr_proc_win_on_iocp_complete(
+                        cq[i].lpOverlapped, cq[i].dwNumberOfBytesTransferred, werr,
+                        &pipe_tok, &raw_flags, &comp_rseq, &comp_wseq)) {
                     int eidx = sdr_win_find_entry_locked(slot, SDR_POLL_SRC_PIPE_HANDLE, pipe_tok);
                     if (eidx >= 0) {
                         sdr_win_entry_t *e = &slot->entries[eidx];
@@ -1554,10 +1713,12 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
                                     } else if (e->mode == SDR_POLL_MODE_EDGE) {
                                         if ((filt & (SDR_POLL_EVT_READABLE | SDR_POLL_EVT_READ_CLOSED)) != 0u) {
                                             e->edge_latched_read = 1;
+                                            e->seen_read_wb_seq = comp_rseq;
                                             edge_fired = 1;
                                         }
                                         if ((filt & (SDR_POLL_EVT_WRITABLE | SDR_POLL_EVT_WRITE_CLOSED)) != 0u) {
                                             e->edge_latched_write = 1;
+                                            e->seen_write_wb_seq = comp_wseq;
                                             edge_fired = 1;
                                         }
                                     } else if (e->mode == SDR_POLL_MODE_LEVEL) {
@@ -1689,14 +1850,14 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
          * single-waiter, or relay a nudge to wake an already-blocked peer waiter on exit. */
         int deadline_expired = (has_deadline && GetTickCount64() >= deadline);
         if (!closed_seen && InterlockedCompareExchange(&slot->closed, 0, 0) == 0) {
-            int deferred_rearm = level_fired;
+            int deferred_rearm = level_fired || top_deferred;
             if (nudge_seen) {
                 AcquireSRWLockExclusive(&slot->wake_mu);
                 slot->nudge_pending = 0;
                 ReleaseSRWLockExclusive(&slot->wake_mu);
             }
             if (edge_fired || nudge_seen) {
-                sdr_win_rearm_pending_locked(slot, out, max_events, &out_count, 0, &deferred_rearm);
+                sdr_win_rearm_pending_locked(slot, out, max_events, &out_count, 0, 0, &deferred_rearm, NULL);
             }
             int will_exit = (out_count > 0) || woken_seen || deadline_expired;
             if (deferred_rearm && will_exit) {
@@ -1712,8 +1873,8 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
         }
         if (out_count > 0) break;
         if (woken_seen) break;
-        if (timeout_ms == 0 && !nudge_seen && !stale_seen) break;
-        if (deadline_expired) break;
+        if (timeout_ms == 0 && !nudge_seen && !stale_seen && !did_probe_only) break;
+        if (deadline_expired && !did_probe_only) break;
     }
 
     if (cq != stack_cq) free(cq);

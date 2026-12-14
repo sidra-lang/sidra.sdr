@@ -68,7 +68,7 @@ typedef struct sdr_win_pipe_op {
     OVERLAPPED ov; /* Must be first field for IOCP lpOverlapped cast */
     int32_t pipe_tok;
     int is_write;
-    int refs; /* 1 for read op (IOCP only); 2 for write op (IOCP + submitting caller) */
+    int refs; /* Refcounted under _pipe_tab.mu across IOCP, submitter, caller, and cancel paths */
     int completed;
     int abandoned;
     int32_t res;
@@ -82,16 +82,18 @@ typedef struct {
     sdr_hslot_hdr_t hdr;
     HANDLE hPipe;
     HANDLE close_ev;
-    CONDITION_VARIABLE rx_cv;
+    CONDITION_VARIABLE *rx_cv;   /* heap-allocated so address stays stable across _pipe_tab realloc */
     int is_write_end;
     int skip_iocp_on_success;
     HANDLE bound_iocp_handle;    /* immutable once associated with an IOCP (Windows OS invariant) */
     int64_t bound_poller_handle; /* immutable poller handle matching bound_iocp_handle */
+    uint64_t iocp_reg_gen;       /* active Poller registration generation (0 when unbound) */
     int iocp_active;             /* 1 while registered in bound_poller_handle, 0 after pollRemove */
     int64_t poll_token;
     sdr_win_pipe_op_begin_fn op_begin_fn;
     sdr_win_pipe_op_end_fn op_end_fn;
     sdr_win_pipe_nudge_fn nudge_fn;
+    sdr_win_pipe_pump_fn pump_fn; /* immutable once bound; used by sync read takeover to pump IOCP */
     int64_t read_wb_seq;
     int64_t write_wb_seq;
     unsigned char *rx_buf;
@@ -107,10 +109,98 @@ typedef struct {
 } sdr_win_pipe_slot_t;
 
 static volatile LONG g_win_pipe_test_alloc_fail = 0;
+static volatile LONG g_win_pipe_test_submit_delay_ms = 0;
 
 void sdr_proc_test_set_pipe_alloc_fail(int32_t count)
 {
     InterlockedExchange(&g_win_pipe_test_alloc_fail, (LONG)(count > 0 ? count : 0));
+}
+
+void sdr_proc_test_set_win_submit_delay_ms(int32_t ms)
+{
+    InterlockedExchange(&g_win_pipe_test_submit_delay_ms, (LONG)(ms > 0 ? ms : 0));
+}
+
+typedef LONG SDR_PROC_NTSTATUS;
+
+typedef struct {
+    union {
+        SDR_PROC_NTSTATUS Status;
+        PVOID Pointer;
+    };
+    ULONG_PTR Information;
+} SDR_PROC_IO_STATUS_BLOCK;
+
+typedef struct {
+    ULONG NamedPipeType;
+    ULONG NamedPipeConfiguration;
+    ULONG MaximumInstances;
+    ULONG CurrentInstances;
+    ULONG InboundQuota;
+    ULONG ReadDataAvailable;
+    ULONG OutboundQuota;
+    ULONG WriteQuotaAvailable;
+    ULONG NamedPipeState;
+    ULONG NamedPipeEnd;
+} SDR_FILE_PIPE_LOCAL_INFORMATION;
+
+typedef SDR_PROC_NTSTATUS (NTAPI *sdr_proc_nt_query_info_file_fn)(
+    HANDLE FileHandle,
+    SDR_PROC_IO_STATUS_BLOCK *IoStatusBlock,
+    PVOID FileInformation,
+    ULONG Length,
+    ULONG FileInformationClass
+);
+
+static INIT_ONCE g_proc_nt_once = INIT_ONCE_STATIC_INIT;
+static sdr_proc_nt_query_info_file_fn g_ProcNtQueryInformationFile = NULL;
+
+static BOOL CALLBACK sdr_proc_nt_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    (void)once;
+    (void)param;
+    (void)ctx;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll != NULL) {
+        g_ProcNtQueryInformationFile = (sdr_proc_nt_query_info_file_fn)(void *)GetProcAddress(
+            ntdll, "NtQueryInformationFile"
+        );
+    }
+    return TRUE;
+}
+
+static uint32_t sdr_win_pipe_query_write_ready(HANDLE h, int *out_write_full)
+{
+    if (out_write_full != NULL) *out_write_full = 0;
+    (void)InitOnceExecuteOnce(&g_proc_nt_once, sdr_proc_nt_init_cb, NULL, NULL);
+    if (g_ProcNtQueryInformationFile == NULL) {
+        return SDR_POLL_EVT_WRITABLE;
+    }
+    SDR_PROC_IO_STATUS_BLOCK iosb;
+    SDR_FILE_PIPE_LOCAL_INFORMATION info;
+    memset(&iosb, 0, sizeof(iosb));
+    memset(&info, 0, sizeof(info));
+    /* FilePipeLocalInformation == 24 */
+    SDR_PROC_NTSTATUS st = g_ProcNtQueryInformationFile(
+        h, &iosb, &info, (ULONG)sizeof(info), 24u
+    );
+    if (st == (SDR_PROC_NTSTATUS)0x00000000L) {
+        /* FILE_PIPE_CLOSING_STATE == 4 */
+        if (info.NamedPipeState == 4u) {
+            return SDR_POLL_EVT_WRITABLE | SDR_POLL_EVT_WRITE_CLOSED;
+        }
+        if (info.WriteQuotaAvailable > 0u) {
+            return SDR_POLL_EVT_WRITABLE;
+        }
+        if (out_write_full != NULL) *out_write_full = 1;
+        return 0u;
+    }
+    if (st == (SDR_PROC_NTSTATUS)0xC000014BL       /* STATUS_PIPE_BROKEN */
+        || st == (SDR_PROC_NTSTATUS)0xC00000B0L    /* STATUS_PIPE_DISCONNECTED */
+        || st == (SDR_PROC_NTSTATUS)0xC00000B1L) { /* STATUS_PIPE_CLOSING */
+        return SDR_POLL_EVT_WRITABLE | SDR_POLL_EVT_WRITE_CLOSED;
+    }
+    return SDR_POLL_EVT_WRITABLE;
 }
 
 static int sdr_win_pipe_consume_test_alloc_fail(void)
@@ -288,6 +378,12 @@ static int32_t sdr_pipe_alloc_slot_ex(HANDLE h, int is_write_end, int skip_iocp)
     if (sdr_win_pipe_consume_test_alloc_fail()) return -1;
     HANDLE close_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (close_ev == NULL) return -1;
+    CONDITION_VARIABLE *rx_cv = (CONDITION_VARIABLE *)malloc(sizeof(CONDITION_VARIABLE));
+    if (rx_cv == NULL) {
+        CloseHandle(close_ev);
+        return -1;
+    }
+    InitializeConditionVariable(rx_cv);
     void *raw = NULL;
     AcquireSRWLockExclusive(&_pipe_tab.mu);
     int32_t tok = sdr_htab_alloc_locked(&_pipe_tab, &raw);
@@ -295,16 +391,18 @@ static int32_t sdr_pipe_alloc_slot_ex(HANDLE h, int is_write_end, int skip_iocp)
         sdr_win_pipe_slot_t *s = (sdr_win_pipe_slot_t *)raw;
         s->hPipe = h;
         s->close_ev = close_ev;
-        InitializeConditionVariable(&s->rx_cv);
+        s->rx_cv = rx_cv;
         s->is_write_end = is_write_end ? 1 : 0;
         s->skip_iocp_on_success = skip_iocp ? 1 : 0;
         s->bound_iocp_handle = NULL;
         s->bound_poller_handle = 0;
+        s->iocp_reg_gen = 0;
         s->iocp_active = 0;
         s->poll_token = 0;
         s->op_begin_fn = NULL;
         s->op_end_fn = NULL;
         s->nudge_fn = NULL;
+        s->pump_fn = NULL;
         s->read_wb_seq = 0;
         s->write_wb_seq = 0;
         s->rx_buf = NULL;
@@ -319,7 +417,10 @@ static int32_t sdr_pipe_alloc_slot_ex(HANDLE h, int is_write_end, int skip_iocp)
         s->cur_tx_op = NULL;
     }
     ReleaseSRWLockExclusive(&_pipe_tab.mu);
-    if (tok < 0) CloseHandle(close_ev);
+    if (tok < 0) {
+        free(rx_cv);
+        CloseHandle(close_ev);
+    }
     return tok;
 }
 
@@ -374,6 +475,7 @@ static void sdr_pipe_release(int32_t tok, int is_stdio)
     if (is_stdio) return;
     HANDLE to_close = INVALID_HANDLE_VALUE;
     HANDLE ev_close = NULL;
+    CONDITION_VARIABLE *cv_free = NULL;
     unsigned char *rx_free = NULL;
     void *raw = NULL;
     AcquireSRWLockExclusive(&_pipe_tab.mu);
@@ -381,28 +483,59 @@ static void sdr_pipe_release(int32_t tok, int is_stdio)
         sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)raw;
         to_close = slot->hPipe;
         ev_close = slot->close_ev;
+        cv_free = slot->rx_cv;
         rx_free = slot->rx_buf;
         slot->hPipe = INVALID_HANDLE_VALUE;
         slot->close_ev = NULL;
+        slot->rx_cv = NULL;
         slot->rx_buf = NULL;
         slot->rx_pos = 0;
         slot->rx_len = 0;
         slot->bound_iocp_handle = NULL;
         slot->bound_poller_handle = 0;
+        slot->iocp_reg_gen = 0;
         slot->iocp_active = 0;
         slot->op_begin_fn = NULL;
         slot->op_end_fn = NULL;
         slot->nudge_fn = NULL;
+        slot->pump_fn = NULL;
         slot->read_wb_seq = 0;
         slot->write_wb_seq = 0;
         slot->tx_waiters_hint = 0;
     }
     ReleaseSRWLockExclusive(&_pipe_tab.mu);
     free(rx_free);
+    free(cv_free);
     if (ev_close != NULL) CloseHandle(ev_close);
     if (to_close != INVALID_HANDLE_VALUE && to_close != NULL) {
         CloseHandle(to_close);
     }
+}
+
+static void sdr_win_pipe_op_unref(sdr_win_pipe_op_t *op)
+{
+    if (op == NULL) return;
+    int do_free = 0;
+    unsigned char *buf_free = NULL;
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
+    op->refs--;
+    if (op->refs <= 0) {
+        buf_free = op->buf;
+        op->buf = NULL;
+        do_free = 1;
+    }
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
+    if (do_free) {
+        free(buf_free);
+        free(op);
+    }
+}
+
+int64_t sdr_proc_win_ov_pipe_tok(const OVERLAPPED *ov)
+{
+    if (ov == NULL) return 0;
+    const sdr_win_pipe_op_t *op = (const sdr_win_pipe_op_t *)(const void *)ov;
+    return (int64_t)op->pipe_tok;
 }
 
 /* Windows CommandLineToArgvW quoting rules */
@@ -998,51 +1131,77 @@ int32_t sdr_pipe_read(int32_t fd, void *buf, int32_t cap)
             if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF) rc = 0;
         }
     } else {
-        /* Drain any bytes previously staged by IOCP async read; if a cancelled Fiber read
-         * left `rx_in_flight == 1`, cancel it and wait briefly for IOCP to finish staging
-         * so stream byte ordering is preserved without racing on `ReadFile`. */
-        int drained = 0;
+        /* Drain staged bytes / EOF / error; if an IOCP async read is in flight, NEVER
+         * issue a second overlapping ReadFile (which would corrupt stream byte order).
+         * Instead cancel it (refcounted), pump ONLY this pipe's completion from its
+         * bound IOCP (losslessly re-posting unrelated packets), and wait on the stable
+         * heap `rx_cv` until `rx_in_flight` clears or data/EOF/err/closing is observed. */
+        int done = 0;
         unsigned char *to_free = NULL;
-        for (int pass = 0; pass < 2 && !drained; pass++) {
-            OVERLAPPED *cancel_ov = NULL;
+        for (;;) {
+            sdr_win_pipe_op_t *cancel_op = NULL;
+            int64_t bound_poller = 0;
+            sdr_win_pipe_pump_fn pump_fn = NULL;
+            CONDITION_VARIABLE *wait_cv = NULL;
+            int need_wait = 0;
             AcquireSRWLockExclusive(&_pipe_tab.mu);
             sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 1);
-            if (slot != NULL) {
-                if (slot->rx_pos < slot->rx_len) {
-                    uint32_t avail = slot->rx_len - slot->rx_pos;
-                    uint32_t take = ((uint32_t)cap < avail) ? (uint32_t)cap : avail;
-                    memcpy(buf, slot->rx_buf + slot->rx_pos, take);
-                    slot->rx_pos += take;
-                    if (slot->rx_pos >= slot->rx_len) {
-                        to_free = slot->rx_buf;
-                        slot->rx_buf = NULL;
-                        slot->rx_pos = 0;
-                        slot->rx_len = 0;
-                    }
-                    rc = (int32_t)take;
-                    drained = 1;
-                } else if (slot->rx_eof) {
-                    rc = 0;
-                    drained = 1;
-                } else if (slot->rx_in_flight && pass == 0) {
-                    if (slot->cur_rx_op != NULL) {
-                        cancel_ov = &slot->cur_rx_op->ov;
-                    }
+            if (slot == NULL) {
+                rc = -1;
+                done = 1;
+            } else if (slot->rx_pos < slot->rx_len) {
+                uint32_t avail = slot->rx_len - slot->rx_pos;
+                uint32_t take = ((uint32_t)cap < avail) ? (uint32_t)cap : avail;
+                memcpy(buf, slot->rx_buf + slot->rx_pos, take);
+                slot->rx_pos += take;
+                if (slot->rx_pos >= slot->rx_len) {
+                    to_free = slot->rx_buf;
+                    slot->rx_buf = NULL;
+                    slot->rx_pos = 0;
+                    slot->rx_len = 0;
                 }
+                rc = (int32_t)take;
+                done = 1;
+            } else if (slot->rx_eof) {
+                rc = 0;
+                done = 1;
+            } else if (slot->rx_err != 0) {
+                rc = -1;
+                slot->rx_err = 0;
+                done = 1;
+            } else if (slot->rx_in_flight) {
+                bound_poller = slot->bound_poller_handle;
+                pump_fn = slot->pump_fn;
+                wait_cv = slot->rx_cv;
+                if (slot->cur_rx_op != NULL) {
+                    cancel_op = slot->cur_rx_op;
+                    cancel_op->refs++;
+                }
+                need_wait = 1;
             }
             ReleaseSRWLockExclusive(&_pipe_tab.mu);
-            if (cancel_ov != NULL) {
-                (void)CancelIoEx(h, cancel_ov);
+            if (done || !need_wait) break;
+
+            if (cancel_op != NULL) {
+                (void)CancelIoEx(h, &cancel_op->ov);
+                sdr_win_pipe_op_unref(cancel_op);
+            }
+            int pumped = 0;
+            if (pump_fn != NULL && bound_poller > 0) {
+                pumped = pump_fn(bound_poller, (int64_t)fd, 5u);
+            }
+            if (pumped <= 0 && wait_cv != NULL) {
                 AcquireSRWLockExclusive(&_pipe_tab.mu);
                 sdr_win_pipe_slot_t *s2 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 1);
-                if (s2 != NULL && s2->rx_in_flight && !s2->hdr.closing) {
-                    (void)SleepConditionVariableSRW(&s2->rx_cv, &_pipe_tab.mu, 50u, 0);
+                if (s2 != NULL && s2->rx_in_flight
+                    && s2->rx_pos >= s2->rx_len && !s2->rx_eof && s2->rx_err == 0) {
+                    (void)SleepConditionVariableSRW(wait_cv, &_pipe_tab.mu, 10u, 0);
                 }
                 ReleaseSRWLockExclusive(&_pipe_tab.mu);
             }
         }
         free(to_free);
-        if (!drained) {
+        if (!done) {
             rc = sdr_win_overlapped_read_sync(h, close_ev, buf, cap);
         }
     }
@@ -1137,6 +1296,7 @@ int32_t sdr_pipe_try_read(int32_t fd, void *buf, int32_t cap)
     int skip_iocp = 0;
     int64_t poller_handle = 0;
     int64_t poll_token = 0;
+    uint64_t reg_gen = 0;
     sdr_win_pipe_op_begin_fn begin_fn = NULL;
     sdr_win_pipe_op_end_fn end_fn = NULL;
     sdr_win_pipe_nudge_fn nudge_fn = NULL;
@@ -1187,6 +1347,7 @@ int32_t sdr_pipe_try_read(int32_t fd, void *buf, int32_t cap)
     skip_iocp = slot->skip_iocp_on_success;
     poller_handle = slot->bound_poller_handle;
     poll_token = slot->poll_token;
+    reg_gen = slot->iocp_reg_gen;
     begin_fn = slot->op_begin_fn;
     end_fn = slot->op_end_fn;
     nudge_fn = slot->nudge_fn;
@@ -1220,7 +1381,7 @@ int32_t sdr_pipe_try_read(int32_t fd, void *buf, int32_t cap)
     }
     op->pipe_tok = fd;
     op->is_write = 0;
-    op->refs = 1;
+    op->refs = 2; /* 1 for IOCP completion + 1 for submitter temp ref across end_fn/CancelIoEx */
     op->completed = 0;
     op->abandoned = 0;
     op->res = 0;
@@ -1233,29 +1394,38 @@ int32_t sdr_pipe_try_read(int32_t fd, void *buf, int32_t cap)
     slot->hdr.refs++; /* ref owned by IOCP op */
     ReleaseSRWLockExclusive(&_pipe_tab.mu);
 
-    /* Hold Poller submit-phase pin across ReadFile so sdr_poll_close cannot destroy
-     * or wait on an unsubmitted IRP (fixes B8). */
-    void *pin = (begin_fn != NULL) ? begin_fn(poller_handle) : NULL;
-    if (pin == NULL) {
+    /* Hold Poller registration-generation-checked pin across ReadFile so sdr_poll_close
+     * and sdr_poll_remove cannot miss or wait forever on an unsubmitted IRP (fixes B8 & R2-7). */
+    sdr_win_pipe_pin_t pin;
+    memset(&pin, 0, sizeof(pin));
+    int pin_ok = (begin_fn != NULL) ? begin_fn(poller_handle, (int64_t)fd, reg_gen, &pin) : 0;
+    if (!pin_ok) {
+        int still_open = 0;
         AcquireSRWLockExclusive(&_pipe_tab.mu);
         sdr_win_pipe_slot_t *s2 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 0);
-        if (s2 != NULL && s2->cur_rx_op == op) {
-            s2->rx_in_flight = 0;
-            s2->cur_rx_op = NULL;
-            WakeAllConditionVariable(&s2->rx_cv);
+        if (s2 != NULL) {
+            still_open = !s2->hdr.closing;
+            if (s2->cur_rx_op == op) {
+                s2->rx_in_flight = 0;
+                s2->cur_rx_op = NULL;
+                if (s2->rx_cv != NULL) WakeAllConditionVariable(s2->rx_cv);
+            }
         }
         ReleaseSRWLockExclusive(&_pipe_tab.mu);
         free(op->buf);
         free(op);
         sdr_pipe_release(fd, 0);
         sdr_pipe_release(fd, 0);
-        return SDR_IO_CLOSED;
+        return still_open ? SDR_IO_WOULDBLOCK : SDR_IO_CLOSED;
     }
+
+    LONG test_delay = InterlockedCompareExchange(&g_win_pipe_test_submit_delay_ms, 0, 0);
+    if (test_delay > 0) Sleep((DWORD)test_delay);
 
     DWORD sync_n = 0;
     BOOL ok = ReadFile(h, op->buf, op->buf_cap, &sync_n, &op->ov);
     if (ok && skip_iocp) {
-        end_fn(pin, 0, h, NULL);
+        end_fn(&pin, 0, h, NULL);
         int32_t ret = 0;
         AcquireSRWLockExclusive(&_pipe_tab.mu);
         sdr_win_pipe_slot_t *s2 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 0);
@@ -1277,7 +1447,7 @@ int32_t sdr_pipe_try_read(int32_t fd, void *buf, int32_t cap)
                 }
                 ret = (int32_t)take;
             }
-            WakeAllConditionVariable(&s2->rx_cv);
+            if (s2->rx_cv != NULL) WakeAllConditionVariable(s2->rx_cv);
         }
         ReleaseSRWLockExclusive(&_pipe_tab.mu);
         free(op->buf);
@@ -1289,7 +1459,7 @@ int32_t sdr_pipe_try_read(int32_t fd, void *buf, int32_t cap)
     if (!ok) {
         DWORD err = GetLastError();
         if (err != ERROR_IO_PENDING) {
-            end_fn(pin, 0, h, NULL);
+            end_fn(&pin, 0, h, NULL);
             int32_t ret = (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF)
                 ? 0
                 : sdr_io_err_from_win32(err);
@@ -1299,7 +1469,7 @@ int32_t sdr_pipe_try_read(int32_t fd, void *buf, int32_t cap)
                 s2->rx_in_flight = 0;
                 s2->cur_rx_op = NULL;
                 if (ret == 0) s2->rx_eof = 1;
-                WakeAllConditionVariable(&s2->rx_cv);
+                if (s2->rx_cv != NULL) WakeAllConditionVariable(s2->rx_cv);
             }
             ReleaseSRWLockExclusive(&_pipe_tab.mu);
             free(op->buf);
@@ -1309,11 +1479,13 @@ int32_t sdr_pipe_try_read(int32_t fd, void *buf, int32_t cap)
             return ret;
         }
     }
-    /* Async IRP handed off to IOCP; end_fn cancels & drops pin cleanly if Poller closed concurrently */
-    end_fn(pin, 1, h, &op->ov);
+    /* Async IRP handed off to IOCP; submitter still holds its temp ref on `op` so `end_fn`
+     * and the post-submit close check can safely pass `&op->ov` to `CancelIoEx` (fixes R2-4 & R2-7). */
+    end_fn(&pin, 1, h, &op->ov);
     if (!sdr_proc_win_is_open((int64_t)fd)) {
         (void)CancelIoEx(h, &op->ov);
     }
+    sdr_win_pipe_op_unref(op);
     AcquireSRWLockExclusive(&_pipe_tab.mu);
     sdr_win_pipe_slot_t *s3 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 1);
     if (s3 != NULL) s3->read_wb_seq++;
@@ -1406,7 +1578,8 @@ int32_t sdr_pipe_try_write(int32_t fd, const void *buf, int32_t len)
  * - `sdr_pipe_write_cancel`: cancels ONLY THIS caller's `op_raw` handle (no-op if `op_raw == 0`). */
 int32_t sdr_pipe_write_start(int32_t fd, const void *buf, int32_t len, int64_t *out_op)
 {
-    if (out_op != NULL) *out_op = 0;
+    if (out_op == NULL) return SDR_IO_INVALID_ARG;
+    *out_op = 0;
     if (buf == NULL || len < 0) return SDR_IO_INVALID_ARG;
     if (len == 0) return 0;
     if (fd < 3) return SDR_IO_INVALID_ARG;
@@ -1415,6 +1588,7 @@ int32_t sdr_pipe_write_start(int32_t fd, const void *buf, int32_t len, int64_t *
     int skip_iocp = 0;
     int64_t poller_handle = 0;
     int64_t poll_token = 0;
+    uint64_t reg_gen = 0;
     sdr_win_pipe_op_begin_fn begin_fn = NULL;
     sdr_win_pipe_op_end_fn end_fn = NULL;
     sdr_win_pipe_nudge_fn nudge_fn = NULL;
@@ -1450,7 +1624,7 @@ int32_t sdr_pipe_write_start(int32_t fd, const void *buf, int32_t len, int64_t *
     memcpy(tx_mem, buf, chunk);
     op->pipe_tok = fd;
     op->is_write = 1;
-    op->refs = 2; /* 1 for IOCP completion + 1 for submitting caller */
+    op->refs = 3; /* 1 IOCP + 1 caller (*out_op) + 1 submitter temp ref across end_fn/CancelIoEx */
     op->completed = 0;
     op->abandoned = 0;
     op->res = 0;
@@ -1461,27 +1635,34 @@ int32_t sdr_pipe_write_start(int32_t fd, const void *buf, int32_t len, int64_t *
 
     slot->tx_in_flight = 1;
     slot->cur_tx_op = op;
-    slot->hdr.refs += 2u; /* caller ref + IOCP op ref */
+    slot->hdr.refs += 2u; /* caller temp ref + IOCP op ref */
     h = slot->hPipe;
     skip_iocp = slot->skip_iocp_on_success;
     poller_handle = slot->bound_poller_handle;
     poll_token = slot->poll_token;
+    reg_gen = slot->iocp_reg_gen;
     begin_fn = slot->op_begin_fn;
     end_fn = slot->op_end_fn;
     nudge_fn = slot->nudge_fn;
     (void)poll_token;
     ReleaseSRWLockExclusive(&_pipe_tab.mu);
 
-    void *pin = (begin_fn != NULL) ? begin_fn(poller_handle) : NULL;
-    if (pin == NULL) {
+    sdr_win_pipe_pin_t pin;
+    memset(&pin, 0, sizeof(pin));
+    int pin_ok = (begin_fn != NULL) ? begin_fn(poller_handle, (int64_t)fd, reg_gen, &pin) : 0;
+    if (!pin_ok) {
         int wake_next = 0;
+        int still_open = 0;
         AcquireSRWLockExclusive(&_pipe_tab.mu);
         sdr_win_pipe_slot_t *s2 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 0);
-        if (s2 != NULL && s2->cur_tx_op == op) {
-            s2->tx_in_flight = 0;
-            s2->cur_tx_op = NULL;
-            wake_next = s2->tx_waiters_hint;
-            s2->tx_waiters_hint = 0;
+        if (s2 != NULL) {
+            still_open = !s2->hdr.closing;
+            if (s2->cur_tx_op == op) {
+                s2->tx_in_flight = 0;
+                s2->cur_tx_op = NULL;
+                wake_next = s2->tx_waiters_hint;
+                s2->tx_waiters_hint = 0;
+            }
         }
         ReleaseSRWLockExclusive(&_pipe_tab.mu);
         if (wake_next) sdr_win_pipe_notify_write_ready(fd, poller_handle, nudge_fn);
@@ -1489,13 +1670,16 @@ int32_t sdr_pipe_write_start(int32_t fd, const void *buf, int32_t len, int64_t *
         free(op);
         sdr_pipe_release(fd, 0);
         sdr_pipe_release(fd, 0);
-        return SDR_IO_CLOSED;
+        return still_open ? SDR_IO_WOULDBLOCK : SDR_IO_CLOSED;
     }
+
+    LONG test_delay = InterlockedCompareExchange(&g_win_pipe_test_submit_delay_ms, 0, 0);
+    if (test_delay > 0) Sleep((DWORD)test_delay);
 
     DWORD sync_n = 0;
     BOOL ok = WriteFile(h, op->buf, chunk, &sync_n, &op->ov);
     if (ok && skip_iocp) {
-        end_fn(pin, 0, h, NULL);
+        end_fn(&pin, 0, h, NULL);
         int wake_next = 0;
         AcquireSRWLockExclusive(&_pipe_tab.mu);
         sdr_win_pipe_slot_t *s2 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 0);
@@ -1516,7 +1700,7 @@ int32_t sdr_pipe_write_start(int32_t fd, const void *buf, int32_t len, int64_t *
     if (!ok) {
         DWORD err = GetLastError();
         if (err != ERROR_IO_PENDING) {
-            end_fn(pin, 0, h, NULL);
+            end_fn(&pin, 0, h, NULL);
             int wake_next = 0;
             AcquireSRWLockExclusive(&_pipe_tab.mu);
             sdr_win_pipe_slot_t *s2 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 0);
@@ -1535,18 +1719,20 @@ int32_t sdr_pipe_write_start(int32_t fd, const void *buf, int32_t len, int64_t *
             return sdr_io_err_from_win32(err);
         }
     }
-    /* Async IRP handed off to IOCP; caller keeps its 1 ref on `op` via *out_op */
-    end_fn(pin, 1, h, &op->ov);
+    /* Async IRP handed off to IOCP; submitter holds temp ref across end_fn/CancelIoEx,
+     * and caller keeps its own ref on `op` via *out_op (fixes R2-4 & R2-7). */
+    end_fn(&pin, 1, h, &op->ov);
     if (!sdr_proc_win_is_open((int64_t)fd)) {
         (void)CancelIoEx(h, &op->ov);
     }
+    sdr_win_pipe_op_unref(op);
     AcquireSRWLockExclusive(&_pipe_tab.mu);
     sdr_win_pipe_slot_t *s3 = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, fd, 1);
     if (s3 != NULL) s3->write_wb_seq++;
     ReleaseSRWLockExclusive(&_pipe_tab.mu);
     if (nudge_fn != NULL && poller_handle > 0) nudge_fn(poller_handle);
     sdr_pipe_release(fd, 0);
-    if (out_op != NULL) *out_op = (int64_t)(uintptr_t)op;
+    *out_op = (int64_t)(uintptr_t)op;
     return SDR_IO_WOULDBLOCK;
 }
 
@@ -1585,9 +1771,9 @@ void sdr_pipe_write_cancel(int32_t fd, int64_t op_raw)
     if (op_raw == 0) return; /* Waiter did not own any submitted op: never disturb another writer! */
     sdr_win_pipe_op_t *op = (sdr_win_pipe_op_t *)(uintptr_t)op_raw;
     HANDLE h_cancel = INVALID_HANDLE_VALUE;
-    int do_free = 0;
-    unsigned char *buf_free = NULL;
 
+    /* Keep caller's ref on `op` alive across `CancelIoEx` so concurrent IOCP completion
+     * cannot free `op` while `&op->ov` is passed to `CancelIoEx` (fixes R2-4). */
     AcquireSRWLockExclusive(&_pipe_tab.mu);
     op->abandoned = 1;
     if (!op->completed) {
@@ -1597,23 +1783,13 @@ void sdr_pipe_write_cancel(int32_t fd, int64_t op_raw)
             slot->hdr.refs++;
         }
     }
-    op->refs--;
-    if (op->refs <= 0) {
-        buf_free = op->buf;
-        op->buf = NULL;
-        do_free = 1;
-    }
     ReleaseSRWLockExclusive(&_pipe_tab.mu);
 
     if (h_cancel != INVALID_HANDLE_VALUE) {
-        /* Safe because IOCP still holds a ref on `op` (`!op->completed` => `refs >= 1`) */
         (void)CancelIoEx(h_cancel, &op->ov);
         sdr_pipe_release(fd, 0);
     }
-    if (do_free) {
-        free(buf_free);
-        free(op);
-    }
+    sdr_win_pipe_op_unref(op);
 }
 
 int32_t sdr_pipe_cancel_write(int32_t fd)
@@ -1663,16 +1839,18 @@ int32_t sdr_proc_win_bind_iocp(
     HANDLE iocp,
     int64_t poller_handle,
     int64_t poll_token,
+    uint64_t reg_gen,
     int32_t interest,
     int32_t mode,
     ULONG_PTR comp_key,
     sdr_win_pipe_op_begin_fn begin_fn,
     sdr_win_pipe_op_end_fn end_fn,
-    sdr_win_pipe_nudge_fn nudge_fn
+    sdr_win_pipe_nudge_fn nudge_fn,
+    sdr_win_pipe_pump_fn pump_fn
 )
 {
     (void)mode;
-    if (!sdr_proc_win_is_canonical_pipe(tok) || iocp == NULL || poller_handle <= 0) {
+    if (!sdr_proc_win_is_canonical_pipe(tok) || iocp == NULL || poller_handle <= 0 || reg_gen == 0u) {
         return SDR_IO_INVALID_ARG;
     }
     int32_t rc = SDR_IO_CLOSED;
@@ -1689,10 +1867,12 @@ int32_t sdr_proc_win_bind_iocp(
              * allow re-registration/modify on the SAME Poller, reject migration to a DIFFERENT Poller. */
             if (slot->bound_poller_handle == poller_handle && slot->bound_iocp_handle == iocp) {
                 slot->iocp_active = 1;
+                slot->iocp_reg_gen = reg_gen;
                 slot->poll_token = poll_token;
                 slot->op_begin_fn = begin_fn;
                 slot->op_end_fn = end_fn;
                 slot->nudge_fn = nudge_fn;
+                if (pump_fn != NULL) slot->pump_fn = pump_fn;
                 rc = SDR_IO_OK;
             } else {
                 rc = SDR_IO_INVALID_ARG;
@@ -1701,11 +1881,13 @@ int32_t sdr_proc_win_bind_iocp(
             if (CreateIoCompletionPort(slot->hPipe, iocp, comp_key, 0) != NULL) {
                 slot->bound_iocp_handle = iocp;
                 slot->bound_poller_handle = poller_handle;
+                slot->iocp_reg_gen = reg_gen;
                 slot->iocp_active = 1;
                 slot->poll_token = poll_token;
                 slot->op_begin_fn = begin_fn;
                 slot->op_end_fn = end_fn;
                 slot->nudge_fn = nudge_fn;
+                slot->pump_fn = pump_fn;
                 rc = SDR_IO_OK;
             } else {
                 rc = sdr_io_err_from_win32(GetLastError());
@@ -1722,8 +1904,9 @@ void sdr_proc_win_unbind_iocp(int64_t tok, int64_t poller_handle)
     AcquireSRWLockExclusive(&_pipe_tab.mu);
     sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, (int32_t)tok, 0);
     if (slot != NULL && slot->bound_poller_handle == poller_handle) {
-        /* Keep bound_iocp_handle & bound_poller_handle intact (OS association persists until CloseHandle) */
+        /* Keep bound_iocp_handle, bound_poller_handle, & pump_fn intact (OS association persists until CloseHandle) */
         slot->iocp_active = 0;
+        slot->iocp_reg_gen = 0;
         slot->op_begin_fn = NULL;
         slot->op_end_fn = NULL;
         slot->nudge_fn = NULL;
@@ -1750,9 +1933,12 @@ void sdr_proc_win_cancel_all(int64_t tok)
 
 /* Called under `poller->state_mu` before `GetQueuedCompletionStatusEx`.
  * Ensures manual & Fiber pipe registrations have an active readiness source on Windows:
- * - For read-end pipes: reports staged data/EOF/error immediately, or arms a background
- *   overlapped ReadFile IRP into the C-heap staging buffer if none is in flight.
- * - For write-end pipes: reports WRITABLE when no async write IRP is currently occupying the slot. */
+ * - For read-end pipes: arms a background overlapped ReadFile IRP into the C-heap staging
+ *   buffer whenever none is in flight (even when `emit_allowed == 0`), and reports staged
+ *   data/EOF/error when `emit_allowed != 0`.
+ * - For write-end pipes: checks real kernel `WriteQuotaAvailable` / `NamedPipeState` via
+ *   `NtQueryInformationFile(FilePipeLocalInformation)` when `!tx_in_flight` and `emit_allowed != 0`,
+ *   setting `*out_write_full = 1` when the pipe buffer is currently full (fixes R2-6). */
 int sdr_proc_win_poll_prepare(
     int64_t tok,
     int64_t poller_handle,
@@ -1760,19 +1946,30 @@ int sdr_proc_win_poll_prepare(
     int32_t mode,
     int check_read,
     int check_write,
+    int emit_allowed,
     uint32_t *out_flags,
-    int *out_submitted_async
+    int *out_submitted_async,
+    int *out_write_full,
+    int64_t *out_rseq,
+    int64_t *out_wseq
 )
 {
     (void)mode;
     if (out_flags != NULL) *out_flags = 0u;
     if (out_submitted_async != NULL) *out_submitted_async = 0;
+    if (out_write_full != NULL) *out_write_full = 0;
+    if (out_rseq != NULL) *out_rseq = 0;
+    if (out_wseq != NULL) *out_wseq = 0;
     if (!sdr_proc_win_is_canonical_pipe(tok)) return -1;
 
     uint32_t flags = 0u;
     int need_arm_read = 0;
+    int need_query_write = 0;
     HANDLE h = INVALID_HANDLE_VALUE;
+    HANDLE h_write = INVALID_HANDLE_VALUE;
     int skip_iocp = 0;
+    int64_t obs_rseq = 0;
+    int64_t obs_wseq = 0;
     sdr_win_pipe_op_t *op = NULL;
 
     AcquireSRWLockExclusive(&_pipe_tab.mu);
@@ -1781,20 +1978,22 @@ int sdr_proc_win_poll_prepare(
         ReleaseSRWLockExclusive(&_pipe_tab.mu);
         return -1;
     }
+    obs_rseq = slot->read_wb_seq;
+    obs_wseq = slot->write_wb_seq;
     if (check_read && !slot->is_write_end && (interest & SDR_POLL_INT_READ) != 0) {
         if (slot->rx_pos < slot->rx_len) {
-            flags |= SDR_POLL_EVT_READABLE;
+            if (emit_allowed) flags |= SDR_POLL_EVT_READABLE;
         } else if (slot->rx_eof) {
-            flags |= SDR_POLL_EVT_READABLE | SDR_POLL_EVT_READ_CLOSED;
+            if (emit_allowed) flags |= SDR_POLL_EVT_READABLE | SDR_POLL_EVT_READ_CLOSED;
         } else if (slot->rx_err != 0) {
-            flags |= SDR_POLL_EVT_READABLE | SDR_POLL_EVT_ERROR;
+            if (emit_allowed) flags |= SDR_POLL_EVT_READABLE | SDR_POLL_EVT_ERROR;
         } else if (!slot->rx_in_flight) {
             op = (sdr_win_pipe_op_t *)calloc(1, sizeof(*op));
             unsigned char *rx_mem = (op != NULL) ? (unsigned char *)malloc(16384u) : NULL;
             if (op != NULL && rx_mem != NULL) {
                 op->pipe_tok = (int32_t)tok;
                 op->is_write = 0;
-                op->refs = 1;
+                op->refs = 2; /* 1 IOCP + 1 submitter temp ref across CancelIoEx (fixes R2-4) */
                 op->completed = 0;
                 op->abandoned = 0;
                 op->res = 0;
@@ -1812,16 +2011,26 @@ int sdr_proc_win_poll_prepare(
                 free(rx_mem);
                 free(op);
                 op = NULL;
-                flags |= SDR_POLL_EVT_READABLE | SDR_POLL_EVT_ERROR;
+                if (emit_allowed) flags |= SDR_POLL_EVT_READABLE | SDR_POLL_EVT_ERROR;
             }
         }
     }
-    if (check_write && slot->is_write_end && (interest & SDR_POLL_INT_WRITE) != 0) {
+    if (check_write && slot->is_write_end && (interest & SDR_POLL_INT_WRITE) != 0 && emit_allowed) {
         if (!slot->tx_in_flight) {
-            flags |= SDR_POLL_EVT_WRITABLE;
+            slot->hdr.refs++;
+            h_write = slot->hPipe;
+            need_query_write = 1;
         }
     }
     ReleaseSRWLockExclusive(&_pipe_tab.mu);
+
+    if (need_query_write) {
+        int write_full = 0;
+        uint32_t wflags = sdr_win_pipe_query_write_ready(h_write, &write_full);
+        sdr_pipe_release((int32_t)tok, 0);
+        flags |= wflags;
+        if (write_full && out_write_full != NULL) *out_write_full = 1;
+    }
 
     if (need_arm_read) {
         DWORD sync_n = 0;
@@ -1832,18 +2041,19 @@ int sdr_proc_win_poll_prepare(
             if (s2 != NULL && s2->cur_rx_op == op) {
                 s2->rx_in_flight = 0;
                 s2->cur_rx_op = NULL;
+                obs_rseq = s2->read_wb_seq;
                 if (sync_n == 0) {
                     s2->rx_eof = 1;
-                    flags |= SDR_POLL_EVT_READABLE | SDR_POLL_EVT_READ_CLOSED;
+                    if (emit_allowed) flags |= SDR_POLL_EVT_READABLE | SDR_POLL_EVT_READ_CLOSED;
                 } else if (!s2->hdr.closing) {
                     free(s2->rx_buf);
                     s2->rx_buf = op->buf;
                     s2->rx_pos = 0;
                     s2->rx_len = (uint32_t)sync_n;
                     op->buf = NULL;
-                    flags |= SDR_POLL_EVT_READABLE;
+                    if (emit_allowed) flags |= SDR_POLL_EVT_READABLE;
                 }
-                WakeAllConditionVariable(&s2->rx_cv);
+                if (s2->rx_cv != NULL) WakeAllConditionVariable(s2->rx_cv);
             }
             ReleaseSRWLockExclusive(&_pipe_tab.mu);
             free(op->buf);
@@ -1858,14 +2068,15 @@ int sdr_proc_win_poll_prepare(
                 if (s2 != NULL && s2->cur_rx_op == op) {
                     s2->rx_in_flight = 0;
                     s2->cur_rx_op = NULL;
+                    obs_rseq = s2->read_wb_seq;
                     if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF) {
                         s2->rx_eof = 1;
-                        flags |= SDR_POLL_EVT_READABLE | SDR_POLL_EVT_READ_CLOSED;
+                        if (emit_allowed) flags |= SDR_POLL_EVT_READABLE | SDR_POLL_EVT_READ_CLOSED;
                     } else {
                         s2->rx_err = sdr_io_err_from_win32(err);
-                        flags |= SDR_POLL_EVT_READABLE | SDR_POLL_EVT_ERROR;
+                        if (emit_allowed) flags |= SDR_POLL_EVT_READABLE | SDR_POLL_EVT_ERROR;
                     }
-                    WakeAllConditionVariable(&s2->rx_cv);
+                    if (s2->rx_cv != NULL) WakeAllConditionVariable(s2->rx_cv);
                 }
                 ReleaseSRWLockExclusive(&_pipe_tab.mu);
                 free(op->buf);
@@ -1877,6 +2088,7 @@ int sdr_proc_win_poll_prepare(
                 if (!sdr_proc_win_is_open(tok)) {
                     (void)CancelIoEx(h, &op->ov);
                 }
+                sdr_win_pipe_op_unref(op);
                 sdr_pipe_release((int32_t)tok, 0);
             }
         } else {
@@ -1885,11 +2097,14 @@ int sdr_proc_win_poll_prepare(
             if (!sdr_proc_win_is_open(tok)) {
                 (void)CancelIoEx(h, &op->ov);
             }
+            sdr_win_pipe_op_unref(op);
             sdr_pipe_release((int32_t)tok, 0);
         }
     }
 
-    if (flags != 0u) {
+    if (out_rseq != NULL) *out_rseq = obs_rseq;
+    if (out_wseq != NULL) *out_wseq = obs_wseq;
+    if (emit_allowed && flags != 0u) {
         if (out_flags != NULL) *out_flags = flags;
         return 1;
     }
@@ -1901,22 +2116,33 @@ int sdr_proc_win_on_iocp_complete(
     DWORD bytes,
     DWORD win_err,
     int64_t *out_pipe_tok,
-    uint32_t *out_flags
+    uint32_t *out_flags,
+    int64_t *out_rseq,
+    int64_t *out_wseq
 )
 {
     if (out_pipe_tok != NULL) *out_pipe_tok = 0;
     if (out_flags != NULL) *out_flags = 0u;
+    if (out_rseq != NULL) *out_rseq = 0;
+    if (out_wseq != NULL) *out_wseq = 0;
     if (ov == NULL) return 0;
     sdr_win_pipe_op_t *op = (sdr_win_pipe_op_t *)(void *)ov;
     int32_t pipe_tok = op->pipe_tok;
     int emit = 0;
     uint32_t flags_emit = 0u;
+    int64_t comp_rseq = 0;
+    int64_t comp_wseq = 0;
     int do_free = 0;
     unsigned char *buf_free = NULL;
 
     AcquireSRWLockExclusive(&_pipe_tab.mu);
     sdr_win_pipe_slot_t *slot = (sdr_win_pipe_slot_t *)sdr_htab_lookup_locked(&_pipe_tab, pipe_tok, 0);
     if (!op->is_write) {
+        op->completed = 1;
+        if (slot != NULL) {
+            comp_rseq = slot->read_wb_seq;
+            comp_wseq = slot->write_wb_seq;
+        }
         if (slot != NULL && slot->cur_rx_op == op) {
             slot->rx_in_flight = 0;
             slot->cur_rx_op = NULL;
@@ -1939,14 +2165,17 @@ int sdr_proc_win_on_iocp_complete(
                 slot->rx_err = sdr_io_err_from_win32(win_err);
                 flags_emit = SDR_POLL_EVT_READABLE | SDR_POLL_EVT_ERROR;
             }
-            WakeAllConditionVariable(&slot->rx_cv);
+            if (slot->rx_cv != NULL) WakeAllConditionVariable(slot->rx_cv);
             if (slot->iocp_active && !slot->hdr.closing && flags_emit != 0u) {
                 emit = 1;
             }
         }
         buf_free = op->buf;
         op->buf = NULL;
-        do_free = 1;
+        op->refs--;
+        if (op->refs <= 0) {
+            do_free = 1;
+        }
     } else {
         /* Per-write completion: record result on `op` itself (NEVER shared on `slot`!) */
         op->res = (win_err == 0) ? (int32_t)bytes : sdr_io_err_from_win32(win_err);
@@ -1954,6 +2183,10 @@ int sdr_proc_win_on_iocp_complete(
         buf_free = op->buf;
         op->buf = NULL;
         int had_waiters = 0;
+        if (slot != NULL) {
+            comp_rseq = slot->read_wb_seq;
+            comp_wseq = slot->write_wb_seq;
+        }
         if (slot != NULL && slot->cur_tx_op == op) {
             slot->tx_in_flight = 0;
             slot->cur_tx_op = NULL;
@@ -1983,6 +2216,8 @@ int sdr_proc_win_on_iocp_complete(
     if (do_free) free(op);
     sdr_pipe_release(pipe_tok, 0);
 
+    if (out_rseq != NULL) *out_rseq = comp_rseq;
+    if (out_wseq != NULL) *out_wseq = comp_wseq;
     if (emit) {
         if (out_pipe_tok != NULL) *out_pipe_tok = (int64_t)pipe_tok;
         if (out_flags != NULL) *out_flags = flags_emit;
@@ -2003,7 +2238,7 @@ int32_t sdr_pipe_close(int32_t fd)
         slot->hdr.closing = 1;
         h_cancel = slot->hPipe;
         ev_wake = slot->close_ev;
-        WakeAllConditionVariable(&slot->rx_cv);
+        if (slot->rx_cv != NULL) WakeAllConditionVariable(slot->rx_cv);
         owned = 1;
     }
     ReleaseSRWLockExclusive(&_pipe_tab.mu);
@@ -3202,5 +3437,9 @@ int32_t sdr_watch_should_stop(void)
     return g_gs_watch_stop ? 1 : 0;
 }
 
+void sdr_proc_test_set_win_submit_delay_ms(int32_t ms)
+{
+    (void)ms;
+}
 
 #endif /* !defined(_WIN32) */

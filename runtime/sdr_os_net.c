@@ -1613,28 +1613,32 @@ int32_t sdr_net_udp_connect(int64_t fd, const char *host, int32_t port)
 {
     if (host == NULL || port <= 0 || port > 65535) return SDR_IO_INVALID_ARG;
     if (!sdr_ensure_wsa()) return SDR_IO_ERR_GENERIC;
+    int fam = sdr_win_sock_get_family(fd);
     SOCKET s = sdr_sock_acquire(fd);
     if (s == INVALID_SOCKET) return SDR_IO_CLOSED;
 
     struct sockaddr_storage ss;
     int sslen = 0;
-    int32_t rc = SDR_IO_ERR_GENERIC;
+    int32_t rc = SDR_IO_INVALID_ARG;
     if (sdr_win_parse_ip_sockaddr(host, port, &ss, &sslen)) {
-        rc = (connect(s, (const struct sockaddr *)&ss, sslen) == 0)
-            ? SDR_IO_OK
-            : sdr_io_err_from_wsa(WSAGetLastError());
+        if (fam == AF_UNSPEC || ss.ss_family == fam) {
+            rc = (connect(s, (const struct sockaddr *)&ss, sslen) == 0)
+                ? SDR_IO_OK
+                : sdr_io_err_from_wsa(WSAGetLastError());
+        }
     } else {
         char port_str[16];
         snprintf(port_str, sizeof(port_str), "%d", port);
         struct addrinfo hints;
         memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_UNSPEC;
+        hints.ai_family = (fam != AF_UNSPEC) ? fam : AF_UNSPEC;
         hints.ai_socktype = SOCK_DGRAM;
         struct addrinfo *res = NULL;
         if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
             rc = SDR_IO_INVALID_ARG;
         } else {
             for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+                if (fam != AF_UNSPEC && p->ai_family != fam) continue;
                 if (connect(s, p->ai_addr, (int)p->ai_addrlen) == 0) {
                     rc = SDR_IO_OK;
                     break;
@@ -3906,6 +3910,7 @@ int32_t sdr_net_udp_connect_iter(int64_t tok, void *iter_raw)
 int32_t sdr_net_udp_connect(int64_t tok, const char *host, int32_t port)
 {
     if (host == NULL || port <= 0 || port > 65535) return SDR_IO_INVALID_ARG;
+    int fam = sdr_posix_sock_get_family(tok);
     int fd = -1;
     sdr_posix_sock_slot_t *slot = sdr_posix_sock_acquire(tok, &fd, NULL, NULL);
     if (slot == NULL || fd < 0) {
@@ -3914,23 +3919,26 @@ int32_t sdr_net_udp_connect(int64_t tok, const char *host, int32_t port)
     }
     struct sockaddr_storage ss;
     socklen_t sslen = 0;
-    int32_t rc = SDR_IO_ERR_GENERIC;
+    int32_t rc = SDR_IO_INVALID_ARG;
     if (sdr_posix_parse_ip_sockaddr(host, port, &ss, &sslen)) {
-        rc = (connect(fd, (const struct sockaddr *)&ss, sslen) == 0)
-            ? SDR_IO_OK
-            : sdr_io_err_from_errno(errno);
+        if (fam == AF_UNSPEC || ss.ss_family == fam) {
+            rc = (connect(fd, (const struct sockaddr *)&ss, sslen) == 0)
+                ? SDR_IO_OK
+                : sdr_io_err_from_errno(errno);
+        }
     } else {
         char port_str[16];
         snprintf(port_str, sizeof(port_str), "%d", port);
         struct addrinfo hints;
         memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_UNSPEC;
+        hints.ai_family = (fam != AF_UNSPEC) ? fam : AF_UNSPEC;
         hints.ai_socktype = SOCK_DGRAM;
         struct addrinfo *res = NULL;
         if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
             rc = SDR_IO_INVALID_ARG;
         } else {
             for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+                if (fam != AF_UNSPEC && p->ai_family != fam) continue;
                 if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
                     rc = SDR_IO_OK;
                     break;

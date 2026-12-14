@@ -202,24 +202,34 @@ void    sdr_net_win_unbind_poller(int64_t tok, int64_t poller_handle);
 void    sdr_net_win_set_edge_nudge_hook(sdr_win_edge_nudge_fn fn);
 
 /* ---- Internal Windows overlapped pipe <-> IOCP poller bridge (`sdr_os_proc.c` <-> `sdr_os_poll.c`) ---- */
-typedef void *(*sdr_win_pipe_op_begin_fn)(int64_t poller_handle);
-typedef void  (*sdr_win_pipe_op_end_fn)(void *pin, int submitted_async, HANDLE hPipe, OVERLAPPED *ov);
-typedef void  (*sdr_win_pipe_nudge_fn)(int64_t poller_handle);
+typedef struct {
+    void    *slot;
+    int64_t  pipe_tok;
+    uint64_t reg_gen;
+} sdr_win_pipe_pin_t;
+
+typedef int  (*sdr_win_pipe_op_begin_fn)(int64_t poller_handle, int64_t pipe_tok, uint64_t reg_gen, sdr_win_pipe_pin_t *out_pin);
+typedef void (*sdr_win_pipe_op_end_fn)(sdr_win_pipe_pin_t *pin, int submitted_async, HANDLE hPipe, OVERLAPPED *ov);
+typedef void (*sdr_win_pipe_nudge_fn)(int64_t poller_handle);
+typedef int  (*sdr_win_pipe_pump_fn)(int64_t poller_handle, int64_t target_pipe_tok, DWORD timeout_ms);
 
 int     sdr_proc_win_is_canonical_pipe(int64_t tok);
 int     sdr_proc_win_is_open(int64_t tok);
 int     sdr_proc_win_read_edge_seqs(int64_t tok, int64_t *out_rseq, int64_t *out_wseq);
+int64_t sdr_proc_win_ov_pipe_tok(const OVERLAPPED *ov);
 int32_t sdr_proc_win_bind_iocp(
     int64_t tok,
     HANDLE iocp,
     int64_t poller_handle,
     int64_t poll_token,
+    uint64_t reg_gen,
     int32_t interest,
     int32_t mode,
     ULONG_PTR comp_key,
     sdr_win_pipe_op_begin_fn begin_fn,
     sdr_win_pipe_op_end_fn end_fn,
-    sdr_win_pipe_nudge_fn nudge_fn
+    sdr_win_pipe_nudge_fn nudge_fn,
+    sdr_win_pipe_pump_fn pump_fn
 );
 void    sdr_proc_win_unbind_iocp(int64_t tok, int64_t poller_handle);
 void    sdr_proc_win_cancel_all(int64_t tok);
@@ -230,15 +240,21 @@ int     sdr_proc_win_poll_prepare(
     int32_t mode,
     int check_read,
     int check_write,
+    int emit_allowed,
     uint32_t *out_flags,
-    int *out_submitted_async
+    int *out_submitted_async,
+    int *out_write_full,
+    int64_t *out_rseq,
+    int64_t *out_wseq
 );
 int     sdr_proc_win_on_iocp_complete(
     OVERLAPPED *ov,
     DWORD bytes,
     DWORD win_err,
     int64_t *out_pipe_tok,
-    uint32_t *out_flags
+    uint32_t *out_flags,
+    int64_t *out_rseq,
+    int64_t *out_wseq
 );
 
 #endif /* defined(_WIN32) */

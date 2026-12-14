@@ -19257,26 +19257,104 @@ assert_eq "conc_p1_wmax1_self_help" "conc_p1_wmax1_par_ok" "$T78C_OUT"
 T78C2_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c_p1_wmax1_par.sdr")"
 assert_eq "conc_p2_wmax2_deep_self_help" "conc_p1_wmax1_par_ok" "$T78C2_OUT"
 
-# 78c3. B3 regression: SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 nested awaitCancel must make forward progress (no pool deadlock)
+# 78c3. B3 + R2-3 regression: SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 nested awaitCancel must
+# make forward progress AND remain promptly cancellable (even for MVar-coupled or slow inner tasks!)
 cat > "$TMP_DIR/t78c3_p1_wmax1_await_cancel.sdr" << 'EOF'
-use std.conc.{spawn, await, awaitCancel, cancelSourceNew, cancelToken, Completed}
+use std.conc.{
+    spawn, await, awaitCancel, cancelSourceNew, cancelToken, cancel,
+    Completed, Cancelled, MVar, mvarEmpty, mvarPut, mvarTake
+}
+use sys.time.{monotonicMs, sleepMs}
+use std.str.intToStr
 
 def main(): Void = {
-    let src = cancelSourceNew();
-    let tok = cancelToken(src);
-    let outer = spawn(() -> {
-        let inner = spawn(() -> 12345);
-        match awaitCancel(inner, tok) {
+    // (a) Shallow fast inner task completes normally under saturated pool
+    let src1 = cancelSourceNew();
+    let tok1 = cancelToken(src1);
+    let outer1 = spawn(() -> {
+        let inner1 = spawn(() -> 12345);
+        match awaitCancel(inner1, tok1) {
             Completed(v) -> v,
             _ -> -1,
         }
     });
-    if (await(outer) != 12345) panic("bad wmax1 nested awaitCancel");
+    if (await(outer1) != 12345) panic("bad wmax1 nested awaitCancel fast");
+
+    // (b) MVar-coupled inner task: outer fills MVar ONLY after awaitCancel returns Cancelled!
+    //     Inline self-help would deadlock here; helper-thread dispatch keeps outer cancellable.
+    let mv: MVar Int = mvarEmpty();
+    let src2 = cancelSourceNew();
+    let tok2 = cancelToken(src2);
+    let outer2 = spawn(() -> {
+        let inner2 = spawn(() -> mvarTake(mv));
+        let r = awaitCancel(inner2, tok2);
+        match r {
+            Cancelled -> {
+                mvarPut(mv, 54321);
+                await(inner2)
+            },
+            Completed(_) -> -2,
+        }
+    });
+    sleepMs(30);
+    cancel(src2);
+    if (await(outer2) != 54321) panic("bad wmax1 nested awaitCancel MVar-coupled");
+
+    // (c) Slow inner task (450ms): external cancel at ~25ms must wake outer2 promptly (<250ms), NOT wait 450ms!
+    let src3 = cancelSourceNew();
+    let tok3 = cancelToken(src3);
+    let t0 = monotonicMs();
+    let outer3 = spawn(() -> {
+        let inner3 = spawn(() -> { sleepMs(450); 99 });
+        let r = awaitCancel(inner3, tok3);
+        let dt = monotonicMs() - t0;
+        let v = await(inner3);
+        match r {
+            Cancelled -> if (dt < 300 && v == 99) 1 else -3,
+            Completed(_) -> -4,
+        }
+    });
+    sleepMs(25);
+    cancel(src3);
+    let r3 = await(outer3);
+    if (r3 != 1) panic("bad wmax1 slow inner awaitCancel rc=" + intToStr(r3));
+
     printLn("conc_p1_wmax1_await_cancel_ok")
 }
 EOF
 T78C3_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c3_p1_wmax1_await_cancel.sdr")"
 assert_eq "conc_p1_wmax1_await_cancel" "conc_p1_wmax1_await_cancel_ok" "$T78C3_OUT"
+
+# 78c4. R2-3 regression: SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 hard-depth (256) exhaustion on awaitCancel
+# without cancel must terminate with an explicit hard-depth exhaustion error rather than hanging.
+cat > "$TMP_DIR/t78c4_p1_wmax1_await_cancel_hard_depth.sdr" << 'EOF'
+use std.conc.{spawn, await, awaitCancel, cancelSourceNew, cancelToken, Completed}
+
+def deepAwaitThenCancel(depth: Int): Int =
+    if (depth <= 0) {
+        let src = cancelSourceNew();
+        let inner = spawn(() -> 7);
+        match awaitCancel(inner, cancelToken(src)) {
+            Completed(v) -> v,
+            _ -> -1,
+        }
+    } else {
+        await(spawn(() -> deepAwaitThenCancel(depth - 1)))
+    }
+
+def main(): Void = {
+    let _ = await(spawn(() -> deepAwaitThenCancel(256)));
+    printLn("unexpected_ok")
+}
+EOF
+set +e
+T78C4_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c4_p1_wmax1_await_cancel_hard_depth.sdr" 2>&1)"
+T78C4_RC=$?
+set -e
+if [ "$T78C4_RC" -eq 0 ] || ! printf '%s\n' "$T78C4_OUT" | grep -qi "nested task self-help depth limit"; then
+    echo "FAIL [conc_p1_wmax1_await_cancel_hard_depth]: expected hard self-help depth exhaustion error, rc=$T78C4_RC out=$T78C4_OUT" >&2
+    exit 1
+fi
 
 # 78g. Soft-depth cap transition (P=1 -> W_max=2) with mixed queue [B, T] where B waits on MVar filled by T
 cat > "$TMP_DIR/t78g_soft_depth_cap_transition.sdr" << 'EOF'
@@ -34972,6 +35050,47 @@ if ! printf '%s\n' "$T124_NET_DOC" | grep -q "pub opaque data UdpSocket" \
     echo "FAIL [fiber_phase2_net_doc]: missing UdpSocket/resolveHost in sidra doc sys.net" >&2
     exit 1
 fi
+# Verify scopeSpawn enforces Send on captured closures and mvarPutCancel/chanSendCancel share ADT payloads
+cat > "$T124_DIR/scope_spawn_non_send_neg.sdr" << 'EOF'
+use std.conc.{fiberScope, scopeSpawn}
+def main(): Void = {
+    let local = cell 1;
+    fiberScope((sc) -> {
+        let _ = scopeSpawn(sc, () -> @local);
+        ()
+    })
+}
+EOF
+set +e
+T124_NS_OUT="$("$SIDRA_BIN" check --no-cache "$T124_DIR/scope_spawn_non_send_neg.sdr" 2>&1)"
+T124_NS_RC=$?
+set -e
+if [ "$T124_NS_RC" -eq 0 ] || ! printf '%s\n' "$T124_NS_OUT" | grep -qi "Send"; then
+    echo "FAIL [fiber_phase2_scope_send]: expected non-Send closure in scopeSpawn to fail with Send error, rc=$T124_NS_RC out=$T124_NS_OUT" >&2
+    exit 1
+fi
+cat > "$T124_DIR/cancel_shared_adt_pos.sdr" << 'EOF'
+use std.option.{Option, Some}
+use std.conc.{
+    MVar, mvarEmpty, mvarPutCancel, mvarTake,
+    Chan, chanUnbounded, chanSendCancel, chanRecv,
+    cancelSourceNew, cancelToken, Completed
+}
+data Payload { Pkt(Int, String) }
+def main(): Void = {
+    let cs = cancelSourceNew();
+    let tok = cancelToken(cs);
+    let mv: MVar Payload = mvarEmpty();
+    let ch: Chan Payload = chanUnbounded();
+    let _ = mvarPutCancel(mv, Pkt(7, "mv"), tok);
+    let _ = chanSendCancel(ch, Pkt(9, "ch"), tok);
+    let a = match mvarTake(mv) { Pkt(n, s) -> if (n == 7 && s == "mv") 1 else 0 };
+    let b = match chanRecv(ch) { Some(Pkt(n, s)) -> if (n == 9 && s == "ch") 1 else 0, _ -> 0 };
+    if (a == 1 && b == 1) printLn("CANCEL_ADT_OK") else panic("bad")
+}
+EOF
+T124_ADT_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$T124_DIR/cancel_shared_adt_pos.sdr")"
+assert_eq "fiber_phase2_cancel_shared_adt" "CANCEL_ADT_OK" "$T124_ADT_OUT"
 "$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 tests/fiber_phase2_test.sdr -o "$T124_DIR/fiber_phase2_test$EXE_EXT"
 assert_eq "fiber_phase2_4w_evac" "FIBER_PHASE2_ALL_OK" "$(SIDRA_FIBER_THREADS=4 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T124_DIR/fiber_phase2_test$EXE_EXT")"
 assert_eq "fiber_phase2_1w_evac" "FIBER_PHASE2_ALL_OK" "$(SIDRA_FIBER_THREADS=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T124_DIR/fiber_phase2_test$EXE_EXT")"
