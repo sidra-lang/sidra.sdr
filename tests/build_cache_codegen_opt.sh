@@ -318,10 +318,11 @@ def main(): Void = {
 EOF
     "$ABS_SIDRA" -O2 -e "$TMP_DIR/lt_gep.sdr" -o "$TMP_DIR/lt_gep.ll"
     "$PYTHON" - "$TMP_DIR/lt_gep.ll" << 'PYEOF'
-import sys
+import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-assert "@llvm.lifetime.start.p0" in ir and "@llvm.lifetime.end.p0" in ir, "expected llvm.lifetime.start/end in IR"
-assert "getelementptr i8, ptr " in ir, "expected raw ptrOffset to emit non-inbounds getelementptr"
+assert re.search(r'^\s+call void @llvm\.lifetime\.start\.p0\(i64 \d+, ptr %', ir, re.M), "expected actual call to @llvm.lifetime.start.p0 in IR"
+assert re.search(r'^\s+call void @llvm\.lifetime\.end\.p0\(i64 \d+, ptr %', ir, re.M), "expected actual call to @llvm.lifetime.end.p0 in IR"
+assert "getelementptr i8, ptr " in ir, "expected raw ptrOffset/ptrRead/ptrWrite to emit non-inbounds getelementptr"
 assert "getelementptr inbounds " in ir, "expected normal GEP to emit getelementptr inbounds"
 PYEOF
 
@@ -334,7 +335,6 @@ def add2(a: Float, b: Float, c: Float): Float = a * b + c
 def main(): Void = { let _ = add2(1.5, 2.5, 3.5); () }
 EOF
         SIDRA_TARGET_ARCH=x86_64 SIDRA_CACHE_DIR="$TMP_DIR/c_v3" REAL_CC="$CC" CAP_IR_DIR="$CAP_X64_V3" CC="$TMP_DIR/cc_cap.sh" "$ABS_SIDRA" -O2 -c "$TMP_DIR/x64_probe.sdr" -o "$TMP_DIR/x64_v3.o" 2>/dev/null || true
-        # Also test via project CGU path if clang supports x86_64 target
         if [ -d "$CAP_X64_V3" ] && [ -n "$(ls -A "$CAP_X64_V3" 2>/dev/null)" ]; then
             "$PYTHON" - "$CAP_X64_V3" << 'PYEOF'
 import glob, os, re, sys
@@ -353,4 +353,360 @@ PYEOF
     fi
 fi
 
-echo "PASS [build_cache_codegen_opt]: dev_cgu_cache (test & -g), wasm-gc/js caching, scoped pkgEnvFp & cguPreCache, multi-CGU safepoints/availExt/inbounds/lifetime/TLAB/x86-64 features verified"
+# ==============================================================================
+# 3. Astra R1 P1-1: Unique-Instance Negative Dependencies in Scoped bpkg Cache
+#    (0->1, 1->2 ambiguity, 2->1 recovery, cross-downstream pkg, jobs=1 & 6, native/js/wasm-gc)
+# ==============================================================================
+UIP_ROOT="$TMP_DIR/uip_neg"
+mkdir -p "$UIP_ROOT/up/src" "$UIP_ROOT/mid/src" "$UIP_ROOT/app/src"
+cat > "$UIP_ROOT/up/sidra.toml" << 'EOF'
+name = "up"
+version = "0.1.0"
+EOF
+cat > "$UIP_ROOT/up/src/lib.sdr" << 'EOF'
+pub concept Fetch a b {
+    def get(k: a): b
+}
+pub def run(): Int = { let _ = get(0); 11 }
+EOF
+
+cat > "$UIP_ROOT/mid/sidra.toml" << 'EOF'
+name = "mid"
+version = "0.1.0"
+
+[deps]
+up = { path = "../up" }
+EOF
+cat > "$UIP_ROOT/mid/src/lib.sdr" << 'EOF'
+use up.lib.Fetch
+pub data MidPayload { v: Int }
+pub instance Fetch Int MidPayload {
+    def get(_) = MidPayload { v: 3 }
+}
+pub def midTouch(): Int = 1
+EOF
+
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$UIP_ROOT" "$EXE_EXT" << 'PYEOF'
+import os, subprocess, sys
+from pathlib import Path
+
+sidra, rt, root_str, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+root = Path(root_str)
+app = root / "app"
+
+toml_1dep = 'name = "uipapp"\nversion = "0.1.0"\nentry = "src/main.sdr"\n\n[deps]\nup = { path = "../up" }\n'
+toml_2dep = toml_1dep + 'mid = { path = "../mid" }\n'
+
+src_0 = """use std.str.intToStr
+use up.lib.{Fetch, run}
+def main(): Void = printLn(intToStr(run()))
+"""
+src_1 = """use std.str.intToStr
+use up.lib.{Fetch, run}
+pub data Payload { value: Int }
+instance Fetch Int Payload {
+    def get(_) = Payload { value: 1 }
+}
+def main(): Void = printLn(intToStr(run()))
+"""
+src_2 = src_1 + """pub data Other { value: Int }
+instance Fetch Int Other {
+    def get(_) = Other { value: 2 }
+}
+"""
+src_mid_conflict = """use std.str.intToStr
+use up.lib.{Fetch, run}
+use mid.lib.midTouch
+pub data Payload { value: Int }
+instance Fetch Int Payload {
+    def get(_) = Payload { value: 1 }
+}
+def main(): Void = printLn(intToStr(run() + midTouch()))
+"""
+
+for tgt in ["native", "js", "wasm-gc"]:
+    for jobs in ["1", "6"]:
+        cdir = root / f"cache_{tgt}_{jobs}"
+        outp = root / f"out_{tgt}_{jobs}{exe_ext if tgt == 'native' else ('.mjs' if tgt == 'js' else '.wasm')}"
+        env = os.environ.copy()
+        env["SIDRA_CACHE_DIR"] = str(cdir)
+        env["SIDRA_JOBS"] = jobs
+        base_cmd = [sidra, "build", "--release"]
+        if tgt == "native":
+            base_cmd += ["--runtime", rt, "-o", str(outp)]
+        else:
+            base_cmd += ["--target", tgt, "-o", str(outp)]
+
+        # 0 -> 1
+        (app / "sidra.toml").write_text(toml_1dep, encoding="utf-8")
+        (app / "src" / "main.sdr").write_text(src_0, encoding="utf-8")
+        p0 = subprocess.run(base_cmd, cwd=app, env=env, text=True, capture_output=True)
+        assert p0.returncode != 0, f"[{tgt}/j={jobs}] 0 instances should fail"
+
+        (app / "src" / "main.sdr").write_text(src_1, encoding="utf-8")
+        p1 = subprocess.run(base_cmd, cwd=app, env=env, text=True, capture_output=True)
+        assert p1.returncode == 0, f"[{tgt}/j={jobs}] 0->1 should succeed:\n{p1.stderr}"
+
+        # 1 -> 2 (must fail warm AND cold identically with Ambiguous constraint)
+        (app / "src" / "main.sdr").write_text(src_2, encoding="utf-8")
+        p2_warm = subprocess.run(base_cmd, cwd=app, env=env, text=True, capture_output=True)
+        p2_cold = subprocess.run(base_cmd + ["--no-cache"], cwd=app, env=env, text=True, capture_output=True)
+        assert p2_warm.returncode != 0 and "Ambiguous constraint" in p2_warm.stderr, (
+            f"[{tgt}/j={jobs}] 1->2 warm build missed ambiguity! rc={p2_warm.returncode}\nwarm={p2_warm.stderr}\ncold={p2_cold.stderr}"
+        )
+        assert p2_cold.returncode != 0 and "Ambiguous constraint" in p2_cold.stderr
+
+        # 2 -> 1 recovery
+        (app / "src" / "main.sdr").write_text(src_1, encoding="utf-8")
+        p3 = subprocess.run(base_cmd, cwd=app, env=env, text=True, capture_output=True)
+        assert p3.returncode == 0, f"[{tgt}/j={jobs}] 2->1 recovery should succeed:\n{p3.stderr}"
+
+        # Cross-downstream package conflict (mid adds Fetch Int MidPayload)
+        if jobs == "1":
+            (app / "sidra.toml").write_text(toml_2dep, encoding="utf-8")
+            (app / "src" / "main.sdr").write_text(src_mid_conflict, encoding="utf-8")
+            pm_warm = subprocess.run(base_cmd, cwd=app, env=env, text=True, capture_output=True)
+            pm_cold = subprocess.run(base_cmd + ["--no-cache"], cwd=app, env=env, text=True, capture_output=True)
+            assert pm_warm.returncode != 0 and "Ambiguous constraint" in pm_warm.stderr, (
+                f"[{tgt}] cross-downstream pkg ambiguity missed! warm={pm_warm.stderr}\ncold={pm_cold.stderr}"
+            )
+            assert pm_cold.returncode != 0 and "Ambiguous constraint" in pm_cold.stderr
+PYEOF
+
+# ==============================================================================
+# 4. Astra R1 P1-2: Unique Canonical `@__sdr_cb_*` Callback Trampoline Identity
+#    across Multi-CGU + `available_externally` (same=same, diff=diff, invoke, nm=1, warm edit)
+# ==============================================================================
+PTR_DIR="$TMP_DIR/ptr_id"
+mkdir -p "$PTR_DIR/src"
+cat > "$PTR_DIR/sidra.toml" << 'EOF'
+name = "ptr_id"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$PTR_DIR/src/cb_base.sdr" << 'EOF'
+use sys.ffi.{fnPtrTyped, fnPtrRaw, toInt}
+pub def callback(x: Int): Int = x + 7
+pub def callback2(x: Int): Int = x + 9
+pub def address(x: Int): Int = {
+    let s = cell x;
+    while (@s < 0) { s <- @s + 1 };
+    let p = fnPtrTyped(callback);
+    toInt(fnPtrRaw(p)) + @s - x
+}
+pub def address2(): Int = toInt(fnPtrRaw(fnPtrTyped(callback2)))
+EOF
+cat > "$PTR_DIR/src/l.sdr" << 'EOF'
+use cb_base.{address, callback}
+use sys.ffi.{fnPtrTyped, fnPtrRaw, toInt}
+pub def lvalue(x: Int): Int = address(x)
+pub def ldirect(): Int = toInt(fnPtrRaw(fnPtrTyped(callback)))
+EOF
+cat > "$PTR_DIR/src/r.sdr" << 'EOF'
+use cb_base.{address, callback}
+use sys.ffi.{fnPtrTyped, fnPtrRaw, toInt}
+extern ptr def call_i64_cb(fp: Ptr, x: Int): Int
+pub def rvalue(x: Int): Int = address(x)
+pub def rdirect(): Int = toInt(fnPtrRaw(fnPtrTyped(callback)))
+pub def rinvoke(x: Int): Int = call_i64_cb(fnPtrRaw(fnPtrTyped(callback)), x)
+EOF
+cat > "$PTR_DIR/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use cb_base.{address, address2}
+use l.{lvalue, ldirect}
+use r.{rvalue, rdirect, rinvoke}
+def main(): Void = {
+    let a1 = address(3);
+    let a2 = lvalue(1);
+    let a3 = rvalue(2);
+    let d1 = ldirect();
+    let d2 = rdirect();
+    let b1 = address2();
+    let same = if (a1 == a2 && a2 == a3 && a1 == d1 && d1 == d2) "same" else "diff";
+    let distinct = if (a1 != b1) "distinct" else "clash";
+    printLn(same + "|" + distinct + "|" + intToStr(rinvoke(35)))
+}
+EOF
+awk 'BEGIN { for (i=1; i<=18; i++) print "pub def padApi" i "(x: Int): Int = x + " i }' >> "$PTR_DIR/src/main.sdr"
+
+PTR_CACHE="$TMP_DIR/ptr_cache"
+(cd "$PTR_DIR" && SIDRA_CACHE_DIR="$PTR_CACHE" "$ABS_SIDRA" build --release --runtime "$ABS_RT" -o "$TMP_DIR/ptr_rel$EXE_EXT")
+assert_eq "cb_ptr_identity_rel" "same|distinct|42" "$("$TMP_DIR/ptr_rel$EXE_EXT")"
+(cd "$PTR_DIR" && SIDRA_CACHE_DIR="$PTR_CACHE" "$ABS_SIDRA" build --dev --runtime "$ABS_RT" -o "$TMP_DIR/ptr_dev$EXE_EXT")
+assert_eq "cb_ptr_identity_dev" "same|distinct|42" "$("$TMP_DIR/ptr_dev$EXE_EXT")"
+(cd "$PTR_DIR" && SIDRA_CACHE_DIR="$PTR_CACHE" "$ABS_SIDRA" build --release --single-cgu --no-cache --runtime "$ABS_RT" -o "$TMP_DIR/ptr_scgu$EXE_EXT")
+assert_eq "cb_ptr_identity_scgu" "same|distinct|42" "$("$TMP_DIR/ptr_scgu$EXE_EXT")"
+
+if [ "$IS_WIN" = "0" ] && command -v nm >/dev/null 2>&1; then
+    CB_CNT="$(nm "$TMP_DIR/ptr_rel" | grep -c '__sdr_cb_cb_base\.callback$' || true)"
+    assert_eq "cb_ptr_single_trampoline_sym" "1" "$CB_CNT"
+fi
+
+# Edit owning module (callback x + 7 -> x + 17) and verify warm == cold
+"$PYTHON" -c 'p="'"$PTR_DIR"'/src/cb_base.sdr"; s=open(p).read(); open(p,"w").write(s.replace("x + 7", "x + 17"))'
+(cd "$PTR_DIR" && SIDRA_CACHE_DIR="$PTR_CACHE" "$ABS_SIDRA" build --release --runtime "$ABS_RT" -o "$TMP_DIR/ptr_rel$EXE_EXT")
+assert_eq "cb_ptr_warm_edit_rel" "same|distinct|52" "$("$TMP_DIR/ptr_rel$EXE_EXT")"
+(cd "$PTR_DIR" && SIDRA_CACHE_DIR="$PTR_CACHE" "$ABS_SIDRA" build --dev --runtime "$ABS_RT" -o "$TMP_DIR/ptr_dev$EXE_EXT")
+assert_eq "cb_ptr_warm_edit_dev" "same|distinct|52" "$("$TMP_DIR/ptr_dev$EXE_EXT")"
+
+# ==============================================================================
+# 5. Astra R1 P1-3: Renaming `name` in `sidra.toml` Invalidates `projKey`
+#    (short-import `src/<pkgName>/info.sdr` across js, wasm-gc, and native)
+# ==============================================================================
+REN_DIR="$TMP_DIR/pkg_rename"
+mkdir -p "$REN_DIR/src/red" "$REN_DIR/src/blue"
+cat > "$REN_DIR/src/red/info.sdr" << 'EOF'
+pub def message(): String = "red"
+EOF
+cat > "$REN_DIR/src/blue/info.sdr" << 'EOF'
+pub def message(): String = "blue"
+EOF
+cat > "$REN_DIR/src/main.sdr" << 'EOF'
+use info.message
+def main(): Void = printLn(message())
+EOF
+cat > "$REN_DIR/sidra.toml" << 'EOF'
+name = "red"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+
+REN_CACHE="$TMP_DIR/ren_cache"
+REN_NAT="$TMP_DIR/ren_out$EXE_EXT"
+REN_JS="$TMP_DIR/ren_js.mjs"
+REN_WASM="$TMP_DIR/ren_wgc.wasm"
+
+(cd "$REN_DIR" && SIDRA_CACHE_DIR="$REN_CACHE" "$ABS_SIDRA" build --runtime "$ABS_RT" -o "$REN_NAT")
+assert_eq "rename_native_red" "red" "$("$REN_NAT")"
+(cd "$REN_DIR" && SIDRA_CACHE_DIR="$REN_CACHE" "$ABS_SIDRA" build --target js -o "$REN_JS")
+(cd "$REN_DIR" && SIDRA_CACHE_DIR="$REN_CACHE" "$ABS_SIDRA" build --target wasm-gc -o "$REN_WASM")
+if command -v node >/dev/null 2>&1; then
+    assert_eq "rename_js_red" "red" "$(node "$REN_JS")"
+    assert_eq "rename_wgc_red" "red" "$(node "$TMP_DIR/ren_wgc.mjs")"
+fi
+
+# Rename ONLY `name = "red"` -> `name = "blue"` in sidra.toml
+cat > "$REN_DIR/sidra.toml" << 'EOF'
+name = "blue"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+(cd "$REN_DIR" && SIDRA_CACHE_DIR="$REN_CACHE" "$ABS_SIDRA" build --runtime "$ABS_RT" -o "$REN_NAT")
+assert_eq "rename_native_blue" "blue" "$("$REN_NAT")"
+REN_NAT_HIT="$(cd "$REN_DIR" && SIDRA_CACHE_DIR="$REN_CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA" build --runtime "$ABS_RT" -o "$REN_NAT" 2>&1)"
+case "$REN_NAT_HIT" in *"project_hit=1"*) ;; *) echo "FAIL [rename_native_0edit]: $REN_NAT_HIT" >&2; exit 1 ;; esac
+
+(cd "$REN_DIR" && SIDRA_CACHE_DIR="$REN_CACHE" "$ABS_SIDRA" build --target js -o "$REN_JS")
+(cd "$REN_DIR" && SIDRA_CACHE_DIR="$REN_CACHE" "$ABS_SIDRA" build --target wasm-gc -o "$REN_WASM")
+if command -v node >/dev/null 2>&1; then
+    assert_eq "rename_js_blue" "blue" "$(node "$REN_JS")"
+    assert_eq "rename_wgc_blue" "blue" "$(node "$TMP_DIR/ren_wgc.mjs")"
+fi
+REN_JS_HIT="$(cd "$REN_DIR" && SIDRA_CACHE_DIR="$REN_CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA" build --target js -o "$REN_JS" 2>&1)"
+case "$REN_JS_HIT" in *"project_hit=1 target=js"*) ;; *) echo "FAIL [rename_js_0edit]: $REN_JS_HIT" >&2; exit 1 ;; esac
+REN_WGC_HIT="$(cd "$REN_DIR" && SIDRA_CACHE_DIR="$REN_CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA" build --target wasm-gc -o "$REN_WASM" 2>&1)"
+case "$REN_WGC_HIT" in *"project_hit=1 target=wasm-gc"*) ;; *) echo "FAIL [rename_wgc_0edit]: $REN_WGC_HIT" >&2; exit 1 ;; esac
+
+# ==============================================================================
+# 6. Astra R1 P2-4: Web Primary & Companion Artifact Byte-Level Content Verification
+#    (equal-size + preserved-mtime replacement, companion cross-overwrite, --no-dts toggle)
+# ==============================================================================
+WEB_DIR="$TMP_DIR/web_tamper"
+mkdir -p "$WEB_DIR/src"
+cat > "$WEB_DIR/sidra.toml" << 'EOF'
+name = "web_tamper"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$WEB_DIR/src/main.sdr" << 'EOF'
+pub def greet(): String = "HELLO"
+def main(): Void = printLn(greet())
+EOF
+
+"$PYTHON" - "$ABS_SIDRA" "$WEB_DIR" "$TMP_DIR/web_cache" << 'PYEOF'
+import os, shutil, subprocess, sys
+from pathlib import Path
+
+sidra, web_dir_s, cache_dir_s = sys.argv[1], sys.argv[2], sys.argv[3]
+web_dir = Path(web_dir_s)
+has_node = shutil.which("node") is not None
+env = os.environ.copy()
+env["SIDRA_CACHE_DIR"] = cache_dir_s
+env["SIDRA_CACHE_STATS"] = "1"
+
+def run(cmd):
+    p = subprocess.run(cmd, cwd=web_dir, env=env, text=True, capture_output=True)
+    assert p.returncode == 0, f"cmd failed: {cmd}\n{p.stderr}"
+    return p.stdout, p.stderr
+
+# (a) JS primary equal-size + preserved-mtime overwrite
+js_out = web_dir / "out_js.mjs"
+js_dts = web_dir / "out_js.d.ts"
+run([sidra, "build", "--target", "js", "-o", str(js_out)])
+_, err = run([sidra, "build", "--target", "js", "-o", str(js_out)])
+assert "project_hit=1 target=js" in err, f"expected js 0-edit hit: {err}"
+
+st = js_out.stat()
+orig_bytes = js_out.read_bytes()
+assert b"HELLO" in orig_bytes
+tampered = orig_bytes.replace(b"HELLO", b"WORLD", 1)
+assert len(tampered) == len(orig_bytes)
+js_out.write_bytes(tampered)
+os.utime(js_out, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+_, err = run([sidra, "build", "--target", "js", "-o", str(js_out)])
+assert "project_hit=1" not in err, f"tampered JS primary with preserved mtime must not hit cache: {err}"
+assert b"HELLO" in js_out.read_bytes() and b"WORLD" not in js_out.read_bytes()
+if has_node:
+    out, _ = run(["node", str(js_out)])
+    assert out.strip() == "HELLO", f"expected HELLO after JS recovery, got {out!r}"
+
+# Companion cross-overwrite (.d.ts overwritten with .mjs)
+orig_dts = js_dts.read_bytes()
+js_dts.write_bytes(js_out.read_bytes())
+_, err = run([sidra, "build", "--target", "js", "-o", str(js_out)])
+assert "project_hit=1" not in err, f"overwritten JS .d.ts must not hit cache: {err}"
+assert js_dts.read_bytes() == orig_dts
+
+# Toggle --no-dts <-> default
+run([sidra, "build", "--target", "js", "--no-dts", "-o", str(js_out)])
+_, err = run([sidra, "build", "--target", "js", "--no-dts", "-o", str(js_out)])
+assert "project_hit=1 target=js" in err, f"expected js --no-dts 0-edit hit: {err}"
+
+# (b) WasmGC primary binary equal-size + preserved-mtime overwrite
+w_out = web_dir / "out_wgc.wasm"
+w_mjs = web_dir / "out_wgc.mjs"
+w_dts = web_dir / "out_wgc.d.ts"
+run([sidra, "build", "--target", "wasm-gc", "-o", str(w_out)])
+_, err = run([sidra, "build", "--target", "wasm-gc", "-o", str(w_out)])
+assert "project_hit=1 target=wasm-gc" in err, f"expected wasmgc 0-edit hit: {err}"
+
+st_w = w_out.stat()
+orig_w = w_out.read_bytes()
+assert b"HELLO" in orig_w
+tampered_w = orig_w.replace(b"HELLO", b"WORLD", 1)
+assert len(tampered_w) == len(orig_w)
+w_out.write_bytes(tampered_w)
+os.utime(w_out, ns=(st_w.st_atime_ns, st_w.st_mtime_ns))
+
+_, err = run([sidra, "build", "--target", "wasm-gc", "-o", str(w_out)])
+assert "project_hit=1" not in err, f"tampered WasmGC primary with preserved mtime must not hit cache: {err}"
+assert w_out.read_bytes() == orig_w
+if has_node:
+    out, _ = run(["node", str(w_mjs)])
+    assert out.strip() == "HELLO", f"expected HELLO after WasmGC recovery, got {out!r}"
+
+# Companion cross-overwrite (overwrite .d.ts with .mjs)
+orig_wdts = w_dts.read_bytes()
+w_dts.write_bytes(w_mjs.read_bytes())
+_, err = run([sidra, "build", "--target", "wasm-gc", "-o", str(w_out)])
+assert "project_hit=1" not in err, f"overwritten WasmGC .d.ts must not hit cache: {err}"
+assert w_dts.read_bytes() == orig_wdts
+
+# Toggle --no-dts <-> default
+run([sidra, "build", "--target", "wasm-gc", "--no-dts", "-o", str(w_out)])
+_, err = run([sidra, "build", "--target", "wasm-gc", "--no-dts", "-o", str(w_out)])
+assert "project_hit=1 target=wasm-gc" in err, f"expected wasmgc --no-dts 0-edit hit: {err}"
+PYEOF
+
+echo "PASS [build_cache_codegen_opt]: dev_cgu_cache (test & -g), wasm-gc/js caching & artifact verification, pkgName rename, unique-instance bpkg invalidation, canonical callback trampolines, scoped cguPreCache, and multi-CGU safepoints/availExt/inbounds/lifetime/TLAB/x86-64 features verified"
