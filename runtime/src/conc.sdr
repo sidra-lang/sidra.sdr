@@ -165,6 +165,10 @@ def taskQUnlink(head: Cell (Option (Cell SdrTask)), tail: Cell (Option (Cell Sdr
 def gTestFlushDelayMs(): Cell Int32 = __rtGlobal("__sdr_conc_test_flush_delay_ms")
 def gTestCancelArmDelayMs(): Cell Int32 = __rtGlobal("__sdr_conc_test_cancel_arm_delay_ms")
 def gTestHelperSpawnFailCount(): Cell Int32 = __rtGlobal("__sdr_conc_test_helper_spawn_fail_count")
+def gTestCancelPubDelayMs(): Cell Int32 = __rtGlobal("__sdr_conc_test_cancel_pub_delay_ms")
+def gTestOsPrecheckDelayMs(): Cell Int32 = __rtGlobal("__sdr_conc_test_os_precheck_delay_ms")
+def gTestAwaitCancelResumeDelayMs(): Cell Int32 = __rtGlobal("__sdr_conc_test_await_cancel_resume_delay_ms")
+def gTestAwaitCancelFastDelayMs(): Cell Int32 = __rtGlobal("__sdr_conc_test_await_cancel_fast_delay_ms")
 
 pub extern "sdr_conc_test_set_flush_delay_ms" def rt_sdr_conc_test_set_flush_delay_ms(ms: Int32): Void = {
     __rtAtomicStore(gTestFlushDelayMs(), ms, ordRelease())
@@ -176,6 +180,22 @@ pub extern "sdr_conc_test_set_cancel_arm_delay_ms" def rt_sdr_conc_test_set_canc
 
 pub extern "sdr_conc_test_set_helper_spawn_fail" def rt_sdr_conc_test_set_helper_spawn_fail(count: Int32): Void = {
     __rtAtomicStore(gTestHelperSpawnFailCount(), if (count > 0i32) count else 0i32, ordRelease())
+}
+
+pub extern "sdr_conc_test_set_cancel_pub_delay_ms" def rt_sdr_conc_test_set_cancel_pub_delay_ms(ms: Int32): Void = {
+    __rtAtomicStore(gTestCancelPubDelayMs(), if (ms > 0i32) ms else 0i32, ordRelease())
+}
+
+pub extern "sdr_conc_test_set_os_precheck_delay_ms" def rt_sdr_conc_test_set_os_precheck_delay_ms(ms: Int32): Void = {
+    __rtAtomicStore(gTestOsPrecheckDelayMs(), if (ms > 0i32) ms else 0i32, ordRelease())
+}
+
+pub extern "sdr_conc_test_set_await_cancel_resume_delay_ms" def rt_sdr_conc_test_set_await_cancel_resume_delay_ms(ms: Int32): Void = {
+    __rtAtomicStore(gTestAwaitCancelResumeDelayMs(), if (ms > 0i32) ms else 0i32, ordRelease())
+}
+
+pub extern "sdr_conc_test_set_await_cancel_fast_delay_ms" def rt_sdr_conc_test_set_await_cancel_fast_delay_ms(ms: Int32): Void = {
+    __rtAtomicStore(gTestAwaitCancelFastDelayMs(), if (ms > 0i32) ms else 0i32, ordRelease())
 }
 
 def consumeTestHelperSpawnFail(): Bool = {
@@ -731,6 +751,7 @@ data WaitKind {
 extern data WorkerWait {
     kind: WaitKind,
     await_task: Option (Cell SdrTask),
+    await_ticket: Option (Cell WaitTicket),
     self_help_depth: Int32,
     is_helper: Bool,
     helper_blocked: Bool,
@@ -919,6 +940,10 @@ def condWaitGcSafe(cv: Ptr, mu: Ptr): Void = {
     c_cond_wait(cv, mu);
     c_mutex_unlock(mu);
     rt_gc_leave_blocking();
+    let rd = __rtAtomicLoad(gTestAwaitCancelResumeDelayMs(), ordAcquire());
+    if (rd > 0i32 && __rtPtrToInt(cv) == __rtPtrToInt(cvTaskDone())) {
+        sleepTestDelayGcSafe(rd)
+    };
     c_mutex_lock(mu)
 }
 
@@ -1449,24 +1474,43 @@ def isTaskQueued(st: TaskState): Bool = match st {
     _ -> false,
 }
 
+def clearWorkerWaitLocked(): Void = match @tlsWorkerWait() {
+    Some(tw) -> {
+        tw.kind <- WaitNone;
+        tw.await_task <- None;
+        tw.await_ticket <- None;
+        tw.helper_blocked <- false
+    },
+    None -> (),
+}
+
 def poolEvalWaiterLocked(w: Cell WorkerWait, anySoftQueued: Cell Bool, anyHardQueued: Cell Bool): Bool =
     match @w.kind {
         WaitNone -> true,
-        WaitAwait -> match @w.await_task {
-            None -> true,
-            Some(tw) ->
-                if (__rtAtomicLoad(tw.done, ordAcquire()) != 0i32 || !@tw.is_pool_task) {
-                    true
-                } else {
-                    if (isTaskQueued(@tw.state)) {
-                        if (!@w.helper_blocked && @w.self_help_depth < hardSelfHelpDepth()) {
-                            anySoftQueued <- true
-                        } else {
-                            anyHardQueued <- true
-                        }
-                    };
-                    false
-                },
+        WaitAwait -> {
+            // If this waiter's cancel ticket already has a winner (Completed or Cancelled),
+            // the waiter is runnable and no longer blocked on `await_task` (fixes R5 P1-1).
+            let ticketWon = match @w.await_ticket {
+                Some(wt) -> __rtAtomicLoad(wt.winner, ordAcquire()) != 0i32,
+                None -> false,
+            };
+            if (ticketWon) true
+            else match @w.await_task {
+                None -> true,
+                Some(tw) ->
+                    if (__rtAtomicLoad(tw.done, ordAcquire()) != 0i32 || !@tw.is_pool_task) {
+                        true
+                    } else {
+                        if (isTaskQueued(@tw.state)) {
+                            if (!@w.helper_blocked && @w.self_help_depth < hardSelfHelpDepth()) {
+                                anySoftQueued <- true
+                            } else {
+                                anyHardQueued <- true
+                            }
+                        };
+                        false
+                    },
+            }
         },
         WaitAnyUntimed -> match @w.wait_any_tasks {
             None -> true,
@@ -1582,18 +1626,16 @@ def taskComplete(t: Cell SdrTask, resBox: Option Ptr): Void = {
     t.res_box <- resBox;
     t.cls_ptr <- None;
     t.state <- TaskDone;
-    // Linearize WaitTicket claims AND `t.done = 1` publication atomically against
-    // `cancelTriggerImpl` under `muPool() -> muFiberCancel()` so NO observer can ever
-    // see `isCancelled(tok) == true && isReady(t) == false` after `Completed` won, nor
-    // `isReady(t) == true && isCancelled(tok) == false` after `Cancelled` won (fixes R3-2 & R4-6).
+    // ALWAYS linearize WaitTicket claims AND `t.done = 1` publication atomically against
+    // `cancelTriggerImpl` under `muPool() -> muFiberCancel()` — even when `t.wait_fhead` is
+    // empty, because a sole OS waiter may have observed `wt.winner == 4` and unlinked its
+    // ticket before `cancelTriggerImpl` published `node.cancelled = 1` (fixes R4-6 & R5 P1-2).
+    c_mutex_lock(muFiberCancel());
     if (match @t.wait_fhead { Some(_) -> true, None -> false }) {
-        c_mutex_lock(muFiberCancel());
-        wtQueueDetachAllClaim(t.wait_fhead, t.wait_ftail, 1i32, 0i32, wakeHead, wakeTail);
-        __rtAtomicStore(t.done, 1i32, ordRelease());
-        c_mutex_unlock(muFiberCancel())
-    } else {
-        __rtAtomicStore(t.done, 1i32, ordRelease())
+        wtQueueDetachAllClaim(t.wait_fhead, t.wait_ftail, 1i32, 0i32, wakeHead, wakeTail)
     };
+    __rtAtomicStore(t.done, 1i32, ordRelease());
+    c_mutex_unlock(muFiberCancel());
     t.hdr.pinned_active <- false;
     let subCur: Cell (Option (Cell WaitAnySub)) = cell (@t.wait_any_head);
     t.wait_any_head <- None;
@@ -2282,6 +2324,7 @@ pub extern "sdr_task_await" def rt_sdr_task_await(taskHandle: Ptr): Option Ptr =
                     Some(tw) -> {
                         tw.kind <- WaitAwait;
                         tw.await_task <- Some(t);
+                        tw.await_ticket <- None;
                         tw.self_help_depth <- @tlsSelfHelpDepth();
                         tw.helper_blocked <- false
                     },
@@ -2300,13 +2343,7 @@ pub extern "sdr_task_await" def rt_sdr_task_await(taskHandle: Ptr): Option Ptr =
                     if (@tlsIsPoolWorker() && isTaskQueued(@t.state) && atCapNoSpare && @tlsSelfHelpDepth() < hardSelfHelpDepth()) {
                         if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
                         if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
-                        match @tlsWorkerWait() {
-                            Some(tw) -> {
-                                tw.kind <- WaitNone;
-                                tw.await_task <- None
-                            },
-                            None -> (),
-                        };
+                        clearWorkerWaitLocked();
                         gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
                         t.waiting_readers <- @t.waiting_readers - 1i32;
                         poolUnlinkLocked(t);
@@ -2349,14 +2386,7 @@ pub extern "sdr_task_await" def rt_sdr_task_await(taskHandle: Ptr): Option Ptr =
                                     let cap = @gPoolMaxWorkers();
                                     if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
                                     if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
-                                    match @tlsWorkerWait() {
-                                        Some(tw) -> {
-                                            tw.kind <- WaitNone;
-                                            tw.await_task <- None;
-                                            tw.helper_blocked <- false
-                                        },
-                                        None -> (),
-                                    };
+                                    clearWorkerWaitLocked();
                                     gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
                                     t.waiting_readers <- @t.waiting_readers - 1i32;
                                     t.active_refs <- @t.active_refs - 1i32;
@@ -2390,13 +2420,7 @@ pub extern "sdr_task_await" def rt_sdr_task_await(taskHandle: Ptr): Option Ptr =
                     let res = @t.res_box;
                     if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
                     if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
-                    match @tlsWorkerWait() {
-                        Some(tw) -> {
-                            tw.kind <- WaitNone;
-                            tw.await_task <- None
-                        },
-                        None -> (),
-                    };
+                    clearWorkerWaitLocked();
                     gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
                     t.waiting_readers <- @t.waiting_readers - 1i32;
                     t.active_refs <- @t.active_refs - 1i32;
@@ -5845,6 +5869,10 @@ def cancelTriggerImpl(root: Cell SdrCancel): Void = {
 
             // Pass 2 (still under muFiberCancel, AFTER all tickets across the entire subtree are claimed):
             // publish `node.cancelled = 1` (Release) and wake OS `waitCancelled` callers.
+            let pubDelay = __rtAtomicLoad(gTestCancelPubDelayMs(), ordAcquire());
+            if (pubDelay > 0i32) {
+                c_sys_sleep_ms(i32ToInt(pubDelay))
+            };
             let pubCur: Cell (Option (Cell SdrCancel)) = cell (@bfsHead);
             bfsHead <- None;
             bfsTail <- None;
@@ -6894,17 +6922,22 @@ pub extern "sdr_task_await_cancel" def rt_sdr_task_await_cancel(
     let c: Cell SdrCancel = __rtPtrToCell(derefHandle(cancelHandle));
     outOk <- 0i32;
 
+    // Lock-free fast path ONLY for already-completed tasks (completed takes priority).
+    // Never return Cancelled from an unlocked second read of `c.cancelled` without re-checking
+    // `t.done` under `muPool()`, which would tear `(not done, not cancelled) -> (done, not cancelled)
+    // -> (done, cancelled)` into a spurious Cancelled verdict (fixes R5 P1-3).
     if (__rtAtomicLoad(t.done, ordAcquire()) != 0i32) {
         outOk <- 1i32;
         let res = @t.res_box;
         __rtKeepAlive(taskHandle);
         __rtKeepAlive(cancelHandle);
         res
-    } else if (__rtAtomicLoad(c.cancelled, ordAcquire()) != 0i32) {
-        __rtKeepAlive(taskHandle);
-        __rtKeepAlive(cancelHandle);
-        None
-    } else match curFiberOpt() {
+    } else {
+        let fastDelay = __rtAtomicLoad(gTestAwaitCancelFastDelayMs(), ordAcquire());
+        if (fastDelay > 0i32) {
+            c_sys_sleep_ms(i32ToInt(fastDelay))
+        };
+        match curFiberOpt() {
         Some(f) -> {
             let sub: Cell CancelSub = __rtAlloca();
             let done = cell false;
@@ -6994,10 +7027,15 @@ pub extern "sdr_task_await_cancel" def rt_sdr_task_await_cancel(
                         Some(tw) -> {
                             tw.kind <- WaitAwait;
                             tw.await_task <- Some(t);
+                            tw.await_ticket <- Some(wt);
                             tw.self_help_depth <- @tlsSelfHelpDepth();
                             tw.helper_blocked <- false
                         },
                         None -> (),
+                    };
+                    let precheckDelay = __rtAtomicLoad(gTestOsPrecheckDelayMs(), ordAcquire());
+                    if (precheckDelay > 0i32) {
+                        c_sys_sleep_ms(i32ToInt(precheckDelay))
                     };
                     let isCancelHelper = match @tlsWorkerWait() {
                         Some(tw) -> @tw.is_helper,
@@ -7062,14 +7100,7 @@ pub extern "sdr_task_await_cancel" def rt_sdr_task_await_cancel(
                                             if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
                                             if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
                                             if (@countedHelperCap) gPoolHelperCapWaiters() <- @gPoolHelperCapWaiters() - 1i32;
-                                            match @tlsWorkerWait() {
-                                                Some(tw) -> {
-                                                    tw.kind <- WaitNone;
-                                                    tw.await_task <- None;
-                                                    tw.helper_blocked <- false
-                                                },
-                                                None -> (),
-                                            };
+                                            clearWorkerWaitLocked();
                                             let _ = wtQueueUnlink(t.wait_fhead, t.wait_ftail, wt);
                                             gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
                                             t.waiting_readers <- @t.waiting_readers - 1i32;
@@ -7127,14 +7158,7 @@ pub extern "sdr_task_await_cancel" def rt_sdr_task_await_cancel(
                                         if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
                                         if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
                                         if (@countedHelperCap) gPoolHelperCapWaiters() <- @gPoolHelperCapWaiters() - 1i32;
-                                        match @tlsWorkerWait() {
-                                            Some(tw) -> {
-                                                tw.kind <- WaitNone;
-                                                tw.await_task <- None;
-                                                tw.helper_blocked <- false
-                                            },
-                                            None -> (),
-                                        };
+                                        clearWorkerWaitLocked();
                                         let _ = wtQueueUnlink(t.wait_fhead, t.wait_ftail, wt);
                                         gPoolActiveWaiters() <- @gPoolActiveWaiters() - 1i32;
                                         t.waiting_readers <- @t.waiting_readers - 1i32;
@@ -7167,14 +7191,7 @@ pub extern "sdr_task_await_cancel" def rt_sdr_task_await_cancel(
                     if (@countedSoft) gPoolSoftDepthWaiters() <- @gPoolSoftDepthWaiters() - 1i32;
                     if (@countedHard) gPoolHardDepthWaiters() <- @gPoolHardDepthWaiters() - 1i32;
                     if (@countedHelperCap) gPoolHelperCapWaiters() <- @gPoolHelperCapWaiters() - 1i32;
-                    match @tlsWorkerWait() {
-                        Some(tw) -> {
-                            tw.kind <- WaitNone;
-                            tw.await_task <- None;
-                            tw.helper_blocked <- false
-                        },
-                        None -> (),
-                    };
+                    clearWorkerWaitLocked();
                     let _ = wtQueueUnlink(t.wait_fhead, t.wait_ftail, wt);
                     let win = __rtAtomicLoad(wt.winner, ordAcquire());
                     if (win == 1i32) {
@@ -7193,6 +7210,7 @@ pub extern "sdr_task_await_cancel" def rt_sdr_task_await_cancel(
                 }
             }
         },
+        }
     }
 }
 

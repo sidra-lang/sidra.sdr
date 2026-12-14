@@ -71,6 +71,9 @@ extern noalloc "sdr_net_test_set_dns_delay" def rtNetTestSetDnsDelay(host: Strin
 extern noalloc "sdr_net_test_set_dns_fail_spawn" def rtNetTestSetDnsFailSpawn(count: Int32): Void
 extern noalloc "sdr_conc_test_set_flush_delay_ms" def rtConcTestSetFlushDelayMs(ms: Int32): Void
 extern noalloc "sdr_conc_test_set_cancel_arm_delay_ms" def rtConcTestSetCancelArmDelayMs(ms: Int32): Void
+extern noalloc "sdr_conc_test_set_cancel_pub_delay_ms" def rtConcTestSetCancelPubDelayMs(ms: Int32): Void
+extern noalloc "sdr_conc_test_set_os_precheck_delay_ms" def rtConcTestSetOsPrecheckDelayMs(ms: Int32): Void
+extern noalloc "sdr_conc_test_set_await_cancel_fast_delay_ms" def rtConcTestSetAwaitCancelFastDelayMs(ms: Int32): Void
 extern noalloc "sdr_cancel_live_count" def rtCancelLiveCount(): Int
 extern noalloc "sdr_proc_test_set_pipe_alloc_fail" def rtProcTestSetPipeAllocFail(count: Int32): Void
 extern noalloc "sdr_proc_test_set_win_submit_delay_ms" def rtProcTestSetWinSubmitDelayMs(ms: Int32): Void
@@ -2134,7 +2137,11 @@ def testRound4PollAndLinearizability(py: String): Void = {
         };
         if (@saw942 && !@drained942) {
             let bB44 = bytesZeroed(32);
-            let _ = pipeTryReadBytes(pB44, bB44, 32);
+            let nB44 = match pipeTryReadBytes(pB44, bB44, 32) {
+                Ready(n) -> n,
+                _ -> fail("r4-4 pB44 must be readable after OOM"),
+            };
+            assertTrue(bytesSliceToString(bB44, 0, nB44) == "PB_OOM", "r4-4 pB44 payload must be PB_OOM");
             drained942 <- true
         };
         if (@saw940 && !@drained940) {
@@ -2198,6 +2205,88 @@ def testRound4PollAndLinearizability(py: String): Void = {
             assertTrue(atomicLoad(canAfterDone) == 1, "r4-6 Cancelled won -> isCancelled(tok) MUST be true immediately after isReady(t) becomes true")
         };
         r46 <- round + 1
+    };
+
+    // R5 P1-2 (deterministic barrier): Sole OS waiter unlinks its ticket after cancel claims winner=4
+    // but BEFORE cancelTriggerImpl publishes c.cancelled=1; taskComplete MUST still serialize under
+    // muFiberCancel() so isReady(T) NEVER becomes true while isCancelled(tok) is still false!
+    let p12 = cell 0;
+    while (@p12 < 4) {
+        let round = @p12;
+        let g12: MVar Int = mvarEmpty();
+        let t12 = spawn(() -> mvarTake(g12));
+        let cs12 = cancelSourceNew();
+        let tok12 = cancelToken(cs12);
+        let ent12 = atomicNew(0);
+        rtConcTestSetOsPrecheckDelayMs(20i32);
+        rtConcTestSetCancelPubDelayMs(50i32);
+        let wOs12 = spawn(() -> {
+            let _ = atomicAdd(ent12, 1);
+            awaitCancel(t12, tok12)
+        });
+        while (atomicLoad(ent12) == 0) { sleepMs(1) };
+        sleepMs(5); // wOs12 holds muPool with sole ticket queued, paused in 20ms precheck delay
+        let tCan12 = spawn(() -> cancel(cs12));
+        sleepMs(25); // wOs12 saw winner=4, emptied t.wait_fhead, unlocked muPool; tCan12 still paused before cancelled=1!
+        mvarPut(g12, 6100 + round);
+        while (!isReady(t12)) { sleepMs(0) };
+        let canAfterReady12 = isCancelled(tok12);
+        rtConcTestSetOsPrecheckDelayMs(0i32);
+        rtConcTestSetCancelPubDelayMs(0i32);
+        let wRes12 = await(wOs12);
+        await(tCan12);
+        assertTrue(wRes12 == Cancelled, "R5 P1-2 sole OS waiter must return Cancelled");
+        assertTrue(await(t12) == 6100 + round, "R5 P1-2 task value intact");
+        assertTrue(canAfterReady12, "R5 P1-2 isCancelled(tok) MUST already be true when isReady(T) becomes true even after sole OS ticket unlinked");
+        p12 <- round + 1
+    };
+
+    // R5 P1-3 (deterministic barrier): Pre-registration fast path MUST NOT tear
+    // (not done, not cancelled) -> (done, not cancelled) -> (done, cancelled) into Cancelled!
+    // Covers BOTH Fiber and OS waiters.
+    let p13 = cell 0;
+    while (@p13 < 3) {
+        let round = @p13;
+        // (a) Fiber waiter paused after lockless t.done==0 check
+        let g13f: MVar Int = mvarEmpty();
+        let t13f = spawn(() -> mvarTake(g13f));
+        let cs13f = cancelSourceNew();
+        let tok13f = cancelToken(cs13f);
+        let ent13f = atomicNew(0);
+        rtConcTestSetAwaitCancelFastDelayMs(50i32);
+        let fW13 = fiberSpawn(() -> {
+            let _ = atomicAdd(ent13f, 1);
+            awaitCancel(t13f, tok13f)
+        });
+        while (atomicLoad(ent13f) == 0) { sleepMs(1) };
+        sleepMs(10); // fW13 observed t.done==0 and paused before muPool
+        mvarPut(g13f, 7200 + round);
+        while (!isReady(t13f)) { sleepMs(1) };
+        assertTrue(isReady(t13f), "R5 P1-3 fiber task ready before cancel");
+        cancel(cs13f);
+        rtConcTestSetAwaitCancelFastDelayMs(0i32);
+        assertTrue(fiberAwait(fW13) == Completed(7200 + round), "R5 P1-3 Fiber waiter must return Completed when T finished before cancel");
+
+        // (b) OS waiter paused after lockless t.done==0 check
+        let g13o: MVar Int = mvarEmpty();
+        let t13o = spawn(() -> mvarTake(g13o));
+        let cs13o = cancelSourceNew();
+        let tok13o = cancelToken(cs13o);
+        let ent13o = atomicNew(0);
+        rtConcTestSetAwaitCancelFastDelayMs(50i32);
+        let oW13 = spawn(() -> {
+            let _ = atomicAdd(ent13o, 1);
+            awaitCancel(t13o, tok13o)
+        });
+        while (atomicLoad(ent13o) == 0) { sleepMs(1) };
+        sleepMs(10); // oW13 observed t.done==0 and paused before muPool
+        mvarPut(g13o, 7300 + round);
+        while (!isReady(t13o)) { sleepMs(1) };
+        assertTrue(isReady(t13o), "R5 P1-3 OS task ready before cancel");
+        cancel(cs13o);
+        rtConcTestSetAwaitCancelFastDelayMs(0i32);
+        assertTrue(await(oW13) == Completed(7300 + round), "R5 P1-3 OS waiter must return Completed when T finished before cancel");
+        p13 <- round + 1
     };
     ()
 }

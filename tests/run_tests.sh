@@ -19605,6 +19605,68 @@ EOF
 T78C8_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c8_p2_wmax2_mixed_soft_cancel_and_hard.sdr")"
 assert_eq "conc_p2_wmax2_mixed_soft_cancel_and_hard" "conc_p2_wmax2_mixed_soft_cancel_ok" "$T78C8_OUT"
 
+# 78c9. R5 P1-1 regression: core=max=2 where worker A is cancelled in awaitCancel(T_running, tok)
+# and paused before re-acquiring muPool/clearing WorkerWait while worker B reaches hard depth 256
+# and awaits a queued leaf; poolCheckHardDepthExhaustedLocked must see A's won ticket and NOT abort!
+cat > "$TMP_DIR/t78c9_p2_wmax2_cancelled_waiter_no_abort.sdr" << 'EOF'
+use std.conc.{
+    spawn, await, awaitCancel, cancelSourceNew, cancelToken, cancel,
+    CancelSource, Cancelled, AtomicInt, atomicNew, atomicLoad, atomicAdd,
+    MVar, mvarEmpty, mvarPut, mvarTake
+}
+use sys.time.sleepMs
+use std.str.intToStr
+
+extern noalloc "sdr_conc_test_set_await_cancel_resume_delay_ms" def rtConcTestSetAwaitCancelResumeDelayMs(ms: Int32): Void
+
+def deep256ThenCancelAndAwaitLeaf(depth: Int, csA: CancelSource): Int =
+    if (depth <= 0) {
+        let leaf = spawn(() -> 777);
+        cancel(csA); // Marks A's ticket winner=4; A pauses 80ms before re-acquiring muPool/clearing WorkerWait!
+        await(leaf)
+    } else {
+        let child = spawn(() -> deep256ThenCancelAndAwaitLeaf(depth - 1, csA));
+        await(child)
+    }
+
+def main(): Void = {
+    let round = cell 0;
+    while (@round < 3) {
+        let bRunning: MVar Int = mvarEmpty();
+        let aEntered = atomicNew(0);
+        let csA = cancelSourceNew();
+        let tokA = cancelToken(csA);
+        rtConcTestSetAwaitCancelResumeDelayMs(80i32);
+        let tB = spawn(() -> {
+            mvarPut(bRunning, 1);
+            // Wait until Worker A is parked in awaitCancel(tB, tokA) so all 256 nested awaits
+            // self-help strictly on Worker B up to hard depth 256!
+            while (atomicLoad(aEntered) == 0) { sleepMs(1) };
+            sleepMs(20);
+            deep256ThenCancelAndAwaitLeaf(256, csA)
+        });
+        let _ = mvarTake(bRunning);
+        let tA = spawn(() -> {
+            let _ = atomicAdd(aEntered, 1);
+            match awaitCancel(tB, tokA) {
+                Cancelled -> 1,
+                _ -> -1,
+            }
+        });
+        let vb = await(tB);
+        let va = await(tA);
+        rtConcTestSetAwaitCancelResumeDelayMs(0i32);
+        if (vb != 777 || va != 1) {
+            panic("bad R5 P1-1 cancelled waiter no-abort vb=" + intToStr(vb) + " va=" + intToStr(va))
+        };
+        round <- @round + 1
+    };
+    printLn("conc_p2_wmax2_cancelled_waiter_no_abort_ok")
+}
+EOF
+T78C9_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c9_p2_wmax2_cancelled_waiter_no_abort.sdr")"
+assert_eq "conc_p2_wmax2_cancelled_waiter_no_abort" "conc_p2_wmax2_cancelled_waiter_no_abort_ok" "$T78C9_OUT"
+
 # 78g. Soft-depth cap transition (P=1 -> W_max=2) with mixed queue [B, T] where B waits on MVar filled by T
 cat > "$TMP_DIR/t78g_soft_depth_cap_transition.sdr" << 'EOF'
 use std.conc.{spawn, await, mvarEmpty, mvarPut, mvarTake}
