@@ -34955,12 +34955,16 @@ EOF
 assert_eq "t124_alloc_cli_o2" "ALLOC_CLI:14" "$("$T124_DIR/alloc_cli_o2$EXE_EXT")"
 assert_eq "t124_alloc_cli_strip" "ALLOC_CLI:14" "$("$T124_DIR/alloc_cli_strip$EXE_EXT")"
 assert_eq "t124_alloc_cli_gcv" "ALLOC_CLI:14" "$(SIDRA_GC_VERIFY_WB=1 SIDRA_GC_STRESS=1 "$T124_DIR/alloc_cli_gcv$EXE_EXT")"
-# Verify unlinked gc_verify warns once on SIDRA_GC_VERIFY_WB=1 instead of failing silently
-T124_WARN="$(SIDRA_GC_STRESS=1 SIDRA_GC_VERIFY_WB=1 "$T124_DIR/alloc_cli_o2$EXE_EXT" 2>&1 >/dev/null || true)"
-if ! printf '%s\n' "$T124_WARN" | grep -q "gc_verify is not linked"; then
-    echo "FAIL [t124_gc_verify_warn]: expected one-time warning when SIDRA_GC_VERIFY_WB=1 without --gc-verify, got: $T124_WARN" >&2
+# Verify unlinked gc_verify warns exactly once on SIDRA_GC_VERIFY_WB=1 and exits 0
+set +e
+T124_WARN="$(SIDRA_GC_STRESS=1 SIDRA_GC_VERIFY_WB=1 "$T124_DIR/alloc_cli_o2$EXE_EXT" 2>&1 >/dev/null)"
+T124_WARN_RC=$?
+set -e
+if [ "$T124_WARN_RC" -ne 0 ]; then
+    echo "FAIL [t124_gc_verify_warn_rc]: expected exit 0, got $T124_WARN_RC (stderr: $T124_WARN)" >&2
     exit 1
 fi
+assert_eq "t124_gc_verify_warn_once" "1" "$(printf '%s\n' "$T124_WARN" | grep -c "gc_verify is not linked")"
 if [ "$IS_WIN" = "0" ]; then
     T124_O2_SYMS="$(nm "$T124_DIR/alloc_cli_o2$EXE_EXT" | awk '{s=$NF; sub(/^_/, "", s); print s}')"
     if printf '%s\n' "$T124_O2_SYMS" | grep -E '^(sdr_task_spawn|sdr_fiber_spawn|sdr_mvar_new|sdr_chan_new64|gc_verify_register_hooks|rt_gc_verify_wb_impl|gc_verify_wb_impl|gc_verify_major_impl)$' >/dev/null 2>&1; then
@@ -35090,7 +35094,309 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "t124_wgc_dedup_run" "DEDUP:64" "$(node "$T124_DIR/wgc_dedup.mjs")"
     assert_eq "t124_js_dce_run" "DEDUP:64" "$(node "$T124_DIR/wgc_dedup_js.mjs")"
 fi
-echo "PASS [binary_size_opt]: runtime decoupling, native dead-strip/--strip/@llvm.used, --no-main pruning, WasmGC dedup & glue pruning, and JS DCE/prelude tree-shaking verified"
+
+# 124d. Round 1 P1 #1: User functions shadowing builtin/stdlib names (e.g. mapNew, cellNew) and trapping dead globals preserve side effects across native, JS & WasmGC; truly pure dead globals are still pruned
+cat > "$T124_DIR/shadow_pure.sdr" << 'EOF'
+def mapNew(n: Int): Int = if (n == 0) { printLn("INIT_MAP"); 1 } else 2 + mapNew(n - 1)
+def userFactory(n: Int): Int = if (n == 0) { printLn("INIT_USER"); 1 } else 2 + userFactory(n - 1)
+def pureHelper(x: Int): Int = x * 2 + 1
+def unusedShadow: Int = mapNew(2)
+def unusedUser: Int = userFactory(2)
+def deadPureGlobalExpr: Int = pureHelper(21)
+def main(): Void = printLn("MAIN")
+EOF
+T124_EXP_SHADOW="$(printf 'INIT_MAP\nINIT_USER\nMAIN')"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" --no-cache "$T124_DIR/shadow_pure.sdr" -o "$T124_DIR/shadow_pure$EXE_EXT"
+"$SIDRA_BIN" -O2 -e --no-cache "$T124_DIR/shadow_pure.sdr" -o "$T124_DIR/shadow_pure.ll"
+"$SIDRA_BIN" --target js --no-cache "$T124_DIR/shadow_pure.sdr" -o "$T124_DIR/shadow_pure_js.mjs"
+"$SIDRA_BIN" --target wasm-gc --no-cache "$T124_DIR/shadow_pure.sdr" -o "$T124_DIR/shadow_pure_wgc.wasm"
+assert_eq "t124d_shadow_native" "$T124_EXP_SHADOW" "$("$T124_DIR/shadow_pure$EXE_EXT")"
+if grep -q "deadPureGlobalExpr" "$T124_DIR/shadow_pure.ll" || grep -q "deadPureGlobalExpr" "$T124_DIR/shadow_pure_js.mjs"; then
+    echo "FAIL [t124d_pure_dead_global]: expected truly pure deadPureGlobalExpr to be pruned" >&2
+    exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+    assert_eq "t124d_shadow_js" "$T124_EXP_SHADOW" "$(node "$T124_DIR/shadow_pure_js.mjs")"
+    assert_eq "t124d_shadow_wgc" "$T124_EXP_SHADOW" "$(node "$T124_DIR/shadow_pure_wgc.mjs")"
+fi
+# Unread trapping global (division by zero) must NOT be pruned
+cat > "$T124_DIR/trap_global.sdr" << 'EOF'
+def deadTrapDiv: Int = 10 / 0
+def main(): Void = printLn("NEVER")
+EOF
+"$SIDRA_BIN" -O2 -e --no-cache "$T124_DIR/trap_global.sdr" -o "$T124_DIR/trap_global.ll"
+if ! grep -q "deadTrapDiv" "$T124_DIR/trap_global.ll"; then
+    echo "FAIL [t124d_trap_global_kept]: expected unread trapping global deadTrapDiv to be preserved" >&2
+    exit 1
+fi
+
+# 124e. Round 1 P1 #2: WasmGC string-array host imports (MutArray String & ImmArray String, Void return, zero other string APIs) preserve _sdr_dec, _sdr_fromWasmStr, and _sdr_fromWasmBytes
+cat > "$T124_DIR/wgc_str_arr.sdr" << 'EOF'
+extern "consume_mut" def consumeMut(xs: MutArray String): Void
+extern "consume_imm" def consumeImm(xs: ImmArray String): Void
+
+def main(): Void = {
+    let m1 = arrayNew(2, "ok");
+    arraySet(m1, 1, "手冲");
+    consumeMut(m1);
+    let m0: MutArray String = arrayNew(0, "");
+    consumeMut(m0);
+    let im: ImmArray String = arrayFreeze(m1);
+    consumeImm(im)
+}
+EOF
+"$SIDRA_BIN" --target wasm-gc --no-cache "$T124_DIR/wgc_str_arr.sdr" -o "$T124_DIR/wgc_str_arr.wasm"
+if ! grep -q "_sdr_dec" "$T124_DIR/wgc_str_arr.mjs" || ! grep -q "_sdr_fromWasmStr" "$T124_DIR/wgc_str_arr.mjs" || ! grep -q "_sdr_fromWasmBytes" "$T124_DIR/wgc_str_arr.mjs"; then
+    echo "FAIL [t124e_wgc_str_arr_helpers]: expected WasmGC glue to retain _sdr_dec, _sdr_fromWasmStr, and _sdr_fromWasmBytes" >&2
+    exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+    cat > "$T124_DIR/wgc_str_arr_test.mjs" << 'EOF'
+const seen = [];
+globalThis.consume_mut = xs => seen.push("M:" + JSON.stringify(xs));
+globalThis.consume_imm = xs => seen.push("I:" + JSON.stringify(xs));
+await import("./wgc_str_arr.mjs");
+console.log(seen.join("|"));
+EOF
+    assert_eq "t124e_wgc_str_arr_run" 'M:["ok","手冲"]|M:[]|I:["ok","手冲"]' "$(cd "$T124_DIR" && node wgc_str_arr_test.mjs)"
+fi
+
+# 124f. Round 1 P1 #3: owns_main + boot_symbol + __sidra_init preserved under -O2 (multi-CGU & single-CGU) and dynamically lookup-able
+T124_HOST="$T124_DIR/owns_main_host"
+mkdir -p "$T124_HOST/src"
+cat > "$T124_HOST/sidra.toml" << 'EOF'
+name = "owns_main_host"
+version = "0.1.0"
+
+[target.native]
+owns_main = true
+boot_symbol = "my_app_boot"
+c_sources = ["host.c"]
+exports = ["api"]
+EOF
+cat > "$T124_HOST/src/main.sdr" << 'EOF'
+pub extern "host_square" def square(x: Int): Int = x * x
+pub def api(x: Int): Int = x + 4
+def main(): Void = printLn("HOST_BOOT_START")
+EOF
+cat > "$T124_HOST/host.c" << 'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#ifdef _WIN32
+extern void my_app_boot(void);
+extern void __sidra_init(void);
+extern int64_t host_square(int64_t x);
+extern int64_t api(int64_t x, void *fvs);
+int main(void) {
+    my_app_boot();
+    printf("HOST_RES:%lld:%lld\n", (long long)host_square(6), (long long)api(10, 0));
+    return 0;
+}
+#else
+#include <dlfcn.h>
+int main(void) {
+    void (*boot)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "my_app_boot");
+    void *init_sym = dlsym(RTLD_DEFAULT, "__sidra_init");
+    int64_t (*sq)(int64_t) = (int64_t (*)(int64_t))dlsym(RTLD_DEFAULT, "host_square");
+    int64_t (*ap)(int64_t, void *) = (int64_t (*)(int64_t, void *))dlsym(RTLD_DEFAULT, "api");
+    if (!boot || !init_sym || !sq || !ap) {
+        fprintf(stderr, "missing dynamic symbol: boot=%d init=%d sq=%d ap=%d\n", boot != 0, init_sym != 0, sq != 0, ap != 0);
+        return 1;
+    }
+    boot();
+    printf("HOST_RES:%lld:%lld\n", (long long)sq(6), (long long)ap(10, 0));
+    return 0;
+}
+#endif
+EOF
+if [ "$UNAME_S" = "Linux" ]; then
+    # On Linux ELF executables, -rdynamic exports dynamic symbols for dlsym(RTLD_DEFAULT, ...)
+    printf 'link_flags = ["-rdynamic"]\n' >> "$T124_HOST/sidra.toml"
+fi
+T124_EXP_HOST="$(printf 'HOST_BOOT_START\nHOST_RES:36:14')"
+(cd "$T124_HOST" && "$ABS_SIDRA_124" build --release --no-cache --runtime "$ABS_RT_124" -o "$T124_DIR/host_mcgu$EXE_EXT")
+(cd "$T124_HOST" && "$ABS_SIDRA_124" build --release --single-cgu --no-cache --runtime "$ABS_RT_124" -o "$T124_DIR/host_scgu$EXE_EXT")
+assert_eq "t124f_owns_main_mcgu" "$T124_EXP_HOST" "$("$T124_DIR/host_mcgu$EXE_EXT")"
+assert_eq "t124f_owns_main_scgu" "$T124_EXP_HOST" "$("$T124_DIR/host_scgu$EXE_EXT")"
+"$SIDRA_BIN" -O2 --no-main --boot-sym my_app_boot --export api -e "$T124_HOST/src/main.sdr" -o "$T124_DIR/host_boot.ll"
+if ! grep -q "@llvm.used" "$T124_DIR/host_boot.ll" || ! grep -q "@__sidra_init" "$T124_DIR/host_boot.ll" || ! grep -q "@my_app_boot" "$T124_DIR/host_boot.ll"; then
+    echo "FAIL [t124f_boot_llvm_used]: expected @llvm.used to include @__sidra_init and @my_app_boot" >&2
+    exit 1
+fi
+
+# 124g. Round 1 P1 #4: Apple --strip & [target.native].strip = true preserve explicit C exports and --export dynamic lookup (dlOpenSelf + dlSym)
+if [ "$UNAME_S" = "Darwin" ]; then
+    cat > "$T124_DIR/strip_lookup.sdr" << 'EOF'
+use std.option.{Some, None}
+use std.str.{intToStr}
+use sys.ffi.{dlOpenSelf, dlSym}
+
+pub extern "host_square" def square(x: Int): Int = x * x
+pub def api(x: Int): Int = x + 4
+extern ptr def callSquare(fnPtr: Ptr, x: Int): Int
+
+def main(): Void = {
+    let res = match dlOpenSelf() {
+        Some(h) -> {
+            let s1 = match dlSym(h, "host_square") {
+                Some(p) -> "sq:" + intToStr(callSquare(p, 7)),
+                None -> "sq:no",
+            };
+            let s2 = match dlSym(h, "api") {
+                Some(_) -> "api:yes",
+                None -> "api:no",
+            };
+            s1 + "|" + s2
+        },
+        None -> "dlopen:no",
+    };
+    printLn(res)
+}
+EOF
+    "$SIDRA_BIN" -O2 --strip --export api --no-cache --runtime "$SIDRA_RUNTIME" "$T124_DIR/strip_lookup.sdr" -o "$T124_DIR/strip_lookup_o2"
+    "$SIDRA_BIN" -O2 --single-cgu --strip --export api --no-cache --runtime "$SIDRA_RUNTIME" "$T124_DIR/strip_lookup.sdr" -o "$T124_DIR/strip_lookup_scgu"
+    "$SIDRA_BIN" -O2 -g --strip --export api --no-cache --runtime "$SIDRA_RUNTIME" "$T124_DIR/strip_lookup.sdr" -o "$T124_DIR/strip_lookup_dbg"
+    assert_eq "t124g_apple_strip_o2" "sq:49|api:yes" "$("$T124_DIR/strip_lookup_o2")"
+    assert_eq "t124g_apple_strip_scgu" "sq:49|api:yes" "$("$T124_DIR/strip_lookup_scgu")"
+    assert_eq "t124g_apple_strip_dbg" "sq:49|api:yes" "$("$T124_DIR/strip_lookup_dbg")"
+fi
+
+# 124h. Round 1 P2 #5: Early C host constructor (priority 101) calling Sidra C export & --export wrapper under --gc-verify runs WB verifier immediately with zero unlinked warnings
+if [ "$IS_WIN" = "0" ]; then
+    cat > "$T124_DIR/early_mod.sdr" << 'EOF'
+def mkList(n: Int): List String =
+    if (n <= 0) Nil else Cons("item", mkList(n - 1))
+
+pub extern "early_c_entry" def earlyCEntry(): Int = {
+    let c = cell (mkList(8));
+    c <- mkList(12);
+    match @c { Cons(_, _) -> 1, Nil -> 0 }
+}
+
+pub def earlyExportEntry(): Int = {
+    let c = cell (mkList(8));
+    c <- mkList(12);
+    match @c { Cons(_, _) -> 2, Nil -> 0 }
+}
+EOF
+    "$SIDRA_BIN" --no-main --gc-verify -O2 --export earlyExportEntry --no-cache -e "$T124_DIR/early_mod.sdr" -o "$T124_DIR/early_mod.ll"
+    "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T124_DIR/early_mod.ll" -o "$T124_DIR/early_mod.o"
+    cat > "$T124_DIR/early_host.c" << 'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include "gc.h"
+extern int64_t early_c_entry(void);
+extern int64_t earlyExportEntry(void *fvs);
+static int64_t g_ctor_cnt = -1;
+static int64_t g_ctor_sum = 0;
+__attribute__((constructor(101))) static void early_ctor(void) {
+    g_ctor_sum = early_c_entry() + earlyExportEntry(0);
+    g_ctor_cnt = gc_wb_verify_count();
+}
+int main(void) {
+    int64_t main_sum = early_c_entry() + earlyExportEntry(0);
+    int64_t main_cnt = gc_wb_verify_count();
+    printf("EARLY:%lld:%d:%d\n", (long long)(g_ctor_sum + main_sum), g_ctor_cnt > 0 ? 1 : 0, main_cnt > g_ctor_cnt ? 1 : 0);
+    return 0;
+}
+EOF
+    T124_DS_FLAG=""
+    if [ "$UNAME_S" = "Darwin" ]; then T124_DS_FLAG="-Wl,-dead_strip"; else T124_DS_FLAG="-Wl,--gc-sections"; fi
+    "$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD $T124_DS_FLAG \
+        "$T124_DIR/early_host.c" "$T124_DIR/early_mod.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$T124_DIR/early_host$EXE_EXT"
+    T124_EARLY_OUT="$(SIDRA_GC_STRESS=1 SIDRA_GC_VERIFY_WB=1 "$T124_DIR/early_host$EXE_EXT" 2>"$T124_DIR/early_host.err")"
+    assert_eq "t124h_early_ctor_verify" "EARLY:6:1:1" "$T124_EARLY_OUT"
+    if grep -q "gc_verify is not linked" "$T124_DIR/early_host.err"; then
+        echo "FAIL [t124h_early_ctor_no_warn]: unexpected unlinked gc_verify warning: $(cat "$T124_DIR/early_host.err")" >&2
+        exit 1
+    fi
+fi
+
+# 124i. Round 1 P2 #6: Script cache isolates --release, --release --gc-verify, and --release --strip in both directions and hits on repeated flags
+T124_SHOME="$T124_DIR/script_home"
+mkdir -p "$T124_SHOME"
+T124_R1="$(SIDRA_HOME="$T124_SHOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --release --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
+T124_R2="$(SIDRA_HOME="$T124_SHOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --release --gc-verify --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
+T124_R3="$(SIDRA_HOME="$T124_SHOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --release --strip --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
+T124_R4="$(SIDRA_HOME="$T124_SHOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --release --gc-verify --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
+T124_R5="$(SIDRA_HOME="$T124_SHOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --release --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
+T124_R6="$(SIDRA_HOME="$T124_SHOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --release --strip --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
+assert_eq "t124i_cache_miss_rel" "1" "$(printf '%s\n' "$T124_R1" | grep -c 'script_hit=0')"
+assert_eq "t124i_cache_miss_gcv" "1" "$(printf '%s\n' "$T124_R2" | grep -c 'script_hit=0')"
+assert_eq "t124i_cache_miss_strip" "1" "$(printf '%s\n' "$T124_R3" | grep -c 'script_hit=0')"
+assert_eq "t124i_cache_hit_gcv" "1" "$(printf '%s\n' "$T124_R4" | grep -c 'script_hit=1')"
+assert_eq "t124i_cache_hit_rel" "1" "$(printf '%s\n' "$T124_R5" | grep -c 'script_hit=1')"
+assert_eq "t124i_cache_hit_strip" "1" "$(printf '%s\n' "$T124_R6" | grep -c 'script_hit=1')"
+# Verify the cached --gc-verify script binary directly (isolating child stderr from compiler stderr):
+# exactly 3 distinct cached executables exist (--release, --release --gc-verify, --release --strip),
+# and the --gc-verify binary executes under SIDRA_GC_STRESS=1 SIDRA_GC_VERIFY_WB=1 with zero unlinked warnings.
+T124_GCV_BIN_FOUND=0
+T124_PLAIN_BIN_FOUND=0
+for cand in "$T124_SHOME"/cache/scripts/s_*.v*"$EXE_EXT"; do
+    case "$cand" in
+        *.deps|*.tmp.*) continue ;;
+    esac
+    if [ ! -f "$cand" ]; then continue; fi
+    T124_C_ERR="$(SIDRA_GC_STRESS=1 SIDRA_GC_VERIFY_WB=1 "$cand" 2>&1 >/dev/null)"
+    if printf '%s\n' "$T124_C_ERR" | grep -q "gc_verify is not linked"; then
+        T124_PLAIN_BIN_FOUND=$((T124_PLAIN_BIN_FOUND + 1))
+    else
+        T124_GCV_BIN_FOUND=$((T124_GCV_BIN_FOUND + 1))
+    fi
+done
+assert_eq "t124i_cache_gcv_bin_count" "1" "$T124_GCV_BIN_FOUND"
+assert_eq "t124i_cache_plain_bin_count" "2" "$T124_PLAIN_BIN_FOUND"
+
+# 124j. WasmGC dedup true fixed-point convergence on >16-layer isomorphic recursive chain (20 layers)
+"$PYTHON" - "$T124_DIR/chain20_pair.sdr" "$T124_DIR/chain20_single.sdr" << 'PYEOF'
+import sys
+lines_pair = ["use std.str.{intToStr}"]
+for p in ("a", "b"):
+    lines_pair.append(f"def {p}0(n: Int): Int = if (n <= 0) 1 else 1 + {p}0(n - 1)")
+    for k in range(1, 20):
+        lines_pair.append(f"def {p}{k}(n: Int): Int = if (n <= 0) {k} else {p}{k-1}(n - 1) + 1")
+lines_pair.append("def main(): Void = printLn(intToStr(a19(20) + b19(20)))")
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines_pair) + "\n")
+
+lines_single = ["use std.str.{intToStr}", "def a0(n: Int): Int = if (n <= 0) 1 else 1 + a0(n - 1)"]
+for k in range(1, 20):
+    lines_single.append(f"def a{k}(n: Int): Int = if (n <= 0) {k} else a{k-1}(n - 1) + 1")
+lines_single.append("def main(): Void = printLn(intToStr(a19(20) + a19(20)))")
+open(sys.argv[2], "w", encoding="utf-8").write("\n".join(lines_single) + "\n")
+PYEOF
+"$SIDRA_BIN" --target wasm-gc --no-cache "$T124_DIR/chain20_pair.sdr" -o "$T124_DIR/chain20_pair.wasm"
+"$SIDRA_BIN" --target wasm-gc --no-cache "$T124_DIR/chain20_single.sdr" -o "$T124_DIR/chain20_single.wasm"
+"$PYTHON" - "$T124_DIR/chain20_pair.wasm" "$T124_DIR/chain20_single.wasm" << 'PYEOF'
+import sys
+def count_code_funcs(path):
+    data = open(path, "rb").read()
+    assert data[:8] == b"\x00asm\x01\x00\x00\x00"
+    i = 8
+    def uleb():
+        nonlocal i
+        v = s = 0
+        while True:
+            b = data[i]; i += 1
+            v |= (b & 0x7f) << s
+            if (b & 0x80) == 0: return v
+            s += 7
+    while i < len(data):
+        sid = data[i]; i += 1
+        slen = uleb()
+        end = i + slen
+        if sid == 10:
+            return uleb()
+        i = end
+    return 0
+cnt_pair = count_code_funcs(sys.argv[1])
+cnt_single = count_code_funcs(sys.argv[2])
+assert cnt_pair == cnt_single, f"expected 20-layer isomorphic pair ({cnt_pair}) to collapse to single-chain count ({cnt_single})"
+PYEOF
+if command -v node >/dev/null 2>&1; then
+    assert_eq "t124j_wgc_chain20_run" "42" "$(node "$T124_DIR/chain20_pair.mjs")"
+fi
+
+echo "PASS [binary_size_opt]: runtime decoupling, native dead-strip/--strip/@llvm.used, --no-main/owns_main boot, early GC verify, script cache keys, WasmGC fixed-point dedup & glue closure, and JS DCE verified"
 PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 
