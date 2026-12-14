@@ -23,7 +23,7 @@ use std.bytes.{
     bytesGet, bytesSet, bytesToString, bytesSliceToString, bytesPushStr
 }
 use std.conc.{
-    Task, Fiber, spawn, await,
+    Task, Fiber, spawn, await, isReady,
     fiberSpawn, fiberAwait, fiberIsReady, fiberWaitAll, fiberYield, isInFiber,
     FiberStats, fiberStats,
     WaitResult, Completed, Cancelled,
@@ -74,6 +74,9 @@ extern noalloc "sdr_conc_test_set_cancel_arm_delay_ms" def rtConcTestSetCancelAr
 extern noalloc "sdr_cancel_live_count" def rtCancelLiveCount(): Int
 extern noalloc "sdr_proc_test_set_pipe_alloc_fail" def rtProcTestSetPipeAllocFail(count: Int32): Void
 extern noalloc "sdr_proc_test_set_win_submit_delay_ms" def rtProcTestSetWinSubmitDelayMs(ms: Int32): Void
+extern noalloc "sdr_proc_test_set_win_pre_begin_delay_ms" def rtProcTestSetWinPreBeginDelayMs(ms: Int32): Void
+extern noalloc "sdr_proc_test_set_win_post_submit_delay_ms" def rtProcTestSetWinPostSubmitDelayMs(ms: Int32): Void
+extern noalloc "sdr_proc_test_set_win_sync_read_delay_ms" def rtProcTestSetWinSyncReadDelayMs(ms: Int32): Void
 
 def fail(msg: String): a = panic("fiber_phase2_test FAIL: " + msg)
 
@@ -694,22 +697,37 @@ def testProcPipeFiber(py: String): Void = {
     let nA = match pipeTryReadBytes(pR25, bR25, 32) { Ready(n) -> n, _ -> fail("r2-5 read AAA") };
     assertTrue(bytesSliceToString(bR25, 0, nA) == "AAA", "r2-5 AAA chunk");
     // Arm an in-flight async read via TryRead -> WouldBlock, then STOP calling pollWait completely!
-    let _ = pipeTryReadBytes(pR25, bR25, 32);
-    // Concurrently force >64 pipe slot allocations (reallocating Windows _pipe_tab) during sync takeover
+    assertTrue(match pipeTryReadBytes(pR25, bR25, 32) { WouldBlock -> true, _ -> false }, "r2-5 arming TryRead must return WouldBlock");
+    // Concurrently hold 24*3 = 72 pipes SIMULTANEOUSLY open to force Windows _pipe_tab realloc (>64 slots) during sync takeover!
     let reallocTask = spawn(() -> {
+        let openedCh = cell Nil;
+        let openedPipes = cell Nil;
         let k = cell 0;
         while (@k < 24) {
             match procSpawn(cmdStdio(command(py, ["-c", "pass"]), Piped, Piped, Piped)) {
                 Ok(tmpCh) -> {
-                    match childStdin(tmpCh) { Some(x) -> pipeClose(x), None -> () };
-                    match childStdout(tmpCh) { Some(x) -> pipeClose(x), None -> () };
-                    match childStderr(tmpCh) { Some(x) -> pipeClose(x), None -> () };
-                    let _ = childWait(tmpCh);
-                    ()
+                    match childStdin(tmpCh) { Some(x) -> openedPipes <- Cons(x, @openedPipes), None -> () };
+                    match childStdout(tmpCh) { Some(x) -> openedPipes <- Cons(x, @openedPipes), None -> () };
+                    match childStderr(tmpCh) { Some(x) -> openedPipes <- Cons(x, @openedPipes), None -> () };
+                    openedCh <- Cons(tmpCh, @openedCh)
                 },
                 Err(_) -> (),
             };
             k <- @k + 1
+        };
+        let pcur = cell (@openedPipes);
+        while (match @pcur { Cons(_, _) -> true, Nil -> false }) {
+            match @pcur {
+                Cons(px, tl) -> { pipeClose(px); pcur <- tl },
+                Nil -> (),
+            }
+        };
+        let ccur = cell (@openedCh);
+        while (match @ccur { Cons(_, _) -> true, Nil -> false }) {
+            match @ccur {
+                Cons(cx, tl) -> { let _ = childWait(cx); ccur <- tl },
+                Nil -> (),
+            }
         }
     });
     // Sync OS-thread pipeReadBytes takeover must preserve exact "BBB" + EOF without hanging or UAF
@@ -826,7 +844,228 @@ def testProcPipeFiber(py: String): Void = {
         let _ = childWait(ch7);
         r7v <- @r7v + 1
     };
-    rtProcTestSetWinSubmitDelayMs(0i32)
+    rtProcTestSetWinSubmitDelayMs(0i32);
+
+    // R3-1: Sync read borrows published cur_rx_op while TryRead fails begin_fn & rolls back -> zero UAF
+    rtProcTestSetWinPreBeginDelayMs(45i32);
+    let chR31 = unwrapOk(procSpawn(cmdStdio(command(py, ["-u", "-c", "import time; time.sleep(5)"]), Null, Piped, Null)), "spawn r3-1 child");
+    let pR31 = match childStdout(chR31) { Some(pp) -> pp, None -> fail("missing pR31") };
+    let plR31 = unwrapIo(pollerNew(), "pollerNew r3-1");
+    unwrapIo(pollerRegister(plR31, pR31, PollToken(801), interestWithMode(interestRead(), Edge)), "reg r3-1");
+    let tTry31 = spawn(() -> {
+        let b = bytesZeroed(32);
+        let _ = pipeTryReadBytes(pR31, b, 32);
+        ()
+    });
+    sleepMs(8); // pR31 cur_rx_op published, TryRead paused before begin_fn
+    let tSync31 = spawn(() -> {
+        let b = bytesZeroed(32);
+        let _ = pipeReadBytes(pR31, b, 32);
+        ()
+    });
+    sleepMs(8); // Sync read has borrowed cur_rx_op->refs++
+    unwrapIo(pollerRemove(plR31, pR31), "pollerRemove r3-1 forces begin_fn fail");
+    pollerClose(plR31);
+    await(tTry31);
+    pipeClose(pR31);
+    await(tSync31);
+    let _ = childSignal(chR31, SigKill);
+    let _ = childWait(chR31);
+    rtProcTestSetWinPreBeginDelayMs(0i32);
+
+    // R3-4a: Sync read exclusive ownership vs concurrent pollWait preserves exact "AB" byte order
+    rtProcTestSetWinSyncReadDelayMs(45i32);
+    let chR34a = unwrapOk(procSpawn(cmdStdio(
+        command(py, ["-u", "-c", "import sys, time; time.sleep(0.02); sys.stdout.write('A'); sys.stdout.flush(); time.sleep(0.05); sys.stdout.write('B'); sys.stdout.flush()"]),
+        Null, Piped, Null
+    )), "spawn r3-4a child");
+    let pR34a = match childStdout(chR34a) { Some(pp) -> pp, None -> fail("missing pR34a") };
+    let plR34a = unwrapIo(pollerNew(), "pollerNew r3-4a");
+    unwrapIo(pollerRegister(plR34a, pR34a, PollToken(810), interestWithMode(interestRead(), Level)), "reg r3-4a");
+    let tSync34a = spawn(() -> {
+        let b = bytesZeroed(8);
+        let n = unwrapOk(pipeReadBytes(pR34a, b, 1), "r3-4a sync read A");
+        bytesSliceToString(b, 0, n)
+    });
+    sleepMs(8); // tSync34a holds sync_rx_active=1 and pauses before ReadFile
+    let tPoll34a = spawn(() -> {
+        let evs34 = pollEventsNew(4);
+        let _ = pollWait(plR34a, evs34, AfterMs(60));
+        ()
+    });
+    let firstByte34 = await(tSync34a);
+    rtProcTestSetWinSyncReadDelayMs(0i32);
+    await(tPoll34a);
+    assertTrue(firstByte34 == "A", "r3-4a sync read must get 'A' before 'B', got=" + firstByte34);
+    let b34Rest = bytesZeroed(8);
+    let n34B = unwrapOk(pipeReadBytes(pR34a, b34Rest, 8), "r3-4a sync read B");
+    assertTrue(bytesSliceToString(b34Rest, 0, n34B) == "B", "r3-4a second byte must be 'B'");
+    pollerClose(plR34a);
+    pipeClose(pR34a);
+    let _ = childWait(chR34a);
+
+    // R3-4b: pollerRemove / pollerClose must NOT interrupt an independent sync pipeReadBytes
+    let chR34b = unwrapOk(procSpawn(cmdStdio(
+        command(py, ["-u", "-c", "import sys, time; time.sleep(0.07); sys.stdout.write('SYNC_OK'); sys.stdout.flush()"]),
+        Null, Piped, Null
+    )), "spawn r3-4b child");
+    let pR34b = match childStdout(chR34b) { Some(pp) -> pp, None -> fail("missing pR34b") };
+    let plR34b = unwrapIo(pollerNew(), "pollerNew r3-4b");
+    unwrapIo(pollerRegister(plR34b, pR34b, PollToken(811), interestWithMode(interestRead(), Edge)), "reg r3-4b");
+    let tSync34b = spawn(() -> {
+        let b = bytesZeroed(32);
+        let n = unwrapOk(pipeReadBytes(pR34b, b, 32), "r3-4b independent sync read");
+        bytesSliceToString(b, 0, n)
+    });
+    sleepMs(20);
+    unwrapIo(pollerRemove(plR34b, pR34b), "pollerRemove r3-4b");
+    pollerClose(plR34b);
+    assertTrue(await(tSync34b) == "SYNC_OK", "r3-4b pollerRemove/Close must not abort independent sync read");
+    pipeClose(pR34b);
+    let _ = childWait(chR34b);
+
+    // R3-5: Blocked pollWait(BlockForever) + short 1-byte sync read leaving 7-byte tail + TCP on same Poller
+    let chR35 = unwrapOk(procSpawn(cmdStdio(
+        command(py, ["-u", "-c", "import sys, time; time.sleep(0.03); sys.stdout.write('ABCDEFGH'); sys.stdout.flush(); time.sleep(2)"]),
+        Null, Piped, Null
+    )), "spawn r3-5 child");
+    let pR35 = match childStdout(chR35) { Some(pp) -> pp, None -> fail("missing pR35") };
+    let tcpL35 = unwrapOk(tcpListen("127.0.0.1", 0), "tcpListen r3-5");
+    let acc35 = spawn(() -> unwrapOk(tcpAccept(tcpL35), "tcpAccept r3-5"));
+    let cli35 = unwrapOk(tcpConnect("127.0.0.1", tcpLocalPort(tcpL35)), "tcpConnect r3-5");
+    let srv35 = await(acc35);
+    let plR35 = unwrapIo(pollerNew(), "pollerNew r3-5");
+    unwrapIo(pollerRegister(plR35, pR35, PollToken(820), interestWithMode(interestRead(), Level)), "reg pipe r3-5");
+    unwrapIo(pollerRegister(plR35, srv35, PollToken(821), interestWithMode(interestRead(), Level)), "reg tcp r3-5");
+    let b35 = bytesZeroed(16);
+    assertTrue(match pipeTryReadBytes(pR35, b35, 16) { WouldBlock -> true, _ -> false }, "r3-5 arm pre-read");
+    let tWait35 = spawn(() -> {
+        let evs35 = pollEventsNew(4);
+        let n = unwrapIo(pollWait(plR35, evs35, BlockForever), "r3-5 BlockForever pollWait");
+        if (n >= 1) pollEventAt(evs35, 0).token else PollToken(0)
+    });
+    sleepMs(10);
+    // Short 1-byte sync read takes 'A' and leaves 7-byte tail "BCDEFGH"; blocked pollWait MUST wake!
+    let n35a = unwrapOk(pipeReadBytes(pR35, b35, 1), "r3-5 short 1-byte sync read");
+    assertTrue(n35a == 1 && bytesSliceToString(b35, 0, 1) == "A", "r3-5 first byte A");
+    let wokeTok35 = await(tWait35);
+    assertTrue(wokeTok35 == PollToken(820), "r3-5 blocked pollWait woke for 7-byte tail");
+    let n35b = unwrapOk(pipeReadBytes(pR35, b35, 16), "r3-5 read 7-byte tail");
+    assertTrue(bytesSliceToString(b35, 0, n35b) == "BCDEFGH", "r3-5 exact 7-byte tail");
+    // Also verify TCP event on same Poller still delivers cleanly after pump
+    let tMsg35 = bytesFromString("Z");
+    unwrapOk(tcpWriteBytes(cli35, tMsg35, 1), "r3-5 tcp write");
+    let evs35t = pollEventsNew(4);
+    let nt35 = unwrapIo(pollWait(plR35, evs35t, AfterMs(1500)), "r3-5 tcp pollWait");
+    assertTrue(nt35 >= 1 && pollEventAt(evs35t, 0).token == PollToken(821), "r3-5 TCP event preserved after pump");
+    pollerClose(plR35);
+    pipeClose(pR35);
+    tcpClose(cli35);
+    tcpClose(srv35);
+    tcpCloseListener(tcpL35);
+    let _ = childSignal(chR35, SigKill);
+    let _ = childWait(chR35);
+
+    // R3-6: IOCP completion beats pipeTryReadBytes epilogue -> MUST NOT double-fire Edge!
+    rtProcTestSetWinPostSubmitDelayMs(55i32);
+    let chR36 = unwrapOk(procSpawn(cmdStdio(
+        command(py, ["-u", "-c", "import sys, time; time.sleep(0.015); sys.stdout.write('E2'); sys.stdout.flush(); time.sleep(2)"]),
+        Null, Piped, Null
+    )), "spawn r3-6 child");
+    let pR36 = match childStdout(chR36) { Some(pp) -> pp, None -> fail("missing pR36") };
+    let plR36 = unwrapIo(pollerNew(), "pollerNew r3-6");
+    let evR36 = pollEventsNew(4);
+    unwrapIo(pollerRegister(plR36, pR36, PollToken(830), interestWithMode(interestRead(), Edge)), "reg r3-6");
+    let tTry36 = spawn(() -> {
+        let b = bytesZeroed(32);
+        pipeTryReadBytes(pR36, b, 32)
+    });
+    sleepMs(25); // Child already wrote E2; tTry36 is paused in post-submit delay BEFORE epilogue
+    let n36a = unwrapIo(pollWait(plR36, evR36, AfterMs(2000)), "r3-6 first Edge pollWait");
+    assertTrue(n36a == 1 && pollEventAt(evR36, 0).token == PollToken(830), "r3-6 first Edge delivery");
+    let tryRes36 = await(tTry36);
+    rtProcTestSetWinPostSubmitDelayMs(0i32);
+    let _ = tryRes36;
+    // Second pollWait WITHOUT reading E2 must return 0 (no duplicate Edge from late TryRead epilogue!)
+    let n36b = unwrapIo(pollWait(plR36, evR36, AfterMs(40)), "r3-6 second Edge pollWait must be 0");
+    assertTrue(n36b == 0, "r3-6 late TryRead epilogue must not cause duplicate Edge, got=" + intToStr(n36b));
+    let b36 = bytesZeroed(32);
+    let got36 = match pipeTryReadBytes(pR36, b36, 32) { Ready(n) -> n, _ -> fail("r3-6 read E2") };
+    assertTrue(bytesSliceToString(b36, 0, got36) == "E2", "r3-6 payload E2");
+    pollerClose(plR36);
+    pipeClose(pR36);
+    let _ = childSignal(chR36, SigKill);
+    let _ = childWait(chR36);
+
+    // R3-7a: Pre-begin rollback after remove+re-register while Poller stays OPEN must nudge & deliver new data!
+    rtProcTestSetWinPreBeginDelayMs(50i32);
+    let chR37a = unwrapOk(procSpawn(cmdStdio(
+        command(py, ["-u", "-c", "import sys, time; time.sleep(0.10); sys.stdout.write('OPEN_OK'); sys.stdout.flush()"]),
+        Null, Piped, Null
+    )), "spawn r3-7a child");
+    let pR37a = match childStdout(chR37a) { Some(pp) -> pp, None -> fail("missing pR37a") };
+    let plR37a = unwrapIo(pollerNew(), "pollerNew r3-7a");
+    unwrapIo(pollerRegister(plR37a, pR37a, PollToken(840), interestWithMode(interestRead(), Level)), "reg r3-7a");
+    let tTry37a = spawn(() -> {
+        let b = bytesZeroed(32);
+        let _ = pipeTryReadBytes(pR37a, b, 32);
+        ()
+    });
+    sleepMs(8); // Old TryRead set rx_in_flight=1 and paused before begin_fn
+    unwrapIo(pollerRemove(plR37a, pR37a), "remove r3-7a");
+    unwrapIo(pollerRegister(plR37a, pR37a, PollToken(841), interestWithMode(interestRead(), Level)), "re-reg r3-7a");
+    // Poller stays OPEN: pollWait sees rx_in_flight=1, blocks in IOCP; old TryRead rollback MUST nudge it!
+    let evR37a = pollEventsNew(4);
+    let n37a = unwrapIo(pollWait(plR37a, evR37a, AfterMs(2500)), "pollWait r3-7a must wake after rollback nudge");
+    rtProcTestSetWinPreBeginDelayMs(0i32);
+    await(tTry37a);
+    assertTrue(n37a >= 1 && pollEventAt(evR37a, 0).token == PollToken(841), "r3-7a re-registered Poller received OPEN_OK");
+    let b37a = bytesZeroed(32);
+    let got37a = match pipeTryReadBytes(pR37a, b37a, 32) { Ready(n) -> n, _ -> fail("r3-7a read OPEN_OK") };
+    assertTrue(bytesSliceToString(b37a, 0, got37a) == "OPEN_OK", "r3-7a payload OPEN_OK");
+    pollerClose(plR37a);
+    pipeClose(pR37a);
+    let _ = childWait(chR37a);
+
+    // R3-7b: Cross-slot registration identity (remove X+P, re-register P into slot 0) with Poller kept OPEN
+    rtProcTestSetWinSubmitDelayMs(45i32);
+    let chX37 = unwrapOk(procSpawn(cmdStdio(command(py, ["-u", "-c", "import time; time.sleep(5)"]), Null, Piped, Null)), "spawn r3-7b X");
+    let chP37 = unwrapOk(procSpawn(cmdStdio(
+        command(py, ["-u", "-c", "import sys, time; time.sleep(0.11); sys.stdout.write('SLOT0_OK'); sys.stdout.flush()"]),
+        Null, Piped, Null
+    )), "spawn r3-7b P");
+    let pX37 = match childStdout(chX37) { Some(pp) -> pp, None -> fail("missing pX37") };
+    let pP37 = match childStdout(chP37) { Some(pp) -> pp, None -> fail("missing pP37") };
+    let plR37b = unwrapIo(pollerNew(), "pollerNew r3-7b");
+    unwrapIo(pollerRegister(plR37b, pX37, PollToken(850), interestWithMode(interestRead(), Edge)), "reg X slot 0");
+    unwrapIo(pollerRegister(plR37b, pP37, PollToken(851), interestWithMode(interestRead(), Edge)), "reg P slot 1");
+    unwrapIo(pollerRemove(plR37b, pP37), "remove P slot 1");
+    unwrapIo(pollerRegister(plR37b, pP37, PollToken(852), interestWithMode(interestRead(), Edge)), "re-reg P slot 1");
+    let tSub37b = spawn(() -> {
+        let b = bytesZeroed(32);
+        let _ = pipeTryReadBytes(pP37, b, 32);
+        ()
+    });
+    sleepMs(10); // tSub37b acquired pin on slot 1, paused before ReadFile
+    unwrapIo(pollerRemove(plR37b, pX37), "remove X slot 0");
+    unwrapIo(pollerRemove(plR37b, pP37), "remove P slot 1");
+    // Re-register P into slot 0 while Poller stays OPEN: monotonic next_reg_id distinguishes it from slot 1!
+    unwrapIo(pollerRegister(plR37b, pP37, PollToken(853), interestWithMode(interestRead(), Level)), "re-reg P into slot 0");
+    await(tSub37b);
+    rtProcTestSetWinSubmitDelayMs(0i32);
+    let evR37b = pollEventsNew(4);
+    let n37b = unwrapIo(pollWait(plR37b, evR37b, AfterMs(2500)), "pollWait r3-7b SLOT0_OK");
+    assertTrue(n37b >= 1 && pollEventAt(evR37b, 0).token == PollToken(853), "r3-7b cross-slot re-reg received SLOT0_OK");
+    let b37b = bytesZeroed(32);
+    let got37b = match pipeTryReadBytes(pP37, b37b, 32) { Ready(n) -> n, _ -> fail("r3-7b read SLOT0_OK") };
+    assertTrue(bytesSliceToString(b37b, 0, got37b) == "SLOT0_OK", "r3-7b payload SLOT0_OK");
+    pollerClose(plR37b);
+    pipeClose(pX37);
+    pipeClose(pP37);
+    let _ = childSignal(chX37, SigKill);
+    let _ = childWait(chX37);
+    let _ = childWait(chP37);
+    ()
 }
 
 // ============================================================================
@@ -1227,9 +1466,15 @@ def testCancelPrimitivesAndRelay(): Void = {
             fiberAwait(cTask);
             if (doRepark) mvarPut(mvRepark, 1);
             fiberAwait(f1);
+            // Wait for relay delivery BEFORE closing channel so chanClose can never mask a lost relay!
+            let wRelay = cell 0;
+            while (atomicLoad(delivered) != 11 && @wRelay < 200) {
+                sleepMs(2);
+                wRelay <- @wRelay + 1
+            };
+            assertTrue(atomicLoad(delivered) == 11, "B1 flush-delay relay delivered exact item before chanClose");
             chanClose(ch);
             fiberAwait(f2);
-            assertTrue(atomicLoad(delivered) == 11, "B1 flush-delay relay delivered exact item");
             r <- @r + 1
         };
 
@@ -1265,24 +1510,78 @@ def testCancelPrimitivesAndRelay(): Void = {
         assertTrue(match slRes { Cancelled -> true, Completed(()) -> false }, "B1 sleep cancelled before expiry must return Cancelled");
 
         // R2-2a: Fiber awaitCancel cancelled BEFORE task completes while flush is delayed -> MUST remain Cancelled!
+        // Use two independent driver tasks so mvarPut fires while cancel's flush is still delayed!
         rtConcTestSetFlushDelayMs(55i32);
         let gR22f: MVar Int = mvarEmpty();
         let tR22f = spawn(() -> mvarTake(gR22f));
         let csR22f = cancelSourceNew();
-        let drvR22f = spawn(() -> {
+        let tokR22f = cancelToken(csR22f);
+        let drvCan = spawn(() -> {
             sleepMs(20);
-            cancel(csR22f);
-            sleepMs(5);
+            cancel(csR22f)
+        });
+        let drvPut = spawn(() -> {
+            while (!isCancelled(tokR22f)) { sleepMs(1) };
             mvarPut(gR22f, 4242)
         });
-        let resR22f = awaitCancel(tR22f, cancelToken(csR22f));
+        let resR22f = awaitCancel(tR22f, tokR22f);
         rtConcTestSetFlushDelayMs(0i32);
-        await(drvR22f);
+        await(drvCan);
+        await(drvPut);
         assertTrue(resR22f == Cancelled, "R2-2a Fiber awaitCancel must not overturn already-won Cancelled verdict");
         assertTrue(await(tR22f) == 4242, "R2-2a task value still retrievable via await")
     });
     fiberAwait(fB1);
     rtConcTestSetFlushDelayMs(0i32);
+
+    // R3-2a (Forward linearizability): Once observer sees `isReady(T) == true`, a subsequent `cancel`
+    // MUST NOT steal ANY already-registered Fiber OR OS waiter (all 4 waiters agree on Completed(9090))!
+    let r32f = cell 0;
+    while (@r32f < 8) {
+        let gF: MVar Int = mvarEmpty();
+        let tF = spawn(() -> mvarTake(gF));
+        let csF = cancelSourceNew();
+        let tokF = cancelToken(csF);
+        let fw1 = fiberSpawn(() -> awaitCancel(tF, tokF));
+        let fw2 = fiberSpawn(() -> awaitCancel(tF, tokF));
+        let ow1 = spawn(() -> awaitCancel(tF, tokF));
+        let ow2 = spawn(() -> awaitCancel(tF, tokF));
+        sleepMs(12);
+        mvarPut(gF, 9090);
+        while (!isReady(tF)) { sleepMs(1) };
+        cancel(csF);
+        assertTrue(fiberAwait(fw1) == Completed(9090), "R3-2a fw1 must see Completed after isReady");
+        assertTrue(fiberAwait(fw2) == Completed(9090), "R3-2a fw2 must see Completed after isReady");
+        assertTrue(await(ow1) == Completed(9090), "R3-2a ow1 must see Completed after isReady");
+        assertTrue(await(ow2) == Completed(9090), "R3-2a ow2 must see Completed after isReady");
+        r32f <- @r32f + 1
+    };
+
+    // R3-2b (Reverse linearizability): Once observer sees `isCancelled(childTok) == true`, releasing T
+    // MUST NOT steal ANY already-registered Fiber OR OS waiter (all 4 waiters agree on Cancelled)!
+    let r32r = cell 0;
+    while (@r32r < 8) {
+        let gR: MVar Int = mvarEmpty();
+        let tR = spawn(() -> mvarTake(gR));
+        let rootR = cancelSourceNew();
+        let childR = cancelChild(cancelToken(rootR));
+        let tokR = cancelToken(childR);
+        let fw1 = fiberSpawn(() -> awaitCancel(tR, tokR));
+        let fw2 = fiberSpawn(() -> awaitCancel(tR, tokR));
+        let ow1 = spawn(() -> awaitCancel(tR, tokR));
+        let ow2 = spawn(() -> awaitCancel(tR, tokR));
+        sleepMs(12);
+        let cTr = spawn(() -> cancel(rootR));
+        while (!isCancelled(tokR)) { sleepMs(1) };
+        mvarPut(gR, 8080);
+        await(cTr);
+        assertTrue(fiberAwait(fw1) == Cancelled, "R3-2b fw1 must see Cancelled after isCancelled");
+        assertTrue(fiberAwait(fw2) == Cancelled, "R3-2b fw2 must see Cancelled after isCancelled");
+        assertTrue(await(ow1) == Cancelled, "R3-2b ow1 must see Cancelled after isCancelled");
+        assertTrue(await(ow2) == Cancelled, "R3-2b ow2 must see Cancelled after isCancelled");
+        assertTrue(await(tR) == 8080, "R3-2b task value intact");
+        r32r <- @r32r + 1
+    };
 
     // R2-2b: OS-thread awaitCancel deterministic verdict (cancel wins BEFORE task completes -> MUST remain Cancelled!)
     let r22i = cell 0;

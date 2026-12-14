@@ -19257,15 +19257,38 @@ assert_eq "conc_p1_wmax1_self_help" "conc_p1_wmax1_par_ok" "$T78C_OUT"
 T78C2_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=2 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c_p1_wmax1_par.sdr")"
 assert_eq "conc_p2_wmax2_deep_self_help" "conc_p1_wmax1_par_ok" "$T78C2_OUT"
 
-# 78c3. B3 + R2-3 regression: SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 nested awaitCancel must
-# make forward progress AND remain promptly cancellable (even for MVar-coupled or slow inner tasks!)
+# 78c3. B3 + R2-3 + R3-3 regression: SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 nested awaitCancel must
+# make forward progress, stay cancellable, recover from transient helper spawn failure, stay cancellable
+# under permanent helper spawn failure, and NEVER false-positive when a helper waits on an external Fiber!
 cat > "$TMP_DIR/t78c3_p1_wmax1_await_cancel.sdr" << 'EOF'
 use std.conc.{
     spawn, await, awaitCancel, cancelSourceNew, cancelToken, cancel,
+    fiberSpawn, fiberToTask,
     Completed, Cancelled, MVar, mvarEmpty, mvarPut, mvarTake
 }
 use sys.time.{monotonicMs, sleepMs}
 use std.str.intToStr
+
+extern noalloc "sdr_conc_test_set_helper_spawn_fail" def rtConcTestSetHelperSpawnFail(count: Int32): Void
+
+def deepExternalFiber(depth: Int): Int =
+    if (depth <= 0) {
+        let src = cancelSourceNew();
+        let ft = fiberToTask(fiberSpawn(() -> { sleepMs(35); 31337 }));
+        match awaitCancel(ft, cancelToken(src)) {
+            Completed(v) -> v,
+            Cancelled -> -9,
+        }
+    } else if (depth == 1) {
+        let src = cancelSourceNew();
+        let inner = spawn(() -> deepExternalFiber(0));
+        match awaitCancel(inner, cancelToken(src)) {
+            Completed(v) -> v,
+            Cancelled -> -8,
+        }
+    } else {
+        await(spawn(() -> deepExternalFiber(depth - 1)))
+    }
 
 def main(): Void = {
     // (a) Shallow fast inner task completes normally under saturated pool
@@ -19281,7 +19304,6 @@ def main(): Void = {
     if (await(outer1) != 12345) panic("bad wmax1 nested awaitCancel fast");
 
     // (b) MVar-coupled inner task: outer fills MVar ONLY after awaitCancel returns Cancelled!
-    //     Inline self-help would deadlock here; helper-thread dispatch keeps outer cancellable.
     let mv: MVar Int = mvarEmpty();
     let src2 = cancelSourceNew();
     let tok2 = cancelToken(src2);
@@ -19300,7 +19322,7 @@ def main(): Void = {
     cancel(src2);
     if (await(outer2) != 54321) panic("bad wmax1 nested awaitCancel MVar-coupled");
 
-    // (c) Slow inner task (450ms): external cancel at ~25ms must wake outer2 promptly (<250ms), NOT wait 450ms!
+    // (c) Slow inner task (450ms): external cancel at ~25ms must wake outer3 promptly (<300ms)
     let src3 = cancelSourceNew();
     let tok3 = cancelToken(src3);
     let t0 = monotonicMs();
@@ -19318,6 +19340,39 @@ def main(): Void = {
     cancel(src3);
     let r3 = await(outer3);
     if (r3 != 1) panic("bad wmax1 slow inner awaitCancel rc=" + intToStr(r3));
+
+    // (d) R3-3 transient helper spawn failure (count=1) retries & succeeds!
+    rtConcTestSetHelperSpawnFail(1i32);
+    let src4 = cancelSourceNew();
+    let outer4 = spawn(() -> {
+        let inner4 = spawn(() -> 777);
+        match awaitCancel(inner4, cancelToken(src4)) {
+            Completed(v) -> v,
+            Cancelled -> -5,
+        }
+    });
+    if (await(outer4) != 777) panic("bad wmax1 transient helper spawn fail recovery");
+    rtConcTestSetHelperSpawnFail(0i32);
+
+    // (e) R3-3 permanent helper spawn failure WITH external cancel wakes cleanly as Cancelled
+    rtConcTestSetHelperSpawnFail(99i32);
+    let src5 = cancelSourceNew();
+    let outer5 = spawn(() -> {
+        let inner5 = spawn(() -> 888);
+        match awaitCancel(inner5, cancelToken(src5)) {
+            Cancelled -> 1,
+            Completed(_) -> -6,
+        }
+    });
+    sleepMs(8);
+    cancel(src5);
+    let r5 = await(outer5);
+    rtConcTestSetHelperSpawnFail(0i32);
+    if (r5 != 1) panic("bad wmax1 permanent fail cancel rc=" + intToStr(r5));
+
+    // (f) R3-3 helper at hard depth 256 awaiting an external Fiber MUST NOT false-positive exhaustion!
+    let r6 = await(spawn(() -> deepExternalFiber(256)));
+    if (r6 != 31337) panic("bad helper external fiber depth 256 rc=" + intToStr(r6));
 
     printLn("conc_p1_wmax1_await_cancel_ok")
 }
@@ -19347,14 +19402,110 @@ def main(): Void = {
     printLn("unexpected_ok")
 }
 EOF
-set +e
-T78C4_OUT="$(SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c4_p1_wmax1_await_cancel_hard_depth.sdr" 2>&1)"
-T78C4_RC=$?
-set -e
-if [ "$T78C4_RC" -eq 0 ] || ! printf '%s\n' "$T78C4_OUT" | grep -qi "nested task self-help depth limit"; then
-    echo "FAIL [conc_p1_wmax1_await_cancel_hard_depth]: expected hard self-help depth exhaustion error, rc=$T78C4_RC out=$T78C4_OUT" >&2
-    exit 1
-fi
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c4_p1_wmax1_await_cancel_hard_depth.sdr" -o "$TMP_DIR/t78c4_bin$EXE_EXT"
+"$PYTHON" - "$TMP_DIR/t78c4_bin$EXE_EXT" << 'PY'
+import os, subprocess, sys
+env = dict(os.environ, SIDRA_THREADS="1", SIDRA_MAX_THREADS="1")
+p = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True, timeout=15)
+combined = (p.stdout or "") + (p.stderr or "")
+if p.returncode == 0 or "nested task self-help depth limit" not in combined:
+    sys.stderr.write(f"FAIL [conc_p1_wmax1_await_cancel_hard_depth]: rc={p.returncode} out={combined}\n")
+    sys.exit(1)
+print("PASS [conc_p1_wmax1_await_cancel_hard_depth]: hard self-help depth diagnostic verified")
+PY
+
+# 78c5. R3-3 regression: permanent helper dispatch failure on saturated 1/1 pool without cancel
+# must fail loudly with explicit diagnostic rather than hanging forever.
+cat > "$TMP_DIR/t78c5_p1_wmax1_helper_fail_abort.sdr" << 'EOF'
+use std.conc.{spawn, await, awaitCancel, cancelSourceNew, cancelToken, Completed}
+
+extern noalloc "sdr_conc_test_set_helper_spawn_fail" def rtConcTestSetHelperSpawnFail(count: Int32): Void
+
+def main(): Void = {
+    rtConcTestSetHelperSpawnFail(99i32);
+    let src = cancelSourceNew();
+    let outer = spawn(() -> {
+        let inner = spawn(() -> 42);
+        match awaitCancel(inner, cancelToken(src)) {
+            Completed(v) -> v,
+            _ -> -1,
+        }
+    });
+    let _ = await(outer);
+    printLn("unexpected_ok")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c5_p1_wmax1_helper_fail_abort.sdr" -o "$TMP_DIR/t78c5_bin$EXE_EXT"
+"$PYTHON" - "$TMP_DIR/t78c5_bin$EXE_EXT" << 'PY'
+import os, subprocess, sys
+env = dict(os.environ, SIDRA_THREADS="1", SIDRA_MAX_THREADS="1")
+p = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True, timeout=15)
+combined = (p.stdout or "") + (p.stderr or "")
+if p.returncode == 0 or "unable to dispatch helper thread" not in combined:
+    sys.stderr.write(f"FAIL [conc_p1_wmax1_helper_fail_abort]: rc={p.returncode} out={combined}\n")
+    sys.exit(1)
+print("PASS [conc_p1_wmax1_helper_fail_abort]: helper dispatch failure diagnostic verified")
+PY
+
+# 78c6. R3-3 regression: core=max=2 where A reaches depth 255 -> dispatches helper H (depth 256) ->
+# H awaits queued Q while B is busy -> then B awaits H! Must detect exhaustion via helper's WorkerWait.
+cat > "$TMP_DIR/t78c6_p2_wmax2_helper_hard_depth.sdr" << 'EOF'
+use std.conc.{
+    spawn, await, awaitCancel, cancelSourceNew, cancelToken,
+    Task, MVar, mvarEmpty, mvarPut, mvarTake, Completed
+}
+use sys.time.sleepMs
+
+def reach255AndDispatch(depth: Int, shareH: MVar (Task Int), hParked: MVar Int): Int =
+    if (depth <= 0) {
+        let srcA = cancelSourceNew();
+        let h = spawn(() -> {
+            let srcH = cancelSourceNew();
+            let q = spawn(() -> 123);
+            mvarPut(hParked, 1);
+            match awaitCancel(q, cancelToken(srcH)) {
+                Completed(v) -> v,
+                _ -> -1,
+            }
+        });
+        mvarPut(shareH, h);
+        match awaitCancel(h, cancelToken(srcA)) {
+            Completed(v) -> v,
+            _ -> -2,
+        }
+    } else {
+        await(spawn(() -> reach255AndDispatch(depth - 1, shareH, hParked)))
+    }
+
+def main(): Void = {
+    let shareH: MVar (Task Int) = mvarEmpty();
+    let hParked: MVar Int = mvarEmpty();
+    let bReady: MVar Int = mvarEmpty();
+    let b = spawn(() -> {
+        mvarPut(bReady, 1);
+        let h = mvarTake(shareH);
+        let _ = mvarTake(hParked);
+        sleepMs(30); // Let H park at depth 256 on queued Q BEFORE B enters await(H)!
+        await(h)
+    });
+    let _ = mvarTake(bReady);
+    let a = spawn(() -> reach255AndDispatch(255, shareH, hParked));
+    let _ = await(a);
+    let _ = await(b);
+    printLn("unexpected_ok")
+}
+EOF
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78c6_p2_wmax2_helper_hard_depth.sdr" -o "$TMP_DIR/t78c6_bin$EXE_EXT"
+"$PYTHON" - "$TMP_DIR/t78c6_bin$EXE_EXT" << 'PY'
+import os, subprocess, sys
+env = dict(os.environ, SIDRA_THREADS="2", SIDRA_MAX_THREADS="2")
+p = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True, timeout=15)
+combined = (p.stdout or "") + (p.stderr or "")
+if p.returncode == 0 or "nested task self-help depth limit" not in combined:
+    sys.stderr.write(f"FAIL [conc_p2_wmax2_helper_hard_depth]: rc={p.returncode} out={combined}\n")
+    sys.exit(1)
+print("PASS [conc_p2_wmax2_helper_hard_depth]: core=max=2 helper hard-depth exhaustion verified")
+PY
 
 # 78g. Soft-depth cap transition (P=1 -> W_max=2) with mixed queue [B, T] where B waits on MVar filled by T
 cat > "$TMP_DIR/t78g_soft_depth_cap_transition.sdr" << 'EOF'
@@ -35050,8 +35201,8 @@ if ! printf '%s\n' "$T124_NET_DOC" | grep -q "pub opaque data UdpSocket" \
     echo "FAIL [fiber_phase2_net_doc]: missing UdpSocket/resolveHost in sidra doc sys.net" >&2
     exit 1
 fi
-# Verify scopeSpawn enforces Send on captured closures and mvarPutCancel/chanSendCancel share ADT payloads
-cat > "$T124_DIR/scope_spawn_non_send_neg.sdr" << 'EOF'
+# Verify scopeSpawn enforces Send on captured closures and mvarPutCancel/chanSendCancel share ADT payloads across threads & fibers
+cat > "$T124_DIR/scope_capture_neg.sdr" << 'EOF'
 use std.conc.{fiberScope, scopeSpawn}
 def main(): Void = {
     let local = cell 1;
@@ -35062,16 +35213,17 @@ def main(): Void = {
 }
 EOF
 set +e
-T124_NS_OUT="$("$SIDRA_BIN" check --no-cache "$T124_DIR/scope_spawn_non_send_neg.sdr" 2>&1)"
+T124_NS_OUT="$("$SIDRA_BIN" check --no-cache "$T124_DIR/scope_capture_neg.sdr" 2>&1)"
 T124_NS_RC=$?
 set -e
-if [ "$T124_NS_RC" -eq 0 ] || ! printf '%s\n' "$T124_NS_OUT" | grep -qi "Send"; then
-    echo "FAIL [fiber_phase2_scope_send]: expected non-Send closure in scopeSpawn to fail with Send error, rc=$T124_NS_RC out=$T124_NS_OUT" >&2
+if [ "$T124_NS_RC" -eq 0 ] || ! printf '%s\n' "$T124_NS_OUT" | grep -q "error\[type\]:.*Send"; then
+    echo "FAIL [fiber_phase2_scope_send]: expected error[type] Send diagnostic on scopeSpawn capture, rc=$T124_NS_RC out=$T124_NS_OUT" >&2
     exit 1
 fi
 cat > "$T124_DIR/cancel_shared_adt_pos.sdr" << 'EOF'
 use std.option.{Option, Some}
 use std.conc.{
+    spawn, await, fiberSpawn, fiberAwait,
     MVar, mvarEmpty, mvarPutCancel, mvarTake,
     Chan, chanUnbounded, chanSendCancel, chanRecv,
     cancelSourceNew, cancelToken, Completed
@@ -35082,10 +35234,18 @@ def main(): Void = {
     let tok = cancelToken(cs);
     let mv: MVar Payload = mvarEmpty();
     let ch: Chan Payload = chanUnbounded();
-    let _ = mvarPutCancel(mv, Pkt(7, "mv"), tok);
-    let _ = chanSendCancel(ch, Pkt(9, "ch"), tok);
+    let tOs = spawn(() -> {
+        let _ = mvarPutCancel(mv, Pkt(7, "mv"), tok);
+        ()
+    });
+    let fFib = fiberSpawn(() -> {
+        let _ = chanSendCancel(ch, Pkt(9, "ch"), tok);
+        ()
+    });
     let a = match mvarTake(mv) { Pkt(n, s) -> if (n == 7 && s == "mv") 1 else 0 };
     let b = match chanRecv(ch) { Some(Pkt(n, s)) -> if (n == 9 && s == "ch") 1 else 0, _ -> 0 };
+    await(tOs);
+    fiberAwait(fFib);
     if (a == 1 && b == 1) printLn("CANCEL_ADT_OK") else panic("bad")
 }
 EOF

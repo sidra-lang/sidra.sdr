@@ -235,8 +235,15 @@ typedef struct {
 
     sdr_win_entry_t *entries;
     uint32_t entries_cap;
+    uint64_t next_reg_id; /* Poller-wide monotonic registration ID (never collides across slots, fixes R3-7) */
     uint32_t pipe_scan_cursor;
     uint32_t poll_fair_turn;
+
+    /* Shared deferred completion queue populated by targeted sync-read IOCP pumping (fixes R3-5) */
+    OVERLAPPED_ENTRY *deferred_cq;
+    uint32_t deferred_cq_len;
+    uint32_t deferred_cq_cap;
+    int deferred_wake;
 } sdr_poll_slot_t;
 
 static SRWLOCK g_table_mu = SRWLOCK_INIT;
@@ -293,6 +300,25 @@ static int sdr_slot_destroy_resources(sdr_poll_slot_t *slot)
             }
         }
     }
+    /* First drain any completions saved in the shared deferred queue (fixes R3-5) */
+    if (slot->deferred_cq != NULL && slot->deferred_cq_len > 0u) {
+        for (uint32_t i = 0; i < slot->deferred_cq_len; i++) {
+            OVERLAPPED_ENTRY *de = &slot->deferred_cq[i];
+            if (de->lpCompletionKey == SDR_WIN_KEY_AFD && de->lpOverlapped != NULL) {
+                sdr_afd_op_t *op = (sdr_afd_op_t *)(void *)de->lpOverlapped;
+                free(op);
+                if (slot->in_flight_ops > 0) slot->in_flight_ops--;
+            } else if (de->lpCompletionKey == SDR_WIN_KEY_PIPE && de->lpOverlapped != NULL) {
+                SDR_NTSTATUS pst = (SDR_NTSTATUS)de->lpOverlapped->Internal;
+                DWORD werr = (pst == SDR_STATUS_SUCCESS) ? 0u
+                    : ((g_RtlNtStatusToDosError != NULL) ? g_RtlNtStatusToDosError(pst) : ERROR_OPERATION_ABORTED);
+                (void)sdr_proc_win_on_iocp_complete(de->lpOverlapped, de->dwNumberOfBytesTransferred, werr, NULL, NULL, NULL, NULL);
+                if (slot->in_flight_ops > 0) slot->in_flight_ops--;
+            }
+        }
+        slot->deferred_cq_len = 0u;
+    }
+    slot->deferred_wake = 0;
     if (slot->iocp != NULL && slot->iocp != INVALID_HANDLE_VALUE) {
         OVERLAPPED_ENTRY tmp[64];
         int err_retries = 0;
@@ -340,6 +366,25 @@ static int sdr_slot_destroy_resources(sdr_poll_slot_t *slot)
         CloseHandle(slot->afd_handle);
         slot->afd_handle = NULL;
     }
+    /* First drain any completions saved in the shared deferred queue (fixes R3-5) */
+    if (slot->deferred_cq != NULL && slot->deferred_cq_len > 0u) {
+        for (uint32_t i = 0; i < slot->deferred_cq_len; i++) {
+            OVERLAPPED_ENTRY *de = &slot->deferred_cq[i];
+            if (de->lpCompletionKey == SDR_WIN_KEY_AFD && de->lpOverlapped != NULL) {
+                sdr_afd_op_t *op = (sdr_afd_op_t *)(void *)de->lpOverlapped;
+                free(op);
+                if (slot->in_flight_ops > 0) slot->in_flight_ops--;
+            } else if (de->lpCompletionKey == SDR_WIN_KEY_PIPE && de->lpOverlapped != NULL) {
+                SDR_NTSTATUS pst = (SDR_NTSTATUS)de->lpOverlapped->Internal;
+                DWORD werr = (pst == SDR_STATUS_SUCCESS) ? 0u
+                    : ((g_RtlNtStatusToDosError != NULL) ? g_RtlNtStatusToDosError(pst) : ERROR_OPERATION_ABORTED);
+                (void)sdr_proc_win_on_iocp_complete(de->lpOverlapped, de->dwNumberOfBytesTransferred, werr, NULL, NULL, NULL, NULL);
+                if (slot->in_flight_ops > 0) slot->in_flight_ops--;
+            }
+        }
+        slot->deferred_cq_len = 0u;
+    }
+    slot->deferred_wake = 0;
     if (slot->iocp != NULL && slot->iocp != INVALID_HANDLE_VALUE) {
         CloseHandle(slot->iocp);
         slot->iocp = NULL;
@@ -347,11 +392,35 @@ static int sdr_slot_destroy_resources(sdr_poll_slot_t *slot)
     free(slot->entries);
     slot->entries = NULL;
     slot->entries_cap = 0;
+    free(slot->deferred_cq);
+    slot->deferred_cq = NULL;
+    slot->deferred_cq_len = 0u;
+    slot->deferred_cq_cap = 0u;
+    slot->deferred_wake = 0;
     return 1;
 }
 
 static void sdr_win_close_broadcast_locked(sdr_poll_slot_t *slot)
 {
+    /* First drain any completions saved in the shared deferred queue (fixes R3-5) */
+    if (slot->deferred_cq != NULL && slot->deferred_cq_len > 0u) {
+        for (uint32_t i = 0; i < slot->deferred_cq_len; i++) {
+            OVERLAPPED_ENTRY *de = &slot->deferred_cq[i];
+            if (de->lpCompletionKey == SDR_WIN_KEY_AFD && de->lpOverlapped != NULL) {
+                sdr_afd_op_t *op = (sdr_afd_op_t *)(void *)de->lpOverlapped;
+                free(op);
+                if (slot->in_flight_ops > 0) slot->in_flight_ops--;
+            } else if (de->lpCompletionKey == SDR_WIN_KEY_PIPE && de->lpOverlapped != NULL) {
+                SDR_NTSTATUS pst = (SDR_NTSTATUS)de->lpOverlapped->Internal;
+                DWORD werr = (pst == SDR_STATUS_SUCCESS) ? 0u
+                    : ((g_RtlNtStatusToDosError != NULL) ? g_RtlNtStatusToDosError(pst) : ERROR_OPERATION_ABORTED);
+                (void)sdr_proc_win_on_iocp_complete(de->lpOverlapped, de->dwNumberOfBytesTransferred, werr, NULL, NULL, NULL, NULL);
+                if (slot->in_flight_ops > 0) slot->in_flight_ops--;
+            }
+        }
+        slot->deferred_cq_len = 0u;
+    }
+    slot->deferred_wake = 0;
     if (slot->iocp != NULL && slot->iocp != INVALID_HANDLE_VALUE) {
         (void)PostQueuedCompletionStatus(slot->iocp, 0, SDR_WIN_KEY_CLOSE, NULL);
     }
@@ -381,14 +450,17 @@ static void sdr_slot_release(sdr_poll_slot_t *slot)
             slot->woken = 0;
             slot->nudge_pending = 0;
             slot->iocp_waiters = 0u;
+            slot->next_reg_id = 1u;
             slot->pipe_scan_cursor = 0u;
             slot->poll_fair_turn = 0u;
+            slot->deferred_wake = 0;
             ReleaseSRWLockExclusive(&slot->wake_mu);
         }
     }
 }
 
 static int sdr_win_find_entry_locked(const sdr_poll_slot_t *slot, int32_t src_kind, int64_t raw_handle);
+static void sdr_win_relay_nudge_if_waiters_locked(sdr_poll_slot_t *slot);
 
 /* Submit-phase Poller pin for Windows overlapped pipe IRPs (fixes B8 & R2-7):
  * Acquires a Poller ref, verifies the target pipe registration is STILL active under
@@ -460,16 +532,19 @@ static void sdr_poll_win_pipe_op_end_cb(
     sdr_slot_release(slot);
 }
 
-/* Targeted lossless IOCP completion pump for synchronous pipe read takeover (fixes R2-5):
- * Dequeues completions from `poller_handle`'s IOCP, consumes ONLY completions belonging
- * to `target_pipe_tok`, and losslessly re-posts all other packets (AFD, WAKE, NUDGE, CLOSE,
- * and other pipes) back to the IOCP queue. */
+/* Targeted lossless IOCP completion pump for synchronous pipe read takeover (fixes R2-5 & R3-5):
+ * Dequeues completions from `poller_handle`'s IOCP, settles ONLY completions belonging
+ * to `target_pipe_tok`, and stores all unrelated AFD/other-pipe/WAKE packets directly in
+ * `slot->deferred_cq` / `slot->deferred_wake` under `state_mu` (NEVER relying on fallible
+ * `PostQueuedCompletionStatus` to preserve kernel packets or `in_flight_ops`), then nudges
+ * any blocked `pollWait` waiters so they immediately drain the saved packets. */
 static int sdr_poll_win_pump_pipe_completion(int64_t poller_handle, int64_t target_pipe_tok, DWORD timeout_ms)
 {
     sdr_poll_slot_t *slot = sdr_slot_acquire(poller_handle);
     if (slot == NULL) return 0;
     HANDLE iocp = slot->iocp;
     int consumed = 0;
+    int saved_any = 0;
     if (iocp != NULL && iocp != INVALID_HANDLE_VALUE) {
         OVERLAPPED_ENTRY tmp[64];
         for (int pass = 0; pass < 4 && consumed == 0; pass++) {
@@ -478,7 +553,8 @@ static int sdr_poll_win_pump_pipe_completion(int64_t poller_handle, int64_t targ
             BOOL ok = GetQueuedCompletionStatusEx(iocp, tmp, 64u, &removed, wait, FALSE);
             if (!ok || removed == 0u) break;
             for (ULONG i = 0; i < removed; i++) {
-                if (tmp[i].lpCompletionKey == SDR_WIN_KEY_PIPE
+                ULONG_PTR key = tmp[i].lpCompletionKey;
+                if (key == SDR_WIN_KEY_PIPE
                     && tmp[i].lpOverlapped != NULL
                     && sdr_proc_win_ov_pipe_tok(tmp[i].lpOverlapped) == target_pipe_tok) {
                     AcquireSRWLockExclusive(&slot->state_mu);
@@ -496,17 +572,62 @@ static int sdr_poll_win_pump_pipe_completion(int64_t poller_handle, int64_t targ
                         NULL, NULL, NULL, NULL
                     );
                     consumed++;
-                } else {
-                    (void)PostQueuedCompletionStatus(
-                        iocp,
-                        tmp[i].dwNumberOfBytesTransferred,
-                        tmp[i].lpCompletionKey,
-                        tmp[i].lpOverlapped
-                    );
+                } else if (key == SDR_WIN_KEY_CLOSE) {
+                    /* Close state is tracked on slot->closed and relayed on release */
+                } else if (key == SDR_WIN_KEY_NUDGE) {
+                    /* Covered by our post-loop nudge relay */
+                    saved_any = 1;
+                } else if (key == SDR_WIN_KEY_WAKE) {
+                    AcquireSRWLockExclusive(&slot->state_mu);
+                    slot->deferred_wake = 1;
+                    ReleaseSRWLockExclusive(&slot->state_mu);
+                    saved_any = 1;
+                } else if ((key == SDR_WIN_KEY_AFD || key == SDR_WIN_KEY_PIPE) && tmp[i].lpOverlapped != NULL) {
+                    int oom = 0;
+                    AcquireSRWLockExclusive(&slot->state_mu);
+                    if (slot->deferred_cq_len >= slot->deferred_cq_cap) {
+                        uint32_t ncap = (slot->deferred_cq_cap == 0u) ? 64u : (slot->deferred_cq_cap * 2u);
+                        OVERLAPPED_ENTRY *nb = (OVERLAPPED_ENTRY *)realloc(
+                            slot->deferred_cq, (size_t)ncap * sizeof(OVERLAPPED_ENTRY)
+                        );
+                        if (nb != NULL) {
+                            slot->deferred_cq = nb;
+                            slot->deferred_cq_cap = ncap;
+                        } else {
+                            oom = 1;
+                        }
+                    }
+                    if (!oom) {
+                        slot->deferred_cq[slot->deferred_cq_len++] = tmp[i];
+                        saved_any = 1;
+                    } else {
+                        /* Extreme OOM fallback: settle packet immediately so in_flight_ops can NEVER leak */
+                        if (slot->in_flight_ops > 0) slot->in_flight_ops--;
+                        if (key == SDR_WIN_KEY_AFD) {
+                            sdr_afd_op_t *op = (sdr_afd_op_t *)(void *)tmp[i].lpOverlapped;
+                            free(op);
+                        } else {
+                            SDR_NTSTATUS pst = (SDR_NTSTATUS)tmp[i].lpOverlapped->Internal;
+                            DWORD werr = (pst == SDR_STATUS_SUCCESS) ? 0u
+                                : ((g_RtlNtStatusToDosError != NULL)
+                                    ? g_RtlNtStatusToDosError(pst)
+                                    : ERROR_OPERATION_ABORTED);
+                            (void)sdr_proc_win_on_iocp_complete(
+                                tmp[i].lpOverlapped, tmp[i].dwNumberOfBytesTransferred, werr,
+                                NULL, NULL, NULL, NULL
+                            );
+                        }
+                    }
+                    ReleaseSRWLockExclusive(&slot->state_mu);
                 }
             }
             if (removed < 64u) break;
         }
+    }
+    if (saved_any) {
+        AcquireSRWLockExclusive(&slot->state_mu);
+        sdr_win_relay_nudge_if_waiters_locked(slot);
+        ReleaseSRWLockExclusive(&slot->state_mu);
     }
     sdr_slot_release(slot);
     return consumed;
@@ -841,8 +962,13 @@ int64_t sdr_poll_create(void)
                 chosen->iocp = iocp;
                 chosen->afd_handle = afd;
                 chosen->in_flight_ops = 0;
+                chosen->next_reg_id = 1u;
                 chosen->pipe_scan_cursor = 0u;
                 chosen->poll_fair_turn = 0u;
+                chosen->deferred_cq = NULL;
+                chosen->deferred_cq_len = 0u;
+                chosen->deferred_cq_cap = 0u;
+                chosen->deferred_wake = 0;
                 ReleaseSRWLockExclusive(&chunk[j].wake_mu);
                 break;
             }
@@ -858,6 +984,7 @@ int64_t sdr_poll_create(void)
                 InitializeSRWLock(&chunk[j].state_mu);
                 chunk[j].idx = (ci << SDR_POLL_CHUNK_BITS) | j;
                 chunk[j].gen = 1u;
+                chunk[j].next_reg_id = 1u;
             }
             chosen = &chunk[0];
             chosen->in_use = 1;
@@ -1003,7 +1130,8 @@ int32_t sdr_poll_register(int64_t handle, int32_t src_kind, int64_t raw_handle, 
         return SDR_IO_ERR_GENERIC;
     }
     sdr_win_entry_t *e = &slot->entries[idx];
-    uint64_t next_gen = e->gen + 1u;
+    if (slot->next_reg_id == 0u) slot->next_reg_id = 1u;
+    uint64_t next_gen = slot->next_reg_id++;
     memset(e, 0, sizeof(*e));
     e->active = 1;
     e->src_kind = src_kind;
@@ -1549,6 +1677,8 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
         int waiting_published = 0;
         int force_zero_wait = 0;
         int did_probe_only = 0;
+        int used_deferred = 0;
+        ULONG removed = 0;
         AcquireSRWLockExclusive(&slot->state_mu);
         if (InterlockedCompareExchange(&slot->closed, 0, 0) != 0) {
             closed_top = 1;
@@ -1564,6 +1694,31 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
             );
             if (!emit_pipes_now) {
                 did_iocp_first = 1;
+            }
+            if (out_count < max_events && (slot->deferred_cq_len > 0u || slot->deferred_wake)) {
+                /* Drain packets saved by targeted sync-read pumping directly into cq[] (fixes R3-5) */
+                uint32_t cap_take = (uint32_t)(max_events - out_count);
+                uint32_t take = (slot->deferred_cq_len < cap_take) ? slot->deferred_cq_len : cap_take;
+                if (take > 0u) {
+                    memcpy(cq, slot->deferred_cq, (size_t)take * sizeof(OVERLAPPED_ENTRY));
+                    uint32_t rem = slot->deferred_cq_len - take;
+                    if (rem > 0u) {
+                        memmove(slot->deferred_cq, slot->deferred_cq + take, (size_t)rem * sizeof(OVERLAPPED_ENTRY));
+                    }
+                    slot->deferred_cq_len = rem;
+                    removed = (ULONG)take;
+                }
+                if (slot->deferred_wake && removed < cap_take) {
+                    memset(&cq[removed], 0, sizeof(OVERLAPPED_ENTRY));
+                    cq[removed].lpCompletionKey = SDR_WIN_KEY_WAKE;
+                    removed++;
+                    slot->deferred_wake = 0;
+                }
+                if (slot->deferred_cq_len > 0u || slot->deferred_wake) {
+                    top_deferred = 1;
+                }
+                used_deferred = 1;
+            } else if (!emit_pipes_now) {
                 if (out_count >= max_events) {
                     if (top_deferred) sdr_win_relay_nudge_if_waiters_locked(slot);
                 } else {
@@ -1597,37 +1752,66 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
                 if (slot->iocp_waiters > 0u) slot->iocp_waiters--;
                 ReleaseSRWLockExclusive(&slot->state_mu);
             }
+            if (used_deferred && removed > 0u) {
+                /* Put popped deferred entries back so sdr_slot_destroy_resources drains them cleanly */
+                AcquireSRWLockExclusive(&slot->state_mu);
+                for (ULONG ri = 0; ri < removed; ri++) {
+                    if (cq[ri].lpCompletionKey == SDR_WIN_KEY_WAKE) {
+                        slot->deferred_wake = 1;
+                    } else if (slot->deferred_cq != NULL && slot->deferred_cq_len < slot->deferred_cq_cap) {
+                        slot->deferred_cq[slot->deferred_cq_len++] = cq[ri];
+                    } else {
+                        if (slot->in_flight_ops > 0) slot->in_flight_ops--;
+                        if (cq[ri].lpCompletionKey == SDR_WIN_KEY_AFD && cq[ri].lpOverlapped != NULL) {
+                            free((sdr_afd_op_t *)(void *)cq[ri].lpOverlapped);
+                        } else if (cq[ri].lpCompletionKey == SDR_WIN_KEY_PIPE && cq[ri].lpOverlapped != NULL) {
+                            SDR_NTSTATUS pst = (SDR_NTSTATUS)cq[ri].lpOverlapped->Internal;
+                            DWORD werr = (pst == SDR_STATUS_SUCCESS) ? 0u
+                                : ((g_RtlNtStatusToDosError != NULL)
+                                    ? g_RtlNtStatusToDosError(pst)
+                                    : ERROR_OPERATION_ABORTED);
+                            (void)sdr_proc_win_on_iocp_complete(
+                                cq[ri].lpOverlapped, cq[ri].dwNumberOfBytesTransferred, werr,
+                                NULL, NULL, NULL, NULL
+                            );
+                        }
+                    }
+                }
+                ReleaseSRWLockExclusive(&slot->state_mu);
+            }
             err_rc = SDR_IO_CLOSED;
             break;
         }
         if (out_count >= max_events) break;
 
-        DWORD wait_ms;
-        if (force_zero_wait) {
-            wait_ms = 0u;
-        } else if (timeout_ms < 0) {
-            wait_ms = any_write_full ? 5u : INFINITE;
-        } else if (timeout_ms == 0) {
-            wait_ms = 0u;
-        } else {
-            ULONGLONG now = GetTickCount64();
-            if (now >= deadline) {
+        BOOL ok = TRUE;
+        if (!used_deferred) {
+            DWORD wait_ms;
+            if (force_zero_wait) {
+                wait_ms = 0u;
+            } else if (timeout_ms < 0) {
+                wait_ms = any_write_full ? 5u : INFINITE;
+            } else if (timeout_ms == 0) {
                 wait_ms = 0u;
             } else {
-                ULONGLONG rem = deadline - now;
-                wait_ms = (rem > (ULONGLONG)0x7FFFFFFFu) ? (DWORD)0x7FFFFFFFu : (DWORD)rem;
-                if (any_write_full && wait_ms > 5u) wait_ms = 5u;
+                ULONGLONG now = GetTickCount64();
+                if (now >= deadline) {
+                    wait_ms = 0u;
+                } else {
+                    ULONGLONG rem = deadline - now;
+                    wait_ms = (rem > (ULONGLONG)0x7FFFFFFFu) ? (DWORD)0x7FFFFFFFu : (DWORD)rem;
+                    if (any_write_full && wait_ms > 5u) wait_ms = 5u;
+                }
             }
-        }
 
-        uint32_t want = (uint32_t)(max_events - out_count);
-        ULONG removed = 0;
-        BOOL ok = GetQueuedCompletionStatusEx(slot->iocp, cq, want, &removed, wait_ms, FALSE);
+            uint32_t want = (uint32_t)(max_events - out_count);
+            ok = GetQueuedCompletionStatusEx(slot->iocp, cq, want, &removed, wait_ms, FALSE);
+        }
 
         if (!ok) {
             DWORD err = GetLastError();
             AcquireSRWLockExclusive(&slot->state_mu);
-            if (slot->iocp_waiters > 0u) slot->iocp_waiters--;
+            if (waiting_published && slot->iocp_waiters > 0u) slot->iocp_waiters--;
             if (out_count > 0 && top_deferred) {
                 sdr_win_relay_nudge_if_waiters_locked(slot);
             }
@@ -1662,7 +1846,7 @@ int32_t sdr_poll_wait(int64_t handle, void *out_events, int32_t max_events, int6
         int64_t self_handle = sdr_handle_encode(slot->idx, slot->gen);
 
         AcquireSRWLockExclusive(&slot->state_mu);
-        if (slot->iocp_waiters > 0u) slot->iocp_waiters--;
+        if (waiting_published && slot->iocp_waiters > 0u) slot->iocp_waiters--;
         for (ULONG i = 0; i < removed; i++) {
             ULONG_PTR key = cq[i].lpCompletionKey;
             if (key == SDR_WIN_KEY_CLOSE) {
