@@ -1973,24 +1973,30 @@ out = Path(sys.argv[2])
 assert "(scope-let bytes " in core, f"expected scope-let bytes promotion:\n{core}"
 assert '"$gs$scope$__ptrFillBytes"' in core, f"expected reserved $gs$scope$__ptrFillBytes call:\n{core}"
 
-# Negative 1: wrong argument position (borrowing scoped ptr in arg 1 instead of arg 0) must be rejected
-bad_pos, n1 = re.subn(
-    r'\(apply-dir "\$gs\$scope\$__ptrFillBytes" \(var "p"\) (\([^)]+\))',
-    r'(apply-dir "$gs$scope$__ptrFillBytes" \1 (var "p")',
-    core,
-    count=1,
+# Negative 1: wrong argument position (borrowing scoped ptr in arg 1 instead of arg 0, extern kept type-consistent)
+bad_pos = core.replace(
+    '(extern "$gs$scope$__ptrFillBytes" (("p0" ptr) ("p1" int) ("p2" int) ("p3" int)) void)',
+    '(extern "$gs$scope$__ptrFillBytes" (("p0" int) ("p1" ptr) ("p2" int) ("p3" int)) void)',
 )
-assert n1 == 1, f"failed to forge wrong-pos fill:\n{core}"
+bad_pos, n1 = re.subn(
+    r'\(apply-dir "\$gs\$scope\$__ptrFillBytes" \(var "p"\) (\([^)]+\)) (\([^)]+\)) (\([^)]+\))\)',
+    r'(apply-dir "$gs$scope$__ptrFillBytes" \1 (var "p") \2 \3)',
+    bad_pos,
+)
+assert n1 >= 1 and bad_pos != core, f"failed to forge wrong-pos fill:\n{core}"
 (out / "opt_scope_bytes_fill_bad1.sdrcore").write_text(bad_pos)
 
-# Negative 2: wrong arity (3 args instead of 4 args) must be rejected
+# Negative 2: wrong arity (3 args instead of 4 args, extern kept type-consistent)
+bad_arity = core.replace(
+    '(extern "$gs$scope$__ptrFillBytes" (("p0" ptr) ("p1" int) ("p2" int) ("p3" int)) void)',
+    '(extern "$gs$scope$__ptrFillBytes" (("p0" ptr) ("p1" int) ("p2" int)) void)',
+)
 bad_arity, n2 = re.subn(
     r'\(apply-dir "\$gs\$scope\$__ptrFillBytes" \(var "p"\) (\([^)]+\)) (\([^)]+\)) (\([^)]+\))\)',
     r'(apply-dir "$gs$scope$__ptrFillBytes" (var "p") \1 \2)',
-    core,
-    count=1,
+    bad_arity,
 )
-assert n2 == 1, f"failed to forge wrong-arity fill:\n{core}"
+assert n2 >= 1 and bad_arity != core, f"failed to forge wrong-arity fill:\n{core}"
 (out / "opt_scope_bytes_fill_bad2.sdrcore").write_text(bad_arity)
 
 # Negative 3: unreserved identity ("__ptrFillBytes" instead of "$gs$scope$__ptrFillBytes") must be rejected
@@ -2014,8 +2020,95 @@ for i in 1 2 3 4; do
         echo "FAIL [opt_scope_bytes_fill_neg_${i}]: Lean sidra-check accepted forged fill in $bad" >&2
         exit 1
     fi
+    if ! grep -q "invalid scope allocation" "$TMP_DIR/opt_scope_bytes_fill_bad${i}.log"; then
+        echo "FAIL [opt_scope_bytes_fill_neg_${i}]: expected scope allocation rejection, got:" >&2
+        cat "$TMP_DIR/opt_scope_bytes_fill_bad${i}.log" >&2
+        exit 1
+    fi
 done
 echo "PASS [opt_scope_bytes_fill_lean]: Lean sidra-check verified scope-let bytes + \$gs\$scope\$__ptrFillBytes and rejected wrong-pos/wrong-arity/unreserved-id/escape forgeries"
+
+# Live Lean 4 cross-check for container-owned bytes buffers (Cell Ptr) with fillBytes/zeroBytes ($gs$scope$__ptrFillBytes)
+cat > "$TMP_DIR/opt_container_bytes_fill.sdr" << 'EOF'
+use sys.ffi.{allocBytes, fillBytes, zeroBytes, byteAt}
+
+data ByteBox { ByteBox(Cell Ptr, Cell Int) }
+
+def fillAndGrow(b: ByteBox, v: Int, need: Int): Void = match b {
+    ByteBox(buf, cap) -> {
+        if (need > @cap) {
+            let grown = allocBytes(need);
+            buf <- grown;
+            cap <- need
+        } else ();
+        fillBytes(@buf, 0, v, 4);
+        zeroBytes(@buf, 4, 4)
+    },
+}
+
+def checkContainerBytesFill(): Bool = {
+    let buf = cell allocBytes(8);
+    let cap = cell 8;
+    let b = ByteBox(buf, cap);
+    fillAndGrow(b, 42, 16);
+    byteAt(@buf, 0) == 42 && byteAt(@buf, 3) == 42 && byteAt(@buf, 4) == 0 && @cap == 16
+}
+
+def main(): Void =
+    if (!checkContainerBytesFill()) panic("container bytes fill mismatch")
+EOF
+"$SIDRA_BIN" -O2 --no-cache --dump-core "$TMP_DIR/opt_container_bytes_fill.sdrcore" -o "$TMP_DIR/opt_container_bytes_fill" "$TMP_DIR/opt_container_bytes_fill.sdr"
+"$TMP_DIR/opt_container_bytes_fill"
+"$CHECKER_BIN" "$TMP_DIR/opt_container_bytes_fill.sdrcore"
+python3 - "$TMP_DIR/opt_container_bytes_fill.sdrcore" "$TMP_DIR" <<'PYTHON'
+from pathlib import Path
+import re, sys
+
+core = Path(sys.argv[1]).read_text()
+out = Path(sys.argv[2])
+ext4 = '(extern "$gs$scope$__ptrFillBytes" (("p0" ptr) ("p1" int) ("p2" int) ("p3" int)) void)'
+assert ext4 in core, f"expected 4-arg __ptrFillBytes extern:\n{core}"
+assert '(owned "buf")' in core, f"expected owned bytes container field:\n{core}"
+assert '(params 0 0)' in core and '(buffers "buf")' in core, f"expected container borrower plan:\n{core}"
+
+call_pat = r'\(apply-dir "\$gs\$scope\$__ptrFillBytes" (\([^)]+\)) (\([^)]+\)) (\([^)]+\)) (\([^)]+\))\)'
+
+# Negative 1: 3-arg fill with matching 3-arg extern must be rejected by container ownership check (not typecheck)
+bad3 = core.replace(ext4, '(extern "$gs$scope$__ptrFillBytes" (("p0" ptr) ("p1" int) ("p2" int)) void)')
+bad3, n1 = re.subn(call_pat, r'(apply-dir "$gs$scope$__ptrFillBytes" \1 \2 \3)', bad3)
+assert n1 >= 1 and bad3 != core, f"failed to forge 3-arg container fill:\n{core}"
+(out / "opt_container_bytes_fill_bad1.sdrcore").write_text(bad3)
+
+# Negative 2: 5-arg fill with matching 5-arg extern must be rejected by container ownership check
+bad5 = core.replace(ext4, '(extern "$gs$scope$__ptrFillBytes" (("p0" ptr) ("p1" int) ("p2" int) ("p3" int) ("p4" int)) void)')
+bad5, n2 = re.subn(call_pat, r'(apply-dir "$gs$scope$__ptrFillBytes" \1 \2 \3 \4 (lit-int 0))', bad5)
+assert n2 >= 1 and bad5 != core, f"failed to forge 5-arg container fill:\n{core}"
+(out / "opt_container_bytes_fill_bad2.sdrcore").write_text(bad5)
+
+# Negative 3: wrong target position (arg 1 instead of arg 0) with matching extern must be rejected by container ownership check
+bad_pos = core.replace(ext4, '(extern "$gs$scope$__ptrFillBytes" (("p0" int) ("p1" ptr) ("p2" int) ("p3" int)) void)')
+bad_pos, n3 = re.subn(call_pat, r'(apply-dir "$gs$scope$__ptrFillBytes" \2 \1 \3 \4)', bad_pos)
+assert n3 >= 1 and bad_pos != core, f"failed to forge wrong-pos container fill:\n{core}"
+(out / "opt_container_bytes_fill_bad3.sdrcore").write_text(bad_pos)
+
+# Negative 4: unreserved identity ("__ptrFillBytes") in both extern and call must be rejected by container ownership check
+bad_id = core.replace('"$gs$scope$__ptrFillBytes"', '"__ptrFillBytes"')
+assert bad_id != core
+(out / "opt_container_bytes_fill_bad4.sdrcore").write_text(bad_id)
+PYTHON
+for i in 1 2 3 4; do
+    bad="$TMP_DIR/opt_container_bytes_fill_bad${i}.sdrcore"
+    if "$CHECKER_BIN" "$bad" > "$TMP_DIR/opt_container_bytes_fill_bad${i}.log" 2>&1; then
+        echo "FAIL [opt_container_bytes_fill_neg_${i}]: Lean sidra-check accepted forged container fill in $bad" >&2
+        exit 1
+    fi
+    if ! grep -q "invalid container ownership" "$TMP_DIR/opt_container_bytes_fill_bad${i}.log"; then
+        echo "FAIL [opt_container_bytes_fill_neg_${i}]: expected container ownership rejection (not type error), got:" >&2
+        cat "$TMP_DIR/opt_container_bytes_fill_bad${i}.log" >&2
+        exit 1
+    fi
+done
+echo "PASS [opt_container_bytes_fill_lean]: Lean sidra-check verified container-owned bytes + \$gs\$scope\$__ptrFillBytes and rejected 3-arg/5-arg/wrong-pos/unreserved-id forgeries at ownership check"
 python3 - "$TMP_DIR/opt_gc_niche_and_enum.sdrcore" "$TMP_DIR/opt_gc_niche_bad.sdrcore" <<'PYTHON'
 from pathlib import Path
 import re

@@ -51,13 +51,17 @@ private def ownedAllocator (k : BufferFlavor) : Expr → Bool
     | _, _ => false
   | _ => false
 
-private def bufferOperand (k : BufferFlavor) (f : Ident) (i : Nat) : Bool :=
+private def bufferOperand (k : BufferFlavor) (f : Ident) (arity i : Nat) : Bool :=
   match k, scopeBuiltin f with
-  | .array, some name | .pointerArray, some name =>
-    i == 0 && ["arrayLen", "arrayGet", "arraySet", "__arrayClearSlot"].contains name
+  | .array, some _ | .pointerArray, some _ =>
+    scopeBorrow .array f arity i
   | .bytes, some name =>
-    (i == 0 && ["ptrSetByte", "ptrByteAt", "ptrCopyFromStr", "ptrCopyBytes", "__ptrFillBytes", "ptrSliceToString"].contains name)
-      || (i == 2 && name == "ptrCopyBytes")
+    scopeBorrow .bytes f arity i
+      || (i == 0 &&
+          ((name == "ptrCopyFromStr" && arity == 4)
+            || (name == "ptrCopyBytes" && arity == 5)
+            || (name == "ptrSliceToString" && arity == 2)))
+      || (i == 2 && name == "ptrCopyBytes" && arity == 5)
   | _, _ => false
 
 structure Owner where
@@ -211,8 +215,9 @@ private def trackedFlavor (input : OwnershipInput) (env : OwnershipContext) : Op
 private def anyBufferFlavor (input : OwnershipInput) (env : OwnershipContext) (init : Expr) : Bool :=
   (trackedFlavor input env).any (fun k => ownedAllocator k init)
 
-private def particularBufferUse (input : OwnershipInput) (env : OwnershipContext) (f : Ident) (idx : Nat) : Bool :=
-  (trackedFlavor input env).any (fun k => bufferOperand k f idx)
+private def particularBufferUse (input : OwnershipInput) (env : OwnershipContext)
+    (f : Ident) (arity idx : Nat) : Bool :=
+  (trackedFlavor input env).any (fun k => bufferOperand k f arity idx)
 
 private def verifyCallOwner (input : OwnershipInput) (fn : Ident) (index : Nat)
     (owner : Owner) (tailPosition : Bool) : Bool :=
@@ -295,7 +300,8 @@ def inferOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
         else checkOwnedOperation n input env epoch .cellSet [l, r]
       | _ => checkOwnedOperation n input env epoch .cellSet [l, r]
     | .applyDir f args => do
-      let (result, argumentFlows, usedOwner, operands) ← checkOwnedArgs n input env epoch f 0 tailPosition args false
+      let (result, argumentFlows, usedOwner, operands) ←
+        checkOwnedArgs n input env epoch f args.length 0 tailPosition args false
       let argumentNode := OwnershipFlow.args argumentFlows
       let intendedBorrow := (input.plans.find? (·.name == f)).any (·.borrower.isSome)
       if usedOwner != intendedBorrow then none
@@ -400,7 +406,7 @@ def checkOwnedList (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
       return mergeReport first next
 
 def checkOwnedArgs (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext) (epoch : Nat)
-    (f : Ident) (idx : Nat) (tailPosition : Bool) (args : List Expr) (used : Bool) :
+    (f : Ident) (arity idx : Nat) (tailPosition : Bool) (args : List Expr) (used : Bool) :
     Option (OwnershipReport × List OwnershipFlow × Bool × List (Option Ident × Nat)) :=
   match fuel with
   | 0 => none
@@ -417,14 +423,14 @@ def checkOwnedArgs (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
         | none =>
           match operandEpoch env epoch arg with
           | some bound =>
-            if bound == epoch && particularBufferUse input env f idx then
+            if bound == epoch && particularBufferUse input env f arity idx then
               some ({ epoch := epoch, effects := namedOperand arg }, [(asVar? arg, idx)])
             else none
           | none => do
             let report ← inferOwnedExpr n input env epoch false arg
             pure (report, []) : Option (OwnershipReport × List (Option Ident × Nat)))
       let (next, right, didUse, operands) ←
-        checkOwnedArgs n input env first.epoch f (idx + 1) tailPosition rest (used || owned.isSome)
+        checkOwnedArgs n input env first.epoch f arity (idx + 1) tailPosition rest (used || owned.isSome)
       return (mergeReport first next, first.effects :: right, didUse, access ++ operands)
 
 def checkOwnedArms (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext) (epoch : Nat)
@@ -602,10 +608,169 @@ theorem scanningBuffersRequirePointerStorage (t : Ty) (nonScalar : scalar t = fa
     (traced : arrayPointerCandidate t = true) :
     flavor (.cell (.mutArray t)) = some .pointerArray := by simp [flavor, nonScalar, traced]
 
-theorem pointerBufferBorrowDoesNotPublishShell (f : Ident) (i : Nat)
-    (borrow : bufferOperand .pointerArray f i = true) : i = 0 := by
+theorem pointerBufferBorrowDoesNotPublishShell (f : Ident) (arity i : Nat)
+    (borrow : bufferOperand .pointerArray f arity i = true) : i = 0 := by
   unfold bufferOperand at borrow
-  split at borrow <;> simp_all
+  split at borrow <;> simp_all [scopeBorrow]
+
+private def sampleBytesOwnerAdts : List AdtDef :=
+  [⟨"ByteBuf", [⟨0, [.cell .ptr, .cell .int]⟩]⟩]
+
+private def sampleBytesFillPlan : List ContainerSpec :=
+  [⟨"fillBuf", some (0, some 0), [], ["buf"], ["buf"], []⟩]
+
+private def mkSampleBytesFillFn (call : Expr) : FunDef :=
+  ⟨"fillBuf", [("b", .adt "ByteBuf")], .void,
+    .match_ (.var "b") [(.ctor "ByteBuf" 0 [.var "buf", .wild], call)]⟩
+
+private theorem checkContainerPlans_single_ok (fd : FunDef)
+    (hName : fd.name = "fillBuf")
+    (hTrue : checkContainerFunction sampleBytesOwnerAdts sampleBytesFillPlan [fd] fd = true) :
+    checkContainerPlans sampleBytesOwnerAdts [fd] sampleBytesFillPlan = .ok () := by
+  have hPlan : sampleBytesFillPlan = [⟨"fillBuf", some (0, some 0), [], ["buf"], ["buf"], []⟩] := rfl
+  unfold checkContainerPlans
+  simp [reservedBorrower, hName, hTrue]
+  rw [hPlan]
+  simp [noDupIdents]
+  rfl
+
+private theorem checkContainerPlans_single_err (fd : FunDef)
+    (hName : fd.name = "fillBuf")
+    (hFalse : checkContainerFunction sampleBytesOwnerAdts sampleBytesFillPlan [fd] fd = false) :
+    checkContainerPlans sampleBytesOwnerAdts [fd] sampleBytesFillPlan =
+      .error "invalid container ownership in 'fillBuf'" := by
+  have hPlan : sampleBytesFillPlan = [⟨"fillBuf", some (0, some 0), [], ["buf"], ["buf"], []⟩] := rfl
+  unfold checkContainerPlans
+  simp [reservedBorrower, hName, hFalse]
+  rw [hPlan]
+  simp [noDupIdents]
+  rfl
+
+theorem container_bytes_fill_four_arg_accepted {fn : Ident}
+    (hFill : scopeBuiltin fn = some "__ptrFillBytes") (hNe : fn ≠ "fillBuf") :
+    let fd := mkSampleBytesFillFn
+      (.applyDir fn
+        [.cellGet (.var "buf"), .lit (.int 0), .lit (.int 42), .lit (.int 4)])
+    checkContainerFunction sampleBytesOwnerAdts sampleBytesFillPlan [fd] fd = true ∧
+      checkContainerPlans sampleBytesOwnerAdts [fd] sampleBytesFillPlan = .ok () := by
+  have hNe' : ("fillBuf" == fn) = false := beq_false_of_ne hNe.symm
+  have hFlow1 : checkOwnershipFlow []
+      ((OwnershipFlow.atom (Expr.var "b")).match_
+        [(Pat.ctor "ByteBuf" 0 [Pat.var "buf", Pat.wild],
+            OwnershipFlow.ordinary (OwnershipOperator.applyDir fn)
+              (OwnershipFlow.args
+                [OwnershipFlow.ordinary OwnershipOperator.cellGet
+                    (OwnershipFlow.args [OwnershipFlow.atom (Expr.var "buf")]),
+                  OwnershipFlow.atom (Expr.lit (Lit.int 0)), OwnershipFlow.atom (Expr.lit (Lit.int 42)),
+                  OwnershipFlow.atom (Expr.lit (Lit.int 4))]))]) = some true := by
+    simp [checkOwnershipFlow, checkOwnershipFlowArms, checkOwnershipArgs]
+  have hFlow2 : checkOwnershipFlow []
+      ((OwnershipFlow.atom (Expr.var "b")).match_
+        [(Pat.ctor "ByteBuf" 0 [Pat.var "buf", Pat.wild],
+            OwnershipFlow.primitive fn [(none, 0)]
+              (OwnershipFlow.args
+                [OwnershipFlow.ordinary OwnershipOperator.cellGet
+                    (OwnershipFlow.args [OwnershipFlow.atom (Expr.var "buf")]),
+                  OwnershipFlow.atom (Expr.lit (Lit.int 0)), OwnershipFlow.atom (Expr.lit (Lit.int 42)),
+                  OwnershipFlow.atom (Expr.lit (Lit.int 4))]))]) = some true := by
+    simp [checkOwnershipFlow, checkOwnershipFlowArms, checkOwnershipArgs]
+    rfl
+  have hCheck : checkContainerFunction sampleBytesOwnerAdts sampleBytesFillPlan
+      [mkSampleBytesFillFn (.applyDir fn
+        [.cellGet (.var "buf"), .lit (.int 0), .lit (.int 42), .lit (.int 4)])]
+      (mkSampleBytesFillFn (.applyDir fn
+        [.cellGet (.var "buf"), .lit (.int 0), .lit (.int 42), .lit (.int 4)])) = true := by
+    simp [checkContainerFunction, containerFunctionReports, sampleBytesOwnerAdts,
+      sampleBytesFillPlan, mkSampleBytesFillFn, borrowOwner, recordFields, cellType, flavor,
+      localBindings, localListBindings, localArmBindings, patBoundNames, capturedNames,
+      noDupIdents, ownershipWeight, ownershipArmWeight, ownershipListWeight, rootBufferNames,
+      checkOwnedExpr, inferOwnedExpr, ownerNamed, ownerProjection, checkOwnedArgs,
+      asVar?, operandEpoch, ownedRead, particularBufferUse, trackedFlavor, bufferOperand,
+      scopeBorrow, hFill, hNe', mergeReport, currentAliases, namedOperand, sameNames,
+      hFlow1, hFlow2]
+  exact ⟨hCheck, checkContainerPlans_single_ok _ rfl hCheck⟩
+
+theorem container_bytes_fill_rejects_arity_position_or_identity {fn rawFn : Ident}
+    (hFill : scopeBuiltin fn = some "__ptrFillBytes") (hNe : fn ≠ "fillBuf")
+    (hRaw : scopeBuiltin rawFn = none) (hRawNe : rawFn ≠ "fillBuf") :
+    let fn3 := mkSampleBytesFillFn
+      (.applyDir fn
+        [.cellGet (.var "buf"), .lit (.int 0), .lit (.int 42)])
+    let fn5 := mkSampleBytesFillFn
+      (.applyDir fn
+        [.cellGet (.var "buf"), .lit (.int 0), .lit (.int 42), .lit (.int 4), .lit (.int 0)])
+    let fnPos := mkSampleBytesFillFn
+      (.applyDir fn
+        [.lit (.int 0), .cellGet (.var "buf"), .lit (.int 42), .lit (.int 4)])
+    let fnRaw := mkSampleBytesFillFn
+      (.applyDir rawFn
+        [.cellGet (.var "buf"), .lit (.int 0), .lit (.int 42), .lit (.int 4)])
+    checkContainerFunction sampleBytesOwnerAdts sampleBytesFillPlan [fn3] fn3 = false ∧
+      checkContainerPlans sampleBytesOwnerAdts [fn3] sampleBytesFillPlan =
+        .error "invalid container ownership in 'fillBuf'" ∧
+    checkContainerFunction sampleBytesOwnerAdts sampleBytesFillPlan [fn5] fn5 = false ∧
+      checkContainerPlans sampleBytesOwnerAdts [fn5] sampleBytesFillPlan =
+        .error "invalid container ownership in 'fillBuf'" ∧
+    checkContainerFunction sampleBytesOwnerAdts sampleBytesFillPlan [fnPos] fnPos = false ∧
+      checkContainerPlans sampleBytesOwnerAdts [fnPos] sampleBytesFillPlan =
+        .error "invalid container ownership in 'fillBuf'" ∧
+    checkContainerFunction sampleBytesOwnerAdts sampleBytesFillPlan [fnRaw] fnRaw = false ∧
+      checkContainerPlans sampleBytesOwnerAdts [fnRaw] sampleBytesFillPlan =
+        .error "invalid container ownership in 'fillBuf'" := by
+  have hNe' : ("fillBuf" == fn) = false := beq_false_of_ne hNe.symm
+  have hRawNe' : ("fillBuf" == rawFn) = false := beq_false_of_ne hRawNe.symm
+  have h3 : checkContainerFunction sampleBytesOwnerAdts sampleBytesFillPlan
+      [mkSampleBytesFillFn (.applyDir fn
+        [.cellGet (.var "buf"), .lit (.int 0), .lit (.int 42)])]
+      (mkSampleBytesFillFn (.applyDir fn
+        [.cellGet (.var "buf"), .lit (.int 0), .lit (.int 42)])) = false := by
+    simp [checkContainerFunction, containerFunctionReports, sampleBytesOwnerAdts,
+      sampleBytesFillPlan, mkSampleBytesFillFn, borrowOwner, recordFields, cellType, flavor,
+      localBindings, localListBindings, localArmBindings, patBoundNames, capturedNames,
+      noDupIdents, ownershipWeight, ownershipArmWeight, ownershipListWeight, rootBufferNames,
+      checkOwnedExpr, inferOwnedExpr, ownerNamed, ownerProjection, checkOwnedArgs,
+      asVar?, operandEpoch, ownedRead, particularBufferUse, trackedFlavor, bufferOperand,
+      scopeBorrow, hFill, hNe', mergeReport, currentAliases, namedOperand]
+  have h5 : checkContainerFunction sampleBytesOwnerAdts sampleBytesFillPlan
+      [mkSampleBytesFillFn (.applyDir fn
+        [.cellGet (.var "buf"), .lit (.int 0), .lit (.int 42), .lit (.int 4), .lit (.int 0)])]
+      (mkSampleBytesFillFn (.applyDir fn
+        [.cellGet (.var "buf"), .lit (.int 0), .lit (.int 42), .lit (.int 4), .lit (.int 0)])) = false := by
+    simp [checkContainerFunction, containerFunctionReports, sampleBytesOwnerAdts,
+      sampleBytesFillPlan, mkSampleBytesFillFn, borrowOwner, recordFields, cellType, flavor,
+      localBindings, localListBindings, localArmBindings, patBoundNames, capturedNames,
+      noDupIdents, ownershipWeight, ownershipArmWeight, ownershipListWeight, rootBufferNames,
+      checkOwnedExpr, inferOwnedExpr, ownerNamed, ownerProjection, checkOwnedArgs,
+      asVar?, operandEpoch, ownedRead, particularBufferUse, trackedFlavor, bufferOperand,
+      scopeBorrow, hFill, hNe', mergeReport, currentAliases, namedOperand]
+  have hPos : checkContainerFunction sampleBytesOwnerAdts sampleBytesFillPlan
+      [mkSampleBytesFillFn (.applyDir fn
+        [.lit (.int 0), .cellGet (.var "buf"), .lit (.int 42), .lit (.int 4)])]
+      (mkSampleBytesFillFn (.applyDir fn
+        [.lit (.int 0), .cellGet (.var "buf"), .lit (.int 42), .lit (.int 4)])) = false := by
+    simp [checkContainerFunction, containerFunctionReports, sampleBytesOwnerAdts,
+      sampleBytesFillPlan, mkSampleBytesFillFn, borrowOwner, recordFields, cellType, flavor,
+      localBindings, localListBindings, localArmBindings, patBoundNames, capturedNames,
+      noDupIdents, ownershipWeight, ownershipArmWeight, ownershipListWeight, rootBufferNames,
+      checkOwnedExpr, inferOwnedExpr, ownerNamed, ownerProjection, checkOwnedArgs,
+      asVar?, operandEpoch, ownedRead, particularBufferUse, trackedFlavor, bufferOperand,
+      scopeBorrow, hFill, hNe', mergeReport, currentAliases, namedOperand]
+  have hRawCheck : checkContainerFunction sampleBytesOwnerAdts sampleBytesFillPlan
+      [mkSampleBytesFillFn (.applyDir rawFn
+        [.cellGet (.var "buf"), .lit (.int 0), .lit (.int 42), .lit (.int 4)])]
+      (mkSampleBytesFillFn (.applyDir rawFn
+        [.cellGet (.var "buf"), .lit (.int 0), .lit (.int 42), .lit (.int 4)])) = false := by
+    simp [checkContainerFunction, containerFunctionReports, sampleBytesOwnerAdts,
+      sampleBytesFillPlan, mkSampleBytesFillFn, borrowOwner, recordFields, cellType, flavor,
+      localBindings, localListBindings, localArmBindings, patBoundNames, capturedNames,
+      noDupIdents, ownershipWeight, ownershipArmWeight, ownershipListWeight, rootBufferNames,
+      checkOwnedExpr, inferOwnedExpr, ownerNamed, ownerProjection, checkOwnedArgs,
+      asVar?, operandEpoch, ownedRead, particularBufferUse, trackedFlavor, bufferOperand,
+      hRaw, hRawNe', mergeReport, currentAliases, namedOperand]
+  exact ⟨h3, checkContainerPlans_single_err _ rfl h3,
+    h5, checkContainerPlans_single_err _ rfl h5,
+    hPos, checkContainerPlans_single_err _ rfl hPos,
+    hRawCheck, checkContainerPlans_single_err _ rfl hRawCheck⟩
 
 private theorem checkOwnedExpr_checksFlow {fuel input static epoch tail expression report}
     (checked : checkOwnedExpr fuel input static epoch tail expression = some report) :
