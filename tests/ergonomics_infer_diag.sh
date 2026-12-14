@@ -903,4 +903,173 @@ EOF
 "$ABS_SIDRA" build --no-project --no-cache --src-root "$GLOB_INST_DIR" --runtime "$ABS_RT" "$GLOB_INST_DIR/disambig_op.sdr" -o "$TMP_DIR/disambig_op$EXE_EXT"
 assert_eq "glob_operator_disambig_hint_valid" "5" "$("$TMP_DIR/disambig_op$EXE_EXT")"
 
+# =========================================================================
+# 8. Round 2 Regression Guards (P0 Soundness, P1 Then-Branch Linear Parse,
+#    P1 Project Static Archive, P2 Op-Section in `if`)
+# =========================================================================
+
+# 8a. Blocker A (P0): captured outer variable field must NEVER be over-generalized
+cat > "$TMP_DIR/capture_overgen_1.sdr" << 'EOF'
+data Box a { cargo: a }
+def bad(x) = {
+    let get = () -> x.cargo;
+    let a: Int = get();
+    let b: String = get();
+    (a, b)
+}
+def main(): Void = { let _ = bad(Box { cargo: 5 }); () }
+EOF
+assert_diag "capture_overgen_same_body" "$TMP_DIR/capture_overgen_1.sdr" \
+    "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
+
+cat > "$TMP_DIR/capture_overgen_2.sdr" << 'EOF'
+data Box a { cargo: a }
+def bad(x) = {
+    let get = () -> x.cargo;
+    let a: Int = get();
+    a
+}
+def main(): Void = { let _ = bad(Box { cargo: "s" }); () }
+EOF
+assert_diag "capture_overgen_caller_mismatch" "$TMP_DIR/capture_overgen_2.sdr" \
+    "error[type]:" \
+    "has type \`String\`, expected \`Int\`"
+
+cat > "$TMP_DIR/capture_mixed_poly.sdr" << 'EOF'
+use std.str.intToStr
+data Box a { cargo: a }
+def mixedCapture(x) = {
+    let g = y -> (x.cargo, y.cargo);
+    let p1: (Int, Int) = g(Box { cargo: 10 });
+    let p2: (Int, String) = g(Box { cargo: "ok" });
+    let (a1, b1) = p1;
+    let (a2, b2) = p2;
+    intToStr(a1 + a2 + b1) + ":" + b2
+}
+def main(): Void = printLn(mixedCapture(Box { cargo: 5 }))
+EOF
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/capture_mixed_poly.sdr" -o "$TMP_DIR/capture_mixed_poly$EXE_EXT"
+assert_eq "capture_mixed_poly_param" "20:ok" "$("$TMP_DIR/capture_mixed_poly$EXE_EXT")"
+
+# 8b. Blocker B (P1): O(N) linear parsing for deeply nested parenthesized/unary then-branches
+python3 - "$TMP_DIR" "$ABS_SIDRA" << 'PYEOF'
+import pathlib, subprocess, sys, time
+tmp = pathlib.Path(sys.argv[1])
+sidra = sys.argv[2]
+for name, tmpl in [
+    ("nested_paren_then22", "if (true) ({e}) else 0"),
+    ("nested_minus_then22", "if (true) -({e}) else 0"),
+]:
+    e = "1"
+    for _ in range(22):
+        e = tmpl.format(e=e)
+    fn = tmp / f"{name}.sdr"
+    fn.write_text(f"def f(): Int = {e}\ndef main(): Void = ()\n")
+    t0 = time.monotonic()
+    p = subprocess.run([sidra, "check", "--no-project", "--no-cache", str(fn)],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5)
+    dt = time.monotonic() - t0
+    if p.returncode != 0 or dt > 1.5:
+        sys.stderr.write(f"FAIL [{name}]: rc={p.returncode} dt={dt:.3f}s out={p.stdout}\n")
+        sys.exit(1)
+    print(f"PASS [{name}]: 22-level nesting checked in {dt:.3f}s")
+PYEOF
+
+# 8c. Blocker D (P2): operator section, callee paren, lambda & negative boundary in `if`/`while`
+cat > "$TMP_DIR/if_opsection_edges.sdr" << 'EOF'
+use std.str.intToStr
+def runEdges(flag: Bool, x: Int, y: Int): String = {
+    let f = (a: Int) -> a == 3;
+    let r1 = if (f)(x) { 1 } else { 0 };
+    let r2 = if (==)(x, y) { 1 } else { 0 };
+    let fnPick = if (flag) (a: Int) -> a + 1 else (a: Int) -> a - 1;
+    let r3 = fnPick(10);
+    let r4 = if (flag) (==)(x, y) else false;
+    let r5: Int32 = if (flag) -2147483648 else 0;
+    let c = cell 0;
+    while (@c < 3) (c) <- @c + 1;
+    intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + (if r4 { "t" } else { "f" }) + "|" + intToStr(i32ToInt(r5)) + "|" + intToStr(@c)
+}
+def main(): Void = printLn(runEdges(true, 3, 3))
+EOF
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/if_opsection_edges.sdr" -o "$TMP_DIR/if_opsection_edges$EXE_EXT"
+assert_eq "if_opsection_edges" "1|1|11|t|-2147483648|3" "$("$TMP_DIR/if_opsection_edges$EXE_EXT")"
+
+# 8d. Blocker C (P1): project `--no-main lib.sdr -o lib.a` builds static archive & links with C host;
+#     project `owns_main = true` with C host still links executable when not outputting `.a`
+CLI_ARC_PROJ="$TMP_DIR/cli_proj_archive"
+mkdir -p "$CLI_ARC_PROJ/src"
+cat > "$CLI_ARC_PROJ/sidra.toml" << 'EOF'
+name = "cli_proj_archive"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$CLI_ARC_PROJ/src/helper.sdr" << 'EOF'
+pub def offset(): Int = 1
+EOF
+cat > "$CLI_ARC_PROJ/src/main.sdr" << 'EOF'
+def main(): Void = printLn("MAIN_BIN")
+EOF
+cat > "$CLI_ARC_PROJ/lib.sdr" << 'EOF'
+use helper.offset
+extern "entry_fn" def f(n: Int): Int = n + offset()
+EOF
+
+(cd "$CLI_ARC_PROJ" && "$ABS_SIDRA" build --no-main --no-cache --runtime "$ABS_RT" lib.sdr -o "$TMP_DIR/proj_lib.a")
+if [ ! -s "$TMP_DIR/proj_lib.a" ]; then
+    echo "FAIL [cli_proj_static_archive]: missing archive output" >&2
+    exit 1
+fi
+if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "Linux" ]; then
+    cat > "$TMP_DIR/arc_host.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern void __sidra_init(void);
+extern int64_t entry_fn(int64_t);
+int main(void) {
+    __sidra_init();
+    printf("ARC_OK=%lld\n", (long long)entry_fn(41));
+    return 0;
+}
+EOF
+    HOST_CC="${CC:-clang}"
+    if [ "$(uname -s)" = "Darwin" ]; then
+        MACOSX_DEPLOYMENT_TARGET=14.0 "$HOST_CC" -target arm64-apple-macosx14.0 "$TMP_DIR/arc_host.c" "$TMP_DIR/proj_lib.a" -lpthread -lm -o "$TMP_DIR/arc_host$EXE_EXT"
+    else
+        "$HOST_CC" "$TMP_DIR/arc_host.c" "$TMP_DIR/proj_lib.a" -lpthread -lm -ldl -o "$TMP_DIR/arc_host$EXE_EXT"
+    fi
+    assert_eq "cli_proj_static_archive_link" "ARC_OK=42" "$("$TMP_DIR/arc_host$EXE_EXT")"
+else
+    echo "PASS [cli_proj_static_archive]: created project static archive"
+fi
+
+# Verify owns_main = true with C host still builds a native executable (not misrouted to archive)
+CLI_OWN_PROJ="$TMP_DIR/cli_proj_owns_main"
+mkdir -p "$CLI_OWN_PROJ/src"
+cat > "$CLI_OWN_PROJ/sidra.toml" << 'EOF'
+name = "cli_proj_owns_main"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[target.native]
+owns_main = true
+c_sources = ["src/host_main.c"]
+EOF
+cat > "$CLI_OWN_PROJ/src/main.sdr" << 'EOF'
+extern "sidra_val" def val(): Int = 99
+EOF
+cat > "$CLI_OWN_PROJ/src/host_main.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern void __sidra_init(void);
+extern int64_t sidra_val(void);
+int main(void) {
+    __sidra_init();
+    printf("OWNS_MAIN=%lld\n", (long long)sidra_val());
+    return 0;
+}
+EOF
+(cd "$CLI_OWN_PROJ" && "$ABS_SIDRA" build --no-cache --runtime "$ABS_RT" -o "$TMP_DIR/owns_main_bin$EXE_EXT")
+assert_eq "cli_proj_owns_main_exe" "OWNS_MAIN=99" "$("$TMP_DIR/owns_main_bin$EXE_EXT")"
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"

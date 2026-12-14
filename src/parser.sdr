@@ -1344,48 +1344,258 @@ def continueExprFromLhs(s: SdrCursor, state: ParseState, lhs0: Form): SdrResult 
     parseInfixFromLhs(s, state, post, 1)
 }
 
-def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): SdrResult (Form, Bool) =
-    if (atTok(s, TkLParen)) {
-        let openSp = toAstSpan(bumpTok(s)?.span);
-        let (lhsAtom, isTuple) =
-            if (atTok(s, TkRParen)) {
-                let closeSp = toAstSpan(bumpTok(s)?.span);
-                (mkForm(unionSpan(openSp, closeSp), ExLit(LitUnit)), false)
-            } else {
-                let first: Form = withParseFlags(state, false, false, () -> parseExprCur(s, state))?;
+data ParenGroup {
+    PgUnit(Span),
+    PgOpSec(Form),
+    PgSingle(Form, Span),
+    PgMulti(List Form, Span),
+}
+
+def parenGroupToAtom(pg: ParenGroup): Form = match pg {
+    PgUnit(sp) -> mkForm(sp, ExLit(LitUnit)),
+    PgOpSec(f) -> f,
+    PgSingle(e, sp) -> Form { pos: sp, ty: e.ty, annot: e.annot, node: e.node },
+    PgMulti(es, sp) -> mkForm(sp, ExTuple(es)),
+}
+
+def parseParenGroupAfterLParen(s: SdrCursor, state: ParseState, openSp: Span): SdrResult ParenGroup =
+    if (atTok(s, TkRParen)) {
+        let closeSp = toAstSpan(bumpTok(s)?.span);
+        Ok(PgUnit(unionSpan(openSp, closeSp)))
+    } else {
+        let secOpt = opt(backtrack((sc) -> parseOpSectionAfterLParen(sc, openSp)))(s)?;
+        match secOpt {
+            Some(secForm) -> Ok(PgOpSec(secForm)),
+            None -> withParseFlags(state, false, false, () -> {
+                let first: Form = parseExprCur(s, state)?;
                 if (tryEatTok(s, TkComma)) {
-                    let (rest, rawClose) = withParseFlags(state, false, false, () ->
-                        sepEndByUntil((sc) -> parseExprCur(sc, state), skipTok(TkComma), tok(TkRParen))(s)
-                    )?;
+                    let (rest, rawClose) = sepEndByUntil((sc) -> parseExprCur(sc, state), skipTok(TkComma), tok(TkRParen))(s)?;
                     let closeSp = toAstSpan(rawClose);
-                    (mkForm(unionSpan(openSp, closeSp), ExTuple(Cons(first, rest))), true)
+                    Ok(PgMulti(Cons(first, rest), unionSpan(openSp, closeSp)))
                 } else {
                     let closeSp = toAstSpan(eatTok(s, TkRParen)?);
-                    (Form { pos: unionSpan(openSp, closeSp), ty: first.ty, annot: first.annot, node: first.node }, false)
+                    Ok(PgSingle(first, unionSpan(openSp, closeSp)))
                 }
-            };
-        if (!isTuple && !isUnambiguousCondContinuation(s) && !isAmbiguousCondContinuation(s)) {
-            Ok((lhsAtom, true))
+            }),
+        }
+    }
+
+data PostfixOp {
+    PfCall(List Form, Span),
+    PfField(String, Span),
+    PfTry(Span),
+}
+
+def collectPostfixOps(s: SdrCursor, state: ParseState): SdrResult (List PostfixOp) = {
+    let opsRev: Cell (List PostfixOp) = cell Nil;
+    let go = cell true;
+    while (@go) {
+        if (!hadNewline(s) && atTok(s, TkLParen)) {
+            let _ = eatTok(s, TkLParen)?;
+            commit(s);
+            let (args, rawClose) = withParseFlags(state, false, false, () ->
+                sepEndByUntil((sc) -> parseExprCur(sc, state), skipTok(TkComma), tok(TkRParen))(s)
+            )?;
+            opsRev <- Cons(PfCall(args, toAstSpan(rawClose)), @opsRev)
+        } else if (atTok(s, TkDot)) {
+            let _ = eatTok(s, TkDot)?;
+            commit(s);
+            let (fsp, fname) = parseIdentSpan(s)?;
+            opsRev <- Cons(PfField(fname, fsp), @opsRev)
+        } else if (atTok(s, TkQuestion)) {
+            let qsp = toAstSpan(bumpTok(s)?.span);
+            opsRev <- Cons(PfTry(qsp), @opsRev)
         } else {
-            let specContOpt = opt(backtrackWithState(state, (sc, st) -> {
-                let cond = withParseFlags(st, true, false, () -> continueExprFromLhs(sc, st, lhsAtom))?;
-                let okBoundary =
-                    if (kwName == "while") {
-                        atTok(sc, TkLBrace) || atTok(sc, TkIdent("invariant")) || atTok(sc, TkIdent("decreases"))
+            go <- false
+        }
+    };
+    Ok(listRev(@opsRev))
+}
+
+def applyPostfixOps(head0: Form, ops: List PostfixOp): Form =
+    foldl(ops, head0, (prev: Form, op: PostfixOp) -> match op {
+        PfCall(args, closeSp) -> mkForm(unionSpan(prev.pos, closeSp), ExApply(prev, args)),
+        PfField(fname, fsp) -> mkForm(unionSpan(prev.pos, fsp), ExField(prev, fname)),
+        PfTry(qsp) -> mkForm(unionSpan(prev.pos, qsp), ExTry(prev)),
+    })
+
+def collectInfixTail(s: SdrCursor, state: ParseState): SdrResult (List ((String, Span), Form)) = {
+    let pairsRev: Cell (List ((String, Span), Form)) = cell Nil;
+    let go = cell true;
+    while (@go) {
+        match peekSidraInfixInfo(s) {
+            Some(info) -> {
+                let _ = bumpTok(s)?;
+                let rhs = parseUnaryExpr(s, state)?;
+                pairsRev <- Cons((info.op, rhs), @pairsRev)
+            },
+            None -> go <- false,
+        }
+    };
+    Ok(listRev(@pairsRev))
+}
+
+def foldInfixPairsMin(state: ParseState, lhs0: Form, rem: Cell (List ((String, Span), Form)), minPrec: Int): Form = {
+    let lhs = cell lhs0;
+    let go = cell true;
+    while (@go) {
+        match @rem {
+            Cons((opInfo, rhs0), rest) -> {
+                let (op, _) = opInfo;
+                let prec = infixPrecedence(op);
+                if (prec >= minPrec) {
+                    rem <- rest;
+                    let nextMin = if (isRightAssocOp(op)) prec else prec + 1;
+                    let rhs = foldInfixPairsMin(state, rhs0, rem, nextMin);
+                    lhs <- combineSidraInfix(state, @lhs, opInfo, rhs)
+                } else {
+                    go <- false
+                }
+            },
+            Nil -> go <- false,
+        }
+    };
+    @lhs
+}
+
+def foldInfixPairs(state: ParseState, lhs0: Form, pairs: List ((String, Span), Form)): Form =
+    foldInfixPairsMin(state, lhs0, cell pairs, 1)
+
+def maybeFinishAssign(s: SdrCursor, state: ParseState, lhs: Form): SdrResult Form = match peekTok(s) {
+    Some(e) -> match e.kind {
+        TkSym(sym) if (sym == "<-") -> {
+            let opSp = toAstSpan(bumpTok(s)?.span);
+            commit(s);
+            let rhs = parseExprCur(s, state)?;
+            Ok(mkForm(unionSpan(lhs.pos, rhs.pos), ExApply(mkForm(opSp, ExVar("$gs$cellSet")), [lhs, rhs])))
+        },
+        _ -> Ok(lhs),
+    },
+    None -> Ok(lhs),
+}
+
+def isCondBlockBoundary(s: SdrCursor, kwName: String): Bool =
+    if (kwName == "while") {
+        atTok(s, TkLBrace) || atTok(s, TkIdent("invariant")) || atTok(s, TkIdent("decreases"))
+    } else {
+        atTok(s, TkLBrace)
+    }
+
+data CondParseRes {
+    CpUnparen(Form),
+    CpParen(Form),
+    CpParenWithThen(Form, Form),
+}
+
+def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): SdrResult CondParseRes =
+    if (atTok(s, TkLParen)) {
+        let openSp = toAstSpan(bumpTok(s)?.span);
+        let pg = parseParenGroupAfterLParen(s, state, openSp)?;
+        let lhsAtom = parenGroupToAtom(pg);
+        let isOpSec = match pg { PgOpSec(_) -> true, _ -> false };
+        if (isOpSec || isUnambiguousCondContinuation(s)) {
+            let cond = withParseFlags(state, true, false, () -> continueExprFromLhs(s, state, lhsAtom))?;
+            Ok(CpUnparen(cond))
+        } else if (!isAmbiguousCondContinuation(s)) {
+            Ok(CpParen(lhsAtom))
+        } else if (atTok(s, TkLParen)) {
+            let lamHdrOpt =
+                if (@state.forbidTopArrow) None
+                else opt(backtrackWithState(state, parseLambdaHeader))(s)?;
+            match lamHdrOpt {
+                Some((lamOpenSp, rawPs, retOpt)) -> {
+                    commit(s);
+                    let (ps, patBinds) = materializeFnParams(state, rawPs, true);
+                    let rawBody: Form = parseExprCur(s, state)?;
+                    let body = wrapFormWithParamPats(patBinds, rawBody);
+                    Ok(CpParenWithThen(lhsAtom, mkForm(unionSpan(lamOpenSp, rawBody.pos), ExAbs(ps, retOpt, body))))
+                },
+                None -> {
+                    let grpOpenSp = toAstSpan(bumpTok(s)?.span);
+                    let pg2 = parseParenGroupAfterLParen(s, state, grpOpenSp)?;
+                    match pg2 {
+                        PgOpSec(secForm) -> {
+                            let thenLhs = continueExprFromLhs(s, state, secForm)?;
+                            let thenE = maybeFinishAssign(s, state, thenLhs)?;
+                            Ok(CpParenWithThen(lhsAtom, thenE))
+                        },
+                        _ -> {
+                            let (args2, grpSp2) = match pg2 {
+                                PgUnit(sp2) -> (Nil, sp2),
+                                PgSingle(e, sp2) -> ([e], sp2),
+                                PgMulti(es, sp2) -> (es, sp2),
+                                PgOpSec(f) -> ([f], f.pos),
+                            };
+                            let condHead0 = mkForm(unionSpan(lhsAtom.pos, grpSp2), ExApply(lhsAtom, args2));
+                            let thenHead0 = parenGroupToAtom(pg2);
+                            let pfs = withParseFlags(state, true, false, () -> collectPostfixOps(s, state))?;
+                            let condHead = applyPostfixOps(condHead0, pfs);
+                            let thenHead = applyPostfixOps(thenHead0, pfs);
+                            let tail = withParseFlags(state, true, false, () -> collectInfixTail(s, state))?;
+                            if (isCondBlockBoundary(s, kwName)) {
+                                Ok(CpUnparen(foldInfixPairs(state, condHead, tail)))
+                            } else {
+                                let thenLhs = foldInfixPairs(state, thenHead, tail);
+                                let thenE = maybeFinishAssign(s, state, thenLhs)?;
+                                Ok(CpParenWithThen(lhsAtom, thenE))
+                            }
+                        },
+                    }
+                },
+            }
+        } else {
+            // Ambiguous same-line `-` or `@`: parse operand + infix tail once and decide at block boundary.
+            let opTok = bumpTok(s)?;
+            let op = match opTok.kind { TkSym(sym) -> sym, _ -> "" };
+            let opSp = toAstSpan(opTok.span);
+            let adjNumOpt =
+                if (op == "-") match peekTok(s) {
+                    Some(ne) if (!ne.hadNewline && ne.span.start == opTok.span.start + 1) -> {
+                        let neSp = toAstSpan(ne.span);
+                        let fullSp = unionSpan(opSp, neSp);
+                        match (parseNumTokLit(s, ne.kind, true, fullSp), parseNumTokLit(s, ne.kind, false, neSp)) {
+                            (Some(negRes), Some(posRes)) -> Some((neSp, fullSp, negRes, posRes)),
+                            _ -> None,
+                        }
+                    },
+                    _ -> None,
+                } else None;
+            match adjNumOpt {
+                Some((neSp, fullSp, negRes, posRes)) -> {
+                    let _ = bumpTok(s)?;
+                    let pfs = withParseFlags(state, true, false, () -> collectPostfixOps(s, state))?;
+                    let tail = withParseFlags(state, true, false, () -> collectInfixTail(s, state))?;
+                    if (isCondBlockBoundary(s, kwName)) {
+                        let posLit = posRes?;
+                        let posU = applyPostfixOps(mkForm(neSp, ExLit(posLit)), pfs);
+                        Ok(CpUnparen(foldInfixPairs(state, lhsAtom, Cons(((op, opSp), posU), tail))))
                     } else {
-                        atTok(sc, TkLBrace)
-                    };
-                if (okBoundary) Ok(cond)
-                else fail("block after unparenthesized condition")(sc)
-            }))(s)?;
-            match specContOpt {
-                Some(cond) -> Ok((cond, false)),
-                None -> Ok((lhsAtom, true)),
+                        let negLit = negRes?;
+                        let negU = applyPostfixOps(mkForm(fullSp, ExLit(negLit)), pfs);
+                        let thenLhs = foldInfixPairs(state, negU, tail);
+                        let thenE = maybeFinishAssign(s, state, thenLhs)?;
+                        Ok(CpParenWithThen(lhsAtom, thenE))
+                    }
+                },
+                None -> {
+                    let u1 = withParseFlags(state, true, false, () -> parseUnaryExpr(s, state))?;
+                    let tail = withParseFlags(state, true, false, () -> collectInfixTail(s, state))?;
+                    if (isCondBlockBoundary(s, kwName)) {
+                        Ok(CpUnparen(foldInfixPairs(state, lhsAtom, Cons(((op, opSp), u1), tail))))
+                    } else {
+                        let unHead =
+                            if (op == "-") mkForm(unionSpan(opSp, u1.pos), ExUn(UnNeg, u1))
+                            else mkForm(unionSpan(opSp, u1.pos), ExApply(mkForm(opSp, ExVar("$gs$cellGet")), [u1]));
+                        let thenLhs = foldInfixPairs(state, unHead, tail);
+                        let thenE = maybeFinishAssign(s, state, thenLhs)?;
+                        Ok(CpParenWithThen(lhsAtom, thenE))
+                    }
+                },
             }
         }
     } else {
         let cond = withParseFlags(state, true, false, () -> parseExprCur(s, state))?;
-        Ok((cond, false))
+        Ok(CpUnparen(cond))
     }
 
 def buildQuantifierForm(kwSp: Span, qPrim: String, ps: List VarDecl, body: Form): Form = {
@@ -1436,22 +1646,27 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
             TkIf -> {
                 let _ = bumpTok(s)?;
                 commit(s);
-                let (cond, wasParen) = parseCondParenOrUnparen(s, state, "if")?;
-                let thenE =
-                    if (wasParen) parseExprCur(s, state)?
-                    else if (atTok(s, TkLBrace)) parseBlockExpr(s, state)?
-                    else {
-                        let gotDesc = match peekTok(s) {
-                            Some(nt) -> describeGsTok(nt.kind),
-                            None -> "end of file",
-                        };
-                        failSpanMsgHint(
-                            s,
-                            curAstSpan(s),
-                            "expected '{' after `if` condition, found " + gotDesc,
-                            "conditions require parentheses unless the body is a `{ ... }` block, e.g. `if (cond) expr` or `if cond { ... }`"
-                        )?
-                    };
+                let (cond, thenE) = match parseCondParenOrUnparen(s, state, "if")? {
+                    CpParenWithThen(c, te) -> (c, te),
+                    CpParen(c) -> (c, parseExprCur(s, state)?),
+                    CpUnparen(c) -> {
+                        let te =
+                            if (atTok(s, TkLBrace)) parseBlockExpr(s, state)?
+                            else {
+                                let gotDesc = match peekTok(s) {
+                                    Some(nt) -> describeGsTok(nt.kind),
+                                    None -> "end of file",
+                                };
+                                failSpanMsgHint(
+                                    s,
+                                    curAstSpan(s),
+                                    "expected '{' after `if` condition, found " + gotDesc,
+                                    "conditions require parentheses unless the body is a `{ ... }` block, e.g. `if (cond) expr` or `if cond { ... }`"
+                                )?
+                            };
+                        (c, te)
+                    },
+                };
                 if (tryEatTok(s, TkElse)) {
                     let elseE: Form = parseExprCur(s, state)?;
                     Ok(mkForm(unionSpan(tSp, elseE.pos), ExIf(cond, thenE, elseE)))
@@ -1462,23 +1677,31 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
             TkWhile -> {
                 let _ = bumpTok(s)?;
                 commit(s);
-                let (cond, wasParen) = parseCondParenOrUnparen(s, state, "while")?;
-                let (invs, decs) = parseWhileSpecsLoop(s, state, Nil, Nil)?;
-                let rawBody: Form =
-                    if (wasParen) parseExprCur(s, state)?
-                    else if (atTok(s, TkLBrace)) parseBlockExpr(s, state)?
-                    else {
-                        let gotDesc = match peekTok(s) {
-                            Some(nt) -> describeGsTok(nt.kind),
-                            None -> "end of file",
-                        };
-                        failSpanMsgHint(
-                            s,
-                            curAstSpan(s),
-                            "expected '{' after `while` condition, found " + gotDesc,
-                            "conditions require parentheses unless the body is a `{ ... }` block, e.g. `while (cond) { ... }` or `while cond { ... }`"
-                        )?
-                    };
+                let (cond, invs, decs, rawBody) = match parseCondParenOrUnparen(s, state, "while")? {
+                    CpParenWithThen(c, rb) -> (c, Nil, Nil, rb),
+                    CpParen(c) -> {
+                        let (is0, ds0) = parseWhileSpecsLoop(s, state, Nil, Nil)?;
+                        (c, is0, ds0, parseExprCur(s, state)?)
+                    },
+                    CpUnparen(c) -> {
+                        let (is0, ds0) = parseWhileSpecsLoop(s, state, Nil, Nil)?;
+                        let rb =
+                            if (atTok(s, TkLBrace)) parseBlockExpr(s, state)?
+                            else {
+                                let gotDesc = match peekTok(s) {
+                                    Some(nt) -> describeGsTok(nt.kind),
+                                    None -> "end of file",
+                                };
+                                failSpanMsgHint(
+                                    s,
+                                    curAstSpan(s),
+                                    "expected '{' after `while` condition, found " + gotDesc,
+                                    "conditions require parentheses unless the body is a `{ ... }` block, e.g. `while (cond) { ... }` or `while cond { ... }`"
+                                )?
+                            };
+                        (c, is0, ds0, rb)
+                    },
+                };
                 let body = match (invs, decs) {
                     (Nil, Nil) -> rawBody,
                     _ -> mkForm(rawBody.pos, ExLoopContract(invs, decs, rawBody)),
@@ -1573,26 +1796,8 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
                     None -> {
                         let openSp = toAstSpan(bumpTok(s)?.span);
                         commit(s);
-                        if (atTok(s, TkRParen)) {
-                            let closeSp = toAstSpan(bumpTok(s)?.span);
-                            Ok(mkForm(unionSpan(openSp, closeSp), ExLit(LitUnit)))
-                        } else {
-                            let secOpt = opt(backtrack((sc) -> parseOpSectionAfterLParen(sc, openSp)))(s)?;
-                            match secOpt {
-                                Some(secForm) -> Ok(secForm),
-                                None -> withParseFlags(state, false, false, () -> {
-                                    let first: Form = parseExprCur(s, state)?;
-                                    if (tryEatTok(s, TkComma)) {
-                                        let (rest, rawClose) = sepEndByUntil((sc) -> parseExprCur(sc, state), skipTok(TkComma), tok(TkRParen))(s)?;
-                                        let closeSp = toAstSpan(rawClose);
-                                        Ok(mkForm(unionSpan(openSp, closeSp), ExTuple(Cons(first, rest))))
-                                    } else {
-                                        let closeSp = toAstSpan(eatTok(s, TkRParen)?);
-                                        Ok(Form { pos: unionSpan(openSp, closeSp), ty: first.ty, annot: first.annot, node: first.node })
-                                    }
-                                }),
-                            }
-                        }
+                        let pg = parseParenGroupAfterLParen(s, state, openSp)?;
+                        Ok(parenGroupToAtom(pg))
                     },
                 }
             },
