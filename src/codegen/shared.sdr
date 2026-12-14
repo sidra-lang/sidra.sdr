@@ -4,19 +4,19 @@
 
 use std.control.{Foldable, Lookup, forEach, lookup}
 use std.option.{Option, Some, None}
-use std.list.{listRev, listMap}
+use std.list.{listRev, listMap, listFilter, listAppend}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{strStartsWith, strIndexOfByte, intToStr}
 use diag.{hexDigitUpperByte}
-use ast.{Type, TyVoid, TyVar, TyCon, TyComp, ScmMono, LitUnit, emptySpan, parseCArrayLen}
+use ast.{Type, TyVoid, TyVar, TyCon, TyComp, ScmMono, LitUnit, VarDecl, listContainsStr, patBoundNames, emptySpan, parseCArrayLen, eachChild}
 use infer.{VariantInfo, AdtInfo, applyExplicitSubst}
 use core.{
-    TaggedTerm, CoreArm,
+    TaggedTerm, CoreArm, GlobalValDef,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
     TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
-    CoreProgram, extractTypeArgs
+    CoreProgram, extractTypeArgs, coreTermMayHaveSideEffectsWithMemo
 }
 
 // ============================================================================
@@ -366,6 +366,115 @@ pub def collectExportPairs(prog: CoreProgram, cliExports: List String): List (St
         pushPair(fnName, expName)
     });
     listRev(@accRev)
+}
+
+/// Reachability DCE shared by WasmGC and JS backends.
+/// Roots: `main`, explicit exports (`coreCExports` + CLI/TOML exports), `extern init` ctors,
+/// and any global whose initializer may have side effects. Pure dead globals are pruned.
+pub def collectReachableCore(prog: CoreProgram, exports: List String): (List GlobalValDef, List String) = {
+    let globMap: Map String GlobalValDef = mapNew();
+    forEach(prog.coreGlobals, (gv: GlobalValDef) -> mapInsert(globMap, gv.gvName, gv));
+
+    let fnSeen: Map String Bool = mapNew();
+    let globSeen: Map String Bool = mapNew();
+    let fnWork: Cell (List String) = cell Nil;
+    let globWork: Cell (List String) = cell Nil;
+
+    let markFn = (fnm: String) ->
+        if (mapContains(prog.coreFns, fnm) && !mapContains(fnSeen, fnm)) {
+            mapInsert(fnSeen, fnm, true);
+            fnWork <- Cons(fnm, @fnWork)
+        };
+    let markGlob = (gnm: String) ->
+        if (mapContains(globMap, gnm) && !mapContains(globSeen, gnm)) {
+            mapInsert(globSeen, gnm, true);
+            globWork <- Cons(gnm, @globWork)
+        };
+
+    let scanTermWithBound = (tm: TaggedTerm, initBound: List String) -> {
+        let rec = (t: TaggedTerm, bound: List String) -> match t.tnode {
+            TmVar(nm) ->
+                if (!listContainsStr(bound, nm)) {
+                    if (mapContains(globMap, nm)) markGlob(nm)
+                    else markFn(nm)
+                },
+            TmGlobalVar(gnm) ->
+                if (mapContains(globMap, gnm)) markGlob(gnm)
+                else markFn(gnm),
+            TmApplyDir(vd, args) -> {
+                markFn(vd.vname);
+                forEach(args, a -> rec(a, bound))
+            },
+            TmLet(vd, val, body) -> {
+                rec(val, bound);
+                rec(body, Cons(vd.vname, bound))
+            },
+            TmMakeCls(vd, cls, body) -> {
+                markFn(cls.clsEntry);
+                forEach(cls.clsFvs, fv ->
+                    if (!listContainsStr(bound, fv)) {
+                        if (mapContains(globMap, fv)) markGlob(fv)
+                        else markFn(fv)
+                    }
+                );
+                rec(body, Cons(vd.vname, bound))
+            },
+            TmMatch(scrut, arms) -> {
+                rec(scrut, bound);
+                forEach(arms, (arm: CoreArm) -> {
+                    let ab = patBoundNames(arm.caPat, bound);
+                    match arm.caGuard {
+                        Some(g) -> rec(g, ab),
+                        None -> (),
+                    };
+                    rec(arm.caBody, ab)
+                })
+            },
+            _ -> eachChild(t, c -> rec(c, bound)),
+        };
+        rec(tm, initBound)
+    };
+
+    markFn("main");
+    forEach(collectExportPairs(prog, exports), ((fnName, _)) -> markFn(fnName));
+    forEach(prog.coreCtors, ((fnName, _)) -> markFn(fnName));
+    let purityMemo: Map String Bool = mapNew();
+    forEach(prog.coreGlobals, (gv: GlobalValDef) -> {
+        if (coreTermMayHaveSideEffectsWithMemo(gv.gvInit, prog.coreFns, prog.coreExterns, purityMemo)) markGlob(gv.gvName)
+    });
+
+    let keepGoing = cell true;
+    while (@keepGoing) {
+        match @fnWork {
+            Cons(fnm, rest) -> {
+                fnWork <- rest;
+                match mapGet(prog.coreFns, fnm) {
+                    Some(fd) -> {
+                        let initBound = listAppend(
+                            listMap(fd.fnParams, (p: VarDecl) -> p.vname),
+                            listMap(fd.fnFvs, (fv: VarDecl) -> fv.vname)
+                        );
+                        scanTermWithBound(fd.fnBody, initBound)
+                    },
+                    None -> (),
+                }
+            },
+            Nil -> match @globWork {
+                Cons(gnm, rest) -> {
+                    globWork <- rest;
+                    match mapGet(globMap, gnm) {
+                        Some(gv) -> scanTermWithBound(gv.gvInit, Nil),
+                        None -> (),
+                    }
+                },
+                Nil -> keepGoing <- false,
+            },
+        }
+    };
+
+    let reachGlobs = listFilter(prog.coreGlobals, (gv: GlobalValDef) -> mapContains(globSeen, gv.gvName));
+    let reachFnNames = listFilter(prog.coreFnNames, fnm -> mapContains(fnSeen, fnm));
+    (reachGlobs, reachFnNames)
 }
 
 pub def jsStringLit(s: String): String = {

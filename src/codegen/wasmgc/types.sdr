@@ -6,13 +6,13 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushStr, bytesPushByte, bytesPushBytes}
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushStr, bytesPushByte, bytesPushBytes, bytesPushSlice, bytesToString}
 use std.str.{intToStr, strJoin, strStartsWith}
-use ast.{Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, VarDecl, patBoundNames, listContainsStr, schemeBody, Span, Plate, eachChild}
-use diag.{formatSpanDiag, diagGetFile}
+use ast.{Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, VarDecl, schemeBody, Span, Plate, eachChild}
+use diag.{formatSpanDiag}
 use infer.{VariantInfo, buildPairMap}
-use core.{TaggedTerm, CoreArm, TmVar, TmGlobalVar, TmApplyDir, TmLet, TmMakeCls, TmMatch, ExternDef, GlobalValDef, CoreProgram, extractTypeArgs}
-use codegen.shared.{isVoidTy, tyConName, substTypeList, parseSimdShape, collectExportPairs}
+use core.{TaggedTerm, TmApplyDir, ExternDef, GlobalValDef, CoreProgram, extractTypeArgs}
+use codegen.shared.{isVoidTy, tyConName, substTypeList, parseSimdShape, collectExportPairs, collectReachableCore}
 
 pub def uleb32Next(cur: Int): Int
     ensures r -> r == (cur >>> 7)
@@ -349,9 +349,16 @@ pub data WgcImport {
     WgcImport { impMod: String, impName: String, impTypeIdx: Int },
 }
 
+pub data WgcFnReloc {
+    wfrOff: Int,
+    wfrLen: Int,
+    wfrFidx: Int,
+}
+
 pub data WgcDefinedFn {
     dfTypeIdx: Int,
     dfBody: Cell Bytes,
+    dfRelocs: Cell (Vec WgcFnReloc),
 }
 
 pub data WgcGlobal {
@@ -670,17 +677,41 @@ pub def registerRefFunc(wm: WgcModule, fidx: Int): Void = {
     }
 }
 
+def gWgcRelocStack: Cell (List (Vec WgcFnReloc)) = cell Nil
+
+pub def beginWgcFnRelocs(): Void = {
+    gWgcRelocStack <- Cons(vecNew(), @gWgcRelocStack)
+}
+
+pub def endWgcFnRelocs(): Vec WgcFnReloc = match @gWgcRelocStack {
+    Cons(r, rest) -> { gWgcRelocStack <- rest; r },
+    Nil -> vecNew(),
+}
+
+def recordWgcFnReloc(off: Int, len: Int, fnIdx: Int): Void = match @gWgcRelocStack {
+    Cons(r, _) -> vecPush(r, WgcFnReloc { wfrOff: off, wfrLen: len, wfrFidx: fnIdx }),
+    Nil -> (),
+}
+
 pub def allocDefinedFn(wm: WgcModule, typeIdx: Int): Int = {
     let fidx = @wm.wmNumImports + vecLen(wm.wmDefinedFns);
-    vecPush(wm.wmDefinedFns, WgcDefinedFn { dfTypeIdx: typeIdx, dfBody: cell (bytesNew()) });
+    vecPush(wm.wmDefinedFns, WgcDefinedFn { dfTypeIdx: typeIdx, dfBody: cell (bytesNew()), dfRelocs: cell (vecNew()) });
     fidx
 }
 
-pub def setDefinedFnBody(wm: WgcModule, fidx: Int, body: Bytes): Void = {
+pub def setDefinedFnBodyWithRelocs(wm: WgcModule, fidx: Int, hdrLen: Int, body: Bytes, relocs: Vec WgcFnReloc): Void = {
     let defIdx = fidx - @wm.wmNumImports;
-    let df = vecGetOr(wm.wmDefinedFns, defIdx, WgcDefinedFn { dfTypeIdx: 0, dfBody: cell (bytesNew()) });
-    df.dfBody <- body
+    let df = vecGetOr(wm.wmDefinedFns, defIdx, WgcDefinedFn { dfTypeIdx: 0, dfBody: cell (bytesNew()), dfRelocs: cell (vecNew()) });
+    df.dfBody <- body;
+    let shifted: Vec WgcFnReloc = vecNew();
+    forEach(relocs, (r: WgcFnReloc) ->
+        vecPush(shifted, WgcFnReloc { wfrOff: r.wfrOff + hdrLen, wfrLen: r.wfrLen, wfrFidx: r.wfrFidx })
+    );
+    df.dfRelocs <- shifted
 }
+
+pub def setDefinedFnBody(wm: WgcModule, fidx: Int, body: Bytes): Void =
+    setDefinedFnBodyWithRelocs(wm, fidx, 0, body, vecNew())
 
 pub def internStringLit(wm: WgcModule, s: String): (Int, Int) = match mapGet(wm.wmStrLitMap, s) {
     Some(pair) -> pair,
@@ -786,7 +817,24 @@ pub def emitHookArgs(hooks: WgcEmitHooks, fctx: WgcFnCtx, args: List TaggedTerm,
 pub def emitGet(c: Bytes, loc: Int): Void = { bytesPushByte(c, 0x20); emitUleb(c, loc) }
 pub def emitSet(c: Bytes, loc: Int): Void = { bytesPushByte(c, 0x21); emitUleb(c, loc) }
 pub def emitTee(c: Bytes, loc: Int): Void = { bytesPushByte(c, 0x22); emitUleb(c, loc) }
-pub def emitCall(c: Bytes, fnIdx: Int): Void = { bytesPushByte(c, 0x10); emitUleb(c, fnIdx) }
+pub def emitCall(c: Bytes, fnIdx: Int): Void = {
+    bytesPushByte(c, 0x10);
+    let off = bytesLen(c);
+    emitUleb(c, fnIdx);
+    recordWgcFnReloc(off, bytesLen(c) - off, fnIdx)
+}
+pub def emitReturnCall(c: Bytes, fnIdx: Int): Void = {
+    bytesPushByte(c, 0x12);
+    let off = bytesLen(c);
+    emitUleb(c, fnIdx);
+    recordWgcFnReloc(off, bytesLen(c) - off, fnIdx)
+}
+pub def emitRefFunc(c: Bytes, fnIdx: Int): Void = {
+    bytesPushByte(c, 0xD2);
+    let off = bytesLen(c);
+    emitUleb(c, fnIdx);
+    recordWgcFnReloc(off, bytesLen(c) - off, fnIdx)
+}
 pub def emitI32Const(c: Bytes, n: Int): Void = { bytesPushByte(c, 0x41); emitSleb(c, n) }
 pub def emitStructNew(c: Bytes, tyIdx: Int): Void = { bytesPushByte(c, 0xFB); bytesPushByte(c, 0x00); emitUleb(c, tyIdx) }
 pub def emitStructGet(c: Bytes, tyIdx: Int, fIdx: Int): Void = { bytesPushByte(c, 0xFB); bytesPushByte(c, 0x02); emitUleb(c, tyIdx); emitUleb(c, fIdx) }
@@ -947,107 +995,72 @@ pub def registerArrInterop(wm: WgcModule, tag: String, elemWt: WgcValType): Void
         vecPush(wm.wmArrInterop, (tag, elemWt))
     }
 
-pub def collectWgcReachable(prog: CoreProgram, exports: List String): (List GlobalValDef, List String) = {
-    let globMap: Map String GlobalValDef = mapNew();
-    forEach(prog.coreGlobals, (gv: GlobalValDef) -> mapInsert(globMap, gv.gvName, gv));
+pub def collectWgcReachable(prog: CoreProgram, exports: List String): (List GlobalValDef, List String) =
+    collectReachableCore(prog, exports)
 
-    let fnSeen: Map String Bool = mapNew();
-    let globSeen: Map String Bool = mapNew();
-    let fnWork: Cell (List String) = cell Nil;
-    let globWork: Cell (List String) = cell Nil;
-
-    let markFn = (fnm: String) ->
-        if (mapContains(prog.coreFns, fnm) && !mapContains(fnSeen, fnm)) {
-            mapInsert(fnSeen, fnm, true);
-            fnWork <- Cons(fnm, @fnWork)
-        };
-    let markGlob = (gnm: String) ->
-        if (mapContains(globMap, gnm) && !mapContains(globSeen, gnm)) {
-            mapInsert(globSeen, gnm, true);
-            globWork <- Cons(gnm, @globWork)
-        };
-
-    let scanTermWithBound = (tm: TaggedTerm, initBound: List String) -> {
-        let rec = (t: TaggedTerm, bound: List String) -> match t.tnode {
-            TmVar(nm) ->
-                if (!listContainsStr(bound, nm)) {
-                    if (mapContains(globMap, nm)) markGlob(nm)
-                    else markFn(nm)
-                },
-            TmGlobalVar(gnm) ->
-                if (mapContains(globMap, gnm)) markGlob(gnm)
-                else markFn(gnm),
-            TmApplyDir(vd, args) -> {
-                markFn(vd.vname);
-                forEach(args, a -> rec(a, bound))
-            },
-            TmLet(vd, val, body) -> {
-                rec(val, bound);
-                rec(body, Cons(vd.vname, bound))
-            },
-            TmMakeCls(vd, cls, body) -> {
-                markFn(cls.clsEntry);
-                rec(body, Cons(vd.vname, bound))
-            },
-            TmMatch(scrut, arms) -> {
-                rec(scrut, bound);
-                forEach(arms, (arm: CoreArm) -> {
-                    let ab = patBoundNames(arm.caPat, bound);
-                    match arm.caGuard {
-                        Some(g) -> rec(g, ab),
-                        None -> (),
-                    };
-                    rec(arm.caBody, ab)
-                })
-            },
-            _ -> eachChild(t, c -> rec(c, bound)),
-        };
-        rec(tm, initBound)
-    };
-
-    markFn("main");
-    forEach(collectExportPairs(prog, exports), ((fnName, _)) -> markFn(fnName));
-    forEach(prog.coreCtors, ((fnName, _)) -> markFn(fnName));
-    forEach(prog.coreGlobals, (gv: GlobalValDef) -> {
-        let isStdlibGlob = match diagGetFile(gv.gvSpan.fileId) {
-            Some(sf) -> sf.sfIsBuiltinStdlib,
-            None -> false,
-        };
-        if (!isStdlibGlob) markGlob(gv.gvName)
-    });
-
-    let keepGoing = cell true;
-    while (@keepGoing) {
-        match @fnWork {
-            Cons(fnm, rest) -> {
-                fnWork <- rest;
-                match mapGet(prog.coreFns, fnm) {
-                    Some(fd) -> {
-                        let initBound = listAppend(
-                            listMap(fd.fnParams, (p: VarDecl) -> p.vname),
-                            listMap(fd.fnFvs, (fv: VarDecl) -> fv.vname)
-                        );
-                        scanTermWithBound(fd.fnBody, initBound)
-                    },
-                    None -> (),
+pub def collectWgcUsedSidraImports(
+    prog: CoreProgram,
+    reachGlobs: List GlobalValDef,
+    reachFnNames: List String
+): Map String Bool = {
+    let used: Map String Bool = mapNew();
+    let mark = (nm: String) -> mapInsert(used, nm, true);
+    let scanTerm = (tm: TaggedTerm) -> {
+        eachChild(tm, c -> scanTerm(c));
+        match tm.tnode {
+            TmApplyDir(vd, _) -> {
+                let nm = vd.vname;
+                let handledExt =
+                    if (!strStartsWith(nm, "__sdr_") && !strStartsWith(nm, "$gs$")) {
+                        match mapGet(prog.coreExterns, nm) {
+                            Some(ext) -> {
+                                match wgcBuiltinRuntimeExtKind(ext) {
+                                    Some(kind) ->
+                                        if (kind == "strtod") mark("strtod")
+                                        else if (kind == "sdr_fmt_f64") mark("fmt_f64")
+                                        else if (kind == "sdr_sys_time_now_ms") mark("time_now_ms")
+                                        else if (kind == "sdr_sys_time_mono_ms") mark("time_mono_ms")
+                                        else if (kind == "sdr_sys_time_mono_ns") mark("time_mono_ns")
+                                        else if (kind == "sdr_sys_rand_seed") mark("rand_seed")
+                                        else if (kind == "sdr_sys_fd_write") mark("fd_write")
+                                        else mark("exit"),
+                                    None -> (),
+                                };
+                                true
+                            },
+                            None -> false,
+                        }
+                    } else false;
+                if (!handledExt && !mapContains(prog.coreFns, nm)) {
+                    if (nm == "printLn") mark("print_str")
+                    else if (nm == "$gs$contract_fail") mark("contract_fail")
+                    else if (nm == "panic" || nm == "foreignPtrNew") mark("panic")
+                    else if (nm == "putChar") mark("put_char")
+                    else if (nm == "putNumber") mark("put_i64")
+                    else if (nm == "putFloat" || nm == "putF32") mark("put_f64")
+                    else if (nm == "mathExp" || nm == "mathExpF32") mark("math_exp")
+                    else if (nm == "mathLog" || nm == "mathLogF32") mark("math_log")
+                    else if (nm == "mathSin" || nm == "mathSinF32") mark("math_sin")
+                    else if (nm == "mathCos" || nm == "mathCosF32") mark("math_cos")
+                    else if (nm == "__mathAcos" || nm == "__mathAcosF32") mark("math_acos")
+                    else if (nm == "mathTanh" || nm == "mathTanhF32") mark("math_tanh")
+                    else if (nm == "mathPow" || nm == "mathPowF32") mark("math_pow")
+                    else if (nm == "__mathAtan2" || nm == "__mathAtan2F32") mark("math_atan2")
+                    else if (nm == "__floatToStr") mark("fmt_f64")
+                    else if (nm == "__parseFloatRaw") mark("strtod")
+                    else if (nm == "__randSeed") mark("rand_seed")
+                    else if (nm == "__hostOs") mark("host_os")
                 }
             },
-            Nil -> match @globWork {
-                Cons(gnm, rest) -> {
-                    globWork <- rest;
-                    match mapGet(globMap, gnm) {
-                        Some(gv) -> scanTermWithBound(gv.gvInit, Nil),
-                        None -> (),
-                    }
-                },
-                Nil -> keepGoing <- false,
-            },
+            _ -> (),
         }
     };
-
-    let reachGlobs = listFilter(prog.coreGlobals, (gv: GlobalValDef) -> mapContains(globSeen, gv.gvName));
-    let reachFnNames = listFilter(prog.coreFnNames, fnm -> mapContains(fnSeen, fnm));
-    (reachGlobs, reachFnNames)
+    forEach(reachGlobs, (gv: GlobalValDef) -> scanTerm(gv.gvInit));
+    forEach(reachFnNames, fnm -> match mapGet(prog.coreFns, fnm) {
+        Some(fd) -> scanTerm(fd.fnBody),
+        None -> (),
+    });
+    used
 }
 
 pub def collectWgcUserHostExterns(

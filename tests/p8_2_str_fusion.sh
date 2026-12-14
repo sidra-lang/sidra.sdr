@@ -295,7 +295,7 @@ assert "@std.str.intToStr" not in bp_ir and "@std.str.i32ToStr" not in bp_ir and
 assert "@__sdr_fmt_i64_tail" in bp_ir and "std.bytes.bytesPushStr" in bp_ir and "bytesPushInt" not in bp_ir, f"hotBytesPush should directly call @__sdr_fmt_i64_tail + bytesPushStr:\n{bp_ir}"
 PYEOF
 
-"$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p82_core_o2$EXE_EXT" "$TMP_DIR/p82_core.sdr"
+"$ABS_SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p82_core_o2$EXE_EXT" "$TMP_DIR/p82_core.sdr"
 "$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O0 -o "$TMP_DIR/p82_core_o0$EXE_EXT" "$TMP_DIR/p82_core.sdr"
 OUT_O2="$("$TMP_DIR/p82_core_o2$EXE_EXT")"
 OUT_O0="$("$TMP_DIR/p82_core_o0$EXE_EXT")"
