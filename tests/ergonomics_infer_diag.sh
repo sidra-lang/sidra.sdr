@@ -1558,4 +1558,206 @@ def main(): Void = {
 EOF
 assert_fmt_invariant "r7_extended_edges" "$TMP_DIR/r7_extended_edges.sdr" "7|8|9|7|1|1|1|1"
 
+# =========================================================================
+# 14. Round 8 Regression Guards (Single-Pass Nested `ExAmbigCond` O(N),
+#     `?` Desugaring in `ExAmbigCond`/`ApfTry`, Forward Operator/Predicate
+#     Order Invariance, Adjacent Struct + Single-Ident Block, Hex Minus
+#     Symmetry, and O(N) Flat Shorthand Chain Lookahead)
+# =========================================================================
+
+cat > "$TMP_DIR/r8_try_suite.sdr" << 'EOF'
+data Tag : Eq { Ready, Done }
+data Box : Eq { value: Int }
+def hits: Cell Int = cell 0
+def step(n: Int): Option Int = { hits <- @hits + 1; if (n < 0) None else Some(n) }
+def stepPos(n: Int): Option Int = { hits <- @hits + 1; if (n <= 0) None else Some(n) }
+def stepTag(n: Int): Option Tag = if (n < 0) None else Some(Ready)
+def stepRes(n: Int): Result Int String = if (n < 0) Err("neg") else Ok(n)
+def (@@)(a: Int, b: Tag): Bool = match b { Ready -> a > 0, Done -> false }
+
+def fPlainTry(n: Int, t: Tag, value: Int): Option Int =
+    Some(if (n) - 1 == 0 && t == Ready { value } else step(n)?)
+
+def fTryLhs(n: Int, value: Int): Option Int =
+    Some(if (step(n)?) @@ Ready { value } else 0)
+
+def fTryElse(n: Int, value: Int): Option Int =
+    Some(if (n) @@ Ready { value } else step(n)?)
+
+def fTryLoop(cnt: Cell Int, tick: Void): Option Int = {
+    while (stepPos(@cnt)?) @@ Ready {
+        cnt <- @cnt - 1;
+        tick
+    };
+    Some(7)
+}
+
+def fTryResult(n: Int, value: Int): Result Int String =
+    Ok(if (stepRes(n)?) @@ Ready { value } else 0)
+
+def fTryCallPrimary(n: Int, value: Int): Option Int =
+    Some(if (stepTag)(n)? == Ready { value } else 0)
+
+def fTryCallAlt(flag: Bool, n: Int, x: Box, value: Int): Option Bool =
+    Some(if (flag) (step(n))? == 0 && x == Box { value } else false)
+
+def main(): Void = {
+    hits <- 0;
+    let ok1 = match fPlainTry(1, Ready, 7) { Some(7) -> @hits == 0, _ -> false };
+    let ok2 = match fPlainTry(-1, Done, 7) { None -> @hits == 1, _ -> false };
+    let ok3 = match fTryLhs(1, 7) { Some(7) -> true, _ -> false };
+    let ok4 = match fTryLhs(-1, 7) { None -> true, _ -> false };
+    let ok5 = match fTryElse(1, 7) { Some(7) -> true, _ -> false };
+    let ok6 = match fTryElse(-1, 7) { None -> true, _ -> false };
+    hits <- 0;
+    let c = cell 2;
+    let ok7 = match fTryLoop(c, ()) { None -> @hits == 3, _ -> false };
+    let ok8 = match fTryResult(1, 7) { Ok(7) -> true, _ -> false };
+    let ok9 = match fTryResult(-1, 7) { Err("neg") -> true, _ -> false };
+    let ok10 = match fTryCallPrimary(1, 7) { Some(7) -> true, _ -> false };
+    let ok11 = match fTryCallPrimary(-1, 7) { None -> true, _ -> false };
+    let ok12 = match fTryCallAlt(true, 0, Box { value: 1 }, 1) { Some(true) -> true, _ -> false };
+    let ok13 = match fTryCallAlt(true, -1, Box { value: 1 }, 1) { None -> true, _ -> false };
+    let ok14 = match fTryCallAlt(false, -1, Box { value: 1 }, 1) { Some(false) -> true, _ -> false };
+    printLn(if (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13 && ok14) "ok" else "bad")
+}
+EOF
+assert_fmt_invariant "r8_try_suite" "$TMP_DIR/r8_try_suite.sdr" "ok"
+
+cat > "$TMP_DIR/r8_adjacent_struct_block.sdr" << 'EOF'
+data Tag : Eq { Ready, Done }
+data Box : Eq { value: Tag }
+data IBox : Eq { value: Int }
+
+def fWhile(value: Tag, tick: Void): Void =
+    while Box { value }.value == Done { tick }
+
+def fIfNoElse(value: Tag, tick: Void): Void =
+    if Box { value }.value == Done { tick }
+
+def fDouble(flag: Bool, c: Cell Int, value: Int): Bool =
+    if (flag) -@c == 0 && IBox { value } == IBox { value } else false
+
+def main(): Void = {
+    fWhile(Ready, ());
+    fIfNoElse(Ready, ());
+    printLn(if (fDouble(true, cell 0, 1)) "ok" else "bad")
+}
+EOF
+assert_fmt_invariant "r8_adjacent_struct_block" "$TMP_DIR/r8_adjacent_struct_block.sdr" "ok"
+
+cat > "$TMP_DIR/r8_forward_order.sdr" << 'EOF'
+data Box : Eq { value: Int }
+
+def fLateOp(flag: Bool, c: Cell Int, x: Box, value: Int): Bool =
+    if (flag)
+        -@c == 0 && x == Box { value } else false
+
+def fLateBoolMismatch(flag: Bool, c: Cell Int, x: Box, value: Int): Bool =
+    if (flag)
+        ~@c == -1 && x == Box { value } else false
+
+def fLatePred(n: Int, x: Box, value: Int): Bool =
+    if (isOnExplicit()) -n == 0 && x == Box { value } else false
+
+def fLatePredUnann(n: Int, x: Box, value: Int): Bool =
+    if (isOnUnann()) -n == 0 && x == Box { value } else false
+
+def fLatePartialOp(flag: Bool, c: Cell Bool, x: Box, value: Int): Bool =
+    if (flag)
+        !@c == false && x == Box { value } else false
+
+def main(): Void = {
+    let b = Box { value: 1 };
+    let ok1 = fLateOp(true, cell 0, b, 1);
+    let ok2 = fLateBoolMismatch(true, cell 0, b, 1);
+    let ok3 = fLatePred(0, b, 1);
+    let ok4 = fLatePredUnann(0, b, 1);
+    let ok5 = fLatePartialOp(true, cell true, b, 1);
+    printLn(if (ok1 && ok2 && ok3 && ok4 && ok5) "ok" else "bad")
+}
+
+def (-@)(a: Int, b: Int): Bool = a == b
+def (~@)(a: Bool, b: String): Bool = a
+def isOnExplicit(): Bool = true
+def isOnUnann() = true
+def (!@)(a: Int, b: Int) = a == b
+EOF
+assert_fmt_invariant "r8_forward_order" "$TMP_DIR/r8_forward_order.sdr" "ok"
+
+cat > "$TMP_DIR/r8_hex_minus.sdr" << 'EOF'
+data Tag : Eq { Ready, Done }
+def test32(n: Int32, tag: Tag, value: Int): Int =
+    if (n)
+        - 0xffffffffi32 == 0i32 && tag == Ready { value } else 0
+def test32Tight(n: Int32, tag: Tag, value: Int): Int =
+    if (n)
+        -0xffffffffi32 == 0i32 && tag == Ready { value } else 0
+def test64(n: Int64, tag: Tag, value: Int): Int =
+    if (n)
+        - 0xffffffffffffffffi64 == 0i64 && tag == Ready { value } else 0
+def test64Tight(n: Int64, tag: Tag, value: Int): Int =
+    if (n)
+        -0xffffffffffffffffi64 == 0i64 && tag == Ready { value } else 0
+def main(): Void = {
+    let ok1 = test32(0xffffffffi32, Ready, 7) == 7;
+    let ok2 = test32Tight(0xffffffffi32, Ready, 7) == 7;
+    let ok3 = test64(0xffffffffffffffffi64, Ready, 7) == 7;
+    let ok4 = test64Tight(0xffffffffffffffffi64, Ready, 7) == 7;
+    printLn(if (ok1 && ok2 && ok3 && ok4) "ok" else "bad")
+}
+EOF
+assert_fmt_invariant "r8_hex_minus" "$TMP_DIR/r8_hex_minus.sdr" "ok"
+
+# Linear-time performance guards for Round 8 P1 (20-level nested ExAmbigCond:
+# AchOp non-Bool, AchOp Bool + `-`, AchCall) and Round 8 P2-5 (640-item flat
+# Box { value } == obj chain under both `check` and `fmt --stdout`).
+python3 - "$ABS_SIDRA" "$TMP_DIR" << 'PYEOF'
+import os, subprocess, sys, time
+sidra, tmp = sys.argv[1], sys.argv[2]
+env = dict(os.environ, SIDRA_JOBS="1")
+
+def guard(name, src, cmds, max_sec=2.0):
+    p = os.path.join(tmp, f"{name}.sdr")
+    with open(p, "w") as f:
+        f.write(src)
+    for tag, args in cmds:
+        t0 = time.monotonic()
+        r = subprocess.run([sidra, *args, p], env=env, capture_output=True, text=True, timeout=10)
+        dt = time.monotonic() - t0
+        if r.returncode != 0:
+            sys.stderr.write(f"FAIL [{name}_{tag}]: rc={r.returncode} {r.stderr}\n")
+            sys.exit(1)
+        if dt > max_sec:
+            sys.stderr.write(f"FAIL [{name}_{tag}]: took {dt:.3f}s (> {max_sec}s)\n")
+            sys.exit(1)
+        print(f"PASS [{name}_{tag}]: {dt:.3f}s")
+
+e = "b"
+for _ in range(20):
+    e = f"if ({e}) - 1 == 0 && 0 === Box {{ value }} else 1"
+guard("r8_perf_nested_op20",
+      f"data Box : Eq {{ value: Int }}\ndef (===)(a: Int, b: t): Bool = true\ndef f(b: Int, value: Int): Int = {e}\ndef main(): Void = ()\n",
+      [("check", ["check", "--no-project", "--no-cache"]), ("fmt", ["fmt", "--stdout"])])
+
+e2 = "flag"
+for _ in range(20):
+    e2 = f"if ({e2}) -n == 0 && x == Box {{ value }} else false"
+guard("r8_perf_nested_bool20",
+      f"data Box : Eq {{ value: Int }}\ndef f(flag: Bool, n: Int, x: Box, value: Int): Bool = {e2}\ndef main(): Void = ()\n",
+      [("check", ["check", "--no-project", "--no-cache"])])
+
+e3 = "flag"
+for _ in range(20):
+    e3 = f"if ({e3}) (x) == Box {{ value }} else false"
+guard("r8_perf_nested_call20",
+      f"data Box : Eq {{ value: Int }}\ndef f(flag: Bool, x: Box, value: Int): Bool = {e3}\ndef main(): Void = ()\n",
+      [("check", ["check", "--no-project", "--no-cache"])])
+
+flat = " && ".join(["Box { value } == obj"] * 640)
+guard("r8_perf_flat640",
+      f"data Box : Eq {{ value: Int }}\ndef f(obj: Box, value: Int): Bool = if {flat} {{ true }} else false\ndef main(): Void = ()\n",
+      [("check", ["check", "--no-project", "--no-cache"]), ("fmt", ["fmt", "--stdout"])])
+PYEOF
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"

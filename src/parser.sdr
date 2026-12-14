@@ -6,6 +6,7 @@ use std.option.{Option, Some, None, mapOption}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listMap}
 use std.vec.{Vec, vecLen, vecGet, vecGetOr}
+use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.str.{intToStr, parseInt, parseFloat, strJoin}
 use std.str.{isUpperByte, isLowerByte}
 use ast.{
@@ -24,7 +25,7 @@ use ast.{
     Expr, ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExMatch, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause, FnContract, hasFnContract,
-    AmbigPostfix, ApfCall, ApfField, ApfTry, AmbigTailItem, AmbigCondHead, AchOp, AchCall, AmbigCondInfo, ExAmbigCond,
+    AmbigPostfix, ApfCall, ApfField, ApfTry, AmbigTailItem, DeferredTryInfo, AmbigCondHead, AchOp, AchCall, AchHeader, AmbigCondInfo, ExAmbigCond,
     wrapUnaryPrefixChain,
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl, MethodImpl,
@@ -68,7 +69,9 @@ data ParseState {
     nextId: Cell Int,
     typeRefsRev: Cell (List (List String, Span)),
     headerMode: Cell Int,
-    shorthandMemo: Cell (List (Int, Bool)),
+    shorthandMemo: Cell (Option (Map Int Bool)),
+    probeActive: Cell Bool,
+    probeVisitedRev: Cell (List Int),
     forbidTopArrow: Cell Bool,
 }
 
@@ -77,18 +80,26 @@ def newParseState(ids: Cell Int): ParseState =
         nextId: ids,
         typeRefsRev: cell Nil,
         headerMode: cell 0,
-        shorthandMemo: cell Nil,
+        shorthandMemo: cell None,
+        probeActive: cell false,
+        probeVisitedRev: cell Nil,
         forbidTopArrow: cell false,
     }
 
 def withHeaderMode(state: ParseState, hm: Int, noArrow: Bool, f: () -> SdrResult a): SdrResult a = {
     let savedHm = @state.headerMode;
     let savedNoArrow = @state.forbidTopArrow;
+    let savedProbe = @state.probeActive;
+    let savedVisited = @state.probeVisitedRev;
     state.headerMode <- hm;
     state.forbidTopArrow <- noArrow;
+    state.probeActive <- false;
+    state.probeVisitedRev <- Nil;
     let res = f();
     state.headerMode <- savedHm;
     state.forbidTopArrow <- savedNoArrow;
+    state.probeActive <- savedProbe;
+    state.probeVisitedRev <- savedVisited;
     res
 }
 
@@ -102,6 +113,8 @@ def backtrackWithState(state: ParseState, parse: (SdrCursor, ParseState) -> SdrR
         let id = @state.nextId;
         let savedHm = @state.headerMode;
         let savedNoArrow = @state.forbidTopArrow;
+        let savedProbe = @state.probeActive;
+        let savedVisited = @state.probeVisitedRev;
         match parse(s, state) {
             Ok(v) -> Ok(v),
             Err(e) -> {
@@ -109,6 +122,8 @@ def backtrackWithState(state: ParseState, parse: (SdrCursor, ParseState) -> SdrR
                 state.nextId <- id;
                 state.headerMode <- savedHm;
                 state.forbidTopArrow <- savedNoArrow;
+                state.probeActive <- savedProbe;
+                state.probeVisitedRev <- savedVisited;
                 Err(e)
             },
         }
@@ -1265,17 +1280,20 @@ def isStructFieldIdentStart(s: String): Bool =
         (isLowerByte(b0) || b0 == 95) && s != "_"
     }
 
-def lookupShorthandMemo(xs: List (Int, Bool), key: Int): Option Bool = match xs {
-    Nil -> None,
-    Cons((k, v), rest) -> if (k == key) Some(v) else lookupShorthandMemo(rest, key),
+def getOrInitShorthandMemo(state: ParseState): Map Int Bool = match @state.shorthandMemo {
+    Some(m) -> m,
+    None -> {
+        let m: Map Int Bool = mapNew();
+        state.shorthandMemo <- Some(m);
+        m
+    },
 }
 
 // Decide whether a single-field `Upper { lower }` inside a header (`headerMode != 0`)
 // is followed by a real expression continuation that reaches an unambiguous enclosing
 // header boundary (`{`, `invariant`/`decreases`, or `else` for `HmIfParenTail`).
-// Uses the real expression parser via `peek` (with per-offset memoization) so nested
-// `match`/`if`/`while`/`for` blocks are consumed accurately, and rejects hijacking a
-// trailing ambiguous `Upper { lower }` (e.g. `for _ in Nil { tick } <+> Box { value }`).
+// Uses a single-pass real-parser probe via `peek` with O(1) hash memoization across all
+// visited shorthand sites in the same header chain so N chained shorthands parse in O(N).
 def exprEndsWithBareUpperVar(f: Form): Bool = match f.node {
     ExVar(nm) ->
         strLen(nm) > 0
@@ -1316,8 +1334,8 @@ def probeHeaderBoundary(sc: SdrCursor, state: ParseState, hm: Int): SdrResult Bo
             _ -> false,
         };
         if (braceIsSingleField && exprEndsWithBareUpperVar(contForm)) {
-            // Trailing `Upper { lower }` is ambiguous unless `else` proves it is an `if` block body.
-            let hasElseAfter = hm == 1 && match peekNthTok(sc, 3) {
+            // Trailing `Upper { lower }` is ambiguous unless `else` proves it is an `if` block/tail boundary.
+            let hasElseAfter = (hm == 1 || hm == 3) && match peekNthTok(sc, 3) {
                 Some(t3) -> match t3.kind { TkElse -> true, _ -> false },
                 None -> false,
             };
@@ -1328,21 +1346,32 @@ def probeHeaderBoundary(sc: SdrCursor, state: ParseState, hm: Int): SdrResult Bo
 
 def speculateHeaderBoundary(s: SdrCursor, state: ParseState, hm: Int): Bool = {
     let savedOffset = curOffset(s);
-    let memoKey = savedOffset * 4 + hm;
-    match lookupShorthandMemo(@state.shorthandMemo, memoKey) {
-        Some(cached) -> cached,
-        None -> {
-            let savedRefs = @state.typeRefsRev;
-            let savedId = @state.nextId;
-            let reached = match peek((sc) -> probeHeaderBoundary(sc, state, hm))(s) {
-                Ok(v) -> v,
-                Err(_) -> false,
-            };
-            state.typeRefsRev <- savedRefs;
-            state.nextId <- savedId;
-            state.shorthandMemo <- Cons((memoKey, reached), @state.shorthandMemo);
-            reached
-        },
+    let memoKey = savedOffset * 8 + hm;
+    if (@state.probeActive) {
+        state.probeVisitedRev <- Cons(memoKey, @state.probeVisitedRev);
+        true
+    } else {
+        let memo = getOrInitShorthandMemo(state);
+        match mapGet(memo, memoKey) {
+            Some(cached) -> cached,
+            None -> {
+                let savedRefs = @state.typeRefsRev;
+                let savedId = @state.nextId;
+                state.probeActive <- true;
+                state.probeVisitedRev <- [memoKey];
+                let reached = match peek((sc) -> probeHeaderBoundary(sc, state, hm))(s) {
+                    Ok(v) -> v,
+                    Err(_) -> false,
+                };
+                let visited = @state.probeVisitedRev;
+                state.probeActive <- false;
+                state.probeVisitedRev <- Nil;
+                state.typeRefsRev <- savedRefs;
+                state.nextId <- savedId;
+                forEach(visited, k -> mapInsert(memo, k, reached));
+                reached
+            },
+        }
     }
 }
 
@@ -1756,6 +1785,7 @@ def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): Sd
                                         aciFieldExpr: fexpr,
                                         aciBlockSpan: bsp,
                                         aciElse: None,
+                                        aciTry: None,
                                     })),
                                     None -> Ok(CpUnparen(foldInfixPairs(state, condHead, tail))),
                                 }
@@ -1793,21 +1823,29 @@ def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): Sd
                     let tail = withHeaderMode(state, tailHm, false, () -> collectInfixTail(s, state))?;
                     if (isCondBlockBoundary(s, kwName)) {
                         let hasTail = match tail { Nil -> false, _ -> true };
-                        let ambigOpt =
-                            if (hasTail && tailEndsWithBareUpperVar(mkForm(neSp, ExLit(LitUnit)), tail)) tryEatSingleFieldBlock(s)?
-                            else None;
-                        match ambigOpt {
-                            Some((fnm, fexpr, bsp)) -> {
-                                let posRes = match parseNumTokLit(s, neKind, false, neSp) {
-                                    Some(res) -> res,
-                                    None -> fail("number literal")(s),
-                                };
-                                let negRes = match parseNumTokLit(s, neKind, true, fullSp) {
-                                    Some(res) -> res,
-                                    None -> fail("number literal")(s),
-                                };
-                                match (posRes, negRes) {
-                                    (Ok(posLit), Ok(negLit)) -> {
+                        let looksAmbigBlock =
+                            hasTail
+                            && tailEndsWithBareUpperVar(mkForm(neSp, ExLit(LitUnit)), tail)
+                            && atTok(s, TkLBrace)
+                            && match (peekNthTok(s, 1), peekNthTok(s, 2)) {
+                                (Some(t1), Some(t2)) -> match (t1.kind, t2.kind) {
+                                    (TkIdent(fnm0), TkRBrace) -> isStructFieldIdentStart(fnm0),
+                                    _ -> false,
+                                },
+                                _ -> false,
+                            };
+                        if (looksAmbigBlock) {
+                            let posRes = match parseNumTokLit(s, neKind, false, neSp) {
+                                Some(res) -> res,
+                                None -> fail("number literal")(s),
+                            };
+                            let negRes = match parseNumTokLit(s, neKind, true, fullSp) {
+                                Some(res) -> res,
+                                None -> fail("number literal")(s),
+                            };
+                            match (posRes, negRes) {
+                                (Ok(posLit), Ok(negLit)) -> match tryEatSingleFieldBlock(s)? {
+                                    Some((fnm, fexpr, bsp)) -> {
                                         let posU = applyPostfixOps(mkForm(neSp, ExLit(posLit)), pfs);
                                         Ok(CpAmbigBlock(AmbigCondInfo {
                                             aciIsWhile: kwName == "while",
@@ -1818,9 +1856,16 @@ def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): Sd
                                             aciFieldExpr: fexpr,
                                             aciBlockSpan: bsp,
                                             aciElse: None,
+                                            aciTry: None,
                                         }))
                                     },
-                                    (Err(_), Ok(negLit)) -> {
+                                    None -> {
+                                        let posU = applyPostfixOps(mkForm(neSp, ExLit(posLit)), pfs);
+                                        Ok(CpUnparen(foldInfixPairs(state, lhsAtom, Cons(((op, opSp), posU), tail))))
+                                    },
+                                },
+                                (Err(_), Ok(negLit)) -> match tryEatSingleFieldBlock(s)? {
+                                    Some((fnm, fexpr, bsp)) -> {
                                         let negInner = applyPostfixOps(mkForm(fullSp, ExLit(negLit)), pfs);
                                         let negU = wrapUnaryPrefixChain(op, opSp, negInner, true);
                                         let tail2 = replaceLastTailUpperWithStruct(tail, fnm, fexpr, bsp);
@@ -1828,18 +1873,27 @@ def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): Sd
                                         let thenE = maybeFinishAssign(s, state, thenLhs)?;
                                         Ok(CpParenWithThen(lhsAtom, thenE))
                                     },
-                                    (Err(e), _) -> Err(e),
-                                    (_, Err(e)) -> Err(e),
-                                }
-                            },
-                            None -> {
-                                let posLit = match parseNumTokLit(s, neKind, false, neSp) {
-                                    Some(res) -> res?,
-                                    None -> fail("number literal")(s)?,
-                                };
-                                let posU = applyPostfixOps(mkForm(neSp, ExLit(posLit)), pfs);
-                                Ok(CpUnparen(foldInfixPairs(state, lhsAtom, Cons(((op, opSp), posU), tail))))
-                            },
+                                    None -> {
+                                        let negInner = applyPostfixOps(mkForm(fullSp, ExLit(negLit)), pfs);
+                                        let negU = wrapUnaryPrefixChain(op, opSp, negInner, true);
+                                        let thenLhs = foldInfixPairs(state, negU, tail);
+                                        let thenE = maybeFinishAssign(s, state, thenLhs)?;
+                                        Ok(CpParenWithThen(lhsAtom, thenE))
+                                    },
+                                },
+                                (Ok(posLit), Err(_)) -> {
+                                    let posU = applyPostfixOps(mkForm(neSp, ExLit(posLit)), pfs);
+                                    Ok(CpUnparen(foldInfixPairs(state, lhsAtom, Cons(((op, opSp), posU), tail))))
+                                },
+                                (Err(e), _) -> Err(e),
+                            }
+                        } else {
+                            let posLit = match parseNumTokLit(s, neKind, false, neSp) {
+                                Some(res) -> res?,
+                                None -> fail("number literal")(s)?,
+                            };
+                            let posU = applyPostfixOps(mkForm(neSp, ExLit(posLit)), pfs);
+                            Ok(CpUnparen(foldInfixPairs(state, lhsAtom, Cons(((op, opSp), posU), tail))))
                         }
                     } else {
                         let negLit = match parseNumTokLit(s, neKind, true, fullSp) {
@@ -1870,6 +1924,7 @@ def parseCondParenOrUnparen(s: SdrCursor, state: ParseState, kwName: String): Sd
                                 aciFieldExpr: fexpr,
                                 aciBlockSpan: bsp,
                                 aciElse: None,
+                                aciTry: None,
                             })),
                             None -> Ok(CpUnparen(foldInfixPairs(state, lhsAtom, Cons(((op, opSp), u1), tail)))),
                         }
@@ -1928,6 +1983,107 @@ def parseQuantifierHead(s: SdrCursor, state: ParseState): SdrResult (List VarDec
         None -> fail("quantifier binder")(s),
     }
 
+def nextTokStartsCont(s: SdrCursor): Bool = match peekTok(s) {
+    Some(tk) -> match tk.kind {
+        TkDot -> true,
+        TkQuestion -> true,
+        TkSym(op) -> infixPrecedence(op) > 0 && !(op == "@" && tk.hadNewline),
+        _ -> false,
+    },
+    None -> false,
+}
+
+def tokAtStartsContOrBoundary(s: SdrCursor, offset: Int): Bool = match peekNthTok(s, offset) {
+    Some(tk) -> match tk.kind {
+        TkLBrace -> true,
+        TkElse -> true,
+        TkDot -> true,
+        TkQuestion -> true,
+        TkIdent(kw) if (kw == "invariant" || kw == "decreases") -> true,
+        TkSym(op) -> infixPrecedence(op) > 0 && !(op == "@" && tk.hadNewline),
+        _ -> false,
+    },
+    None -> false,
+}
+
+def extractSingleIdentBlock(blockForm: Form): Option (String, Form) = match blockForm.node {
+    ExBlock(Cons(e, Nil)) -> match e.node {
+        ExVar(fnm) if (isStructFieldIdentStart(fnm) && (e.pos.end - e.pos.start == strLen(fnm))) -> Some((fnm, e)),
+        _ -> None,
+    },
+    _ -> None,
+}
+
+def tryParseAmbigHeaderTail(
+    s: SdrCursor,
+    state: ParseState,
+    hdrKind: Int,
+    forPat: Option Pattern,
+    hdrStartSp: Span,
+    condOrIter: Form,
+    fnm1: String,
+    fexpr1: Form,
+    bsp1: Span
+): SdrResult Form = {
+    let hm = if (hdrKind == 0) 1 else 2;
+    let pfs = withHeaderMode(state, hm, false, () -> collectPostfixOps(s, state))?;
+    let tail = withHeaderMode(state, hm, false, () -> collectInfixTail(s, state))?;
+    let hasTail = match tail { Nil -> false, _ -> true };
+    if (!hasTail || !tailEndsWithBareUpperVar(condOrIter, tail) || tokAtStartsContOrBoundary(s, 3)) {
+        fail("ambig header tail")(s)
+    } else match tryEatSingleFieldBlock(s)? {
+        Some((fnm2, fexpr2, bsp2)) -> Ok(mkForm(unionSpan(hdrStartSp, bsp2), ExAmbigCond(AmbigCondInfo {
+            aciIsWhile: hdrKind == 1,
+            aciLhs: condOrIter,
+            aciHead: AchHeader(hdrKind, forPat, hdrStartSp, fnm1, fexpr1, bsp1, toAmbigPostfixes(pfs)),
+            aciTail: toAmbigTail(tail),
+            aciFieldName: fnm2,
+            aciFieldExpr: fexpr2,
+            aciBlockSpan: bsp2,
+            aciElse: None,
+            aciTry: None,
+        }))),
+        None -> fail("ambig header tail")(s),
+    }
+}
+
+def maybeWrapAmbigHeader(
+    s: SdrCursor,
+    state: ParseState,
+    hdrKind: Int,
+    forPat: Option Pattern,
+    hdrStartSp: Span,
+    condOrIter: Form,
+    blockForm: Form,
+    normalForm: Form
+): SdrResult Form =
+    if (!exprEndsWithBareUpperVar(condOrIter) || !nextTokStartsCont(s)) Ok(normalForm)
+    else match extractSingleIdentBlock(blockForm) {
+        None -> Ok(normalForm),
+        Some((fnm1, fexpr1)) -> {
+            let memo = getOrInitShorthandMemo(state);
+            let failKey = curOffset(s) * 8 + 7;
+            match mapGet(memo, failKey) {
+                Some(false) -> Ok(normalForm),
+                _ -> {
+                    let ambigOpt = opt(backtrackWithState(state, (sc, st) ->
+                        tryParseAmbigHeaderTail(sc, st, hdrKind, forPat, hdrStartSp, condOrIter, fnm1, fexpr1, blockForm.pos)
+                    ))(s)?;
+                    match ambigOpt {
+                        Some(ambigForm) -> {
+                            commit(s);
+                            Ok(ambigForm)
+                        },
+                        None -> {
+                            mapInsert(memo, failKey, false);
+                            Ok(normalForm)
+                        },
+                    }
+                },
+            }
+        },
+    }
+
 def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekTok(s) {
     None -> fail("expression")(s),
     Some(e) -> {
@@ -1949,6 +2105,7 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
                                 aciFieldExpr: info.aciFieldExpr,
                                 aciBlockSpan: info.aciBlockSpan,
                                 aciElse: Some(elseE),
+                                aciTry: None,
                             };
                             Ok(mkForm(unionSpan(tSp, elseE.pos), ExAmbigCond(fullInfo)))
                         } else {
@@ -1956,6 +2113,7 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
                         }
                     },
                     otherRes -> {
+                        let isUnparen = match otherRes { CpUnparen(_) -> true, _ -> false };
                         let (cond, thenE) = match otherRes {
                             CpParenWithThen(c, te) -> (c, te),
                             CpParen(c) -> (c, withHeaderMode(state, 0, false, () -> parseExprCur(s, state))?),
@@ -1982,7 +2140,9 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
                             let elseE: Form = parseExprCur(s, state)?;
                             Ok(mkForm(unionSpan(tSp, elseE.pos), ExIf(cond, thenE, elseE)))
                         } else {
-                            Ok(mkForm(unionSpan(tSp, thenE.pos), ExIf(cond, thenE, mkForm(thenE.pos, ExLit(LitUnit)))))
+                            let normalIf = mkForm(unionSpan(tSp, thenE.pos), ExIf(cond, thenE, mkForm(thenE.pos, ExLit(LitUnit))));
+                            if (isUnparen) maybeWrapAmbigHeader(s, state, 0, None, tSp, cond, thenE, normalIf)
+                            else Ok(normalIf)
                         }
                     },
                 }
@@ -1993,6 +2153,7 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
                 match parseCondParenOrUnparen(s, state, "while")? {
                     CpAmbigBlock(info) -> Ok(mkForm(unionSpan(tSp, info.aciBlockSpan), ExAmbigCond(info))),
                     otherRes -> {
+                        let isUnparen = match otherRes { CpUnparen(_) -> true, _ -> false };
                         let (cond, invs, decs, rawBody) = match otherRes {
                             CpParenWithThen(c, rb) -> (c, Nil, Nil, rb),
                             CpParen(c) -> {
@@ -2019,11 +2180,11 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
                             },
                             CpAmbigBlock(_) -> fail("while condition")(s)?,
                         };
-                        let body = match (invs, decs) {
-                            (Nil, Nil) -> rawBody,
-                            _ -> mkForm(rawBody.pos, ExLoopContract(invs, decs, rawBody)),
-                        };
-                        Ok(mkForm(unionSpan(tSp, rawBody.pos), ExWhile(cond, body)))
+                        let noSpecs = match (invs, decs) { (Nil, Nil) -> true, _ -> false };
+                        let body = if (noSpecs) rawBody else mkForm(rawBody.pos, ExLoopContract(invs, decs, rawBody));
+                        let normalWhile = mkForm(unionSpan(tSp, rawBody.pos), ExWhile(cond, body));
+                        if (isUnparen && noSpecs) maybeWrapAmbigHeader(s, state, 1, None, tSp, cond, rawBody, normalWhile)
+                        else Ok(normalWhile)
                     },
                 }
             },
@@ -2051,11 +2212,11 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
                 let iter = withHeaderMode(state, 2, false, () -> parseExprCur(s, state))?;
                 let (invs, decs) = parseWhileSpecsLoop(s, state, Nil, Nil)?;
                 let rawBody: Form = parseBlockExpr(s, state)?;
-                let body = match (invs, decs) {
-                    (Nil, Nil) -> rawBody,
-                    _ -> mkForm(rawBody.pos, ExLoopContract(invs, decs, rawBody)),
-                };
-                Ok(mkForm(unionSpan(tSp, rawBody.pos), ExFor(pat, iter, body, None)))
+                let noSpecs = match (invs, decs) { (Nil, Nil) -> true, _ -> false };
+                let body = if (noSpecs) rawBody else mkForm(rawBody.pos, ExLoopContract(invs, decs, rawBody));
+                let normalFor = mkForm(unionSpan(tSp, rawBody.pos), ExFor(pat, iter, body, None));
+                if (noSpecs) maybeWrapAmbigHeader(s, state, 2, Some(pat), tSp, iter, rawBody, normalFor)
+                else Ok(normalFor)
             },
             TkBreak -> {
                 let _ = bumpTok(s)?;
@@ -3211,11 +3372,26 @@ def findMainDefSpan(items: List ModuleItem): Option Span =
         _ -> None,
     })
 
+def ambigPostfixesHaveTry(pfs: List AmbigPostfix): Option Span = match pfs {
+    Nil -> None,
+    Cons(ApfTry(qsp), _) -> Some(qsp),
+    Cons(_, rest) -> ambigPostfixesHaveTry(rest),
+}
+
+def ambigCondDirectTrySpan(info: AmbigCondInfo): Option Span = match info.aciHead {
+    AchCall(_, _, pfs) -> ambigPostfixesHaveTry(pfs),
+    AchHeader(_, _, _, _, _, _, pfs) -> ambigPostfixesHaveTry(pfs),
+    _ -> None,
+}
+
 def formContainsDirectTry(f: Form): Bool = match f.node {
     ExTry(_) -> true,
     ExAbs(_, _, _) -> false,
     ExContract(_, b) -> formContainsDirectTry(b),
     ExLoopContract(_, _, b) -> formContainsDirectTry(b),
+    ExAmbigCond(info) ->
+        (match ambigCondDirectTrySpan(info) { Some(_) -> true, None -> false })
+        || anyChild(f, c -> formContainsDirectTry(c)),
     _ -> anyChild(f, c -> formContainsDirectTry(c)),
 }
 
@@ -3645,6 +3821,9 @@ def armsContainDirectTry(arms: List MatchArm): Bool =
 
 pub def formContainsTry(f: Form): Bool = match f.node {
     ExTry(_) -> true,
+    ExAmbigCond(info) ->
+        (match ambigCondDirectTrySpan(info) { Some(_) -> true, None -> false })
+        || anyChild(f, c -> formContainsTry(c)),
     _ -> anyChild(f, c -> formContainsTry(c)),
 }
 
@@ -3736,6 +3915,10 @@ def findDirectTrySpan(f: Form): Option Span = match f.node {
     ExAbs(_, _, _) -> None,
     ExContract(_, b) -> findDirectTrySpan(b),
     ExLoopContract(_, _, b) -> findDirectTrySpan(b),
+    ExAmbigCond(info) -> match ambigCondDirectTrySpan(info) {
+        Some(qsp) -> Some(qsp),
+        None -> findMapChild(f, c -> findDirectTrySpan(c)),
+    },
     _ -> findMapChild(f, c -> findDirectTrySpan(c)),
 }
 
@@ -4086,6 +4269,32 @@ def liftTryForm(ctx: TryCtx, f: Form, wrapped: Form, bindsRev: Cell (List (Int, 
     Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
 }
 
+def makeDeferredTryInfo(ctx: TryCtx, wrapValueInOk: Bool, loopRetOpt: Option String): DeferredTryInfo =
+    DeferredTryInfo {
+        dtiIsOption: ctx.isOption,
+        dtiOkCtor: ctx.okCtor,
+        dtiErrCtor: ctx.errCtor,
+        dtiSomeCtor: ctx.someCtor,
+        dtiNoneCtor: ctx.noneCtor,
+        dtiWrapValueInOk: wrapValueInOk,
+        dtiLoopRetCellOpt: loopRetOpt,
+        dtiAssertShadowed: ctx.assertShadowed,
+        dtiAssumeShadowed: ctx.assumeShadowed,
+    }
+
+def withAmbigTry(info: AmbigCondInfo, newLhs: Form, dti: DeferredTryInfo): AmbigCondInfo =
+    AmbigCondInfo {
+        aciIsWhile: info.aciIsWhile,
+        aciLhs: newLhs,
+        aciHead: info.aciHead,
+        aciTail: info.aciTail,
+        aciFieldName: info.aciFieldName,
+        aciFieldExpr: info.aciFieldExpr,
+        aciBlockSpan: info.aciBlockSpan,
+        aciElse: info.aciElse,
+        aciTry: Some(dti),
+    }
+
 def extractValueTries(ctx: TryCtx, f: Form, bindsRev: Cell (List (Int, String, Span, Form))): Form = match f.node {
     ExTry(inner) -> {
         let cleanInner = extractValueTries(ctx, inner, bindsRev);
@@ -4186,6 +4395,28 @@ def extractValueTries(ctx: TryCtx, f: Form, bindsRev: Cell (List (Int, String, S
             let (okName, _) = freshTryNames(ctx);
             bindsRev <- Cons((2, okName, f.pos, lifted), @bindsRev);
             Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
+        } else desugarNonResultExpr(ctx, f),
+    ExAmbigCond(info) ->
+        if (formContainsDirectTry(f)) {
+            if (info.aciIsWhile) {
+                let lCtx = withLoopRetCell(ctx, None);
+                let lifted = sequenceVoidBeforeResult(lCtx, f, wrapInOkForm(lCtx, mkUnitForm(f.pos)));
+                let (okName, _) = freshTryNames(ctx);
+                bindsRev <- Cons((2, okName, f.pos, lifted), @bindsRev);
+                Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
+            } else {
+                let cleanLhs = match info.aciHead {
+                    AchHeader(_, _, _, _, _, _, _) -> info.aciLhs,
+                    _ -> extractValueTries(ctx, info.aciLhs, bindsRev),
+                };
+                let marked = Form {
+                    pos: f.pos, ty: f.ty, annot: f.annot,
+                    node: ExAmbigCond(withAmbigTry(info, cleanLhs, makeDeferredTryInfo(ctx, true, None))),
+                };
+                let (okName, _) = freshTryNames(ctx);
+                bindsRev <- Cons((2, okName, f.pos, marked), @bindsRev);
+                Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
+            }
         } else desugarNonResultExpr(ctx, f),
     _ -> desugarNonResultExpr(ctx, f),
 }
@@ -4322,6 +4553,21 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                     wrapLoopEarlyReturnShell(loopCtx, sPos, sp, loopForm, cont, retCell, isNewCell)
                 }
             },
+            ExAmbigCond(info) ->
+                if (!formContainsDirectTry(stmt)) {
+                    appendSeqVoid(sp, desugarNonResultExpr(ctx, stmt), cont)
+                } else {
+                    let (retCell, isNewCell) = match ctx.loopRetCellOpt {
+                        Some(rc) -> (rc, false),
+                        None -> (freshTryHelper(ctx, "try_ret"), true),
+                    };
+                    let loopCtx = withLoopRetCell(ctx, Some(retCell));
+                    let marked = Form {
+                        pos: stmt.pos, ty: stmt.ty, annot: stmt.annot,
+                        node: ExAmbigCond(withAmbigTry(info, info.aciLhs, makeDeferredTryInfo(loopCtx, false, Some(retCell)))),
+                    };
+                    wrapLoopEarlyReturnShell(loopCtx, sPos, sp, marked, cont, retCell, isNewCell)
+                },
             ExFor(pat, iter, fbody, _) -> {
                 let iterBinds = cell Nil;
                 let cleanIter = extractValueTries(ctx, iter, iterBinds);
@@ -4670,6 +4916,23 @@ def desugarResultScope(ctx: TryCtx, f: Form): Form =
             let rebuilt = Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExIf(cc, ct, ce) };
             wrapTryBinds(ctx, @binds, rebuilt)
         },
+        ExAmbigCond(info) ->
+            if (info.aciIsWhile) {
+                let binds = cell Nil;
+                let clean = extractValueTries(ctx, f, binds);
+                wrapTryBinds(ctx, @binds, clean)
+            } else if (formContainsDirectTry(f)) {
+                let binds = cell Nil;
+                let cleanLhs = match info.aciHead {
+                    AchHeader(_, _, _, _, _, _, _) -> info.aciLhs,
+                    _ -> extractValueTries(ctx, info.aciLhs, binds),
+                };
+                let marked = Form {
+                    pos: f.pos, ty: f.ty, annot: f.annot,
+                    node: ExAmbigCond(withAmbigTry(info, cleanLhs, makeDeferredTryInfo(ctx, false, ctx.loopRetCellOpt))),
+                };
+                wrapTryBinds(ctx, @binds, marked)
+            } else desugarNonResultExpr(ctx, f),
         ExContract(fc, innerBody) -> {
             let cleanFc = desugarFnContract(ctx, fc);
             Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExContract(cleanFc, desugarResultScope(ctx, innerBody)) }
@@ -4703,6 +4966,37 @@ def desugarResultScope(ctx: TryCtx, f: Form): Form =
             wrapTryBinds(ctx, @binds, clean)
         },
     }
+
+pub def desugarResolvedAmbigTry(resolvedForm: Form, dti: DeferredTryInfo, counterCell: Cell Int): Form = {
+    let ctx = TryCtx {
+        okCtor: dti.dtiOkCtor,
+        errCtor: dti.dtiErrCtor,
+        someCtor: dti.dtiSomeCtor,
+        noneCtor: dti.dtiNoneCtor,
+        isOption: dti.dtiIsOption,
+        loopRetCellOpt: dti.dtiLoopRetCellOpt,
+        optionTypeNames: Nil,
+        resultTypeNames: Nil,
+        assertShadowed: dti.dtiAssertShadowed,
+        assumeShadowed: dti.dtiAssumeShadowed,
+        errors: cell Nil,
+        counter: counterCell,
+    };
+    match dti.dtiLoopRetCellOpt {
+        Some(_) -> sequenceVoidBeforeResult(ctx, resolvedForm, mkUnitForm(resolvedForm.pos)),
+        None ->
+            if (dti.dtiWrapValueInOk) {
+                let wrapped = match resolvedForm.node {
+                    ExIf(c, t, e) -> Form {
+                        pos: resolvedForm.pos, ty: resolvedForm.ty, annot: resolvedForm.annot,
+                        node: ExIf(c, wrapInOkForm(ctx, t), wrapInOkForm(ctx, e)),
+                    },
+                    _ -> wrapInOkForm(ctx, resolvedForm),
+                };
+                desugarResultScope(ctx, wrapped)
+            } else desugarResultScope(ctx, resolvedForm),
+    }
+}
 
 pub def desugarTryInDef(
     d: Def,
