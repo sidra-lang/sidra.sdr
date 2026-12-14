@@ -32,6 +32,7 @@ use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     freshSlotName,
     ConstraintSpec, Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    schemeBody, schemeConstraints,
     Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
@@ -50,6 +51,7 @@ use ast.{
 }
 use diag.{diagGetFile, diagSpanLineCol}
 use infer.{AdtInfo, VariantInfo, ConceptInfo, InstanceInfo, explicitFnSigFromAbs, formHasContractOrAssert}
+use infer.unify.{Kind, KStar, KArr, KVar}
 use core.ir.{
     CoreProgram, FunDef, GlobalValDef, ExternDef, ClosureSpec, TaggedTerm, CoreArm,
     Term, TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
@@ -807,14 +809,27 @@ def hashConceptReg(b: FastHash, conceptReg: Map String ConceptInfo): Void = {
     })
 }
 
-def hashConceptRegFiltered(b: FastHash, conceptReg: Map String ConceptInfo, excludeSet: Map String Bool): Void = {
-    let cNames = listFilter(sortedMapKeys(conceptReg), cn -> !mapContains(excludeSet, cn));
+def hashKind(b: FastHash, k: Kind): Void = match k {
+    KStar -> hashByte(b, 0),
+    KArr(a, r) -> { hashByte(b, 1); hashKind(b, a); hashKind(b, r) },
+    KVar(v) -> { hashByte(b, 2); hashStr(b, v) },
+}
+
+def hashConceptRegFiltered(
+    b: FastHash,
+    conceptReg: Map String ConceptInfo,
+    extConceptSet: Map String Bool,
+    unhiddenConceptSet: Map String Bool
+): Void = {
+    let cNames = listFilter(sortedMapKeys(conceptReg), cn -> !mapContains(extConceptSet, cn) || mapContains(unhiddenConceptSet, cn));
     hashInt(b, listLen(cNames));
     forEach(cNames, cn -> match mapGet(conceptReg, cn) {
         Some(ci) -> {
             hashStr(b, ci.conceptName);
             hashInt(b, listLen(ci.typeParams));
             forEach(ci.typeParams, tp -> hashStr(b, tp));
+            hashInt(b, listLen(ci.paramKinds));
+            forEach(ci.paramKinds, k -> hashKind(b, k));
             hashInt(b, listLen(ci.superclasses));
             forEach(ci.superclasses, sc -> hashConstraint(b, sc));
             hashInt(b, listLen(ci.fundeps));
@@ -852,73 +867,158 @@ def hashInstanceInfoHex(inst: InstanceInfo): String = {
     fhFinishHex(b)
 }
 
-def typeHeadCouldMatchVisible(ty: Type, hiddenSet: Map String Bool, unhiddenSet: Map String Bool): Bool = match ty {
+def typeHeadIsVar(ty: Type): Bool = match ty {
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyComp(a, _) -> typeHeadIsVar(a),
+    _ -> false,
+}
+
+def typeHasHktApp(ty: Type): Bool = match ty {
+    TyVoid -> false,
+    TyVar(_) -> false,
+    TyFresh(_) -> false,
+    TyCon(_) -> false,
+    TyComp(a, b) -> typeHeadIsVar(a) || typeHasHktApp(a) || typeHasHktApp(b),
+    TyTuple(ts) -> any(ts, typeHasHktApp),
+    TyArr(_, ps, r) -> any(ps, typeHasHktApp) || typeHasHktApp(r),
+}
+
+def recordHktConstraint(c: ConstraintSpec, hktConcepts: Map String Bool, changed: Cell Bool): Void =
+    if (any(c.typeArgs, typeHasHktApp) && !mapContains(hktConcepts, c.conceptName)) {
+        mapInsert(hktConcepts, c.conceptName, true);
+        changed <- true
+    }
+
+def typeHeadCouldMatchVisible(ty: Type, hiddenSet: Map String Bool, unhiddenSet: Map String Bool, allowHktComp: Bool): Bool = match ty {
     TyVoid -> true,
     TyVar(_) -> true,
     TyFresh(_) -> true,
     TyCon(n) -> !(mapContains(hiddenSet, n) && !mapContains(unhiddenSet, n)),
-    TyComp(a, _) -> typeHeadCouldMatchVisible(a, hiddenSet, unhiddenSet),
+    TyComp(a, _) -> allowHktComp || typeHeadCouldMatchVisible(a, hiddenSet, unhiddenSet, allowHktComp),
     TyTuple(_) -> true,
     TyArr(_, _, _) -> true,
 }
 
-def unhideTypeAdtsRec(ty: Type, adtReg: Map String AdtInfo, hiddenSet: Map String Bool, unhiddenSet: Map String Bool, changed: Cell Bool): Void = match ty {
+def unhideTypeAdtsRec(
+    ty: Type,
+    adtReg: Map String AdtInfo,
+    conceptReg: Map String ConceptInfo,
+    hiddenAdtSet: Map String Bool,
+    unhiddenAdtSet: Map String Bool,
+    extConceptSet: Map String Bool,
+    unhiddenConceptSet: Map String Bool,
+    hktConcepts: Map String Bool,
+    changed: Cell Bool
+): Void = match ty {
     TyVoid -> (),
     TyVar(_) -> (),
     TyFresh(_) -> (),
     TyCon(n) ->
-        if (mapContains(hiddenSet, n) && !mapContains(unhiddenSet, n)) {
-            mapInsert(unhiddenSet, n, true);
+        if (mapContains(hiddenAdtSet, n) && !mapContains(unhiddenAdtSet, n)) {
+            mapInsert(unhiddenAdtSet, n, true);
             changed <- true;
             match mapGet(adtReg, n) {
-                Some(ai) -> forEach(ai.variants, (vi: VariantInfo) ->
-                    forEach(vi.fieldTypes, ft -> unhideTypeAdtsRec(ft, adtReg, hiddenSet, unhiddenSet, changed))
-                ),
+                Some(ai) -> forEach(ai.variants, (vi: VariantInfo) -> {
+                    forEach(vi.fieldTypes, ft -> unhideTypeAdtsRec(ft, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed));
+                    forEach(schemeConstraints(vi.ctorScm), (c: ConstraintSpec) -> {
+                        recordHktConstraint(c, hktConcepts, changed);
+                        unhideConceptRec(c.conceptName, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed);
+                        forEach(c.typeArgs, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed))
+                    })
+                }),
                 None -> (),
             }
         },
     TyComp(a, b) -> {
-        unhideTypeAdtsRec(a, adtReg, hiddenSet, unhiddenSet, changed);
-        unhideTypeAdtsRec(b, adtReg, hiddenSet, unhiddenSet, changed)
+        unhideTypeAdtsRec(a, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed);
+        unhideTypeAdtsRec(b, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed)
     },
-    TyTuple(ts) -> forEach(ts, t -> unhideTypeAdtsRec(t, adtReg, hiddenSet, unhiddenSet, changed)),
+    TyTuple(ts) -> forEach(ts, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed)),
     TyArr(_, ps, r) -> {
-        forEach(ps, p -> unhideTypeAdtsRec(p, adtReg, hiddenSet, unhiddenSet, changed));
-        unhideTypeAdtsRec(r, adtReg, hiddenSet, unhiddenSet, changed)
+        forEach(ps, p -> unhideTypeAdtsRec(p, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed));
+        unhideTypeAdtsRec(r, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed)
     },
 }
 
-/// An instance for a visible concept can unify with a `hasNonVarInList` query emitted
-/// inside package `P` (via direct resolution, FunDep improvement, `tryUniqueInstanceImprove`,
-/// or purity-method dispatch) only if at least one of its target types has a head constructor
-/// that can match a visible type (not a hidden downstream-only nominal ADT).
+def unhideConceptRec(
+    cn: String,
+    adtReg: Map String AdtInfo,
+    conceptReg: Map String ConceptInfo,
+    hiddenAdtSet: Map String Bool,
+    unhiddenAdtSet: Map String Bool,
+    extConceptSet: Map String Bool,
+    unhiddenConceptSet: Map String Bool,
+    hktConcepts: Map String Bool,
+    changed: Cell Bool
+): Void = {
+    if (cn == "$builtin.TryFrom") {
+        unhideConceptRec("std.result.From", adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed)
+    };
+    if (mapContains(extConceptSet, cn) && !mapContains(unhiddenConceptSet, cn)) {
+        mapInsert(unhiddenConceptSet, cn, true);
+        changed <- true;
+        match mapGet(conceptReg, cn) {
+            Some(ci) -> {
+                forEach(ci.superclasses, (sc: ConstraintSpec) -> {
+                    recordHktConstraint(sc, hktConcepts, changed);
+                    unhideConceptRec(sc.conceptName, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed);
+                    forEach(sc.typeArgs, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed))
+                });
+                forEach(ci.methods, ((_, ms)) -> {
+                    forEach(schemeConstraints(ms), (mc: ConstraintSpec) -> {
+                        recordHktConstraint(mc, hktConcepts, changed);
+                        unhideConceptRec(mc.conceptName, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed);
+                        forEach(mc.typeArgs, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed))
+                    });
+                    unhideTypeAdtsRec(schemeBody(ms), adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed)
+                })
+            },
+            None -> (),
+        }
+    }
+}
+
+/// An instance for a visible/reachable concept can unify with a `hasNonVarInList` query
+/// emitted inside package `P` (via direct resolution, FunDep improvement,
+/// `tryUniqueInstanceImprove`, or purity-method dispatch) only if at least one of its
+/// target types has a head constructor that can match a visible type (not a hidden
+/// downstream-only nominal ADT), or the concept has an HKT-application constraint.
 def instCouldMatchVisibleQuery(
     inst: InstanceInfo,
     hiddenSet: Map String Bool,
-    unhiddenSet: Map String Bool
+    unhiddenSet: Map String Bool,
+    hktConcepts: Map String Bool
 ): Bool = match inst.targetTypes {
     Nil -> true,
-    ts -> any(ts, t -> typeHeadCouldMatchVisible(t, hiddenSet, unhiddenSet)),
+    ts -> {
+        let allowHkt = mapContains(hktConcepts, inst.conceptName);
+        any(ts, t -> typeHeadCouldMatchVisible(t, hiddenSet, unhiddenSet, allowHkt))
+    },
 }
 
 /// Closure-scoped package environment fingerprint: hashes ONLY instances, ADTs, concepts,
 /// globals, externs, unqualified defs, and `!Send` taints visible within `closureFids`
-/// (plus builtin `fileId <= 0` definitions and any downstream instance/ADT reachable via
-/// FunDeps or `tryUniqueInstanceImprove` on visible types), so adding/editing unrelated
-/// downstream ADTs and their local instances never cascades invalidation into `$builtin`
-/// or upstream `bpkg`.
+/// (plus builtin `fileId <= 0` definitions and any downstream instance, prerequisite
+/// concept, superclass, or ADT transitively reachable via FunDeps, `tryUniqueInstanceImprove`,
+/// or recursive sub-constraint discharge), so adding/editing unrelated downstream ADTs and
+/// their local instances never cascades invalidation into `$builtin` or upstream `bpkg`.
 pub def computePkgEnvFpForClosure(
     closureFids: Map Int Bool,
     insts: List InstanceInfo,
     allDefs: List Def,
+    expandedAnnots: Map String Scheme,
     taintedTopSet: Map String Bool,
     adtReg: Map String AdtInfo,
     adtNamesVec: Vec String,
     conceptReg: Map String ConceptInfo
 ): String = {
     let extConceptSet: Map String Bool = mapNew();
+    let unhiddenConceptSet: Map String Bool = mapNew();
     let hiddenAdtSet: Map String Bool = mapNew();
     let unhiddenAdtSet: Map String Bool = mapNew();
+    let hktConcepts: Map String Bool = mapNew();
+    let seedChanged = cell false;
     let extDefSet: Map String Bool = mapNew();
     let globalValRev: Cell (List String) = cell Nil;
     let unqualTopRev: Cell (List String) = cell Nil;
@@ -934,6 +1034,9 @@ pub def computePkgEnvFpForClosure(
                 _ -> (),
             }
         } else {
+            forEach(mapGet(expandedAnnots, d.ident), scm ->
+                forEach(schemeConstraints(scm), c -> recordHktConstraint(c, hktConcepts, seedChanged))
+            );
             match d.item {
                 ItForm(f) -> {
                     match f.node {
@@ -954,11 +1057,26 @@ pub def computePkgEnvFpForClosure(
             }
         }
     });
+    forEach(sortedMapKeys(conceptReg), cn ->
+        if (!mapContains(extConceptSet, cn)) {
+            match mapGet(conceptReg, cn) {
+                Some(ci) -> {
+                    forEach(ci.superclasses, sc -> recordHktConstraint(sc, hktConcepts, seedChanged));
+                    forEach(ci.methods, ((_, ms)) ->
+                        forEach(schemeConstraints(ms), mc -> recordHktConstraint(mc, hktConcepts, seedChanged))
+                    )
+                },
+                None -> (),
+            }
+        }
+    );
 
-    // Fixed-point reachability for FunDep and `tryUniqueInstanceImprove` candidates:
-    // any instance of a visible concept with at least one visible-head target type can match
-    // a query from this package (including 1->2 ambiguity and 0->1 resolution changes), and
-    // any ADT referenced in its target types or constraints becomes transitively visible.
+    // Fixed-point reachability for FunDep, `tryUniqueInstanceImprove`, and recursive
+    // instance prerequisite / superclass discharge: any instance of a visible/reachable
+    // concept with at least one visible-head target type can match a query from this
+    // package (including 1->2 ambiguity and 0->1 resolution changes), and any concept,
+    // superclass, or ADT referenced in its target types or constraints becomes transitively
+    // reachable.
     let nInsts = listLen(insts);
     let includedInst: MutArray Bool = arrayNew(if (nInsts > 0) nInsts else 1, false);
     let relInstHashesRev: Cell (List String) = cell Nil;
@@ -969,20 +1087,25 @@ pub def computePkgEnvFpForClosure(
         forEach(insts, (inst: InstanceInfo) -> {
             let i = @idx;
             idx <- i + 1;
+            let conceptVisible = !mapContains(extConceptSet, inst.conceptName) || mapContains(unhiddenConceptSet, inst.conceptName);
             if (!arrayGet(includedInst, i)
-                && !mapContains(extConceptSet, inst.conceptName)
-                && instCouldMatchVisibleQuery(inst, hiddenAdtSet, unhiddenAdtSet)) {
+                && conceptVisible
+                && instCouldMatchVisibleQuery(inst, hiddenAdtSet, unhiddenAdtSet, hktConcepts)) {
                 arraySet(includedInst, i, true);
                 relInstHashesRev <- Cons(hashInstanceInfoHex(inst), @relInstHashesRev);
-                forEach(inst.targetTypes, t -> unhideTypeAdtsRec(t, adtReg, hiddenAdtSet, unhiddenAdtSet, changed));
-                forEach(inst.constraints, (c: ConstraintSpec) -> forEach(c.typeArgs, t -> unhideTypeAdtsRec(t, adtReg, hiddenAdtSet, unhiddenAdtSet, changed)));
+                forEach(inst.targetTypes, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed));
+                forEach(inst.constraints, (c: ConstraintSpec) -> {
+                    recordHktConstraint(c, hktConcepts, changed);
+                    unhideConceptRec(c.conceptName, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed);
+                    forEach(c.typeArgs, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, hktConcepts, changed))
+                });
                 changed <- true
             }
         })
     };
 
     let b = fhNew();
-    hashStr(b, "sdrbuild-pkgenv-v5");
+    hashStr(b, "sdrbuild-pkgenv-v6");
     let relInstHashes = sortUniqueStrings(@relInstHashesRev);
     hashInt(b, listLen(relInstHashes));
     forEach(relInstHashes, ih -> hashStr(b, ih));
@@ -1013,7 +1136,7 @@ pub def computePkgEnvFpForClosure(
         ai <- @ai + 1
     };
     hashAdtReg(b, adtReg, listRev(@adtNamesRev));
-    hashConceptRegFiltered(b, conceptReg, extConceptSet);
+    hashConceptRegFiltered(b, conceptReg, extConceptSet, unhiddenConceptSet);
     fhFinishHex(b)
 }
 

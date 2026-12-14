@@ -709,4 +709,216 @@ _, err = run([sidra, "build", "--target", "wasm-gc", "--no-dts", "-o", str(w_out
 assert "project_hit=1 target=wasm-gc" in err, f"expected wasmgc --no-dts 0-edit hit: {err}"
 PYEOF
 
-echo "PASS [build_cache_codegen_opt]: dev_cgu_cache (test & -g), wasm-gc/js caching & artifact verification, pkgName rename, unique-instance bpkg invalidation, canonical callback trampolines, scoped cguPreCache, and multi-CGU safepoints/availExt/inbounds/lifetime/TLAB/x86-64 features verified"
+# ==============================================================================
+# 7. Astra R2 P1: Transitive Downstream Concept Prerequisites & Superclasses in
+#    Scoped `bpkg` Fingerprint (root-pkg & side-pkg layouts, multi-level prereqs,
+#    superclasses, remove/restore, cold==warm diagnostics, unrelated ADT/concept hit)
+# ==============================================================================
+PREREQ_ROOT="$TMP_DIR/prereq_chain"
+mkdir -p "$PREREQ_ROOT/up/src" "$PREREQ_ROOT/side/src" "$PREREQ_ROOT/app_root/src" "$PREREQ_ROOT/app_side/src"
+cat > "$PREREQ_ROOT/up/sidra.toml" << 'EOF'
+name = "up"
+version = "0.1.0"
+EOF
+cat > "$PREREQ_ROOT/up/src/lib.sdr" << 'EOF'
+pub concept Fetch a b {
+    def get(k: a): b
+}
+pub def run(): Int = { let _ = get(0); 11 }
+EOF
+
+cat > "$PREREQ_ROOT/side/sidra.toml" << 'EOF'
+name = "side"
+version = "0.1.0"
+
+[deps]
+up = { path = "../up" }
+EOF
+
+cat > "$PREREQ_ROOT/app_root/sidra.toml" << 'EOF'
+name = "approot"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+up = { path = "../up" }
+EOF
+
+cat > "$PREREQ_ROOT/app_side/sidra.toml" << 'EOF'
+name = "appside"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+up = { path = "../up" }
+side = { path = "../side" }
+EOF
+cat > "$PREREQ_ROOT/app_side/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use up.lib.run
+use side.lib.sideTouch
+def main(): Void = printLn(intToStr(run() + sideTouch()))
+EOF
+
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$PREREQ_ROOT" "$EXE_EXT" << 'PYEOF'
+import os, re, subprocess, sys
+from pathlib import Path
+
+sidra, rt, root_str, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+root = Path(root_str)
+app_root = root / "app_root"
+app_side = root / "app_side"
+side = root / "side"
+
+root_base = """use std.str.intToStr
+use up.lib.{Fetch, run}
+pub concept Base a {
+    def baseOk(x: a): Bool
+}
+pub concept (Base a) => Gate a {
+    def allow(x: a): Bool
+}
+pub concept SubGate a {
+    def subOk(x: a): Bool
+}
+pub data Payload { value: Int }
+instance (Gate a) => Fetch a Payload {
+    def get(_) = Payload { value: 1 }
+}
+instance (Base a, SubGate a) => Gate a {
+    def allow(x) = baseOk(x) && subOk(x)
+}
+def main(): Void = printLn(intToStr(run()))
+"""
+inst_base = "instance Base Int {\n    def baseOk(_) = true\n}\n"
+inst_sub = "instance SubGate Int {\n    def subOk(_) = true\n}\n"
+unrel_extra = """pub data UnrelAdt { UA(Int) }
+instance Eq UnrelAdt {
+    def (==)(a, b) = match (a, b) { (UA(x), UA(y)) -> x == y }
+}
+pub concept UnrelC a {
+    def unrelFn(x: a): Int
+}
+instance UnrelC Int {
+    def unrelFn(x) = x + 1
+}
+"""
+
+side_base = """use up.lib.Fetch
+pub concept Gate a {
+    def allow(x: a): Bool
+}
+pub concept SubGate a {
+    def subOk(x: a): Bool
+}
+pub data Payload { value: Int }
+instance (Gate a) => Fetch a Payload {
+    def get(_) = Payload { value: 1 }
+}
+instance (SubGate a) => Gate a {
+    def allow(x) = subOk(x)
+}
+pub def sideTouch(): Int = 1
+"""
+side_inst_sub = "instance SubGate Int {\n    def subOk(_) = true\n}\n"
+
+def first_err_line(stderr_s):
+    for ln in stderr_s.splitlines():
+        if "error[" in ln:
+            return ln.strip()
+    return stderr_s.strip()
+
+for tgt in ["native", "js", "wasm-gc"]:
+    for jobs in ["1", "6"]:
+        # --- (A) Root-package layout: multi-level prereq + superclass + unrelated control ---
+        cdir_r = root / f"cache_r_{tgt}_{jobs}"
+        out_r = root / f"out_r_{tgt}_{jobs}{exe_ext if tgt == 'native' else ('.mjs' if tgt == 'js' else '.wasm')}"
+        env_r = os.environ.copy()
+        env_r["SIDRA_CACHE_DIR"] = str(cdir_r)
+        env_r["SIDRA_JOBS"] = jobs
+        cmd_r = [sidra, "build", "--release"]
+        if tgt == "native":
+            cmd_r += ["--runtime", rt, "-o", str(out_r)]
+        else:
+            cmd_r += ["--target", tgt, "-o", str(out_r)]
+
+        main_r = app_root / "src" / "main.sdr"
+        main_r.write_text(root_base + inst_base + inst_sub, encoding="utf-8")
+        p_init = subprocess.run(cmd_r, cwd=app_root, env=env_r, text=True, capture_output=True)
+        assert p_init.returncode == 0, f"[root/{tgt}/j={jobs}] initial build failed:\n{p_init.stderr}"
+        if tgt == "native":
+            run_p = subprocess.run([str(out_r)], text=True, capture_output=True)
+            assert run_p.returncode == 0 and run_p.stdout.strip() == "11", f"unexpected output: {run_p.stdout!r}"
+
+        # Delete multi-level prerequisite `instance SubGate Int`
+        main_r.write_text(root_base + inst_base, encoding="utf-8")
+        p_warm = subprocess.run(cmd_r, cwd=app_root, env=env_r, text=True, capture_output=True)
+        p_cold = subprocess.run(cmd_r + ["--no-cache"], cwd=app_root, env=env_r, text=True, capture_output=True)
+        assert p_warm.returncode != 0 and "No instance of 'SubGate' for (Int)" in p_warm.stderr, (
+            f"[root/{tgt}/j={jobs}] removing SubGate Int must fail warm!\nwarm={p_warm.stderr}\ncold={p_cold.stderr}"
+        )
+        assert p_cold.returncode != 0 and first_err_line(p_warm.stderr) == first_err_line(p_cold.stderr), (
+            f"[root/{tgt}/j={jobs}] warm vs cold diag mismatch:\nwarm={p_warm.stderr}\ncold={p_cold.stderr}"
+        )
+
+        # Restore `instance SubGate Int`
+        main_r.write_text(root_base + inst_base + inst_sub, encoding="utf-8")
+        p_rest = subprocess.run(cmd_r, cwd=app_root, env=env_r, text=True, capture_output=True)
+        assert p_rest.returncode == 0, f"[root/{tgt}/j={jobs}] restore SubGate Int failed:\n{p_rest.stderr}"
+
+        # Delete superclass prerequisite `instance Base Int`
+        main_r.write_text(root_base + inst_sub, encoding="utf-8")
+        p_bwarm = subprocess.run(cmd_r, cwd=app_root, env=env_r, text=True, capture_output=True)
+        p_bcold = subprocess.run(cmd_r + ["--no-cache"], cwd=app_root, env=env_r, text=True, capture_output=True)
+        assert p_bwarm.returncode != 0 and "No instance of 'Base' for (Int)" in p_bwarm.stderr, (
+            f"[root/{tgt}/j={jobs}] removing superclass Base Int must fail warm!\nwarm={p_bwarm.stderr}\ncold={p_bcold.stderr}"
+        )
+        assert p_bcold.returncode != 0 and first_err_line(p_bwarm.stderr) == first_err_line(p_bcold.stderr)
+
+        # Restore + add unrelated downstream ADT/Eq & concept/instance -> upstream bpkg must still HIT!
+        main_r.write_text(root_base + inst_base + inst_sub + unrel_extra, encoding="utf-8")
+        env_stats = env_r.copy()
+        env_stats["SIDRA_CACHE_STATS"] = "1"
+        p_ctrl = subprocess.run(cmd_r, cwd=app_root, env=env_stats, text=True, capture_output=True)
+        assert p_ctrl.returncode == 0, f"[root/{tgt}/j={jobs}] unrelated control failed:\n{p_ctrl.stderr}"
+        m_pkg = re.search(r"build_pkg_hit=(\d+)\s+build_pkg_miss=(\d+)", p_ctrl.stderr)
+        assert m_pkg and int(m_pkg.group(1)) >= 2 and int(m_pkg.group(2)) == 0, (
+            f"[root/{tgt}/j={jobs}] unrelated downstream ADT+concept should keep bpkg hit=2 miss=0:\n{p_ctrl.stderr}"
+        )
+
+        # --- (B) Independent side-package layout: side -> up, app -> {up, side} ---
+        cdir_s = root / f"cache_s_{tgt}_{jobs}"
+        out_s = root / f"out_s_{tgt}_{jobs}{exe_ext if tgt == 'native' else ('.mjs' if tgt == 'js' else '.wasm')}"
+        env_s = os.environ.copy()
+        env_s["SIDRA_CACHE_DIR"] = str(cdir_s)
+        env_s["SIDRA_JOBS"] = jobs
+        cmd_s = [sidra, "build", "--release"]
+        if tgt == "native":
+            cmd_s += ["--runtime", rt, "-o", str(out_s)]
+        else:
+            cmd_s += ["--target", tgt, "-o", str(out_s)]
+
+        side_lib = side / "src" / "lib.sdr"
+        side_lib.write_text(side_base + side_inst_sub, encoding="utf-8")
+        ps_init = subprocess.run(cmd_s, cwd=app_side, env=env_s, text=True, capture_output=True)
+        assert ps_init.returncode == 0, f"[side/{tgt}/j={jobs}] initial build failed:\n{ps_init.stderr}"
+        if tgt == "native":
+            run_s = subprocess.run([str(out_s)], text=True, capture_output=True)
+            assert run_s.returncode == 0 and run_s.stdout.strip() == "12", f"unexpected output: {run_s.stdout!r}"
+
+        # Delete `instance SubGate Int` in side package (app unchanged!)
+        side_lib.write_text(side_base, encoding="utf-8")
+        ps_warm = subprocess.run(cmd_s, cwd=app_side, env=env_s, text=True, capture_output=True)
+        ps_cold = subprocess.run(cmd_s + ["--no-cache"], cwd=app_side, env=env_s, text=True, capture_output=True)
+        assert ps_warm.returncode != 0 and "No instance of 'side.lib.SubGate' for (Int)" in ps_warm.stderr, (
+            f"[side/{tgt}/j={jobs}] removing side SubGate Int must fail warm!\nwarm={ps_warm.stderr}\ncold={ps_cold.stderr}"
+        )
+        assert ps_cold.returncode != 0 and first_err_line(ps_warm.stderr) == first_err_line(ps_cold.stderr)
+
+        # Restore `instance SubGate Int` in side package
+        side_lib.write_text(side_base + side_inst_sub, encoding="utf-8")
+        ps_rest = subprocess.run(cmd_s, cwd=app_side, env=env_s, text=True, capture_output=True)
+        assert ps_rest.returncode == 0, f"[side/{tgt}/j={jobs}] restore side SubGate Int failed:\n{ps_rest.stderr}"
+PYEOF
+
+echo "PASS [build_cache_codegen_opt]: dev_cgu_cache (test & -g), wasm-gc/js caching & artifact verification, pkgName rename, unique-instance & transitive-prereq bpkg invalidation, canonical callback trampolines, scoped cguPreCache, and multi-CGU safepoints/availExt/inbounds/lifetime/TLAB/x86-64 features verified"
