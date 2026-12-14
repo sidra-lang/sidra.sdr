@@ -2832,6 +2832,8 @@ def (<++>)(v: Void, f: Int -> Flag): String =
     if (f(7).tick == 7) "local" else "wrong"
 def (<#>)(i: Int, f: Int -> (Int -> Box)): Bool = false
 def (<===>)(v: Void, x: Int): String = "u:" + intToStr(x)
+def (<~>)(v: Void, x: Int): String = "al2:" + intToStr(x)
+def (<|>)(s: String, f: Flag): String = s + ":" + intToStr(f.tick)
 def (<->)(i: Int, f: Int -> Flag): String =
     if (f(7).tick == 7) "op_local" else "op_wrong"
 pub def runAll(value: Void, flag: Bool, ffn: Int -> Bool): String = {
@@ -2839,10 +2841,11 @@ pub def runAll(value: Void, flag: Bool, ffn: Int -> Bool): String = {
     let c2 = while 0 <+> Box { value } <++> tick -> Flag { tick: tick };
     let d1 = while 0 <#> u -> Box { value } <===> u;
     let d2 = while 0 <#> a -> Box { value } <===> a.val;
+    let d3 = while 0 <#> a -> Box { value } <~> a.val <|> Flag { tick };
     let e1 = if (flag) () <++> tick -> Flag { tick } else "no";
     let e2 = if (flag) - 1 <-> tick -> Flag { tick } else "no";
     let g1 = if (ffn) (1) { tick } else 0;
-    c1 + "|" + c2 + "|" + d1 + "|" + d2 + "|" + e1 + "|" + e2 + "|" + intToStr(g1)
+    c1 + "|" + c2 + "|" + d1 + "|" + d2 + "|" + d3 + "|" + e1 + "|" + e2 + "|" + intToStr(g1)
 }
 """ + "\n" + pad + "\n")
 with open(os.path.join(up_dir, "src", "str_mod.sdr"), "w") as f:
@@ -2869,27 +2872,34 @@ r1 = subprocess.run([sidra, "build", "--runtime", rt, "-o", bin1], cwd=app_dir, 
 if r1.returncode != 0:
     sys.stderr.write(f"FAIL [r14_p1_3 cold]: {r1.stderr}\n")
     sys.exit(1)
-expected = "local|local|u:55|u:77|local|op_local|99|str_local"
+expected = "local|local|u:55|u:77|al2:77:99|local|op_local|99|str_local"
 o1 = subprocess.check_output([bin1], text=True).replace("\r\n", "\n").strip()
 if o1 != expected:
     sys.stderr.write(f"FAIL [r14_p1_3 cold]: expected {expected!r}, got {o1!r}\n")
     sys.exit(1)
-bpkgs = [fn for r, _, fs in os.walk(root) for fn in fs if fn.startswith("bpkg_")]
-if not bpkgs:
-    sys.stderr.write("FAIL [r14_p1_3]: expected bpkg_*.sdrbuild cache file\n")
+bpkg_paths = [os.path.join(r, fn) for r, _, fs in os.walk(cache_dir) for fn in fs if fn.startswith("bpkg_")]
+up_bpkgs = [p for p in bpkg_paths if b"up.lib" in open(p, "rb").read()]
+if not up_bpkgs:
+    sys.stderr.write(f"FAIL [r14_p1_3]: expected bpkg_*.sdrbuild containing up.lib, got {bpkg_paths}\n")
     sys.exit(1)
 with open(os.path.join(app_dir, "src", "main.sdr"), "w") as f:
     f.write('use up.lib.runAll\nuse up.str_mod.runStr\ndef main(): Void = printLn("warm:" + runAll((), true, _ -> true) + "|" + runStr(()))\n')
 bin2 = os.path.join(root, "app2" + exe_ext)
-r2 = subprocess.run([sidra, "build", "--runtime", rt, "-o", bin2], cwd=app_dir, capture_output=True, text=True, env=env)
+warm_env = dict(env, SIDRA_CACHE_STATS="1")
+r2 = subprocess.run([sidra, "build", "--runtime", rt, "-o", bin2], cwd=app_dir, capture_output=True, text=True, env=warm_env)
 if r2.returncode != 0:
     sys.stderr.write(f"FAIL [r14_p1_3 warm]: {r2.stderr}\n")
+    sys.exit(1)
+import re as _re
+m_hit = _re.search(r"build_pkg_hit=(\d+)", r2.stderr)
+if not m_hit or int(m_hit.group(1)) < 1 or "mod_sig_fallback=1" in r2.stderr:
+    sys.stderr.write(f"FAIL [r14_p1_3 warm cache stats]: expected build_pkg_hit>=1 without fallback, got:\n{r2.stderr}\n")
     sys.exit(1)
 o2 = subprocess.check_output([bin2], text=True).replace("\r\n", "\n").strip()
 if o2 != "warm:" + expected:
     sys.stderr.write(f"FAIL [r14_p1_3 warm]: expected {'warm:' + expected!r}, got {o2!r}\n")
     sys.exit(1)
-print(f"PASS [r14_p1_3_bpkg]: {o1} (warm hit verified, {len(bpkgs)} bpkg files)")
+print(f"PASS [r14_p1_3_bpkg]: {o1} (build_pkg_hit={m_hit.group(1)}, up_bpkgs={len(up_bpkgs)})")
 PYEOF
 
 # 20d. P2-1: Direct unit test of `freshSlotOwnedBefore` & `importTrialType`
@@ -2955,5 +2965,335 @@ if [ "$R14_P2_1_OUT" != "p2_1_ok" ]; then
     exit 1
 fi
 echo "PASS [r14_p2_1_slots]: $R14_P2_1_OUT"
+
+# ==============================================================================
+# 21. Round 15 regressions:
+#     21a. P1-1: Suffix/infix loop-control guard (`break`/`continue` outside A rejected at exact line, outer loop & B-cond legal, lambda rejected)
+#     21b. P1-2: Late-failing Candidate A linear `calls=N` (4 & 14 layers + alternating types 14 layers + distinct outer vs lambda runtime values)
+#     21c. P1-3: Hoisted generic operator LHS propagates type into RHS destructuring (`pair(...) <##> ((a, b)) -> ...`, `let p` control, nested/shadow)
+#     21d. P2-1: Single append-only `Vec` undo trail (inner-commit+outer-rollback, inner-rollback+outer-continue, linear trail ops 16 vs 32)
+# ==============================================================================
+
+# 21a. P1-1: Suffix `break`/`continue` loop-control checks
+cat > "$TMP_DIR/r15_suffix_break.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+def (<+>)(a: Int, b: Int -> Box): Bool = false
+def (<~>)(a: Void, b: Void): Void = ()
+def (<++>)(u: Void, f: Flag): Void = ()
+def test(value: Void, tick: Int): Void =
+    while 0 <+> Box { value } <~> ({
+        break;
+        while 0 <+> Box { value } <++> Flag { tick }
+    }) <++> Flag { tick }
+def main(): Void = test((), 1)
+EOF
+assert_diag "r15_suffix_break" "$TMP_DIR/r15_suffix_break.sdr" "Control-flow error" ":8:9:"
+
+cat > "$TMP_DIR/r15_suffix_continue.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+def (<+>)(a: Int, b: Int -> Box): Bool = false
+def (<~>)(a: Void, b: Void): Void = ()
+def (<++>)(u: Void, f: Flag): Void = ()
+def test(value: Void, tick: Int): Void =
+    while 0 <+> Box { value } <~> ({
+        continue;
+        while 0 <+> Box { value } <++> Flag { tick }
+    }) <++> Flag { tick }
+def main(): Void = test((), 1)
+EOF
+assert_diag "r15_suffix_continue" "$TMP_DIR/r15_suffix_continue.sdr" "Control-flow error" ":8:9:"
+
+cat > "$TMP_DIR/r15_suffix_loop_controls.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+def (<+>)(a: Int, b: Int -> Box): Bool = false
+def (<++>)(a: Int, b: Box): Box = b
+def (<~>)(a: Void, b: Void): Void = ()
+def (<~~>)(b: Box, u: Void): Box = b
+def (<|>)(u: Void, f: Flag): Void = ()
+def (===)(b: Box, f: Int -> Flag): Bool = false
+
+def outerLoopOk(value: Void, tick: Int): Void =
+    while (true) {
+        while 0 <+> Box { value } <~> ({
+            break;
+            while 0 <+> Box { value } <|> Flag { tick }
+        }) <|> Flag { tick }
+    }
+
+def candBCondBreakOk(value: Int, tick: Void): Void =
+    while 0 <++> Box { value } <~~> ({
+        break;
+        while 0 <++> Box { value } === Flag { tick }
+    }) === Flag { tick }
+
+def main(): Void = { outerLoopOk((), 1); candBCondBreakOk(1, ()); printLn("ok") }
+EOF
+assert_fmt_invariant "r15_suffix_loop_controls" "$TMP_DIR/r15_suffix_loop_controls.sdr" "ok"
+
+cat > "$TMP_DIR/r15_candb_lam_break.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+def (<#>)(a: Int, f: Int -> Bool): Bool = false
+def (<~>)(b: Box, u: Void): Box = b
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def test(value: Int, tick: Void): Void =
+    while (true) {
+        while 0 <#> x -> Box { value } <~> ({
+            break;
+            while 0 <#> y -> Box { value } === Flag { tick }
+        }) === Flag { tick }
+    }
+def main(): Void = test(1, ())
+EOF
+set +e
+"$ABS_SIDRA" check --no-project --no-cache "$TMP_DIR/r15_candb_lam_break.sdr" >/dev/null 2>&1
+R15_LAM_RC=$?
+set -e
+if [ "$R15_LAM_RC" -eq 0 ]; then
+    echo "FAIL [r15_candb_lam_break]: expected break across lambda to be rejected" >&2
+    exit 1
+fi
+echo "PASS [r15_candb_lam_break]: rejected break across lambda inside outer loop"
+
+# 21b. P1-2: Late-failing Candidate A linear calls (4 & 14 layers + alternating types 14 layers + distinct runtime values)
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT" << 'PYEOF'
+import os, re, subprocess, sys, time
+sidra, rt, tmp, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+def check_counts(name, src, expect_calls):
+    p = os.path.join(tmp, f"{name}.sdr")
+    with open(p, "w") as f:
+        f.write(src)
+    env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1", SIDRA_TRACE_LOADER_REWRITE_COUNT="1")
+    t0 = time.monotonic()
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [{name}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    mc = re.search(r"\[ambig\] calls=(\d+)", r.stderr)
+    mr = re.search(r"\[loader\] mod= rewrites=(\d+)", r.stderr)
+    calls = int(mc.group(1)) if mc else -1
+    rw = int(mr.group(1)) if mr else -1
+    if calls != expect_calls or dt > 2.0:
+        sys.stderr.write(f"FAIL [{name}]: expected calls={expect_calls}, got {calls} ({dt:.3f}s)\n")
+        sys.exit(1)
+    return calls, rw, dt
+
+def gen_late_fail(depth):
+    inner = "()"
+    for _ in range(depth):
+        inner = f"while u <#> u -> Box {{ value }} <+> ({inner}) === Flag {{ tick }}"
+    return f"""data Box {{ value: Void }}
+data Flag {{ tick: Int }}
+def (<#>)(i: Int, f: Int -> t): Bool = false
+def (<+>)(b: t, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def test(u: Int, value: Void, tick: Void): Void =
+    {inner}
+def main(): Void = test(0, (), ())
+"""
+
+def gen_late_fail_alt(depth):
+    inner = "()"
+    for i in range(depth - 1, -1, -1):
+        op = "<##>" if (i % 2 == 0) else "<###>"
+        inner = f"while u {op} u -> Box {{ value }} <+> ({inner}) === Flag {{ tick }}"
+    return f"""data Box {{ value: Void }}
+data Flag {{ tick: Int }}
+def (<##>)(x: a, f: String -> t): Bool = false
+def (<###>)(x: a, f: Int -> t): Bool = false
+def (<+>)(b: t, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def test(u: Int, value: Void, tick: Void): Void =
+    {inner}
+def main(): Void = test(0, (), ())
+"""
+
+c4, rw4, dt4 = check_counts("r15_late_fail4", gen_late_fail(4), 4)
+c14, rw14, dt14 = check_counts("r15_late_fail14", gen_late_fail(14), 14)
+assert rw14 < rw4 * 4, (rw4, rw14)
+ca14, rwa14, dta14 = check_counts("r15_late_fail_alt14", gen_late_fail_alt(14), 14)
+print(f"PASS [r15_late_fail]: d=4 calls={c4} rw={rw4} ({dt4:.3f}s), d=14 calls={c14} rw={rw14} ({dt14:.3f}s), alt14 calls={ca14} ({dta14:.3f}s)")
+
+# Distinct outer vs lambda values for same-named `u`
+p_val = os.path.join(tmp, "r15_diff_values.sdr")
+b_val = os.path.join(tmp, "r15_diff_values" + exe_ext)
+with open(p_val, "w") as f:
+    f.write("""use std.str.intToStr
+data Box { value: Void }
+data Flag { tick: Int }
+def (<#>)(i: Int, f: Int -> t): Bool = { let _ = f(77); false }
+def (<+>)(b: t, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def (<++>)(b: Box, f: Flag): Void = ()
+def log(tag: String, x: Int): Void = printLn(tag + ":" + intToStr(x))
+
+def testBWins(u: Int, value: Void, tick: Void): Void =
+    while u <#> u -> Box { value } <+> ({
+        log("B", u);
+        while u <#> u -> Box { value } <+> (log("B2", u)) === Flag { tick }
+    }) === Flag { tick }
+
+def testAWins(u: Int, value: Void, tick: Int): Void =
+    while u <#> u -> Box { value } <+> ({
+        log("A", u);
+        while u <#> u -> Box { value } <+> (log("A2", u)) <++> Flag { tick }
+    }) <++> Flag { tick }
+
+def main(): Void = {
+    testBWins(10, (), ());
+    testAWins(10, (), 1)
+}
+""")
+r = subprocess.run([sidra, "build", "--no-project", "--no-cache", "--runtime", rt, p_val, "-o", b_val], capture_output=True, text=True)
+if r.returncode != 0:
+    sys.stderr.write(f"FAIL [r15_diff_values]: {r.stderr}\n")
+    sys.exit(1)
+got = "|".join(subprocess.check_output([b_val], text=True).replace("\r\n", "\n").strip().splitlines())
+if got != "B:77|B2:77|A:10|A2:10":
+    sys.stderr.write(f"FAIL [r15_diff_values]: expected B:77|B2:77|A:10|A2:10, got {got!r}\n")
+    sys.exit(1)
+print(f"PASS [r15_diff_values]: {got}")
+PYEOF
+
+# 21c. P1-3: Hoisted generic operator LHS propagates type into RHS destructuring
+cat > "$TMP_DIR/r15_hoisted_lhs_generic.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+data Wrap { inner: Bool }
+def (<++>)(u: Void, f: Flag): Void = ()
+def (<##>)(x: t, f: t -> (Int -> Box)): Bool = false
+def (<*>)(b: Bool, x: t): t = x
+def pass(u: Void): Bool = false
+def pair(u: Void): (Bool, Int) = (true, 1)
+def nestedPair(u: Void): (Int, (Bool, Wrap)) = (7, (true, Wrap { inner: false }))
+
+def testDirect(value: Void, tick: Int): Void =
+    while pair(while (false) () <++> Flag { tick }) <##> ((a, b)) ->
+        pass(while (a) () <++> Flag { tick }) <*> Box { value } <++> Flag { tick }
+
+def testLetControl(value: Void, tick: Int): Void = {
+    let p = pair(while (false) () <++> Flag { tick });
+    while p <##> ((a, b)) ->
+        pass(while (a) () <++> Flag { tick }) <*> Box { value } <++> Flag { tick }
+}
+
+def testNestedShadow(a: Int, w: Int, value: Void, tick: Int): Void =
+    while nestedPair(while (false) () <++> Flag { tick }) <##> ((x, (a, Wrap { inner: w }))) ->
+        pass(while (a && w) () <++> Flag { tick }) <*> Box { value } <++> Flag { tick }
+
+def main(): Void = {
+    testDirect((), 1);
+    testLetControl((), 1);
+    testNestedShadow(99, 88, (), 1);
+    printLn("ok")
+}
+EOF
+assert_fmt_invariant "r15_hoisted_lhs_generic" "$TMP_DIR/r15_hoisted_lhs_generic.sdr" "ok"
+
+# 21d. P2-1: Single append-only Vec undo trail unit test (nested commit/rollback & linear ops)
+cat > "$TMP_DIR/r15_p2_1_trail.sdr" << 'EOF'
+use ast.{Type, TyCon, TyFresh, typesEqual}
+use infer.unify.{
+    initInferCtx, freshVar, substGetSlot, substInsertSlot,
+    tySubstPushTxn, tySubstCommitNestedTxn, tySubstRollbackNestedTxn, tySubstTrailOps
+}
+use std.option.{Some, None}
+use std.str.intToStr
+
+def slotOf(t: Type): Int = match t { TyFresh(s) -> s, _ -> -1 }
+
+def runChain(depth: Int): Int = {
+    let ctx = initInferCtx();
+    let slots = cell Nil;
+    let i = cell 0;
+    while (@i < depth) {
+        slots <- Cons(slotOf(freshVar(ctx)), @slots);
+        i <- @i + 1
+    };
+    let opsBefore = tySubstTrailOps(ctx.subst);
+    let marks = cell Nil;
+    let cur = cell (@slots);
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(sl, rest) -> {
+                let m = tySubstPushTxn(ctx.subst);
+                marks <- Cons(m, @marks);
+                substInsertSlot(ctx.subst, sl, TyCon("Int"));
+                cur <- rest
+            },
+            Nil -> (),
+        }
+    };
+    let cm = cell (@marks);
+    while (match @cm { Nil -> false, _ -> true }) {
+        match @cm {
+            Cons(m, rest) -> {
+                tySubstCommitNestedTxn(ctx.subst, m);
+                cm <- rest
+            },
+            Nil -> (),
+        }
+    };
+    tySubstTrailOps(ctx.subst) - opsBefore
+}
+
+def main(): Void = {
+    let ctx = initInferCtx();
+    let s1 = slotOf(freshVar(ctx));
+    let s2 = slotOf(freshVar(ctx));
+    let s3 = slotOf(freshVar(ctx));
+
+    let mOuter = tySubstPushTxn(ctx.subst);
+    substInsertSlot(ctx.subst, s1, TyCon("Int"));
+    let mInner = tySubstPushTxn(ctx.subst);
+    substInsertSlot(ctx.subst, s2, TyCon("Bool"));
+    tySubstCommitNestedTxn(ctx.subst, mInner);
+    match substGetSlot(ctx.subst, s2) {
+        Some(t) if (typesEqual(t, TyCon("Bool"))) -> (),
+        _ -> panic("inner commit did not keep s2"),
+    };
+    tySubstRollbackNestedTxn(ctx.subst, mOuter);
+    match (substGetSlot(ctx.subst, s1), substGetSlot(ctx.subst, s2)) {
+        (None, None) -> (),
+        _ -> panic("outer rollback did not undo committed inner write"),
+    };
+
+    let mOuter2 = tySubstPushTxn(ctx.subst);
+    substInsertSlot(ctx.subst, s1, TyCon("String"));
+    let mInner2 = tySubstPushTxn(ctx.subst);
+    substInsertSlot(ctx.subst, s2, TyCon("Float"));
+    substInsertSlot(ctx.subst, s1, TyCon("Bool"));
+    tySubstRollbackNestedTxn(ctx.subst, mInner2);
+    match (substGetSlot(ctx.subst, s1), substGetSlot(ctx.subst, s2)) {
+        (Some(t), None) if (typesEqual(t, TyCon("String"))) -> (),
+        _ -> panic("inner rollback failed to restore s1/s2"),
+    };
+    substInsertSlot(ctx.subst, s3, TyCon("Char"));
+    tySubstCommitNestedTxn(ctx.subst, mOuter2);
+    match (substGetSlot(ctx.subst, s1), substGetSlot(ctx.subst, s2), substGetSlot(ctx.subst, s3)) {
+        (Some(t1), None, Some(t3)) if (typesEqual(t1, TyCon("String")) && typesEqual(t3, TyCon("Char"))) -> (),
+        _ -> panic("outer commit after inner rollback failed"),
+    };
+
+    let ops16 = runChain(16);
+    let ops32 = runChain(32);
+    if (ops16 != 16 || ops32 != 32) {
+        panic("non-linear trail ops: ops16=" + intToStr(ops16) + " ops32=" + intToStr(ops32))
+    };
+    printLn("p2_1_trail_ok:" + intToStr(ops16) + ":" + intToStr(ops32))
+}
+EOF
+"$ABS_SIDRA" build --no-cache --runtime "$ABS_RT" "$TMP_DIR/r15_p2_1_trail.sdr" -o "$TMP_DIR/r15_p2_1_trail$EXE_EXT"
+R15_TRAIL_OUT="$("$TMP_DIR/r15_p2_1_trail$EXE_EXT" | tr -d '\r')"
+if [ "$R15_TRAIL_OUT" != "p2_1_trail_ok:16:32" ]; then
+    echo "FAIL [r15_p2_1_trail]: expected 'p2_1_trail_ok:16:32', got '$R15_TRAIL_OUT'" >&2
+    exit 1
+fi
+echo "PASS [r15_p2_1_trail]: $R15_TRAIL_OUT"
 
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
