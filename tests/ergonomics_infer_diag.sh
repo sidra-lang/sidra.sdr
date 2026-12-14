@@ -2735,7 +2735,7 @@ def check_counts(name, src, expect_calls):
         f.write(src)
     env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1", SIDRA_TRACE_LOADER_REWRITE_COUNT="1")
     t0 = time.monotonic()
-    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env)
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env, timeout=10)
     dt = time.monotonic() - t0
     if r.returncode != 0:
         sys.stderr.write(f"FAIL [{name}]: rc={r.returncode} {r.stderr}\n")
@@ -2892,8 +2892,8 @@ if r2.returncode != 0:
     sys.exit(1)
 import re as _re
 m_hit = _re.search(r"build_pkg_hit=(\d+)", r2.stderr)
-if not m_hit or int(m_hit.group(1)) < 1 or "mod_sig_fallback=1" in r2.stderr:
-    sys.stderr.write(f"FAIL [r14_p1_3 warm cache stats]: expected build_pkg_hit>=1 without fallback, got:\n{r2.stderr}\n")
+if not m_hit or int(m_hit.group(1)) != 2 or "mod_sig_fallback=1" in r2.stderr:
+    sys.stderr.write(f"FAIL [r14_p1_3 warm cache stats]: expected build_pkg_hit=2 without fallback, got:\n{r2.stderr}\n")
     sys.exit(1)
 o2 = subprocess.check_output([bin2], text=True).replace("\r\n", "\n").strip()
 if o2 != "warm:" + expected:
@@ -3035,7 +3035,7 @@ assert_fmt_invariant "r15_suffix_loop_controls" "$TMP_DIR/r15_suffix_loop_contro
 
 cat > "$TMP_DIR/r15_candb_lam_break.sdr" << 'EOF'
 data Box { value: Int }
-data Flag { tick: Int }
+data Flag { other: Int }
 def (<#>)(a: Int, f: Int -> Bool): Bool = false
 def (<~>)(b: Box, u: Void): Box = b
 def (===)(b: Box, f: Int -> Flag): Bool = false
@@ -3043,20 +3043,48 @@ def test(value: Int, tick: Void): Void =
     while (true) {
         while 0 <#> x -> Box { value } <~> ({
             break;
-            while 0 <#> y -> Box { value } === Flag { tick }
+            ()
         }) === Flag { tick }
     }
 def main(): Void = test(1, ())
 EOF
 set +e
-"$ABS_SIDRA" check --no-project --no-cache "$TMP_DIR/r15_candb_lam_break.sdr" >/dev/null 2>&1
+R15_LAM_OUT="$("$ABS_SIDRA" check --no-project --no-cache "$TMP_DIR/r15_candb_lam_break.sdr" 2>&1)"
 R15_LAM_RC=$?
 set -e
-if [ "$R15_LAM_RC" -eq 0 ]; then
-    echo "FAIL [r15_candb_lam_break]: expected break across lambda to be rejected" >&2
+if [ "$R15_LAM_RC" -eq 0 ] || ! echo "$R15_LAM_OUT" | grep -q '9:13: error\[Control-flow error\]: `break` can only be used inside a `for` or `while` loop'; then
+    echo "FAIL [r15_candb_lam_break]: expected exact 9:13 Control-flow error for break across lambda, got rc=$R15_LAM_RC: $R15_LAM_OUT" >&2
     exit 1
 fi
-echo "PASS [r15_candb_lam_break]: rejected break across lambda inside outer loop"
+echo "PASS [r15_candb_lam_break]: rejected break across lambda with exact 9:13 Control-flow error"
+
+# Deferred `?` + suffix `break` outside loop must also report exact Control-flow error
+cat > "$TMP_DIR/r15_try_suffix_break.sdr" << 'EOF'
+use std.option.{Option, Some}
+data Box { value: Int }
+data Flag { tick: Int }
+def (<+>)(i: Int, f: Int -> Box): Bool = false
+def (<~>)(a: Void, b: Void): Void = ()
+def (<|>)(u: Void, f: Flag): Void = ()
+def optZero(): Option Int = Some(0)
+def test(value: Void, tick: Int): Option Void = {
+    while optZero()? <+> Box { value } <~> ({
+        break;
+        while optZero()? <+> Box { value } <|> Flag { tick }
+    }) <|> Flag { tick };
+    Some(())
+}
+def main(): Void = { let _ = test((), 1); () }
+EOF
+set +e
+R15_TRY_BRK_OUT="$("$ABS_SIDRA" check --no-project --no-cache "$TMP_DIR/r15_try_suffix_break.sdr" 2>&1)"
+R15_TRY_BRK_RC=$?
+set -e
+if [ "$R15_TRY_BRK_RC" -eq 0 ] || ! echo "$R15_TRY_BRK_OUT" | grep -q '10:9: error\[Control-flow error\]: `break` can only be used inside a `for` or `while` loop'; then
+    echo "FAIL [r15_try_suffix_break]: expected exact 10:9 Control-flow error, got rc=$R15_TRY_BRK_RC: $R15_TRY_BRK_OUT" >&2
+    exit 1
+fi
+echo "PASS [r15_try_suffix_break]: rejected deferred-? suffix break with exact 10:9 Control-flow error"
 
 # 21b. P1-2: Late-failing Candidate A linear calls (4 & 14 layers + alternating types 14 layers + distinct runtime values)
 "$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT" << 'PYEOF'
@@ -3069,7 +3097,7 @@ def check_counts(name, src, expect_calls):
         f.write(src)
     env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1", SIDRA_TRACE_LOADER_REWRITE_COUNT="1")
     t0 = time.monotonic()
-    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env)
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env, timeout=10)
     dt = time.monotonic() - t0
     if r.returncode != 0:
         sys.stderr.write(f"FAIL [{name}]: rc={r.returncode} {r.stderr}\n")
@@ -3295,5 +3323,322 @@ if [ "$R15_TRAIL_OUT" != "p2_1_trail_ok:16:32" ]; then
     exit 1
 fi
 echo "PASS [r15_p2_1_trail]: $R15_TRAIL_OUT"
+
+# =====================================================================
+# 22. Round 16 regressions (P1-1 ExFor/ExAmbigCond free-var scoping,
+#     P1-2 constrained poly-slot linear hoisting + soundness guards,
+#     P1-3 lexical-scope-preserving placeholder restoration + mod alias)
+# =====================================================================
+
+# 22a. P1-1: `for` pattern binder inside hoisted suffix is NOT captured as outer free var
+cat > "$TMP_DIR/r16_for_shadow.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+def (<#>)(i: Int, f: Int -> (Int -> Box)): Bool = false
+def (<~>)(a: Void, b: Void): Void = ()
+def (<++>)(u: Void, f: Flag): Void = ()
+def take(x: Int): Void = ()
+def takeStr(s: String): Void = ()
+
+def grouped(value: Void, tick: Int): Void =
+    while (0 <#> u -> Box) { value } <~> ({
+        for u in [1] { take(u) };
+        while (false) () <++> Flag { tick }
+    }) <++> Flag { tick }
+
+def shorthand(value: Void, tick: Int): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        for u in [1] { take(u) };
+        while (false) () <++> Flag { tick }
+    }) <++> Flag { tick }
+
+def destrFor(value: Void, tick: Int): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        for (u, v) in [(1, 2)] { take(u); take(v) };
+        while (false) () <++> Flag { tick }
+    }) <++> Flag { tick }
+
+def outerDiffType(u: String, value: Void, tick: Int): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        takeStr(u);
+        for u in [1] { take(u) };
+        while (false) () <++> Flag { tick }
+    }) <++> Flag { tick }
+
+def iterOuterRef(u: List Int, value: Void, tick: Int): Void =
+    while 0 <#> u -> Box { value } <~> ({
+        for u in u { take(u) };
+        while (false) () <++> Flag { tick }
+    }) <++> Flag { tick }
+
+def nestedNoOuterU(value: Void, tick: Int): Void =
+    while 0 <#> u -> Box { value } <~> (
+        while 0 <#> u -> Box { value } <~> ({
+            for u in [1] { take(u) };
+            while (false) () <++> Flag { tick }
+        }) <++> Flag { tick }
+    ) <++> Flag { tick }
+
+def main(): Void = {
+    grouped((), 1);
+    shorthand((), 1);
+    destrFor((), 1);
+    outerDiffType("ok", (), 1);
+    iterOuterRef([1, 2], (), 1);
+    nestedNoOuterU((), 1);
+    printLn("r16_p1_1_ok")
+}
+EOF
+assert_fmt_invariant "r16_for_shadow" "$TMP_DIR/r16_for_shadow.sdr" "r16_p1_1_ok"
+
+# 22b. P1-2: Heterogeneous capture constrained after/before nested ambig stays O(N),
+#      while genuinely type-dependent inner syntax choices still roll back soundly
+"$PYTHON" - "$ABS_SIDRA" "$TMP_DIR" << 'PYEOF'
+import os, re, subprocess, sys, time
+sidra, tmp = sys.argv[1], sys.argv[2]
+
+def check_counts(name, src, expect_calls):
+    p = os.path.join(tmp, f"{name}.sdr")
+    with open(p, "w") as f:
+        f.write(src)
+    env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1", SIDRA_TRACE_LOADER_REWRITE_COUNT="1")
+    t0 = time.monotonic()
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env, timeout=10)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [{name}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    mc = re.search(r"\[ambig\] calls=(\d+)", r.stderr)
+    calls = int(mc.group(1)) if mc else -1
+    if calls != expect_calls or dt > 2.0:
+        sys.stderr.write(f"FAIL [{name}]: expected calls={expect_calls}, got {calls} ({dt:.3f}s)\n")
+        sys.exit(1)
+    return calls, dt
+
+def gen_constrained(depth, pre=False, swap=False):
+    if not swap:
+        outer_ty, lam_ty, need, arg = "Int", "String", "needString(u)", "0"
+    else:
+        outer_ty, lam_ty, need, arg = "String", "Int", "needInt(u)", '"hi"'
+    inner = f"while 0 <#> u -> Box {{ value }} <+> ({need}) === Flag {{ tick }}"
+    for _ in range(depth - 1):
+        if pre:
+            inner = f"while 0 <#> u -> Box {{ value }} <+> ({{ {need}; {inner} }}) === Flag {{ tick }}"
+        else:
+            inner = f"while 0 <#> u -> Box {{ value }} <+> ({{ {inner}; {need} }}) === Flag {{ tick }}"
+    return f"""data Box {{ value: Void }}
+data Flag {{ tick: Int }}
+def (<#>)(i: Int, f: {lam_ty} -> t): Bool = false
+def (<+>)(b: t, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def needString(s: String): Void = ()
+def needInt(x: Int): Void = ()
+def test(u: {outer_ty}, value: Void, tick: Void): Void =
+    {inner}
+def main(): Void = test({arg}, (), ())
+"""
+
+c4, dt4 = check_counts("r16_constrained_4", gen_constrained(4), 4)
+c14, dt14 = check_counts("r16_constrained_14", gen_constrained(14), 14)
+c14_pre, dt14_pre = check_counts("r16_constrained_pre_14", gen_constrained(14, pre=True), 14)
+c14_sw, dt14_sw = check_counts("r16_constrained_swap_14", gen_constrained(14, swap=True), 14)
+c14_sw_pre, dt14_sw_pre = check_counts("r16_constrained_swap_pre_14", gen_constrained(14, pre=True, swap=True), 14)
+
+inner_c = "while 0 <#> u -> Box { value } <+> (onlyStr(u)) === Flag { tick }"
+for _ in range(13):
+    inner_c = f"while 0 <#> u -> Box {{ value }} <+> ({{ {inner_c}; onlyStr(u) }}) === Flag {{ tick }}"
+c14_concept, dt14_concept = check_counts("r16_constrained_concept_14", f"""concept OnlyStr a {{ def onlyStr(x: a): Void }}
+instance OnlyStr String {{ def onlyStr(x: String): Void = () }}
+data Box {{ value: Void }}
+data Flag {{ tick: Int }}
+def (<#>)(i: Int, f: String -> t): Bool = false
+def (<+>)(b: t, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def test(u: Int, value: Void, tick: Void): Void =
+    {inner_c}
+def main(): Void = test(0, (), ())
+""", 14)
+
+inner_id = "while 0 <#> u -> Box { value } <+> ({ let _ = id(u); () }) === Flag { tick }"
+for _ in range(13):
+    inner_id = f"while 0 <#> u -> Box {{ value }} <+> ({{ {inner_id}; let _ = id(u); () }}) === Flag {{ tick }}"
+c14_id, dt14_id = check_counts("r16_constrained_id_14", f"""def id(x: a): a = x
+data Box {{ value: Void }}
+data Flag {{ tick: Int }}
+def (<#>)(i: Int, f: String -> t): Bool = false
+def (<+>)(b: t, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def test(u: Int, value: Void, tick: Void): Void =
+    {inner_id}
+def main(): Void = test(0, (), ())
+""", 14)
+
+# Soundness guards: inner AchCall / pending-field depending on heterogeneous `u` must roll back cleanly
+for gname, gsrc in [
+    ("r16_sound_achcall", """data Box { value: Int }
+data Flag { tick: Int }
+def (<#>)(i: Int, f: (() -> Bool) -> (Int -> Box)): Bool = false
+def (<~>)(v: Void, x: Void): Void = ()
+def (<++>)(v: Void, f: Flag): Void = ()
+def testA(u: Bool, value: Void, tick: Int): Void =
+    while 0 <#> u -> Box { value } <~> (while (u) () <++> Flag { tick }) <++> Flag { tick }
+def main(): Void = testA(false, (), 1)
+"""),
+    ("r16_sound_field", """data Rec { foo: Int }
+data Box { value: Int }
+data Flag { tick: Int }
+def (<#>)(i: Int, f: Int -> (Int -> Box)): Bool = false
+def (<~>)(v: Void, x: Int): Void = ()
+def (<++>)(v: Void, f: Flag): Void = ()
+def (<:>)(v: Void, x: Int): Int = x
+def (<*>)(b: Int, f: Flag): Int = b
+def testFieldA(u: Rec, value: Void, tick: Int): Void =
+    while 0 <#> u -> Box { value } <~> (
+        while 0 <#> z -> Box { value } <:> u.foo <*> Flag { tick }
+    ) <++> Flag { tick }
+def main(): Void = testFieldA(Rec(7), (), 1)
+"""),
+]:
+    gp = os.path.join(tmp, f"{gname}.sdr")
+    with open(gp, "w") as f:
+        f.write(gsrc)
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", gp], capture_output=True, text=True, timeout=10)
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [{gname}]: {r.stderr}\n")
+        sys.exit(1)
+
+print(f"PASS [r16_p1_2_constrained]: d4={c4} ({dt4:.3f}s), d14={c14} ({dt14:.3f}s), pre14={c14_pre}, swap14={c14_sw}/{c14_sw_pre}, concept14={c14_concept}, id14={c14_id}")
+PYEOF
+
+# 22c. P1-3: Placeholder restoration preserves enclosing lexical bindings (2nd lambda / destructuring / let / match / mod alias)
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT" << 'PYEOF'
+import os, re, subprocess, sys
+sidra, rt, tmp, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+proj = os.path.join(tmp, "r16_p1_3_proj")
+os.makedirs(os.path.join(proj, "src"), exist_ok=True)
+with open(os.path.join(proj, "sidra.toml"), "w") as f:
+    f.write('[package]\nname = "r16_p1_3"\nversion = "0.1.0"\n')
+with open(os.path.join(proj, "src", "mod_u.sdr"), "w") as f:
+    f.write("pub def u: Int = 99\npub def x: Int = 88\n")
+with open(os.path.join(proj, "src", "main.sdr"), "w") as f:
+    f.write("""use mod_u.u
+use mod_u as m
+use std.str.intToStr
+data Rec { x: Int }
+data Box { value: Int }
+data Flag { tick: Int }
+def (<#>)(i: Int, f: Int -> (Int -> Box)): Bool = false
+def (<#@>)(i: Int, f: Rec -> (Int -> Box)): Bool = false
+def (<++>)(v: Void, f: Int -> Flag): String =
+    if (f(7).tick == 7) "local" else "wrong"
+def (<++%>)(v: Void, f: Int -> Flag): Int = f(7).tick
+def (<++$>)(v: Void, f: ((Int, Int)) -> Flag): Int = f((7, 1)).tick
+def (<++@>)(v: Void, f: Rec -> Flag): Int = f(Rec(7)).tick
+def (<|>)(v: Void, f: Flag): Void = ()
+def (<*>)(x: Int, f: Flag): Flag = Flag(x)
+
+def testLam(value: Void, tick: Int): String =
+    while 0 <#> u -> Box { value } <++> u -> ({
+        while (false) () <|> Flag { tick };
+        u
+    }) <*> Flag { tick }
+
+def testDestr(value: Void, tick: Int): Int =
+    while 0 <#> u -> Box { value } <++$> ((u, _)) -> ({
+        while (false) () <|> Flag { tick };
+        u
+    }) <*> Flag { tick }
+
+def testLetOuter(value: Void, tick: Int): Int =
+    while 0 <#> u -> Box { value } <++%> k -> {
+        let u = k;
+        ({
+            while (false) () <|> Flag { tick };
+            u
+        }) <*> Flag { tick }
+    }
+
+def testMatchOuter(value: Void, tick: Int): Int =
+    while 0 <#> u -> Box { value } <++%> k -> match (k, 1) {
+        (u, _) -> ({
+            while (false) () <|> Flag { tick };
+            u
+        }) <*> Flag { tick },
+    }
+
+def testModRead(value: Void, tick: Int): Int =
+    while 0 <#> u -> Box { value } <++%> k -> ({
+        while (false) () <|> Flag { tick };
+        u
+    }) <*> Flag { tick }
+
+def testAliasShadow(value: Void, tick: Int): Int =
+    while 0 <#@> m -> Box { value } <++@> m -> ({
+        while (false) () <|> Flag { tick };
+        m.x
+    }) <*> Flag { tick }
+
+def testAliasModRead(value: Void, tick: Int): Int =
+    while 0 <#@> m -> Box { value } <++%> k -> ({
+        while (false) () <|> Flag { tick };
+        m.x
+    }) <*> Flag { tick }
+
+def main(): Void =
+    printLn(
+        testLam((), 1)
+        + "|" + intToStr(testDestr((), 1))
+        + "|" + intToStr(testLetOuter((), 1))
+        + "|" + intToStr(testMatchOuter((), 1))
+        + "|" + intToStr(testModRead((), 1))
+        + "|" + intToStr(testAliasShadow((), 1))
+        + "|" + intToStr(testAliasModRead((), 1))
+    )
+""")
+bin_p = os.path.join(tmp, "r16_p1_3_app" + exe_ext)
+r = subprocess.run([sidra, "build", "--no-cache", "--runtime", rt, "-o", bin_p], cwd=proj, capture_output=True, text=True, timeout=30)
+if r.returncode != 0:
+    sys.stderr.write(f"FAIL [r16_p1_3 build]: {r.stderr}\n")
+    sys.exit(1)
+out = subprocess.check_output([bin_p], text=True, timeout=10).replace("\r\n", "\n").strip()
+exp = "local|7|7|7|99|7|88"
+if out != exp:
+    sys.stderr.write(f"FAIL [r16_p1_3 run]: expected {exp!r}, got {out!r}\n")
+    sys.exit(1)
+
+# 14-layer module alias m.x in ExBlock must remain strictly O(N)
+proj14 = os.path.join(tmp, "r16_p1_3_alias14")
+os.makedirs(os.path.join(proj14, "src"), exist_ok=True)
+with open(os.path.join(proj14, "sidra.toml"), "w") as f:
+    f.write('[package]\nname = "r16_alias14"\nversion = "0.1.0"\n')
+with open(os.path.join(proj14, "src", "mod_u.sdr"), "w") as f:
+    f.write("pub def x: Int = 88\n")
+inner_blk = "while 0 <#@> m -> Box { value } <+> ({ m.x }) === Flag { tick }"
+for _ in range(13):
+    inner_blk = f"while 0 <#@> m -> Box {{ value }} <+> ({{ {inner_blk}; m.x }}) === Flag {{ tick }}"
+with open(os.path.join(proj14, "src", "main.sdr"), "w") as f:
+    f.write(f"""use mod_u as m
+data Rec {{ x: Int }}
+data Box {{ value: Void }}
+data Flag {{ tick: Int }}
+def (<#@>)(i: Int, f: Rec -> t): Bool = false
+def (<+>)(b: t, v: Int): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def test(value: Void, tick: Void): Void =
+    {inner_blk}
+def main(): Void = test((), ())
+""")
+env14 = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1")
+r14 = subprocess.run([sidra, "check", "--no-cache"], cwd=proj14, capture_output=True, text=True, env=env14, timeout=10)
+if r14.returncode != 0:
+    sys.stderr.write(f"FAIL [r16_p1_3_alias14]: {r14.stderr}\n")
+    sys.exit(1)
+mc = re.search(r"\[ambig\] calls=(\d+)", r14.stderr)
+if not mc or int(mc.group(1)) != 14:
+    sys.stderr.write(f"FAIL [r16_p1_3_alias14]: expected calls=14, got:\n{r14.stderr}\n")
+    sys.exit(1)
+print(f"PASS [r16_p1_3_multimodule]: {out} (alias14 calls={mc.group(1)})")
+PYEOF
 
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"

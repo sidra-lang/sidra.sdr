@@ -36,7 +36,7 @@ use ast.{
     ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExMatch, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause, FnContract,
-    AmbigPostfix, ApfCall, ApfField, ApfTry, AmbigTailItem, DeferredTryInfo, AmbigCondHead, AchOp, AchCall, AchHeader, AmbigCondInfo, ExAmbigCond, ambigLhsRightEdgeBoundNames,
+    AmbigPostfix, ApfCall, ApfField, ApfTry, AmbigTailItem, DeferredTryInfo, AmbigCondHead, AchOp, AchCall, AchHeader, AmbigCondInfo, ExAmbigCond, ambigLhsRightEdgeBoundNames, ambigSecondRightEdgeBoundNames,
     encodeOpName, decodeOpName, builtinBinOpFromStr, infixPrecedence, isRightAssocOp, wrapUnaryPrefixChain,
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl,
@@ -1612,6 +1612,81 @@ def ambigReferencedBoundDecls(f: Form, boundDecls: List VarDecl): List VarDecl =
     },
 }
 
+def ambigRecordPolySlotsInType(ctx: InferCtx, ty: Type, recordRef: Bool, recordLive: Bool): Void = match ty {
+    TyFresh(slot) ->
+        if (mapContains(ctx.ambigActivePolySlots, slot)) {
+            if (recordRef) {
+                ctx.ambigPolyRefSlots <- Cons(slot, @ctx.ambigPolyRefSlots);
+                ctx.ambigPolyRefLen <- @ctx.ambigPolyRefLen + 1
+            };
+            if (recordLive && typeContainsFresh(zonkTypeReadOnly(ctx.subst, TyFresh(slot)))) {
+                ctx.ambigPolyLiveUseSlots <- Cons(slot, @ctx.ambigPolyLiveUseSlots);
+                ctx.ambigPolyLiveUseLen <- @ctx.ambigPolyLiveUseLen + 1
+            }
+        },
+    TyComp(f, x) -> {
+        ambigRecordPolySlotsInType(ctx, f, recordRef, recordLive);
+        ambigRecordPolySlotsInType(ctx, x, recordRef, recordLive)
+    },
+    TyTuple(ts) -> forEach(ts, t -> ambigRecordPolySlotsInType(ctx, t, recordRef, recordLive)),
+    TyArr(m, ps, r) -> {
+        ambigRecordPolySlotsInType(ctx, m, recordRef, recordLive);
+        forEach(ps, t -> ambigRecordPolySlotsInType(ctx, t, recordRef, recordLive));
+        ambigRecordPolySlotsInType(ctx, r, recordRef, recordLive)
+    },
+    _ -> (),
+}
+
+def ambigTaintLiveUsesSince(ctx: InferCtx, startLen: Int, onlyIfUnresolved: Bool, onlyIfPolyA: Bool): Void = {
+    let curLen = @ctx.ambigPolyLiveUseLen;
+    if (curLen > startLen) {
+        let rem = cell (curLen - startLen);
+        let cur = cell (@ctx.ambigPolyLiveUseSlots);
+        while (@rem > 0) {
+            match @cur {
+                Cons(ps, tl) -> {
+                    let isPolyA = match mapGet(ctx.ambigActivePolySlots, ps) {
+                        Some(b) -> b,
+                        None -> false,
+                    };
+                    let shouldTaint =
+                        if (onlyIfPolyA) isPolyA
+                        else !onlyIfUnresolved
+                            || isPolyA
+                            || typeContainsFresh(zonkTypeReadOnly(ctx.subst, TyFresh(ps)));
+                    if (shouldTaint) {
+                        mapInsert(ctx.ambigTaintedPolySlots, ps, true)
+                    };
+                    cur <- tl;
+                    rem <- @rem - 1
+                },
+                Nil -> rem <- 0,
+            }
+        }
+    }
+}
+
+def ambigSlotRefdSince(ctx: InferCtx, startLen: Int, targetSlot: Int): Bool = {
+    let curLen = @ctx.ambigPolyRefLen;
+    if (curLen <= startLen) false
+    else {
+        let rem = cell (curLen - startLen);
+        let cur = cell (@ctx.ambigPolyRefSlots);
+        let found = cell false;
+        while (@rem > 0 && !@found) {
+            match @cur {
+                Cons(ps, tl) -> {
+                    if (ps == targetSlot) { found <- true };
+                    cur <- tl;
+                    rem <- @rem - 1
+                },
+                Nil -> rem <- 0,
+            }
+        };
+        @found
+    }
+}
+
 def ambigWithQualOverlay(ctx: InferCtx, quals: List (String, String), body: () -> t): t = match quals {
     Nil -> body(),
     _ -> {
@@ -1672,10 +1747,23 @@ def ambigApplyFreeQuals(f: Form, bound: List String, quals: Map String String): 
         },
         ExFor(pat, iter, body, stopOpt) -> {
             let b2 = patBoundNames(pat, bound);
+            let nbody = match body.node {
+                ExLoopContract(invs, decs, innerBody) -> Form {
+                    pos: body.pos,
+                    ty: body.ty,
+                    annot: body.annot,
+                    node: ExLoopContract(
+                        listMap(invs, entry -> { let (sp0, ef) = entry; (sp0, ambigApplyFreeQuals(ef, bound, quals)) }),
+                        listMap(decs, entry -> { let (sp0, ef) = entry; (sp0, ambigApplyFreeQuals(ef, bound, quals)) }),
+                        ambigApplyFreeQuals(innerBody, b2, quals)
+                    ),
+                },
+                _ -> ambigApplyFreeQuals(body, b2, quals),
+            };
             ExFor(
                 pat,
                 ambigApplyFreeQuals(iter, bound, quals),
-                ambigApplyFreeQuals(body, b2, quals),
+                nbody,
                 mapOption(stopOpt, s -> ambigApplyFreeQuals(s, bound, quals))
             )
         },
@@ -1690,6 +1778,23 @@ def ambigApplyFreeQuals(f: Form, bound: List String, quals: Map String String): 
                 }
             })
         ),
+        ExContract(fc, body) -> {
+            let cBound = match body.node {
+                ExAbs(ps, _, _) -> foldl(ps, bound, (acc, vd: VarDecl) -> Cons(vd.vname, acc)),
+                _ -> bound,
+            };
+            ExContract(
+                FnContract {
+                    fcRequires: listMap(fc.fcRequires, entry -> { let (sp0, ef) = entry; (sp0, ambigApplyFreeQuals(ef, cBound, quals)) }),
+                    fcEnsures: listMap(fc.fcEnsures, (ec: EnsuresClause) -> {
+                        let eBound = match ec.ecBind { Some(bn) -> Cons(bn, cBound), None -> cBound };
+                        EnsuresClause { ecSpan: ec.ecSpan, ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecExpr: ambigApplyFreeQuals(ec.ecExpr, eBound, quals) }
+                    }),
+                    fcDecreases: listMap(fc.fcDecreases, entry -> { let (sp0, ef) = entry; (sp0, ambigApplyFreeQuals(ef, cBound, quals)) }),
+                },
+                ambigApplyFreeQuals(body, bound, quals)
+            )
+        },
         _ -> (mapChildren(f, c -> ambigApplyFreeQuals(c, bound, quals))).node,
     };
     Form { pos: f.pos, ty: f.ty, annot: f.annot, node: nnode }
@@ -2031,6 +2136,7 @@ def ambigHoistSharedInLhs(
 
 def ambigReplaceMultiPlaceholders(
     f: Form,
+    bound: List String,
     valRepls: Map String Form,
     callRepls: Map String Form,
     suffixReplNames: Map String Bool,
@@ -2040,7 +2146,7 @@ def ambigReplaceMultiPlaceholders(
         ExVar(nm) -> match mapGet(valRepls, nm) {
             Some(r) ->
                 if (mapContains(suffixReplNames, nm)) match candAQualMapOpt {
-                    Some(qm) -> ambigApplyFreeQuals(r, Nil, qm),
+                    Some(qm) -> ambigApplyFreeQuals(r, bound, qm),
                     None -> r,
                 } else r,
             None -> f,
@@ -2049,14 +2155,101 @@ def ambigReplaceMultiPlaceholders(
             ExVar(nm) -> match mapGet(callRepls, nm) {
                 Some(r) ->
                     if (mapContains(suffixReplNames, nm)) match candAQualMapOpt {
-                        Some(qm) -> ambigApplyFreeQuals(r, Nil, qm),
+                        Some(qm) -> ambigApplyFreeQuals(r, bound, qm),
                         None -> r,
                     } else r,
-                None -> mapChildren(f, c -> ambigReplaceMultiPlaceholders(c, valRepls, callRepls, suffixReplNames, candAQualMapOpt)),
+                None -> mapChildren(f, c -> ambigReplaceMultiPlaceholders(c, bound, valRepls, callRepls, suffixReplNames, candAQualMapOpt)),
             },
-            _ -> mapChildren(f, c -> ambigReplaceMultiPlaceholders(c, valRepls, callRepls, suffixReplNames, candAQualMapOpt)),
+            _ -> mapChildren(f, c -> ambigReplaceMultiPlaceholders(c, bound, valRepls, callRepls, suffixReplNames, candAQualMapOpt)),
         },
-        _ -> mapChildren(f, c -> ambigReplaceMultiPlaceholders(c, valRepls, callRepls, suffixReplNames, candAQualMapOpt)),
+        ExAbs(ps, rt, body) -> {
+            let b2 = foldl(ps, bound, (acc, vd: VarDecl) -> Cons(vd.vname, acc));
+            Form {
+                pos: f.pos,
+                ty: f.ty,
+                annot: f.annot,
+                node: ExAbs(ps, rt, ambigReplaceMultiPlaceholders(body, b2, valRepls, callRepls, suffixReplNames, candAQualMapOpt)),
+            }
+        },
+        ExLet(vd, v, b) -> {
+            let vBound = match v.node { ExAbs(_, _, _) -> Cons(vd.vname, bound), _ -> bound };
+            Form {
+                pos: f.pos,
+                ty: f.ty,
+                annot: f.annot,
+                node: ExLet(
+                    vd,
+                    ambigReplaceMultiPlaceholders(v, vBound, valRepls, callRepls, suffixReplNames, candAQualMapOpt),
+                    ambigReplaceMultiPlaceholders(b, Cons(vd.vname, bound), valRepls, callRepls, suffixReplNames, candAQualMapOpt)
+                ),
+            }
+        },
+        ExFor(pat, iter, body, stopOpt) -> {
+            let b2 = patBoundNames(pat, bound);
+            let nbody = match body.node {
+                ExLoopContract(invs, decs, innerBody) -> Form {
+                    pos: body.pos,
+                    ty: body.ty,
+                    annot: body.annot,
+                    node: ExLoopContract(
+                        listMap(invs, entry -> { let (sp0, ef) = entry; (sp0, ambigReplaceMultiPlaceholders(ef, bound, valRepls, callRepls, suffixReplNames, candAQualMapOpt)) }),
+                        listMap(decs, entry -> { let (sp0, ef) = entry; (sp0, ambigReplaceMultiPlaceholders(ef, bound, valRepls, callRepls, suffixReplNames, candAQualMapOpt)) }),
+                        ambigReplaceMultiPlaceholders(innerBody, b2, valRepls, callRepls, suffixReplNames, candAQualMapOpt)
+                    ),
+                },
+                _ -> ambigReplaceMultiPlaceholders(body, b2, valRepls, callRepls, suffixReplNames, candAQualMapOpt),
+            };
+            Form {
+                pos: f.pos,
+                ty: f.ty,
+                annot: f.annot,
+                node: ExFor(
+                    pat,
+                    ambigReplaceMultiPlaceholders(iter, bound, valRepls, callRepls, suffixReplNames, candAQualMapOpt),
+                    nbody,
+                    mapOption(stopOpt, s -> ambigReplaceMultiPlaceholders(s, bound, valRepls, callRepls, suffixReplNames, candAQualMapOpt))
+                ),
+            }
+        },
+        ExMatch(scrut, arms) -> Form {
+            pos: f.pos,
+            ty: f.ty,
+            annot: f.annot,
+            node: ExMatch(
+                ambigReplaceMultiPlaceholders(scrut, bound, valRepls, callRepls, suffixReplNames, candAQualMapOpt),
+                listMap(arms, (arm: MatchArm) -> {
+                    let b2 = patBoundNames(arm.pat, bound);
+                    MatchArm {
+                        pat: arm.pat,
+                        guard: mapOption(arm.guard, g -> ambigReplaceMultiPlaceholders(g, b2, valRepls, callRepls, suffixReplNames, candAQualMapOpt)),
+                        body: ambigReplaceMultiPlaceholders(arm.body, b2, valRepls, callRepls, suffixReplNames, candAQualMapOpt),
+                    }
+                })
+            ),
+        },
+        ExContract(fc, body) -> {
+            let cBound = match body.node {
+                ExAbs(ps, _, _) -> foldl(ps, bound, (acc, vd: VarDecl) -> Cons(vd.vname, acc)),
+                _ -> bound,
+            };
+            Form {
+                pos: f.pos,
+                ty: f.ty,
+                annot: f.annot,
+                node: ExContract(
+                    FnContract {
+                        fcRequires: listMap(fc.fcRequires, entry -> { let (sp0, ef) = entry; (sp0, ambigReplaceMultiPlaceholders(ef, cBound, valRepls, callRepls, suffixReplNames, candAQualMapOpt)) }),
+                        fcEnsures: listMap(fc.fcEnsures, (ec: EnsuresClause) -> {
+                            let eBound = match ec.ecBind { Some(bn) -> Cons(bn, cBound), None -> cBound };
+                            EnsuresClause { ecSpan: ec.ecSpan, ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecExpr: ambigReplaceMultiPlaceholders(ec.ecExpr, eBound, valRepls, callRepls, suffixReplNames, candAQualMapOpt) }
+                        }),
+                        fcDecreases: listMap(fc.fcDecreases, entry -> { let (sp0, ef) = entry; (sp0, ambigReplaceMultiPlaceholders(ef, cBound, valRepls, callRepls, suffixReplNames, candAQualMapOpt)) }),
+                    },
+                    ambigReplaceMultiPlaceholders(body, bound, valRepls, callRepls, suffixReplNames, candAQualMapOpt)
+                ),
+            }
+        },
+        _ -> mapChildren(f, c -> ambigReplaceMultiPlaceholders(c, bound, valRepls, callRepls, suffixReplNames, candAQualMapOpt)),
     }
 
 def ambigHoistTailShared(
@@ -2161,6 +2354,10 @@ data InferTxnSnap {
         itsWarnedDepKeys: List String,
         itsKindSubstEntries: List (String, Kind),
         itsQualMap: Map String String,
+        itsPolyRefSlots: List Int,
+        itsPolyRefLen: Int,
+        itsPolyLiveUseSlots: List Int,
+        itsPolyLiveUseLen: Int,
         itsWarnSeq: Int,
         itsLastDiag: Option DiagRecord,
     },
@@ -2195,6 +2392,10 @@ def ambigBeginTxn(ctx: InferCtx): InferTxnSnap = {
         itsWarnedDepKeys: wdKeys,
         itsKindSubstEntries: ksEntries,
         itsQualMap: @ctx.ambigQualMap,
+        itsPolyRefSlots: @ctx.ambigPolyRefSlots,
+        itsPolyRefLen: @ctx.ambigPolyRefLen,
+        itsPolyLiveUseSlots: @ctx.ambigPolyLiveUseSlots,
+        itsPolyLiveUseLen: @ctx.ambigPolyLiveUseLen,
         itsWarnSeq: wSeq,
         itsLastDiag: lastD,
     }
@@ -2253,6 +2454,10 @@ def ambigRollbackTxn(ctx: InferCtx, snap: InferTxnSnap): Void = {
         forEach(snap.itsKindSubstEntries, entry -> { let (k, v) = entry; mapInsert(ctx.kindSubst, k, v) })
     };
     ctx.ambigQualMap <- snap.itsQualMap;
+    ctx.ambigPolyRefSlots <- snap.itsPolyRefSlots;
+    ctx.ambigPolyRefLen <- snap.itsPolyRefLen;
+    ctx.ambigPolyLiveUseSlots <- snap.itsPolyLiveUseSlots;
+    ctx.ambigPolyLiveUseLen <- snap.itsPolyLiveUseLen;
     diagDiscardSpeculativeWarnings();
     diagRestoreLastError(snap.itsLastDiag);
     diagRestoreWarnSeq(snap.itsWarnSeq)
@@ -2764,7 +2969,7 @@ def inferAmbigCond(
             let restoreWinner = (inferred: Form, isCandA: Bool) ->
                 if (@hasSharedHoist) {
                     let qOpt = if (isCandA) candAQualMapOpt else None;
-                    ambigReplaceMultiPlaceholders(inferred, sharedValRepls, sharedCallRepls, suffixReplNames, qOpt)
+                    ambigReplaceMultiPlaceholders(inferred, Nil, sharedValRepls, sharedCallRepls, suffixReplNames, qOpt)
                 } else inferred;
             let hoistShared = (e: Form, inLoopFlag: Bool, realEnv: TypeEnv, boundDecls: List VarDecl) -> {
                 if (!ambigHasNestedAmbig(e) || (hasDeferredTry && formContainsTry(e))) Ok((e, None))
@@ -2872,40 +3077,93 @@ def inferAmbigCond(
                             }
                         },
                         _ -> {
+                            let innerBoundSet: Map String Bool = mapNew();
+                            forEach(boundDecls, (vd: VarDecl) -> mapInsert(innerBoundSet, vd.vname, true));
+                            let isModAliasEdgeName = (vname: String) ->
+                                !mapContains(innerBoundSet, vname)
+                                && any(candAQuals, entry -> { let (k, _) = entry; strStartsWith(k, vname + ".") });
+                            let hasModAliasEdgeCap = any(capDecls, (vd: VarDecl) -> isModAliasEdgeName(vd.vname));
+                            if (hasModAliasEdgeCap && match e.node { ExBlock(_) -> true, _ -> false }) {
+                                match e.node {
+                                    ExBlock(stmts) -> {
+                                        let nstmts = tryMap(stmts, st -> {
+                                            let (nst, _) = hoistSuffixShared(st, inLoopFlag, realEnv, boundDecls)?;
+                                            Ok(nst)
+                                        })?;
+                                        Ok((Form { pos: e.pos, ty: e.ty, annot: e.annot, node: ExBlock(nstmts) }, None))
+                                    },
+                                    _ -> Ok((e, None)),
+                                }
+                            } else {
                             // Parameterize `e` over captured right-edge / local bindings so both Candidate A
                             // and Candidate B reuse a single inference pass without cross-candidate AST leakage.
                             let liftSnap = ambigBeginTxn(ctx);
-                            let polySlotsRev: Cell (List Int) = cell Nil;
-                            let innerBoundSet: Map String Bool = mapNew();
-                            forEach(boundDecls, (vd: VarDecl) -> mapInsert(innerBoundSet, vd.vname, true));
+                            let polySlotEntriesRev: Cell (List (Int, Bool, Bool)) = cell Nil;
+                            let capMetaRev: Cell (List (VarDecl, Option Int)) = cell Nil;
                             let liftDecls = listMap(capDecls, (vd: VarDecl) ->
-                                if (mapContains(innerBoundSet, vd.vname)) vd
-                                else {
+                                if (mapContains(innerBoundSet, vd.vname)) {
+                                    capMetaRev <- Cons((vd, None), @capMetaRev);
+                                    vd
+                                } else {
+                                    let isModAlias = isModAliasEdgeName(vd.vname);
                                     let tyB = zonkType(ctx.subst, schemeBody(vd.vscm));
                                     let optScmA = ambigWithQualOverlay(ctx, candAQuals, () ->
                                         ambigLookupEffectiveScheme(ctx, env, vd.vname)
                                     );
                                     match optScmA {
-                                        Some(scmA) -> {
+                                        Some(scmA) if (!isModAlias) -> {
                                             let tyA = zonkType(ctx.subst, schemeBody(scmA));
                                             let sameMono = match scmA {
                                                 ScmMono(_) -> typesEqual(tyA, tyB),
                                                 _ -> false,
                                             };
-                                            if (sameMono) VarDecl { vname: vd.vname, vscm: ScmMono(tyB) }
-                                            else {
-                                                let pv = freshVar(ctx);
-                                                match pv {
-                                                    TyFresh(ps) -> polySlotsRev <- Cons(ps, @polySlotsRev),
-                                                    _ -> (),
+                                            if (sameMono) {
+                                                capMetaRev <- Cons((vd, None), @capMetaRev);
+                                                VarDecl { vname: vd.vname, vscm: ScmMono(tyB) }
+                                            } else {
+                                                let isPolyA = match scmA {
+                                                    ScmPoly(_, _) -> true,
+                                                    ScmPolyConstrained(_, _, _) -> true,
+                                                    _ -> false,
                                                 };
+                                                let hasConstrA = match scmA {
+                                                    ScmPolyConstrained(_, Cons(_, _), _) -> true,
+                                                    _ -> false,
+                                                };
+                                                let pv = freshVar(ctx);
+                                                let psOpt = match pv {
+                                                    TyFresh(ps) -> {
+                                                        polySlotEntriesRev <- Cons((ps, isPolyA, hasConstrA), @polySlotEntriesRev);
+                                                        Some(ps)
+                                                    },
+                                                    _ -> None,
+                                                };
+                                                capMetaRev <- Cons((vd, psOpt), @capMetaRev);
                                                 VarDecl { vname: vd.vname, vscm: ScmMono(pv) }
                                             }
                                         },
-                                        None -> VarDecl { vname: vd.vname, vscm: ScmMono(tyB) },
+                                        _ -> {
+                                            let pv = freshVar(ctx);
+                                            let psOpt = match pv {
+                                                TyFresh(ps) -> {
+                                                    polySlotEntriesRev <- Cons((ps, false, isModAlias), @polySlotEntriesRev);
+                                                    Some(ps)
+                                                },
+                                                _ -> None,
+                                            };
+                                            capMetaRev <- Cons((vd, psOpt), @capMetaRev);
+                                            VarDecl { vname: vd.vname, vscm: ScmMono(pv) }
+                                        },
                                     }
                                 }
                             );
+                            let capParamMeta = listRev(@capMetaRev);
+                            let polySlotEntries = @polySlotEntriesRev;
+                            forEach(polySlotEntries, entry -> {
+                                let (ps, isPolyA, _) = entry;
+                                mapInsert(ctx.ambigActivePolySlots, ps, isPolyA)
+                            });
+                            let refLenBefore = @ctx.ambigPolyRefLen;
                             let savedInLoop = @ctx.inLoop;
                             ctx.inLoop <- inLoopFlag;
                             let inferEnv = withSharedPhs(realEnv);
@@ -2932,25 +3190,74 @@ def inferAmbigCond(
                                     }
                                 };
                             ctx.inLoop <- savedInLoop;
+                            let polyTainted = cell false;
+                            forEach(polySlotEntries, entry -> {
+                                let (ps, _, hasConstrA) = entry;
+                                let _ = mapRemove(ctx.ambigActivePolySlots, ps);
+                                if (mapContains(ctx.ambigTaintedPolySlots, ps)) {
+                                    polyTainted <- true;
+                                    let _ = mapRemove(ctx.ambigTaintedPolySlots, ps);
+                                    ()
+                                };
+                                if (hasConstrA && ambigSlotRefdSince(ctx, refLenBefore, ps)) {
+                                    polyTainted <- true
+                                }
+                            });
                             match liftRes {
                                 Ok((infBody, fnTy, resTy)) -> {
-                                    let polyClean = all(@polySlotsRev, ps -> match zonkTypeReadOnly(ctx.subst, TyFresh(ps)) {
-                                        TyFresh(s) -> s == ps,
-                                        _ -> false,
-                                    });
-                                    if (polyClean) {
+                                    if (!@polyTainted) {
                                         ambigCommitTxn(ctx, liftSnap);
                                         let id = @ctx.unique;
                                         ctx.unique <- id + 1;
                                         let nm = "$ambig_sh$" + intToStr(id);
-                                        let shScm = ScmMono(fnTy);
-                                        sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, shScm, @ctx.lamDepth);
-                                        sharedPhBindsRev <- Cons((nm, shScm), @sharedPhBindsRev);
-                                        mapInsert(sharedCallRepls, nm, infBody);
-                                        mapInsert(suffixReplNames, nm, true);
-                                        hasSharedHoist <- true;
-                                        let capArgs = listMap(capDecls, (vd: VarDecl) -> mkForm(e.pos, ExVar(vd.vname)));
-                                        Ok((mkForm(e.pos, ExApply(mkForm(e.pos, ExVar(nm)), capArgs)), Some(resTy)))
+                                        let (fnMode, paramTys, fnRet) = match fnTy {
+                                            TyArr(m, ps, r) -> (m, ps, r),
+                                            _ -> (freshModeVar(ctx), Nil, resTy),
+                                        };
+                                        let usedDeclsRev: Cell (List VarDecl) = cell Nil;
+                                        let usedTysRev: Cell (List Type) = cell Nil;
+                                        let curMeta = cell capParamMeta;
+                                        let curTys = cell paramTys;
+                                        while (match (@curMeta, @curTys) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                                            match (@curMeta, @curTys) {
+                                                (Cons((vd, psOpt), mRest), Cons(pt, tRest)) -> {
+                                                    let keep = match psOpt {
+                                                        Some(ps) -> ambigSlotRefdSince(ctx, refLenBefore, ps),
+                                                        None -> true,
+                                                    };
+                                                    if (keep) {
+                                                        usedDeclsRev <- Cons(vd, @usedDeclsRev);
+                                                        usedTysRev <- Cons(pt, @usedTysRev)
+                                                    };
+                                                    curMeta <- mRest;
+                                                    curTys <- tRest
+                                                },
+                                                _ -> (),
+                                            }
+                                        };
+                                        let usedDecls = listRev(@usedDeclsRev);
+                                        let usedTys = listRev(@usedTysRev);
+                                        match usedDecls {
+                                            Nil -> {
+                                                let shScm = ScmMono(resTy);
+                                                sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, shScm, @ctx.lamDepth);
+                                                sharedPhBindsRev <- Cons((nm, shScm), @sharedPhBindsRev);
+                                                mapInsert(sharedValRepls, nm, infBody);
+                                                mapInsert(suffixReplNames, nm, true);
+                                                hasSharedHoist <- true;
+                                                Ok((mkForm(infBody.pos, ExVar(nm)), Some(resTy)))
+                                            },
+                                            _ -> {
+                                                let shScm = ScmMono(TyArr(fnMode, usedTys, fnRet));
+                                                sharedEnvCell <- envExtendAt(@sharedEnvCell, nm, shScm, @ctx.lamDepth);
+                                                sharedPhBindsRev <- Cons((nm, shScm), @sharedPhBindsRev);
+                                                mapInsert(sharedCallRepls, nm, infBody);
+                                                mapInsert(suffixReplNames, nm, true);
+                                                hasSharedHoist <- true;
+                                                let capArgs = listMap(usedDecls, (vd: VarDecl) -> mkForm(e.pos, ExVar(vd.vname)));
+                                                Ok((mkForm(e.pos, ExApply(mkForm(e.pos, ExVar(nm)), capArgs)), Some(resTy)))
+                                            },
+                                        }
                                     } else {
                                         ambigRollbackTxn(ctx, liftSnap);
                                         Ok((e, None))
@@ -2960,6 +3267,7 @@ def inferAmbigCond(
                                     ambigRollbackTxn(ctx, liftSnap);
                                     Ok((e, None))
                                 },
+                            }
                             }
                         },
                     }
@@ -3042,11 +3350,15 @@ def inferAmbigCond(
                     Err(e) -> Err(e),
                 };
                 let copyConstraints = @hasSharedHoist;
+                let liveBeforeProbeA = @ctx.ambigPolyLiveUseLen;
                 let okA = match candAProbeRes {
                     Ok(ca) -> ambigWithQualOverlay(ctx, candAQuals, () ->
                         ambigCandidateTypechecks(ctx, @probeEnvCell, ca, expectedOpt, copyConstraints)
                     ),
                     Err(_) -> false,
+                };
+                if (mapLen(ctx.ambigActivePolySlots) > 0) {
+                    ambigTaintLiveUsesSince(ctx, liveBeforeProbeA, false, false)
                 };
                 let pickB =
                     if (okA) false
@@ -3076,6 +3388,7 @@ def inferAmbigCond(
                     Ok(rawA) -> desugarCand(rawA),
                     Err(e) -> Err(e),
                 };
+                let liveBeforeA = @ctx.ambigPolyLiveUseLen;
                 let snapA = ambigBeginTxn(ctx);
                 let resA = match candARes {
                     Ok(ca) -> ambigWithQualOverlay(ctx, candAQuals, () ->
@@ -3088,6 +3401,10 @@ def inferAmbigCond(
                         ambigCheckFeasible(ctx, @sharedEnvCell, infA.pos)
                     ),
                     Err(_) -> false,
+                };
+                let resAIsOk = match resA { Ok(_) -> true, Err(_) -> false };
+                if (mapLen(ctx.ambigActivePolySlots) > 0) {
+                    ambigTaintLiveUsesSince(ctx, liveBeforeA, !okA, !resAIsOk)
                 };
                 if (okA) {
                     ambigCommitTxn(ctx, snapA);
@@ -3154,14 +3471,20 @@ def inferAmbigCond(
         let inferLhsOnceIsBool = () -> {
             if (ambigLhsDefinitelyBool(info.aciLhs)) Ok(true)
             else if (hasDeferredTry && !ctx.probeUnwrapTry && formContainsTry(info.aciLhs)) {
-                Ok(match ambigProbeTryExprType(ctx, env, info.aciLhs, info.aciIsWhile || @ctx.inLoop) {
+                let liveBefore = @ctx.ambigPolyLiveUseLen;
+                let isB = match ambigProbeTryExprType(ctx, env, info.aciLhs, info.aciIsWhile || @ctx.inLoop) {
                     Some(ft) -> match ambigNormTy(ctx, ft, sp) {
                         TyCon("Bool") -> true,
                         _ -> false,
                     },
                     None -> false,
-                })
+                };
+                if (!isB && mapLen(ctx.ambigActivePolySlots) > 0) {
+                    ambigTaintLiveUsesSince(ctx, liveBefore, false, false)
+                };
+                Ok(isB)
             } else {
+                let liveBefore = @ctx.ambigPolyLiveUseLen;
                 let iLhs = ambigInferAndImproveOnce(ctx, env, info.aciLhs, info.aciIsWhile)?;
                 lhsInferredOpt <- Some(iLhs);
                 let lhsTy0 = ambigNormTy(ctx, schemeBody(iLhs.ty), sp);
@@ -3172,6 +3495,13 @@ def inferAmbigCond(
                             None -> lhsTy0,
                         },
                     _ -> lhsTy0,
+                };
+                if (mapLen(ctx.ambigActivePolySlots) > 0) {
+                    match lhsTy {
+                        TyFresh(_) -> ambigTaintLiveUsesSince(ctx, liveBefore, false, false),
+                        TyVar(_) -> ambigTaintLiveUsesSince(ctx, liveBefore, false, false),
+                        _ -> (),
+                    }
                 };
                 Ok(match lhsTy {
                     TyCon("Bool") -> true,
@@ -3214,11 +3544,24 @@ def inferAmbigCond(
                                             else match p1Opt {
                                                 Some(p1) ->
                                                     if (hasDeferredTry && !ctx.probeUnwrapTry && formContainsTry(u1)) {
+                                                        let liveBefore = @ctx.ambigPolyLiveUseLen;
                                                         match ambigProbeTryExprType(ctx, env, u1, info.aciIsWhile || @ctx.inLoop) {
-                                                            Some(effU1) -> ambigTypesDisjoint(ctx, p1, effU1, sp),
-                                                            None -> false,
+                                                            Some(effU1) -> {
+                                                                let disj = ambigTypesDisjoint(ctx, p1, effU1, sp);
+                                                                if (!disj && mapLen(ctx.ambigActivePolySlots) > 0 && typeContainsFresh(effU1)) {
+                                                                    ambigTaintLiveUsesSince(ctx, liveBefore, false, false)
+                                                                };
+                                                                disj
+                                                            },
+                                                            None -> {
+                                                                if (mapLen(ctx.ambigActivePolySlots) > 0) {
+                                                                    ambigTaintLiveUsesSince(ctx, liveBefore, false, false)
+                                                                };
+                                                                false
+                                                            },
                                                         }
                                                     } else {
+                                                        let liveBefore = @ctx.ambigPolyLiveUseLen;
                                                         let iU1 = ambigInferAndImproveOnce(ctx, env, u1, info.aciIsWhile)?;
                                                         u1InferredOpt <- Some(iU1);
                                                         let effU1_0 = zonkType(ctx.subst, schemeBody(iU1.ty));
@@ -3230,7 +3573,11 @@ def inferAmbigCond(
                                                                 },
                                                             _ -> effU1_0,
                                                         };
-                                                        ambigTypesDisjoint(ctx, p1, effU1, sp)
+                                                        let disj = ambigTypesDisjoint(ctx, p1, effU1, sp);
+                                                        if (!disj && mapLen(ctx.ambigActivePolySlots) > 0 && typeContainsFresh(effU1)) {
+                                                            ambigTaintLiveUsesSince(ctx, liveBefore, false, false)
+                                                        };
+                                                        disj
                                                     },
                                                 None -> false,
                                             }
@@ -3445,6 +3792,12 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                         ),
                                     _ -> (),
                                 }
+                            };
+                            if (mapLen(ctx.ambigActivePolySlots) > 0) {
+                                let rawBody = schemeBody(scm);
+                                ambigRecordPolySlotsInType(ctx, rawBody, true, true);
+                                let zBody = zonkTypeReadOnly(ctx.subst, rawBody);
+                                ambigRecordPolySlotsInType(ctx, zBody, false, true)
                             };
                             let instTy = instantiateScheme(ctx, scm, sp);
                             recordClosureVarCapture(ctx, name, instTy, localDepth);
@@ -6900,9 +7253,17 @@ def collectFormFreeVarNames(f: Form, bound: List String, out: Map String Bool): 
         collectFormFreeVarNames(c, bound, out);
         collectFormFreeVarNames(b, bound, out)
     },
-    ExFor(_, iter, b, stopOpt) -> {
+    ExFor(pat, iter, b, stopOpt) -> {
         collectFormFreeVarNames(iter, bound, out);
-        collectFormFreeVarNames(b, bound, out);
+        let bodyBound = patBoundNames(pat, bound);
+        match b.node {
+            ExLoopContract(invs, decs, innerBody) -> {
+                collectSpannedFormsFreeVarNames(invs, bound, out);
+                collectSpannedFormsFreeVarNames(decs, bound, out);
+                collectFormFreeVarNames(innerBody, bodyBound, out)
+            },
+            _ -> collectFormFreeVarNames(b, bodyBound, out),
+        };
         match stopOpt { Some(sc) -> collectFormFreeVarNames(sc, bound, out), None -> () }
     },
     ExField(e, _) -> collectFormFreeVarNames(e, bound, out),
@@ -6912,7 +7273,51 @@ def collectFormFreeVarNames(f: Form, bound: List String, out: Map String Bool): 
         collectSpannedFormsFreeVarNames(decs, bound, out);
         collectFormFreeVarNames(body, bound, out)
     },
-    ExAmbigCond(_) -> eachChild(f, c -> collectFormFreeVarNames(c, bound, out)),
+    ExAmbigCond(info) -> {
+        let secondEdgeBound = ambigSecondRightEdgeBoundNames(info.aciHead, info.aciTail);
+        let field2Bound = match secondEdgeBound { Nil -> bound, _ -> listAppend(secondEdgeBound, bound) };
+        collectFormFreeVarNames(info.aciLhs, bound, out);
+        match info.aciHead {
+            AchOp(_, _, fnOpt, u1, _) -> {
+                forEach(fnOpt, fnF -> collectFormFreeVarNames(fnF, bound, out));
+                collectFormFreeVarNames(u1, bound, out)
+            },
+            AchCall(args, _, pfs) -> {
+                collectFormListFreeVarNames(args, bound, out);
+                forEach(pfs, (pf: AmbigPostfix) -> match pf {
+                    ApfCall(cargs, _) -> collectFormListFreeVarNames(cargs, bound, out),
+                    _ -> (),
+                })
+            },
+            AchHeader(_, fpatOpt, _, _, fexpr1Outer, fexpr1Body, fexpr2Body, _, pfs, _) -> {
+                let fb = match fpatOpt { Some(p) -> patBoundNames(p, bound), None -> bound };
+                let lhsEdgeBound = ambigLhsRightEdgeBoundNames(info.aciLhs);
+                let candBBound = match lhsEdgeBound { Nil -> bound, _ -> listAppend(lhsEdgeBound, bound) };
+                collectFormFreeVarNames(fexpr1Outer, candBBound, out);
+                let scanForBody = (bf: Form) -> match bf.node {
+                    ExLoopContract(invs, decs, innerBody) -> {
+                        collectSpannedFormsFreeVarNames(invs, bound, out);
+                        collectSpannedFormsFreeVarNames(decs, bound, out);
+                        collectFormFreeVarNames(innerBody, fb, out)
+                    },
+                    _ -> collectFormFreeVarNames(bf, fb, out),
+                };
+                scanForBody(fexpr1Body);
+                scanForBody(fexpr2Body);
+                forEach(pfs, (pf: AmbigPostfix) -> match pf {
+                    ApfCall(cargs, _) -> collectFormListFreeVarNames(cargs, bound, out),
+                    _ -> (),
+                })
+            },
+        };
+        forEach(info.aciTail, (ti: AmbigTailItem) -> {
+            forEach(ti.atiFn, fnF -> collectFormFreeVarNames(fnF, bound, out));
+            collectFormFreeVarNames(ti.atiRhs, bound, out)
+        });
+        collectFormFreeVarNames(info.aciFieldExpr, field2Bound, out);
+        collectFormFreeVarNames(info.aciBlockExpr, bound, out);
+        forEach(info.aciElse, ef -> collectFormFreeVarNames(ef, bound, out))
+    },
 }
 
 def collectFormListFreeVarNames(fs: List Form, bound: List String, out: Map String Bool): Void = match fs {
