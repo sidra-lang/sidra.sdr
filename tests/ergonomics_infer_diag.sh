@@ -3908,4 +3908,158 @@ if out_rt != "88|88":
 print("PASS [r17_p1_2_structural_hoist]: " + ", ".join(summary) + f", alias_rt={out_rt}")
 PYEOF
 
+# =====================================================================
+# 24. Round 18 regressions (P1-1 callee commonality guard before
+#     propagating expected arg types; P1-2 container expected-type
+#     decomposition for tuple/list/struct/nested containers; exact
+#     diagnostic check on forced shared-call mismatch without $ambig_sh$)
+# =====================================================================
+
+# 24a. P1-1: Candidate-differing or shadowed callee must NOT leak Candidate A's expected param type
+cat > "$TMP_DIR/r18_callee_expected.sdr" << 'EOF'
+data Box { value: Void }
+data Flag { tick: Int }
+data Tag { t: Int }
+def (<#>)(i: Int, f: ((Int -> Void) -> Void) -> a): Bool = false
+def (<#@>)(i: Int, f: ((String -> Void) -> Void) -> a): Bool = false
+def (<+>)(b: a, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def (<|>)(v: Void, tag: Tag): Void = ()
+def outerStr(f: String -> Void): Void = f("x")
+def outerInt(f: Int -> Void): Void = f(1)
+def takeInner(cb: ((Int -> Void) -> Void) -> Void): Void = ()
+def f(cb: String -> Void): Void = cb("x")
+
+def grouped(u: (String -> Void) -> Void, value: Void, tick: Void, t: Int): Void =
+    while (0 <#> u -> Box { value } <+> (u(x -> while (false) () <|> Tag { t })) === Flag) { tick }
+
+def annotated(u: (String -> Void) -> Void, value: Void, tick: Void, t: Int): Void =
+    while 0 <#> u -> Box { value } <+> (u((x: Int) -> while (false) () <|> Tag { t })) === Flag { tick }
+
+def shorthand(u: (String -> Void) -> Void, value: Void, tick: Void, t: Int): Void =
+    while 0 <#> u -> Box { value } <+> (u(x -> while (false) () <|> Tag { t })) === Flag { tick }
+
+def swapped(u: (Int -> Void) -> Void, value: Void, tick: Void, t: Int): Void =
+    while 0 <#@> u -> Box { value } <+> (u(x -> while (false) () <|> Tag { t })) === Flag { tick }
+
+def localLamShadowCallee(f: (String -> Void) -> Void, value: Void, tick: Void, t: Int): Void =
+    while 0 <#> u -> Box { value } <+> (takeInner(f -> f(x -> while (false) () <|> Tag { t }))) === Flag { tick }
+
+def localDepLetShadowCallee(u: (String -> Void) -> Void, value: Void, tick: Void, t: Int): Void =
+    while 0 <#> u -> Box { value } <+> ({
+        let f = u;
+        f(x -> while (false) () <|> Tag { t })
+    }) === Flag { tick }
+
+def main(): Void = {
+    grouped(outerStr, (), (), 1);
+    annotated(outerStr, (), (), 1);
+    shorthand(outerStr, (), (), 1);
+    swapped(outerInt, (), (), 1);
+    localLamShadowCallee(outerStr, (), (), 1);
+    localDepLetShadowCallee(outerStr, (), (), 1);
+    printLn("r18_p1_1_ok")
+}
+EOF
+assert_fmt_invariant "r18_callee_expected" "$TMP_DIR/r18_callee_expected.sdr" "r18_p1_1_ok"
+
+# Forced shared-call arg mismatch: must fall back to unhoisted A and report exact source location without `$ambig_sh$`
+cat > "$TMP_DIR/r18_forced_shared_err.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+def (<#>)(i: Int, f: String -> (Int -> Box)): Bool = false
+def (<~>)(a: Void, b: Void): Void = ()
+def (<++>)(a: Void, b: Flag): Void = ()
+def needStr(s: String): Void = ()
+def bad(u: Int, value: Void, tick: Int): Void =
+    while 0 <#> u -> Box { value } <~> (
+        while 0 <#> z -> Box { value } <~> needStr(u) <++> Flag { tick }
+    ) <++> Flag { tick }
+def main(): Void = bad(1, (), 1)
+EOF
+set +e
+R18_ERR_OUT="$("$ABS_SIDRA" check --no-project --no-cache "$TMP_DIR/r18_forced_shared_err.sdr" 2>&1)"
+R18_ERR_RC=$?
+set -e
+if [ "$R18_ERR_RC" -eq 0 ] \
+    || echo "$R18_ERR_OUT" | grep -q '\$ambig_sh\$' \
+    || ! echo "$R18_ERR_OUT" | grep -q '9:52: error\[type\]: `u` has type `Int`, expected `String`'; then
+    echo "FAIL [r18_forced_shared_err]: expected exact 9:52 type error without \$ambig_sh\$, got rc=$R18_ERR_RC: $R18_ERR_OUT" >&2
+    exit 1
+fi
+echo "PASS [r18_forced_shared_err]: exact 9:52 type error without synthetic \$ambig_sh\$"
+
+# 24b. P1-2: Container expected-type decomposition (tuple/alias/list/struct/generic-struct/nested) stays O(N)
+"$PYTHON" - "$ABS_SIDRA" "$TMP_DIR" << 'PYEOF'
+import os, re, subprocess, sys, time
+sidra, tmp = sys.argv[1], sys.argv[2]
+
+def check_counts(name, src, expect_calls):
+    p = os.path.join(tmp, f"{name}.sdr")
+    with open(p, "w") as f:
+        f.write(src)
+    env = dict(os.environ, SIDRA_JOBS="1", SIDRA_TRACE_AMBIG_COUNT="1")
+    t0 = time.monotonic()
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env=env, timeout=10)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [{name}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    mc = re.search(r"\[ambig\] calls=(\d+)", r.stderr)
+    calls = int(mc.group(1)) if mc else -1
+    if calls != expect_calls or dt > 2.0:
+        sys.stderr.write(f"FAIL [{name}]: expected calls={expect_calls}, got {calls} ({dt:.3f}s)\n")
+        sys.exit(1)
+    return calls, dt
+
+def gen_container(depth, mode):
+    inner = "while 0 <#> u -> Box { value } <+> ({ for x in u { () } }) === Flag { tick }"
+    for _ in range(depth - 1):
+        if mode == "tuple_fn_lr":
+            body = f"dropPairFn((u -> {inner}, for x in u {{ () }}))"
+        elif mode == "tuple_fn_rl":
+            body = f"dropPairFnR((for x in u {{ () }}, u -> {inner}))"
+        elif mode == "tuple_alias_lr":
+            body = f"dropAliasFn((u -> {inner}, for x in u {{ () }}))"
+        elif mode == "list_fn":
+            body = f"dropListFn([u -> {inner}, _ -> for x in u {{ () }}])"
+        elif mode == "struct_fn":
+            body = f"dropHolder(Holder {{ cb: u -> {inner}, rest: for x in u {{ () }} }})"
+        elif mode == "gen_struct_fn":
+            body = f"dropGenHolder(GenHolder {{ cb: u -> {inner}, rest: for x in u {{ () }} }})"
+        elif mode == "poly_concrete":
+            body = f"combinePoly(u -> {inner}, for x in u {{ () }})"
+        elif mode == "nested_box":
+            body = f"dropNested([WrapP {{ p: (u -> {inner}, for x in u {{ () }}) }}])"
+        inner = f"while 0 <#> u -> Box {{ value }} <+> ({body}) === Flag {{ tick }}"
+    return f"""data Box {{ value: Void }}
+data Flag {{ tick: Int }}
+data Holder {{ cb: Int -> Void, rest: Void }}
+data GenHolder a {{ cb: a -> Void, rest: Void }}
+data WrapP {{ p: ((Int -> Void), Void) }}
+type PairFn = ((Int -> Void), Void)
+def (<#>)(i: Int, f: (List Int) -> t): Bool = false
+def (<+>)(b: t, v: Void): Box = Box(())
+def (===)(b: Box, f: Int -> Flag): Bool = false
+def dropPairFn(p: ((Int -> Void), Void)): Void = ()
+def dropPairFnR(p: (Void, (Int -> Void))): Void = ()
+def dropAliasFn(p: PairFn): Void = ()
+def dropListFn(xs: List (Int -> Void)): Void = ()
+def dropHolder(h: Holder): Void = ()
+def dropGenHolder(h: GenHolder Int): Void = ()
+def combinePoly(f: Int -> Void, b: a): Void = ()
+def dropNested(xs: List WrapP): Void = ()
+def test(u: Int, value: Void, tick: Void): Void =
+    {inner}
+def main(): Void = test(0, (), ())
+"""
+
+summary = []
+for mode in ["tuple_fn_lr", "tuple_fn_rl", "tuple_alias_lr", "list_fn", "struct_fn", "gen_struct_fn", "poly_concrete", "nested_box"]:
+    c4, _ = check_counts(f"r18_{mode}_4", gen_container(4, mode), 4)
+    c14, dt14 = check_counts(f"r18_{mode}_14", gen_container(14, mode), 14)
+    summary.append(f"{mode}={c4}/{c14}({dt14:.3f}s)")
+print("PASS [r18_p1_2_container_exp]: " + ", ".join(summary))
+PYEOF
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
