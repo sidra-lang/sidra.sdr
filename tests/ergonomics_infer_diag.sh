@@ -1758,6 +1758,245 @@ flat = " && ".join(["Box { value } == obj"] * 640)
 guard("r8_perf_flat640",
       f"data Box : Eq {{ value: Int }}\ndef f(obj: Box, value: Int): Bool = if {flat} {{ true }} else false\ndef main(): Void = ()\n",
       [("check", ["check", "--no-project", "--no-cache"]), ("fmt", ["fmt", "--stdout"])])
+
+flat_single = " && ".join(["Box { value }.value == Done"] * 640)
+guard("r9_perf_flat640_single_ident",
+      f"data Tag : Eq {{ Ready, Done }}\ndata Box {{ value: Tag }}\ndef f(value: Tag, tick: Void): Void = while {flat_single} {{ tick }}\ndef main(): Void = ()\n",
+      [("check", ["check", "--no-project", "--no-cache"]), ("fmt", ["fmt", "--stdout"])])
 PYEOF
+
+# ==============================================================================
+# 15. Round 9 Review Regressions: AchHeader Scope/Cache, Forward Generics/Mutual,
+#     Deferred `?` in `u1` (Short-Circuit), Multi-Shorthand Single-Ident Block,
+#     and Deferred `?` Contract Diagnostics
+# ==============================================================================
+
+# 15a. P1-1 & P1-2: AchHeader `for` pattern binding scope & external-ref cache gate
+python3 - "$ABS_SIDRA" "$ABS_RUNTIME" "$TMP_DIR" << 'PYEOF'
+import glob, os, subprocess, sys
+sidra, runtime, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def make_pkg_pair(root_dir, up_src, app_src):
+    up = os.path.join(root_dir, "up")
+    app = os.path.join(root_dir, "app")
+    os.makedirs(os.path.join(up, "src"), exist_ok=True)
+    os.makedirs(os.path.join(app, "src"), exist_ok=True)
+    with open(os.path.join(up, "sidra.toml"), "w") as f:
+        f.write('name = "up"\nversion = "0.1.0"\n')
+    with open(os.path.join(app, "sidra.toml"), "w") as f:
+        f.write('name = "app"\nversion = "0.1.0"\nentry = "src/main.sdr"\n[deps]\nup = { path = "../up" }\n')
+    with open(os.path.join(up, "src", "lib.sdr"), "w") as f:
+        f.write(up_src)
+    with open(os.path.join(app, "src", "main.sdr"), "w") as f:
+        f.write(app_src)
+    return up, app
+
+# P1-1: no own `value` in `up`, entry defines `value` -> `up` must NOT be cached
+noown_dir = os.path.join(tmp, "r9_noown")
+noown_cache = os.path.join(noown_dir, "cache")
+up_noown = """use std.str.intToStr
+data Tag { Ready, Done }
+data Box { value: Int }
+def (<+>)(x: Box, t: Tag): List Int = { printLn(intToStr(x.value)); [x.value] }
+pub def test(tick: Void): Void = for value in Box { value } <+> Ready { tick }
+"""
+app_int = 'use up.lib.test\ndef value: Int = 42\ndef main(): Void = test(())\n'
+up, app = make_pkg_pair(noown_dir, up_noown, app_int)
+env = dict(os.environ, SIDRA_JOBS="1", SIDRA_CACHE_DIR=noown_cache)
+
+exe1 = os.path.join(noown_dir, "seed_exe")
+r = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", exe1], cwd=app, env=env, capture_output=True, text=True)
+if r.returncode != 0:
+    sys.stderr.write(f"FAIL [r9_noown_seed]: {r.stderr}\n")
+    sys.exit(1)
+out1 = subprocess.check_output([exe1], text=True).strip()
+if out1 != "42":
+    sys.stderr.write(f"FAIL [r9_noown_seed]: expected 42, got {out1!r}\n")
+    sys.exit(1)
+
+up_bpkgs = [p for p in glob.glob(os.path.join(noown_cache, "**", "bpkg_*.sdrbuild"), recursive=True) if b"up.lib" in open(p, "rb").read()]
+if up_bpkgs:
+    sys.stderr.write(f"FAIL [r9_noown_bpkg]: unexpected reusable up bpkg cache files: {up_bpkgs}\n")
+    sys.exit(1)
+
+with open(os.path.join(app, "src", "main.sdr"), "w") as f:
+    f.write('use up.lib.test\ndef value: String = "s"\ndef main(): Void = test(())\n')
+r_edit = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", os.path.join(noown_dir, "edit_exe")], cwd=app, env=env, capture_output=True, text=True)
+if r_edit.returncode == 0 or "String" not in r_edit.stderr or "Int" not in r_edit.stderr:
+    sys.stderr.write(f"FAIL [r9_noown_edit]: rc={r_edit.returncode} stderr={r_edit.stderr}\n")
+    sys.exit(1)
+
+with open(os.path.join(app, "src", "main.sdr"), "w") as f:
+    f.write('use up.lib.test\ndef main(): Void = test(())\n')
+r_rem = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", os.path.join(noown_dir, "rem_exe")], cwd=app, env=env, capture_output=True, text=True)
+if r_rem.returncode == 0 or "undefined name `value`" not in r_rem.stderr:
+    sys.stderr.write(f"FAIL [r9_noown_removed]: rc={r_rem.returncode} stderr={r_rem.stderr}\n")
+    sys.exit(1)
+print("PASS [r9_achheader_noown_cache]: external ref in AchHeader iterator prevents stale up cache")
+
+# P1-2: `up` defines `def value: Int = 7`, entry defines `def value: Int = 42`
+# Both iterator layout and suffix layout must read `up.lib.value` (7), while loop body still sees `for` var.
+for layout_name, up_src, expected in [
+    ("iter", """use std.str.intToStr
+data Tag { Ready, Done }
+data Box { value: Int }
+def (<+>)(x: Box, t: Tag): List Int = { printLn(intToStr(x.value)); [x.value] }
+def value: Int = 7
+pub def test(tick: Void): Void = for value in Box { value } <+> Ready { tick }
+""", "7"),
+    ("suffix", """use std.str.intToStr
+data Box { value: Int }
+def (<+>)(x: Void, y: Box): Void = printLn(intToStr(y.value))
+def value: Int = 7
+pub def test(tick: Void): Void = for value in Nil { tick } <+> Box { value }
+""", "7"),
+    ("loop_var_and_outer", """use std.str.intToStr
+data Box { value: Int }
+def (<+>)(x: Void, y: Box): Void = printLn(intToStr(y.value))
+def value: Int = 7
+pub def test(): Void = {
+    let seen = cell 0;
+    let body = (v: Int) -> { seen <- v };
+    for value in [99] { body(value) };
+    for value in Nil { () } <+> Box { value };
+    printLn(intToStr(@seen))
+}
+""", "7\n99"),
+]:
+    sdir = os.path.join(tmp, f"r9_shadow_{layout_name}")
+    scache = os.path.join(sdir, "cache")
+    app_call = "test()" if layout_name == "loop_var_and_outer" else "test(())"
+    up, app = make_pkg_pair(sdir, up_src, f"use up.lib.test\ndef value: Int = 42\ndef main(): Void = {app_call}\n")
+    senv = dict(os.environ, SIDRA_JOBS="1", SIDRA_CACHE_DIR=scache)
+    for tag, extra in [("cold", ["--no-cache"]), ("warm", [])]:
+        exe = os.path.join(sdir, f"{tag}_exe")
+        rs = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", exe] + extra, cwd=app, env=senv, capture_output=True, text=True)
+        if rs.returncode != 0:
+            sys.stderr.write(f"FAIL [r9_shadow_{layout_name}_{tag}]: {rs.stderr}\n")
+            sys.exit(1)
+        got = subprocess.check_output([exe], text=True).strip()
+        if got != expected:
+            sys.stderr.write(f"FAIL [r9_shadow_{layout_name}_{tag}]: expected {expected!r}, got {got!r}\n")
+            sys.exit(1)
+    # Removing entry `value` must still compile cleanly (warm & cold)
+    with open(os.path.join(app, "src", "main.sdr"), "w") as f:
+        f.write(f"use up.lib.test\ndef main(): Void = {app_call}\n")
+    exe_rm = os.path.join(sdir, "rm_exe")
+    rs_rm = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", exe_rm], cwd=app, env=senv, capture_output=True, text=True)
+    if rs_rm.returncode != 0:
+        sys.stderr.write(f"FAIL [r9_shadow_{layout_name}_removed]: {rs_rm.stderr}\n")
+        sys.exit(1)
+    got_rm = subprocess.check_output([exe_rm], text=True).strip()
+    if got_rm != expected:
+        sys.stderr.write(f"FAIL [r9_shadow_{layout_name}_removed]: expected {expected!r}, got {got_rm!r}\n")
+        sys.exit(1)
+print("PASS [r9_achheader_for_shadow]: iter & suffix AchHeader preserve module qualification vs loop body scope")
+PYEOF
+
+# 15b. P1-3: Forward generic, chained, and mutually-recursive calls in ExAmbigCond
+cat > "$TMP_DIR/r9_forward_generic_mutual.sdr" << 'EOF'
+data Box : Eq { value: Bool }
+data IBox : Eq { value: Int }
+instance Sub Bool Int Int { def (-)(a, b) = b }
+def (===)(a: Int, b: t): Bool = true
+
+def testDrift(n: Int, value: Bool): Bool =
+    if (id(true)) -n == 0 && 0 === Box { value } else false
+def id(x: a): a = x
+
+def p(i) = q(i)
+def testMutual(n: Int, x: IBox, value: Int): Bool =
+    if (p(2)) -n == 0 && x == IBox { value } else false
+def q(i) = if (i == 0) true else p(i - 1)
+
+def testChain(n: Int, x: IBox, value: Int): Bool =
+    if (c1()) -n == 0 && x == IBox { value } else false
+def c1() = c2()
+def c2() = c3()
+def c3() = true
+
+def testAmbigFwd(n: Int, x: IBox, value: Int): Bool =
+    if (ambPred()) -n == 0 && x == IBox { value } else false
+def ambPred() = if (true) -0 == 0 && IBox { value: 1 } == IBox { value } else false
+def value = 1
+
+def main(): Void = {
+    let b = IBox { value: 1 };
+    let ok1 = testDrift(0, false);
+    let ok2 = testMutual(0, b, 1);
+    let ok3 = testChain(0, b, 1);
+    let ok4 = testAmbigFwd(0, b, 1);
+    printLn(if (ok1 && ok2 && ok3 && ok4) "ok" else "bad")
+}
+EOF
+assert_fmt_invariant "r9_forward_generic_mutual" "$TMP_DIR/r9_forward_generic_mutual.sdr" "ok"
+
+# 15c. P2-1: `u1` with `?` (Option & Result) + short-circuit check when untaken branch is None/Err
+cat > "$TMP_DIR/r9_u1_try_shortcircuit.sdr" << 'EOF'
+data Box : Eq { value: Int }
+def (-@)(a: Bool, b: Int): Bool = a
+def getOpt(n: Int): Option (Cell Int) = if (n < 0) None else Some(cell n)
+def getRes(n: Int): Result (Cell Int) String = if (n < 0) Err("stop") else Ok(cell n)
+
+def testOpt(flag: Bool, n: Int, x: Box, value: Int): Option Bool =
+    Some(if (flag) -@getOpt(n)? == 0 && x == Box { value } else false)
+
+def testRes(flag: Bool, n: Int, x: Box, value: Int): Result Bool String =
+    Ok(if (flag) -@getRes(n)? == 0 && x == Box { value } else false)
+
+def main(): Void = {
+    let b = Box { value: 1 };
+    let o1 = match testOpt(true, 0, b, 1) { Some(true) -> true, _ -> false };
+    let o2 = match testOpt(false, -1, b, 1) { Some(false) -> true, _ -> false };
+    let o3 = match testOpt(true, -1, b, 1) { None -> true, _ -> false };
+    let r1 = match testRes(true, 0, b, 1) { Ok(true) -> true, _ -> false };
+    let r2 = match testRes(false, -1, b, 1) { Ok(false) -> true, _ -> false };
+    let r3 = match testRes(true, -1, b, 1) { Err("stop") -> true, _ -> false };
+    printLn(if (o1 && o2 && o3 && r1 && r2 && r3) "ok" else "bad")
+}
+EOF
+assert_fmt_invariant "r9_u1_try_shortcircuit" "$TMP_DIR/r9_u1_try_shortcircuit.sdr" "ok"
+
+# 15d. P2-2: Multi-shorthand condition followed by single-identifier block (`while` & `if` without `else`)
+cat > "$TMP_DIR/r9_multi_shorthand_single_block.sdr" << 'EOF'
+data Tag : Eq { Ready, Done }
+data Box { value: Tag }
+def loop2(value: Tag, tick: Void): Void =
+    while Box { value }.value == Done && Box { value }.value == Done { tick }
+def loop3(value: Tag, tick: Void): Void =
+    while Box { value }.value == Done && Box { value }.value == Done && Box { value }.value == Done { tick }
+def branch2(value: Tag, tick: Void): Void =
+    if Box { value }.value == Done && Box { value }.value == Done { tick }
+def main(): Void = {
+    loop2(Ready, ());
+    loop3(Ready, ());
+    branch2(Ready, ());
+    printLn("ok")
+}
+EOF
+assert_fmt_invariant "r9_multi_shorthand_single_block" "$TMP_DIR/r9_multi_shorthand_single_block.sdr" "ok"
+
+# 15e. P3: Deferred `?` desugaring preserves `assert`/`assume` Contract error diagnostics & hint
+cat > "$TMP_DIR/r9_badassert.sdr" << 'EOF'
+data Tag { Ready, Done }
+def (@@)(n: Int, t: Tag): Bool = match t { Ready -> n == 1, Done -> false }
+def ok(): Option Bool = Some(true)
+def f(n: Int, value: Int): Option Int = Some(if (n) @@ Ready { value } else { assert(ok()?); 0 })
+def main(): Void = ()
+EOF
+assert_diag_contains "r9_deferred_try_assert_diag" "$TMP_DIR/r9_badassert.sdr" \
+    "error[Contract error]: '?' operator is not allowed inside \`assert(...)\`" \
+    "evaluate the '?' expression in a \`let\` binding before \`assert(...)\`"
+
+cat > "$TMP_DIR/r9_badassume.sdr" << 'EOF'
+data Tag { Ready, Done }
+def (@@)(n: Int, t: Tag): Bool = match t { Ready -> n == 1, Done -> false }
+def ok(): Option Bool = Some(true)
+def f(n: Int, value: Int): Option Int = Some(if (n) @@ Ready { value } else { assume(ok()?); 0 })
+def main(): Void = ()
+EOF
+assert_diag_contains "r9_deferred_try_assume_diag" "$TMP_DIR/r9_badassume.sdr" \
+    "error[Contract error]: '?' operator is not allowed inside \`assume(...)\`" \
+    "evaluate the '?' expression in a \`let\` binding before \`assume(...)\`"
 
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"

@@ -70,7 +70,7 @@ pub use infer.unify.{
 }
 use infer.unify.{
     Kind, KStar, WantedConstraint, mkWanted, PendingFieldConstraint, PendingNumLit, ExpectedOrigin, EoNone, EoAt,
-    ConceptQueryDep, recordConceptQuery, TySubst, tySubstNew, cloneInferCtxForRecheck, cloneInferCtxForPass6Retry,
+    ConceptQueryDep, recordConceptQuery, TySubst, tySubstNew, cloneInferCtxForRecheck, cloneInferCtxForAmbigProbe, makeAmbigProbeEnv, cloneInferCtxForPass6Retry,
     substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots,
     tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, tySubstMarkNumLit, prettyTypeForOrigin, UnannFtvTracker, PendingWarn,
     freezeMap, freezeMapWithOverlay, frozenMapEmpty,
@@ -1406,14 +1406,24 @@ def ambigReplaceRightmostExprVarWithStruct(f: Form, fieldName: String, fieldExpr
     _ -> f,
 }
 
+def typeContainsFresh(t: Type): Bool = match t {
+    TyFresh(_) -> true,
+    TyTuple(ts) -> any(ts, typeContainsFresh),
+    TyArr(_, ps, r) -> any(ps, typeContainsFresh) || typeContainsFresh(r),
+    TyComp(a, b) -> typeContainsFresh(a) || typeContainsFresh(b),
+    _ -> false,
+}
+
 def ambigLookupEffectiveScheme(ctx: InferCtx, env: TypeEnv, nm: String): Option Scheme =
     match envLookupWithDepth(env, nm) {
-        (Some(scm), _) -> match zonkType(ctx.subst, schemeBody(scm)) {
-            TyFresh(_) -> match ctxGetExplicitFnSig(ctx, nm) {
-                Some(escm) -> Some(escm),
-                None -> Some(scm),
-            },
-            _ -> Some(scm),
+        (Some(scm), depth) -> {
+            let zbody = zonkType(ctx.subst, schemeBody(scm));
+            if (depth < 0 && typeContainsFresh(zbody)) {
+                match ctxGetExplicitFnSig(ctx, nm) {
+                    Some(escm) -> Some(escm),
+                    None -> Some(scm),
+                }
+            } else Some(scm)
         },
         _ -> None,
     }
@@ -1424,36 +1434,32 @@ def ambigUnwrapTryResultTy(ty: Type): Option Type = match ty {
     _ -> None,
 }
 
-def ambigForwardCallRetType(ctx: InferCtx, env: TypeEnv, e: Form): Option Type = match e.node {
-    ExVar(nm) -> match ambigLookupEffectiveScheme(ctx, env, nm) {
-        Some(scm) -> Some(zonkType(ctx.subst, schemeBody(scm))),
-        None -> None,
-    },
-    ExTry(inner) -> match ambigForwardCallRetType(ctx, env, inner) {
-        Some(it) -> ambigUnwrapTryResultTy(it),
-        None -> None,
-    },
-    ExApply(fnF, args) -> match fnF.node {
-        ExVar(fnm) if (fnm == "$gs$cellGet") -> match args {
-            Cons(arg, Nil) -> match ambigForwardCallRetType(ctx, env, arg) {
-                Some(TyComp(TyCon("Cell"), inner)) -> Some(inner),
-                _ -> None,
-            },
-            _ -> None,
+def ambigSpeculateExprType(
+    ctx: InferCtx,
+    env: TypeEnv,
+    expr: Form,
+    isWhile: Bool,
+    allowTryUnwrap: Bool
+): Option Type = {
+    let wBefore = diagWarnSeq();
+    let prevDiag = diagLastError();
+    diagBeginSpeculativeWarnings();
+    let probeCtx = cloneInferCtxForAmbigProbe(ctx, allowTryUnwrap, isWhile);
+    let probeEnv = makeAmbigProbeEnv(ctx, env);
+    let out = match inferForm(probeCtx, probeEnv, expr) {
+        Ok(infF) -> {
+            let _ = dischargeWantedFixedPoint(probeCtx, @probeCtx.wanted, @ctx.curGiven, Nil);
+            Some(zonkType(probeCtx.subst, schemeBody(infF.ty)))
         },
-        ExVar(fnm) -> match ambigLookupEffectiveScheme(ctx, env, fnm) {
-            Some(scm) -> match zonkType(ctx.subst, schemeBody(scm)) {
-                TyArr(_, _, ret) -> Some(zonkType(ctx.subst, ret)),
-                _ -> None,
-            },
-            None -> None,
-        },
-        _ -> None,
-    },
-    _ -> None,
+        Err(_) -> None,
+    };
+    diagDiscardSpeculativeWarnings();
+    diagRestoreLastError(prevDiag);
+    diagRestoreWarnSeq(wBefore);
+    out
 }
 
-def ambigLhsDefinitelyBool(ctx: InferCtx, env: TypeEnv, lhs: Form): Bool = match lhs.node {
+def ambigLhsDefinitelyBool(lhs: Form): Bool = match lhs.node {
     ExLit(LitBool(_)) -> true,
     ExUn(UnNot, _) -> true,
     ExBin(op, _, _) -> match op {
@@ -1467,10 +1473,7 @@ def ambigLhsDefinitelyBool(ctx: InferCtx, env: TypeEnv, lhs: Form): Bool = match
         OpGe -> true,
         _ -> false,
     },
-    _ -> match ambigForwardCallRetType(ctx, env, lhs) {
-        Some(TyCon("Bool")) -> true,
-        _ -> false,
-    },
+    _ -> false,
 }
 
 def ambigNormTy(ctx: InferCtx, ty: Type, sp: Span): Type = {
@@ -1551,7 +1554,7 @@ def inferAmbigCond(
     info: AmbigCondInfo,
     expectedOpt: Option Type
 ): Result Form String = match info.aciHead {
-    AchHeader(hk, fpatOpt, hsp, fnm1, fexpr1, bsp1, pfs) -> {
+    AchHeader(hk, fpatOpt, hsp, fnm1, fexpr1Outer, fexpr1Body, fexpr2Body, bsp1, pfs) -> {
         let qUpper1 = ambigExtractRightmostExprVar(info.aciLhs);
         let qUpper2 = ambigLastTailVar(info.aciTail);
         let (_, u1Exact) = ambigCheckStructCtor(ctx, qUpper1, fnm1, sp);
@@ -1559,10 +1562,10 @@ def inferAmbigCond(
         let chooseStructInHeader = u1Exact && !u2Exact;
         let resolved0 =
             if (chooseStructInHeader) {
-                let lhsWithStruct1 = ambigReplaceRightmostExprVarWithStruct(info.aciLhs, fnm1, fexpr1, bsp1);
+                let lhsWithStruct1 = ambigReplaceRightmostExprVarWithStruct(info.aciLhs, fnm1, fexpr1Outer, bsp1);
                 let headB = ambigApplyPostfixes(lhsWithStruct1, pfs);
                 let condB = ambigFoldInfix(ctx, headB, info.aciTail);
-                let block2 = mkForm(info.aciBlockSpan, ExBlock([info.aciFieldExpr]));
+                let block2 = mkForm(info.aciBlockSpan, ExBlock([fexpr2Body]));
                 if (hk == 0) {
                     Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExIf(condB, block2, mkForm(block2.pos, ExLit(LitUnit))) }
                 } else if (hk == 1) {
@@ -1572,7 +1575,7 @@ def inferAmbigCond(
                     Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExFor(pat, condB, block2, None) }
                 }
             } else {
-                let block1 = mkForm(bsp1, ExBlock([fexpr1]));
+                let block1 = mkForm(bsp1, ExBlock([fexpr1Body]));
                 let earlyHdr =
                     if (hk == 0) {
                         mkForm(unionSpan(hsp, bsp1), ExIf(info.aciLhs, block1, mkForm(bsp1, ExLit(LitUnit))))
@@ -1588,7 +1591,7 @@ def inferAmbigCond(
                 Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: folded.node }
             };
         let finalForm = match info.aciTry {
-            Some(dti) -> desugarResolvedAmbigTry(resolved0, dti, ctx.unique),
+            Some(dti) -> desugarResolvedAmbigTry(resolved0, dti, ctx.unique)?,
             None -> resolved0,
         };
         inferFormExpected(ctx, env, finalForm, expectedOpt)
@@ -1604,11 +1607,18 @@ def inferAmbigCond(
         let (isAnyStruct, isExactSingleFieldStruct) = ambigCheckStructCtor(ctx, qUpperOpt, info.aciFieldName, sp);
         let lhsInferredOpt: Cell (Option Form) = cell None;
         let u1InferredOpt: Cell (Option Form) = cell None;
-        let hasDeferredWhileTry = info.aciIsWhile && match info.aciTry { Some(_) -> true, None -> false };
+        let hasDeferredTry = match info.aciTry { Some(_) -> true, None -> false };
         let inferLhsOnceIsBool = () -> {
-            if (ambigLhsDefinitelyBool(ctx, env, info.aciLhs)) Ok(true)
-            else if (hasDeferredWhileTry && formContainsTry(info.aciLhs)) Ok(false)
-            else {
+            if (ambigLhsDefinitelyBool(info.aciLhs)) Ok(true)
+            else if (hasDeferredTry && formContainsTry(info.aciLhs)) {
+                Ok(match ambigSpeculateExprType(ctx, env, info.aciLhs, info.aciIsWhile, true) {
+                    Some(ft) -> match ambigNormTy(ctx, ft, sp) {
+                        TyCon("Bool") -> true,
+                        _ -> false,
+                    },
+                    None -> false,
+                })
+            } else {
                 let savedInLoop = @ctx.inLoop;
                 if (info.aciIsWhile) { ctx.inLoop <- true };
                 let iLhsRes = inferForm(ctx, env, info.aciLhs);
@@ -1617,13 +1627,13 @@ def inferAmbigCond(
                 lhsInferredOpt <- Some(iLhs);
                 let zt = zonkType(ctx.subst, schemeBody(iLhs.ty));
                 let effTy = match zt {
-                    TyFresh(_) -> match ambigForwardCallRetType(ctx, env, info.aciLhs) {
+                    TyFresh(_) -> match ambigSpeculateExprType(ctx, env, info.aciLhs, info.aciIsWhile, hasDeferredTry) {
                         Some(ft) -> ft,
                         None -> zt,
                     },
                     _ -> zt,
                 };
-                Ok(match effTy {
+                Ok(match ambigNormTy(ctx, effTy, sp) {
                     TyCon("Bool") -> true,
                     _ -> false,
                 })
@@ -1652,7 +1662,6 @@ def inferAmbigCond(
                                         let canCheckP1 =
                                             hasTail
                                             && match adjNegOpt { None -> true, Some(_) -> false }
-                                            && !(hasDeferredWhileTry && formContainsTry(u1))
                                             && match p1Opt {
                                                 Some(p1) -> ambigTypeIsConcrete(ctx, p1, sp),
                                                 None -> false,
@@ -1663,23 +1672,29 @@ def inferAmbigCond(
                                             if (!lhsIsBool) false
                                             else if (p0RejectsBool) true
                                             else match p1Opt {
-                                                Some(p1) -> {
-                                                    let savedInLoop = @ctx.inLoop;
-                                                    if (info.aciIsWhile) { ctx.inLoop <- true };
-                                                    let iU1Res = inferForm(ctx, env, u1);
-                                                    ctx.inLoop <- savedInLoop;
-                                                    let iU1 = iU1Res?;
-                                                    u1InferredOpt <- Some(iU1);
-                                                    let u1z = zonkType(ctx.subst, schemeBody(iU1.ty));
-                                                    let effU1 = match u1z {
-                                                        TyFresh(_) -> match ambigForwardCallRetType(ctx, env, u1) {
-                                                            Some(ft) -> ft,
-                                                            None -> u1z,
-                                                        },
-                                                        _ -> u1z,
-                                                    };
-                                                    ambigTypesDisjoint(ctx, p1, effU1, sp)
-                                                },
+                                                Some(p1) ->
+                                                    if (hasDeferredTry && formContainsTry(u1)) {
+                                                        match ambigSpeculateExprType(ctx, env, u1, info.aciIsWhile, true) {
+                                                            Some(effU1) -> ambigTypesDisjoint(ctx, p1, effU1, sp),
+                                                            None -> false,
+                                                        }
+                                                    } else {
+                                                        let savedInLoop = @ctx.inLoop;
+                                                        if (info.aciIsWhile) { ctx.inLoop <- true };
+                                                        let iU1Res = inferForm(ctx, env, u1);
+                                                        ctx.inLoop <- savedInLoop;
+                                                        let iU1 = iU1Res?;
+                                                        u1InferredOpt <- Some(iU1);
+                                                        let u1z = zonkType(ctx.subst, schemeBody(iU1.ty));
+                                                        let effU1 =
+                                                            if (typeContainsFresh(u1z)) {
+                                                                match ambigSpeculateExprType(ctx, env, u1, info.aciIsWhile, hasDeferredTry) {
+                                                                    Some(ft) -> ft,
+                                                                    None -> u1z,
+                                                                }
+                                                            } else u1z;
+                                                        ambigTypesDisjoint(ctx, p1, effU1, sp)
+                                                    },
                                                 None -> false,
                                             }
                                         }
@@ -1690,7 +1705,7 @@ def inferAmbigCond(
                         _ -> false,
                     },
                 },
-                AchHeader(_, _, _, _, _, _, _) -> false,
+                AchHeader(_, _, _, _, _, _, _, _, _) -> false,
             };
 
         let envCell: Cell TypeEnv = cell env;
@@ -1744,7 +1759,7 @@ def inferAmbigCond(
                         };
                         ambigFoldInfix(ctx, unHead, tailAlt)
                     },
-                    AchHeader(_, _, _, _, _, _, _) -> effLhs,
+                    AchHeader(_, _, _, _, _, _, _, _, _) -> effLhs,
                 };
                 if (info.aciIsWhile) {
                     Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExWhile(effLhs, thenBranch) }
@@ -1766,7 +1781,7 @@ def inferAmbigCond(
                         let firstItem = AmbigTailItem { atiOp: op, atiSpan: opSp, atiFn: opFnOpt, atiRhs: effU1Of(u1) };
                         ambigFoldInfix(ctx, effLhs, Cons(firstItem, info.aciTail))
                     },
-                    AchHeader(_, _, _, _, _, _, _) -> effLhs,
+                    AchHeader(_, _, _, _, _, _, _, _, _) -> effLhs,
                 };
                 let blockForm = mkForm(info.aciBlockSpan, ExBlock([info.aciFieldExpr]));
                 if (info.aciIsWhile) {
@@ -1780,7 +1795,7 @@ def inferAmbigCond(
                 }
             };
         let finalForm = match info.aciTry {
-            Some(dti) -> desugarResolvedAmbigTry(resolved0, dti, ctx.unique),
+            Some(dti) -> desugarResolvedAmbigTry(resolved0, dti, ctx.unique)?,
             None -> resolved0,
         };
         let inferred = inferFormExpected(ctx, @envCell, finalForm, expectedOpt)?;
@@ -3189,7 +3204,15 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             };
             Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, resTy)), annot: f.annot, node: ExMatch(is, listRev(@newArmsRev)) })
         },
-        ExTry(_) -> Err(typeErr(sp, "'?' operator is only valid inside a Result- or Option-returning expression")),
+        ExTry(inner) ->
+            if (ctx.probeUnwrapTry) {
+                let ii = inferForm(ctx, env, inner)?;
+                let it = ambigNormTy(ctx, schemeBody(ii.ty), sp);
+                match ambigUnwrapTryResultTy(it) {
+                    Some(unwrapped) -> Ok(Form { pos: sp, ty: ScmMono(unwrapped), annot: f.annot, node: ExTry(ii) }),
+                    None -> Ok(Form { pos: sp, ty: ScmMono(freshVar(ctx)), annot: f.annot, node: ExTry(ii) }),
+                }
+            } else Err(typeErr(sp, "'?' operator is only valid inside a Result- or Option-returning expression")),
     }
 }
 
@@ -9333,34 +9356,71 @@ def inferProgramPass6And7(
         })
     );
 
-    // Pre-populate quiet explicit function signatures when any def contains `ExAmbigCond`
-    // so forward-declared operators/predicates (e.g. `def (-@)(a: Int, b: Int): Bool` or
-    // `def isOn(): Bool`) disambiguate identically regardless of declaration order or worker count.
+    // Pre-populate quiet explicit and SCC-inferred unannotated signatures when any def contains
+    // `ExAmbigCond` so forward-declared generic, chained, or mutually-recursive callees/operators
+    // disambiguate identically regardless of declaration order or worker count.
     let hasAnyAmbigCond = any(allDefs, (d: Def) -> match d.item {
         ItForm(f) -> anyNode(f, n -> match n.node { ExAmbigCond(_) -> true, _ -> false }),
         _ -> false,
     });
     if (hasAnyAmbigCond) {
-        let unannPlainRev: Cell (List (Def, Form)) = cell Nil;
+        let unannMap: Map String (Def, Form) = mapNew();
+        let unannNamesRev: Cell (List String) = cell Nil;
+        let defHasAmbig: Map String Bool = mapNew();
         forEach(allDefs, (d: Def) -> match d.item {
-            ItForm(f) if (!mapContains(expandedAnnots, d.ident) && !mapContains(ctx.mutExplicitFnSigs, d.ident)) ->
-                match expandExplicitSigQuiet(ctx, d, f) {
+            ItForm(f) if (!mapContains(expandedAnnots, d.ident) && !mapContains(ctx.mutExplicitFnSigs, d.ident)) -> {
+                let expOpt = match mapGet(explicitSkipAnnots, d.ident) {
+                    Some(escm) -> Some(escm),
+                    None -> expandExplicitSigQuiet(ctx, d, f),
+                };
+                match expOpt {
                     Some(expScm) -> mapInsert(ctx.mutExplicitFnSigs, d.ident, expScm),
                     None ->
-                        if (!mapContains(pass5ErrsByIdent, d.ident)
-                            && !anyNode(f, n -> match n.node { ExAmbigCond(_) -> true, _ -> false })) {
-                            unannPlainRev <- Cons((d, f), @unannPlainRev)
+                        if (!mapContains(pass5ErrsByIdent, d.ident) && !mapContains(unannMap, d.ident)) {
+                            let isAmb = anyNode(f, n -> match n.node { ExAmbigCond(_) -> true, _ -> false });
+                            mapInsert(unannMap, d.ident, (d, f));
+                            mapInsert(defHasAmbig, d.ident, isAmb);
+                            unannNamesRev <- Cons(d.ident, @unannNamesRev)
                         },
-                },
+                }
+            },
             _ -> (),
         });
-        let unannPlain = listRev(@unannPlainRev);
-        match unannPlain {
+        let unannNames = listRev(@unannNamesRev);
+        match unannNames {
             Nil -> (),
             _ -> {
                 let wBefore = diagWarnSeq();
                 let prevDiag = diagLastError();
                 diagBeginSpeculativeWarnings();
+                let adjMap: Map String (List String) = mapWithCapacity(listLen(unannNames) + 8);
+                forEach(unannNames, unm -> match mapGet(unannMap, unm) {
+                    Some((_, f)) -> {
+                        let refs: Map String Bool = mapNew();
+                        collectFormFreeVarNames(f, Nil, refs);
+                        let depsRev: Cell (List String) = cell Nil;
+                        forEach(vecToList(mapKeys(refs)), r ->
+                            if (mapContains(unannMap, r)) {
+                                depsRev <- Cons(r, @depsRev)
+                            }
+                        );
+                        mapInsert(adjMap, unm, listRev(@depsRev))
+                    },
+                    None -> (),
+                });
+                let tarjanIdx = cell 0;
+                let indexMap: Map String Int = mapNew();
+                let lowMap: Map String Int = mapNew();
+                let onStackMap: Map String Bool = mapNew();
+                let stackCell: Cell (List String) = cell Nil;
+                let sccsRev: Cell (List (List String)) = cell Nil;
+                forEach(unannNames, v ->
+                    if (!mapContains(indexMap, v)) {
+                        tarjanStrongConnectRec(v, adjMap, tarjanIdx, indexMap, lowMap, onStackMap, stackCell, sccsRev)
+                    }
+                );
+                let orderedSccs = listRev(@sccsRev);
+
                 let preCtx = cloneInferCtxForRecheck(ctx);
                 let preBase: Map String Scheme = mapWithCapacity(mapLen(baseMap) + 16);
                 forEach(mapEntries(baseMap), (entry: (String, Scheme)) -> {
@@ -9372,39 +9432,87 @@ def inferProgramPass6And7(
                     mapInsert(preBase, k, v)
                 });
                 let prePh: Map String Type = mapNew();
-                forEach(unannPlain, (entry: (Def, Form)) -> {
-                    let (d, _) = entry;
+                forEach(unannNames, unm -> {
                     let ph = freshVar(preCtx);
-                    mapInsert(prePh, d.ident, ph);
-                    mapInsert(preBase, d.ident, ScmMono(ph))
+                    mapInsert(prePh, unm, ph);
+                    mapInsert(preBase, unm, ScmMono(ph))
                 });
-                let preEnv = TypeEnv { locals: Nil, localDepths: Nil, base: EnvBaseMap(preBase) };
-                forEach(unannPlain, (entry: (Def, Form)) -> {
-                    let (d, f) = entry;
-                    preCtx.curMod <- modulePrefixOf(d.ident);
-                    match inferForm(preCtx, preEnv, f) {
-                        Ok(infF) -> {
-                            forEach(mapGet(prePh, d.ident), ph -> {
-                                let _ = unifyTypes(preCtx.subst, ph, schemeBody(infF.ty), d.dpos);
-                                ()
-                            });
-                            let zt = zonkType(preCtx.subst, schemeBody(infF.ty));
-                            let fvs = ftvOrdered(zt);
-                            let gen = match fvs { Nil -> ScmMono(zt), _ -> ScmPoly(fvs, zt) };
-                            mapInsert(preBase, d.ident, gen)
-                        },
-                        Err(_) -> (),
-                    }
-                });
-                forEach(unannPlain, (entry: (Def, Form)) -> {
-                    let (d, _) = entry;
-                    forEach(mapGet(preBase, d.ident), scm -> {
-                        let zscm = zonkScheme(preCtx.subst, scm);
-                        match schemeBody(zscm) {
-                            TyFresh(_) -> (),
-                            _ -> mapInsert(ctx.mutExplicitFnSigs, d.ident, zscm),
+                forEach(orderedSccs, sccNodes -> {
+                    let nonAmbRev: Cell (List String) = cell Nil;
+                    let ambRev: Cell (List String) = cell Nil;
+                    let sccLocalsRev: Cell (List (String, Scheme)) = cell Nil;
+                    forEach(sccNodes, snm -> {
+                        forEach(mapGet(prePh, snm), sph ->
+                            sccLocalsRev <- Cons((snm, ScmMono(sph)), @sccLocalsRev)
+                        );
+                        if (unwrapOr(mapGet(defHasAmbig, snm), false)) {
+                            ambRev <- Cons(snm, @ambRev)
+                        } else {
+                            nonAmbRev <- Cons(snm, @nonAmbRev)
                         }
-                    })
+                    });
+                    let sccEnv = TypeEnv {
+                        locals: listRev(@sccLocalsRev),
+                        localDepths: listMap(sccNodes, _ -> 0),
+                        base: EnvBaseMap(preBase),
+                    };
+                    let orderedMembers = listAppend(listRev(@nonAmbRev), listRev(@ambRev));
+                    preCtx.wanted <- Nil;
+                    preCtx.pendingFields <- Nil;
+                    preCtx.pendingNumLits <- Nil;
+                    forEach(orderedMembers, unm -> match mapGet(unannMap, unm) {
+                        Some((d, f)) -> {
+                            preCtx.curMod <- modulePrefixOf(d.ident);
+                            match inferForm(preCtx, sccEnv, f) {
+                                Ok(infF) ->
+                                    forEach(mapGet(prePh, unm), ph -> {
+                                        let _ = unifyTypes(preCtx.subst, ph, schemeBody(infF.ty), d.dpos);
+                                        ()
+                                    }),
+                                Err(_) -> (),
+                            }
+                        },
+                        None -> (),
+                    });
+                    let sccFtvsRev: Cell (List String) = cell Nil;
+                    forEach(sccNodes, snm ->
+                        forEach(mapGet(prePh, snm), ph -> {
+                            let zt = zonkType(preCtx.subst, ph);
+                            forEach(ftvOrdered(zt), fv -> sccFtvsRev <- Cons(fv, @sccFtvsRev))
+                        })
+                    );
+                    let remWs = match dischargeWantedFixedPoint(preCtx, @preCtx.wanted, Nil, listRev(@sccFtvsRev)) {
+                        Ok(ws) -> ws,
+                        Err(_) -> Nil,
+                    };
+                    forEach(sccNodes, snm ->
+                        forEach(mapGet(prePh, snm), ph -> {
+                            let zt = zonkType(preCtx.subst, ph);
+                            match zt {
+                                TyFresh(_) -> (),
+                                _ -> {
+                                    let fvs = ftvOrdered(zt);
+                                    let matTy = materializeFreshVarsInType(fvs, zt);
+                                    let csRev: Cell (List ConstraintSpec) = cell Nil;
+                                    forEach(remWs, (wc: WantedConstraint) -> {
+                                        let zArgs = zonkTypeList(preCtx.subst, wc.wcArgs);
+                                        let wFvs = collectFtvsInTypeList(zArgs);
+                                        if (any(wFvs, fv -> listContainsStr(fvs, fv))) {
+                                            csRev <- Cons(ConstraintSpec { conceptName: wc.wcConcept, typeArgs: zArgs }, @csRev)
+                                        }
+                                    });
+                                    let matCs = materializeFreshVarsInConstraints(fvs, listRev(@csRev));
+                                    let gen = match (fvs, matCs) {
+                                        (Nil, _) -> ScmMono(matTy),
+                                        (_, Nil) -> ScmPoly(fvs, matTy),
+                                        (_, cs) -> ScmPolyConstrained(fvs, cs, matTy),
+                                    };
+                                    mapInsert(preBase, snm, gen);
+                                    mapInsert(ctx.mutExplicitFnSigs, snm, gen)
+                                },
+                            }
+                        })
+                    )
                 });
                 diagDiscardSpeculativeWarnings();
                 diagRestoreLastError(prevDiag);
