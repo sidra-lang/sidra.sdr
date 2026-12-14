@@ -1212,4 +1212,62 @@ if [ "$(uname -s)" = "Darwin" ]; then
     echo "PASS [cli_proj_ios_obj_platforms]: ios=platform 2, ios-sim=platform 7"
 fi
 
+# =========================================================================
+# 10. Round 4 Regression Guards (Cross-Line Custom Infix vs Unary Prefix Chain
+#     in `if`/`while`, `fmt` Roundtrip, and Int32 Overflow Diagnostic)
+# =========================================================================
+
+cat > "$TMP_DIR/if_while_newline_infix.sdr" << 'EOF'
+use std.str.intToStr
+def (@@)(a: Int, b: Int): Bool = a == b
+def (~~)(a: Int, b: Int): Bool = a == b
+def (--)(a: Int, b: Int): Bool = a == b
+def (!!)(a: Int, b: Int): Bool = a == b
+
+def main(): Void = {
+    let r1 = if (7)
+        @@ 7 { 1 } else { 0 };
+    let r2 = if (7)
+        ~~ 7 { 1 } else { 0 };
+    let r3 = if (7)
+        -- 7 { 1 } else { 0 };
+    let r4 = if (7)
+        !! 7 { 1 } else { 0 };
+    let r5 = if (5)
+        - 2 > 0 { 1 } else { 0 };
+    let c = cell 0;
+    while (@c)
+        @@ 0 { c <- 1 };
+    let inner = cell 0;
+    let mid = cell inner;
+    let outer = cell mid;
+    let k = cell 0;
+    while (@k < 2) {
+        if (true)
+            @@outer <- @inner + 1;
+        k <- @k + 1
+    };
+    let r6 = if (true)
+        -@c else 9;
+    let r7 = if (true)
+        @c else 9;
+    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(@c) + "|" + intToStr(@inner) + "|" + intToStr(r6) + "|" + intToStr(r7))
+}
+EOF
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/if_while_newline_infix.sdr" -o "$TMP_DIR/if_while_newline_infix$EXE_EXT"
+assert_eq "if_while_newline_infix" "1|1|1|1|1|1|2|-1|1" "$("$TMP_DIR/if_while_newline_infix$EXE_EXT")"
+
+"$ABS_SIDRA" fmt --stdout "$TMP_DIR/if_while_newline_infix.sdr" > "$TMP_DIR/if_while_newline_infix_fmt1.sdr"
+"$ABS_SIDRA" fmt --stdout "$TMP_DIR/if_while_newline_infix_fmt1.sdr" > "$TMP_DIR/if_while_newline_infix_fmt2.sdr"
+diff -u "$TMP_DIR/if_while_newline_infix_fmt1.sdr" "$TMP_DIR/if_while_newline_infix_fmt2.sdr"
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/if_while_newline_infix_fmt1.sdr" -o "$TMP_DIR/if_while_newline_infix_fmt$EXE_EXT"
+assert_eq "if_while_newline_infix_fmt" "1|1|1|1|1|1|2|-1|1" "$("$TMP_DIR/if_while_newline_infix_fmt$EXE_EXT")"
+
+cat > "$TMP_DIR/if_chained_unary_i32_oob.sdr" << 'EOF'
+def bad(flag: Bool): Int32 = if (flag) ~-2147483649i32 else 0i32
+def main(): Void = ()
+EOF
+assert_diag "if_chained_unary_i32_oob" "$TMP_DIR/if_chained_unary_i32_oob.sdr" \
+    "out of 32-bit Int32 range"
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
