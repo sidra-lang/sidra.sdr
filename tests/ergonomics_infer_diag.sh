@@ -1999,4 +1999,176 @@ assert_diag "r9_deferred_try_assume_diag" "$TMP_DIR/r9_badassume.sdr" \
     "error[Contract error]: '?' operator is not allowed inside \`assume(...)\`" \
     "evaluate the '?' expression in a \`let\` binding before \`assume(...)\`"
 
+# ==============================================================================
+# 16. Round 10 Review Regressions: Disambiguation Query Fingerprint (P1-1),
+#     Unannotated Nested ExAmbigCond Linear Time (P1-2), Forward Calls Through
+#     Local/Pattern/Cell/`?` Bindings (P1-3), and Dual-Exact AchHeader (P2)
+# ==============================================================================
+
+# 16a. P1-1: Unique-instance query deciding ExAmbigCond must invalidate `bpkg` cache
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT" << 'PYEOF'
+import os, subprocess, sys
+sidra, runtime, tmp, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+root = os.path.join(tmp, "r10_pick")
+up = os.path.join(root, "up")
+app = os.path.join(root, "app")
+cache_dir = os.path.join(root, "cache")
+os.makedirs(os.path.join(up, "src"), exist_ok=True)
+os.makedirs(os.path.join(app, "src"), exist_ok=True)
+with open(os.path.join(up, "sidra.toml"), "w") as f:
+    f.write('name = "up"\nversion = "0.1.0"\n')
+with open(os.path.join(app, "sidra.toml"), "w") as f:
+    f.write('name = "app"\nversion = "0.1.0"\nentry = "src/main.sdr"\n[deps]\nup = { path = "../up" }\n')
+with open(os.path.join(up, "src", "lib.sdr"), "w") as f:
+    f.write("""pub concept Pick a { def get(x: Int): a }
+pub concept Unpack f { def project(x: f a): a }
+data Box { value: Bool }
+def (===)(a: Int, b: t): Bool = true
+pub def test(n: Int, value: Bool): Bool =
+    if (project(get(0))) -n == 0 && 0 === Box { value } else false
+""")
+seed = """use up.lib.{Pick, Unpack, test}
+pub data Foo a { key: a }
+pub data Bar a { val: a }
+instance Unpack Foo { def project(x) = x.key }
+instance Unpack Bar { def project(x) = x.val }
+instance Pick (Foo Bool) { def get(x) = Foo { key: true } }
+def main(): Void = printLn(if (test(0, false)) "yes" else "no")
+"""
+add_int = "instance Pick (Bar Int) { def get(x) = Bar { val: x } }\n"
+add_str = 'instance Pick (Bar String) { def get(x) = Bar { val: "x" } }\n'
+env = dict(os.environ, SIDRA_JOBS="1", SIDRA_CACHE_DIR=cache_dir)
+
+def build_and_run(tag, src, expect_rc, expect_sub):
+    with open(os.path.join(app, "src", "main.sdr"), "w") as f:
+        f.write(src)
+    exe = os.path.join(root, f"{tag}" + exe_ext)
+    r = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", exe], cwd=app, env=env, capture_output=True, text=True)
+    if r.returncode != expect_rc:
+        sys.stderr.write(f"FAIL [r10_pick_{tag}]: rc={r.returncode} expected={expect_rc} stderr={r.stderr}\n")
+        sys.exit(1)
+    if expect_rc == 0:
+        got = subprocess.check_output([exe], text=True).replace("\r\n", "\n").strip()
+        if got != expect_sub:
+            sys.stderr.write(f"FAIL [r10_pick_{tag}]: expected {expect_sub!r}, got {got!r}\n")
+            sys.exit(1)
+    else:
+        if expect_sub not in r.stderr:
+            sys.stderr.write(f"FAIL [r10_pick_{tag}]: expected {expect_sub!r} in stderr, got {r.stderr}\n")
+            sys.exit(1)
+
+build_and_run("seed", seed, 0, "yes")
+build_and_run("hit", seed, 0, "yes")
+build_and_run("add_int", seed + add_int, 0, "no")
+build_and_run("remove_int", seed, 0, "yes")
+build_and_run("add_str", seed + add_str, 1, "Ambiguous constraint 'up.lib.Unpack'")
+print("PASS [r10_pick_bpkg_query_invalidation]: HKT unique-instance query invalidates warm bpkg cache cleanly")
+PYEOF
+
+# 16b. P1-2: Unannotated 20-level nested ExAmbigCond stays linear O(N)
+"$PYTHON" - "$ABS_SIDRA" "$TMP_DIR" << 'PYEOF'
+import os, subprocess, sys, time
+sidra, tmp = sys.argv[1], sys.argv[2]
+env = dict(os.environ, SIDRA_JOBS="1")
+
+for name, wrap_local in [("r10_perf_unann_nested20", False), ("r10_perf_unann_local20", True)]:
+    expr = "b"
+    for _ in range(20):
+        expr = f"if ({expr}) - 1 == 0 && 0 === Box {{ value }} else " + ("z" if wrap_local else "value")
+    body = f"{{ let z = value; {expr} }}" if wrap_local else expr
+    src = f"data Box {{ value: Int }}\ndef (===)(a: Int, b: t): Bool = true\ndef f(b, value) = {body}\ndef main(): Void = printLn(if (f(1, 1) == 1) \"ok\" else \"bad\")\n"
+    p = os.path.join(tmp, f"{name}.sdr")
+    with open(p, "w") as f:
+        f.write(src)
+    t0 = time.monotonic()
+    r = subprocess.run([sidra, "check", "--no-project", "--no-cache", p], env=env, capture_output=True, text=True, timeout=10)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [{name}]: rc={r.returncode} {r.stderr}\n")
+        sys.exit(1)
+    if dt > 2.0:
+        sys.stderr.write(f"FAIL [{name}]: took {dt:.3f}s (> 2.0s)\n")
+        sys.exit(1)
+    print(f"PASS [{name}]: {dt:.3f}s")
+PYEOF
+
+# 16c. P1-3: Forward calls through let, match pattern, cell, mutual rec, Option ?, Result ?
+cat > "$TMP_DIR/r10_forward_indirect.sdr" << 'EOF'
+data Box { value: Bool }
+instance Sub Bool Int Int { def (-)(a, b) = b }
+def (===)(a: Int, b: t): Bool = true
+concept FC a b | a -> b { def fcheck(x: a): b }
+instance FC Int Bool { def fcheck(x) = true }
+
+def tLet(n: Int, value: Bool): Bool = {
+    let flag = idPoly(true);
+    if (flag) -n == 0 && 0 === Box { value } else false
+}
+def tPat(n: Int, value: Bool): Bool =
+    match idOpt(true) {
+        Some(flag) -> if (flag) -n == 0 && 0 === Box { value } else false,
+        None -> false,
+    }
+def tCell(n: Int, value: Bool): Bool = {
+    let flag = cell idPoly(true);
+    if (@flag) -n == 0 && 0 === Box { value } else false
+}
+def tMut(n: Int, value: Bool): Bool = {
+    let flag = mp(true);
+    if (flag) -n == 0 && 0 === Box { value } else false
+}
+def tOptTry(n: Int, value: Bool): Option Bool =
+    Some(if (idMonoOpt(true)?) -n == 0 && 0 === Box { value } else false)
+def tResTry(n: Int, value: Bool): Result Bool String =
+    Ok(if (idPolyRes(true)?) -n == 0 && 0 === Box { value } else false)
+def tMatchFd(n: Int, value: Bool): Bool =
+    match fdWrap(0) {
+        flag -> if (flag) -n == 0 && 0 === Box { value } else false,
+    }
+
+def idPoly(x: a): a = x
+def idOpt(x: a): Option a = Some(x)
+def idMonoOpt(x: Bool): Option Bool = Some(x)
+def idPolyRes(x: a): Result a String = Ok(x)
+def mp(x) = mq(x)
+def mq(x) = if (x) true else mp(true)
+def fdWrap(x) = fcheck(x)
+
+def main(): Void = {
+    let b1 = tLet(0, false);
+    let b2 = tPat(0, false);
+    let b3 = tCell(0, false);
+    let b4 = tMut(0, false);
+    let b5 = match tOptTry(0, false) { Some(true) -> true, _ -> false };
+    let b6 = match tResTry(0, false) { Ok(true) -> true, _ -> false };
+    let b7 = tMatchFd(0, false);
+    printLn(if (b1 && b2 && b3 && b4 && b5 && b6 && b7) "ok" else "bad")
+}
+EOF
+assert_fmt_invariant "r10_forward_indirect" "$TMP_DIR/r10_forward_indirect.sdr" "ok"
+
+# 16d. P2: Dual-exact AchHeader (`Box { value } === Flag { tick }`, `if`, chained, and reverse early-block)
+cat > "$TMP_DIR/r10_achheader_both_exact.sdr" << 'EOF'
+data Box { value: Int }
+data Flag { tick: Int }
+def (===)(a: Box, b: Int -> Flag): Bool = false
+def (<+>)(a: Int, b: Int -> Box): Bool = false
+def (<++>)(u: Void, f: Flag): Void = ()
+
+def tWhile(value: Int, tick: Void): Void = while Box { value } === Flag { tick }
+def tIf(value: Int, tick: Void): Void = if Box { value } === Flag { tick }
+def tMixed(value: Int, tick: Void): Void = while Box { value }.value == 0 && Box { value } === Flag { tick }
+def tReverse(value: Void, tick: Int): Void = while 1 <+> Box { value } <++> Flag { tick }
+
+def main(): Void = {
+    tWhile(1, ());
+    tIf(1, ());
+    tMixed(1, ());
+    tReverse((), 2);
+    printLn("ok")
+}
+EOF
+assert_fmt_invariant "r10_achheader_both_exact" "$TMP_DIR/r10_achheader_both_exact.sdr" "ok"
+
 echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"

@@ -70,7 +70,7 @@ pub use infer.unify.{
 }
 use infer.unify.{
     Kind, KStar, WantedConstraint, mkWanted, PendingFieldConstraint, PendingNumLit, ExpectedOrigin, EoNone, EoAt,
-    ConceptQueryDep, recordConceptQuery, TySubst, tySubstNew, cloneInferCtxForRecheck, cloneInferCtxForAmbigProbe, makeAmbigProbeEnv, cloneInferCtxForPass6Retry,
+    ConceptQueryDep, recordConceptQuery, TySubst, tySubstNew, cloneInferCtxForRecheck, cloneInferCtxForAmbigProbe, makeAmbigProbeEnv, ctxHasExplicitFnSigs, wrapEnvBaseForAmbigDef, typeContainsFresh, cloneInferCtxForPass6Retry,
     substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots,
     tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, tySubstMarkNumLit, prettyTypeForOrigin, UnannFtvTracker, PendingWarn,
     freezeMap, freezeMapWithOverlay, frozenMapEmpty,
@@ -91,7 +91,7 @@ use infer.unify.{
 pub use infer.concepts.{
     decomposeAdtType, ctxDecomposeAdtType, canMatchInstancePattern, canMatchInstancePatList, matchInstancePattern, matchInstancePatList, isConcreteTypeSend
 }
-use infer.concepts.{SendNo, instantiateScheme, joinTypeListStr, applyFunDeps, expandGivenClosure, buildGivenFunDepEqSubst, evalSendStatus, dischargeSendIf, hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList, dischargeWantedFixedPoint, dischargeWantedFixedPointRouted, generalizeType, generalizeTypeWithTryDefault, typeContainsScopedCached, substFormTypeAnnotations, inferPass3Concepts, inferPass4Instances, solvePendingFieldsStep, fieldNotFoundHint}
+use infer.concepts.{SendNo, instantiateScheme, joinTypeListStr, applyFunDeps, expandGivenClosure, buildGivenFunDepEqSubst, evalSendStatus, dischargeSendIf, hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList, dischargeWantedFixedPoint, dischargeWantedFixedPointCore, dischargeWantedFixedPointRouted, generalizeType, generalizeTypeWithTryDefault, typeContainsScopedCached, substFormTypeAnnotations, inferPass3Concepts, inferPass4Instances, solvePendingFieldsStep, fieldNotFoundHint}
 
 def trackerSchemeHasFreeVar(ctx: InferCtx, tr: UnannFtvTracker, nm: String, targetFv: String): Bool =
     match mapGet(tr.utBaseMap, nm) {
@@ -1406,14 +1406,6 @@ def ambigReplaceRightmostExprVarWithStruct(f: Form, fieldName: String, fieldExpr
     _ -> f,
 }
 
-def typeContainsFresh(t: Type): Bool = match t {
-    TyFresh(_) -> true,
-    TyTuple(ts) -> any(ts, typeContainsFresh),
-    TyArr(_, ps, r) -> any(ps, typeContainsFresh) || typeContainsFresh(r),
-    TyComp(a, b) -> typeContainsFresh(a) || typeContainsFresh(b),
-    _ -> false,
-}
-
 def ambigLookupEffectiveScheme(ctx: InferCtx, env: TypeEnv, nm: String): Option Scheme =
     match envLookupWithDepth(env, nm) {
         (Some(scm), depth) -> {
@@ -1434,21 +1426,128 @@ def ambigUnwrapTryResultTy(ty: Type): Option Type = match ty {
     _ -> None,
 }
 
-def ambigSpeculateExprType(
+def ambigSlotTouchedByList(ctx: InferCtx, slotName: String, ws: List WantedConstraint, pfs: List PendingFieldConstraint): Bool =
+    any(ws, (wc: WantedConstraint) ->
+        listContainsStr(collectFtvsInTypeList(zonkTypeList(ctx.subst, wc.wcArgs)), slotName)
+    )
+    || any(pfs, (pfc: PendingFieldConstraint) ->
+        listContainsStr(ftvOrdered(zonkType(ctx.subst, pfc.pfcResTy)), slotName)
+    )
+
+// Single-pass inference of an `ExAmbigCond` sub-expression (`aciLhs` or `u1`) directly in `ctx`.
+// When the inferred result is a `TyFresh` constrained by newly-emitted (or enclosing `match`/outer)
+// wanted/field constraints (e.g., FunDeps or unique-instance improvement like `Pick (?f ?a)`),
+// runs sound local improvement in `ctx` itself so every concept/instance query is recorded into
+// `ctx.queryLogRev` without ever re-inferring the sub-expression.
+def ambigInferAndImproveOnce(
     ctx: InferCtx,
     env: TypeEnv,
     expr: Form,
-    isWhile: Bool,
-    allowTryUnwrap: Bool
+    isWhile: Bool
+): Result Form String = {
+    let savedInLoop = @ctx.inLoop;
+    let savedWanted = @ctx.wanted;
+    let savedPendingFields = @ctx.pendingFields;
+    let savedPendingNumLits = @ctx.pendingNumLits;
+    if (isWhile) { ctx.inLoop <- true };
+    ctx.wanted <- Nil;
+    ctx.pendingFields <- Nil;
+    ctx.pendingNumLits <- Nil;
+    let infRes = inferForm(ctx, env, expr);
+    ctx.inLoop <- savedInLoop;
+    match infRes {
+        Err(e) -> {
+            ctx.wanted <- listAppend(@ctx.wanted, savedWanted);
+            ctx.pendingFields <- listAppend(@ctx.pendingFields, savedPendingFields);
+            ctx.pendingNumLits <- listAppend(@ctx.pendingNumLits, savedPendingNumLits);
+            Err(e)
+        },
+        Ok(infF) -> {
+            let localWanted = listRev(@ctx.wanted);
+            let localFields = @ctx.pendingFields;
+            let localNums = @ctx.pendingNumLits;
+            let zt0 = zonkType(ctx.subst, schemeBody(infF.ty));
+            let improveMode = match zt0 {
+                TyFresh(slot) -> {
+                    let sname = freshSlotName(slot);
+                    if (ambigSlotTouchedByList(ctx, sname, localWanted, localFields)) (1, sname)
+                    else if (ambigSlotTouchedByList(ctx, sname, savedWanted, savedPendingFields)) (2, sname)
+                    else (0, "")
+                },
+                _ -> (0, ""),
+            };
+            let (mode, sname) = improveMode;
+            if (mode == 1) {
+                let wBefore = diagWarnSeq();
+                let prevDiag = diagLastError();
+                diagBeginSpeculativeWarnings();
+                let envFtvs = collectEnvFtv(ctx, env);
+                match dischargeWantedFixedPointCore(ctx, localWanted, @ctx.curGiven, envFtvs, envFtvs, false) {
+                    Ok(remW) -> {
+                        ctx.wanted <- listAppend(listRev(remW), savedWanted);
+                        ctx.pendingFields <- listAppend(@ctx.pendingFields, savedPendingFields);
+                        ctx.pendingNumLits <- listAppend(@ctx.pendingNumLits, savedPendingNumLits)
+                    },
+                    Err(_) -> {
+                        ctx.wanted <- listAppend(listRev(localWanted), savedWanted);
+                        ctx.pendingFields <- listAppend(localFields, savedPendingFields);
+                        ctx.pendingNumLits <- listAppend(localNums, savedPendingNumLits);
+                        diagRestoreLastError(prevDiag)
+                    },
+                };
+                diagDiscardSpeculativeWarnings();
+                diagRestoreWarnSeq(wBefore)
+            } else if (mode == 2) {
+                let wBefore = diagWarnSeq();
+                let prevDiag = diagLastError();
+                diagBeginSpeculativeWarnings();
+                let allWanted = listAppend(listRev(savedWanted), localWanted);
+                let allFields = listAppend(localFields, savedPendingFields);
+                let allNums = listAppend(localNums, savedPendingNumLits);
+                ctx.pendingFields <- allFields;
+                ctx.pendingNumLits <- allNums;
+                let envFtvs = collectEnvFtv(ctx, env);
+                let liveFtvs = listFilter(envFtvs, v -> v != sname);
+                match dischargeWantedFixedPointCore(ctx, allWanted, @ctx.curGiven, liveFtvs, liveFtvs, false) {
+                    Ok(remW) -> ctx.wanted <- listRev(remW),
+                    Err(_) -> {
+                        ctx.wanted <- listAppend(listRev(localWanted), savedWanted);
+                        ctx.pendingFields <- allFields;
+                        ctx.pendingNumLits <- allNums;
+                        diagRestoreLastError(prevDiag)
+                    },
+                };
+                diagDiscardSpeculativeWarnings();
+                diagRestoreWarnSeq(wBefore)
+            } else {
+                ctx.wanted <- listAppend(@ctx.wanted, savedWanted);
+                ctx.pendingFields <- listAppend(localFields, savedPendingFields);
+                ctx.pendingNumLits <- listAppend(localNums, savedPendingNumLits)
+            };
+            Ok(infF)
+        },
+    }
+}
+
+// Isolated single-level `?`-unwrap type probe used ONLY when an `ExAmbigCond` sub-expression
+// still carries a deferred raw `ExTry` before `desugarResolvedAmbigTry` runs.
+// Shares `ctx.queryLogRev` so concept queries stay tracked, and sets `probeUnwrapTry = true`
+// so nested calls never spawn another probe context.
+def ambigProbeTryExprType(
+    ctx: InferCtx,
+    env: TypeEnv,
+    expr: Form,
+    isWhile: Bool
 ): Option Type = {
     let wBefore = diagWarnSeq();
     let prevDiag = diagLastError();
     diagBeginSpeculativeWarnings();
-    let probeCtx = cloneInferCtxForAmbigProbe(ctx, allowTryUnwrap, isWhile);
+    let probeCtx = cloneInferCtxForAmbigProbe(ctx, true, isWhile);
     let probeEnv = makeAmbigProbeEnv(ctx, env);
     let out = match inferForm(probeCtx, probeEnv, expr) {
         Ok(infF) -> {
-            let _ = dischargeWantedFixedPoint(probeCtx, @probeCtx.wanted, @ctx.curGiven, Nil);
+            let envFtvs = collectEnvFtv(probeCtx, probeEnv);
+            let _ = dischargeWantedFixedPointCore(probeCtx, listRev(@probeCtx.wanted), @ctx.curGiven, envFtvs, envFtvs, false);
             Some(zonkType(probeCtx.subst, schemeBody(infF.ty)))
         },
         Err(_) -> None,
@@ -1457,6 +1556,36 @@ def ambigSpeculateExprType(
     diagRestoreLastError(prevDiag);
     diagRestoreWarnSeq(wBefore);
     out
+}
+
+// Check whether a resolved `AchHeader` candidate typechecks (used ONLY when both `u1` and `u2`
+// are exact single-field struct matches). Shares `ctx.queryLogRev` for cache soundness.
+def ambigCandidateTypechecks(
+    ctx: InferCtx,
+    env: TypeEnv,
+    cand: Form,
+    expectedOpt: Option Type
+): Bool = {
+    let wBefore = diagWarnSeq();
+    let prevDiag = diagLastError();
+    diagBeginSpeculativeWarnings();
+    let probeCtx = cloneInferCtxForAmbigProbe(ctx, false, false);
+    let probeEnv = makeAmbigProbeEnv(ctx, env);
+    let zExpOpt = mapOption(expectedOpt, et -> zonkType(ctx.subst, et));
+    let ok = match inferFormExpected(probeCtx, probeEnv, cand, zExpOpt) {
+        Ok(_) -> {
+            let envFtvs = collectEnvFtv(probeCtx, probeEnv);
+            match dischargeWantedFixedPointCore(probeCtx, listRev(@probeCtx.wanted), @ctx.curGiven, envFtvs, envFtvs, false) {
+                Ok(_) -> true,
+                Err(_) -> false,
+            }
+        },
+        Err(_) -> false,
+    };
+    diagDiscardSpeculativeWarnings();
+    diagRestoreLastError(prevDiag);
+    diagRestoreWarnSeq(wBefore);
+    ok
 }
 
 def ambigLhsDefinitelyBool(lhs: Form): Bool = match lhs.node {
@@ -1559,41 +1688,58 @@ def inferAmbigCond(
         let qUpper2 = ambigLastTailVar(info.aciTail);
         let (_, u1Exact) = ambigCheckStructCtor(ctx, qUpper1, fnm1, sp);
         let (_, u2Exact) = ambigCheckStructCtor(ctx, qUpper2, info.aciFieldName, sp);
-        let chooseStructInHeader = u1Exact && !u2Exact;
-        let resolved0 =
-            if (chooseStructInHeader) {
-                let lhsWithStruct1 = ambigReplaceRightmostExprVarWithStruct(info.aciLhs, fnm1, fexpr1Outer, bsp1);
-                let headB = ambigApplyPostfixes(lhsWithStruct1, pfs);
-                let condB = ambigFoldInfix(ctx, headB, info.aciTail);
-                let block2 = mkForm(info.aciBlockSpan, ExBlock([fexpr2Body]));
+        let buildCandB = () -> {
+            let lhsWithStruct1 = ambigReplaceRightmostExprVarWithStruct(info.aciLhs, fnm1, fexpr1Outer, bsp1);
+            let headB = ambigApplyPostfixes(lhsWithStruct1, pfs);
+            let condB = ambigFoldInfix(ctx, headB, info.aciTail);
+            let block2 = mkForm(info.aciBlockSpan, ExBlock([fexpr2Body]));
+            if (hk == 0) {
+                Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExIf(condB, block2, mkForm(block2.pos, ExLit(LitUnit))) }
+            } else if (hk == 1) {
+                Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExWhile(condB, block2) }
+            } else {
+                let pat = match fpatOpt { Some(p) -> p, None -> PatWild };
+                Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExFor(pat, condB, block2, None) }
+            }
+        };
+        let buildCandA = () -> {
+            let block1 = mkForm(bsp1, ExBlock([fexpr1Body]));
+            let earlyHdr =
                 if (hk == 0) {
-                    Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExIf(condB, block2, mkForm(block2.pos, ExLit(LitUnit))) }
+                    mkForm(unionSpan(hsp, bsp1), ExIf(info.aciLhs, block1, mkForm(bsp1, ExLit(LitUnit))))
                 } else if (hk == 1) {
-                    Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExWhile(condB, block2) }
+                    mkForm(unionSpan(hsp, bsp1), ExWhile(info.aciLhs, block1))
                 } else {
                     let pat = match fpatOpt { Some(p) -> p, None -> PatWild };
-                    Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: ExFor(pat, condB, block2, None) }
-                }
-            } else {
-                let block1 = mkForm(bsp1, ExBlock([fexpr1Body]));
-                let earlyHdr =
-                    if (hk == 0) {
-                        mkForm(unionSpan(hsp, bsp1), ExIf(info.aciLhs, block1, mkForm(bsp1, ExLit(LitUnit))))
-                    } else if (hk == 1) {
-                        mkForm(unionSpan(hsp, bsp1), ExWhile(info.aciLhs, block1))
-                    } else {
-                        let pat = match fpatOpt { Some(p) -> p, None -> PatWild };
-                        mkForm(unionSpan(hsp, bsp1), ExFor(pat, info.aciLhs, block1, None))
-                    };
-                let headA = ambigApplyPostfixes(earlyHdr, pfs);
-                let tail2 = ambigReplaceLastTailWithStruct(info.aciTail, info.aciFieldName, info.aciFieldExpr, info.aciBlockSpan);
-                let folded = ambigFoldInfix(ctx, headA, tail2);
-                Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: folded.node }
-            };
-        let finalForm = match info.aciTry {
-            Some(dti) -> desugarResolvedAmbigTry(resolved0, dti, ctx.unique)?,
-            None -> resolved0,
+                    mkForm(unionSpan(hsp, bsp1), ExFor(pat, info.aciLhs, block1, None))
+                };
+            let headA = ambigApplyPostfixes(earlyHdr, pfs);
+            let tail2 = ambigReplaceLastTailWithStruct(info.aciTail, info.aciFieldName, info.aciFieldExpr, info.aciBlockSpan);
+            let folded = ambigFoldInfix(ctx, headA, tail2);
+            Form { pos: sp, ty: ScmSlot, annot: fAnnot, node: folded.node }
         };
+        let desugarCand = (rawCand: Form) -> match info.aciTry {
+            Some(dti) -> desugarResolvedAmbigTry(rawCand, dti, ctx.unique),
+            None -> Ok(rawCand),
+        };
+        let finalForm =
+            if (u1Exact && !u2Exact) {
+                desugarCand(buildCandB())?
+            } else if (u1Exact && u2Exact) {
+                let candBRes = desugarCand(buildCandB());
+                let candARes = desugarCand(buildCandA());
+                let okB = match candBRes {
+                    Ok(cb) -> ambigCandidateTypechecks(ctx, env, cb, expectedOpt),
+                    Err(_) -> false,
+                };
+                let okA = match candARes {
+                    Ok(ca) -> ambigCandidateTypechecks(ctx, env, ca, expectedOpt),
+                    Err(_) -> false,
+                };
+                if (okB && !okA) candBRes? else candARes?
+            } else {
+                desugarCand(buildCandA())?
+            };
         inferFormExpected(ctx, env, finalForm, expectedOpt)
     },
     _ -> {
@@ -1610,8 +1756,8 @@ def inferAmbigCond(
         let hasDeferredTry = match info.aciTry { Some(_) -> true, None -> false };
         let inferLhsOnceIsBool = () -> {
             if (ambigLhsDefinitelyBool(info.aciLhs)) Ok(true)
-            else if (hasDeferredTry && formContainsTry(info.aciLhs)) {
-                Ok(match ambigSpeculateExprType(ctx, env, info.aciLhs, info.aciIsWhile, true) {
+            else if (hasDeferredTry && !ctx.probeUnwrapTry && formContainsTry(info.aciLhs)) {
+                Ok(match ambigProbeTryExprType(ctx, env, info.aciLhs, info.aciIsWhile) {
                     Some(ft) -> match ambigNormTy(ctx, ft, sp) {
                         TyCon("Bool") -> true,
                         _ -> false,
@@ -1619,21 +1765,9 @@ def inferAmbigCond(
                     None -> false,
                 })
             } else {
-                let savedInLoop = @ctx.inLoop;
-                if (info.aciIsWhile) { ctx.inLoop <- true };
-                let iLhsRes = inferForm(ctx, env, info.aciLhs);
-                ctx.inLoop <- savedInLoop;
-                let iLhs = iLhsRes?;
+                let iLhs = ambigInferAndImproveOnce(ctx, env, info.aciLhs, info.aciIsWhile)?;
                 lhsInferredOpt <- Some(iLhs);
-                let zt = zonkType(ctx.subst, schemeBody(iLhs.ty));
-                let effTy = match zt {
-                    TyFresh(_) -> match ambigSpeculateExprType(ctx, env, info.aciLhs, info.aciIsWhile, hasDeferredTry) {
-                        Some(ft) -> ft,
-                        None -> zt,
-                    },
-                    _ -> zt,
-                };
-                Ok(match ambigNormTy(ctx, effTy, sp) {
+                Ok(match ambigNormTy(ctx, schemeBody(iLhs.ty), sp) {
                     TyCon("Bool") -> true,
                     _ -> false,
                 })
@@ -1673,26 +1807,15 @@ def inferAmbigCond(
                                             else if (p0RejectsBool) true
                                             else match p1Opt {
                                                 Some(p1) ->
-                                                    if (hasDeferredTry && formContainsTry(u1)) {
-                                                        match ambigSpeculateExprType(ctx, env, u1, info.aciIsWhile, true) {
+                                                    if (hasDeferredTry && !ctx.probeUnwrapTry && formContainsTry(u1)) {
+                                                        match ambigProbeTryExprType(ctx, env, u1, info.aciIsWhile) {
                                                             Some(effU1) -> ambigTypesDisjoint(ctx, p1, effU1, sp),
                                                             None -> false,
                                                         }
                                                     } else {
-                                                        let savedInLoop = @ctx.inLoop;
-                                                        if (info.aciIsWhile) { ctx.inLoop <- true };
-                                                        let iU1Res = inferForm(ctx, env, u1);
-                                                        ctx.inLoop <- savedInLoop;
-                                                        let iU1 = iU1Res?;
+                                                        let iU1 = ambigInferAndImproveOnce(ctx, env, u1, info.aciIsWhile)?;
                                                         u1InferredOpt <- Some(iU1);
-                                                        let u1z = zonkType(ctx.subst, schemeBody(iU1.ty));
-                                                        let effU1 =
-                                                            if (typeContainsFresh(u1z)) {
-                                                                match ambigSpeculateExprType(ctx, env, u1, info.aciIsWhile, hasDeferredTry) {
-                                                                    Some(ft) -> ft,
-                                                                    None -> u1z,
-                                                                }
-                                                            } else u1z;
+                                                        let effU1 = zonkType(ctx.subst, schemeBody(iU1.ty));
                                                         ambigTypesDisjoint(ctx, p1, effU1, sp)
                                                     },
                                                 None -> false,
@@ -8215,7 +8338,14 @@ def parInferOneDef(
     let parQLog: Cell (List ConceptQueryDep) = cell Nil;
     wCtx.queryLogRev <- if (task.pitRecordQueries) Some(parQLog) else None;
     let unannotatedForm = Form { pos: f.pos, ty: f.ty, annot: None, node: f.node };
-    let env0 = TypeEnv { locals: Nil, localDepths: Nil, base: wBase };
+    let parHasAmbigOverlay =
+        ctxHasExplicitFnSigs(wCtx)
+        && anyNode(unannotatedForm, n -> match n.node { ExAmbigCond(_) -> true, _ -> false });
+    let env0 = TypeEnv {
+        locals: Nil,
+        localDepths: Nil,
+        base: if (parHasAmbigOverlay) wrapEnvBaseForAmbigDef(wCtx, wBase, d.ident) else wBase,
+    };
     let collectParWarns = () -> match wCtx.pendingWarnsRev {
         Some(buf) -> {
             let ws = listRev(@buf);
@@ -10342,7 +10472,12 @@ def inferProgramPass6And7(
                     curDefIdentCell <- d.ident;
                     let unannotatedForm0 = Form { pos: f.pos, ty: f.ty, annot: None, node: f.node };
                     let unannotatedForm = if (mapLen(renSub) > 0) substFormTypeAnnotsRespectBound(unannotatedForm0, renSub) else unannotatedForm0;
-                    let env0 = TypeEnv { locals: Nil, localDepths: Nil, base: EnvBaseMap(baseMap) };
+                    let seqBase0 = EnvBaseMap(baseMap);
+                    let seqBase =
+                        if (hasAnyAmbigCond && anyNode(unannotatedForm, n -> match n.node { ExAmbigCond(_) -> true, _ -> false })) {
+                            wrapEnvBaseForAmbigDef(ctx, seqBase0, d.ident)
+                        } else seqBase0;
+                    let env0 = TypeEnv { locals: Nil, localDepths: Nil, base: seqBase };
                     let annotSchemeUnchanged = cell false;
                     trackerFlushTouchedUnann(ctx, unannTr);
                     let savedTouched = tySubstBeginTxn(ctx.subst);
