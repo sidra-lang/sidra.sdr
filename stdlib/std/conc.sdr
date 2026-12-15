@@ -280,3 +280,267 @@ pub def fiberYield(): Void = __concFiberYield()
 
 /// Return `true` when executing inside a scheduled M:N Fiber.
 pub def isInFiber(): Bool = __concFiberInFiber()
+
+/// Lightweight approximate snapshot of M:N Fiber runtime scheduler counters.
+/// Counters are sampled lock-free without a global freeze; `runnable` includes currently
+/// executing Fibers (`active - parked`), and `steals` counts total Fibers stolen across workers.
+pub data FiberStats : Eq {
+    workers: Int,
+    active: Int,
+    parked: Int,
+    runnable: Int,
+    steals: Int,
+}
+
+/// Return a point-in-time snapshot of M:N Fiber scheduler statistics (`workers`, `active`, `parked`, `runnable`, `steals`).
+pub def fiberStats(): FiberStats = {
+    let w = __concFiberWorkers();
+    let a = __concFiberActive();
+    let p = __concFiberParked();
+    let r = if (a > p) a - p else 0;
+    let s = __concFiberSteals();
+    FiberStats { workers: w, active: a, parked: p, runnable: r, steals: s }
+}
+
+// ============================================================================
+// Structured Cancellation (`CancelSource`, `CancelToken`, `WaitResult`)
+// ============================================================================
+
+/// Outcome of a cancellation-aware blocking/suspending wait operation.
+pub data WaitResult a : Eq {
+    Completed(a),
+    Cancelled,
+}
+
+/// Write/trigger authority for cooperative & preemptive-wakeup cancellation (`Send`-safe).
+/// Cancelling a `CancelSource` immediately wakes Fibers and OS threads parked on its
+/// `CancelToken` (including `sleepMsCancel`, `mvar*Cancel`, `chan*Cancel`, `fiberAwaitCancel`,
+/// and ambient `withCancel` Fiber I/O across TCP, UDP, pipes, DNS, and `sleepMs`) and
+/// propagates recursively to all child sources created via `cancelChild`.
+pub opaque data CancelSource(CancelHandle)
+
+/// Read/observe/wait authority derived from a `CancelSource` (`Send`-safe).
+pub opaque data CancelToken(CancelHandle)
+
+/// Create a new uncancelled `CancelSource`.
+pub def cancelSourceNew(): CancelSource = CancelSource(__concCancelNew())
+
+/// Create a `CancelSource` that automatically triggers after `timeoutMs` milliseconds
+/// using the Fiber timer heap (triggers immediately if `timeoutMs <= 0`).
+pub def cancelSourceWithTimeout(timeoutMs: Int): CancelSource =
+    CancelSource(__concCancelTimeout(timeoutMs))
+
+/// Create a child `CancelSource` linked to `parent`. Cancelling `parent` automatically
+/// cancels the child; cancelling the child does not affect `parent`.
+pub def cancelChild(parent: CancelToken): CancelSource = match parent {
+    CancelToken(c) -> CancelSource(__concCancelChild(c)),
+}
+
+/// Derive a read-only `CancelToken` observing `src`.
+pub def cancelToken(src: CancelSource): CancelToken = match src {
+    CancelSource(c) -> CancelToken(c),
+}
+
+/// Idempotently trigger cancellation on `src`, waking all parked waiters and cancelling all children.
+pub def cancel(src: CancelSource): Void = match src {
+    CancelSource(c) -> __concCancelTrigger(c),
+}
+
+/// Detach `src` from any parent link and cancel any pending timeout timer without triggering cancellation.
+/// Call when a scoped child or timeout source finishes normally to release parent links immediately.
+pub def cancelClose(src: CancelSource): Void = match src {
+    CancelSource(c) -> __concCancelClose(c),
+}
+
+/// Lock-free O(1) check returning `true` if `tok` has been cancelled.
+pub def isCancelled(tok: CancelToken): Bool = match tok {
+    CancelToken(c) -> __concCancelIsCancelled(c),
+}
+
+/// Suspend the current Fiber (or block the current OS thread) until `tok` is cancelled.
+pub def waitCancelled(tok: CancelToken): Void = match tok {
+    CancelToken(c) -> __concCancelWait(c),
+}
+
+/// Run `body` with `tok` installed as the current Fiber's ambient `CancelToken`, restoring the
+/// previous token before returning. While active inside a Fiber, `sys.time.sleepMs`, `sys.net`
+/// TCP/UDP/DNS operations, and `sys.proc` pipe operations wake immediately when `tok` cancels.
+/// Outside a Fiber (on a plain OS thread), `withCancel` has no ambient fiber slot and simply
+/// runs `body()` directly (use explicit `*Cancel` operations on OS threads).
+pub def withCancel(tok: CancelToken, body: () -> a): a = match tok {
+    CancelToken(c) -> {
+        let (hasPrev, prev) = __concFiberCancelSwap(true, c);
+        let res = body();
+        let _ = __concFiberCancelSwap(hasPrev, prev);
+        res
+    },
+}
+
+/// Return the current Fiber's ambient `CancelToken`, or `None` if none is active (or outside a Fiber).
+pub def currentCancelToken(): Option CancelToken = match __concFiberCancelCurrent() {
+    (ok, c) -> if (ok) Some(CancelToken(c)) else None,
+}
+
+/// Return `true` if the current Fiber has an active ambient `CancelToken` that has been cancelled.
+pub def isCurrentCancelled(): Bool = match __concFiberCancelCurrent() {
+    (ok, c) -> if (ok) __concCancelIsCancelled(c) else false,
+}
+
+/// Sleep for `ms` milliseconds, waking immediately with `Cancelled` if `tok` cancels first.
+pub def sleepMsCancel(ms: Int, tok: CancelToken): WaitResult Void = match tok {
+    CancelToken(c) ->
+        if (__concSleepMsCancel(ms, c)) Completed(())
+        else Cancelled,
+}
+
+/// Take from `m`, waking immediately with `Cancelled` if `tok` cancels before a value is taken.
+pub def mvarTakeCancel(m: MVar a, tok: CancelToken): WaitResult a = match tok {
+    CancelToken(c) -> match __concMVarTakeCancel(m, c) {
+        (ok, v) -> if (ok) Completed(v) else Cancelled,
+    },
+}
+
+/// Put `val` into `m`, waking immediately with `Cancelled` if `tok` cancels before space opens.
+pub def mvarPutCancel(m: MVar a, val: a, tok: CancelToken): WaitResult Void = match tok {
+    CancelToken(c) ->
+        if (__concMVarPutCancel(m, val, c)) Completed(())
+        else Cancelled,
+}
+
+/// Read from `m` without emptying it, waking immediately with `Cancelled` if `tok` cancels first.
+pub def mvarReadCancel(m: MVar a, tok: CancelToken): WaitResult a = match tok {
+    CancelToken(c) -> match __concMVarReadCancel(m, c) {
+        (ok, v) -> if (ok) Completed(v) else Cancelled,
+    },
+}
+
+/// Send `val` on `ch`, returning `Completed(true)` if sent, `Completed(false)` if `ch` is closed,
+/// or `Cancelled` if `tok` cancels before space opens.
+pub def chanSendCancel(ch: Chan a, val: a, tok: CancelToken): WaitResult Bool = match tok {
+    CancelToken(c) -> {
+        let st = __concChanSendCancel(ch, val, c);
+        if (st == 1) Completed(true)
+        else if (st == 0) Completed(false)
+        else Cancelled
+    },
+}
+
+/// Receive from `ch`, returning `Completed(Some(v))` on item, `Completed(None)` if closed & drained,
+/// or `Cancelled` if `tok` cancels first.
+pub def chanRecvCancel(ch: Chan a, tok: CancelToken): WaitResult (Option a) = match tok {
+    CancelToken(c) -> match __concChanRecvCancel(ch, c) {
+        (st, v) ->
+            if (st == 1) Completed(Some(v))
+            else if (st == 0) Completed(None)
+            else Cancelled,
+    },
+}
+
+/// Await `Task t`, waking immediately with `Cancelled` if `tok` cancels before `t` completes.
+/// Cancelling the wait does not abort `t` itself (it continues running on its worker). When an
+/// OS thread-pool worker awaits a queued inner task at pool saturation (`SIDRA_THREADS ==
+/// SIDRA_MAX_THREADS`) below hard self-help depth, the runtime dispatches the inner task on an
+/// independent helper thread so `tok` cancellation remains immediately responsive.
+pub def awaitCancel(t: Task a, tok: CancelToken): WaitResult a = match tok {
+    CancelToken(c) -> match __concTaskAwaitCancel(t, c) {
+        (ok, v) -> if (ok) Completed(v) else Cancelled,
+    },
+}
+
+/// Await `Fiber f`, waking immediately with `Cancelled` if `tok` cancels before `f` completes.
+pub def fiberAwaitCancel(f: Fiber a, tok: CancelToken): WaitResult a = match f {
+    Fiber(t) -> awaitCancel(t, tok),
+}
+
+// ============================================================================
+// Structured Concurrency Scope (`FiberScope`, `fiberScope`)
+// ============================================================================
+
+/// Structured concurrency scope guaranteeing all fibers spawned via `scopeSpawn`
+/// complete before the enclosing `fiberScope` call returns (`Send`-safe).
+pub opaque data FiberScope {
+    active: AtomicInt,
+    done: MVar Void,
+    cancelSrc: CancelSource,
+}
+
+/// Return the `CancelToken` associated with `scope`.
+pub def scopeToken(scope: FiberScope): CancelToken = cancelToken(scope.cancelSrc)
+
+/// Trigger cancellation for all fibers running inside `scope`.
+pub def scopeCancel(scope: FiberScope): Void = cancel(scope.cancelSrc)
+
+def scopeTryAcquireSlot(active: AtomicInt): Bool = {
+    let ok = cell false;
+    let done = cell false;
+    while (!@done) {
+        let cur = atomicLoad(active);
+        if (cur <= 0) {
+            done <- true
+        } else if (atomicCas(active, cur, cur + 1)) {
+            ok <- true;
+            done <- true
+        }
+    };
+    @ok
+}
+
+/// Spawn `f` as a child Fiber owned by `scope`. The child inherits `scopeToken(scope)`
+/// as its ambient `CancelToken` and is guaranteed to finish AND publish its `Task` result
+/// (`fiberIsReady(child) == true`) before `fiberScope` returns.
+pub def scopeSpawn(scope: FiberScope, f: () -> a): Fiber a =
+    if (!scopeTryAcquireSlot(scope.active)) {
+        panic("scopeSpawn: cannot spawn into an already-finished FiberScope")
+    } else {
+        let tok = scopeToken(scope);
+        Fiber(__concFiberSpawnScoped(() -> withCancel(tok, f), scope.active, scope.done))
+    }
+
+def runFiberScopeWithSource(src: CancelSource, body: FiberScope -> a): a = {
+    let active = atomicNew(1);
+    let doneMv: MVar Void = mvarEmpty();
+    let scope = FiberScope { active: active, done: doneMv, cancelSrc: src };
+    let tok = cancelToken(src);
+    let res =
+        if (isInFiber()) withCancel(tok, () -> body(scope))
+        else body(scope);
+    if (atomicAdd(active, -1) > 1) {
+        let _ = mvarTake(doneMv);
+        ()
+    };
+    cancelClose(src);
+    res
+}
+
+/// Execute `body` with a structured `FiberScope` (linked to the enclosing Fiber's ambient
+/// `CancelToken`, if any) and wait for every child Fiber spawned via `scopeSpawn` to
+/// converge before returning `body`'s result.
+pub def fiberScope(body: FiberScope -> a): a = {
+    let src = match currentCancelToken() {
+        Some(parentTok) -> cancelChild(parentTok),
+        None -> cancelSourceNew(),
+    };
+    runFiberScopeWithSource(src, body)
+}
+
+/// Execute `body` with a `FiberScope` linked to explicit `parentTok`, waiting for all
+/// spawned child Fibers to converge before returning.
+pub def fiberScopeWithCancel(parentTok: CancelToken, body: FiberScope -> a): a =
+    runFiberScopeWithSource(cancelChild(parentTok), body)
+
+/// Execute `body` with a `FiberScope` that automatically triggers cancellation after
+/// `timeoutMs` milliseconds (and also inherits cancellation from any enclosing Fiber's
+/// ambient `CancelToken`), still waiting for all spawned children to converge before returning.
+pub def fiberScopeWithTimeout(timeoutMs: Int, body: FiberScope -> a): a = {
+    let src = match currentCancelToken() {
+        Some(parentTok) -> {
+            let ch = cancelChild(parentTok);
+            match ch {
+                CancelSource(c) -> __concCancelArmTimeout(c, timeoutMs),
+            };
+            ch
+        },
+        None -> cancelSourceWithTimeout(timeoutMs),
+    };
+    runFiberScopeWithSource(src, body)
+}

@@ -1,14 +1,16 @@
-// Blocking-safe & Fiber-aware TCP sockets (`sys.net`)
+// Blocking-safe & Fiber-aware TCP/UDP sockets and non-blocking Fiber DNS (`sys.net`)
 // On OS threads, `extern` calls run inside the runtime GC blocking region so
-// concurrent `accept` / `read` / `write` calls never stall multicore STW GC.
-// Inside M:N Fibers (`std.conc.fiberSpawn`), synchronous TCP operations
+// concurrent `accept` / `read` / `write` / `recv` / `send` calls never stall multicore STW GC.
+// Inside M:N Fibers (`std.conc.fiberSpawn`), synchronous TCP/UDP operations
 // automatically use non-blocking optimistic try + Netpoller parking with zero
-// `async` coloring.
+// `async` coloring, and hostname resolution offloads off Fiber workers via a
+// bounded async DNS pool with full `CancelToken` and timeout support.
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.bytes.{Bytes, bytesLen, bytesWithPtr}
-use sys.ffi.{offset, withStack, readI32Le}
+use std.list.listRev
+use std.bytes.{Bytes, bytesWithCap, bytesZeroed, bytesFromString, bytesLen, bytesPushByte, bytesToString, bytesSliceToString, bytesWithPtr}
+use sys.ffi.{offset, withStack, byteAt, readI32Le}
 use sys.io.{IoError, IoInvalidArg, TryIo, Ready, WouldBlock, IoErr, ioErrorFromRaw}
 use sys.poll.{Pollable, PollSource, pollSourceFromNetHandle}
 
@@ -73,11 +75,105 @@ extern noalloc "sdr_fiber_io_wait_seq" def c_fiber_io_wait_seq(
     deadlineNs: Int
 ): Int32
 
+// ---- Async DNS & Connect Timeout PAL ----
+extern "sdr_net_tcp_connect_timeout" def c_tcp_connect_timeout(host: String, port: Int32, timeoutMs: Int32): Int
+extern noalloc "sdr_net_resolve_numeric_iter" def c_net_resolve_numeric_iter(
+    host: String,
+    port: Int32,
+    isUdp: Int32
+): Option Ptr
+extern noalloc "sdr_net_dns_submit" def c_net_dns_submit(
+    host: String,
+    port: Int32,
+    isUdp: Int32,
+    wakeFn: CFnPtr (Ptr -> Void),
+    wakeCtx: Ptr
+): Option Ptr
+extern noalloc "sdr_net_dns_take_iter" def c_net_dns_take_iter(job: Ptr): Option Ptr
+extern noalloc "sdr_net_dns_release" def c_net_dns_release(job: Ptr): Void
+extern noalloc "sdr_net_connect_iter_count" def c_net_iter_count(iter: Ptr): Int32
+extern noalloc "sdr_net_connect_iter_addr_str" def c_net_iter_addr_str(
+    iter: Ptr,
+    idx: Int32,
+    outBuf: ScopedPtr,
+    cap: Int32
+): Int32
+extern "sdr_net_resolve_host_iter_sync" def c_net_resolve_host_sync(host: String): Option Ptr
+extern "sdr_net_resolve_udp_iter_sync" def c_net_resolve_udp_sync(host: String, port: Int32): Option Ptr
+extern noalloc "sdr_fiber_notify_new" def c_fiber_notify_new(): Ptr
+extern noalloc "sdr_fiber_notify_signal_fn" def c_fiber_notify_signal_fn(): CFnPtr (Ptr -> Void)
+extern noalloc "sdr_fiber_notify_wait" def c_fiber_notify_wait(ev: Ptr, deadlineNs: Int): Int32
+extern noalloc "sdr_fiber_notify_release" def c_fiber_notify_release(ev: Ptr): Void
+
+// ---- UDP Socket PAL ----
+extern "sdr_net_udp_bind" def c_udp_bind(host: String, port: Int32): Int
+extern "sdr_net_udp_local_port" def c_udp_local_port(fd: Int): Int32
+extern "sdr_net_udp_set_broadcast" def c_udp_set_broadcast(fd: Int, enabled: Int32): Int32
+extern "sdr_net_udp_connect" def c_udp_connect(fd: Int, host: String, port: Int32): Int32
+extern "sdr_net_udp_connect_iter" def c_udp_connect_iter(fd: Int, iter: Ptr): Int32
+extern "sdr_net_udp_try_recv_from" def c_udp_try_recv_from_scoped(
+    fd: Int,
+    buf: ScopedPtr,
+    cap: Int32,
+    outHost: ScopedPtr,
+    hostCap: Int32,
+    outHostLen: ScopedPtr,
+    outPort: ScopedPtr
+): Int32
+extern "sdr_net_udp_try_recv" def c_udp_try_recv_scoped(fd: Int, buf: ScopedPtr, cap: Int32): Int32
+extern "sdr_net_udp_try_send_to" def c_udp_try_send_to_scoped(
+    fd: Int,
+    buf: ScopedPtr,
+    len: Int32,
+    host: String,
+    port: Int32
+): Int32
+extern "sdr_net_udp_try_send_to_iter" def c_udp_try_send_to_iter_scoped(
+    fd: Int,
+    buf: ScopedPtr,
+    len: Int32,
+    iter: Ptr
+): Int32
+extern "sdr_net_udp_try_send" def c_udp_try_send_scoped(fd: Int, buf: ScopedPtr, len: Int32): Int32
+extern "sdr_net_udp_recv_from" def c_udp_recv_from_scoped(
+    fd: Int,
+    buf: ScopedPtr,
+    cap: Int32,
+    outHost: ScopedPtr,
+    hostCap: Int32,
+    outHostLen: ScopedPtr,
+    outPort: ScopedPtr
+): Int32
+extern "sdr_net_udp_recv" def c_udp_recv_scoped(fd: Int, buf: ScopedPtr, cap: Int32): Int32
+extern "sdr_net_udp_send_to" def c_udp_send_to_scoped(
+    fd: Int,
+    buf: ScopedPtr,
+    len: Int32,
+    host: String,
+    port: Int32
+): Int32
+extern "sdr_net_udp_send_to_iter" def c_udp_send_to_iter_scoped(
+    fd: Int,
+    buf: ScopedPtr,
+    len: Int32,
+    iter: Ptr
+): Int32
+extern "sdr_net_udp_send" def c_udp_send_scoped(fd: Int, buf: ScopedPtr, len: Int32): Int32
+
 /// Bound TCP listening socket (automatically closed via `Drop` when leaving scope).
 pub opaque data TcpListener(Int)
 
 /// Connected TCP stream socket (automatically closed via `Drop` when leaving scope).
 pub opaque data TcpStream(Int)
+
+/// Bound UDP datagram socket (IPv4 or IPv6), implementing `Pollable` and Fiber uncolored I/O.
+pub opaque data UdpSocket(Int)
+
+/// Peer IP address and port returned by UDP receive operations.
+pub data UdpAddr : Eq {
+    host: String,
+    port: Int,
+}
 
 instance Drop TcpListener {
     def drop(listener: TcpListener): Void = match listener {
@@ -103,6 +199,79 @@ instance Pollable TcpListener {
 
 instance Pollable TcpStream {
     def pollSource(TcpStream(fd)) = pollSourceFromNetHandle(fd)
+}
+
+instance Pollable UdpSocket {
+    def pollSource(UdpSocket(fd)) = pollSourceFromNetHandle(fd)
+}
+
+def scopedAsciiSlice(p: ScopedPtr, off: Int, len: Int): String =
+    if (len <= 0) ""
+    else {
+        let b = bytesWithCap(len);
+        let i = cell 0;
+        while (@i < len) {
+            let k = @i;
+            bytesPushByte(b, byteAt(p, off + k));
+            i <- k + 1
+        };
+        bytesToString(b)
+    }
+
+def fiberWaitErrMsg(op: String, wrc: Int): String =
+    if (wrc == -6) op + " timed out"
+    else if (wrc == -9) op + " cancelled"
+    else op + " failed"
+
+def fiberResolveIter(host: String, port: Int, isUdp: Bool, deadlineNs: Int): Result Ptr String = {
+    let udpFlag = if (isUdp) 1i32 else 0i32;
+    match c_net_resolve_numeric_iter(host, intToI32(port), udpFlag) {
+        Some(it) -> Ok(it),
+        None -> {
+            let ev = c_fiber_notify_new();
+            match c_net_dns_submit(host, intToI32(port), udpFlag, c_fiber_notify_signal_fn(), ev) {
+                None -> {
+                    c_fiber_notify_release(ev);
+                    c_fiber_notify_release(ev);
+                    Err("failed to resolve " + host)
+                },
+                Some(job) -> {
+                    let wrc = i32ToInt(c_fiber_notify_wait(ev, deadlineNs));
+                    if (wrc == 0) {
+                        let itOpt = c_net_dns_take_iter(job);
+                        c_net_dns_release(job);
+                        c_fiber_notify_release(ev);
+                        match itOpt {
+                            Some(it) -> Ok(it),
+                            None -> Err("failed to resolve " + host),
+                        }
+                    } else {
+                        c_net_dns_release(job);
+                        c_fiber_notify_release(ev);
+                        if (wrc == -9) Err("dns resolution cancelled")
+                        else if (wrc == -6) Err("dns resolution timed out")
+                        else Err("failed to resolve " + host)
+                    }
+                },
+            }
+        },
+    }
+}
+
+def extractIterHosts(iter: Ptr): List String = {
+    let cnt = i32ToInt(c_net_iter_count(iter));
+    let acc = cell Nil;
+    let i = cell 0;
+    while (@i < cnt) {
+        let idx = @i;
+        let addr = withStack(64, (p) -> {
+            let n = i32ToInt(c_net_iter_addr_str(iter, intToI32(idx), p, 64i32));
+            if (n > 0) scopedAsciiSlice(p, 0, n) else ""
+        });
+        if (strLen(addr) > 0) acc <- Cons(addr, @acc);
+        i <- idx + 1
+    };
+    listRev(@acc)
 }
 
 /// Direction selector for `tcpShutdown` (half-close or full-close).
@@ -168,7 +337,7 @@ def fiberTcpReadChunk(fd: Int, buf: Bytes, off: Int, chunk: Int): Result Int Str
             } else {
                 let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 0i32, seq, deadlineNs));
                 if (wrc != 0) {
-                    err <- if (wrc == -6) "tcp read timed out" else "tcp read failed";
+                    err <- fiberWaitErrMsg("tcp read", wrc);
                     done <- true
                 }
             }
@@ -208,7 +377,7 @@ def fiberTcpPeekChunk(fd: Int, buf: Bytes, off: Int, chunk: Int): Result Int Str
             } else {
                 let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 0i32, seq, deadlineNs));
                 if (wrc != 0) {
-                    err <- if (wrc == -6) "tcp peek timed out" else "tcp peek failed";
+                    err <- fiberWaitErrMsg("tcp peek", wrc);
                     done <- true
                 }
             }
@@ -248,7 +417,7 @@ def fiberTcpWriteChunk(fd: Int, buf: Bytes, off: Int, chunk: Int): Result Int St
             } else {
                 let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 1i32, seq, deadlineNs));
                 if (wrc != 0) {
-                    err <- if (wrc == -6) "tcp write timed out" else "tcp write failed";
+                    err <- fiberWaitErrMsg("tcp write", wrc);
                     done <- true
                 }
             }
@@ -301,7 +470,7 @@ pub def tcpAccept(listener: TcpListener): Result TcpStream String = match listen
                     } else {
                         let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 0i32, seq, 0));
                         if (wrc != 0) {
-                            err <- "tcp accept failed";
+                            err <- fiberWaitErrMsg("tcp accept", wrc);
                             done <- true
                         }
                     }
@@ -321,55 +490,95 @@ pub def tcpAccept(listener: TcpListener): Result TcpStream String = match listen
 
 pub def tcpCloseListener(listener: TcpListener): Void = drop(listener)
 
+def fiberTcpConnectWithDeadline(host: String, port: Int, deadlineNs: Int): Result TcpStream String = {
+    let iter = fiberResolveIter(host, port, false, deadlineNs)?;
+    let done = cell false;
+    let outFd = cell (-1);
+    let errMsg = cell "";
+    while (!@done) {
+        if (deadlineNs > 0 && c_mono_ns() >= deadlineNs) {
+            errMsg <- "tcp connect timed out";
+            done <- true
+        } else {
+            let (fd, inProg) = withStack(4, (p) -> {
+                let rawFd = c_tcp_connect_iter_next(iter, 0i32, p);
+                let prog = if (rawFd >= 0) readI32Le(p, 0) else 0;
+                (rawFd, prog)
+            });
+            if (fd < 0) {
+                done <- true
+            } else if (inProg == 0) {
+                outFd <- fd;
+                done <- true
+            } else {
+                match fiberEnsureNetRegSeq(fd, false, true) {
+                    Err(_) -> {
+                        let _ = c_tcp_close(fd);
+                        ()
+                    },
+                    Ok(initWgSeq) -> {
+                        let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 1i32, initWgSeq, deadlineNs));
+                        if (wrc == 0 && c_tcp_take_error(fd) == 0i32) {
+                            outFd <- fd;
+                            done <- true
+                        } else {
+                            let _ = c_tcp_close(fd);
+                            if (wrc == -6 || wrc == -9) {
+                                errMsg <- fiberWaitErrMsg("tcp connect", wrc);
+                                done <- true
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    };
+    c_tcp_connect_iter_close(iter);
+    if (@outFd >= 0) Ok(TcpStream(@outFd))
+    else if (strLen(@errMsg) > 0) Err(@errMsg)
+    else Err("failed to connect to " + host)
+}
+
 pub def tcpConnect(host: String, port: Int): Result TcpStream String =
     if (c_in_fiber() != 0i32) {
-        match c_tcp_connect_iter_open(host, intToI32(port)) {
-            None -> Err("failed to connect to " + host),
-            Some(iter) -> {
-                defer c_tcp_connect_iter_close(iter);
-                let done = cell false;
-                let outFd = cell (-1);
-                while (!@done) {
-                    let (fd, inProg) = withStack(4, (p) -> {
-                        let rawFd = c_tcp_connect_iter_next(iter, 0i32, p);
-                        let prog = if (rawFd >= 0) readI32Le(p, 0) else 0;
-                        (rawFd, prog)
-                    });
-                    if (fd < 0) {
-                        done <- true
-                    } else if (inProg == 0) {
-                        outFd <- fd;
-                        done <- true
-                    } else {
-                        match fiberEnsureNetRegSeq(fd, false, true) {
-                            Err(_) -> {
-                                let _ = c_tcp_close(fd);
-                                ()
-                            },
-                            Ok(initWgSeq) -> {
-                                // `initWgSeq` was captured atomically under `muFiberPoll` before
-                                // registration unlocked, so any immediate connect completion
-                                // advances `wg_seq` past `initWgSeq` and wakes immediately.
-                                let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 1i32, initWgSeq, 0));
-                                if (wrc == 0 && c_tcp_take_error(fd) == 0i32) {
-                                    outFd <- fd;
-                                    done <- true
-                                } else {
-                                    let _ = c_tcp_close(fd);
-                                    ()
-                                }
-                            },
-                        }
-                    }
-                };
-                if (@outFd >= 0) Ok(TcpStream(@outFd))
-                else Err("failed to connect to " + host)
-            },
-        }
+        fiberTcpConnectWithDeadline(host, port, 0)
     } else {
         let fd = c_tcp_connect(host, intToI32(port));
         if (fd < 0) Err("failed to connect to " + host)
         else Ok(TcpStream(fd))
+    }
+
+/// Connect to `host:port` with a total timeout of `timeoutMs` milliseconds (covering both
+/// hostname resolution and TCP handshake inside Fibers, honoring ambient `CancelToken`).
+pub def tcpConnectTimeout(host: String, port: Int, timeoutMs: Int): Result TcpStream String =
+    if (c_in_fiber() != 0i32) {
+        let dl = if (timeoutMs > 0) c_mono_ns() + timeoutMs * 1000000 else 0;
+        fiberTcpConnectWithDeadline(host, port, dl)
+    } else {
+        let fd = c_tcp_connect_timeout(host, intToI32(port), intToI32(timeoutMs));
+        if (fd >= 0) Ok(TcpStream(fd))
+        else if (fd == -6) Err("tcp connect timed out")
+        else Err("failed to connect to " + host)
+    }
+
+/// Resolve `host` to a list of IPv4/IPv6 numeric address strings.
+/// Inside Fibers, numeric IP literals resolve inline and hostnames offload to the bounded
+/// async DNS resolver pool without blocking Fiber worker threads (honoring ambient `CancelToken`).
+pub def resolveHost(host: String): Result (List String) String =
+    if (c_in_fiber() != 0i32) {
+        let iter = fiberResolveIter(host, 0, false, 0)?;
+        let addrs = extractIterHosts(iter);
+        c_tcp_connect_iter_close(iter);
+        if (match addrs { Nil -> true, _ -> false }) Err("failed to resolve " + host)
+        else Ok(addrs)
+    } else match c_net_resolve_host_sync(host) {
+        None -> Err("failed to resolve " + host),
+        Some(iter) -> {
+            let addrs = extractIterHosts(iter);
+            c_tcp_connect_iter_close(iter);
+            if (match addrs { Nil -> true, _ -> false }) Err("failed to resolve " + host)
+            else Ok(addrs)
+        },
     }
 
 pub def tcpClose(stream: TcpStream): Void = drop(stream)
@@ -501,7 +710,7 @@ pub def tcpReadPtr(stream: TcpStream, buf: Ptr, cap: Int): Result Int String = m
                     } else {
                         let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 0i32, seq, deadlineNs));
                         if (wrc != 0) {
-                            err <- if (wrc == -6) "tcp read timed out" else "tcp read failed";
+                            err <- fiberWaitErrMsg("tcp read", wrc);
                             done <- true
                         }
                     }
@@ -547,7 +756,7 @@ pub def tcpPeekPtr(stream: TcpStream, buf: Ptr, cap: Int): Result Int String = m
                     } else {
                         let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 0i32, seq, deadlineNs));
                         if (wrc != 0) {
-                            err <- if (wrc == -6) "tcp peek timed out" else "tcp peek failed";
+                            err <- fiberWaitErrMsg("tcp peek", wrc);
                             done <- true
                         }
                     }
@@ -628,7 +837,7 @@ pub def tcpWritePtr(stream: TcpStream, buf: Ptr, len: Int): Result Void String =
                         err <- "tcp write failed"
                     } else {
                         let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 1i32, seq, @deadlineNs));
-                        if (wrc != 0) err <- if (wrc == -6) "tcp write timed out" else "tcp write failed"
+                        if (wrc != 0) err <- fiberWaitErrMsg("tcp write", wrc)
                     }
                 } else err <- "tcp write failed"
             };
@@ -682,7 +891,7 @@ pub def tcpWrite(stream: TcpStream, payload: String): Result Void String = match
                             err <- "tcp write failed"
                         } else {
                             let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 1i32, seq, @deadlineNs));
-                            if (wrc != 0) err <- if (wrc == -6) "tcp write timed out" else "tcp write failed"
+                            if (wrc != 0) err <- fiberWaitErrMsg("tcp write", wrc)
                         }
                     } else err <- "tcp write failed"
                 }
@@ -868,4 +1077,441 @@ pub def tcpTakeError(stream: TcpStream): Result Void IoError = match stream {
         if (rc == 0) Ok(())
         else Err(ioErrorFromRaw(rc, "tcp socket error"))
     },
+}
+
+// ============================================================================
+// UDP Sockets (`UdpSocket`, `Pollable`, Non-Blocking `TryIo`, & Fiber Uncolored I/O)
+// ============================================================================
+
+/// Bind a UDP socket on `host:port` (pass `""` or `"0.0.0.0"` for IPv4 wildcard, `"::"` for IPv6 wildcard,
+/// and `port = 0` for an OS-assigned ephemeral port).
+pub def udpBind(host: String, port: Int): Result UdpSocket String = {
+    let fd = c_udp_bind(host, intToI32(port));
+    if (fd < 0) Err("failed to bind udp socket on " + host)
+    else Ok(UdpSocket(fd))
+}
+
+/// Return the bound local UDP port of `sock`.
+pub def udpLocalPort(sock: UdpSocket): Int = match sock {
+    UdpSocket(fd) -> i32ToInt(c_udp_local_port(fd)),
+}
+
+/// Associate `sock` with a default remote peer `host:port` for `udpRecv*`/`udpSend*`.
+/// Inside Fibers, hostnames resolve via the non-blocking async DNS pool.
+pub def udpConnect(sock: UdpSocket, host: String, port: Int): Result Void String = match sock {
+    UdpSocket(fd) ->
+        if (c_in_fiber() != 0i32) {
+            let iter = fiberResolveIter(host, port, true, 0)?;
+            let rc = i32ToInt(c_udp_connect_iter(fd, iter));
+            c_tcp_connect_iter_close(iter);
+            if (rc == 0) Ok(())
+            else Err("failed to connect udp socket to " + host)
+        } else {
+            let rc = i32ToInt(c_udp_connect(fd, host, intToI32(port)));
+            if (rc == 0) Ok(())
+            else Err("failed to connect udp socket to " + host)
+        },
+}
+
+/// Close `sock`, immediately waking any Fibers or OS threads waiting on it (idempotent).
+pub def udpClose(sock: UdpSocket): Void = match sock {
+    UdpSocket(fd) -> {
+        let _ = c_tcp_close(fd);
+        ()
+    },
+}
+
+/// Set the receive timeout (`SO_RCVTIMEO`) in milliseconds (`ms <= 0` clears timeout).
+pub def udpSetReadTimeout(sock: UdpSocket, ms: Int): Result Void String = match sock {
+    UdpSocket(fd) ->
+        if (c_tcp_set_read_timeout(fd, intToI32(ms)) == 0i32) Ok(())
+        else Err("failed to set udp read timeout"),
+}
+
+/// Set the send timeout (`SO_SNDTIMEO`) in milliseconds (`ms <= 0` clears timeout).
+pub def udpSetWriteTimeout(sock: UdpSocket, ms: Int): Result Void String = match sock {
+    UdpSocket(fd) ->
+        if (c_tcp_set_write_timeout(fd, intToI32(ms)) == 0i32) Ok(())
+        else Err("failed to set udp write timeout"),
+}
+
+/// Enable or disable logical non-blocking mode for synchronous UDP receive/send calls.
+/// `udpTry*` primitives are always strictly non-blocking regardless of this flag.
+pub def udpSetNonBlocking(sock: UdpSocket, enabled: Bool): Result Void IoError = match sock {
+    UdpSocket(fd) -> {
+        let rc = i32ToInt(c_tcp_set_nonblocking(fd, if (enabled) 1i32 else 0i32));
+        if (rc == 0) Ok(())
+        else Err(ioErrorFromRaw(rc, "udpSetNonBlocking failed"))
+    },
+}
+
+/// Enable or disable `SO_BROADCAST` on `sock`.
+pub def udpSetBroadcast(sock: UdpSocket, enabled: Bool): Result Void String = match sock {
+    UdpSocket(fd) ->
+        if (c_udp_set_broadcast(fd, if (enabled) 1i32 else 0i32) == 0i32) Ok(())
+        else Err("failed to set udp broadcast"),
+}
+
+def udpTryRecvFromRaw(fd: Int, buf: Bytes, maxLen: Int): (Int, String, Int) =
+    withStack(72, (meta) -> {
+        let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
+            c_udp_try_recv_from_scoped(
+                fd,
+                p,
+                intToI32(maxLen),
+                offset(meta, 8),
+                64i32,
+                offset(meta, 4),
+                meta
+            )
+        ));
+        if (n >= 0) {
+            let port = readI32Le(meta, 0);
+            let hlen = readI32Le(meta, 4);
+            let host = scopedAsciiSlice(meta, 8, hlen);
+            (n, host, port)
+        } else {
+            (n, "", 0)
+        }
+    })
+
+/// Attempt a strictly non-blocking datagram receive into `buf[0..maxLen)`, returning
+/// `Ready((bytesRead, peerAddr))`, `WouldBlock`, or `IoErr(err)`.
+pub def udpTryRecvFromBytes(sock: UdpSocket, buf: Bytes, maxLen: Int): TryIo (Int, UdpAddr) = match sock {
+    UdpSocket(fd) -> {
+        let cap = bytesLen(buf);
+        if (maxLen < 0 || maxLen > cap) IoErr(IoInvalidArg)
+        else {
+            let chunk = if (maxLen > 2147483647) 2147483647 else maxLen;
+            let (n, host, port) = udpTryRecvFromRaw(fd, buf, chunk);
+            if (n >= 0) Ready((n, UdpAddr { host: host, port: port }))
+            else if (n == -2) WouldBlock
+            else IoErr(ioErrorFromRaw(n, "udpTryRecvFromBytes failed"))
+        }
+    },
+}
+
+/// Attempt a strictly non-blocking datagram receive into `buf[0..maxLen)` without peer address.
+pub def udpTryRecvBytes(sock: UdpSocket, buf: Bytes, maxLen: Int): TryIo Int = match sock {
+    UdpSocket(fd) -> {
+        let cap = bytesLen(buf);
+        if (maxLen < 0 || maxLen > cap) IoErr(IoInvalidArg)
+        else {
+            let chunk = if (maxLen > 2147483647) 2147483647 else maxLen;
+            let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_udp_try_recv_scoped(fd, p, intToI32(chunk))));
+            if (n >= 0) Ready(n)
+            else if (n == -2) WouldBlock
+            else IoErr(ioErrorFromRaw(n, "udpTryRecvBytes failed"))
+        }
+    },
+}
+
+/// Attempt a strictly non-blocking datagram send of `buf[0..len)` to numeric IP `host:port`.
+pub def udpTrySendToBytes(sock: UdpSocket, buf: Bytes, len: Int, host: String, port: Int): TryIo Int = match sock {
+    UdpSocket(fd) -> {
+        let cap = bytesLen(buf);
+        if (len < 0 || len > cap || port <= 0 || port > 65535) IoErr(IoInvalidArg)
+        else {
+            let chunk = if (len > 2147483647) 2147483647 else len;
+            let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_udp_try_send_to_scoped(fd, p, intToI32(chunk), host, intToI32(port))));
+            if (n >= 0) Ready(n)
+            else if (n == -2) WouldBlock
+            else IoErr(ioErrorFromRaw(n, "udpTrySendToBytes failed"))
+        }
+    },
+}
+
+/// Attempt a strictly non-blocking datagram send of `buf[0..len)` on a connected `UdpSocket`.
+pub def udpTrySendBytes(sock: UdpSocket, buf: Bytes, len: Int): TryIo Int = match sock {
+    UdpSocket(fd) -> {
+        let cap = bytesLen(buf);
+        if (len < 0 || len > cap) IoErr(IoInvalidArg)
+        else {
+            let chunk = if (len > 2147483647) 2147483647 else len;
+            let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_udp_try_send_scoped(fd, p, intToI32(chunk))));
+            if (n >= 0) Ready(n)
+            else if (n == -2) WouldBlock
+            else IoErr(ioErrorFromRaw(n, "udpTrySendBytes failed"))
+        }
+    },
+}
+
+/// Receive a single UDP datagram into `buf[0..maxLen)` and return `(bytesRead, peerAddr)`.
+/// Inside Fibers, suspends cooperatively on the Netpoller without blocking OS worker threads,
+/// honoring read timeout and ambient `CancelToken`.
+pub def udpRecvFromBytes(sock: UdpSocket, buf: Bytes, maxLen: Int): Result (Int, UdpAddr) String = match sock {
+    UdpSocket(fd) -> {
+        let cap = bytesLen(buf);
+        if (maxLen < 0 || maxLen > cap) Err("udp recv length exceeds buffer capacity")
+        else {
+            let chunk = if (maxLen > 2147483647) 2147483647 else maxLen;
+            if (c_in_fiber() != 0i32) {
+                let (isNb, toMs) = fiberNetMeta(fd, false)?;
+                let deadlineNs = if (toMs > 0) c_mono_ns() + toMs * 1000000 else 0;
+                let registered = cell false;
+                let done = cell false;
+                let outN = cell 0;
+                let outHost = cell "";
+                let outPort = cell 0;
+                let err = cell "";
+                while (!@done) {
+                    let seq = if (@registered) c_fiber_io_seq(0i32, fd, 0i32) else 0;
+                    let (n, h, pt) = udpTryRecvFromRaw(fd, buf, chunk);
+                    if (n >= 0) {
+                        outN <- n;
+                        outHost <- h;
+                        outPort <- pt;
+                        done <- true
+                    } else if (n == -2) {
+                        if (isNb) {
+                            err <- "udp recv failed";
+                            done <- true
+                        } else if (!@registered) {
+                            match fiberEnsureNetReg(fd, false) {
+                                Err(e) -> { err <- e; done <- true },
+                                Ok(()) -> registered <- true,
+                            }
+                        } else if (seq < 0) {
+                            err <- "udp recv failed";
+                            done <- true
+                        } else {
+                            let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 0i32, seq, deadlineNs));
+                            if (wrc != 0) {
+                                err <- fiberWaitErrMsg("udp recv", wrc);
+                                done <- true
+                            }
+                        }
+                    } else {
+                        err <- "udp recv failed";
+                        done <- true
+                    }
+                };
+                if (strLen(@err) > 0) Err(@err)
+                else Ok((@outN, UdpAddr { host: @outHost, port: @outPort }))
+            } else {
+                let (n, host, port) = withStack(72, (meta) -> {
+                    let r = i32ToInt(bytesWithPtr(buf, (p, _) ->
+                        c_udp_recv_from_scoped(
+                            fd,
+                            p,
+                            intToI32(chunk),
+                            offset(meta, 8),
+                            64i32,
+                            offset(meta, 4),
+                            meta
+                        )
+                    ));
+                    if (r >= 0) {
+                        let pt = readI32Le(meta, 0);
+                        let hl = readI32Le(meta, 4);
+                        (r, scopedAsciiSlice(meta, 8, hl), pt)
+                    } else (r, "", 0)
+                });
+                if (n < 0) Err("udp recv failed")
+                else Ok((n, UdpAddr { host: host, port: port }))
+            }
+        }
+    },
+}
+
+/// Receive a single UDP datagram into `buf[0..maxLen)` (Fiber-aware uncolored I/O).
+pub def udpRecvBytes(sock: UdpSocket, buf: Bytes, maxLen: Int): Result Int String = match sock {
+    UdpSocket(fd) -> {
+        let cap = bytesLen(buf);
+        if (maxLen < 0 || maxLen > cap) Err("udp recv length exceeds buffer capacity")
+        else {
+            let chunk = if (maxLen > 2147483647) 2147483647 else maxLen;
+            if (c_in_fiber() != 0i32) {
+                let (isNb, toMs) = fiberNetMeta(fd, false)?;
+                let deadlineNs = if (toMs > 0) c_mono_ns() + toMs * 1000000 else 0;
+                let registered = cell false;
+                let done = cell false;
+                let outN = cell 0;
+                let err = cell "";
+                while (!@done) {
+                    let seq = if (@registered) c_fiber_io_seq(0i32, fd, 0i32) else 0;
+                    let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_udp_try_recv_scoped(fd, p, intToI32(chunk))));
+                    if (n >= 0) { outN <- n; done <- true }
+                    else if (n == -2) {
+                        if (isNb) {
+                            err <- "udp recv failed";
+                            done <- true
+                        } else if (!@registered) {
+                            match fiberEnsureNetReg(fd, false) {
+                                Err(e) -> { err <- e; done <- true },
+                                Ok(()) -> registered <- true,
+                            }
+                        } else if (seq < 0) {
+                            err <- "udp recv failed";
+                            done <- true
+                        } else {
+                            let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 0i32, seq, deadlineNs));
+                            if (wrc != 0) {
+                                err <- fiberWaitErrMsg("udp recv", wrc);
+                                done <- true
+                            }
+                        }
+                    } else {
+                        err <- "udp recv failed";
+                        done <- true
+                    }
+                };
+                if (strLen(@err) > 0) Err(@err) else Ok(@outN)
+            } else {
+                let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_udp_recv_scoped(fd, p, intToI32(chunk))));
+                if (n < 0) Err("udp recv failed")
+                else Ok(n)
+            }
+        }
+    },
+}
+
+def resolveUdpIter(host: String, port: Int, deadlineNs: Int): Result Ptr String =
+    if (c_in_fiber() != 0i32) {
+        fiberResolveIter(host, port, true, deadlineNs)
+    } else match c_net_resolve_numeric_iter(host, intToI32(port), 1i32) {
+        Some(it) -> Ok(it),
+        None -> match c_net_resolve_udp_sync(host, intToI32(port)) {
+            Some(it) -> Ok(it),
+            None -> Err("failed to resolve " + host),
+        },
+    }
+
+/// Send `buf[0..len)` as a single UDP datagram to `host:port` (Fiber-aware uncolored I/O).
+/// Selects the first resolved address matching `sock`'s bound address family (IPv4 or IPv6),
+/// preserving original `sockaddr` metadata (including IPv6 scope IDs).
+pub def udpSendToBytes(sock: UdpSocket, buf: Bytes, len: Int, host: String, port: Int): Result Int String = match sock {
+    UdpSocket(fd) -> {
+        let cap = bytesLen(buf);
+        if (len < 0 || len > cap) Err("udp send length exceeds buffer capacity")
+        else if (port <= 0 || port > 65535) Err("invalid udp port")
+        else {
+            let chunk = if (len > 2147483647) 2147483647 else len;
+            if (c_in_fiber() != 0i32) {
+                let (isNb, toMs) = fiberNetMeta(fd, true)?;
+                let deadlineNs = if (toMs > 0) c_mono_ns() + toMs * 1000000 else 0;
+                let iter = resolveUdpIter(host, port, deadlineNs)?;
+                if (deadlineNs > 0 && c_mono_ns() >= deadlineNs) {
+                    c_tcp_connect_iter_close(iter);
+                    Err("udp send timed out")
+                } else {
+                    let registered = cell false;
+                    let done = cell false;
+                    let outN = cell 0;
+                    let err = cell "";
+                    while (!@done) {
+                        if (deadlineNs > 0 && c_mono_ns() >= deadlineNs) {
+                            err <- "udp send timed out";
+                            done <- true
+                        } else {
+                            let seq = if (@registered) c_fiber_io_seq(0i32, fd, 1i32) else 0;
+                            let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
+                                c_udp_try_send_to_iter_scoped(fd, p, intToI32(chunk), iter)
+                            ));
+                            if (n >= 0) { outN <- n; done <- true }
+                            else if (n == -2) {
+                                if (isNb) {
+                                    err <- "udp send failed";
+                                    done <- true
+                                } else if (!@registered) {
+                                    match fiberEnsureNetReg(fd, false) {
+                                        Err(e) -> { err <- e; done <- true },
+                                        Ok(()) -> registered <- true,
+                                    }
+                                } else if (seq < 0) {
+                                    err <- "udp send failed";
+                                    done <- true
+                                } else {
+                                    let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 1i32, seq, deadlineNs));
+                                    if (wrc != 0) {
+                                        err <- fiberWaitErrMsg("udp send", wrc);
+                                        done <- true
+                                    }
+                                }
+                            } else {
+                                err <- "udp send failed";
+                                done <- true
+                            }
+                        }
+                    };
+                    c_tcp_connect_iter_close(iter);
+                    if (strLen(@err) > 0) Err(@err) else Ok(@outN)
+                }
+            } else {
+                let iter = resolveUdpIter(host, port, 0)?;
+                let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
+                    c_udp_send_to_iter_scoped(fd, p, intToI32(chunk), iter)
+                ));
+                c_tcp_connect_iter_close(iter);
+                if (n < 0) Err("udp send failed")
+                else Ok(n)
+            }
+        }
+    },
+}
+
+/// Send `buf[0..len)` as a single UDP datagram on a connected `UdpSocket` (Fiber-aware uncolored I/O).
+pub def udpSendBytes(sock: UdpSocket, buf: Bytes, len: Int): Result Int String = match sock {
+    UdpSocket(fd) -> {
+        let cap = bytesLen(buf);
+        if (len < 0 || len > cap) Err("udp send length exceeds buffer capacity")
+        else {
+            let chunk = if (len > 2147483647) 2147483647 else len;
+            if (c_in_fiber() != 0i32) {
+                let (isNb, toMs) = fiberNetMeta(fd, true)?;
+                let deadlineNs = if (toMs > 0) c_mono_ns() + toMs * 1000000 else 0;
+                let registered = cell false;
+                let done = cell false;
+                let outN = cell 0;
+                let err = cell "";
+                while (!@done) {
+                    let seq = if (@registered) c_fiber_io_seq(0i32, fd, 1i32) else 0;
+                    let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_udp_try_send_scoped(fd, p, intToI32(chunk))));
+                    if (n >= 0) { outN <- n; done <- true }
+                    else if (n == -2) {
+                        if (isNb) {
+                            err <- "udp send failed";
+                            done <- true
+                        } else if (!@registered) {
+                            match fiberEnsureNetReg(fd, false) {
+                                Err(e) -> { err <- e; done <- true },
+                                Ok(()) -> registered <- true,
+                            }
+                        } else if (seq < 0) {
+                            err <- "udp send failed";
+                            done <- true
+                        } else {
+                            let wrc = i32ToInt(c_fiber_io_wait_seq(0i32, fd, 1i32, seq, deadlineNs));
+                            if (wrc != 0) {
+                                err <- fiberWaitErrMsg("udp send", wrc);
+                                done <- true
+                            }
+                        }
+                    } else {
+                        err <- "udp send failed";
+                        done <- true
+                    }
+                };
+                if (strLen(@err) > 0) Err(@err) else Ok(@outN)
+            } else {
+                let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_udp_send_scoped(fd, p, intToI32(chunk))));
+                if (n < 0) Err("udp send failed")
+                else Ok(n)
+            }
+        }
+    },
+}
+
+/// Receive up to `maxBytes` into a `String` alongside the sender's `UdpAddr`.
+pub def udpRecvFrom(sock: UdpSocket, maxBytes: Int): Result (String, UdpAddr) String = {
+    let cap = if (maxBytes <= 0) 1 else maxBytes;
+    let buf = bytesZeroed(cap);
+    let (n, addr) = udpRecvFromBytes(sock, buf, cap)?;
+    Ok((bytesSliceToString(buf, 0, n), addr))
+}
+
+/// Send `payload` as a single UDP datagram to `host:port`.
+pub def udpSendTo(sock: UdpSocket, payload: String, host: String, port: Int): Result Int String = {
+    let buf = bytesFromString(payload);
+    udpSendToBytes(sock, buf, bytesLen(buf), host, port)
 }

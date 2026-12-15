@@ -5,8 +5,12 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushByte, bytesPushStr, bytesPushPtr, bytesToString, bytesWithPtr}
-use sys.time.monotonicMs
+use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesFromString, bytesLen, bytesPushByte, bytesPushStr, bytesPushPtr, bytesPushSlice, bytesToString, bytesSliceToString, bytesWithPtr}
+use std.conc.{fiberSpawn, fiberAwait, fiberYield, cancelSourceNew, cancelChild, cancelToken, cancel, cancelClose, currentCancelToken, withCancel, isCurrentCancelled, CancelSource}
+use sys.ffi.offset
+use sys.io.{IoError, IoInvalidArg, TryIo, Ready, WouldBlock, IoErr, ioErrorFromRaw}
+use sys.poll.{Pollable, PollSource, pollSourceFromPipeHandle}
+use sys.time.{monotonicMs, monotonicNanos, sleepMs}
 
 extern "exit" def c_exit(code: Int32): Void
 extern "sdr_sys_shell" def c_shell(cmd: String): Int32
@@ -29,8 +33,34 @@ extern "sdr_pipe_read" def c_pipe_read(fd: Int32, buf: Ptr, cap: Int32): Int32
 extern "sdr_pipe_read" def c_pipe_read_scoped(fd: Int32, buf: ScopedPtr, cap: Int32): Int32
 extern "sdr_pipe_write" def c_pipe_write(fd: Int32, buf: String, len: Int32): Int32
 extern "sdr_pipe_write" def c_pipe_write_scoped(fd: Int32, buf: ScopedPtr, len: Int32): Int32
+extern "sdr_pipe_try_read" def c_pipe_try_read_scoped(fd: Int32, buf: ScopedPtr, cap: Int32): Int32
+extern "sdr_pipe_try_read" def c_pipe_try_read_raw(fd: Int32, buf: Ptr, cap: Int32): Int32
+extern "sdr_pipe_try_write" def c_pipe_try_write_scoped(fd: Int32, buf: ScopedPtr, len: Int32): Int32
+extern "sdr_pipe_try_write" def c_pipe_try_write_str(fd: Int32, buf: String, len: Int32): Int32
+extern "sdr_pipe_write_start" def c_pipe_write_start_scoped(fd: Int32, buf: ScopedPtr, len: Int32, outOp: Ptr): Int32
+extern noalloc "sdr_pipe_write_poll" def c_pipe_write_poll(fd: Int32, opHandle: Int): Int32
+extern noalloc "sdr_pipe_write_cancel" def c_pipe_write_cancel(fd: Int32, opHandle: Int): Void
 extern "sdr_pipe_close" def c_pipe_close(fd: Int32): Int32
 extern "sdr_pipe_poll2" def c_pipe_poll2(fd0: Int32, fd1: Int32, timeoutMs: Int32): Int32
+extern noalloc "sdr_proc_set_fiber_close_hook" def c_proc_set_fiber_close_hook(fn: CFnPtr ((Int32, Int, Int32) -> Void)): Void
+extern noalloc "sdr_poll_fiber_ensure" def c_poll_fiber_ensure(): Void
+extern noalloc "sdr_fiber_is_in_fiber" def c_in_fiber(): Int32
+extern noalloc "sdr_fiber_io_has_pd" def c_fiber_io_has_pd(srcKind: Int32, rawHandle: Int): Int32
+extern noalloc "sdr_fiber_io_register_seq" def c_fiber_io_register_seq(
+    srcKind: Int32,
+    rawHandle: Int,
+    isListener: Int32,
+    isWrite: Int32
+): Int
+extern noalloc "sdr_fiber_io_closing_fn" def c_fiber_io_closing_fn(): CFnPtr ((Int32, Int, Int32) -> Void)
+extern noalloc "sdr_fiber_io_seq" def c_fiber_io_seq(srcKind: Int32, rawHandle: Int, isWrite: Int32): Int
+extern noalloc "sdr_fiber_io_wait_seq" def c_fiber_io_wait_seq(
+    srcKind: Int32,
+    rawHandle: Int,
+    isWrite: Int32,
+    observedSeq: Int,
+    deadlineNs: Int
+): Int32
 
 /// Standard stream redirection mode for child processes.
 pub data Stdio : Eq {
@@ -65,8 +95,12 @@ pub data Command {
     ownGroup: Bool,
 }
 
-/// OS pipe file descriptor handle (`Send`-safe value wrapper).
+/// OS pipe file descriptor handle (`Send`-safe value wrapper, `Pollable`).
 pub opaque data Pipe(Int) : Eq
+
+instance Pollable Pipe {
+    def pollSource(Pipe(fd)) = pollSourceFromPipeHandle(fd)
+}
 
 /// Running child process handle (`Send`-safe opaque handle).
 pub opaque data Child {
@@ -311,22 +345,226 @@ pub def childTryWait(c: Child): Result (Option ExitStatus) String =
     decodeWaitResult(c_proc_wait(intToI32(c.pid), 1i32))
 
 /// Block until `c` terminates and reap its exit status.
+/// Inside a Fiber, suspends cooperatively without blocking OS worker threads (honoring ambient `CancelToken`).
 pub def childWait(c: Child): Result ExitStatus String =
-    match decodeWaitResult(c_proc_wait(intToI32(c.pid), 0i32))? {
+    if (c_in_fiber() != 0i32) {
+        let slice = cell 1;
+        let done = cell false;
+        let out: Cell (Result ExitStatus String) = cell Err("child wait cancelled");
+        while (!@done) {
+            match childTryWait(c) {
+                Err(e) -> { out <- Err(e); done <- true },
+                Ok(Some(st)) -> { out <- Ok(st); done <- true },
+                Ok(None) ->
+                    if (isCurrentCancelled()) {
+                        out <- Err("child wait cancelled");
+                        done <- true
+                    } else {
+                        let s = @slice;
+                        sleepMs(s);
+                        if (s < 8) slice <- s * 2
+                    },
+            }
+        };
+        @out
+    } else match decodeWaitResult(c_proc_wait(intToI32(c.pid), 0i32))? {
         Some(st) -> Ok(st),
         None -> Err("unexpected empty waitpid result"),
     }
 
 /// Wait up to `timeoutMs` milliseconds for `c` to exit (`Ok(None)` on timeout).
+/// Inside a Fiber, suspends cooperatively without blocking OS worker threads.
 pub def childWaitTimeout(c: Child, timeoutMs: Int): Result (Option ExitStatus) String =
-    decodeWaitResult(c_proc_wait_timeout(intToI32(c.pid), intToI32(timeoutMs)))
+    if (c_in_fiber() != 0i32) {
+        let first = childTryWait(c)?;
+        match first {
+            Some(st) -> Ok(Some(st)),
+            None ->
+                if (timeoutMs <= 0) Ok(None)
+                else {
+                    let deadline = monotonicMs() + timeoutMs;
+                    let slice = cell 1;
+                    let done = cell false;
+                    let out: Cell (Result (Option ExitStatus) String) = cell Ok(None);
+                    while (!@done) {
+                        let rem = deadline - monotonicMs();
+                        if (rem <= 0) {
+                            out <- Ok(None);
+                            done <- true
+                        } else if (isCurrentCancelled()) {
+                            out <- Err("child wait cancelled");
+                            done <- true
+                        } else {
+                            let s = @slice;
+                            let waitMs = if (s < rem) s else rem;
+                            sleepMs(waitMs);
+                            if (s < 8) slice <- s * 2;
+                            match childTryWait(c) {
+                                Err(e) -> { out <- Err(e); done <- true },
+                                Ok(Some(st)) -> { out <- Ok(Some(st)); done <- true },
+                                Ok(None) -> (),
+                            }
+                        }
+                    };
+                    @out
+                },
+        }
+    } else decodeWaitResult(c_proc_wait_timeout(intToI32(c.pid), intToI32(timeoutMs)))
 
 /// Send `sig` to `c` (targets the entire process group `-c.pid` when `c.ownGroup` is `true`).
 pub def childSignal(c: Child, sig: Signal): Result Void String =
     if (c_proc_signal(intToI32(c.pid), intToI32(signalCode(sig)), if (c.ownGroup) 1i32 else 0i32) == 0i32) Ok(())
     else Err("failed to send signal to process")
 
+def fiberEnsurePipeReg(fd: Int, isWrite: Bool): Result Void String =
+    if (c_fiber_io_has_pd(3i32, fd) != 0i32) Ok(())
+    else {
+        c_proc_set_fiber_close_hook(c_fiber_io_closing_fn());
+        c_poll_fiber_ensure();
+        let seq = c_fiber_io_register_seq(3i32, fd, 0i32, if (isWrite) 1i32 else 0i32);
+        if (seq <= 0) Err("failed to register pipe with fiber netpoller")
+        else Ok(())
+    }
+
+def fiberPipeReadChunk(fd: Int, buf: Bytes, off: Int, chunk: Int, deadlineNs: Int): Result Int String = {
+    let registered = cell false;
+    let done = cell false;
+    let out = cell 0;
+    let err = cell "";
+    while (!@done) {
+        let seq = if (@registered) c_fiber_io_seq(3i32, fd, 0i32) else 0;
+        let n = i32ToInt(bytesWithPtr(buf, (sp, _) ->
+            c_pipe_try_read_scoped(intToI32(fd), offset(sp, off), intToI32(chunk))
+        ));
+        if (n >= 0) { out <- n; done <- true }
+        else if (n == -2) {
+            if (!@registered) {
+                match fiberEnsurePipeReg(fd, false) {
+                    Err(e) -> { err <- e; done <- true },
+                    Ok(()) -> registered <- true,
+                }
+            } else if (seq < 0) {
+                err <- "pipe read failed";
+                done <- true
+            } else {
+                let wrc = i32ToInt(c_fiber_io_wait_seq(3i32, fd, 0i32, seq, deadlineNs));
+                if (wrc != 0) {
+                    err <- if (wrc == -6) "pipe read timed out"
+                           else if (wrc == -9) "pipe read cancelled"
+                           else "pipe read failed";
+                    done <- true
+                }
+            }
+        } else {
+            err <- "pipe read failed";
+            done <- true
+        }
+    };
+    if (strLen(@err) > 0) Err(@err) else Ok(@out)
+}
+
+def fiberPipeWriteChunk(fd: Int, buf: Bytes, off: Int, chunk: Int): Result Int String = {
+    let registered = cell false;
+    let done = cell false;
+    let out = cell 0;
+    let err = cell "";
+    let opHandle = cell 0;
+    let opOutBuf = ptrAllocBytes(8);
+    while (!@done) {
+        let seq = if (@registered) c_fiber_io_seq(3i32, fd, 1i32) else 0;
+        let curOp = @opHandle;
+        let n =
+            if (curOp != 0) {
+                i32ToInt(c_pipe_write_poll(intToI32(fd), curOp))
+            } else {
+                ptrWriteI64Le(opOutBuf, 0, 0);
+                let r = i32ToInt(bytesWithPtr(buf, (sp, _) ->
+                    c_pipe_write_start_scoped(intToI32(fd), offset(sp, off), intToI32(chunk), opOutBuf)
+                ));
+                if (r == -2) {
+                    let h = ptrReadI64Le(opOutBuf, 0);
+                    if (h != 0) opHandle <- h
+                };
+                r
+            };
+        if (n > 0) {
+            opHandle <- 0;
+            out <- n;
+            done <- true
+        } else if (n == -2) {
+            if (!@registered) {
+                match fiberEnsurePipeReg(fd, true) {
+                    Err(e) -> {
+                        if (@opHandle != 0) {
+                            c_pipe_write_cancel(intToI32(fd), @opHandle);
+                            opHandle <- 0
+                        };
+                        err <- e;
+                        done <- true
+                    },
+                    Ok(()) -> registered <- true,
+                }
+            } else if (seq < 0) {
+                if (@opHandle != 0) {
+                    c_pipe_write_cancel(intToI32(fd), @opHandle);
+                    opHandle <- 0
+                };
+                err <- "pipe write failed";
+                done <- true
+            } else {
+                let wrc = i32ToInt(c_fiber_io_wait_seq(3i32, fd, 1i32, seq, 0));
+                if (wrc != 0) {
+                    if (@opHandle != 0) {
+                        c_pipe_write_cancel(intToI32(fd), @opHandle);
+                        opHandle <- 0
+                    };
+                    err <- if (wrc == -9) "pipe write cancelled" else "pipe write failed";
+                    done <- true
+                }
+            }
+        } else {
+            opHandle <- 0;
+            err <- "pipe write failed";
+            done <- true
+        }
+    };
+    if (strLen(@err) > 0) Err(@err) else Ok(@out)
+}
+
+/// Attempt a strictly non-blocking read of up to `maxLen` bytes from `p` into `buf[0..maxLen)`.
+pub def pipeTryReadBytes(p: Pipe, buf: Bytes, maxLen: Int): TryIo Int = match p {
+    Pipe(fd) -> {
+        let cap = bytesLen(buf);
+        if (maxLen < 0 || maxLen > cap) IoErr(IoInvalidArg)
+        else if (maxLen == 0) Ready(0)
+        else {
+            let chunk = if (maxLen > 2147483647) 2147483647 else maxLen;
+            let n = i32ToInt(bytesWithPtr(buf, (sp, _) -> c_pipe_try_read_scoped(intToI32(fd), sp, intToI32(chunk))));
+            if (n >= 0) Ready(n)
+            else if (n == -2) WouldBlock
+            else IoErr(ioErrorFromRaw(n, "pipeTryReadBytes failed"))
+        }
+    },
+}
+
+/// Attempt a strictly non-blocking write of up to `len` bytes from `buf[0..len)` to `p`.
+pub def pipeTryWriteBytes(p: Pipe, buf: Bytes, len: Int): TryIo Int = match p {
+    Pipe(fd) -> {
+        let cap = bytesLen(buf);
+        if (len < 0 || len > cap) IoErr(IoInvalidArg)
+        else if (len == 0) Ready(0)
+        else {
+            let chunk = if (len > 2147483647) 2147483647 else len;
+            let n = i32ToInt(bytesWithPtr(buf, (sp, _) -> c_pipe_try_write_scoped(intToI32(fd), sp, intToI32(chunk))));
+            if (n >= 0) Ready(n)
+            else if (n == -2) WouldBlock
+            else IoErr(ioErrorFromRaw(n, "pipeTryWriteBytes failed"))
+        }
+    },
+}
+
 /// Read up to `maxLen` bytes from `p` into `buf` (`Ok(0)` on EOF), bounds-checked against `bytesLen(buf)`.
+/// Inside Fibers, automatically suspends on the Netpoller without blocking OS worker threads.
 pub def pipeReadBytes(p: Pipe, buf: Bytes, maxLen: Int): Result Int String = match p {
     Pipe(fd) -> {
         let cap = bytesLen(buf);
@@ -334,63 +572,109 @@ pub def pipeReadBytes(p: Pipe, buf: Bytes, maxLen: Int): Result Int String = mat
         else if (maxLen == 0) Ok(0)
         else {
             let chunk = if (maxLen > 2147483647) 2147483647 else maxLen;
-            let n = i32ToInt(bytesWithPtr(buf, (sp, _) -> c_pipe_read_scoped(intToI32(fd), sp, intToI32(chunk))));
-            if (n < 0) Err("pipe read failed")
-            else Ok(n)
+            if (c_in_fiber() != 0i32 && fd >= 3) {
+                fiberPipeReadChunk(fd, buf, 0, chunk, 0)
+            } else {
+                let n = i32ToInt(bytesWithPtr(buf, (sp, _) -> c_pipe_read_scoped(intToI32(fd), sp, intToI32(chunk))));
+                if (n < 0) Err("pipe read failed")
+                else Ok(n)
+            }
         }
     },
 }
 
 /// Write `len` bytes from `buf[0..len)` to `p`, bounds-checked against `bytesLen(buf)`.
+/// Inside Fibers, automatically suspends on the Netpoller without blocking OS worker threads.
 pub def pipeWriteBytes(p: Pipe, buf: Bytes, len: Int): Result Void String = match p {
     Pipe(fd) ->
         if (len < 0 || len > bytesLen(buf)) Err("pipe write length exceeds buffer capacity")
         else if (len == 0) Ok(())
         else {
+            let inFiber = c_in_fiber() != 0i32 && fd >= 3;
             let sent = cell 0;
             let failed = cell false;
+            let errMsg = cell "pipe write failed";
             while (@sent < len && !@failed) {
                 let off = @sent;
                 let rem = len - off;
                 let chunk = if (rem > 2147483647) 2147483647 else rem;
-                let n = i32ToInt(bytesWithPtr(buf, (sp, _) -> c_pipe_write_scoped(intToI32(fd), scopedPtrOffset(sp, off), intToI32(chunk))));
-                if (n <= 0) failed <- true
-                else sent <- off + n
+                if (inFiber) {
+                    match fiberPipeWriteChunk(fd, buf, off, chunk) {
+                        Err(e) -> { errMsg <- e; failed <- true },
+                        Ok(n) -> sent <- off + n,
+                    }
+                } else {
+                    let n = i32ToInt(bytesWithPtr(buf, (sp, _) -> c_pipe_write_scoped(intToI32(fd), offset(sp, off), intToI32(chunk))));
+                    if (n <= 0) failed <- true
+                    else sent <- off + n
+                }
             };
-            if (@failed) Err("pipe write failed") else Ok(())
+            if (@failed) Err(@errMsg) else Ok(())
         },
 }
 
 /// Deprecated: use `pipeReadBytes` instead.
 pub def pipeReadPtr(p: Pipe, buf: Ptr, cap: Int): Result Int String = match p {
-    Pipe(fd) -> {
-        let n = i32ToInt(c_pipe_read(intToI32(fd), buf, intToI32(cap)));
-        if (n < 0) Err("pipe read failed")
-        else Ok(n)
-    },
+    Pipe(fd) ->
+        if (c_in_fiber() != 0i32 && fd >= 3) {
+            let registered = cell false;
+            let done = cell false;
+            let out = cell 0;
+            let err = cell "";
+            while (!@done) {
+                let seq = if (@registered) c_fiber_io_seq(3i32, fd, 0i32) else 0;
+                let n = i32ToInt(c_pipe_try_read_raw(intToI32(fd), buf, intToI32(cap)));
+                if (n >= 0) { out <- n; done <- true }
+                else if (n == -2) {
+                    if (!@registered) {
+                        match fiberEnsurePipeReg(fd, false) {
+                            Err(e) -> { err <- e; done <- true },
+                            Ok(()) -> registered <- true,
+                        }
+                    } else if (seq < 0) {
+                        err <- "pipe read failed";
+                        done <- true
+                    } else {
+                        let wrc = i32ToInt(c_fiber_io_wait_seq(3i32, fd, 0i32, seq, 0));
+                        if (wrc != 0) {
+                            err <- if (wrc == -9) "pipe read cancelled" else "pipe read failed";
+                            done <- true
+                        }
+                    }
+                } else {
+                    err <- "pipe read failed";
+                    done <- true
+                }
+            };
+            if (strLen(@err) > 0) Err(@err) else Ok(@out)
+        } else {
+            let n = i32ToInt(c_pipe_read(intToI32(fd), buf, intToI32(cap)));
+            if (n < 0) Err("pipe read failed")
+            else Ok(n)
+        },
 }
 
 /// Read up to `maxBytes` bytes from `p` as a `String` (`Ok("")` on EOF).
 pub def pipeRead(p: Pipe, maxBytes: Int): Result String String = {
     let cap = if (maxBytes <= 0) 1 else maxBytes;
-    let buf = ptrAllocBytes(cap);
-    let n = pipeReadPtr(p, buf, cap)?;
-    Ok(ptrSliceToString(buf, n))
+    let buf = bytesZeroed(cap);
+    let n = pipeReadBytes(p, buf, cap)?;
+    Ok(bytesSliceToString(buf, 0, n))
 }
 
 /// Read `p` until EOF into a `String` and close `p`.
 pub def pipeReadAll(p: Pipe): Result String String = {
     defer pipeClose(p);
     let chunkCap = 16384;
-    let chunk = ptrAllocBytes(chunkCap);
+    let chunk = bytesZeroed(chunkCap);
     let out = bytesNew();
     let reading = cell true;
     let errOpt: Cell (Option String) = cell None;
     while (@reading && match @errOpt { None -> true, Some(_) -> false }) {
-        match pipeReadPtr(p, chunk, chunkCap) {
+        match pipeReadBytes(p, chunk, chunkCap) {
             Err(e) -> errOpt <- Some(e),
             Ok(0) -> reading <- false,
-            Ok(n) -> bytesPushPtr(out, chunk, n),
+            Ok(n) -> bytesPushSlice(out, chunk, 0, n),
         }
     };
     match @errOpt {
@@ -404,7 +688,10 @@ pub def pipeWrite(p: Pipe, payload: String): Result Void String = match p {
     Pipe(fd) -> {
         let total = strLen(payload);
         if (total == 0) Ok(())
-        else if (i32ToInt(c_pipe_write(intToI32(fd), payload, intToI32(total))) == total) Ok(())
+        else if (c_in_fiber() != 0i32 && fd >= 3) {
+            let buf = bytesFromString(payload);
+            pipeWriteBytes(p, buf, total)
+        } else if (i32ToInt(c_pipe_write(intToI32(fd), payload, intToI32(total))) == total) Ok(())
         else Err("pipe write failed")
     },
 }
@@ -497,8 +784,183 @@ def drainPipeFd(
     } else ()
 }
 
-def collectChildOutput(c: Child, timeoutOpt: Option Int): Result (Option Output) String = {
+def childWaitUninterruptible(c: Child): Result ExitStatus String =
+    if (c_in_fiber() != 0i32) {
+        // Reap using a fresh uncancelled ambient token so cancellation of the caller's
+        // token never aborts reaping after `SigKill`.
+        let fresh = cancelSourceNew();
+        let res = withCancel(cancelToken(fresh), () -> {
+            let slice = cell 1;
+            let done = cell false;
+            let out: Cell (Result ExitStatus String) = cell Err("waitpid failed");
+            while (!@done) {
+                match childTryWait(c) {
+                    Err(e) -> { out <- Err(e); done <- true },
+                    Ok(Some(st)) -> { out <- Ok(st); done <- true },
+                    Ok(None) -> {
+                        let s = @slice;
+                        sleepMs(s);
+                        if (s < 8) slice <- s * 2
+                    },
+                }
+            };
+            @out
+        });
+        cancelClose(fresh);
+        res
+    } else match decodeWaitResult(c_proc_wait(intToI32(c.pid), 0i32))? {
+        Some(st) -> Ok(st),
+        None -> Err("unexpected empty waitpid result"),
+    }
+
+def childKillAndReap(c: Child): Void = {
+    let _ = childSignal(c, SigKill);
+    let _ = childWaitUninterruptible(c);
+    ()
+}
+
+data DrainOutcome {
+    DrainOk(String),
+    DrainTimedOut,
+    DrainCancelled,
+    DrainErr(String),
+}
+
+def fiberDrainPipeCoordinated(optP: Option Pipe, deadlineNs: Int, drainSrc: CancelSource): DrainOutcome =
+    match optP {
+        None -> DrainOk(""),
+        Some(Pipe(fd)) -> {
+            let chunkCap = 16384;
+            let chunk = bytesZeroed(chunkCap);
+            let out = bytesNew();
+            let outcome: Cell (Option DrainOutcome) = cell None;
+            let burstBytes = cell 0;
+            while (match @outcome { None -> true, Some(_) -> false }) {
+                if (isCurrentCancelled()) {
+                    outcome <- Some(DrainCancelled)
+                } else if (deadlineNs > 0 && monotonicNanos() >= deadlineNs) {
+                    cancel(drainSrc);
+                    outcome <- Some(DrainTimedOut)
+                } else {
+                    match fiberPipeReadChunk(fd, chunk, 0, chunkCap, deadlineNs) {
+                        Ok(0) -> outcome <- Some(DrainOk(bytesToString(out))),
+                        Ok(n) -> {
+                            bytesPushSlice(out, chunk, 0, n);
+                            let nb = @burstBytes + n;
+                            // Periodically yield on continuous ready output so sibling pipe
+                            // drainers and timeout/cancel fibers are never starved on 1 worker.
+                            if (nb >= 65536) {
+                                burstBytes <- 0;
+                                fiberYield()
+                            } else {
+                                burstBytes <- nb
+                            }
+                        },
+                        Err(e) ->
+                            if (e == "pipe read timed out") {
+                                cancel(drainSrc);
+                                outcome <- Some(DrainTimedOut)
+                            } else if (e == "pipe read cancelled") {
+                                outcome <- Some(DrainCancelled)
+                            } else {
+                                cancel(drainSrc);
+                                outcome <- Some(DrainErr(e))
+                            },
+                    }
+                }
+            };
+            let _ = c_pipe_close(intToI32(fd));
+            match @outcome {
+                Some(res) -> res,
+                None -> DrainOk(bytesToString(out)),
+            }
+        },
+    }
+
+def collectChildOutputFiber(c: Child, timeoutOpt: Option Int): Result (Option Output) String = {
     closeOptPipe(c.stdin);
+    let deadlineNs = match timeoutOpt {
+        Some(ms) -> monotonicNanos() + (if (ms < 0) 0 else ms) * 1000000,
+        None -> 0,
+    };
+    let deadlineMsOpt: Option Int = match timeoutOpt {
+        Some(ms) -> Some(monotonicMs() + (if (ms < 0) 0 else ms)),
+        None -> None,
+    };
+    let outPipe = c.stdout;
+    let errPipe = c.stderr;
+    let drainSrc = match currentCancelToken() {
+        Some(parentTok) -> cancelChild(parentTok),
+        None -> cancelSourceNew(),
+    };
+    let drainTok = cancelToken(drainSrc);
+    let outTask = fiberSpawn(() -> withCancel(drainTok, () -> fiberDrainPipeCoordinated(outPipe, deadlineNs, drainSrc)));
+    let errTask = fiberSpawn(() -> withCancel(drainTok, () -> fiberDrainPipeCoordinated(errPipe, deadlineNs, drainSrc)));
+    let outRes = fiberAwait(outTask);
+    let errRes = fiberAwait(errTask);
+    cancelClose(drainSrc);
+
+    // Determine primary outcome (preserving non-cancel I/O errors & caller cancellation)
+    match (outRes, errRes) {
+        (DrainErr(e), _) -> {
+            childKillAndReap(c);
+            Err(e)
+        },
+        (_, DrainErr(e)) -> {
+            childKillAndReap(c);
+            Err(e)
+        },
+        (DrainTimedOut, _) -> {
+            childKillAndReap(c);
+            if (isCurrentCancelled()) Err("process cancelled") else Ok(None)
+        },
+        (_, DrainTimedOut) -> {
+            childKillAndReap(c);
+            if (isCurrentCancelled()) Err("process cancelled") else Ok(None)
+        },
+        (DrainCancelled, _) -> {
+            childKillAndReap(c);
+            Err("process cancelled")
+        },
+        (_, DrainCancelled) -> {
+            childKillAndReap(c);
+            Err("process cancelled")
+        },
+        (DrainOk(outStr), DrainOk(errStr)) ->
+            if (isCurrentCancelled()) {
+                childKillAndReap(c);
+                Err("process cancelled")
+            } else match deadlineMsOpt {
+                None -> match childWait(c) {
+                    Ok(st) -> Ok(Some(Output { status: st, stdout: outStr, stderr: errStr })),
+                    Err(e) -> {
+                        childKillAndReap(c);
+                        Err(e)
+                    },
+                },
+                Some(dl) -> {
+                    let rem = dl - monotonicMs();
+                    match childWaitTimeout(c, if (rem < 0) 0 else rem) {
+                        Ok(Some(st)) -> Ok(Some(Output { status: st, stdout: outStr, stderr: errStr })),
+                        Ok(None) -> {
+                            childKillAndReap(c);
+                            Ok(None)
+                        },
+                        Err(e) -> {
+                            childKillAndReap(c);
+                            Err(e)
+                        },
+                    }
+                },
+            },
+    }
+}
+
+def collectChildOutput(c: Child, timeoutOpt: Option Int): Result (Option Output) String =
+    if (c_in_fiber() != 0i32) {
+        collectChildOutputFiber(c, timeoutOpt)
+    } else {
+        closeOptPipe(c.stdin);
     let outFd = cell pipeFdOrNeg1(c.stdout);
     let errFd = cell pipeFdOrNeg1(c.stderr);
     defer {
@@ -525,14 +987,8 @@ def collectChildOutput(c: Child, timeoutOpt: Option Int): Result (Option Output)
             },
         };
         if (waitMs == 0 && match deadlineOpt { Some(_) -> true, None -> false }) {
-            // Drain any immediately ready bytes once before declaring timeout
-            let readyNow = i32ToInt(c_pipe_poll2(intToI32(@outFd), intToI32(@errFd), 0i32));
-            if (readyNow <= 0) {
-                timedOut <- true
-            } else {
-                if ((readyNow & 1) != 0) drainPipeFd(outFd, outBuf, scratch, ioErr, None) else ();
-                if ((readyNow & 2) != 0) drainPipeFd(errFd, errBuf, scratch, ioErr, None) else ()
-            }
+            // Deadline elapsed: stop draining immediately so continuous output cannot bypass timeout
+            timedOut <- true
         } else {
             let mask = i32ToInt(c_pipe_poll2(intToI32(@outFd), intToI32(@errFd), intToI32(waitMs)));
             if (mask < 0) {
@@ -562,34 +1018,39 @@ def collectChildOutput(c: Child, timeoutOpt: Option Int): Result (Option Output)
                 Ok(None)
             } else {
                 match deadlineOpt {
-                    None -> {
-                        let st = childWait(c)?;
-                        Ok(Some(Output {
+                    None -> match childWait(c) {
+                        Ok(st) -> Ok(Some(Output {
                             status: st,
                             stdout: bytesToString(outBuf),
                             stderr: bytesToString(errBuf),
-                        }))
+                        })),
+                        Err(e) -> {
+                            childKillAndReap(c);
+                            Err(e)
+                        },
                     },
                     Some(dl) -> {
                         let rem = dl - monotonicMs();
-                        let stOpt = childWaitTimeout(c, if (rem < 0) 0 else rem)?;
-                        match stOpt {
-                            Some(st) -> Ok(Some(Output {
+                        match childWaitTimeout(c, if (rem < 0) 0 else rem) {
+                            Ok(Some(st)) -> Ok(Some(Output {
                                 status: st,
                                 stdout: bytesToString(outBuf),
                                 stderr: bytesToString(errBuf),
                             })),
-                            None -> {
-                                let _ = childSignal(c, SigKill);
-                                let _ = childWait(c);
+                            Ok(None) -> {
+                                childKillAndReap(c);
                                 Ok(None)
+                            },
+                            Err(e) -> {
+                                childKillAndReap(c);
+                                Err(e)
                             },
                         }
                     },
                 }
             },
     }
-}
+    }
 
 /// Spawn `cmd`, capture `stdout` and `stderr` concurrently without deadlocking, and wait for exit.
 /// Defaults inherited `stdin` to `Null` so non-interactive subprocesses cannot block waiting on stdin.

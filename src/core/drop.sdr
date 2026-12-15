@@ -6153,7 +6153,7 @@ def analyzeSummaryTerm(
                     }
                 }
             });
-            let isTaskAwaitDrop = callee.vname == "__concTaskAwait" && typeNeedsDrop(dc, tmTy);
+            let isTaskAwaitDrop = (callee.vname == "__concTaskAwait" || callee.vname == "__concTaskAwaitCancel") && typeNeedsDrop(dc, tmTy);
             let retFromHo = mapContains(dc.dcReturnsFromHoCls, callee.vname) || isTaskAwaitDrop;
             let rsh =
                 if (!typeNeedsDrop(dc, tmTy)) RsNone
@@ -8488,7 +8488,7 @@ def exprOwnShape(
             TmMakeCls(_, _, cont) -> exprOwnShape(dc, cont, owned, liveAfter, ownedNames),
             TmApplyDir(callee, args) ->
                 if (isBorrowedReadCall(callee.vname)) ShNone
-                else if (callee.vname == "__concTaskAwait") layoutToShape(typeOwnLayout(dc, ty))
+                else if (callee.vname == "__concTaskAwait" || callee.vname == "__concTaskAwaitCancel") layoutToShape(typeOwnLayout(dc, ty))
                 else if (!mapContains(dc.dcFns, callee.vname)) ShAll
                 else match mapGet(dc.dcCompanionSpecs, callee.vname) {
                     Some(spec) -> match spec.dcsRetLayoutOpt {
@@ -9836,6 +9836,131 @@ def elaborateApplyDir(
                     tnode: TmMatch(
                         awaitCall,
                         [CoreArm { caPat: PatTuple([PatVar(valNm, sp), PatVar(trNm, sp), PatVar(clNm, sp)]), caGuard: None, caBody: armBody }]
+                    ),
+                }
+            } else if (callee.vname == "__concTaskAwaitCancel" && typeNeedsDrop(dc, resTy)) {
+                // Cancellable async ownership handoff + atomic one-shot claim (PR #222 `awaitCancel` + R5 P1-6):
+                // `__concTaskAwaitCancel` on `Task (elemTy, __SdrOwnTree, AtomicInt)` returns `(Bool, (elemTy, __SdrOwnTree, AtomicInt))`.
+                // When `ok == true`: atomically CAS `claim` 0 -> 1 if owned, then transfer `Pair(OwnNone, Pair(tr, OwnNone))`
+                // into `effRetTgt` for `(Bool, elemTy)`. When `ok == false` (cancelled): clear `effRetTgt` without touching `claim`/`tr`.
+                ensureOwnTreeRuntime(dc, sp);
+                let effRetTgt = match initTarget {
+                    OtSelf -> parentSelfTarget,
+                    _ -> initTarget,
+                };
+                let elemTy = match resTy {
+                    TyTuple(Cons(_, Cons(et, Nil))) -> et,
+                    _ -> TyVoid,
+                };
+                let trTy = ownTreeTy();
+                let atomTy = TyCon("AtomicInt");
+                let packedElemTy = TyTuple([elemTy, trTy, atomTy]);
+                let rawRetTy = TyTuple([TyCon("Bool"), packedElemTy]);
+                let (arg0Elab, arg1Elab) = match args {
+                    Cons(a0, Cons(a1, _)) -> (
+                        elaborateTerm(dc, a0, MvBorrow, owned, ownedNames, liveAfter, OtNone, OtNone, inGlueFn),
+                        elaborateTerm(dc, a1, MvBorrow, owned, ownedNames, liveAfter, OtNone, OtNone, inGlueFn)
+                    ),
+                    _ -> (
+                        TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+                        TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
+                    ),
+                };
+                let awaitCancelCall = TaggedTerm {
+                    tspan: sp,
+                    tscm: ScmMono(rawRetTy),
+                    tnode: TmApplyDir(
+                        VarDecl {
+                            vname: callee.vname,
+                            vscm: ScmMono(TyArr(TyVoid, [schemeBody(arg0Elab.tscm), schemeBody(arg1Elab.tscm)], rawRetTy)),
+                        },
+                        [arg0Elab, arg1Elab]
+                    ),
+                };
+                let okNm = ".awc_ok_" + intToStr(dcFreshId(dc));
+                let valNm = ".awc_val_" + intToStr(dcFreshId(dc));
+                let trNm = ".awc_tr_" + intToStr(dcFreshId(dc));
+                let clNm = ".awc_cl_" + intToStr(dcFreshId(dc));
+                let tcNm = ".awc_tc_" + intToStr(dcFreshId(dc));
+                let outPairNm = ".awc_pair_" + intToStr(dcFreshId(dc));
+                let outPairVal = TaggedTerm {
+                    tspan: sp,
+                    tscm: ScmMono(resTy),
+                    tnode: TmTuple([
+                        TaggedTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmVar(okNm) },
+                        TaggedTerm { tspan: sp, tscm: ScmMono(elemTy), tnode: TmVar(valNm) },
+                    ]),
+                };
+                let claimGuard = TaggedTerm {
+                    tspan: sp,
+                    tscm: ScmMono(TyVoid),
+                    tnode: TmIf(
+                        mkOwnTreeHasAnyCall(dc, sp, TaggedTerm { tspan: sp, tscm: ScmMono(trTy), tnode: TmVar(trNm) }),
+                        TaggedTerm {
+                            tspan: sp,
+                            tscm: ScmMono(TyVoid),
+                            tnode: TmIf(
+                                mkAtomicCasZeroOne(sp, clNm),
+                                TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+                                mkDropPanicTerm(sp, "Drop error: cannot await a Task whose owned Drop result was already consumed")
+                            ),
+                        },
+                        TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
+                    ),
+                };
+                let okTreeExpr = mkOwnTreePair(sp, mkOwnTreeNone(sp), mkOwnTreePair(sp, TaggedTerm { tspan: sp, tscm: ScmMono(trTy), tnode: TmVar(trNm) }, mkOwnTreeNone(sp)));
+                let okAfterUnpack = match effRetTgt {
+                    OtNone ->
+                        if (!moveKindIsMove(mk)) {
+                            emitDropForOwnState(dc, sp, outPairNm, resTy, OwnTree(tcNm))
+                        } else TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+                    _ -> emitTransferTreeCellToTarget(dc, sp, Some((outPairNm, resTy)), tcNm, effRetTgt),
+                };
+                let okBranch = prependVoidTm(
+                    sp,
+                    claimGuard,
+                    TaggedTerm {
+                        tspan: sp,
+                        tscm: ScmMono(resTy),
+                        tnode: TmLet(
+                            VarDecl { vname: tcNm, vscm: ScmMono(cellOwnTreeTy()) },
+                            mkOwnTreeCellNew(sp, okTreeExpr),
+                            prependVoidTm(sp, okAfterUnpack, TaggedTerm { tspan: sp, tscm: ScmMono(resTy), tnode: TmVar(outPairNm) })
+                        ),
+                    }
+                );
+                let cancelClear = match effRetTgt {
+                    OtNone -> TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+                    _ -> emitSetTargetBool(sp, effRetTgt, false),
+                };
+                let cancelBranch = prependVoidTm(sp, cancelClear, TaggedTerm { tspan: sp, tscm: ScmMono(resTy), tnode: TmVar(outPairNm) });
+                let armBody = TaggedTerm {
+                    tspan: sp,
+                    tscm: ScmMono(resTy),
+                    tnode: TmLet(
+                        VarDecl { vname: outPairNm, vscm: ScmMono(resTy) },
+                        outPairVal,
+                        TaggedTerm {
+                            tspan: sp,
+                            tscm: ScmMono(resTy),
+                            tnode: TmIf(
+                                TaggedTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmVar(okNm) },
+                                okBranch,
+                                cancelBranch
+                            ),
+                        }
+                    ),
+                };
+                TaggedTerm {
+                    tspan: sp,
+                    tscm: ScmMono(resTy),
+                    tnode: TmMatch(
+                        awaitCancelCall,
+                        [CoreArm {
+                            caPat: PatTuple([PatVar(okNm, sp), PatTuple([PatVar(valNm, sp), PatVar(trNm, sp), PatVar(clNm, sp)])]),
+                            caGuard: None,
+                            caBody: armBody,
+                        }]
                     ),
                 }
             } else {
