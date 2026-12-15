@@ -14,6 +14,7 @@ use ast.{
     Span,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     isModeVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen,
+    isOpaqueCapName, opaqueCapExtraConcepts, mkOpaqueCapType,
     hasAnyTypeVar, materializeFreshVarsInType, materializeFreshVarsInConstraints,
     extractLabelTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, assocLookup, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType, typesEqual,
     ConstraintSpec, FunDep,
@@ -2553,7 +2554,7 @@ def bindFreshVarWithOrigin(
 
 def isValidCapType(ty: Type): Bool = match ty {
     TyVoid -> true,
-    TyCon(n) -> n == "$Cap" || n == "$PureCap" || n == "$Error",
+    TyCon(n) -> isOpaqueCapName(n) || n == "$PureCap" || n == "$Error",
     TyVar(_) -> true,
     TyFresh(_) -> true,
     _ -> false,
@@ -2788,7 +2789,7 @@ pub def overlapZonkList(sub: Map String Type, ts: List Type): List Type =
 // ============================================================================
 
 def isModeTypeArg(ty: Type): Bool = match ty {
-    TyCon(n) -> n == "$Cap" || n == "$PureCap",
+    TyCon(n) -> isOpaqueCapName(n) || n == "$PureCap",
     TyVar(v) -> isModeVarName(v),
     TyFresh(slot) -> freshSlotIsMode(slot),
     _ -> false,
@@ -2840,18 +2841,130 @@ def unsealBuiltinInt(ty: Type): Type = match ty {
 }
 
 pub def extractArrowCapConceptNames(m: Type): Option (List String) = match m {
-    TyCon(cn) if (cn != "$Cap" && cn != "$PureCap") -> Some([cn]),
+    TyCon(cn) if (!isOpaqueCapName(cn) && cn != "$PureCap") -> Some([cn]),
     TyTuple(cs) -> {
         let namesRev = cell Nil;
         let ok = cell true;
         forEach(cs, c -> match c {
-            TyCon(cn) if (cn != "$Cap" && cn != "$PureCap") -> namesRev <- Cons(cn, @namesRev),
+            TyCon(cn) if (!isOpaqueCapName(cn) && cn != "$PureCap") -> namesRev <- Cons(cn, @namesRev),
             _ -> ok <- false,
         });
         if (@ok) Some(listRev(@namesRev)) else None
     },
     _ -> None,
 }
+
+pub def isMutableContainerHead(name: String): Bool =
+    name == "Cell" || name == "MutArray" || name == "MVar" || name == "Chan" || name == "Actor"
+
+def unrollTyCompHeadArgs(ty: Type, acc: List Type): (Type, List Type) = match ty {
+    TyComp(b, a) -> unrollTyCompHeadArgs(b, Cons(a, acc)),
+    _ -> (ty, acc),
+}
+
+def typeReachesMutableContainerRec(ctx: InferCtx, ty: Type, visited: Map String Bool): Bool = match ty {
+    TyCon(name) ->
+        if (isMutableContainerHead(name)) true
+        else adtHasMutableContainerRec(ctx, name, visited),
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyCompHeadArgs(ty, Nil);
+        let headMut = match head {
+            TyCon(name) -> isMutableContainerHead(name) || adtHasMutableContainerRec(ctx, name, visited),
+            _ -> typeReachesMutableContainerRec(ctx, head, visited),
+        };
+        headMut || any(args, a -> typeReachesMutableContainerRec(ctx, a, visited))
+    },
+    TyTuple(es) -> any(es, e -> typeReachesMutableContainerRec(ctx, e, visited)),
+    _ -> false,
+}
+
+def adtHasMutableContainerRec(ctx: InferCtx, adtName: String, visited: Map String Bool): Bool =
+    if (mapContains(visited, adtName)) false
+    else match ctxGetAdt(ctx, adtName) {
+        Some(ainfo) -> {
+            mapInsert(visited, adtName, true);
+            any(ainfo.variants, (v: VariantInfo) ->
+                any(v.fieldTypes, ft -> typeReachesMutableContainerRec(ctx, ft, visited))
+            )
+        },
+        None -> false,
+    }
+
+def varOccursInType(vname: String, ty: Type): Bool = match ty {
+    TyVar(v) -> v == vname,
+    TyComp(b, a) -> varOccursInType(vname, b) || varOccursInType(vname, a),
+    TyTuple(es) -> any(es, e -> varOccursInType(vname, e)),
+    TyArr(m, ps, r) -> varOccursInType(vname, m) || any(ps, p -> varOccursInType(vname, p)) || varOccursInType(vname, r),
+    _ -> false,
+}
+
+def varReachesMutableInTypeRec(ctx: InferCtx, vname: String, ty: Type, inMut: Bool, visited: Map String Bool): Bool =
+    if (inMut) varOccursInType(vname, ty)
+    else match ty {
+        TyComp(_, _) -> {
+            let (head, args) = unrollTyCompHeadArgs(ty, Nil);
+            match head {
+                TyCon(name) ->
+                    if (isMutableContainerHead(name)) any(args, a -> varOccursInType(vname, a))
+                    else match ctxGetAdt(ctx, name) {
+                        Some(ainfo) -> {
+                            let hit = cell false;
+                            let idx = cell 0;
+                            forEach(args, ta -> {
+                                let curIdx = @idx;
+                                idx <- curIdx + 1;
+                                if (!@hit && varOccursInType(vname, ta)) {
+                                    if (adtParamReachesMutableRec(ctx, name, ainfo, curIdx, visited)) {
+                                        hit <- true
+                                    } else if (varReachesMutableInTypeRec(ctx, vname, ta, false, visited)) {
+                                        hit <- true
+                                    }
+                                }
+                            });
+                            @hit
+                        },
+                        None -> any(args, a -> varReachesMutableInTypeRec(ctx, vname, a, false, visited)),
+                    },
+                _ -> varReachesMutableInTypeRec(ctx, vname, head, false, visited)
+                    || any(args, a -> varReachesMutableInTypeRec(ctx, vname, a, false, visited)),
+            }
+        },
+        TyTuple(es) -> any(es, e -> varReachesMutableInTypeRec(ctx, vname, e, false, visited)),
+        _ -> false,
+    }
+
+def listNthStrOpt(xs: List String, idx: Int): Option String = match xs {
+    Nil -> None,
+    Cons(h, t) -> if (idx == 0) Some(h) else listNthStrOpt(t, idx - 1),
+}
+
+def adtParamReachesMutableRec(ctx: InferCtx, adtName: String, ainfo: AdtInfo, paramIdx: Int, visited: Map String Bool): Bool = {
+    let key = adtName + "#" + intToStr(paramIdx);
+    if (mapContains(visited, key)) false
+    else match listNthStrOpt(ainfo.typeParams, paramIdx) {
+        Some(pname) -> {
+            mapInsert(visited, key, true);
+            any(ainfo.variants, (v: VariantInfo) ->
+                any(v.fieldTypes, ft -> varReachesMutableInTypeRec(ctx, pname, ft, false, visited))
+            )
+        },
+        None -> false,
+    }
+}
+
+pub def isTypeArgMutablePos(ctx: InferCtx, headName: String, argIdx: Int): Bool =
+    if (isMutableContainerHead(headName)) true
+    else match ctxGetAdt(ctx, headName) {
+        Some(ainfo) -> {
+            let effIdx =
+                if (ctxIsModeAdt(ctx, headName)) {
+                    if (argIdx == 0) -1 else argIdx - 1
+                } else argIdx;
+            if (effIdx < 0) adtHasMutableContainerRec(ctx, headName, mapNew())
+            else adtParamReachesMutableRec(ctx, headName, ainfo, effIdx, mapNew())
+        },
+        None -> false,
+    }
 
 def validateArrowCapConcept(ctx: InferCtx, cn: String, sp: Span): Result Void String =
     match ctxGetConceptSpec(ctx, cn) {
@@ -2868,6 +2981,7 @@ def expandTypeWithCapRec(
     sp: Span,
     fixedModeOpt: Option Type,
     isPos: Bool,
+    isInv: Bool,
     posCsOut: Option (Cell (List ConstraintSpec)),
     negCsOut: Option (Cell (List ConstraintSpec))
 ): Result Type String = match ty {
@@ -2894,7 +3008,7 @@ def expandTypeWithCapRec(
             Some((params, target)) ->
                 if (listLen(params) != 0) Err(typeErr(sp, "Type alias '" + prettySymbolName(name) + "' expects arguments"))
                 else if (listContainsStr(visiting, name)) Err(typeErr(sp, "Cyclic type alias involving '" + prettySymbolName(name) + "'"))
-                else expandTypeWithCapRec(ctx, target, Cons(name, visiting), sp, fixedModeOpt, isPos, posCsOut, negCsOut),
+                else expandTypeWithCapRec(ctx, target, Cons(name, visiting), sp, fixedModeOpt, isPos, isInv, posCsOut, negCsOut),
         }
     },
     TyArr(m, ps, r) -> {
@@ -2904,37 +3018,58 @@ def expandTypeWithCapRec(
                 Some(cnames) -> {
                     tryForEach(cnames, cn -> validateArrowCapConcept(ctx, cn, sp))?;
                     let capVar = pickExpandedMode(ctx, fixedModeOpt);
-                    let targetCellOpt = if (isPos) posCsOut else negCsOut;
-                    forEach(cnames, cn -> match targetCellOpt {
-                        Some(csCell) -> csCell <- Cons(ConstraintSpec { conceptName: cn, typeArgs: [capVar] }, @csCell),
-                        None -> ctx.wanted <- Cons(mkWanted(cn, [capVar], sp), @ctx.wanted),
-                    });
+                    if (isInv) {
+                        forEach(cnames, cn -> {
+                            match posCsOut {
+                                Some(csCell) -> csCell <- Cons(ConstraintSpec { conceptName: cn, typeArgs: [capVar] }, @csCell),
+                                None -> ctx.wanted <- Cons(mkWanted(cn, [capVar], sp), @ctx.wanted),
+                            };
+                            match negCsOut {
+                                Some(csCell) -> csCell <- Cons(ConstraintSpec { conceptName: cn, typeArgs: [capVar] }, @csCell),
+                                None -> (),
+                            }
+                        })
+                    } else {
+                        let targetCellOpt = if (isPos) posCsOut else negCsOut;
+                        forEach(cnames, cn -> match targetCellOpt {
+                            Some(csCell) -> csCell <- Cons(ConstraintSpec { conceptName: cn, typeArgs: [capVar] }, @csCell),
+                            None -> ctx.wanted <- Cons(mkWanted(cn, [capVar], sp), @ctx.wanted),
+                        })
+                    };
                     capVar
                 },
-                None -> expandTypeWithCapRec(ctx, m, visiting, sp, fixedModeOpt, isPos, posCsOut, negCsOut)?,
+                None -> expandTypeWithCapRec(ctx, m, visiting, sp, fixedModeOpt, isPos, isInv, posCsOut, negCsOut)?,
             },
         };
-        let eps = expandTypeListWithCapRec(ctx, ps, visiting, sp, fixedModeOpt, !isPos, posCsOut, negCsOut)?;
-        let er = expandTypeWithCapRec(ctx, r, visiting, sp, fixedModeOpt, isPos, posCsOut, negCsOut)?;
+        let eps = expandTypeListWithCapRec(ctx, ps, visiting, sp, fixedModeOpt, !isPos, isInv, posCsOut, negCsOut)?;
+        let er = expandTypeWithCapRec(ctx, r, visiting, sp, fixedModeOpt, isPos, isInv, posCsOut, negCsOut)?;
         Ok(TyArr(em, eps, er))
     },
-    TyTuple(es) -> Ok(TyTuple(expandTypeListWithCapRec(ctx, es, visiting, sp, fixedModeOpt, isPos, posCsOut, negCsOut)?)),
+    TyTuple(es) -> Ok(TyTuple(expandTypeListWithCapRec(ctx, es, visiting, sp, fixedModeOpt, isPos, isInv, posCsOut, negCsOut)?)),
     TyComp(_, _) -> {
-        let args = cell Nil;
-        let curr = cell ty;
-        let unwrapping = cell true;
-        while (@unwrapping) {
-            match @curr {
-                TyComp(base, arg) -> {
-                    let ea = expandTypeWithCapRec(ctx, arg, visiting, sp, fixedModeOpt, isPos, posCsOut, negCsOut)?;
-                    args <- Cons(ea, @args);
-                    curr <- base
-                },
-                _ -> unwrapping <- false,
-            }
+        let (head, rawArgs) = unrollTyCompHeadArgs(ty, Nil);
+        let headNameOpt = match head { TyCon(nm) -> Some(nm), _ -> None };
+        let isHeadAlias = match headNameOpt {
+            Some(nm) -> match ctxGetAlias(ctx, nm) { Some(_) -> true, None -> false },
+            None -> false,
         };
-        let head = @curr;
-        let argList = @args;
+        let argsRev: Cell (List Type) = cell Nil;
+        let argIdx = cell 0;
+        tryForEach(rawArgs, arg -> {
+            let curIdx = @argIdx;
+            argIdx <- curIdx + 1;
+            let argInv =
+                if (isInv) true
+                else if (isHeadAlias) false
+                else match headNameOpt {
+                    Some(nm) -> isTypeArgMutablePos(ctx, nm, curIdx),
+                    None -> false,
+                };
+            let ea = expandTypeWithCapRec(ctx, arg, visiting, sp, fixedModeOpt, isPos, argInv, posCsOut, negCsOut)?;
+            argsRev <- Cons(ea, @argsRev);
+            Ok(())
+        })?;
+        let argList = listRev(@argsRev);
         match head {
             TyCon(name) -> match ctxGetAlias(ctx, name) {
                 Some((params, target)) ->
@@ -2945,7 +3080,7 @@ def expandTypeWithCapRec(
                     } else {
                         let sub = buildPairMap(params, argList);
                         let applied = applyExplicitSubst(target, sub);
-                        expandTypeWithCapRec(ctx, applied, Cons(name, visiting), sp, fixedModeOpt, isPos, posCsOut, negCsOut)
+                        expandTypeWithCapRec(ctx, applied, Cons(name, visiting), sp, fixedModeOpt, isPos, isInv, posCsOut, negCsOut)
                     },
                 None ->
                     if (ctxIsModeAdt(ctx, name)) {
@@ -2977,12 +3112,12 @@ def expandTypeWithCapRec(
                             Ok(comp)
                         }
                     } else {
-                        let eh = expandTypeWithCapRec(ctx, head, visiting, sp, fixedModeOpt, isPos, posCsOut, negCsOut)?;
+                        let eh = expandTypeWithCapRec(ctx, head, visiting, sp, fixedModeOpt, isPos, isInv, posCsOut, negCsOut)?;
                         Ok(composeTypes(Cons(eh, argList)))
                     },
             },
             _ -> {
-                let eh = expandTypeWithCapRec(ctx, head, visiting, sp, fixedModeOpt, isPos, posCsOut, negCsOut)?;
+                let eh = expandTypeWithCapRec(ctx, head, visiting, sp, fixedModeOpt, isPos, isInv, posCsOut, negCsOut)?;
                 Ok(composeTypes(Cons(eh, argList)))
             },
         }
@@ -2996,19 +3131,20 @@ def expandTypeListWithCapRec(
     sp: Span,
     fixedModeOpt: Option Type,
     isPos: Bool,
+    isInv: Bool,
     posCsOut: Option (Cell (List ConstraintSpec)),
     negCsOut: Option (Cell (List ConstraintSpec))
 ): Result (List Type) String = match ts {
     Nil -> Ok(Nil),
     Cons(h, t) -> {
-        let eh = expandTypeWithCapRec(ctx, h, visiting, sp, fixedModeOpt, isPos, posCsOut, negCsOut)?;
-        let et = expandTypeListWithCapRec(ctx, t, visiting, sp, fixedModeOpt, isPos, posCsOut, negCsOut)?;
+        let eh = expandTypeWithCapRec(ctx, h, visiting, sp, fixedModeOpt, isPos, isInv, posCsOut, negCsOut)?;
+        let et = expandTypeListWithCapRec(ctx, t, visiting, sp, fixedModeOpt, isPos, isInv, posCsOut, negCsOut)?;
         Ok(Cons(eh, et))
     },
 }
 
 pub def expandTypeWithMode(ctx: InferCtx, ty: Type, visiting: List String, sp: Span, fixedModeOpt: Option Type): Result Type String = {
-    let res = expandTypeWithCapRec(ctx, ty, visiting, sp, fixedModeOpt, true, None, None)?;
+    let res = expandTypeWithCapRec(ctx, ty, visiting, sp, fixedModeOpt, true, false, None, None)?;
     match visiting {
         Nil -> Ok(unsealBuiltinInt(res)),
         _ -> Ok(res),
@@ -3024,7 +3160,7 @@ pub def expandTypeWithModeCollectCaps(
 ): Result (Type, List ConstraintSpec, List ConstraintSpec) String = {
     let posRev = cell Nil;
     let negRev = cell Nil;
-    let res = expandTypeWithCapRec(ctx, ty, visiting, sp, fixedModeOpt, true, Some(posRev), Some(negRev))?;
+    let res = expandTypeWithCapRec(ctx, ty, visiting, sp, fixedModeOpt, true, false, Some(posRev), Some(negRev))?;
     let finalTy = match visiting {
         Nil -> unsealBuiltinInt(res),
         _ -> res,
@@ -3033,7 +3169,7 @@ pub def expandTypeWithModeCollectCaps(
 }
 
 pub def expandTypeListInner(ctx: InferCtx, ts: List Type, visiting: List String, sp: Span): Result (List Type) String = {
-    let res = expandTypeListWithCapRec(ctx, ts, visiting, sp, None, true, None, None)?;
+    let res = expandTypeListWithCapRec(ctx, ts, visiting, sp, None, true, false, None, None)?;
     match visiting {
         Nil -> Ok(listMap(res, unsealBuiltinInt)),
         _ -> Ok(res),
@@ -3105,8 +3241,159 @@ pub def quantifyModeVarsInScheme(scm: Scheme): Scheme = match scm {
     },
 }
 
+def modeVarNameOpt(ty: Type): Option String = match ty {
+    TyVar(v) if (isModeVarName(v)) -> Some(v),
+    TyFresh(slot) if (freshSlotIsMode(slot)) -> Some(freshSlotName(slot)),
+    _ -> None,
+}
+
+def collectMutableContainerModeVarsRec(ctx: InferCtx, ty: Type, inMut: Bool, out: Cell (List String)): Void = match ty {
+    TyVar(v) ->
+        if (inMut && isModeVarName(v)) {
+            out <- addUniqueStr(@out, v)
+        },
+    TyFresh(slot) ->
+        if (inMut && freshSlotIsMode(slot)) {
+            out <- addUniqueStr(@out, freshSlotName(slot))
+        },
+    TyArr(m, ps, r) -> {
+        collectMutableContainerModeVarsRec(ctx, m, inMut, out);
+        forEach(ps, p -> collectMutableContainerModeVarsRec(ctx, p, inMut, out));
+        collectMutableContainerModeVarsRec(ctx, r, inMut, out)
+    },
+    TyTuple(es) -> forEach(es, e -> collectMutableContainerModeVarsRec(ctx, e, inMut, out)),
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyCompHeadArgs(ty, Nil);
+        let headNameOpt = match head { TyCon(nm) -> Some(nm), _ -> None };
+        let idx = cell 0;
+        forEach(args, arg -> {
+            let curIdx = @idx;
+            idx <- curIdx + 1;
+            let argMut =
+                if (inMut) true
+                else match headNameOpt {
+                    Some(nm) -> isTypeArgMutablePos(ctx, nm, curIdx),
+                    None -> false,
+                };
+            collectMutableContainerModeVarsRec(ctx, arg, argMut, out)
+        });
+        collectMutableContainerModeVarsRec(ctx, head, inMut, out)
+    },
+    _ -> (),
+}
+
+pub def collectMutableContainerModeVars(ctx: InferCtx, ty: Type): List String = {
+    let out: Cell (List String) = cell Nil;
+    collectMutableContainerModeVarsRec(ctx, ty, false, out);
+    @out
+}
+
+pub def sealMutableModesInScheme(
+    ctx: InferCtx,
+    scm: Scheme,
+    retCaps: List ConstraintSpec
+): (Scheme, List ConstraintSpec) = {
+    let body = schemeBody(scm);
+    let mutModes = collectMutableContainerModeVars(ctx, body);
+    match mutModes {
+        Nil -> (scm, retCaps),
+        _ -> {
+            let conceptsByMode: Map String (List String) = mapNew();
+            let addConcept = (c: ConstraintSpec) -> match c.typeArgs {
+                Cons(ta, Nil) -> match modeVarNameOpt(ta) {
+                    Some(mv) if (listContainsStr(mutModes, mv)) ->
+                        match ctxGetConceptSpec(ctx, c.conceptName) {
+                            Some(ci) if (ci.csiIsAuto) -> {
+                                let prev = match mapGet(conceptsByMode, mv) { Some(xs) -> xs, None -> Nil };
+                                mapInsert(conceptsByMode, mv, addUniqueStr(prev, c.conceptName))
+                            },
+                            _ -> (),
+                        },
+                    _ -> (),
+                },
+                _ -> (),
+            };
+            forEach(schemeConstraints(scm), addConcept);
+            forEach(retCaps, addConcept);
+            let sealSub: Map String Type = mapNew();
+            forEach(mutModes, mv -> {
+                let cs = match mapGet(conceptsByMode, mv) { Some(xs) -> xs, None -> Nil };
+                mapInsert(sealSub, mv, mkOpaqueCapType(cs))
+            });
+            let isSealedModeConstraint = (c: ConstraintSpec) -> match c.typeArgs {
+                Cons(ta, Nil) -> match modeVarNameOpt(ta) {
+                    Some(mv) -> listContainsStr(mutModes, mv),
+                    None -> false,
+                },
+                _ -> false,
+            };
+            let newBody = applyExplicitSubst(body, sealSub);
+            let oldVs = schemeTypeParams(scm);
+            let newVsRev: Cell (List String) = cell Nil;
+            forEach(oldVs, v -> if (!listContainsStr(mutModes, v)) { newVsRev <- Cons(v, @newVsRev) });
+            let newVs = listRev(@newVsRev);
+            let newCsRev: Cell (List ConstraintSpec) = cell Nil;
+            forEach(schemeConstraints(scm), (c: ConstraintSpec) ->
+                if (!isSealedModeConstraint(c)) {
+                    newCsRev <- Cons(ConstraintSpec {
+                        conceptName: c.conceptName,
+                        typeArgs: listMap(c.typeArgs, a -> applyExplicitSubst(a, sealSub)),
+                    }, @newCsRev)
+                }
+            );
+            let newCs = listRev(@newCsRev);
+            let newRetRev: Cell (List ConstraintSpec) = cell Nil;
+            forEach(retCaps, (c: ConstraintSpec) ->
+                if (!isSealedModeConstraint(c)) {
+                    newRetRev <- Cons(ConstraintSpec {
+                        conceptName: c.conceptName,
+                        typeArgs: listMap(c.typeArgs, a -> applyExplicitSubst(a, sealSub)),
+                    }, @newRetRev)
+                }
+            );
+            let newScm = match (newVs, newCs) {
+                (Nil, Nil) -> ScmMono(newBody),
+                (_, Nil) -> ScmPoly(newVs, newBody),
+                (_, cs) -> ScmPolyConstrained(newVs, cs, newBody),
+            };
+            (newScm, listRev(@newRetRev))
+        },
+    }
+}
+
 pub def expandPolySchemeWithRetCaps(ctx: InferCtx, scm: Scheme, sp: Span): Result (Scheme, List ConstraintSpec) String = {
-    let (escm, posCs) = expandSchemeWithRetCaps(ctx, scm, sp)?;
+    let (escm0, posCs) = expandSchemeWithRetCaps(ctx, scm, sp)?;
+    let mutModes = collectMutableContainerModeVars(ctx, schemeBody(escm0));
+    let escm = match (mutModes, posCs) {
+        (Cons(_, _), Cons(_, _)) -> {
+            let extraNegRev: Cell (List ConstraintSpec) = cell Nil;
+            forEach(posCs, (c: ConstraintSpec) -> match c.typeArgs {
+                Cons(ta, Nil) -> match modeVarNameOpt(ta) {
+                    Some(mv) if (listContainsStr(mutModes, mv)) -> {
+                        let already = any(schemeConstraints(escm0), (ec: ConstraintSpec) ->
+                            ec.conceptName == c.conceptName && match ec.typeArgs {
+                                Cons(eta, Nil) -> typesEqual(eta, ta),
+                                _ -> false,
+                            }
+                        );
+                        if (!already) { extraNegRev <- Cons(c, @extraNegRev) }
+                    },
+                    _ -> (),
+                },
+                _ -> (),
+            });
+            match listRev(@extraNegRev) {
+                Nil -> escm0,
+                extraNeg -> match escm0 {
+                    ScmMono(t) -> ScmPolyConstrained(Nil, extraNeg, t),
+                    ScmPoly(vs, t) -> ScmPolyConstrained(vs, extraNeg, t),
+                    ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(vs, listAppend(cs, extraNeg), t),
+                    ScmSlot -> ScmSlot,
+                },
+            }
+        },
+        _ -> escm0,
+    };
     let qScm = quantifyModeVarsInScheme(escm);
     let qVs = schemeTypeParams(qScm);
     let matPosCs = materializeFreshVarsInConstraints(qVs, posCs);
@@ -3475,7 +3762,8 @@ def checkTypeListKindStar(ctx: InferCtx, ts: List Type, tvKinds: Map String Kind
 pub def inferTypeKind(ctx: InferCtx, ty: Type, tvKinds: Map String Kind, sp: Span): Result Kind String = match ty {
     TyVoid -> Ok(KStar),
     TyCon(name) -> {
-        if ((name == "UInt16" || name == "CArray") && !ctxIsFreestanding(ctx) && !ctxContainsAdt(ctx, name)) {
+        if (isOpaqueCapName(name)) Ok(KCap)
+        else if ((name == "UInt16" || name == "CArray") && !ctxIsFreestanding(ctx) && !ctxContainsAdt(ctx, name)) {
             Err(typeErr(sp, "Type '" + name + "' is only available in '--freestanding' mode"))
         } else match ctxGetTyConKind(ctx, name) {
             Some(k) -> Ok(k),

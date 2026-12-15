@@ -1542,4 +1542,489 @@ run_sdri_parity_case "top_block_closure" \
     'use std.conc.{spawn, await}\nuse lib.cellFn\ndef main(): Void = { let _ = await(spawn(cellFn)); () }' \
     "Cell Int"
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2 & R3 regressions)"
+# ============================================================================
+# 12. Astra R4 regression suite (forward-declaration cap/mode propagation +
+#     mutable-container capability sealing & invariance)
+# ============================================================================
+
+assert_check_ok_jobs() {
+    local name="$1"
+    local file="$2"
+    local jobs="$3"
+    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache "$file" >/dev/null 2>&1; then
+        echo "FAIL [$name (SIDRA_JOBS=$jobs)]: expected check to succeed for $file" >&2
+        SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache "$file" >&2 || true
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+}
+
+# 12.1 Forward-declared callbacks / helpers / instance chains (SIDRA_JOBS=1/4 + native build)
+cat > "$TMP_DIR/r4_earlier.sdr" << 'EOF'
+def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }
+def cb(x: Bool): Int = readG(x)
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+EOF
+assert_check_err_jobs "r4_earlier" "$TMP_DIR/r4_earlier.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_earlier" "$TMP_DIR/r4_earlier.sdr" "Cell Int" 4
+assert_build_err_jobs "r4_earlier" "$TMP_DIR/r4_earlier.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r4_before.sdr" << 'EOF'
+def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }
+def cb(x) = readG(x)
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+EOF
+assert_check_err_jobs "r4_before" "$TMP_DIR/r4_before.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_before" "$TMP_DIR/r4_before.sdr" "Cell Int" 4
+assert_build_err_jobs "r4_before" "$TMP_DIR/r4_before.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r4_cbearly.sdr" << 'EOF'
+def cb(x: Bool): Int = via(x)
+def via(x: Bool): Int = second(x)
+def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+concept Second a { def second(x: a): Int }
+instance Second Bool { def second(x: Bool): Int = readG(x) }
+EOF
+assert_check_err_jobs "r4_cbearly" "$TMP_DIR/r4_cbearly.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_cbearly" "$TMP_DIR/r4_cbearly.sdr" "Cell Int" 4
+assert_build_err_jobs "r4_cbearly" "$TMP_DIR/r4_cbearly.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r4_cbmid.sdr" << 'EOF'
+def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }
+def cb(x: Bool): Int = via(x)
+def via(x: Bool): Int = second(x)
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+concept Second a { def second(x: a): Int }
+instance Second Bool { def second(x: Bool): Int = readG(x) }
+EOF
+assert_check_err_jobs "r4_cbmid" "$TMP_DIR/r4_cbmid.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_cbmid" "$TMP_DIR/r4_cbmid.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_cb2late.sdr" << 'EOF'
+def cb(x: Bool): Int = via(x)
+def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }
+def via(x: Bool): Int = second(x)
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+concept Second a { def second(x: a): Int }
+instance Second Bool { def second(x: Bool): Int = readG(x) }
+EOF
+assert_check_err_jobs "r4_cb2late" "$TMP_DIR/r4_cb2late.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_cb2late" "$TMP_DIR/r4_cb2late.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_cb3early.sdr" << 'EOF'
+def cb(x: Bool): Int = via1(x)
+def via1(x: Bool): Int = via2(x)
+def via2(x: Bool): Int = second(x)
+def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+concept Second a { def second(x: a): Int }
+instance Second Bool { def second(x: Bool): Int = readG(x) }
+EOF
+assert_check_err_jobs "r4_cb3early" "$TMP_DIR/r4_cb3early.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_cb3early" "$TMP_DIR/r4_cb3early.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_mutviabadfront.sdr" << 'EOF'
+def a(n: Int): Int = if (n <= 0) second(true) else b(n - 1)
+def b(n: Int): Int = a(n)
+def main(): Void = { let _ = parTabulate(2, i -> b(1)); () }
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+concept Second a { def second(x: a): Int }
+instance Second Bool { def second(x: Bool): Int = readG(x) }
+EOF
+assert_check_err_jobs "r4_mutviabadfront" "$TMP_DIR/r4_mutviabadfront.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_mutviabadfront" "$TMP_DIR/r4_mutviabadfront.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_inst_calls_fwd_fn_via_second.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def main(): Void = { let _ = await(spawn(() -> second(true))); () }
+concept Second a { def second(x: a): Int }
+instance Second Bool { def second(x: Bool): Int = readG(x) }
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = fn() }
+def fn = { let c = cell 1; () -> @c }
+EOF
+assert_check_err_jobs "r4_inst_calls_fwd_fn_via_second" "$TMP_DIR/r4_inst_calls_fwd_fn_via_second.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_inst_calls_fwd_fn_via_second" "$TMP_DIR/r4_inst_calls_fwd_fn_via_second.sdr" "Cell Int" 4
+assert_build_err_jobs "r4_inst_calls_fwd_fn_via_second" "$TMP_DIR/r4_inst_calls_fwd_fn_via_second.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r4_unann_state_after_cb_after_main.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def main(): Void = { let _ = await(spawn(() -> cb())); () }
+def cb(): Int = @state
+def state = cell 1
+EOF
+assert_check_err_jobs "r4_unann_state_after_cb_after_main" "$TMP_DIR/r4_unann_state_after_cb_after_main.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_unann_state_after_cb_after_main" "$TMP_DIR/r4_unann_state_after_cb_after_main.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_fwdafterdir.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def main(): Void = { let _ = await(spawn(cellFn)); () }
+def cellFn: () -> Int = { let c = cell 1; () -> @c }
+EOF
+assert_check_err_jobs "r4_fwdafterdir" "$TMP_DIR/r4_fwdafterdir.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_fwdafterdir" "$TMP_DIR/r4_fwdafterdir.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_unannafterdir.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def main(): Void = { let _ = await(spawn(cellFn)); () }
+def cellFn = { let c = cell 1; () -> @c }
+EOF
+assert_check_err_jobs "r4_unannafterdir" "$TMP_DIR/r4_unannafterdir.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_unannafterdir" "$TMP_DIR/r4_unannafterdir.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_uncellasvallater.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def main(): Void = { let f = cellFn; let _ = await(spawn(f)); () }
+def cellFn = { let c = cell 1; () -> @c }
+EOF
+assert_check_err_jobs "r4_uncellasvallater" "$TMP_DIR/r4_uncellasvallater.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_uncellasvallater" "$TMP_DIR/r4_uncellasvallater.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_ancellasvallater.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def main(): Void = { let f = cellFn; let _ = await(spawn(f)); () }
+def cellFn: () -> Int = { let c = cell 1; () -> @c }
+EOF
+assert_check_err_jobs "r4_ancellasvallater" "$TMP_DIR/r4_ancellasvallater.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_ancellasvallater" "$TMP_DIR/r4_ancellasvallater.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_uncellparlater.sdr" << 'EOF'
+def main(): Void = { let _ = parTabulate(2, _ -> cellFn()); () }
+def cellFn = { let c = cell 1; () -> @c }
+EOF
+assert_check_err_jobs "r4_uncellparlater" "$TMP_DIR/r4_uncellparlater.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_uncellparlater" "$TMP_DIR/r4_uncellparlater.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_ancellparlater.sdr" << 'EOF'
+def main(): Void = { let _ = parTabulate(2, _ -> cellFn()); () }
+def cellFn: () -> Int = { let c = cell 1; () -> @c }
+EOF
+assert_check_err_jobs "r4_ancellparlater" "$TMP_DIR/r4_ancellparlater.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_ancellparlater" "$TMP_DIR/r4_ancellparlater.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_safespawnMF.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def main(): Void = { let _ = await(spawn(pureFn)); () }
+def pureFn = { let v = 1; () -> v }
+EOF
+assert_check_ok_jobs "r4_safespawnMF" "$TMP_DIR/r4_safespawnMF.sdr" 1
+assert_check_ok_jobs "r4_safespawnMF" "$TMP_DIR/r4_safespawnMF.sdr" 4
+
+cat > "$TMP_DIR/r4_self_rec_local_cell_spawn_ok.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def go(n: Int): Int = {
+    let c = cell n;
+    if (n <= 0) @c else go(n - 1)
+}
+def main(): Void = {
+    let r = await(spawn(() -> go(3)));
+    if (r != 0) panic("bad") else ()
+}
+EOF
+assert_check_ok_jobs "r4_self_rec_local_cell_spawn_ok" "$TMP_DIR/r4_self_rec_local_cell_spawn_ok.sdr" 1
+assert_check_ok_jobs "r4_self_rec_local_cell_spawn_ok" "$TMP_DIR/r4_self_rec_local_cell_spawn_ok.sdr" 4
+
+# 12.2 All 12 Asetter / Usetter forward-declaration permutations (NoScoped escape via setter)
+for kind in A U; do
+    for ord in SMF SFM MSF MFS FSM FMS; do
+        f="$TMP_DIR/r4_${kind}setter_${ord}.sdr"
+        {
+            echo 'use sys.ffi.{withStack, readI64Le}'
+            for ch in $(printf '%s\n' "$ord" | sed 's/./& /g'); do
+                case "$ch" in
+                    S)
+                        if [ "$kind" = "A" ]; then
+                            echo 'def setter(f: () -> Int): Void = { let c = cell f; () }'
+                        else
+                            echo 'def setter(f) = { let c = cell f; () }'
+                        fi
+                        ;;
+                    M)
+                        echo 'def main(): Void = { let _ = withStack(8, p -> fwd(p)); () }'
+                        ;;
+                    F)
+                        if [ "$kind" = "A" ]; then
+                            echo 'def fwd(p: ScopedPtr): Void = setter(() -> readI64Le(p, 0))'
+                        else
+                            echo 'def fwd(p) = setter(() -> readI64Le(p, 0))'
+                        fi
+                        ;;
+                esac
+            done
+        } > "$f"
+        assert_check_err_jobs "r4_${kind}setter_${ord}" "$f" "NoScoped" 1
+        assert_check_err_jobs "r4_${kind}setter_${ord}" "$f" "NoScoped" 4
+    done
+done
+
+# 12.3 Mutable-container capability sealing & invariance (Cell, Vec, ADT wrapper, type alias)
+cat > "$TMP_DIR/r4_slotwrite.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def slot = { let k = 1; cell (() -> k) }
+def main(): Void = {
+    let c = cell 1;
+    slot <- (() -> @c);
+    let _ = await(spawn(@slot));
+    ()
+}
+EOF
+assert_check_err_jobs "r4_slotwrite" "$TMP_DIR/r4_slotwrite.sdr" "Opaque closure" 1
+assert_check_err_jobs "r4_slotwrite" "$TMP_DIR/r4_slotwrite.sdr" "Opaque closure" 4
+assert_build_err_jobs "r4_slotwrite" "$TMP_DIR/r4_slotwrite.sdr" "Opaque closure" 1
+
+cat > "$TMP_DIR/r4_slotBwrite.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def slot: Cell (() -> Int) = cell (() -> 1)
+def main(): Void = {
+    let c = cell 1;
+    slot <- (() -> @c);
+    let _ = await(spawn(@slot));
+    ()
+}
+EOF
+assert_check_err_jobs "r4_slotBwrite" "$TMP_DIR/r4_slotBwrite.sdr" "Opaque closure" 1
+assert_check_err_jobs "r4_slotBwrite" "$TMP_DIR/r4_slotBwrite.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r4_slotAwrite.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def slot = cell (() -> 1)
+def main(): Void = {
+    let c = cell 1;
+    slot <- (() -> @c);
+    let _ = await(spawn(@slot));
+    ()
+}
+EOF
+assert_check_err_jobs "r4_slotAwrite" "$TMP_DIR/r4_slotAwrite.sdr" "Opaque closure" 1
+assert_check_err_jobs "r4_slotAwrite" "$TMP_DIR/r4_slotAwrite.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r4_send_slot_write_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def slot: Cell (() ->[Send] Int) = cell (() -> 1)
+def main(): Void = {
+    let c = cell 1;
+    slot <- (() -> @c);
+    let _ = await(spawn(@slot));
+    ()
+}
+EOF
+assert_check_err_jobs "r4_send_slot_write_bad" "$TMP_DIR/r4_send_slot_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_send_slot_write_bad" "$TMP_DIR/r4_send_slot_write_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_send_slot_spawn_ok.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def slot: Cell (() ->[Send] Int) = cell (() -> 1)
+def main(): Void = {
+    slot <- (() -> 42);
+    let r = await(spawn(@slot));
+    if (r != 42) panic("bad") else ()
+}
+EOF
+assert_check_ok_jobs "r4_send_slot_spawn_ok" "$TMP_DIR/r4_send_slot_spawn_ok.sdr" 1
+assert_check_ok_jobs "r4_send_slot_spawn_ok" "$TMP_DIR/r4_send_slot_spawn_ok.sdr" 4
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r4_send_slot_spawn_ok$EXE_EXT" "$TMP_DIR/r4_send_slot_spawn_ok.sdr"
+"$TMP_DIR/r4_send_slot_spawn_ok$EXE_EXT"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/r4_send_slot_pod_bad.sdr" << 'EOF'
+auto concept Pod a {}
+def slot: Cell (() ->[Send] Int) = cell (() -> 1)
+def (Pod a) => needPod(x: a): Int = 1
+def main(): Void = { let _ = needPod(@slot); () }
+EOF
+assert_check_err_jobs "r4_send_slot_pod_bad" "$TMP_DIR/r4_send_slot_pod_bad.sdr" "Opaque closure" 1
+
+cat > "$TMP_DIR/r4_holder_adt_slot_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Holder { slot: Cell (() -> Int) }
+def h = Holder { slot: cell (() -> 1) }
+def main(): Void = {
+    let c = cell 1;
+    h.slot <- (() -> @c);
+    let _ = await(spawn(@(h.slot)));
+    ()
+}
+EOF
+assert_check_err_jobs "r4_holder_adt_slot_bad" "$TMP_DIR/r4_holder_adt_slot_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r4_holder_adt_slot_bad" "$TMP_DIR/r4_holder_adt_slot_bad.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r4_holder_adt_slot_ann_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Holder { slot: Cell (() -> Int) }
+def h: Holder = Holder { slot: cell (() -> 1) }
+def main(): Void = {
+    let c = cell 1;
+    h.slot <- (() -> @c);
+    let _ = await(spawn(@(h.slot)));
+    ()
+}
+EOF
+assert_check_err_jobs "r4_holder_adt_slot_ann_bad" "$TMP_DIR/r4_holder_adt_slot_ann_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r4_holder_adt_slot_ann_bad" "$TMP_DIR/r4_holder_adt_slot_ann_bad.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r4_vec_slot_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+use std.vec.{Vec, vecNew, vecPush, vecGet}
+def hooks: Vec (() -> Int) = vecNew()
+def main(): Void = {
+    let c = cell 1;
+    vecPush(hooks, () -> @c);
+    let _ = match (vecGet(hooks, 0)) { Some(f) -> await(spawn(f)), None -> 0 };
+    ()
+}
+EOF
+assert_check_err_jobs "r4_vec_slot_bad" "$TMP_DIR/r4_vec_slot_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r4_vec_slot_bad" "$TMP_DIR/r4_vec_slot_bad.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r4_vec_send_slot_write_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+use std.vec.{Vec, vecNew, vecPush, vecGet}
+def hooks: Vec (() ->[Send] Int) = vecNew()
+def main(): Void = {
+    let c = cell 1;
+    vecPush(hooks, () -> @c);
+    let _ = match (vecGet(hooks, 0)) { Some(f) -> await(spawn(f)), None -> 0 };
+    ()
+}
+EOF
+assert_check_err_jobs "r4_vec_send_slot_write_bad" "$TMP_DIR/r4_vec_send_slot_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_vec_send_slot_write_bad" "$TMP_DIR/r4_vec_send_slot_write_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_vec_send_slot_spawn_ok.sdr" << 'EOF'
+use std.conc.{spawn, await}
+use std.vec.{Vec, vecNew, vecPush, vecGet}
+def hooks: Vec (() ->[Send] Int) = vecNew()
+def main(): Void = {
+    vecPush(hooks, () -> 7);
+    let r = match (vecGet(hooks, 0)) { Some(f) -> await(spawn(f)), None -> 0 };
+    if (r != 7) panic("bad") else ()
+}
+EOF
+assert_check_ok_jobs "r4_vec_send_slot_spawn_ok" "$TMP_DIR/r4_vec_send_slot_spawn_ok.sdr" 1
+assert_check_ok_jobs "r4_vec_send_slot_spawn_ok" "$TMP_DIR/r4_vec_send_slot_spawn_ok.sdr" 4
+
+cat > "$TMP_DIR/r4_fn_ret_send_slot_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def mkSlot(): Cell (() ->[Send] Int) = cell (() -> 1)
+def main(): Void = {
+    let s = mkSlot();
+    let c = cell 1;
+    s <- (() -> @c);
+    let _ = await(spawn(@s));
+    ()
+}
+EOF
+assert_check_err_jobs "r4_fn_ret_send_slot_bad" "$TMP_DIR/r4_fn_ret_send_slot_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_fn_ret_send_slot_bad" "$TMP_DIR/r4_fn_ret_send_slot_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_alias_fn_ret_send_slot_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+type MyCell a = Cell a
+def mkSlot(): MyCell (() ->[Send] Int) = cell (() -> 1)
+def main(): Void = {
+    let s = mkSlot();
+    let c = cell 1;
+    s <- (() -> @c);
+    let _ = await(spawn(@s));
+    ()
+}
+EOF
+assert_check_err_jobs "r4_alias_fn_ret_send_slot_bad" "$TMP_DIR/r4_alias_fn_ret_send_slot_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_alias_fn_ret_send_slot_bad" "$TMP_DIR/r4_alias_fn_ret_send_slot_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_fn_ret_send_slot_ok.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def mkSlot(): Cell (() ->[Send] Int) = cell (() -> 1)
+def main(): Void = {
+    let s = mkSlot();
+    s <- (() -> 9);
+    let r = await(spawn(@s));
+    if (r != 9) panic("bad") else ()
+}
+EOF
+assert_check_ok_jobs "r4_fn_ret_send_slot_ok" "$TMP_DIR/r4_fn_ret_send_slot_ok.sdr" 1
+assert_check_ok_jobs "r4_fn_ret_send_slot_ok" "$TMP_DIR/r4_fn_ret_send_slot_ok.sdr" 4
+
+cat > "$TMP_DIR/r4_asend0loc_ann.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def main(): Void = {
+    let slot: Cell (() -> Int) = cell (() -> 1);
+    let c = cell 1;
+    slot <- (() -> @c);
+    let _ = await(spawn(@slot));
+    ()
+}
+EOF
+assert_check_err_jobs "r4_asend0loc_ann" "$TMP_DIR/r4_asend0loc_ann.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_asend0loc_ann" "$TMP_DIR/r4_asend0loc_ann.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_asend0loc_send_ann.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def main(): Void = {
+    let slot: Cell (() ->[Send] Int) = cell (() -> 1);
+    let c = cell 1;
+    slot <- (() -> @c);
+    let _ = await(spawn(@slot));
+    ()
+}
+EOF
+assert_check_err_jobs "r4_asend0loc_send_ann" "$TMP_DIR/r4_asend0loc_send_ann.sdr" "Cell Int" 1
+assert_check_err_jobs "r4_asend0loc_send_ann" "$TMP_DIR/r4_asend0loc_send_ann.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r4_slot_scoped_top.sdr" << 'EOF'
+use sys.ffi.{withStack, readI64Le}
+def slot: Cell (() -> Int) = cell (() -> 1)
+def main(): Void = {
+    let _ = withStack(8, p -> { slot <- (() -> readI64Le(p, 0)); () });
+    ()
+}
+EOF
+assert_check_err_jobs "r4_slot_scoped_top" "$TMP_DIR/r4_slot_scoped_top.sdr" "NoScoped" 1
+assert_check_err_jobs "r4_slot_scoped_top" "$TMP_DIR/r4_slot_scoped_top.sdr" "NoScoped" 4
+
+cat > "$TMP_DIR/r4_slot_scoped_local.sdr" << 'EOF'
+use sys.ffi.{withStack, readI64Le}
+def main(): Void = {
+    let slot: Cell (() -> Int) = cell (() -> 1);
+    let _ = withStack(8, p -> { slot <- (() -> readI64Le(p, 0)); () });
+    ()
+}
+EOF
+assert_check_err_jobs "r4_slot_scoped_local" "$TMP_DIR/r4_slot_scoped_local.sdr" "NoScoped" 1
+assert_check_err_jobs "r4_slot_scoped_local" "$TMP_DIR/r4_slot_scoped_local.sdr" "NoScoped" 4
+
+# 12.4 Multi-module `.sdri` cold vs warm parity for forward callbacks & mutable slots
+run_sdri_parity_case "r4_fwd_cb_via_inst" \
+    'pub def cb(x: Bool): Int = via(x)\ndef via(x: Bool): Int = second(x)\ndef state: Cell Int = cell 1\nconcept ReadG a { def readG(x: a): Int }\ninstance ReadG Bool { def readG(x: Bool): Int = @state }\nconcept Second a { def second(x: a): Int }\ninstance Second Bool { def second(x: Bool): Int = readG(x) }' \
+    'use lib.cb\ndef main(): Void = { let _ = cb(true); () }' \
+    'use lib.cb\ndef main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }' \
+    "Cell Int"
+
+run_sdri_parity_case "r4_top_slot_cell" \
+    'pub def slot = { let k = 1; cell (() -> k) }' \
+    'use lib.slot\ndef main(): Void = { let c = cell 1; slot <- (() -> @c); let _ = (@slot)(); () }' \
+    'use std.conc.{spawn, await}\nuse lib.slot\ndef main(): Void = { let c = cell 1; slot <- (() -> @c); let _ = await(spawn(@slot)); () }' \
+    "Opaque closure"
+
+run_sdri_parity_case "r4_top_send_slot" \
+    'pub def slot: Cell (() ->[Send] Int) = cell (() -> 1)' \
+    'use std.conc.{spawn, await}\nuse lib.slot\ndef main(): Void = { slot <- (() -> 5); let _ = await(spawn(@slot)); () }' \
+    'use std.conc.{spawn, await}\nuse lib.slot\ndef main(): Void = { let c = cell 1; slot <- (() -> @c); let _ = await(spawn(@slot)); () }' \
+    "Cell Int"
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3 & R4 regressions)"
