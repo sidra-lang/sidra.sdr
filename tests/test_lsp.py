@@ -2035,6 +2035,53 @@ def main() -> int:
             f"expected hover with `(KnownLabel l)` and no `$builtin.` leak, got: {hov_kl}"
         )
 
+        # (aa2) LSP hover on arrow capability constraints (`->[Pod]`, `->[Send, NoScoped]`, `(Pod c) => ... ->[c]`)
+        #       must preserve capability annotations on both declarations and call sites (PR #229 P2-1).
+        aa2_dir = root / "arrow_cap_hover_lsp"
+        aa2_dir.mkdir(parents=True)
+        aa2_path = aa2_dir / "main.sdr"
+        aa2_src = (
+            "pub auto concept Pod a {}\n"
+            "pub def run(f: Int ->[Pod] Int): Int = f(1)\n"
+            "pub def runBoth(f: Int ->[Send, NoScoped] Int): Int = f(1)\n"
+            "pub def (Pod c) => runPoly(f: Int ->[c] Int): Int = f(1)\n"
+            "def main(): Void = { let _ = run(x -> x); let _ = runBoth(x -> x); let _ = runPoly(x -> x); () }\n"
+        )
+        aa2_path.write_text(aa2_src, encoding="utf-8")
+        aa2_uri = path_to_uri(aa2_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": aa2_uri, "languageId": "sidra", "version": 1, "text": aa2_src}})
+        assert client.wait_diag_for(aa2_uri) == []
+        aa2_lines = aa2_src.splitlines()
+        hov_run_decl = client.request("textDocument/hover", {
+            "textDocument": {"uri": aa2_uri},
+            "position": {"line": 1, "character": aa2_lines[1].index("run")},
+        })
+        hov_run_decl_text = str(((hov_run_decl.get("result") or {}).get("contents") or ""))
+        assert "->[Pod]" in hov_run_decl_text, f"expected `->[Pod]` on decl hover, got: {hov_run_decl}"
+        hov_run_call = client.request("textDocument/hover", {
+            "textDocument": {"uri": aa2_uri},
+            "position": {"line": 4, "character": aa2_lines[4].index("run(")},
+        })
+        hov_run_call_text = str(((hov_run_call.get("result") or {}).get("contents") or ""))
+        assert "->[Pod]" in hov_run_call_text, f"expected `->[Pod]` on call hover, got: {hov_run_call}"
+        hov_both_decl = client.request("textDocument/hover", {
+            "textDocument": {"uri": aa2_uri},
+            "position": {"line": 2, "character": aa2_lines[2].index("runBoth")},
+        })
+        hov_both_text = str(((hov_both_decl.get("result") or {}).get("contents") or ""))
+        assert "->[" in hov_both_text and "Send" in hov_both_text and "NoScoped" in hov_both_text, (
+            f"expected `->[Send, NoScoped]` on runBoth hover, got: {hov_both_decl}"
+        )
+        hov_poly_decl = client.request("textDocument/hover", {
+            "textDocument": {"uri": aa2_uri},
+            "position": {"line": 3, "character": aa2_lines[3].index("runPoly")},
+        })
+        hov_poly_text = str(((hov_poly_decl.get("result") or {}).get("contents") or ""))
+        assert "(Pod c) =>" in hov_poly_text and "->[c]" in hov_poly_text, (
+            f"expected `(Pod c) => ... ->[c]` on runPoly hover, got: {hov_poly_decl}"
+        )
+
         # (ab) Ordinary identifiers `open` and `mod` must be renameable (no longer reserved keywords)
         ab_dir = root / "open_mod_ident_lsp"
         ab_dir.mkdir(parents=True)

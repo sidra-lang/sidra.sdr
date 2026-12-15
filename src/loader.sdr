@@ -25,7 +25,7 @@ use host_ffi.hostRealpath
 use std.str.isUpperByte
 use ast.{
     Span, Visibility, VisPublic, isPublicVis, prettySymbolName,
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, headTypeConName, strListsExactEqual,
+    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, headTypeConName, strListsExactEqual,
     ConstraintSpec,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     VarDecl,
@@ -89,7 +89,7 @@ pub data LoaderSnapMeta {
     lsmMods: List LoaderModSnap,
     lsmConceptOwners: List (String, String),
     lsmTypeOwners: List (String, String),
-    lsmAliasBodies: List (String, Type),
+    lsmAliasBodies: List (String, List String, Type),
     lsmLegacyLibRoots: List String,
     lsmHasStdOption: Bool,
     lsmHasStdResult: Bool,
@@ -1956,19 +1956,89 @@ def rewriteDefInMod(ctx: ModRewriteCtx, d: Def): Def = {
     Def { ident: qIdent, dpos: d.dpos, vis: d.vis, attrs: outAttrs, item: newItem }
 }
 
+def unrollTyCompLoader(ty: Type, acc: List Type): (Type, List Type) = match ty {
+    TyComp(b, a) -> unrollTyCompLoader(b, Cons(a, acc)),
+    _ -> (ty, acc),
+}
+
+def substLoaderType(ty: Type, sub: Map String Type): Type = match ty {
+    TyVar(v) -> match mapGet(sub, v) {
+        Some(t) -> t,
+        None -> ty,
+    },
+    TyArr(m, ps, r) -> TyArr(
+        substLoaderType(m, sub),
+        listMap(ps, p -> substLoaderType(p, sub)),
+        substLoaderType(r, sub)
+    ),
+    TyTuple(es) -> TyTuple(listMap(es, e -> substLoaderType(e, sub))),
+    TyComp(b, a) -> TyComp(substLoaderType(b, sub), substLoaderType(a, sub)),
+    _ -> ty,
+}
+
+def bindAliasArgsLoader(tps: List String, args: List Type, sub: Map String Type): List Type = match (tps, args) {
+    (Cons(p, pr), Cons(a, ar)) -> {
+        mapInsert(sub, p, a);
+        bindAliasArgsLoader(pr, ar, sub)
+    },
+    (Nil, rest) -> rest,
+    (_, Nil) -> Nil,
+}
+
+def expandAliasesForOrphan(
+    ty: Type,
+    aliasBodies: Map String (List String, Type),
+    depth: Int
+): Type =
+    if (depth >= 16) ty
+    else match ty {
+        TyCon(tn) -> match mapGet(aliasBodies, tn) {
+            Some((Nil, bodyTy)) -> expandAliasesForOrphan(bodyTy, aliasBodies, depth + 1),
+            _ -> ty,
+        },
+        TyComp(_, _) -> {
+            let (head, args) = unrollTyCompLoader(ty, Nil);
+            match head {
+                TyCon(tn) -> match mapGet(aliasBodies, tn) {
+                    Some((tps, bodyTy)) if (listLen(args) >= listLen(tps)) -> {
+                        let sub: Map String Type = mapNew();
+                        let remArgs = bindAliasArgsLoader(tps, args, sub);
+                        let instBody = substLoaderType(bodyTy, sub);
+                        let applied = foldl(remArgs, instBody, (acc, a) -> TyComp(acc, a));
+                        expandAliasesForOrphan(applied, aliasBodies, depth + 1)
+                    },
+                    _ -> {
+                        let eHead = expandAliasesForOrphan(head, aliasBodies, depth + 1);
+                        let eArgs = listMap(args, a -> expandAliasesForOrphan(a, aliasBodies, depth + 1));
+                        foldl(eArgs, eHead, (acc, a) -> TyComp(acc, a))
+                    },
+                },
+                _ -> {
+                    let eHead = expandAliasesForOrphan(head, aliasBodies, depth + 1);
+                    let eArgs = listMap(args, a -> expandAliasesForOrphan(a, aliasBodies, depth + 1));
+                    foldl(eArgs, eHead, (acc, a) -> TyComp(acc, a))
+                },
+            }
+        },
+        TyArr(m, ps, r) -> TyArr(
+            expandAliasesForOrphan(m, aliasBodies, depth),
+            listMap(ps, p -> expandAliasesForOrphan(p, aliasBodies, depth)),
+            expandAliasesForOrphan(r, aliasBodies, depth)
+        ),
+        TyTuple(es) -> TyTuple(listMap(es, e -> expandAliasesForOrphan(e, aliasBodies, depth))),
+        _ -> ty,
+    }
+
+def collectTyConsDirect(ty: Type, acc: Cell (List String)): Void = match ty {
+    TyCon(tn) -> acc <- addUniqueStr(@acc, tn),
+    _ -> eachChild(ty, c -> collectTyConsDirect(c, acc)),
+}
+
 def collectTyConsExpanded(
     ty: Type,
-    aliasBodies: Map String Type,
-    depth: Int,
+    aliasBodies: Map String (List String, Type),
     acc: Cell (List String)
-): Void = match ty {
-    TyCon(tn) ->
-        if (depth < 8) match mapGet(aliasBodies, tn) {
-            Some(bodyTy) -> collectTyConsExpanded(bodyTy, aliasBodies, depth + 1, acc),
-            None -> acc <- addUniqueStr(@acc, tn),
-        } else acc <- addUniqueStr(@acc, tn),
-    _ -> eachChild(ty, c -> collectTyConsExpanded(c, aliasBodies, depth, acc)),
-}
+): Void = collectTyConsDirect(expandAliasesForOrphan(ty, aliasBodies, 0), acc)
 
 def checkOrphanInstance(
     pkgOwner: String,
@@ -1978,7 +2048,7 @@ def checkOrphanInstance(
     sp: Span,
     conceptOwners: Map String String,
     typeOwners: Map String String,
-    aliasBodies: Map String Type
+    aliasBodies: Map String (List String, Type)
 ): Option String =
     if (pkgOwner == "__stdlib") None
     else {
@@ -2005,7 +2075,7 @@ def checkOrphanInstance(
             if (ownsConcept) None
             else {
                 let tyCons: Cell (List String) = cell Nil;
-                forEach(typeArgs, ta -> collectTyConsExpanded(ta, aliasBodies, 0, tyCons));
+                forEach(typeArgs, ta -> collectTyConsExpanded(ta, aliasBodies, tyCons));
                 let ownsAnyType = any(@tyCons, tn -> match mapGet(typeOwners, tn) {
                     Some(to) -> to == pkgOwner,
                     None -> false,
@@ -2204,7 +2274,7 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
     let modOwnCtors: Map String (List (String, String)) = mapNew();
     let conceptOwners: Map String String = mapNew();
     let typeOwners: Map String String = mapNew();
-    let aliasBodies: Map String Type = mapNew();
+    let aliasBodies: Map String (List String, Type) = mapNew();
 
     let preludePrimSet = buildLoaderPreludePrimSet();
 
@@ -2396,21 +2466,26 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
             forEach(m.qualifiedTypes, ((path, sp)) -> resolveQualifiedTypeName(rctx, path, sp));
             let assertShadowed = mapContains(valMap, "assert");
             let assumeShadowed = mapContains(valMap, "assume");
+            let modRewrittenRev: Cell (List Def) = cell Nil;
             forEach(m.defs, entry -> {
                 let (_, rawDef) = entry;
                 let desugared = desugarTryInDef(rawDef, okCtor, errCtor, someCtor, noneCtor, optTypeList, resTypeList, assertShadowed, assumeShadowed, errsCell);
                 let rw = rewriteDefInMod(rctx, desugared);
                 match rw.item {
-                    ItAlias(_, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),
-                    ItAlias(_, ScmPoly(_, bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),
-                    ItInstance(isNeg, qcn, qtargs, _, _) ->
-                        match checkOrphanInstance(m.pkgOwner, isNeg, qcn, qtargs, rw.dpos, conceptOwners, typeOwners, aliasBodies) {
-                            Some(oerr) -> errsCell <- listAppend(@errsCell, [oerr]),
-                            None -> (),
-                        },
+                    ItAlias(tps, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, (tps, bodyTy)),
+                    ItAlias(tps, ScmPoly(pvs, bodyTy)) -> mapInsert(aliasBodies, rw.ident, (match tps { Nil -> pvs, _ -> tps }, bodyTy)),
                     _ -> (),
                 };
+                modRewrittenRev <- Cons(rw, @modRewrittenRev);
                 outDefsRev <- Cons(rw, @outDefsRev)
+            });
+            forEach(listRev(@modRewrittenRev), (rw: Def) -> match rw.item {
+                ItInstance(isNeg, qcn, qtargs, _, _) ->
+                    match checkOrphanInstance(m.pkgOwner, isNeg, qcn, qtargs, rw.dpos, conceptOwners, typeOwners, aliasBodies) {
+                        Some(oerr) -> errsCell <- listAppend(@errsCell, [oerr]),
+                        None -> (),
+                    },
+                _ -> (),
             });
 
             match getEnv("SIDRA_TRACE_LOADER_REWRITE_COUNT") {
@@ -2470,9 +2545,9 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                 Some(v) -> tOwnersRev <- Cons((k, v), @tOwnersRev),
                 None -> (),
             });
-            let aBodiesRev: Cell (List (String, Type)) = cell Nil;
+            let aBodiesRev: Cell (List (String, List String, Type)) = cell Nil;
             forEach(mapKeys(aliasBodies), k -> match mapGet(aliasBodies, k) {
-                Some(v) -> aBodiesRev <- Cons((k, v), @aBodiesRev),
+                Some((tps, bt)) -> aBodiesRev <- Cons((k, tps, bt), @aBodiesRev),
                 None -> (),
             });
             let legRev: Cell (List String) = cell Nil;
@@ -2507,7 +2582,7 @@ pub def qualifyDirtyModuleWithSdriEx(
     expectedModDeps: List String,
     conceptOwnerPairs: List (String, String),
     typeOwnerPairs: List (String, String),
-    aliasBodyPairs: List (String, Type),
+    aliasBodyPairs: List (String, List String, Type),
     legacyLibRootKeys: List String,
     hasStdOption: Bool,
     hasStdResult: Bool,
@@ -2601,8 +2676,8 @@ pub def qualifyDirtyModuleWithSdriEx(
                 forEach(conceptOwnerPairs, ((k, v)) -> mapInsert(conceptOwners, k, v));
                 let typeOwners: Map String String = mapNew();
                 forEach(typeOwnerPairs, ((k, v)) -> mapInsert(typeOwners, k, v));
-                let aliasBodies: Map String Type = mapNew();
-                forEach(aliasBodyPairs, ((k, v)) -> mapInsert(aliasBodies, k, v));
+                let aliasBodies: Map String (List String, Type) = mapNew();
+                forEach(aliasBodyPairs, ((k, tps, bt)) -> mapInsert(aliasBodies, k, (tps, bt)));
 
                 let preludePrimSet = buildLoaderPreludePrimSet();
 
@@ -2812,16 +2887,19 @@ pub def qualifyDirtyModuleWithSdriEx(
                             let desugared = desugarTryInDef(rawDef, okCtor, errCtor, someCtor, noneCtor, optTypeList, resTypeList, assertShadowed, assumeShadowed, errsCell);
                             let rw = rewriteDefInMod(rctx, desugared);
                             match rw.item {
-                                ItAlias(_, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),
-                                ItAlias(_, ScmPoly(_, bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),
-                                ItInstance(isNeg, qcn, qtargs, _, _) ->
-                                    match checkOrphanInstance(pkgOwner, isNeg, qcn, qtargs, rw.dpos, conceptOwners, typeOwners, aliasBodies) {
-                                        Some(oerr) -> errsCell <- listAppend(@errsCell, [oerr]),
-                                        None -> (),
-                                    },
+                                ItAlias(tps, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, (tps, bodyTy)),
+                                ItAlias(tps, ScmPoly(pvs, bodyTy)) -> mapInsert(aliasBodies, rw.ident, (match tps { Nil -> pvs, _ -> tps }, bodyTy)),
                                 _ -> (),
                             };
                             outRev <- Cons(rw, @outRev)
+                        });
+                        forEach(listRev(@outRev), (rw: Def) -> match rw.item {
+                            ItInstance(isNeg, qcn, qtargs, _, _) ->
+                                match checkOrphanInstance(pkgOwner, isNeg, qcn, qtargs, rw.dpos, conceptOwners, typeOwners, aliasBodies) {
+                                    Some(oerr) -> errsCell <- listAppend(@errsCell, [oerr]),
+                                    None -> (),
+                                },
+                            _ -> (),
                         });
                         match getEnv("SIDRA_TRACE_LOADER_REWRITE_COUNT") {
                             Some("1") -> eprintLn("[loader] mod=" + pref + " rewrites=" + intToStr(@rctx.rewriteCount)),
@@ -2858,7 +2936,7 @@ pub def qualifyDirtyModuleWithSdri(
     expectedModDeps: List String,
     conceptOwnerPairs: List (String, String),
     typeOwnerPairs: List (String, String),
-    aliasBodyPairs: List (String, Type),
+    aliasBodyPairs: List (String, List String, Type),
     legacyLibRootKeys: List String,
     hasStdOption: Bool,
     hasStdResult: Bool
@@ -2902,7 +2980,7 @@ def resolveTryAliasKind(
     localAliasHead: Map String String,
     tyMap: Map String String,
     modAliasMap: Map String String,
-    aliasBodies: Map String Type,
+    aliasBodies: Map String (List String, Type),
     visited: List String
 ): Int =
     if (name == "" || listContainsStr(visited, name)) 0
@@ -2917,7 +2995,7 @@ def resolveTryAliasKind(
         if (k1 != 0) k1
         else {
             let k2 = match mapGet(aliasBodies, name) {
-                Some(bt) -> resolveTryAliasKind(typeHeadConName(bt), localAliasHead, tyMap, modAliasMap, aliasBodies, nextVisited),
+                Some((_, bt)) -> resolveTryAliasKind(typeHeadConName(bt), localAliasHead, tyMap, modAliasMap, aliasBodies, nextVisited),
                 None -> 0,
             };
             if (k2 != 0) k2

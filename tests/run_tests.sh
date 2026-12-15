@@ -15382,7 +15382,7 @@ concept Base a {
     baseVal: a -> Int
 }
 
-concept Sub a : Base a {
+concept SubC a : Base a {
     def subVal(x: a): Int
 }
 
@@ -15390,7 +15390,7 @@ pub instance Base Box {
     def baseVal(b) = match b { Box(n) -> n }
 }
 
-instance Sub Box {
+instance SubC Box {
     def subVal(b) = baseVal(b) + 1
 }
 
@@ -15412,7 +15412,7 @@ EOF
 T66_DEP_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t66_dep_syntax.sdr" 2>&1)"
 for want_msg in \
     "'pub instance' is deprecated" \
-    "suffix superclass clause on 'concept Sub' is deprecated" \
+    "suffix superclass clause on 'concept SubC' is deprecated" \
     "field-style concept method 'baseVal: ...' is deprecated" \
     "postfix ': C =>' constraint on 'def' is deprecated" \
     "separate forward type declaration for 'fwdFn' is deprecated" \
@@ -28208,42 +28208,53 @@ T91LW_J1_COLD="$(cd "$T91L_PROJ" && SIDRA_HOME="$T91_DIR/r4_extern_warm_home" SI
 assert_eq "t91l_extern_warm_j4_vs_cold_j1" "$T91LW_J1_COLD" "$T91LW_J4"
 assert_eq "t91l_extern_warm_hit_j1_vs_cold_j1" "$T91LW_J1_COLD" "$T91LW_J1_WARM"
 
-# 91m. Astra R4 LSP publishDiagnostics parity: discarded speculative kind error must NOT clobber dsLastDiag
+# 91m. Astra R4 LSP publishDiagnostics parity: ill-kinded param annotation (`f f`) reports deterministic
+#      `Infinite kind` identically across j=1 and j=4, and well-kinded HKT param (`f Int`) lets Core
+#      `cFnPtrTyped` diagnostic surface cleanly with zero stale kind diagnostics.
+cat > "$T91_DIR/r4_lsp_kind.sdr" << 'EOF'
+def badKind(x: f f): Int = 1
+def main(): Void = ()
+EOF
 cat > "$T91_DIR/r4_lsp_core.sdr" << 'EOF'
 use std.str.intToStr
-def harmless(x: f f): Int = 1
+def harmless(x: f Int): Int = 1
 def main(): Void = { let local = (v: Int) -> v + 1; let _ = cFnPtrTyped(local); printLn(intToStr(1)) }
 EOF
-T91M_OUT="$(python3 - "$ABS_SIDRA_91" "$T91_DIR/r4_lsp_core.sdr" "$(pwd)/tests" << 'PYEOF'
+T91M_OUT="$(python3 - "$ABS_SIDRA_91" "$T91_DIR/r4_lsp_kind.sdr" "$T91_DIR/r4_lsp_core.sdr" "$(pwd)/tests" << 'PYEOF'
 import json, os, sys, tempfile
 from pathlib import Path
-sidra_bin, src_path, tests_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+sidra_bin, kind_path, core_path, tests_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 sys.path.insert(0, tests_dir)
 from test_lsp import LspClient
-source = Path(src_path).read_text()
-diags_by_j = {}
-with tempfile.TemporaryDirectory() as td:
-    p = Path(td) / "probe.sdr"
-    p.write_text(source)
-    uri = p.as_uri()
-    for j in ("1", "4"):
-        os.environ["SIDRA_JOBS"] = j
-        client = LspClient(sidra_bin, td)
-        try:
-            client.request("initialize", {"processId": None, "rootUri": Path(td).as_uri(), "capabilities": {}})
-            client.notify("initialized", {})
-            client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": source}})
-            note = client.wait_notification("textDocument/publishDiagnostics")
-            diags_by_j[j] = note["params"]["diagnostics"]
-            client.request("shutdown")
-            client.notify("exit")
-        finally:
-            if client.proc.poll() is None:
-                client.proc.terminate()
-            client.proc.wait(timeout=5)
-assert diags_by_j["1"] == diags_by_j["4"], f"LSP diagnostics mismatch: j1={diags_by_j['1']} vs j4={diags_by_j['4']}"
-assert any("cFnPtrTyped" in d.get("message", "") for d in diags_by_j["4"]), f"expected cFnPtrTyped diag, got {diags_by_j['4']}"
-assert not any("Infinite kind" in d.get("message", "") for d in diags_by_j["4"]), f"stale speculative kind diag leaked: {diags_by_j['4']}"
+def run_pair(src_path):
+    source = Path(src_path).read_text()
+    diags_by_j = {}
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "probe.sdr"
+        p.write_text(source)
+        uri = p.as_uri()
+        for j in ("1", "4"):
+            os.environ["SIDRA_JOBS"] = j
+            client = LspClient(sidra_bin, td)
+            try:
+                client.request("initialize", {"processId": None, "rootUri": Path(td).as_uri(), "capabilities": {}})
+                client.notify("initialized", {})
+                client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": source}})
+                note = client.wait_notification("textDocument/publishDiagnostics")
+                diags_by_j[j] = note["params"]["diagnostics"]
+                client.request("shutdown")
+                client.notify("exit")
+            finally:
+                if client.proc.poll() is None:
+                    client.proc.terminate()
+                client.proc.wait(timeout=5)
+    assert diags_by_j["1"] == diags_by_j["4"], f"LSP diagnostics mismatch: j1={diags_by_j['1']} vs j4={diags_by_j['4']}"
+    return diags_by_j["4"]
+kind_diags = run_pair(kind_path)
+assert any("Infinite kind" in d.get("message", "") for d in kind_diags), f"expected Infinite kind diag, got {kind_diags}"
+core_diags = run_pair(core_path)
+assert any("cFnPtrTyped" in d.get("message", "") for d in core_diags), f"expected cFnPtrTyped diag, got {core_diags}"
+assert not any("Infinite kind" in d.get("message", "") for d in core_diags), f"stale speculative kind diag leaked: {core_diags}"
 print("LSP_DIAG_PARITY_OK")
 PYEOF
 )"

@@ -596,4 +596,362 @@ def main(): Void = {
 EOF
 assert_check_ok "eco_fundep_mode_adt_add" "$TMP_DIR/eco_fundep_mode_adt_add.sdr"
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc & ecosystem regressions)"
+# ============================================================================
+# 9. Astra R1 regression suite (P0-1..3, P1-1..7)
+# ============================================================================
+
+assert_check_err_jobs() {
+    local name="$1"
+    local file="$2"
+    local needle="$3"
+    local jobs="$4"
+    set +e
+    local out
+    out="$(SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache "$file" 2>&1)"
+    local rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        echo "FAIL [$name (SIDRA_JOBS=$jobs)]: expected check failure, but succeeded" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$out" | grep -q "$needle"; then
+        echo "FAIL [$name (SIDRA_JOBS=$jobs)]: expected '$needle' in output, got:" >&2
+        echo "$out" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+}
+
+# P0-1: Capability variables occupy kind Cap, disjoint from value kind *
+cat > "$TMP_DIR/r1_p0_1_cb0.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def (Send c) => run(f: () ->[c] Int, x: c): Int = await(spawn(f))
+def main(): Void = { let v = cell 1; let _ = run(() -> @v, true); () }
+EOF
+assert_check_err_jobs "r1_p0_1_cb0" "$TMP_DIR/r1_p0_1_cb0.sdr" "Kind mismatch" 1
+assert_check_err_jobs "r1_p0_1_cb0" "$TMP_DIR/r1_p0_1_cb0.sdr" "Kind mismatch" 4
+
+cat > "$TMP_DIR/r1_p0_1_sescape3.sdr" << 'EOF'
+use sys.ffi.{withStack, readI64Le}
+def tag(f: () ->[c] Int, x: c): () ->[c] Int = f
+def main(): Void = { let _ = withStack(8, p -> tag(() -> readI64Le(p, 0), true)); () }
+EOF
+assert_check_err_jobs "r1_p0_1_sescape3" "$TMP_DIR/r1_p0_1_sescape3.sdr" "Kind mismatch" 1
+assert_check_err_jobs "r1_p0_1_sescape3" "$TMP_DIR/r1_p0_1_sescape3.sdr" "Kind mismatch" 4
+
+cat > "$TMP_DIR/r1_p0_1_customcap.sdr" << 'EOF'
+auto concept Pod a {}
+def (Pod a) => need(x: a): Int = 1
+instance !Pod String
+def (Pod c) => run(f: () ->[c] String, x: c): String = f()
+def main(): Void = { let v = "bad"; let _ = run(() -> v, true); () }
+EOF
+assert_check_err_jobs "r1_p0_1_customcap" "$TMP_DIR/r1_p0_1_customcap.sdr" "Kind mismatch" 1
+
+cat > "$TMP_DIR/r1_p0_1_rev.sdr" << 'EOF'
+def tagRev(x: c, f: () ->[c] Int): () ->[c] Int = f
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r1_p0_1_rev" "$TMP_DIR/r1_p0_1_rev.sdr" "Kind mismatch" 1
+
+# P0-2: Fixed-point solver detects same-length constraint set replacement (`await(spawn(...))` + instance global cap)
+cat > "$TMP_DIR/r1_p0_2_awT.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def state : Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def main(): Void = { let _ = await(spawn(() -> readG(true))); () }
+EOF
+assert_check_err_jobs "r1_p0_2_awT" "$TMP_DIR/r1_p0_2_awT.sdr" "Cell Int" 1
+assert_check_err_jobs "r1_p0_2_awT" "$TMP_DIR/r1_p0_2_awT.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r1_p0_2_spT.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def state : Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def main(): Void = { let _ = spawn(() -> readG(true)); () }
+EOF
+assert_check_err_jobs "r1_p0_2_spT" "$TMP_DIR/r1_p0_2_spT.sdr" "Cell Int" 1
+
+# P0-3: Parallel inference (SIDRA_JOBS=1 vs SIDRA_JOBS=4) parity on unannotated globals used in instances
+cat > "$TMP_DIR/r1_p0_3_spI.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def state = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def main(): Void = { let _ = spawn(() -> readG(true)); () }
+EOF
+assert_check_err_jobs "r1_p0_3_spI" "$TMP_DIR/r1_p0_3_spI.sdr" "Cell Int" 1
+assert_check_err_jobs "r1_p0_3_spI" "$TMP_DIR/r1_p0_3_spI.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r1_p0_3_parI.sdr" << 'EOF'
+def state = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def main(): Void = { let _ = parTabulate(2, _ -> readG(true)); () }
+EOF
+assert_check_err_jobs "r1_p0_3_parI" "$TMP_DIR/r1_p0_3_parI.sdr" "Cell Int" 1
+assert_check_err_jobs "r1_p0_3_parI" "$TMP_DIR/r1_p0_3_parI.sdr" "Cell Int" 4
+
+# P1-1: Warm `.sdri` v8 incremental check parity with `--no-cache` for all 4 closure/cap stub patterns
+run_sdri_parity_case() {
+    local name="$1"
+    local lib_src="$2"
+    local main_ok="$3"
+    local main_bad="$4"
+    local err_needle="$5"
+    local pdir="$TMP_DIR/r1_sdri_$name"
+    mkdir -p "$pdir/src"
+    cat > "$pdir/sidra.toml" << EOF
+name = "sdri_$name"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+    printf '%s\n' "$lib_src" > "$pdir/src/lib.sdr"
+    printf '%s\n' "$main_ok" > "$pdir/src/main.sdr"
+    (cd "$pdir" && "$SIDRA_BIN" check >/dev/null)
+    printf '%s\n' "$main_bad" > "$pdir/src/main.sdr"
+    set +e
+    local warm_out cold_out warm_rc cold_rc
+    warm_out="$(cd "$pdir" && "$SIDRA_BIN" check 2>&1)"
+    warm_rc=$?
+    cold_out="$(cd "$pdir" && "$SIDRA_BIN" check --no-cache 2>&1)"
+    cold_rc=$?
+    set -e
+    if [ "$warm_rc" -eq 0 ] || ! printf '%s\n' "$warm_out" | grep -q "$err_needle"; then
+        echo "FAIL [r1_p1_1_warm_$name]: expected warm check rejection with '$err_needle', rc=$warm_rc out=$warm_out" >&2
+        exit 1
+    fi
+    if [ "$cold_rc" -eq 0 ] || ! printf '%s\n' "$cold_out" | grep -q "$err_needle"; then
+        echo "FAIL [r1_p1_1_cold_$name]: expected cold check rejection with '$err_needle', rc=$cold_rc out=$cold_out" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+}
+
+run_sdri_parity_case "cap_ret" \
+    "pub def make(): () -> Int = { let v = cell 1; () -> @v }" \
+    $'use std.conc.{spawn, await}\nuse lib.make\ndef main(): Void = { let _ = make(); () }' \
+    $'use std.conc.{spawn, await}\nuse lib.make\ndef main(): Void = { let _ = spawn(make()); () }' \
+    "Cell Int"
+
+run_sdri_parity_case "global_cap" \
+    $'pub def state : Cell Int = cell 1\npub def readState(): Int = @state' \
+    $'use std.conc.{spawn, await}\nuse lib.readState\ndef main(): Void = { let _ = readState(); () }' \
+    $'use std.conc.{spawn, await}\nuse lib.readState\ndef main(): Void = { let _ = spawn(() -> readState()); () }' \
+    "Cell Int"
+
+run_sdri_parity_case "shared_mode" \
+    "pub def hold(f: () -> Int): () -> Int = f" \
+    $'use std.conc.{spawn, await}\nuse lib.hold\ndef main(): Void = { let _ = spawn(hold(() -> 1)); () }' \
+    $'use std.conc.{spawn, await}\nuse lib.hold\ndef main(): Void = { let _ = { let v = cell 1; spawn(hold(() -> @v)) }; () }' \
+    "Cell Int"
+
+run_sdri_parity_case "noscoped_param" \
+    "pub def store(f: () -> Int): Void = { let c = cell f; () }" \
+    $'use sys.ffi.{withStack, readI64Le}\nuse lib.store\ndef main(): Void = { let _ = withStack(8, p -> store(() -> 1)); () }' \
+    $'use sys.ffi.{withStack, readI64Le}\nuse lib.store\ndef main(): Void = { let _ = withStack(8, p -> store(() -> readI64Le(p, 0))); () }' \
+    "NoScoped"
+
+# P1-2: Specialized negative instances & superclasses must not be bypassed by premature generic reduction
+cat > "$TMP_DIR/r1_p1_2_sendNeg.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Box a(a)
+instance !Send (Box Bool)
+def (Send a) => trial(x: a): Task (Box a) = spawn(() -> Box(x))
+def main(): Void = { let _ = trial(true); () }
+EOF
+assert_check_err "r1_p1_2_sendNeg" "$TMP_DIR/r1_p1_2_sendNeg.sdr" "Unsatisfied constraint 'Send'"
+
+cat > "$TMP_DIR/r1_p1_2_sendNeg_ok.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Box a(a)
+instance !Send (Box Bool)
+def (Send (Box a), Send a) => trial(x: a): Task (Box a) = spawn(() -> Box(x))
+def main(): Void = { let _ = await(trial(42)); () }
+EOF
+assert_check_ok "r1_p1_2_sendNeg_ok" "$TMP_DIR/r1_p1_2_sendNeg_ok.sdr"
+
+cat > "$TMP_DIR/r1_p1_2_sendNeg_call_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Box a(a)
+instance !Send (Box Bool)
+def (Send (Box a), Send a) => trial(x: a): Task (Box a) = spawn(() -> Box(x))
+def main(): Void = { let _ = await(trial(true)); () }
+EOF
+assert_check_err "r1_p1_2_sendNeg_call_bad" "$TMP_DIR/r1_p1_2_sendNeg_call_bad.sdr" "Box Bool"
+
+cat > "$TMP_DIR/r1_p1_2_boolG.sdr" << 'EOF'
+auto concept Pod a {}
+def (Pod a) => need(x: a): Int = 1
+data Box a(a)
+instance !Pod (Box Bool)
+def (Pod a) => trial(x: a): Int = need(Box(x))
+def main(): Void = { let _ = trial(true); () }
+EOF
+assert_check_err "r1_p1_2_boolG" "$TMP_DIR/r1_p1_2_boolG.sdr" "Unsatisfied constraint 'Pod'"
+
+cat > "$TMP_DIR/r1_p1_2_intD.sdr" << 'EOF'
+auto concept Pod a {}
+def (Pod a) => need(x: a): Int = 1
+data Box a(a)
+instance !Pod (Box Int)
+def main(): Void = { let _ = need(Box(1)); () }
+EOF
+assert_check_err "r1_p1_2_intD" "$TMP_DIR/r1_p1_2_intD.sdr" "Box Int"
+
+cat > "$TMP_DIR/r1_p1_2_skipsup.sdr" << 'EOF'
+auto concept A a {}
+auto concept (A a) => B a {}
+data Box a(a)
+instance !A (Box Bool)
+instance (A a) => B (Box a)
+def (B a) => need(x: a): Int = 1
+def main(): Void = { let _ = need(Box(true)); () }
+EOF
+assert_check_err "r1_p1_2_skipsup" "$TMP_DIR/r1_p1_2_skipsup.sdr" "missing superclass instance 'A'"
+
+# P1-3: Explicit instances on tuples, functions, and Void take precedence over structural rules
+cat > "$TMP_DIR/r1_p1_3_directtu.sdr" << 'EOF'
+auto concept Pod a {}
+def (Pod a) => need(x: a): Int = 1
+instance !Pod (Int, Int)
+def t(x: (Int, Int)): Int = need(x)
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_3_directtu" "$TMP_DIR/r1_p1_3_directtu.sdr" "does not satisfy auto concept 'Pod'"
+
+cat > "$TMP_DIR/r1_p1_3_directfn.sdr" << 'EOF'
+auto concept Pod a {}
+def (Pod a) => need(x: a): Int = 1
+instance !Pod (Int -> Int)
+def t(x: Int -> Int): Int = need(x)
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_3_directfn" "$TMP_DIR/r1_p1_3_directfn.sdr" "does not satisfy auto concept 'Pod'"
+
+cat > "$TMP_DIR/r1_p1_3_directvoid.sdr" << 'EOF'
+auto concept Pod a {}
+def (Pod a) => need(x: a): Int = 1
+instance !Pod Void
+def t(x: Void): Int = need(x)
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_3_directvoid" "$TMP_DIR/r1_p1_3_directvoid.sdr" "does not satisfy auto concept 'Pod'"
+
+cat > "$TMP_DIR/r1_p1_3_customneg.sdr" << 'EOF'
+auto concept P a {}
+instance !P (Bool, Bool)
+def apply(f: () ->[P] Int): Int = f()
+def main(): Void = { let v = (true, true); let _ = apply(() -> { let _ = v; 1 }); () }
+EOF
+assert_check_err "r1_p1_3_customneg" "$TMP_DIR/r1_p1_3_customneg.sdr" "does not satisfy auto concept 'P'"
+
+cat > "$TMP_DIR/r1_p1_3_tuppos.sdr" << 'EOF'
+auto concept Pod a {}
+def (Pod a) => need(x: a): Int = 1
+instance !Pod String
+instance Pod (String, Bool)
+def main(): Void = { let v = "a"; let _ = need((v, true)); () }
+EOF
+assert_check_ok "r1_p1_3_tuppos" "$TMP_DIR/r1_p1_3_tuppos.sdr"
+
+# P1-4: Orphan instance check substitutes alias parameters (drops unused local type args)
+cat > "$TMP_DIR/r1_p1_4_orphanA.sdr" << 'EOF'
+data Local(Int)
+type Hide a = Int
+instance !Send (Hide Local)
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_4_orphanA" "$TMP_DIR/r1_p1_4_orphanA.sdr" "Orphan instance"
+
+cat > "$TMP_DIR/r1_p1_4_orphanFwd.sdr" << 'EOF'
+data Local(Int)
+instance !Send (Hide Local)
+type Hide a = Int
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_4_orphanFwd" "$TMP_DIR/r1_p1_4_orphanFwd.sdr" "Orphan instance"
+
+cat > "$TMP_DIR/orphan_app/src/main.sdr" << 'EOF'
+use orphdep.lib.{ForeignAuto, ForeignType}
+data Local(Int)
+type Hide a = ForeignType
+instance !ForeignAuto (Hide Local)
+def main(): Void = ()
+EOF
+set +e
+ORPH_AL_NEG_ERR="$(cd "$TMP_DIR/orphan_app" && "$SIDRA_BIN" check --no-cache 2>&1)"
+ORPH_AL_NEG_RC=$?
+set -e
+if [ "$ORPH_AL_NEG_RC" -eq 0 ] || ! printf '%s\n' "$ORPH_AL_NEG_ERR" | grep -q "Orphan instance"; then
+    echo "FAIL [r1_p1_4_xpkg_neg]: expected Orphan instance error, rc=$ORPH_AL_NEG_RC out=$ORPH_AL_NEG_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/orphan_app/src/main.sdr" << 'EOF'
+use orphdep.lib.{ForeignAuto, ForeignType}
+data Local(Int)
+type Hide a = ForeignType
+instance ForeignAuto (Hide Local)
+def main(): Void = ()
+EOF
+set +e
+ORPH_AL_POS_ERR="$(cd "$TMP_DIR/orphan_app" && "$SIDRA_BIN" check --no-cache 2>&1)"
+ORPH_AL_POS_RC=$?
+set -e
+if [ "$ORPH_AL_POS_RC" -eq 0 ] || ! printf '%s\n' "$ORPH_AL_POS_ERR" | grep -q "Orphan instance"; then
+    echo "FAIL [r1_p1_4_xpkg_pos]: expected Orphan instance error, rc=$ORPH_AL_POS_RC out=$ORPH_AL_POS_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# P1-5: Local `let f: () ->[P] R = () -> ...` solves annotation arrow constraint with RHS captures
+cat > "$TMP_DIR/r1_p1_5_letSimple.sdr" << 'EOF'
+def main(): Void = { let c = cell 1; let f: () ->[Send] Int = () -> @c; let _ = f(); () }
+EOF
+assert_check_err "r1_p1_5_letSimple" "$TMP_DIR/r1_p1_5_letSimple.sdr" "Cell Int"
+
+cat > "$TMP_DIR/r1_p1_5_letPod.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod String
+def main(): Void = { let c = "x"; let f: () ->[Pod] String = () -> c; let _ = f(); () }
+EOF
+assert_check_err "r1_p1_5_letPod" "$TMP_DIR/r1_p1_5_letPod.sdr" "does not satisfy auto concept 'Pod'"
+
+cat > "$TMP_DIR/r1_p1_5_letSafe.sdr" << 'EOF'
+def main(): Void = { let x = 1; let f: () ->[Send] Int = () -> x; let _ = f(); () }
+EOF
+assert_check_ok "r1_p1_5_letSafe" "$TMP_DIR/r1_p1_5_letSafe.sdr"
+
+# P1-6: Root module cannot redefine prelude concepts (`Send`, `NoScoped`, `Eq`, ...)
+cat > "$TMP_DIR/r1_p1_6_shadowMin.sdr" << 'EOF'
+auto concept Send a {}
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_6_shadowMin" "$TMP_DIR/r1_p1_6_shadowMin.sdr" "Cannot redefine built-in prelude concept 'Send'"
+
+cat > "$TMP_DIR/r1_p1_6_shadowBare.sdr" << 'EOF'
+concept Send a { def ping(x: a): Int }
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_6_shadowBare" "$TMP_DIR/r1_p1_6_shadowBare.sdr" "Cannot redefine built-in prelude concept 'Send'"
+
+# P1-7: Safety-critical built-in auto concepts (`Send`, `NoScoped`) disallow user positive instances
+cat > "$TMP_DIR/r1_p1_7_safetyNoScoped.sdr" << 'EOF'
+data Wrap(ScopedPtr)
+instance NoScoped Wrap
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_7_safetyNoScoped" "$TMP_DIR/r1_p1_7_safetyNoScoped.sdr" "Cannot define explicit positive instance for safety-critical built-in auto concept 'NoScoped'"
+
+cat > "$TMP_DIR/r1_p1_7_safetySend.sdr" << 'EOF'
+data Wrap(Cell Int)
+instance Send Wrap
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_7_safetySend" "$TMP_DIR/r1_p1_7_safetySend.sdr" "Cannot define explicit positive instance for safety-critical built-in auto concept 'Send'"
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem & Astra R1 regressions)"
