@@ -1174,4 +1174,28 @@ def main(): Void = { let _ = serve(OkSvc, Request { reqId: 7 }); () }
 EOF
 assert_check_ok "r2_eco_service_mode_adt" "$TMP_DIR/r2_eco_service_mode_adt.sdr"
 
+# Stdlib Send regression (`std.sha256.kTable` frozen to `ImmArray Int32`):
+# calling `sha256Hex` inside `spawn` (both directly and through a generic concept) must be Send-safe.
+cat > "$TMP_DIR/r2_eco_sha256_send.sdr" << 'EOF'
+use std.conc.{spawn, await}
+use std.sha256.{sha256Hex}
+concept Hasher h {
+    def hashMsg(h: h, s: String): String
+}
+data ShaHasher { ShaHasher }
+instance Hasher ShaHasher {
+    def hashMsg(h: ShaHasher, s: String): String = sha256Hex(s)
+}
+def (Hasher h, Send h) => runHash(h: h, s: String): String =
+    await(spawn(() -> hashMsg(h, s)))
+def main(): Void = {
+    let d = runHash(ShaHasher, "sidra");
+    if (strLen(d) != 64) panic("bad sha256 len") else printLn(d)
+}
+EOF
+assert_check_ok "r2_eco_sha256_send_check" "$TMP_DIR/r2_eco_sha256_send.sdr"
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r2_eco_sha256_send$EXE_EXT" "$TMP_DIR/r2_eco_sha256_send.sdr"
+sha_out="$("$TMP_DIR/r2_eco_sha256_send$EXE_EXT")"
+assert_eq "r2_eco_sha256_send_run" "64" "${#sha_out}"
+
 echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1 & R2 regressions)"
