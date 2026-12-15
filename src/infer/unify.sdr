@@ -5,8 +5,8 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listAppend, listLen, listMap, listRev}
 use std.control.{forEach, foldl, any, tryForEach, tryMap}
-use std.vec.{Vec, vecWithCap, vecLen, vecPush, vecGetOr}
-use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapLen, mapKeys, mapEntries}
+use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecPop, vecClear, vecGet, vecGetOr}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapClear, mapLen, mapKeys, mapEntries}
 use std.hash.hash
 use std.str.{intToStr, strJoin, strStartsWith}
 use std.bytes.{bytesNew, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
@@ -22,15 +22,16 @@ use ast.{
     VarDecl,
     MatchArm, EnsuresClause, FnContract,
     Form, Expr,
+    Lit, LitPendingInt, LitInt, LitInt32, LitFloat, LitFloat32,
     ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExMatch, ExField, ExTry,
-    ExContract, ExLoopContract,
+    ExContract, ExLoopContract, ExAmbigCond,
     Def,
     anyChild, mapChildren
 }
 use sym.{SymTable, symTableNew, symIntern, symLookupOrNeg, symResolve}
 use parser.parseTypeSchemeFromStr
-use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanWarnHint, diagSpanTerm, diagGetFile, diagIsBuiltinFile, diagEmitWarn}
+use diag.{DiagNote, formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanDiagNotes, formatSpanDiagNoNearNotes, formatSpanWarnHint, diagSpanTerm, diagGetFile, diagIsBuiltinFile, diagEmitWarn}
 pub use diag.{canonicalUnifyPath, cachedPkgPrefix}
 
 pub data VariantInfo {
@@ -74,7 +75,38 @@ pub data InstanceInfo {
 }
 
 pub data WantedConstraint {
-    WantedConstraint { wcConcept: String, wcArgs: List Type, wcSpan: Span, wcOrigin: Int },
+    WantedConstraint { wcConcept: String, wcArgs: List Type, wcSpan: Span, wcChain: List String, wcOrigin: Int },
+}
+
+pub def mkWanted(cname: String, args: List Type, sp: Span): WantedConstraint =
+    WantedConstraint { wcConcept: cname, wcArgs: args, wcSpan: sp, wcChain: Nil, wcOrigin: -1 }
+
+pub data PendingFieldConstraint {
+    PendingFieldConstraint {
+        pfcBaseTy: Type,
+        pfcField: String,
+        pfcResTy: Type,
+        pfcSpan: Span,
+        pfcBaseSpan: Span,
+        pfcCurMod: String,
+        pfcIsCellProj: Bool,
+    },
+}
+
+pub data PendingNumLit {
+    PendingNumLit {
+        pnlTy: Type,
+        pnlIsFloat: Bool,
+        pnlRawDisp: String,
+        pnlVal64: Int64,
+        pnlOpt32: Option Int,
+        pnlSpan: Span,
+    },
+}
+
+pub data ExpectedOrigin {
+    EoNone,
+    EoAt(Span, String),
 }
 
 /// Recorded concept/instance lookup performed by the solver while inferring a definition.
@@ -110,8 +142,14 @@ pub data TySubst {
         tsWatchedSparse: Map Int Bool,
         tsTouchedSlots: Cell (List Int),
         tsTrailActive: Cell Bool,
-        tsSlotTrail: Cell (List (Int, Option Type, Bool)),
-        tsNamedTrail: Cell (List (String, Option Type)),
+        tsTrailDepth: Cell Int,
+        tsTrailOps: Cell Int,
+        tsSlotTrail: Vec (Int, Option Type, Bool),
+        tsNamedTrail: Vec (String, Option Type),
+        tsNumLitKind: Map Int Bool,
+        tsNumLitTrail: Vec (Int, Option Bool),
+        tsPolyOrigin: Map Int (List Int),
+        tsPolyOriginTrail: Vec (Int, Option (List Int)),
     },
 }
 
@@ -129,8 +167,14 @@ pub def tySubstNew(): TySubst = TySubst {
     tsWatchedSparse: mapNew(),
     tsTouchedSlots: cell Nil,
     tsTrailActive: cell false,
-    tsSlotTrail: cell Nil,
-    tsNamedTrail: cell Nil,
+    tsTrailDepth: cell 0,
+    tsTrailOps: cell 0,
+    tsSlotTrail: vecNew(),
+    tsNamedTrail: vecNew(),
+    tsNumLitKind: mapNew(),
+    tsNumLitTrail: vecNew(),
+    tsPolyOrigin: mapNew(),
+    tsPolyOriginTrail: vecNew(),
 }
 
 // Dense flat-array-backed substitution for `InferCtx.subst`, where fresh tyvar IDs grow
@@ -145,9 +189,17 @@ pub def tySubstWithCap(cap: Int): TySubst = TySubst {
     tsWatchedSparse: mapNew(),
     tsTouchedSlots: cell Nil,
     tsTrailActive: cell false,
-    tsSlotTrail: cell Nil,
-    tsNamedTrail: cell Nil,
+    tsTrailDepth: cell 0,
+    tsTrailOps: cell 0,
+    tsSlotTrail: vecNew(),
+    tsNamedTrail: vecNew(),
+    tsNumLitKind: mapNew(),
+    tsNumLitTrail: vecNew(),
+    tsPolyOrigin: mapNew(),
+    tsPolyOriginTrail: vecNew(),
 }
+
+pub def tySubstTrailOps(sub: TySubst): Int = @sub.tsTrailOps
 
 pub def tySubstSetWatched(sub: TySubst, watched: MutArray Bool): Void = {
     sub.tsWatched <- Some(watched)
@@ -197,7 +249,133 @@ pub def substGetSlot(sub: TySubst, slot: Int): Option Type =
         if (slot < arrayLen(arr)) arrayGet(arr, slot) else None
     }
 
+def intListContains(xs: List Int, target: Int): Bool = match xs {
+    Nil -> false,
+    Cons(h, t) -> if (h == target) true else intListContains(t, target),
+}
+
+def intListMergeUnique(base: List Int, extras: List Int): (List Int, Bool) = match extras {
+    Nil -> (base, false),
+    Cons(h, t) ->
+        if (intListContains(base, h)) intListMergeUnique(base, t)
+        else {
+            let (merged, _) = intListMergeUnique(Cons(h, base), t);
+            (merged, true)
+        },
+}
+
+pub def tySubstAddPolyOrigin(sub: TySubst, slot: Int, origins: List Int): Void =
+    match origins {
+        Nil -> (),
+        _ -> {
+            let prevOpt = mapGet(sub.tsPolyOrigin, slot);
+            let prev = match prevOpt { Some(xs) -> xs, None -> Nil };
+            let (merged, changed) = intListMergeUnique(prev, origins);
+            if (changed) {
+                if (@sub.tsTrailActive) {
+                    vecPush(sub.tsPolyOriginTrail, (slot, prevOpt));
+                    sub.tsTrailOps <- @sub.tsTrailOps + 1
+                };
+                mapInsert(sub.tsPolyOrigin, slot, merged)
+            }
+        },
+    }
+
+def tySubstCollectPolyOriginsRec(sub: TySubst, ty: Type, acc: Cell (List Int)): Void = match ty {
+    TyFresh(s) -> match mapGet(sub.tsPolyOrigin, s) {
+        Some(os) -> {
+            let (merged, _) = intListMergeUnique(@acc, os);
+            acc <- merged
+        },
+        None -> (),
+    },
+    TyComp(f, x) -> {
+        tySubstCollectPolyOriginsRec(sub, f, acc);
+        tySubstCollectPolyOriginsRec(sub, x, acc)
+    },
+    TyTuple(ts) -> forEach(ts, t -> tySubstCollectPolyOriginsRec(sub, t, acc)),
+    TyArr(m, ps, r) -> {
+        tySubstCollectPolyOriginsRec(sub, m, acc);
+        forEach(ps, t -> tySubstCollectPolyOriginsRec(sub, t, acc));
+        tySubstCollectPolyOriginsRec(sub, r, acc)
+    },
+    _ -> (),
+}
+
+def tySubstPropagateOriginsToTypeRec(sub: TySubst, ty: Type, origins: List Int): Void = match ty {
+    TyFresh(s) -> tySubstAddPolyOrigin(sub, s, origins),
+    TyComp(f, x) -> {
+        tySubstPropagateOriginsToTypeRec(sub, f, origins);
+        tySubstPropagateOriginsToTypeRec(sub, x, origins)
+    },
+    TyTuple(ts) -> forEach(ts, t -> tySubstPropagateOriginsToTypeRec(sub, t, origins)),
+    TyArr(m, ps, r) -> {
+        tySubstPropagateOriginsToTypeRec(sub, m, origins);
+        forEach(ps, t -> tySubstPropagateOriginsToTypeRec(sub, t, origins));
+        tySubstPropagateOriginsToTypeRec(sub, r, origins)
+    },
+    _ -> (),
+}
+
+pub def tySubstPropagatePolyOrigin(sub: TySubst, srcTy: Type, dstTy: Type): Void =
+    if (mapLen(sub.tsPolyOrigin) > 0) {
+        let acc: Cell (List Int) = cell Nil;
+        tySubstCollectPolyOriginsRec(sub, srcTy, acc);
+        tySubstCollectPolyOriginsRec(sub, zonkTypeReadOnly(sub, srcTy), acc);
+        match @acc {
+            Nil -> (),
+            os -> tySubstPropagateOriginsToTypeRec(sub, zonkTypeReadOnly(sub, dstTy), os),
+        }
+    }
+
+pub def tySubstGetPolyOrigins(sub: TySubst, slot: Int): List Int =
+    if (mapLen(sub.tsPolyOrigin) == 0) Nil
+    else match mapGet(sub.tsPolyOrigin, slot) {
+        Some(os) -> os,
+        None -> Nil,
+    }
+
+pub def tySubstClearPolyOrigins(sub: TySubst): Void =
+    if (!@sub.tsTrailActive && mapLen(sub.tsPolyOrigin) > 0) {
+        mapClear(sub.tsPolyOrigin)
+    }
+
+pub def tySubstSlotTrailLen(sub: TySubst): Int = vecLen(sub.tsSlotTrail)
+
+pub def tySubstCollectBoundPolySince(sub: TySubst, startIdx: Int): List (Int, Int) =
+    if (mapLen(sub.tsPolyOrigin) == 0) Nil
+    else {
+        let n = vecLen(sub.tsSlotTrail);
+        let i = cell startIdx;
+        let out: Cell (List (Int, Int)) = cell Nil;
+        while (@i < n) {
+            let idx = @i;
+            match vecGet(sub.tsSlotTrail, idx) {
+                Some((slot, None, _)) -> match mapGet(sub.tsPolyOrigin, slot) {
+                    Some(os) -> forEach(os, rootPs -> out <- Cons((rootPs, slot), @out)),
+                    None -> (),
+                },
+                _ -> (),
+            };
+            i <- idx + 1
+        };
+        @out
+    }
+
 pub def substInsertSlot(sub: TySubst, slot: Int, ty: Type): Void = {
+    if (mapLen(sub.tsPolyOrigin) > 0) {
+        let zty = zonkTypeReadOnly(sub, ty);
+        match mapGet(sub.tsPolyOrigin, slot) {
+            Some(slotOrigins) -> tySubstPropagateOriginsToTypeRec(sub, zty, slotOrigins),
+            None -> (),
+        };
+        let tyOrigins: Cell (List Int) = cell Nil;
+        tySubstCollectPolyOriginsRec(sub, zty, tyOrigins);
+        match @tyOrigins {
+            Nil -> (),
+            os -> tySubstAddPolyOrigin(sub, slot, os),
+        }
+    };
     let wasWatched = match @sub.tsWatched {
         Some(w) if (slot >= 0 && slot < arrayLen(w) && arrayGet(w, slot)) -> {
             arraySet(w, slot, false);
@@ -213,7 +391,8 @@ pub def substInsertSlot(sub: TySubst, slot: Int, ty: Type): Void = {
     };
     if (!sub.tsUseFlat || slot < 0 || slot >= freshFlatMaxSlot()) {
         if (@sub.tsTrailActive) {
-            sub.tsSlotTrail <- Cons((slot, mapGet(sub.tsFreshSparse, slot), wasWatched), @sub.tsSlotTrail)
+            vecPush(sub.tsSlotTrail, (slot, mapGet(sub.tsFreshSparse, slot), wasWatched));
+            sub.tsTrailOps <- @sub.tsTrailOps + 1
         };
         mapInsert(sub.tsFreshSparse, slot, ty)
     } else {
@@ -221,7 +400,8 @@ pub def substInsertSlot(sub: TySubst, slot: Int, ty: Type): Void = {
         let arr = if (slot < arrayLen(arr0)) arr0 else growTySubstFlat(sub.tsFresh, slot);
         let prevOpt = arrayGet(arr, slot);
         if (@sub.tsTrailActive) {
-            sub.tsSlotTrail <- Cons((slot, prevOpt, wasWatched), @sub.tsSlotTrail)
+            vecPush(sub.tsSlotTrail, (slot, prevOpt, wasWatched));
+            sub.tsTrailOps <- @sub.tsTrailOps + 1
         };
         match prevOpt {
             None -> sub.tsFreshLen <- @sub.tsFreshLen + 1,
@@ -234,7 +414,8 @@ pub def substInsertSlot(sub: TySubst, slot: Int, ty: Type): Void = {
 pub def substRemoveSlot(sub: TySubst, slot: Int): Void =
     if (!sub.tsUseFlat || slot < 0 || slot >= freshFlatMaxSlot()) {
         if (@sub.tsTrailActive) {
-            sub.tsSlotTrail <- Cons((slot, mapGet(sub.tsFreshSparse, slot), false), @sub.tsSlotTrail)
+            vecPush(sub.tsSlotTrail, (slot, mapGet(sub.tsFreshSparse, slot), false));
+            sub.tsTrailOps <- @sub.tsTrailOps + 1
         };
         let _ = mapRemove(sub.tsFreshSparse, slot);
         ()
@@ -245,7 +426,8 @@ pub def substRemoveSlot(sub: TySubst, slot: Int): Void =
             match prevOpt {
                 Some(_) -> {
                     if (@sub.tsTrailActive) {
-                        sub.tsSlotTrail <- Cons((slot, prevOpt, false), @sub.tsSlotTrail)
+                        vecPush(sub.tsSlotTrail, (slot, prevOpt, false));
+                        sub.tsTrailOps <- @sub.tsTrailOps + 1
                     };
                     arraySet(arr, slot, None);
                     sub.tsFreshLen <- @sub.tsFreshLen - 1
@@ -279,49 +461,154 @@ def substRestoreSlotRaw(sub: TySubst, slot: Int, prevOpt: Option Type): Void =
         }
     }
 
-pub def tySubstBeginTxn(sub: TySubst): List Int = {
+pub def tySubstMarkNumLit(sub: TySubst, ty: Type, isFloat: Bool): Void = match ty {
+    TyFresh(slot) -> {
+        if (@sub.tsTrailActive) {
+            vecPush(sub.tsNumLitTrail, (slot, mapGet(sub.tsNumLitKind, slot)));
+            sub.tsTrailOps <- @sub.tsTrailOps + 1
+        };
+        mapInsert(sub.tsNumLitKind, slot, isFloat)
+    },
+    _ -> (),
+}
+
+pub def prettyTypeForOrigin(sub: TySubst, ty: Type): String = {
+    let zt = zonkType(sub, ty);
+    if (mapLen(sub.tsNumLitKind) > 0) {
+        match zt {
+            TyFresh(slot) -> match mapGet(sub.tsNumLitKind, slot) {
+                Some(isFl) -> if (isFl) "Float" else "Int",
+                None -> prettyType(zt),
+            },
+            _ -> prettyType(zt),
+        }
+    } else prettyType(zt)
+}
+
+pub data TySubstTxnMark {
+    TySubstTxnMark {
+        tstmSlotLen: Int,
+        tstmNamedLen: Int,
+        tstmNumLitLen: Int,
+        tstmPolyOriginLen: Int,
+        tstmPrevTouched: List Int,
+    },
+}
+
+def tySubstUnwindToMarks(sub: TySubst, slotMark: Int, namedMark: Int, numLitMark: Int, polyOriginMark: Int): Void = {
+    while (vecLen(sub.tsSlotTrail) > slotMark) {
+        match vecPop(sub.tsSlotTrail) {
+            Some((slot, prevOpt, wasWatched)) -> {
+                sub.tsTrailOps <- @sub.tsTrailOps + 1;
+                substRestoreSlotRaw(sub, slot, prevOpt);
+                if (wasWatched) { tySubstWatchSlot(sub, slot) }
+            },
+            None -> (),
+        }
+    };
+    while (vecLen(sub.tsNamedTrail) > namedMark) {
+        match vecPop(sub.tsNamedTrail) {
+            Some((k, prevOpt)) -> {
+                sub.tsTrailOps <- @sub.tsTrailOps + 1;
+                match prevOpt {
+                    Some(t) -> mapInsert(sub.tsNamed, k, t),
+                    None -> { let _ = mapRemove(sub.tsNamed, k); () },
+                }
+            },
+            None -> (),
+        }
+    };
+    while (vecLen(sub.tsNumLitTrail) > numLitMark) {
+        match vecPop(sub.tsNumLitTrail) {
+            Some((slot, prevOpt)) -> {
+                sub.tsTrailOps <- @sub.tsTrailOps + 1;
+                match prevOpt {
+                    Some(b) -> mapInsert(sub.tsNumLitKind, slot, b),
+                    None -> { let _ = mapRemove(sub.tsNumLitKind, slot); () },
+                }
+            },
+            None -> (),
+        }
+    };
+    while (vecLen(sub.tsPolyOriginTrail) > polyOriginMark) {
+        match vecPop(sub.tsPolyOriginTrail) {
+            Some((slot, prevOpt)) -> {
+                sub.tsTrailOps <- @sub.tsTrailOps + 1;
+                match prevOpt {
+                    Some(os) -> mapInsert(sub.tsPolyOrigin, slot, os),
+                    None -> { let _ = mapRemove(sub.tsPolyOrigin, slot); () },
+                }
+            },
+            None -> (),
+        }
+    }
+}
+
+pub def tySubstPushTxn(sub: TySubst): TySubstTxnMark = {
+    let mark = TySubstTxnMark {
+        tstmSlotLen: vecLen(sub.tsSlotTrail),
+        tstmNamedLen: vecLen(sub.tsNamedTrail),
+        tstmNumLitLen: vecLen(sub.tsNumLitTrail),
+        tstmPolyOriginLen: vecLen(sub.tsPolyOriginTrail),
+        tstmPrevTouched: @sub.tsTouchedSlots,
+    };
+    sub.tsTrailDepth <- @sub.tsTrailDepth + 1;
     sub.tsTrailActive <- true;
-    sub.tsSlotTrail <- Nil;
-    sub.tsNamedTrail <- Nil;
+    mark
+}
+
+pub def tySubstCommitNestedTxn(sub: TySubst, _mark: TySubstTxnMark): Void = {
+    let nextDepth = @sub.tsTrailDepth - 1;
+    if (nextDepth <= 0) {
+        sub.tsTrailDepth <- 0;
+        sub.tsTrailActive <- false;
+        vecClear(sub.tsSlotTrail);
+        vecClear(sub.tsNamedTrail);
+        vecClear(sub.tsNumLitTrail);
+        vecClear(sub.tsPolyOriginTrail)
+    } else {
+        sub.tsTrailDepth <- nextDepth;
+        sub.tsTrailActive <- true
+    }
+}
+
+pub def tySubstRollbackNestedTxn(sub: TySubst, mark: TySubstTxnMark): Void = {
+    sub.tsTrailActive <- false;
+    tySubstUnwindToMarks(sub, mark.tstmSlotLen, mark.tstmNamedLen, mark.tstmNumLitLen, mark.tstmPolyOriginLen);
+    let nextDepth = @sub.tsTrailDepth - 1;
+    if (nextDepth <= 0) {
+        sub.tsTrailDepth <- 0;
+        sub.tsTrailActive <- false
+    } else {
+        sub.tsTrailDepth <- nextDepth;
+        sub.tsTrailActive <- true
+    };
+    sub.tsTouchedSlots <- mark.tstmPrevTouched
+}
+
+pub def tySubstBeginTxn(sub: TySubst): List Int = {
+    vecClear(sub.tsSlotTrail);
+    vecClear(sub.tsNamedTrail);
+    vecClear(sub.tsNumLitTrail);
+    vecClear(sub.tsPolyOriginTrail);
+    sub.tsTrailDepth <- 1;
+    sub.tsTrailActive <- true;
     @sub.tsTouchedSlots
 }
 
 pub def tySubstCommitTxn(sub: TySubst): Void = {
+    sub.tsTrailDepth <- 0;
     sub.tsTrailActive <- false;
-    sub.tsSlotTrail <- Nil;
-    sub.tsNamedTrail <- Nil
+    vecClear(sub.tsSlotTrail);
+    vecClear(sub.tsNamedTrail);
+    vecClear(sub.tsNumLitTrail);
+    vecClear(sub.tsPolyOriginTrail)
 }
 
 pub def tySubstRollbackTxn(sub: TySubst, savedTouched: List Int): Void = {
     sub.tsTrailActive <- false;
-    let curSlot = cell (@sub.tsSlotTrail);
-    let goSlot = cell true;
-    while (@goSlot) {
-        match @curSlot {
-            Nil -> goSlot <- false,
-            Cons((slot, prevOpt, wasWatched), rest) -> {
-                substRestoreSlotRaw(sub, slot, prevOpt);
-                if (wasWatched) { tySubstWatchSlot(sub, slot) };
-                curSlot <- rest
-            },
-        }
-    };
-    let curNamed = cell (@sub.tsNamedTrail);
-    let goNamed = cell true;
-    while (@goNamed) {
-        match @curNamed {
-            Nil -> goNamed <- false,
-            Cons((k, prevOpt), rest) -> {
-                match prevOpt {
-                    Some(t) -> mapInsert(sub.tsNamed, k, t),
-                    None -> { let _ = mapRemove(sub.tsNamed, k); () },
-                };
-                curNamed <- rest
-            },
-        }
-    };
-    sub.tsSlotTrail <- Nil;
-    sub.tsNamedTrail <- Nil;
+    tySubstUnwindToMarks(sub, 0, 0, 0, 0);
+    sub.tsTrailDepth <- 0;
     sub.tsTouchedSlots <- savedTouched
 }
 
@@ -336,7 +623,8 @@ pub def substInsert(sub: TySubst, v: String, ty: Type): Void = {
     if (slot >= 0) substInsertSlot(sub, slot, ty)
     else {
         if (@sub.tsTrailActive) {
-            sub.tsNamedTrail <- Cons((v, mapGet(sub.tsNamed, v)), @sub.tsNamedTrail)
+            vecPush(sub.tsNamedTrail, (v, mapGet(sub.tsNamed, v)));
+            sub.tsTrailOps <- @sub.tsTrailOps + 1
         };
         mapInsert(sub.tsNamed, v, ty)
     }
@@ -347,7 +635,8 @@ pub def substRemove(sub: TySubst, v: String): Void = {
     if (slot >= 0) substRemoveSlot(sub, slot)
     else {
         if (@sub.tsTrailActive) {
-            sub.tsNamedTrail <- Cons((v, mapGet(sub.tsNamed, v)), @sub.tsNamedTrail)
+            vecPush(sub.tsNamedTrail, (v, mapGet(sub.tsNamed, v)));
+            sub.tsTrailOps <- @sub.tsTrailOps + 1
         };
         let _ = mapRemove(sub.tsNamed, v);
         ()
@@ -667,6 +956,7 @@ pub data ParFrozenCtx {
         pfcInstByConcept: FrozenMap (List FrozenInstanceInfo),
         pfcConceptMethods: FrozenMap (String, Int),
         pfcDefModOwner: FrozenMap String,
+        pfcExplicitFnSigs: FrozenMap Scheme,
     },
 }
 
@@ -694,6 +984,8 @@ pub data InferCtx {
     kindSubst: Map String Kind,
     mutTyConKinds: Map String Kind,
     wanted: Cell (List WantedConstraint),
+    pendingFields: Cell (List PendingFieldConstraint),
+    pendingNumLits: Cell (List PendingNumLit),
     mutAliasReg: Map String (List String, Type),
     mutAdtReg: Map String AdtInfo,
     mutAdtNames: Vec String,
@@ -710,9 +1002,20 @@ pub data InferCtx {
     warnedDep: Map String Bool,
     suppressWarnDep: Cell Bool,
     curMod: Cell String,
+    curDefIdent: Cell String,
     curGiven: Cell (List ConstraintSpec),
     curAnnotVs: Cell (List String),
     mutDefModOwner: Map String String,
+    mutExplicitFnSigs: Map String Scheme,
+    mutForwardPhEntries: Cell (List (String, Type)),
+    ambigCallCount: Cell Int,
+    ambigQualMap: Cell (Map String String),
+    ambigActivePolySlots: Map Int Bool,
+    ambigTaintedPolySlots: Map Int Bool,
+    ambigPolyRefSlots: Cell (List Int),
+    ambigPolyRefLen: Cell Int,
+    ambigPolyLiveUseSlots: Cell (List (Int, Int)),
+    ambigPolyLiveUseLen: Cell Int,
     scopedCache: Map String Bool,
     usedGlobalFieldInferFids: Map Int Bool,
     deferredSkipPhBySlot: Map Int String,
@@ -727,6 +1030,7 @@ pub data InferCtx {
     specPauseMaxDepth: Cell Int,
     sawConcSink: Cell Bool,
     queryLogRev: Cell (Option (Cell (List ConceptQueryDep))),
+    probeUnwrapTry: Bool,
     frozenCtx: Option ParFrozenCtx,
 }
 
@@ -821,6 +1125,11 @@ pub def ctxHasTyConKind(ctx: InferCtx, name: String): Bool = match ctx.frozenCtx
 pub def ctxGetAlias(ctx: InferCtx, name: String): Option (List String, Type) = match ctx.frozenCtx {
     Some(fc) -> frozenMapGet(fc.pfcAliasReg, name),
     None -> mapGet(ctx.mutAliasReg, name),
+}
+
+pub def ctxGetExplicitFnSig(ctx: InferCtx, name: String): Option Scheme = match ctx.frozenCtx {
+    Some(fc) -> frozenMapGet(fc.pfcExplicitFnSigs, name),
+    None -> mapGet(ctx.mutExplicitFnSigs, name),
 }
 
 pub def ctxGetAdt(ctx: InferCtx, name: String): Option AdtInfo = match ctx.frozenCtx {
@@ -937,6 +1246,14 @@ pub def stripDotPrefix(name: String): String = {
     if (d >= 0 && d + 1 < n) strSlice(name, d + 1, n) else name
 }
 
+pub def typeContainsFresh(t: Type): Bool = match t {
+    TyFresh(_) -> true,
+    TyTuple(ts) -> any(ts, typeContainsFresh),
+    TyArr(m, ps, r) -> typeContainsFresh(m) || any(ps, typeContainsFresh) || typeContainsFresh(r),
+    TyComp(a, b) -> typeContainsFresh(a) || typeContainsFresh(b),
+    _ -> false,
+}
+
 pub data EnvBase {
     EnvBaseMap(Map String Scheme),
     EnvBaseFrozen(FrozenMap Scheme, Option (FrozenMap Scheme)),
@@ -966,6 +1283,66 @@ def assocLookupWithDepth(xs: List (String, Scheme), ds: List Int, key: String): 
             if (k == key) Some((v, 0)) else assocLookupWithDepth(rx, Nil, key),
         _ -> None,
     }
+
+def maybePushCandKey(curMod: String, wantQual: Bool, rawKey: String, outRev: Cell (List String)): Void = {
+    if (strLen(rawKey) == 0 || strByteAt(rawKey, 0) == 46 || strStartsWith(rawKey, "__") || strStartsWith(rawKey, "$gs$")) {
+        ()
+    } else if (strStartsWith(rawKey, "$root.")) {
+        if (curMod == "") {
+            let shortNm = strSlice(rawKey, 6, strLen(rawKey));
+            if (strLen(shortNm) > 0 && strByteAt(shortNm, 0) != 36) outRev <- Cons(shortNm, @outRev)
+        }
+    } else if (strByteAt(rawKey, 0) == 36) {
+        ()
+    } else if (wantQual) {
+        outRev <- Cons(rawKey, @outRev)
+    } else {
+        let d = lastDotIndex(rawKey);
+        if (d < 0) {
+            outRev <- Cons(rawKey, @outRev)
+        } else if (curMod != "" && strSlice(rawKey, 0, d) == curMod) {
+            let shortNm = strSlice(rawKey, d + 1, strLen(rawKey));
+            if (strLen(shortNm) > 0 && strByteAt(shortNm, 0) != 36) outRev <- Cons(shortNm, @outRev)
+        } else ()
+    }
+}
+
+def envBasePushCandKeys(base: EnvBase, curMod: String, wantQual: Bool, outRev: Cell (List String)): Void = match base {
+    EnvBaseMap(m) -> forEach(mapKeys(m), k -> maybePushCandKey(curMod, wantQual, k, outRev)),
+    EnvBaseFrozen(fb, ovOpt) -> {
+        let i = cell 0;
+        while (@i < fb.fmLen) {
+            let idx = @i;
+            maybePushCandKey(curMod, wantQual, immArrayGet(fb.fmKeys, idx), outRev);
+            i <- idx + 1
+        };
+        match ovOpt {
+            Some(ov) -> {
+                let j = cell 0;
+                while (@j < ov.fmLen) {
+                    let idx = @j;
+                    maybePushCandKey(curMod, wantQual, immArrayGet(ov.fmKeys, idx), outRev);
+                    j <- idx + 1
+                }
+            },
+            None -> (),
+        }
+    },
+}
+
+pub def envCandidateNames(ctx: InferCtx, env: TypeEnv, target: String): List String = {
+    let curMod = @ctx.curMod;
+    let wantQual = lastDotIndex(target) >= 0;
+    let outRev: Cell (List String) = cell Nil;
+    forEach(env.locals, pair -> {
+        let (nm, _) = pair;
+        if (strLen(nm) > 0 && strByteAt(nm, 0) != 46 && strByteAt(nm, 0) != 36) {
+            outRev <- Cons(nm, @outRev)
+        }
+    });
+    envBasePushCandKeys(env.base, curMod, wantQual, outRev);
+    @outRev
+}
 
 pub def envLookup(env: TypeEnv, name: String): Option Scheme =
     match assocLookup(env.locals, name) {
@@ -1097,17 +1474,64 @@ pub def freshModeVar(ctx: InferCtx): Type
     TyFresh(n * 2 + 1)
 }
 
+// Ownership predicate kept next to `freshVar` / `freshModeVar` so encoding (`2*n` / `2*n+1`)
+// and ownership comparison (`(slot >> 1) <= baseUnique`) share a single source of truth.
+pub def freshSlotOwnedBefore(slot: Int, baseUnique: Int): Bool =
+    slot < 0 || (slot >> 1) <= baseUnique
+
+pub def importTrialTypeRec(ctx: InferCtx, baseUnique: Int, remap: Map Int Type, ty: Type): Type = match ty {
+    TyVoid -> TyVoid,
+    TyCon(_) -> ty,
+    TyVar(_) -> ty,
+    TyFresh(slot) ->
+        if (freshSlotOwnedBefore(slot, baseUnique)) ty
+        else match mapGet(remap, slot) {
+            Some(mapped) -> mapped,
+            None -> {
+                let nt = if (freshSlotIsMode(slot)) freshModeVar(ctx) else freshVar(ctx);
+                mapInsert(remap, slot, nt);
+                nt
+            },
+        },
+    TyComp(a, b) -> TyComp(
+        importTrialTypeRec(ctx, baseUnique, remap, a),
+        importTrialTypeRec(ctx, baseUnique, remap, b)
+    ),
+    TyTuple(es) -> TyTuple(listMap(es, e -> importTrialTypeRec(ctx, baseUnique, remap, e))),
+    TyArr(m, ps, r) -> TyArr(
+        importTrialTypeRec(ctx, baseUnique, remap, m),
+        listMap(ps, p -> importTrialTypeRec(ctx, baseUnique, remap, p)),
+        importTrialTypeRec(ctx, baseUnique, remap, r)
+    ),
+}
+
+pub def importTrialType(ctx: InferCtx, baseUnique: Int, ty: Type): Type =
+    importTrialTypeRec(ctx, baseUnique, mapNew(), ty)
+
 pub def typeErr(sp: Span, msg: String): String =
     formatSpanDiag("Type error", sp, msg)
 
 pub def typeErrHint(sp: Span, msg: String, hint: String): String =
     formatSpanDiagHint("Type error", sp, msg, hint)
 
-def typeMismatchErr(sp: Span, expected: String, found: String): String =
+pub def typeErrNotes(sp: Span, msg: String, notes: List DiagNote, hintOpt: Option String): String =
+    formatSpanDiagNotes("Type error", sp, msg, notes, hintOpt)
+
+def originToNotes(origin: ExpectedOrigin): List DiagNote = match origin {
+    EoNone -> Nil,
+    EoAt(osp, omsg) -> [DiagNote { dnSpan: osp, dnMsg: omsg }],
+}
+
+def typeMismatchErrWithOrigin(sp: Span, expected: String, found: String, origin: ExpectedOrigin): String = {
+    let notes = originToNotes(origin);
     match diagSpanTerm(sp) {
-        Some(term) -> formatSpanDiagNoNear("Type error", sp, "`" + term + "` has type `" + found + "`, expected `" + expected + "`"),
-        None -> typeErr(sp, "expected `" + expected + "`, found `" + found + "`"),
+        Some(term) -> formatSpanDiagNoNearNotes("Type error", sp, "`" + term + "` has type `" + found + "`, expected `" + expected + "`", notes, None),
+        None -> formatSpanDiagNotes("Type error", sp, "expected `" + expected + "`, found `" + found + "`", notes, None),
     }
+}
+
+def typeMismatchErr(sp: Span, expected: String, found: String): String =
+    typeMismatchErrWithOrigin(sp, expected, found, EoNone)
 
 pub def pitfallNameHint(name: String): Option String =
     if (name == "Some" || name == "None") Some("import with `use std.option.{Option, Some, None}`")
@@ -1311,7 +1735,7 @@ pub def zonkScheme(subst: TySubst, scm: Scheme): Scheme =
         None -> scm,
     }
 
-def zonkTypeReadOnly(subst: TySubst, ty: Type): Type = match ty {
+pub def zonkTypeReadOnly(subst: TySubst, ty: Type): Type = match ty {
     TyVoid -> TyVoid,
     TyCon(_) -> ty,
     TyFresh(slot) -> match substGetSlot(subst, slot) {
@@ -1340,6 +1764,25 @@ def zonkTypeExceptReadOnly(subst: TySubst, bound: List String, ty: Type): Type =
     TyTuple(es) -> TyTuple(listMap(es, t -> zonkTypeExceptReadOnly(subst, bound, t))),
     TyArr(m, ps, r) -> TyArr(zonkTypeExceptReadOnly(subst, bound, m), listMap(ps, t -> zonkTypeExceptReadOnly(subst, bound, t)), zonkTypeExceptReadOnly(subst, bound, r)),
 }
+
+pub def zonkTypeListReadOnly(subst: TySubst, ts: List Type): List Type =
+    listMap(ts, t -> zonkTypeReadOnly(subst, t))
+
+pub def zonkSchemeReadOnly(subst: TySubst, scm: Scheme): Scheme =
+    if (substLen(subst) == 0) scm
+    else match scm {
+        ScmMono(t) -> ScmMono(zonkTypeReadOnly(subst, t)),
+        ScmPoly(vs, t) -> ScmPoly(vs, zonkTypeExceptReadOnly(subst, vs, t)),
+        ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(
+            vs,
+            listMap(cs, (c: ConstraintSpec) -> ConstraintSpec {
+                conceptName: c.conceptName,
+                typeArgs: listMap(c.typeArgs, a -> zonkTypeExceptReadOnly(subst, vs, a)),
+            }),
+            zonkTypeExceptReadOnly(subst, vs, t)
+        ),
+        ScmSlot -> ScmSlot,
+    }
 
 // Read-only scheme body zonk (zero path-compression writes to `subst`), safe while temporary
 // rigid/FunDep bindings in `tsNamed` are in scope and may be removed via `substRemove`.
@@ -1607,7 +2050,24 @@ def zonkEnsuresOptTrack(subst: TySubst, ecs: List EnsuresClause, trackRig: Bool,
 
 def zonkFormOptTrack(subst: TySubst, f: Form, trackRig: Bool, sawRig: Cell Bool): Option Form = {
     let nodeOpt: Option Expr = match f.node {
-        ExLit(_) -> None,
+        ExLit(lit) -> match lit {
+            LitPendingInt(_, v64, opt32) -> match zonkType(subst, schemeBody(f.ty)) {
+                TyCon("Int32") -> Some(ExLit(LitInt32(match opt32 { Some(n) -> n, None -> v64 }))),
+                TyCon("Int") -> Some(ExLit(LitInt(v64))),
+                TyVar(_) -> None,
+                TyFresh(_) -> None,
+                _ -> Some(ExLit(LitInt(v64))),
+            },
+            LitInt(v64) -> match zonkType(subst, schemeBody(f.ty)) {
+                TyCon("Int32") -> Some(ExLit(LitInt32(v64))),
+                _ -> None,
+            },
+            LitFloat(fv) -> match zonkType(subst, schemeBody(f.ty)) {
+                TyCon("Float32") -> Some(ExLit(LitFloat32(floatToF32(fv)))),
+                _ -> None,
+            },
+            _ -> None,
+        },
         ExVar(_) -> None,
         ExBreak -> None,
         ExContinue -> None,
@@ -1801,6 +2261,7 @@ def zonkFormOptTrack(subst: TySubst, f: Form, trackRig: Bool, sawRig: Cell Bool)
                 )),
             }
         },
+        ExAmbigCond(_) -> None,
     };
     let tyo = zonkSchemeOptTrack(subst, f.ty, trackRig, sawRig);
     match (nodeOpt, tyo) {
@@ -1906,6 +2367,53 @@ pub def normalizeDiagTypePair(t1: Type, t2: Type): (Type, Type) = {
     (n1, n2)
 }
 
+def bindFreshVarWithOrigin(
+    subst: TySubst,
+    slot: Int,
+    ty: Type,
+    sp: Span,
+    origin: ExpectedOrigin,
+    slotIsExpected: Bool
+): Result Void String =
+    if (mapLen(subst.tsNumLitKind) == 0) bindFreshVar(subst, slot, ty, sp)
+    else match mapGet(subst.tsNumLitKind, slot) {
+        None -> bindFreshVar(subst, slot, ty, sp),
+        Some(isFl) -> {
+            let z = zonkType(subst, ty);
+            match z {
+                TyFresh(s2) ->
+                    if (slot == s2) Ok(())
+                    else match mapGet(subst.tsNumLitKind, s2) {
+                        Some(isFl2) if (isFl2 != isFl) -> {
+                            let s1Disp = if (isFl) "Float" else "Int";
+                            let s2Disp = if (isFl2) "Float" else "Int";
+                            if (slotIsExpected) Err(typeMismatchErrWithOrigin(sp, s1Disp, s2Disp, origin))
+                            else Err(typeMismatchErrWithOrigin(sp, s2Disp, s1Disp, origin))
+                        },
+                        _ -> {
+                            tySubstMarkNumLit(subst, z, isFl);
+                            substInsertSlot(subst, slot, z);
+                            Ok(())
+                        },
+                    },
+                TyVar(v2) ->
+                    if (parseFreshTyVarSlot(v2) == slot) Ok(())
+                    else { substInsertSlot(subst, slot, z); Ok(()) },
+                TyCon("$Error") -> { substInsertSlot(subst, slot, z); Ok(()) },
+                TyCon(n) if ((!isFl && (n == "Int" || n == "Int32")) || (isFl && (n == "Float" || n == "Float32"))) -> {
+                    substInsertSlot(subst, slot, z);
+                    Ok(())
+                },
+                _ -> {
+                    let litDisp = if (isFl) "Float" else "Int";
+                    let otherDisp = prettyType(z);
+                    if (slotIsExpected) Err(typeMismatchErrWithOrigin(sp, litDisp, otherDisp, origin))
+                    else Err(typeMismatchErrWithOrigin(sp, otherDisp, litDisp, origin))
+                },
+            }
+        },
+    }
+
 def bindFreshVar(subst: TySubst, slot: Int, ty: Type, sp: Span): Result Void String = {
     let z = zonkType(subst, ty);
     match z {
@@ -1938,16 +2446,20 @@ def bindTypeVar(subst: TySubst, v: String, ty: Type, sp: Span): Result Void Stri
     }
 }
 
-pub def unifyTypeLists(subst: TySubst, xs: List Type, ys: List Type, sp: Span): Result Void String
+pub def unifyTypeListsWithOrigin(subst: TySubst, xs: List Type, ys: List Type, sp: Span, origin: ExpectedOrigin): Result Void String
     ensures res -> match res { Ok(_) -> listLen(xs) == listLen(ys), Err(_) -> true }
 = match (xs, ys) {
     (Nil, Nil) -> Ok(()),
     (Cons(x, xr), Cons(y, yr)) -> {
-        unifyTypes(subst, x, y, sp)?;
-        unifyTypeLists(subst, xr, yr, sp)
+        unifyTypesWithOrigin(subst, x, y, sp, origin)?;
+        unifyTypeListsWithOrigin(subst, xr, yr, sp, origin)
     },
-    _ -> Err(typeErr(sp, "Arity mismatch in function or tuple types")),
+    _ -> Err(typeErrNotes(sp, "Arity mismatch in function or tuple types", originToNotes(origin), None)),
 }
+
+pub def unifyTypeLists(subst: TySubst, xs: List Type, ys: List Type, sp: Span): Result Void String
+    ensures res -> match res { Ok(_) -> listLen(xs) == listLen(ys), Err(_) -> true }
+= unifyTypeListsWithOrigin(subst, xs, ys, sp, EoNone)
 
 pub def tyError(): Type = TyCon("$Error")
 
@@ -1964,7 +2476,7 @@ pub def typeContainsError(ty: Type): Bool = match ty {
     _ -> false,
 }
 
-pub def unifyTypes(subst: TySubst, a0: Type, b0: Type, sp: Span): Result Void String = {
+pub def unifyTypesWithOrigin(subst: TySubst, a0: Type, b0: Type, sp: Span, origin: ExpectedOrigin): Result Void String = {
     let a = zonkType(subst, a0);
     let b = zonkType(subst, b0);
     match (a, b) {
@@ -1985,32 +2497,32 @@ pub def unifyTypes(subst: TySubst, a0: Type, b0: Type, sp: Span): Result Void St
             Ok(())
         },
         (TyVoid, TyVoid) -> Ok(()),
-        (TyCon(voidA), TyVoid) -> if (voidA == "Void") Ok(()) else Err(typeMismatchErr(sp, prettyType(a), "Void")),
-        (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErr(sp, "Void", prettyType(b))),
+        (TyCon(voidA), TyVoid) -> if (voidA == "Void") Ok(()) else Err(typeMismatchErrWithOrigin(sp, prettyType(a), "Void", origin)),
+        (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErrWithOrigin(sp, "Void", prettyType(b), origin)),
         (TyCon(na), TyCon(nb)) ->
             if (na == nb) Ok(())
             else if ((na == "$Local" && nb == "$Shared") || (na == "$Shared" && nb == "$Local")) {
-                Err(typeErr(sp, "cannot pass non-Send closure (captures local mutable state) where a thread-safe `Send` function is required"))
+                Err(typeErrNotes(sp, "cannot pass non-Send closure (captures local mutable state) where a thread-safe `Send` function is required", originToNotes(origin), None))
             } else if ((na == "$Scoped" && nb == "$Shared") || (na == "$Shared" && nb == "$Scoped")) {
-                Err(typeErr(sp, "cannot pass scoped closure (captures ScopedPtr) where a thread-safe `Send` function is required"))
+                Err(typeErrNotes(sp, "cannot pass scoped closure (captures ScopedPtr) where a thread-safe `Send` function is required", originToNotes(origin), None))
             } else if ((na == "$Scoped" && nb == "$Local") || (na == "$Local" && nb == "$Scoped")) {
-                Err(typeErr(sp, "cannot pass scoped closure (captures ScopedPtr) where an escaping closure is required"))
-            } else Err(typeMismatchErr(sp, prettyType(a), prettyType(b))),
+                Err(typeErrNotes(sp, "cannot pass scoped closure (captures ScopedPtr) where an escaping closure is required", originToNotes(origin), None))
+            } else Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
         (TyFresh(sa), TyFresh(sb)) ->
             if (sa == sb) Ok(())
-            else bindFreshVar(subst, sa, b, sp),
+            else bindFreshVarWithOrigin(subst, sa, b, sp, origin, true),
         (TyVar(va), TyFresh(sb)) ->
             if (parseFreshTyVarSlot(va) == sb) Ok(())
             else if (strLen(va) > 0 && strByteAt(va, 0) != 46) {
-                bindFreshVar(subst, sb, a, sp)
+                bindFreshVarWithOrigin(subst, sb, a, sp, origin, false)
             } else {
                 bindTypeVar(subst, va, b, sp)
             },
         (TyFresh(sa), TyVar(vb)) ->
             if (parseFreshTyVarSlot(vb) == sa) Ok(())
-            else bindFreshVar(subst, sa, b, sp),
-        (TyFresh(sa), _) -> bindFreshVar(subst, sa, b, sp),
-        (_, TyFresh(sb)) -> bindFreshVar(subst, sb, a, sp),
+            else bindFreshVarWithOrigin(subst, sa, b, sp, origin, true),
+        (TyFresh(sa), _) -> bindFreshVarWithOrigin(subst, sa, b, sp, origin, true),
+        (_, TyFresh(sb)) -> bindFreshVarWithOrigin(subst, sb, a, sp, origin, false),
         (TyVar(va), TyVar(vb)) ->
             if (va == vb) Ok(())
             else if (strLen(va) > 0 && strByteAt(va, 0) != 46 && strLen(vb) > 0 && strByteAt(vb, 0) == 46) {
@@ -2022,25 +2534,28 @@ pub def unifyTypes(subst: TySubst, a0: Type, b0: Type, sp: Span): Result Void St
         (_, TyVar(vb)) -> bindTypeVar(subst, vb, a, sp),
         (TyArr(m1, ps1, r1), TyArr(m2, ps2, r2)) -> {
             if (listLen(ps1) != listLen(ps2)) {
-                Err(typeErr(sp, "expected " + intToStr(listLen(ps1)) + " argument(s), found " + intToStr(listLen(ps2))))
+                Err(typeErrNotes(sp, "expected " + intToStr(listLen(ps1)) + " argument(s), found " + intToStr(listLen(ps2)), originToNotes(origin), None))
             } else {
-                unifyTypes(subst, m1, m2, sp)?;
-                unifyTypeLists(subst, ps1, ps2, sp)?;
-                unifyTypes(subst, r1, r2, sp)
+                unifyTypesWithOrigin(subst, m1, m2, sp, origin)?;
+                unifyTypeListsWithOrigin(subst, ps1, ps2, sp, origin)?;
+                unifyTypesWithOrigin(subst, r1, r2, sp, origin)
             }
         },
         (TyTuple(es1), TyTuple(es2)) -> {
             if (listLen(es1) != listLen(es2)) {
-                Err(typeErr(sp, "tuple has " + intToStr(listLen(es2)) + " element(s), expected " + intToStr(listLen(es1))))
-            } else unifyTypeLists(subst, es1, es2, sp)
+                Err(typeErrNotes(sp, "tuple has " + intToStr(listLen(es2)) + " element(s), expected " + intToStr(listLen(es1)), originToNotes(origin), None))
+            } else unifyTypeListsWithOrigin(subst, es1, es2, sp, origin)
         },
         (TyComp(b1, a1), TyComp(b2, a2)) -> {
-            unifyTypes(subst, b1, b2, sp)?;
-            unifyTypes(subst, a1, a2, sp)
+            unifyTypesWithOrigin(subst, b1, b2, sp, origin)?;
+            unifyTypesWithOrigin(subst, a1, a2, sp, origin)
         },
-        _ -> Err(typeMismatchErr(sp, prettyType(a), prettyType(b))),
+        _ -> Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
     }
 }
+
+pub def unifyTypes(subst: TySubst, a0: Type, b0: Type, sp: Span): Result Void String =
+    unifyTypesWithOrigin(subst, a0, b0, sp, EoNone)
 
 pub def renameTypeVarsForOverlap(ty: Type, prefix: String): Type = match ty {
     TyVar(v) -> TyVar(prefix + v),
@@ -2911,6 +3426,8 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         kindSubst: mapNew(),
         mutTyConKinds: mapWithCapacity(64),
         wanted: cell Nil,
+        pendingFields: cell Nil,
+        pendingNumLits: cell Nil,
         mutAliasReg: mapNew(),
         mutAdtReg: mapWithCapacity(128),
         mutAdtNames: vecWithCap(128),
@@ -2927,9 +3444,20 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         warnedDep: mapNew(),
         suppressWarnDep: cell false,
         curMod: cell "",
+        curDefIdent: cell "",
         curGiven: cell Nil,
         curAnnotVs: cell Nil,
         mutDefModOwner: mapWithCapacity(512),
+        mutExplicitFnSigs: mapNew(),
+        mutForwardPhEntries: cell Nil,
+        ambigCallCount: cell 0,
+        ambigQualMap: cell mapNew(),
+        ambigActivePolySlots: mapNew(),
+        ambigTaintedPolySlots: mapNew(),
+        ambigPolyRefSlots: cell Nil,
+        ambigPolyRefLen: cell 0,
+        ambigPolyLiveUseSlots: cell Nil,
+        ambigPolyLiveUseLen: cell 0,
         scopedCache: mapWithCapacity(64),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
@@ -2944,6 +3472,7 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         specPauseMaxDepth: cell 0,
         sawConcSink: cell false,
         queryLogRev: cell None,
+        probeUnwrapTry: false,
         frozenCtx: None,
     };
     let kStarNames = ["Int", "Int32", "Int64", "Float", "Float32", "Char", "String", "Bool", "Void", "Ptr", "ForeignPtr", "ScopedPtr", "AtomicInt", "$Local", "$Shared", "$Scoped"];
@@ -3010,6 +3539,8 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
         kindSubst: mapNew(),
         mutTyConKinds: ctx.mutTyConKinds,
         wanted: cell Nil,
+        pendingFields: cell Nil,
+        pendingNumLits: cell Nil,
         mutAliasReg: ctx.mutAliasReg,
         mutAdtReg: ctx.mutAdtReg,
         mutAdtNames: ctx.mutAdtNames,
@@ -3026,9 +3557,20 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
         warnedDep: mapNew(),
         suppressWarnDep: cell true,
         curMod: cell "",
+        curDefIdent: cell "",
         curGiven: cell Nil,
         curAnnotVs: cell Nil,
         mutDefModOwner: ctx.mutDefModOwner,
+        mutExplicitFnSigs: ctx.mutExplicitFnSigs,
+        mutForwardPhEntries: cell Nil,
+        ambigCallCount: ctx.ambigCallCount,
+        ambigQualMap: cell mapNew(),
+        ambigActivePolySlots: mapNew(),
+        ambigTaintedPolySlots: mapNew(),
+        ambigPolyRefSlots: cell Nil,
+        ambigPolyRefLen: cell 0,
+        ambigPolyLiveUseSlots: cell Nil,
+        ambigPolyLiveUseLen: cell 0,
         scopedCache: mapNew(),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
@@ -3043,8 +3585,87 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
         specPauseMaxDepth: cell 0,
         sawConcSink: cell false,
         queryLogRev: cell None,
+        probeUnwrapTry: false,
         frozenCtx: ctx.frozenCtx,
     }
+
+pub def makeAmbigProbeEnv(ctx: InferCtx, env: TypeEnv): TypeEnv = {
+    let zonkedLocals = listMap(env.locals, pair -> {
+        let (k, scm) = pair;
+        (k, zonkSchemeReadOnly(ctx.subst, scm))
+    });
+    TypeEnv {
+        locals: zonkedLocals,
+        localDepths: env.localDepths,
+        base: env.base,
+    }
+}
+
+pub def cloneInferCtxForAmbigProbe(ctx: InferCtx, allowTryUnwrap: Bool, inLoopVal: Bool): InferCtx = {
+    let pSub = tySubstNew();
+    if (mapLen(ctx.subst.tsPolyOrigin) > 0) {
+        forEach(mapEntries(ctx.subst.tsPolyOrigin), entry -> {
+            let (k, v) = entry;
+            mapInsert(pSub.tsPolyOrigin, k, v)
+        })
+    };
+    InferCtx {
+        unique: cell @ctx.unique,
+        subst: pSub,
+        kindUnique: cell @ctx.kindUnique,
+        kindSubst: mapNew(),
+        mutTyConKinds: ctx.mutTyConKinds,
+        wanted: cell Nil,
+        pendingFields: cell Nil,
+        pendingNumLits: cell Nil,
+        mutAliasReg: ctx.mutAliasReg,
+        mutAdtReg: ctx.mutAdtReg,
+        mutAdtNames: ctx.mutAdtNames,
+        mutCtorToAdt: ctx.mutCtorToAdt,
+        mutModeAdtSet: ctx.mutModeAdtSet,
+        mutTaintedTopSet: ctx.mutTaintedTopSet,
+        mutGlobalValSet: ctx.mutGlobalValSet,
+        mutExternSet: ctx.mutExternSet,
+        mutConceptReg: ctx.mutConceptReg,
+        instanceReg: cell @ctx.instanceReg,
+        syms: ctx.syms,
+        mutInstanceByConcept: ctx.mutInstanceByConcept,
+        mutConceptMethods: ctx.mutConceptMethods,
+        warnedDep: mapNew(),
+        suppressWarnDep: cell true,
+        curMod: cell @ctx.curMod,
+        curDefIdent: cell @ctx.curDefIdent,
+        curGiven: cell @ctx.curGiven,
+        curAnnotVs: cell @ctx.curAnnotVs,
+        mutDefModOwner: ctx.mutDefModOwner,
+        mutExplicitFnSigs: ctx.mutExplicitFnSigs,
+        mutForwardPhEntries: cell Nil,
+        ambigCallCount: ctx.ambigCallCount,
+        ambigQualMap: cell @ctx.ambigQualMap,
+        ambigActivePolySlots: ctx.ambigActivePolySlots,
+        ambigTaintedPolySlots: ctx.ambigTaintedPolySlots,
+        ambigPolyRefSlots: cell Nil,
+        ambigPolyRefLen: cell 0,
+        ambigPolyLiveUseSlots: ctx.ambigPolyLiveUseSlots,
+        ambigPolyLiveUseLen: ctx.ambigPolyLiveUseLen,
+        scopedCache: mapNew(),
+        usedGlobalFieldInferFids: mapNew(),
+        deferredSkipPhBySlot: mapNew(),
+        touchedSkipDefs: mapNew(),
+        touchedSkipDefsRev: cell Nil,
+        unannTracker: cell None,
+        pendingWarnsRev: None,
+        inLoop: cell inLoopVal,
+        inContract: cell @ctx.inContract,
+        lamStack: cell Nil,
+        lamDepth: cell @ctx.lamDepth,
+        specPauseMaxDepth: cell 0,
+        sawConcSink: cell false,
+        queryLogRev: cell @ctx.queryLogRev,
+        probeUnwrapTry: allowTryUnwrap,
+        frozenCtx: ctx.frozenCtx,
+    }
+}
 
 pub def cloneInferCtxForPass6Retry(
     ctx: InferCtx,
@@ -3059,6 +3680,8 @@ pub def cloneInferCtxForPass6Retry(
         kindSubst: mapNew(),
         mutTyConKinds: ctx.mutTyConKinds,
         wanted: cell Nil,
+        pendingFields: cell Nil,
+        pendingNumLits: cell Nil,
         mutAliasReg: ctx.mutAliasReg,
         mutAdtReg: ctx.mutAdtReg,
         mutAdtNames: ctx.mutAdtNames,
@@ -3075,9 +3698,20 @@ pub def cloneInferCtxForPass6Retry(
         warnedDep: initWarnedDep,
         suppressWarnDep: cell @ctx.suppressWarnDep,
         curMod: cell "",
+        curDefIdent: cell "",
         curGiven: cell Nil,
         curAnnotVs: cell Nil,
         mutDefModOwner: ctx.mutDefModOwner,
+        mutExplicitFnSigs: ctx.mutExplicitFnSigs,
+        mutForwardPhEntries: cell Nil,
+        ambigCallCount: ctx.ambigCallCount,
+        ambigQualMap: cell mapNew(),
+        ambigActivePolySlots: mapNew(),
+        ambigTaintedPolySlots: mapNew(),
+        ambigPolyRefSlots: cell Nil,
+        ambigPolyRefLen: cell 0,
+        ambigPolyLiveUseSlots: cell Nil,
+        ambigPolyLiveUseLen: cell 0,
         scopedCache: mapNew(),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
@@ -3092,6 +3726,7 @@ pub def cloneInferCtxForPass6Retry(
         specPauseMaxDepth: cell 0,
         sawConcSink: cell false,
         queryLogRev: cell None,
+        probeUnwrapTry: false,
         frozenCtx: ctx.frozenCtx,
     }
 
@@ -3133,6 +3768,7 @@ pub def buildParFrozenCtx(ctx: InferCtx): ParFrozenCtx = {
         pfcInstByConcept: freezeMap(instByCName),
         pfcConceptMethods: freezeMap(ctx.mutConceptMethods),
         pfcDefModOwner: freezeMap(ctx.mutDefModOwner),
+        pfcExplicitFnSigs: freezeMap(ctx.mutExplicitFnSigs),
     }
 }
 
@@ -3155,6 +3791,8 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
         kindSubst: mapNew(),
         mutTyConKinds: mapNew(),
         wanted: cell Nil,
+        pendingFields: cell Nil,
+        pendingNumLits: cell Nil,
         mutAliasReg: mapNew(),
         mutAdtReg: mapNew(),
         mutAdtNames: vecWithCap(0),
@@ -3171,9 +3809,20 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
         warnedDep: mapNew(),
         suppressWarnDep: cell false,
         curMod: cell "",
+        curDefIdent: cell "",
         curGiven: cell Nil,
         curAnnotVs: cell Nil,
         mutDefModOwner: mapNew(),
+        mutExplicitFnSigs: mapNew(),
+        mutForwardPhEntries: cell Nil,
+        ambigCallCount: cell 0,
+        ambigQualMap: cell mapNew(),
+        ambigActivePolySlots: mapNew(),
+        ambigTaintedPolySlots: mapNew(),
+        ambigPolyRefSlots: cell Nil,
+        ambigPolyRefLen: cell 0,
+        ambigPolyLiveUseSlots: cell Nil,
+        ambigPolyLiveUseLen: cell 0,
         scopedCache: mapWithCapacity(64),
         usedGlobalFieldInferFids: mapNew(),
         deferredSkipPhBySlot: mapNew(),
@@ -3188,6 +3837,7 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
         specPauseMaxDepth: cell 0,
         sawConcSink: cell false,
         queryLogRev: cell None,
+        probeUnwrapTry: false,
         frozenCtx: Some(snap.pisCtx),
     };
     (ctx, EnvBaseFrozen(snap.pisBase, snap.pisOverlay))
