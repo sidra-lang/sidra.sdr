@@ -2115,6 +2115,40 @@ def main() -> int:
             hov_text = str(((hov.get("result") or {}).get("contents") or ""))
             assert expect_substr in hov_text, f"expected `{expect_substr}` on {label} hover, got: {hov}"
 
+        # (aa4) LSP hover preserves `->[Send]` through 17+ type alias layers and nested parameterized aliases
+        #       (PR #229 R3 P2-1).
+        aa4_dir = root / "deep_alias_arrow_cap_hover_lsp"
+        aa4_dir.mkdir(parents=True)
+        aa4_path = aa4_dir / "main.sdr"
+        aa4_alias_lines = [f"pub type A{i} = A{i + 1}" for i in range(16)]
+        aa4_alias_lines.append("pub type A16 = Int ->[Send] Int")
+        aa4_alias_lines.append("pub type Id a = a")
+        aa4_alias_lines.append("pub def mk(): A0 = x -> x")
+        aa4_alias_lines.append("pub def mkId(): Id (Id (Int ->[Send] Int)) = x -> x")
+        aa4_alias_lines.append("def main(): Void = { let _ = mk()(1); let _ = mkId()(1); () }")
+        aa4_src = "\n".join(aa4_alias_lines) + "\n"
+        aa4_path.write_text(aa4_src, encoding="utf-8")
+        aa4_uri = path_to_uri(aa4_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": aa4_uri, "languageId": "sidra", "version": 1, "text": aa4_src}})
+        assert client.wait_diag_for(aa4_uri) == []
+        aa4_lines = aa4_src.splitlines()
+        mk_line = len(aa4_lines) - 3
+        mkid_line = len(aa4_lines) - 2
+        main_line = len(aa4_lines) - 1
+        for label, line_idx, needle_tok, expect_substr in [
+            ("mk decl (17-alias chain)", mk_line, "mk", "->[Send]"),
+            ("mk call (17-alias chain)", main_line, "mk(", "->[Send]"),
+            ("mkId decl (nested Id (Id ...))", mkid_line, "mkId", "->[Send]"),
+            ("mkId call (nested Id (Id ...))", main_line, "mkId(", "->[Send]"),
+        ]:
+            hov = client.request("textDocument/hover", {
+                "textDocument": {"uri": aa4_uri},
+                "position": {"line": line_idx, "character": aa4_lines[line_idx].index(needle_tok)},
+            })
+            hov_text = str(((hov.get("result") or {}).get("contents") or ""))
+            assert expect_substr in hov_text, f"expected `{expect_substr}` on {label} hover, got: {hov}"
+
         # (ab) Ordinary identifiers `open` and `mod` must be renameable (no longer reserved keywords)
         ab_dir = root / "open_mod_ident_lsp"
         ab_dir.mkdir(parents=True)

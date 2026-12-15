@@ -1198,4 +1198,348 @@ assert_check_ok "r2_eco_sha256_send_check" "$TMP_DIR/r2_eco_sha256_send.sdr"
 sha_out="$("$TMP_DIR/r2_eco_sha256_send$EXE_EXT")"
 assert_eq "r2_eco_sha256_send_run" "64" "${#sha_out}"
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1 & R2 regressions)"
+# ============================================================================
+# 11. Astra R3 regression suite (P0-1, P0-2, P1-1, P1-2, P1-3)
+# ============================================================================
+
+assert_build_err_jobs() {
+    local name="$1"
+    local file="$2"
+    local expected="$3"
+    local jobs="$4"
+    set +e
+    local out
+    out="$(SIDRA_JOBS="$jobs" "$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/${name}_j${jobs}$EXE_EXT" "$file" 2>&1)"
+    local rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        echo "FAIL [${name}_build_j${jobs}]: expected native build to fail, got OK" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$out" | grep -q "$expected"; then
+        echo "FAIL [${name}_build_j${jobs}]: expected error matching '$expected', got:" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+}
+
+# R3 P0-1: Local `let` generalization must retain `$builtin.InstCap` constraints referencing outer rigid type params
+cat > "$TMP_DIR/r3_p0_1_letpar.sdr" << 'EOF'
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def (ReadG a, Send a) => go(x: a): ImmArray Int = {
+    let f = i -> readG(x);
+    parTabulate(2, f)
+}
+def main(): Void = { let _ = go(true); () }
+EOF
+assert_check_err_jobs "r3_p0_1_letpar" "$TMP_DIR/r3_p0_1_letpar.sdr" "Cell Int" 1
+assert_check_err_jobs "r3_p0_1_letpar" "$TMP_DIR/r3_p0_1_letpar.sdr" "Cell Int" 4
+assert_build_err_jobs "r3_p0_1_letpar" "$TMP_DIR/r3_p0_1_letpar.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r3_p0_1_let_spawn.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def (ReadG a, Send a) => go(x: a): Int = {
+    let f = () -> readG(x);
+    await(spawn(f))
+}
+def main(): Void = { let _ = go(true); () }
+EOF
+assert_check_err_jobs "r3_p0_1_let_spawn" "$TMP_DIR/r3_p0_1_let_spawn.sdr" "Cell Int" 1
+assert_check_err_jobs "r3_p0_1_let_spawn" "$TMP_DIR/r3_p0_1_let_spawn.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r3_p0_1_let_inferred.sdr" << 'EOF'
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def go(x) = {
+    let f = i -> readG(x);
+    parTabulate(2, f)
+}
+def main(): Void = { let _ = go(true); () }
+EOF
+assert_check_err_jobs "r3_p0_1_let_inferred" "$TMP_DIR/r3_p0_1_let_inferred.sdr" "Cell Int" 1
+assert_check_err_jobs "r3_p0_1_let_inferred" "$TMP_DIR/r3_p0_1_let_inferred.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r3_p0_1_let_typed.sdr" << 'EOF'
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def (ReadG a, Send a) => go(x: a): ImmArray Int = {
+    let f: Int -> Int = i -> readG(x);
+    parTabulate(2, f)
+}
+def main(): Void = { let _ = go(true); () }
+EOF
+assert_check_err_jobs "r3_p0_1_let_typed" "$TMP_DIR/r3_p0_1_let_typed.sdr" "Cell Int" 1
+assert_check_err_jobs "r3_p0_1_let_typed" "$TMP_DIR/r3_p0_1_let_typed.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r3_p0_1_let_returned.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def (ReadG a, Send a) => makeFn(x: a): () -> Int = {
+    let f = () -> readG(x);
+    f
+}
+def main(): Void = { let _ = await(spawn(makeFn(true))); () }
+EOF
+assert_check_err_jobs "r3_p0_1_let_returned" "$TMP_DIR/r3_p0_1_let_returned.sdr" "Cell Int" 1
+assert_check_err_jobs "r3_p0_1_let_returned" "$TMP_DIR/r3_p0_1_let_returned.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r3_p0_1_let_chained.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def (ReadG a, Send a) => go(x: a): Int = {
+    let f = () -> readG(x);
+    let g = () -> f();
+    await(spawn(g))
+}
+def main(): Void = { let _ = go(true); () }
+EOF
+assert_check_err_jobs "r3_p0_1_let_chained" "$TMP_DIR/r3_p0_1_let_chained.sdr" "Cell Int" 1
+assert_check_err_jobs "r3_p0_1_let_chained" "$TMP_DIR/r3_p0_1_let_chained.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r3_p0_1_let_ok.sdr" << 'EOF'
+def safeState: Int = 7
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Int { def readG(x: Int): Int = safeState + x }
+def (ReadG a, Send a) => go(x: a): ImmArray Int = {
+    let f = i -> readG(x) + i;
+    parTabulate(2, f)
+}
+def main(): Void = { let _ = go(1); () }
+EOF
+assert_check_ok "r3_p0_1_let_ok" "$TMP_DIR/r3_p0_1_let_ok.sdr"
+
+# R3 P0-2: Transitive concrete instance method-body global captures (`Second -> ReadG -> Cell Int`)
+cat > "$TMP_DIR/r3_p0_2_chaind.sdr" << 'EOF'
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+concept Second a { def second(x: a): Int }
+instance Second Bool { def second(x: Bool): Int = readG(x) }
+def main(): Void = { let _ = parTabulate(2, i -> second(true)); () }
+EOF
+assert_check_err_jobs "r3_p0_2_chaind" "$TMP_DIR/r3_p0_2_chaind.sdr" "Cell Int" 1
+assert_check_err_jobs "r3_p0_2_chaind" "$TMP_DIR/r3_p0_2_chaind.sdr" "Cell Int" 4
+assert_build_err_jobs "r3_p0_2_chaind" "$TMP_DIR/r3_p0_2_chaind.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r3_p0_2_chaing.sdr" << 'EOF'
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+concept Second a { def second(x: a): Int }
+instance Second Bool { def second(x: Bool): Int = readG(x) }
+def (Second a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> second(x))
+def main(): Void = { let _ = go(true); () }
+EOF
+assert_check_err_jobs "r3_p0_2_chaing" "$TMP_DIR/r3_p0_2_chaing.sdr" "Cell Int" 1
+assert_check_err_jobs "r3_p0_2_chaing" "$TMP_DIR/r3_p0_2_chaing.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r3_p0_2_chain3_rev.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def main(): Void = { let _ = await(spawn(() -> third(true))); () }
+concept Third a { def third(x: a): Int }
+concept Second a { def second(x: a): Int }
+concept ReadG a { def readG(x: a): Int }
+instance Third Bool { def third(x: Bool): Int = callSecond(x) }
+def callSecond(x: Bool): Int = second(x)
+instance Second Bool { def second(x: Bool): Int = readG(x) }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def state: Cell Int = cell 1
+EOF
+assert_check_err_jobs "r3_p0_2_chain3_rev" "$TMP_DIR/r3_p0_2_chain3_rev.sdr" "Cell Int" 1
+assert_check_err_jobs "r3_p0_2_chain3_rev" "$TMP_DIR/r3_p0_2_chain3_rev.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r3_p0_2_ok.sdr" << 'EOF'
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+concept Second a { def second(x: a): Int }
+instance Second Bool { def second(x: Bool): Int = readG(x) }
+instance Second String { def second(x: String): Int = 1 }
+def (Second a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> second(x))
+def main(): Void = { let _ = go("ok"); () }
+EOF
+assert_check_ok "r3_p0_2_ok" "$TMP_DIR/r3_p0_2_ok.sdr"
+
+# Multi-module cold vs warm `.sdri` parity for chained instances (both SIDRA_JOBS=1 and SIDRA_JOBS=4 + native build)
+run_sdri_parity_case "inst_chain_generic" \
+    'def state: Cell Int = cell 1\npub concept ReadG a { def readG(x: a): Int }\ninstance ReadG Bool { def readG(x: Bool): Int = @state }\npub concept Second a { def second(x: a): Int }\ninstance Second Bool { def second(x: Bool): Int = readG(x) }\ninstance Second String { def second(x: String): Int = 1 }\npub def (Second a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> second(x))' \
+    'use lib.go\ndef main(): Void = { let _ = go("ok"); () }' \
+    'use lib.go\ndef main(): Void = { let _ = go(true); () }' \
+    "Cell Int"
+
+run_sdri_parity_case "inst_chain_exported_fn" \
+    'def state: Cell Int = cell 1\npub concept ReadG a { def readG(x: a): Int }\ninstance ReadG Bool { def readG(x: Bool): Int = @state }\npub concept Second a { def second(x: a): Int }\ninstance Second Bool { def second(x: Bool): Int = readG(x) }\npub def callBad(): Int = second(true)' \
+    'use lib.callBad\ndef main(): Void = { let _ = callBad(); () }' \
+    'use std.conc.{spawn, await}\nuse lib.callBad\ndef main(): Void = { let _ = await(spawn(() -> callBad())); () }' \
+    "Cell Int"
+
+cat > "$TMP_DIR/r3_p0_2_default_method_chain.sdr" << 'EOF'
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+concept DefaultC a { def readC(x: a): Int = readG(true) }
+instance DefaultC Int {}
+def (DefaultC a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> readC(x))
+def main(): Void = { let _ = go(1); () }
+EOF
+assert_check_err_jobs "r3_p0_2_default_method_chain" "$TMP_DIR/r3_p0_2_default_method_chain.sdr" "Cell Int" 1
+assert_check_err_jobs "r3_p0_2_default_method_chain" "$TMP_DIR/r3_p0_2_default_method_chain.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r3_p0_2_mut_rec_insts.sdr" << 'EOF'
+def state: Cell Int = cell 1
+concept A a { def fa(x: a): Int }
+concept B a { def fb(x: a): Int }
+instance A Bool { def fa(x: Bool): Int = if (x) fb(false) else @state }
+instance B Bool { def fb(x: Bool): Int = fa(x) }
+def main(): Void = { let _ = parTabulate(2, i -> fb(true)); () }
+EOF
+assert_check_err_jobs "r3_p0_2_mut_rec_insts" "$TMP_DIR/r3_p0_2_mut_rec_insts.sdr" "Cell Int" 1
+assert_check_err_jobs "r3_p0_2_mut_rec_insts" "$TMP_DIR/r3_p0_2_mut_rec_insts.sdr" "Cell Int" 4
+
+# R3 P1-1: ModeAdt pruning must preserve mode vars on declared fields covered by explicit positive auto-concept instances
+cat > "$TMP_DIR/r3_p1_1_wrapFn.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod String
+instance Pod (() -> String)
+data Box { f: () -> String }
+def (Pod a) => need(x: a): Int = 1
+def make(s: String): Box = Box { f: () -> s }
+def main(): Void = { let _ = need(make("hi")); () }
+EOF
+assert_check_ok "r3_p1_1_wrapFn" "$TMP_DIR/r3_p1_1_wrapFn.sdr"
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r3_p1_1_wrapFn$EXE_EXT" "$TMP_DIR/r3_p1_1_wrapFn.sdr"
+"$TMP_DIR/r3_p1_1_wrapFn$EXE_EXT"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/r3_p1_1_nested_rec.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod String
+instance Pod (() -> String)
+data Box { f: () -> String }
+data Outer { b: Box }
+def (Pod a) => need(x: a): Int = 1
+def makeOuter(s: String): Outer = Outer { b: Box { f: () -> s } }
+def main(): Void = { let _ = need(makeOuter("hi")); () }
+EOF
+assert_check_ok "r3_p1_1_nested_rec" "$TMP_DIR/r3_p1_1_nested_rec.sdr"
+
+cat > "$TMP_DIR/r3_p1_1_tuple_field.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod String
+instance Pod (() -> String)
+data PairBox { p: (Int, () -> String) }
+def (Pod a) => need(x: a): Int = 1
+def makePair(s: String): PairBox = PairBox { p: (1, () -> s) }
+def main(): Void = { let _ = need(makePair("hi")); () }
+EOF
+assert_check_ok "r3_p1_1_tuple_field" "$TMP_DIR/r3_p1_1_tuple_field.sdr"
+
+cat > "$TMP_DIR/r3_p1_1_no_pos_err.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod String
+data Box { f: () -> String }
+def (Pod a) => need(x: a): Int = 1
+def make(s: String): Box = Box { f: () -> s }
+def main(): Void = { let _ = need(make("hi")); () }
+EOF
+assert_check_err "r3_p1_1_no_pos_err" "$TMP_DIR/r3_p1_1_no_pos_err.sdr" "String"
+
+# R3 P1-2: Orphan check alias cycle detection must be per-expansion-path, allowing nested `Id (Id Local)`
+cat > "$TMP_DIR/r3_p1_2_id_id_local.sdr" << 'EOF'
+data Local(Int)
+type Id a = a
+instance !Send (Id (Id Local))
+def main(): Void = ()
+EOF
+assert_check_ok "r3_p1_2_id_id_local" "$TMP_DIR/r3_p1_2_id_id_local.sdr"
+
+cat > "$TMP_DIR/r3_p1_2_id2_id_local.sdr" << 'EOF'
+data Local(Int)
+type Id a = a
+type Id2 a = Id a
+instance !Send (Id2 (Id Local))
+def main(): Void = ()
+EOF
+assert_check_ok "r3_p1_2_id2_id_local" "$TMP_DIR/r3_p1_2_id2_id_local.sdr"
+
+cat > "$TMP_DIR/r3_p1_2_real_cycle.sdr" << 'EOF'
+data Local(Int)
+type Loop a = Loop a
+instance !Send (Loop Local)
+def main(): Void = ()
+EOF
+assert_check_err "r3_p1_2_real_cycle" "$TMP_DIR/r3_p1_2_real_cycle.sdr" "Cyclic type alias"
+
+cat > "$TMP_DIR/r3_p1_2_id_id_foreign.sdr" << 'EOF'
+type Id a = a
+instance !Send (Id (Id Int))
+def main(): Void = ()
+EOF
+assert_check_err "r3_p1_2_id_id_foreign" "$TMP_DIR/r3_p1_2_id_id_foreign.sdr" "Orphan instance"
+
+# R3 P1-3: Unannotated top-level block returning closure preserves value restriction while keeping closure `Cap`s
+cat > "$TMP_DIR/r3_p1_3_top_block_pure.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def stateFn = {
+    let v = 1;
+    () -> v
+}
+def main(): Void = {
+    let a = stateFn();
+    let b = await(spawn(stateFn));
+    if (a + b != 2) panic("bad") else ()
+}
+EOF
+assert_check_ok "r3_p1_3_top_block_pure" "$TMP_DIR/r3_p1_3_top_block_pure.sdr"
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r3_p1_3_top_block_pure$EXE_EXT" "$TMP_DIR/r3_p1_3_top_block_pure.sdr"
+"$TMP_DIR/r3_p1_3_top_block_pure$EXE_EXT"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/r3_p1_3_top_block_cell_local.sdr" << 'EOF'
+def cellFn = {
+    let c = cell 1;
+    () -> @c
+}
+def main(): Void = { let _ = cellFn(); () }
+EOF
+assert_check_ok "r3_p1_3_top_block_cell_local" "$TMP_DIR/r3_p1_3_top_block_cell_local.sdr"
+
+cat > "$TMP_DIR/r3_p1_3_top_block_cell_spawn.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def cellFn = {
+    let c = cell 1;
+    () -> @c
+}
+def main(): Void = { let _ = await(spawn(cellFn)); () }
+EOF
+assert_check_err "r3_p1_3_top_block_cell_spawn" "$TMP_DIR/r3_p1_3_top_block_cell_spawn.sdr" "Cell Int"
+
+cat > "$TMP_DIR/r3_p1_3_top_block_cell_spawn_call.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def cellFn = {
+    let c = cell 1;
+    () -> @c
+}
+def main(): Void = { let _ = await(spawn(() -> cellFn())); () }
+EOF
+assert_check_err "r3_p1_3_top_block_cell_spawn_call" "$TMP_DIR/r3_p1_3_top_block_cell_spawn_call.sdr" "Cell Int"
+
+run_sdri_parity_case "top_block_closure" \
+    'pub def stateFn = { let v = 1; () -> v }\npub def cellFn = { let c = cell 1; () -> @c }' \
+    'use std.conc.{spawn, await}\nuse lib.{stateFn, cellFn}\ndef main(): Void = { let _ = await(spawn(stateFn)); let _ = cellFn(); () }' \
+    'use std.conc.{spawn, await}\nuse lib.cellFn\ndef main(): Void = { let _ = await(spawn(cellFn)); () }' \
+    "Cell Int"
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2 & R3 regressions)"
