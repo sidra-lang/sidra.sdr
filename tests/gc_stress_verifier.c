@@ -2480,6 +2480,257 @@ static void test_conc_mark_legacy_veto_and_atexit_safety(void)
     assert(waitpid(p3, &st3, 0) == p3 && WIFEXITED(st3) && WEXITSTATUS(st3) == 0);
 }
 
+/* ---- Regression: GcLarge LSR negative-offset header & one-past-end stack roots ---- */
+
+__attribute__((noinline)) static uintptr_t alloc_large_offset_root(size_t size, intptr_t signed_off, unsigned char fill)
+{
+    unsigned char *base = (unsigned char *)gc_alloc_atomic(size);
+    memset(base, fill, size);
+    return (uintptr_t)((intptr_t)(uintptr_t)base + signed_off);
+}
+
+__attribute__((noinline)) static void run_large_lsr_linear_body(void)
+{
+    /* Mirrors LLVM -O2 LSR `sub x19, payload_ptr, #40` (48B element stride -> -40 into GcLarge header),
+     * exact GcLarge base (`payload_ptr - 80`), and one-past-the-end (`payload_ptr + size`). */
+    volatile uintptr_t neg40 = alloc_large_offset_root(8192, -40, 0x61);
+    volatile uintptr_t neg80 = alloc_large_offset_root(8192, -80, 0x62);
+    volatile uintptr_t end_p = alloc_large_offset_root(8192, 8192, 0x63);
+    evac_scrub_stack();
+    gc_collect_major();
+    gc_collect_major();
+
+    assert(((const unsigned char *)(neg40 + 40))[0] == 0x61);
+    assert(((const unsigned char *)(neg40 + 40))[8191] == 0x61);
+    assert(((const unsigned char *)(neg80 + 80))[0] == 0x62);
+    assert(((const unsigned char *)(neg80 + 80))[8191] == 0x62);
+    assert(((const unsigned char *)(end_p - 8192))[0] == 0x63);
+    assert(((const unsigned char *)(end_p - 8192))[8191] == 0x63);
+}
+
+__attribute__((noinline)) static void run_large_lsr_bsearch_body(void)
+{
+    enum { N_LARGE = 16 };
+    volatile uintptr_t roots[N_LARGE];
+    const intptr_t offs[3] = { -40, -80, 8192 };
+    for (int i = 0; i < N_LARGE; ++i) {
+        roots[i] = alloc_large_offset_root(8192, offs[i % 3], (unsigned char)(0x70 + i));
+    }
+    evac_scrub_stack();
+    gc_collect_major();
+    gc_collect_major();
+
+    for (int i = 0; i < N_LARGE; ++i) {
+        const unsigned char *base = (const unsigned char *)((intptr_t)roots[i] - offs[i % 3]);
+        unsigned char expect = (unsigned char)(0x70 + i);
+        assert(base[0] == expect);
+        assert(base[4096] == expect);
+        assert(base[8191] == expect);
+    }
+}
+
+static void test_large_object_lsr_header_interior_roots(void)
+{
+    /* Subtest A: linear interior lookup path (large_count <= 8) */
+    pid_t p1 = fork();
+    assert(p1 >= 0);
+    if (p1 == 0) {
+        volatile int stack_anchor = 0;
+        setenv("SIDRA_GC_POISON", "1", 1);
+        setenv("SIDRA_GC_VERIFY_WB", "1", 1);
+        setenv("SIDRA_GC_STRESS", "0", 1);
+        gc_init_with_stack(4096, (void *)&stack_anchor);
+        gc_enable_generational();
+        run_large_lsr_linear_body();
+        _exit(0);
+    }
+    int st1 = 0;
+    assert(waitpid(p1, &st1, 0) == p1);
+    if (!WIFEXITED(st1) || WEXITSTATUS(st1) != 0) {
+        fprintf(stderr, "FAIL [large_lsr_header_linear]: child exited with status=0x%x\n", st1);
+        exit(1);
+    }
+
+    /* Subtest B: sorted binary-search interior lookup path (large_count > 8) */
+    pid_t p2 = fork();
+    assert(p2 >= 0);
+    if (p2 == 0) {
+        volatile int stack_anchor = 0;
+        setenv("SIDRA_GC_POISON", "1", 1);
+        setenv("SIDRA_GC_VERIFY_WB", "1", 1);
+        setenv("SIDRA_GC_STRESS", "0", 1);
+        gc_init_with_stack(4096, (void *)&stack_anchor);
+        gc_enable_generational();
+        run_large_lsr_bsearch_body();
+        _exit(0);
+    }
+    int st2 = 0;
+    assert(waitpid(p2, &st2, 0) == p2);
+    if (!WIFEXITED(st2) || WEXITSTATUS(st2) != 0) {
+        fprintf(stderr, "FAIL [large_lsr_header_bsearch]: child exited with status=0x%x\n", st2);
+        exit(1);
+    }
+}
+
+/* ---- Regression: blocking-section `gc_collect_major` + `gc_leave_blocking` register safety ---- */
+
+typedef struct {
+    volatile int done;
+} BlockingGcHammerCtx;
+
+static void *blocking_gc_hammer_worker(void *arg)
+{
+    BlockingGcHammerCtx *ctx = (BlockingGcHammerCtx *)arg;
+    volatile int anchor = 0;
+    gc_thread_attach((void *)&anchor);
+    while (__atomic_load_n(&ctx->done, __ATOMIC_ACQUIRE) == 0) {
+        gc_collect_major();
+    }
+    gc_thread_detach();
+    return NULL;
+}
+
+#if defined(__clang__)
+#define SDR_TEST_NOSAN __attribute__((no_sanitize("address", "thread"), noinline))
+#elif defined(__GNUC__)
+#define SDR_TEST_NOSAN __attribute__((no_sanitize_address, no_sanitize_thread, noinline))
+#else
+#define SDR_TEST_NOSAN __attribute__((noinline))
+#endif
+
+SDR_TEST_NOSAN static void blocking_gc_clobber_and_collect(void)
+{
+#if defined(__aarch64__)
+    register uint64_t z __asm__("x28") = 0;
+    __asm__ volatile("mov x28, #0\n\t" : "+r"(z) :: "memory");
+    gc_collect_major();
+    __asm__ volatile("" : "+r"(z) :: "memory");
+#elif defined(__x86_64__)
+    register uint64_t z __asm__("r12") = 0;
+    __asm__ volatile("xorq %%r12, %%r12\n\t" : "+r"(z) :: "memory");
+    gc_collect_major();
+    __asm__ volatile("" : "+r"(z) :: "memory");
+#else
+    gc_collect_major();
+#endif
+}
+
+SDR_TEST_NOSAN static void blocking_gc_scrub_frame(void)
+{
+    char buf[4096];
+    memset(buf, 0, sizeof(buf));
+    __asm__ volatile("" :: "r"(buf) : "memory");
+}
+
+SDR_TEST_NOSAN static void blocking_gc_leave_deep(void)
+{
+    char pad[1024];
+    memset(pad, 0, sizeof(pad));
+    __asm__ volatile("" :: "r"(pad) : "memory");
+    gc_leave_blocking();
+}
+
+SDR_TEST_NOSAN static int blocking_gc_one_iter(void)
+{
+    uint64_t *o = (uint64_t *)gc_alloc_masked(16, 0ULL);
+    o[0] = 0x7777777777777777ULL;
+    o[1] = 0x8888888888888888ULL;
+#if defined(__aarch64__)
+    register uint64_t *p __asm__("x28") = o;
+    __asm__ volatile(
+        "mov x0,#0\n\tmov x1,#0\n\tmov x19,#0\n\tmov x20,#0\n\tmov x21,#0\n\t"
+        "mov x22,#0\n\tmov x23,#0\n\tmov x24,#0\n\tmov x25,#0\n\tmov x26,#0\n\tmov x27,#0\n\t"
+        : "+r"(p) :: "x0","x1","x19","x20","x21","x22","x23","x24","x25","x26","x27","memory");
+#elif defined(__x86_64__)
+    register uint64_t *p __asm__("r12") = o;
+    __asm__ volatile(
+        "xorq %%rax,%%rax\n\txorq %%rbx,%%rbx\n\txorq %%r13,%%r13\n\t"
+        "xorq %%r14,%%r14\n\txorq %%r15,%%r15\n\t"
+        : "+r"(p) :: "rax","rbx","r13","r14","r15","memory");
+#else
+    volatile uint64_t *p = o;
+#endif
+
+    gc_enter_blocking_capture();
+    blocking_gc_clobber_and_collect();
+    blocking_gc_scrub_frame();
+    while (__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_ACQUIRE) == 0) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+        __asm__ volatile("pause" ::: "memory");
+#endif
+    }
+    blocking_gc_leave_deep();
+
+#if defined(__aarch64__) || defined(__x86_64__)
+    __asm__ volatile("" : "+r"(p) :: "memory");
+#endif
+    if (p[0] != 0x7777777777777777ULL || p[1] != 0x8888888888888888ULL) {
+        fprintf(stderr, "FAIL [blocking_gc_collect_and_leave_preserves_regs]: p=%p v0=0x%016llx v1=0x%016llx\n",
+                (const void *)p, (unsigned long long)p[0], (unsigned long long)p[1]);
+        return -1;
+    }
+    return 0;
+}
+
+__attribute__((noinline)) static void blocking_gc_host_reenter_iter(void *stack_anchor, uint64_t tag)
+{
+    uint64_t *hobj = (uint64_t *)gc_alloc_masked(16, 0ULL);
+    hobj[0] = 0x123456789abcdef0ULL + tag;
+    gc_enter_blocking_capture();
+    int64_t tok = gc_host_enter(stack_anchor);
+    assert(tok == 2);
+    (void)gc_alloc_atomic(64);
+    gc_host_leave(tok);
+    gc_leave_blocking();
+    assert(hobj[0] == 0x123456789abcdef0ULL + tag);
+}
+
+static void test_blocking_gc_collect_and_leave_preserves_regs(void)
+{
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        volatile int stack_anchor = 0;
+        setenv("SIDRA_GC_POISON", "1", 1);
+        setenv("SIDRA_GC_EVAC_ALWAYS", "1", 1);
+        setenv("SIDRA_GC_VERIFY_WB", "1", 1);
+        setenv("SIDRA_GC_STRESS", "0", 1);
+        gc_init_with_stack(4096, (void *)&stack_anchor);
+        gc_enable_generational();
+
+        BlockingGcHammerCtx ctx;
+        ctx.done = 0;
+        pthread_t th;
+        assert(pthread_create(&th, NULL, blocking_gc_hammer_worker, &ctx) == 0);
+
+        for (int i = 0; i < 64; ++i) {
+            if (blocking_gc_one_iter() != 0) {
+                __atomic_store_n(&ctx.done, 1, __ATOMIC_RELEASE);
+                gc_enter_blocking_capture();
+                pthread_join(th, NULL);
+                gc_leave_blocking();
+                _exit(1);
+            }
+            /* Also exercise reentrant gc_host_enter/gc_host_leave from thrBlocked under concurrent STW */
+            blocking_gc_host_reenter_iter((void *)&stack_anchor, (uint64_t)i);
+        }
+
+        __atomic_store_n(&ctx.done, 1, __ATOMIC_RELEASE);
+        gc_enter_blocking_capture();
+        assert(pthread_join(th, NULL) == 0);
+        gc_leave_blocking();
+        _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL [blocking_gc_collect_and_leave_preserves_regs]: child exited with status=0x%x\n", status);
+        exit(1);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--tsan-inc") == 0) {
@@ -2509,6 +2760,8 @@ int main(int argc, char **argv)
     test_typedesc_array_exact_scan_and_cards();
     test_orphan_remset_and_live_nursery_poison();
     test_interior_pointer_stack_roots();
+    test_large_object_lsr_header_interior_roots();
+    test_blocking_gc_collect_and_leave_preserves_regs();
     test_incremental_mark_mutations_and_poison();
     test_incremental_mark_force_major_and_cleanup();
     test_exact_heap_live_bytes_after_major_and_trim();

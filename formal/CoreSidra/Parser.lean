@@ -143,6 +143,7 @@ private partial def parseTyWithInt32 (int32Ty : Ty) : SExpr → Except String Ty
   | .atom "scoped-ptr" => .ok .scopedPtr
   | .atom "foreign-ptr" => .ok .foreignPtr
   | .atom "atomic-int" => .ok .atomicInt
+  | .atom "cancel" => .ok .atomicInt
   | .list (.atom "tuple" :: ts) => do
     let ts' ← ts.mapM (parseTyWithInt32 int32Ty)
     pure (.tuple ts')
@@ -378,6 +379,7 @@ private partial def parseExpr : SExpr → Except String Expr
   | .list [.atom "cell-get", e] => do pure (.cellGet (← parseExpr e))
   | .list [.atom "cell-set", e1, e2] => do pure (.cellSet (← parseExpr e1) (← parseExpr e2))
   | .list [.atom "spawn", e] => do pure (.spawn (← parseExpr e))
+  | .list [.atom "fiber-spawn", e] => do pure (.spawn (← parseExpr e))
   | .list [.atom "await", e] => do pure (.await (← parseExpr e))
   | .list (.atom "conc-prim" :: prim :: args) => do
     pure (.concPrim (← parseConcPrim prim) (← args.mapM parseExpr))

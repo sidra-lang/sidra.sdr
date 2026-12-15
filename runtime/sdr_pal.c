@@ -1512,6 +1512,9 @@ int32_t sdr_fiber_ctx_gc_reg_words(void)
 extern _Thread_local void *__sdr_gc_tls_ginit_active;
 static _Thread_local void *_sdr_tls_fiber_worker = NULL;
 static _Thread_local void *_sdr_tls_current_fiber = NULL;
+static _Thread_local uint8_t _sdr_tls_is_pool_worker = 0;
+static _Thread_local int32_t _sdr_tls_self_help_depth = 0;
+static _Thread_local void *_sdr_tls_worker_wait = NULL;
 
 __attribute__((noinline)) void *sdr_os_tls_get_thread(void)
 {
@@ -1544,6 +1547,27 @@ __attribute__((noinline)) void sdr_os_tls_set_current_fiber(void *f)
 {
     _sdr_tls_current_fiber = f;
     __asm__ volatile("" : : "r"(f) : "memory");
+}
+
+__attribute__((noinline)) void *sdr_os_tls_pool_worker_ptr(void)
+{
+    void *p = (void *)&_sdr_tls_is_pool_worker;
+    __asm__ volatile("" : "+r"(p) : : "memory");
+    return p;
+}
+
+__attribute__((noinline)) void *sdr_os_tls_self_help_depth_ptr(void)
+{
+    void *p = (void *)&_sdr_tls_self_help_depth;
+    __asm__ volatile("" : "+r"(p) : : "memory");
+    return p;
+}
+
+__attribute__((noinline)) void *sdr_os_tls_worker_wait_ptr(void)
+{
+    void *p = (void *)&_sdr_tls_worker_wait;
+    __asm__ volatile("" : "+r"(p) : : "memory");
+    return p;
 }
 
 __attribute__((noinline)) void *sdr_os_tls_swap_ginit_active(void *next)
