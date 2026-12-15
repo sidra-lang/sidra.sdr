@@ -3720,4 +3720,147 @@ EOF
 assert_check_err_jobs "r10_p1_3_erase_carray_partial" "$TMP_DIR/r10_p1_3_erase_carray_partial.sdr" "only available in" 1
 assert_check_err_jobs "r10_p1_3_erase_carray_partial" "$TMP_DIR/r10_p1_3_erase_carray_partial.sdr" "only available in" 4
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9 & R10 regressions)"
+# ============================================================================
+# 19. Astra R11 regression suite (P1-1..P1-2: spelling- & order-independent
+#     structural weight growth guard + exact finite first-order permutations,
+#     & kind-position-aware allowPartial rejecting unsaturated Simd/CArray in
+#     erased arrows/tuples/ADTs while preserving App (Simd L4) Float32)
+# ============================================================================
+
+# 19.1 P1-1: Structural weight (not strLen) & finite cyclic permutation convergence
+python3 - "$TMP_DIR" << 'PYEOF'
+import os, sys
+tmp_dir = sys.argv[1]
+def write_tx(fname, xnm, ynm, depth, leaf="Option", w_pos="none"):
+    t = leaf
+    for _ in range(depth):
+        t = f"{xnm} ({t})"
+    w_line = f"def w: T ({xnm} (Option)) (() -> Int) = T {{ more: None, value: () -> 2 }}"
+    v_line = f"def v: T ({t}) (() -> Int) = T {{ more: None, value: () -> 2 }}"
+    lines = [
+        "data T f a { more: Option (f a), value: a }",
+        f"data {ynm} f a {{ item: T f a }}",
+        f"data {xnm} f a {{ item: T ({ynm} f) a }}",
+        "def need(g: () ->[Send] Int): Int = g()",
+    ]
+    if w_pos == "before":
+        lines.extend([w_line, v_line])
+    elif w_pos == "after":
+        lines.extend([v_line, w_line])
+    else:
+        lines.append(v_line)
+    lines.append("def main(): Void = { let _ = need(v.value); () }")
+    with open(os.path.join(tmp_dir, fname), "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+write_tx("r11_p1_1_tx8_orig.sdr", "X", "Y", 8)
+write_tx("r11_p1_1_tx8_XX_Y.sdr", "XX", "Y", 8)
+write_tx("r11_p1_1_tx8_XX_YY.sdr", "XX", "YY", 8)
+write_tx("r11_p1_1_tx8_w_before.sdr", "X", "Y", 8, w_pos="before")
+write_tx("r11_p1_1_tx8_w_after.sdr", "X", "Y", 8, w_pos="after")
+write_tx("r11_p1_1_tx16_deep.sdr", "X", "Y", 16)
+write_tx("r11_p1_1_tx8_cell_bad.sdr", "X", "Y", 8, leaf="Cell")
+PYEOF
+for nm in r11_p1_1_tx8_orig r11_p1_1_tx8_XX_Y r11_p1_1_tx8_XX_YY r11_p1_1_tx8_w_before r11_p1_1_tx8_w_after r11_p1_1_tx16_deep; do
+    assert_check_ok_jobs "$nm" "$TMP_DIR/${nm}.sdr" 1
+    assert_check_ok_jobs "$nm" "$TMP_DIR/${nm}.sdr" 4
+done
+assert_check_err_jobs "r11_p1_1_tx8_cell_bad" "$TMP_DIR/r11_p1_1_tx8_cell_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r11_p1_1_tx8_cell_bad" "$TMP_DIR/r11_p1_1_tx8_cell_bad.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r11_p1_1_perm9_ok.sdr" << 'EOF'
+data R p0 p1 p2 p3 p4 p5 p6 p7 p8 { next: Option (R p1 p2 p3 p4 p5 p6 p7 p8 p0), value: p0 }
+def need(g: () ->[Send] Int): Int = g()
+def v: R (() -> Int) Int Int Int Int Int Int Int Int = R { next: None, value: () -> 2 }
+def main(): Void = { let _ = need(v.value); () }
+EOF
+assert_check_ok_jobs "r11_p1_1_perm9_ok" "$TMP_DIR/r11_p1_1_perm9_ok.sdr" 1
+assert_check_ok_jobs "r11_p1_1_perm9_ok" "$TMP_DIR/r11_p1_1_perm9_ok.sdr" 4
+
+cat > "$TMP_DIR/r11_p1_1_perm9_cell_bad.sdr" << 'EOF'
+data R p0 p1 p2 p3 p4 p5 p6 p7 p8 { next: Option (R p1 p2 p3 p4 p5 p6 p7 p8 p0), slot: Option (Cell p8), value: p0 }
+def need(g: () ->[Send] Int): Int = g()
+def v: R (() -> Int) Int Int Int Int Int Int Int Int = R { next: None, slot: None, value: () -> 2 }
+def main(): Void = { let _ = need(v.value); () }
+EOF
+assert_check_err_jobs "r11_p1_1_perm9_cell_bad" "$TMP_DIR/r11_p1_1_perm9_cell_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r11_p1_1_perm9_cell_bad" "$TMP_DIR/r11_p1_1_perm9_cell_bad.sdr" "Opaque closure" 4
+
+# 19.2 P1-2: Unsaturated Simd/CArray rejected in erased kind-* positions while HKT App/H remain accepted
+cat > "$TMP_DIR/r11_p1_2_erase_arr_simd.sdr" << 'EOF'
+type Erase a = Int
+def id(x: Erase (() -> Simd L4)): Int = x
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r11_p1_2_erase_arr_simd" "$TMP_DIR/r11_p1_2_erase_arr_simd.sdr" "expects 2 type arguments" 1
+assert_check_err_jobs "r11_p1_2_erase_arr_simd" "$TMP_DIR/r11_p1_2_erase_arr_simd.sdr" "expects 2 type arguments" 4
+
+cat > "$TMP_DIR/r11_p1_2_erase_tuple_simd.sdr" << 'EOF'
+type Erase a = Int
+def id(x: Erase (Simd L4, Int)): Int = x
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r11_p1_2_erase_tuple_simd" "$TMP_DIR/r11_p1_2_erase_tuple_simd.sdr" "expects 2 type arguments" 1
+assert_check_err_jobs "r11_p1_2_erase_tuple_simd" "$TMP_DIR/r11_p1_2_erase_tuple_simd.sdr" "expects 2 type arguments" 4
+
+cat > "$TMP_DIR/r11_p1_2_erase_opt_simd.sdr" << 'EOF'
+type Erase a = Int
+def id(x: Erase (Option (Simd L4))): Int = x
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r11_p1_2_erase_opt_simd" "$TMP_DIR/r11_p1_2_erase_opt_simd.sdr" "expects 2 type arguments" 1
+assert_check_err_jobs "r11_p1_2_erase_opt_simd" "$TMP_DIR/r11_p1_2_erase_opt_simd.sdr" "expects 2 type arguments" 4
+
+cat > "$TMP_DIR/r11_p1_2_erase_wrap_opt_simd.sdr" << 'EOF'
+type Wrap f a = f a
+type Erase a = Int
+def id(x: Erase (Wrap Option (Simd L4))): Int = x
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r11_p1_2_erase_wrap_opt_simd" "$TMP_DIR/r11_p1_2_erase_wrap_opt_simd.sdr" "expects 2 type arguments" 1
+assert_check_err_jobs "r11_p1_2_erase_wrap_opt_simd" "$TMP_DIR/r11_p1_2_erase_wrap_opt_simd.sdr" "expects 2 type arguments" 4
+
+cat > "$TMP_DIR/r11_p1_2_app_id_simd_ok.sdr" << 'EOF'
+type Id a = a
+type App f a = f a
+def id(x: App (Id (Simd L4)) Float32): App (Id (Simd L4)) Float32 = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r11_p1_2_app_id_simd_ok" "$TMP_DIR/r11_p1_2_app_id_simd_ok.sdr" 1
+assert_check_ok_jobs "r11_p1_2_app_id_simd_ok" "$TMP_DIR/r11_p1_2_app_id_simd_ok.sdr" 4
+
+cat > "$TMP_DIR/r11_p1_2_erase_sat_simd_ok.sdr" << 'EOF'
+type Erase a = Int
+def id(x: Erase (() -> Simd L4 Float32)): Int = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r11_p1_2_erase_sat_simd_ok" "$TMP_DIR/r11_p1_2_erase_sat_simd_ok.sdr" 1
+assert_check_ok_jobs "r11_p1_2_erase_sat_simd_ok" "$TMP_DIR/r11_p1_2_erase_sat_simd_ok.sdr" 4
+
+cat > "$TMP_DIR/r11_p1_2_fs_erase_arr_carray.sdr" << 'EOF'
+type Erase a = Int
+def id(x: Erase (() -> CArray N4)): Int = x
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/r11_p1_2_fs_erase_sat_carray.sdr" << 'EOF'
+type Erase a = Int
+def id(x: Erase (() -> CArray N4 Int)): Int = x
+def main(): Void = ()
+EOF
+for jobs in 1 4; do
+    set +e
+    r11_ca_out="$(SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r11_p1_2_fs_erase_arr_carray.sdr" 2>&1)"
+    r11_ca_rc=$?
+    set -e
+    if [ "$r11_ca_rc" -eq 0 ] || ! printf '%s\n' "$r11_ca_out" | grep -q "expects 2 type arguments"; then
+        echo "FAIL [r11_p1_2_fs_erase_arr_carray j=$jobs]: expected CArray arity err, rc=$r11_ca_rc out=$r11_ca_out" >&2
+        exit 1
+    fi
+    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r11_p1_2_fs_erase_sat_carray.sdr" >/dev/null 2>&1; then
+        echo "FAIL [r11_p1_2_fs_erase_sat_carray j=$jobs]: expected --freestanding OK" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 2))
+done
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10 & R11 regressions)"
