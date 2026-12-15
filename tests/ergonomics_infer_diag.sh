@@ -566,7 +566,7 @@ def bad(xs: List (Cell Int)): Void = sendOnly(xs)
 def main(): Void = ()
 EOF
 assert_diag "diag_send_chain" "$TMP_DIR/diag_send_chain.sdr" \
-    "No instance of 'Send' for mutable container 'Cell (Int)'" \
+    "No instance of 'Send' for non-thread-safe type 'Cell Int'" \
     "note: required for \`Send (List (Cell Int))\`"
 
 # =========================================================================

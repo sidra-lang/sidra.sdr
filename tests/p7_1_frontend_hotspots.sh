@@ -175,7 +175,7 @@ def main(): Void =
         ()
     })
 EOF
-assert_check_fails "p7_1_neg_scoped_nested_spawn" "$TMP_DIR/neg_scoped_spawn.sdr" "cannot pass scoped closure (captures ScopedPtr)"
+assert_check_fails "p7_1_neg_scoped_nested_spawn" "$TMP_DIR/neg_scoped_spawn.sdr" "violates superclass 'NoScoped'"
 
 cat > "$TMP_DIR/neg_late_scoped_unify.sdr" << 'EOF'
 use std.conc.{spawn, await}
@@ -198,7 +198,7 @@ def main(): Void =
         ()
     })
 EOF
-assert_check_fails "p7_1_neg_late_scoped_unify" "$TMP_DIR/neg_late_scoped_unify.sdr" "cannot pass scoped closure (captures ScopedPtr)"
+assert_check_fails "p7_1_neg_late_scoped_unify" "$TMP_DIR/neg_late_scoped_unify.sdr" "violates superclass 'NoScoped'"
 
 cat > "$TMP_DIR/neg_cell_spawn.sdr" << 'EOF'
 use std.conc.{spawn, await}
@@ -216,7 +216,7 @@ def main(): Void = {
     ()
 }
 EOF
-assert_check_fails "p7_1_neg_nonsend_nested_spawn" "$TMP_DIR/neg_cell_spawn.sdr" "cannot pass non-Send closure (captures local mutable state)"
+assert_check_fails "p7_1_neg_nonsend_nested_spawn" "$TMP_DIR/neg_cell_spawn.sdr" "No instance of 'Send' for non-thread-safe type 'Cell"
 
 cat > "$TMP_DIR/neg_tainted_spawn.sdr" << 'EOF'
 use std.conc.{spawn, await}
@@ -232,7 +232,7 @@ def main(): Void = {
     ()
 }
 EOF
-assert_check_fails "p7_1_neg_tainted_nested_spawn" "$TMP_DIR/neg_tainted_spawn.sdr" "cannot pass non-Send closure (captures local mutable state)"
+assert_check_fails "p7_1_neg_tainted_nested_spawn" "$TMP_DIR/neg_tainted_spawn.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'"
 
 # 1b. P0 #1 regression: ScmPolyConstrained with all mode constraints erased must normalize to ScmMono/ScmPoly (main symbol must exist)
 cat > "$TMP_DIR/noscoped_main.sdr" << 'EOF'
@@ -368,8 +368,8 @@ def main(): Void = {
     ()
 }
 EOF
-assert_check_fails "p7_1_conc_sink_check_bad_cached" "$TMP_DIR/conc_sink_bad.sdr" "cannot pass non-Send closure (captures local mutable state)"
-assert_check_fails "p7_1_conc_sink_check_bad_nocache" "$TMP_DIR/conc_sink_bad.sdr" "cannot pass non-Send closure (captures local mutable state)" --no-cache
+assert_check_fails "p7_1_conc_sink_check_bad_cached" "$TMP_DIR/conc_sink_bad.sdr" "No instance of 'Send' for non-thread-safe type 'MutArray"
+assert_check_fails "p7_1_conc_sink_check_bad_nocache" "$TMP_DIR/conc_sink_bad.sdr" "No instance of 'Send' for non-thread-safe type 'MutArray" --no-cache
 
 cat > "$TMP_DIR/par_tabulate_bad.sdr" << 'EOF'
 def main(): Void = {
@@ -379,7 +379,7 @@ def main(): Void = {
     ()
 }
 EOF
-assert_check_fails "p7_1_partabulate_bad" "$TMP_DIR/par_tabulate_bad.sdr" "cannot pass non-Send closure (captures local mutable state)"
+assert_check_fails "p7_1_partabulate_bad" "$TMP_DIR/par_tabulate_bad.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'"
 
 cat > "$TMP_DIR/par_tabulate_core_concept_bad.sdr" << 'EOF'
 def state = cell 1
@@ -394,7 +394,7 @@ def main(): Void = {
     ()
 }
 EOF
-assert_check_fails "p7_1_partabulate_core_concept_bad" "$TMP_DIR/par_tabulate_core_concept_bad.sdr" "Concurrent closure accesses non-Send global" --no-cache
+assert_check_fails "p7_1_partabulate_core_concept_bad" "$TMP_DIR/par_tabulate_core_concept_bad.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'" --no-cache
 
 cat > "$TMP_DIR/top_partabulate_shadow.sdr" << 'EOF'
 use std.str.intToStr
@@ -438,7 +438,7 @@ if out="$(cd "$TMP_DIR/proj_conc" && SIDRA_HOME="$TMP_DIR/home_proj_chk" "$ABS_S
     exit 1
 fi
 case "$out" in
-    *"cannot pass non-Send closure (captures local mutable state)"*) ;;
+    *"No instance of 'Send' for non-thread-safe type 'MutArray"*) ;;
     *)
         echo "FAIL [p7_1_proj_conc_check_bad]: unexpected diagnostic: $out" >&2
         exit 1

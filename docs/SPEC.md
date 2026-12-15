@@ -31,8 +31,8 @@
 Sidra is built around five core invariants:
 
 1. **ML Expressiveness with Practical Mutability**: Full Hindley-Milner type inference, algebraic data types (ADTs), exhaustive pattern matching, and open Concepts/Instances, paired with explicit `Cell a` / `MutArray a` mutability and C-style `while` loops.
-2. **Compile-Time Data-Race Freedom**: A coinductive `Send` concept and 3-point closure capture-mode lattice (`shared <: local <: scoped`) prevent unsynchronized shared mutable state across threads, while allowing `Actor s` to encapsulate `!Send` local state safely.
-3. **Zero-Copy Scoped Regions**: `ForeignPtr` and `ScopedPtr` provide deterministic, zero-copy FFI/stack-scratch access whose lifetimes are enforced statically via `$Scoped` capture modes and `NoScoped` escape checks.
+2. **Compile-Time Data-Race Freedom & User Auto Concepts**: User-extensible zero-method `auto concept`s with structural coinduction, negative instances (`instance !P T`), and closure capture capability variables `c` with `Cap(c, T)` (`a ->[P] b`) generalize `Send` and `NoScoped` into ordinary prelude declarations, preventing unsynchronized shared mutable state across threads while allowing `Actor s` to encapsulate `!Send` local state safely.
+3. **Zero-Copy Scoped Regions**: `ForeignPtr` and `ScopedPtr` provide deterministic, zero-copy FFI/stack-scratch access whose lifetimes are enforced statically via the prelude `NoScoped` auto concept and `Cap(c, T)` closure capture constraints.
 4. **Low-Overhead Generational Runtime + Escape Analysis**: A 2-phase interprocedural escape analyzer promotes non-escaping `Cell`s to the stack; escaping heap objects use a generational bitmap GC (256 KB thread-local nursery + 31 size classes) with exact 40-bit pointer masks.
 5. **Zero-Server Decentralized Packages**: Dependencies are addressed directly by Git URL (or `$SIDRA_INDEX` short names), resolved deterministically with Minimal Version Selection (MVS), and pinned by SHA-256 in `sidra.lock`.
 
@@ -57,7 +57,7 @@ continue defer    let      cell     type     data     match
 concept  instance pub      use      as       true     false
 Void
 ```
-Contextual keywords (recognized in specific syntactic positions and valid as ordinary identifiers elsewhere, e.g., `in` in `for x in xs`, `opaque` in `pub opaque data`, `verified`, `requires`, `ensures`, `invariant`, `decreases`, `forall`, and `exists` in §3.6, and `noalloc`, `ptr`, and `init` in §11.1).
+Contextual keywords (recognized in specific syntactic positions and valid as ordinary identifiers elsewhere, e.g., `auto` before `concept`, `in` in `for x in xs`, `opaque` in `pub opaque data`, `verified`, `requires`, `ensures`, `invariant`, `decreases`, `forall`, and `exists` in §3.6, and `noalloc`, `ptr`, and `init` in §11.1).
 
 ### 2.4 Literals & Escapes
 - **Integers**: Decimal (`[0-9][0-9_]*`), hexadecimal (`0[xX][0-9a-fA-F_]+`), octal (`0[oO][0-7_]+`), and binary (`0[bB][01_]+`), defaulting to `Int` (64-bit signed integer `-9223372036854775808`..`9223372036854775807`; non-negative radix literals accept full 64-bit bit patterns `0x0000_0000_0000_0000`–`0xFFFF_FFFF_FFFF_FFFF`).
@@ -184,11 +184,12 @@ Sidra supports two execution forms:
 - **Concurrency**: `AtomicInt`, `MVar a`, `Chan a`, `Task a`, `Actor s`.
 - **Generic Representation**: `Unit`, `Field l a`, `Ctor l a`, `Datatype l a`, `CStruct l a`, `Proxy a`, `Prod a b`, `Sum a b` (`InL`/`InR`).
 
-### 5.2 Function Types & Capture Modes
-Every function type carries an internal capture mode `m ∈ { $Shared, $Local, $Scoped }` (with subtyping `$Shared <: $Local <: $Scoped`):
-- `$Shared`: Captures no mutable local state (`Cell`/`MutArray`/`Ptr`/`ForeignPtr`) and no scoped resources; satisfies `Send`.
-- `$Local`: May capture `Cell`/`MutArray`/`ForeignPtr`; may escape its defining scope; `!Send`.
-- `$Scoped`: Captures `ScopedPtr`; cannot escape its enclosing region (`sys.ffi.withForeign`, `sys.ffi.withStack`) and cannot be stored in `Cell`/`MutArray`.
+### 5.2 Function Types & Capture Capabilities (`->[P]`, `Cap(c, T)`)
+Every function type carries a compile-time-erased capture capability variable `c` (`a ->[c] b`):
+- Plain `a -> b` allocates a fresh unconstrained capability variable `c` (zero surface noise).
+- `a ->[P] b` and `a ->[P1, P2] b` require the closure's capture capability `c` to satisfy each listed `auto concept` (`P c`).
+- Every value of type `T` captured by a closure (including local bindings and depth-0 top-level global values accessed directly or transitively through callees/concept instances) contributes an internal `$builtin.Cap(c, T)` obligation: for any `auto concept P`, `P c => P T`.
+- All capability variables, `auto concept` constraints, and `$builtin.Cap` obligations are completely erased after typechecking (zero monomorphization or runtime overhead).
 
 ### 5.3 Algebraic Data Types & Type Aliases
 ```sidra
@@ -242,7 +243,21 @@ Binary/unary operators desugar to open Concepts, allowing user types to overload
 - Arithmetic: 3-parameter functional-dependency `Add a b c | a b -> c` (`+`), `Sub a b c | a b -> c` (`-`), `Mul a b c | a b -> c` (`*`), `Div a b c | a b -> c` (`/`), plus single-parameter `Rem a` (`%`), `Neg a` (`neg`)
 - Bitwise: `BitAnd` (`&`), `BitOr` (`|`), `BitXor` (`^`), `BitNot` (`~`), `Shl` (`<<`), `Shr` (`>>`), `Ushr` (`>>>`)
 - Comparison: `Eq` (`==`), `Ord` (`compare`)
-- Concurrency: `Send a`, `SendIf m a`
+- Auto Concepts (Prelude): `NoScoped a`, `(NoScoped a) => Send a`
+
+### 6.2.1 User-Defined `auto concept`s
+```sidra
+pub auto concept Pod a {}
+pub auto concept (NoScoped a) => Send a {}
+
+instance !Pod String
+instance !Send (Cell a)
+instance (NoScoped s) => Send (Actor s)
+```
+- `auto` is contextual immediately before `concept`. An `auto concept` must have exactly one type parameter (kind `*`), zero methods, zero functional dependencies, and any superclasses must also be `auto concept`s applied to the same parameter.
+- **Structural coinduction**: Tuples and ADTs (including recursive and mutually recursive ADTs via cycle detection) automatically satisfy `P` when all fields satisfy `P`, unless an explicit positive or negative `instance` overrides them.
+- **Negative instances & orphan rule**: `instance !P T` opts `T` out of `P` (and any sub-concept whose superclass chain includes `P`); conflicting positive/negative instances and orphan instances are rejected at compile time.
+- **SemVer boundary on `pub opaque data`**: Non-prelude `auto concept`s declared outside an opaque type's defining module do not inspect private fields unless an explicit `instance P T` is declared. Same-module `auto concept`s and prelude `Send`/`NoScoped` penetrate `pub opaque data`.
 
 ### 6.3 Generic Deriving (Zero-Keyword)
 Structural `Generic` representations (`Unit`, `Field`, `Ctor`, `Datatype`, `CStruct`, `Prod`, `Sum`, `Proxy`) are synthesized automatically by the compiler. Types can derive Concepts inline or via bodyless instances:
@@ -312,26 +327,25 @@ Escaping heap objects are managed by the pure Sidra `--freestanding` GC runtime 
 - `ForeignPtr` wraps an unmanaged C allocation (`sys.ffi.foreignAlloc`, `sys.ffi.foreignNew`) tracked by GC finalizers and external-memory pressure, or an unowned foreign view without a finalizer (`sys.ffi.foreignBorrowed`).
 - `sys.ffi.withForeign(fp, p -> ...)` borrows a `ScopedPtr` while keeping `fp` alive across the callback; `sys.ffi.RawPtr` unifies memory reads/writes/offsets/copies across both `Ptr` and `ScopedPtr` (`readF32Le` / `writeF32Le` use `Float32`).
 - `sys.ffi.withStack(bytes, p -> ...)` allocates stack-scoped scratch memory.
-- The compiler's `NoScoped` constraint forbids `ScopedPtr` or `$Scoped` closures from escaping their callback or being stored in `Cell`/`MutArray`.
+- The prelude `NoScoped` auto concept (`instance !NoScoped ScopedPtr`) forbids `ScopedPtr`, values containing `ScopedPtr`, or closures capturing `ScopedPtr` from escaping `withForeign`/`withStack` or being stored in `Cell`/`MutArray`/`GCHandle`.
 
 ---
 
 ## 10. Concurrency & `Send` Safety
 
 ### 10.1 Coinductive `Send` Rules
-A type `T` is `Send` if:
-- `T` is a scalar (`Int`, `Int32`, `Float`, `Float32`, `Bool`, `Char`, `String`, `Void`, or `--freestanding`-only `UInt16`), `AtomicInt`, or `Actor s` (unconditionally `Send`!).
-- `T` is `MVar a`, `Chan a`, `Task a`, or `ImmArray a` where `a` is `Send`.
-- `T` is a tuple or ADT whose constructor fields are all `Send` (checked coinductively for recursive ADTs like `List a`).
-- `T` is a function type with mode `$Shared`.
+`Send` is a prelude `auto concept` with superclass `NoScoped` (`pub auto concept (NoScoped a) => Send a {}`):
+- Scalars (`Int`, `Int32`, `Float`, `Float32`, `Bool`, `Char`, `String`, `Void`, or `--freestanding`-only `UInt16`), `AtomicInt`, `CFnPtr a`, `Simd n e`, and `Actor s` (when `NoScoped s`) satisfy `Send`.
+- `MVar a`, `Chan a`, `Task a`, `ImmArray a`, tuples, and ADTs satisfy `Send` structurally/coinductively whenever their element/field types satisfy `Send`.
+- A closure `a ->[c] b` satisfies `Send` iff `Send c` holds, which via `Cap(c, T)` requires every captured local binding and accessed top-level global value `T` to satisfy `Send`.
 
-`Ptr`, `Cell a`, `MutArray a`, `ForeignPtr`, `ScopedPtr`, `$Local` closures, and `$Scoped` closures are **never `Send`**.
+`Ptr`, `Cell a`, `MutArray a`, `ForeignPtr`, and `ScopedPtr` (via `!NoScoped ScopedPtr`) have negative `Send` instances and are **never `Send`**.
 
 ### 10.2 Concurrency Primitives
 `std.conc` provides the unified concurrency primitives (with `std.task`, `std.sync`, and `std.actor` preserved only as deprecated compatibility re-export shims):
-- **Structured tasks & data parallelism**: `Task a` (`spawn`, `await`, `waitAny`) and `parTabulate(n, i -> f(i)): ImmArray a` (requires `Send a` and `$Shared` body).
-- **Synchronization primitives**: `AtomicInt`, `MVar a` (synchronized single-slot box), and `Chan a` (MPMC channel).
-- **Actors**: `Actor s` encapsulates arbitrary `!Send` state `s` on a dedicated sequential mailbox thread. Initializers `() -> s` and message handlers `s -> r` must be `$Shared`, guaranteeing data-race freedom.
+- **Structured tasks & data parallelism**: `Task a` (`spawn`, `await`, `waitAny`) and `parTabulate(n, i -> f(i)): ImmArray a` (requires `(Send a)` and `Int ->[Send] a`).
+- **Synchronization primitives**: `AtomicInt`, `MVar a`, and `Chan a`.
+- **Actors**: `Actor s` encapsulates arbitrary `!Send` (but `NoScoped`) state `s` on a dedicated sequential mailbox thread. Initializers `() ->[Send] s` and message handlers `s ->[Send] r` require `Send` captures, guaranteeing data-race freedom.
 
 ---
 
