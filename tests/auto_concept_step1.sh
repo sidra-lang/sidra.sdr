@@ -708,10 +708,10 @@ name = "sdri_$name"
 version = "0.1.0"
 entry = "src/main.sdr"
 EOF
-    printf '%s\n' "$lib_src" > "$pdir/src/lib.sdr"
-    printf '%s\n' "$main_ok" > "$pdir/src/main.sdr"
+    printf '%b\n' "$lib_src" > "$pdir/src/lib.sdr"
+    printf '%b\n' "$main_ok" > "$pdir/src/main.sdr"
     (cd "$pdir" && "$SIDRA_BIN" check >/dev/null)
-    printf '%s\n' "$main_bad" > "$pdir/src/main.sdr"
+    printf '%b\n' "$main_bad" > "$pdir/src/main.sdr"
     set +e
     local warm_out cold_out warm_rc cold_rc
     warm_out="$(cd "$pdir" && "$SIDRA_BIN" check 2>&1)"
@@ -731,27 +731,27 @@ EOF
 }
 
 run_sdri_parity_case "cap_ret" \
-    "pub def make(): () -> Int = { let v = cell 1; () -> @v }" \
-    $'use std.conc.{spawn, await}\nuse lib.make\ndef main(): Void = { let _ = make(); () }' \
-    $'use std.conc.{spawn, await}\nuse lib.make\ndef main(): Void = { let _ = spawn(make()); () }' \
+    'pub def make(): () -> Int = { let v = cell 1; () -> @v }' \
+    'use std.conc.{spawn, await}\nuse lib.make\ndef main(): Void = { let _ = make(); () }' \
+    'use std.conc.{spawn, await}\nuse lib.make\ndef main(): Void = { let _ = spawn(make()); () }' \
     "Cell Int"
 
 run_sdri_parity_case "global_cap" \
-    $'pub def state : Cell Int = cell 1\npub def readState(): Int = @state' \
-    $'use std.conc.{spawn, await}\nuse lib.readState\ndef main(): Void = { let _ = readState(); () }' \
-    $'use std.conc.{spawn, await}\nuse lib.readState\ndef main(): Void = { let _ = spawn(() -> readState()); () }' \
+    'pub def state : Cell Int = cell 1\npub def readState(): Int = @state' \
+    'use std.conc.{spawn, await}\nuse lib.readState\ndef main(): Void = { let _ = readState(); () }' \
+    'use std.conc.{spawn, await}\nuse lib.readState\ndef main(): Void = { let _ = spawn(() -> readState()); () }' \
     "Cell Int"
 
 run_sdri_parity_case "shared_mode" \
-    "pub def hold(f: () -> Int): () -> Int = f" \
-    $'use std.conc.{spawn, await}\nuse lib.hold\ndef main(): Void = { let _ = spawn(hold(() -> 1)); () }' \
-    $'use std.conc.{spawn, await}\nuse lib.hold\ndef main(): Void = { let _ = { let v = cell 1; spawn(hold(() -> @v)) }; () }' \
+    'pub def hold(f: () -> Int): () -> Int = f' \
+    'use std.conc.{spawn, await}\nuse lib.hold\ndef main(): Void = { let _ = spawn(hold(() -> 1)); () }' \
+    'use std.conc.{spawn, await}\nuse lib.hold\ndef main(): Void = { let _ = { let v = cell 1; spawn(hold(() -> @v)) }; () }' \
     "Cell Int"
 
 run_sdri_parity_case "noscoped_param" \
-    "pub def store(f: () -> Int): Void = { let c = cell f; () }" \
-    $'use sys.ffi.{withStack, readI64Le}\nuse lib.store\ndef main(): Void = { let _ = withStack(8, p -> store(() -> 1)); () }' \
-    $'use sys.ffi.{withStack, readI64Le}\nuse lib.store\ndef main(): Void = { let _ = withStack(8, p -> store(() -> readI64Le(p, 0))); () }' \
+    'pub def store(f: () -> Int): Void = { let c = cell f; () }' \
+    'use sys.ffi.{withStack, readI64Le}\nuse lib.store\ndef main(): Void = { let _ = withStack(8, p -> store(() -> 1)); () }' \
+    'use sys.ffi.{withStack, readI64Le}\nuse lib.store\ndef main(): Void = { let _ = withStack(8, p -> store(() -> readI64Le(p, 0))); () }' \
     "NoScoped"
 
 # P1-2: Specialized negative instances & superclasses must not be bypassed by premature generic reduction
