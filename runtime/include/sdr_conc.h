@@ -41,6 +41,7 @@ int32_t sdr_chan_is_closed(void *chan_handle);
 
 /* Task & Parallelism (`std.task`) */
 void *sdr_task_spawn(sdr_thunk_runner_fn runner, void *cls_ptr);
+void sdr_task_set_drop(void *task_handle, void (*runner)(void *, void *), void *cls_ptr);
 void *sdr_task_await(void *task_handle);
 int32_t sdr_task_is_ready(void *task_handle);
 void sdr_task_wait_any64(void *mut_arr_ptr, int64_t count, int64_t timeout_ms);

@@ -46,6 +46,7 @@ def gConcGcHooksRegistered(): Cell Int32 = __rtGlobal("__sdr_conc_gc_hooks_regis
 // Typed indirect C callback trampolines
 extern ptr def callThunkRunner(fn: Ptr, cls: Option Ptr): Option Ptr
 extern ptr def callActorRunner(fn: Ptr, state: Option Ptr, cls: Option Ptr): Option Ptr
+extern ptr def callTaskDropRunner(fn: Ptr, resBox: Ptr, cls: Ptr): Void
 extern ptr def callTabulateChunk(fn: Ptr, arr: Ptr, lo: Int, hi: Int, cls: Option Ptr): Void
 extern ptr def callPollCreate(fn: Ptr): Int
 extern ptr def callPollClose(fn: Ptr, handle: Int): Void
@@ -1115,6 +1116,15 @@ extern data SdrTask {
     wait_any_head: Option (Cell WaitAnySub),
     scope_active: Option Ptr,
     scope_done: Option Ptr,
+    res_drop_runner: Option Ptr,
+    res_drop_cls: Option Ptr,
+    res_drop_registered: Bool,
+}
+
+extern data TaskDropCtx {
+    runner: Ptr,
+    cls_handle: Int,
+    res_handle: Int,
 }
 
 // Public C ABI struct matching `sdr_conc_mon_slot_t` in `runtime/include/sdr_conc.h`
@@ -2027,8 +2037,28 @@ def taskComplete(t: Cell SdrTask, resBox: Option Ptr): Void = {
     wakeTail <- None;
     c_mutex_lock(muPool());
     t.res_box <- resBox;
+    let dropRunnerOpt = @t.res_drop_runner;
+    let dropClsOpt = @t.res_drop_cls;
+    let ghOpt = @t.hdr.gc_handle;
+    let needDropReg =
+        !@t.res_drop_registered
+        && match (dropRunnerOpt, dropClsOpt, resBox) {
+            (Some(_), Some(_), Some(_)) -> true,
+            _ -> false,
+        };
+    if (needDropReg) {
+        t.res_drop_registered <- true;
+        c_mutex_unlock(muPool());
+        match (dropRunnerOpt, dropClsOpt, resBox) {
+            (Some(rfn), Some(cptr), Some(rb)) ->
+                taskRegisterDropCleanup(ghOpt, rfn, Some(cptr), Some(rb)),
+            _ -> (),
+        };
+        c_mutex_lock(muPool())
+    };
     t.cls_ptr <- None;
     t.state <- TaskDone;
+    t.hdr.pinned_active <- false;
     let p12DoneHit = testP12OnTaskCompletePreLock(t);
     // ALWAYS linearize WaitTicket claims AND `t.done = 1` publication atomically against
     // `cancelTriggerImpl` under `muPool() -> muFiberCancel()` — even when `t.wait_fhead` is
@@ -2042,7 +2072,6 @@ def taskComplete(t: Cell SdrTask, resBox: Option Ptr): Void = {
     __rtAtomicStore(t.done, 1i32, ordRelease());
     if (p12DoneHit) { testP12OnTaskCompletePublished() };
     c_mutex_unlock(muFiberCancel());
-    t.hdr.pinned_active <- false;
     let subCur: Cell (Option (Cell WaitAnySub)) = cell (@t.wait_any_head);
     t.wait_any_head <- None;
     while (match @subCur { Some(_) -> true, None -> false }) {
@@ -2621,6 +2650,84 @@ def allocEmptyTaskWithHandle(outHandle: Cell Ptr): Cell SdrTask = {
     t.state <- TaskExternal;
     regInsert(t.hdr);
     t
+}
+
+extern "sdr_task_drop_trampoline" def rt_sdr_task_drop_trampoline(ctxOpt: Option Ptr): Void =
+    match ctxOpt {
+        Some(raw) -> {
+            let ctx: Cell TaskDropCtx = __rtPtrToCell(raw);
+            let runner = @ctx.runner;
+            let clsH = @ctx.cls_handle;
+            let resH = @ctx.res_handle;
+            c_free(Some(raw));
+            let clsPtr = c_gc_handle_get(clsH);
+            let boxPtr = c_gc_handle_get(resH);
+            callTaskDropRunner(runner, boxPtr, clsPtr);
+            c_gc_handle_free(resH);
+            c_gc_handle_free(clsH)
+        },
+        None -> (),
+    }
+
+def taskRegisterDropCleanup(
+    ownerOpt: Option Ptr,
+    runner: Ptr,
+    clsOpt: Option Ptr,
+    resBoxOpt: Option Ptr
+): Void = match (ownerOpt, clsOpt, resBoxOpt) {
+    (Some(_), Some(_), Some(_)) -> {
+        let dummy: Cell TaskDropCtx = __rtPtrToCell(__rtIntToPtr(0));
+        match c_malloc(__rtSizeOf(dummy)) {
+            None -> c_abort(),
+            Some(raw) -> {
+                let ctx: Cell TaskDropCtx = __rtPtrToCell(raw);
+                let clsH = c_gc_handle_new(clsOpt);
+                let resH = c_gc_handle_new(resBoxOpt);
+                ctx.runner <- runner;
+                ctx.cls_handle <- clsH;
+                ctx.res_handle <- resH;
+                let _ = c_gc_cleanup_register(
+                    ownerOpt,
+                    __rtFnPtr(rt_sdr_task_drop_trampoline),
+                    Some(raw),
+                    0
+                );
+                ()
+            },
+        }
+    },
+    _ -> (),
+}
+
+pub extern "sdr_task_set_drop" def rt_sdr_task_set_drop(
+    taskHandle: Ptr,
+    runnerOpt: Option Ptr,
+    clsOpt: Option Ptr
+): Void = {
+    let t: Cell SdrTask = __rtPtrToCell(derefHandle(taskHandle));
+    c_mutex_lock(muPool());
+    t.res_drop_runner <- runnerOpt;
+    t.res_drop_cls <- clsOpt;
+    let rb = @t.res_box;
+    let gh = @t.hdr.gc_handle;
+    let needReg =
+        @t.done != 0i32
+        && !@t.res_drop_registered
+        && match (runnerOpt, clsOpt, rb) {
+            (Some(_), Some(_), Some(_)) -> true,
+            _ -> false,
+        };
+    if (needReg) {
+        t.res_drop_registered <- true
+    };
+    c_mutex_unlock(muPool());
+    if (needReg) {
+        match runnerOpt {
+            Some(rfn) -> taskRegisterDropCleanup(gh, rfn, clsOpt, rb),
+            None -> (),
+        }
+    };
+    __rtKeepAlive(taskHandle)
 }
 
 pub extern "sdr_task_spawn" def rt_sdr_task_spawn(runner: Option Ptr, clsPtr: Option Ptr): Ptr = {
@@ -3476,7 +3583,8 @@ pub extern "sdr_conc_mark_roots" def rt_sdr_conc_mark_roots(): Void = {
                                 markOptPtr(@t.cls_ptr, progress);
                                 markOptPtr(@t.res_box, progress);
                                 markOptPtr(@t.scope_active, progress);
-                                markOptPtr(@t.scope_done, progress)
+                                markOptPtr(@t.scope_done, progress);
+                                markOptPtr(@t.res_drop_cls, progress)
                             },
                             KindActor -> {
                                 let a: Cell SdrActor = __rtPtrToCell(__rtCellToPtr(cur));
