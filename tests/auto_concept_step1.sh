@@ -3010,4 +3010,330 @@ EOF
 assert_check_err_jobs "r7_p1_5_4lvl_send_bad" "$TMP_DIR/r7_p1_5_4lvl_send_bad.sdr" "Cell Int" 1
 assert_check_err_jobs "r7_p1_5_4lvl_send_bad" "$TMP_DIR/r7_p1_5_4lvl_send_bad.sdr" "Cell Int" 4
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6 & R7 regressions)"
+# ============================================================================
+# 16. Astra R8 regression suite (P1-1..P1-4: HKT mutable positions at app,
+#     transparent alias parameter erasure on forward refs, finite nested
+#     identity aliases via env-passing desugaring, & Tarjan-memoized linear
+#     complexity on shared ADT diamond DAGs)
+# ============================================================================
+
+# 16.1 P1-1: Higher-kinded type parameter instantiated to mutable containers
+cat > "$TMP_DIR/r8_p1_1_h_cell_bare_bad.sdr" << 'EOF'
+data H f a { item: f a }
+def need(x: () ->[Send] Int): Int = x()
+def v: H Cell (() -> Int) = H { item: cell (() -> 2) }
+def main(): Void = {
+    let c = cell 1;
+    v.item <- (() -> @c);
+    let _ = need(@(v.item));
+    ()
+}
+EOF
+assert_check_err_jobs "r8_p1_1_h_cell_bare_bad" "$TMP_DIR/r8_p1_1_h_cell_bare_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r8_p1_1_h_cell_bare_bad" "$TMP_DIR/r8_p1_1_h_cell_bare_bad.sdr" "Opaque closure" 4
+assert_build_err_jobs "r8_p1_1_h_cell_bare_bad" "$TMP_DIR/r8_p1_1_h_cell_bare_bad.sdr" "Opaque closure" 1
+
+cat > "$TMP_DIR/r8_p1_1_h_cell_send_bad.sdr" << 'EOF'
+data H f a { item: f a }
+def need(x: () ->[Send] Int): Int = x()
+def v: H Cell (() ->[Send] Int) = H { item: cell (() -> 2) }
+def main(): Void = {
+    let c = cell 1;
+    v.item <- (() -> @c);
+    let _ = need(@(v.item));
+    ()
+}
+EOF
+assert_check_err_jobs "r8_p1_1_h_cell_send_bad" "$TMP_DIR/r8_p1_1_h_cell_send_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r8_p1_1_h_cell_send_bad" "$TMP_DIR/r8_p1_1_h_cell_send_bad.sdr" "Cell Int" 4
+assert_build_err_jobs "r8_p1_1_h_cell_send_bad" "$TMP_DIR/r8_p1_1_h_cell_send_bad.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r8_p1_1_h_cell_send_ok.sdr" << 'EOF'
+data H f a { item: f a }
+def need(x: () ->[Send] Int): Int = x()
+def v: H Cell (() ->[Send] Int) = H { item: cell (() -> 2) }
+def main(): Void = {
+    v.item <- (() -> 42);
+    let _ = need(@(v.item));
+    ()
+}
+EOF
+assert_check_ok_jobs "r8_p1_1_h_cell_send_ok" "$TMP_DIR/r8_p1_1_h_cell_send_ok.sdr" 1
+assert_check_ok_jobs "r8_p1_1_h_cell_send_ok" "$TMP_DIR/r8_p1_1_h_cell_send_ok.sdr" 4
+
+cat > "$TMP_DIR/r8_p1_1_h_cell_unann_bad.sdr" << 'EOF'
+data H f a { item: f a }
+def need(x: () ->[Send] Int): Int = x()
+def v = H { item: cell (() -> 2) }
+def main(): Void = {
+    let c = cell 1;
+    v.item <- (() -> @c);
+    let _ = need(@(v.item));
+    ()
+}
+EOF
+assert_check_err_jobs "r8_p1_1_h_cell_unann_bad" "$TMP_DIR/r8_p1_1_h_cell_unann_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r8_p1_1_h_cell_unann_bad" "$TMP_DIR/r8_p1_1_h_cell_unann_bad.sdr" "Opaque closure" 4
+assert_build_err_jobs "r8_p1_1_h_cell_unann_bad" "$TMP_DIR/r8_p1_1_h_cell_unann_bad.sdr" "Opaque closure" 1
+
+cat > "$TMP_DIR/r8_p1_1_h_cell_alias_bad.sdr" << 'EOF'
+data H f a { item: f a }
+type Wrap a = H Cell a
+def need(x: () ->[Send] Int): Int = x()
+def v: Wrap (() -> Int) = H { item: cell (() -> 2) }
+def main(): Void = {
+    let c = cell 1;
+    v.item <- (() -> @c);
+    let _ = need(@(v.item));
+    ()
+}
+EOF
+assert_check_err_jobs "r8_p1_1_h_cell_alias_bad" "$TMP_DIR/r8_p1_1_h_cell_alias_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r8_p1_1_h_cell_alias_bad" "$TMP_DIR/r8_p1_1_h_cell_alias_bad.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r8_p1_1_h_option_ok.sdr" << 'EOF'
+data H f a { item: f a }
+def need(x: () ->[Send] Int): Int = x()
+def v: H Option (() -> Int) = H { item: Some(() -> 2) }
+def main(): Void = match (v.item) { Some(g) -> { let _ = need(g); () }, None -> () }
+EOF
+assert_check_ok_jobs "r8_p1_1_h_option_ok" "$TMP_DIR/r8_p1_1_h_option_ok.sdr" 1
+assert_check_ok_jobs "r8_p1_1_h_option_ok" "$TMP_DIR/r8_p1_1_h_option_ok.sdr" 4
+
+cat > "$TMP_DIR/r8_p1_1_comp_opt_cell_bad.sdr" << 'EOF'
+data Comp f g a { run: f (g a) }
+def need(x: () ->[Send] Int): Int = x()
+def v: Comp Option Cell (() -> Int) = Comp { run: Some(cell (() -> 2)) }
+def main(): Void = match (v.run) { Some(s) -> { let c = cell 1; s <- (() -> @c); let _ = need(@s); () }, None -> () }
+EOF
+assert_check_err_jobs "r8_p1_1_comp_opt_cell_bad" "$TMP_DIR/r8_p1_1_comp_opt_cell_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r8_p1_1_comp_opt_cell_bad" "$TMP_DIR/r8_p1_1_comp_opt_cell_bad.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r8_p1_1_partial_store_ro_ok.sdr" << 'EOF'
+data Store a b { item: Cell a, value: b }
+data H f a { x: f a }
+def need(x: () ->[Send] Int): Int = x()
+def v: H (Store Int) (() -> Int) = H { x: Store { item: cell 1, value: () -> 2 } }
+def main(): Void = { let _ = need(v.x.value); () }
+EOF
+assert_check_ok_jobs "r8_p1_1_partial_store_ro_ok" "$TMP_DIR/r8_p1_1_partial_store_ro_ok.sdr" 1
+assert_check_ok_jobs "r8_p1_1_partial_store_ro_ok" "$TMP_DIR/r8_p1_1_partial_store_ro_ok.sdr" 4
+
+cat > "$TMP_DIR/r8_p1_1_partial_store2_mut_bad.sdr" << 'EOF'
+data Store2 a b { value: a, item: Cell b }
+data H f a { x: f a }
+def need(x: () ->[Send] Int): Int = x()
+def v: H (Store2 Int) (() -> Int) = H { x: Store2 { value: 1, item: cell (() -> 2) } }
+def main(): Void = { let c = cell 1; v.x.item <- (() -> @c); let _ = need(@(v.x.item)); () }
+EOF
+assert_check_err_jobs "r8_p1_1_partial_store2_mut_bad" "$TMP_DIR/r8_p1_1_partial_store2_mut_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r8_p1_1_partial_store2_mut_bad" "$TMP_DIR/r8_p1_1_partial_store2_mut_bad.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r8_p1_1_mode_box_hkt_cell_bad.sdr" << 'EOF'
+data Box f { slot: f (() -> Int) }
+def need(x: () ->[Send] Int): Int = x()
+def v: Box Cell = Box { slot: cell (() -> 2) }
+def main(): Void = { let c = cell 1; v.slot <- (() -> @c); let _ = need(@(v.slot)); () }
+EOF
+assert_check_err_jobs "r8_p1_1_mode_box_hkt_cell_bad" "$TMP_DIR/r8_p1_1_mode_box_hkt_cell_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r8_p1_1_mode_box_hkt_cell_bad" "$TMP_DIR/r8_p1_1_mode_box_hkt_cell_bad.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r8_p1_1_mode_box_hkt_opt_ok.sdr" << 'EOF'
+data Box f { slot: f (() -> Int) }
+def need(x: () ->[Send] Int): Int = x()
+def v: Box Option = Box { slot: Some(() -> 2) }
+def main(): Void = match (v.slot) { Some(g) -> { let _ = need(g); () }, None -> () }
+EOF
+assert_check_ok_jobs "r8_p1_1_mode_box_hkt_opt_ok" "$TMP_DIR/r8_p1_1_mode_box_hkt_opt_ok.sdr" 1
+assert_check_ok_jobs "r8_p1_1_mode_box_hkt_opt_ok" "$TMP_DIR/r8_p1_1_mode_box_hkt_opt_ok.sdr" 4
+
+cat > "$TMP_DIR/r8_p1_1_fwd_hkt_box_ok.sdr" << 'EOF'
+data Box { x: H Cell (() ->[Send] Int), other: () -> Int }
+data H f a { item: f a }
+def main(): Void = {
+    let c = cell 1;
+    let v: Box = Box { x: H { item: cell (() -> 2) }, other: () -> @c };
+    let _ = (v.other)();
+    ()
+}
+EOF
+assert_check_ok_jobs "r8_p1_1_fwd_hkt_box_ok" "$TMP_DIR/r8_p1_1_fwd_hkt_box_ok.sdr" 1
+assert_check_ok_jobs "r8_p1_1_fwd_hkt_box_ok" "$TMP_DIR/r8_p1_1_fwd_hkt_box_ok.sdr" 4
+
+cat > "$TMP_DIR/r8_p1_1_fwd_hkt_box_write_bad.sdr" << 'EOF'
+data Box { x: H Cell (() ->[Send] Int), other: () -> Int }
+data H f a { item: f a }
+def main(): Void = {
+    let c = cell 1;
+    let v: Box = Box { x: H { item: cell (() -> 2) }, other: () -> @c };
+    v.x.item <- (() -> @c);
+    ()
+}
+EOF
+assert_check_err_jobs "r8_p1_1_fwd_hkt_box_write_bad" "$TMP_DIR/r8_p1_1_fwd_hkt_box_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r8_p1_1_fwd_hkt_box_write_bad" "$TMP_DIR/r8_p1_1_fwd_hkt_box_write_bad.sdr" "Cell Int" 4
+
+run_sdri_parity_case "r8_p1_1_imported_hkt" \
+    'pub data H f a { item: f a }' \
+    'use lib.H\ndef need(x: () ->[Send] Int): Int = x()\ndef v: H Option (() -> Int) = H { item: Some(() -> 2) }\ndef main(): Void = match (v.item) { Some(g) -> { let _ = need(g); () }, None -> () }' \
+    'use lib.H\ndef need(x: () ->[Send] Int): Int = x()\ndef v: H Cell (() -> Int) = H { item: cell (() -> 2) }\ndef main(): Void = { let c = cell 1; v.item <- (() -> @c); let _ = need(@(v.item)); () }' \
+    "Opaque closure"
+
+# 16.2 P1-2: Transparent alias erasing a type parameter must not seal read-only field on forward ref
+cat > "$TMP_DIR/r8_p1_2_erase_fwd_ok.sdr" << 'EOF'
+type Erase a = Int
+data Box { x: Store (() -> Int) }
+data Store a { unused: Cell (Erase a), value: a }
+def v: Box = Box { x: Store { unused: cell 1, value: () -> 2 } }
+def need(f: () ->[Send] Int): Int = f()
+def main(): Void = { let _ = need(v.x.value); () }
+EOF
+assert_check_ok_jobs "r8_p1_2_erase_fwd_ok" "$TMP_DIR/r8_p1_2_erase_fwd_ok.sdr" 1
+assert_check_ok_jobs "r8_p1_2_erase_fwd_ok" "$TMP_DIR/r8_p1_2_erase_fwd_ok.sdr" 4
+
+cat > "$TMP_DIR/r8_p1_2_erase_mode_fwd_ok.sdr" << 'EOF'
+type Erase a = Int
+data Box { x: Store (() -> Int) }
+data Store a { unused: Cell (Erase a), value: a, tag: () -> Int }
+def v: Box = Box { x: Store { unused: cell 1, value: () -> 2, tag: () -> 3 } }
+def need(f: () ->[Send] Int): Int = f()
+def main(): Void = { let _ = need(v.x.value); () }
+EOF
+assert_check_ok_jobs "r8_p1_2_erase_mode_fwd_ok" "$TMP_DIR/r8_p1_2_erase_mode_fwd_ok.sdr" 1
+assert_check_ok_jobs "r8_p1_2_erase_mode_fwd_ok" "$TMP_DIR/r8_p1_2_erase_mode_fwd_ok.sdr" 4
+
+cat > "$TMP_DIR/r8_p1_2_erase_bad_capture.sdr" << 'EOF'
+type Erase a = Int
+data Box { x: Store (() -> Int) }
+data Store a { unused: Cell (Erase a), value: a }
+def need(f: () ->[Send] Int): Int = f()
+def main(): Void = {
+    let c = cell 1;
+    let v: Box = Box { x: Store { unused: cell 1, value: () -> @c } };
+    let _ = need(v.x.value);
+    ()
+}
+EOF
+assert_check_err_jobs "r8_p1_2_erase_bad_capture" "$TMP_DIR/r8_p1_2_erase_bad_capture.sdr" "Cell Int" 1
+assert_check_err_jobs "r8_p1_2_erase_bad_capture" "$TMP_DIR/r8_p1_2_erase_bad_capture.sdr" "Cell Int" 4
+
+# 16.3 P1-3: Finite nesting of the same identity alias must not be misclassified as recursive
+cat > "$TMP_DIR/r8_p1_3_nested_id_ok.sdr" << 'EOF'
+type Id a = a
+type Store a = Id (Id (Cell a))
+data Box { slot: Store (() ->[Send] Int), other: () -> Int }
+def c: Cell Int = cell 1
+def v: Box = Box { slot: cell (() -> 2), other: () -> @c }
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r8_p1_3_nested_id_ok" "$TMP_DIR/r8_p1_3_nested_id_ok.sdr" 1
+assert_check_ok_jobs "r8_p1_3_nested_id_ok" "$TMP_DIR/r8_p1_3_nested_id_ok.sdr" 4
+
+cat > "$TMP_DIR/r8_p1_3_nested_id_write_bad.sdr" << 'EOF'
+type Id a = a
+type Store a = Id (Id (Cell a))
+data Box { slot: Store (() ->[Send] Int), other: () -> Int }
+def c: Cell Int = cell 1
+def v: Box = Box { slot: cell (() -> 2), other: () -> @c }
+def main(): Void = { v.slot <- (() -> @c); () }
+EOF
+assert_check_err_jobs "r8_p1_3_nested_id_write_bad" "$TMP_DIR/r8_p1_3_nested_id_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r8_p1_3_nested_id_write_bad" "$TMP_DIR/r8_p1_3_nested_id_write_bad.sdr" "Cell Int" 4
+assert_build_err_jobs "r8_p1_3_nested_id_write_bad" "$TMP_DIR/r8_p1_3_nested_id_write_bad.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r8_p1_3_apply_cell_ok.sdr" << 'EOF'
+type Apply f a = f a
+data Box { slot: Apply Cell (() ->[Send] Int), other: () -> Int }
+def c: Cell Int = cell 1
+def v: Box = Box { slot: cell (() -> 2), other: () -> @c }
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r8_p1_3_apply_cell_ok" "$TMP_DIR/r8_p1_3_apply_cell_ok.sdr" 1
+assert_check_ok_jobs "r8_p1_3_apply_cell_ok" "$TMP_DIR/r8_p1_3_apply_cell_ok.sdr" 4
+
+cat > "$TMP_DIR/r8_p1_3_dup_mixed_ok.sdr" << 'EOF'
+type Dup a = (Cell a, a)
+def need(f: () ->[Send] Int): Int = f()
+def v: Dup (() -> Int) = (cell (() -> 1), () -> 2)
+def main(): Void = match v { (_, ro) -> { let _ = need(ro); () } }
+EOF
+assert_check_ok_jobs "r8_p1_3_dup_mixed_ok" "$TMP_DIR/r8_p1_3_dup_mixed_ok.sdr" 1
+assert_check_ok_jobs "r8_p1_3_dup_mixed_ok" "$TMP_DIR/r8_p1_3_dup_mixed_ok.sdr" 4
+
+cat > "$TMP_DIR/r8_p1_3_dup_mixed_bad.sdr" << 'EOF'
+type Dup a = (Cell a, a)
+def need(f: () ->[Send] Int): Int = f()
+def v: Dup (() -> Int) = (cell (() -> 1), () -> 2)
+def main(): Void = match v { (mc, _) -> { let k = cell 1; mc <- (() -> @k); let _ = need(@mc); () } }
+EOF
+assert_check_err_jobs "r8_p1_3_dup_mixed_bad" "$TMP_DIR/r8_p1_3_dup_mixed_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r8_p1_3_dup_mixed_bad" "$TMP_DIR/r8_p1_3_dup_mixed_bad.sdr" "Opaque closure" 4
+
+# 16.4 P1-4: 22-layer shared ADT diamond DAG must check in linear time (no 2^n blowup) + Tarjan SCC soundness
+python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
+import os, subprocess, sys, time
+sidra_bin, tmp_dir = sys.argv[1], sys.argv[2]
+for kind in ("plain", "selfrec", "hkt"):
+    lines = []
+    if kind == "plain":
+        lines.append("data Row0 a { value: a }")
+        for i in range(1, 23):
+            lines.append(f"data Row{i} a {{ x0: Row{i-1} a, x1: Row{i-1} a }}")
+        lines.append("data End { row: Row22 Int }")
+    elif kind == "selfrec":
+        lines.append("data Row0 a { self: Option (Row0 a), value: a }")
+        for i in range(1, 23):
+            lines.append(f"data Row{i} a {{ x0: Row{i-1} a, x1: Row{i-1} a }}")
+        lines.append("data End { row: Row22 Int }")
+    else:
+        lines.append("data Row0 f a { value: f a }")
+        for i in range(1, 23):
+            lines.append(f"data Row{i} f a {{ x0: Row{i-1} f a, x1: Row{i-1} f a }}")
+        lines.append("data End { row: Row22 Option Int }")
+    lines.append("def main(): Void = ()")
+    src = os.path.join(tmp_dir, f"r8_p1_4_{kind}_22.sdr")
+    with open(src, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    env = os.environ.copy()
+    env["SIDRA_JOBS"] = "1"
+    t0 = time.perf_counter()
+    r = subprocess.run([sidra_bin, "check", "--no-project", "--no-cache", src], capture_output=True, text=True, env=env)
+    dt = time.perf_counter() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [r8_p1_4_{kind}_22]: rc={r.returncode} out={r.stdout}{r.stderr}\n")
+        sys.exit(1)
+    if dt >= 0.5:
+        sys.stderr.write(f"FAIL [r8_p1_4_{kind}_22]: exponential blowup detected ({dt:.3f}s >= 0.5s)\n")
+        sys.exit(1)
+PYEOF
+PASS=$((PASS + 1))
+
+for ord in AB BA; do
+    f_scc="$TMP_DIR/r8_p1_4_tarjan_${ord}.sdr"
+    if [ "$ord" = "AB" ]; then
+        cat > "$f_scc" << 'EOF'
+data A a { b: Option (B a), c: Cell a }
+data B a { a1: Option (A a) }
+EOF
+    else
+        cat > "$f_scc" << 'EOF'
+data B a { a1: Option (A a) }
+data A a { b: Option (B a), c: Cell a }
+EOF
+    fi
+    cat >> "$f_scc" << 'EOF'
+def need(f: () ->[Send] Int): Int = f()
+def vb: B (() -> Int) = B { a1: Some(A { b: None, c: cell (() -> 1) }) }
+def main(): Void = {
+    let k = cell 1;
+    match (vb.a1) {
+        Some(a) -> { a.c <- (() -> @k); let _ = need(@(a.c)); () },
+        None -> (),
+    }
+}
+EOF
+    assert_check_err_jobs "r8_p1_4_tarjan_${ord}" "$f_scc" "Opaque closure" 1
+    assert_check_err_jobs "r8_p1_4_tarjan_${ord}" "$f_scc" "Opaque closure" 4
+done
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7 & R8 regressions)"
