@@ -10494,20 +10494,152 @@ def emitTransferOwnStateMasked(
     }
 }
 
+/// Materialize a list of deferred single-constructor path steps `(parentTy, arity, fieldIdx)`
+/// starting from `baseCell` in outer-to-inner order, appending each cell binding to `armTakeBindsRev`
+/// and returning `(leafCell, deferredWriteBacksInnerToOuter)` so callers can emit inner-to-outer
+/// write-backs strictly after any inner pattern extraction (Fixes R9 P1-1 `nested_option.sdr`).
+def materializeDeferredPatSteps(
+    dc: DropCtx,
+    sp: Span,
+    baseCell: String,
+    steps: List (Type, Int, Int),
+    armTakeBindsRev: Cell (List (VarDecl, TaggedTerm))
+): (String, List TaggedTerm) = {
+    let curCell = cell baseCell;
+    let wbsInnerFirst: Cell (List TaggedTerm) = cell Nil;
+    forEach(steps, ((stepTy, stepArity, stepIdx)) -> {
+        let pCell = @curCell;
+        let cf = ".pat_def_" + intToStr(dcFreshId(dc));
+        let initF = mkOwnTreeCellNew(sp, mkOwnTreeTakeFieldCall(dc, sp, stepTy, pCell, stepIdx, stepArity));
+        armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initF), @armTakeBindsRev);
+        wbsInnerFirst <- Cons(
+            mkOwnTreeCellSet(
+                sp,
+                pCell,
+                mkOwnTreeSetFieldCall(dc, sp, stepTy, mkOwnTreeCellGet(sp, pCell), stepIdx, mkOwnTreeCellGet(sp, cf), stepArity)
+            ),
+            @wbsInnerFirst
+        );
+        curCell <- cf
+    });
+    (@curCell, @wbsInnerFirst)
+}
+
+/// Build the initial deferred single-constructor path steps `(parentTy, arity, fieldIdx)`
+/// for a root `OwnTree` matched at a nested field projection `(rootTy, rp)`.
+def buildDeferredStepsForPath(dc: DropCtx, curTy: Type, path: List Int): List (Type, Int, Int) = match path {
+    Nil -> Nil,
+    Cons(fi, rest) -> {
+        let ftsOpt: Option (List Type) = match curTy {
+            TyTuple(ets) -> Some(ets),
+            _ -> match singleCtorInfo(dc, curTy) {
+                Some((_, fts)) -> Some(fts),
+                None -> None,
+            },
+        };
+        match ftsOpt {
+            Some(fts) -> {
+                let arity = listLen(fts);
+                let nextTy = unwrapOr(listNthType(fts, fi), TyVoid);
+                Cons((curTy, arity, fi), buildDeferredStepsForPath(dc, nextTy, rest))
+            },
+            None -> Nil,
+        }
+    },
+}
+
 /// Recursively extract explicit pattern bindings from an `OwnTree` cell (`parentCell`) at ANY nesting depth
 /// (plain records, tuples, ADTs, leaf direct-Drop, and composite direct-Drop):
 /// - Along single-constructor chains on a known `(rv, rp)` directly in `owned` (where bindings do not shadow
-///   `rv` and are not captured by closures in `armBody`), binds each `PatVar` as a zero-overhead compile-time
-///   alias in `patAliasesRev` pointing straight to `(rv, fp)` — sharing the exact same single `OwnTree` cell,
-///   exact post-move-point liveness, and exact capture-path transfer gates (Fixes R8 P1-1, P1-2, P1-3!).
-/// - For multi-variant ADTs, closure-captured bindings, or shadowed scrutinee names, extracts `.pat_dfc` cells
-///   with inner-to-outer write-backs and records `srcPathOpt` so capture gates & external liveness propagate!
+///   `rv` and are not captured by closures in `armBody`), defers materialization by accumulating `(curTy, arity, k)`
+///   in `deferredSteps` and binds each `PatVar` as a zero-overhead compile-time alias in `patAliasesRev` pointing
+///   straight to `(rv, fp)` (Fixes R8 P1-1, P1-2, P1-3).
+/// - Whenever ANY nested pattern (multi-variant ADT like `Option`, closure-captured binding, or shadowed scrutinee
+///   name) needs a materialized tree cell, materializes `deferredSteps` ONCE lazily in outer-to-inner order along
+///   each real parent type/arity before taking child fields, and flushes all write-backs inner-to-outer
+///   (Fixes R9 P1-1 `nested_option.sdr`!).
+/// True iff `pat` at `curTy` descends ONLY through single-constructor patterns (tuples, single-variant
+/// structs/ADTs, variables, wildcards, literals) with NO multi-variant ADT step underneath.
+/// Ensures deferred aliasing never crosses into a multi-variant pattern or splits sibling sub-patterns
+/// across duplicate parent materializations (Fixes R9 P1-1 `nested_option.sdr` & `W { pair: (Some(x), Some(y)) }`).
+def patIsSingleCtorChain(dc: DropCtx, curTy: Type, pat: Pattern): Bool = match pat {
+    PatWild -> true,
+    PatLit(_) -> true,
+    PatVar(_, _) -> true,
+    PatTuple(ps) -> match curTy {
+        TyTuple(ets) -> {
+            let ok = cell true;
+            let curP = cell ps;
+            let curT = cell ets;
+            while (@ok && match (@curP, @curT) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                match (@curP, @curT) {
+                    (Cons(sp, pr), Cons(ft, tr)) -> {
+                        curP <- pr;
+                        curT <- tr;
+                        if (typeNeedsDrop(dc, ft) && !patIsSingleCtorChain(dc, ft, sp)) ok <- false
+                    },
+                    _ -> (),
+                }
+            };
+            @ok
+        },
+        _ -> false,
+    },
+    PatStruct(cname, fs) -> match adtHeadAndArgs(curTy) {
+        (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
+            Some(ainfo) -> match ainfo.variants {
+                Cons(vi, Nil) if (vi.vname == cname) -> {
+                    let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                    let fns = unwrapOr(vi.fieldNames, Nil);
+                    all(fs, ((fnm, subPat, _, _)) -> match listIndexOfStr(fns, fnm, 0) {
+                        Some(k) -> {
+                            let ft = unwrapOr(listNthType(fts, k), TyVoid);
+                            !typeNeedsDrop(dc, ft) || patIsSingleCtorChain(dc, ft, subPat)
+                        },
+                        None -> true,
+                    })
+                },
+                _ -> false,
+            },
+            None -> false,
+        },
+        _ -> false,
+    },
+    PatCtor(cname, ps) -> match adtHeadAndArgs(curTy) {
+        (Some(head), targs) -> match mapGet(dc.dcKCtx.kAdtReg, head) {
+            Some(ainfo) -> match ainfo.variants {
+                Cons(vi, Nil) if (vi.vname == cname) -> {
+                    let fts = instantiateVariantFieldTypes(ainfo, targs, vi);
+                    let ok = cell true;
+                    let curP = cell ps;
+                    let curT = cell fts;
+                    while (@ok && match (@curP, @curT) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                        match (@curP, @curT) {
+                            (Cons(sp, pr), Cons(ft, tr)) -> {
+                                curP <- pr;
+                                curT <- tr;
+                                if (typeNeedsDrop(dc, ft) && !patIsSingleCtorChain(dc, ft, sp)) ok <- false
+                            },
+                            _ -> (),
+                        }
+                    };
+                    @ok
+                },
+                _ -> false,
+            },
+            None -> false,
+        },
+        _ -> false,
+    },
+}
+
 def bindDirectTreePatRec(
     dc: DropCtx,
     sp: Span,
     pat: Pattern,
     curTy: Type,
     parentCell: String,
+    deferredSteps: List (Type, Int, Int),
     isTopLevel: Bool,
     canAliasDirectly: Bool,
     namedPathOpt: Option (String, List Int),
@@ -10517,8 +10649,10 @@ def bindDirectTreePatRec(
     armTakeBindsRev: Cell (List (VarDecl, TaggedTerm)),
     postWriteBacksRev: Cell (List TaggedTerm)
 ): Pattern = {
-    let subCanAlias = (subPat: Pattern, childNamedOpt: Option (String, List Int)) ->
-        canAliasDirectly && match childNamedOpt {
+    let subCanAlias = (subTy: Type, subPat: Pattern, childNamedOpt: Option (String, List Int)) ->
+        canAliasDirectly
+        && patIsSingleCtorChain(dc, subTy, subPat)
+        && match childNamedOpt {
             Some((rv, _)) -> {
                 let subBnds = patBoundNames(subPat, Nil);
                 !listContainsStr(subBnds, rv)
@@ -10526,24 +10660,51 @@ def bindDirectTreePatRec(
             },
             None -> false,
         };
+    // Lazy once-per-node materialization of `deferredSteps` when a compound pattern needs a real cell.
+    let matCellOpt: Cell (Option String) = cell None;
+    let matWbs: Cell (List TaggedTerm) = cell Nil;
+    let ensureMaterializedCell = () -> match @matCellOpt {
+        Some(c) -> c,
+        None -> match deferredSteps {
+            Nil -> {
+                matCellOpt <- Some(parentCell);
+                parentCell
+            },
+            _ -> {
+                let (leafCell, wbsInnerFirst) = materializeDeferredPatSteps(dc, sp, parentCell, deferredSteps, armTakeBindsRev);
+                matCellOpt <- Some(leafCell);
+                matWbs <- wbsInnerFirst;
+                leafCell
+            },
+        },
+    };
+    let flushDeferredWbs = () ->
+        forEach(@matWbs, wb -> postWriteBacksRev <- Cons(wb, @postWriteBacksRev));
     match pat {
         PatWild -> PatWild,
         PatLit(l) -> PatLit(l),
         PatVar(nm, psp) -> {
             if (typeNeedsDrop(dc, curTy)) {
-                match (subCanAlias(pat, namedPathOpt), namedPathOpt) {
+                match (subCanAlias(curTy, pat, namedPathOpt), namedPathOpt) {
                     (true, Some((rv, fp))) ->
                         patAliasesRev <- Cons((nm, rv, fp), @patAliasesRev),
-                    _ ->
-                        if (isTopLevel) {
-                            let cf = ".pat_tc_" + intToStr(dcFreshId(dc));
-                            let initWhole = mkOwnTreeCellNew(sp, mkOwnTreeTakeCall(dc, sp, parentCell));
-                            armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initWhole), @armTakeBindsRev);
-                            callerOwnedFieldsRev <- Cons((nm, curTy, cf, namedPathOpt), @callerOwnedFieldsRev);
-                            postWriteBacksRev <- Cons(mkOwnTreeCellSet(sp, parentCell, mkOwnTreeCellGet(sp, cf)), @postWriteBacksRev)
-                        } else {
-                            callerOwnedFieldsRev <- Cons((nm, curTy, parentCell, namedPathOpt), @callerOwnedFieldsRev)
+                    _ -> match deferredSteps {
+                        Cons(_, _) -> {
+                            let effCell = ensureMaterializedCell();
+                            callerOwnedFieldsRev <- Cons((nm, curTy, effCell, namedPathOpt), @callerOwnedFieldsRev);
+                            flushDeferredWbs()
                         },
+                        Nil ->
+                            if (isTopLevel) {
+                                let cf = ".pat_tc_" + intToStr(dcFreshId(dc));
+                                let initWhole = mkOwnTreeCellNew(sp, mkOwnTreeTakeCall(dc, sp, parentCell));
+                                armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initWhole), @armTakeBindsRev);
+                                callerOwnedFieldsRev <- Cons((nm, curTy, cf, namedPathOpt), @callerOwnedFieldsRev);
+                                postWriteBacksRev <- Cons(mkOwnTreeCellSet(sp, parentCell, mkOwnTreeCellGet(sp, cf)), @postWriteBacksRev)
+                            } else {
+                                callerOwnedFieldsRev <- Cons((nm, curTy, parentCell, namedPathOpt), @callerOwnedFieldsRev)
+                            },
+                    },
                 }
             };
             PatVar(nm, psp)
@@ -10566,25 +10727,27 @@ def bindDirectTreePatRec(
                             let childNamedOpt = mapOption(namedPathOpt, ((rv, bp)) -> (rv, listAppend(bp, [k])));
                             if (!typeNeedsDrop(dc, ft) || isWildOrLit) {
                                 newPsRev <- Cons(subPat, @newPsRev)
-                            } else if (subCanAlias(subPat, childNamedOpt)) {
+                            } else if (subCanAlias(ft, subPat, childNamedOpt)) {
+                                let nextDeferred = listAppend(deferredSteps, [(curTy, arity, k)]);
                                 let newSub = bindDirectTreePatRec(
-                                    dc, sp, subPat, ft, parentCell, false, true, childNamedOpt, armBody,
+                                    dc, sp, subPat, ft, parentCell, nextDeferred, false, true, childNamedOpt, armBody,
                                     patAliasesRev, callerOwnedFieldsRev, armTakeBindsRev, postWriteBacksRev
                                 );
                                 newPsRev <- Cons(newSub, @newPsRev)
                             } else {
+                                let effParent = ensureMaterializedCell();
                                 let cf = ".pat_dfc_" + intToStr(dcFreshId(dc));
-                                let initF = mkOwnTreeCellNew(sp, mkOwnTreeTakeFieldCall(dc, sp, curTy, parentCell, k, arity));
+                                let initF = mkOwnTreeCellNew(sp, mkOwnTreeTakeFieldCall(dc, sp, curTy, effParent, k, arity));
                                 armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initF), @armTakeBindsRev);
                                 let newSub = bindDirectTreePatRec(
-                                    dc, sp, subPat, ft, cf, false, false, childNamedOpt, armBody,
+                                    dc, sp, subPat, ft, cf, Nil, false, false, childNamedOpt, armBody,
                                     patAliasesRev, callerOwnedFieldsRev, armTakeBindsRev, postWriteBacksRev
                                 );
                                 postWriteBacksRev <- Cons(
                                     mkOwnTreeCellSet(
                                         sp,
-                                        parentCell,
-                                        mkOwnTreeSetFieldCall(dc, sp, curTy, mkOwnTreeCellGet(sp, parentCell), k, mkOwnTreeCellGet(sp, cf), arity)
+                                        effParent,
+                                        mkOwnTreeSetFieldCall(dc, sp, curTy, mkOwnTreeCellGet(sp, effParent), k, mkOwnTreeCellGet(sp, cf), arity)
                                     ),
                                     @postWriteBacksRev
                                 );
@@ -10594,6 +10757,7 @@ def bindDirectTreePatRec(
                         _ -> (),
                     }
                 };
+                flushDeferredWbs();
                 PatTuple(listRev(@newPsRev))
             },
             _ -> PatTuple(ps),
@@ -10619,26 +10783,28 @@ def bindDirectTreePatRec(
                                         let childNamedOpt = mapOption(namedPathOpt, ((rv, bp)) -> (rv, listAppend(bp, [k])));
                                         if (!typeNeedsDrop(dc, ft) || isWildOrLit) {
                                             newFsRev <- Cons((fnm, subPat, fsp, isPun), @newFsRev)
-                                        } else if (isSingleCtor && subCanAlias(subPat, childNamedOpt)) {
+                                        } else if (isSingleCtor && subCanAlias(ft, subPat, childNamedOpt)) {
+                                            let nextDeferred = listAppend(deferredSteps, [(curTy, arity, k)]);
                                             let newSub = bindDirectTreePatRec(
-                                                dc, sp, subPat, ft, parentCell, false, true, childNamedOpt, armBody,
+                                                dc, sp, subPat, ft, parentCell, nextDeferred, false, true, childNamedOpt, armBody,
                                                 patAliasesRev, callerOwnedFieldsRev, armTakeBindsRev, postWriteBacksRev
                                             );
                                             let keepPun = match subPat { PatVar(_, _) -> isPun, _ -> false };
                                             newFsRev <- Cons((fnm, newSub, fsp, keepPun), @newFsRev)
                                         } else {
+                                            let effParent = ensureMaterializedCell();
                                             let cf = ".pat_dfc_" + intToStr(dcFreshId(dc));
-                                            let initF = mkOwnTreeCellNew(sp, mkOwnTreeTakeFieldCall(dc, sp, curTy, parentCell, k, arity));
+                                            let initF = mkOwnTreeCellNew(sp, mkOwnTreeTakeFieldCall(dc, sp, curTy, effParent, k, arity));
                                             armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initF), @armTakeBindsRev);
                                             let newSub = bindDirectTreePatRec(
-                                                dc, sp, subPat, ft, cf, false, false, childNamedOpt, armBody,
+                                                dc, sp, subPat, ft, cf, Nil, false, false, childNamedOpt, armBody,
                                                 patAliasesRev, callerOwnedFieldsRev, armTakeBindsRev, postWriteBacksRev
                                             );
                                             postWriteBacksRev <- Cons(
                                                 mkOwnTreeCellSet(
                                                     sp,
-                                                    parentCell,
-                                                    mkOwnTreeSetFieldCall(dc, sp, curTy, mkOwnTreeCellGet(sp, parentCell), k, mkOwnTreeCellGet(sp, cf), arity)
+                                                    effParent,
+                                                    mkOwnTreeSetFieldCall(dc, sp, curTy, mkOwnTreeCellGet(sp, effParent), k, mkOwnTreeCellGet(sp, cf), arity)
                                                 ),
                                                 @postWriteBacksRev
                                             );
@@ -10648,6 +10814,7 @@ def bindDirectTreePatRec(
                                     },
                                     None -> newFsRev <- Cons((fnm, subPat, fsp, isPun), @newFsRev),
                                 });
+                                flushDeferredWbs();
                                 PatStruct(cname, listRev(@newFsRev))
                             },
                             None -> PatStruct(cname, fs),
@@ -10685,25 +10852,27 @@ def bindDirectTreePatRec(
                                             let childNamedOpt = mapOption(namedPathOpt, ((rv, bp)) -> (rv, listAppend(bp, [k])));
                                             if (!typeNeedsDrop(dc, ft) || isWildOrLit) {
                                                 newPsRev <- Cons(subPat, @newPsRev)
-                                            } else if (isSingleCtor && subCanAlias(subPat, childNamedOpt)) {
+                                            } else if (isSingleCtor && subCanAlias(ft, subPat, childNamedOpt)) {
+                                                let nextDeferred = listAppend(deferredSteps, [(curTy, arity, k)]);
                                                 let newSub = bindDirectTreePatRec(
-                                                    dc, sp, subPat, ft, parentCell, false, true, childNamedOpt, armBody,
+                                                    dc, sp, subPat, ft, parentCell, nextDeferred, false, true, childNamedOpt, armBody,
                                                     patAliasesRev, callerOwnedFieldsRev, armTakeBindsRev, postWriteBacksRev
                                                 );
                                                 newPsRev <- Cons(newSub, @newPsRev)
                                             } else {
+                                                let effParent = ensureMaterializedCell();
                                                 let cf = ".pat_dfc_" + intToStr(dcFreshId(dc));
-                                                let initF = mkOwnTreeCellNew(sp, mkOwnTreeTakeFieldCall(dc, sp, curTy, parentCell, k, arity));
+                                                let initF = mkOwnTreeCellNew(sp, mkOwnTreeTakeFieldCall(dc, sp, curTy, effParent, k, arity));
                                                 armTakeBindsRev <- Cons((VarDecl { vname: cf, vscm: ScmMono(cellOwnTreeTy()) }, initF), @armTakeBindsRev);
                                                 let newSub = bindDirectTreePatRec(
-                                                    dc, sp, subPat, ft, cf, false, false, childNamedOpt, armBody,
+                                                    dc, sp, subPat, ft, cf, Nil, false, false, childNamedOpt, armBody,
                                                     patAliasesRev, callerOwnedFieldsRev, armTakeBindsRev, postWriteBacksRev
                                                 );
                                                 postWriteBacksRev <- Cons(
                                                     mkOwnTreeCellSet(
                                                         sp,
-                                                        parentCell,
-                                                        mkOwnTreeSetFieldCall(dc, sp, curTy, mkOwnTreeCellGet(sp, parentCell), k, mkOwnTreeCellGet(sp, cf), arity)
+                                                        effParent,
+                                                        mkOwnTreeSetFieldCall(dc, sp, curTy, mkOwnTreeCellGet(sp, effParent), k, mkOwnTreeCellGet(sp, cf), arity)
                                                     ),
                                                     @postWriteBacksRev
                                                 );
@@ -10713,6 +10882,7 @@ def bindDirectTreePatRec(
                                         _ -> (),
                                     }
                                 };
+                                flushDeferredWbs();
                                 PatCtor(cname, listRev(@newPsRev))
                             },
                             None -> PatCtor(cname, ps),
@@ -11323,7 +11493,7 @@ def elaborateTerm(
                 // `Some((scCell, namedVarOpt))` keeps parent `selfTr` & unmoved fields in `scCell`,
                 // transfers whole `scCell` on `PatVar`, and takes+writes-back individual Drop fields on `PatStruct`/`PatCtor`
                 // ONLY after any guard succeeds (Fixes R6 P1-1 `match_temp.sdr` & P1-3)!
-                let directTreeScrutOpt: Cell (Option (String, Option (String, List Int))) = cell None;
+                let directTreeScrutOpt: Cell (Option (String, List (Type, Int, Int), Option (String, List Int))) = cell None;
                 let directTreeProjWrapOpt: Cell (Option (Type, String, List Int, String)) = cell None;
                 // Determine whether the match destructures and takes ownership of `scrut`!
                 let (scrutElab, scrutOsOpt, scrutDisarmTm, scrutPreFlagsRev) =
@@ -11362,13 +11532,13 @@ def elaborateTerm(
                                     match (ov.ovState, rp, subOs) {
                                         (OwnTree(rootSc), Cons(_, _), _) if (!scrutIsSingleCtor) -> {
                                             let subCell = ".mproj_tc_" + intToStr(dcFreshId(dc));
-                                            directTreeScrutOpt <- Some((subCell, Some((rv, rp))));
+                                            directTreeScrutOpt <- Some((subCell, Nil, Some((rv, rp))));
                                             directTreeProjWrapOpt <- Some((ov.ovTy, rootSc, rp, subCell))
                                         },
                                         (OwnTree(rootSc), Cons(_, _), _) ->
-                                            directTreeScrutOpt <- Some((rootSc, Some((rv, rp)))),
+                                            directTreeScrutOpt <- Some((rootSc, buildDeferredStepsForPath(dc, ov.ovTy, rp), Some((rv, rp)))),
                                         (_, _, OwnTree(sc)) ->
-                                            directTreeScrutOpt <- Some((sc, Some((rv, rp)))),
+                                            directTreeScrutOpt <- Some((sc, Nil, Some((rv, rp)))),
                                         _ -> (),
                                     };
                                     (se, None, TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }, Nil)
@@ -11412,7 +11582,7 @@ def elaborateTerm(
                                     let tmpNm = ".match_scrut_" + intToStr(dcFreshId(dc));
                                     directTempDropOpt <- Some((tmpNm, os));
                                     match os {
-                                        OwnTree(sc) -> directTreeScrutOpt <- Some((sc, Some((tmpNm, Nil)))),
+                                        OwnTree(sc) -> directTreeScrutOpt <- Some((sc, Nil, Some((tmpNm, Nil)))),
                                         _ -> (),
                                     };
                                     (se, None, TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }, pfRev)
@@ -11458,12 +11628,13 @@ def elaborateTerm(
                             })
                         };
                         match @directTreeScrutOpt {
-                            Some((sc, namedVarOpt)) -> {
-                                // Unified recursive `OwnTree(sc)` arm transfer (Fixes R6 P1-1/P1-3, R7 P1-1/P1-4, R8 P1-1/P1-2/P1-3):
+                            Some((sc, initDeferredSteps, namedVarOpt)) -> {
+                                // Unified recursive `OwnTree(sc)` arm transfer (Fixes R6 P1-1/P1-3, R7 P1-1/P1-4, R8 P1-1..3, R9 P1-1..2):
                                 // Guard runs FIRST without touching `sc`; arm body runs AFTER guard succeeds,
                                 // aliasing single-ctor `PatVar` bindings straight to `(rv, fp)` (exact post-move-point liveness
-                                // & capture-path gating) and falling back to `.pat_dfc` + write-back + gate propagation for
-                                // multi-variant / closure-captured / shadowed bindings!
+                                // & capture-path gating) and lazily materializing `initDeferredSteps` + `.pat_dfc` cells with
+                                // inner-to-outer write-backs and outer-env liveness/gate snapshots for multi-variant / shadowed /
+                                // closure-captured bindings!
                                 let newGuard = mapOption(arm.caGuard, g ->
                                     withExtraLivePaths(armOwnedNames, liveAfter, guardLiveFn, () -> {
                                         let savedTD = @dc.dcTargetDepth;
@@ -11478,50 +11649,26 @@ def elaborateTerm(
                                 let armTakeBindsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
                                 let postWriteBacksRev: Cell (List TaggedTerm) = cell Nil;
                                 let newPat = bindDirectTreePatRec(
-                                    dc, tm.tspan, arm.caPat, scrutTy, sc, true, canAliasScrut, namedVarOpt, arm.caBody,
+                                    dc, tm.tspan, arm.caPat, scrutTy, sc, initDeferredSteps, true, canAliasScrut, namedVarOpt, arm.caBody,
                                     patAliasesRev, callerOwnedFieldsRev, armTakeBindsRev, postWriteBacksRev
                                 );
-                                let pNames = patBoundNames(newPat, Nil);
-                                let savedPat: Cell (List (String, Option OwnedVar, Option (List (List Int)), Option Int, Option (String, List Int))) = cell Nil;
-                                forEach(pNames, pn -> {
-                                    savedPat <- Cons((pn, mapGet(owned, pn), mapGet(liveAfter, pn), mapGet(dc.dcVarScopeDepth, pn), mapGet(@dc.dcPatAliases, pn)), @savedPat);
-                                    let _ = mapRemove(owned, pn);
-                                    let _ = mapRemove(liveAfter, pn);
-                                    let _ = mapRemove(@dc.dcPatAliases, pn);
-                                    ()
-                                });
-                                forEach(listRev(@patAliasesRev), ((vnm, rv, fp)) -> {
-                                    mapInsert(@dc.dcPatAliases, vnm, (rv, fp))
-                                });
+                                // Resolve outer liveness & capture-path gates BEFORE removing shadowed pattern names
+                                // from `liveAfter` / `owned` so `H { a: h } -> h` preserves outer `h.a` reads (Fixes R9 P1-2)!
                                 let savedCapGates = @dc.dcCapPathGates;
                                 let extraCapGatesRev: Cell (List ActiveCapGate) = cell Nil;
-                                let nextNames = cell armOwnedNames;
-                                let fieldDepth = @dc.dcScopeDepth + 1;
-                                forEach(listRev(@callerOwnedFieldsRev), ((vnm, ft, cf, srcPathOpt)) -> {
-                                    mapInsert(owned, vnm, OwnedVar {
-                                        ovTy: ft,
-                                        ovState: OwnTree(cf),
-                                        ovCallerOwned: true,
-                                    });
-                                    mapInsert(dc.dcVarScopeDepth, vnm, fieldDepth);
-                                    if (!listContainsStr(@nextNames, vnm)) nextNames <- Cons(vnm, @nextNames);
+                                let resolvedFields = listMap(listRev(@callerOwnedFieldsRev), ((vnm, ft, cf, srcPathOpt)) -> {
+                                    let extLivePsRev: Cell (List (List Int)) = cell Nil;
                                     forEach(srcPathOpt, ((srv, sfp)) -> {
-                                        // Propagate external liveness from `(srv, sfp)` onto `vnm`
-                                        forEach(mapGet(liveAfter, srv), extPs -> {
-                                            let projRev: Cell (List (List Int)) = cell Nil;
+                                        forEach(mapGet(liveAfter, srv), extPs ->
                                             forEach(extPs, lp ->
                                                 if (intListIsPrefix(lp, sfp)) {
-                                                    if (!pathListContains(@projRev, Nil)) projRev <- Cons(Nil, @projRev)
+                                                    if (!pathListContains(@extLivePsRev, Nil)) extLivePsRev <- Cons(Nil, @extLivePsRev)
                                                 } else if (intListIsPrefix(sfp, lp)) {
                                                     let rel = dropIntPrefix(lp, sfp);
-                                                    if (!pathListContains(@projRev, rel)) projRev <- Cons(rel, @projRev)
+                                                    if (!pathListContains(@extLivePsRev, rel)) extLivePsRev <- Cons(rel, @extLivePsRev)
                                                 }
-                                            );
-                                            match listRev(@projRev) {
-                                                Nil -> (),
-                                                ps -> mapInsert(liveAfter, vnm, ps),
-                                            }
-                                        });
+                                            )
+                                        );
                                         // Propagate active capture-path transfer gates from `(srv, sfp)` onto `vnm` (Fixes R8 P1-1!)
                                         forEach(savedCapGates, (acg: ActiveCapGate) ->
                                             if (acg.acgVar == srv) {
@@ -11546,7 +11693,35 @@ def elaborateTerm(
                                                 }
                                             }
                                         )
-                                    })
+                                    });
+                                    (vnm, ft, cf, listRev(@extLivePsRev))
+                                });
+                                let pNames = patBoundNames(newPat, Nil);
+                                let savedPat: Cell (List (String, Option OwnedVar, Option (List (List Int)), Option Int, Option (String, List Int))) = cell Nil;
+                                forEach(pNames, pn -> {
+                                    savedPat <- Cons((pn, mapGet(owned, pn), mapGet(liveAfter, pn), mapGet(dc.dcVarScopeDepth, pn), mapGet(@dc.dcPatAliases, pn)), @savedPat);
+                                    let _ = mapRemove(owned, pn);
+                                    let _ = mapRemove(liveAfter, pn);
+                                    let _ = mapRemove(@dc.dcPatAliases, pn);
+                                    ()
+                                });
+                                forEach(listRev(@patAliasesRev), ((vnm, rv, fp)) -> {
+                                    mapInsert(@dc.dcPatAliases, vnm, (rv, fp))
+                                });
+                                let nextNames = cell armOwnedNames;
+                                let fieldDepth = @dc.dcScopeDepth + 1;
+                                forEach(resolvedFields, ((vnm, ft, cf, extLivePs)) -> {
+                                    mapInsert(owned, vnm, OwnedVar {
+                                        ovTy: ft,
+                                        ovState: OwnTree(cf),
+                                        ovCallerOwned: true,
+                                    });
+                                    mapInsert(dc.dcVarScopeDepth, vnm, fieldDepth);
+                                    if (!listContainsStr(@nextNames, vnm)) nextNames <- Cons(vnm, @nextNames);
+                                    match extLivePs {
+                                        Nil -> (),
+                                        ps -> mapInsert(liveAfter, vnm, ps),
+                                    }
                                 });
                                 match @extraCapGatesRev {
                                     Nil -> (),
