@@ -83,26 +83,27 @@ Operator characters: `! # $ % & * + - / : < = > ? @ \ ^ | ~`.
 
 ### 3.1 Blocks & Statements
 A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the value of its final expression.
-- Semicolons are **separators**, not terminators: `{ a; b }` is valid; `{ a; b; }` is a syntax error because a final expression is required (use `()` if `Void` is intended).
+- Semicolons separate statements; a trailing semicolon (`{ a; b; }` or `{ let x = 1; }`) turns the final item into a statement (which must have type `Void` if it is an expression) and yields `()` (`Void`). Omit the trailing `;` (`{ a; b }`) to return the value of the final expression.
 - `let` bindings inside blocks:
   - Simple: `let x = expr` or `let x: Type = expr`
   - Destructuring: `let (a, b) = pair`, `let Point { x, y } = p`
 
 ### 3.2 Control Flow
-- **Conditional**: `if (cond) thenExpr` or `if (cond) thenExpr else elseExpr`
-  - Parentheses around `cond` are **required**.
-  - When `else` is omitted, `if (cond) thenExpr` desugars to `if (cond) thenExpr else ()` (so `thenExpr` must have type `Void`). Standard dangling-else resolution attaches `else` to the nearest enclosing `if`.
-- **Loop**: `while (cond) bodyExpr`
-  - Parentheses around `cond` are **required**. Evaluates to `Void`.
+- **Conditional**: `if cond { ... }`, `if cond { ... } else { ... }`, `if (cond) thenExpr`, or `if (cond) thenExpr else elseExpr`
+  - Parentheses around `cond` are **optional** when the `then` branch is a `{ ... }` block, and **required** for single-expression `then` branches without braces.
+  - When `else` is omitted, `if cond { ... }` / `if (cond) thenExpr` desugars to `... else ()` (so the `then` branch must have type `Void`). Standard dangling-else resolution attaches `else` to the nearest enclosing `if`.
+- **Loop**: `while cond { ... }` or `while (cond) bodyExpr`
+  - Parentheses around `cond` are **optional** when the body is a `{ ... }` block. Evaluates to `Void`.
 - **Pattern Match**:
   ```sidra
   match scrutinee {
-      Some(x) if (x > 0) -> x,
+      Some(x) if x > 0 -> x,
+      Some(x) if (x < 0) -> -x,
       Some(_) -> 0,
-      None -> -1,
+      None -> 0,
   }
   ```
-  - Arms use `->` (not `=>`) and are comma-separated (trailing comma allowed).
+  - Arms use `->` (not `=>`) and are comma-separated (trailing comma allowed); pattern guard parentheses are optional.
 
 ### 3.3 Functions, Lambdas & Sections
 - Named function:
@@ -117,8 +118,8 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
 ### 3.4 Data Construction & Field Projection
 - Tuple: `(a, b, c)`
 - List literal: `[1, 2, 3]`, empty `[]` or `Nil`
-- Record construction: `Point { x: 1.0, y: 2.0 }`
-- Static field projection: `p.x` (resolved statically by record type; Sidra does **not** use `obj.method()` syntax).
+- Record construction & update: `Point { x: 1.0, y: 2.0 }`, field shorthand `Point { x, y }`, and functional update `Point { ..p, x: 2.0 }` or `Point { x: 2.0, ..p }` (`..base` may appear in any position with at least one overridden field).
+- Static field projection: `p.x` (resolved statically by record type, with deferred constraint solving for unannotated lambdas; Sidra does **not** use `obj.method()` syntax).
 
 ### 3.5 Operator Precedence & Associativity
 Infix operators have 15 precedence levels (1 = lowest, 15 = highest). `==>` and operators ending in `:` are **right-associative**; all others are **left-associative**.
@@ -415,7 +416,7 @@ web_assets = ["host/web/index.html"]
 
 ## 13. Compiler Diagnostics & Agent Tooling
 
-- `sidra check [file.sdr] [--json]`: Runs lex, parse, load, HM inference, exhaustiveness, `Send`, contract purity, and lint checks without invoking LLVM/clang. Diagnostics use compact 1D `file:line:col: error[kind]: ...` + `near:` + `line N:` + `hint:`.
+- `sidra check [file.sdr] [--json]`: Runs lex, parse, load, HM inference, exhaustiveness, `Send`, contract purity, and lint checks without invoking LLVM/clang. Diagnostics use compact 1D `file:line:col: error[kind]: ...` + `near:` + `line N:` + secondary `note:` provenance/derivation chains + `hint:` (including Levenshtein "did you mean" spelling suggestions).
 - `sidra verify [file.sdr] [--all] [--fn <name> ...] [--json] [--solver z3] [--timeout 5000] [--no-implicit]`: Runs Z3-backed SMT static verification on `verified def` functions (or all functions with `--all`) for `requires`/`ensures`/`invariant`/`decreases`/`assert`, division-by-zero, and bounds safety.
 - `sidra test [--watch] [--doc] [--filter <pat>] [--timeout <ms>] [--contracts=check|erase]`: Runs `tests/*.sdr` or fenced `///` doctests (`--doc`) with `--contracts=check` enabled by default.
 - `sidra bench [file.sdr|filter] [--iters N] [--warmup N] [--rounds N] [--filter <pat>] [--json]`: Runs microbenchmarks in project mode (`benches/*.sdr`, `benches = [...]`, or `bench_*` functions) or standalone script mode using `std.bench` (`blackBox` polymorphic optimization barrier, warmup + multi-round stats).

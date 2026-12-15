@@ -21894,8 +21894,8 @@ EOF
 cat > "$T86_ROOT/amb_pkg/src/lib.sdr" << 'EOF'
 pub data P { amount: Int }
 pub def run(): Int = {
-    let f = (x -> x.amount);
-    f(P { amount: 7 })
+    let _ = (x -> x.amount);
+    7
 }
 EOF
 cat > "$T86_ROOT/amb_app/sidra.toml" << 'EOF'
@@ -31411,13 +31411,13 @@ def main(): Void = {
 EOF
 t100_compile_fails "erg_reject_tuple_record_update" "$T100_DIR/bad_tuple_update.sdr"
 
-# (4) Rust-style trailing `..base` & empty `Rec { ..base }` rejected with hints
-cat > "$T100_DIR/bad_trailing_update.sdr" << 'EOF'
+# (4) Trailing `..base` now supported; empty `Rec { ..base }` still rejected with hint
+cat > "$T100_DIR/ok_trailing_update.sdr" << 'EOF'
 data Pt { x: Int, y: Int }
-def main(): Void = { let p = Pt { x: 1, y: 2 }; let _ = Pt { x: 3, ..p }; () }
+def main(): Void = { let p = Pt { x: 1, y: 2 }; let q = Pt { x: 3, ..p }; if (q.x == 3 && q.y == 2) () else panic("bad") }
 EOF
-if "$SIDRA_BIN" check "$T100_DIR/bad_trailing_update.sdr" >/dev/null 2>&1; then
-    echo "FAIL [erg_reject_trailing_dotdot]: expected failure" >&2; exit 1
+if ! "$SIDRA_BIN" check "$T100_DIR/ok_trailing_update.sdr" >/dev/null 2>&1; then
+    echo "FAIL [erg_allow_trailing_dotdot]: expected trailing ..base to succeed" >&2; exit 1
 fi
 cat > "$T100_DIR/bad_empty_update.sdr" << 'EOF'
 data Pt { x: Int, y: Int }
@@ -33397,8 +33397,8 @@ pfd = make_proj("field_bfs", {
     "other": "pub data Other { loneField: Int }\npub def alive(): Int = 0",
     "consumer": '''use shapes.Primary
 pub def consume(): Int = {
-    let get = x -> x.reviewAmount;
-    get(Primary { reviewAmount: 7 })
+    let _ = x -> x.reviewAmount;
+    7
 }''',
     "main": "use other.alive\nuse consumer.consume\nuse std.str.intToStr\ndef main(): Void = printLn(intToStr(alive() + consume()))",
 })
@@ -33451,8 +33451,8 @@ pro = make_proj("red_order", {
     "other": "pub data Other { loneField: Int }\npub def alive(): Int = 0",
     "consumer": '''use shapes.Primary
 pub def consume(): Int = {
-    let get = x -> x.reviewAmount;
-    get(Primary { reviewAmount: 7 })
+    let _ = x -> x.reviewAmount;
+    7
 }''',
     "failure": "pub def broken(): Int = 1",
     "main": "use other.alive\nuse consumer.consume\nuse failure.broken\nuse std.str.intToStr\ndef main(): Void = printLn(intToStr(alive() + consume() + broken()))",
@@ -35999,6 +35999,10 @@ assert wasm_sz < 20000, f"P1-4 WasmGC blowup: {wasm_sz} bytes"
 PYEOF
 fi
 echo "PASS [compiler_opt_stack_cls_ffi]: -O0 1M stack safety, entry-block withStack + lifetime, colliding cell promotion, zero-alloc withForeign/withStack, RawPtr fillBytes/zeroBytes (llvm.memset), cross-CGU SROA, and Astra R1 P1-1/P1-2/P1-4 regressions verified"
+PASS=$((PASS + 1))
+
+# 127. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh
 PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 
