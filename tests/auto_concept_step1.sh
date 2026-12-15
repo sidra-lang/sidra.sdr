@@ -483,4 +483,117 @@ if ! printf '%s\n' "$DOC_OUT" | grep -q "auto concept Pod"; then
 fi
 PASS=$((PASS + 1))
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt & doc)"
+# 8. Ecosystem regressions: HKT Functor on ModeAdt + NoScoped/ScopedPtr/Send,
+#    plain `() -> Bool` param passed to `spawn`, and FunDep `Add` on ModeAdt.
+cat > "$TMP_DIR/eco_hkt_mode_adt_ok.sdr" << 'EOF'
+concept Functor f {
+    def fmap(x: f a, g: a -> b): f b
+}
+data Widget a { Widget { run: () -> a } }
+instance Functor Widget {
+    def fmap(w: Widget a, g: a -> b): Widget b = Widget { run: () -> g((w.run)()) }
+}
+def main(): Void = {
+    let w: Widget Int = Widget { run: () -> 1 };
+    let mapped = fmap(w, x -> x + 1);
+    let slot = cell mapped;
+    let _ = ((@slot).run)();
+    ()
+}
+EOF
+assert_check_ok "eco_hkt_mode_adt_noscoped_ok" "$TMP_DIR/eco_hkt_mode_adt_ok.sdr"
+
+cat > "$TMP_DIR/eco_hkt_mode_adt_scoped_bad.sdr" << 'EOF'
+use sys.ffi.{withStack, readI64Le}
+concept Functor f {
+    def fmap(x: f a, g: a -> b): f b
+}
+data Widget a { Widget { run: () -> a } }
+instance Functor Widget {
+    def fmap(w: Widget a, g: a -> b): Widget b = Widget { run: () -> g((w.run)()) }
+}
+def main(): Void =
+    withStack(8, sp -> {
+        let w = Widget { run: () -> readI64Le(sp, 0) };
+        let _ = fmap(w, x -> x + 1);
+        ()
+    })
+EOF
+assert_check_err "eco_hkt_mode_adt_scoped_bad" "$TMP_DIR/eco_hkt_mode_adt_scoped_bad.sdr" "NoScoped"
+
+cat > "$TMP_DIR/eco_hkt_mode_adt_send_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+concept Functor f {
+    def fmap(x: f a, g: a -> b): f b
+}
+data Widget a { Widget { run: () -> a } }
+instance Functor Widget {
+    def fmap(w: Widget a, g: a -> b): Widget b = Widget { run: () -> g((w.run)()) }
+}
+def main(): Void = {
+    let w: Widget Int = Widget { run: () -> 1 };
+    let mapped = fmap(w, x -> x + 1);
+    let t = spawn(() -> (mapped.run)());
+    let _ = await(t);
+    ()
+}
+EOF
+assert_check_err "eco_hkt_mode_adt_send_bad" "$TMP_DIR/eco_hkt_mode_adt_send_bad.sdr" "does not satisfy 'Send'"
+
+cat > "$TMP_DIR/eco_plain_cb_spawn_ok.sdr" << 'EOF'
+use std.conc.{spawn, await}
+pub def runWorker(isStopping: () -> Bool): Int = {
+    let t = spawn(() -> if (isStopping()) 1 else 0);
+    await(t)
+}
+def main(): Void = {
+    let _ = runWorker(() -> true);
+    ()
+}
+EOF
+assert_check_ok "eco_plain_cb_spawn_ok" "$TMP_DIR/eco_plain_cb_spawn_ok.sdr"
+
+cat > "$TMP_DIR/eco_plain_cb_spawn_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+pub def runWorker(isStopping: () -> Bool): Int = {
+    let t = spawn(() -> if (isStopping()) 1 else 0);
+    await(t)
+}
+def main(): Void = {
+    let c = cell true;
+    let _ = runWorker(() -> @c);
+    ()
+}
+EOF
+assert_check_err "eco_plain_cb_spawn_bad" "$TMP_DIR/eco_plain_cb_spawn_bad.sdr" "No instance of 'Send'"
+
+cat > "$TMP_DIR/eco_explicit_cap_missing_send_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+pub def (NoScoped c) => runWorker(isStopping: () ->[c] Bool): Int = {
+    let t = spawn(() -> if (isStopping()) 1 else 0);
+    await(t)
+}
+def main(): Void = ()
+EOF
+assert_check_err "eco_explicit_cap_missing_send_bad" "$TMP_DIR/eco_explicit_cap_missing_send_bad.sdr" "Unsatisfied constraint 'Send'"
+
+cat > "$TMP_DIR/eco_fundep_mode_adt_add.sdr" << 'EOF'
+data Tensor { val: Int, bwd: () -> Int }
+instance Add Tensor Tensor Tensor {
+    def (+)(a: Tensor, b: Tensor): Tensor = Tensor { val: a.val + b.val, bwd: () -> (a.bwd)() + (b.bwd)() }
+}
+def mk(x: Int): Tensor = Tensor { val: x, bwd: () -> x }
+def main(): Void = {
+    let loss = (n: Int) -> {
+        let a = mk(n);
+        let b = mk(n + 1);
+        a + b
+    };
+    let r = loss(5);
+    let _ = r.val;
+    ()
+}
+EOF
+assert_check_ok "eco_fundep_mode_adt_add" "$TMP_DIR/eco_fundep_mode_adt_add.sdr"
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc & ecosystem regressions)"
