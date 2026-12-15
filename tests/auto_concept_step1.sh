@@ -2379,4 +2379,328 @@ EOF
 assert_check_err_jobs "r5_p1_5_chained_bad" "$TMP_DIR/r5_p1_5_chained_bad.sdr" "Cell Int" 1
 assert_check_err_jobs "r5_p1_5_chained_bad" "$TMP_DIR/r5_p1_5_chained_bad.sdr" "Cell Int" 4
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4 & R5 regressions)"
+# ============================================================================
+# 14. Astra R6 regression suite (P1-1..P1-5: given From + ?, .sdri dirty
+#     instance invalidation, order-independent shared-ADT cap intersection,
+#     outer-container invariance on Inner, exhaustive match on mixed sum ADTs)
+# ============================================================================
+
+# 14.1 P1-1: `given From` + `?` must enforce instance global caps (generic, concrete, forward, Pod, spawn, identity)
+cat > "$TMP_DIR/r6_p1_1_given_gen_bad.sdr" << 'EOF'
+use std.result.{Result, Ok, Err, From, from}
+data E1 { E1 }
+data E2 { E2(Int) }
+def state: Cell Int = cell 7
+instance From E1 E2 { def from(e: E1): E2 = E2(@state) }
+def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))
+def (From a E2, Send a) => write(x: Result Int a): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }
+def main(): Void = write(Err(E1))
+EOF
+assert_check_err_jobs "r6_p1_1_given_gen_bad" "$TMP_DIR/r6_p1_1_given_gen_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r6_p1_1_given_gen_bad" "$TMP_DIR/r6_p1_1_given_gen_bad.sdr" "Cell Int" 4
+assert_build_err_jobs "r6_p1_1_given_gen_bad" "$TMP_DIR/r6_p1_1_given_gen_bad.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r6_p1_1_given_conc_bad.sdr" << 'EOF'
+use std.result.{Result, Ok, Err, From, from}
+data E1 { E1 }
+data E2 { E2(Int) }
+def state: Cell Int = cell 7
+instance From E1 E2 { def from(e: E1): E2 = E2(@state) }
+def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))
+def (From E1 E2) => write(x: Result Int E1): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }
+def main(): Void = write(Err(E1))
+EOF
+assert_check_err_jobs "r6_p1_1_given_conc_bad" "$TMP_DIR/r6_p1_1_given_conc_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r6_p1_1_given_conc_bad" "$TMP_DIR/r6_p1_1_given_conc_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r6_p1_1_given_fwd_bad.sdr" << 'EOF'
+use std.result.{Result, Ok, Err, From, from}
+data E1 { E1 }
+data E2 { E2(Int) }
+def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))
+def (From a E2, Send a) => write(x: Result Int a): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }
+def main(): Void = write(Err(E1))
+instance From E1 E2 { def from(e: E1): E2 = E2(@state) }
+def state = cell 7
+EOF
+assert_check_err_jobs "r6_p1_1_given_fwd_bad" "$TMP_DIR/r6_p1_1_given_fwd_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r6_p1_1_given_fwd_bad" "$TMP_DIR/r6_p1_1_given_fwd_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r6_p1_1_given_pod_bad.sdr" << 'EOF'
+use std.result.{Result, Ok, Err, From, from}
+auto concept Pod a {}
+instance !Pod (Cell a)
+data E1 { E1 }
+data E2 { E2(Int) }
+def state: Cell Int = cell 7
+instance From E1 E2 { def from(e: E1): E2 = E2(@state) }
+def slot: Cell (() ->[Pod] Result Int E2) = cell (() -> Ok(1))
+def (From a E2, Pod a) => write(x: Result Int a): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }
+def main(): Void = write(Err(E1))
+EOF
+assert_check_err_jobs "r6_p1_1_given_pod_bad" "$TMP_DIR/r6_p1_1_given_pod_bad.sdr" "Pod" 1
+assert_check_err_jobs "r6_p1_1_given_pod_bad" "$TMP_DIR/r6_p1_1_given_pod_bad.sdr" "Pod" 4
+
+cat > "$TMP_DIR/r6_p1_1_given_gen_ok.sdr" << 'EOF'
+use std.result.{Result, Ok, Err, From, from}
+data E1 { E1 }
+data E2 { E2(Int) }
+def state: Int = 7
+instance From E1 E2 { def from(e: E1): E2 = E2(state) }
+def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))
+def (From a E2, Send a) => write(x: Result Int a): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }
+def main(): Void = write(Err(E1))
+EOF
+assert_check_ok_jobs "r6_p1_1_given_gen_ok" "$TMP_DIR/r6_p1_1_given_gen_ok.sdr" 1
+assert_check_ok_jobs "r6_p1_1_given_gen_ok" "$TMP_DIR/r6_p1_1_given_gen_ok.sdr" 4
+
+cat > "$TMP_DIR/r6_p1_1_identity_ok.sdr" << 'EOF'
+use std.result.{Result, Ok, Err}
+data E2 { E2(Int) }
+def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))
+def write(x: Result Int E2): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }
+def main(): Void = write(Err(E2(1)))
+EOF
+assert_check_ok_jobs "r6_p1_1_identity_ok" "$TMP_DIR/r6_p1_1_identity_ok.sdr" 1
+assert_check_ok_jobs "r6_p1_1_identity_ok" "$TMP_DIR/r6_p1_1_identity_ok.sdr" 4
+
+cat > "$TMP_DIR/r6_p1_1_spawn_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+use std.result.{Result, Ok, Err, From, from}
+data E1 { E1 }
+data E2 { E2(Int) }
+def state: Cell Int = cell 7
+instance From E1 E2 { def from(e: E1): E2 = E2(@state) }
+def (From a E2, Send a) => makeFn(x: Result Int a): () -> Result Int E2 = () -> { let y = x?; Ok(y) }
+def main(): Void = { let _ = await(spawn(makeFn(Err(E1)))); () }
+EOF
+assert_check_err_jobs "r6_p1_1_spawn_bad" "$TMP_DIR/r6_p1_1_spawn_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r6_p1_1_spawn_bad" "$TMP_DIR/r6_p1_1_spawn_bad.sdr" "Cell Int" 4
+
+# 14.2 P1-2: Warm `.sdri` cache must invalidate dirty module's synthesized `__inst_*` global caps (Cell Int -> Int -> Cell Int)
+run_r6_sdri_inst_edit_case() {
+    local cname="$1"
+    local lib_src="$2"
+    local main_v1="$3"
+    local main_v2="$4"
+    local main_v3="$5"
+    for jobs in 1 4; do
+        local pdir="$TMP_DIR/r6_sdri_${cname}_j${jobs}"
+        local cdir="$TMP_DIR/r6_sdri_cache_${cname}_j${jobs}"
+        rm -rf "$pdir" "$cdir"
+        mkdir -p "$pdir/src" "$cdir"
+        cat > "$pdir/sidra.toml" << 'EOF'
+name = "types"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+        printf '%b\n' "$lib_src" > "$pdir/src/lib.sdr"
+        printf '%b\n' "$main_v1" > "$pdir/src/main.sdr"
+        if ! (cd "$pdir" && SIDRA_CACHE_DIR="$cdir" SIDRA_JOBS="$jobs" "$SIDRA_BIN" check >/dev/null 2>&1); then
+            echo "FAIL [r6_sdri_${cname}_j${jobs}_v1]: expected v1 prime to succeed" >&2
+            (cd "$pdir" && SIDRA_CACHE_DIR="$cdir" SIDRA_JOBS="$jobs" "$SIDRA_BIN" check >&2) || true
+            exit 1
+        fi
+        printf '%b\n' "$main_v2" > "$pdir/src/main.sdr"
+        if ! (cd "$pdir" && SIDRA_CACHE_DIR="$cdir" SIDRA_JOBS="$jobs" "$SIDRA_BIN" check >/dev/null 2>&1); then
+            echo "FAIL [r6_sdri_${cname}_j${jobs}_v2_first]: stale .sdri cache rejected fixed instance" >&2
+            (cd "$pdir" && SIDRA_CACHE_DIR="$cdir" SIDRA_JOBS="$jobs" "$SIDRA_BIN" check >&2) || true
+            exit 1
+        fi
+        if ! (cd "$pdir" && SIDRA_CACHE_DIR="$cdir" SIDRA_JOBS="$jobs" "$SIDRA_BIN" check >/dev/null 2>&1); then
+            echo "FAIL [r6_sdri_${cname}_j${jobs}_v2_second]: second warm check failed" >&2
+            (cd "$pdir" && SIDRA_CACHE_DIR="$cdir" SIDRA_JOBS="$jobs" "$SIDRA_BIN" check >&2) || true
+            exit 1
+        fi
+        printf '%b\n' "$main_v3" > "$pdir/src/main.sdr"
+        set +e
+        local v3_out
+        v3_out="$(cd "$pdir" && SIDRA_CACHE_DIR="$cdir" SIDRA_JOBS="$jobs" "$SIDRA_BIN" check 2>&1)"
+        local v3_rc=$?
+        set -e
+        if [ "$v3_rc" -eq 0 ] || ! printf '%s\n' "$v3_out" | grep -q "Cell Int"; then
+            echo "FAIL [r6_sdri_${cname}_j${jobs}_v3]: expected Cell Int error after reverting instance, rc=$v3_rc out=$v3_out" >&2
+            exit 1
+        fi
+        PASS=$((PASS + 1))
+    done
+}
+
+run_r6_sdri_inst_edit_case "imported_readg" \
+    'pub concept ReadG a { def readG(x: a): Int }\npub def slot: Cell (() ->[Send] Int) = cell (() -> 2)' \
+    'use lib.{slot, ReadG, readG}\ndef state: Cell Int = cell 1\ninstance ReadG Bool { def readG(x: Bool): Int = @state }\ndef main(): Void = { slot <- (() -> 1); () }' \
+    'use lib.{slot, ReadG, readG}\ndef state: Int = 1\ninstance ReadG Bool { def readG(x: Bool): Int = state }\ndef main(): Void = { slot <- (() -> readG(true)); () }' \
+    'use lib.{slot, ReadG, readG}\ndef state: Cell Int = cell 1\ninstance ReadG Bool { def readG(x: Bool): Int = @state }\ndef main(): Void = { slot <- (() -> readG(true)); () }'
+
+run_r6_sdri_inst_edit_case "imported_from_gen" \
+    'use std.result.{Result, Ok, Err, From}\npub data E2 { E2(Int) }\npub def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))\npub def (From a E2, Send a) => write(x: Result Int a): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }' \
+    'use std.result.{Result, Ok, Err, From, from}\nuse lib.{E2, slot, write}\ndata E1 { E1 }\ndef state: Cell Int = cell 7\ninstance From E1 E2 { def from(e: E1): E2 = E2(@state) }\ndef main(): Void = { slot <- (() -> Ok(2)); () }' \
+    'use std.result.{Result, Ok, Err, From, from}\nuse lib.{E2, slot, write}\ndata E1 { E1 }\ndef state: Int = 7\ninstance From E1 E2 { def from(e: E1): E2 = E2(state) }\ndef main(): Void = write(Err(E1))' \
+    'use std.result.{Result, Ok, Err, From, from}\nuse lib.{E2, slot, write}\ndata E1 { E1 }\ndef state: Cell Int = cell 7\ninstance From E1 E2 { def from(e: E1): E2 = E2(@state) }\ndef main(): Void = write(Err(E1))'
+
+# 14.3 P1-3: Shared nested ADT capability intersection must be variant-order independent
+cat > "$TMP_DIR/r6_p1_3_order_AB_ok.sdr" << 'EOF'
+auto concept Pod a {}
+data Inner { slot: Cell (() ->[Send] Int) }
+data Choice { A(Inner), B(Inner, Cell (() ->[Pod] Int)) }
+def v: Choice = A(Inner { slot: cell (() -> 2) })
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r6_p1_3_order_AB_ok" "$TMP_DIR/r6_p1_3_order_AB_ok.sdr" 1
+assert_check_ok_jobs "r6_p1_3_order_AB_ok" "$TMP_DIR/r6_p1_3_order_AB_ok.sdr" 4
+
+cat > "$TMP_DIR/r6_p1_3_order_BA_ok.sdr" << 'EOF'
+auto concept Pod a {}
+data Inner { slot: Cell (() ->[Send] Int) }
+data Choice { B(Inner, Cell (() ->[Pod] Int)), A(Inner) }
+def v: Choice = A(Inner { slot: cell (() -> 2) })
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r6_p1_3_order_BA_ok" "$TMP_DIR/r6_p1_3_order_BA_ok.sdr" 1
+assert_check_ok_jobs "r6_p1_3_order_BA_ok" "$TMP_DIR/r6_p1_3_order_BA_ok.sdr" 4
+
+cat > "$TMP_DIR/r6_p1_3_imm_AB_send_ok.sdr" << 'EOF'
+auto concept Pod a {}
+def (Send a) => needSend(x: a): Int = 1
+data Inner { val: () ->[Send] Int }
+data Choice { A(Inner), B(Inner, () ->[Pod] Int) }
+def v: Cell Choice = cell A(Inner { val: () -> 2 })
+def main(): Void = { let _ = needSend(@v); () }
+EOF
+assert_check_ok_jobs "r6_p1_3_imm_AB_send_ok" "$TMP_DIR/r6_p1_3_imm_AB_send_ok.sdr" 1
+assert_check_ok_jobs "r6_p1_3_imm_AB_send_ok" "$TMP_DIR/r6_p1_3_imm_AB_send_ok.sdr" 4
+
+cat > "$TMP_DIR/r6_p1_3_imm_BA_send_ok.sdr" << 'EOF'
+auto concept Pod a {}
+def (Send a) => needSend(x: a): Int = 1
+data Inner { val: () ->[Send] Int }
+data Choice { B(Inner, () ->[Pod] Int), A(Inner) }
+def v: Cell Choice = cell A(Inner { val: () -> 2 })
+def main(): Void = { let _ = needSend(@v); () }
+EOF
+assert_check_ok_jobs "r6_p1_3_imm_BA_send_ok" "$TMP_DIR/r6_p1_3_imm_BA_send_ok.sdr" 1
+assert_check_ok_jobs "r6_p1_3_imm_BA_send_ok" "$TMP_DIR/r6_p1_3_imm_BA_send_ok.sdr" 4
+
+cat > "$TMP_DIR/r6_p1_3_imm_AB_pod_bad.sdr" << 'EOF'
+auto concept Pod a {}
+def (Pod a) => needPod(x: a): Int = 1
+data Inner { val: () ->[Send] Int }
+data Choice { A(Inner), B(Inner, () ->[Pod] Int) }
+def v: Cell Choice = cell A(Inner { val: () -> 2 })
+def main(): Void = { let _ = needPod(@v); () }
+EOF
+assert_check_err_jobs "r6_p1_3_imm_AB_pod_bad" "$TMP_DIR/r6_p1_3_imm_AB_pod_bad.sdr" "Pod" 1
+assert_check_err_jobs "r6_p1_3_imm_AB_pod_bad" "$TMP_DIR/r6_p1_3_imm_AB_pod_bad.sdr" "Pod" 4
+
+cat > "$TMP_DIR/r6_p1_3_imm_BA_pod_bad.sdr" << 'EOF'
+auto concept Pod a {}
+def (Pod a) => needPod(x: a): Int = 1
+data Inner { val: () ->[Send] Int }
+data Choice { B(Inner, () ->[Pod] Int), A(Inner) }
+def v: Cell Choice = cell A(Inner { val: () -> 2 })
+def main(): Void = { let _ = needPod(@v); () }
+EOF
+assert_check_err_jobs "r6_p1_3_imm_BA_pod_bad" "$TMP_DIR/r6_p1_3_imm_BA_pod_bad.sdr" "Pod" 1
+assert_check_err_jobs "r6_p1_3_imm_BA_pod_bad" "$TMP_DIR/r6_p1_3_imm_BA_pod_bad.sdr" "Pod" 4
+
+# 14.4 P1-4: Outer mutable container wrapping Inner { val: () ->[Send] Int } preserves Send
+cat > "$TMP_DIR/r6_p1_4_cell_inner_ok.sdr" << 'EOF'
+def (Send a) => needSend(x: a): Int = 1
+data Inner { val: () ->[Send] Int }
+def v: Cell Inner = cell Inner { val: () -> 2 }
+def main(): Void = { let _ = needSend(@v); () }
+EOF
+assert_check_ok_jobs "r6_p1_4_cell_inner_ok" "$TMP_DIR/r6_p1_4_cell_inner_ok.sdr" 1
+assert_check_ok_jobs "r6_p1_4_cell_inner_ok" "$TMP_DIR/r6_p1_4_cell_inner_ok.sdr" 4
+
+cat > "$TMP_DIR/r6_p1_4_cell_inner_write_bad.sdr" << 'EOF'
+data Inner { val: () ->[Send] Int }
+def v: Cell Inner = cell Inner { val: () -> 2 }
+def main(): Void = { let c = cell 1; v <- Inner { val: () -> @c }; () }
+EOF
+assert_check_err_jobs "r6_p1_4_cell_inner_write_bad" "$TMP_DIR/r6_p1_4_cell_inner_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r6_p1_4_cell_inner_write_bad" "$TMP_DIR/r6_p1_4_cell_inner_write_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r6_p1_4_outer_cell_inner_ok.sdr" << 'EOF'
+def (Send a) => needSend(x: a): Int = 1
+data Outer { slot: Cell Inner }
+data Inner { val: () ->[Send] Int }
+def v: Outer = Outer { slot: cell Inner { val: () -> 2 } }
+def main(): Void = { let _ = needSend(@(v.slot)); () }
+EOF
+assert_check_ok_jobs "r6_p1_4_outer_cell_inner_ok" "$TMP_DIR/r6_p1_4_outer_cell_inner_ok.sdr" 1
+assert_check_ok_jobs "r6_p1_4_outer_cell_inner_ok" "$TMP_DIR/r6_p1_4_outer_cell_inner_ok.sdr" 4
+
+cat > "$TMP_DIR/r6_p1_4_outer_cell_inner_write_bad.sdr" << 'EOF'
+data Outer { slot: Cell Inner }
+data Inner { val: () ->[Send] Int }
+def v: Outer = Outer { slot: cell Inner { val: () -> 2 } }
+def main(): Void = { let c = cell 1; v.slot <- Inner { val: () -> @c }; () }
+EOF
+assert_check_err_jobs "r6_p1_4_outer_cell_inner_write_bad" "$TMP_DIR/r6_p1_4_outer_cell_inner_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r6_p1_4_outer_cell_inner_write_bad" "$TMP_DIR/r6_p1_4_outer_cell_inner_write_bad.sdr" "Cell Int" 4
+
+# 14.5 P1-5: Exhaustive match & per-variant construction on mixed-capability sum types
+cat > "$TMP_DIR/r6_p1_5_match_B_ok.sdr" << 'EOF'
+data Choice { A(Cell (() ->[Send] Int)), B(Cell (() -> Int)) }
+def v: Choice = B(cell (() -> 2))
+def main(): Void = match v { A(_) -> (), B(_) -> () }
+EOF
+assert_check_ok_jobs "r6_p1_5_match_B_ok" "$TMP_DIR/r6_p1_5_match_B_ok.sdr" 1
+assert_check_ok_jobs "r6_p1_5_match_B_ok" "$TMP_DIR/r6_p1_5_match_B_ok.sdr" 4
+
+cat > "$TMP_DIR/r6_p1_5_ctor_A_ok.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Choice { A(Cell (() ->[Send] Int)), B(Cell (() -> Int)) }
+def v: Choice = A(cell (() -> 2))
+def main(): Void = match v { A(c) -> { let _ = await(spawn(@c)); () }, B(_) -> () }
+EOF
+assert_check_ok_jobs "r6_p1_5_ctor_A_ok" "$TMP_DIR/r6_p1_5_ctor_A_ok.sdr" 1
+assert_check_ok_jobs "r6_p1_5_ctor_A_ok" "$TMP_DIR/r6_p1_5_ctor_A_ok.sdr" 4
+
+cat > "$TMP_DIR/r6_p1_5_match_A_write_bad.sdr" << 'EOF'
+data Choice { A(Cell (() ->[Send] Int)), B(Cell (() -> Int)) }
+def v: Choice = A(cell (() -> 2))
+def main(): Void = match v { A(c) -> { let loc = cell 1; c <- (() -> @loc); () }, B(_) -> () }
+EOF
+assert_check_err_jobs "r6_p1_5_match_A_write_bad" "$TMP_DIR/r6_p1_5_match_A_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r6_p1_5_match_A_write_bad" "$TMP_DIR/r6_p1_5_match_A_write_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r6_p1_5_match_B_spawn_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Choice { A(Cell (() ->[Send] Int)), B(Cell (() -> Int)) }
+def v: Choice = B(cell (() -> 2))
+def main(): Void = match v { A(_) -> (), B(c) -> { let _ = await(spawn(@c)); () } }
+EOF
+assert_check_err_jobs "r6_p1_5_match_B_spawn_bad" "$TMP_DIR/r6_p1_5_match_B_spawn_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r6_p1_5_match_B_spawn_bad" "$TMP_DIR/r6_p1_5_match_B_spawn_bad.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r6_p1_5_match_imm_sum_ok.sdr" << 'EOF'
+data Choice2 { A(() ->[Send] Int), B(() -> Int) }
+def main(): Void = { let c = cell 1; let v = B(() -> @c); match v { A(_) -> (), B(_) -> () } }
+EOF
+assert_check_ok_jobs "r6_p1_5_match_imm_sum_ok" "$TMP_DIR/r6_p1_5_match_imm_sum_ok.sdr" 1
+assert_check_ok_jobs "r6_p1_5_match_imm_sum_ok" "$TMP_DIR/r6_p1_5_match_imm_sum_ok.sdr" 4
+
+cat > "$TMP_DIR/r6_p1_5_choice3_cell_inner_ok.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Choice3 { A(Cell Inner), B(Cell PlainInner) }
+data Inner { val: () ->[Send] Int }
+data PlainInner { val: () -> Int }
+def v: Choice3 = A(cell Inner { val: () -> 2 })
+def main(): Void = match v { A(c) -> { let _ = await(spawn((@c).val)); () }, B(_) -> () }
+EOF
+assert_check_ok_jobs "r6_p1_5_choice3_cell_inner_ok" "$TMP_DIR/r6_p1_5_choice3_cell_inner_ok.sdr" 1
+assert_check_ok_jobs "r6_p1_5_choice3_cell_inner_ok" "$TMP_DIR/r6_p1_5_choice3_cell_inner_ok.sdr" 4
+
+cat > "$TMP_DIR/r6_p1_5_choice3_cell_inner_bad.sdr" << 'EOF'
+data Choice3 { A(Cell Inner), B(Cell PlainInner) }
+data Inner { val: () ->[Send] Int }
+data PlainInner { val: () -> Int }
+def v: Choice3 = A(cell Inner { val: () -> 2 })
+def main(): Void = match v { A(c) -> { let loc = cell 1; c <- Inner { val: () -> @loc }; () }, B(_) -> () }
+EOF
+assert_check_err_jobs "r6_p1_5_choice3_cell_inner_bad" "$TMP_DIR/r6_p1_5_choice3_cell_inner_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r6_p1_5_choice3_cell_inner_bad" "$TMP_DIR/r6_p1_5_choice3_cell_inner_bad.sdr" "Cell Int" 4
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5 & R6 regressions)"

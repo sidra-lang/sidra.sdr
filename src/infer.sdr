@@ -84,8 +84,8 @@ use infer.unify.{
     envLookup, envLookupWithDepth, envCandidateNames, envExtendAt, envExtendManyAt,
     freshVar, freshModeVar, typeErr, typeErrHint, typeErrNotes, normalizeDiagTypeVars, pitfallNameHint, applyExplicitSubstList, isRigVarName,
     zonkType, zonkTypeReadOnly, zonkTypeList, zonkTypeListReadOnly, zonkConstraintsExcept, zonkScheme, zonkSchemeTrackRig, zonkSchemeBodyReadOnly, zonkForm, zonkFormTrackRig,
-    unifyTypes, unifyTypesWithOrigin, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandTypeWithModeCollectCaps, expandType, expandScheme,
-    collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, expandPolySchemeWithRetCaps, modeVarNameOpt, collectMutableContainerModeVars, collectTypeModeAdtFieldCaps, sealMutableModesInScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint,
+    unifyTypes, unifyTypesWithOrigin, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandTypeWithModeCollectCaps, expandFieldTypeWithModeCollectCaps, expandType, expandScheme,
+    collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, expandPolySchemeWithRetCaps, modeVarNameOpt, isTypeArgMutablePos, collectMutableContainerModeVars, collectAdtModeFieldCaps, collectTypeModeAdtFieldCaps, sealMutableModesInScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint,
     inferTypeKind, checkTypeKindStar, checkConstraintsKinds, checkSchemeKinds, checkSchemeKindsWithMap, initInferCtx, initInferCtxFor, buildPreludeBaseMapFor, returnPatErr,
     unrollTyComp, peelTransparentNewtypeStep,
     ctxGetAlias, ctxGetExplicitFnSig, ctxGetAdt, ctxContainsAdt, ctxAdtCount, ctxAdtNameAt, ctxGetCtorAdt, ctxContainsCtor, ctxIsModeAdt, ctxIsUnresolvedGlobal, ctxIsActiveUnannPlaceholderVar,
@@ -551,6 +551,15 @@ def lookupVisibleVariant(
     },
 }
 
+def instantiateCtorSchemeForPattern(ctx: InferCtx, scm: Scheme): Type = match scm {
+    ScmMono(t) -> t,
+    ScmPoly(tvs, t) ->
+        applyExplicitSubst(t, buildPairMap(tvs, listMap(tvs, tv -> if (isModeVarName(tv)) freshModeVar(ctx) else freshVar(ctx)))),
+    ScmPolyConstrained(tvs, _, t) ->
+        applyExplicitSubst(t, buildPairMap(tvs, listMap(tvs, tv -> if (isModeVarName(tv)) freshModeVar(ctx) else freshVar(ctx)))),
+    ScmSlot -> freshVar(ctx),
+}
+
 def inferPatternInner(
     ctx: InferCtx,
     pat: Pattern,
@@ -596,7 +605,7 @@ def inferPatternInner(
     },
     PatCtor(cname, subPats) -> {
         let vinfo = lookupVisibleVariant(ctx, cname, sp, "Unknown constructor '" + cname + "' in pattern", "pattern-match")?;
-        let ctorTy = instantiateScheme(ctx, vinfo.ctorScm, sp);
+        let ctorTy = instantiateCtorSchemeForPattern(ctx, vinfo.ctorScm);
         match subPats {
             Nil ->
                 if (listLen(vinfo.fieldTypes) != 0) {
@@ -626,7 +635,7 @@ def inferPatternInner(
         let vinfo = lookupVisibleVariant(ctx, cname, sp, "Unknown struct constructor '" + cname + "'", "pattern-match")?;
         match vinfo.fieldNames {
             None -> Err(typeErr(sp, "Variant '" + cname + "' is not a struct variant")),
-            Some(declNames) -> match instantiateScheme(ctx, vinfo.ctorScm, sp) {
+            Some(declNames) -> match instantiateCtorSchemeForPattern(ctx, vinfo.ctorScm) {
                 TyArr(_, expectedTys, resTy) -> {
                     let newNamedRev = cell Nil;
                     let binds = cell Nil;
@@ -7604,7 +7613,7 @@ def extractFieldDecls(fs: List FieldDecl, ctx: InferCtx, sp: Span, named: Bool, 
     let namesRev = cell Nil;
     let capsRev: Cell (List ConstraintSpec) = cell Nil;
     let tys = tryMap(fs, (fd: FieldDecl) -> {
-        let (et, negCaps, posCaps) = expandTypeWithModeCollectCaps(ctx, fd.fty, Nil, sp, fixedModeOpt)?;
+        let (et, negCaps, posCaps) = expandFieldTypeWithModeCollectCaps(ctx, fd.fty, Nil, sp, fixedModeOpt)?;
         forEach(negCaps, c -> capsRev <- Cons(c, @capsRev));
         forEach(posCaps, c -> capsRev <- Cons(c, @capsRev));
         if (named) forEach(fd.fname, nm -> namesRev <- Cons(nm, @namesRev));
@@ -7612,6 +7621,97 @@ def extractFieldDecls(fs: List FieldDecl, ctx: InferCtx, sp: Span, named: Bool, 
     })?;
     Ok((if (named) Some(listRev(@namesRev)) else None, tys, listRev(@capsRev)))
 }
+
+def sealInvNestedModeAdtInType(ctx: InferCtx, modeParam: String, ty: Type, inMut: Bool, changed: Cell Bool): Type = match ty {
+    TyTuple(es) -> TyTuple(listMap(es, e -> sealInvNestedModeAdtInType(ctx, modeParam, e, inMut, changed))),
+    TyArr(m, ps, r) -> TyArr(
+        m,
+        listMap(ps, p -> sealInvNestedModeAdtInType(ctx, modeParam, p, inMut, changed)),
+        sealInvNestedModeAdtInType(ctx, modeParam, r, inMut, changed)
+    ),
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyComp(ty, Nil);
+        let headNameOpt = match head { TyCon(nm) -> Some(nm), _ -> None };
+        let newArgsRev: Cell (List Type) = cell Nil;
+        let idx = cell 0;
+        forEach(args, a -> {
+            let curIdx = @idx;
+            idx <- curIdx + 1;
+            let sealedArg =
+                if (inMut && curIdx == 0 && match (headNameOpt, a) {
+                    (Some(nm), TyVar(v)) if (v == modeParam && ctxIsModeAdt(ctx, nm)) -> true,
+                    _ -> false,
+                }) {
+                    match headNameOpt {
+                        Some(nm) -> {
+                            changed <- true;
+                            mkOpaqueCapType(collectAdtModeFieldCaps(ctx, nm))
+                        },
+                        None -> a,
+                    }
+                } else {
+                    let argMut =
+                        if (inMut) true
+                        else match headNameOpt {
+                            Some(nm) -> isTypeArgMutablePos(ctx, nm, curIdx),
+                            None -> false,
+                        };
+                    sealInvNestedModeAdtInType(ctx, modeParam, a, argMut, changed)
+                };
+            newArgsRev <- Cons(sealedArg, @newArgsRev)
+        });
+        let newHead = sealInvNestedModeAdtInType(ctx, modeParam, head, inMut, changed);
+        composeTypes(Cons(newHead, listRev(@newArgsRev)))
+    },
+    _ -> ty,
+}
+
+def sealInvNestedModeAdtFields(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def): Void =
+    forEach(rawDefs, (d: Def) -> match d.item {
+        ItAlg(_, _) if (ctxIsModeAdt(ctx, d.ident)) -> match ctxGetAdt(ctx, d.ident) {
+            Some(ainfo) -> {
+                let modeParam = match ainfo.typeParams { Cons(p0, _) -> p0, Nil -> ".$m_adt" };
+                let anyChanged = cell false;
+                let newVariants = listMap(ainfo.variants, (vi: VariantInfo) -> {
+                    let vChanged = cell false;
+                    let newFtys = listMap(vi.fieldTypes, ft -> sealInvNestedModeAdtInType(ctx, modeParam, ft, false, vChanged));
+                    if (!@vChanged) vi
+                    else {
+                        anyChanged <- true;
+                        let newCtorBody = match schemeBody(vi.ctorScm) {
+                            TyArr(cm, _, resTy) -> TyArr(cm, newFtys, resTy),
+                            other -> other,
+                        };
+                        let newCtorScm = match vi.ctorScm {
+                            ScmMono(_) -> ScmMono(newCtorBody),
+                            ScmPoly(vs, _) -> ScmPoly(vs, newCtorBody),
+                            ScmPolyConstrained(vs, cs, _) -> ScmPolyConstrained(vs, cs, newCtorBody),
+                            ScmSlot -> ScmSlot,
+                        };
+                        mapInsert(baseMap, vi.vname, newCtorScm);
+                        VariantInfo {
+                            vname: vi.vname,
+                            tag: vi.tag,
+                            fieldNames: vi.fieldNames,
+                            fieldTypes: newFtys,
+                            ctorScm: newCtorScm,
+                        }
+                    }
+                });
+                if (@anyChanged) {
+                    mapInsert(ctx.mutAdtReg, d.ident, AdtInfo {
+                        adtName: ainfo.adtName,
+                        typeParams: ainfo.typeParams,
+                        variants: newVariants,
+                        isCStruct: ainfo.isCStruct,
+                        isOpaque: ainfo.isOpaque,
+                    })
+                }
+            },
+            None -> (),
+        },
+        _ -> (),
+    })
 
 def rawTypeNeedsMode(ctx: InferCtx, ty: Type, visiting: List String): Bool = match ty {
     TyVoid -> false,
@@ -10225,6 +10325,7 @@ def inferPass2Adts(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def)
         },
         _ -> Ok(()),
     })?;
+    sealInvNestedModeAdtFields(ctx, baseMap, rawDefs);
     validateAllCStructs(ctx, rawDefs)
 }
 
@@ -13619,14 +13720,21 @@ def inferProgramOnceExTrackMain(
         },
         _ -> Ok(()),
     })?;
-    forEach(ccOpt, (cc: CheckCacheCtx) ->
+    forEach(ccOpt, (cc: CheckCacheCtx) -> {
+        let stubFormSet: Map String Bool = mapNew();
+        forEach(allDefs, (d: Def) -> match d.item {
+            ItForm(_) if (d.dpos.fileId == -1) -> mapInsert(stubFormSet, d.ident, true),
+            _ -> (),
+        });
         forEach(vecToList(mapKeys(cc.ccExtraDefGlobalCaps)), dk ->
-            forEach(mapGet(cc.ccExtraDefGlobalCaps, dk), pairs -> {
-                let _ = mergeGlobalCapPairs(ctx.mutDefExtraGlobalCaps, dk, pairs);
-                ()
-            })
+            if (mapContains(stubFormSet, dk)) {
+                forEach(mapGet(cc.ccExtraDefGlobalCaps, dk), pairs -> {
+                    let _ = mergeGlobalCapPairs(ctx.mutDefExtraGlobalCaps, dk, pairs);
+                    ()
+                })
+            }
         )
-    );
+    });
     let extraInstCapsOpt = mapOption(ccOpt, (cc: CheckCacheCtx) -> cc.ccExtraInstGlobalCaps);
     computeTopGlobalDeps(ctx, allDefs, expandedAnnots, extraInstCapsOpt);
     forEach(ccOpt, (cc: CheckCacheCtx) ->
