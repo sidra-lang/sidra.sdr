@@ -8569,7 +8569,7 @@ def typesEqStrictMode(subst: TySubst, givenEqSub: TySubst, modeSub: TySubst, cap
         let zrCapped = match zr {
             TyVar(mv) -> mapContains(cappedModes, mv),
             TyFresh(slot) -> mapContains(cappedModes, freshSlotName(slot)),
-            TyCon(c) -> c == "$Cap",
+            TyCon(c) -> c == "$Cap" || c == "$PureCap",
             _ -> false,
         };
         if (isFlexibleModeType(zl) && zrCapped) false
@@ -8885,12 +8885,15 @@ def recheckAnnotatedDefInCleanCtx(
         }
     )?;
     let zAbody = zonkType(defCtx.subst, zAbody0);
-    let allVsRen = collectModeFtvsInType(zAbody, annotVs);
+    let allVsRen = collectReachableCapModeVars(defCtx.subst, remW, collectModeFtvsInType(zAbody, annotVs));
     let allCsRen = cell (zonkConstraintsExcept(defCtx.subst, allVsRen, gcs));
     checkResidualAnnotatedWanted(defCtx, remW, allVsRen, Some(allCsRen), true)?;
     let restAbody = if (mapLen(unrenSub) > 0) applyExplicitSubst(zAbody, unrenSub) else zAbody;
     let restCs = if (mapLen(unrenSub) > 0) renameConstraintList(@allCsRen, unrenSub) else @allCsRen;
-    let allVs = collectModeFtvsInType(restAbody, rawVs);
+    let allVs0 = collectModeFtvsInType(restAbody, rawVs);
+    let allVs = foldl(restCs, allVs0, (acc, c: ConstraintSpec) ->
+        foldl(collectFtvsInTypeList(c.typeArgs), acc, (a, v) -> if (isModeVarName(v)) addUniqueStr(a, v) else a)
+    );
     let cleanScm = match (allVs, restCs) {
         (Nil, Nil) -> ScmMono(restAbody),
         (_, Nil) -> ScmPoly(allVs, materializeFreshVarsInType(allVs, restAbody)),
@@ -9434,7 +9437,7 @@ def isFlexibleModeType(t: Type): Bool = match t {
 }
 
 def isConcreteModeType(t: Type): Bool = match t {
-    TyCon(c) -> c == "$Cap",
+    TyCon(c) -> c == "$Cap" || c == "$PureCap",
     _ -> false,
 }
 
@@ -10146,7 +10149,7 @@ def eraseTypeListModesOpt(modeAdtSet: Map String Bool, ts: List Type): Option (L
 
 def eraseTypeModesOpt(modeAdtSet: Map String Bool, ty: Type): Option Type = match ty {
     TyVoid -> None,
-    TyCon(n) -> if (n == "$Cap") Some(TyVoid) else None,
+    TyCon(n) -> if (n == "$Cap" || n == "$PureCap") Some(TyVoid) else None,
     TyVar(v) -> if (isModeVarName(v)) Some(TyVoid) else None,
     TyFresh(slot) -> Some(if (freshSlotIsMode(slot)) TyVoid else TyVar(freshSlotName(slot))),
     TyArr(m, ps, r) -> {
@@ -10217,7 +10220,10 @@ def eraseConstraintsModesOpt(modeAdtSet: Map String Bool, autoSet: Map String Bo
         match @cur {
             Cons(c, rest) -> {
                 cur <- rest;
-                if (c.conceptName == "$builtin.Cap" || mapContains(autoSet, c.conceptName)) {
+                if (c.conceptName == "$builtin.Cap"
+                    || c.conceptName == "$builtin.InstCap"
+                    || c.conceptName == "$builtin.InstAuto"
+                    || mapContains(autoSet, c.conceptName)) {
                     changed <- true
                 } else match eraseTypeListModesOpt(modeAdtSet, c.typeArgs) {
                     Some(as2) -> {
@@ -10810,13 +10816,104 @@ def eraseConceptInfoModes(mset: Map String Bool, autoSet: Map String Bool, ci: C
         isBuiltinAuto: ci.isBuiltinAuto,
     }
 
-def eraseInferOutputWithSkip(ctx: InferCtx, rawOutDefs: List Def, skipDefs: Map String Bool, alreadyErased: Bool, skipBodyErase: Bool): InferOutput = {
+def extractRawSrcSigBodyForHover(f: Form): Option Type = match f.annot {
+    Some(ann) -> Some(schemeBody(ann)),
+    None -> match f.node {
+        ExContract(_, inner) -> match explicitFnSigFromAbs(inner) {
+            Some(sig) -> Some(schemeBody(sig)),
+            None -> None,
+        },
+        _ -> match explicitFnSigFromAbs(f) {
+            Some(sig) -> Some(schemeBody(sig)),
+            None -> None,
+        },
+    },
+}
+
+def expandAliasOneStepForHover(ctx: InferCtx, ty: Type): Option Type = match ty {
+    TyCon(nm) -> match mapGet(ctx.mutAliasReg, nm) {
+        Some((Nil, target)) -> Some(target),
+        _ -> None,
+    },
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyComp(ty, Nil);
+        match head {
+            TyCon(nm) -> match mapGet(ctx.mutAliasReg, nm) {
+                Some((params, target)) if (listLen(params) == listLen(args)) ->
+                    Some(applyExplicitSubst(target, buildPairMap(params, args))),
+                _ -> None,
+            },
+            _ -> None,
+        }
+    },
+    _ -> None,
+}
+
+def isExplicitArrowCapForHover(m: Type): Bool = match m {
+    TyCon(n) -> n != "$Cap" && n != "$PureCap",
+    TyTuple(_) -> true,
+    _ -> false,
+}
+
+def mergeSourceArrowCapsRec(ctx: InferCtx, infTy: Type, srcTy: Type, depth: Int): Type =
+    if (depth > 16) infTy
+    else match expandAliasOneStepForHover(ctx, srcTy) {
+        Some(expSrc) -> mergeSourceArrowCapsRec(ctx, infTy, expSrc, depth + 1),
+        None -> match (infTy, srcTy) {
+            (TyArr(mInf, psInf, rInf), TyArr(mSrc, psSrc, rSrc)) if (listLen(psInf) == listLen(psSrc)) -> {
+                let mergedM = if (isExplicitArrowCapForHover(mSrc)) mSrc else mInf;
+                let mergedPs = mergeSourceArrowCapLists(ctx, psInf, psSrc, depth + 1);
+                let mergedR = mergeSourceArrowCapsRec(ctx, rInf, rSrc, depth + 1);
+                TyArr(mergedM, mergedPs, mergedR)
+            },
+            (TyTuple(esInf), TyTuple(esSrc)) if (listLen(esInf) == listLen(esSrc)) ->
+                TyTuple(mergeSourceArrowCapLists(ctx, esInf, esSrc, depth + 1)),
+            (TyComp(_, _), TyComp(_, _)) -> {
+                let (hInf, aInf) = unrollTyComp(infTy, Nil);
+                let (hSrc, aSrc) = unrollTyComp(srcTy, Nil);
+                match (hInf, aInf) {
+                    (TyCon(nm), Cons(mArg, restInf)) if (mapContains(ctx.mutModeAdtSet, nm) && listLen(restInf) == listLen(aSrc)) ->
+                        composeTypes(Cons(hInf, Cons(mArg, mergeSourceArrowCapLists(ctx, restInf, aSrc, depth + 1)))),
+                    _ ->
+                        if (listLen(aInf) == listLen(aSrc))
+                            composeTypes(Cons(hInf, mergeSourceArrowCapLists(ctx, aInf, aSrc, depth + 1)))
+                        else infTy,
+                }
+            },
+            _ -> infTy,
+        },
+    }
+
+def mergeSourceArrowCapLists(ctx: InferCtx, xs: List Type, ys: List Type, depth: Int): List Type = match (xs, ys) {
+    (Cons(x, xr), Cons(y, yr)) -> Cons(mergeSourceArrowCapsRec(ctx, x, y, depth), mergeSourceArrowCapLists(ctx, xr, yr, depth)),
+    _ -> xs,
+}
+
+def mergeSchemeSourceArrowCaps(ctx: InferCtx, scm: Scheme, rawSrcTy: Type): Scheme = match scm {
+    ScmMono(t) -> ScmMono(mergeSourceArrowCapsRec(ctx, t, rawSrcTy, 0)),
+    ScmPoly(vs, t) -> ScmPoly(vs, mergeSourceArrowCapsRec(ctx, t, rawSrcTy, 0)),
+    ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(vs, cs, mergeSourceArrowCapsRec(ctx, t, rawSrcTy, 0)),
+    ScmSlot -> ScmSlot,
+}
+
+def eraseInferOutputWithSkip(ctx: InferCtx, rawSrcDefs: List Def, rawOutDefs: List Def, skipDefs: Map String Bool, alreadyErased: Bool, skipBodyErase: Bool): InferOutput = {
     let mset = ctx.mutModeAdtSet;
     let autoSet = buildAutoConceptSet(ctx);
     let preEraseSchemes: Map String Scheme = mapWithCapacity(if (skipBodyErase) listLen(rawOutDefs) else 4);
     if (skipBodyErase) {
+        let rawSrcSigBodies: Map String Type = mapWithCapacity(listLen(rawSrcDefs));
+        forEach(rawSrcDefs, (d: Def) -> match d.item {
+            ItForm(rf) -> forEach(extractRawSrcSigBodyForHover(rf), sigTy -> mapInsert(rawSrcSigBodies, d.ident, sigTy)),
+            _ -> (),
+        });
         forEach(rawOutDefs, (d: Def) -> match d.item {
-            ItForm(f) -> mapInsert(preEraseSchemes, d.ident, f.ty),
+            ItForm(f) -> {
+                let mergedScm = match mapGet(rawSrcSigBodies, d.ident) {
+                    Some(sigTy) -> mergeSchemeSourceArrowCaps(ctx, f.ty, sigTy),
+                    None -> f.ty,
+                };
+                mapInsert(preEraseSchemes, d.ident, mergedScm)
+            },
             _ -> (),
         })
     };
@@ -11417,6 +11514,38 @@ pub def inferProgram(rawDefs: List Def): Result InferOutput String =
 pub def inferProgramForCheck(rawDefs: List Def, ccOpt: Option CheckCacheCtx): Result InferOutput String =
     inferProgramOnceScriptAware(rawDefs, ccOpt, true)
 
+def collectReachableCapModeVars(subst: TySubst, remRes: List WantedConstraint, seedVs: List String): List String = {
+    let vs = cell seedVs;
+    let grew = cell true;
+    while (@grew) {
+        grew <- false;
+        forEach(remRes, (rw: WantedConstraint) -> if (rw.wcConcept == "$builtin.Cap") {
+            let zArgs = zonkTypeList(subst, rw.wcArgs);
+            match zArgs {
+                Cons(cTy, Cons(tTy, Nil)) -> {
+                    let cKeyOpt = match cTy {
+                        TyVar(mv) -> Some(mv),
+                        TyFresh(slot) -> Some(freshSlotName(slot)),
+                        _ -> None,
+                    };
+                    match cKeyOpt {
+                        Some(ck) if (listContainsStr(@vs, ck)) ->
+                            forEach(ftvOrdered(tTy), fv ->
+                                if (isModeVarName(fv) && !listContainsStr(@vs, fv)) {
+                                    vs <- addUniqueStr(@vs, fv);
+                                    grew <- true
+                                }
+                            ),
+                        _ -> (),
+                    }
+                },
+                _ -> (),
+            }
+        })
+    };
+    @vs
+}
+
 def checkResidualAnnotatedWanted(
     ctx: InferCtx,
     remRes: List WantedConstraint,
@@ -11434,6 +11563,19 @@ def checkResidualAnnotatedWanted(
                 Cons(TyFresh(slot), _) -> listContainsStr(allVs, freshSlotName(slot)),
                 _ -> false,
             } else false;
+        let canKeepInstCap =
+            if (unmet.wcConcept == "$builtin.InstCap") match zArgs {
+                Cons(TyVar(mv), Cons(_, cArgs)) ->
+                    listContainsStr(allVs, mv) && all(collectFtvsInTypeList(cArgs), v -> listContainsStr(allVs, v)),
+                Cons(TyFresh(slot), Cons(_, cArgs)) ->
+                    listContainsStr(allVs, freshSlotName(slot)) && all(collectFtvsInTypeList(cArgs), v -> listContainsStr(allVs, v)),
+                _ -> false,
+            } else false;
+        let canKeepInstAuto =
+            if (unmet.wcConcept == "$builtin.InstAuto") match zArgs {
+                Cons(_, Cons(_, cArgs)) -> all(collectFtvsInTypeList(cArgs), v -> listContainsStr(allVs, v)),
+                _ -> false,
+            } else false;
         let canKeepNoScoped =
             if (unmet.wcConcept == "NoScoped") {
                 let fvs = collectFtvsInTypeList(zArgs);
@@ -11446,7 +11588,7 @@ def checkResidualAnnotatedWanted(
                 Cons(TyFresh(slot), Nil) -> freshSlotIsMode(slot) && listContainsStr(allVs, freshSlotName(slot)),
                 _ -> false,
             } else false;
-        if (canKeepCap || canKeepNoScoped || canKeepAutoMode) {
+        if (canKeepCap || canKeepInstCap || canKeepInstAuto || canKeepNoScoped || canKeepAutoMode) {
             forEach(keepCsOpt, csCell ->
                 csCell <- addUniqueConstraint(@csCell, ConstraintSpec { conceptName: unmet.wcConcept, typeArgs: zArgs })
             );
@@ -11579,7 +11721,7 @@ def parInferGeneralizeDef(
             }
         )?;
         let zAbody = zonkType(wCtx.subst, zAbody0);
-        let allVs = collectModeFtvsInType(zAbody, userAnnotVs);
+        let allVs = collectReachableCapModeVars(wCtx.subst, remRes, collectModeFtvsInType(zAbody, userAnnotVs));
         let allCs = cell (zonkConstraintsExcept(wCtx.subst, allVs, givenCs));
         checkResidualAnnotatedWanted(wCtx, remRes, allVs, Some(allCs), true)?;
         let unchanged = typesEqual(zAbody, abody) && strListsExactEqual(allVs, userAnnotVs) && constraintsExactEqual(@allCs, givenCs);
@@ -13949,7 +14091,7 @@ def inferProgramPass6And7(
                                     }
                                 )?;
                                 let zAbody = zonkType(ctx.subst, zAbody0);
-                                let allVs = collectModeFtvsInType(zAbody, userAnnotVs);
+                                let allVs = collectReachableCapModeVars(ctx.subst, remRes, collectModeFtvsInType(zAbody, userAnnotVs));
                                 let allCs = cell (zonkConstraintsExcept(ctx.subst, allVs, givenCs));
                                 checkResidualAnnotatedWanted(ctx, remRes, allVs, Some(allCs), true)?;
                                 if (typesEqual(zAbody, abody) && strListsExactEqual(allVs, userAnnotVs) && constraintsExactEqual(@allCs, givenCs)) {
@@ -14800,7 +14942,7 @@ def inferProgramPass6And7(
                     None -> forCheck,
                 }
                 && !isFreestandingMode();
-            let out = eraseInferOutputWithSkip(ctx, finalDefs, actuallySkipped, isAlreadyErased, skipBodyErase);
+            let out = eraseInferOutputWithSkip(ctx, allDefs, finalDefs, actuallySkipped, isAlreadyErased, skipBodyErase);
             if (tPh) eprintLn("[phase] post_pass7_erase_ms=" + intToStr((monotonicNanos() - tP7End) / 1000000));
             forEach(ccOpt, (cc: CheckCacheCtx) -> cc.ccOnErasedDefs(out.defs));
             Ok(out)
@@ -14903,7 +15045,7 @@ def validateConceptDefaultMethodsWithCache(ctx: InferCtx, baseMap: Map String Sc
                                         ctx.externalCaps <- Nil;
                                         let remRes = remRes0?;
                                         let zAbody = zonkType(ctx.subst, zAbody0);
-                                        let allVs = collectModeFtvsInType(zAbody, userAnnotVs);
+                                        let allVs = collectReachableCapModeVars(ctx.subst, remRes, collectModeFtvsInType(zAbody, userAnnotVs));
                                         checkResidualAnnotatedWanted(ctx, remRes, allVs, None, false)?;
                                         let zf = zonkForm(ctx.subst, inf0);
                                         checkExhaustivenessInForm(ctx, zf)?;

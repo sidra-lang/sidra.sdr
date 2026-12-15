@@ -954,4 +954,200 @@ def main(): Void = ()
 EOF
 assert_check_err "r1_p1_7_safetySend" "$TMP_DIR/r1_p1_7_safetySend.sdr" "Cannot define explicit positive instance for safety-critical built-in auto concept 'Send'"
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem & Astra R1 regressions)"
+# ============================================================================
+# 10. Astra R2 regression suite (P0-1, P1-1..5)
+# ============================================================================
+
+# P0-1: Deferred concept instance global captures across generalization (`parTabulate`, `spawn`, returned closures)
+cat > "$TMP_DIR/r2_p0_1_parGen.sdr" << 'EOF'
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def (ReadG a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> readG(x))
+def main(): Void = { let _ = go(true); () }
+EOF
+assert_check_err_jobs "r2_p0_1_parGen" "$TMP_DIR/r2_p0_1_parGen.sdr" "Cell Int" 1
+assert_check_err_jobs "r2_p0_1_parGen" "$TMP_DIR/r2_p0_1_parGen.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r2_p0_1_parInfer.sdr" << 'EOF'
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def go(x) = parTabulate(2, i -> readG(x))
+def main(): Void = { let _ = go(true); () }
+EOF
+assert_check_err_jobs "r2_p0_1_parInfer" "$TMP_DIR/r2_p0_1_parInfer.sdr" "Cell Int" 1
+assert_check_err_jobs "r2_p0_1_parInfer" "$TMP_DIR/r2_p0_1_parInfer.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r2_p0_1_miexplicit.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def state : Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def (ReadG a, Send a) => go(x: a): Int = await(spawn(() -> readG(x)))
+def main(): Void = { let _ = go(true); () }
+EOF
+assert_check_err_jobs "r2_p0_1_miexplicit" "$TMP_DIR/r2_p0_1_miexplicit.sdr" "Cell Int" 1
+assert_check_err_jobs "r2_p0_1_miexplicit" "$TMP_DIR/r2_p0_1_miexplicit.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r2_p0_1_mimethod2.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def state : Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def (ReadG a, Send a) => go(x: a): () -> Int = () -> readG(x)
+def main(): Void = { let _ = spawn(go(true)); () }
+EOF
+assert_check_err_jobs "r2_p0_1_mimethod2" "$TMP_DIR/r2_p0_1_mimethod2.sdr" "Cell Int" 1
+assert_check_err_jobs "r2_p0_1_mimethod2" "$TMP_DIR/r2_p0_1_mimethod2.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r2_p0_1_parSafe.sdr" << 'EOF'
+def safeState: Int = 42
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Int { def readG(x: Int): Int = safeState + x }
+def (ReadG a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> readG(x))
+def main(): Void = { let _ = go(1); () }
+EOF
+assert_check_ok "r2_p0_1_parSafe" "$TMP_DIR/r2_p0_1_parSafe.sdr"
+
+cat > "$TMP_DIR/r2_p0_1_transitive.sdr" << 'EOF'
+def state = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def (ReadG a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> readG(x))
+def (ReadG a, Send a) => wrap(x: a): ImmArray Int = go(x)
+def main(): Void = { let _ = wrap(true); () }
+EOF
+assert_check_err_jobs "r2_p0_1_transitive" "$TMP_DIR/r2_p0_1_transitive.sdr" "Cell Int" 1
+assert_check_err_jobs "r2_p0_1_transitive" "$TMP_DIR/r2_p0_1_transitive.sdr" "Cell Int" 4
+
+# P1-1: `.sdri` v9 preserves distinct Cap constraints for two same-signature callbacks (both orders, Send & NoScoped)
+run_sdri_parity_case "two_cb_send_first" \
+    'pub def both(f: () -> Int, g: () -> Int): () -> Int = () -> f() + g()' \
+    'use std.conc.{spawn, await}\nuse lib.both\ndef main(): Void = { let _ = spawn(both(() -> 1, () -> 1)); () }' \
+    'use std.conc.{spawn, await}\nuse lib.both\ndef main(): Void = { let _ = { let c = cell 1; spawn(both(() -> @c, () -> 1)) }; () }' \
+    "Cell Int"
+
+run_sdri_parity_case "two_cb_send_second" \
+    'pub def both(f: () -> Int, g: () -> Int): () -> Int = () -> f() + g()' \
+    'use std.conc.{spawn, await}\nuse lib.both\ndef main(): Void = { let _ = spawn(both(() -> 1, () -> 1)); () }' \
+    'use std.conc.{spawn, await}\nuse lib.both\ndef main(): Void = { let _ = { let c = cell 1; spawn(both(() -> 1, () -> @c)) }; () }' \
+    "Cell Int"
+
+run_sdri_parity_case "two_cb_noscoped_first" \
+    'pub def both(f: () -> Int, g: () -> Int): () -> Int = () -> f() + g()' \
+    'use sys.ffi.{withStack, readI64Le}\nuse lib.both\ndef main(): Void = { let _ = withStack(8, p -> both(() -> 1, () -> 2)); () }' \
+    'use sys.ffi.{withStack, readI64Le}\nuse lib.both\ndef main(): Void = { let _ = withStack(8, p -> both(() -> readI64Le(p, 0), () -> 1)); () }' \
+    "NoScoped"
+
+# P1-2: Structural derivation of sub-auto-concept verifies conditional superclass positive instance premises
+cat > "$TMP_DIR/r2_p1_2_supVia.sdr" << 'EOF'
+auto concept A a {}
+auto concept (A a) => B a {}
+auto concept (B a) => C a {}
+auto concept Q a {}
+instance !Q Bool
+data Box a(a)
+instance (Q a) => A (Box a)
+def (A a) => need(x: a): Int = 1
+def (C a) => via(x: a): Int = need(x)
+def main(): Void = { let _ = via(Box(true)); () }
+EOF
+assert_check_err "r2_p1_2_supVia" "$TMP_DIR/r2_p1_2_supVia.sdr" "does not satisfy auto concept 'Q'"
+
+cat > "$TMP_DIR/r2_p1_2_supVia_ok.sdr" << 'EOF'
+auto concept A a {}
+auto concept (A a) => B a {}
+auto concept (B a) => C a {}
+auto concept Q a {}
+instance !Q Bool
+data Box a(a)
+instance (Q a) => A (Box a)
+def (A a) => need(x: a): Int = 1
+def (C a) => via(x: a): Int = need(x)
+def main(): Void = { let _ = via(Box("ok")); () }
+EOF
+assert_check_ok "r2_p1_2_supVia_ok" "$TMP_DIR/r2_p1_2_supVia_ok.sdr"
+
+# P1-3: Dead pure local mode vars erase to `$PureCap`, never triggering `instance !Pod Void`
+cat > "$TMP_DIR/r2_p1_3_vv.sdr" << 'EOF'
+auto concept Pod a {}
+def (Pod a) => need(x: a): Int = 1
+instance !Pod Void
+def main(): Void = { let f = () -> 1; let g = () -> f(); let _ = need(g); () }
+EOF
+assert_check_ok "r2_p1_3_vv" "$TMP_DIR/r2_p1_3_vv.sdr"
+
+cat > "$TMP_DIR/r2_p1_3_vd.sdr" << 'EOF'
+auto concept Pod a {}
+def (Pod a) => need(x: a): Int = 1
+instance !Pod Void
+def main(): Void = { let f = () -> 1; let _ = need(() -> f()); () }
+EOF
+assert_check_ok "r2_p1_3_vd" "$TMP_DIR/r2_p1_3_vd.sdr"
+
+# P1-4: Nested closure generalization preserves inner mode var inside compound Cap target so explicit fn positive instance wins
+cat > "$TMP_DIR/r2_p1_4_posf.sdr" << 'EOF'
+auto concept Pod a {}
+def (Pod a) => need(x: a): Int = 1
+instance !Pod String
+instance Pod (() -> String)
+def main(): Void = { let v = "s"; let f = () -> v; let g = () -> { let _ = f(); 1 }; let _ = need(g); () }
+EOF
+assert_check_ok "r2_p1_4_posf" "$TMP_DIR/r2_p1_4_posf.sdr"
+
+cat > "$TMP_DIR/r2_p1_4_posf_send_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def main(): Void = { let v = cell 1; let f = () -> @v; let g = () -> { let _ = f(); 1 }; let _ = spawn(g); () }
+EOF
+assert_check_err "r2_p1_4_posf_send_bad" "$TMP_DIR/r2_p1_4_posf_send_bad.sdr" "No instance of 'Send'"
+
+# P1-5: Deep alias chains & nested constructors in orphan instance check (no silent fallback at depth 16)
+cat > "$TMP_DIR/r2_p1_5_alias16.sdr" << 'EOF'
+data Local(Int)
+type T0 a = T1 a
+type T1 a = T2 a
+type T2 a = T3 a
+type T3 a = T4 a
+type T4 a = T5 a
+type T5 a = T6 a
+type T6 a = T7 a
+type T7 a = T8 a
+type T8 a = T9 a
+type T9 a = T10 a
+type T10 a = T11 a
+type T11 a = T12 a
+type T12 a = T13 a
+type T13 a = T14 a
+type T14 a = T15 a
+type T15 a = T16 a
+type T16 a = Int
+instance !Send (T0 Local)
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_5_alias16" "$TMP_DIR/r2_p1_5_alias16.sdr" "Orphan instance"
+
+cat > "$TMP_DIR/r2_p1_5_deep16.sdr" << 'EOF'
+data Local(Int)
+type Hide a = Int
+instance !Send (List (List (List (List (List (List (List (List (List (List (List (List (List (List (List (List (Hide Local)))))))))))))))))
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_5_deep16" "$TMP_DIR/r2_p1_5_deep16.sdr" "Orphan instance"
+
+# Alias chain exceeding expansion limit (65 steps) must report deterministic depth-limit error, never silently accept
+{
+    echo "data Local(Int)"
+    i=0
+    while [ "$i" -lt 66 ]; do
+        nxt=$((i + 1))
+        echo "type A${i} a = A${nxt} a"
+        i=$nxt
+    done
+    echo "type A66 a = Int"
+    echo "instance !Send (A0 Local)"
+    echo "def main(): Void = ()"
+} > "$TMP_DIR/r2_p1_5_alias_overflow.sdr"
+assert_check_err "r2_p1_5_alias_overflow" "$TMP_DIR/r2_p1_5_alias_overflow.sdr" "exceeded depth limit"
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1 & R2 regressions)"

@@ -2082,6 +2082,39 @@ def main() -> int:
             f"expected `(Pod c) => ... ->[c]` on runPoly hover, got: {hov_poly_decl}"
         )
 
+        # (aa3) LSP hover on return arrows (`ret(): Int ->[Send] Int`), nested higher-order param arrows
+        #       (`gn(f: (Int ->[Pod] Int) -> Int)`), and aliased arrow caps (PR #229 R2 P2-1).
+        aa3_dir = root / "nested_arrow_cap_hover_lsp"
+        aa3_dir.mkdir(parents=True)
+        aa3_path = aa3_dir / "main.sdr"
+        aa3_src = (
+            "pub auto concept Pod a {}\n"
+            "pub type SendFn = Int ->[Send] Int\n"
+            "pub def ret(): Int ->[Send] Int = x -> x\n"
+            "pub def retAlias(): SendFn = x -> x\n"
+            "pub def gn(f: (Int ->[Pod] Int) -> Int): Int = f(x -> x)\n"
+            "def main(): Void = { let _ = ret()(1); let _ = retAlias()(1); let _ = gn(f -> f(1)); () }\n"
+        )
+        aa3_path.write_text(aa3_src, encoding="utf-8")
+        aa3_uri = path_to_uri(aa3_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": aa3_uri, "languageId": "sidra", "version": 1, "text": aa3_src}})
+        assert client.wait_diag_for(aa3_uri) == []
+        aa3_lines = aa3_src.splitlines()
+        for label, line_idx, needle_tok, expect_substr in [
+            ("ret decl", 2, "ret", "->[Send]"),
+            ("ret call", 5, "ret(", "->[Send]"),
+            ("retAlias decl", 3, "retAlias", "->[Send]"),
+            ("gn decl", 4, "gn", "->[Pod]"),
+            ("gn call", 5, "gn(", "->[Pod]"),
+        ]:
+            hov = client.request("textDocument/hover", {
+                "textDocument": {"uri": aa3_uri},
+                "position": {"line": line_idx, "character": aa3_lines[line_idx].index(needle_tok)},
+            })
+            hov_text = str(((hov.get("result") or {}).get("contents") or ""))
+            assert expect_substr in hov_text, f"expected `{expect_substr}` on {label} hover, got: {hov}"
+
         # (ab) Ordinary identifiers `open` and `mod` must be renameable (no longer reserved keywords)
         ab_dir = root / "open_mod_ident_lsp"
         ab_dir.mkdir(parents=True)
