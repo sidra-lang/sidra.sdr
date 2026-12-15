@@ -1116,9 +1116,8 @@ extern data SdrTask {
     wait_any_head: Option (Cell WaitAnySub),
     scope_active: Option Ptr,
     scope_done: Option Ptr,
-    res_drop_runner: Option Ptr,
-    res_drop_cls: Option Ptr,
-    res_drop_registered: Bool,
+    res_drop_ctx: Option (Cell TaskDropCtx),
+    res_drop_pinned: Bool,
 }
 
 extern data TaskDropCtx {
@@ -2037,22 +2036,22 @@ def taskComplete(t: Cell SdrTask, resBox: Option Ptr): Void = {
     wakeTail <- None;
     c_mutex_lock(muPool());
     t.res_box <- resBox;
-    let dropRunnerOpt = @t.res_drop_runner;
-    let dropClsOpt = @t.res_drop_cls;
-    let ghOpt = @t.hdr.gc_handle;
-    let needDropReg =
-        !@t.res_drop_registered
-        && match (dropRunnerOpt, dropClsOpt, resBox) {
-            (Some(_), Some(_), Some(_)) -> true,
+    let dropCtxOpt = @t.res_drop_ctx;
+    let needPin =
+        !@t.res_drop_pinned
+        && match (dropCtxOpt, resBox) {
+            (Some(_), Some(_)) -> true,
             _ -> false,
         };
-    if (needDropReg) {
-        t.res_drop_registered <- true;
+    if (needPin) {
+        t.res_drop_pinned <- true;
         c_mutex_unlock(muPool());
-        match (dropRunnerOpt, dropClsOpt, resBox) {
-            (Some(rfn), Some(cptr), Some(rb)) ->
-                taskRegisterDropCleanup(ghOpt, rfn, Some(cptr), Some(rb)),
-            _ -> (),
+        match dropCtxOpt {
+            Some(ctx) -> {
+                let resH = c_gc_handle_new(resBox);
+                ctx.res_handle <- resH
+            },
+            None -> (),
         };
         c_mutex_lock(muPool())
     };
@@ -2660,74 +2659,61 @@ extern "sdr_task_drop_trampoline" def rt_sdr_task_drop_trampoline(ctxOpt: Option
             let clsH = @ctx.cls_handle;
             let resH = @ctx.res_handle;
             c_free(Some(raw));
-            let clsPtr = c_gc_handle_get(clsH);
-            let boxPtr = c_gc_handle_get(resH);
-            callTaskDropRunner(runner, boxPtr, clsPtr);
-            c_gc_handle_free(resH);
-            c_gc_handle_free(clsH)
+            if (resH != 0) {
+                let clsPtr = c_gc_handle_get(clsH);
+                let boxPtr = c_gc_handle_get(resH);
+                callTaskDropRunner(runner, boxPtr, clsPtr);
+                c_gc_handle_free(resH)
+            };
+            if (clsH != 0) {
+                c_gc_handle_free(clsH)
+            }
         },
         None -> (),
     }
 
-def taskRegisterDropCleanup(
-    ownerOpt: Option Ptr,
-    runner: Ptr,
-    clsOpt: Option Ptr,
-    resBoxOpt: Option Ptr
-): Void = match (ownerOpt, clsOpt, resBoxOpt) {
-    (Some(_), Some(_), Some(_)) -> {
+pub extern "sdr_task_set_drop" def rt_sdr_task_set_drop(
+    taskHandle: Ptr,
+    runnerOpt: Option Ptr,
+    clsOpt: Option Ptr
+): Void = match (runnerOpt, clsOpt) {
+    (Some(rfn), Some(_)) -> {
+        let t: Cell SdrTask = __rtPtrToCell(derefHandle(taskHandle));
         let dummy: Cell TaskDropCtx = __rtPtrToCell(__rtIntToPtr(0));
         match c_malloc(__rtSizeOf(dummy)) {
             None -> c_abort(),
             Some(raw) -> {
                 let ctx: Cell TaskDropCtx = __rtPtrToCell(raw);
                 let clsH = c_gc_handle_new(clsOpt);
-                let resH = c_gc_handle_new(resBoxOpt);
-                ctx.runner <- runner;
+                ctx.runner <- rfn;
                 ctx.cls_handle <- clsH;
-                ctx.res_handle <- resH;
+                ctx.res_handle <- 0;
+                c_mutex_lock(muPool());
+                t.res_drop_ctx <- Some(ctx);
+                let rb = @t.res_box;
+                let needPin =
+                    @t.done != 0i32
+                    && !@t.res_drop_pinned
+                    && match rb { Some(_) -> true, None -> false };
+                if (needPin) {
+                    t.res_drop_pinned <- true
+                };
+                c_mutex_unlock(muPool());
+                if (needPin) {
+                    let resH = c_gc_handle_new(rb);
+                    ctx.res_handle <- resH
+                };
                 let _ = c_gc_cleanup_register(
-                    ownerOpt,
+                    Some(taskHandle),
                     __rtFnPtr(rt_sdr_task_drop_trampoline),
                     Some(raw),
                     0
                 );
-                ()
+                __rtKeepAlive(taskHandle)
             },
         }
     },
-    _ -> (),
-}
-
-pub extern "sdr_task_set_drop" def rt_sdr_task_set_drop(
-    taskHandle: Ptr,
-    runnerOpt: Option Ptr,
-    clsOpt: Option Ptr
-): Void = {
-    let t: Cell SdrTask = __rtPtrToCell(derefHandle(taskHandle));
-    c_mutex_lock(muPool());
-    t.res_drop_runner <- runnerOpt;
-    t.res_drop_cls <- clsOpt;
-    let rb = @t.res_box;
-    let gh = @t.hdr.gc_handle;
-    let needReg =
-        @t.done != 0i32
-        && !@t.res_drop_registered
-        && match (runnerOpt, clsOpt, rb) {
-            (Some(_), Some(_), Some(_)) -> true,
-            _ -> false,
-        };
-    if (needReg) {
-        t.res_drop_registered <- true
-    };
-    c_mutex_unlock(muPool());
-    if (needReg) {
-        match runnerOpt {
-            Some(rfn) -> taskRegisterDropCleanup(gh, rfn, clsOpt, rb),
-            None -> (),
-        }
-    };
-    __rtKeepAlive(taskHandle)
+    _ -> __rtKeepAlive(taskHandle),
 }
 
 pub extern "sdr_task_spawn" def rt_sdr_task_spawn(runner: Option Ptr, clsPtr: Option Ptr): Ptr = {
@@ -3583,8 +3569,7 @@ pub extern "sdr_conc_mark_roots" def rt_sdr_conc_mark_roots(): Void = {
                                 markOptPtr(@t.cls_ptr, progress);
                                 markOptPtr(@t.res_box, progress);
                                 markOptPtr(@t.scope_active, progress);
-                                markOptPtr(@t.scope_done, progress);
-                                markOptPtr(@t.res_drop_cls, progress)
+                                markOptPtr(@t.scope_done, progress)
                             },
                             KindActor -> {
                                 let a: Cell SdrActor = __rtPtrToCell(__rtCellToPtr(cur));
