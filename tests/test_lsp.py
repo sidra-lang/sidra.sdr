@@ -2149,6 +2149,53 @@ def main() -> int:
             hov_text = str(((hov.get("result") or {}).get("contents") or ""))
             assert expect_substr in hov_text, f"expected `{expect_substr}` on {label} hover, got: {hov}"
 
+        # (aa5) LSP hover formats sealed opaque closure capabilities (`$Cap:Pod+Send`) as readable
+        #       `->[Pod, Send]` and hides internal `$Cap:*` mode args on ModeAdts (PR #229 R5 P2-1).
+        aa5_dir = root / "sealed_cap_hover_lsp"
+        aa5_dir.mkdir(parents=True)
+        aa5_path = aa5_dir / "main.sdr"
+        aa5_src = (
+            "pub auto concept Pod a {}\n"
+            "pub data Box { val: Cell (() ->[Send] Int) }\n"
+            "pub def dual: Cell (() ->[Send, Pod] Int) = cell (() -> 1)\n"
+            "pub def projected = dual\n"
+            "pub def box: Box = Box { val: cell (() -> 1) }\n"
+            "pub def boxInferred = Box { val: cell (() -> 1) }\n"
+            "def main(): Void = {\n"
+            "    let p = projected;\n"
+            "    let b = box;\n"
+            "    let bi = boxInferred;\n"
+            "    let _ = (@p)();\n"
+            "    let _ = (@(b.val))();\n"
+            "    let _ = (@(bi.val))();\n"
+            "    ()\n"
+            "}\n"
+        )
+        aa5_path.write_text(aa5_src, encoding="utf-8")
+        aa5_uri = path_to_uri(aa5_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": aa5_uri, "languageId": "sidra", "version": 1, "text": aa5_src}})
+        assert client.wait_diag_for(aa5_uri) == []
+        aa5_lines = aa5_src.splitlines()
+        for label, line_idx, needle_tok, expect_substr in [
+            ("dual decl", 2, "dual", "->[Send, Pod]"),
+            ("projected decl", 3, "projected", "->[Pod, Send]"),
+            ("projected ref", 7, "projected", "->[Pod, Send]"),
+            ("box decl", 4, "box", "box: Box"),
+            ("box ref", 8, "box", "box: Box"),
+            ("boxInferred decl", 5, "boxInferred", "boxInferred: Box"),
+            ("boxInferred ref", 9, "boxInferred", "boxInferred: Box"),
+        ]:
+            hov = client.request("textDocument/hover", {
+                "textDocument": {"uri": aa5_uri},
+                "position": {"line": line_idx, "character": aa5_lines[line_idx].index(needle_tok)},
+            })
+            hov_text = str(((hov.get("result") or {}).get("contents") or ""))
+            assert "$Cap" not in hov_text and "$PureCap" not in hov_text, (
+                f"internal capability marker leaked on {label} hover: {hov_text}"
+            )
+            assert expect_substr in hov_text, f"expected `{expect_substr}` on {label} hover, got: {hov}"
+
         # (ab) Ordinary identifiers `open` and `mod` must be renameable (no longer reserved keywords)
         ab_dir = root / "open_mod_ident_lsp"
         ab_dir.mkdir(parents=True)

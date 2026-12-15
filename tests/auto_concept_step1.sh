@@ -2027,4 +2027,356 @@ run_sdri_parity_case "r4_top_send_slot" \
     'use std.conc.{spawn, await}\nuse lib.slot\ndef main(): Void = { let c = cell 1; slot <- (() -> @c); let _ = await(spawn(@slot)); () }' \
     "Cell Int"
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3 & R4 regressions)"
+# ============================================================================
+# 13. Astra R5 regression suite (P1-1..P1-5: sealed cap instance global deps,
+#     ModeAdt mutable arg index, TyArr mutable projection, top-level sealing
+#     preserving explicit caps, forward unannotated global placeholder deferral)
+# ============================================================================
+
+# 13.1 P1-1: Direct instance global captures must be checked against sealed `$Cap:*`
+cat > "$TMP_DIR/r5_p1_1_direct.sdr" << 'EOF'
+def need(x: () ->[Send] Int): Int = x()
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def slot: Cell (() ->[Send] Int) = cell (() -> 2)
+def main(): Void = { slot <- (() -> readG(true)); let _ = need(@slot); () }
+EOF
+assert_check_err_jobs "r5_p1_1_direct" "$TMP_DIR/r5_p1_1_direct.sdr" "Cell Int" 1
+assert_check_err_jobs "r5_p1_1_direct" "$TMP_DIR/r5_p1_1_direct.sdr" "Cell Int" 4
+assert_build_err_jobs "r5_p1_1_direct" "$TMP_DIR/r5_p1_1_direct.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r5_p1_1_fwd_inst.sdr" << 'EOF'
+def need(x: () ->[Send] Int): Int = x()
+def slot: Cell (() ->[Send] Int) = cell (() -> 2)
+def main(): Void = { slot <- (() -> readG(true)); let _ = need(@slot); () }
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def state: Cell Int = cell 1
+EOF
+assert_check_err_jobs "r5_p1_1_fwd_inst" "$TMP_DIR/r5_p1_1_fwd_inst.sdr" "Cell Int" 1
+assert_check_err_jobs "r5_p1_1_fwd_inst" "$TMP_DIR/r5_p1_1_fwd_inst.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r5_p1_1_pod.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod (Cell a)
+def need(x: () ->[Pod] Int): Int = x()
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def slot: Cell (() ->[Pod] Int) = cell (() -> 2)
+def main(): Void = { slot <- (() -> readG(true)); let _ = need(@slot); () }
+EOF
+assert_check_err_jobs "r5_p1_1_pod" "$TMP_DIR/r5_p1_1_pod.sdr" "Pod" 1
+assert_check_err_jobs "r5_p1_1_pod" "$TMP_DIR/r5_p1_1_pod.sdr" "Pod" 4
+
+cat > "$TMP_DIR/r5_p1_1_given_bad.sdr" << 'EOF'
+def state: Cell Int = cell 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def slot: Cell (() ->[Send] Int) = cell (() -> 2)
+def (ReadG a, Send a) => writeSlot(x: a): Void = { slot <- (() -> readG(x)); () }
+def main(): Void = writeSlot(true)
+EOF
+assert_check_err_jobs "r5_p1_1_given_bad" "$TMP_DIR/r5_p1_1_given_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r5_p1_1_given_bad" "$TMP_DIR/r5_p1_1_given_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r5_p1_1_tryfrom_bad.sdr" << 'EOF'
+use std.result.{Result, Ok, Err, From, from}
+def state: Cell Int = cell 1
+data E1 { E1 }
+data E2 { E2 }
+instance From E1 E2 { def from(e: E1): E2 = { let _ = @state; E2 } }
+def failE1(): Result Int E1 = Err(E1)
+def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))
+def main(): Void = { slot <- (() -> { let x = failE1()?; Ok(x) }); () }
+EOF
+assert_check_err_jobs "r5_p1_1_tryfrom_bad" "$TMP_DIR/r5_p1_1_tryfrom_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r5_p1_1_tryfrom_bad" "$TMP_DIR/r5_p1_1_tryfrom_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r5_p1_1_safe.sdr" << 'EOF'
+def need(x: () ->[Send] Int): Int = x()
+def state: Int = 1
+concept ReadG a { def readG(x: a): Int }
+instance ReadG Bool { def readG(x: Bool): Int = state }
+def slot: Cell (() ->[Send] Int) = cell (() -> 2)
+def main(): Void = { slot <- (() -> readG(true)); let _ = need(@slot); () }
+EOF
+assert_check_ok_jobs "r5_p1_1_safe" "$TMP_DIR/r5_p1_1_safe.sdr" 1
+assert_check_ok_jobs "r5_p1_1_safe" "$TMP_DIR/r5_p1_1_safe.sdr" 4
+
+run_sdri_parity_case "r5_p1_1_slot_inst" \
+    'pub def slot: Cell (() ->[Send] Int) = cell (() -> 2)' \
+    'use lib.slot\ndef state: Int = 1\nconcept ReadG a { def readG(x: a): Int }\ninstance ReadG Bool { def readG(x: Bool): Int = state }\ndef main(): Void = { slot <- (() -> readG(true)); () }' \
+    'use lib.slot\ndef state: Cell Int = cell 1\nconcept ReadG a { def readG(x: a): Int }\ninstance ReadG Bool { def readG(x: Bool): Int = @state }\ndef main(): Void = { slot <- (() -> readG(true)); () }' \
+    "Cell Int"
+
+# 13.2 P1-2: ModeAdt expanded parameter index mapping + no false positive on unrelated pure fn field
+cat > "$TMP_DIR/r5_p1_2_box_bad.sdr" << 'EOF'
+def need(x: () ->[Send] Int): Int = x()
+data Box a { val: Cell a, f: () -> Int }
+def box: Box (() -> Int) = Box { val: cell (() -> 2), f: () -> 2 }
+def main(): Void = { let c = cell 1; box.val <- (() -> @c); let _ = need(@(box.val)); () }
+EOF
+assert_check_err_jobs "r5_p1_2_box_bad" "$TMP_DIR/r5_p1_2_box_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r5_p1_2_box_bad" "$TMP_DIR/r5_p1_2_box_bad.sdr" "Opaque closure" 4
+assert_build_err_jobs "r5_p1_2_box_bad" "$TMP_DIR/r5_p1_2_box_bad.sdr" "Opaque closure" 1
+
+cat > "$TMP_DIR/r5_p1_2_box_unann_bad.sdr" << 'EOF'
+def need(x: () ->[Send] Int): Int = x()
+data Box a { val: Cell a, f: () -> Int }
+def box = Box { val: cell (() -> 2), f: () -> 2 }
+def main(): Void = { let c = cell 1; box.val <- (() -> @c); let _ = need(@(box.val)); () }
+EOF
+assert_check_err_jobs "r5_p1_2_box_unann_bad" "$TMP_DIR/r5_p1_2_box_unann_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r5_p1_2_box_unann_bad" "$TMP_DIR/r5_p1_2_box_unann_bad.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r5_p1_2_outer_bad.sdr" << 'EOF'
+def need(x: () ->[Send] Int): Int = x()
+data Box a { val: Cell a, f: () -> Int }
+data Outer a { item: Box a }
+def o: Outer (() -> Int) = Outer { item: Box { val: cell (() -> 2), f: () -> 2 } }
+def main(): Void = { let c = cell 1; (o.item).val <- (() -> @c); let _ = need(@((o.item).val)); () }
+EOF
+assert_check_err_jobs "r5_p1_2_outer_bad" "$TMP_DIR/r5_p1_2_outer_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r5_p1_2_outer_bad" "$TMP_DIR/r5_p1_2_outer_bad.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r5_p1_2_box_send_bad.sdr" << 'EOF'
+def need(x: () ->[Send] Int): Int = x()
+data Box a { val: Cell a, f: () -> Int }
+def box: Box (() ->[Send] Int) = Box { val: cell (() -> 2), f: () -> 2 }
+def main(): Void = { let c = cell 1; box.val <- (() -> @c); let _ = need(@(box.val)); () }
+EOF
+assert_check_err_jobs "r5_p1_2_box_send_bad" "$TMP_DIR/r5_p1_2_box_send_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r5_p1_2_box_send_bad" "$TMP_DIR/r5_p1_2_box_send_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r5_p1_2_pure_fn_field_ok.sdr" << 'EOF'
+def (Send a) => need(x: a): Int = 1
+data Box { val: Cell Int, f: () -> Int }
+def box: Box = Box { val: cell 1, f: () -> 1 }
+def main(): Void = { let _ = need(box.f); () }
+EOF
+assert_check_ok_jobs "r5_p1_2_pure_fn_field_ok" "$TMP_DIR/r5_p1_2_pure_fn_field_ok.sdr" 1
+assert_check_ok_jobs "r5_p1_2_pure_fn_field_ok" "$TMP_DIR/r5_p1_2_pure_fn_field_ok.sdr" 4
+
+run_sdri_parity_case "r5_p1_2_mode_adt_box" \
+    'pub data Box a { val: Cell a, f: () -> Int }\npub def box: Box (() -> Int) = Box { val: cell (() -> 2), f: () -> 2 }' \
+    'use lib.box\ndef main(): Void = { let _ = (@(box.val))(); () }' \
+    'use lib.box\ndef need(x: () ->[Send] Int): Int = x()\ndef main(): Void = { let c = cell 1; box.val <- (() -> @c); let _ = need(@(box.val)); () }' \
+    "Opaque closure"
+
+# 13.3 P1-3: Function fields returning (or taking) mutable containers are invariant
+cat > "$TMP_DIR/r5_p1_3_get_send_bad.sdr" << 'EOF'
+def need(x: () ->[Send] Int): Int = x()
+data Box a { get: () -> Cell a }
+def box: Box (() ->[Send] Int) = { let k = cell (() -> 2); Box { get: () -> k } }
+def main(): Void = { let c = cell 1; (box.get)() <- (() -> @c); let _ = need(@((box.get)())); () }
+EOF
+assert_check_err_jobs "r5_p1_3_get_send_bad" "$TMP_DIR/r5_p1_3_get_send_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r5_p1_3_get_send_bad" "$TMP_DIR/r5_p1_3_get_send_bad.sdr" "Cell Int" 4
+assert_build_err_jobs "r5_p1_3_get_send_bad" "$TMP_DIR/r5_p1_3_get_send_bad.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r5_p1_3_get_bare_bad.sdr" << 'EOF'
+def need(x: () ->[Send] Int): Int = x()
+data Box a { get: () -> Cell a }
+def box: Box (() -> Int) = { let k = cell (() -> 2); Box { get: () -> k } }
+def main(): Void = { let c = cell 1; (box.get)() <- (() -> @c); let _ = need(@((box.get)())); () }
+EOF
+assert_check_err_jobs "r5_p1_3_get_bare_bad" "$TMP_DIR/r5_p1_3_get_bare_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r5_p1_3_get_bare_bad" "$TMP_DIR/r5_p1_3_get_bare_bad.sdr" "Opaque closure" 4
+
+cat > "$TMP_DIR/r5_p1_3_get_send_ok.sdr" << 'EOF'
+def need(x: () ->[Send] Int): Int = x()
+data Box a { get: () -> Cell a }
+def box: Box (() ->[Send] Int) = { let k = cell (() -> 2); Box { get: () -> k } }
+def main(): Void = { (box.get)() <- (() -> 1); let _ = need(@((box.get)())); () }
+EOF
+assert_check_ok_jobs "r5_p1_3_get_send_ok" "$TMP_DIR/r5_p1_3_get_send_ok.sdr" 1
+assert_check_ok_jobs "r5_p1_3_get_send_ok" "$TMP_DIR/r5_p1_3_get_send_ok.sdr" 4
+
+# 13.4 P1-4: Top-level value sealing preserves explicit caps from ADT fields, annotations & callee returns
+cat > "$TMP_DIR/r5_p1_4_unann_box_write_bad.sdr" << 'EOF'
+data Box { val: Cell (() ->[Send] Int) }
+def box = Box { val: cell (() -> 1) }
+def main(): Void = { let c = cell 1; box.val <- (() -> @c); () }
+EOF
+assert_check_err_jobs "r5_p1_4_unann_box_write_bad" "$TMP_DIR/r5_p1_4_unann_box_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r5_p1_4_unann_box_write_bad" "$TMP_DIR/r5_p1_4_unann_box_write_bad.sdr" "Cell Int" 4
+assert_build_err_jobs "r5_p1_4_unann_box_write_bad" "$TMP_DIR/r5_p1_4_unann_box_write_bad.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r5_p1_4_ann_box_ok.sdr" << 'EOF'
+def (Send a) => need(x: a): Int = 1
+data Box { val: Cell (() ->[Send] Int) }
+def box: Box = Box { val: cell (() -> 1) }
+def main(): Void = { let _ = need(@(box.val)); () }
+EOF
+assert_check_ok_jobs "r5_p1_4_ann_box_ok" "$TMP_DIR/r5_p1_4_ann_box_ok.sdr" 1
+assert_check_ok_jobs "r5_p1_4_ann_box_ok" "$TMP_DIR/r5_p1_4_ann_box_ok.sdr" 4
+
+cat > "$TMP_DIR/r5_p1_4_ann_box_write_bad.sdr" << 'EOF'
+data Box { val: Cell (() ->[Send] Int) }
+def box: Box = Box { val: cell (() -> 1) }
+def main(): Void = { let c = cell 1; box.val <- (() -> @c); () }
+EOF
+assert_check_err_jobs "r5_p1_4_ann_box_write_bad" "$TMP_DIR/r5_p1_4_ann_box_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r5_p1_4_ann_box_write_bad" "$TMP_DIR/r5_p1_4_ann_box_write_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r5_p1_4_unann_box_read_ok.sdr" << 'EOF'
+def (Send a) => need(x: a): Int = 1
+data Box { val: Cell (() ->[Send] Int) }
+def box = Box { val: cell (() -> 1) }
+def main(): Void = { let _ = need(@(box.val)); () }
+EOF
+assert_check_ok_jobs "r5_p1_4_unann_box_read_ok" "$TMP_DIR/r5_p1_4_unann_box_read_ok.sdr" 1
+assert_check_ok_jobs "r5_p1_4_unann_box_read_ok" "$TMP_DIR/r5_p1_4_unann_box_read_ok.sdr" 4
+
+cat > "$TMP_DIR/r5_p1_4_nested_outer_box_bad.sdr" << 'EOF'
+data Box { val: Cell (() ->[Send] Int) }
+data Outer { inner: Box }
+def o: Outer = Outer { inner: Box { val: cell (() -> 1) } }
+def main(): Void = { let c = cell 1; (o.inner).val <- (() -> @c); () }
+EOF
+assert_check_err_jobs "r5_p1_4_nested_outer_box_bad" "$TMP_DIR/r5_p1_4_nested_outer_box_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r5_p1_4_nested_outer_box_bad" "$TMP_DIR/r5_p1_4_nested_outer_box_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r5_p1_4_make_unann_ok.sdr" << 'EOF'
+def (Send a) => need(x: a): Int = 1
+def make(): Cell (() ->[Send] Int) = cell (() -> 1)
+def box = make()
+def main(): Void = { let _ = need(@box); () }
+EOF
+assert_check_ok_jobs "r5_p1_4_make_unann_ok" "$TMP_DIR/r5_p1_4_make_unann_ok.sdr" 1
+assert_check_ok_jobs "r5_p1_4_make_unann_ok" "$TMP_DIR/r5_p1_4_make_unann_ok.sdr" 4
+
+cat > "$TMP_DIR/r5_p1_4_make_unann_write_bad.sdr" << 'EOF'
+def make(): Cell (() ->[Send] Int) = cell (() -> 1)
+def box = make()
+def main(): Void = { let c = cell 1; box <- (() -> @c); () }
+EOF
+assert_check_err_jobs "r5_p1_4_make_unann_write_bad" "$TMP_DIR/r5_p1_4_make_unann_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r5_p1_4_make_unann_write_bad" "$TMP_DIR/r5_p1_4_make_unann_write_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r5_p1_4_fwd_unann_make_bad.sdr" << 'EOF'
+def box = make()
+def main(): Void = { let c = cell 1; box.val <- (() -> @c); () }
+def make() = Box { val: cell (() -> 1) }
+data Box { val: Cell (() ->[Send] Int) }
+EOF
+assert_check_err_jobs "r5_p1_4_fwd_unann_make_bad" "$TMP_DIR/r5_p1_4_fwd_unann_make_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r5_p1_4_fwd_unann_make_bad" "$TMP_DIR/r5_p1_4_fwd_unann_make_bad.sdr" "Cell Int" 4
+
+run_sdri_parity_case "r5_p1_4_box_field_cap" \
+    'pub data Box { val: Cell (() ->[Send] Int) }\npub def box: Box = Box { val: cell (() -> 1) }' \
+    'use lib.box\ndef (Send a) => need(x: a): Int = 1\ndef main(): Void = { let _ = need(@(box.val)); () }' \
+    'use lib.box\ndef main(): Void = { let c = cell 1; box.val <- (() -> @c); () }' \
+    "Cell Int"
+
+# 13.5 P1-5: All 6 (M, I, S) permutations + all 24 (F, M, I, S) permutations + chained forward state
+for ord in MIS MSI IMS ISM SMI SIM; do
+    f_ok="$TMP_DIR/r5_p1_5_ok_${ord}.sdr"
+    f_bad="$TMP_DIR/r5_p1_5_bad_${ord}.sdr"
+    {
+        echo 'concept ReadG a { def readG(x: a): Int }'
+        for ch in $(printf '%s\n' "$ord" | sed 's/./& /g'); do
+            case "$ch" in
+                M) echo 'def main(): Void = { let _ = parTabulate(2, i -> readG(true)); () }' ;;
+                I) echo 'instance ReadG Bool { def readG(x: Bool): Int = state }' ;;
+                S) echo 'def state = 1' ;;
+            esac
+        done
+    } > "$f_ok"
+    {
+        echo 'concept ReadG a { def readG(x: a): Int }'
+        for ch in $(printf '%s\n' "$ord" | sed 's/./& /g'); do
+            case "$ch" in
+                M) echo 'def main(): Void = { let _ = parTabulate(2, i -> readG(true)); () }' ;;
+                I) echo 'instance ReadG Bool { def readG(x: Bool): Int = @state }' ;;
+                S) echo 'def state = cell 1' ;;
+            esac
+        done
+    } > "$f_bad"
+    assert_check_ok_jobs "r5_p1_5_ok_${ord}" "$f_ok" 1
+    assert_check_ok_jobs "r5_p1_5_ok_${ord}" "$f_ok" 4
+    assert_check_err_jobs "r5_p1_5_bad_${ord}" "$f_bad" "Cell Int" 1
+    assert_check_err_jobs "r5_p1_5_bad_${ord}" "$f_bad" "Cell Int" 4
+done
+
+# All 4 previously-failing (F, M, I, S) permutations + chained forward state (both pure and Cell Int)
+for ord in FMIS FMSI FIMS IFMS; do
+    for kind in int fn; do
+        f_ok="$TMP_DIR/r5_p1_5b_${kind}_ok_${ord}.sdr"
+        f_bad="$TMP_DIR/r5_p1_5b_${kind}_bad_${ord}.sdr"
+        {
+            echo 'concept ReadG a { def readG(x: a): Int }'
+            for ch in $(printf '%s\n' "$ord" | sed 's/./& /g'); do
+                case "$ch" in
+                    F) echo 'def cb(x) = readG(x)' ;;
+                    M) echo 'def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }' ;;
+                    I)
+                        if [ "$kind" = "int" ]; then
+                            echo 'instance ReadG Bool { def readG(x: Bool): Int = state }'
+                        else
+                            echo 'instance ReadG Bool { def readG(x: Bool): Int = fn() }'
+                        fi
+                        ;;
+                    S)
+                        if [ "$kind" = "int" ]; then
+                            echo 'def state = 1'
+                        else
+                            echo 'def fn = { let c = 1; () -> c }'
+                        fi
+                        ;;
+                esac
+            done
+        } > "$f_ok"
+        {
+            echo 'concept ReadG a { def readG(x: a): Int }'
+            for ch in $(printf '%s\n' "$ord" | sed 's/./& /g'); do
+                case "$ch" in
+                    F) echo 'def cb(x) = readG(x)' ;;
+                    M) echo 'def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }' ;;
+                    I)
+                        if [ "$kind" = "int" ]; then
+                            echo 'instance ReadG Bool { def readG(x: Bool): Int = @state }'
+                        else
+                            echo 'instance ReadG Bool { def readG(x: Bool): Int = fn() }'
+                        fi
+                        ;;
+                    S)
+                        if [ "$kind" = "int" ]; then
+                            echo 'def state = cell 1'
+                        else
+                            echo 'def fn = { let c = cell 1; () -> @c }'
+                        fi
+                        ;;
+                esac
+            done
+        } > "$f_bad"
+        assert_check_ok_jobs "r5_p1_5b_${kind}_ok_${ord}" "$f_ok" 1
+        assert_check_ok_jobs "r5_p1_5b_${kind}_ok_${ord}" "$f_ok" 4
+        assert_check_err_jobs "r5_p1_5b_${kind}_bad_${ord}" "$f_bad" "Cell Int" 1
+        assert_check_err_jobs "r5_p1_5b_${kind}_bad_${ord}" "$f_bad" "Cell Int" 4
+    done
+done
+
+cat > "$TMP_DIR/r5_p1_5_chained_ok.sdr" << 'EOF'
+concept ReadG a { def readG(x: a): Int }
+def main(): Void = { let _ = parTabulate(2, i -> readG(true)); () }
+instance ReadG Bool { def readG(x: Bool): Int = state }
+def state = mkState()
+def mkState() = 1
+EOF
+assert_check_ok_jobs "r5_p1_5_chained_ok" "$TMP_DIR/r5_p1_5_chained_ok.sdr" 1
+assert_check_ok_jobs "r5_p1_5_chained_ok" "$TMP_DIR/r5_p1_5_chained_ok.sdr" 4
+
+cat > "$TMP_DIR/r5_p1_5_chained_bad.sdr" << 'EOF'
+concept ReadG a { def readG(x: a): Int }
+def main(): Void = { let _ = parTabulate(2, i -> readG(true)); () }
+instance ReadG Bool { def readG(x: Bool): Int = @state }
+def state = mkState()
+def mkState() = cell 1
+EOF
+assert_check_err_jobs "r5_p1_5_chained_bad" "$TMP_DIR/r5_p1_5_chained_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r5_p1_5_chained_bad" "$TMP_DIR/r5_p1_5_chained_bad.sdr" "Cell Int" 4
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4 & R5 regressions)"

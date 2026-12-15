@@ -1,11 +1,11 @@
 // Core Types, Environment, Error Formatting, Substitution, Unification,
 // Type Alias / Mode Expansion, Kind Inference, and Prelude (`infer.unify`)
 
-use std.option.{Option, Some, None}
+use std.option.{Option, Some, None, unwrapOr}
 use std.result.{Result, Ok, Err}
-use std.list.{listAppend, listLen, listMap, listRev}
+use std.list.{listAppend, listFilter, listLen, listMap, listRev}
 use std.control.{forEach, foldl, any, tryForEach, tryMap}
-use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecPop, vecClear, vecGet, vecGetOr}
+use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecPop, vecClear, vecGet, vecGetOr, vecToList}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapClear, mapLen, mapKeys, mapEntries}
 use std.hash.hash
 use std.str.{intToStr, strJoin, strStartsWith}
@@ -1224,6 +1224,28 @@ pub def ctxIsUnresolvedGlobal(ctx: InferCtx, name: String): Bool = match ctx.fro
     Some(fc) -> frozenSetContains(fc.pfcUnresolvedGlobals, name),
     None -> false,
 }
+
+pub def ctxIsActiveUnannPlaceholderVar(ctx: InferCtx, fv: String): Bool =
+    match @ctx.unannTracker {
+        None -> false,
+        Some(tr) -> {
+            let curDef = @tr.utCurDefIdent;
+            let s = parseFreshTyVarSlot(fv);
+            if (s >= 0) {
+                let hitPh = match mapGet(tr.utActivePhOwner, s) {
+                    Some(onm) ->
+                        onm != curDef
+                        && mapContains(tr.utUnannActive, onm)
+                        && match substGetSlot(ctx.subst, s) { None -> true, Some(_) -> false },
+                    None -> false,
+                };
+                hitPh || match mapGet(tr.utBoundSlotOwners, s) {
+                    Some(owners) -> any(owners, onm -> onm != curDef && mapContains(tr.utUnannActive, onm)),
+                    None -> false,
+                }
+            } else false
+        },
+    }
 
 pub def ctxGetTopGlobalDeps(ctx: InferCtx, name: String): List String = match ctx.frozenCtx {
     Some(fc) -> match frozenMapGet(fc.pfcTopGlobalDeps, name) {
@@ -2862,34 +2884,6 @@ def unrollTyCompHeadArgs(ty: Type, acc: List Type): (Type, List Type) = match ty
     _ -> (ty, acc),
 }
 
-def typeReachesMutableContainerRec(ctx: InferCtx, ty: Type, visited: Map String Bool): Bool = match ty {
-    TyCon(name) ->
-        if (isMutableContainerHead(name)) true
-        else adtHasMutableContainerRec(ctx, name, visited),
-    TyComp(_, _) -> {
-        let (head, args) = unrollTyCompHeadArgs(ty, Nil);
-        let headMut = match head {
-            TyCon(name) -> isMutableContainerHead(name) || adtHasMutableContainerRec(ctx, name, visited),
-            _ -> typeReachesMutableContainerRec(ctx, head, visited),
-        };
-        headMut || any(args, a -> typeReachesMutableContainerRec(ctx, a, visited))
-    },
-    TyTuple(es) -> any(es, e -> typeReachesMutableContainerRec(ctx, e, visited)),
-    _ -> false,
-}
-
-def adtHasMutableContainerRec(ctx: InferCtx, adtName: String, visited: Map String Bool): Bool =
-    if (mapContains(visited, adtName)) false
-    else match ctxGetAdt(ctx, adtName) {
-        Some(ainfo) -> {
-            mapInsert(visited, adtName, true);
-            any(ainfo.variants, (v: VariantInfo) ->
-                any(v.fieldTypes, ft -> typeReachesMutableContainerRec(ctx, ft, visited))
-            )
-        },
-        None -> false,
-    }
-
 def varOccursInType(vname: String, ty: Type): Bool = match ty {
     TyVar(v) -> v == vname,
     TyComp(b, a) -> varOccursInType(vname, b) || varOccursInType(vname, a),
@@ -2930,6 +2924,10 @@ def varReachesMutableInTypeRec(ctx: InferCtx, vname: String, ty: Type, inMut: Bo
             }
         },
         TyTuple(es) -> any(es, e -> varReachesMutableInTypeRec(ctx, vname, e, false, visited)),
+        TyArr(m, ps, r) ->
+            varReachesMutableInTypeRec(ctx, vname, m, false, visited)
+            || any(ps, p -> varReachesMutableInTypeRec(ctx, vname, p, false, visited))
+            || varReachesMutableInTypeRec(ctx, vname, r, false, visited),
         _ -> false,
     }
 
@@ -2952,17 +2950,12 @@ def adtParamReachesMutableRec(ctx: InferCtx, adtName: String, ainfo: AdtInfo, pa
     }
 }
 
+// `argIdx` is the expanded type-argument index matching `ainfo.typeParams`
+// (index 0 is `.$m_adt` when `ctxIsModeAdt(ctx, headName)` holds).
 pub def isTypeArgMutablePos(ctx: InferCtx, headName: String, argIdx: Int): Bool =
     if (isMutableContainerHead(headName)) true
     else match ctxGetAdt(ctx, headName) {
-        Some(ainfo) -> {
-            let effIdx =
-                if (ctxIsModeAdt(ctx, headName)) {
-                    if (argIdx == 0) -1 else argIdx - 1
-                } else argIdx;
-            if (effIdx < 0) adtHasMutableContainerRec(ctx, headName, mapNew())
-            else adtParamReachesMutableRec(ctx, headName, ainfo, effIdx, mapNew())
-        },
+        Some(ainfo) -> adtParamReachesMutableRec(ctx, headName, ainfo, argIdx, mapNew()),
         None -> false,
     }
 
@@ -3053,6 +3046,14 @@ def expandTypeWithCapRec(
             Some(nm) -> match ctxGetAlias(ctx, nm) { Some(_) -> true, None -> false },
             None -> false,
         };
+        let rawHasMode = match rawArgs {
+            Cons(a0, _) -> isModeTypeArg(a0),
+            Nil -> false,
+        };
+        let modeArgOffset = match headNameOpt {
+            Some(nm) if (!isHeadAlias && ctxIsModeAdt(ctx, nm) && !rawHasMode) -> 1,
+            _ -> 0,
+        };
         let argsRev: Cell (List Type) = cell Nil;
         let argIdx = cell 0;
         tryForEach(rawArgs, arg -> {
@@ -3062,7 +3063,7 @@ def expandTypeWithCapRec(
                 if (isInv) true
                 else if (isHeadAlias) false
                 else match headNameOpt {
-                    Some(nm) -> isTypeArgMutablePos(ctx, nm, curIdx),
+                    Some(nm) -> isTypeArgMutablePos(ctx, nm, curIdx + modeArgOffset),
                     None -> false,
                 };
             let ea = expandTypeWithCapRec(ctx, arg, visiting, sp, fixedModeOpt, isPos, argInv, posCsOut, negCsOut)?;
@@ -3241,10 +3242,114 @@ pub def quantifyModeVarsInScheme(scm: Scheme): Scheme = match scm {
     },
 }
 
-def modeVarNameOpt(ty: Type): Option String = match ty {
+pub def modeVarNameOpt(ty: Type): Option String = match ty {
     TyVar(v) if (isModeVarName(v)) -> Some(v),
     TyFresh(slot) if (freshSlotIsMode(slot)) -> Some(freshSlotName(slot)),
     _ -> None,
+}
+
+def collectNestedAdtModeCapsInType(
+    ctx: InferCtx,
+    modeParam: String,
+    ty: Type,
+    visited: Map String Bool,
+    outCaps: Cell (List String),
+    hitCycle: Cell Bool
+): Void = match ty {
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyCompHeadArgs(ty, Nil);
+        match (head, args) {
+            (TyCon(innerNm), Cons(a0, _)) if (ctxIsModeAdt(ctx, innerNm)) ->
+                match a0 {
+                    TyVar(v) if (v == modeParam) ->
+                        if (mapContains(visited, innerNm)) {
+                            hitCycle <- true
+                        } else {
+                            forEach(collectAdtModeFieldCapsRec(ctx, innerNm, visited), cn ->
+                                outCaps <- addUniqueStr(@outCaps, cn)
+                            )
+                        },
+                    _ -> (),
+                },
+            _ -> (),
+        };
+        forEach(args, a -> collectNestedAdtModeCapsInType(ctx, modeParam, a, visited, outCaps, hitCycle));
+        collectNestedAdtModeCapsInType(ctx, modeParam, head, visited, outCaps, hitCycle)
+    },
+    TyTuple(es) -> forEach(es, e -> collectNestedAdtModeCapsInType(ctx, modeParam, e, visited, outCaps, hitCycle)),
+    TyArr(m, ps, r) -> {
+        collectNestedAdtModeCapsInType(ctx, modeParam, m, visited, outCaps, hitCycle);
+        forEach(ps, p -> collectNestedAdtModeCapsInType(ctx, modeParam, p, visited, outCaps, hitCycle));
+        collectNestedAdtModeCapsInType(ctx, modeParam, r, visited, outCaps, hitCycle)
+    },
+    _ -> (),
+}
+
+def collectAdtModeFieldCapsRec(ctx: InferCtx, adtName: String, visited: Map String Bool): List String =
+    if (!ctxIsModeAdt(ctx, adtName) || mapContains(visited, adtName)) Nil
+    else match ctxGetAdt(ctx, adtName) {
+        None -> Nil,
+        Some(ainfo) -> {
+            mapInsert(visited, adtName, true);
+            let modeParam = match ainfo.typeParams { Cons(p0, _) -> p0, Nil -> ".$m_adt" };
+            let commonCaps: Cell (Option (List String)) = cell None;
+            forEach(ainfo.variants, (vi: VariantInfo) -> {
+                let usesMut = any(vi.fieldTypes, ft -> varReachesMutableInTypeRec(ctx, modeParam, ft, false, mapNew()));
+                if (usesMut) {
+                    let vCaps: Cell (List String) = cell Nil;
+                    let hitCycle = cell false;
+                    forEach(schemeConstraints(vi.ctorScm), (c: ConstraintSpec) ->
+                        if (ctxIsAutoConcept(ctx, c.conceptName)) match c.typeArgs {
+                            Cons(TyVar(v), Nil) if (v == modeParam) -> vCaps <- addUniqueStr(@vCaps, c.conceptName),
+                            _ -> (),
+                        }
+                    );
+                    forEach(vi.fieldTypes, ft ->
+                        collectNestedAdtModeCapsInType(ctx, modeParam, ft, visited, vCaps, hitCycle)
+                    );
+                    let curCaps = @vCaps;
+                    if (!(@hitCycle && match curCaps { Nil -> true, _ -> false })) {
+                        match @commonCaps {
+                            None -> commonCaps <- Some(curCaps),
+                            Some(prev) -> commonCaps <- Some(listFilter(prev, cn -> listContainsStr(curCaps, cn))),
+                        }
+                    }
+                }
+            });
+            unwrapOr(@commonCaps, Nil)
+        },
+    }
+
+pub def collectTypeModeAdtFieldCaps(
+    ctx: InferCtx,
+    ty: Type,
+    mutModes: List String,
+    conceptsByMode: Map String (List String)
+): Void = match ty {
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyCompHeadArgs(ty, Nil);
+        match (head, args) {
+            (TyCon(nm), Cons(a0, _)) if (ctxIsModeAdt(ctx, nm)) ->
+                match modeVarNameOpt(a0) {
+                    Some(mv) if (listContainsStr(mutModes, mv)) ->
+                        forEach(collectAdtModeFieldCapsRec(ctx, nm, mapNew()), cn -> {
+                            let prev = match mapGet(conceptsByMode, mv) { Some(xs) -> xs, None -> Nil };
+                            mapInsert(conceptsByMode, mv, addUniqueStr(prev, cn))
+                        }),
+                    _ -> (),
+                },
+            _ -> (),
+        };
+        forEach(args, a -> collectTypeModeAdtFieldCaps(ctx, a, mutModes, conceptsByMode));
+        collectTypeModeAdtFieldCaps(ctx, head, mutModes, conceptsByMode)
+    },
+    TyTuple(es) -> forEach(es, e -> collectTypeModeAdtFieldCaps(ctx, e, mutModes, conceptsByMode)),
+    TyArr(m, ps, r) -> {
+        collectTypeModeAdtFieldCaps(ctx, m, mutModes, conceptsByMode);
+        forEach(ps, p -> collectTypeModeAdtFieldCaps(ctx, p, mutModes, conceptsByMode));
+        collectTypeModeAdtFieldCaps(ctx, r, mutModes, conceptsByMode)
+    },
+    _ -> (),
 }
 
 def collectMutableContainerModeVarsRec(ctx: InferCtx, ty: Type, inMut: Bool, out: Cell (List String)): Void = match ty {
@@ -3315,6 +3420,7 @@ pub def sealMutableModesInScheme(
             };
             forEach(schemeConstraints(scm), addConcept);
             forEach(retCaps, addConcept);
+            collectTypeModeAdtFieldCaps(ctx, body, mutModes, conceptsByMode);
             let sealSub: Map String Type = mapNew();
             forEach(mutModes, mv -> {
                 let cs = match mapGet(conceptsByMode, mv) { Some(xs) -> xs, None -> Nil };
@@ -4197,7 +4303,11 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
 
 pub def initInferCtx(): InferCtx = initInferCtxFor(false)
 
-pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
+pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx = {
+    let zonkedGlobalValTypes: Map String Type = mapWithCapacity(mapLen(ctx.mutGlobalValTypes) + 4);
+    forEach(vecToList(mapKeys(ctx.mutGlobalValTypes)), k ->
+        forEach(mapGet(ctx.mutGlobalValTypes, k), v -> mapInsert(zonkedGlobalValTypes, k, zonkType(ctx.subst, v)))
+    );
     InferCtx {
         unique: cell 0,
         subst: tySubstNew(),
@@ -4213,7 +4323,7 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
         mutCtorToAdt: ctx.mutCtorToAdt,
         mutModeAdtSet: ctx.mutModeAdtSet,
         mutGlobalValSet: ctx.mutGlobalValSet,
-        mutGlobalValTypes: ctx.mutGlobalValTypes,
+        mutGlobalValTypes: zonkedGlobalValTypes,
         mutTopGlobalDeps: ctx.mutTopGlobalDeps,
         mutTopRevDeps: ctx.mutTopRevDeps,
         mutDefExtraGlobalCaps: ctx.mutDefExtraGlobalCaps,
@@ -4264,6 +4374,7 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx =
         parNeedSeq: cell false,
         curTvKinds: cell mapNew(),
     }
+}
 
 pub def makeAmbigProbeEnv(ctx: InferCtx, env: TypeEnv): TypeEnv = {
     let zonkedLocals = listMap(env.locals, pair -> {
