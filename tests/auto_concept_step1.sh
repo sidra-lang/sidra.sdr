@@ -2703,4 +2703,311 @@ EOF
 assert_check_err_jobs "r6_p1_5_choice3_cell_inner_bad" "$TMP_DIR/r6_p1_5_choice3_cell_inner_bad.sdr" "Cell Int" 1
 assert_check_err_jobs "r6_p1_5_choice3_cell_inner_bad" "$TMP_DIR/r6_p1_5_choice3_cell_inner_bad.sdr" "Cell Int" 4
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5 & R6 regressions)"
+# ============================================================================
+# 15. Astra R7 regression suite (P1-1..P1-5: fail-closed recursion limit in
+#     dischargeInstAutoRec/CapRec, ModeAdt implicit param offset in aliases,
+#     forward generic mutable container precomputation, path-scoped alias
+#     recursion stack, two-phase order-independent nested ADT sealing)
+# ============================================================================
+
+# 15.1 P1-1: Concrete/generic `From` chains must never fail-open at depth 32 and must fail-closed past depth 32
+gen_r7_from_chain() {
+    local out_file="$1"
+    local layers="$2"
+    local mode="$3"   # concrete | generic
+    local style="$4"  # try | explicit
+    local cap="$5"    # bad | pure
+    python3 - "$out_file" "$layers" "$mode" "$style" "$cap" << 'PYEOF'
+import sys
+out_file, layers_s, mode, style, cap = sys.argv[1:6]
+layers = int(layers_s)
+t = "E1"
+for _ in range(layers):
+    t = f"Box ({t})"
+lines = [
+    "use std.result.{Result, Ok, Err, From, from}",
+    "data E1 { E1 }",
+    "data E2 { E2(Int) }",
+    "data Box a { Box(a) }",
+]
+if cap == "bad":
+    lines.append("def state: Cell Int = cell 7")
+    lines.append("instance From E1 E2 { def from(e: E1): E2 = E2(@state) }")
+else:
+    lines.append("def state: Int = 7")
+    lines.append("instance From E1 E2 { def from(e: E1): E2 = E2(state) }")
+lines.append("instance (From a E2) => From (Box a) E2 { def from(b: Box a): E2 = match b { Box(x) -> from(x) } }")
+lines.append("def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))")
+body = "{ let y = x?; Ok(y) }" if style == "try" else "match x { Ok(v) -> Ok(v), Err(e) -> Err(from(e)) }"
+if mode == "concrete":
+    lines.append(f"def (From ({t}) E2) => write(x: Result Int ({t})): Void = {{ slot <- (() -> {body}); () }}")
+else:
+    lines.append(f"def (From a E2, Send a) => write(x: Result Int a): Void = {{ slot <- (() -> {body}); () }}")
+val = "E1"
+for _ in range(layers):
+    val = f"Box({val})"
+lines.append(f"def main(): Void = write(Err({val}))")
+with open(out_file, "w") as f:
+    f.write("\n".join(lines) + "\n")
+PYEOF
+}
+
+for layers in 31 32; do
+    for mode in concrete generic; do
+        for style in try explicit; do
+            f_bad="$TMP_DIR/r7_p1_1_l${layers}_${mode}_${style}_bad.sdr"
+            f_ok="$TMP_DIR/r7_p1_1_l${layers}_${mode}_${style}_ok.sdr"
+            gen_r7_from_chain "$f_bad" "$layers" "$mode" "$style" bad
+            gen_r7_from_chain "$f_ok" "$layers" "$mode" "$style" pure
+            assert_check_err_jobs "r7_p1_1_l${layers}_${mode}_${style}_bad" "$f_bad" "Cell Int" 1
+            assert_check_err_jobs "r7_p1_1_l${layers}_${mode}_${style}_bad" "$f_bad" "Cell Int" 4
+            assert_check_ok_jobs "r7_p1_1_l${layers}_${mode}_${style}_ok" "$f_ok" 1
+            assert_check_ok_jobs "r7_p1_1_l${layers}_${mode}_${style}_ok" "$f_ok" 4
+        done
+    done
+done
+assert_build_err_jobs "r7_p1_1_l32_concrete_try_bad" "$TMP_DIR/r7_p1_1_l32_concrete_try_bad.sdr" "Cell Int" 1
+
+for mode in concrete generic; do
+    for style in try explicit; do
+        f_lim_bad="$TMP_DIR/r7_p1_1_l33_${mode}_${style}_bad.sdr"
+        f_lim_ok="$TMP_DIR/r7_p1_1_l33_${mode}_${style}_ok.sdr"
+        gen_r7_from_chain "$f_lim_bad" 33 "$mode" "$style" bad
+        gen_r7_from_chain "$f_lim_ok" 33 "$mode" "$style" pure
+        assert_check_err_jobs "r7_p1_1_l33_${mode}_${style}_bad" "$f_lim_bad" "recursion limit" 1
+        assert_check_err_jobs "r7_p1_1_l33_${mode}_${style}_bad" "$f_lim_bad" "recursion limit" 4
+        assert_check_err_jobs "r7_p1_1_l33_${mode}_${style}_ok" "$f_lim_ok" "recursion limit" 1
+        assert_check_err_jobs "r7_p1_1_l33_${mode}_${style}_ok" "$f_lim_ok" "recursion limit" 4
+    done
+done
+
+# 15.2 P1-2: Transparent alias targeting ModeAdt must compensate for implicit mode parameter index
+cat > "$TMP_DIR/r7_p1_2_readonly_field_ok.sdr" << 'EOF'
+def (Send a) => needSend(x: a): Int = 1
+data Store a b { item: Cell a, value: b, marker: () -> Int }
+type Field b = Store Int b
+data Box { slot: Field (() -> Int) }
+def v: Box = Box { slot: Store { item: cell 1, value: () -> 2, marker: () -> 3 } }
+def main(): Void = { let _ = needSend(v.slot.value); () }
+EOF
+assert_check_ok_jobs "r7_p1_2_readonly_field_ok" "$TMP_DIR/r7_p1_2_readonly_field_ok.sdr" 1
+assert_check_ok_jobs "r7_p1_2_readonly_field_ok" "$TMP_DIR/r7_p1_2_readonly_field_ok.sdr" 4
+
+cat > "$TMP_DIR/r7_p1_2_readonly_capture_bad.sdr" << 'EOF'
+def (Send a) => needSend(x: a): Int = 1
+data Store a b { item: Cell a, value: b, marker: () -> Int }
+type Field b = Store Int b
+data Box { slot: Field (() -> Int) }
+def main(): Void = {
+    let c = cell 1;
+    let v: Box = Box { slot: Store { item: cell 1, value: () -> @c, marker: () -> 3 } };
+    let _ = needSend(v.slot.value);
+    ()
+}
+EOF
+assert_check_err_jobs "r7_p1_2_readonly_capture_bad" "$TMP_DIR/r7_p1_2_readonly_capture_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r7_p1_2_readonly_capture_bad" "$TMP_DIR/r7_p1_2_readonly_capture_bad.sdr" "Cell Int" 4
+
+cat > "$TMP_DIR/r7_p1_2_mut_first_bad.sdr" << 'EOF'
+def (Send a) => needSend(x: a): Int = 1
+data Store a b { item: Cell a, value: b, marker: () -> Int }
+type MutFirst a = Store a Int
+data Box { slot: MutFirst (() -> Int) }
+def v: Box = Box { slot: Store { item: cell (() -> 2), value: 1, marker: () -> 3 } }
+def main(): Void = { let _ = needSend(@(v.slot.item)); () }
+EOF
+assert_check_err_jobs "r7_p1_2_mut_first_bad" "$TMP_DIR/r7_p1_2_mut_first_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r7_p1_2_mut_first_bad" "$TMP_DIR/r7_p1_2_mut_first_bad.sdr" "Opaque closure" 4
+
+# 15.3 P1-3: Forward-referenced generic mutable containers must preserve invariant positions regardless of order
+cat > "$TMP_DIR/r7_p1_3_fwd_plain_ok.sdr" << 'EOF'
+data Box { slot: Store (() ->[Send] Int), other: () -> Int }
+data Store a { item: Cell a }
+def main(): Void = {
+    let c = cell 1;
+    let v: Box = Box { slot: Store { item: cell (() -> 2) }, other: () -> @c };
+    let _ = (v.other)();
+    ()
+}
+EOF
+assert_check_ok_jobs "r7_p1_3_fwd_plain_ok" "$TMP_DIR/r7_p1_3_fwd_plain_ok.sdr" 1
+assert_check_ok_jobs "r7_p1_3_fwd_plain_ok" "$TMP_DIR/r7_p1_3_fwd_plain_ok.sdr" 4
+
+cat > "$TMP_DIR/r7_p1_3_fwd_plain_unann_ok.sdr" << 'EOF'
+data Box { slot: Store (() ->[Send] Int), other: () -> Int }
+data Store a { item: Cell a }
+def main(): Void = {
+    let c = cell 1;
+    let v = Box { slot: Store { item: cell (() -> 2) }, other: () -> @c };
+    let _ = (v.other)();
+    ()
+}
+EOF
+assert_check_ok_jobs "r7_p1_3_fwd_plain_unann_ok" "$TMP_DIR/r7_p1_3_fwd_plain_unann_ok.sdr" 1
+assert_check_ok_jobs "r7_p1_3_fwd_plain_unann_ok" "$TMP_DIR/r7_p1_3_fwd_plain_unann_ok.sdr" 4
+
+cat > "$TMP_DIR/r7_p1_3_fwd_plain_write_bad.sdr" << 'EOF'
+data Box { slot: Store (() ->[Send] Int), other: () -> Int }
+data Store a { item: Cell a }
+def main(): Void = {
+    let c = cell 1;
+    let v: Box = Box { slot: Store { item: cell (() -> 2) }, other: () -> @c };
+    v.slot.item <- (() -> @c);
+    ()
+}
+EOF
+assert_check_err_jobs "r7_p1_3_fwd_plain_write_bad" "$TMP_DIR/r7_p1_3_fwd_plain_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r7_p1_3_fwd_plain_write_bad" "$TMP_DIR/r7_p1_3_fwd_plain_write_bad.sdr" "Cell Int" 4
+assert_build_err_jobs "r7_p1_3_fwd_plain_write_bad" "$TMP_DIR/r7_p1_3_fwd_plain_write_bad.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r7_p1_3_fwd_mode_ok.sdr" << 'EOF'
+data Box { slot: Store (() ->[Send] Int), other: () -> Int }
+data Store a { item: Cell a, tag: () -> Int }
+def main(): Void = {
+    let c = cell 1;
+    let v: Box = Box { slot: Store { item: cell (() -> 2), tag: () -> 3 }, other: () -> @c };
+    let _ = (v.other)();
+    ()
+}
+EOF
+assert_check_ok_jobs "r7_p1_3_fwd_mode_ok" "$TMP_DIR/r7_p1_3_fwd_mode_ok.sdr" 1
+assert_check_ok_jobs "r7_p1_3_fwd_mode_ok" "$TMP_DIR/r7_p1_3_fwd_mode_ok.sdr" 4
+
+cat > "$TMP_DIR/r7_p1_3_fwd_mode_write_bad.sdr" << 'EOF'
+data Box { slot: Store (() ->[Send] Int), other: () -> Int }
+data Store a { item: Cell a, tag: () -> Int }
+def main(): Void = {
+    let c = cell 1;
+    let v: Box = Box { slot: Store { item: cell (() -> 2), tag: () -> 3 }, other: () -> @c };
+    v.slot.item <- (() -> @c);
+    ()
+}
+EOF
+assert_check_err_jobs "r7_p1_3_fwd_mode_write_bad" "$TMP_DIR/r7_p1_3_fwd_mode_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r7_p1_3_fwd_mode_write_bad" "$TMP_DIR/r7_p1_3_fwd_mode_write_bad.sdr" "Cell Int" 4
+
+# 15.4 P1-4: Repeated application of the same transparent alias in a product must not be treated as recursive
+cat > "$TMP_DIR/r7_p1_4_pair_alias_ok.sdr" << 'EOF'
+type Slot a = Cell a
+type Pair a = (Slot Int, Slot a)
+data Box { pair: Pair (() ->[Send] Int), other: () -> Int }
+def main(): Void = {
+    let k = cell 1;
+    let v: Box = Box { pair: (cell 1, cell (() -> 2)), other: () -> @k };
+    let _ = (v.other)();
+    ()
+}
+EOF
+assert_check_ok_jobs "r7_p1_4_pair_alias_ok" "$TMP_DIR/r7_p1_4_pair_alias_ok.sdr" 1
+assert_check_ok_jobs "r7_p1_4_pair_alias_ok" "$TMP_DIR/r7_p1_4_pair_alias_ok.sdr" 4
+
+cat > "$TMP_DIR/r7_p1_4_pair_alias_write_bad.sdr" << 'EOF'
+type Slot a = Cell a
+type Pair a = (Slot Int, Slot a)
+data Box { pair: Pair (() ->[Send] Int), other: () -> Int }
+def main(): Void = {
+    let k = cell 1;
+    let v: Box = Box { pair: (cell 1, cell (() -> 2)), other: () -> @k };
+    match (v.pair) { (_, s) -> { s <- (() -> @k); () } }
+}
+EOF
+assert_check_err_jobs "r7_p1_4_pair_alias_write_bad" "$TMP_DIR/r7_p1_4_pair_alias_write_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r7_p1_4_pair_alias_write_bad" "$TMP_DIR/r7_p1_4_pair_alias_write_bad.sdr" "Cell Int" 4
+assert_build_err_jobs "r7_p1_4_pair_alias_write_bad" "$TMP_DIR/r7_p1_4_pair_alias_write_bad.sdr" "Cell Int" 1
+
+# 15.5 P1-5: Nested ADT sealing must be order-independent across all 6 (Deep, Root, Inner) permutations & 4-level chains
+for ord in DRI DIR RDI RID IDR IRD; do
+    f_ok="$TMP_DIR/r7_p1_5_ok_${ord}.sdr"
+    f_bad="$TMP_DIR/r7_p1_5_bad_${ord}.sdr"
+    {
+        for ch in $(printf '%s\n' "$ord" | sed 's/./& /g'); do
+            case "$ch" in
+                D) echo 'data Deep { val: () ->[Send] Int }' ;;
+                I) echo 'data Inner { slot: Cell Deep, keep: () -> Int }' ;;
+                R) echo 'data Root { wrap: Cell Inner, other: () -> Int }' ;;
+            esac
+        done
+        cat << 'EOF'
+def main(): Void = {
+    let k = cell 1;
+    let v: Root = Root { wrap: cell Inner { slot: cell Deep { val: () -> 1 }, keep: () -> 2 }, other: () -> @k };
+    let _ = (v.other)();
+    ()
+}
+EOF
+    } > "$f_ok"
+    {
+        for ch in $(printf '%s\n' "$ord" | sed 's/./& /g'); do
+            case "$ch" in
+                D) echo 'data Deep { val: () ->[Send] Int }' ;;
+                I) echo 'data Inner { slot: Cell Deep, keep: () -> Int }' ;;
+                R) echo 'data Root { wrap: Cell Inner, other: () -> Int }' ;;
+            esac
+        done
+        cat << 'EOF'
+def main(): Void = {
+    let k = cell 1;
+    let v: Root = Root { wrap: cell Inner { slot: cell Deep { val: () -> 1 }, keep: () -> 2 }, other: () -> @k };
+    (@(v.wrap)).slot <- Deep { val: () -> @k };
+    ()
+}
+EOF
+    } > "$f_bad"
+    assert_check_ok_jobs "r7_p1_5_ok_${ord}" "$f_ok" 1
+    assert_check_ok_jobs "r7_p1_5_ok_${ord}" "$f_ok" 4
+    assert_check_err_jobs "r7_p1_5_bad_${ord}" "$f_bad" "Cell Int" 1
+    assert_check_err_jobs "r7_p1_5_bad_${ord}" "$f_bad" "Cell Int" 4
+done
+
+cat > "$TMP_DIR/r7_p1_5_4lvl_ok.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod (Cell a)
+data Root { wrap: Cell Box, other: () -> Int }
+data Box { x: Inner }
+data Inner { slot: Cell Deep, keep: () ->[Send] Int }
+data Deep { val: () ->[Pod] Int }
+def main(): Void = {
+    let k = cell 1;
+    let v: Root = Root { wrap: cell Box { x: Inner { slot: cell Deep { val: () -> 1 }, keep: () -> 2 } }, other: () -> @k };
+    let _ = (v.other)();
+    ()
+}
+EOF
+assert_check_ok_jobs "r7_p1_5_4lvl_ok" "$TMP_DIR/r7_p1_5_4lvl_ok.sdr" 1
+assert_check_ok_jobs "r7_p1_5_4lvl_ok" "$TMP_DIR/r7_p1_5_4lvl_ok.sdr" 4
+
+cat > "$TMP_DIR/r7_p1_5_4lvl_pod_bad.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod (Cell a)
+data Root { wrap: Cell Box, other: () -> Int }
+data Box { x: Inner }
+data Inner { slot: Cell Deep, keep: () ->[Send] Int }
+data Deep { val: () ->[Pod] Int }
+def main(): Void = {
+    let k = cell 1;
+    let v: Root = Root { wrap: cell Box { x: Inner { slot: cell Deep { val: () -> 1 }, keep: () -> 2 } }, other: () -> @k };
+    (@(v.wrap)).x.slot <- Deep { val: () -> @k };
+    ()
+}
+EOF
+assert_check_err_jobs "r7_p1_5_4lvl_pod_bad" "$TMP_DIR/r7_p1_5_4lvl_pod_bad.sdr" "Pod" 1
+assert_check_err_jobs "r7_p1_5_4lvl_pod_bad" "$TMP_DIR/r7_p1_5_4lvl_pod_bad.sdr" "Pod" 4
+
+cat > "$TMP_DIR/r7_p1_5_4lvl_send_bad.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod (Cell a)
+data Root { wrap: Cell Box, other: () -> Int }
+data Box { x: Inner }
+data Inner { slot: Cell Deep, keep: () ->[Send] Int }
+data Deep { val: () ->[Pod] Int }
+def main(): Void = {
+    let k = cell 1;
+    let v: Root = Root { wrap: cell Box { x: Inner { slot: cell Deep { val: () -> 1 }, keep: () -> 2 } }, other: () -> @k };
+    v.wrap <- Box { x: Inner { slot: cell Deep { val: () -> 1 }, keep: () -> @k } };
+    ()
+}
+EOF
+assert_check_err_jobs "r7_p1_5_4lvl_send_bad" "$TMP_DIR/r7_p1_5_4lvl_send_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r7_p1_5_4lvl_send_bad" "$TMP_DIR/r7_p1_5_4lvl_send_bad.sdr" "Cell Int" 4
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6 & R7 regressions)"

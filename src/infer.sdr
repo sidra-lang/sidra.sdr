@@ -85,7 +85,7 @@ use infer.unify.{
     freshVar, freshModeVar, typeErr, typeErrHint, typeErrNotes, normalizeDiagTypeVars, pitfallNameHint, applyExplicitSubstList, isRigVarName,
     zonkType, zonkTypeReadOnly, zonkTypeList, zonkTypeListReadOnly, zonkConstraintsExcept, zonkScheme, zonkSchemeTrackRig, zonkSchemeBodyReadOnly, zonkForm, zonkFormTrackRig,
     unifyTypes, unifyTypesWithOrigin, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandTypeWithModeCollectCaps, expandFieldTypeWithModeCollectCaps, expandType, expandScheme,
-    collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, expandPolySchemeWithRetCaps, modeVarNameOpt, isTypeArgMutablePos, collectMutableContainerModeVars, collectAdtModeFieldCaps, collectTypeModeAdtFieldCaps, sealMutableModesInScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint,
+    collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, expandPolySchemeWithRetCaps, modeVarNameOpt, isTypeArgMutableBoundary, rawVarReachesMutableInType, collectMutableContainerModeVars, collectAdtModeFieldCaps, collectTypeModeAdtFieldCaps, sealMutableModesInScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint,
     inferTypeKind, checkTypeKindStar, checkConstraintsKinds, checkSchemeKinds, checkSchemeKindsWithMap, initInferCtx, initInferCtxFor, buildPreludeBaseMapFor, returnPatErr,
     unrollTyComp, peelTransparentNewtypeStep,
     ctxGetAlias, ctxGetExplicitFnSig, ctxGetAdt, ctxContainsAdt, ctxAdtCount, ctxAdtNameAt, ctxGetCtorAdt, ctxContainsCtor, ctxIsModeAdt, ctxIsUnresolvedGlobal, ctxIsActiveUnannPlaceholderVar,
@@ -7653,7 +7653,7 @@ def sealInvNestedModeAdtInType(ctx: InferCtx, modeParam: String, ty: Type, inMut
                     let argMut =
                         if (inMut) true
                         else match headNameOpt {
-                            Some(nm) -> isTypeArgMutablePos(ctx, nm, curIdx),
+                            Some(nm) -> isTypeArgMutableBoundary(ctx, nm, curIdx),
                             None -> false,
                         };
                     sealInvNestedModeAdtInType(ctx, modeParam, a, argMut, changed)
@@ -7666,12 +7666,14 @@ def sealInvNestedModeAdtInType(ctx: InferCtx, modeParam: String, ty: Type, inMut
     _ -> ty,
 }
 
-def sealInvNestedModeAdtFields(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def): Void =
+def sealInvNestedModeAdtFields(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def): Void = {
+    let pendingAdtsRev: Cell (List (String, AdtInfo, List (String, Scheme))) = cell Nil;
     forEach(rawDefs, (d: Def) -> match d.item {
         ItAlg(_, _) if (ctxIsModeAdt(ctx, d.ident)) -> match ctxGetAdt(ctx, d.ident) {
             Some(ainfo) -> {
                 let modeParam = match ainfo.typeParams { Cons(p0, _) -> p0, Nil -> ".$m_adt" };
                 let anyChanged = cell false;
+                let ctorUpdatesRev: Cell (List (String, Scheme)) = cell Nil;
                 let newVariants = listMap(ainfo.variants, (vi: VariantInfo) -> {
                     let vChanged = cell false;
                     let newFtys = listMap(vi.fieldTypes, ft -> sealInvNestedModeAdtInType(ctx, modeParam, ft, false, vChanged));
@@ -7688,7 +7690,7 @@ def sealInvNestedModeAdtFields(ctx: InferCtx, baseMap: Map String Scheme, rawDef
                             ScmPolyConstrained(vs, cs, _) -> ScmPolyConstrained(vs, cs, newCtorBody),
                             ScmSlot -> ScmSlot,
                         };
-                        mapInsert(baseMap, vi.vname, newCtorScm);
+                        ctorUpdatesRev <- Cons((vi.vname, newCtorScm), @ctorUpdatesRev);
                         VariantInfo {
                             vname: vi.vname,
                             tag: vi.tag,
@@ -7699,19 +7701,59 @@ def sealInvNestedModeAdtFields(ctx: InferCtx, baseMap: Map String Scheme, rawDef
                     }
                 });
                 if (@anyChanged) {
-                    mapInsert(ctx.mutAdtReg, d.ident, AdtInfo {
+                    let newInfo = AdtInfo {
                         adtName: ainfo.adtName,
                         typeParams: ainfo.typeParams,
                         variants: newVariants,
                         isCStruct: ainfo.isCStruct,
                         isOpaque: ainfo.isOpaque,
-                    })
+                    };
+                    pendingAdtsRev <- Cons((d.ident, newInfo, listRev(@ctorUpdatesRev)), @pendingAdtsRev)
                 }
             },
             None -> (),
         },
         _ -> (),
+    });
+    forEach(listRev(@pendingAdtsRev), entry -> {
+        let (adtNm, newInfo, ctorUpdates) = entry;
+        mapInsert(ctx.mutAdtReg, adtNm, newInfo);
+        forEach(ctorUpdates, pair -> {
+            let (vnm, cscm) = pair;
+            mapInsert(baseMap, vnm, cscm)
+        })
     })
+}
+
+def precomputeRawAdtMutParams(ctx: InferCtx, rawDefs: List Def): Void = {
+    let changed = cell true;
+    while (@changed) {
+        changed <- false;
+        forEach(rawDefs, (d: Def) -> match d.item {
+            ItAlg(userTparams, variants) -> {
+                let offset = if (mapContains(ctx.mutModeAdtSet, d.ident)) 1 else 0;
+                let idx = cell 0;
+                forEach(userTparams, pname -> {
+                    let expIdx = @idx + offset;
+                    idx <- @idx + 1;
+                    let key = d.ident + "#" + intToStr(expIdx);
+                    if (!mapContains(ctx.mutRawAdtMutParams, key)) {
+                        let reaches = any(variants, (vd: VariantDef) -> match vd.vbody {
+                            VarUnit -> false,
+                            VarTuple(fs) -> any(fs, (fd: FieldDecl) -> rawVarReachesMutableInType(ctx, pname, fd.fty)),
+                            VarStruct(fs) -> any(fs, (fd: FieldDecl) -> rawVarReachesMutableInType(ctx, pname, fd.fty)),
+                        });
+                        if (reaches) {
+                            mapInsert(ctx.mutRawAdtMutParams, key, true);
+                            changed <- true
+                        }
+                    }
+                })
+            },
+            _ -> (),
+        })
+    }
+}
 
 def rawTypeNeedsMode(ctx: InferCtx, ty: Type, visiting: List String): Bool = match ty {
     TyVoid -> false,
@@ -10246,6 +10288,7 @@ def inferPass2Adts(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def)
 
     // Compute which ADTs directly or transitively store function closures (`modeAdtSet`)
     computeModeAdts(ctx, rawDefs);
+    precomputeRawAdtMutParams(ctx, rawDefs);
 
     // Pass 2: Process ADT declarations (pre-seed kinds for recursive/mutually recursive ADTs)
     let adtParamKindMaps: Map String (List (String, Kind)) = mapNew();
