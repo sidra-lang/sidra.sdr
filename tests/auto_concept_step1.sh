@@ -3336,4 +3336,213 @@ EOF
     assert_check_err_jobs "r8_p1_4_tarjan_${ord}" "$f_scc" "Opaque closure" 4
 done
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7 & R8 regressions)"
+# ============================================================================
+# 17. Astra R9 regression suite (HKT key unrolling & lossless truncation guard,
+#     no double-substitution capture in alias desugaring, erased alias argument
+#     well-formedness validation, & O(V+E) reachability on large cyclic SCCs)
+# ============================================================================
+
+# 17.1 HKT partial-application cache key must never collide (wide arity & >64 nesting)
+cat > "$TMP_DIR/r9_deep8before0.sdr" << 'EOF'
+data H f a { item: f a }
+data Store f p0 p1 p2 p3 p4 p5 p6 p7 a { val: f a }
+def need(x: () ->[Send] Int): Int = x()
+def ro: H (Store Option Int Int Int Int Int Int Int Int) (() -> Int) = H { item: Store { val: Some(() -> 1) } }
+def v: H (Store Cell Int Int Int Int Int Int Int Int) (() -> Int) = H { item: Store { val: cell (() -> 2) } }
+def main(): Void = {
+    let c = cell 1;
+    v.item.val <- (() -> @c);
+    let _ = need(@(v.item.val));
+    ()
+}
+EOF
+assert_check_err_jobs "r9_deep8before0" "$TMP_DIR/r9_deep8before0.sdr" "Opaque closure" 1
+assert_check_err_jobs "r9_deep8before0" "$TMP_DIR/r9_deep8before0.sdr" "Opaque closure" 4
+assert_build_err_jobs "r9_deep8before0" "$TMP_DIR/r9_deep8before0.sdr" "Opaque closure" 1
+
+cat > "$TMP_DIR/r9_deep8before1.sdr" << 'EOF'
+data H f a { item: f a }
+data Store f p0 p1 p2 p3 p4 p5 p6 p7 a { val: f a }
+def need(x: () ->[Send] Int): Int = x()
+def ro: H (Store Option Int Int Int Int Int Int Int Int) (() -> Int) = H { item: Store { val: Some(() -> 1) } }
+def v: H (Store Cell Int Int Int Int Int Int Int Int) (() ->[Send] Int) = H { item: Store { val: cell (() -> 2) } }
+def main(): Void = {
+    let c = cell 1;
+    v.item.val <- (() -> @c);
+    let _ = need(@(v.item.val));
+    ()
+}
+EOF
+assert_check_err_jobs "r9_deep8before1" "$TMP_DIR/r9_deep8before1.sdr" "Cell Int" 1
+assert_check_err_jobs "r9_deep8before1" "$TMP_DIR/r9_deep8before1.sdr" "Cell Int" 4
+assert_build_err_jobs "r9_deep8before1" "$TMP_DIR/r9_deep8before1.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r9_deep8before_ro_ok.sdr" << 'EOF'
+data H f a { item: f a }
+data Store f p0 p1 p2 p3 p4 p5 p6 p7 a { val: f a }
+def need(x: () ->[Send] Int): Int = x()
+def ro: H (Store Option Int Int Int Int Int Int Int Int) (() -> Int) = H { item: Store { val: Some(() -> 1) } }
+def main(): Void = match (ro.item.val) { Some(g) -> { let _ = need(g); () }, None -> () }
+EOF
+assert_check_ok_jobs "r9_deep8before_ro_ok" "$TMP_DIR/r9_deep8before_ro_ok.sdr" 1
+assert_check_ok_jobs "r9_deep8before_ro_ok" "$TMP_DIR/r9_deep8before_ro_ok.sdr" 4
+
+python3 - "$TMP_DIR/r9_deep68_trunc.sdr" << 'PYEOF'
+import sys
+t_opt, t_cell = "Option", "Cell"
+v_opt, v_cell = "Some(() -> 1)", "cell (() -> 2)"
+for _ in range(68):
+    t_opt = f"H ({t_opt})"
+    t_cell = f"H ({t_cell})"
+    v_opt = f"H {{ item: {v_opt} }}"
+    v_cell = f"H {{ item: {v_cell} }}"
+acc = "v" + ".item" * 69
+with open(sys.argv[1], "w") as f:
+    f.write(f"""data H f a {{ item: f a }}
+def need(x: () ->[Send] Int): Int = x()
+def ro: H ({t_opt}) (() -> Int) = H {{ item: {v_opt} }}
+def v: H ({t_cell}) (() -> Int) = H {{ item: {v_cell} }}
+def main(): Void = {{
+    let c = cell 1;
+    {acc} <- (() -> @c);
+    let _ = need(@({acc}));
+    ()
+}}
+""")
+PYEOF
+assert_check_err_jobs "r9_deep68_trunc" "$TMP_DIR/r9_deep68_trunc.sdr" "Opaque closure" 1
+assert_check_err_jobs "r9_deep68_trunc" "$TMP_DIR/r9_deep68_trunc.sdr" "Opaque closure" 4
+
+# 17.2 No double-substitution variable capture when alias head resolves from env
+cat > "$TMP_DIR/r9_shadow0.sdr" << 'EOF'
+type Apply f g a = f a
+data H g { item: Apply g Option Int, other: g Int }
+def v: H Cell = H { item: Some(1), other: cell 2 }
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r9_shadow0" "$TMP_DIR/r9_shadow0.sdr" "Cell" 1
+assert_check_err_jobs "r9_shadow0" "$TMP_DIR/r9_shadow0.sdr" "Cell" 4
+
+cat > "$TMP_DIR/r9_shadow1.sdr" << 'EOF'
+type Apply f g a = f a
+data H g { item: Apply g Option Int, other: g Int }
+def v: H Cell = H { item: cell 1, other: cell 2 }
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r9_shadow1" "$TMP_DIR/r9_shadow1.sdr" 1
+assert_check_ok_jobs "r9_shadow1" "$TMP_DIR/r9_shadow1.sdr" 4
+
+cat > "$TMP_DIR/r9_capture0.sdr" << 'EOF'
+type Apply f a = f a
+data H a { item: Apply a Int }
+def v: H Option = H { item: Some(3) }
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r9_capture0" "$TMP_DIR/r9_capture0.sdr" 1
+assert_check_ok_jobs "r9_capture0" "$TMP_DIR/r9_capture0.sdr" 4
+
+cat > "$TMP_DIR/r9_shadow_mut_bad.sdr" << 'EOF'
+type Apply f g a = f a
+data H g { item: Apply g Option (() -> Int), other: g Int }
+def need(x: () ->[Send] Int): Int = x()
+def v: H Cell = H { item: cell (() -> 1), other: cell 2 }
+def main(): Void = { let c = cell 1; v.item <- (() -> @c); let _ = need(@(v.item)); () }
+EOF
+assert_check_err_jobs "r9_shadow_mut_bad" "$TMP_DIR/r9_shadow_mut_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r9_shadow_mut_bad" "$TMP_DIR/r9_shadow_mut_bad.sdr" "Opaque closure" 4
+
+# 17.3 Erased transparent alias arguments must still validate arrow caps, freestanding types, and Simd
+cat > "$TMP_DIR/r9_erase0.sdr" << 'EOF'
+type Erase a = Int
+def v: Erase (() ->[Missing] Int) = 1
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r9_erase0" "$TMP_DIR/r9_erase0.sdr" "Unknown auto concept" 1
+assert_check_err_jobs "r9_erase0" "$TMP_DIR/r9_erase0.sdr" "Unknown auto concept" 4
+
+cat > "$TMP_DIR/r9_erase1.sdr" << 'EOF'
+type Erase a = Int
+def v: Erase (() ->[Eq] Int) = 1
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r9_erase1" "$TMP_DIR/r9_erase1.sdr" "is not an auto concept" 1
+assert_check_err_jobs "r9_erase1" "$TMP_DIR/r9_erase1.sdr" "is not an auto concept" 4
+
+cat > "$TMP_DIR/r9_erase3.sdr" << 'EOF'
+type Erase a = Int
+def v: Erase (UInt16) = 1
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r9_erase3" "$TMP_DIR/r9_erase3.sdr" "only available in" 1
+assert_check_err_jobs "r9_erase3" "$TMP_DIR/r9_erase3.sdr" "only available in" 4
+
+cat > "$TMP_DIR/r9_erase4.sdr" << 'EOF'
+type Erase a = Int
+def v: Erase (Simd Int Int) = 1
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r9_erase4" "$TMP_DIR/r9_erase4.sdr" "Invalid SIMD" 1
+assert_check_err_jobs "r9_erase4" "$TMP_DIR/r9_erase4.sdr" "Invalid SIMD" 4
+
+cat > "$TMP_DIR/r9_erase6.sdr" << 'EOF'
+type Erase a = Int
+def v: Erase (() ->[Send] Int) = 1
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r9_erase6" "$TMP_DIR/r9_erase6.sdr" 1
+assert_check_ok_jobs "r9_erase6" "$TMP_DIR/r9_erase6.sdr" 4
+
+# 17.4 Large mutually-recursive binary-branching SCCs must check in O(V+E) linear time + mixed SCC soundness
+python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
+import os, subprocess, sys, time
+sidra_bin, tmp_dir = sys.argv[1], sys.argv[2]
+for label, n, mode in (("cyc22_plain", 22, "plain"), ("cyc64_plain", 64, "plain"), ("cyc22_mut", 22, "mut"), ("cyc22_hkt", 22, "hkt")):
+    lines = []
+    if mode == "hkt":
+        lines.append(f"data Row0 f a {{ back: Option (Row{n} f a), value: f a }}")
+        for i in range(1, n + 1):
+            lines.append(f"data Row{i} f a {{ x0: Row{i-1} f a, x1: Row{i-1} f a }}")
+        lines.append(f"data End {{ row: Row{n} Option Int }}")
+    elif mode == "mut":
+        lines.append(f"data Row0 a {{ back: Option (Row{n} a), c: Cell a }}")
+        for i in range(1, n + 1):
+            lines.append(f"data Row{i} a {{ x0: Row{i-1} a, x1: Row{i-1} a }}")
+        lines.append(f"data End {{ row: Row{n} (() ->[Send] Int), other: () -> Int }}")
+    else:
+        lines.append(f"data Row0 a {{ back: Option (Row{n} a), value: a }}")
+        for i in range(1, n + 1):
+            lines.append(f"data Row{i} a {{ x0: Row{i-1} a, x1: Row{i-1} a }}")
+        lines.append(f"data End {{ row: Row{n} Int }}")
+    lines.append("def main(): Void = ()")
+    src = os.path.join(tmp_dir, f"r9_{label}.sdr")
+    with open(src, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    env = os.environ.copy()
+    env["SIDRA_JOBS"] = "1"
+    t0 = time.perf_counter()
+    r = subprocess.run([sidra_bin, "check", "--no-project", "--no-cache", src], capture_output=True, text=True, env=env)
+    dt = time.perf_counter() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [r9_{label}]: rc={r.returncode} out={r.stdout}{r.stderr}\n")
+        sys.exit(1)
+    if dt >= 0.5:
+        sys.stderr.write(f"FAIL [r9_{label}]: cyclic SCC blowup ({dt:.3f}s >= 0.5s)\n")
+        sys.exit(1)
+PYEOF
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/r9_mixed_3scc_bad.sdr" << 'EOF'
+data C a { a1: Option (A a) }
+data B a { c1: Option (C a) }
+data A a { b1: Option (B a), slot: Cell a }
+def need(x: () ->[Send] Int): Int = x()
+def vc: C (() -> Int) = C { a1: Some(A { b1: None, slot: cell (() -> 1) }) }
+def main(): Void = match (vc.a1) {
+    Some(a) -> { let k = cell 1; a.slot <- (() -> @k); let _ = need(@(a.slot)); () },
+    None -> (),
+}
+EOF
+assert_check_err_jobs "r9_mixed_3scc_bad" "$TMP_DIR/r9_mixed_3scc_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r9_mixed_3scc_bad" "$TMP_DIR/r9_mixed_3scc_bad.sdr" "Opaque closure" 4
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8 & R9 regressions)"

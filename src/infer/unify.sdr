@@ -2927,7 +2927,12 @@ def desugarTypeAliasesRec(
         match ctxGetAlias(ctx, name) {
             None ->
                 if (name == "Int64") Ok(TyCon("$builtin.Int"))
-                else Ok(ty),
+                else if ((name == "UInt16" || name == "CArray") && !ctxIsFreestanding(ctx) && !ctxContainsAdt(ctx, name)) {
+                    match spOpt {
+                        Some(sp) -> Err(typeErr(sp, "Type '" + name + "' is only available in '--freestanding' mode")),
+                        None -> Ok(ty),
+                    }
+                } else Ok(ty),
             Some((params, target)) ->
                 if (listLen(params) != 0) {
                     match spOpt {
@@ -2947,7 +2952,13 @@ def desugarTypeAliasesRec(
     TyTuple(es) -> Ok(TyTuple(tryMap(es, e -> desugarTypeAliasesRec(ctx, e, env, aliasStack, spOpt))?)),
     TyArr(m, ps, r) -> {
         let dm = match extractArrowCapConceptNames(m) {
-            Some(_) -> m,
+            Some(cnames) -> {
+                match spOpt {
+                    Some(sp) -> tryForEach(cnames, cn -> validateArrowCapConcept(ctx, cn, sp))?,
+                    None -> (),
+                };
+                m
+            },
             None -> desugarTypeAliasesRec(ctx, m, env, aliasStack, spOpt)?,
         };
         let dps = tryMap(ps, p -> desugarTypeAliasesRec(ctx, p, env, aliasStack, spOpt))?;
@@ -2957,15 +2968,15 @@ def desugarTypeAliasesRec(
     TyComp(_, _) -> {
         let (rawHead, rawArgs) = unrollTyCompHeadArgs(ty, Nil);
         let normArgs = tryMap(rawArgs, a -> desugarTypeAliasesRec(ctx, a, env, aliasStack, spOpt))?;
-        let (effHead, effArgs) = match rawHead {
+        let (effHead, effArgs, headFromEnv) = match rawHead {
             TyVar(v) -> match mapGet(env, v) {
                 Some(boundHead) -> {
                     let (bh, bArgs) = unrollTyCompHeadArgs(boundHead, Nil);
-                    (bh, listAppend(bArgs, normArgs))
+                    (bh, listAppend(bArgs, normArgs), true)
                 },
-                None -> (rawHead, normArgs),
+                None -> (rawHead, normArgs, false),
             },
-            _ -> (rawHead, normArgs),
+            _ -> (rawHead, normArgs, false),
         };
         match effHead {
             TyCon(name) -> {
@@ -2997,13 +3008,41 @@ def desugarTypeAliasesRec(
                         },
                     None ->
                         if (name == "Int64") Ok(composeTypes(Cons(TyCon("$builtin.Int"), effArgs)))
-                        else Ok(composeTypes(Cons(effHead, effArgs))),
+                        else if (name == "Simd") {
+                            let comp = composeTypes(Cons(TyCon("Simd"), effArgs));
+                            match spOpt {
+                                Some(sp) ->
+                                    if (listLen(effArgs) != 2) {
+                                        Err(typeErr(sp, "Type 'Simd' expects 2 type arguments (lane marker and element type)"))
+                                    } else {
+                                        validateSimdAppIfConcrete(unsealBuiltinInt(comp), sp)?;
+                                        Ok(comp)
+                                    },
+                                None -> Ok(comp),
+                            }
+                        } else if (name == "CArray" && !ctxContainsAdt(ctx, "CArray")) {
+                            let comp = composeTypes(Cons(TyCon("CArray"), effArgs));
+                            match spOpt {
+                                Some(sp) ->
+                                    if (!ctxIsFreestanding(ctx)) {
+                                        Err(typeErr(sp, "Type 'CArray' is only available in '--freestanding' mode"))
+                                    } else if (listLen(effArgs) != 2) {
+                                        Err(typeErr(sp, "Type 'CArray' expects 2 type arguments (length marker N<k> and element type)"))
+                                    } else {
+                                        validateCArrayAppIfConcrete(ctx, unsealBuiltinInt(comp), sp)?;
+                                        Ok(comp)
+                                    },
+                                None -> Ok(comp),
+                            }
+                        } else Ok(composeTypes(Cons(effHead, effArgs))),
                 }
             },
-            _ -> {
-                let dh = desugarTypeAliasesRec(ctx, effHead, env, aliasStack, spOpt)?;
-                Ok(composeTypes(Cons(dh, effArgs)))
-            },
+            _ ->
+                if (headFromEnv) Ok(composeTypes(Cons(effHead, effArgs)))
+                else {
+                    let dh = desugarTypeAliasesRec(ctx, effHead, env, aliasStack, spOpt)?;
+                    Ok(composeTypes(Cons(dh, effArgs)))
+                },
         }
     },
 }
@@ -3039,14 +3078,9 @@ def listNthTypeOpt(xs: List Type, idx: Int): Option Type = match xs {
     Cons(h, t) -> if (idx == 0) Some(h) else listNthTypeOpt(t, idx - 1),
 }
 
-def stackFindDepth(stack: List (String, Int), key: String): Option Int = match stack {
-    Nil -> None,
-    Cons((k, d), rest) -> if (k == key) Some(d) else stackFindDepth(rest, key),
-}
-
-def stackCountAdtPrefix(stack: List (String, Int), prefix: String): Int = match stack {
+def stackCountAdtPrefix(stack: List String, prefix: String): Int = match stack {
     Nil -> 0,
-    Cons((k, _), rest) ->
+    Cons(k, rest) ->
         (if (strStartsWith(k, prefix)) 1 else 0) + stackCountAdtPrefix(rest, prefix),
 }
 
@@ -3054,15 +3088,14 @@ def varIsHktInTypeRec(
     ctx: InferCtx,
     vname: String,
     ty: Type,
-    stack: List (String, Int),
-    curDepth: Int,
-    minBackDepth: Cell Int
+    visited: Map String Bool,
+    visitedKeysRev: Cell (List String)
 ): Bool = match ty {
-    TyTuple(es) -> any(es, e -> varIsHktInTypeRec(ctx, vname, e, stack, curDepth, minBackDepth)),
+    TyTuple(es) -> any(es, e -> varIsHktInTypeRec(ctx, vname, e, visited, visitedKeysRev)),
     TyArr(m, ps, r) ->
-        varIsHktInTypeRec(ctx, vname, m, stack, curDepth, minBackDepth)
-        || any(ps, p -> varIsHktInTypeRec(ctx, vname, p, stack, curDepth, minBackDepth))
-        || varIsHktInTypeRec(ctx, vname, r, stack, curDepth, minBackDepth),
+        varIsHktInTypeRec(ctx, vname, m, visited, visitedKeysRev)
+        || any(ps, p -> varIsHktInTypeRec(ctx, vname, p, visited, visitedKeysRev))
+        || varIsHktInTypeRec(ctx, vname, r, visited, visitedKeysRev),
     TyComp(_, _) -> {
         let (head, args) = unrollTyCompHeadArgs(ty, Nil);
         if (varOccursInType(vname, head)) true
@@ -3081,16 +3114,16 @@ def varIsHktInTypeRec(
                     let curIdx = @idx;
                     idx <- curIdx + 1;
                     if (!@hit && varOccursInType(vname, ta)) {
-                        if (adtParamIsHktRec(ctx, nm, curIdx + offset, stack, curDepth, minBackDepth)) {
+                        if (adtParamIsHktRec(ctx, nm, curIdx + offset, visited, visitedKeysRev)) {
                             hit <- true
-                        } else if (varIsHktInTypeRec(ctx, vname, ta, stack, curDepth, minBackDepth)) {
+                        } else if (varIsHktInTypeRec(ctx, vname, ta, visited, visitedKeysRev)) {
                             hit <- true
                         }
                     }
                 });
                 @hit
             },
-            _ -> any(args, a -> varIsHktInTypeRec(ctx, vname, a, stack, curDepth, minBackDepth)),
+            _ -> any(args, a -> varIsHktInTypeRec(ctx, vname, a, visited, visitedKeysRev)),
         }
     },
     _ -> false,
@@ -3100,48 +3133,48 @@ def adtParamIsHktRec(
     ctx: InferCtx,
     adtName: String,
     paramIdx: Int,
-    stack: List (String, Int),
-    curDepth: Int,
-    minBackDepth: Cell Int
+    visited: Map String Bool,
+    visitedKeysRev: Cell (List String)
 ): Bool = {
     let key = adtName + "#" + intToStr(paramIdx);
     match mapGet(@ctx.mutAdtHktMemo, key) {
         Some(cached) -> cached,
-        None -> match stackFindDepth(stack, key) {
-            Some(d) -> {
-                if (d < @minBackDepth) { minBackDepth <- d };
-                false
-            },
-            None -> match getAdtMutInfo(ctx, adtName) {
+        None ->
+            if (mapContains(visited, key)) false
+            else match getAdtMutInfo(ctx, adtName) {
                 None -> false,
                 Some((tparams, fieldTypes)) -> match listNthStrOpt(tparams, paramIdx) {
                     None -> false,
                     Some(pname) -> {
-                        let nextStack = Cons((key, curDepth), stack);
-                        let localMinBack = cell 999999999;
+                        mapInsert(visited, key, true);
+                        visitedKeysRev <- Cons(key, @visitedKeysRev);
                         let res = any(fieldTypes, ft ->
-                            varIsHktInTypeRec(ctx, pname, ft, nextStack, curDepth + 1, localMinBack)
+                            varIsHktInTypeRec(ctx, pname, ft, visited, visitedKeysRev)
                         );
                         if (res) {
                             mapInsert(@ctx.mutAdtHktMemo, key, true);
                             true
-                        } else if (@localMinBack >= curDepth) {
-                            mapInsert(@ctx.mutAdtHktMemo, key, false);
-                            false
-                        } else {
-                            if (@localMinBack < @minBackDepth) { minBackDepth <- @localMinBack };
-                            false
-                        }
+                        } else false
                     },
                 },
             },
-        },
     }
 }
 
 def adtParamIsHkt(ctx: InferCtx, adtName: String, paramIdx: Int): Bool = {
-    let mb = cell 999999999;
-    adtParamIsHktRec(ctx, adtName, paramIdx, Nil, 0, mb)
+    let key = adtName + "#" + intToStr(paramIdx);
+    match mapGet(@ctx.mutAdtHktMemo, key) {
+        Some(cached) -> cached,
+        None -> {
+            let visited: Map String Bool = mapNew();
+            let visitedKeysRev: Cell (List String) = cell Nil;
+            let res = adtParamIsHktRec(ctx, adtName, paramIdx, visited, visitedKeysRev);
+            if (!res) {
+                forEach(@visitedKeysRev, k -> mapInsert(@ctx.mutAdtHktMemo, k, false))
+            };
+            res
+        },
+    }
 }
 
 def applyHktEnvAndScrub(ty: Type, hktEnv: Map String Type): Type = match ty {
@@ -3161,16 +3194,23 @@ def applyHktEnvAndScrub(ty: Type, hktEnv: Map String Type): Type = match ty {
     _ -> ty,
 }
 
-def canonicalHktTypeKeyRec(ty: Type, depth: Int): String =
-    if (depth > 8) "..."
-    else match ty {
+def canonicalHktTypeKeyRec(ty: Type, depth: Int, truncated: Cell Bool): String =
+    if (depth > 64) {
+        truncated <- true;
+        "..."
+    } else match ty {
         TyCon(nm) -> nm,
         TyVar(_) -> "?",
         TyFresh(_) -> "?",
         TyVoid -> "_",
         TyArr(_, _, _) -> "->",
         TyTuple(es) -> "(" + intToStr(listLen(es)) + ")",
-        TyComp(b, a) -> "(" + canonicalHktTypeKeyRec(b, depth + 1) + " " + canonicalHktTypeKeyRec(a, depth + 1) + ")",
+        TyComp(_, _) -> {
+            let (head, args) = unrollTyCompHeadArgs(ty, Nil);
+            let hk = canonicalHktTypeKeyRec(head, depth + 1, truncated);
+            let aks = listMap(args, a -> canonicalHktTypeKeyRec(a, depth + 1, truncated));
+            hk + "(" + strJoin(aks, ",") + ")"
+        },
     }
 
 def varReachesMutableInTypeRec(
@@ -3180,9 +3220,10 @@ def varReachesMutableInTypeRec(
     inMut: Bool,
     hktEnv: Map String Type,
     treatUnknownHktAsMut: Bool,
-    adtStack: List (String, Int),
-    curDepth: Int,
-    minBackDepth: Cell Int
+    adtStack: List String,
+    visited: Map String Bool,
+    visitedKeysRev: Cell (List String),
+    hadApprox: Cell Bool
 ): Bool =
     if (inMut) varOccursInType(vname, ty)
     else match ty {
@@ -3214,11 +3255,11 @@ def varReachesMutableInTypeRec(
                             idx <- curIdx + 1;
                             if (!@hit && varOccursInType(vname, ta)) {
                                 if (adtParamReachesMutableRec(
-                                    ctx, name, args, curIdx + offset, hktEnv, treatUnknownHktAsMut, adtStack, curDepth, minBackDepth
+                                    ctx, name, args, curIdx + offset, hktEnv, treatUnknownHktAsMut, adtStack, visited, visitedKeysRev, hadApprox
                                 )) {
                                     hit <- true
                                 } else if (varReachesMutableInTypeRec(
-                                    ctx, vname, ta, false, hktEnv, treatUnknownHktAsMut, adtStack, curDepth, minBackDepth
+                                    ctx, vname, ta, false, hktEnv, treatUnknownHktAsMut, adtStack, visited, visitedKeysRev, hadApprox
                                 )) {
                                     hit <- true
                                 }
@@ -3228,23 +3269,23 @@ def varReachesMutableInTypeRec(
                     },
                 TyVar(_) ->
                     if (treatUnknownHktAsMut && any(args, a -> varOccursInType(vname, a))) true
-                    else varReachesMutableInTypeRec(ctx, vname, head, false, hktEnv, treatUnknownHktAsMut, adtStack, curDepth, minBackDepth)
-                        || any(args, a -> varReachesMutableInTypeRec(ctx, vname, a, false, hktEnv, treatUnknownHktAsMut, adtStack, curDepth, minBackDepth)),
+                    else varReachesMutableInTypeRec(ctx, vname, head, false, hktEnv, treatUnknownHktAsMut, adtStack, visited, visitedKeysRev, hadApprox)
+                        || any(args, a -> varReachesMutableInTypeRec(ctx, vname, a, false, hktEnv, treatUnknownHktAsMut, adtStack, visited, visitedKeysRev, hadApprox)),
                 TyFresh(_) ->
                     if (treatUnknownHktAsMut && any(args, a -> varOccursInType(vname, a))) true
-                    else varReachesMutableInTypeRec(ctx, vname, head, false, hktEnv, treatUnknownHktAsMut, adtStack, curDepth, minBackDepth)
-                        || any(args, a -> varReachesMutableInTypeRec(ctx, vname, a, false, hktEnv, treatUnknownHktAsMut, adtStack, curDepth, minBackDepth)),
+                    else varReachesMutableInTypeRec(ctx, vname, head, false, hktEnv, treatUnknownHktAsMut, adtStack, visited, visitedKeysRev, hadApprox)
+                        || any(args, a -> varReachesMutableInTypeRec(ctx, vname, a, false, hktEnv, treatUnknownHktAsMut, adtStack, visited, visitedKeysRev, hadApprox)),
                 _ ->
-                    varReachesMutableInTypeRec(ctx, vname, head, false, hktEnv, treatUnknownHktAsMut, adtStack, curDepth, minBackDepth)
-                    || any(args, a -> varReachesMutableInTypeRec(ctx, vname, a, false, hktEnv, treatUnknownHktAsMut, adtStack, curDepth, minBackDepth)),
+                    varReachesMutableInTypeRec(ctx, vname, head, false, hktEnv, treatUnknownHktAsMut, adtStack, visited, visitedKeysRev, hadApprox)
+                    || any(args, a -> varReachesMutableInTypeRec(ctx, vname, a, false, hktEnv, treatUnknownHktAsMut, adtStack, visited, visitedKeysRev, hadApprox)),
             }
         },
         TyTuple(es) ->
-            any(es, e -> varReachesMutableInTypeRec(ctx, vname, e, false, hktEnv, treatUnknownHktAsMut, adtStack, curDepth, minBackDepth)),
+            any(es, e -> varReachesMutableInTypeRec(ctx, vname, e, false, hktEnv, treatUnknownHktAsMut, adtStack, visited, visitedKeysRev, hadApprox)),
         TyArr(m, ps, r) ->
-            varReachesMutableInTypeRec(ctx, vname, m, false, hktEnv, treatUnknownHktAsMut, adtStack, curDepth, minBackDepth)
-            || any(ps, p -> varReachesMutableInTypeRec(ctx, vname, p, false, hktEnv, treatUnknownHktAsMut, adtStack, curDepth, minBackDepth))
-            || varReachesMutableInTypeRec(ctx, vname, r, false, hktEnv, treatUnknownHktAsMut, adtStack, curDepth, minBackDepth),
+            varReachesMutableInTypeRec(ctx, vname, m, false, hktEnv, treatUnknownHktAsMut, adtStack, visited, visitedKeysRev, hadApprox)
+            || any(ps, p -> varReachesMutableInTypeRec(ctx, vname, p, false, hktEnv, treatUnknownHktAsMut, adtStack, visited, visitedKeysRev, hadApprox))
+            || varReachesMutableInTypeRec(ctx, vname, r, false, hktEnv, treatUnknownHktAsMut, adtStack, visited, visitedKeysRev, hadApprox),
         _ -> false,
     }
 
@@ -3255,9 +3296,10 @@ def adtParamReachesMutableRec(
     paramIdx: Int,
     callerHktEnv: Map String Type,
     treatUnknownHktAsMut: Bool,
-    adtStack: List (String, Int),
-    curDepth: Int,
-    minBackDepth: Cell Int
+    adtStack: List String,
+    visited: Map String Bool,
+    visitedKeysRev: Cell (List String),
+    hadApprox: Cell Bool
 ): Bool = match getAdtMutInfo(ctx, adtName) {
     None -> false,
     Some((tparams, fieldTypes)) -> match listNthStrOpt(tparams, paramIdx) {
@@ -3272,6 +3314,7 @@ def adtParamReachesMutableRec(
                 else appArgs;
             let nextHktEnv: Map String Type = mapNew();
             let keyPartsRev: Cell (List String) = cell Nil;
+            let keyTruncated = cell false;
             let jCell = cell 0;
             forEach(tparams, tp -> {
                 let j = @jCell;
@@ -3281,12 +3324,14 @@ def adtParamReachesMutableRec(
                         Some(rawArg) -> {
                             let scrubbed = applyHktEnvAndScrub(rawArg, callerHktEnv);
                             mapInsert(nextHktEnv, tp, scrubbed);
-                            keyPartsRev <- Cons(intToStr(j) + "=" + canonicalHktTypeKeyRec(scrubbed, 0), @keyPartsRev)
+                            keyPartsRev <- Cons(intToStr(j) + "=" + canonicalHktTypeKeyRec(scrubbed, 0, keyTruncated), @keyPartsRev)
                         },
                         None -> (),
                     }
                 }
             });
+            let canCache = !@keyTruncated;
+            if (@keyTruncated) { hadApprox <- true };
             let baseKey = adtName + "#" + intToStr(paramIdx);
             let hktSuffix = match listRev(@keyPartsRev) {
                 Nil -> "",
@@ -3294,35 +3339,30 @@ def adtParamReachesMutableRec(
             };
             let unkSuffix = if (treatUnknownHktAsMut && (hktSuffix != "" || adtParamIsHkt(ctx, adtName, paramIdx))) "|u" else "";
             let key = baseKey + hktSuffix + unkSuffix;
-            match mapGet(@ctx.mutParamMemo, key) {
+            let cachedOpt = if (canCache) mapGet(@ctx.mutParamMemo, key) else None;
+            match cachedOpt {
                 Some(cached) -> cached,
-                None -> match stackFindDepth(adtStack, key) {
-                    Some(d) -> {
-                        if (d < @minBackDepth) { minBackDepth <- d };
-                        false
+                None ->
+                    if (canCache && mapContains(visited, key)) false
+                    else if (stackCountAdtPrefix(adtStack, adtName + "#") >= 8) {
+                        hadApprox <- true;
+                        true
+                    } else {
+                        if (canCache) {
+                            mapInsert(visited, key, true);
+                            visitedKeysRev <- Cons(key, @visitedKeysRev)
+                        };
+                        let nextAdtStack = Cons(key, adtStack);
+                        let res = any(fieldTypes, ft ->
+                            varReachesMutableInTypeRec(
+                                ctx, pname, ft, false, nextHktEnv, treatUnknownHktAsMut, nextAdtStack, visited, visitedKeysRev, hadApprox
+                            )
+                        );
+                        if (res && canCache && !@hadApprox) {
+                            mapInsert(@ctx.mutParamMemo, key, true)
+                        };
+                        res
                     },
-                    None ->
-                        if (stackCountAdtPrefix(adtStack, adtName + "#") >= 8) true
-                        else {
-                            let nextAdtStack = Cons((key, curDepth), adtStack);
-                            let localMinBack = cell 999999999;
-                            let res = any(fieldTypes, ft ->
-                                varReachesMutableInTypeRec(
-                                    ctx, pname, ft, false, nextHktEnv, treatUnknownHktAsMut, nextAdtStack, curDepth + 1, localMinBack
-                                )
-                            );
-                            if (res) {
-                                mapInsert(@ctx.mutParamMemo, key, true);
-                                true
-                            } else if (@localMinBack >= curDepth) {
-                                mapInsert(@ctx.mutParamMemo, key, false);
-                                false
-                            } else {
-                                if (@localMinBack < @minBackDepth) { minBackDepth <- @localMinBack };
-                                false
-                            }
-                        },
-                },
             }
         },
     },
@@ -3339,8 +3379,16 @@ pub def isTypeArgMutablePosAtAppEx(
 ): Bool =
     if (isMutableContainerHead(headName)) true
     else {
-        let mb = cell 999999999;
-        adtParamReachesMutableRec(ctx, headName, appArgs, argIdx, mapNew(), treatUnknownHktAsMut, Nil, 0, mb)
+        let visited: Map String Bool = mapNew();
+        let visitedKeysRev: Cell (List String) = cell Nil;
+        let hadApprox = cell false;
+        let res = adtParamReachesMutableRec(
+            ctx, headName, appArgs, argIdx, mapNew(), treatUnknownHktAsMut, Nil, visited, visitedKeysRev, hadApprox
+        );
+        if (!res && !@hadApprox) {
+            forEach(@visitedKeysRev, k -> mapInsert(@ctx.mutParamMemo, k, false))
+        };
+        res
     }
 
 pub def isTypeArgMutablePosAtApp(ctx: InferCtx, headName: String, appArgs: List Type, argIdx: Int): Bool =
