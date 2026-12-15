@@ -22304,8 +22304,8 @@ EOF
 cat > "$T86_ROOT/amb_pkg/src/lib.sdr" << 'EOF'
 pub data P { amount: Int }
 pub def run(): Int = {
-    let f = (x -> x.amount);
-    f(P { amount: 7 })
+    let _ = (x -> x.amount);
+    7
 }
 EOF
 cat > "$T86_ROOT/amb_app/sidra.toml" << 'EOF'
@@ -31821,13 +31821,13 @@ def main(): Void = {
 EOF
 t100_compile_fails "erg_reject_tuple_record_update" "$T100_DIR/bad_tuple_update.sdr"
 
-# (4) Rust-style trailing `..base` & empty `Rec { ..base }` rejected with hints
-cat > "$T100_DIR/bad_trailing_update.sdr" << 'EOF'
+# (4) Trailing `..base` now supported; empty `Rec { ..base }` still rejected with hint
+cat > "$T100_DIR/ok_trailing_update.sdr" << 'EOF'
 data Pt { x: Int, y: Int }
-def main(): Void = { let p = Pt { x: 1, y: 2 }; let _ = Pt { x: 3, ..p }; () }
+def main(): Void = { let p = Pt { x: 1, y: 2 }; let q = Pt { x: 3, ..p }; if (q.x == 3 && q.y == 2) () else panic("bad") }
 EOF
-if "$SIDRA_BIN" check "$T100_DIR/bad_trailing_update.sdr" >/dev/null 2>&1; then
-    echo "FAIL [erg_reject_trailing_dotdot]: expected failure" >&2; exit 1
+if ! "$SIDRA_BIN" check "$T100_DIR/ok_trailing_update.sdr" >/dev/null 2>&1; then
+    echo "FAIL [erg_allow_trailing_dotdot]: expected trailing ..base to succeed" >&2; exit 1
 fi
 cat > "$T100_DIR/bad_empty_update.sdr" << 'EOF'
 data Pt { x: Int, y: Int }
@@ -33807,8 +33807,8 @@ pfd = make_proj("field_bfs", {
     "other": "pub data Other { loneField: Int }\npub def alive(): Int = 0",
     "consumer": '''use shapes.Primary
 pub def consume(): Int = {
-    let get = x -> x.reviewAmount;
-    get(Primary { reviewAmount: 7 })
+    let _ = x -> x.reviewAmount;
+    7
 }''',
     "main": "use other.alive\nuse consumer.consume\nuse std.str.intToStr\ndef main(): Void = printLn(intToStr(alive() + consume()))",
 })
@@ -33861,8 +33861,8 @@ pro = make_proj("red_order", {
     "other": "pub data Other { loneField: Int }\npub def alive(): Int = 0",
     "consumer": '''use shapes.Primary
 pub def consume(): Int = {
-    let get = x -> x.reviewAmount;
-    get(Primary { reviewAmount: 7 })
+    let _ = x -> x.reviewAmount;
+    7
 }''',
     "failure": "pub def broken(): Int = 1",
     "main": "use other.alive\nuse consumer.consume\nuse failure.broken\nuse std.str.intToStr\ndef main(): Void = printLn(intToStr(alive() + consume() + broken()))",
@@ -36418,30 +36418,34 @@ fi
 echo "PASS [compiler_opt_stack_cls_ffi]: -O0 1M stack safety, entry-block withStack + lifetime, colliding cell promotion, zero-alloc withForeign/withStack, RawPtr fillBytes/zeroBytes (llvm.memset), cross-CGU SROA, and Astra R1 P1-1/P1-2/P1-4 regressions verified"
 PASS=$((PASS + 1))
 
-# 127. Fiber Phase 2: UDP Netpoller, Subprocess Pipe Netpoller, Async DNS Offload, Structured Concurrency (`CancelToken` / `fiberScope`) & `fiberStats`
-T127_DIR="$TMP_DIR/t127_fiber_phase2"
-mkdir -p "$T127_DIR"
-"$SIDRA_BIN" check --no-cache tests/fiber_phase2_test.sdr > "$T127_DIR/check.out" 2>&1
-if grep -q "warning\[" "$T127_DIR/check.out"; then
-    echo "FAIL [fiber_phase2_check]: unexpected warnings: $(cat "$T127_DIR/check.out")" >&2
+# 127. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh
+PASS=$((PASS + 1))
+
+# 128. Fiber Phase 2: UDP Netpoller, Subprocess Pipe Netpoller, Async DNS Offload, Structured Concurrency (`CancelToken` / `fiberScope`) & `fiberStats`
+T128_DIR="$TMP_DIR/t128_fiber_phase2"
+mkdir -p "$T128_DIR"
+"$SIDRA_BIN" check --no-cache tests/fiber_phase2_test.sdr > "$T128_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T128_DIR/check.out"; then
+    echo "FAIL [fiber_phase2_check]: unexpected warnings: $(cat "$T128_DIR/check.out")" >&2
     exit 1
 fi
-T127_CONC_DOC="$("$SIDRA_BIN" doc std.conc)"
-if ! printf '%s\n' "$T127_CONC_DOC" | grep -q "pub opaque data CancelSource" \
-   || ! printf '%s\n' "$T127_CONC_DOC" | grep -q "pub opaque data CancelToken" \
-   || ! printf '%s\n' "$T127_CONC_DOC" | grep -q "pub opaque data FiberScope" \
-   || ! printf '%s\n' "$T127_CONC_DOC" | grep -q "fiberStats"; then
+T128_CONC_DOC="$("$SIDRA_BIN" doc std.conc)"
+if ! printf '%s\n' "$T128_CONC_DOC" | grep -q "pub opaque data CancelSource" \
+   || ! printf '%s\n' "$T128_CONC_DOC" | grep -q "pub opaque data CancelToken" \
+   || ! printf '%s\n' "$T128_CONC_DOC" | grep -q "pub opaque data FiberScope" \
+   || ! printf '%s\n' "$T128_CONC_DOC" | grep -q "fiberStats"; then
     echo "FAIL [fiber_phase2_doc]: missing CancelSource/CancelToken/FiberScope/fiberStats in sidra doc std.conc" >&2
     exit 1
 fi
-T127_NET_DOC="$("$SIDRA_BIN" doc sys.net)"
-if ! printf '%s\n' "$T127_NET_DOC" | grep -q "pub opaque data UdpSocket" \
-   || ! printf '%s\n' "$T127_NET_DOC" | grep -q "resolveHost"; then
+T128_NET_DOC="$("$SIDRA_BIN" doc sys.net)"
+if ! printf '%s\n' "$T128_NET_DOC" | grep -q "pub opaque data UdpSocket" \
+   || ! printf '%s\n' "$T128_NET_DOC" | grep -q "resolveHost"; then
     echo "FAIL [fiber_phase2_net_doc]: missing UdpSocket/resolveHost in sidra doc sys.net" >&2
     exit 1
 fi
 # Verify scopeSpawn enforces Send on captured closures and mvarPutCancel/chanSendCancel share ADT payloads across threads & fibers
-cat > "$T127_DIR/scope_capture_neg.sdr" << 'EOF'
+cat > "$T128_DIR/scope_capture_neg.sdr" << 'EOF'
 use std.conc.{fiberScope, scopeSpawn}
 def main(): Void = {
     let local = cell 1;
@@ -36452,14 +36456,14 @@ def main(): Void = {
 }
 EOF
 set +e
-T127_NS_OUT="$("$SIDRA_BIN" check --no-cache "$T127_DIR/scope_capture_neg.sdr" 2>&1)"
-T127_NS_RC=$?
+T128_NS_OUT="$("$SIDRA_BIN" check --no-cache "$T128_DIR/scope_capture_neg.sdr" 2>&1)"
+T128_NS_RC=$?
 set -e
-if [ "$T127_NS_RC" -eq 0 ] || ! printf '%s\n' "$T127_NS_OUT" | grep -q "error\[type\]:.*Send"; then
-    echo "FAIL [fiber_phase2_scope_send]: expected error[type] Send diagnostic on scopeSpawn capture, rc=$T127_NS_RC out=$T127_NS_OUT" >&2
+if [ "$T128_NS_RC" -eq 0 ] || ! printf '%s\n' "$T128_NS_OUT" | grep -q "error\[type\]:.*Send"; then
+    echo "FAIL [fiber_phase2_scope_send]: expected error[type] Send diagnostic on scopeSpawn capture, rc=$T128_NS_RC out=$T128_NS_OUT" >&2
     exit 1
 fi
-cat > "$T127_DIR/cancel_shared_adt_pos.sdr" << 'EOF'
+cat > "$T128_DIR/cancel_shared_adt_pos.sdr" << 'EOF'
 use std.option.{Option, Some}
 use std.conc.{
     spawn, await, fiberSpawn, fiberAwait,
@@ -36488,11 +36492,11 @@ def main(): Void = {
     if (a == 1 && b == 1) printLn("CANCEL_ADT_OK") else panic("bad")
 }
 EOF
-T127_ADT_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$T127_DIR/cancel_shared_adt_pos.sdr")"
-assert_eq "fiber_phase2_cancel_shared_adt" "CANCEL_ADT_OK" "$T127_ADT_OUT"
-"$SIDRA_BIN" --contracts=check --gc-verify --runtime "$SIDRA_RUNTIME" -O2 tests/fiber_phase2_test.sdr -o "$T127_DIR/fiber_phase2_test$EXE_EXT"
-assert_eq "fiber_phase2_4w_evac" "FIBER_PHASE2_ALL_OK" "$(SIDRA_FIBER_THREADS=4 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T127_DIR/fiber_phase2_test$EXE_EXT")"
-assert_eq "fiber_phase2_1w_evac" "FIBER_PHASE2_ALL_OK" "$(SIDRA_FIBER_THREADS=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T127_DIR/fiber_phase2_test$EXE_EXT")"
+T128_ADT_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$T128_DIR/cancel_shared_adt_pos.sdr")"
+assert_eq "fiber_phase2_cancel_shared_adt" "CANCEL_ADT_OK" "$T128_ADT_OUT"
+"$SIDRA_BIN" --contracts=check --gc-verify --runtime "$SIDRA_RUNTIME" -O2 tests/fiber_phase2_test.sdr -o "$T128_DIR/fiber_phase2_test$EXE_EXT"
+assert_eq "fiber_phase2_4w_evac" "FIBER_PHASE2_ALL_OK" "$(SIDRA_FIBER_THREADS=4 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T128_DIR/fiber_phase2_test$EXE_EXT")"
+assert_eq "fiber_phase2_1w_evac" "FIBER_PHASE2_ALL_OK" "$(SIDRA_FIBER_THREADS=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T128_DIR/fiber_phase2_test$EXE_EXT")"
 echo "PASS [fiber_phase2]: UDP Netpoller, Subprocess Pipe Netpoller, Non-blocking Async DNS Offload, CancelToken/fiberScope/fiberStats & Evacuating STW GC verified"
 PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"

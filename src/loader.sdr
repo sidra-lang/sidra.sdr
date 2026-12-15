@@ -11,19 +11,20 @@ use std.option.{Option, Some, None, mapOption}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap}
 use std.control.{Foldable, forEach, foldl, any, findMap, tryForEach}
-use std.str.{strJoin, strSplitChar, strStartsWith, parseInt}
+use std.str.{strJoin, strSplitChar, strStartsWith, parseInt, intToStr}
 use std.path.{pathJoin, pathDirname, pathBasename}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
 use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.conc.{Task, spawn, chanUnbounded, chanSend, chanRecv, chanClose, waitAll, numCpu}
 use sys.env.{getEnv, hostOs}
+use sys.io.eprintLn
 use sys.gc.{pin, unpin}
 use sys.fs.{fileExists, readFile}
 use host_ffi.hostRealpath
 use std.str.isUpperByte
 use ast.{
-    Span, Visibility, VisPublic, isPublicVis,
+    Span, Visibility, VisPublic, isPublicVis, prettySymbolName,
     Type, TyCon, headTypeConName, strListsExactEqual,
     ConstraintSpec,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
@@ -34,6 +35,7 @@ use ast.{
     Expr, ExVar, ExStructInit, ExStructUpdate, ExWhile, ExFor,
     ExAbs, ExLet, ExMatch, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause, FnContract,
+    AmbigPostfix, ApfCall, AmbigTailItem, DeferredTryInfo, AchOp, AchCall, AchHeader, AmbigCondInfo, ExAmbigCond, ambigLhsRightEdgeBoundNames, ambigSecondRightEdgeBoundNames,
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl, MethodImpl,
     Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
@@ -47,7 +49,7 @@ use ast.{
 use parser.{parseFileModuleInFile, parseFileModuleInFileMulti, parseFileModuleInFileMultiRaw, formatRawParseFailure, RawParseFailure, defContainsTry, desugarTryInDef}
 use builtins.isFreestandingMode
 use infer.{preludePrimSpecs, runtimePrimSpecs}
-use diag.{diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitWarn, diagGetFile, formatSpanDiag, formatSpanWarnHint, diagSetErrors, diagTakeErrors, diagResolveErrors, diagFormatErrorList}
+use diag.{DiagNote, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitWarn, diagGetFile, formatSpanDiag, formatSpanDiagNotes, formatSpanWarnHint, diagSetErrors, diagTakeErrors, diagResolveErrors, diagFormatErrorList}
 use stdlib_bundle.builtinModuleSource
 
 pub data PkgSpec {
@@ -1330,22 +1332,88 @@ def resolveModuleImports(
     Ok((bindings, listRev(@modAliasesRev)))
 }
 
+def collectOwnDefNames(defs: List (Visibility, Def)): Map String Bool = {
+    let out: Map String Bool = mapNew();
+    forEach(defs, entry -> {
+        let (_, d) = entry;
+        match d.item {
+            ItInstance(_, _, _, _) -> (),
+            ItAlg(_, vs) -> {
+                mapInsert(out, d.ident, true);
+                forEach(vs, (vd: VariantDef) -> mapInsert(out, vd.vname, true))
+            },
+            ItConcept(_, _, _, ms) -> {
+                mapInsert(out, d.ident, true);
+                forEach(ms, (md: MethodDecl) -> mapInsert(out, md.mname, true))
+            },
+            _ -> mapInsert(out, d.ident, true),
+        }
+    });
+    out
+}
+
 def bindLocalImports(
     bindings: List ImportBinding,
     modAliases: List (String, String),
+    ownNames: Map String Bool,
     valMap: Map String String,
     tyMap: Map String String,
     ctorMap: Map String String,
     modAliasMap: Map String String
-): Void = {
+): Result Void String = {
     forEach(modAliases, ((al, cm)) -> mapInsert(modAliasMap, al, cm));
-    forEach(bindings, (b: ImportBinding) -> {
-        mapInsert(valMap, b.localName, b.targetName);
-        if (strLen(b.localName) > 0 && isUpperByte(strByteAt(b.localName, 0))) {
-            mapInsert(tyMap, b.localName, b.targetName);
-            mapInsert(ctorMap, b.localName, b.targetName)
-        }
-    })
+    let explicitNames: Map String Bool = mapNew();
+    forEach(bindings, (b: ImportBinding) -> match b.origin {
+        UseGlob(_, _, _) -> (),
+        _ -> mapInsert(explicitNames, b.localName, true),
+    });
+    let globSeen: Map String (String, Span, String) = mapNew();
+    // Apply wildcard imports first and detect conflicting symbols across distinct `use a.*; use b.*`
+    // unless disambiguated by an explicit import or a local definition in this module.
+    tryForEach(bindings, (b: ImportBinding) -> match b.origin {
+        UseGlob(basePath, starSp, _) -> {
+            let modStr = strJoin(basePath, ".");
+            if (mapContains(explicitNames, b.localName) || mapContains(ownNames, b.localName)) {
+                Ok(())
+            } else {
+                match mapGet(globSeen, b.localName) {
+                    Some((prevTarget, prevSp, prevMod)) if (prevTarget != b.targetName) -> {
+                        let dispName = prettySymbolName(b.localName);
+                        let useItemDisp = if (strStartsWith(b.localName, "$op$")) "{" + dispName + "}" else dispName;
+                        Err(formatSpanDiagNotes(
+                            "import",
+                            starSp,
+                            "ambiguous wildcard import for `" + dispName + "`: imported from both `" + prevMod + "` and `" + modStr + "`",
+                            [DiagNote { dnSpan: prevSp, dnMsg: "first wildcard import of `" + dispName + "` from `" + prevMod + "`" }],
+                            Some("disambiguate with an explicit import (e.g. `use " + prevMod + "." + useItemDisp + "` or `use " + modStr + "." + useItemDisp + "`) or qualified access")
+                        ))
+                    },
+                    _ -> {
+                        mapInsert(globSeen, b.localName, (b.targetName, starSp, modStr));
+                        mapInsert(valMap, b.localName, b.targetName);
+                        if (strLen(b.localName) > 0 && isUpperByte(strByteAt(b.localName, 0))) {
+                            mapInsert(tyMap, b.localName, b.targetName);
+                            mapInsert(ctorMap, b.localName, b.targetName)
+                        };
+                        Ok(())
+                    },
+                }
+            }
+        },
+        _ -> Ok(()),
+    })?;
+    // Explicit imports always take precedence over wildcard imports regardless of order.
+    forEach(bindings, (b: ImportBinding) -> match b.origin {
+        UseGlob(_, _, _) -> (),
+        _ -> {
+            mapInsert(valMap, b.localName, b.targetName);
+            if (strLen(b.localName) > 0 && isUpperByte(strByteAt(b.localName, 0))) {
+                mapInsert(tyMap, b.localName, b.targetName);
+                mapInsert(ctorMap, b.localName, b.targetName)
+            }
+        },
+    });
+    Ok(())
 }
 
 data ModRewriteCtx {
@@ -1361,6 +1429,9 @@ data ModRewriteCtx {
     conceptOwners: Map String String,
     allExportKeys: Vec String,
     errors: Cell (List String),
+    rewriteCount: Cell Int,
+    specModAlias: Cell (List String),
+    specModQuals: Cell (List (String, String)),
 }
 
 // Bind qualified source references once, before rewriting the semantic
@@ -1490,6 +1561,7 @@ def resolveChainInMod(
 }
 
 def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
+    ctx.rewriteCount <- @ctx.rewriteCount + 1;
     let newAnn = mapOption(f.annot, a -> rewriteSchemeInMod(ctx, a));
     let newNode = match f.node {
         ExVar(name) ->
@@ -1507,6 +1579,20 @@ def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
                         || mapContains(ctx.valMap, root)
                         || (ctx.curPrefix == "" && mapContains(ctx.avail, root));
                     if (rootIsVal) {
+                        if (match @ctx.specModAlias { Nil -> false, sba -> listContainsStr(sba, root) }) {
+                            let segVec: Vec (Span, String) = vecNew();
+                            forEach(segs, pair -> vecPush(segVec, pair));
+                            let totalSegs = vecLen(segVec);
+                            if (totalSegs == 1) {
+                                match resolveChainInMod(ctx, root, segVec, 0, f.pos) {
+                                    Some(info) ->
+                                        if (info.isPublic || info.definedInMod == ctx.curPrefix) {
+                                            ctx.specModQuals <- Cons((root + "." + fname, info.qualifiedName), @ctx.specModQuals)
+                                        },
+                                    None -> (),
+                                }
+                            }
+                        };
                         None
                     } else {
                         let segVec: Vec (Span, String) = vecNew();
@@ -1632,6 +1718,134 @@ def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
                 MatchArm { pat: np, guard: ng, body: rewriteFormInMod(ctx, a.body, @armBound) }
             });
             ExMatch(cs, newArms)
+        },
+        ExAmbigCond(info) -> {
+            let rwCtor = (cn: String) -> match mapGet(ctx.ctorMap, cn) { Some(q) -> q, None -> cn };
+            let newTry = mapOption(info.aciTry, (dti: DeferredTryInfo) -> DeferredTryInfo {
+                dtiIsOption: dti.dtiIsOption,
+                dtiOkCtor: rwCtor(dti.dtiOkCtor),
+                dtiErrCtor: rwCtor(dti.dtiErrCtor),
+                dtiSomeCtor: rwCtor(dti.dtiSomeCtor),
+                dtiNoneCtor: rwCtor(dti.dtiNoneCtor),
+                dtiWrapValueInOk: dti.dtiWrapValueInOk,
+                dtiLoopRetCellOpt: dti.dtiLoopRetCellOpt,
+                dtiAssertShadowed: dti.dtiAssertShadowed,
+                dtiAssumeShadowed: dti.dtiAssumeShadowed,
+            });
+            let newLhs = rewriteFormInMod(ctx, info.aciLhs, bound);
+            let secondEdgeBound = ambigSecondRightEdgeBoundNames(info.aciHead, info.aciTail);
+            let field2Bound = match secondEdgeBound {
+                Nil -> bound,
+                _ -> listAppend(secondEdgeBound, bound),
+            };
+            let (newHead, newTail) = match info.aciHead {
+                AchOp(op, opSp, fnOpt, u1, adjNeg) -> (
+                    AchOp(op, opSp, mapOption(fnOpt, c -> rewriteFormInMod(ctx, c, bound)), rewriteFormInMod(ctx, u1, bound), adjNeg),
+                    listMap(info.aciTail, (ti: AmbigTailItem) -> AmbigTailItem {
+                        atiOp: ti.atiOp,
+                        atiSpan: ti.atiSpan,
+                        atiFn: mapOption(ti.atiFn, c -> rewriteFormInMod(ctx, c, bound)),
+                        atiRhs: rewriteFormInMod(ctx, ti.atiRhs, bound),
+                    })
+                ),
+                AchCall(args, grpSp, pfs) -> (
+                    AchCall(
+                        listMap(args, a -> rewriteFormInMod(ctx, a, bound)),
+                        grpSp,
+                        listMap(pfs, (pf: AmbigPostfix) -> match pf {
+                            ApfCall(cargs, csp) -> ApfCall(listMap(cargs, a -> rewriteFormInMod(ctx, a, bound)), csp),
+                            other -> other,
+                        })
+                    ),
+                    listMap(info.aciTail, (ti: AmbigTailItem) -> AmbigTailItem {
+                        atiOp: ti.atiOp,
+                        atiSpan: ti.atiSpan,
+                        atiFn: mapOption(ti.atiFn, c -> rewriteFormInMod(ctx, c, bound)),
+                        atiRhs: rewriteFormInMod(ctx, ti.atiRhs, bound),
+                    })
+                ),
+                AchHeader(hk, fpatOpt, hsp, fnm1, fexpr1Outer, fexpr1Body, fexpr2Body, bsp1, pfs, _) -> {
+                    let bodyBound = cell bound;
+                    let nfpat = mapOption(fpatOpt, p -> rewritePatInMod(ctx, p, bodyBound));
+                    let lhsEdgeBound = ambigLhsRightEdgeBoundNames(info.aciLhs);
+                    let candBBound = match lhsEdgeBound {
+                        Nil -> bound,
+                        _ -> listAppend(lhsEdgeBound, bound),
+                    };
+                    let seenQ: Map String Bool = mapNew();
+                    let qualsRev: Cell (List (String, String)) = cell Nil;
+                    let modAliasExtras: Cell (List String) = cell Nil;
+                    forEach(lhsEdgeBound, nm ->
+                        if (!listContainsStr(bound, nm) && !mapContains(seenQ, nm)) {
+                            mapInsert(seenQ, nm, true);
+                            match mapGet(ctx.valMap, nm) {
+                                Some(qn) -> qualsRev <- Cons((nm, qn), @qualsRev),
+                                None ->
+                                    if (mapContains(ctx.modAliasMap, nm)) {
+                                        modAliasExtras <- Cons(nm, @modAliasExtras)
+                                    },
+                            }
+                        }
+                    );
+                    let savedSpecMod = @ctx.specModAlias;
+                    let savedSpecQuals = @ctx.specModQuals;
+                    match @modAliasExtras {
+                        Nil -> (),
+                        extras -> {
+                            ctx.specModAlias <- listAppend(extras, savedSpecMod);
+                            ctx.specModQuals <- Nil
+                        },
+                    };
+                    let newPfs = listMap(pfs, (pf: AmbigPostfix) -> match pf {
+                        ApfCall(cargs, csp) -> ApfCall(listMap(cargs, a -> rewriteFormInMod(ctx, a, candBBound)), csp),
+                        other -> other,
+                    });
+                    let newTailB = listMap(info.aciTail, (ti: AmbigTailItem) -> AmbigTailItem {
+                        atiOp: ti.atiOp,
+                        atiSpan: ti.atiSpan,
+                        atiFn: mapOption(ti.atiFn, c -> rewriteFormInMod(ctx, c, candBBound)),
+                        atiRhs: rewriteFormInMod(ctx, ti.atiRhs, candBBound),
+                    });
+                    let modFieldQuals = match @modAliasExtras {
+                        Nil -> Nil,
+                        _ -> {
+                            let collected = @ctx.specModQuals;
+                            ctx.specModAlias <- savedSpecMod;
+                            ctx.specModQuals <- savedSpecQuals;
+                            collected
+                        },
+                    };
+                    let candAQuals = listAppend(listRev(@qualsRev), modFieldQuals);
+                    let hdr = AchHeader(
+                        hk,
+                        nfpat,
+                        hsp,
+                        fnm1,
+                        rewriteFormInMod(ctx, fexpr1Outer, candBBound),
+                        rewriteFormInMod(ctx, fexpr1Body, @bodyBound),
+                        rewriteFormInMod(ctx, fexpr2Body, @bodyBound),
+                        bsp1,
+                        newPfs,
+                        candAQuals
+                    );
+                    (hdr, newTailB)
+                },
+            };
+            let newFieldExpr = rewriteFormInMod(ctx, info.aciFieldExpr, field2Bound);
+            let newBlockExpr = rewriteFormInMod(ctx, info.aciBlockExpr, bound);
+            let newElse = mapOption(info.aciElse, ef -> rewriteFormInMod(ctx, ef, bound));
+            ExAmbigCond(AmbigCondInfo {
+                aciIsWhile: info.aciIsWhile,
+                aciLhs: newLhs,
+                aciHead: newHead,
+                aciTail: newTail,
+                aciFieldName: info.aciFieldName,
+                aciFieldExpr: newFieldExpr,
+                aciBlockExpr: newBlockExpr,
+                aciBlockSpan: info.aciBlockSpan,
+                aciElse: newElse,
+                aciTry: newTry,
+            })
         },
         _ -> (mapChildren(f, c -> rewriteFormInMod(ctx, c, bound))).node,
     };
@@ -1827,12 +2041,15 @@ def registerModuleDefExports(
             };
         let qname = if (isRootValueShadow || isRootTypeAliasShadow) "$root." + orig else joinKeyPrefix(pref, orig);
         let exportKey = if (isRootValueShadow || isRootTypeAliasShadow) orig else qname;
-        onExport(exportKey, NameInfo {
-            qualifiedName: qname,
-            isPublic: isPublicVis(vis),
-            definedInMod: pref,
-            viaExplicitAlias: false,
-        });
+        let isAnonInstance = match d.item { ItInstance(_, _, _, _) -> true, _ -> false };
+        if (!isAnonInstance) {
+            onExport(exportKey, NameInfo {
+                qualifiedName: qname,
+                isPublic: isPublicVis(vis),
+                definedInMod: pref,
+                viaExplicitAlias: false,
+            })
+        };
         match d.item {
             ItAlg(_, _) -> mapInsert(typeOwners, qname, pkgOwner),
             ItConcept(_, _, _, _) -> mapInsert(conceptOwners, qname, pkgOwner),
@@ -2018,7 +2235,8 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
             let ctorMap: Map String String = mapNew();
             let modAliasMap: Map String String = mapNew();
 
-            bindLocalImports(bindings, modAliasPairs, valMap, tyMap, ctorMap, modAliasMap);
+            let ownNames = collectOwnDefNames(m.defs);
+            bindLocalImports(bindings, modAliasPairs, ownNames, valMap, tyMap, ctorMap, modAliasMap)?;
             forEach(mapGet(modOwnVals, mk), ovs -> forEach(ovs, entry -> { let (k, v) = entry; mapInsert(valMap, k, internLoaderStr(symIntern, v)) }));
             forEach(mapGet(modOwnTys, mk), ots -> forEach(ots, entry -> { let (k, v) = entry; mapInsert(tyMap, k, internLoaderStr(symIntern, v)) }));
             forEach(mapGet(modOwnCtors, mk), ocs -> forEach(ocs, entry -> { let (k, v) = entry; mapInsert(ctorMap, k, internLoaderStr(symIntern, v)) }));
@@ -2134,6 +2352,9 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                 conceptOwners: conceptOwners,
                 allExportKeys: allExportKeys,
                 errors: errsCell,
+                rewriteCount: cell 0,
+                specModAlias: cell Nil,
+                specModQuals: cell Nil,
             };
 
             forEach(m.qualifiedTypes, ((path, sp)) -> resolveQualifiedTypeName(rctx, path, sp));
@@ -2156,6 +2377,10 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                 outDefsRev <- Cons(rw, @outDefsRev)
             });
 
+            match getEnv("SIDRA_TRACE_LOADER_REWRITE_COUNT") {
+                Some("1") -> eprintLn("[loader] mod=" + pref + " rewrites=" + intToStr(@rctx.rewriteCount)),
+                _ -> (),
+            };
             match @errsCell {
                 Nil -> Ok(()),
                 es -> { diagSetErrors(es); Err(diagFormatErrorList(es)) },
@@ -2424,7 +2649,8 @@ pub def qualifyDirtyModuleWithSdriEx(
                         let tyMap: Map String String = mapNew();
                         let ctorMap: Map String String = mapNew();
                         let modAliasMap: Map String String = mapNew();
-                        bindLocalImports(bindings, modAliasPairs, valMap, tyMap, ctorMap, modAliasMap);
+                        let ownNames = collectOwnDefNames(defs);
+                        bindLocalImports(bindings, modAliasPairs, ownNames, valMap, tyMap, ctorMap, modAliasMap)?;
                         forEach(listRev(@ownVRev), entry -> { let (k, v) = entry; mapInsert(valMap, k, internLoaderStr(symIntern, v)) });
                         forEach(listRev(@ownTRev), entry -> { let (k, v) = entry; mapInsert(tyMap, k, internLoaderStr(symIntern, v)) });
                         forEach(listRev(@ownCRev), entry -> { let (k, v) = entry; mapInsert(ctorMap, k, internLoaderStr(symIntern, v)) });
@@ -2537,6 +2763,9 @@ pub def qualifyDirtyModuleWithSdriEx(
                             conceptOwners: conceptOwners,
                             allExportKeys: allExportKeys,
                             errors: errsCell,
+                            rewriteCount: cell 0,
+                            specModAlias: cell Nil,
+                            specModQuals: cell Nil,
                         };
                         forEach(fm.qualifiedTypes, ((path, sp)) -> resolveQualifiedTypeName(rctx, path, sp));
                         let assertShadowed = mapContains(valMap, "assert");
@@ -2558,6 +2787,10 @@ pub def qualifyDirtyModuleWithSdriEx(
                             };
                             outRev <- Cons(rw, @outRev)
                         });
+                        match getEnv("SIDRA_TRACE_LOADER_REWRITE_COUNT") {
+                            Some("1") -> eprintLn("[loader] mod=" + pref + " rewrites=" + intToStr(@rctx.rewriteCount)),
+                            _ -> (),
+                        };
                         let newModExpsRev: Cell (List (String, String, Bool, String, Bool)) = cell Nil;
                         forEach(newModExpKeys, ek -> match mapGet(newModExpsMap, ek) {
                             Some(ni) -> newModExpsRev <- Cons((ek, ni.qualifiedName, ni.isPublic, ni.definedInMod, ni.viaExplicitAlias), @newModExpsRev),
