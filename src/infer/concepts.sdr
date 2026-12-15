@@ -47,9 +47,9 @@ use infer.unify.{
     ConceptQueryDep,
     TySubst, tySubstNew, substInsert, substInsertSlot, substLen,
     InferCtx, modulePrefixOf, stripDotPrefix,
-    ConceptSpecInfo, FrozenInstanceInfo, ctxGetAdt, ctxContainsAdt, ctxAdtCount, ctxAdtNameAt, ctxIsModeAdt, ctxGetConceptSpec, ctxIsAutoConcept, ctxGetGlobalValType, ctxIsUnresolvedGlobal, ctxConceptCount, ctxFrozenInstancesForConcept,
+    ConceptSpecInfo, FrozenInstanceInfo, ctxGetAdt, ctxContainsAdt, ctxAdtCount, ctxAdtNameAt, ctxIsModeAdt, ctxGetConceptSpec, ctxIsAutoConcept, ctxGetGlobalValType, ctxIsUnresolvedGlobal, ctxConceptCount, ctxAutoPosTargets, ctxFrozenInstancesForConcept,
     isStrictStdlibSpan,
-    currentEnclosingCaps,
+    currentEnclosingCaps, recordEnclosingCapToCtx,
     registerInstancePrepend, instancesForConcept, recordConceptQuery,
     TypeEnv,
     mangleType, replaceDots, joinMangledTypes,
@@ -64,19 +64,74 @@ use infer.unify.{
     unrollTyComp, tyError, isTyError, typeContainsError
 }
 
+def typeContainsVarName(ty: Type, vname: String): Bool = match ty {
+    TyVar(v) -> v == vname,
+    TyFresh(slot) -> freshSlotName(slot) == vname,
+    TyVoid -> false,
+    TyCon(_) -> false,
+    TyComp(b, a) -> typeContainsVarName(b, vname) || typeContainsVarName(a, vname),
+    TyTuple(es) -> any(es, e -> typeContainsVarName(e, vname)),
+    TyArr(m, ps, r) -> typeContainsVarName(m, vname) || any(ps, p -> typeContainsVarName(p, vname)) || typeContainsVarName(r, vname),
+}
+
+def canDropOuterCapOnDirectCall(tvs: List String, cs: List ConstraintSpec, bodyTy: Type, directCallArity: Int): Option String =
+    if (directCallArity < 0) None
+    else match bodyTy {
+        TyArr(TyVar(m), ps, r)
+            if (isModeVarName(m)
+                && listLen(ps) == directCallArity
+                && listContainsStr(tvs, m)
+                && !typeContainsVarName(r, m)
+                && !any(ps, p -> typeContainsVarName(p, m))) -> {
+            let safeCs = all(cs, (c: ConstraintSpec) ->
+                if (c.conceptName == "$builtin.Cap") {
+                    match c.typeArgs {
+                        Cons(TyVar(m2), Cons(t, Nil)) if (m2 == m) -> !typeContainsVarName(t, m),
+                        _ -> !any(c.typeArgs, a -> typeContainsVarName(a, m)),
+                    }
+                } else if (c.conceptName == "$builtin.InstCap") {
+                    match c.typeArgs {
+                        Cons(TyVar(m2), rest) if (m2 == m) -> !any(rest, a -> typeContainsVarName(a, m)),
+                        _ -> !any(c.typeArgs, a -> typeContainsVarName(a, m)),
+                    }
+                } else {
+                    !any(c.typeArgs, a -> typeContainsVarName(a, m))
+                }
+            );
+            if (safeCs) Some(m) else None
+        },
+        _ -> None,
+    }
+
 def freshInstSub(ctx: InferCtx, tvs: List String): Map String Type =
     buildPairMap(tvs, listMap(tvs, tv -> if (isModeVarName(tv)) freshModeVar(ctx) else freshVar(ctx)))
 
-pub def instantiateSchemeAt(ctx: InferCtx, scm: Scheme, sp: Span, isTopLevel: Bool): Type = match scm {
+def freshInstSubDropMode(ctx: InferCtx, tvs: List String, dropM: String): Map String Type =
+    buildPairMap(tvs, listMap(tvs, tv ->
+        if (tv == dropM) TyCon("$PureCap")
+        else if (isModeVarName(tv)) freshModeVar(ctx)
+        else freshVar(ctx)
+    ))
+
+pub def instantiateSchemeAtEx(ctx: InferCtx, scm: Scheme, sp: Span, isTopLevel: Bool, directCallArity: Int): Type = match scm {
     ScmMono(t) -> t,
     ScmPoly(tvs, t) -> applyExplicitSubst(t, freshInstSub(ctx, tvs)),
     ScmPolyConstrained(tvs, cs, t) -> {
-        let sub = freshInstSub(ctx, tvs);
+        let dropModeOpt =
+            if (isTopLevel) canDropOuterCapOnDirectCall(tvs, cs, t, directCallArity)
+            else None;
+        let sub = match dropModeOpt {
+            Some(dm) -> freshInstSubDropMode(ctx, tvs, dm),
+            None -> freshInstSub(ctx, tvs),
+        };
         let instBody = applyExplicitSubst(t, sub);
         let baseCaps = currentEnclosingCaps(ctx);
-        let outerCapOpt = match instBody {
-            TyArr(outerCap, _, _) -> Some(outerCap),
-            _ -> None,
+        let outerCapOpt = match dropModeOpt {
+            Some(_) -> None,
+            None -> match instBody {
+                TyArr(outerCap, _, _) -> Some(outerCap),
+                _ -> None,
+            },
         };
         let instCaps = match outerCapOpt {
             Some(outerCap) -> Cons(outerCap, baseCaps),
@@ -84,55 +139,82 @@ pub def instantiateSchemeAt(ctx: InferCtx, scm: Scheme, sp: Span, isTopLevel: Bo
         };
         let newWantedRev = cell Nil;
         forEach(cs, (c: ConstraintSpec) -> {
-            let instArgs = applyExplicitSubstList(c.typeArgs, sub);
-            let needCaps =
-                c.conceptName != "$builtin.Cap"
-                && c.conceptName != "$builtin.InstCap"
-                && c.conceptName != "$builtin.InstAuto"
-                && c.conceptName != "$builtin.KnownLabel"
-                && c.conceptName != "$builtin.TryFrom"
-                && !ctxIsAutoConcept(ctx, c.conceptName);
-            newWantedRev <- Cons(WantedConstraint {
-                wcConcept: c.conceptName,
-                wcArgs: instArgs,
-                wcSpan: sp,
-                wcChain: Nil,
-                wcOrigin: -1,
-                wcEnclosingCaps: if (needCaps) instCaps else Nil,
-            }, @newWantedRev);
-            if (isTopLevel && c.conceptName == "$builtin.Cap") {
-                match (outerCapOpt, instArgs) {
-                    (Some(outerCap), Cons(capM, Cons(capTy, Nil))) if (typesEqual(capM, outerCap)) ->
-                        forEach(baseCaps, encCap ->
-                            if (!typesEqual(encCap, outerCap)) {
-                                newWantedRev <- Cons(WantedConstraint {
-                                    wcConcept: "$builtin.Cap",
-                                    wcArgs: [encCap, capTy],
-                                    wcSpan: sp,
-                                    wcChain: Nil,
-                                    wcOrigin: -1,
-                                    wcEnclosingCaps: Nil,
-                                }, @newWantedRev)
-                            }
-                        ),
+            let isDroppedOuterCap = match (dropModeOpt, c.conceptName, c.typeArgs) {
+                (Some(dm), "$builtin.Cap", Cons(TyVar(m2), Cons(_, Nil))) if (m2 == dm) -> true,
+                _ -> false,
+            };
+            let isDroppedOuterInstCap = match (dropModeOpt, c.conceptName, c.typeArgs) {
+                (Some(dm), "$builtin.InstCap", Cons(TyVar(m2), _)) if (m2 == dm) -> true,
+                _ -> false,
+            };
+            if (isDroppedOuterCap) {
+                match c.typeArgs {
+                    Cons(_, Cons(rawCapTy, Nil)) -> {
+                        let capTy = applyExplicitSubst(rawCapTy, sub);
+                        let capKey = if (!hasAnyTyVar(capTy)) "T:" + typeIdentityKey(capTy) else "";
+                        recordEnclosingCapToCtx(ctx, capTy, capKey, sp)
+                    },
                     _ -> (),
                 }
-            } else if (isTopLevel && c.conceptName == "$builtin.InstCap") {
-                match (outerCapOpt, instArgs) {
-                    (Some(outerCap), Cons(capM, restArgs)) if (typesEqual(capM, outerCap)) ->
+            } else if (isDroppedOuterInstCap) {
+                match c.typeArgs {
+                    Cons(_, rawRest) -> {
+                        let restArgs = applyExplicitSubstList(rawRest, sub);
                         forEach(baseCaps, encCap ->
-                            if (!typesEqual(encCap, outerCap)) {
-                                newWantedRev <- Cons(WantedConstraint {
-                                    wcConcept: "$builtin.InstCap",
-                                    wcArgs: Cons(encCap, restArgs),
-                                    wcSpan: sp,
-                                    wcChain: Nil,
-                                    wcOrigin: -1,
-                                    wcEnclosingCaps: Nil,
-                                }, @newWantedRev)
-                            }
-                        ),
+                            newWantedRev <- Cons(WantedConstraint {
+                                wcConcept: "$builtin.InstCap",
+                                wcArgs: Cons(encCap, restArgs),
+                                wcSpan: sp,
+                                wcChain: Nil,
+                                wcOrigin: -1,
+                                wcEnclosingCaps: Nil,
+                            }, @newWantedRev)
+                        )
+                    },
                     _ -> (),
+                }
+            } else {
+                let instArgs = applyExplicitSubstList(c.typeArgs, sub);
+                let needCaps =
+                    c.conceptName != "$builtin.Cap"
+                    && c.conceptName != "$builtin.InstCap"
+                    && c.conceptName != "$builtin.InstAuto"
+                    && c.conceptName != "$builtin.KnownLabel"
+                    && c.conceptName != "$builtin.TryFrom"
+                    && !ctxIsAutoConcept(ctx, c.conceptName);
+                newWantedRev <- Cons(WantedConstraint {
+                    wcConcept: c.conceptName,
+                    wcArgs: instArgs,
+                    wcSpan: sp,
+                    wcChain: Nil,
+                    wcOrigin: -1,
+                    wcEnclosingCaps: if (needCaps) instCaps else Nil,
+                }, @newWantedRev);
+                if (isTopLevel && c.conceptName == "$builtin.Cap") {
+                    match (outerCapOpt, instArgs) {
+                        (Some(outerCap), Cons(capM, Cons(capTy, Nil))) if (typesEqual(capM, outerCap)) -> {
+                            let capKey = if (!hasAnyTyVar(capTy)) "T:" + typeIdentityKey(capTy) else "";
+                            recordEnclosingCapToCtx(ctx, capTy, capKey, sp)
+                        },
+                        _ -> (),
+                    }
+                } else if (isTopLevel && c.conceptName == "$builtin.InstCap") {
+                    match (outerCapOpt, instArgs) {
+                        (Some(outerCap), Cons(capM, restArgs)) if (typesEqual(capM, outerCap)) ->
+                            forEach(baseCaps, encCap ->
+                                if (!typesEqual(encCap, outerCap)) {
+                                    newWantedRev <- Cons(WantedConstraint {
+                                        wcConcept: "$builtin.InstCap",
+                                        wcArgs: Cons(encCap, restArgs),
+                                        wcSpan: sp,
+                                        wcChain: Nil,
+                                        wcOrigin: -1,
+                                        wcEnclosingCaps: Nil,
+                                    }, @newWantedRev)
+                                }
+                            ),
+                        _ -> (),
+                    }
                 }
             }
         });
@@ -145,8 +227,11 @@ pub def instantiateSchemeAt(ctx: InferCtx, scm: Scheme, sp: Span, isTopLevel: Bo
     ScmSlot -> freshVar(ctx),
 }
 
+pub def instantiateSchemeAt(ctx: InferCtx, scm: Scheme, sp: Span, isTopLevel: Bool): Type =
+    instantiateSchemeAtEx(ctx, scm, sp, isTopLevel, -1)
+
 pub def instantiateScheme(ctx: InferCtx, scm: Scheme, sp: Span): Type =
-    instantiateSchemeAt(ctx, scm, sp, true)
+    instantiateSchemeAtEx(ctx, scm, sp, true, -1)
 
 pub def decomposeAdtType(adtReg: Map String AdtInfo, ty: Type): Option (String, List Type) = {
     let (head, args) = unrollTyComp(ty, Nil);
@@ -278,11 +363,42 @@ def hasGivenConstraint(ctx: InferCtx, given: List ConstraintSpec, cname: String,
     constraintListContainsEq(ctx, closure, cname, args)
 }
 
-def hasResidualWanted(ws: List WantedConstraint, cname: String, args: List Type, origin: Int): Bool =
-    any(ws, (w: WantedConstraint) -> w.wcOrigin == origin && w.wcConcept == cname && typeListsEqual(w.wcArgs, args))
+pub def typeIdentityKey(ty: Type): String = match ty {
+    TyVoid -> "Z",
+    TyVar(v) -> "V[" + intToStr(strLen(v)) + ":" + v + "]",
+    TyFresh(slot) -> {
+        let v = freshSlotName(slot);
+        "V[" + intToStr(strLen(v)) + ":" + v + "]"
+    },
+    TyCon(n) -> "C[" + intToStr(strLen(n)) + ":" + n + "]",
+    TyComp(b, a) -> "P(" + typeIdentityKey(b) + "," + typeIdentityKey(a) + ")",
+    TyTuple(es) -> "T(" + strJoin(listMap(es, typeIdentityKey), ",") + ")",
+    TyArr(m, ps, r) -> "A(" + typeIdentityKey(m) + ";(" + strJoin(listMap(ps, typeIdentityKey), ",") + ")->" + typeIdentityKey(r) + ")",
+}
+
+data ResidualBag {
+    rbRev: Cell (List WantedConstraint),
+    rbSeen: Map String Bool,
+    rbAutoOk: Map String Bool,
+}
+
+def residualBagNew(): ResidualBag = ResidualBag {
+    rbRev: cell Nil,
+    rbSeen: mapNew(),
+    rbAutoOk: mapNew(),
+}
+
+def residualBagWithAutoOk(autoOk: Map String Bool): ResidualBag = ResidualBag {
+    rbRev: cell Nil,
+    rbSeen: mapNew(),
+    rbAutoOk: autoOk,
+}
+
+def residualWantedKey(cname: String, args: List Type, origin: Int): String =
+    intToStr(origin) + "#" + intToStr(strLen(cname)) + ":" + cname + "#" + strJoin(listMap(args, typeIdentityKey), ",")
 
 def pushResidualWantedFull(
-    residual: Cell (List WantedConstraint),
+    residual: ResidualBag,
     cname: String,
     args: List Type,
     sp: Span,
@@ -290,23 +406,24 @@ def pushResidualWantedFull(
     chain: List String,
     enclosingCaps: List Type
 ): Void = {
-    let cur = @residual;
-    if (!hasResidualWanted(cur, cname, args, origin)) {
-        residual <- Cons(WantedConstraint {
+    let key = residualWantedKey(cname, args, origin);
+    if (!mapContains(residual.rbSeen, key)) {
+        mapInsert(residual.rbSeen, key, true);
+        residual.rbRev <- Cons(WantedConstraint {
             wcConcept: cname,
             wcArgs: args,
             wcSpan: sp,
             wcChain: chain,
             wcOrigin: origin,
             wcEnclosingCaps: enclosingCaps,
-        }, cur)
+        }, @residual.rbRev)
     }
 }
 
-def pushResidualWantedWithChain(residual: Cell (List WantedConstraint), cname: String, args: List Type, sp: Span, origin: Int, chain: List String): Void =
+def pushResidualWantedWithChain(residual: ResidualBag, cname: String, args: List Type, sp: Span, origin: Int, chain: List String): Void =
     pushResidualWantedFull(residual, cname, args, sp, origin, chain, Nil)
 
-def pushResidualWanted(residual: Cell (List WantedConstraint), cname: String, args: List Type, sp: Span, origin: Int): Void =
+def pushResidualWanted(residual: ResidualBag, cname: String, args: List Type, sp: Span, origin: Int): Void =
     pushResidualWantedFull(residual, cname, args, sp, origin, Nil, Nil)
 
 def formatConceptArgForChain(t: Type): String = match t {
@@ -671,19 +788,6 @@ def bindMatchedModesList(subst: TySubst, pats: List Type, concs: List Type, sp: 
     _ -> Ok(()),
 }
 
-def typeIdentityKey(ty: Type): String = match ty {
-    TyVoid -> "Z",
-    TyVar(v) -> "V[" + intToStr(strLen(v)) + ":" + v + "]",
-    TyFresh(slot) -> {
-        let v = freshSlotName(slot);
-        "V[" + intToStr(strLen(v)) + ":" + v + "]"
-    },
-    TyCon(n) -> "C[" + intToStr(strLen(n)) + ":" + n + "]",
-    TyComp(b, a) -> "P(" + typeIdentityKey(b) + "," + typeIdentityKey(a) + ")",
-    TyTuple(es) -> "T(" + strJoin(listMap(es, typeIdentityKey), ",") + ")",
-    TyArr(m, ps, r) -> "A(" + typeIdentityKey(m) + ";(" + strJoin(listMap(ps, typeIdentityKey), ",") + ")->" + typeIdentityKey(r) + ")",
-}
-
 // ============================================================================
 // Unified `auto concept` & `$builtin.Cap(c, T)` Solver
 // ============================================================================
@@ -699,42 +803,98 @@ def isAutoConceptTransparentToAdt(cinfo: ConceptSpecInfo, ainfo: AdtInfo): Bool 
     || cinfo.csiIsBuiltinAuto
     || modulePrefixOf(cinfo.csiConceptName) == modulePrefixOf(ainfo.adtName)
 
-def collectTransitiveAutoSupers(ctx: InferCtx, cname: String): List String = {
-    let seen: Map String Bool = mapNew();
-    mapInsert(seen, cname, true);
-    let outRev: Cell (List String) = cell Nil;
-    let queue: Cell (List String) = cell [cname];
-    let limit = ctxConceptCount(ctx) + 2;
-    let steps = cell 0;
-    while (@steps < limit && match @queue { Nil -> false, _ -> true }) {
-        steps <- @steps + 1;
-        match @queue {
-            Cons(cur, rest) -> {
-                queue <- rest;
-                forEach(ctxGetConceptSpec(ctx, cur), (ci: ConceptSpecInfo) ->
-                    forEach(ci.csiSuperclasses, (sc: ConstraintSpec) ->
-                        if (!mapContains(seen, sc.conceptName)) {
-                            mapInsert(seen, sc.conceptName, true);
-                            outRev <- Cons(sc.conceptName, @outRev);
-                            queue <- Cons(sc.conceptName, @queue)
-                        }
-                    )
-                )
+def collectTransitiveAutoSupers(ctx: InferCtx, cname: String): List String =
+    match ctxGetConceptSpec(ctx, cname) {
+        None -> Nil,
+        Some(ci0) -> match ci0.csiSuperclasses {
+            Nil -> Nil,
+            Cons(sc0, Nil) ->
+                if (sc0.conceptName == cname) Nil
+                else match ctxGetConceptSpec(ctx, sc0.conceptName) {
+                    Some(ci1) if (match ci1.csiSuperclasses { Nil -> true, _ -> false }) -> [sc0.conceptName],
+                    None -> [sc0.conceptName],
+                    _ -> {
+                        let seen: Map String Bool = mapNew();
+                        mapInsert(seen, cname, true);
+                        let outRev: Cell (List String) = cell Nil;
+                        let queue: Cell (List String) = cell [cname];
+                        let limit = ctxConceptCount(ctx) + 2;
+                        let steps = cell 0;
+                        while (@steps < limit && match @queue { Nil -> false, _ -> true }) {
+                            steps <- @steps + 1;
+                            match @queue {
+                                Cons(cur, rest) -> {
+                                    queue <- rest;
+                                    forEach(ctxGetConceptSpec(ctx, cur), (ci: ConceptSpecInfo) ->
+                                        forEach(ci.csiSuperclasses, (sc: ConstraintSpec) ->
+                                            if (!mapContains(seen, sc.conceptName)) {
+                                                mapInsert(seen, sc.conceptName, true);
+                                                outRev <- Cons(sc.conceptName, @outRev);
+                                                queue <- Cons(sc.conceptName, @queue)
+                                            }
+                                        )
+                                    )
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        listRev(@outRev)
+                    },
+                },
+            _ -> {
+                let seen: Map String Bool = mapNew();
+                mapInsert(seen, cname, true);
+                let outRev: Cell (List String) = cell Nil;
+                let queue: Cell (List String) = cell [cname];
+                let limit = ctxConceptCount(ctx) + 2;
+                let steps = cell 0;
+                while (@steps < limit && match @queue { Nil -> false, _ -> true }) {
+                    steps <- @steps + 1;
+                    match @queue {
+                        Cons(cur, rest) -> {
+                            queue <- rest;
+                            forEach(ctxGetConceptSpec(ctx, cur), (ci: ConceptSpecInfo) ->
+                                forEach(ci.csiSuperclasses, (sc: ConstraintSpec) ->
+                                    if (!mapContains(seen, sc.conceptName)) {
+                                        mapInsert(seen, sc.conceptName, true);
+                                        outRev <- Cons(sc.conceptName, @outRev);
+                                        queue <- Cons(sc.conceptName, @queue)
+                                    }
+                                )
+                            )
+                        },
+                        Nil -> (),
+                    }
+                };
+                listRev(@outRev)
             },
-            Nil -> (),
-        }
-    };
-    listRev(@outRev)
+        },
+    }
+
+data AutoChain {
+    AcStr(String),
+    AcObl(String, Type),
 }
 
-def formatAutoNegativeErr(cname: String, zt: Type, sp: Span, chain: List String): String = {
+def autoChainToStrings(xs: List AutoChain): List String =
+    listMap(xs, e -> match e {
+        AcStr(s) -> s,
+        AcObl(cn, ty) -> formatConceptObligation(cn, [ty]),
+    })
+
+def prependCapStrChain(capChain: List String, rest: List AutoChain): List AutoChain = match capChain {
+    Nil -> rest,
+    Cons(s, r) -> Cons(AcStr(s), prependCapStrChain(r, rest)),
+}
+
+def formatAutoNegativeErr(cname: String, zt: Type, sp: Span, chain: List AutoChain): String = {
     let prettyC = prettySymbolName(cname);
     let prettyT = prettyType(normalizeDiagTypeVars(zt));
     let msg =
         if (cname == "Send") "No instance of 'Send' for non-thread-safe type '" + prettyT + "'"
         else if (cname == "NoScoped") "Scoped value cannot escape its scope or be stored in a mutable container: '" + prettyT + "' (violates 'NoScoped')"
         else "Type '" + prettyT + "' does not satisfy auto concept '" + prettyC + "' (excluded by 'instance !" + prettyC + "')";
-    typeErrNotes(sp, msg, chainToNotes(chain), None)
+    typeErrNotes(sp, msg, chainToNotes(autoChainToStrings(chain)), None)
 }
 
 def checkAutoSuperNegative(
@@ -742,53 +902,65 @@ def checkAutoSuperNegative(
     cinfo: ConceptSpecInfo,
     zt: Type,
     sp: Span,
-    chain: List String
+    chain: List AutoChain
 ): Result Void String =
-    tryForEach(collectTransitiveAutoSupers(ctx, cinfo.csiConceptName), sname ->
-        match findMatchedConceptInst(ctx, sname, [zt]) {
-            Some((true, _, _, _, _, _)) -> {
-                let prettyC = prettySymbolName(cinfo.csiConceptName);
-                let prettyS = prettySymbolName(sname);
-                let prettyT = prettyType(normalizeDiagTypeVars(zt));
-                let nextChain = Cons(formatConceptObligation(cinfo.csiConceptName, [zt]), chain);
-                Err(typeErrNotes(
-                    sp,
-                    "Type '" + prettyT + "' does not satisfy '" + prettyC + "' (violates superclass '" + prettyS + "')",
-                    chainToNotes(nextChain),
-                    None
-                ))
-            },
-            _ -> Ok(()),
-        }
-    )
+    match collectTransitiveAutoSupers(ctx, cinfo.csiConceptName) {
+        Nil -> Ok(()),
+        supers -> tryForEach(supers, sname ->
+            match findMatchedConceptInst(ctx, sname, [zt]) {
+                Some((true, _, _, _, _, _)) -> {
+                    let prettyC = prettySymbolName(cinfo.csiConceptName);
+                    let prettyS = prettySymbolName(sname);
+                    let prettyT = prettyType(normalizeDiagTypeVars(zt));
+                    let nextChain = Cons(formatConceptObligation(cinfo.csiConceptName, [zt]), autoChainToStrings(chain));
+                    Err(typeErrNotes(
+                        sp,
+                        "Type '" + prettyT + "' does not satisfy '" + prettyC + "' (violates superclass '" + prettyS + "')",
+                        chainToNotes(nextChain),
+                        None
+                    ))
+                },
+                _ -> Ok(()),
+            }
+        ),
+    }
 
 def pushCapAdj(
     adj: Map String (List (Type, Span, List String)),
+    seen: Map String Bool,
     capKey: String,
     targetTy: Type,
     sp: Span,
     chain: List String
 ): Void = {
-    let prev = unwrapOr(mapGet(adj, capKey), Nil);
-    let hasExact = any(prev, entry -> { let (pt, _, _) = entry; typesEqual(pt, targetTy) });
-    if (!hasExact) {
-        mapInsert(adj, capKey, Cons((targetTy, sp, chain), prev))
-    } else match chain {
-        Cons(_, _) -> {
-            let upgraded = listMap(prev, entry -> {
-                let (pt, psp, pchain) = entry;
-                if (typesEqual(pt, targetTy) && match pchain { Nil -> true, _ -> false }) (targetTy, sp, chain)
-                else (pt, psp, pchain)
-            });
-            mapInsert(adj, capKey, upgraded)
+    let edgeKey = intToStr(strLen(capKey)) + ":" + capKey + "#" + typeIdentityKey(targetTy);
+    match mapGet(seen, edgeKey) {
+        None -> {
+            let prev = unwrapOr(mapGet(adj, capKey), Nil);
+            mapInsert(adj, capKey, Cons((targetTy, sp, chain), prev));
+            mapInsert(seen, edgeKey, match chain { Cons(_, _) -> true, Nil -> false })
         },
-        Nil -> (),
+        Some(false) -> match chain {
+            Cons(_, _) -> {
+                let prev = unwrapOr(mapGet(adj, capKey), Nil);
+                let upgraded = listMap(prev, entry -> {
+                    let (pt, psp, pchain) = entry;
+                    if (typesEqual(pt, targetTy) && match pchain { Nil -> true, _ -> false }) (targetTy, sp, chain)
+                    else (pt, psp, pchain)
+                });
+                mapInsert(adj, capKey, upgraded);
+                mapInsert(seen, edgeKey, true)
+            },
+            Nil -> (),
+        },
+        Some(true) -> (),
     }
 }
 
 def addCapEdgeDecomposed(
     ctx: InferCtx,
     adj: Map String (List (Type, Span, List String)),
+    seen: Map String Bool,
     capKey: String,
     rawTarget: Type,
     sp: Span,
@@ -798,7 +970,7 @@ def addCapEdgeDecomposed(
     if (!typeContainsError(zt)) {
         match capVarKeyOpt(zt) {
             Some(k2) if (k2 == capKey) -> (),
-            _ -> pushCapAdj(adj, capKey, zt, sp, chain),
+            _ -> pushCapAdj(adj, seen, capKey, zt, sp, chain),
         }
     }
 }
@@ -809,15 +981,17 @@ def buildCapAdjacency(
     given: List ConstraintSpec
 ): (Map String (List (Type, Span, List String)), Map String (List (Type, Span, List String))) = {
     let wantedAdj: Map String (List (Type, Span, List String)) = mapNew();
+    let wantedSeen: Map String Bool = mapNew();
     let allAdj: Map String (List (Type, Span, List String)) = mapNew();
+    let allSeen: Map String Bool = mapNew();
     forEach(ws, (wc: WantedConstraint) -> if (wc.wcConcept == "$builtin.Cap") {
         match wc.wcArgs {
             Cons(cRaw, Cons(tRaw, _)) -> {
                 let zc = zonkType(ctx.subst, cRaw);
                 match capVarKeyOpt(zc) {
                     Some(ck) -> {
-                        addCapEdgeDecomposed(ctx, wantedAdj, ck, tRaw, wc.wcSpan, wc.wcChain);
-                        addCapEdgeDecomposed(ctx, allAdj, ck, tRaw, wc.wcSpan, wc.wcChain)
+                        addCapEdgeDecomposed(ctx, wantedAdj, wantedSeen, ck, tRaw, wc.wcSpan, wc.wcChain);
+                        addCapEdgeDecomposed(ctx, allAdj, allSeen, ck, tRaw, wc.wcSpan, wc.wcChain)
                     },
                     None -> (),
                 }
@@ -830,7 +1004,7 @@ def buildCapAdjacency(
             Cons(cRaw, Cons(tRaw, _)) -> {
                 let zc = zonkType(ctx.subst, cRaw);
                 match capVarKeyOpt(zc) {
-                    Some(ck) -> addCapEdgeDecomposed(ctx, allAdj, ck, tRaw, emptySpan(), Nil),
+                    Some(ck) -> addCapEdgeDecomposed(ctx, allAdj, allSeen, ck, tRaw, emptySpan(), Nil),
                     None -> (),
                 }
             },
@@ -847,7 +1021,7 @@ def dischargeCapConstraint(
     sp: Span,
     origin: Int,
     chain: List String,
-    residual: Cell (List WantedConstraint)
+    residual: ResidualBag
 ): Result Void String = {
     let zc = zonkType(ctx.subst, cRaw);
     let zt = zonkType(ctx.subst, tRaw);
@@ -886,6 +1060,18 @@ def autoConceptAndSupersTransparentToAdt(ctx: InferCtx, cinfo: ConceptSpecInfo, 
         }
     )
 
+def groundAutoKeyOpt(cname: String, zt: Type): Option String = match zt {
+    TyVoid -> Some(cname + "#Z"),
+    TyVar(_) -> None,
+    TyFresh(_) -> None,
+    TyCon(n) ->
+        if (n == "$Cap" || n == "$PureCap" || isSkolemTypeName(n)) None
+        else Some(cname + "#C:" + n),
+    _ ->
+        if (hasAnyTyVar(zt)) None
+        else Some(cname + "#" + typeIdentityKey(zt)),
+}
+
 def dischargeAutoConceptRec(
     ctx: InferCtx,
     cinfo: ConceptSpecInfo,
@@ -895,9 +1081,10 @@ def dischargeAutoConceptRec(
     given: List ConstraintSpec,
     givenClosure: List ConstraintSpec,
     capAdj: Map String (List (Type, Span, List String)),
-    residual: Cell (List WantedConstraint),
+    residual: ResidualBag,
     visited: Map String Bool,
-    chain: List String,
+    chain: List AutoChain,
+    cycleHit: Cell Bool,
     depth: Int
 ): Result Void String =
     if (depth > 256) Err(typeErr(sp, "Constraint resolution exceeded recursion limit for '" + prettySymbolName(cinfo.csiConceptName) + "'"))
@@ -905,195 +1092,251 @@ def dischargeAutoConceptRec(
         let zt = zonkType(ctx.subst, rawTy);
         let cname = cinfo.csiConceptName;
         if (typeContainsError(zt)) Ok(())
-        else if (constraintListContainsEq(ctx, givenClosure, cname, [zt])) Ok(())
-        else match zt {
-            TyVar(_) -> {
-                let vname = unwrapOr(capVarKeyOpt(zt), "");
-                let vkey = cname + "#V:" + vname;
-                if (!mapContains(visited, vkey)) {
-                    mapInsert(visited, vkey, true);
-                    match mapGet(capAdj, vname) {
-                        Some(targets) -> tryForEach(targets, entry -> {
-                            let (capTy, capSp, capChain) = entry;
-                            let useSp = if (sp.fileId != 0) sp else capSp;
-                            let nextChain = listAppend(capChain, Cons(formatConceptObligation(cname, [zt]), chain));
-                            dischargeAutoConceptRec(ctx, cinfo, capTy, useSp, origin, given, givenClosure, capAdj, residual, visited, nextChain, depth + 1)
-                        }),
-                        None -> Ok(()),
-                    }?
-                };
-                pushResidualWantedWithChain(residual, cname, [zt], sp, origin, chain);
-                Ok(())
-            },
-            TyFresh(_) -> {
-                let vname = unwrapOr(capVarKeyOpt(zt), "");
-                let vkey = cname + "#V:" + vname;
-                if (!mapContains(visited, vkey)) {
-                    mapInsert(visited, vkey, true);
-                    match mapGet(capAdj, vname) {
-                        Some(targets) -> tryForEach(targets, entry -> {
-                            let (capTy, capSp, capChain) = entry;
-                            let useSp = if (sp.fileId != 0) sp else capSp;
-                            let nextChain = listAppend(capChain, Cons(formatConceptObligation(cname, [zt]), chain));
-                            dischargeAutoConceptRec(ctx, cinfo, capTy, useSp, origin, given, givenClosure, capAdj, residual, visited, nextChain, depth + 1)
-                        }),
-                        None -> Ok(()),
-                    }?
-                };
-                pushResidualWantedWithChain(residual, cname, [zt], sp, origin, chain);
-                Ok(())
-            },
-            TyCon("$PureCap") -> Ok(()),
-            TyCon("$Cap") ->
-                if (cname == "NoScoped") Ok(())
-                else Err(typeErrNotes(
-                    sp,
-                    "Opaque closure capability does not satisfy '" + prettySymbolName(cname) + "'",
-                    chainToNotes(chain),
-                    None
-                )),
-            TyCon(name) if (isSkolemTypeName(name)) ->
-                if (cname == "NoScoped") Ok(())
-                else Err(typeErrNotes(
-                    sp,
-                    "Unsatisfied constraint '" + prettySymbolName(cname) + "' for (" + prettyType(zt) + ")",
-                    chainToNotes(chain),
-                    None
-                )),
-            _ -> match findMatchedConceptInst(ctx, cname, [zt]) {
-                Some((true, _, _, _, _, _)) -> Err(formatAutoNegativeErr(cname, zt, sp, chain)),
-                Some((false, instCs, instTargetTys, sub, _, _)) -> {
-                    bindMatchedModesList(ctx.subst, applyExplicitSubstList(instTargetTys, sub), [zt], sp)?;
-                    let nextChain = Cons(formatConceptObligation(cname, [zt]), chain);
-                    checkAutoSuperNegative(ctx, cinfo, zt, sp, chain)?;
-                    match cinfo.csiSuperclasses {
-                        Nil -> Ok(()),
-                        supers -> {
-                            let supSub = buildPairMap(cinfo.csiTypeParams, [zt]);
-                            dischargeSubConstraints(ctx, supers, supSub, sp, origin, given, capAdj, residual, nextChain, Nil, depth + 1)
-                        },
-                    }?;
-                    dischargeSubConstraints(ctx, instCs, sub, sp, origin, given, capAdj, residual, nextChain, Nil, depth + 1)
-                },
-                None -> {
-                    checkAutoSuperNegative(ctx, cinfo, zt, sp, chain)?;
-                    if (hasNonModeTypeVar(ftvOrdered(zt)) && anyAutoInstCanUnify(ctx, cinfo, zt)) {
-                        pushResidualWantedWithChain(residual, cname, [zt], sp, origin, chain);
+        else {
+            let gKeyOpt = groundAutoKeyOpt(cname, zt);
+            let hitCache = match gKeyOpt {
+                Some(gk) -> mapContains(residual.rbAutoOk, gk),
+                None -> false,
+            };
+            if (hitCache) Ok(())
+            else if (match givenClosure { Nil -> false, _ -> constraintListContainsEq(ctx, givenClosure, cname, [zt]) }) Ok(())
+            else {
+                let isRootVisited = mapLen(visited) == 0;
+                let prevResLen = mapLen(residual.rbSeen);
+                let prevSubLen = substLen(ctx.subst);
+                let localCycle = cell false;
+                let res: Result Void String = match zt {
+                    TyVar(_) -> {
+                        let vname = unwrapOr(capVarKeyOpt(zt), "");
+                        let vkey = cname + "#V:" + vname;
+                        if (!mapContains(visited, vkey)) {
+                            mapInsert(visited, vkey, true);
+                            match mapGet(capAdj, vname) {
+                                Some(targets) -> tryForEach(targets, entry -> {
+                                    let (capTy, capSp, capChain) = entry;
+                                    let useSp = if (sp.fileId != 0) sp else capSp;
+                                    let nextChain = prependCapStrChain(capChain, Cons(AcObl(cname, zt), chain));
+                                    dischargeAutoConceptRec(ctx, cinfo, capTy, useSp, origin, given, givenClosure, capAdj, residual, visited, nextChain, localCycle, depth + 1)
+                                }),
+                                None -> Ok(()),
+                            }?
+                        } else {
+                            localCycle <- true
+                        };
+                        pushResidualWantedWithChain(residual, cname, [zt], sp, origin, autoChainToStrings(chain));
                         Ok(())
-                    } else {
-                        let supChain = Cons(formatConceptObligation(cname, [zt]), chain);
-                        tryForEach(collectTransitiveAutoSupers(ctx, cname), sname ->
-                            match findMatchedConceptInst(ctx, sname, [zt]) {
-                                Some((false, _, _, _, _, _)) -> match ctxGetConceptSpec(ctx, sname) {
-                                    Some(sinfo) ->
-                                        dischargeAutoConceptRec(ctx, sinfo, zt, sp, origin, given, givenClosure, capAdj, residual, visited, supChain, depth + 1),
-                                    None -> Ok(()),
-                                },
-                                _ -> Ok(()),
+                    },
+                    TyFresh(_) -> {
+                        let vname = unwrapOr(capVarKeyOpt(zt), "");
+                        let vkey = cname + "#V:" + vname;
+                        if (!mapContains(visited, vkey)) {
+                            mapInsert(visited, vkey, true);
+                            match mapGet(capAdj, vname) {
+                                Some(targets) -> tryForEach(targets, entry -> {
+                                    let (capTy, capSp, capChain) = entry;
+                                    let useSp = if (sp.fileId != 0) sp else capSp;
+                                    let nextChain = prependCapStrChain(capChain, Cons(AcObl(cname, zt), chain));
+                                    dischargeAutoConceptRec(ctx, cinfo, capTy, useSp, origin, given, givenClosure, capAdj, residual, visited, nextChain, localCycle, depth + 1)
+                                }),
+                                None -> Ok(()),
+                            }?
+                        } else {
+                            localCycle <- true
+                        };
+                        pushResidualWantedWithChain(residual, cname, [zt], sp, origin, autoChainToStrings(chain));
+                        Ok(())
+                    },
+                    TyCon("$PureCap") -> Ok(()),
+                    TyCon("$Cap") ->
+                        if (cname == "NoScoped") Ok(())
+                        else Err(typeErrNotes(
+                            sp,
+                            "Opaque closure capability does not satisfy '" + prettySymbolName(cname) + "'",
+                            chainToNotes(autoChainToStrings(chain)),
+                            None
+                        )),
+                    TyCon(name) if (isSkolemTypeName(name)) ->
+                        if (cname == "NoScoped") Ok(())
+                        else Err(typeErrNotes(
+                            sp,
+                            "Unsatisfied constraint '" + prettySymbolName(cname) + "' for (" + prettyType(zt) + ")",
+                            chainToNotes(autoChainToStrings(chain)),
+                            None
+                        )),
+                    _ -> match findMatchedConceptInst(ctx, cname, [zt]) {
+                        Some((true, _, _, _, _, _)) -> Err(formatAutoNegativeErr(cname, zt, sp, chain)),
+                        Some((false, instCs, instTargetTys, sub, _, _)) -> {
+                            bindMatchedModesList(ctx.subst, applyExplicitSubstList(instTargetTys, sub), [zt], sp)?;
+                            checkAutoSuperNegative(ctx, cinfo, zt, sp, chain)?;
+                            let hasSupers = match cinfo.csiSuperclasses { Nil -> false, _ -> true };
+                            let hasInstCs = match instCs { Nil -> false, _ -> true };
+                            if (!hasSupers && !hasInstCs) Ok(())
+                            else {
+                                let nextChainStr = Cons(formatConceptObligation(cname, [zt]), autoChainToStrings(chain));
+                                match cinfo.csiSuperclasses {
+                                    Nil -> Ok(()),
+                                    supers -> {
+                                        let supSub = buildPairMap(cinfo.csiTypeParams, [zt]);
+                                        dischargeSubConstraints(ctx, supers, supSub, sp, origin, given, capAdj, residual, nextChainStr, Nil, depth + 1)
+                                    },
+                                }?;
+                                dischargeSubConstraints(ctx, instCs, sub, sp, origin, given, capAdj, residual, nextChainStr, Nil, depth + 1)
                             }
-                        )?;
-                        match zt {
-                            TyVoid -> Ok(()),
-                            TyArr(c, _, _) -> {
-                                let zc = zonkType(ctx.subst, c);
-                                let nextChain = Cons(formatConceptObligation(cname, [zt]), chain);
-                                match zc {
+                        },
+                        None -> {
+                            checkAutoSuperNegative(ctx, cinfo, zt, sp, chain)?;
+                            let isGround = match gKeyOpt { Some(_) -> true, None -> false };
+                            if (!isGround && hasNonModeTypeVar(ftvOrdered(zt)) && anyAutoInstCanUnify(ctx, cinfo, zt)) {
+                                pushResidualWantedWithChain(residual, cname, [zt], sp, origin, autoChainToStrings(chain));
+                                Ok(())
+                            } else {
+                                let nextChain = Cons(AcObl(cname, zt), chain);
+                                match collectTransitiveAutoSupers(ctx, cname) {
+                                    Nil -> Ok(()),
+                                    supers -> tryForEach(supers, sname ->
+                                        match findMatchedConceptInst(ctx, sname, [zt]) {
+                                            Some((false, _, _, _, _, _)) -> match ctxGetConceptSpec(ctx, sname) {
+                                                Some(sinfo) ->
+                                                    dischargeAutoConceptRec(ctx, sinfo, zt, sp, origin, given, givenClosure, capAdj, residual, visited, nextChain, localCycle, depth + 1),
+                                                None -> Ok(()),
+                                            },
+                                            _ -> Ok(()),
+                                        }
+                                    ),
+                                }?;
+                                match zt {
                                     TyVoid -> Ok(()),
-                                    TyCon("$PureCap") -> Ok(()),
-                                    TyCon("$Cap") ->
-                                        if (cname == "NoScoped") Ok(())
-                                        else Err(typeErrNotes(
-                                            sp,
-                                            "Opaque closure type '" + prettyType(normalizeDiagTypeVars(zt)) + "' does not satisfy '" + prettySymbolName(cname) + "'",
-                                            chainToNotes(chain),
-                                            None
-                                        )),
-                                    _ -> dischargeAutoConceptRec(ctx, cinfo, zc, sp, origin, given, givenClosure, capAdj, residual, visited, nextChain, depth + 1),
-                                }
-                            },
-                            TyTuple(es) -> {
-                                let nextChain = Cons(formatConceptObligation(cname, [zt]), chain);
-                                tryForEach(es, el ->
-                                    dischargeAutoConceptRec(ctx, cinfo, el, sp, origin, given, givenClosure, capAdj, residual, visited, nextChain, depth + 1)
-                                )
-                            },
-                            TyCon(name) -> match ctxGetAdt(ctx, name) {
-                                Some(ainfo) -> match autoConceptAndSupersTransparentToAdt(ctx, cinfo, ainfo) {
-                                    Some(blockC) ->
-                                        Err(typeErrHint(
-                                            sp,
-                                            "Opaque type '" + prettySymbolName(name) + "' does not automatically implement auto concept '" + prettySymbolName(blockC) + "'",
-                                            "define 'instance " + prettySymbolName(blockC) + " " + prettySymbolName(name) + "' in the defining package of the type or concept"
-                                        )),
-                                    None -> {
-                                        let key = cname + "#T:" + typeIdentityKey(zt);
-                                        if (mapContains(visited, key)) Ok(())
-                                        else {
-                                            mapInsert(visited, key, true);
-                                            let nextChain = Cons(formatConceptObligation(cname, [zt]), chain);
-                                            tryForEach(ainfo.variants, (v: VariantInfo) ->
-                                                tryForEach(v.fieldTypes, ft ->
-                                                    dischargeAutoConceptRec(ctx, cinfo, ft, sp, origin, given, givenClosure, capAdj, residual, visited, nextChain, depth + 1)
-                                                )
-                                            )
+                                    TyArr(c, _, _) -> {
+                                        let zc = zonkType(ctx.subst, c);
+                                        match zc {
+                                            TyVoid -> Ok(()),
+                                            TyCon("$PureCap") -> Ok(()),
+                                            TyCon("$Cap") ->
+                                                if (cname == "NoScoped") Ok(())
+                                                else Err(typeErrNotes(
+                                                    sp,
+                                                    "Opaque closure type '" + prettyType(normalizeDiagTypeVars(zt)) + "' does not satisfy '" + prettySymbolName(cname) + "'",
+                                                    chainToNotes(autoChainToStrings(chain)),
+                                                    None
+                                                )),
+                                            _ -> dischargeAutoConceptRec(ctx, cinfo, zc, sp, origin, given, givenClosure, capAdj, residual, visited, nextChain, localCycle, depth + 1),
                                         }
                                     },
-                                },
-                                None -> Ok(()),
-                            },
-                            TyComp(_, _) -> {
-                                let (headTy, targs) = unrollTyComp(zt, Nil);
-                                let nextChain = Cons(formatConceptObligation(cname, [zt]), chain);
-                                match headTy {
-                                    TyCon(baseName) -> match ctxGetAdt(ctx, baseName) {
+                                    TyTuple(es) ->
+                                        tryForEach(es, el ->
+                                            dischargeAutoConceptRec(ctx, cinfo, el, sp, origin, given, givenClosure, capAdj, residual, visited, nextChain, localCycle, depth + 1)
+                                        ),
+                                    TyCon(name) -> match ctxGetAdt(ctx, name) {
                                         Some(ainfo) -> match autoConceptAndSupersTransparentToAdt(ctx, cinfo, ainfo) {
                                             Some(blockC) ->
                                                 Err(typeErrHint(
                                                     sp,
-                                                    "Opaque type '" + prettySymbolName(baseName) + "' does not automatically implement auto concept '" + prettySymbolName(blockC) + "'",
-                                                    "define 'instance " + prettySymbolName(blockC) + " (" + prettyType(normalizeDiagTypeVars(zt)) + ")' in the defining package of the type or concept"
+                                                    "Opaque type '" + prettySymbolName(name) + "' does not automatically implement auto concept '" + prettySymbolName(blockC) + "'",
+                                                    "define 'instance " + prettySymbolName(blockC) + " " + prettySymbolName(name) + "' in the defining package of the type or concept"
                                                 )),
                                             None -> {
-                                                let key = cname + "#T:" + typeIdentityKey(zt);
-                                                if (mapContains(visited, key)) Ok(())
-                                                else {
+                                                let key = cname + "#T:" + name;
+                                                if (mapContains(visited, key)) {
+                                                    localCycle <- true;
+                                                    Ok(())
+                                                } else {
                                                     mapInsert(visited, key, true);
-                                                    let sub = buildPairMap(ainfo.typeParams, targs);
                                                     tryForEach(ainfo.variants, (v: VariantInfo) ->
                                                         tryForEach(v.fieldTypes, ft ->
-                                                            dischargeAutoConceptRec(ctx, cinfo, applyExplicitSubst(ft, sub), sp, origin, given, givenClosure, capAdj, residual, visited, nextChain, depth + 1)
+                                                            dischargeAutoConceptRec(ctx, cinfo, ft, sp, origin, given, givenClosure, capAdj, residual, visited, nextChain, localCycle, depth + 1)
                                                         )
                                                     )
                                                 }
                                             },
                                         },
-                                        None -> tryForEach(targs, ta ->
-                                            dischargeAutoConceptRec(ctx, cinfo, ta, sp, origin, given, givenClosure, capAdj, residual, visited, nextChain, depth + 1)
-                                        ),
+                                        None -> Ok(()),
                                     },
-                                    TyVar(_) -> {
-                                        pushResidualWantedWithChain(residual, cname, [zt], sp, origin, chain);
-                                        Ok(())
+                                    TyComp(_, _) -> {
+                                        let (headTy, targs) = unrollTyComp(zt, Nil);
+                                        match headTy {
+                                            TyCon(baseName) -> match ctxGetAdt(ctx, baseName) {
+                                                Some(ainfo) -> match autoConceptAndSupersTransparentToAdt(ctx, cinfo, ainfo) {
+                                                    Some(blockC) ->
+                                                        Err(typeErrHint(
+                                                            sp,
+                                                            "Opaque type '" + prettySymbolName(baseName) + "' does not automatically implement auto concept '" + prettySymbolName(blockC) + "'",
+                                                            "define 'instance " + prettySymbolName(blockC) + " (" + prettyType(normalizeDiagTypeVars(zt)) + ")' in the defining package of the type or concept"
+                                                        )),
+                                                    None -> {
+                                                        let key = cname + "#T:" + typeIdentityKey(zt);
+                                                        if (mapContains(visited, key)) {
+                                                            localCycle <- true;
+                                                            Ok(())
+                                                        } else {
+                                                            mapInsert(visited, key, true);
+                                                            let sub = buildPairMap(ainfo.typeParams, targs);
+                                                            tryForEach(ainfo.variants, (v: VariantInfo) ->
+                                                                tryForEach(v.fieldTypes, ft ->
+                                                                    dischargeAutoConceptRec(ctx, cinfo, applyExplicitSubst(ft, sub), sp, origin, given, givenClosure, capAdj, residual, visited, nextChain, localCycle, depth + 1)
+                                                                )
+                                                            )
+                                                        }
+                                                    },
+                                                },
+                                                None -> tryForEach(targs, ta ->
+                                                    dischargeAutoConceptRec(ctx, cinfo, ta, sp, origin, given, givenClosure, capAdj, residual, visited, nextChain, localCycle, depth + 1)
+                                                ),
+                                            },
+                                            TyVar(_) -> {
+                                                pushResidualWantedWithChain(residual, cname, [zt], sp, origin, autoChainToStrings(chain));
+                                                Ok(())
+                                            },
+                                            TyFresh(_) -> {
+                                                pushResidualWantedWithChain(residual, cname, [zt], sp, origin, autoChainToStrings(chain));
+                                                Ok(())
+                                            },
+                                            _ -> Err(typeErrNotes(
+                                                sp,
+                                                "No instance of '" + prettySymbolName(cname) + "' for '" + prettyType(normalizeDiagTypeVars(zt)) + "'",
+                                                chainToNotes(autoChainToStrings(chain)),
+                                                None
+                                            )),
+                                        }
                                     },
-                                    TyFresh(_) -> {
-                                        pushResidualWantedWithChain(residual, cname, [zt], sp, origin, chain);
-                                        Ok(())
-                                    },
-                                    _ -> Err(typeErrNotes(
-                                        sp,
-                                        "No instance of '" + prettySymbolName(cname) + "' for '" + prettyType(normalizeDiagTypeVars(zt)) + "'",
-                                        chainToNotes(chain),
-                                        None
-                                    )),
+                                    _ -> Ok(()),
                                 }
-                            },
-                            _ -> Ok(()),
-                        }
-                    }
-                },
-            },
+                            }
+                        },
+                    },
+                };
+                match res {
+                    Err(e) -> Err(e),
+                    Ok(()) -> {
+                        if (!isRootVisited && @localCycle) {
+                            cycleHit <- true
+                        } else match gKeyOpt {
+                            Some(gk) ->
+                                if (mapLen(residual.rbSeen) == prevResLen && substLen(ctx.subst) == prevSubLen) {
+                                    mapInsert(residual.rbAutoOk, gk, true)
+                                },
+                            None -> (),
+                        };
+                        Ok(())
+                    },
+                }
+            }
         }
     }
+
+def dischargeAutoConcept(
+    ctx: InferCtx,
+    cinfo: ConceptSpecInfo,
+    rawTy: Type,
+    sp: Span,
+    origin: Int,
+    given: List ConstraintSpec,
+    givenClosure: List ConstraintSpec,
+    capAdj: Map String (List (Type, Span, List String)),
+    residual: ResidualBag,
+    chain: List String,
+    depth: Int
+): Result Void String =
+    dischargeAutoConceptRec(ctx, cinfo, rawTy, sp, origin, given, givenClosure, capAdj, residual, mapNew(), listMap(chain, AcStr), cell false, depth)
 
 def emitInstanceGlobalCaps(
     ctx: InferCtx,
@@ -1103,7 +1346,7 @@ def emitInstanceGlobalCaps(
     sp: Span,
     origin: Int,
     chain: List String,
-    residual: Cell (List WantedConstraint)
+    residual: ResidualBag
 ): Result Void String = match enclosingCaps {
     Nil -> Ok(()),
     ecs -> {
@@ -1142,7 +1385,7 @@ def dischargeInstCapRec(
     origin: Int,
     given: List ConstraintSpec,
     capAdj: Map String (List (Type, Span, List String)),
-    residual: Cell (List WantedConstraint),
+    residual: ResidualBag,
     chain: List String,
     depth: Int
 ): Result Void String =
@@ -1184,7 +1427,7 @@ def dischargeInstAutoRec(
     origin: Int,
     given: List ConstraintSpec,
     capAdj: Map String (List (Type, Span, List String)),
-    residual: Cell (List WantedConstraint),
+    residual: ResidualBag,
     chain: List String,
     depth: Int
 ): Result Void String =
@@ -1202,13 +1445,13 @@ def dischargeInstAutoRec(
                             if (ctxIsUnresolvedGlobal(ctx, gn)) Err("__par_need_seq__")
                             else match ctxGetGlobalValType(ctx, gn) {
                                 Some(gty) ->
-                                    dischargeAutoConceptRec(ctx, autoInfo, gty, sp, origin, given, givenClosure, capAdj, residual, mapNew(), Cons("global '" + prettySymbolName(gn) + "'", nextChain), depth + 1),
+                                    dischargeAutoConcept(ctx, autoInfo, gty, sp, origin, given, givenClosure, capAdj, residual, Cons("global '" + prettySymbolName(gn) + "'", nextChain), depth + 1),
                                 None -> Ok(()),
                             }
                         )?;
                         tryForEach(extraCaps, entry -> {
                             let (gn, gty) = entry;
-                            dischargeAutoConceptRec(ctx, autoInfo, gty, sp, origin, given, givenClosure, capAdj, residual, mapNew(), Cons("global '" + prettySymbolName(gn) + "'", nextChain), depth + 1)
+                            dischargeAutoConcept(ctx, autoInfo, gty, sp, origin, given, givenClosure, capAdj, residual, Cons("global '" + prettySymbolName(gn) + "'", nextChain), depth + 1)
                         })?
                     },
                     None -> (),
@@ -1232,7 +1475,7 @@ def dischargeConstraint(
     wc: WantedConstraint,
     given: List ConstraintSpec,
     capAdj: Map String (List (Type, Span, List String)),
-    residual: Cell (List WantedConstraint),
+    residual: ResidualBag,
     depth: Int
 ): Result Void String =
     if (depth > 32) Err(typeErr(wc.wcSpan, "Constraint resolution exceeded recursion limit for '" + wc.wcConcept + "'"))
@@ -1245,7 +1488,7 @@ def dischargeConstraint(
                     TyCon("$Cap") -> match ctxGetConceptSpec(ctx, "NoScoped") {
                         Some(nsInfo) -> {
                             let givenClosure = expandGivenClosure(ctx, given);
-                            dischargeAutoConceptRec(ctx, nsInfo, tTy, wc.wcSpan, wc.wcOrigin, given, givenClosure, capAdj, residual, mapNew(), wc.wcChain, depth + 1)
+                            dischargeAutoConcept(ctx, nsInfo, tTy, wc.wcSpan, wc.wcOrigin, given, givenClosure, capAdj, residual, wc.wcChain, depth + 1)
                         },
                         None -> Ok(()),
                     },
@@ -1307,7 +1550,7 @@ def dischargeConstraint(
             Some(cinfo) if (cinfo.csiIsAuto) -> match zArgs0 {
                 Cons(targetTy, _) -> {
                     let givenClosure = expandGivenClosure(ctx, given);
-                    dischargeAutoConceptRec(ctx, cinfo, targetTy, wc.wcSpan, wc.wcOrigin, given, givenClosure, capAdj, residual, mapNew(), wc.wcChain, depth)
+                    dischargeAutoConcept(ctx, cinfo, targetTy, wc.wcSpan, wc.wcOrigin, given, givenClosure, capAdj, residual, wc.wcChain, depth)
                 },
                 Nil -> Ok(()),
             },
@@ -1376,7 +1619,7 @@ def dischargeSubConstraints(
     origin: Int,
     given: List ConstraintSpec,
     capAdj: Map String (List (Type, Span, List String)),
-    residual: Cell (List WantedConstraint),
+    residual: ResidualBag,
     chain: List String,
     enclosingCaps: List Type,
     depth: Int
@@ -1483,7 +1726,7 @@ def dischargeTryFromConstraint(
     origin: Int,
     given: List ConstraintSpec,
     capAdj: Map String (List (Type, Span, List String)),
-    residual: Cell (List WantedConstraint),
+    residual: ResidualBag,
     enclosingCaps: List Type,
     depth: Int
 ): Result Void String = {
@@ -1535,7 +1778,7 @@ def checkGivenAutoAgainstWantedCaps(
     given: List ConstraintSpec,
     wantedAdj: Map String (List (Type, Span, List String)),
     allAdj: Map String (List (Type, Span, List String)),
-    residual: Cell (List WantedConstraint)
+    residual: ResidualBag
 ): Result Void String =
     if (mapLen(wantedAdj) == 0) Ok(())
     else match given {
@@ -1564,7 +1807,7 @@ def checkGivenAutoAgainstWantedCaps(
                                     Some(targets) -> tryForEach(targets, entry -> {
                                         let (tTy, tSp, tChain) = entry;
                                         let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [cand])]);
-                                        dischargeAutoConceptRec(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, mapNew(), nextChain, 1)
+                                        dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
                                     }),
                                     None -> Ok(()),
                                 },
@@ -1585,10 +1828,11 @@ def dischargeWantedPass(
     ctx: InferCtx,
     ws: List WantedConstraint,
     given: List ConstraintSpec,
-    originLogsOpt: Option (MutArray (Option (Cell (List ConceptQueryDep))))
+    originLogsOpt: Option (MutArray (Option (Cell (List ConceptQueryDep)))),
+    autoOkCache: Map String Bool
 ): Result (List WantedConstraint) String = {
     let (wantedAdj, allAdj) = buildCapAdjacency(ctx, ws, given);
-    let residual: Cell (List WantedConstraint) = cell Nil;
+    let residual = residualBagWithAutoOk(autoOkCache);
     tryForEach(ws, wc -> match originLogsOpt {
         Some(logs) -> {
             let savedLog = @ctx.queryLogRev;
@@ -1602,7 +1846,7 @@ def dischargeWantedPass(
         None -> dischargeConstraint(ctx, wc, given, allAdj, residual, 0),
     })?;
     checkGivenAutoAgainstWantedCaps(ctx, given, wantedAdj, allAdj, residual)?;
-    Ok(listRev(@residual))
+    Ok(listRev(@residual.rbRev))
 }
 
 def hasUipVar(ty: Type): Bool = match ty {
@@ -2162,6 +2406,7 @@ def dischargeWantedUntilStable(
     let maxRounds = listLen(ws) * 2 + listLen(@ctx.pendingFields) * 2 + listLen(@ctx.pendingNumLits) * 2 + 64;
     let round = cell 0;
     let keepGoing = cell true;
+    let autoOkCache: Map String Bool = mapNew();
     while (@keepGoing && @round < maxRounds) {
         let prev = @cur;
         let prevSubLen = substLen(ctx.subst);
@@ -2169,7 +2414,7 @@ def dischargeWantedUntilStable(
         let didValNum = validatePendingNumLitsStep(ctx)?;
         let didImpNum = improvePendingNumLitsFromWanted(ctx, prev)?;
         let didValNum2 = if (didImpNum) validatePendingNumLitsStep(ctx)? else false;
-        let next = dischargeWantedPass(ctx, prev, given, originLogsOpt)?;
+        let next = dischargeWantedPass(ctx, prev, given, originLogsOpt, autoOkCache)?;
         cur <- next;
         round <- @round + 1;
         keepGoing <- didField || didValNum || didImpNum || didValNum2 || !wantedListsStructEqual(ctx.subst, prev, next) || substLen(ctx.subst) != prevSubLen
@@ -2300,6 +2545,36 @@ def eraseDeadModeVarsInType(liveSet: Map String Bool, ty: Type): Type = match ty
     _ -> ty,
 }
 
+def typeHasModeVar(ty: Type): Bool = match ty {
+    TyVar(v) -> isModeVarName(v),
+    TyFresh(slot) -> freshSlotIsMode(slot),
+    TyVoid -> false,
+    TyCon(_) -> false,
+    TyComp(b, a) -> typeHasModeVar(b) || typeHasModeVar(a),
+    TyTuple(es) -> any(es, typeHasModeVar),
+    TyArr(m, ps, r) -> typeHasModeVar(m) || any(ps, typeHasModeVar) || typeHasModeVar(r),
+}
+
+def compoundSubtermMatchesAutoPos(autoPosTargets: List Type, ty: Type): Bool = match autoPosTargets {
+    Nil -> false,
+    _ ->
+        if (!typeHasModeVar(ty)) false
+        else match ty {
+            TyComp(b, a) ->
+                any(autoPosTargets, pat -> instancesOverlap([pat], [ty]))
+                || compoundSubtermMatchesAutoPos(autoPosTargets, b)
+                || compoundSubtermMatchesAutoPos(autoPosTargets, a),
+            TyTuple(es) ->
+                any(autoPosTargets, pat -> instancesOverlap([pat], [ty]))
+                || any(es, e -> compoundSubtermMatchesAutoPos(autoPosTargets, e)),
+            TyArr(_, ps, r) ->
+                any(autoPosTargets, pat -> instancesOverlap([pat], [ty]))
+                || any(ps, p -> compoundSubtermMatchesAutoPos(autoPosTargets, p))
+                || compoundSubtermMatchesAutoPos(autoPosTargets, r),
+            _ -> false,
+        },
+}
+
 def collectTransitiveLiveCapTargets(
     ctx: InferCtx,
     capEdges: Map String (List (Type, Span, List String, Int)),
@@ -2325,7 +2600,12 @@ def collectTransitiveLiveCapTargets(
                     (),
                 _ -> {
                     let cleanTy = eraseDeadModeVarsInType(liveSet, zt);
-                    outRev <- Cons((cleanTy, sp, chain, orig), @outRev)
+                    outRev <- Cons((cleanTy, sp, chain, orig), @outRev);
+                    forEach(ftvOrdered(zt), fv ->
+                        if (isModeVarName(fv) && !mapContains(liveSet, fv) && (mapContains(capEdges, fv) || mapContains(instCapEdges, fv))) {
+                            collectTransitiveLiveCapTargets(ctx, capEdges, instCapEdges, liveSet, fv, visited, outRev, instOutRev)
+                        }
+                    )
                 },
             }
         })
@@ -2333,6 +2613,7 @@ def collectTransitiveLiveCapTargets(
 
 def collectNestedLiveModesRec(
     ctx: InferCtx,
+    autoPosTargets: List Type,
     capEdges: Map String (List (Type, Span, List String, Int)),
     instCapEdges: Map String (List (List Type, Span, List String, Int)),
     liveSet: Map String Bool,
@@ -2347,15 +2628,23 @@ def collectNestedLiveModesRec(
             let zt = zonkType(ctx.subst, tRaw);
             match capVarKeyOpt(zt) {
                 Some(nextV) if (isModeVarName(nextV) && !mapContains(liveSet, nextV)) ->
-                    collectNestedLiveModesRec(ctx, capEdges, instCapEdges, liveSet, nextV, visited, addedRev),
+                    collectNestedLiveModesRec(ctx, autoPosTargets, capEdges, instCapEdges, liveSet, nextV, visited, addedRev),
                 Some(_) -> (),
                 None ->
-                    forEach(ftvOrdered(zt), fv ->
-                        if (isModeVarName(fv) && !mapContains(liveSet, fv) && (mapContains(capEdges, fv) || mapContains(instCapEdges, fv))) {
-                            mapInsert(liveSet, fv, true);
-                            addedRev <- Cons(fv, @addedRev)
-                        }
-                    ),
+                    if (compoundSubtermMatchesAutoPos(autoPosTargets, zt)) {
+                        forEach(ftvOrdered(zt), fv ->
+                            if (isModeVarName(fv) && !mapContains(liveSet, fv) && (mapContains(capEdges, fv) || mapContains(instCapEdges, fv))) {
+                                mapInsert(liveSet, fv, true);
+                                addedRev <- Cons(fv, @addedRev)
+                            }
+                        )
+                    } else {
+                        forEach(ftvOrdered(zt), fv ->
+                            if (isModeVarName(fv) && !mapContains(liveSet, fv) && mapContains(capEdges, fv)) {
+                                collectNestedLiveModesRec(ctx, autoPosTargets, capEdges, instCapEdges, liveSet, fv, visited, addedRev)
+                            }
+                        )
+                    },
             }
         })
     }
@@ -2466,15 +2755,20 @@ def finalizeCapsAndLocalAuto(
         }
     });
     // Preserve nested mode vars inside compound `Cap` targets (e.g. `() ->[.$m_f] String`)
-    // whenever those nested mode vars have captures or deferred instance caps, so explicit
-    // instances on the compound type retain full priority over structural field unpacking.
+    // whenever those nested mode vars have captures or deferred instance caps AND an explicit
+    // positive auto-concept instance could match the compound wrapper, so explicit instances
+    // retain full priority over structural field unpacking without exploding ModeAdt graphs.
+    let autoPosTargets = match @liveCapSourcesRev {
+        Nil -> Nil,
+        _ -> ctxAutoPosTargets(ctx),
+    };
     let worklist = cell (listMap(listRev(@liveCapSourcesRev), src -> { let (ck, _) = src; ck }));
     while (match @worklist { Cons(_, _) -> true, Nil -> false }) {
         let batch = @worklist;
         worklist <- Nil;
         let newlyAddedRev: Cell (List String) = cell Nil;
         forEach(batch, ck ->
-            collectNestedLiveModesRec(ctx, capEdges, instCapEdges, liveSet, ck, mapNew(), newlyAddedRev)
+            collectNestedLiveModesRec(ctx, autoPosTargets, capEdges, instCapEdges, liveSet, ck, mapNew(), newlyAddedRev)
         );
         forEach(listRev(@newlyAddedRev), nv -> {
             if (!mapContains(seenLiveCapSrc, nv)) {
@@ -2485,7 +2779,7 @@ def finalizeCapsAndLocalAuto(
             worklist <- Cons(nv, @worklist)
         })
     };
-    let outRev: Cell (List WantedConstraint) = cell Nil;
+    let outRev = residualBagNew();
     // 1. Emit transitively compressed `$builtin.Cap` & `$builtin.InstCap` edges for live escaping capability vars.
     forEach(listRev(@liveCapSourcesRev), src -> {
         let (ck, zc) = src;
@@ -2494,8 +2788,9 @@ def finalizeCapsAndLocalAuto(
         collectTransitiveLiveCapTargets(ctx, capEdges, instCapEdges, liveSet, ck, mapNew(), targetsRev, instTargetsRev);
         forEach(listRev(@targetsRev), entry -> {
             let (tTy, sp, chain, orig) = entry;
-            if (!typesEqual(zc, tTy)) {
-                pushResidualWantedFull(outRev, "$builtin.Cap", [zc, tTy], sp, orig, chain, Nil)
+            let cleanTy = eraseDeadModeVarsInType(liveSet, zonkType(ctx.subst, tTy));
+            if (!typesEqual(zc, cleanTy)) {
+                pushResidualWantedFull(outRev, "$builtin.Cap", [zc, cleanTy], sp, orig, chain, Nil)
             }
         });
         forEach(listRev(@instTargetsRev), ientry -> {
@@ -2540,13 +2835,13 @@ def finalizeCapsAndLocalAuto(
                         pushResidualWantedFull(outRev, rw.wcConcept, [za], rw.wcSpan, rw.wcOrigin, rw.wcChain, Nil)
                     }
                 },
-                _ -> outRev <- Cons(rw, @outRev),
+                _ -> outRev.rbRev <- Cons(rw, @outRev.rbRev),
             }
         } else {
-            outRev <- Cons(rw, @outRev)
+            outRev.rbRev <- Cons(rw, @outRev.rbRev)
         }
     );
-    listRev(@outRev)
+    listRev(@outRev.rbRev)
 }
 
 def dischargeWantedFixedPointWithLogs(
@@ -4138,10 +4433,10 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                 Nil -> Ok(()),
                 supers -> {
                     let paramSub = buildPairMap(cinfo.typeParams, instInfo.targetTypes);
-                    let supRes: Cell (List WantedConstraint) = cell Nil;
+                    let supRes = residualBagNew();
                     let emptyCapAdj: Map String (List (Type, Span, List String)) = mapNew();
                     dischargeSubConstraints(ctx, supers, paramSub, sp, -1, instInfo.constraints, emptyCapAdj, supRes, [formatConceptObligation(instInfo.conceptName, instInfo.targetTypes)], Nil, 0)?;
-                    match @supRes {
+                    match @supRes.rbRev {
                         Cons(unmet, _) -> returnPatErr(sp, "Instance '" + prettySymbolName(instInfo.conceptName) + "' is missing superclass instance '" + prettySymbolName(unmet.wcConcept) + "' for (" + joinTypeListStr(unmet.wcArgs) + ")"),
                         Nil -> Ok(()),
                     }
