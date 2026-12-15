@@ -20,7 +20,7 @@ use ast.{
     MatchArm,
     Form, Expr,
     ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExMatch, ExField, ExTry,
+    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExMatch, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause, ExAmbigCond,
     Span, emptySpan,
     Plate, eachChild
@@ -947,6 +947,28 @@ def rewriteLoopCtrlCpsWithBreakPre(
                 },
             }
         },
+        TmApplyDir(vd, Cons(tCleanup, Cons(tBody, Nil))) if (vd.vname == "$gs$defer") ->
+            if (termIsVoidScm(tm.tscm)) {
+                let voidUnit = TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
+                let rewrittenBody = rewriteLoopCtrlCpsWithBreakPre(
+                    ctx, tBody.tspan, tBody, brkCellOpt, contCellOpt, brkPreStmts, voidUnit, v -> v
+                );
+                let deferDone = prependVoidBefore(tm.tspan, rewrittenBody, tCleanup);
+                let afterTm = guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm);
+                if (isUnitLitTerm(afterTm) && termIsVoidScm(fallbackTm.tscm)) deferDone
+                else prependVoidBefore(sp, deferDone, afterTm)
+            } else {
+                let deferFallback = prependVoidBefore(tm.tspan, tCleanup, fallbackTm);
+                rewriteLoopCtrlCpsWithBreakPre(
+                    ctx, sp, tBody, brkCellOpt, contCellOpt, brkPreStmts, deferFallback, v -> {
+                        let resName = ".defer_res_" + intToStr(kUnique(ctx));
+                        let resVd = VarDecl { vname: resName, vscm: v.tscm };
+                        let resVar = TaggedTerm { tspan: v.tspan, tscm: v.tscm, tnode: TmVar(resName) };
+                        let afterCleanup = prependVoidBefore(tm.tspan, tCleanup, k(resVar));
+                        TaggedTerm { tspan: tm.tspan, tscm: afterCleanup.tscm, tnode: TmLet(resVd, v, afterCleanup) }
+                    }
+                )
+            },
         TmBlock(stmts) ->
             rewriteLoopCtrlBlockCpsWithPre(ctx, sp, stmts, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k),
         TmLet(vd, rhs, body) -> {
@@ -1226,9 +1248,33 @@ def lowerWhileWithCtrlAndContracts(
                 None -> trueLit,
             };
             let cpsCond = rewriteLoopCtrlCpsWithBreakPre(
-                ctx, cSp, tcRaw, condBrkOpt, contCellOpt, condBreakPre, condFallback, condVal -> condVal
+                ctx, cSp, tcRaw, condBrkOpt, contCellOpt, Nil, condFallback, condVal -> condVal
             );
-            resetBoolCellBefore(cSp, condBrkOpt, resetBoolCellBefore(cSp, contCellOpt, cpsCond))
+            // Check loop invariants on condition `break` ONLY AFTER all condition-scoped
+            // `defer` cleanups have finished executing in LIFO order.
+            let cpsWithBreakInv = match (condBrkOpt, condBreakPre) {
+                (Some(cbn), Cons(_, _)) -> {
+                    let resName = ".cond_res_" + intToStr(kUnique(ctx));
+                    let resVd = VarDecl { vname: resName, vscm: ScmMono(TyCon("Bool")) };
+                    let resVar = TaggedTerm { tspan: cSp, tscm: ScmMono(TyCon("Bool")), tnode: TmVar(resName) };
+                    let chkIfBrk = TaggedTerm {
+                        tspan: cSp,
+                        tscm: ScmMono(TyVoid),
+                        tnode: TmIf(
+                            mkLoopCellGet(cSp, cbn, TyCon("Bool")),
+                            TaggedTerm { tspan: cSp, tscm: ScmMono(TyVoid), tnode: TmBlock(condBreakPre) },
+                            TaggedTerm { tspan: cSp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
+                        ),
+                    };
+                    TaggedTerm {
+                        tspan: cSp,
+                        tscm: ScmMono(TyCon("Bool")),
+                        tnode: TmLet(resVd, cpsCond, TaggedTerm { tspan: cSp, tscm: ScmMono(TyCon("Bool")), tnode: TmBlock([chkIfBrk, resVar]) }),
+                    }
+                },
+                _ -> cpsCond,
+            };
+            resetBoolCellBefore(cSp, condBrkOpt, resetBoolCellBefore(cSp, contCellOpt, cpsWithBreakInv))
         },
     };
     let effCondForChecks = mkCondHeader(Nil);
@@ -1694,6 +1740,23 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
             tspan: form.pos,
             tscm: tform,
             tnode: TmApplyDir(VarDecl { vname: "$gs$loop_continue", vscm: ScmMono(TyArr(TyVoid, Nil, TyVoid)) }, Nil),
+        },
+        ExDefer(cleanup, body) -> {
+            let tCleanup = transformForm(ctx, cleanup);
+            let tBody = transformForm(ctx, body);
+            if (termContainsAnyLoopCtrl(tBody)) {
+                let bodyTy = schemeBody(tBody.tscm);
+                let deferVd = VarDecl { vname: "$gs$defer", vscm: ScmMono(TyArr(TyVoid, [TyVoid, bodyTy], bodyTy)) };
+                TaggedTerm { tspan: form.pos, tscm: tBody.tscm, tnode: TmApplyDir(deferVd, [tCleanup, tBody]) }
+            } else if (termIsVoidScm(tBody.tscm)) {
+                prependVoidBefore(form.pos, tBody, tCleanup)
+            } else {
+                let resName = ".defer_res_" + intToStr(kUnique(ctx));
+                let resVd = VarDecl { vname: resName, vscm: tBody.tscm };
+                let resVar = TaggedTerm { tspan: body.pos, tscm: tBody.tscm, tnode: TmVar(resName) };
+                let after = prependVoidBefore(form.pos, tCleanup, resVar);
+                TaggedTerm { tspan: form.pos, tscm: tBody.tscm, tnode: TmLet(resVd, tBody, after) }
+            }
         },
         ExFor(pat, iter, b, stopOpt) ->
             lowerForExpr(ctx, form.pos, tform, pat, iter, b, stopOpt),

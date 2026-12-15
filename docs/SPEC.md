@@ -53,8 +53,9 @@ Sidra is built around five core invariants:
 Reserved keywords:
 ```text
 def      extern   if       else     while    for      break
-continue let      cell     type     data     match    concept
-instance pub      use      as       true     false    Void
+continue defer    let      cell     type     data     match
+concept  instance pub      use      as       true     false
+Void
 ```
 Contextual keywords (recognized in specific syntactic positions and valid as ordinary identifiers elsewhere, e.g., `in` in `for x in xs`, `opaque` in `pub opaque data`, `verified`, `requires`, `ensures`, `invariant`, `decreases`, `forall`, and `exists` in §3.6, and `noalloc`, `ptr`, and `init` in §11.1).
 
@@ -87,6 +88,11 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
 - `let` bindings inside blocks:
   - Simple: `let x = expr` or `let x: Type = expr`
   - Destructuring: `let (a, b) = pair`, `let Point { x, y } = p`
+- `defer` statements inside blocks (and top-level scripts):
+  - Syntax: `defer expr` or `defer { ... }` (where the cleanup expression has type `Void`).
+  - Scope & order: lexically scoped to the enclosing `{ ... }` block (not the whole function). Only `defer` statements actually reached by execution run, in strict **LIFO** (last-in, first-out) order.
+  - Evaluation & exits: when exiting a block normally, the block's result expression is evaluated first, then registered `defer` cleanups run in LIFO order, and finally the saved result value is returned. Registered `defer` cleanups also run deterministically in LIFO order on `?` (`Result`/`Option`) early return and on `break`/`continue` exiting the block; inside `while`/`for` loop bodies, `defer` executes at the end of each iteration and never accumulates across iterations.
+  - Restrictions: `break`, `continue`, and `?` may not escape a `defer` body (though loops or lambdas declared *within* the `defer` body may use their own local `break`/`continue`/`?`), and `defer` is forbidden inside contract specifications (`requires`, `ensures`, `invariant`, `decreases`) and `assert`/`assume`.
 
 ### 3.2 Control Flow
 - **Conditional**: `if cond { ... }`, `if cond { ... } else { ... }`, `if (cond) thenExpr`, or `if (cond) thenExpr else elseExpr`

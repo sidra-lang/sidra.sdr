@@ -36499,5 +36499,220 @@ assert_eq "fiber_phase2_4w_evac" "FIBER_PHASE2_ALL_OK" "$(SIDRA_FIBER_THREADS=4 
 assert_eq "fiber_phase2_1w_evac" "FIBER_PHASE2_ALL_OK" "$(SIDRA_FIBER_THREADS=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T128_DIR/fiber_phase2_test$EXE_EXT")"
 echo "PASS [fiber_phase2]: UDP Netpoller, Subprocess Pipe Netpoller, Non-blocking Async DNS Offload, CancelToken/fiberScope/fiberStats & Evacuating STW GC verified"
 PASS=$((PASS + 1))
+
+# 129. Lexical `defer`: 5-backend equivalence, ScopedPin/GCHandle cleanup, fmt idempotency, script mode & negative diagnostics
+T129_DIR="$TMP_DIR/t129_lexical_defer"
+mkdir -p "$T129_DIR"
+"$SIDRA_BIN" check --no-cache tests/defer_test.sdr > "$T129_DIR/check.out" 2>&1
+if grep -q "warning\[" "$T129_DIR/check.out"; then
+    echo "FAIL [defer_check]: unexpected warnings: $(cat "$T129_DIR/check.out")" >&2
+    exit 1
+fi
+T129_EXP="$(cat << 'EXPEOF'
+T1=body1,body2,d3,d2a,d2b,d1
+T2=23|in_block:2,inner:2,after_inner:20,shadow:3,outer:1
+T3=15:120
+T4=t_body,if_true,m0_body,m0,end,outer|f_body,if_false,m_other,end,outer
+T5=Ok(22):sub_ok,d_sub,d_val,d3,d2,d1|Err(e1):d1|Err(e2):d_sub,d2,d1|Err(e3):sub_ok,d_sub,d_val,d2,d1|Err(e4):sub_ok,d_sub,d_val,d3,d2,d1
+T6=Some(30):o2,o1|None:o1|None:o2,o1
+T7=val_d2_0,val_d1_0,work_0,post_val_0,iter_end_0,cont_blk,iter_end_1,val_d2_2,val_d1_2,work_20,post_val_20,iter_end_2,brk_blk,val_d2_3,val_d1_3,iter_end_3,after_while,fn_end
+T8=cond_0,wstep_0,wbody_0,cond_1,wstep_1,wbody_1,cond_2,f_1,fend_1,fend_2,f_3,fend_3,fend_4
+T9=Ok(49):w_0,w_1,w_2,w_3,for_10,for_20,for_30,outer|Err(wf2):w_0,w_1,w_2,outer|Err(ff20):w_0,w_1,w_2,w_3,for_10,for_20,outer
+T10=5|cls_b_1,cls_d_1,cls_b_2,cls_d_2,poly_done,nested_outer_42,nested_inner
+T11=17/0|step1/0|step2/0|open:1,open:2,close:2,close:1,open:3,close:3,open:4,open:5,close:5,close:4
+T12=1,1:inner,outer|0,1:inner|1,1:inner,outer|0,1:inner|1,1:inner,outer|0,1:inner|inner,outer
+EXPEOF
+)"
+"$SIDRA_BIN" --no-project --dev --no-cache --runtime "$SIDRA_RUNTIME" tests/defer_test.sdr -o "$T129_DIR/defer_o0$EXE_EXT"
+assert_eq "defer_native_o0" "$T129_EXP" "$("$T129_DIR/defer_o0$EXE_EXT")"
+"$SIDRA_BIN" --no-project -O2 --no-cache --runtime "$SIDRA_RUNTIME" tests/defer_test.sdr -o "$T129_DIR/defer_o2$EXE_EXT"
+assert_eq "defer_native_o2" "$T129_EXP" "$("$T129_DIR/defer_o2$EXE_EXT")"
+assert_eq "defer_core_eval" "$T129_EXP" "$("$SIDRA_BIN" eval --no-project - < tests/defer_test.sdr)"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js -O2 --no-cache tests/defer_test.sdr -o "$T129_DIR/defer.mjs"
+    assert_eq "defer_js" "$T129_EXP" "$(node "$T129_DIR/defer.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc -O2 --no-cache tests/defer_test.sdr -o "$T129_DIR/defer_wgc.wasm"
+    assert_eq "defer_wasmgc" "$T129_EXP" "$(node "$T129_DIR/defer_wgc.mjs")"
+fi
+# Real ScopedPin wrapping sys.gc.pin / unpin / isValid with `?` early exit
+cat > "$T129_DIR/scoped_pin_defer.sdr" << 'EOF'
+use sys.gc.{pin, deref, unpin, isValid}
+use std.str.intToStr
+
+data ScopedPin a {
+    spHandle: GCHandle a,
+}
+
+def scopedPinNew(val: a): ScopedPin a = ScopedPin { spHandle: pin(val) }
+def scopedPinClose(p: ScopedPin a): Void = unpin(p.spHandle)
+
+def workWithPin(fail: Bool, leakProbe: Cell (Option (GCHandle String))): Result Int String = {
+    let p = scopedPinNew("pinned-payload");
+    leakProbe <- Some(p.spHandle);
+    defer scopedPinClose(p);
+    if (!isValid(p.spHandle)) { Err("not-valid-inside")? };
+    let n = strLen(deref(p.spHandle));
+    if (fail) { Err("boom")? };
+    Ok(n)
+}
+
+def main(): Void = {
+    let probe1: Cell (Option (GCHandle String)) = cell None;
+    let r1 = workWithPin(false, probe1);
+    let alive1 = match @probe1 { Some(h) -> isValid(h), None -> true };
+    let probe2: Cell (Option (GCHandle String)) = cell None;
+    let r2 = workWithPin(true, probe2);
+    let alive2 = match @probe2 { Some(h) -> isValid(h), None -> true };
+    let s1 = match r1 { Ok(n) -> "Ok(" + intToStr(n) + ")", Err(e) -> "Err(" + e + ")" };
+    let s2 = match r2 { Ok(n) -> "Ok(" + intToStr(n) + ")", Err(e) -> "Err(" + e + ")" };
+    printLn(s1 + ":" + (if (alive1) "LEAK" else "FREED") + "|" + s2 + ":" + (if (alive2) "LEAK" else "FREED"))
+}
+EOF
+"$SIDRA_BIN" --no-project -O2 --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/scoped_pin_defer.sdr" -o "$T129_DIR/scoped_pin_defer$EXE_EXT"
+assert_eq "defer_scoped_pin_native" "Ok(14):FREED|Err(boom):FREED" "$("$T129_DIR/scoped_pin_defer$EXE_EXT")"
+# P1-1 real GCHandle regression: shadowed inner handle + `?` must NOT free inner twice or leak outer
+cat > "$T129_DIR/shadow_gchandle_defer.sdr" << 'EOF'
+use sys.gc.{pin, unpin, isValid}
+def release(h: GCHandle String): Void = if (isValid(h)) { unpin(h) } else { printLn("duplicate") }
+def cleanup(a: GCHandle String, b: GCHandle String, input: Option Int): Option Int = {
+    let handle = a;
+    {
+        let handle = b;
+        defer release(handle);
+        let _ = input?;
+        ()
+    };
+    defer release(handle);
+    Some(1)
+}
+def main(): Void = {
+    let a = pin("outer");
+    let b = pin("inner");
+    let _ = cleanup(a, b, Some(1));
+    printLn((if (isValid(a)) "outer live" else "outer freed") + "|" + (if (isValid(b)) "inner live" else "inner freed"));
+    if (isValid(a)) { unpin(a) };
+    if (isValid(b)) { unpin(b) }
+}
+EOF
+"$SIDRA_BIN" --no-project --dev --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/shadow_gchandle_defer.sdr" -o "$T129_DIR/shadow_gchandle_o0$EXE_EXT"
+assert_eq "defer_shadow_gchandle_o0" "outer freed|inner freed" "$("$T129_DIR/shadow_gchandle_o0$EXE_EXT")"
+"$SIDRA_BIN" --no-project -O2 --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/shadow_gchandle_defer.sdr" -o "$T129_DIR/shadow_gchandle_o2$EXE_EXT"
+assert_eq "defer_shadow_gchandle_o2" "outer freed|inner freed" "$("$T129_DIR/shadow_gchandle_o2$EXE_EXT")"
+# P1-2 regression: while-condition `break` must execute `defer` BEFORE checking loop `invariant`
+cat > "$T129_DIR/cond_break_defer_breaks_inv.sdr" << 'EOF'
+def main(): Void = {
+    let x = cell 0;
+    while ({
+        defer { x <- 1 };
+        break;
+        false
+    }) invariant (@x == 0) { () };
+    printLn(if (@x == 1) "broken" else "ok")
+}
+EOF
+cat > "$T129_DIR/cond_break_defer_restores_inv.sdr" << 'EOF'
+def main(): Void = {
+    let x = cell 0;
+    while ({
+        defer { x <- 0 };
+        x <- 1;
+        break;
+        false
+    }) invariant (@x == 0) { () };
+    printLn(if (@x == 0) "ok" else "broken")
+}
+EOF
+"$SIDRA_BIN" --no-project --dev --contracts=check --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/cond_break_defer_breaks_inv.sdr" -o "$T129_DIR/cb_breaks_o0$EXE_EXT"
+set +e
+T129_CB_BRK_O0_OUT="$("$T129_DIR/cb_breaks_o0$EXE_EXT" 2>&1)"
+T129_CB_BRK_O0_RC=$?
+set -e
+if [ "$T129_CB_BRK_O0_RC" -eq 0 ] || ! printf '%s\n' "$T129_CB_BRK_O0_OUT" | grep -q "invariant"; then
+    echo "FAIL [defer_cond_break_inv_o0]: expected invariant violation, rc=$T129_CB_BRK_O0_RC out=$T129_CB_BRK_O0_OUT" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --no-project -O2 --contracts=check --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/cond_break_defer_breaks_inv.sdr" -o "$T129_DIR/cb_breaks_o2$EXE_EXT"
+set +e
+T129_CB_BRK_O2_OUT="$("$T129_DIR/cb_breaks_o2$EXE_EXT" 2>&1)"
+T129_CB_BRK_O2_RC=$?
+set -e
+if [ "$T129_CB_BRK_O2_RC" -eq 0 ] || ! printf '%s\n' "$T129_CB_BRK_O2_OUT" | grep -q "invariant"; then
+    echo "FAIL [defer_cond_break_inv_o2]: expected invariant violation, rc=$T129_CB_BRK_O2_RC out=$T129_CB_BRK_O2_OUT" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --no-project --dev --contracts=check --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/cond_break_defer_restores_inv.sdr" -o "$T129_DIR/cb_restores_o0$EXE_EXT"
+assert_eq "defer_cond_break_restore_o0" "ok" "$("$T129_DIR/cb_restores_o0$EXE_EXT")"
+"$SIDRA_BIN" --no-project -O2 --contracts=check --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/cond_break_defer_restores_inv.sdr" -o "$T129_DIR/cb_restores_o2$EXE_EXT"
+assert_eq "defer_cond_break_restore_o2" "ok" "$("$T129_DIR/cb_restores_o2$EXE_EXT")"
+if command -v z3 >/dev/null 2>&1; then
+    set +e
+    T129_V_BRK_OUT="$("$SIDRA_BIN" verify --no-project --all "$T129_DIR/cond_break_defer_breaks_inv.sdr" 2>&1)"
+    T129_V_BRK_RC=$?
+    set -e
+    if [ "$T129_V_BRK_RC" -eq 0 ]; then
+        echo "FAIL [defer_verify_cond_break_inv]: expected verify to reject broken invariant after defer, out=$T129_V_BRK_OUT" >&2
+        exit 1
+    fi
+    "$SIDRA_BIN" verify --no-project --all "$T129_DIR/cond_break_defer_restores_inv.sdr" > "$T129_DIR/verify_restore.out" 2>&1
+fi
+# Script-mode top-level defer
+T129_SCRIPT_OUT="$("$SIDRA_BIN" eval --no-project 'let log = cell ""; defer { log <- @log + "D1"; printLn(@log) }; defer { log <- @log + "D2," }; log <- @log + "BODY,"')"
+assert_eq "defer_script_mode" "BODY,D2,D1" "$T129_SCRIPT_OUT"
+# Formatter idempotency + P2-1 multiline defer sibling indentation assertion
+"$SIDRA_BIN" fmt --stdout tests/defer_test.sdr > "$T129_DIR/fmt1.sdr"
+"$SIDRA_BIN" fmt --stdout "$T129_DIR/fmt1.sdr" > "$T129_DIR/fmt2.sdr"
+diff -u "$T129_DIR/fmt1.sdr" "$T129_DIR/fmt2.sdr"
+cat > "$T129_DIR/fmt_multiline_defer.sdr" << 'EOF'
+def main(): Void = {
+    defer
+        printLn("A")
+    defer printLn("B")
+    defer
+        {
+            printLn("C")
+        }
+    defer
+        if (true)
+            printLn("D")
+        else
+            printLn("E")
+    printLn("F")
+}
+EOF
+"$SIDRA_BIN" fmt --stdout "$T129_DIR/fmt_multiline_defer.sdr" > "$T129_DIR/fmt_ml1.sdr"
+diff -u "$T129_DIR/fmt_multiline_defer.sdr" "$T129_DIR/fmt_ml1.sdr"
+"$SIDRA_BIN" fmt --stdout "$T129_DIR/fmt_ml1.sdr" > "$T129_DIR/fmt_ml2.sdr"
+diff -u "$T129_DIR/fmt_ml1.sdr" "$T129_DIR/fmt_ml2.sdr"
+# Negative diagnostic checks
+t129_check_neg() {
+    local name="$1"
+    local expect="$2"
+    local code="$3"
+    printf '%s\n' "$code" > "$T129_DIR/$name.sdr"
+    set +e
+    local out
+    out="$("$SIDRA_BIN" check --no-cache "$T129_DIR/$name.sdr" 2>&1)"
+    local rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -q "$expect"; then
+        echo "FAIL [defer_neg_$name]: expected '$expect', rc=$rc out=$out" >&2
+        exit 1
+    fi
+}
+t129_check_neg "non_void" "expected \`Void\`" 'def main(): Void = { defer 42; () }'
+t129_check_neg "unused_result" "unused 'Result'" 'def mk(): Result Int String = Ok(1)
+def main(): Void = { defer mk(); () }'
+t129_check_neg "break_escape" "break.*cannot escape" 'def main(): Void = { while (true) { defer { break }; () } }'
+t129_check_neg "continue_escape" "continue.*cannot escape" 'def main(): Void = { while (true) { defer { continue }; () } }'
+t129_check_neg "try_escape_res" "cannot escape" 'def f(): Result Int String = { defer { let _ = Ok(1)?; () }; Ok(1) }
+def main(): Void = { let _ = f(); () }'
+t129_check_neg "try_escape_void" "cannot escape" 'def main(): Void = { defer { let _ = Some(1)?; () }; () }'
+t129_check_neg "outside_block" "only allowed inside" 'def main(): Void = defer ()'
+t129_check_neg "in_contract" "not allowed inside contract" 'def f(x: Int): Int
+    requires ({ defer (); x > 0 })
+= x
+def main(): Void = { let _ = f(1); () }'
+echo "PASS [lexical_defer]: 5-backend LIFO/scope/?/loop/closure parity, ScopedPin no-leak, script mode, fmt idempotency & negative diagnostics verified"
+PASS=$((PASS + 1))
 echo "All $PASS end-to-end test suites passed!"
 
