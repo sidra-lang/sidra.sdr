@@ -36520,6 +36520,7 @@ T8=cond_0,wstep_0,wbody_0,cond_1,wstep_1,wbody_1,cond_2,f_1,fend_1,fend_2,f_3,fe
 T9=Ok(49):w_0,w_1,w_2,w_3,for_10,for_20,for_30,outer|Err(wf2):w_0,w_1,w_2,outer|Err(ff20):w_0,w_1,w_2,w_3,for_10,for_20,outer
 T10=5|cls_b_1,cls_d_1,cls_b_2,cls_d_2,poly_done,nested_outer_42,nested_inner
 T11=17/0|step1/0|step2/0|open:1,open:2,close:2,close:1,open:3,close:3,open:4,open:5,close:5,close:4
+T12=1,1:inner,outer|0,1:inner|1,1:inner,outer|0,1:inner|1,1:inner,outer|0,1:inner|inner,outer
 EXPEOF
 )"
 "$SIDRA_BIN" --no-project --dev --no-cache --runtime "$SIDRA_RUNTIME" tests/defer_test.sdr -o "$T129_DIR/defer_o0$EXE_EXT"
@@ -36569,13 +36570,119 @@ def main(): Void = {
 EOF
 "$SIDRA_BIN" --no-project -O2 --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/scoped_pin_defer.sdr" -o "$T129_DIR/scoped_pin_defer$EXE_EXT"
 assert_eq "defer_scoped_pin_native" "Ok(14):FREED|Err(boom):FREED" "$("$T129_DIR/scoped_pin_defer$EXE_EXT")"
+# P1-1 real GCHandle regression: shadowed inner handle + `?` must NOT free inner twice or leak outer
+cat > "$T129_DIR/shadow_gchandle_defer.sdr" << 'EOF'
+use sys.gc.{pin, unpin, isValid}
+def release(h: GCHandle String): Void = if (isValid(h)) { unpin(h) } else { printLn("duplicate") }
+def cleanup(a: GCHandle String, b: GCHandle String, input: Option Int): Option Int = {
+    let handle = a;
+    {
+        let handle = b;
+        defer release(handle);
+        let _ = input?;
+        ()
+    };
+    defer release(handle);
+    Some(1)
+}
+def main(): Void = {
+    let a = pin("outer");
+    let b = pin("inner");
+    let _ = cleanup(a, b, Some(1));
+    printLn((if (isValid(a)) "outer live" else "outer freed") + "|" + (if (isValid(b)) "inner live" else "inner freed"));
+    if (isValid(a)) { unpin(a) };
+    if (isValid(b)) { unpin(b) }
+}
+EOF
+"$SIDRA_BIN" --no-project --dev --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/shadow_gchandle_defer.sdr" -o "$T129_DIR/shadow_gchandle_o0$EXE_EXT"
+assert_eq "defer_shadow_gchandle_o0" "outer freed|inner freed" "$("$T129_DIR/shadow_gchandle_o0$EXE_EXT")"
+"$SIDRA_BIN" --no-project -O2 --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/shadow_gchandle_defer.sdr" -o "$T129_DIR/shadow_gchandle_o2$EXE_EXT"
+assert_eq "defer_shadow_gchandle_o2" "outer freed|inner freed" "$("$T129_DIR/shadow_gchandle_o2$EXE_EXT")"
+# P1-2 regression: while-condition `break` must execute `defer` BEFORE checking loop `invariant`
+cat > "$T129_DIR/cond_break_defer_breaks_inv.sdr" << 'EOF'
+def main(): Void = {
+    let x = cell 0;
+    while ({
+        defer { x <- 1 };
+        break;
+        false
+    }) invariant (@x == 0) { () };
+    printLn(if (@x == 1) "broken" else "ok")
+}
+EOF
+cat > "$T129_DIR/cond_break_defer_restores_inv.sdr" << 'EOF'
+def main(): Void = {
+    let x = cell 0;
+    while ({
+        defer { x <- 0 };
+        x <- 1;
+        break;
+        false
+    }) invariant (@x == 0) { () };
+    printLn(if (@x == 0) "ok" else "broken")
+}
+EOF
+"$SIDRA_BIN" --no-project --dev --contracts=check --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/cond_break_defer_breaks_inv.sdr" -o "$T129_DIR/cb_breaks_o0$EXE_EXT"
+set +e
+T129_CB_BRK_O0_OUT="$("$T129_DIR/cb_breaks_o0$EXE_EXT" 2>&1)"
+T129_CB_BRK_O0_RC=$?
+set -e
+if [ "$T129_CB_BRK_O0_RC" -eq 0 ] || ! printf '%s\n' "$T129_CB_BRK_O0_OUT" | grep -q "invariant"; then
+    echo "FAIL [defer_cond_break_inv_o0]: expected invariant violation, rc=$T129_CB_BRK_O0_RC out=$T129_CB_BRK_O0_OUT" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --no-project -O2 --contracts=check --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/cond_break_defer_breaks_inv.sdr" -o "$T129_DIR/cb_breaks_o2$EXE_EXT"
+set +e
+T129_CB_BRK_O2_OUT="$("$T129_DIR/cb_breaks_o2$EXE_EXT" 2>&1)"
+T129_CB_BRK_O2_RC=$?
+set -e
+if [ "$T129_CB_BRK_O2_RC" -eq 0 ] || ! printf '%s\n' "$T129_CB_BRK_O2_OUT" | grep -q "invariant"; then
+    echo "FAIL [defer_cond_break_inv_o2]: expected invariant violation, rc=$T129_CB_BRK_O2_RC out=$T129_CB_BRK_O2_OUT" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --no-project --dev --contracts=check --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/cond_break_defer_restores_inv.sdr" -o "$T129_DIR/cb_restores_o0$EXE_EXT"
+assert_eq "defer_cond_break_restore_o0" "ok" "$("$T129_DIR/cb_restores_o0$EXE_EXT")"
+"$SIDRA_BIN" --no-project -O2 --contracts=check --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/cond_break_defer_restores_inv.sdr" -o "$T129_DIR/cb_restores_o2$EXE_EXT"
+assert_eq "defer_cond_break_restore_o2" "ok" "$("$T129_DIR/cb_restores_o2$EXE_EXT")"
+if command -v z3 >/dev/null 2>&1; then
+    set +e
+    T129_V_BRK_OUT="$("$SIDRA_BIN" verify --no-project --all "$T129_DIR/cond_break_defer_breaks_inv.sdr" 2>&1)"
+    T129_V_BRK_RC=$?
+    set -e
+    if [ "$T129_V_BRK_RC" -eq 0 ]; then
+        echo "FAIL [defer_verify_cond_break_inv]: expected verify to reject broken invariant after defer, out=$T129_V_BRK_OUT" >&2
+        exit 1
+    fi
+    "$SIDRA_BIN" verify --no-project --all "$T129_DIR/cond_break_defer_restores_inv.sdr" > "$T129_DIR/verify_restore.out" 2>&1
+fi
 # Script-mode top-level defer
 T129_SCRIPT_OUT="$("$SIDRA_BIN" eval --no-project 'let log = cell ""; defer { log <- @log + "D1"; printLn(@log) }; defer { log <- @log + "D2," }; log <- @log + "BODY,"')"
 assert_eq "defer_script_mode" "BODY,D2,D1" "$T129_SCRIPT_OUT"
-# Formatter idempotency on defer syntax
+# Formatter idempotency + P2-1 multiline defer sibling indentation assertion
 "$SIDRA_BIN" fmt --stdout tests/defer_test.sdr > "$T129_DIR/fmt1.sdr"
 "$SIDRA_BIN" fmt --stdout "$T129_DIR/fmt1.sdr" > "$T129_DIR/fmt2.sdr"
 diff -u "$T129_DIR/fmt1.sdr" "$T129_DIR/fmt2.sdr"
+cat > "$T129_DIR/fmt_multiline_defer.sdr" << 'EOF'
+def main(): Void = {
+    defer
+        printLn("A")
+    defer printLn("B")
+    defer
+        {
+            printLn("C")
+        }
+    defer
+        if (true)
+            printLn("D")
+        else
+            printLn("E")
+    printLn("F")
+}
+EOF
+"$SIDRA_BIN" fmt --stdout "$T129_DIR/fmt_multiline_defer.sdr" > "$T129_DIR/fmt_ml1.sdr"
+diff -u "$T129_DIR/fmt_multiline_defer.sdr" "$T129_DIR/fmt_ml1.sdr"
+"$SIDRA_BIN" fmt --stdout "$T129_DIR/fmt_ml1.sdr" > "$T129_DIR/fmt_ml2.sdr"
+diff -u "$T129_DIR/fmt_ml1.sdr" "$T129_DIR/fmt_ml2.sdr"
 # Negative diagnostic checks
 t129_check_neg() {
     local name="$1"
