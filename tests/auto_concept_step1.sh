@@ -3863,4 +3863,199 @@ for jobs in 1 4; do
     PASS=$((PASS + 2))
 done
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10 & R11 regressions)"
+# ============================================================================
+# 20. Astra R12 regression suite (P1-1..P1-4: Dickson strict componentwise HKT
+#     dominance & order-independent multi-param descent, O(1) kind-* validation
+#     on alias-substituted TyVars, Pass 1 raw ADT precomputation for HKT alias
+#     validation, & linear-time 22/40-layer transparent alias DAGs)
+# ============================================================================
+
+# 20.1 P1-1: Two-param one-shrinks-one-grows HKT recursion + w/v order invariance + equal-weight chain
+python3 - "$TMP_DIR" << 'PYEOF'
+import os, sys
+tmp_dir = sys.argv[1]
+def write_p1_1(fname, depth, xnm="XX", leaf="Option", w_pos="none"):
+    fx = "Stop"
+    for _ in range(depth):
+        fx = f"{xnm} ({fx})"
+    half = depth // 2
+    wx = "Stop"
+    for _ in range(half):
+        wx = f"{xnm} ({wx})"
+    wy = "Option"
+    for _ in range(depth - half):
+        wy = f"Y ({wy})"
+    w_line = f"def w: T ({wx}) ({wy}) (() -> Int) = T {{ more: None, aux: None, value: () -> 2 }}"
+    v_line = f"def v: T ({fx}) ({leaf}) (() -> Int) = T {{ more: None, aux: None, value: () -> 2 }}"
+    lines = [
+        "data T f g a { more: Option (f g a), aux: Option (g a), value: a }",
+        "data Y g a { item: g a }",
+        f"data {xnm} f g a {{ item: T f (Y g) a }}",
+        "data Stop g a { item: g a }",
+        "def need(g: () ->[Send] Int): Int = g()",
+    ]
+    if w_pos == "before":
+        lines.extend([w_line, v_line])
+    elif w_pos == "after":
+        lines.extend([v_line, w_line])
+    else:
+        lines.append(v_line)
+    lines.append("def main(): Void = { let _ = need(v.value); () }")
+    with open(os.path.join(tmp_dir, fname), "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+write_p1_1("r12_p1_1_d16_none.sdr", 16)
+write_p1_1("r12_p1_1_d16_w_before.sdr", 16, w_pos="before")
+write_p1_1("r12_p1_1_d16_w_after.sdr", 16, w_pos="after")
+write_p1_1("r12_p1_1_d16_X.sdr", 16, xnm="X")
+write_p1_1("r12_p1_1_d24_none.sdr", 24)
+write_p1_1("r12_p1_1_d16_cell_none.sdr", 16, leaf="Cell")
+write_p1_1("r12_p1_1_d16_cell_before.sdr", 16, leaf="Cell", w_pos="before")
+write_p1_1("r12_p1_1_d16_cell_after.sdr", 16, leaf="Cell", w_pos="after")
+
+eq_lines = ["data T f a { more: Option (f a), value: a }", "data X9 f a { item: T f a }"]
+for i in range(8, -1, -1):
+    eq_lines.append(f"data X{i} f a {{ item: T (X{i+1} f) a }}")
+eq_lines.append("def need(g: () ->[Send] Int): Int = g()")
+eq_lines.append("def v: T (X0 Option) (() -> Int) = T { more: None, value: () -> 2 }")
+eq_lines.append("def main(): Void = { let _ = need(v.value); () }")
+with open(os.path.join(tmp_dir, "r12_p1_1_eqweight10.sdr"), "w") as f:
+    f.write("\n".join(eq_lines) + "\n")
+PYEOF
+for nm in r12_p1_1_d16_none r12_p1_1_d16_w_before r12_p1_1_d16_w_after r12_p1_1_d16_X r12_p1_1_d24_none r12_p1_1_eqweight10; do
+    assert_check_ok_jobs "$nm" "$TMP_DIR/${nm}.sdr" 1
+    assert_check_ok_jobs "$nm" "$TMP_DIR/${nm}.sdr" 4
+done
+for nm in r12_p1_1_d16_cell_none r12_p1_1_d16_cell_before r12_p1_1_d16_cell_after; do
+    assert_check_err_jobs "$nm" "$TMP_DIR/${nm}.sdr" "Opaque closure" 1
+    assert_check_err_jobs "$nm" "$TMP_DIR/${nm}.sdr" "Opaque closure" 4
+done
+
+# 20.2 P1-2: Indirect alias K a = Keep Option (<kind-* body>) rejects unsaturated Simd/CArray
+for spec in "arr_ret:() -> a" "arr_param:a -> Int" "tuple:(a, Int)" "opt:Option a" "ida:Id a"; do
+    lbl="${spec%%:*}"
+    body="${spec#*:}"
+    cat > "$TMP_DIR/r12_p1_2_${lbl}_simd.sdr" << EOF
+type App f a = f a
+type Keep f b = f
+type Id a = a
+type K a = Keep Option (${body})
+def id(x: App (K (Simd L4)) Int): Option Int = x
+def main(): Void = ()
+EOF
+    assert_check_err_jobs "r12_p1_2_${lbl}_simd" "$TMP_DIR/r12_p1_2_${lbl}_simd.sdr" "expects 2 type arguments" 1
+    assert_check_err_jobs "r12_p1_2_${lbl}_simd" "$TMP_DIR/r12_p1_2_${lbl}_simd.sdr" "expects 2 type arguments" 4
+done
+
+cat > "$TMP_DIR/r12_p1_2_sat_simd_ok.sdr" << 'EOF'
+type App f a = f a
+type Keep f b = f
+type K a = Keep Option (() -> a)
+def id(x: App (K (Simd L4 Float32)) Int): Option Int = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r12_p1_2_sat_simd_ok" "$TMP_DIR/r12_p1_2_sat_simd_ok.sdr" 1
+assert_check_ok_jobs "r12_p1_2_sat_simd_ok" "$TMP_DIR/r12_p1_2_sat_simd_ok.sdr" 4
+
+cat > "$TMP_DIR/r12_p1_2_k4_app_sat_ok.sdr" << 'EOF'
+type App f a = f a
+type Keep f b = f
+type K4 a = Keep Option (App a Float32)
+def id(x: App (K4 (Simd L4)) Int): Option Int = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r12_p1_2_k4_app_sat_ok" "$TMP_DIR/r12_p1_2_k4_app_sat_ok.sdr" 1
+assert_check_ok_jobs "r12_p1_2_k4_app_sat_ok" "$TMP_DIR/r12_p1_2_k4_app_sat_ok.sdr" 4
+
+cat > "$TMP_DIR/r12_p1_2_fs_k_carray_bad.sdr" << 'EOF'
+type App f a = f a
+type Keep f b = f
+type K a = Keep Option (() -> a)
+def id(x: App (K (CArray N4)) Int): Option Int = x
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/r12_p1_2_fs_k_carray_ok.sdr" << 'EOF'
+type App f a = f a
+type Keep f b = f
+type K a = Keep Option (() -> a)
+def id(x: App (K (CArray N4 Int)) Int): Option Int = x
+def main(): Void = ()
+EOF
+for jobs in 1 4; do
+    set +e
+    r12_out="$(SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r12_p1_2_fs_k_carray_bad.sdr" 2>&1)"
+    r12_rc=$?
+    set -e
+    if [ "$r12_rc" -eq 0 ] || ! printf '%s\n' "$r12_out" | grep -q "expects 2 type arguments"; then
+        echo "FAIL [r12_p1_2_fs_k_carray_bad j=$jobs]: rc=$r12_rc out=$r12_out" >&2
+        exit 1
+    fi
+    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r12_p1_2_fs_k_carray_ok.sdr" >/dev/null 2>&1; then
+        echo "FAIL [r12_p1_2_fs_k_carray_ok j=$jobs]: expected --freestanding OK" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 2))
+done
+
+# 20.3 P1-3: Extracting `Erase (H (Simd L4))` / `Erase (H (CArray N4))` into a top-level alias
+cat > "$TMP_DIR/r12_p1_3_alias_h_simd_ok.sdr" << 'EOF'
+data H f { item: f Float32 }
+type Erase a = Int
+type K = Erase (H (Simd L4))
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r12_p1_3_alias_h_simd_ok" "$TMP_DIR/r12_p1_3_alias_h_simd_ok.sdr" 1
+assert_check_ok_jobs "r12_p1_3_alias_h_simd_ok" "$TMP_DIR/r12_p1_3_alias_h_simd_ok.sdr" 4
+
+cat > "$TMP_DIR/r12_p1_3_alias_k_before_h_ok.sdr" << 'EOF'
+type Erase a = Int
+type K = Erase (H (Simd L4))
+data H f { item: f Float32 }
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r12_p1_3_alias_k_before_h_ok" "$TMP_DIR/r12_p1_3_alias_k_before_h_ok.sdr" 1
+assert_check_ok_jobs "r12_p1_3_alias_k_before_h_ok" "$TMP_DIR/r12_p1_3_alias_k_before_h_ok.sdr" 4
+
+cat > "$TMP_DIR/r12_p1_3_fs_alias_h_carray_ok.sdr" << 'EOF'
+data H f { item: f Int }
+type Erase a = Int
+type K = Erase (H (CArray N4))
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+for jobs in 1 4; do
+    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r12_p1_3_fs_alias_h_carray_ok.sdr" >/dev/null 2>&1; then
+        echo "FAIL [r12_p1_3_fs_alias_h_carray_ok j=$jobs]: expected --freestanding OK" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+# 20.4 P1-4: 22-layer & 40-layer transparent alias DAG must check in linear time (< 0.5s)
+python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
+import os, subprocess, sys, time
+sidra_bin, tmp_dir = sys.argv[1], sys.argv[2]
+for n in (22, 40):
+    lines = ["type A0 a b = Int"]
+    for i in range(1, n + 1):
+        lines.append(f"type A{i} a b = A{i-1} (a, b) (a, b)")
+    lines.append(f"def id(x: A{n} Int Int): Int = x")
+    lines.append("def main(): Void = ()")
+    src = os.path.join(tmp_dir, f"r12_p1_4_alias_{n}.sdr")
+    with open(src, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    t0 = time.perf_counter()
+    r = subprocess.run([sidra_bin, "check", "--no-project", "--no-cache", src], capture_output=True, text=True, env={**os.environ, "SIDRA_JOBS": "1"})
+    dt = time.perf_counter() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [r12_p1_4_alias_{n}]: rc={r.returncode} out={r.stdout}{r.stderr}\n")
+        sys.exit(1)
+    if dt >= 0.5:
+        sys.stderr.write(f"FAIL [r12_p1_4_alias_{n}]: alias DAG blowup ({dt:.3f}s >= 0.5s)\n")
+        sys.exit(1)
+PYEOF
+PASS=$((PASS + 1))
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11 & R12 regressions)"
