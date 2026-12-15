@@ -1150,4 +1150,28 @@ assert_check_err "r2_p1_5_deep16" "$TMP_DIR/r2_p1_5_deep16.sdr" "Orphan instance
 } > "$TMP_DIR/r2_p1_5_alias_overflow.sdr"
 assert_check_err "r2_p1_5_alias_overflow" "$TMP_DIR/r2_p1_5_alias_overflow.sdr" "exceeded depth limit"
 
+# Ecosystem regression (`web.sdr`): generic concept method whose signature involves a ModeAdt (`Response`)
+# must erase dead local mode vars inside `$builtin.InstCap` / `$builtin.InstAuto` args cleanly.
+cat > "$TMP_DIR/r2_eco_service_mode_adt.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Request { reqId: Int }
+data Response { body: () -> Int }
+concept Service s req res | s req -> res {
+    def callSvc(svc: s, req: req): res
+}
+data OkSvc { OkSvc }
+instance Service OkSvc Request Response {
+    def callSvc(svc: OkSvc, req: Request): Response = Response { body: () -> req.reqId }
+}
+def (Service s Request Response, Send s) => serve(svc: s, req: Request): Int = {
+    let t = spawn(() -> {
+        let r = callSvc(svc, req);
+        (r.body)()
+    });
+    await(t)
+}
+def main(): Void = { let _ = serve(OkSvc, Request { reqId: 7 }); () }
+EOF
+assert_check_ok "r2_eco_service_mode_adt" "$TMP_DIR/r2_eco_service_mode_adt.sdr"
+
 echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1 & R2 regressions)"
