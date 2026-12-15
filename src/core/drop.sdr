@@ -6109,14 +6109,45 @@ def analyzeSummaryTerm(
             let prevSh = mapGet(varRetShapes, vd.vname);
             let prevLoc = mapGet(varLocalSrcs, vd.vname);
             let prevCls = mapGet(varClsShapes, vd.vname);
-            mapInsert(varOrigins, vd.vname, sr.seMaybeRet);
-            mapInsert(varRetShapes, vd.vname, sr.seRetShape);
-            let (vdLoc, mintedKeyOpt) = match sr.seLocalSrcs {
-                Cons(_, _) -> (sr.seLocalSrcs, None),
+            // Keep return ownership summary consistent with elaboration when `rhs` is a local projection
+            // whose source remains live in `body` without satisfying the pure-borrow move rule (Fixes R13 P0):
+            // if elaboration will borrow `rhs`, never summarize `vd` as unconditionally `RsFresh`!
+            let (effVdOrig, effVdSh, effVdLoc) =
+                if (vd.vname != "_"
+                    && !strStartsWith(vd.vname, ".defer_res_")
+                    && typeNeedsDrop(dc, schemeBody(vd.vscm))
+                    && !retShapeIsAllNone(sr.seRetShape)) {
+                    match fieldProjectionPath(dc, rhs) {
+                        Some((rhsRv, rhsRp)) if (rhsRv != vd.vname && mapContains(varRetShapes, rhsRv)) -> {
+                            let isLocalSrc = match mapGet(varOrigins, rhsRv) {
+                                Some(Cons(_, _)) -> false,
+                                _ -> true,
+                            };
+                            if (!isLocalSrc) (sr.seMaybeRet, sr.seRetShape, sr.seLocalSrcs)
+                            else {
+                                let bodyUses = collectLivePathsForVar(dc, rhsRv, body);
+                                let anyOverlap = any(bodyUses, lp -> intListIsPrefix(lp, rhsRp) || intListIsPrefix(rhsRp, lp));
+                                if (!anyOverlap
+                                    || canMoveProjAcrossPureBodyBorrowsRec(dc, [vd.vname], rhsRv, rhsRp, body)) {
+                                    (sr.seMaybeRet, sr.seRetShape, sr.seLocalSrcs)
+                                } else if (any(bodyUses, lp -> intListIsPrefix(lp, rhsRp))) {
+                                    (Nil, RsNone, Nil)
+                                } else {
+                                    (sr.seMaybeRet, RsMixed(sr.seMaybeRet), sr.seLocalSrcs)
+                                }
+                            }
+                        },
+                        _ -> (sr.seMaybeRet, sr.seRetShape, sr.seLocalSrcs),
+                    }
+                } else (sr.seMaybeRet, sr.seRetShape, sr.seLocalSrcs);
+            mapInsert(varOrigins, vd.vname, effVdOrig);
+            mapInsert(varRetShapes, vd.vname, effVdSh);
+            let (vdLoc, mintedKeyOpt) = match effVdLoc {
+                Cons(_, _) -> (effVdLoc, None),
                 Nil ->
                     if (typeNeedsDrop(dc, schemeBody(vd.vscm))
-                        && (match sr.seMaybeRet { Nil -> true, _ -> false })
-                        && !retShapeIsAllNone(sr.seRetShape)) {
+                        && (match effVdOrig { Nil -> true, _ -> false })
+                        && !retShapeIsAllNone(effVdSh)) {
                         let lk = vd.vname + "@" + intToStr(tm.tspan.start);
                         ([(lk, Nil, Nil, true)], Some(lk))
                     } else (Nil, None),
@@ -6893,6 +6924,21 @@ def varUsedInTerm(varName: String, tm: TaggedTerm): Bool = match tm.tnode {
     TmUn(_, e) -> varUsedInTerm(varName, e),
 }
 
+def fvEscapesInsideClosure(dc: DropCtx, clsEntry: String, fvIdx: Int): Bool =
+    match mapGet(dc.dcOrigFns, clsEntry) {
+        None -> true,
+        Some(origFd) -> {
+            let findNth = (xs: List VarDecl, i: Int) -> match xs {
+                Nil -> None,
+                Cons(h, t) -> if (i <= 0) Some(h.vname) else findNth(t, i - 1),
+            };
+            match findNth(origFd.fnFvs, fvIdx) {
+                Some(fvParamName) -> varEscapesInTerm(dc, fvParamName, origFd.fnBody, true),
+                None -> true,
+            }
+        },
+    }
+
 def varEscapesInTerm(dc: DropCtx, varName: String, tm: TaggedTerm, inRetPos: Bool): Bool = match tm.tnode {
     TmVar(nm) -> inRetPos && nm == varName,
     TmGlobalVar(_) -> false,
@@ -6908,11 +6954,10 @@ def varEscapesInTerm(dc: DropCtx, varName: String, tm: TaggedTerm, inRetPos: Boo
     TmLet(vd, rhs, body) ->
         varEscapesInTerm(dc, varName, rhs, false)
         || (vd.vname != varName && varEscapesInTerm(dc, varName, body, inRetPos))
-        || (match rhs.tnode {
-            TmVar(src) if (src == varName && vd.vname != varName) ->
-                varEscapesInTerm(dc, vd.vname, body, inRetPos),
-            _ -> false,
-        }),
+        || (vd.vname != "_"
+            && vd.vname != varName
+            && varEscapesInTerm(dc, varName, rhs, true)
+            && varEscapesInTerm(dc, vd.vname, body, inRetPos)),
     TmIf(c, t, e) ->
         varEscapesInTerm(dc, varName, c, false)
         || varEscapesInTerm(dc, varName, t, inRetPos)
@@ -6931,9 +6976,26 @@ def varEscapesInTerm(dc: DropCtx, varName: String, tm: TaggedTerm, inRetPos: Boo
         any(es, e -> varEscapesInTerm(dc, varName, e, inRetPos || match e.tnode { TmVar(nm) -> nm == varName, _ -> false })),
     TmMakeData(_, _, args, _, _) ->
         any(args, a -> varEscapesInTerm(dc, varName, a, true)),
-    TmMakeCls(vd, cls, cont) ->
-        any(cls.clsFvs, fv -> fv == varName)
-        || (vd.vname != varName && varEscapesInTerm(dc, varName, cont, inRetPos)),
+    TmMakeCls(vd, cls, cont) -> {
+        let capEsc = cell false;
+        let fi = cell 0;
+        let vdEscChecked = cell false;
+        let vdEsc = cell false;
+        forEach(cls.clsFvs, fv -> {
+            let k = @fi;
+            fi <- k + 1;
+            if (!@capEsc && fv == varName) {
+                if (!@vdEscChecked) {
+                    vdEscChecked <- true;
+                    vdEsc <- varEscapesInTerm(dc, vd.vname, cont, inRetPos)
+                };
+                if (@vdEsc || fvEscapesInsideClosure(dc, cls.clsEntry, k)) {
+                    capEsc <- true
+                }
+            }
+        });
+        @capEsc || (vd.vname != varName && varEscapesInTerm(dc, varName, cont, inRetPos))
+    },
     TmApplyDir(callee, args) -> {
         let idx = cell 0;
         any(args, a -> {
@@ -7488,6 +7550,16 @@ def termCapturesNameInClosure(varName: String, tm: TaggedTerm): Bool = match tm.
     TmUn(_, e) -> termCapturesNameInClosure(varName, e),
 }
 
+def withFreshClosureGates(dc: DropCtx, f: () -> a): a = {
+    let saved = mapEntries(dc.dcClosureGates);
+    forEach(saved, ((k, _)) -> { let _ = mapRemove(dc.dcClosureGates, k); () });
+    let res = f();
+    let cur = mapEntries(dc.dcClosureGates);
+    forEach(cur, ((k, _)) -> { let _ = mapRemove(dc.dcClosureGates, k); () });
+    forEach(saved, ((k, v)) -> mapInsert(dc.dcClosureGates, k, v));
+    res
+}
+
 def withHiddenPatAliases(dc: DropCtx, names: List String, f: () -> a): a = {
     let savedRev: Cell (List (String, (String, List Int, List (Type, Int, Int, Type)))) = cell Nil;
     let aliases = @dc.dcPatAliases;
@@ -7571,6 +7643,11 @@ def collectLivePathsForVar(dc: DropCtx, varName: String, tm: TaggedTerm): List (
                             let fullP = listAppend(aliasPath, rp);
                             if (!pathListContains(@fromFvRev, fullP)) fromFvRev <- Cons(fullP, @fromFvRev)
                         })
+                    } else match mapGet(dc.dcClosureGates, fv) {
+                        Some(cgi) -> forEach(cgi.cgiAllCapPaths, ((cv, cp)) ->
+                            if (cv == varName && !pathListContains(@fromFvRev, cp)) fromFvRev <- Cons(cp, @fromFvRev)
+                        ),
+                        None -> (),
                     }
                 });
                 let fromFv = listRev(@fromFvRev);
@@ -8123,7 +8200,14 @@ def analyzeMoveTarget(
                                 if (!pathListContains(@fvPsRev, p)) fvPsRev <- Cons(p, @fvPsRev),
                             _ -> (),
                         });
-                        forEach(listRev(@fvPsRev), p -> allCapPathsRev <- Cons((fv, p), @allCapPathsRev))
+                        forEach(listRev(@fvPsRev), p -> allCapPathsRev <- Cons((fv, p), @allCapPathsRev));
+                        forEach(mapGet(dc.dcClosureGates, fv), (fvCgi: ClosureGateInfo) ->
+                            forEach(fvCgi.cgiAllCapPaths, ((cv, cp)) ->
+                                if (!any(@allCapPathsRev, ((ev, ep)) -> ev == cv && intListEq(ep, cp))) {
+                                    allCapPathsRev <- Cons((cv, cp), @allCapPathsRev)
+                                }
+                            )
+                        )
                     };
                     if (fv == targetVar) {
                         if (clsEscapes) {
@@ -9049,9 +9133,9 @@ def ensureDropCompanionFn(dc: DropCtx, origName: String): String =
                     dc.dcCapPathGates <- Nil;
                     dc.dcPatAliases <- mapNew();
                     dc.dcDetachedSubCells <- Nil;
-                    let newBody = elaborateTerm(
+                    let newBody = withFreshClosureGates(dc, () -> elaborateTerm(
                         dc, origFd.fnBody, MvSoft, owned, listRev(@ownedNamesRev), liveAfter, retTarget, retTarget, false
-                    );
+                    ));
                     dc.dcScopeDepth <- savedSD;
                     dc.dcTargetDepth <- savedTD;
                     dc.dcLoopDepth <- savedLD;
@@ -9190,9 +9274,9 @@ def ensureOwnClosureEntry(
                 forEach(capAliases, ((anm, rv, ap, astps)) -> mapInsert(freshAliases, anm, (rv, ap, astps)));
                 dc.dcPatAliases <- freshAliases;
                 dc.dcDetachedSubCells <- Nil;
-                let newBody = elaborateTerm(
+                let newBody = withFreshClosureGates(dc, () -> elaborateTerm(
                     dc, origFd.fnBody, MvSoft, owned, listRev(@ownedNamesRev), liveAfter, retTarget, retTarget, false
-                );
+                ));
                 dc.dcScopeDepth <- savedSD;
                 dc.dcTargetDepth <- savedTD;
                 dc.dcLoopDepth <- savedLD;
@@ -9254,9 +9338,9 @@ def buildFlagCapturingClosureEntry(
             forEach(capAliases, ((anm, rv, ap, astps)) -> mapInsert(freshAliases, anm, (rv, ap, astps)));
             dc.dcPatAliases <- freshAliases;
             dc.dcDetachedSubCells <- Nil;
-            let newBody = elaborateTerm(
+            let newBody = withFreshClosureGates(dc, () -> elaborateTerm(
                 dc, origFd.fnBody, MvHard, owned, listRev(@ownedNamesRev), liveAfter, OtNone, OtNone, false
-            );
+            ));
             dc.dcPatAliases <- savedPA;
             dc.dcDetachedSubCells <- savedDSC;
             mapInsert(dc.dcFns, cfName, withFunBody(stubFd, newBody));
@@ -10757,7 +10841,7 @@ def collectClosureFvReadPaths(dc: DropCtx, clsEntry: String, fvIdx: Int): List (
                 Some(fvParamName) -> {
                     let savedPA = @dc.dcPatAliases;
                     dc.dcPatAliases <- mapNew();
-                    let ps = collectLivePathsForVar(dc, fvParamName, origFd.fnBody);
+                    let ps = withFreshClosureGates(dc, () -> collectLivePathsForVar(dc, fvParamName, origFd.fnBody));
                     dc.dcPatAliases <- savedPA;
                     ps
                 },
@@ -10816,20 +10900,24 @@ def termMentionsMutatingPath(dc: DropCtx, targetVar: String, targetPath: List In
             ))
         },
         TmMatch(scrut, arms) ->
-            if (!typeNeedsDrop(dc, schemeBody(tm.tscm)) && (match fieldProjectionPath(dc, tm) { Some(_) -> true, None -> false })) {
-                false
-            } else {
-                let scrutMut =
-                    if (typeNeedsDrop(dc, schemeBody(scrut.tscm))) fieldPathUsedInTerm(dc, targetVar, targetPath, scrut)
-                    else termMentionsMutatingPath(dc, targetVar, targetPath, scrut);
-                scrutMut || any(arms, (arm: CoreArm) -> {
-                    let bnds = patBoundNames(arm.caPat, Nil);
-                    if (listContainsStr(bnds, targetVar)) false
-                    else withHiddenPatAliases(dc, bnds, () ->
-                        (match arm.caGuard { Some(g) -> termMentionsMutatingPath(dc, targetVar, targetPath, g), None -> false })
-                        || termMentionsMutatingPath(dc, targetVar, targetPath, arm.caBody)
-                    )
-                })
+            match fieldProjectionPath(dc, tm) {
+                Some(_) -> false,
+                None -> {
+                    let scrutMut =
+                        if (typeNeedsDrop(dc, schemeBody(scrut.tscm)) && matchArmsMoveAnyBinding(dc, arms, MvBorrow)) {
+                            fieldPathUsedInTerm(dc, targetVar, targetPath, scrut)
+                        } else {
+                            termMentionsMutatingPath(dc, targetVar, targetPath, scrut)
+                        };
+                    scrutMut || any(arms, (arm: CoreArm) -> {
+                        let bnds = patBoundNames(arm.caPat, Nil);
+                        if (listContainsStr(bnds, targetVar)) false
+                        else withHiddenPatAliases(dc, bnds, () ->
+                            (match arm.caGuard { Some(g) -> termMentionsMutatingPath(dc, targetVar, targetPath, g), None -> false })
+                            || termMentionsMutatingPath(dc, targetVar, targetPath, arm.caBody)
+                        )
+                    })
+                },
             },
         TmMakeCls(vd, cls, cont) -> {
             let clsMut = cell false;
@@ -10893,36 +10981,52 @@ def termMentionsMutatingPath(dc: DropCtx, targetVar: String, targetPath: List In
 /// (Fixes R12 `probe.sdr` cases 13/14 & `pin.sdr` test 13).
 def canMoveProjAcrossPureBodyBorrowsRec(
     dc: DropCtx,
-    yName: String,
+    owners: List String,
     rhsRv: String,
     rhsRp: List Int,
     body: TaggedTerm
 ): Bool = {
     let nonTailSafe = (s: TaggedTerm) ->
-        !termMentionsMutatingPath(dc, yName, Nil, s)
-        && !termCapturesNameInClosure(yName, s)
+        !any(owners, o -> termMentionsMutatingPath(dc, o, Nil, s) || termCapturesNameInClosure(o, s))
         && !termMentionsMutatingPath(dc, rhsRv, rhsRp, s);
     let nonTailExprSafe = (s: TaggedTerm, isDropVal: Bool) ->
         if (isDropVal) {
-            !fieldPathUsedInTerm(dc, yName, Nil, s)
+            !any(owners, o -> fieldPathUsedInTerm(dc, o, Nil, s))
             && !fieldPathUsedInTerm(dc, rhsRv, rhsRp, s)
         } else nonTailSafe(s);
     let checkBlock = (stmts: List TaggedTerm) -> match stmts {
         Nil -> true,
-        Cons(last, Nil) -> canMoveProjAcrossPureBodyBorrowsRec(dc, yName, rhsRv, rhsRp, last),
+        Cons(last, Nil) -> canMoveProjAcrossPureBodyBorrowsRec(dc, owners, rhsRv, rhsRp, last),
         Cons(h, rest) -> nonTailExprSafe(h, typeNeedsDrop(dc, schemeBody(h.tscm))) && checkBlock(rest),
     };
     match body.tnode {
         TmBlock(stmts) -> checkBlock(stmts),
-        TmLet(bvd, brhs, bbody) ->
-            if (bvd.vname == yName) false
-            else nonTailExprSafe(brhs, typeNeedsDrop(dc, schemeBody(bvd.vscm))) && withHiddenPatAliases(dc, [bvd.vname], () ->
-                canMoveProjAcrossPureBodyBorrowsRec(dc, yName, rhsRv, rhsRp, bbody)
-            ),
+        TmLet(bvd, brhs, bbody) -> {
+            let fwdOwnerOpt =
+                if (bvd.vname != "_") {
+                    match fieldProjectionPath(dc, brhs) {
+                        Some((src, _)) if (listContainsStr(owners, src)) -> Some(src),
+                        _ -> None,
+                    }
+                } else None;
+            match fwdOwnerOpt {
+                Some(_) -> {
+                    let nextOwners = if (listContainsStr(owners, bvd.vname)) owners else Cons(bvd.vname, owners);
+                    withHiddenPatAliases(dc, [bvd.vname], () ->
+                        canMoveProjAcrossPureBodyBorrowsRec(dc, nextOwners, rhsRv, rhsRp, bbody)
+                    )
+                },
+                None ->
+                    if (listContainsStr(owners, bvd.vname)) false
+                    else nonTailExprSafe(brhs, typeNeedsDrop(dc, schemeBody(bvd.vscm))) && withHiddenPatAliases(dc, [bvd.vname], () ->
+                        canMoveProjAcrossPureBodyBorrowsRec(dc, owners, rhsRv, rhsRp, bbody)
+                    ),
+            }
+        },
         TmIf(c, t, e) ->
             nonTailSafe(c)
-            && canMoveProjAcrossPureBodyBorrowsRec(dc, yName, rhsRv, rhsRp, t)
-            && canMoveProjAcrossPureBodyBorrowsRec(dc, yName, rhsRv, rhsRp, e),
+            && canMoveProjAcrossPureBodyBorrowsRec(dc, owners, rhsRv, rhsRp, t)
+            && canMoveProjAcrossPureBodyBorrowsRec(dc, owners, rhsRv, rhsRp, e),
         _ -> !fieldPathUsedInTerm(dc, rhsRv, rhsRp, body),
     }
 }
@@ -10937,7 +11041,7 @@ def canMoveProjAcrossPureBodyBorrows(
 ): Bool =
     !isVarPathLive(liveAfter, rhsRv, rhsRp)
     && !mapContains(dc.dcDeferProtected, rhsRv)
-    && canMoveProjAcrossPureBodyBorrowsRec(dc, yName, rhsRv, rhsRp, body)
+    && canMoveProjAcrossPureBodyBorrowsRec(dc, [yName], rhsRv, rhsRp, body)
 
 /// Project an `__SdrOwnTree` mask expression down along `steps` (respecting composite direct-Drop layout).
 def projectOwnTreeMaskAlongPath(
@@ -12862,6 +12966,7 @@ def elaborateTerm(
                 let capCanonSpecsRev: Cell (List (String, String)) = cell Nil;
                 let allCapPathsRev: Cell (List (String, List Int)) = cell Nil;
                 let mutCapPathsRev: Cell (List (String, List Int)) = cell Nil;
+                let propPathGatesRev: Cell (List ClosurePathGate) = cell Nil;
                 let retGateCandsRev: Cell (List (String, String, List Int, Type, Int)) = cell Nil;
                 let anyRetPathUsedInCont = cell false;
                 let fvMayRetOrigs = getOriginList(dc.dcFvMaybeReturns, cls.clsEntry);
@@ -12973,6 +13078,42 @@ def elaborateTerm(
                             };
                             forEach(fvAllPs, p -> allCapPathsRev <- Cons((fvCanon, p), @allCapPathsRev));
                             forEach(@fvMutPsRev, p -> mutCapPathsRev <- Cons((fvCanon, p), @mutCapPathsRev))
+                        });
+                        // Propagate read-liveness, mutation paths, and (when invoked at most once in body)
+                        // transfer gates from captured local closures so nested non-escaping closures
+                        // (`let read = () -> ...; let z = () -> read(); z()`) keep captured Drop roots live
+                        // across intermediate statements (Fixes R13 P1-2)!
+                        forEach(mapGet(dc.dcClosureGates, fv), (fvCgi: ClosureGateInfo) -> {
+                            forEach(fvCgi.cgiAllCapPaths, ((cv, cp)) ->
+                                if (!any(@allCapPathsRev, ((ev, ep)) -> ev == cv && intListEq(ep, cp))) {
+                                    allCapPathsRev <- Cons((cv, cp), @allCapPathsRev)
+                                }
+                            );
+                            forEach(fvCgi.cgiMutCapPaths, ((cv, cp)) ->
+                                if (!any(@mutCapPathsRev, ((ev, ep)) -> ev == cv && intListEq(ep, cp))) {
+                                    mutCapPathsRev <- Cons((cv, cp), @mutCapPathsRev)
+                                }
+                            );
+                            let fvInvAtMostOnce = match mapGet(dc.dcOrigFns, cls.clsEntry) {
+                                Some(origFd) -> {
+                                    let findNth = (xs: List VarDecl, i: Int) -> match xs {
+                                        Nil -> None,
+                                        Cons(h, t) -> if (i <= 0) Some(h.vname) else findNth(t, i - 1),
+                                    };
+                                    match findNth(origFd.fnFvs, k) {
+                                        Some(fvParamName) -> closureInvocationCount([fvParamName], origFd.fnBody) <= 1,
+                                        None -> false,
+                                    }
+                                },
+                                None -> false,
+                            };
+                            if (fvInvAtMostOnce) {
+                                forEach(fvCgi.cgiPathGates, (cpg: ClosurePathGate) ->
+                                    if (!any(@propPathGatesRev, (g: ClosurePathGate) -> g.cpgGateCell == cpg.cpgGateCell)) {
+                                        propPathGatesRev <- Cons(cpg, @propPathGatesRev)
+                                    }
+                                )
+                            }
                         })
                     }
                 });
@@ -13062,12 +13203,13 @@ def elaborateTerm(
                 let _ = mapRemove(@dc.dcPatAliases, vd.vname);
                 let allCapPaths = listRev(@allCapPathsRev);
                 let mutCapPaths = listRev(@mutCapPathsRev);
+                let allPathGates = listAppend(pathGates, listRev(@propPathGatesRev));
                 let hasAnyCapPaths = match allCapPaths { Cons(_, _) -> true, Nil -> false };
                 let contOwnedNames =
                     if (hasCaps || hasAnyCapPaths) {
                         mapInsert(dc.dcClosureGates, vd.vname, ClosureGateInfo {
                             cgiAliases: cell [vd.vname],
-                            cgiPathGates: pathGates,
+                            cgiPathGates: allPathGates,
                             cgiAllCapPaths: allCapPaths,
                             cgiMutCapPaths: mutCapPaths,
                         });
