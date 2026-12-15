@@ -3545,4 +3545,179 @@ EOF
 assert_check_err_jobs "r9_mixed_3scc_bad" "$TMP_DIR/r9_mixed_3scc_bad.sdr" "Opaque closure" 1
 assert_check_err_jobs "r9_mixed_3scc_bad" "$TMP_DIR/r9_mixed_3scc_bad.sdr" "Opaque closure" 4
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8 & R9 regressions)"
+# ============================================================================
+# 18. Astra R10 regression suite (P1-1..P1-3: exact lossless HKT keys &
+#     well-founded growth guard on deep recursive/shared-DAG HKT types,
+#     partial Simd/CArray applications in transparent aliases, & applied
+#     UInt16/CArray freestanding visibility check when erased)
+# ============================================================================
+
+# 18.1 P1-1: Deep phantom & 70-layer HKT recursive loops + shared-DAG linear timing
+cat > "$TMP_DIR/r10_p1_1_loop_d6_ok.sdr" << 'EOF'
+type D0 a = Option a
+type D1 a = D0 (D0 a)
+type D2 a = D1 (D1 a)
+type D3 a = D2 (D2 a)
+type D4 a = D3 (D3 a)
+type D5 a = D4 (D4 a)
+type D6 a = D5 (D5 a)
+data Phantom p a { val: a }
+data Loop f a { more: Option (Loop f a), value: f a }
+def need(x: () ->[Send] Int): Int = x()
+def v: Loop (Phantom (D6 (Int))) (() -> Int) = Loop { more: None, value: Phantom { val: () -> 2 } }
+def main(): Void = { let _ = need(v.value.val); () }
+EOF
+assert_check_ok_jobs "r10_p1_1_loop_d6_ok" "$TMP_DIR/r10_p1_1_loop_d6_ok.sdr" 1
+assert_check_ok_jobs "r10_p1_1_loop_d6_ok" "$TMP_DIR/r10_p1_1_loop_d6_ok.sdr" 4
+
+cat > "$TMP_DIR/r10_p1_1_loop_d6_bad.sdr" << 'EOF'
+type D0 a = Option a
+type D1 a = D0 (D0 a)
+type D2 a = D1 (D1 a)
+type D3 a = D2 (D2 a)
+type D4 a = D3 (D3 a)
+type D5 a = D4 (D4 a)
+type D6 a = D5 (D5 a)
+data Phantom p a { val: a }
+data Loop f a { more: Option (Loop f a), value: f a }
+def need(x: () ->[Send] Int): Int = x()
+def main(): Void = {
+    let c = cell 1;
+    let v: Loop (Phantom (D6 (Int))) (() -> Int) = Loop { more: None, value: Phantom { val: () -> @c } };
+    let _ = need(v.value.val);
+    ()
+}
+EOF
+assert_check_err_jobs "r10_p1_1_loop_d6_bad" "$TMP_DIR/r10_p1_1_loop_d6_bad.sdr" "Cell Int" 1
+assert_check_err_jobs "r10_p1_1_loop_d6_bad" "$TMP_DIR/r10_p1_1_loop_d6_bad.sdr" "Cell Int" 4
+
+python3 - "$TMP_DIR" << 'PYEOF'
+import os, sys
+tmp_dir = sys.argv[1]
+t_opt, t_cell = "Option", "Cell"
+v_opt, v_cell = "Some(() -> 2)", "cell (() -> 2)"
+for _ in range(70):
+    t_opt = f"H ({t_opt})"
+    t_cell = f"H ({t_cell})"
+    v_opt = f"H {{ item: {v_opt} }}"
+    v_cell = f"H {{ item: {v_cell} }}"
+acc = "v.value" + ".item" * 70
+with open(os.path.join(tmp_dir, "r10_p1_1_loop_h70_opt_ok.sdr"), "w") as f:
+    f.write(f"""data H f a {{ item: f a }}
+data Loop f a {{ more: Option (Loop f a), value: f a }}
+def need(x: () ->[Send] Int): Int = x()
+def v: Loop ({t_opt}) (() -> Int) = Loop {{ more: None, value: {v_opt} }}
+def main(): Void = match ({acc}) {{ Some(g) -> {{ let _ = need(g); () }}, None -> () }}
+""")
+with open(os.path.join(tmp_dir, "r10_p1_1_loop_h70_cell_bad.sdr"), "w") as f:
+    f.write(f"""data H f a {{ item: f a }}
+data Loop f a {{ more: Option (Loop f a), value: f a }}
+def need(x: () ->[Send] Int): Int = x()
+def v: Loop ({t_cell}) (() -> Int) = Loop {{ more: None, value: {v_cell} }}
+def main(): Void = {{
+    let c = cell 1;
+    {acc} <- (() -> @c);
+    let _ = need(@({acc}));
+    ()
+}}
+""")
+PYEOF
+assert_check_ok_jobs "r10_p1_1_loop_h70_opt_ok" "$TMP_DIR/r10_p1_1_loop_h70_opt_ok.sdr" 1
+assert_check_ok_jobs "r10_p1_1_loop_h70_opt_ok" "$TMP_DIR/r10_p1_1_loop_h70_opt_ok.sdr" 4
+assert_check_err_jobs "r10_p1_1_loop_h70_cell_bad" "$TMP_DIR/r10_p1_1_loop_h70_cell_bad.sdr" "Opaque closure" 1
+assert_check_err_jobs "r10_p1_1_loop_h70_cell_bad" "$TMP_DIR/r10_p1_1_loop_h70_cell_bad.sdr" "Opaque closure" 4
+
+python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
+import os, subprocess, sys, time
+sidra_bin, tmp_dir = sys.argv[1], sys.argv[2]
+p64 = "Option (" * 64 + "Int" + ")" * 64
+h70 = "Option"
+for _ in range(70):
+    h70 = f"H ({h70})"
+cases = []
+for n in (15, 25):
+    lines = ["data Phantom p a { val: a }", "data Row0 f a { value: f a }"]
+    for i in range(1, n + 1):
+        lines.append(f"data Row{i} f a {{ x0: Row{i-1} f a, x1: Row{i-1} f a }}")
+    lines.append(f"data End {{ row: Row{n} (Phantom ({p64})) Int }}")
+    lines.append("def main(): Void = ()")
+    cases.append((f"phantom64_row{n}", "\n".join(lines) + "\n"))
+lines = ["data H f a { item: f a }", "data Row0 f a { value: f a }"]
+for i in range(1, 16):
+    lines.append(f"data Row{i} f a {{ x0: Row{i-1} f a, x1: Row{i-1} f a }}")
+lines.append(f"data End {{ row: Row15 ({h70}) Int }}")
+lines.append("def main(): Void = ()")
+cases.append(("h70_row15", "\n".join(lines) + "\n"))
+for label, code in cases:
+    src = os.path.join(tmp_dir, f"r10_{label}.sdr")
+    with open(src, "w") as f:
+        f.write(code)
+    env = {**os.environ, "SIDRA_JOBS": "1"}
+    t0 = time.perf_counter()
+    r = subprocess.run([sidra_bin, "check", "--no-project", "--no-cache", src], capture_output=True, text=True, env=env)
+    dt = time.perf_counter() - t0
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL [r10_{label}]: rc={r.returncode} out={r.stdout}{r.stderr}\n")
+        sys.exit(1)
+    if dt >= 0.5:
+        sys.stderr.write(f"FAIL [r10_{label}]: shared DAG blowup ({dt:.3f}s >= 0.5s)\n")
+        sys.exit(1)
+PYEOF
+PASS=$((PASS + 1))
+
+# 18.2 P1-2: Partial Simd & CArray applications through higher-order transparent aliases
+cat > "$TMP_DIR/r10_p1_2_app_simd_ok.sdr" << 'EOF'
+type App f a = f a
+def id(x: App (Simd L4) Float32): App (Simd L4) Float32 = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r10_p1_2_app_simd_ok" "$TMP_DIR/r10_p1_2_app_simd_ok.sdr" 1
+assert_check_ok_jobs "r10_p1_2_app_simd_ok" "$TMP_DIR/r10_p1_2_app_simd_ok.sdr" 4
+
+cat > "$TMP_DIR/r10_p1_2_app_simd_bad.sdr" << 'EOF'
+type App f a = f a
+def id(x: App (Simd Int) Int): App (Simd Int) Int = x
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r10_p1_2_app_simd_bad" "$TMP_DIR/r10_p1_2_app_simd_bad.sdr" "Invalid SIMD" 1
+assert_check_err_jobs "r10_p1_2_app_simd_bad" "$TMP_DIR/r10_p1_2_app_simd_bad.sdr" "Invalid SIMD" 4
+
+cat > "$TMP_DIR/r10_p1_2_unsat_simd_bad.sdr" << 'EOF'
+def id(x: Simd L4): Int = 1
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r10_p1_2_unsat_simd_bad" "$TMP_DIR/r10_p1_2_unsat_simd_bad.sdr" "expects 2 type arguments" 1
+
+cat > "$TMP_DIR/r10_p1_2_app_carray.sdr" << 'EOF'
+type App f a = f a
+def id(x: App (CArray N4) Int): App (CArray N4) Int = x
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r10_p1_2_app_carray_normal_err" "$TMP_DIR/r10_p1_2_app_carray.sdr" "only available in" 1
+for jobs in 1 4; do
+    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r10_p1_2_app_carray.sdr" >/dev/null 2>&1; then
+        echo "FAIL [r10_p1_2_app_carray_fs_ok j=$jobs]: expected --freestanding OK" >&2
+        SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r10_p1_2_app_carray.sdr" >&2 || true
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+# 18.3 P1-3: Applied UInt16/CArray head erased by transparent alias must still check --freestanding
+cat > "$TMP_DIR/r10_p1_3_erase_uint16_app.sdr" << 'EOF'
+type Erase a = Int
+def v: Erase (UInt16 Int) = 1
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r10_p1_3_erase_uint16_app" "$TMP_DIR/r10_p1_3_erase_uint16_app.sdr" "only available in" 1
+assert_check_err_jobs "r10_p1_3_erase_uint16_app" "$TMP_DIR/r10_p1_3_erase_uint16_app.sdr" "only available in" 4
+
+cat > "$TMP_DIR/r10_p1_3_erase_carray_partial.sdr" << 'EOF'
+type Erase a = Int
+def v: Erase (CArray N4) = 1
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r10_p1_3_erase_carray_partial" "$TMP_DIR/r10_p1_3_erase_carray_partial.sdr" "only available in" 1
+assert_check_err_jobs "r10_p1_3_erase_carray_partial" "$TMP_DIR/r10_p1_3_erase_carray_partial.sdr" "only available in" 4
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9 & R10 regressions)"
