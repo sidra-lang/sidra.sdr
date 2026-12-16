@@ -3,10 +3,9 @@
 
 use std.option.{Option, Some, None, mapOption, unwrapOr}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listAppend, listLen, listMap, listFilter}
+use std.list.{listRev, listAppend, listLen, listMap}
 use std.control.{Foldable, Lookup, lookup, forEach, foldl, any, all, findMap, tryForEach, tryMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
-use std.vec.{Vec, vecNew, vecPush, vecGetOr, vecSet, vecLen}
 use std.str.{intToStr, strJoin, strStartsWith, strEndsWith}
 use builtins.isFreestandingMode
 use ast.{
@@ -40,7 +39,7 @@ use infer.unify.{
     normalizeDiagTypeVars,
     VariantInfo,
     AdtInfo,
-    Kind, KStar, KCap, KArr,
+    Kind, KStar, KArr,
     ConceptInfo,
     InstanceInfo,
     WantedConstraint,
@@ -49,7 +48,7 @@ use infer.unify.{
     ConceptQueryDep,
     TySubst, tySubstNew, substInsert, substInsertSlot, substLen,
     InferCtx, modulePrefixOf, stripDotPrefix,
-    ConceptSpecInfo, FrozenInstanceInfo, ctxGetAdt, ctxContainsAdt, ctxAdtCount, ctxAdtNameAt, ctxIsModeAdt, ctxGetTyConKind, ctxGetConceptSpec, ctxIsAutoConcept, ctxGetGlobalValType, ctxIsUnresolvedGlobal, ctxIsActiveUnannPlaceholderVar, ctxConceptCount, ctxAutoPosTargets, ctxFrozenInstancesForConcept,
+    ConceptSpecInfo, FrozenInstanceInfo, ctxGetAdt, ctxContainsAdt, ctxAdtCount, ctxAdtNameAt, ctxIsModeAdt, ctxGetConceptSpec, ctxIsAutoConcept, ctxGetGlobalValType, ctxIsUnresolvedGlobal, ctxIsActiveUnannPlaceholderVar, ctxConceptCount, ctxAutoPosTargets, ctxFrozenInstancesForConcept,
     isStrictStdlibSpan,
     currentEnclosingCaps, recordEnclosingCapToCtx,
     registerInstancePrepend, instancesForConcept, recordConceptQuery,
@@ -60,7 +59,7 @@ use infer.unify.{
     zonkType, zonkTypeList, zonkScheme,
     unifyTypeLists, unifyTypes, flowTypes, adtArgVarianceAtApp, adtParamIsCap, combineFlowDir,
     renameTypeListForOverlap, overlapUnifyLists, overlapZonkList,
-    expandTypeListInner, expandScheme, buildPairMap, isTypeArgMutablePosAtApp,
+    expandTypeListInner, expandScheme, desugarTypeAliasesBestEffort, buildPairMap, isTypeArgMutablePosAtApp,
     freshKindVar, zonkKind, unifyKinds, defaultKindToStar,
     inferTypeKind, checkTypeKindStar, checkConstraintsKinds,
     unrollTyComp, tyError, isTyError, typeContainsError
@@ -1878,650 +1877,167 @@ def dischargeTryFromConstraint(
     }
 }
 
-// Instantiation-aware abstract structural entailment (`P cand ==> P targetVar`) using:
-// 1. Subpattern-preserving shape abstraction (`AutoPosProfile` + `ShapeInterner`),
-//    extended with prefix-generalized sibling subpatterns when `P` has non-linear
-//    positive instances (e.g. `instance Pod (Pair a a)`).
-// 2. Hash-consed `ShapeNode` IDs + unary HKT semantic collapsing (`ShHktFun(forcesArg)`),
-//    giving O(1) state keys and finite convergence on arbitrary HKT nesting (`Apply^N List`)
-//    and recursive HKT growth (`Grow (Comp f f f f) a`) with zero depth cutoffs.
-// 3. Unit-basis additivity (`(adt, argShapes, forcedArgIdx, forcedSubIdx)`) + Dowling-Gallier
-//    Horn-clause worklist propagation (`EntailGraph`), eliminating both 2^N bit-vector blowup
-//    (`D11`) and multi-round DFS iteration caps (`iter64`), with 100% field-order independence.
+// Exact structural entailment for given auto-concept constraints (`P cand ==> P capVar`).
+// Evaluates exact substituted & alias-expanded types via BFS with coinductive cycle detection
+// (`visited` keyed by `typeIdentityKey`), strictly honoring explicit positive instance precedence
+// (`anyPosConceptInstCanUnify`) on the instantiated type. Non-regular higher-order or
+// exponentially branching recursion that exceeds the expansion/work budget reports an explicit
+// compile-time diagnostic instead of silently truncating or hanging.
 
-data AutoPosProfile {
-    appHasUniversal: Bool,
-    appHasNonLinear: Bool,
-    appHasHktVarPat: Bool,
-    appPosInsts: List (Type, Bool),
-    appSubPats: List Type,
-    appPatHeads: Map String Bool,
-}
-
-data ShapeNode {
-    ShNonMatch,
-    ShVar,
-    ShVoid,
-    ShCon(String),
-    ShArr(Int, List Int, Int),
-    ShTuple(List Int),
-    ShComp(Int, List Int),
-    ShHktFun(List Bool),
-}
-
-data ShapeInterner {
-    siNodes: Vec ShapeNode,
-    siMap: Map String Int,
-    siNonMatch: Int,
-    siVar: Int,
-    siVoid: Int,
-}
-
-data ForcedRef {
-    FConst(Bool),
-    FNode(Int),
-}
-
-data ArgVal {
-    avShape: Int,
-    avForced: ForcedRef,
-    avPartialForced: List ForcedRef,
-}
-
-data EntailGraph {
-    egCtx: InferCtx,
-    egCinfo: ConceptSpecInfo,
-    egProf: AutoPosProfile,
-    egTargetVar: String,
-    egInterner: ShapeInterner,
-    egHktForcesArgMemo: Map String Bool,
-    egActiveProbes: List String,
-    egProbeCycleHit: Cell Bool,
-    egQueryMap: Map String Int,
-    egProven: Vec Bool,
-    egExpanded: Vec Bool,
-    egQueryMeta: Vec (Option (String, List Int, Int, Int)),
-    egWait1: Vec (List Int),
-    egWait2: Vec (List (Int, Int)),
-    egTrueHead: Cell (List Int),
-    egTrueTailRev: Cell (List Int),
-    egExpHead: Cell (List Int),
-    egExpTailRev: Cell (List Int),
-}
-
-def typeHasRepeatedVarRec(ty: Type, seen: Map String Bool): Bool = match ty {
-    TyVar(v) ->
-        if (mapContains(seen, v)) true
-        else { mapInsert(seen, v, true); false },
-    TyFresh(slot) -> {
-        let v = freshSlotName(slot);
-        if (mapContains(seen, v)) true
-        else { mapInsert(seen, v, true); false }
-    },
-    TyArr(m, ps, r) ->
-        typeHasRepeatedVarRec(m, seen)
-        || any(ps, p -> typeHasRepeatedVarRec(p, seen))
-        || typeHasRepeatedVarRec(r, seen),
-    TyTuple(es) -> any(es, e -> typeHasRepeatedVarRec(e, seen)),
-    TyComp(b, a) -> typeHasRepeatedVarRec(b, seen) || typeHasRepeatedVarRec(a, seen),
-    _ -> false,
-}
-
-def typeHasRepeatedVar(ty: Type): Bool =
-    typeHasRepeatedVarRec(ty, mapNew())
-
-def typeHasHktVarApp(ty: Type): Bool = match ty {
-    TyArr(m, ps, r) -> typeHasHktVarApp(m) || any(ps, typeHasHktVarApp) || typeHasHktVarApp(r),
-    TyTuple(es) -> any(es, typeHasHktVarApp),
-    TyComp(_, _) -> {
-        let (h, args) = unrollTyComp(ty, Nil);
-        let headIsVar = match h { TyVar(_) -> true, TyFresh(_) -> true, _ -> false };
-        headIsVar || any(args, typeHasHktVarApp)
-    },
-    _ -> false,
-}
-
-def collectPatHeads(ty: Type, heads: Map String Bool): Void = match ty {
-    TyCon(nm) -> mapInsert(heads, nm, true),
-    TyArr(m, ps, r) -> {
-        collectPatHeads(m, heads);
-        forEach(ps, p -> collectPatHeads(p, heads));
-        collectPatHeads(r, heads)
-    },
-    TyTuple(es) -> forEach(es, e -> collectPatHeads(e, heads)),
-    TyComp(b, a) -> {
-        collectPatHeads(b, heads);
-        collectPatHeads(a, heads)
-    },
-    _ -> (),
-}
-
-def addSubPatRec(ty: Type, seen: Map String Bool, outRev: Cell (List Type)): Void = match ty {
-    TyVar(_) -> (),
-    TyFresh(_) -> (),
-    _ -> {
-        let k = typeIdentityKey(ty);
-        if (!mapContains(seen, k)) {
-            mapInsert(seen, k, true);
-            outRev <- Cons(ty, @outRev)
-        };
-        collectProperSubPats(ty, seen, outRev)
-    },
-}
-
-def collectProperSubPats(ty: Type, seen: Map String Bool, outRev: Cell (List Type)): Void = match ty {
-    TyArr(m, ps, r) -> {
-        addSubPatRec(m, seen, outRev);
-        forEach(ps, p -> addSubPatRec(p, seen, outRev));
-        addSubPatRec(r, seen, outRev)
-    },
-    TyTuple(es) -> forEach(es, e -> addSubPatRec(e, seen, outRev)),
-    TyComp(_, _) -> {
-        let (_, args) = unrollTyComp(ty, Nil);
-        forEach(args, a -> addSubPatRec(a, seen, outRev))
-    },
-    _ -> (),
-}
-
-def buildAutoPosProfile(ctx: InferCtx, cname: String): AutoPosProfile = {
-    let posRev: Cell (List (Type, Bool)) = cell Nil;
-    let hasUniv = cell false;
-    let hasNL = cell false;
-    let hasHktVar = cell false;
-    let subSeen: Map String Bool = mapNew();
-    let subRev: Cell (List Type) = cell Nil;
-    let patHeads: Map String Bool = mapNew();
-    let addPat = (targetTys: List Type) -> match targetTys {
-        Cons(pat, Nil) -> {
-            match pat {
-                TyVar(_) -> hasUniv <- true,
-                TyFresh(_) -> hasUniv <- true,
-                _ -> (),
-            };
-            let isNL = typeHasRepeatedVar(pat);
-            if (isNL) hasNL <- true;
-            if (typeHasHktVarApp(pat)) hasHktVar <- true;
-            posRev <- Cons((pat, isNL), @posRev);
-            collectPatHeads(pat, patHeads);
-            collectProperSubPats(pat, subSeen, subRev)
-        },
-        _ -> (),
+def hasUniversalPosConceptInst(ctx: InferCtx, cname: String): Bool = {
+    let isUniv = (ts: List Type) -> match ts {
+        Cons(TyVar(_), Nil) -> true,
+        Cons(TyFresh(_), Nil) -> true,
+        _ -> false,
     };
     match ctx.frozenCtx {
-        Some(_) -> forEach(ctxFrozenInstancesForConcept(ctx, cname), (fi: FrozenInstanceInfo) ->
-            if (!fi.fiiIsNegative) addPat(fi.fiiTargetTypes)
+        Some(_) -> any(ctxFrozenInstancesForConcept(ctx, cname), (fi: FrozenInstanceInfo) ->
+            !fi.fiiIsNegative && isUniv(fi.fiiTargetTypes)
         ),
-        None -> forEach(instancesForConcept(ctx, cname), (inst: InstanceInfo) ->
-            if (!inst.isNegative) addPat(inst.targetTypes)
+        None -> any(instancesForConcept(ctx, cname), (inst: InstanceInfo) ->
+            !inst.isNegative && isUniv(inst.targetTypes)
         ),
-    };
-    AutoPosProfile {
-        appHasUniversal: @hasUniv,
-        appHasNonLinear: @hasNL,
-        appHasHktVarPat: @hasHktVar,
-        appPosInsts: listRev(@posRev),
-        appSubPats: listRev(@subRev),
-        appPatHeads: patHeads,
     }
 }
 
-def typeStructDepth(ty: Type): Int = match ty {
-    TyVar(_) -> 0,
-    TyFresh(_) -> 0,
-    TyVoid -> 1,
-    TyCon(_) -> 1,
-    TyArr(m, ps, r) -> {
-        let dm = typeStructDepth(m);
-        let dr = typeStructDepth(r);
-        let best = cell (if (dm > dr) dm else dr);
-        forEach(ps, p -> {
-            let dp = typeStructDepth(p);
-            if (dp > @best) best <- dp
-        });
-        1 + @best
-    },
-    TyTuple(es) -> {
-        let best = cell 0;
-        forEach(es, e -> {
-            let de = typeStructDepth(e);
-            if (de > @best) best <- de
-        });
-        1 + @best
-    },
-    TyComp(_, _) -> {
-        let (h, args) = unrollTyComp(ty, Nil);
-        let best = cell (match h { TyVar(_) -> 0, TyFresh(_) -> 0, _ -> 0 });
-        forEach(args, a -> {
-            let da = typeStructDepth(a);
-            if (da > @best) best <- da
-        });
-        1 + @best
-    },
-}
-
-def generalizeTypeAtDepth(ty: Type, depth: Int, gid: Cell Int): Type =
-    if (depth <= 0) {
-        let id = @gid;
-        gid <- id + 1;
-        TyVar("$pg_" + intToStr(id))
-    } else match ty {
-        TyVar(_) -> {
-            let id = @gid;
-            gid <- id + 1;
-            TyVar("$pg_" + intToStr(id))
-        },
-        TyFresh(_) -> {
-            let id = @gid;
-            gid <- id + 1;
-            TyVar("$pg_" + intToStr(id))
-        },
-        TyVoid -> TyVoid,
-        TyCon(nm) -> TyCon(nm),
-        TyArr(m, ps, r) ->
-            TyArr(
-                generalizeTypeAtDepth(m, depth - 1, gid),
-                listMap(ps, p -> generalizeTypeAtDepth(p, depth - 1, gid)),
-                generalizeTypeAtDepth(r, depth - 1, gid)
-            ),
-        TyTuple(es) -> TyTuple(listMap(es, e -> generalizeTypeAtDepth(e, depth - 1, gid))),
-        TyComp(_, _) -> {
-            let (h, args) = unrollTyComp(ty, Nil);
-            let gh = match h {
-                TyCon(nm) -> TyCon(nm),
-                _ -> {
-                    let id = @gid;
-                    gid <- id + 1;
-                    TyVar("$pg_" + intToStr(id))
-                },
-            };
-            foldl(args, gh, (acc, a) -> TyComp(acc, generalizeTypeAtDepth(a, depth - 1, gid)))
-        },
+def anyPosConceptInstCanUnify(ctx: InferCtx, cname: String, zt: Type): Bool =
+    match ctx.frozenCtx {
+        Some(_) -> any(ctxFrozenInstancesForConcept(ctx, cname), (fi: FrozenInstanceInfo) ->
+            !fi.fiiIsNegative && instancesOverlap(fi.fiiTargetTypes, [zt])
+        ),
+        None -> any(instancesForConcept(ctx, cname), (inst: InstanceInfo) ->
+            !inst.isNegative && instancesOverlap(inst.targetTypes, [zt])
+        ),
     }
 
-def addPrefixGenSubPatsRec(
-    ty: Type,
-    seen: Map String Bool,
-    outRev: Cell (List Type),
-    heads: Map String Bool,
-    hasHktVar: Cell Bool
-): Void = match ty {
-    TyVar(_) -> (),
-    TyFresh(_) -> (),
-    _ -> {
-        collectPatHeads(ty, heads);
-        if (typeHasHktVarApp(ty)) hasHktVar <- true;
-        let maxD = typeStructDepth(ty);
-        let d = cell 1;
-        while (@d <= maxD) {
-            let gty = generalizeTypeAtDepth(ty, @d, cell 0);
-            let k = typeIdentityKey(gty);
-            if (!mapContains(seen, k)) {
-                mapInsert(seen, k, true);
-                outRev <- Cons(gty, @outRev)
-            };
-            d <- @d + 1
-        };
-        match ty {
-            TyArr(m, ps, r) -> {
-                addPrefixGenSubPatsRec(m, seen, outRev, heads, hasHktVar);
-                forEach(ps, p -> addPrefixGenSubPatsRec(p, seen, outRev, heads, hasHktVar));
-                addPrefixGenSubPatsRec(r, seen, outRev, heads, hasHktVar)
-            },
-            TyTuple(es) -> forEach(es, e -> addPrefixGenSubPatsRec(e, seen, outRev, heads, hasHktVar)),
-            TyComp(_, _) -> {
-                let (_, args) = unrollTyComp(ty, Nil);
-                forEach(args, a -> addPrefixGenSubPatsRec(a, seen, outRev, heads, hasHktVar))
-            },
-            _ -> (),
+def countTypeNodesBounded(ty: Type, limit: Int, acc: Cell Int): Bool =
+    if (@acc > limit) false
+    else {
+        acc <- @acc + 1;
+        if (@acc > limit) false
+        else match ty {
+            TyArr(m, ps, r) ->
+                countTypeNodesBounded(m, limit, acc)
+                && all(ps, p -> countTypeNodesBounded(p, limit, acc))
+                && countTypeNodesBounded(r, limit, acc),
+            TyTuple(es) -> all(es, e -> countTypeNodesBounded(e, limit, acc)),
+            TyComp(b, a) ->
+                countTypeNodesBounded(b, limit, acc)
+                && countTypeNodesBounded(a, limit, acc),
+            _ -> true,
         }
+    }
+
+def applyExplicitSubstBounded(ty: Type, sub: Map String Type, budget: Cell Int): Option Type =
+    if (@budget <= 0) None
+    else match ty {
+        TyVar(v) -> match mapGet(sub, v) {
+            Some(rep) -> {
+                let sz = cell 0;
+                if (countTypeNodesBounded(rep, @budget, sz)) {
+                    budget <- @budget - @sz;
+                    Some(rep)
+                } else {
+                    budget <- 0;
+                    None
+                }
+            },
+            None -> {
+                budget <- @budget - 1;
+                Some(ty)
+            },
+        },
+        TyArr(m, ps, r) -> {
+            budget <- @budget - 1;
+            match applyExplicitSubstBounded(m, sub, budget) {
+                None -> None,
+                Some(m2) -> match applyExplicitSubstListBounded(ps, sub, budget) {
+                    None -> None,
+                    Some(ps2) -> match applyExplicitSubstBounded(r, sub, budget) {
+                        None -> None,
+                        Some(r2) -> Some(TyArr(m2, ps2, r2)),
+                    },
+                },
+            }
+        },
+        TyTuple(es) -> {
+            budget <- @budget - 1;
+            match applyExplicitSubstListBounded(es, sub, budget) {
+                None -> None,
+                Some(es2) -> Some(TyTuple(es2)),
+            }
+        },
+        TyComp(b, a) -> {
+            budget <- @budget - 1;
+            match applyExplicitSubstBounded(b, sub, budget) {
+                None -> None,
+                Some(b2) -> match applyExplicitSubstBounded(a, sub, budget) {
+                    None -> None,
+                    Some(a2) -> Some(TyComp(b2, a2)),
+                },
+            }
+        },
+        _ -> {
+            budget <- @budget - 1;
+            Some(ty)
+        },
+    }
+
+def applyExplicitSubstListBounded(ts: List Type, sub: Map String Type, budget: Cell Int): Option (List Type) = match ts {
+    Nil -> Some(Nil),
+    Cons(t, r) -> match applyExplicitSubstBounded(t, sub, budget) {
+        None -> None,
+        Some(t2) -> match applyExplicitSubstListBounded(r, sub, budget) {
+            None -> None,
+            Some(r2) -> Some(Cons(t2, r2)),
+        },
     },
 }
 
-def collectReachableAdtsInType(ctx: InferCtx, ty: Type, seen: Map String Bool, qRev: Cell (List String)): Void = match ty {
-    TyCon(nm) ->
-        if (!mapContains(seen, nm)) {
-            match ctxGetAdt(ctx, nm) {
-                Some(_) -> {
-                    mapInsert(seen, nm, true);
-                    qRev <- Cons(nm, @qRev)
-                },
+def hasUncheckedWantedVar(
+    ty: Type,
+    wantedAdj: Map String (List (Type, Span, List String)),
+    checkedKeys: Map String Bool
+): Bool =
+    any(ftvOrdered(ty), fv -> mapContains(wantedAdj, fv) && !mapContains(checkedKeys, fv))
+
+def countUncheckedWantedVars(
+    ty: Type,
+    wantedAdj: Map String (List (Type, Span, List String)),
+    checkedKeys: Map String Bool
+): Int = {
+    let seen: Map String Bool = mapNew();
+    let cnt = cell 0;
+    forEach(ftvOrdered(ty), fv ->
+        if (mapContains(wantedAdj, fv) && !mapContains(checkedKeys, fv) && !mapContains(seen, fv)) {
+            mapInsert(seen, fv, true);
+            cnt <- @cnt + 1
+        }
+    );
+    @cnt
+}
+
+def firstUncheckedWantedSpan(
+    cand: Type,
+    wantedAdj: Map String (List (Type, Span, List String)),
+    checkedKeys: Map String Bool
+): Span = {
+    let spCell = cell emptySpan();
+    forEach(ftvOrdered(cand), fv ->
+        if ((@spCell).fileId == 0 && mapContains(wantedAdj, fv) && !mapContains(checkedKeys, fv)) {
+            match mapGet(wantedAdj, fv) {
+                Some(targets) -> forEach(targets, entry -> {
+                    let (_, tSp, _) = entry;
+                    if ((@spCell).fileId == 0 && tSp.fileId != 0) spCell <- tSp
+                }),
                 None -> (),
             }
-        },
-    TyArr(m, ps, r) -> {
-        collectReachableAdtsInType(ctx, m, seen, qRev);
-        forEach(ps, p -> collectReachableAdtsInType(ctx, p, seen, qRev));
-        collectReachableAdtsInType(ctx, r, seen, qRev)
-    },
-    TyTuple(es) -> forEach(es, e -> collectReachableAdtsInType(ctx, e, seen, qRev)),
-    TyComp(b, a) -> {
-        collectReachableAdtsInType(ctx, b, seen, qRev);
-        collectReachableAdtsInType(ctx, a, seen, qRev)
-    },
-    _ -> (),
-}
-
-def scanFieldForNonLinearSubPats(
-    ft: Type,
-    subSeen: Map String Bool,
-    subRev: Cell (List Type),
-    heads: Map String Bool,
-    hasHktVar: Cell Bool
-): Void = match ft {
-    TyArr(m, ps, r) -> {
-        addPrefixGenSubPatsRec(m, subSeen, subRev, heads, hasHktVar);
-        forEach(ps, p -> addPrefixGenSubPatsRec(p, subSeen, subRev, heads, hasHktVar));
-        addPrefixGenSubPatsRec(r, subSeen, subRev, heads, hasHktVar)
-    },
-    TyTuple(es) -> forEach(es, e -> addPrefixGenSubPatsRec(e, subSeen, subRev, heads, hasHktVar)),
-    TyComp(_, _) -> {
-        let (_, args) = unrollTyComp(ft, Nil);
-        forEach(args, a -> addPrefixGenSubPatsRec(a, subSeen, subRev, heads, hasHktVar))
-    },
-    _ -> (),
-}
-
-def augmentProfileForNonLinear(ctx: InferCtx, prof: AutoPosProfile, rootCand: Type): AutoPosProfile =
-    if (!prof.appHasNonLinear) prof
-    else {
-        let subSeen: Map String Bool = mapNew();
-        let subRev: Cell (List Type) = cell Nil;
-        let heads: Map String Bool = mapNew();
-        let hasHktVar = cell prof.appHasHktVarPat;
-        forEach(prof.appPosInsts, entry -> {
-            let (pat, _) = entry;
-            collectPatHeads(pat, heads)
-        });
-        forEach(prof.appSubPats, sp -> addPrefixGenSubPatsRec(sp, subSeen, subRev, heads, hasHktVar));
-        // Include prefix-generalized subterms of `rootCand`'s arguments and all reachable
-        // ADT field arguments so concrete constructors flowing through intermediate ADTs
-        // (e.g. `Outer -> Mid (List a) (Option Bool) -> Pair a b`) stay distinguishable
-        // against non-linear positive instances (`Pair a a`) without unbounded depth growth.
-        scanFieldForNonLinearSubPats(rootCand, subSeen, subRev, heads, hasHktVar);
-        let seenAdts: Map String Bool = mapNew();
-        let qHead: Cell (List String) = cell Nil;
-        let qTailRev: Cell (List String) = cell Nil;
-        collectReachableAdtsInType(ctx, rootCand, seenAdts, qTailRev);
-        while (true) {
-            let nextOpt = match @qHead {
-                Cons(h, t) -> { qHead <- t; Some(h) },
-                Nil -> match listRev(@qTailRev) {
-                    Nil -> None,
-                    Cons(h, t) -> { qTailRev <- Nil; qHead <- t; Some(h) },
-                },
-            };
-            match nextOpt {
-                None -> break,
-                Some(nm) -> match ctxGetAdt(ctx, nm) {
-                    Some(ainfo) ->
-                        forEach(ainfo.variants, (vi: VariantInfo) ->
-                            forEach(vi.fieldTypes, ft -> {
-                                collectReachableAdtsInType(ctx, ft, seenAdts, qTailRev);
-                                scanFieldForNonLinearSubPats(ft, subSeen, subRev, heads, hasHktVar)
-                            })
-                        ),
-                    None -> (),
-                },
-            }
-        };
-        AutoPosProfile {
-            appHasUniversal: prof.appHasUniversal,
-            appHasNonLinear: true,
-            appHasHktVarPat: @hasHktVar,
-            appPosInsts: prof.appPosInsts,
-            appSubPats: listRev(@subRev),
-            appPatHeads: heads,
         }
-    }
-
-def kindParamAtOpt(k: Kind, idx: Int): Option Kind = match k {
-    KArr(p, rest) ->
-        if (idx == 0) Some(p)
-        else kindParamAtOpt(rest, idx - 1),
-    _ -> None,
+    );
+    @spCell
 }
 
-def kindIsFirstOrder(k: Kind): Bool = match k {
-    KStar -> true,
-    KCap -> true,
-    _ -> false,
-}
-
-def kindIsHigherOrder(k: Kind): Bool = match k {
-    KArr(_, _) -> true,
-    _ -> false,
-}
-
-// If `k` is a first-order constructor kind `k_0 -> ... -> k_{r-1} -> *` with r >= 1
-// where every `k_j` is `KStar` or `KCap`, return `Some(r)`, else `None`.
-def kindFirstOrderCtorArityOpt(k: Kind): Option Int = match k {
-    KArr(p, r) if (kindIsFirstOrder(p)) ->
-        if (kindIsFirstOrder(r)) Some(1)
-        else match kindFirstOrderCtorArityOpt(r) {
-            Some(n) -> Some(n + 1),
-            None -> None,
-        },
-    _ -> None,
-}
-
-def adtParamKindAt(ctx: InferCtx, nm: String, idx: Int): Option Kind =
-    match ctxGetTyConKind(ctx, nm) {
-        Some(k) -> kindParamAtOpt(k, idx),
-        None -> None,
-    }
-
-def boolListKey(bs: List Bool): String =
-    strJoin(listMap(bs, b -> if (b) "1" else "0"), "")
-
-def shapeNodeKey(node: ShapeNode): String = match node {
-    ShNonMatch -> "N",
-    ShVar -> "V",
-    ShVoid -> "Z",
-    ShCon(nm) -> "C:" + nm,
-    ShArr(m, ps, r) -> "A:" + intToStr(m) + "|" + strJoin(listMap(ps, intToStr), ",") + "|" + intToStr(r),
-    ShTuple(es) -> "T:" + strJoin(listMap(es, intToStr), ","),
-    ShComp(h, args) -> "K:" + intToStr(h) + "[" + strJoin(listMap(args, intToStr), ",") + "]",
-    ShHktFun(fas) -> "H:" + boolListKey(fas),
-}
-
-def internShape(si: ShapeInterner, node: ShapeNode): Int = {
-    let k = shapeNodeKey(node);
-    match mapGet(si.siMap, k) {
-        Some(id) -> id,
-        None -> {
-            let id = vecLen(si.siNodes);
-            vecPush(si.siNodes, node);
-            mapInsert(si.siMap, k, id);
-            id
-        },
-    }
-}
-
-def shapeInternerNew(): ShapeInterner = {
-    let nodes: Vec ShapeNode = vecNew();
-    let mp: Map String Int = mapNew();
-    vecPush(nodes, ShNonMatch);
-    mapInsert(mp, "N", 0);
-    vecPush(nodes, ShVar);
-    mapInsert(mp, "V", 1);
-    vecPush(nodes, ShVoid);
-    mapInsert(mp, "Z", 2);
-    ShapeInterner {
-        siNodes: nodes,
-        siMap: mp,
-        siNonMatch: 0,
-        siVar: 1,
-        siVoid: 2,
-    }
-}
-
-def shapeNodeAt(si: ShapeInterner, id: Int): ShapeNode =
-    vecGetOr(si.siNodes, id, ShNonMatch)
-
-def shapeToOverlapType(si: ShapeInterner, sid: Int, freshId: Cell Int): Type = match shapeNodeAt(si, sid) {
-    ShNonMatch -> TyCon("$abs_nonmatch"),
-    ShHktFun(_) -> TyCon("$abs_nonmatch"),
-    ShVar -> {
-        let id = @freshId;
-        freshId <- id + 1;
-        TyVar("$abs_v" + intToStr(id))
-    },
-    ShVoid -> TyVoid,
-    ShCon(nm) -> TyCon(nm),
-    ShArr(m, ps, r) ->
-        TyArr(
-            shapeToOverlapType(si, m, freshId),
-            listMap(ps, p -> shapeToOverlapType(si, p, freshId)),
-            shapeToOverlapType(si, r, freshId)
-        ),
-    ShTuple(es) -> TyTuple(listMap(es, e -> shapeToOverlapType(si, e, freshId))),
-    ShComp(h, args) ->
-        foldl(args, shapeToOverlapType(si, h, freshId), (acc, a) ->
-            TyComp(acc, shapeToOverlapType(si, a, freshId))
-        ),
-}
-
-def shapeOverlapsProfile(si: ShapeInterner, prof: AutoPosProfile, sid: Int): Bool =
-    if (prof.appHasUniversal) true
-    else match prof.appPosInsts {
-        Nil -> false,
-        insts -> {
-            let ovTy = shapeToOverlapType(si, sid, cell 0);
-            any(insts, entry -> {
-                let (pat, _) = entry;
-                instancesOverlap([pat], [ovTy])
-            })
-        },
-    }
-
-def pushNonVarPatAt(arr: MutArray (List Type), idx: Int, pat: Type): Void = match pat {
-    TyVar(_) -> (),
-    TyFresh(_) -> (),
-    _ -> arraySet(arr, idx, Cons(pat, arrayGet(arr, idx))),
-}
-
-def collapseShapeListAtArray(si: ShapeInterner, xs: List Int, patArr: MutArray (List Type), idx: Int): List Int = match xs {
-    Nil -> Nil,
-    Cons(x, xr) -> Cons(collapseShapeId(si, x, arrayGet(patArr, idx)), collapseShapeListAtArray(si, xr, patArr, idx + 1)),
-}
-
-def collapseShapeId(si: ShapeInterner, sid: Int, activePats: List Type): Int = match activePats {
-    Nil -> si.siNonMatch,
-    _ -> match shapeNodeAt(si, sid) {
-        ShNonMatch -> si.siNonMatch,
-        ShHktFun(_) -> si.siNonMatch,
-        ShVar -> si.siVar,
-        node -> {
-            let ovTy = shapeToOverlapType(si, sid, cell 0);
-            let matching = listFilter(activePats, p -> instancesOverlap([p], [ovTy]));
-            match matching {
-                Nil -> si.siNonMatch,
-                _ -> match node {
-                    ShVoid -> si.siVoid,
-                    ShCon(nm) -> internShape(si, ShCon(nm)),
-                    ShArr(m, ps, r) -> {
-                        let n = listLen(ps);
-                        let mPats = cell Nil;
-                        let rPats = cell Nil;
-                        let psArr: MutArray (List Type) = arrayNew(n, Nil);
-                        forEach(matching, p -> match p {
-                            TyArr(pm, pps, pr) if (listLen(pps) == n) -> {
-                                match pm {
-                                    TyVar(_) -> (),
-                                    TyFresh(_) -> (),
-                                    _ -> mPats <- Cons(pm, @mPats),
-                                };
-                                match pr {
-                                    TyVar(_) -> (),
-                                    TyFresh(_) -> (),
-                                    _ -> rPats <- Cons(pr, @rPats),
-                                };
-                                let pi = cell 0;
-                                forEach(pps, pp -> {
-                                    let ci = @pi;
-                                    pi <- ci + 1;
-                                    pushNonVarPatAt(psArr, ci, pp)
-                                })
-                            },
-                            _ -> (),
-                        });
-                        internShape(si, ShArr(
-                            collapseShapeId(si, m, @mPats),
-                            collapseShapeListAtArray(si, ps, psArr, 0),
-                            collapseShapeId(si, r, @rPats)
-                        ))
-                    },
-                    ShTuple(es) -> {
-                        let n = listLen(es);
-                        let eArr: MutArray (List Type) = arrayNew(n, Nil);
-                        forEach(matching, p -> match p {
-                            TyTuple(pes) if (listLen(pes) == n) -> {
-                                let pi = cell 0;
-                                forEach(pes, pe -> {
-                                    let ci = @pi;
-                                    pi <- ci + 1;
-                                    pushNonVarPatAt(eArr, ci, pe)
-                                })
-                            },
-                            _ -> (),
-                        });
-                        internShape(si, ShTuple(collapseShapeListAtArray(si, es, eArr, 0)))
-                    },
-                    ShComp(h, args) -> {
-                        let n = listLen(args);
-                        let aArr: MutArray (List Type) = arrayNew(n, Nil);
-                        let hNode = shapeNodeAt(si, h);
-                        forEach(matching, p -> match p {
-                            TyComp(_, _) -> {
-                                let (ph, pargs) = unrollTyComp(p, Nil);
-                                let pn = listLen(pargs);
-                                match ph {
-                                    TyVar(_) ->
-                                        if (pn <= n) {
-                                            let pi = cell (n - pn);
-                                            forEach(pargs, pa -> {
-                                                let ci = @pi;
-                                                pi <- ci + 1;
-                                                pushNonVarPatAt(aArr, ci, pa)
-                                            })
-                                        },
-                                    TyFresh(_) ->
-                                        if (pn <= n) {
-                                            let pi = cell (n - pn);
-                                            forEach(pargs, pa -> {
-                                                let ci = @pi;
-                                                pi <- ci + 1;
-                                                pushNonVarPatAt(aArr, ci, pa)
-                                            })
-                                        },
-                                    TyCon(pnm) ->
-                                        if (pn == n && match hNode {
-                                            ShCon(hnm) -> hnm == pnm,
-                                            ShVar -> true,
-                                            _ -> false,
-                                        }) {
-                                            let pi = cell 0;
-                                            forEach(pargs, pa -> {
-                                                let ci = @pi;
-                                                pi <- ci + 1;
-                                                pushNonVarPatAt(aArr, ci, pa)
-                                            })
-                                        },
-                                    _ -> (),
-                                }
-                            },
-                            _ -> (),
-                        });
-                        internShape(si, ShComp(h, collapseShapeListAtArray(si, args, aArr, 0)))
-                    },
-                    _ -> si.siNonMatch,
-                },
-            }
-        },
-    },
-}
-
-def popIntFifo(headCell: Cell (List Int), tailRevCell: Cell (List Int)): Option Int = match @headCell {
+def popTypeFifo(headCell: Cell (List Type), tailRevCell: Cell (List Type)): Option Type = match @headCell {
     Cons(h, t) -> { headCell <- t; Some(h) },
     Nil -> match listRev(@tailRevCell) {
         Nil -> None,
@@ -2529,547 +2045,154 @@ def popIntFifo(headCell: Cell (List Int), tailRevCell: Cell (List Int)): Option 
     },
 }
 
-def entailGraphNew(
+def checkGivenAutoExactBfs(
     ctx: InferCtx,
     cinfo: ConceptSpecInfo,
-    prof: AutoPosProfile,
-    targetVar: String,
-    interner: ShapeInterner,
-    hktMemo: Map String Bool,
-    activeProbes: List String,
-    probeCycleHit: Cell Bool
-): EntailGraph = EntailGraph {
-    egCtx: ctx,
-    egCinfo: cinfo,
-    egProf: prof,
-    egTargetVar: targetVar,
-    egInterner: interner,
-    egHktForcesArgMemo: hktMemo,
-    egActiveProbes: activeProbes,
-    egProbeCycleHit: probeCycleHit,
-    egQueryMap: mapNew(),
-    egProven: vecNew(),
-    egExpanded: vecNew(),
-    egQueryMeta: vecNew(),
-    egWait1: vecNew(),
-    egWait2: vecNew(),
-    egTrueHead: cell Nil,
-    egTrueTailRev: cell Nil,
-    egExpHead: cell Nil,
-    egExpTailRev: cell Nil,
-}
-
-def egAllocNode(g: EntailGraph, meta: Option (String, List Int, Int, Int)): Int = {
-    let nid = vecLen(g.egProven);
-    vecPush(g.egProven, false);
-    vecPush(g.egExpanded, false);
-    vecPush(g.egQueryMeta, meta);
-    vecPush(g.egWait1, Nil);
-    vecPush(g.egWait2, Nil);
-    nid
-}
-
-def egMarkTrue(g: EntailGraph, u: Int): Void =
-    if (!vecGetOr(g.egProven, u, false)) {
-        vecSet(g.egProven, u, true);
-        g.egTrueTailRev <- Cons(u, @g.egTrueTailRev)
-    }
-
-def egAddClause1(g: EntailGraph, prem: Int, concl: Int): Void =
-    if (vecGetOr(g.egProven, concl, false)) ()
-    else if (vecGetOr(g.egProven, prem, false)) egMarkTrue(g, concl)
-    else vecSet(g.egWait1, prem, Cons(concl, vecGetOr(g.egWait1, prem, Nil)))
-
-def egAddClause2(g: EntailGraph, p1: Int, p2: Int, concl: Int): Void =
-    if (vecGetOr(g.egProven, concl, false)) ()
-    else if (vecGetOr(g.egProven, p1, false)) egAddClause1(g, p2, concl)
-    else if (vecGetOr(g.egProven, p2, false)) egAddClause1(g, p1, concl)
-    else if (p1 == p2) egAddClause1(g, p1, concl)
+    rootCand0: Type,
+    given: List ConstraintSpec,
+    givenClosure: List ConstraintSpec,
+    wantedAdj: Map String (List (Type, Span, List String)),
+    allAdj: Map String (List (Type, Span, List String)),
+    residual: ResidualBag,
+    checkedKeys: Map String Bool
+): Result Void String = {
+    let rootCand = desugarTypeAliasesBestEffort(ctx, zonkType(ctx.subst, rootCand0));
+    let remaining = cell (countUncheckedWantedVars(rootCand, wantedAdj, checkedKeys));
+    if (@remaining == 0 || hasUniversalPosConceptInst(ctx, cinfo.csiConceptName)) Ok(())
     else {
-        vecSet(g.egWait2, p1, Cons((p2, concl), vecGetOr(g.egWait2, p1, Nil)));
-        vecSet(g.egWait2, p2, Cons((p1, concl), vecGetOr(g.egWait2, p2, Nil)))
-    }
-
-def egDrainTrueQueue(g: EntailGraph, rootId: Int): Void =
-    while (!vecGetOr(g.egProven, rootId, false)) {
-        match popIntFifo(g.egTrueHead, g.egTrueTailRev) {
-            None -> break,
-            Some(u) -> {
-                let w1 = vecGetOr(g.egWait1, u, Nil);
-                vecSet(g.egWait1, u, Nil);
-                forEach(w1, concl -> egMarkTrue(g, concl));
-                let w2 = vecGetOr(g.egWait2, u, Nil);
-                vecSet(g.egWait2, u, Nil);
-                forEach(w2, pair -> {
-                    let (other, concl) = pair;
-                    if (vecGetOr(g.egProven, other, false)) egMarkTrue(g, concl)
-                })
-            },
-        }
-    }
-
-def egGetOrCreateAdtQuery(g: EntailGraph, nm: String, argShapes: List Int, fArgIdx: Int, fSubIdx: Int): Int = {
-    let key = nm + "#" + intToStr(fArgIdx) + ":" + intToStr(fSubIdx) + "[" + strJoin(listMap(argShapes, intToStr), ",") + "]";
-    match mapGet(g.egQueryMap, key) {
-        Some(nid) -> nid,
-        None -> {
-            let nid = egAllocNode(g, Some((nm, argShapes, fArgIdx, fSubIdx)));
-            mapInsert(g.egQueryMap, key, nid);
-            g.egExpTailRev <- Cons(nid, @g.egExpTailRev);
-            nid
-        },
-    }
-}
-
-def egCombineOr(g: EntailGraph, refs: List ForcedRef): ForcedRef = {
-    let hitTrue = cell false;
-    let nodesRev: Cell (List Int) = cell Nil;
-    forEach(refs, r -> match r {
-        FConst(true) -> hitTrue <- true,
-        FConst(false) -> (),
-        FNode(nid) ->
-            if (vecGetOr(g.egProven, nid, false)) hitTrue <- true
-            else nodesRev <- Cons(nid, @nodesRev),
-    });
-    if (@hitTrue) FConst(true)
-    else match @nodesRev {
-        Nil -> FConst(false),
-        Cons(only, Nil) -> FNode(only),
-        nids -> {
-            let aux = egAllocNode(g, None);
-            forEach(nids, nid -> egAddClause1(g, nid, aux));
-            FNode(aux)
-        },
-    }
-}
-
-def egPairTrigger(g: EntailGraph, qid: Int, fref: ForcedRef): ForcedRef = match fref {
-    FConst(false) -> FConst(false),
-    FConst(true) ->
-        if (vecGetOr(g.egProven, qid, false)) FConst(true)
-        else FNode(qid),
-    FNode(argNid) ->
-        if (vecGetOr(g.egProven, qid, false) && vecGetOr(g.egProven, argNid, false)) FConst(true)
-        else if (vecGetOr(g.egProven, qid, false)) FNode(argNid)
-        else if (vecGetOr(g.egProven, argNid, false)) FNode(qid)
-        else {
-            let aux = egAllocNode(g, None);
-            egAddClause2(g, qid, argNid, aux);
-            FNode(aux)
-        },
-}
-
-def egBindForcedToConcl(g: EntailGraph, fref: ForcedRef, concl: Int): Void = match fref {
-    FConst(true) -> egMarkTrue(g, concl),
-    FConst(false) -> (),
-    FNode(nid) -> egAddClause1(g, nid, concl),
-}
-
-def buildArgValPairMap(ks: List String, vs: List ArgVal): Map String ArgVal = {
-    let m: Map String ArgVal = mapNew();
-    forEachZip(ks, vs, (k, v) -> mapInsert(m, k, v));
-    m
-}
-
-def zipShapesWithPartialForced(shapes: List Int, pfs: List ForcedRef): List ArgVal = match shapes {
-    Nil -> Nil,
-    Cons(s, sr) -> match pfs {
-        Cons(f, fr) -> Cons(ArgVal { avShape: s, avForced: f, avPartialForced: Nil }, zipShapesWithPartialForced(sr, fr)),
-        Nil -> Cons(ArgVal { avShape: s, avForced: FConst(false), avPartialForced: Nil }, zipShapesWithPartialForced(sr, Nil)),
-    },
-}
-
-def makeUnitPartialForced(n: Int, activeIdx: Int): List ForcedRef = {
-    let outRev: Cell (List ForcedRef) = cell Nil;
-    let i = cell 0;
-    while (@i < n) {
-        let ci = @i;
-        outRev <- Cons(FConst(ci == activeIdx), @outRev);
-        i <- ci + 1
-    };
-    listRev(@outRev)
-}
-
-def repeatIntList(v: Int, n: Int): List Int = {
-    let outRev: Cell (List Int) = cell Nil;
-    let i = cell 0;
-    while (@i < n) {
-        outRev <- Cons(v, @outRev);
-        i <- @i + 1
-    };
-    listRev(@outRev)
-}
-
-def probeHktForcesArgAt(g: EntailGraph, hnm: String, collapsedPShapes: List Int, remArity: Int, remIdx: Int): Bool = {
-    let pk = hnm + "#" + intToStr(remArity) + ":" + intToStr(remIdx) + "[" + strJoin(listMap(collapsedPShapes, intToStr), ",") + "]";
-    match mapGet(g.egHktForcesArgMemo, pk) {
-        Some(res) -> res,
-        None ->
-            if (listContainsStr(g.egActiveProbes, pk)) {
-                g.egProbeCycleHit <- true;
-                false
-            } else {
-                let fullShapes = listAppend(collapsedPShapes, repeatIntList(g.egInterner.siNonMatch, remArity));
-                let fullCompShape = internShape(g.egInterner, ShComp(internShape(g.egInterner, ShCon(hnm)), fullShapes));
-                let localCycle = cell false;
-                let res =
-                    if (shapeOverlapsProfile(g.egInterner, g.egProf, fullCompShape)) false
-                    else match ctxGetAdt(g.egCtx, hnm) {
-                        None -> true,
-                        Some(ainfo) ->
-                            if (!isAutoConceptTransparentToAdt(g.egCinfo, ainfo)) false
-                            else if (listLen(fullShapes) != listLen(ainfo.typeParams)) false
-                            else {
-                                let subG = entailGraphNew(
-                                    g.egCtx,
-                                    g.egCinfo,
-                                    g.egProf,
-                                    "$hkt_probe",
-                                    g.egInterner,
-                                    g.egHktForcesArgMemo,
-                                    Cons(pk, g.egActiveProbes),
-                                    localCycle
-                                );
-                                let rootId = egGetOrCreateAdtQuery(subG, hnm, fullShapes, listLen(collapsedPShapes) + remIdx, -1);
-                                egSolve(subG, rootId)
-                            },
-                    };
-                if (@localCycle) {
-                    g.egProbeCycleHit <- true
+        let maxExpansions = 1024;
+        let maxTermSize = 2048;
+        let maxTotalWork = 32768;
+        let visited: Map String Bool = mapNew();
+        let qHead: Cell (List Type) = cell Nil;
+        let qTailRev: Cell (List Type) = cell Nil;
+        let expansions = cell 0;
+        let totalWork = cell 0;
+        let overflowed = cell false;
+        let errRes: Cell (Option String) = cell None;
+        let enqueue = (rawT: Type) -> {
+            let zt = zonkType(ctx.subst, rawT);
+            if (@remaining > 0 && hasUncheckedWantedVar(zt, wantedAdj, checkedKeys)) {
+                let sz = cell 0;
+                if (!countTypeNodesBounded(zt, maxTermSize, sz)) {
+                    overflowed <- true
                 } else {
-                    mapInsert(g.egHktForcesArgMemo, pk, res)
-                };
-                res
-            },
-    }
-}
-
-def probeHktForcesMask(g: EntailGraph, hnm: String, collapsedPShapes: List Int, remArity: Int): List Bool = {
-    let outRev: Cell (List Bool) = cell Nil;
-    let i = cell 0;
-    while (@i < remArity) {
-        let ci = @i;
-        outRev <- Cons(probeHktForcesArgAt(g, hnm, collapsedPShapes, remArity, ci), @outRev);
-        i <- ci + 1
-    };
-    listRev(@outRev)
-}
-
-def prepareAdtArgVal(g: EntailGraph, paramKindOpt: Option Kind, aarg: ArgVal): ArgVal = {
-    let isHigher = match paramKindOpt { Some(k) -> kindIsHigherOrder(k), None -> false };
-    let foArityOpt = match paramKindOpt { Some(k) -> kindFirstOrderCtorArityOpt(k), None -> None };
-    if (!isHigher) {
-        ArgVal {
-            avShape: collapseShapeId(g.egInterner, aarg.avShape, g.egProf.appSubPats),
-            avForced: aarg.avForced,
-            avPartialForced: Nil,
-        }
-    } else match shapeNodeAt(g.egInterner, aarg.avShape) {
-        ShHktFun(_) -> aarg,
-        ShVar -> ArgVal { avShape: g.egInterner.siVar, avForced: FConst(false), avPartialForced: Nil },
-        ShCon(hnm) -> match foArityOpt {
-            Some(remArity) if (!mapContains(g.egProf.appPatHeads, hnm)) -> {
-                let mask = probeHktForcesMask(g, hnm, Nil, remArity);
-                ArgVal {
-                    avShape: internShape(g.egInterner, ShHktFun(mask)),
-                    avForced: FConst(false),
-                    avPartialForced: Nil,
+                    let k = typeIdentityKey(zt);
+                    if (!mapContains(visited, k)) {
+                        mapInsert(visited, k, true);
+                        qTailRev <- Cons(zt, @qTailRev)
+                    }
                 }
-            },
-            _ -> ArgVal { avShape: aarg.avShape, avForced: FConst(false), avPartialForced: Nil },
-        },
-        ShComp(hId, pShapes) -> match shapeNodeAt(g.egInterner, hId) {
-            ShCon(hnm) -> {
-                let pVals = zipShapesWithPartialForced(pShapes, aarg.avPartialForced);
-                let pi = cell 0;
-                let prepPVals = listMap(pVals, pv -> {
-                    let ci = @pi;
-                    pi <- ci + 1;
-                    prepareAdtArgVal(g, adtParamKindAt(g.egCtx, hnm, ci), pv)
-                });
-                let prepPShapes = listMap(prepPVals, pv -> pv.avShape);
-                let prepPForced = listMap(prepPVals, pv -> pv.avForced);
-                match foArityOpt {
-                    Some(remArity) if (!mapContains(g.egProf.appPatHeads, hnm)) -> {
-                        let mask = probeHktForcesMask(g, hnm, prepPShapes, remArity);
-                        let fullShapes = listAppend(prepPShapes, repeatIntList(g.egInterner.siNonMatch, remArity));
-                        let triggersRev: Cell (List ForcedRef) = cell Nil;
-                        let fi = cell 0;
-                        forEach(prepPVals, pv -> {
-                            let ci = @fi;
-                            fi <- ci + 1;
-                            match pv.avForced {
-                                FConst(false) -> (),
-                                fref -> {
-                                    let qid = egGetOrCreateAdtQuery(g, hnm, fullShapes, ci, -1);
-                                    triggersRev <- Cons(egPairTrigger(g, qid, fref), @triggersRev)
+            }
+        };
+        enqueue(rootCand);
+        while (@remaining > 0 && match @errRes { None -> true, Some(_) -> false }) {
+            match popTypeFifo(qHead, qTailRev) {
+                None -> break,
+                Some(cur) -> {
+                    let sz = cell 0;
+                    let okSz = countTypeNodesBounded(cur, maxTermSize, sz);
+                    if (!okSz) {
+                        overflowed <- true
+                    } else if (@expansions >= maxExpansions || @totalWork + @sz > maxTotalWork) {
+                        overflowed <- true;
+                        break
+                    } else {
+                        expansions <- @expansions + 1;
+                        totalWork <- @totalWork + @sz;
+                        match cur {
+                            TyVar(_) -> match capVarKeyOpt(cur) {
+                                Some(ck) if (mapContains(wantedAdj, ck) && !mapContains(checkedKeys, ck)) -> {
+                                    mapInsert(checkedKeys, ck, true);
+                                    remaining <- @remaining - 1;
+                                    match mapGet(wantedAdj, ck) {
+                                        Some(targets) -> match tryForEach(targets, entry -> {
+                                            let (tTy, tSp, tChain) = entry;
+                                            let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [rootCand])]);
+                                            dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
+                                        }) {
+                                            Ok(()) -> (),
+                                            Err(e) -> errRes <- Some(e),
+                                        },
+                                        None -> (),
+                                    }
                                 },
-                            };
-                            let si = cell 0;
-                            forEach(pv.avPartialForced, pf -> {
-                                let sidx = @si;
-                                si <- sidx + 1;
-                                match pf {
-                                    FConst(false) -> (),
-                                    fref -> {
-                                        let qid = egGetOrCreateAdtQuery(g, hnm, fullShapes, ci, sidx);
-                                        triggersRev <- Cons(egPairTrigger(g, qid, fref), @triggersRev)
-                                    },
-                                }
-                            })
-                        });
-                        ArgVal {
-                            avShape: internShape(g.egInterner, ShHktFun(mask)),
-                            avForced: egCombineOr(g, listRev(@triggersRev)),
-                            avPartialForced: Nil,
-                        }
-                    },
-                    _ -> ArgVal {
-                        avShape: internShape(g.egInterner, ShComp(hId, prepPShapes)),
-                        avForced: FConst(false),
-                        avPartialForced: prepPForced,
-                    },
-                }
-            },
-            _ -> ArgVal { avShape: g.egInterner.siVar, avForced: FConst(false), avPartialForced: Nil },
-        },
-        _ -> ArgVal { avShape: g.egInterner.siVar, avForced: FConst(false), avPartialForced: Nil },
-    }
-}
-
-def applyHktFunMask(
-    mask: List Bool,
-    aargs: List ArgVal,
-    accRev: List ForcedRef
-): (List Bool, List ForcedRef) = match (mask, aargs) {
-    (Cons(b, mr), Cons(a, ar)) ->
-        applyHktFunMask(mr, ar, if (b) Cons(a.avForced, accRev) else accRev),
-    _ -> (mask, listRev(accRev)),
-}
-
-def evalAppliedHead(g: EntailGraph, ah: ArgVal, aargs: List ArgVal): ArgVal = match shapeNodeAt(g.egInterner, ah.avShape) {
-    ShHktFun(mask) -> {
-        let (remMask, argTriggers) = applyHktFunMask(mask, aargs, Nil);
-        let combinedForced = egCombineOr(g, Cons(ah.avForced, argTriggers));
-        match remMask {
-            Nil -> {
-                let resShape =
-                    if (g.egProf.appHasHktVarPat) internShape(g.egInterner, ShComp(g.egInterner.siNonMatch, listMap(aargs, x -> x.avShape)))
-                    else g.egInterner.siNonMatch;
-                let resForced =
-                    if (shapeOverlapsProfile(g.egInterner, g.egProf, resShape)) FConst(false)
-                    else combinedForced;
-                ArgVal { avShape: resShape, avForced: resForced, avPartialForced: Nil }
-            },
-            _ -> ArgVal {
-                avShape: internShape(g.egInterner, ShHktFun(remMask)),
-                avForced: combinedForced,
-                avPartialForced: Nil,
-            },
-        }
-    },
-    ShComp(h0, args0) -> {
-        let prefixVals = zipShapesWithPartialForced(args0, ah.avPartialForced);
-        evalAppliedHead(
-            g,
-            ArgVal { avShape: h0, avForced: FConst(false), avPartialForced: Nil },
-            listAppend(prefixVals, aargs)
-        )
-    },
-    ShCon(nm) -> {
-        let rawShape = internShape(g.egInterner, ShComp(ah.avShape, listMap(aargs, x -> x.avShape)));
-        match ctxGetAdt(g.egCtx, nm) {
-            Some(ainfo) -> {
-                let nParams = listLen(ainfo.typeParams);
-                let nArgs = listLen(aargs);
-                if (nArgs < nParams) {
-                    let ai = cell 0;
-                    let prepArgs = listMap(aargs, a -> {
-                        let ci = @ai;
-                        ai <- ci + 1;
-                        prepareAdtArgVal(g, adtParamKindAt(g.egCtx, nm, ci), a)
-                    });
-                    ArgVal {
-                        avShape: internShape(g.egInterner, ShComp(ah.avShape, listMap(prepArgs, x -> x.avShape))),
-                        avForced: FConst(false),
-                        avPartialForced: listMap(prepArgs, x -> x.avForced),
-                    }
-                } else if (nArgs != nParams) {
-                    ArgVal { avShape: rawShape, avForced: FConst(false), avPartialForced: Nil }
-                } else if (shapeOverlapsProfile(g.egInterner, g.egProf, rawShape)) {
-                    ArgVal { avShape: rawShape, avForced: FConst(false), avPartialForced: Nil }
-                } else if (!isAutoConceptTransparentToAdt(g.egCinfo, ainfo)) {
-                    ArgVal { avShape: rawShape, avForced: FConst(false), avPartialForced: Nil }
-                } else {
-                    let ai = cell 0;
-                    let prepArgs = listMap(aargs, a -> {
-                        let ci = @ai;
-                        ai <- ci + 1;
-                        prepareAdtArgVal(g, adtParamKindAt(g.egCtx, nm, ci), a)
-                    });
-                    let absShapes = listMap(prepArgs, x -> x.avShape);
-                    let triggersRev: Cell (List ForcedRef) = cell Nil;
-                    let fi = cell 0;
-                    forEach(prepArgs, pa -> {
-                        let ci = @fi;
-                        fi <- ci + 1;
-                        match pa.avForced {
-                            FConst(false) -> (),
-                            fref -> {
-                                let qid = egGetOrCreateAdtQuery(g, nm, absShapes, ci, -1);
-                                triggersRev <- Cons(egPairTrigger(g, qid, fref), @triggersRev)
+                                _ -> (),
                             },
-                        };
-                        let si = cell 0;
-                        forEach(pa.avPartialForced, pf -> {
-                            let sidx = @si;
-                            si <- sidx + 1;
-                            match pf {
-                                FConst(false) -> (),
-                                fref -> {
-                                    let qid = egGetOrCreateAdtQuery(g, nm, absShapes, ci, sidx);
-                                    triggersRev <- Cons(egPairTrigger(g, qid, fref), @triggersRev)
+                            TyFresh(_) -> match capVarKeyOpt(cur) {
+                                Some(ck) if (mapContains(wantedAdj, ck) && !mapContains(checkedKeys, ck)) -> {
+                                    mapInsert(checkedKeys, ck, true);
+                                    remaining <- @remaining - 1;
+                                    match mapGet(wantedAdj, ck) {
+                                        Some(targets) -> match tryForEach(targets, entry -> {
+                                            let (tTy, tSp, tChain) = entry;
+                                            let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [rootCand])]);
+                                            dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
+                                        }) {
+                                            Ok(()) -> (),
+                                            Err(e) -> errRes <- Some(e),
+                                        },
+                                        None -> (),
+                                    }
                                 },
-                            }
-                        })
-                    });
-                    ArgVal { avShape: rawShape, avForced: egCombineOr(g, listRev(@triggersRev)), avPartialForced: Nil }
-                }
-            },
-            None -> {
-                if (shapeOverlapsProfile(g.egInterner, g.egProf, rawShape)) {
-                    ArgVal { avShape: rawShape, avForced: FConst(false), avPartialForced: Nil }
-                } else {
-                    ArgVal {
-                        avShape: rawShape,
-                        avForced: egCombineOr(g, listMap(aargs, x -> x.avForced)),
-                        avPartialForced: Nil,
-                    }
-                }
-            },
-        }
-    },
-    _ -> ArgVal {
-        avShape: internShape(g.egInterner, ShComp(ah.avShape, listMap(aargs, x -> x.avShape))),
-        avForced: FConst(false),
-        avPartialForced: Nil,
-    },
-}
-
-def evalTypeInGraph(g: EntailGraph, ty: Type, env: Map String ArgVal): ArgVal = match ty {
-    TyVoid -> ArgVal { avShape: g.egInterner.siVoid, avForced: FConst(false), avPartialForced: Nil },
-    TyCon(nm) -> ArgVal { avShape: internShape(g.egInterner, ShCon(nm)), avForced: FConst(false), avPartialForced: Nil },
-    TyVar(v) -> match mapGet(env, v) {
-        Some(av) -> av,
-        None -> ArgVal { avShape: g.egInterner.siVar, avForced: FConst(v == g.egTargetVar), avPartialForced: Nil },
-    },
-    TyFresh(slot) -> {
-        let vn = freshSlotName(slot);
-        match mapGet(env, vn) {
-            Some(av) -> av,
-            None -> ArgVal { avShape: g.egInterner.siVar, avForced: FConst(vn == g.egTargetVar), avPartialForced: Nil },
-        }
-    },
-    TyArr(m, ps, r) -> {
-        let am = evalTypeInGraph(g, m, env);
-        let aps = listMap(ps, p -> evalTypeInGraph(g, p, env));
-        let ar = evalTypeInGraph(g, r, env);
-        let sh = internShape(g.egInterner, ShArr(am.avShape, listMap(aps, x -> x.avShape), ar.avShape));
-        let forced =
-            if (shapeOverlapsProfile(g.egInterner, g.egProf, sh)) FConst(false)
-            else am.avForced;
-        ArgVal { avShape: sh, avForced: forced, avPartialForced: Nil }
-    },
-    TyTuple(es) -> {
-        let aes = listMap(es, e -> evalTypeInGraph(g, e, env));
-        let sh = internShape(g.egInterner, ShTuple(listMap(aes, x -> x.avShape)));
-        let forced =
-            if (shapeOverlapsProfile(g.egInterner, g.egProf, sh)) FConst(false)
-            else egCombineOr(g, listMap(aes, x -> x.avForced));
-        ArgVal { avShape: sh, avForced: forced, avPartialForced: Nil }
-    },
-    TyComp(_, _) -> {
-        let (h, args) = unrollTyComp(ty, Nil);
-        let ah = evalTypeInGraph(g, h, env);
-        let aargs = listMap(args, a -> evalTypeInGraph(g, a, env));
-        evalAppliedHead(g, ah, aargs)
-    },
-}
-
-def expandAdtQueryNode(g: EntailGraph, nid: Int, nm: String, argShapes: List Int, fArgIdx: Int, fSubIdx: Int): Void =
-    match ctxGetAdt(g.egCtx, nm) {
-        Some(ainfo) if (isAutoConceptTransparentToAdt(g.egCinfo, ainfo) && listLen(argShapes) == listLen(ainfo.typeParams)) -> {
-            let idx = cell 0;
-            let paramVals = listMap(argShapes, sh -> {
-                let ci = @idx;
-                idx <- ci + 1;
-                if (ci == fArgIdx) {
-                    if (fSubIdx < 0) ArgVal { avShape: sh, avForced: FConst(true), avPartialForced: Nil }
-                    else {
-                        let pLen = match shapeNodeAt(g.egInterner, sh) {
-                            ShComp(_, pShapes) -> listLen(pShapes),
-                            _ -> 0,
-                        };
-                        ArgVal { avShape: sh, avForced: FConst(false), avPartialForced: makeUnitPartialForced(pLen, fSubIdx) }
-                    }
-                } else {
-                    ArgVal { avShape: sh, avForced: FConst(false), avPartialForced: Nil }
-                }
-            });
-            let nextEnv = buildArgValPairMap(ainfo.typeParams, paramVals);
-            forEach(ainfo.variants, (vi: VariantInfo) ->
-                if (!vecGetOr(g.egProven, nid, false)) {
-                    forEach(vi.fieldTypes, ft ->
-                        if (!vecGetOr(g.egProven, nid, false)) {
-                            let res = evalTypeInGraph(g, ft, nextEnv);
-                            egBindForcedToConcl(g, res.avForced, nid)
+                                _ -> (),
+                            },
+                            TyArr(m, _, _) ->
+                                if (!anyPosConceptInstCanUnify(ctx, cinfo.csiConceptName, cur)) {
+                                    enqueue(m)
+                                },
+                            TyTuple(es) ->
+                                if (!anyPosConceptInstCanUnify(ctx, cinfo.csiConceptName, cur)) {
+                                    forEach(es, enqueue)
+                                },
+                            TyComp(_, _) ->
+                                if (!anyPosConceptInstCanUnify(ctx, cinfo.csiConceptName, cur)) {
+                                    let (ch, cargs) = unrollTyComp(cur, Nil);
+                                    match ch {
+                                        TyCon(nm) -> match ctxGetAdt(ctx, nm) {
+                                            Some(ainfo) ->
+                                                if (isAutoConceptTransparentToAdt(cinfo, ainfo) && listLen(cargs) == listLen(ainfo.typeParams)) {
+                                                    let sub = buildPairMap(ainfo.typeParams, cargs);
+                                                    forEach(ainfo.variants, (vi: VariantInfo) ->
+                                                        forEach(vi.fieldTypes, ft -> {
+                                                            let budget = cell maxTermSize;
+                                                            match applyExplicitSubstBounded(ft, sub, budget) {
+                                                                Some(subFt0) -> {
+                                                                    let subFt = desugarTypeAliasesBestEffort(ctx, subFt0);
+                                                                    enqueue(subFt)
+                                                                },
+                                                                None -> overflowed <- true,
+                                                            }
+                                                        })
+                                                    )
+                                                },
+                                            None -> forEach(cargs, enqueue),
+                                        },
+                                        _ -> (),
+                                    }
+                                },
+                            _ -> (),
                         }
-                    )
-                }
-            )
-        },
-        _ -> (),
-    }
-
-def egSolve(g: EntailGraph, rootId: Int): Bool = {
-    while (!vecGetOr(g.egProven, rootId, false)) {
-        egDrainTrueQueue(g, rootId);
-        if (vecGetOr(g.egProven, rootId, false)) break;
-        match popIntFifo(g.egExpHead, g.egExpTailRev) {
-            None -> break,
-            Some(nid) ->
-                if (!vecGetOr(g.egProven, nid, false) && !vecGetOr(g.egExpanded, nid, false)) {
-                    vecSet(g.egExpanded, nid, true);
-                    match vecGetOr(g.egQueryMeta, nid, None) {
-                        Some((nm, argShapes, fArgIdx, fSubIdx)) ->
-                            expandAdtQueryNode(g, nid, nm, argShapes, fArgIdx, fSubIdx),
-                        None -> (),
                     }
                 },
-        }
-    };
-    vecGetOr(g.egProven, rootId, false)
-}
-
-def givenAutoStructurallyEntailsVar(
-    ctx: InferCtx,
-    cinfo: ConceptSpecInfo,
-    prof0: AutoPosProfile,
-    rootCand: Type,
-    targetVar: String
-): Bool =
-    if (prof0.appHasUniversal) false
-    else {
-        let prof = augmentProfileForNonLinear(ctx, prof0, rootCand);
-        let interner = shapeInternerNew();
-        let hktMemo: Map String Bool = mapNew();
-        let g = entailGraphNew(ctx, cinfo, prof, targetVar, interner, hktMemo, Nil, cell false);
-        let rootRes = evalTypeInGraph(g, rootCand, mapNew());
-        match rootRes.avForced {
-            FConst(b) -> b,
-            FNode(rootId) -> egSolve(g, rootId),
+            }
+        };
+        match @errRes {
+            Some(e) -> Err(e),
+            None ->
+                if (@remaining > 0 && @overflowed) {
+                    let errSp = firstUncheckedWantedSpan(rootCand, wantedAdj, checkedKeys);
+                    let cname = prettySymbolName(cinfo.csiConceptName);
+                    let pty = prettyType(normalizeDiagTypeVars(rootCand));
+                    Err(typeErrHint(
+                        errSp,
+                        "Auto-concept structural entailment exceeded expansion limit for '" + cname + "' on '" + pty + "'",
+                        "the given constraint contains a non-regular or exponentially branching recursive type; simplify the recursive type or add an explicit instance for '" + cname + "'"
+                    ))
+                } else Ok(()),
         }
     }
+}
 
 def checkGivenAutoAgainstWantedCaps(
     ctx: InferCtx,
@@ -3087,32 +2210,6 @@ def checkGivenAutoAgainstWantedCaps(
                 Cons(_, Cons(_, _)) -> Some(buildGivenFunDepEqSubstFromClosure(ctx, givenClosure)),
                 _ -> None,
             };
-            let profMemo: Map String AutoPosProfile = mapNew();
-            let checkOneCand = (cinfo: ConceptSpecInfo, prof: AutoPosProfile, cand: Type, checkedKeys: Map String Bool) ->
-                if (prof.appHasUniversal) Ok(())
-                else {
-                    let candTargetsRev: Cell (List String) = cell Nil;
-                    let seenTargets: Map String Bool = mapNew();
-                    forEach(ftvOrdered(cand), fv ->
-                        if (mapContains(wantedAdj, fv) && !mapContains(checkedKeys, fv) && !mapContains(seenTargets, fv)) {
-                            mapInsert(seenTargets, fv, true);
-                            candTargetsRev <- Cons(fv, @candTargetsRev)
-                        }
-                    );
-                    tryForEach(listRev(@candTargetsRev), tv ->
-                        if (givenAutoStructurallyEntailsVar(ctx, cinfo, prof, cand, tv)) {
-                            mapInsert(checkedKeys, tv, true);
-                            match mapGet(wantedAdj, tv) {
-                                Some(targets) -> tryForEach(targets, entry -> {
-                                    let (tTy, tSp, tChain) = entry;
-                                    let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [cand])]);
-                                    dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
-                                }),
-                                None -> Ok(()),
-                            }
-                        } else Ok(())
-                    )
-                };
             tryForEach(givenClosure, (gc: ConstraintSpec) -> match ctxGetConceptSpec(ctx, gc.conceptName) {
                 Some(cinfo) if (cinfo.csiIsAuto) -> match gc.typeArgs {
                     Cons(arg0, Nil) -> {
@@ -3125,17 +2222,9 @@ def checkGivenAutoAgainstWantedCaps(
                         let hasRelEq = !typesEqual(zEq, z0) && any(ftvOrdered(zEq), fv -> mapContains(wantedAdj, fv));
                         if (!hasRel0 && !hasRelEq) Ok(())
                         else {
-                            let prof = match mapGet(profMemo, cinfo.csiConceptName) {
-                                Some(p) -> p,
-                                None -> {
-                                    let p = buildAutoPosProfile(ctx, cinfo.csiConceptName);
-                                    mapInsert(profMemo, cinfo.csiConceptName, p);
-                                    p
-                                },
-                            };
                             let checkedKeys: Map String Bool = mapNew();
-                            if (hasRel0) checkOneCand(cinfo, prof, z0, checkedKeys)? else ();
-                            if (hasRelEq) checkOneCand(cinfo, prof, zEq, checkedKeys)
+                            if (hasRel0) checkGivenAutoExactBfs(ctx, cinfo, z0, given, givenClosure, wantedAdj, allAdj, residual, checkedKeys)? else ();
+                            if (hasRelEq) checkGivenAutoExactBfs(ctx, cinfo, zEq, given, givenClosure, wantedAdj, allAdj, residual, checkedKeys)
                             else Ok(())
                         }
                     },

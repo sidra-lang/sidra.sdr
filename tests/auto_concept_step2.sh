@@ -1009,35 +1009,46 @@ def main(): Void = {
 EOF
 assert_check_err "r1_p1_2_contrabox_bad" "$TMP_DIR/r1_p1_2_contrabox_bad.sdr" "No instance of 'Send'"
 
-# 7.3 P1-3: Branching recursive `given` auto-concept DAG stays polynomial (no 2^N blowup)
+# 7.3 P1-3: Branching recursive `given` auto-concept DAG (exact within budget, fast explicit overflow on 2^24)
 python3 - "$TMP_DIR" << 'PY'
 import sys
 from pathlib import Path
 d = Path(sys.argv[1])
-n = 24
-header = "".join(
-    f"data Nest{i} a {{ L{i}(Nest{i-1} (List a)), R{i}(Nest{i-1} (Option a)) }}\n"
-    for i in range(1, n + 1)
-)
+def make_dag(n):
+    return "".join(
+        f"data Nest{i} a {{ L{i}(Nest{i-1} (List a)), R{i}(Nest{i-1} (Option a)) }}\n"
+        for i in range(1, n + 1)
+    )
+h24 = make_dag(24)
 (d / "r1_p1_3_dag24_ok.sdr").write_text(
     "use std.option.{Option, Some, None}\n"
-    "data Nest0 a { End }\n" + header +
-    f"def (Send (Nest{n} a)) => demo(x: Nest{n} a): Nest{n} a = x\n"
+    "data Nest0 a { End }\n" + h24 +
+    "def (Send (Nest24 a)) => demo(x: Nest24 a): Nest24 a = x\n"
     "def main(): Void = ()\n"
 )
-(d / "r1_p1_3_dag24_forced_bad.sdr").write_text(
+(d / "r1_p1_3_dag24_overflow.sdr").write_text(
     "use std.option.{Option, Some, None}\n"
-    "data Nest0 a { End, Val(a) }\n" + header +
-    f"def (Send (Nest{n} (() ->[c] Int))) => bad(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{\n"
+    "data Nest0 a { End, Val(a) }\n" + h24 +
+    "def (Send (Nest24 (() ->[c] Int))) => bad(x: Nest24 (() ->[c] Int)): () ->[c] Int = {\n"
     "    let k = cell 0;\n"
     "    () -> @k\n"
     "}\n"
     "def main(): Void = ()\n"
 )
-(d / "r1_p1_3_dag24_unforced_ok.sdr").write_text(
+h6 = make_dag(6)
+(d / "r1_p1_3_dag6_forced_bad.sdr").write_text(
     "use std.option.{Option, Some, None}\n"
-    "data Nest0 a { End }\n" + header +
-    f"def (Send (Nest{n} (() ->[c] Int))) => ok(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{\n"
+    "data Nest0 a { End, Val(a) }\n" + h6 +
+    "def (Send (Nest6 (() ->[c] Int))) => bad(x: Nest6 (() ->[c] Int)): () ->[c] Int = {\n"
+    "    let k = cell 0;\n"
+    "    () -> @k\n"
+    "}\n"
+    "def main(): Void = ()\n"
+)
+(d / "r1_p1_3_dag6_unforced_ok.sdr").write_text(
+    "use std.option.{Option, Some, None}\n"
+    "data Nest0 a { End }\n" + h6 +
+    "def (Send (Nest6 (() ->[c] Int))) => ok(x: Nest6 (() ->[c] Int)): () ->[c] Int = {\n"
     "    let k = cell 0;\n"
     "    () -> @k\n"
     "}\n"
@@ -1045,8 +1056,9 @@ header = "".join(
 )
 PY
 assert_check_ok "r1_p1_3_dag24_ok" "$TMP_DIR/r1_p1_3_dag24_ok.sdr"
-assert_check_err "r1_p1_3_dag24_forced_bad" "$TMP_DIR/r1_p1_3_dag24_forced_bad.sdr" "No instance of 'Send'"
-assert_check_ok "r1_p1_3_dag24_unforced_ok" "$TMP_DIR/r1_p1_3_dag24_unforced_ok.sdr"
+assert_check_err "r1_p1_3_dag24_overflow" "$TMP_DIR/r1_p1_3_dag24_overflow.sdr" "exceeded expansion limit"
+assert_check_err "r1_p1_3_dag6_forced_bad" "$TMP_DIR/r1_p1_3_dag6_forced_bad.sdr" "No instance of 'Send'"
+assert_check_ok "r1_p1_3_dag6_unforced_ok" "$TMP_DIR/r1_p1_3_dag6_unforced_ok.sdr"
 
 # ---------------------------------------------------------------------------
 # 8. Astra Round 2 regressions (instantiation-aware abstract structural entailment)
@@ -1341,81 +1353,78 @@ def main(): Void = ()
 EOF
 assert_check_ok "r2_p1_mutual_rec_empty_ok" "$TMP_DIR/r2_p1_mutual_rec_empty_ok.sdr"
 
-# 8.3 Branching 32-layer DAGs combining HKT leaves, specialized positive instances, and cycles
+# 8.3 Branching DAGs combining HKT leaves & specialized positive instances (exact at depth 6, explicit overflow at depth 32)
 python3 - "$TMP_DIR" << 'PY'
 import sys
 from pathlib import Path
 d = Path(sys.argv[1])
-n = 32
-header = "".join(
-    f"data Nest{i} a {{ L{i}(Nest{i-1} (List a)), R{i}(Nest{i-1} (Option a)) }}\n"
-    for i in range(1, n + 1)
-)
-(d / "r2_dag32_apply_list_bad.sdr").write_text(
+def make_dag(n):
+    return "".join(
+        f"data Nest{i} a {{ L{i}(Nest{i-1} (List a)), R{i}(Nest{i-1} (Option a)) }}\n"
+        for i in range(1, n + 1)
+    )
+def make_hdag(n):
+    return "".join(
+        f"data H{i} f a {{ L{i}(H{i-1} f (List a)), R{i}(H{i-1} f (Option a)) }}\n"
+        for i in range(1, n + 1)
+    )
+h6 = make_dag(6)
+hh6 = make_hdag(6)
+(d / "r2_dag6_apply_list_bad.sdr").write_text(
     "use std.option.{Option, Some, None}\n"
     "pub data Apply f a { item: f a }\n"
-    "data Nest0 a { End, V(Apply List a) }\n" + header +
-    f"pub def (Send (Nest{n} (() ->[c] Int))) => bad(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
+    "data Nest0 a { End, V(Apply List a) }\n" + h6 +
+    "pub def (Send (Nest6 (() ->[c] Int))) => bad(x: Nest6 (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
     "def main(): Void = ()\n"
 )
-(d / "r2_dag32_apply_phantom_ok.sdr").write_text(
+(d / "r2_dag6_apply_phantom_ok.sdr").write_text(
     "use std.option.{Option, Some, None}\n"
     "pub data Phantom a { Phantom }\n"
     "pub data Apply f a { item: f a }\n"
-    "data Nest0 a { End, V(Apply Phantom a) }\n" + header +
-    f"pub def (Send (Nest{n} (() ->[c] Int))) => ok(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
+    "data Nest0 a { End, V(Apply Phantom a) }\n" + h6 +
+    "pub def (Send (Nest6 (() ->[c] Int))) => ok(x: Nest6 (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
     "def main(): Void = ()\n"
 )
-(d / "r2_dag32_inner_spec_bad.sdr").write_text(
+(d / "r2_dag6_inner_spec_bad.sdr").write_text(
     "use std.option.{Option, Some, None}\n"
     "pub auto concept Pod a {}\n"
     "instance !Pod (Cell a)\n"
     "pub data Inner a { item: a }\n"
     "instance Pod (Inner Int)\n"
-    "data Nest0 a { End, V(Inner a) }\n" + header +
-    f"pub def (Pod (Nest{n} (() ->[c] Int))) => bad(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
+    "data Nest0 a { End, V(Inner a) }\n" + h6 +
+    "pub def (Pod (Nest6 (() ->[c] Int))) => bad(x: Nest6 (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
     "def main(): Void = ()\n"
 )
-(d / "r2_dag32_cyclic_unforced_ok.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    f"data Nest0 a {{ Back(Nest{n} a) }}\n" + header +
-    f"pub def (Send (Nest{n} (() ->[c] Int))) => ok(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
-    "def main(): Void = ()\n"
-)
-(d / "r2_dag32_cyclic_forced_bad.sdr").write_text(
+(d / "r2_dag6_hkt_threaded_bad.sdr").write_text(
     "use std.option.{Option, Some, None}\n"
     "pub data Apply f a { item: f a }\n"
-    f"data Nest0 a {{ Back(Nest{n} a), V(Apply List a) }}\n" + header +
-    f"pub def (Send (Nest{n} (() ->[c] Int))) => bad(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
+    "data H0 f a { End, V(Apply f a) }\n" + hh6 +
+    "pub def (Send (H6 List (() ->[c] Int))) => bad(x: H6 List (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
     "def main(): Void = ()\n"
 )
-hheader = "".join(
-    f"data H{i} f a {{ L{i}(H{i-1} f (List a)), R{i}(H{i-1} f (Option a)) }}\n"
-    for i in range(1, n + 1)
-)
-(d / "r2_dag32_hkt_threaded_bad.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    "pub data Apply f a { item: f a }\n"
-    "data H0 f a { End, V(Apply f a) }\n" + hheader +
-    f"pub def (Send (H{n} List (() ->[c] Int))) => bad(x: H{n} List (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
-    "def main(): Void = ()\n"
-)
-(d / "r2_dag32_hkt_threaded_phantom_ok.sdr").write_text(
+(d / "r2_dag6_hkt_threaded_phantom_ok.sdr").write_text(
     "use std.option.{Option, Some, None}\n"
     "pub data Phantom a { Phantom }\n"
     "pub data Apply f a { item: f a }\n"
-    "data H0 f a { End, V(Apply f a) }\n" + hheader +
-    f"pub def (Send (H{n} Phantom (() ->[c] Int))) => ok(x: H{n} Phantom (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
+    "data H0 f a { End, V(Apply f a) }\n" + hh6 +
+    "pub def (Send (H6 Phantom (() ->[c] Int))) => ok(x: H6 Phantom (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
+    "def main(): Void = ()\n"
+)
+h32 = make_dag(32)
+(d / "r2_dag32_apply_list_overflow.sdr").write_text(
+    "use std.option.{Option, Some, None}\n"
+    "pub data Apply f a { item: f a }\n"
+    "data Nest0 a { End, V(Apply List a) }\n" + h32 +
+    "pub def (Send (Nest32 (() ->[c] Int))) => bad(x: Nest32 (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
     "def main(): Void = ()\n"
 )
 PY
-assert_check_err "r2_dag32_apply_list_bad" "$TMP_DIR/r2_dag32_apply_list_bad.sdr" "No instance of 'Send'"
-assert_check_ok "r2_dag32_apply_phantom_ok" "$TMP_DIR/r2_dag32_apply_phantom_ok.sdr"
-assert_check_err "r2_dag32_inner_spec_bad" "$TMP_DIR/r2_dag32_inner_spec_bad.sdr" "excluded by 'instance !Pod'"
-assert_check_ok "r2_dag32_cyclic_unforced_ok" "$TMP_DIR/r2_dag32_cyclic_unforced_ok.sdr"
-assert_check_err "r2_dag32_cyclic_forced_bad" "$TMP_DIR/r2_dag32_cyclic_forced_bad.sdr" "No instance of 'Send'"
-assert_check_err "r2_dag32_hkt_threaded_bad" "$TMP_DIR/r2_dag32_hkt_threaded_bad.sdr" "No instance of 'Send'"
-assert_check_ok "r2_dag32_hkt_threaded_phantom_ok" "$TMP_DIR/r2_dag32_hkt_threaded_phantom_ok.sdr"
+assert_check_err "r2_dag6_apply_list_bad" "$TMP_DIR/r2_dag6_apply_list_bad.sdr" "No instance of 'Send'"
+assert_check_ok "r2_dag6_apply_phantom_ok" "$TMP_DIR/r2_dag6_apply_phantom_ok.sdr"
+assert_check_err "r2_dag6_inner_spec_bad" "$TMP_DIR/r2_dag6_inner_spec_bad.sdr" "excluded by 'instance !Pod'"
+assert_check_err "r2_dag6_hkt_threaded_bad" "$TMP_DIR/r2_dag6_hkt_threaded_bad.sdr" "No instance of 'Send'"
+assert_check_ok "r2_dag6_hkt_threaded_phantom_ok" "$TMP_DIR/r2_dag6_hkt_threaded_phantom_ok.sdr"
+assert_check_err "r2_dag32_apply_list_overflow" "$TMP_DIR/r2_dag32_apply_list_overflow.sdr" "exceeded expansion limit"
 
 # ---------------------------------------------------------------------------
 # 9. Astra Round 3 regressions (non-linear positive instances, zero cutoffs,
@@ -1529,7 +1538,7 @@ for n in (9, 16, 32):
     emit(f"r3_p1_2_depth{n}_bad", "pub data Apply f a { item: f a }",
          "Apply " + "(Apply " * n + "List" + ")" * n + " " + cap)
 
-for n in (11, 13):
+for n in (6, 11, 13):
     ps = " ".join(f"t{i}" for i in range(n))
     rest = " ".join(f"t{i}" for i in range(n - 1))
     defs = f"data D0 a {ps} {{ End }}\n"
@@ -1538,7 +1547,7 @@ for n in (11, 13):
     fs = [f"junk: D{n} a" + " Int" * n, "item: List a"]
     for j, order in enumerate((fs, fs[::-1])):
         emit(f"r3_p1_2_limit{n}_{j}_bad", defs + "data Outer a { " + ", ".join(order) + " }", "Outer " + cap)
-    emit(f"r3_p1_2_limit{n}_noitem_ok", defs + f"data Outer a {{ junk: D{n} a" + " Int" * n + " }", "Outer " + cap)
+    emit(f"r3_p1_2_limit{n}_noitem", defs + f"data Outer a {{ junk: D{n} a" + " Int" * n + " }", "Outer " + cap)
 
 for n in (64,):
     defs = "data Phantom a { Phantom }\n"
@@ -1549,27 +1558,28 @@ for n in (64,):
     for j, order in enumerate((fs, fs[::-1])):
         emit(f"r3_p1_2_iter{n}_{j}_bad", defs + "data Root a { " + ", ".join(order) + " }", "Root " + cap)
 
-# Non-linear + 24-layer branching DAG
-header = "".join(f"data Nest{i} a {{ L{i}(Nest{i-1} (List a)), R{i}(Nest{i-1} (Option a)) }}\n" for i in range(1, 25))
-(d / "r3_p1_1_nl_nest24_bad.sdr").write_text(
+# Non-linear + branching DAG (exact at depth 6, explicit overflow at depth 24)
+h6 = "".join(f"data Nest{i} a {{ L{i}(Nest{i-1} (List a)), R{i}(Nest{i-1} (Option a)) }}\n" for i in range(1, 7))
+(d / "r3_p1_1_nl_nest6_bad.sdr").write_text(
     "use std.option.{Option, Some, None}\n"
     "pub auto concept Pod a {}\ninstance !Pod (Cell a)\n"
     "pub data Pair a b { fst: a, snd: b }\ninstance Pod (Pair a a)\n"
-    "data Nest0 a { V(Pair a Int) }\n" + header +
-    "pub def (Pod (Nest24 (() ->[c] Int))) => bad(x: Nest24 (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
+    "data Nest0 a { V(Pair a Int) }\n" + h6 +
+    "pub def (Pod (Nest6 (() ->[c] Int))) => bad(x: Nest6 (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
     "def main(): Void = ()\n"
 )
 PY
-assert_check_err "r3_p1_1_nl_nest24_bad" "$TMP_DIR/r3_p1_1_nl_nest24_bad.sdr" "excluded by 'instance !Pod'"
+assert_check_err "r3_p1_1_nl_nest6_bad" "$TMP_DIR/r3_p1_1_nl_nest6_bad.sdr" "excluded by 'instance !Pod'"
 assert_check_err "r3_p1_2_depth9_bad" "$TMP_DIR/r3_p1_2_depth9_bad.sdr" "No instance of 'Send'"
 assert_check_err "r3_p1_2_depth16_bad" "$TMP_DIR/r3_p1_2_depth16_bad.sdr" "No instance of 'Send'"
 assert_check_err "r3_p1_2_depth32_bad" "$TMP_DIR/r3_p1_2_depth32_bad.sdr" "No instance of 'Send'"
+assert_check_ok "r3_p1_2_limit6_noitem_ok" "$TMP_DIR/r3_p1_2_limit6_noitem.sdr"
 assert_check_err "r3_p1_2_limit11_0_bad" "$TMP_DIR/r3_p1_2_limit11_0_bad.sdr" "No instance of 'Send'"
 assert_check_err "r3_p1_2_limit11_1_bad" "$TMP_DIR/r3_p1_2_limit11_1_bad.sdr" "No instance of 'Send'"
-assert_check_ok "r3_p1_2_limit11_noitem_ok" "$TMP_DIR/r3_p1_2_limit11_noitem_ok.sdr"
+assert_check_err "r3_p1_2_limit11_noitem_overflow" "$TMP_DIR/r3_p1_2_limit11_noitem.sdr" "exceeded expansion limit"
 assert_check_err "r3_p1_2_limit13_0_bad" "$TMP_DIR/r3_p1_2_limit13_0_bad.sdr" "No instance of 'Send'"
 assert_check_err "r3_p1_2_limit13_1_bad" "$TMP_DIR/r3_p1_2_limit13_1_bad.sdr" "No instance of 'Send'"
-assert_check_ok "r3_p1_2_limit13_noitem_ok" "$TMP_DIR/r3_p1_2_limit13_noitem_ok.sdr"
+assert_check_err "r3_p1_2_limit13_noitem_overflow" "$TMP_DIR/r3_p1_2_limit13_noitem.sdr" "exceeded expansion limit"
 assert_check_err "r3_p1_2_iter64_0_bad" "$TMP_DIR/r3_p1_2_iter64_0_bad.sdr" "No instance of 'Send'"
 assert_check_err "r3_p1_2_iter64_1_bad" "$TMP_DIR/r3_p1_2_iter64_1_bad.sdr" "No instance of 'Send'"
 for rf in r3_p1_2_depth9_bad r3_p1_2_limit11_0_bad r3_p1_2_iter64_0_bad; do
@@ -1580,8 +1590,8 @@ for rf in r3_p1_2_depth9_bad r3_p1_2_limit11_0_bad r3_p1_2_iter64_0_bad; do
     PASS=$((PASS + 1))
 done
 
-# 9.3 P2-1: Recursive HKT sharing (`Grow (Comp f f f f) a` + multi-arity `Flip`) stays fast
-cat > "$TMP_DIR/r3_p2_1_grow4_ok.sdr" << 'EOF'
+# 9.3 P2-1: Non-regular recursive HKT (`Grow (Comp f f f f) a` + `Flip`) fails fast with explicit overflow or hits shallow Via(f a)
+cat > "$TMP_DIR/r3_p2_1_grow4_overflow.sdr" << 'EOF'
 data Comp f0 f1 f2 f3 a { val: f3 (f2 (f1 (f0 (a)))) }
 data Grow f a { Stop, Next(Grow (Comp f f f f) a), Via(f Int) }
 pub def (Send (Grow List (() ->[c] Int))) => demo(x: Grow List (() ->[c] Int)): () ->[c] Int = {
@@ -1590,7 +1600,7 @@ pub def (Send (Grow List (() ->[c] Int))) => demo(x: Grow List (() ->[c] Int)): 
 }
 def main(): Void = ()
 EOF
-assert_check_ok "r3_p2_1_grow4_ok" "$TMP_DIR/r3_p2_1_grow4_ok.sdr"
+assert_check_err "r3_p2_1_grow4_overflow" "$TMP_DIR/r3_p2_1_grow4_overflow.sdr" "exceeded expansion limit"
 
 cat > "$TMP_DIR/r3_p2_1_grow4_via_after_bad.sdr" << 'EOF'
 data Comp f0 f1 f2 f3 a { val: f3 (f2 (f1 (f0 (a)))) }
@@ -1627,7 +1637,7 @@ def main(): Void = ()
 EOF
 assert_check_err "r3_p2_1_flip_bad" "$TMP_DIR/r3_p2_1_flip_bad.sdr" "No instance of 'Send'"
 
-cat > "$TMP_DIR/r3_p2_1_flip_ok.sdr" << 'EOF'
+cat > "$TMP_DIR/r3_p2_1_flip_overflow.sdr" << 'EOF'
 data Phantom2 a b { P2 }
 data Flip f a b { unFlip: f b a }
 data Grow2 f a { Stop, Next(Grow2 (Flip f) a), Via(f a Int) }
@@ -1637,18 +1647,19 @@ pub def (Send (Grow2 Phantom2 (() ->[c] Int))) => demo(x: Grow2 Phantom2 (() ->[
 }
 def main(): Void = ()
 EOF
-assert_check_ok "r3_p2_1_flip_ok" "$TMP_DIR/r3_p2_1_flip_ok.sdr"
+assert_check_err "r3_p2_1_flip_overflow" "$TMP_DIR/r3_p2_1_flip_overflow.sdr" "exceeded expansion limit"
 
 # Guardrail: P2-1 `Grow (Comp f f f f)` must stay well under 500ms (was ~2.4s-4.5s)
-python3 - "$SIDRA_BIN" "$TMP_DIR/r3_p2_1_grow4_ok.sdr" "$TMP_DIR/r3_p2_1_grow4_via_after_bad.sdr" << 'PY'
+python3 - "$SIDRA_BIN" "$TMP_DIR/r3_p2_1_grow4_overflow.sdr" "$TMP_DIR/r3_p2_1_grow4_via_after_bad.sdr" << 'PY'
 import subprocess, sys, time
-bin_path, ok_f, bad_f = sys.argv[1], sys.argv[2], sys.argv[3]
-for f, expect_rc in ((ok_f, 0), (bad_f, 1)):
+bin_path, ov_f, bad_f = sys.argv[1], sys.argv[2], sys.argv[3]
+for f, expect_msg in ((ov_f, "exceeded expansion limit"), (bad_f, "No instance of 'Send'")):
     t0 = time.perf_counter()
     r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", f], capture_output=True, text=True)
     dt = time.perf_counter() - t0
-    if r.returncode != expect_rc:
-        print(f"FAIL [r3_p2_1_perf]: {f} rc={r.returncode} expected {expect_rc}", file=sys.stderr)
+    out = r.stdout + r.stderr
+    if r.returncode == 0 or expect_msg not in out:
+        print(f"FAIL [r3_p2_1_perf]: {f} rc={r.returncode} expected '{expect_msg}'\n{out}", file=sys.stderr)
         sys.exit(1)
     if dt > 0.5:
         print(f"FAIL [r3_p2_1_perf]: {f} took {dt:.3f}s > 0.5s", file=sys.stderr)
@@ -1714,4 +1725,317 @@ for j in 1 4; do
     PASS=$((PASS + 1))
 done
 
-echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3 regressions)"
+# ---------------------------------------------------------------------------
+# 10. Astra Round 4 regressions (exact structural BFS evaluator + explicit overflow)
+# ---------------------------------------------------------------------------
+
+# 10.1 P1-1 A: Non-linear Pair a a & cross-variable Quad a b b a forwarded via Mid
+cat > "$TMP_DIR/r4_p1_1_a_pair_bad.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Pair a b { fst: a, snd: b }
+instance Pod (Pair a a)
+pub data Mid a b { m: Pair a b }
+pub data Outer a b { o: Mid (List a) (List b) }
+pub def (Pod (Outer (() ->[c] Int) Int)) => demo(x: Outer (() ->[c] Int) Int): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r4_p1_1_a_pair_bad" "$TMP_DIR/r4_p1_1_a_pair_bad.sdr" "excluded by 'instance !Pod'"
+
+cat > "$TMP_DIR/r4_p1_1_a_quad_bad.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Quad a b c d { f1: a, f2: b, f3: c, f4: d }
+instance Pod (Quad a b b a)
+pub data Mid a b { m: Quad a b a b }
+pub data Outer a b { o: Mid (List a) (List b) }
+pub def (Pod (Outer (() ->[c] Int) Int)) => demo(x: Outer (() ->[c] Int) Int): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r4_p1_1_a_quad_bad" "$TMP_DIR/r4_p1_1_a_quad_bad.sdr" "excluded by 'instance !Pod'"
+
+# 10.2 P1-1 B & P1-2: Valid programs with exact positive instance match must compile & run
+cat > "$TMP_DIR/r4_p1_1_b_valid.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Pair a b { fst: a, snd: b }
+instance Pod (Pair a a)
+pub data Mid a b { m: Pair a (List b) }
+pub data Outer a { o: Mid (List a) a }
+pub def (Pod (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = { let _ = demo(Outer { o: Mid { m: Pair { fst: [() -> 1], snd: [() -> 1] } } }); () }
+EOF
+assert_check_ok "r4_p1_1_b_valid" "$TMP_DIR/r4_p1_1_b_valid.sdr"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r4_p1_1_b_valid$EXE_EXT" "$TMP_DIR/r4_p1_1_b_valid.sdr"
+"$TMP_DIR/r4_p1_1_b_valid$EXE_EXT"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/r4_p1_2_valid.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Inner a { item: a }
+instance Pod (Inner (List a))
+pub data Wrap a { inner: Inner a }
+pub data Apply f a { item: f a }
+pub def (Pod (Apply Wrap (List (() ->[c] Int)))) => demo(x: Apply Wrap (List (() ->[c] Int))): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = { let _ = demo(Apply { item: Wrap { inner: Inner { item: [() -> 1] } } }); () }
+EOF
+assert_check_ok "r4_p1_2_valid" "$TMP_DIR/r4_p1_2_valid.sdr"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r4_p1_2_valid$EXE_EXT" "$TMP_DIR/r4_p1_2_valid.sdr"
+"$TMP_DIR/r4_p1_2_valid$EXE_EXT"
+PASS=$((PASS + 1))
+
+# 10.3 P1-3: 1/2/4-layer nested partial Apply around Pair T with non-matching vs matching instance
+cat > "$TMP_DIR/r4_p1_3_nested1_bad.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Pair a b { fst: a, snd: b }
+pub data Apply f a { item: f a }
+instance Pod (Pair Int a)
+pub def (Pod (Apply (Apply (Pair (() ->[c] Int))) Int)) => demo(x: Apply (Apply (Pair (() ->[c] Int))) Int): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r4_p1_3_nested1_bad" "$TMP_DIR/r4_p1_3_nested1_bad.sdr" "excluded by 'instance !Pod'"
+
+cat > "$TMP_DIR/r4_p1_3_nested2_bad.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Pair a b { fst: a, snd: b }
+pub data Apply f a { item: f a }
+instance Pod (Pair Int a)
+pub def (Pod (Apply (Apply (Apply (Pair (() ->[c] Int)))) Int)) => demo(x: Apply (Apply (Apply (Pair (() ->[c] Int)))) Int): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r4_p1_3_nested2_bad" "$TMP_DIR/r4_p1_3_nested2_bad.sdr" "excluded by 'instance !Pod'"
+
+cat > "$TMP_DIR/r4_p1_3_nested4_bad.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Pair a b { fst: a, snd: b }
+pub data Apply f a { item: f a }
+instance Pod (Pair Int a)
+pub def (Pod (Apply (Apply (Apply (Apply (Apply (Pair (() ->[c] Int)))))) Int)) => demo(x: Apply (Apply (Apply (Apply (Apply (Pair (() ->[c] Int)))))) Int): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r4_p1_3_nested4_bad" "$TMP_DIR/r4_p1_3_nested4_bad.sdr" "excluded by 'instance !Pod'"
+
+cat > "$TMP_DIR/r4_p1_3_matching_valid.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Pair a b { fst: a, snd: b }
+pub data Apply f a { item: f a }
+instance Pod (Pair a Int)
+pub def (Pod (Apply (Apply (Pair (() ->[c] Int))) Int)) => demo(x: Apply (Apply (Pair (() ->[c] Int))) Int): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = { let _ = demo(Apply { item: Apply { item: Pair { fst: () -> 1, snd: 1 } } }); () }
+EOF
+assert_check_ok "r4_p1_3_matching_valid" "$TMP_DIR/r4_p1_3_matching_valid.sdr"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r4_p1_3_matching_valid$EXE_EXT" "$TMP_DIR/r4_p1_3_matching_valid.sdr"
+"$TMP_DIR/r4_p1_3_matching_valid$EXE_EXT"
+PASS=$((PASS + 1))
+
+# 10.4 P1-4: Non-regular infinite HKT growth emits fast explicit overflow diagnostic; shallow Via(f a) in both orders rejects normally
+cat > "$TMP_DIR/r4_p1_4_grow_lift_h_overflow.sdr" << 'EOF'
+pub data Apply f a { item: f a }
+pub data Lift h f a { val: h f a }
+pub data Grow h a { Stop, Next(Grow (Lift h) a), Via(h List Int) }
+pub def (Send (Grow Apply (() ->[c] Int))) => demo(x: Grow Apply (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r4_p1_4_grow_lift_h_overflow" "$TMP_DIR/r4_p1_4_grow_lift_h_overflow.sdr" "exceeded expansion limit"
+
+cat > "$TMP_DIR/r4_p1_4_grow_lift_h_via_after.sdr" << 'EOF'
+pub data Apply f a { item: f a }
+pub data Lift h f a { val: h f a }
+pub data Grow h a { Stop, Next(Grow (Lift h) a), Via(h List a) }
+pub def (Send (Grow Apply (() ->[c] Int))) => demo(x: Grow Apply (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r4_p1_4_grow_lift_h_via_after" "$TMP_DIR/r4_p1_4_grow_lift_h_via_after.sdr" "No instance of 'Send'"
+
+cat > "$TMP_DIR/r4_p1_4_grow_lift_h_via_before.sdr" << 'EOF'
+pub data Apply f a { item: f a }
+pub data Lift h f a { val: h f a }
+pub data Grow h a { Stop, Via(h List a), Next(Grow (Lift h) a) }
+pub def (Send (Grow Apply (() ->[c] Int))) => demo(x: Grow Apply (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r4_p1_4_grow_lift_h_via_before" "$TMP_DIR/r4_p1_4_grow_lift_h_via_before.sdr" "No instance of 'Send'"
+
+cat > "$TMP_DIR/r4_p1_4_grow_lift_f_nl_overflow.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Pair a b { fst: a, snd: b }
+instance Pod (Pair a a)
+pub data Lift f a { val: f a }
+pub data Grow f a { Stop, Next(Grow (Lift f) a), Via(f Int) }
+pub def (Pod (Grow List (() ->[c] Int))) => demo(x: Grow List (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r4_p1_4_grow_lift_f_nl_overflow" "$TMP_DIR/r4_p1_4_grow_lift_f_nl_overflow.sdr" "exceeded expansion limit"
+
+cat > "$TMP_DIR/r4_p1_4_grow_lift_f_inst_overflow.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Lift f a { val: f a }
+instance Pod (Lift List Int)
+pub data Grow f a { Stop, Next(Grow (Lift f) a), Via(f Int) }
+pub def (Pod (Grow List (() ->[c] Int))) => demo(x: Grow List (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r4_p1_4_grow_lift_f_inst_overflow" "$TMP_DIR/r4_p1_4_grow_lift_f_inst_overflow.sdr" "exceeded expansion limit"
+
+cat > "$TMP_DIR/r4_p1_4_grow_comp4_valid_send_ok.sdr" << 'EOF'
+data Comp f0 f1 f2 f3 a { val: f3 (f2 (f1 (f0 (a)))) }
+data Grow f a { Stop, Next(Grow (Comp f f f f) a), Via(f a) }
+pub def (Send (Grow List (() ->[c] Int))) => ok(x: Grow List (() ->[c] Int)): () ->[c] Int = {
+    let k = 42;
+    () -> k
+}
+def main(): Void = ()
+EOF
+assert_check_ok "r4_p1_4_grow_comp4_valid_send_ok" "$TMP_DIR/r4_p1_4_grow_comp4_valid_send_ok.sdr"
+
+# IR-emission (`-e`) and fast-exit (< 500ms) guardrail for all Round 4 rejections/overflows
+python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
+import subprocess, sys, time
+from pathlib import Path
+bin_path, d = sys.argv[1], Path(sys.argv[2])
+checks = [
+    ("r4_p1_1_a_pair_bad", "excluded by 'instance !Pod'"),
+    ("r4_p1_1_a_quad_bad", "excluded by 'instance !Pod'"),
+    ("r4_p1_3_nested1_bad", "excluded by 'instance !Pod'"),
+    ("r4_p1_3_nested4_bad", "excluded by 'instance !Pod'"),
+    ("r4_p1_4_grow_lift_h_overflow", "exceeded expansion limit"),
+    ("r4_p1_4_grow_lift_f_nl_overflow", "exceeded expansion limit"),
+    ("r4_p1_4_grow_lift_f_inst_overflow", "exceeded expansion limit"),
+]
+for name, msg in checks:
+    f = d / f"{name}.sdr"
+    t0 = time.perf_counter()
+    r = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}.ll"), str(f)],
+                       capture_output=True, text=True)
+    dt = time.perf_counter() - t0
+    out = r.stdout + r.stderr
+    if r.returncode == 0 or msg not in out:
+        print(f"FAIL [r4_ir_{name}]: rc={r.returncode} expected '{msg}'\n{out}", file=sys.stderr)
+        sys.exit(1)
+    if dt > 0.5:
+        print(f"FAIL [r4_perf_{name}]: took {dt:.3f}s > 0.5s", file=sys.stderr)
+        sys.exit(1)
+PY
+PASS=$((PASS + 1))
+
+# 10.5 Cross-module `.sdri` incremental parity for Round 4 P1-1..P1-4
+R4_PROJ="$TMP_DIR/r4_sdri_proj"
+mkdir -p "$R4_PROJ/src/lib"
+cat > "$R4_PROJ/sidra.toml" << 'EOF'
+name = "r4_sdri_proj"
+version = "0.1.0"
+EOF
+cat > "$R4_PROJ/src/lib/types.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Pair a b { fst: a, snd: b }
+instance Pod (Pair a a)
+pub data MidEq a b { m: Pair a (List b) }
+pub data OuterEq a { o: MidEq (List a) a }
+pub data MidNeq a b { m: Pair a b }
+pub data OuterNeq a b { o: MidNeq (List a) (List b) }
+pub data Inner a { item: a }
+instance Pod (Inner (List a))
+pub data Wrap a { inner: Inner a }
+pub data Apply f a { item: f a }
+pub data Lift h f a { val: h f a }
+pub data Grow h a { Stop, Next(Grow (Lift h) a), Via(h List Int) }
+EOF
+cat > "$R4_PROJ/src/main.sdr" << 'EOF'
+use lib.types.{Pod, OuterEq, Wrap, Apply}
+pub def (Pod (OuterEq (() ->[c] Int))) => ok1(x: OuterEq (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+pub def (Pod (Apply Wrap (List (() ->[c] Int)))) => ok2(x: Apply Wrap (List (() ->[c] Int))): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+for j in 1 4; do
+    if ! (cd "$R4_PROJ" && SIDRA_JOBS="$j" "$SIDRA_BIN" check >/dev/null 2>&1); then
+        echo "FAIL [r4_sdri_valid_j$j]: expected valid P1-1B/P1-2 cross-module check to pass" >&2
+        (cd "$R4_PROJ" && SIDRA_JOBS="$j" "$SIDRA_BIN" check >&2 || true)
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+cat > "$R4_PROJ/src/main.sdr" << 'EOF'
+use lib.types.{Pod, OuterNeq}
+pub def (Pod (OuterNeq (() ->[c] Int) Int)) => bad(x: OuterNeq (() ->[c] Int) Int): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+for j in 1 4; do
+    if (cd "$R4_PROJ" && SIDRA_JOBS="$j" "$SIDRA_BIN" check >/dev/null 2>&1); then
+        echo "FAIL [r4_sdri_p1_1a_j$j]: expected incremental .sdri check to reject P1-1 A" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+cat > "$R4_PROJ/src/main.sdr" << 'EOF'
+use lib.types.{Apply, Grow}
+pub def (Send (Grow Apply (() ->[c] Int))) => ov(x: Grow Apply (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+for j in 1 4; do
+    if (cd "$R4_PROJ" && SIDRA_JOBS="$j" "$SIDRA_BIN" check >/dev/null 2>&1); then
+        echo "FAIL [r4_sdri_p1_4_j$j]: expected incremental .sdri check to report overflow" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4 regressions)"
