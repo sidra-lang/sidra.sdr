@@ -25,7 +25,7 @@ use ast.{
 use infer.{
     InstanceInfo,
     mangleType, applyExplicitSubst, buildPairMap, canMatchInstancePatList, matchInstancePatList,
-    isUnconstrainedSimpleStarSeedScheme, seedNonStarTypeParamSet, canDischargeConcreteSeedConstraints, canDischargeConcreteSingleAuto, preErasePositiveInstancesForSeed, preEraseSearchConstraintsForSeed
+    isUnconstrainedSimpleStarSeedScheme, collectLayoutConstrainedVarsInScheme, seedNonStarTypeParamSet, canDischargeConcreteSeedConstraints, canDischargeConcreteSingleAuto, canDischargePartialConcreteSeedObligations, preErasePositiveInstancesForSeed, preEraseSearchConstraintsForSeed
 }
 use diag.{diagGetFile, formatSpanDiagHint}
 use core.ir.{
@@ -1128,13 +1128,28 @@ def checkAllSeedConstraintsOk(ctx: KCtx, cs: List ConstraintSpec, sub: List (Str
         canSatisfyConcreteConstraintCore(ctx, ConstraintSpec { conceptName: c.conceptName, typeArgs: resolveSeedTypeList(sub, c.typeArgs) }, 0)
     )
 
-def checkConcreteSeedConstraintsOk(ctx: KCtx, cs: List ConstraintSpec, sub: List (String, Type)): Bool =
-    all(cs, (c: ConstraintSpec) -> {
+def checkConcreteSeedConstraintsOk(
+    ctx: KCtx,
+    tps: List String,
+    cs: List ConstraintSpec,
+    rawScm: Scheme,
+    sub: List (String, Type)
+): Bool = {
+    let coreOk = all(cs, (c: ConstraintSpec) -> {
         let curArgs = resolveSeedTypeList(sub, c.typeArgs);
         if (isTypeListConcrete(curArgs)) {
             canSatisfyConcreteConstraintCore(ctx, ConstraintSpec { conceptName: c.conceptName, typeArgs: curArgs }, 0)
         } else true
-    })
+    });
+    if (!coreOk) false
+    else match ctx.kSeedInferCtx {
+        Some(seedCtx) -> {
+            let partialArgs = resolveSeedTypeList(sub, listMap(tps, v -> TyVar(v)));
+            canDischargePartialConcreteSeedObligations(seedCtx, rawScm, tps, partialArgs)
+        },
+        None -> true,
+    }
+}
 
 def collectSeedVarsInType(ty: Type, out: Map String Bool): Void = match ty {
     TyVar(v) -> mapInsert(out, v, true),
@@ -1151,10 +1166,17 @@ def collectSeedVarsInType(ty: Type, out: Map String Bool): Void = match ty {
     _ -> (),
 }
 
-def collectConstrainedSeedVarSet(allCs: List ConstraintSpec, rawScm: Scheme): Map String Bool = {
+def collectConstrainedSeedVarSet(ctx: KCtx, allCs: List ConstraintSpec, rawScm: Scheme): Map String Bool = {
     let out: Map String Bool = mapNew();
     forEach(allCs, (c: ConstraintSpec) -> forEach(c.typeArgs, ta -> collectSeedVarsInType(ta, out)));
     forEach(schemeConstraints(rawScm), (c: ConstraintSpec) -> forEach(c.typeArgs, ta -> collectSeedVarsInType(ta, out)));
+    match ctx.kSeedInferCtx {
+        Some(seedCtx) -> {
+            let layoutVars = collectLayoutConstrainedVarsInScheme(seedCtx, rawScm);
+            forEach(mapKeys(layoutVars), lv -> mapInsert(out, lv, true))
+        },
+        None -> (),
+    };
     out
 }
 
@@ -1210,7 +1232,7 @@ def finishUnboundSeedVars(
                     else {
                         stepsLeft <- remSteps - 1;
                         let nextSub = Cons((v, candTy), sub);
-                        if (checkConcreteSeedConstraintsOk(ctx, allCs, nextSub)) {
+                        if (checkConcreteSeedConstraintsOk(ctx, tps, allCs, rawScm, nextSub)) {
                             finishUnboundSeedVars(ctx, tps, allCs, rawScm, nonStarSet, constrainedVars, rest, nextSub, stepsLeft)
                         } else None
                     }
@@ -1243,7 +1265,7 @@ def solveSeedConstraints(
         stepsLeft <- remSteps - 1;
         match remCs {
             Nil ->
-                if (!checkConcreteSeedConstraintsOk(ctx, allCs, sub)) None
+                if (!checkConcreteSeedConstraintsOk(ctx, tps, allCs, rawScm, sub)) None
                 else {
                     let tpTys = listMap(tps, v -> TyVar(v));
                     let unbound = orderUnboundSeedVarsConstrainedFirst(
@@ -1264,7 +1286,7 @@ def solveSeedConstraints(
                             let rmap = buildInstFreshSub(inst.typeParams, counter);
                             let instTargets = applySubstToTypeList(inst.targetTypes, rmap);
                             unifySeedTypeList(curArgs, instTargets, sub) >>= (sub1) ->
-                                if (checkConcreteSeedConstraintsOk(ctx, allCs, sub1)) {
+                                if (checkConcreteSeedConstraintsOk(ctx, tps, allCs, rawScm, sub1)) {
                                     let instCs = applySubstToConstraintList(inst.constraints, rmap);
                                     solveSeedConstraints(ctx, tps, allCs, rawScm, nonStarSet, constrainedVars, listAppend(instCs, rest), sub1, counter, depth + 1, stepsLeft)
                                 } else None
@@ -1275,7 +1297,8 @@ def solveSeedConstraints(
                         None -> {
                             // Only defer `c` when `c` has an unbound non-`*` var or a remaining constraint
                             // can supply positive instances (e.g. `(Good (f Bool), Hint (f Bool))`);
-                            // every subsequent binding eagerly prunes concrete constraints in `allCs`.
+                            // every subsequent binding eagerly prunes concrete constraints, layout rules,
+                            // and `$builtin.InstAuto`/`$builtin.InstCap` obligations.
                             let hasNonStarArgVar = any(collectUnboundSeedVarsInList(curArgs, sub), v -> mapContains(nonStarSet, v));
                             let restCanProvideInst = any(rest, (rc: ConstraintSpec) ->
                                 !isAutoConceptCore(ctx, rc.conceptName)
@@ -1293,7 +1316,7 @@ def solveSeedConstraints(
                                 None -> match firstUnboundSeedVarInList(curArgs, sub, nonStarSet) {
                                     Some(uv) -> findMap(seedScalarCandidates(), candTy -> {
                                         let nextSub = Cons((uv, candTy), sub);
-                                        if (checkConcreteSeedConstraintsOk(ctx, allCs, nextSub)) {
+                                        if (checkConcreteSeedConstraintsOk(ctx, tps, allCs, rawScm, nextSub)) {
                                             solveSeedConstraints(ctx, tps, allCs, rawScm, nonStarSet, constrainedVars, remCs, nextSub, counter, depth, stepsLeft)
                                         } else None
                                     }),
@@ -1310,7 +1333,7 @@ def solveSeedConstraints(
                             let defArgs = resolveSeedTypeList(defSub, c.typeArgs);
                             if (isTypeListConcrete(defArgs)
                                 && canSatisfyConcreteConstraintCore(ctx, ConstraintSpec { conceptName: c.conceptName, typeArgs: defArgs }, 0)
-                                && checkConcreteSeedConstraintsOk(ctx, allCs, defSub)) {
+                                && checkConcreteSeedConstraintsOk(ctx, tps, allCs, rawScm, defSub)) {
                                 solveSeedConstraints(ctx, tps, allCs, rawScm, nonStarSet, constrainedVars, rest, defSub, counter, depth + 1, stepsLeft)
                             } else None
                         } else None;
@@ -1321,7 +1344,7 @@ def solveSeedConstraints(
                                 let rmap = buildInstFreshSub(inst.typeParams, counter);
                                 let instTargets = applySubstToTypeList(inst.targetTypes, rmap);
                                 unifySeedTypeList(curArgs, instTargets, sub) >>= (sub1) ->
-                                    if (checkConcreteSeedConstraintsOk(ctx, allCs, sub1)) {
+                                    if (checkConcreteSeedConstraintsOk(ctx, tps, allCs, rawScm, sub1)) {
                                         let instCs = applySubstToConstraintList(inst.constraints, rmap);
                                         solveSeedConstraints(ctx, tps, allCs, rawScm, nonStarSet, constrainedVars, listAppend(instCs, rest), sub1, counter, depth + 1, stepsLeft)
                                     } else None
@@ -1362,19 +1385,21 @@ def solvePolySeedFromInstances(
         Some(seedCtx) -> orderSeedConstraintsNonAutoFirst(ctx, preEraseSearchConstraintsForSeed(seedCtx, rawScm)),
         None -> orderSeedConstraintsNonAutoFirst(ctx, erasedCs),
     };
-    match searchCs {
-        Nil -> (false, Nil),
-        _ -> {
-            let initSub = cell Nil;
-            forEach(tps, tv -> {
-                if (isModeVarName(tv)) initSub <- Cons((tv, TyVoid), @initSub)
-            });
-            let constrainedVars = collectConstrainedSeedVarSet(searchCs, rawScm);
-            match solveSeedConstraints(ctx, tps, searchCs, rawScm, nonStarSet, constrainedVars, searchCs, @initSub, cell 0, 0, cell 512) {
-                Some(args) -> (true, args),
-                None -> (false, Nil),
-            }
-        },
+    let constrainedVars = collectConstrainedSeedVarSet(ctx, searchCs, rawScm);
+    let canSearchUnconstrainedLayout = match searchCs {
+        Nil -> mapLen(constrainedVars) > 0,
+        _ -> true,
+    };
+    if (!canSearchUnconstrainedLayout) (false, Nil)
+    else {
+        let initSub = cell Nil;
+        forEach(tps, tv -> {
+            if (isModeVarName(tv)) initSub <- Cons((tv, TyVoid), @initSub)
+        });
+        match solveSeedConstraints(ctx, tps, searchCs, rawScm, nonStarSet, constrainedVars, searchCs, @initSub, cell 0, 0, cell 512) {
+            Some(args) -> (true, args),
+            None -> (false, Nil),
+        }
     }
 }
 

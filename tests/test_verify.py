@@ -4793,7 +4793,265 @@ def _run_auto_concept_seeding(sidra: str, z3_bin: str) -> None:
         )
         assert rc42 != 0 and j42["unknown"] == 1 and j42["proved"] == 0 and j42["failed"] == 0, j42
 
-        print("PASS [auto_concept_seeding]: all 44 verified polymorphic auto-concept, InstAuto, HKT, pruning & layout regressions passed")
+        # 17. R5 P1-1: Instance-keyed recursive & mutually recursive ADT layout checking + fail-closed non-regular bound
+        r5_shift = (
+            "data Shift n m { End(CArray n Int), Next(Shift m n) }\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "instance Tag N4 { def tag(x) = 1 }\n"
+            "pub verified def (Tag n) => probe(x: Shift N4 n, y: n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n"
+        )
+        rc43, j43, _ = verify_src(r5_shift, "probe", ["--freestanding"])
+        assert rc43 != 0 and j43["failed"] == 1 and j43["proved"] == 0 and j43["unknown"] == 0, j43
+        assert [o["fn"] for o in j43["obligations"]] == ["probe_N4"], j43
+
+        rc44, j44, _ = verify_src(r5_shift.replace("r == 0", "r == 1"), "probe", ["--freestanding"])
+        assert rc44 == 0 and j44["proved"] == 1 and j44["failed"] == 0 and j44["unknown"] == 0, j44
+        assert [o["fn"] for o in j44["obligations"]] == ["probe_N4"], j44
+
+        # Explicit illegal `Shift N4 Int` witness rejected by both `check --freestanding` and `verify --freestanding`
+        idx[0] += 1
+        p_shift_bad = td / f"ac_{idx[0]}.sdr"
+        p_shift_bad.write_text(r5_shift + "def witness(x: Shift N4 Int, y: Int): Int = probe(x, y)\n")
+        r_shift_chk = run([sidra, "check", "--freestanding", "--no-project", "--no-cache", str(p_shift_bad)])
+        assert r_shift_chk.returncode != 0 and "Invalid CArray length marker 'Int'" in (r_shift_chk.stderr + r_shift_chk.stdout), (
+            f"expected freestanding check to reject Shift N4 Int: {r_shift_chk.stdout}\n{r_shift_chk.stderr}"
+        )
+        r_shift_ver = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--solver", z3_bin, "--fn", "probe", "--json", str(p_shift_bad),
+        ])
+        assert r_shift_ver.returncode != 0 and "Invalid CArray length marker 'Int'" in (r_shift_ver.stderr + r_shift_ver.stdout), (
+            f"expected freestanding verify to reject Shift N4 Int: {r_shift_ver.stdout}\n{r_shift_ver.stderr}"
+        )
+
+        # Mutually recursive argument-swapping ADTs A <-> B
+        rc45, j45, _ = verify_src(
+            "data A n m { End(CArray n Int), Next(B m n) }\n"
+            "data B n m { Back(A n m) }\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "instance Tag N4 { def tag(x) = 1 }\n"
+            "pub verified def (Tag n) => probe(x: A N4 n, y: n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n",
+            "probe",
+            ["--freestanding"],
+        )
+        assert rc45 != 0 and j45["failed"] == 1 and j45["proved"] == 0 and j45["unknown"] == 0, j45
+        assert [o["fn"] for o in j45["obligations"]] == ["probe_N4"], j45
+
+        # 6-parameter rotation `Rot`
+        rc46, j46, _ = verify_src(
+            "data Rot a b c d e f { End(CArray a Int), Step(Rot b c d e f a) }\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "instance Tag N4 { def tag(x) = 1 }\n"
+            "pub verified def (Tag n) => probe(x: Rot N4 N4 N4 N4 N4 n, y: n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n",
+            "probe",
+            ["--freestanding"],
+        )
+        assert rc46 != 0 and j46["failed"] == 1 and j46["proved"] == 0 and j46["unknown"] == 0, j46
+        assert [o["fn"] for o in j46["obligations"]] == ["probe_N4"], j46
+
+        # Non-regular `CArray`-reaching recursion must fail closed (`unknown=1`, never falsely `proved`)
+        rc47, j47, _ = verify_src(
+            "data NonReg n { End(CArray N4 Int), Next(NonReg (Option n)) }\n"
+            "pub verified def probe(x: NonReg n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+            ["--freestanding"],
+        )
+        assert rc47 != 0 and j47["unknown"] == 1 and j47["proved"] == 0 and j47["failed"] == 0, j47
+
+        # Non-freestanding `Simd` argument-swapping recursion
+        rc48, j48, _ = verify_src(
+            "data ShiftS n m { End(Simd n Int), Next(ShiftS m n) }\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "instance Tag L2 { def tag(x) = 1 }\n"
+            "pub verified def (Tag n) => probe(x: ShiftS L2 n, y: n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc48 != 0 and j48["failed"] == 1 and j48["proved"] == 0 and j48["unknown"] == 0, j48
+        assert [o["fn"] for o in j48["obligations"]] == ["probe_L2"], j48
+
+        # 18. R5 P1-2: Higher-kinded field application (`Apply f n { value: f n }`) for both `CArray` and `Simd`
+        r5_apply_carray = (
+            "data Pack n { x: CArray n Int }\n"
+            "data Apply f n { value: f n }\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "instance Tag N4 { def tag(x) = 1 }\n"
+            "pub verified def (Tag n) => probe(x: Apply Pack n, y: n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n"
+        )
+        rc49, j49, _ = verify_src(r5_apply_carray, "probe", ["--freestanding"])
+        assert rc49 != 0 and j49["failed"] == 1 and j49["proved"] == 0 and j49["unknown"] == 0, j49
+        assert [o["fn"] for o in j49["obligations"]] == ["probe_N4"], j49
+
+        rc50, j50, _ = verify_src(r5_apply_carray.replace("r == 0", "r == 1"), "probe", ["--freestanding"])
+        assert rc50 == 0 and j50["proved"] == 1 and j50["failed"] == 0 and j50["unknown"] == 0, j50
+        assert [o["fn"] for o in j50["obligations"]] == ["probe_N4"], j50
+
+        rc51, j51, _ = verify_src(
+            "data PackS n { x: Simd n Int }\n"
+            "data Apply f n { value: f n }\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "instance Tag L2 { def tag(x) = 1 }\n"
+            "pub verified def (Tag n) => probe(x: Apply PackS n, y: n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc51 != 0 and j51["failed"] == 1 and j51["proved"] == 0 and j51["unknown"] == 0, j51
+        assert [o["fn"] for o in j51["obligations"]] == ["probe_L2"], j51
+
+        # 19. R5 P1-3: Normal-mode user-declared `data CArray n { val: Simd n Int }` must undergo field layout check
+        rc52, j52, _ = verify_src(
+            "data CArray n { val: Simd n Int }\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "instance Tag L2 { def tag(x) = 1 }\n"
+            "pub verified def (Tag n) => probe(x: CArray n, y: n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc52 != 0 and j52["failed"] == 1 and j52["proved"] == 0 and j52["unknown"] == 0, j52
+        assert [o["fn"] for o in j52["obligations"]] == ["probe_L2"], j52
+
+        # Normal-mode user `CArray` with only illegal `Tag Int` -> `unknown=1`
+        rc53, j53, _ = verify_src(
+            "data CArray n { val: Simd n Int }\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "pub verified def (Tag n) => probe(x: CArray n, y: n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc53 != 0 and j53["unknown"] == 1 and j53["proved"] == 0 and j53["failed"] == 0, j53
+
+        # Plain normal-mode user `data CArray n { val: n }` (no Simd) works like any ordinary ADT
+        rc54, j54, _ = verify_src(
+            "data CArray n { val: n }\n"
+            "pub verified def probe(x: CArray n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc54 == 0 and j54["proved"] == 1 and j54["failed"] == 0 and j54["unknown"] == 0, j54
+        assert [o["fn"] for o in j54["obligations"]] == ["probe_Int"], j54
+
+        # 20. R5 P1-4: Layout-constrained type vars (`Simd L8 a` / `VecWrap L8 a`) must be included in constrained var set
+        r5_simd_l8 = (
+            "auto concept Good a {}\n"
+            "instance !Good Int\n"
+            "pub verified def (Good b) => probe(x: Simd L8 a, y: b): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n"
+        )
+        rc55, j55, _ = verify_src(r5_simd_l8, "probe")
+        assert rc55 == 0 and j55["proved"] == 1 and j55["failed"] == 0 and j55["unknown"] == 0, j55
+        assert [o["fn"] for o in j55["obligations"]] == ["probe_Bool_Int32"], j55
+
+        rc56, j56, _ = verify_src(r5_simd_l8.replace("r == 0", "r == 1"), "probe")
+        assert rc56 != 0 and j56["failed"] == 1 and j56["proved"] == 0 and j56["unknown"] == 0, j56
+        assert [o["fn"] for o in j56["obligations"]] == ["probe_Bool_Int32"], j56
+
+        # Unconstrained `Simd L8 a` and wrapped `VecWrap L8 a` also discover `Int32`
+        rc57, j57, _ = verify_src(
+            "pub verified def probe(x: Simd L8 a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc57 == 0 and j57["proved"] == 1 and j57["failed"] == 0 and j57["unknown"] == 0, j57
+        assert [o["fn"] for o in j57["obligations"]] == ["probe_Int32"], j57
+
+        rc58, j58, _ = verify_src(
+            "data VecWrap l e { v: Simd l e }\n"
+            "auto concept Good a {}\n"
+            "instance !Good Int\n"
+            "pub verified def (Good b) => probe(x: VecWrap L8 a, y: b): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc58 == 0 and j58["proved"] == 1 and j58["failed"] == 0 and j58["unknown"] == 0, j58
+        assert [o["fn"] for o in j58["obligations"]] == ["probe_Bool_Int32"], j58
+
+        # 21. R5 P1-5: Incremental `$builtin.InstAuto`/`$builtin.InstCap` pruning independent of instance declaration order
+        r5_inst_order = (
+            "auto concept Any a {}\n"
+            "def state: Cell Int = cell 0\n"
+            "concept Pick a { def pick(x: a): Int, def tag(x: a): Int }\n"
+            "instance Pick Bool { def pick(x) = 1, def tag(x) = 1 }\n"
+            "instance Pick Int { def pick(x) = @state, def tag(x) = 0 }\n"
+            "def need(f: () ->[Send] Int): Int = f()\n"
+            "pub verified def (Pick a, Send a, Any b, Any c, Any d) => probe(x: a, xb: b, xc: c, xd: d): Int\n"
+            "    ensures r -> r == 0\n"
+            "= { let _ = need(() -> pick(x)); tag(x) }\n"
+            "def main(): Void = ()\n"
+        )
+        rc59, j59, _ = verify_src(r5_inst_order, "probe")
+        assert rc59 != 0 and j59["failed"] == 1 and j59["proved"] == 0 and j59["unknown"] == 0, j59
+        assert [o["fn"] for o in j59["obligations"]] == ["probe_Bool_Int_Int_Int"], j59
+
+        rc60, j60, _ = verify_src(r5_inst_order.replace("r == 0", "r == 1"), "probe")
+        assert rc60 == 0 and j60["proved"] == 1 and j60["failed"] == 0 and j60["unknown"] == 0, j60
+        assert [o["fn"] for o in j60["obligations"]] == ["probe_Bool_Int_Int_Int"], j60
+
+        rc61, j61, _ = verify_src(
+            r5_inst_order.replace(
+                "instance Pick Bool { def pick(x) = 1, def tag(x) = 1 }\n"
+                "instance Pick Int { def pick(x) = @state, def tag(x) = 0 }\n",
+                "instance Pick Int { def pick(x) = @state, def tag(x) = 0 }\n"
+                "instance Pick Bool { def pick(x) = 1, def tag(x) = 1 }\n",
+            ),
+            "probe",
+        )
+        assert rc61 != 0 and j61["failed"] == 1 and j61["proved"] == 0 and j61["unknown"] == 0, j61
+        assert [o["fn"] for o in j61["obligations"]] == ["probe_Bool_Int_Int_Int"], j61
+
+        # 22. R5 P2-1: 256-layer linear ADT chain `P255 -> ... -> P0 -> Simd L4 a` completes cleanly in linear time
+        chain_lines = ["data P0 a { val: Simd L4 a }"]
+        for ci in range(1, 256):
+            chain_lines.append(f"data P{ci} a {{ val: P{ci - 1} a }}")
+        chain_lines += [
+            "pub verified def probe(x: P255 a): Int",
+            "    ensures r -> r == 0",
+            "= 0",
+            "def main(): Void = ()",
+        ]
+        rc62, j62, _ = verify_src("\n".join(chain_lines) + "\n", "probe")
+        assert rc62 == 0 and j62["proved"] == 1 and j62["failed"] == 0 and j62["unknown"] == 0, j62
+        assert [o["fn"] for o in j62["obligations"]] == ["probe_Int"], j62
+
+        print("PASS [auto_concept_seeding]: all 64 verified polymorphic auto-concept, InstAuto, HKT, pruning & layout regressions passed")
 
 
 def main() -> int:

@@ -1072,7 +1072,86 @@ pub def takeFreestandingErrors(): List String = {
     errs
 }
 
-def checkFreestandingTypeLayoutsRec(ty: Type, ptrSize: Int, seenAdts: Map String Bool, visitingAdts: List String): Void =
+def scanCoreLayoutFieldDirectAndRevEdges(
+    adtReg: Map String AdtInfo,
+    ownerAdt: String,
+    ty: Type,
+    revAdj: Map String (List String),
+    isDirect: Cell Bool
+): Void = match ty {
+    TyCon(nm) ->
+        if (nm == "CArray" || nm == "Simd") {
+            isDirect <- true
+        } else if (mapContains(adtReg, nm) && nm != ownerAdt) {
+            let prev = match mapGet(revAdj, nm) { Some(xs) -> xs, None -> Nil };
+            let next = match prev {
+                Cons(h, _) if (h == ownerAdt) -> prev,
+                _ -> Cons(ownerAdt, prev),
+            };
+            mapInsert(revAdj, nm, next)
+        },
+    TyComp(b, a) -> {
+        let headName = tyConName(ty);
+        if (strLen(headName) == 0) {
+            // Higher-kinded type-variable application (e.g. `f n` in `Apply f n`):
+            // may instantiate to a layout-constrained type such as `Pack n`.
+            isDirect <- true
+        };
+        scanCoreLayoutFieldDirectAndRevEdges(adtReg, ownerAdt, b, revAdj, isDirect);
+        scanCoreLayoutFieldDirectAndRevEdges(adtReg, ownerAdt, a, revAdj, isDirect)
+    },
+    TyTuple(es) -> forEach(es, e -> scanCoreLayoutFieldDirectAndRevEdges(adtReg, ownerAdt, e, revAdj, isDirect)),
+    TyArr(_, ps, r) -> {
+        forEach(ps, p -> scanCoreLayoutFieldDirectAndRevEdges(adtReg, ownerAdt, p, revAdj, isDirect));
+        scanCoreLayoutFieldDirectAndRevEdges(adtReg, ownerAdt, r, revAdj, isDirect)
+    },
+    _ -> (),
+}
+
+def computeCoreLayoutAdts(prog: CoreProgram): Map String Bool = {
+    let layoutAdts: Map String Bool = mapNew();
+    let revAdj: Map String (List String) = mapNew();
+    let queue: Cell (List String) = cell Nil;
+    forEach(prog.coreAdtNames, adtName ->
+        forEach(mapGet(prog.coreAdtReg, adtName), (ai: AdtInfo) -> {
+            let isDirect = cell false;
+            forEach(ai.variants, (vi: VariantInfo) ->
+                forEach(vi.fieldTypes, ft ->
+                    scanCoreLayoutFieldDirectAndRevEdges(prog.coreAdtReg, adtName, ft, revAdj, isDirect)
+                )
+            );
+            if (@isDirect) {
+                mapInsert(layoutAdts, adtName, true);
+                queue <- Cons(adtName, @queue)
+            }
+        })
+    );
+    while (match @queue { Nil -> false, _ -> true }) {
+        match @queue {
+            Cons(cur, rest) -> {
+                queue <- rest;
+                let parents = match mapGet(revAdj, cur) { Some(xs) -> xs, None -> Nil };
+                forEach(parents, parent ->
+                    if (!mapContains(layoutAdts, parent)) {
+                        mapInsert(layoutAdts, parent, true);
+                        queue <- Cons(parent, @queue)
+                    }
+                )
+            },
+            Nil -> (),
+        }
+    };
+    layoutAdts
+}
+
+def checkFreestandingTypeLayoutsRec(
+    ty: Type,
+    ptrSize: Int,
+    seenAdts: Map String Bool,
+    layoutAdts: Map String Bool,
+    adtExpCount: Map String Int,
+    totalExp: Cell Int
+): Void =
     match ty {
         TyComp(TyComp(TyCon("CArray"), lenTy), elemTy) -> {
             if (!typeHasTyVar(lenTy)) {
@@ -1089,35 +1168,69 @@ def checkFreestandingTypeLayoutsRec(ty: Type, ptrSize: Int, seenAdts: Map String
                         ),
                 }
             };
-            checkFreestandingTypeLayoutsRec(elemTy, ptrSize, seenAdts, visitingAdts)
+            checkFreestandingTypeLayoutsRec(elemTy, ptrSize, seenAdts, layoutAdts, adtExpCount, totalExp)
         },
+        TyComp(TyComp(TyCon("Simd"), _), _) ->
+            if (!typeHasTyVar(ty)) {
+                match parseSimdType(ty) {
+                    Some(_) -> (),
+                    None -> recordFreestandingError("Invalid SIMD vector type '" + typeToString(ty) + "'"),
+                }
+            },
         TyCon(n) ->
             if (mapContains(@gActiveAdtReg, n)) {
                 let _ = typeSizeAndAlignFor(ty, ptrSize);
-                ()
+                if (mapContains(layoutAdts, n) && !mapContains(seenAdts, n)) {
+                    let curCnt = match mapGet(adtExpCount, n) { Some(c) -> c, None -> 0 };
+                    if (curCnt >= 64 || @totalExp >= 4096) {
+                        recordFreestandingError("Freestanding layout validation exceeded concrete expansion limit for recursive type '" + n + "'")
+                    } else {
+                        mapInsert(seenAdts, n, true);
+                        mapInsert(adtExpCount, n, curCnt + 1);
+                        totalExp <- @totalExp + 1;
+                        match mapGet(@gActiveAdtReg, n) {
+                            Some(ai) if (listLen(ai.typeParams) == 0) ->
+                                forEach(ai.variants, (vi: VariantInfo) ->
+                                    forEach(vi.fieldTypes, ft ->
+                                        checkFreestandingTypeLayoutsRec(ft, ptrSize, seenAdts, layoutAdts, adtExpCount, totalExp)
+                                    )
+                                ),
+                            _ -> (),
+                        }
+                    }
+                }
             },
         TyComp(a, b) -> {
-            checkFreestandingTypeLayoutsRec(a, ptrSize, seenAdts, visitingAdts);
-            checkFreestandingTypeLayoutsRec(b, ptrSize, seenAdts, visitingAdts);
+            checkFreestandingTypeLayoutsRec(a, ptrSize, seenAdts, layoutAdts, adtExpCount, totalExp);
+            checkFreestandingTypeLayoutsRec(b, ptrSize, seenAdts, layoutAdts, adtExpCount, totalExp);
             let adtName = tyConName(ty);
             if (!typeHasTyVar(ty) && strLen(adtName) > 0 && adtName != "CArray" && adtName != "Simd") {
                 match mapGet(@gActiveAdtReg, adtName) {
                     Some(ai) -> {
-                        let _ = typeSizeAndAlignFor(ty, ptrSize);
-                        // Track active ADT constructors by name on the recursion stack so
-                        // non-regular recursive types (e.g. `Ribbon a` -> `Ribbon (List a)`)
-                        // always terminate in O(|ADTs|) while caching concrete instantiations.
-                        if (!contains(visitingAdts, adtName)) {
-                            let key = unboxTypeKey(ty);
-                            if (!mapContains(seenAdts, key)) {
-                                mapInsert(seenAdts, key, true);
-                                let nextVis = Cons(adtName, visitingAdts);
-                                let sub = buildPairMap(ai.typeParams, extractTypeArgs(ty));
-                                forEach(ai.variants, (vi: VariantInfo) ->
-                                    forEach(substTypeList(vi.fieldTypes, sub), ft ->
-                                        checkFreestandingTypeLayoutsRec(ft, ptrSize, seenAdts, nextVis)
-                                    )
-                                )
+                        let targs = extractTypeArgs(ty);
+                        if (listLen(ai.typeParams) == listLen(targs)) {
+                            let _ = typeSizeAndAlignFor(ty, ptrSize);
+                            // Expand only ADTs that can transitively reach `CArray`/`Simd` or HKT field apps,
+                            // keyed by concrete type instance (handling parameter-permuting recursion like
+                            // `Shift N4 Int -> Shift Int N4`) with a fail-closed non-regular expansion bound.
+                            if (mapContains(layoutAdts, adtName)) {
+                                let key = unboxTypeKey(ty);
+                                if (!mapContains(seenAdts, key)) {
+                                    let curCnt = match mapGet(adtExpCount, adtName) { Some(c) -> c, None -> 0 };
+                                    if (curCnt >= 64 || @totalExp >= 4096) {
+                                        recordFreestandingError("Freestanding layout validation exceeded concrete expansion limit for recursive type '" + typeToString(ty) + "'")
+                                    } else {
+                                        mapInsert(seenAdts, key, true);
+                                        mapInsert(adtExpCount, adtName, curCnt + 1);
+                                        totalExp <- @totalExp + 1;
+                                        let sub = buildPairMap(ai.typeParams, targs);
+                                        forEach(ai.variants, (vi: VariantInfo) ->
+                                            forEach(substTypeList(vi.fieldTypes, sub), ft ->
+                                                checkFreestandingTypeLayoutsRec(ft, ptrSize, seenAdts, layoutAdts, adtExpCount, totalExp)
+                                            )
+                                        )
+                                    }
+                                }
                             }
                         }
                     },
@@ -1126,67 +1239,66 @@ def checkFreestandingTypeLayoutsRec(ty: Type, ptrSize: Int, seenAdts: Map String
             }
         },
         TyArr(_, ps, r) -> {
-            forEach(ps, p -> checkFreestandingTypeLayoutsRec(p, ptrSize, seenAdts, visitingAdts));
-            checkFreestandingTypeLayoutsRec(r, ptrSize, seenAdts, visitingAdts)
+            forEach(ps, p -> checkFreestandingTypeLayoutsRec(p, ptrSize, seenAdts, layoutAdts, adtExpCount, totalExp));
+            checkFreestandingTypeLayoutsRec(r, ptrSize, seenAdts, layoutAdts, adtExpCount, totalExp)
         },
         TyTuple(es) -> {
             if (!typeHasTyVar(ty)) {
                 let _ = typeSizeAndAlignFor(ty, ptrSize);
                 ()
             };
-            forEach(es, e -> checkFreestandingTypeLayoutsRec(e, ptrSize, seenAdts, visitingAdts))
+            forEach(es, e -> checkFreestandingTypeLayoutsRec(e, ptrSize, seenAdts, layoutAdts, adtExpCount, totalExp))
         },
         _ -> (),
     }
 
-def checkFreestandingTermLayoutsRec(tm: TaggedTerm, ptrSize: Int, seenAdts: Map String Bool): Void = {
-    checkFreestandingTypeLayoutsRec(schemeBody(tm.tscm), ptrSize, seenAdts, Nil);
+def checkFreestandingTypeLayoutsRoot(ty: Type, ptrSize: Int, seenAdts: Map String Bool, layoutAdts: Map String Bool): Void =
+    checkFreestandingTypeLayoutsRec(ty, ptrSize, seenAdts, layoutAdts, mapNew(), cell 0)
+
+def checkFreestandingTermLayoutsRec(tm: TaggedTerm, ptrSize: Int, seenAdts: Map String Bool, layoutAdts: Map String Bool): Void = {
+    checkFreestandingTypeLayoutsRoot(schemeBody(tm.tscm), ptrSize, seenAdts, layoutAdts);
     match tm.tnode {
-        TmLet(vd, _, _) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts, Nil),
-        TmMakeCls(vd, _, _) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts, Nil),
-        TmApplyDir(vd, _) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts, Nil),
+        TmLet(vd, _, _) -> checkFreestandingTypeLayoutsRoot(schemeBody(vd.vscm), ptrSize, seenAdts, layoutAdts),
+        TmMakeCls(vd, _, _) -> checkFreestandingTypeLayoutsRoot(schemeBody(vd.vscm), ptrSize, seenAdts, layoutAdts),
+        TmApplyDir(vd, _) -> checkFreestandingTypeLayoutsRoot(schemeBody(vd.vscm), ptrSize, seenAdts, layoutAdts),
         TmMakeData(_, _, _, targs, ftys) -> {
-            forEach(targs, t -> checkFreestandingTypeLayoutsRec(t, ptrSize, seenAdts, Nil));
-            forEach(ftys, t -> checkFreestandingTypeLayoutsRec(t, ptrSize, seenAdts, Nil))
+            forEach(targs, t -> checkFreestandingTypeLayoutsRoot(t, ptrSize, seenAdts, layoutAdts));
+            forEach(ftys, t -> checkFreestandingTypeLayoutsRoot(t, ptrSize, seenAdts, layoutAdts))
         },
         _ -> (),
     };
-    eachChild(tm, child -> checkFreestandingTermLayoutsRec(child, ptrSize, seenAdts))
+    eachChild(tm, child -> checkFreestandingTermLayoutsRec(child, ptrSize, seenAdts, layoutAdts))
 }
 
 // Validate all concrete CArray/aggregate layouts in a monomorphized freestanding CoreProgram
 // using the already-initialized backend layout state (`gActiveAdtReg`/`gActiveEscape`).
-// Shared by `sidra check --freestanding` and LLVM codegen (`initCodegenModuleEnv`).
+// Shared by `sidra check --freestanding`, `sidra verify --freestanding`, and LLVM codegen (`initCodegenModuleEnv`).
 pub def checkFreestandingCoreLayoutsInPlace(prog: CoreProgram, ptrSize: Int): Void = {
     let seenAdts: Map String Bool = mapNew();
-    forEach(prog.coreAliasTys, ty -> checkFreestandingTypeLayoutsRec(ty, ptrSize, seenAdts, Nil));
+    let layoutAdts = computeCoreLayoutAdts(prog);
+    forEach(prog.coreAliasTys, ty -> checkFreestandingTypeLayoutsRoot(ty, ptrSize, seenAdts, layoutAdts));
     forEach(prog.coreAdtNames, adtName ->
         forEach(mapGet(prog.coreAdtReg, adtName), (ai: AdtInfo) ->
             if (listLen(ai.typeParams) == 0) {
-                mapInsert(seenAdts, adtName, true);
-                let _ = typeSizeAndAlignFor(TyCon(adtName), ptrSize);
-                let vis = Cons(adtName, Nil);
-                forEach(ai.variants, (vi: VariantInfo) ->
-                    forEach(vi.fieldTypes, ft -> checkFreestandingTypeLayoutsRec(ft, ptrSize, seenAdts, vis))
-                )
+                checkFreestandingTypeLayoutsRoot(TyCon(adtName), ptrSize, seenAdts, layoutAdts)
             }
         )
     );
     forEach(prog.coreExternNames, en ->
         forEach(mapGet(prog.coreExterns, en), (ex: ExternDef) ->
-            checkFreestandingTypeLayoutsRec(ex.extTy, ptrSize, seenAdts, Nil)
+            checkFreestandingTypeLayoutsRoot(ex.extTy, ptrSize, seenAdts, layoutAdts)
         )
     );
     forEach(prog.coreGlobals, (g: GlobalValDef) -> {
-        checkFreestandingTypeLayoutsRec(g.gvTy, ptrSize, seenAdts, Nil);
-        checkFreestandingTermLayoutsRec(g.gvInit, ptrSize, seenAdts)
+        checkFreestandingTypeLayoutsRoot(g.gvTy, ptrSize, seenAdts, layoutAdts);
+        checkFreestandingTermLayoutsRec(g.gvInit, ptrSize, seenAdts, layoutAdts)
     });
     forEach(prog.coreFnNames, fnNm ->
         forEach(mapGet(prog.coreFns, fnNm), (fd: FunDef) -> {
-            checkFreestandingTypeLayoutsRec(schemeBody(fd.fnScm), ptrSize, seenAdts, Nil);
-            forEach(fd.fnParams, (vd: VarDecl) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts, Nil));
-            forEach(fd.fnFvs, (vd: VarDecl) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts, Nil));
-            checkFreestandingTermLayoutsRec(fd.fnBody, ptrSize, seenAdts)
+            checkFreestandingTypeLayoutsRoot(schemeBody(fd.fnScm), ptrSize, seenAdts, layoutAdts);
+            forEach(fd.fnParams, (vd: VarDecl) -> checkFreestandingTypeLayoutsRoot(schemeBody(vd.vscm), ptrSize, seenAdts, layoutAdts));
+            forEach(fd.fnFvs, (vd: VarDecl) -> checkFreestandingTypeLayoutsRoot(schemeBody(vd.vscm), ptrSize, seenAdts, layoutAdts));
+            checkFreestandingTermLayoutsRec(fd.fnBody, ptrSize, seenAdts, layoutAdts)
         })
     )
 }

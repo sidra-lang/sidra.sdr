@@ -1030,6 +1030,7 @@ pub data InferCtx {
     mutParamMemo: Cell (Map String Bool),
     mutAdtHktMemo: Cell (Map String Bool),
     seedLayoutAdtMemo: Map String Bool,
+    seedLayoutAdtCount: Cell Int,
     mutGlobalValSet: Map String Bool,
     mutGlobalValTypes: Map String Type,
     mutTopGlobalDeps: Map String (List String),
@@ -4996,140 +4997,228 @@ def validateCArrayAppIfConcrete(ctx: InferCtx, ty: Type, sp: Span): Result Void 
     _ -> Ok(()),
 }
 
-def collectLayoutAdtRefsInType(
-    ctx: InferCtx,
-    ty: Type,
-    visited: Map String Bool,
-    stack: Cell (List String),
-    found: Cell Bool
-): Void =
-    if (@found) ()
-    else match ty {
-        TyCon(nm) ->
-            if (nm == "Simd" || (nm == "CArray" && (ctxIsFreestanding(ctx) || !ctxContainsAdt(ctx, "CArray")))) {
-                found <- true
-            } else if (ctxContainsAdt(ctx, nm) && !mapContains(visited, nm)) {
-                match mapGet(ctx.seedLayoutAdtMemo, nm) {
-                    Some(true) -> found <- true,
-                    Some(false) -> (),
-                    None -> stack <- Cons(nm, @stack),
-                }
-            },
-        TyComp(a, b) -> {
-            collectLayoutAdtRefsInType(ctx, a, visited, stack, found);
-            collectLayoutAdtRefsInType(ctx, b, visited, stack, found)
-        },
-        TyTuple(es) -> forEach(es, e -> collectLayoutAdtRefsInType(ctx, e, visited, stack, found)),
-        TyArr(_, ps, r) -> {
-            forEach(ps, p -> collectLayoutAdtRefsInType(ctx, p, visited, stack, found));
-            collectLayoutAdtRefsInType(ctx, r, visited, stack, found)
-        },
-        _ -> (),
-    }
+/// Returns `true` iff `nm` refers to a built-in layout-constrained type constructor
+/// (`Simd`, or freestanding `CArray` — never a user-declared `data CArray` in normal mode).
+pub def isBuiltinLayoutCon(ctx: InferCtx, nm: String): Bool =
+    nm == "Simd" || (nm == "CArray" && (ctxIsFreestanding(ctx) || !ctxContainsAdt(ctx, "CArray")))
 
-/// Returns `true` iff ADT `rootAdt` directly or transitively references a layout-constrained
-/// type constructor (`CArray` or `Simd`) in any variant field. Memoized per `InferCtx` in
-/// O(V+E) amortized time with exact cycle handling.
+def scanLayoutFieldDirectAndRevEdges(
+    ctx: InferCtx,
+    ownerAdt: String,
+    ty: Type,
+    revAdj: Map String (List String),
+    isDirect: Cell Bool
+): Void = match ty {
+    TyCon(nm) ->
+        if (isBuiltinLayoutCon(ctx, nm)) {
+            isDirect <- true
+        } else if (ctxContainsAdt(ctx, nm) && nm != ownerAdt) {
+            let prev = unwrapOr(mapGet(revAdj, nm), Nil);
+            let next = match prev {
+                Cons(h, _) if (h == ownerAdt) -> prev,
+                _ -> Cons(ownerAdt, prev),
+            };
+            mapInsert(revAdj, nm, next)
+        },
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyComp(ty, Nil);
+        match head {
+            TyVar(_) -> isDirect <- true,
+            TyFresh(_) -> isDirect <- true,
+            _ -> scanLayoutFieldDirectAndRevEdges(ctx, ownerAdt, head, revAdj, isDirect),
+        };
+        forEach(args, a -> scanLayoutFieldDirectAndRevEdges(ctx, ownerAdt, a, revAdj, isDirect))
+    },
+    TyTuple(es) -> forEach(es, e -> scanLayoutFieldDirectAndRevEdges(ctx, ownerAdt, e, revAdj, isDirect)),
+    TyArr(_, ps, r) -> {
+        forEach(ps, p -> scanLayoutFieldDirectAndRevEdges(ctx, ownerAdt, p, revAdj, isDirect));
+        scanLayoutFieldDirectAndRevEdges(ctx, ownerAdt, r, revAdj, isDirect)
+    },
+    _ -> (),
+}
+
+def ensureLayoutAdtMemoComputed(ctx: InferCtx): Void = {
+    let nAdts = ctxAdtCount(ctx);
+    if (@ctx.seedLayoutAdtCount == nAdts) ()
+    else {
+        let revAdj: Map String (List String) = mapWithCapacity(nAdts + 8);
+        let queue: Cell (List String) = cell Nil;
+        let i = cell 0;
+        while (@i < nAdts) {
+            let adtName = ctxAdtNameAt(ctx, @i);
+            mapInsert(ctx.seedLayoutAdtMemo, adtName, false);
+            match ctxGetAdt(ctx, adtName) {
+                Some(ai) -> {
+                    let isDirect = cell false;
+                    forEach(ai.variants, (vi: VariantInfo) ->
+                        forEach(vi.fieldTypes, ft ->
+                            scanLayoutFieldDirectAndRevEdges(ctx, adtName, ft, revAdj, isDirect)
+                        )
+                    );
+                    if (@isDirect) {
+                        mapInsert(ctx.seedLayoutAdtMemo, adtName, true);
+                        queue <- Cons(adtName, @queue)
+                    }
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        // Reverse-graph BFS propagates positive reachability to all ancestors in strict O(V + E).
+        while (match @queue { Nil -> false, _ -> true }) {
+            match @queue {
+                Cons(cur, rest) -> {
+                    queue <- rest;
+                    forEach(unwrapOr(mapGet(revAdj, cur), Nil), parent ->
+                        if (!unwrapOr(mapGet(ctx.seedLayoutAdtMemo, parent), false)) {
+                            mapInsert(ctx.seedLayoutAdtMemo, parent, true);
+                            queue <- Cons(parent, @queue)
+                        }
+                    )
+                },
+                Nil -> (),
+            }
+        };
+        ctx.seedLayoutAdtCount <- nAdts
+    }
+}
+
+/// Returns `true` iff ADT `rootAdt` may directly or transitively expand to a built-in
+/// layout-constrained type (`Simd` or freestanding `CArray`), including through higher-kinded
+/// field applications (`f n`). Computed once via O(V + E) reverse-graph BFS and cached in O(1).
 pub def adtHasLayoutConstrainedFields(ctx: InferCtx, rootAdt: String): Bool =
     if (!ctxContainsAdt(ctx, rootAdt)) false
-    else match mapGet(ctx.seedLayoutAdtMemo, rootAdt) {
-        Some(b) -> b,
-        None -> {
-            let visited: Map String Bool = mapNew();
-            let visitedList: Cell (List String) = cell Nil;
-            let stack: Cell (List String) = cell Cons(rootAdt, Nil);
-            let found: Cell Bool = cell false;
-            while (!@found && match @stack { Nil -> false, _ -> true }) {
-                match @stack {
-                    Cons(cur, rest) -> {
-                        stack <- rest;
-                        if (!mapContains(visited, cur)) {
-                            mapInsert(visited, cur, true);
-                            visitedList <- Cons(cur, @visitedList);
-                            match ctxGetAdt(ctx, cur) {
-                                Some(ai) ->
-                                    forEach(ai.variants, (vi: VariantInfo) ->
-                                        forEach(vi.fieldTypes, ft ->
-                                            collectLayoutAdtRefsInType(ctx, ft, visited, stack, found)
-                                        )
-                                    ),
-                                None -> (),
-                            }
-                        }
-                    },
-                    Nil -> (),
-                }
-            };
-            if (@found) {
-                mapInsert(ctx.seedLayoutAdtMemo, rootAdt, true);
-                true
-            } else {
-                forEach(@visitedList, nm -> mapInsert(ctx.seedLayoutAdtMemo, nm, false));
-                false
-            }
-        },
+    else {
+        ensureLayoutAdtMemoComputed(ctx);
+        unwrapOr(mapGet(ctx.seedLayoutAdtMemo, rootAdt), false)
     }
+
+def collectAllNonModeVarsInType(ty: Type, out: Map String Bool): Void = match ty {
+    TyVar(v) -> if (!isModeVarName(v)) mapInsert(out, v, true),
+    TyFresh(slot) -> if (!freshSlotIsMode(slot)) mapInsert(out, freshSlotName(slot), true),
+    TyComp(b, a) -> {
+        collectAllNonModeVarsInType(b, out);
+        collectAllNonModeVarsInType(a, out)
+    },
+    TyTuple(es) -> forEach(es, e -> collectAllNonModeVarsInType(e, out)),
+    TyArr(_, ps, r) -> {
+        forEach(ps, p -> collectAllNonModeVarsInType(p, out));
+        collectAllNonModeVarsInType(r, out)
+    },
+    _ -> (),
+}
+
+/// Collect all non-mode type variables occurring in positions that may affect concrete
+/// `CArray`/`Simd` layout validity (direct built-in apps, layout-relevant ADTs, or HKT apps).
+pub def collectLayoutConstrainedVarsInType(ctx: InferCtx, ty: Type, out: Map String Bool): Void = match ty {
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyComp(ty, Nil);
+        let isLayoutSensitiveApp = match head {
+            TyVar(_) -> true,
+            TyFresh(_) -> true,
+            TyCon(nm) -> isBuiltinLayoutCon(ctx, nm) || adtHasLayoutConstrainedFields(ctx, nm),
+            _ -> false,
+        };
+        if (isLayoutSensitiveApp) {
+            collectAllNonModeVarsInType(ty, out)
+        } else {
+            collectLayoutConstrainedVarsInType(ctx, head, out);
+            forEach(args, a -> collectLayoutConstrainedVarsInType(ctx, a, out))
+        }
+    },
+    TyTuple(es) -> forEach(es, e -> collectLayoutConstrainedVarsInType(ctx, e, out)),
+    TyArr(_, ps, r) -> {
+        forEach(ps, p -> collectLayoutConstrainedVarsInType(ctx, p, out));
+        collectLayoutConstrainedVarsInType(ctx, r, out)
+    },
+    _ -> (),
+}
+
+pub def typeMayHaveLayoutConstraint(ctx: InferCtx, ty: Type): Bool = match ty {
+    TyCon(nm) -> isBuiltinLayoutCon(ctx, nm) || adtHasLayoutConstrainedFields(ctx, nm),
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyComp(ty, Nil);
+        let headSensitive = match head {
+            TyVar(_) -> true,
+            TyFresh(_) -> true,
+            TyCon(nm) -> isBuiltinLayoutCon(ctx, nm) || adtHasLayoutConstrainedFields(ctx, nm),
+            _ -> typeMayHaveLayoutConstraint(ctx, head),
+        };
+        headSensitive || any(args, a -> typeMayHaveLayoutConstraint(ctx, a))
+    },
+    TyTuple(es) -> any(es, e -> typeMayHaveLayoutConstraint(ctx, e)),
+    TyArr(_, ps, r) -> any(ps, p -> typeMayHaveLayoutConstraint(ctx, p)) || typeMayHaveLayoutConstraint(ctx, r),
+    _ -> false,
+}
 
 def validateConcreteSeedTypeLayoutsRec(
     ctx: InferCtx,
     ty: Type,
     sp: Span,
-    seenAdts: Map String Bool,
-    visitingAdts: List String
+    seenInstances: Map String Bool,
+    adtExpCount: Map String Int,
+    totalExp: Cell Int
 ): Result Void String = {
     validateSimdAppIfConcrete(ty, sp)?;
     validateCArrayAppIfConcrete(ctx, ty, sp)?;
     match ty {
         TyTuple(es) ->
-            tryForEach(es, e -> validateConcreteSeedTypeLayoutsRec(ctx, e, sp, seenAdts, visitingAdts)),
+            tryForEach(es, e -> validateConcreteSeedTypeLayoutsRec(ctx, e, sp, seenInstances, adtExpCount, totalExp)),
         TyArr(_, ps, r) -> {
-            tryForEach(ps, p -> validateConcreteSeedTypeLayoutsRec(ctx, p, sp, seenAdts, visitingAdts))?;
-            validateConcreteSeedTypeLayoutsRec(ctx, r, sp, seenAdts, visitingAdts)
+            tryForEach(ps, p -> validateConcreteSeedTypeLayoutsRec(ctx, p, sp, seenInstances, adtExpCount, totalExp))?;
+            validateConcreteSeedTypeLayoutsRec(ctx, r, sp, seenInstances, adtExpCount, totalExp)
         },
         TyCon(adtName) ->
-            if (adtName != "CArray" && adtName != "Simd" && adtHasLayoutConstrainedFields(ctx, adtName)) {
-                if (listContainsStr(visitingAdts, adtName) || mapContains(seenAdts, adtName)) Ok(())
+            if (!isBuiltinLayoutCon(ctx, adtName) && adtHasLayoutConstrainedFields(ctx, adtName)) {
+                if (mapContains(seenInstances, adtName)) Ok(())
                 else {
-                    mapInsert(seenAdts, adtName, true);
-                    match ctxGetAdt(ctx, adtName) {
-                        Some(ai) if (listLen(ai.typeParams) == 0) -> {
-                            let nextVis = Cons(adtName, visitingAdts);
-                            tryForEach(ai.variants, (vi: VariantInfo) ->
-                                tryForEach(vi.fieldTypes, ft ->
-                                    validateConcreteSeedTypeLayoutsRec(ctx, ft, sp, seenAdts, nextVis)
-                                )
-                            )
-                        },
-                        _ -> Ok(()),
+                    let curCnt = unwrapOr(mapGet(adtExpCount, adtName), 0);
+                    if (curCnt >= 64 || @totalExp >= 4096) {
+                        Err(typeErr(sp, "Layout validation exceeded expansion limit for recursive type '" + adtName + "'"))
+                    } else {
+                        mapInsert(seenInstances, adtName, true);
+                        mapInsert(adtExpCount, adtName, curCnt + 1);
+                        totalExp <- @totalExp + 1;
+                        match ctxGetAdt(ctx, adtName) {
+                            Some(ai) if (listLen(ai.typeParams) == 0) ->
+                                tryForEach(ai.variants, (vi: VariantInfo) ->
+                                    tryForEach(vi.fieldTypes, ft ->
+                                        validateConcreteSeedTypeLayoutsRec(ctx, ft, sp, seenInstances, adtExpCount, totalExp)
+                                    )
+                                ),
+                            _ -> Ok(()),
+                        }
                     }
                 }
             } else Ok(()),
         TyComp(a, b) -> {
-            validateConcreteSeedTypeLayoutsRec(ctx, a, sp, seenAdts, visitingAdts)?;
-            validateConcreteSeedTypeLayoutsRec(ctx, b, sp, seenAdts, visitingAdts)?;
+            validateConcreteSeedTypeLayoutsRec(ctx, a, sp, seenInstances, adtExpCount, totalExp)?;
+            validateConcreteSeedTypeLayoutsRec(ctx, b, sp, seenInstances, adtExpCount, totalExp)?;
             let (head, args) = unrollTyComp(ty, Nil);
             match head {
-                TyCon(adtName) if (adtName != "CArray" && adtName != "Simd" && adtHasLayoutConstrainedFields(ctx, adtName)) ->
-                    if (listContainsStr(visitingAdts, adtName)) Ok(())
-                    else {
-                        let key = typeToString(ty);
-                        if (mapContains(seenAdts, key)) Ok(())
-                        else {
-                            mapInsert(seenAdts, key, true);
-                            match ctxGetAdt(ctx, adtName) {
-                                Some(ai) if (listLen(ai.typeParams) == listLen(args)) -> {
-                                    let nextVis = Cons(adtName, visitingAdts);
-                                    let sub = buildPairMap(ai.typeParams, args);
-                                    tryForEach(ai.variants, (vi: VariantInfo) ->
-                                        tryForEach(vi.fieldTypes, ft ->
-                                            validateConcreteSeedTypeLayoutsRec(ctx, applyExplicitSubst(ft, sub), sp, seenAdts, nextVis)
-                                        )
+                TyCon(adtName) if (!isBuiltinLayoutCon(ctx, adtName) && adtHasLayoutConstrainedFields(ctx, adtName)) -> {
+                    let key = typeToString(ty);
+                    if (mapContains(seenInstances, key)) Ok(())
+                    else match ctxGetAdt(ctx, adtName) {
+                        Some(ai) if (listLen(ai.typeParams) == listLen(args)) -> {
+                            let curCnt = unwrapOr(mapGet(adtExpCount, adtName), 0);
+                            if (curCnt >= 64 || @totalExp >= 4096) {
+                                Err(typeErr(sp, "Layout validation exceeded expansion limit for recursive type '" + key + "'"))
+                            } else {
+                                mapInsert(seenInstances, key, true);
+                                mapInsert(adtExpCount, adtName, curCnt + 1);
+                                totalExp <- @totalExp + 1;
+                                let sub = buildPairMap(ai.typeParams, args);
+                                tryForEach(ai.variants, (vi: VariantInfo) ->
+                                    tryForEach(vi.fieldTypes, ft ->
+                                        validateConcreteSeedTypeLayoutsRec(ctx, applyExplicitSubst(ft, sub), sp, seenInstances, adtExpCount, totalExp)
                                     )
-                                },
-                                _ -> Ok(()),
+                                )
                             }
-                        }
-                    },
+                        },
+                        _ -> Ok(()),
+                    }
+                },
                 _ -> Ok(()),
             }
         },
@@ -5138,9 +5227,11 @@ def validateConcreteSeedTypeLayoutsRec(
 }
 
 /// Recursively validate concrete `CArray` length markers and `Simd` vector shapes in `ty`,
-/// including transitively through instantiated ADT variant fields (e.g. `Pack Int` -> `CArray Int Int`).
+/// computing an instance-keyed fixed point through instantiated ADT variant fields (including
+/// argument-permuting recursion and higher-kinded field applications like `Apply Pack Int`).
+/// Fails closed if non-regular recursion exceeds the expansion budget.
 pub def validateConcreteSeedTypeLayouts(ctx: InferCtx, ty: Type, sp: Span): Result Void String =
-    validateConcreteSeedTypeLayoutsRec(ctx, ty, sp, mapNew(), Nil)
+    validateConcreteSeedTypeLayoutsRec(ctx, ty, sp, mapNew(), mapNew(), cell 0)
 
 pub def isStrictStdlibSpan(sp: Span): Bool = match diagGetFile(sp.fileId) {
     Some(sf) -> sf.sfIsBuiltinStdlib,
@@ -5690,6 +5781,7 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
         seedLayoutAdtMemo: mapNew(),
+        seedLayoutAdtCount: cell -1,
         mutGlobalValSet: mapNew(),
         mutGlobalValTypes: mapNew(),
         mutTopGlobalDeps: mapNew(),
@@ -5816,6 +5908,7 @@ pub def cloneInferCtxForSeed(ctx: InferCtx): InferCtx = InferCtx {
     mutParamMemo: cell mapNew(),
     mutAdtHktMemo: cell mapNew(),
     seedLayoutAdtMemo: ctx.seedLayoutAdtMemo,
+    seedLayoutAdtCount: ctx.seedLayoutAdtCount,
     mutGlobalValSet: ctx.mutGlobalValSet,
     mutGlobalValTypes: ctx.mutGlobalValTypes,
     mutTopGlobalDeps: ctx.mutTopGlobalDeps,
@@ -5893,6 +5986,7 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx = {
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
         seedLayoutAdtMemo: ctx.seedLayoutAdtMemo,
+        seedLayoutAdtCount: ctx.seedLayoutAdtCount,
         mutGlobalValSet: ctx.mutGlobalValSet,
         mutGlobalValTypes: zonkedGlobalValTypes,
         mutTopGlobalDeps: ctx.mutTopGlobalDeps,
@@ -5986,6 +6080,7 @@ pub def cloneInferCtxForAmbigProbe(ctx: InferCtx, allowTryUnwrap: Bool, inLoopVa
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
         seedLayoutAdtMemo: ctx.seedLayoutAdtMemo,
+        seedLayoutAdtCount: ctx.seedLayoutAdtCount,
         mutGlobalValSet: ctx.mutGlobalValSet,
         mutGlobalValTypes: ctx.mutGlobalValTypes,
         mutTopGlobalDeps: ctx.mutTopGlobalDeps,
@@ -6065,6 +6160,7 @@ pub def cloneInferCtxForPass6Retry(
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
         seedLayoutAdtMemo: ctx.seedLayoutAdtMemo,
+        seedLayoutAdtCount: ctx.seedLayoutAdtCount,
         mutGlobalValSet: ctx.mutGlobalValSet,
         mutGlobalValTypes: ctx.mutGlobalValTypes,
         mutTopGlobalDeps: ctx.mutTopGlobalDeps,
@@ -6232,6 +6328,7 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
         seedLayoutAdtMemo: mapNew(),
+        seedLayoutAdtCount: cell -1,
         mutGlobalValSet: mapNew(),
         mutGlobalValTypes: mapNew(),
         mutTopGlobalDeps: mapNew(),
