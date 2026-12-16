@@ -43,6 +43,8 @@ use infer.unify.{
     ConceptInfo,
     InstanceInfo,
     WantedConstraint,
+    mkWanted,
+    cloneInferCtxForSeed,
     PendingFieldConstraint,
     PendingNumLit,
     ConceptQueryDep,
@@ -4778,5 +4780,196 @@ def pinHeadAdtModeToOpaque(modeAdtSet: Map String Bool, ty: Type): Type = match 
         }
     },
     _ -> ty,
+}
+
+// ============================================================================
+// Verification Polymorphic Seeding: Exact Frontend Auto-Concept / Constraint Check
+// ============================================================================
+
+def isCapSlotArgForSeed(ty: Type): Bool = match ty {
+    TyCon(n) -> n == "$PureCap" || isOpaqueCapName(n),
+    TyVar(v) -> isModeVarName(v),
+    _ -> false,
+}
+
+def restoreModeSlotsForSeed(mset: Map String Bool, ty: Type): Type = match ty {
+    TyArr(_, ps, r) -> TyArr(
+        TyCon("$PureCap"),
+        listMap(ps, p -> restoreModeSlotsForSeed(mset, p)),
+        restoreModeSlotsForSeed(mset, r)
+    ),
+    TyTuple(es) -> TyTuple(listMap(es, e -> restoreModeSlotsForSeed(mset, e))),
+    TyCon(nm) ->
+        if (mapContains(mset, nm)) TyComp(TyCon(nm), TyCon("$PureCap"))
+        else ty,
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyComp(ty, Nil);
+        let rArgs = listMap(args, a -> restoreModeSlotsForSeed(mset, a));
+        match head {
+            TyCon(nm) if (mapContains(mset, nm)) -> {
+                let finalArgs = match rArgs {
+                    Cons(a0, _) if (isCapSlotArgForSeed(a0)) -> rArgs,
+                    _ -> Cons(TyCon("$PureCap"), rArgs),
+                };
+                composeTypes(Cons(head, finalArgs))
+            },
+            _ -> composeTypes(Cons(restoreModeSlotsForSeed(mset, head), rArgs)),
+        }
+    },
+    _ -> ty,
+}
+
+def eraseModeSlotsForSeed(mset: Map String Bool, ty: Type): Type = match ty {
+    TyArr(_, ps, r) -> TyArr(
+        TyVoid,
+        listMap(ps, p -> eraseModeSlotsForSeed(mset, p)),
+        eraseModeSlotsForSeed(mset, r)
+    ),
+    TyTuple(es) -> TyTuple(listMap(es, e -> eraseModeSlotsForSeed(mset, e))),
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyComp(ty, Nil);
+        let eArgs = listMap(args, a -> eraseModeSlotsForSeed(mset, a));
+        match (head, eArgs) {
+            (TyCon(nm), Cons(_, rest)) if (mapContains(mset, nm)) ->
+                composeTypes(Cons(head, rest)),
+            _ -> composeTypes(Cons(eraseModeSlotsForSeed(mset, head), eArgs)),
+        }
+    },
+    _ -> ty,
+}
+
+def isSeedResidualOk(baseCtx: InferCtx, capBoundVars: Map String Bool, rw: WantedConstraint): Bool =
+    rw.wcConcept == "$builtin.Cap"
+    || rw.wcConcept == "$builtin.InstCap"
+    || rw.wcConcept == "$builtin.InstAuto"
+    || match mapGet(baseCtx.mutConceptReg, rw.wcConcept) {
+        Some(ci) if (ci.isAuto) -> match rw.wcArgs {
+            Cons(TyVar(v), Nil) -> isModeVarName(v) && mapContains(capBoundVars, v),
+            _ -> false,
+        },
+        _ -> false,
+    }
+
+/// Check whether concrete erased type arguments `erasedSeedArgs` for `erasedTps` satisfy
+/// every pre-erase constraint (including auto concepts, superclasses, positive/negative
+/// overrides, structural ADT recursion, opaque SemVer boundaries, closure capabilities,
+/// and auto-concept prerequisites on ordinary concept instances) using the frontend solver.
+pub def canDischargeConcreteSeedConstraints(
+    baseCtx: InferCtx,
+    preEraseScm: Scheme,
+    erasedTps: List String,
+    erasedSeedArgs: List Type
+): Bool = match schemeConstraints(preEraseScm) {
+    Nil -> true,
+    preCs -> {
+        let mset = baseCtx.mutModeAdtSet;
+        let sub: Map String Type = mapNew();
+        forEachZip(erasedTps, erasedSeedArgs, (tv, argTy) ->
+            mapInsert(sub, tv, restoreModeSlotsForSeed(mset, argTy))
+        );
+        let capBoundVars: Map String Bool = mapNew();
+        forEach(preCs, (c: ConstraintSpec) ->
+            if (c.conceptName == "$builtin.Cap") {
+                match c.typeArgs {
+                    Cons(TyVar(v), _) -> mapInsert(capBoundVars, v, true),
+                    _ -> (),
+                }
+            }
+        );
+        forEach(schemeTypeParams(preEraseScm), tv ->
+            if (!mapContains(sub, tv) && isModeVarName(tv) && !mapContains(capBoundVars, tv)) {
+                mapInsert(sub, tv, TyCon("$PureCap"))
+            }
+        );
+        let wantedRev: Cell (List WantedConstraint) = cell Nil;
+        forEach(preCs, (c: ConstraintSpec) ->
+            if (c.conceptName != "$builtin.InstCap" && c.conceptName != "$builtin.InstAuto") {
+                let sArgs = applyExplicitSubstList(c.typeArgs, sub);
+                wantedRev <- Cons(mkWanted(c.conceptName, sArgs, emptySpan()), @wantedRev)
+            }
+        );
+        let trialCtx = cloneInferCtxForSeed(baseCtx);
+        match dischargeWantedUntilStable(trialCtx, listRev(@wantedRev), Nil, None) {
+            Err(_) -> false,
+            Ok(rem) -> all(rem, rw -> isSeedResidualOk(baseCtx, capBoundVars, rw)),
+        }
+    },
+}
+
+/// Check a single concrete auto-concept constraint `cname(erasedArgs...)` against the
+/// frontend solver (for immediate pruning during polymorphic seed search).
+pub def canDischargeConcreteSingleAuto(
+    baseCtx: InferCtx,
+    cname: String,
+    erasedArgs: List Type
+): Bool = {
+    let mset = baseCtx.mutModeAdtSet;
+    let rArgs = listMap(erasedArgs, t -> restoreModeSlotsForSeed(mset, t));
+    let trialCtx = cloneInferCtxForSeed(baseCtx);
+    let wanted = [mkWanted(cname, rArgs, emptySpan())];
+    match dischargeWantedUntilStable(trialCtx, wanted, Nil, None) {
+        Err(_) -> false,
+        Ok(Nil) -> true,
+        Ok(_) -> false,
+    }
+}
+
+/// Extract erased positive instances of concept `cname` from pre-erase `InferCtx`
+/// so polymorphic seed search can discover explicit positive auto-concept overrides
+/// (e.g. `instance NonInt (Box Int)` or `instance NonInt MyType`).
+pub def preErasePositiveInstancesForSeed(baseCtx: InferCtx, cname: String): List InstanceInfo = {
+    let mset = baseCtx.mutModeAdtSet;
+    let outRev: Cell (List InstanceInfo) = cell Nil;
+    forEach(instancesForConcept(baseCtx, cname), (inst: InstanceInfo) ->
+        if (!inst.isNegative) {
+            let eTys = listMap(inst.targetTypes, t -> eraseModeSlotsForSeed(mset, t));
+            let eCsRev: Cell (List ConstraintSpec) = cell Nil;
+            forEach(inst.constraints, (sc: ConstraintSpec) ->
+                if (sc.conceptName != "$builtin.Cap" && sc.conceptName != "$builtin.InstCap" && sc.conceptName != "$builtin.InstAuto") {
+                    let sArgs = listMap(sc.typeArgs, t -> eraseModeSlotsForSeed(mset, t));
+                    let hasModeOnly = match sArgs {
+                        Cons(TyVar(v), Nil) -> isModeVarName(v),
+                        _ -> false,
+                    };
+                    if (!hasModeOnly) {
+                        eCsRev <- Cons(ConstraintSpec { conceptName: sc.conceptName, typeArgs: sArgs }, @eCsRev)
+                    }
+                }
+            );
+            let eTpsRev: Cell (List String) = cell Nil;
+            forEach(inst.typeParams, tp -> if (!isModeVarName(tp)) { eTpsRev <- Cons(tp, @eTpsRev) });
+            outRev <- Cons(InstanceInfo {
+                conceptName: inst.conceptName,
+                typeParams: listRev(@eTpsRev),
+                constraints: listRev(@eCsRev),
+                targetTypes: eTys,
+                methodImpls: inst.methodImpls,
+                isNegative: false,
+                instGlobalDeps: Nil,
+                instExtraGlobalCaps: Nil,
+            }, @outRev)
+        }
+    );
+    listRev(@outRev)
+}
+
+/// Erase mode variables/slots from a pre-erase scheme's constraints while keeping
+/// auto-concept constraints on non-mode type variables for polymorphic seed search.
+pub def preEraseSearchConstraintsForSeed(baseCtx: InferCtx, preEraseScm: Scheme): List ConstraintSpec = {
+    let mset = baseCtx.mutModeAdtSet;
+    let outRev: Cell (List ConstraintSpec) = cell Nil;
+    forEach(schemeConstraints(preEraseScm), (c: ConstraintSpec) ->
+        if (c.conceptName != "$builtin.Cap" && c.conceptName != "$builtin.InstCap" && c.conceptName != "$builtin.InstAuto") {
+            let eArgs = listMap(c.typeArgs, t -> eraseModeSlotsForSeed(mset, t));
+            let isModeOnly = match eArgs {
+                Cons(TyVar(v), Nil) -> isModeVarName(v),
+                _ -> false,
+            };
+            if (!isModeOnly) {
+                outRev <- Cons(ConstraintSpec { conceptName: c.conceptName, typeArgs: eArgs }, @outRev)
+            }
+        }
+    );
+    listRev(@outRev)
 }
 

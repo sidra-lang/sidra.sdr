@@ -5050,4 +5050,228 @@ if ! printf '%s' "$REPL_OUT" | grep -q "auto concept PureVal a"; then
 fi
 PASS=$((PASS + 1))
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1-R16 & Step 2 compiler/stdlib refactors)"
+# ----------------------------------------------------------------------------
+# Step 2 Astra R1 regressions: P1-1 (verify auto-concept seeding) & P1-2/P2-1 (loader std.generic)
+# ----------------------------------------------------------------------------
+
+# P1-2: Auxiliary module's private/public `auto concept Eq` / `Ord` MUST NOT suppress std.generic for entry's prelude Eq/Ord deriving
+P12_DIR="$TMP_DIR/p12_eq_shadow"
+mkdir -p "$P12_DIR"
+cat > "$P12_DIR/aux.sdr" << 'EOF'
+auto concept Eq a {}
+pub def zero(): Int = 0
+EOF
+cat > "$P12_DIR/main.sdr" << 'EOF'
+use aux.zero
+data Pair { a: Int }
+instance Eq Pair
+def main(): Void = {
+    let p1 = Pair { a: zero() + 7 };
+    let p2 = Pair { a: 7 };
+    printLn(if (p1 == p2) "eq-ok" else "eq-bad")
+}
+EOF
+for jobs in 1 4; do
+    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --src-root "$P12_DIR" "$P12_DIR/main.sdr" >/dev/null 2>&1; then
+        echo "FAIL [p12_priv_eq j=$jobs]: expected Eq deriving to load std.generic despite aux private auto concept Eq" >&2
+        SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --src-root "$P12_DIR" "$P12_DIR/main.sdr" >&2 || true
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+"$SIDRA_BIN" --no-project --no-cache --src-root "$P12_DIR" --runtime "$SIDRA_RUNTIME" -o "$P12_DIR/main$EXE_EXT" "$P12_DIR/main.sdr"
+assert_eq "p12_priv_eq_native" "eq-ok" "$("$P12_DIR/main$EXE_EXT")"
+
+# P1-2 variants: pub auto concept Eq, Ord deriving, inline `: Eq`, and --freestanding
+cat > "$P12_DIR/aux_pub.sdr" << 'EOF'
+pub auto concept Eq a {}
+pub auto concept Ord a {}
+pub def zero(): Int = 0
+EOF
+cat > "$P12_DIR/main_pub.sdr" << 'EOF'
+use aux_pub.zero
+data Pair : Eq, Ord { a: Int }
+def main(): Void = {
+    let p1 = Pair { a: zero() + 3 };
+    let p2 = Pair { a: 5 };
+    printLn(if (p1 == p1 && compare(p1, p2) < 0) "pub-ord-ok" else "bad")
+}
+EOF
+if ! "$SIDRA_BIN" check --no-project --no-cache --src-root "$P12_DIR" "$P12_DIR/main_pub.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p12_pub_eq_ord_inline]: expected inline Eq/Ord deriving to pass" >&2
+    "$SIDRA_BIN" check --no-project --no-cache --src-root "$P12_DIR" "$P12_DIR/main_pub.sdr" >&2 || true
+    exit 1
+fi
+PASS=$((PASS + 1))
+"$SIDRA_BIN" --no-project --no-cache --src-root "$P12_DIR" --runtime "$SIDRA_RUNTIME" -o "$P12_DIR/main_pub$EXE_EXT" "$P12_DIR/main_pub.sdr"
+assert_eq "p12_pub_eq_ord_native" "pub-ord-ok" "$("$P12_DIR/main_pub$EXE_EXT")"
+
+cat > "$P12_DIR/main_fs.sdr" << 'EOF'
+use aux.zero
+data Pair { a: Int }
+instance Eq Pair
+pub extern "p12_fs_eq" def p12FsEq(x: Int): Int =
+    if (Pair { a: x } == Pair { a: zero() }) 1 else 0
+EOF
+if ! "$SIDRA_BIN" check --no-project --no-cache --freestanding --src-root "$P12_DIR" "$P12_DIR/main_fs.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p12_freestanding_eq]: expected --freestanding Eq deriving to pass" >&2
+    "$SIDRA_BIN" check --no-project --no-cache --freestanding --src-root "$P12_DIR" "$P12_DIR/main_fs.sdr" >&2 || true
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# P2-1: Auto concept positive instances (direct, renamed alias, re-exported, or alongside unrelated same-name ordinary concept)
+# MUST NOT unnecessarily load `std.generic`
+P21_DIR="$TMP_DIR/p21_no_generic"
+mkdir -p "$P21_DIR"
+cat > "$P21_DIR/kinds.sdr" << 'EOF'
+pub auto concept Mark a {}
+EOF
+cat > "$P21_DIR/reexp.sdr" << 'EOF'
+pub use kinds.{Mark as Pod}
+EOF
+cat > "$P21_DIR/other.sdr" << 'EOF'
+pub concept Mark a {
+    def markVal(x: a): Int
+}
+pub def helper(): Int = 1
+EOF
+
+for case_name in direct alias reexp collision; do
+    case "$case_name" in
+        direct)
+            cat > "$P21_DIR/m_${case_name}.sdr" << 'EOF'
+use kinds.Mark
+data Pair { a: Int }
+instance Mark Pair
+def main(): Void = ()
+EOF
+            ;;
+        alias)
+            cat > "$P21_DIR/m_${case_name}.sdr" << 'EOF'
+use kinds.{Mark as P}
+data Pair { a: Int }
+instance P Pair
+def main(): Void = ()
+EOF
+            ;;
+        reexp)
+            cat > "$P21_DIR/m_${case_name}.sdr" << 'EOF'
+use reexp.Pod
+data Pair { a: Int }
+instance Pod Pair
+def main(): Void = ()
+EOF
+            ;;
+        collision)
+            cat > "$P21_DIR/m_${case_name}.sdr" << 'EOF'
+use kinds.Mark
+use other.helper
+data Pair { a: Int }
+instance Mark Pair
+def main(): Void = { let _ = helper(); () }
+EOF
+            ;;
+    esac
+    TRACE_OUT=$(SIDRA_TRACE_LOADER_REWRITE_COUNT=1 "$SIDRA_BIN" check --no-project --no-cache --src-root "$P21_DIR" "$P21_DIR/m_${case_name}.sdr" 2>&1)
+    if ! printf '%s' "$TRACE_OUT" | grep -q "^OK:"; then
+        echo "FAIL [p21_${case_name}_ok]: expected check OK, got: $TRACE_OUT" >&2
+        exit 1
+    fi
+    if printf '%s' "$TRACE_OUT" | grep -q "\[loader\] mod=std\.generic"; then
+        echo "FAIL [p21_${case_name}_no_generic]: unexpected std.generic load for auto concept instance: $TRACE_OUT" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+# Sanity check: P1-2 Eq deriving DOES load std.generic
+TRACE_EQ=$(SIDRA_TRACE_LOADER_REWRITE_COUNT=1 "$SIDRA_BIN" check --no-project --no-cache --src-root "$P12_DIR" "$P12_DIR/main.sdr" 2>&1)
+if ! printf '%s' "$TRACE_EQ" | grep -q "\[loader\] mod=std\.generic"; then
+    echo "FAIL [p12_trace_generic]: expected std.generic to load for Eq deriving, got: $TRACE_EQ" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# P1-1: `sidra verify` polymorphic seeding respects auto concept negative/positive overrides, superclasses, ADT recursion, closures, & fail-closed unknown
+if command -v z3 >/dev/null 2>&1; then
+    cat > "$TMP_DIR/p11_probe_fail0.sdr" << 'EOF'
+auto concept NonInt a {}
+instance !NonInt Int
+concept Pick a { def pick(x: a): Int }
+instance Pick Int { def pick(x) = 0 }
+instance Pick Bool { def pick(x) = 1 }
+pub verified def (NonInt a, Pick a) => probe(x: a): Int
+    ensures r -> r == 0
+= pick(x)
+def main(): Void = ()
+EOF
+    V_FAIL0=$("$SIDRA_BIN" verify --no-project --no-cache --fn probe --json "$TMP_DIR/p11_probe_fail0.sdr" 2>&1 || true)
+    if "$SIDRA_BIN" verify --no-project --no-cache --fn probe --json "$TMP_DIR/p11_probe_fail0.sdr" >/dev/null 2>&1; then
+        echo "FAIL [p11_probe_fail0]: expected probe (ensures r == 0) to fail on probe_Bool, got: $V_FAIL0" >&2
+        exit 1
+    fi
+    if ! printf '%s' "$V_FAIL0" | grep -q '"probe_Bool"'; then
+        echo "FAIL [p11_probe_fail0_target]: expected probe_Bool specialization, got: $V_FAIL0" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+
+    cat > "$TMP_DIR/p11_probe_ok1.sdr" << 'EOF'
+auto concept NonInt a {}
+instance !NonInt Int
+concept Pick a { def pick(x: a): Int }
+instance Pick Int { def pick(x) = 0 }
+instance Pick Bool { def pick(x) = 1 }
+pub verified def (NonInt a, Pick a) => probe(x: a): Int
+    ensures r -> r == 1
+= pick(x)
+def main(): Void = ()
+EOF
+    V_OK1=$("$SIDRA_BIN" verify --no-project --no-cache --fn probe --json "$TMP_DIR/p11_probe_ok1.sdr" 2>&1)
+    if ! printf '%s' "$V_OK1" | grep -q '"probe_Bool"' || ! printf '%s' "$V_OK1" | grep -q '"proved":1'; then
+        echo "FAIL [p11_probe_ok1]: expected probe_Bool proved=1, got: $V_OK1" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+
+    cat > "$TMP_DIR/p11_unused_poly.sdr" << 'EOF'
+auto concept NonInt a {}
+instance !NonInt Int
+concept Tag a { def tag(x: a): Int }
+instance Tag String { def tag(s) = strLen(s) }
+pub verified def (Tag a, NonInt b) => unusedPoly(x: a, y: b): Int
+    ensures r -> r == tag(x)
+= tag(x)
+def main(): Void = ()
+EOF
+    V_UP=$("$SIDRA_BIN" verify --no-project --no-cache --all --fn unusedPoly --json "$TMP_DIR/p11_unused_poly.sdr" 2>&1)
+    if ! printf '%s' "$V_UP" | grep -q '"unusedPoly_String_Bool"' || ! printf '%s' "$V_UP" | grep -q '"proved":1'; then
+        echo "FAIL [p11_unused_poly]: expected unusedPoly_String_Bool proved=1, got: $V_UP" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+
+    cat > "$TMP_DIR/p11_unsat_unknown.sdr" << 'EOF'
+auto concept NonInt a {}
+instance !NonInt Int
+concept OnlyInt a { def onlyInt(x: a): Int }
+instance OnlyInt Int { def onlyInt(x) = x }
+pub verified def (NonInt a, OnlyInt a) => dead(x: a): Int
+    ensures r -> r == 0
+= onlyInt(x)
+def main(): Void = ()
+EOF
+    V_UNSAT=$("$SIDRA_BIN" verify --no-project --no-cache --fn dead --json "$TMP_DIR/p11_unsat_unknown.sdr" 2>&1 || true)
+    if "$SIDRA_BIN" verify --no-project --no-cache --fn dead --json "$TMP_DIR/p11_unsat_unknown.sdr" >/dev/null 2>&1; then
+        echo "FAIL [p11_unsat_unknown]: expected unsatisfiable constraints to fail closed with unknown, got: $V_UNSAT" >&2
+        exit 1
+    fi
+    if ! printf '%s' "$V_UNSAT" | grep -q '"unknown":1'; then
+        echo "FAIL [p11_unsat_unknown_cnt]: expected unknown: 1, got: $V_UNSAT" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+fi
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1-R16, Step 2 & PR #230 R1 regressions)"

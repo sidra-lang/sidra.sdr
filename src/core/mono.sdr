@@ -24,7 +24,8 @@ use ast.{
 }
 use infer.{
     InstanceInfo,
-    mangleType, applyExplicitSubst, buildPairMap, canMatchInstancePatList, matchInstancePatList
+    mangleType, applyExplicitSubst, buildPairMap, canMatchInstancePatList, matchInstancePatList,
+    canDischargeConcreteSeedConstraints, canDischargeConcreteSingleAuto, preErasePositiveInstancesForSeed, preEraseSearchConstraintsForSeed
 }
 use diag.{diagGetFile, formatSpanDiagHint}
 use core.ir.{
@@ -943,6 +944,12 @@ def markTransitiveTemplateClosures(liftedMap: Map String (List String), fnId: St
         },
     }
 
+def isAutoConceptCore(ctx: KCtx, cname: String): Bool =
+    match mapGet(ctx.kConceptReg, cname) {
+        Some(ci) -> ci.isAuto,
+        None -> false,
+    }
+
 def isAllIntTypeArgs(ts: List Type): Bool =
     all(ts, t -> match t { TyCon("Int") -> true, _ -> false })
 
@@ -950,10 +957,11 @@ def canSatisfyConcreteConstraintCore(ctx: KCtx, c: ConstraintSpec, depth: Int): 
     if (depth > 6) false
     else if (!isTypeListConcrete(c.typeArgs)) false
     else if (c.conceptName == "$builtin.Cap") true
-    else if (match mapGet(ctx.kConceptReg, c.conceptName) { Some(ci) -> ci.isAuto, None -> false }) {
-        !any(kInstancesForConcept(ctx, c.conceptName), (inst: InstanceInfo) ->
-            inst.isNegative && canMatchInstancePatList(inst.targetTypes, c.typeArgs)
-        )
+    else if (isAutoConceptCore(ctx, c.conceptName)) {
+        match ctx.kSeedInferCtx {
+            Some(seedCtx) -> canDischargeConcreteSingleAuto(seedCtx, c.conceptName, c.typeArgs),
+            None -> true,
+        }
     }
     else if (c.conceptName == "$builtin.KnownLabel") {
         match c.typeArgs {
@@ -1035,14 +1043,61 @@ def unifySeedTypeList(xs: List Type, ys: List Type, sub: List (String, Type)): O
     _ -> None,
 }
 
-def isBuiltinIntSeedConcept(ctx: KCtx, cname: String): Bool =
+def isBuiltinIntSeedConcept(cname: String): Bool =
     cname == "Eq" || cname == "Ord"
     || cname == "Add" || cname == "Sub" || cname == "Mul"
     || cname == "Div" || cname == "Rem" || cname == "Neg"
     || cname == "BitAnd" || cname == "BitOr" || cname == "BitXor"
     || cname == "BitNot" || cname == "Shl" || cname == "Shr" || cname == "Ushr"
     || cname == "$builtin.Cap"
-    || match mapGet(ctx.kConceptReg, cname) { Some(ci) -> ci.isAuto, None -> false }
+
+def seedScalarCandidates(): List Type =
+    [TyCon("Int"), TyCon("Bool"), TyCon("String"), TyCon("Char"), TyCon("Float"), TyCon("Int32"), TyVoid]
+
+def firstUnboundSeedVarInType(ty: Type, sub: List (String, Type)): Option String = match resolveSeedType(sub, ty) {
+    TyVar(v) -> if (isModeVarName(v)) None else Some(v),
+    TyArr(m, ps, r) -> match firstUnboundSeedVarInType(m, sub) {
+        Some(v) -> Some(v),
+        None -> match firstUnboundSeedVarInList(ps, sub) {
+            Some(v) -> Some(v),
+            None -> firstUnboundSeedVarInType(r, sub),
+        },
+    },
+    TyTuple(ts) -> firstUnboundSeedVarInList(ts, sub),
+    TyComp(b, a) -> match firstUnboundSeedVarInType(b, sub) {
+        Some(v) -> Some(v),
+        None -> firstUnboundSeedVarInType(a, sub),
+    },
+    _ -> None,
+}
+
+def firstUnboundSeedVarInList(ts: List Type, sub: List (String, Type)): Option String =
+    findMap(ts, t -> firstUnboundSeedVarInType(t, sub))
+
+def collectUnboundSeedVarsInType(ty: Type, sub: List (String, Type), accRev: Cell (List String)): Void =
+    match resolveSeedType(sub, ty) {
+        TyVar(v) ->
+            if (!isModeVarName(v) && !listContainsStr(@accRev, v)) {
+                accRev <- Cons(v, @accRev)
+            },
+        TyArr(m, ps, r) -> {
+            collectUnboundSeedVarsInType(m, sub, accRev);
+            forEach(ps, p -> collectUnboundSeedVarsInType(p, sub, accRev));
+            collectUnboundSeedVarsInType(r, sub, accRev)
+        },
+        TyTuple(ts) -> forEach(ts, t -> collectUnboundSeedVarsInType(t, sub, accRev)),
+        TyComp(b, a) -> {
+            collectUnboundSeedVarsInType(b, sub, accRev);
+            collectUnboundSeedVarsInType(a, sub, accRev)
+        },
+        _ -> (),
+    }
+
+def collectUnboundSeedVarsInList(ts: List Type, sub: List (String, Type)): List String = {
+    let accRev: Cell (List String) = cell Nil;
+    forEach(ts, t -> collectUnboundSeedVarsInType(t, sub, accRev));
+    listRev(@accRev)
+}
 
 def bindUnboundSeedVarsDefault(ty: Type, sub: List (String, Type)): List (String, Type) = match resolveSeedType(sub, ty) {
     TyVar(v) -> Cons((v, if (isModeVarName(v)) TyVoid else TyCon("Int")), sub),
@@ -1073,10 +1128,57 @@ def checkAllSeedConstraintsOk(ctx: KCtx, cs: List ConstraintSpec, sub: List (Str
         canSatisfyConcreteConstraintCore(ctx, ConstraintSpec { conceptName: c.conceptName, typeArgs: resolveSeedTypeList(sub, c.typeArgs) }, 0)
     )
 
+def seedCandidateSatisfiesFrontend(
+    ctx: KCtx,
+    tps: List String,
+    preEraseScmOpt: Option Scheme,
+    candArgs: List Type
+): Bool = match (ctx.kSeedInferCtx, preEraseScmOpt) {
+    (Some(seedCtx), Some(preScm)) -> canDischargeConcreteSeedConstraints(seedCtx, preScm, tps, candArgs),
+    _ -> true,
+}
+
+def finishUnboundSeedVars(
+    ctx: KCtx,
+    tps: List String,
+    allCs: List ConstraintSpec,
+    preEraseScmOpt: Option Scheme,
+    remVars: List String,
+    sub: List (String, Type),
+    stepsLeft: Cell Int
+): Option (List Type) =
+    if (@stepsLeft <= 0) None
+    else match remVars {
+        Nil -> {
+            let tpTys = listMap(tps, v -> TyVar(v));
+            let args = resolveSeedTypeList(sub, tpTys);
+            if (isTypeListConcrete(args)
+                && checkAllSeedConstraintsOk(ctx, allCs, sub)
+                && seedCandidateSatisfiesFrontend(ctx, tps, preEraseScmOpt, args)) {
+                Some(args)
+            } else None
+        },
+        Cons(v, rest) -> findMap(seedScalarCandidates(), candTy -> {
+            let remSteps = @stepsLeft;
+            if (remSteps <= 0) None
+            else {
+                stepsLeft <- remSteps - 1;
+                finishUnboundSeedVars(ctx, tps, allCs, preEraseScmOpt, rest, Cons((v, candTy), sub), stepsLeft)
+            }
+        }),
+    }
+
+def seedInstancesForConcept(ctx: KCtx, cname: String): List InstanceInfo =
+    match ctx.kSeedInferCtx {
+        Some(seedCtx) -> preErasePositiveInstancesForSeed(seedCtx, cname),
+        None -> kInstancesForConcept(ctx, cname),
+    }
+
 def solveSeedConstraints(
     ctx: KCtx,
     tps: List String,
     allCs: List ConstraintSpec,
+    preEraseScmOpt: Option Scheme,
     remCs: List ConstraintSpec,
     sub: List (String, Type),
     counter: Cell Int,
@@ -1090,36 +1192,54 @@ def solveSeedConstraints(
         match remCs {
             Nil -> {
                 let tpTys = listMap(tps, v -> TyVar(v));
-                let finalSub = bindUnboundSeedVarsDefaultList(tpTys, sub);
-                let args = resolveSeedTypeList(finalSub, tpTys);
-                if (isTypeListConcrete(args) && checkAllSeedConstraintsOk(ctx, allCs, finalSub)) Some(args)
-                else None
+                let unbound = collectUnboundSeedVarsInList(tpTys, sub);
+                finishUnboundSeedVars(ctx, tps, allCs, preEraseScmOpt, unbound, sub, stepsLeft)
             },
             Cons(c, rest) -> {
                 let curArgs = resolveSeedTypeList(sub, c.typeArgs);
                 if (isTypeListConcrete(curArgs)) {
                     if (canSatisfyConcreteConstraintCore(ctx, ConstraintSpec { conceptName: c.conceptName, typeArgs: curArgs }, 0)) {
-                        solveSeedConstraints(ctx, tps, allCs, rest, sub, counter, depth, stepsLeft)
+                        solveSeedConstraints(ctx, tps, allCs, preEraseScmOpt, rest, sub, counter, depth, stepsLeft)
                     } else None
+                } else if (isAutoConceptCore(ctx, c.conceptName)) {
+                    let posHit = findMap(seedInstancesForConcept(ctx, c.conceptName), (inst: InstanceInfo) ->
+                        if (!inst.isNegative && listLen(inst.targetTypes) == listLen(curArgs)) {
+                            let rmap = buildInstFreshSub(inst.typeParams, counter);
+                            let instTargets = applySubstToTypeList(inst.targetTypes, rmap);
+                            unifySeedTypeList(curArgs, instTargets, sub) >>= (sub1) -> {
+                                let instCs = applySubstToConstraintList(inst.constraints, rmap);
+                                solveSeedConstraints(ctx, tps, allCs, preEraseScmOpt, listAppend(instCs, rest), sub1, counter, depth + 1, stepsLeft)
+                            }
+                        } else None
+                    );
+                    match posHit {
+                        Some(res) -> Some(res),
+                        None -> match firstUnboundSeedVarInList(curArgs, sub) {
+                            Some(uv) -> findMap(seedScalarCandidates(), candTy ->
+                                solveSeedConstraints(ctx, tps, allCs, preEraseScmOpt, remCs, Cons((uv, candTy), sub), counter, depth + 1, stepsLeft)
+                            ),
+                            None -> None,
+                        },
+                    }
                 } else {
                     let builtInHit =
-                        if (isBuiltinIntSeedConcept(ctx, c.conceptName)) {
+                        if (isBuiltinIntSeedConcept(c.conceptName)) {
                             let defSub = bindUnboundSeedVarsDefaultList(curArgs, sub);
                             let defArgs = resolveSeedTypeList(defSub, c.typeArgs);
                             if (isTypeListConcrete(defArgs)
                                 && canSatisfyConcreteConstraintCore(ctx, ConstraintSpec { conceptName: c.conceptName, typeArgs: defArgs }, 0)) {
-                                solveSeedConstraints(ctx, tps, allCs, rest, defSub, counter, depth + 1, stepsLeft)
+                                solveSeedConstraints(ctx, tps, allCs, preEraseScmOpt, rest, defSub, counter, depth + 1, stepsLeft)
                             } else None
                         } else None;
                     match builtInHit {
                         Some(res) -> Some(res),
-                        None -> findMap(kInstancesForConcept(ctx, c.conceptName), (inst: InstanceInfo) ->
+                        None -> findMap(seedInstancesForConcept(ctx, c.conceptName), (inst: InstanceInfo) ->
                             if (!inst.isNegative && listLen(inst.targetTypes) == listLen(curArgs)) {
                                 let rmap = buildInstFreshSub(inst.typeParams, counter);
                                 let instTargets = applySubstToTypeList(inst.targetTypes, rmap);
                                 unifySeedTypeList(curArgs, instTargets, sub) >>= (sub1) -> {
                                     let instCs = applySubstToConstraintList(inst.constraints, rmap);
-                                    solveSeedConstraints(ctx, tps, allCs, listAppend(instCs, rest), sub1, counter, depth + 1, stepsLeft)
+                                    solveSeedConstraints(ctx, tps, allCs, preEraseScmOpt, listAppend(instCs, rest), sub1, counter, depth + 1, stepsLeft)
                                 }
                             } else None
                         ),
@@ -1130,25 +1250,47 @@ def solveSeedConstraints(
     }
 }
 
-def solvePolySeedFromInstances(ctx: KCtx, tps: List String, cs: List ConstraintSpec): (Bool, List Type) = match cs {
-    Nil -> (false, Nil),
-    _ -> {
-        let initSub = cell Nil;
-        forEach(tps, tv -> {
-            if (isModeVarName(tv)) initSub <- Cons((tv, TyVoid), @initSub)
-        });
-        match solveSeedConstraints(ctx, tps, cs, cs, @initSub, cell 0, 0, cell 512) {
-            Some(args) -> (true, args),
-            None -> (false, Nil),
-        }
-    },
+def orderSeedConstraintsNonAutoFirst(ctx: KCtx, cs: List ConstraintSpec): List ConstraintSpec = {
+    let nonAutoRev: Cell (List ConstraintSpec) = cell Nil;
+    let autoRev: Cell (List ConstraintSpec) = cell Nil;
+    forEach(cs, (c: ConstraintSpec) ->
+        if (isAutoConceptCore(ctx, c.conceptName)) autoRev <- Cons(c, @autoRev)
+        else nonAutoRev <- Cons(c, @nonAutoRev)
+    );
+    listAppend(listRev(@nonAutoRev), listRev(@autoRev))
 }
 
-def canSeedPolySchemeWithInt(ctx: KCtx, scm: Scheme): (Bool, List Type) = {
+def solvePolySeedFromInstances(
+    ctx: KCtx,
+    tps: List String,
+    erasedCs: List ConstraintSpec,
+    preEraseScmOpt: Option Scheme
+): (Bool, List Type) = {
+    let searchCs = match (ctx.kSeedInferCtx, preEraseScmOpt) {
+        (Some(seedCtx), Some(preScm)) -> orderSeedConstraintsNonAutoFirst(ctx, preEraseSearchConstraintsForSeed(seedCtx, preScm)),
+        _ -> orderSeedConstraintsNonAutoFirst(ctx, erasedCs),
+    };
+    match searchCs {
+        Nil -> (false, Nil),
+        _ -> {
+            let initSub = cell Nil;
+            forEach(tps, tv -> {
+                if (isModeVarName(tv)) initSub <- Cons((tv, TyVoid), @initSub)
+            });
+            match solveSeedConstraints(ctx, tps, searchCs, preEraseScmOpt, searchCs, @initSub, cell 0, 0, cell 512) {
+                Some(args) -> (true, args),
+                None -> (false, Nil),
+            }
+        },
+    }
+}
+
+def canSeedPolySchemeWithInt(ctx: KCtx, fnName: String, scm: Scheme): (Bool, List Type) = {
     let tps = schemeTypeParams(scm);
     match tps {
         Nil -> (false, Nil),
         _ -> {
+            let preEraseScmOpt = mapGet(ctx.kPreEraseDefSchemes, fnName);
             let sub: Map String Type = mapNew();
             forEach(tps, tv -> mapInsert(sub, tv, if (isModeVarName(tv)) TyVoid else TyCon("Int")));
             // Allow fundeps to refine any dependent output type params from `Int` inputs!
@@ -1185,14 +1327,17 @@ def canSeedPolySchemeWithInt(ctx: KCtx, scm: Scheme): (Bool, List Type) = {
                     );
                     subFd
                 };
-            let ok = all(cs, (c: ConstraintSpec) ->
-                canSatisfyConcreteConstraintCore(ctx, ConstraintSpec {
-                    conceptName: c.conceptName,
-                    typeArgs: applySubstToTypeList(c.typeArgs, finalSub),
-                }, 0)
-            );
-            if (!ok) solvePolySeedFromInstances(ctx, tps, cs)
-            else (true, listMap(tps, tv -> unwrapOr(mapGet(finalSub, tv), TyCon("Int"))))
+            let candArgs = listMap(tps, tv -> unwrapOr(mapGet(finalSub, tv), TyCon("Int")));
+            let ok =
+                all(cs, (c: ConstraintSpec) ->
+                    canSatisfyConcreteConstraintCore(ctx, ConstraintSpec {
+                        conceptName: c.conceptName,
+                        typeArgs: applySubstToTypeList(c.typeArgs, finalSub),
+                    }, 0)
+                )
+                && seedCandidateSatisfiesFrontend(ctx, tps, preEraseScmOpt, candArgs);
+            if (!ok) solvePolySeedFromInstances(ctx, tps, cs, preEraseScmOpt)
+            else (true, candArgs)
         },
     }
 }
@@ -1705,7 +1850,7 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
                     && !mapContains(ctx.kInstantiatedPoly, fnm)) {
                     forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> match schemeTypeParams(fd.fnScm) {
                         Cons(_, _) if (isUserSourceFileForSeed(fd.fnSpan.fileId)) -> {
-                            let (canSeed, seedArgs) = canSeedPolySchemeWithInt(ctx, fd.fnScm);
+                            let (canSeed, seedArgs) = canSeedPolySchemeWithInt(ctx, fnm, fd.fnScm);
                             if (canSeed) {
                                 seedSpecsRev <- Cons(mkInst(fnm, seedArgs), @seedSpecsRev)
                             } else {

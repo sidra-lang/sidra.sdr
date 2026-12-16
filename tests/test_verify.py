@@ -4164,6 +4164,193 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
         print("PASS [shared_calls]: bounded expansion, scoped sharing, loop measures and match guards")
 
 
+def _run_auto_concept_seeding(sidra: str, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_auto_seed_") as tmp:
+        td = Path(tmp)
+        idx = [0]
+
+        def verify_src(src: str, fn_name: str, extra_args: list[str] | None = None):
+            idx[0] += 1
+            p = td / f"ac_{idx[0]}.sdr"
+            p.write_text(src)
+            cmd = [sidra, "verify", "--no-project", "--no-cache", "--solver", z3_bin, "--fn", fn_name, "--json"]
+            if extra_args:
+                cmd.extend(extra_args)
+            cmd.append(str(p))
+            r = run(cmd)
+            assert r.stdout.strip(), f"empty stdout (rc={r.returncode}): {r.stderr}"
+            return r.returncode, json.loads(r.stdout), p
+
+        # 1. Exact Astra P1-1 repro: NonInt excludes Int; Pick has Int (0) and Bool (1)
+        #    ensures r == 0 must fail on probe_Bool; ensures r == 1 must prove on probe_Bool.
+        rc0, j0, _ = verify_src(
+            "auto concept NonInt a {}\n"
+            "instance !NonInt Int\n"
+            "concept Pick a { def pick(x: a): Int }\n"
+            "instance Pick Int { def pick(x) = 0 }\n"
+            "instance Pick Bool { def pick(x) = 1 }\n"
+            "pub verified def (NonInt a, Pick a) => probe(x: a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= pick(x)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc0 != 0 and j0["failed"] == 1 and j0["proved"] == 0 and j0["unknown"] == 0, j0
+        assert [o["fn"] for o in j0["obligations"]] == ["probe_Bool"], j0
+
+        rc1, j1, _ = verify_src(
+            "auto concept NonInt a {}\n"
+            "instance !NonInt Int\n"
+            "concept Pick a { def pick(x: a): Int }\n"
+            "instance Pick Int { def pick(x) = 0 }\n"
+            "instance Pick Bool { def pick(x) = 1 }\n"
+            "pub verified def (NonInt a, Pick a) => probe(x: a): Int\n"
+            "    ensures r -> r == 1\n"
+            "= pick(x)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc1 == 0 and j1["proved"] == 1 and j1["failed"] == 0 and j1["unknown"] == 0, j1
+        assert [o["fn"] for o in j1["obligations"]] == ["probe_Bool"], j1
+
+        # 2. Swapped constraint order (Pick a, NonInt a)
+        rc2, j2, _ = verify_src(
+            "auto concept NonInt a {}\n"
+            "instance !NonInt Int\n"
+            "concept Pick a { def pick(x: a): Int }\n"
+            "instance Pick Int { def pick(x) = 0 }\n"
+            "instance Pick Bool { def pick(x) = 1 }\n"
+            "pub verified def (Pick a, NonInt a) => probe(x: a): Int\n"
+            "    ensures r -> r == 1\n"
+            "= pick(x)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc2 == 0 and j2["proved"] == 1 and [o["fn"] for o in j2["obligations"]] == ["probe_Bool"], j2
+
+        # 3. Superclass exclusion: SuperAuto excludes Int, ChildAuto extends SuperAuto
+        rc3, j3, _ = verify_src(
+            "auto concept SuperAuto a {}\n"
+            "instance !SuperAuto Int\n"
+            "auto concept (SuperAuto a) => ChildAuto a {}\n"
+            "concept Pick a { def pick(x: a): Int }\n"
+            "instance Pick Int { def pick(x) = 0 }\n"
+            "instance Pick Bool { def pick(x) = 1 }\n"
+            "pub verified def (ChildAuto a, Pick a) => probe(x: a): Int\n"
+            "    ensures r -> r == 1\n"
+            "= pick(x)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc3 == 0 and j3["proved"] == 1 and [o["fn"] for o in j3["obligations"]] == ["probe_Bool"], j3
+
+        # 4. Structural recursion through ADT Box a (without vs with explicit positive override)
+        rc4, j4, _ = verify_src(
+            "data Box a { val: a }\n"
+            "auto concept NonInt a {}\n"
+            "instance !NonInt Int\n"
+            "concept Pick a { def pick(x: a): Int }\n"
+            "instance Pick Int { def pick(x) = 0 }\n"
+            "instance Pick Bool { def pick(x) = 1 }\n"
+            "pub verified def (NonInt (Box a), Pick a) => probe(x: a): Int\n"
+            "    ensures r -> r == 1\n"
+            "= pick(x)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc4 == 0 and j4["proved"] == 1 and [o["fn"] for o in j4["obligations"]] == ["probe_Bool"], j4
+
+        rc5, j5, _ = verify_src(
+            "data Box a { val: a }\n"
+            "auto concept NonInt a {}\n"
+            "instance !NonInt Int\n"
+            "instance NonInt (Box Int)\n"
+            "concept Pick a { def pick(x: a): Int }\n"
+            "instance Pick Int { def pick(x) = 0 }\n"
+            "instance Pick Bool { def pick(x) = 1 }\n"
+            "pub verified def (NonInt (Box a), Pick a) => probe(x: a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= pick(x)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc5 == 0 and j5["proved"] == 1 and [o["fn"] for o in j5["obligations"]] == ["probe_Int"], j5
+
+        # 5. Closure parameter with capability var: probe(f: a -> a, x: a)
+        rc6, j6, _ = verify_src(
+            "auto concept NonInt a {}\n"
+            "instance !NonInt Int\n"
+            "concept Pick a { def pick(x: a): Int }\n"
+            "instance Pick Int { def pick(x) = 0 }\n"
+            "instance Pick Bool { def pick(x) = 1 }\n"
+            "pub verified def (NonInt a, Pick a) => probe(f: a -> a, x: a): Int\n"
+            "    ensures r -> r == 1\n"
+            "= pick(f(x))\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc6 == 0 and j6["proved"] == 1 and [o["fn"] for o in j6["obligations"]] == ["probe_Bool"], j6
+
+        # 6. Auto-concept prerequisite on an ordinary instance: instance (NonInt a) => Pick (Box a)
+        rc7, j7, _ = verify_src(
+            "data Box a { val: a }\n"
+            "auto concept NonInt a {}\n"
+            "instance !NonInt Int\n"
+            "concept Pick a { def pick(x: a): Int }\n"
+            "instance (NonInt a) => Pick (Box a) { def pick(b) = 1 }\n"
+            "pub verified def (Pick a) => probe(x: a): Int\n"
+            "    ensures r -> r == 1\n"
+            "= pick(x)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc7 == 0 and j7["proved"] == 1 and [o["fn"] for o in j7["obligations"]] == ["probe_$A$Box$B$Bool$E"], j7
+
+        # 7. Builtin Send constraint skips Cell Int and picks Bool
+        rc8, j8, _ = verify_src(
+            "concept Pick a { def pick(x: a): Int }\n"
+            "instance Pick (Cell Int) { def pick(c) = 0 }\n"
+            "instance Pick Bool { def pick(x) = 1 }\n"
+            "pub verified def (Send a, Pick a) => probe(x: a): Int\n"
+            "    ensures r -> r == 1\n"
+            "= pick(x)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc8 == 0 and j8["proved"] == 1 and [o["fn"] for o in j8["obligations"]] == ["probe_Bool"], j8
+
+        # 8. Unsatisfiable auto + ordinary constraints fail closed with unknown (never prove invalid Int seed)
+        rc9, j9, _ = verify_src(
+            "auto concept NonInt a {}\n"
+            "instance !NonInt Int\n"
+            "concept OnlyInt a { def onlyInt(x: a): Int }\n"
+            "instance OnlyInt Int { def onlyInt(x) = 0 }\n"
+            "pub verified def (NonInt a, OnlyInt a) => dead(x: a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= onlyInt(x)\n"
+            "def main(): Void = ()\n",
+            "dead",
+        )
+        assert rc9 != 0 and j9["unknown"] == 1 and j9["proved"] == 0 and j9["failed"] == 0, j9
+
+        # 9. Multi-param unusedPoly picks String + Bool (not Int)
+        rc10, j10, _ = verify_src(
+            "auto concept NonInt a {}\n"
+            "instance !NonInt Int\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag String { def tag(s) = strLen(s) }\n"
+            "pub verified def (Tag a, NonInt b) => unusedPoly(x: a, y: b): Int\n"
+            "    ensures r -> r == tag(x)\n"
+            "= tag(x)\n"
+            "def main(): Void = ()\n",
+            "unusedPoly",
+            ["--all"],
+        )
+        assert rc10 == 0 and j10["proved"] == 1 and [o["fn"] for o in j10["obligations"]] == ["unusedPoly_String_Bool"], j10
+
+        print("PASS [auto_concept_seeding]: all 10 verified polymorphic auto-concept seeding regressions passed")
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: test_verify.py <sidra-bin>", file=sys.stderr)
@@ -4191,6 +4378,7 @@ def main() -> int:
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         futs = [
             pool.submit(_run_shared_calls, sidra, z3_bin),
+            pool.submit(_run_auto_concept_seeding, sidra, z3_bin),
             pool.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root),
             pool.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(_run_d1, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
