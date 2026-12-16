@@ -3,7 +3,7 @@
 // 2. Program interface & qualified-file fingerprinters for intra-package per-module build caching.
 // 3. Structural Core CGU bucket fingerprinter & `.ref` mapping for pre-emit CGU `.o` reuse.
 
-use std.control.{forEach, any, all}
+use std.control.{forEach, any, all, foldl}
 use std.option.{Option, Some, None, unwrapOr}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.vec.{Vec, vecLen, vecGetOr, vecToList}
@@ -40,19 +40,19 @@ use ast.{
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    MatchArm, EnsuresClause, FnContract,
+    MatchArm, EffectArm, EffectOpDecl, EnsuresClause, FnContract,
     Form,
     ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply, ExAbs,
-    ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExMatch, ExField, ExTry, ExContract, ExLoopContract,
+    ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExMatch, ExHandle, ExField, ExTry, ExContract, ExLoopContract,
     AmbigPostfix, ApfCall, ApfField, ApfTry, AmbigTailItem, DeferredTryInfo, AmbigCondHead, AchOp, AchCall, AchHeader, AmbigCondInfo, ExAmbigCond, ambigLhsRightEdgeBoundNames, ambigSecondRightEdgeBoundNames,
     DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDepWarn,
-    ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
+    ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect,
     VariantDef, VarUnit, VarTuple, VarStruct, FieldDecl, MethodDecl, MethodImpl,
     Def, sortUniqueStrings, listContainsStr, patBoundNames
 }
 use diag.{diagGetFile, diagSpanLineCol}
 use infer.{AdtInfo, VariantInfo, ConceptInfo, InstanceInfo, explicitFnSigFromAbs, formHasContractOrAssert}
-use infer.unify.{Kind, KStar, KCap, KArr, KVar, ConceptQueryDep, tySubstNew, applyExplicitSubstList, unifyTypeLists}
+use infer.unify.{Kind, KStar, KCap, KEff, KArr, KVar, ConceptQueryDep, tySubstNew, applyExplicitSubstList, unifyTypeLists}
 use infer.concepts.{canMatchInstancePattern, canMatchInstancePatList, matchInstancePattern, matchInstancePatList}
 use core.ir.{
     CoreProgram, FunDef, GlobalValDef, ExternDef, ClosureSpec, TaggedTerm, CoreArm,
@@ -99,10 +99,11 @@ def putForm(w: CacheWriter, f: Form): Void = {
         ExList(es) -> { putTag(w, 4); putList(w, es, e -> putForm(w, e)) },
         ExBlock(es) -> { putTag(w, 5); putList(w, es, e -> putForm(w, e)) },
         ExApply(fnF, args) -> { putTag(w, 6); putForm(w, fnF); putList(w, args, a -> putForm(w, a)) },
-        ExAbs(ps, rt, _, body) -> {
+        ExAbs(ps, rt, effOpt, body) -> {
             putTag(w, 7);
             putList(w, ps, p -> putVarDecl(w, p));
             putOpt(w, rt, t -> putType(w, t));
+            putOpt(w, effOpt, t -> putType(w, t));
             putForm(w, body)
         },
         ExBin(op, l, r) -> { putTag(w, 8); putTag(w, binOpCode(op)); putForm(w, l); putForm(w, r) },
@@ -117,6 +118,24 @@ def putForm(w: CacheWriter, f: Form): Void = {
                 putPattern(w, a.pat, true);
                 putOpt(w, a.guard, g -> putForm(w, g));
                 putForm(w, a.body)
+            })
+        },
+        ExHandle(sc, arms, earms) -> {
+            putTag(w, 24);
+            putForm(w, sc);
+            putList(w, arms, (a: MatchArm) -> {
+                putPattern(w, a.pat, true);
+                putOpt(w, a.guard, g -> putForm(w, g));
+                putForm(w, a.body)
+            });
+            putList(w, earms, (ea: EffectArm) -> {
+                putSym(w, ea.eaEffName);
+                putSym(w, ea.eaOpName);
+                putList(w, ea.eaArgPats, p -> putPattern(w, p, true));
+                putOpt(w, ea.eaContVar, k -> putSym(w, k));
+                putOpt(w, ea.eaGuard, g -> putForm(w, g));
+                putForm(w, ea.eaBody);
+                putSpan(w, ea.eaPos)
             })
         },
         ExField(e, fld) -> { putTag(w, 14); putForm(w, e); putSym(w, fld) },
@@ -246,8 +265,9 @@ def getForm(r: CacheReader): Form =
             } else if (tag == 7) {
                 let ps = getList(r, () -> getVarDecl(r));
                 let rt = getOpt(r, () -> getType(r));
+                let effOpt = getOpt(r, () -> getType(r));
                 let body = getForm(r);
-                ExAbs(ps, rt, None, body)
+                ExAbs(ps, rt, effOpt, body)
             } else if (tag == 8) {
                 let op = decodeBinOp(r, getByte(r));
                 let l = getForm(r);
@@ -419,6 +439,25 @@ def getForm(r: CacheReader): Form =
                     aciElse: elseOpt,
                     aciTry: tryOpt,
                 })
+            } else if (tag == 24) {
+                let sc = getForm(r);
+                let arms = getList(r, () -> {
+                    let p = getPattern(r, true);
+                    let g = getOpt(r, () -> getForm(r));
+                    let b = getForm(r);
+                    MatchArm { pat: p, guard: g, body: b }
+                });
+                let earms = getList(r, () -> {
+                    let en = getSym(r);
+                    let on = getSym(r);
+                    let aps = getList(r, () -> getPattern(r, true));
+                    let cv = getOpt(r, () -> getSym(r));
+                    let g = getOpt(r, () -> getForm(r));
+                    let b = getForm(r);
+                    let pos = getSpan(r);
+                    EffectArm { eaEffName: en, eaOpName: on, eaArgPats: aps, eaContVar: cv, eaGuard: g, eaBody: b, eaPos: pos }
+                });
+                ExHandle(sc, arms, earms)
             } else {
                 r.crOk <- false;
                 ExLit(LitUnit)
@@ -464,7 +503,7 @@ def splitTabFieldsBc(line: String): List String = {
 }
 
 def buildCachePayloadSha(keyHex: String, cCleanStr: String, queryDepFp: String, payload: String): String =
-    fastHash128PairHex("sdrbuild-v3\t" + keyHex + "\t" + cCleanStr + "\t" + queryDepFp + "\n", payload)
+    fastHash128PairHex("sdrbuild-v4\t" + keyHex + "\t" + cCleanStr + "\t" + queryDepFp + "\n", payload)
 
 def spanAllowed(sp: Span, allowedFids: Map Int Bool): Bool =
     sp.fileId == 0 || mapContains(allowedFids, sp.fileId)
@@ -501,6 +540,19 @@ pub def formAllSpansAllowed(f: Form, allowedFids: Map Int Bool): Bool =
                 patSpansAllowed(a.pat, allowedFids)
                 && match a.guard { None -> true, Some(g) -> formAllSpansAllowed(g, allowedFids) }
                 && formAllSpansAllowed(a.body, allowedFids)
+            ),
+        ExHandle(sc, arms, earms) ->
+            formAllSpansAllowed(sc, allowedFids)
+            && all(arms, (a: MatchArm) ->
+                patSpansAllowed(a.pat, allowedFids)
+                && match a.guard { None -> true, Some(g) -> formAllSpansAllowed(g, allowedFids) }
+                && formAllSpansAllowed(a.body, allowedFids)
+            )
+            && all(earms, (ea: EffectArm) ->
+                spanAllowed(ea.eaPos, allowedFids)
+                && all(ea.eaArgPats, p -> patSpansAllowed(p, allowedFids))
+                && match ea.eaGuard { None -> true, Some(g) -> formAllSpansAllowed(g, allowedFids) }
+                && formAllSpansAllowed(ea.eaBody, allowedFids)
             ),
         ExField(e, _) -> formAllSpansAllowed(e, allowedFids),
         ExTry(e) -> formAllSpansAllowed(e, allowedFids),
@@ -762,9 +814,10 @@ def hashType(b: FastHash, ty: Type): Void = match ty {
     TyVar(v) -> { hashByte(b, 1); hashStr(b, v) },
     TyFresh(slot) -> { hashByte(b, 1); hashStr(b, freshSlotName(slot)) },
     TyCon(c) -> { hashByte(b, 2); hashStr(b, c) },
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         hashByte(b, 3);
         hashType(b, m);
+        hashType(b, eff);
         hashInt(b, listLen(ps));
         forEach(ps, p -> hashType(b, p));
         hashType(b, r)
@@ -906,11 +959,12 @@ pub def hashFormShapeEx(b: FastHash, f: Form, includeSpans: Bool): Void = {
             hashInt(b, listLen(args));
             forEach(args, a -> hashFormShapeEx(b, a, includeSpans))
         },
-        ExAbs(ps, rt, _, body) -> {
+        ExAbs(ps, rt, effOpt, body) -> {
             hashByte(b, 7);
             hashInt(b, listLen(ps));
             forEach(ps, (vd: VarDecl) -> { hashStr(b, vd.vname); hashScheme(b, vd.vscm) });
             match rt { None -> hashByte(b, 0), Some(t) -> { hashByte(b, 1); hashType(b, t) } };
+            match effOpt { None -> hashByte(b, 0), Some(t) -> { hashByte(b, 1); hashType(b, t) } };
             hashFormShapeEx(b, body, includeSpans)
         },
         ExBin(op, l, r) -> { hashByte(b, 8); hashByte(b, binOpCode(op)); hashFormShapeEx(b, l, includeSpans); hashFormShapeEx(b, r, includeSpans) },
@@ -933,6 +987,26 @@ pub def hashFormShapeEx(b: FastHash, f: Form, includeSpans: Bool): Void = {
                 hashPatternEx(b, a.pat, includeSpans);
                 match a.guard { None -> hashByte(b, 0), Some(g) -> { hashByte(b, 1); hashFormShapeEx(b, g, includeSpans) } };
                 hashFormShapeEx(b, a.body, includeSpans)
+            })
+        },
+        ExHandle(sc, arms, earms) -> {
+            hashByte(b, 24);
+            hashFormShapeEx(b, sc, includeSpans);
+            hashInt(b, listLen(arms));
+            forEach(arms, (a: MatchArm) -> {
+                hashPatternEx(b, a.pat, includeSpans);
+                match a.guard { None -> hashByte(b, 0), Some(g) -> { hashByte(b, 1); hashFormShapeEx(b, g, includeSpans) } };
+                hashFormShapeEx(b, a.body, includeSpans)
+            });
+            hashInt(b, listLen(earms));
+            forEach(earms, (ea: EffectArm) -> {
+                hashStr(b, ea.eaEffName);
+                hashStr(b, ea.eaOpName);
+                hashInt(b, listLen(ea.eaArgPats));
+                forEach(ea.eaArgPats, p -> hashPatternEx(b, p, includeSpans));
+                match ea.eaContVar { None -> hashByte(b, 0), Some(k) -> { hashByte(b, 1); hashStr(b, k) } };
+                match ea.eaGuard { None -> hashByte(b, 0), Some(g) -> { hashByte(b, 1); hashFormShapeEx(b, g, includeSpans) } };
+                hashFormShapeEx(b, ea.eaBody, includeSpans)
             })
         },
         ExField(e, fld) -> { hashByte(b, 14); hashFormShapeEx(b, e, includeSpans); hashStr(b, fld) },
@@ -1153,6 +1227,7 @@ def hashKind(b: FastHash, k: Kind): Void = match k {
     KArr(a, r) -> { hashByte(b, 1); hashKind(b, a); hashKind(b, r) },
     KVar(v) -> { hashByte(b, 2); hashStr(b, v) },
     KCap -> hashByte(b, 3),
+    KEff -> hashByte(b, 4),
 }
 
 def hashConceptRegFiltered(
@@ -1322,7 +1397,8 @@ def collectQueryAdtsRec(
         collectQueryAdtsRec(b, adtReg, conceptReg, touchedAdts, touchedConcepts)
     },
     TyTuple(ts) -> forEach(ts, t -> collectQueryAdtsRec(t, adtReg, conceptReg, touchedAdts, touchedConcepts)),
-    TyArr(_, _, ps, r) -> {
+    TyArr(_, eff, ps, r) -> {
+        collectQueryAdtsRec(eff, adtReg, conceptReg, touchedAdts, touchedConcepts);
         forEach(ps, p -> collectQueryAdtsRec(p, adtReg, conceptReg, touchedAdts, touchedConcepts));
         collectQueryAdtsRec(r, adtReg, conceptReg, touchedAdts, touchedConcepts)
     },
@@ -1455,7 +1531,8 @@ def unhideTypeAdtsRec(
         unhideTypeAdtsRec(b, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed)
     },
     TyTuple(ts) -> forEach(ts, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed)),
-    TyArr(_, _, ps, r) -> {
+    TyArr(_, eff, ps, r) -> {
+        unhideTypeAdtsRec(eff, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed);
         forEach(ps, p -> unhideTypeAdtsRec(p, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed));
         unhideTypeAdtsRec(r, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed)
     },
@@ -1500,7 +1577,7 @@ def unhideConceptRec(
 /// query emitted inside package `P` only if at least one of its target types has a head
 /// constructor that can match a visible type (not a hidden downstream-only nominal ADT).
 /// Implicit and explicit HKT queries (e.g. `Pick (?f Int)`) are validated with exact
-/// argument-level precision by `computeQueryDepsFp` on `#sdrbuild-v3` reload.
+/// argument-level precision by `computeQueryDepsFp` on `#sdrbuild-v4` reload.
 def instCouldMatchVisibleQuery(
     inst: InstanceInfo,
     hiddenSet: Map String Bool,
@@ -1734,7 +1811,7 @@ pub def computeProgramIfaceFp(
     if (!pubAllAnnotated) None
     else {
         let b = fhNew();
-        hashStr(b, "sdrbuild-iface-v5");
+        hashStr(b, "sdrbuild-iface-v6");
         hashStr(b, compilerFp);
         hashStr(b, instFp);
         hashInt(b, listLen(upstreamPkgHashes));
@@ -1794,6 +1871,18 @@ pub def computeProgramIfaceFp(
                 ItAlg(_, _) -> hashByte(b, 4),
                 ItConcept(isAuto, _, _, _, _) -> { hashByte(b, 5); hashBool(b, isAuto) },
                 ItInstance(isNeg, _, _, _, _) -> { hashByte(b, 6); hashBool(b, isNeg) },
+                ItEffect(tps, ops) -> {
+                    hashByte(b, 7);
+                    hashInt(b, listLen(tps));
+                    forEach(tps, tp -> hashStr(b, tp));
+                    hashInt(b, listLen(ops));
+                    forEach(ops, (op: EffectOpDecl) -> {
+                        hashStr(b, op.eopName);
+                        hashInt(b, listLen(op.eopParams));
+                        forEach(op.eopParams, (vd: VarDecl) -> { hashStr(b, vd.vname); hashScheme(b, vd.vscm) });
+                        hashType(b, op.eopRetTy)
+                    })
+                },
             }
         });
         Some((fhFinishHex(b), unannRootFids))
@@ -1805,7 +1894,7 @@ def typeRefsAnySym(ty: Type, syms: Map String Bool): Bool = match ty {
     TyVar(_) -> false,
     TyFresh(_) -> false,
     TyCon(n) -> mapContains(syms, n),
-    TyArr(m, _, ps, r) -> typeRefsAnySym(m, syms) || any(ps, p -> typeRefsAnySym(p, syms)) || typeRefsAnySym(r, syms),
+    TyArr(m, eff, ps, r) -> typeRefsAnySym(m, syms) || typeRefsAnySym(eff, syms) || any(ps, p -> typeRefsAnySym(p, syms)) || typeRefsAnySym(r, syms),
     TyTuple(es) -> any(es, e -> typeRefsAnySym(e, syms)),
     TyComp(x, y) -> typeRefsAnySym(x, syms) || typeRefsAnySym(y, syms),
 }
@@ -1848,9 +1937,10 @@ def formRefsAnySym(f: Form, bound: List String, syms: Map String Bool): Bool = {
         ExList(es) -> any(es, e -> formRefsAnySym(e, bound, syms)),
         ExBlock(es) -> any(es, e -> formRefsAnySym(e, bound, syms)),
         ExApply(fnE, args) -> formRefsAnySym(fnE, bound, syms) || any(args, a -> formRefsAnySym(a, bound, syms)),
-        ExAbs(ps, rt, _, bd) ->
+        ExAbs(ps, rt, effOpt, bd) ->
             any(ps, p -> schemeRefsAnySym(p.vscm, syms))
             || match rt { Some(t) -> typeRefsAnySym(t, syms), None -> false }
+            || match effOpt { Some(t) -> typeRefsAnySym(t, syms), None -> false }
             || formRefsAnySym(bd, extendBoundVarDecls(ps, bound), syms),
         ExBin(_, l, r) -> formRefsAnySym(l, bound, syms) || formRefsAnySym(r, bound, syms),
         ExUn(_, e) -> formRefsAnySym(e, bound, syms),
@@ -1868,6 +1958,22 @@ def formRefsAnySym(f: Form, bound: List String, syms: Map String Bool): Bool = {
                 patRefsAnySym(a.pat, syms)
                 || match a.guard { Some(g) -> formRefsAnySym(g, ab, syms), None -> false }
                 || formRefsAnySym(a.body, ab, syms)
+            }),
+        ExHandle(sc, arms, earms) ->
+            formRefsAnySym(sc, bound, syms)
+            || any(arms, (a: MatchArm) -> {
+                let ab = patBoundNames(a.pat, bound);
+                patRefsAnySym(a.pat, syms)
+                || match a.guard { Some(g) -> formRefsAnySym(g, ab, syms), None -> false }
+                || formRefsAnySym(a.body, ab, syms)
+            })
+            || any(earms, (ea: EffectArm) -> {
+                let ab0 = foldl(ea.eaArgPats, bound, (acc, p) -> patBoundNames(p, acc));
+                let ab = match ea.eaContVar { Some(k) -> Cons(k, ab0), None -> Cons("resume", ab0) };
+                mapContains(syms, ea.eaEffName)
+                || any(ea.eaArgPats, p -> patRefsAnySym(p, syms))
+                || match ea.eaGuard { Some(g) -> formRefsAnySym(g, ab, syms), None -> false }
+                || formRefsAnySym(ea.eaBody, ab, syms)
             }),
         ExField(e, _) -> formRefsAnySym(e, bound, syms),
         ExTry(e) -> formRefsAnySym(e, bound, syms),
@@ -1961,6 +2067,10 @@ def defRefsAnySym(d: Def, syms: Map String Bool): Bool = match d.item {
         || any(ts, t -> typeRefsAnySym(t, syms))
         || any(cs, c -> constraintRefsAnySym(c, syms))
         || any(mis, (mi: MethodImpl) -> formRefsAnySym(mi.implBody, Nil, syms)),
+    ItEffect(_, ops) ->
+        any(ops, (op: EffectOpDecl) ->
+            any(op.eopParams, (vd: VarDecl) -> schemeRefsAnySym(vd.vscm, syms))
+            || typeRefsAnySym(op.eopRetTy, syms)),
 }
 
 // Returns true if any definition in `ownFids` directly references a symbol defined outside
@@ -1977,6 +2087,7 @@ pub def pkgHasExternalRef(
             match d.item {
                 ItAlg(_, vs) -> forEach(vs, (v: VariantDef) -> mapInsert(extSyms, v.vname, true)),
                 ItConcept(_, _, _, _, ms) -> forEach(ms, (m: MethodDecl) -> mapInsert(extSyms, m.mname, true)),
+                ItEffect(_, ops) -> forEach(ops, (op: EffectOpDecl) -> mapInsert(extSyms, d.ident + "." + op.eopName, true)),
                 _ -> (),
             }
         }
@@ -1988,7 +2099,7 @@ pub def pkgHasExternalRef(
 
 pub def hashQualifiedDefsForFile(allDefs: List Def, targetFid: Int): String = {
     let b = fhNew();
-    hashStr(b, "sdrbuild-qfile-v2");
+    hashStr(b, "sdrbuild-qfile-v3");
     forEach(allDefs, (d: Def) ->
         if (d.dpos.fileId == targetFid) {
             hashStr(b, d.ident);
@@ -2019,6 +2130,18 @@ pub def hashQualifiedDefsForFile(allDefs: List Def, targetFid: Int): String = {
                             None -> hashByte(b, 0),
                             Some(df) -> { hashByte(b, 1); hashFormShape(b, df) },
                         }
+                    })
+                },
+                ItEffect(tps, ops) -> {
+                    hashByte(b, 6);
+                    hashInt(b, listLen(tps));
+                    forEach(tps, tp -> hashStr(b, tp));
+                    hashInt(b, listLen(ops));
+                    forEach(ops, (op: EffectOpDecl) -> {
+                        hashStr(b, op.eopName);
+                        hashInt(b, listLen(op.eopParams));
+                        forEach(op.eopParams, (vd: VarDecl) -> { hashStr(b, vd.vname); hashScheme(b, vd.vscm) });
+                        hashType(b, op.eopRetTy)
                     })
                 },
                 _ -> hashByte(b, 4),
@@ -2141,7 +2264,7 @@ def collectTypeAdts(ty: Type, adtReg: Map String AdtInfo, usedAdts: Map String B
     TyCon(n) -> if (mapContains(adtReg, n) && !mapContains(usedAdts, n)) mapInsert(usedAdts, n, true),
     TyComp(a, b) -> { collectTypeAdts(a, adtReg, usedAdts); collectTypeAdts(b, adtReg, usedAdts) },
     TyTuple(ts) -> forEach(ts, t -> collectTypeAdts(t, adtReg, usedAdts)),
-    TyArr(_, _, ps, r) -> { forEach(ps, p -> collectTypeAdts(p, adtReg, usedAdts)); collectTypeAdts(r, adtReg, usedAdts) },
+    TyArr(_, eff, ps, r) -> { collectTypeAdts(eff, adtReg, usedAdts); forEach(ps, p -> collectTypeAdts(p, adtReg, usedAdts)); collectTypeAdts(r, adtReg, usedAdts) },
 }
 
 def collectSchemeAdts(scm: Scheme, adtReg: Map String AdtInfo, usedAdts: Map String Bool): Void = match scm {
