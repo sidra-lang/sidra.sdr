@@ -1947,6 +1947,22 @@ def applyExplicitSubstBounded(ty: Type, sub: Map String Type, budget: Cell Int):
                 Some(ty)
             },
         },
+        TyFresh(slot) -> match mapGet(sub, freshSlotName(slot)) {
+            Some(rep) -> {
+                let sz = cell 0;
+                if (countTypeNodesBounded(rep, @budget, sz)) {
+                    budget <- @budget - @sz;
+                    Some(rep)
+                } else {
+                    budget <- 0;
+                    None
+                }
+            },
+            None -> {
+                budget <- @budget - 1;
+                Some(ty)
+            },
+        },
         TyArr(m, ps, r) -> {
             budget <- @budget - 1;
             match applyExplicitSubstBounded(m, sub, budget) {
@@ -2001,6 +2017,237 @@ def hasUncheckedWantedVar(
 ): Bool =
     any(ftvOrdered(ty), fv -> mapContains(wantedAdj, fv) && !mapContains(checkedKeys, fv))
 
+def isIndependentlySatisfiedAutoRec(
+    ctx: InferCtx,
+    cinfo: ConceptSpecInfo,
+    rawTy: Type,
+    allAdj: Map String (List (Type, Span, List String)),
+    liveSet: Map String Bool,
+    residual: ResidualBag,
+    visited: Map String Bool,
+    depth: Int
+): Bool =
+    if (depth > 64) false
+    else {
+        let zt = zonkType(ctx.subst, rawTy);
+        let cname = cinfo.csiConceptName;
+        if (typeContainsError(zt)) false
+        else match capVarKeyOpt(zt) {
+            Some(vname) ->
+                if (isModeVarName(vname) && !mapContains(liveSet, vname)) {
+                    let vkey = cname + "#V:" + vname;
+                    if (mapContains(visited, vkey)) true
+                    else {
+                        mapInsert(visited, vkey, true);
+                        all(unwrapOr(mapGet(allAdj, vname), Nil), entry -> {
+                            let (capTy, _, _) = entry;
+                            isIndependentlySatisfiedAutoRec(ctx, cinfo, capTy, allAdj, liveSet, residual, visited, depth + 1)
+                        })
+                    }
+                } else false,
+            None -> {
+                let gKeyOpt = groundAutoKeyOpt(cname, zt);
+                let cached = match gKeyOpt {
+                    Some(gk) -> mapContains(residual.rbAutoOk, gk),
+                    None -> false,
+                };
+                if (cached) true
+                else match zt {
+                    TyVoid -> true,
+                    TyCon("$PureCap") -> true,
+                    TyCon(name) if (strStartsWith(name, "$instcap:") || isSkolemTypeName(name)) -> false,
+                    TyCon(cn) if (isOpaqueCapName(cn)) ->
+                        cname == "NoScoped"
+                        || any(opaqueCapExtraConcepts(cn), p -> p == cname || listContainsStr(collectTransitiveAutoSupers(ctx, p), cname)),
+                    _ -> match findMatchedConceptInst(ctx, cname, [zt]) {
+                        Some((true, _, _, _, _, _)) -> false,
+                        Some((false, instCs, _, _, _, _)) ->
+                            match (instCs, cinfo.csiSuperclasses) {
+                                (Nil, Nil) -> match checkAutoSuperNegative(ctx, cinfo, zt, emptySpan(), Nil) {
+                                    Ok(()) -> true,
+                                    Err(_) -> false,
+                                },
+                                _ -> false,
+                            },
+                        None ->
+                            if (hasAnyTyVar(zt) && anyAutoInstCanUnify(ctx, cinfo, zt)) false
+                            else match checkAutoSuperNegative(ctx, cinfo, zt, emptySpan(), Nil) {
+                                Err(_) -> false,
+                                Ok(()) -> {
+                                    let supersSimple = all(collectTransitiveAutoSupers(ctx, cname), sname ->
+                                        match findMatchedConceptInst(ctx, sname, [zt]) {
+                                            None -> true,
+                                            _ -> false,
+                                        }
+                                    );
+                                    if (!supersSimple) false
+                                    else match zt {
+                                        TyArr(m, _, _) -> isIndependentlySatisfiedAutoRec(ctx, cinfo, m, allAdj, liveSet, residual, visited, depth + 1),
+                                        TyTuple(es) -> all(es, e -> isIndependentlySatisfiedAutoRec(ctx, cinfo, e, allAdj, liveSet, residual, visited, depth + 1)),
+                                        TyCon(name) -> match ctxGetAdt(ctx, name) {
+                                            None -> true,
+                                            Some(ainfo) -> match autoConceptAndSupersTransparentToAdt(ctx, cinfo, ainfo) {
+                                                Some(_) -> false,
+                                                None -> {
+                                                    let key = cname + "#T:" + name;
+                                                    if (mapContains(visited, key)) true
+                                                    else {
+                                                        mapInsert(visited, key, true);
+                                                        all(ainfo.variants, (vi: VariantInfo) ->
+                                                            all(vi.fieldTypes, ft -> isIndependentlySatisfiedAutoRec(ctx, cinfo, ft, allAdj, liveSet, residual, visited, depth + 1))
+                                                        )
+                                                    }
+                                                },
+                                            },
+                                        },
+                                        TyComp(_, _) -> {
+                                            let (headTy, targs) = unrollTyComp(zt, Nil);
+                                            match headTy {
+                                                TyCon(baseName) -> match ctxGetAdt(ctx, baseName) {
+                                                    None -> all(targs, ta -> isIndependentlySatisfiedAutoRec(ctx, cinfo, ta, allAdj, liveSet, residual, visited, depth + 1)),
+                                                    Some(ainfo) ->
+                                                        if (listLen(targs) != listLen(ainfo.typeParams)) false
+                                                        else match autoConceptAndSupersTransparentToAdt(ctx, cinfo, ainfo) {
+                                                            Some(_) -> false,
+                                                            None -> {
+                                                                let key = cname + "#T:" + typeIdentityKey(zt);
+                                                                if (mapContains(visited, key)) true
+                                                                else {
+                                                                    mapInsert(visited, key, true);
+                                                                    let sub = buildPairMap(ainfo.typeParams, targs);
+                                                                    all(ainfo.variants, (vi: VariantInfo) ->
+                                                                        all(vi.fieldTypes, ft ->
+                                                                            isIndependentlySatisfiedAutoRec(ctx, cinfo, applyExplicitSubst(ft, sub), allAdj, liveSet, residual, visited, depth + 1)
+                                                                        )
+                                                                    )
+                                                                }
+                                                            },
+                                                        },
+                                                },
+                                                _ -> false,
+                                            }
+                                        },
+                                        _ -> false,
+                                    }
+                                },
+                            },
+                    },
+                }
+            },
+        }
+    }
+
+def buildLiveCapSetForPurePrune(
+    ctx: InferCtx,
+    ws: List WantedConstraint,
+    given: List ConstraintSpec,
+    liveFtvs: List String,
+    envFtvs: List String
+): Map String Bool = {
+    let liveSet: Map String Bool = mapNew();
+    forEach(zonkFtvList(ctx.subst, liveFtvs), v -> mapInsert(liveSet, v, true));
+    forEach(zonkFtvList(ctx.subst, envFtvs), v -> mapInsert(liveSet, v, true));
+    forEach(currentEnclosingCaps(ctx), ec ->
+        match capVarKeyOpt(zonkType(ctx.subst, ec)) {
+            Some(v) -> mapInsert(liveSet, v, true),
+            None -> (),
+        }
+    );
+    forEach(collectExternalCapNames(ctx), v -> mapInsert(liveSet, v, true));
+    forEach(given, (gc: ConstraintSpec) ->
+        forEach(collectFtvsInTypeList(zonkTypeList(ctx.subst, gc.typeArgs)), v -> mapInsert(liveSet, v, true))
+    );
+    forEach(ws, (wc: WantedConstraint) ->
+        if (wc.wcConcept == "$builtin.InstCap") {
+            match wc.wcArgs {
+                Cons(capRaw, _) -> match capVarKeyOpt(zonkType(ctx.subst, capRaw)) {
+                    Some(v) -> mapInsert(liveSet, v, true),
+                    None -> (),
+                },
+                Nil -> (),
+            }
+        }
+    );
+    liveSet
+}
+
+def prePruneSatisfiedTargets(
+    ctx: InferCtx,
+    cinfo: ConceptSpecInfo,
+    cand: Type,
+    wantedAdj: Map String (List (Type, Span, List String)),
+    allAdj: Map String (List (Type, Span, List String)),
+    liveSet: Map String Bool,
+    residual: ResidualBag,
+    checkedKeys: Map String Bool
+): Void =
+    forEach(ftvOrdered(cand), fv ->
+        if (mapContains(wantedAdj, fv) && !mapContains(checkedKeys, fv)) {
+            match mapGet(wantedAdj, fv) {
+                Some(targets) ->
+                    if (all(targets, entry -> {
+                        let (tTy, _, _) = entry;
+                        isIndependentlySatisfiedAutoRec(ctx, cinfo, tTy, allAdj, liveSet, residual, mapNew(), 0)
+                    })) {
+                        mapInsert(checkedKeys, fv, true)
+                    },
+                None -> (),
+            }
+        }
+    )
+
+def fieldCanMentionUncheckedWanted(
+    ft: Type,
+    sub: Map String Type,
+    relParams: Map String Bool,
+    wantedAdj: Map String (List (Type, Span, List String)),
+    checkedKeys: Map String Bool
+): Bool = match ft {
+    TyVar(v) ->
+        if (mapContains(sub, v)) mapContains(relParams, v)
+        else mapContains(wantedAdj, v) && !mapContains(checkedKeys, v),
+    TyFresh(slot) -> {
+        let vn = freshSlotName(slot);
+        if (mapContains(sub, vn)) mapContains(relParams, vn)
+        else mapContains(wantedAdj, vn) && !mapContains(checkedKeys, vn)
+    },
+    TyArr(m, ps, r) ->
+        fieldCanMentionUncheckedWanted(m, sub, relParams, wantedAdj, checkedKeys)
+        || any(ps, p -> fieldCanMentionUncheckedWanted(p, sub, relParams, wantedAdj, checkedKeys))
+        || fieldCanMentionUncheckedWanted(r, sub, relParams, wantedAdj, checkedKeys),
+    TyTuple(es) -> any(es, e -> fieldCanMentionUncheckedWanted(e, sub, relParams, wantedAdj, checkedKeys)),
+    TyComp(b, a) ->
+        fieldCanMentionUncheckedWanted(b, sub, relParams, wantedAdj, checkedKeys)
+        || fieldCanMentionUncheckedWanted(a, sub, relParams, wantedAdj, checkedKeys),
+    _ -> false,
+}
+
+def buildRelParamsMap(
+    typeParams: List String,
+    cargs: List Type,
+    wantedAdj: Map String (List (Type, Span, List String)),
+    checkedKeys: Map String Bool
+): Map String Bool = {
+    let rel: Map String Bool = mapNew();
+    forEachZip(typeParams, cargs, (p, a) ->
+        if (hasUncheckedWantedVar(a, wantedAdj, checkedKeys)) mapInsert(rel, p, true)
+    );
+    rel
+}
+
+def adtHasRelevantFieldForArgs(
+    ainfo: AdtInfo,
+    cargs: List Type,
+    wantedAdj: Map String (List (Type, Span, List String)),
+    checkedKeys: Map String Bool
+): Bool = {
+    let sub = buildPairMap(ainfo.typeParams, cargs);
+    let rel = buildRelParamsMap(ainfo.typeParams, cargs, wantedAdj, checkedKeys);
+    any(ainfo.variants, (vi: VariantInfo) ->
+        any(vi.fieldTypes, ft -> fieldCanMentionUncheckedWanted(ft, sub, rel, wantedAdj, checkedKeys))
+    )
+}
+
 def countUncheckedWantedVars(
     ty: Type,
     wantedAdj: Map String (List (Type, Span, List String)),
@@ -2045,6 +2292,104 @@ def popTypeFifo(headCell: Cell (List Type), tailRevCell: Cell (List Type)): Opti
     },
 }
 
+data GivenBfsState {
+    gbsCtx: InferCtx,
+    gbsCinfo: ConceptSpecInfo,
+    gbsRootCand: Type,
+    gbsGiven: List ConstraintSpec,
+    gbsGivenClosure: List ConstraintSpec,
+    gbsWantedAdj: Map String (List (Type, Span, List String)),
+    gbsAllAdj: Map String (List (Type, Span, List String)),
+    gbsResidual: ResidualBag,
+    gbsCheckedKeys: Map String Bool,
+    gbsVisited: Map String Bool,
+    gbsQHead: Cell (List Type),
+    gbsQTailRev: Cell (List Type),
+    gbsRemaining: Cell Int,
+    gbsMaxTermSize: Int,
+    gbsOverflowReason: Cell (Option String),
+    gbsErrRes: Cell (Option String),
+}
+
+def gbsRecordOverflow(st: GivenBfsState, reason: String): Void =
+    match @st.gbsOverflowReason {
+        None -> st.gbsOverflowReason <- Some(reason),
+        Some(_) -> (),
+    }
+
+def gbsDischargeCapKey(st: GivenBfsState, ck: String): Void =
+    if (mapContains(st.gbsWantedAdj, ck) && !mapContains(st.gbsCheckedKeys, ck)) {
+        mapInsert(st.gbsCheckedKeys, ck, true);
+        st.gbsRemaining <- @st.gbsRemaining - 1;
+        match mapGet(st.gbsWantedAdj, ck) {
+            Some(targets) -> match tryForEach(targets, entry -> {
+                let (tTy, tSp, tChain) = entry;
+                let nextChain = listAppend(tChain, [formatConceptObligation(st.gbsCinfo.csiConceptName, [st.gbsRootCand])]);
+                dischargeAutoConcept(st.gbsCtx, st.gbsCinfo, tTy, tSp, -1, st.gbsGiven, st.gbsGivenClosure, st.gbsAllAdj, st.gbsResidual, nextChain, 1)
+            }) {
+                Ok(()) -> (),
+                Err(e) -> st.gbsErrRes <- Some(e),
+            },
+            None -> (),
+        }
+    }
+
+// Immediately resolve direct capability obligations (`TyVar`/`TyFresh`, `TyArr`, `TyTuple`,
+// and transparent builtin containers) without queueing behind sibling ADT expansions, and
+// skip opaque or unused-parameter ADTs (`Pad`, `Phantom`, etc.) before charging any budget.
+def gbsEnqueue(st: GivenBfsState, rawT: Type, unwrapDepth: Int): Void =
+    if (@st.gbsRemaining <= 0 || match @st.gbsErrRes { Some(_) -> true, None -> false }) ()
+    else if (unwrapDepth > 256) {
+        gbsRecordOverflow(st, "direct type unwrapping exceeded depth limit (256)")
+    } else {
+        let zt = zonkType(st.gbsCtx.subst, rawT);
+        if (!hasUncheckedWantedVar(zt, st.gbsWantedAdj, st.gbsCheckedKeys)) ()
+        else match zt {
+            TyVar(_) -> match capVarKeyOpt(zt) {
+                Some(ck) -> gbsDischargeCapKey(st, ck),
+                None -> (),
+            },
+            TyFresh(_) -> match capVarKeyOpt(zt) {
+                Some(ck) -> gbsDischargeCapKey(st, ck),
+                None -> (),
+            },
+            TyArr(m, _, _) ->
+                if (!anyPosConceptInstCanUnify(st.gbsCtx, st.gbsCinfo.csiConceptName, zt)) {
+                    gbsEnqueue(st, m, unwrapDepth + 1)
+                },
+            TyTuple(es) ->
+                if (!anyPosConceptInstCanUnify(st.gbsCtx, st.gbsCinfo.csiConceptName, zt)) {
+                    forEach(es, e -> gbsEnqueue(st, e, unwrapDepth + 1))
+                },
+            TyComp(_, _) ->
+                if (!anyPosConceptInstCanUnify(st.gbsCtx, st.gbsCinfo.csiConceptName, zt)) {
+                    let (ch, cargs) = unrollTyComp(zt, Nil);
+                    match ch {
+                        TyCon(nm) -> match ctxGetAdt(st.gbsCtx, nm) {
+                            Some(ainfo) ->
+                                if (isAutoConceptTransparentToAdt(st.gbsCinfo, ainfo)
+                                    && listLen(cargs) == listLen(ainfo.typeParams)
+                                    && adtHasRelevantFieldForArgs(ainfo, cargs, st.gbsWantedAdj, st.gbsCheckedKeys)) {
+                                    let sz = cell 0;
+                                    if (!countTypeNodesBounded(zt, st.gbsMaxTermSize, sz)) {
+                                        gbsRecordOverflow(st, "single type exceeded node limit (" + intToStr(st.gbsMaxTermSize) + " nodes)")
+                                    } else {
+                                        let k = typeIdentityKey(zt);
+                                        if (!mapContains(st.gbsVisited, k)) {
+                                            mapInsert(st.gbsVisited, k, true);
+                                            st.gbsQTailRev <- Cons(zt, @st.gbsQTailRev)
+                                        }
+                                    }
+                                },
+                            None -> forEach(cargs, a -> gbsEnqueue(st, a, unwrapDepth + 1)),
+                        },
+                        _ -> (),
+                    }
+                },
+            _ -> (),
+        }
+    }
+
 def checkGivenAutoExactBfs(
     ctx: InferCtx,
     cinfo: ConceptSpecInfo,
@@ -2053,152 +2398,122 @@ def checkGivenAutoExactBfs(
     givenClosure: List ConstraintSpec,
     wantedAdj: Map String (List (Type, Span, List String)),
     allAdj: Map String (List (Type, Span, List String)),
+    liveSet: Map String Bool,
     residual: ResidualBag,
     checkedKeys: Map String Bool
 ): Result Void String = {
     let rootCand = desugarTypeAliasesBestEffort(ctx, zonkType(ctx.subst, rootCand0));
-    let remaining = cell (countUncheckedWantedVars(rootCand, wantedAdj, checkedKeys));
-    if (@remaining == 0 || hasUniversalPosConceptInst(ctx, cinfo.csiConceptName)) Ok(())
+    if (hasUniversalPosConceptInst(ctx, cinfo.csiConceptName)) Ok(())
     else {
-        let maxExpansions = 1024;
-        let maxTermSize = 2048;
-        let maxTotalWork = 32768;
-        let visited: Map String Bool = mapNew();
-        let qHead: Cell (List Type) = cell Nil;
-        let qTailRev: Cell (List Type) = cell Nil;
-        let expansions = cell 0;
-        let totalWork = cell 0;
-        let overflowed = cell false;
-        let errRes: Cell (Option String) = cell None;
-        let enqueue = (rawT: Type) -> {
-            let zt = zonkType(ctx.subst, rawT);
-            if (@remaining > 0 && hasUncheckedWantedVar(zt, wantedAdj, checkedKeys)) {
-                let sz = cell 0;
-                if (!countTypeNodesBounded(zt, maxTermSize, sz)) {
-                    overflowed <- true
-                } else {
-                    let k = typeIdentityKey(zt);
-                    if (!mapContains(visited, k)) {
-                        mapInsert(visited, k, true);
-                        qTailRev <- Cons(zt, @qTailRev)
-                    }
-                }
-            }
-        };
-        enqueue(rootCand);
-        while (@remaining > 0 && match @errRes { None -> true, Some(_) -> false }) {
-            match popTypeFifo(qHead, qTailRev) {
-                None -> break,
-                Some(cur) -> {
-                    let sz = cell 0;
-                    let okSz = countTypeNodesBounded(cur, maxTermSize, sz);
-                    if (!okSz) {
-                        overflowed <- true
-                    } else if (@expansions >= maxExpansions || @totalWork + @sz > maxTotalWork) {
-                        overflowed <- true;
-                        break
-                    } else {
-                        expansions <- @expansions + 1;
-                        totalWork <- @totalWork + @sz;
-                        match cur {
-                            TyVar(_) -> match capVarKeyOpt(cur) {
-                                Some(ck) if (mapContains(wantedAdj, ck) && !mapContains(checkedKeys, ck)) -> {
-                                    mapInsert(checkedKeys, ck, true);
-                                    remaining <- @remaining - 1;
-                                    match mapGet(wantedAdj, ck) {
-                                        Some(targets) -> match tryForEach(targets, entry -> {
-                                            let (tTy, tSp, tChain) = entry;
-                                            let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [rootCand])]);
-                                            dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
-                                        }) {
-                                            Ok(()) -> (),
-                                            Err(e) -> errRes <- Some(e),
-                                        },
-                                        None -> (),
-                                    }
+        prePruneSatisfiedTargets(ctx, cinfo, rootCand, wantedAdj, allAdj, liveSet, residual, checkedKeys);
+        let remaining = cell (countUncheckedWantedVars(rootCand, wantedAdj, checkedKeys));
+        if (@remaining == 0) Ok(())
+        else {
+            let maxExpansions = 1024;
+            let maxTermSize = 2048;
+            let maxTotalWork = 32768;
+            let st = GivenBfsState {
+                gbsCtx: ctx,
+                gbsCinfo: cinfo,
+                gbsRootCand: rootCand,
+                gbsGiven: given,
+                gbsGivenClosure: givenClosure,
+                gbsWantedAdj: wantedAdj,
+                gbsAllAdj: allAdj,
+                gbsResidual: residual,
+                gbsCheckedKeys: checkedKeys,
+                gbsVisited: mapNew(),
+                gbsQHead: cell Nil,
+                gbsQTailRev: cell Nil,
+                gbsRemaining: remaining,
+                gbsMaxTermSize: maxTermSize,
+                gbsOverflowReason: cell None,
+                gbsErrRes: cell None,
+            };
+            let expansions = cell 0;
+            let totalWork = cell 0;
+            gbsEnqueue(st, rootCand, 0);
+            while (@st.gbsRemaining > 0 && match @st.gbsErrRes { None -> true, Some(_) -> false }) {
+                match popTypeFifo(st.gbsQHead, st.gbsQTailRev) {
+                    None -> break,
+                    Some(cur) -> {
+                        let sz = cell 0;
+                        let okSz = countTypeNodesBounded(cur, maxTermSize, sz);
+                        if (!okSz) {
+                            gbsRecordOverflow(st, "single type exceeded node limit (" + intToStr(maxTermSize) + " nodes)")
+                        } else if (@expansions >= maxExpansions) {
+                            gbsRecordOverflow(st, "distinct type expansions reached limit (" + intToStr(@expansions) + "/" + intToStr(maxExpansions) + ")");
+                            break
+                        } else if (@totalWork + @sz > maxTotalWork) {
+                            gbsRecordOverflow(st, "cumulative expanded type size exceeded work budget (" + intToStr(@totalWork + @sz) + " > " + intToStr(maxTotalWork) + " nodes)");
+                            break
+                        } else {
+                            expansions <- @expansions + 1;
+                            totalWork <- @totalWork + @sz;
+                            let (ch, cargs) = unrollTyComp(cur, Nil);
+                            match ch {
+                                TyCon(nm) -> match ctxGetAdt(ctx, nm) {
+                                    Some(ainfo) if (isAutoConceptTransparentToAdt(cinfo, ainfo) && listLen(cargs) == listLen(ainfo.typeParams)) -> {
+                                        let sub = buildPairMap(ainfo.typeParams, cargs);
+                                        let relParams = buildRelParamsMap(ainfo.typeParams, cargs, wantedAdj, checkedKeys);
+                                        forEach(ainfo.variants, (vi: VariantInfo) ->
+                                            if (@st.gbsRemaining > 0 && match @st.gbsErrRes { None -> true, Some(_) -> false }) {
+                                                forEach(vi.fieldTypes, ft ->
+                                                    if (@st.gbsRemaining > 0 && match @st.gbsErrRes { None -> true, Some(_) -> false }
+                                                        && fieldCanMentionUncheckedWanted(ft, sub, relParams, wantedAdj, checkedKeys)) {
+                                                        let budget = cell maxTermSize;
+                                                        match applyExplicitSubstBounded(ft, sub, budget) {
+                                                            Some(subFt0) -> {
+                                                                let subFt = desugarTypeAliasesBestEffort(ctx, subFt0);
+                                                                gbsEnqueue(st, subFt, 0)
+                                                            },
+                                                            None -> gbsRecordOverflow(st, "single substituted field exceeded node limit (" + intToStr(maxTermSize) + " nodes)"),
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                        )
+                                    },
+                                    _ -> (),
                                 },
                                 _ -> (),
-                            },
-                            TyFresh(_) -> match capVarKeyOpt(cur) {
-                                Some(ck) if (mapContains(wantedAdj, ck) && !mapContains(checkedKeys, ck)) -> {
-                                    mapInsert(checkedKeys, ck, true);
-                                    remaining <- @remaining - 1;
-                                    match mapGet(wantedAdj, ck) {
-                                        Some(targets) -> match tryForEach(targets, entry -> {
-                                            let (tTy, tSp, tChain) = entry;
-                                            let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [rootCand])]);
-                                            dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
-                                        }) {
-                                            Ok(()) -> (),
-                                            Err(e) -> errRes <- Some(e),
-                                        },
-                                        None -> (),
-                                    }
-                                },
-                                _ -> (),
-                            },
-                            TyArr(m, _, _) ->
-                                if (!anyPosConceptInstCanUnify(ctx, cinfo.csiConceptName, cur)) {
-                                    enqueue(m)
-                                },
-                            TyTuple(es) ->
-                                if (!anyPosConceptInstCanUnify(ctx, cinfo.csiConceptName, cur)) {
-                                    forEach(es, enqueue)
-                                },
-                            TyComp(_, _) ->
-                                if (!anyPosConceptInstCanUnify(ctx, cinfo.csiConceptName, cur)) {
-                                    let (ch, cargs) = unrollTyComp(cur, Nil);
-                                    match ch {
-                                        TyCon(nm) -> match ctxGetAdt(ctx, nm) {
-                                            Some(ainfo) ->
-                                                if (isAutoConceptTransparentToAdt(cinfo, ainfo) && listLen(cargs) == listLen(ainfo.typeParams)) {
-                                                    let sub = buildPairMap(ainfo.typeParams, cargs);
-                                                    forEach(ainfo.variants, (vi: VariantInfo) ->
-                                                        forEach(vi.fieldTypes, ft -> {
-                                                            let budget = cell maxTermSize;
-                                                            match applyExplicitSubstBounded(ft, sub, budget) {
-                                                                Some(subFt0) -> {
-                                                                    let subFt = desugarTypeAliasesBestEffort(ctx, subFt0);
-                                                                    enqueue(subFt)
-                                                                },
-                                                                None -> overflowed <- true,
-                                                            }
-                                                        })
-                                                    )
-                                                },
-                                            None -> forEach(cargs, enqueue),
-                                        },
-                                        _ -> (),
-                                    }
-                                },
-                            _ -> (),
+                            }
                         }
-                    }
-                },
+                    },
+                }
+            };
+            match @st.gbsErrRes {
+                Some(e) -> Err(e),
+                None ->
+                    if (@st.gbsRemaining > 0) match @st.gbsOverflowReason {
+                        Some(reason) -> {
+                            let errSp = firstUncheckedWantedSpan(rootCand, wantedAdj, checkedKeys);
+                            let cname = prettySymbolName(cinfo.csiConceptName);
+                            let pty = prettyType(normalizeDiagTypeVars(rootCand));
+                            let hintMsg =
+                                if (cinfo.csiIsBuiltinAuto) "the given constraint exceeded the structural entailment budget; simplify the type in the constraint"
+                                else "the given constraint exceeded the structural entailment budget; simplify the type in the constraint or add an explicit instance for '" + cname + "'";
+                            Err(typeErrHint(
+                                errSp,
+                                "Auto-concept structural entailment exceeded expansion limit for '" + cname + "' on '" + pty + "' (" + reason + ")",
+                                hintMsg
+                            ))
+                        },
+                        None -> Ok(()),
+                    } else Ok(()),
             }
-        };
-        match @errRes {
-            Some(e) -> Err(e),
-            None ->
-                if (@remaining > 0 && @overflowed) {
-                    let errSp = firstUncheckedWantedSpan(rootCand, wantedAdj, checkedKeys);
-                    let cname = prettySymbolName(cinfo.csiConceptName);
-                    let pty = prettyType(normalizeDiagTypeVars(rootCand));
-                    Err(typeErrHint(
-                        errSp,
-                        "Auto-concept structural entailment exceeded expansion limit for '" + cname + "' on '" + pty + "'",
-                        "the given constraint contains a non-regular or exponentially branching recursive type; simplify the recursive type or add an explicit instance for '" + cname + "'"
-                    ))
-                } else Ok(()),
         }
     }
 }
 
 def checkGivenAutoAgainstWantedCaps(
     ctx: InferCtx,
+    ws: List WantedConstraint,
     given: List ConstraintSpec,
     wantedAdj: Map String (List (Type, Span, List String)),
     allAdj: Map String (List (Type, Span, List String)),
+    liveFtvs: List String,
+    envFtvs: List String,
     residual: ResidualBag
 ): Result Void String =
     if (mapLen(wantedAdj) == 0) Ok(())
@@ -2209,6 +2524,15 @@ def checkGivenAutoAgainstWantedCaps(
             let eqSubOpt = match givenClosure {
                 Cons(_, Cons(_, _)) -> Some(buildGivenFunDepEqSubstFromClosure(ctx, givenClosure)),
                 _ -> None,
+            };
+            let liveSetOpt: Cell (Option (Map String Bool)) = cell None;
+            let getLiveSet = () -> match @liveSetOpt {
+                Some(m) -> m,
+                None -> {
+                    let m = buildLiveCapSetForPurePrune(ctx, ws, givenClosure, liveFtvs, envFtvs);
+                    liveSetOpt <- Some(m);
+                    m
+                },
             };
             tryForEach(givenClosure, (gc: ConstraintSpec) -> match ctxGetConceptSpec(ctx, gc.conceptName) {
                 Some(cinfo) if (cinfo.csiIsAuto) -> match gc.typeArgs {
@@ -2222,9 +2546,10 @@ def checkGivenAutoAgainstWantedCaps(
                         let hasRelEq = !typesEqual(zEq, z0) && any(ftvOrdered(zEq), fv -> mapContains(wantedAdj, fv));
                         if (!hasRel0 && !hasRelEq) Ok(())
                         else {
+                            let liveSet = getLiveSet();
                             let checkedKeys: Map String Bool = mapNew();
-                            if (hasRel0) checkGivenAutoExactBfs(ctx, cinfo, z0, given, givenClosure, wantedAdj, allAdj, residual, checkedKeys)? else ();
-                            if (hasRelEq) checkGivenAutoExactBfs(ctx, cinfo, zEq, given, givenClosure, wantedAdj, allAdj, residual, checkedKeys)
+                            if (hasRel0) checkGivenAutoExactBfs(ctx, cinfo, z0, given, givenClosure, wantedAdj, allAdj, liveSet, residual, checkedKeys)? else ();
+                            if (hasRelEq) checkGivenAutoExactBfs(ctx, cinfo, zEq, given, givenClosure, wantedAdj, allAdj, liveSet, residual, checkedKeys)
                             else Ok(())
                         }
                     },
@@ -2239,6 +2564,8 @@ def dischargeWantedPass(
     ctx: InferCtx,
     ws: List WantedConstraint,
     given: List ConstraintSpec,
+    liveFtvs: List String,
+    envFtvs: List String,
     originLogsOpt: Option (MutArray (Option (Cell (List ConceptQueryDep)))),
     autoOkCache: Map String Bool
 ): Result (List WantedConstraint) String = {
@@ -2256,7 +2583,7 @@ def dischargeWantedPass(
         },
         None -> dischargeConstraint(ctx, wc, given, allAdj, residual, 0),
     })?;
-    checkGivenAutoAgainstWantedCaps(ctx, given, wantedAdj, allAdj, residual)?;
+    checkGivenAutoAgainstWantedCaps(ctx, ws, given, wantedAdj, allAdj, liveFtvs, envFtvs, residual)?;
     Ok(listRev(@residual.rbRev))
 }
 
@@ -2811,6 +3138,8 @@ def dischargeWantedUntilStable(
     ctx: InferCtx,
     ws: List WantedConstraint,
     given: List ConstraintSpec,
+    liveFtvs: List String,
+    envFtvs: List String,
     originLogsOpt: Option (MutArray (Option (Cell (List ConceptQueryDep))))
 ): Result (List WantedConstraint) String = {
     let cur = cell ws;
@@ -2825,7 +3154,7 @@ def dischargeWantedUntilStable(
         let didValNum = validatePendingNumLitsStep(ctx)?;
         let didImpNum = improvePendingNumLitsFromWanted(ctx, prev)?;
         let didValNum2 = if (didImpNum) validatePendingNumLitsStep(ctx)? else false;
-        let next = dischargeWantedPass(ctx, prev, given, originLogsOpt, autoOkCache)?;
+        let next = dischargeWantedPass(ctx, prev, given, liveFtvs, envFtvs, originLogsOpt, autoOkCache)?;
         cur <- next;
         round <- @round + 1;
         keepGoing <- didField || didValNum || didImpNum || didValNum2 || !wantedListsStructEqual(ctx.subst, prev, next) || substLen(ctx.subst) != prevSubLen
@@ -3516,19 +3845,19 @@ def dischargeWantedFixedPointWithLogs(
     allowNumDefault: Bool,
     originLogsOpt: Option (MutArray (Option (Cell (List ConceptQueryDep))))
 ): Result (List WantedConstraint) String = {
-    let r2 = cell (dischargeWantedUntilStable(ctx, wantedList, given, originLogsOpt)?);
+    let r2 = cell (dischargeWantedUntilStable(ctx, wantedList, given, liveFtvs, envFtvs, originLogsOpt)?);
     let stratRound = cell 0;
     let stratLoop = cell true;
     while (@stratLoop && @stratRound < 32) {
         stratRound <- @stratRound + 1;
         let didField = dischargePendingFieldsProgress(ctx)?;
         if (didField) {
-            r2 <- dischargeWantedUntilStable(ctx, @r2, given, originLogsOpt)?
+            r2 <- dischargeWantedUntilStable(ctx, @r2, given, liveFtvs, envFtvs, originLogsOpt)?
         } else {
             let curLive = zonkFtvList(ctx.subst, liveFtvs);
             let didImprove = tryUniqueInstanceImprove(ctx, @r2, given, curLive, originLogsOpt)?;
             if (didImprove) {
-                r2 <- dischargeWantedUntilStable(ctx, @r2, given, originLogsOpt)?
+                r2 <- dischargeWantedUntilStable(ctx, @r2, given, liveFtvs, envFtvs, originLogsOpt)?
             } else {
                 stratLoop <- false
             }
@@ -3540,7 +3869,7 @@ def dischargeWantedFixedPointWithLogs(
     let r3 = finalizeCapsAndLocalAuto(ctx, r2Final, liveAfterStrat, envAfterStrat);
     let liveAfterMode = zonkFtvList(ctx.subst, liveFtvs);
     let defaultedTryFrom = dischargeTryFromIdentityDefaults(ctx, r3, liveAfterMode, allowTryFromDefault)?;
-    let r4 = if (defaultedTryFrom) dischargeWantedUntilStable(ctx, r3, given, originLogsOpt)?
+    let r4 = if (defaultedTryFrom) dischargeWantedUntilStable(ctx, r3, given, liveFtvs, envFtvs, originLogsOpt)?
         else r3;
     let curR = cell r4;
     let didDefNum =
@@ -3549,19 +3878,19 @@ def dischargeWantedFixedPointWithLogs(
             defaultPendingNumLits(ctx, @curR, envAfterTry, allowTryFromDefault)?
         } else false;
     if (didDefNum) {
-        curR <- dischargeWantedUntilStable(ctx, @curR, given, originLogsOpt)?;
+        curR <- dischargeWantedUntilStable(ctx, @curR, given, liveFtvs, envFtvs, originLogsOpt)?;
         let postRound = cell 0;
         let postLoop = cell true;
         while (@postLoop && @postRound < 16) {
             postRound <- @postRound + 1;
             let didFieldAfter = dischargePendingFieldsProgress(ctx)?;
             if (didFieldAfter) {
-                curR <- dischargeWantedUntilStable(ctx, @curR, given, originLogsOpt)?
+                curR <- dischargeWantedUntilStable(ctx, @curR, given, liveFtvs, envFtvs, originLogsOpt)?
             } else {
                 let livePost = zonkFtvList(ctx.subst, liveFtvs);
                 let didUipAfter = tryUniqueInstanceImprove(ctx, @curR, given, livePost, originLogsOpt)?;
                 if (didUipAfter) {
-                    curR <- dischargeWantedUntilStable(ctx, @curR, given, originLogsOpt)?
+                    curR <- dischargeWantedUntilStable(ctx, @curR, given, liveFtvs, envFtvs, originLogsOpt)?
                 } else {
                     postLoop <- false
                 }

@@ -2038,4 +2038,193 @@ for j in 1 4; do
     PASS=$((PASS + 1))
 done
 
-echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4 regressions)"
+# ---------------------------------------------------------------------------
+# 11. Astra Round 5 regressions (irrelevant-field pruning, field-order invariance,
+#     pure-capture pre-pruning, and accurate overflow diagnostics)
+# ---------------------------------------------------------------------------
+
+# 11.1 P1-1: Large irrelevant constant fields and fields referencing only irrelevant params must not overflow
+cat > "$TMP_DIR/r5_p1_1_const_field_ok.sdr" << 'EOF'
+type T0 = Int
+type T1 = (T0, T0)
+type T2 = (T1, T1)
+type T3 = (T2, T2)
+type T4 = (T3, T3)
+type T5 = (T4, T4)
+type T6 = (T5, T5)
+type T7 = (T6, T6)
+type T8 = (T7, T7)
+type T9 = (T8, T8)
+type T10 = (T9, T9)
+pub data Box a { Empty, Hold((T10, Int)) }
+pub def (Send (Box (() ->[c] Int))) => demo(x: Box (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = { let _ = demo(Empty); () }
+EOF
+assert_check_ok "r5_p1_1_const_field_ok" "$TMP_DIR/r5_p1_1_const_field_ok.sdr"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r5_p1_1_const_field_ok$EXE_EXT" "$TMP_DIR/r5_p1_1_const_field_ok.sdr"
+"$TMP_DIR/r5_p1_1_const_field_ok$EXE_EXT"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/r5_p1_1_phantom_and_const_ok.sdr" << 'EOF'
+type T0 = Int
+type T1 = (T0, T0)
+type T2 = (T1, T1)
+type T3 = (T2, T2)
+type T4 = (T3, T3)
+type T5 = (T4, T4)
+type T6 = (T5, T5)
+type T7 = (T6, T6)
+type T8 = (T7, T7)
+type T9 = (T8, T8)
+type T10 = (T9, T9)
+pub data Phantom a { Phantom }
+pub data Box a { Empty, Y(Phantom a), Hold((T10, Int)) }
+pub def (Send (Box (() ->[c] Int))) => demo(x: Box (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = { let _ = demo(Empty); () }
+EOF
+assert_check_ok "r5_p1_1_phantom_and_const_ok" "$TMP_DIR/r5_p1_1_phantom_and_const_ok.sdr"
+
+cat > "$TMP_DIR/r5_p1_1_used_and_const_bad.sdr" << 'EOF'
+type T0 = Int
+type T1 = (T0, T0)
+type T2 = (T1, T1)
+type T3 = (T2, T2)
+type T4 = (T3, T3)
+type T5 = (T4, T4)
+type T6 = (T5, T5)
+type T7 = (T6, T6)
+type T8 = (T7, T7)
+type T9 = (T8, T8)
+type T10 = (T9, T9)
+pub data Box a { Empty, Y(a), Hold((T10, Int)) }
+pub def (Send (Box (() ->[c] Int))) => demo(x: Box (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r5_p1_1_used_and_const_bad" "$TMP_DIR/r5_p1_1_used_and_const_bad.sdr" "No instance of 'Send'"
+
+cat > "$TMP_DIR/r5_p1_1_irrel_param_ok.sdr" << 'EOF'
+type T0 = Int
+type T1 = (T0, T0)
+type T2 = (T1, T1)
+type T3 = (T2, T2)
+type T4 = (T3, T3)
+type T5 = (T4, T4)
+type T6 = (T5, T5)
+type T7 = (T6, T6)
+type T8 = (T7, T7)
+type T9 = (T8, T8)
+pub data Box a b { Empty, Hold((b, b, Int, Int)) }
+pub def (Send (Box (() ->[c] Int) T9)) => demo(x: Box (() ->[c] Int) T9): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = { let _ = demo(Empty); () }
+EOF
+assert_check_ok "r5_p1_1_irrel_param_ok" "$TMP_DIR/r5_p1_1_irrel_param_ok.sdr"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r5_p1_1_irrel_param_ok$EXE_EXT" "$TMP_DIR/r5_p1_1_irrel_param_ok.sdr"
+"$TMP_DIR/r5_p1_1_irrel_param_ok$EXE_EXT"
+PASS=$((PASS + 1))
+
+# 11.2 P1-2: Field-order invariance on finite non-recursive ADTs (31 & 32 variants × both orders × pure & Cell)
+python3 - "$TMP_DIR" << 'PY'
+import sys
+from pathlib import Path
+d = Path(sys.argv[1])
+ts = "type T0 = Int\n" + "".join(f"type T{i} = (T{i-1}, T{i-1})\n" for i in range(1, 10))
+for n in (31, 32):
+    fields = []
+    for i in range(n):
+        bits = ["Bool" if (i >> j) & 1 else "Int" for j in range(5)]
+        fields.append(f"P{i}(Pad a (T9, " + ", ".join(bits) + "))")
+    defs = ts + "data Pad a b { Tag }\ndata Noise a { " + ", ".join(fields) + " }\n"
+    for j, fs in enumerate(("noise: Noise a, hit: a", "hit: a, noise: Noise a")):
+        (d / f"r5_p1_2_order{n}_{j}_pure.sdr").write_text(
+            defs + f"data Outer a {{ {fs} }}\n"
+            "pub def (Send (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {\n"
+            "    let k = 42;\n    () -> k\n}\n"
+            "def main(): Void = { let _ = demo(Outer { noise: P0(Tag), hit: () -> 1 }); () }\n"
+        )
+        (d / f"r5_p1_2_order{n}_{j}_cell.sdr").write_text(
+            defs + f"data Outer a {{ {fs} }}\n"
+            "pub def (Send (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {\n"
+            "    let k = cell 0;\n    () -> @k\n}\n"
+            "def main(): Void = ()\n"
+        )
+# Also test Pad1 holding field `b` (1-field ADT not using `a`) with 32 variants
+fields32 = []
+for i in range(32):
+    bits = ["Bool" if (i >> j) & 1 else "Int" for j in range(5)]
+    fields32.append(f"P{i}(Pad1 a (T9, " + ", ".join(bits) + "))")
+defs_pad1 = ts + "data Pad1 a b { Tag1(b) }\ndata Noise a { " + ", ".join(fields32) + " }\n"
+for j, fs in enumerate(("noise: Noise a, hit: a", "hit: a, noise: Noise a")):
+    (d / f"r5_p1_2_pad1_32_{j}_cell.sdr").write_text(
+        defs_pad1 + f"data Outer a {{ {fs} }}\n"
+        "pub def (Send (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {\n"
+        "    let k = cell 0;\n    () -> @k\n}\n"
+        "def main(): Void = ()\n"
+    )
+PY
+for n in 31 32; do
+    for j in 0 1; do
+        assert_check_ok "r5_p1_2_order${n}_${j}_pure" "$TMP_DIR/r5_p1_2_order${n}_${j}_pure.sdr"
+        assert_check_err "r5_p1_2_order${n}_${j}_cell" "$TMP_DIR/r5_p1_2_order${n}_${j}_cell.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'"
+    done
+done
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r5_p1_2_order32_0_pure$EXE_EXT" "$TMP_DIR/r5_p1_2_order32_0_pure.sdr"
+"$TMP_DIR/r5_p1_2_order32_0_pure$EXE_EXT"
+PASS=$((PASS + 1))
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r5_p1_2_order32_1_pure$EXE_EXT" "$TMP_DIR/r5_p1_2_order32_1_pure.sdr"
+"$TMP_DIR/r5_p1_2_order32_1_pure$EXE_EXT"
+PASS=$((PASS + 1))
+assert_check_err "r5_p1_2_pad1_32_0_cell" "$TMP_DIR/r5_p1_2_pad1_32_0_cell.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'"
+assert_check_err "r5_p1_2_pad1_32_1_cell" "$TMP_DIR/r5_p1_2_pad1_32_1_cell.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'"
+
+# Pure-capture pre-pruning on non-regular Grow with Via(h List Int) and pure Int capture
+cat > "$TMP_DIR/r5_pure_capture_grow_ok.sdr" << 'EOF'
+pub data Apply f a { item: f a }
+pub data Lift h f a { val: h f a }
+pub data Grow h a { Stop, Next(Grow (Lift h) a), Via(h List Int) }
+pub def (Send (Grow Apply (() ->[c] Int))) => ok(x: Grow Apply (() ->[c] Int)): () ->[c] Int = {
+    let k = 42;
+    () -> k
+}
+def main(): Void = ()
+EOF
+assert_check_ok "r5_pure_capture_grow_ok" "$TMP_DIR/r5_pure_capture_grow_ok.sdr"
+
+# 11.3 P2-1: Overflow diagnostic reports exact budget item/counts and omits illegal positive-instance hint for builtin Send
+python3 - "$SIDRA_BIN" "$TMP_DIR/r4_p1_4_grow_lift_h_overflow.sdr" "$TMP_DIR/r4_p1_4_grow_lift_f_nl_overflow.sdr" << 'PY'
+import subprocess, sys
+bin_path, send_f, pod_f = sys.argv[1], sys.argv[2], sys.argv[3]
+r_send = subprocess.run([bin_path, "check", "--no-project", "--no-cache", send_f], capture_output=True, text=True)
+out_send = r_send.stdout + r_send.stderr
+if r_send.returncode == 0 or "exceeded expansion limit" not in out_send:
+    print(f"FAIL [r5_p2_1_send_diag]: expected overflow diagnostic:\n{out_send}", file=sys.stderr)
+    sys.exit(1)
+if "work budget" not in out_send and "reached limit" not in out_send and "node limit" not in out_send:
+    print(f"FAIL [r5_p2_1_send_reason]: expected specific budget item & count:\n{out_send}", file=sys.stderr)
+    sys.exit(1)
+if "add an explicit instance" in out_send:
+    print(f"FAIL [r5_p2_1_send_hint]: builtin Send must not suggest adding an explicit instance:\n{out_send}", file=sys.stderr)
+    sys.exit(1)
+if "non-regular or exponentially branching recursive type" in out_send:
+    print(f"FAIL [r5_p2_1_send_blame]: must not unconditionally blame recursion:\n{out_send}", file=sys.stderr)
+    sys.exit(1)
+r_pod = subprocess.run([bin_path, "check", "--no-project", "--no-cache", pod_f], capture_output=True, text=True)
+out_pod = r_pod.stdout + r_pod.stderr
+if r_pod.returncode == 0 or "add an explicit instance for 'Pod'" not in out_pod:
+    print(f"FAIL [r5_p2_1_pod_hint]: user auto concept Pod should allow explicit instance hint:\n{out_pod}", file=sys.stderr)
+    sys.exit(1)
+PY
+PASS=$((PASS + 1))
+
+echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4/R5 regressions)"
