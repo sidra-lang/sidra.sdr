@@ -2904,7 +2904,7 @@ PYEOF
 
 # 20d. P2-1: Direct unit test of `freshSlotOwnedBefore` & `importTrialType`
 cat > "$TMP_DIR/r14_p2_1_slots.sdr" << 'EOF'
-use ast.{Span, Type, TyFresh, TyTuple, TyArr, TyCon, typesEqual}
+use ast.{Span, Type, TyVoid, TyFresh, TyTuple, TyArr, TyCon, typesEqual}
 use infer.unify.{initInferCtx, freshVar, freshModeVar, freshSlotOwnedBefore, importTrialType, unifyTypes, zonkType}
 use std.result.{Ok, Err}
 
@@ -2930,14 +2930,14 @@ def main(): Void = {
     if (freshSlotOwnedBefore(privModeSlot, baseUnique)) panic("privMode n=12 must not be owned");
     let trialTy = TyTuple([
         outerTy,
-        TyArr(outerMode, [TyFresh(privTySlot)], TyFresh(privTySlot)),
-        TyArr(TyFresh(privModeSlot), [outerTy], TyFresh(privModeSlot))
+        TyArr(outerMode, TyVoid, [TyFresh(privTySlot)], TyFresh(privTySlot)),
+        TyArr(TyFresh(privModeSlot), TyVoid, [outerTy], TyFresh(privModeSlot))
     ]);
     let imp1 = importTrialType(ctx, baseUnique, trialTy);
     let imp2 = importTrialType(ctx, baseUnique, trialTy);
     match (imp1, imp2) {
-        (TyTuple(Cons(o1, Cons(TyArr(om1, Cons(p1a, Nil), p1b), Cons(TyArr(pm1a, Cons(o1b, Nil), pm1b), Nil)))),
-         TyTuple(Cons(o2, Cons(TyArr(om2, Cons(p2a, Nil), p2b), Cons(TyArr(pm2a, Cons(o2b, Nil), pm2b), Nil))))) -> {
+        (TyTuple(Cons(o1, Cons(TyArr(om1, _, Cons(p1a, Nil), p1b), Cons(TyArr(pm1a, _, Cons(o1b, Nil), pm1b), Nil)))),
+         TyTuple(Cons(o2, Cons(TyArr(om2, _, Cons(p2a, Nil), p2b), Cons(TyArr(pm2a, _, Cons(o2b, Nil), pm2b), Nil))))) -> {
             if (!typesEqual(o1, outerTy) || !typesEqual(o1b, outerTy) || !typesEqual(o2, outerTy)) panic("outerTy remapped");
             if (!typesEqual(om1, outerMode) || !typesEqual(om2, outerMode)) panic("outerMode remapped");
             if (!typesEqual(p1a, p1b)) panic("repeated privTy diverged");
