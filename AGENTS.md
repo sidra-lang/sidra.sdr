@@ -14,6 +14,23 @@ Because Sidra is a custom language not present in LLM pretraining corpora, **kee
    - Push your branch (`git push -u origin <branch>`), open a PR with `gh pr create`, and enable auto-merge (`gh pr merge --squash --auto --delete-branch`) or merge only after all required checks succeed.
    - Never bypass branch protection or push directly to `main`.
 
+## PR Review Anti-Patching Discipline & Pre-Review Invariant Checklist
+
+1. **Scope Fence**:
+   - Lock a one-sentence **In-Scope** / **Out-of-Scope** contract for every PR.
+   - During review, separate PR-introduced regressions or core defects (**P1 blocking**) from pre-existing `main` baseline issues or extension boundaries (**follow-up, non-blocking**).
+2. **No Duplicate Logic & Patch Ceiling (Round 2 Circuit Breaker)**:
+   - Never hand-roll a parallel second implementation in another layer when fixing review findings (e.g., duplicating Core layout/size computation or writing a parallel pre-elimination recursor in the frontend/inference layer); always reuse the single source of truth.
+   - If a single review fix requires adding **>150 lines of new mechanism**, introducing a lossy abstraction layer, or modifying modules outside the PR's declared scope, **stop and report the architectural fork** instead of forcing a commit.
+   - If a PR is still not approved after **Round 2** review, pause to re-evaluate the abstraction or split the PR; never enter a mechanical Round 3+ patching loop.
+3. **Pre-Round-1 Compiler Invariant Checklist**:
+   - Before requesting Round 1 review on any PR touching the type system, concepts, evaluation/monomorphization, layout, incremental cache, or `verify`, add paired regression tests covering:
+     1. **Declaration / field / instance order independence** (swapping two fields or two instance declarations yields identical results).
+     2. **DAG sharing & non-regular recursion complexity** (deep diamond DAGs remain linear; non-regular recursion enforces a unified budget guard *before* expansion).
+     3. **Explicit negative instances & user-defined shadowing** (e.g., `!Pod Void`, user-defined types/functions shadowing existing names).
+     4. **Concurrency & incremental cache consistency** (`SIDRA_JOBS=1` vs. `SIDRA_JOBS=4` and cross-module `.sdri` cache hits match).
+     5. **Cross-mode semantic consistency** (`check`, `-e`, and `verify` agree with Core semantics as the single source of truth).
+
 ## Mandatory Sync Rules When Changing Language Features
 
 Whenever you modify any language-facing surface:

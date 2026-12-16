@@ -4885,4 +4885,312 @@ for jobs in 1 4; do
     PASS=$((PASS + 1))
 done
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15 & R16 regressions)"
+# ----------------------------------------------------------------------------
+# Step 2: Compiler de-hardcoding & stdlib explicit negative auto instances
+# ----------------------------------------------------------------------------
+
+# 1. Explicit negative instances on opaque stdlib types diagnose the public type (not private Cell/MutArray/ForeignPtr/ScopedPtr)
+cat > "$TMP_DIR/s2_vec_send_bad.sdr" << 'EOF'
+use std.conc.spawn
+use std.vec.{Vec, vecNew, vecLen}
+def main(): Void = {
+    let v: Vec Int = vecNew();
+    let _ = spawn(() -> vecLen(v));
+    ()
+}
+EOF
+assert_check_err "s2_vec_send_bad" "$TMP_DIR/s2_vec_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'std.vec.Vec Int'"
+
+cat > "$TMP_DIR/s2_map_send_bad.sdr" << 'EOF'
+use std.conc.spawn
+use std.map.{Map, mapNew, mapLen}
+def main(): Void = {
+    let m: Map String Int = mapNew();
+    let _ = spawn(() -> mapLen(m));
+    ()
+}
+EOF
+assert_check_err "s2_map_send_bad" "$TMP_DIR/s2_map_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'std.map.Map String Int'"
+
+cat > "$TMP_DIR/s2_interner_send_bad.sdr" << 'EOF'
+use std.conc.spawn
+use std.map.{internerNew, internerCount}
+def main(): Void = {
+    let p = internerNew();
+    let _ = spawn(() -> internerCount(p));
+    ()
+}
+EOF
+assert_check_err "s2_interner_send_bad" "$TMP_DIR/s2_interner_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'std.map.Interner'"
+
+cat > "$TMP_DIR/s2_bytes_send_bad.sdr" << 'EOF'
+use std.conc.spawn
+use std.bytes.{bytesNew, bytesLen}
+def main(): Void = {
+    let b = bytesNew();
+    let _ = spawn(() -> bytesLen(b));
+    ()
+}
+EOF
+assert_check_err "s2_bytes_send_bad" "$TMP_DIR/s2_bytes_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'std.bytes.Bytes'"
+
+cat > "$TMP_DIR/s2_sha256_send_bad.sdr" << 'EOF'
+use std.conc.spawn
+use std.sha256.{sha256New, sha256FinishHex}
+def main(): Void = {
+    let h = sha256New();
+    let _ = spawn(() -> sha256FinishHex(h));
+    ()
+}
+EOF
+assert_check_err "s2_sha256_send_bad" "$TMP_DIR/s2_sha256_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'std.sha256.Sha256'"
+
+cat > "$TMP_DIR/s2_pollevents_send_bad.sdr" << 'EOF'
+use std.conc.spawn
+use sys.poll.{pollEventsNew, pollEventsCap}
+def main(): Void = {
+    let evs = pollEventsNew(8);
+    let _ = spawn(() -> pollEventsCap(evs));
+    ()
+}
+EOF
+assert_check_err "s2_pollevents_send_bad" "$TMP_DIR/s2_pollevents_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'sys.poll.PollEvents'"
+
+cat > "$TMP_DIR/s2_mmap_noscoped_bad.sdr" << 'EOF'
+use sys.fs.withMmap
+def main(): Void = {
+    let _ = withMmap("x", m -> m);
+    ()
+}
+EOF
+assert_check_err "s2_mmap_noscoped_bad" "$TMP_DIR/s2_mmap_noscoped_bad.sdr" "violates 'NoScoped'"
+OUT_MMAP=$("$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/s2_mmap_noscoped_bad.sdr" 2>&1 || true)
+if ! printf '%s' "$OUT_MMAP" | grep -q "'sys.fs.Mmap'"; then
+    echo "FAIL [s2_mmap_noscoped_bad_name]: expected Mmap in diagnostic, got: $OUT_MMAP" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# 2. `instance !Send (Vec a)` does NOT weaken `NoScoped` element checks on `Vec ScopedPtr`
+cat > "$TMP_DIR/s2_vec_scoped_bad.sdr" << 'EOF'
+use std.vec.{Vec, vecNew, vecPush}
+use sys.ffi.withStack
+def main(): Void = {
+    let _ = withStack(16, sp -> {
+        let v: Vec ScopedPtr = vecNew();
+        vecPush(v, sp);
+        0
+    });
+    ()
+}
+EOF
+assert_check_err "s2_vec_scoped_bad" "$TMP_DIR/s2_vec_scoped_bad.sdr" "violates 'NoScoped'"
+
+# 3. `sidra doc` surfaces explicit negative instances on opaque stdlib modules
+for pair in "std.vec:instance !Send (Vec a)" "std.map:instance !Send (Map k v)" "std.map:instance !Send Interner" "std.bytes:instance !Send Bytes" "std.sha256:instance !Send Sha256" "sys.poll:instance !Send PollEvents" "sys.fs:instance !NoScoped Mmap"; do
+    mod="${pair%%:*}"
+    want="${pair#*:}"
+    DOC_OUT=$("$SIDRA_BIN" doc "$mod" 2>&1)
+    if ! printf '%s' "$DOC_OUT" | grep -qF "$want"; then
+        echo "FAIL [s2_doc_${mod}]: expected '$want' in sidra doc $mod, got: $DOC_OUT" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+# 4. `actorSpawn` (and underlying `__concActorSpawn`) enforces `NoScoped s`
+cat > "$TMP_DIR/s2_actor_scoped_bad.sdr" << 'EOF'
+use std.conc.actorSpawn
+data LocalToken { id: Int }
+instance !NoScoped LocalToken
+def main(): Void = {
+    let _ = actorSpawn(() -> LocalToken { id: 1 });
+    ()
+}
+EOF
+assert_check_err "s2_actor_scoped_bad" "$TMP_DIR/s2_actor_scoped_bad.sdr" "violates 'NoScoped'"
+
+# 5. Mono polymorphic seeding handles user `auto concept` + `instance !MyAuto Int` cleanly
+cat > "$TMP_DIR/s2_mono_seed_auto.sdr" << 'EOF'
+auto concept NonInt a {}
+instance !NonInt Int
+concept Tag a {
+    def tag(x: a): Int
+}
+instance Tag String {
+    def tag(s) = strLen(s)
+}
+pub def (Tag a, NonInt b) => unusedPoly(x: a, y: b): Int = tag(x)
+def main(): Void = printLn("seed-ok")
+EOF
+assert_check_ok "s2_mono_seed_auto" "$TMP_DIR/s2_mono_seed_auto.sdr"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/s2_mono_seed_auto$EXE_EXT" "$TMP_DIR/s2_mono_seed_auto.sdr"
+assert_eq "s2_mono_seed_auto_native" "seed-ok" "$("$TMP_DIR/s2_mono_seed_auto$EXE_EXT")"
+
+# 6. Loader: positive user `auto concept` instance works cleanly in `--freestanding` without pulling `std.generic`
+cat > "$TMP_DIR/s2_fs_auto_inst.sdr" << 'EOF'
+auto concept PodMark a {}
+data Pair { a: Int, b: Int }
+instance PodMark Pair
+def (PodMark a) => idPod(x: a): a = x
+pub extern "fs_test" def fsTest(x: Int): Int = idPod(Pair { a: x, b: 1 }).a
+EOF
+if ! "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/s2_fs_auto_inst.sdr" >/dev/null 2>&1; then
+    echo "FAIL [s2_fs_auto_inst]: expected --freestanding positive auto concept instance to pass" >&2
+    "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/s2_fs_auto_inst.sdr" >&2 || true
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# 7. REPL accepts bare `auto concept` declarations and `:info` prints `auto concept`
+REPL_OUT=$(printf 'auto concept PureVal a {}\n:info PureVal\n:quit\n' | "$SIDRA_BIN" repl --no-project 2>&1 || true)
+if ! printf '%s' "$REPL_OUT" | grep -q "auto concept PureVal a"; then
+    echo "FAIL [s2_repl_auto_concept]: expected 'auto concept PureVal a' in REPL :info, got: $REPL_OUT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# ----------------------------------------------------------------------------
+# Step 2 Astra R1 regressions: resolved `loader.sdr` std.generic auto-loading
+# ----------------------------------------------------------------------------
+
+# P1-2: Auxiliary module's private/public `auto concept Eq` / `Ord` MUST NOT suppress std.generic for entry's prelude Eq/Ord deriving
+P12_DIR="$TMP_DIR/p12_eq_shadow"
+mkdir -p "$P12_DIR"
+cat > "$P12_DIR/aux.sdr" << 'EOF'
+auto concept Eq a {}
+pub def zero(): Int = 0
+EOF
+cat > "$P12_DIR/main.sdr" << 'EOF'
+use aux.zero
+data Pair { a: Int }
+instance Eq Pair
+def main(): Void = {
+    let p1 = Pair { a: zero() + 7 };
+    let p2 = Pair { a: 7 };
+    printLn(if (p1 == p2) "eq-ok" else "eq-bad")
+}
+EOF
+for jobs in 1 4; do
+    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --src-root "$P12_DIR" "$P12_DIR/main.sdr" >/dev/null 2>&1; then
+        echo "FAIL [p12_priv_eq j=$jobs]: expected Eq deriving to load std.generic despite aux private auto concept Eq" >&2
+        SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --src-root "$P12_DIR" "$P12_DIR/main.sdr" >&2 || true
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+"$SIDRA_BIN" --no-project --no-cache --src-root "$P12_DIR" --runtime "$SIDRA_RUNTIME" -o "$P12_DIR/main$EXE_EXT" "$P12_DIR/main.sdr"
+assert_eq "p12_priv_eq_native" "eq-ok" "$("$P12_DIR/main$EXE_EXT")"
+
+# P1-2 variants: pub auto concept Eq, Ord deriving, inline `: Eq`, and --freestanding
+cat > "$P12_DIR/aux_pub.sdr" << 'EOF'
+pub auto concept Eq a {}
+pub auto concept Ord a {}
+pub def zero(): Int = 0
+EOF
+cat > "$P12_DIR/main_pub.sdr" << 'EOF'
+use aux_pub.zero
+data Pair : Eq, Ord { a: Int }
+def main(): Void = {
+    let p1 = Pair { a: zero() + 3 };
+    let p2 = Pair { a: 5 };
+    printLn(if (p1 == p1 && compare(p1, p2) < 0) "pub-ord-ok" else "bad")
+}
+EOF
+if ! "$SIDRA_BIN" check --no-project --no-cache --src-root "$P12_DIR" "$P12_DIR/main_pub.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p12_pub_eq_ord_inline]: expected inline Eq/Ord deriving to pass" >&2
+    "$SIDRA_BIN" check --no-project --no-cache --src-root "$P12_DIR" "$P12_DIR/main_pub.sdr" >&2 || true
+    exit 1
+fi
+PASS=$((PASS + 1))
+"$SIDRA_BIN" --no-project --no-cache --src-root "$P12_DIR" --runtime "$SIDRA_RUNTIME" -o "$P12_DIR/main_pub$EXE_EXT" "$P12_DIR/main_pub.sdr"
+assert_eq "p12_pub_eq_ord_native" "pub-ord-ok" "$("$P12_DIR/main_pub$EXE_EXT")"
+
+cat > "$P12_DIR/main_fs.sdr" << 'EOF'
+use aux.zero
+data Pair { a: Int }
+instance Eq Pair
+pub extern "p12_fs_eq" def p12FsEq(x: Int): Int =
+    if (Pair { a: x } == Pair { a: zero() }) 1 else 0
+EOF
+if ! "$SIDRA_BIN" check --no-project --no-cache --freestanding --src-root "$P12_DIR" "$P12_DIR/main_fs.sdr" >/dev/null 2>&1; then
+    echo "FAIL [p12_freestanding_eq]: expected --freestanding Eq deriving to pass" >&2
+    "$SIDRA_BIN" check --no-project --no-cache --freestanding --src-root "$P12_DIR" "$P12_DIR/main_fs.sdr" >&2 || true
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# P2-1: Auto concept positive instances (direct, renamed alias, re-exported, or alongside unrelated same-name ordinary concept)
+# MUST NOT unnecessarily load `std.generic`
+P21_DIR="$TMP_DIR/p21_no_generic"
+mkdir -p "$P21_DIR"
+cat > "$P21_DIR/kinds.sdr" << 'EOF'
+pub auto concept Mark a {}
+EOF
+cat > "$P21_DIR/reexp.sdr" << 'EOF'
+pub use kinds.{Mark as Pod}
+EOF
+cat > "$P21_DIR/other.sdr" << 'EOF'
+pub concept Mark a {
+    def markVal(x: a): Int
+}
+pub def helper(): Int = 1
+EOF
+
+for case_name in direct alias reexp collision; do
+    case "$case_name" in
+        direct)
+            cat > "$P21_DIR/m_${case_name}.sdr" << 'EOF'
+use kinds.Mark
+data Pair { a: Int }
+instance Mark Pair
+def main(): Void = ()
+EOF
+            ;;
+        alias)
+            cat > "$P21_DIR/m_${case_name}.sdr" << 'EOF'
+use kinds.{Mark as P}
+data Pair { a: Int }
+instance P Pair
+def main(): Void = ()
+EOF
+            ;;
+        reexp)
+            cat > "$P21_DIR/m_${case_name}.sdr" << 'EOF'
+use reexp.Pod
+data Pair { a: Int }
+instance Pod Pair
+def main(): Void = ()
+EOF
+            ;;
+        collision)
+            cat > "$P21_DIR/m_${case_name}.sdr" << 'EOF'
+use kinds.Mark
+use other.helper
+data Pair { a: Int }
+instance Mark Pair
+def main(): Void = { let _ = helper(); () }
+EOF
+            ;;
+    esac
+    TRACE_OUT=$(SIDRA_TRACE_LOADER_REWRITE_COUNT=1 "$SIDRA_BIN" check --no-project --no-cache --src-root "$P21_DIR" "$P21_DIR/m_${case_name}.sdr" 2>&1)
+    if ! printf '%s' "$TRACE_OUT" | grep -q "^OK:"; then
+        echo "FAIL [p21_${case_name}_ok]: expected check OK, got: $TRACE_OUT" >&2
+        exit 1
+    fi
+    if printf '%s' "$TRACE_OUT" | grep -q "\[loader\] mod=std\.generic"; then
+        echo "FAIL [p21_${case_name}_no_generic]: unexpected std.generic load for auto concept instance: $TRACE_OUT" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+# Sanity check: P1-2 Eq deriving DOES load std.generic
+TRACE_EQ=$(SIDRA_TRACE_LOADER_REWRITE_COUNT=1 "$SIDRA_BIN" check --no-project --no-cache --src-root "$P12_DIR" "$P12_DIR/main.sdr" 2>&1)
+if ! printf '%s' "$TRACE_EQ" | grep -q "\[loader\] mod=std\.generic"; then
+    echo "FAIL [p12_trace_generic]: expected std.generic to load for Eq deriving, got: $TRACE_EQ" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1-R16, Step 2 & loader regressions)"
