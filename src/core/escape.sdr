@@ -2340,13 +2340,13 @@ pub def uniquifyCollidingCellBinders(
     )
 }
 
-pub def runEscapeAnalysis(
+pub def runEscapeAnalysisWithTables(
     fns: Map String FunDef,
     fnNames: List String,
     externs: Map String ExternDef,
     adtReg: Map String AdtInfo,
     adtNames: Vec String
-): EscapeInfo = {
+): (EscapeInfo, Map String EscapeTable) = {
     let recAdts = computeRecursiveAdts(adtReg, adtNames);
     let inlineCycleAdts = computeInlineCycleAdts(adtReg, adtNames);
     let allowCellOps =
@@ -2429,7 +2429,7 @@ pub def runEscapeAnalysis(
         )
     };
 
-    EscapeInfo {
+    let escInfo = EscapeInfo {
         escRecAdts: recAdts,
         escInlineCycleAdts: inlineCycleAdts,
         escFnStackVars: fnStackVars,
@@ -2438,7 +2438,138 @@ pub def runEscapeAnalysis(
         escContainerPlans: mapNew(),
         escRegionScopes: mapNew(),
         escRegionCallees: mapNew(),
-    }
+    };
+    (escInfo, paramEscapes)
+}
+
+pub def runEscapeAnalysis(
+    fns: Map String FunDef,
+    fnNames: List String,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo,
+    adtNames: Vec String
+): EscapeInfo = {
+    let (escInfo, _) = runEscapeAnalysisWithTables(fns, fnNames, externs, adtReg, adtNames);
+    escInfo
+}
+
+def termMakesAnyClosureInSet(tm: TaggedTerm, targetSet: Map String Bool): Bool = match tm.tnode {
+    TmMakeCls(_, cls, body) -> mapContains(targetSet, cls.clsEntry) || termMakesAnyClosureInSet(body, targetSet),
+    _ -> anyChild(tm, c -> termMakesAnyClosureInSet(c, targetSet)),
+}
+
+// Incrementally update `EscapeInfo` after `tryLowerTailRecFn` transforms a small subset of
+// functions into `while` loops, avoiding a redundant second full-program escape pass.
+pub def updateEscapeAnalysisForChangedFns(
+    prevEsc: EscapeInfo,
+    paramEscapes: Map String EscapeTable,
+    fns: Map String FunDef,
+    fnNames: List String,
+    changedNames: List String,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo
+): EscapeInfo = {
+    let recAdts = prevEsc.escRecAdts;
+    let allowCellOps =
+        !isShadowedBuiltin("cellNew", fns, externs)
+        && !isShadowedBuiltin("cellGet", fns, externs)
+        && !isShadowedBuiltin("cellSet", fns, externs);
+    let allowWithForeign = !isShadowedBuiltin("withForeignPtr", fns, externs);
+    let allowWithAlloca = !isShadowedBuiltin("withAlloca", fns, externs);
+    let hints = buildEscapeAdtHints(adtReg, fns, externs);
+
+    let phase2Dirty: Map String Bool = mapNew();
+    let changedClsSet: Map String Bool = mapNew();
+    let paramChangedSeedsRev: Cell (List String) = cell Nil;
+    forEach(changedNames, nm -> {
+        mapInsert(phase2Dirty, nm, true);
+        match (mapGet(fns, nm), mapGet(paramEscapes, nm)) {
+            (Some(fd), Some(prevTbl)) -> {
+                match fd.fnFvs {
+                    Cons(_, _) -> mapInsert(changedClsSet, nm, true),
+                    Nil -> (),
+                };
+                let nextTbl = analyzeFunctionParamEscapes(fd, paramEscapes, recAdts, hints);
+                if (mergeEscapeTable(prevTbl, nextTbl)) {
+                    paramChangedSeedsRev <- Cons(nm, @paramChangedSeedsRev)
+                }
+            },
+            _ -> (),
+        }
+    });
+    if (mapLen(changedClsSet) > 0) {
+        forEach(fnNames, fnm ->
+            if (!mapContains(phase2Dirty, fnm)) {
+                forEach(mapGet(fns, fnm), (fd: FunDef) ->
+                    if (termMakesAnyClosureInSet(fd.fnBody, changedClsSet)) {
+                        mapInsert(phase2Dirty, fnm, true)
+                    }
+                )
+            }
+        )
+    };
+    match @paramChangedSeedsRev {
+        Nil -> (),
+        seeds -> {
+            let work = ParamEscapeWork { ewPending: vecNew(), ewQueued: mapNew(), ewCallers: mapNew() };
+            forEach(fnNames, name ->
+                forEach(mapGet(fns, name), (fd: FunDef) ->
+                    indexParamCallers(work, name, coComputeDirectCallees(fd.fnBody), fns)
+                )
+            );
+            forEach(seeds, s ->
+                forEach(mapGet(work.ewCallers, s), callers ->
+                    forEach(callers, caller -> {
+                        mapInsert(phase2Dirty, caller, true);
+                        enqueueParamWork(work, caller)
+                    })
+                )
+            );
+            let cursor = cell 0;
+            while (@cursor < vecLen(work.ewPending)) {
+                let index = @cursor;
+                let name = vecGetOr(work.ewPending, index, "");
+                cursor <- index + 1;
+                let _ = mapRemove(work.ewQueued, name);
+                match (mapGet(fns, name), mapGet(paramEscapes, name)) {
+                    (Some(fd), Some(previous)) -> {
+                        let next = analyzeFunctionParamEscapes(fd, paramEscapes, recAdts, hints);
+                        if (mergeEscapeTable(previous, next)) {
+                            forEach(mapGet(work.ewCallers, name), callers ->
+                                forEach(callers, caller -> {
+                                    mapInsert(phase2Dirty, caller, true);
+                                    enqueueParamWork(work, caller)
+                                })
+                            )
+                        }
+                    },
+                    _ -> (),
+                }
+            }
+        },
+    };
+    forEach(vecToList(mapKeys(phase2Dirty)), fnm ->
+        forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+            let r = analyzeOneFnEscape(0, fnm, fd, fns, externs, recAdts, paramEscapes, allowCellOps, allowWithForeign, allowWithAlloca);
+            let stackSet: Map String Bool = mapNew();
+            forEach(r.pefStackVars, aid -> mapInsert(stackSet, aid, true));
+            mapInsert(prevEsc.escFnStackVars, fnm, stackSet);
+            if (r.pefHasStack) mapInsert(prevEsc.escFnHasStack, fnm, true)
+            else { let _ = mapRemove(prevEsc.escFnHasStack, fnm); () };
+            match r.pefScopedPlans {
+                Some(pairs) -> {
+                    let pm: Map String ScopedAllocPlan = mapNew();
+                    forEach(pairs, pair -> {
+                        let (k, p) = pair;
+                        mapInsert(pm, k, p)
+                    });
+                    mapInsert(prevEsc.escFnScopedAllocs, fnm, pm)
+                },
+                None -> { let _ = mapRemove(prevEsc.escFnScopedAllocs, fnm); () },
+            }
+        })
+    );
+    prevEsc
 }
 
 // ============================================================================

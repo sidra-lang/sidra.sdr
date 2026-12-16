@@ -36732,7 +36732,355 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step1.sh
 PASS=$((PASS + 1))
 
-# 131. Directional capability flow `flow(actual, expected)` & ADT parameter variance (Step 2)
+# 131. Compiler perf & soundness invariants (progUsesFibers, SROA match-scrutinee gating,
+#      incremental tailrec escape update, transitive mayCapConcepts global-capture rejection)
+T131_DIR="$TMP_DIR/t131_perf_invariants"
+mkdir -p "$T131_DIR"
+# 131a. Non-fiber CLI importing sys.proc must define both TLAB helpers WITHOUT `noinline`
+cat > "$T131_DIR/non_fiber_proc.sdr" << 'EOF'
+use sys.proc.{command, runCapture}
+use std.result.{Ok, Err}
+def main(): Void = match runCapture(command("true", [])) {
+    Ok(_) -> printLn("OK"),
+    Err(_) -> printLn("ERR"),
+}
+EOF
+"$SIDRA_BIN" -O2 -e "$T131_DIR/non_fiber_proc.sdr" -o "$T131_DIR/non_fiber_proc.ll"
+for tlab_fn in __sdr_tlab_alloc_atomic __sdr_tlab_alloc_masked; do
+    if ! grep -q "define .* @${tlab_fn}(" "$T131_DIR/non_fiber_proc.ll"; then
+        echo "FAIL [t131_non_fiber_proc_tlab_inline]: missing @${tlab_fn} definition" >&2
+        exit 1
+    fi
+    if grep -q "define .* @${tlab_fn}(.*noinline" "$T131_DIR/non_fiber_proc.ll"; then
+        echo "FAIL [t131_non_fiber_proc_tlab_inline]: unexpected noinline on @${tlab_fn} for non-fiber sys.proc program" >&2
+        exit 1
+    fi
+done
+# 131b. Program using only fiberScope + scopeSpawn (__concFiberSpawnScoped) MUST keep both TLAB helpers `noinline`
+cat > "$T131_DIR/scoped_fiber_only.sdr" << 'EOF'
+use std.conc.{fiberScope, scopeSpawn, fiberAwait}
+use std.str.intToStr
+def main(): Void = {
+    let ans = fiberScope(s -> {
+        let f = scopeSpawn(s, () -> 41 + 1);
+        fiberAwait(f)
+    });
+    printLn(intToStr(ans))
+}
+EOF
+"$SIDRA_BIN" -O2 -e "$T131_DIR/scoped_fiber_only.sdr" -o "$T131_DIR/scoped_fiber_only.ll"
+for tlab_fn in __sdr_tlab_alloc_atomic __sdr_tlab_alloc_masked; do
+    if ! grep -q "define .* @${tlab_fn}(.*noinline" "$T131_DIR/scoped_fiber_only.ll"; then
+        echo "FAIL [t131_scoped_fiber_keeps_noinline]: expected noinline on @${tlab_fn} for __concFiberSpawnScoped program" >&2
+        exit 1
+    fi
+done
+# 131c. Context-sensitive Option/Result SROA inlining (cost in 29..56 inlines in direct match scrutinee,
+#       NOT in pass-through calls or arguments to indirect closure calls inside a match scrutinee)
+cat > "$T131_DIR/sroa_gate.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+pub def medOpt(x: Int): Option Int =
+    if (x < 0 || x > 1000) None
+    else {
+        let a = x * 3 + 1;
+        let b = a * 5 + 2;
+        let c = b + (x * 7) + 3;
+        let d = c + (a * 2) + 4;
+        if (d < 0) None else Some(d)
+    }
+
+pub def callerMatch(x: Int): Int = match medOpt(x) {
+    Some(v) -> v + 1,
+    None -> 0,
+}
+
+pub def callerPassThrough(x: Int): Option Int = medOpt(x)
+
+pub def callerIndirect(f: (Option Int) -> Option Int, x: Int): Int =
+    match f(medOpt(x)) { Some(v) -> v, None -> 0 }
+
+pub def callerViaLet(f: (Option Int) -> Option Int, x: Int): Int = {
+    let opt = medOpt(x);
+    match f(opt) { Some(v) -> v, None -> 0 }
+}
+
+def main(): Void = {
+    let a = callerMatch(10);
+    let b = match callerPassThrough(10) { Some(v) -> v, None -> 0 };
+    let c = callerIndirect(i -> i, 10) + callerViaLet(i -> i, 10);
+    printLn(intToStr(a + b + c))
+}
+EOF
+"$SIDRA_BIN" -O2 -e "$T131_DIR/sroa_gate.sdr" -o "$T131_DIR/sroa_gate.ll"
+"$PYTHON" - "$T131_DIR/sroa_gate.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+def get_fn(name):
+    m = re.search(rf'^define [^\n]*@{re.escape(name)}\(.*?\n\}}', ir, re.M | re.S)
+    assert m, f"missing function {name}"
+    return m.group(0)
+cm = get_fn("callerMatch")
+assert "@medOpt(" not in cm, f"expected medOpt to inline inside match scrutinee:\n{cm}"
+assert "tlab_alloc" not in cm, f"expected zero-alloc SROA in callerMatch:\n{cm}"
+cp = get_fn("callerPassThrough")
+assert "@medOpt(" in cp, f"expected non-match call to medOpt not to use elevated 56-cost budget:\n{cp}"
+ci = get_fn("callerIndirect")
+assert "@medOpt(" in ci, f"expected indirect-call arg medOpt not to inherit match scrutinee budget:\n{ci}"
+cv = get_fn("callerViaLet")
+assert "@medOpt(" in cv, f"expected viaLet indirect-call arg medOpt not to inline:\n{cv}"
+PYEOF
+# 131d. Incremental escape update after tailrec lowering + GC evacuation stress
+cat > "$T131_DIR/tailrec_esc.sdr" << 'EOF'
+use std.str.intToStr
+data Pair { a: Int, b: Int }
+def tailSum(n: Int, acc: Pair): Int = {
+    let bump = cell 1;
+    if (n <= 0) acc.a + acc.b
+    else tailSum(n - 1, Pair { a: acc.a + @bump, b: acc.b + n })
+}
+def runOuter(n: Int): Int = tailSum(n, Pair { a: 0, b: 0 })
+def main(): Void = printLn(intToStr(runOuter(500)))
+EOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T131_DIR/tailrec_esc.sdr" -o "$T131_DIR/tailrec_esc$EXE_EXT"
+assert_eq "t131_tailrec_esc_gc" "125750" "$(SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_HEAP_WORDS=4096 "$T131_DIR/tailrec_esc$EXE_EXT")"
+# 131e. Transitive global-capturing concept instance via generic wrapper instance MUST still be rejected in ->[Pod]
+cat > "$T131_DIR/maycap_transitive_neg.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod (Cell a)
+
+def gBad: Cell Int = cell 0
+
+concept Touch a {
+    def touch(x: a): Int
+}
+data Leaf { v: Int }
+data Box a { inner: a }
+
+instance Touch Leaf {
+    def touch(x: Leaf): Int = {
+        gBad <- @gBad + x.v;
+        @gBad
+    }
+}
+instance (Touch a) => Touch (Box a) {
+    def touch(b: Box a): Int = touch(b.inner)
+}
+def callPod(f: () ->[Pod] Int): Int = f()
+def main(): Void = {
+    let b = Box { inner: Leaf { v: 1 } };
+    let _ = callPod(() -> touch(b));
+    ()
+}
+EOF
+set +e
+T131_NEG_OUT="$("$SIDRA_BIN" check --no-project --no-cache "$T131_DIR/maycap_transitive_neg.sdr" 2>&1)"
+T131_NEG_RC=$?
+set -e
+if [ "$T131_NEG_RC" -eq 0 ] || ! printf '%s\n' "$T131_NEG_OUT" | grep -q "Pod" || ! printf '%s\n' "$T131_NEG_OUT" | grep -q "Cell Int"; then
+    echo "FAIL [t131_maycap_transitive_neg]: expected Pod/Cell Int capability rejection, rc=$T131_NEG_RC out=$T131_NEG_OUT" >&2
+    exit 1
+fi
+# 131f. `inferCleanUnannSccs` must discharge SCC-wide wanted constraints (e.g. Mul + pendingNumLits)
+#       before per-def generalization so pending struct field accesses resolve cleanly on recheck
+cat > "$T131_DIR/recheck_field_mul.sdr" << 'EOF'
+use std.str.intToStr
+def gTrace: Cell Int = cell 0
+data ExprF { v: Float }
+data Mat2 { m00: ExprF, m01: ExprF }
+data Mat3 { m00: ExprF, m01: ExprF, m02: ExprF }
+instance Mul Float ExprF ExprF {
+    def (*)(a: Float, b: ExprF): ExprF = {
+        gTrace <- @gTrace + 1;
+        ExprF { v: a * b.v }
+    }
+}
+instance Mul ExprF Mat2 Mat2 {
+    def (*)(a: ExprF, m: Mat2): Mat2 = {
+        gTrace <- @gTrace + 1;
+        Mat2 { m00: ExprF { v: a.v * m.m00.v }, m01: ExprF { v: a.v * m.m01.v } }
+    }
+}
+def mkMat(x: Float): Mat2 = Mat2 { m00: ExprF { v: x }, m01: ExprF { v: x } }
+def runCase(invDx: Float, w: ExprF): Float = {
+    let term = (4.0 * invDx * w) * mkMat(2.0);
+    term.m00.v
+}
+def main(): Void = printLn(intToStr(floatToInt(runCase(3.0, ExprF { v: 5.0 }))))
+EOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T131_DIR/recheck_field_mul.sdr" -o "$T131_DIR/recheck_field_mul$EXE_EXT"
+assert_eq "t131_recheck_field_mul" "120" "$("$T131_DIR/recheck_field_mul$EXE_EXT")"
+# 131g. Two-level `?` implicit `From` conversion capturing a non-Send global Cell MUST be rejected
+#       (serial, parallel 80+ defs, and forward declaration order), while pure control MUST pass
+cat > "$T131_DIR/try_from_cap_neg.sdr" << 'EOF'
+use std.result.{Result, Ok, Err, From}
+def counter: Cell Int = cell 7
+data A { A0 }
+data B { B0(Int) }
+data C { C0 }
+data D { D0(Result Int B) }
+instance From A B { def from(x: A): B = B0(@counter) }
+def first(): Result Int A = Err(A0)
+def bridge(): Result Int B = Ok(first()?)
+instance From C D { def from(x: C): D = D0(bridge()) }
+def second(): Result Int C = Err(C0)
+def callSend(f: () ->[Send] Result Int D): Result Int D = f()
+def main(): Void = { let _ = callSend(() -> Ok(second()?)); () }
+EOF
+cp "$T131_DIR/try_from_cap_neg.sdr" "$T131_DIR/try_from_cap_par_neg.sdr"
+"$PYTHON" - "$T131_DIR/try_from_cap_par_neg.sdr" << 'PYEOF'
+import sys
+with open(sys.argv[1], "a", encoding="utf-8") as f:
+    for i in range(1, 81):
+        f.write(f"def id{i}(x: Int): Int = x\n")
+PYEOF
+cat > "$T131_DIR/try_from_cap_fwd_neg.sdr" << 'EOF'
+use std.result.{Result, Ok, Err, From}
+data A { A0 }
+data B { B0(Int) }
+data C { C0 }
+data D { D0(Result Int B) }
+def first(): Result Int A = Err(A0)
+def second(): Result Int C = Err(C0)
+def callSend(f: () ->[Send] Result Int D): Result Int D = f()
+def main(): Void = { let _ = callSend(() -> Ok(second()?)); () }
+instance From C D { def from(x: C): D = D0(bridge()) }
+def bridge(): Result Int B = Ok(first()?)
+instance From A B { def from(x: A): B = B0(@counter) }
+def counter: Cell Int = cell 7
+EOF
+for tf_case in "serial:1:try_from_cap_neg.sdr" "par:4:try_from_cap_par_neg.sdr" "fwd:1:try_from_cap_fwd_neg.sdr"; do
+    tf_tag="${tf_case%%:*}"
+    tf_rest="${tf_case#*:}"
+    tf_jobs="${tf_rest%%:*}"
+    tf_file="${tf_rest#*:}"
+    set +e
+    T131G_OUT="$(SIDRA_JOBS="$tf_jobs" "$SIDRA_BIN" check --no-project --no-cache "$T131_DIR/$tf_file" 2>&1)"
+    T131G_RC=$?
+    set -e
+    if [ "$T131G_RC" -eq 0 ] || ! printf '%s\n' "$T131G_OUT" | grep -q "Send" || ! printf '%s\n' "$T131G_OUT" | grep -q "Cell Int"; then
+        echo "FAIL [t131_try_from_cap_${tf_tag}]: expected Send/Cell Int rejection, rc=$T131G_RC out=$T131G_OUT" >&2
+        exit 1
+    fi
+done
+sed 's/@counter/7/' "$T131_DIR/try_from_cap_neg.sdr" > "$T131_DIR/try_from_cap_pure_ok.sdr"
+if ! "$SIDRA_BIN" check --no-project --no-cache "$T131_DIR/try_from_cap_pure_ok.sdr" >/dev/null 2>&1; then
+    echo "FAIL [t131_try_from_cap_pure_ok]: pure two-level ? From conversion should pass" >&2
+    exit 1
+fi
+# 131g (ambig-cond): `ExAmbigCond` postfix `?` inside `if (first)(1)? == Ready { value } else 0`
+#                    must preserve both Pass 5 TryFrom reachability and Pass 7 instance-level recheck
+cat > "$T131_DIR/try_from_cond_neg.sdr" << 'EOF'
+use std.result.{Result, Ok, Err, From}
+def counter: Cell Int = cell 7
+data A { A0 }
+data B { B0(Int) }
+data C { C0 }
+data D { D0(Result Int B) }
+instance From A B { def from(x: A): B = B0(@counter) }
+data Tag : Eq { Ready, Done }
+def first(n: Int): Result Tag A = Err(A0)
+def bridge(): Result Int B = { let value = 9; Ok(if (first)(1)? == Ready { value } else 0) }
+instance From C D { def from(x: C): D = D0(bridge()) }
+def second(): Result Int C = Err(C0)
+def callSend(f: () ->[Send] Result Int D): Result Int D = f()
+def main(): Void = { let _ = callSend(() -> Ok(second()?)); () }
+EOF
+cp "$T131_DIR/try_from_cond_neg.sdr" "$T131_DIR/try_from_cond_par_neg.sdr"
+"$PYTHON" - "$T131_DIR/try_from_cond_par_neg.sdr" << 'PYEOF'
+import sys
+with open(sys.argv[1], "a", encoding="utf-8") as f:
+    for i in range(1, 81):
+        f.write(f"def id{i}(x: Int): Int = x\n")
+PYEOF
+cat > "$T131_DIR/try_from_cond_fwd_neg.sdr" << 'EOF'
+use std.result.{Result, Ok, Err, From}
+data A { A0 }
+data B { B0(Int) }
+data C { C0 }
+data D { D0(Result Int B) }
+data Tag : Eq { Ready, Done }
+def first(n: Int): Result Tag A = Err(A0)
+def second(): Result Int C = Err(C0)
+def callSend(f: () ->[Send] Result Int D): Result Int D = f()
+def main(): Void = { let _ = callSend(() -> Ok(second()?)); () }
+instance From C D { def from(x: C): D = D0(bridge()) }
+def bridge(): Result Int B = { let value = 9; Ok(if (first)(1)? == Ready { value } else 0) }
+instance From A B { def from(x: A): B = B0(@counter) }
+def counter: Cell Int = cell 7
+EOF
+for tf_case in "cond_serial:1:try_from_cond_neg.sdr" "cond_par:4:try_from_cond_par_neg.sdr" "cond_fwd:1:try_from_cond_fwd_neg.sdr"; do
+    tf_tag="${tf_case%%:*}"
+    tf_rest="${tf_case#*:}"
+    tf_jobs="${tf_rest%%:*}"
+    tf_file="${tf_rest#*:}"
+    set +e
+    T131G_OUT="$(SIDRA_JOBS="$tf_jobs" "$SIDRA_BIN" check --no-project --no-cache "$T131_DIR/$tf_file" 2>&1)"
+    T131G_RC=$?
+    set -e
+    if [ "$T131G_RC" -eq 0 ] || ! printf '%s\n' "$T131G_OUT" | grep -q "Send" || ! printf '%s\n' "$T131G_OUT" | grep -q "Cell Int"; then
+        echo "FAIL [t131_try_from_${tf_tag}]: expected Send/Cell Int rejection, rc=$T131G_RC out=$T131G_OUT" >&2
+        exit 1
+    fi
+done
+set +e
+T131G_EMIT_OUT="$(SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T131_DIR/try_from_cond_neg.sdr" -o "$T131_DIR/try_from_cond_neg.ll" 2>&1)"
+T131G_EMIT_RC=$?
+set -e
+if [ "$T131G_EMIT_RC" -eq 0 ] || ! printf '%s\n' "$T131G_EMIT_OUT" | grep -q "Send" || ! printf '%s\n' "$T131G_EMIT_OUT" | grep -q "Cell Int"; then
+    echo "FAIL [t131_try_from_cond_emit]: expected -O2 -e Send/Cell Int rejection, rc=$T131G_EMIT_RC out=$T131G_EMIT_OUT" >&2
+    exit 1
+fi
+sed 's/@counter/7/' "$T131_DIR/try_from_cond_neg.sdr" > "$T131_DIR/try_from_cond_pure_ok.sdr"
+if ! SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$T131_DIR/try_from_cond_pure_ok.sdr" >/dev/null 2>&1; then
+    echo "FAIL [t131_try_from_cond_pure_ok]: pure ambig-cond two-level ? From conversion should pass" >&2
+    exit 1
+fi
+# 131h. User-defined function named `sdr_fiber_is_in_fiber` MUST NOT be treated as the runtime
+#       fiber-state guard; both TLAB helpers MUST retain `noinline` (same as renamed control)
+cat > "$T131_DIR/user_named_fiber_guard.sdr" << 'EOF'
+use std.conc.{fiberSpawn, fiberAwait}
+def sdr_fiber_is_in_fiber(): Bool = { let flag = cell true; while (!@flag) { flag <- true }; @flag }
+def main(): Int = if (sdr_fiber_is_in_fiber()) fiberAwait(fiberSpawn(() -> 7)) else 0
+EOF
+sed 's/sdr_fiber_is_in_fiber/shouldLaunch/g' "$T131_DIR/user_named_fiber_guard.sdr" > "$T131_DIR/user_renamed_fiber_guard.sdr"
+for fg_name in user_named_fiber_guard user_renamed_fiber_guard; do
+    "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T131_DIR/${fg_name}.sdr" -o "$T131_DIR/${fg_name}.ll"
+    for tlab_fn in __sdr_tlab_alloc_atomic __sdr_tlab_alloc_masked; do
+        if ! grep -q "define .* @${tlab_fn}(.*noinline" "$T131_DIR/${fg_name}.ll"; then
+            echo "FAIL [t131_${fg_name}]: expected noinline on @${tlab_fn} when fiberSpawn is reachable" >&2
+            exit 1
+        fi
+    done
+done
+# 131i. Instance-scoped Pass 7 recheck: unrelated `Int + Int` callers MUST NOT be re-inferred
+#       when custom `Add` instances capture globals (direct, indirect via another concept, pure, or Sub)
+cat > "$T131_DIR/add_indirect.sdr" << 'EOF'
+def state: Cell Int = cell 7
+concept Read a { def read(x: a): Int }
+instance Read Bool { def read(x: Bool): Int = @state }
+def plus0(x: Int): Int = x + 0
+def plus1(x: Int): Int = x + 1
+def plus2(x: Int): Int = x + 2
+data T0 { V0 }
+instance Add T0 T0 Int { def (+)(x: T0, y: T0): Int = read(true) }
+def main(): Int = plus0(3)
+EOF
+sed 's/read(true)/@state/' "$T131_DIR/add_indirect.sdr" > "$T131_DIR/add_direct.sdr"
+sed 's/read(true)/42/' "$T131_DIR/add_indirect.sdr" > "$T131_DIR/add_pure.sdr"
+sed 's/instance Add T0 T0 Int { def (+)/instance Sub T0 T0 Int { def (-)/' "$T131_DIR/add_indirect.sdr" > "$T131_DIR/sub_indirect.sdr"
+for add_case in add_indirect add_direct add_pure sub_indirect; do
+    T131I_OUT="$(SIDRA_TIME_PHASES=1 SIDRA_JOBS=4 "$SIDRA_BIN" check --no-cache --no-project "$T131_DIR/${add_case}.sdr" 2>&1)"
+    if ! printf '%s\n' "$T131I_OUT" | grep -q "cleanUpd=0"; then
+        echo "FAIL [t131_${add_case}_no_broadcast]: expected cleanUpd=0 for unrelated Int + Int callers, got: $T131I_OUT" >&2
+        exit 1
+    fi
+done
+echo "PASS [perf_invariants]: progUsesFibers, user-fn guard isolation, SROA match-scrutinee/indirect-arg gate, incremental tailrec escape, two-level ? From caps, instance-scoped Pass 7 recheck & SCC field/Mul recheck verified"
+PASS=$((PASS + 1))
+
+# 132. Directional capability flow `flow(actual, expected)` & ADT parameter variance (Step 2)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step2.sh
 PASS=$((PASS + 1))
 
