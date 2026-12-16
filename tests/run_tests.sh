@@ -37080,5 +37080,9 @@ done
 echo "PASS [perf_invariants]: progUsesFibers, user-fn guard isolation, SROA match-scrutinee/indirect-arg gate, incremental tailrec escape, two-level ? From caps, instance-scoped Pass 7 recheck & SCC field/Mul recheck verified"
 PASS=$((PASS + 1))
 
+# 132. Directional capability flow `flow(actual, expected)` & ADT parameter variance (Step 2)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step2.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
