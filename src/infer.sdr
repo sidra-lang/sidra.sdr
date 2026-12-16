@@ -48,7 +48,7 @@ use ast.{
     patBoundNames, strListsExactEqual, shortSymName,
     eachChild, anyChild, anyNode, tryEachChild, mapChildren
 }
-use parser.{desugarResolvedAmbigTry, formContainsTry}
+use parser.{desugarResolvedAmbigTry, formContainsTry, ambigCondDirectTrySpan}
 use diag.{
     DiagNote, DiagRecord, findClosestName, didYouMeanHint,
     formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagGetFile, diagEmitWarn, diagWarnSeq, diagRestoreWarnSeq,
@@ -72,7 +72,7 @@ pub use infer.unify.{
 }
 use infer.unify.{
     Kind, KStar, KCap, WantedConstraint, mkWanted, mkWantedWithCaps, PendingFieldConstraint, PendingNumLit, ExpectedOrigin, EoNone, EoAt,
-    ConceptQueryDep, recordConceptQuery, TySubst, tySubstNew, cloneInferCtxForRecheck, cloneInferCtxForAmbigProbe, makeAmbigProbeEnv, typeContainsFresh, cloneInferCtxForPass6Retry,
+    ConceptQueryDep, recordConceptQuery, TySubst, tySubstNew, cloneInferCtxForRecheck, cloneInferCtxForRecheckFast, cloneInferCtxForAmbigProbe, makeAmbigProbeEnv, typeContainsFresh, cloneInferCtxForPass6Retry,
     substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots,
     tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, tySubstMarkNumLit, prettyTypeForOrigin, UnannFtvTracker, PendingWarn,
     TySubstTxnMark, tySubstPushTxn, tySubstCommitNestedTxn, tySubstRollbackNestedTxn,
@@ -96,7 +96,7 @@ use infer.unify.{
 pub use infer.concepts.{
     decomposeAdtType, ctxDecomposeAdtType, canMatchInstancePattern, canMatchInstancePatList, matchInstancePattern, matchInstancePatList
 }
-use infer.concepts.{instantiateScheme, instantiateSchemeAt, instantiateSchemeAtEx, typeIdentityKey, ResidualBag, residualBagNew, dischargeAutoConcept, joinTypeListStr, applyFunDeps, expandGivenClosure, buildGivenFunDepEqSubst, hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList, collectContravariantModeVars, dischargeWantedFixedPoint, dischargeWantedFixedPointCore, dischargeWantedFixedPointNoNumDefault, dischargeWantedFixedPointRouted, generalizeType, generalizeTypeWithTryDefault, substFormTypeAnnotations, inferPass3Concepts, inferPass4Instances, solvePendingFieldsStep, fieldNotFoundHint}
+use infer.concepts.{instantiateScheme, instantiateSchemeAt, instantiateSchemeAtEx, typeIdentityKey, instMatchKey, ResidualBag, residualBagNew, dischargeAutoConcept, joinTypeListStr, applyFunDeps, expandGivenClosure, buildGivenFunDepEqSubst, hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList, collectContravariantModeVars, dischargeWantedFixedPoint, dischargeWantedFixedPointCore, dischargeWantedFixedPointNoNumDefault, dischargeWantedFixedPointRouted, generalizeType, generalizeTypeWithTryDefault, substFormTypeAnnotations, inferPass3Concepts, inferPass4Instances, solvePendingFieldsStep, fieldNotFoundHint}
 
 def trackerSchemeHasFreeVar(ctx: InferCtx, tr: UnannFtvTracker, nm: String, targetFv: String): Bool =
     match mapGet(tr.utBaseMap, nm) {
@@ -8966,7 +8966,6 @@ def inferCleanUnannSccs(
             },
             None -> Ok(()),
         })?;
-        let sccWanted = listRev(@sccWantedRev);
         let unmatchedRev: Cell (List WantedConstraint) = cell Nil;
         let claimedMap: Map Int Bool = mapNew();
         forEach(sccNodes, unm -> match (mapGet(defByIdent, unm), mapGet(cleanPh, unm)) {
@@ -8991,6 +8990,25 @@ def inferCleanUnannSccs(
             Nil -> Nil,
             ms -> collectEnvFtv(cleanCtx, TypeEnv { locals: ms, localDepths: Nil, base: EnvBaseMap(mapNew()) }),
         };
+        let sccFtvsRev: Cell (List String) = cell Nil;
+        forEach(monoFtvs, fv -> if (!listContainsStr(@sccFtvsRev, fv)) sccFtvsRev <- Cons(fv, @sccFtvsRev));
+        let sccExtCapsRev: Cell (List Type) = cell Nil;
+        forEach(sccNodes, unm ->
+            forEach(mapGet(cleanPh, unm), ph -> {
+                let zph = zonkType(cleanCtx.subst, ph);
+                forEach(ftvOrdered(zph), fv ->
+                    if (!listContainsStr(@sccFtvsRev, fv)) sccFtvsRev <- Cons(fv, @sccFtvsRev)
+                );
+                forEach(collectContravariantModeVars(cleanCtx, zph, 1), cv ->
+                    sccExtCapsRev <- Cons(cv, @sccExtCapsRev)
+                )
+            })
+        );
+        let savedSccExtCaps = @cleanCtx.externalCaps;
+        cleanCtx.externalCaps <- listAppend(listRev(@sccExtCapsRev), savedSccExtCaps);
+        let sccWantedRes = dischargeWantedFixedPointCore(cleanCtx, listRev(@sccWantedRev), Nil, listRev(@sccFtvsRev), monoFtvs, true);
+        cleanCtx.externalCaps <- savedSccExtCaps;
+        let sccWanted = sccWantedRes?;
         tryForEach(sccNodes, unm -> match (mapGet(defByIdent, unm), mapGet(cleanPh, unm)) {
             (Some(ud), Some(ph)) -> match ud.item {
                 ItForm(uf) -> {
@@ -9105,7 +9123,7 @@ def recheckAnnotatedDefInCleanCtx(
 ): Result (Scheme, Form) String = {
     // Isolate each annotated def re-check in its own fresh TySubst so neither `$rig_chk_*`
     // rigid params nor plain-annotated raw `TyVar` bindings can ever leak across sibling defs.
-    let defCtx = cloneInferCtxForRecheck(cleanCtx);
+    let defCtx = cloneInferCtxForRecheckFast(cleanCtx);
     let rawRetCaps = unwrapOr(mapGet(expandedRetCaps, d.ident), Nil);
     let (rawVs, rawGcs, abody0, instRetCaps0) = instOnlyModeVarsWithRetCaps(defCtx, escm, rawRetCaps);
     let renSub: Map String Type = mapNew();
@@ -9429,18 +9447,32 @@ def recheckLetFwdDefsWithCleanUnann(
     pollutedPh: Map String Bool,
     allDefs: List Def,
     letFwdDefs: List String
-): Result (Map String Form) String = {
+): Result (Map String Form, Map String Bool) String = {
     let wSave = diagWarnSeq();
     let prevSuppress = @ctx.suppressWarnDep;
     ctx.suppressWarnDep <- true;
     diagBeginSpeculativeWarnings();
     let res = {
+        let isTrulyUnann = (nm: String) -> match mapGet(defByIdent, nm) {
+            Some(d) -> match d.item {
+                ItForm(f) -> match explicitFnSigFromAbs(f) {
+                    None -> true,
+                    Some(_) -> false,
+                },
+                _ -> false,
+            },
+            None -> false,
+        };
         let recheckPh: Map String Type = mapWithCapacity(mapLen(pollutedPh) + 16);
         forEach(vecToList(mapKeys(pollutedPh)), nm ->
-            forEach(mapGet(placeholders, nm), ph -> mapInsert(recheckPh, nm, ph))
+            if (isTrulyUnann(nm)) {
+                forEach(mapGet(placeholders, nm), ph -> mapInsert(recheckPh, nm, ph))
+            }
         );
         forEach(letFwdDefs, nm ->
-            forEach(mapGet(placeholders, nm), ph -> mapInsert(recheckPh, nm, ph))
+            if (isTrulyUnann(nm)) {
+                forEach(mapGet(placeholders, nm), ph -> mapInsert(recheckPh, nm, ph))
+            }
         );
         let adjMap: Map String (List String) = mapNew();
         let reachVisited: Map String Bool = mapNew();
@@ -9478,11 +9510,15 @@ def recheckLetFwdDefsWithCleanUnann(
         let cleanCtx = cloneInferCtxForRecheck(ctx);
         let cleanBase: Map String Scheme = mapWithCapacity(mapLen(baseMap) + 8);
         forEach(vecToList(mapKeys(baseMap)), k ->
-            forEach(mapGet(baseMap, k), v -> mapInsert(cleanBase, k, v))
+            forEach(mapGet(baseMap, k), v -> mapInsert(cleanBase, k, zonkScheme(ctx.subst, v)))
         );
         let cleanForms: Map String Form = mapNew();
         let updatedForms: Map String Form = mapNew();
-        inferCleanUnannSccs(cleanCtx, cleanBase, cleanForms, defByIdent, reachNodes, orderedSccs)?;
+        let schemeChangedSet: Map String Bool = mapNew();
+        match orderedSccs {
+            Nil -> (),
+            _ -> inferCleanUnannSccs(cleanCtx, cleanBase, cleanForms, defByIdent, reachNodes, orderedSccs)?,
+        };
 
         let cleanInferred: Map String Bool = mapNew();
         forEach(reachNodes, unm -> mapInsert(cleanInferred, unm, true));
@@ -9498,7 +9534,7 @@ def recheckLetFwdDefsWithCleanUnann(
         forEach(reachNodes, unm ->
             match (mapGet(baseMap, unm), mapGet(cleanBase, unm), mapGet(cleanForms, unm)) {
                 (Some(os), Some(ns), Some(cf)) -> {
-                    let oldEnc = canonicalSchemeEncoding(os);
+                    let oldEnc = canonicalSchemeEncoding(zonkScheme(ctx.subst, os));
                     let newEnc = canonicalSchemeEncoding(ns);
                     mapInsert(lastPublishedEnc, unm, oldEnc);
                     let sm: Map String Bool = mapNew();
@@ -9506,6 +9542,7 @@ def recheckLetFwdDefsWithCleanUnann(
                     mapInsert(seenEncByDef, unm, sm);
                     if (oldEnc != newEnc) {
                         mapInsert(updatedForms, unm, cf);
+                        mapInsert(schemeChangedSet, unm, true);
                         if (!mapContains(inQueue, unm)) {
                             mapInsert(inQueue, unm, true);
                             qBackRev <- Cons(unm, @qBackRev)
@@ -9536,7 +9573,7 @@ def recheckLetFwdDefsWithCleanUnann(
                                         let prevEnc = match mapGet(lastPublishedEnc, d.ident) {
                                             Some(pe) -> pe,
                                             None -> {
-                                                let pe = canonicalSchemeEncoding(unwrapOr(mapGet(baseMap, d.ident), escm));
+                                                let pe = canonicalSchemeEncoding(zonkScheme(ctx.subst, unwrapOr(mapGet(baseMap, d.ident), escm)));
                                                 mapInsert(lastPublishedEnc, d.ident, pe);
                                                 let sm: Map String Bool = mapNew();
                                                 mapInsert(sm, pe, true);
@@ -9551,7 +9588,8 @@ def recheckLetFwdDefsWithCleanUnann(
                                         };
                                         mapInsert(updatedForms, d.ident, cleanForm);
                                         if (newEnc != prevEnc) {
-                                            mapInsert(cleanBase, d.ident, cleanScm)
+                                            mapInsert(cleanBase, d.ident, cleanScm);
+                                            mapInsert(schemeChangedSet, d.ident, true)
                                         };
                                         if (newEnc != prevEnc && !alreadySeen) {
                                             mapInsert(lastPublishedEnc, d.ident, newEnc);
@@ -9614,7 +9652,7 @@ def recheckLetFwdDefsWithCleanUnann(
                                             match dirtyNodes {
                                                 Nil -> (),
                                                 _ -> {
-                                                    let sccCtx = cloneInferCtxForRecheck(ctx);
+                                                    let sccCtx = cloneInferCtxForRecheckFast(cleanCtx);
                                                     match inferCleanUnannSccs(sccCtx, cleanBase, cleanForms, defByIdent, dirtyNodes, dirtySccs) {
                                                         Ok(()) -> {
                                                             forEach(dirtyNodes, m -> mapInsert(cleanInferred, m, true));
@@ -9633,7 +9671,7 @@ def recheckLetFwdDefsWithCleanUnann(
                                                             Some(pe) -> pe,
                                                             None -> match mapGet(baseMap, m) {
                                                                 Some(os) -> {
-                                                                    let pe = canonicalSchemeEncoding(os);
+                                                                    let pe = canonicalSchemeEncoding(zonkScheme(ctx.subst, os));
                                                                     mapInsert(lastPublishedEnc, m, pe);
                                                                     let sm: Map String Bool = mapNew();
                                                                     mapInsert(sm, pe, true);
@@ -9650,6 +9688,7 @@ def recheckLetFwdDefsWithCleanUnann(
                                                         };
                                                         forEach(mapGet(cleanForms, m), cf -> mapInsert(updatedForms, m, cf));
                                                         if (newEnc != prevEnc && !alreadySeen) {
+                                                            mapInsert(schemeChangedSet, m, true);
                                                             mapInsert(lastPublishedEnc, m, newEnc);
                                                             match mapGet(seenEncByDef, m) {
                                                                 Some(sm) -> mapInsert(sm, newEnc, true),
@@ -9689,7 +9728,7 @@ def recheckLetFwdDefsWithCleanUnann(
                 forEach(vecToList(mapKeys(updatedForms)), k ->
                     forEach(mapGet(cleanBase, k), ns -> mapInsert(baseMap, k, ns))
                 );
-                Ok(updatedForms)
+                Ok((updatedForms, schemeChangedSet))
             },
             Err(e) -> Err(e),
         }
@@ -9858,6 +9897,7 @@ def syncInstanceCapsFromBaseMap(
                             isNegative: inst.isNegative,
                             instGlobalDeps: inst.instGlobalDeps,
                             instExtraGlobalCaps: listRev(@extraRev),
+                            instHasLocalImpl: inst.instHasLocalImpl,
                         }
                     }
                 });
@@ -9894,6 +9934,13 @@ def recheckForwardCapCallers(
     placeholders: Map String Type,
     pollutedPh: Map String Bool,
     parRanDef: Map String Bool,
+    parPolySet: Map String Bool,
+    parSeedSchemes: Map String Scheme,
+    parOrigSeedSchemes: Map String Scheme,
+    parFreeRefsArrOpt: Option (MutArray (List String)),
+    postPass6Changed: Map String Bool,
+    instCallers: Map String (List String),
+    unresolvedConceptCallers: Map String (List String),
     allDefs: List Def,
     inferredDefs: List Def,
     cleanUpdatedForms: Map String Form,
@@ -9902,6 +9949,7 @@ def recheckForwardCapCallers(
 ): Void = {
     let capSeedsRev: Cell (List String) = cell Nil;
     let capSeedSet: Map String Bool = mapNew();
+    let seedFinalEnc: Map String String = mapNew();
     forEach(inferredDefs, (d: Def) -> match d.item {
         ItForm(f) -> {
             let isStub = d.dpos.fileId == -1;
@@ -9911,19 +9959,22 @@ def recheckForwardCapCallers(
             };
             if (!isStub && !failed && !mapContains(actuallySkipped, d.ident)) {
                 let finalScm = zonkScheme(ctx.subst, unwrapOr(mapGet(baseMap, d.ident), f.ty));
-                let isSeed = match mapGet(expandedAnnots, d.ident) {
-                    Some(escm) ->
-                        if (canonicalSchemeEncoding(finalScm) == canonicalSchemeEncoding(escm)) false
-                        else {
-                            let stripped = stripPrePass6KnownCaps(ctx, placeholders, d.ident, finalScm);
-                            canonicalSchemeEncoding(stripped) != canonicalSchemeEncoding(escm)
-                        },
-                    None ->
-                        if (mapContains(placeholders, d.ident)) unannSchemeNeedsFwdCapRecheck(ctx, placeholders, d.ident, finalScm)
-                        else false,
-                };
+                let isSeed =
+                    mapContains(postPass6Changed, d.ident)
+                    || match mapGet(expandedAnnots, d.ident) {
+                        Some(escm) ->
+                            if (canonicalSchemeEncoding(finalScm) == canonicalSchemeEncoding(escm)) false
+                            else {
+                                let stripped = stripPrePass6KnownCaps(ctx, placeholders, d.ident, finalScm);
+                                canonicalSchemeEncoding(stripped) != canonicalSchemeEncoding(escm)
+                            },
+                        None ->
+                            if (mapContains(placeholders, d.ident)) unannSchemeNeedsFwdCapRecheck(ctx, placeholders, d.ident, finalScm)
+                            else false,
+                    };
                 if (isSeed && !mapContains(capSeedSet, d.ident)) {
                     mapInsert(capSeedSet, d.ident, true);
+                    mapInsert(seedFinalEnc, d.ident, canonicalSchemeEncoding(finalScm));
                     capSeedsRev <- Cons(d.ident, @capSeedsRev)
                 }
             }
@@ -9933,17 +9984,50 @@ def recheckForwardCapCallers(
     match listRev(@capSeedsRev) {
         Nil -> (),
         capSeeds -> {
-            let callersBuilt: Cell Bool = cell false;
             let callersOf: Map String (List String) = mapNew();
-            ensureCallersMap(callersBuilt, callersOf, allDefs);
-            let implToMethodName: Map String String = mapNew();
-            forEach(@ctx.instanceReg, (inst: InstanceInfo) ->
+            match parFreeRefsArrOpt {
+                Some(refsArr) -> {
+                    let ri = cell 0;
+                    forEach(allDefs, (d: Def) -> {
+                        let idx = @ri;
+                        ri <- idx + 1;
+                        match d.item {
+                            ItForm(f) -> {
+                                let refs = match arrayGet(refsArr, idx) {
+                                    Cons(h, t) -> Cons(h, t),
+                                    Nil -> {
+                                        let rm: Map String Bool = mapNew();
+                                        collectFormFreeVarNames(f, Nil, rm);
+                                        vecToList(mapKeys(rm))
+                                    },
+                                };
+                                forEach(refs, r -> {
+                                    let prev = unwrapOr(mapGet(callersOf, r), Nil);
+                                    mapInsert(callersOf, r, Cons(d.ident, prev))
+                                })
+                            },
+                            _ -> (),
+                        }
+                    })
+                },
+                None -> {
+                    let callersBuilt: Cell Bool = cell false;
+                    ensureCallersMap(callersBuilt, callersOf, allDefs)
+                },
+            };
+            let implToInsts: Map String (List (String, String)) = mapNew();
+            forEach(@ctx.instanceReg, (inst: InstanceInfo) -> {
+                let cn = inst.conceptName;
+                let ik = instMatchKey(cn, inst.targetTypes);
                 forEach(vecToList(mapKeys(inst.methodImpls)), mn ->
-                    forEach(mapGet(inst.methodImpls, mn), implNm ->
-                        mapInsert(implToMethodName, implNm, mn)
-                    )
+                    forEach(mapGet(inst.methodImpls, mn), implNm -> {
+                        let prev = unwrapOr(mapGet(implToInsts, implNm), Nil);
+                        if (!any(prev, p -> { let (k0, _) = p; k0 == ik })) {
+                            mapInsert(implToInsts, implNm, Cons((ik, cn), prev))
+                        }
+                    })
                 )
-            );
+            });
             let qFront: Cell (List String) = cell Nil;
             let qBackRev: Cell (List String) = cell Nil;
             let inQueue: Map String Bool = mapNew();
@@ -9963,22 +10047,47 @@ def recheckForwardCapCallers(
                         _ -> (),
                     }
                 };
+            let initFallbackConcepts: Map String Bool = mapNew();
             forEach(capSeeds, seedNm -> {
                 let seedIdx = unwrapOr(mapGet(defIdxByIdent, seedNm), -1);
+                let seedPostChg = mapContains(postPass6Changed, seedNm);
+                let finalEnc = unwrapOr(mapGet(seedFinalEnc, seedNm), "");
+                let seedChangedVsParMono = match mapGet(parSeedSchemes, seedNm) {
+                    Some(ps) -> canonicalSchemeEncoding(ps) != finalEnc,
+                    None -> true,
+                };
+                let seedChangedVsParPoly = match mapGet(parOrigSeedSchemes, seedNm) {
+                    Some(ps) -> canonicalSchemeEncoding(ps) != finalEnc,
+                    None -> true,
+                };
                 let maybeEnq = (caller: String) ->
                     if (caller != seedNm) {
                         let callerIdx = unwrapOr(mapGet(defIdxByIdent, caller), -1);
-                        let ranBeforeOrPar =
-                            (callerIdx >= 0 && seedIdx >= 0 && callerIdx < seedIdx)
-                            || mapContains(parRanDef, caller)
-                            || mapContains(capSeedSet, caller);
-                        if (ranBeforeOrPar) { enqueueEligible(caller) }
+                        let callerSawStalePar =
+                            mapContains(parRanDef, caller)
+                            && (if (mapContains(parPolySet, caller)) seedChangedVsParPoly else seedChangedVsParMono);
+                        let ranBeforeOrStale =
+                            seedPostChg
+                            || (callerIdx >= 0 && seedIdx >= 0 && callerIdx < seedIdx)
+                            || callerSawStalePar;
+                        if (ranBeforeOrStale) { enqueueEligible(caller) }
                     };
                 forEach(unwrapOr(mapGet(callersOf, seedNm), Nil), maybeEnq);
-                forEach(mapGet(implToMethodName, seedNm), mn ->
-                    forEach(unwrapOr(mapGet(callersOf, mn), Nil), maybeEnq)
-                )
+                forEach(unwrapOr(mapGet(implToInsts, seedNm), Nil), entry -> {
+                    let (ik, cn) = entry;
+                    forEach(unwrapOr(mapGet(instCallers, ik), Nil), maybeEnq);
+                    if (mapContains(unresolvedConceptCallers, cn)) {
+                        mapInsert(initFallbackConcepts, cn, true)
+                    };
+                    let shortCn = conceptShortName(cn);
+                    if (shortCn != cn && mapContains(unresolvedConceptCallers, shortCn)) {
+                        mapInsert(initFallbackConcepts, shortCn, true)
+                    }
+                })
             });
+            forEach(vecToList(mapKeys(initFallbackConcepts)), cn ->
+                forEach(unwrapOr(mapGet(unresolvedConceptCallers, cn), Nil), caller -> enqueueEligible(caller))
+            );
             match @qBackRev {
                 Nil -> (),
                 _ -> {
@@ -9994,6 +10103,7 @@ def recheckForwardCapCallers(
                     let cleanForms: Map String Form = mapNew();
                     let lastPublishedEnc: Map String String = mapNew();
                     let seenEncByDef: Map String (Map String Bool) = mapNew();
+                    let seenPubFallback: Map String Bool = mapNew();
                     let recordErr = (dnm: String, errMsg: String) ->
                         match mapGet(defIdxByIdent, dnm) {
                             Some(idx) -> recordDefErr(idx, errMsg),
@@ -10038,11 +10148,26 @@ def recheckForwardCapCallers(
                                 },
                             };
                             forEach(unwrapOr(mapGet(callersOf, m), Nil), c -> enqueueEligible(c));
-                            forEach(mapGet(implToMethodName, m), mn ->
-                                if (syncInstanceCapsFromBaseMap(ctx, cleanCtx, cleanBase, m)) {
-                                    forEach(unwrapOr(mapGet(callersOf, mn), Nil), c -> enqueueEligible(c))
-                                }
-                            )
+                            match mapGet(implToInsts, m) {
+                                Some(instEntries) ->
+                                    if (syncInstanceCapsFromBaseMap(ctx, cleanCtx, cleanBase, m)) {
+                                        forEach(instEntries, entry -> {
+                                            let (ik, cn) = entry;
+                                            forEach(unwrapOr(mapGet(instCallers, ik), Nil), c -> enqueueEligible(c));
+                                            let enqUnres = (keyCn: String) -> {
+                                                let dedupKey = keyCn + "#" + newEnc;
+                                                if (!mapContains(seenPubFallback, dedupKey)) {
+                                                    mapInsert(seenPubFallback, dedupKey, true);
+                                                    forEach(unwrapOr(mapGet(unresolvedConceptCallers, keyCn), Nil), c -> enqueueEligible(c))
+                                                }
+                                            };
+                                            enqUnres(cn);
+                                            let shortCn = conceptShortName(cn);
+                                            if (shortCn != cn) enqUnres(shortCn)
+                                        })
+                                    },
+                                None -> (),
+                            }
                         }
                     };
                     // Before re-checking callers, cleanly re-infer any Pass 6 polluted unannotated
@@ -10052,7 +10177,7 @@ def recheckForwardCapCallers(
                     if (mapLen(pollutedPh) > 0) {
                         let recheckPh: Map String Type = mapWithCapacity(mapLen(pollutedPh) + 8);
                         forEach(vecToList(mapKeys(pollutedPh)), nm ->
-                            if (!mapContains(cleanUpdatedForms, nm) && !mapContains(actuallySkipped, nm)) {
+                            if (!mapContains(cleanUpdatedForms, nm) && !mapContains(actuallySkipped, nm) && !mapContains(expandedAnnots, nm)) {
                                 let nmFailed = match mapGet(defIdxByIdent, nm) {
                                     Some(idx) -> arrayGet(defFailedArr, idx),
                                     None -> false,
@@ -10100,20 +10225,25 @@ def recheckForwardCapCallers(
                                     );
                                     let orderedSccs = listRev(@sccsRev);
                                     forEach(orderedSccs, sccNodes -> {
-                                        let preCleanCtx = cloneInferCtxForRecheck(cleanCtx);
-                                        let preCleanBase: Map String Scheme = mapWithCapacity(mapLen(cleanBase) + 8);
-                                        forEach(vecToList(mapKeys(cleanBase)), k ->
-                                            forEach(mapGet(cleanBase, k), v -> mapInsert(preCleanBase, k, v))
-                                        );
+                                        let preCleanCtx = cloneInferCtxForRecheckFast(cleanCtx);
+                                        let savedEntriesRev: Cell (List (String, Option Scheme)) = cell Nil;
+                                        forEach(sccNodes, unm -> savedEntriesRev <- Cons((unm, mapGet(cleanBase, unm)), @savedEntriesRev));
                                         let preCleanForms: Map String Form = mapNew();
-                                        match inferCleanUnannSccs(preCleanCtx, preCleanBase, preCleanForms, defByIdent, sccNodes, [sccNodes]) {
+                                        match inferCleanUnannSccs(preCleanCtx, cleanBase, preCleanForms, defByIdent, sccNodes, [sccNodes]) {
                                             Ok(()) ->
                                                 forEach(sccNodes, unm ->
-                                                    forEach(mapGet(preCleanBase, unm), ns ->
+                                                    forEach(mapGet(cleanBase, unm), ns ->
                                                         publishAndPropagate(unm, ns, mapGet(preCleanForms, unm))
                                                     )
                                                 ),
-                                            Err(_) -> (),
+                                            Err(_) ->
+                                                forEach(@savedEntriesRev, pair -> {
+                                                    let (unm, oldOpt) = pair;
+                                                    match oldOpt {
+                                                        Some(os) -> mapInsert(cleanBase, unm, os),
+                                                        None -> { let _ = mapRemove(cleanBase, unm); () },
+                                                    }
+                                                }),
                                         }
                                     })
                                 },
@@ -10142,12 +10272,13 @@ def recheckForwardCapCallers(
                                         Some(d) -> match d.item {
                                             ItForm(f) -> match mapGet(expandedAnnots, d.ident) {
                                                 Some(escm) -> match recheckAnnotatedDefInCleanCtx(cleanCtx, cleanBase, expandedRetCaps, d, f, escm) {
-                                                    Ok((cleanScm, cleanForm)) -> publishAndPropagate(d.ident, cleanScm, Some(cleanForm)),
+                                                    Ok((cleanScm, cleanForm)) ->
+                                                        publishAndPropagate(d.ident, cleanScm, Some(cleanForm)),
                                                     Err(e) -> recordErr(d.ident, e),
                                                 },
                                                 None ->
                                                     if (mapContains(placeholders, d.ident)) {
-                                                        let sccCtx = cloneInferCtxForRecheck(cleanCtx);
+                                                        let sccCtx = cloneInferCtxForRecheckFast(cleanCtx);
                                                         match inferCleanUnannSccs(sccCtx, cleanBase, cleanForms, defByIdent, [d.ident], [[d.ident]]) {
                                                             Ok(()) ->
                                                                 forEach(mapGet(cleanBase, d.ident), ns ->
@@ -10528,100 +10659,184 @@ def taintIsBound(bound: Map String Int, name: String): Bool =
         None -> false,
     }
 
+def conceptShortName(nm: String): String = {
+    let n = strLen(nm);
+    let lastDot = cell (-1);
+    let i = cell 0;
+    while (@i < n) {
+        if (strByteAt(nm, @i) == 46) lastDot <- @i;
+        i <- @i + 1
+    };
+    if (@lastDot >= 0 && @lastDot + 1 < n) strSlice(nm, @lastDot + 1, n)
+    else nm
+}
+
+def recordConceptCaller(
+    cname: String,
+    caller: String,
+    seenConcept: Map String Bool,
+    conceptCallers: Map String (List String)
+): Void =
+    if (!mapContains(seenConcept, cname)) {
+        mapInsert(seenConcept, cname, true);
+        let prev = match mapGet(conceptCallers, cname) { Some(xs) -> xs, None -> Nil };
+        mapInsert(conceptCallers, cname, Cons(caller, prev))
+    }
+
+def recordTryFromConceptCallers(
+    caller: String,
+    seenConcept: Map String Bool,
+    conceptCallers: Map String (List String)
+): Void = {
+    recordConceptCaller("$builtin.TryFrom", caller, seenConcept, conceptCallers);
+    recordConceptCaller("TryFrom", caller, seenConcept, conceptCallers);
+    recordConceptCaller("std.result.From", caller, seenConcept, conceptCallers);
+    recordConceptCaller("From", caller, seenConcept, conceptCallers)
+}
+
 def collectFormTopRefs(
     f: Form,
     caller: String,
     bound: Map String Int,
     allTopSet: Map String Bool,
     seenRef: Map String Bool,
-    revDeps: Map String (List String)
+    revDeps: Map String (List String),
+    methodToConcepts: Map String (List String),
+    seenConcept: Map String Bool,
+    conceptCallers: Map String (List String)
 ): Void = match f.node {
     ExLit(_) -> (),
     ExVar(nm) ->
-        if (nm != caller && mapContains(allTopSet, nm) && !mapContains(seenRef, nm) && !taintIsBound(bound, nm)) {
-            mapInsert(seenRef, nm, true);
-            let prev = match mapGet(revDeps, nm) { Some(xs) -> xs, None -> Nil };
-            mapInsert(revDeps, nm, Cons(caller, prev))
+        if (!taintIsBound(bound, nm)) {
+            if (nm == "$gs$try_err") {
+                recordTryFromConceptCallers(caller, seenConcept, conceptCallers)
+            };
+            if (nm != caller && mapContains(allTopSet, nm) && !mapContains(seenRef, nm)) {
+                mapInsert(seenRef, nm, true);
+                let prev = match mapGet(revDeps, nm) { Some(xs) -> xs, None -> Nil };
+                mapInsert(revDeps, nm, Cons(caller, prev))
+            };
+            forEach(mapGet(methodToConcepts, nm), cs ->
+                forEach(cs, cn -> recordConceptCaller(cn, caller, seenConcept, conceptCallers))
+            );
+            let snm = conceptShortName(nm);
+            if (snm != nm) {
+                forEach(mapGet(methodToConcepts, snm), cs ->
+                    forEach(cs, cn -> recordConceptCaller(cn, caller, seenConcept, conceptCallers))
+                )
+            }
         },
     ExAbs(ps, _, b) -> {
         forEach(ps, (p: VarDecl) -> taintBoundPush(bound, p.vname));
-        collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps);
+        collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
         forEach(ps, (p: VarDecl) -> taintBoundPop(bound, p.vname))
     },
-    ExContract(_, b) -> collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps),
-    ExLoopContract(_, _, b) -> collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps),
+    ExContract(_, b) -> collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers),
+    ExLoopContract(_, _, b) -> collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers),
     ExFor(pat, iter, b, stopOpt) -> {
-        collectFormTopRefs(iter, caller, bound, allTopSet, seenRef, revDeps);
-        forEach(stopOpt, sc -> collectFormTopRefs(sc, caller, bound, allTopSet, seenRef, revDeps));
+        recordConceptCaller("Foldable", caller, seenConcept, conceptCallers);
+        recordConceptCaller("std.control.Foldable", caller, seenConcept, conceptCallers);
+        collectFormTopRefs(iter, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
+        forEach(stopOpt, sc -> collectFormTopRefs(sc, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers));
         let visitWithPat = (targetF: Form) -> {
             let fvs = patBoundNames(pat, Nil);
             forEach(fvs, nm -> taintBoundPush(bound, nm));
-            collectFormTopRefs(targetF, caller, bound, allTopSet, seenRef, revDeps);
+            collectFormTopRefs(targetF, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
             forEach(fvs, nm -> taintBoundPop(bound, nm))
         };
         match b.node {
             ExLoopContract(invs, decs, innerBody) -> {
-                forEach(invs, c -> { let (_, e) = c; collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps) });
-                forEach(decs, c -> { let (_, e) = c; collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps) });
+                forEach(invs, c -> { let (_, e) = c; collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers) });
+                forEach(decs, c -> { let (_, e) = c; collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers) });
                 visitWithPat(innerBody)
             },
             _ -> visitWithPat(b),
         }
     },
     ExLet(vd, v, b) -> {
-        collectFormTopRefs(v, caller, bound, allTopSet, seenRef, revDeps);
+        collectFormTopRefs(v, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
         taintBoundPush(bound, vd.vname);
-        collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps);
+        collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
         taintBoundPop(bound, vd.vname)
     },
     ExMatch(s, arms) -> {
-        collectFormTopRefs(s, caller, bound, allTopSet, seenRef, revDeps);
+        collectFormTopRefs(s, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
         forEach(arms, (a: MatchArm) -> {
             let avs = patBoundNames(a.pat, Nil);
             forEach(avs, nm -> taintBoundPush(bound, nm));
             match a.guard {
-                Some(g) -> collectFormTopRefs(g, caller, bound, allTopSet, seenRef, revDeps),
+                Some(g) -> collectFormTopRefs(g, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers),
                 None -> (),
             };
-            collectFormTopRefs(a.body, caller, bound, allTopSet, seenRef, revDeps);
+            collectFormTopRefs(a.body, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
             forEach(avs, nm -> taintBoundPop(bound, nm))
         })
     },
     ExBreak -> (),
     ExContinue -> (),
-    ExTuple(es) -> collectFormListTopRefs(es, caller, bound, allTopSet, seenRef, revDeps),
-    ExStructInit(_, fs) -> collectNamedFormsTopRefs(fs, caller, bound, allTopSet, seenRef, revDeps),
+    ExTuple(es) -> collectFormListTopRefs(es, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers),
+    ExStructInit(_, fs) -> collectNamedFormsTopRefs(fs, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers),
     ExStructUpdate(_, base, fs) -> {
-        collectFormTopRefs(base, caller, bound, allTopSet, seenRef, revDeps);
-        collectNamedFormsTopRefs(fs, caller, bound, allTopSet, seenRef, revDeps)
+        collectFormTopRefs(base, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
+        collectNamedFormsTopRefs(fs, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers)
     },
-    ExList(es) -> collectFormListTopRefs(es, caller, bound, allTopSet, seenRef, revDeps),
-    ExBlock(es) -> collectFormListTopRefs(es, caller, bound, allTopSet, seenRef, revDeps),
+    ExList(es) -> collectFormListTopRefs(es, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers),
+    ExBlock(es) -> collectFormListTopRefs(es, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers),
     ExApply(fnF, args) -> {
-        collectFormTopRefs(fnF, caller, bound, allTopSet, seenRef, revDeps);
-        collectFormListTopRefs(args, caller, bound, allTopSet, seenRef, revDeps)
+        collectFormTopRefs(fnF, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
+        collectFormListTopRefs(args, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers)
     },
-    ExBin(_, l, r) -> {
-        collectFormTopRefs(l, caller, bound, allTopSet, seenRef, revDeps);
-        collectFormTopRefs(r, caller, bound, allTopSet, seenRef, revDeps)
+    ExBin(op, l, r) -> {
+        match classifyBinOp(op) {
+            BgBoolLogic -> (),
+            BgCmp(cn) -> recordConceptCaller(cn, caller, seenConcept, conceptCallers),
+            BgShift(cn) -> recordConceptCaller(cn, caller, seenConcept, conceptCallers),
+            BgArith(cn) -> recordConceptCaller(cn, caller, seenConcept, conceptCallers),
+            BgBitRem(cn) -> recordConceptCaller(cn, caller, seenConcept, conceptCallers),
+        };
+        collectFormTopRefs(l, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
+        collectFormTopRefs(r, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers)
     },
-    ExUn(_, e) -> collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps),
+    ExUn(op, e) -> {
+        match op {
+            UnNeg -> recordConceptCaller("Neg", caller, seenConcept, conceptCallers),
+            UnBitNot -> recordConceptCaller("BitNot", caller, seenConcept, conceptCallers),
+            UnNot -> (),
+        };
+        collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers)
+    },
     ExIf(c, t, e) -> {
-        collectFormTopRefs(c, caller, bound, allTopSet, seenRef, revDeps);
-        collectFormTopRefs(t, caller, bound, allTopSet, seenRef, revDeps);
-        collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps)
+        collectFormTopRefs(c, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
+        collectFormTopRefs(t, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
+        collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers)
     },
     ExWhile(c, b) -> {
-        collectFormTopRefs(c, caller, bound, allTopSet, seenRef, revDeps);
-        collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps)
+        collectFormTopRefs(c, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
+        collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers)
     },
     ExDefer(c, b) -> {
-        collectFormTopRefs(c, caller, bound, allTopSet, seenRef, revDeps);
-        collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps)
+        collectFormTopRefs(c, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
+        collectFormTopRefs(b, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers)
     },
-    ExField(e, _) -> collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps),
-    ExTry(e) -> collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps),
-    ExAmbigCond(_) -> eachChild(f, c -> collectFormTopRefs(c, caller, bound, allTopSet, seenRef, revDeps)),
+    ExField(e, fld) -> {
+        forEach(mapGet(methodToConcepts, fld), cs ->
+            forEach(cs, cn -> recordConceptCaller(cn, caller, seenConcept, conceptCallers))
+        );
+        collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers)
+    },
+    ExTry(e) -> {
+        recordTryFromConceptCallers(caller, seenConcept, conceptCallers);
+        collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers)
+    },
+    ExAmbigCond(info) -> {
+        recordConceptCaller("Eq", caller, seenConcept, conceptCallers);
+        recordConceptCaller("Ord", caller, seenConcept, conceptCallers);
+        match ambigCondDirectTrySpan(info) {
+            Some(_) -> recordTryFromConceptCallers(caller, seenConcept, conceptCallers),
+            None -> (),
+        };
+        eachChild(f, c -> collectFormTopRefs(c, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers))
+    },
 }
 
 def collectFormListTopRefs(
@@ -10630,12 +10845,15 @@ def collectFormListTopRefs(
     bound: Map String Int,
     allTopSet: Map String Bool,
     seenRef: Map String Bool,
-    revDeps: Map String (List String)
+    revDeps: Map String (List String),
+    methodToConcepts: Map String (List String),
+    seenConcept: Map String Bool,
+    conceptCallers: Map String (List String)
 ): Void = match fs {
     Nil -> (),
     Cons(f, rest) -> {
-        collectFormTopRefs(f, caller, bound, allTopSet, seenRef, revDeps);
-        collectFormListTopRefs(rest, caller, bound, allTopSet, seenRef, revDeps)
+        collectFormTopRefs(f, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
+        collectFormListTopRefs(rest, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers)
     },
 }
 
@@ -10645,12 +10863,15 @@ def collectNamedFormsTopRefs(
     bound: Map String Int,
     allTopSet: Map String Bool,
     seenRef: Map String Bool,
-    revDeps: Map String (List String)
+    revDeps: Map String (List String),
+    methodToConcepts: Map String (List String),
+    seenConcept: Map String Bool,
+    conceptCallers: Map String (List String)
 ): Void = match fs {
     Nil -> (),
     Cons((_, e), rest) -> {
-        collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps);
-        collectNamedFormsTopRefs(rest, caller, bound, allTopSet, seenRef, revDeps)
+        collectFormTopRefs(e, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers);
+        collectNamedFormsTopRefs(rest, caller, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers)
     },
 }
 
@@ -10703,6 +10924,10 @@ def computeTopGlobalDeps(
     });
     let hasExtraDefs = mapLen(ctx.mutDefExtraGlobalCaps) > 0;
     let hasGlobals = match @globalSeedsRev { Cons(_, _) -> true, Nil -> false };
+    let hasCachedInstCaps = match extraInstCapsOpt {
+        Some(eicMap) -> mapLen(eicMap) > 0,
+        None -> false,
+    };
     let hasUserInsts = any(@ctx.instanceReg, (inst: InstanceInfo) ->
         !inst.isNegative && any(vecToList(mapKeys(inst.methodImpls)), mn -> match mapGet(inst.methodImpls, mn) {
             Some(implNm) -> mapContains(allTopSet, implNm) && !mapContains(stubDefSet, implNm),
@@ -10710,12 +10935,42 @@ def computeTopGlobalDeps(
         })
     );
     let revDeps: Map String (List String) = ctx.mutTopRevDeps;
-    if (hasGlobals || hasExtraDefs || hasUserInsts) {
+    let methodToConcepts: Map String (List String) = mapNew();
+    let addMethodConcept = (mkey: String, cname: String) -> {
+        let prev = unwrapOr(mapGet(methodToConcepts, mkey), Nil);
+        if (!listContainsStr(prev, cname)) { mapInsert(methodToConcepts, mkey, Cons(cname, prev)) }
+    };
+    if (hasGlobals || hasExtraDefs || hasUserInsts || hasCachedInstCaps) {
+        forEach(vecToList(mapKeys(ctx.mutConceptReg)), cname ->
+            forEach(mapGet(ctx.mutConceptReg, cname), (ci: ConceptInfo) ->
+                forEach(ci.methods, pair -> {
+                    let (mn, _) = pair;
+                    addMethodConcept(mn, cname);
+                    let shortMn = conceptShortName(mn);
+                    if (shortMn != mn) addMethodConcept(shortMn, cname);
+                    let cMod = modulePrefixOf(cname);
+                    if (cMod != "" && shortMn == mn) addMethodConcept(cMod + "." + mn, cname)
+                })
+            )
+        );
+        forEach(@ctx.instanceReg, (inst: InstanceInfo) ->
+            if (!inst.isNegative) {
+                forEach(vecToList(mapKeys(inst.methodImpls)), mn -> {
+                    addMethodConcept(mn, inst.conceptName);
+                    let shortMn = conceptShortName(mn);
+                    if (shortMn != mn) addMethodConcept(shortMn, inst.conceptName)
+                })
+            }
+        )
+    };
+    let conceptCallers: Map String (List String) = mapNew();
+    if (hasGlobals || hasExtraDefs || hasUserInsts || hasCachedInstCaps) {
         forEach(allDefs, (d: Def) -> match d.item {
             ItForm(f) -> {
                 let bound: Map String Int = mapNew();
                 let seenRef: Map String Bool = mapNew();
-                collectFormTopRefs(f, d.ident, bound, allTopSet, seenRef, revDeps)
+                let seenConcept: Map String Bool = mapNew();
+                collectFormTopRefs(f, d.ident, bound, allTopSet, seenRef, revDeps, methodToConcepts, seenConcept, conceptCallers)
             },
             _ -> (),
         })
@@ -10782,6 +11037,77 @@ def computeTopGlobalDeps(
             }
         }
     };
+    // Compute exact conservative reachability of global-capture sources through both direct
+    // top-level calls (`revDeps`) and concept-method dispatch (`conceptCallers`), so we only
+    // attach `$instcap:<inst>` placeholders to instances that can actually capture globals
+    // (avoiding polluting thousands of pure/global-free stdlib instances like `Foldable List` or `Eq String`).
+    let implToConcepts: Map String (List String) = mapNew();
+    forEach(@ctx.instanceReg, (inst: InstanceInfo) ->
+        if (!inst.isNegative) {
+            let cn = inst.conceptName;
+            let shortCn = conceptShortName(cn);
+            forEach(vecToList(mapKeys(inst.methodImpls)), mn ->
+                forEach(mapGet(inst.methodImpls, mn), implNm -> {
+                    let prev = unwrapOr(mapGet(implToConcepts, implNm), Nil);
+                    let p1 = if (listContainsStr(prev, cn)) prev else Cons(cn, prev);
+                    let p2 = if (shortCn != cn && !listContainsStr(p1, shortCn)) Cons(shortCn, p1) else p1;
+                    mapInsert(implToConcepts, implNm, p2)
+                })
+            )
+        }
+    );
+    let mayCapDef: Map String Bool = mapNew();
+    let mayCapConcept: Map String Bool = mapNew();
+    let capBfsQ: Cell (List String) = cell Nil;
+    let markCapDef = (nm: String) ->
+        if (!mapContains(mayCapDef, nm)) {
+            mapInsert(mayCapDef, nm, true);
+            capBfsQ <- Cons(nm, @capBfsQ)
+        };
+    let markCapConcept = (cn: String) ->
+        if (!mapContains(mayCapConcept, cn)) {
+            mapInsert(mayCapConcept, cn, true);
+            forEach(unwrapOr(mapGet(conceptCallers, cn), Nil), caller -> markCapDef(caller))
+        };
+    forEach(@globalSeedsRev, gn -> markCapDef(gn));
+    forEach(vecToList(mapKeys(ctx.mutDefExtraGlobalCaps)), nm -> markCapDef(nm));
+    forEach(vecToList(mapKeys(expandedAnnots)), nm ->
+        forEach(mapGet(expandedAnnots, nm), escm ->
+            if (any(schemeConstraints(escm), (c: ConstraintSpec) ->
+                c.conceptName == "$builtin.Cap" || c.conceptName == "$builtin.InstCap"
+            )) {
+                markCapDef(nm)
+            }
+        )
+    );
+    forEach(@ctx.instanceReg, (inst: InstanceInfo) ->
+        if (!inst.isNegative) {
+            let hasCachedCaps = match extraInstCapsOpt {
+                Some(eicMap) -> match mapGet(eicMap, instCacheKey(inst)) {
+                    Some(Cons(_, _)) -> true,
+                    _ -> false,
+                },
+                None -> false,
+            };
+            let hasInitExtra = match inst.instExtraGlobalCaps { Cons(_, _) -> true, Nil -> false };
+            if (hasCachedCaps || hasInitExtra) {
+                markCapConcept(inst.conceptName);
+                let shortCn = conceptShortName(inst.conceptName);
+                if (shortCn != inst.conceptName) markCapConcept(shortCn)
+            }
+        }
+    );
+    while (match @capBfsQ { Nil -> false, _ -> true }) {
+        match @capBfsQ {
+            Cons(cur, rest) -> {
+                capBfsQ <- rest;
+                forEach(unwrapOr(mapGet(revDeps, cur), Nil), caller -> markCapDef(caller));
+                forEach(unwrapOr(mapGet(implToConcepts, cur), Nil), cn -> markCapConcept(cn))
+            },
+            Nil -> (),
+        }
+    };
+
     // Populate `instGlobalDeps` and `instExtraGlobalCaps` on every registered instance.
     let updatedInsts = listMap(@ctx.instanceReg, (inst: InstanceInfo) -> {
         let gDepsRev: Cell (List String) = cell Nil;
@@ -10826,17 +11152,26 @@ def computeTopGlobalDeps(
                 )
             )
         } else if (!inst.isNegative) {
-            let hasLocalFormImpl = any(vecToList(mapKeys(inst.methodImpls)), mn -> match mapGet(inst.methodImpls, mn) {
-                Some(implNm) -> mapContains(allTopSet, implNm) && !mapContains(stubDefSet, implNm),
-                None -> false,
-            });
-            if (hasLocalFormImpl) {
+            let instMayCap =
+                (match @gDepsRev { Cons(_, _) -> true, Nil -> false })
+                || (match @extraCapsRev { Cons(_, _) -> true, Nil -> false })
+                || any(vecToList(mapKeys(inst.methodImpls)), mn -> match mapGet(inst.methodImpls, mn) {
+                    Some(implNm) -> mapContains(allTopSet, implNm) && !mapContains(stubDefSet, implNm) && mapContains(mayCapDef, implNm),
+                    None -> false,
+                });
+            if (instMayCap) {
                 let marker = "$instcap:" + instCacheKey(inst);
                 if (!any(@extraCapsRev, p -> { let (k, _) = p; k == marker })) {
                     extraCapsRev <- Cons((marker, TyCon(marker)), @extraCapsRev)
                 }
             }
         };
+        let hasLocalImpl =
+            !inst.isNegative
+            && any(vecToList(mapKeys(inst.methodImpls)), mn -> match mapGet(inst.methodImpls, mn) {
+                Some(implNm) -> mapContains(allTopSet, implNm) && !mapContains(stubDefSet, implNm),
+                None -> false,
+            });
         InstanceInfo {
             conceptName: inst.conceptName,
             typeParams: inst.typeParams,
@@ -10846,6 +11181,7 @@ def computeTopGlobalDeps(
             isNegative: inst.isNegative,
             instGlobalDeps: listRev(@gDepsRev),
             instExtraGlobalCaps: @extraCapsRev,
+            instHasLocalImpl: hasLocalImpl,
         }
     });
     ctx.instanceReg <- updatedInsts;
@@ -10926,7 +11262,7 @@ def finalizeAndVerifyInstBodyCaps(
     baseMap: Map String Scheme,
     deferredTopWanted: Cell (List (WantedConstraint, Int)),
     extraErrsRev: Cell (List String)
-): List Def = {
+): (List Def, Map String Bool) = {
     let defRealCaps: Map String (List (String, Type)) = mapNew();
     let defInstRefs: Map String (List String) = mapNew();
     forEach(vecToList(mapKeys(baseMap)), defNm ->
@@ -11103,6 +11439,7 @@ def finalizeAndVerifyInstBodyCaps(
             isNegative: inst.isNegative,
             instGlobalDeps: inst.instGlobalDeps,
             instExtraGlobalCaps: listRev(@newExtraRev),
+            instHasLocalImpl: inst.instHasLocalImpl,
         }
     });
     ctx.instanceReg <- updatedInsts;
@@ -11116,9 +11453,13 @@ def finalizeAndVerifyInstBodyCaps(
         forEach(mapGet(rebuiltByC, cid), xs -> mapInsert(ctx.mutInstanceByConcept, cid, xs))
     );
     // Expand any `$instcap:*` markers remaining in `baseMap` schemes, `inferredDefs` form types, and `@deferredTopWanted`.
+    let postPass6Changed: Map String Bool = mapNew();
     forEach(vecToList(mapKeys(baseMap)), defNm ->
         forEach(mapGet(baseMap, defNm), bscm -> {
             let expanded = expandInstCapMarkerInScheme(ctx.subst, bscm, instClosedCaps);
+            if (canonicalSchemeEncoding(expanded) != canonicalSchemeEncoding(bscm)) {
+                mapInsert(postPass6Changed, defNm, true)
+            };
             mapInsert(baseMap, defNm, expanded)
         })
     );
@@ -11187,7 +11528,7 @@ def finalizeAndVerifyInstBodyCaps(
             None -> (),
         }
     });
-    cleanedDefs
+    (cleanedDefs, postPass6Changed)
 }
 
 def attachOuterGlobalCaps(ctx: InferCtx, dIdent: String, outerTy: Type, sp: Span): Void = {
@@ -12154,6 +12495,7 @@ def eraseInferOutputWithSkip(ctx: InferCtx, rawSrcDefs: List Def, rawOutDefs: Li
                 isNegative: false,
                 instGlobalDeps: Nil,
                 instExtraGlobalCaps: Nil,
+                instHasLocalImpl: false,
             }, @eInstsRev)
         }
     );
@@ -12880,6 +13222,8 @@ data ParInferDefOk {
         pdiFieldInferFids: List Int,
         pdiQueryDeps: List ConceptQueryDep,
         pdiDeferredInstAutoChecks: List (String, String, Span, List String),
+        pdiMatchedInsts: List String,
+        pdiUnresolvedConcepts: List String,
     },
 }
 
@@ -13017,6 +13361,8 @@ def parInferOneDef(
     wCtx.inContract <- false;
     wCtx.externalCaps <- Nil;
     wCtx.curDefOuterCap <- None;
+    wCtx.curDefMatchedInsts <- Nil;
+    wCtx.curDefUnresolvedConcepts <- Nil;
     wCtx.deferredInstAutoChecksRev <- Nil;
     wCtx.parNeedSeq <- false;
     let parTvKinds: Map String Kind = mapNew();
@@ -13159,6 +13505,8 @@ def parInferOneDef(
                                     pdiFieldInferFids: collectParNewFids(),
                                     pdiQueryDeps: listRev(@parQLog),
                                     pdiDeferredInstAutoChecks: listRev(@wCtx.deferredInstAutoChecksRev),
+                                    pdiMatchedInsts: @wCtx.curDefMatchedInsts,
+                                    pdiUnresolvedConcepts: @wCtx.curDefUnresolvedConcepts,
                                 })
                             }
                         },
@@ -13168,6 +13516,8 @@ def parInferOneDef(
         },
     };
     wCtx.curDefOuterCap <- None;
+    wCtx.curDefMatchedInsts <- Nil;
+    wCtx.curDefUnresolvedConcepts <- Nil;
     wCtx.deferredInstAutoChecksRev <- Nil;
     wCtx.externalCaps <- Nil;
     wCtx.queryLogRev <- None;
@@ -13355,7 +13705,20 @@ def parInferCommitPolyWave(
                                 pdiFieldInferFids: ok.pdiFieldInferFids,
                                 pdiQueryDeps: ok.pdiQueryDeps,
                                 pdiDeferredInstAutoChecks: ok.pdiDeferredInstAutoChecks,
+                                pdiMatchedInsts: ok.pdiMatchedInsts,
+                                pdiUnresolvedConcepts: ok.pdiUnresolvedConcepts,
                             })))
+                        } else {
+                            arraySet(resArr, idx, None);
+                            retryRev <- Cons(ParInferTask {
+                                pitIdx: idx,
+                                pitDef: task.pitDef,
+                                pitForm: task.pitForm,
+                                pitSeedScm: ok.pdiGeneralScm,
+                                pitRetCaps: task.pitRetCaps,
+                                pitIsExpandedAnnot: task.pitIsExpandedAnnot,
+                                pitRecordQueries: task.pitRecordQueries,
+                            }, @retryRev)
                         }
                     },
                     _ -> (),
@@ -14107,6 +14470,58 @@ data ParFastHit {
     PfErr(ParInferDefErr),
 }
 
+def enrichSeedWithPass5GlobalCaps(
+    ctx: InferCtx,
+    placeholders: Map String Type,
+    defNm: String,
+    escm: Scheme
+): Scheme = {
+    let gDeps = unwrapOr(mapGet(ctx.mutTopGlobalDeps, defNm), Nil);
+    let extraCaps = unwrapOr(mapGet(ctx.mutDefExtraGlobalCaps, defNm), Nil);
+    match (gDeps, extraCaps) {
+        (Nil, Nil) -> escm,
+        _ -> match schemeBody(escm) {
+            TyArr(TyVar(outerM), _, _) if (isModeVarName(outerM)) -> {
+                let curCs = schemeConstraints(escm);
+                let modeConstrained = any(curCs, (c: ConstraintSpec) ->
+                    c.conceptName != "$builtin.Cap" && any(c.typeArgs, a -> match a { TyVar(v) -> v == outerM, _ -> false })
+                );
+                let allResolved = all(gDeps, gn -> !mapContains(placeholders, gn) && mapContains(ctx.mutGlobalValTypes, gn));
+                if (modeConstrained || !allResolved) escm
+                else {
+                    let seenTys: Map String Bool = mapNew();
+                    let addRev: Cell (List ConstraintSpec) = cell Nil;
+                    forEach(curCs, (c: ConstraintSpec) ->
+                        if (c.conceptName == "$builtin.Cap") match c.typeArgs {
+                            Cons(TyVar(cm), Cons(ct, Nil)) if (cm == outerM) ->
+                                mapInsert(seenTys, typeIdentityKey(ct), true),
+                            _ -> (),
+                        }
+                    );
+                    let pushCap = (gty: Type) -> {
+                        let tk = typeIdentityKey(gty);
+                        if (!mapContains(seenTys, tk)) {
+                            mapInsert(seenTys, tk, true);
+                            addRev <- Cons(ConstraintSpec { conceptName: "$builtin.Cap", typeArgs: [TyVar(outerM), gty] }, @addRev)
+                        }
+                    };
+                    forEach(gDeps, gn -> forEach(mapGet(ctx.mutGlobalValTypes, gn), gty -> pushCap(gty)));
+                    forEach(extraCaps, pair -> { let (_, gty) = pair; pushCap(gty) });
+                    match listRev(@addRev) {
+                        Nil -> escm,
+                        added -> {
+                            let vs0 = schemeTypeParams(escm);
+                            let vs = if (listContainsStr(vs0, outerM)) vs0 else Cons(outerM, vs0);
+                            ScmPolyConstrained(vs, listAppend(curCs, added), schemeBody(escm))
+                        },
+                    }
+                }
+            },
+            _ -> escm,
+        },
+    }
+}
+
 def inferProgramPass6And7(
     ctx: InferCtx,
     baseMap: Map String Scheme,
@@ -14441,6 +14856,7 @@ def inferProgramPass6And7(
     let parAllPhIdxCell: Cell (Option (Map String Int)) = cell None;
     let parSeedSchemes: Map String Scheme = mapNew();
     let parOrigSeedSchemes: Map String Scheme = mapNew();
+    let parPolySet: Map String Bool = mapNew();
     let parSkipPass7: Map String (List PendingWarn) = mapNew();
     let dupTopIdents: Map String Bool = mapNew();
     if (allowParallel && maxInferJobs > 1 && totalAllDefs >= 64) {
@@ -14537,7 +14953,8 @@ def inferProgramPass6And7(
                     arraySet(freeRefsArr, idx, pr.pprRefs);
                     if (!mapContains(trueUnannSet, d.ident)) {
                         match pr.pprSeedScmOpt {
-                            Some(escm) -> {
+                            Some(escm0) -> {
+                                let escm = enrichSeedWithPass5GlobalCaps(ctx, placeholders, d.ident, escm0);
                                 mapInsert(parSeedSchemes, d.ident, escm);
                                 mapInsert(parOrigSeedSchemes, d.ident, escm);
                                 if (isSimpleClosedMonoScheme(escm)) {
@@ -14633,6 +15050,7 @@ def inferProgramPass6And7(
                                         pitRecordQueries: recQ,
                                     };
                                     if (hasNonModeTypeParams(seedScm)) {
+                                        mapInsert(parPolySet, d.ident, true);
                                         polyTasksRev <- Cons(task, @polyTasksRev)
                                     } else {
                                         monoTasksRev <- Cons(task, @monoTasksRev)
@@ -14942,6 +15360,23 @@ def inferProgramPass6And7(
     });
     let parHitCnt = cell 0;
     let parRanDef: Map String Bool = mapNew();
+    let instCallers: Map String (List String) = mapNew();
+    let unresolvedConceptCallers: Map String (List String) = mapNew();
+    let recordDefConceptDeps = (caller: String, matchedInsts: List String, unresConcepts: List String) -> {
+        forEach(matchedInsts, ik -> {
+            let prev = unwrapOr(mapGet(instCallers, ik), Nil);
+            mapInsert(instCallers, ik, Cons(caller, prev))
+        });
+        forEach(unresConcepts, cn -> {
+            let prev = unwrapOr(mapGet(unresolvedConceptCallers, cn), Nil);
+            mapInsert(unresolvedConceptCallers, cn, Cons(caller, prev));
+            let shortCn = conceptShortName(cn);
+            if (shortCn != cn) {
+                let prevS = unwrapOr(mapGet(unresolvedConceptCallers, shortCn), Nil);
+                mapInsert(unresolvedConceptCallers, shortCn, Cons(caller, prevS))
+            }
+        })
+    };
     let parMissSeqCnt = cell 0;
     let parNonEligibleCnt = cell 0;
     let parPass6NeedSeqCnt = cell 0;
@@ -15031,6 +15466,7 @@ def inferProgramPass6And7(
                     forEach(ok.pdiDeferredInstAutoChecks, chk ->
                         ctx.deferredInstAutoChecksRev <- Cons(chk, @ctx.deferredInstAutoChecksRev)
                     );
+                    recordDefConceptDeps(d.ident, ok.pdiMatchedInsts, ok.pdiUnresolvedConcepts);
                     let _ = mapRemove(unannActive, d.ident);
                     mapInsert(baseMap, d.ident, ok.pdiGeneralScm);
                     if (mapContains(ctx.mutGlobalValSet, d.ident)) {
@@ -15266,6 +15702,8 @@ def inferProgramPass6And7(
                     };
                     ctx.curDefOuterCapsRev <- Nil;
                     ctx.curDefOuterSeenCaps <- mapNew();
+                    ctx.curDefMatchedInsts <- Nil;
+                    ctx.curDefUnresolvedConcepts <- Nil;
                     ctx.wanted <- Nil;
                     forEach(instRetCaps, (rc: ConstraintSpec) ->
                         ctx.wanted <- Cons(mkWanted(rc.conceptName, rc.typeArgs, d.dpos), @ctx.wanted)
@@ -15479,6 +15917,8 @@ def inferProgramPass6And7(
                                 delayedUnann <- savedDelayedUnann;
                                 pass6Constraints <- savedPass6Constraints;
                                 ctx.deferredInstAutoChecksRev <- savedInstAutoChecks;
+                                ctx.curDefMatchedInsts <- Nil;
+                                ctx.curDefUnresolvedConcepts <- Nil;
                                 forEach(@ctx.touchedSkipDefsRev, td -> {
                                     let _ = mapRemove(ctx.touchedSkipDefs, td);
                                     ()
@@ -15539,6 +15979,9 @@ def inferProgramPass6And7(
                         }
                     );
                     mapInsert(baseMap, d.ident, generalScm);
+                    recordDefConceptDeps(d.ident, @ctx.curDefMatchedInsts, @ctx.curDefUnresolvedConcepts);
+                    ctx.curDefMatchedInsts <- Nil;
+                    ctx.curDefUnresolvedConcepts <- Nil;
                     if (mapContains(ctx.mutGlobalValSet, d.ident)) {
                         mapInsert(ctx.mutGlobalValTypes, d.ident, zonkType(ctx.subst, schemeBody(generalScm)))
                     };
@@ -15722,15 +16165,18 @@ def inferProgramPass6And7(
         )
     );
 
+    let tP7_0 = if (tPh) monotonicNanos() else 0;
     // Close and verify concrete instance method body global captures (e.g. `Second Bool` calling
     // `ReadG Bool` which reads a non-`Send` global) before discharging deferred top-level constraints.
-    let inferredDefs = finalizeAndVerifyInstBodyCaps(ctx, inferredDefs, baseMap, deferredTopWanted, extraErrsRev);
+    let (inferredDefs, postPass6Changed) = finalizeAndVerifyInstBodyCaps(ctx, inferredDefs, baseMap, deferredTopWanted, extraErrsRev);
+    let tP7_fin = if (tPh) monotonicNanos() else 0;
 
     // Discharge any top-level constraints deferred across mutually recursive definitions,
     // routing solver concept queries strictly to the watched package(s) of each constraint's
     // shared-variable connected component so unrelated entry-package deferred constraints never
     // leak into upstream `bpkg` query logs.
     let defTopRes = dischargeDeferredTopWantedWithCache(ctx, @deferredTopWanted, ccOpt);
+    let tP7_top = if (tPh) monotonicNanos() else 0;
     match defTopRes {
         Err(e) -> {
             if (useSpecWarns) { diagCommitSpeculativeWarnings() };
@@ -15823,21 +16269,28 @@ def inferProgramPass6And7(
                 }
             ),
     };
-    let cleanUpdatedForms: Map String Form = match @letFwdDefsRev {
-        Nil -> mapNew(),
+    let tP7_let = if (tPh) monotonicNanos() else 0;
+    let (cleanUpdatedForms, letFwdSchemeChanged) = match @letFwdDefsRev {
+        Nil -> (mapNew(), mapNew()),
         fwdDefsRev -> match recheckLetFwdDefsWithCleanUnann(ctx, baseMap, defByIdent, expandedAnnots, expandedRetCaps, placeholders, pass6PollutedPh, allDefs, listRev(fwdDefsRev)) {
-            Ok(m) -> m,
+            Ok(pair) -> pair,
             Err(e) -> {
                 extraErrsRev <- Cons(e, @extraErrsRev);
-                mapNew()
+                (mapNew(), mapNew())
             },
         },
     };
+    forEach(vecToList(mapKeys(letFwdSchemeChanged)), k -> mapInsert(postPass6Changed, k, true));
+    let tP7_rig = if (tPh) monotonicNanos() else 0;
     recheckForwardCapCallers(
         ctx, baseMap, defByIdent, defIdxByIdent, defFailedArr, actuallySkipped,
-        expandedAnnots, expandedRetCaps, placeholders, pass6PollutedPh, parRanDef, allDefs, inferredDefs,
+        expandedAnnots, expandedRetCaps, placeholders, pass6PollutedPh, parRanDef,
+        parPolySet, parSeedSchemes, parOrigSeedSchemes, @parFreeRefsArr, postPass6Changed,
+        instCallers, unresolvedConceptCallers,
+        allDefs, inferredDefs,
         cleanUpdatedForms, recordDefErr, extraErrsRev
     );
+    let tP7_fwd = if (tPh) monotonicNanos() else 0;
 
     // Final pass: backfill mutual-recursion substitutions across all earlier definitions & check exhaustiveness!
     // Keep cross-def rigid chains intact during `zonkForm` so every local variable unified with a shared
@@ -16010,7 +16463,15 @@ def inferProgramPass6And7(
     });
     forEach(@crossDefRigCleanupRev, rnm -> substRemove(ctx.subst, rnm));
     let tP7End = if (tPh) monotonicNanos() else 0;
-    if (tPh) eprintLn("[phase] pass7_and_rig_ms=" + intToStr((tP7End - tSeq1) / 1000000));
+    if (tPh) eprintLn("[phase] pass7_and_rig_ms=" + intToStr((tP7End - tSeq1) / 1000000)
+        + " fin=" + intToStr((tP7_fin - tP7_0) / 1000000)
+        + " top=" + intToStr((tP7_top - tP7_fin) / 1000000)
+        + " rig=" + intToStr((tP7_let - tP7_top) / 1000000)
+        + " letFwd=" + intToStr((tP7_rig - tP7_let) / 1000000)
+        + " letFwdN=" + intToStr(listLen(@letFwdDefsRev))
+        + " fwdCap=" + intToStr((tP7_fwd - tP7_rig) / 1000000)
+        + " cleanUpd=" + intToStr(mapLen(cleanUpdatedForms))
+        + " zonk=" + intToStr((tP7End - tP7_fwd) / 1000000));
 
     // Soundness guard for intra-package module cache: snapshot & compare canonical post-Pass-6
     // cross-file-visible root schemes (`VisPublic` or unqualified entry-module defs) AFTER all
