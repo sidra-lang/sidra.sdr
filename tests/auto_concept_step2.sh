@@ -831,4 +831,221 @@ for mode in nocache warm; do
     done
 done
 
-echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri & SIDRA_JOBS=1/4 parity)"
+# ============================================================================
+# 7. Astra R1 Regressions (P1-1 Phantom+Contra, P1-2 Explicit KCap Box c, P1-3 Branching Given DAG)
+# ============================================================================
+
+# 7.1 P1-1: Outer contravariant ADT holding Phantom witness cannot bypass Send
+cat > "$TMP_DIR/r1_p1_1_witness.sdr" << 'EOF'
+data Phantom a { Phantom }
+data Wrap a { tag: Phantom a, consume: a -> Int }
+def mkP(_: a): Phantom a = Phantom
+def (Send a) => need(p: Phantom a): Void = ()
+def accept(w: Wrap (() ->[Send] Int)): Void = need(w.tag)
+def main(): Void = {
+    let x = cell 0;
+    let p = mkP(() -> @x);
+    let w = Wrap { tag: p, consume: f -> f() };
+    accept(w)
+}
+EOF
+assert_check_err "r1_p1_1_witness" "$TMP_DIR/r1_p1_1_witness.sdr" "No instance of 'Send'"
+
+cat > "$TMP_DIR/r1_p1_1_witness_direct.sdr" << 'EOF'
+data Phantom a { Phantom }
+data Wrap a { tag: Phantom a, consume: a -> Int }
+def mkP(_: a): Phantom a = Phantom
+def (Send a) => need(p: Phantom a): Void = ()
+def main(): Void = {
+    let x = cell 0;
+    let p = mkP(() -> @x);
+    let w = Wrap { tag: p, consume: f -> f() };
+    need(w.tag)
+}
+EOF
+assert_check_err "r1_p1_1_witness_direct" "$TMP_DIR/r1_p1_1_witness_direct.sdr" "No instance of 'Send'"
+
+# Multi-layer nested phantom inside contravariant wrapper
+cat > "$TMP_DIR/r1_p1_1_witness_nested.sdr" << 'EOF'
+data Phantom a { Phantom }
+data Inner a { tag: Phantom a }
+data Outer a { inner: Inner a, consume: a -> Int }
+def mkP(_: a): Phantom a = Phantom
+def (Send a) => need(p: Phantom a): Void = ()
+def accept(o: Outer (() ->[Send] Int)): Void = need(o.inner.tag)
+def main(): Void = {
+    let x = cell 0;
+    let p = mkP(() -> @x);
+    let o = Outer { inner: Inner { tag: p }, consume: f -> f() };
+    accept(o)
+}
+EOF
+assert_check_err "r1_p1_1_witness_nested" "$TMP_DIR/r1_p1_1_witness_nested.sdr" "No instance of 'Send'"
+
+# Vacuous recursive phantom parameter inside contravariant wrapper
+cat > "$TMP_DIR/r1_p1_1_witness_vacuous.sdr" << 'EOF'
+data Vac a { Step(Vac a), End }
+data WrapVac a { v: Vac a, consume: a -> Int }
+def mkV(_: a): Vac a = End
+def (Send a) => needV(v: Vac a): Void = ()
+def acceptV(w: WrapVac (() ->[Send] Int)): Void = needV(w.v)
+def main(): Void = {
+    let x = cell 0;
+    let v = mkV(() -> @x);
+    let w = WrapVac { v: v, consume: f -> f() };
+    acceptV(w)
+}
+EOF
+assert_check_err "r1_p1_1_witness_vacuous" "$TMP_DIR/r1_p1_1_witness_vacuous.sdr" "No instance of 'Send'"
+
+# 7.2 P1-2: Explicit KCap ADT `data Box c { fn: () ->[c] Int }` is branch-order independent
+cat > "$TMP_DIR/r1_p1_2_expcov.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Box c { fn: () ->[c] Int }
+def test(cond: Bool, strong: () ->[Send] Int): Int = {
+    let x = cell 0;
+    let a = Box { fn: strong };
+    let b = Box { fn: () -> @x };
+    let y = if (cond) a else b;
+    (y.fn)() + await(spawn(a.fn))
+}
+def main(): Void = { if (test(true, () -> 1) != 2) panic("bad") else () }
+EOF
+assert_check_ok "r1_p1_2_expcov" "$TMP_DIR/r1_p1_2_expcov.sdr"
+
+cat > "$TMP_DIR/r1_p1_2_expcov_rev.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Box c { fn: () ->[c] Int }
+def test(cond: Bool, strong: () ->[Send] Int): Int = {
+    let x = cell 0;
+    let a = Box { fn: strong };
+    let b = Box { fn: () -> @x };
+    let y = if (cond) b else a;
+    (y.fn)() + await(spawn(a.fn))
+}
+def main(): Void = { if (test(false, () -> 1) != 2) panic("bad") else () }
+EOF
+assert_check_ok "r1_p1_2_expcov_rev" "$TMP_DIR/r1_p1_2_expcov_rev.sdr"
+
+cat > "$TMP_DIR/r1_p1_2_expcov_bad1.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Box c { fn: () ->[c] Int }
+def test(cond: Bool, strong: () ->[Send] Int): Int = {
+    let x = cell 0;
+    let a = Box { fn: strong };
+    let b = Box { fn: () -> @x };
+    let y = if (cond) a else b;
+    (y.fn)() + await(spawn(y.fn))
+}
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_2_expcov_bad1" "$TMP_DIR/r1_p1_2_expcov_bad1.sdr" "No instance of 'Send'"
+
+cat > "$TMP_DIR/r1_p1_2_expcov_bad2.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Box c { fn: () ->[c] Int }
+def test(cond: Bool, strong: () ->[Send] Int): Int = {
+    let x = cell 0;
+    let a = Box { fn: strong };
+    let b = Box { fn: () -> @x };
+    let y = if (cond) b else a;
+    (y.fn)() + await(spawn(y.fn))
+}
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_2_expcov_bad2" "$TMP_DIR/r1_p1_2_expcov_bad2.sdr" "No instance of 'Send'"
+
+cat > "$TMP_DIR/r1_p1_2_onlyc_ok.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Box c { fn: () ->[c] Int }
+def join1(cond: Bool, a: Box c1, b: Box c2): Int = {
+    let y = if (cond) a else b;
+    (y.fn)() + await(spawn(a.fn))
+}
+def join2(cond: Bool, a: Box c1, b: Box c2): Int = {
+    let y = if (cond) b else a;
+    (y.fn)() + await(spawn(a.fn))
+}
+def main(): Void = {
+    let x = cell 5;
+    let r1 = join1(true, Box { fn: () -> 2 }, Box { fn: () -> @x });
+    let r2 = join2(false, Box { fn: () -> 2 }, Box { fn: () -> @x });
+    if (r1 + r2 != 8) panic("bad onlyc") else ()
+}
+EOF
+assert_check_ok "r1_p1_2_onlyc_ok" "$TMP_DIR/r1_p1_2_onlyc_ok.sdr"
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p1_2_onlyc_ok$EXE_EXT" "$TMP_DIR/r1_p1_2_onlyc_ok.sdr"
+"$TMP_DIR/r1_p1_2_onlyc_ok$EXE_EXT"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/r1_p1_2_onlyc_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Box c { fn: () ->[c] Int }
+def join(cond: Bool, a: Box c1, b: Box c2): Int = {
+    let y = if (cond) a else b;
+    (y.fn)() + await(spawn(a.fn))
+}
+def main(): Void = {
+    let x = cell 0;
+    let _ = join(true, Box { fn: () -> @x }, Box { fn: () -> 2 });
+    ()
+}
+EOF
+assert_check_err "r1_p1_2_onlyc_bad" "$TMP_DIR/r1_p1_2_onlyc_bad.sdr" "No instance of 'Send'"
+
+# Contravariant explicit KCap ADT (`ContraBox c`)
+cat > "$TMP_DIR/r1_p1_2_contrabox_bad.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data ContraBox c { run: (() ->[c] Int) -> Int }
+def feedLocal(cb: ContraBox c): Int = {
+    let x = cell 0;
+    (cb.run)(() -> @x)
+}
+def main(): Void = {
+    let cSend = ContraBox { run: (f: () ->[Send] Int) -> await(spawn(f)) };
+    let _ = feedLocal(cSend);
+    ()
+}
+EOF
+assert_check_err "r1_p1_2_contrabox_bad" "$TMP_DIR/r1_p1_2_contrabox_bad.sdr" "No instance of 'Send'"
+
+# 7.3 P1-3: Branching recursive `given` auto-concept DAG stays polynomial (no 2^N blowup)
+python3 - "$TMP_DIR" << 'PY'
+import sys
+from pathlib import Path
+d = Path(sys.argv[1])
+n = 24
+header = "".join(
+    f"data Nest{i} a {{ L{i}(Nest{i-1} (List a)), R{i}(Nest{i-1} (Option a)) }}\n"
+    for i in range(1, n + 1)
+)
+(d / "r1_p1_3_dag24_ok.sdr").write_text(
+    "use std.option.{Option, Some, None}\n"
+    "data Nest0 a { End }\n" + header +
+    f"def (Send (Nest{n} a)) => demo(x: Nest{n} a): Nest{n} a = x\n"
+    "def main(): Void = ()\n"
+)
+(d / "r1_p1_3_dag24_forced_bad.sdr").write_text(
+    "use std.option.{Option, Some, None}\n"
+    "data Nest0 a { End, Val(a) }\n" + header +
+    f"def (Send (Nest{n} (() ->[c] Int))) => bad(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{\n"
+    "    let k = cell 0;\n"
+    "    () -> @k\n"
+    "}\n"
+    "def main(): Void = ()\n"
+)
+(d / "r1_p1_3_dag24_unforced_ok.sdr").write_text(
+    "use std.option.{Option, Some, None}\n"
+    "data Nest0 a { End }\n" + header +
+    f"def (Send (Nest{n} (() ->[c] Int))) => ok(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{\n"
+    "    let k = cell 0;\n"
+    "    () -> @k\n"
+    "}\n"
+    "def main(): Void = ()\n"
+)
+PY
+assert_check_ok "r1_p1_3_dag24_ok" "$TMP_DIR/r1_p1_3_dag24_ok.sdr"
+assert_check_err "r1_p1_3_dag24_forced_bad" "$TMP_DIR/r1_p1_3_dag24_forced_bad.sdr" "No instance of 'Send'"
+assert_check_ok "r1_p1_3_dag24_unforced_ok" "$TMP_DIR/r1_p1_3_dag24_unforced_ok.sdr"
+
+echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1 regressions)"

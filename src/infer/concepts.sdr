@@ -57,7 +57,7 @@ use infer.unify.{
     freshVar, freshModeVar, typeErr, typeErrHint, typeErrNotes, returnPatErr,
     applyExplicitSubst, applyExplicitSubstList,
     zonkType, zonkTypeList, zonkScheme,
-    unifyTypeLists, unifyTypes, flowTypes, adtArgVarianceAtApp, combineFlowDir,
+    unifyTypeLists, unifyTypes, flowTypes, adtArgVarianceAtApp, adtParamIsCap, combineFlowDir,
     renameTypeListForOverlap, overlapUnifyLists, overlapZonkList,
     expandTypeListInner, expandScheme, buildPairMap, isTypeArgMutablePosAtApp,
     freshKindVar, zonkKind, unifyKinds, defaultKindToStar,
@@ -116,10 +116,21 @@ def collectCapParamNamesInType(ctx: InferCtx, ty: Type, out: Map String Bool): V
     TyTuple(es) -> forEach(es, e -> collectCapParamNamesInType(ctx, e, out)),
     TyComp(_, _) -> {
         let (head, args) = unrollTyComp(ty, Nil);
-        match (head, args) {
-            (TyCon(nm), Cons(TyVar(v), rest)) if (ctxIsModeAdt(ctx, nm) && !isModeVarName(v)) -> {
-                mapInsert(out, v, true);
-                forEach(rest, a -> collectCapParamNamesInType(ctx, a, out))
+        match head {
+            TyCon(nm) -> {
+                let idx = cell 0;
+                forEach(args, a -> {
+                    let ci = @idx;
+                    idx <- ci + 1;
+                    if (adtParamIsCap(ctx, nm, ci)) {
+                        match a {
+                            TyVar(v) if (!isModeVarName(v)) -> mapInsert(out, v, true),
+                            _ -> (),
+                        }
+                    } else {
+                        collectCapParamNamesInType(ctx, a, out)
+                    }
+                })
             },
             _ -> {
                 collectCapParamNamesInType(ctx, head, out);
@@ -1866,6 +1877,183 @@ def dischargeTryFromConstraint(
     }
 }
 
+def anyPosConceptInstCanUnify(ctx: InferCtx, cname: String, zt: Type): Bool =
+    match ctx.frozenCtx {
+        Some(_) -> any(ctxFrozenInstancesForConcept(ctx, cname), (fi: FrozenInstanceInfo) ->
+            !fi.fiiIsNegative && instancesOverlap(fi.fiiTargetTypes, [zt])
+        ),
+        None -> any(instancesForConcept(ctx, cname), (inst: InstanceInfo) ->
+            !inst.isNegative && instancesOverlap(inst.targetTypes, [zt])
+        ),
+    }
+
+def collectForcedReachableInField(
+    ctx: InferCtx,
+    cinfo: ConceptSpecInfo,
+    ty: Type,
+    seen: Map String Bool,
+    queueRev: Cell (List (String, Int))
+): Void = match ty {
+    TyArr(m, _, _) ->
+        if (!anyPosConceptInstCanUnify(ctx, cinfo.csiConceptName, ty)) {
+            collectForcedReachableInField(ctx, cinfo, m, seen, queueRev)
+        },
+    TyTuple(es) ->
+        if (!anyPosConceptInstCanUnify(ctx, cinfo.csiConceptName, ty)) {
+            forEach(es, e -> collectForcedReachableInField(ctx, cinfo, e, seen, queueRev))
+        },
+    TyComp(_, _) ->
+        if (!anyPosConceptInstCanUnify(ctx, cinfo.csiConceptName, ty)) {
+            let (head, args) = unrollTyComp(ty, Nil);
+            match head {
+                TyCon(nm) -> match ctxGetAdt(ctx, nm) {
+                    Some(ainfo) ->
+                        if (isAutoConceptTransparentToAdt(cinfo, ainfo)) {
+                            let idx = cell 0;
+                            forEach(args, a -> {
+                                let ci = @idx;
+                                idx <- ci + 1;
+                                let pk = nm + "#" + intToStr(ci);
+                                if (!mapContains(seen, pk)) {
+                                    mapInsert(seen, pk, true);
+                                    queueRev <- Cons((nm, ci), @queueRev)
+                                };
+                                collectForcedReachableInField(ctx, cinfo, a, seen, queueRev)
+                            })
+                        },
+                    None -> forEach(args, a -> collectForcedReachableInField(ctx, cinfo, a, seen, queueRev)),
+                },
+                _ -> (),
+            }
+        },
+    _ -> (),
+}
+
+def fieldForcesParamUnder(
+    ctx: InferCtx,
+    cinfo: ConceptSpecInfo,
+    pname: String,
+    ty: Type,
+    forced: Map String Bool
+): Bool = match ty {
+    TyVar(v) -> v == pname,
+    TyArr(m, _, _) ->
+        !anyPosConceptInstCanUnify(ctx, cinfo.csiConceptName, ty)
+        && fieldForcesParamUnder(ctx, cinfo, pname, m, forced),
+    TyTuple(es) ->
+        !anyPosConceptInstCanUnify(ctx, cinfo.csiConceptName, ty)
+        && any(es, e -> fieldForcesParamUnder(ctx, cinfo, pname, e, forced)),
+    TyComp(_, _) ->
+        if (anyPosConceptInstCanUnify(ctx, cinfo.csiConceptName, ty)) false
+        else {
+            let (head, args) = unrollTyComp(ty, Nil);
+            match head {
+                TyCon(nm) -> match ctxGetAdt(ctx, nm) {
+                    Some(ainfo) ->
+                        if (!isAutoConceptTransparentToAdt(cinfo, ainfo)) false
+                        else {
+                            let idx = cell 0;
+                            let hit = cell false;
+                            forEach(args, a -> {
+                                let ci = @idx;
+                                idx <- ci + 1;
+                                if (!@hit && mapContains(forced, nm + "#" + intToStr(ci))) {
+                                    if (fieldForcesParamUnder(ctx, cinfo, pname, a, forced)) {
+                                        hit <- true
+                                    }
+                                }
+                            });
+                            @hit
+                        },
+                    None -> any(args, a -> fieldForcesParamUnder(ctx, cinfo, pname, a, forced)),
+                },
+                _ -> false,
+            }
+        },
+    _ -> false,
+}
+
+// Finite-state polynomial check: does `cinfo (rootAdt ...)` structurally force
+// `cinfo` on parameter `rootIdx` without expanding syntactic nested type instances?
+def adtParamStructurallyForcedByAuto(
+    ctx: InferCtx,
+    cinfo: ConceptSpecInfo,
+    rootAdt: String,
+    rootIdx: Int,
+    memo: Map String Bool
+): Bool = {
+    let rootKey = cinfo.csiConceptName + "|" + rootAdt + "#" + intToStr(rootIdx);
+    match mapGet(memo, rootKey) {
+        Some(res) -> res,
+        None -> {
+            let seen: Map String Bool = mapNew();
+            let allNodesRev: Cell (List (String, Int)) = cell Nil;
+            let qHead: Cell (List (String, Int)) = cell Cons((rootAdt, rootIdx), Nil);
+            let qTailRev: Cell (List (String, Int)) = cell Nil;
+            mapInsert(seen, rootAdt + "#" + intToStr(rootIdx), true);
+            while (true) {
+                let nextOpt = match @qHead {
+                    Cons(h, t) -> { qHead <- t; Some(h) },
+                    Nil -> match listRev(@qTailRev) {
+                        Nil -> None,
+                        Cons(h, t) -> { qTailRev <- Nil; qHead <- t; Some(h) },
+                    },
+                };
+                match nextOpt {
+                    None -> break,
+                    Some((curAdt, curIdx)) -> {
+                        allNodesRev <- Cons((curAdt, curIdx), @allNodesRev);
+                        match ctxGetAdt(ctx, curAdt) {
+                            Some(ainfo) if (isAutoConceptTransparentToAdt(cinfo, ainfo)) ->
+                                forEach(ainfo.variants, (vi: VariantInfo) ->
+                                    forEach(vi.fieldTypes, ft ->
+                                        collectForcedReachableInField(ctx, cinfo, ft, seen, qTailRev)
+                                    )
+                                ),
+                            _ -> (),
+                        }
+                    },
+                }
+            };
+            // Reverse BFS order visits leaves before parents so DAGs converge in 1 pass.
+            let nodesBottomUp = @allNodesRev;
+            let forced: Map String Bool = mapNew();
+            let changed = cell true;
+            while (@changed) {
+                changed <- false;
+                forEach(nodesBottomUp, pair -> {
+                    let (curAdt, curIdx) = pair;
+                    let pk = curAdt + "#" + intToStr(curIdx);
+                    if (!mapContains(forced, pk)) {
+                        match ctxGetAdt(ctx, curAdt) {
+                            Some(ainfo) if (isAutoConceptTransparentToAdt(cinfo, ainfo)) ->
+                                match lookup(ainfo.typeParams, curIdx) {
+                                    Some(pname) -> {
+                                        let hit = any(ainfo.variants, (vi: VariantInfo) ->
+                                            any(vi.fieldTypes, ft -> fieldForcesParamUnder(ctx, cinfo, pname, ft, forced))
+                                        );
+                                        if (hit) {
+                                            mapInsert(forced, pk, true);
+                                            changed <- true
+                                        }
+                                    },
+                                    None -> (),
+                                },
+                            _ -> (),
+                        }
+                    }
+                })
+            };
+            forEach(nodesBottomUp, pair -> {
+                let (curAdt, curIdx) = pair;
+                let pk = curAdt + "#" + intToStr(curIdx);
+                mapInsert(memo, cinfo.csiConceptName + "|" + pk, mapContains(forced, pk))
+            });
+            mapContains(forced, rootAdt + "#" + intToStr(rootIdx))
+        },
+    }
+}
+
 def checkGivenAutoCapNodeRec(
     ctx: InferCtx,
     cinfo: ConceptSpecInfo,
@@ -1876,45 +2064,54 @@ def checkGivenAutoCapNodeRec(
     wantedAdj: Map String (List (Type, Span, List String)),
     allAdj: Map String (List (Type, Span, List String)),
     residual: ResidualBag,
-    visited: Map String Bool,
+    checkedKeys: Map String Bool,
+    forcedMemo: Map String Bool,
     depth: Int
 ): Result Void String =
     if (depth > 64) Ok(())
     else {
         let cand = zonkType(ctx.subst, cand0);
-        match cand {
+        // Free-variable conservation: only subterms mentioning a key in `wantedAdj` can trigger a check.
+        if (!any(ftvOrdered(cand), fv -> mapContains(wantedAdj, fv))) Ok(())
+        else match cand {
             TyVar(_) -> match capVarKeyOpt(cand) {
-                Some(ck) -> match mapGet(wantedAdj, ck) {
-                    Some(targets) -> tryForEach(targets, entry -> {
-                        let (tTy, tSp, tChain) = entry;
-                        let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [rootCand])]);
-                        dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
-                    }),
-                    None -> Ok(()),
+                Some(ck) if (!mapContains(checkedKeys, ck)) -> {
+                    mapInsert(checkedKeys, ck, true);
+                    match mapGet(wantedAdj, ck) {
+                        Some(targets) -> tryForEach(targets, entry -> {
+                            let (tTy, tSp, tChain) = entry;
+                            let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [rootCand])]);
+                            dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
+                        }),
+                        None -> Ok(()),
+                    }
                 },
-                None -> Ok(()),
+                _ -> Ok(()),
             },
             TyFresh(_) -> match capVarKeyOpt(cand) {
-                Some(ck) -> match mapGet(wantedAdj, ck) {
-                    Some(targets) -> tryForEach(targets, entry -> {
-                        let (tTy, tSp, tChain) = entry;
-                        let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [rootCand])]);
-                        dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
-                    }),
-                    None -> Ok(()),
+                Some(ck) if (!mapContains(checkedKeys, ck)) -> {
+                    mapInsert(checkedKeys, ck, true);
+                    match mapGet(wantedAdj, ck) {
+                        Some(targets) -> tryForEach(targets, entry -> {
+                            let (tTy, tSp, tChain) = entry;
+                            let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [rootCand])]);
+                            dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
+                        }),
+                        None -> Ok(()),
+                    }
                 },
-                None -> Ok(()),
+                _ -> Ok(()),
             },
             TyArr(m, _, _) ->
                 match findMatchedConceptInst(ctx, cinfo.csiConceptName, [cand]) {
                     Some((false, _, _, _, _, _)) -> Ok(()),
-                    _ -> checkGivenAutoCapNodeRec(ctx, cinfo, m, rootCand, given, givenClosure, wantedAdj, allAdj, residual, visited, depth + 1),
+                    _ -> checkGivenAutoCapNodeRec(ctx, cinfo, m, rootCand, given, givenClosure, wantedAdj, allAdj, residual, checkedKeys, forcedMemo, depth + 1),
                 },
             TyTuple(es) ->
                 match findMatchedConceptInst(ctx, cinfo.csiConceptName, [cand]) {
                     Some((false, _, _, _, _, _)) -> Ok(()),
                     _ -> tryForEach(es, e ->
-                        checkGivenAutoCapNodeRec(ctx, cinfo, e, rootCand, given, givenClosure, wantedAdj, allAdj, residual, visited, depth + 1)
+                        checkGivenAutoCapNodeRec(ctx, cinfo, e, rootCand, given, givenClosure, wantedAdj, allAdj, residual, checkedKeys, forcedMemo, depth + 1)
                     ),
                 },
             TyComp(_, _) ->
@@ -1924,20 +2121,23 @@ def checkGivenAutoCapNodeRec(
                         let (ch, cargs) = unrollTyComp(cand, Nil);
                         match ch {
                             TyCon(nm) -> match ctxGetAdt(ctx, nm) {
-                                Some(ainfo) if (isAutoConceptTransparentToAdt(cinfo, ainfo)) -> {
-                                    let vkey = typeIdentityKey(cand);
-                                    if (mapContains(visited, vkey)) Ok(())
+                                Some(ainfo) ->
+                                    if (!isAutoConceptTransparentToAdt(cinfo, ainfo)) Ok(())
                                     else {
-                                        mapInsert(visited, vkey, true);
-                                        let sub = buildPairMap(ainfo.typeParams, cargs);
-                                        tryForEach(ainfo.variants, (vi: VariantInfo) ->
-                                            tryForEach(vi.fieldTypes, ft ->
-                                                checkGivenAutoCapNodeRec(ctx, cinfo, applyExplicitSubst(ft, sub), rootCand, given, givenClosure, wantedAdj, allAdj, residual, visited, depth + 1)
-                                            )
-                                        )
-                                    }
-                                },
-                                _ -> Ok(()),
+                                        let idx = cell 0;
+                                        tryForEach(cargs, arg -> {
+                                            let ci = @idx;
+                                            idx <- ci + 1;
+                                            if (any(ftvOrdered(arg), fv -> mapContains(wantedAdj, fv))
+                                                && adtParamStructurallyForcedByAuto(ctx, cinfo, nm, ci, forcedMemo)) {
+                                                checkGivenAutoCapNodeRec(ctx, cinfo, arg, rootCand, given, givenClosure, wantedAdj, allAdj, residual, checkedKeys, forcedMemo, depth + 1)
+                                            } else Ok(())
+                                        })
+                                    },
+                                None ->
+                                    tryForEach(cargs, arg ->
+                                        checkGivenAutoCapNodeRec(ctx, cinfo, arg, rootCand, given, givenClosure, wantedAdj, allAdj, residual, checkedKeys, forcedMemo, depth + 1)
+                                    ),
                             },
                             _ -> Ok(()),
                         }
@@ -1963,6 +2163,7 @@ def checkGivenAutoAgainstWantedCaps(
                 Cons(_, Cons(_, _)) -> Some(buildGivenFunDepEqSubstFromClosure(ctx, givenClosure)),
                 _ -> None,
             };
+            let forcedMemo: Map String Bool = mapNew();
             tryForEach(givenClosure, (gc: ConstraintSpec) -> match ctxGetConceptSpec(ctx, gc.conceptName) {
                 Some(cinfo) if (cinfo.csiIsAuto) -> match gc.typeArgs {
                     Cons(arg0, Nil) -> {
@@ -1971,8 +2172,9 @@ def checkGivenAutoAgainstWantedCaps(
                             Some(es) -> zonkType(ctx.subst, zonkType(es, z0)),
                             None -> z0,
                         };
-                        checkGivenAutoCapNodeRec(ctx, cinfo, z0, z0, given, givenClosure, wantedAdj, allAdj, residual, mapNew(), 0)?;
-                        if (!typesEqual(zEq, z0)) checkGivenAutoCapNodeRec(ctx, cinfo, zEq, zEq, given, givenClosure, wantedAdj, allAdj, residual, mapNew(), 0)
+                        let checkedKeys: Map String Bool = mapNew();
+                        checkGivenAutoCapNodeRec(ctx, cinfo, z0, z0, given, givenClosure, wantedAdj, allAdj, residual, checkedKeys, forcedMemo, 0)?;
+                        if (!typesEqual(zEq, z0)) checkGivenAutoCapNodeRec(ctx, cinfo, zEq, zEq, given, givenClosure, wantedAdj, allAdj, residual, checkedKeys, forcedMemo, 0)
                         else Ok(())
                     },
                     _ -> Ok(()),
@@ -3392,7 +3594,7 @@ def collectContravariantModeVarsRec(ctx: InferCtx, ty: Type, polarity: Int, outR
                         else if (match headNameOpt { Some(nm) -> isTypeArgMutablePosAtApp(ctx, nm, args, curIdx), None -> true }) 0
                         else combineFlowDir(polarity, v)
                     };
-                if (curIdx == 0 && match headNameOpt { Some(nm) -> ctxIsModeAdt(ctx, nm), None -> false }) {
+                if (match headNameOpt { Some(nm) -> adtParamIsCap(ctx, nm, curIdx), None -> false }) {
                     if (argPol <= 0) {
                         match a {
                             TyVar(v) if (isModeVarName(v)) -> outRev <- Cons(a, @outRev),
