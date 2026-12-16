@@ -4058,4 +4058,291 @@ for n in (22, 40):
 PYEOF
 PASS=$((PASS + 1))
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11 & R12 regressions)"
+# =============================================================================
+# 21. Astra R13 Regressions (S_8 permutation no-SIGSEGV, Pack order-invariance,
+#     & ADT kind-separated partial application validation)
+# =============================================================================
+
+# 21.1 P1-1: 8-param symmetric group permutation S_8 (40,320 orbit) must not SIGSEGV
+cat > "$TMP_DIR/r13_p1_1_s8_ok.sdr" << 'EOF'
+use std.str.intToStr
+data F0 a { item: a }
+data F1 a { item: a }
+data F2 a { item: a }
+data F3 a { item: a }
+data F4 a { item: a }
+data F5 a { item: a }
+data F6 a { item: a }
+data F7 a { item: a }
+data R f0 f1 f2 f3 f4 f5 f6 f7 a {
+    r: Option (R f1 f2 f3 f4 f5 f6 f7 f0 a),
+    s: Option (R f1 f0 f2 f3 f4 f5 f6 f7 a),
+    x0: Option (f0 a), x1: Option (f1 a), x2: Option (f2 a), x3: Option (f3 a),
+    x4: Option (f4 a), x5: Option (f5 a), x6: Option (f6 a), x7: Option (f7 a),
+    value: a
+}
+def need(g: () ->[Send] Int): Int = g()
+def v: R F0 F1 F2 F3 F4 F5 F6 F7 (() -> Int) = R { r: None, s: None, x0: None, x1: None, x2: None, x3: None, x4: None, x5: None, x6: None, x7: None, value: () -> 2 }
+def main(): Void = printLn(intToStr(need(v.value)))
+EOF
+assert_check_ok_jobs "r13_p1_1_s8_ok" "$TMP_DIR/r13_p1_1_s8_ok.sdr" 1
+assert_check_ok_jobs "r13_p1_1_s8_ok" "$TMP_DIR/r13_p1_1_s8_ok.sdr" 4
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r13_p1_1_s8_ok$EXE_EXT" "$TMP_DIR/r13_p1_1_s8_ok.sdr"
+assert_eq "r13_p1_1_s8_ok_native" "2" "$("$TMP_DIR/r13_p1_1_s8_ok$EXE_EXT")"
+
+cat > "$TMP_DIR/r13_p1_1_s8_cell_f7_rot_bad.sdr" << 'EOF'
+data F0 a { item: a }
+data F1 a { item: a }
+data F2 a { item: a }
+data F3 a { item: a }
+data F4 a { item: a }
+data F5 a { item: a }
+data F6 a { item: a }
+data R f0 f1 f2 f3 f4 f5 f6 f7 a {
+    r: Option (R f1 f2 f3 f4 f5 f6 f7 f0 a),
+    s: Option (R f1 f0 f2 f3 f4 f5 f6 f7 a),
+    x0: Option (f0 a),
+    value: a
+}
+def need(g: () ->[Send] Int): Int = g()
+def v: R F0 F1 F2 F3 F4 F5 F6 Cell (() -> Int) = R { r: None, s: None, x0: None, value: () -> 2 }
+def main(): Void = { let _ = need(v.value); () }
+EOF
+assert_check_err_jobs "r13_p1_1_s8_cell_f7_rot_bad" "$TMP_DIR/r13_p1_1_s8_cell_f7_rot_bad.sdr" "Send" 1
+assert_check_err_jobs "r13_p1_1_s8_cell_f7_rot_bad" "$TMP_DIR/r13_p1_1_s8_cell_f7_rot_bad.sdr" "Send" 4
+
+# Stage-2 forced S_8 (40,320 > 4096 cap) and custom auto-concept S_8 must never SIGSEGV
+cat > "$TMP_DIR/r13_p1_1_s8_stage2_cap.sdr" << 'EOF'
+data F0 a { item: a }
+data F1 a { item: a }
+data F2 a { item: a }
+data F3 a { item: a }
+data F4 a { item: a }
+data F5 a { item: a }
+data F6 a { item: a }
+data F7 a { item: a }
+data K1 g a { item: a, dummy: Option (g Int) }
+data K2 g a { item: g a }
+data M k g a { item: k g a, aux: Option (g Int) }
+data R f0 f1 f2 f3 f4 f5 f6 f7 a {
+    r: Option (R f1 f2 f3 f4 f5 f6 f7 f0 a),
+    s: Option (R f1 f0 f2 f3 f4 f5 f6 f7 a),
+    x0: Option (f0 a),
+    d1: Option (M K1 Cell a),
+    d2: Option (M K2 Option a),
+    value: a
+}
+def need(g: () ->[Send] Int): Int = g()
+def v: R F0 F1 F2 F3 F4 F5 F6 F7 (() -> Int) = R { r: None, s: None, x0: None, d1: None, d2: None, value: () -> 2 }
+def main(): Void = { let _ = need(v.value); () }
+EOF
+assert_check_err_jobs "r13_p1_1_s8_stage2_cap" "$TMP_DIR/r13_p1_1_s8_stage2_cap.sdr" "Send" 1
+assert_check_err_jobs "r13_p1_1_s8_stage2_cap" "$TMP_DIR/r13_p1_1_s8_stage2_cap.sdr" "Send" 4
+
+cat > "$TMP_DIR/r13_p1_1_s8_autopos_ok.sdr" << 'EOF'
+auto concept MyAuto a {}
+data F0 a { item: a }
+data F1 a { item: a }
+data F2 a { item: a }
+data F3 a { item: a }
+data F4 a { item: a }
+data F5 a { item: a }
+data F6 a { item: a }
+data F7 a { item: a }
+instance MyAuto (F0 a) {}
+data R f0 f1 f2 f3 f4 f5 f6 f7 a {
+    r: Option (R f1 f2 f3 f4 f5 f6 f7 f0 a),
+    s: Option (R f1 f0 f2 f3 f4 f5 f6 f7 a),
+    x0: Option (f0 a), x1: Option (f1 a), x2: Option (f2 a), x3: Option (f3 a),
+    x4: Option (f4 a), x5: Option (f5 a), x6: Option (f6 a), x7: Option (f7 a),
+    value: a
+}
+def need(g: () ->[Send] Int): Int = g()
+def v: R F0 F1 F2 F3 F4 F5 F6 F7 (() -> Int) = R { r: None, s: None, x0: None, x1: None, x2: None, x3: None, x4: None, x5: None, x6: None, x7: None, value: () -> 2 }
+def main(): Void = { let _ = need(v.value); () }
+EOF
+assert_check_ok_jobs "r13_p1_1_s8_autopos_ok" "$TMP_DIR/r13_p1_1_s8_autopos_ok.sdr" 1
+assert_check_ok_jobs "r13_p1_1_s8_autopos_ok" "$TMP_DIR/r13_p1_1_s8_autopos_ok.sdr" 4
+
+# Stage-2 exact context-sensitive precision & exponential AST doubling node-budget guard
+cat > "$TMP_DIR/r13_p1_1_stage2_dual_ok.sdr" << 'EOF'
+data K1 g a { item: a, dummy: Option (g Int) }
+data K2 g a { item: g a }
+data M k g a { item: k g a, aux: Option (g Int) }
+data Dual a { d1: Option (M K1 Cell a), d2: Option (M K2 Option a), value: a }
+def need(g: () ->[Send] Int): Int = g()
+def v: Dual (() -> Int) = Dual { d1: None, d2: None, value: () -> 2 }
+def main(): Void = { let _ = need(v.value); () }
+EOF
+assert_check_ok_jobs "r13_p1_1_stage2_dual_ok" "$TMP_DIR/r13_p1_1_stage2_dual_ok.sdr" 1
+assert_check_ok_jobs "r13_p1_1_stage2_dual_ok" "$TMP_DIR/r13_p1_1_stage2_dual_ok.sdr" 4
+
+cat > "$TMP_DIR/r13_p1_1_boom_nodecap.sdr" << 'EOF'
+data Pair f g a { x: f a, y: g a }
+data K1 g a { item: a, dummy: Option (g Int) }
+data K2 g a { item: g a }
+data M k g a { item: k g a, aux: Option (g Int) }
+data Boom f a { more: Option (Boom (Pair f f) a), d1: Option (M K1 Cell a), d2: Option (M K2 Option a), value: a }
+def need(g: () ->[Send] Int): Int = g()
+def v: Boom Option (() -> Int) = Boom { more: None, d1: None, d2: None, value: () -> 2 }
+def main(): Void = { let _ = need(v.value); () }
+EOF
+assert_check_err_jobs "r13_p1_1_boom_nodecap" "$TMP_DIR/r13_p1_1_boom_nodecap.sdr" "Send" 1
+
+# 21.2 P1-2: Nested HKT Pack (X^n Stop) Option + w before/after/absent + Cell counterexamples
+python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
+import os, subprocess, sys
+sidra_bin, tmp_dir = sys.argv[1], sys.argv[2]
+
+def make_pack(n, leaf, w_pos, xname="X", with_stage2_decoy=False):
+    xchain = "Stop"
+    for _ in range(n):
+        xchain = f"{xname} ({xchain})"
+    half = n // 2
+    wx = "Stop"
+    for _ in range(half):
+        wx = f"{xname} ({wx})"
+    wy = leaf
+    for _ in range(2 * (n - half)):
+        wy = f"Y ({wy})"
+    if with_stage2_decoy:
+        decoy_defs = (
+            "data K1 g a { item: a, dummy: Option (g Int) }\n"
+            "data K2 g a { item: g a }\n"
+            "data M k g a { item: k g a, aux: Option (g Int) }\n"
+        )
+        t_def = "data T h a { more: Option (h a), d1: Option (M K1 Cell a), d2: Option (M K2 Option a), value: a }\n"
+        t_lit = "T { more: None, d1: None, d2: None, value: () -> 2 }"
+    else:
+        decoy_defs = ""
+        t_def = "data T h a { more: Option (h a), value: a }\n"
+        t_lit = "T { more: None, value: () -> 2 }"
+    wdef = f"def w: T (Pack ({wx}) ({wy})) (() -> Int) = {t_lit}\n"
+    vdef = f"def v: T (Pack ({xchain}) ({leaf})) (() -> Int) = {t_lit}\n"
+    body = (wdef + vdef) if w_pos == "before" else ((vdef + wdef) if w_pos == "after" else vdef)
+    return (
+        decoy_defs + t_def +
+        "data Pack f g a { item: f g a, aux: g a }\n"
+        "data Y g a { item: g a }\n"
+        f"data {xname} f g a {{ item: T (Pack f (Y (Y g))) a }}\n"
+        "data Stop g a { item: g a }\n"
+        "def need(g: () ->[Send] Int): Int = g()\n"
+        + body +
+        "def main(): Void = { let _ = need(v.value); () }\n"
+    )
+
+cases = []
+for n in (8, 9, 12, 24):
+    for pos in ("none", "before", "after"):
+        cases.append((f"r13_p1_2_pack_{n}_{pos}_ok", make_pack(n, "Option", pos), True))
+cases.append(("r13_p1_2_pack_8_XX_ok", make_pack(8, "Option", "none", "XX"), True))
+for pos in ("none", "before", "after"):
+    cases.append((f"r13_p1_2_pack_8_{pos}_cell_bad", make_pack(8, "Cell", pos), False))
+    cases.append((f"r13_p1_2_pack_stage2_8_{pos}_ok", make_pack(8, "Option", pos, with_stage2_decoy=True), True))
+
+for name, code, expect_ok in cases:
+    p = os.path.join(tmp_dir, f"{name}.sdr")
+    with open(p, "w") as f:
+        f.write(code)
+    for jobs in ("1", "4"):
+        r = subprocess.run([sidra_bin, "check", "--no-project", "--no-cache", p], capture_output=True, text=True, env={**os.environ, "SIDRA_JOBS": jobs})
+        if (r.returncode == 0) != expect_ok:
+            sys.stderr.write(f"FAIL [{name} j={jobs}]: expect_ok={expect_ok} rc={r.returncode}\n{r.stdout}{r.stderr}\n")
+            sys.exit(1)
+        if not expect_ok and "Send" not in (r.stdout + r.stderr):
+            sys.stderr.write(f"FAIL [{name} j={jobs}]: expected Send diagnostic\n{r.stdout}{r.stderr}\n")
+            sys.exit(1)
+PYEOF
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/r13_p1_2_pack_deep_cell_bad.sdr" << 'EOF'
+data T h a { more: Option (h a), value: a }
+data Pack f g a { item: f g a, aux: Option (g Int) }
+data Y g a { item: g a }
+data X f g a { item: T (Pack f (Y (Y g))) a }
+data Stop g a { item: g a }
+def need(g: () ->[Send] Int): Int = g()
+def v: T (Pack (X (X (X (X (X (X (X (X Stop)))))))) Cell) (() -> Int) = T { more: None, value: () -> 2 }
+def main(): Void = { let _ = need(v.value); () }
+EOF
+assert_check_err_jobs "r13_p1_2_pack_deep_cell_bad" "$TMP_DIR/r13_p1_2_pack_deep_cell_bad.sdr" "Send" 1
+assert_check_err_jobs "r13_p1_2_pack_deep_cell_bad" "$TMP_DIR/r13_p1_2_pack_deep_cell_bad.sdr" "Send" 4
+
+# 21.3 P1-3: First-order ADT param in `data H f a { x: f a, y: () -> a }` must reject unsaturated Simd/CArray
+cat > "$TMP_DIR/r13_p1_3_simd_bad.sdr" << 'EOF'
+data H f a { x: f a, y: () -> a }
+type Erase a = Int
+type K = Erase (H Option (Simd L4))
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r13_p1_3_simd_bad" "$TMP_DIR/r13_p1_3_simd_bad.sdr" "Simd" 1
+assert_check_err_jobs "r13_p1_3_simd_bad" "$TMP_DIR/r13_p1_3_simd_bad.sdr" "Simd" 4
+
+cat > "$TMP_DIR/r13_p1_3_simd_swap_bad.sdr" << 'EOF'
+type Erase a = Int
+type K = Erase (H Option (Simd L4))
+data H f a { y: () -> a, x: f a }
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r13_p1_3_simd_swap_bad" "$TMP_DIR/r13_p1_3_simd_swap_bad.sdr" "Simd" 1
+assert_check_err_jobs "r13_p1_3_simd_swap_bad" "$TMP_DIR/r13_p1_3_simd_swap_bad.sdr" "Simd" 4
+
+cat > "$TMP_DIR/r13_p1_3_simd_inline_bad.sdr" << 'EOF'
+data H f a { x: f a, y: () -> a }
+type Erase a = Int
+def id(x: Erase (H Option (Simd L4))): Int = x
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r13_p1_3_simd_inline_bad" "$TMP_DIR/r13_p1_3_simd_inline_bad.sdr" "Simd" 1
+assert_check_err_jobs "r13_p1_3_simd_inline_bad" "$TMP_DIR/r13_p1_3_simd_inline_bad.sdr" "Simd" 4
+
+cat > "$TMP_DIR/r13_p1_3_simd_hfa_ok.sdr" << 'EOF'
+data H f a { x: f a, y: () -> a }
+type Erase a = Int
+type K1 = Erase (H Option (Simd L4 Float32))
+type K2 = Erase (H (Simd L4) Float32)
+def id(x: K1, y: K2): Int = x + y
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r13_p1_3_simd_hfa_ok" "$TMP_DIR/r13_p1_3_simd_hfa_ok.sdr" 1
+assert_check_ok_jobs "r13_p1_3_simd_hfa_ok" "$TMP_DIR/r13_p1_3_simd_hfa_ok.sdr" 4
+
+cat > "$TMP_DIR/r13_p1_3_carray_bad.sdr" << 'EOF'
+data H f a { x: f a, y: () -> a }
+type Erase a = Int
+type K = Erase (H Option (CArray N4))
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+for jobs in 1 4; do
+    OUT=$(SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r13_p1_3_carray_bad.sdr" 2>&1 || true)
+    if SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r13_p1_3_carray_bad.sdr" >/dev/null 2>&1; then
+        echo "FAIL [r13_p1_3_carray_bad j=$jobs]: expected --freestanding error" >&2
+        exit 1
+    fi
+    if ! printf '%s' "$OUT" | grep -q "CArray"; then
+        echo "FAIL [r13_p1_3_carray_bad j=$jobs]: expected CArray error, got: $OUT" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+cat > "$TMP_DIR/r13_p1_3_carray_ok.sdr" << 'EOF'
+data H f a { x: f a, y: () -> a }
+type Erase a = Int
+type K1 = Erase (H Option (CArray N4 Int))
+type K2 = Erase (H (CArray N4) Int)
+def id(x: K1, y: K2): Int = x + y
+def main(): Void = ()
+EOF
+for jobs in 1 4; do
+    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r13_p1_3_carray_ok.sdr" >/dev/null 2>&1; then
+        echo "FAIL [r13_p1_3_carray_ok j=$jobs]: expected --freestanding OK" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12 & R13 regressions)"

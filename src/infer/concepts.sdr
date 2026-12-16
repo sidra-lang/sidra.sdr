@@ -2598,76 +2598,247 @@ def typeHasModeVar(ty: Type): Bool = match ty {
     TyArr(m, ps, r) -> typeHasModeVar(m) || any(ps, typeHasModeVar) || typeHasModeVar(r),
 }
 
-def compoundSubtermMatchesAutoPosRec(
+def autoPosPatternHeadMatches(
+    pat: Type,
+    reachCons: Map String Bool,
+    hasTuple: Bool,
+    hasArr: Bool
+): Bool = match pat {
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyTuple(_) -> hasTuple,
+    TyArr(_, _, _) -> hasArr,
+    TyCon(nm) -> mapContains(reachCons, nm),
+    TyComp(_, _) -> {
+        let (head, _) = unrollTyComp(pat, Nil);
+        match head {
+            TyCon(nm) -> mapContains(reachCons, nm),
+            TyVar(_) -> true,
+            TyFresh(_) -> true,
+            _ -> true,
+        }
+    },
+    TyVoid -> true,
+}
+
+def collectReachableHeadsInType(
+    ty: Type,
+    reachCons: Map String Bool,
+    seenAdts: Map String Bool,
+    adtQueue: Cell (List String),
+    hasTuple: Cell Bool,
+    hasArr: Cell Bool
+): Void = match ty {
+    TyCon(nm) -> {
+        mapInsert(reachCons, nm, true);
+        if (!mapContains(seenAdts, nm)) {
+            mapInsert(seenAdts, nm, true);
+            adtQueue <- Cons(nm, @adtQueue)
+        }
+    },
+    TyComp(b, a) -> {
+        collectReachableHeadsInType(b, reachCons, seenAdts, adtQueue, hasTuple, hasArr);
+        collectReachableHeadsInType(a, reachCons, seenAdts, adtQueue, hasTuple, hasArr)
+    },
+    TyTuple(es) -> {
+        hasTuple <- true;
+        forEach(es, e -> collectReachableHeadsInType(e, reachCons, seenAdts, adtQueue, hasTuple, hasArr))
+    },
+    TyArr(m, ps, r) -> {
+        hasArr <- true;
+        collectReachableHeadsInType(m, reachCons, seenAdts, adtQueue, hasTuple, hasArr);
+        forEach(ps, p -> collectReachableHeadsInType(p, reachCons, seenAdts, adtQueue, hasTuple, hasArr));
+        collectReachableHeadsInType(r, reachCons, seenAdts, adtQueue, hasTuple, hasArr)
+    },
+    _ -> (),
+}
+
+def typeClosureMayOverlapAutoPos(ctx: InferCtx, autoPosTargets: List Type, ty: Type): Bool = {
+    let reachCons: Map String Bool = mapNew();
+    let seenAdts: Map String Bool = mapNew();
+    let adtQueue: Cell (List String) = cell Nil;
+    let hasTuple = cell false;
+    let hasArr = cell false;
+    collectReachableHeadsInType(ty, reachCons, seenAdts, adtQueue, hasTuple, hasArr);
+    while (true) {
+        match @adtQueue {
+            Nil -> break,
+            Cons(nm, rest) -> {
+                adtQueue <- rest;
+                match ctxGetAdt(ctx, nm) {
+                    Some(ainfo) ->
+                        forEach(ainfo.variants, (v: VariantInfo) ->
+                            forEach(v.fieldTypes, ft ->
+                                collectReachableHeadsInType(ft, reachCons, seenAdts, adtQueue, hasTuple, hasArr)
+                            )
+                        ),
+                    None -> (),
+                }
+            },
+        }
+    };
+    any(autoPosTargets, pat -> autoPosPatternHeadMatches(pat, reachCons, @hasTuple, @hasArr))
+}
+
+def autoPosAdtStateKey(adtName: String, targs: List Type): String =
+    adtName + "#" + strJoin(listMap(targs, ta ->
+        if (match capVarKeyOpt(ta) { Some(v) -> isModeVarName(v), None -> false }) "$M"
+        else typeIdentityKey(ta)
+    ), ",")
+
+def scanTypeForAutoPosBfs(
     ctx: InferCtx,
     autoPosTargets: List Type,
     ty: Type,
     visitedAdts: Map String Bool,
-    adtMemo: Map String Bool,
-    cycleHit: Cell Bool
-): Bool = match autoPosTargets {
-    Nil -> false,
-    _ ->
-        if (!typeHasModeVar(ty)) false
-        else match ty {
-            TyComp(_, _) ->
-                if (any(autoPosTargets, pat -> instancesOverlap([pat], [ty]))) true
-                else {
-                    let (headTy, targs) = unrollTyComp(ty, Nil);
-                    let argHit = any(targs, ta -> compoundSubtermMatchesAutoPosRec(ctx, autoPosTargets, ta, visitedAdts, adtMemo, cycleHit));
-                    if (argHit) true
-                    else match headTy {
+    stateCount: Cell Int,
+    maxStates: Int,
+    hit: Cell Bool,
+    hitBudget: Cell Bool,
+    queueTailRev: Cell (List (String, List Type))
+): Void =
+    if (@hit || @hitBudget || !typeHasModeVar(ty)) ()
+    else match ty {
+        TyComp(_, _) ->
+            if (any(autoPosTargets, pat -> instancesOverlap([pat], [ty]))) {
+                hit <- true
+            } else {
+                let (headTy, targs) = unrollTyComp(ty, Nil);
+                forEach(targs, ta ->
+                    scanTypeForAutoPosBfs(ctx, autoPosTargets, ta, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev)
+                );
+                if (!@hit && !@hitBudget) {
+                    match headTy {
                         TyCon(adtName) -> match ctxGetAdt(ctx, adtName) {
-                            Some(ainfo) -> {
-                                let mk = adtName + "#" + strJoin(listMap(targs, ta ->
-                                    if (match capVarKeyOpt(ta) { Some(v) -> isModeVarName(v), None -> false }) "$M"
-                                    else typeIdentityKey(ta)
-                                ), ",");
-                                match mapGet(adtMemo, mk) {
-                                    Some(cached) -> cached,
-                                    None ->
-                                        if (mapContains(visitedAdts, mk)) {
-                                            cycleHit <- true;
-                                            false
-                                        } else {
-                                            let isRoot = mapLen(visitedAdts) == 0;
-                                            let localCycle = cell false;
-                                            mapInsert(visitedAdts, mk, true);
-                                            let sub = buildPairMap(ainfo.typeParams, targs);
-                                            let hit = any(ainfo.variants, (v: VariantInfo) ->
-                                                any(v.fieldTypes, ft ->
-                                                    compoundSubtermMatchesAutoPosRec(ctx, autoPosTargets, applyExplicitSubst(ft, sub), visitedAdts, adtMemo, localCycle)
-                                                )
-                                            );
-                                            if (hit) {
-                                                mapInsert(adtMemo, mk, true)
-                                            } else if (isRoot || !@localCycle) {
-                                                mapInsert(adtMemo, mk, false)
-                                            } else {
-                                                cycleHit <- true
-                                            };
-                                            hit
-                                        },
+                            Some(_) -> {
+                                let mk = autoPosAdtStateKey(adtName, targs);
+                                if (!mapContains(visitedAdts, mk)) {
+                                    if (@stateCount >= maxStates) {
+                                        hitBudget <- true
+                                    } else {
+                                        mapInsert(visitedAdts, mk, true);
+                                        stateCount <- @stateCount + 1;
+                                        queueTailRev <- Cons((adtName, targs), @queueTailRev)
+                                    }
                                 }
                             },
-                            None -> false,
+                            None -> (),
                         },
-                        _ -> compoundSubtermMatchesAutoPosRec(ctx, autoPosTargets, headTy, visitedAdts, adtMemo, cycleHit),
+                        _ -> scanTypeForAutoPosBfs(ctx, autoPosTargets, headTy, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev),
                     }
+                }
+            },
+        TyTuple(es) ->
+            if (any(autoPosTargets, pat -> instancesOverlap([pat], [ty]))) {
+                hit <- true
+            } else {
+                forEach(es, e -> scanTypeForAutoPosBfs(ctx, autoPosTargets, e, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev))
+            },
+        TyArr(_, ps, r) ->
+            if (any(autoPosTargets, pat -> instancesOverlap([pat], [ty]))) {
+                hit <- true
+            } else {
+                forEach(ps, p -> scanTypeForAutoPosBfs(ctx, autoPosTargets, p, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev));
+                scanTypeForAutoPosBfs(ctx, autoPosTargets, r, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev)
+            },
+        _ -> (),
+    }
+
+def typeWithinBudget(ty: Type, budget: Cell Int): Bool =
+    if (@budget <= 0) false
+    else {
+        budget <- @budget - 1;
+        match ty {
+            TyComp(b, a) -> typeWithinBudget(b, budget) && typeWithinBudget(a, budget),
+            TyTuple(es) -> all(es, e -> typeWithinBudget(e, budget)),
+            TyArr(m, ps, r) ->
+                typeWithinBudget(m, budget)
+                && all(ps, p -> typeWithinBudget(p, budget))
+                && typeWithinBudget(r, budget),
+            _ -> true,
+        }
+    }
+
+def compoundSubtermMatchesAutoPosUncached(ctx: InferCtx, autoPosTargets: List Type, ty: Type): Bool =
+    if (!typeClosureMayOverlapAutoPos(ctx, autoPosTargets, ty)) false
+    else {
+        let visitedAdts: Map String Bool = mapNew();
+        let stateCount = cell 0;
+        let maxStates = 4096;
+        let hit = cell false;
+        let hitBudget = cell false;
+        let queueHead: Cell (List (String, List Type)) = cell Nil;
+        let queueTailRev: Cell (List (String, List Type)) = cell Nil;
+        scanTypeForAutoPosBfs(ctx, autoPosTargets, ty, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev);
+        while (!@hit && !@hitBudget) {
+            let nextOpt = match @queueHead {
+                Cons(h, t) -> {
+                    queueHead <- t;
+                    Some(h)
                 },
-            TyTuple(es) ->
-                any(autoPosTargets, pat -> instancesOverlap([pat], [ty]))
-                || any(es, e -> compoundSubtermMatchesAutoPosRec(ctx, autoPosTargets, e, visitedAdts, adtMemo, cycleHit)),
-            TyArr(_, ps, r) ->
-                any(autoPosTargets, pat -> instancesOverlap([pat], [ty]))
-                || any(ps, p -> compoundSubtermMatchesAutoPosRec(ctx, autoPosTargets, p, visitedAdts, adtMemo, cycleHit))
-                || compoundSubtermMatchesAutoPosRec(ctx, autoPosTargets, r, visitedAdts, adtMemo, cycleHit),
-            _ -> false,
-        },
-}
+                Nil -> match listRev(@queueTailRev) {
+                    Nil -> None,
+                    Cons(h, t) -> {
+                        queueTailRev <- Nil;
+                        queueHead <- t;
+                        Some(h)
+                    },
+                },
+            };
+            match nextOpt {
+                None -> break,
+                Some((adtName, targs)) -> match ctxGetAdt(ctx, adtName) {
+                    Some(ainfo) -> {
+                        let sub = buildPairMap(ainfo.typeParams, targs);
+                        forEach(ainfo.variants, (v: VariantInfo) ->
+                            forEach(v.fieldTypes, ft ->
+                                if (!@hit && !@hitBudget) {
+                                    let subFt = applyExplicitSubst(ft, sub);
+                                    if (!typeWithinBudget(subFt, cell 4096)) {
+                                        hitBudget <- true
+                                    } else {
+                                        scanTypeForAutoPosBfs(ctx, autoPosTargets, subFt, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev)
+                                    }
+                                }
+                            )
+                        )
+                    },
+                    None -> (),
+                },
+            }
+        };
+        @hit || @hitBudget
+    }
 
 def compoundSubtermMatchesAutoPos(ctx: InferCtx, autoPosTargets: List Type, ty: Type, adtMemo: Map String Bool): Bool =
-    compoundSubtermMatchesAutoPosRec(ctx, autoPosTargets, ty, mapNew(), adtMemo, cell false)
+    match autoPosTargets {
+        Nil -> false,
+        _ ->
+            if (!typeHasModeVar(ty)) false
+            else {
+                let rootKeyOpt = match ty {
+                    TyComp(_, _) -> {
+                        let (h, ts) = unrollTyComp(ty, Nil);
+                        match h {
+                            TyCon(nm) -> Some(autoPosAdtStateKey(nm, ts)),
+                            _ -> None,
+                        }
+                    },
+                    _ -> None,
+                };
+                match rootKeyOpt {
+                    Some(rk) -> match mapGet(adtMemo, rk) {
+                        Some(cached) -> cached,
+                        None -> {
+                            let res = compoundSubtermMatchesAutoPosUncached(ctx, autoPosTargets, ty);
+                            mapInsert(adtMemo, rk, res);
+                            res
+                        },
+                    },
+                    None -> compoundSubtermMatchesAutoPosUncached(ctx, autoPosTargets, ty),
+                }
+            },
+    }
 
 def collectTransitiveLiveCapTargets(
     ctx: InferCtx,

@@ -3027,7 +3027,7 @@ def desugarTypeAliasesRec(
                     Some(_) -> false,
                     None -> {
                         let offset = if (ctxIsModeAdt(ctx, nm) && !peekHasMode) 1 else 0;
-                        adtParamIsHkt(ctx, nm, effIdx + offset)
+                        adtParamAcceptsPartial(ctx, nm, effIdx + offset)
                     },
                 },
                 TyVar(_) -> true,
@@ -3079,7 +3079,7 @@ def desugarTypeAliasesRec(
                                     tryForEach(effArgs, ea -> {
                                         let ci = @vIdx;
                                         vIdx <- ci + 1;
-                                        if (adtParamIsHkt(ctx, name, ci + off)) Ok(())
+                                        if (adtParamAcceptsPartial(ctx, name, ci + off)) Ok(())
                                         else validateTopLevelSaturated(ctx, ea, sp)
                                     })?
                                 },
@@ -3161,231 +3161,699 @@ def listNthTypeOpt(xs: List Type, idx: Int): Option Type = match xs {
     Cons(h, t) -> if (idx == 0) Some(h) else listNthTypeOpt(t, idx - 1),
 }
 
-def varIsHktInTypeRec(
+def kindParamAt(subst: Map String Kind, k: Kind, idx: Int): Option Kind =
+    match zonkKind(subst, k) {
+        KArr(argK, restK) ->
+            if (idx == 0) Some(zonkKind(subst, argK))
+            else kindParamAt(subst, restK, idx - 1),
+        _ -> None,
+    }
+
+def adtParamKnownKindAcceptsPartial(ctx: InferCtx, adtName: String, paramIdx: Int): Option Bool =
+    match ctxGetTyConKind(ctx, adtName) {
+        Some(k) -> match kindParamAt(ctx.kindSubst, k, paramIdx) {
+            Some(KArr(_, _)) -> Some(true),
+            Some(KStar) -> Some(false),
+            Some(KCap) -> Some(false),
+            Some(KVar(_)) -> None,
+            None -> Some(false),
+        },
+        None -> None,
+    }
+
+def collectArrowKindTargetsInType(
     ctx: InferCtx,
     vname: String,
     ty: Type,
     visited: Map String Bool,
-    visitedKeysRev: Cell (List String)
-): Bool = match ty {
-    TyTuple(es) -> any(es, e -> varIsHktInTypeRec(ctx, vname, e, visited, visitedKeysRev)),
-    TyArr(m, ps, r) ->
-        varIsHktInTypeRec(ctx, vname, m, visited, visitedKeysRev)
-        || any(ps, p -> varIsHktInTypeRec(ctx, vname, p, visited, visitedKeysRev))
-        || varIsHktInTypeRec(ctx, vname, r, visited, visitedKeysRev),
-    TyComp(_, _) -> {
-        let (head, args) = unrollTyCompHeadArgs(ty, Nil);
-        if (varOccursInType(vname, head)) true
-        else match head {
-            TyVar(_) -> any(args, a -> varOccursInType(vname, a)),
-            TyFresh(_) -> any(args, a -> varOccursInType(vname, a)),
-            TyCon(nm) -> {
+    hit: Cell Bool,
+    worklist: Cell (List (String, Int))
+): Void =
+    if (@hit || !varOccursInType(vname, ty)) ()
+    else match ty {
+        TyTuple(es) -> forEach(es, e -> collectArrowKindTargetsInType(ctx, vname, e, visited, hit, worklist)),
+        TyArr(m, ps, r) -> {
+            collectArrowKindTargetsInType(ctx, vname, m, visited, hit, worklist);
+            forEach(ps, p -> collectArrowKindTargetsInType(ctx, vname, p, visited, hit, worklist));
+            collectArrowKindTargetsInType(ctx, vname, r, visited, hit, worklist)
+        },
+        TyComp(_, _) -> {
+            let (head, args) = unrollTyCompHeadArgs(ty, Nil);
+            match head {
+                TyVar(hv) if (hv == vname) -> hit <- true,
+                TyCon(nm) -> {
+                    let hasModeArg = match args {
+                        Cons(a0, _) -> isModeTypeArg(a0),
+                        Nil -> false,
+                    };
+                    let offset = if (ctxIsModeAdt(ctx, nm) && !hasModeArg) 1 else 0;
+                    let idx = cell 0;
+                    forEach(args, ta -> {
+                        let curIdx = @idx;
+                        idx <- curIdx + 1;
+                        if (!@hit && varOccursInType(vname, ta)) {
+                            match ta {
+                                TyVar(tv) if (tv == vname) ->
+                                    match adtParamKnownKindAcceptsPartial(ctx, nm, curIdx + offset) {
+                                        Some(true) -> hit <- true,
+                                        Some(false) -> (),
+                                        None -> {
+                                            let nextIdx = curIdx + offset;
+                                            let nk = nm + "#" + intToStr(nextIdx);
+                                            if (!mapContains(visited, nk)) {
+                                                mapInsert(visited, nk, true);
+                                                worklist <- Cons((nm, nextIdx), @worklist)
+                                            }
+                                        },
+                                    },
+                                _ -> collectArrowKindTargetsInType(ctx, vname, ta, visited, hit, worklist),
+                            }
+                        }
+                    })
+                },
+                _ -> {
+                    collectArrowKindTargetsInType(ctx, vname, head, visited, hit, worklist);
+                    forEach(args, a -> collectArrowKindTargetsInType(ctx, vname, a, visited, hit, worklist))
+                },
+            }
+        },
+        _ -> (),
+    }
+
+def adtParamIsArrowKind(ctx: InferCtx, adtName: String, paramIdx: Int): Bool = {
+    let rootKey = adtName + "#" + intToStr(paramIdx);
+    let visited: Map String Bool = mapNew();
+    mapInsert(visited, rootKey, true);
+    let worklist: Cell (List (String, Int)) = cell Cons((adtName, paramIdx), Nil);
+    let hit = cell false;
+    while (!@hit) {
+        match @worklist {
+            Nil -> break,
+            Cons((curAdt, curIdx), rest) -> {
+                worklist <- rest;
+                match getAdtMutInfo(ctx, curAdt) {
+                    None -> (),
+                    Some((tparams, fieldTypes)) -> match listNthStrOpt(tparams, curIdx) {
+                        None -> (),
+                        Some(pname) ->
+                            forEach(fieldTypes, ft ->
+                                collectArrowKindTargetsInType(ctx, pname, ft, visited, hit, worklist)
+                            ),
+                    },
+                }
+            },
+        }
+    };
+    @hit
+}
+
+def adtParamAcceptsPartial(ctx: InferCtx, adtName: String, paramIdx: Int): Bool =
+    match adtParamKnownKindAcceptsPartial(ctx, adtName, paramIdx) {
+        Some(b) -> b,
+        None -> adtParamIsArrowKind(ctx, adtName, paramIdx),
+    }
+
+def collectHktTargetsInType(
+    ctx: InferCtx,
+    vname: String,
+    ty: Type,
+    visited: Map String Bool,
+    visitedKeysRev: Cell (List String),
+    hit: Cell Bool,
+    worklist: Cell (List (String, Int))
+): Void =
+    if (@hit || !varOccursInType(vname, ty)) ()
+    else match ty {
+        TyTuple(es) -> forEach(es, e -> collectHktTargetsInType(ctx, vname, e, visited, visitedKeysRev, hit, worklist)),
+        TyArr(m, ps, r) -> {
+            collectHktTargetsInType(ctx, vname, m, visited, visitedKeysRev, hit, worklist);
+            forEach(ps, p -> collectHktTargetsInType(ctx, vname, p, visited, visitedKeysRev, hit, worklist));
+            collectHktTargetsInType(ctx, vname, r, visited, visitedKeysRev, hit, worklist)
+        },
+        TyComp(_, _) -> {
+            let (head, args) = unrollTyCompHeadArgs(ty, Nil);
+            if (varOccursInType(vname, head)) {
+                hit <- true
+            } else match head {
+                TyVar(_) -> if (any(args, a -> varOccursInType(vname, a))) { hit <- true },
+                TyFresh(_) -> if (any(args, a -> varOccursInType(vname, a))) { hit <- true },
+                TyCon(nm) -> {
+                    let hasModeArg = match args {
+                        Cons(a0, _) -> isModeTypeArg(a0),
+                        Nil -> false,
+                    };
+                    let offset = if (ctxIsModeAdt(ctx, nm) && !hasModeArg) 1 else 0;
+                    let idx = cell 0;
+                    forEach(args, ta -> {
+                        let curIdx = @idx;
+                        idx <- curIdx + 1;
+                        if (!@hit && varOccursInType(vname, ta)) {
+                            let nextIdx = curIdx + offset;
+                            let nk = nm + "#" + intToStr(nextIdx);
+                            match mapGet(@ctx.mutAdtHktMemo, nk) {
+                                Some(true) -> hit <- true,
+                                Some(false) -> (),
+                                None -> if (!mapContains(visited, nk)) {
+                                    mapInsert(visited, nk, true);
+                                    visitedKeysRev <- Cons(nk, @visitedKeysRev);
+                                    worklist <- Cons((nm, nextIdx), @worklist)
+                                },
+                            };
+                            if (!@hit) {
+                                collectHktTargetsInType(ctx, vname, ta, visited, visitedKeysRev, hit, worklist)
+                            }
+                        }
+                    })
+                },
+                _ -> forEach(args, a -> collectHktTargetsInType(ctx, vname, a, visited, visitedKeysRev, hit, worklist)),
+            }
+        },
+        _ -> (),
+    }
+
+def adtParamIsHkt(ctx: InferCtx, adtName: String, paramIdx: Int): Bool = {
+    let rootKey = adtName + "#" + intToStr(paramIdx);
+    match mapGet(@ctx.mutAdtHktMemo, rootKey) {
+        Some(cached) -> cached,
+        None -> {
+            let visited: Map String Bool = mapNew();
+            mapInsert(visited, rootKey, true);
+            let visitedKeysRev: Cell (List String) = cell Cons(rootKey, Nil);
+            let worklist: Cell (List (String, Int)) = cell Cons((adtName, paramIdx), Nil);
+            let hit = cell false;
+            while (!@hit) {
+                match @worklist {
+                    Nil -> break,
+                    Cons((curAdt, curIdx), rest) -> {
+                        worklist <- rest;
+                        match getAdtMutInfo(ctx, curAdt) {
+                            None -> (),
+                            Some((tparams, fieldTypes)) -> match listNthStrOpt(tparams, curIdx) {
+                                None -> (),
+                                Some(pname) ->
+                                    forEach(fieldTypes, ft ->
+                                        collectHktTargetsInType(ctx, pname, ft, visited, visitedKeysRev, hit, worklist)
+                                    ),
+                            },
+                        }
+                    },
+                }
+            };
+            if (@hit) {
+                mapInsert(@ctx.mutAdtHktMemo, rootKey, true);
+                true
+            } else {
+                forEach(@visitedKeysRev, k -> mapInsert(@ctx.mutAdtHktMemo, k, false));
+                false
+            }
+        },
+    }
+}
+
+def applyHktEnvAndScrubBounded(ty: Type, hktEnv: Map String Type, budget: Cell Int): Type =
+    if (@budget <= 0) TyVar("$ext")
+    else {
+        budget <- @budget - 1;
+        match ty {
+            TyVar(v) -> match mapGet(hktEnv, v) {
+                Some(bound) -> bound,
+                None -> TyVar("$ext"),
+            },
+            TyFresh(_) -> TyVar("$ext"),
+            TyComp(b, a) ->
+                TyComp(
+                    applyHktEnvAndScrubBounded(b, hktEnv, budget),
+                    applyHktEnvAndScrubBounded(a, hktEnv, budget)
+                ),
+            TyTuple(es) -> TyTuple(listMap(es, e -> applyHktEnvAndScrubBounded(e, hktEnv, budget))),
+            TyArr(m, ps, r) ->
+                TyArr(
+                    applyHktEnvAndScrubBounded(m, hktEnv, budget),
+                    listMap(ps, p -> applyHktEnvAndScrubBounded(p, hktEnv, budget)),
+                    applyHktEnvAndScrubBounded(r, hktEnv, budget)
+                ),
+            _ -> ty,
+        }
+    }
+
+def canonicalHktTypeKeyBuf(ctx: InferCtx, ty: Type, b: Bytes, budget: Cell Int): Void =
+    if (@budget <= 0) ()
+    else {
+        budget <- @budget - 1;
+        match ty {
+            TyCon(nm) -> bytesPushStr(b, nm),
+            TyVar(_) -> bytesPushStr(b, "?"),
+            TyFresh(_) -> bytesPushStr(b, "?"),
+            TyVoid -> bytesPushStr(b, "_"),
+            TyArr(_, _, _) -> bytesPushStr(b, "->"),
+            TyTuple(es) -> {
+                bytesPushStr(b, "(");
+                bytesPushStr(b, intToStr(listLen(es)));
+                bytesPushStr(b, ")")
+            },
+            TyComp(_, _) -> {
+                let (head, args) = unrollTyCompHeadArgs(ty, Nil);
+                canonicalHktTypeKeyBuf(ctx, head, b, budget);
+                bytesPushStr(b, "(");
+                let headNameOpt = match head { TyCon(nm) -> Some(nm), _ -> None };
+                let hasModeArg = match args {
+                    Cons(a0, _) -> isModeTypeArg(a0),
+                    Nil -> false,
+                };
+                let isMutHead = match headNameOpt {
+                    Some(nm) -> isMutableContainerHead(nm),
+                    None -> false,
+                };
+                let offset = match headNameOpt {
+                    Some(nm) if (ctxIsModeAdt(ctx, nm) && !hasModeArg) -> 1,
+                    _ -> 0,
+                };
+                let idx = cell 0;
+                forEach(args, a -> {
+                    let curIdx = @idx;
+                    idx <- curIdx + 1;
+                    if (curIdx > 0) { bytesPushStr(b, ",") };
+                    let relevant = match headNameOpt {
+                        Some(nm) -> isMutHead || adtParamIsHkt(ctx, nm, curIdx + offset),
+                        None -> true,
+                    };
+                    if (relevant) {
+                        canonicalHktTypeKeyBuf(ctx, a, b, budget)
+                    } else {
+                        bytesPushStr(b, "_")
+                    }
+                });
+                bytesPushStr(b, ")")
+            },
+        }
+    }
+
+def canonicalHktTypeKeyBounded(ctx: InferCtx, ty: Type, budget: Cell Int): String = {
+    let b = bytesWithCap(32);
+    canonicalHktTypeKeyBuf(ctx, ty, b, budget);
+    bytesToString(b)
+}
+
+data CfaAbsVal {
+    CfaCon(String, Int),
+    CfaMut,
+    CfaUnk,
+}
+
+def cfaAbsValKey(v: CfaAbsVal): String = match v {
+    CfaCon(nm, pre) -> "C:" + nm + "#" + intToStr(pre),
+    CfaMut -> "M",
+    CfaUnk -> "U",
+}
+
+def cfaParamIdxOf(tparams: List String, vname: String, idx: Int): Option Int = match tparams {
+    Nil -> None,
+    Cons(h, t) -> if (h == vname) Some(idx) else cfaParamIdxOf(t, vname, idx + 1),
+}
+
+def cfaAddFlow(
+    paramFlow: Map String (List CfaAbsVal),
+    paramFlowKeys: Map String Bool,
+    dstKey: String,
+    val: CfaAbsVal,
+    changed: Cell Bool
+): Void = {
+    let vk = dstKey + "=" + cfaAbsValKey(val);
+    if (!mapContains(paramFlowKeys, vk)) {
+        mapInsert(paramFlowKeys, vk, true);
+        let prev = match mapGet(paramFlow, dstKey) {
+            Some(xs) -> xs,
+            None -> Nil,
+        };
+        mapInsert(paramFlow, dstKey, Cons(val, prev));
+        changed <- true
+    }
+}
+
+def cfaMarkReach(
+    reachSet: Map String Bool,
+    reachList: Cell (List (String, Int)),
+    adtName: String,
+    paramIdx: Int,
+    changed: Cell Bool
+): Void = {
+    let rk = adtName + "#" + intToStr(paramIdx);
+    if (!mapContains(reachSet, rk)) {
+        mapInsert(reachSet, rk, true);
+        reachList <- Cons((adtName, paramIdx), @reachList);
+        changed <- true
+    }
+}
+
+def cfaAbstractType(
+    ctx: InferCtx,
+    ty: Type,
+    curAdtOpt: Option String,
+    curTparams: List String,
+    treatUnknownHktAsMut: Bool,
+    paramFlow: Map String (List CfaAbsVal),
+    paramFlowKeys: Map String Bool,
+    changed: Cell Bool
+): List CfaAbsVal = {
+    let (head, args) = unrollTyCompHeadArgs(ty, Nil);
+    let argc = listLen(args);
+    match head {
+        TyCon(nm) ->
+            if (isMutableContainerHead(nm)) Cons(CfaMut, Nil)
+            else {
                 let hasModeArg = match args {
                     Cons(a0, _) -> isModeTypeArg(a0),
                     Nil -> false,
                 };
                 let offset = if (ctxIsModeAdt(ctx, nm) && !hasModeArg) 1 else 0;
-                let hit = cell false;
-                let idx = cell 0;
-                forEach(args, ta -> {
-                    let curIdx = @idx;
-                    idx <- curIdx + 1;
-                    if (!@hit && varOccursInType(vname, ta)) {
-                        if (adtParamIsHktRec(ctx, nm, curIdx + offset, visited, visitedKeysRev)) {
-                            hit <- true
-                        } else if (varIsHktInTypeRec(ctx, vname, ta, visited, visitedKeysRev)) {
-                            hit <- true
-                        }
+                let kCell = cell 0;
+                forEach(args, arg -> {
+                    let k = @kCell;
+                    kCell <- k + 1;
+                    if (adtParamIsHkt(ctx, nm, k + offset)) {
+                        let argVals = cfaAbstractType(
+                            ctx, arg, curAdtOpt, curTparams, treatUnknownHktAsMut, paramFlow, paramFlowKeys, changed
+                        );
+                        let dstKey = nm + "#" + intToStr(k + offset);
+                        forEach(argVals, av -> cfaAddFlow(paramFlow, paramFlowKeys, dstKey, av, changed))
                     }
                 });
-                @hit
+                match getAdtMutInfo(ctx, nm) {
+                    Some((nmParams, _)) if (argc + offset < listLen(nmParams)) ->
+                        Cons(CfaCon(nm, argc + offset), Nil),
+                    _ -> Nil,
+                }
             },
-            _ -> any(args, a -> varIsHktInTypeRec(ctx, vname, a, visited, visitedKeysRev)),
-        }
-    },
-    _ -> false,
+        TyVar(hv) -> match curAdtOpt {
+            Some(curAdt) -> match cfaParamIdxOf(curTparams, hv, 0) {
+                Some(hvIdx) -> {
+                    let hvVals = match mapGet(paramFlow, curAdt + "#" + intToStr(hvIdx)) {
+                        Some(vs) -> vs,
+                        None -> Nil,
+                    };
+                    if (argc == 0) hvVals
+                    else {
+                        let outRev: Cell (List CfaAbsVal) = cell Nil;
+                        forEach(hvVals, av -> match av {
+                            CfaMut -> outRev <- Cons(CfaMut, @outRev),
+                            CfaUnk -> outRev <- Cons(CfaUnk, @outRev),
+                            CfaCon(nm, pre) -> {
+                                let kCell = cell 0;
+                                forEach(args, arg -> {
+                                    let k = @kCell;
+                                    kCell <- k + 1;
+                                    if (adtParamIsHkt(ctx, nm, pre + k)) {
+                                        let argVals = cfaAbstractType(
+                                            ctx, arg, curAdtOpt, curTparams, treatUnknownHktAsMut, paramFlow, paramFlowKeys, changed
+                                        );
+                                        let dstKey = nm + "#" + intToStr(pre + k);
+                                        forEach(argVals, aav -> cfaAddFlow(paramFlow, paramFlowKeys, dstKey, aav, changed))
+                                    }
+                                });
+                                match getAdtMutInfo(ctx, nm) {
+                                    Some((nmParams, _)) if (pre + argc < listLen(nmParams)) ->
+                                        outRev <- Cons(CfaCon(nm, pre + argc), @outRev),
+                                    _ -> (),
+                                }
+                            },
+                        });
+                        @outRev
+                    }
+                },
+                None -> if (treatUnknownHktAsMut) Cons(CfaUnk, Nil) else Nil,
+            },
+            None -> if (treatUnknownHktAsMut) Cons(CfaUnk, Nil) else Nil,
+        },
+        TyFresh(_) -> if (treatUnknownHktAsMut) Cons(CfaUnk, Nil) else Nil,
+        _ -> Nil,
+    }
 }
 
-def adtParamIsHktRec(
+def cfaScanFieldType(
+    ctx: InferCtx,
+    curAdt: String,
+    curTparams: List String,
+    pname: String,
+    ty: Type,
+    treatUnknownHktAsMut: Bool,
+    paramFlow: Map String (List CfaAbsVal),
+    paramFlowKeys: Map String Bool,
+    reachSet: Map String Bool,
+    reachList: Cell (List (String, Int)),
+    changed: Cell Bool,
+    hitMut: Cell Bool
+): Void =
+    if (@hitMut || !varOccursInType(pname, ty)) ()
+    else match ty {
+        TyTuple(es) ->
+            forEach(es, e -> cfaScanFieldType(ctx, curAdt, curTparams, pname, e, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut)),
+        TyArr(m, ps, r) -> {
+            cfaScanFieldType(ctx, curAdt, curTparams, pname, m, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut);
+            forEach(ps, p -> cfaScanFieldType(ctx, curAdt, curTparams, pname, p, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut));
+            cfaScanFieldType(ctx, curAdt, curTparams, pname, r, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut)
+        },
+        TyComp(_, _) -> {
+            let (head, args) = unrollTyCompHeadArgs(ty, Nil);
+            match head {
+                TyCon(nm) if (isMutableContainerHead(nm)) ->
+                    if (any(args, a -> varOccursInType(pname, a))) { hitMut <- true },
+                TyCon(nm) -> {
+                    let hasModeArg = match args {
+                        Cons(a0, _) -> isModeTypeArg(a0),
+                        Nil -> false,
+                    };
+                    let offset = if (ctxIsModeAdt(ctx, nm) && !hasModeArg) 1 else 0;
+                    let kCell = cell 0;
+                    forEach(args, ta -> {
+                        let k = @kCell;
+                        kCell <- k + 1;
+                        if (!@hitMut && varOccursInType(pname, ta)) {
+                            cfaMarkReach(reachSet, reachList, nm, k + offset, changed);
+                            let jCell = cell 0;
+                            forEach(args, aj -> {
+                                let j = @jCell;
+                                jCell <- j + 1;
+                                if (j != k && adtParamIsHkt(ctx, nm, j + offset)) {
+                                    let jVals = cfaAbstractType(
+                                        ctx, aj, Some(curAdt), curTparams, treatUnknownHktAsMut, paramFlow, paramFlowKeys, changed
+                                    );
+                                    let dstKey = nm + "#" + intToStr(j + offset);
+                                    forEach(jVals, av -> cfaAddFlow(paramFlow, paramFlowKeys, dstKey, av, changed))
+                                }
+                            });
+                            cfaScanFieldType(ctx, curAdt, curTparams, pname, ta, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut)
+                        }
+                    })
+                },
+                TyVar(hv) -> match cfaParamIdxOf(curTparams, hv, 0) {
+                    Some(hvIdx) -> {
+                        if (any(args, a -> varOccursInType(pname, a))) {
+                            let hvVals = match mapGet(paramFlow, curAdt + "#" + intToStr(hvIdx)) {
+                                Some(vs) -> vs,
+                                None -> Nil,
+                            };
+                            forEach(hvVals, av -> if (!@hitMut) {
+                                match av {
+                                    CfaMut -> hitMut <- true,
+                                    CfaUnk -> hitMut <- true,
+                                    CfaCon(nm, pre) -> {
+                                        let kCell = cell 0;
+                                        forEach(args, ta -> {
+                                            let k = @kCell;
+                                            kCell <- k + 1;
+                                            if (!@hitMut && varOccursInType(pname, ta)) {
+                                                cfaMarkReach(reachSet, reachList, nm, pre + k, changed);
+                                                let jCell = cell 0;
+                                                forEach(args, aj -> {
+                                                    let j = @jCell;
+                                                    jCell <- j + 1;
+                                                    if (j != k && adtParamIsHkt(ctx, nm, pre + j)) {
+                                                        let jVals = cfaAbstractType(
+                                                            ctx, aj, Some(curAdt), curTparams, treatUnknownHktAsMut, paramFlow, paramFlowKeys, changed
+                                                        );
+                                                        let dstKey = nm + "#" + intToStr(pre + j);
+                                                        forEach(jVals, aav -> cfaAddFlow(paramFlow, paramFlowKeys, dstKey, aav, changed))
+                                                    }
+                                                })
+                                            }
+                                        })
+                                    },
+                                }
+                            })
+                        };
+                        forEach(args, ta -> cfaScanFieldType(ctx, curAdt, curTparams, pname, ta, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut))
+                    },
+                    None ->
+                        if (treatUnknownHktAsMut && any(args, a -> varOccursInType(pname, a))) {
+                            hitMut <- true
+                        } else {
+                            forEach(args, ta -> cfaScanFieldType(ctx, curAdt, curTparams, pname, ta, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut))
+                        },
+                },
+                TyFresh(_) ->
+                    if (treatUnknownHktAsMut && any(args, a -> varOccursInType(pname, a))) {
+                        hitMut <- true
+                    } else {
+                        forEach(args, ta -> cfaScanFieldType(ctx, curAdt, curTparams, pname, ta, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut))
+                    },
+                _ -> {
+                    cfaScanFieldType(ctx, curAdt, curTparams, pname, head, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut);
+                    forEach(args, ta -> cfaScanFieldType(ctx, curAdt, curTparams, pname, ta, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut))
+                },
+            }
+        },
+        _ -> (),
+    }
+
+// Stage 1: Sound demand-driven 0-CFA fixed point over finite (ADT, param) + (TyCon, preArity).
+// If this returns false, the query provably cannot reach any mutable container along any path.
+def adtParamMayReachMutable0Cfa(
+    ctx: InferCtx,
+    headName: String,
+    appArgs: List Type,
+    argIdx: Int,
+    treatUnknownHktAsMut: Bool
+): Bool = match getAdtMutInfo(ctx, headName) {
+    None -> false,
+    Some((rootParams, _)) -> match listNthStrOpt(rootParams, argIdx) {
+        None -> false,
+        Some(_) -> {
+            let paramFlow: Map String (List CfaAbsVal) = mapNew();
+            let paramFlowKeys: Map String Bool = mapNew();
+            let reachSet: Map String Bool = mapNew();
+            let reachList: Cell (List (String, Int)) = cell Nil;
+            let changed = cell true;
+            let hitMut = cell false;
+            cfaMarkReach(reachSet, reachList, headName, argIdx, changed);
+            let hasModeArg = match appArgs {
+                Cons(a0, _) -> isModeTypeArg(a0),
+                Nil -> false,
+            };
+            let alignedArgs =
+                if (ctxIsModeAdt(ctx, headName) && !hasModeArg) Cons(TyVar(".$m_adt"), appArgs)
+                else appArgs;
+            let jCell = cell 0;
+            forEach(rootParams, _ -> {
+                let j = @jCell;
+                jCell <- j + 1;
+                if (j != argIdx && adtParamIsHkt(ctx, headName, j)) {
+                    match listNthTypeOpt(alignedArgs, j) {
+                        Some(rawArg) -> {
+                            let initVals = cfaAbstractType(
+                                ctx, rawArg, None, Nil, treatUnknownHktAsMut, paramFlow, paramFlowKeys, changed
+                            );
+                            let dstKey = headName + "#" + intToStr(j);
+                            forEach(initVals, av -> cfaAddFlow(paramFlow, paramFlowKeys, dstKey, av, changed))
+                        },
+                        None -> (),
+                    }
+                }
+            });
+            while (@changed && !@hitMut) {
+                changed <- false;
+                let snapshot = @reachList;
+                forEach(snapshot, pair -> if (!@hitMut) {
+                    let (curAdt, curIdx) = pair;
+                    match getAdtMutInfo(ctx, curAdt) {
+                        None -> (),
+                        Some((tparams, fieldTypes)) -> match listNthStrOpt(tparams, curIdx) {
+                            None -> (),
+                            Some(pname) ->
+                                forEach(fieldTypes, ft ->
+                                    cfaScanFieldType(
+                                        ctx, curAdt, tparams, pname, ft, treatUnknownHktAsMut,
+                                        paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut
+                                    )
+                                ),
+                        },
+                    }
+                })
+            };
+            @hitMut
+        },
+    },
+}
+
+def buildMutBfsState(
     ctx: InferCtx,
     adtName: String,
+    appArgs: List Type,
     paramIdx: Int,
-    visited: Map String Bool,
-    visitedKeysRev: Cell (List String)
-): Bool = {
-    let key = adtName + "#" + intToStr(paramIdx);
-    match mapGet(@ctx.mutAdtHktMemo, key) {
-        Some(cached) -> cached,
-        None ->
-            if (mapContains(visited, key)) false
-            else match getAdtMutInfo(ctx, adtName) {
-                None -> false,
-                Some((tparams, fieldTypes)) -> match listNthStrOpt(tparams, paramIdx) {
-                    None -> false,
-                    Some(pname) -> {
-                        mapInsert(visited, key, true);
-                        visitedKeysRev <- Cons(key, @visitedKeysRev);
-                        let res = any(fieldTypes, ft ->
-                            varIsHktInTypeRec(ctx, pname, ft, visited, visitedKeysRev)
-                        );
-                        if (res) {
-                            mapInsert(@ctx.mutAdtHktMemo, key, true);
-                            true
-                        } else false
-                    },
-                },
-            },
-    }
-}
-
-def adtParamIsHkt(ctx: InferCtx, adtName: String, paramIdx: Int): Bool = {
-    let key = adtName + "#" + intToStr(paramIdx);
-    match mapGet(@ctx.mutAdtHktMemo, key) {
-        Some(cached) -> cached,
-        None -> {
-            let visited: Map String Bool = mapNew();
-            let visitedKeysRev: Cell (List String) = cell Nil;
-            let res = adtParamIsHktRec(ctx, adtName, paramIdx, visited, visitedKeysRev);
-            if (!res) {
-                forEach(@visitedKeysRev, k -> mapInsert(@ctx.mutAdtHktMemo, k, false))
+    callerHktEnv: Map String Type,
+    treatUnknownHktAsMut: Bool,
+    hitBudget: Cell Bool
+): Option (String, Map String Type) = match getAdtMutInfo(ctx, adtName) {
+    None -> None,
+    Some((tparams, _)) -> match listNthStrOpt(tparams, paramIdx) {
+        None -> None,
+        Some(_) -> {
+            let hasModeArg = match appArgs {
+                Cons(a0, _) -> isModeTypeArg(a0),
+                Nil -> false,
             };
-            res
+            let alignedArgs =
+                if (ctxIsModeAdt(ctx, adtName) && !hasModeArg) Cons(TyVar(".$m_adt"), appArgs)
+                else appArgs;
+            let nextHktEnv: Map String Type = mapNew();
+            let keyPartsRev: Cell (List String) = cell Nil;
+            let nodeBudget = cell 4096;
+            let jCell = cell 0;
+            forEach(tparams, tp -> {
+                let j = @jCell;
+                jCell <- j + 1;
+                if (!@hitBudget && j != paramIdx && adtParamIsHkt(ctx, adtName, j)) {
+                    match listNthTypeOpt(alignedArgs, j) {
+                        Some(rawArg) -> {
+                            let scrubbed = applyHktEnvAndScrubBounded(rawArg, callerHktEnv, nodeBudget);
+                            if (@nodeBudget <= 0) {
+                                hitBudget <- true
+                            } else {
+                                mapInsert(nextHktEnv, tp, scrubbed);
+                                let keyStr = canonicalHktTypeKeyBounded(ctx, scrubbed, nodeBudget);
+                                if (@nodeBudget <= 0) {
+                                    hitBudget <- true
+                                } else {
+                                    keyPartsRev <- Cons(intToStr(j) + "=" + keyStr, @keyPartsRev)
+                                }
+                            }
+                        },
+                        None -> (),
+                    }
+                }
+            });
+            if (@hitBudget) None
+            else {
+                let baseKey = adtName + "#" + intToStr(paramIdx);
+                let hktSuffix = match listRev(@keyPartsRev) {
+                    Nil -> "",
+                    parts -> "[" + strJoin(parts, ",") + "]",
+                };
+                let unkSuffix = if (treatUnknownHktAsMut) "|u" else "";
+                Some((baseKey + hktSuffix + unkSuffix, nextHktEnv))
+            }
         },
-    }
-}
-
-def applyHktEnvAndScrub(ty: Type, hktEnv: Map String Type): Type = match ty {
-    TyVar(v) -> match mapGet(hktEnv, v) {
-        Some(bound) -> bound,
-        None -> TyVar("$ext"),
-    },
-    TyFresh(_) -> TyVar("$ext"),
-    TyComp(b, a) -> TyComp(applyHktEnvAndScrub(b, hktEnv), applyHktEnvAndScrub(a, hktEnv)),
-    TyTuple(es) -> TyTuple(listMap(es, e -> applyHktEnvAndScrub(e, hktEnv))),
-    TyArr(m, ps, r) ->
-        TyArr(
-            applyHktEnvAndScrub(m, hktEnv),
-            listMap(ps, p -> applyHktEnvAndScrub(p, hktEnv)),
-            applyHktEnvAndScrub(r, hktEnv)
-        ),
-    _ -> ty,
-}
-
-def canonicalHktTypeKeyBuf(ctx: InferCtx, ty: Type, b: Bytes): Void = match ty {
-    TyCon(nm) -> bytesPushStr(b, nm),
-    TyVar(_) -> bytesPushStr(b, "?"),
-    TyFresh(_) -> bytesPushStr(b, "?"),
-    TyVoid -> bytesPushStr(b, "_"),
-    TyArr(_, _, _) -> bytesPushStr(b, "->"),
-    TyTuple(es) -> {
-        bytesPushStr(b, "(");
-        bytesPushStr(b, intToStr(listLen(es)));
-        bytesPushStr(b, ")")
-    },
-    TyComp(_, _) -> {
-        let (head, args) = unrollTyCompHeadArgs(ty, Nil);
-        canonicalHktTypeKeyBuf(ctx, head, b);
-        bytesPushStr(b, "(");
-        let headNameOpt = match head { TyCon(nm) -> Some(nm), _ -> None };
-        let hasModeArg = match args {
-            Cons(a0, _) -> isModeTypeArg(a0),
-            Nil -> false,
-        };
-        let isMutHead = match headNameOpt {
-            Some(nm) -> isMutableContainerHead(nm),
-            None -> false,
-        };
-        let offset = match headNameOpt {
-            Some(nm) if (ctxIsModeAdt(ctx, nm) && !hasModeArg) -> 1,
-            _ -> 0,
-        };
-        let idx = cell 0;
-        forEach(args, a -> {
-            let curIdx = @idx;
-            idx <- curIdx + 1;
-            if (curIdx > 0) { bytesPushStr(b, ",") };
-            let relevant = match headNameOpt {
-                Some(nm) -> isMutHead || adtParamIsHkt(ctx, nm, curIdx + offset),
-                None -> true,
-            };
-            if (relevant) {
-                canonicalHktTypeKeyBuf(ctx, a, b)
-            } else {
-                bytesPushStr(b, "_")
-            }
-        });
-        bytesPushStr(b, ")")
     },
 }
 
-def hktTypeWeight(ctx: InferCtx, ty: Type): Int = match ty {
-    TyComp(_, _) -> {
-        let (head, args) = unrollTyCompHeadArgs(ty, Nil);
-        let hw = hktTypeWeight(ctx, head);
-        let headNameOpt = match head { TyCon(nm) -> Some(nm), _ -> None };
-        let hasModeArg = match args {
-            Cons(a0, _) -> isModeTypeArg(a0),
-            Nil -> false,
-        };
-        let isMutHead = match headNameOpt {
-            Some(nm) -> isMutableContainerHead(nm),
-            None -> false,
-        };
-        let offset = match headNameOpt {
-            Some(nm) if (ctxIsModeAdt(ctx, nm) && !hasModeArg) -> 1,
-            _ -> 0,
-        };
-        let acc = cell hw;
-        let idx = cell 0;
-        forEach(args, a -> {
-            let curIdx = @idx;
-            idx <- curIdx + 1;
-            let relevant = match headNameOpt {
-                Some(nm) -> isMutHead || adtParamIsHkt(ctx, nm, curIdx + offset),
-                None -> true,
-            };
-            if (relevant) {
-                acc <- @acc + hktTypeWeight(ctx, a)
-            }
-        });
-        @acc
-    },
-    TyTuple(es) -> foldl(es, 1, (acc, e) -> acc + hktTypeWeight(ctx, e)),
-    _ -> 1,
-}
-
-def canonicalHktTypeKey(ctx: InferCtx, ty: Type): String = {
-    let b = bytesWithCap(32);
-    canonicalHktTypeKeyBuf(ctx, ty, b);
-    bytesToString(b)
-}
-
-def vecStrictLtRec(xs: List Int, ys: List Int, hasStrict: Bool): Bool = match (xs, ys) {
-    (Nil, Nil) -> hasStrict,
-    (Cons(x, xr), Cons(y, yr)) ->
-        if (x > y) false
-        else vecStrictLtRec(xr, yr, hasStrict || (x < y)),
-    _ -> false,
-}
-
-def varReachesMutableInTypeRec(
+def collectMutBfsSuccsInType(
     ctx: InferCtx,
     vname: String,
     ty: Type,
-    inMut: Bool,
-    hktEnv: Map String Type,
+    curHktEnv: Map String Type,
     treatUnknownHktAsMut: Bool,
-    adtWeightHist: Map String (List (List Int, Int)),
     visited: Map String Bool,
-    visitedKeysRev: Cell (List String),
-    hadApprox: Cell Bool
-): Bool =
-    if (inMut) varOccursInType(vname, ty)
+    stateCount: Cell Int,
+    maxStates: Int,
+    hitMut: Cell Bool,
+    hitBudget: Cell Bool,
+    queueTailRev: Cell (List (String, Int, Map String Type))
+): Void =
+    if (@hitMut || @hitBudget || !varOccursInType(vname, ty)) ()
     else match ty {
         TyComp(_, _) -> {
             let (rawHead, rawArgs) = unrollTyCompHeadArgs(ty, Nil);
             let (head, args) = match rawHead {
-                TyVar(hv) -> match mapGet(hktEnv, hv) {
+                TyVar(hv) -> match mapGet(curHktEnv, hv) {
                     Some(boundHead) -> {
                         let (bh, bArgs) = unrollTyCompHeadArgs(boundHead, Nil);
                         (bh, listAppend(bArgs, rawArgs))
@@ -3396,157 +3864,124 @@ def varReachesMutableInTypeRec(
             };
             match head {
                 TyCon(name) ->
-                    if (isMutableContainerHead(name)) any(args, a -> varOccursInType(vname, a))
-                    else {
+                    if (isMutableContainerHead(name)) {
+                        if (any(args, a -> varOccursInType(vname, a))) { hitMut <- true }
+                    } else {
                         let hasModeArg = match args {
                             Cons(a0, _) -> isModeTypeArg(a0),
                             Nil -> false,
                         };
                         let offset = if (ctxIsModeAdt(ctx, name) && !hasModeArg) 1 else 0;
-                        let hit = cell false;
                         let idx = cell 0;
                         forEach(args, ta -> {
                             let curIdx = @idx;
                             idx <- curIdx + 1;
-                            if (!@hit && varOccursInType(vname, ta)) {
-                                if (adtParamReachesMutableRec(
-                                    ctx, name, args, curIdx + offset, hktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox
-                                )) {
-                                    hit <- true
-                                } else if (varReachesMutableInTypeRec(
-                                    ctx, vname, ta, false, hktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox
-                                )) {
-                                    hit <- true
+                            if (!@hitMut && !@hitBudget && varOccursInType(vname, ta)) {
+                                let nextParamIdx = curIdx + offset;
+                                match buildMutBfsState(ctx, name, args, nextParamIdx, curHktEnv, treatUnknownHktAsMut, hitBudget) {
+                                    Some((nextKey, nextHktEnv)) ->
+                                        if (!mapContains(visited, nextKey)) {
+                                            if (@stateCount >= maxStates) {
+                                                hitBudget <- true
+                                            } else {
+                                                mapInsert(visited, nextKey, true);
+                                                stateCount <- @stateCount + 1;
+                                                queueTailRev <- Cons((name, nextParamIdx, nextHktEnv), @queueTailRev)
+                                            }
+                                        },
+                                    None -> (),
+                                };
+                                if (!@hitMut && !@hitBudget) {
+                                    collectMutBfsSuccsInType(
+                                        ctx, vname, ta, curHktEnv, treatUnknownHktAsMut,
+                                        visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev
+                                    )
                                 }
                             }
-                        });
-                        @hit
+                        })
                     },
                 TyVar(_) ->
-                    if (treatUnknownHktAsMut && any(args, a -> varOccursInType(vname, a))) true
-                    else varReachesMutableInTypeRec(ctx, vname, head, false, hktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox)
-                        || any(args, a -> varReachesMutableInTypeRec(ctx, vname, a, false, hktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox)),
+                    if (treatUnknownHktAsMut && any(args, a -> varOccursInType(vname, a))) {
+                        hitMut <- true
+                    } else {
+                        collectMutBfsSuccsInType(ctx, vname, head, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev);
+                        forEach(args, a -> collectMutBfsSuccsInType(ctx, vname, a, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev))
+                    },
                 TyFresh(_) ->
-                    if (treatUnknownHktAsMut && any(args, a -> varOccursInType(vname, a))) true
-                    else varReachesMutableInTypeRec(ctx, vname, head, false, hktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox)
-                        || any(args, a -> varReachesMutableInTypeRec(ctx, vname, a, false, hktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox)),
-                _ ->
-                    varReachesMutableInTypeRec(ctx, vname, head, false, hktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox)
-                    || any(args, a -> varReachesMutableInTypeRec(ctx, vname, a, false, hktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox)),
+                    if (treatUnknownHktAsMut && any(args, a -> varOccursInType(vname, a))) {
+                        hitMut <- true
+                    } else {
+                        collectMutBfsSuccsInType(ctx, vname, head, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev);
+                        forEach(args, a -> collectMutBfsSuccsInType(ctx, vname, a, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev))
+                    },
+                _ -> {
+                    collectMutBfsSuccsInType(ctx, vname, head, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev);
+                    forEach(args, a -> collectMutBfsSuccsInType(ctx, vname, a, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev))
+                },
             }
         },
         TyTuple(es) ->
-            any(es, e -> varReachesMutableInTypeRec(ctx, vname, e, false, hktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox)),
-        TyArr(m, ps, r) ->
-            varReachesMutableInTypeRec(ctx, vname, m, false, hktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox)
-            || any(ps, p -> varReachesMutableInTypeRec(ctx, vname, p, false, hktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox))
-            || varReachesMutableInTypeRec(ctx, vname, r, false, hktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox),
-        _ -> false,
+            forEach(es, e -> collectMutBfsSuccsInType(ctx, vname, e, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev)),
+        TyArr(m, ps, r) -> {
+            collectMutBfsSuccsInType(ctx, vname, m, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev);
+            forEach(ps, p -> collectMutBfsSuccsInType(ctx, vname, p, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev));
+            collectMutBfsSuccsInType(ctx, vname, r, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev)
+        },
+        _ -> (),
     }
 
-def adtParamReachesMutableRec(
+// Stage 2: Exact context-sensitive heap-worklist BFS (O(1) call stack, bounded state/node budget,
+// never reads intermediate mutParamMemo so distinct queries are 100% declaration-order independent).
+def adtParamReachesMutableBfs(
     ctx: InferCtx,
-    adtName: String,
-    appArgs: List Type,
-    paramIdx: Int,
-    callerHktEnv: Map String Type,
-    treatUnknownHktAsMut: Bool,
-    adtWeightHist: Map String (List (List Int, Int)),
-    visited: Map String Bool,
-    visitedKeysRev: Cell (List String),
-    hadApprox: Cell Bool
-): Bool = match getAdtMutInfo(ctx, adtName) {
-    None -> false,
-    Some((tparams, fieldTypes)) -> match listNthStrOpt(tparams, paramIdx) {
-        None -> false,
-        Some(pname) -> {
-            let hasModeArg = match appArgs {
-                Cons(a0, _) -> isModeTypeArg(a0),
-                Nil -> false,
-            };
-            let alignedArgs =
-                if (ctxIsModeAdt(ctx, adtName) && !hasModeArg) Cons(TyVar(".$m_adt"), appArgs)
-                else appArgs;
-            let nextHktEnv: Map String Type = mapNew();
-            let keyPartsRev: Cell (List String) = cell Nil;
-            let weightVecRev: Cell (List Int) = cell Nil;
-            let jCell = cell 0;
-            forEach(tparams, tp -> {
-                let j = @jCell;
-                jCell <- j + 1;
-                if (j != paramIdx && adtParamIsHkt(ctx, adtName, j)) {
-                    match listNthTypeOpt(alignedArgs, j) {
-                        Some(rawArg) -> {
-                            let scrubbed = applyHktEnvAndScrub(rawArg, callerHktEnv);
-                            mapInsert(nextHktEnv, tp, scrubbed);
-                            weightVecRev <- Cons(hktTypeWeight(ctx, scrubbed), @weightVecRev);
-                            keyPartsRev <- Cons(intToStr(j) + "=" + canonicalHktTypeKey(ctx, scrubbed), @keyPartsRev)
-                        },
+    headName: String,
+    argIdx: Int,
+    initKey: String,
+    initHktEnv: Map String Type,
+    treatUnknownHktAsMut: Bool
+): Bool = {
+    let visited: Map String Bool = mapNew();
+    mapInsert(visited, initKey, true);
+    let queueHead: Cell (List (String, Int, Map String Type)) = cell Cons((headName, argIdx, initHktEnv), Nil);
+    let queueTailRev: Cell (List (String, Int, Map String Type)) = cell Nil;
+    let stateCount = cell 1;
+    let maxStates = 4096;
+    let hitMut = cell false;
+    let hitBudget = cell false;
+    while (!@hitMut && !@hitBudget) {
+        let nextOpt = match @queueHead {
+            Cons(h, t) -> {
+                queueHead <- t;
+                Some(h)
+            },
+            Nil -> match listRev(@queueTailRev) {
+                Nil -> None,
+                Cons(h, t) -> {
+                    queueTailRev <- Nil;
+                    queueHead <- t;
+                    Some(h)
+                },
+            },
+        };
+        match nextOpt {
+            None -> break,
+            Some((curAdt, curParamIdx, curHktEnv)) ->
+                match getAdtMutInfo(ctx, curAdt) {
+                    None -> (),
+                    Some((tparams, fieldTypes)) -> match listNthStrOpt(tparams, curParamIdx) {
                         None -> (),
-                    }
-                }
-            });
-            let baseKey = adtName + "#" + intToStr(paramIdx);
-            let hktSuffix = match listRev(@keyPartsRev) {
-                Nil -> "",
-                parts -> "[" + strJoin(parts, ",") + "]",
-            };
-            let unkSuffix = if (treatUnknownHktAsMut && (hktSuffix != "" || adtParamIsHkt(ctx, adtName, paramIdx))) "|u" else "";
-            let key = baseKey + hktSuffix + unkSuffix;
-            match mapGet(@ctx.mutParamMemo, key) {
-                Some(cached) -> cached,
-                None ->
-                    if (mapContains(visited, key)) false
-                    else if (hktSuffix == "") {
-                        mapInsert(visited, key, true);
-                        visitedKeysRev <- Cons(key, @visitedKeysRev);
-                        let res = any(fieldTypes, ft ->
-                            varReachesMutableInTypeRec(
-                                ctx, pname, ft, false, nextHktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox
-                            )
-                        );
-                        if (res && !@hadApprox) {
-                            mapInsert(@ctx.mutParamMemo, key, true)
-                        };
-                        res
-                    } else {
-                        let curVec = listRev(@weightVecRev);
-                        let prevHist = match mapGet(adtWeightHist, baseKey) {
-                            Some(h) -> h,
-                            None -> Nil,
-                        };
-                        let maxChain = cell 0;
-                        forEach(prevHist, entry -> {
-                            let (prevVec, prevLen) = entry;
-                            if (vecStrictLtRec(prevVec, curVec, false) && prevLen + 1 > @maxChain) {
-                                maxChain <- prevLen + 1
-                            }
-                        });
-                        if (@maxChain >= 8) {
-                            hadApprox <- true;
-                            true
-                        } else {
-                            mapInsert(visited, key, true);
-                            visitedKeysRev <- Cons(key, @visitedKeysRev);
-                            mapInsert(adtWeightHist, baseKey, Cons((curVec, @maxChain), prevHist));
-                            let res = any(fieldTypes, ft ->
-                                varReachesMutableInTypeRec(
-                                    ctx, pname, ft, false, nextHktEnv, treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox
+                        Some(pname) ->
+                            forEach(fieldTypes, ft ->
+                                collectMutBfsSuccsInType(
+                                    ctx, pname, ft, curHktEnv, treatUnknownHktAsMut,
+                                    visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev
                                 )
-                            );
-                            match prevHist {
-                                Nil -> { let _ = mapRemove(adtWeightHist, baseKey); () },
-                                _ -> mapInsert(adtWeightHist, baseKey, prevHist),
-                            };
-                            if (res && !@hadApprox) {
-                                mapInsert(@ctx.mutParamMemo, key, true)
-                            };
-                            res
-                        }
+                            ),
                     },
-            }
-        },
-    },
+                },
+        }
+    };
+    @hitMut || @hitBudget
 }
 
 // `argIdx` is the expanded type-argument index matching `ainfo.typeParams`
@@ -3560,17 +3995,20 @@ pub def isTypeArgMutablePosAtAppEx(
 ): Bool =
     if (isMutableContainerHead(headName)) true
     else {
-        let adtWeightHist: Map String (List (List Int, Int)) = mapNew();
-        let visited: Map String Bool = mapNew();
-        let visitedKeysRev: Cell (List String) = cell Nil;
-        let hadApprox = cell false;
-        let res = adtParamReachesMutableRec(
-            ctx, headName, appArgs, argIdx, mapNew(), treatUnknownHktAsMut, adtWeightHist, visited, visitedKeysRev, hadApprox
-        );
-        if (!res && !@hadApprox) {
-            forEach(@visitedKeysRev, k -> mapInsert(@ctx.mutParamMemo, k, false))
-        };
-        res
+        let initBudgetHit = cell false;
+        match buildMutBfsState(ctx, headName, appArgs, argIdx, mapNew(), treatUnknownHktAsMut, initBudgetHit) {
+            None -> @initBudgetHit,
+            Some((rootKey, initHktEnv)) -> match mapGet(@ctx.mutParamMemo, rootKey) {
+                Some(cached) -> cached,
+                None -> {
+                    let res =
+                        if (!adtParamMayReachMutable0Cfa(ctx, headName, appArgs, argIdx, treatUnknownHktAsMut)) false
+                        else adtParamReachesMutableBfs(ctx, headName, argIdx, rootKey, initHktEnv, treatUnknownHktAsMut);
+                    mapInsert(@ctx.mutParamMemo, rootKey, res);
+                    res
+                },
+            },
+        }
     }
 
 pub def isTypeArgMutablePosAtApp(ctx: InferCtx, headName: String, appArgs: List Type, argIdx: Int): Bool =
