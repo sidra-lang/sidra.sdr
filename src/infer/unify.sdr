@@ -12,8 +12,8 @@ use std.str.{intToStr, strJoin, strStartsWith}
 use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
 use ast.{
     Span,
-    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
-    isModeVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, tyEffEmpty, isEffEmptyType,
+    isModeVarName, isEffVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen,
     isOpaqueCapName, opaqueCapExtraConcepts, mkOpaqueCapType,
     hasAnyTypeVar, materializeFreshVarsInType, materializeFreshVarsInConstraints,
     extractLabelTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, assocLookup, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType, typesEqual,
@@ -21,11 +21,11 @@ use ast.{
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
     VarDecl,
-    MatchArm, EnsuresClause, FnContract,
+    MatchArm, EffectArm, EnsuresClause, FnContract,
     Form, Expr,
     Lit, LitPendingInt, LitInt, LitInt32, LitFloat, LitFloat32,
     ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExMatch, ExField, ExTry,
+    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExMatch, ExHandle, ExField, ExTry,
     ExContract, ExLoopContract, ExAmbigCond,
     Def,
     anyChild, mapChildren
@@ -54,8 +54,33 @@ pub data AdtInfo {
 pub data Kind {
     KStar,
     KCap,
+    KEff,
     KArr(Kind, Kind),
     KVar(String),
+}
+
+pub data EffectOpInfo {
+    EffectOpInfo {
+        eoiName: String,
+        eoiFullName: String,
+        eoiParamTys: List Type,
+        eoiRetTy: Type,
+        eoiPos: Span,
+    },
+}
+
+pub data EffectInfo {
+    EffectInfo {
+        eiName: String,
+        eiTypeParams: List String,
+        eiOps: List EffectOpInfo,
+        eiPos: Span,
+    },
+}
+
+pub data EffConstraint {
+    EffSub(Type, Type, Span),
+    EffSubMinus(Type, List (String, List Type), Type, Span),
 }
 
 pub data ConceptInfo {
@@ -313,8 +338,9 @@ def tySubstCollectPolyOriginsRec(sub: TySubst, ty: Type, acc: Cell (List Int)): 
         tySubstCollectPolyOriginsRec(sub, x, acc)
     },
     TyTuple(ts) -> forEach(ts, t -> tySubstCollectPolyOriginsRec(sub, t, acc)),
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         tySubstCollectPolyOriginsRec(sub, m, acc);
+        tySubstCollectPolyOriginsRec(sub, eff, acc);
         forEach(ps, t -> tySubstCollectPolyOriginsRec(sub, t, acc));
         tySubstCollectPolyOriginsRec(sub, r, acc)
     },
@@ -328,8 +354,9 @@ def tySubstPropagateOriginsToTypeRec(sub: TySubst, ty: Type, origins: List Int):
         tySubstPropagateOriginsToTypeRec(sub, x, origins)
     },
     TyTuple(ts) -> forEach(ts, t -> tySubstPropagateOriginsToTypeRec(sub, t, origins)),
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         tySubstPropagateOriginsToTypeRec(sub, m, origins);
+        tySubstPropagateOriginsToTypeRec(sub, eff, origins);
         forEach(ps, t -> tySubstPropagateOriginsToTypeRec(sub, t, origins));
         tySubstPropagateOriginsToTypeRec(sub, r, origins)
     },
@@ -993,6 +1020,7 @@ pub data ParFrozenCtx {
         pfcDefModOwner: FrozenMap String,
         pfcExplicitFnSigs: FrozenMap Scheme,
         pfcAutoPosTargets: List Type,
+        pfcEffectReg: FrozenMap EffectInfo,
         pfcIsFreestanding: Bool,
     },
 }
@@ -1085,6 +1113,13 @@ pub data InferCtx {
     frozenCtx: Option ParFrozenCtx,
     parNeedSeq: Cell Bool,
     curTvKinds: Cell (Map String Kind),
+    mutEffectReg: Map String EffectInfo,
+    curEffRow: Cell Type,
+    curEffAllowOnlyParamVars: Cell Bool,
+    curDefIsVerified: Cell Bool,
+    effConstraints: Cell (List EffConstraint),
+    deferredEffChecks: Cell (List EffConstraint),
+    effParamVarsRev: Cell (List String),
     isFreestanding: Bool,
 }
 
@@ -1145,9 +1180,9 @@ def canonQueryTypeRec(
         canonQueryTypeRec(b, ren, nextUnif, nextMode, nextRig)
     ),
     TyTuple(es) -> TyTuple(listMap(es, e -> canonQueryTypeRec(e, ren, nextUnif, nextMode, nextRig))),
-    TyArr(m, _, ps, r) -> TyArr(
+    TyArr(m, eff, ps, r) -> TyArr(
         canonQueryTypeRec(m, ren, nextUnif, nextMode, nextRig),
-        TyVoid,
+        canonQueryTypeRec(eff, ren, nextUnif, nextMode, nextRig),
         listMap(ps, p -> canonQueryTypeRec(p, ren, nextUnif, nextMode, nextRig)),
         canonQueryTypeRec(r, ren, nextUnif, nextMode, nextRig)
     ),
@@ -1422,7 +1457,7 @@ pub def stripDotPrefix(name: String): String = {
 pub def typeContainsFresh(t: Type): Bool = match t {
     TyFresh(_) -> true,
     TyTuple(ts) -> any(ts, typeContainsFresh),
-    TyArr(m, _, ps, r) -> typeContainsFresh(m) || any(ps, typeContainsFresh) || typeContainsFresh(r),
+    TyArr(m, eff, ps, r) -> typeContainsFresh(m) || typeContainsFresh(eff) || any(ps, typeContainsFresh) || typeContainsFresh(r),
     TyComp(a, b) -> typeContainsFresh(a) || typeContainsFresh(b),
     _ -> false,
 }
@@ -1647,6 +1682,22 @@ pub def freshModeVar(ctx: InferCtx): Type
     TyFresh(n * 2 + 1)
 }
 
+pub def freshEffVar(ctx: InferCtx): Type = {
+    let n = @ctx.unique + 1;
+    ctx.unique <- n;
+    TyVar(".$e" + intToStr(n))
+}
+
+pub def ctxHasEffects(ctx: InferCtx): Bool = match ctx.frozenCtx {
+    Some(f) -> frozenMapLen(f.pfcEffectReg) > 0,
+    None -> mapLen(ctx.mutEffectReg) > 0,
+}
+
+pub def ctxGetEffect(ctx: InferCtx, name: String): Option EffectInfo = match ctx.frozenCtx {
+    Some(f) -> frozenMapGet(f.pfcEffectReg, name),
+    None -> mapGet(ctx.mutEffectReg, name),
+}
+
 // Ownership predicate kept next to `freshVar` / `freshModeVar` so encoding (`2*n` / `2*n+1`)
 // and ownership comparison (`(slot >> 1) <= baseUnique`) share a single source of truth.
 pub def freshSlotOwnedBefore(slot: Int, baseUnique: Int): Bool =
@@ -1671,9 +1722,9 @@ pub def importTrialTypeRec(ctx: InferCtx, baseUnique: Int, remap: Map Int Type, 
         importTrialTypeRec(ctx, baseUnique, remap, b)
     ),
     TyTuple(es) -> TyTuple(listMap(es, e -> importTrialTypeRec(ctx, baseUnique, remap, e))),
-    TyArr(m, _, ps, r) -> TyArr(
+    TyArr(m, eff, ps, r) -> TyArr(
         importTrialTypeRec(ctx, baseUnique, remap, m),
-        TyVoid,
+        importTrialTypeRec(ctx, baseUnique, remap, eff),
         listMap(ps, p -> importTrialTypeRec(ctx, baseUnique, remap, p)),
         importTrialTypeRec(ctx, baseUnique, remap, r)
     ),
@@ -1759,15 +1810,16 @@ pub def applyExplicitSubstOpt(ty: Type, map: Map String Type): Option Type = mat
         None -> None,
         Some(es2) -> Some(TyTuple(es2)),
     },
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         let mo = applyExplicitSubstOpt(m, map);
+        let eo = match eff { TyVoid -> None, TyCon(_) -> None, _ -> applyExplicitSubstOpt(eff, map) };
         let pso = applyExplicitSubstListOpt(ps, map);
         let ro = applyExplicitSubstOpt(r, map);
-        match (mo, pso, ro) {
-            (None, None, None) -> None,
+        match (mo, eo, pso, ro) {
+            (None, None, None, None) -> None,
             _ -> Some(TyArr(
                 match mo { Some(x) -> x, None -> m },
-                TyVoid,
+                match eo { Some(x) -> x, None -> eff },
                 match pso { Some(x) -> x, None -> ps },
                 match ro { Some(x) -> x, None -> r }
             )),
@@ -1862,15 +1914,16 @@ def zonkTypeOptTrack(subst: TySubst, ty: Type, trackRig: Bool, sawRig: Cell Bool
         None -> None,
         Some(es2) -> Some(TyTuple(es2)),
     },
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         let mo = zonkTypeOptTrack(subst, m, trackRig, sawRig);
+        let eo = match eff { TyVoid -> None, TyCon(_) -> None, _ -> zonkTypeOptTrack(subst, eff, trackRig, sawRig) };
         let pso = zonkTypeListOptTrack(subst, ps, trackRig, sawRig);
         let ro = zonkTypeOptTrack(subst, r, trackRig, sawRig);
-        match (mo, pso, ro) {
-            (None, None, None) -> None,
+        match (mo, eo, pso, ro) {
+            (None, None, None, None) -> None,
             _ -> Some(TyArr(
                 match mo { Some(x) -> x, None -> m },
-                TyVoid,
+                match eo { Some(x) -> x, None -> eff },
                 match pso { Some(x) -> x, None -> ps },
                 match ro { Some(x) -> x, None -> r }
             )),
@@ -1926,7 +1979,12 @@ pub def zonkTypeReadOnly(subst: TySubst, ty: Type): Type = match ty {
         },
     TyComp(b, a) -> TyComp(zonkTypeReadOnly(subst, b), zonkTypeReadOnly(subst, a)),
     TyTuple(es) -> TyTuple(listMap(es, t -> zonkTypeReadOnly(subst, t))),
-    TyArr(m, _, ps, r) -> TyArr(zonkTypeReadOnly(subst, m), TyVoid, listMap(ps, t -> zonkTypeReadOnly(subst, t)), zonkTypeReadOnly(subst, r)),
+    TyArr(m, eff, ps, r) -> TyArr(
+        zonkTypeReadOnly(subst, m),
+        match eff { TyVoid -> eff, TyCon(_) -> eff, _ -> zonkTypeReadOnly(subst, eff) },
+        listMap(ps, t -> zonkTypeReadOnly(subst, t)),
+        zonkTypeReadOnly(subst, r)
+    ),
 }
 
 def zonkTypeExceptReadOnly(subst: TySubst, bound: List String, ty: Type): Type = match ty {
@@ -1938,7 +1996,12 @@ def zonkTypeExceptReadOnly(subst: TySubst, bound: List String, ty: Type): Type =
         else zonkTypeReadOnly(subst, ty),
     TyComp(b, a) -> TyComp(zonkTypeExceptReadOnly(subst, bound, b), zonkTypeExceptReadOnly(subst, bound, a)),
     TyTuple(es) -> TyTuple(listMap(es, t -> zonkTypeExceptReadOnly(subst, bound, t))),
-    TyArr(m, _, ps, r) -> TyArr(zonkTypeExceptReadOnly(subst, bound, m), TyVoid, listMap(ps, t -> zonkTypeExceptReadOnly(subst, bound, t)), zonkTypeExceptReadOnly(subst, bound, r)),
+    TyArr(m, eff, ps, r) -> TyArr(
+        zonkTypeExceptReadOnly(subst, bound, m),
+        match eff { TyVoid -> eff, TyCon(_) -> eff, _ -> zonkTypeExceptReadOnly(subst, bound, eff) },
+        listMap(ps, t -> zonkTypeExceptReadOnly(subst, bound, t)),
+        zonkTypeExceptReadOnly(subst, bound, r)
+    ),
 }
 
 pub def zonkTypeListReadOnly(subst: TySubst, ts: List Type): List Type =
@@ -2012,15 +2075,16 @@ def zonkTypeExceptOptTrack(subst: TySubst, bound: List String, ty: Type, trackRi
         None -> None,
         Some(es2) -> Some(TyTuple(es2)),
     },
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         let mo = zonkTypeExceptOptTrack(subst, bound, m, trackRig, sawRig);
+        let eo = match eff { TyVoid -> None, TyCon(_) -> None, _ -> zonkTypeExceptOptTrack(subst, bound, eff, trackRig, sawRig) };
         let pso = zonkTypeListExceptOptTrack(subst, bound, ps, trackRig, sawRig);
         let ro = zonkTypeExceptOptTrack(subst, bound, r, trackRig, sawRig);
-        match (mo, pso, ro) {
-            (None, None, None) -> None,
+        match (mo, eo, pso, ro) {
+            (None, None, None, None) -> None,
             _ -> Some(TyArr(
                 match mo { Some(x) -> x, None -> m },
-                TyVoid,
+                match eo { Some(x) -> x, None -> eff },
                 match pso { Some(x) -> x, None -> ps },
                 match ro { Some(x) -> x, None -> r }
             )),
@@ -2289,7 +2353,7 @@ def zonkFormOptTrack(subst: TySubst, f: Form, trackRig: Bool, sawRig: Cell Bool)
                     else {
                         let fromFn = Form {
                             pos: zFn.pos,
-                            ty: ScmMono(TyArr(TyVoid, TyVoid, [argTy], resTy)),
+                            ty: ScmMono(TyArr(TyVoid, tyEffEmpty(), [argTy], resTy)),
                             annot: None,
                             node: ExVar("std.result.from"),
                         };
@@ -2302,19 +2366,23 @@ def zonkFormOptTrack(subst: TySubst, f: Form, trackRig: Bool, sawRig: Cell Bool)
                 },
             }
         },
-        ExAbs(ps, rt, _, body) -> {
+        ExAbs(ps, rt, effOpt, body) -> {
             let pso = zonkVarDeclsOptTrack(subst, ps, trackRig, sawRig);
             let rto = match rt {
                 Some(t) -> zonkTypeOptTrack(subst, t, trackRig, sawRig),
                 None -> None,
             };
+            let eo = match effOpt {
+                Some(t) -> zonkTypeOptTrack(subst, t, trackRig, sawRig),
+                None -> None,
+            };
             let bo = zonkFormOptTrack(subst, body, trackRig, sawRig);
-            match (pso, rto, bo) {
-                (None, None, None) -> None,
+            match (pso, rto, eo, bo) {
+                (None, None, None, None) -> None,
                 _ -> Some(ExAbs(
                     match pso { Some(ps2) -> ps2, None -> ps },
                     match rto { Some(t2) -> Some(t2), None -> rt },
-                    None,
+                    match eo { Some(t2) -> Some(t2), None -> effOpt },
                     match bo { Some(b2) -> b2, None -> body }
                 )),
             }
@@ -2398,6 +2466,36 @@ def zonkFormOptTrack(subst: TySubst, f: Form, trackRig: Bool, sawRig: Cell Bool)
                 _ -> Some(ExMatch(match so { Some(x) -> x, None -> s }, match ao { Some(x) -> x, None -> arms })),
             }
         },
+        ExHandle(s, arms, earms) -> {
+            let so = zonkFormOptTrack(subst, s, trackRig, sawRig);
+            let ao = zonkMatchArmsOptTrack(subst, arms, trackRig, sawRig);
+            let eaChanged = cell false;
+            let zEArms = listMap(earms, (ea: EffectArm) -> {
+                let go = match ea.eaGuard { Some(g) -> zonkFormOptTrack(subst, g, trackRig, sawRig), None -> None };
+                let bo = zonkFormOptTrack(subst, ea.eaBody, trackRig, sawRig);
+                match (go, bo) {
+                    (None, None) -> ea,
+                    _ -> {
+                        eaChanged <- true;
+                        EffectArm {
+                            eaEffName: ea.eaEffName,
+                            eaOpName: ea.eaOpName,
+                            eaArgPats: ea.eaArgPats,
+                            eaContVar: ea.eaContVar,
+                            eaGuard: match go { Some(g2) -> Some(g2), None -> ea.eaGuard },
+                            eaBody: match bo { Some(b2) -> b2, None -> ea.eaBody },
+                            eaPos: ea.eaPos,
+                        }
+                    },
+                }
+            });
+            if (match (so, ao) { (None, None) -> !@eaChanged, _ -> false }) None
+            else Some(ExHandle(
+                match so { Some(x) -> x, None -> s },
+                match ao { Some(x) -> x, None -> arms },
+                if (@eaChanged) zEArms else earms
+            ))
+        },
         ExField(e, fld) -> match zonkFormOptTrack(subst, e, trackRig, sawRig) {
             Some(e2) -> Some(ExField(e2, fld)),
             None -> None,
@@ -2480,7 +2578,7 @@ def occursIn(v: String, ty: Type): Bool = match ty {
     TyFresh(slot) -> parseFreshTyVarSlot(v) == slot,
     TyComp(b, a) -> occursIn(v, b) || occursIn(v, a),
     TyTuple(es) -> occursInList(v, es),
-    TyArr(m, _, ps, r) -> occursIn(v, m) || occursInList(v, ps) || occursIn(v, r),
+    TyArr(m, eff, ps, r) -> occursIn(v, m) || (match eff { TyVoid -> false, TyCon(_) -> false, _ -> occursIn(v, eff) }) || occursInList(v, ps) || occursIn(v, r),
 }
 
 def occursInSlotList(slot: Int, ts: List Type): Bool = match ts {
@@ -2495,7 +2593,7 @@ def occursInSlot(slot: Int, ty: Type): Bool = match ty {
     TyVar(x) -> parseFreshTyVarSlot(x) == slot,
     TyComp(b, a) -> occursInSlot(slot, b) || occursInSlot(slot, a),
     TyTuple(es) -> occursInSlotList(slot, es),
-    TyArr(m, _, ps, r) -> occursInSlot(slot, m) || occursInSlotList(slot, ps) || occursInSlot(slot, r),
+    TyArr(m, eff, ps, r) -> occursInSlot(slot, m) || (match eff { TyVoid -> false, TyCon(_) -> false, _ -> occursInSlot(slot, eff) }) || occursInSlotList(slot, ps) || occursInSlot(slot, r),
 }
 
 def normalizeDiagTypeVarsRec(ty: Type, ren: Map String String, nextIdx: Cell Int, nextModeIdx: Cell Int): Type = match ty {
@@ -2520,9 +2618,9 @@ def normalizeDiagTypeVarsRec(ty: Type, ren: Map String String, nextIdx: Cell Int
             TyVar(nm)
         },
     },
-    TyArr(mo, _, ps, r) -> TyArr(
+    TyArr(mo, eff, ps, r) -> TyArr(
         normalizeDiagTypeVarsRec(mo, ren, nextIdx, nextModeIdx),
-        TyVoid,
+        normalizeDiagTypeVarsRec(eff, ren, nextIdx, nextModeIdx),
         listMap(ps, p -> normalizeDiagTypeVarsRec(p, ren, nextIdx, nextModeIdx)),
         normalizeDiagTypeVarsRec(r, ren, nextIdx, nextModeIdx)
     ),
@@ -2673,7 +2771,7 @@ pub def typeContainsError(ty: Type): Bool = match ty {
     TyCon("$Error") -> true,
     TyComp(b, a) -> typeContainsError(b) || typeContainsError(a),
     TyTuple(es) -> any(es, typeContainsError),
-    TyArr(m, _, ps, r) -> typeContainsError(m) || any(ps, typeContainsError) || typeContainsError(r),
+    TyArr(m, eff, ps, r) -> typeContainsError(m) || typeContainsError(eff) || any(ps, typeContainsError) || typeContainsError(r),
     _ -> false,
 }
 
@@ -2727,11 +2825,14 @@ pub def unifyTypesWithOrigin(subst: TySubst, a0: Type, b0: Type, sp: Span, origi
             },
         (TyVar(va), _) -> bindTypeVar(subst, va, b, sp),
         (_, TyVar(vb)) -> bindTypeVar(subst, vb, a, sp),
-        (TyArr(m1, _, ps1, r1), TyArr(m2, _, ps2, r2)) -> {
+        (TyArr(m1, e1, ps1, r1), TyArr(m2, e2, ps2, r2)) -> {
             if (listLen(ps1) != listLen(ps2)) {
                 Err(typeErrNotes(sp, "expected " + intToStr(listLen(ps1)) + " argument(s), found " + intToStr(listLen(ps2)), originToNotes(origin), None))
             } else {
                 unifyTypesWithOrigin(subst, m1, m2, sp, origin)?;
+                if (!(isEffEmptyType(e1) && isEffEmptyType(e2))) {
+                    unifyTypesWithOrigin(subst, e1, e2, sp, origin)?
+                };
                 unifyTypeListsWithOrigin(subst, ps1, ps2, sp, origin)?;
                 unifyTypesWithOrigin(subst, r1, r2, sp, origin)
             }
@@ -2784,6 +2885,10 @@ def builtinTyConArgVariance(name: String, argIdx: Int): Option Int =
     if (isMutableContainerHead(name)) Some(3)
     else if (name == "ImmArray" || name == "Task" || name == "GCHandle") {
         if (argIdx == 0) Some(1) else Some(3)
+    } else if (name == "Resume") {
+        if (argIdx == 0) Some(2)
+        else if (argIdx == 1 || argIdx == 2) Some(1)
+        else Some(3)
     } else if (name == "CFnPtr" || name == "Simd" || name == "CArray") Some(3)
     else None
 
@@ -2842,8 +2947,9 @@ def varScanFieldType(
             }
         },
         TyTuple(es) -> forEach(es, e -> varScanFieldType(ctx, curTparams, curArr, varTable, e, curPol, changed)),
-        TyArr(m, _, ps, r) -> {
+        TyArr(m, eff, ps, r) -> {
             varScanFieldType(ctx, curTparams, curArr, varTable, m, curPol, changed);
+            varScanFieldType(ctx, curTparams, curArr, varTable, eff, curPol, changed);
             let pPol = varFlip(curPol);
             forEach(ps, p -> varScanFieldType(ctx, curTparams, curArr, varTable, p, pPol, changed));
             varScanFieldType(ctx, curTparams, curArr, varTable, r, curPol, changed)
@@ -2974,6 +3080,52 @@ pub def adtParamIsCap(ctx: InferCtx, nm: String, paramIdx: Int): Bool =
         None -> false,
     }
 
+def kindParamIsEffAt(k: Kind, idx: Int): Bool = match k {
+    KArr(p, rest) ->
+        if (idx == 0) match p { KEff -> true, _ -> false }
+        else kindParamIsEffAt(rest, idx - 1),
+    _ -> false,
+}
+
+def adtParamIsEff(ctx: InferCtx, nm: String, paramIdx: Int): Bool =
+    if (!ctxHasEffects(ctx) && nm != "Resume") false
+    else match ctxGetTyConKind(ctx, nm) {
+        Some(k) -> kindParamIsEffAt(k, paramIdx),
+        None -> false,
+    }
+
+pub def flowEff(ctx: InferCtx, expected0: Type, actual0: Type, dir: Int, sp: Span): Result Void String =
+    if (isEffEmptyType(expected0) && isEffEmptyType(actual0)) Ok(())
+    else {
+    let zExp = zonkType(ctx.subst, expected0);
+    let zAct = zonkType(ctx.subst, actual0);
+    if (isTyError(zExp) || isTyError(zAct)) Ok(())
+    else if (typesEqual(zExp, zAct)) Ok(())
+    else if (isEffEmptyType(zExp) && isEffEmptyType(zAct)) Ok(())
+    else if (dir == 0) {
+        ctx.effConstraints <- Cons(EffSub(zAct, zExp, sp), Cons(EffSub(zExp, zAct, sp), @ctx.effConstraints));
+        Ok(())
+    } else {
+        let (dst, src) = if (dir > 0) (zExp, zAct) else (zAct, zExp);
+        if (isEffEmptyType(src)) {
+            match dst {
+                TyVar(dv) if (isEffVarName(dv)) -> {
+                    ctx.effConstraints <- Cons(EffSub(src, dst, sp), @ctx.effConstraints);
+                    Ok(())
+                },
+                TyFresh(_) -> {
+                    ctx.effConstraints <- Cons(EffSub(src, dst, sp), @ctx.effConstraints);
+                    Ok(())
+                },
+                _ -> Ok(()),
+            }
+        } else {
+            ctx.effConstraints <- Cons(EffSub(src, dst, sp), @ctx.effConstraints);
+            Ok(())
+        }
+    }
+}
+
 // Directional capability flow on `KCap` atoms:
 //   dir ==  1: actual <: expected  -> Cap(expected, actual)
 //   dir == -1: expected <: actual  -> Cap(actual, expected)
@@ -3059,12 +3211,18 @@ def cloneForFlowRec(ctx: InferCtx, ty: Type, pol: Int, sp: Span): Result Type St
     else {
         let z = zonkType(ctx.subst, ty);
         match z {
-            TyArr(m, _, ps, r) -> {
+            TyArr(m, eff, ps, r) -> {
                 let mFresh = freshModeVar(ctx);
                 flowCap(ctx, mFresh, m, pol, sp)?;
+                let effFresh =
+                    if (!isEffEmptyType(eff) || (pol > 0 && (!isEffEmptyType(@ctx.curEffRow) || match @ctx.effParamVarsRev { Cons(_, _) -> true, Nil -> false } || ctxHasEffects(ctx)))) {
+                        let ef = freshEffVar(ctx);
+                        flowEff(ctx, ef, eff, pol, sp)?;
+                        ef
+                    } else eff;
                 let newPs = tryMap(ps, p -> cloneForFlowRec(ctx, p, 0 - pol, sp))?;
                 let newR = cloneForFlowRec(ctx, r, pol, sp)?;
-                Ok(TyArr(mFresh, TyVoid, newPs, newR))
+                Ok(TyArr(mFresh, effFresh, newPs, newR))
             },
             TyTuple(es) -> Ok(TyTuple(tryMap(es, e -> cloneForFlowRec(ctx, e, pol, sp))?)),
             TyComp(_, _) -> {
@@ -3082,6 +3240,10 @@ def cloneForFlowRec(ctx: InferCtx, ty: Type, pol: Int, sp: Span): Result Type St
                                 let mFresh = freshModeVar(ctx);
                                 flowCap(ctx, mFresh, a, argPol, sp)?;
                                 Ok(mFresh)
+                            } else if (adtParamIsEff(ctx, nm, ci)) {
+                                let eFresh = freshEffVar(ctx);
+                                flowEff(ctx, eFresh, a, argPol, sp)?;
+                                Ok(eFresh)
                             } else {
                                 cloneForFlowRec(ctx, a, argPol, sp)
                             }
@@ -3221,11 +3383,12 @@ pub def flowTypesWithOrigin(
                     substInsert(subst, vb, cloned);
                     Ok(())
                 } else bindTypeVar(subst, vb, a, sp),
-            (TyArr(m1, _, ps1, r1), TyArr(m2, _, ps2, r2)) -> {
+            (TyArr(m1, e1, ps1, r1), TyArr(m2, e2, ps2, r2)) -> {
                 if (listLen(ps1) != listLen(ps2)) {
                     Err(typeErrNotes(sp, "expected " + intToStr(listLen(ps1)) + " argument(s), found " + intToStr(listLen(ps2)), originToNotes(origin), None))
                 } else {
                     flowCap(ctx, m1, m2, dir, sp)?;
+                    flowEff(ctx, e1, e2, dir, sp)?;
                     flowTypeListsWithOrigin(ctx, ps1, ps2, 0 - dir, sp, origin)?;
                     flowTypesWithOrigin(ctx, r1, r2, dir, sp, origin)
                 }
@@ -3249,6 +3412,8 @@ pub def flowTypesWithOrigin(
                     if (adtParamIsCap(ctx, nm1, 0)) {
                         if (argDir == 0) unifyTypesWithOrigin(subst, arg1, arg2, sp, origin)
                         else flowCap(ctx, arg1, arg2, argDir, sp)
+                    } else if (adtParamIsEff(ctx, nm1, 0)) {
+                        flowEff(ctx, arg1, arg2, argDir, sp)
                     } else {
                         flowTypesWithOrigin(ctx, arg1, arg2, argDir, sp, origin)
                     }
@@ -3275,9 +3440,15 @@ pub def flowTypesWithOrigin(
                             Some(nm) -> adtParamIsCap(ctx, nm, ci),
                             None -> false,
                         };
+                        let isEffArg = match headNmOpt {
+                            Some(nm) -> adtParamIsEff(ctx, nm, ci),
+                            None -> false,
+                        };
                         if (isCapArg) {
                             if (argDir == 0) unifyTypesWithOrigin(subst, arg1, arg2, sp, origin)
                             else flowCap(ctx, arg1, arg2, argDir, sp)
+                        } else if (isEffArg) {
+                            flowEff(ctx, arg1, arg2, argDir, sp)
                         } else {
                             flowTypesWithOrigin(ctx, arg1, arg2, argDir, sp, origin)
                         }
@@ -3356,8 +3527,8 @@ pub def overlapUnify(sub: Map String Type, a0: Type, b0: Type): Bool = {
         (_, TyVar(y)) -> if (overlapOccurs(sub, y, a)) false else { mapInsert(sub, y, a); true },
         (TyComp(b1, a1), TyComp(b2, a2)) -> overlapUnify(sub, b1, b2) && overlapUnify(sub, a1, a2),
         (TyTuple(es1), TyTuple(es2)) -> overlapUnifyLists(sub, es1, es2),
-        (TyArr(m1, _, ps1, r1), TyArr(m2, _, ps2, r2)) ->
-            overlapUnify(sub, m1, m2) && overlapUnifyLists(sub, ps1, ps2) && overlapUnify(sub, r1, r2),
+        (TyArr(m1, e1, ps1, r1), TyArr(m2, e2, ps2, r2)) ->
+            overlapUnify(sub, m1, m2) && overlapUnify(sub, e1, e2) && overlapUnifyLists(sub, ps1, ps2) && overlapUnify(sub, r1, r2),
         _ -> false,
     }
 }
@@ -3450,7 +3621,7 @@ def varOccursInType(vname: String, ty: Type): Bool = match ty {
     TyVar(v) -> v == vname,
     TyComp(b, a) -> varOccursInType(vname, b) || varOccursInType(vname, a),
     TyTuple(es) -> any(es, e -> varOccursInType(vname, e)),
-    TyArr(m, _, ps, r) -> varOccursInType(vname, m) || any(ps, p -> varOccursInType(vname, p)) || varOccursInType(vname, r),
+    TyArr(m, eff, ps, r) -> varOccursInType(vname, m) || varOccursInType(vname, eff) || any(ps, p -> varOccursInType(vname, p)) || varOccursInType(vname, r),
     _ -> false,
 }
 
@@ -3534,7 +3705,7 @@ def desugarTypeAliasesRec(
         }
     },
     TyTuple(es) -> Ok(TyTuple(tryMap(es, e -> desugarTypeAliasesRec(ctx, e, env, aliasStack, spOpt, false))?)),
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         let dm = match extractArrowCapConceptNames(m) {
             Some(cnames) -> {
                 match spOpt {
@@ -3545,9 +3716,10 @@ def desugarTypeAliasesRec(
             },
             None -> desugarTypeAliasesRec(ctx, m, env, aliasStack, spOpt, false)?,
         };
+        let deff = desugarTypeAliasesRec(ctx, eff, env, aliasStack, spOpt, false)?;
         let dps = tryMap(ps, p -> desugarTypeAliasesRec(ctx, p, env, aliasStack, spOpt, false))?;
         let dr = desugarTypeAliasesRec(ctx, r, env, aliasStack, spOpt, false)?;
-        Ok(TyArr(dm, TyVoid, dps, dr))
+        Ok(TyArr(dm, deff, dps, dr))
     },
     TyComp(_, _) -> {
         let (rawHead, rawArgs) = unrollTyCompHeadArgs(ty, Nil);
@@ -3734,6 +3906,7 @@ def adtParamKnownKindAcceptsPartial(ctx: InferCtx, adtName: String, paramIdx: In
             Some(KArr(_, _)) -> Some(true),
             Some(KStar) -> Some(false),
             Some(KCap) -> Some(false),
+            Some(KEff) -> Some(false),
             Some(KVar(_)) -> None,
             None -> Some(false),
         },
@@ -3751,8 +3924,9 @@ def collectArrowKindTargetsInType(
     if (@hit || !varOccursInType(vname, ty)) ()
     else match ty {
         TyTuple(es) -> forEach(es, e -> collectArrowKindTargetsInType(ctx, vname, e, visited, hit, worklist)),
-        TyArr(m, _, ps, r) -> {
+        TyArr(m, eff, ps, r) -> {
             collectArrowKindTargetsInType(ctx, vname, m, visited, hit, worklist);
+            collectArrowKindTargetsInType(ctx, vname, eff, visited, hit, worklist);
             forEach(ps, p -> collectArrowKindTargetsInType(ctx, vname, p, visited, hit, worklist));
             collectArrowKindTargetsInType(ctx, vname, r, visited, hit, worklist)
         },
@@ -3844,8 +4018,9 @@ def collectHktTargetsInType(
     if (@hit || !varOccursInType(vname, ty)) ()
     else match ty {
         TyTuple(es) -> forEach(es, e -> collectHktTargetsInType(ctx, vname, e, visited, visitedKeysRev, hit, worklist)),
-        TyArr(m, _, ps, r) -> {
+        TyArr(m, eff, ps, r) -> {
             collectHktTargetsInType(ctx, vname, m, visited, visitedKeysRev, hit, worklist);
+            collectHktTargetsInType(ctx, vname, eff, visited, visitedKeysRev, hit, worklist);
             forEach(ps, p -> collectHktTargetsInType(ctx, vname, p, visited, visitedKeysRev, hit, worklist));
             collectHktTargetsInType(ctx, vname, r, visited, visitedKeysRev, hit, worklist)
         },
@@ -3959,10 +4134,10 @@ def applyHktEnvAndScrubBounded(ty: Type, hktEnv: Map String Type, trackedVar: St
                     applyHktEnvAndScrubBounded(a, hktEnv, trackedVar, budget)
                 ),
             TyTuple(es) -> TyTuple(listMap(es, e -> applyHktEnvAndScrubBounded(e, hktEnv, trackedVar, budget))),
-            TyArr(m, _, ps, r) ->
+            TyArr(m, eff, ps, r) ->
                 TyArr(
                     applyHktEnvAndScrubBounded(m, hktEnv, trackedVar, budget),
-                    TyVoid,
+                    applyHktEnvAndScrubBounded(eff, hktEnv, trackedVar, budget),
                     listMap(ps, p -> applyHktEnvAndScrubBounded(p, hktEnv, trackedVar, budget)),
                     applyHktEnvAndScrubBounded(r, hktEnv, trackedVar, budget)
                 ),
@@ -4022,9 +4197,11 @@ def canonicalHktTypeKeyBuf(ctx: InferCtx, ty: Type, b: Bytes, budget: Cell Int):
                 if (freshSlotIsMode(slot)) bytesPushStr(b, "$?")
                 else bytesPushStr(b, "?"),
             TyVoid -> bytesPushStr(b, "_"),
-            TyArr(m, _, ps, r) -> {
+            TyArr(m, eff, ps, r) -> {
                 bytesPushStr(b, "fn[");
                 canonicalHktTypeKeyBuf(ctx, m, b, budget);
+                bytesPushStr(b, "/");
+                canonicalHktTypeKeyBuf(ctx, eff, b, budget);
                 bytesPushStr(b, "](");
                 let idx = cell 0;
                 forEach(ps, p -> {
@@ -4243,8 +4420,9 @@ def cfaScanFieldType(
     else match ty {
         TyTuple(es) ->
             forEach(es, e -> cfaScanFieldType(ctx, curAdt, curTparams, pname, e, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut)),
-        TyArr(m, _, ps, r) -> {
+        TyArr(m, eff, ps, r) -> {
             cfaScanFieldType(ctx, curAdt, curTparams, pname, m, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut);
+            cfaScanFieldType(ctx, curAdt, curTparams, pname, eff, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut);
             forEach(ps, p -> cfaScanFieldType(ctx, curAdt, curTparams, pname, p, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut));
             cfaScanFieldType(ctx, curAdt, curTparams, pname, r, treatUnknownHktAsMut, paramFlow, paramFlowKeys, reachSet, reachList, changed, hitMut)
         },
@@ -4633,8 +4811,9 @@ def collectMutBfsSuccsInType(
         },
         TyTuple(es) ->
             forEach(es, e -> collectMutBfsSuccsInType(ctx, vname, e, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev)),
-        TyArr(m, _, ps, r) -> {
+        TyArr(m, eff, ps, r) -> {
             collectMutBfsSuccsInType(ctx, vname, m, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev);
+            collectMutBfsSuccsInType(ctx, vname, eff, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev);
             forEach(ps, p -> collectMutBfsSuccsInType(ctx, vname, p, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev));
             collectMutBfsSuccsInType(ctx, vname, r, curHktEnv, treatUnknownHktAsMut, visited, stateCount, maxStates, hitMut, hitBudget, queueTailRev)
         },
@@ -4778,7 +4957,7 @@ def expandTypeWithCapRec(
                 else expandTypeWithCapRec(ctx, target, Cons(name, visiting), sp, fixedModeOpt, isPos, isInv, sealInvArrows, posCsOut, negCsOut),
         }
     },
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         let em = match m {
             TyVoid ->
                 if (sealInvArrows && isInv) TyCon("$Cap")
@@ -4814,9 +4993,13 @@ def expandTypeWithCapRec(
                 None -> expandTypeWithCapRec(ctx, m, visiting, sp, fixedModeOpt, isPos, isInv, sealInvArrows, posCsOut, negCsOut)?,
             },
         };
+        let eeff = match eff {
+            TyVoid -> tyEffEmpty(),
+            _ -> expandTypeWithCapRec(ctx, eff, visiting, sp, fixedModeOpt, isPos, isInv, sealInvArrows, posCsOut, negCsOut)?,
+        };
         let eps = expandTypeListWithCapRec(ctx, ps, visiting, sp, fixedModeOpt, !isPos, isInv, sealInvArrows, posCsOut, negCsOut)?;
         let er = expandTypeWithCapRec(ctx, r, visiting, sp, fixedModeOpt, isPos, isInv, sealInvArrows, posCsOut, negCsOut)?;
-        Ok(TyArr(em, TyVoid, eps, er))
+        Ok(TyArr(em, eeff, eps, er))
     },
     TyTuple(es) -> Ok(TyTuple(expandTypeListWithCapRec(ctx, es, visiting, sp, fixedModeOpt, isPos, isInv, sealInvArrows, posCsOut, negCsOut)?)),
     TyComp(_, _) -> {
@@ -5088,8 +5271,9 @@ def typeHasDirectArrowMode(modeParam: String, ty: Type): Bool = match ty {
 def varOccursOutsideMutInType(ctx: InferCtx, vname: String, ty: Type): Bool = match ty {
     TyVar(v) -> v == vname,
     TyTuple(es) -> any(es, e -> varOccursOutsideMutInType(ctx, vname, e)),
-    TyArr(m, _, ps, r) ->
+    TyArr(m, eff, ps, r) ->
         varOccursOutsideMutInType(ctx, vname, m)
+        || varOccursOutsideMutInType(ctx, vname, eff)
         || any(ps, p -> varOccursOutsideMutInType(ctx, vname, p))
         || varOccursOutsideMutInType(ctx, vname, r),
     TyComp(_, _) -> {
@@ -5159,8 +5343,9 @@ def collectNestedAdtModeCapsInType(
         collectNestedAdtModeCapsInType(ctx, modeParam, head, onStack, memo, outCaps, hitBackEdge)
     },
     TyTuple(es) -> forEach(es, e -> collectNestedAdtModeCapsInType(ctx, modeParam, e, onStack, memo, outCaps, hitBackEdge)),
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         collectNestedAdtModeCapsInType(ctx, modeParam, m, onStack, memo, outCaps, hitBackEdge);
+        collectNestedAdtModeCapsInType(ctx, modeParam, eff, onStack, memo, outCaps, hitBackEdge);
         forEach(ps, p -> collectNestedAdtModeCapsInType(ctx, modeParam, p, onStack, memo, outCaps, hitBackEdge));
         collectNestedAdtModeCapsInType(ctx, modeParam, r, onStack, memo, outCaps, hitBackEdge)
     },
@@ -5252,8 +5437,9 @@ pub def collectTypeModeAdtFieldCaps(
         collectTypeModeAdtFieldCaps(ctx, head, mutModes, conceptsByMode)
     },
     TyTuple(es) -> forEach(es, e -> collectTypeModeAdtFieldCaps(ctx, e, mutModes, conceptsByMode)),
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         collectTypeModeAdtFieldCaps(ctx, m, mutModes, conceptsByMode);
+        collectTypeModeAdtFieldCaps(ctx, eff, mutModes, conceptsByMode);
         forEach(ps, p -> collectTypeModeAdtFieldCaps(ctx, p, mutModes, conceptsByMode));
         collectTypeModeAdtFieldCaps(ctx, r, mutModes, conceptsByMode)
     },
@@ -5275,8 +5461,9 @@ def collectMutableContainerModeVarsRec(
         if (inMut && freshSlotIsMode(slot)) {
             out <- addUniqueStr(@out, freshSlotName(slot))
         },
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         collectMutableContainerModeVarsRec(ctx, m, inMut, treatUnknownHktAsMut, out);
+        collectMutableContainerModeVarsRec(ctx, eff, inMut, treatUnknownHktAsMut, out);
         forEach(ps, p -> collectMutableContainerModeVarsRec(ctx, p, inMut, treatUnknownHktAsMut, out));
         collectMutableContainerModeVarsRec(ctx, r, inMut, treatUnknownHktAsMut, out)
     },
@@ -5448,6 +5635,7 @@ pub def freshKindVar(ctx: InferCtx): Kind = {
 pub def zonkKind(subst: Map String Kind, k: Kind): Kind = match k {
     KStar -> KStar,
     KCap -> KCap,
+    KEff -> KEff,
     KArr(a, b) -> KArr(zonkKind(subst, a), zonkKind(subst, b)),
     KVar(v) -> match mapGet(subst, v) {
         None -> k,
@@ -5462,6 +5650,7 @@ pub def zonkKind(subst: Map String Kind, k: Kind): Kind = match k {
 def kindToString(k: Kind): String = match k {
     KStar -> "*",
     KCap -> "Cap",
+    KEff -> "Eff",
     KArr(a, b) -> match a {
         KArr(_, _) -> "(" + kindToString(a) + ") -> " + kindToString(b),
         _ -> kindToString(a) + " -> " + kindToString(b),
@@ -5472,6 +5661,7 @@ def kindToString(k: Kind): String = match k {
 def kindOccurs(v: String, k: Kind): Bool = match k {
     KStar -> false,
     KCap -> false,
+    KEff -> false,
     KVar(w) -> v == w,
     KArr(a, b) -> kindOccurs(v, a) || kindOccurs(v, b),
 }
@@ -5482,6 +5672,7 @@ pub def unifyKinds(subst: Map String Kind, a0: Kind, b0: Kind, sp: Span): Result
     match (a, b) {
         (KStar, KStar) -> Ok(()),
         (KCap, KCap) -> Ok(()),
+        (KEff, KEff) -> Ok(()),
         (KVar(va), KVar(vb)) ->
             if (va == vb) Ok(())
             else { mapInsert(subst, va, b); Ok(()) },
@@ -5497,6 +5688,8 @@ pub def unifyKinds(subst: Map String Kind, a0: Kind, b0: Kind, sp: Span): Result
         },
         (KCap, KStar) -> Err(typeErr(sp, "Kind mismatch: expected 'Cap', got '*' (capability variables cannot be used as value types)")),
         (KStar, KCap) -> Err(typeErr(sp, "Kind mismatch: expected '*', got 'Cap' (capability variables cannot be used as value types)")),
+        (KEff, KStar) -> Err(typeErr(sp, "Kind mismatch: expected 'Eff', got '*' (value types cannot be used as effects)")),
+        (KStar, KEff) -> Err(typeErr(sp, "Kind mismatch: expected '*', got 'Eff' (effects cannot be used as value types)")),
         _ -> Err(typeErr(sp, "Kind mismatch: expected '" + kindToString(a) + "', got '" + kindToString(b) + "'")),
     }
 }
@@ -5504,6 +5697,7 @@ pub def unifyKinds(subst: Map String Kind, a0: Kind, b0: Kind, sp: Span): Result
 pub def defaultKindToStar(subst: Map String Kind, k: Kind): Kind = match zonkKind(subst, k) {
     KStar -> KStar,
     KCap -> KCap,
+    KEff -> KEff,
     KVar(_) -> KStar,
     KArr(a, b) -> KArr(defaultKindToStar(subst, a), defaultKindToStar(subst, b)),
 }
@@ -5799,6 +5993,7 @@ pub def inferTypeKind(ctx: InferCtx, ty: Type, tvKinds: Map String Kind, sp: Spa
     },
     TyVar(v) ->
         if (isModeVarName(v)) Ok(KCap)
+        else if (isEffVarName(v)) Ok(KEff)
         else match mapGet(tvKinds, v) {
             Some(k) -> Ok(k),
             None -> {
@@ -5820,11 +6015,12 @@ pub def inferTypeKind(ctx: InferCtx, ty: Type, tvKinds: Map String Kind, sp: Spa
                 },
             }
         },
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         match m {
             TyVoid -> Ok(()),
             _ -> checkTypeKindCap(ctx, m, tvKinds, sp),
         }?;
+        (if (isEffEmptyType(eff)) Ok(()) else checkTypeKindEff(ctx, eff, tvKinds, sp))?;
         checkTypeListKindStar(ctx, ps, tvKinds, sp)?;
         checkTypeKindStar(ctx, r, tvKinds, sp)?;
         Ok(KStar)
@@ -5852,6 +6048,11 @@ pub def checkTypeKindStar(ctx: InferCtx, ty: Type, tvKinds: Map String Kind, sp:
 pub def checkTypeKindCap(ctx: InferCtx, ty: Type, tvKinds: Map String Kind, sp: Span): Result Void String = {
     let k = inferTypeKind(ctx, ty, tvKinds, sp)?;
     unifyKinds(ctx.kindSubst, k, KCap, sp)
+}
+
+pub def checkTypeKindEff(ctx: InferCtx, ty: Type, tvKinds: Map String Kind, sp: Span): Result Void String = {
+    let k = inferTypeKind(ctx, ty, tvKinds, sp)?;
+    unifyKinds(ctx.kindSubst, k, KEff, sp)
 }
 
 pub def checkTypeKindStarOrCap(ctx: InferCtx, ty: Type, tvKinds: Map String Kind, sp: Span): Result Void String = {
@@ -5940,7 +6141,7 @@ def registerBuiltinArithConceptSpec(
     let tvB = TyVar("b");
     let tvC = TyVar("c");
     let tvM = TyVar(".$m_op");
-    let methodTy = TyArr(tvM, TyVoid, [tvA, tvB], tvC);
+    let methodTy = TyArr(tvM, tyEffEmpty(), [tvA, tvB], tvC);
     let scm = ScmPolyConstrained(
         ["a", "b", "c", ".$m_op"],
         [ConstraintSpec { conceptName: conceptName, typeArgs: [tvA, tvB, tvC] }],
@@ -6078,6 +6279,7 @@ def registerPreludeAutoConcepts(ctx: InferCtx): Void = {
     registerPreludeAutoInst(ctx, "Send", true, ["a"], Nil, TyComp(TyCon("MutArray"), tvA));
     registerPreludeAutoInst(ctx, "Send", true, Nil, Nil, TyCon("Ptr"));
     registerPreludeAutoInst(ctx, "Send", true, Nil, Nil, TyCon("ForeignPtr"));
+    registerPreludeAutoInst(ctx, "Send", true, ["a", "r", "e"], Nil, TyComp(TyComp(TyComp(TyCon("Resume"), tvA), TyVar("r")), tvE));
     registerPreludeAutoInst(
         ctx,
         "Send",
@@ -6174,28 +6376,38 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         frozenCtx: None,
         parNeedSeq: cell false,
         curTvKinds: cell mapNew(),
+        mutEffectReg: mapNew(),
+        curEffRow: cell tyEffEmpty(),
+        curEffAllowOnlyParamVars: cell false,
+        curDefIsVerified: cell false,
+        effConstraints: cell Nil,
+        deferredEffChecks: cell Nil,
+        effParamVarsRev: cell Nil,
         isFreestanding: freestanding,
     };
     let kStarNames = ["Int", "Int32", "Int64", "Float", "Float32", "Char", "String", "Bool", "Void", "Ptr", "ForeignPtr", "ScopedPtr", "AtomicInt", "CancelHandle"];
     forEach(kStarNames, n -> mapInsert(ctx.mutTyConKinds, n, KStar));
     mapInsert(ctx.mutTyConKinds, "$Cap", KCap);
     mapInsert(ctx.mutTyConKinds, "$PureCap", KCap);
+    mapInsert(ctx.mutTyConKinds, "$EffEmpty", KEff);
+    mapInsert(ctx.mutTyConKinds, "$EffCons", KArr(KEff, KArr(KEff, KEff)));
     // `Int64` is a built-in transparent alias of 64-bit `Int` (expanded directly in
     // `expandTypeWithMode` so a user-defined `type Int = ...` in another module cannot capture it).
     let kUnaryNames = ["List", "Cell", "MutArray", "ImmArray", "MVar", "Chan", "Task", "Actor", "GCHandle", "CFnPtr"];
     forEach(kUnaryNames, n -> mapInsert(ctx.mutTyConKinds, n, KArr(KStar, KStar)));
     mapInsert(ctx.mutTyConKinds, "Simd", KArr(KStar, KArr(KStar, KStar)));
+    mapInsert(ctx.mutTyConKinds, "Resume", KArr(KStar, KArr(KStar, KArr(KEff, KStar))));
     if (freestanding) {
         mapInsert(ctx.mutTyConKinds, "UInt16", KStar);
         mapInsert(ctx.mutTyConKinds, "CArray", KArr(KStar, KArr(KStar, KStar)))
     };
     let tvA = TyVar("a");
     let tvM = TyVar(".$m_op");
-    let binSame = TyArr(tvM, TyVoid, [tvA, tvA], tvA);
-    let unSame = TyArr(tvM, TyVoid, [tvA], tvA);
-    let binBool = TyArr(tvM, TyVoid, [tvA, tvA], TyCon("Bool"));
-    let binInt = TyArr(tvM, TyVoid, [tvA, tvA], TyCon("Int"));
-    let binShift = TyArr(tvM, TyVoid, [tvA, TyCon("Int")], tvA);
+    let binSame = TyArr(tvM, tyEffEmpty(), [tvA, tvA], tvA);
+    let unSame = TyArr(tvM, tyEffEmpty(), [tvA], tvA);
+    let binBool = TyArr(tvM, tyEffEmpty(), [tvA, tvA], TyCon("Bool"));
+    let binInt = TyArr(tvM, tyEffEmpty(), [tvA, tvA], TyCon("Int"));
+    let binShift = TyArr(tvM, tyEffEmpty(), [tvA, TyCon("Int")], tvA);
 
     registerBuiltinArithConceptSpec(ctx, "Add", "$op$plus", ["Int", "Int32", "Float", "Float32", "String"]);
     registerBuiltinArithConceptSpec(ctx, "Sub", "$op$minus", ["Int", "Int32", "Float", "Float32"]);
@@ -6221,7 +6433,7 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
     // Default `List a { Nil, Cons(a, List a) }`
     let listTy = TyComp(TyCon("List"), tvA);
     let nilScm = ScmPoly(["a"], listTy);
-    let consScm = ScmPoly([".$m_cons", "a"], TyArr(TyVar(".$m_cons"), TyVoid, [tvA, listTy], listTy));
+    let consScm = ScmPoly([".$m_cons", "a"], TyArr(TyVar(".$m_cons"), tyEffEmpty(), [tvA, listTy], listTy));
     registerBuiltinAdt(ctx, "List", ["a"], [
         VariantInfo { vname: "Nil", tag: 0, fieldNames: None, fieldTypes: Nil, ctorScm: nilScm },
         VariantInfo { vname: "Cons", tag: 1, fieldNames: None, fieldTypes: [tvA, listTy], ctorScm: consScm },
@@ -6308,6 +6520,13 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx = {
         frozenCtx: ctx.frozenCtx,
         parNeedSeq: cell false,
         curTvKinds: cell mapNew(),
+        mutEffectReg: ctx.mutEffectReg,
+        curEffRow: cell tyEffEmpty(),
+        curEffAllowOnlyParamVars: cell false,
+        curDefIsVerified: cell false,
+        effConstraints: cell Nil,
+        deferredEffChecks: cell Nil,
+        effParamVarsRev: cell Nil,
         isFreestanding: ctx.isFreestanding,
     }
 }
@@ -6384,6 +6603,13 @@ pub def cloneInferCtxForRecheckFast(cleanCtx: InferCtx): InferCtx =
         frozenCtx: cleanCtx.frozenCtx,
         parNeedSeq: cell false,
         curTvKinds: cell mapNew(),
+        mutEffectReg: cleanCtx.mutEffectReg,
+        curEffRow: cell tyEffEmpty(),
+        curEffAllowOnlyParamVars: cell false,
+        curDefIsVerified: cell false,
+        effConstraints: cell Nil,
+        deferredEffChecks: cell Nil,
+        effParamVarsRev: cell Nil,
         isFreestanding: cleanCtx.isFreestanding,
     }
 
@@ -6478,6 +6704,13 @@ pub def cloneInferCtxForAmbigProbe(ctx: InferCtx, allowTryUnwrap: Bool, inLoopVa
         frozenCtx: ctx.frozenCtx,
         parNeedSeq: cell false,
         curTvKinds: cell mapNew(),
+        mutEffectReg: ctx.mutEffectReg,
+        curEffRow: cell tyEffEmpty(),
+        curEffAllowOnlyParamVars: cell false,
+        curDefIsVerified: cell false,
+        effConstraints: cell Nil,
+        deferredEffChecks: cell Nil,
+        effParamVarsRev: cell Nil,
         isFreestanding: ctx.isFreestanding,
     }
 }
@@ -6559,6 +6792,13 @@ pub def cloneInferCtxForPass6Retry(
         frozenCtx: ctx.frozenCtx,
         parNeedSeq: cell false,
         curTvKinds: cell mapNew(),
+        mutEffectReg: ctx.mutEffectReg,
+        curEffRow: cell tyEffEmpty(),
+        curEffAllowOnlyParamVars: cell false,
+        curDefIsVerified: cell false,
+        effConstraints: cell Nil,
+        deferredEffChecks: cell Nil,
+        effParamVarsRev: cell Nil,
         isFreestanding: ctx.isFreestanding,
     }
 
@@ -6643,6 +6883,7 @@ pub def buildParFrozenCtx(ctx: InferCtx): ParFrozenCtx = {
         pfcDefModOwner: freezeMap(ctx.mutDefModOwner),
         pfcExplicitFnSigs: freezeMap(ctx.mutExplicitFnSigs),
         pfcAutoPosTargets: listRev(@autoPosRev),
+        pfcEffectReg: freezeMap(ctx.mutEffectReg),
         pfcIsFreestanding: ctx.isFreestanding,
     }
 }
@@ -6730,13 +6971,20 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
         frozenCtx: Some(snap.pisCtx),
         parNeedSeq: cell false,
         curTvKinds: cell mapNew(),
+        mutEffectReg: mapNew(),
+        curEffRow: cell tyEffEmpty(),
+        curEffAllowOnlyParamVars: cell false,
+        curDefIsVerified: cell false,
+        effConstraints: cell Nil,
+        deferredEffChecks: cell Nil,
+        effParamVarsRev: cell Nil,
         isFreestanding: snap.pisCtx.pfcIsFreestanding,
     };
     (ctx, EnvBaseFrozen(snap.pisBase, snap.pisOverlay))
 }
 
 def fillPreludeModes(ty: Type, counter: Cell Int, extraCsRev: Cell (List ConstraintSpec)): Type = match ty {
-    TyArr(m, _, ps, r) -> {
+    TyArr(m, eff, ps, r) -> {
         let idx = @counter;
         counter <- idx + 1;
         let nm = match m {
@@ -6752,8 +7000,12 @@ def fillPreludeModes(ty: Type, counter: Cell Int, extraCsRev: Cell (List Constra
                 None -> m,
             },
         };
+        let neff = match eff {
+            TyVoid -> tyEffEmpty(),
+            _ -> fillPreludeModes(eff, counter, extraCsRev),
+        };
         let nps = listMap(ps, pt -> fillPreludeModes(pt, counter, extraCsRev));
-        TyArr(nm, TyVoid, nps, fillPreludeModes(r, counter, extraCsRev))
+        TyArr(nm, neff, nps, fillPreludeModes(r, counter, extraCsRev))
     },
     _ -> mapChildren(ty, t -> fillPreludeModes(t, counter, extraCsRev)),
 }
@@ -7039,7 +7291,8 @@ pub def preludePrimSpecs(): List (String, String) = [
         ("__simdStore", "forall v. (ScopedPtr, Int, v) -> Void"),
         ("__simdLoadRaw", "forall v. (Ptr, Int) -> v"),
         ("__simdStoreRaw", "forall v. (Ptr, Int, v) -> Void"),
-        ("__simdLoadStr", "forall v. (String, Int) -> v")
+        ("__simdLoadStr", "forall v. (String, Int) -> v"),
+        ("resume", "forall a r e. (Resume a r e, a) -> r / e")
 ]
 
 pub def runtimePrimSpecs(): List (String, String) = [
