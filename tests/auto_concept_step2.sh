@@ -1048,4 +1048,373 @@ assert_check_ok "r1_p1_3_dag24_ok" "$TMP_DIR/r1_p1_3_dag24_ok.sdr"
 assert_check_err "r1_p1_3_dag24_forced_bad" "$TMP_DIR/r1_p1_3_dag24_forced_bad.sdr" "No instance of 'Send'"
 assert_check_ok "r1_p1_3_dag24_unforced_ok" "$TMP_DIR/r1_p1_3_dag24_unforced_ok.sdr"
 
-echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1 regressions)"
+# ---------------------------------------------------------------------------
+# 8. Astra Round 2 regressions (instantiation-aware abstract structural entailment)
+# ---------------------------------------------------------------------------
+
+# 8.1 Case A: Instantiated higher-kinded constructor in `given` auto-concept constraint
+cat > "$TMP_DIR/r2_p1_a_apply_list_bad.sdr" << 'EOF'
+pub data Apply f a { item: f a }
+pub def (Send (Apply List (() ->[c] Int))) => demo(x: Apply List (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_a_apply_list_bad" "$TMP_DIR/r2_p1_a_apply_list_bad.sdr" "No instance of 'Send'"
+if SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -e -o "$TMP_DIR/r2_p1_a_apply_list_bad.ll" "$TMP_DIR/r2_p1_a_apply_list_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [r2_p1_a_apply_list_bad_ir]: expected -e to reject contradictory pub def" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/r2_p1_a_apply_list_pure_ok.sdr" << 'EOF'
+pub data Apply f a { item: f a }
+pub def (Send (Apply List (() ->[c] Int))) => demo(x: Apply List (() ->[c] Int)): () ->[c] Int = () -> 1
+def main(): Void = ()
+EOF
+assert_check_ok "r2_p1_a_apply_list_pure_ok" "$TMP_DIR/r2_p1_a_apply_list_pure_ok.sdr"
+
+cat > "$TMP_DIR/r2_p1_a_apply_option_bad.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+pub data Apply f a { item: f a }
+pub def (Send (Apply Option (() ->[c] Int))) => demo(x: Apply Option (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_a_apply_option_bad" "$TMP_DIR/r2_p1_a_apply_option_bad.sdr" "No instance of 'Send'"
+
+cat > "$TMP_DIR/r2_p1_a_apply_id_bad.sdr" << 'EOF'
+pub data Id a { val: a }
+pub data Apply f a { item: f a }
+pub def (Send (Apply Id (() ->[c] Int))) => demo(x: Apply Id (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_a_apply_id_bad" "$TMP_DIR/r2_p1_a_apply_id_bad.sdr" "No instance of 'Send'"
+
+cat > "$TMP_DIR/r2_p1_a_apply_phantom_ok.sdr" << 'EOF'
+pub data Phantom a { Phantom }
+pub data Apply f a { item: f a }
+pub def (Send (Apply Phantom (() ->[c] Int))) => demo(x: Apply Phantom (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_ok "r2_p1_a_apply_phantom_ok" "$TMP_DIR/r2_p1_a_apply_phantom_ok.sdr"
+
+cat > "$TMP_DIR/r2_p1_a_apply_unknown_hkt_ok.sdr" << 'EOF'
+pub data Apply f a { item: f a }
+pub def (Send (Apply g (() ->[c] Int))) => demo(x: Apply g (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_ok "r2_p1_a_apply_unknown_hkt_ok" "$TMP_DIR/r2_p1_a_apply_unknown_hkt_ok.sdr"
+
+cat > "$TMP_DIR/r2_p1_a_comp_list_option_bad.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+pub data Comp f g a { run: f (g a) }
+pub data Apply f a { item: f a }
+pub def (Send (Apply (Comp List Option) (() ->[c] Int))) => bad(x: Apply (Comp List Option) (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_a_comp_list_option_bad" "$TMP_DIR/r2_p1_a_comp_list_option_bad.sdr" "No instance of 'Send'"
+
+cat > "$TMP_DIR/r2_p1_a_comp_phantom_ok.sdr" << 'EOF'
+pub data Phantom a { Phantom }
+pub data Comp f g a { run: f (g a) }
+pub data Apply f a { item: f a }
+pub def (Send (Apply (Comp List Phantom) (() ->[c] Int))) => ok1(x: Apply (Comp List Phantom) (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+pub def (Send (Apply (Comp Phantom List) (() ->[c] Int))) => ok2(x: Apply (Comp Phantom List) (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_ok "r2_p1_a_comp_phantom_ok" "$TMP_DIR/r2_p1_a_comp_phantom_ok.sdr"
+
+cat > "$TMP_DIR/r2_p1_a_partial_hkt_cap_bad.sdr" << 'EOF'
+pub data Either a b { Left(a), Right(b) }
+pub data Apply f a { item: f a }
+pub def (Send (Apply (Either (() ->[c] Int)) Int)) => bad(x: Apply (Either (() ->[c] Int)) Int): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_a_partial_hkt_cap_bad" "$TMP_DIR/r2_p1_a_partial_hkt_cap_bad.sdr" "No instance of 'Send'"
+
+# 8.2 Case B: Specialized positive instance that cannot unify with instantiated field
+cat > "$TMP_DIR/r2_p1_b_spec_pos_inst_bad.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Inner a { item: a }
+instance Pod (Inner Int)
+pub data Outer a { inner: Inner a }
+pub def (Pod (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_b_spec_pos_inst_bad" "$TMP_DIR/r2_p1_b_spec_pos_inst_bad.sdr" "excluded by 'instance !Pod'"
+if SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -e -o "$TMP_DIR/r2_p1_b_spec_pos_inst_bad.ll" "$TMP_DIR/r2_p1_b_spec_pos_inst_bad.sdr" >/dev/null 2>&1; then
+    echo "FAIL [r2_p1_b_spec_pos_inst_bad_ir]: expected -e to reject contradictory pub def" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/r2_p1_b_spec_pos_inst_pure_ok.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Inner a { item: a }
+instance Pod (Inner Int)
+pub data Outer a { inner: Inner a }
+pub def (Pod (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = () -> 1
+def main(): Void = ()
+EOF
+assert_check_ok "r2_p1_b_spec_pos_inst_pure_ok" "$TMP_DIR/r2_p1_b_spec_pos_inst_pure_ok.sdr"
+
+cat > "$TMP_DIR/r2_p1_b_matching_pos_inst_ok.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Inner a { item: a }
+instance Pod (Inner a)
+pub data Outer a { inner: Inner a }
+pub def (Pod (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_ok "r2_p1_b_matching_pos_inst_ok" "$TMP_DIR/r2_p1_b_matching_pos_inst_ok.sdr"
+
+cat > "$TMP_DIR/r2_p1_b_matching_arr_inst_ok.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Inner a { item: a }
+instance Pod (Inner (() ->[Send] Int))
+pub data Outer a { inner: Inner a }
+pub def (Pod (Outer (() ->[c] Int))) => ok(x: Outer (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_ok "r2_p1_b_matching_arr_inst_ok" "$TMP_DIR/r2_p1_b_matching_arr_inst_ok.sdr"
+
+cat > "$TMP_DIR/r2_p1_b_nonmatching_arr_inst_bad.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Inner a { item: a }
+instance Pod (Inner (() ->[Send] Int))
+pub data Outer a { inner: Inner a }
+pub def (Pod (Outer (() ->[c] Bool))) => bad(x: Outer (() ->[c] Bool)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_b_nonmatching_arr_inst_bad" "$TMP_DIR/r2_p1_b_nonmatching_arr_inst_bad.sdr" "excluded by 'instance !Pod'"
+
+cat > "$TMP_DIR/r2_p1_b_partial_hkt_pos_ok.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Pair a b { fst: a, snd: b }
+instance Pod (Pair Int a)
+pub data Apply f a { item: f a }
+pub def (Pod (Apply (Pair Int) (() ->[c] Int))) => ok(x: Apply (Pair Int) (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_ok "r2_p1_b_partial_hkt_pos_ok" "$TMP_DIR/r2_p1_b_partial_hkt_pos_ok.sdr"
+
+cat > "$TMP_DIR/r2_p1_b_partial_hkt_pos_bad.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Pair a b { fst: a, snd: b }
+instance Pod (Pair Int a)
+pub data Apply f a { item: f a }
+pub def (Pod (Apply (Pair Bool) (() ->[c] Int))) => bad(x: Apply (Pair Bool) (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_b_partial_hkt_pos_bad" "$TMP_DIR/r2_p1_b_partial_hkt_pos_bad.sdr" "excluded by 'instance !Pod'"
+
+cat > "$TMP_DIR/r2_p1_b_hkt_pos_override_ok.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Apply f a { item: f a }
+instance Pod (Apply List a)
+pub data Outer f a { ap: Apply f a }
+pub def (Pod (Outer List (() ->[c] Int))) => ok(x: Outer List (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_ok "r2_p1_b_hkt_pos_override_ok" "$TMP_DIR/r2_p1_b_hkt_pos_override_ok.sdr"
+
+cat > "$TMP_DIR/r2_p1_b_hkt_pos_override_bad.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Apply f a { item: f a }
+instance Pod (Apply List a)
+pub data Outer f a { ap: Apply f a }
+pub def (Pod (Outer Option (() ->[c] Int))) => bad(x: Outer Option (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_b_hkt_pos_override_bad" "$TMP_DIR/r2_p1_b_hkt_pos_override_bad.sdr" "excluded by 'instance !Pod'"
+
+cat > "$TMP_DIR/r2_p1_b_selective_branch_bad.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Inner a { item: a }
+instance Pod (Inner (List a))
+pub data Nest0 a { End, V(Inner a) }
+pub data Nest1 a { L1(Nest0 (List a)), R1(Nest0 (Option a)) }
+pub def (Pod (Nest1 (() ->[c] Int))) => bad(x: Nest1 (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_b_selective_branch_bad" "$TMP_DIR/r2_p1_b_selective_branch_bad.sdr" "excluded by 'instance !Pod'"
+
+cat > "$TMP_DIR/r2_p1_b_selective_branch_ok.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod (Cell a)
+pub data Inner a { item: a }
+instance Pod (Inner (List a))
+pub data Nest0 a { End, V(Inner a) }
+pub data Nest1 a { L1(Nest0 (List a)) }
+pub def (Pod (Nest1 (() ->[c] Int))) => ok(x: Nest1 (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_ok "r2_p1_b_selective_branch_ok" "$TMP_DIR/r2_p1_b_selective_branch_ok.sdr"
+
+cat > "$TMP_DIR/r2_p1_mutual_rec_bad.sdr" << 'EOF'
+pub data A a { ToB(B a), EndA(a) }
+pub data B a { ToA(A a) }
+pub data C a { ToB2(B a) }
+pub def (Send (C (() ->[c] Int))) => bad(x: C (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_err "r2_p1_mutual_rec_bad" "$TMP_DIR/r2_p1_mutual_rec_bad.sdr" "No instance of 'Send'"
+
+cat > "$TMP_DIR/r2_p1_mutual_rec_empty_ok.sdr" << 'EOF'
+pub data A a { ToB(B a) }
+pub data B a { ToA(A a) }
+pub def (Send (B (() ->[c] Int))) => ok(x: B (() ->[c] Int)): () ->[c] Int = {
+    let k = cell 0;
+    () -> @k
+}
+def main(): Void = ()
+EOF
+assert_check_ok "r2_p1_mutual_rec_empty_ok" "$TMP_DIR/r2_p1_mutual_rec_empty_ok.sdr"
+
+# 8.3 Branching 32-layer DAGs combining HKT leaves, specialized positive instances, and cycles
+python3 - "$TMP_DIR" << 'PY'
+import sys
+from pathlib import Path
+d = Path(sys.argv[1])
+n = 32
+header = "".join(
+    f"data Nest{i} a {{ L{i}(Nest{i-1} (List a)), R{i}(Nest{i-1} (Option a)) }}\n"
+    for i in range(1, n + 1)
+)
+(d / "r2_dag32_apply_list_bad.sdr").write_text(
+    "use std.option.{Option, Some, None}\n"
+    "pub data Apply f a { item: f a }\n"
+    "data Nest0 a { End, V(Apply List a) }\n" + header +
+    f"pub def (Send (Nest{n} (() ->[c] Int))) => bad(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
+    "def main(): Void = ()\n"
+)
+(d / "r2_dag32_apply_phantom_ok.sdr").write_text(
+    "use std.option.{Option, Some, None}\n"
+    "pub data Phantom a { Phantom }\n"
+    "pub data Apply f a { item: f a }\n"
+    "data Nest0 a { End, V(Apply Phantom a) }\n" + header +
+    f"pub def (Send (Nest{n} (() ->[c] Int))) => ok(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
+    "def main(): Void = ()\n"
+)
+(d / "r2_dag32_inner_spec_bad.sdr").write_text(
+    "use std.option.{Option, Some, None}\n"
+    "pub auto concept Pod a {}\n"
+    "instance !Pod (Cell a)\n"
+    "pub data Inner a { item: a }\n"
+    "instance Pod (Inner Int)\n"
+    "data Nest0 a { End, V(Inner a) }\n" + header +
+    f"pub def (Pod (Nest{n} (() ->[c] Int))) => bad(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
+    "def main(): Void = ()\n"
+)
+(d / "r2_dag32_cyclic_unforced_ok.sdr").write_text(
+    "use std.option.{Option, Some, None}\n"
+    f"data Nest0 a {{ Back(Nest{n} a) }}\n" + header +
+    f"pub def (Send (Nest{n} (() ->[c] Int))) => ok(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
+    "def main(): Void = ()\n"
+)
+(d / "r2_dag32_cyclic_forced_bad.sdr").write_text(
+    "use std.option.{Option, Some, None}\n"
+    "pub data Apply f a { item: f a }\n"
+    f"data Nest0 a {{ Back(Nest{n} a), V(Apply List a) }}\n" + header +
+    f"pub def (Send (Nest{n} (() ->[c] Int))) => bad(x: Nest{n} (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
+    "def main(): Void = ()\n"
+)
+hheader = "".join(
+    f"data H{i} f a {{ L{i}(H{i-1} f (List a)), R{i}(H{i-1} f (Option a)) }}\n"
+    for i in range(1, n + 1)
+)
+(d / "r2_dag32_hkt_threaded_bad.sdr").write_text(
+    "use std.option.{Option, Some, None}\n"
+    "pub data Apply f a { item: f a }\n"
+    "data H0 f a { End, V(Apply f a) }\n" + hheader +
+    f"pub def (Send (H{n} List (() ->[c] Int))) => bad(x: H{n} List (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
+    "def main(): Void = ()\n"
+)
+(d / "r2_dag32_hkt_threaded_phantom_ok.sdr").write_text(
+    "use std.option.{Option, Some, None}\n"
+    "pub data Phantom a { Phantom }\n"
+    "pub data Apply f a { item: f a }\n"
+    "data H0 f a { End, V(Apply f a) }\n" + hheader +
+    f"pub def (Send (H{n} Phantom (() ->[c] Int))) => ok(x: H{n} Phantom (() ->[c] Int)): () ->[c] Int = {{ let k = cell 0; () -> @k }}\n"
+    "def main(): Void = ()\n"
+)
+PY
+assert_check_err "r2_dag32_apply_list_bad" "$TMP_DIR/r2_dag32_apply_list_bad.sdr" "No instance of 'Send'"
+assert_check_ok "r2_dag32_apply_phantom_ok" "$TMP_DIR/r2_dag32_apply_phantom_ok.sdr"
+assert_check_err "r2_dag32_inner_spec_bad" "$TMP_DIR/r2_dag32_inner_spec_bad.sdr" "excluded by 'instance !Pod'"
+assert_check_ok "r2_dag32_cyclic_unforced_ok" "$TMP_DIR/r2_dag32_cyclic_unforced_ok.sdr"
+assert_check_err "r2_dag32_cyclic_forced_bad" "$TMP_DIR/r2_dag32_cyclic_forced_bad.sdr" "No instance of 'Send'"
+assert_check_err "r2_dag32_hkt_threaded_bad" "$TMP_DIR/r2_dag32_hkt_threaded_bad.sdr" "No instance of 'Send'"
+assert_check_ok "r2_dag32_hkt_threaded_phantom_ok" "$TMP_DIR/r2_dag32_hkt_threaded_phantom_ok.sdr"
+
+echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2 regressions)"
