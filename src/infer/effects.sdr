@@ -1,0 +1,1131 @@
+// Algebraic Effects Type Inference & Directed Effect Flow Solver (`infer.effects`)
+//
+// Keeps effect-row resolution, `effect` declaration registration (Pass 2.5),
+// `match ... effect` (`ExHandle`) typing, O(AST) HOF syntax pre-prediction,
+// and directed effect flow solving (`EffSub` / `EffSubMinus`) cleanly isolated
+// from `infer/concepts.sdr`.
+
+use std.option.{Option, Some, None, mapOption}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend, listLen, listMap, listFilter}
+use std.control.{forEach, foldl, any, all, tryForEach, tryMap}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapKeys, mapEntries, mapLen}
+use std.vec.{vecLen, vecGetOr, vecToList}
+use std.str.{intToStr, strStartsWith}
+use ast.{
+    Span,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
+    tyEffEmpty, mkEffCons, isEffEmptyType, isEffVarName,
+    composeTypes, ftvOrdered, listContainsStr, addUniqueStr,
+    prettySymbolName, prettyType, formatEffRowBody,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    schemeBody,
+    VarDecl, Pattern, MatchArm, EffectArm, EffectOpDecl,
+    Form, Expr, ExVar, ExApply, ExAbs, ExLet, ExMatch, ExHandle, ExContract,
+    Item, ItEffect, Def,
+    patBoundNames, eachChild
+}
+use diag.{formatSpanDiag, formatSpanDiagHint}
+use infer.unify.{
+    Kind, KStar, KEff, buildArrowKind,
+    EffectOpInfo, EffectInfo, EffConstraint, EffSub, EffSubMinus,
+    InferCtx, TypeEnv, TySubst, WantedConstraint,
+    ctxHasEffects, ctxGetEffect, freshVar, freshEffVar,
+    zonkType, applyExplicitSubst, applyExplicitSubstList,
+    unifyTypes, unifyTypeLists, flowTypesWithOrigin, flowEff, EoNone,
+    expandType, checkTypeKindStar, checkTypeKindEff,
+    envExtendAt, envExtendManyAt, typeErr
+}
+
+// ============================================================================
+// Canonical Effect Row Normalization (`$EffEmpty` + `$EffCons` + `TyComp`)
+// ============================================================================
+
+pub def unrollEffAtom(ty: Type): (String, List Type) = {
+    let cur = cell ty;
+    let argsRev: Cell (List Type) = cell Nil;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            TyComp(b, a) -> {
+                argsRev <- Cons(a, @argsRev);
+                cur <- b
+            },
+            _ -> done <- true,
+        }
+    };
+    let headName = match @cur {
+        TyCon(nm) -> nm,
+        _ -> "",
+    };
+    (headName, @argsRev)
+}
+
+pub def effAtomToType(effId: String, targs: List Type): Type =
+    composeTypes(Cons(TyCon(effId), targs))
+
+def insertSortedEffEntry(
+    entries: List (String, List Type),
+    effId: String,
+    targs: List Type
+): List (String, List Type) = match entries {
+    Nil -> [(effId, targs)],
+    Cons((k, ts), rest) ->
+        if (effId == k) entries
+        else if (effId < k) Cons((effId, targs), entries)
+        else Cons((k, ts), insertSortedEffEntry(rest, effId, targs)),
+}
+
+pub def mkCanonicalEffRow(entries: List (String, List Type), tailOpt: Option Type): Type = {
+    let sorted = cell Nil;
+    forEach(entries, entry -> {
+        let (en, ts) = entry;
+        sorted <- insertSortedEffEntry(@sorted, en, ts)
+    });
+    match (@sorted, tailOpt) {
+        (Nil, None) -> tyEffEmpty(),
+        (Nil, Some(t)) -> t,
+        (Cons((en, ts), Nil), None) -> effAtomToType(en, ts),
+        (es, _) -> {
+            let initTail = match tailOpt { Some(t) -> t, None -> tyEffEmpty() };
+            foldl(listRev(es), initTail, (acc, entry) -> {
+                let (en, ts) = entry;
+                mkEffCons(effAtomToType(en, ts), acc)
+            })
+        },
+    }
+}
+
+def unrollEffRowRec(
+    ctx: InferCtx,
+    ty0: Type,
+    entriesAcc: Map String (List Type),
+    tailOut: Cell (Option Type),
+    sp: Span
+): Result Void String = {
+    let ty = zonkType(ctx.subst, ty0);
+    match ty {
+        TyVoid -> Ok(()),
+        TyCon(n) if (n == "$EffEmpty" || n == "$Error") -> Ok(()),
+        TyComp(TyComp(TyCon(c), head), tail) if (c == "$EffCons") -> {
+            unrollEffRowRec(ctx, head, entriesAcc, tailOut, sp)?;
+            unrollEffRowRec(ctx, tail, entriesAcc, tailOut, sp)
+        },
+        TyVar(_) -> {
+            tailOut <- Some(ty);
+            Ok(())
+        },
+        TyFresh(_) -> {
+            let fv = freshEffVar(ctx);
+            unifyTypes(ctx.subst, ty, fv, sp)?;
+            tailOut <- Some(fv);
+            Ok(())
+        },
+        _ -> {
+            let (en, ts) = unrollEffAtom(ty);
+            if (en == "" || en == "$EffEmpty") Ok(())
+            else match mapGet(entriesAcc, en) {
+                Some(prevTs) -> unifyTypeLists(ctx.subst, prevTs, ts, sp),
+                None -> {
+                    mapInsert(entriesAcc, en, ts);
+                    Ok(())
+                },
+            }
+        },
+    }
+}
+
+pub def unrollEffRow(
+    ctx: InferCtx,
+    ty: Type,
+    sp: Span
+): Result (List (String, List Type), Option Type) String = {
+    let acc: Map String (List Type) = mapNew();
+    let tailOut: Cell (Option Type) = cell None;
+    unrollEffRowRec(ctx, ty, acc, tailOut, sp)?;
+    let sorted = cell Nil;
+    forEach(mapEntries(acc), entry -> {
+        let (en, ts) = entry;
+        sorted <- insertSortedEffEntry(@sorted, en, ts)
+    });
+    Ok((@sorted, @tailOut))
+}
+
+// ============================================================================
+// Pass 2.5: Effect Declaration Registration
+// ============================================================================
+
+pub def inferPass2bEffects(
+    ctx: InferCtx,
+    baseMap: Map String Scheme,
+    rawDefs: List Def
+): Result Void String =
+    tryForEach(rawDefs, (d: Def) -> match d.item {
+        ItEffect(tparams, ops) -> {
+            if (mapContains(ctx.mutEffectReg, d.ident)) {
+                Err(formatSpanDiag("effect", d.dpos, "duplicate effect declaration '" + prettySymbolName(d.ident) + "'"))
+            } else {
+                let paramKinds = listMap(tparams, _ -> KStar);
+                mapInsert(ctx.mutTyConKinds, d.ident, buildArrowKind(paramKinds, KEff));
+                let tvKinds: Map String Kind = mapNew();
+                forEach(tparams, tp -> mapInsert(tvKinds, tp, KStar));
+                let seenOps: Map String Bool = mapNew();
+                let opInfosRev: Cell (List EffectOpInfo) = cell Nil;
+                let effAtom = effAtomToType(d.ident, listMap(tparams, tp -> TyVar(tp)));
+                tryForEach(ops, (op: EffectOpDecl) -> {
+                    if (mapContains(seenOps, op.eopName)) {
+                        Err(formatSpanDiag("effect", op.eopPos, "duplicate operation '" + op.eopName + "' in effect '" + prettySymbolName(d.ident) + "'"))
+                    } else {
+                        mapInsert(seenOps, op.eopName, true);
+                        let expParamTys = tryMap(op.eopParams, (vd: VarDecl) -> {
+                            let rawTy = schemeBody(vd.vscm);
+                            let expTy = expandType(ctx, rawTy, op.eopPos)?;
+                            checkTypeKindStar(ctx, expTy, tvKinds, op.eopPos)?;
+                            tryForEach(ftvOrdered(expTy), fv ->
+                                if (listContainsStr(tparams, fv) || strStartsWith(fv, ".")) Ok(())
+                                else Err(formatSpanDiag("effect", op.eopPos, "unbound type variable '" + fv + "' in operation '" + op.eopName + "' (effect operations must be rank-1 over effect parameters)"))
+                            )?;
+                            Ok(expTy)
+                        })?;
+                        let expRetTy = expandType(ctx, op.eopRetTy, op.eopPos)?;
+                        checkTypeKindStar(ctx, expRetTy, tvKinds, op.eopPos)?;
+                        tryForEach(ftvOrdered(expRetTy), fv ->
+                            if (listContainsStr(tparams, fv) || strStartsWith(fv, ".")) Ok(())
+                            else Err(formatSpanDiag("effect", op.eopPos, "unbound type variable '" + fv + "' in operation '" + op.eopName + "' (effect operations must be rank-1 over effect parameters)"))
+                        )?;
+                        let fullName = d.ident + "." + op.eopName;
+                        let modeVar = ".$m_eop";
+                        let fnTy = TyArr(TyVar(modeVar), effAtom, expParamTys, expRetTy);
+                        let opScm = ScmPoly(Cons(modeVar, tparams), fnTy);
+                        mapInsert(baseMap, fullName, opScm);
+                        opInfosRev <- Cons(EffectOpInfo {
+                            eoiName: op.eopName,
+                            eoiFullName: fullName,
+                            eoiParamTys: expParamTys,
+                            eoiRetTy: expRetTy,
+                            eoiPos: op.eopPos,
+                        }, @opInfosRev);
+                        Ok(())
+                    }
+                })?;
+                mapInsert(ctx.mutEffectReg, d.ident, EffectInfo {
+                    eiName: d.ident,
+                    eiTypeParams: tparams,
+                    eiOps: listRev(@opInfosRev),
+                    eiPos: d.dpos,
+                });
+                Ok(())
+            }
+        },
+        _ -> Ok(()),
+    })
+
+// ============================================================================
+// Pass 5 / Wave-0 O(AST) HOF Syntax Pre-Prediction & Flexible Param Injection
+// ============================================================================
+
+pub def typeHasOmittedEffArrow(ty: Type): Bool = match ty {
+    TyArr(_, eff, ps, r) ->
+        (match eff { TyVoid -> true, _ -> false })
+        || any(ps, typeHasOmittedEffArrow)
+        || typeHasOmittedEffArrow(r),
+    TyTuple(es) -> any(es, typeHasOmittedEffArrow),
+    TyComp(b, a) -> typeHasOmittedEffArrow(b) || typeHasOmittedEffArrow(a),
+    _ -> false,
+}
+
+pub def defIsOmittedEffHof(f: Form): Bool = {
+    let inner = match f.node {
+        ExContract(_, b) -> b,
+        _ -> f,
+    };
+    match inner.node {
+        ExAbs(ps, Some(_), None, _) ->
+            any(ps, (vd: VarDecl) -> match vd.vscm {
+                ScmSlot -> false,
+                scm -> typeHasOmittedEffArrow(schemeBody(scm)),
+            }),
+        _ -> false,
+    }
+}
+
+def isUpperCtorCallHead(f: Form): Bool = match f.node {
+    ExVar(nm) -> {
+        let shortNm = prettySymbolName(nm);
+        strLen(shortNm) > 0 && {
+            let b = strByteAt(shortNm, 0);
+            b >= 65 && b <= 90
+        }
+    },
+    _ -> false,
+}
+
+def scanDirectParamCallsRec(
+    f: Form,
+    candParams: Map String Bool,
+    shadowed: List String,
+    calledOut: Map String Bool
+): Void = match f.node {
+    ExApply(fnF, args) -> {
+        match fnF.node {
+            ExVar(nm) if (!listContainsStr(shadowed, nm) && mapContains(candParams, nm)) ->
+                mapInsert(calledOut, nm, true),
+            _ -> scanDirectParamCallsRec(fnF, candParams, shadowed, calledOut),
+        };
+        let isFn = !isUpperCtorCallHead(fnF);
+        forEach(args, a -> match a.node {
+            ExVar(anm) if (isFn && !listContainsStr(shadowed, anm) && mapContains(candParams, anm)) ->
+                mapInsert(calledOut, anm, true),
+            _ -> scanDirectParamCallsRec(a, candParams, shadowed, calledOut),
+        })
+    },
+    ExAbs(ps, _, _, body) -> {
+        let nextSh = foldl(ps, shadowed, (acc, vd: VarDecl) -> Cons(vd.vname, acc));
+        scanDirectParamCallsRec(body, candParams, nextSh, calledOut)
+    },
+    ExLet(vd, v, b) -> {
+        scanDirectParamCallsRec(v, candParams, shadowed, calledOut);
+        scanDirectParamCallsRec(b, candParams, Cons(vd.vname, shadowed), calledOut)
+    },
+    ExMatch(s, arms) -> {
+        scanDirectParamCallsRec(s, candParams, shadowed, calledOut);
+        forEach(arms, (a: MatchArm) -> {
+            let ab = patBoundNames(a.pat, shadowed);
+            forEach(a.guard, g -> scanDirectParamCallsRec(g, candParams, ab, calledOut));
+            scanDirectParamCallsRec(a.body, candParams, ab, calledOut)
+        })
+    },
+    ExHandle(s, arms, earms) -> {
+        scanDirectParamCallsRec(s, candParams, shadowed, calledOut);
+        forEach(arms, (a: MatchArm) -> {
+            let ab = patBoundNames(a.pat, shadowed);
+            forEach(a.guard, g -> scanDirectParamCallsRec(g, candParams, ab, calledOut));
+            scanDirectParamCallsRec(a.body, candParams, ab, calledOut)
+        });
+        forEach(earms, (ea: EffectArm) -> {
+            let ab0 = foldl(ea.eaArgPats, shadowed, (acc, p) -> patBoundNames(p, acc));
+            let ab = match ea.eaContVar { Some(k) -> Cons(k, ab0), None -> Cons("resume", ab0) };
+            forEach(ea.eaGuard, g -> scanDirectParamCallsRec(g, candParams, ab, calledOut));
+            scanDirectParamCallsRec(ea.eaBody, candParams, ab, calledOut)
+        })
+    },
+    _ -> eachChild(f, c -> scanDirectParamCallsRec(c, candParams, shadowed, calledOut)),
+}
+
+def replaceOmittedArrEff(ty: Type, replacement: Type): Type = match ty {
+    TyArr(m, eff, ps, r) ->
+        TyArr(
+            m,
+            match eff { TyVoid -> replacement, _ -> eff },
+            listMap(ps, p -> replaceOmittedArrEff(p, replacement)),
+            replaceOmittedArrEff(r, replacement)
+        ),
+    TyTuple(es) -> TyTuple(listMap(es, e -> replaceOmittedArrEff(e, replacement))),
+    TyComp(b, a) -> TyComp(replaceOmittedArrEff(b, replacement), replaceOmittedArrEff(a, replacement)),
+    _ -> ty,
+}
+
+// Predict the Pass-5/Wave-0 seed signature for a `def` that omits `/ ...` and has `->` params.
+// Directly-called arrow params share `.$e0` with the return effect; non-called params (e.g.
+// callbacks stored in pure UI structs) predict `/ {}` (`tyEffEmpty()`).
+pub def predictOmittedHofEffSeed(f: Form): Option Scheme = {
+    let inner = match f.node {
+        ExContract(_, b) -> b,
+        _ -> f,
+    };
+    match inner.node {
+        ExAbs(ps, Some(rt), None, body) -> {
+            let allExplicit = all(ps, (vd: VarDecl) -> match vd.vscm { ScmSlot -> false, _ -> true });
+            if (!allExplicit) None
+            else {
+                let candParams: Map String Bool = mapNew();
+                forEach(ps, (vd: VarDecl) ->
+                    if (typeHasOmittedEffArrow(schemeBody(vd.vscm))) mapInsert(candParams, vd.vname, true)
+                );
+                if (mapLen(candParams) == 0) None
+                else {
+                    let calledParams: Map String Bool = mapNew();
+                    scanDirectParamCallsRec(body, candParams, Nil, calledParams);
+                    let anyCalled = mapLen(calledParams) > 0;
+                    let sharedEff = if (anyCalled) TyVar(".$e0") else tyEffEmpty();
+                    let paramTys = listMap(ps, (vd: VarDecl) -> {
+                        let pty = schemeBody(vd.vscm);
+                        if (mapContains(calledParams, vd.vname)) replaceOmittedArrEff(pty, sharedEff)
+                        else pty
+                    });
+                    let fnTy = TyArr(TyVoid, sharedEff, paramTys, rt);
+                    let vs = ftvOrdered(fnTy);
+                    Some(match vs {
+                        Nil -> ScmMono(fnTy),
+                        _ -> ScmPoly(vs, fnTy),
+                    })
+                }
+            }
+        },
+        _ -> None,
+    }
+}
+
+// Allocate flexible `.$e*` variables on omitted-effect arrows inside HOF parameter types,
+// recording every allocated variable in `ctx.effParamVarsRev`.
+pub def injectFlexibleHofParamEffs(ctx: InferCtx, ty: Type): Type = match ty {
+    TyArr(m, eff, ps, r) -> {
+        let neff = match eff {
+            TyVoid -> {
+                let ev = freshEffVar(ctx);
+                match ev {
+                    TyVar(v) -> ctx.effParamVarsRev <- Cons(v, @ctx.effParamVarsRev),
+                    _ -> (),
+                };
+                ev
+            },
+            _ -> eff,
+        };
+        TyArr(m, neff, ps, r)
+    },
+    TyTuple(es) -> TyTuple(listMap(es, e -> injectFlexibleHofParamEffs(ctx, e))),
+    TyComp(b, a) -> TyComp(injectFlexibleHofParamEffs(ctx, b), injectFlexibleHofParamEffs(ctx, a)),
+    _ -> ty,
+}
+
+// ============================================================================
+// Directed Effect Flow Solver (O((V+E)*K), Order-Independent, Unique-Head)
+// ============================================================================
+
+data EffEdge {
+    EffEdge {
+        eeDst: String,
+        eeMinus: List (String, List Type),
+        eeSpan: Span,
+    },
+}
+
+data EffUpperCheck {
+    EffUpperCheck {
+        eucSrc: Type,
+        eucMinus: List (String, List Type),
+        eucDst: Type,
+        eucSpan: Span,
+    },
+}
+
+def lookupMinusEff(minus: List (String, List Type), effId: String): Option (List Type) = match minus {
+    Nil -> None,
+    Cons((k, ts), rest) -> if (k == effId) Some(ts) else lookupMinusEff(rest, effId),
+}
+
+def mapGetOrNewEffSet(m: Map String (Map String (List Type, Span)), key: String): Map String (List Type, Span) =
+    match mapGet(m, key) {
+        Some(inner) -> inner,
+        None -> {
+            let inner: Map String (List Type, Span) = mapNew();
+            mapInsert(m, key, inner);
+            inner
+        },
+    }
+
+def mapGetOrNewBoolSet(m: Map String (Map String Bool), key: String): Map String Bool =
+    match mapGet(m, key) {
+        Some(inner) -> inner,
+        None -> {
+            let inner: Map String Bool = mapNew();
+            mapInsert(m, key, inner);
+            inner
+        },
+    }
+
+def effErrorUnhandled(sp: Span, effId: String, targs: List Type): String = {
+    let effPretty = prettyType(effAtomToType(effId, targs));
+    formatSpanDiagHint(
+        "effect",
+        sp,
+        "unhandled effect '" + effPretty + "'",
+        "handle it with `match ... { effect " + prettySymbolName(effId) + ".<op>(...) -> ... }` or declare `/ " + effPretty + "` on the enclosing function"
+    )
+}
+
+pub def solveDefEffConstraints(
+    ctx: InferCtx,
+    rigidEffVars: List String,
+    defRetEffOpt: Option Type,
+    allowOnlyParamVars: Bool,
+    activePhEffVars: Map String Bool
+): Result Void String = {
+    let cs = @ctx.effConstraints;
+    let paramVars = listRev(@ctx.effParamVarsRev);
+    match (cs, paramVars) {
+        (Nil, Nil) -> Ok(()),
+        _ -> {
+            let isFlex = (v: String) -> isEffVarName(v) && !listContainsStr(rigidEffVars, v);
+            let paramSet: Map String Bool = mapNew();
+            let zParamVarsRev: Cell (List String) = cell Nil;
+            forEach(paramVars, pv -> {
+                let zv = match zonkType(ctx.subst, TyVar(pv)) {
+                    TyVar(v) -> v,
+                    _ -> pv,
+                };
+                if (isFlex(zv) && !mapContains(paramSet, zv)) {
+                    mapInsert(paramSet, zv, true);
+                    zParamVarsRev <- Cons(zv, @zParamVarsRev)
+                }
+            });
+            let zParamVars = listRev(@zParamVarsRev);
+
+            let allFlexVars: Map String Bool = mapNew();
+            forEach(zParamVars, pv -> mapInsert(allFlexVars, pv, true));
+            match defRetEffOpt {
+                Some(rtEff) -> match zonkType(ctx.subst, rtEff) {
+                    TyVar(rv) if (isFlex(rv)) -> mapInsert(allFlexVars, rv, true),
+                    _ -> (),
+                },
+                None -> (),
+            };
+
+            let lowerEffs: Map String (Map String (List Type, Span)) = mapNew();
+            let lowerRigids: Map String (Map String Span) = mapNew();
+            let lowerParams: Map String (Map String Bool) = mapNew();
+            let outEdges: Map String (List EffEdge) = mapNew();
+            let revPureEdges: Map String (List String) = mapNew();
+            let upperChecksRev: Cell (List EffUpperCheck) = cell Nil;
+            let mustBeEmpty: Map String Bool = mapNew();
+            let emptyQueue: Cell (List String) = cell Nil;
+
+            let markEmpty = (v: String) ->
+                if (!mapContains(mustBeEmpty, v)) {
+                    mapInsert(mustBeEmpty, v, true);
+                    emptyQueue <- Cons(v, @emptyQueue)
+                };
+
+            // Step 1: Normalize constraints & build directed graph
+            tryForEach(cs, (c: EffConstraint) -> {
+                let (srcTy, minus, dstTy, sp) = match c {
+                    EffSub(s, d, csp) -> (s, Nil, d, csp),
+                    EffSubMinus(s, ms, d, csp) -> (s, ms, d, csp),
+                };
+                let (srcEffs, srcTailOpt) = unrollEffRow(ctx, srcTy, sp)?;
+                let (dstEffs, dstTailOpt) = unrollEffRow(ctx, dstTy, sp)?;
+                match srcTailOpt {
+                    Some(TyVar(sv)) if (isFlex(sv)) -> mapInsert(allFlexVars, sv, true),
+                    _ -> (),
+                };
+                match dstTailOpt {
+                    Some(TyVar(dv)) if (isFlex(dv)) -> mapInsert(allFlexVars, dv, true),
+                    _ -> (),
+                };
+                let dstFlexTail = match dstTailOpt {
+                    Some(TyVar(dv)) if (isFlex(dv)) -> Some(dv),
+                    _ -> None,
+                };
+                match dstFlexTail {
+                    Some(dv) -> {
+                        let effMinus = match (minus, dstEffs) {
+                            (Nil, _) -> dstEffs,
+                            (_, Nil) -> minus,
+                            _ -> listAppend(minus, dstEffs),
+                        };
+                        let dEffMap = mapGetOrNewEffSet(lowerEffs, dv);
+                        tryForEach(srcEffs, entry -> {
+                            let (en, ts) = entry;
+                            match lookupMinusEff(effMinus, en) {
+                                Some(mTs) -> unifyTypeLists(ctx.subst, mTs, ts, sp),
+                                None -> match mapGet(dEffMap, en) {
+                                    Some((prevTs, _)) -> unifyTypeLists(ctx.subst, prevTs, ts, sp),
+                                    None -> { mapInsert(dEffMap, en, (ts, sp)); Ok(()) },
+                                },
+                            }
+                        })?;
+                        match srcTailOpt {
+                            Some(TyVar(sv)) ->
+                                if (isFlex(sv)) {
+                                    if (sv != dv) {
+                                        let prev = match mapGet(outEdges, sv) { Some(xs) -> xs, None -> Nil };
+                                        mapInsert(outEdges, sv, Cons(EffEdge { eeDst: dv, eeMinus: effMinus, eeSpan: sp }, prev));
+                                        match effMinus {
+                                            Nil -> {
+                                                let rprev = match mapGet(revPureEdges, dv) { Some(xs) -> xs, None -> Nil };
+                                                mapInsert(revPureEdges, dv, Cons(sv, rprev))
+                                            },
+                                            _ -> (),
+                                        }
+                                    }
+                                } else {
+                                    let rMap = match mapGet(lowerRigids, dv) {
+                                        Some(rm) -> rm,
+                                        None -> { let rm: Map String Span = mapNew(); mapInsert(lowerRigids, dv, rm); rm },
+                                    };
+                                    if (!mapContains(rMap, sv)) mapInsert(rMap, sv, sp)
+                                },
+                            _ -> (),
+                        };
+                        Ok(())
+                    },
+                    None -> {
+                        // Target is closed or rigid-tailed: check in Step 4 and back-seal `{}` in Step 2
+                        match (dstEffs, dstTailOpt, minus, srcTailOpt) {
+                            (Nil, None, Nil, Some(TyVar(sv))) if (isFlex(sv)) -> markEmpty(sv),
+                            _ -> (),
+                        };
+                        upperChecksRev <- Cons(EffUpperCheck { eucSrc: srcTy, eucMinus: minus, eucDst: dstTy, eucSpan: sp }, @upperChecksRev);
+                        Ok(())
+                    },
+                }
+            })?;
+
+            // Seal flexible effect vars that appear inside concept constraints
+            // (e.g. `instance Live (() -> a) a` in Carafe or `instance !Pod (Int -> Int)`)
+            // so concept dispatch matches `/ {}` and back-propagates via `revPureEdges`.
+            let markWantedFlexArrEffs = (ty0: Type) -> {
+                let stack: Cell (List Type) = cell [ty0];
+                while (match @stack { Cons(_, _) -> true, Nil -> false }) {
+                    match @stack {
+                        Cons(cur0, rest) -> {
+                            stack <- rest;
+                            let cur = zonkType(ctx.subst, cur0);
+                            match cur {
+                                TyArr(_, ef, ps, r) -> {
+                                    match zonkType(ctx.subst, ef) {
+                                        TyVar(fv) if (isFlex(fv)) -> markEmpty(fv),
+                                        _ -> (),
+                                    };
+                                    forEach(ps, p -> stack <- Cons(p, @stack));
+                                    stack <- Cons(r, @stack)
+                                },
+                                TyTuple(es) -> forEach(es, e -> stack <- Cons(e, @stack)),
+                                TyComp(b, a) -> { stack <- Cons(b, @stack); stack <- Cons(a, @stack) },
+                                _ -> (),
+                            }
+                        },
+                        Nil -> (),
+                    }
+                }
+            };
+            forEach(@ctx.wanted, (wc: WantedConstraint) ->
+                if (wc.wcConcept != "$builtin.Cap") {
+                    forEach(wc.wcArgs, a -> markWantedFlexArrEffs(a))
+                }
+            );
+
+            // Step 2: Back-propagate empty-row sealing (e.g. Carafe callbacks stored in pure structs)
+            while (match @emptyQueue { Cons(_, _) -> true, Nil -> false }) {
+                match @emptyQueue {
+                    Cons(v, rest) -> {
+                        emptyQueue <- rest;
+                        match mapGet(revPureEdges, v) {
+                            Some(preds) -> forEach(preds, p -> markEmpty(p)),
+                            None -> (),
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+
+            // Propagate `deferredVars`: any flexible var in `activePhEffVars` (an uninferred forward
+            // placeholder) or reachable from one via `outEdges` must NOT be prematurely sealed to `{}`;
+            // constraints touching them are deferred to Pass 7 after all placeholders are bound.
+            let deferredVars: Map String Bool = mapNew();
+            if (mapLen(activePhEffVars) > 0) {
+                let dq: Cell (List String) = cell Nil;
+                forEach(vecToList(mapKeys(activePhEffVars)), v ->
+                    if (!mapContains(mustBeEmpty, v) && !mapContains(deferredVars, v)) {
+                        mapInsert(deferredVars, v, true);
+                        dq <- Cons(v, @dq)
+                    }
+                );
+                while (match @dq { Cons(_, _) -> true, Nil -> false }) {
+                    match @dq {
+                        Cons(u, rest) -> {
+                            dq <- rest;
+                            match mapGet(outEdges, u) {
+                                Some(edges) -> forEach(edges, (e: EffEdge) ->
+                                    if (!mapContains(mustBeEmpty, e.eeDst) && !mapContains(deferredVars, e.eeDst)) {
+                                        mapInsert(deferredVars, e.eeDst, true);
+                                        dq <- Cons(e.eeDst, @dq)
+                                    }
+                                ),
+                                None -> (),
+                            }
+                        },
+                        Nil -> (),
+                    }
+                };
+                if (mapLen(deferredVars) > 0) {
+                    forEach(cs, (c: EffConstraint) -> {
+                        let (s0, d0) = match c {
+                            EffSub(s, d, _) -> (s, d),
+                            EffSubMinus(s, _, d, _) -> (s, d),
+                        };
+                        let touchesDef =
+                            any(ftvOrdered(zonkType(ctx.subst, s0)), v -> mapContains(deferredVars, v))
+                            || any(ftvOrdered(zonkType(ctx.subst, d0)), v -> mapContains(deferredVars, v));
+                        if (touchesDef) {
+                            ctx.deferredEffChecks <- Cons(c, @ctx.deferredEffChecks)
+                        }
+                    })
+                }
+            };
+
+            // Step 3: Forward least fixed-point reachability (O((V+E)*K))
+            let workQ: Cell (List String) = cell Nil;
+            let inQ: Map String Bool = mapNew();
+            let enqueue = (v: String) ->
+                match mapGet(inQ, v) {
+                    Some(true) -> (),
+                    _ -> {
+                        mapInsert(inQ, v, true);
+                        workQ <- Cons(v, @workQ)
+                    },
+                };
+            forEach(zParamVars, pv ->
+                if (!mapContains(mustBeEmpty, pv)) {
+                    let pSet = mapGetOrNewBoolSet(lowerParams, pv);
+                    mapInsert(pSet, pv, true);
+                    enqueue(pv)
+                }
+            );
+            forEach(vecToList(mapKeys(lowerEffs)), v -> enqueue(v));
+            forEach(vecToList(mapKeys(lowerRigids)), v -> enqueue(v));
+
+            let errCell: Cell (Option String) = cell None;
+            while (match @errCell { None -> match @workQ { Cons(_, _) -> true, Nil -> false }, Some(_) -> false }) {
+                match @workQ {
+                    Cons(u, rest) -> {
+                        workQ <- rest;
+                        let _ = mapInsert(inQ, u, false);
+                        match mapGet(outEdges, u) {
+                            None -> (),
+                            Some(edges) -> forEach(edges, (edge: EffEdge) -> if (match @errCell { None -> true, Some(_) -> false }) {
+                                let v = edge.eeDst;
+                                let changed = cell false;
+                                match mapGet(lowerEffs, u) {
+                                    Some(uEffs) -> {
+                                        let vEffs = mapGetOrNewEffSet(lowerEffs, v);
+                                        forEach(mapEntries(uEffs), entry -> if (match @errCell { None -> true, Some(_) -> false }) {
+                                            let (en, (ts, esp)) = entry;
+                                            match lookupMinusEff(edge.eeMinus, en) {
+                                                Some(mTs) -> match unifyTypeLists(ctx.subst, mTs, ts, edge.eeSpan) {
+                                                    Ok(()) -> (),
+                                                    Err(e) -> errCell <- Some(e),
+                                                },
+                                                None -> match mapGet(vEffs, en) {
+                                                    Some((prevTs, _)) -> match unifyTypeLists(ctx.subst, prevTs, ts, edge.eeSpan) {
+                                                        Ok(()) -> (),
+                                                        Err(e) -> errCell <- Some(e),
+                                                    },
+                                                    None -> {
+                                                        mapInsert(vEffs, en, (ts, esp));
+                                                        changed <- true
+                                                    },
+                                                },
+                                            }
+                                        })
+                                    },
+                                    None -> (),
+                                };
+                                match mapGet(lowerRigids, u) {
+                                    Some(uRigs) -> {
+                                        let vRigs = match mapGet(lowerRigids, v) {
+                                            Some(rm) -> rm,
+                                            None -> { let rm: Map String Span = mapNew(); mapInsert(lowerRigids, v, rm); rm },
+                                        };
+                                        forEach(mapEntries(uRigs), entry -> {
+                                            let (rv, rsp) = entry;
+                                            if (!mapContains(vRigs, rv)) {
+                                                mapInsert(vRigs, rv, rsp);
+                                                changed <- true
+                                            }
+                                        })
+                                    },
+                                    None -> (),
+                                };
+                                match mapGet(lowerParams, u) {
+                                    Some(uPs) -> {
+                                        let vPs = mapGetOrNewBoolSet(lowerParams, v);
+                                        forEach(vecToList(mapKeys(uPs)), pv ->
+                                            if (!mapContains(mustBeEmpty, pv) && !mapContains(vPs, pv)) {
+                                                mapInsert(vPs, pv, true);
+                                                changed <- true
+                                            }
+                                        )
+                                    },
+                                    None -> (),
+                                };
+                                if (@changed) {
+                                    match mapGet(inQ, v) {
+                                        Some(true) -> (),
+                                        _ -> {
+                                            mapInsert(inQ, v, true);
+                                            workQ <- Cons(v, @workQ)
+                                        },
+                                    }
+                                }
+                            }),
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            match @errCell {
+                Some(e) -> Err(e),
+                None -> {
+                    // Step 4: Validate all closed / rigid-tailed upper bounds
+                    let paramUpperBind: Map String Type = mapNew();
+                    tryForEach(listRev(@upperChecksRev), (uc: EffUpperCheck) -> {
+                        let (srcEffs, srcTailOpt) = unrollEffRow(ctx, uc.eucSrc, uc.eucSpan)?;
+                        let (dstEffs, dstTailOpt) = unrollEffRow(ctx, uc.eucDst, uc.eucSpan)?;
+                        let dstMap: Map String (List Type) = mapNew();
+                        forEach(dstEffs, entry -> { let (en, ts) = entry; mapInsert(dstMap, en, ts) });
+
+                        let checkConcrete = (en: String, ts: List Type, esp: Span) ->
+                            match lookupMinusEff(uc.eucMinus, en) {
+                                Some(mTs) -> unifyTypeLists(ctx.subst, mTs, ts, uc.eucSpan),
+                                None -> match mapGet(dstMap, en) {
+                                    Some(dTs) -> unifyTypeLists(ctx.subst, dTs, ts, uc.eucSpan),
+                                    None -> Err(effErrorUnhandled(esp, en, ts)),
+                                },
+                            };
+
+                        tryForEach(srcEffs, entry -> {
+                            let (en, ts) = entry;
+                            checkConcrete(en, ts, uc.eucSpan)
+                        })?;
+
+                        match srcTailOpt {
+                            Some(TyVar(sv)) ->
+                                if (isFlex(sv)) {
+                                    match mapGet(lowerEffs, sv) {
+                                        Some(sEffs) -> tryForEach(mapEntries(sEffs), entry -> {
+                                            let (en, (ts, esp)) = entry;
+                                            checkConcrete(en, ts, esp)
+                                        })?,
+                                        None -> (),
+                                    };
+                                    match mapGet(lowerRigids, sv) {
+                                        Some(sRigs) -> tryForEach(mapEntries(sRigs), entry -> {
+                                            let (rv, rsp) = entry;
+                                            match dstTailOpt {
+                                                Some(TyVar(dtv)) if (dtv == rv) -> Ok(()),
+                                                _ -> Err(formatSpanDiag("effect", rsp, "effect row variable '" + prettyType(TyVar(rv)) + "' escapes into '" + formatEffRowBody(uc.eucDst, true) + "'")),
+                                            }
+                                        })?,
+                                        None -> (),
+                                    };
+                                    match mapGet(lowerParams, sv) {
+                                        Some(sPs) -> forEach(vecToList(mapKeys(sPs)), pv ->
+                                            if (!mapContains(mustBeEmpty, pv) && !mapContains(paramUpperBind, pv)) {
+                                                mapInsert(paramUpperBind, pv, uc.eucDst)
+                                            }
+                                        ),
+                                        None -> (),
+                                    };
+                                    Ok(())
+                                } else {
+                                    match dstTailOpt {
+                                        Some(TyVar(dtv)) if (dtv == sv) -> Ok(()),
+                                        _ -> Err(formatSpanDiag("effect", uc.eucSpan, "effect row variable '" + prettyType(TyVar(sv)) + "' escapes into '" + formatEffRowBody(uc.eucDst, true) + "'")),
+                                    }
+                                },
+                            _ -> Ok(()),
+                        }
+                    })?;
+
+                    // Enforce `allowOnlyParamVars` on explicit HOF defs omitting `/ ...`
+                    if (allowOnlyParamVars) {
+                        match defRetEffOpt {
+                            Some(TyVar(rv)) if (isFlex(rv)) -> {
+                                match mapGet(lowerEffs, rv) {
+                                    Some(rEffs) -> tryForEach(mapEntries(rEffs), entry -> {
+                                        let (en, (ts, esp)) = entry;
+                                        Err(effErrorUnhandled(esp, en, ts))
+                                    })?,
+                                    None -> (),
+                                };
+                                match mapGet(lowerRigids, rv) {
+                                    Some(rRigs) -> tryForEach(mapEntries(rRigs), entry -> {
+                                        let (rig, rsp) = entry;
+                                        Err(formatSpanDiag("effect", rsp, "unhandled effect row '" + prettyType(TyVar(rig)) + "'"))
+                                    })?,
+                                    None -> (),
+                                }
+                            },
+                            _ -> (),
+                        }
+                    };
+
+                    // Step 5: Materialize solved flexible effect variables into `ctx.subst`
+                    forEach(vecToList(mapKeys(mustBeEmpty)), v ->
+                        { let _ = unifyTypes(ctx.subst, TyVar(v), tyEffEmpty(), Span { fileId: 0, start: 0, end: 0 }); () }
+                    );
+                    let usedParams: Map String Bool = mapNew();
+                    forEach(vecToList(mapKeys(allFlexVars)), v ->
+                        if (!mapContains(mustBeEmpty, v) && !mapContains(paramSet, v) && !mapContains(deferredVars, v)) {
+                            match zonkType(ctx.subst, TyVar(v)) {
+                                TyVar(zv) if (zv == v) -> {
+                                    let cEntries: Cell (List (String, List Type)) = cell Nil;
+                                    match mapGet(lowerEffs, v) {
+                                        Some(vm) -> forEach(mapEntries(vm), entry -> {
+                                            let (en, (ts, _)) = entry;
+                                            cEntries <- Cons((en, ts), @cEntries)
+                                        }),
+                                        None -> (),
+                                    };
+                                    let rigOpt: Option String = match mapGet(lowerRigids, v) {
+                                        Some(rm) -> match vecToList(mapKeys(rm)) {
+                                            Cons(r0, _) -> Some(r0),
+                                            Nil -> None,
+                                        },
+                                        None -> None,
+                                    };
+                                    let pList: List String = match mapGet(lowerParams, v) {
+                                        Some(pm) -> listFilter(zParamVars, pv -> mapContains(pm, pv) && !mapContains(mustBeEmpty, pv)),
+                                        None -> Nil,
+                                    };
+                                    let tailOpt: Option Type = match (rigOpt, pList) {
+                                        (Some(r0), _) -> Some(TyVar(r0)),
+                                        (None, Nil) -> None,
+                                        (None, Cons(p0, pRest)) -> {
+                                            mapInsert(usedParams, p0, true);
+                                            forEach(pRest, pi -> {
+                                                mapInsert(usedParams, pi, true);
+                                                let _ = unifyTypes(ctx.subst, TyVar(pi), TyVar(p0), Span { fileId: 0, start: 0, end: 0 });
+                                                ()
+                                            });
+                                            Some(TyVar(p0))
+                                        },
+                                    };
+                                    let solved = mkCanonicalEffRow(@cEntries, tailOpt);
+                                    let _ = unifyTypes(ctx.subst, TyVar(v), solved, Span { fileId: 0, start: 0, end: 0 });
+                                    ()
+                                },
+                                _ -> (),
+                            }
+                        }
+                    );
+                    // Protect any HOF param var that flows into a still-deferred variable so it is
+                    // not prematurely bound to `{}` before the deferred SCC resolves.
+                    forEach(vecToList(mapKeys(deferredVars)), dv ->
+                        match mapGet(lowerParams, dv) {
+                            Some(pm) -> forEach(vecToList(mapKeys(pm)), pv -> mapInsert(usedParams, pv, true)),
+                            None -> (),
+                        }
+                    );
+                    // Bind any unused or upper-bounded HOF param vars (only if still unbound & not deferred)
+                    forEach(zParamVars, pv ->
+                        if (!mapContains(mustBeEmpty, pv) && !mapContains(usedParams, pv) && !mapContains(deferredVars, pv)) {
+                            match zonkType(ctx.subst, TyVar(pv)) {
+                                TyVar(zv) if (zv == pv) -> {
+                                    let target = match mapGet(paramUpperBind, pv) {
+                                        Some(ub) -> ub,
+                                        None -> tyEffEmpty(),
+                                    };
+                                    let _ = unifyTypes(ctx.subst, TyVar(pv), target, Span { fileId: 0, start: 0, end: 0 });
+                                    ()
+                                },
+                                _ -> (),
+                            }
+                        }
+                    );
+                    Ok(())
+                },
+            }
+        },
+    }
+}
+
+// ============================================================================
+// `match expr { pat -> ..., effect Op(args)[, k] -> ... }` (`ExHandle`) Typing
+// ============================================================================
+
+pub def inferHandleExpr(
+    ctx: InferCtx,
+    env: TypeEnv,
+    scrut: Form,
+    valArms: List MatchArm,
+    effArms: List EffectArm,
+    matchSp: Span,
+    expectedOpt: Option Type,
+    inferFormCb: (InferCtx, TypeEnv, Form, Option Type) -> Result Form String,
+    inferPatCb: (InferCtx, Pattern, Option Type, Cell (List String), Span) -> Result (Pattern, Type, List (String, Scheme)) String
+): Result Form String = {
+    if (@ctx.curDefIsVerified) {
+        Err(formatSpanDiag("effect", matchSp, "verified function cannot contain an effect handler"))?
+    };
+    // 1. Resolve handled effects, allocate shared type args per handled effect, check exhaustiveness
+    let handledInfoByName: Map String (EffectInfo, List Type) = mapNew();
+    let handledOrderRev: Cell (List String) = cell Nil;
+    let coveredUnguarded: Map String Bool = mapNew();
+    let resolvedArmsRev: Cell (List (EffectArm, EffectInfo, EffectOpInfo, List Type)) = cell Nil;
+
+    tryForEach(effArms, (ea: EffectArm) -> {
+        match ctxGetEffect(ctx, ea.eaEffName) {
+            None -> Err(formatSpanDiag("effect", ea.eaPos, "unknown effect '" + prettySymbolName(ea.eaEffName) + "'")),
+            Some(einfo) -> {
+                let effTargs = match mapGet(handledInfoByName, einfo.eiName) {
+                    Some((_, ts)) -> ts,
+                    None -> {
+                        let ts = listMap(einfo.eiTypeParams, _ -> freshVar(ctx));
+                        mapInsert(handledInfoByName, einfo.eiName, (einfo, ts));
+                        handledOrderRev <- Cons(einfo.eiName, @handledOrderRev);
+                        ts
+                    },
+                };
+                let opOpt: Result EffectOpInfo String =
+                    if (ea.eaOpName == "") {
+                        match einfo.eiOps {
+                            Cons(single, Nil) -> Ok(single),
+                            _ -> Err(formatSpanDiag("effect", ea.eaPos, "effect '" + prettySymbolName(einfo.eiName) + "' has multiple operations; specify '" + prettySymbolName(einfo.eiName) + ".<op>(...)'")),
+                        }
+                    } else {
+                        let found: Cell (Option EffectOpInfo) = cell None;
+                        forEach(einfo.eiOps, (op: EffectOpInfo) ->
+                            if (op.eoiName == ea.eaOpName) found <- Some(op)
+                        );
+                        match @found {
+                            Some(op) -> Ok(op),
+                            None -> Err(formatSpanDiag("effect", ea.eaPos, "effect '" + prettySymbolName(einfo.eiName) + "' has no operation '" + ea.eaOpName + "'")),
+                        }
+                    };
+                let opInfo = opOpt?;
+                if (listLen(ea.eaArgPats) != listLen(opInfo.eoiParamTys)) {
+                    Err(formatSpanDiag("effect", ea.eaPos, "operation '" + prettySymbolName(einfo.eiName) + "." + opInfo.eoiName + "' expects " + intToStr(listLen(opInfo.eoiParamTys)) + " argument(s), found " + intToStr(listLen(ea.eaArgPats))))
+                } else {
+                    let opKey = einfo.eiName + "." + opInfo.eoiName;
+                    match ea.eaGuard {
+                        None ->
+                            if (mapContains(coveredUnguarded, opKey)) {
+                                Err(formatSpanDiag("effect", ea.eaPos, "duplicate handler arm for '" + prettySymbolName(einfo.eiName) + "." + opInfo.eoiName + "'"))
+                            } else {
+                                mapInsert(coveredUnguarded, opKey, true);
+                                resolvedArmsRev <- Cons((ea, einfo, opInfo, effTargs), @resolvedArmsRev);
+                                Ok(())
+                            },
+                        Some(_) -> {
+                            resolvedArmsRev <- Cons((ea, einfo, opInfo, effTargs), @resolvedArmsRev);
+                            Ok(())
+                        },
+                    }
+                }
+            },
+        }
+    })?;
+
+    // Every mentioned effect must cover all of its operations with at least one unguarded arm
+    let handledListRev: Cell (List (String, List Type)) = cell Nil;
+    tryForEach(listRev(@handledOrderRev), ename -> match mapGet(handledInfoByName, ename) {
+        Some((einfo, effTargs)) -> {
+            handledListRev <- Cons((einfo.eiName, effTargs), @handledListRev);
+            tryForEach(einfo.eiOps, (op: EffectOpInfo) ->
+                if (mapContains(coveredUnguarded, einfo.eiName + "." + op.eoiName)) Ok(())
+                else Err(formatSpanDiagHint(
+                    "effect",
+                    matchSp,
+                    "incomplete handler for effect '" + prettySymbolName(einfo.eiName) + "': missing unguarded arm for '" + op.eoiName + "'",
+                    "add `effect " + prettySymbolName(einfo.eiName) + "." + op.eoiName + "(...) -> ...`"
+                ))
+            )
+        },
+        None -> Ok(()),
+    })?;
+
+    // 2. Infer scrutinee under a fresh inner effect row, then subtract handled effects into `outerEff`
+    let outerEff = @ctx.curEffRow;
+    let innerEff = freshEffVar(ctx);
+    ctx.curEffRow <- innerEff;
+    let infScrutRes = inferFormCb(ctx, env, scrut, None);
+    ctx.curEffRow <- outerEff;
+    let infScrut = infScrutRes?;
+    let scrutTy = schemeBody(infScrut.ty);
+    ctx.effConstraints <- Cons(EffSubMinus(innerEff, listRev(@handledListRev), outerEff, matchSp), @ctx.effConstraints);
+
+    // 3. Determine result type and infer value arms (or implicit identity pass-through `v -> v`)
+    let resTy = match expectedOpt {
+        Some(et) -> et,
+        None -> freshVar(ctx),
+    };
+    let infValArms = match valArms {
+        Nil -> {
+            flowTypesWithOrigin(ctx, resTy, scrutTy, 1, matchSp, EoNone)?;
+            Nil
+        },
+        _ -> tryMap(valArms, (arm: MatchArm) -> {
+            let seenVars: Cell (List String) = cell Nil;
+            let (infPat, patTy, binds) = inferPatCb(ctx, arm.pat, Some(zonkType(ctx.subst, scrutTy)), seenVars, arm.body.pos)?;
+            flowTypesWithOrigin(ctx, scrutTy, patTy, -1, arm.body.pos, EoNone)?;
+            let armEnv = envExtendManyAt(env, binds, @ctx.lamDepth);
+            let infGuard = match arm.guard {
+                None -> None,
+                Some(g) -> {
+                    let ig = inferFormCb(ctx, armEnv, g, Some(TyCon("Bool")))?;
+                    flowTypesWithOrigin(ctx, TyCon("Bool"), schemeBody(ig.ty), 1, g.pos, EoNone)?;
+                    Some(ig)
+                },
+            };
+            let infBody = inferFormCb(ctx, armEnv, arm.body, Some(resTy))?;
+            flowTypesWithOrigin(ctx, resTy, schemeBody(infBody.ty), 1, arm.body.pos, EoNone)?;
+            Ok(MatchArm { pat: infPat, guard: infGuard, body: infBody })
+        })?,
+    };
+
+    // 4. Infer effect arms in `outerEff` context (Deep Handler semantics)
+    let infEffArms = tryMap(listRev(@resolvedArmsRev), entry -> {
+        let (ea, einfo, opInfo, effTargs) = entry;
+        let sub: Map String Type = mapNew();
+        let tpCur = cell einfo.eiTypeParams;
+        let taCur = cell effTargs;
+        while (match (@tpCur, @taCur) { (Cons(tp, tr), Cons(ta, ar)) -> { mapInsert(sub, tp, ta); tpCur <- tr; taCur <- ar; true }, _ -> false }) { () };
+        let instParamTys = applyExplicitSubstList(opInfo.eoiParamTys, sub);
+        let instRetTy = applyExplicitSubst(opInfo.eoiRetTy, sub);
+        let seenVars: Cell (List String) = cell Nil;
+        let allBindsRev: Cell (List (String, Scheme)) = cell Nil;
+        let infArgPatsRev: Cell (List Pattern) = cell Nil;
+        let ptyCur = cell instParamTys;
+        tryForEach(ea.eaArgPats, (pat: Pattern) -> {
+            let pty = match @ptyCur {
+                Cons(t, rest) -> { ptyCur <- rest; t },
+                Nil -> TyVoid,
+            };
+            let (infPat, patTy, binds) = inferPatCb(ctx, pat, Some(zonkType(ctx.subst, pty)), seenVars, ea.eaPos)?;
+            flowTypesWithOrigin(ctx, pty, patTy, -1, ea.eaPos, EoNone)?;
+            infArgPatsRev <- Cons(infPat, @infArgPatsRev);
+            forEach(binds, b -> allBindsRev <- Cons(b, @allBindsRev));
+            Ok(())
+        })?;
+        let armEnv0 = envExtendManyAt(env, listRev(@allBindsRev), @ctx.lamDepth);
+        let armEnv = match ea.eaContVar {
+            None -> {
+                let resumeTy = TyArr(TyCon("$Cap"), outerEff, [instRetTy], resTy);
+                envExtendAt(armEnv0, "resume", ScmMono(resumeTy), @ctx.lamDepth)
+            },
+            Some(kName) -> {
+                // 3-parameter `Resume a r e` enforces outer effect row soundness
+                let kTy = TyComp(TyComp(TyComp(TyCon("Resume"), instRetTy), resTy), outerEff);
+                envExtendAt(armEnv0, kName, ScmMono(kTy), @ctx.lamDepth)
+            },
+        };
+        let infGuard = match ea.eaGuard {
+            None -> None,
+            Some(g) -> {
+                let ig = inferFormCb(ctx, armEnv, g, Some(TyCon("Bool")))?;
+                flowTypesWithOrigin(ctx, TyCon("Bool"), schemeBody(ig.ty), 1, g.pos, EoNone)?;
+                Some(ig)
+            },
+        };
+        let infBody = inferFormCb(ctx, armEnv, ea.eaBody, Some(resTy))?;
+        flowTypesWithOrigin(ctx, resTy, schemeBody(infBody.ty), 1, ea.eaBody.pos, EoNone)?;
+        Ok(EffectArm {
+            eaEffName: einfo.eiName,
+            eaOpName: opInfo.eoiName,
+            eaArgPats: listRev(@infArgPatsRev),
+            eaContVar: ea.eaContVar,
+            eaGuard: infGuard,
+            eaBody: infBody,
+            eaPos: ea.eaPos,
+        })
+    })?;
+
+    Ok(Form {
+        pos: matchSp,
+        ty: ScmMono(resTy),
+        annot: None,
+        node: ExHandle(infScrut, infValArms, infEffArms),
+    })
+}
