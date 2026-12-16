@@ -36986,7 +36986,30 @@ for fg_name in user_named_fiber_guard user_renamed_fiber_guard; do
         fi
     done
 done
-echo "PASS [perf_invariants]: progUsesFibers, user-fn guard isolation, SROA match-scrutinee/indirect-arg gate, incremental tailrec escape, two-level ? From caps & SCC field/Mul recheck verified"
+# 131i. Instance-scoped Pass 7 recheck: unrelated `Int + Int` callers MUST NOT be re-inferred
+#       when custom `Add` instances capture globals (direct, indirect via another concept, pure, or Sub)
+cat > "$T131_DIR/add_indirect.sdr" << 'EOF'
+def state: Cell Int = cell 7
+concept Read a { def read(x: a): Int }
+instance Read Bool { def read(x: Bool): Int = @state }
+def plus0(x: Int): Int = x + 0
+def plus1(x: Int): Int = x + 1
+def plus2(x: Int): Int = x + 2
+data T0 { V0 }
+instance Add T0 T0 Int { def (+)(x: T0, y: T0): Int = read(true) }
+def main(): Int = plus0(3)
+EOF
+sed 's/read(true)/@state/' "$T131_DIR/add_indirect.sdr" > "$T131_DIR/add_direct.sdr"
+sed 's/read(true)/42/' "$T131_DIR/add_indirect.sdr" > "$T131_DIR/add_pure.sdr"
+sed 's/instance Add T0 T0 Int { def (+)/instance Sub T0 T0 Int { def (-)/' "$T131_DIR/add_indirect.sdr" > "$T131_DIR/sub_indirect.sdr"
+for add_case in add_indirect add_direct add_pure sub_indirect; do
+    T131I_OUT="$(SIDRA_TIME_PHASES=1 SIDRA_JOBS=4 "$SIDRA_BIN" check --no-cache --no-project "$T131_DIR/${add_case}.sdr" 2>&1)"
+    if ! printf '%s\n' "$T131I_OUT" | grep -q "cleanUpd=0"; then
+        echo "FAIL [t131_${add_case}_no_broadcast]: expected cleanUpd=0 for unrelated Int + Int callers, got: $T131I_OUT" >&2
+        exit 1
+    fi
+done
+echo "PASS [perf_invariants]: progUsesFibers, user-fn guard isolation, SROA match-scrutinee/indirect-arg gate, incremental tailrec escape, two-level ? From caps, instance-scoped Pass 7 recheck & SCC field/Mul recheck verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
