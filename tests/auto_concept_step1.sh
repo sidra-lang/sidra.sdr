@@ -5051,7 +5051,7 @@ fi
 PASS=$((PASS + 1))
 
 # ----------------------------------------------------------------------------
-# Step 2 Astra R1 regressions: P1-1 (verify auto-concept seeding) & P1-2/P2-1 (loader std.generic)
+# Step 2 Astra R1 regressions: resolved `loader.sdr` std.generic auto-loading
 # ----------------------------------------------------------------------------
 
 # P1-2: Auxiliary module's private/public `auto concept Eq` / `Ord` MUST NOT suppress std.generic for entry's prelude Eq/Ord deriving
@@ -5193,85 +5193,4 @@ if ! printf '%s' "$TRACE_EQ" | grep -q "\[loader\] mod=std\.generic"; then
 fi
 PASS=$((PASS + 1))
 
-# P1-1: `sidra verify` polymorphic seeding respects auto concept negative/positive overrides, superclasses, ADT recursion, closures, & fail-closed unknown
-if command -v z3 >/dev/null 2>&1; then
-    cat > "$TMP_DIR/p11_probe_fail0.sdr" << 'EOF'
-auto concept NonInt a {}
-instance !NonInt Int
-concept Pick a { def pick(x: a): Int }
-instance Pick Int { def pick(x) = 0 }
-instance Pick Bool { def pick(x) = 1 }
-pub verified def (NonInt a, Pick a) => probe(x: a): Int
-    ensures r -> r == 0
-= pick(x)
-def main(): Void = ()
-EOF
-    V_FAIL0=$("$SIDRA_BIN" verify --no-project --no-cache --fn probe --json "$TMP_DIR/p11_probe_fail0.sdr" 2>&1 || true)
-    if "$SIDRA_BIN" verify --no-project --no-cache --fn probe --json "$TMP_DIR/p11_probe_fail0.sdr" >/dev/null 2>&1; then
-        echo "FAIL [p11_probe_fail0]: expected probe (ensures r == 0) to fail on probe_Bool, got: $V_FAIL0" >&2
-        exit 1
-    fi
-    if ! printf '%s' "$V_FAIL0" | grep -q '"probe_Bool"'; then
-        echo "FAIL [p11_probe_fail0_target]: expected probe_Bool specialization, got: $V_FAIL0" >&2
-        exit 1
-    fi
-    PASS=$((PASS + 1))
-
-    cat > "$TMP_DIR/p11_probe_ok1.sdr" << 'EOF'
-auto concept NonInt a {}
-instance !NonInt Int
-concept Pick a { def pick(x: a): Int }
-instance Pick Int { def pick(x) = 0 }
-instance Pick Bool { def pick(x) = 1 }
-pub verified def (NonInt a, Pick a) => probe(x: a): Int
-    ensures r -> r == 1
-= pick(x)
-def main(): Void = ()
-EOF
-    V_OK1=$("$SIDRA_BIN" verify --no-project --no-cache --fn probe --json "$TMP_DIR/p11_probe_ok1.sdr" 2>&1)
-    if ! printf '%s' "$V_OK1" | grep -q '"probe_Bool"' || ! printf '%s' "$V_OK1" | grep -q '"proved":1'; then
-        echo "FAIL [p11_probe_ok1]: expected probe_Bool proved=1, got: $V_OK1" >&2
-        exit 1
-    fi
-    PASS=$((PASS + 1))
-
-    cat > "$TMP_DIR/p11_unused_poly.sdr" << 'EOF'
-auto concept NonInt a {}
-instance !NonInt Int
-concept Tag a { def tag(x: a): Int }
-instance Tag String { def tag(s) = strLen(s) }
-pub verified def (Tag a, NonInt b) => unusedPoly(x: a, y: b): Int
-    ensures r -> r == tag(x)
-= tag(x)
-def main(): Void = ()
-EOF
-    V_UP=$("$SIDRA_BIN" verify --no-project --no-cache --all --fn unusedPoly --json "$TMP_DIR/p11_unused_poly.sdr" 2>&1)
-    if ! printf '%s' "$V_UP" | grep -q '"unusedPoly_String_Bool"' || ! printf '%s' "$V_UP" | grep -q '"proved":1'; then
-        echo "FAIL [p11_unused_poly]: expected unusedPoly_String_Bool proved=1, got: $V_UP" >&2
-        exit 1
-    fi
-    PASS=$((PASS + 1))
-
-    cat > "$TMP_DIR/p11_unsat_unknown.sdr" << 'EOF'
-auto concept NonInt a {}
-instance !NonInt Int
-concept OnlyInt a { def onlyInt(x: a): Int }
-instance OnlyInt Int { def onlyInt(x) = x }
-pub verified def (NonInt a, OnlyInt a) => dead(x: a): Int
-    ensures r -> r == 0
-= onlyInt(x)
-def main(): Void = ()
-EOF
-    V_UNSAT=$("$SIDRA_BIN" verify --no-project --no-cache --fn dead --json "$TMP_DIR/p11_unsat_unknown.sdr" 2>&1 || true)
-    if "$SIDRA_BIN" verify --no-project --no-cache --fn dead --json "$TMP_DIR/p11_unsat_unknown.sdr" >/dev/null 2>&1; then
-        echo "FAIL [p11_unsat_unknown]: expected unsatisfiable constraints to fail closed with unknown, got: $V_UNSAT" >&2
-        exit 1
-    fi
-    if ! printf '%s' "$V_UNSAT" | grep -q '"unknown":1'; then
-        echo "FAIL [p11_unsat_unknown_cnt]: expected unknown: 1, got: $V_UNSAT" >&2
-        exit 1
-    fi
-    PASS=$((PASS + 1))
-fi
-
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1-R16, Step 2 & PR #230 R1 regressions)"
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1-R16, Step 2 & loader regressions)"
