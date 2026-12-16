@@ -674,16 +674,20 @@ pub def myMap(xs: List a, f: a -> b): List b = match xs {
     Nil -> Nil,
     Cons(h, t) -> Cons(f(h), myMap(t, f)),
 }
+
+pub def fwdHof0(f: Int -> Int, x: Int): Int = fwdHof1(f, x) + 1
+pub def fwdHof1(f: Int -> Int, x: Int): Int = f(x)
 EOF
 
 cat > "$TMP_DIR/poison_pkg/src/main.sdr" << 'EOF'
 use std.list.{listMap}
-use hofs.{myMap}
+use hofs.{myMap, fwdHof0}
 
 def main(): Int = {
     let a = myMap([1, 2], x -> x + 1);
     let b = listMap(a, x -> x * 2);
-    match b { Cons(h, _) -> h, Nil -> 0 }
+    let c = fwdHof0(x -> x + 1, 5);
+    match b { Cons(h, _) -> h + c, Nil -> c }
 }
 EOF
 
@@ -691,7 +695,7 @@ EOF
 
 cat > "$TMP_DIR/poison_pkg/src/main.sdr" << 'EOF'
 use std.list.{listMap}
-use hofs.{myMap}
+use hofs.{myMap, fwdHof0}
 
 effect Clock {
     def nowMs(): Int,
@@ -699,6 +703,7 @@ effect Clock {
 
 def runWithClock(): List Int / Clock = {
     let a = myMap([1, 2], x -> x + Clock.nowMs());
+    let _ = fwdHof0(x -> x + Clock.nowMs(), 1);
     listMap(a, x -> x + Clock.nowMs())
 }
 
@@ -721,7 +726,7 @@ PASS=$((PASS + 1))
 # Step 9b: Now edit ONLY `main.sdr` body (leaving clean zero-effect `hofs.sdr` untouched in `.sdri` v10!)
 cat > "$TMP_DIR/poison_pkg/src/main.sdr" << 'EOF'
 use std.list.{listMap}
-use hofs.{myMap}
+use hofs.{myMap, fwdHof0}
 
 effect Clock {
     def nowMs(): Int,
@@ -729,6 +734,7 @@ effect Clock {
 
 def runWithClock(): List Int / Clock = {
     let a = myMap([1, 2, 3], x -> x + Clock.nowMs());
+    let _ = fwdHof0(x -> x + Clock.nowMs(), 2);
     listMap(a, x -> x + Clock.nowMs())
 }
 
@@ -746,6 +752,241 @@ if ! printf '%s\n' "$POISON_B_OUT" | grep -q "^OK:" || ! printf '%s\n' "$POISON_
     exit 1
 fi
 echo "PASS [t09b_sdri_zero_to_eff_sdri_hit]"
+PASS=$((PASS + 1))
+
+# Step 9c: Must-reject on cached `.sdri` v10 hit (editing ONLY `main` body so `hofs.sdr` hits `.sdri` v10!)
+cat > "$TMP_DIR/poison_pkg/src/main.sdr" << 'EOF'
+use std.list.{listMap}
+use hofs.{myMap, fwdHof0}
+
+effect Clock {
+    def nowMs(): Int,
+}
+
+def runWithClock(): List Int / Clock = {
+    let a = myMap([1, 2, 3], x -> x + Clock.nowMs());
+    let _ = fwdHof0(x -> x + Clock.nowMs(), 2);
+    listMap(a, x -> x + Clock.nowMs())
+}
+
+def main(): Int = {
+    let _ = fwdHof0(x -> x + Clock.nowMs(), 1);
+    let _ = myMap([1, 2], x -> x + Clock.nowMs());
+    let _ = listMap([1, 2], x -> x + Clock.nowMs());
+    0
+}
+EOF
+
+for J in 1 4; do
+    POISON_C_OUT="$(cd "$TMP_DIR/poison_pkg" && SIDRA_CACHE_DIR="$TMP_DIR/poison_cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=$J "$SIDRA_ABS" check 2>&1 || true)"
+    if ! printf '%s\n' "$POISON_C_OUT" | grep -q "error\[effect\]: unhandled effect 'Clock'" || ! printf '%s\n' "$POISON_C_OUT" | grep -q "check=sdri_err"; then
+        echo "FAIL [t09c_sdri_cached_must_reject_J$J]: expected unhandled effect Clock + check=sdri_err, got:" >&2
+        printf '%s\n' "$POISON_C_OUT" >&2
+        exit 1
+    fi
+done
+echo "PASS [t09c_sdri_cached_must_reject_j1_vs_j4]"
+PASS=$((PASS + 1))
+
+# 10. P1-A soundness regressions: `let`-bound lambdas must never prematurely generalize constrained `.$e*`
+cat > "$TMP_DIR/t10a_let_escape.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+def pureCaller(): Int / {} = {
+    let h = () -> Clock.nowMs();
+    h()
+}
+EOF
+expect_check_err "t10a_let_lambda_effect_escape" "$TMP_DIR/t10a_let_escape.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t10b_let_nested_escape.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+def pureCaller(): Int / {} = {
+    let h = () -> { let i = () -> Clock.nowMs(); i() };
+    h()
+}
+EOF
+expect_check_err "t10b_let_nested_lambda_escape" "$TMP_DIR/t10b_let_nested_escape.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t10c_let_list_escape.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+def pureCaller(): Int = {
+    let h = () -> Clock.nowMs();
+    let hs = [h, h];
+    match hs { Cons(z, _) -> z(), Nil -> 0 }
+}
+EOF
+expect_check_err "t10c_let_list_lambda_escape" "$TMP_DIR/t10c_let_list_escape.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t10d_let_resume_k_escape.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+pub effect Ask { def ask(): Int, }
+def outer(c: Cell (Option (Int -> Int)), g: () -> Int / {Ask, Clock}): Int / Clock = match g() {
+    effect Ask.ask(), k -> { let esc = (x: Int) -> resume(k, x); c <- Some(esc); 0 },
+}
+EOF
+expect_check_err "t10d_let_resume_k_escape" "$TMP_DIR/t10d_let_resume_k_escape.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t10e_let_resume_implicit_escape.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+pub effect Ask { def ask(): Int, }
+def outer(c: Cell (Option (Int -> Int)), g: () -> Int / {Ask, Clock}): Int / Clock = match g() {
+    effect Ask.ask() -> { let esc = (x: Int) -> resume(x); c <- Some(esc); 0 },
+}
+EOF
+expect_check_err "t10e_let_resume_implicit_escape" "$TMP_DIR/t10e_let_resume_implicit_escape.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t10f_let_resume_poly_escape.sdr" << 'EOF'
+pub effect Ask { def ask(): Int, }
+def outer(c: Cell (Option (Int -> Int)), g: () -> Int / {Ask | e}): Int / e = match g() {
+    effect Ask.ask(), k -> { let esc = (x: Int) -> resume(k, x); c <- Some(esc); 0 },
+}
+EOF
+expect_check_err "t10f_let_resume_poly_escape" "$TMP_DIR/t10f_let_resume_poly_escape.sdr" "effect row variable 'e' escapes"
+
+cat > "$TMP_DIR/t10g_let_pure_poly_and_uncalled.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+def f(): (Int, String) / Clock = {
+    let _ = Clock.nowMs();
+    let id = x -> x;
+    (id(1), id("hi"))
+}
+def uncalledThunk(): Int / {} = {
+    let _h = () -> Clock.nowMs();
+    42
+}
+EOF
+expect_check_ok "t10g_let_pure_poly_and_uncalled_ok" "$TMP_DIR/t10g_let_pure_poly_and_uncalled.sdr"
+
+# 11. P1-B soundness & order-independence regressions: forward-referenced and mutually-recursive HOFs
+check_err_j1_j4() {
+    cj_name="$1"
+    cj_file="$2"
+    cj_needle="$3"
+    for J in 1 4; do
+        set +e
+        cj_out="$(SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$cj_file" 2>&1)"
+        cj_rc=$?
+        set -e
+        if [ "$cj_rc" -eq 0 ]; then
+            echo "FAIL [$cj_name J=$J]: expected error matching '$cj_needle', got OK" >&2
+            exit 1
+        fi
+        if ! printf '%s\n' "$cj_out" | grep -Fq "$cj_needle"; then
+            echo "FAIL [$cj_name J=$J]: expected '$cj_needle', got:" >&2
+            printf '%s\n' "$cj_out" >&2
+            exit 1
+        fi
+    done
+    echo "PASS [$cj_name]"
+    PASS=$((PASS + 1))
+}
+
+cat > "$TMP_DIR/t11a_fwd_hof_ab.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+def hof0(f: Int -> Int, x: Int): Int = hof1(f, x) + 1
+def hof1(f: Int -> Int, x: Int): Int = f(x)
+def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
+EOF
+check_err_j1_j4 "t11a_fwd_hof_order_ab" "$TMP_DIR/t11a_fwd_hof_ab.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t11a_fwd_hof_ba.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+def hof1(f: Int -> Int, x: Int): Int = f(x)
+def hof0(f: Int -> Int, x: Int): Int = hof1(f, x) + 1
+def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
+EOF
+check_err_j1_j4 "t11a_fwd_hof_order_ba" "$TMP_DIR/t11a_fwd_hof_ba.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t11b_fwd_explicit_e_ab.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+def hof0(f: Int -> Int, x: Int): Int = hof1(f, x) + 1
+def hof1(f: Int -> Int / e, x: Int): Int / e = f(x)
+def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
+EOF
+check_err_j1_j4 "t11b_fwd_explicit_e_order_ab" "$TMP_DIR/t11b_fwd_explicit_e_ab.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t11b_fwd_explicit_e_ba.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+def hof1(f: Int -> Int / e, x: Int): Int / e = f(x)
+def hof0(f: Int -> Int, x: Int): Int = hof1(f, x) + 1
+def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
+EOF
+check_err_j1_j4 "t11b_fwd_explicit_e_order_ba" "$TMP_DIR/t11b_fwd_explicit_e_ba.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t11c_mutual_hof_direct.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+def hof0(f: Int -> Int, x: Int): Int = if (x <= 0) f(x) else hofm(f, x - 1)
+def hofm(f: Int -> Int, x: Int): Int = hof0(f, x)
+def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
+EOF
+check_err_j1_j4 "t11c_mutual_hof_direct" "$TMP_DIR/t11c_mutual_hof_direct.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t11c_mutual_hof_indirect.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+def hof0(f: Int -> Int, x: Int): Int = if (x <= 0) hof1(f, x) else hofm(f, x - 1)
+def hofm(f: Int -> Int, x: Int): Int = hof0(f, x)
+def hof1(f: Int -> Int, x: Int): Int = f(x)
+def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
+EOF
+check_err_j1_j4 "t11c_mutual_hof_indirect" "$TMP_DIR/t11c_mutual_hof_indirect.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t11c_mutual_hof_unused_f.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+def hof0(f: Int -> Int, x: Int): Int = hofm(f, x)
+def hofm(f: Int -> Int, x: Int): Int = hof0(f, x)
+def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
+EOF
+check_err_j1_j4 "t11c_mutual_hof_unused_f" "$TMP_DIR/t11c_mutual_hof_unused_f.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t11d_fwd_multi_caller_ok.sdr" << 'EOF'
+pub effect Clock { def nowMs(): Int, }
+def u0(): Int / Clock = hof0((x: Int) -> Clock.nowMs() + x, 0)
+def p0(): Int / {} = hof0((x: Int) -> x + 0, 0)
+def u1(): Int / Clock = hofE((x: Int) -> Clock.nowMs() + x, 0)
+def p1(): Int / {} = hofE((x: Int) -> x + 0, 0)
+def hof0(f: Int -> Int, x: Int): Int = f(x)
+def hofE(f: Int -> Int / e, x: Int): Int / e = f(x)
+EOF
+for J in 1 4; do
+    if ! SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$TMP_DIR/t11d_fwd_multi_caller_ok.sdr" >/dev/null 2>&1; then
+        echo "FAIL [t11d_fwd_multi_caller_ok J=$J]: expected OK" >&2
+        exit 1
+    fi
+done
+echo "PASS [t11d_fwd_multi_caller_ok]"
+PASS=$((PASS + 1))
+
+# 11e: Shuffled 80-HOF Wave-0 parallel stress test (both must-reject with badCaller and must-accept without badCaller, J=1 vs J=4)
+python3 - "$TMP_DIR/t11e_shuffled_bad.sdr" "$TMP_DIR/t11e_shuffled_ok.sdr" << 'PYEOF'
+import random, sys
+def gen(n, bad_k, seed, with_bad):
+    defs = []
+    for i in range(n):
+        if i == n - 1:
+            defs.append(f"def hof{i}(f: Int -> Int, x: Int): Int = f(x)")
+        elif i % 7 == 3:
+            defs.append(f"def hof{i}(f: Int -> Int, x: Int): Int = if (x <= 0) hof{i+1}(f, x) else hofm{i}(f, x - 1)")
+            defs.append(f"def hofm{i}(f: Int -> Int, x: Int): Int = hof{i}(f, x)")
+        else:
+            defs.append(f"def hof{i}(f: Int -> Int, x: Int): Int = hof{i+1}(f, x) + 1")
+        if i % 5 == 0:
+            defs.append(f"def u{i}(): Int / Clock = hof{i}((x: Int) -> Clock.nowMs() + x, {i})")
+            defs.append(f"def p{i}(): Int / {{}} = hof{i}((x: Int) -> x + {i}, {i})")
+    if with_bad:
+        defs.append(f"def badCaller(): Int / {{}} = hof{bad_k}((x: Int) -> Clock.nowMs() + x, 1)")
+    random.Random(seed).shuffle(defs)
+    return "pub effect Clock {\n    def nowMs(): Int,\n}\n\n" + "\n".join(defs) + "\n"
+open(sys.argv[1], "w").write(gen(80, 40, 2, True))
+open(sys.argv[2], "w").write(gen(80, 40, 2, False))
+PYEOF
+check_err_j1_j4 "t11e_wave0_shuffled_must_reject" "$TMP_DIR/t11e_shuffled_bad.sdr" "unhandled effect 'Clock'"
+for J in 1 4; do
+    if ! SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$TMP_DIR/t11e_shuffled_ok.sdr" >/dev/null 2>&1; then
+        echo "FAIL [t11e_wave0_shuffled_must_ok J=$J]: expected OK" >&2
+        exit 1
+    fi
+done
+echo "PASS [t11e_wave0_shuffled_must_ok]"
 PASS=$((PASS + 1))
 
 echo "PASS [effects_pr1a]: all $PASS algebraic effects PR 1a checks passed!"

@@ -97,7 +97,7 @@ pub use infer.concepts.{
     decomposeAdtType, ctxDecomposeAdtType, canMatchInstancePattern, canMatchInstancePatList, matchInstancePattern, matchInstancePatList
 }
 use infer.concepts.{instantiateScheme, instantiateSchemeAt, instantiateSchemeAtEx, freshInstSubForScheme, typeIdentityKey, instMatchKey, ResidualBag, residualBagNew, dischargeAutoConcept, joinTypeListStr, applyFunDeps, expandGivenClosure, buildGivenFunDepEqSubst, hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList, collectContravariantModeVars, dischargeWantedFixedPoint, dischargeWantedFixedPointCore, dischargeWantedFixedPointNoNumDefault, dischargeWantedFixedPointRouted, generalizeType, generalizeTypeWithTryDefault, substFormTypeAnnotations, inferPass3Concepts, inferPass4Instances, solvePendingFieldsStep, fieldNotFoundHint}
-use infer.effects.{inferPass2bEffects, defIsOmittedEffHof, predictOmittedHofEffSeed, injectFlexibleHofParamEffs, solveDefEffConstraints, inferHandleExpr}
+use infer.effects.{inferPass2bEffects, defIsOmittedEffHof, predictOmittedHofEffSeed, injectFlexibleHofParamEffs, collectEffConstraintFtvs, checkOmittedHofRetEffs, solveDefEffConstraints, inferHandleExpr}
 
 def trackerSchemeHasFreeVar(ctx: InferCtx, tr: UnannFtvTracker, nm: String, targetFv: String): Bool =
     match mapGet(tr.utBaseMap, nm) {
@@ -5989,7 +5989,11 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                         _ -> EoAt(sp, "expected because of type annotation on `" + vd.vname + "`"),
                     };
                     flowTypesWithOrigin(ctx, placeholderTy, schemeBody(infVal0.ty), 1, infVal0.pos, letOrigin)?;
-                    let envFtvs0 = foldl(@ctx.curAnnotVs, collectEnvFtv(ctx, env), addUniqueStr);
+                    let envFtvs0 = foldl(
+                        collectEffConstraintFtvs(ctx),
+                        foldl(@ctx.curAnnotVs, collectEnvFtv(ctx, env), addUniqueStr),
+                        addUniqueStr
+                    );
                     let valWanted = listRev(@ctx.wanted);
                     let envFtvs = match @ctx.unannTracker {
                         Some(tr) if (mapLen(tr.utUnannActive) > 0) -> {
@@ -9181,6 +9185,7 @@ def inferCleanUnannSccs(
         let sccLocals = listAppend(listRev(@sccLocalsRev), @monoUnannRev);
         let sccWantedRev: Cell (List WantedConstraint) = cell Nil;
         let sccInfForms: Map String Form = mapNew();
+        let sccOmittedRetEffsRev: Cell (List (Type, Span)) = cell Nil;
         tryForEach(sccNodes, unm -> match mapGet(defByIdent, unm) {
             Some(ud) -> match ud.item {
                 ItForm(uf) -> {
@@ -9196,6 +9201,12 @@ def inferCleanUnannSccs(
                     let uEnv = TypeEnv { locals: sccLocals, localDepths: listMap(sccLocals, _ -> -1), base: EnvBaseMap(cleanBase) };
                     let infU = inferFormExpected(cleanCtx, uEnv, Form { pos: uf.pos, ty: uf.ty, annot: None, node: uf.node }, None)?;
                     cleanCtx.curDefOuterCap <- None;
+                    if (@cleanCtx.curEffAllowOnlyParamVars) {
+                        match zonkType(cleanCtx.subst, schemeBody(infU.ty)) {
+                            TyArr(_, ef, _, _) -> sccOmittedRetEffsRev <- Cons((ef, ud.dpos), @sccOmittedRetEffsRev),
+                            _ -> (),
+                        }
+                    };
                     mapInsert(sccInfForms, ud.ident, infU);
                     attachOuterGlobalCaps(cleanCtx, ud.ident, schemeBody(infU.ty), ud.dpos);
                     match mapGet(cleanPh, ud.ident) {
@@ -9211,12 +9222,16 @@ def inferCleanUnannSccs(
         })?;
         // Solve accumulated effect constraints across this Pass 7 SCC before discharging `sccWantedRev`
         cleanCtx.wanted <- @sccWantedRev;
-        let sccEffRes = solveDefEffConstraints(cleanCtx, Nil, None, false, mapNew());
+        let sccEffRes = solveDefEffConstraints(cleanCtx, Nil, None, false, Nil);
         cleanCtx.effConstraints <- Nil;
         cleanCtx.effParamVarsRev <- Nil;
         cleanCtx.curEffAllowOnlyParamVars <- false;
         cleanCtx.wanted <- Nil;
-        sccEffRes?;
+        let _ = sccEffRes?;
+        match @sccOmittedRetEffsRev {
+            Nil -> (),
+            omRetEffs -> checkOmittedHofRetEffs(cleanCtx, listRev(omRetEffs))?,
+        };
         let unmatchedRev: Cell (List WantedConstraint) = cell Nil;
         let claimedMap: Map Int Bool = mapNew();
         forEach(sccNodes, unm -> match (mapGet(defByIdent, unm), mapGet(cleanPh, unm)) {
@@ -9424,11 +9439,11 @@ def recheckAnnotatedDefInCleanCtx(
         TyArr(_, ef, _, _) -> Some(ef),
         _ -> None,
     };
-    let defEffRes = solveDefEffConstraints(defCtx, annotVs, defEffRetOpt, @defCtx.curEffAllowOnlyParamVars, mapNew());
+    let defEffRes = solveDefEffConstraints(defCtx, annotVs, defEffRetOpt, @defCtx.curEffAllowOnlyParamVars, Nil);
     defCtx.effConstraints <- Nil;
     defCtx.effParamVarsRev <- Nil;
     defCtx.curEffAllowOnlyParamVars <- false;
-    defEffRes?;
+    let _ = defEffRes?;
     let zAbody0 = zonkType(defCtx.subst, abody);
     defCtx.externalCaps <- collectContravariantModeVars(defCtx, zAbody0, 1);
     let remW0 = dischargeWantedFixedPoint(defCtx, listRev(@defCtx.wanted), gcs, ftvOrdered(zAbody0));
@@ -10203,6 +10218,7 @@ def recheckForwardCapCallers(
     parOrigSeedSchemes: Map String Scheme,
     parFreeRefsArrOpt: Option (MutArray (List String)),
     postPass6Changed: Map String Bool,
+    effFwdRecheckDefs: Map String Bool,
     instCallers: Map String (List String),
     unresolvedConceptCallers: Map String (List String),
     allDefs: List Def,
@@ -10225,6 +10241,7 @@ def recheckForwardCapCallers(
                 let finalScm = zonkScheme(ctx.subst, unwrapOr(mapGet(baseMap, d.ident), f.ty));
                 let isSeed =
                     mapContains(postPass6Changed, d.ident)
+                    || mapContains(effFwdRecheckDefs, d.ident)
                     || match mapGet(expandedAnnots, d.ident) {
                         Some(escm) ->
                             if (canonicalSchemeEncoding(finalScm) == canonicalSchemeEncoding(escm)) false
@@ -10352,6 +10369,7 @@ def recheckForwardCapCallers(
             forEach(vecToList(mapKeys(initFallbackConcepts)), cn ->
                 forEach(unwrapOr(mapGet(unresolvedConceptCallers, cn), Nil), caller -> enqueueEligible(caller))
             );
+            forEach(vecToList(mapKeys(effFwdRecheckDefs)), dnm -> enqueueEligible(dnm));
             match @qBackRev {
                 Nil -> (),
                 _ -> {
@@ -10500,14 +10518,24 @@ def recheckForwardCapCallers(
                                                         publishAndPropagate(unm, ns, mapGet(preCleanForms, unm))
                                                     )
                                                 ),
-                                            Err(_) ->
+                                            Err(sccErr) -> {
                                                 forEach(@savedEntriesRev, pair -> {
                                                     let (unm, oldOpt) = pair;
                                                     match oldOpt {
                                                         Some(os) -> mapInsert(cleanBase, unm, os),
                                                         None -> { let _ = mapRemove(cleanBase, unm); () },
                                                     }
-                                                }),
+                                                });
+                                                if (any(sccNodes, m -> mapContains(effFwdRecheckDefs, m))) {
+                                                    let reported = cell false;
+                                                    forEach(sccNodes, m ->
+                                                        if (!@reported && mapContains(effFwdRecheckDefs, m)) {
+                                                            reported <- true;
+                                                            recordErr(m, sccErr)
+                                                        }
+                                                    )
+                                                }
+                                            },
                                         }
                                     })
                                 },
@@ -13798,14 +13826,14 @@ def parInferOneDef(
                         TyArr(_, ef, _, _) -> Some(ef),
                         _ -> None,
                     };
-                    let effSolveRes = solveDefEffConstraints(wCtx, userAnnotVs, defRetEffOpt, @wCtx.curEffAllowOnlyParamVars, mapNew());
+                    let effSolveRes = solveDefEffConstraints(wCtx, userAnnotVs, defRetEffOpt, @wCtx.curEffAllowOnlyParamVars, Nil);
                     wCtx.effConstraints <- Nil;
                     wCtx.effParamVarsRev <- Nil;
                     wCtx.curEffAllowOnlyParamVars <- false;
                     wCtx.curDefIsVerified <- false;
                     let verEffRes = match effSolveRes {
                         Err(e) -> Err(e),
-                        Ok(()) ->
+                        Ok(_) ->
                             if (hasAttrVerified(d.attrs)) {
                                 match zonkType(wCtx.subst, schemeBody(inf0.ty)) {
                                     TyArr(_, ef, _, _) -> {
@@ -15497,21 +15525,22 @@ def inferProgramPass6And7(
                         parSawNamedLeak <- true
                     };
                     if (!@parSawNamedLeak) {
-                        let retry0 = parInferCommitPolyWave(hofTasks, resArr, freeRefsArr, parSeedSchemes, wave0Overlay, wave0UpdatedIdx);
-                        match retry0 {
-                            Nil -> (),
-                            _ -> {
-                                let ov0 = if (mapLen(wave0Overlay) > 0) Some(freezeMap(wave0Overlay)) else None;
-                                let snap0b = buildParInferSnapshot(frozenCtx, baseFrozen0, ov0);
-                                if (parInferRunBatchInto(snap0b, retry0, resArr, maxInferJobs)) {
-                                    parSawNamedLeak <- true
-                                };
-                                if (!@parSawNamedLeak) {
-                                    let _ = parInferCommitPolyWave(retry0, resArr, freeRefsArr, parSeedSchemes, wave0Overlay, wave0UpdatedIdx);
-                                    ()
-                                }
-                            },
-                        }
+                        let curRetry: Cell (List ParInferTask) = cell (parInferCommitPolyWave(hofTasks, resArr, freeRefsArr, parSeedSchemes, wave0Overlay, wave0UpdatedIdx));
+                        let w0Round = cell 0;
+                        while (!@parSawNamedLeak && @w0Round < 4 && match @curRetry { Cons(_, _) -> true, Nil -> false }) {
+                            w0Round <- @w0Round + 1;
+                            let ov0 = if (mapLen(wave0Overlay) > 0) Some(freezeMap(wave0Overlay)) else None;
+                            let snap0b = buildParInferSnapshot(frozenCtx, baseFrozen0, ov0);
+                            if (parInferRunBatchInto(snap0b, @curRetry, resArr, maxInferJobs)) {
+                                parSawNamedLeak <- true
+                            };
+                            if (!@parSawNamedLeak) {
+                                curRetry <- parInferCommitPolyWave(@curRetry, resArr, freeRefsArr, parSeedSchemes, wave0Overlay, wave0UpdatedIdx)
+                            }
+                        };
+                        // Any HOFs still unconverged after bounded Wave-0 rounds stay `None` in `resArr`
+                        // and fall back cleanly to sequential Pass 6 + Pass 7 Tarjan SCC convergence.
+                        forEach(@curRetry, (t: ParInferTask) -> arraySet(resArr, t.pitIdx, None))
                     };
                     if (tPh) eprintLn("[phase] wave0_hof_ms=" + intToStr((monotonicNanos() - tW0Start) / 1000000) + " hof_n=" + intToStr(listLen(hofTasks)))
                 },
@@ -15760,6 +15789,7 @@ def inferProgramPass6And7(
     let seqChangedSchemes: Map String Bool = mapNew();
     let seqReferencedPh: Map String Bool = mapNew();
     let pass6PollutedPh: Map String Bool = mapNew();
+    let effFwdRecheckDefs: Map String Bool = mapNew();
     let parCommittedFwdTargets: Map String Bool = mapNew();
     let ctxNamedLeak = cell (substHasNamedLeak(ctx.subst));
     let useSpecWarns = match @parResults { Some(_) -> true, None -> false };
@@ -16190,35 +16220,30 @@ def inferProgramPass6And7(
                             TyArr(_, ef, _, _) -> Some(ef),
                             _ -> None,
                         };
-                        match @ctx.deferredEffChecks {
-                            Nil -> (),
-                            prevDef -> {
-                                ctx.effConstraints <- listAppend(@ctx.effConstraints, prevDef);
-                                ctx.deferredEffChecks <- Nil
-                            },
-                        };
-                        let activePhEffVars: Map String Bool = mapNew();
+                        let activePhTysRev: Cell (List Type) = cell Nil;
                         match (@ctx.effConstraints, @ctx.effParamVarsRev) {
                             (Nil, Nil) -> (),
                             _ -> {
                                 trackerFlushTouchedUnann(ctx, unannTr);
-                                forEach(@unannTr.utBoundNamedUsers, unm ->
-                                    if (unm != d.ident && mapContains(unannActive, unm)) {
-                                        forEach(mapGet(placeholders, unm), uph ->
-                                            forEach(ftvOrdered(zonkType(ctx.subst, uph)), fv ->
-                                                if (isEffVarName(fv)) mapInsert(activePhEffVars, fv, true)
-                                            )
-                                        )
-                                    }
-                                )
+                                let seenPh: Map String Bool = mapNew();
+                                let pushActivePh = (unm: String) ->
+                                    if (unm != d.ident && mapContains(unannActive, unm) && !listContainsStr(@delayedUnann, unm) && !mapContains(seenPh, unm)) {
+                                        mapInsert(seenPh, unm, true);
+                                        forEach(mapGet(placeholders, unm), uph -> activePhTysRev <- Cons(uph, @activePhTysRev))
+                                    };
+                                forEach(seqRefs, pushActivePh);
+                                forEach(@unannTr.utBoundNamedUsers, pushActivePh)
                             },
                         };
-                        let effSolveRes = solveDefEffConstraints(ctx, userAnnotVs, defRetEffOpt, @ctx.curEffAllowOnlyParamVars, activePhEffVars);
+                        let effSolveRes = solveDefEffConstraints(ctx, userAnnotVs, defRetEffOpt, @ctx.curEffAllowOnlyParamVars, @activePhTysRev);
                         ctx.effConstraints <- Nil;
                         ctx.effParamVarsRev <- Nil;
                         ctx.curEffAllowOnlyParamVars <- false;
                         ctx.curDefIsVerified <- false;
-                        effSolveRes?;
+                        let hadDeferredEff = effSolveRes?;
+                        if (hadDeferredEff) {
+                            mapInsert(effFwdRecheckDefs, d.ident, true)
+                        };
                         if (hasAttrVerified(d.attrs)) {
                             match zonkType(ctx.subst, schemeBody(inf0.ty)) {
                                 TyArr(_, ef, _, _) -> {
@@ -16640,19 +16665,6 @@ def inferProgramPass6And7(
         + " ph_touch=" + intToStr(@parPass6PhTouchedCnt));
     diagClearParallelRecords();
     ctx.unannTracker <- None;
-    match @ctx.deferredEffChecks {
-        Nil -> (),
-        defEffCs -> {
-            ctx.effConstraints <- defEffCs;
-            ctx.deferredEffChecks <- Nil;
-            ctx.effParamVarsRev <- Nil;
-            match solveDefEffConstraints(ctx, Nil, None, false, mapNew()) {
-                Err(e) -> extraErrsRev <- Cons(e, @extraErrsRev),
-                Ok(()) -> (),
-            };
-            ctx.effConstraints <- Nil
-        },
-    };
     forEach(vecToList(mapKeys(ctx.mutGlobalValTypes)), gn ->
         forEach(mapGet(ctx.mutGlobalValTypes, gn), gv ->
             mapInsert(ctx.mutGlobalValTypes, gn, zonkType(ctx.subst, gv))
@@ -16779,7 +16791,7 @@ def inferProgramPass6And7(
     recheckForwardCapCallers(
         ctx, baseMap, defByIdent, defIdxByIdent, defFailedArr, actuallySkipped,
         expandedAnnots, expandedRetCaps, placeholders, pass6PollutedPh, parRanDef,
-        parPolySet, parSeedSchemes, parOrigSeedSchemes, @parFreeRefsArr, postPass6Changed,
+        parPolySet, parSeedSchemes, parOrigSeedSchemes, @parFreeRefsArr, postPass6Changed, effFwdRecheckDefs,
         instCallers, unresolvedConceptCallers,
         allDefs, inferredDefs,
         cleanUpdatedForms, recordDefErr, extraErrsRev
@@ -17283,11 +17295,11 @@ def validateConceptDefaultMethodsWithCache(ctx: InferCtx, baseMap: Map String Sc
                                             TyArr(_, ef, _, _) -> Some(ef),
                                             _ -> None,
                                         };
-                                        let mEffRes = solveDefEffConstraints(ctx, userAnnotVs, mEffRetOpt, @ctx.curEffAllowOnlyParamVars, mapNew());
+                                        let mEffRes = solveDefEffConstraints(ctx, userAnnotVs, mEffRetOpt, @ctx.curEffAllowOnlyParamVars, Nil);
                                         ctx.effConstraints <- Nil;
                                         ctx.effParamVarsRev <- Nil;
                                         ctx.curEffAllowOnlyParamVars <- false;
-                                        mEffRes?;
+                                        let _ = mEffRes?;
                                         let zAbody0 = zonkType(ctx.subst, abody);
                                         ctx.externalCaps <- collectContravariantModeVars(ctx, zAbody0, 1);
                                         let remRes0 = dischargeWantedFixedPoint(ctx, listRev(@ctx.wanted), givenCs, ftvOrdered(zAbody0));

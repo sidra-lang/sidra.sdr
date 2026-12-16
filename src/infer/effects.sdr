@@ -444,17 +444,47 @@ def effErrorUnhandled(sp: Span, effId: String, targs: List Type): String = {
     )
 }
 
+pub def collectEffConstraintFtvs(ctx: InferCtx): List String = match @ctx.effConstraints {
+    Nil -> Nil,
+    cs -> {
+        let out: Cell (List String) = cell Nil;
+        forEach(cs, (c: EffConstraint) -> {
+            let (s0, d0) = match c {
+                EffSub(s, d, _) -> (s, d),
+                EffSubMinus(s, _, d, _) -> (s, d),
+            };
+            forEach(ftvOrdered(zonkType(ctx.subst, s0)), v -> if (isEffVarName(v)) out <- addUniqueStr(@out, v));
+            forEach(ftvOrdered(zonkType(ctx.subst, d0)), v -> if (isEffVarName(v)) out <- addUniqueStr(@out, v))
+        });
+        @out
+    },
+}
+
+pub def checkOmittedHofRetEffs(ctx: InferCtx, retEffs: List (Type, Span)): Result Void String =
+    tryForEach(retEffs, entry -> {
+        let (ef, sp) = entry;
+        let (effs, tailOpt) = unrollEffRow(ctx, ef, sp)?;
+        match effs {
+            Cons((en, ts), _) -> Err(effErrorUnhandled(sp, en, ts)),
+            Nil -> match tailOpt {
+                Some(TyVar(v)) if (!isEffVarName(v)) ->
+                    Err(formatSpanDiag("effect", sp, "unhandled effect row '" + prettyType(TyVar(v)) + "'")),
+                _ -> Ok(()),
+            },
+        }
+    })
+
 pub def solveDefEffConstraints(
     ctx: InferCtx,
     rigidEffVars: List String,
     defRetEffOpt: Option Type,
     allowOnlyParamVars: Bool,
-    activePhEffVars: Map String Bool
-): Result Void String = {
+    activePhTys: List Type
+): Result Bool String = {
     let cs = @ctx.effConstraints;
     let paramVars = listRev(@ctx.effParamVarsRev);
     match (cs, paramVars) {
-        (Nil, Nil) -> Ok(()),
+        (Nil, Nil) -> Ok(false),
         _ -> {
             let isFlex = (v: String) -> isEffVarName(v) && !listContainsStr(rigidEffVars, v);
             let paramSet: Map String Bool = mapNew();
@@ -485,16 +515,14 @@ pub def solveDefEffConstraints(
             let lowerRigids: Map String (Map String Span) = mapNew();
             let lowerParams: Map String (Map String Bool) = mapNew();
             let outEdges: Map String (List EffEdge) = mapNew();
+            let inEdges: Map String (List String) = mapNew();
             let revPureEdges: Map String (List String) = mapNew();
             let upperChecksRev: Cell (List EffUpperCheck) = cell Nil;
+            let emptySeedsRev: Cell (List String) = cell Nil;
             let mustBeEmpty: Map String Bool = mapNew();
             let emptyQueue: Cell (List String) = cell Nil;
 
-            let markEmpty = (v: String) ->
-                if (!mapContains(mustBeEmpty, v)) {
-                    mapInsert(mustBeEmpty, v, true);
-                    emptyQueue <- Cons(v, @emptyQueue)
-                };
+            let queueEmptySeed = (v: String) -> emptySeedsRev <- Cons(v, @emptySeedsRev);
 
             // Step 1: Normalize constraints & build directed graph
             tryForEach(cs, (c: EffConstraint) -> {
@@ -540,6 +568,8 @@ pub def solveDefEffConstraints(
                                     if (sv != dv) {
                                         let prev = match mapGet(outEdges, sv) { Some(xs) -> xs, None -> Nil };
                                         mapInsert(outEdges, sv, Cons(EffEdge { eeDst: dv, eeMinus: effMinus, eeSpan: sp }, prev));
+                                        let iprev = match mapGet(inEdges, dv) { Some(xs) -> xs, None -> Nil };
+                                        mapInsert(inEdges, dv, Cons(sv, iprev));
                                         match effMinus {
                                             Nil -> {
                                                 let rprev = match mapGet(revPureEdges, dv) { Some(xs) -> xs, None -> Nil };
@@ -562,7 +592,7 @@ pub def solveDefEffConstraints(
                     None -> {
                         // Target is closed or rigid-tailed: check in Step 4 and back-seal `{}` in Step 2
                         match (dstEffs, dstTailOpt, minus, srcTailOpt) {
-                            (Nil, None, Nil, Some(TyVar(sv))) if (isFlex(sv)) -> markEmpty(sv),
+                            (Nil, None, Nil, Some(TyVar(sv))) if (isFlex(sv)) -> queueEmptySeed(sv),
                             _ -> (),
                         };
                         upperChecksRev <- Cons(EffUpperCheck { eucSrc: srcTy, eucMinus: minus, eucDst: dstTy, eucSpan: sp }, @upperChecksRev);
@@ -584,7 +614,7 @@ pub def solveDefEffConstraints(
                             match cur {
                                 TyArr(_, ef, ps, r) -> {
                                     match zonkType(ctx.subst, ef) {
-                                        TyVar(fv) if (isFlex(fv)) -> markEmpty(fv),
+                                        TyVar(fv) if (isFlex(fv)) -> queueEmptySeed(fv),
                                         _ -> (),
                                     };
                                     forEach(ps, p -> stack <- Cons(p, @stack));
@@ -605,7 +635,59 @@ pub def solveDefEffConstraints(
                 }
             );
 
-            // Step 2: Back-propagate empty-row sealing (e.g. Carafe callbacks stored in pure structs)
+            // Propagate `deferredVars`: any flexible var belonging to an uninferred forward
+            // placeholder (`activePhTys`) or connected to one in the constraint graph must NOT be
+            // prematurely sealed to `{}` or finalized before Pass 7 resolves the clean Tarjan SCCs.
+            let deferredVars: Map String Bool = mapNew();
+            match activePhTys {
+                Nil -> (),
+                _ -> {
+                    let dq: Cell (List String) = cell Nil;
+                    forEach(activePhTys, phTy ->
+                        forEach(ftvOrdered(zonkType(ctx.subst, phTy)), v ->
+                            if (isFlex(v) && mapContains(allFlexVars, v) && !mapContains(deferredVars, v)) {
+                                mapInsert(deferredVars, v, true);
+                                dq <- Cons(v, @dq)
+                            }
+                        )
+                    );
+                    while (match @dq { Cons(_, _) -> true, Nil -> false }) {
+                        match @dq {
+                            Cons(u, rest) -> {
+                                dq <- rest;
+                                match mapGet(outEdges, u) {
+                                    Some(edges) -> forEach(edges, (e: EffEdge) ->
+                                        if (!mapContains(deferredVars, e.eeDst)) {
+                                            mapInsert(deferredVars, e.eeDst, true);
+                                            dq <- Cons(e.eeDst, @dq)
+                                        }
+                                    ),
+                                    None -> (),
+                                };
+                                match mapGet(inEdges, u) {
+                                    Some(preds) -> forEach(preds, p ->
+                                        if (!mapContains(deferredVars, p)) {
+                                            mapInsert(deferredVars, p, true);
+                                            dq <- Cons(p, @dq)
+                                        }
+                                    ),
+                                    None -> (),
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+            };
+
+            // Step 2: Back-propagate empty-row sealing (skipping `deferredVars` so forward callers
+            // never pollute an uninferred polymorphic placeholder to `{}` during Pass 6)
+            let markEmpty = (v: String) ->
+                if (!mapContains(mustBeEmpty, v) && !mapContains(deferredVars, v)) {
+                    mapInsert(mustBeEmpty, v, true);
+                    emptyQueue <- Cons(v, @emptyQueue)
+                };
+            forEach(@emptySeedsRev, v -> markEmpty(v));
             while (match @emptyQueue { Cons(_, _) -> true, Nil -> false }) {
                 match @emptyQueue {
                     Cons(v, rest) -> {
@@ -616,51 +698,6 @@ pub def solveDefEffConstraints(
                         }
                     },
                     Nil -> (),
-                }
-            };
-
-            // Propagate `deferredVars`: any flexible var in `activePhEffVars` (an uninferred forward
-            // placeholder) or reachable from one via `outEdges` must NOT be prematurely sealed to `{}`;
-            // constraints touching them are deferred to Pass 7 after all placeholders are bound.
-            let deferredVars: Map String Bool = mapNew();
-            if (mapLen(activePhEffVars) > 0) {
-                let dq: Cell (List String) = cell Nil;
-                forEach(vecToList(mapKeys(activePhEffVars)), v ->
-                    if (!mapContains(mustBeEmpty, v) && !mapContains(deferredVars, v)) {
-                        mapInsert(deferredVars, v, true);
-                        dq <- Cons(v, @dq)
-                    }
-                );
-                while (match @dq { Cons(_, _) -> true, Nil -> false }) {
-                    match @dq {
-                        Cons(u, rest) -> {
-                            dq <- rest;
-                            match mapGet(outEdges, u) {
-                                Some(edges) -> forEach(edges, (e: EffEdge) ->
-                                    if (!mapContains(mustBeEmpty, e.eeDst) && !mapContains(deferredVars, e.eeDst)) {
-                                        mapInsert(deferredVars, e.eeDst, true);
-                                        dq <- Cons(e.eeDst, @dq)
-                                    }
-                                ),
-                                None -> (),
-                            }
-                        },
-                        Nil -> (),
-                    }
-                };
-                if (mapLen(deferredVars) > 0) {
-                    forEach(cs, (c: EffConstraint) -> {
-                        let (s0, d0) = match c {
-                            EffSub(s, d, _) -> (s, d),
-                            EffSubMinus(s, _, d, _) -> (s, d),
-                        };
-                        let touchesDef =
-                            any(ftvOrdered(zonkType(ctx.subst, s0)), v -> mapContains(deferredVars, v))
-                            || any(ftvOrdered(zonkType(ctx.subst, d0)), v -> mapContains(deferredVars, v));
-                        if (touchesDef) {
-                            ctx.deferredEffChecks <- Cons(c, @ctx.deferredEffChecks)
-                        }
-                    })
                 }
             };
 
@@ -792,6 +829,8 @@ pub def solveDefEffConstraints(
                         match srcTailOpt {
                             Some(TyVar(sv)) ->
                                 if (isFlex(sv)) {
+                                    if (mapContains(deferredVars, sv)) Ok(())
+                                    else {
                                     match mapGet(lowerEffs, sv) {
                                         Some(sEffs) -> tryForEach(mapEntries(sEffs), entry -> {
                                             let (en, (ts, esp)) = entry;
@@ -818,6 +857,7 @@ pub def solveDefEffConstraints(
                                         None -> (),
                                     };
                                     Ok(())
+                                    }
                                 } else {
                                     match dstTailOpt {
                                         Some(TyVar(dtv)) if (dtv == sv) -> Ok(()),
@@ -852,11 +892,12 @@ pub def solveDefEffConstraints(
                     };
 
                     // Step 5: Materialize solved flexible effect variables into `ctx.subst`
-                    forEach(vecToList(mapKeys(mustBeEmpty)), v ->
-                        { let _ = unifyTypes(ctx.subst, TyVar(v), tyEffEmpty(), Span { fileId: 0, start: 0, end: 0 }); () }
-                    );
+                    let zeroSp = Span { fileId: 0, start: 0, end: 0 };
+                    tryForEach(vecToList(mapKeys(mustBeEmpty)), v ->
+                        unifyTypes(ctx.subst, TyVar(v), tyEffEmpty(), zeroSp)
+                    )?;
                     let usedParams: Map String Bool = mapNew();
-                    forEach(vecToList(mapKeys(allFlexVars)), v ->
+                    tryForEach(vecToList(mapKeys(allFlexVars)), v ->
                         if (!mapContains(mustBeEmpty, v) && !mapContains(paramSet, v) && !mapContains(deferredVars, v)) {
                             match zonkType(ctx.subst, TyVar(v)) {
                                 TyVar(zv) if (zv == v) -> {
@@ -884,24 +925,22 @@ pub def solveDefEffConstraints(
                                         (None, Nil) -> None,
                                         (None, Cons(p0, pRest)) -> {
                                             mapInsert(usedParams, p0, true);
-                                            forEach(pRest, pi -> {
+                                            tryForEach(pRest, pi -> {
                                                 mapInsert(usedParams, pi, true);
-                                                let _ = unifyTypes(ctx.subst, TyVar(pi), TyVar(p0), Span { fileId: 0, start: 0, end: 0 });
-                                                ()
-                                            });
+                                                unifyTypes(ctx.subst, TyVar(pi), TyVar(p0), zeroSp)
+                                            })?;
                                             Some(TyVar(p0))
                                         },
                                     };
                                     let solved = mkCanonicalEffRow(@cEntries, tailOpt);
-                                    let _ = unifyTypes(ctx.subst, TyVar(v), solved, Span { fileId: 0, start: 0, end: 0 });
-                                    ()
+                                    unifyTypes(ctx.subst, TyVar(v), solved, zeroSp)
                                 },
-                                _ -> (),
+                                _ -> Ok(()),
                             }
-                        }
-                    );
+                        } else Ok(())
+                    )?;
                     // Protect any HOF param var that flows into a still-deferred variable so it is
-                    // not prematurely bound to `{}` before the deferred SCC resolves.
+                    // not prematurely bound to `{}` before Pass 7 resolves the clean SCC.
                     forEach(vecToList(mapKeys(deferredVars)), dv ->
                         match mapGet(lowerParams, dv) {
                             Some(pm) -> forEach(vecToList(mapKeys(pm)), pv -> mapInsert(usedParams, pv, true)),
@@ -909,7 +948,7 @@ pub def solveDefEffConstraints(
                         }
                     );
                     // Bind any unused or upper-bounded HOF param vars (only if still unbound & not deferred)
-                    forEach(zParamVars, pv ->
+                    tryForEach(zParamVars, pv ->
                         if (!mapContains(mustBeEmpty, pv) && !mapContains(usedParams, pv) && !mapContains(deferredVars, pv)) {
                             match zonkType(ctx.subst, TyVar(pv)) {
                                 TyVar(zv) if (zv == pv) -> {
@@ -917,14 +956,13 @@ pub def solveDefEffConstraints(
                                         Some(ub) -> ub,
                                         None -> tyEffEmpty(),
                                     };
-                                    let _ = unifyTypes(ctx.subst, TyVar(pv), target, Span { fileId: 0, start: 0, end: 0 });
-                                    ()
+                                    unifyTypes(ctx.subst, TyVar(pv), target, zeroSp)
                                 },
-                                _ -> (),
+                                _ -> Ok(()),
                             }
-                        }
-                    );
-                    Ok(())
+                        } else Ok(())
+                    )?;
+                    Ok(mapLen(deferredVars) > 0)
                 },
             }
         },
