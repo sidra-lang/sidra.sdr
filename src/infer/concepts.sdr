@@ -39,7 +39,7 @@ use infer.unify.{
     normalizeDiagTypeVars,
     VariantInfo,
     AdtInfo,
-    Kind, KStar, KArr,
+    Kind, KStar, KCap, KArr,
     ConceptInfo,
     InstanceInfo,
     WantedConstraint,
@@ -63,7 +63,7 @@ use infer.unify.{
     renameTypeListForOverlap, overlapUnifyLists, overlapZonkList,
     expandTypeListInner, expandScheme, buildPairMap, isTypeArgMutablePosAtApp,
     freshKindVar, zonkKind, unifyKinds, defaultKindToStar,
-    inferTypeKind, checkTypeKindStar, checkConstraintsKinds,
+    inferTypeKind, checkTypeKindStar, checkConstraintsKinds, checkSchemeKindsWithMap,
     unrollTyComp, tyError, isTyError, typeContainsError
 }
 
@@ -4839,10 +4839,19 @@ def eraseModeSlotsForSeed(mset: Map String Bool, ty: Type): Type = match ty {
 }
 
 def isSeedResidualOk(baseCtx: InferCtx, capBoundVars: Map String Bool, rw: WantedConstraint): Bool =
-    rw.wcConcept == "$builtin.Cap"
-    || rw.wcConcept == "$builtin.InstCap"
-    || rw.wcConcept == "$builtin.InstAuto"
-    || match mapGet(baseCtx.mutConceptReg, rw.wcConcept) {
+    if (rw.wcConcept == "$builtin.Cap") {
+        match rw.wcArgs {
+            Cons(TyVar(v), _) -> isModeVarName(v) && mapContains(capBoundVars, v),
+            _ -> false,
+        }
+    } else if (rw.wcConcept == "$builtin.InstCap") {
+        match rw.wcArgs {
+            Cons(TyVar(v), _) -> isModeVarName(v) && mapContains(capBoundVars, v),
+            _ -> false,
+        }
+    } else if (rw.wcConcept == "$builtin.InstAuto") {
+        false
+    } else match mapGet(baseCtx.mutConceptReg, rw.wcConcept) {
         Some(ci) if (ci.isAuto) -> match rw.wcArgs {
             Cons(TyVar(v), Nil) -> isModeVarName(v) && mapContains(capBoundVars, v),
             _ -> false,
@@ -4850,50 +4859,99 @@ def isSeedResidualOk(baseCtx: InferCtx, capBoundVars: Map String Bool, rw: Wante
         _ -> false,
     }
 
-/// Check whether concrete erased type arguments `erasedSeedArgs` for `erasedTps` satisfy
-/// every pre-erase constraint (including auto concepts, superclasses, positive/negative
-/// overrides, structural ADT recursion, opaque SemVer boundaries, closure capabilities,
-/// and auto-concept prerequisites on ordinary concept instances) using the frontend solver.
+/// Infer the set of erased type parameter names whose kind in `rawScm` is not `*`
+/// (e.g. higher-kinded type constructor parameters like `f : * -> *` in `f a`).
+pub def seedNonStarTypeParamSet(baseCtx: InferCtx, rawScm: Scheme): Map String Bool = {
+    let out: Map String Bool = mapNew();
+    let trialCtx = cloneInferCtxForSeed(baseCtx);
+    let tvKinds: Map String Kind = mapNew();
+    forEach(schemeTypeParams(rawScm), tv ->
+        if (isModeVarName(tv)) mapInsert(tvKinds, tv, KCap)
+    );
+    match checkSchemeKindsWithMap(trialCtx, rawScm, tvKinds, emptySpan()) {
+        Ok(()) ->
+            forEach(schemeTypeParams(rawScm), tv ->
+                if (!isModeVarName(tv)) {
+                    match mapGet(tvKinds, tv) {
+                        Some(k) -> match defaultKindToStar(trialCtx.kindSubst, k) {
+                            KStar -> (),
+                            _ -> mapInsert(out, tv, true),
+                        },
+                        None -> (),
+                    }
+                }
+            ),
+        Err(_) -> (),
+    };
+    out
+}
+
+/// Check whether concrete erased type arguments `erasedSeedArgs` for `erasedTps` produce a
+/// well-kinded instantiation of `preEraseScm` and satisfy every pre-erase constraint
+/// (including auto concepts, superclasses, positive/negative overrides, structural ADT
+/// recursion, opaque SemVer boundaries, closure capabilities, `$builtin.InstAuto` /
+/// `$builtin.InstCap` instance global capture obligations, and auto-concept prerequisites
+/// on ordinary concept instances) using the frontend kind & constraint solver.
 pub def canDischargeConcreteSeedConstraints(
     baseCtx: InferCtx,
     preEraseScm: Scheme,
     erasedTps: List String,
     erasedSeedArgs: List Type
-): Bool = match schemeConstraints(preEraseScm) {
-    Nil -> true,
-    preCs -> {
-        let mset = baseCtx.mutModeAdtSet;
-        let sub: Map String Type = mapNew();
-        forEachZip(erasedTps, erasedSeedArgs, (tv, argTy) ->
-            mapInsert(sub, tv, restoreModeSlotsForSeed(mset, argTy))
-        );
-        let capBoundVars: Map String Bool = mapNew();
-        forEach(preCs, (c: ConstraintSpec) ->
-            if (c.conceptName == "$builtin.Cap") {
-                match c.typeArgs {
-                    Cons(TyVar(v), _) -> mapInsert(capBoundVars, v, true),
-                    _ -> (),
-                }
+): Bool = {
+    let preCs = schemeConstraints(preEraseScm);
+    let mset = baseCtx.mutModeAdtSet;
+    let sub: Map String Type = mapNew();
+    forEachZip(erasedTps, erasedSeedArgs, (tv, argTy) ->
+        mapInsert(sub, tv, restoreModeSlotsForSeed(mset, argTy))
+    );
+    let capBoundVars: Map String Bool = mapNew();
+    forEach(preCs, (c: ConstraintSpec) ->
+        if (c.conceptName == "$builtin.Cap" || c.conceptName == "$builtin.InstCap") {
+            match c.typeArgs {
+                Cons(TyVar(v), _) -> mapInsert(capBoundVars, v, true),
+                _ -> (),
             }
-        );
-        forEach(schemeTypeParams(preEraseScm), tv ->
-            if (!mapContains(sub, tv) && isModeVarName(tv) && !mapContains(capBoundVars, tv)) {
-                mapInsert(sub, tv, TyCon("$PureCap"))
-            }
-        );
-        let wantedRev: Cell (List WantedConstraint) = cell Nil;
-        forEach(preCs, (c: ConstraintSpec) ->
-            if (c.conceptName != "$builtin.InstCap" && c.conceptName != "$builtin.InstAuto") {
-                let sArgs = applyExplicitSubstList(c.typeArgs, sub);
-                wantedRev <- Cons(mkWanted(c.conceptName, sArgs, emptySpan()), @wantedRev)
-            }
-        );
-        let trialCtx = cloneInferCtxForSeed(baseCtx);
-        match dischargeWantedUntilStable(trialCtx, listRev(@wantedRev), Nil, None) {
-            Err(_) -> false,
-            Ok(rem) -> all(rem, rw -> isSeedResidualOk(baseCtx, capBoundVars, rw)),
         }
-    },
+    );
+    forEach(schemeTypeParams(preEraseScm), tv ->
+        if (!mapContains(sub, tv) && isModeVarName(tv) && !mapContains(capBoundVars, tv)) {
+            mapInsert(sub, tv, TyCon("$PureCap"))
+        }
+    );
+    let instBody = applyExplicitSubst(schemeBody(preEraseScm), sub);
+    let instCs = listMap(preCs, (c: ConstraintSpec) -> ConstraintSpec {
+        conceptName: c.conceptName,
+        typeArgs: applyExplicitSubstList(c.typeArgs, sub),
+    });
+    let trialCtx = cloneInferCtxForSeed(baseCtx);
+    let tvKinds: Map String Kind = mapNew();
+    forEach(schemeTypeParams(preEraseScm), tv ->
+        if (mapContains(capBoundVars, tv)) mapInsert(tvKinds, tv, KCap)
+    );
+    let kindOk = match checkConstraintsKinds(trialCtx, instCs, tvKinds, emptySpan()) {
+        Err(_) -> false,
+        Ok(()) -> match checkTypeKindStar(trialCtx, instBody, tvKinds, emptySpan()) {
+            Ok(()) -> true,
+            Err(_) -> false,
+        },
+    };
+    if (!kindOk) false
+    else match instCs {
+        Nil -> true,
+        _ -> {
+            let wanted = listMap(instCs, (c: ConstraintSpec) ->
+                mkWanted(c.conceptName, c.typeArgs, emptySpan())
+            );
+            match dischargeWantedUntilStable(trialCtx, wanted, Nil, None) {
+                Err(_) -> false,
+                Ok(rem) ->
+                    match @trialCtx.deferredInstAutoChecksRev {
+                        Cons(_, _) -> false,
+                        Nil -> all(rem, rw -> isSeedResidualOk(baseCtx, capBoundVars, rw)),
+                    },
+            }
+        },
+    }
 }
 
 /// Check a single concrete auto-concept constraint `cname(erasedArgs...)` against the

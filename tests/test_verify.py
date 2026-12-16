@@ -4348,7 +4348,146 @@ def _run_auto_concept_seeding(sidra: str, z3_bin: str) -> None:
         )
         assert rc10 == 0 and j10["proved"] == 1 and [o["fn"] for o in j10["obligations"]] == ["unusedPoly_String_Bool"], j10
 
-        print("PASS [auto_concept_seeding]: all 10 verified polymorphic auto-concept seeding regressions passed")
+        # 10. R2 P1-1: Instance method capturing non-Send global (`$builtin.InstAuto`) must reject `Pick Int` and select `Pick Bool`
+        r2_p11_base = (
+            "def state: Cell Int = cell 0\n"
+            "concept Pick a { def pick(x: a): Int, def tag(x: a): Int }\n"
+            "instance Pick Int { def pick(x) = @state, def tag(x) = 0 }\n"
+            "instance Pick Bool { def pick(x) = 1, def tag(x) = 1 }\n"
+            "def need(f: () ->[Send] Int): Int = f()\n"
+        )
+        rc11, j11, _ = verify_src(
+            r2_p11_base
+            + "pub verified def (Pick a, Send a) => probe(x: a): Int\n"
+            + "    ensures r -> r == 0\n"
+            + "= { let _ = need(() -> pick(x)); tag(x) }\n"
+            + "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc11 != 0 and j11["failed"] == 1 and j11["proved"] == 0 and j11["unknown"] == 0, j11
+        assert [o["fn"] for o in j11["obligations"]] == ["probe_Bool"], j11
+
+        rc12, j12, _ = verify_src(
+            r2_p11_base
+            + "pub verified def (Send a, Pick a) => probe(x: a): Int\n"
+            + "    ensures r -> r == 1\n"
+            + "= { let _ = need(() -> pick(x)); tag(x) }\n"
+            + "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc12 == 0 and j12["proved"] == 1 and j12["failed"] == 0 and j12["unknown"] == 0, j12
+        assert [o["fn"] for o in j12["obligations"]] == ["probe_Bool"], j12
+
+        # Removing Pick Bool leaves only capturing Pick Int -> must fail closed with unknown=1
+        rc13, j13, _ = verify_src(
+            "def state: Cell Int = cell 0\n"
+            "concept Pick a { def pick(x: a): Int, def tag(x: a): Int }\n"
+            "instance Pick Int { def pick(x) = @state, def tag(x) = 0 }\n"
+            "def need(f: () ->[Send] Int): Int = f()\n"
+            "pub verified def (Pick a, Send a) => probe(x: a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= { let _ = need(() -> pick(x)); tag(x) }\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc13 != 0 and j13["unknown"] == 1 and j13["proved"] == 0 and j13["failed"] == 0, j13
+
+        # Indirect capture via another concept instance (Pick Int -> Aux Int -> @state)
+        rc14, j14, _ = verify_src(
+            "def state: Cell Int = cell 0\n"
+            "concept Aux a { def auxRead(x: a): Int }\n"
+            "instance Aux Int { def auxRead(x) = @state }\n"
+            "concept Pick a { def pick(x: a): Int, def tag(x: a): Int }\n"
+            "instance Pick Int { def pick(x) = auxRead(x), def tag(x) = 0 }\n"
+            "instance Pick Bool { def pick(x) = 1, def tag(x) = 1 }\n"
+            "def need(f: () ->[Send] Int): Int = f()\n"
+            "pub verified def (Pick a, Send a) => probe(x: a): Int\n"
+            "    ensures r -> r == 1\n"
+            "= { let _ = need(() -> pick(x)); tag(x) }\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc14 == 0 and j14["proved"] == 1 and [o["fn"] for o in j14["obligations"]] == ["probe_Bool"], j14
+
+        # Control: pure Pick Int without @state allows probe_Int
+        rc15, j15, _ = verify_src(
+            "concept Pick a { def pick(x: a): Int, def tag(x: a): Int }\n"
+            "instance Pick Int { def pick(x) = 0, def tag(x) = 0 }\n"
+            "instance Pick Bool { def pick(x) = 1, def tag(x) = 1 }\n"
+            "def need(f: () ->[Send] Int): Int = f()\n"
+            "pub verified def (Pick a, Send a) => probe(x: a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= { let _ = need(() -> pick(x)); tag(x) }\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc15 == 0 and j15["proved"] == 1 and [o["fn"] for o in j15["obligations"]] == ["probe_Int"], j15
+
+        # 11. R2 P1-2: Higher-kinded type parameter must NEVER be seeded with kind-* scalar (e.g. `Int Bool`)
+        rc16, j16, _ = verify_src(
+            "data Box a { value: a }\n"
+            "auto concept Good a {}\n"
+            "instance !Good Int\n"
+            "pub verified def (Good (f a)) => probe(x: f a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc16 != 0 and j16["unknown"] == 1 and j16["proved"] == 0 and j16["failed"] == 0, j16
+
+        # With explicit positive instance `instance Good (Box Bool)` -> legal `probe_Box_Bool` proved
+        rc17, j17, _ = verify_src(
+            "data Box a { value: a }\n"
+            "auto concept Good a {}\n"
+            "instance !Good Int\n"
+            "instance Good (Box Bool)\n"
+            "pub verified def (Good (f a)) => probe(x: f a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc17 == 0 and j17["proved"] == 1 and [o["fn"] for o in j17["obligations"]] == ["probe_Box_Bool"], j17
+
+        # With concrete call site `probe(Box { value: true })` -> legal `probe_Box_Bool` proved
+        rc18, j18, _ = verify_src(
+            "data Box a { value: a }\n"
+            "auto concept Good a {}\n"
+            "instance !Good Int\n"
+            "pub verified def (Good (f a)) => probe(x: f a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = { let _ = probe(Box { value: true }); () }\n",
+            "probe",
+        )
+        assert rc18 == 0 and j18["proved"] == 1 and [o["fn"] for o in j18["obligations"]] == ["probe_Box_Bool"], j18
+
+        # Binary HKT `f a Bool` without instance/call site -> fail closed with unknown=1
+        rc19, j19, _ = verify_src(
+            "data Box a { value: a }\n"
+            "auto concept Good a {}\n"
+            "instance !Good Int\n"
+            "pub verified def (Good (f a Bool)) => probe(x: f a Bool): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc19 != 0 and j19["unknown"] == 1 and j19["proved"] == 0 and j19["failed"] == 0, j19
+
+        # Unconstrained HKT `probe(x: f a)` without call site -> fail closed with unknown=1
+        rc20, j20, _ = verify_src(
+            "data Box a { value: a }\n"
+            "pub verified def probe(x: f a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc20 != 0 and j20["unknown"] == 1 and j20["proved"] == 0 and j20["failed"] == 0, j20
+
+        print("PASS [auto_concept_seeding]: all 20 verified polymorphic auto-concept, InstAuto & HKT seeding regressions passed")
 
 
 def main() -> int:
