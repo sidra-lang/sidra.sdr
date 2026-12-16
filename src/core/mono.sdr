@@ -25,7 +25,7 @@ use ast.{
 use infer.{
     InstanceInfo,
     mangleType, applyExplicitSubst, buildPairMap, canMatchInstancePatList, matchInstancePatList,
-    seedNonStarTypeParamSet, canDischargeConcreteSeedConstraints, canDischargeConcreteSingleAuto, preErasePositiveInstancesForSeed, preEraseSearchConstraintsForSeed
+    isUnconstrainedSimpleStarSeedScheme, seedNonStarTypeParamSet, canDischargeConcreteSeedConstraints, canDischargeConcreteSingleAuto, preErasePositiveInstancesForSeed, preEraseSearchConstraintsForSeed
 }
 use diag.{diagGetFile, formatSpanDiagHint}
 use core.ir.{
@@ -1218,11 +1218,23 @@ def solveSeedConstraints(
                     );
                     match posHit {
                         Some(res) -> Some(res),
-                        None -> match firstUnboundSeedVarInList(curArgs, sub, nonStarSet) {
-                            Some(uv) -> findMap(seedScalarCandidates(), candTy ->
-                                solveSeedConstraints(ctx, tps, allCs, rawScm, nonStarSet, remCs, Cons((uv, candTy), sub), counter, depth + 1, stepsLeft)
-                            ),
-                            None -> None,
+                        None -> {
+                            // Defer `c` if remaining constraints may still bind its variables
+                            // (e.g. `(Good (f Bool), Hint (f Bool))` where `Hint` has `Box Bool`);
+                            // `allCs` + frontend verification re-check `c` once `remCs` reaches `Nil`.
+                            let deferHit = match rest {
+                                Nil -> None,
+                                _ -> solveSeedConstraints(ctx, tps, allCs, rawScm, nonStarSet, rest, sub, counter, depth, stepsLeft),
+                            };
+                            match deferHit {
+                                Some(res) -> Some(res),
+                                None -> match firstUnboundSeedVarInList(curArgs, sub, nonStarSet) {
+                                    Some(uv) -> findMap(seedScalarCandidates(), candTy ->
+                                        solveSeedConstraints(ctx, tps, allCs, rawScm, nonStarSet, remCs, Cons((uv, candTy), sub), counter, depth + 1, stepsLeft)
+                                    ),
+                                    None -> None,
+                                },
+                            }
                         },
                     }
                 } else {
@@ -1257,12 +1269,19 @@ def solveSeedConstraints(
 
 def orderSeedConstraintsNonAutoFirst(ctx: KCtx, cs: List ConstraintSpec): List ConstraintSpec = {
     let nonAutoRev: Cell (List ConstraintSpec) = cell Nil;
-    let autoRev: Cell (List ConstraintSpec) = cell Nil;
+    let autoWithPosRev: Cell (List ConstraintSpec) = cell Nil;
+    let autoNoPosRev: Cell (List ConstraintSpec) = cell Nil;
     forEach(cs, (c: ConstraintSpec) ->
-        if (isAutoConceptCore(ctx, c.conceptName)) autoRev <- Cons(c, @autoRev)
-        else nonAutoRev <- Cons(c, @nonAutoRev)
+        if (isAutoConceptCore(ctx, c.conceptName)) {
+            match seedInstancesForConcept(ctx, c.conceptName) {
+                Cons(_, _) -> autoWithPosRev <- Cons(c, @autoWithPosRev),
+                Nil -> autoNoPosRev <- Cons(c, @autoNoPosRev),
+            }
+        } else {
+            nonAutoRev <- Cons(c, @nonAutoRev)
+        }
     );
-    listAppend(listRev(@nonAutoRev), listRev(@autoRev))
+    listAppend(listRev(@nonAutoRev), listAppend(listRev(@autoWithPosRev), listRev(@autoNoPosRev)))
 }
 
 def solvePolySeedFromInstances(
@@ -1297,60 +1316,68 @@ def canSeedPolySchemeWithInt(ctx: KCtx, fnName: String, scm: Scheme): (Bool, Lis
         Nil -> (false, Nil),
         _ -> {
             let rawScm = unwrapOr(mapGet(ctx.kPreEraseDefSchemes, fnName), scm);
-            let nonStarSet = match ctx.kSeedInferCtx {
-                Some(seedCtx) -> seedNonStarTypeParamSet(seedCtx, rawScm),
-                None -> mapNew(),
+            let fastSimpleStar = match ctx.kSeedInferCtx {
+                Some(seedCtx) -> isUnconstrainedSimpleStarSeedScheme(seedCtx, rawScm),
+                None -> false,
             };
-            let cs = schemeConstraints(scm);
-            if (any(tps, tv -> mapContains(nonStarSet, tv))) {
-                solvePolySeedFromInstances(ctx, tps, cs, rawScm, nonStarSet)
+            if (fastSimpleStar) {
+                (true, listMap(tps, tv -> if (isModeVarName(tv)) TyVoid else TyCon("Int")))
             } else {
-                let sub: Map String Type = mapNew();
-                forEach(tps, tv -> mapInsert(sub, tv, if (isModeVarName(tv)) TyVoid else TyCon("Int")));
-                // Allow fundeps to refine any dependent output type params from `Int` inputs!
-                let hasMultiParamConcept = any(cs, (c0: ConstraintSpec) -> match mapGet(ctx.kConceptReg, c0.conceptName) {
-                    Some(ci0) -> match ci0.fundeps { Cons(_, _) -> true, Nil -> false },
-                    None -> false,
-                });
-                let finalSub =
-                    if (!hasMultiParamConcept) sub
-                    else {
-                        // Seed non-fundep-rhs vars to Int, run fundep solver, then default remaining vars to Int
-                        let subFd: Map String Type = mapNew();
-                        let rhsVars: Map String Bool = mapNew();
-                        forEach(cs, (c1: ConstraintSpec) ->
-                            forEach(mapGet(ctx.kConceptReg, c1.conceptName), ci1 ->
-                                forEach(ci1.fundeps, (fd: FunDep) ->
-                                    forEach(selectCoreTypesByNames(ci1.typeParams, fd.fdRhs, c1.typeArgs), t -> match t {
-                                        TyVar(rv) -> mapInsert(rhsVars, rv, true),
-                                        _ -> (),
-                                    })
+                let nonStarSet = match ctx.kSeedInferCtx {
+                    Some(seedCtx) -> seedNonStarTypeParamSet(seedCtx, rawScm),
+                    None -> mapNew(),
+                };
+                let cs = schemeConstraints(scm);
+                if (any(tps, tv -> mapContains(nonStarSet, tv))) {
+                    solvePolySeedFromInstances(ctx, tps, cs, rawScm, nonStarSet)
+                } else {
+                    let sub: Map String Type = mapNew();
+                    forEach(tps, tv -> mapInsert(sub, tv, if (isModeVarName(tv)) TyVoid else TyCon("Int")));
+                    // Allow fundeps to refine any dependent output type params from `Int` inputs!
+                    let hasMultiParamConcept = any(cs, (c0: ConstraintSpec) -> match mapGet(ctx.kConceptReg, c0.conceptName) {
+                        Some(ci0) -> match ci0.fundeps { Cons(_, _) -> true, Nil -> false },
+                        None -> false,
+                    });
+                    let finalSub =
+                        if (!hasMultiParamConcept) sub
+                        else {
+                            // Seed non-fundep-rhs vars to Int, run fundep solver, then default remaining vars to Int
+                            let subFd: Map String Type = mapNew();
+                            let rhsVars: Map String Bool = mapNew();
+                            forEach(cs, (c1: ConstraintSpec) ->
+                                forEach(mapGet(ctx.kConceptReg, c1.conceptName), ci1 ->
+                                    forEach(ci1.fundeps, (fd: FunDep) ->
+                                        forEach(selectCoreTypesByNames(ci1.typeParams, fd.fdRhs, c1.typeArgs), t -> match t {
+                                            TyVar(rv) -> mapInsert(rhsVars, rv, true),
+                                            _ -> (),
+                                        })
+                                    )
                                 )
-                            )
-                        );
-                        forEach(tps, tv ->
-                            if (isModeVarName(tv)) mapInsert(subFd, tv, TyVoid)
-                            else if (!mapContains(rhsVars, tv)) mapInsert(subFd, tv, TyCon("Int"))
-                        );
-                        resolveFunDepsInSubst(ctx, cs, subFd);
-                        forEach(tps, tv ->
-                            if (!mapContains(subFd, tv)) {
-                                mapInsert(subFd, tv, if (isModeVarName(tv)) TyVoid else TyCon("Int"))
-                            }
-                        );
-                        subFd
-                    };
-                let candArgs = listMap(tps, tv -> unwrapOr(mapGet(finalSub, tv), TyCon("Int")));
-                let ok =
-                    all(cs, (c: ConstraintSpec) ->
-                        canSatisfyConcreteConstraintCore(ctx, ConstraintSpec {
-                            conceptName: c.conceptName,
-                            typeArgs: applySubstToTypeList(c.typeArgs, finalSub),
-                        }, 0)
-                    )
-                    && seedCandidateSatisfiesFrontend(ctx, tps, rawScm, candArgs);
-                if (!ok) solvePolySeedFromInstances(ctx, tps, cs, rawScm, nonStarSet)
-                else (true, candArgs)
+                            );
+                            forEach(tps, tv ->
+                                if (isModeVarName(tv)) mapInsert(subFd, tv, TyVoid)
+                                else if (!mapContains(rhsVars, tv)) mapInsert(subFd, tv, TyCon("Int"))
+                            );
+                            resolveFunDepsInSubst(ctx, cs, subFd);
+                            forEach(tps, tv ->
+                                if (!mapContains(subFd, tv)) {
+                                    mapInsert(subFd, tv, if (isModeVarName(tv)) TyVoid else TyCon("Int"))
+                                }
+                            );
+                            subFd
+                        };
+                    let candArgs = listMap(tps, tv -> unwrapOr(mapGet(finalSub, tv), TyCon("Int")));
+                    let ok =
+                        all(cs, (c: ConstraintSpec) ->
+                            canSatisfyConcreteConstraintCore(ctx, ConstraintSpec {
+                                conceptName: c.conceptName,
+                                typeArgs: applySubstToTypeList(c.typeArgs, finalSub),
+                            }, 0)
+                        )
+                        && seedCandidateSatisfiesFrontend(ctx, tps, rawScm, candArgs);
+                    if (!ok) solvePolySeedFromInstances(ctx, tps, cs, rawScm, nonStarSet)
+                    else (true, candArgs)
+                }
             }
         },
     }
@@ -1855,6 +1882,7 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
     match ctx.kContractMode {
         ContractKeep -> {
             let seedSpecsRev: Cell (List Instantiation) = cell Nil;
+            let unseededCandRev: Cell (List (String, Span, Bool)) = cell Nil;
             let pIdx = cell 0;
             while (@pIdx < totalInitial) {
                 let fnm = vecGetOr(ctx.kAllFnNames, @pIdx, "");
@@ -1868,7 +1896,7 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
                             if (canSeed) {
                                 seedSpecsRev <- Cons(mkInst(fnm, seedArgs), @seedSpecsRev)
                             } else {
-                                ctx.kUnseededPolyRev <- Cons((fnm, fd.fnSpan, mapContains(ctx.kVerifiedFns, fnm)), @ctx.kUnseededPolyRev)
+                                unseededCandRev <- Cons((fnm, fd.fnSpan, mapContains(ctx.kVerifiedFns, fnm)), @unseededCandRev)
                             }
                         },
                         _ -> (),
@@ -1877,7 +1905,12 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
                 pIdx <- @pIdx + 1
             };
             enqueueDiscoveredSpecs(ctx, "", emptySpan(), listRev(@seedSpecsRev), createdSpecs, queue, specParent, specOrig, specArgsDisp);
-            drainWorklist()
+            drainWorklist();
+            forEach(listRev(@unseededCandRev), ((fnm, fsp, isVer)) ->
+                if (!mapContains(ctx.kInstantiatedPoly, fnm)) {
+                    ctx.kUnseededPolyRev <- Cons((fnm, fsp, isVer), @ctx.kUnseededPolyRev)
+                }
+            )
         },
         _ -> (),
     };

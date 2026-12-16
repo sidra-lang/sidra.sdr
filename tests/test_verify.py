@@ -4487,7 +4487,134 @@ def _run_auto_concept_seeding(sidra: str, z3_bin: str) -> None:
         )
         assert rc20 != 0 and j20["unknown"] == 1 and j20["proved"] == 0 and j20["failed"] == 0, j20
 
-        print("PASS [auto_concept_seeding]: all 20 verified polymorphic auto-concept, InstAuto & HKT seeding regressions passed")
+        # 12. R3 P1-1: Order-independent auto-concept seeding with HKT constructor
+        for order in ("Good (f Bool), Hint (f Bool)", "Hint (f Bool), Good (f Bool)"):
+            rc_ok, j_ok, _ = verify_src(
+                "data Box a { value: a }\n"
+                "auto concept Good a {}\n"
+                "auto concept Hint a {}\n"
+                "instance Hint (Box Bool)\n"
+                f"pub verified def ({order}) => probe(x: f Bool): Int\n"
+                "    ensures r -> r == 0\n"
+                "= 0\n"
+                "def main(): Void = ()\n",
+                "probe",
+            )
+            assert rc_ok == 0 and j_ok["proved"] == 1 and j_ok["unknown"] == 0 and [o["fn"] for o in j_ok["obligations"]] == ["probe_Box"], (order, j_ok)
+
+        # Wrong postcondition with Good first must fail on probe_Box (not unknown)
+        rc21, j21, _ = verify_src(
+            "data Box a { value: a }\n"
+            "auto concept Good a {}\n"
+            "auto concept Hint a {}\n"
+            "instance Hint (Box Bool)\n"
+            "pub verified def (Good (f Bool), Hint (f Bool)) => probe(x: f Bool): Int\n"
+            "    ensures r -> r == 1\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc21 != 0 and j21["failed"] == 1 and j21["unknown"] == 0 and [o["fn"] for o in j21["obligations"]] == ["probe_Box"], j21
+
+        # Same with `(Good (f a), Hint (f a))` + `instance Hint (Box Bool)`
+        rc22, j22, _ = verify_src(
+            "data Box a { value: a }\n"
+            "auto concept Good a {}\n"
+            "auto concept Hint a {}\n"
+            "instance Hint (Box Bool)\n"
+            "pub verified def (Good (f a), Hint (f a)) => probe(x: f a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc22 == 0 and j22["proved"] == 1 and j22["unknown"] == 0 and [o["fn"] for o in j22["obligations"]] == ["probe_Box_Bool"], j22
+
+        # Both Good and Hint have positive instances, Good's positive instance rejected by !Hint -> defers and picks Box
+        rc23, j23, _ = verify_src(
+            "data Box a { value: a }\n"
+            "data Other a { value: a }\n"
+            "auto concept Good a {}\n"
+            "auto concept Hint a {}\n"
+            "instance Good (Other Bool)\n"
+            "instance !Hint (Other a)\n"
+            "instance Hint (Box Bool)\n"
+            "pub verified def (Good (f Bool), Hint (f Bool)) => probe(x: f Bool): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc23 == 0 and j23["proved"] == 1 and j23["unknown"] == 0 and [o["fn"] for o in j23["obligations"]] == ["probe_Box"], j23
+
+        # Negative instance `!Good (Box a)` prevents adopting Hint (Box Bool) -> unknown=1
+        rc24, j24, _ = verify_src(
+            "data Box a { value: a }\n"
+            "auto concept Good a {}\n"
+            "auto concept Hint a {}\n"
+            "instance !Good (Box a)\n"
+            "instance Hint (Box Bool)\n"
+            "pub verified def (Good (f Bool), Hint (f Bool)) => probe(x: f Bool): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc24 != 0 and j24["unknown"] == 1 and j24["proved"] == 0 and j24["failed"] == 0, j24
+
+        # 13. R3 P1-2: Indirect instantiation via another polymorphic caller must not leave stale `unknown`
+        rc25, j25, _ = verify_src(
+            "data Box a { value: a }\n"
+            "pub verified def probe(x: f Bool): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "pub def wrap(y: a): Int = probe(Box { value: true })\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc25 == 0 and j25["proved"] == 1 and j25["failed"] == 0 and j25["unknown"] == 0, j25
+        assert [o["fn"] for o in j25["obligations"]] == ["probe_Box"], j25
+
+        # Indirect instantiation with `f a` and multiple polymorphic callers (`Box`, `More`) -> 2 proved, 0 unknown
+        rc26, j26, _ = verify_src(
+            "data Box a { value: a }\n"
+            "data More a { value: a }\n"
+            "pub verified def probe(x: f a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "pub def wrap1(y: a): Int = probe(Box { value: y })\n"
+            "pub def wrap2(y: a): Int = probe(More { value: y })\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc26 == 0 and j26["proved"] == 2 and j26["failed"] == 0 and j26["unknown"] == 0, j26
+        assert sorted(o["fn"] for o in j26["obligations"]) == ["probe_Box_Int", "probe_More_Int"], j26
+
+        # Indirect instantiation with failing postcondition -> failed=1, unknown=0
+        rc27, j27, _ = verify_src(
+            "data Box a { value: a }\n"
+            "pub verified def probe(x: f Bool): Int\n"
+            "    ensures r -> r == 1\n"
+            "= 0\n"
+            "pub def wrap(y: a): Int = probe(Box { value: true })\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc27 != 0 and j27["failed"] == 1 and j27["proved"] == 0 and j27["unknown"] == 0, j27
+        assert [o["fn"] for o in j27["obligations"]] == ["probe_Box"], j27
+
+        # 14. R3 P2-1 soundness control: Higher-kinded ADT param `Higher f` (`Higher : (* -> *) -> *`) must not hit star fast path
+        rc28, j28, _ = verify_src(
+            "data Higher f { h: f Int }\n"
+            "pub verified def probe(x: Higher f): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc28 != 0 and j28["unknown"] == 1 and j28["proved"] == 0 and j28["failed"] == 0, j28
+
+        print("PASS [auto_concept_seeding]: all 29 verified polymorphic auto-concept, InstAuto, HKT & indirect-seed regressions passed")
 
 
 def main() -> int:
