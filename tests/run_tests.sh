@@ -36969,6 +36969,74 @@ if ! "$SIDRA_BIN" check --no-project --no-cache "$T131_DIR/try_from_cap_pure_ok.
     echo "FAIL [t131_try_from_cap_pure_ok]: pure two-level ? From conversion should pass" >&2
     exit 1
 fi
+# 131g (ambig-cond): `ExAmbigCond` postfix `?` inside `if (first)(1)? == Ready { value } else 0`
+#                    must preserve both Pass 5 TryFrom reachability and Pass 7 instance-level recheck
+cat > "$T131_DIR/try_from_cond_neg.sdr" << 'EOF'
+use std.result.{Result, Ok, Err, From}
+def counter: Cell Int = cell 7
+data A { A0 }
+data B { B0(Int) }
+data C { C0 }
+data D { D0(Result Int B) }
+instance From A B { def from(x: A): B = B0(@counter) }
+data Tag : Eq { Ready, Done }
+def first(n: Int): Result Tag A = Err(A0)
+def bridge(): Result Int B = { let value = 9; Ok(if (first)(1)? == Ready { value } else 0) }
+instance From C D { def from(x: C): D = D0(bridge()) }
+def second(): Result Int C = Err(C0)
+def callSend(f: () ->[Send] Result Int D): Result Int D = f()
+def main(): Void = { let _ = callSend(() -> Ok(second()?)); () }
+EOF
+cp "$T131_DIR/try_from_cond_neg.sdr" "$T131_DIR/try_from_cond_par_neg.sdr"
+"$PYTHON" - "$T131_DIR/try_from_cond_par_neg.sdr" << 'PYEOF'
+import sys
+with open(sys.argv[1], "a", encoding="utf-8") as f:
+    for i in range(1, 81):
+        f.write(f"def id{i}(x: Int): Int = x\n")
+PYEOF
+cat > "$T131_DIR/try_from_cond_fwd_neg.sdr" << 'EOF'
+use std.result.{Result, Ok, Err, From}
+data A { A0 }
+data B { B0(Int) }
+data C { C0 }
+data D { D0(Result Int B) }
+data Tag : Eq { Ready, Done }
+def first(n: Int): Result Tag A = Err(A0)
+def second(): Result Int C = Err(C0)
+def callSend(f: () ->[Send] Result Int D): Result Int D = f()
+def main(): Void = { let _ = callSend(() -> Ok(second()?)); () }
+instance From C D { def from(x: C): D = D0(bridge()) }
+def bridge(): Result Int B = { let value = 9; Ok(if (first)(1)? == Ready { value } else 0) }
+instance From A B { def from(x: A): B = B0(@counter) }
+def counter: Cell Int = cell 7
+EOF
+for tf_case in "cond_serial:1:try_from_cond_neg.sdr" "cond_par:4:try_from_cond_par_neg.sdr" "cond_fwd:1:try_from_cond_fwd_neg.sdr"; do
+    tf_tag="${tf_case%%:*}"
+    tf_rest="${tf_case#*:}"
+    tf_jobs="${tf_rest%%:*}"
+    tf_file="${tf_rest#*:}"
+    set +e
+    T131G_OUT="$(SIDRA_JOBS="$tf_jobs" "$SIDRA_BIN" check --no-project --no-cache "$T131_DIR/$tf_file" 2>&1)"
+    T131G_RC=$?
+    set -e
+    if [ "$T131G_RC" -eq 0 ] || ! printf '%s\n' "$T131G_OUT" | grep -q "Send" || ! printf '%s\n' "$T131G_OUT" | grep -q "Cell Int"; then
+        echo "FAIL [t131_try_from_${tf_tag}]: expected Send/Cell Int rejection, rc=$T131G_RC out=$T131G_OUT" >&2
+        exit 1
+    fi
+done
+set +e
+T131G_EMIT_OUT="$(SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T131_DIR/try_from_cond_neg.sdr" -o "$T131_DIR/try_from_cond_neg.ll" 2>&1)"
+T131G_EMIT_RC=$?
+set -e
+if [ "$T131G_EMIT_RC" -eq 0 ] || ! printf '%s\n' "$T131G_EMIT_OUT" | grep -q "Send" || ! printf '%s\n' "$T131G_EMIT_OUT" | grep -q "Cell Int"; then
+    echo "FAIL [t131_try_from_cond_emit]: expected -O2 -e Send/Cell Int rejection, rc=$T131G_EMIT_RC out=$T131G_EMIT_OUT" >&2
+    exit 1
+fi
+sed 's/@counter/7/' "$T131_DIR/try_from_cond_neg.sdr" > "$T131_DIR/try_from_cond_pure_ok.sdr"
+if ! SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$T131_DIR/try_from_cond_pure_ok.sdr" >/dev/null 2>&1; then
+    echo "FAIL [t131_try_from_cond_pure_ok]: pure ambig-cond two-level ? From conversion should pass" >&2
+    exit 1
+fi
 # 131h. User-defined function named `sdr_fiber_is_in_fiber` MUST NOT be treated as the runtime
 #       fiber-state guard; both TLAB helpers MUST retain `noinline` (same as renamed control)
 cat > "$T131_DIR/user_named_fiber_guard.sdr" << 'EOF'
