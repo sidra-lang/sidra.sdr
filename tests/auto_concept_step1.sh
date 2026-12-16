@@ -4885,4 +4885,169 @@ for jobs in 1 4; do
     PASS=$((PASS + 1))
 done
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15 & R16 regressions)"
+# ----------------------------------------------------------------------------
+# Step 2: Compiler de-hardcoding & stdlib explicit negative auto instances
+# ----------------------------------------------------------------------------
+
+# 1. Explicit negative instances on opaque stdlib types diagnose the public type (not private Cell/MutArray/ForeignPtr/ScopedPtr)
+cat > "$TMP_DIR/s2_vec_send_bad.sdr" << 'EOF'
+use std.conc.spawn
+use std.vec.{Vec, vecNew, vecLen}
+def main(): Void = {
+    let v: Vec Int = vecNew();
+    let _ = spawn(() -> vecLen(v));
+    ()
+}
+EOF
+assert_check_err "s2_vec_send_bad" "$TMP_DIR/s2_vec_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'std.vec.Vec Int'"
+
+cat > "$TMP_DIR/s2_map_send_bad.sdr" << 'EOF'
+use std.conc.spawn
+use std.map.{Map, mapNew, mapLen}
+def main(): Void = {
+    let m: Map String Int = mapNew();
+    let _ = spawn(() -> mapLen(m));
+    ()
+}
+EOF
+assert_check_err "s2_map_send_bad" "$TMP_DIR/s2_map_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'std.map.Map String Int'"
+
+cat > "$TMP_DIR/s2_interner_send_bad.sdr" << 'EOF'
+use std.conc.spawn
+use std.map.{internerNew, internerCount}
+def main(): Void = {
+    let p = internerNew();
+    let _ = spawn(() -> internerCount(p));
+    ()
+}
+EOF
+assert_check_err "s2_interner_send_bad" "$TMP_DIR/s2_interner_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'std.map.Interner'"
+
+cat > "$TMP_DIR/s2_bytes_send_bad.sdr" << 'EOF'
+use std.conc.spawn
+use std.bytes.{bytesNew, bytesLen}
+def main(): Void = {
+    let b = bytesNew();
+    let _ = spawn(() -> bytesLen(b));
+    ()
+}
+EOF
+assert_check_err "s2_bytes_send_bad" "$TMP_DIR/s2_bytes_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'std.bytes.Bytes'"
+
+cat > "$TMP_DIR/s2_sha256_send_bad.sdr" << 'EOF'
+use std.conc.spawn
+use std.sha256.{sha256New, sha256FinishHex}
+def main(): Void = {
+    let h = sha256New();
+    let _ = spawn(() -> sha256FinishHex(h));
+    ()
+}
+EOF
+assert_check_err "s2_sha256_send_bad" "$TMP_DIR/s2_sha256_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'std.sha256.Sha256'"
+
+cat > "$TMP_DIR/s2_pollevents_send_bad.sdr" << 'EOF'
+use std.conc.spawn
+use sys.poll.{pollEventsNew, pollEventsCap}
+def main(): Void = {
+    let evs = pollEventsNew(8);
+    let _ = spawn(() -> pollEventsCap(evs));
+    ()
+}
+EOF
+assert_check_err "s2_pollevents_send_bad" "$TMP_DIR/s2_pollevents_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'sys.poll.PollEvents'"
+
+cat > "$TMP_DIR/s2_mmap_noscoped_bad.sdr" << 'EOF'
+use sys.fs.withMmap
+def main(): Void = {
+    let _ = withMmap("x", m -> m);
+    ()
+}
+EOF
+assert_check_err "s2_mmap_noscoped_bad" "$TMP_DIR/s2_mmap_noscoped_bad.sdr" "violates 'NoScoped'"
+OUT_MMAP=$("$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/s2_mmap_noscoped_bad.sdr" 2>&1 || true)
+if ! printf '%s' "$OUT_MMAP" | grep -q "'sys.fs.Mmap'"; then
+    echo "FAIL [s2_mmap_noscoped_bad_name]: expected Mmap in diagnostic, got: $OUT_MMAP" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# 2. `instance !Send (Vec a)` does NOT weaken `NoScoped` element checks on `Vec ScopedPtr`
+cat > "$TMP_DIR/s2_vec_scoped_bad.sdr" << 'EOF'
+use std.vec.{Vec, vecNew, vecPush}
+use sys.ffi.withStack
+def main(): Void = {
+    let _ = withStack(16, sp -> {
+        let v: Vec ScopedPtr = vecNew();
+        vecPush(v, sp);
+        0
+    });
+    ()
+}
+EOF
+assert_check_err "s2_vec_scoped_bad" "$TMP_DIR/s2_vec_scoped_bad.sdr" "violates 'NoScoped'"
+
+# 3. `sidra doc` surfaces explicit negative instances on opaque stdlib modules
+for pair in "std.vec:instance !Send (Vec a)" "std.map:instance !Send (Map k v)" "std.map:instance !Send Interner" "std.bytes:instance !Send Bytes" "std.sha256:instance !Send Sha256" "sys.poll:instance !Send PollEvents" "sys.fs:instance !NoScoped Mmap"; do
+    mod="${pair%%:*}"
+    want="${pair#*:}"
+    DOC_OUT=$("$SIDRA_BIN" doc "$mod" 2>&1)
+    if ! printf '%s' "$DOC_OUT" | grep -qF "$want"; then
+        echo "FAIL [s2_doc_${mod}]: expected '$want' in sidra doc $mod, got: $DOC_OUT" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+# 4. `actorSpawn` (and underlying `__concActorSpawn`) enforces `NoScoped s`
+cat > "$TMP_DIR/s2_actor_scoped_bad.sdr" << 'EOF'
+use std.conc.actorSpawn
+data LocalToken { id: Int }
+instance !NoScoped LocalToken
+def main(): Void = {
+    let _ = actorSpawn(() -> LocalToken { id: 1 });
+    ()
+}
+EOF
+assert_check_err "s2_actor_scoped_bad" "$TMP_DIR/s2_actor_scoped_bad.sdr" "violates 'NoScoped'"
+
+# 5. Mono polymorphic seeding handles user `auto concept` + `instance !MyAuto Int` cleanly
+cat > "$TMP_DIR/s2_mono_seed_auto.sdr" << 'EOF'
+auto concept NonInt a {}
+instance !NonInt Int
+concept Tag a {
+    def tag(x: a): Int
+}
+instance Tag String {
+    def tag(s) = strLen(s)
+}
+pub def (Tag a, NonInt b) => unusedPoly(x: a, y: b): Int = tag(x)
+def main(): Void = printLn("seed-ok")
+EOF
+assert_check_ok "s2_mono_seed_auto" "$TMP_DIR/s2_mono_seed_auto.sdr"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/s2_mono_seed_auto$EXE_EXT" "$TMP_DIR/s2_mono_seed_auto.sdr"
+assert_eq "s2_mono_seed_auto_native" "seed-ok" "$("$TMP_DIR/s2_mono_seed_auto$EXE_EXT")"
+
+# 6. Loader: positive user `auto concept` instance works cleanly in `--freestanding` without pulling `std.generic`
+cat > "$TMP_DIR/s2_fs_auto_inst.sdr" << 'EOF'
+auto concept PodMark a {}
+data Pair { a: Int, b: Int }
+instance PodMark Pair
+def (PodMark a) => idPod(x: a): a = x
+pub extern "fs_test" def fsTest(x: Int): Int = idPod(Pair { a: x, b: 1 }).a
+EOF
+if ! "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/s2_fs_auto_inst.sdr" >/dev/null 2>&1; then
+    echo "FAIL [s2_fs_auto_inst]: expected --freestanding positive auto concept instance to pass" >&2
+    "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/s2_fs_auto_inst.sdr" >&2 || true
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# 7. REPL accepts bare `auto concept` declarations and `:info` prints `auto concept`
+REPL_OUT=$(printf 'auto concept PureVal a {}\n:info PureVal\n:quit\n' | "$SIDRA_BIN" repl --no-project 2>&1 || true)
+if ! printf '%s' "$REPL_OUT" | grep -q "auto concept PureVal a"; then
+    echo "FAIL [s2_repl_auto_concept]: expected 'auto concept PureVal a' in REPL :info, got: $REPL_OUT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1-R16 & Step 2 compiler/stdlib refactors)"
