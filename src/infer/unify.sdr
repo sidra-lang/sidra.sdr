@@ -1029,6 +1029,7 @@ pub data InferCtx {
     mutRawAdtFields: Map String (List String, List Type),
     mutParamMemo: Cell (Map String Bool),
     mutAdtHktMemo: Cell (Map String Bool),
+    seedLayoutAdtMemo: Map String Bool,
     mutGlobalValSet: Map String Bool,
     mutGlobalValTypes: Map String Type,
     mutTopGlobalDeps: Map String (List String),
@@ -4995,6 +4996,152 @@ def validateCArrayAppIfConcrete(ctx: InferCtx, ty: Type, sp: Span): Result Void 
     _ -> Ok(()),
 }
 
+def collectLayoutAdtRefsInType(
+    ctx: InferCtx,
+    ty: Type,
+    visited: Map String Bool,
+    stack: Cell (List String),
+    found: Cell Bool
+): Void =
+    if (@found) ()
+    else match ty {
+        TyCon(nm) ->
+            if (nm == "Simd" || (nm == "CArray" && (ctxIsFreestanding(ctx) || !ctxContainsAdt(ctx, "CArray")))) {
+                found <- true
+            } else if (ctxContainsAdt(ctx, nm) && !mapContains(visited, nm)) {
+                match mapGet(ctx.seedLayoutAdtMemo, nm) {
+                    Some(true) -> found <- true,
+                    Some(false) -> (),
+                    None -> stack <- Cons(nm, @stack),
+                }
+            },
+        TyComp(a, b) -> {
+            collectLayoutAdtRefsInType(ctx, a, visited, stack, found);
+            collectLayoutAdtRefsInType(ctx, b, visited, stack, found)
+        },
+        TyTuple(es) -> forEach(es, e -> collectLayoutAdtRefsInType(ctx, e, visited, stack, found)),
+        TyArr(_, ps, r) -> {
+            forEach(ps, p -> collectLayoutAdtRefsInType(ctx, p, visited, stack, found));
+            collectLayoutAdtRefsInType(ctx, r, visited, stack, found)
+        },
+        _ -> (),
+    }
+
+/// Returns `true` iff ADT `rootAdt` directly or transitively references a layout-constrained
+/// type constructor (`CArray` or `Simd`) in any variant field. Memoized per `InferCtx` in
+/// O(V+E) amortized time with exact cycle handling.
+pub def adtHasLayoutConstrainedFields(ctx: InferCtx, rootAdt: String): Bool =
+    if (!ctxContainsAdt(ctx, rootAdt)) false
+    else match mapGet(ctx.seedLayoutAdtMemo, rootAdt) {
+        Some(b) -> b,
+        None -> {
+            let visited: Map String Bool = mapNew();
+            let visitedList: Cell (List String) = cell Nil;
+            let stack: Cell (List String) = cell Cons(rootAdt, Nil);
+            let found: Cell Bool = cell false;
+            while (!@found && match @stack { Nil -> false, _ -> true }) {
+                match @stack {
+                    Cons(cur, rest) -> {
+                        stack <- rest;
+                        if (!mapContains(visited, cur)) {
+                            mapInsert(visited, cur, true);
+                            visitedList <- Cons(cur, @visitedList);
+                            match ctxGetAdt(ctx, cur) {
+                                Some(ai) ->
+                                    forEach(ai.variants, (vi: VariantInfo) ->
+                                        forEach(vi.fieldTypes, ft ->
+                                            collectLayoutAdtRefsInType(ctx, ft, visited, stack, found)
+                                        )
+                                    ),
+                                None -> (),
+                            }
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            if (@found) {
+                mapInsert(ctx.seedLayoutAdtMemo, rootAdt, true);
+                true
+            } else {
+                forEach(@visitedList, nm -> mapInsert(ctx.seedLayoutAdtMemo, nm, false));
+                false
+            }
+        },
+    }
+
+def validateConcreteSeedTypeLayoutsRec(
+    ctx: InferCtx,
+    ty: Type,
+    sp: Span,
+    seenAdts: Map String Bool,
+    visitingAdts: List String
+): Result Void String = {
+    validateSimdAppIfConcrete(ty, sp)?;
+    validateCArrayAppIfConcrete(ctx, ty, sp)?;
+    match ty {
+        TyTuple(es) ->
+            tryForEach(es, e -> validateConcreteSeedTypeLayoutsRec(ctx, e, sp, seenAdts, visitingAdts)),
+        TyArr(_, ps, r) -> {
+            tryForEach(ps, p -> validateConcreteSeedTypeLayoutsRec(ctx, p, sp, seenAdts, visitingAdts))?;
+            validateConcreteSeedTypeLayoutsRec(ctx, r, sp, seenAdts, visitingAdts)
+        },
+        TyCon(adtName) ->
+            if (adtName != "CArray" && adtName != "Simd" && adtHasLayoutConstrainedFields(ctx, adtName)) {
+                if (listContainsStr(visitingAdts, adtName) || mapContains(seenAdts, adtName)) Ok(())
+                else {
+                    mapInsert(seenAdts, adtName, true);
+                    match ctxGetAdt(ctx, adtName) {
+                        Some(ai) if (listLen(ai.typeParams) == 0) -> {
+                            let nextVis = Cons(adtName, visitingAdts);
+                            tryForEach(ai.variants, (vi: VariantInfo) ->
+                                tryForEach(vi.fieldTypes, ft ->
+                                    validateConcreteSeedTypeLayoutsRec(ctx, ft, sp, seenAdts, nextVis)
+                                )
+                            )
+                        },
+                        _ -> Ok(()),
+                    }
+                }
+            } else Ok(()),
+        TyComp(a, b) -> {
+            validateConcreteSeedTypeLayoutsRec(ctx, a, sp, seenAdts, visitingAdts)?;
+            validateConcreteSeedTypeLayoutsRec(ctx, b, sp, seenAdts, visitingAdts)?;
+            let (head, args) = unrollTyComp(ty, Nil);
+            match head {
+                TyCon(adtName) if (adtName != "CArray" && adtName != "Simd" && adtHasLayoutConstrainedFields(ctx, adtName)) ->
+                    if (listContainsStr(visitingAdts, adtName)) Ok(())
+                    else {
+                        let key = typeToString(ty);
+                        if (mapContains(seenAdts, key)) Ok(())
+                        else {
+                            mapInsert(seenAdts, key, true);
+                            match ctxGetAdt(ctx, adtName) {
+                                Some(ai) if (listLen(ai.typeParams) == listLen(args)) -> {
+                                    let nextVis = Cons(adtName, visitingAdts);
+                                    let sub = buildPairMap(ai.typeParams, args);
+                                    tryForEach(ai.variants, (vi: VariantInfo) ->
+                                        tryForEach(vi.fieldTypes, ft ->
+                                            validateConcreteSeedTypeLayoutsRec(ctx, applyExplicitSubst(ft, sub), sp, seenAdts, nextVis)
+                                        )
+                                    )
+                                },
+                                _ -> Ok(()),
+                            }
+                        }
+                    },
+                _ -> Ok(()),
+            }
+        },
+        _ -> Ok(()),
+    }
+}
+
+/// Recursively validate concrete `CArray` length markers and `Simd` vector shapes in `ty`,
+/// including transitively through instantiated ADT variant fields (e.g. `Pack Int` -> `CArray Int Int`).
+pub def validateConcreteSeedTypeLayouts(ctx: InferCtx, ty: Type, sp: Span): Result Void String =
+    validateConcreteSeedTypeLayoutsRec(ctx, ty, sp, mapNew(), Nil)
+
 pub def isStrictStdlibSpan(sp: Span): Bool = match diagGetFile(sp.fileId) {
     Some(sf) -> sf.sfIsBuiltinStdlib,
     None -> false,
@@ -5542,6 +5689,7 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         mutRawAdtFields: mapNew(),
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
+        seedLayoutAdtMemo: mapNew(),
         mutGlobalValSet: mapNew(),
         mutGlobalValTypes: mapNew(),
         mutTopGlobalDeps: mapNew(),
@@ -5667,6 +5815,7 @@ pub def cloneInferCtxForSeed(ctx: InferCtx): InferCtx = InferCtx {
     mutRawAdtFields: ctx.mutRawAdtFields,
     mutParamMemo: cell mapNew(),
     mutAdtHktMemo: cell mapNew(),
+    seedLayoutAdtMemo: ctx.seedLayoutAdtMemo,
     mutGlobalValSet: ctx.mutGlobalValSet,
     mutGlobalValTypes: ctx.mutGlobalValTypes,
     mutTopGlobalDeps: ctx.mutTopGlobalDeps,
@@ -5743,6 +5892,7 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx = {
         mutRawAdtFields: ctx.mutRawAdtFields,
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
+        seedLayoutAdtMemo: ctx.seedLayoutAdtMemo,
         mutGlobalValSet: ctx.mutGlobalValSet,
         mutGlobalValTypes: zonkedGlobalValTypes,
         mutTopGlobalDeps: ctx.mutTopGlobalDeps,
@@ -5835,6 +5985,7 @@ pub def cloneInferCtxForAmbigProbe(ctx: InferCtx, allowTryUnwrap: Bool, inLoopVa
         mutRawAdtFields: ctx.mutRawAdtFields,
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
+        seedLayoutAdtMemo: ctx.seedLayoutAdtMemo,
         mutGlobalValSet: ctx.mutGlobalValSet,
         mutGlobalValTypes: ctx.mutGlobalValTypes,
         mutTopGlobalDeps: ctx.mutTopGlobalDeps,
@@ -5913,6 +6064,7 @@ pub def cloneInferCtxForPass6Retry(
         mutRawAdtFields: ctx.mutRawAdtFields,
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
+        seedLayoutAdtMemo: ctx.seedLayoutAdtMemo,
         mutGlobalValSet: ctx.mutGlobalValSet,
         mutGlobalValTypes: ctx.mutGlobalValTypes,
         mutTopGlobalDeps: ctx.mutTopGlobalDeps,
@@ -6079,6 +6231,7 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
         mutRawAdtFields: mapNew(),
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
+        seedLayoutAdtMemo: mapNew(),
         mutGlobalValSet: mapNew(),
         mutGlobalValTypes: mapNew(),
         mutTopGlobalDeps: mapNew(),

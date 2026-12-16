@@ -4614,7 +4614,186 @@ def _run_auto_concept_seeding(sidra: str, z3_bin: str) -> None:
         )
         assert rc28 != 0 and j28["unknown"] == 1 and j28["proved"] == 0 and j28["failed"] == 0, j28
 
-        print("PASS [auto_concept_seeding]: all 29 verified polymorphic auto-concept, InstAuto, HKT & indirect-seed regressions passed")
+        # 15. R4 P1-1: Eager concrete constraint pruning & unconstrained var partitioning
+        #     5-param `(Good a, Any a)` with `!Good Int` must not exhaust search budget in either order.
+        r4_p1_1_good_first = (
+            "auto concept Any a {}\n"
+            "auto concept Good a {}\n"
+            "instance !Good Int\n"
+            "pub verified def (Good a, Any a) => probe(xa: a, xb: b, xc: c, xd: d, xe: e): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n"
+        )
+        rc29, j29, _ = verify_src(r4_p1_1_good_first, "probe")
+        assert rc29 == 0 and j29["proved"] == 1 and j29["failed"] == 0 and j29["unknown"] == 0, j29
+        assert [o["fn"] for o in j29["obligations"]] == ["probe_Bool_Int_Int_Int_Int"], j29
+
+        rc30, j30, _ = verify_src(
+            r4_p1_1_good_first.replace("(Good a, Any a)", "(Any a, Good a)"),
+            "probe",
+        )
+        assert rc30 == 0 and j30["proved"] == 1 and j30["failed"] == 0 and j30["unknown"] == 0, j30
+        assert [o["fn"] for o in j30["obligations"]] == ["probe_Bool_Int_Int_Int_Int"], j30
+
+        rc31, j31, _ = verify_src(
+            r4_p1_1_good_first.replace("r == 0", "r == 1"),
+            "probe",
+        )
+        assert rc31 != 0 and j31["failed"] == 1 and j31["proved"] == 0 and j31["unknown"] == 0, j31
+        assert [o["fn"] for o in j31["obligations"]] == ["probe_Bool_Int_Int_Int_Int"], j31
+
+        # 6 and 10 independent constrained params with `!Good Int` -> all Bool without hitting step/depth limits
+        rc32, j32, _ = verify_src(
+            "auto concept Good a {}\n"
+            "instance !Good Int\n"
+            "pub verified def (Good a, Good b, Good c, Good d, Good e, Good f) => "
+            "probe(xa: a, xb: b, xc: c, xd: d, xe: e, xf: f): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc32 == 0 and j32["proved"] == 1 and j32["failed"] == 0 and j32["unknown"] == 0, j32
+        assert [o["fn"] for o in j32["obligations"]] == ["probe_Bool_Bool_Bool_Bool_Bool_Bool"], j32
+
+        rc33, j33, _ = verify_src(
+            "auto concept Good a {}\n"
+            "instance !Good Int\n"
+            "pub verified def (Good a1, Good a2, Good a3, Good a4, Good a5, Good a6, Good a7, Good a8, Good a9, Good a10) => "
+            "probe(x1: a1, x2: a2, x3: a3, x4: a4, x5: a5, x6: a6, x7: a7, x8: a8, x9: a9, x10: a10): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc33 == 0 and j33["proved"] == 1 and j33["failed"] == 0 and j33["unknown"] == 0, j33
+
+        # 5-param `$builtin.InstAuto` backtrack with 4 unrelated params must not blow up 7^4
+        rc34, j34, _ = verify_src(
+            "def g: Cell Int = cell 0\n"
+            "concept Pick a { def pick(x: a): Int }\n"
+            "instance Pick Int { def pick(x) = @g }\n"
+            "instance Pick Bool { def pick(x) = 1 }\n"
+            "def needSend(f: () ->[Send] Int): Int = f()\n"
+            "pub verified def (Send a, Pick a) => probe(xa: a, xb: b, xc: c, xd: d, xe: e): Int\n"
+            "    ensures r -> r == 0\n"
+            "= needSend(() -> pick(xa))\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc34 != 0 and j34["failed"] == 1 and j34["proved"] == 0 and j34["unknown"] == 0, j34
+        assert [o["fn"] for o in j34["obligations"]] == ["probe_Bool_Int_Int_Int_Int"], j34
+
+        # 16. R4 P1-2: Transitive `CArray` / `Simd` ADT field layout constraints in both fast & regular seeding + freestanding verify
+        r4_p1_2_pack = (
+            "data Pack n { x: CArray n Int }\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "instance Tag N4 { def tag(x) = 1 }\n"
+            "pub verified def (Tag n) => probe(x: Pack n, y: n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n"
+        )
+        rc35, j35, _ = verify_src(r4_p1_2_pack, "probe", ["--freestanding"])
+        assert rc35 != 0 and j35["failed"] == 1 and j35["proved"] == 0 and j35["unknown"] == 0, j35
+        assert [o["fn"] for o in j35["obligations"]] == ["probe_N4"], j35
+
+        rc36, j36, _ = verify_src(r4_p1_2_pack.replace("r == 0", "r == 1"), "probe", ["--freestanding"])
+        assert rc36 == 0 and j36["proved"] == 1 and j36["failed"] == 0 and j36["unknown"] == 0, j36
+        assert [o["fn"] for o in j36["obligations"]] == ["probe_N4"], j36
+
+        # Only illegal `Tag Int` candidate -> fail closed with `unknown=1`
+        rc37, j37, _ = verify_src(
+            "data Pack n { x: CArray n Int }\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "pub verified def (Tag n) => probe(x: Pack n, y: n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n",
+            "probe",
+            ["--freestanding"],
+        )
+        assert rc37 != 0 and j37["unknown"] == 1 and j37["proved"] == 0 and j37["failed"] == 0, j37
+
+        # Nested wrapper ADT (`Outer n { p: Option (Pack n) }`) must still reject `Int` and select `N4`
+        rc38, j38, _ = verify_src(
+            "data Pack n { x: CArray n Int }\n"
+            "data Outer n { p: Option (Pack n) }\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "instance Tag N4 { def tag(x) = 1 }\n"
+            "pub verified def (Tag n) => probe(x: Outer n, y: n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n",
+            "probe",
+            ["--freestanding"],
+        )
+        assert rc38 != 0 and j38["failed"] == 1 and j38["proved"] == 0 and j38["unknown"] == 0, j38
+        assert [o["fn"] for o in j38["obligations"]] == ["probe_N4"], j38
+
+        # Unconstrained `Pack n` must NOT hit the simple-star fast path -> fail closed with `unknown=1`
+        rc39, j39, _ = verify_src(
+            "data Pack n { x: CArray n Int }\n"
+            "pub verified def probe(x: Pack n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+            ["--freestanding"],
+        )
+        assert rc39 != 0 and j39["unknown"] == 1 and j39["proved"] == 0 and j39["failed"] == 0, j39
+
+        # Explicit illegal freestanding witness `Pack Int` must be rejected by `verify --freestanding` just like `check`
+        idx[0] += 1
+        p_bad_wit = td / f"ac_{idx[0]}.sdr"
+        p_bad_wit.write_text(r4_p1_2_pack + "def witness(x: Pack Int, y: Int): Int = probe(x, y)\n")
+        r_bad_wit = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--solver", z3_bin, "--fn", "probe", "--json", str(p_bad_wit),
+        ])
+        assert r_bad_wit.returncode != 0 and "Invalid CArray length marker 'Int'" in (r_bad_wit.stderr + r_bad_wit.stdout), (
+            f"expected freestanding CArray layout error, got rc={r_bad_wit.returncode}\nstdout={r_bad_wit.stdout}\nstderr={r_bad_wit.stderr}"
+        )
+
+        # Explicit legal freestanding witness `Pack N4` verifies `probe_N4` (`failed=1`)
+        rc40, j40, _ = verify_src(
+            r4_p1_2_pack + "def witness(x: Pack N4, y: N4): Int = probe(x, y)\n",
+            "probe",
+            ["--freestanding"],
+        )
+        assert rc40 != 0 and j40["failed"] == 1 and j40["proved"] == 0 and j40["unknown"] == 0, j40
+        assert [o["fn"] for o in j40["obligations"]] == ["probe_N4"], j40
+
+        # Non-freestanding `Simd` wrapped inside an ADT: reject `Int`, select `L4`; unconstrained returns `unknown=1`
+        rc41, j41, _ = verify_src(
+            "data VecWrap l e { v: Simd l e }\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "instance Tag L4 { def tag(x) = 1 }\n"
+            "pub verified def (Tag l) => probe(x: VecWrap l Int32, y: l): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc41 != 0 and j41["failed"] == 1 and j41["proved"] == 0 and j41["unknown"] == 0, j41
+        assert [o["fn"] for o in j41["obligations"]] == ["probe_L4"], j41
+
+        rc42, j42, _ = verify_src(
+            "data VecWrap l e { v: Simd l e }\n"
+            "pub verified def probe(x: VecWrap l e): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+        )
+        assert rc42 != 0 and j42["unknown"] == 1 and j42["proved"] == 0 and j42["failed"] == 0, j42
+
+        print("PASS [auto_concept_seeding]: all 44 verified polymorphic auto-concept, InstAuto, HKT, pruning & layout regressions passed")
 
 
 def main() -> int:
