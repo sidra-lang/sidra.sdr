@@ -26,7 +26,7 @@ use core.{
     TaggedTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
-    FunDef, GlobalValDef, CoreProgram, ScopedAllocPlan, ContainerGroup,
+    FunDef, GlobalValDef, ExternDef, CoreProgram, ScopedAllocPlan, ContainerGroup,
     extractTypeArgs, isStackAlloc, fnHasStackAlloc, isRecursiveAdt, isTypeConcrete
 }
 use codegen.shared.{
@@ -6351,48 +6351,164 @@ pub def collectCallbackFnsInProg(prog: CoreProgram): List String = {
     sortUniqueStrings(@ks)
 }
 
-def termUsesFiberRuntime(tm: TaggedTerm): Bool = match tm.tnode {
-    TmLit(_) -> false,
-    TmVar(_) -> false,
-    TmGlobalVar(_) -> false,
-    TmGetTag(e) -> termUsesFiberRuntime(e),
-    TmUn(_, e) -> termUsesFiberRuntime(e),
-    TmBin(_, l, r) -> termUsesFiberRuntime(l) || termUsesFiberRuntime(r),
-    TmTuple(es) -> any(es, e -> termUsesFiberRuntime(e)),
-    TmBlock(es) -> any(es, e -> termUsesFiberRuntime(e)),
-    TmMakeData(_, _, es, _, _) -> any(es, e -> termUsesFiberRuntime(e)),
-    TmMakeCls(_, _, b) -> termUsesFiberRuntime(b),
-    TmApplyCls(c, es) -> termUsesFiberRuntime(c) || any(es, e -> termUsesFiberRuntime(e)),
-    TmApplyDir(vd, es) ->
-        vd.vname == "__concFiberSpawn"
-        || vd.vname == "__concFiberYield"
-        || vd.vname == "sdr_fiber_spawn"
-        || vd.vname == "sdr_fiber_yield"
-        || any(es, e -> termUsesFiberRuntime(e)),
-    TmLet(_, v, b) -> termUsesFiberRuntime(v) || termUsesFiberRuntime(b),
-    TmIf(c, t, e) -> termUsesFiberRuntime(c) || termUsesFiberRuntime(t) || termUsesFiberRuntime(e),
-    TmWhile(c, b) -> termUsesFiberRuntime(c) || termUsesFiberRuntime(b),
-    TmMatch(s, arms) ->
-        termUsesFiberRuntime(s)
-        || any(arms, (a: CoreArm) ->
-            (match a.caGuard { Some(g) -> termUsesFiberRuntime(g), None -> false })
-            || termUsesFiberRuntime(a.caBody)
-        ),
+def isFiberSpawnOrYieldCallee(name: String, externs: Map String ExternDef): Bool =
+    name == "__concFiberSpawn"
+    || name == "__concFiberSpawnScoped"
+    || name == "__concFiberYield"
+    || name == "sdr_fiber_spawn"
+    || name == "sdr_fiber_spawn_scoped"
+    || name == "sdr_fiber_yield"
+    || match mapGet(externs, name) {
+        Some(ed) -> ed.extLink == "sdr_fiber_spawn" || ed.extLink == "sdr_fiber_spawn_scoped" || ed.extLink == "sdr_fiber_yield",
+        None -> false,
+    }
+
+def isInFiberCheckCallee(name: String, externs: Map String ExternDef): Bool =
+    name == "__concFiberInFiber"
+    || name == "__concIsInFiber"
+    || name == "sdr_fiber_is_in_fiber"
+    || match mapGet(externs, name) {
+        Some(ed) -> ed.extLink == "sdr_fiber_is_in_fiber",
+        None -> false,
+    }
+
+def isZeroLitTerm(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(LitInt(n)) -> n == 0,
+    TmLit(LitInt32(n)) -> n == 0,
+    TmLit(LitInt64(n)) -> n == 0,
+    _ -> false,
 }
 
+def isInFiberGuardExpr(tm: TaggedTerm, externs: Map String ExternDef, guardVars: Map String Bool): Bool = match tm.tnode {
+    TmVar(v) -> mapContains(guardVars, v),
+    TmApplyDir(vd, Nil) -> isInFiberCheckCallee(vd.vname, externs),
+    TmBin(OpNe, l, r) ->
+        (isInFiberGuardExpr(l, externs, guardVars) && isZeroLitTerm(r))
+        || (isInFiberGuardExpr(r, externs, guardVars) && isZeroLitTerm(l)),
+    TmBin(OpAnd, l, r) ->
+        isInFiberGuardExpr(l, externs, guardVars) || isInFiberGuardExpr(r, externs, guardVars),
+    _ -> false,
+}
+
+// Reachability scan for fiber usage that ignores `if (isInFiber()) { ... }` dead branches
+// (which can never execute unless an unguarded `fiberSpawn` is reachable elsewhere).
+def scanReachableFiberUsage(
+    tm: TaggedTerm,
+    prog: CoreProgram,
+    guardVars: Map String Bool,
+    visitedFns: Map String Bool,
+    workRev: Cell (List String),
+    foundFiber: Cell Bool
+): Void =
+    if (@foundFiber) ()
+    else match tm.tnode {
+        TmLit(_) -> (),
+        TmGlobalVar(_) -> (),
+        TmVar(nm) ->
+            if (isFiberSpawnOrYieldCallee(nm, prog.coreExterns)) { foundFiber <- true }
+            else if (mapContains(prog.coreFns, nm) && !mapContains(visitedFns, nm)) {
+                mapInsert(visitedFns, nm, true);
+                workRev <- Cons(nm, @workRev)
+            },
+        TmGetTag(e) -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber),
+        TmUn(_, e) -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber),
+        TmBin(_, l, r) -> {
+            scanReachableFiberUsage(l, prog, guardVars, visitedFns, workRev, foundFiber);
+            scanReachableFiberUsage(r, prog, guardVars, visitedFns, workRev, foundFiber)
+        },
+        TmTuple(es) -> forEach(es, e -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber)),
+        TmBlock(es) -> forEach(es, e -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber)),
+        TmMakeData(_, _, es, _, _) -> forEach(es, e -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber)),
+        TmMakeCls(vd, cls, b) -> {
+            if (mapContains(prog.coreFns, cls.clsEntry) && !mapContains(visitedFns, cls.clsEntry)) {
+                mapInsert(visitedFns, cls.clsEntry, true);
+                workRev <- Cons(cls.clsEntry, @workRev)
+            };
+            forEach(cls.clsFvs, fv ->
+                if (isFiberSpawnOrYieldCallee(fv, prog.coreExterns)) { foundFiber <- true }
+                else if (mapContains(prog.coreFns, fv) && !mapContains(visitedFns, fv)) {
+                    mapInsert(visitedFns, fv, true);
+                    workRev <- Cons(fv, @workRev)
+                }
+            );
+            let wasGuard = mapContains(guardVars, vd.vname);
+            if (wasGuard) { let _ = mapRemove(guardVars, vd.vname); () };
+            scanReachableFiberUsage(b, prog, guardVars, visitedFns, workRev, foundFiber);
+            if (wasGuard) mapInsert(guardVars, vd.vname, true)
+        },
+        TmApplyCls(c, es) -> {
+            scanReachableFiberUsage(c, prog, guardVars, visitedFns, workRev, foundFiber);
+            forEach(es, e -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber))
+        },
+        TmApplyDir(vd, es) -> {
+            if (isFiberSpawnOrYieldCallee(vd.vname, prog.coreExterns)) { foundFiber <- true }
+            else {
+                if (mapContains(prog.coreFns, vd.vname) && !mapContains(visitedFns, vd.vname)) {
+                    mapInsert(visitedFns, vd.vname, true);
+                    workRev <- Cons(vd.vname, @workRev)
+                };
+                forEach(es, e -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber))
+            }
+        },
+        TmLet(vd, v, b) -> {
+            scanReachableFiberUsage(v, prog, guardVars, visitedFns, workRev, foundFiber);
+            let wasGuard = mapContains(guardVars, vd.vname);
+            let isGuard = isInFiberGuardExpr(v, prog.coreExterns, guardVars);
+            if (isGuard) mapInsert(guardVars, vd.vname, true)
+            else if (wasGuard) { let _ = mapRemove(guardVars, vd.vname); () };
+            scanReachableFiberUsage(b, prog, guardVars, visitedFns, workRev, foundFiber);
+            if (wasGuard) mapInsert(guardVars, vd.vname, true)
+            else if (isGuard) { let _ = mapRemove(guardVars, vd.vname); () }
+        },
+        TmIf(c, t, e) -> {
+            scanReachableFiberUsage(c, prog, guardVars, visitedFns, workRev, foundFiber);
+            if (!isInFiberGuardExpr(c, prog.coreExterns, guardVars)) {
+                scanReachableFiberUsage(t, prog, guardVars, visitedFns, workRev, foundFiber)
+            };
+            scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber)
+        },
+        TmWhile(c, b) -> {
+            scanReachableFiberUsage(c, prog, guardVars, visitedFns, workRev, foundFiber);
+            scanReachableFiberUsage(b, prog, guardVars, visitedFns, workRev, foundFiber)
+        },
+        TmMatch(s, arms) -> {
+            scanReachableFiberUsage(s, prog, guardVars, visitedFns, workRev, foundFiber);
+            forEach(arms, (a: CoreArm) -> {
+                forEach(a.caGuard, g -> scanReachableFiberUsage(g, prog, guardVars, visitedFns, workRev, foundFiber));
+                scanReachableFiberUsage(a.caBody, prog, guardVars, visitedFns, workRev, foundFiber)
+            })
+        },
+    }
+
 def progUsesFibers(prog: CoreProgram, noMain: Bool, exports: List String): Bool =
-    noMain
-    || listLen(exports) > 0
-    || listLen(prog.coreCExports) > 0
-    || any(prog.coreExternNames, enm -> match mapGet(prog.coreExterns, enm) {
-        Some(ed) -> ed.extLink == "sdr_fiber_spawn" || ed.extLink == "sdr_fiber_yield",
-        None -> false,
-    })
-    || any(prog.coreFnNames, fnm -> match mapGet(prog.coreFns, fnm) {
-        Some(fd) -> termUsesFiberRuntime(fd.fnBody),
-        None -> false,
-    })
-    || any(prog.coreGlobals, (g: GlobalValDef) -> termUsesFiberRuntime(g.gvInit))
+    if (noMain || listLen(exports) > 0 || listLen(prog.coreCExports) > 0) true
+    else {
+        let visitedFns: Map String Bool = mapNew();
+        let workRev: Cell (List String) = cell Nil;
+        let foundFiber = cell false;
+        let seedFn = (fnm: String) ->
+            if (mapContains(prog.coreFns, fnm) && !mapContains(visitedFns, fnm)) {
+                mapInsert(visitedFns, fnm, true);
+                workRev <- Cons(fnm, @workRev)
+            };
+        seedFn("main");
+        forEach(prog.coreCtors, pair -> { let (fnm, _) = pair; seedFn(fnm) });
+        forEach(prog.coreGlobals, (g: GlobalValDef) ->
+            scanReachableFiberUsage(g.gvInit, prog, mapNew(), visitedFns, workRev, foundFiber)
+        );
+        while (!@foundFiber && match @workRev { Nil -> false, Cons(_, _) -> true }) {
+            match @workRev {
+                Cons(fnm, rest) -> {
+                    workRev <- rest;
+                    forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) ->
+                        scanReachableFiberUsage(fd.fnBody, prog, mapNew(), visitedFns, workRev, foundFiber)
+                    )
+                },
+                Nil -> (),
+            }
+        };
+        @foundFiber
+    }
 
 def makeRawModEmitCtx(
     prog: CoreProgram,

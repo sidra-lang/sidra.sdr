@@ -36732,5 +36732,136 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step1.sh
 PASS=$((PASS + 1))
 
+# 131. Compiler perf & soundness invariants (progUsesFibers, SROA match-scrutinee gating,
+#      incremental tailrec escape update, transitive mayCapConcepts global-capture rejection)
+T131_DIR="$TMP_DIR/t131_perf_invariants"
+mkdir -p "$T131_DIR"
+# 131a. Non-fiber CLI importing sys.proc must NOT mark TLAB alloc helpers `noinline`
+cat > "$T131_DIR/non_fiber_proc.sdr" << 'EOF'
+use sys.proc.{command, runCapture}
+use std.result.{Ok, Err}
+def main(): Void = match runCapture(command("true", [])) {
+    Ok(_) -> printLn("OK"),
+    Err(_) -> printLn("ERR"),
+}
+EOF
+"$SIDRA_BIN" -O2 -e "$T131_DIR/non_fiber_proc.sdr" -o "$T131_DIR/non_fiber_proc.ll"
+if grep -q 'define .* @__sdr_tlab_alloc_atomic.*noinline' "$T131_DIR/non_fiber_proc.ll"; then
+    echo "FAIL [t131_non_fiber_proc_tlab_inline]: unexpected noinline on TLAB alloc for non-fiber sys.proc program" >&2
+    exit 1
+fi
+# 131b. Program using only fiberScope + scopeSpawn (__concFiberSpawnScoped) MUST keep TLAB `noinline`
+cat > "$T131_DIR/scoped_fiber_only.sdr" << 'EOF'
+use std.conc.{fiberScope, scopeSpawn, fiberAwait}
+use std.str.intToStr
+def main(): Void = {
+    let ans = fiberScope(s -> {
+        let f = scopeSpawn(s, () -> 41 + 1);
+        fiberAwait(f)
+    });
+    printLn(intToStr(ans))
+}
+EOF
+"$SIDRA_BIN" -O2 -e "$T131_DIR/scoped_fiber_only.sdr" -o "$T131_DIR/scoped_fiber_only.ll"
+if ! grep -q 'define .* @__sdr_tlab_alloc_atomic.*noinline' "$T131_DIR/scoped_fiber_only.ll"; then
+    echo "FAIL [t131_scoped_fiber_keeps_noinline]: expected noinline on TLAB alloc for __concFiberSpawnScoped program" >&2
+    exit 1
+fi
+# 131c. Context-sensitive Option/Result SROA inlining (cost in 29..56 inlines in match scrutinee, not outside)
+cat > "$T131_DIR/sroa_gate.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+pub def medOpt(x: Int): Option Int =
+    if (x < 0 || x > 1000) None
+    else {
+        let a = x * 3 + 1;
+        let b = a * 5 + 2;
+        let c = b + (x * 7) + 3;
+        let d = c + (a * 2) + 4;
+        if (d < 0) None else Some(d)
+    }
+
+pub def callerMatch(x: Int): Int = match medOpt(x) {
+    Some(v) -> v + 1,
+    None -> 0,
+}
+
+pub def callerPassThrough(x: Int): Option Int = medOpt(x)
+
+def main(): Void = {
+    let a = callerMatch(10);
+    let b = match callerPassThrough(10) { Some(v) -> v, None -> 0 };
+    printLn(intToStr(a + b))
+}
+EOF
+"$SIDRA_BIN" -O2 -e "$T131_DIR/sroa_gate.sdr" -o "$T131_DIR/sroa_gate.ll"
+"$PYTHON" - "$T131_DIR/sroa_gate.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+def get_fn(name):
+    m = re.search(rf'^define [^\n]*@{re.escape(name)}\(.*?\n\}}', ir, re.M | re.S)
+    assert m, f"missing function {name}"
+    return m.group(0)
+cm = get_fn("callerMatch")
+assert "@medOpt(" not in cm, f"expected medOpt to inline inside match scrutinee:\n{cm}"
+assert "tlab_alloc" not in cm, f"expected zero-alloc SROA in callerMatch:\n{cm}"
+cp = get_fn("callerPassThrough")
+assert "@medOpt(" in cp, f"expected non-match call to medOpt not to use elevated 56-cost budget:\n{cp}"
+PYEOF
+# 131d. Incremental escape update after tailrec lowering + GC evacuation stress
+cat > "$T131_DIR/tailrec_esc.sdr" << 'EOF'
+use std.str.intToStr
+data Pair { a: Int, b: Int }
+def tailSum(n: Int, acc: Pair): Int = {
+    let bump = cell 1;
+    if (n <= 0) acc.a + acc.b
+    else tailSum(n - 1, Pair { a: acc.a + @bump, b: acc.b + n })
+}
+def runOuter(n: Int): Int = tailSum(n, Pair { a: 0, b: 0 })
+def main(): Void = printLn(intToStr(runOuter(500)))
+EOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T131_DIR/tailrec_esc.sdr" -o "$T131_DIR/tailrec_esc$EXE_EXT"
+assert_eq "t131_tailrec_esc_gc" "125750" "$(SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_HEAP_WORDS=4096 "$T131_DIR/tailrec_esc$EXE_EXT")"
+# 131e. Transitive global-capturing concept instance via generic wrapper instance MUST still be rejected in ->[Pod]
+cat > "$T131_DIR/maycap_transitive_neg.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod (Cell a)
+
+def gBad: Cell Int = cell 0
+
+concept Touch a {
+    def touch(x: a): Int
+}
+data Leaf { v: Int }
+data Box a { inner: a }
+
+instance Touch Leaf {
+    def touch(x: Leaf): Int = {
+        gBad <- @gBad + x.v;
+        @gBad
+    }
+}
+instance (Touch a) => Touch (Box a) {
+    def touch(b: Box a): Int = touch(b.inner)
+}
+def callPod(f: () ->[Pod] Int): Int = f()
+def main(): Void = {
+    let b = Box { inner: Leaf { v: 1 } };
+    let _ = callPod(() -> touch(b));
+    ()
+}
+EOF
+set +e
+T131_NEG_OUT="$("$SIDRA_BIN" check --no-project --no-cache "$T131_DIR/maycap_transitive_neg.sdr" 2>&1)"
+T131_NEG_RC=$?
+set -e
+if [ "$T131_NEG_RC" -eq 0 ] || ! printf '%s\n' "$T131_NEG_OUT" | grep -q "Pod"; then
+    echo "FAIL [t131_maycap_transitive_neg]: expected transitive global-capturing instance to be rejected for Pod, rc=$T131_NEG_RC out=$T131_NEG_OUT" >&2
+    exit 1
+fi
+echo "PASS [perf_invariants]: progUsesFibers, SROA match-scrutinee gate, incremental tailrec escape & transitive mayCapConcepts verified"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
