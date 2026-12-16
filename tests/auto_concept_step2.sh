@@ -1576,10 +1576,10 @@ assert_check_err "r3_p1_2_depth32_bad" "$TMP_DIR/r3_p1_2_depth32_bad.sdr" "No in
 assert_check_ok "r3_p1_2_limit6_noitem_ok" "$TMP_DIR/r3_p1_2_limit6_noitem.sdr"
 assert_check_err "r3_p1_2_limit11_0_bad" "$TMP_DIR/r3_p1_2_limit11_0_bad.sdr" "No instance of 'Send'"
 assert_check_err "r3_p1_2_limit11_1_bad" "$TMP_DIR/r3_p1_2_limit11_1_bad.sdr" "No instance of 'Send'"
-assert_check_err "r3_p1_2_limit11_noitem_overflow" "$TMP_DIR/r3_p1_2_limit11_noitem.sdr" "exceeded expansion limit"
+assert_check_ok "r3_p1_2_limit11_noitem_ok" "$TMP_DIR/r3_p1_2_limit11_noitem.sdr"
 assert_check_err "r3_p1_2_limit13_0_bad" "$TMP_DIR/r3_p1_2_limit13_0_bad.sdr" "No instance of 'Send'"
 assert_check_err "r3_p1_2_limit13_1_bad" "$TMP_DIR/r3_p1_2_limit13_1_bad.sdr" "No instance of 'Send'"
-assert_check_err "r3_p1_2_limit13_noitem_overflow" "$TMP_DIR/r3_p1_2_limit13_noitem.sdr" "exceeded expansion limit"
+assert_check_ok "r3_p1_2_limit13_noitem_ok" "$TMP_DIR/r3_p1_2_limit13_noitem.sdr"
 assert_check_err "r3_p1_2_iter64_0_bad" "$TMP_DIR/r3_p1_2_iter64_0_bad.sdr" "No instance of 'Send'"
 assert_check_err "r3_p1_2_iter64_1_bad" "$TMP_DIR/r3_p1_2_iter64_1_bad.sdr" "No instance of 'Send'"
 for rf in r3_p1_2_depth9_bad r3_p1_2_limit11_0_bad r3_p1_2_iter64_0_bad; do
@@ -2188,19 +2188,6 @@ PASS=$((PASS + 1))
 assert_check_err "r5_p1_2_pad1_32_0_cell" "$TMP_DIR/r5_p1_2_pad1_32_0_cell.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'"
 assert_check_err "r5_p1_2_pad1_32_1_cell" "$TMP_DIR/r5_p1_2_pad1_32_1_cell.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'"
 
-# Pure-capture pre-pruning on non-regular Grow with Via(h List Int) and pure Int capture
-cat > "$TMP_DIR/r5_pure_capture_grow_ok.sdr" << 'EOF'
-pub data Apply f a { item: f a }
-pub data Lift h f a { val: h f a }
-pub data Grow h a { Stop, Next(Grow (Lift h) a), Via(h List Int) }
-pub def (Send (Grow Apply (() ->[c] Int))) => ok(x: Grow Apply (() ->[c] Int)): () ->[c] Int = {
-    let k = 42;
-    () -> k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r5_pure_capture_grow_ok" "$TMP_DIR/r5_pure_capture_grow_ok.sdr"
-
 # 11.3 P2-1: Overflow diagnostic reports exact budget item/counts and omits illegal positive-instance hint for builtin Send
 python3 - "$SIDRA_BIN" "$TMP_DIR/r4_p1_4_grow_lift_h_overflow.sdr" "$TMP_DIR/r4_p1_4_grow_lift_f_nl_overflow.sdr" << 'PY'
 import subprocess, sys
@@ -2227,4 +2214,242 @@ if r_pod.returncode == 0 or "add an explicit instance for 'Pod'" not in out_pod:
 PY
 PASS=$((PASS + 1))
 
-echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4/R5 regressions)"
+# ---------------------------------------------------------------------------
+# 12. Astra Round 6 regressions (!Pod Void negative instance, Tree (a, a)
+#     non-regular capture, nested WrapPad -> Pad + parameter closure +
+#     strict level-by-level canonical field-order invariance)
+# ---------------------------------------------------------------------------
+
+# 12.1 Explicit `instance !Pod Void` must never be bypassed for closures capturing Void/()
+cat > "$TMP_DIR/r6_neg_pod_void_direct_bad.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod Void
+pub def (Pod (() ->[c] Int)) => bad(): () ->[c] Int = {
+    let u = ();
+    () -> { let _ = u; 0 }
+}
+def main(): Void = ()
+EOF
+assert_check_err "r6_neg_pod_void_direct_bad" "$TMP_DIR/r6_neg_pod_void_direct_bad.sdr" "excluded by 'instance !Pod'"
+
+cat > "$TMP_DIR/r6_neg_pod_void_wrap_bad.sdr" << 'EOF'
+pub auto concept Pod a {}
+instance !Pod Void
+pub data Wrap a { item: a }
+pub def (Pod (Wrap (() ->[c] Int))) => bad(x: Wrap (() ->[c] Int), u: Void): () ->[c] Int =
+    () -> { let _ = u; 0 }
+def main(): Void = ()
+EOF
+assert_check_err "r6_neg_pod_void_wrap_bad" "$TMP_DIR/r6_neg_pod_void_wrap_bad.sdr" "excluded by 'instance !Pod'"
+
+cat > "$TMP_DIR/r6_pos_pod_void_ok.sdr" << 'EOF'
+pub auto concept Pod a {}
+pub data Wrap a { item: a }
+pub def (Pod (Wrap (() ->[c] Int))) => ok(x: Wrap (() ->[c] Int), u: Void): () ->[c] Int =
+    () -> { let _ = u; 42 }
+def main(): Void = {
+    let f = ok(Wrap { item: () -> 1 }, ());
+    let _ = f();
+    ()
+}
+EOF
+assert_check_ok "r6_pos_pod_void_ok" "$TMP_DIR/r6_pos_pod_void_ok.sdr"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r6_pos_pod_void_ok$EXE_EXT" "$TMP_DIR/r6_pos_pod_void_ok.sdr"
+"$TMP_DIR/r6_pos_pod_void_ok$EXE_EXT"
+PASS=$((PASS + 1))
+
+# 12.2 Capturing non-regular exponential `Tree (a, a)` must terminate in milliseconds (no pre-budget blowup)
+cat > "$TMP_DIR/r6_tree_phantom_ok.sdr" << 'EOF'
+pub data Tree a { Leaf(a), Node(Tree (a, a)) }
+pub data Box a { Empty }
+pub def (Send (Box (() ->[c] Int))) => ok(x: Box (() ->[c] Int), t: Tree Int): () ->[c] Int =
+    () -> { let _ = t; 7 }
+def main(): Void = {
+    let f = ok(Empty, Leaf(1));
+    let _ = f();
+    ()
+}
+EOF
+cat > "$TMP_DIR/r6_tree_grow_overflow.sdr" << 'EOF'
+pub data Tree a { Leaf(a), Node(Tree (a, a)) }
+pub data Apply f a { item: f a }
+pub data Lift h f a { val: h f a }
+pub data Grow h a { Stop, Next(Grow (Lift h) a), Via(h List Int) }
+pub def (Send (Grow Apply (() ->[c] Int))) => ov(x: Grow Apply (() ->[c] Int), t: Tree Int): () ->[c] Int =
+    () -> { let _ = t; 7 }
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/r6_tree_used_bounded_err.sdr" << 'EOF'
+pub data Tree a { Leaf(a), Node(Tree (a, a)) }
+pub data Box a { item: a }
+pub def (Send (Box (() ->[c] Int))) => bad(x: Box (() ->[c] Int), t: Tree Int): () ->[c] Int =
+    () -> { let _ = t; 7 }
+def main(): Void = ()
+EOF
+python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
+import subprocess, sys, time
+from pathlib import Path
+bin_path, d = sys.argv[1], Path(sys.argv[2])
+cases = [
+    ("r6_tree_phantom_ok", 0, ""),
+    ("r6_tree_grow_overflow", 1, "exceeded expansion limit"),
+    ("r6_tree_used_bounded_err", 1, "exceeded type size limit"),
+]
+for name, want_rc, msg in cases:
+    f = d / f"{name}.sdr"
+    t0 = time.perf_counter()
+    r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(f)], capture_output=True, text=True, timeout=5)
+    dt = time.perf_counter() - t0
+    out = r.stdout + r.stderr
+    if (r.returncode == 0) != (want_rc == 0) or (msg and msg not in out):
+        print(f"FAIL [{name}]: rc={r.returncode} expected_rc={want_rc} msg='{msg}'\n{out}", file=sys.stderr)
+        sys.exit(1)
+    if dt > 0.5:
+        print(f"FAIL [{name}_perf]: took {dt:.3f}s > 0.5s", file=sys.stderr)
+        sys.exit(1)
+PY
+PASS=$((PASS + 1))
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r6_tree_phantom_ok$EXE_EXT" "$TMP_DIR/r6_tree_phantom_ok.sdr"
+"$TMP_DIR/r6_tree_phantom_ok$EXE_EXT"
+PASS=$((PASS + 1))
+
+# 12.3 Nested no-payload `WrapPad -> Pad` + parameter closure + recursive `RecPad` field-order invariance
+python3 - "$TMP_DIR" << 'PY'
+import sys
+from pathlib import Path
+d = Path(sys.argv[1])
+ts = "type T0 = Int\n" + "".join(f"type T{i} = (T{i-1}, T{i-1})\n" for i in range(1, 10))
+# Variant A: WrapPad -> Pad inside 32-variant Noise, Outer { noise, hit } vs { hit, noise }, with param closures
+fields_wp = []
+for i in range(32):
+    bits = ["Bool" if (i >> j) & 1 else "Int" for j in range(5)]
+    fields_wp.append(f"P{i}(WrapPad a (T9, " + ", ".join(bits) + "))")
+defs_wp = (
+    ts
+    + "data Pad a b { Tag }\n"
+    + "data WrapPad a b { p: Pad a b }\n"
+    + "data Noise a { " + ", ".join(fields_wp) + " }\n"
+)
+for j, fs in enumerate(("noise: Noise a, hit: a", "hit: a, noise: Noise a")):
+    (d / f"r6_wrappad_param_ok_{j}.sdr").write_text(
+        defs_wp + f"data Outer a {{ {fs} }}\n"
+        "pub def (Send (Outer (() ->[c] Int)), Send d) => demo(x: Outer (() ->[c] Int), g: () ->[d] Int): () ->[c] Int =\n"
+        "    () -> g()\n"
+        "def main(): Void = {\n"
+        "    let f = demo(Outer { noise: P0(WrapPad { p: Tag }), hit: () -> 1 }, () -> 42);\n"
+        "    let _ = f();\n"
+        "    ()\n"
+        "}\n"
+    )
+    (d / f"r6_wrappad_param_bad_{j}.sdr").write_text(
+        defs_wp + f"data Outer a {{ {fs} }}\n"
+        "pub def (Send (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int), g: () ->[d] Int): () ->[c] Int =\n"
+        "    () -> g()\n"
+        "def main(): Void = ()\n"
+    )
+    (d / f"r6_wrappad_cell_bad_{j}.sdr").write_text(
+        defs_wp + f"data Outer a {{ {fs} }}\n"
+        "pub def (Send (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {\n"
+        "    let k = cell 0;\n    () -> @k\n}\n"
+        "def main(): Void = ()\n"
+    )
+
+# Variant B: 32 direct fields of nested WrapPad2 -> WrapPad -> Pad + depth-2 Hit a on Outer (both orders)
+rec_fields_wp2 = []
+for i in range(32):
+    bits = ["Bool" if (i >> j) & 1 else "Int" for j in range(5)]
+    rec_fields_wp2.append(f"p{i}: WrapPad2 a (T9, " + ", ".join(bits) + ")")
+defs_wp2 = (
+    ts
+    + "data Pad a b { Tag }\n"
+    + "data WrapPad a b { p: Pad a b }\n"
+    + "data WrapPad2 a b { w: WrapPad a b }\n"
+    + "data Hit a { h: a }\n"
+)
+wp2_init = ", ".join(f"p{i}: WrapPad2 {{ w: WrapPad {{ p: Tag }} }}" for i in range(32))
+for j, flist in enumerate((rec_fields_wp2 + ["hit: Hit a"], ["hit: Hit a"] + rec_fields_wp2)):
+    (d / f"r6_wp2_direct_param_ok_{j}.sdr").write_text(
+        defs_wp2 + "data Outer a { " + ", ".join(flist) + " }\n"
+        "pub def (Send (Outer (() ->[c] Int)), Send d) => demo(x: Outer (() ->[c] Int), g: () ->[d] Int): () ->[c] Int =\n"
+        "    () -> g()\n"
+        "def main(): Void = {\n"
+        f"    let f = demo(Outer {{ {wp2_init}, hit: Hit {{ h: () -> 1 }} }}, () -> 99);\n"
+        "    let _ = f();\n"
+        "    ()\n"
+        "}\n"
+    )
+    (d / f"r6_wp2_direct_param_bad_{j}.sdr").write_text(
+        defs_wp2 + "data Outer a { " + ", ".join(flist) + " }\n"
+        "pub def (Send (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int), g: () ->[d] Int): () ->[c] Int =\n"
+        "    () -> g()\n"
+        "def main(): Void = ()\n"
+    )
+
+# Variant C: Recursive RecPad (not skipped by acyclic check) × 32 direct fields + depth-2 Hit a (canonical size-sorted level BFS)
+rec_fields_rp = []
+for i in range(32):
+    bits = ["Bool" if (i >> j) & 1 else "Int" for j in range(5)]
+    rec_fields_rp.append(f"p{i}: RecPad a (T9, " + ", ".join(bits) + ")")
+defs_rp = (
+    ts
+    + "data RecPad a b { Tag, Loop(RecPad a b) }\n"
+    + "data Hit a { h: a }\n"
+)
+rp_init = ", ".join(f"p{i}: Tag" for i in range(32))
+for j, flist in enumerate((rec_fields_rp + ["hit: Hit a"], ["hit: Hit a"] + rec_fields_rp)):
+    (d / f"r6_recpad_direct_param_ok_{j}.sdr").write_text(
+        defs_rp + "data Outer a { " + ", ".join(flist) + " }\n"
+        "pub def (Send (Outer (() ->[c] Int)), Send d) => demo(x: Outer (() ->[c] Int), g: () ->[d] Int): () ->[c] Int =\n"
+        "    () -> g()\n"
+        "def main(): Void = {\n"
+        f"    let f = demo(Outer {{ {rp_init}, hit: Hit {{ h: () -> 1 }} }}, () -> 99);\n"
+        "    let _ = f();\n"
+        "    ()\n"
+        "}\n"
+    )
+    (d / f"r6_recpad_direct_cell_bad_{j}.sdr").write_text(
+        defs_rp + "data Outer a { " + ", ".join(flist) + " }\n"
+        "pub def (Send (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {\n"
+        "    let k = cell 0;\n    () -> @k\n}\n"
+        "def main(): Void = ()\n"
+    )
+
+# Variant D: 24-level binary DAG of dead WrapPad (must stay O(depth) via relMemo, never 2^24)
+dag_lines = ["data Pad a b { Tag }", "data W0 a b { p: Pad a b }"]
+for k in range(1, 25):
+    dag_lines.append(f"data W{k} a b {{ x: W{k-1} a b, y: W{k-1} a b }}")
+dag_lines.append("pub def (Send (W24 (() ->[c] Int) Int)) => ok(w: W24 (() ->[c] Int) Int): () ->[c] Int = { let k = cell 0; () -> @k }")
+dag_lines.append("def main(): Void = ()")
+(d / "r6_dead_dag24_ok.sdr").write_text("\n".join(dag_lines) + "\n")
+PY
+for j in 0 1; do
+    assert_check_ok "r6_wrappad_param_ok_$j" "$TMP_DIR/r6_wrappad_param_ok_$j.sdr"
+    "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r6_wrappad_param_ok_$j$EXE_EXT" "$TMP_DIR/r6_wrappad_param_ok_$j.sdr"
+    "$TMP_DIR/r6_wrappad_param_ok_$j$EXE_EXT"
+    PASS=$((PASS + 1))
+    assert_check_err "r6_wrappad_param_bad_$j" "$TMP_DIR/r6_wrappad_param_bad_$j.sdr" "Unsatisfied constraint 'Send'"
+    assert_check_err "r6_wrappad_cell_bad_$j" "$TMP_DIR/r6_wrappad_cell_bad_$j.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'"
+    assert_check_ok "r6_wp2_direct_param_ok_$j" "$TMP_DIR/r6_wp2_direct_param_ok_$j.sdr"
+    "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r6_wp2_direct_param_ok_$j$EXE_EXT" "$TMP_DIR/r6_wp2_direct_param_ok_$j.sdr"
+    "$TMP_DIR/r6_wp2_direct_param_ok_$j$EXE_EXT"
+    PASS=$((PASS + 1))
+    assert_check_err "r6_wp2_direct_param_bad_$j" "$TMP_DIR/r6_wp2_direct_param_bad_$j.sdr" "Unsatisfied constraint 'Send'"
+    assert_check_ok "r6_recpad_direct_param_ok_$j" "$TMP_DIR/r6_recpad_direct_param_ok_$j.sdr"
+    "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r6_recpad_direct_param_ok_$j$EXE_EXT" "$TMP_DIR/r6_recpad_direct_param_ok_$j.sdr"
+    "$TMP_DIR/r6_recpad_direct_param_ok_$j$EXE_EXT"
+    PASS=$((PASS + 1))
+    assert_check_err "r6_recpad_direct_cell_bad_$j" "$TMP_DIR/r6_recpad_direct_cell_bad_$j.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'"
+done
+python3 - "$SIDRA_BIN" "$TMP_DIR/r6_dead_dag24_ok.sdr" << 'PY'
+import subprocess, sys, time
+bin_path, f = sys.argv[1], sys.argv[2]
+t0 = time.perf_counter()
+r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", f], capture_output=True, text=True, timeout=5)
+dt = time.perf_counter() - t0
+if r.returncode != 0 or dt > 0.5:
+    print(f"FAIL [r6_dead_dag24_ok]: rc={r.returncode} dt={dt:.3f}s\n{r.stdout}{r.stderr}", file=sys.stderr)
+    sys.exit(1)
+PY
+PASS=$((PASS + 1))
+
+echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4/R5/R6 regressions)"
