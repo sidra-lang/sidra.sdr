@@ -4548,4 +4548,217 @@ for jobs in 1 4; do
     PASS=$((PASS + 1))
 done
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13 & R14 regressions)"
+# =============================================================================
+# 23. Astra R15 Regressions (ModeAdt partial-app offset preservation,
+#     Tuple/Arrow BFS key fidelity, Pass 1 explicit-cap arrow kind preseed,
+#     & Pass 2 module-wide cross-ADT kind solving before defaulting)
+# =============================================================================
+
+# 23.1 P1-1: ModeAdt partial application (`App P`, `Root { x: App P }`, Dual `P a g { x: g a, extra: () -> Int }`)
+cat > "$TMP_DIR/r15_p1_1_app_p_mode_cell_bad.sdr" << 'EOF'
+data P g { x: g (() -> Int) }
+data App h { x: h Cell }
+def need(g: () ->[Send] Int): Int = g()
+def v: App P = App { x: P { x: cell (() -> 3) } }
+def main(): Void = { let c = cell 42; v.x.x <- (() -> @c); let _ = need(@v.x.x); () }
+EOF
+assert_check_err_jobs "r15_p1_1_app_p_mode_cell_bad" "$TMP_DIR/r15_p1_1_app_p_mode_cell_bad.sdr" "Send" 1
+assert_check_err_jobs "r15_p1_1_app_p_mode_cell_bad" "$TMP_DIR/r15_p1_1_app_p_mode_cell_bad.sdr" "Send" 4
+assert_build_err_jobs "r15_p1_1_app_p_mode_cell_bad" "$TMP_DIR/r15_p1_1_app_p_mode_cell_bad.sdr" "Send" 1
+
+cat > "$TMP_DIR/r15_p1_1_app_p_mode_opt_ok.sdr" << 'EOF'
+use std.str.intToStr
+data P g { x: g (() -> Int) }
+data App h { x: h Option }
+def need(g: () ->[Send] Int): Int = g()
+def v: App P = App { x: P { x: Some(() -> 3) } }
+def main(): Void = match v.x.x { Some(f) -> printLn(intToStr(need(f))), None -> () }
+EOF
+assert_check_ok_jobs "r15_p1_1_app_p_mode_opt_ok" "$TMP_DIR/r15_p1_1_app_p_mode_opt_ok.sdr" 1
+assert_check_ok_jobs "r15_p1_1_app_p_mode_opt_ok" "$TMP_DIR/r15_p1_1_app_p_mode_opt_ok.sdr" 4
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r15_p1_1_app_p_mode_opt_ok$EXE_EXT" "$TMP_DIR/r15_p1_1_app_p_mode_opt_ok.sdr"
+assert_eq "r15_p1_1_app_p_mode_opt_ok_native" "3" "$("$TMP_DIR/r15_p1_1_app_p_mode_opt_ok$EXE_EXT")"
+
+cat > "$TMP_DIR/r15_p1_1_root0_app_p_mode_bad.sdr" << 'EOF'
+data P g { x: g (() -> Int) }
+data App h { x: h Cell }
+data Root { x: App P }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root = Root { x: App { x: P { x: cell (() -> 3) } } }
+def main(): Void = { let c = cell 42; v.x.x.x <- (() -> @c); let _ = need(@v.x.x.x); () }
+EOF
+assert_check_err_jobs "r15_p1_1_root0_app_p_mode_bad" "$TMP_DIR/r15_p1_1_root0_app_p_mode_bad.sdr" "Send" 1
+assert_check_err_jobs "r15_p1_1_root0_app_p_mode_bad" "$TMP_DIR/r15_p1_1_root0_app_p_mode_bad.sdr" "Send" 4
+
+cat > "$TMP_DIR/r15_p1_1_dual_mode_pa_cell_bad.sdr" << 'EOF'
+data K1 g a { item: a, dummy: Option (g Int) }
+data K2 g a { item: g a }
+data M k g a { item: k g a, aux: Option (g Int) }
+data P a g { x: g a, extra: () -> Int }
+data App h { x: h Cell }
+data Root a { x: App (P a), d1: Option (M K1 Cell a), d2: Option (M K2 Option a) }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root (() -> Int) = Root { d1: None, d2: None, x: App { x: P { extra: () -> 4, x: cell (() -> 3) } } }
+def main(): Void = { let c = cell 42; v.x.x.x <- (() -> @c); let _ = need(@v.x.x.x); () }
+EOF
+assert_check_err_jobs "r15_p1_1_dual_mode_pa_cell_bad" "$TMP_DIR/r15_p1_1_dual_mode_pa_cell_bad.sdr" "Send" 1
+assert_check_err_jobs "r15_p1_1_dual_mode_pa_cell_bad" "$TMP_DIR/r15_p1_1_dual_mode_pa_cell_bad.sdr" "Send" 4
+assert_build_err_jobs "r15_p1_1_dual_mode_pa_cell_bad" "$TMP_DIR/r15_p1_1_dual_mode_pa_cell_bad.sdr" "Send" 1
+
+cat > "$TMP_DIR/r15_p1_1_dual_mode_pa_opt_ok.sdr" << 'EOF'
+data K1 g a { item: a, dummy: Option (g Int) }
+data K2 g a { item: g a }
+data M k g a { item: k g a, aux: Option (g Int) }
+data P a g { x: g a, extra: () -> Int }
+data App h { x: h Option }
+data Root a { x: App (P a), d1: Option (M K1 Cell a), d2: Option (M K2 Option a) }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root (() -> Int) = Root { d1: None, d2: None, x: App { x: P { extra: () -> 4, x: Some(() -> 3) } } }
+def main(): Void = match v.x.x.x { Some(f) -> { let _ = need(f); () }, None -> () }
+EOF
+assert_check_ok_jobs "r15_p1_1_dual_mode_pa_opt_ok" "$TMP_DIR/r15_p1_1_dual_mode_pa_opt_ok.sdr" 1
+assert_check_ok_jobs "r15_p1_1_dual_mode_pa_opt_ok" "$TMP_DIR/r15_p1_1_dual_mode_pa_opt_ok.sdr" 4
+
+# 23.2 P1-2: Tuple & Arrow BFS state keys preserve `$target` positions regardless of field order
+cat > "$TMP_DIR/r15_p1_2_tuple_rs_bad.sdr" << 'EOF'
+data P a b g { x: g a, y: b }
+data App h { x: h Cell }
+data Root a { r: Option (App (P (Int, Int) a)), s: App (P (a, Int) a) }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root (() -> Int) = Root { r: None, s: App { x: P { x: cell (() -> 3, 1), y: () -> 2 } } }
+def main(): Void = { let c = cell 42; v.s.x.x <- (() -> @c, 2); let (f, i) = @v.s.x.x; let _ = need(f); () }
+EOF
+assert_check_err_jobs "r15_p1_2_tuple_rs_bad" "$TMP_DIR/r15_p1_2_tuple_rs_bad.sdr" "Send" 1
+assert_check_err_jobs "r15_p1_2_tuple_rs_bad" "$TMP_DIR/r15_p1_2_tuple_rs_bad.sdr" "Send" 4
+assert_build_err_jobs "r15_p1_2_tuple_rs_bad" "$TMP_DIR/r15_p1_2_tuple_rs_bad.sdr" "Send" 1
+
+cat > "$TMP_DIR/r15_p1_2_tuple_sr_bad.sdr" << 'EOF'
+data P a b g { x: g a, y: b }
+data App h { x: h Cell }
+data Root a { s: App (P (a, Int) a), r: Option (App (P (Int, Int) a)) }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root (() -> Int) = Root { r: None, s: App { x: P { x: cell (() -> 3, 1), y: () -> 2 } } }
+def main(): Void = { let c = cell 42; v.s.x.x <- (() -> @c, 2); let (f, i) = @v.s.x.x; let _ = need(f); () }
+EOF
+assert_check_err_jobs "r15_p1_2_tuple_sr_bad" "$TMP_DIR/r15_p1_2_tuple_sr_bad.sdr" "Send" 1
+assert_check_err_jobs "r15_p1_2_tuple_sr_bad" "$TMP_DIR/r15_p1_2_tuple_sr_bad.sdr" "Send" 4
+
+cat > "$TMP_DIR/r15_p1_2_tuple_dual_bad.sdr" << 'EOF'
+data K1 g a { item: a, dummy: Option (g Int) }
+data K2 g a { item: g a }
+data M k g a { item: k g a, aux: Option (g Int) }
+data P a b g { x: g a, y: b }
+data App h { x: h Cell }
+data Root a { d1: Option (M K1 Cell a), d2: Option (M K2 Option a), r: Option (App (P (Int, Int) a)), s: App (P (a, Int) a) }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root (() -> Int) = Root { d1: None, d2: None, r: None, s: App { x: P { x: cell (() -> 3, 1), y: () -> 2 } } }
+def main(): Void = { let c = cell 42; v.s.x.x <- (() -> @c, 2); let (f, i) = @v.s.x.x; let _ = need(f); () }
+EOF
+assert_check_err_jobs "r15_p1_2_tuple_dual_bad" "$TMP_DIR/r15_p1_2_tuple_dual_bad.sdr" "Send" 1
+assert_check_err_jobs "r15_p1_2_tuple_dual_bad" "$TMP_DIR/r15_p1_2_tuple_dual_bad.sdr" "Send" 4
+
+cat > "$TMP_DIR/r15_p1_2_arrow_rs_bad.sdr" << 'EOF'
+data P a b g { x: g a, y: b }
+data App h { x: h Cell }
+data Root a { r: Option (App (P (() -> Int) a)), s: App (P (() -> a) a) }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root (() -> Int) = Root { r: None, s: App { x: P { x: cell (() -> (() -> 3)), y: () -> 2 } } }
+def main(): Void = { let c = cell 42; v.s.x.x <- (() -> (() -> @c)); let g = @v.s.x.x; let _ = need(g()); () }
+EOF
+assert_check_err_jobs "r15_p1_2_arrow_rs_bad" "$TMP_DIR/r15_p1_2_arrow_rs_bad.sdr" "Send" 1
+assert_check_err_jobs "r15_p1_2_arrow_rs_bad" "$TMP_DIR/r15_p1_2_arrow_rs_bad.sdr" "Send" 4
+assert_build_err_jobs "r15_p1_2_arrow_rs_bad" "$TMP_DIR/r15_p1_2_arrow_rs_bad.sdr" "Send" 1
+
+# 23.3 P1-3: Explicit arrow capability annotations in Pass 1 preSeedRawAdtKinds
+cat > "$TMP_DIR/r15_p1_3_arrow_send_opt_ok.sdr" << 'EOF'
+type K1 = H1 Option
+type K2 = H2 Option
+type K3 = H3 Option
+data H1 f { x: () ->[Send] f Int }
+data H2 f { x: () ->[Send, NoScoped] f Int }
+data H3 f { x: (f Int) ->[Send] Int }
+def id(a: K1, b: K2, c: K3): (K1, K2, K3) = (a, b, c)
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r15_p1_3_arrow_send_opt_ok" "$TMP_DIR/r15_p1_3_arrow_send_opt_ok.sdr" 1
+assert_check_ok_jobs "r15_p1_3_arrow_send_opt_ok" "$TMP_DIR/r15_p1_3_arrow_send_opt_ok.sdr" 4
+
+cat > "$TMP_DIR/r15_p1_3_arrow_send_simd_ok.sdr" << 'EOF'
+data H f { x: () ->[Send] f Float32 }
+type Erase a = Int
+type K = Erase (H (Simd L4))
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r15_p1_3_arrow_send_simd_ok" "$TMP_DIR/r15_p1_3_arrow_send_simd_ok.sdr" 1
+assert_check_ok_jobs "r15_p1_3_arrow_send_simd_ok" "$TMP_DIR/r15_p1_3_arrow_send_simd_ok.sdr" 4
+
+cat > "$TMP_DIR/r15_p1_3_arrow_send_carray_ok.sdr" << 'EOF'
+data H f { x: () ->[Send] f Int }
+type Erase a = Int
+type K = Erase (H (CArray N4))
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+for jobs in 1 4; do
+    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r15_p1_3_arrow_send_carray_ok.sdr" >/dev/null 2>&1; then
+        echo "FAIL [r15_p1_3_arrow_send_carray_ok j=$jobs]: expected --freestanding OK" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+# 23.4 P1-4: Module-wide cross-ADT kind solving in Pass 2 before defaulting (any decl order)
+cat > "$TMP_DIR/r15_p1_4_outer_before_inner_ok.sdr" << 'EOF'
+data Outer f { inner: Inner f }
+data Inner f { x: () ->[Send] f Int }
+type K = Outer Option
+def id1(x: K): K = x
+def id2(x: Outer Option): Outer Option = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r15_p1_4_outer_before_inner_ok" "$TMP_DIR/r15_p1_4_outer_before_inner_ok.sdr" 1
+assert_check_ok_jobs "r15_p1_4_outer_before_inner_ok" "$TMP_DIR/r15_p1_4_outer_before_inner_ok.sdr" 4
+
+cat > "$TMP_DIR/r15_p1_4_3level_simd_ok.sdr" << 'EOF'
+data Outer a { mid: Mid a }
+data Mid a { inner: Inner a }
+data Inner a { x: a Float32 }
+type Erase a = Int
+type K = Erase (Outer (Simd L4))
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r15_p1_4_3level_simd_ok" "$TMP_DIR/r15_p1_4_3level_simd_ok.sdr" 1
+assert_check_ok_jobs "r15_p1_4_3level_simd_ok" "$TMP_DIR/r15_p1_4_3level_simd_ok.sdr" 4
+
+cat > "$TMP_DIR/r15_p1_4_adt_field_forward_erase_ok.sdr" << 'EOF'
+data Outer { x: Erase (Mid F (Simd L4)) }
+data Mid f a { y: Inner f a }
+data Inner f a { x: f a, y: f Option }
+data F g { y: g Float32 }
+type Erase a = Int
+def id(x: Outer): Outer = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r15_p1_4_adt_field_forward_erase_ok" "$TMP_DIR/r15_p1_4_adt_field_forward_erase_ok.sdr" 1
+assert_check_ok_jobs "r15_p1_4_adt_field_forward_erase_ok" "$TMP_DIR/r15_p1_4_adt_field_forward_erase_ok.sdr" 4
+
+cat > "$TMP_DIR/r15_p1_4_3level_carray_ok.sdr" << 'EOF'
+data Outer a { mid: Mid a }
+data Mid a { inner: Inner a }
+data Inner a { x: a Int }
+type Erase a = Int
+type K = Erase (Outer (CArray N4))
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+for jobs in 1 4; do
+    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r15_p1_4_3level_carray_ok.sdr" >/dev/null 2>&1; then
+        echo "FAIL [r15_p1_4_3level_carray_ok j=$jobs]: expected --freestanding OK" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14 & R15 regressions)"
