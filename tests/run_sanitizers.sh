@@ -62,6 +62,25 @@ for name in ["sdr_fiber_switch", "sdr_fiber_entry_c", "sdr_asan_finish_switch"]:
     assert not bad, f"unexpected TLS access in ASan {name}: {bad}"
 PYEOF
 echo "PASS [asan_pal_zero_tls_switch]: ASan sdr_fiber_switch / sdr_fiber_entry_c use context handoff with zero TLS"
+# Verify neither runtime IR (-O1 ASan nor -O2 release) emits sibling tail-calls (`jmp`/`b`)
+# to GC stack-frame-lifetime boundaries (`gc_leave_blocking`, `gc_leave_idle`, `gc_host_leave`,
+# `gc_safepoint_slow`, `gc_enter_blocking`, `gc_enter_blocking_capture`).
+for mod in runtime conc; do
+    "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -S "$TMP_DIR/rt_${mod}_asan.ll" -o "$TMP_DIR/asan_${mod}.s"
+    "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -S "$TMP_DIR/rt_${mod}.ll" -o "$TMP_DIR/opt_${mod}.s"
+done
+python3 - "$TMP_DIR/asan_runtime.s" "$TMP_DIR/asan_conc.s" "$TMP_DIR/opt_runtime.s" "$TMP_DIR/opt_conc.s" << 'PYEOF'
+import re, sys
+pat = re.compile(
+    r"^\s*(?:jmpq?|b)\s+_?(?:gc_leave_blocking|gc_leave_idle|gc_host_leave|gc_safepoint_slow|gc_enter_blocking|gc_enter_blocking_capture|gc_aux\.rt_gc_leave_blocking)(?:\b|@)",
+    re.M,
+)
+for path in sys.argv[1:]:
+    asm = open(path, encoding="utf-8").read()
+    bad = pat.findall(asm)
+    assert not bad, f"forbidden sibling tail-call to GC boundary in {path}: {bad}"
+PYEOF
+echo "PASS [asan_no_tailcall_gc_boundaries]: zero sibling tail-calls to GC frame boundaries in runtime/conc (-O1 ASan & -O2)"
 ar rcs "$TMP_DIR/libsidra_rt_asan.a" "$TMP_DIR"/asan_*.o
 
 echo "[2/5] Building runtime with TSan..."
@@ -834,6 +853,18 @@ sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/" "$TMP_DIR/san_
     > "$TMP_DIR/san_fiber_runtime_asan.ll"
 sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_fiber_runtime.ll" \
     > "$TMP_DIR/san_fiber_runtime_tsan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -S "$TMP_DIR/san_fiber_runtime_asan.ll" -o "$TMP_DIR/san_fiber_runtime_asan.s"
+python3 - "$TMP_DIR/san_fiber_runtime_asan.s" << 'PYEOF'
+import re, sys
+pat = re.compile(
+    r"^\s*(?:jmpq?|b)\s+_?(?:gc_leave_blocking|gc_leave_idle|gc_host_leave|gc_safepoint_slow|gc_enter_blocking|gc_enter_blocking_capture)(?:\b|@)",
+    re.M,
+)
+asm = open(sys.argv[1], encoding="utf-8").read()
+bad = pat.findall(asm)
+assert not bad, f"forbidden sibling tail-call to GC boundary in {sys.argv[1]}: {bad}"
+PYEOF
+echo "PASS [asan_no_tailcall_gc_boundaries_user]: zero sibling tail-calls to GC frame boundaries in fiber_runtime_test"
 "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_fiber_runtime_asan.ll" -x none \
     "$TMP_DIR/libsidra_rt_asan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_fiber_runtime_asan"
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_fiber_runtime_tsan.ll" -x none \
