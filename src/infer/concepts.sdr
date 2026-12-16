@@ -2029,8 +2029,37 @@ def buildParamSet(typeParams: List String): Map String Bool = {
     m
 }
 
-def adtRelStateKey(nm: String, typeParams: List String, relParams: Map String Bool): String =
-    nm + "#" + strJoin(listMap(typeParams, p -> if (mapContains(relParams, p)) "1" else "0"), "")
+def nthStrOpt(xs: List String, idx: Int): Option String = match xs {
+    Nil -> None,
+    Cons(h, t) -> if (idx <= 0) Some(h) else nthStrOpt(t, idx - 1),
+}
+
+def hasVarOutsideMap(ty: Type, boundParams: Map String Bool): Bool = match ty {
+    TyVar(v) -> !mapContains(boundParams, v),
+    TyFresh(slot) -> !mapContains(boundParams, freshSlotName(slot)),
+    TyArr(m, ps, r) ->
+        hasVarOutsideMap(m, boundParams)
+        || any(ps, p -> hasVarOutsideMap(p, boundParams))
+        || hasVarOutsideMap(r, boundParams),
+    TyTuple(es) -> any(es, e -> hasVarOutsideMap(e, boundParams)),
+    TyComp(b, a) -> hasVarOutsideMap(b, boundParams) || hasVarOutsideMap(a, boundParams),
+    _ -> false,
+}
+
+def adtHasConstFreeVar(ainfo: AdtInfo, paramMemo: Map String Bool): Bool = {
+    let key = ainfo.adtName + "#*";
+    match mapGet(paramMemo, key) {
+        Some(cached) -> cached,
+        None -> {
+            let bound = buildParamSet(ainfo.typeParams);
+            let res = any(ainfo.variants, (vi: VariantInfo) ->
+                any(vi.fieldTypes, ft -> hasVarOutsideMap(ft, bound))
+            );
+            mapInsert(paramMemo, key, res);
+            res
+        },
+    }
+}
 
 def fieldCanMentionUncheckedWanted(
     ft: Type,
@@ -2058,46 +2087,129 @@ def fieldCanMentionUncheckedWanted(
     _ -> false,
 }
 
-// Transitive structural reachability check: returns `false` only when `ft` is provably
-// unable to reach any unchecked wanted capability variable through acyclic fields/ADTs.
-// Cycles are conservatively treated as `true` so exact coinductive BFS handles recursion.
-def typeFieldCanReachWantedRec(
+// Monotonic per-(ADT, paramIdx) payload reachability analysis.
+// State space is bounded by O(sum_ADT arity(ADT)) (never 2^k parameter bitmasks),
+// with an explicit work budget (`relWork <= 32768`) that fails conservatively (`true`)
+// so exact coinductive BFS handles any cyclic, unknown HKT, or budget-exceeded cases.
+def fieldParamReachesRec(
     ctx: InferCtx,
     cinfo: ConceptSpecInfo,
     ft: Type,
-    boundParams: Map String Bool,
-    relParams: Map String Bool,
+    targetParam: String,
+    visiting: Map String Bool,
+    paramMemo: Map String Bool,
+    relWork: Cell Int
+): Bool =
+    if (@relWork > 32768) true
+    else if (!typeContainsVarName(ft, targetParam)) false
+    else {
+        relWork <- @relWork + 1;
+        match ft {
+            TyVar(v) -> v == targetParam,
+            TyFresh(slot) -> freshSlotName(slot) == targetParam,
+            TyArr(m, _, _) ->
+                fieldParamReachesRec(ctx, cinfo, m, targetParam, visiting, paramMemo, relWork),
+            TyTuple(es) ->
+                any(es, e -> fieldParamReachesRec(ctx, cinfo, e, targetParam, visiting, paramMemo, relWork)),
+            TyComp(_, _) -> {
+                let (headTy, fargs) = unrollTyComp(ft, Nil);
+                match headTy {
+                    TyCon(nm) -> match ctxGetAdt(ctx, nm) {
+                        Some(childInfo) ->
+                            if (listLen(fargs) != listLen(childInfo.typeParams)) true
+                            else if (!isAutoConceptTransparentToAdt(cinfo, childInfo)) false
+                            else {
+                                let cur = cell fargs;
+                                let idx = cell 0;
+                                let found = cell false;
+                                while (!(@found) && match @cur { Nil -> false, _ -> true }) {
+                                    match @cur {
+                                        Cons(fa, rest) -> {
+                                            let ci = @idx;
+                                            idx <- ci + 1;
+                                            cur <- rest;
+                                            if (fieldParamReachesRec(ctx, cinfo, fa, targetParam, visiting, paramMemo, relWork)
+                                                && adtParamReaches(ctx, cinfo, childInfo, ci, visiting, paramMemo, relWork)) {
+                                                found <- true
+                                            }
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                @found
+                            },
+                        None ->
+                            any(fargs, fa -> fieldParamReachesRec(ctx, cinfo, fa, targetParam, visiting, paramMemo, relWork)),
+                    },
+                    _ -> true,
+                }
+            },
+            _ -> false,
+        }
+    }
+
+def adtParamReaches(
+    ctx: InferCtx,
+    cinfo: ConceptSpecInfo,
+    ainfo: AdtInfo,
+    paramIdx: Int,
+    visiting: Map String Bool,
+    paramMemo: Map String Bool,
+    relWork: Cell Int
+): Bool =
+    if (@relWork > 32768) true
+    else match nthStrOpt(ainfo.typeParams, paramIdx) {
+        None -> false,
+        Some(targetParam) -> {
+            let key = ainfo.adtName + "#" + intToStr(paramIdx);
+            match mapGet(paramMemo, key) {
+                Some(cached) -> cached,
+                None ->
+                    if (mapContains(visiting, key)) true
+                    else {
+                        relWork <- @relWork + 1;
+                        mapInsert(visiting, key, true);
+                        let res = any(ainfo.variants, (vi: VariantInfo) ->
+                            any(vi.fieldTypes, ft ->
+                                fieldParamReachesRec(ctx, cinfo, ft, targetParam, visiting, paramMemo, relWork)
+                            )
+                        );
+                        let _ = mapRemove(visiting, key);
+                        if (@relWork <= 32768) mapInsert(paramMemo, key, res);
+                        res
+                    },
+            }
+        },
+    }
+
+def typeCanReachWantedLinear(
+    ctx: InferCtx,
+    cinfo: ConceptSpecInfo,
+    ty: Type,
     wantedAdj: Map String (List (Type, Span, List String)),
     checkedKeys: Map String Bool,
-    visiting: Map String Bool,
-    relMemo: Map String Bool
+    paramMemo: Map String Bool,
+    relWork: Cell Int
 ): Bool =
-    if (!fieldCanMentionUncheckedWanted(ft, boundParams, relParams, wantedAdj, checkedKeys)) false
-    else match ft {
+    if (@relWork > 32768) hasUncheckedWantedVar(ty, wantedAdj, checkedKeys)
+    else if (!hasUncheckedWantedVar(ty, wantedAdj, checkedKeys)) false
+    else match ty {
         TyVar(_) -> true,
         TyFresh(_) -> true,
         TyArr(m, _, _) ->
-            typeFieldCanReachWantedRec(ctx, cinfo, m, boundParams, relParams, wantedAdj, checkedKeys, visiting, relMemo),
+            typeCanReachWantedLinear(ctx, cinfo, m, wantedAdj, checkedKeys, paramMemo, relWork),
         TyTuple(es) ->
-            any(es, e -> typeFieldCanReachWantedRec(ctx, cinfo, e, boundParams, relParams, wantedAdj, checkedKeys, visiting, relMemo)),
+            any(es, e -> typeCanReachWantedLinear(ctx, cinfo, e, wantedAdj, checkedKeys, paramMemo, relWork)),
         TyComp(_, _) -> {
-            let (headTy, fargs) = unrollTyComp(ft, Nil);
+            let (headTy, fargs) = unrollTyComp(ty, Nil);
             match headTy {
                 TyCon(nm) -> match ctxGetAdt(ctx, nm) {
-                    Some(childInfo) ->
-                        if (listLen(fargs) != listLen(childInfo.typeParams)) true
-                        else if (!isAutoConceptTransparentToAdt(cinfo, childInfo)) false
-                        else {
-                            let childRel: Map String Bool = mapNew();
-                            forEachZip(childInfo.typeParams, fargs, (cp, fa) ->
-                                if (typeFieldCanReachWantedRec(ctx, cinfo, fa, boundParams, relParams, wantedAdj, checkedKeys, visiting, relMemo)) {
-                                    mapInsert(childRel, cp, true)
-                                }
-                            );
-                            adtRelCanReachWanted(ctx, cinfo, childInfo, childRel, wantedAdj, checkedKeys, visiting, relMemo)
-                        },
+                    Some(ainfo) ->
+                        if (listLen(fargs) != listLen(ainfo.typeParams)) true
+                        else if (!isAutoConceptTransparentToAdt(cinfo, ainfo)) false
+                        else adtHasRelevantFieldForArgs(ctx, cinfo, ainfo, fargs, wantedAdj, checkedKeys, paramMemo, relWork),
                     None ->
-                        any(fargs, fa -> typeFieldCanReachWantedRec(ctx, cinfo, fa, boundParams, relParams, wantedAdj, checkedKeys, visiting, relMemo)),
+                        any(fargs, fa -> typeCanReachWantedLinear(ctx, cinfo, fa, wantedAdj, checkedKeys, paramMemo, relWork)),
                 },
                 _ -> true,
             }
@@ -2105,36 +2217,93 @@ def typeFieldCanReachWantedRec(
         _ -> false,
     }
 
-def adtRelCanReachWanted(
+def adtHasRelevantFieldForArgs(
     ctx: InferCtx,
     cinfo: ConceptSpecInfo,
     ainfo: AdtInfo,
+    cargs: List Type,
+    wantedAdj: Map String (List (Type, Span, List String)),
+    checkedKeys: Map String Bool,
+    paramMemo: Map String Bool,
+    relWork: Cell Int
+): Bool =
+    if (adtHasConstFreeVar(ainfo, paramMemo)) true
+    else {
+        let cur = cell cargs;
+        let idx = cell 0;
+        let found = cell false;
+        while (!(@found) && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(arg, rest) -> {
+                    let ci = @idx;
+                    idx <- ci + 1;
+                    cur <- rest;
+                    if (typeCanReachWantedLinear(ctx, cinfo, arg, wantedAdj, checkedKeys, paramMemo, relWork)
+                        && adtParamReaches(ctx, cinfo, ainfo, ci, mapNew(), paramMemo, relWork)) {
+                        found <- true
+                    }
+                },
+                Nil -> (),
+            }
+        };
+        @found
+    }
+
+def fieldCanReachWantedLinear(
+    ctx: InferCtx,
+    cinfo: ConceptSpecInfo,
+    ft: Type,
+    boundParams: Map String Bool,
     relParams: Map String Bool,
     wantedAdj: Map String (List (Type, Span, List String)),
     checkedKeys: Map String Bool,
-    visiting: Map String Bool,
-    relMemo: Map String Bool
+    paramMemo: Map String Bool,
+    relWork: Cell Int
 ): Bool =
-    if (mapLen(relParams) == 0) false
-    else {
-        let key = adtRelStateKey(ainfo.adtName, ainfo.typeParams, relParams);
-        match mapGet(relMemo, key) {
-            Some(cached) -> cached,
-            None ->
-                if (mapContains(visiting, key)) true
-                else {
-                    mapInsert(visiting, key, true);
-                    let boundParams = buildParamSet(ainfo.typeParams);
-                    let res = any(ainfo.variants, (vi: VariantInfo) ->
-                        any(vi.fieldTypes, ft ->
-                            typeFieldCanReachWantedRec(ctx, cinfo, ft, boundParams, relParams, wantedAdj, checkedKeys, visiting, relMemo)
-                        )
-                    );
-                    let _ = mapRemove(visiting, key);
-                    mapInsert(relMemo, key, res);
-                    res
+    if (!fieldCanMentionUncheckedWanted(ft, boundParams, relParams, wantedAdj, checkedKeys)) false
+    else if (@relWork > 32768) true
+    else match ft {
+        TyVar(_) -> true,
+        TyFresh(_) -> true,
+        TyArr(m, _, _) ->
+            fieldCanReachWantedLinear(ctx, cinfo, m, boundParams, relParams, wantedAdj, checkedKeys, paramMemo, relWork),
+        TyTuple(es) ->
+            any(es, e -> fieldCanReachWantedLinear(ctx, cinfo, e, boundParams, relParams, wantedAdj, checkedKeys, paramMemo, relWork)),
+        TyComp(_, _) -> {
+            let (headTy, fargs) = unrollTyComp(ft, Nil);
+            match headTy {
+                TyCon(nm) -> match ctxGetAdt(ctx, nm) {
+                    Some(childInfo) ->
+                        if (listLen(fargs) != listLen(childInfo.typeParams)) true
+                        else if (!isAutoConceptTransparentToAdt(cinfo, childInfo)) false
+                        else if (adtHasConstFreeVar(childInfo, paramMemo)) true
+                        else {
+                            let cur = cell fargs;
+                            let idx = cell 0;
+                            let found = cell false;
+                            while (!(@found) && match @cur { Nil -> false, _ -> true }) {
+                                match @cur {
+                                    Cons(fa, rest) -> {
+                                        let ci = @idx;
+                                        idx <- ci + 1;
+                                        cur <- rest;
+                                        if (fieldCanReachWantedLinear(ctx, cinfo, fa, boundParams, relParams, wantedAdj, checkedKeys, paramMemo, relWork)
+                                            && adtParamReaches(ctx, cinfo, childInfo, ci, mapNew(), paramMemo, relWork)) {
+                                            found <- true
+                                        }
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            @found
+                        },
+                    None ->
+                        any(fargs, fa -> fieldCanReachWantedLinear(ctx, cinfo, fa, boundParams, relParams, wantedAdj, checkedKeys, paramMemo, relWork)),
                 },
-        }
+                _ -> true,
+            }
+        },
+        _ -> false,
     }
 
 def buildRelParamsMap(
@@ -2144,29 +2313,16 @@ def buildRelParamsMap(
     cargs: List Type,
     wantedAdj: Map String (List (Type, Span, List String)),
     checkedKeys: Map String Bool,
-    relMemo: Map String Bool
+    paramMemo: Map String Bool,
+    relWork: Cell Int
 ): Map String Bool = {
-    let emptyMap: Map String Bool = mapNew();
     let rel: Map String Bool = mapNew();
     forEachZip(typeParams, cargs, (p, a) ->
-        if (typeFieldCanReachWantedRec(ctx, cinfo, a, emptyMap, emptyMap, wantedAdj, checkedKeys, mapNew(), relMemo)) {
+        if (typeCanReachWantedLinear(ctx, cinfo, a, wantedAdj, checkedKeys, paramMemo, relWork)) {
             mapInsert(rel, p, true)
         }
     );
     rel
-}
-
-def adtHasRelevantFieldForArgs(
-    ctx: InferCtx,
-    cinfo: ConceptSpecInfo,
-    ainfo: AdtInfo,
-    cargs: List Type,
-    wantedAdj: Map String (List (Type, Span, List String)),
-    checkedKeys: Map String Bool,
-    relMemo: Map String Bool
-): Bool = {
-    let rel = buildRelParamsMap(ctx, cinfo, ainfo.typeParams, cargs, wantedAdj, checkedKeys, relMemo);
-    adtRelCanReachWanted(ctx, cinfo, ainfo, rel, wantedAdj, checkedKeys, mapNew(), relMemo)
 }
 
 def countUncheckedWantedVars(
@@ -2275,7 +2431,8 @@ data GivenBfsState {
     gbsResidual: ResidualBag,
     gbsCheckedKeys: Map String Bool,
     gbsVisited: Map String Bool,
-    gbsRelMemo: Map String Bool,
+    gbsParamMemo: Map String Bool,
+    gbsRelWork: Cell Int,
     gbsRemaining: Cell Int,
     gbsMaxTermSize: Int,
     gbsOverflowReason: Cell (Option String),
@@ -2307,15 +2464,15 @@ def gbsDischargeCapKey(st: GivenBfsState, ck: String): Void =
 
 // Phase 1 collector for a single BFS level: unwraps all direct capability containers
 // (`TyVar`/`TyFresh`, `TyArr`, `TyTuple`, transparent non-ADT `TyComp`) into `directCapsRev`
-// and collects deduplicated relevant ADT nodes into `levelAdtsRev` without expanding ADTs yet.
+// and queues candidate transparent saturated ADT nodes into `levelRawAdtsRev` without
+// running reachability or expanding ADTs until Phase 1 direct caps are discharged.
 def gbsCollectLevelItem(
     st: GivenBfsState,
     rawT: Type,
     unwrapDepth: Int,
     directCapSet: Map String Bool,
     directCapsRev: Cell (List String),
-    levelAdtSeen: Map String Bool,
-    levelAdtsRev: Cell (List BfsAdtItem)
+    levelRawAdtsRev: Cell (List Type)
 ): Void =
     if (unwrapDepth > 256) {
         gbsRecordOverflow(st, "direct type unwrapping exceeded depth limit (256)")
@@ -2341,11 +2498,11 @@ def gbsCollectLevelItem(
             },
             TyArr(m, _, _) ->
                 if (!anyPosConceptInstCanUnify(st.gbsCtx, st.gbsCinfo.csiConceptName, zt)) {
-                    gbsCollectLevelItem(st, m, unwrapDepth + 1, directCapSet, directCapsRev, levelAdtSeen, levelAdtsRev)
+                    gbsCollectLevelItem(st, m, unwrapDepth + 1, directCapSet, directCapsRev, levelRawAdtsRev)
                 },
             TyTuple(es) ->
                 if (!anyPosConceptInstCanUnify(st.gbsCtx, st.gbsCinfo.csiConceptName, zt)) {
-                    forEach(es, e -> gbsCollectLevelItem(st, e, unwrapDepth + 1, directCapSet, directCapsRev, levelAdtSeen, levelAdtsRev))
+                    forEach(es, e -> gbsCollectLevelItem(st, e, unwrapDepth + 1, directCapSet, directCapsRev, levelRawAdtsRev))
                 },
             TyComp(_, _) ->
                 if (!anyPosConceptInstCanUnify(st.gbsCtx, st.gbsCinfo.csiConceptName, zt)) {
@@ -2354,20 +2511,10 @@ def gbsCollectLevelItem(
                         TyCon(nm) -> match ctxGetAdt(st.gbsCtx, nm) {
                             Some(ainfo) ->
                                 if (isAutoConceptTransparentToAdt(st.gbsCinfo, ainfo)
-                                    && listLen(cargs) == listLen(ainfo.typeParams)
-                                    && adtHasRelevantFieldForArgs(st.gbsCtx, st.gbsCinfo, ainfo, cargs, st.gbsWantedAdj, st.gbsCheckedKeys, st.gbsRelMemo)) {
-                                    let sz = cell 0;
-                                    if (!countTypeNodesBounded(zt, st.gbsMaxTermSize, sz)) {
-                                        gbsRecordOverflow(st, "single type exceeded node limit (" + intToStr(st.gbsMaxTermSize) + " nodes)")
-                                    } else {
-                                        let k = typeIdentityKey(zt);
-                                        if (!mapContains(st.gbsVisited, k) && !mapContains(levelAdtSeen, k)) {
-                                            mapInsert(levelAdtSeen, k, true);
-                                            levelAdtsRev <- Cons(BfsAdtItem { baiType: zt, baiKey: k, baiSize: @sz }, @levelAdtsRev)
-                                        }
-                                    }
+                                    && listLen(cargs) == listLen(ainfo.typeParams)) {
+                                    levelRawAdtsRev <- Cons(zt, @levelRawAdtsRev)
                                 },
-                            None -> forEach(cargs, a -> gbsCollectLevelItem(st, a, unwrapDepth + 1, directCapSet, directCapsRev, levelAdtSeen, levelAdtsRev)),
+                            None -> forEach(cargs, a -> gbsCollectLevelItem(st, a, unwrapDepth + 1, directCapSet, directCapsRev, levelRawAdtsRev)),
                         },
                         _ -> (),
                     }
@@ -2407,7 +2554,8 @@ def checkGivenAutoExactBfs(
                 gbsResidual: residual,
                 gbsCheckedKeys: checkedKeys,
                 gbsVisited: mapNew(),
-                gbsRelMemo: mapNew(),
+                gbsParamMemo: mapNew(),
+                gbsRelWork: cell 0,
                 gbsRemaining: remaining,
                 gbsMaxTermSize: maxTermSize,
                 gbsOverflowReason: cell None,
@@ -2421,13 +2569,12 @@ def checkGivenAutoExactBfs(
                 && match @st.gbsErrRes { None -> true, Some(_) -> false }
                 && match @curLevel { Nil -> false, _ -> true }) {
                 // Phase 1: unwrap all direct obligations at the current level and discharge them
-                // in canonical order before expanding any ADT at this level.
+                // in canonical order before running reachability or expanding any ADT at this level.
                 let directCapSet: Map String Bool = mapNew();
                 let directCapsRev: Cell (List String) = cell Nil;
-                let levelAdtSeen: Map String Bool = mapNew();
-                let levelAdtsRev: Cell (List BfsAdtItem) = cell Nil;
+                let levelRawAdtsRev: Cell (List Type) = cell Nil;
                 forEach(@curLevel, t ->
-                    gbsCollectLevelItem(st, t, 0, directCapSet, directCapsRev, levelAdtSeen, levelAdtsRev)
+                    gbsCollectLevelItem(st, t, 0, directCapSet, directCapsRev, levelRawAdtsRev)
                 );
                 let sortedCaps = mergeSortList(@directCapsRev, (a, b) -> a < b);
                 forEach(sortedCaps, ck ->
@@ -2438,22 +2585,32 @@ def checkGivenAutoExactBfs(
                 if (@st.gbsRemaining <= 0 || match @st.gbsErrRes { Some(_) -> true, None -> false } || @budgetExhausted) {
                     break
                 };
-                // Phase 2: filter surviving ADTs, mark visited, sort canonically by (size, key)
-                // for strict field/variant-order invariance, and expand to form the next level.
+                // Phase 2: filter surviving ADTs via linear per-(ADT, paramIdx) reachability,
+                // deduplicate, mark visited, sort canonically by (size, key), and expand.
+                let levelAdtSeen: Map String Bool = mapNew();
                 let survivingRev: Cell (List BfsAdtItem) = cell Nil;
-                forEach(@levelAdtsRev, (item: BfsAdtItem) ->
-                    if (hasUncheckedWantedVar(item.baiType, wantedAdj, checkedKeys)) {
-                        let (ch, cargs) = unrollTyComp(item.baiType, Nil);
+                forEach(@levelRawAdtsRev, zt ->
+                    if (hasUncheckedWantedVar(zt, wantedAdj, checkedKeys)) {
+                        let (ch, cargs) = unrollTyComp(zt, Nil);
                         let stillRel = match ch {
                             TyCon(nm) -> match ctxGetAdt(ctx, nm) {
-                                Some(ainfo) -> adtHasRelevantFieldForArgs(ctx, cinfo, ainfo, cargs, wantedAdj, checkedKeys, st.gbsRelMemo),
+                                Some(ainfo) -> adtHasRelevantFieldForArgs(ctx, cinfo, ainfo, cargs, wantedAdj, checkedKeys, st.gbsParamMemo, st.gbsRelWork),
                                 None -> false,
                             },
                             _ -> false,
                         };
                         if (stillRel) {
-                            mapInsert(st.gbsVisited, item.baiKey, true);
-                            survivingRev <- Cons(item, @survivingRev)
+                            let sz = cell 0;
+                            if (!countTypeNodesBounded(zt, maxTermSize, sz)) {
+                                gbsRecordOverflow(st, "single type exceeded node limit (" + intToStr(maxTermSize) + " nodes)")
+                            } else {
+                                let k = typeIdentityKey(zt);
+                                if (!mapContains(st.gbsVisited, k) && !mapContains(levelAdtSeen, k)) {
+                                    mapInsert(levelAdtSeen, k, true);
+                                    mapInsert(st.gbsVisited, k, true);
+                                    survivingRev <- Cons(BfsAdtItem { baiType: zt, baiKey: k, baiSize: @sz }, @survivingRev)
+                                }
+                            }
                         }
                     }
                 );
@@ -2479,10 +2636,10 @@ def checkGivenAutoExactBfs(
                                     Some(ainfo) if (isAutoConceptTransparentToAdt(cinfo, ainfo) && listLen(cargs) == listLen(ainfo.typeParams)) -> {
                                         let sub = buildPairMap(ainfo.typeParams, cargs);
                                         let boundParams = buildParamSet(ainfo.typeParams);
-                                        let relParams = buildRelParamsMap(ctx, cinfo, ainfo.typeParams, cargs, wantedAdj, checkedKeys, st.gbsRelMemo);
+                                        let relParams = buildRelParamsMap(ctx, cinfo, ainfo.typeParams, cargs, wantedAdj, checkedKeys, st.gbsParamMemo, st.gbsRelWork);
                                         forEach(ainfo.variants, (vi: VariantInfo) ->
                                             forEach(vi.fieldTypes, ft ->
-                                                if (typeFieldCanReachWantedRec(ctx, cinfo, ft, boundParams, relParams, wantedAdj, checkedKeys, mapNew(), st.gbsRelMemo)) {
+                                                if (fieldCanReachWantedLinear(ctx, cinfo, ft, boundParams, relParams, wantedAdj, checkedKeys, st.gbsParamMemo, st.gbsRelWork)) {
                                                     let budget = cell maxTermSize;
                                                     match applyExplicitSubstBounded(ft, sub, budget) {
                                                         Some(subFt0) -> {

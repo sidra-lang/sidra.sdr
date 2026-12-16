@@ -2452,4 +2452,174 @@ if r.returncode != 0 or dt > 0.5:
 PY
 PASS=$((PASS + 1))
 
-echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4/R5/R6 regressions)"
+# ---------------------------------------------------------------------------
+# 13. Astra Round 7 regressions: per-(ADT, paramIdx) linear reachability
+#     (no 2^k parameter-bitmask blowup on recursive distinct-edge D or
+#     non-recursive distinct-edge DAG W0..Wn; field-order, param-closure,
+#     Cell negative, and single-reachable-leaf parity)
+# ---------------------------------------------------------------------------
+python3 - "$TMP_DIR" << 'PY'
+import sys
+from pathlib import Path
+d = Path(sys.argv[1])
+
+def make_rec_d(n: int, distinct_edges: bool, leaf: str = "") -> str:
+    v = [f"p{i}" for i in range(2 * n)]
+    right = v[1:] + ["Int"]
+    left = right.copy()
+    if distinct_edges:
+        left[n - 1] = "Int"
+    leaf_part = f", {leaf}" if leaf else ""
+    return f"data D {' '.join(v)} {{ End{leaf_part}, L(D {' '.join(left)}), R(D {' '.join(right)}) }}\n"
+
+# 13.1 18-layer recursive distinct-edge vs same-edge D (both field orders, pure/param/cell)
+for kind, distinct in (("diff", True), ("same", False)):
+    d_def = make_rec_d(18, distinct)
+    d_args = " ".join(["Int"] * 18 + ["a"] * 18)
+    for j, fs in enumerate((f"hit: a, noise: D {d_args}", f"noise: D {d_args}, hit: a")):
+        (d / f"r7_rec18_{kind}_ok_{j}.sdr").write_text(
+            d_def
+            + f"data Outer a {{ {fs} }}\n"
+            + "pub def (Send (Outer (() ->[c] Int))) => ok(w: Outer (() ->[c] Int)): () ->[c] Int = { let k = 1; () -> k }\n"
+            + "def main(): Void = ()\n"
+        )
+        (d / f"r7_rec18_{kind}_param_ok_{j}.sdr").write_text(
+            d_def
+            + f"data Outer a {{ {fs} }}\n"
+            + "pub def (Send (Outer (() ->[c] Int)), Send d) => ok(w: Outer (() ->[c] Int), g: () ->[d] Int): () ->[c] Int = () -> g()\n"
+            + "def main(): Void = ()\n"
+        )
+        (d / f"r7_rec18_{kind}_param_bad_{j}.sdr").write_text(
+            d_def
+            + f"data Outer a {{ {fs} }}\n"
+            + "pub def (Send (Outer (() ->[c] Int))) => bad(w: Outer (() ->[c] Int), g: () ->[d] Int): () ->[c] Int = () -> g()\n"
+            + "def main(): Void = ()\n"
+        )
+        (d / f"r7_rec18_{kind}_cell_bad_{j}.sdr").write_text(
+            d_def
+            + f"data Outer a {{ {fs} }}\n"
+            + "pub def (Send (Outer (() ->[c] Int))) => bad(w: Outer (() ->[c] Int)): () ->[c] Int = { let k = cell 1; () -> @k }\n"
+            + "def main(): Void = ()\n"
+        )
+
+# 13.2 18-layer recursive distinct-edge D with NO `hit` (all params dropped in <=36 steps -> valid!)
+d18_only = make_rec_d(18, True)
+d18_args = " ".join(["Int"] * 18 + ["a"] * 18)
+(d / "r7_rec18_nohit_ok.sdr").write_text(
+    d18_only
+    + f"data Outer a {{ noise: D {d18_args} }}\n"
+    + "pub def (Send (Outer (() ->[c] Int))) => ok(w: Outer (() ->[c] Int)): () ->[c] Int = { let k = cell 1; () -> @k }\n"
+    + "def main(): Void = ()\n"
+)
+d6_only = make_rec_d(6, True)
+d6_only_args = " ".join(["Int"] * 6 + ["a"] * 6)
+(d / "r7_rec6_nohit_ok.sdr").write_text(
+    d6_only
+    + f"data Outer a {{ noise: D {d6_only_args} }}\n"
+    + "pub def (Send (Outer (() ->[c] Int))) => ok(w: Outer (() ->[c] Int)): () ->[c] Int = { let k = cell 1; () -> @k }\n"
+    + "def main(): Void = { let _ = ok(Outer { noise: End }); () }\n"
+)
+
+# 13.3 Single reachable leaf on recursive D (n=6 without hit, and n=18 with hit in both orders)
+d6_leaf = make_rec_d(6, True, "Hit(p0)")
+d6_args = " ".join(["Int"] * 6 + ["a"] * 6)
+(d / "r7_rec6_single_leaf_bad.sdr").write_text(
+    d6_leaf
+    + f"data Outer a {{ noise: D {d6_args} }}\n"
+    + "pub def (Send (Outer (() ->[c] Int))) => bad(w: Outer (() ->[c] Int)): () ->[c] Int = { let k = cell 1; () -> @k }\n"
+    + "def main(): Void = ()\n"
+)
+d18_leaf = make_rec_d(18, True, "Hit(p0)")
+for j, fs in enumerate((f"hit: a, noise: D {d18_args}", f"noise: D {d18_args}, hit: a")):
+    (d / f"r7_rec18_leaf_cell_bad_{j}.sdr").write_text(
+        d18_leaf
+        + f"data Outer a {{ {fs} }}\n"
+        + "pub def (Send (Outer (() ->[c] Int))) => bad(w: Outer (() ->[c] Int)): () ->[c] Int = { let k = cell 1; () -> @k }\n"
+        + "def main(): Void = ()\n"
+    )
+
+# 13.4 18-layer non-recursive distinct-edge vs same-edge DAG W0..W18 (no payload -> valid, <0.2s!)
+def make_dag_w(n: int, distinct_edges: bool, leaf: str = "Tag") -> str:
+    ps = [f"p{i}" for i in range(n)]
+    lines = [f"data W0 {' '.join(ps)} {{ {leaf} }}"]
+    for i in range(1, n + 1):
+        alt = ps.copy()
+        if distinct_edges:
+            alt[i - 1] = "Int"
+        lines.append(f"data W{i} {' '.join(ps)} {{ l: W{i-1} {' '.join(ps)}, r: W{i-1} {' '.join(alt)} }}")
+    return "\n".join(lines) + "\n"
+
+for kind, distinct in (("diff", True), ("same", False)):
+    w_def = make_dag_w(18, distinct)
+    w_args = " ".join(["a"] * 18)
+    (d / f"r7_dag18_{kind}_ok.sdr").write_text(
+        w_def
+        + f"data Outer a {{ w: W18 {w_args} }}\n"
+        + "pub def (Send (Outer (() ->[c] Int))) => ok(x: Outer (() ->[c] Int)): () ->[c] Int = { let k = cell 1; () -> @k }\n"
+        + "def main(): Void = ()\n"
+    )
+
+# Single reachable leaf on non-recursive distinct-edge DAG W0..W6 (Leaf(p0) -> rejects Cell Int)
+w6_leaf = make_dag_w(6, True, "Leaf(p0)")
+w6_args = " ".join(["a"] * 6)
+(d / "r7_dag6_single_leaf_bad.sdr").write_text(
+    w6_leaf
+    + f"data Outer a {{ w: W6 {w6_args} }}\n"
+    + "pub def (Send (Outer (() ->[c] Int))) => bad(x: Outer (() ->[c] Int)): () ->[c] Int = { let k = cell 1; () -> @k }\n"
+    + "def main(): Void = ()\n"
+)
+PY
+
+# Timing + semantic verification for Round 7 cases at both SIDRA_JOBS=1 and SIDRA_JOBS=4
+python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
+import os, subprocess, sys, time
+from pathlib import Path
+bin_path, d = sys.argv[1], Path(sys.argv[2])
+cases = [
+    ("r7_rec18_diff_ok_0", 0, "", 0.5),
+    ("r7_rec18_diff_ok_1", 0, "", 0.5),
+    ("r7_rec18_same_ok_0", 0, "", 0.5),
+    ("r7_rec18_same_ok_1", 0, "", 0.5),
+    ("r7_rec18_diff_param_ok_0", 0, "", 0.5),
+    ("r7_rec18_diff_param_ok_1", 0, "", 0.5),
+    ("r7_rec18_same_param_ok_0", 0, "", 0.5),
+    ("r7_rec18_same_param_ok_1", 0, "", 0.5),
+    ("r7_rec18_diff_param_bad_0", 1, "Unsatisfied constraint 'Send'", 0.5),
+    ("r7_rec18_diff_param_bad_1", 1, "Unsatisfied constraint 'Send'", 0.5),
+    ("r7_rec18_same_param_bad_0", 1, "Unsatisfied constraint 'Send'", 0.5),
+    ("r7_rec18_same_param_bad_1", 1, "Unsatisfied constraint 'Send'", 0.5),
+    ("r7_rec18_diff_cell_bad_0", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 0.5),
+    ("r7_rec18_diff_cell_bad_1", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 0.5),
+    ("r7_rec18_same_cell_bad_0", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 0.5),
+    ("r7_rec18_same_cell_bad_1", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 0.5),
+    ("r7_rec18_nohit_ok", 0, "", 0.5),
+    ("r7_rec6_single_leaf_bad", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 0.5),
+    ("r7_rec18_leaf_cell_bad_0", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 0.5),
+    ("r7_rec18_leaf_cell_bad_1", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 0.5),
+    ("r7_dag18_diff_ok", 0, "", 0.5),
+    ("r7_dag18_same_ok", 0, "", 0.5),
+    ("r7_dag6_single_leaf_bad", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 0.5),
+]
+for jobs in ("1", "4"):
+    env = dict(os.environ)
+    env["SIDRA_JOBS"] = jobs
+    for name, want_rc, msg, max_s in cases:
+        f = d / f"{name}.sdr"
+        t0 = time.perf_counter()
+        r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(f)],
+                           capture_output=True, text=True, env=env, timeout=5)
+        dt = time.perf_counter() - t0
+        out = r.stdout + r.stderr
+        if (r.returncode == 0) != (want_rc == 0) or (msg and msg not in out):
+            print(f"FAIL [{name} jobs={jobs}]: rc={r.returncode} want_rc={want_rc} msg='{msg}'\n{out}", file=sys.stderr)
+            sys.exit(1)
+        if dt > max_s:
+            print(f"FAIL [{name} jobs={jobs} perf]: took {dt:.3f}s > {max_s}s", file=sys.stderr)
+            sys.exit(1)
+PY
+PASS=$((PASS + 1))
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r7_rec6_nohit_ok$EXE_EXT" "$TMP_DIR/r7_rec6_nohit_ok.sdr"
+"$TMP_DIR/r7_rec6_nohit_ok$EXE_EXT"
+PASS=$((PASS + 1))
+
+echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4/R5/R6/R7 regressions)"
