@@ -15382,7 +15382,7 @@ concept Base a {
     baseVal: a -> Int
 }
 
-concept Sub a : Base a {
+concept SubC a : Base a {
     def subVal(x: a): Int
 }
 
@@ -15390,7 +15390,7 @@ pub instance Base Box {
     def baseVal(b) = match b { Box(n) -> n }
 }
 
-instance Sub Box {
+instance SubC Box {
     def subVal(b) = baseVal(b) + 1
 }
 
@@ -15412,7 +15412,7 @@ EOF
 T66_DEP_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t66_dep_syntax.sdr" 2>&1)"
 for want_msg in \
     "'pub instance' is deprecated" \
-    "suffix superclass clause on 'concept Sub' is deprecated" \
+    "suffix superclass clause on 'concept SubC' is deprecated" \
     "field-style concept method 'baseVal: ...' is deprecated" \
     "postfix ': C =>' constraint on 'def' is deprecated" \
     "separate forward type declaration for 'fwdFn' is deprecated" \
@@ -20104,8 +20104,8 @@ if "$SIDRA_BIN" check "$TMP_DIR/t79_bad_partab_core.sdr" >/dev/null 2>&1; then
     echo "FAIL [p0_check_partab_core_nonsend]: sidra check must reject parTabulate accessing non-Send global via concept method" >&2
     exit 1
 fi
-if ! printf '%s\n' "$T79_CORE_CONC_ERR" | grep -q "Concurrent closure accesses non-Send global"; then
-    echo "FAIL [p0_check_partab_core_diag]: expected Core concurrency diagnostic, got: $T79_CORE_CONC_ERR" >&2
+if ! printf '%s\n' "$T79_CORE_CONC_ERR" | grep -q "No instance of 'Send'"; then
+    echo "FAIL [p0_check_partab_core_diag]: expected non-Send diagnostic, got: $T79_CORE_CONC_ERR" >&2
     exit 1
 fi
 
@@ -22483,15 +22483,16 @@ if [ "$T86_SND_WARM_RC" -eq 0 ] || [ "$T86_SND_WARM" != "$T86_SND_COLD" ]; then
     exit 1
 fi
 
-# 86q. R6 Blocker regression: entry-module taintedTopSet change (`def n: Int = 0` -> `{ let tmp = cell 0; @tmp }`) invalidates bpkg
+# 86q. Entry-module negative auto-concept instance invalidates cached bpkg (warm == cold parity)
 mkdir -p "$T86_ROOT/tnt_pkg/src" "$T86_ROOT/tnt_app/src" "$T86_ROOT/tnt_home"
 cat > "$T86_ROOT/tnt_pkg/sidra.toml" << 'EOF'
 name = "tntpkg"
 version = "0.1.0"
 EOF
 cat > "$T86_ROOT/tnt_pkg/src/lib.sdr" << 'EOF'
-pub def (Send a) => label: a -> Int = _ -> 1
-pub def run(n: Int): Int = label(() -> n)
+pub auto concept SafeVal a {}
+pub def (SafeVal a) => label: a -> Int = _ -> 1
+pub def (SafeVal a) => run(v: a): Int = label(() -> v)
 EOF
 cat > "$T86_ROOT/tnt_app/sidra.toml" << 'EOF'
 name = "tnt_app"
@@ -22502,16 +22503,17 @@ entry = "src/main.sdr"
 tntpkg = { path = "../tnt_pkg" }
 EOF
 cat > "$T86_ROOT/tnt_app/src/main.sdr" << 'EOF'
-use tntpkg.lib.run
-def n: Int = 0
-def main(): Void = if (run(n) == 1) printLn("ok") else printLn("no")
+use tntpkg.lib.{SafeVal, run}
+data Token { val: Int }
+def main(): Void = if (run(Token { val: 0 }) == 1) printLn("ok") else printLn("no")
 EOF
 (cd "$T86_ROOT/tnt_app" && SIDRA_HOME="$T86_ROOT/tnt_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/tnt_bin")
 assert_eq "p33_pkg_taint_init" "ok" "$("$T86_ROOT/tnt_bin")"
 cat > "$T86_ROOT/tnt_app/src/main.sdr" << 'EOF'
-use tntpkg.lib.run
-def n: Int = { let tmp = cell 0; @tmp }
-def main(): Void = if (run(n) == 1) printLn("ok") else printLn("no")
+use tntpkg.lib.{SafeVal, run}
+data Token { val: Int }
+instance !SafeVal Token
+def main(): Void = if (run(Token { val: 0 }) == 1) printLn("ok") else printLn("no")
 EOF
 set +e
 T86_TNT_WARM="$(cd "$T86_ROOT/tnt_app" && SIDRA_HOME="$T86_ROOT/tnt_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/tnt_bin" 2>&1)"
@@ -22520,7 +22522,7 @@ T86_TNT_COLD="$(cd "$T86_ROOT/tnt_app" && SIDRA_HOME="$T86_ROOT/tnt_home" "$ABS_
 T86_TNT_COLD_RC=$?
 set -e
 if [ "$T86_TNT_WARM_RC" -eq 0 ] || [ "$T86_TNT_WARM" != "$T86_TNT_COLD" ]; then
-    echo "FAIL [p33_pkg_taint_invalidation]: expected non-Send error matching cold build! warm_rc=$T86_TNT_WARM_RC cold_rc=$T86_TNT_COLD_RC" >&2
+    echo "FAIL [p33_pkg_taint_invalidation]: expected SafeVal negative-instance error matching cold build! warm_rc=$T86_TNT_WARM_RC cold_rc=$T86_TNT_COLD_RC" >&2
     echo "WARM: $T86_TNT_WARM" >&2
     echo "COLD: $T86_TNT_COLD" >&2
     exit 1
@@ -24436,7 +24438,7 @@ if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r17_single_send_bad.sdr" >/dev/n
     echo "FAIL [p43_r17_single_send_bad]: expected Send vs Local closure conflict to be rejected" >&2
     exit 1
 fi
-if ! printf '%s\n' "$T89_R17_SERR" | grep -q "cannot pass non-Send closure"; then
+if ! printf '%s\n' "$T89_R17_SERR" | grep -q "No instance of 'Send'"; then
     echo "FAIL [p43_r17_single_send_bad_diag]: expected non-Send error, got: $T89_R17_SERR" >&2
     exit 1
 fi
@@ -24477,8 +24479,8 @@ if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_r17_repeated_mode_bad.sdr" >/dev
     echo "FAIL [p43_r17_repeated_mode_bad]: expected repeated mode var ($Shared vs $Local) conflict to be rejected" >&2
     exit 1
 fi
-if ! printf '%s\n' "$T89_R17_RERR" | grep -q "cannot pass non-Send closure"; then
-    echo "FAIL [p43_r17_repeated_mode_bad_diag]: expected non-Send error, got: $T89_R17_RERR" >&2
+if ! printf '%s\n' "$T89_R17_RERR" | grep -qE "No instance of 'Send'|Cannot unify rigid type parameter"; then
+    echo "FAIL [p43_r17_repeated_mode_bad_diag]: expected non-Send or rigid-mode error, got: $T89_R17_RERR" >&2
     exit 1
 fi
 
@@ -28206,42 +28208,53 @@ T91LW_J1_COLD="$(cd "$T91L_PROJ" && SIDRA_HOME="$T91_DIR/r4_extern_warm_home" SI
 assert_eq "t91l_extern_warm_j4_vs_cold_j1" "$T91LW_J1_COLD" "$T91LW_J4"
 assert_eq "t91l_extern_warm_hit_j1_vs_cold_j1" "$T91LW_J1_COLD" "$T91LW_J1_WARM"
 
-# 91m. Astra R4 LSP publishDiagnostics parity: discarded speculative kind error must NOT clobber dsLastDiag
+# 91m. Astra R4 LSP publishDiagnostics parity: ill-kinded param annotation (`f f`) reports deterministic
+#      `Infinite kind` identically across j=1 and j=4, and well-kinded HKT param (`f Int`) lets Core
+#      `cFnPtrTyped` diagnostic surface cleanly with zero stale kind diagnostics.
+cat > "$T91_DIR/r4_lsp_kind.sdr" << 'EOF'
+def badKind(x: f f): Int = 1
+def main(): Void = ()
+EOF
 cat > "$T91_DIR/r4_lsp_core.sdr" << 'EOF'
 use std.str.intToStr
-def harmless(x: f f): Int = 1
+def harmless(x: f Int): Int = 1
 def main(): Void = { let local = (v: Int) -> v + 1; let _ = cFnPtrTyped(local); printLn(intToStr(1)) }
 EOF
-T91M_OUT="$(python3 - "$ABS_SIDRA_91" "$T91_DIR/r4_lsp_core.sdr" "$(pwd)/tests" << 'PYEOF'
+T91M_OUT="$(python3 - "$ABS_SIDRA_91" "$T91_DIR/r4_lsp_kind.sdr" "$T91_DIR/r4_lsp_core.sdr" "$(pwd)/tests" << 'PYEOF'
 import json, os, sys, tempfile
 from pathlib import Path
-sidra_bin, src_path, tests_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+sidra_bin, kind_path, core_path, tests_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 sys.path.insert(0, tests_dir)
 from test_lsp import LspClient
-source = Path(src_path).read_text()
-diags_by_j = {}
-with tempfile.TemporaryDirectory() as td:
-    p = Path(td) / "probe.sdr"
-    p.write_text(source)
-    uri = p.as_uri()
-    for j in ("1", "4"):
-        os.environ["SIDRA_JOBS"] = j
-        client = LspClient(sidra_bin, td)
-        try:
-            client.request("initialize", {"processId": None, "rootUri": Path(td).as_uri(), "capabilities": {}})
-            client.notify("initialized", {})
-            client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": source}})
-            note = client.wait_notification("textDocument/publishDiagnostics")
-            diags_by_j[j] = note["params"]["diagnostics"]
-            client.request("shutdown")
-            client.notify("exit")
-        finally:
-            if client.proc.poll() is None:
-                client.proc.terminate()
-            client.proc.wait(timeout=5)
-assert diags_by_j["1"] == diags_by_j["4"], f"LSP diagnostics mismatch: j1={diags_by_j['1']} vs j4={diags_by_j['4']}"
-assert any("cFnPtrTyped" in d.get("message", "") for d in diags_by_j["4"]), f"expected cFnPtrTyped diag, got {diags_by_j['4']}"
-assert not any("Infinite kind" in d.get("message", "") for d in diags_by_j["4"]), f"stale speculative kind diag leaked: {diags_by_j['4']}"
+def run_pair(src_path):
+    source = Path(src_path).read_text()
+    diags_by_j = {}
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "probe.sdr"
+        p.write_text(source)
+        uri = p.as_uri()
+        for j in ("1", "4"):
+            os.environ["SIDRA_JOBS"] = j
+            client = LspClient(sidra_bin, td)
+            try:
+                client.request("initialize", {"processId": None, "rootUri": Path(td).as_uri(), "capabilities": {}})
+                client.notify("initialized", {})
+                client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": source}})
+                note = client.wait_notification("textDocument/publishDiagnostics")
+                diags_by_j[j] = note["params"]["diagnostics"]
+                client.request("shutdown")
+                client.notify("exit")
+            finally:
+                if client.proc.poll() is None:
+                    client.proc.terminate()
+                client.proc.wait(timeout=5)
+    assert diags_by_j["1"] == diags_by_j["4"], f"LSP diagnostics mismatch: j1={diags_by_j['1']} vs j4={diags_by_j['4']}"
+    return diags_by_j["4"]
+kind_diags = run_pair(kind_path)
+assert any("Infinite kind" in d.get("message", "") for d in kind_diags), f"expected Infinite kind diag, got {kind_diags}"
+core_diags = run_pair(core_path)
+assert any("cFnPtrTyped" in d.get("message", "") for d in core_diags), f"expected cFnPtrTyped diag, got {core_diags}"
+assert not any("Infinite kind" in d.get("message", "") for d in core_diags), f"stale speculative kind diag leaked: {core_diags}"
 print("LSP_DIAG_PARITY_OK")
 PYEOF
 )"
@@ -33530,7 +33543,7 @@ assert_eq "p73_conc_global_nonsend_parity" "$T101_CONC_GLB_C" "$T101_CONC_GLB_W"
 T101_CONC_CLS_W="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check 2>&1 || true)"
 T101_CONC_CLS_C="$(cd "$T101_ROOT/p2" && SIDRA_HOME="$T101_ROOT/home" SIDRA_CACHE_DIR="$T101_ROOT/cache" "$ABS_SIDRA_101" check --no-cache 2>&1 || true)"
 assert_eq "p73_conc_concept_global_nonsend_parity" "$T101_CONC_CLS_C" "$T101_CONC_CLS_W"
-if ! printf '%s\n' "$T101_CONC_CLS_W" | grep -q "Concurrent closure accesses non-Send global"; then
+if ! printf '%s\n' "$T101_CONC_CLS_W" | grep -q "No instance of 'Send'"; then
     echo "FAIL [p73_conc_global_diag]: expected non-Send global error, got: $T101_CONC_CLS_W" >&2
     exit 1
 fi
@@ -33752,7 +33765,7 @@ assert_parity(p, "reverse_twice_safe")
 before_bad = snap_hashes(p)
 write_mod(p, "worker", worker_bad)
 r_bad = assert_parity(p, "reverse_twice_bad")
-assert r_bad.returncode != 0 and "Concurrent closure accesses non-Send global" in r_bad.stderr
+assert r_bad.returncode != 0 and "No instance of 'Send'" in r_bad.stderr
 r_rep = assert_parity(p, "reverse_twice_repeated")
 assert r_rep.returncode != 0 and snap_hashes(p) == before_bad
 
@@ -33766,7 +33779,7 @@ pg = make_proj("reverse_generic", {
 assert check_run(pg).returncode == 0
 write_mod(pg, "worker", worker_bad.replace("(i: Int)", "(tag: a, i: Int)"))
 rg = assert_parity(pg, "reverse_generic_bad")
-assert rg.returncode != 0 and "Concurrent closure accesses non-Send global" in rg.stderr
+assert rg.returncode != 0 and "No instance of 'Send'" in rg.stderr
 
 # (3) first_conc_transition: introducing first concSink must populate ConcCheckSummary
 pf = make_proj("first_conc_transition", {
@@ -33782,7 +33795,7 @@ rf1 = assert_parity(pf, "first_conc_add_sink")
 assert rf1.returncode == 0
 write_mod(pf, "worker", worker_bad)
 rf2 = assert_parity(pf, "first_conc_subsequent_bad")
-assert rf2.returncode != 0 and "Concurrent closure accesses non-Send global" in rf2.stderr
+assert rf2.returncode != 0 and "No instance of 'Send'" in rf2.stderr
 
 # (4) purity_bfs: BFS cascade on `side` must NOT relax purity checks on untouched-interface `candidate`
 pp = make_proj("purity_bfs", {
@@ -33921,7 +33934,7 @@ ru_ok = assert_parity(pu, "unmono_tm_make_cls_safe")
 assert ru_ok.returncode == 0
 write_mod(pu, "worker", worker_cls.replace("i + j", "i + j + readS(j)"))
 ru_bad = assert_parity(pu, "unmono_tm_make_cls_bad")
-assert ru_bad.returncode != 0 and "Concurrent closure accesses non-Send global" in ru_bad.stderr
+assert ru_bad.returncode != 0 and "No instance of 'Send'" in ru_bad.stderr
 assert_parity(pu, "unmono_tm_make_cls_bad_json", "--json")
 
 # (11) cache_umask_tighten: overwriting an existing 0644 cache index under umask 077 must tighten it to 0600
@@ -36714,5 +36727,10 @@ t129_check_neg "in_contract" "not allowed inside contract" 'def f(x: Int): Int
 def main(): Void = { let _ = f(1); () }'
 echo "PASS [lexical_defer]: 5-backend LIFO/scope/?/loop/closure parity, ScopedPin no-leak, script mode, fmt idempotency & negative diagnostics verified"
 PASS=$((PASS + 1))
+
+# 130. User-level `auto concept` & `Cap(c, T)` Step 1
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step1.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

@@ -2035,6 +2035,167 @@ def main() -> int:
             f"expected hover with `(KnownLabel l)` and no `$builtin.` leak, got: {hov_kl}"
         )
 
+        # (aa2) LSP hover on arrow capability constraints (`->[Pod]`, `->[Send, NoScoped]`, `(Pod c) => ... ->[c]`)
+        #       must preserve capability annotations on both declarations and call sites (PR #229 P2-1).
+        aa2_dir = root / "arrow_cap_hover_lsp"
+        aa2_dir.mkdir(parents=True)
+        aa2_path = aa2_dir / "main.sdr"
+        aa2_src = (
+            "pub auto concept Pod a {}\n"
+            "pub def run(f: Int ->[Pod] Int): Int = f(1)\n"
+            "pub def runBoth(f: Int ->[Send, NoScoped] Int): Int = f(1)\n"
+            "pub def (Pod c) => runPoly(f: Int ->[c] Int): Int = f(1)\n"
+            "def main(): Void = { let _ = run(x -> x); let _ = runBoth(x -> x); let _ = runPoly(x -> x); () }\n"
+        )
+        aa2_path.write_text(aa2_src, encoding="utf-8")
+        aa2_uri = path_to_uri(aa2_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": aa2_uri, "languageId": "sidra", "version": 1, "text": aa2_src}})
+        assert client.wait_diag_for(aa2_uri) == []
+        aa2_lines = aa2_src.splitlines()
+        hov_run_decl = client.request("textDocument/hover", {
+            "textDocument": {"uri": aa2_uri},
+            "position": {"line": 1, "character": aa2_lines[1].index("run")},
+        })
+        hov_run_decl_text = str(((hov_run_decl.get("result") or {}).get("contents") or ""))
+        assert "->[Pod]" in hov_run_decl_text, f"expected `->[Pod]` on decl hover, got: {hov_run_decl}"
+        hov_run_call = client.request("textDocument/hover", {
+            "textDocument": {"uri": aa2_uri},
+            "position": {"line": 4, "character": aa2_lines[4].index("run(")},
+        })
+        hov_run_call_text = str(((hov_run_call.get("result") or {}).get("contents") or ""))
+        assert "->[Pod]" in hov_run_call_text, f"expected `->[Pod]` on call hover, got: {hov_run_call}"
+        hov_both_decl = client.request("textDocument/hover", {
+            "textDocument": {"uri": aa2_uri},
+            "position": {"line": 2, "character": aa2_lines[2].index("runBoth")},
+        })
+        hov_both_text = str(((hov_both_decl.get("result") or {}).get("contents") or ""))
+        assert "->[" in hov_both_text and "Send" in hov_both_text and "NoScoped" in hov_both_text, (
+            f"expected `->[Send, NoScoped]` on runBoth hover, got: {hov_both_decl}"
+        )
+        hov_poly_decl = client.request("textDocument/hover", {
+            "textDocument": {"uri": aa2_uri},
+            "position": {"line": 3, "character": aa2_lines[3].index("runPoly")},
+        })
+        hov_poly_text = str(((hov_poly_decl.get("result") or {}).get("contents") or ""))
+        assert "(Pod c) =>" in hov_poly_text and "->[c]" in hov_poly_text, (
+            f"expected `(Pod c) => ... ->[c]` on runPoly hover, got: {hov_poly_decl}"
+        )
+
+        # (aa3) LSP hover on return arrows (`ret(): Int ->[Send] Int`), nested higher-order param arrows
+        #       (`gn(f: (Int ->[Pod] Int) -> Int)`), and aliased arrow caps (PR #229 R2 P2-1).
+        aa3_dir = root / "nested_arrow_cap_hover_lsp"
+        aa3_dir.mkdir(parents=True)
+        aa3_path = aa3_dir / "main.sdr"
+        aa3_src = (
+            "pub auto concept Pod a {}\n"
+            "pub type SendFn = Int ->[Send] Int\n"
+            "pub def ret(): Int ->[Send] Int = x -> x\n"
+            "pub def retAlias(): SendFn = x -> x\n"
+            "pub def gn(f: (Int ->[Pod] Int) -> Int): Int = f(x -> x)\n"
+            "def main(): Void = { let _ = ret()(1); let _ = retAlias()(1); let _ = gn(f -> f(1)); () }\n"
+        )
+        aa3_path.write_text(aa3_src, encoding="utf-8")
+        aa3_uri = path_to_uri(aa3_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": aa3_uri, "languageId": "sidra", "version": 1, "text": aa3_src}})
+        assert client.wait_diag_for(aa3_uri) == []
+        aa3_lines = aa3_src.splitlines()
+        for label, line_idx, needle_tok, expect_substr in [
+            ("ret decl", 2, "ret", "->[Send]"),
+            ("ret call", 5, "ret(", "->[Send]"),
+            ("retAlias decl", 3, "retAlias", "->[Send]"),
+            ("gn decl", 4, "gn", "->[Pod]"),
+            ("gn call", 5, "gn(", "->[Pod]"),
+        ]:
+            hov = client.request("textDocument/hover", {
+                "textDocument": {"uri": aa3_uri},
+                "position": {"line": line_idx, "character": aa3_lines[line_idx].index(needle_tok)},
+            })
+            hov_text = str(((hov.get("result") or {}).get("contents") or ""))
+            assert expect_substr in hov_text, f"expected `{expect_substr}` on {label} hover, got: {hov}"
+
+        # (aa4) LSP hover preserves `->[Send]` through 17+ type alias layers and nested parameterized aliases
+        #       (PR #229 R3 P2-1).
+        aa4_dir = root / "deep_alias_arrow_cap_hover_lsp"
+        aa4_dir.mkdir(parents=True)
+        aa4_path = aa4_dir / "main.sdr"
+        aa4_alias_lines = [f"pub type A{i} = A{i + 1}" for i in range(16)]
+        aa4_alias_lines.append("pub type A16 = Int ->[Send] Int")
+        aa4_alias_lines.append("pub type Id a = a")
+        aa4_alias_lines.append("pub def mk(): A0 = x -> x")
+        aa4_alias_lines.append("pub def mkId(): Id (Id (Int ->[Send] Int)) = x -> x")
+        aa4_alias_lines.append("def main(): Void = { let _ = mk()(1); let _ = mkId()(1); () }")
+        aa4_src = "\n".join(aa4_alias_lines) + "\n"
+        aa4_path.write_text(aa4_src, encoding="utf-8")
+        aa4_uri = path_to_uri(aa4_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": aa4_uri, "languageId": "sidra", "version": 1, "text": aa4_src}})
+        assert client.wait_diag_for(aa4_uri) == []
+        aa4_lines = aa4_src.splitlines()
+        mk_line = len(aa4_lines) - 3
+        mkid_line = len(aa4_lines) - 2
+        main_line = len(aa4_lines) - 1
+        for label, line_idx, needle_tok, expect_substr in [
+            ("mk decl (17-alias chain)", mk_line, "mk", "->[Send]"),
+            ("mk call (17-alias chain)", main_line, "mk(", "->[Send]"),
+            ("mkId decl (nested Id (Id ...))", mkid_line, "mkId", "->[Send]"),
+            ("mkId call (nested Id (Id ...))", main_line, "mkId(", "->[Send]"),
+        ]:
+            hov = client.request("textDocument/hover", {
+                "textDocument": {"uri": aa4_uri},
+                "position": {"line": line_idx, "character": aa4_lines[line_idx].index(needle_tok)},
+            })
+            hov_text = str(((hov.get("result") or {}).get("contents") or ""))
+            assert expect_substr in hov_text, f"expected `{expect_substr}` on {label} hover, got: {hov}"
+
+        # (aa5) LSP hover formats sealed opaque closure capabilities (`$Cap:Pod+Send`) as readable
+        #       `->[Pod, Send]` and hides internal `$Cap:*` mode args on ModeAdts (PR #229 R5 P2-1).
+        aa5_dir = root / "sealed_cap_hover_lsp"
+        aa5_dir.mkdir(parents=True)
+        aa5_path = aa5_dir / "main.sdr"
+        aa5_src = (
+            "pub auto concept Pod a {}\n"
+            "pub data Box { val: Cell (() ->[Send] Int) }\n"
+            "pub def dual: Cell (() ->[Send, Pod] Int) = cell (() -> 1)\n"
+            "pub def projected = dual\n"
+            "pub def box: Box = Box { val: cell (() -> 1) }\n"
+            "pub def boxInferred = Box { val: cell (() -> 1) }\n"
+            "def main(): Void = {\n"
+            "    let p = projected;\n"
+            "    let b = box;\n"
+            "    let bi = boxInferred;\n"
+            "    let _ = (@p)();\n"
+            "    let _ = (@(b.val))();\n"
+            "    let _ = (@(bi.val))();\n"
+            "    ()\n"
+            "}\n"
+        )
+        aa5_path.write_text(aa5_src, encoding="utf-8")
+        aa5_uri = path_to_uri(aa5_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": aa5_uri, "languageId": "sidra", "version": 1, "text": aa5_src}})
+        assert client.wait_diag_for(aa5_uri) == []
+        aa5_lines = aa5_src.splitlines()
+        for label, line_idx, needle_tok, expect_substr in [
+            ("dual decl", 2, "dual", "->[Send, Pod]"),
+            ("projected decl", 3, "projected", "->[Pod, Send]"),
+            ("projected ref", 7, "projected", "->[Pod, Send]"),
+            ("box decl", 4, "box", "box: Box"),
+            ("box ref", 8, "box", "box: Box"),
+            ("boxInferred decl", 5, "boxInferred", "boxInferred: Box"),
+            ("boxInferred ref", 9, "boxInferred", "boxInferred: Box"),
+        ]:
+            hov = client.request("textDocument/hover", {
+                "textDocument": {"uri": aa5_uri},
+                "position": {"line": line_idx, "character": aa5_lines[line_idx].index(needle_tok)},
+            })
+            hov_text = str(((hov.get("result") or {}).get("contents") or ""))
+            assert "$Cap" not in hov_text and "$PureCap" not in hov_text, (
+                f"internal capability marker leaked on {label} hover: {hov_text}"
+            )
+            assert expect_substr in hov_text, f"expected `{expect_substr}` on {label} hover, got: {hov}"
+
         # (ab) Ordinary identifiers `open` and `mod` must be renameable (no longer reserved keywords)
         ab_dir = root / "open_mod_ident_lsp"
         ab_dir.mkdir(parents=True)

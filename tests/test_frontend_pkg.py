@@ -107,7 +107,7 @@ class Project(unittest.TestCase):
         (self.src / "lib.sdr").write_text("data Secret { Hidden }\n")
         for path, text, token, line, message in [
             (self.main, "// comment\n\nuse std.str.{intToStr, missingSymbol}\n", "missingSymbol", 2, "not found"),
-            (self.main, SEND, "parTabulate(2, (x: Int) -> readG(x))", 8, "accesses non-Send global"),
+            (self.main, SEND, "parTabulate", 8, "No instance of 'Send'"),
             (self.src / "dep.sdr", "\nuse std.str.{/* 🪐 */ absent as a}\n", "absent", 1, "not found"),
             (self.src / "dep.sdr", "use lib\n// lib.Secret\npub type Box = /* 🌐 */ lib.Secret\n",
              "lib.Secret", 2, "cannot access private item 'Secret'"),
