@@ -4761,4 +4761,128 @@ for jobs in 1 4; do
     PASS=$((PASS + 1))
 done
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14 & R15 regressions)"
+# =============================================================================
+# 24. Astra R16 Regressions (mutParamMemo cross-phase invalidation before
+#     sealInvNestedModeAdtFields, & explicit InferCtx.isFreestanding + early
+#     user-defined CArray/UInt16 ADT recognition)
+# =============================================================================
+
+# 24.1 P1-1: Explicit Send pure closure init, independent read-only field, valid & invalid writes
+cat > "$TMP_DIR/r16_p1_1_send_init_ok.sdr" << 'EOF'
+data P g { x: g (() ->[Send] Int) }
+data App h { x: h Cell }
+data Root { x: App P }
+def v: Root = Root { x: App { x: P { x: cell (() -> 3) } } }
+def main(): Void = { v.x.x.x <- (() -> 9); () }
+EOF
+assert_check_ok_jobs "r16_p1_1_send_init_ok" "$TMP_DIR/r16_p1_1_send_init_ok.sdr" 1
+assert_check_ok_jobs "r16_p1_1_send_init_ok" "$TMP_DIR/r16_p1_1_send_init_ok.sdr" 4
+
+cat > "$TMP_DIR/r16_p1_1_send_wrap_rev_ok.sdr" << 'EOF'
+data Root { x: Wrap P }
+data Wrap h { w: App h }
+data App h { x: h Cell }
+data P g { x: g (() ->[Send, NoScoped] Int) }
+def v: Root = Root { x: Wrap { w: App { x: P { x: cell (() -> 3) } } } }
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r16_p1_1_send_wrap_rev_ok" "$TMP_DIR/r16_p1_1_send_wrap_rev_ok.sdr" 1
+assert_check_ok_jobs "r16_p1_1_send_wrap_rev_ok" "$TMP_DIR/r16_p1_1_send_wrap_rev_ok.sdr" 4
+
+cat > "$TMP_DIR/r16_p1_1_send_bad_write_err.sdr" << 'EOF'
+data P g { x: g (() ->[Send] Int) }
+data App h { x: h Cell }
+data Root { x: App P }
+def v: Root = Root { x: App { x: P { x: cell (() -> 3) } } }
+def main(): Void = { let c = cell 42; v.x.x.x <- (() -> @c); () }
+EOF
+assert_check_err_jobs "r16_p1_1_send_bad_write_err" "$TMP_DIR/r16_p1_1_send_bad_write_err.sdr" "Cell Int" 1
+assert_check_err_jobs "r16_p1_1_send_bad_write_err" "$TMP_DIR/r16_p1_1_send_bad_write_err.sdr" "Cell Int" 4
+assert_build_err_jobs "r16_p1_1_send_bad_write_err" "$TMP_DIR/r16_p1_1_send_bad_write_err.sdr" "Cell Int" 1
+
+cat > "$TMP_DIR/r16_p1_1_other_ro_ok.sdr" << 'EOF'
+use std.str.intToStr
+data P g { x: g (() -> Int) }
+data App h { x: h Cell }
+data Root { x: App P, other: () -> Int }
+def need(g: () ->[Send] Int): Int = g()
+def v1 = Root { x: App { x: P { x: cell (() -> 3) } }, other: () -> 2 }
+def v2: Root = Root { x: App { x: P { x: cell (() -> 3) } }, other: () -> 5 }
+def main(): Void = printLn(intToStr(need(v1.other) + need(v2.other)))
+EOF
+assert_check_ok_jobs "r16_p1_1_other_ro_ok" "$TMP_DIR/r16_p1_1_other_ro_ok.sdr" 1
+assert_check_ok_jobs "r16_p1_1_other_ro_ok" "$TMP_DIR/r16_p1_1_other_ro_ok.sdr" 4
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r16_p1_1_other_ro_ok$EXE_EXT" "$TMP_DIR/r16_p1_1_other_ro_ok.sdr"
+assert_eq "r16_p1_1_other_ro_ok_native" "7" "$("$TMP_DIR/r16_p1_1_other_ro_ok$EXE_EXT")"
+
+cat > "$TMP_DIR/r16_p1_1_other_bad_read_err.sdr" << 'EOF'
+data P g { x: g (() -> Int) }
+data App h { x: h Cell }
+data Root { x: App P, other: () -> Int }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root = Root { x: App { x: P { x: cell (() -> 3) } }, other: () -> 2 }
+def main(): Void = { let c = cell 42; v.x.x.x <- (() -> @c); let _ = need(@v.x.x.x); () }
+EOF
+assert_check_err_jobs "r16_p1_1_other_bad_read_err" "$TMP_DIR/r16_p1_1_other_bad_read_err.sdr" "Send" 1
+assert_check_err_jobs "r16_p1_1_other_bad_read_err" "$TMP_DIR/r16_p1_1_other_bad_read_err.sdr" "Send" 4
+
+# 24.2 P1-2: Normal-mode user CArray/UInt16 shadowing (both orders) & freestanding isolation
+cat > "$TMP_DIR/r16_p1_2_user_carray_ok.sdr" << 'EOF'
+use std.str.intToStr
+data CArray a { item: a }
+data Box { x: CArray Int }
+def main(): Void = { let b = Box { x: CArray { item: 7 } }; printLn(intToStr(b.x.item)) }
+EOF
+assert_check_ok_jobs "r16_p1_2_user_carray_ok" "$TMP_DIR/r16_p1_2_user_carray_ok.sdr" 1
+assert_check_ok_jobs "r16_p1_2_user_carray_ok" "$TMP_DIR/r16_p1_2_user_carray_ok.sdr" 4
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r16_p1_2_user_carray_ok$EXE_EXT" "$TMP_DIR/r16_p1_2_user_carray_ok.sdr"
+assert_eq "r16_p1_2_user_carray_ok_native" "7" "$("$TMP_DIR/r16_p1_2_user_carray_ok$EXE_EXT")"
+
+cat > "$TMP_DIR/r16_p1_2_user_carray_rev_ok.sdr" << 'EOF'
+data Box { x: CArray Int }
+data CArray a { item: a }
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r16_p1_2_user_carray_rev_ok" "$TMP_DIR/r16_p1_2_user_carray_rev_ok.sdr" 1
+assert_check_ok_jobs "r16_p1_2_user_carray_rev_ok" "$TMP_DIR/r16_p1_2_user_carray_rev_ok.sdr" 4
+
+cat > "$TMP_DIR/r16_p1_2_user_carray2_ok.sdr" << 'EOF'
+data CArray n a { WrapCA(Cell Int, a) }
+data Box { x: CArray Int String }
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r16_p1_2_user_carray2_ok" "$TMP_DIR/r16_p1_2_user_carray2_ok.sdr" 1
+assert_check_ok_jobs "r16_p1_2_user_carray2_ok" "$TMP_DIR/r16_p1_2_user_carray2_ok.sdr" 4
+
+cat > "$TMP_DIR/r16_p1_2_uint16_erase_carray_bad.sdr" << 'EOF'
+data UInt16 { item: Int }
+type Erase a = Int
+data Box { x: Erase (CArray N4 Int) }
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r16_p1_2_uint16_erase_carray_bad" "$TMP_DIR/r16_p1_2_uint16_erase_carray_bad.sdr" "freestanding" 1
+assert_check_err_jobs "r16_p1_2_uint16_erase_carray_bad" "$TMP_DIR/r16_p1_2_uint16_erase_carray_bad.sdr" "freestanding" 4
+
+cat > "$TMP_DIR/r16_p1_2_uint16_after_erase_carray_bad.sdr" << 'EOF'
+type Erase a = Int
+data Box { x: Erase (CArray N4 Int) }
+data UInt16 { item: Int }
+def main(): Void = ()
+EOF
+assert_check_err_jobs "r16_p1_2_uint16_after_erase_carray_bad" "$TMP_DIR/r16_p1_2_uint16_after_erase_carray_bad.sdr" "freestanding" 1
+assert_check_err_jobs "r16_p1_2_uint16_after_erase_carray_bad" "$TMP_DIR/r16_p1_2_uint16_after_erase_carray_bad.sdr" "freestanding" 4
+
+for jobs in 1 4; do
+    OUT=$(SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r16_p1_2_user_carray_rev_ok.sdr" 2>&1 || true)
+    if SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r16_p1_2_user_carray_rev_ok.sdr" >/dev/null 2>&1; then
+        echo "FAIL [r16_p1_2_fs_redeclare_carray j=$jobs]: expected --freestanding error" >&2
+        exit 1
+    fi
+    if ! printf '%s' "$OUT" | grep -q "Cannot redeclare"; then
+        echo "FAIL [r16_p1_2_fs_redeclare_carray j=$jobs]: expected Cannot redeclare, got: $OUT" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15 & R16 regressions)"
