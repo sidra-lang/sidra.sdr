@@ -36860,7 +36860,36 @@ if [ "$T131_NEG_RC" -eq 0 ] || ! printf '%s\n' "$T131_NEG_OUT" | grep -q "Pod"; 
     echo "FAIL [t131_maycap_transitive_neg]: expected transitive global-capturing instance to be rejected for Pod, rc=$T131_NEG_RC out=$T131_NEG_OUT" >&2
     exit 1
 fi
-echo "PASS [perf_invariants]: progUsesFibers, SROA match-scrutinee gate, incremental tailrec escape & transitive mayCapConcepts verified"
+# 131f. `inferCleanUnannSccs` must discharge SCC-wide wanted constraints (e.g. Mul + pendingNumLits)
+#       before per-def generalization so pending struct field accesses resolve cleanly on recheck
+cat > "$T131_DIR/recheck_field_mul.sdr" << 'EOF'
+use std.str.intToStr
+def gTrace: Cell Int = cell 0
+data ExprF { v: Float }
+data Mat2 { m00: ExprF, m01: ExprF }
+data Mat3 { m00: ExprF, m01: ExprF, m02: ExprF }
+instance Mul Float ExprF ExprF {
+    def (*)(a: Float, b: ExprF): ExprF = {
+        gTrace <- @gTrace + 1;
+        ExprF { v: a * b.v }
+    }
+}
+instance Mul ExprF Mat2 Mat2 {
+    def (*)(a: ExprF, m: Mat2): Mat2 = {
+        gTrace <- @gTrace + 1;
+        Mat2 { m00: ExprF { v: a.v * m.m00.v }, m01: ExprF { v: a.v * m.m01.v } }
+    }
+}
+def mkMat(x: Float): Mat2 = Mat2 { m00: ExprF { v: x }, m01: ExprF { v: x } }
+def runCase(invDx: Float, w: ExprF): Float = {
+    let term = (4.0 * invDx * w) * mkMat(2.0);
+    term.m00.v
+}
+def main(): Void = printLn(intToStr(floatToInt(runCase(3.0, ExprF { v: 5.0 }))))
+EOF
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T131_DIR/recheck_field_mul.sdr" -o "$T131_DIR/recheck_field_mul$EXE_EXT"
+assert_eq "t131_recheck_field_mul" "120" "$("$T131_DIR/recheck_field_mul$EXE_EXT")"
+echo "PASS [perf_invariants]: progUsesFibers, SROA match-scrutinee gate, incremental tailrec escape, transitive mayCapConcepts & SCC field/Mul recheck verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
