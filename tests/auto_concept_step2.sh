@@ -2622,4 +2622,72 @@ PASS=$((PASS + 1))
 "$TMP_DIR/r7_rec6_nohit_ok$EXE_EXT"
 PASS=$((PASS + 1))
 
-echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4/R5/R6/R7 regressions)"
+# ---------------------------------------------------------------------------
+# 14. Astra Round 8 regressions: cache-before-budget + canonical field order
+#     (Burn a with T14 a + noise: T10 b must pass in both orders, jobs=1/4, check & -e)
+# ---------------------------------------------------------------------------
+python3 - "$TMP_DIR" << 'PY'
+import sys
+from pathlib import Path
+d = Path(sys.argv[1])
+ts = "data Pad a { Tag }\ntype T0 a = Pad a\n" + "".join(
+    f"type T{i} a = (T{i-1} a, T{i-1} a)\n" for i in range(1, 15)
+)
+body = (
+    "pub def (Send (Outer (() ->[c] Int) (() ->[d] Int))) => demo(w: Outer (() ->[c] Int) (() ->[d] Int)): (() ->[c] Int, () ->[d] Int) = {\n"
+    "    let k = 1;\n"
+    "    let m = cell 1;\n"
+    "    (() -> k, () -> @m)\n"
+    "}\n"
+    "def main(): Void = ()\n"
+)
+(d / "r8_burn_warm_first_ok.sdr").write_text(
+    ts + "data Burn a { dry: T14 a }\ndata Outer a b { hit: a, warm: Burn a, noise: T10 b }\n" + body
+)
+(d / "r8_burn_noise_first_ok.sdr").write_text(
+    ts + "data Burn a { dry: T14 a }\ndata Outer a b { hit: a, noise: T10 b, warm: Burn a }\n" + body
+)
+# Distinct Pad1/Pad2 order-invariance parity (both orders must yield identical verdict)
+ts2 = (
+    "data Pad1 a { Tag1 }\ndata Pad2 a { Tag2 }\n"
+    "type A0 a = Pad1 a\n" + "".join(f"type A{i} a = (A{i-1} a, A{i-1} a)\n" for i in range(1, 15))
+    + "type B0 a = Pad2 a\n" + "".join(f"type B{i} a = (B{i-1} a, B{i-1} a)\n" for i in range(1, 11))
+)
+(d / "r8_distinct_pad_order0.sdr").write_text(
+    ts2 + "data Burn a { dry: A14 a }\ndata Outer a b { hit: a, warm: Burn a, noise: B10 b }\n" + body
+)
+(d / "r8_distinct_pad_order1.sdr").write_text(
+    ts2 + "data Burn a { dry: A14 a }\ndata Outer a b { hit: a, noise: B10 b, warm: Burn a }\n" + body
+)
+PY
+python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
+import os, subprocess, sys, time
+from pathlib import Path
+bin_path, d = sys.argv[1], Path(sys.argv[2])
+for jobs in ("1", "4"):
+    env = dict(os.environ, SIDRA_JOBS=jobs)
+    for name in ("r8_burn_warm_first_ok", "r8_burn_noise_first_ok"):
+        f = d / f"{name}.sdr"
+        t0 = time.perf_counter()
+        rc_chk = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(f)],
+                                capture_output=True, text=True, env=env, timeout=5)
+        dt = time.perf_counter() - t0
+        if rc_chk.returncode != 0 or dt > 2.0:
+            print(f"FAIL [{name} check jobs={jobs}]: rc={rc_chk.returncode} dt={dt:.3f}s\n{rc_chk.stdout}{rc_chk.stderr}", file=sys.stderr)
+            sys.exit(1)
+        rc_ir = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(f)],
+                               capture_output=True, text=True, env=env, timeout=5)
+        if rc_ir.returncode != 0:
+            print(f"FAIL [{name} -e jobs={jobs}]: rc={rc_ir.returncode}\n{rc_ir.stdout}{rc_ir.stderr}", file=sys.stderr)
+            sys.exit(1)
+    r0 = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(d / "r8_distinct_pad_order0.sdr")],
+                        capture_output=True, text=True, env=env, timeout=5)
+    r1 = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(d / "r8_distinct_pad_order1.sdr")],
+                        capture_output=True, text=True, env=env, timeout=5)
+    if r0.returncode != r1.returncode:
+        print(f"FAIL [r8_distinct_pad_order_parity jobs={jobs}]: order0 rc={r0.returncode} vs order1 rc={r1.returncode}\n{r0.stderr}\n---\n{r1.stderr}", file=sys.stderr)
+        sys.exit(1)
+PY
+PASS=$((PASS + 1))
+
+echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4/R5/R6/R7/R8 regressions)"

@@ -2087,10 +2087,50 @@ def fieldCanMentionUncheckedWanted(
     _ -> false,
 }
 
+def canonicalTypeFieldKeyLt(a: (Type, Int, String), b: (Type, Int, String)): Bool = {
+    let (_, sa, ka) = a;
+    let (_, sb, kb) = b;
+    if (sa != sb) sa < sb else ka < kb
+}
+
+// Collect matching field types across all variants, deduplicated and canonically sorted by
+// `(boundedSize, typeIdentityKey)` so reachability queries, cache fills, and budget usage
+// are strictly invariant under field and variant declaration order.
+def collectCanonicalAdtFields(variants: List VariantInfo, maxSize: Int, pred: Type -> Bool): List Type = {
+    let rawRev: Cell (List Type) = cell Nil;
+    forEach(variants, (vi: VariantInfo) ->
+        forEach(vi.fieldTypes, ft ->
+            if (pred(ft)) rawRev <- Cons(ft, @rawRev)
+        )
+    );
+    match @rawRev {
+        Nil -> Nil,
+        Cons(only, Nil) -> [only],
+        many -> {
+            let seen: Map String Bool = mapNew();
+            let itemsRev: Cell (List (Type, Int, String)) = cell Nil;
+            forEach(many, ft -> {
+                let k = typeIdentityKey(ft);
+                if (!mapContains(seen, k)) {
+                    mapInsert(seen, k, true);
+                    let sz = cell 0;
+                    let okSz = countTypeNodesBounded(ft, maxSize, sz);
+                    let sortSz = if (okSz) @sz else maxSize + 1;
+                    itemsRev <- Cons((ft, sortSz, k), @itemsRev)
+                }
+            });
+            listMap(mergeSortList(@itemsRev, canonicalTypeFieldKeyLt), entry -> {
+                let (ft, _, _) = entry;
+                ft
+            })
+        },
+    }
+}
+
 // Monotonic per-(ADT, paramIdx) payload reachability analysis.
 // State space is bounded by O(sum_ADT arity(ADT)) (never 2^k parameter bitmasks),
-// with an explicit work budget (`relWork <= 32768`) that fails conservatively (`true`)
-// so exact coinductive BFS handles any cyclic, unknown HKT, or budget-exceeded cases.
+// with a strict work budget (`relWork <= 32768`) checked only on uncached queries
+// so known memoized facts are never discarded and uncached overflow fails conservatively (`true`).
 def fieldParamReachesRec(
     ctx: InferCtx,
     cinfo: ConceptSpecInfo,
@@ -2100,8 +2140,8 @@ def fieldParamReachesRec(
     paramMemo: Map String Bool,
     relWork: Cell Int
 ): Bool =
-    if (@relWork > 32768) true
-    else if (!typeContainsVarName(ft, targetParam)) false
+    if (!typeContainsVarName(ft, targetParam)) false
+    else if (@relWork >= 32768) true
     else {
         relWork <- @relWork + 1;
         match ft {
@@ -2156,31 +2196,29 @@ def adtParamReaches(
     visiting: Map String Bool,
     paramMemo: Map String Bool,
     relWork: Cell Int
-): Bool =
-    if (@relWork > 32768) true
-    else match nthStrOpt(ainfo.typeParams, paramIdx) {
-        None -> false,
-        Some(targetParam) -> {
-            let key = ainfo.adtName + "#" + intToStr(paramIdx);
-            match mapGet(paramMemo, key) {
-                Some(cached) -> cached,
-                None ->
-                    if (mapContains(visiting, key)) true
-                    else {
-                        relWork <- @relWork + 1;
-                        mapInsert(visiting, key, true);
-                        let res = any(ainfo.variants, (vi: VariantInfo) ->
-                            any(vi.fieldTypes, ft ->
-                                fieldParamReachesRec(ctx, cinfo, ft, targetParam, visiting, paramMemo, relWork)
-                            )
-                        );
-                        let _ = mapRemove(visiting, key);
-                        if (@relWork <= 32768) mapInsert(paramMemo, key, res);
-                        res
-                    },
-            }
-        },
-    }
+): Bool = match nthStrOpt(ainfo.typeParams, paramIdx) {
+    None -> false,
+    Some(targetParam) -> {
+        let key = ainfo.adtName + "#" + intToStr(paramIdx);
+        match mapGet(paramMemo, key) {
+            Some(cached) -> cached,
+            None ->
+                if (mapContains(visiting, key)) true
+                else if (@relWork >= 32768) true
+                else {
+                    relWork <- @relWork + 1;
+                    mapInsert(visiting, key, true);
+                    let fields = collectCanonicalAdtFields(ainfo.variants, 2048, ft -> typeContainsVarName(ft, targetParam));
+                    let res = any(fields, ft ->
+                        fieldParamReachesRec(ctx, cinfo, ft, targetParam, visiting, paramMemo, relWork)
+                    );
+                    let _ = mapRemove(visiting, key);
+                    if (@relWork < 32768) mapInsert(paramMemo, key, res);
+                    res
+                },
+        }
+    },
+}
 
 def typeCanReachWantedLinear(
     ctx: InferCtx,
@@ -2191,8 +2229,7 @@ def typeCanReachWantedLinear(
     paramMemo: Map String Bool,
     relWork: Cell Int
 ): Bool =
-    if (@relWork > 32768) hasUncheckedWantedVar(ty, wantedAdj, checkedKeys)
-    else if (!hasUncheckedWantedVar(ty, wantedAdj, checkedKeys)) false
+    if (!hasUncheckedWantedVar(ty, wantedAdj, checkedKeys)) false
     else match ty {
         TyVar(_) -> true,
         TyFresh(_) -> true,
@@ -2261,7 +2298,6 @@ def fieldCanReachWantedLinear(
     relWork: Cell Int
 ): Bool =
     if (!fieldCanMentionUncheckedWanted(ft, boundParams, relParams, wantedAdj, checkedKeys)) false
-    else if (@relWork > 32768) true
     else match ft {
         TyVar(_) -> true,
         TyFresh(_) -> true,
@@ -2415,10 +2451,6 @@ data BfsAdtItem {
     baiKey: String,
     baiSize: Int,
 }
-
-def bfsAdtItemLt(a: BfsAdtItem, b: BfsAdtItem): Bool =
-    if (a.baiSize != b.baiSize) a.baiSize < b.baiSize
-    else a.baiKey < b.baiKey
 
 data GivenBfsState {
     gbsCtx: InferCtx,
@@ -2585,36 +2617,45 @@ def checkGivenAutoExactBfs(
                 if (@st.gbsRemaining <= 0 || match @st.gbsErrRes { Some(_) -> true, None -> false } || @budgetExhausted) {
                     break
                 };
-                // Phase 2: filter surviving ADTs via linear per-(ADT, paramIdx) reachability,
-                // deduplicate, mark visited, sort canonically by (size, key), and expand.
+                // Phase 2: deduplicate & canonically sort candidate ADTs before running
+                // linear per-(ADT, paramIdx) reachability so query order, cache fills, and
+                // budget consumption are strictly invariant under field/variant order.
                 let levelAdtSeen: Map String Bool = mapNew();
-                let survivingRev: Cell (List BfsAdtItem) = cell Nil;
+                let candRev: Cell (List (Type, Int, String)) = cell Nil;
                 forEach(@levelRawAdtsRev, zt ->
                     if (hasUncheckedWantedVar(zt, wantedAdj, checkedKeys)) {
-                        let (ch, cargs) = unrollTyComp(zt, Nil);
-                        let stillRel = match ch {
-                            TyCon(nm) -> match ctxGetAdt(ctx, nm) {
-                                Some(ainfo) -> adtHasRelevantFieldForArgs(ctx, cinfo, ainfo, cargs, wantedAdj, checkedKeys, st.gbsParamMemo, st.gbsRelWork),
-                                None -> false,
-                            },
-                            _ -> false,
-                        };
-                        if (stillRel) {
+                        let k = typeIdentityKey(zt);
+                        if (!mapContains(st.gbsVisited, k) && !mapContains(levelAdtSeen, k)) {
+                            mapInsert(levelAdtSeen, k, true);
                             let sz = cell 0;
-                            if (!countTypeNodesBounded(zt, maxTermSize, sz)) {
-                                gbsRecordOverflow(st, "single type exceeded node limit (" + intToStr(maxTermSize) + " nodes)")
-                            } else {
-                                let k = typeIdentityKey(zt);
-                                if (!mapContains(st.gbsVisited, k) && !mapContains(levelAdtSeen, k)) {
-                                    mapInsert(levelAdtSeen, k, true);
-                                    mapInsert(st.gbsVisited, k, true);
-                                    survivingRev <- Cons(BfsAdtItem { baiType: zt, baiKey: k, baiSize: @sz }, @survivingRev)
-                                }
-                            }
+                            let okSz = countTypeNodesBounded(zt, maxTermSize, sz);
+                            let sortSz = if (okSz) @sz else maxTermSize + 1;
+                            candRev <- Cons((zt, sortSz, k), @candRev)
                         }
                     }
                 );
-                let sortedAdts = mergeSortList(@survivingRev, bfsAdtItemLt);
+                let sortedCands = mergeSortList(@candRev, canonicalTypeFieldKeyLt);
+                let survivingRev: Cell (List BfsAdtItem) = cell Nil;
+                forEach(sortedCands, entry -> {
+                    let (zt, sortSz, k) = entry;
+                    let (ch, cargs) = unrollTyComp(zt, Nil);
+                    let stillRel = match ch {
+                        TyCon(nm) -> match ctxGetAdt(ctx, nm) {
+                            Some(ainfo) -> adtHasRelevantFieldForArgs(ctx, cinfo, ainfo, cargs, wantedAdj, checkedKeys, st.gbsParamMemo, st.gbsRelWork),
+                            None -> false,
+                        },
+                        _ -> false,
+                    };
+                    if (stillRel) {
+                        if (sortSz > maxTermSize) {
+                            gbsRecordOverflow(st, "single type exceeded node limit (" + intToStr(maxTermSize) + " nodes)")
+                        } else {
+                            mapInsert(st.gbsVisited, k, true);
+                            survivingRev <- Cons(BfsAdtItem { baiType: zt, baiKey: k, baiSize: sortSz }, @survivingRev)
+                        }
+                    }
+                });
+                let sortedAdts = listRev(@survivingRev);
                 if (match sortedAdts { Nil -> true, _ -> false }) {
                     break
                 };
@@ -2637,19 +2678,22 @@ def checkGivenAutoExactBfs(
                                         let sub = buildPairMap(ainfo.typeParams, cargs);
                                         let boundParams = buildParamSet(ainfo.typeParams);
                                         let relParams = buildRelParamsMap(ctx, cinfo, ainfo.typeParams, cargs, wantedAdj, checkedKeys, st.gbsParamMemo, st.gbsRelWork);
-                                        forEach(ainfo.variants, (vi: VariantInfo) ->
-                                            forEach(vi.fieldTypes, ft ->
-                                                if (fieldCanReachWantedLinear(ctx, cinfo, ft, boundParams, relParams, wantedAdj, checkedKeys, st.gbsParamMemo, st.gbsRelWork)) {
-                                                    let budget = cell maxTermSize;
-                                                    match applyExplicitSubstBounded(ft, sub, budget) {
-                                                        Some(subFt0) -> {
-                                                            let subFt = desugarTypeAliasesBestEffort(ctx, subFt0);
-                                                            nextLevelRev <- Cons(subFt, @nextLevelRev)
-                                                        },
-                                                        None -> gbsRecordOverflow(st, "single substituted field exceeded node limit (" + intToStr(maxTermSize) + " nodes)"),
-                                                    }
+                                        let canonFields = collectCanonicalAdtFields(
+                                            ainfo.variants,
+                                            maxTermSize,
+                                            ft -> fieldCanMentionUncheckedWanted(ft, boundParams, relParams, wantedAdj, checkedKeys)
+                                        );
+                                        forEach(canonFields, ft ->
+                                            if (fieldCanReachWantedLinear(ctx, cinfo, ft, boundParams, relParams, wantedAdj, checkedKeys, st.gbsParamMemo, st.gbsRelWork)) {
+                                                let budget = cell maxTermSize;
+                                                match applyExplicitSubstBounded(ft, sub, budget) {
+                                                    Some(subFt0) -> {
+                                                        let subFt = desugarTypeAliasesBestEffort(ctx, subFt0);
+                                                        nextLevelRev <- Cons(subFt, @nextLevelRev)
+                                                    },
+                                                    None -> gbsRecordOverflow(st, "single substituted field exceeded node limit (" + intToStr(maxTermSize) + " nodes)"),
                                                 }
-                                            )
+                                            }
                                         )
                                     },
                                     _ -> (),
