@@ -5051,7 +5051,190 @@ def _run_auto_concept_seeding(sidra: str, z3_bin: str) -> None:
         assert rc62 == 0 and j62["proved"] == 1 and j62["failed"] == 0 and j62["unknown"] == 0, j62
         assert [o["fn"] for o in j62["obligations"]] == ["probe_Int"], j62
 
-        print("PASS [auto_concept_seeding]: all 64 verified polymorphic auto-concept, InstAuto, HKT, pruning & layout regressions passed")
+        # 23. R6 P1-1: 64 sibling `Pack` fields must NOT trip recursion limit or depend on `Starter` declaration order
+        wide_fields = ", ".join(f"f{i}: Pack N{i + 1}" for i in range(64))
+        wide_variants = [
+            "data Pack n { v: CArray n Int }\ndata Wide { " + wide_fields + " }\ndef main(): Void = ()\n",
+            "data Pack n { v: CArray n Int }\ndata Starter { a: Pack N1 }\ndata Wide { " + wide_fields + " }\ndef main(): Void = ()\n",
+            "data Pack n { v: CArray n Int }\ndata Wide { " + wide_fields + " }\ndata Starter { a: Pack N1 }\ndef main(): Void = ()\n",
+        ]
+        for wi, wsrc in enumerate(wide_variants):
+            idx[0] += 1
+            pw = td / f"ac_wide_{wi}_{idx[0]}.sdr"
+            pw.write_text(wsrc)
+            r_wchk = run([sidra, "check", "--freestanding", "--no-project", "--no-cache", str(pw)])
+            assert r_wchk.returncode == 0, f"R6 P1-1 Wide variant {wi} check failed:\n{r_wchk.stdout}\n{r_wchk.stderr}"
+            r_wir = run([sidra, "build", "--freestanding", "--no-project", "--no-cache", "-O2", "-e", "-o", str(td / f"wide_{wi}.ll"), str(pw)])
+            assert r_wir.returncode == 0, f"R6 P1-1 Wide variant {wi} IR failed:\n{r_wir.stdout}\n{r_wir.stderr}"
+
+        rc63, j63, _ = verify_src(
+            "data Pack n { v: CArray n Int }\n"
+            "data Wide a { last: a, " + wide_fields + " }\n"
+            "pub verified def probe(x: Wide a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+            ["--freestanding"],
+        )
+        assert rc63 == 0 and j63["proved"] == 1 and j63["failed"] == 0 and j63["unknown"] == 0, j63
+        assert [o["fn"] for o in j63["obligations"]] == ["probe_Int"], j63
+
+        # 24. R6 P1-2: HKT non-regular ADT instantiated with ordinary `Option` (`Ribbon Option Int`) must pass
+        idx[0] += 1
+        p_rib_opt = td / f"ac_rib_opt_{idx[0]}.sdr"
+        p_rib_opt.write_text(
+            "data Ribbon f a { End(f a), Next(Ribbon f (Option a)) }\n"
+            "def useIt(x: Ribbon Option Int): Int = 0\n"
+            "def main(): Void = ()\n"
+        )
+        r_rchk = run([sidra, "check", "--freestanding", "--no-project", "--no-cache", str(p_rib_opt)])
+        assert r_rchk.returncode == 0, f"R6 P1-2 Ribbon Option Int check failed:\n{r_rchk.stdout}\n{r_rchk.stderr}"
+        r_rir = run([sidra, "build", "--freestanding", "--no-project", "--no-cache", "-O2", "-e", "-o", str(td / "rib_opt.ll"), str(p_rib_opt)])
+        assert r_rir.returncode == 0, f"R6 P1-2 Ribbon Option Int IR failed:\n{r_rir.stdout}\n{r_rir.stderr}"
+
+        rc64, j64, _ = verify_src(
+            "data Ribbon f a { End(f a), Next(Ribbon f (Option a)) }\n"
+            "pub verified def probe(x: Ribbon Option a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+            ["--freestanding"],
+        )
+        assert rc64 == 0 and j64["proved"] == 1 and j64["failed"] == 0 and j64["unknown"] == 0, j64
+        assert [o["fn"] for o in j64["obligations"]] == ["probe_Int"], j64
+
+        # Control: `Ribbon` instantiated with layout-bearing `PackConst` must STILL fail closed (`unknown=1`)
+        rc65, j65, _ = verify_src(
+            "data PackConst a { x: CArray N4 Int }\n"
+            "data Ribbon f a { End(f a), Next(Ribbon f (Option a)) }\n"
+            "pub verified def probe(x: Ribbon PackConst a): Int\n"
+            "    ensures r -> r == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            "probe",
+            ["--freestanding"],
+        )
+        assert rc65 != 0 and j65["unknown"] == 1 and j65["proved"] == 0 and j65["failed"] == 0, j65
+
+        # 25. R6 P1-3: Concept-argument layouts (`Any (Simd n Int)`, `Any (Pack n)`, `Any (CArray n Int)`) must prune incrementally in both instance orders
+        r6_p1_3_simd = (
+            "auto concept Any a {}\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag L2 { def tag(x) = 1 }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "pub verified def (Tag n, Any (Simd n Int), Any b, Any c, Any d) => probe(y: n, xb: b, xc: c, xd: d): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n"
+        )
+        for src_v in [
+            r6_p1_3_simd,
+            r6_p1_3_simd.replace(
+                "instance Tag L2 { def tag(x) = 1 }\ninstance Tag Int { def tag(x) = 0 }\n",
+                "instance Tag Int { def tag(x) = 0 }\ninstance Tag L2 { def tag(x) = 1 }\n",
+            ),
+        ]:
+            rc_t, j_t, _ = verify_src(src_v, "probe")
+            assert rc_t != 0 and j_t["failed"] == 1 and j_t["proved"] == 0 and j_t["unknown"] == 0, j_t
+            assert [o["fn"] for o in j_t["obligations"]] == ["probe_L2_Int_Int_Int"], j_t
+            rc_p, j_p, _ = verify_src(src_v.replace("r == 0", "r == 1"), "probe")
+            assert rc_p == 0 and j_p["proved"] == 1 and j_p["failed"] == 0 and j_p["unknown"] == 0, j_p
+
+        r6_p1_3_pack = (
+            "data Pack n { v: Simd n Int }\n"
+            "auto concept Any a {}\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag L2 { def tag(x) = 1 }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "pub verified def (Tag n, Any (Pack n), Any b, Any c, Any d) => probe(y: n, xb: b, xc: c, xd: d): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n"
+        )
+        rc66, j66, _ = verify_src(r6_p1_3_pack, "probe")
+        assert rc66 != 0 and j66["failed"] == 1 and j66["proved"] == 0 and j66["unknown"] == 0, j66
+        assert [o["fn"] for o in j66["obligations"]] == ["probe_L2_Int_Int_Int"], j66
+
+        r6_p1_3_carray = (
+            "auto concept Any a {}\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag N4 { def tag(x) = 1 }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "pub verified def (Tag n, Any (CArray n Int), Any b, Any c, Any d) => probe(y: n, xb: b, xc: c, xd: d): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n"
+        )
+        rc67, j67, _ = verify_src(r6_p1_3_carray, "probe", ["--freestanding"])
+        assert rc67 != 0 and j67["failed"] == 1 and j67["proved"] == 0 and j67["unknown"] == 0, j67
+        assert [o["fn"] for o in j67["obligations"]] == ["probe_N4_Int_Int_Int"], j67
+
+        # 26. R6 P1-4: Partially concrete `Simd n a` rejects invalid lane `Simd Int a` immediately in both instance orders
+        r6_p1_4 = (
+            "auto concept Any a {}\n"
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag L2 { def tag(x) = 1 }\n"
+            "instance Tag Int { def tag(x) = 0 }\n"
+            "pub verified def (Tag n, Any b, Any c, Any d) => probe(x: Simd n a, y: n, xb: b, xc: c, xd: d): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n"
+        )
+        for src_v in [
+            r6_p1_4,
+            r6_p1_4.replace(
+                "instance Tag L2 { def tag(x) = 1 }\ninstance Tag Int { def tag(x) = 0 }\n",
+                "instance Tag Int { def tag(x) = 0 }\ninstance Tag L2 { def tag(x) = 1 }\n",
+            ),
+        ]:
+            rc_t, j_t, _ = verify_src(src_v, "probe")
+            assert rc_t != 0 and j_t["failed"] == 1 and j_t["proved"] == 0 and j_t["unknown"] == 0, j_t
+            assert [o["fn"] for o in j_t["obligations"]] == ["probe_L2_Int_Int_Int_Int"], j_t
+            rc_p, j_p, _ = verify_src(src_v.replace("r == 0", "r == 1"), "probe")
+            assert rc_p == 0 and j_p["proved"] == 1 and j_p["failed"] == 0 and j_p["unknown"] == 0, j_p
+
+        # 27. R6 P1-5: Nested `CArray n (CArray n Int)` > 1 GiB must backtrack from `N65536` to `N4` in both instance orders
+        r6_p1_5 = (
+            "concept Tag a { def tag(x: a): Int }\n"
+            "instance Tag N4 { def tag(x) = 1 }\n"
+            "instance Tag N65536 { def tag(x) = 0 }\n"
+            "pub verified def (Tag n) => probe(x: CArray n (CArray n Int), y: n): Int\n"
+            "    ensures r -> r == 0\n"
+            "= tag(y)\n"
+            "def main(): Void = ()\n"
+        )
+        for src_v in [
+            r6_p1_5,
+            r6_p1_5.replace(
+                "instance Tag N4 { def tag(x) = 1 }\ninstance Tag N65536 { def tag(x) = 0 }\n",
+                "instance Tag N65536 { def tag(x) = 0 }\ninstance Tag N4 { def tag(x) = 1 }\n",
+            ),
+        ]:
+            rc_t, j_t, _ = verify_src(src_v, "probe", ["--freestanding"])
+            assert rc_t != 0 and j_t["failed"] == 1 and j_t["proved"] == 0 and j_t["unknown"] == 0, j_t
+            assert [o["fn"] for o in j_t["obligations"]] == ["probe_N4"], j_t
+            rc_p, j_p, _ = verify_src(src_v.replace("r == 0", "r == 1"), "probe", ["--freestanding"])
+            assert rc_p == 0 and j_p["proved"] == 1 and j_p["failed"] == 0 and j_p["unknown"] == 0, j_p
+
+        # Explicit oversized witness still errors with 1 GiB diagnostic in both `check` and `verify`
+        idx[0] += 1
+        p_big_wit = td / f"ac_big_wit_{idx[0]}.sdr"
+        p_big_wit.write_text(r6_p1_5 + "def witness(x: CArray N65536 (CArray N65536 Int), y: N65536): Int = probe(x, y)\n")
+        r_big_chk = run([sidra, "check", "--freestanding", "--no-project", "--no-cache", str(p_big_wit)])
+        assert r_big_chk.returncode != 0 and "1 GiB" in (r_big_chk.stderr + r_big_chk.stdout), (
+            f"expected 1 GiB error in check:\n{r_big_chk.stdout}\n{r_big_chk.stderr}"
+        )
+        r_big_ver = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--solver", z3_bin, "--fn", "probe", "--json", str(p_big_wit),
+        ])
+        assert r_big_ver.returncode != 0 and "1 GiB" in (r_big_ver.stderr + r_big_ver.stdout), (
+            f"expected 1 GiB error in verify:\n{r_big_ver.stdout}\n{r_big_ver.stderr}"
+        )
+
+        print("PASS [auto_concept_seeding]: all 82 verified polymorphic auto-concept, InstAuto, HKT, pruning & layout regressions passed")
 
 
 def main() -> int:
