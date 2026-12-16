@@ -85,7 +85,7 @@ use infer.unify.{
     freshVar, freshModeVar, typeErr, typeErrHint, typeErrNotes, normalizeDiagTypeVars, pitfallNameHint, applyExplicitSubstList, isRigVarName,
     zonkType, zonkTypeReadOnly, zonkTypeList, zonkTypeListReadOnly, zonkConstraintsExcept, zonkScheme, zonkSchemeTrackRig, zonkSchemeBodyReadOnly, zonkForm, zonkFormTrackRig,
     unifyTypes, unifyTypesWithOrigin, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandTypeWithModeCollectCaps, expandFieldTypeWithModeCollectCaps, expandType, expandScheme,
-    collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, expandPolySchemeWithRetCaps, modeVarNameOpt, desugarTypeAliasesBestEffort, clearAdtMutCaches, isTypeArgMutableBoundaryAtApp, collectMutableContainerModeVars, collectAdtModeFieldCaps, collectTypeModeAdtFieldCaps, sealMutableModesInScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint,
+    collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, expandPolySchemeWithRetCaps, modeVarNameOpt, isModeTypeArg, desugarTypeAliasesBestEffort, clearAdtMutCaches, isTypeArgMutableBoundaryAtApp, collectMutableContainerModeVars, collectAdtModeFieldCaps, collectTypeModeAdtFieldCaps, sealMutableModesInScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint,
     inferTypeKind, checkTypeKindStar, checkConstraintsKinds, checkSchemeKinds, checkSchemeKindsWithMap, initInferCtx, initInferCtxFor, buildPreludeBaseMapFor, returnPatErr,
     unrollTyComp, peelTransparentNewtypeStep,
     ctxGetAlias, ctxGetExplicitFnSig, ctxGetAdt, ctxContainsAdt, ctxAdtCount, ctxAdtNameAt, ctxGetCtorAdt, ctxContainsCtor, ctxIsModeAdt, ctxIsUnresolvedGlobal, ctxIsActiveUnannPlaceholderVar,
@@ -7810,6 +7810,66 @@ def computeModeAdts(ctx: InferCtx, rawDefs: List Def): Void = {
     }
 }
 
+def insertPlaceholderModeArgsForPreSeed(ctx: InferCtx, ty: Type): Type = match ty {
+    TyCon(nm) ->
+        if (ctxIsModeAdt(ctx, nm)) TyComp(TyCon(nm), TyVar(".$m_preseed"))
+        else ty,
+    TyTuple(es) -> TyTuple(listMap(es, e -> insertPlaceholderModeArgsForPreSeed(ctx, e))),
+    TyArr(m, ps, r) ->
+        TyArr(
+            insertPlaceholderModeArgsForPreSeed(ctx, m),
+            listMap(ps, p -> insertPlaceholderModeArgsForPreSeed(ctx, p)),
+            insertPlaceholderModeArgsForPreSeed(ctx, r)
+        ),
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyComp(ty, Nil);
+        let newArgs = listMap(args, a -> insertPlaceholderModeArgsForPreSeed(ctx, a));
+        match head {
+            TyCon(nm) if (ctxIsModeAdt(ctx, nm)) -> {
+                let hasMode = match newArgs { Cons(a0, _) -> isModeTypeArg(a0), Nil -> false };
+                let effArgs = if (hasMode) newArgs else Cons(TyVar(".$m_preseed"), newArgs);
+                composeTypes(Cons(head, effArgs))
+            },
+            _ -> composeTypes(Cons(insertPlaceholderModeArgsForPreSeed(ctx, head), newArgs)),
+        }
+    },
+    _ -> ty,
+}
+
+def preSeedRawAdtKinds(
+    ctx: InferCtx,
+    rawDefs: List Def,
+    adtParamKindMaps: Map String (List (String, Kind))
+): Void = {
+    forEach(rawDefs, (d: Def) -> match d.item {
+        ItAlg(_, _) -> match (mapGet(ctx.mutRawAdtFields, d.ident), mapGet(adtParamKindMaps, d.ident)) {
+            (Some((_, fieldTypes)), Some(pairs)) -> {
+                let tvKinds: Map String Kind = mapNew();
+                forEach(pairs, pair -> { let (pn, pk) = pair; mapInsert(tvKinds, pn, pk) });
+                forEach(fieldTypes, ft -> {
+                    let _ = checkTypeKindStar(ctx, insertPlaceholderModeArgsForPreSeed(ctx, ft), tvKinds, d.dpos);
+                    ()
+                })
+            },
+            _ -> (),
+        },
+        _ -> (),
+    });
+    forEach(rawDefs, (d: Def) -> match d.item {
+        ItAlg(_, _) -> match mapGet(adtParamKindMaps, d.ident) {
+            Some(pairs) -> {
+                let pksFinal = listMap(pairs, pair -> {
+                    let (_, pk) = pair;
+                    defaultKindToStar(ctx.kindSubst, pk)
+                });
+                mapInsert(ctx.mutTyConKinds, d.ident, buildArrowKind(pksFinal, KStar))
+            },
+            None -> (),
+        },
+        _ -> (),
+    })
+}
+
 def inferPass1Aliases(ctx: InferCtx, rawDefs: List Def): Result Void String = {
     if (isFreestandingMode()) {
         tryForEach(rawDefs, (d: Def) -> match d.item {
@@ -7823,6 +7883,7 @@ def inferPass1Aliases(ctx: InferCtx, rawDefs: List Def): Result Void String = {
     // Pass 1: Register & validate type aliases (+ provisional kinds)
     let aliasNamesRev = cell Nil;
     let aliasParamKindMaps: Map String (List (String, Kind)) = mapNew();
+    let adtParamKindMaps: Map String (List (String, Kind)) = mapNew();
     forEach(rawDefs, (d: Def) -> match d.item {
         ItAlias(ps, scm) -> {
             mapInsert(ctx.mutAliasReg, d.ident, (ps, schemeBody(scm)));
@@ -7847,14 +7908,17 @@ def inferPass1Aliases(ctx: InferCtx, rawDefs: List Def): Result Void String = {
                     }
                 })
             };
-            let pks = listMap(ps, _ -> freshKindVar(ctx));
-            mapInsert(ctx.mutTyConKinds, d.ident, buildArrowKind(pks, KStar))
+            let pPairs = listMap(ps, p -> (p, freshKindVar(ctx)));
+            let pks = listMap(pPairs, entry -> { let (_, kv) = entry; kv });
+            mapInsert(ctx.mutTyConKinds, d.ident, buildArrowKind(pks, KStar));
+            mapInsert(adtParamKindMaps, d.ident, pPairs)
         },
         _ -> (),
     });
-    // Pre-seed raw ADT field signatures so Pass 1 alias validation can query `adtParamAcceptsPartial`
-    // for ADTs referenced inside alias bodies (e.g. `type K = Erase (H (Simd L4))`).
+    // Pre-seed raw ADT field signatures & solve their shared kind constraints before validating
+    // aliases so `adtParamAcceptsPartial` is exact and completely independent of alias declaration order.
     precomputeRawAdtMutInfo(ctx, rawDefs);
+    preSeedRawAdtKinds(ctx, rawDefs, adtParamKindMaps);
     tryForEach(listRev(@aliasNamesRev), entry -> {
         let (anm, ps, sp) = entry;
         let tvArgs = listMap(ps, p -> TyVar(p));

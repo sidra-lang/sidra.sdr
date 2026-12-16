@@ -4345,4 +4345,207 @@ for jobs in 1 4; do
     PASS=$((PASS + 1))
 done
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12 & R13 regressions)"
+# =============================================================================
+# 22. Astra R14 Regressions (0-CFA/BFS curried partial-app soundness,
+#     autoPos pre-filter var-head completeness, & Pass 1 shared ADT kind solving)
+# =============================================================================
+
+# 22.1 P1-1: Curried partial application `App (P a)` with `h Cell` must reject `Send`
+cat > "$TMP_DIR/r14_p1_1_app_pa_cell_bad.sdr" << 'EOF'
+data P a g { x: g a }
+data App h { x: h Cell }
+data Root a { x: App (P a) }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root (() -> Int) = Root { x: App { x: P { x: cell (() -> 3) } } }
+def main(): Void = { let c = cell 42; v.x.x.x <- (() -> @c); let _ = need(@v.x.x.x); () }
+EOF
+assert_check_err_jobs "r14_p1_1_app_pa_cell_bad" "$TMP_DIR/r14_p1_1_app_pa_cell_bad.sdr" "Send" 1
+assert_check_err_jobs "r14_p1_1_app_pa_cell_bad" "$TMP_DIR/r14_p1_1_app_pa_cell_bad.sdr" "Send" 4
+assert_build_err_jobs "r14_p1_1_app_pa_cell_bad" "$TMP_DIR/r14_p1_1_app_pa_cell_bad.sdr" "Send" 1
+
+cat > "$TMP_DIR/r14_p1_1_app_pa_cell_rev_bad.sdr" << 'EOF'
+data Root a { x: App (P a) }
+data App h { x: h Cell }
+data P a g { x: g a }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root (() -> Int) = Root { x: App { x: P { x: cell (() -> 3) } } }
+def main(): Void = { let c = cell 42; v.x.x.x <- (() -> @c); let _ = need(@v.x.x.x); () }
+EOF
+assert_check_err_jobs "r14_p1_1_app_pa_cell_rev_bad" "$TMP_DIR/r14_p1_1_app_pa_cell_rev_bad.sdr" "Send" 1
+assert_check_err_jobs "r14_p1_1_app_pa_cell_rev_bad" "$TMP_DIR/r14_p1_1_app_pa_cell_rev_bad.sdr" "Send" 4
+
+# Direct root partial app WITHOUT Root wrapper & multi-stage currying (App1->App2->P, Wrap2 (P a))
+cat > "$TMP_DIR/r14_p1_1_direct_app_p_cell_bad.sdr" << 'EOF'
+data P a g { x: g a }
+data App h { x: h Cell }
+def need(g: () ->[Send] Int): Int = g()
+def v: App (P (() -> Int)) = App { x: P { x: cell (() -> 3) } }
+def main(): Void = { let c = cell 42; v.x.x <- (() -> @c); let _ = need(@v.x.x); () }
+EOF
+assert_check_err_jobs "r14_p1_1_direct_app_p_cell_bad" "$TMP_DIR/r14_p1_1_direct_app_p_cell_bad.sdr" "Send" 1
+assert_check_err_jobs "r14_p1_1_direct_app_p_cell_bad" "$TMP_DIR/r14_p1_1_direct_app_p_cell_bad.sdr" "Send" 4
+
+cat > "$TMP_DIR/r14_p1_1_multistage_curried_bad.sdr" << 'EOF'
+data P a f g { x: f (g a) }
+data App2 h { x: h Cell }
+data App1 h { x: App2 (h Option) }
+data Root a { x: App1 (P a) }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root (() -> Int) = Root { x: App1 { x: App2 { x: P { x: Some(cell (() -> 3)) } } } }
+def main(): Void = {
+    let c = cell 42;
+    match v.x.x.x.x {
+        Some(slot) -> { slot <- (() -> @c); let _ = need(@slot); () },
+        None -> (),
+    }
+}
+EOF
+assert_check_err_jobs "r14_p1_1_multistage_curried_bad" "$TMP_DIR/r14_p1_1_multistage_curried_bad.sdr" "Send" 1
+assert_check_err_jobs "r14_p1_1_multistage_curried_bad" "$TMP_DIR/r14_p1_1_multistage_curried_bad.sdr" "Send" 4
+
+cat > "$TMP_DIR/r14_p1_1_wrap2_pa_cell_bad.sdr" << 'EOF'
+data P a g { x: g a }
+data Wrap2 h g { x: h g, aux: Option (g Int) }
+data App h { x: h Cell }
+data Root a { x: App (Wrap2 (P a)) }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root (() -> Int) = Root { x: App { x: Wrap2 { x: P { x: cell (() -> 3) }, aux: None } } }
+def main(): Void = { let c = cell 42; v.x.x.x.x <- (() -> @c); let _ = need(@v.x.x.x.x); () }
+EOF
+assert_check_err_jobs "r14_p1_1_wrap2_pa_cell_bad" "$TMP_DIR/r14_p1_1_wrap2_pa_cell_bad.sdr" "Send" 1
+assert_check_err_jobs "r14_p1_1_wrap2_pa_cell_bad" "$TMP_DIR/r14_p1_1_wrap2_pa_cell_bad.sdr" "Send" 4
+
+# Positive controls: `h Option` (plain, Stage-2 Dual decoy, direct root, & Wrap2)
+cat > "$TMP_DIR/r14_p1_1_app_pa_option_ok.sdr" << 'EOF'
+use std.str.intToStr
+data K1 g a { item: a, dummy: Option (g Int) }
+data K2 g a { item: g a }
+data M k g a { item: k g a, aux: Option (g Int) }
+data P a g { x: g a }
+data App h { x: h Option }
+data Root a { x: App (P a), d1: Option (M K1 Cell a), d2: Option (M K2 Option a) }
+def need(g: () ->[Send] Int): Int = g()
+def v: Root (() -> Int) = Root { x: App { x: P { x: Some(() -> 3) } }, d1: None, d2: None }
+def main(): Void = match v.x.x.x {
+    Some(f) -> printLn(intToStr(need(f))),
+    None -> (),
+}
+EOF
+assert_check_ok_jobs "r14_p1_1_app_pa_option_ok" "$TMP_DIR/r14_p1_1_app_pa_option_ok.sdr" 1
+assert_check_ok_jobs "r14_p1_1_app_pa_option_ok" "$TMP_DIR/r14_p1_1_app_pa_option_ok.sdr" 4
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r14_p1_1_app_pa_option_ok$EXE_EXT" "$TMP_DIR/r14_p1_1_app_pa_option_ok.sdr"
+assert_eq "r14_p1_1_app_pa_option_ok_native" "3" "$("$TMP_DIR/r14_p1_1_app_pa_option_ok$EXE_EXT")"
+
+cat > "$TMP_DIR/r14_p1_1_direct_app_p_option_ok.sdr" << 'EOF'
+data P a g { x: g a }
+data App h { x: h Option }
+def need(g: () ->[Send] Int): Int = g()
+def v: App (P (() -> Int)) = App { x: P { x: Some(() -> 3) } }
+def main(): Void = match v.x.x {
+    Some(f) -> { let _ = need(f); () },
+    None -> (),
+}
+EOF
+assert_check_ok_jobs "r14_p1_1_direct_app_p_option_ok" "$TMP_DIR/r14_p1_1_direct_app_p_option_ok.sdr" 1
+assert_check_ok_jobs "r14_p1_1_direct_app_p_option_ok" "$TMP_DIR/r14_p1_1_direct_app_p_option_ok.sdr" 4
+
+# 22.2 P1-2: `compoundSubtermMatchesAutoPos` pre-filter must retain unifiable HKT var heads (`f (() -> String)`)
+cat > "$TMP_DIR/r14_p1_2_lift_box_pod_ok.sdr" << 'EOF'
+use std.str.intToStr
+auto concept Pod a {}
+instance !Pod String
+data Box a { value: a }
+instance Pod (Box a)
+concept Lift f { def lift(dummy: f Int, x: a): f a }
+instance Lift Box { def lift(dummy, x) = Box { value: x } }
+def (Pod a) => need(x: a): Int = 1
+def (Lift f) => make(dummy: f Int, v: String): () -> Int = {
+    let b = lift(dummy, () -> v);
+    () -> { let _ = b; 1 }
+}
+def main(): Void = printLn(intToStr(need(make(Box { value: 2 }, "s"))))
+EOF
+assert_check_ok_jobs "r14_p1_2_lift_box_pod_ok" "$TMP_DIR/r14_p1_2_lift_box_pod_ok.sdr" 1
+assert_check_ok_jobs "r14_p1_2_lift_box_pod_ok" "$TMP_DIR/r14_p1_2_lift_box_pod_ok.sdr" 4
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r14_p1_2_lift_box_pod_ok$EXE_EXT" "$TMP_DIR/r14_p1_2_lift_box_pod_ok.sdr"
+assert_eq "r14_p1_2_lift_box_pod_ok_native" "1" "$("$TMP_DIR/r14_p1_2_lift_box_pod_ok$EXE_EXT")"
+
+cat > "$TMP_DIR/r14_p1_2_lift_box_spec_ok.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod String
+data Box a { value: a }
+data Wrapper f a { w: f a }
+concept Lift f { def lift(dummy: f Int, x: a): f a }
+def (Pod a) => need(x: a): Int = 1
+def (Lift f) => make(dummy: f Int, v: String): () -> Int = {
+    let b: Wrapper f (() -> String) = Wrapper { w: lift(dummy, () -> v) };
+    () -> { let _ = b; 1 }
+}
+instance Pod (Box (() -> String))
+instance Lift Box { def lift(dummy, x) = Box { value: x } }
+auto concept Other a {}
+instance Other (List a)
+def main(): Void = { let _ = need(make(Box { value: 2 }, "s")); () }
+EOF
+assert_check_ok_jobs "r14_p1_2_lift_box_spec_ok" "$TMP_DIR/r14_p1_2_lift_box_spec_ok.sdr" 1
+assert_check_ok_jobs "r14_p1_2_lift_box_spec_ok" "$TMP_DIR/r14_p1_2_lift_box_spec_ok.sdr" 4
+
+cat > "$TMP_DIR/r14_p1_2_lift_no_box_pod_bad.sdr" << 'EOF'
+auto concept Pod a {}
+instance !Pod String
+data Box a { value: a }
+concept Lift f { def lift(dummy: f Int, x: a): f a }
+instance Lift Box { def lift(dummy, x) = Box { value: x } }
+auto concept Other a {}
+instance Other (() -> Bool)
+def (Pod a) => need(x: a): Int = 1
+def (Lift f) => make(dummy: f Int, v: String): () -> Int = {
+    let b = lift(dummy, () -> v);
+    () -> { let _ = b; 1 }
+}
+def main(): Void = { let _ = need(make(Box { value: 2 }, "s")); () }
+EOF
+assert_check_err_jobs "r14_p1_2_lift_no_box_pod_bad" "$TMP_DIR/r14_p1_2_lift_no_box_pod_bad.sdr" "Pod" 1
+assert_check_err_jobs "r14_p1_2_lift_no_box_pod_bad" "$TMP_DIR/r14_p1_2_lift_no_box_pod_bad.sdr" "Pod" 4
+
+# 22.3 P1-3: Shared ADT field kind constraints (`f a` + `f Option`) solved before alias validation
+cat > "$TMP_DIR/r14_p1_3_k_before_w_simd_ok.sdr" << 'EOF'
+data F g { y: g Float32 }
+data H f a { x: f a, y: f Option }
+type Erase a = Int
+type K = Erase (H F (Simd L4))
+type W = H F Option
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r14_p1_3_k_before_w_simd_ok" "$TMP_DIR/r14_p1_3_k_before_w_simd_ok.sdr" 1
+assert_check_ok_jobs "r14_p1_3_k_before_w_simd_ok" "$TMP_DIR/r14_p1_3_k_before_w_simd_ok.sdr" 4
+
+cat > "$TMP_DIR/r14_p1_3_k_first_no_w_simd_ok.sdr" << 'EOF'
+type Erase a = Int
+type K = Erase (H F (Simd L4))
+data H f a { x: f a, y: f Option }
+data F g { y: g Float32 }
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+assert_check_ok_jobs "r14_p1_3_k_first_no_w_simd_ok" "$TMP_DIR/r14_p1_3_k_first_no_w_simd_ok.sdr" 1
+assert_check_ok_jobs "r14_p1_3_k_first_no_w_simd_ok" "$TMP_DIR/r14_p1_3_k_first_no_w_simd_ok.sdr" 4
+
+cat > "$TMP_DIR/r14_p1_3_carray_ok.sdr" << 'EOF'
+type Erase a = Int
+type K = Erase (H F (CArray N4))
+data H f a { x: f a, y: f Option }
+data F g { y: g Int }
+def id(x: K): Int = x
+def main(): Void = ()
+EOF
+for jobs in 1 4; do
+    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r14_p1_3_carray_ok.sdr" >/dev/null 2>&1; then
+        echo "FAIL [r14_p1_3_carray_ok j=$jobs]: expected --freestanding OK" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+done
+
+echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13 & R14 regressions)"
