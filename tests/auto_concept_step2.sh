@@ -1,0 +1,834 @@
+#!/bin/sh
+# End-to-end regression suite for Sidra `auto concept` + `Cap(c, T)` Step 2:
+# Directional capability flow `flow(actual, expected)` + ADT parameter variance.
+set -eu
+
+SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
+SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
+case "$SIDRA_BIN" in
+    /*) ;;
+    *) SIDRA_BIN="$PWD/$SIDRA_BIN" ;;
+esac
+case "$SIDRA_RUNTIME" in
+    /*) ;;
+    *) SIDRA_RUNTIME="$PWD/$SIDRA_RUNTIME" ;;
+esac
+EXE_EXT="${EXE_EXT:-}"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_auto_concept_step2.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+PASS=0
+
+assert_eq() {
+    local name="$1"
+    local expected="$2"
+    local actual="$3"
+    if [ "$expected" != "$actual" ]; then
+        echo "FAIL [$name]: expected '$expected', got '$actual'" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+}
+
+assert_check_ok_jobs() {
+    local name="$1"
+    local file="$2"
+    local jobs="$3"
+    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache "$file" >/dev/null 2>&1; then
+        echo "FAIL [$name jobs=$jobs]: expected check to succeed for $file" >&2
+        SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache "$file" >&2 || true
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+}
+
+assert_check_ok() {
+    assert_check_ok_jobs "$1" "$2" 1
+    assert_check_ok_jobs "$1" "$2" 4
+}
+
+assert_check_err_jobs() {
+    local name="$1"
+    local file="$2"
+    local expected="$3"
+    local jobs="$4"
+    set +e
+    local out
+    out="$(SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache "$file" 2>&1)"
+    local rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        echo "FAIL [$name jobs=$jobs]: expected check to fail, got OK" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$out" | grep -q "$expected"; then
+        echo "FAIL [$name jobs=$jobs]: expected error matching '$expected', got:" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+    fi
+    if printf '%s\n' "$out" | grep -q "at byte "; then
+        echo "FAIL [$name jobs=$jobs]: raw 'at byte N' leaked in diagnostic:" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+}
+
+assert_check_err() {
+    assert_check_err_jobs "$1" "$2" "$3" 1
+    assert_check_err_jobs "$1" "$2" "$3" 4
+}
+
+# ============================================================================
+# 1. Core positive E2E (compile + run native):
+#    Strong -> weak flow across if/match/List/Option/Result/Tuple/ImmArray/Task,
+#    ModeAdt struct init & update, slot <- sendFn, cell sendFn + overwrite,
+#    polymorphic pick, unannotated HOF, contravariant HOF & ADT, custom auto concepts.
+# ============================================================================
+cat > "$TMP_DIR/positive_e2e.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.listMap
+use std.str.intToStr
+use std.conc.{spawn, await}
+
+pub auto concept Base a {}
+pub auto concept (Base a) => Derived a {}
+pub auto concept Pod a {}
+
+instance !Pod String
+instance !Base String
+
+pub data Handler {
+    run: () -> Int,
+    aux: () -> Int,
+}
+
+pub data Contra a {
+    consume: a -> Int,
+}
+
+def pick(cond: Bool, a: t, b: t): t = if (cond) a else b
+
+def runLocal(f: () -> Int): Int = f()
+
+def callWithSend(hof: (() ->[Send] Int) -> Int): Int = hof(() -> 10)
+def takesAny(f: () -> Int): Int = f()
+
+def useContra(c: Contra (() ->[Send] Int)): Int = (c.consume)(() -> 7)
+
+def testParam(cond: Bool, sendFn: () ->[Send] Int): Int = {
+    let c = cell 100;
+    let localFn = () -> @c;
+
+    // 1. Both branch orders of `if` without polluting `sendFn`
+    let f1 = if (cond) sendFn else localFn;
+    let f2 = if (!cond) localFn else sendFn;
+
+    // 2. `match` arms mixing strong & weak (both orders)
+    let f3 = match cond {
+        true -> sendFn,
+        false -> localFn,
+    };
+    let f4 = match cond {
+        true -> localFn,
+        false -> sendFn,
+    };
+
+    // 3. List literals (both orders)
+    let xs1 = [sendFn, localFn];
+    let xs2 = [localFn, sendFn];
+    let ys = listMap(xs1, g -> g());
+    let _ = listMap(xs2, g -> g());
+
+    // 4. Option / Result / Tuple
+    let opt = if (cond) Some(sendFn) else Some(localFn);
+    let oVal = match opt {
+        Some(g) -> g(),
+        None -> 0,
+    };
+    let res: Result (() -> Int) String = if (cond) Ok(sendFn) else Ok(localFn);
+    let rVal = match res {
+        Ok(g) -> g(),
+        Err(_) -> 0,
+    };
+    let tup = if (cond) (sendFn, 1) else (localFn, 2);
+    let (tf, _) = tup;
+
+    // 5. `let` weakening & `slot <- sendFn` & `let slot = cell sendFn; slot <- localFn`
+    let weak: () -> Int = sendFn;
+    let slot = cell localFn;
+    slot <- sendFn;
+    let s2 = cell sendFn;
+    s2 <- localFn;
+
+    // 6. Polymorphic `pick` & higher-order `runLocal` & unannotated HOF
+    let p = pick(cond, sendFn, localFn);
+    let rl = runLocal(sendFn);
+    let applyBoth = h -> h(sendFn) + h(localFn);
+    let ab = applyBoth(g -> g());
+
+    // 7. Covariant `ModeAdt` construction, `if`, and record update
+    let sendH = Handler { run: sendFn, aux: () -> 1 };
+    let localH = Handler { run: localFn, aux: () -> 2 };
+    let mixedH = if (cond) sendH else localH;
+    let updH = Handler { ..sendH, aux: localFn };
+    let hVal = (mixedH.run)() + (updH.aux)();
+
+    // 8. `sendFn` and `sendH` remain unpolluted `Send`!
+    let t1 = spawn(sendFn);
+    let t2 = spawn(() -> (sendH.run)());
+    let headY = match ys {
+        Cons(h, _) -> h,
+        Nil -> 0,
+    };
+    f1() + f2() + f3() + f4() + headY + oVal + rVal + tf() + weak() + (@slot)() + (@s2)() + p() + rl + ab + hVal + await(t1) + await(t2)
+}
+
+def testFreshSymmetry(cond: Bool, x) = {
+    let c = cell 5;
+    let localFn = () -> @c;
+    let g = if (cond) x else localFn;
+    await(spawn(x)) + g()
+}
+
+def testPendingField(cond: Bool, f: Handler -> Int): Int = f(Handler { run: () -> 9, aux: () -> 1 })
+
+def testCustomAuto(cond: Bool, dFn: () ->[Derived] Int): Int = {
+    let s = "non-base";
+    let weakFn = () -> strLen(s);
+    let chosen = if (cond) dFn else weakFn;
+    let asBase: () ->[Base] Int = dFn;
+    chosen() + asBase()
+}
+
+def main(): Void = {
+    let r1 = testParam(true, () -> 1);
+    let r2 = testFreshSymmetry(true, () -> 3);
+    let cLocal = cell 2;
+    let localFn = () -> @cLocal;
+    let r3 = testPendingField(true, h -> {
+        let g = if (true) h.run else localFn;
+        g() + await(spawn(h.run))
+    });
+    let r4 = callWithSend(takesAny);
+    let anyContra: Contra (() -> Int) = Contra { consume: f -> f() + 1 };
+    let r5 = useContra(anyContra);
+    let r6 = testCustomAuto(true, () -> 4);
+    printLn(intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3) + ":" + intToStr(r4) + ":" + intToStr(r5) + ":" + intToStr(r6))
+}
+EOF
+assert_check_ok "positive_e2e" "$TMP_DIR/positive_e2e.sdr"
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/positive_e2e$EXE_EXT" "$TMP_DIR/positive_e2e.sdr"
+out="$("$TMP_DIR/positive_e2e$EXE_EXT")"
+assert_eq "positive_e2e_run" "415:6:18:10:8:8" "$out"
+
+# ============================================================================
+# 2. Weak -> Strong Soundness Rejection (MUST FAIL!)
+# ============================================================================
+
+# 2.1 spawn(if (cond) sendFn else localFn)
+cat > "$TMP_DIR/neg_if_spawn_1.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
+    let c = cell 0;
+    let localFn = () -> @c;
+    let chosen = if (cond) sendFn else localFn;
+    await(spawn(chosen))
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_if_spawn_1" "$TMP_DIR/neg_if_spawn_1.sdr" "No instance of 'Send'"
+
+# 2.2 spawn(if (cond) localFn else sendFn)
+cat > "$TMP_DIR/neg_if_spawn_2.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
+    let c = cell 0;
+    let localFn = () -> @c;
+    let chosen = if (cond) localFn else sendFn;
+    await(spawn(chosen))
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_if_spawn_2" "$TMP_DIR/neg_if_spawn_2.sdr" "No instance of 'Send'"
+
+# 2.3 match joining sendFn and localFn, then spawn
+cat > "$TMP_DIR/neg_match_spawn.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def bad(x: Int, sendFn: () ->[Send] Int): Int = {
+    let c = cell 0;
+    let chosen = match x {
+        0 -> sendFn,
+        _ -> () -> @c,
+    };
+    await(spawn(chosen))
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_match_spawn" "$TMP_DIR/neg_match_spawn.sdr" "No instance of 'Send'"
+
+# 2.4 [sendFn, localFn] passed where Send list is required
+cat > "$TMP_DIR/neg_list_send.sdr" << 'EOF'
+def (Send a) => needSend(x: a): Void = ()
+def bad(sendFn: () ->[Send] Int): Void = {
+    let c = cell 0;
+    let xs = [sendFn, () -> @c];
+    needSend(xs)
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_list_send" "$TMP_DIR/neg_list_send.sdr" "No instance of 'Send'"
+
+# 2.5 Option joining Some(sendFn) and Some(localFn), unpacked and spawned
+cat > "$TMP_DIR/neg_option_spawn.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.conc.{spawn, await}
+def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
+    let c = cell 0;
+    let opt = if (cond) Some(sendFn) else Some(() -> @c);
+    match opt {
+        Some(f) -> await(spawn(f)),
+        None -> 0,
+    }
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_option_spawn" "$TMP_DIR/neg_option_spawn.sdr" "No instance of 'Send'"
+
+# 2.6 Returning weak join from ->[Send] annotated def
+cat > "$TMP_DIR/neg_ret_send.sdr" << 'EOF'
+def bad(cond: Bool, sendFn: () ->[Send] Int): () ->[Send] Int = {
+    let c = cell 0;
+    if (cond) sendFn else () -> @c
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_ret_send" "$TMP_DIR/neg_ret_send.sdr" "No instance of 'Send'"
+
+# 2.7 cell sendFn overwritten with localFn, then spawn(@slot)
+cat > "$TMP_DIR/neg_cell_overwrite_spawn.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def bad(sendFn: () ->[Send] Int): Int = {
+    let c = cell 0;
+    let slot = cell sendFn;
+    slot <- () -> @c;
+    await(spawn(@slot))
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_cell_overwrite_spawn" "$TMP_DIR/neg_cell_overwrite_spawn.sdr" "No instance of 'Send'"
+
+# 2.8 Writing localFn into Cell (() ->[Send] Int)
+cat > "$TMP_DIR/neg_send_cell_write_local.sdr" << 'EOF'
+def mkSendSlot(): Cell (() ->[Send] Int) = cell (() -> 42)
+def bad(): Void = {
+    let c = cell 0;
+    let s = mkSendSlot();
+    s <- () -> @c;
+    ()
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_send_cell_write_local" "$TMP_DIR/neg_send_cell_write_local.sdr" "No instance of 'Send'"
+
+# 2.9 Explicit constrained rigid capability c cannot flow to ->[Send]
+cat > "$TMP_DIR/neg_rigid_cap_to_send.sdr" << 'EOF'
+def (NoScoped c) => bad(f: () ->[c] Int): () ->[Send] Int = f
+def main(): Void = ()
+EOF
+assert_check_err "neg_rigid_cap_to_send" "$TMP_DIR/neg_rigid_cap_to_send.sdr" "Unsatisfied constraint 'Send'"
+
+# 2.10 Distinct rigid capabilities with Send on target
+cat > "$TMP_DIR/neg_two_rigid_cap_send.sdr" << 'EOF'
+def (Send c2) => bad(f: () ->[c1] Int): () ->[c2] Int = f
+def main(): Void = ()
+EOF
+assert_check_err "neg_two_rigid_cap_send" "$TMP_DIR/neg_two_rigid_cap_send.sdr" "Unsatisfied constraint 'Send'"
+
+# ============================================================================
+# 3. Invariant Containers, Mixed-Polarity ADTs, Contravariance & HKT Soundness
+# ============================================================================
+
+# 3.1 Cell invariance: if (cond) sendSlot else localSlot
+cat > "$TMP_DIR/neg_cell_inv_if.sdr" << 'EOF'
+def mkSendSlot(): Cell (() ->[Send] Int) = cell (() -> 42)
+def mkLocalSlot(): Cell (() -> Int) = {
+    let c = cell 0;
+    cell (() -> @c)
+}
+def bad(cond: Bool): Void = {
+    let s = if (cond) mkSendSlot() else mkLocalSlot();
+    let _ = @s;
+    ()
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_cell_inv_if" "$TMP_DIR/neg_cell_inv_if.sdr" "No instance of 'Send'"
+
+# 3.2 Cell invariance: passing Cell (() ->[Send] Int) to Cell (() -> Int)
+cat > "$TMP_DIR/neg_cell_inv_param.sdr" << 'EOF'
+def takeWeak(s: Cell (() -> Int)): Void = {
+    let c = cell 0;
+    s <- () -> @c
+}
+def mkSendSlot(): Cell (() ->[Send] Int) = cell (() -> 42)
+def bad(): Void = takeWeak(mkSendSlot())
+def main(): Void = ()
+EOF
+assert_check_err "neg_cell_inv_param" "$TMP_DIR/neg_cell_inv_param.sdr" "No instance of 'Send'"
+
+# 3.3 Cell invariance (unsealed local slots): aliasing sendSlot and writing localFn
+cat > "$TMP_DIR/neg_cell_inv_alias.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
+    let c = cell 0;
+    let sendSlot = cell sendFn;
+    let localSlot = cell (() -> @c);
+    let chosen = if (cond) sendSlot else localSlot;
+    chosen <- () -> @c;
+    await(spawn(@sendSlot))
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_cell_inv_alias" "$TMP_DIR/neg_cell_inv_alias.sdr" "No instance of 'Send'"
+
+# 3.4 MutArray invariance
+cat > "$TMP_DIR/neg_mutarray_inv.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
+    let c = cell 0;
+    let a1 = arrayNew(1, sendFn);
+    let a2 = arrayNew(1, () -> @c);
+    let a = if (cond) a1 else a2;
+    arraySet(a, 0, () -> @c);
+    await(spawn(arrayGet(a1, 0)))
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_mutarray_inv" "$TMP_DIR/neg_mutarray_inv.sdr" "No instance of 'Send'"
+
+# 3.5 Vec invariance (ADT wrapping Cell (MutArray a))
+cat > "$TMP_DIR/neg_vec_inv.sdr" << 'EOF'
+use std.vec.{Vec, vecNew, vecPush, vecGetOr}
+use std.conc.{spawn, await}
+def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
+    let c = cell 0;
+    let v1: Vec (() ->[Send] Int) = vecNew();
+    vecPush(v1, sendFn);
+    let v2: Vec (() -> Int) = vecNew();
+    vecPush(v2, () -> @c);
+    let v = if (cond) v1 else v2;
+    let f = vecGetOr(v, 0, () -> 0);
+    f()
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_vec_inv" "$TMP_DIR/neg_vec_inv.sdr" "No instance of 'Send'"
+
+# 3.6 User mutable wrapper invariance
+cat > "$TMP_DIR/neg_mutwrap_inv.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data MutBox a { inner: Cell a }
+def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
+    let c = cell 0;
+    let b1 = MutBox { inner: cell sendFn };
+    let b2 = MutBox { inner: cell (() -> @c) };
+    let b = if (cond) b1 else b2;
+    b.inner <- () -> @c;
+    await(spawn(@(b1.inner)))
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_mutwrap_inv" "$TMP_DIR/neg_mutwrap_inv.sdr" "No instance of 'Send'"
+
+# 3.7 Immutable mixed-polarity ADT (`data Both a { f: a -> a }`) is invariant
+cat > "$TMP_DIR/neg_both_inv.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Both a { transform: a -> a }
+def bad(cond: Bool): Int = {
+    let c = cell 0;
+    let bSend: Both (() ->[Send] Int) = Both { transform: f -> { let _ = spawn(f); f } };
+    let bLocal: Both (() -> Int) = Both { transform: f -> f };
+    let b = if (cond) bSend else bLocal;
+    ((b.transform)(() -> @c))()
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_both_inv" "$TMP_DIR/neg_both_inv.sdr" "No instance of 'Send'"
+
+# 3.8 Invariant ModeAdt (`data ConsumerM { g: (() -> Int) -> Int }`) cannot weaken contravariant param
+cat > "$TMP_DIR/neg_inv_modeadt.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data ConsumerM { g: (() -> Int) -> Int }
+def bad(cond: Bool): Int = {
+    let c = cell 0;
+    let cmSend = ConsumerM { g: cb -> await(spawn(cb)) };
+    let cmLocal = ConsumerM { g: cb -> cb() };
+    let cm = if (cond) cmSend else cmLocal;
+    (cm.g)(() -> @c)
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_inv_modeadt" "$TMP_DIR/neg_inv_modeadt.sdr" "No instance of 'Send'"
+
+# 3.9 Contravariant ADT wrong direction: Contra (() ->[Send] Int) cannot flow into Contra (() -> Int)
+cat > "$TMP_DIR/neg_contra_wrong_dir.sdr" << 'EOF'
+use std.conc.{spawn, await}
+data Contra a { run: a -> Int }
+def feedLocal(c: Contra (() -> Int)): Int = {
+    let x = cell 0;
+    (c.run)(() -> @x)
+}
+def bad(): Int = {
+    let cSend: Contra (() ->[Send] Int) = Contra { run: cb -> await(spawn(cb)) };
+    feedLocal(cSend)
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_contra_wrong_dir" "$TMP_DIR/neg_contra_wrong_dir.sdr" "No instance of 'Send'"
+
+# 3.10 Higher-order contravariance: callWithLocal(takesSend) MUST FAIL
+cat > "$TMP_DIR/neg_hof_contra.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def callWithLocal(hof: (() -> Int) -> Int): Int = {
+    let c = cell 0;
+    hof(() -> @c)
+}
+def takesSend(f: () ->[Send] Int): Int = await(spawn(f))
+def bad(): Int = callWithLocal(takesSend)
+def main(): Void = ()
+EOF
+assert_check_err "neg_hof_contra" "$TMP_DIR/neg_hof_contra.sdr" "No instance of 'Send'"
+
+# 3.11 Higher-order `if`: if (cond) hofSend else hofLocal called with localFn MUST FAIL
+cat > "$TMP_DIR/neg_hof_if_local.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def hofSend(cb: () ->[Send] Int): Int = await(spawn(cb))
+def hofLocal(cb: () -> Int): Int = cb()
+def bad(cond: Bool): Int = {
+    let c = cell 0;
+    let h = if (cond) hofSend else hofLocal;
+    h(() -> @c)
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_hof_if_local" "$TMP_DIR/neg_hof_if_local.sdr" "No instance of 'Send'"
+
+# 3.12 Unknown HKT constructor stays invariant (cannot weaken Cell via generic f)
+cat > "$TMP_DIR/neg_hkt_inv.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def coerceHkt(x: f (() ->[Send] Int)): f (() -> Int) = x
+def main(): Void = {
+    let c = cell 0;
+    let sendSlot: Cell (() ->[Send] Int) = cell (() -> 42);
+    let weakSlot = coerceHkt(sendSlot);
+    weakSlot <- () -> @c;
+    let _ = await(spawn(@sendSlot));
+    ()
+}
+EOF
+assert_check_err "neg_hkt_inv" "$TMP_DIR/neg_hkt_inv.sdr" "No instance of 'Send'"
+
+# 3.13 Unused phantom type parameter stays invariant (cannot weaken/forge witness)
+cat > "$TMP_DIR/neg_phantom_inv.sdr" << 'EOF'
+data Phantom a { Phantom }
+def (Send a) => needSendP(p: Phantom a): Void = ()
+def mkP(_: a): Phantom a = Phantom
+def bad(): Void = {
+    let c = cell 0;
+    let localFn = () -> @c;
+    let p2 = mkP(localFn);
+    needSendP(p2)
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_phantom_inv" "$TMP_DIR/neg_phantom_inv.sdr" "No instance of 'Send'"
+
+# 3.14 MVar and Chan invariance (using Pod so Send holds on both; only invariance catches the alias!)
+cat > "$TMP_DIR/neg_mvar_inv.sdr" << 'EOF'
+use std.conc.{MVar, mvarNew, mvarPut, mvarTake}
+auto concept Pod a {}
+instance !Pod String
+def bad(cond: Bool, s: String): Int = {
+    let m1: MVar (() ->[Send, Pod] Int) = mvarNew(() -> 1);
+    let m2: MVar (() ->[Send] Int) = mvarNew(() -> strLen(s));
+    let m = if (cond) m1 else m2;
+    let _ = mvarTake(m);
+    mvarPut(m, () -> strLen(s));
+    let f: () ->[Pod] Int = mvarTake(m1);
+    f()
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_mvar_inv" "$TMP_DIR/neg_mvar_inv.sdr" "does not satisfy auto concept 'Pod'"
+
+cat > "$TMP_DIR/neg_chan_inv.sdr" << 'EOF'
+use std.conc.{Chan, chanNew, chanSend, chanRecv}
+use std.option.{Option, Some, None}
+auto concept Pod a {}
+instance !Pod String
+def bad(cond: Bool, s: String): Int = {
+    let ch1: Chan (() ->[Send, Pod] Int) = chanNew(4);
+    let ch2: Chan (() ->[Send] Int) = chanNew(4);
+    let ch = if (cond) ch1 else ch2;
+    let _ = chanSend(ch, () -> strLen(s));
+    match chanRecv(ch1) {
+        Some(f) -> { let g: () ->[Pod] Int = f; g() },
+        None -> 0,
+    }
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_chan_inv" "$TMP_DIR/neg_chan_inv.sdr" "does not satisfy auto concept 'Pod'"
+
+# 3.15 ImmArray, Task, GCHandle covariance + monomorphic makeSendFn()
+cat > "$TMP_DIR/pos_cov_builtins_mono.sdr" << 'EOF'
+use std.conc.{Task, spawn, await}
+use sys.gc.{pin, deref, unpin}
+
+def makeSendFn(): () ->[Send] Int = () -> 17
+
+def test(cond: Bool): Int = {
+    let c = cell 3;
+    let localFn = () -> @c;
+    let sendFn = makeSendFn();
+    let f = if (cond) sendFn else localFn;
+    let aSend: ImmArray (() ->[Send] Int) = arrayFreeze(arrayNew(1, sendFn));
+    let aLocal: ImmArray (() -> Int) = arrayFreeze(arrayNew(1, localFn));
+    let aMix = if (cond) aSend else aLocal;
+    let hSend = pin(sendFn);
+    let hLocal = pin(localFn);
+    let hMix = if (cond) hSend else hLocal;
+    let v = f() + (immArrayGet(aMix, 0))() + (deref(hMix))() + await(spawn(sendFn)) + await(spawn(immArrayGet(aSend, 0)));
+    unpin(hSend);
+    unpin(hLocal);
+    v
+}
+def main(): Void = {
+    if (test(true) != 85) panic("bad cov builtins") else ()
+}
+EOF
+assert_check_ok "pos_cov_builtins_mono" "$TMP_DIR/pos_cov_builtins_mono.sdr"
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/pos_cov_builtins_mono$EXE_EXT" "$TMP_DIR/pos_cov_builtins_mono.sdr"
+"$TMP_DIR/pos_cov_builtins_mono$EXE_EXT"
+PASS=$((PASS + 1))
+
+# 3.16 ImmArray / Task weak -> strong MUST FAIL
+cat > "$TMP_DIR/neg_immarray_weak_to_strong.sdr" << 'EOF'
+use std.conc.{spawn, await}
+def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
+    let c = cell 0;
+    let aSend: ImmArray (() ->[Send] Int) = arrayFreeze(arrayNew(1, sendFn));
+    let aLocal: ImmArray (() -> Int) = arrayFreeze(arrayNew(1, () -> @c));
+    let aMix = if (cond) aSend else aLocal;
+    await(spawn(immArrayGet(aMix, 0)))
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_immarray_weak_to_strong" "$TMP_DIR/neg_immarray_weak_to_strong.sdr" "No instance of 'Send'"
+
+# ============================================================================
+# 4. ScopedPtr Escape Rejection through Directional Flow
+# ============================================================================
+cat > "$TMP_DIR/neg_scoped_if.sdr" << 'EOF'
+use sys.ffi.{withStack, readI64Le}
+def bad(cond: Bool, sendFn: () ->[Send] Int): () -> Int =
+    withStack(8, p -> if (cond) sendFn else () -> readI64Le(p, 0))
+def main(): Void = ()
+EOF
+assert_check_err "neg_scoped_if" "$TMP_DIR/neg_scoped_if.sdr" "NoScoped"
+
+cat > "$TMP_DIR/neg_scoped_slot.sdr" << 'EOF'
+use sys.ffi.{withStack, readI64Le}
+def bad(): Void = {
+    let slot = cell (() -> 0);
+    withStack(8, p -> {
+        slot <- () -> readI64Le(p, 0);
+        ()
+    })
+}
+def main(): Void = ()
+EOF
+assert_check_err "neg_scoped_slot" "$TMP_DIR/neg_scoped_slot.sdr" "NoScoped"
+
+cat > "$TMP_DIR/neg_scoped_modeadt.sdr" << 'EOF'
+use sys.ffi.{withStack, readI64Le}
+data Handler { run: () -> Int, aux: () -> Int }
+def bad(): Handler =
+    withStack(8, p -> Handler { run: () -> readI64Le(p, 0), aux: () -> 1 })
+def main(): Void = ()
+EOF
+assert_check_err "neg_scoped_modeadt" "$TMP_DIR/neg_scoped_modeadt.sdr" "NoScoped"
+
+# ============================================================================
+# 5. Declaration-Order Independence (forward ADT references in both orders)
+# ============================================================================
+for order in fwd rev; do
+    f="$TMP_DIR/decl_order_${order}.sdr"
+    if [ "$order" = "fwd" ]; then
+        cat > "$f" << 'EOF'
+use std.conc.{spawn, await}
+data Outer a { inner: MutWrap a }
+data MutWrap a { c: Cell a }
+def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
+    let x = cell 0;
+    let o1 = Outer { inner: MutWrap { c: cell sendFn } };
+    let o2 = Outer { inner: MutWrap { c: cell (() -> @x) } };
+    let o = if (cond) o1 else o2;
+    o.inner.c <- () -> @x;
+    await(spawn(@(o1.inner.c)))
+}
+def main(): Void = ()
+EOF
+    else
+        cat > "$f" << 'EOF'
+use std.conc.{spawn, await}
+data MutWrap a { c: Cell a }
+data Outer a { inner: MutWrap a }
+def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
+    let x = cell 0;
+    let o1 = Outer { inner: MutWrap { c: cell sendFn } };
+    let o2 = Outer { inner: MutWrap { c: cell (() -> @x) } };
+    let o = if (cond) o1 else o2;
+    o.inner.c <- () -> @x;
+    await(spawn(@(o1.inner.c)))
+}
+def main(): Void = ()
+EOF
+    fi
+    assert_check_err "decl_order_${order}" "$f" "No instance of 'Send'"
+done
+
+# ============================================================================
+# 6. Cross-Module + `.sdri` Cache + `SIDRA_JOBS=1` vs `SIDRA_JOBS=4` Parity
+# ============================================================================
+PKG_DIR="$TMP_DIR/xmod_pkg"
+mkdir -p "$PKG_DIR/src/lib"
+cat > "$PKG_DIR/sidra.toml" << 'EOF'
+name = "xmod_step2"
+version = "0.1.0"
+EOF
+
+cat > "$PKG_DIR/src/lib/flowlib.sdr" << 'EOF'
+use std.conc.{spawn, await}
+
+pub data Handler {
+    run: () -> Int,
+    aux: () -> Int,
+}
+
+pub data Contra a {
+    consume: a -> Int,
+}
+
+pub data MutWrap a {
+    slot: Cell a,
+}
+
+pub def callWithLocal(hof: (() -> Int) -> Int): Int = {
+    let c = cell 0;
+    hof(() -> @c)
+}
+
+pub def callWithSend(hof: (() ->[Send] Int) -> Int): Int = hof(() -> 11)
+
+pub def useContra(c: Contra (() ->[Send] Int)): Int = (c.consume)(() -> 5)
+
+pub def takesSend(f: () ->[Send] Int): Int = await(spawn(f))
+
+pub def chooseWeak(cond: Bool, sendFn: () ->[Send] Int): () -> Int = {
+    let c = cell 7;
+    if (cond) sendFn else () -> @c
+}
+EOF
+
+cat > "$PKG_DIR/src/main.sdr" << 'EOF'
+use lib.flowlib.{Handler, Contra, callWithSend, useContra, chooseWeak}
+use std.conc.{spawn, await}
+
+def main(): Void = {
+    let c = cell 3;
+    let localFn = () -> @c;
+    let sendFn: () ->[Send] Int = () -> 9;
+    let h1 = Handler { run: sendFn, aux: () -> 1 };
+    let h2 = Handler { run: localFn, aux: () -> 2 };
+    let hm = if (true) h1 else h2;
+    let w = chooseWeak(true, sendFn);
+    let r1 = callWithSend(f -> f());
+    let anyC: Contra (() -> Int) = Contra { consume: f -> f() };
+    let r2 = useContra(anyC);
+    let r3 = await(spawn(sendFn)) + await(spawn(h1.run)) + (hm.run)() + w() + r1 + r2;
+    if (r3 != 43) panic("bad xmod result") else ()
+}
+EOF
+
+# Check cold (--no-cache) & warm (.sdri) under SIDRA_JOBS=1 and SIDRA_JOBS=4
+(cd "$PKG_DIR" && SIDRA_JOBS=1 "$SIDRA_BIN" check --no-cache >/dev/null 2>&1) || { echo "FAIL [xmod_ok_cold_j1]" >&2; exit 1; }
+PASS=$((PASS + 1))
+(cd "$PKG_DIR" && SIDRA_JOBS=4 "$SIDRA_BIN" check --no-cache >/dev/null 2>&1) || { echo "FAIL [xmod_ok_cold_j4]" >&2; exit 1; }
+PASS=$((PASS + 1))
+(cd "$PKG_DIR" && SIDRA_JOBS=1 "$SIDRA_BIN" check >/dev/null 2>&1) || { echo "FAIL [xmod_ok_warm_j1]" >&2; exit 1; }
+PASS=$((PASS + 1))
+(cd "$PKG_DIR" && SIDRA_JOBS=4 "$SIDRA_BIN" check >/dev/null 2>&1) || { echo "FAIL [xmod_ok_warm_j4]" >&2; exit 1; }
+PASS=$((PASS + 1))
+
+# Negative cross-module check (must fail identically cold & warm under jobs=1 & jobs=4!)
+cat > "$PKG_DIR/src/main.sdr" << 'EOF'
+use lib.flowlib.{callWithLocal, takesSend}
+def main(): Void = {
+    let _ = callWithLocal(takesSend);
+    ()
+}
+EOF
+for mode in nocache warm; do
+    for j in 1 4; do
+        set +e
+        if [ "$mode" = "nocache" ]; then
+            out="$(cd "$PKG_DIR" && SIDRA_JOBS="$j" "$SIDRA_BIN" check --no-cache 2>&1)"
+        else
+            out="$(cd "$PKG_DIR" && SIDRA_JOBS="$j" "$SIDRA_BIN" check 2>&1)"
+        fi
+        rc=$?
+        set -e
+        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -q "No instance of 'Send'"; then
+            echo "FAIL [xmod_neg_hof_${mode}_j${j}]: expected Send error, rc=$rc out=$out" >&2
+            exit 1
+        fi
+        PASS=$((PASS + 1))
+    done
+done
+
+# Negative cross-module MutWrap invariance check (warm & cold)
+cat > "$PKG_DIR/src/main.sdr" << 'EOF'
+use lib.flowlib.MutWrap
+use std.conc.{spawn, await}
+def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
+    let c = cell 0;
+    let m1 = MutWrap { slot: cell sendFn };
+    let m2 = MutWrap { slot: cell (() -> @c) };
+    let m = if (cond) m1 else m2;
+    m.slot <- () -> @c;
+    await(spawn(@(m1.slot)))
+}
+def main(): Void = ()
+EOF
+for mode in nocache warm; do
+    for j in 1 4; do
+        set +e
+        if [ "$mode" = "nocache" ]; then
+            out="$(cd "$PKG_DIR" && SIDRA_JOBS="$j" "$SIDRA_BIN" check --no-cache 2>&1)"
+        else
+            out="$(cd "$PKG_DIR" && SIDRA_JOBS="$j" "$SIDRA_BIN" check 2>&1)"
+        fi
+        rc=$?
+        set -e
+        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -q "No instance of 'Send'"; then
+            echo "FAIL [xmod_neg_mutwrap_${mode}_j${j}]: expected Send error, rc=$rc out=$out" >&2
+            exit 1
+        fi
+        PASS=$((PASS + 1))
+    done
+done
+
+echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri & SIDRA_JOBS=1/4 parity)"

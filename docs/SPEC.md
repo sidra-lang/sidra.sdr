@@ -184,11 +184,16 @@ Sidra supports two execution forms:
 - **Concurrency**: `AtomicInt`, `MVar a`, `Chan a`, `Task a`, `Actor s`.
 - **Generic Representation**: `Unit`, `Field l a`, `Ctor l a`, `Datatype l a`, `CStruct l a`, `Proxy a`, `Prod a b`, `Sum a b` (`InL`/`InR`).
 
-### 5.2 Function Types & Capture Capabilities (`->[P]`, `Cap(c, T)`)
+### 5.2 Function Types, Capture Capabilities (`->[P]`, `Cap(c, T)`) & Directional Flow
 Every function type carries a compile-time-erased capture capability variable `c` (`a ->[c] b`):
 - Plain `a -> b` allocates a fresh unconstrained capability variable `c` (zero surface noise).
 - `a ->[P] b` and `a ->[P1, P2] b` require the closure's capture capability `c` to satisfy each listed `auto concept` (`P c`).
 - Every value of type `T` captured by a closure (including local bindings and depth-0 top-level global values accessed directly or transitively through callees/concept instances) contributes an internal `$builtin.Cap(c, T)` obligation: for any `auto concept P`, `P c => P T`.
+- **Directional capability flow & ADT parameter variance**: Value type skeletons always unify via Hindley-Milner equality, while capability slots (`TyArr` capture capability and closure-bearing ADT capability parameters) flow directionally via `$builtin.Cap(expected, actual)` according to computed ADT parameter variance:
+  - Function arrows are **covariant** in their capability and return type, and **contravariant** in their parameter types.
+  - Tuples, `ImmArray`, `Task`, `GCHandle`, and immutable ADTs whose parameters occur only covariantly (`Option`, `List`, `Result`, etc.) are **covariant**; ADTs whose parameters occur only in contravariant positions are **contravariant**.
+  - Mutable containers (`Cell`, `MutArray`, `MVar`, `Chan`, `Actor`, and ADTs containing them such as `Vec`/`Map`), mixed-polarity ADTs, under-applied/unknown HKT constructors, and unused phantom parameters are strictly **invariant** (exact capability equality).
+  - Consequently, stronger closures (e.g. `Send`) flow directly into weaker positions (`if`/`match` branches, list literals, `Option`, higher-order arguments, `slot <- sendFn`) without backward pollution or manual `x -> f(x)` wrappers, while weaker closures are soundly rejected from stronger positions and mutable-container aliasing stays invariant.
 - All capability variables, `auto concept` constraints, and `$builtin.Cap` obligations are completely erased after typechecking (zero monomorphization or runtime overhead).
 
 ### 5.3 Algebraic Data Types & Type Aliases

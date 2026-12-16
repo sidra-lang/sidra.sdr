@@ -57,7 +57,7 @@ use infer.unify.{
     freshVar, freshModeVar, typeErr, typeErrHint, typeErrNotes, returnPatErr,
     applyExplicitSubst, applyExplicitSubstList,
     zonkType, zonkTypeList, zonkScheme,
-    unifyTypeLists, unifyTypes,
+    unifyTypeLists, unifyTypes, flowTypes, adtArgVarianceAtApp, combineFlowDir,
     renameTypeListForOverlap, overlapUnifyLists, overlapZonkList,
     expandTypeListInner, expandScheme, buildPairMap, isTypeArgMutablePosAtApp,
     freshKindVar, zonkKind, unifyKinds, defaultKindToStar,
@@ -104,26 +104,76 @@ def canDropOuterCapOnDirectCall(tvs: List String, cs: List ConstraintSpec, bodyT
         _ -> None,
     }
 
-def freshInstSub(ctx: InferCtx, tvs: List String): Map String Type =
-    buildPairMap(tvs, listMap(tvs, tv -> if (isModeVarName(tv)) freshModeVar(ctx) else freshVar(ctx)))
+def collectCapParamNamesInType(ctx: InferCtx, ty: Type, out: Map String Bool): Void = match ty {
+    TyArr(m, ps, r) -> {
+        match m {
+            TyVar(v) if (!isModeVarName(v)) -> mapInsert(out, v, true),
+            _ -> (),
+        };
+        forEach(ps, p -> collectCapParamNamesInType(ctx, p, out));
+        collectCapParamNamesInType(ctx, r, out)
+    },
+    TyTuple(es) -> forEach(es, e -> collectCapParamNamesInType(ctx, e, out)),
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyComp(ty, Nil);
+        match (head, args) {
+            (TyCon(nm), Cons(TyVar(v), rest)) if (ctxIsModeAdt(ctx, nm) && !isModeVarName(v)) -> {
+                mapInsert(out, v, true);
+                forEach(rest, a -> collectCapParamNamesInType(ctx, a, out))
+            },
+            _ -> {
+                collectCapParamNamesInType(ctx, head, out);
+                forEach(args, a -> collectCapParamNamesInType(ctx, a, out))
+            },
+        }
+    },
+    _ -> (),
+}
 
-def freshInstSubDropMode(ctx: InferCtx, tvs: List String, dropM: String): Map String Type =
+def collectSchemeCapParams(ctx: InferCtx, tvs: List String, cs: List ConstraintSpec, body: Type): Option (Map String Bool) =
+    if (!any(tvs, tv -> !isModeVarName(tv))) None
+    else {
+        let capMap: Map String Bool = mapNew();
+        collectCapParamNamesInType(ctx, body, capMap);
+        forEach(cs, (c: ConstraintSpec) ->
+            if (c.conceptName == "$builtin.Cap" || c.conceptName == "$builtin.InstCap") match c.typeArgs {
+                Cons(TyVar(v), _) if (!isModeVarName(v)) -> mapInsert(capMap, v, true),
+                _ -> (),
+            }
+        );
+        if (mapLen(capMap) > 0) Some(capMap) else None
+    }
+
+def isCapParamInOpt(capMapOpt: Option (Map String Bool), tv: String): Bool =
+    isModeVarName(tv) || match capMapOpt {
+        Some(m) -> mapContains(m, tv),
+        None -> false,
+    }
+
+def freshInstSub(ctx: InferCtx, tvs: List String, capMapOpt: Option (Map String Bool)): Map String Type =
+    buildPairMap(tvs, listMap(tvs, tv -> if (isCapParamInOpt(capMapOpt, tv)) freshModeVar(ctx) else freshVar(ctx)))
+
+def freshInstSubDropMode(ctx: InferCtx, tvs: List String, dropM: String, capMapOpt: Option (Map String Bool)): Map String Type =
     buildPairMap(tvs, listMap(tvs, tv ->
         if (tv == dropM) TyCon("$PureCap")
-        else if (isModeVarName(tv)) freshModeVar(ctx)
+        else if (isCapParamInOpt(capMapOpt, tv)) freshModeVar(ctx)
         else freshVar(ctx)
     ))
 
+pub def freshInstSubForScheme(ctx: InferCtx, tvs: List String, cs: List ConstraintSpec, body: Type): Map String Type =
+    freshInstSub(ctx, tvs, collectSchemeCapParams(ctx, tvs, cs, body))
+
 pub def instantiateSchemeAtEx(ctx: InferCtx, scm: Scheme, sp: Span, isTopLevel: Bool, directCallArity: Int): Type = match scm {
     ScmMono(t) -> t,
-    ScmPoly(tvs, t) -> applyExplicitSubst(t, freshInstSub(ctx, tvs)),
+    ScmPoly(tvs, t) -> applyExplicitSubst(t, freshInstSub(ctx, tvs, collectSchemeCapParams(ctx, tvs, Nil, t))),
     ScmPolyConstrained(tvs, cs, t) -> {
         let dropModeOpt =
             if (isTopLevel) canDropOuterCapOnDirectCall(tvs, cs, t, directCallArity)
             else None;
+        let capMapOpt = collectSchemeCapParams(ctx, tvs, cs, t);
         let sub = match dropModeOpt {
-            Some(dm) -> freshInstSubDropMode(ctx, tvs, dm),
-            None -> freshInstSub(ctx, tvs),
+            Some(dm) -> freshInstSubDropMode(ctx, tvs, dm, capMapOpt),
+            None -> freshInstSub(ctx, tvs, capMapOpt),
         };
         let instBody = applyExplicitSubst(t, sub);
         let baseCaps = currentEnclosingCaps(ctx);
@@ -1816,6 +1866,87 @@ def dischargeTryFromConstraint(
     }
 }
 
+def checkGivenAutoCapNodeRec(
+    ctx: InferCtx,
+    cinfo: ConceptSpecInfo,
+    cand0: Type,
+    rootCand: Type,
+    given: List ConstraintSpec,
+    givenClosure: List ConstraintSpec,
+    wantedAdj: Map String (List (Type, Span, List String)),
+    allAdj: Map String (List (Type, Span, List String)),
+    residual: ResidualBag,
+    visited: Map String Bool,
+    depth: Int
+): Result Void String =
+    if (depth > 64) Ok(())
+    else {
+        let cand = zonkType(ctx.subst, cand0);
+        match cand {
+            TyVar(_) -> match capVarKeyOpt(cand) {
+                Some(ck) -> match mapGet(wantedAdj, ck) {
+                    Some(targets) -> tryForEach(targets, entry -> {
+                        let (tTy, tSp, tChain) = entry;
+                        let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [rootCand])]);
+                        dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
+                    }),
+                    None -> Ok(()),
+                },
+                None -> Ok(()),
+            },
+            TyFresh(_) -> match capVarKeyOpt(cand) {
+                Some(ck) -> match mapGet(wantedAdj, ck) {
+                    Some(targets) -> tryForEach(targets, entry -> {
+                        let (tTy, tSp, tChain) = entry;
+                        let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [rootCand])]);
+                        dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
+                    }),
+                    None -> Ok(()),
+                },
+                None -> Ok(()),
+            },
+            TyArr(m, _, _) ->
+                match findMatchedConceptInst(ctx, cinfo.csiConceptName, [cand]) {
+                    Some((false, _, _, _, _, _)) -> Ok(()),
+                    _ -> checkGivenAutoCapNodeRec(ctx, cinfo, m, rootCand, given, givenClosure, wantedAdj, allAdj, residual, visited, depth + 1),
+                },
+            TyTuple(es) ->
+                match findMatchedConceptInst(ctx, cinfo.csiConceptName, [cand]) {
+                    Some((false, _, _, _, _, _)) -> Ok(()),
+                    _ -> tryForEach(es, e ->
+                        checkGivenAutoCapNodeRec(ctx, cinfo, e, rootCand, given, givenClosure, wantedAdj, allAdj, residual, visited, depth + 1)
+                    ),
+                },
+            TyComp(_, _) ->
+                match findMatchedConceptInst(ctx, cinfo.csiConceptName, [cand]) {
+                    Some((false, _, _, _, _, _)) -> Ok(()),
+                    _ -> {
+                        let (ch, cargs) = unrollTyComp(cand, Nil);
+                        match ch {
+                            TyCon(nm) -> match ctxGetAdt(ctx, nm) {
+                                Some(ainfo) if (isAutoConceptTransparentToAdt(cinfo, ainfo)) -> {
+                                    let vkey = typeIdentityKey(cand);
+                                    if (mapContains(visited, vkey)) Ok(())
+                                    else {
+                                        mapInsert(visited, vkey, true);
+                                        let sub = buildPairMap(ainfo.typeParams, cargs);
+                                        tryForEach(ainfo.variants, (vi: VariantInfo) ->
+                                            tryForEach(vi.fieldTypes, ft ->
+                                                checkGivenAutoCapNodeRec(ctx, cinfo, applyExplicitSubst(ft, sub), rootCand, given, givenClosure, wantedAdj, allAdj, residual, visited, depth + 1)
+                                            )
+                                        )
+                                    }
+                                },
+                                _ -> Ok(()),
+                            },
+                            _ -> Ok(()),
+                        }
+                    },
+                },
+            _ -> Ok(()),
+        }
+    }
+
 def checkGivenAutoAgainstWantedCaps(
     ctx: InferCtx,
     given: List ConstraintSpec,
@@ -1840,25 +1971,9 @@ def checkGivenAutoAgainstWantedCaps(
                             Some(es) -> zonkType(ctx.subst, zonkType(es, z0)),
                             None -> z0,
                         };
-                        let checkCapNode = (cand: Type) -> {
-                            let capTy = match cand {
-                                TyArr(m, _, _) -> zonkType(ctx.subst, m),
-                                _ -> cand,
-                            };
-                            match capVarKeyOpt(capTy) {
-                                Some(ck) -> match mapGet(wantedAdj, ck) {
-                                    Some(targets) -> tryForEach(targets, entry -> {
-                                        let (tTy, tSp, tChain) = entry;
-                                        let nextChain = listAppend(tChain, [formatConceptObligation(cinfo.csiConceptName, [cand])]);
-                                        dischargeAutoConcept(ctx, cinfo, tTy, tSp, -1, given, givenClosure, allAdj, residual, nextChain, 1)
-                                    }),
-                                    None -> Ok(()),
-                                },
-                                None -> Ok(()),
-                            }
-                        };
-                        checkCapNode(z0)?;
-                        if (!typesEqual(zEq, z0)) checkCapNode(zEq) else Ok(())
+                        checkGivenAutoCapNodeRec(ctx, cinfo, z0, z0, given, givenClosure, wantedAdj, allAdj, residual, mapNew(), 0)?;
+                        if (!typesEqual(zEq, z0)) checkGivenAutoCapNodeRec(ctx, cinfo, zEq, zEq, given, givenClosure, wantedAdj, allAdj, residual, mapNew(), 0)
+                        else Ok(())
                     },
                     _ -> Ok(()),
                 },
@@ -2023,7 +2138,7 @@ pub def solvePendingFieldsStep(ctx: InferCtx): Result Bool String = match @ctx.p
                                         let sub = buildPairMap(ainfo.typeParams, typeArgs);
                                         let fty = zonkType(ctx.subst, applyExplicitSubst(unwrapOr(lookup(vinfo.fieldTypes, idx), TyVoid), sub));
                                         let resTy = if (isCellProj) TyComp(TyCon("Cell"), fty) else fty;
-                                        unifyTypes(ctx.subst, pfc.pfcResTy, resTy, pfc.pfcSpan)?;
+                                        flowTypes(ctx, pfc.pfcResTy, resTy, 1, pfc.pfcSpan)?;
                                         progressed <- true;
                                         Ok(())
                                     },
@@ -3271,9 +3386,11 @@ def collectContravariantModeVarsRec(ctx: InferCtx, ty: Type, polarity: Int, outR
                 idx <- curIdx + 1;
                 let argPol =
                     if (polarity == 0) 0
-                    else match headNameOpt {
-                        Some(nm) if (isTypeArgMutablePosAtApp(ctx, nm, args, curIdx)) -> 0,
-                        _ -> polarity,
+                    else {
+                        let v = adtArgVarianceAtApp(ctx, head, args, curIdx);
+                        if (v == 3 || v == 0) 0
+                        else if (match headNameOpt { Some(nm) -> isTypeArgMutablePosAtApp(ctx, nm, args, curIdx), None -> true }) 0
+                        else combineFlowDir(polarity, v)
                     };
                 if (curIdx == 0 && match headNameOpt { Some(nm) -> ctxIsModeAdt(ctx, nm), None -> false }) {
                     if (argPol <= 0) {
