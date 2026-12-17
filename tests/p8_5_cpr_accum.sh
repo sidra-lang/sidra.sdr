@@ -375,12 +375,12 @@ fi
 "$PYTHON" - "$TMP_DIR/p85_native_memcmp_opt.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r'define [^\n]*@cmpOrderRec\b[^\n]*\{.*?\n\}', ir, re.S)
-assert m, "missing @cmpOrderRec in LLVM IR"
+m = re.search(r'define [^\n]*@__sdr_fn_cmpOrderRec\b[^\n]*\{.*?\n\}', ir, re.S)
+assert m, "missing @__sdr_fn_cmpOrderRec in LLVM IR"
 body = m.group(0)
-m_rec = re.search(r'\bcall\b[^\n]*@cmpOrderRec\(', body)
+m_rec = re.search(r'\bcall\b[^\n]*@__sdr_fn_cmpOrderRec\(', body)
 m_cmp = re.search(r'\bcall\b[^\n]*@sdr_str_cmp_len\(', body)
-assert m_rec and m_cmp and m_rec.start() < m_cmp.start(), f"expected call @cmpOrderRec before call @sdr_str_cmp_len in:\n{body}"
+assert m_rec and m_cmp and m_rec.start() < m_cmp.start(), f"expected call @__sdr_fn_cmpOrderRec before call @sdr_str_cmp_len in:\n{body}"
 PYEOF
 if [ -n "$OPT_BIN" ]; then
     "$OPT_BIN" -passes=verify -disable-output "$TMP_DIR/p85_native_memcmp_opt.ll"
@@ -592,20 +592,20 @@ for k in ["accum_rewritten", "cpr_split", "cpr_elided"]:
 # Check generated LLVM IR:
 # 1) sumList$acc$, lenRec$acc$ exist and only perform tail calls (no non-tail recursion)
 for fn in ["sumList", "lenRec"]:
-    acc_m = re.search(rf'define [^\n]*@"{re.escape(fn)}\$acc\$[0-9]+"[^\n]*\{{.*?\n\}}', ll_txt, re.S)
+    acc_m = re.search(rf'define [^\n]*@"__sdr_fn_{re.escape(fn)}\$acc\$[0-9]+"[^\n]*\{{.*?\n\}}', ll_txt, re.S)
     assert acc_m, f"missing {fn}$acc$ in LLVM IR"
     acc_ir = acc_m.group(0)
-    calls = re.findall(r'(?:tail\s+)?call[^\n]*@"' + re.escape(fn) + r'\$acc\$[0-9]+"', acc_ir)
+    calls = re.findall(r'(?:tail\s+)?call[^\n]*@"__sdr_fn_' + re.escape(fn) + r'\$acc\$[0-9]+"', acc_ir)
     assert calls and all(c.startswith("tail call") for c in calls), f"{fn}$acc$ has non-tail call: {calls}"
 
 # 2) allRec is rewritten to tail-recursive Bool without allocating an acc param
-all_m = re.search(r'define [^\n]*@allRec\b[^\n]*\{.*?\n\}', ll_txt, re.S)
+all_m = re.search(r'define [^\n]*@__sdr_fn_allRec\b[^\n]*\{.*?\n\}', ll_txt, re.S)
 assert all_m, "missing allRec in LLVM IR"
-all_calls = re.findall(r'(?:tail\s+)?call[^\n]*@allRec\b', all_m.group(0))
+all_calls = re.findall(r'(?:tail\s+)?call[^\n]*@__sdr_fn_allRec\b', all_m.group(0))
 assert all_calls and all(c.startswith("tail call") for c in all_calls), f"allRec has non-tail call: {all_calls}"
 
 # 3) benchCprZeroAlloc has ZERO gc_alloc/tlab_alloc calls and ZERO tag switches (cpr workers were unboxed and/or inlined)!
-bench_m = re.search(r'define [^\n]*@benchCprZeroAlloc\b[^\n]*\{.*?\n\}', ll_txt, re.S)
+bench_m = re.search(r'define [^\n]*@__sdr_fn_benchCprZeroAlloc\b[^\n]*\{.*?\n\}', ll_txt, re.S)
 assert bench_m, "missing benchCprZeroAlloc in LLVM IR"
 bench_ir = bench_m.group(0)
 assert "gc_alloc" not in bench_ir and "tlab_alloc" not in bench_ir, f"unexpected GC/TLAB alloc inside benchCprZeroAlloc:\n{bench_ir}"
@@ -783,8 +783,8 @@ EOF
 CLASH_SYMS="$("$PYTHON" - "$TMP_DIR/ext_clash/probe.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-m_acc = re.search(r'^define [^\n]*@"(sumSample\$acc\$[0-9]+)"\(', ir, re.M)
-m_cpr = re.search(r'^define [^\n]*@"(cprSample\$cpr\$[0-9]+)"\(', ir, re.M)
+m_acc = re.search(r'^define [^\n]*@"(__sdr_fn_sumSample\$acc\$[0-9]+)"\(', ir, re.M)
+m_cpr = re.search(r'^define [^\n]*@"(__sdr_fn_cprSample\$cpr\$[0-9]+)"\(', ir, re.M)
 assert m_acc, "expected synthesized sumSample$acc$ helper in probed IR"
 assert m_cpr, "expected synthesized cprSample$cpr$ helper in probed IR"
 print(f"{m_acc.group(1)} {m_cpr.group(1)}")
@@ -812,8 +812,8 @@ ir = open(sys.argv[1], encoding="utf-8").read()
 clash_sym = sys.argv[2]
 assert re.search(rf'^declare [^\n]*@"{re.escape(clash_sym)}"\(', ir, re.M), f"missing extern declare for {clash_sym}"
 assert not re.search(rf'^define [^\n]*@"{re.escape(clash_sym)}"\(', ir, re.M), f"synthesized symbol collided with {clash_sym}!"
-assert re.search(r'^define [^\n]*@"sumSample\$acc\$[0-9]+"\(', ir, re.M), "expected non-colliding sumSample$acc$ helper"
-assert re.search(r'^define [^\n]*@"cprSample\$cpr\$[0-9]+"\(', ir, re.M), "expected non-colliding cprSample$cpr$ helper"
+assert re.search(r'^define [^\n]*@"__sdr_fn(?:_|\$[0-9]+\$)sumSample\$acc\$[0-9]+"\(', ir, re.M), "expected non-colliding sumSample$acc$ helper"
+assert re.search(r'^define [^\n]*@"__sdr_fn(?:_|\$[0-9]+\$)cprSample\$cpr\$[0-9]+"\(', ir, re.M), "expected non-colliding cprSample$cpr$ helper"
 PYEOF
     "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
         -x ir "$TMP_DIR/ext_clash/${CASE_TAG}.ll" -x none "$TMP_DIR/ext_clash/${CASE_TAG}.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS \
@@ -875,8 +875,8 @@ ir = open(sys.argv[1], encoding="utf-8").read()
 clash_sym = sys.argv[2]
 defs = re.findall(rf'^define [^\n]*@"{re.escape(clash_sym)}"\(', ir, re.M)
 assert len(defs) == 1, f"expected single @c_export definition for {clash_sym}, found {len(defs)}"
-assert re.search(r'^define [^\n]*@"sumSample\$acc\$[0-9]+"\(', ir, re.M), "expected non-colliding sumSample$acc$ helper"
-assert re.search(r'^define [^\n]*@"cprSample\$cpr\$[0-9]+"\(', ir, re.M), "expected non-colliding cprSample$cpr$ helper"
+assert re.search(r'^define [^\n]*@"__sdr_fn(?:_|\$[0-9]+\$)sumSample\$acc\$[0-9]+"\(', ir, re.M), "expected non-colliding sumSample$acc$ helper"
+assert re.search(r'^define [^\n]*@"__sdr_fn(?:_|\$[0-9]+\$)cprSample\$cpr\$[0-9]+"\(', ir, re.M), "expected non-colliding cprSample$cpr$ helper"
 PYEOF
     "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
         -x ir "$TMP_DIR/cexport_clash/${CASE_TAG}.ll" -x none "$TMP_DIR/cexport_clash/${CASE_TAG}.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS \

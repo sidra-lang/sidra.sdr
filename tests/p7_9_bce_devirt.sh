@@ -164,6 +164,8 @@ funcs = {}
 for block in txt.split("\ndefine ")[1:]:
     hdr, body = block.split("\n", 1)
     nm = re.search(r'@"?([^\s"(]+)"?', hdr).group(1)
+    if nm.startswith("__sdr_fn_"):
+        nm = nm[len("__sdr_fn_"):]
     funcs[nm] = body.split("\n}", 1)[0]
 
 zero_oob_targets = [
@@ -475,6 +477,8 @@ funcs = {}
 for block in txt.split("\ndefine ")[1:]:
     hdr, body = block.split("\n", 1)
     nm = re.search(r'@"?([^\s"(]+)"?', hdr).group(1)
+    if nm.startswith("__sdr_fn_"):
+        nm = nm[len("__sdr_fn_"):]
     funcs[nm] = body.split("\n}", 1)[0]
 
 must_keep_oob = [
@@ -641,6 +645,8 @@ run_bodies = []
 for block in txt.split("\ndefine ")[1:]:
     hdr, body = block.split("\n", 1)
     nm = re.search(r'@"?([^\s"(]+)"?', hdr).group(1)
+    if nm.startswith("__sdr_fn_"):
+        nm = nm[len("__sdr_fn_"):]
     fn_body = body.split("\n}", 1)[0]
     if nm == "runCrossModuleHof" or nm.endswith(".runCrossModuleHof"):
         matched_any["runCrossModuleHof"] = True

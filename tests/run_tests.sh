@@ -1422,7 +1422,7 @@ def runDot(): Int = {
 def main(): Void = printLn(intToStr(runDot()))
 EOF
 "$SIDRA_BIN" -e -o "$TMP_DIR/t20_noalloc.ll" "$TMP_DIR/t20_noalloc.sdr"
-if awk '/define .*@runDot\(/,/^}/' "$TMP_DIR/t20_noalloc.ll" | grep -q "gc_enter_blocking"; then
+if awk '/define .*@__sdr_fn_runDot\(/,/^}/' "$TMP_DIR/t20_noalloc.ll" | grep -q "gc_enter_blocking"; then
     echo "FAIL [extern_noalloc_ir]: gc_enter_blocking should not be emitted inside runDot for extern noalloc" >&2
     exit 1
 fi
@@ -1589,11 +1589,11 @@ EOF
 # Use compile-only IR (-c -e) for shape probes of private functions that may
 # be inlined or unreachable from main in a closed executable.
 "$SIDRA_BIN" -c -e -o "$TMP_DIR/t23_unbox.ll" "$TMP_DIR/t23_unbox.sdr"
-if awk '/define .*@makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q "gc_alloc"; then
+if awk '/define .*@__sdr_fn_makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q "gc_alloc"; then
     echo "FAIL [transparent_adt_unbox_ir]: makeView should not call gc_alloc for small non-recursive ADT" >&2
     exit 1
 fi
-if ! awk '/define .*@makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q "insertvalue { ptr, i64, i64 }"; then
+if ! awk '/define .*@__sdr_fn_makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q "insertvalue { ptr, i64, i64 }"; then
     echo "FAIL [transparent_adt_unbox_ir]: expected flat LLVM struct { ptr, i64, i64 } for BytesView" >&2
     exit 1
 fi
@@ -1859,7 +1859,7 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" -e -o "$TMP_DIR/t25_f32_math.ll" "$TMP_DIR/t25_f32_math.sdr"
-if awk '/define .*@dotF32\(/,/^}/' "$TMP_DIR/t25_f32_math.ll" | grep -q "gc_safepoint_slow"; then
+if awk '/define .*@__sdr_fn_dotF32\(/,/^}/' "$TMP_DIR/t25_f32_math.ll" | grep -q "gc_safepoint_slow"; then
     echo "FAIL [leaf_loop_safepoint_ir]: pure numerical leaf loop dotF32 should not emit gc_safepoint_slow" >&2
     exit 1
 fi
@@ -2057,11 +2057,11 @@ pub def runAxpy(): Int = {
 def main(): Void = printLn(intToStr(runAxpy()))
 EOF
 "$SIDRA_BIN" -e -o "$TMP_DIR/t29_ffi_borrow.ll" "$TMP_DIR/t29_ffi_borrow.sdr"
-if ! awk '/define .*@runAxpy\(/,/^}/' "$TMP_DIR/t29_ffi_borrow.ll" | grep -q "gc_foreign_ptr_get"; then
+if ! awk '/define .*@__sdr_fn_runAxpy\(/,/^}/' "$TMP_DIR/t29_ffi_borrow.ll" | grep -q "gc_foreign_ptr_get"; then
     echo "FAIL [ffi_auto_borrow_ir]: expected gc_foreign_ptr_get auto-unwrap in runAxpy" >&2
     exit 1
 fi
-if ! awk '/define .*@runAxpy\(/,/^}/' "$TMP_DIR/t29_ffi_borrow.ll" | grep -q "asm sideeffect"; then
+if ! awk '/define .*@__sdr_fn_runAxpy\(/,/^}/' "$TMP_DIR/t29_ffi_borrow.ll" | grep -q "asm sideeffect"; then
     echo "FAIL [ffi_auto_borrow_ir]: expected keep-alive asm barrier after extern call in runAxpy" >&2
     exit 1
 fi
@@ -7738,8 +7738,8 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" -e -o "$TMP_DIR/t43_leaf_simd.ll" "$TMP_DIR/t43_leaf_simd.sdr"
-T43_REL_FN="$(sed -n '/^define .*@sumAbsArr(/,/^}/p' "$TMP_DIR/t43_leaf_simd.ll")"
-if [ -z "$T43_REL_FN" ] || printf "%s\n" "$T43_REL_FN" | grep -q '@std\.math\.abs' || ! printf "%s\n" "$T43_REL_FN" | grep -q '@llvm\.fabs\.f64'; then
+T43_REL_FN="$(sed -n '/^define .*@__sdr_fn_sumAbsArr(/,/^}/p' "$TMP_DIR/t43_leaf_simd.ll")"
+if [ -z "$T43_REL_FN" ] || printf "%s\n" "$T43_REL_FN" | grep -q '@__sdr_fn_std\.math\.abs' || ! printf "%s\n" "$T43_REL_FN" | grep -q '@llvm\.fabs\.f64'; then
     echo "FAIL [leaf_inline_std_math_abs]: expected std.math.abs to inline to @llvm.fabs.f64 in sumAbsArr IR" >&2
     exit 1
 fi
@@ -7748,8 +7748,8 @@ if printf "%s\n" "$T43_REL_FN" | grep -q '@gc_safepoint_slow'; then
     exit 1
 fi
 "$SIDRA_BIN" -g -e -o "$TMP_DIR/t43_leaf_dbg.ll" "$TMP_DIR/t43_leaf_simd.sdr"
-T43_DBG_FN="$(sed -n '/^define .*@sumAbsArr(/,/^}/p' "$TMP_DIR/t43_leaf_dbg.ll")"
-if [ -z "$T43_DBG_FN" ] || ! printf "%s\n" "$T43_DBG_FN" | grep -q '@std\.math\.abs'; then
+T43_DBG_FN="$(sed -n '/^define .*@__sdr_fn_sumAbsArr(/,/^}/p' "$TMP_DIR/t43_leaf_dbg.ll")"
+if [ -z "$T43_DBG_FN" ] || ! printf "%s\n" "$T43_DBG_FN" | grep -q '@__sdr_fn_std\.math\.abs'; then
     echo "FAIL [leaf_inline_disabled_in_debug]: expected -g debug build to preserve @std.math.abs call" >&2
     exit 1
 fi
@@ -9584,8 +9584,8 @@ EOF
 EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|88|2147483647,-2147483648,42,-42|4294967295,123,4294967295,0|2147483647,-2147483648|65536,2147483647,4294967295|65535,0|1.0,16785410.0,16785410.0,16785408.0,16785408.0,1.0,1.0,18014398777917444.0,18014398777917444.0,1,1,1|3.5,3.5,3.5|0.0"
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/t48_std_simd.ll" "$TMP_DIR/t48_std_simd.sdr"
-T48_SCAN_FN="$(sed -n '/^define .*@scanQuoteOrSlash16(/,/^}/p' "$TMP_DIR/t48_std_simd.ll")"
-if [ -z "$T48_SCAN_FN" ] || printf "%s\n" "$T48_SCAN_FN" | grep -q '@std\.simd\.any'; then
+T48_SCAN_FN="$(sed -n '/^define .*@__sdr_fn_scanQuoteOrSlash16(/,/^}/p' "$TMP_DIR/t48_std_simd.ll")"
+if [ -z "$T48_SCAN_FN" ] || printf "%s\n" "$T48_SCAN_FN" | grep -q '@__sdr_fn_std\.simd\.any'; then
     echo "FAIL [simd_inline_scan_fn]: expected std.simd.any/firstTrue/==~ to inline in scanQuoteOrSlash16" >&2
     exit 1
 fi
@@ -9825,11 +9825,11 @@ EOF
 EXPECTED_UNBOX49="0,2|0,1,107|13|32|item-12|err-99|376"
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/t49_unbox.ll" "$TMP_DIR/t49_unboxed_option_result.sdr"
-if awk '/^define .*@makeOptSpan\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -q "gc_alloc\|__sdr_tlab_alloc"; then
+if awk '/^define .*@__sdr_fn_makeOptSpan\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -q "gc_alloc\|__sdr_tlab_alloc"; then
     echo "FAIL [unbox_option_ir]: makeOptSpan should not heap-allocate Option Span2" >&2
     exit 1
 fi
-if awk '/^define .*@makeResIntStr\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -q "gc_alloc\|__sdr_tlab_alloc"; then
+if awk '/^define .*@__sdr_fn_makeResIntStr\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -q "gc_alloc\|__sdr_tlab_alloc"; then
     echo "FAIL [unbox_result_ir]: makeResIntStr should not heap-allocate Result Int String" >&2
     exit 1
 fi
@@ -9998,22 +9998,22 @@ def main(): Void = {
 EOF
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/t50_hof.ll" "$TMP_DIR/t50_general_hof_combinator_opt.sdr"
-T50_PIPE_IR="$(awk '/^define .*@runCombinedPipeline\(/,/^}/' "$TMP_DIR/t50_hof.ll")"
+T50_PIPE_IR="$(awk '/^define .*@__sdr_fn_runCombinedPipeline\(/,/^}/' "$TMP_DIR/t50_hof.ll")"
 if [ -z "$T50_PIPE_IR" ] || printf "%s\n" "$T50_PIPE_IR" | grep -q "gc_alloc\|__sdr_tlab_alloc"; then
     echo "FAIL [hof_combinator_zero_alloc_ir]: runCombinedPipeline should eliminate all MkStep and closure heap allocations" >&2
     exit 1
 fi
-if ! grep -qE '^define .*@"?foldSepLoop\$spec\$' "$TMP_DIR/t50_hof.ll"; then
+if ! grep -qE '^define .*@"?__sdr_fn_foldSepLoop\$spec\$' "$TMP_DIR/t50_hof.ll"; then
     echo "FAIL [hof_loop_spec_ir]: expected specialized foldSepLoop\$spec\$ function in LLVM IR" >&2
     exit 1
 fi
-T50_SPEC_IR="$(awk '/^define .*@"?foldSepLoop\$spec\$/,/^}/' "$TMP_DIR/t50_hof.ll")"
-if printf "%s\n" "$T50_SPEC_IR" | grep -q "gc_alloc\|__sdr_tlab_alloc" || ! printf "%s\n" "$T50_SPEC_IR" | grep -qE 'tail call .*@"?foldSepLoop\$spec\$'; then
+T50_SPEC_IR="$(awk '/^define .*@"?__sdr_fn_foldSepLoop\$spec\$/,/^}/' "$TMP_DIR/t50_hof.ll")"
+if printf "%s\n" "$T50_SPEC_IR" | grep -q "gc_alloc\|__sdr_tlab_alloc" || ! printf "%s\n" "$T50_SPEC_IR" | grep -qE 'tail call .*@"?__sdr_fn_foldSepLoop\$spec\$'; then
     echo "FAIL [hof_loop_spec_tco_ir]: foldSepLoop\$spec\$ should be zero-alloc and self-tail-recursive" >&2
     exit 1
 fi
 T50_MAIN_IR="$(awk '/^define .*@main\(/,/^}/' "$TMP_DIR/t50_hof.ll")"
-if printf "%s\n" "$T50_MAIN_IR" | grep -qE 'call .*@"?std\.list\.listFold_Int_Int"?\('; then
+if printf "%s\n" "$T50_MAIN_IR" | grep -qE 'call .*@"?__sdr_fn_std\.list\.listFold_Int_Int"?\('; then
     echo "FAIL [std_list_fold_spec_ir]: main should expand or specialize std.list.listFold_Int_Int (no unspecialized call)" >&2
     exit 1
 fi
@@ -10688,14 +10688,14 @@ assert_eq "array_get_parameter_effects" "PARAM_ESCAPE_OK" "$("$TMP_DIR/param_esc
 
 # 511. Scoped array/string lowering, deep records, bootstrap IR target-independence & scanned regions
 "$SIDRA_BIN" -e -o "$TMP_DIR/scope_alloc.ll" tests/scope_alloc.sdr
-FIXED_SCOPE_IR="$(sed -n '/^define .*@fixedScratch(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
+FIXED_SCOPE_IR="$(sed -n '/^define .*@__sdr_fn_fixedScratch(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
 assert_eq "scoped_fixed_slot" 1 "$(printf '%s\n' "$FIXED_SCOPE_IR" | grep -c 'alloca \[13 x i64\]')"
 "$SIDRA_BIN" --no-main --boot-sym scope_boot -e -o "$TMP_DIR/scope_boot.ll" tests/scope_alloc.sdr
 BOOT_SCOPE_IR="$(sed -n '/^define .*@__sidra_init(/,/^}/p' "$TMP_DIR/scope_boot.ll")"
 assert_eq "custom_boot_main_planned_storage" 1 "$(printf '%s\n' "$BOOT_SCOPE_IR" | grep -c 'alloca \[13 x i64\]')"
 grep -q '^define void @scope_boot()' "$TMP_DIR/scope_boot.ll"
-TAIL_SCOPE_IR="$(sed -n '/^define .*@countTail(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
-if ! printf '%s\n' "$TAIL_SCOPE_IR" | grep -qE 'tail call (fastcc )?i64 @countTail\('; then
+TAIL_SCOPE_IR="$(sed -n '/^define .*@__sdr_fn_countTail(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
+if ! printf '%s\n' "$TAIL_SCOPE_IR" | grep -qE 'tail call (fastcc )?i64 @__sdr_fn_countTail\('; then
     echo "FAIL [scoped_tail_call]: countTail lost its tail call" >&2
     exit 1
 fi
@@ -10714,16 +10714,16 @@ assert_eq "scoped_alloc_escape_boundaries" "SCOPE_ALLOC_OK" \
     "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/scope_alloc$EXE_EXT")"
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/pointer_scope.ll" tests/pointer_array_scope.sdr
-POINTER_SCOPE_IR="$(sed -n '/^define .*@localRoots(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
+POINTER_SCOPE_IR="$(sed -n '/^define .*@__sdr_fn_localRoots(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
 assert_eq "scoped_pointer_local_alloc" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | grep -c 'call ptr @sdr_scoped_ptr_alloc')"
 assert_eq "scoped_pointer_local_free" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | grep -c 'call void @sdr_scoped_ptr_free')"
 grep -q 'private unnamed_addr constant \[2 x i32\] \[i32 16, i32 32\]' "$TMP_DIR/pointer_scope.ll"
-DIRTY_AGGREGATE_IR="$(sed -n '/^define .*@dirtyAggregateSurvivesMinor(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
+DIRTY_AGGREGATE_IR="$(sed -n '/^define .*@__sdr_fn_dirtyAggregateSurvivesMinor(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
 assert_eq "scoped_aggregate_pointer_write_barrier" 1 "$(printf '%s\n' "$DIRTY_AGGREGATE_IR" | grep -c 'call void @gc_write_barrier')"
-POINTER_ESCAPE_IR="$(sed -n '/^define .*@escaping(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
+POINTER_ESCAPE_IR="$(sed -n '/^define .*@__sdr_fn_escaping(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
 assert_eq "escaping_pointer_array_keeps_gc_storage" 1 "$(printf '%s\n' "$POINTER_ESCAPE_IR" | grep -cE 'call ptr @gc_alloc(_typed_array|_typed)?\(')"
-POINTER_TAIL_IR="$(sed -n '/^define .*@tail(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
-printf '%s\n' "$POINTER_TAIL_IR" | grep -qE 'tail call (fastcc )?i64 @tail\('
+POINTER_TAIL_IR="$(sed -n '/^define .*@__sdr_fn_tail(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
+printf '%s\n' "$POINTER_TAIL_IR" | grep -qE 'tail call (fastcc )?i64 @__sdr_fn_tail\('
 if printf '%s\n' "$POINTER_TAIL_IR" | grep -q '@sdr_scoped_ptr_'; then
     echo "FAIL [scoped_pointer_tail_call]: a live array would cross the tail call" >&2
     exit 1
@@ -10733,7 +10733,7 @@ assert_eq "scoped_pointer_arrays_forced_major" "POINTER_ARRAY_SCOPE_OK" \
     "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/pointer_scope$EXE_EXT")"
 # Deep records must use the same 16-byte layout for array stores and roots.
 "$SIDRA_BIN" -e -o "$TMP_DIR/warm33.ll" tests/warm33.sdr
-WARM33_IR="$(sed -n '/^define .*@roundTrip(/,/^}/p' "$TMP_DIR/warm33.ll")"
+WARM33_IR="$(sed -n '/^define .*@__sdr_fn_roundTrip(/,/^}/p' "$TMP_DIR/warm33.ll")"
 assert_eq "deep_pointer_array_stride" 3 "$(printf '%s\n' "$WARM33_IR" | grep -c 'call ptr @sdr_scoped_ptr_alloc(i64 [^,]*, i64 16,')"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/warm33$EXE_EXT" tests/warm33.sdr
 assert_eq "deep_pointer_array_round_trip" "WARM33_OK" \
@@ -10750,7 +10750,7 @@ if [ -f "./build/stage2.ll" ]; then
 fi
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/owned_container.ll" tests/owned_container.sdr
-OWNED_IR="$(sed -n '/^define .*@scalarGrowth(/,/^}/p' "$TMP_DIR/owned_container.ll")"
+OWNED_IR="$(sed -n '/^define .*@__sdr_fn_scalarGrowth(/,/^}/p' "$TMP_DIR/owned_container.ll")"
 OWNED_COMPACT_TY="$(sed -n 's/^\(%st\.[0-9][0-9]*\) = type { { i64, ptr }, { i64, i64 } }$/\1/p' "$TMP_DIR/owned_container.ll" | head -n 1)"
 if [ -n "$OWNED_COMPACT_TY" ]; then
     assert_eq "compact_container_slots" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c "alloca ${OWNED_COMPACT_TY}\$")"
@@ -10770,7 +10770,7 @@ assert_eq "owned_container_forced_major" "OWNED_CONTAINER_OK" \
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/container_cert_edges.ll" tests/container_cert_edges.sdr
 for caller in nestedCaller nestedRebindCaller; do
-    NESTED_IR="$(sed -n "/^define .*@${caller}(/,/^}/p" "$TMP_DIR/container_cert_edges.ll")"
+    NESTED_IR="$(sed -n "/^define .*@__sdr_fn_${caller}(/,/^}/p" "$TMP_DIR/container_cert_edges.ll")"
     assert_eq "${caller}_gc_allocation" 1 "$(printf '%s\n' "$NESTED_IR" | grep -c 'call ptr @gc_alloc_atomic_uninit')"
     assert_eq "${caller}_no_explicit_release" 0 "$(printf '%s\n' "$NESTED_IR" | grep -c 'call void @sdr_scoped_free')"
 done
@@ -11470,7 +11470,7 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" -e -o "$TMP_DIR/opt_ptr_niche.ll" "$TMP_DIR/opt_ptr_niche.sdr"
-if ! grep -qE "define .*ptr @idOptPtr\(ptr " "$TMP_DIR/opt_ptr_niche.ll"; then
+if ! grep -qE "define .*ptr @__sdr_fn_idOptPtr\(ptr " "$TMP_DIR/opt_ptr_niche.ll"; then
     echo "FAIL [opt_ptr_niche_ir]: expected Option Ptr to lower to bare LLVM ptr niche" >&2
     exit 1
 fi
@@ -16233,7 +16233,7 @@ if grep -q "noscan-array" "$TMP_DIR/t67_user_arena_adt.sdrcore"; then
     echo "FAIL [stage4_user_arena_core]: user ADT Arena emitted noscan-array instead of pointer-array" >&2
     exit 1
 fi
-if ! awk '/define .*@makeArenas\(/,/^}/' "$TMP_DIR/t67_user_arena_adt.ll" | grep -qE "@gc_alloc(_typed_array|_typed)?\("; then
+if ! awk '/define .*@__sdr_fn_makeArenas\(/,/^}/' "$TMP_DIR/t67_user_arena_adt.ll" | grep -qE "@gc_alloc(_typed_array|_typed)?\("; then
     echo "FAIL [stage4_user_arena_llvm]: makeArenas should allocate via @gc_alloc/@gc_alloc_typed_array, not atomic/noscan" >&2
     exit 1
 fi
@@ -16542,30 +16542,30 @@ EOF
 EXPECTED_T67="0,1,30|N,SN,SS9|E,rev-42|22,15,14|3,5,-1,4|live-63,live-63,glob-77,none|pin-8,none,2|tsk,4"
 "$SIDRA_BIN" -c -e -o "$TMP_DIR/t67_niche.ll" "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr"
 for fn in optStrId optListId optFnId optArrId optNodeId; do
-    if ! grep -qE "^define .*fastcc .*@${fn}\(ptr ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+    if ! grep -qE "^define .*fastcc .*@__sdr_fn_${fn}\(ptr ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
         echo "FAIL [t67_niche_ir_${fn}]: expected ${fn} to lower Option<non-null ptr> to fastcc ptr without %fvs" >&2
-        grep -E "^define .*@${fn}\(" "$TMP_DIR/t67_niche.ll" >&2 || true
+        grep -E "^define .*@__sdr_fn_${fn}\(" "$TMP_DIR/t67_niche.ll" >&2 || true
         exit 1
     fi
 done
-if ! grep -qE "^define .*fastcc .*\{ i32, ptr \} @optOptStrId\(\{ i32, ptr \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+if ! grep -qE "^define .*fastcc .*\{ i32, ptr \} @__sdr_fn_optOptStrId\(\{ i32, ptr \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
     echo "FAIL [t67_niche_ir_nested]: expected Option (Option String) to stay fastcc tagged { i32, ptr }" >&2
-    grep -E "^define .*@optOptStrId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
+    grep -E "^define .*@__sdr_fn_optOptStrId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE "^define .*fastcc .*\{ i32 \} @colorId\(\{ i32 \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+if ! grep -qE "^define .*fastcc .*\{ i32 \} @__sdr_fn_colorId\(\{ i32 \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
     echo "FAIL [t67_enum_ir_color]: expected 6-variant pure nullary enum Color6 to unbox to fastcc { i32 }" >&2
-    grep -E "^define .*@colorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
+    grep -E "^define .*@__sdr_fn_colorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE "^define .*fastcc .*\{ i32, \{ i32 \} \} @optColorId\(\{ i32, \{ i32 \} \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+if ! grep -qE "^define .*fastcc .*\{ i32, \{ i32 \} \} @__sdr_fn_optColorId\(\{ i32, \{ i32 \} \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
     echo "FAIL [t67_enum_ir_opt_color]: expected Option Color6 to stay fastcc tagged { i32, { i32 } }" >&2
-    grep -E "^define .*@optColorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
+    grep -E "^define .*@__sdr_fn_optColorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! awk '/^define .*@makeColorArr\(/,/^}/' "$TMP_DIR/t67_niche.ll" | grep -q "gc_alloc_atomic"; then
+if ! awk '/^define .*@__sdr_fn_makeColorArr\(/,/^}/' "$TMP_DIR/t67_niche.ll" | grep -q "gc_alloc_atomic"; then
     echo "FAIL [t67_enum_ir_noscan_arr]: expected MutArray Color6 to allocate via gc_alloc_atomic" >&2
-    awk '/^define .*@makeColorArr\(/,/^}/' "$TMP_DIR/t67_niche.ll" >&2 || true
+    awk '/^define .*@__sdr_fn_makeColorArr\(/,/^}/' "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -16851,7 +16851,7 @@ EXPECTED_T67_BZERO="VN/VN/VN|VN/VN/VN|VJNN/VJNN|VN/VN/VN|PPE/PPE|V/V"
 "$SIDRA_BIN" -c -e -o "$TMP_DIR/t67_bzero.ll" "$TMP_DIR/t67_boxed_zero_init.sdr"
 "$SIDRA_BIN" -e -g -o "$TMP_DIR/t67_bzero_dbg.ll" "$TMP_DIR/t67_boxed_zero_init.sdr"
 for fn in clearLayerGrow clearTreeA clearTreeB clearHkCarrier clearHkOption; do
-    if ! grep -qE "^define internal .*ptr @${fn}\(" "$TMP_DIR/t67_bzero.ll"; then
+    if ! grep -qE "^define internal .*ptr @__sdr_fn_${fn}\(" "$TMP_DIR/t67_bzero.ll"; then
         echo "FAIL [t67_boxed_zero_init_ir_${fn}]: expected ${fn} emitted without diverging" >&2
         exit 1
     fi
@@ -17099,7 +17099,7 @@ if grep -q 'call ptr @gc_alloc(' "$TMP_DIR/t69_exact_array_bitmaps.ll"; then
     exit 1
 fi
 for fn in escArrStr escArrTriple escArrRes escArrWide escFreezeTriple escParTabStr; do
-    if ! awk "/^define .*@${fn}\\(/,/^}/" "$TMP_DIR/t69_exact_array_bitmaps.ll" | grep -q 'call ptr @gc_alloc_typed_array('; then
+    if ! awk "/^define .*@__sdr_fn_${fn}\\(/,/^}/" "$TMP_DIR/t69_exact_array_bitmaps.ll" | grep -q 'call ptr @gc_alloc_typed_array('; then
         echo "FAIL [t69_typed_alloc_${fn}]: expected ${fn} to allocate via @gc_alloc_typed_array" >&2
         exit 1
     fi
@@ -18160,79 +18160,79 @@ EOF
 EXPECTED_T71="178|1|1|40|24|1|1|45|5|1|18|11"
 "$SIDRA_BIN" -c -e -o "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
 # Positive IR layout checks: unboxed 16B / 8B structs and 8B null-niche
-if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @makeRose\(i64 ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%arg1\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @__sdr_fn_makeRose\(i64 ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%arg1\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_rose]: expected Rose Int to unbox to fastcc { i64, ptr }" >&2
-    grep -E '^define .*@makeRose\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    grep -E '^define .*@__sdr_fn_makeRose\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i32, \{ i64, ptr \} \} @roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ i32, \{ i64, ptr \} \} @__sdr_fn_roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_rose_opt]: expected Option (Rose Int) to stay unboxed { i32, { i64, ptr } }" >&2
-    grep -E '^define .*@roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    grep -E '^define .*@__sdr_fn_roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i32, \{ i64, ptr \}, ptr \} @roseResId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*\{ i32, \{ i64, ptr \}, ptr \} @__sdr_fn_roseResId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_rose_res]: expected Result (Rose Int) String to stay unboxed { i32, { i64, ptr }, ptr }" >&2
-    grep -E '^define .*@roseResId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    grep -E '^define .*@__sdr_fn_roseResId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @makeLink\(i64 ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%arg1\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @__sdr_fn_makeLink\(i64 ([^,()]|\([^)]*\))*%arg0, ptr ([^,()]|\([^)]*\))*%arg1\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_link]: expected Link to unbox to fastcc { i64, ptr }" >&2
-    grep -E '^define .*@makeLink\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    grep -E '^define .*@__sdr_fn_makeLink\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*fastcc .*\{ ptr \} @makeWrap\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*fastcc .*\{ ptr \} @__sdr_fn_makeWrap\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_wrap]: expected Wrap to unbox to fastcc { ptr } while Tree stays boxed ptr" >&2
-    grep -E '^define .*@makeWrap\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    grep -E '^define .*@__sdr_fn_makeWrap\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*fastcc .*\{ ptr \} @makeLazy\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*fastcc .*\{ ptr \} @__sdr_fn_makeLazy\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_lazy]: expected Lazy to unbox to fastcc { ptr }" >&2
-    grep -E '^define .*@makeLazy\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    grep -E '^define .*@__sdr_fn_makeLazy\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*fastcc .*ptr @maybeNodeId\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*fastcc .*ptr @__sdr_fn_maybeNodeId\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_maybe_node]: expected MaybeNode to unbox via null-niche to fastcc ptr" >&2
-    grep -E '^define .*@maybeNodeId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    grep -E '^define .*@__sdr_fn_maybeNodeId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! awk '/^define .*@makeMaybeNone\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -q 'inttoptr (i64 1 to ptr)'; then
+if ! awk '/^define .*@__sdr_fn_makeMaybeNone\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -q 'inttoptr (i64 1 to ptr)'; then
     echo "FAIL [t71_ir_maybe_none]: expected makeMaybeNone to return sentinel inttoptr (i64 1 to ptr), not @.adt.tag.0" >&2
-    awk '/^define .*@makeMaybeNone\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    awk '/^define .*@__sdr_fn_makeMaybeNone\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if awk '/^define .*@makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -qE 'tlab_alloc|gc_alloc|getelementptr'; then
+if awk '/^define .*@__sdr_fn_makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -qE 'tlab_alloc|gc_alloc|getelementptr'; then
     echo "FAIL [t71_ir_maybe_some]: expected makeMaybeSome to pass through Cell ptr directly without boxing" >&2
-    awk '/^define .*@makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    awk '/^define .*@__sdr_fn_makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @ribbonId\(\{ i64, ptr \} ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @__sdr_fn_ribbonId\(\{ i64, ptr \} ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_ribbon]: expected non-regular Ribbon Int to unbox to fastcc { i64, ptr }" >&2
-    grep -E '^define .*@ribbonId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    grep -E '^define .*@__sdr_fn_ribbonId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @nonRegId\(\{ i64, ptr \} ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @__sdr_fn_nonRegId\(\{ i64, ptr \} ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_nonreg]: expected pointer-broken NonReg Int to unbox to fastcc { i64, ptr }" >&2
-    grep -E '^define .*@nonRegId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    grep -E '^define .*@__sdr_fn_nonRegId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*fastcc .*\{ i64 \} @boxIntId\(\{ i64 \} ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+if ! grep -qE '^define .*fastcc .*\{ i64 \} @__sdr_fn_boxIntId\(\{ i64 \} ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_box]: expected generic Box Int to stay unboxed fastcc { i64 } even though Bad uses Box Bad" >&2
-    grep -E '^define .*@boxIntId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    grep -E '^define .*@__sdr_fn_boxIntId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
 # Zero heap allocation inside unboxed constructors
 for fn in makeRose makeLink makeWrap makeLazy makeMaybeNone makeMaybeSome; do
-    if awk "/^define .*@${fn}\\(/,/^}/" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -qE 'tlab_alloc|gc_alloc'; then
+    if awk "/^define .*@__sdr_fn_${fn}\\(/,/^}/" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -qE 'tlab_alloc|gc_alloc'; then
         echo "FAIL [t71_no_alloc_${fn}]: expected ${fn} to avoid heap allocation" >&2
-        awk "/^define .*@${fn}\\(/,/^}/" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+        awk "/^define .*@__sdr_fn_${fn}\\(/,/^}/" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
         exit 1
     fi
 done
 # Negative / over-cap IR checks: inline cycles and >16B recursive structs must remain boxed ptr
 for fn in treeId directId mutAId badId wrapOptId optWrapOptId fixId muId bigRecId bigRecSumId; do
-    if ! grep -qE "^define .*fastcc .*ptr @${fn}\\(ptr ([^,()]|\([^)]*\))*%arg0\\)" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    if ! grep -qE "^define .*fastcc .*ptr @__sdr_fn_${fn}\\(ptr ([^,()]|\([^)]*\))*%arg0\\)" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
         echo "FAIL [t71_ir_boxed_${fn}]: expected ${fn} to lower to fastcc boxed ptr" >&2
-        grep -E "^define .*@${fn}\\(" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+        grep -E "^define .*@__sdr_fn_${fn}\\(" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
         exit 1
     fi
 done
@@ -18715,29 +18715,29 @@ EXPECTED_T72="7|1210|12|11|66|12|1|111"
 # Verify Nil lowers to `null`, Cons(Int, List Int) allocates 16B with mask 2 (word 1 = tail),
 # Cons(String, List String) allocates 16B with mask 3 (word 0 = String, word 1 = tail),
 # and isNilInt checks `icmp eq ptr ..., null` without any load.
-if ! awk '/^define .*@makeNil\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -q 'ret ptr null'; then
+if ! awk '/^define .*@__sdr_fn_makeNil\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -q 'ret ptr null'; then
     echo "FAIL [t72_ir_nil]: expected makeNil to return null" >&2
-    awk '/^define .*@makeNil\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
+    awk '/^define .*@__sdr_fn_makeNil\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
-if ! awk '/^define .*@makeConsInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -qE '@__sdr_tlab_alloc_masked\(i64 24, i64 [0-9]+, i64 16, i64 2\)'; then
+if ! awk '/^define .*@__sdr_fn_makeConsInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -qE '@__sdr_tlab_alloc_masked\(i64 24, i64 [0-9]+, i64 16, i64 2\)'; then
     echo "FAIL [t72_ir_cons_int]: expected Cons(Int, List Int) to allocate 24B (16B payload) with mask 2" >&2
-    awk '/^define .*@makeConsInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
+    awk '/^define .*@__sdr_fn_makeConsInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
-if ! awk '/^define .*@makeConsStr\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -qE '@__sdr_tlab_alloc_masked\(i64 24, i64 [0-9]+, i64 16, i64 3\)'; then
+if ! awk '/^define .*@__sdr_fn_makeConsStr\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -qE '@__sdr_tlab_alloc_masked\(i64 24, i64 [0-9]+, i64 16, i64 3\)'; then
     echo "FAIL [t72_ir_cons_str]: expected Cons(String, List String) to allocate 24B (16B payload) with mask 3 (word 0 + word 1)" >&2
-    awk '/^define .*@makeConsStr\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
+    awk '/^define .*@__sdr_fn_makeConsStr\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
-if ! awk '/^define .*@isNilInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -q 'icmp eq ptr .*, null'; then
+if ! awk '/^define .*@__sdr_fn_isNilInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -q 'icmp eq ptr .*, null'; then
     echo "FAIL [t72_ir_isnil]: expected isNilInt to check icmp eq ptr ..., null" >&2
-    awk '/^define .*@isNilInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
+    awk '/^define .*@__sdr_fn_isNilInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*fastcc .*ptr @optListId\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t72_nullable_boxed.ll"; then
+if ! grep -qE '^define .*fastcc .*ptr @__sdr_fn_optListId\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t72_nullable_boxed.ll"; then
     echo "FAIL [t72_ir_opt_list]: expected Option (List Int) to stay 8B null-niched fastcc ptr" >&2
-    grep -E '^define .*@optListId\(' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
+    grep -E '^define .*@__sdr_fn_optListId\(' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
 "$SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_nullable_boxed$EXE_EXT" "$TMP_DIR/t72_nullable_boxed.sdr"
@@ -19979,11 +19979,11 @@ EOF
 "$SIDRA_BIN" -e -o "$TMP_DIR/t79_hof_dce.ll" "$TMP_DIR/t79_hof_dce.sdr"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t79_hof_dce$EXE_EXT" "$TMP_DIR/t79_hof_dce.sdr"
 assert_eq "p0_hof_dce_output" "42|25" "$("$TMP_DIR/t79_hof_dce$EXE_EXT")"
-if grep -qE '^define .*@"?aliasOnlyCapture\.inner\.closure\..*\$cprop\$' "$TMP_DIR/t79_hof_dce.ll"; then
+if grep -qE '^define .*@"?__sdr_fn_aliasOnlyCapture\.inner\.closure\..*\$cprop\$' "$TMP_DIR/t79_hof_dce.ll"; then
     echo "FAIL [p0_hof_alias_no_cprop]: plain alias capture should not synthesize \$cprop\$ clone" >&2
     exit 1
 fi
-if grep -qE '^define .*@"?cpropPrunesOriginal\.inner\.closure\..*\(' "$TMP_DIR/t79_hof_dce.ll"; then
+if grep -qE '^define .*@"?__sdr_fn_cpropPrunesOriginal\.inner\.closure\..*\(' "$TMP_DIR/t79_hof_dce.ll"; then
     echo "FAIL [p0_hof_dead_closure_pruned]: dead pre-inlined closure should be pruned from IR" >&2
     exit 1
 fi
@@ -21514,7 +21514,7 @@ def main(): Void = {
 }
 EOF
 "$ABS_SIDRA_84" "$T84_ROOT/str_loop_sp.sdr" --emit-llvm --release --no-cache -o "$T84_ROOT/str_loop_sp.ll"
-if ! awk '/^define .*@countA\(/{f=1} f{print} f && /^}$/{exit}' "$T84_ROOT/str_loop_sp.ll" | grep -q "gc_safepoint_slow"; then
+if ! awk '/^define .*@__sdr_fn_countA\(/{f=1} f{print} f && /^}$/{exit}' "$T84_ROOT/str_loop_sp.ll" | grep -q "gc_safepoint_slow"; then
     echo "FAIL [p31_str_loop_safepoint]: countA while loop lost GC safepoint poll" >&2
     exit 1
 fi
@@ -21649,11 +21649,11 @@ def main(): Void = {
 EOF
 "$ABS_SIDRA_85" "$T85_ROOT/ssa_prog.sdr" --emit-llvm --dev --no-cache -o "$T85_ROOT/ssa_nodbg.ll"
 "$ABS_SIDRA_85" "$T85_ROOT/ssa_prog.sdr" --emit-llvm --dev -g --no-cache -o "$T85_ROOT/ssa_dbg.ll"
-if awk '/^define .*@ssaLeaf\(/{f=1} f{print} f && /^}$/{exit}' "$T85_ROOT/ssa_nodbg.ll" | grep -q "alloca "; then
+if awk '/^define .*@__sdr_fn_ssaLeaf\(/{f=1} f{print} f && /^}$/{exit}' "$T85_ROOT/ssa_nodbg.ll" | grep -q "alloca "; then
     echo "FAIL [p32_direct_ssa_no_alloca]: expected @ssaLeaf without -g to emit zero allocas" >&2
     exit 1
 fi
-if ! awk '/^define .*@ssaLeaf\(/{f=1} f{print} f && /^}$/{exit}' "$T85_ROOT/ssa_dbg.ll" | grep -q "alloca "; then
+if ! awk '/^define .*@__sdr_fn_ssaLeaf\(/{f=1} f{print} f && /^}$/{exit}' "$T85_ROOT/ssa_dbg.ll" | grep -q "alloca "; then
     echo "FAIL [p32_debug_keeps_alloca]: expected @ssaLeaf with -g to preserve entry allocas for LLDB" >&2
     exit 1
 fi
@@ -22806,15 +22806,15 @@ if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "tail call ptr @gc_alloc_atomic_un
 fi
 # Verify constant-size noscan ADT call sites emit exact (bucketOff, slotSz) arguments
 # NoscanPair: { i32 tag, [4 x i64] } = 40B payload -> 48B total -> cls 4 -> bucketOff = 256 + 4*8 = 288, slotSz = 48
-if ! awk '/^define .*@makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic\(i64 288, i64 48, i64 [0-9]+, i64 40\)'; then
+if ! awk '/^define .*@__sdr_fn_makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic\(i64 288, i64 48, i64 [0-9]+, i64 40\)'; then
     echo "FAIL [p41_noscan_pair_bucket]: expected NoscanPair (40B payload -> 48B total, cls=4, off=288, slot=48)" >&2
-    awk '/^define .*@makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
+    awk '/^define .*@__sdr_fn_makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
     exit 1
 fi
 # NoscanWide: { i32 tag, [12 x i64] } = 104B payload -> 112B total -> cls 9 -> bucketOff = 256 + 9*8 = 328, slotSz = 112
-if ! awk '/^define .*@makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic\(i64 328, i64 112, i64 [0-9]+, i64 104\)'; then
+if ! awk '/^define .*@__sdr_fn_makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic\(i64 328, i64 112, i64 [0-9]+, i64 104\)'; then
     echo "FAIL [p41_noscan_wide_bucket]: expected NoscanWide (104B payload -> 112B total, cls=9, off=328, slot=112)" >&2
-    awk '/^define .*@makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
+    awk '/^define .*@__sdr_fn_makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
     exit 1
 fi
 # Negative ABI link test: a noscan-only object MUST fail to link against a legacy runtime lacking gc_alloc_atomic_uninit_slab_v1
@@ -27040,7 +27040,7 @@ assert_eq "t89_a3_ir_i16" "1" "$(grep -c "store i16" "$T89_DIR/t89_a3_layout.ll"
 assert_eq "t89_a3_arm64_v8f_sret16" "1" "$(awk '/^define .*@sdr_a3_echo_v8f\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_layout_arm64.ll" | grep -c "sret(<8 x float>) align 16" | awk '{print ($1 >= 1)}')"
 assert_eq "t89_a3_arm64_v8f_load16" "1" "$(awk '/^define .*@sdr_a3_echo_v8f\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_layout_arm64.ll" | grep -c "load <8 x float>, ptr %carg0, align 16" | awk '{print ($1 >= 1)}')"
 assert_eq "t89_a3_arm64_v8f_no_align32" "0" "$(awk '/^define .*@sdr_a3_echo_v8f\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_layout_arm64.ll" | grep -c "align 32")"
-assert_eq "t89_a3_arm64_v8f_fp_sret16" "1" "$(awk '/^define .*@a3CallFpEchoV8f\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_layout_arm64.ll" | grep -c "call void (ptr, ptr) .*sret(<8 x float>) align 16" | awk '{print ($1 >= 1)}')"
+assert_eq "t89_a3_arm64_v8f_fp_sret16" "1" "$(awk '/^define .*@__sdr_fn_a3CallFpEchoV8f\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_layout_arm64.ll" | grep -c "call void (ptr, ptr) .*sret(<8 x float>) align 16" | awk '{print ($1 >= 1)}')"
 cat > "$T89_DIR/t89_a3_main.c" << 'EOF'
 #include <assert.h>
 #include <stdbool.h>
@@ -27215,7 +27215,7 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" --no-project -c -e "$T89_DIR/t89_a3_user_u16_gc.sdr" -o "$T89_DIR/t89_a3_user_u16_gc.ll"
-assert_eq "t89_a3_user_u16_typed_array" "1" "$(awk '/^define .*@mkArr\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_user_u16_gc.ll" | grep -c "call .*@gc_alloc_typed_array" | awk '{print ($1 >= 1)}')"
+assert_eq "t89_a3_user_u16_typed_array" "1" "$(awk '/^define .*@__sdr_fn_mkArr\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_user_u16_gc.ll" | grep -c "call .*@gc_alloc_typed_array" | awk '{print ($1 >= 1)}')"
 
 cat > "$T89_DIR/t89_a3_user_u16_ffi.sdr" << 'EOF'
 extern data UInt16 { a: Float, b: Float }
@@ -28885,7 +28885,7 @@ cls_defs = re.findall(r'^define internal fastcc [^\n]*useCls[12]\.inner\.closure
 assert len(cls_defs) == 1, f"expected useCls1/useCls2 lifted closures to merge into 1 def, got {len(cls_defs)}: {cls_defs}"
 cls_thunks = re.findall(r'^define internal [^\n]*useCls[12]\.inner\.closure\.[^\n]*\$cls"[^\n]*$', ir, re.M)
 assert len(cls_thunks) == 1, f"expected useCls1/useCls2 $cls thunks to merge into 1 thunk, got {len(cls_thunks)}: {cls_thunks}"
-user_defs = re.findall(r'^define internal [^\n]*@useCls[12]\(', ir, re.M)
+user_defs = re.findall(r'^define internal [^\n]*@__sdr_fn_useCls[12]\(', ir, re.M)
 assert len(user_defs) == 2, f"expected hand-written useCls1/useCls2 to remain distinct symbols, got {len(user_defs)}: {user_defs}"
 cls_consts = re.findall(r'^@\.cls\.\d+ = private constant \{ ptr, \{\} \} \{ ptr @"?[^"\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
 assert len(cls_consts) == 2, f"expected 2 distinct non-unnamed_addr @.cls.N constants sharing the merged entry, got {len(cls_consts)}: {cls_consts}"
@@ -28979,11 +28979,9 @@ PYEOF
 cat > "$T93_DIR/roots_shadow.sdr" << 'EOF'
 def strLen(x: Int): Int = x + 1
 def bitAnd(x: Int): Int = x + 1
-extern "$root.strLen" def rawA(x: Int, env: Ptr): Int
-extern "$root.bitAnd" def rawB(x: Int, env: Ptr): Int
 pub extern "p52_probe" def probe(): Int = {
-    let a = __rtFnPtr(rawA);
-    let b = __rtFnPtr(rawB);
+    let a = __rtFnPtr(strLen);
+    let b = __rtFnPtr(bitAnd);
     let x = strLen(0) + bitAnd(0);
     if (ptrToInt(cFnPtrRaw(a)) == ptrToInt(cFnPtrRaw(b))) x + 10 else x
 }
@@ -28996,8 +28994,8 @@ assert_eq "t93c_roots_shadow_o2" "2" "$("$T93_DIR/roots_shadow_o2$EXE_EXT")"
 python3 - "$T93_DIR/roots_shadow.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
-assert re.search(r'^define internal [^\n]*@"\$root\.strLen"\(', ir, re.M), "missing handwritten $root.strLen"
-assert re.search(r'^define internal [^\n]*@"\$root\.bitAnd"\(', ir, re.M), "missing handwritten $root.bitAnd"
+assert re.search(r'^define internal [^\n]*@"__sdr_fn_\$root\.strLen"\(', ir, re.M), "missing handwritten $root.strLen"
+assert re.search(r'^define internal [^\n]*@"__sdr_fn_\$root\.bitAnd"\(', ir, re.M), "missing handwritten $root.bitAnd"
 PYEOF
 
 echo "PASS [p52_llvm_fn_and_closure_dedup]: pointer-generic & recursive transitive dedup, closure identity preservation, @<SELF> sentinel isolation, \$root.*/extern protection & -g preservation verified"
@@ -29356,7 +29354,7 @@ import re, sys
 ir = open(sys.argv[1]).read()
 
 def fn_body(name):
-    m = re.search(r'^define [^\n]*@(?:"\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+    m = re.search(r'^define [^\n]*@"?(?:__sdr_fn_)?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
     assert m, f"missing function @{name}"
     return m.group(0)
 
@@ -29383,12 +29381,12 @@ assert '@gc_safepoint_slow' not in fn_body('numericLoop'), "numericLoop should s
 # (d) Non-tail recursive unwindRec MUST emit BOTH an entry poll AND an unwind exit poll after the recursive call
 unwind_body = fn_body('unwindRec')
 assert unwind_body.count('@gc_safepoint_slow()') >= 2, f"unwindRec must poll on both descent and non-tail unwind: {unwind_body}"
-rec_m = re.search(r'call (?:fastcc )?i64 @unwindRec\(', unwind_body)
+rec_m = re.search(r'call (?:fastcc )?i64 @__sdr_fn_unwindRec\(', unwind_body)
 rec_pos = rec_m.start() if rec_m else -1
 ret_pos = unwind_body.rfind('ret i64')
 assert rec_pos > 0 and ret_pos > rec_pos, "expected non-tail unwindRec call before ret"
 assert '@gc_safepoint_slow()' in unwind_body[rec_pos:ret_pos], "unwindRec must poll on unwind path before ret"
-assert not re.search(r'tail call (?:fastcc )?i64 @shortWrap\(', unwind_body), "unwindRec must not bypass exit poll via tail call to poll-free shortWrap"
+assert not re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_shortWrap\(', unwind_body), "unwindRec must not bypass exit poll via tail call to poll-free shortWrap"
 
 # (e) Non-tail indirectCaller MUST poll on entry and unwind; indirectWalk calling hopDispatch
 #     (which transitively reaches TmApplyCls) MUST poll on unwind; tailHopWalk calling cAbs
@@ -29397,18 +29395,18 @@ ind_body = fn_body('indirectCaller')
 assert ind_body.count('@gc_safepoint_slow()') >= 2, f"indirectCaller must poll on entry and unwind: {ind_body}"
 
 walk_body = fn_body('indirectWalk')
-hop_m = re.search(r'call (?:fastcc )?i64 @hopDispatch\(', walk_body)
+hop_m = re.search(r'call (?:fastcc )?i64 @__sdr_fn_hopDispatch\(', walk_body)
 hop_pos = hop_m.start() if hop_m else -1
 walk_ret_pos = walk_body.rfind('ret i64')
 assert hop_pos > 0 and walk_ret_pos > hop_pos, f"expected non-tail hopDispatch call in indirectWalk: {walk_body}"
 assert '@gc_safepoint_slow()' in walk_body[hop_pos:walk_ret_pos], f"indirectWalk must poll on unwind after hopDispatch: {walk_body}"
-assert not re.search(r'tail call (?:fastcc )?i64 @shortWrap\(', walk_body), f"indirectWalk must not bypass exit poll via tail call @shortWrap: {walk_body}"
+assert not re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_shortWrap\(', walk_body), f"indirectWalk must not bypass exit poll via tail call @shortWrap: {walk_body}"
 
 tw_body = fn_body('tailHopWalk')
 assert has_entry_poll(tw_body), f"tailHopWalk must retain entry poll: {tw_body}"
 assert has_entry_poll(fn_body('hopDispatch')), "hopDispatch must retain entry poll"
 abs_pos = tw_body.find('call i32 @abs(')
-thop_m = re.search(r'tail call (?:fastcc )?i64 @hopDispatch\(', tw_body)
+thop_m = re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_hopDispatch\(', tw_body)
 thop_pos = thop_m.start() if thop_m else -1
 assert abs_pos > 0 and thop_pos > abs_pos, f"tailHopWalk must preserve tail call @hopDispatch after @abs: {tw_body}"
 assert '@gc_safepoint_slow()' not in tw_body[thop_pos:], f"tailHopWalk must not emit exit poll after tail call @hopDispatch: {tw_body}"
@@ -29417,16 +29415,16 @@ assert '@gc_safepoint_slow()' not in tw_body[thop_pos:], f"tailHopWalk must not 
 for fn_nm in ['walkAnd', 'walkMatch']:
     wb = fn_body(fn_nm)
     assert has_entry_poll(wb), f"{fn_nm} must retain entry poll"
-    rm = re.search(rf'call (?:fastcc )?i64 @{fn_nm}\(', wb)
+    rm = re.search(rf'call (?:fastcc )?i64 @__sdr_fn_{fn_nm}\(', wb)
     rpos = rm.start() if rm else -1
     retp = wb.rfind('ret i64')
     assert rpos > 0 and retp > rpos, f"expected recursive call in {fn_nm}: {wb}"
     assert '@gc_safepoint_slow()' in wb[rpos:retp], f"{fn_nm} must retain unwind poll on skipped-RHS/mismatch path: {wb}"
-    assert not re.search(r'tail call (?:fastcc )?i64 @shortWrap\(', wb), f"{fn_nm} must not bypass exit poll via tail call @shortWrap: {wb}"
+    assert not re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_shortWrap\(', wb), f"{fn_nm} must not bypass exit poll via tail call @shortWrap: {wb}"
 
 wc_body = fn_body('walkClosure')
 assert has_entry_poll(wc_body), "walkClosure must retain entry poll"
-wcr_m = re.search(r'call (?:fastcc )?i64 @walkClosure\(', wc_body)
+wcr_m = re.search(r'call (?:fastcc )?i64 @__sdr_fn_walkClosure\(', wc_body)
 wcr = wcr_m.start() if wcr_m else -1
 wct = wc_body.find('tail call i64 %')
 assert wcr > 0 and wct > wcr, f"walkClosure must preserve tail closure call after recursive call: {wc_body}"
@@ -29444,9 +29442,9 @@ assert '@gc_safepoint_slow()' in cb_body, f"C callback trampoline for elided sho
 assert '@gc_safepoint_slow' not in fn_body('shortWrap'), "ordinary Sidra shortWrap stays poll-free"
 wlc_body = fn_body('walkLoopCond')
 assert has_entry_poll(wlc_body), "walkLoopCond must retain entry poll"
-assert re.search(r'tail call (?:fastcc )?i64 @walkLoopCond\(', wlc_body), "walkLoopCond must preserve tail call on skip branch"
+assert re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_walkLoopCond\(', wlc_body), "walkLoopCond must preserve tail call on skip branch"
 assert wlc_body.count('@gc_safepoint_slow()') >= 3, f"walkLoopCond must emit entry + while-header + post-recursive-call polls: {wlc_body}"
-assert re.search(r'call (?:fastcc )?i64 @walkLoopCond\([^\n]*\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', wlc_body), f"walkLoopCond must poll immediately after non-tail recursive call in while-cond: {wlc_body}"
+assert re.search(r'call (?:fastcc )?i64 @__sdr_fn_walkLoopCond\([^\n]*\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', wlc_body), f"walkLoopCond must poll immediately after non-tail recursive call in while-cond: {wlc_body}"
 
 # (f) Renamed C export implementation (@renamedAdapter) MUST keep plain ptr %fvs and NO willreturn/memory
 ad_hdr = fn_body('renamedAdapter').splitlines()[0]
@@ -29500,11 +29498,11 @@ EOF
 python3 - "$T94_MOD/main.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
-m = re.search(r'^define internal [^\n]*@__sdr_demo\.walk\([^\n]*\n(.*?^\})', ir, re.M | re.S)
-assert m, "missing @__sdr_demo.walk"
+m = re.search(r'^define internal [^\n]*@__sdr_fn___sdr_demo\.walk\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m, "missing @__sdr_fn___sdr_demo.walk"
 body = m.group(0)
 assert body.count('@gc_safepoint_slow()') >= 2, f"__sdr_demo.walk must poll on both descent and unwind: {body}"
-assert 'tail call i64 @mathwork.shortWrap(' not in body, f"__sdr_demo.walk must not bypass exit poll via tail call: {body}"
+assert 'tail call i64 @__sdr_fn_mathwork.shortWrap(' not in body, f"__sdr_demo.walk must not bypass exit poll via tail call: {body}"
 PYEOF
 
 # 94b. Interprocedural willreturn memory(none|read), ptr readnone/readonly %fvs,
@@ -29686,19 +29684,19 @@ def fn_header(text, pat):
 
 # (a) Interprocedural memory(none) across 3 levels + slimmed fastcc (no dead %fvs)
 for nm in ['pureLeaf', 'pureMid', 'pureTop']:
-    hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
+    hdr = fn_header(ir, r'@"?__sdr_fn_(?:\$root\.)?' + nm + r'"?\(')
     assert 'willreturn memory(none)' in hdr, f"{nm} expected willreturn memory(none): {hdr}"
     assert 'fastcc ' in hdr and '%fvs' not in hdr, f"{nm} expected fastcc without dead %fvs: {hdr}"
 
 # (b) Interprocedural memory(read) across caller/callee (incl. direct-memcmp String ==/!=) + slimmed fastcc
 for nm in ['readLeaf', 'readCaller', 'strEqLeaf', 'strEqCaller']:
-    hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
+    hdr = fn_header(ir, r'@"?__sdr_fn_(?:\$root\.)?' + nm + r'"?\(')
     assert 'willreturn memory(read)' in hdr, f"{nm} expected willreturn memory(read): {hdr}"
     assert 'fastcc ' in hdr and '%fvs' not in hdr, f"{nm} expected fastcc without dead %fvs: {hdr}"
 
 # (c) Trapping / mutating / allocating / hashString callers must NOT get willreturn memory(...); stay fastcc without %fvs
 for nm in ['divCaller', 'mutCaller', 'allocCaller', 'hashCaller']:
-    hdr = fn_header(ir, r'@(?:"\$root\.)?' + nm + r'"?\(')
+    hdr = fn_header(ir, r'@"?__sdr_fn_(?:\$root\.)?' + nm + r'"?\(')
     assert 'willreturn' not in hdr and 'memory(' not in hdr, f"{nm} must NOT get willreturn/memory: {hdr}"
     assert 'fastcc ' in hdr and '%fvs' not in hdr, f"{nm} (fnFvs==Nil, non-region) should get fastcc without %fvs: {hdr}"
 
@@ -29714,7 +29712,7 @@ assert not re.search(r'read(?:only|none)[^,)]*%fvs\)', mut_cls_hdr), f"mut closu
 
 # (e) Debug -g mode withholds willreturn/memory and ptr readonly %fvs
 for nm in ['pureTop', 'readCaller']:
-    dhdr = fn_header(ir_dbg, r'@(?:"\$root\.)?' + nm + r'"?\(')
+    dhdr = fn_header(ir_dbg, r'@"?__sdr_fn_(?:\$root\.)?' + nm + r'"?\(')
     assert 'willreturn' not in dhdr and 'memory(' not in dhdr, f"-g {nm} must withhold willreturn/memory: {dhdr}"
 dbg_pure_cls = fn_header(ir_dbg, r'makePureClosure\.inner\.closure\.')
 assert 'readonly %fvs' not in dbg_pure_cls and 'willreturn' not in dbg_pure_cls, f"-g closure must withhold readonly/willreturn: {dbg_pure_cls}"
@@ -29793,7 +29791,7 @@ import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 
 def fn_body(name):
-    m = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+    m = re.search(r'^define internal [^\n]*@"?(?:__sdr_fn_)?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
     assert m, f"missing function {name}"
     return m.group(0)
 
@@ -29882,10 +29880,10 @@ EOF
 import re, sys
 ir = open(sys.argv[1]).read()
 for nm in ['allPositive', 'anyNegative']:
-    m = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + nm + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+    m = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?' + nm + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
     assert m, f"missing {nm} in IR"
     body = m.group(1)
-    assert re.search(r'tail call (?:fastcc )?i1 @(?:"\$root\.)?' + nm + r'"?\(', body), f"{nm} missing tail call in IR:\n{body}"
+    assert re.search(r'tail call (?:fastcc )?i1 @"?__sdr_fn_(?:\$root\.)?' + nm + r'"?\(', body), f"{nm} missing tail call in IR:\n{body}"
 print("OK: &&/|| tail calls verified in LLVM IR")
 PYEOF
 "$SIDRA_BIN" -O2 "$T96_DIR/t95_tail_bool.sdr" -o "$T96_DIR/t95_tail_bool$EXE_EXT"
@@ -30613,7 +30611,7 @@ ir = open(sys.argv[1], encoding="utf-8").read()
 dbg_ir = open(sys.argv[2], encoding="utf-8").read()
 
 def fn_body(src, name):
-    m = re.search(r'^define internal [^\n]*@(?:"(?:\$root\.)?' + re.escape(name) + r'"|' + re.escape(name) + r')\([^\n]*\n(.*?^\})', src, re.M | re.S)
+    m = re.search(r'^define internal [^\n]*@"?(?:__sdr_fn_)?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', src, re.M | re.S)
     assert m, f"missing function {name}"
     return m.group(0)
 
@@ -30650,19 +30648,19 @@ assert 'ptr readonly %sat.env' not in dbg_ir and 'walkTreeSat$sat$1' not in dbg_
 
 # (2) Small mutual-recursion SCC folding checks
 ev = fn_body(ir, "isEven")
-assert "@isOdd(" not in ev, f"isEven should have folded isOdd:\n{ev}"
-assert re.search(r'tail call (?:fastcc )?i1 @isEven\(', ev), f"isEven should self-tail-call after SCC folding:\n{ev}"
+assert "@__sdr_fn_isOdd(" not in ev, f"isEven should have folded isOdd:\n{ev}"
+assert re.search(r'tail call (?:fastcc )?i1 @__sdr_fn_isEven\(', ev), f"isEven should self-tail-call after SCC folding:\n{ev}"
 
 ee = fn_body(ir, "evalExpr")
-assert "@evalPair(" not in ee and "@evalArg(" not in ee, f"evalExpr should collapse 3-fn SCC:\n{ee}"
-assert re.search(r'call (?:fastcc )?i64 @evalExpr\(', ee), f"evalExpr should be self-recursive:\n{ee}"
+assert "@__sdr_fn_evalPair(" not in ee and "@__sdr_fn_evalArg(" not in ee, f"evalExpr should collapse 3-fn SCC:\n{ee}"
+assert re.search(r'call (?:fastcc )?i64 @__sdr_fn_evalExpr\(', ee), f"evalExpr should be self-recursive:\n{ee}"
 
 pg = fn_body(ir, "ping")
-assert "@pong(" not in pg, f"ping should have folded pong:\n{pg}"
+assert "@__sdr_fn_pong(" not in pg, f"ping should have folded pong:\n{pg}"
 
 # Deep 20-level pattern helper must NOT be duplicated 4x into deepPatDriver
 dpd = fn_body(ir, "deepPatDriver")
-assert dpd.count("@deepPatHelper(") == 4, f"deepPatHelper (20-deep pattern) must NOT be inlined 4x:\n{dpd}"
+assert dpd.count("@__sdr_fn_deepPatHelper(") == 4, f"deepPatHelper (20-deep pattern) must NOT be inlined 4x:\n{dpd}"
 
 print("OK: P6.6 SAT worker-wrapper & small mutual-recursion SCC folding IR invariants verified")
 PYEOF
@@ -30735,7 +30733,7 @@ ir = open(sys.argv[1], encoding="utf-8").read()
 core_txt = open(sys.argv[2], encoding="utf-8").read()
 
 def fn_body(name):
-    m = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+    m = re.search(r'^define internal [^\n]*@"?(?:__sdr_fn_)?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
     assert m, f"missing function {name}"
     return m.group(0)
 
@@ -30779,7 +30777,7 @@ assert "deepPatWhileHof$spec$" not in ir and "deepPatWhileHof$spec$" not in core
 dp_spec_defs = re.findall(r'^define [^\n]*deepPatWhileHof[^\n]*\$spec\$', ir, re.M)
 assert len(dp_spec_defs) == 0, f"expected 0 deepPatWhileHof $spec$ clones, got: {dp_spec_defs}"
 b_dp = fn_body("runDeepPatWhileHof")
-dp_calls = len(re.findall(r'\bcall\b[^\n]*@(?:"?(?:\$gs\$region\$\d+\$|\$root\.)?)deepPatWhileHof"?\(', b_dp))
+dp_calls = len(re.findall(r'\bcall\b[^\n]*@"?__sdr_fn_(?:\$gs\$region\$\d+\$|\$root\.)?deepPatWhileHof"?\(', b_dp))
 assert dp_calls == 4, f"runDeepPatWhileHof expected 4 direct calls to deepPatWhileHof (not inlined), got {dp_calls}:\n{b_dp}"
 
 # Deep 32-level pattern callback passed to 6 folds must share 1 $flat$ helper (not inline pattern 6x)
@@ -31451,40 +31449,40 @@ for substr in ["recordImpureRight", "recordLetImpureAfter"]:
         assert "trmc.loop" not in body, f"{name} must NOT be TRMC-lowered (impure sibling order)"
 
 # Cross-function tail call in Native: `left` skips Native TRMC so LLVM -O2 preserves tail call `b @right`
-m_left = re.search(r'^define internal [^\n]*@(?:"\$root\.)?left"?\([^\n]*\n(.*?^\})', mut_ir, re.M | re.S)
+m_left = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?left"?\([^\n]*\n(.*?^\})', mut_ir, re.M | re.S)
 assert m_left, "missing left in trmc_mutual_tail.ll"
 assert "trmc.loop" not in m_left.group(1), "left with cross-fn tail call must skip Native TRMC"
 assert re.search(r'tail call (?:fastcc )?ptr @', m_left.group(1)), f"left must preserve tail call ptr:\n{m_left.group(1)}"
 
 # Scoped-let cross-function tail call must ALSO skip TRMC and preserve `tail call ptr @`
-m_sleft = re.search(r'^define internal [^\n]*@(?:"\$root\.)?left"?\([^\n]*\n(.*?^\})', scoped_mut_ir, re.M | re.S)
+m_sleft = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?left"?\([^\n]*\n(.*?^\})', scoped_mut_ir, re.M | re.S)
 assert m_sleft, "missing left in trmc_scoped_mutual_tail.ll"
 assert "trmc.loop" not in m_sleft.group(1), "scoped-let left must skip TRMC"
 assert re.search(r'tail call (?:fastcc )?ptr @', m_sleft.group(1)), f"scoped-let left must preserve tail call ptr:\n{m_sleft.group(1)}"
 
 # Return-flowing / aggregate-projection / discarded constant-return self-calls must skip TRMC so LLVM -O2 TailCallElim keeps O(1) stack
 for fn_sub in ["walkId", "walkRebind", "walkCondBind", "walkTupleProj", "walkWrapChoose", "walkRecField", "walkDirectMatchWrap", "walkDiscardEnd", "walkDiscardOther3", "walkDiscardConstCtor"]:
-    m_id = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + fn_sub + r'"?\([^\n]*\n(.*?^\})', id_let_ir, re.M | re.S)
+    m_id = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?' + fn_sub + r'"?\([^\n]*\n(.*?^\})', id_let_ir, re.M | re.S)
     assert m_id, f"missing {fn_sub} in trmc_identity_let_self.ll"
     assert "trmc.loop" not in m_id.group(1), f"{fn_sub} must skip TRMC (return-flowing/aggregate/discarded self call)"
 
 # Wrapped-return mutual recursion & indirect closure wrapped-return must skip TRMC so LLVM --single-cgu -O2 scalarizes & tail-transfers
 for fn_sub in ["walkWrapped", "walkCloWrapped"]:
-    m_wr = re.search(r'^define internal [^\n]*@(?:"\$root\.)?' + fn_sub + r'"?\([^\n]*\n(.*?^\})', wrapped_ret_ir, re.M | re.S)
+    m_wr = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?' + fn_sub + r'"?\([^\n]*\n(.*?^\})', wrapped_ret_ir, re.M | re.S)
     assert m_wr, f"missing {fn_sub} in trmc_wrapped_return.ll"
     assert "trmc.loop" not in m_wr.group(1), f"{fn_sub} must skip TRMC (wrapped-return mutual/closure recursion)"
 
 # 12-level 4-way DAG & 18-layer single-forwarding generic control must keep TRMC, while 18-layer TChain wrapper & 18-layer `(a,a)` doubling generic chain must decline TRMC
-m_dag = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkDag"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
+m_dag = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?walkDag"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
 assert m_dag, "missing walkDag in trmc_type_traversal.ll"
 assert "trmc.loop" in m_dag.group(1), "walkDag (DAG type not containing TChain) must keep TRMC"
-m_gc = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkGenCtrl"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
+m_gc = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?walkGenCtrl"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
 assert m_gc, "missing walkGenCtrl in trmc_type_traversal.ll"
 assert "trmc.loop" in m_gc.group(1), "walkGenCtrl (18-layer linear generic control) must keep TRMC"
-m_dw = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkDeepWrap"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
+m_dw = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?walkDeepWrap"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
 assert m_dw, "missing walkDeepWrap in trmc_type_traversal.ll"
 assert "trmc.loop" not in m_dw.group(1), "walkDeepWrap (18-layer wrapper around TChain) must skip TRMC"
-m_gd = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkGenDouble"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
+m_gd = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?walkGenDouble"?\([^\n]*\n(.*?^\})', type_trav_ir, re.M | re.S)
 assert m_gd, "missing walkGenDouble in trmc_type_traversal.ll"
 assert "trmc.loop" not in m_gd.group(1), "walkGenDouble (18-layer (a,a) doubling chain) must hit node budget and conservatively skip TRMC"
 
@@ -31492,7 +31490,7 @@ assert "trmc.loop" not in m_gd.group(1), "walkGenDouble (18-layer (a,a) doubling
 assert "trmc.loop" in dbg_ir, "trmc_dbg.ll must lower TRMC under -g"
 
 # Debug (`-g`) mixed-width wildcard TRMC must keep separate i1 and i64 entry allocas (no width aliasing)
-m_wild = re.search(r'^define internal [^\n]*@(?:"\$root\.)?walkWild"?\([^\n]*\n(.*?^\})', dup_dbg_ir, re.M | re.S)
+m_wild = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?walkWild"?\([^\n]*\n(.*?^\})', dup_dbg_ir, re.M | re.S)
 assert m_wild, "missing walkWild in trmc_dup_params_dbg.ll"
 wbody = m_wild.group(1)
 assert "trmc.loop" in wbody, "walkWild should be TRMC-lowered under -g"
@@ -34220,7 +34218,7 @@ ir = open(sys.argv[1], encoding="utf-8").read()
 dbg_ir = open(sys.argv[2], encoding="utf-8").read()
 
 def fn_def(src, name):
-    m = re.search(r'^define\b[^\n]*@"?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', src, re.M | re.S)
+    m = re.search(r'^define\b[^\n]*@"?(?:__sdr_fn_)?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', src, re.M | re.S)
     assert m, f"missing fn def {name}"
     return m.group(0)
 
@@ -34372,7 +34370,7 @@ EOF
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 assert "sidra_cell_" not in ir, "freestanding IR must NOT emit sidra_cell TBAA tags"
-m = re.search(r'^define\b[^\n]*@"?(?:\$root\.)?readCell"?\([^\n]*$', ir, re.M)
+m = re.search(r'^define\b[^\n]*@"?__sdr_fn_(?:\$root\.)?readCell"?\([^\n]*$', ir, re.M)
 assert m, "missing readCell def in freestanding IR"
 hdr = m.group(0)
 assert "nonnull" not in hdr and "dereferenceable" not in hdr and "align 8" not in hdr, f"freestanding Cell param must NOT get nonnull/deref/align 8: {hdr}"
@@ -34815,29 +34813,29 @@ assert m_ds and int(m_ds.group(1)) >= 3, f"expected dispatch_spec>=3, got: {stat
 for spec_prefix in ["anyChildNode$spec$", "eachChildNode$spec$", "mapChildrenNode$spec$"]:
     assert spec_prefix in ir, f"missing specialized shallow-dispatch HOF {spec_prefix}"
 for fn in ["hasVar", "countInts", "checkAnyChildShortCircuit"]:
-    m = re.search(rf"define [^\n]*@{fn}\([^\n]*\n(.*?)\n\}}", ir, re.S)
+    m = re.search(rf"define [^\n]*@__sdr_fn_{fn}\([^\n]*\n(.*?)\n\}}", ir, re.S)
     assert m, f"missing {fn}"
     assert "$spec$" in m.group(1), f"{fn} should call specialized Plate HOF"
     if fn in ("hasVar", "countInts"):
         assert "tlab_alloc" not in m.group(1), f"{fn} should allocate 0 heap closures after specialization"
 for fn in ["applyBorrowedViaNested", "buildJoinedBorrowed"]:
-    m = re.search(rf"define [^\n]*@{fn}\(([^\n]*)\)", ir)
+    m = re.search(rf"define [^\n]*@__sdr_fn_{fn}\(([^\n]*)\)", ir)
     assert m and "nocapture" in m.group(1), f"{fn} should infer nocapture on borrowed closure param"
-m_stress = re.search(r"define [^\n]*@stackClosureGcStress\([^\n]*\n(.*?)\n\}", ir, re.S)
+m_stress = re.search(r"define [^\n]*@__sdr_fn_stackClosureGcStress\([^\n]*\n(.*?)\n\}", ir, re.S)
 assert m_stress and "launder.invariant.group" in m_stress.group(1), "stackClosureGcStress should stack-promote non-escaping loop closures"
 # Negative IR assertions: escaping / closure-or-opaque-returning callbacks must NOT get nocapture on param 0
 for fn in ["nestedEscape", "applyAndStoreFnBox", "applyAndStoreOptFn", "applyAndStoreRecFn"]:
-    m = re.search(rf"define [^\n]*@{fn}\(([^\n]*)\)", ir)
+    m = re.search(rf"define [^\n]*@__sdr_fn_{fn}\(([^\n]*)\)", ir)
     assert m, f"missing {fn}"
     first_param = m.group(1).split(",")[0]
     assert "nocapture" not in first_param, f"{fn} param 0 must NOT be nocapture: {first_param!r}"
-m_f = re.search(r"define [^\n]*@applyAndStoreForeign\(([^\n]*)\)", f_ir)
+m_f = re.search(r"define [^\n]*@__sdr_fn_applyAndStoreForeign\(([^\n]*)\)", f_ir)
 assert m_f, "missing applyAndStoreForeign"
 first_f_param = m_f.group(1).split(",")[0]
 assert "nocapture" not in first_f_param, f"applyAndStoreForeign param 0 must NOT be nocapture: {first_f_param!r}"
 # Negative IR assertions: loop closures escaping via MutArray or Returned helper must NOT be stack-promoted
 for fn in ["loopClosureEscapeArray", "loopClosureEscapeReturned"]:
-    m = re.search(rf"define [^\n]*@{fn}\([^\n]*\n(.*?)\n\}}", ir, re.S)
+    m = re.search(rf"define [^\n]*@__sdr_fn_{fn}\([^\n]*\n(.*?)\n\}}", ir, re.S)
     assert m, f"missing {fn}"
     assert "launder.invariant.group" not in m.group(1), f"{fn} must NOT stack-promote escaping loop closures"
 PYEOF
@@ -34899,7 +34897,8 @@ EOF
 import re, sys
 def symbols(path):
     with open(path, encoding="utf-8") as f:
-        return set(re.findall(r'^define [^@\n]*@"?([^"(]+)"?\(', f.read(), re.M))
+        syms = set(re.findall(r'^define [^@\n]*@"?([^"(]+)"?\(', f.read(), re.M))
+        return {s[len("__sdr_fn_"):] if s.startswith("__sdr_fn_") else s for s in syms}
 closed, opened = map(symbols, sys.argv[1:])
 assert {"publicApi", "requested", "host_entry", "callback", "initialize"} <= closed, closed
 dead = {"neverA", "neverB"}
@@ -34975,23 +34974,23 @@ import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 neg_ir = open(sys.argv[2], encoding="utf-8").read()
 for fn in ["sys.poll.pollWait", "sys.poll.pollEventAt"]:
-    m = re.search(rf"define [^\n]*@{re.escape(fn)}\([^\n]*\n(.*?)\n\}}", ir, re.S)
+    m = re.search(rf"define [^\n]*@__sdr_fn_{re.escape(fn)}\([^\n]*\n(.*?)\n\}}", ir, re.S)
     assert m, f"missing {fn} in LLVM IR"
     body = m.group(1)
     assert "tlab_alloc" not in body and "gc_alloc" not in body, (
         f"{fn} must not heap-allocate on hot path:\n{body}"
     )
 # Negative IR assertions for withForeign/withForeignPtr escape analysis soundness
-m_ret = re.search(r"define [^\n]*@returnNestedCls\([^\n]*\n(.*?)\n\}", neg_ir, re.S)
+m_ret = re.search(r"define [^\n]*@__sdr_fn_returnNestedCls\([^\n]*\n(.*?)\n\}", neg_ir, re.S)
 assert m_ret, "missing returnNestedCls"
 assert "tlab_alloc" in m_ret.group(1) or "gc_alloc" in m_ret.group(1), "returnNestedCls must heap-allocate escaping closure"
-m_se = re.search(r"define [^\n]*@sideEffectCapture\([^\n]*\n(.*?)\n\}", neg_ir, re.S)
+m_se = re.search(r"define [^\n]*@__sdr_fn_sideEffectCapture\([^\n]*\n(.*?)\n\}", neg_ir, re.S)
 assert m_se, "missing sideEffectCapture"
 assert "tlab_alloc" in m_se.group(1) or "gc_alloc" in m_se.group(1), "sideEffectCapture must heap-allocate captured Wrap"
-m_sh = re.search(r"define [^\n]*@shadowedWithForeign\([^\n]*\n(.*?)\n\}", neg_ir, re.S)
+m_sh = re.search(r"define [^\n]*@__sdr_fn_shadowedWithForeign\([^\n]*\n(.*?)\n\}", neg_ir, re.S)
 assert m_sh, "missing shadowedWithForeign"
 assert "launder.invariant.group" not in m_sh.group(1), "shadowed withForeignPtr must NOT stack-promote escaping closure"
-m_wf = re.search(r'define [^\n]*@"?(?:\$root\.)?withForeignPtr"?\(([^\n]*)\)', neg_ir)
+m_wf = re.search(r'define [^\n]*@"?__sdr_fn_(?:\$root\.)?withForeignPtr"?\(([^\n]*)\)', neg_ir)
 assert m_wf and "nocapture" not in m_wf.group(1), f"shadowed withForeignPtr param must NOT be nocapture: {m_wf.group(1) if m_wf else None}"
 PYEOF
 assert_eq "sys_poll_all" "SYS_POLL_ALL_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_THREADS=4 "$T122_DIR/sys_poll_test$EXE_EXT")"
@@ -36044,7 +36043,7 @@ assert_eq "t124_o2_gc_evac" "1600|700|5500000|585|15|396|112|42|90|FILL_OK" "$(S
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 def get_fn(name):
-    m = re.search(rf'^define [^\n]*@{re.escape(name)}\(.*?\n\}}', ir, re.M | re.S)
+    m = re.search(rf'^define [^\n]*@__sdr_fn_{re.escape(name)}\(.*?\n\}}', ir, re.M | re.S)
     assert m, f"missing function {name}"
     return m.group(0)
 
@@ -36156,10 +36155,10 @@ assert_eq "t124_cross_mod_run" "2016" "$("$T124_PROJ/build/t124_cross_mod$EXE_EX
 "$PYTHON" - "$T124_DIR/cross_mod.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r'^define [^\n]*@sumPanel\(.*?\n\}', ir, re.M | re.S)
+m = re.search(r'^define [^\n]*@__sdr_fn_sumPanel\(.*?\n\}', ir, re.M | re.S)
 assert m, "missing sumPanel"
 body = m.group(0)
-assert "@slice_mod.panelGet" not in body and "@slice_mod.sliceGet" not in body, f"cross-module wrapper not inlined:\n{body}"
+assert "@__sdr_fn_slice_mod.panelGet" not in body and "@__sdr_fn_slice_mod.sliceGet" not in body, f"cross-module wrapper not inlined:\n{body}"
 assert "tlab_alloc" not in body and "switch " not in body, f"unexpected allocation or Result switch in sumPanel:\n{body}"
 assert "gc_safepoint_slow" not in body, f"unexpected safepoint poll in leaf loop sumPanel:\n{body}"
 assert "load double" in body, f"expected inline load double in sumPanel:\n{body}"
@@ -36263,7 +36262,7 @@ assert_eq "t124_p1_1_native_o2" "$P1_1_EXP" "$("$T124_DIR/p1_1_o2$EXE_EXT")"
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 def fn_body(name):
-    m = re.search(rf'define [^\n]*@"?{re.escape(name)}"?\([^\n]*\n(.*?)\n\}}', ir, re.S)
+    m = re.search(rf'define [^\n]*@"?__sdr_fn_{re.escape(name)}"?\([^\n]*\n(.*?)\n\}}', ir, re.S)
     assert m, f"missing @{name}"
     return m.group(1)
 def check_every_ret_has(body, marker, fn_name):
@@ -36818,18 +36817,18 @@ EOF
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 def get_fn(name):
-    m = re.search(rf'^define [^\n]*@{re.escape(name)}\(.*?\n\}}', ir, re.M | re.S)
+    m = re.search(rf'^define [^\n]*@__sdr_fn_{re.escape(name)}\(.*?\n\}}', ir, re.M | re.S)
     assert m, f"missing function {name}"
     return m.group(0)
 cm = get_fn("callerMatch")
-assert "@medOpt(" not in cm, f"expected medOpt to inline inside match scrutinee:\n{cm}"
+assert "@__sdr_fn_medOpt(" not in cm, f"expected medOpt to inline inside match scrutinee:\n{cm}"
 assert "tlab_alloc" not in cm, f"expected zero-alloc SROA in callerMatch:\n{cm}"
 cp = get_fn("callerPassThrough")
-assert "@medOpt(" in cp, f"expected non-match call to medOpt not to use elevated 56-cost budget:\n{cp}"
+assert "@__sdr_fn_medOpt(" in cp, f"expected non-match call to medOpt not to use elevated 56-cost budget:\n{cp}"
 ci = get_fn("callerIndirect")
-assert "@medOpt(" in ci, f"expected indirect-call arg medOpt not to inherit match scrutinee budget:\n{ci}"
+assert "@__sdr_fn_medOpt(" in ci, f"expected indirect-call arg medOpt not to inherit match scrutinee budget:\n{ci}"
 cv = get_fn("callerViaLet")
-assert "@medOpt(" in cv, f"expected viaLet indirect-call arg medOpt not to inline:\n{cv}"
+assert "@__sdr_fn_medOpt(" in cv, f"expected viaLet indirect-call arg medOpt not to inline:\n{cv}"
 PYEOF
 # 131d. Incremental escape update after tailrec lowering + GC evacuation stress
 cat > "$T131_DIR/tailrec_esc.sdr" << 'EOF'
@@ -37094,6 +37093,10 @@ PASS=$((PASS + 1))
 
 # 135. Algebraic Effects PR 2 (Layer 2 Abortive / Never + defer LIFO across 4 targets, 5 invariants)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_pr2.sh
+PASS=$((PASS + 1))
+
+# 136. Multi-CGU & Single-CGU LLVM symbol isolation (POSIX/libc/runtime shadowing & @export coexistence)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/cgu_symbol_isolation.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

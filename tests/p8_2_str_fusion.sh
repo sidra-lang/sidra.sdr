@@ -225,7 +225,7 @@ import re, sys
 ll = open(sys.argv[1]).read()
 
 def fn_body(name):
-    pat = re.compile(r'^define\b[^\n]*@"?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\)\s*(?:[^{]*)\{(.*?)\n\}', re.M | re.S)
+    pat = re.compile(r'^define\b[^\n]*@"?(?:__sdr_fn_)?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\)\s*(?:[^{]*)\{(.*?)\n\}', re.M | re.S)
     m = pat.search(ll)
     assert m, f"Could not find LLVM function {name}"
     return m.group(1)

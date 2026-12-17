@@ -196,6 +196,8 @@ funcs = {}
 for block in txt.split("\ndefine ")[1:]:
     hdr, body = block.split("\n", 1)
     nm = re.search(r'@"?([^\s"(]+)"?', hdr).group(1)
+    if nm.startswith("__sdr_fn_"):
+        nm = nm[len("__sdr_fn_"):]
     funcs[nm] = body.split("\n}", 1)[0]
 
 zero_div_checks = [
@@ -425,6 +427,8 @@ funcs = {}
 for block in txt.split("\ndefine ")[1:]:
     hdr, body = block.split("\n", 1)
     nm = re.search(r'@"?([^\s"(]+)"?', hdr).group(1)
+    if nm.startswith("__sdr_fn_"):
+        nm = nm[len("__sdr_fn_"):]
     funcs[nm] = body.split("\n}", 1)[0]
 
 must_keep_ov = [
@@ -642,6 +646,8 @@ funcs = {}
 for block in txt.split("\ndefine ")[1:]:
     hdr, body = block.split("\n", 1)
     nm = re.search(r'@"?([^\s"(]+)"?', hdr).group(1)
+    if nm.startswith("__sdr_fn_"):
+        nm = nm[len("__sdr_fn_"):]
     funcs[nm] = body.split("\n}", 1)[0]
 
 for t in ["reqDiv", "loopInvDiv", "callerOfBoth"]:
@@ -707,6 +713,8 @@ funcs = {}
 for block in txt.split("\ndefine ")[1:]:
     hdr, body = block.split("\n", 1)
     nm = re.search(r'@"?([^\s"(]+)"?', hdr).group(1)
+    if nm.startswith("__sdr_fn_"):
+        nm = nm[len("__sdr_fn_"):]
     funcs[nm] = body.split("\n}", 1)[0]
 bc = [funcs[k] for k in funcs if k == "badCaller" or k.endswith(".badCaller")][0]
 assert bc.count("sdr_div_zero_fail") == 1, f"Expected exactly 1 sdr_div_zero_fail (for withReq, NOT noReqPos) in badCaller:\n{bc}"

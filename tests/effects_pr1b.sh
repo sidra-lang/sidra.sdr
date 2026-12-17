@@ -350,14 +350,14 @@ def main(): Int = testPureClock(10) + testPureState(5)
 EOF
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/t03_ir.ll" "$TMP_DIR/t03_ir.sdr"
-if ! grep -A 6 "define .*@testPureClock(" "$TMP_DIR/t03_ir.ll" | grep -q "add i64 %arg0, 42"; then
+if ! grep -A 6 "define .*@__sdr_fn_testPureClock(" "$TMP_DIR/t03_ir.ll" | grep -q "add i64 %arg0, 42"; then
     echo "FAIL [t03_ir_clock_folded]: expected static Clock handler to fold to 'add i64 %arg0, 42'" >&2
     exit 1
 fi
 echo "PASS [t03_ir_clock_folded]"
 PASS=$((PASS + 1))
 
-if ! grep -A 10 "define .*@testPureState(" "$TMP_DIR/t03_ir.ll" | grep -q "alloca { ptr, { ptr } }"; then
+if ! grep -A 10 "define .*@__sdr_fn_testPureState(" "$TMP_DIR/t03_ir.ll" | grep -q "alloca { ptr, { ptr } }"; then
     echo "FAIL [t03_ir_state_stack_closures]: expected State handler closures to stack-allocate via escape.sdr" >&2
     exit 1
 fi
