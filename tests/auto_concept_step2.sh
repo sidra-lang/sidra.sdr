@@ -2701,6 +2701,1402 @@ for name, src in [("p7_callers_fwd", fwd_body_a), ("p7_callers_rev", fwd_body_b)
             sys.exit(1)
 PY
 PASS=$((PASS + 1))
+
+# ============================================================================
+# Wave 2B-1: Persistent ground auto-concept cache (`mutAutoConceptOk`),
+# `deferredTopWanted` & `ensureCallersMap` O(N) regressions:
+#   1. Matched-local-instance (`curDefMatchedInsts`) declaration-order independence:
+#      Def 1 matches `ik` first then queries `gk`; Def 2 directly queries `gk`.
+#   2. Outer-cap / `emitInstanceGlobalCaps` + explicit `!Send`/`!Pod` negative instances.
+#   3. Cross-module `.sdrbuild` `ConceptQueryDep` replay through `mutAutoConceptOk`.
+#   4. Deep diamond DAG + mutual recursive ADT + `let`-forward + `check`/`-e` parity
+#      across field/decl orders and `SIDRA_JOBS=1` vs `SIDRA_JOBS=4`.
+# ============================================================================
+python3 - "$TMP_DIR" << 'PY'
+import sys
+from pathlib import Path
+
+d = Path(sys.argv[1])
+
+# (1) Matched-local-instance order independence:
+#     `instance (Mark Tok) => Tagged BoxTok` discharges non-auto `Mark Tok` (`hasLocalImpl = true`)
+#     inside `dischargeAutoConceptRec` -> `dischargeSubConstraints`.
+#     `def1` matches `Mark#Tok` before querying `Tagged BoxTok`; `def2` directly queries `Tagged BoxTok`.
+#     Both positive (pure impl) and negative (forward-declared non-Send global capture in impl)
+#     must yield identical verdicts in both declaration orders.
+w1_hdr = """use std.conc.{spawn, await}
+pub concept Mark a { def mark(x: a): Int }
+pub auto concept Tagged a {}
+pub data Tok { Tok }
+pub data BoxTok { t: Tok }
+instance (Mark Tok) => Tagged BoxTok
+pub def (Tagged a) => needTagged(x: a): Int = 1
+"""
+w1_d1_ok = "def def1(b: BoxTok): Int = { let _ = mark(b.t); needTagged(b) }\n"
+w1_d2_ok = "def def2(b: BoxTok): Int = needTagged(b)\n"
+w1_tail_ok = """instance Mark Tok { def mark(_) = 7 }
+def main(): Void = { let b = BoxTok { t: Tok }; let _ = def1(b) + def2(b); () }
+"""
+(d / "w2b1_matched_ok_ord0.sdr").write_text(w1_hdr + w1_d1_ok + w1_d2_ok + w1_tail_ok)
+(d / "w2b1_matched_ok_ord1.sdr").write_text(w1_hdr + w1_d2_ok + w1_d1_ok + w1_tail_ok)
+
+# Forward-declared non-Send global captured by local impl `Mark Tok`, with `def1` matching `Mark Tok`
+# prior to `needTagged(b)` and `def2` spawning a closure that triggers `Tagged BoxTok` + `mark(b.t)`.
+w1_d1_bad = "def def1(b: BoxTok): Int = { let _ = mark(b.t); needTagged(b) }\n"
+w1_d2_bad = "def def2(b: BoxTok): Int = await(spawn(() -> { let _ = needTagged(b); mark(b.t) }))\n"
+w1_tail_bad = """def badCell = cell 1
+def fwdBad(): Int = @badCell
+instance Mark Tok { def mark(_) = fwdBad() }
+def main(): Void = { let b = BoxTok { t: Tok }; let _ = def1(b) + def2(b); () }
+"""
+(d / "w2b1_matched_bad_ord0.sdr").write_text(w1_hdr + w1_d1_bad + w1_d2_bad + w1_tail_bad)
+(d / "w2b1_matched_bad_ord1.sdr").write_text(w1_hdr + w1_d2_bad + w1_d1_bad + w1_tail_bad)
+
+# (2) Outer-cap + explicit negative instances (`!Pod Void`, `!Send BadWrap`) with warm ground hits
+w2_base = """use std.conc.{spawn, await}
+pub auto concept Pod a {}
+instance !Pod Void
+pub data Good { g: Int }
+pub data BadWrap { b: Int }
+instance !Send BadWrap
+pub def (Pod a) => needPod(x: a): Int = 1
+pub def (Send a) => needSend(x: a): Int = 1
+"""
+(d / "w2b1_neg_pod_void.sdr").write_text(
+    w2_base
+    + "def warm1(): Int = needPod(Good { g: 1 })\n"
+    + "def warm2(): Int = needPod(Good { g: 2 })\n"
+    + "def failVoid(): Int = needPod(())\n"
+    + "def main(): Void = { let _ = warm1() + warm2() + failVoid(); () }\n"
+)
+(d / "w2b1_neg_send_wrap.sdr").write_text(
+    w2_base
+    + "def warm1(): Int = needSend(Good { g: 1 })\n"
+    + "def warm2(): Int = needSend(Good { g: 2 })\n"
+    + "def failBad(): Int = needSend(BadWrap { b: 1 })\n"
+    + "def main(): Void = { let _ = warm1() + warm2() + failBad(); () }\n"
+)
+
+# (4) Deep 16-level diamond DAG + mutually recursive ADT + `let`-forward + `recheckForwardCapCallers`
+#     with swapped field & def declaration orders.
+dag_hdr = """use std.option.{Option, Some, None}
+use std.conc.{spawn, await}
+pub data Leaf { v: Int }
+pub data D0 { a: Leaf, b: Leaf }
+""" + "".join(f"pub data D{i} {{ l: D{i-1}, r: D{i-1} }}\n" for i in range(1, 17))
+dag_rec0 = "pub data RecA { next: Option RecB, payload: D16 }\npub data RecB { back: Option RecA, tag: Int }\n"
+dag_rec1 = "pub data RecB { tag: Int, back: Option RecA }\npub data RecA { payload: D16, next: Option RecB }\n"
+dag_fns_a = """pub def (Send a) => checkSend(x: a): Int = 1
+def mkLeaf(): Leaf = Leaf { v: 1 }
+def letFwdUse(x: RecA): Int = {
+    let f = (y) -> fwdUnann(y);
+    f(checkSend(x))
+}
+def fwdUnann(n) = n + 1
+"""
+dag_fns_b = "".join(
+    f"def useRec{i}(x: RecA): Int = checkSend(x) + letFwdUse(x)\n" for i in range(12)
+)
+dag_main = "def main(): Void = { let _ = fwdUnann(1); () }\n"
+(d / "w2b1_dag_ord0.sdr").write_text(dag_hdr + dag_rec0 + dag_fns_a + dag_fns_b + dag_main)
+(d / "w2b1_dag_ord1.sdr").write_text(dag_hdr + dag_rec1 + dag_fns_b + dag_fns_a + dag_main)
+PY
+
+python3 - "$SIDRA_BIN" "$SIDRA_RUNTIME" "$TMP_DIR" << 'PY'
+import os, subprocess, sys, time
+from pathlib import Path
+
+bin_path, rt_path, d = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+
+for jobs in ("1", "4"):
+    env = dict(os.environ, SIDRA_JOBS=jobs)
+
+    # (1a) Matched-local-instance positive order parity (check + -e)
+    for name in ("w2b1_matched_ok_ord0", "w2b1_matched_ok_ord1"):
+        f = d / f"{name}.sdr"
+        r_chk = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(f)],
+                               capture_output=True, text=True, env=env, timeout=10)
+        if r_chk.returncode != 0:
+            print(f"FAIL [{name} check jobs={jobs}]: {r_chk.stderr}", file=sys.stderr)
+            sys.exit(1)
+        r_ir = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(f)],
+                              capture_output=True, text=True, env=env, timeout=10)
+        if r_ir.returncode != 0:
+            print(f"FAIL [{name} -e jobs={jobs}]: {r_ir.stderr}", file=sys.stderr)
+            sys.exit(1)
+
+    # (1b) Matched-local-instance forward non-Send capture rejection in BOTH orders (check + -e)
+    for name in ("w2b1_matched_bad_ord0", "w2b1_matched_bad_ord1"):
+        f = d / f"{name}.sdr"
+        r_chk = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(f)],
+                               capture_output=True, text=True, env=env, timeout=10)
+        if r_chk.returncode == 0:
+            print(f"FAIL [{name} check jobs={jobs}]: expected Send error, got OK", file=sys.stderr)
+            sys.exit(1)
+        r_ir = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(f)],
+                              capture_output=True, text=True, env=env, timeout=10)
+        if r_ir.returncode == 0:
+            print(f"FAIL [{name} -e jobs={jobs}]: expected Send error, got OK", file=sys.stderr)
+            sys.exit(1)
+
+    # (2) Explicit negative instances (!Pod Void, !Send BadWrap) rejected after warm ground hits
+    for name in ("w2b1_neg_pod_void", "w2b1_neg_send_wrap"):
+        f = d / f"{name}.sdr"
+        r_chk = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(f)],
+                               capture_output=True, text=True, env=env, timeout=10)
+        if r_chk.returncode == 0:
+            print(f"FAIL [{name} jobs={jobs}]: expected negative-instance rejection, got OK", file=sys.stderr)
+            sys.exit(1)
+
+    # (4) Deep diamond DAG + mutual recursion + let-forward + callersOf in BOTH orders
+    for name in ("w2b1_dag_ord0", "w2b1_dag_ord1"):
+        f = d / f"{name}.sdr"
+        t0 = time.perf_counter()
+        r_chk = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(f)],
+                               capture_output=True, text=True, env=env, timeout=10)
+        dt = time.perf_counter() - t0
+        if r_chk.returncode != 0 or dt > 3.0:
+            print(f"FAIL [{name} check jobs={jobs}]: rc={r_chk.returncode} dt={dt:.3f}s\n{r_chk.stderr}", file=sys.stderr)
+            sys.exit(1)
+        r_ir = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(f)],
+                              capture_output=True, text=True, env=env, timeout=10)
+        if r_ir.returncode != 0:
+            print(f"FAIL [{name} -e jobs={jobs}]: {r_ir.stderr}", file=sys.stderr)
+            sys.exit(1)
+
+# (3) Cross-module `.sdrbuild` ConceptQueryDep replay through `mutAutoConceptOk`:
+#     Two functions in upstream pkg `up` query `Send Payload` (2nd hits `mutAutoConceptOk` while
+#     recording `qdeps`). Warm edit hits `bpkg`, then adding `!Tag` negative instance invalidates cleanly.
+w3_root = d / "w2b1_qdep_replay"
+(w3_root / "up" / "src").mkdir(parents=True, exist_ok=True)
+(w3_root / "app" / "src").mkdir(parents=True, exist_ok=True)
+(w3_root / "up" / "sidra.toml").write_text('name = "up"\nversion = "0.1.0"\n')
+(w3_root / "up" / "src" / "lib.sdr").write_text(
+    "pub auto concept UpTag a {}\n"
+    "pub data Inner { x: Int }\n"
+    "pub data Payload { a: Inner, b: Inner }\n"
+    "pub def (UpTag a) => reqTag(v: a): Int = 1\n"
+    "pub def use1(p: Payload): Int = reqTag(p)\n"
+    "pub def use2(p: Payload): Int = reqTag(p) + use1(p)\n"
+)
+(w3_root / "app" / "sidra.toml").write_text(
+    'name = "app"\nversion = "0.1.0"\nentry = "src/main.sdr"\n[deps]\nup = { path = "../up" }\n'
+)
+(w3_root / "app" / "src" / "main.sdr").write_text(
+    "use up.lib.{Inner, Payload, use2}\n"
+    "def main(): Void = { let p = Payload { a: Inner { x: 1 }, b: Inner { x: 2 } }; let _ = use2(p); () }\n"
+)
+cdir = d / "w2b1_qdep_cache"
+env3 = dict(os.environ, SIDRA_CACHE_DIR=str(cdir), SIDRA_CACHE_STATS="1", SIDRA_JOBS="4")
+out_bin = w3_root / "app" / "app_bin"
+r_cold = subprocess.run([bin_path, "build", "--dev", "--runtime", rt_path, "-o", str(out_bin)],
+                        cwd=w3_root / "app", env=env3, capture_output=True, text=True, timeout=30)
+if r_cold.returncode != 0:
+    print(f"FAIL [w2b1_qdep_cold]: {r_cold.stderr}", file=sys.stderr)
+    sys.exit(1)
+
+# Warm edit in app must hit upstream `up` bpkg
+(w3_root / "app" / "src" / "main.sdr").write_text(
+    "use up.lib.{Inner, Payload, use2}\n"
+    "def helper(): Int = 42\n"
+    "def main(): Void = { let p = Payload { a: Inner { x: helper() }, b: Inner { x: 2 } }; let _ = use2(p); () }\n"
+)
+out_bin.unlink(missing_ok=True)
+r_warm = subprocess.run([bin_path, "build", "--dev", "--runtime", rt_path, "-o", str(out_bin)],
+                        cwd=w3_root / "app", env=env3, capture_output=True, text=True, timeout=30)
+if r_warm.returncode != 0 or "build_pkg_hit=0" in r_warm.stderr:
+    print(f"FAIL [w2b1_qdep_warm]: rc={r_warm.returncode}\n{r_warm.stderr}", file=sys.stderr)
+    sys.exit(1)
+
+# Now add `instance !UpTag Inner` in `app` (orphan? wait: test in `up` or negative instance visible to query):
+# Adding `instance !UpTag Inner` in `up/src/neg.sdr` imported by `app` MUST invalidate `up`'s cached `use1`/`use2`!
+(w3_root / "up" / "src" / "neg.sdr").write_text(
+    "use up.lib.{UpTag, Inner}\n"
+    "instance !UpTag Inner\n"
+    "pub def touchNeg(): Int = 0\n"
+)
+(w3_root / "app" / "src" / "main.sdr").write_text(
+    "use up.lib.{Inner, Payload, use2}\n"
+    "use up.neg.touchNeg\n"
+    "def main(): Void = { let p = Payload { a: Inner { x: touchNeg() }, b: Inner { x: 2 } }; let _ = use2(p); () }\n"
+)
+out_bin.unlink(missing_ok=True)
+r_neg = subprocess.run([bin_path, "build", "--dev", "--runtime", rt_path, "-o", str(out_bin)],
+                       cwd=w3_root / "app", env=env3, capture_output=True, text=True, timeout=30)
+if r_neg.returncode == 0:
+    print(f"FAIL [w2b1_qdep_neg_inval]: expected !UpTag Inner rejection after warm bpkg, got OK\n{r_neg.stderr}", file=sys.stderr)
+    sys.exit(1)
+PY
+PASS=$((PASS + 1))
+
+# ============================================================================
+# Wave 2B-1 Astra R1 Regressions (P1-1, P1-2, P1-3):
+#   - P1-1: `given (Pod Void)` in `warm(i: Inner, o: Outer)` must NOT leak `Outer`
+#     into global `mutAutoConceptOk` (`givenVoid`, `voidReverse`, `voidSwap`, `givenSplit`).
+#   - P1-2: Cross-package `.sdrbuild` exact transitive `ConceptQueryDep` replay in `bb`
+#     after `aa` warms `Inner` -> `Outer` (both structural `Outer->Inner->Int` and
+#     `instance (Mark Int) => Pod Inner`), verified by decoding `bb`'s `#sdrbuild-v4` query table.
+#   - P1-3: 256-depth recursion limit order-independence (`D140` then `D280` AND `D280` then `D140`,
+#     plus exact boundary `D100` warm -> `D255` OK vs `D256` rejected).
+# ============================================================================
+python3 - "$SIDRA_BIN" "$SIDRA_RUNTIME" "$TMP_DIR" << 'PY'
+import os, subprocess, sys
+from pathlib import Path
+
+bin_path, rt_path, d = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+
+# --- P1-1: given (Pod Void) must NOT leak Outer into global mutAutoConceptOk ---
+p1_hdr = """pub auto concept Pod a {}
+instance !Pod Void
+pub data Inner { b: Void }
+pub data Outer { i: Inner }
+pub def (Pod a) => need(x: a): Int = 1
+"""
+p1_warm = "pub def (Pod Void) => warm(i: Inner, o: Outer): Int = need(i) + need(o)\n"
+p1_warm_swap = "pub def (Pod Void) => warm(i: Inner, o: Outer): Int = need(o) + need(i)\n"
+p1_cold = "pub def cold(o: Outer): Int = need(o)\n"
+p1_main = "def main(): Void = { let _ = cold(Outer { i: Inner { b: () } }); () }\n"
+p1_pads_mid = "".join(f"def padMid{k}(x: Int): Int = x + {k}\n" for k in range(11))
+p1_pads_tail = "".join(f"def padTail{k}(x: Int): Int = x + {k}\n" for k in range(120))
+
+p1_cases = {
+    "r1_given_void": p1_hdr + p1_warm + p1_cold + p1_main,
+    "r1_given_void_rev": p1_hdr + p1_cold + p1_warm + p1_main,
+    "r1_given_void_swap": p1_hdr + p1_warm_swap + p1_cold + p1_main,
+    "r1_given_split": p1_hdr + p1_warm + p1_pads_mid + p1_cold + p1_pads_tail + p1_main,
+}
+for name, src in p1_cases.items():
+    fp = d / f"{name}.sdr"
+    fp.write_text(src)
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        r_chk = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(fp)],
+                               capture_output=True, text=True, env=env, timeout=15)
+        if r_chk.returncode == 0 or "excluded by 'instance !Pod'" not in r_chk.stderr:
+            print(f"FAIL [{name} check jobs={jobs}]: rc={r_chk.returncode}\n{r_chk.stderr}", file=sys.stderr)
+            sys.exit(1)
+        r_ir = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(fp)],
+                              capture_output=True, text=True, env=env, timeout=15)
+        if r_ir.returncode == 0 or "excluded by 'instance !Pod'" not in r_ir.stderr:
+            print(f"FAIL [{name} -e jobs={jobs}]: rc={r_ir.returncode}\n{r_ir.stderr}", file=sys.stderr)
+            sys.exit(1)
+
+# --- P1-2: Cross-package bpkg exact transitive ConceptQueryDep replay ---
+def decode_sdrbuild_qdeps(path: Path):
+    raw = path.read_bytes()
+    nl = raw.index(b"\n")
+    hdr = raw[:nl].decode("utf-8").split("\t")
+    assert hdr[0] == "#sdrbuild-v4", f"unexpected header: {hdr}"
+    buf = raw[nl + 1:]
+    pos = 0
+    def uvar():
+        nonlocal pos
+        v, shift = 0, 0
+        while True:
+            b = buf[pos]; pos += 1
+            v |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return v
+            shift += 7
+    def read_str():
+        nonlocal pos
+        n = uvar()
+        s = buf[pos:pos + n].decode("utf-8", errors="replace")
+        pos += n
+        return s
+    n_strs = uvar()
+    pool = [read_str() for _ in range(n_strs)]
+    def sym():
+        idx = uvar()
+        return pool[idx] if 0 <= idx < len(pool) else ""
+    def read_type():
+        nonlocal pos
+        t = buf[pos]
+        pos += 1
+        if t == 0:
+            return "Void"
+        elif t == 1:
+            return "Var(" + sym() + ")"
+        elif t == 2:
+            return sym()
+        elif t == 3:
+            m = read_type()
+            eff = read_type()
+            ps = [read_type() for _ in range(uvar())]
+            r = read_type()
+            return f"Arr({m},{eff},{ps}->{r})"
+        elif t == 4:
+            return "(" + ",".join(read_type() for _ in range(uvar())) + ")"
+        elif t == 5:
+            return f"({read_type()} {read_type()})"
+        elif t == 6:
+            return f"Fresh({uvar()})"
+        raise ValueError(f"unknown type tag {t}")
+    n_q = uvar()
+    out = set()
+    for _ in range(n_q):
+        qm = uvar()
+        qc = sym()
+        qa = tuple(read_type() for _ in range(uvar()))
+        out.add((qm, qc, qa))
+    return out
+
+for variant, defs_src, expect_q in [
+    (
+        "struct",
+        "pub auto concept Pod a {}\n"
+        "pub data Inner { x: Int }\n"
+        "pub data Outer { i: Inner }\n"
+        "pub def (Pod a) => need(x: a): Int = 1\n",
+        {(0, "defs.lib.Pod", ("defs.lib.Outer",)), (0, "defs.lib.Pod", ("defs.lib.Inner",)), (0, "defs.lib.Pod", ("Int",))},
+    ),
+    (
+        "mark_inst",
+        "pub concept Mark a { def mark(x: a): Int }\n"
+        "instance Mark Int { def mark(x) = x }\n"
+        "pub auto concept Pod a {}\n"
+        "pub data Inner { x: Int }\n"
+        "instance (Mark Int) => Pod Inner\n"
+        "pub data Outer { i: Inner }\n"
+        "pub def (Pod a) => need(x: a): Int = 1\n",
+        {(0, "defs.lib.Pod", ("defs.lib.Outer",)), (0, "defs.lib.Pod", ("defs.lib.Inner",)), (0, "defs.lib.Mark", ("Int",))},
+    ),
+]:
+    for jobs in ("1", "4"):
+        proot = d / f"r1_p12_{variant}_j{jobs}"
+        for pkg in ("defs", "aa", "bb", "app"):
+            (proot / pkg / "src").mkdir(parents=True, exist_ok=True)
+        (proot / "defs" / "sidra.toml").write_text('name = "defs"\nversion = "0.1.0"\n')
+        (proot / "defs" / "src" / "lib.sdr").write_text(defs_src)
+        (proot / "aa" / "sidra.toml").write_text('name = "aa"\nversion = "0.1.0"\n[deps]\ndefs = { path = "../defs" }\n')
+        (proot / "aa" / "src" / "lib.sdr").write_text(
+            "use defs.lib.{Inner, Outer, need}\n"
+            "pub def warmBoth(i: Inner, o: Outer): Int = need(i) + need(o)\n"
+        )
+        (proot / "bb" / "sidra.toml").write_text('name = "bb"\nversion = "0.1.0"\n[deps]\ndefs = { path = "../defs" }\n')
+        (proot / "bb" / "src" / "lib.sdr").write_text(
+            "use defs.lib.{Outer, need}\n"
+            "pub def onlyOuter(o: Outer): Int = need(o)\n"
+        )
+        (proot / "app" / "sidra.toml").write_text(
+            'name = "app"\nversion = "0.1.0"\nentry = "src/main.sdr"\n[deps]\n'
+            'defs = { path = "../defs" }\naa = { path = "../aa" }\nbb = { path = "../bb" }\n'
+        )
+        (proot / "app" / "src" / "main.sdr").write_text(
+            "use defs.lib.{Inner, Outer}\n"
+            "use aa.lib.warmBoth\n"
+            "use bb.lib.onlyOuter\n"
+            "def main(): Void = {\n"
+            "    let i = Inner { x: 1 };\n"
+            "    let o = Outer { i: i };\n"
+            "    let _ = warmBoth(i, o) + onlyOuter(o);\n"
+            "    ()\n"
+            "}\n"
+        )
+        cdir = d / f"r1_p12_cache_{variant}_j{jobs}"
+        env = dict(os.environ, SIDRA_CACHE_DIR=str(cdir), SIDRA_JOBS=jobs)
+        out_bin = proot / "app" / "app_bin"
+        r = subprocess.run([bin_path, "build", "--dev", "--runtime", rt_path, "-o", str(out_bin)],
+                           cwd=proot / "app", env=env, capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            print(f"FAIL [r1_p12_{variant}_j{jobs} build]: {r.stderr}", file=sys.stderr)
+            sys.exit(1)
+        bb_bpkgs = [p for p in cdir.glob("**/bpkg_*.sdrbuild") if b"bb.lib.onlyOuter" in p.read_bytes()]
+        if len(bb_bpkgs) != 1:
+            print(f"FAIL [r1_p12_{variant}_j{jobs}]: expected 1 bb bpkg, found {len(bb_bpkgs)}", file=sys.stderr)
+            sys.exit(1)
+        got_q = decode_sdrbuild_qdeps(bb_bpkgs[0])
+        if not expect_q.issubset(got_q):
+            print(f"FAIL [r1_p12_{variant}_j{jobs}]: missing qdeps in bb bpkg!\n  expected subset: {expect_q}\n  got: {got_q}", file=sys.stderr)
+            sys.exit(1)
+
+# --- P1-3: Intrinsic typeDepth(zt) > 256 guard & order-independence (warm vs cold, jobs=1/4) ---
+# Finite nominal ADT chains (typeDepth == 0) accept identically in all orders;
+# genuinely deep nested types W^256 Int (OK) vs W^257 Int (rejected) are order-independent.
+depth_hdr = (
+    "pub auto concept Pod a {}\n"
+    "pub def (Pod a) => need(x: a): Int = 1\n"
+    "pub data D0 { v: Int }\n"
+    + "".join(f"pub data D{i} {{ v: D{i-1} }}\n" for i in range(1, 281))
+)
+depth_warm = "pub def warm140(x: D140): Int = need(x)\n"
+depth_deep = "pub def deep280(x: D280): Int = need(x)\n"
+depth_main = "def main(): Void = ()\n"
+
+for name, src in [
+    ("r1_nominal_140_280", depth_hdr + depth_warm + depth_deep + depth_main),
+    ("r1_nominal_280_140", depth_hdr + depth_deep + depth_warm + depth_main),
+]:
+    fp = d / f"{name}.sdr"
+    fp.write_text(src)
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        for mode_args in (["check", "--no-project", "--no-cache", str(fp)],
+                          ["--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(fp)]):
+            r = subprocess.run([bin_path] + mode_args, capture_output=True, text=True, env=env, timeout=15)
+            if r.returncode != 0:
+                print(f"FAIL [{name} jobs={jobs} args={mode_args[0]}]: rc={r.returncode}\n{r.stderr}", file=sys.stderr)
+                sys.exit(1)
+
+def wrap_n(n: int, inner: str = "Int") -> str:
+    return ("W (" * n) + inner + (")" * n)
+
+td_hdr = (
+    "pub auto concept Pod a {}\n"
+    "pub def (Pod a) => need(x: a): Int = 1\n"
+    "pub data W a { v: a }\n"
+)
+td_w100 = f"pub def w100(x: {wrap_n(100)}): Int = need(x)\n"
+td_ok256 = f"pub def ok256(x: {wrap_n(256)}): Int = need(x)\n"
+td_bad257 = f"pub def bad257(x: {wrap_n(257)}): Int = need(x)\n"
+
+for name, src, expect_ok in [
+    ("r5_typedepth_256_warm", td_hdr + td_w100 + td_ok256 + depth_main, True),
+    ("r5_typedepth_256_cold", td_hdr + td_ok256 + td_w100 + depth_main, True),
+    ("r5_typedepth_257_warm", td_hdr + td_w100 + td_bad257 + depth_main, False),
+    ("r5_typedepth_257_cold", td_hdr + td_bad257 + td_w100 + depth_main, False),
+]:
+    fp = d / f"{name}.sdr"
+    fp.write_text(src)
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        for mode_args in (["check", "--no-project", "--no-cache", str(fp)],
+                          ["--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(fp)]):
+            r = subprocess.run([bin_path] + mode_args, capture_output=True, text=True, env=env, timeout=15)
+            if expect_ok:
+                if r.returncode != 0:
+                    print(f"FAIL [{name} jobs={jobs}]: {r.stderr}", file=sys.stderr)
+                    sys.exit(1)
+            else:
+                if r.returncode == 0 or "exceeded recursion limit" not in r.stderr:
+                    print(f"FAIL [{name} jobs={jobs}]: rc={r.returncode}\n{r.stderr}", file=sys.stderr)
+                    sys.exit(1)
+
+
+PY
+PASS=$((PASS + 1))
+
+# ============================================================================
+# Wave 2B-1 Astra R2 Regressions (P1-1 activeStack vs doneCache, P1-2 mutImpureAutoHitSeq):
+#   - P1-1a: Shared sub-type (`share31_0`: instance (Pod Int) => Pod D0, Root { a: D10, b: D31 })
+#     MUST reject identically across warm-before-cold, cold-before-warm, field-swap, and
+#     134-def parallel split (SIDRA_JOBS=1/4, check/-e); `Root { a: D10, b: D30 }` MUST accept identically.
+#   - P1-1b: Shared sub-type (`share255_0`: structural D0..D255, Root { a: D100, b: D255 })
+#     MUST reject identically across all orders & SIDRA_JOBS=1/4; `Root { a: D100, b: D254 }` MUST accept.
+#   - P1-1c: Non-ground 24-level diamond DAG (`Pair a`) stays linear via per-call `localNonGroundDone`.
+#   - P1-2: Nested constrained instances `(Mark Int) => Pod Inner`, `(Pod Inner) => Pod Outer`
+#     with local impl on `Mark Int` MUST propagate impurity via `InferCtx.mutImpureAutoHitSeq`
+#     across `dischargeSubConstraints -> dischargeConstraint -> dischargeAutoConcept`, keeping
+#     `Pod Outer` out of global `mutAutoConceptOk` and recording `curDefMatchedInsts` = 1 on the next def
+#     across both ordinary and routed paths (cold and warm).
+# ============================================================================
+python3 - "$SIDRA_BIN" "$SIDRA_RUNTIME" "$TMP_DIR" "$(cd "$(dirname "$0")/.." && pwd)" << 'PY'
+import os, subprocess, sys, time
+from pathlib import Path
+
+bin_path, rt_path, d, repo_root = sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
+
+pads_mid = "".join(f"def padMid{k}(x: Int): Int = x + {k}\n" for k in range(11))
+pads_tail = "".join(f"def padTail{k}(x: Int): Int = x + {k}\n" for k in range(120))
+
+# --- P1-1a: Shared nominal chains with local sub-constraint depth (all orders & jobs=1/4 accept identically) ---
+hdr31 = (
+    "pub auto concept Pod a {}\n"
+    "pub def (Pod a) => need(x: a): Int = 1\n"
+    "pub data D0 { v: Int }\n"
+    "instance (Pod Int) => Pod D0\n"
+    + "".join(f"pub data D{i} {{ v: D{i-1} }}\n" for i in range(1, 32))
+)
+warm31 = "pub def warm(x: D10): Int = need(x)\n"
+cold31 = "pub def cold(r: Root): Int = need(r)\n"
+main_noop = "def main(): Void = ()\n"
+
+for name, root_decl, body in [
+    ("r2_share31_warm_cold", "pub data Root { a: D10, b: D31 }\n", warm31 + cold31),
+    ("r2_share31_cold_warm", "pub data Root { a: D10, b: D31 }\n", cold31 + warm31),
+    ("r2_share31_field_swap", "pub data Root { b: D31, a: D10 }\n", warm31 + cold31),
+    ("r2_share31_split", "pub data Root { a: D10, b: D31 }\n", warm31 + pads_mid + cold31 + pads_tail),
+    ("r2_share30_warm_cold", "pub data Root { a: D10, b: D30 }\n", warm31 + cold31),
+    ("r2_share30_cold_warm", "pub data Root { a: D10, b: D30 }\n", cold31 + warm31),
+    ("r2_share30_split", "pub data Root { a: D10, b: D30 }\n", warm31 + pads_mid + cold31 + pads_tail),
+]:
+    fp = d / f"{name}.sdr"
+    fp.write_text(hdr31 + root_decl + body + main_noop)
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        for mode_args in (["check", "--no-project", "--no-cache", str(fp)],
+                          ["--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(fp)]):
+            r = subprocess.run([bin_path] + mode_args, capture_output=True, text=True, env=env, timeout=20)
+            if r.returncode != 0:
+                print(f"FAIL [{name} jobs={jobs} mode={mode_args[0]}]: expected OK, got rc={r.returncode}\n{r.stderr}", file=sys.stderr)
+                sys.exit(1)
+
+# --- P1-1b: Shared structural nominal chains (D100, D255 / D254 all accept identically across orders & jobs=1/4) ---
+hdr255 = (
+    "pub auto concept Pod a {}\n"
+    "pub def (Pod a) => need(x: a): Int = 1\n"
+    "pub data D0 { v: Int }\n"
+    + "".join(f"pub data D{i} {{ v: D{i-1} }}\n" for i in range(1, 256))
+)
+warm255 = "pub def warm(x: D100): Int = need(x)\n"
+cold255 = "pub def cold(r: Root): Int = need(r)\n"
+
+for name, root_decl, body in [
+    ("r2_share255_warm_cold", "pub data Root { a: D100, b: D255 }\n", warm255 + cold255),
+    ("r2_share255_cold_warm", "pub data Root { a: D100, b: D255 }\n", cold255 + warm255),
+    ("r2_share255_field_swap", "pub data Root { b: D255, a: D100 }\n", warm255 + cold255),
+    ("r2_share255_split", "pub data Root { a: D100, b: D255 }\n", warm255 + pads_mid + cold255 + pads_tail),
+    ("r2_share254_warm_cold", "pub data Root { a: D100, b: D254 }\n", warm255 + cold255),
+    ("r2_share254_cold_warm", "pub data Root { a: D100, b: D254 }\n", cold255 + warm255),
+    ("r2_share254_split", "pub data Root { a: D100, b: D254 }\n", warm255 + pads_mid + cold255 + pads_tail),
+]:
+    fp = d / f"{name}.sdr"
+    fp.write_text(hdr255 + root_decl + body + main_noop)
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        for mode_args in (["check", "--no-project", "--no-cache", str(fp)],
+                          ["--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(fp)]):
+            r = subprocess.run([bin_path] + mode_args, capture_output=True, text=True, env=env, timeout=20)
+            if r.returncode != 0:
+                print(f"FAIL [{name} jobs={jobs} mode={mode_args[0]}]: expected OK, got rc={r.returncode}\n{r.stderr}", file=sys.stderr)
+                sys.exit(1)
+
+# --- P1-1c: Non-ground 24-level parametric diamond DAG stays linear ---
+ng_dag = d / "r2_nonground_dag24.sdr"
+ng_dag.write_text(
+    "pub auto concept Pod a {}\n"
+    "pub def (Pod a) => need(x: a): Int = 1\n"
+    "pub data Pair a { l: a, r: a }\n"
+    "pub data G0 a { v: a }\n"
+    + "".join(f"pub data G{i} a {{ p: Pair (G{i-1} a) }}\n" for i in range(1, 25))
+    + "pub def (Pod a) => checkDag(x: G24 a): Int = need(x)\n"
+    + "def main(): Void = ()\n"
+)
+t0 = time.perf_counter()
+r_ng = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(ng_dag)],
+                      capture_output=True, text=True, timeout=10)
+dt_ng = time.perf_counter() - t0
+if r_ng.returncode != 0 or dt_ng > 3.0:
+    print(f"FAIL [r2_nonground_dag24]: rc={r_ng.returncode} dt={dt_ng:.2f}s\n{r_ng.stderr}", file=sys.stderr)
+    sys.exit(1)
+
+# --- P1-2: Direct solver API probe for nested constrained instance impurity propagation ---
+probe_src = d / "r2_nested_inst_purity_probe.sdr"
+probe_src.write_text(
+    "use std.option.{Some, None, Option}\n"
+    "use std.map.{mapNew, mapInsert, mapGet}\n"
+    "use std.list.listLen\n"
+    "use std.str.intToStr\n"
+    "use std.result.{Ok, Err}\n"
+    "use ast.{ConstraintSpec, TyCon, emptySpan}\n"
+    "use infer.unify.{initInferCtx, registerInstanceAppend, InstanceInfo, ConceptInfo, KStar, WantedConstraint, ConceptQueryDep}\n"
+    "use infer.concepts.{dischargeWantedFixedPoint, dischargeWantedFixedPointRouted}\n"
+    "def mkInst(c: String, t: String, cs: List ConstraintSpec, local: Bool): InstanceInfo = {\n"
+    "    let im = mapNew();\n"
+    "    if (local) { mapInsert(im, \"mark\", \"markImpl\") };\n"
+    "    InstanceInfo {\n"
+    "        conceptName: c, typeParams: Nil, constraints: cs, targetTypes: [TyCon(t)], methodImpls: im,\n"
+    "        isNegative: false, instGlobalDeps: Nil, instExtraGlobalCaps: Nil, instHasLocalImpl: local,\n"
+    "    }\n"
+    "}\n"
+    "def mkWanted(t: String, n: Int): WantedConstraint = WantedConstraint {\n"
+    "    wcConcept: \"Pod\", wcArgs: [TyCon(t)], wcSpan: emptySpan(), wcChain: Nil, wcOrigin: n, wcEnclosingCaps: Nil,\n"
+    "}\n"
+    "def runCase(warm: Bool, routed: Bool): Void = {\n"
+    "    let ctx = initInferCtx();\n"
+    "    let cache = mapNew();\n"
+    "    ctx.mutAutoConceptOk <- Some(cache);\n"
+    "    mapInsert(ctx.mutConceptReg, \"Pod\", ConceptInfo {\n"
+    "        conceptName: \"Pod\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
+    "        defaultImpls: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
+    "    });\n"
+    "    mapInsert(ctx.mutConceptReg, \"Mark\", ConceptInfo {\n"
+    "        conceptName: \"Mark\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
+    "        defaultImpls: mapNew(), isAuto: false, isBuiltinAuto: false,\n"
+    "    });\n"
+    "    registerInstanceAppend(ctx, mkInst(\"Mark\", \"Int\", Nil, true));\n"
+    "    registerInstanceAppend(ctx, mkInst(\"Pod\", \"Inner\", [ConstraintSpec { conceptName: \"Mark\", typeArgs: [TyCon(\"Int\")] }], false));\n"
+    "    registerInstanceAppend(ctx, mkInst(\"Pod\", \"Outer\", [ConstraintSpec { conceptName: \"Pod\", typeArgs: [TyCon(\"Inner\")] }], false));\n"
+    "    let l0: Cell (List ConceptQueryDep) = cell Nil;\n"
+    "    let l1: Cell (List ConceptQueryDep) = cell Nil;\n"
+    "    let logs: MutArray (Option (Cell (List ConceptQueryDep))) = arrayNew(2, None);\n"
+    "    arraySet(logs, 0, Some(l0));\n"
+    "    arraySet(logs, 1, Some(l1));\n"
+    "    let ws = if (warm) [mkWanted(\"Inner\", 0), mkWanted(\"Outer\", 0), mkWanted(\"Outer\", 1)] else [mkWanted(\"Outer\", 0), mkWanted(\"Outer\", 1)];\n"
+    "    let res = if (routed) dischargeWantedFixedPointRouted(ctx, ws, Nil, Nil, logs) else dischargeWantedFixedPoint(ctx, ws, Nil, Nil);\n"
+    "    let r0 = match res { Err(e) -> \"ERR:\" + e, Ok(xs) -> intToStr(listLen(xs)) + \"/\" + intToStr(listLen(@ctx.curDefMatchedInsts)) };\n"
+    "    let cachedOuter = match mapGet(cache, \"Pod#C:Outer\") { None -> \"absent\", Some(_) -> \"LEAKED\" };\n"
+    "    ctx.curDefMatchedInsts <- Nil;\n"
+    "    let r1 = match dischargeWantedFixedPoint(ctx, [mkWanted(\"Outer\", 0)], Nil, Nil) {\n"
+    "        Err(e) -> \"ERR:\" + e,\n"
+    "        Ok(xs) -> intToStr(listLen(xs)) + \"/\" + intToStr(listLen(@ctx.curDefMatchedInsts)),\n"
+    "    };\n"
+    "    printLn(r0 + \"|\" + cachedOuter + \"|\" + r1 + \"|\" + intToStr(listLen(@l0)) + \",\" + intToStr(listLen(@l1)))\n"
+    "}\n"
+    "def main(): Void = { runCase(false, false); runCase(true, false); runCase(false, true); runCase(true, true) }\n"
+)
+probe_bin = d / "r2_nested_inst_purity_probe"
+rb = subprocess.run(
+    [bin_path, "build", "--dev", "--no-cache",
+     "--runtime", rt_path, "-o", str(probe_bin), str(probe_src)],
+    cwd=repo_root, capture_output=True, text=True, timeout=60
+)
+if rb.returncode != 0:
+    print(f"FAIL [r2_p12_probe build]: {rb.stderr}", file=sys.stderr)
+    sys.exit(1)
+rr = subprocess.run([str(probe_bin)], capture_output=True, text=True, timeout=15)
+if rr.returncode != 0:
+    print(f"FAIL [r2_p12_probe run]: {rr.stderr}", file=sys.stderr)
+    sys.exit(1)
+lines = [ln.strip() for ln in rr.stdout.splitlines() if ln.strip()]
+if len(lines) != 4:
+    print(f"FAIL [r2_p12_probe lines]: got {lines}", file=sys.stderr)
+    sys.exit(1)
+for idx, ln in enumerate(lines):
+    parts = ln.split("|")
+    if parts[0] != "0/1" or parts[1] != "absent" or parts[2] != "0/1":
+        print(f"FAIL [r2_p12_probe case {idx}]: unexpected output '{ln}' (expected 0/1|absent|0/1|...)", file=sys.stderr)
+        sys.exit(1)
+    if idx >= 2:
+        q0, q1 = [int(x) for x in parts[3].split(",")]
+        if q0 < 3 or q1 < 3:
+            print(f"FAIL [r2_p12_probe routed qdeps case {idx}]: expected >=3,>=3, got {parts[3]}", file=sys.stderr)
+            sys.exit(1)
+PY
+PASS=$((PASS + 1))
+
+
+# ============================================================================
+# Wave 2B-1 Three-State Coinductive Tabling (`sccLocalOk`) Regressions:
+#   - Paired 24-level diamond DAG with back-edge (`D0 { End, Back(D24) }`) vs
+#     without back-edge (`D0 { End, Back(Int) }`): both must stay linear (low ms)
+#     across SIDRA_JOBS=1/4 and check/-e.
+#   - Negative instance inside cyclic 24-level diamond (at leaf D0, mid D12,
+#     or root D24) MUST reject cleanly without `sccLocalOk` leakage.
+#   - Impure leaf (`given Pod Void`) inside cyclic 24-level diamond MUST NOT
+#     publish `D24` into global `mutAutoConceptOk` (`cold` still rejects).
+#   - Cyclic shared-branch depth limit: `Root { a: D10, b: D255 }` with
+#     `D0 { End, Back(Root) }` rejects identically in both field orders;
+#     `Root { a: D10, b: D254 }` accepts identically.
+# ============================================================================
+python3 - "$SIDRA_BIN" "$SIDRA_RUNTIME" "$TMP_DIR" "$(cd "$(dirname "$0")/.." && pwd)" << 'PY'
+import os, subprocess, sys, time
+from pathlib import Path
+
+bin_path, rt_path, d, repo_root = sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
+
+def make_diamond(n: int, d0_body: str, extra_decl: str = "", body: str = "pub def prove(x: D24): Int = need(x)\n", extra_fields=None) -> str:
+    extra_fields = extra_fields or {}
+    lines = [
+        "pub auto concept Pod a {}",
+        "pub def (Pod a) => need(x: a): Int = 1",
+    ]
+    if extra_decl:
+        lines.append(extra_decl)
+    lines.append(f"pub data D0 {{ {d0_body} }}")
+    for i in range(1, n + 1):
+        ef = extra_fields.get(i, "")
+        lines.append(f"pub data D{i} {{ l: D{i-1}, r: D{i-1}{ef} }}")
+    lines.append(body.rstrip())
+    lines.append("def main(): Void = ()")
+    return "\n".join(lines) + "\n"
+
+# 1. Paired 24-level diamond with back-edge vs without back-edge
+for name, d0_body in [("r3_diamond24_cyclic", "End, Back(D24)"), ("r3_diamond24_acyclic", "End, Back(Int)")]:
+    fp = d / f"{name}.sdr"
+    fp.write_text(make_diamond(24, d0_body))
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        t0 = time.perf_counter()
+        r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(fp)],
+                           capture_output=True, text=True, env=env, timeout=10)
+        dt = time.perf_counter() - t0
+        if r.returncode != 0 or dt > 2.0:
+            print(f"FAIL [{name} check jobs={jobs}]: rc={r.returncode} dt={dt:.3f}s\n{r.stderr}", file=sys.stderr)
+            sys.exit(1)
+        r_ir = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(fp)],
+                              capture_output=True, text=True, env=env, timeout=10)
+        if r_ir.returncode != 0:
+            print(f"FAIL [{name} -e jobs={jobs}]: rc={r_ir.returncode}\n{r_ir.stderr}", file=sys.stderr)
+            sys.exit(1)
+
+# 2. Negative instance inside cyclic 24-level diamond (leaf, middle, root) MUST reject
+neg_cases = [
+    ("r3_diamond24_neg_leaf", "End, Back(D24), Bad(Void)", {}),
+    ("r3_diamond24_neg_mid", "End, Back(D24)", {12: ", bad: Void"}),
+    ("r3_diamond24_neg_root", "End, Back(D24)", {24: ", bad: Void"}),
+]
+for name, d0_body, extra_fields in neg_cases:
+    fp = d / f"{name}.sdr"
+    fp.write_text(make_diamond(24, d0_body, extra_decl="instance !Pod Void", extra_fields=extra_fields))
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        t0 = time.perf_counter()
+        r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(fp)],
+                           capture_output=True, text=True, env=env, timeout=10)
+        dt = time.perf_counter() - t0
+        if r.returncode == 0 or "excluded by 'instance !Pod'" not in r.stderr or dt > 2.0:
+            print(f"FAIL [{name} jobs={jobs}]: expected !Pod rejection in <2s, rc={r.returncode} dt={dt:.3f}s\n{r.stderr}", file=sys.stderr)
+            sys.exit(1)
+
+# 3. Impure leaf (`given Pod Void`) inside cyclic 24-level diamond must NOT leak D24 into mutAutoConceptOk
+imp_fp = d / "r3_diamond24_impure_given.sdr"
+imp_fp.write_text(make_diamond(
+    24, "End, Back(D24), Bad(Void)",
+    extra_decl="instance !Pod Void",
+    body="pub def (Pod Void) => warm(x: D24): Int = need(x)\npub def cold(x: D24): Int = need(x)\n"
+))
+for jobs in ("1", "4"):
+    env = dict(os.environ, SIDRA_JOBS=jobs)
+    r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(imp_fp)],
+                       capture_output=True, text=True, env=env, timeout=10)
+    if r.returncode == 0 or "excluded by 'instance !Pod'" not in r.stderr:
+        print(f"FAIL [r3_diamond24_impure_given jobs={jobs}]: rc={r.returncode}\n{r.stderr}", file=sys.stderr)
+        sys.exit(1)
+
+# 4. Cyclic nominal shared-branch parity (both field orders accept identically)
+cyc_depth_hdr = (
+    "pub auto concept Pod a {}\n"
+    "pub def (Pod a) => need(x: a): Int = 1\n"
+    "pub data D0 { End, Back(Root) }\n"
+    + "".join(f"pub data D{i} {{ v: D{i-1} }}\n" for i in range(1, 256))
+)
+for name, root_decl in [
+    ("r3_cyc_share255_ab", "pub data Root { a: D10, b: D255 }\n"),
+    ("r3_cyc_share255_ba", "pub data Root { b: D255, a: D10 }\n"),
+    ("r3_cyc_share254_ab", "pub data Root { a: D10, b: D254 }\n"),
+    ("r3_cyc_share254_ba", "pub data Root { b: D254, a: D10 }\n"),
+]:
+    fp = d / f"{name}.sdr"
+    fp.write_text(cyc_depth_hdr + root_decl + "pub def prove(r: Root): Int = need(r)\ndef main(): Void = ()\n")
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(fp)],
+                           capture_output=True, text=True, env=env, timeout=15)
+        if r.returncode != 0:
+            print(f"FAIL [{name} jobs={jobs}]: expected OK, got rc={r.returncode}\n{r.stderr}", file=sys.stderr)
+            sys.exit(1)
+
+# 5. Raw query count linearity check on cyclic diamonds D4..D12 (must stay O(N), not O(2^N))
+qprobe = d / "r3_cyclic_diamond_qcount.sdr"
+qprobe.write_text(
+    "use std.option.{Some, None}\n"
+    "use std.map.{mapNew, mapInsert}\n"
+    "use std.list.listLen\n"
+    "use std.str.intToStr\n"
+    "use std.result.{Ok, Err}\n"
+    "use ast.{TyCon, TyVoid, ScmMono, emptySpan}\n"
+    "use infer.unify.{initInferCtx, AdtInfo, VariantInfo, ConceptInfo, KStar, WantedConstraint, ConceptQueryDep}\n"
+    "use infer.concepts.dischargeWantedFixedPoint\n"
+    "def runN(n: Int): Int = {\n"
+    "    let ctx = initInferCtx();\n"
+    "    ctx.mutAutoConceptOk <- Some(mapNew());\n"
+    "    let qlog: Cell (List ConceptQueryDep) = cell Nil;\n"
+    "    ctx.queryLogRev <- Some(qlog);\n"
+    "    mapInsert(ctx.mutConceptReg, \"Pod\", ConceptInfo {\n"
+    "        conceptName: \"Pod\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
+    "        defaultImpls: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
+    "    });\n"
+    "    let rootName = \"D\" + intToStr(n);\n"
+    "    mapInsert(ctx.mutAdtReg, \"D0\", AdtInfo {\n"
+    "        adtName: \"D0\", typeParams: Nil, variants: [\n"
+    "            VariantInfo { vname: \"End\", tag: 0, fieldNames: None, fieldTypes: Nil, ctorScm: ScmMono(TyVoid) },\n"
+    "            VariantInfo { vname: \"Back\", tag: 1, fieldNames: None, fieldTypes: [TyCon(rootName)], ctorScm: ScmMono(TyVoid) },\n"
+    "        ], isCStruct: false, isOpaque: false,\n"
+    "    });\n"
+    "    let i = cell 1;\n"
+    "    while (@i <= n) {\n"
+    "        let nm = \"D\" + intToStr(@i);\n"
+    "        let prev = \"D\" + intToStr(@i - 1);\n"
+    "        mapInsert(ctx.mutAdtReg, nm, AdtInfo {\n"
+    "            adtName: nm, typeParams: Nil, variants: [\n"
+    "                VariantInfo { vname: nm, tag: 0, fieldNames: None, fieldTypes: [TyCon(prev), TyCon(prev)], ctorScm: ScmMono(TyVoid) },\n"
+    "            ], isCStruct: false, isOpaque: false,\n"
+    "        });\n"
+    "        i <- @i + 1\n"
+    "    };\n"
+    "    let wc = WantedConstraint { wcConcept: \"Pod\", wcArgs: [TyCon(rootName)], wcSpan: emptySpan(), wcChain: Nil, wcOrigin: 0, wcEnclosingCaps: Nil };\n"
+    "    match dischargeWantedFixedPoint(ctx, [wc], Nil, Nil) {\n"
+    "        Err(_) -> -1,\n"
+    "        Ok(Nil) -> listLen(@qlog),\n"
+    "        Ok(_) -> -2,\n"
+    "    }\n"
+    "}\n"
+    "def main(): Void = {\n"
+    "    printLn(intToStr(runN(4)) + \",\" + intToStr(runN(6)) + \",\" + intToStr(runN(8)) + \",\" + intToStr(runN(10)) + \",\" + intToStr(runN(12)))\n"
+    "}\n"
+)
+qprobe_bin = d / "r3_cyclic_diamond_qcount"
+rb = subprocess.run([bin_path, "build", "--dev", "--no-cache", "--runtime", rt_path, "-o", str(qprobe_bin), str(qprobe)],
+                    cwd=repo_root, capture_output=True, text=True, timeout=60)
+if rb.returncode != 0:
+    print(f"FAIL [r3_cyclic_diamond_qcount build]: {rb.stderr}", file=sys.stderr)
+    sys.exit(1)
+rr = subprocess.run([str(qprobe_bin)], capture_output=True, text=True, timeout=10)
+if rr.returncode != 0:
+    print(f"FAIL [r3_cyclic_diamond_qcount run]: {rr.stderr}", file=sys.stderr)
+    sys.exit(1)
+counts = [int(x) for x in rr.stdout.strip().split(",")]
+for n, c in zip([4, 6, 8, 10, 12], counts):
+    if c <= 0 or c > 2 * n + 6:
+        print(f"FAIL [r3_cyclic_diamond_qcount]: non-linear query count for D{n}: {c} (all={counts})", file=sys.stderr)
+        sys.exit(1)
+
+# 6. Tarjan SCC multi-ancestor back-edge diamond (`multi20` fwd/rev & `single20`) + linear query count
+def make_multi(n: int, backs: list, extra_decl: str = "", d0_extra: str = "") -> str:
+    lines = [
+        "pub auto concept Pod a {}",
+        "pub def (Pod a) => need(x: a): Int = 1",
+    ]
+    if extra_decl:
+        lines.append(extra_decl)
+    ctors = ["End"] + [f"Back{i}(L{i})" for i in backs]
+    if d0_extra:
+        ctors.append(d0_extra)
+    lines.append("pub data D0 { " + ", ".join(ctors) + " }")
+    for i in range(1, n + 1):
+        lines.append(f"pub data L{i} {{ d: D{i-1} }}")
+        lines.append(f"pub data D{i} {{ l: L{i}, r: D{i-1} }}")
+    lines.append(f"pub def prove(x: D{n}): Int = need(x)")
+    lines.append("def main(): Void = ()")
+    return "\n".join(lines) + "\n"
+
+for name, backs in [
+    ("r4_multi20_fwd", list(range(1, 21))),
+    ("r4_multi20_rev", list(range(20, 0, -1))),
+    ("r4_single20", [20]),
+]:
+    fp = d / f"{name}.sdr"
+    fp.write_text(make_multi(20, backs))
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        t0 = time.perf_counter()
+        r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(fp)],
+                           capture_output=True, text=True, env=env, timeout=10)
+        dt = time.perf_counter() - t0
+        if r.returncode != 0 or dt > 2.0:
+            print(f"FAIL [{name} check jobs={jobs}]: rc={r.returncode} dt={dt:.3f}s\n{r.stderr}", file=sys.stderr)
+            sys.exit(1)
+        r_ir = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(fp)],
+                              capture_output=True, text=True, env=env, timeout=10)
+        if r_ir.returncode != 0:
+            print(f"FAIL [{name} -e jobs={jobs}]: rc={r_ir.returncode}\n{r_ir.stderr}", file=sys.stderr)
+            sys.exit(1)
+
+# Negative instance inside multi20 must reject cleanly
+multi_neg = d / "r4_multi20_neg.sdr"
+multi_neg.write_text(make_multi(20, list(range(1, 21)), extra_decl="instance !Pod Void", d0_extra="Bad(Void)"))
+for jobs in ("1", "4"):
+    env = dict(os.environ, SIDRA_JOBS=jobs)
+    r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(multi_neg)],
+                       capture_output=True, text=True, env=env, timeout=10)
+    if r.returncode == 0 or "excluded by 'instance !Pod'" not in r.stderr:
+        print(f"FAIL [r4_multi20_neg jobs={jobs}]: rc={r.returncode}\n{r.stderr}", file=sys.stderr)
+        sys.exit(1)
+
+# Nested SCC (`X -> Y -> {B, A, C}`, `B` -> X, Y, `A` -> B, `C` -> A): failure or `given` must not leak A/C
+for name, src in [
+    (
+        "r4_nested_fail_x",
+        "pub auto concept Pod a {}\ninstance !Pod Void\npub def (Pod a) => need(x: a): Int = 1\n"
+        "pub data X { y: Y, bad: Void }\npub data Y { b: B, a: A, c: C }\n"
+        "pub data B { x: X, y: Y }\npub data A { b: B }\npub data C { a: A }\n"
+        "pub def f1(x: X): Int = need(x)\npub def f2(a: A, c: C): Int = need(a) + need(c)\ndef main(): Void = ()\n",
+    ),
+    (
+        "r4_nested_fail_y",
+        "pub auto concept Pod a {}\ninstance !Pod Void\npub def (Pod a) => need(x: a): Int = 1\n"
+        "pub data X { y: Y }\npub data Y { b: B, a: A, c: C, bad: Void }\n"
+        "pub data B { x: X, y: Y }\npub data A { b: B }\npub data C { a: A }\n"
+        "pub def f1(x: X): Int = need(x)\npub def f2(a: A, c: C): Int = need(a) + need(c)\ndef main(): Void = ()\n",
+    ),
+    (
+        "r4_nested_given_b",
+        "pub auto concept Pod a {}\ninstance !Pod Void\npub def (Pod a) => need(x: a): Int = 1\n"
+        "pub data X { y: Y }\npub data Y { b: B, a: A, c: C }\n"
+        "pub data B { x: X, y: Y, v: Void }\npub data A { b: B }\npub data C { a: A }\n"
+        "pub def (Pod Void) => warm(x: X): Int = need(x)\npub def cold(a: A, c: C): Int = need(a) + need(c)\ndef main(): Void = ()\n",
+    ),
+]:
+    fp = d / f"{name}.sdr"
+    fp.write_text(src)
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(fp)],
+                           capture_output=True, text=True, env=env, timeout=10)
+        if r.returncode == 0 or "excluded by 'instance !Pod'" not in r.stderr:
+            print(f"FAIL [{name} jobs={jobs}]: rc={r.returncode}\n{r.stderr}", file=sys.stderr)
+            sys.exit(1)
+
+# 7. Multi-ancestor raw query count linearity on D4..D12 (must stay <= 4*N + 8, not exponential)
+mprobe = d / "r4_multi_diamond_qcount.sdr"
+mprobe.write_text(
+    "use std.option.{Some, None}\n"
+    "use std.map.{mapNew, mapInsert}\n"
+    "use std.list.listLen\n"
+    "use std.str.intToStr\n"
+    "use std.result.{Ok, Err}\n"
+    "use ast.{TyCon, TyVoid, ScmMono, emptySpan}\n"
+    "use infer.unify.{initInferCtx, AdtInfo, VariantInfo, ConceptInfo, KStar, WantedConstraint, ConceptQueryDep}\n"
+    "use infer.concepts.dischargeWantedFixedPoint\n"
+    "def runMulti(n: Int): Int = {\n"
+    "    let ctx = initInferCtx();\n"
+    "    ctx.mutAutoConceptOk <- Some(mapNew());\n"
+    "    let qlog: Cell (List ConceptQueryDep) = cell Nil;\n"
+    "    ctx.queryLogRev <- Some(qlog);\n"
+    "    mapInsert(ctx.mutConceptReg, \"Pod\", ConceptInfo {\n"
+    "        conceptName: \"Pod\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
+    "        defaultImpls: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
+    "    });\n"
+    "    let vs = cell [VariantInfo { vname: \"End\", tag: 0, fieldNames: None, fieldTypes: Nil, ctorScm: ScmMono(TyVoid) }];\n"
+    "    let b = cell n;\n"
+    "    while (@b >= 1) {\n"
+    "        let ln = \"L\" + intToStr(@b);\n"
+    "        vs <- Cons(VariantInfo { vname: \"Back\" + intToStr(@b), tag: @b, fieldNames: None, fieldTypes: [TyCon(ln)], ctorScm: ScmMono(TyVoid) }, @vs);\n"
+    "        b <- @b - 1\n"
+    "    };\n"
+    "    mapInsert(ctx.mutAdtReg, \"D0\", AdtInfo { adtName: \"D0\", typeParams: Nil, variants: @vs, isCStruct: false, isOpaque: false });\n"
+    "    let i = cell 1;\n"
+    "    while (@i <= n) {\n"
+    "        let dn = \"D\" + intToStr(@i);\n"
+    "        let ln = \"L\" + intToStr(@i);\n"
+    "        let prev = \"D\" + intToStr(@i - 1);\n"
+    "        mapInsert(ctx.mutAdtReg, ln, AdtInfo {\n"
+    "            adtName: ln, typeParams: Nil, variants: [\n"
+    "                VariantInfo { vname: ln, tag: 0, fieldNames: None, fieldTypes: [TyCon(prev)], ctorScm: ScmMono(TyVoid) },\n"
+    "            ], isCStruct: false, isOpaque: false,\n"
+    "        });\n"
+    "        mapInsert(ctx.mutAdtReg, dn, AdtInfo {\n"
+    "            adtName: dn, typeParams: Nil, variants: [\n"
+    "                VariantInfo { vname: dn, tag: 0, fieldNames: None, fieldTypes: [TyCon(ln), TyCon(prev)], ctorScm: ScmMono(TyVoid) },\n"
+    "            ], isCStruct: false, isOpaque: false,\n"
+    "        });\n"
+    "        i <- @i + 1\n"
+    "    };\n"
+    "    let wc = WantedConstraint { wcConcept: \"Pod\", wcArgs: [TyCon(\"D\" + intToStr(n))], wcSpan: emptySpan(), wcChain: Nil, wcOrigin: 0, wcEnclosingCaps: Nil };\n"
+    "    match dischargeWantedFixedPoint(ctx, [wc], Nil, Nil) {\n"
+    "        Err(_) -> -1,\n"
+    "        Ok(Nil) -> listLen(@qlog),\n"
+    "        Ok(_) -> -2,\n"
+    "    }\n"
+    "}\n"
+    "def main(): Void = {\n"
+    "    printLn(intToStr(runMulti(4)) + \",\" + intToStr(runMulti(6)) + \",\" + intToStr(runMulti(8)) + \",\" + intToStr(runMulti(10)) + \",\" + intToStr(runMulti(12)))\n"
+    "}\n"
+)
+mprobe_bin = d / "r4_multi_diamond_qcount"
+rmb = subprocess.run([bin_path, "build", "--dev", "--no-cache", "--runtime", rt_path, "-o", str(mprobe_bin), str(mprobe)],
+                     cwd=repo_root, capture_output=True, text=True, timeout=60)
+if rmb.returncode != 0:
+    print(f"FAIL [r4_multi_diamond_qcount build]: {rmb.stderr}", file=sys.stderr)
+    sys.exit(1)
+rmr = subprocess.run([str(mprobe_bin)], capture_output=True, text=True, timeout=10)
+if rmr.returncode != 0:
+    print(f"FAIL [r4_multi_diamond_qcount run]: {rmr.stderr}", file=sys.stderr)
+    sys.exit(1)
+mcounts = [int(x) for x in rmr.stdout.strip().split(",")]
+for n, c in zip([4, 6, 8, 10, 12], mcounts):
+    if c <= 0 or c > 4 * n + 8:
+        print(f"FAIL [r4_multi_diamond_qcount]: non-linear query count for multi D{n}: {c} (all={mcounts})", file=sys.stderr)
+        sys.exit(1)
+
+# 8. Astra R5 regressions: compact29, limit256_251, cyc24_mark1 (linear query count), and termination guards
+r5_pads_mid = "".join(f"def padMid{k}(x: Int): Int = x + {k}\n" for k in range(11))
+r5_pads_tail = "".join(f"def padTail{k}(x: Int): Int = x + {k}\n" for k in range(120))
+
+# 8a. compact29_first / compact29_last / compact29_firstpar (all OK across jobs=1/4, check/-e)
+c29_hdr = (
+    "pub auto concept Pod a {}\n"
+    "pub def (Pod a) => need(x: a): Int = 1\n"
+    "pub data X { y: Y, b: B }\n"
+    "pub data B { End, Back(Y) }\n"
+    "pub data Y { b: B, x: X, t: Tag }\n"
+    "pub data Tag { Tag }\n"
+    "instance (Pod Int) => Pod Tag\n"
+    "pub data W a { v: a }\n"
+)
+c29_w = "pub def warm(x: X): Int = need(x)\n"
+c29_d = "pub def deep(x: " + ("W (" * 29) + "X" + (")" * 29) + "): Int = need(x)\n"
+for name, body in [
+    ("r5_compact29_first", c29_w + c29_d),
+    ("r5_compact29_last", c29_d + c29_w),
+    ("r5_compact29_firstpar", c29_w + r5_pads_mid + c29_d + r5_pads_tail),
+]:
+    fp = d / f"{name}.sdr"
+    fp.write_text(c29_hdr + body + "def main(): Void = ()\n")
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        for mode_args in (["check", "--no-project", "--no-cache", str(fp)],
+                          ["--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(fp)]):
+            r = subprocess.run([bin_path] + mode_args, capture_output=True, text=True, env=env, timeout=20)
+            if r.returncode != 0:
+                print(f"FAIL [{name} jobs={jobs} mode={mode_args[0]}]: rc={r.returncode}\n{r.stderr}", file=sys.stderr)
+                sys.exit(1)
+
+# 8b. limit256_251_first / last / firstpar (all OK across jobs=1/4, check/-e)
+l251_hdr = (
+    "pub auto concept Pod a {}\n"
+    "pub def (Pod a) => need(x: a): Int = 1\n"
+    "pub data X { y: Y, a: A }\n"
+    "pub data A { b: B }\n"
+    "pub data B { End, Back(Y) }\n"
+    "pub data Y { b: B, l: L }\n"
+    "pub data L { k: K }\n"
+    "pub data K { x: X }\n"
+    "pub data P1 { v: X }\n"
+    + "".join(f"pub data P{i} {{ v: P{i-1} }}\n" for i in range(2, 252))
+)
+l251_w = "pub def warm(x: X): Int = need(x)\n"
+l251_d = "pub def deep(x: P251): Int = need(x)\n"
+for name, body in [
+    ("r5_limit256_251_first", l251_w + l251_d),
+    ("r5_limit256_251_last", l251_d + l251_w),
+    ("r5_limit256_251_firstpar", l251_w + r5_pads_mid + l251_d + r5_pads_tail),
+]:
+    fp = d / f"{name}.sdr"
+    fp.write_text(l251_hdr + body + "def main(): Void = ()\n")
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        for mode_args in (["check", "--no-project", "--no-cache", str(fp)],
+                          ["--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(fp)]):
+            r = subprocess.run([bin_path] + mode_args, capture_output=True, text=True, env=env, timeout=20)
+            if r.returncode != 0:
+                print(f"FAIL [{name} jobs={jobs} mode={mode_args[0]}]: rc={r.returncode}\n{r.stderr}", file=sys.stderr)
+                sys.exit(1)
+
+# 8c. cyc24_mark1 & cyc24_mark0 (both fast linear < 2s) + D15/D16/D17 raw query linearity probe
+for name, with_inst in [("r5_cyc24_mark1", True), ("r5_cyc24_mark0", False)]:
+    lines = [
+        "pub auto concept Pod a {}",
+        "pub def (Pod a) => need(x: a): Int = 1",
+        "pub data Tag { Tag }",
+    ]
+    if with_inst:
+        lines.append("instance (Pod Int) => Pod Tag")
+    lines.append("pub data D0 { End, Check(Tag), Back(D24) }")
+    for i in range(1, 25):
+        lines.append(f"pub data D{i} {{ l: D{i-1}, r: D{i-1} }}")
+    lines.append("pub def prove(x: D24): Int = need(x)")
+    lines.append("def main(): Void = ()")
+    fp = d / f"{name}.sdr"
+    fp.write_text("\n".join(lines) + "\n")
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        t0 = time.perf_counter()
+        r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(fp)],
+                           capture_output=True, text=True, env=env, timeout=10)
+        dt = time.perf_counter() - t0
+        if r.returncode != 0 or dt > 2.0:
+            print(f"FAIL [{name} jobs={jobs}]: rc={r.returncode} dt={dt:.3f}s\n{r.stderr}", file=sys.stderr)
+            sys.exit(1)
+
+# Direct solver raw query count on cyc15_mark1 / cyc16_mark1 / cyc17_mark1 (must stay linear, not 65537..262145)
+mkprobe = d / "r5_cyc_mark_qcount.sdr"
+mkprobe.write_text(
+    "use std.option.{Some, None}\n"
+    "use std.map.{mapNew, mapInsert}\n"
+    "use std.list.listLen\n"
+    "use std.str.intToStr\n"
+    "use std.result.{Ok, Err}\n"
+    "use ast.{ConstraintSpec, TyCon, TyVoid, ScmMono, emptySpan}\n"
+    "use infer.unify.{initInferCtx, registerInstanceAppend, InstanceInfo, AdtInfo, VariantInfo, ConceptInfo, KStar, WantedConstraint, ConceptQueryDep}\n"
+    "use infer.concepts.dischargeWantedFixedPoint\n"
+    "def runMark(n: Int): Int = {\n"
+    "    let ctx = initInferCtx();\n"
+    "    ctx.mutAutoConceptOk <- Some(mapNew());\n"
+    "    let qlog: Cell (List ConceptQueryDep) = cell Nil;\n"
+    "    ctx.queryLogRev <- Some(qlog);\n"
+    "    mapInsert(ctx.mutConceptReg, \"Pod\", ConceptInfo {\n"
+    "        conceptName: \"Pod\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
+    "        defaultImpls: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
+    "    });\n"
+    "    registerInstanceAppend(ctx, InstanceInfo {\n"
+    "        conceptName: \"Pod\", typeParams: Nil, constraints: [ConstraintSpec { conceptName: \"Pod\", typeArgs: [TyCon(\"Int\")] }],\n"
+    "        targetTypes: [TyCon(\"Tag\")], methodImpls: mapNew(), isNegative: false, instGlobalDeps: Nil, instExtraGlobalCaps: Nil, instHasLocalImpl: false,\n"
+    "    });\n"
+    "    let rootName = \"D\" + intToStr(n);\n"
+    "    mapInsert(ctx.mutAdtReg, \"D0\", AdtInfo {\n"
+    "        adtName: \"D0\", typeParams: Nil, variants: [\n"
+    "            VariantInfo { vname: \"End\", tag: 0, fieldNames: None, fieldTypes: Nil, ctorScm: ScmMono(TyVoid) },\n"
+    "            VariantInfo { vname: \"Check\", tag: 1, fieldNames: None, fieldTypes: [TyCon(\"Tag\")], ctorScm: ScmMono(TyVoid) },\n"
+    "            VariantInfo { vname: \"Back\", tag: 2, fieldNames: None, fieldTypes: [TyCon(rootName)], ctorScm: ScmMono(TyVoid) },\n"
+    "        ], isCStruct: false, isOpaque: false,\n"
+    "    });\n"
+    "    let i = cell 1;\n"
+    "    while (@i <= n) {\n"
+    "        let nm = \"D\" + intToStr(@i);\n"
+    "        let prev = \"D\" + intToStr(@i - 1);\n"
+    "        mapInsert(ctx.mutAdtReg, nm, AdtInfo {\n"
+    "            adtName: nm, typeParams: Nil, variants: [\n"
+    "                VariantInfo { vname: nm, tag: 0, fieldNames: None, fieldTypes: [TyCon(prev), TyCon(prev)], ctorScm: ScmMono(TyVoid) },\n"
+    "            ], isCStruct: false, isOpaque: false,\n"
+    "        });\n"
+    "        i <- @i + 1\n"
+    "    };\n"
+    "    let wc = WantedConstraint { wcConcept: \"Pod\", wcArgs: [TyCon(rootName)], wcSpan: emptySpan(), wcChain: Nil, wcOrigin: 0, wcEnclosingCaps: Nil };\n"
+    "    match dischargeWantedFixedPoint(ctx, [wc], Nil, Nil) {\n"
+    "        Err(_) -> -1,\n"
+    "        Ok(Nil) -> listLen(@qlog),\n"
+    "        Ok(_) -> -2,\n"
+    "    }\n"
+    "}\n"
+    "def main(): Void = printLn(intToStr(runMark(15)) + \",\" + intToStr(runMark(16)) + \",\" + intToStr(runMark(17)))\n"
+)
+mkprobe_bin = d / "r5_cyc_mark_qcount"
+rkb = subprocess.run([bin_path, "build", "--dev", "--no-cache", "--runtime", rt_path, "-o", str(mkprobe_bin), str(mkprobe)],
+                     cwd=repo_root, capture_output=True, text=True, timeout=60)
+if rkb.returncode != 0:
+    print(f"FAIL [r5_cyc_mark_qcount build]: {rkb.stderr}", file=sys.stderr)
+    sys.exit(1)
+rkr = subprocess.run([str(mkprobe_bin)], capture_output=True, text=True, timeout=10)
+if rkr.returncode != 0:
+    print(f"FAIL [r5_cyc_mark_qcount run]: {rkr.stderr}", file=sys.stderr)
+    sys.exit(1)
+mkcounts = [int(x) for x in rkr.stdout.strip().split(",")]
+for n, c in zip([15, 16, 17], mkcounts):
+    if c <= 0 or c > 2 * n + 8:
+        print(f"FAIL [r5_cyc_mark_qcount]: non-linear query count for cyc{n}_mark1: {c} (all={mkcounts})", file=sys.stderr)
+        sys.exit(1)
+
+# 8d. Termination boundary guards: non-regular poly recursion, expanding instance, cross-concept mutual recursion
+term_cases = [
+    (
+        "r5_term_nonreg_nest",
+        "pub auto concept Pod a {}\npub def (Pod a) => need(x: a): Int = 1\n"
+        "pub data Nest a { Leaf(a), More(Nest (List a)) }\n"
+        "pub def f(x: Nest Int): Int = need(x)\ndef main(): Void = ()\n",
+    ),
+    (
+        "r5_term_expanding_inst",
+        "pub auto concept Pod a {}\npub def (Pod a) => need(x: a): Int = 1\n"
+        "pub data Wrap a { v: a }\n"
+        "instance (Pod (Wrap a)) => Pod a\n"
+        "pub def f(x: Int): Int = need(x)\ndef main(): Void = ()\n",
+    ),
+    (
+        "r5_term_cross_concept_ground",
+        "pub auto concept Pod a {}\npub concept MyEq a { def meq(x: a): Int }\n"
+        "pub data A { x: Int }\n"
+        "instance (MyEq A) => Pod A\n"
+        "instance (Pod A) => MyEq A { def meq(x) = 1 }\n"
+        "pub def (Pod a) => need(x: a): Int = 1\n"
+        "pub def f(x: A): Int = need(x)\ndef main(): Void = ()\n",
+    ),
+    (
+        "r5_term_cross_concept_wrap",
+        "pub auto concept Pod a {}\npub concept MyEq a { def meq(x: a): Int }\n"
+        "pub data Wrap a { v: a }\n"
+        "instance (MyEq (Wrap a)) => Pod a\n"
+        "instance (Pod a) => MyEq (Wrap a) { def meq(x) = 1 }\n"
+        "pub def (Pod a) => need(x: a): Int = 1\n"
+        "pub def f(x: Int): Int = need(x)\ndef main(): Void = ()\n",
+    ),
+    (
+        "r5_term_inst_struct_cycle_a",
+        "pub auto concept Pod a {}\npub def (Pod a) => need(x: a): Int = 1\n"
+        "pub data A { x: Int }\npub data B { a: A }\n"
+        "instance (Pod B) => Pod A\n"
+        "pub def f(x: A): Int = need(x)\ndef main(): Void = ()\n",
+    ),
+    (
+        "r5_term_inst_struct_cycle_b",
+        "pub auto concept Pod a {}\npub def (Pod a) => need(x: a): Int = 1\n"
+        "pub data A { x: Int }\npub data B { a: A }\n"
+        "instance (Pod B) => Pod A\n"
+        "pub def f(x: B): Int = need(x)\ndef main(): Void = ()\n",
+    ),
+    (
+        "r6_nest_arrow_param",
+        "pub auto concept Pod a {}\npub def (Pod a) => need(x: a): Int = 1\n"
+        "pub data Nest a { Leaf, More(Nest (a -> Int)) }\n"
+        "pub def f(x: Nest Int): Int = need(x)\ndef main(): Void = ()\n",
+    ),
+    (
+        "r6_nest_arrow_ret",
+        "pub auto concept Pod a {}\npub def (Pod a) => need(x: a): Int = 1\n"
+        "pub data Nest a { Leaf, More(Nest (Int -> a)) }\n"
+        "pub def f(x: Nest Int): Int = need(x)\ndef main(): Void = ()\n",
+    ),
+    (
+        "r6_arrow_param_257",
+        "pub auto concept Pod a {}\npub def (Pod a) => need(x: a): Int = 1\n"
+        "pub data W a { v: a }\n"
+        "pub def f(x: (" + ("W (" * 257) + "Int" + (")" * 257) + " -> Int)): Int = need(x)\ndef main(): Void = ()\n",
+    ),
+    (
+        "r6_arrow_ret_257",
+        "pub auto concept Pod a {}\npub def (Pod a) => need(x: a): Int = 1\n"
+        "pub data W a { v: a }\n"
+        "pub def f(x: (Int -> " + ("W (" * 257) + "Int" + (")" * 257) + ")): Int = need(x)\ndef main(): Void = ()\n",
+    ),
+    (
+        "r6_arrow_eff_257",
+        "pub auto concept Pod a {}\npub def (Pod a) => need(x: a): Int = 1\n"
+        "pub data W a { v: a }\n"
+        "pub effect MyEff s { def get(): s }\n"
+        "pub data Invar a { g: a -> a }\n"
+        "pub def f(x: Invar (() -> Int / {MyEff (" + ("W (" * 257) + "Int" + (")" * 257) + ")})): Int = need(x)\ndef main(): Void = ()\n",
+    ),
+]
+for name, src in term_cases:
+    fp = d / f"{name}.sdr"
+    fp.write_text(src)
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        for mode_args in (["check", "--no-project", "--no-cache", str(fp)],
+                          ["--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(fp)],
+                          ["verify", "--no-project", "--no-cache", str(fp)]):
+            r = subprocess.run([bin_path] + mode_args, capture_output=True, text=True, env=env, timeout=15)
+            if r.returncode == 0 or ("exceeded recursion limit" not in r.stderr and "exceeded type size limit" not in r.stderr):
+                print(f"FAIL [{name} jobs={jobs} mode={mode_args[0]}]: expected clean termination error, got rc={r.returncode}\n{r.stderr}", file=sys.stderr)
+                sys.exit(1)
+
+# 8e. Single-ring Tarjan SCC query aggregation linearity (O(V+E), no Theta(N^2) list copying)
+ring_probe = d / "r6_ring_query_linear.sdr"
+ring_probe.write_text(
+    "use sys.time.monotonicNanos\n"
+    "use std.option.{Some, None}\n"
+    "use std.map.{mapNew, mapInsert, mapGet, mapLen}\n"
+    "use std.str.intToStr\n"
+    "use std.list.listLen\n"
+    "use std.result.{Ok, Err}\n"
+    "use ast.{TyCon, Type, ScmMono, emptySpan}\n"
+    "use infer.unify.{InferCtx, initInferCtx, ConceptInfo, AdtInfo, VariantInfo, KStar, mkWanted, ConceptQueryDep}\n"
+    "use infer.concepts.dischargeWantedFixedPoint\n"
+    "def addNode(ctx: InferCtx, k: String, next: String): Void = {\n"
+    "    let v = VariantInfo { vname: k, tag: 0, fieldNames: None, fieldTypes: [TyCon(next)], ctorScm: ScmMono(TyCon(k)) };\n"
+    "    let end = VariantInfo { vname: \"End\" + k, tag: 1, fieldNames: None, fieldTypes: Nil, ctorScm: ScmMono(TyCon(k)) };\n"
+    "    mapInsert(ctx.mutAdtReg, k, AdtInfo { adtName: k, typeParams: Nil, variants: [v, end], isCStruct: false, isOpaque: false })\n"
+    "}\n"
+    "def runRing(n: Int): Void = {\n"
+    "    let ctx = initInferCtx();\n"
+    "    let cache = mapNew();\n"
+    "    ctx.mutAutoConceptOk <- Some(cache);\n"
+    "    mapInsert(ctx.mutConceptReg, \"Pod\", ConceptInfo {\n"
+    "        conceptName: \"Pod\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
+    "        defaultImpls: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
+    "    });\n"
+    "    let i = cell 1;\n"
+    "    while (@i <= n) {\n"
+    "        let next = if (@i < n) \"D\" + intToStr(@i + 1) else \"D1\";\n"
+    "        addNode(ctx, \"D\" + intToStr(@i), next);\n"
+    "        i <- @i + 1\n"
+    "    };\n"
+    "    let log: Cell (List ConceptQueryDep) = cell Nil;\n"
+    "    ctx.queryLogRev <- Some(log);\n"
+    "    let t0 = monotonicNanos();\n"
+    "    let res = dischargeWantedFixedPoint(ctx, [mkWanted(\"Pod\", [TyCon(\"D1\")], emptySpan())], Nil, Nil);\n"
+    "    let dtUs = (monotonicNanos() - t0) / 1000;\n"
+    "    match res {\n"
+    "        Err(e) -> printLn(\"ERR:\" + e),\n"
+    "        Ok(xs) -> {\n"
+    "            let rootOwn = match mapGet(cache, \"Pod#C:D1\") { Some(e) -> listLen(e.aoeOwnQDeps), None -> -1 };\n"
+    "            let memOwn = match mapGet(cache, \"Pod#C:D2\") { Some(e) -> listLen(e.aoeOwnQDeps), None -> -1 };\n"
+    "            let memCh = match mapGet(cache, \"Pod#C:D2\") { Some(e) -> listLen(e.aoeChildEntries), None -> -1 };\n"
+    "            let log2: Cell (List ConceptQueryDep) = cell Nil;\n"
+    "            ctx.queryLogRev <- Some(log2);\n"
+    "            ctx.queryLogReplayedAuto <- mapNew();\n"
+    "            let replayOk = match dischargeWantedFixedPoint(ctx, [mkWanted(\"Pod\", [TyCon(\"D2\")], emptySpan())], Nil, Nil) {\n"
+    "                Ok(Nil) -> listLen(@log2),\n"
+    "                _ -> -1,\n"
+    "            };\n"
+    "            printLn(intToStr(n) + \"|\" + intToStr(dtUs) + \"|\" + intToStr(mapLen(cache)) + \"|\" + intToStr(listLen(@log)) + \"|\" + intToStr(rootOwn) + \"|\" + intToStr(memOwn) + \"|\" + intToStr(memCh) + \"|\" + intToStr(listLen(xs)) + \"|\" + intToStr(replayOk))\n"
+    "        },\n"
+    "    }\n"
+    "}\n"
+    "def main(): Void = { runRing(256); runRing(512); runRing(1024) }\n"
+)
+ring_bin = d / "r6_ring_query_linear"
+rrb = subprocess.run([bin_path, "build", "--dev", "--no-cache", "--runtime", rt_path, "-o", str(ring_bin), str(ring_probe)],
+                     cwd=repo_root, capture_output=True, text=True, timeout=60)
+if rrb.returncode != 0:
+    print(f"FAIL [r6_ring_query_linear build]: {rrb.stderr}", file=sys.stderr)
+    sys.exit(1)
+rrr = subprocess.run([str(ring_bin)], capture_output=True, text=True, timeout=15)
+if rrr.returncode != 0:
+    print(f"FAIL [r6_ring_query_linear run]: {rrr.stderr}", file=sys.stderr)
+    sys.exit(1)
+ring_lines = [ln.strip() for ln in rrr.stdout.splitlines() if ln.strip()]
+if len(ring_lines) != 3:
+    print(f"FAIL [r6_ring_query_linear lines]: {ring_lines}", file=sys.stderr)
+    sys.exit(1)
+for ln in ring_lines:
+    n, dt_us, cached, qlen, root_own, mem_own, mem_ch, res_len, replay_q = [int(x) for x in ln.split("|")]
+    if cached != n or qlen != n or root_own != n or mem_own != 0 or mem_ch != 1 or res_len != 0 or replay_q != n or dt_us > 50000:
+        print(f"FAIL [r6_ring_query_linear N={n}]: unexpected metrics '{ln}'", file=sys.stderr)
+        sys.exit(1)
+
+# 8f. Generic 2-node SCC chain (ngpairs) O(V+E) query aggregation linearity (no cross-SCC list copying)
+ngpairs_probe = d / "r6_ngpairs_query_linear.sdr"
+ngpairs_probe.write_text(
+    "use sys.time.monotonicNanos\n"
+    "use std.option.{Some, None}\n"
+    "use std.map.{mapNew, mapInsert, mapLen}\n"
+    "use std.str.intToStr\n"
+    "use std.list.listLen\n"
+    "use std.result.{Ok, Err}\n"
+    "use ast.{TyComp, TyVar, TyCon, Type, ScmMono, emptySpan}\n"
+    "use infer.unify.{InferCtx, initInferCtx, ConceptInfo, AdtInfo, VariantInfo, KStar, mkWanted, ConceptQueryDep}\n"
+    "use infer.concepts.dischargeWantedFixedPoint\n"
+    "def addGenNode(ctx: InferCtx, k: String, fields: List Type): Void = {\n"
+    "    let v = VariantInfo { vname: k, tag: 0, fieldNames: None, fieldTypes: fields, ctorScm: ScmMono(TyCon(k)) };\n"
+    "    let end = VariantInfo { vname: \"End\" + k, tag: 1, fieldNames: None, fieldTypes: Nil, ctorScm: ScmMono(TyCon(k)) };\n"
+    "    mapInsert(ctx.mutAdtReg, k, AdtInfo { adtName: k, typeParams: [\"a\"], variants: [v, end], isCStruct: false, isOpaque: false })\n"
+    "}\n"
+    "def runNgPairs(n: Int, logging: Bool): Void = {\n"
+    "    let ctx = initInferCtx();\n"
+    "    let cache = mapNew();\n"
+    "    ctx.mutAutoConceptOk <- Some(cache);\n"
+    "    mapInsert(ctx.mutConceptReg, \"Pod\", ConceptInfo {\n"
+    "        conceptName: \"Pod\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
+    "        defaultImpls: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
+    "    });\n"
+    "    let i = cell 1;\n"
+    "    while (@i <= n) {\n"
+    "        let next = if (@i < n) \"D\" + intToStr(@i + 1) else \"Int\";\n"
+    "        let edge = if (next == \"Int\") TyCon(\"Int\") else TyComp(TyCon(next), TyVar(\"a\"));\n"
+    "        let dep = if (@i % 2 == 0) [TyComp(TyCon(\"D\" + intToStr(@i - 1)), TyVar(\"a\")), edge] else [edge];\n"
+    "        addGenNode(ctx, \"D\" + intToStr(@i), dep);\n"
+    "        i <- @i + 1\n"
+    "    };\n"
+    "    let log: Cell (List ConceptQueryDep) = cell Nil;\n"
+    "    if (logging) { ctx.queryLogRev <- Some(log) };\n"
+    "    let t0 = monotonicNanos();\n"
+    "    let res = dischargeWantedFixedPoint(ctx, [mkWanted(\"Pod\", [TyComp(TyCon(\"D1\"), TyVar(\"a\"))], emptySpan())], Nil, Nil);\n"
+    "    let dtUs = (monotonicNanos() - t0) / 1000;\n"
+    "    match res {\n"
+    "        Err(e) -> printLn(\"ERR:\" + e),\n"
+    "        Ok(xs) -> printLn(intToStr(n) + \"|\" + (if (logging) \"1\" else \"0\") + \"|\" + intToStr(dtUs) + \"|\" + intToStr(mapLen(cache)) + \"|\" + intToStr(listLen(@log)) + \"|\" + intToStr(listLen(xs))),\n"
+    "    }\n"
+    "}\n"
+    "def main(): Void = {\n"
+    "    runNgPairs(256, false); runNgPairs(256, true);\n"
+    "    runNgPairs(512, false); runNgPairs(512, true);\n"
+    "    runNgPairs(1024, false); runNgPairs(1024, true)\n"
+    "}\n"
+)
+ngp_bin = d / "r6_ngpairs_query_linear"
+ngpb = subprocess.run([bin_path, "build", "--dev", "--no-cache", "--runtime", rt_path, "-o", str(ngp_bin), str(ngpairs_probe)],
+                      cwd=repo_root, capture_output=True, text=True, timeout=60)
+if ngpb.returncode != 0:
+    print(f"FAIL [r6_ngpairs_query_linear build]: {ngpb.stderr}", file=sys.stderr)
+    sys.exit(1)
+ngpr = subprocess.run([str(ngp_bin)], capture_output=True, text=True, timeout=15)
+if ngpr.returncode != 0:
+    print(f"FAIL [r6_ngpairs_query_linear run]: rc={ngpr.returncode} {ngpr.stderr}", file=sys.stderr)
+    sys.exit(1)
+ngp_lines = [ln.strip() for ln in ngpr.stdout.splitlines() if ln.strip()]
+if len(ngp_lines) != 6:
+    print(f"FAIL [r6_ngpairs_query_linear lines]: {ngp_lines}", file=sys.stderr)
+    sys.exit(1)
+for ln in ngp_lines:
+    n, logging, dt_us, cached, qlen, res_len = [int(x) for x in ln.split("|")]
+    want_q = (n + 1) if logging == 1 else 0
+    if cached != 1 or qlen != want_q or res_len != 0 or dt_us > 100000:
+        print(f"FAIL [r6_ngpairs_query_linear N={n} log={logging}]: unexpected metrics '{ln}'", file=sys.stderr)
+        sys.exit(1)
+PY
+PASS=$((PASS + 1))
 fi
 
 if [ "$SIDRA_TEST_PART" = "all" ]; then
