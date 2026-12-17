@@ -1,0 +1,235 @@
+name: Build & Cache Stage-2 Sidra Compiler
+description: Builds (or restores from hermetic path+content hashed cache) Stage-2 Sidra compiler & runtime archives, with Stage-0 object, locked-package, and incremental CGU/.sdri caches.
+
+inputs:
+  platform:
+    description: Platform label (e.g. linux-x86_64, linux-arm64, windows-x86_64, darwin-arm64)
+    required: true
+  bootstrap:
+    description: Run Stage-3 fixed-point check & portable-IR intrinsic check
+    required: false
+    default: "false"
+  apple-runtimes:
+    description: Also build runtime-ios-sim (macOS only)
+    required: false
+    default: "false"
+
+outputs:
+  cache-hit:
+    description: Whether the exact Stage-2 compiler cache hit
+    value: ${{ steps.stage2-cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Compute hermetic toolchain & path-aware input manifest keys
+      id: keys
+      shell: bash
+      run: |
+        PYTHON="$(command -v python3 >/dev/null 2>&1 && echo python3 || echo python)"
+        "$PYTHON" - <<'PY' >> "$GITHUB_OUTPUT"
+        import glob, hashlib, os, shutil, subprocess
+        from pathlib import Path
+
+        def run_out(cmd):
+            try:
+                return subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True).strip()
+            except Exception:
+                return "unknown"
+
+        def hash_manifest(paths):
+            h = hashlib.sha256()
+            for rel in sorted(set(paths)):
+                p = Path(rel)
+                if not p.is_file():
+                    continue
+                data = p.read_bytes()
+                fh = hashlib.sha256(data).hexdigest()
+                h.update(f"{rel}\0{len(data)}\0{fh}\n".encode("utf-8"))
+            return h.hexdigest()[:32]
+
+        cc = os.environ.get("CC", "clang")
+        cc_path = shutil.which(cc) or cc
+        cc_ver = run_out([cc, "--version"])
+        cc_triple = run_out([cc, "-dumpmachine"])
+        ar_default = "llvm-ar" if os.name == "nt" else "ar"
+        ar = os.environ.get("AR", ar_default)
+        ar_path = shutil.which(ar) or ar
+        ar_ver = run_out([ar, "--version"])
+
+        env_keys = (
+            "CC", "AR", "CFLAGS", "STAGE0_OPT", "STAGE1_OPT",
+            "HOST_TARGET", "HOST_SECTION_FLAGS", "HOST_LIBS",
+            "HOST_PTHREAD", "IOS_CFLAGS", "MACOSX_DEPLOYMENT_TARGET",
+        )
+        env_sig = "|".join(f"{k}={os.environ.get(k, '')}" for k in env_keys)
+
+        cc_hasher = hashlib.sha256()
+        cc_hasher.update(f"{cc_path}|{cc_ver}|{cc_triple}|{ar_path}|{ar_ver}|{env_sig}\n".encode("utf-8"))
+        for recipe_file in ("Makefile", ".github/actions/build-sidra/action.yml"):
+            p = Path(recipe_file)
+            if p.is_file():
+                cc_hasher.update(recipe_file.encode("utf-8") + b"\0" + p.read_bytes() + b"\n")
+        cc_tag = cc_hasher.hexdigest()[:16]
+
+        stage0_files = [
+            Path(p).as_posix() for p in glob.glob("bootstrap/stage0*.ll.xz")
+            if Path(p).is_file()
+        ]
+        stage0_hash = hash_manifest(stage0_files)
+
+        stage2_files = [
+            f for f in ("Makefile", "sidra.toml", "sidra.lock", ".github/actions/build-sidra/action.yml")
+            if Path(f).is_file()
+        ]
+        for root_dir in ("src", "runtime", "bootstrap"):
+            if os.path.isdir(root_dir):
+                for base, dirs, files in os.walk(root_dir):
+                    dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+                    for fn in sorted(files):
+                        stage2_files.append(Path(base, fn).as_posix())
+        stage2_hash = hash_manifest(stage2_files)
+
+        cgu_files = [
+            f for f in ("sidra.toml", "sidra.lock") if Path(f).is_file()
+        ]
+        if os.path.isdir("src"):
+            for base, dirs, files in os.walk("src"):
+                dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+                for fn in sorted(files):
+                    cgu_files.append(Path(base, fn).as_posix())
+        cgu_hash = hash_manifest(cgu_files)
+
+        jobs = max(2, min(os.cpu_count() or 4, 8))
+        print(f"cc_tag={cc_tag}")
+        print(f"stage0_hash={stage0_hash}")
+        print(f"stage2_hash={stage2_hash}")
+        print(f"cgu_hash={cgu_hash}")
+        print(f"jobs={jobs}")
+        PY
+
+    - name: Cache locked Sidra packages
+      uses: actions/cache@v4
+      with:
+        path: ~/.sidra/cache/p
+        key: sidra-pkgs-v1-${{ inputs.platform }}-${{ hashFiles('sidra.lock') }}
+
+    - name: Cache Stage-2 compiler & runtime archives
+      id: stage2-cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          build/sidra2
+          build/sidra2.exe
+          build/libsidra_runtime.a
+          build/libsidra_runtime_ios_sim.a
+          build/.stage3_fixedpoint_ok
+        key: stage2-v2-${{ inputs.platform }}-${{ steps.keys.outputs.cc_tag }}-fp${{ inputs.bootstrap }}-ios${{ inputs.apple-runtimes }}-${{ steps.keys.outputs.stage2_hash }}
+
+    - name: Verify Stage-2 cache hit artifacts
+      if: steps.stage2-cache.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          test -s build/sidra2.exe
+        else
+          test -s build/sidra2
+          chmod +x build/sidra2
+          test -x build/sidra2
+        fi
+        test -s build/libsidra_runtime.a
+        if [ "${{ inputs.bootstrap }}" = "true" ]; then
+          EXPECTED_FP="stage2_v2:${{ steps.keys.outputs.cc_tag }}:${{ steps.keys.outputs.stage2_hash }}"
+          ACTUAL_FP="$(cat build/.stage3_fixedpoint_ok 2>/dev/null || true)"
+          if [ "$ACTUAL_FP" != "$EXPECTED_FP" ]; then
+            echo "FAIL: Stage-2 cache missing or mismatched fixed-point attestation (expected '$EXPECTED_FP', got '$ACTUAL_FP')." >&2
+            exit 1
+          fi
+        fi
+        if [ "${{ inputs.apple-runtimes }}" = "true" ]; then
+          test -s build/libsidra_runtime_ios_sim.a
+        fi
+        ls -lh build/
+        echo "Stage-2 compiler & attestations verified from cache (0s compile)."
+
+    - name: Cache Stage-0 bootstrap objects
+      if: steps.stage2-cache.outputs.cache-hit != 'true'
+      id: stage0-cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          build/stage0.o
+          build/stage0_runtime.o
+          build/stage0_conc.o
+          build/stage0_gc_verify.o
+          build/stage0_sys_fs.o
+        key: stage0-objs-v4-${{ inputs.platform }}-${{ steps.keys.outputs.cc_tag }}-${{ steps.keys.outputs.stage0_hash }}
+
+    - name: Prepare Stage-0 IR timestamps on Stage-0 cache hit
+      if: steps.stage2-cache.outputs.cache-hit != 'true' && steps.stage0-cache.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        mkdir -p build
+        for seed in stage0 stage0_runtime stage0_conc stage0_gc_verify stage0_sys_fs; do
+          if [ -f "bootstrap/${seed}.ll.xz" ] && [ -f "build/${seed}.o" ]; then
+            xz -dc "bootstrap/${seed}.ll.xz" > "build/${seed}.ll"
+            touch "build/${seed}.o"
+          fi
+        done
+
+    - name: Cache incremental CGU & .sdri build cache
+      if: steps.stage2-cache.outputs.cache-hit != 'true'
+      uses: actions/cache@v4
+      with:
+        path: ~/.sidra/cache/build
+        key: sidra-cgu-v2-${{ inputs.platform }}-${{ steps.keys.outputs.cc_tag }}-${{ steps.keys.outputs.cgu_hash }}
+        restore-keys: |
+          sidra-cgu-v2-${{ inputs.platform }}-${{ steps.keys.outputs.cc_tag }}-
+
+    - name: Build Stage-2 Sidra compiler & runtime archives
+      if: steps.stage2-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        JOBS="${{ steps.keys.outputs.jobs }}"
+        if [ "${{ inputs.bootstrap }}" = "true" ]; then
+          make -j"$JOBS" runtime bootstrap
+          if grep -q '^declare .*@llvm\.aarch64\.\|^declare .*@llvm\.x86\.' ./build/stage2.ll; then
+            echo "FAIL [stage2_portable_ir_no_arch_intrinsics]: found target-specific SIMD intrinsic declaration in build/stage2.ll!" >&2
+            exit 1
+          fi
+          printf '%s\n' "stage2_v2:${{ steps.keys.outputs.cc_tag }}:${{ steps.keys.outputs.stage2_hash }}" > build/.stage3_fixedpoint_ok
+        elif [ "${{ inputs.apple-runtimes }}" = "true" ]; then
+          make -j"$JOBS" runtime runtime-ios-sim stage2
+        else
+          make -j"$JOBS" runtime stage2
+        fi
+        # Keep incremental CGU cache bounded (~160 MB) so Actions cache stays fast
+        PYTHON="$(command -v python3 >/dev/null 2>&1 && echo python3 || echo python)"
+        "$PYTHON" - <<'PY'
+        import os
+        root = os.path.expanduser("~/.sidra/cache/build")
+        if not os.path.isdir(root):
+            raise SystemExit(0)
+        entries = []
+        total = 0
+        for base, _, files in os.walk(root):
+            for fn in files:
+                p = os.path.join(base, fn)
+                try:
+                    st = os.stat(p)
+                    entries.append((st.st_mtime, st.st_size, p))
+                    total += st.st_size
+                except OSError:
+                    pass
+        limit = 160 * 1024 * 1024
+        if total > limit:
+            entries.sort()
+            for _, sz, p in entries:
+                if total <= limit:
+                    break
+                try:
+                    os.remove(p)
+                    total -= sz
+                except OSError:
+                    pass
+        PY

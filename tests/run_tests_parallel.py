@@ -108,6 +108,7 @@ def run_preamble(setup_lines, work_dir):
 
     preamble_env = os.environ.copy()
     preamble_env["SIDRA_TEST_SERIAL"] = "1"
+    preamble_env.pop("SIDRA_TEST_SHARD", None)
     res = subprocess.run(["sh", script_path], env=preamble_env, capture_output=True, text=True)
     if res.returncode != 0:
         sys.stderr.write(res.stdout)
@@ -280,6 +281,40 @@ def main():
             return w
 
         parallel_sections.sort(key=_est_weight, reverse=True)
+
+        shard_spec = (os.environ.get("SIDRA_TEST_SHARD") or "").strip()
+        if shard_spec:
+            m_shard = re.match(r"^(\d+)/(\d+)$", shard_spec)
+            if not m_shard:
+                sys.stderr.write(
+                    f"FAIL [SIDRA_TEST_SHARD]: expected '<index>/<total>' (1-based), got '{shard_spec}'.\n"
+                )
+                sys.exit(1)
+            shard_idx = int(m_shard.group(1))
+            shard_total = int(m_shard.group(2))
+            if shard_total < 1 or shard_idx < 1 or shard_idx > shard_total:
+                sys.stderr.write(
+                    f"FAIL [SIDRA_TEST_SHARD]: invalid shard '{shard_spec}' (require 1 <= index <= total).\n"
+                )
+                sys.exit(1)
+            if shard_total > 1:
+                # Greedy LPT bin-packing across shards using the same section weights.
+                bucket_loads = [0] * shard_total
+                buckets = [[] for _ in range(shard_total)]
+                for item in parallel_sections:
+                    b = min(range(shard_total), key=lambda k: bucket_loads[k])
+                    buckets[b].append(item)
+                    bucket_loads[b] += _est_weight(item)
+                parallel_sections = buckets[shard_idx - 1]
+                # Keep serial sections on shard 1 only so nothing runs twice.
+                if shard_idx != 1:
+                    serial_sections = []
+                print(
+                    f"Shard {shard_idx}/{shard_total}: selected {len(parallel_sections)} parallel"
+                    + (f" + {len(serial_sections)} serial" if serial_sections else "")
+                    + " test section(s)."
+                )
+                sys.stdout.flush()
 
         print_lock = threading.Lock()
         total_pass = 0

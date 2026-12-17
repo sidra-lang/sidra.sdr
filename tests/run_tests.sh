@@ -2,7 +2,7 @@
 # End-to-end test suite for the self-hosted Sidra compiler (`sidra.sdr`)
 set -eu
 
-if [ "${SIDRA_TEST_JOBS:-}" != "1" ] && [ "${SIDRA_TEST_SERIAL:-0}" != "1" ]; then
+if [ -n "${SIDRA_TEST_SHARD:-}" ] || { [ "${SIDRA_TEST_JOBS:-}" != "1" ] && [ "${SIDRA_TEST_SERIAL:-0}" != "1" ]; }; then
     _PY="${PYTHON:-}"
     if [ -z "$_PY" ]; then
         if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
@@ -12,7 +12,13 @@ if [ "${SIDRA_TEST_JOBS:-}" != "1" ] && [ "${SIDRA_TEST_SERIAL:-0}" != "1" ]; th
         fi
     fi
     if [ -n "$_PY" ] && [ -f "tests/run_tests_parallel.py" ]; then
+        if [ "${SIDRA_TEST_SERIAL:-0}" = "1" ] && [ -z "${SIDRA_TEST_JOBS:-}" ]; then
+            export SIDRA_TEST_JOBS=1
+        fi
         exec "$_PY" tests/run_tests_parallel.py
+    elif [ -n "${SIDRA_TEST_SHARD:-}" ]; then
+        echo "FAIL [SIDRA_TEST_SHARD]: sharding ('$SIDRA_TEST_SHARD') requires Python and tests/run_tests_parallel.py" >&2
+        exit 1
     fi
 fi
 

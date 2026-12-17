@@ -28,7 +28,32 @@ else
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_sanitizers.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
+ACTIVE_PIDS=""
+cleanup() {
+    rc=$?
+    if [ -n "$ACTIVE_PIDS" ]; then
+        for pid in $ACTIVE_PIDS; do
+            kill "$pid" 2>/dev/null || true
+        done
+        for pid in $ACTIVE_PIDS; do
+            wait "$pid" 2>/dev/null || true
+        done
+    fi
+    rm -rf "$TMP_DIR"
+    exit "$rc"
+}
+trap cleanup EXIT
+
+wait_all() {
+    fail=0
+    for pid in $ACTIVE_PIDS; do
+        wait "$pid" || fail=$?
+    done
+    ACTIVE_PIDS=""
+    if [ "$fail" -ne 0 ]; then
+        exit "$fail"
+    fi
+}
 
 COMMON_CFLAGS="$HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra"
 RT_CFLAGS="$COMMON_CFLAGS -Iruntime/include"
@@ -36,21 +61,39 @@ ASAN_FLAGS="-fsanitize=address,undefined -fsanitize-address-use-after-return=nev
 TSAN_FLAGS="-fsanitize=thread -fno-sanitize-recover=all"
 
 echo "[1/5] Building runtime with ASan + UBSan..."
-"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$TMP_DIR/rt_runtime.ll"
-"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/conc.sdr -o "$TMP_DIR/rt_conc.ll"
-"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/gc_verify.sdr -o "$TMP_DIR/rt_gc_verify.ll"
-"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/sys_fs.sdr -o "$TMP_DIR/rt_sys_fs.ll"
+ACTIVE_PIDS=""
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$TMP_DIR/rt_runtime.ll" &
+ACTIVE_PIDS="$ACTIVE_PIDS $!"
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/conc.sdr -o "$TMP_DIR/rt_conc.ll" &
+ACTIVE_PIDS="$ACTIVE_PIDS $!"
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/gc_verify.sdr -o "$TMP_DIR/rt_gc_verify.ll" &
+ACTIVE_PIDS="$ACTIVE_PIDS $!"
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/sys_fs.sdr -o "$TMP_DIR/rt_sys_fs.ll" &
+ACTIVE_PIDS="$ACTIVE_PIDS $!"
+wait_all
+
+ACTIVE_PIDS=""
 for mod in runtime conc gc_verify sys_fs; do
     sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/rt_${mod}.ll" \
         > "$TMP_DIR/rt_${mod}_asan.ll"
-    "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_asan.ll" -o "$TMP_DIR/asan_${mod}.o"
+    "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_asan.ll" -o "$TMP_DIR/asan_${mod}.o" &
+    ACTIVE_PIDS="$ACTIVE_PIDS $!"
 done
 for src in runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c; do
     obj="$TMP_DIR/asan_$(basename "$src" .c).o"
-    "$CC" $RT_CFLAGS $ASAN_FLAGS -c "$src" -o "$obj"
+    "$CC" $RT_CFLAGS $ASAN_FLAGS -c "$src" -o "$obj" &
+    ACTIVE_PIDS="$ACTIVE_PIDS $!"
 done
 # Verify ASan fiber context-switch functions never touch/cache TLS across raw stack switch
-"$CC" $RT_CFLAGS $ASAN_FLAGS -S runtime/sdr_pal.c -o "$TMP_DIR/asan_sdr_pal.s"
+"$CC" $RT_CFLAGS $ASAN_FLAGS -S runtime/sdr_pal.c -o "$TMP_DIR/asan_sdr_pal.s" &
+ACTIVE_PIDS="$ACTIVE_PIDS $!"
+for mod in runtime conc; do
+    "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -S "$TMP_DIR/rt_${mod}_asan.ll" -o "$TMP_DIR/asan_${mod}.s" &
+    ACTIVE_PIDS="$ACTIVE_PIDS $!"
+    "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -S "$TMP_DIR/rt_${mod}.ll" -o "$TMP_DIR/opt_${mod}.s" &
+    ACTIVE_PIDS="$ACTIVE_PIDS $!"
+done
+wait_all
 python3 - "$TMP_DIR/asan_sdr_pal.s" << 'PYEOF'
 import re, sys
 asm = open(sys.argv[1], encoding="utf-8").read()
@@ -65,10 +108,6 @@ echo "PASS [asan_pal_zero_tls_switch]: ASan sdr_fiber_switch / sdr_fiber_entry_c
 # Verify neither runtime IR (-O1 ASan nor -O2 release) emits sibling tail-calls (`jmp`/`b`)
 # to GC stack-frame-lifetime boundaries (`gc_leave_blocking`, `gc_leave_idle`, `gc_host_leave`,
 # `gc_safepoint_slow`, `gc_enter_blocking`, `gc_enter_blocking_capture`).
-for mod in runtime conc; do
-    "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -S "$TMP_DIR/rt_${mod}_asan.ll" -o "$TMP_DIR/asan_${mod}.s"
-    "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -S "$TMP_DIR/rt_${mod}.ll" -o "$TMP_DIR/opt_${mod}.s"
-done
 python3 - "$TMP_DIR/asan_runtime.s" "$TMP_DIR/asan_conc.s" "$TMP_DIR/opt_runtime.s" "$TMP_DIR/opt_conc.s" << 'PYEOF'
 import re, sys
 pat = re.compile(
@@ -84,15 +123,19 @@ echo "PASS [asan_no_tailcall_gc_boundaries]: zero sibling tail-calls to GC frame
 ar rcs "$TMP_DIR/libsidra_rt_asan.a" "$TMP_DIR"/asan_*.o
 
 echo "[2/5] Building runtime with TSan..."
+ACTIVE_PIDS=""
 for mod in runtime conc gc_verify sys_fs; do
     sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/rt_${mod}.ll" \
         > "$TMP_DIR/rt_${mod}_tsan.ll"
-    "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_tsan.ll" -o "$TMP_DIR/tsan_${mod}.o"
+    "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rt_${mod}_tsan.ll" -o "$TMP_DIR/tsan_${mod}.o" &
+    ACTIVE_PIDS="$ACTIVE_PIDS $!"
 done
 for src in runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c; do
     obj="$TMP_DIR/tsan_$(basename "$src" .c).o"
-    "$CC" $RT_CFLAGS $TSAN_FLAGS -c "$src" -o "$obj"
+    "$CC" $RT_CFLAGS $TSAN_FLAGS -c "$src" -o "$obj" &
+    ACTIVE_PIDS="$ACTIVE_PIDS $!"
 done
+wait_all
 ar rcs "$TMP_DIR/libsidra_rt_tsan.a" "$TMP_DIR"/tsan_*.o
 
 cat > "$TMP_DIR/ffi_helper.c" << 'EOF'
