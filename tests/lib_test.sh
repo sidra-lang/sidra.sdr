@@ -68,8 +68,21 @@ _lt_strip_crlf() {
     _lt_cr="${_lt_cr%x}"
     _lt_nl="$(printf '\nx')"
     _lt_nl="${_lt_nl%x}"
-    _lt_norm="$(printf '%s\nx\n' "$1" | sed "s/${_lt_cr}\$//")"
-    _lt_norm="${_lt_norm%"${_lt_nl}x"}"
+    _lt_rest="$1"
+    _lt_norm=""
+    while :; do
+        case "$_lt_rest" in
+            *"$_lt_nl"*)
+                _lt_line="${_lt_rest%%"$_lt_nl"*}"
+                _lt_norm="${_lt_norm}${_lt_line%"$_lt_cr"}${_lt_nl}"
+                _lt_rest="${_lt_rest#*"$_lt_nl"}"
+                ;;
+            *)
+                _lt_norm="${_lt_norm}${_lt_rest%"$_lt_cr"}"
+                break
+                ;;
+        esac
+    done
 }
 
 assert_eq() {
