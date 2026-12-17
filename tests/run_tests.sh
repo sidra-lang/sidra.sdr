@@ -7529,6 +7529,130 @@ EOF
 "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_win64_abi" "$TMP_DIR/t39_win64_abi.sdr"
 assert_eq "win64_c_abi_and_blocking_capture" "1|1|1|1|1|1" "$("$TMP_DIR/t39_win64_abi")"
 
+# 4134. Freestanding layout global isolation & stateless CGU structural fingerprinting
+cat > "$TMP_DIR/t39_state_hygiene.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.map.{Map, mapNew, mapInsert, mapContains}
+use std.str.strContains
+use ast.{Type, TyCon}
+use builtins.setFreestandingMode
+use loader.{loadSingleSourceProgramWithPkgsNamed, PkgSpec}
+use infer.inferProgram
+use core.pipeline.lowerToCore
+use core.escape.{InlineCellAdtSpec, emptyInlineCellPlan}
+use codegen.ir.{
+    gActiveAdtReg, gActiveEscape, gActivePtrSize, gActiveInlineCellSpecs, gUnboxMemo,
+    gFreestandingErrors, validateFreestandingCoreLayouts
+}
+use build_cache.{buildCguPreCacheCtx, computeCguBucketFpScoped}
+
+def makePreCtx(cp: core.ir.CoreProgram, debugInfo: Bool): build_cache.CguPreCacheCtx =
+    buildCguPreCacheCtx(
+        cp, "x86_64", "linux", 8,
+        mapNew(), mapNew(), mapNew(), mapNew(), mapNew(),
+        false, None, debugInfo, "/tmp",
+        false, false, false, "", false, false, false,
+        mapNew(), mapNew(), false, None, mapNew(), None,
+        mapNew(), mapNew(), mapNew(), mapNew(), mapNew(), mapNew(),
+        emptyInlineCellPlan(), mapNew()
+    )
+
+def main(): Void = {
+    let spec = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
+    let goodSrc =
+        "data Pair { a: Int, b: Int }\n"
+        + "def mkPair(x: Int): Pair = Pair { a: x, b: x + 1 }\n"
+        + "def main(): Void = { let _ = mkPair(7); () }\n";
+    let badSrc =
+        "data N0 {}\n"
+        + "data Box a { xs: CArray a Int }\n"
+        + "def f(b: Box N0): Int = 0\n"
+        + "def main(): Void = ()\n";
+
+    let compileCore = (name: String, src: String, fs: Bool) -> {
+        setFreestandingMode(fs);
+        let res = match loadSingleSourceProgramWithPkgsNamed(name, src, spec, Nil, Nil) {
+            Err(e) -> Err("LOAD:" + e),
+            Ok(defs) -> match inferProgram(defs) {
+                Err(e) -> Err("INF:" + e),
+                Ok(inf) -> match lowerToCore(inf) {
+                    Err(e) -> Err("CORE:" + e),
+                    Ok(cp) -> Ok(cp),
+                },
+            },
+        };
+        setFreestandingMode(false);
+        res
+    };
+
+    match (compileCore("hygiene_good.sdr", goodSrc, true), compileCore("hygiene_bad.sdr", badSrc, true)) {
+        (Ok(goodCp), Ok(badCp)) -> {
+            // Seed sentinel values across codegen/freestanding globals before validation
+            let sentinelInline: Map String InlineCellAdtSpec = mapNew();
+            mapInsert(sentinelInline, "Pair", InlineCellAdtSpec {
+                icaKey: "Pair", icaAdtName: "Pair", icaTypeArgs: Nil,
+                icaFieldElems: [Some(TyCon("Int")), None],
+            });
+            let sentinelUnbox: Map String (Option codegen.ir.UnboxedAdtSpec) = mapNew();
+            mapInsert(sentinelUnbox, "__sentinel_unbox__", None);
+            gActivePtrSize <- 4;
+            gActiveInlineCellSpecs <- sentinelInline;
+            gUnboxMemo <- sentinelUnbox;
+            gFreestandingErrors <- ["__sentinel_fs_err__"];
+
+            let okValid = match validateFreestandingCoreLayouts(goodCp, 8) {
+                Ok(()) -> true,
+                Err(_) -> false,
+            };
+            let restoredAfterOk =
+                @gActivePtrSize == 4
+                && mapContains(@gActiveInlineCellSpecs, "Pair")
+                && mapContains(@gUnboxMemo, "__sentinel_unbox__")
+                && match @gFreestandingErrors {
+                    Cons(s, Nil) -> s == "__sentinel_fs_err__",
+                    _ -> false,
+                };
+
+            let errInvalid = match validateFreestandingCoreLayouts(badCp, 8) {
+                Ok(()) -> false,
+                Err(msg) -> strContains(msg, "Invalid CArray length marker") && !strContains(msg, "__sentinel_fs_err__"),
+            };
+            let restoredAfterErr =
+                @gActivePtrSize == 4
+                && mapContains(@gActiveInlineCellSpecs, "Pair")
+                && mapContains(@gUnboxMemo, "__sentinel_unbox__")
+                && match @gFreestandingErrors {
+                    Cons(s, Nil) -> s == "__sentinel_fs_err__",
+                    _ -> false,
+                };
+
+            // Verify CGU structural fingerprinting is order-independent across debug vs non-debug contexts
+            let ctxRel = makePreCtx(goodCp, false);
+            let fpRel1 = computeCguBucketFpScoped(ctxRel, "b0", goodCp.coreFnNames, Nil, goodCp, mapNew());
+            let ctxDbg = makePreCtx(goodCp, true);
+            let fpDbg1 = computeCguBucketFpScoped(ctxDbg, "b0", goodCp.coreFnNames, Nil, goodCp, mapNew());
+            let fpRel2 = computeCguBucketFpScoped(ctxRel, "b0", goodCp.coreFnNames, Nil, goodCp, mapNew());
+            let _ctxRelB = makePreCtx(goodCp, false);
+            let fpDbg2 = computeCguBucketFpScoped(ctxDbg, "b0", goodCp.coreFnNames, Nil, goodCp, mapNew());
+
+            let fpOrderIndep = fpRel1 == fpRel2 && fpDbg1 == fpDbg2 && fpRel1 != fpDbg1;
+            printLn(
+                (if (okValid) "1" else "0") + "|"
+                + (if (restoredAfterOk) "1" else "0") + "|"
+                + (if (errInvalid) "1" else "0") + "|"
+                + (if (restoredAfterErr) "1" else "0") + "|"
+                + (if (fpOrderIndep) "1" else "0")
+            )
+        },
+        (Err(e), _) -> printLn("GOOD_ERR:" + e),
+        (_, Err(e)) -> printLn("BAD_ERR:" + e),
+    }
+}
+EOF
+"$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_state_hygiene$EXE_EXT" "$TMP_DIR/t39_state_hygiene.sdr"
+assert_eq "freestanding_layout_and_cgu_fp_state_isolation" "1|1|1|1|1" "$("$TMP_DIR/t39_state_hygiene$EXE_EXT")"
+
 # 414. Blocking capture callee-saved register GC roots under -O2 across a blocking FFI call + major GC
 cat > "$TMP_DIR/t39_blocking_roots.c" << 'EOF'
 #include <stdint.h>
