@@ -35,7 +35,7 @@ use core.ir.{
     FunDef, withFunBody, GlobalValDef,
     Instantiation, mkInst,
     isTypeConcrete, isTypeListConcrete, isBuiltinBinOpPrimitive, isBuiltinUnOpPrimitive,
-    defaultPhantomType, unifyTypesInto, unifyEffRowsInto, canonicalizeEffRowCore,
+    defaultPhantomType, unifyTypesInto, unifyEffRowsInto, canonicalizeEffRowCore, typeHeadName,
     applySchemeSubst, sanitizePhantomTerm,
     ContractKeep,
     KCtx, kInstancesForConcept
@@ -203,6 +203,36 @@ def resolveFunDepsInSubst(ctx: KCtx, cs: List ConstraintSpec, sub: Map String Ty
     },
 }
 
+def isEffRowLike(ctx: KCtx, t: Type): Bool =
+    isEffEmptyType(t)
+    || match t {
+        TyComp(TyComp(TyCon("$EffCons"), _), _) -> true,
+        _ -> match typeHeadName(t) {
+            Some(h) -> mapContains(ctx.kEffectReg, h),
+            None -> false,
+        },
+    }
+
+def typesEqualIgnoringEff(ctx: KCtx, a: Type, b: Type): Bool =
+    if (isEffRowLike(ctx, a) && isEffRowLike(ctx, b)) true
+    else match (a, b) {
+        (TyArr(_, _, ps1, r1), TyArr(_, _, ps2, r2)) ->
+            listLen(ps1) == listLen(ps2)
+            && typesEqualIgnoringEff(ctx, r1, r2)
+            && typeListsEqualIgnoringEff(ctx, ps1, ps2),
+        (TyComp(b1, a1), TyComp(b2, a2)) ->
+            typesEqualIgnoringEff(ctx, b1, b2) && typesEqualIgnoringEff(ctx, a1, a2),
+        (TyTuple(es1), TyTuple(es2)) ->
+            listLen(es1) == listLen(es2) && typeListsEqualIgnoringEff(ctx, es1, es2),
+        _ -> typesEqual(a, b),
+    }
+
+def typeListsEqualIgnoringEff(ctx: KCtx, xs: List Type, ys: List Type): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> typesEqualIgnoringEff(ctx, x, y) && typeListsEqualIgnoringEff(ctx, xr, yr),
+    _ -> false,
+}
+
 def resolvePolyFnCallWithHint(
     ctx: KCtx,
     fnName: String,
@@ -215,9 +245,27 @@ def resolvePolyFnCallWithHint(
         tparams -> {
             let sub: Map String Type = mapNew();
             unifyTypesInto(schemeBody(fdef.fnScm), concreteFnTy, sub);
-            forEach(calleeHintTyOpt, hintTy ->
-                if (isTypeConcrete(hintTy)) unifyTypesInto(schemeBody(fdef.fnScm), hintTy, sub)
-            );
+            // When effects are active, refine effect-row bindings (and value-skeleton-identical
+            // function types) from the typechecker's instantiated `ScmMono` callee type so
+            // effect-subtyping joins/meets (e.g. `pickSecond(pureFn, effFn)`) get the exact
+            // polarity-solved row without ever overwriting concrete value types with `TyVoid`.
+            if (mapLen(ctx.kEffectReg) > 0) {
+                forEach(calleeHintTyOpt, hintTy ->
+                    if (isTypeConcrete(hintTy)) {
+                        let hintSub: Map String Type = mapNew();
+                        unifyTypesInto(schemeBody(fdef.fnScm), hintTy, hintSub);
+                        forEach(tparams, tp ->
+                            forEach(mapGet(hintSub, tp), hv ->
+                                match mapGet(sub, tp) {
+                                    None -> mapInsert(sub, tp, hv),
+                                    Some(cv) ->
+                                        if (typesEqualIgnoringEff(ctx, cv, hv)) mapInsert(sub, tp, hv),
+                                }
+                            )
+                        )
+                    }
+                )
+            };
             resolveFunDepsInSubst(ctx, schemeConstraints(fdef.fnScm), sub);
             mapOption(collectSubstArgs(tparams, sub), (targs) -> {
                 let inst = mkInst(fnName, targs);
@@ -617,13 +665,16 @@ def rewriteCallsInTermBoundMap(ctx: KCtx, tm: TaggedTerm, bound: Map String Int,
                     match conceptAttempt {
                         Some(rewritten) -> rewritten,
                         None -> {
-                            let hintTy = schemeBody(calleeDecl.vscm);
-                            let callEff = match hintTy {
+                            let hintTyOpt = match calleeDecl.vscm {
+                                ScmMono(ht) -> Some(ht),
+                                _ -> None,
+                            };
+                            let callEff = match schemeBody(calleeDecl.vscm) {
                                 TyArr(_, ef, _, _) -> ef,
                                 _ -> TyVoid,
                             };
                             let concreteFnTy = TyArr(TyVoid, callEff, argTys, retTy);
-                            match resolvePolyFnCallWithHint(ctx, fnName, Some(hintTy), concreteFnTy) {
+                            match resolvePolyFnCallWithHint(ctx, fnName, hintTyOpt, concreteFnTy) {
                                 Some((mangled, specScm, inst)) -> {
                                     mapInsert(ctx.kTopDirect, mangled, mangled);
                                     discovered <- Cons(inst, @discovered);
@@ -1768,7 +1819,7 @@ def monoMaxRecDepth(): Int = 128
 def monoMaxTypeNodes(): Int = 2048
 def monoMaxTotalSpecs(): Int = 65536
 
-def typeNodeSizeBounded(ty: Type, limit: Int): Int =
+pub def typeNodeSizeBounded(ty: Type, limit: Int): Int =
     if (limit <= 0) 1
     else match ty {
         TyComp(b, a) -> {

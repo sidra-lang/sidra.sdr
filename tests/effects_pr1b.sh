@@ -14,18 +14,31 @@ set -eu
 
 SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
 SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
+UNAME_S="$(uname -s)"
+IS_WIN=0
+if [ "${OS:-}" = "Windows_NT" ] || case "$UNAME_S" in MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
+    IS_WIN=1
+fi
 EXE_EXT="${EXE_EXT:-}"
+if [ "$IS_WIN" = "1" ] && [ -z "$EXE_EXT" ]; then
+    EXE_EXT=".exe"
+fi
 ABS_SIDRA_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RUNTIME="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_effects_pr1b.XXXXXX")"
+if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    TMP_DIR="$(cygpath -m "$TMP_DIR")"
+    ABS_SIDRA_BIN="$(cygpath -m "$ABS_SIDRA_BIN")"
+    ABS_RUNTIME="$(cygpath -m "$ABS_RUNTIME")"
+fi
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 PASS=0
 
 assert_eq() {
     name="$1"
-    expected="$2"
-    actual="$3"
+    expected="$(printf '%s' "$2" | tr -d '\r')"
+    actual="$(printf '%s' "$3" | tr -d '\r')"
     if [ "$expected" != "$actual" ]; then
         echo "FAIL [$name]:" >&2
         echo "  expected: $expected" >&2
@@ -59,11 +72,14 @@ expect_build_err() {
 run_wgc() {
     wasm_path="$1"
     mjs_path="$2"
-    runner="$TMP_DIR/run_wgc_$$.mjs"
+    wgc_dir="$(dirname "$mjs_path")"
+    wasm_base="$(basename "$wasm_path")"
+    mjs_base="$(basename "$mjs_path")"
+    runner="$wgc_dir/run_wgc_$$.mjs"
     cat > "$runner" << EOF
 import { readFileSync } from "node:fs";
-import { instantiate } from "$mjs_path";
-const wasmBytes = readFileSync("$wasm_path");
+import { instantiate } from "./$mjs_base";
+const wasmBytes = readFileSync(new URL("./$wasm_base", import.meta.url));
 await instantiate(wasmBytes);
 EOF
     node "$runner"
@@ -470,6 +486,20 @@ def main(): Int = match grow(2, 1) { effect Box.ping() -> resume(1) }
 EOF
 expect_build_err "t06_nonreg_mono_budget" "$TMP_DIR/t06_nonreg.sdr" "error\[monomorphize\]"
 
+# Non-regular recursive ADT subeffect coercion must hit specialization budget cleanly (not hang)
+cat > "$TMP_DIR/t06_nonreg_adt_coerce.sdr" << 'EOF'
+use std.str.intToStr
+effect Clock { def now(): Int }
+data Nest a { Leaf(a), Step(Nest (List a)) }
+def source(): Nest (() -> Int / {}) = Leaf(() -> 8)
+def consume(n: Nest (() -> Int / Clock)): Int = match n {
+    Leaf(f) -> match f() { effect Clock.now() -> resume(99) },
+    Step(_) -> 0,
+}
+def main(): Void = printLn(intToStr(consume(source())))
+EOF
+expect_build_err "t06_nonreg_adt_coerce_budget" "$TMP_DIR/t06_nonreg_adt_coerce.sdr" "error\[monomorphize\]"
+
 # ============================================================================
 # 7. Compiler Invariant 3 & 4: Cross-Module Shadowing, `.sdri` Cache, SIDRA_JOBS=1 vs 4
 # ============================================================================
@@ -571,5 +601,180 @@ if [ "$ver_rc" -eq 0 ] || ! printf '%s\n' "$ver_out" | grep -q "error\[effect\]"
 fi
 echo "PASS [t08_verify_rejects_effects]"
 PASS=$((PASS + 1))
+
+# ============================================================================
+# 9. Round 1 Adversarial Regressions (Opus P1-1/P1-2 + Sol Probes)
+# ============================================================================
+
+cat > "$TMP_DIR/t04g_break_scrut.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def main(): Void = {
+    let i = cell 0;
+    while (@i < 5) {
+        let _ = match ({ if (@i == 3) break; Ask.ask() }) {
+            effect Ask.ask() -> resume(@i),
+        };
+        i <- @i + 1
+    }
+}
+EOF
+expect_build_err "t04g_l2_break_scrut_diag" "$TMP_DIR/t04g_break_scrut.sdr" "error\[unsupported\].*Layer 2"
+
+cat > "$TMP_DIR/t04h_break_arm.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def main(): Void = {
+    let i = cell 0;
+    while (@i < 5) {
+        let _ = match Ask.ask() {
+            effect Ask.ask() -> { if (@i == 3) break; resume(@i) },
+        };
+        i <- @i + 1
+    }
+}
+EOF
+expect_build_err "t04h_l2_break_arm_diag" "$TMP_DIR/t04h_break_arm.sdr" "error\[unsupported\].*Layer 2"
+
+cat > "$TMP_DIR/t04i_continue_arm.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def main(): Void = {
+    let i = cell 0;
+    while (@i < 5) {
+        i <- @i + 1;
+        let _ = match Ask.ask() {
+            effect Ask.ask() -> { if (@i == 3) continue; resume(@i) },
+        };
+        ()
+    }
+}
+EOF
+expect_build_err "t04i_l2_continue_arm_diag" "$TMP_DIR/t04i_continue_arm.sdr" "error\[unsupported\].*Layer 2"
+
+cat > "$TMP_DIR/t04j_defer_arm.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def main(): Void = {
+    let _ = match Ask.ask() {
+        effect Ask.ask() -> { defer { printLn("late") }; resume(1) },
+    };
+    ()
+}
+EOF
+expect_build_err "t04j_l3_defer_arm_diag" "$TMP_DIR/t04j_defer_arm.sdr" "error\[unsupported\].*Layer 3"
+
+cat > "$TMP_DIR/t04k_shadow_panic.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def main(): Void = {
+    let panic = (n: Int) -> n + 100;
+    let _ = match (Ask.ask() + 1) {
+        effect Ask.ask() -> panic(1),
+    };
+    ()
+}
+EOF
+expect_build_err "t04k_l2_shadow_panic_diag" "$TMP_DIR/t04k_shadow_panic.sdr" "error\[unsupported\].*Layer 2"
+
+cat > "$TMP_DIR/t09_r1_adversarial.sdr" << 'EOF'
+use std.str.{intToStr, strJoin}
+use std.vec.{vecNew, vecPush, vecToList}
+
+effect Get { def get(): Int }
+
+// Effect-subtyping join in polymorphic HOF (effect-var `e` AND value-var `a`)
+def pickSecond(f: () -> Int / e, g: () -> Int / e): () -> Int / e = {
+    let _ = f;
+    g
+}
+def pickVal(x: a, y: a): a = {
+    let _ = x;
+    y
+}
+
+// Widened cell assignment (pure -> effectful closure)
+def writeCell(c: Cell (() -> Int / Get), f: () -> Int / {}): Void = { c <- f }
+
+def main(): Void = {
+    // 1. HOF join (top-level & poly local let)
+    let fp: () -> Int / {} = () -> 7;
+    let fg: () -> Int / Get = () -> Get.get();
+    let h1 = pickSecond(fp, fg);
+    let r1 = match h1() { effect Get.get() -> resume(31) };
+    let pickLocal = (a, b) -> { let _ = a; b };
+    let h2 = pickLocal(fp, fg);
+    let r2 = match h2() { effect Get.get() -> resume(31) };
+    let h2b = pickVal(fp, fg);
+    let r2b = match h2b() { effect Get.get() -> resume(31) };
+
+    // 2. Widened cell
+    let c: Cell (() -> Int / Get) = cell (() -> Get.get());
+    writeCell(c, () -> 27);
+    let r3 = match (@c)() { effect Get.get() -> resume(5) };
+
+    // 3. `break` in value arm (not crossing handler thunk boundary)
+    let i = cell 0;
+    let tot = cell 0;
+    while (@i < 10) {
+        let v = match (Get.get() * 2) {
+            x -> { if (@i == 3) break; x },
+            effect Get.get() -> resume(@i),
+        };
+        tot <- @tot + v;
+        i <- @i + 1
+    };
+
+    // 4. `break` inside INNER loop within scrutinee & within effect arm
+    let innerScrut = match ({
+        let k = cell 0;
+        while (true) {
+            if (@k == 3) break;
+            k <- @k + Get.get()
+        };
+        @k
+    }) {
+        effect Get.get() -> {
+            let j = cell 0;
+            while (true) {
+                j <- @j + 1;
+                if (@j == 1) break
+            };
+            resume(@j)
+        },
+    };
+
+    // 5. Block-local `defer` finishing BEFORE `resume(v)` inside effect arm
+    let tr = vecNew();
+    let rDef = match ({
+        let x = Get.get();
+        vecPush(tr, "after");
+        x
+    }) {
+        effect Get.get() -> {
+            {
+                defer { vecPush(tr, "local-defer") };
+                vecPush(tr, "work")
+            };
+            resume(42)
+        },
+    };
+
+    printLn(
+        intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r2b) + ":" + intToStr(r3)
+        + ":" + intToStr(@tot) + "," + intToStr(@i)
+        + ":" + intToStr(innerScrut)
+        + ":" + strJoin(vecToList(tr), ",") + ":" + intToStr(rDef)
+    )
+}
+EOF
+
+EXPECTED_T09="31:31:31:27:6,3:3:work,local-defer,after:42"
+assert_eq "t09_adv_eval" "$EXPECTED_T09" "$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/t09_r1_adversarial.sdr")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/t09_o2$EXE_EXT" "$TMP_DIR/t09_r1_adversarial.sdr"
+assert_eq "t09_adv_native_O2" "$EXPECTED_T09" "$("$TMP_DIR/t09_o2$EXE_EXT")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev -o "$TMP_DIR/t09_dev$EXE_EXT" "$TMP_DIR/t09_r1_adversarial.sdr"
+assert_eq "t09_adv_native_dev" "$EXPECTED_T09" "$("$TMP_DIR/t09_dev$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 -o "$TMP_DIR/t09.mjs" "$TMP_DIR/t09_r1_adversarial.sdr"
+    assert_eq "t09_adv_js" "$EXPECTED_T09" "$(node "$TMP_DIR/t09.mjs")"
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 -o "$TMP_DIR/t09_wgc.wasm" "$TMP_DIR/t09_r1_adversarial.sdr"
+    assert_eq "t09_adv_wasmgc" "$EXPECTED_T09" "$(run_wgc "$TMP_DIR/t09_wgc.wasm" "$TMP_DIR/t09_wgc.mjs")"
+fi
 
 echo "PASS [effects_pr1b]: all $PASS algebraic effects PR 1b checks passed!"

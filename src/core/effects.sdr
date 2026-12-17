@@ -37,7 +37,7 @@ use ast.{
     ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer,
     ExMatch, ExHandle, ExField, ExTry, ExContract, ExLoopContract,
-    anyChild
+    anyChild, eachChild
 }
 use infer.{
     VariantInfo, AdtInfo, EffectInfo, EffectOpInfo,
@@ -53,6 +53,7 @@ use core.ir.{
     typeHeadName, extractTypeArgs,
     unrollEffRowCore, canonicalizeEffRowCore
 }
+use core.mono.typeNodeSizeBounded
 
 // ============================================================================
 // Part 1: Layer 1 Tail-Resume Verification & Stripping (AST)
@@ -94,6 +95,32 @@ def formMentionsFreeResume(f: Form): Bool = match f.node {
     _ -> anyChild(f, formMentionsFreeResume),
 }
 
+pub def findEscapingLoopCtrl(f: Form): Option (Span, String) = match f.node {
+    ExBreak -> Some((f.pos, "break")),
+    ExContinue -> Some((f.pos, "continue")),
+    ExWhile(_, _) -> None,
+    ExAbs(_, _, _, _) -> None,
+    ExFor(_, iter, _, stopOpt) -> match findEscapingLoopCtrl(iter) {
+        Some(hit) -> Some(hit),
+        None -> match stopOpt {
+            Some(s) -> findEscapingLoopCtrl(s),
+            None -> None,
+        },
+    },
+    _ -> {
+        let found: Cell (Option (Span, String)) = cell None;
+        eachChild(f, ch ->
+            if (match @found { None -> true, Some(_) -> false }) {
+                match findEscapingLoopCtrl(ch) {
+                    Some(hit) -> found <- Some(hit),
+                    None -> (),
+                }
+            }
+        );
+        @found
+    },
+}
+
 data StripRes {
     SrOk(Form),
     SrAbort(Span),
@@ -103,12 +130,12 @@ data StripRes {
 def layer3ResumeMsg(): String =
     "non-tail, conditional, or first-class 'resume' in effect handler (Layer 3) is not yet supported (scheduled for PR 3)"
 
-def stripTailResumeBlock(es: List Form, opRetTy: Type, blkPos: Span): StripRes = match es {
+def stripTailResumeBlock(es: List Form, opRetTy: Type, blkPos: Span, panicShadowed: Bool): StripRes = match es {
     Nil -> SrAbort(blkPos),
-    Cons(last, Nil) -> stripTailResumeRec(last, opRetTy),
+    Cons(last, Nil) -> stripTailResumeRec(last, opRetTy, panicShadowed),
     Cons(hd, tl) ->
         if (formMentionsFreeResume(hd)) SrLayer3(hd.pos, layer3ResumeMsg())
-        else match stripTailResumeBlock(tl, opRetTy, blkPos) {
+        else match stripTailResumeBlock(tl, opRetTy, blkPos, panicShadowed) {
             SrOk(lastStripped) -> match lastStripped.node {
                 ExBlock(restEs) -> SrOk(Form { pos: blkPos, ty: ScmMono(opRetTy), annot: None, node: ExBlock(Cons(hd, restEs)) }),
                 _ -> SrOk(Form { pos: blkPos, ty: ScmMono(opRetTy), annot: None, node: ExBlock([hd, lastStripped]) }),
@@ -123,7 +150,7 @@ data StripArmsRes {
     SarLayer3(Span, String),
 }
 
-def stripTailResumeMatchArms(arms: List MatchArm, opRetTy: Type, fallbackPos: Span): StripArmsRes = {
+def stripTailResumeMatchArms(arms: List MatchArm, opRetTy: Type, fallbackPos: Span, panicShadowed: Bool): StripArmsRes = {
     let newArmsRev: Cell (List MatchArm) = cell Nil;
     let sawOk = cell false;
     let sawAbort: Cell (Option Span) = cell None;
@@ -134,7 +161,8 @@ def stripTailResumeMatchArms(arms: List MatchArm, opRetTy: Type, fallbackPos: Sp
         } else if (match a.guard { Some(g) -> formMentionsFreeResume(g), None -> false }) {
             sawL3 <- Some((a.body.pos, layer3ResumeMsg()))
         } else {
-            match stripTailResumeRec(a.body, opRetTy) {
+            let armPanicSh = panicShadowed || patBindsName(a.pat, "panic");
+            match stripTailResumeRec(a.body, opRetTy, armPanicSh) {
                 SrOk(b2) -> {
                     sawOk <- true;
                     newArmsRev <- Cons(MatchArm { pat: a.pat, guard: a.guard, body: b2 }, @newArmsRev)
@@ -157,7 +185,7 @@ def stripTailResumeMatchArms(arms: List MatchArm, opRetTy: Type, fallbackPos: Sp
     }
 }
 
-def stripTailResumeRec(f: Form, opRetTy: Type): StripRes = match f.node {
+def stripTailResumeRec(f: Form, opRetTy: Type, panicShadowed: Bool): StripRes = match f.node {
     ExApply(callee, args) -> match callee.node {
         ExVar(nm) if (nm == "resume") -> match args {
             Cons(arg0, Nil) ->
@@ -165,24 +193,24 @@ def stripTailResumeRec(f: Form, opRetTy: Type): StripRes = match f.node {
                 else SrOk(arg0),
             _ -> SrLayer3(f.pos, layer3ResumeMsg()),
         },
-        ExVar(nm) if (nm == "panic" || nm == "$builtin.panic") ->
+        ExVar(nm) if (nm == "$builtin.panic" || (nm == "panic" && !panicShadowed)) ->
             if (any(args, formMentionsFreeResume)) SrLayer3(f.pos, layer3ResumeMsg())
             else SrOk(Form { pos: f.pos, ty: ScmMono(opRetTy), annot: None, node: f.node }),
         _ ->
             if (formMentionsFreeResume(f)) SrLayer3(f.pos, layer3ResumeMsg())
             else SrAbort(f.pos),
     },
-    ExBlock(es) -> stripTailResumeBlock(es, opRetTy, f.pos),
+    ExBlock(es) -> stripTailResumeBlock(es, opRetTy, f.pos, panicShadowed),
     ExLet(vd, val, body) ->
         if (formMentionsFreeResume(val)) SrLayer3(val.pos, layer3ResumeMsg())
         else if (vd.vname == "resume") SrAbort(f.pos)
-        else match stripTailResumeRec(body, opRetTy) {
+        else match stripTailResumeRec(body, opRetTy, panicShadowed || vd.vname == "panic") {
             SrOk(b2) -> SrOk(Form { pos: f.pos, ty: ScmMono(opRetTy), annot: None, node: ExLet(vd, val, b2) }),
             other -> other,
         },
     ExIf(cond, thenB, elseB) ->
         if (formMentionsFreeResume(cond)) SrLayer3(cond.pos, layer3ResumeMsg())
-        else match (stripTailResumeRec(thenB, opRetTy), stripTailResumeRec(elseB, opRetTy)) {
+        else match (stripTailResumeRec(thenB, opRetTy, panicShadowed), stripTailResumeRec(elseB, opRetTy, panicShadowed)) {
             (SrOk(t2), SrOk(e2)) ->
                 SrOk(Form { pos: f.pos, ty: ScmMono(opRetTy), annot: None, node: ExIf(cond, t2, e2) }),
             (SrLayer3(sp, msg), _) -> SrLayer3(sp, msg),
@@ -191,15 +219,15 @@ def stripTailResumeRec(f: Form, opRetTy: Type): StripRes = match f.node {
             (SrOk(_), SrAbort(sp)) -> SrLayer3(sp, layer3ResumeMsg()),
             (SrAbort(sp), SrOk(_)) -> SrLayer3(sp, layer3ResumeMsg()),
         },
+    // `defer cleanup; ...; resume(v)` runs `cleanup` AFTER the resumed continuation returns,
+    // so `resume(v)` is NOT in tail position under deep handler semantics (Layer 3).
     ExDefer(cleanup, body) ->
-        if (formMentionsFreeResume(cleanup)) SrLayer3(cleanup.pos, layer3ResumeMsg())
-        else match stripTailResumeRec(body, opRetTy) {
-            SrOk(b2) -> SrOk(Form { pos: f.pos, ty: ScmMono(opRetTy), annot: None, node: ExDefer(cleanup, b2) }),
-            other -> other,
-        },
+        if (formMentionsFreeResume(cleanup) || formMentionsFreeResume(body))
+            SrLayer3(f.pos, "'defer' spanning 'resume(...)' in an effect handler arm (Layer 3) is not yet supported (scheduled for PR 3)")
+        else SrAbort(f.pos),
     ExMatch(scrut, arms) ->
         if (formMentionsFreeResume(scrut)) SrLayer3(scrut.pos, layer3ResumeMsg())
-        else match stripTailResumeMatchArms(arms, opRetTy, f.pos) {
+        else match stripTailResumeMatchArms(arms, opRetTy, f.pos, panicShadowed) {
             SarOk(narms) -> SrOk(Form { pos: f.pos, ty: ScmMono(opRetTy), annot: None, node: ExMatch(scrut, narms) }),
             SarAbort(sp) -> SrAbort(sp),
             SarLayer3(sp, msg) -> SrLayer3(sp, msg),
@@ -208,7 +236,7 @@ def stripTailResumeRec(f: Form, opRetTy: Type): StripRes = match f.node {
         if (formMentionsFreeResume(scrut)) SrLayer3(scrut.pos, layer3ResumeMsg())
         else match valArms {
             Nil -> SrAbort(f.pos),
-            _ -> match stripTailResumeMatchArms(valArms, opRetTy, f.pos) {
+            _ -> match stripTailResumeMatchArms(valArms, opRetTy, f.pos, panicShadowed) {
                 SarOk(narms) -> SrOk(Form { pos: f.pos, ty: ScmMono(opRetTy), annot: f.annot, node: ExHandle(scrut, narms, effArms) }),
                 SarAbort(sp) -> SrAbort(sp),
                 SarLayer3(sp, msg) -> SrLayer3(sp, msg),
@@ -219,7 +247,7 @@ def stripTailResumeRec(f: Form, opRetTy: Type): StripRes = match f.node {
         else SrAbort(f.pos),
 }
 
-pub def stripTailResumeForm(ea: EffectArm, opRetTy: Type): Result Form String =
+pub def stripTailResumeForm(ea: EffectArm, opRetTy: Type, panicShadowed: Bool): Result Form String =
     match ea.eaContVar {
         Some(_) -> Err(formatSpanDiag(
             "unsupported",
@@ -227,17 +255,37 @@ pub def stripTailResumeForm(ea: EffectArm, opRetTy: Type): Result Form String =
             "effect handler arm with explicit continuation ', k' (Layer 3) is not yet supported (scheduled for PR 3)"
         )),
         None ->
-            if (match ea.eaGuard { Some(g) -> formMentionsFreeResume(g), None -> false }) {
-                Err(formatSpanDiag("unsupported", ea.eaPos, "using 'resume' in an effect arm guard (Layer 3) is not yet supported (scheduled for PR 3)"))
-            } else match stripTailResumeRec(ea.eaBody, opRetTy) {
-                SrOk(f2) -> Ok(f2),
-                SrAbort(sp) -> Err(formatSpanDiagHint(
+            match (match ea.eaGuard { Some(g) -> findEscapingLoopCtrl(g), None -> None }) {
+                Some((sp, kw)) -> Err(formatSpanDiagHint(
                     "unsupported",
                     sp,
-                    "abortive effect handler arm without tail 'resume(...)' (Layer 2) is not yet supported (scheduled for PR 2)",
-                    "for Layer 1 tail-resumptive handlers, end every branch with `resume(value)`"
+                    "'" + kw + "' crossing an effect handler arm boundary (Layer 2) is not yet supported (scheduled for PR 2)",
+                    "move '" + kw + "' into a value arm or outside the 'match ... effect' expression"
                 )),
-                SrLayer3(sp, msg) -> Err(formatSpanDiag("unsupported", sp, msg)),
+                None -> match findEscapingLoopCtrl(ea.eaBody) {
+                    Some((sp, kw)) -> Err(formatSpanDiagHint(
+                        "unsupported",
+                        sp,
+                        "'" + kw + "' crossing an effect handler arm boundary (Layer 2) is not yet supported (scheduled for PR 2)",
+                        "move '" + kw + "' into a value arm or outside the 'match ... effect' expression"
+                    )),
+                    None ->
+                        if (match ea.eaGuard { Some(g) -> formMentionsFreeResume(g), None -> false }) {
+                            Err(formatSpanDiag("unsupported", ea.eaPos, "using 'resume' in an effect arm guard (Layer 3) is not yet supported (scheduled for PR 3)"))
+                        } else {
+                            let armPanicSh = panicShadowed || any(ea.eaArgPats, p -> patBindsName(p, "panic"));
+                            match stripTailResumeRec(ea.eaBody, opRetTy, armPanicSh) {
+                                SrOk(f2) -> Ok(f2),
+                                SrAbort(sp) -> Err(formatSpanDiagHint(
+                                    "unsupported",
+                                    sp,
+                                    "abortive effect handler arm without tail 'resume(...)' (Layer 2) is not yet supported (scheduled for PR 2)",
+                                    "for Layer 1 tail-resumptive handlers, end every branch with `resume(value)`"
+                                )),
+                                SrLayer3(sp, msg) -> Err(formatSpanDiag("unsupported", sp, msg)),
+                            }
+                        },
+                },
             },
     }
 
@@ -388,8 +436,25 @@ def buildWildcardPatWithVarEff(len: Int, targetIdx: Int, varName: String, curIdx
         Cons(p, buildWildcardPatWithVarEff(len, targetIdx, varName, curIdx + 1))
     }
 
-def lookupEvVar(evEnv: List (String, String), effId: String): String =
-    unwrapOr(assocLookup(evEnv, effId), "$ev$missing$" + effId)
+def effHasErr(ep: EffPassCtx): Bool = match @ep.epCtx.kErr {
+    Some(_) -> true,
+    None -> false,
+}
+
+def setEffErr(ep: EffPassCtx, sp: Span, kind: String, msg: String): Void =
+    match @ep.epCtx.kErr {
+        None -> ep.epCtx.kErr <- Some(formatSpanDiag(kind, sp, msg)),
+        Some(_) -> (),
+    }
+
+def lookupEvVar(ep: EffPassCtx, sp: Span, evEnv: List (String, String), effId: String): String =
+    match assocLookup(evEnv, effId) {
+        Some(vn) -> vn,
+        None -> {
+            setEffErr(ep, sp, "internal", "missing evidence binding for effect '" + effId + "' in function '" + @ep.epCurrentFn + "'");
+            ""
+        },
+    }
 
 def registerSynthFn(ep: EffPassCtx, fd: FunDef, isLifted: Bool): Void = {
     mapInsert(ep.epNewFns, fd.fnName, fd);
@@ -397,8 +462,15 @@ def registerSynthFn(ep: EffPassCtx, fd: FunDef, isLifted: Bool): Void = {
     if (isLifted) mapInsert(ep.epCtx.kLiftedFnSet, fd.fnName, true)
 }
 
+def effCoerceMaxDepth(): Int = 32
+def effCoerceMaxFns(): Int = 512
+def effCoerceMaxTypeNodes(): Int = 512
+
 def coerceErasedTerm(ep: EffPassCtx, tm: TaggedTerm, srcTy: Type, dstTy: Type): TaggedTerm =
-    if (!needsEffCoercion(srcTy, dstTy)) tm
+    coerceErasedTermRec(ep, tm, srcTy, dstTy, 0)
+
+def coerceErasedTermRec(ep: EffPassCtx, tm: TaggedTerm, srcTy: Type, dstTy: Type, depth: Int): TaggedTerm =
+    if (effHasErr(ep) || !needsEffCoercion(srcTy, dstTy)) tm
     else {
         let sp = tm.tspan;
         let erasedDst = eraseEffType(ep, dstTy);
@@ -420,7 +492,7 @@ def coerceErasedTerm(ep: EffPassCtx, tm: TaggedTerm, srcTy: Type, dstTy: Type): 
                     let ep2 = eraseEffType(ep, p2);
                     pDeclsRev <- Cons(VarDecl { vname: pnm, vscm: ScmMono(ep2) }, @pDeclsRev);
                     let rawArg = TaggedTerm { tspan: sp, tscm: ScmMono(ep2), tnode: TmVar(pnm) };
-                    callArgsRev <- Cons(coerceErasedTerm(ep, rawArg, p2, p1), @callArgsRev)
+                    callArgsRev <- Cons(coerceErasedTermRec(ep, rawArg, p2, p1, depth + 1), @callArgsRev)
                 });
                 let evs2 = effRowEvRecTypes(ep, e2);
                 let evEnv2Rev: Cell (List (String, String)) = cell Nil;
@@ -435,7 +507,7 @@ def coerceErasedTerm(ep: EffPassCtx, tm: TaggedTerm, srcTy: Type, dstTy: Type): 
                 let evs1 = effRowEvRecTypes(ep, e1);
                 let evCallArgs = listMap(evs1, entry -> {
                     let (eid, _, ety) = entry;
-                    TaggedTerm { tspan: sp, tscm: ScmMono(ety), tnode: TmVar(lookupEvVar(evEnv2, eid)) }
+                    TaggedTerm { tspan: sp, tscm: ScmMono(ety), tnode: TmVar(lookupEvVar(ep, sp, evEnv2, eid)) }
                 });
                 let fnRef = TaggedTerm { tspan: sp, tscm: ScmMono(erasedSrc), tnode: TmVar(fnVarName) };
                 let rawCall = TaggedTerm {
@@ -443,7 +515,7 @@ def coerceErasedTerm(ep: EffPassCtx, tm: TaggedTerm, srcTy: Type, dstTy: Type): 
                     tscm: ScmMono(eraseEffType(ep, r1)),
                     tnode: TmApplyCls(fnRef, listAppend(listRev(@callArgsRev), evCallArgs)),
                 };
-                let coercedBody = coerceErasedTerm(ep, rawCall, r1, r2);
+                let coercedBody = coerceErasedTermRec(ep, rawCall, r1, r2, depth + 1);
                 let allParams = listAppend(listRev(@pDeclsRev), listRev(@evDeclsRev));
                 let fvDecl = VarDecl { vname: fnVarName, vscm: ScmMono(erasedSrc) };
                 registerSynthFn(ep, FunDef {
@@ -482,7 +554,7 @@ def coerceErasedTerm(ep: EffPassCtx, tm: TaggedTerm, srcTy: Type, dstTy: Type): 
                     let en = "$eff$te$" + intToStr(epNextId(ep)) + "_" + intToStr(i);
                     patsRev <- Cons(PatVar(en, sp), @patsRev);
                     let eVar = TaggedTerm { tspan: sp, tscm: ScmMono(eraseEffType(ep, t1)), tnode: TmVar(en) };
-                    elemsRev <- Cons(coerceErasedTerm(ep, eVar, t1, t2), @elemsRev)
+                    elemsRev <- Cons(coerceErasedTermRec(ep, eVar, t1, t2, depth + 1), @elemsRev)
                 });
                 let arm = CoreArm {
                     caPat: PatTuple(listRev(@patsRev)),
@@ -497,64 +569,77 @@ def coerceErasedTerm(ep: EffPassCtx, tm: TaggedTerm, srcTy: Type, dstTy: Type): 
                         let ckey = mangleType(srcTy) + "=>" + mangleType(dstTy);
                         let erasedSrc = eraseEffType(ep, srcTy);
                         let coerceFnTy = TyArr(TyVoid, TyVoid, [erasedSrc], erasedDst);
-                        let fnName = match mapGet(ep.epCoerceFns, ckey) {
-                            Some(existing) -> existing,
-                            None -> {
-                                let nm = "$eff$coerce$" + intToStr(epNextId(ep));
-                                mapInsert(ep.epCoerceFns, ckey, nm);
-                                let sub1 = buildPairMap(ainfo.typeParams, extractTypeArgs(srcTy));
-                                let sub2 = buildPairMap(ainfo.typeParams, extractTypeArgs(dstTy));
-                                let dstTargsErased = eraseEffTypeList(ep, extractTypeArgs(dstTy));
-                                let xParam = VarDecl { vname: "$x", vscm: ScmMono(erasedSrc) };
-                                let savedCur = @ep.epCurrentFn;
-                                ep.epCurrentFn <- nm;
-                                let arms = listMap(ainfo.variants, (vi: VariantInfo) -> {
-                                    let patsRev: Cell (List Pattern) = cell Nil;
-                                    let fieldsRev: Cell (List TaggedTerm) = cell Nil;
-                                    let dstFtysRev: Cell (List Type) = cell Nil;
-                                    let fi = cell 0;
-                                    forEach(vi.fieldTypes, ft -> {
-                                        let i = @fi;
-                                        fi <- i + 1;
-                                        let ft1 = applyExplicitSubst(ft, sub1);
-                                        let ft2 = applyExplicitSubst(ft, sub2);
-                                        let fnm = "$eff$af" + intToStr(i);
-                                        patsRev <- Cons(PatVar(fnm, sp), @patsRev);
-                                        let fv = TaggedTerm { tspan: sp, tscm: ScmMono(eraseEffType(ep, ft1)), tnode: TmVar(fnm) };
-                                        fieldsRev <- Cons(coerceErasedTerm(ep, fv, ft1, ft2), @fieldsRev);
-                                        dstFtysRev <- Cons(eraseEffType(ep, ft2), @dstFtysRev)
-                                    });
-                                    CoreArm {
-                                        caPat: PatCtor(vi.vname, listRev(@patsRev)),
-                                        caGuard: None,
-                                        caBody: TaggedTerm {
-                                            tspan: sp,
-                                            tscm: ScmMono(erasedDst),
-                                            tnode: TmMakeData(an1, vi.tag, listRev(@fieldsRev), listRev(@dstFtysRev), dstTargsErased),
-                                        },
-                                    }
-                                });
-                                ep.epCurrentFn <- savedCur;
-                                let bodyTm = TaggedTerm {
-                                    tspan: sp,
-                                    tscm: ScmMono(erasedDst),
-                                    tnode: TmMatch(TaggedTerm { tspan: sp, tscm: ScmMono(erasedSrc), tnode: TmVar("$x") }, arms),
-                                };
-                                registerSynthFn(ep, FunDef {
-                                    fnName: nm,
-                                    fnSpan: sp,
-                                    fnScm: ScmMono(coerceFnTy),
-                                    fnParams: [xParam],
-                                    fnFvs: Nil,
-                                    fnBody: bodyTm,
-                                }, false);
-                                nm
+                        match mapGet(ep.epCoerceFns, ckey) {
+                            Some(existing) -> TaggedTerm {
+                                tspan: sp,
+                                tscm: ScmMono(erasedDst),
+                                tnode: TmApplyDir(VarDecl { vname: existing, vscm: ScmMono(coerceFnTy) }, [tm]),
                             },
-                        };
-                        TaggedTerm {
-                            tspan: sp,
-                            tscm: ScmMono(erasedDst),
-                            tnode: TmApplyDir(VarDecl { vname: fnName, vscm: ScmMono(coerceFnTy) }, [tm]),
+                            None ->
+                                // Enforce unified specialization budget BEFORE expanding recursive ADT coercions
+                                // (prevents non-regular ADTs like `data Nest a { Step(Nest (List a)) }` from diverging).
+                                if (depth >= effCoerceMaxDepth()
+                                    || mapLen(ep.epCoerceFns) >= effCoerceMaxFns()
+                                    || typeNodeSizeBounded(srcTy, effCoerceMaxTypeNodes()) >= effCoerceMaxTypeNodes()
+                                    || typeNodeSizeBounded(dstTy, effCoerceMaxTypeNodes()) >= effCoerceMaxTypeNodes()) {
+                                    setEffErr(ep, sp, "monomorphize",
+                                        "subeffect coercion for recursive type '" + an1 + "' exceeded specialization budget (possible non-regular recursive ADT)");
+                                    tm
+                                } else {
+                                    let nm = "$eff$coerce$" + intToStr(epNextId(ep));
+                                    mapInsert(ep.epCoerceFns, ckey, nm);
+                                    let sub1 = buildPairMap(ainfo.typeParams, extractTypeArgs(srcTy));
+                                    let sub2 = buildPairMap(ainfo.typeParams, extractTypeArgs(dstTy));
+                                    let dstTargsErased = eraseEffTypeList(ep, extractTypeArgs(dstTy));
+                                    let xParam = VarDecl { vname: "$x", vscm: ScmMono(erasedSrc) };
+                                    let savedCur = @ep.epCurrentFn;
+                                    ep.epCurrentFn <- nm;
+                                    let arms = listMap(ainfo.variants, (vi: VariantInfo) -> {
+                                        let patsRev: Cell (List Pattern) = cell Nil;
+                                        let fieldsRev: Cell (List TaggedTerm) = cell Nil;
+                                        let dstFtysRev: Cell (List Type) = cell Nil;
+                                        let fi = cell 0;
+                                        forEach(vi.fieldTypes, ft -> {
+                                            let i = @fi;
+                                            fi <- i + 1;
+                                            let ft1 = applyExplicitSubst(ft, sub1);
+                                            let ft2 = applyExplicitSubst(ft, sub2);
+                                            let fnm = "$eff$af" + intToStr(i);
+                                            patsRev <- Cons(PatVar(fnm, sp), @patsRev);
+                                            let fv = TaggedTerm { tspan: sp, tscm: ScmMono(eraseEffType(ep, ft1)), tnode: TmVar(fnm) };
+                                            fieldsRev <- Cons(coerceErasedTermRec(ep, fv, ft1, ft2, depth + 1), @fieldsRev);
+                                            dstFtysRev <- Cons(eraseEffType(ep, ft2), @dstFtysRev)
+                                        });
+                                        CoreArm {
+                                            caPat: PatCtor(vi.vname, listRev(@patsRev)),
+                                            caGuard: None,
+                                            caBody: TaggedTerm {
+                                                tspan: sp,
+                                                tscm: ScmMono(erasedDst),
+                                                tnode: TmMakeData(an1, vi.tag, listRev(@fieldsRev), listRev(@dstFtysRev), dstTargsErased),
+                                            },
+                                        }
+                                    });
+                                    ep.epCurrentFn <- savedCur;
+                                    let bodyTm = TaggedTerm {
+                                        tspan: sp,
+                                        tscm: ScmMono(erasedDst),
+                                        tnode: TmMatch(TaggedTerm { tspan: sp, tscm: ScmMono(erasedSrc), tnode: TmVar("$x") }, arms),
+                                    };
+                                    registerSynthFn(ep, FunDef {
+                                        fnName: nm,
+                                        fnSpan: sp,
+                                        fnScm: ScmMono(coerceFnTy),
+                                        fnParams: [xParam],
+                                        fnFvs: Nil,
+                                        fnBody: bodyTm,
+                                    }, false);
+                                    TaggedTerm {
+                                        tspan: sp,
+                                        tscm: ScmMono(erasedDst),
+                                        tnode: TmApplyDir(VarDecl { vname: nm, vscm: ScmMono(coerceFnTy) }, [tm]),
+                                    }
+                                },
                         }
                     },
                     None -> tm,
@@ -588,7 +673,7 @@ def bindHandlerOpOuterEvs(
         let evArgsRev: Cell (List TaggedTerm) = cell Nil;
         forEach(evSpecs, entry -> {
             let (eid, _, ety) = entry;
-            let evNm = lookupEvVar(evEnv, eid);
+            let evNm = lookupEvVar(ep, sp, evEnv, eid);
             if (!mapContains(seenFv, evNm)) {
                 mapInsert(seenFv, evNm, true);
                 fvDeclsRev <- Cons(VarDecl { vname: evNm, vscm: ScmMono(ety) }, @fvDeclsRev);
@@ -771,7 +856,7 @@ def transformTermEff(
             let nArgs = transformArgListWithExpected(ep, args, paramTys, evEnv);
             let evArgs = listMap(effRowEvRecTypes(ep, calleeEff), entry -> {
                 let (eid, _, ety) = entry;
-                TaggedTerm { tspan: sp, tscm: ScmMono(ety), tnode: TmVar(lookupEvVar(evEnv, eid)) }
+                TaggedTerm { tspan: sp, tscm: ScmMono(ety), tnode: TmVar(lookupEvVar(ep, sp, evEnv, eid)) }
             });
             TaggedTerm {
                 tspan: sp,
@@ -816,7 +901,7 @@ def transformTermEff(
                         let scrutLowered = transformTermEff(ep, scrutThunk, evEnv, None);
                         let scrutEvArgs = listMap(effRowEvRecTypes(ep, innerEff), entry -> {
                             let (eid, _, ety) = entry;
-                            TaggedTerm { tspan: sp, tscm: ScmMono(ety), tnode: TmVar(lookupEvVar(@innerEvEnv, eid)) }
+                            TaggedTerm { tspan: sp, tscm: ScmMono(ety), tnode: TmVar(lookupEvVar(ep, sp, @innerEvEnv, eid)) }
                         });
                         let callScrut = TaggedTerm {
                             tspan: sp,
@@ -840,7 +925,7 @@ def transformTermEff(
                     let nArgs = transformArgListWithExpected(ep, args, paramTys, evEnv);
                     let opFnTy = listNthTypeOrVoid(pureOpTys, opIdx);
                     let opVar = "$eff$op$" + intToStr(epNextId(ep));
-                    let evVar = lookupEvVar(evEnv, effId);
+                    let evVar = lookupEvVar(ep, sp, evEnv, effId);
                     let pat = PatCtor(adtName, buildWildcardPatWithVarEff(totalOps, opIdx, opVar, 0));
                     let callOp = TaggedTerm {
                         tspan: sp,
@@ -871,7 +956,7 @@ def transformTermEff(
                     let nArgs = transformArgListWithExpected(ep, args, paramTys, evEnv);
                     let evArgs = listMap(effRowEvRecTypes(ep, calleeEff), entry -> {
                         let (eid, _, ety) = entry;
-                        TaggedTerm { tspan: sp, tscm: ScmMono(ety), tnode: TmVar(lookupEvVar(evEnv, eid)) }
+                        TaggedTerm { tspan: sp, tscm: ScmMono(ety), tnode: TmVar(lookupEvVar(ep, sp, evEnv, eid)) }
                     });
                     let nVd = VarDecl { vname: vd.vname, vscm: ScmMono(eraseEffType(ep, calleeRawTy)) };
                     TaggedTerm {
