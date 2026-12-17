@@ -72,7 +72,7 @@ assert_eq() {
     _lt_name="$1"
     _lt_expected="$2"
     _lt_actual="$3"
-    if [ "${IS_WIN:-0}" = "1" ]; then
+    if [ "${IS_WIN:-0}" = "1" ] || [ "${SIDRA_TEST_STRIP_CRLF:-0}" = "1" ]; then
         _lt_expected="$(_lt_strip_crlf "$_lt_expected")"
         _lt_actual="$(_lt_strip_crlf "$_lt_actual")"
     fi

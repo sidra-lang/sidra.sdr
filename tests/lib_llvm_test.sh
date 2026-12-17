@@ -3,6 +3,7 @@
 # Callers may set `SIDRA_TEST_PREFIX` before sourcing this file (defaults to `sidra_llvm_tests`).
 
 SIDRA_TEST_PREFIX="${SIDRA_TEST_PREFIX:-sidra_llvm_tests}"
+SIDRA_TEST_STRIP_CRLF="${SIDRA_TEST_STRIP_CRLF:-1}"
 . "$(dirname "$0")/lib_test.sh"
 
 OPT_BIN=""
