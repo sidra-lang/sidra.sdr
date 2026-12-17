@@ -397,11 +397,7 @@ def bad(): Int =
     }
 EOF
 
-SIDRA_ABS="$SIDRA_BIN"
-case "$SIDRA_ABS" in
-    /*) ;;
-    *) SIDRA_ABS="$(pwd)/$SIDRA_BIN" ;;
-esac
+SIDRA_ABS="$ABS_SIDRA_BIN"
 set +e
 sh_out="$(cd "$TMP_DIR/shadow_pkg" && "$SIDRA_ABS" check --no-cache 2>&1)"
 sh_rc=$?
