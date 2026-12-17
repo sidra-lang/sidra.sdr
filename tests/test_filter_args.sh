@@ -530,4 +530,88 @@ EOF
     done
 fi
 
+# ---------------------------------------------------------------------------
+# 8. R3 P1: Declared-but-missing manifest target must not silently fall back
+#    to lower-priority `tests/` shorthand (both SIDRA_JOBS=1 and 4)
+# ---------------------------------------------------------------------------
+R3_MISS="$TMP_DIR/r3_missing_priority"
+mkdir -p "$R3_MISS/tests/tests"
+cat > "$R3_MISS/sidra.toml" << 'EOF'
+name = "r3_missing_priority"
+version = "0.1.0"
+tests = ["tests/alpha.sdr", "tests/tests/alpha.sdr"]
+EOF
+cat > "$R3_MISS/tests/tests/alpha.sdr" << 'EOF'
+def main(): Void = printLn("RUN:NESTED")
+EOF
+
+for jobs in 1 4; do
+    # Missing high-priority target alone, omitted .sdr, anchored, and combined with existing target
+    for label in "direct" "stem" "anchored" "multi"; do
+        set +e
+        case "$label" in
+            direct)   R3_OUT="$(cd "$R3_MISS" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/alpha.sdr 2>&1)" ;;
+            stem)     R3_OUT="$(cd "$R3_MISS" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/alpha 2>&1)" ;;
+            anchored) R3_OUT="$(cd "$R3_MISS" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" ./tests/alpha.sdr 2>&1)" ;;
+            multi)    R3_OUT="$(cd "$R3_MISS" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/alpha.sdr tests/tests/alpha.sdr 2>&1)" ;;
+        esac
+        R3_RC=$?
+        set -e
+        if [ "$R3_RC" -eq 0 ]; then
+            echo "FAIL [r3_missing_${label}_j${jobs}]: expected non-zero exit for missing tests/alpha.sdr, got rc=0 out=$R3_OUT" >&2
+            exit 1
+        fi
+        case "$R3_OUT" in
+            *"alpha.sdr"*) ;;
+            *)
+                echo "FAIL [r3_missing_${label}_j${jobs}]: expected missing file diagnostic mentioning alpha.sdr, got: $R3_OUT" >&2
+                exit 1
+                ;;
+        esac
+        case "$R3_OUT" in
+            *"RUN:NESTED"*)
+                echo "FAIL [r3_missing_${label}_j${jobs}]: must not silently run tests/tests/alpha.sdr, got: $R3_OUT" >&2
+                exit 1
+                ;;
+        esac
+        PASS=$((PASS + 1))
+    done
+
+    # Missing high-priority target intersected with non-matching --filter must report zero filter matches
+    set +e
+    R3_OUT="$(cd "$R3_MISS" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/alpha.sdr --filter=tests/tests/ 2>&1)"
+    R3_RC=$?
+    set -e
+    if [ "$R3_RC" -eq 0 ]; then
+        echo "FAIL [r3_missing_filter_j${jobs}]: expected non-zero exit, got rc=0 out=$R3_OUT" >&2
+        exit 1
+    fi
+    case "$R3_OUT" in
+        *"no test targets matched filter"*) ;;
+        *)
+            echo "FAIL [r3_missing_filter_j${jobs}]: expected filter mismatch diagnostic, got: $R3_OUT" >&2
+            exit 1
+            ;;
+    esac
+    PASS=$((PASS + 1))
+
+    # Selecting the existing nested target directly still passes (no global rejection of unselected missing entries)
+    OUT="$(cd "$R3_MISS" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/tests/alpha.sdr)"
+    assert_eq "r3_missing_select_existing_j${jobs}" "RUN:NESTED|" "$(collect_runs "$OUT")"
+done
+
+# Control: when tests/alpha.sdr is NOT declared in sidra.toml, `tests/` shorthand fallback still works
+R3_FALLBACK="$TMP_DIR/r3_shorthand_fallback"
+mkdir -p "$R3_FALLBACK/tests/tests"
+cat > "$R3_FALLBACK/sidra.toml" << 'EOF'
+name = "r3_shorthand_fallback"
+version = "0.1.0"
+tests = ["tests/tests/alpha.sdr"]
+EOF
+cat > "$R3_FALLBACK/tests/tests/alpha.sdr" << 'EOF'
+def main(): Void = printLn("RUN:FALLBACK_NESTED")
+EOF
+OUT="$(cd "$R3_FALLBACK" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/alpha.sdr)"
+assert_eq "r3_undeclared_shorthand_fallback" "RUN:FALLBACK_NESTED|" "$(collect_runs "$OUT")"
+
 echo "PASS [sidra_test_filter_args]: all $PASS test filter/target checks passed"
