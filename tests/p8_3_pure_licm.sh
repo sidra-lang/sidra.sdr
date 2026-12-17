@@ -248,14 +248,14 @@ assert licm_n >= 4, f"Expected licm_hoisted >= 4, got {licm_n} ({stats})"
 assert cse_n >= 5, f"Expected cse_eliminated >= 5, got {cse_n} ({stats})"
 
 def fn_body(name):
-    pat = re.compile(r'^define\b[^\n]*@"?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\)\s*(?:[^{]*)\{(.*?)\n\}', re.M | re.S)
+    pat = re.compile(r'^define\b[^\n]*@"?(?:__sdr_fn_)?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\)\s*(?:[^{]*)\{(.*?)\n\}', re.M | re.S)
     m = pat.search(ll)
     assert m, f"Could not find LLVM function {name}"
     return m.group(1)
 
 licm_ir = fn_body("licmHotLoop")
 # Pure config decode must be hoisted out of the loop body and invoked only once before loop entry
-cfg_calls = re.findall(r'call\b[^\n]*@"?(?:\$root\.)?pureConfigDecode"?', licm_ir)
+cfg_calls = re.findall(r'call\b[^\n]*@"?(?:__sdr_fn_)?(?:\$root\.)?pureConfigDecode"?', licm_ir)
 assert len(cfg_calls) == 1, f"Expected 1 hoisted pureConfigDecode call in licmHotLoop, got {len(cfg_calls)}"
 while_pos = licm_ir.find("while.cond")
 if while_pos < 0:
@@ -575,7 +575,7 @@ import re, sys
 ll = open(sys.argv[1]).read()
 
 def fn_body(name):
-    pat = re.compile(r'^define\b[^\n]*@"?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\)\s*(?:[^{]*)\{(.*?)\n\}', re.M | re.S)
+    pat = re.compile(r'^define\b[^\n]*@"?(?:__sdr_fn_)?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\)\s*(?:[^{]*)\{(.*?)\n\}', re.M | re.S)
     m = pat.search(ll)
     assert m, f"Could not find LLVM function {name}"
     return m.group(1)

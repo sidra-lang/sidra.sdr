@@ -81,7 +81,7 @@ def get_fn(name_substr):
 
 # mkCustomRec must return boxed ptr and allocate ONLY 1 host record (zero standalone Cell gc_alloc calls)
 mk_ir = get_fn("mkCustomRec")
-assert " ptr @mkCustomRec" in mk_ir.splitlines()[0] or "ptr @\"mkCustomRec" in mk_ir.splitlines()[0], mk_ir.splitlines()[0]
+assert " ptr @__sdr_fn_mkCustomRec" in mk_ir.splitlines()[0] or "ptr @\"__sdr_fn_mkCustomRec" in mk_ir.splitlines()[0], mk_ir.splitlines()[0]
 alloc_calls = re.findall(r'call ptr @(?:gc_alloc|__sdr_tlab_alloc)[^\n]*', mk_ir)
 assert len(alloc_calls) == 1, f"expected 1 host alloc in mkCustomRec (no separate Cell allocs), got {len(alloc_calls)}: {alloc_calls}"
 
@@ -107,12 +107,12 @@ for fname in ["readCustomRec", "bumpCustomRec"]:
 
 # vecNew_Int, bytesNew, mapNew_String_Int must be boxed ptr and have no Cell wrapper allocations
 vec_ir = get_fn("std.vec.vecNew_Int")
-assert " ptr @std.vec.vecNew_Int(" in vec_ir.splitlines()[0], vec_ir.splitlines()[0]
+assert " ptr @__sdr_fn_std.vec.vecNew_Int(" in vec_ir.splitlines()[0], vec_ir.splitlines()[0]
 vec_allocs = re.findall(r'call ptr @(?:gc_alloc|__sdr_tlab_alloc)[^\n]*', vec_ir)
 assert len(vec_allocs) <= 2, f"expected <=2 allocs in flattened vecNew_Int (array + host), got {vec_allocs}"
 
 bytes_ir = get_fn("std.bytes.bytesNew")
-assert " ptr @std.bytes.bytesNew(" in bytes_ir.splitlines()[0], bytes_ir.splitlines()[0]
+assert " ptr @__sdr_fn_std.bytes.bytesNew(" in bytes_ir.splitlines()[0], bytes_ir.splitlines()[0]
 bytes_allocs = re.findall(r'call ptr @(?:gc_alloc|__sdr_tlab_alloc)[^\n]*', bytes_ir)
 assert len(bytes_allocs) <= 2, f"expected <=2 allocs in flattened bytesNew (buffer + host), got {bytes_allocs}"
 
@@ -508,7 +508,7 @@ verify_ir "$TMP_DIR/p78_gc_stress.ll"
 import re, sys
 ir = open(sys.argv[1]).read()
 # RegPayload inside RegTree must be conservatively blocked (stays unboxed { ptr, i64 }, not flattened)
-m = re.search(r'^define [^\n]*@"?mkRegPayload"?\([^\n]*$', ir, re.M)
+m = re.search(r'^define [^\n]*@"?__sdr_fn_mkRegPayload"?\([^\n]*$', ir, re.M)
 assert m, "missing mkRegPayload in IR"
 assert "{ ptr, i64 }" in m.group(0), f"expected unflattened RegPayload returning {{ ptr, i64 }}, got: {m.group(0)}"
 print("OK: P7.8 P1 RegPayload transitive region block & arrayNewZeroed IR verified")
@@ -584,7 +584,7 @@ verify_ir "$TMP_DIR/p78_deep_nest.ll"
 "$PYTHON" - "$TMP_DIR/p78_deep_nest.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
-m = re.search(r'^define [^\n]*@"?mkDeepLeafBox"?\([^\n]*$', ir, re.M)
+m = re.search(r'^define [^\n]*@"?__sdr_fn_mkDeepLeafBox"?\([^\n]*$', ir, re.M)
 assert m, "missing mkDeepLeafBox in IR"
 assert "{ ptr, i64 }" in m.group(0), f"expected nominal closure to block DeepLeafBox (>32 depth) as {{ ptr, i64 }}, got: {m.group(0)}"
 print("OK: P7.8 depth > 32 nominal transitive blocking verified")
@@ -640,7 +640,7 @@ verify_ir "$TMP_DIR/p78_polynest.ll"
 "$PYTHON" - "$TMP_DIR/p78_polynest.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
-m = re.search(r'^define [^\n]*@"?mkMutLeafBox"?\([^\n]*$', ir, re.M)
+m = re.search(r'^define [^\n]*@"?__sdr_fn_mkMutLeafBox"?\([^\n]*$', ir, re.M)
 assert m, "missing mkMutLeafBox in IR"
 assert "{ ptr, i64 }" in m.group(0), f"expected ChainA/ChainB pathAdts guard to block MutLeafBox as {{ ptr, i64 }}, got: {m.group(0)}"
 print("OK: P7.8 mutual polymorphic recursion pathAdts/nominal guard verified")
@@ -692,7 +692,7 @@ verify_ir "$TMP_DIR/p78_doubling.ll"
 "$PYTHON" - "$TMP_DIR/p78_doubling.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
-m = re.search(r'^define [^\n]*@"?mkDoubledLeafBox"?\([^\n]*$', ir, re.M)
+m = re.search(r'^define [^\n]*@"?__sdr_fn_mkDoubledLeafBox"?\([^\n]*$', ir, re.M)
 assert m, "missing mkDoubledLeafBox in IR"
 assert "{ ptr, i64 }" in m.group(0), f"expected budget-exhausted nominal fallback to block DoubledLeafBox as {{ ptr, i64 }}, got: {m.group(0)}"
 print("OK: P7.8 acyclic doubling-chain budget & nominal fallback guard verified")

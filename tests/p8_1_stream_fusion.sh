@@ -534,7 +534,7 @@ for k in ["vec_to_list", "map_iter", "list_map", "list_filter", "list_len", "fol
 
 # Check that dead intermediate stdlib calls do not remain in fused showcase functions!
 for fn_name in ["testMapKeysForEach", "testMapKeysPushOut", "testPureMapEffectForEach", "testLenFilter", "testFoldFilterMapEffect", "makeMappedList", "testZeroAllocPipeline"]:
-    fn_m = re.search(rf"define [^\n]*@{re.escape(fn_name)}\b.*?\n\}}", ll_txt, flags=re.S)
+    fn_m = re.search(rf'define [^\n]*@"?__sdr_fn_{re.escape(fn_name)}\b.*?\n\}}', ll_txt, flags=re.S)
     assert fn_m, f"missing {fn_name} in emitted LLVM IR"
     fn_ir = fn_m.group(0)
     assert "vecToList" not in fn_ir, f"{fn_name} still calls vecToList!"
@@ -628,8 +628,8 @@ EOF
 CLASH_SYMS="$("$PYTHON" - "$TMP_DIR/ext_clash/probe.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-m_fus = re.search(r'^define [^\n]*@"(sample\$fus\$[0-9]+)"\(', ir, re.M)
-m_reg = re.search(r'^define [^\n]*@"(\$gs\$region\$[0-9]+\$sample\$fus\$[0-9]+)"\(', ir, re.M)
+m_fus = re.search(r'^define [^\n]*@"(__sdr_fn_sample\$fus\$[0-9]+)"\(', ir, re.M)
+m_reg = re.search(r'^define [^\n]*@"(__sdr_fn_\$gs\$region\$[0-9]+\$sample\$fus\$[0-9]+)"\(', ir, re.M)
 assert m_fus, "expected synthesized sample$fus helper in probed IR"
 assert m_reg, "expected region specialization of sample$fus helper in probed IR"
 print(f"{m_fus.group(1)} {m_reg.group(1)}")
@@ -657,8 +657,8 @@ ir = open(sys.argv[1], encoding="utf-8").read()
 clash_sym = sys.argv[2]
 assert re.search(rf'^declare [^\n]*@"{re.escape(clash_sym)}"\(', ir, re.M), f"missing extern declare for {clash_sym}"
 assert not re.search(rf'^define [^\n]*@"{re.escape(clash_sym)}"\(', ir, re.M), f"synthesized symbol collided with {clash_sym}!"
-assert re.search(r'^define [^\n]*@"sample\$fus\$[0-9]+"\(', ir, re.M), "expected non-colliding sample$fus helper"
-assert re.search(r'^define [^\n]*@"\$gs\$region\$[0-9]+\$sample\$fus\$[0-9]+"\(', ir, re.M), "expected non-colliding region clone"
+assert re.search(r'^define [^\n]*@"__sdr_fn(?:_|\$[0-9]+\$)sample\$fus\$[0-9]+"\(', ir, re.M), "expected non-colliding sample$fus helper"
+assert re.search(r'^define [^\n]*@"__sdr_fn(?:_|\$[0-9]+\$)\$gs\$region\$[0-9]+\$sample\$fus\$[0-9]+"\(', ir, re.M), "expected non-colliding region clone"
 PYEOF
     "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
         -x ir "$TMP_DIR/ext_clash/${CASE_TAG}.ll" -x none "$TMP_DIR/ext_clash/${CASE_TAG}.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS \

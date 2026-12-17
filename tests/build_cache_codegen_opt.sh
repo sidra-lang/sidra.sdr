@@ -261,7 +261,7 @@ ir = "\n".join(open(f, encoding="utf-8").read() for f in files)
 assert re.search(r'^define available_externally hidden fastcc\b', ir, re.M), "expected available_externally hidden fastcc in multi-CGU --release IR"
 
 # (b) Bounded-DAG entry safepoint elision active in multi-CGU (dagAlloc_0 allocates Cell + calls helper_0, bounded DAG -> ZERO gc_safepoint_slow!)
-m_dag = re.search(r'^define hidden fastcc[^\n]*@"?m0\.dagAlloc_0"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
+m_dag = re.search(r'^define hidden fastcc[^\n]*@"?__sdr_fn_m0\.dagAlloc_0"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
 assert m_dag, f"missing m0.dagAlloc_0 in multi-CGU IR; defs={re.findall(r'^define [^\n]*', ir, re.M)[:20]}"
 assert "@gc_safepoint_slow()" not in m_dag.group(1), f"bounded-DAG m0.dagAlloc_0 should elide entry safepoint in multi-CGU:\n{m_dag.group(1)}"
 
@@ -274,9 +274,9 @@ m_tlab_m = re.search(r'^define internal noalias nonnull ptr @__sdr_tlab_alloc_ma
 assert m_tlab_a and "noinline" not in m_tlab_a.group(0), f"non-fiber exe should omit callee noinline on __sdr_tlab_alloc_atomic: {m_tlab_a}"
 assert m_tlab_m and "noinline" not in m_tlab_m.group(0), f"non-fiber exe should omit callee noinline on __sdr_tlab_alloc_masked: {m_tlab_m}"
 
-m_cold = re.search(r'^define [^\n]*@"?(?:\$root\.)?coldAlloc\$cpr\$0"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S) or re.search(r'^define [^\n]*@"?(?:\$root\.)?coldAlloc"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
+m_cold = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?coldAlloc\$cpr\$0"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S) or re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?coldAlloc"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
 assert m_cold and re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s+noinline', m_cold.group(1)), f"expected call-site noinline in coldAlloc:\n{m_cold.group(1) if m_cold else None}"
-m_loop = re.search(r'^define [^\n]*@"?(?:\$root\.)?loopAlloc"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
+m_loop = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?loopAlloc"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
 assert m_loop and re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s*$', m_loop.group(1), re.M), f"expected inlineable TLAB call inside loopAlloc while loop:\n{m_loop.group(1) if m_loop else None}"
 PYEOF
 

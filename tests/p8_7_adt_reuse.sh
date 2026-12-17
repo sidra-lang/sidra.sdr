@@ -276,7 +276,7 @@ assert match_reused >= 4, f"expected match_reused >= 4, got {match_reused}: {sta
 assert cell_reused >= 6, f"expected cell_reused >= 6, got {cell_reused}: {stats}"
 
 # Inspect runCellLoop: must have ONLY 1 gc/tlab alloc (the initial BigState before the loop) and 0 inside loop blocks!
-m_fn = re.search(r'(define [^\n]*@"?runCellLoop[^\n]*\{.*?\n\})', ir, re.S)
+m_fn = re.search(r'(define [^\n]*@"?__sdr_fn_runCellLoop[^\n]*\{.*?\n\})', ir, re.S)
 assert m_fn, "runCellLoop not found in LLVM IR"
 fn_ir = m_fn.group(1)
 allocs = re.findall(r'call ptr @(?:__sdr_tlab_alloc_|gc_alloc)[^\n]*', fn_ir)
@@ -284,7 +284,7 @@ assert len(allocs) == 1, f"expected exactly 1 initial alloc in runCellLoop (0 in
 assert "@llvm.launder.invariant.group" in fn_ir, "expected llvm.launder.invariant.group in runCellLoop"
 
 # Inspect runIntMatchCellLoop: must use switch i64, have ONLY 1 initial alloc, and 4 llvm.launder.invariant.group (1 per arm)
-m_fn_im = re.search(r'(define [^\n]*@"?runIntMatchCellLoop[^\n]*\{.*?\n\})', ir, re.S)
+m_fn_im = re.search(r'(define [^\n]*@"?__sdr_fn_runIntMatchCellLoop[^\n]*\{.*?\n\})', ir, re.S)
 assert m_fn_im, "runIntMatchCellLoop not found in LLVM IR"
 im_ir = m_fn_im.group(1)
 assert "switch i64" in im_ir, f"expected switch i64 in runIntMatchCellLoop:\n{im_ir}"
@@ -294,7 +294,7 @@ im_launders = re.findall(r'call ptr @llvm\.launder\.invariant\.group[^\n]*', im_
 assert len(im_launders) == 4, f"expected 4 llvm.launder.invariant.group calls in runIntMatchCellLoop, got {len(im_launders)}\n{im_ir}"
 
 # Inspect runCellStructUpdateWithPtrs: must emit write barrier on reused BigState with String field
-m_fn2 = re.search(r'(define [^\n]*@"?runCellStructUpdateWithPtrs[^\n]*\{.*?\n\})', ir, re.S)
+m_fn2 = re.search(r'(define [^\n]*@"?__sdr_fn_runCellStructUpdateWithPtrs[^\n]*\{.*?\n\})', ir, re.S)
 assert m_fn2, "runCellStructUpdateWithPtrs not found in LLVM IR"
 fn2_ir = m_fn2.group(1)
 assert "@gc_write_barrier" in fn2_ir, f"expected gc_write_barrier in runCellStructUpdateWithPtrs:\n{fn2_ir}"

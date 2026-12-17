@@ -18,18 +18,20 @@ def run(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.Complet
 
 
 def fn_ir_block(ir_text: str, fn_name: str) -> str:
-    marker = f"@{fn_name}("
-    pos = 0
     start = -1
-    while True:
-        idx = ir_text.find(marker, pos)
-        if idx == -1:
+    for marker in (f"@__sdr_fn_{fn_name}(", f"@\"__sdr_fn_{fn_name}\"(", f"@{fn_name}("):
+        pos = 0
+        while True:
+            idx = ir_text.find(marker, pos)
+            if idx == -1:
+                break
+            line_start = ir_text.rfind("\n", 0, idx) + 1
+            if ir_text[line_start:idx].startswith("define "):
+                start = line_start
+                break
+            pos = idx + 1
+        if start != -1:
             break
-        line_start = ir_text.rfind("\n", 0, idx) + 1
-        if ir_text[line_start:idx].startswith("define "):
-            start = line_start
-            break
-        pos = idx + 1
     assert start != -1, f"definition of @{fn_name} not found in IR"
     end = ir_text.find("\n}", start)
     assert end != -1, f"end of @{fn_name} not found in IR"
@@ -1929,7 +1931,7 @@ def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_
         r_d4b_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-O2", "-e", "-o", str(d4b_ll), str(d4b_src)])
         assert r_d4b_ir.returncode == 0, f"D4b leaf boundary IR failed:\n{r_d4b_ir.stdout}\n{r_d4b_ir.stderr}"
         d4b_caller_blk = fn_ir_block(d4b_ll.read_text(encoding="utf-8"), "caller")
-        assert "@plusOne(" in d4b_caller_blk, (
+        assert "@__sdr_fn_plusOne(" in d4b_caller_blk, (
             f"D4b safeFns tiny leaf plusOne was inlined into unverified caller!\n{d4b_caller_blk}"
         )
         print("PASS [d4_hof_opt_verification]: --verified-opt safeScale elision + safeFns boundary + $spec$ & $flat$ HOF specialization verified")
