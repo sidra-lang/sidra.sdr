@@ -2,31 +2,8 @@
 # Regression tests for P7.4 Multi-Error Recovery & Collection
 set -eu
 
-SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
-SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
-ABS_SIDRA_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
-if [ -f "$SIDRA_RUNTIME" ]; then
-    SIDRA_RUNTIME="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
-fi
-EXE_EXT="${EXE_EXT:-}"
-export SIDRA_RUNTIME
-
-PYTHON="${PYTHON:-}"
-if [ -z "$PYTHON" ]; then
-    if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
-        PYTHON="python3"
-    else
-        PYTHON="python"
-    fi
-fi
-
-UNAME_S="$(uname -s)"
-if [ "$UNAME_S" = "Darwin" ]; then
-    export MACOSX_DEPLOYMENT_TARGET=14.0
-fi
-
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_p7_4_tests.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
+SIDRA_TEST_PREFIX="sidra_p7_4_tests"
+. "$(dirname "$0")/lib_test.sh"
 
 "$PYTHON" - "$ABS_SIDRA_BIN" "$TMP_DIR" "$EXE_EXT" <<'PYEOF'
 import hashlib

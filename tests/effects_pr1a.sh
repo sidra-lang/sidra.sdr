@@ -7,44 +7,17 @@
 #   shadowing + `!Send`, `SIDRA_JOBS=1` vs `4` + `.sdri` v10 cache round-trip, `fmt`/`doc`/`verify`)
 set -eu
 
-SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_effects_pr1a.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-PASS=0
+SIDRA_TEST_PREFIX="sidra_effects_pr1a"
+. "$(dirname "$0")/lib_test.sh"
 
 expect_check_ok() {
-    name="$1"
-    file="$2"
-    shift 2
-    if ! "$SIDRA_BIN" check --no-project --no-cache "$@" "$file" >/dev/null 2>"$TMP_DIR/err.txt"; then
-        echo "FAIL [$name]: expected sidra check to succeed, got:" >&2
-        cat "$TMP_DIR/err.txt" >&2
-        exit 1
-    fi
-    echo "PASS [$name]"
-    PASS=$((PASS + 1))
+    assert_check_ok "$@"
+    echo "PASS [$1]"
 }
 
 expect_check_err() {
-    name="$1"
-    file="$2"
-    pattern="$3"
-    set +e
-    out="$("$SIDRA_BIN" check --no-project --no-cache "$file" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ]; then
-        echo "FAIL [$name]: expected sidra check to fail matching '$pattern', but it succeeded" >&2
-        exit 1
-    fi
-    if ! printf '%s\n' "$out" | grep -E -q "$pattern"; then
-        echo "FAIL [$name]: expected error matching '$pattern', got:" >&2
-        printf '%s\n' "$out" >&2
-        exit 1
-    fi
-    echo "PASS [$name]"
-    PASS=$((PASS + 1))
+    assert_check_err "$@"
+    echo "PASS [$1]"
 }
 
 # ============================================================================

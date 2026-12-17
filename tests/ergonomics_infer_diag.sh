@@ -9,37 +9,14 @@
 
 set -eu
 
-SIDRA_BIN="${SIDRA_BIN:-build/sidra2}"
-SIDRA_RUNTIME="${SIDRA_RUNTIME:-build/libsidra_runtime.a}"
-PYTHON="${PYTHON:-python3}"
-
-case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) EXE_EXT=".exe" ;;
-    *) EXE_EXT="" ;;
-esac
-
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_erg_infer_diag.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-# Make absolute paths so subshells `cd`ing into temp project dirs still find SIDRA_BIN / SIDRA_RUNTIME
-ABS_SIDRA="$("$PYTHON" -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$SIDRA_BIN")"
-ABS_RT="$("$PYTHON" -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$SIDRA_RUNTIME")"
+ORIG_SIDRA_HOME="${SIDRA_HOME:-$HOME/.sidra}"
+SIDRA_TEST_PREFIX="sidra_erg_infer_diag"
+. "$(dirname "$0")/lib_test.sh"
 
 export SIDRA_NO_COLOR=1
 export SIDRA_HOME="$TMP_DIR/sidra_home"
 export SIDRA_CACHE_DIR="$TMP_DIR/sidra_cache"
 mkdir -p "$SIDRA_HOME" "$SIDRA_CACHE_DIR"
-
-assert_eq() {
-    label="$1"
-    expected="$2"
-    actual="$3"
-    if [ "$expected" != "$actual" ]; then
-        echo "FAIL [$label]: expected '$expected', got '$actual'" >&2
-        exit 1
-    fi
-    echo "PASS [$label]: $actual"
-}
 
 assert_diag() {
     label="$1"
@@ -2958,7 +2935,7 @@ def main(): Void = {
     }
 }
 EOF
-"$ABS_SIDRA" build --no-cache --runtime "$ABS_RT" "$TMP_DIR/r14_p2_1_slots.sdr" -o "$TMP_DIR/r14_p2_1_slots$EXE_EXT"
+SIDRA_HOME="$ORIG_SIDRA_HOME" "$ABS_SIDRA" build --no-cache --runtime "$ABS_RT" "$TMP_DIR/r14_p2_1_slots.sdr" -o "$TMP_DIR/r14_p2_1_slots$EXE_EXT"
 R14_P2_1_OUT="$("$TMP_DIR/r14_p2_1_slots$EXE_EXT" | tr -d '\r')"
 if [ "$R14_P2_1_OUT" != "p2_1_ok" ]; then
     echo "FAIL [r14_p2_1_slots]: expected 'p2_1_ok', got '$R14_P2_1_OUT'" >&2
@@ -3316,7 +3293,7 @@ def main(): Void = {
     printLn("p2_1_trail_ok:" + intToStr(ops16) + ":" + intToStr(ops32))
 }
 EOF
-"$ABS_SIDRA" build --no-cache --runtime "$ABS_RT" "$TMP_DIR/r15_p2_1_trail.sdr" -o "$TMP_DIR/r15_p2_1_trail$EXE_EXT"
+SIDRA_HOME="$ORIG_SIDRA_HOME" "$ABS_SIDRA" build --no-cache --runtime "$ABS_RT" "$TMP_DIR/r15_p2_1_trail.sdr" -o "$TMP_DIR/r15_p2_1_trail$EXE_EXT"
 R15_TRAIL_OUT="$("$TMP_DIR/r15_p2_1_trail$EXE_EXT" | tr -d '\r')"
 if [ "$R15_TRAIL_OUT" != "p2_1_trail_ok:16:32" ]; then
     echo "FAIL [r15_p2_1_trail]: expected 'p2_1_trail_ok:16:32', got '$R15_TRAIL_OUT'" >&2

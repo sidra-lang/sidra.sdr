@@ -1,28 +1,8 @@
 #!/bin/sh
 set -eu
 
-SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
-SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
-EXE_EXT="${EXE_EXT:-}"
-PYTHON="${PYTHON:-python3}"
-CC="${CC:-clang}"
-ABS_SIDRA="$("$PYTHON" -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$SIDRA_BIN")"
-ABS_RT="$("$PYTHON" -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$SIDRA_RUNTIME")"
-UNAME_S="$(uname -s 2>/dev/null || echo unknown)"
-UNAME_M="$(uname -m 2>/dev/null || echo unknown)"
-IS_WIN=0
-case "$UNAME_S" in MINGW*|MSYS*|CYGWIN*) IS_WIN=1 ;; esac
-
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_bcc_opt.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-assert_eq() {
-    name="$1"; want="$2"; got="$3"
-    if [ "$want" != "$got" ]; then
-        echo "FAIL [$name]: expected '$want', got '$got'" >&2
-        exit 1
-    fi
-}
+SIDRA_TEST_PREFIX="sidra_bcc_opt"
+. "$(dirname "$0")/lib_test.sh"
 
 # ==============================================================================
 # 1. Multi-module + upstream dep project for cache & codegen tests
