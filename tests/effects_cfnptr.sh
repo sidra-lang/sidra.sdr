@@ -383,73 +383,66 @@ def main(): Void = {
 EOF
 run_native "p08_no_scheme_var_capture" "$TMP_DIR/p08_no_scheme_var_capture.sdr" "42"
 
-# Dual open effect row unification (`{Ask | e1} ~ {Log | e2}`) in invariant `Cell`, both argument orders
-cat > "$TMP_DIR/p09a_dual_open_row_unify.sdr" <<'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-effect Log { def log(n: Int): Void }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def mkAskCell(): Cell (() -> Int / {Ask | e}) = cell (() -> Ask.ask())
-def mkLogCell(): Cell (() -> Int / {Log | e}) = cell (() -> { Log.log(7); 35 })
-def runBoth(): Int / {Ask, Log} = {
-    let (c1, c2) = pairSame(mkAskCell(), mkLogCell());
-    (@c1)() + (@c2)()
-}
-def main(): Void = {
-    let acc = cell 0;
-    let res = match runBoth() {
-        effect Ask.ask() -> resume(7),
-        effect Log.log(n) -> { acc <- @acc + n; resume(()) },
-    };
-    printLn(intToStr(res + @acc))
-}
-EOF
-run_native "p09a_dual_open_row_unify" "$TMP_DIR/p09a_dual_open_row_unify.sdr" "49"
-
-cat > "$TMP_DIR/p09b_dual_open_row_unify_swapped.sdr" <<'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-effect Log { def log(n: Int): Void }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def mkAskCell(): Cell (() -> Int / {Ask | e}) = cell (() -> Ask.ask())
-def mkLogCell(): Cell (() -> Int / {Log | e}) = cell (() -> { Log.log(7); 35 })
-def runBoth(): Int / {Ask, Log} = {
-    let (c1, c2) = pairSame(mkLogCell(), mkAskCell());
-    (@c1)() + (@c2)()
-}
-def main(): Void = {
-    let acc = cell 0;
-    let res = match runBoth() {
-        effect Ask.ask() -> resume(7),
-        effect Log.log(n) -> { acc <- @acc + n; resume(()) },
-    };
-    printLn(intToStr(res + @acc))
-}
-EOF
-run_native "p09b_dual_open_row_unify_swapped" "$TMP_DIR/p09b_dual_open_row_unify_swapped.sdr" "49"
-
-# Dual open row unification with parameterized effect (`{Emit a | e1} ~ {Emit Int, Ask | e2}`)
-cat > "$TMP_DIR/p09c_dual_open_param_eff.sdr" <<'EOF'
+# Common parameterized effect label unification (closed row order-independence + single open row)
+cat > "$TMP_DIR/p09a_common_param_eff_closed.sdr" <<'EOF'
 use std.str.intToStr
 effect Ask { def ask(): Int }
 effect Emit a { def emit(x: a): Void }
 def pairSame(a: x, b: x): (x, x) = (a, b)
-def mkEmitCell(): Cell (() -> Int / {Emit Int | e}) = cell (() -> { Emit.emit(12); 10 })
-def mkAskCell(): Cell (() -> Int / {Ask | e}) = cell (() -> Ask.ask())
+def mkLeft(): Cell (() -> Int / {Emit a, Ask}) = cell (() -> Ask.ask())
+def mkRight(): Cell (() -> Int / {Ask, Emit Int}) = cell (() -> { Emit.emit(12); 30 })
 def runBoth(): Int / {Ask, Emit Int} = {
-    let (c1, c2) = pairSame(mkEmitCell(), mkAskCell());
+    let (c1, c2) = pairSame(mkLeft(), mkRight());
     (@c1)() + (@c2)()
 }
 def main(): Void = {
-    let emitted = cell 0;
+    let acc = cell 0;
     let res = match runBoth() {
-        effect Ask.ask() -> resume(20),
-        effect Emit.emit(v) -> { emitted <- @emitted + v; resume(()) },
+        effect Ask.ask() -> resume(0),
+        effect Emit.emit(v) -> { acc <- @acc + v; resume(()) },
     };
-    printLn(intToStr(res + @emitted))
+    printLn(intToStr(res + @acc))
 }
 EOF
-run_native "p09c_dual_open_param_eff" "$TMP_DIR/p09c_dual_open_param_eff.sdr" "42"
+run_native "p09a_common_param_eff_closed" "$TMP_DIR/p09a_common_param_eff_closed.sdr" "42"
+
+cat > "$TMP_DIR/p09b_common_param_eff_single_open.sdr" <<'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+effect Emit a { def emit(x: a): Void }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def mkOpen(): Cell (() -> Int / {Emit a | e}) = cell (() -> 10)
+def mkClosed(): Cell (() -> Int / {Ask, Emit Int}) = cell (() -> { Emit.emit(12); Ask.ask() })
+def runBoth(): Int / {Ask, Emit Int} = {
+    let (c1, c2) = pairSame(mkOpen(), mkClosed());
+    let (c3, c4) = pairSame(mkClosed(), mkOpen());
+    (@c1)() + (@c2)() + (@c3)() + (@c4)()
+}
+def main(): Void = {
+    let acc = cell 0;
+    let res = match runBoth() {
+        effect Ask.ask() -> resume(1),
+        effect Emit.emit(v) -> { acc <- @acc + v; resume(()) },
+    };
+    printLn(intToStr(res + @acc))
+}
+EOF
+run_native "p09b_common_param_eff_single_open" "$TMP_DIR/p09b_common_param_eff_single_open.sdr" "46"
+
+# R2 P1-2 control: when `e = f = {Ask, Log}` are bound before `{Ask | e} ~ {Log | f}`, both collapse to closed `{Ask, Log}`
+cat > "$TMP_DIR/p09c_r2_p1_2_closed_tails_first.sdr" <<'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+effect Log { def log(): Int }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def mka(): (Option (CFnPtr ((() -> Int / {Ask, Log}) -> Int)), Option (CFnPtr ((() -> Int / e) -> Int)), Option (CFnPtr ((() -> Int / {Ask | e}) -> Int))) = (None, None, None)
+def mkb(): (Option (CFnPtr ((() -> Int / f) -> Int)), Option (CFnPtr ((() -> Int / {Ask, Log}) -> Int)), Option (CFnPtr ((() -> Int / {Log | f}) -> Int))) = (None, None, None)
+def main(): Void = {
+    let _ = pairSame(mka(), mkb());
+    printLn(intToStr(42))
+}
+EOF
+run_native "p09c_r2_p1_2_closed_tails_first" "$TMP_DIR/p09c_r2_p1_2_closed_tails_first.sdr" "42"
 
 # ============================================================================
 # 4. Negative checks: effects, rigid KEff, type smuggling, KStar polymorphism, extern boundaries
@@ -651,23 +644,52 @@ def main(): Void = { let v: e = true; let _ = (v, fnPtrTyped(poly)); () }
 EOF
 expect_check_err "n18_value_poly_same_name_local" "$TMP_DIR/n18_value_poly_same_name_local.sdr" "error\[type\].*monomorphic"
 
-# 4s. Dual open row unification must still require handling BOTH effects (`Log` unhandled)
-cat > "$TMP_DIR/n19_dual_open_missing_handler.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-effect Log { def log(n: Int): Void }
+# 4s. R2 P1-1 regressions: `{Emit Int | e} ~ {Log | f}` + `e ~ {Log, Emit Bool}` must be rejected in BOTH tuple orders
+cat > "$TMP_DIR/n19a_r2_p1_1_param_conflict_orig.sdr" <<'EOF'
+effect Log { def log(): Int }
+effect Emit a { def emit(x: a): Void }
 def pairSame(a: x, b: x): (x, x) = (a, b)
-def mkAskCell(): Cell (() -> Int / {Ask | e}) = cell (() -> Ask.ask())
-def mkLogCell(): Cell (() -> Int / {Log | e}) = cell (() -> { Log.log(1); 2 })
-def bad(): Int / Ask = {
-    let (c1, c2) = pairSame(mkAskCell(), mkLogCell());
-    (@c1)() + (@c2)()
+def mka(): (Option (CFnPtr ((() -> Int / {Emit Int | e}) -> Int)), Option (CFnPtr ((() -> Int / e) -> Int))) = (None, None)
+def mkb(): (Option (CFnPtr ((() -> Int / {Log | f}) -> Int)), Option (CFnPtr ((() -> Int / {Log, Emit Bool}) -> Int))) = (None, None)
+def main(): Void = { let _ = pairSame(mka(), mkb()); () }
+EOF
+expect_check_err "n19a_r2_p1_1_param_conflict_orig" "$TMP_DIR/n19a_r2_p1_1_param_conflict_orig.sdr" "error\[type\]"
+
+cat > "$TMP_DIR/n19b_r2_p1_1_param_conflict_swapped.sdr" <<'EOF'
+effect Log { def log(): Int }
+effect Emit a { def emit(x: a): Void }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def mka(): (Option (CFnPtr ((() -> Int / e) -> Int)), Option (CFnPtr ((() -> Int / {Emit Int | e}) -> Int))) = (None, None)
+def mkb(): (Option (CFnPtr ((() -> Int / {Log, Emit Bool}) -> Int)), Option (CFnPtr ((() -> Int / {Log | f}) -> Int))) = (None, None)
+def main(): Void = { let _ = pairSame(mka(), mkb()); () }
+EOF
+expect_check_err "n19b_r2_p1_1_param_conflict_swapped" "$TMP_DIR/n19b_r2_p1_1_param_conflict_swapped.sdr" "error\[type\]"
+
+# Common parameterized effect label with conflicting type arguments (`Emit Int` vs `Emit Bool`) must be rejected
+cat > "$TMP_DIR/n19c_common_param_eff_arg_mismatch.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+effect Emit a { def emit(x: a): Void }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def bad(c1: Cell (() -> Int / {Emit Int, Ask}), c2: Cell (() -> Int / {Ask, Emit Bool})): Void = {
+    let _ = pairSame(c1, c2);
+    ()
 }
 def main(): Void = ()
 EOF
-expect_check_err "n19_dual_open_missing_handler" "$TMP_DIR/n19_dual_open_missing_handler.sdr" "error\[effect\]"
+expect_check_err "n19c_common_param_eff_arg_mismatch" "$TMP_DIR/n19c_common_param_eff_arg_mismatch.sdr" "error\[type\]"
 
-# 4t. Dual open rows sharing the SAME tail variable (`{Ask | e} ~ {Log | e}`) must be rejected cleanly
-cat > "$TMP_DIR/n20_dual_open_same_tail.sdr" <<'EOF'
+# 4t. R2 P1-2 & Scope Fence: generic dual open row unification (`{Ask | e} ~ {Log | f}`) is explicitly rejected (no eager common tail)
+cat > "$TMP_DIR/n20a_r2_p1_2_open_first_rejected.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+effect Log { def log(): Int }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def mka(): (Option (CFnPtr ((() -> Int / {Ask | e}) -> Int)), Option (CFnPtr ((() -> Int / e) -> Int)), Option (CFnPtr ((() -> Int / {Ask, Log}) -> Int))) = (None, None, None)
+def mkb(): (Option (CFnPtr ((() -> Int / {Log | f}) -> Int)), Option (CFnPtr ((() -> Int / {Ask, Log}) -> Int)), Option (CFnPtr ((() -> Int / f) -> Int))) = (None, None, None)
+def main(): Void = { let _ = pairSame(mka(), mkb()); () }
+EOF
+expect_check_err "n20a_r2_p1_2_open_first_rejected" "$TMP_DIR/n20a_r2_p1_2_open_first_rejected.sdr" "error\[type\]"
+
+cat > "$TMP_DIR/n20b_dual_open_same_tail.sdr" <<'EOF'
 effect Ask { def ask(): Int }
 effect Log { def log(n: Int): Void }
 def pairSame(a: x, b: x): (x, x) = (a, b)
@@ -677,15 +699,29 @@ def badSameTail(c1: Cell (() -> Int / {Ask | e}), c2: Cell (() -> Int / {Log | e
 }
 def main(): Void = ()
 EOF
-expect_check_err "n20_dual_open_same_tail" "$TMP_DIR/n20_dual_open_same_tail.sdr" "error\[type\]"
+expect_check_err "n20b_dual_open_same_tail" "$TMP_DIR/n20b_dual_open_same_tail.sdr" "error\[type\]"
 
-# 4u. Multiple distinct row tails must be rejected (at most one row tail variable)
+cat > "$TMP_DIR/n20c_dual_open_distinct_tails.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+effect Log { def log(n: Int): Void }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def mkAskCell(): Cell (() -> Int / {Ask | e}) = cell (() -> Ask.ask())
+def mkLogCell(): Cell (() -> Int / {Log | e}) = cell (() -> { Log.log(1); 2 })
+def bad(): Int / {Ask, Log} = {
+    let (c1, c2) = pairSame(mkAskCell(), mkLogCell());
+    (@c1)() + (@c2)()
+}
+def main(): Void = ()
+EOF
+expect_check_err "n20c_dual_open_distinct_tails" "$TMP_DIR/n20c_dual_open_distinct_tails.sdr" "error\[type\]"
+
+# 4u. Multiple row tail variables are rejected at parse time (at most one row tail variable)
 cat > "$TMP_DIR/n21_multi_tail_row.sdr" <<'EOF'
 effect Ask { def ask(): Int }
 def badMultiTail(f: () -> Int / {Ask, e1 | e2}): Int / {Ask | e2} = f()
 def main(): Void = ()
 EOF
-expect_check_err "n21_multi_tail_row" "$TMP_DIR/n21_multi_tail_row.sdr" "error\[(syntax|effect)\]"
+expect_check_err "n21_multi_tail_row" "$TMP_DIR/n21_multi_tail_row.sdr" "error\[syntax\]"
 
 # 4v. Cross-kind isolation: `Void` (`KStar`) and `{}` / `$EffEmpty` (`KEff`) must never unify
 cat > "$TMP_DIR/n22_cross_kind_void_in_eff_row.sdr" <<'EOF'
@@ -721,24 +757,6 @@ def bad(x: a, f: () -> Int / a): Void = ()
 def main(): Void = ()
 EOF
 expect_check_err "n26_cross_kind_shared_tyvar" "$TMP_DIR/n26_cross_kind_shared_tyvar.sdr" "error\[type\].*[Kk]ind"
-
-# 4w. Dual open row unification propagates the union `{Ask, Log | r}` back to callers: passing closed `Ask`/`Log` cells must fail
-cat > "$TMP_DIR/n27_dual_open_union_rejects_closed.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-effect Log { def log(n: Int): Void }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def takeDualOpen(c1: Cell (() -> Int / {Ask | e1}), c2: Cell (() -> Int / {Log | e2})): Int = {
-    let _ = pairSame(c1, c2);
-    0
-}
-def main(): Void = {
-    let c1: Cell (() -> Int / Ask) = cell (() -> Ask.ask());
-    let c2: Cell (() -> Int / Log) = cell (() -> { Log.log(1); 2 });
-    let _ = takeDualOpen(c1, c2);
-    ()
-}
-EOF
-expect_check_err "n27_dual_open_union_rejects_closed" "$TMP_DIR/n27_dual_open_union_rejects_closed.sdr" "error\[type\]"
 
 # ============================================================================
 # 5. Compiler Invariant: Multi-module `.sdri` cache & `SIDRA_JOBS=1` vs `SIDRA_JOBS=4`
@@ -790,7 +808,8 @@ def main(): Void = {
 }
 EOF
 
-(cd "$PKG_DIR" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" check >/dev/null)
+PKG_CACHE="$TMP_DIR/pkg_cache"
+(cd "$PKG_DIR" && SIDRA_CACHE_DIR="$PKG_CACHE" SIDRA_JOBS=1 "$ABS_SIDRA_BIN" check >/dev/null)
 # Modify caller constant to exercise incremental `.sdri` cache reuse (`sdri_hit`) across modules
 cat > "$PKG_DIR/src/main.sdr" <<'EOF'
 use tramp.{__pkgTramp0, callViaTramp}
@@ -812,7 +831,13 @@ def main(): Void = {
     printLn(intToStr(@acc + k))
 }
 EOF
-(cd "$PKG_DIR" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check >/dev/null)
+SDRI_STATS="$(cd "$PKG_DIR" && SIDRA_CACHE_DIR="$PKG_CACHE" SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check 2>&1 >/dev/null)"
+if ! printf '%s\n' "$SDRI_STATS" | grep -q "check=sdri_hit"; then
+    echo "FAIL [inv_pkg_sdri_hit]: expected check=sdri_hit, got: $SDRI_STATS" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [inv_pkg_sdri_hit]"
 (cd "$PKG_DIR" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/pkg_j1$EXE_EXT")
 (cd "$PKG_DIR" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/pkg_j4$EXE_EXT")
 assert_eq "inv_pkg_jobs1" "43" "$("$TMP_DIR/pkg_j1$EXE_EXT")"
