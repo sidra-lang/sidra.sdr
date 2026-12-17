@@ -365,14 +365,8 @@ echo "PASS [t03_ir_state_stack_closures]"
 PASS=$((PASS + 1))
 
 # ============================================================================
-# 4. Layer 2 & Layer 3 Fail-Closed Boundary Diagnostics
+# 4. Layer 3 Fail-Closed Boundary Diagnostics
 # ============================================================================
-
-cat > "$TMP_DIR/t04a_l2_abort.sdr" << 'EOF'
-effect Fail { def fail(msg: String): Int }
-def main(): Int = match Fail.fail("err") { effect Fail.fail(_) -> 0 }
-EOF
-expect_build_err "t04a_l2_abort_diag" "$TMP_DIR/t04a_l2_abort.sdr" "error\[unsupported\].*Layer 2"
 
 cat > "$TMP_DIR/t04b_l3_explicit_k.sdr" << 'EOF'
 effect Yield { def yield(x: Int): Void }
@@ -386,11 +380,11 @@ def main(): Int = match Clock.nowMs() { effect Clock.nowMs() -> 1 + resume(10) }
 EOF
 expect_build_err "t04c_l3_nontail_diag" "$TMP_DIR/t04c_l3_nontail.sdr" "error\[unsupported\].*Layer 3"
 
-cat > "$TMP_DIR/t04d_l3_cond_resume.sdr" << 'EOF'
+cat > "$TMP_DIR/t04d_l3_cond_nontail.sdr" << 'EOF'
 effect Clock { def nowMs(): Int }
-def main(): Int = match Clock.nowMs() { effect Clock.nowMs() -> if (true) resume(10) else 0 }
+def main(): Int = match Clock.nowMs() { effect Clock.nowMs() -> if (true) 1 + resume(10) else 0 }
 EOF
-expect_build_err "t04d_l3_cond_resume_diag" "$TMP_DIR/t04d_l3_cond_resume.sdr" "error\[unsupported\].*Layer 3"
+expect_build_err "t04d_l3_cond_nontail_diag" "$TMP_DIR/t04d_l3_cond_nontail.sdr" "error\[unsupported\].*Layer 3"
 
 cat > "$TMP_DIR/t04e_l3_double_resume.sdr" << 'EOF'
 effect Clock { def nowMs(): Int }
@@ -498,7 +492,7 @@ def consume(n: Nest (() -> Int / Clock)): Int = match n {
 }
 def main(): Void = printLn(intToStr(consume(source())))
 EOF
-expect_build_err "t06_nonreg_adt_coerce_budget" "$TMP_DIR/t06_nonreg_adt_coerce.sdr" "error\[monomorphize\]"
+expect_build_err "t06_nonreg_adt_coerce_budget" "$TMP_DIR/t06_nonreg_adt_coerce.sdr" "error\[monomorphize\].*'Nest'"
 
 # ============================================================================
 # 7. Compiler Invariant 3 & 4: Cross-Module Shadowing, `.sdri` Cache, SIDRA_JOBS=1 vs 4
@@ -618,7 +612,7 @@ def main(): Void = {
     }
 }
 EOF
-expect_build_err "t04g_l2_break_scrut_diag" "$TMP_DIR/t04g_break_scrut.sdr" "error\[unsupported\].*Layer 2"
+expect_build_err "t04g_break_scrut_diag" "$TMP_DIR/t04g_break_scrut.sdr" "error\[unsupported\].*effect handler"
 
 cat > "$TMP_DIR/t04h_break_arm.sdr" << 'EOF'
 effect Ask { def ask(): Int }
@@ -632,7 +626,7 @@ def main(): Void = {
     }
 }
 EOF
-expect_build_err "t04h_l2_break_arm_diag" "$TMP_DIR/t04h_break_arm.sdr" "error\[unsupported\].*Layer 2"
+expect_build_err "t04h_break_arm_diag" "$TMP_DIR/t04h_break_arm.sdr" "error\[unsupported\].*effect handler"
 
 cat > "$TMP_DIR/t04i_continue_arm.sdr" << 'EOF'
 effect Ask { def ask(): Int }
@@ -647,7 +641,7 @@ def main(): Void = {
     }
 }
 EOF
-expect_build_err "t04i_l2_continue_arm_diag" "$TMP_DIR/t04i_continue_arm.sdr" "error\[unsupported\].*Layer 2"
+expect_build_err "t04i_continue_arm_diag" "$TMP_DIR/t04i_continue_arm.sdr" "error\[unsupported\].*effect handler"
 
 cat > "$TMP_DIR/t04j_defer_arm.sdr" << 'EOF'
 effect Ask { def ask(): Int }
@@ -661,16 +655,17 @@ EOF
 expect_build_err "t04j_l3_defer_arm_diag" "$TMP_DIR/t04j_defer_arm.sdr" "error\[unsupported\].*Layer 3"
 
 cat > "$TMP_DIR/t04k_shadow_panic.sdr" << 'EOF'
+use std.str.intToStr
 effect Ask { def ask(): Int }
 def main(): Void = {
     let panic = (n: Int) -> n + 100;
-    let _ = match (Ask.ask() + 1) {
+    let r = match (Ask.ask() + 1) {
         effect Ask.ask() -> panic(1),
     };
-    ()
+    printLn(intToStr(r))
 }
 EOF
-expect_build_err "t04k_l2_shadow_panic_diag" "$TMP_DIR/t04k_shadow_panic.sdr" "error\[unsupported\].*Layer 2"
+assert_eq "t04k_shadow_panic_aborts_eval" "101" "$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/t04k_shadow_panic.sdr")"
 
 cat > "$TMP_DIR/t09_r1_adversarial.sdr" << 'EOF'
 use std.str.{intToStr, strJoin}

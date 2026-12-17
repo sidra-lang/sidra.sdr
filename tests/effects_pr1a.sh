@@ -301,10 +301,10 @@ verified def bad(x: Int): Int
 EOF
 expect_check_err "t02l_verified_def_rejects_effects" "$TMP_DIR/t02l_verified_pure.sdr" "error\[effect\]"
 
-# 2m. Core lowering (`-e`) reports clean `error[unsupported]` for Layer 2 abortive handlers (scheduled for PR 2)
+# 2m. Core lowering (`-e`) reports clean `error[unsupported]` for Layer 3 explicit `, k` handlers (scheduled for PR 3)
 cat > "$TMP_DIR/t02m_core_guard.sdr" << 'EOF'
-effect Fail { def fail(msg: String): Int }
-def main(): Int = match Fail.fail("boom") { effect Fail.fail(_) -> 1 }
+effect Yield { def yield(x: Int): Void }
+def main(): Int = match { Yield.yield(1); 0 } { effect Yield.yield(_), k -> resume(k, ()) }
 EOF
 set +e
 core_out="$("$SIDRA_BIN" --no-project --no-cache -e "$TMP_DIR/t02m_core_guard.sdr" -o "$TMP_DIR/t02m.ll" 2>&1)"
