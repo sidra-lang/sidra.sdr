@@ -34,68 +34,14 @@ use infer.unify.{
     zonkType, applyExplicitSubst, applyExplicitSubstList,
     unifyTypes, unifyTypeLists, flowTypesWithOrigin, flowEff, EoNone,
     expandType, checkTypeKindStar, checkTypeKindEff,
-    unrollTyComp, adtParamIsEff,
+    unrollTyComp, adtParamIsEff, insertSortedEffEntry,
     envExtendAt, envExtendManyAt, typeErr
 }
+pub use infer.unify.{unrollEffAtom, effAtomToType, mkCanonicalEffRow}
 
 // ============================================================================
 // Canonical Effect Row Normalization (`$EffEmpty` + `$EffCons` + `TyComp`)
 // ============================================================================
-
-pub def unrollEffAtom(ty: Type): (String, List Type) = {
-    let cur = cell ty;
-    let argsRev: Cell (List Type) = cell Nil;
-    let done = cell false;
-    while (!@done) {
-        match @cur {
-            TyComp(b, a) -> {
-                argsRev <- Cons(a, @argsRev);
-                cur <- b
-            },
-            _ -> done <- true,
-        }
-    };
-    let headName = match @cur {
-        TyCon(nm) -> nm,
-        _ -> "",
-    };
-    (headName, @argsRev)
-}
-
-pub def effAtomToType(effId: String, targs: List Type): Type =
-    composeTypes(Cons(TyCon(effId), targs))
-
-def insertSortedEffEntry(
-    entries: List (String, List Type),
-    effId: String,
-    targs: List Type
-): List (String, List Type) = match entries {
-    Nil -> [(effId, targs)],
-    Cons((k, ts), rest) ->
-        if (effId == k) entries
-        else if (effId < k) Cons((effId, targs), entries)
-        else Cons((k, ts), insertSortedEffEntry(rest, effId, targs)),
-}
-
-pub def mkCanonicalEffRow(entries: List (String, List Type), tailOpt: Option Type): Type = {
-    let sorted = cell Nil;
-    forEach(entries, entry -> {
-        let (en, ts) = entry;
-        sorted <- insertSortedEffEntry(@sorted, en, ts)
-    });
-    match (@sorted, tailOpt) {
-        (Nil, None) -> tyEffEmpty(),
-        (Nil, Some(t)) -> t,
-        (Cons((en, ts), Nil), None) -> effAtomToType(en, ts),
-        (es, _) -> {
-            let initTail = match tailOpt { Some(t) -> t, None -> tyEffEmpty() };
-            foldl(listRev(es), initTail, (acc, entry) -> {
-                let (en, ts) = entry;
-                mkEffCons(effAtomToType(en, ts), acc)
-            })
-        },
-    }
-}
 
 def unrollEffRowRec(
     ctx: InferCtx,
@@ -155,10 +101,11 @@ pub def unrollEffRow(
 def collectEffVarsInEffRow(
     ctx: InferCtx,
     ty0: Type,
+    useSubst: Bool,
     outNames: Map String Bool,
     outTysRev: Cell (List Type)
 ): Void = {
-    let ty = zonkType(ctx.subst, ty0);
+    let ty = if (useSubst) zonkType(ctx.subst, ty0) else ty0;
     match ty {
         TyVar(v) ->
             if (!mapContains(outNames, v)) {
@@ -173,8 +120,55 @@ def collectEffVarsInEffRow(
             }
         },
         TyComp(TyComp(TyCon(c), head), tail) if (c == "$EffCons") -> {
-            collectEffVarsInEffRow(ctx, head, outNames, outTysRev);
-            collectEffVarsInEffRow(ctx, tail, outNames, outTysRev)
+            collectEffVarsInEffRow(ctx, head, useSubst, outNames, outTysRev);
+            collectEffVarsInEffRow(ctx, tail, useSubst, outNames, outTysRev)
+        },
+        TyComp(_, _) -> {
+            // Parameterized effect atom (e.g. `Emit (() -> Int / e)`): its type arguments are
+            // value-kinded (`KStar`), so traverse them in type position (finding inner `KEff`
+            // slots without treating value params like `a` in `Emit a` as `KEff`).
+            let (_, atomArgs) = unrollTyComp(ty, Nil);
+            forEach(atomArgs, a -> collectEffPosVarsRec(ctx, a, useSubst, outNames, outTysRev))
+        },
+        _ -> (),
+    }
+}
+
+def collectEffPosVarsRec(
+    ctx: InferCtx,
+    ty0: Type,
+    useSubst: Bool,
+    outNames: Map String Bool,
+    outTysRev: Cell (List Type)
+): Void = {
+    let ty = if (useSubst) zonkType(ctx.subst, ty0) else ty0;
+    match ty {
+        TyArr(_, eff, ps, r) -> {
+            collectEffVarsInEffRow(ctx, eff, useSubst, outNames, outTysRev);
+            forEach(ps, p -> collectEffPosVarsRec(ctx, p, useSubst, outNames, outTysRev));
+            collectEffPosVarsRec(ctx, r, useSubst, outNames, outTysRev)
+        },
+        TyTuple(es) -> forEach(es, e -> collectEffPosVarsRec(ctx, e, useSubst, outNames, outTysRev)),
+        TyComp(_, _) -> {
+            let (head, args) = unrollTyComp(ty, Nil);
+            match head {
+                TyCon(nm) -> {
+                    let idx = cell 0;
+                    forEach(args, a -> {
+                        let ci = @idx;
+                        idx <- ci + 1;
+                        if (adtParamIsEff(ctx, nm, ci)) {
+                            collectEffVarsInEffRow(ctx, a, useSubst, outNames, outTysRev)
+                        } else {
+                            collectEffPosVarsRec(ctx, a, useSubst, outNames, outTysRev)
+                        }
+                    })
+                },
+                _ -> {
+                    collectEffPosVarsRec(ctx, head, useSubst, outNames, outTysRev);
+                    forEach(args, a -> collectEffPosVarsRec(ctx, a, useSubst, outNames, outTysRev))
+                },
+            }
         },
         _ -> (),
     }
@@ -185,38 +179,18 @@ pub def collectEffPosVarsInType(
     ty0: Type,
     outNames: Map String Bool,
     outTysRev: Cell (List Type)
+): Void =
+    collectEffPosVarsRec(ctx, ty0, true, outNames, outTysRev)
+
+// Collect `KEff`-position variables in a declared `Scheme`'s body WITHOUT applying caller `ctx.subst`
+// so quantified variables are never captured by identically-named caller local variables.
+pub def collectEffPosVarsInScheme(
+    ctx: InferCtx,
+    scm: Scheme,
+    outNames: Map String Bool
 ): Void = {
-    let ty = zonkType(ctx.subst, ty0);
-    match ty {
-        TyArr(_, eff, ps, r) -> {
-            collectEffVarsInEffRow(ctx, eff, outNames, outTysRev);
-            forEach(ps, p -> collectEffPosVarsInType(ctx, p, outNames, outTysRev));
-            collectEffPosVarsInType(ctx, r, outNames, outTysRev)
-        },
-        TyTuple(es) -> forEach(es, e -> collectEffPosVarsInType(ctx, e, outNames, outTysRev)),
-        TyComp(_, _) -> {
-            let (head, args) = unrollTyComp(ty, Nil);
-            match head {
-                TyCon(nm) -> {
-                    let idx = cell 0;
-                    forEach(args, a -> {
-                        let ci = @idx;
-                        idx <- ci + 1;
-                        if (adtParamIsEff(ctx, nm, ci)) {
-                            collectEffVarsInEffRow(ctx, a, outNames, outTysRev)
-                        } else {
-                            collectEffPosVarsInType(ctx, a, outNames, outTysRev)
-                        }
-                    })
-                },
-                _ -> {
-                    collectEffPosVarsInType(ctx, head, outNames, outTysRev);
-                    forEach(args, a -> collectEffPosVarsInType(ctx, a, outNames, outTysRev))
-                },
-            }
-        },
-        _ -> (),
-    }
+    let dummy: Cell (List Type) = cell Nil;
+    collectEffPosVarsRec(ctx, schemeBody(scm), false, outNames, dummy)
 }
 
 // ============================================================================

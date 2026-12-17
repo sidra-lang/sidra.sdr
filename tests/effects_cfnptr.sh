@@ -213,8 +213,13 @@ run_native "p02_effects_tramp" "$TMP_DIR/p02_effects_tramp.sdr" "283"
 
 # Also verify emitted LLVM IR has zero evidence parameters on the C callback trampolines
 "$ABS_SIDRA_BIN" build --no-project --no-cache -e "$TMP_DIR/p02_effects_tramp.sdr" -o "$TMP_DIR/p02_effects_tramp.ll"
-if grep -E 'define .*@"?__sdr_cb_.*__tramp0' "$TMP_DIR/p02_effects_tramp.ll" | grep -q 'i64.*ptr'; then
-    echo "FAIL [p02_ir_zero_evidence]: C callback trampoline took extra pointer/evidence argument" >&2
+tramp_def="$(grep -E 'define .*@"?__sdr_cb_.*__tramp0' "$TMP_DIR/p02_effects_tramp.ll" || true)"
+if [ -z "$tramp_def" ]; then
+    echo "FAIL [p02_ir_zero_evidence]: expected C callback trampoline for __tramp0 in LLVM IR" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$tramp_def" | grep -Eq '\(i64 [^,)]+\)'; then
+    echo "FAIL [p02_ir_zero_evidence]: expected single i64 param on __tramp0 C callback, got: $tramp_def" >&2
     exit 1
 fi
 echo "PASS [p02_ir_zero_evidence]"
@@ -264,6 +269,119 @@ def main(): Void = {
 }
 EOF
 run_native "p03_order_indep" "$TMP_DIR/p03_order_indep.sdr" "42"
+
+# ============================================================================
+# 3b. Astra R1 P1 Regressions:
+#     - P1 #1: unordered effect row equivalence in invariant CFnPtr (all 4 orderings + open row {Ask | e} == Ask)
+#     - P1 #2a: parameterized effect carrying inner KEff arrow (`Emit (() -> Int / e)`)
+#     - P1 #2b: ADT with KEff param (`data Box e`) without any `effect` decl in file (and parity with unused effect)
+#     - P1 #3: caller local type var with same name `e` must not capture declared scheme's quantified `e`
+# ============================================================================
+
+# P1 #1a: all 4 combinations of {Ask, Log} vs {Log, Ask} across target and CFnPtr parameter
+for pair in "Ask, Log|Log, Ask|p04a_al_la" "Ask, Log|Ask, Log|p04b_al_al" "Log, Ask|Log, Ask|p04c_la_la" "Log, Ask|Ask, Log|p04d_la_al"; do
+    t_row="$(printf '%s' "$pair" | cut -d'|' -f1)"
+    fp_row="$(printf '%s' "$pair" | cut -d'|' -f2)"
+    cname="$(printf '%s' "$pair" | cut -d'|' -f3)"
+    cat > "$TMP_DIR/$cname.sdr" <<EOF
+use std.str.intToStr
+use sys.ffi.fnPtrTyped
+effect Ask { def ask(): Int }
+effect Log { def log(): Int }
+extern ptr def invoke(fp: CFnPtr ((() -> Int / {$fp_row}) -> Int), f: () -> Int / {Ask, Log}): Int
+def handled(f: () -> Int / {$t_row}): Int =
+    match f() {
+        effect Ask.ask() -> resume(12),
+        effect Log.log() -> resume(30),
+    }
+def main(): Void = {
+    let p = invoke(fnPtrTyped(handled), () -> Ask.ask() + Log.log());
+    printLn(intToStr(p))
+}
+EOF
+    run_native "$cname" "$TMP_DIR/$cname.sdr" "42"
+done
+
+# P1 #1b: open effect row `{Ask | e}` instantiated with `e = {}` must match single closed `Ask`
+cat > "$TMP_DIR/p05_open_row_inst_single.sdr" <<'EOF'
+use std.str.intToStr
+use sys.ffi.fnPtrTyped
+effect Ask { def ask(): Int }
+extern ptr def invoke(fp: CFnPtr ((() -> Int / Ask) -> Int), f: () -> Int / Ask): Int
+def t(f: () -> Int / {Ask | e}): Int / e = match f() { effect Ask.ask() -> resume(42) }
+def main(): Void = printLn(intToStr(invoke(fnPtrTyped(t), () -> Ask.ask())))
+EOF
+run_native "p05_open_row_inst_single" "$TMP_DIR/p05_open_row_inst_single.sdr" "42"
+
+# P1 #2a: parameterized effect carrying higher-order KEff arrow (`Emit (() -> Int / e)`)
+cat > "$TMP_DIR/p06_param_eff_inner_keff.sdr" <<'EOF'
+use std.str.intToStr
+use sys.ffi.fnPtrTyped
+effect Emit a { def emit(x: a): Void }
+extern ptr def invoke_emit(fp: CFnPtr ((() -> Void / Emit (() -> Int)) -> Int), f: () -> Void / Emit (() -> Int)): Int
+def t(f: () -> Void / Emit (() -> Int / e)): Int / {} = {
+    let out = cell 0;
+    match f() {
+        effect Emit.emit(g) -> { out <- @out + 42; let _ = g; resume(()) },
+    };
+    @out
+}
+def main(): Void = {
+    let r = invoke_emit(fnPtrTyped(t), () -> Emit.emit(() -> 1));
+    printLn(intToStr(r))
+}
+EOF
+run_native "p06_param_eff_inner_keff" "$TMP_DIR/p06_param_eff_inner_keff.sdr" "42"
+
+# P1 #2b: ADT with KEff parameter (`data Box e`) in a program with ZERO `effect` declarations
+cat > "$TMP_DIR/p07a_box_keff_pure_prog.sdr" <<'EOF'
+use sys.ffi.{fnPtrTyped, fnPtrRaw}
+use sys.gc.{pin, deref, unpin, raw}
+use std.str.intToStr
+data Box e { f: () -> Int / e, x: Int }
+extern ptr def go(fp: Ptr, h: Int64): Int
+def t(h: GCHandle (Box e)): Int / {} = deref(h).x
+def main(): Void = {
+    let b: Box {} = Box { f: () -> 7, x: 42 };
+    let h = pin(b);
+    printLn(intToStr(go(fnPtrRaw(fnPtrTyped(t)), raw(h))));
+    unpin(h)
+}
+EOF
+run_native "p07a_box_keff_pure_prog" "$TMP_DIR/p07a_box_keff_pure_prog.sdr" "42"
+
+# Same `Box e` program WITH an unused `effect Tag` must behave identically
+cat > "$TMP_DIR/p07b_box_keff_with_tag.sdr" <<'EOF'
+use sys.ffi.{fnPtrTyped, fnPtrRaw}
+use sys.gc.{pin, deref, unpin, raw}
+use std.str.intToStr
+effect Tag { def ping(): Void }
+data Box e { f: () -> Int / e, x: Int }
+extern ptr def go(fp: Ptr, h: Int64): Int
+def t(h: GCHandle (Box e)): Int / {} = deref(h).x
+def main(): Void = {
+    let b: Box {} = Box { f: () -> 7, x: 42 };
+    let h = pin(b);
+    printLn(intToStr(go(fnPtrRaw(fnPtrTyped(t)), raw(h))));
+    unpin(h)
+}
+EOF
+run_native "p07b_box_keff_with_tag" "$TMP_DIR/p07b_box_keff_with_tag.sdr" "42"
+
+# P1 #3: caller local type variable with the same name `e` must not capture `t`'s bound `KEff` var `e`
+cat > "$TMP_DIR/p08_no_scheme_var_capture.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+use std.str.intToStr
+extern ptr def invoke(fp: CFnPtr ((() -> Int) -> Int), f: () -> Int): Int
+def t(f: () -> Int / e): Int / e = f()
+def main(): Void = {
+    let v: e = true;
+    let fp = fnPtrTyped(t);
+    let r = invoke(fp, () -> if (v) 42 else 0);
+    printLn(intToStr(r))
+}
+EOF
+run_native "p08_no_scheme_var_capture" "$TMP_DIR/p08_no_scheme_var_capture.sdr" "42"
 
 # ============================================================================
 # 4. Negative checks: effects, rigid KEff, type smuggling, KStar polymorphism, extern boundaries
@@ -394,13 +512,20 @@ def main(): Void = ()
 EOF
 expect_check_err "n11_extern_export_eff" "$TMP_DIR/n11_extern_export_eff.sdr" "error\[effect\]"
 
-# 4l. `extern init` performing an unhandled effect must be rejected
+# 4l. `extern init` performing an unhandled effect or declaring an explicit effect must be rejected
 cat > "$TMP_DIR/n12_extern_init_eff.sdr" <<'EOF'
 effect Ask { def ask(): Int }
 extern init def bad_init(): Void = { let _ = Ask.ask(); () }
 def main(): Void = ()
 EOF
 expect_check_err "n12_extern_init_eff" "$TMP_DIR/n12_extern_init_eff.sdr" "error\[effect\]"
+
+cat > "$TMP_DIR/n12b_extern_init_explicit_eff.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+extern init def bad_init(): Void / Ask = { let _ = Ask.ask(); () }
+def main(): Void = ()
+EOF
+expect_check_err "n12b_extern_init_explicit_eff" "$TMP_DIR/n12b_extern_init_explicit_eff.sdr" "error\[effect\].*'extern' export/init function"
 
 # 4m. `extern` import with effect row must be rejected
 cat > "$TMP_DIR/n13_extern_import_eff.sdr" <<'EOF'
@@ -425,6 +550,38 @@ extern ptr def bad_ep2(fp: CFnPtr ((() -> Void / Ask) -> Void), f: () -> Void): 
 def main(): Void = ()
 EOF
 expect_check_err "n15_extern_ptr_inner_mismatch" "$TMP_DIR/n15_extern_ptr_inner_mismatch.sdr" "error\[type\].*does not match"
+
+# 4p. CFnPtr invariance must NOT be weakened: `{Ask, Log}` must not unify with `Ask`
+cat > "$TMP_DIR/n16_cfnptr_invariant_row_mismatch.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+effect Ask { def ask(): Int }
+effect Log { def log(): Int }
+extern ptr def invoke(fp: CFnPtr ((() -> Int / Ask) -> Int), f: () -> Int / Ask): Int
+def handled(f: () -> Int / {Ask, Log}): Int =
+    match f() {
+        effect Ask.ask() -> resume(12),
+        effect Log.log() -> resume(30),
+    }
+def main(): Void = { let _ = invoke(fnPtrTyped(handled), () -> Ask.ask()); () }
+EOF
+expect_check_err "n16_cfnptr_invariant_row_mismatch" "$TMP_DIR/n16_cfnptr_invariant_row_mismatch.sdr" "error\[type\]"
+
+# 4q. Parameterized effect with KStar type var (`Emit a`) must still be rejected as value-polymorphic
+cat > "$TMP_DIR/n17_param_eff_val_var.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+effect Emit a { def emit(x: a): Void }
+def t(f: () -> Void / Emit a): Void / {} = match f() { effect Emit.emit(_) -> resume(()) }
+def main(): Void = { let _ = fnPtrTyped(t); () }
+EOF
+expect_check_err "n17_param_eff_val_var" "$TMP_DIR/n17_param_eff_val_var.sdr" "error\[type\].*monomorphic"
+
+# 4r. Value-polymorphic `def poly(x: e): e` with same-named caller local `let v: e = true` must still be rejected
+cat > "$TMP_DIR/n18_value_poly_same_name_local.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+def poly(x: e): e = x
+def main(): Void = { let v: e = true; let _ = (v, fnPtrTyped(poly)); () }
+EOF
+expect_check_err "n18_value_poly_same_name_local" "$TMP_DIR/n18_value_poly_same_name_local.sdr" "error\[type\].*monomorphic"
 
 # ============================================================================
 # 5. Compiler Invariant: Multi-module `.sdri` cache & `SIDRA_JOBS=1` vs `SIDRA_JOBS=4`
@@ -477,10 +634,31 @@ def main(): Void = {
 EOF
 
 (cd "$PKG_DIR" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" check >/dev/null)
+# Modify caller constant to exercise incremental `.sdri` cache reuse (`sdri_hit`) across modules
+cat > "$PKG_DIR/src/main.sdr" <<'EOF'
+use tramp.{__pkgTramp0, callViaTramp}
+use sys.ffi.fnPtrTyped
+use sys.gc.{pin, unpin}
+use std.str.intToStr
+
+effect Ask { def ask(): Int }
+
+extern ptr def invoke_typed0(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void
+
+def main(): Void = {
+    let acc = cell 0;
+    callViaTramp(() -> acc <- @acc + 21);
+    let h = pin(() -> acc <- @acc + 22);
+    invoke_typed0(fnPtrTyped(__pkgTramp0), h);
+    unpin(h);
+    let k = match Ask.ask() { effect Ask.ask() -> resume(0) };
+    printLn(intToStr(@acc + k))
+}
+EOF
 (cd "$PKG_DIR" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check >/dev/null)
-(cd "$PKG_DIR" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/pkg_j1$EXE_EXT")
-(cd "$PKG_DIR" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/pkg_j4$EXE_EXT")
-assert_eq "inv_pkg_jobs1" "42" "$("$TMP_DIR/pkg_j1$EXE_EXT")"
-assert_eq "inv_pkg_jobs4" "42" "$("$TMP_DIR/pkg_j4$EXE_EXT")"
+(cd "$PKG_DIR" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/pkg_j1$EXE_EXT")
+(cd "$PKG_DIR" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/pkg_j4$EXE_EXT")
+assert_eq "inv_pkg_jobs1" "43" "$("$TMP_DIR/pkg_j1$EXE_EXT")"
+assert_eq "inv_pkg_jobs4" "43" "$("$TMP_DIR/pkg_j4$EXE_EXT")"
 
 echo "PASS [effects_cfnptr]: all $PASS algebraic effects x cFnPtrTyped checks passed!"

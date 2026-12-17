@@ -12,7 +12,7 @@ use std.str.{intToStr, strJoin, strStartsWith}
 use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
 use ast.{
     Span,
-    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, tyEffEmpty, isEffEmptyType,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, tyEffEmpty, mkEffCons, isEffEmptyType,
     isModeVarName, isEffVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen,
     isOpaqueCapName, opaqueCapExtraConcepts, mkOpaqueCapType,
     hasAnyTypeVar, materializeFreshVarsInType, materializeFreshVarsInConstraints,
@@ -2832,8 +2832,8 @@ pub def unifyTypesWithOrigin(subst: TySubst, a0: Type, b0: Type, sp: Span, origi
             Ok(())
         },
         (TyVoid, TyVoid) -> Ok(()),
-        (TyCon(voidA), TyVoid) -> if (voidA == "Void") Ok(()) else Err(typeMismatchErrWithOrigin(sp, prettyType(a), "Void", origin)),
-        (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErrWithOrigin(sp, "Void", prettyType(b), origin)),
+        (TyCon(voidA), TyVoid) -> if (voidA == "Void" || voidA == "$EffEmpty") Ok(()) else Err(typeMismatchErrWithOrigin(sp, prettyType(a), "Void", origin)),
+        (TyVoid, TyCon(voidB)) -> if (voidB == "Void" || voidB == "$EffEmpty") Ok(()) else Err(typeMismatchErrWithOrigin(sp, "Void", prettyType(b), origin)),
         (TyCon(na), TyCon(nb)) ->
             if (na == nb) Ok(())
             else Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
@@ -2866,9 +2866,7 @@ pub def unifyTypesWithOrigin(subst: TySubst, a0: Type, b0: Type, sp: Span, origi
                 Err(typeErrNotes(sp, "expected " + intToStr(listLen(ps1)) + " argument(s), found " + intToStr(listLen(ps2)), originToNotes(origin), None))
             } else {
                 unifyTypesWithOrigin(subst, m1, m2, sp, origin)?;
-                if (!(isEffEmptyType(e1) && isEffEmptyType(e2))) {
-                    unifyTypesWithOrigin(subst, e1, e2, sp, origin)?
-                };
+                unifyEffRowsWithOrigin(subst, e1, e2, sp, origin)?;
                 unifyTypeListsWithOrigin(subst, ps1, ps2, sp, origin)?;
                 unifyTypesWithOrigin(subst, r1, r2, sp, origin)
             }
@@ -2878,11 +2876,201 @@ pub def unifyTypesWithOrigin(subst: TySubst, a0: Type, b0: Type, sp: Span, origi
                 Err(typeErrNotes(sp, "tuple has " + intToStr(listLen(es2)) + " element(s), expected " + intToStr(listLen(es1)), originToNotes(origin), None))
             } else unifyTypeListsWithOrigin(subst, es1, es2, sp, origin)
         },
+        (TyComp(TyComp(TyCon("$EffCons"), _), _), _) -> unifyEffRowsWithOrigin(subst, a, b, sp, origin),
+        (_, TyComp(TyComp(TyCon("$EffCons"), _), _)) -> unifyEffRowsWithOrigin(subst, a, b, sp, origin),
         (TyComp(b1, a1), TyComp(b2, a2)) -> {
             unifyTypesWithOrigin(subst, b1, b2, sp, origin)?;
             unifyTypesWithOrigin(subst, a1, a2, sp, origin)
         },
         _ -> Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
+    }
+}
+
+pub def unrollEffAtom(ty: Type): (String, List Type) = {
+    let cur = cell ty;
+    let argsRev: Cell (List Type) = cell Nil;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            TyComp(b, a) -> {
+                argsRev <- Cons(a, @argsRev);
+                cur <- b
+            },
+            _ -> done <- true,
+        }
+    };
+    let headName = match @cur {
+        TyCon(nm) -> nm,
+        _ -> "",
+    };
+    (headName, @argsRev)
+}
+
+pub def effAtomToType(effId: String, targs: List Type): Type =
+    composeTypes(Cons(TyCon(effId), targs))
+
+pub def insertSortedEffEntry(
+    entries: List (String, List Type),
+    effId: String,
+    targs: List Type
+): List (String, List Type) = match entries {
+    Nil -> [(effId, targs)],
+    Cons((k, ts), rest) ->
+        if (effId == k) entries
+        else if (effId < k) Cons((effId, targs), entries)
+        else Cons((k, ts), insertSortedEffEntry(rest, effId, targs)),
+}
+
+pub def mkCanonicalEffRow(entries: List (String, List Type), tailOpt: Option Type): Type = {
+    let sorted = cell Nil;
+    forEach(entries, entry -> {
+        let (en, ts) = entry;
+        sorted <- insertSortedEffEntry(@sorted, en, ts)
+    });
+    match (@sorted, tailOpt) {
+        (Nil, None) -> tyEffEmpty(),
+        (Nil, Some(t)) -> t,
+        (Cons((en, ts), Nil), None) -> effAtomToType(en, ts),
+        (es, _) -> {
+            let initTail = match tailOpt { Some(t) -> t, None -> tyEffEmpty() };
+            foldl(listRev(es), initTail, (acc, entry) -> {
+                let (en, ts) = entry;
+                mkEffCons(effAtomToType(en, ts), acc)
+            })
+        },
+    }
+}
+
+def unrollEffRowSubstRec(
+    subst: TySubst,
+    ty0: Type,
+    entriesAcc: Map String (List Type),
+    tailOut: Cell (Option Type),
+    sp: Span,
+    origin: ExpectedOrigin
+): Result Void String = {
+    let ty = zonkType(subst, ty0);
+    match ty {
+        TyVoid -> Ok(()),
+        TyCon(n) if (n == "$EffEmpty" || n == "$Error") -> Ok(()),
+        TyComp(TyComp(TyCon(c), head), tail) if (c == "$EffCons") -> {
+            unrollEffRowSubstRec(subst, head, entriesAcc, tailOut, sp, origin)?;
+            unrollEffRowSubstRec(subst, tail, entriesAcc, tailOut, sp, origin)
+        },
+        TyVar(_) -> {
+            tailOut <- Some(ty);
+            Ok(())
+        },
+        TyFresh(_) -> {
+            tailOut <- Some(ty);
+            Ok(())
+        },
+        _ -> {
+            let (en, ts) = unrollEffAtom(ty);
+            if (en == "" || en == "$EffEmpty") Ok(())
+            else match mapGet(entriesAcc, en) {
+                Some(prevTs) -> unifyTypeListsWithOrigin(subst, prevTs, ts, sp, origin),
+                None -> {
+                    mapInsert(entriesAcc, en, ts);
+                    Ok(())
+                },
+            }
+        },
+    }
+}
+
+def unrollEffRowSubst(
+    subst: TySubst,
+    ty: Type,
+    sp: Span,
+    origin: ExpectedOrigin
+): Result (List (String, List Type), Option Type) String = {
+    let acc: Map String (List Type) = mapNew();
+    let tailOut: Cell (Option Type) = cell None;
+    unrollEffRowSubstRec(subst, ty, acc, tailOut, sp, origin)?;
+    let sorted = cell Nil;
+    forEach(mapEntries(acc), entry -> {
+        let (en, ts) = entry;
+        sorted <- insertSortedEffEntry(@sorted, en, ts)
+    });
+    Ok((@sorted, @tailOut))
+}
+
+pub def unifyEffRowsWithOrigin(
+    subst: TySubst,
+    e10: Type,
+    e20: Type,
+    sp: Span,
+    origin: ExpectedOrigin
+): Result Void String = {
+    let e1 = zonkType(subst, e10);
+    let e2 = zonkType(subst, e20);
+    if (isEffEmptyType(e1) && isEffEmptyType(e2)) Ok(())
+    else match (e1, e2) {
+        (TyCon("$Error"), _) -> Ok(()),
+        (_, TyCon("$Error")) -> Ok(()),
+        (TyFresh(_), _) -> {
+            let (es2, t2) = unrollEffRowSubst(subst, e2, sp, origin)?;
+            unifyTypesWithOrigin(subst, e1, mkCanonicalEffRow(es2, t2), sp, origin)
+        },
+        (_, TyFresh(_)) -> {
+            let (es1, t1) = unrollEffRowSubst(subst, e1, sp, origin)?;
+            unifyTypesWithOrigin(subst, mkCanonicalEffRow(es1, t1), e2, sp, origin)
+        },
+        (TyVar(_), _) -> {
+            let (es2, t2) = unrollEffRowSubst(subst, e2, sp, origin)?;
+            unifyTypesWithOrigin(subst, e1, mkCanonicalEffRow(es2, t2), sp, origin)
+        },
+        (_, TyVar(_)) -> {
+            let (es1, t1) = unrollEffRowSubst(subst, e1, sp, origin)?;
+            unifyTypesWithOrigin(subst, mkCanonicalEffRow(es1, t1), e2, sp, origin)
+        },
+        _ -> {
+            let (es1, t1Opt) = unrollEffRowSubst(subst, e1, sp, origin)?;
+            let (es2, t2Opt) = unrollEffRowSubst(subst, e2, sp, origin)?;
+            let map2: Map String (List Type) = mapNew();
+            forEach(es2, entry -> { let (k, ts) = entry; mapInsert(map2, k, ts) });
+            let map1: Map String (List Type) = mapNew();
+            forEach(es1, entry -> { let (k, ts) = entry; mapInsert(map1, k, ts) });
+            let only1Rev: Cell (List (String, List Type)) = cell Nil;
+            tryForEach(es1, entry -> {
+                let (k, ts1) = entry;
+                match mapGet(map2, k) {
+                    Some(ts2) -> unifyTypeListsWithOrigin(subst, ts1, ts2, sp, origin),
+                    None -> { only1Rev <- Cons((k, ts1), @only1Rev); Ok(()) },
+                }
+            })?;
+            let only2Rev: Cell (List (String, List Type)) = cell Nil;
+            forEach(es2, entry -> {
+                let (k, ts2) = entry;
+                if (!mapContains(map1, k)) { only2Rev <- Cons((k, ts2), @only2Rev) }
+            });
+            let only1 = listRev(@only1Rev);
+            let only2 = listRev(@only2Rev);
+            let rowErr = () -> Err(typeMismatchErrWithOrigin(
+                sp,
+                prettyType(mkCanonicalEffRow(es1, t1Opt)),
+                prettyType(mkCanonicalEffRow(es2, t2Opt)),
+                origin
+            ));
+            match (only1, only2) {
+                (Nil, Nil) -> match (t1Opt, t2Opt) {
+                    (None, None) -> Ok(()),
+                    (Some(t1), None) -> unifyTypesWithOrigin(subst, t1, tyEffEmpty(), sp, origin),
+                    (None, Some(t2)) -> unifyTypesWithOrigin(subst, tyEffEmpty(), t2, sp, origin),
+                    (Some(t1), Some(t2)) -> unifyTypesWithOrigin(subst, t1, t2, sp, origin),
+                },
+                (Cons(_, _), Nil) -> match t2Opt {
+                    Some(t2) -> unifyTypesWithOrigin(subst, mkCanonicalEffRow(only1, t1Opt), t2, sp, origin),
+                    None -> rowErr(),
+                },
+                (Nil, Cons(_, _)) -> match t1Opt {
+                    Some(t1) -> unifyTypesWithOrigin(subst, t1, mkCanonicalEffRow(only2, t2Opt), sp, origin),
+                    None -> rowErr(),
+                },
+                (Cons(_, _), Cons(_, _)) -> rowErr(),
+            }
+        },
     }
 }
 
@@ -3124,8 +3312,7 @@ def kindParamIsEffAt(k: Kind, idx: Int): Bool = match k {
 }
 
 pub def adtParamIsEff(ctx: InferCtx, nm: String, paramIdx: Int): Bool =
-    if (!ctxHasEffects(ctx) && nm != "Resume") false
-    else match ctxGetTyConKind(ctx, nm) {
+    match ctxGetTyConKind(ctx, nm) {
         Some(k) -> kindParamIsEffAt(k, paramIdx),
         None -> false,
     }
