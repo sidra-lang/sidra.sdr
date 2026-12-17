@@ -383,6 +383,74 @@ def main(): Void = {
 EOF
 run_native "p08_no_scheme_var_capture" "$TMP_DIR/p08_no_scheme_var_capture.sdr" "42"
 
+# Dual open effect row unification (`{Ask | e1} ~ {Log | e2}`) in invariant `Cell`, both argument orders
+cat > "$TMP_DIR/p09a_dual_open_row_unify.sdr" <<'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+effect Log { def log(n: Int): Void }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def mkAskCell(): Cell (() -> Int / {Ask | e}) = cell (() -> Ask.ask())
+def mkLogCell(): Cell (() -> Int / {Log | e}) = cell (() -> { Log.log(7); 35 })
+def runBoth(): Int / {Ask, Log} = {
+    let (c1, c2) = pairSame(mkAskCell(), mkLogCell());
+    (@c1)() + (@c2)()
+}
+def main(): Void = {
+    let acc = cell 0;
+    let res = match runBoth() {
+        effect Ask.ask() -> resume(7),
+        effect Log.log(n) -> { acc <- @acc + n; resume(()) },
+    };
+    printLn(intToStr(res + @acc))
+}
+EOF
+run_native "p09a_dual_open_row_unify" "$TMP_DIR/p09a_dual_open_row_unify.sdr" "49"
+
+cat > "$TMP_DIR/p09b_dual_open_row_unify_swapped.sdr" <<'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+effect Log { def log(n: Int): Void }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def mkAskCell(): Cell (() -> Int / {Ask | e}) = cell (() -> Ask.ask())
+def mkLogCell(): Cell (() -> Int / {Log | e}) = cell (() -> { Log.log(7); 35 })
+def runBoth(): Int / {Ask, Log} = {
+    let (c1, c2) = pairSame(mkLogCell(), mkAskCell());
+    (@c1)() + (@c2)()
+}
+def main(): Void = {
+    let acc = cell 0;
+    let res = match runBoth() {
+        effect Ask.ask() -> resume(7),
+        effect Log.log(n) -> { acc <- @acc + n; resume(()) },
+    };
+    printLn(intToStr(res + @acc))
+}
+EOF
+run_native "p09b_dual_open_row_unify_swapped" "$TMP_DIR/p09b_dual_open_row_unify_swapped.sdr" "49"
+
+# Dual open row unification with parameterized effect (`{Emit a | e1} ~ {Emit Int, Ask | e2}`)
+cat > "$TMP_DIR/p09c_dual_open_param_eff.sdr" <<'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+effect Emit a { def emit(x: a): Void }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def mkEmitCell(): Cell (() -> Int / {Emit Int | e}) = cell (() -> { Emit.emit(12); 10 })
+def mkAskCell(): Cell (() -> Int / {Ask | e}) = cell (() -> Ask.ask())
+def runBoth(): Int / {Ask, Emit Int} = {
+    let (c1, c2) = pairSame(mkEmitCell(), mkAskCell());
+    (@c1)() + (@c2)()
+}
+def main(): Void = {
+    let emitted = cell 0;
+    let res = match runBoth() {
+        effect Ask.ask() -> resume(20),
+        effect Emit.emit(v) -> { emitted <- @emitted + v; resume(()) },
+    };
+    printLn(intToStr(res + @emitted))
+}
+EOF
+run_native "p09c_dual_open_param_eff" "$TMP_DIR/p09c_dual_open_param_eff.sdr" "42"
+
 # ============================================================================
 # 4. Negative checks: effects, rigid KEff, type smuggling, KStar polymorphism, extern boundaries
 # ============================================================================
@@ -582,6 +650,95 @@ def poly(x: e): e = x
 def main(): Void = { let v: e = true; let _ = (v, fnPtrTyped(poly)); () }
 EOF
 expect_check_err "n18_value_poly_same_name_local" "$TMP_DIR/n18_value_poly_same_name_local.sdr" "error\[type\].*monomorphic"
+
+# 4s. Dual open row unification must still require handling BOTH effects (`Log` unhandled)
+cat > "$TMP_DIR/n19_dual_open_missing_handler.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+effect Log { def log(n: Int): Void }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def mkAskCell(): Cell (() -> Int / {Ask | e}) = cell (() -> Ask.ask())
+def mkLogCell(): Cell (() -> Int / {Log | e}) = cell (() -> { Log.log(1); 2 })
+def bad(): Int / Ask = {
+    let (c1, c2) = pairSame(mkAskCell(), mkLogCell());
+    (@c1)() + (@c2)()
+}
+def main(): Void = ()
+EOF
+expect_check_err "n19_dual_open_missing_handler" "$TMP_DIR/n19_dual_open_missing_handler.sdr" "error\[effect\]"
+
+# 4t. Dual open rows sharing the SAME tail variable (`{Ask | e} ~ {Log | e}`) must be rejected cleanly
+cat > "$TMP_DIR/n20_dual_open_same_tail.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+effect Log { def log(n: Int): Void }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def badSameTail(c1: Cell (() -> Int / {Ask | e}), c2: Cell (() -> Int / {Log | e})): Int = {
+    let _ = pairSame(c1, c2);
+    0
+}
+def main(): Void = ()
+EOF
+expect_check_err "n20_dual_open_same_tail" "$TMP_DIR/n20_dual_open_same_tail.sdr" "error\[type\]"
+
+# 4u. Multiple distinct row tails must be rejected (at most one row tail variable)
+cat > "$TMP_DIR/n21_multi_tail_row.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+def badMultiTail(f: () -> Int / {Ask, e1 | e2}): Int / {Ask | e2} = f()
+def main(): Void = ()
+EOF
+expect_check_err "n21_multi_tail_row" "$TMP_DIR/n21_multi_tail_row.sdr" "error\[(syntax|effect)\]"
+
+# 4v. Cross-kind isolation: `Void` (`KStar`) and `{}` / `$EffEmpty` (`KEff`) must never unify
+cat > "$TMP_DIR/n22_cross_kind_void_in_eff_row.sdr" <<'EOF'
+def bad(): Int / Void = 1
+def main(): Void = ()
+EOF
+expect_check_err "n22_cross_kind_void_in_eff_row" "$TMP_DIR/n22_cross_kind_void_in_eff_row.sdr" "error\[(syntax|type)\]"
+
+cat > "$TMP_DIR/n23_cross_kind_void_in_keff.sdr" <<'EOF'
+data EffBox e { f: () -> Int / e }
+def bad(b: EffBox Void): Void = ()
+def main(): Void = ()
+EOF
+expect_check_err "n23_cross_kind_void_in_keff" "$TMP_DIR/n23_cross_kind_void_in_keff.sdr" "error\[type\].*[Kk]ind"
+
+cat > "$TMP_DIR/n24_cross_kind_effempty_alias.sdr" <<'EOF'
+type PureRow = {}
+def bad(x: PureRow): Void = x
+def main(): Void = ()
+EOF
+expect_check_err "n24_cross_kind_effempty_alias" "$TMP_DIR/n24_cross_kind_effempty_alias.sdr" "error\[(syntax|type)\]"
+
+cat > "$TMP_DIR/n25_cross_kind_void_vs_effempty_hkt.sdr" <<'EOF'
+data EffBox e { f: () -> Int / e }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def bad(a: EffBox {}, b: EffBox Void): Void = { let _ = pairSame(a, b); () }
+def main(): Void = ()
+EOF
+expect_check_err "n25_cross_kind_void_vs_effempty_hkt" "$TMP_DIR/n25_cross_kind_void_vs_effempty_hkt.sdr" "error\[type\]"
+
+cat > "$TMP_DIR/n26_cross_kind_shared_tyvar.sdr" <<'EOF'
+def bad(x: a, f: () -> Int / a): Void = ()
+def main(): Void = ()
+EOF
+expect_check_err "n26_cross_kind_shared_tyvar" "$TMP_DIR/n26_cross_kind_shared_tyvar.sdr" "error\[type\].*[Kk]ind"
+
+# 4w. Dual open row unification propagates the union `{Ask, Log | r}` back to callers: passing closed `Ask`/`Log` cells must fail
+cat > "$TMP_DIR/n27_dual_open_union_rejects_closed.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+effect Log { def log(n: Int): Void }
+def pairSame(a: x, b: x): (x, x) = (a, b)
+def takeDualOpen(c1: Cell (() -> Int / {Ask | e1}), c2: Cell (() -> Int / {Log | e2})): Int = {
+    let _ = pairSame(c1, c2);
+    0
+}
+def main(): Void = {
+    let c1: Cell (() -> Int / Ask) = cell (() -> Ask.ask());
+    let c2: Cell (() -> Int / Log) = cell (() -> { Log.log(1); 2 });
+    let _ = takeDualOpen(c1, c2);
+    ()
+}
+EOF
+expect_check_err "n27_dual_open_union_rejects_closed" "$TMP_DIR/n27_dual_open_union_rejects_closed.sdr" "error\[type\]"
 
 # ============================================================================
 # 5. Compiler Invariant: Multi-module `.sdri` cache & `SIDRA_JOBS=1` vs `SIDRA_JOBS=4`
