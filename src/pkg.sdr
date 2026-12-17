@@ -11,10 +11,10 @@ use std.option.{Option, Some, None, mapOption}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.str.{
-    intToStr, strStartsWith, strEndsWith, strContains, strTrim, strSplitChar,
+    intToStr, strStartsWith, strEndsWith, strContains, strTrim, strSplitChar, strJoin,
     strIndexOfByte, parseInt
 }
-use std.str.{isAlphaNumByte, isIdentContByte, isSpaceByte}
+use std.str.{isAlphaByte, isAlphaNumByte, isIdentContByte, isSpaceByte}
 use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushStr, bytesPushBytes, bytesToString}
 use std.path.{isAbsPath, pathJoin, pathDirname, pathBasename, pathStem}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
@@ -3067,10 +3067,309 @@ def runTestTargetsParallel(items: List TestExecItem, projDir: String, maxW: Int)
     }
 }
 
-pub def cmdTest(rtOverrideOpt: Option String, cbs: CompileCallbacks): Result Void String = {
+data TestCliOpts {
+    tcoFilter: Option String,
+    tcoTargets: List String,
+}
+
+def parseTestSubArgs(subArgs: List String): Result TestCliOpts String = {
+    let filterOpt: Cell (Option String) = cell None;
+    let targetsRev: Cell (List String) = cell Nil;
+    let afterDashDash = cell false;
+    let errOpt: Cell (Option String) = cell None;
+    let cur = cell subArgs;
+    while (match @errOpt { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(a, r) ->
+                if (@afterDashDash) {
+                    targetsRev <- Cons(a, @targetsRev);
+                    cur <- r
+                } else if (a == "--") {
+                    afterDashDash <- true;
+                    cur <- r
+                } else if (a == "--filter") {
+                    match r {
+                        Cons(pat, r2) ->
+                            if (strLen(pat) == 0) errOpt <- Some("empty pattern after '--filter'")
+                            else {
+                                filterOpt <- Some(pat);
+                                cur <- r2
+                            },
+                        Nil -> errOpt <- Some("missing pattern after '--filter'"),
+                    }
+                } else if (strStartsWith(a, "--filter=")) {
+                    let pat = strSlice(a, 9, strLen(a));
+                    if (strLen(pat) == 0) errOpt <- Some("empty pattern after '--filter='")
+                    else {
+                        filterOpt <- Some(pat);
+                        cur <- r
+                    }
+                } else if (a == "--timeout" || strStartsWith(a, "--timeout=")) {
+                    errOpt <- Some("'--timeout' is only supported with 'sidra test --doc'")
+                } else if (strStartsWith(a, "-")) {
+                    errOpt <- Some("unknown option for 'sidra test': '" + a + "'")
+                } else {
+                    targetsRev <- Cons(a, @targetsRev);
+                    cur <- r
+                },
+            Nil -> (),
+        }
+    };
+    match @errOpt {
+        Some(e) -> Err(e),
+        None -> Ok(TestCliOpts {
+            tcoFilter: @filterOpt,
+            tcoTargets: listRev(@targetsRev),
+        }),
+    }
+}
+
+data TestTargetEntry {
+    tteIdx: Int,
+    tteOrig: String,
+    tteRealAbs: String,
+    tteFilterRel: String,
+    tteExists: Bool,
+}
+
+def toForwardSlashes(p: String): String =
+    if (hostOs() != "windows") p
+    else {
+        let n = strLen(p);
+        let b = bytesNew();
+        let i = cell 0;
+        while (@i < n) {
+            let c = strByteAt(p, @i);
+            bytesPushByte(b, if (c == 92) 47 else c);
+            i <- @i + 1
+        };
+        bytesToString(b)
+    }
+
+def splitPathRoot(s: String): (String, String, Bool) =
+    if (hostOs() == "windows" && strLen(s) >= 2 && isAlphaByte(strByteAt(s, 0)) && strByteAt(s, 1) == 58) {
+        let b0 = strByteAt(s, 0);
+        let drv = bytesNew();
+        bytesPushByte(drv, if (b0 >= 97 && b0 <= 122) b0 - 32 else b0);
+        bytesPushByte(drv, 58);
+        if (strLen(s) >= 3 && strByteAt(s, 2) == 47) {
+            bytesPushByte(drv, 47);
+            (bytesToString(drv), strSlice(s, 3, strLen(s)), true)
+        } else {
+            (bytesToString(drv), strSlice(s, 2, strLen(s)), false)
+        }
+    } else if (strStartsWith(s, "/")) {
+        ("/", strSlice(s, 1, strLen(s)), true)
+    } else {
+        ("", s, false)
+    }
+
+def cleanRealAbs(raw: String): String = {
+    let s = toForwardSlashes(raw);
+    let (root, rest, isAbs) = splitPathRoot(s);
+    if (!isAbs) s
+    else {
+        let hi = cell strLen(rest);
+        while (@hi > 0 && strByteAt(rest, @hi - 1) == 47) {
+            hi <- @hi - 1
+        };
+        root + strSlice(rest, 0, @hi)
+    }
+}
+
+def filterRelFromReal(projReal: String, targetReal: String): String = {
+    let (rootA, restA, isAbsA) = splitPathRoot(projReal);
+    let (rootB, restB, isAbsB) = splitPathRoot(targetReal);
+    if (!isAbsA || !isAbsB || rootA != rootB) targetReal
+    else {
+        let a = cell listFilter(strSplitChar(restA, '/'), seg -> strLen(seg) > 0);
+        let b = cell listFilter(strSplitChar(restB, '/'), seg -> strLen(seg) > 0);
+        let eq = cell true;
+        while (@eq) {
+            match (@a, @b) {
+                (Cons(ha, ta), Cons(hb, tb)) if (ha == hb) -> { a <- ta; b <- tb },
+                _ -> eq <- false,
+            }
+        };
+        let ups = listMap(@a, _ -> "..");
+        strJoin(listAppend(ups, @b), "/")
+    }
+}
+
+def matchRealDir(entries: List TestTargetEntry, dirReal: String): List TestTargetEntry = {
+    let prefix = if (strEndsWith(dirReal, "/")) dirReal else dirReal + "/";
+    listFilter(entries, e -> strStartsWith(e.tteRealAbs, prefix))
+}
+
+def matchMissingBasis(
+    entries: List TestTargetEntry,
+    candPath: String,
+    dirOnly: Bool,
+    allowDir: Bool
+): List TestTargetEntry = {
+    let missing = listFilter(entries, e -> !e.tteExists);
+    match missing {
+        Nil -> Nil,
+        _ -> {
+            let candAbs = cleanRealAbs(absPath(candPath));
+            let exact = if (dirOnly) Nil else listFilter(missing, e -> e.tteRealAbs == candAbs);
+            match exact {
+                Cons(_, _) -> exact,
+                Nil -> if (allowDir) matchRealDir(missing, candAbs) else Nil,
+            }
+        },
+    }
+}
+
+def matchRealBasis(
+    entries: List TestTargetEntry,
+    candPath: String,
+    rawSlash: String,
+    dirOnly: Bool
+): List TestTargetEntry = {
+    let exactHits = match hostRealpath(candPath) {
+        Some(rp) -> {
+            let real = cleanRealAbs(rp);
+            if (isDir(rp)) matchRealDir(entries, real)
+            else if (dirOnly) Nil
+            else listFilter(entries, e -> e.tteRealAbs == real)
+        },
+        None -> matchMissingBasis(entries, candPath, dirOnly, true),
+    };
+    match exactHits {
+        Cons(_, _) -> exactHits,
+        Nil ->
+            if (dirOnly || strEndsWith(rawSlash, ".sdr")) Nil
+            else {
+                let sdrPath = candPath + ".sdr";
+                match hostRealpath(sdrPath) {
+                    Some(rp) -> {
+                        let real = cleanRealAbs(rp);
+                        if (isDir(rp)) Nil
+                        else listFilter(entries, e -> e.tteRealAbs == real)
+                    },
+                    None -> matchMissingBasis(entries, sdrPath, false, false),
+                }
+            },
+    }
+}
+
+def resolveOneTestTarget(
+    entries: List TestTargetEntry,
+    projReal: String,
+    cwdReal: String,
+    rawTarget: String
+): Result (List TestTargetEntry) String =
+    if (strLen(rawTarget) == 0) Err("test target not found: ''")
+    else {
+        let rawSlash = toForwardSlashes(rawTarget);
+        let dirOnly =
+            strEndsWith(rawSlash, "/")
+            || rawSlash == "."
+            || rawSlash == ".."
+            || strEndsWith(rawSlash, "/.")
+            || strEndsWith(rawSlash, "/..");
+        let hasSep = strContains(rawSlash, "/");
+        let isAnchored =
+            isAbsPath(rawTarget)
+            || rawSlash == "."
+            || rawSlash == ".."
+            || strStartsWith(rawSlash, "./")
+            || strStartsWith(rawSlash, "../");
+
+        let matched =
+            if (isAnchored) {
+                matchRealBasis(entries, rawTarget, rawSlash, dirOnly)
+            } else {
+                // Strict priority order (first matching basis wins; never union across bases):
+                // 1) CWD-relative (when invoked from a subdirectory)
+                let m1 =
+                    if (cwdReal == projReal) Nil
+                    else matchRealBasis(entries, rawTarget, rawSlash, dirOnly);
+                match m1 {
+                    Cons(_, _) -> m1,
+                    Nil -> {
+                        // 2) Project-relative
+                        let m2 = matchRealBasis(entries, pathJoin(projReal, rawTarget), rawSlash, dirOnly);
+                        match m2 {
+                            Cons(_, _) -> m2,
+                            Nil -> {
+                                // 3) `tests/`-relative
+                                let m3 = matchRealBasis(entries, pathJoin(pathJoin(projReal, "tests"), rawTarget), rawSlash, dirOnly);
+                                match m3 {
+                                    Cons(_, _) -> m3,
+                                    Nil ->
+                                        // 4) Bare basename / stem across all discovered targets
+                                        if (hasSep || dirOnly) Nil
+                                        else listFilter(entries, e ->
+                                            pathBasename(e.tteRealAbs) == rawSlash
+                                            || pathStem(e.tteRealAbs) == rawSlash
+                                            || pathBasename(e.tteOrig) == rawSlash
+                                            || pathStem(e.tteOrig) == rawSlash
+                                        ),
+                                }
+                            },
+                        }
+                    },
+                }
+            };
+        match matched {
+            Nil -> Err("test target not found: '" + rawTarget + "'"),
+            _ -> Ok(matched),
+        }
+    }
+
+def selectTestFiles(projDir: String, allTestFiles: List String, cli: TestCliOpts): Result (List String) String = {
+    let projReal = cleanRealAbs(absPath(projDir));
+    let cwdReal = cleanRealAbs(absPath("."));
+    let nextIdx = cell 0;
+    let entries = listMap(allTestFiles, tf -> {
+        let i = @nextIdx;
+        nextIdx <- i + 1;
+        let (tfReal, exists) = match hostRealpath(tf) {
+            Some(rp) -> (cleanRealAbs(rp), true),
+            None -> (cleanRealAbs(absPath(tf)), false),
+        };
+        TestTargetEntry {
+            tteIdx: i,
+            tteOrig: tf,
+            tteRealAbs: tfReal,
+            tteFilterRel: filterRelFromReal(projReal, tfReal),
+            tteExists: exists,
+        }
+    });
+    let afterTargets = match cli.tcoTargets {
+        Nil -> entries,
+        targets -> {
+            let chosen: Map String Bool = mapNew();
+            tryForEach(targets, t -> {
+                let hits = resolveOneTestTarget(entries, projReal, cwdReal, t)?;
+                forEach(hits, h -> mapInsert(chosen, intToStr(h.tteIdx), true));
+                Ok(())
+            })?;
+            listFilter(entries, e -> mapContains(chosen, intToStr(e.tteIdx)))
+        },
+    };
+    let finalEntries = match cli.tcoFilter {
+        None -> Ok(afterTargets),
+        Some(pat) -> {
+            let patNorm = toForwardSlashes(pat);
+            let matched = listFilter(afterTargets, e -> strContains(e.tteFilterRel, patNorm));
+            match matched {
+                Nil -> Err("no test targets matched filter '" + pat + "'"),
+                _ -> Ok(matched),
+            }
+        },
+    }?;
+    Ok(listMap(finalEntries, e -> e.tteOrig))
+}
+
+pub def cmdTest(subArgs: List String, rtOverrideOpt: Option String, cbs: CompileCallbacks): Result Void String = {
+    let cli = parseTestSubArgs(subArgs)?;
     let projDir = requireProjectRoot("no sidra.toml found in current or parent directories")?;
     let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
-    let testFiles = discoverTestFiles(projDir, rootMf)?;
+    let allTestFiles = discoverTestFiles(projDir, rootMf)?;
+    let testFiles = selectTestFiles(projDir, allTestFiles, cli)?;
 
     // Expose the project itself as an importable package `<rootMf.mfName>` to its own `tests/*.sdr`,
     // AND allow `tests/` helper modules to be imported directly!
