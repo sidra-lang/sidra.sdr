@@ -63,10 +63,19 @@ trap 'if [ -n "${SIDRA_TEST_CLEANUP:-}" ]; then eval "$SIDRA_TEST_CLEANUP"; fi; 
 
 PASS=0
 
+_lt_strip_crlf() {
+    _lt_cr="$(printf '\r')"
+    printf '%s' "$1" | sed "s/${_lt_cr}\$//"
+}
+
 assert_eq() {
     _lt_name="$1"
-    _lt_expected="$(printf '%s' "$2" | tr -d '\r')"
-    _lt_actual="$(printf '%s' "$3" | tr -d '\r')"
+    _lt_expected="$2"
+    _lt_actual="$3"
+    if [ "${IS_WIN:-0}" = "1" ]; then
+        _lt_expected="$(_lt_strip_crlf "$_lt_expected")"
+        _lt_actual="$(_lt_strip_crlf "$_lt_actual")"
+    fi
     if [ "$_lt_expected" != "$_lt_actual" ]; then
         echo "FAIL [$_lt_name]: expected '$_lt_expected', got '$_lt_actual'" >&2
         exit 1

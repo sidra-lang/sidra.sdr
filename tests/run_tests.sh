@@ -3014,6 +3014,43 @@ if [ "$RC_NO_PROJ" -eq 0 ]; then
     echo "FAIL [eval_no_project]: expected --no-project to isolate eval from enclosing sidra.toml" >&2
     exit 1
 fi
+# Project-context stdin (`run -`, `eval -`) & REPL auto-attach local sidra.toml + path deps without remote fetch
+OUT_PROJ_RUN_STDIN="$(cd "$T32_PROJ" && printf 'use sys.env.argAt\nuse t32proj.projVal\nprintLn(projVal() + ":" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" run --runtime "$ABS_RT_32" - stdinarg)"
+if [ "$OUT_PROJ_RUN_STDIN" != "from-proj+from-dep:stdinarg" ]; then
+    echo "FAIL [run_stdin_proj_auto]: expected 'from-proj+from-dep:stdinarg', got '$OUT_PROJ_RUN_STDIN'" >&2
+    exit 1
+fi
+set +e
+(cd "$T32_PROJ" && printf 'use t32proj.projVal\nprintLn(projVal())\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" run --no-project --runtime "$ABS_RT_32" - >/dev/null 2>&1)
+RC_RUN_STDIN_NOPROJ=$?
+set -e
+if [ "$RC_RUN_STDIN_NOPROJ" -eq 0 ]; then
+    echo "FAIL [run_stdin_no_project]: expected --no-project to isolate run - from enclosing sidra.toml" >&2
+    exit 1
+fi
+OUT_PROJ_EVAL_STDIN="$(cd "$T32_PROJ" && printf 'use sys.env.argAt\nuse t32proj.projVal\nprintLn(projVal() + ":" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" eval --dev --no-cache --runtime "$ABS_RT_32" - stdinarg)"
+if [ "$OUT_PROJ_EVAL_STDIN" != "from-proj+from-dep:stdinarg" ]; then
+    echo "FAIL [eval_stdin_proj_auto]: expected 'from-proj+from-dep:stdinarg', got '$OUT_PROJ_EVAL_STDIN'" >&2
+    exit 1
+fi
+set +e
+(cd "$T32_PROJ" && printf 'use t32proj.projVal\nprintLn(projVal())\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" eval --no-project --dev --no-cache --runtime "$ABS_RT_32" - >/dev/null 2>&1)
+RC_EVAL_STDIN_NOPROJ=$?
+set -e
+if [ "$RC_EVAL_STDIN_NOPROJ" -eq 0 ]; then
+    echo "FAIL [eval_stdin_no_project]: expected --no-project to isolate eval - from enclosing sidra.toml" >&2
+    exit 1
+fi
+OUT_PROJ_REPL="$(cd "$T32_PROJ" && printf 'use t32proj.projVal\nprojVal()\n:q\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" repl 2>/dev/null)"
+if ! printf '%s' "$OUT_PROJ_REPL" | grep -Fq '=> "from-proj+from-dep" : String'; then
+    echo "FAIL [repl_proj_auto]: expected '=> \"from-proj+from-dep\" : String' in:\n$OUT_PROJ_REPL" >&2
+    exit 1
+fi
+OUT_NOPROJ_REPL="$(cd "$T32_PROJ" && printf 'use t32proj.projVal\nprojVal()\n:q\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" repl --no-project 2>&1)"
+if printf '%s' "$OUT_NOPROJ_REPL" | grep -Fq 'from-proj+from-dep' || ! printf '%s' "$OUT_NOPROJ_REPL" | grep -Eq 'error|Unknown|not found|Cannot'; then
+    echo "FAIL [repl_no_project]: expected import error without project value, got:\n$OUT_NOPROJ_REPL" >&2
+    exit 1
+fi
 
 # 32g: Script cache eviction (`SIDRA_SCRIPT_CACHE_MAX`) & buffered I/O
 EVICT_HOME="$TMP_DIR/evict_home"
@@ -3235,13 +3272,43 @@ if [ "$OUT_USER_SIMD" != "ok" ]; then
     echo "FAIL [user_simd_adt_not_vector]: expected 'ok', got '$OUT_USER_SIMD'" >&2
     exit 1
 fi
-OUT_REPL="$(printf '1 + 2\nit * 10\nlet c = cellNew(0)\ncellSet(c, 99)\ncellGet(c)\ndata Box { val: Int }\nBox { val: 7 }\ndef sq(n: Int): Int = n * n\nsq(6)\ndef sq(n: Int): Int = n * n * n\nsq(3)\n{\n  let a = 10;\n  a + 5\n}\n:t [1, 2, 3]\n:i Box\n:env\nunknown_sym_should_fail\ncellGet(c)\n:reset\n:q\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" repl --no-project 2>/dev/null)"
-for expect in "=> 3 : Int" "=> 30 : Int" "let c : Cell Int = Cell(0)" "=> 99 : Int" "=> Box { val: 7 } : Box" "=> 36 : Int" "=> 27 : Int" "=> 15 : Int" "[1, 2, 3] : List Int" "data Box" "Session reset."; do
+# Run REPL inside a local zero-remote-dep project so project-context startup & imports are covered without GitHub fetches
+REPL_PROJ="$TMP_DIR/repl_proj"
+mkdir -p "$REPL_PROJ/src"
+cat > "$REPL_PROJ/sidra.toml" << 'EOF'
+name = "replproj"
+version = "0.1.0"
+EOF
+cat > "$REPL_PROJ/src/replproj.sdr" << 'EOF'
+pub def projTag(): String = "repl-proj-ok"
+EOF
+ABS_SIDRA_323="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+OUT_REPL="$(cd "$REPL_PROJ" && printf 'use replproj.projTag\nprojTag()\n1 + 2\nit * 10\nlet c = cellNew(0)\ncellSet(c, 99)\ncellGet(c)\ndata Box { val: Int }\nBox { val: 7 }\ndef sq(n: Int): Int = n * n\nsq(6)\ndef sq(n: Int): Int = n * n * n\nsq(3)\n{\n  let a = 10;\n  a + 5\n}\n:t [1, 2, 3]\n:i Box\n:env\nunknown_sym_should_fail\ncellGet(c)\n:reset\n:q\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_323" repl 2>/dev/null)"
+for expect in '=> "repl-proj-ok" : String' "=> 3 : Int" "=> 30 : Int" "let c : Cell Int = Cell(0)" "=> 99 : Int" "=> Box { val: 7 } : Box" "=> 36 : Int" "=> 27 : Int" "=> 15 : Int" "[1, 2, 3] : List Int" "data Box" "Session reset."; do
     if ! printf '%s' "$OUT_REPL" | grep -Fq "$expect"; then
         echo "FAIL [m2_repl]: missing expected output '$expect' in:\n$OUT_REPL" >&2
         exit 1
     fi
 done
+# Self-check shared tests/lib_test.sh `assert_eq` CR handling:
+# - interior `\r` MUST fail on both POSIX and Windows (`IS_WIN=1`)
+# - CRLF line endings normalize ONLY when `IS_WIN=1`
+if sh -c '. tests/lib_test.sh; IS_WIN=0; assert_eq cr_posix "42" "$(printf "4\r2")"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_posix]: assert_eq unexpectedly accepted interior CR on POSIX" >&2
+    exit 1
+fi
+if sh -c '. tests/lib_test.sh; IS_WIN=0; assert_eq cr_posix_eol "42" "$(printf "42\r")"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_posix_eol]: assert_eq unexpectedly stripped trailing CR on POSIX" >&2
+    exit 1
+fi
+if sh -c '. tests/lib_test.sh; IS_WIN=1; assert_eq cr_win_mid "42" "$(printf "4\r2")"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_win_mid]: assert_eq unexpectedly accepted interior CR on Windows" >&2
+    exit 1
+fi
+if ! sh -c '. tests/lib_test.sh; IS_WIN=1; assert_eq cr_win_eol "$(printf "a\nb")" "$(printf "a\r\nb\r")"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_win_eol]: assert_eq failed to normalize CRLF line endings on Windows" >&2
+    exit 1
+fi
 # Verify REPL handles desugared cell/@/<- both directly and via imported modules
 mkdir -p "$TMP_DIR/repl_cell_mod"
 cat > "$TMP_DIR/repl_cell_mod/cellhelper.sdr" << 'EOF'

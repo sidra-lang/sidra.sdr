@@ -214,6 +214,10 @@ def main():
             else:
                 parallel_sections.append((idx, title, body))
 
+        if filter_pat and not parallel_sections and not serial_sections:
+            sys.stderr.write(f"FAIL [SIDRA_TEST_FILTER]: pattern '{filter_pat}' matched 0 test sections.\n")
+            sys.exit(1)
+
         # Longest Processing Time first to minimize tail latency.
         # Weight sections by both inline line count and any referenced external
         # tests/*.{sh,py,sdr} suite sizes so heavy external wrappers start first
