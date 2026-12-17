@@ -49,7 +49,7 @@ SANITIZER_RE = re.compile(
 
 SMT_RE = re.compile(
     r"^(?:"
-    r"src/(?:verify\.sdr|verify/|core\.sdr|core/|infer\.sdr|infer/|parser\.sdr|ast\.sdr|sidra\.sdr)"
+    r"src/(?:verify\.sdr|verify/|core\.sdr|core/|infer\.sdr|infer/|parser\.sdr|ast\.sdr|sidra\.sdr|loader\.sdr|sdri_cache\.sdr|build_cache\.sdr|cache_bin\.sdr)"
     r"|runtime/src/"
     r"|stdlib/"
     r"|tests/test_verify\.py$"
@@ -62,7 +62,8 @@ SMT_RE = re.compile(
 WINDOWS_RE = re.compile(
     r"^(?:"
     r"runtime/"
-    r"|src/(?:codegen\.sdr|codegen/|sidra\.sdr|pkg\.sdr|host_ffi\.sdr|loader\.sdr)"
+    r"|tests/"
+    r"|src/(?:codegen\.sdr|codegen/|sidra\.sdr|pkg\.sdr|host_ffi\.sdr|loader\.sdr|sdri_cache\.sdr|build_cache\.sdr|dev_cgu_cache\.sdr|cache_bin\.sdr)"
     r"|stdlib/sys/"
     r"|Makefile$"
     r"|scripts/package_release\.sh$"
@@ -78,10 +79,14 @@ MACOS_RE = re.compile(
     r")"
 )
 
-ECOSYSTEM_RE = re.compile(
+# Fail-closed Ecosystem rule: any `src/` file triggers Ecosystem CI EXCEPT pure tooling/guide-only files.
+ECOSYSTEM_SRC_EXEMPT_RE = re.compile(
+    r"^src/(?:fmt\.sdr|doc\.sdr|repl\.sdr|lsp\.sdr|guide_bundle\.sdr)$"
+)
+
+ECOSYSTEM_NON_SRC_RE = re.compile(
     r"^(?:"
-    r"src/(?:lexer\.sdr|parser\.sdr|ast\.sdr|infer\.sdr|infer/|core\.sdr|core/|codegen\.sdr|codegen/|loader\.sdr|pkg\.sdr|sidra\.sdr|stdlib_bundle\.sdr)"
-    r"|stdlib/"
+    r"stdlib/"
     r"|runtime/"
     r"|Makefile$"
     r"|sidra\.toml$"
@@ -91,6 +96,12 @@ ECOSYSTEM_RE = re.compile(
     r"|\.github/(?:ecosystem\.json|workflows/ecosystem\.yml|workflows/ci\.yml|actions/)"
     r")"
 )
+
+
+def matches_ecosystem(path: str) -> bool:
+    if path.startswith("src/"):
+        return not bool(ECOSYSTEM_SRC_EXEMPT_RE.match(path))
+    return bool(ECOSYSTEM_NON_SRC_RE.match(path))
 
 
 def classify(
@@ -140,7 +151,7 @@ def classify(
     run_smt = ("run-verify" in labels) or any(SMT_RE.match(f) for f in files)
     run_windows = ("run-windows" in labels) or any(WINDOWS_RE.match(f) for f in files)
     run_macos = ("run-macos" in labels) or any(MACOS_RE.match(f) for f in files)
-    run_ecosystem = ("run-ecosystem" in labels) or any(ECOSYSTEM_RE.match(f) for f in files)
+    run_ecosystem = ("run-ecosystem" in labels) or any(matches_ecosystem(f) for f in files)
 
     # Pure docs PR: skip everything cleanly (docs check already ran in this job).
     if not any_non_doc and not (
