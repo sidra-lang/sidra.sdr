@@ -13,8 +13,23 @@ import tempfile
 from pathlib import Path
 
 
-def run(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, env=env)
+def run(
+    cmd: list[str],
+    env: dict[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if (
+        len(cmd) >= 2
+        and cmd[1] == "verify"
+        and "--timeout" not in cmd
+        and "--help" not in cmd
+        and "-h" not in cmd
+    ):
+        # Z3's `--timeout` is wall-clock ms (default 5000ms); give parallel
+        # worker runs headroom on heavy 64-bit BV queries (e.g. popcount/rand)
+        # without adding any latency to queries that prove quickly.
+        cmd = [cmd[0], "verify", "--timeout", "15000", *cmd[2:]]
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd)
 
 
 def fn_ir_block(ir_text: str, fn_name: str) -> str:
@@ -3954,15 +3969,16 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
 
 
 
-def _run_d2(sidra: str, runtime: str, repo_root: Path) -> None:
+def _run_d2(sidra: str, runtime: str, repo_root: Path, concurrent_pool: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="sidra_d2_") as td2:
         tmp2 = Path(td2)
         d2_env = os.environ.copy()
         d2_env["SIDRA_CACHE_DIR"] = str(tmp2 / "cache")
-        if d2_env.get("SIDRA_VERIFY_CONCURRENT") == "1" and not d2_env.get("SIDRA_JOBS"):
+        if (concurrent_pool or d2_env.get("SIDRA_VERIFY_CONCURRENT") == "1") and not d2_env.get("SIDRA_JOBS"):
             # Avoid spawning N parallel CGU clang jobs inside _run_d2 while other
-            # test sections and Z3 workers are already saturating the host cores.
-            d2_env["SIDRA_JOBS"] = "2"
+            # test sections and Z3 workers are running concurrently on the host.
+            d2_jobs = 1 if (os.cpu_count() or 4) <= 2 else 2
+            d2_env["SIDRA_JOBS"] = str(d2_jobs)
         checked_bin = tmp2 / ("sidra_checked.exe" if sys.platform == "win32" else "sidra_checked")
         r_chk_build = run([
             sidra, "--contracts=check", "--src-root", str(repo_root),
@@ -4191,7 +4207,10 @@ def main() -> int:
     sidra_abs = str(Path(sidra).resolve())
     runtime_abs = str(Path(runtime).resolve())
 
-    default_jobs = max(1, min(os.cpu_count() or 4, 6))
+    cpu_cnt = os.cpu_count() or 4
+    # Reserve 1 core of headroom for `_run_d2`'s 2-way CGU build so CPU-bound
+    # Z3 bit-blasting queries (e.g. 64-bit popcount identities) are never starved.
+    default_jobs = max(1, min(cpu_cnt - 1, 5)) if cpu_cnt > 2 else max(1, cpu_cnt)
     jobs = max(1, int(os.environ.get("SIDRA_VERIFY_JOBS") or default_jobs))
 
     z3_bin = shutil.which("z3")
@@ -4205,11 +4224,21 @@ def main() -> int:
         + list((repo_root / "stdlib" / "sys").glob("*.sdr"))
     )
 
+    # Materialize locked repo dependencies once before spawning concurrent
+    # workers (`_run_d2`, `_run_d1`, `_run_e1_e8`, `_run_stdlib_list_fn_verify`)
+    # so a cold SIDRA_HOME (e.g. standalone CI `SMT Static Verifier`) never
+    # races inside `git init --bare` / `remote add origin` across threads.
+    if (repo_root / "sidra.toml").is_file():
+        r_fetch = run([sidra_abs, "fetch"], cwd=repo_root)
+        assert r_fetch.returncode == 0, (
+            f"pre-fetch of locked repo dependencies failed:\n{r_fetch.stdout}\n{r_fetch.stderr}"
+        )
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         # Submit heaviest independent verification suites first (LPT order)
         # so the --contracts=check compiler build (_run_d2) overlaps with Z3 suites.
         futs = [
-            pool.submit(_run_d2, sidra, runtime, repo_root),
+            pool.submit(_run_d2, sidra, runtime, repo_root, jobs > 1),
             pool.submit(_run_d1, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(_run_e9_e18, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(_run_d3_d4, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
