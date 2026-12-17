@@ -3290,23 +3290,39 @@ for expect in '=> "repl-proj-ok" : String' "=> 3 : Int" "=> 30 : Int" "let c : C
         exit 1
     fi
 done
-# Self-check shared tests/lib_test.sh `assert_eq` CR handling:
-# - interior `\r` MUST fail on both POSIX and Windows (`IS_WIN=1`)
-# - CRLF line endings normalize ONLY when `IS_WIN=1`
-if sh -c '. tests/lib_test.sh; IS_WIN=0; assert_eq cr_posix "42" "$(printf "4\r2")"' >/dev/null 2>&1; then
+# Self-check shared tests/lib_test.sh `assert_eq` CR/LF handling (pin both IS_WIN & SIDRA_TEST_STRIP_CRLF):
+# - POSIX default: exact byte comparison (rejects interior CR and trailing CR)
+# - Windows / opt-in CRLF: strips at most one trailing CR per line, preserves all LF & interior/extra CRs
+if sh -c '. tests/lib_test.sh; IS_WIN=0; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_posix "42" "$(printf "4\r2")"' >/dev/null 2>&1; then
     echo "FAIL [lib_test_cr_posix]: assert_eq unexpectedly accepted interior CR on POSIX" >&2
     exit 1
 fi
-if sh -c '. tests/lib_test.sh; IS_WIN=0; assert_eq cr_posix_eol "42" "$(printf "42\r")"' >/dev/null 2>&1; then
+if sh -c '. tests/lib_test.sh; IS_WIN=0; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_posix_eol "42" "$(printf "42\r")"' >/dev/null 2>&1; then
     echo "FAIL [lib_test_cr_posix_eol]: assert_eq unexpectedly stripped trailing CR on POSIX" >&2
     exit 1
 fi
-if sh -c '. tests/lib_test.sh; IS_WIN=1; assert_eq cr_win_mid "42" "$(printf "4\r2")"' >/dev/null 2>&1; then
+if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_win_mid "42" "$(printf "4\r2")"' >/dev/null 2>&1; then
     echo "FAIL [lib_test_cr_win_mid]: assert_eq unexpectedly accepted interior CR on Windows" >&2
     exit 1
 fi
-if ! sh -c '. tests/lib_test.sh; IS_WIN=1; assert_eq cr_win_eol "$(printf "a\nb")" "$(printf "a\r\nb\r")"' >/dev/null 2>&1; then
+if ! sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_win_eol "$(printf "a\nb")" "$(printf "a\r\nb\r")"' >/dev/null 2>&1; then
     echo "FAIL [lib_test_cr_win_eol]: assert_eq failed to normalize CRLF line endings on Windows" >&2
+    exit 1
+fi
+if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_win_blank "$(printf "A\r\n\r\n")" "$(printf "A\r\n")"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_win_blank]: assert_eq unexpectedly swallowed trailing blank line under Windows CRLF normalization" >&2
+    exit 1
+fi
+if sh -c '. tests/lib_test.sh; IS_WIN=0; SIDRA_TEST_STRIP_CRLF=1; assert_eq cr_optin_blank "$(printf "A\r\n\r\n")" "$(printf "A\r\n")"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_optin_blank]: assert_eq unexpectedly swallowed trailing blank line under opt-in CRLF normalization" >&2
+    exit 1
+fi
+if ! sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_win_blank_eq "$(printf "A\r\n\r\n")" "$(printf "A\r\n\r\n")"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_win_blank_eq]: assert_eq failed on equal trailing blank lines under CRLF normalization" >&2
+    exit 1
+fi
+if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_win_double_cr "A" "$(printf "A\r\r")"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_win_double_cr]: assert_eq stripped more than one trailing CR" >&2
     exit 1
 fi
 # Verify REPL handles desugared cell/@/<- both directly and via imported modules

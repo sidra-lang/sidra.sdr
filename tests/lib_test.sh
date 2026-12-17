@@ -65,7 +65,10 @@ PASS=0
 
 _lt_strip_crlf() {
     _lt_cr="$(printf '\r')"
-    printf '%s' "$1" | sed "s/${_lt_cr}\$//"
+    _lt_nl="$(printf '\n_')"
+    _lt_nl="${_lt_nl%_}"
+    _lt_norm="$(printf '%s\nx\n' "$1" | sed "s/${_lt_cr}\$//")"
+    _lt_norm="${_lt_norm%"${_lt_nl}x"}"
 }
 
 assert_eq() {
@@ -73,8 +76,10 @@ assert_eq() {
     _lt_expected="$2"
     _lt_actual="$3"
     if [ "${IS_WIN:-0}" = "1" ] || [ "${SIDRA_TEST_STRIP_CRLF:-0}" = "1" ]; then
-        _lt_expected="$(_lt_strip_crlf "$_lt_expected")"
-        _lt_actual="$(_lt_strip_crlf "$_lt_actual")"
+        _lt_strip_crlf "$_lt_expected"
+        _lt_expected="$_lt_norm"
+        _lt_strip_crlf "$_lt_actual"
+        _lt_actual="$_lt_norm"
     fi
     if [ "$_lt_expected" != "$_lt_actual" ]; then
         echo "FAIL [$_lt_name]: expected '$_lt_expected', got '$_lt_actual'" >&2

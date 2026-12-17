@@ -205,17 +205,28 @@ def main():
         filter_pat = (os.environ.get("SIDRA_TEST_FILTER") or "").strip().lower()
         parallel_sections = []
         serial_sections = []
+        matched_count = 0
+        skipped_count = 0
         for idx, (title, body) in enumerate(sections):
             if filter_pat and filter_pat not in title.lower():
                 continue
+            matched_count += 1
             if any("test_verify.py" in line for line in body):
                 if not skip_verify:
                     serial_sections.append((idx, title, body))
+                else:
+                    skipped_count += 1
             else:
                 parallel_sections.append((idx, title, body))
 
         if filter_pat and not parallel_sections and not serial_sections:
-            sys.stderr.write(f"FAIL [SIDRA_TEST_FILTER]: pattern '{filter_pat}' matched 0 test sections.\n")
+            if matched_count == 0:
+                sys.stderr.write(f"FAIL [SIDRA_TEST_FILTER]: pattern '{filter_pat}' matched 0 test sections.\n")
+            else:
+                sys.stderr.write(
+                    f"FAIL [SIDRA_TEST_FILTER]: pattern '{filter_pat}' matched {matched_count} test section(s), "
+                    f"but all {skipped_count} were skipped (e.g. SIDRA_SKIP_VERIFY=1).\n"
+                )
             sys.exit(1)
 
         # Longest Processing Time first to minimize tail latency.
