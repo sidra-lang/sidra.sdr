@@ -5,6 +5,7 @@ set -eu
 
 SIDRA_TEST_PREFIX="sidra_auto_concept_step2"
 . "$(dirname "$0")/lib_test.sh"
+_lt_parse_part_args 3 "$@"
 
 # Step 2 tests always verify SIDRA_JOBS=1 and SIDRA_JOBS=4 parity by default.
 assert_check_ok() {
@@ -17,6 +18,7 @@ assert_check_err() {
     assert_check_err_jobs "$1" "$2" "$3" 4
 }
 
+if _lt_want_part 1; then
 # ============================================================================
 # 1. Core positive E2E (compile + run native):
 #    Strong -> weak flow across if/match/List/Option/Result/Tuple/ImmArray/Task,
@@ -997,7 +999,9 @@ assert_check_ok "r1_p1_3_dag24_ok" "$TMP_DIR/r1_p1_3_dag24_ok.sdr"
 assert_check_err "r1_p1_3_dag24_overflow" "$TMP_DIR/r1_p1_3_dag24_overflow.sdr" "exceeded expansion limit"
 assert_check_err "r1_p1_3_dag6_forced_bad" "$TMP_DIR/r1_p1_3_dag6_forced_bad.sdr" "No instance of 'Send'"
 assert_check_ok "r1_p1_3_dag6_unforced_ok" "$TMP_DIR/r1_p1_3_dag6_unforced_ok.sdr"
+fi
 
+if _lt_want_part 2; then
 # ---------------------------------------------------------------------------
 # 8. Astra Round 2 regressions (instantiation-aware abstract structural entailment)
 # ---------------------------------------------------------------------------
@@ -1662,7 +1666,9 @@ for j in 1 4; do
     fi
     PASS=$((PASS + 1))
 done
+fi
 
+if _lt_want_part 3; then
 # ---------------------------------------------------------------------------
 # 10. Astra Round 4 regressions (exact structural BFS evaluator + explicit overflow)
 # ---------------------------------------------------------------------------
@@ -2627,5 +2633,10 @@ for jobs in ("1", "4"):
         sys.exit(1)
 PY
 PASS=$((PASS + 1))
+fi
 
-echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4/R5/R6/R7/R8 regressions)"
+if [ "$SIDRA_TEST_PART" = "all" ]; then
+    echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4/R5/R6/R7/R8 regressions)"
+else
+    echo "PASS [auto_concept_step2 part $SIDRA_TEST_PART/3]: all $PASS checks passed!"
+fi

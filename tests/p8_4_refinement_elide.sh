@@ -171,9 +171,8 @@ def main(): Void = {
 }
 EOF
 
-"$ABS_SIDRA_BIN" -O2 -e -o "$TMP_DIR/p84_pos_o2.ll" "$TMP_DIR/p84_pos.sdr"
+SIDRA_REFINEMENT_STATS=1 "$ABS_SIDRA_BIN" -O2 -e -o "$TMP_DIR/p84_pos_o2.ll" "$TMP_DIR/p84_pos.sdr" 2>"$TMP_DIR/pos_stats.err"
 verify_ir "$TMP_DIR/p84_pos_o2.ll"
-SIDRA_REFINEMENT_STATS=1 "$ABS_SIDRA_BIN" -O2 -e -o /dev/null "$TMP_DIR/p84_pos.sdr" 2>"$TMP_DIR/pos_stats.err"
 
 "$PYTHON" - "$TMP_DIR/p84_pos_o2.ll" "$TMP_DIR/pos_stats.err" << 'PYEOF'
 import re, sys
@@ -225,7 +224,7 @@ for k in [fn for fn in funcs if fn == "deadBranchAndMatch" or fn.endswith(".dead
 PYEOF
 PASS=$((PASS + 1))
 
-"$ABS_SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_pos$EXE_EXT" "$TMP_DIR/p84_pos.sdr"
+link_ir -O2 "$TMP_DIR/p84_pos_o2.ll" "$TMP_DIR/p84_pos$EXE_EXT"
 # Verify exact runtime output:
 # r1 = (14 + 4 - 50) + (-1317624576693539401 + 0 + 4611686018427387904) = 3294061441733848471
 # r2 = (14 + 2) + (-50) + (-20) = -54
@@ -463,7 +462,7 @@ PYEOF
 PASS=$((PASS + 1))
 
 "$ABS_SIDRA_BIN" -O0 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_neg_ir_o0$EXE_EXT" "$TMP_DIR/p84_neg_ir.sdr"
-"$ABS_SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_neg_ir$EXE_EXT" "$TMP_DIR/p84_neg_ir.sdr"
+link_ir -O2 "$TMP_DIR/p84_neg_o2.ll" "$TMP_DIR/p84_neg_ir$EXE_EXT"
 assert_eq "p84_neg_intmin_and_side_effects_o0" \
     "-9223372036854775808:0:-9223372036854775808:-2147483648:0:-9223372036854775808:-2147483648:-9223372036854775808:11:2:100:2:-2147483648:2" \
     "$("$TMP_DIR/p84_neg_ir_o0$EXE_EXT")"
@@ -551,7 +550,7 @@ with open(sys.argv[1], "w") as f:
 PYEOF
 "$ABS_SIDRA_BIN" -O2 -e -o "$TMP_DIR/p84_scale.ll" "$TMP_DIR/p84_scale.sdr"
 verify_ir "$TMP_DIR/p84_scale.ll"
-"$ABS_SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_scale$EXE_EXT" "$TMP_DIR/p84_scale.sdr"
+link_ir -O2 "$TMP_DIR/p84_scale.ll" "$TMP_DIR/p84_scale$EXE_EXT"
 assert_eq "p84_120_term_and_chain" "242" "$("$TMP_DIR/p84_scale$EXE_EXT")"
 
 # ==============================================================================
@@ -624,9 +623,8 @@ def main(): Void = {
 }
 EOF
 
-    "$ABS_SIDRA_BIN" --verified-opt -O2 -e -o "$TMP_DIR/p84_vopt_pos.ll" "$TMP_DIR/p84_vopt_pos.sdr"
+    SIDRA_REFINEMENT_STATS=1 "$ABS_SIDRA_BIN" --verified-opt -O2 -e -o "$TMP_DIR/p84_vopt_pos.ll" "$TMP_DIR/p84_vopt_pos.sdr" 2>"$TMP_DIR/vopt_stats.err"
     verify_ir "$TMP_DIR/p84_vopt_pos.ll"
-    SIDRA_REFINEMENT_STATS=1 "$ABS_SIDRA_BIN" --verified-opt -O2 -e -o /dev/null "$TMP_DIR/p84_vopt_pos.sdr" 2>"$TMP_DIR/vopt_stats.err"
 
     "$PYTHON" - "$TMP_DIR/p84_vopt_pos.ll" "$TMP_DIR/vopt_stats.err" << 'PYEOF'
 import re, sys
@@ -667,7 +665,7 @@ assert re.search(r"call void @llvm\.assume\(i1 %", an), f"Expected non-trivial @
 PYEOF
     PASS=$((PASS + 1))
 
-    "$ABS_SIDRA_BIN" --verified-opt -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_vopt_pos$EXE_EXT" "$TMP_DIR/p84_vopt_pos.sdr"
+    link_ir -O2 "$TMP_DIR/p84_vopt_pos.ll" "$TMP_DIR/p84_vopt_pos$EXE_EXT"
     assert_eq "p84_vopt_pos_runtime" "-4611686018427387904:6:528:25" "$("$TMP_DIR/p84_vopt_pos$EXE_EXT")"
 
     # P0 Soundness Boundary Test:
@@ -722,7 +720,7 @@ assert len(re.findall(r"(?m)^div\.ov\.", bc)) == 1, f"Expected exactly 1 div.ov 
 PYEOF
     PASS=$((PASS + 1))
 
-    "$ABS_SIDRA_BIN" --verified-opt -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_vopt_boundary$EXE_EXT" "$TMP_DIR/p84_vopt_boundary.sdr"
+    link_ir -O2 "$TMP_DIR/p84_vopt_boundary.ll" "$TMP_DIR/p84_vopt_boundary$EXE_EXT"
     assert_trap "p84_vopt_unverified_caller_must_trap" "$TMP_DIR/p84_vopt_boundary$EXE_EXT"
 else
     echo "SKIP [p84_vopt]: z3 not found in PATH"

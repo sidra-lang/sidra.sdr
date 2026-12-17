@@ -18,3 +18,12 @@ verify_ir() {
         "$OPT_BIN" -passes=verify -disable-output "$ll"
     fi
 }
+
+link_ir() {
+    _ll_opt="$1"
+    _ll_in="$2"
+    _ll_out="$3"
+    shift 3
+    "$CC" $HOST_CC_TARGET $_ll_opt -Wno-override-module $HOST_CC_PTHREAD \
+        -x ir "$_ll_in" -x none "$@" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$_ll_out"
+}

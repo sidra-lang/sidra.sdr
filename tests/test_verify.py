@@ -3957,18 +3957,24 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
 def _run_d2(sidra: str, runtime: str, repo_root: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="sidra_d2_") as td2:
         tmp2 = Path(td2)
+        d2_env = os.environ.copy()
+        d2_env["SIDRA_CACHE_DIR"] = str(tmp2 / "cache")
+        if d2_env.get("SIDRA_VERIFY_CONCURRENT") == "1" and not d2_env.get("SIDRA_JOBS"):
+            # Avoid spawning N parallel CGU clang jobs inside _run_d2 while other
+            # test sections and Z3 workers are already saturating the host cores.
+            d2_env["SIDRA_JOBS"] = "2"
         checked_bin = tmp2 / ("sidra_checked.exe" if sys.platform == "win32" else "sidra_checked")
         r_chk_build = run([
             sidra, "--contracts=check", "--src-root", str(repo_root),
             "--runtime", runtime, "-O2", "-o", str(checked_bin),
             str(repo_root / "src" / "sidra.sdr"),
-        ])
+        ], env=d2_env)
         assert r_chk_build.returncode == 0, f"D2 sidra_checked build failed:\n{r_chk_build.stdout}\n{r_chk_build.stderr}"
         # Verify contracts are genuinely live (not erased) in sidra_checked
         bin_bytes = checked_bin.read_bytes()
         assert b"Contract error:" in bin_bytes, "D2 sidra_checked binary missing live 'Contract error:' strings!"
         # Self-check the entire compiler under live runtime contracts
-        r_self = run([str(checked_bin), "check", "--src-root", str(repo_root), str(repo_root / "src" / "sidra.sdr")])
+        r_self = run([str(checked_bin), "check", "--src-root", str(repo_root), str(repo_root / "src" / "sidra.sdr")], env=d2_env)
         assert r_self.returncode == 0, f"D2 sidra_checked self-check failed:\n{r_self.stdout}\n{r_self.stderr}"
         # Multi-backend codegen under live runtime contracts (native IR, wasm-gc, js),
         # exercising HOF combinator opt, `$spec$`, `$flat$`, and known-match reduction live!
@@ -3993,15 +3999,15 @@ def _run_d2(sidra: str, runtime: str, repo_root: Path) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_nat = run([str(checked_bin), "-O2", "-e", "-o", str(tmp2 / "mini.ll"), str(mini)])
+        r_nat = run([str(checked_bin), "-O2", "-e", "-o", str(tmp2 / "mini.ll"), str(mini)], env=d2_env)
         assert r_nat.returncode == 0, f"D2 native codegen failed:\n{r_nat.stdout}\n{r_nat.stderr}"
         mini_ll_txt = (tmp2 / "mini.ll").read_text(encoding="utf-8")
         assert "foldLoop$spec$" in mini_ll_txt and "$flat$" in mini_ll_txt, (
             "D2 sidra_checked -O2 missing live $spec$ / $flat$ optimization!"
         )
-        r_wgc = run([str(checked_bin), "-O2", "--target", "wasm-gc", "-o", str(tmp2 / "mini.wasm"), str(mini)])
+        r_wgc = run([str(checked_bin), "-O2", "--target", "wasm-gc", "-o", str(tmp2 / "mini.wasm"), str(mini)], env=d2_env)
         assert r_wgc.returncode == 0, f"D2 wasm-gc codegen failed:\n{r_wgc.stdout}\n{r_wgc.stderr}"
-        r_js = run([str(checked_bin), "-O2", "--target", "js", "-o", str(tmp2 / "mini.mjs"), str(mini)])
+        r_js = run([str(checked_bin), "-O2", "--target", "js", "-o", str(tmp2 / "mini.mjs"), str(mini)], env=d2_env)
         assert r_js.returncode == 0, f"D2 js codegen failed:\n{r_js.stdout}\n{r_js.stderr}"
         print("PASS [d2_sidra_checked]: live contracts embedded, self-check + native/wasm-gc/js codegen passed")
 
@@ -4026,7 +4032,7 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
         def verify(body: str, solver: str = z3_bin) -> dict:
             f.write_text("\n".join(defs + [body]) + "\n", encoding="utf-8")
             r = subprocess.run([sidra, "verify", "--no-project", str(f), "--json", "--solver", solver],
-                               capture_output=True, text=True, timeout=15)
+                               capture_output=True, text=True, timeout=45)
             assert r.stdout.strip(), r.stderr
             return json.loads(r.stdout)
 
@@ -4166,6 +4172,15 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
         print("PASS [shared_calls]: bounded expansion, scoped sharing, loop measures and match guards")
 
 
+def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    # Use the source file to select generic list functions as verification roots.
+    nth = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / "stdlib/std/list.sdr"),
+               "--fn", "listNth", "--fn", "dropPrefix"])
+    assert nth.returncode == 0, (nth.stdout, nth.stderr)
+    kinds = {o["kind"] for o in json.loads(nth.stdout)["obligations"] if o["status"] == "proved"}
+    assert {"invariant_init", "invariant_preserve", "decreases", "requires", "ensures"} <= kinds, nth.stdout
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: test_verify.py <sidra-bin>", file=sys.stderr)
@@ -4176,7 +4191,7 @@ def main() -> int:
     sidra_abs = str(Path(sidra).resolve())
     runtime_abs = str(Path(runtime).resolve())
 
-    default_jobs = max(1, min((os.cpu_count() or 2) // 2, 4))
+    default_jobs = max(1, min(os.cpu_count() or 4, 6))
     jobs = max(1, int(os.environ.get("SIDRA_VERIFY_JOBS") or default_jobs))
 
     z3_bin = shutil.which("z3")
@@ -4191,16 +4206,24 @@ def main() -> int:
     )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        # Submit heaviest independent verification suites first (LPT order)
+        # so the --contracts=check compiler build (_run_d2) overlaps with Z3 suites.
         futs = [
-            pool.submit(_run_shared_calls, sidra, z3_bin),
-            pool.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root),
-            pool.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_d1, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_d3_d4, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_e1_e8, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_e9_e18, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_e19_main, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(_run_d2, sidra, runtime, repo_root),
+            pool.submit(_run_d1, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_e9_e18, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_d3_d4, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_e19_main, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(test_b1_tailrec_contract_loop, sidra, runtime),
+            pool.submit(_run_e1_e8, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(test_freestanding_runtime_verify, sidra, z3_bin, repo_root),
+            pool.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root),
+            pool.submit(_run_shared_calls, sidra, z3_bin),
+            pool.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(test_ergonomics_break_invariant_soundness, sidra, z3_bin),
+            pool.submit(_run_stdlib_list_fn_verify, sidra, z3_bin, repo_root),
+            pool.submit(test_stage1b_builtin_verify_collision, sidra, z3_bin),
+            pool.submit(test_d1_param_pat_verify, sidra, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -4211,19 +4234,6 @@ def main() -> int:
         for f in stdlib_futs:
             f.result()
         print("PASS [e19_verifier_precision_multimod_and_stdlib]")
-
-    # Use the source file to select generic list functions as verification roots.
-    nth = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / "stdlib/std/list.sdr"),
-               "--fn", "listNth", "--fn", "dropPrefix"])
-    assert nth.returncode == 0, (nth.stdout, nth.stderr)
-    kinds = {o["kind"] for o in json.loads(nth.stdout)["obligations"] if o["status"] == "proved"}
-    assert {"invariant_init", "invariant_preserve", "decreases", "requires", "ensures"} <= kinds, nth.stdout
-
-    test_b1_tailrec_contract_loop(sidra, runtime)
-    test_d1_param_pat_verify(sidra, z3_bin)
-    test_stage1b_builtin_verify_collision(sidra, z3_bin)
-    test_freestanding_runtime_verify(sidra, z3_bin, repo_root)
-    test_ergonomics_break_invariant_soundness(sidra, z3_bin)
 
     return 0
 
@@ -4276,14 +4286,24 @@ def test_b1_tailrec_contract_loop(sidra: str, runtime: str) -> None:
             r_build = run([sidra, *flags, "--runtime", runtime, "-o", str(bin_path), str(ok_src)])
             assert r_build.returncode == 0, f"B1 {tag} build failed:\n{r_build.stdout}\n{r_build.stderr}"
             if sys.platform != "win32":
-                import resource
-
-                def _limit_stack_512k() -> None:
-                    _, hard = resource.getrlimit(resource.RLIMIT_STACK)
-                    lim = 512 * 1024 if hard == resource.RLIM_INFINITY or hard >= 512 * 1024 else hard
-                    resource.setrlimit(resource.RLIMIT_STACK, (lim, hard))
-
-                r_run = subprocess.run([str(bin_path)], capture_output=True, text=True, preexec_fn=_limit_stack_512k)
+                # Avoid thread-unsafe preexec_fn inside ThreadPoolExecutor by applying
+                # the 512 KiB soft stack limit in a single-threaded POSIX sh before exec.
+                r_run = subprocess.run(
+                    [
+                        "sh",
+                        "-c",
+                        (
+                            'hard="$(ulimit -H -s)"; '
+                            'case "$hard" in ""|*[!0-9]*) lim=512 ;; *) '
+                            'if [ "$hard" -ge 512 ]; then lim=512; else lim="$hard"; fi ;; esac; '
+                            'ulimit -S -s "$lim" && exec "$1"'
+                        ),
+                        "_",
+                        str(bin_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
             else:
                 r_run = run([str(bin_path)])
             assert r_run.returncode == 0 and r_run.stdout.strip() == expected, (

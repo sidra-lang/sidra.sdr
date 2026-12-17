@@ -455,7 +455,7 @@ assert_eq "p82_multicgu_jobs4" "A[-9223372036854775808,-2147483648,true];B{92233
 
 "$ABS_SIDRA_BIN" -e -g -O0 -o "$TMP_DIR/p82_core_dbg.ll" "$TMP_DIR/p82_core.sdr"
 verify_ir "$TMP_DIR/p82_core_dbg.ll"
-"$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -g -O0 -o "$TMP_DIR/p82_core_dbg$EXE_EXT" "$TMP_DIR/p82_core.sdr"
+link_ir "-g -O0" "$TMP_DIR/p82_core_dbg.ll" "$TMP_DIR/p82_core_dbg$EXE_EXT"
 assert_eq "p82_debug_info_e2e" "$EXPECTED_CORE" "$("$TMP_DIR/p82_core_dbg$EXE_EXT")"
 
 # ==============================================================================

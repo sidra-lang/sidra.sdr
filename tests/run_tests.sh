@@ -35467,8 +35467,16 @@ fi
 echo "PASS [fiber_runtime]: M:N work-stealing Fibers, Timer Heap, Fiber-aware MVar/Chan/waitAny/sleepMs, Uncolored Netpoller TCP Echo, NonBlocking/Deadlines/Callbacks, TLS audit & Evacuating STW GC verified"
 PASS=$((PASS + 1))
 
-# 124. Build Cache Coverage & Multi-CGU Codegen Optimizations
-SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" CC="$CC" sh tests/build_cache_codegen_opt.sh
+# 124. Build Cache Coverage & Multi-CGU Codegen Optimizations (Part 1/3)
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" CC="$CC" sh tests/build_cache_codegen_opt.sh --part 1
+PASS=$((PASS + 1))
+
+# 1241. Build Cache Coverage & Multi-CGU Codegen Optimizations (Part 2/3)
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" CC="$CC" sh tests/build_cache_codegen_opt.sh --part 2
+PASS=$((PASS + 1))
+
+# 1242. Build Cache Coverage & Multi-CGU Codegen Optimizations (Part 3/3)
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" CC="$CC" sh tests/build_cache_codegen_opt.sh --part 3
 PASS=$((PASS + 1))
 
 # 125. Binary Size Optimizations: Runtime Decoupling (conc.o/gc_verify.o), Native Dead-Strip & --strip, @llvm.used Exports, --no-main Pruning, WasmGC Dedup & Glue Pruning, JS Reachability DCE & Prelude Tree-Shaking
@@ -36535,8 +36543,24 @@ fi
 echo "PASS [compiler_opt_stack_cls_ffi]: -O0 1M stack safety, entry-block withStack + lifetime, colliding cell promotion, zero-alloc withForeign/withStack, RawPtr fillBytes/zeroBytes (llvm.memset), cross-CGU SROA, and Astra R1 P1-1/P1-2/P1-4 regressions verified"
 PASS=$((PASS + 1))
 
-# 127. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh
+# 127. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 1/5)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh --part 1
+PASS=$((PASS + 1))
+
+# 1271. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 2/5)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh --part 2
+PASS=$((PASS + 1))
+
+# 1272. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 3/5)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh --part 3
+PASS=$((PASS + 1))
+
+# 1273. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 4/5)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh --part 4
+PASS=$((PASS + 1))
+
+# 1274. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 5/5)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh --part 5
 PASS=$((PASS + 1))
 
 # 128. Fiber Phase 2: UDP Netpoller, Subprocess Pipe Netpoller, Async DNS Offload, Structured Concurrency (`CancelToken` / `fiberScope`) & `fiberStats`
@@ -36612,8 +36636,20 @@ EOF
 T128_ADT_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$T128_DIR/cancel_shared_adt_pos.sdr")"
 assert_eq "fiber_phase2_cancel_shared_adt" "CANCEL_ADT_OK" "$T128_ADT_OUT"
 "$SIDRA_BIN" --contracts=check --gc-verify --runtime "$SIDRA_RUNTIME" -O2 tests/fiber_phase2_test.sdr -o "$T128_DIR/fiber_phase2_test$EXE_EXT"
-assert_eq "fiber_phase2_4w_evac" "FIBER_PHASE2_ALL_OK" "$(SIDRA_FIBER_THREADS=4 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T128_DIR/fiber_phase2_test$EXE_EXT")"
-assert_eq "fiber_phase2_1w_evac" "FIBER_PHASE2_ALL_OK" "$(SIDRA_FIBER_THREADS=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T128_DIR/fiber_phase2_test$EXE_EXT")"
+(SIDRA_FIBER_THREADS=4 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T128_DIR/fiber_phase2_test$EXE_EXT" > "$T128_DIR/evac_4w.out") &
+T128_P4=$!
+(SIDRA_FIBER_THREADS=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 "$T128_DIR/fiber_phase2_test$EXE_EXT" > "$T128_DIR/evac_1w.out") &
+T128_P1=$!
+set +e
+wait "$T128_P4"; T128_RC4=$?
+wait "$T128_P1"; T128_RC1=$?
+set -e
+if [ "$T128_RC4" -ne 0 ] || [ "$T128_RC1" -ne 0 ]; then
+    echo "FAIL [fiber_phase2_evac]: rc4=$T128_RC4 rc1=$T128_RC1" >&2
+    exit 1
+fi
+assert_eq "fiber_phase2_4w_evac" "FIBER_PHASE2_ALL_OK" "$(cat "$T128_DIR/evac_4w.out")"
+assert_eq "fiber_phase2_1w_evac" "FIBER_PHASE2_ALL_OK" "$(cat "$T128_DIR/evac_1w.out")"
 echo "PASS [fiber_phase2]: UDP Netpoller, Subprocess Pipe Netpoller, Non-blocking Async DNS Offload, CancelToken/fiberScope/fiberStats & Evacuating STW GC verified"
 PASS=$((PASS + 1))
 
@@ -36832,8 +36868,16 @@ def main(): Void = { let _ = f(1); () }'
 echo "PASS [lexical_defer]: 5-backend LIFO/scope/?/loop/closure parity, ScopedPin no-leak, script mode, fmt idempotency & negative diagnostics verified"
 PASS=$((PASS + 1))
 
-# 130. User-level `auto concept` & `Cap(c, T)` Step 1
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step1.sh
+# 130. User-level `auto concept` & `Cap(c, T)` Step 1 (Part 1/3)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step1.sh --part 1
+PASS=$((PASS + 1))
+
+# 1301. User-level `auto concept` & `Cap(c, T)` Step 1 (Part 2/3)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step1.sh --part 2
+PASS=$((PASS + 1))
+
+# 1302. User-level `auto concept` & `Cap(c, T)` Step 1 (Part 3/3)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step1.sh --part 3
 PASS=$((PASS + 1))
 
 # 131. Compiler perf & soundness invariants (progUsesFibers, SROA match-scrutinee gating,
@@ -37184,8 +37228,16 @@ done
 echo "PASS [perf_invariants]: progUsesFibers, user-fn guard isolation, SROA match-scrutinee/indirect-arg gate, incremental tailrec escape, two-level ? From caps, instance-scoped Pass 7 recheck & SCC field/Mul recheck verified"
 PASS=$((PASS + 1))
 
-# 132. Directional capability flow `flow(actual, expected)` & ADT parameter variance (Step 2)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step2.sh
+# 132. Directional capability flow `flow(actual, expected)` & ADT parameter variance (Step 2) (Part 1/3)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step2.sh --part 1
+PASS=$((PASS + 1))
+
+# 1321. Directional capability flow `flow(actual, expected)` & ADT parameter variance (Step 2) (Part 2/3)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step2.sh --part 2
+PASS=$((PASS + 1))
+
+# 1322. Directional capability flow `flow(actual, expected)` & ADT parameter variance (Step 2) (Part 3/3)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step2.sh --part 3
 PASS=$((PASS + 1))
 
 # 133. Algebraic Effects PR 1a (frontend syntax, effect inference, Wave-0, .sdri v10, fmt/doc)

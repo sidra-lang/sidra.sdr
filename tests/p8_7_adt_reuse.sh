@@ -551,7 +551,7 @@ EOF
 "$ABS_SIDRA_BIN" --dev --no-cache -o "$TMP_DIR/p87_adv_o0$EXE_EXT" "$TMP_DIR/p87_adv.sdr"
 "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/p87_adv.ll" "$TMP_DIR/p87_adv.sdr"
 verify_ir "$TMP_DIR/p87_adv.ll"
-"$ABS_SIDRA_BIN" -O2 --no-cache -o "$TMP_DIR/p87_adv_o2$EXE_EXT" "$TMP_DIR/p87_adv.sdr"
+link_ir -O2 "$TMP_DIR/p87_adv.ll" "$TMP_DIR/p87_adv_o2$EXE_EXT"
 
 ADV_O0="$("$TMP_DIR/p87_adv_o0$EXE_EXT")"
 ADV_O2="$("$TMP_DIR/p87_adv_o2$EXE_EXT")"
@@ -630,7 +630,7 @@ PASS=$((PASS + 1))
 # 4a. -g (debug info skips reuse cleanly)
 "$ABS_SIDRA_BIN" -g -O2 --no-cache -e -o "$TMP_DIR/p87_pos_dbg.ll" "$TMP_DIR/p87_pos.sdr"
 verify_ir "$TMP_DIR/p87_pos_dbg.ll"
-"$ABS_SIDRA_BIN" -g -O2 --no-cache -o "$TMP_DIR/p87_pos_dbg$EXE_EXT" "$TMP_DIR/p87_pos.sdr"
+link_ir "-g -O2" "$TMP_DIR/p87_pos_dbg.ll" "$TMP_DIR/p87_pos_dbg$EXE_EXT"
 assert_eq "p87_debug_mode" "$OUT_O2" "$("$TMP_DIR/p87_pos_dbg$EXE_EXT" | sed 's/|[^|]*$//')"
 
 # 4b. SIDRA_JOBS=4 Multi-CGU
@@ -792,7 +792,7 @@ for fname in ["cellNew", "cellGet", "cellSet", "main"]:
     if m:
         assert "@llvm.launder.invariant.group" not in m.group(1), f"unexpected launder in {fname}:\n{m.group(1)}"
 PYEOF
-"$ABS_SIDRA_BIN" -O2 --no-cache -o "$TMP_DIR/p87_shadow$EXE_EXT" "$TMP_DIR/p87_shadow.sdr"
+link_ir -O2 "$TMP_DIR/p87_shadow.ll" "$TMP_DIR/p87_shadow$EXE_EXT"
 assert_eq "p87_shadow_cell_builtins" "1:init|99:next|99:next" "$("$TMP_DIR/p87_shadow$EXE_EXT")"
 
 # 4g (Round 2 P1): Deeply nested if/match (128 levels) compiles linearly with bounded fcReuseConsumedBudget
@@ -826,7 +826,7 @@ open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
 PYEOF
 "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/p87_deep_if.ll" "$TMP_DIR/p87_deep_if.sdr"
 verify_ir "$TMP_DIR/p87_deep_if.ll"
-"$ABS_SIDRA_BIN" -O2 --no-cache -o "$TMP_DIR/p87_deep_if$EXE_EXT" "$TMP_DIR/p87_deep_if.sdr"
+link_ir -O2 "$TMP_DIR/p87_deep_if.ll" "$TMP_DIR/p87_deep_if$EXE_EXT"
 "$ABS_SIDRA_BIN" --dev --no-cache -o "$TMP_DIR/p87_deep_if_o0$EXE_EXT" "$TMP_DIR/p87_deep_if.sdr"
 assert_eq "p87_deep_if_parity" "$("$TMP_DIR/p87_deep_if_o0$EXE_EXT")" "$("$TMP_DIR/p87_deep_if$EXE_EXT")"
 

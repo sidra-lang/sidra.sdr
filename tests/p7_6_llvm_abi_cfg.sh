@@ -339,7 +339,7 @@ print("OK: P7.6 single-CGU IR invariants verified")
 PYEOF
 
 "$SIDRA_BIN" -O2 --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p76_core$EXE_EXT" "$TMP_DIR/p76_core.sdr"
-"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p76_core_dbg$EXE_EXT" "$TMP_DIR/p76_core.sdr"
+link_ir "-g -O0" "$TMP_DIR/p76_core_dbg.ll" "$TMP_DIR/p76_core_dbg$EXE_EXT"
 P76_OUT="$("$TMP_DIR/p76_core$EXE_EXT")"
 assert_eq "p76_core_dbg_parity" "$P76_OUT" "$("$TMP_DIR/p76_core_dbg$EXE_EXT")"
 assert_eq "p76_core_gc_stress" "$P76_OUT" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/p76_core$EXE_EXT")"

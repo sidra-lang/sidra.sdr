@@ -4,7 +4,66 @@ set -eu
 
 SIDRA_TEST_PREFIX="sidra_auto_concept_step1"
 . "$(dirname "$0")/lib_test.sh"
+_lt_parse_part_args 3 "$@"
 
+run_sdri_parity_case() {
+    local name="$1"
+    local lib_src="$2"
+    local main_ok="$3"
+    local main_bad="$4"
+    local err_needle="$5"
+    local pdir="$TMP_DIR/r1_sdri_$name"
+    mkdir -p "$pdir/src"
+    cat > "$pdir/sidra.toml" << EOF
+name = "sdri_$name"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+    printf '%b\n' "$lib_src" > "$pdir/src/lib.sdr"
+    printf '%b\n' "$main_ok" > "$pdir/src/main.sdr"
+    (cd "$pdir" && "$SIDRA_BIN" check >/dev/null)
+    printf '%b\n' "$main_bad" > "$pdir/src/main.sdr"
+    set +e
+    local warm_out cold_out warm_rc cold_rc
+    warm_out="$(cd "$pdir" && "$SIDRA_BIN" check 2>&1)"
+    warm_rc=$?
+    cold_out="$(cd "$pdir" && "$SIDRA_BIN" check --no-cache 2>&1)"
+    cold_rc=$?
+    set -e
+    if [ "$warm_rc" -eq 0 ] || ! printf '%s\n' "$warm_out" | grep -q "$err_needle"; then
+        echo "FAIL [r1_p1_1_warm_$name]: expected warm check rejection with '$err_needle', rc=$warm_rc out=$warm_out" >&2
+        exit 1
+    fi
+    if [ "$cold_rc" -eq 0 ] || ! printf '%s\n' "$cold_out" | grep -q "$err_needle"; then
+        echo "FAIL [r1_p1_1_cold_$name]: expected cold check rejection with '$err_needle', rc=$cold_rc out=$cold_out" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+}
+
+assert_build_err_jobs() {
+    local name="$1"
+    local file="$2"
+    local expected="$3"
+    local jobs="$4"
+    set +e
+    local out
+    out="$(SIDRA_JOBS="$jobs" "$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/${name}_j${jobs}$EXE_EXT" "$file" 2>&1)"
+    local rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        echo "FAIL [${name}_build_j${jobs}]: expected native build to fail, got OK" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$out" | grep -q "$expected"; then
+        echo "FAIL [${name}_build_j${jobs}]: expected error matching '$expected', got:" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+}
+
+if _lt_want_part 1; then
 # 1. Core positive E2E: custom auto concepts (Pod, NoTx), superclass implication,
 #    coinductive recursive + mutually recursive ADTs, positive override,
 #    ->[P], ->[P1, P2], ->[c], expression lambda `x -> [x, 1]`, native run.
@@ -612,41 +671,6 @@ assert_check_err_jobs "r1_p0_3_parI" "$TMP_DIR/r1_p0_3_parI.sdr" "Cell Int" 1
 assert_check_err_jobs "r1_p0_3_parI" "$TMP_DIR/r1_p0_3_parI.sdr" "Cell Int" 4
 
 # P1-1: Warm `.sdri` v8 incremental check parity with `--no-cache` for all 4 closure/cap stub patterns
-run_sdri_parity_case() {
-    local name="$1"
-    local lib_src="$2"
-    local main_ok="$3"
-    local main_bad="$4"
-    local err_needle="$5"
-    local pdir="$TMP_DIR/r1_sdri_$name"
-    mkdir -p "$pdir/src"
-    cat > "$pdir/sidra.toml" << EOF
-name = "sdri_$name"
-version = "0.1.0"
-entry = "src/main.sdr"
-EOF
-    printf '%b\n' "$lib_src" > "$pdir/src/lib.sdr"
-    printf '%b\n' "$main_ok" > "$pdir/src/main.sdr"
-    (cd "$pdir" && "$SIDRA_BIN" check >/dev/null)
-    printf '%b\n' "$main_bad" > "$pdir/src/main.sdr"
-    set +e
-    local warm_out cold_out warm_rc cold_rc
-    warm_out="$(cd "$pdir" && "$SIDRA_BIN" check 2>&1)"
-    warm_rc=$?
-    cold_out="$(cd "$pdir" && "$SIDRA_BIN" check --no-cache 2>&1)"
-    cold_rc=$?
-    set -e
-    if [ "$warm_rc" -eq 0 ] || ! printf '%s\n' "$warm_out" | grep -q "$err_needle"; then
-        echo "FAIL [r1_p1_1_warm_$name]: expected warm check rejection with '$err_needle', rc=$warm_rc out=$warm_out" >&2
-        exit 1
-    fi
-    if [ "$cold_rc" -eq 0 ] || ! printf '%s\n' "$cold_out" | grep -q "$err_needle"; then
-        echo "FAIL [r1_p1_1_cold_$name]: expected cold check rejection with '$err_needle', rc=$cold_rc out=$cold_out" >&2
-        exit 1
-    fi
-    PASS=$((PASS + 1))
-}
-
 run_sdri_parity_case "cap_ret" \
     'pub def make(): () -> Int = { let v = cell 1; () -> @v }' \
     'use std.conc.{spawn, await}\nuse lib.make\ndef main(): Void = { let _ = make(); () }' \
@@ -1118,28 +1142,6 @@ assert_eq "r2_eco_sha256_send_run" "64" "${#sha_out}"
 # ============================================================================
 # 11. Astra R3 regression suite (P0-1, P0-2, P1-1, P1-2, P1-3)
 # ============================================================================
-
-assert_build_err_jobs() {
-    local name="$1"
-    local file="$2"
-    local expected="$3"
-    local jobs="$4"
-    set +e
-    local out
-    out="$(SIDRA_JOBS="$jobs" "$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/${name}_j${jobs}$EXE_EXT" "$file" 2>&1)"
-    local rc=$?
-    set -e
-    if [ "$rc" -eq 0 ]; then
-        echo "FAIL [${name}_build_j${jobs}]: expected native build to fail, got OK" >&2
-        exit 1
-    fi
-    if ! printf '%s\n' "$out" | grep -q "$expected"; then
-        echo "FAIL [${name}_build_j${jobs}]: expected error matching '$expected', got:" >&2
-        printf '%s\n' "$out" >&2
-        exit 1
-    fi
-    PASS=$((PASS + 1))
-}
 
 # R3 P0-1: Local `let` generalization must retain `$builtin.InstCap` constraints referencing outer rigid type params
 cat > "$TMP_DIR/r3_p0_1_letpar.sdr" << 'EOF'
@@ -1931,7 +1933,9 @@ run_sdri_parity_case "r4_top_send_slot" \
     'use std.conc.{spawn, await}\nuse lib.slot\ndef main(): Void = { slot <- (() -> 5); let _ = await(spawn(@slot)); () }' \
     'use std.conc.{spawn, await}\nuse lib.slot\ndef main(): Void = { let c = cell 1; slot <- (() -> @c); let _ = await(spawn(@slot)); () }' \
     "Cell Int"
+fi
 
+if _lt_want_part 2; then
 # ============================================================================
 # 13. Astra R5 regression suite (P1-1..P1-5: sealed cap instance global deps,
 #     ModeAdt mutable arg index, TyArr mutable projection, top-level sealing
@@ -3240,7 +3244,9 @@ EOF
     assert_check_err_jobs "r8_p1_4_tarjan_${ord}" "$f_scc" "Opaque closure" 1
     assert_check_err_jobs "r8_p1_4_tarjan_${ord}" "$f_scc" "Opaque closure" 4
 done
+fi
 
+if _lt_want_part 3; then
 # ============================================================================
 # 17. Astra R9 regression suite (HKT key unrolling & lossless truncation guard,
 #     no double-substitution capture in alias desugaring, erased alias argument
@@ -5097,5 +5103,10 @@ if ! printf '%s' "$TRACE_EQ" | grep -q "\[loader\] mod=std\.generic"; then
     exit 1
 fi
 PASS=$((PASS + 1))
+fi
 
-echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1-R16, Step 2 & loader regressions)"
+if [ "$SIDRA_TEST_PART" = "all" ]; then
+    echo "PASS [auto_concept_step1]: all $PASS checks passed (auto concept, coinductive ADTs, superclasses, pos/neg overrides, opaque SemVer, ->[P]/[c], depth-0 globals, orphan/coherence/syntax diags, fmt, doc, ecosystem, Astra R1-R16, Step 2 & loader regressions)"
+else
+    echo "PASS [auto_concept_step1 part $SIDRA_TEST_PART/3]: all $PASS checks passed!"
+fi

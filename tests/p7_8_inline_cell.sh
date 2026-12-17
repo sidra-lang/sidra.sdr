@@ -326,7 +326,7 @@ EOF
 
 "$SIDRA_BIN" -e -O2 -o "$TMP_DIR/p78_adv.ll" "$TMP_DIR/p78_adv.sdr"
 verify_ir "$TMP_DIR/p78_adv.ll"
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p78_adv_bin$EXE_EXT" "$TMP_DIR/p78_adv.sdr"
+link_ir -O2 "$TMP_DIR/p78_adv.ll" "$TMP_DIR/p78_adv_bin$EXE_EXT"
 # Trace lrRes:
 # i=0: before=0(v0), after=1(v1), sum=1
 # i=1: before=1(v1), after=3(v3), sum=5
@@ -783,7 +783,7 @@ fi
 # Debug mode (`--debug`): opt-verify & run
 "$SIDRA_BIN" --debug -e -o "$TMP_DIR/p78_dbg.ll" "$TMP_DIR/p78_adv.sdr"
 verify_ir "$TMP_DIR/p78_dbg.ll"
-"$SIDRA_BIN" --debug --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p78_dbg_bin$EXE_EXT" "$TMP_DIR/p78_adv.sdr"
+link_ir "-g -O0" "$TMP_DIR/p78_dbg.ll" "$TMP_DIR/p78_dbg_bin$EXE_EXT"
 assert_eq "p78_debug_exec" "385|v45->v55|99:246|38:120|165|42|10|1030:86" "$("$TMP_DIR/p78_dbg_bin$EXE_EXT")"
 
 # Freestanding mode verification (`opt -passes=verify` + native probe)

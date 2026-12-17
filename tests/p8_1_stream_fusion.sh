@@ -272,7 +272,7 @@ def main(): Void = {
 }
 EOF
 
-"$ABS_SIDRA_BIN" -O2 -o "$TMP_DIR/adversarial$EXE_EXT" "$TMP_DIR/adversarial.sdr"
+"$ABS_SIDRA_BIN" -O2 --dump-core "$TMP_DIR/adversarial.sdrcore" -o "$TMP_DIR/adversarial$EXE_EXT" "$TMP_DIR/adversarial.sdr"
 ADV_OUT="$("$TMP_DIR/adversarial$EXE_EXT")"
 ADV_EXP="f:1|f:2|f:3|g:2|g:4|g:6|
 10,20,30,len=6
@@ -515,7 +515,7 @@ def main(): Void = {
 }
 EOF
 
-FUSION_STATS_OUT="$(SIDRA_FUSION_STATS=1 "$ABS_SIDRA_BIN" -O2 -e -o "$TMP_DIR/fusion_ok.ll" "$TMP_DIR/fusion_ok.sdr" 2>&1)"
+FUSION_STATS_OUT="$(SIDRA_FUSION_STATS=1 "$ABS_SIDRA_BIN" -O2 --dump-core "$TMP_DIR/fusion_ok.sdrcore" -e -o "$TMP_DIR/fusion_ok.ll" "$TMP_DIR/fusion_ok.sdr" 2>&1)"
 if ! printf '%s\n' "$FUSION_STATS_OUT" | grep -q '\[sidra-fusion\]'; then
     echo "FAIL [p8_1_fusion_stats]: expected [sidra-fusion] stats output, got: $FUSION_STATS_OUT" >&2
     exit 1
@@ -545,7 +545,7 @@ for fn_name in ["testMapKeysForEach", "testMapKeysPushOut", "testPureMapEffectFo
 print(f"PASS [p8_1_ir_fusion_verified]: {m.group(1)}")
 PYEOF
 
-"$ABS_SIDRA_BIN" -O2 --dump-core "$TMP_DIR/fusion_ok.sdrcore" -o "$TMP_DIR/fusion_ok$EXE_EXT" "$TMP_DIR/fusion_ok.sdr"
+link_ir -O2 "$TMP_DIR/fusion_ok.ll" "$TMP_DIR/fusion_ok$EXE_EXT"
 FOK_OUT="$("$TMP_DIR/fusion_ok$EXE_EXT")"
 FOK_EXP="60
 2

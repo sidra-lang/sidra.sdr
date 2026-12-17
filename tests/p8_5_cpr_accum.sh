@@ -568,7 +568,7 @@ def main(): Void = {
 }
 EOF
 
-OK_STATS="$(SIDRA_CPR_ACCUM_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/cpr_accum_ok.ll" "$TMP_DIR/cpr_accum_ok.sdr" 2>&1)"
+OK_STATS="$(SIDRA_CPR_ACCUM_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache --dump-core "$TMP_DIR/cpr_accum_ok.sdrcore" -e -o "$TMP_DIR/cpr_accum_ok.ll" "$TMP_DIR/cpr_accum_ok.sdr" 2>&1)"
 if ! printf '%s\n' "$OK_STATS" | grep -q '\[sidra-cpr-accum\]'; then
     echo "FAIL [p8_5_stats]: expected [sidra-cpr-accum] line, got: $OK_STATS" >&2
     exit 1
@@ -614,7 +614,7 @@ assert "switch " not in bench_ir, f"unexpected ADT tag switch inside benchCprZer
 print(f"PASS [p8_5_ir_verified]: {m.group(1)}")
 PYEOF
 
-"$ABS_SIDRA_BIN" -O2 --no-cache --dump-core "$TMP_DIR/cpr_accum_ok.sdrcore" -o "$TMP_DIR/cpr_accum_ok$EXE_EXT" "$TMP_DIR/cpr_accum_ok.sdr"
+link_ir -O2 "$TMP_DIR/cpr_accum_ok.ll" "$TMP_DIR/cpr_accum_ok$EXE_EXT"
 OK_OUT="$("$TMP_DIR/cpr_accum_ok$EXE_EXT")"
 OK_EXP="deep=19999900000:200000:1:1
 ops=20:210:3:7:0
