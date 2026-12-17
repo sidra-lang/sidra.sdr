@@ -219,4 +219,197 @@ assert_eq "auto_target_stem" "RUN:AUTO_T2|" "$(collect_runs "$OUT")"
 OUT="$(cd "$PROJ2" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" --filter=t1)"
 assert_eq "auto_filter_eq" "RUN:AUTO_T1|" "$(collect_runs "$OUT")"
 
+# ---------------------------------------------------------------------------
+# 3. P1-1: Strict priority resolution (no cross-basis union across CWD/proj/tests)
+# ---------------------------------------------------------------------------
+PROJ3="$TMP_DIR/p1_overlap"
+mkdir -p "$PROJ3/src" "$PROJ3/tests/tests"
+cat > "$PROJ3/sidra.toml" << 'EOF'
+name = "p1_overlap"
+version = "0.1.0"
+tests = ["tests/alpha.sdr", "tests/tests/alpha.sdr"]
+EOF
+cat > "$PROJ3/tests/alpha.sdr" << 'EOF'
+def main(): Void = printLn("RUN:OVERLAP_A")
+EOF
+cat > "$PROJ3/tests/tests/alpha.sdr" << 'EOF'
+def main(): Void = printLn("RUN:OVERLAP_B")
+EOF
+
+OUT="$(cd "$PROJ3" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/alpha.sdr)"
+assert_eq "p1_1_overlap_exact_only" "RUN:OVERLAP_A|" "$(collect_runs "$OUT")"
+
+OUT="$(cd "$PROJ3" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/tests/alpha.sdr)"
+assert_eq "p1_1_overlap_nested_exact" "RUN:OVERLAP_B|" "$(collect_runs "$OUT")"
+
+run_test_expect_fail "p1_1_overlap_filter_mismatch" "$PROJ3" "no test targets matched filter" tests/alpha.sdr --filter=tests/tests/
+
+# Replace tests/tests/alpha.sdr with syntax error: tests/alpha.sdr must NOT compile it (SIDRA_JOBS=1 and 4)
+cat > "$PROJ3/tests/tests/alpha.sdr" << 'EOF'
+def main( = @@@ BROKEN_OVERLAP_B
+EOF
+OUT="$(cd "$PROJ3" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/alpha.sdr)"
+assert_eq "p1_1_overlap_broken_jobs1" "RUN:OVERLAP_A|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ3" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/alpha.sdr)"
+assert_eq "p1_1_overlap_broken_jobs4" "RUN:OVERLAP_A|" "$(collect_runs "$OUT")"
+
+# Twins across root/src/tests: CWD priority from src/ selects only src/cases/a.sdr, never unioning all 3
+PROJ3B="$TMP_DIR/p1_twins"
+mkdir -p "$PROJ3B/cases" "$PROJ3B/src/cases" "$PROJ3B/tests/cases"
+cat > "$PROJ3B/sidra.toml" << 'EOF'
+name = "p1_twins"
+version = "0.1.0"
+tests = ["cases/a.sdr", "src/cases/a.sdr", "tests/cases/a.sdr"]
+EOF
+cat > "$PROJ3B/cases/a.sdr" << 'EOF'
+def main(): Void = printLn("RUN:TWIN_ROOT")
+EOF
+cat > "$PROJ3B/src/cases/a.sdr" << 'EOF'
+def main(): Void = printLn("RUN:TWIN_SRC")
+EOF
+cat > "$PROJ3B/tests/cases/a.sdr" << 'EOF'
+def main(): Void = printLn("RUN:TWIN_TESTS")
+EOF
+
+OUT="$(cd "$PROJ3B/src" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" cases/a.sdr)"
+assert_eq "p1_1_twins_from_src_cwd_wins" "RUN:TWIN_SRC|" "$(collect_runs "$OUT")"
+
+OUT="$(cd "$PROJ3B" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" cases/a.sdr)"
+assert_eq "p1_1_twins_from_root_proj_wins" "RUN:TWIN_ROOT|" "$(collect_runs "$OUT")"
+
+OUT="$(cd "$PROJ3B/src" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" ../cases/a.sdr)"
+assert_eq "p1_1_twins_from_src_anchored" "RUN:TWIN_ROOT|" "$(collect_runs "$OUT")"
+
+OUT="$(cd "$PROJ3B/src" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/cases/a.sdr)"
+assert_eq "p1_1_twins_from_src_tests_path" "RUN:TWIN_TESTS|" "$(collect_runs "$OUT")"
+
+# ---------------------------------------------------------------------------
+# 4. P1-2: Consistent directory resolution from subdirs (with/without trailing slash)
+#    and `tests/`-relative directory shorthand
+# ---------------------------------------------------------------------------
+PROJ4="$TMP_DIR/p1_dir_partial"
+mkdir -p "$PROJ4/src" "$PROJ4/tests"
+cat > "$PROJ4/sidra.toml" << 'EOF'
+name = "p1_dir_partial"
+version = "0.1.0"
+tests = ["tests/tests.sdr", "tests/no.sdr"]
+EOF
+cat > "$PROJ4/tests/tests.sdr" << 'EOF'
+def main(): Void = printLn("RUN:PARTIAL_TESTS")
+EOF
+cat > "$PROJ4/tests/no.sdr" << 'EOF'
+def main( = @@@ BROKEN_PARTIAL_NO
+EOF
+
+# From src/, `sidra test tests` MUST select the `tests/` directory (including broken tests/no.sdr),
+# matching `tests/` and `../tests` rather than silently running only stem `tests/tests.sdr`!
+for dir_arg in "tests" "tests/" "../tests"; do
+    for jobs in 1 4; do
+        set +e
+        P4_OUT="$(cd "$PROJ4/src" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" "$dir_arg" 2>&1)"
+        P4_RC=$?
+        set -e
+        if [ "$P4_RC" -eq 0 ]; then
+            echo "FAIL [p1_2_partial_${dir_arg}_j${jobs}]: expected failure on broken tests/no.sdr, got rc=0 out=$P4_OUT" >&2
+            exit 1
+        fi
+        PASS=$((PASS + 1))
+    done
+done
+echo "PASS [p1_2_partial_dir_from_subdir]: tests, tests/, and ../tests from src/ all select full tests/ dir"
+
+# Once tests/no.sdr is valid, all three invocations from src/ run both targets
+cat > "$PROJ4/tests/no.sdr" << 'EOF'
+def main(): Void = printLn("RUN:PARTIAL_NO")
+EOF
+OUT="$(cd "$PROJ4/src" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests)"
+assert_eq "p1_2_flatdir_from_src_no_slash" "RUN:PARTIAL_TESTS|RUN:PARTIAL_NO|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ4/src" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/)"
+assert_eq "p1_2_flatdir_from_src_slash" "RUN:PARTIAL_TESTS|RUN:PARTIAL_NO|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ4/src" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" ../tests)"
+assert_eq "p1_2_flatdir_from_src_dotdot" "RUN:PARTIAL_TESTS|RUN:PARTIAL_NO|" "$(collect_runs "$OUT")"
+
+# `tests/`-relative directory shorthand (`p/q`, `p/q/`, `p`) works consistently from root and src/
+PROJ4B="$TMP_DIR/p1_testsrel"
+mkdir -p "$PROJ4B/src" "$PROJ4B/tests/p/q"
+cat > "$PROJ4B/sidra.toml" << 'EOF'
+name = "p1_testsrel"
+version = "0.1.0"
+tests = ["tests/p/q/good.sdr", "tests/other_broken.sdr"]
+EOF
+cat > "$PROJ4B/tests/p/q/good.sdr" << 'EOF'
+def main(): Void = printLn("RUN:PQ_GOOD")
+EOF
+cat > "$PROJ4B/tests/other_broken.sdr" << 'EOF'
+def main( = @@@ BROKEN_OTHER
+EOF
+
+OUT="$(cd "$PROJ4B" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" p/q)"
+assert_eq "p1_2_testsrel_dir_no_slash" "RUN:PQ_GOOD|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ4B" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" p/q/)"
+assert_eq "p1_2_testsrel_dir_slash" "RUN:PQ_GOOD|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ4B" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" p)"
+assert_eq "p1_2_testsrel_topdir" "RUN:PQ_GOOD|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ4B/src" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" p/q)"
+assert_eq "p1_2_testsrel_dir_from_src" "RUN:PQ_GOOD|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ4B/src" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" p/q/)"
+assert_eq "p1_2_testsrel_dir_slash_from_src" "RUN:PQ_GOOD|" "$(collect_runs "$OUT")"
+
+# ---------------------------------------------------------------------------
+# 5. P1-3: Lexical `..` normalization in manifest paths & common-ancestor
+#    stripping for external test paths outside project root
+# ---------------------------------------------------------------------------
+PROJ5="$TMP_DIR/p1_dotdot"
+mkdir -p "$PROJ5/tests/a" "$PROJ5/tests/b"
+cat > "$PROJ5/sidra.toml" << 'EOF'
+name = "p1_dotdot"
+version = "0.1.0"
+tests = ["tests/a/good.sdr", "tests/a/../b/bad.sdr"]
+EOF
+cat > "$PROJ5/tests/a/good.sdr" << 'EOF'
+def main(): Void = printLn("RUN:DOTDOT_A")
+EOF
+cat > "$PROJ5/tests/b/bad.sdr" << 'EOF'
+def main( = @@@ BROKEN_DOTDOT_B
+EOF
+
+OUT="$(cd "$PROJ5" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/a/)"
+assert_eq "p1_3_dotdot_dir_a_jobs1" "RUN:DOTDOT_A|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ5" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/a/)"
+assert_eq "p1_3_dotdot_dir_a_jobs4" "RUN:DOTDOT_A|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ5" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" --filter=tests/a/)"
+assert_eq "p1_3_dotdot_filter_a" "RUN:DOTDOT_A|" "$(collect_runs "$OUT")"
+
+# `tests/b/` and `--filter=tests/b/` MUST match the normalized `tests/a/../b/bad.sdr`
+cat > "$PROJ5/tests/b/bad.sdr" << 'EOF'
+def main(): Void = printLn("RUN:DOTDOT_B")
+EOF
+OUT="$(cd "$PROJ5" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/b/)"
+assert_eq "p1_3_dotdot_dir_b" "RUN:DOTDOT_B|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ5" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" --filter=tests/b/)"
+assert_eq "p1_3_dotdot_filter_b" "RUN:DOTDOT_B|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ5" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" --filter=tests/a/)"
+assert_eq "p1_3_dotdot_filter_a_only" "RUN:DOTDOT_A|" "$(collect_runs "$OUT")"
+
+# External manifest target outside project root: common ancestor (`under_sentinel`) must be stripped
+PROJ5_EXT_BASE="$TMP_DIR/under_sentinel"
+PROJ5_EXT="$PROJ5_EXT_BASE/ext_proj"
+mkdir -p "$PROJ5_EXT" "$PROJ5_EXT_BASE/shared"
+cat > "$PROJ5_EXT_BASE/shared/ext.sdr" << 'EOF'
+def main(): Void = printLn("RUN:EXT_SHARED")
+EOF
+cat > "$PROJ5_EXT/sidra.toml" << EOF
+name = "p1_ext"
+version = "0.1.0"
+tests = ["$PROJ5_EXT_BASE/shared/ext.sdr"]
+EOF
+
+run_test_expect_fail "p1_3_ext_ancestor_not_matched" "$PROJ5_EXT" "no test targets matched filter" --filter=under_sentinel
+OUT="$(cd "$PROJ5_EXT" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" --filter=../shared/ext)"
+assert_eq "p1_3_ext_rel_filter" "RUN:EXT_SHARED|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ5_EXT" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" ../shared/ext.sdr)"
+assert_eq "p1_3_ext_rel_target" "RUN:EXT_SHARED|" "$(collect_runs "$OUT")"
+OUT="$(cd "$PROJ5_EXT" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" ../shared/)"
+assert_eq "p1_3_ext_rel_dir" "RUN:EXT_SHARED|" "$(collect_runs "$OUT")"
+
 echo "PASS [sidra_test_filter_args]: all $PASS test filter/target checks passed"

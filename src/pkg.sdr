@@ -14,7 +14,7 @@ use std.str.{
     intToStr, strStartsWith, strEndsWith, strContains, strTrim, strSplitChar, strJoin,
     strIndexOfByte, parseInt
 }
-use std.str.{isAlphaNumByte, isIdentContByte, isSpaceByte}
+use std.str.{isAlphaByte, isAlphaNumByte, isIdentContByte, isSpaceByte}
 use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushStr, bytesPushBytes, bytesToString}
 use std.path.{isAbsPath, pathJoin, pathDirname, pathBasename, pathStem}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
@@ -3124,6 +3124,13 @@ def parseTestSubArgs(subArgs: List String): Result TestCliOpts String = {
     }
 }
 
+data TestTargetEntry {
+    tteIdx: Int,
+    tteOrig: String,
+    tteRealAbs: String,
+    tteProjRel: String,
+}
+
 def toForwardSlashes(p: String): String =
     if (hostOs() != "windows") p
     else {
@@ -3138,12 +3145,46 @@ def toForwardSlashes(p: String): String =
         bytesToString(b)
     }
 
-def normalizeSlashPath(raw: String): String = {
+def splitPathRoot(s: String): (String, String, Bool) =
+    if (hostOs() == "windows" && strLen(s) >= 2 && isAlphaByte(strByteAt(s, 0)) && strByteAt(s, 1) == 58) {
+        let b0 = strByteAt(s, 0);
+        let drv = bytesNew();
+        bytesPushByte(drv, if (b0 >= 97 && b0 <= 122) b0 - 32 else b0);
+        bytesPushByte(drv, 58);
+        if (strLen(s) >= 3 && strByteAt(s, 2) == 47) {
+            bytesPushByte(drv, 47);
+            (bytesToString(drv), strSlice(s, 3, strLen(s)), true)
+        } else {
+            (bytesToString(drv), strSlice(s, 2, strLen(s)), false)
+        }
+    } else if (strStartsWith(s, "/")) {
+        ("/", strSlice(s, 1, strLen(s)), true)
+    } else {
+        ("", s, false)
+    }
+
+def foldPathSegs(segs: List String, isAbs: Bool): List String = {
+    let stk: Cell (List String) = cell Nil;
+    forEach(segs, seg -> {
+        if (strLen(seg) == 0 || seg == ".") ()
+        else if (seg == "..") {
+            match @stk {
+                Cons(top, rest) if (top != "..") -> stk <- rest,
+                _ -> if (!isAbs) stk <- Cons("..", @stk),
+            }
+        } else {
+            stk <- Cons(seg, @stk)
+        }
+    });
+    listRev(@stk)
+}
+
+def lexicalNormalizePath(raw: String): String = {
     let s = toForwardSlashes(raw);
-    let isLeadingSlash = strStartsWith(s, "/");
-    let parts = listFilter(strSplitChar(s, '/'), seg -> strLen(seg) > 0 && seg != ".");
+    let (root, rest, isAbs) = splitPathRoot(s);
+    let parts = foldPathSegs(strSplitChar(rest, '/'), isAbs);
     let joined = strJoin(parts, "/");
-    if (isLeadingSlash) "/" + joined else joined
+    if (isAbs) root + joined else if (strLen(root) > 0) root + joined else joined
 }
 
 def stripDirPrefixOpt(path: String, dir: String): Option String =
@@ -3154,91 +3195,209 @@ def stripDirPrefixOpt(path: String, dir: String): Option String =
         else None
     }
 
-def stripSdrExt(path: String): String =
-    if (strEndsWith(path, ".sdr")) strSlice(path, 0, strLen(path) - 4)
-    else path
+def relativePathFrom(baseAbs: String, targetAbs: String): String = {
+    let (rootA, restA, isAbsA) = splitPathRoot(baseAbs);
+    let (rootB, restB, isAbsB) = splitPathRoot(targetAbs);
+    if (!isAbsA || !isAbsB || rootA != rootB) targetAbs
+    else {
+        let a = cell foldPathSegs(strSplitChar(restA, '/'), true);
+        let b = cell foldPathSegs(strSplitChar(restB, '/'), true);
+        let eq = cell true;
+        while (@eq) {
+            match (@a, @b) {
+                (Cons(ha, ta), Cons(hb, tb)) if (ha == hb) -> { a <- ta; b <- tb },
+                _ -> eq <- false,
+            }
+        };
+        let ups = listMap(@a, _ -> "..");
+        strJoin(listAppend(ups, @b), "/")
+    }
+}
 
-def projectRelTestPath(projNorm: String, tfNorm: String, tfAbs: String): String =
-    match stripDirPrefixOpt(tfNorm, projNorm) {
+def canonicalRelToProj(projAbs: String, lexAbs: String, realAbsOpt: Option String): String =
+    if (lexAbs == projAbs) ""
+    else match stripDirPrefixOpt(lexAbs, projAbs) {
         Some(r) -> r,
-        None -> match stripDirPrefixOpt(tfAbs, projNorm) {
-            Some(r) -> r,
-            None -> tfNorm,
+        None -> {
+            let effAbs = match realAbsOpt { Some(ra) -> ra, None -> lexAbs };
+            if (effAbs == projAbs) ""
+            else relativePathFrom(projAbs, effAbs)
         },
     }
 
-def targetMatchesTestFile(rawTarget: String, tfNorm: String, tfAbs: String, relProj: String): Bool =
-    if (strLen(rawTarget) == 0) false
+def resolveRealPathOpt(rawPath: String, rawSlash: String, dirOnly: Bool): Option String =
+    if (isDir(rawPath)) Some(lexicalNormalizePath(absPath(rawPath)))
+    else if (dirOnly) None
+    else if (fileExists(rawPath)) Some(lexicalNormalizePath(absPath(rawPath)))
+    else if (!strEndsWith(rawSlash, ".sdr") && fileExists(rawPath + ".sdr")) Some(lexicalNormalizePath(absPath(rawPath + ".sdr")))
+    else None
+
+def matchTestBasis(
+    entries: List TestTargetEntry,
+    candProjRel: String,
+    candRealAbsOpt: Option String,
+    dirOnly: Bool
+): List TestTargetEntry = {
+    let exactFile =
+        if (dirOnly || strLen(candProjRel) == 0) Nil
+        else listFilter(entries, e -> e.tteProjRel == candProjRel);
+    match exactFile {
+        Cons(_, _) -> exactFile,
+        Nil -> {
+            let dirMatches =
+                if (strLen(candProjRel) == 0) {
+                    listFilter(entries, e ->
+                        strLen(e.tteProjRel) > 0
+                        && e.tteProjRel != ".."
+                        && !strStartsWith(e.tteProjRel, "../")
+                        && !isAbsPath(e.tteProjRel)
+                    )
+                } else {
+                    let prefix = candProjRel + "/";
+                    listFilter(entries, e -> strStartsWith(e.tteProjRel, prefix))
+                };
+            match dirMatches {
+                Cons(_, _) -> dirMatches,
+                Nil ->
+                    if (dirOnly || strLen(candProjRel) == 0) Nil
+                    else {
+                        let extMatches =
+                            if (strEndsWith(candProjRel, ".sdr")) Nil
+                            else {
+                                let withExt = candProjRel + ".sdr";
+                                listFilter(entries, e -> e.tteProjRel == withExt)
+                            };
+                        match extMatches {
+                            Cons(_, _) -> extMatches,
+                            Nil -> match candRealAbsOpt {
+                                Some(ra) -> listFilter(entries, e -> e.tteRealAbs == ra),
+                                None -> Nil,
+                            },
+                        }
+                    },
+            }
+        },
+    }
+}
+
+def resolveOneTestTarget(
+    entries: List TestTargetEntry,
+    projAbs: String,
+    cwdAbs: String,
+    rawTarget: String
+): Result (List TestTargetEntry) String =
+    if (strLen(rawTarget) == 0) Err("test target not found: ''")
     else {
         let rawSlash = toForwardSlashes(rawTarget);
+        let dirOnly =
+            strEndsWith(rawSlash, "/")
+            || rawSlash == "."
+            || rawSlash == ".."
+            || strEndsWith(rawSlash, "/.")
+            || strEndsWith(rawSlash, "/..");
         let hasSep = strContains(rawSlash, "/");
-        let trailingSep = strEndsWith(rawSlash, "/");
-        let isCwdAnchored = strStartsWith(rawSlash, "./") || strStartsWith(rawSlash, "../") || isAbsPath(rawTarget);
-        let normTarget = normalizeSlashPath(rawTarget);
+        let isAnchored =
+            isAbsPath(rawTarget)
+            || rawSlash == "."
+            || rawSlash == ".."
+            || strStartsWith(rawSlash, "./")
+            || strStartsWith(rawSlash, "../");
 
-        let dirMatch =
-            if (isDir(rawTarget)) {
-                let dirAbs = normalizeSlashPath(absPath(rawTarget));
-                let dirPrefix = if (strEndsWith(dirAbs, "/")) dirAbs else dirAbs + "/";
-                strStartsWith(tfNorm, dirPrefix) || strStartsWith(tfAbs, dirPrefix)
-            } else if (!isCwdAnchored && strLen(normTarget) > 0 && hasSep) {
-                strStartsWith(relProj, normTarget + "/")
+        let matched =
+            if (isAnchored) {
+                let candLexAbs =
+                    if (isAbsPath(rawTarget)) lexicalNormalizePath(rawTarget)
+                    else lexicalNormalizePath(pathJoin(cwdAbs, rawSlash));
+                let candRealOpt = resolveRealPathOpt(rawTarget, rawSlash, dirOnly);
+                let candProjRel = canonicalRelToProj(projAbs, candLexAbs, candRealOpt);
+                matchTestBasis(entries, candProjRel, candRealOpt, dirOnly)
             } else {
-                false
+                // Strict priority order (first matching basis wins; never union across bases):
+                // 1) CWD-relative (when invoked from a subdirectory)
+                let m1 =
+                    if (cwdAbs == projAbs) Nil
+                    else {
+                        let cwdLexAbs = lexicalNormalizePath(pathJoin(cwdAbs, rawSlash));
+                        let cwdRealOpt = resolveRealPathOpt(rawTarget, rawSlash, dirOnly);
+                        let cwdProjRel = canonicalRelToProj(projAbs, cwdLexAbs, cwdRealOpt);
+                        matchTestBasis(entries, cwdProjRel, cwdRealOpt, dirOnly)
+                    };
+                match m1 {
+                    Cons(_, _) -> m1,
+                    Nil -> {
+                        // 2) Project-relative
+                        let projLexAbs = lexicalNormalizePath(pathJoin(projAbs, rawSlash));
+                        let projRealOpt = resolveRealPathOpt(pathJoin(projAbs, rawTarget), rawSlash, dirOnly);
+                        let projRel = canonicalRelToProj(projAbs, projLexAbs, projRealOpt);
+                        let m2 = matchTestBasis(entries, projRel, projRealOpt, dirOnly);
+                        match m2 {
+                            Cons(_, _) -> m2,
+                            Nil -> {
+                                // 3) `tests/`-relative (for non-escaping paths)
+                                let normRel = lexicalNormalizePath(rawSlash);
+                                let m3 =
+                                    if (strLen(normRel) == 0 || normRel == ".." || strStartsWith(normRel, "../")) Nil
+                                    else matchTestBasis(entries, "tests/" + normRel, None, dirOnly);
+                                match m3 {
+                                    Cons(_, _) -> m3,
+                                    Nil ->
+                                        // 4) Bare basename / stem across all discovered targets
+                                        if (hasSep || dirOnly || strLen(normRel) == 0) Nil
+                                        else listFilter(entries, e ->
+                                            pathBasename(e.tteProjRel) == normRel || pathStem(e.tteProjRel) == normRel
+                                        ),
+                                }
+                            },
+                        }
+                    },
+                }
             };
-
-        if (trailingSep) dirMatch
-        else if (dirMatch) true
-        else if (strLen(normTarget) == 0) false
-        else if (hasSep) {
-            let tAbs = normalizeSlashPath(absPath(rawTarget));
-            let tAbsSdr =
-                if (strEndsWith(rawSlash, ".sdr")) tAbs
-                else normalizeSlashPath(absPath(rawTarget + ".sdr"));
-            if (tfAbs == tAbs || tfAbs == tAbsSdr) true
-            else if (isCwdAnchored) false
-            else if (normTarget == relProj || normTarget == stripSdrExt(relProj)) true
-            else match stripDirPrefixOpt(relProj, "tests") {
-                Some(relTests) -> normTarget == relTests || normTarget == stripSdrExt(relTests),
-                None -> false,
-            }
-        } else {
-            normTarget == pathBasename(tfNorm) || normTarget == pathStem(tfNorm)
+        match matched {
+            Nil -> Err("test target not found: '" + rawTarget + "'"),
+            _ -> Ok(matched),
         }
     }
 
 def selectTestFiles(projDir: String, allTestFiles: List String, cli: TestCliOpts): Result (List String) String = {
-    let projNorm = normalizeSlashPath(projDir);
+    let projAbs = lexicalNormalizePath(projDir);
+    let cwdAbs = lexicalNormalizePath(absPath("."));
+    let nextIdx = cell 0;
     let entries = listMap(allTestFiles, tf -> {
-        let tfNorm = normalizeSlashPath(tf);
-        let tfAbs = normalizeSlashPath(absPath(tf));
-        (tf, tfNorm, tfAbs, projectRelTestPath(projNorm, tfNorm, tfAbs))
+        let i = @nextIdx;
+        nextIdx <- i + 1;
+        let tfLexAbs = lexicalNormalizePath(tf);
+        let tfRealAbs = lexicalNormalizePath(absPath(tf));
+        TestTargetEntry {
+            tteIdx: i,
+            tteOrig: tf,
+            tteRealAbs: tfRealAbs,
+            tteProjRel: canonicalRelToProj(projAbs, tfLexAbs, Some(tfRealAbs)),
+        }
     });
     let afterTargets = match cli.tcoTargets {
         Nil -> entries,
         targets -> {
-            tryForEach(targets, t ->
-                if (any(entries, e -> { let (_, tfNorm, tfAbs, relProj) = e; targetMatchesTestFile(t, tfNorm, tfAbs, relProj) })) Ok(())
-                else Err("test target not found: '" + t + "'")
-            )?;
-            listFilter(entries, e -> {
-                let (_, tfNorm, tfAbs, relProj) = e;
-                any(targets, t -> targetMatchesTestFile(t, tfNorm, tfAbs, relProj))
-            })
+            let chosen: Map String Bool = mapNew();
+            tryForEach(targets, t -> {
+                let hits = resolveOneTestTarget(entries, projAbs, cwdAbs, t)?;
+                forEach(hits, h -> mapInsert(chosen, intToStr(h.tteIdx), true));
+                Ok(())
+            })?;
+            listFilter(entries, e -> mapContains(chosen, intToStr(e.tteIdx)))
         },
     };
     let finalEntries = match cli.tcoFilter {
         None -> Ok(afterTargets),
         Some(pat) -> {
             let patNorm = toForwardSlashes(pat);
-            let matched = listFilter(afterTargets, e -> { let (_, _, _, relProj) = e; strContains(relProj, patNorm) });
+            let matched = listFilter(afterTargets, e -> strContains(e.tteProjRel, patNorm));
             match matched {
                 Nil -> Err("no test targets matched filter '" + pat + "'"),
                 _ -> Ok(matched),
             }
         },
     }?;
-    Ok(listMap(finalEntries, e -> { let (tf, _, _, _) = e; tf }))
+    Ok(listMap(finalEntries, e -> e.tteOrig))
 }
 
 pub def cmdTest(subArgs: List String, rtOverrideOpt: Option String, cbs: CompileCallbacks): Result Void String = {
