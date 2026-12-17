@@ -22,7 +22,7 @@ use ast.{
 }
 use diag.{diagGetFile, formatSpanDiag}
 use sym.{SymTable, symTableNew, symIntern}
-use infer.{InferOutput, AdtInfo, VariantInfo, ConceptInfo, InstanceInfo}
+use infer.{InferOutput, AdtInfo, VariantInfo, ConceptInfo, InstanceInfo, EffectInfo}
 use infer.unify.{ParConceptSnap, ParInstanceSnap}
 use core.ir.{ClosureSpec, TaggedTerm, TmLit, TmVar, TmGlobalVar, TmLet, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode, coreTermMayHaveSideEffectsWithMemo}
 use core.{
@@ -31,6 +31,7 @@ use core.{
 }
 use core.ir.{Instantiation, isTypeConcrete, defaultPhantomType, sanitizePhantomTerm}
 use core.mono.{rewriteCallsInTermBound, sanitizeVarDecls}
+use core.effects.lowerEffectsInCore
 use core.contracts.{lowerContractsInProgramFns, lowerTailRecInProgramFns, tryLowerTailRecFn}
 use core.escape.{runEscapeAnalysis, runEscapeAnalysisWithTables, updateEscapeAnalysisForChangedFns, runEscapeLayoutOnly, uniquifyCollidingCellBinders}
 use core.fusion.{fuseCoreStreams}
@@ -450,6 +451,7 @@ data ParLowerSnapshot {
         plsConceptReg: List (String, ParConceptSnap),
         plsInstanceReg: List ParInstanceSnap,
         plsConceptMethods: List (String, (String, Int)),
+        plsEffectReg: List (String, EffectInfo),
         plsContractMode: ContractMode,
         plsVerifiedFns: List String,
     },
@@ -468,6 +470,7 @@ data ParLowerWorkerEnv {
         plwSyms: SymTable,
         plwInstanceByConcept: Map Int (List InstanceInfo),
         plwConceptMethods: Map String (String, Int),
+        plwEffectReg: Map String EffectInfo,
         plwContractMode: ContractMode,
         plwVerifiedFns: Map String Bool,
     },
@@ -553,6 +556,10 @@ def buildParLowerSnapshot(ctx: KCtx): ParLowerSnapshot = {
     forEach(vecToList(mapKeys(ctx.kConceptMethods)), k ->
         forEach(mapGet(ctx.kConceptMethods, k), v -> cmRev <- Cons((k, v), @cmRev))
     );
+    let effRev = cell Nil;
+    forEach(vecToList(mapKeys(ctx.kEffectReg)), k ->
+        forEach(mapGet(ctx.kEffectReg, k), v -> effRev <- Cons((k, v), @effRev))
+    );
     ParLowerSnapshot {
         plsGlobalVals: vecToList(mapKeys(ctx.kGlobalValSet)),
         plsExterns: listRev(@externsRev),
@@ -562,6 +569,7 @@ def buildParLowerSnapshot(ctx: KCtx): ParLowerSnapshot = {
         plsConceptReg: listRev(@conceptRev),
         plsInstanceReg: listRev(@instsRev),
         plsConceptMethods: listRev(@cmRev),
+        plsEffectReg: listRev(@effRev),
         plsContractMode: ctx.kContractMode,
         plsVerifiedFns: vecToList(mapKeys(ctx.kVerifiedFns)),
     }
@@ -630,6 +638,8 @@ def initParLowerWorkerEnv(snap: ParLowerSnapshot): ParLowerWorkerEnv = {
     });
     let conceptMethods: Map String (String, Int) = mapWithCapacity(listLen(snap.plsConceptMethods) + 16);
     forEach(snap.plsConceptMethods, kv -> { let (k, v) = kv; mapInsert(conceptMethods, k, v) });
+    let effectReg: Map String EffectInfo = mapWithCapacity(listLen(snap.plsEffectReg) + 4);
+    forEach(snap.plsEffectReg, kv -> { let (k, v) = kv; mapInsert(effectReg, k, v) });
     let verifiedFns: Map String Bool = mapWithCapacity(listLen(snap.plsVerifiedFns) + 16);
     forEach(snap.plsVerifiedFns, k -> mapInsert(verifiedFns, k, true));
     ParLowerWorkerEnv {
@@ -644,6 +654,7 @@ def initParLowerWorkerEnv(snap: ParLowerSnapshot): ParLowerWorkerEnv = {
         plwSyms: syms,
         plwInstanceByConcept: instByConcept,
         plwConceptMethods: conceptMethods,
+        plwEffectReg: effectReg,
         plwContractMode: snap.plsContractMode,
         plwVerifiedFns: verifiedFns,
     }
@@ -676,6 +687,7 @@ def parLowerOneDef(wEnv: ParLowerWorkerEnv, task: ParLowerTask): ParLowerDefResu
         kSyms: wEnv.plwSyms,
         kInstanceByConcept: wEnv.plwInstanceByConcept,
         kConceptMethods: wEnv.plwConceptMethods,
+        kEffectReg: wEnv.plwEffectReg,
         kContractMode: wEnv.plwContractMode,
         kVerifiedFns: wEnv.plwVerifiedFns,
         kOrigFnNames: mapNew(),
@@ -897,6 +909,7 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode): Resul
         kSyms: kSyms,
         kInstanceByConcept: kInstanceByConcept,
         kConceptMethods: inf.conceptMethods,
+        kEffectReg: inf.effectReg,
         kContractMode: parsedContractMode,
         kVerifiedFns: mapNew(),
         kOrigFnNames: mapWithCapacity(nDefs),
@@ -910,10 +923,7 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode): Resul
     let aliasTysRev: Cell (List Type) = cell Nil;
 
     forEach(inf.defs, (d: Def) -> match d.item {
-        ItEffect(_, _) -> match @ctx.kErr {
-            None -> ctx.kErr <- Some(formatSpanDiag("unsupported", d.dpos, "algebraic effects lowering to Core IR is not yet implemented (scheduled for PR 1b)")),
-            Some(_) -> (),
-        },
+        ItEffect(_, _) -> (),
         ItAlias(_, scm) if (isFreestandingMode()) ->
             aliasTysRev <- Cons(schemeBody(scm), @aliasTysRev),
         ItForm(_) ->
@@ -1004,7 +1014,8 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode): Resul
             match @ctx.kErr {
                 Some(emsg2) -> Err(emsg2),
                 None -> {
-                    let (concreteFns, concreteNames1, concreteGlobals1) = lowerContractsInProgramFns(ctx, concreteFns0, concreteNames0, concreteGlobals0, ctx.kExterns, parsedContractMode);
+                    let (effFns, effNames, effGlobals) = lowerEffectsInCore(ctx, concreteFns0, concreteNames0, concreteGlobals0);
+                    let (concreteFns, concreteNames1, concreteGlobals1) = lowerContractsInProgramFns(ctx, effFns, effNames, effGlobals, ctx.kExterns, parsedContractMode);
                     match @ctx.kErr {
                         Some(emsg3) -> Err(emsg3),
                         None -> Ok(LowerPreOptOut {
@@ -1417,6 +1428,7 @@ pub def lowerDirtyDefsToCoreIncremental(
         kSyms: kSyms,
         kInstanceByConcept: kInstanceByConcept,
         kConceptMethods: inf.conceptMethods,
+        kEffectReg: inf.effectReg,
         kContractMode: parsedContractMode,
         kVerifiedFns: mapNew(),
         kOrigFnNames: mapNew(),
