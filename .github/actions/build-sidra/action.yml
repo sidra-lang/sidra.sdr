@@ -1,0 +1,161 @@
+name: Build & Cache Stage-2 Sidra Compiler
+description: Builds (or restores from exact content-hashed cache) Stage-2 Sidra compiler & runtime archives, with Stage-0 object, locked-package, and incremental CGU/.sdri caches.
+
+inputs:
+  platform:
+    description: Platform label (e.g. linux-x86_64, linux-arm64, windows-x86_64, darwin-arm64)
+    required: true
+  bootstrap:
+    description: Run Stage-3 fixed-point check & portable-IR intrinsic check
+    required: false
+    default: "false"
+  apple-runtimes:
+    description: Also build runtime-ios-sim (macOS only)
+    required: false
+    default: "false"
+
+outputs:
+  cache-hit:
+    description: Whether the exact Stage-2 compiler cache hit
+    value: ${{ steps.stage2-cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Compute deterministic toolchain & parallelism keys
+      id: keys
+      shell: bash
+      run: |
+        PYTHON="$(command -v python3 >/dev/null 2>&1 && echo python3 || echo python)"
+        CC_TAG="$("$PYTHON" - <<'PY'
+        import hashlib, os, shutil, subprocess
+        cc = os.environ.get("CC", "clang")
+        path = shutil.which(cc) or cc
+        try:
+            ver = subprocess.check_output([cc, "--version"], stderr=subprocess.STDOUT, text=True).splitlines()[0]
+        except Exception:
+            ver = "unknown"
+        mk = "\n".join(
+            l.strip() for l in open("Makefile", encoding="utf-8")
+            if any(k in l for k in ("stage0.o", "STAGE0_OPT", "STAGE1_OPT", "HOST_TARGET"))
+        )
+        payload = (
+            f"{path}|{ver}|{os.environ.get('STAGE0_OPT', '')}|"
+            f"{os.environ.get('STAGE1_OPT', '')}|{os.environ.get('HOST_TARGET', '')}|{mk}"
+        ).encode()
+        print(hashlib.sha256(payload).hexdigest()[:12])
+        PY
+        )"
+        JOBS="$("$PYTHON" -c 'import os; print(max(2, min(os.cpu_count() or 4, 8)))')"
+        echo "cc_tag=$CC_TAG" >> "$GITHUB_OUTPUT"
+        echo "jobs=$JOBS" >> "$GITHUB_OUTPUT"
+
+    - name: Cache locked Sidra packages
+      uses: actions/cache@v4
+      with:
+        path: ~/.sidra/cache/p
+        key: sidra-pkgs-v1-${{ inputs.platform }}-${{ hashFiles('sidra.lock') }}
+
+    - name: Cache Stage-2 compiler & runtime archives
+      id: stage2-cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          build/sidra2
+          build/sidra2.exe
+          build/libsidra_runtime.a
+          build/libsidra_runtime_ios_sim.a
+          build/.stage3_fixedpoint_ok
+        key: stage2-v1-${{ inputs.platform }}-${{ steps.keys.outputs.cc_tag }}-fp${{ inputs.bootstrap }}-ios${{ inputs.apple-runtimes }}-${{ hashFiles('src/**', 'runtime/**', 'bootstrap/**', 'Makefile', 'sidra.toml', 'sidra.lock') }}
+
+    - name: Verify Stage-2 cache hit artifacts
+      if: steps.stage2-cache.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        if [ -f build/sidra2 ]; then
+          chmod +x build/sidra2
+        fi
+        ls -lh build/
+        echo "Stage-2 compiler restored from cache (0s compile)."
+
+    - name: Cache Stage-0 bootstrap objects
+      if: steps.stage2-cache.outputs.cache-hit != 'true'
+      id: stage0-cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          build/stage0.o
+          build/stage0_runtime.o
+          build/stage0_conc.o
+          build/stage0_gc_verify.o
+          build/stage0_sys_fs.o
+        key: stage0-objs-v3-${{ inputs.platform }}-${{ steps.keys.outputs.cc_tag }}-${{ hashFiles('bootstrap/stage0*.ll.xz') }}
+
+    - name: Prepare Stage-0 IR timestamps on Stage-0 cache hit
+      if: steps.stage2-cache.outputs.cache-hit != 'true' && steps.stage0-cache.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        mkdir -p build
+        for seed in stage0 stage0_runtime stage0_conc stage0_gc_verify stage0_sys_fs; do
+          if [ -f "bootstrap/${seed}.ll.xz" ] && [ -f "build/${seed}.o" ]; then
+            xz -dc "bootstrap/${seed}.ll.xz" > "build/${seed}.ll"
+            touch "build/${seed}.o"
+          fi
+        done
+
+    - name: Cache incremental CGU & .sdri build cache
+      if: steps.stage2-cache.outputs.cache-hit != 'true'
+      uses: actions/cache@v4
+      with:
+        path: ~/.sidra/cache/build
+        key: sidra-cgu-v1-${{ inputs.platform }}-${{ steps.keys.outputs.cc_tag }}-${{ hashFiles('src/**', 'sidra.toml', 'sidra.lock') }}
+        restore-keys: |
+          sidra-cgu-v1-${{ inputs.platform }}-${{ steps.keys.outputs.cc_tag }}-
+
+    - name: Build Stage-2 Sidra compiler & runtime archives
+      if: steps.stage2-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        JOBS="${{ steps.keys.outputs.jobs }}"
+        if [ "${{ inputs.bootstrap }}" = "true" ]; then
+          make -j"$JOBS" runtime bootstrap
+          if grep -q '^declare .*@llvm\.aarch64\.\|^declare .*@llvm\.x86\.' ./build/stage2.ll; then
+            echo "FAIL [stage2_portable_ir_no_arch_intrinsics]: found target-specific SIMD intrinsic declaration in build/stage2.ll!" >&2
+            exit 1
+          fi
+          touch build/.stage3_fixedpoint_ok
+        elif [ "${{ inputs.apple-runtimes }}" = "true" ]; then
+          make -j"$JOBS" runtime runtime-ios-sim stage2
+        else
+          make -j"$JOBS" runtime stage2
+        fi
+        # Keep incremental CGU cache bounded (~160 MB) so Actions cache stays fast
+        PYTHON="$(command -v python3 >/dev/null 2>&1 && echo python3 || echo python)"
+        "$PYTHON" - <<'PY'
+        import os
+        root = os.path.expanduser("~/.sidra/cache/build")
+        if not os.path.isdir(root):
+            raise SystemExit(0)
+        entries = []
+        total = 0
+        for base, _, files in os.walk(root):
+            for fn in files:
+                p = os.path.join(base, fn)
+                try:
+                    st = os.stat(p)
+                    entries.append((st.st_mtime, st.st_size, p))
+                    total += st.st_size
+                except OSError:
+                    pass
+        limit = 160 * 1024 * 1024
+        if total > limit:
+            entries.sort()
+            for _, sz, p in entries:
+                if total <= limit:
+                    break
+                try:
+                    os.remove(p)
+                    total -= sz
+                except OSError:
+                    pass
+        PY

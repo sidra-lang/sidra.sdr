@@ -26,6 +26,15 @@ if ! grep -q 'isKnownCoreIntrinsic' src/core/dump.sdr; then
 fi
 echo "PASS [anti_bypass_guardrails]: raw unfiltered stack-allocs & fail-closed intrinsic allowlist enforced"
 
+# Start Step 11 (full ~20k-line self-hosted compiler translation validation, ~100s single-threaded in sidra-check)
+# in the background so it overlaps cleanly with Steps 1-10 on multi-core runners.
+SELF_HOSTED_LOG="$TMP_DIR/self_hosted_compiler.log"
+(
+    "$SIDRA_BIN" --src-root . --dump-core "$TMP_DIR/compiler.sdrcore" -e -o "$TMP_DIR/compiler.ll" src/sidra.sdr
+    "$CHECKER_BIN" "$TMP_DIR/compiler.sdrcore"
+) >"$SELF_HOSTED_LOG" 2>&1 &
+SELF_HOSTED_PID=$!
+
 # 1. Rich Core Sidra program (recursive ADT, generic Option, Concept, closure, stack-promoted while+Cell, exhaustive match)
 cat > "$TMP_DIR/demo.sdr" << 'EOF'
 use std.option.{Option, Some, None}
@@ -931,10 +940,13 @@ PY
 )"
 echo "PASS [e2e_suite_translation_validation]: all $E2E_COUNT positive E2E language-surface programs verified by Lean 4 sidra-check"
 
-# 11. Full Self-Hosting Compiler Translation Validation:
+# 11. Full Self-Hosting Compiler Translation Validation (started in background at top of script):
 #     Dump and mechanically verify the entire ~20,000-line self-hosted Sidra compiler (`src/sidra.sdr`)!
-"$SIDRA_BIN" --src-root . --dump-core "$TMP_DIR/compiler.sdrcore" -e -o "$TMP_DIR/compiler.ll" src/sidra.sdr
-"$CHECKER_BIN" "$TMP_DIR/compiler.sdrcore"
+if ! wait "$SELF_HOSTED_PID"; then
+    cat "$SELF_HOSTED_LOG" >&2
+    exit 1
+fi
+cat "$SELF_HOSTED_LOG"
 echo "PASS [self_hosted_compiler_verified]: entire src/sidra.sdr compiler verified by Lean 4 sidra-check"
 
 # 12. Lean 4 VCG Soundness Self-Check + Live Compiler-to-Lean Cross-Verification

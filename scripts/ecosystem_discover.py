@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -30,14 +31,24 @@ def gh_get_json(url: str, token: str | None) -> tuple[int, Any]:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return 404, None
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"GitHub API {url} returned HTTP {exc.code}: {body}") from exc
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return 404, None
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code >= 500 and attempt < 3:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise RuntimeError(f"GitHub API {url} returned HTTP {exc.code}: {body}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt < 3:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+    raise RuntimeError(f"GitHub API {url} exhausted retries")
 
 
 def list_org_repos(org: str, token: str | None) -> list[dict[str, Any]]:
@@ -131,7 +142,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=CONFIG_PATH)
     parser.add_argument("--repo", default="", help="Optional single repository name to filter")
-    parser.add_argument("--linux-shards", type=int, default=6, help="Number of Linux runner shards")
+    parser.add_argument("--linux-shards", type=int, default=3, help="Number of Linux runner shards")
     parser.add_argument("--github-output", type=Path, default=None, help="Path to $GITHUB_OUTPUT")
     args = parser.parse_args()
 
@@ -146,25 +157,59 @@ def main() -> int:
     linux_targets = [t for t in targets if t["os"].startswith("ubuntu")]
     macos_targets = [t for t in targets if t["os"].startswith("macos")]
 
-    # Group Linux targets into balanced shards (keeping heavy/shared-dep targets like duckdb together)
+    # Group Linux targets into balanced shards while co-locating heavy C/Node
+    # dependency groups so we don't install DuckDB/OpenBLAS/OpenSSL/Node on every runner.
     num_shards = max(1, min(args.linux_shards, len(linux_targets))) if linux_targets else 0
     linux_shards: list[dict[str, Any]] = []
     if num_shards > 0:
         buckets: list[list[dict[str, Any]]] = [[] for _ in range(num_shards)]
-        ordered_linux = sorted(
-            linux_targets,
-            key=lambda t: (0 if "duckdb" in t["deps"] else 1, -len(t["deps"]), t["repo"]),
-        )
-        for idx, t in enumerate(ordered_linux):
-            buckets[idx % num_shards].append(t)
-        for idx, b in enumerate(buckets):
+        heavy_c = [
+            t for t in linux_targets
+            if any(d in t["deps"] for d in ("duckdb", "openblas", "openssl"))
+        ]
+        node_only = [
+            t for t in linux_targets
+            if t not in heavy_c and "node" in t["deps"]
+        ]
+        pure_sidra = [
+            t for t in linux_targets
+            if t not in heavy_c and t not in node_only
+        ]
+        if num_shards == 1:
+            buckets[0] = list(linux_targets)
+        elif num_shards == 2:
+            # Shard 1: heavy C deps + balance; Shard 2: node + pure Sidra
+            buckets[0].extend(heavy_c)
+            buckets[1].extend(node_only)
+            for t in pure_sidra:
+                target_b = 0 if len(buckets[0]) < len(buckets[1]) else 1
+                buckets[target_b].append(t)
+        else:
+            # Shard 1: all heavy C-dep targets (duckdb/openblas/openssl)
+            # Shard 2: all node targets (+ pure Sidra to balance)
+            # Shard 3..N: pure Sidra targets (zero extra deps)
+            buckets[0].extend(heavy_c)
+            buckets[1].extend(node_only)
+            # Balance pure Sidra across shards 1..N-1 (prefer shards without heavy C deps first)
+            for t in pure_sidra:
+                # Weight heavy C targets as 2x so shard 1 stays balanced in wall time
+                best = min(
+                    range(num_shards),
+                    key=lambda i: (len(buckets[i]) + (len(heavy_c) if i == 0 else 0), i),
+                )
+                buckets[best].append(t)
+        # Drop any accidentally empty buckets and re-index cleanly
+        non_empty = [b for b in buckets if b]
+        actual_shards = len(non_empty)
+        for idx, b in enumerate(non_empty):
             deps = sorted({d for t in b for d in t["deps"]})
             linux_shards.append({
                 "shard": idx + 1,
-                "label": f"linux-shard-{idx + 1}/{num_shards} ({len(b)} repos)",
+                "label": f"linux-shard-{idx + 1}/{actual_shards} ({len(b)} repos)",
                 "deps": deps,
                 "targets": b,
             })
+        num_shards = actual_shards
 
     print(
         f"Discovered {len(targets)} ecosystem targets "
