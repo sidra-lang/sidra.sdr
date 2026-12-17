@@ -13,8 +13,24 @@ import tempfile
 from pathlib import Path
 
 
-def run(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, env=env)
+def run(
+    cmd: list[str],
+    env: dict[str, str] | None = None,
+    cwd: str | Path | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if (
+        len(cmd) >= 2
+        and cmd[1] == "verify"
+        and "--timeout" not in cmd
+        and "--help" not in cmd
+        and "-h" not in cmd
+    ):
+        # Z3's `--timeout` is wall-clock ms (default 5000ms); give parallel
+        # worker runs headroom on heavy 64-bit BV queries (e.g. popcount/rand)
+        # without adding any latency to queries that prove quickly.
+        cmd = [cmd[0], "verify", "--timeout", "15000", *cmd[2:]]
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
 
 
 def fn_ir_block(ir_text: str, fn_name: str) -> str:
@@ -3719,11 +3735,11 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
         assert r_e19_chk.returncode == 0 and json.loads(r_e19_chk.stdout)["ok"] is True, (
             f"E19 multi-module pkg `sidra check` failed:\n{r_e19_chk.stdout}\n{r_e19_chk.stderr}"
         )
-        r_e19_pkg = subprocess.run([sidra_abs, "verify", "--json", "--solver", z3_bin], cwd=e19_pkg, capture_output=True, text=True)
+        r_e19_pkg = run([sidra_abs, "verify", "--json", "--solver", z3_bin], cwd=e19_pkg)
         assert r_e19_pkg.returncode == 0, f"E19 multi-module pkg verify failed:\n{r_e19_pkg.stdout}\n{r_e19_pkg.stderr}"
         j_e19_pkg = json.loads(r_e19_pkg.stdout)
         assert j_e19_pkg["ok"] is True and j_e19_pkg["functions"] >= 2, f"E19 unexpected pkg verify JSON: {j_e19_pkg}"
-        r_e19_pkg_fn = subprocess.run([sidra_abs, "verify", "--all", "--fn", "badDiv", "--json", "--solver", z3_bin], cwd=e19_pkg, capture_output=True, text=True)
+        r_e19_pkg_fn = run([sidra_abs, "verify", "--all", "--fn", "badDiv", "--json", "--solver", z3_bin], cwd=e19_pkg)
         assert r_e19_pkg_fn.returncode == 1 and "div_by_zero" in r_e19_pkg_fn.stdout, (
             f"E19 pkg `--all --fn badDiv` must detect div_by_zero:\n{r_e19_pkg_fn.stdout}\n{r_e19_pkg_fn.stderr}"
         )
@@ -3762,9 +3778,9 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             newline="\n",
         )
         dual_dump = tmp / "e19_dual_core.sexp"
-        r_dual_all = subprocess.run(
+        r_dual_all = run(
             [sidra_abs, "verify", "--all", "--dump-core", str(dual_dump), "--json", "--solver", z3_bin],
-            cwd=e19_dual, capture_output=True, text=True,
+            cwd=e19_dual,
         )
         assert r_dual_all.returncode == 1, f"E19 P2-C dual roots `--all` expected libDiv failure:\n{r_dual_all.stdout}\n{r_dual_all.stderr}"
         j_dual_all = json.loads(r_dual_all.stdout)
@@ -3775,9 +3791,9 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
         assert "libDiv" in dump_txt and "srcOk" in dump_txt and "depBad" not in dump_txt, (
             f"E19 P2-C dump-core roots mismatch:\n{dump_txt[:600]}"
         )
-        r_dual_fn = subprocess.run(
+        r_dual_fn = run(
             [sidra_abs, "verify", "--all", "--fn", "libDiv", "--json", "--solver", z3_bin],
-            cwd=e19_dual, capture_output=True, text=True,
+            cwd=e19_dual,
         )
         assert r_dual_fn.returncode == 1 and "div_by_zero" in r_dual_fn.stdout, (
             f"E19 P2-C `--fn libDiv` must target second source root:\n{r_dual_fn.stdout}\n{r_dual_fn.stderr}"
@@ -3790,7 +3806,7 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
         (e19_p2d / "src" / "alpha.sdr").write_text("pub verified def okFn(x: Int): Int = x\n", encoding="utf-8", newline="\n")
         r_p2d_chk = subprocess.run([sidra_abs, "check"], cwd=e19_p2d, capture_output=True, text=True)
         assert r_p2d_chk.returncode != 0, f"E19 P2-D `sidra check` must fail on missing explicit entry:\n{r_p2d_chk.stdout}\n{r_p2d_chk.stderr}"
-        r_p2d_ver = subprocess.run([sidra_abs, "verify", "--solver", z3_bin], cwd=e19_p2d, capture_output=True, text=True)
+        r_p2d_ver = run([sidra_abs, "verify", "--solver", z3_bin], cwd=e19_p2d)
         assert r_p2d_ver.returncode != 0, f"E19 P2-D `sidra verify` must fail on missing explicit entry:\n{r_p2d_ver.stdout}\n{r_p2d_ver.stderr}"
 
         # R2-P1-1: Direct/indirect recursive ADT through MutArray AND mutually recursive ADT TreeA <-> TreeB MUST flag aliasing!
@@ -3891,9 +3907,9 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             ]
             for label, run_cwd, sr_flag, entry_arg in combos:
                 sr_dump = tmp / f"e19_r3_{d_idx}_{label}.sexp"
-                r_sr_all = subprocess.run(
+                r_sr_all = run(
                     [sidra_abs, "verify", "--src-root", sr_flag, "--all", "--dump-core", str(sr_dump), "--json", "--solver", z3_bin, entry_arg],
-                    cwd=run_cwd, capture_output=True, text=True,
+                    cwd=run_cwd,
                 )
                 assert r_sr_all.returncode == 0, f"E19 R3 `{dir_name}/{label}` --all failed:\n{r_sr_all.stdout}\n{r_sr_all.stderr}"
                 j_sr_all = json.loads(r_sr_all.stdout)
@@ -3903,9 +3919,9 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
                 assert "nested.helper.square" in sr_dump.read_text(encoding="utf-8"), (
                     f"E19 R3 `{dir_name}/{label}` `--dump-core` missing nested.helper.square"
                 )
-                r_sr_fn = subprocess.run(
+                r_sr_fn = run(
                     [sidra_abs, "verify", "--src-root", sr_flag, "--fn", "square", "--json", "--solver", z3_bin, entry_arg],
-                    cwd=run_cwd, capture_output=True, text=True,
+                    cwd=run_cwd,
                 )
                 assert r_sr_fn.returncode == 0 and json.loads(r_sr_fn.stdout)["functions"] == 1, (
                     f"E19 R3 `{dir_name}/{label}` --fn square failed:\n{r_sr_fn.stdout}\n{r_sr_fn.stderr}"
@@ -3935,12 +3951,12 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
         )
         for dep_tag, dep_path in [("parent", "../shared"), ("mid_dotdot", "libs/../../shared")]:
             dep_dump = tmp / f"e19_r3_dep_{dep_tag}.sexp"
-            r_dep = subprocess.run(
+            r_dep = run(
                 [
                     sidra_abs, "verify", "--src-root", ".", "--pkg", f"dep={dep_path}",
                     "--all", "--dump-core", str(dep_dump), "--json", "--solver", z3_bin, "entry.sdr",
                 ],
-                cwd=ext_root / "pkg", capture_output=True, text=True,
+                cwd=ext_root / "pkg",
             )
             assert r_dep.returncode == 0, f"E19 R3 `--pkg dep={dep_path}` failed:\n{r_dep.stdout}\n{r_dep.stderr}"
             j_dep = json.loads(r_dep.stdout)
@@ -3954,21 +3970,28 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
 
 
 
-def _run_d2(sidra: str, runtime: str, repo_root: Path) -> None:
+def _run_d2(sidra: str, runtime: str, repo_root: Path, concurrent_pool: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="sidra_d2_") as td2:
         tmp2 = Path(td2)
+        d2_env = os.environ.copy()
+        d2_env["SIDRA_CACHE_DIR"] = str(tmp2 / "cache")
+        if (concurrent_pool or d2_env.get("SIDRA_VERIFY_CONCURRENT") == "1") and not d2_env.get("SIDRA_JOBS"):
+            # Avoid spawning N parallel CGU clang jobs inside _run_d2 while other
+            # test sections and Z3 workers are running concurrently on the host.
+            d2_jobs = 1 if (os.cpu_count() or 4) <= 2 else 2
+            d2_env["SIDRA_JOBS"] = str(d2_jobs)
         checked_bin = tmp2 / ("sidra_checked.exe" if sys.platform == "win32" else "sidra_checked")
         r_chk_build = run([
             sidra, "--contracts=check", "--src-root", str(repo_root),
             "--runtime", runtime, "-O2", "-o", str(checked_bin),
             str(repo_root / "src" / "sidra.sdr"),
-        ])
+        ], env=d2_env)
         assert r_chk_build.returncode == 0, f"D2 sidra_checked build failed:\n{r_chk_build.stdout}\n{r_chk_build.stderr}"
         # Verify contracts are genuinely live (not erased) in sidra_checked
         bin_bytes = checked_bin.read_bytes()
         assert b"Contract error:" in bin_bytes, "D2 sidra_checked binary missing live 'Contract error:' strings!"
         # Self-check the entire compiler under live runtime contracts
-        r_self = run([str(checked_bin), "check", "--src-root", str(repo_root), str(repo_root / "src" / "sidra.sdr")])
+        r_self = run([str(checked_bin), "check", "--src-root", str(repo_root), str(repo_root / "src" / "sidra.sdr")], env=d2_env)
         assert r_self.returncode == 0, f"D2 sidra_checked self-check failed:\n{r_self.stdout}\n{r_self.stderr}"
         # Multi-backend codegen under live runtime contracts (native IR, wasm-gc, js),
         # exercising HOF combinator opt, `$spec$`, `$flat$`, and known-match reduction live!
@@ -3993,15 +4016,15 @@ def _run_d2(sidra: str, runtime: str, repo_root: Path) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_nat = run([str(checked_bin), "-O2", "-e", "-o", str(tmp2 / "mini.ll"), str(mini)])
+        r_nat = run([str(checked_bin), "-O2", "-e", "-o", str(tmp2 / "mini.ll"), str(mini)], env=d2_env)
         assert r_nat.returncode == 0, f"D2 native codegen failed:\n{r_nat.stdout}\n{r_nat.stderr}"
         mini_ll_txt = (tmp2 / "mini.ll").read_text(encoding="utf-8")
         assert "foldLoop$spec$" in mini_ll_txt and "$flat$" in mini_ll_txt, (
             "D2 sidra_checked -O2 missing live $spec$ / $flat$ optimization!"
         )
-        r_wgc = run([str(checked_bin), "-O2", "--target", "wasm-gc", "-o", str(tmp2 / "mini.wasm"), str(mini)])
+        r_wgc = run([str(checked_bin), "-O2", "--target", "wasm-gc", "-o", str(tmp2 / "mini.wasm"), str(mini)], env=d2_env)
         assert r_wgc.returncode == 0, f"D2 wasm-gc codegen failed:\n{r_wgc.stdout}\n{r_wgc.stderr}"
-        r_js = run([str(checked_bin), "-O2", "--target", "js", "-o", str(tmp2 / "mini.mjs"), str(mini)])
+        r_js = run([str(checked_bin), "-O2", "--target", "js", "-o", str(tmp2 / "mini.mjs"), str(mini)], env=d2_env)
         assert r_js.returncode == 0, f"D2 js codegen failed:\n{r_js.stdout}\n{r_js.stderr}"
         print("PASS [d2_sidra_checked]: live contracts embedded, self-check + native/wasm-gc/js codegen passed")
 
@@ -4025,8 +4048,7 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
 
         def verify(body: str, solver: str = z3_bin) -> dict:
             f.write_text("\n".join(defs + [body]) + "\n", encoding="utf-8")
-            r = subprocess.run([sidra, "verify", "--no-project", str(f), "--json", "--solver", solver],
-                               capture_output=True, text=True, timeout=15)
+            r = run([sidra, "verify", "--no-project", str(f), "--json", "--solver", solver], timeout=45)
             assert r.stdout.strip(), r.stderr
             return json.loads(r.stdout)
 
@@ -4166,6 +4188,15 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
         print("PASS [shared_calls]: bounded expansion, scoped sharing, loop measures and match guards")
 
 
+def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    # Use the source file to select generic list functions as verification roots.
+    nth = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / "stdlib/std/list.sdr"),
+               "--fn", "listNth", "--fn", "dropPrefix"])
+    assert nth.returncode == 0, (nth.stdout, nth.stderr)
+    kinds = {o["kind"] for o in json.loads(nth.stdout)["obligations"] if o["status"] == "proved"}
+    assert {"invariant_init", "invariant_preserve", "decreases", "requires", "ensures"} <= kinds, nth.stdout
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: test_verify.py <sidra-bin>", file=sys.stderr)
@@ -4176,7 +4207,10 @@ def main() -> int:
     sidra_abs = str(Path(sidra).resolve())
     runtime_abs = str(Path(runtime).resolve())
 
-    default_jobs = max(1, min((os.cpu_count() or 2) // 2, 4))
+    cpu_cnt = os.cpu_count() or 4
+    # Reserve 1 core of headroom for `_run_d2`'s 2-way CGU build so CPU-bound
+    # Z3 bit-blasting queries (e.g. 64-bit popcount identities) are never starved.
+    default_jobs = max(1, min(cpu_cnt - 1, 5)) if cpu_cnt > 2 else max(1, cpu_cnt)
     jobs = max(1, int(os.environ.get("SIDRA_VERIFY_JOBS") or default_jobs))
 
     z3_bin = shutil.which("z3")
@@ -4190,17 +4224,35 @@ def main() -> int:
         + list((repo_root / "stdlib" / "sys").glob("*.sdr"))
     )
 
+    # Materialize locked repo dependencies once before spawning concurrent
+    # workers (`_run_d2`, `_run_d1`, `_run_e1_e8`, `_run_stdlib_list_fn_verify`)
+    # so a cold SIDRA_HOME (e.g. standalone CI `SMT Static Verifier`) never
+    # races inside `git init --bare` / `remote add origin` across threads.
+    if (repo_root / "sidra.toml").is_file():
+        r_fetch = run([sidra_abs, "fetch"], cwd=repo_root)
+        assert r_fetch.returncode == 0, (
+            f"pre-fetch of locked repo dependencies failed:\n{r_fetch.stdout}\n{r_fetch.stderr}"
+        )
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        # Submit heaviest independent verification suites first (LPT order)
+        # so the --contracts=check compiler build (_run_d2) overlaps with Z3 suites.
         futs = [
-            pool.submit(_run_shared_calls, sidra, z3_bin),
-            pool.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root),
-            pool.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_d2, sidra, runtime, repo_root, jobs > 1),
             pool.submit(_run_d1, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_d3_d4, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_e1_e8, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(_run_e9_e18, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_d3_d4, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(_run_e19_main, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_d2, sidra, runtime, repo_root),
+            pool.submit(test_b1_tailrec_contract_loop, sidra, runtime),
+            pool.submit(_run_e1_e8, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(test_freestanding_runtime_verify, sidra, z3_bin, repo_root),
+            pool.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root),
+            pool.submit(_run_shared_calls, sidra, z3_bin),
+            pool.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(test_ergonomics_break_invariant_soundness, sidra, z3_bin),
+            pool.submit(_run_stdlib_list_fn_verify, sidra, z3_bin, repo_root),
+            pool.submit(test_stage1b_builtin_verify_collision, sidra, z3_bin),
+            pool.submit(test_d1_param_pat_verify, sidra, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -4211,19 +4263,6 @@ def main() -> int:
         for f in stdlib_futs:
             f.result()
         print("PASS [e19_verifier_precision_multimod_and_stdlib]")
-
-    # Use the source file to select generic list functions as verification roots.
-    nth = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / "stdlib/std/list.sdr"),
-               "--fn", "listNth", "--fn", "dropPrefix"])
-    assert nth.returncode == 0, (nth.stdout, nth.stderr)
-    kinds = {o["kind"] for o in json.loads(nth.stdout)["obligations"] if o["status"] == "proved"}
-    assert {"invariant_init", "invariant_preserve", "decreases", "requires", "ensures"} <= kinds, nth.stdout
-
-    test_b1_tailrec_contract_loop(sidra, runtime)
-    test_d1_param_pat_verify(sidra, z3_bin)
-    test_stage1b_builtin_verify_collision(sidra, z3_bin)
-    test_freestanding_runtime_verify(sidra, z3_bin, repo_root)
-    test_ergonomics_break_invariant_soundness(sidra, z3_bin)
 
     return 0
 
@@ -4276,14 +4315,24 @@ def test_b1_tailrec_contract_loop(sidra: str, runtime: str) -> None:
             r_build = run([sidra, *flags, "--runtime", runtime, "-o", str(bin_path), str(ok_src)])
             assert r_build.returncode == 0, f"B1 {tag} build failed:\n{r_build.stdout}\n{r_build.stderr}"
             if sys.platform != "win32":
-                import resource
-
-                def _limit_stack_512k() -> None:
-                    _, hard = resource.getrlimit(resource.RLIMIT_STACK)
-                    lim = 512 * 1024 if hard == resource.RLIM_INFINITY or hard >= 512 * 1024 else hard
-                    resource.setrlimit(resource.RLIMIT_STACK, (lim, hard))
-
-                r_run = subprocess.run([str(bin_path)], capture_output=True, text=True, preexec_fn=_limit_stack_512k)
+                # Avoid thread-unsafe preexec_fn inside ThreadPoolExecutor by applying
+                # the 512 KiB soft stack limit in a single-threaded POSIX sh before exec.
+                r_run = subprocess.run(
+                    [
+                        "sh",
+                        "-c",
+                        (
+                            'hard="$(ulimit -H -s)"; '
+                            'case "$hard" in ""|*[!0-9]*) lim=512 ;; *) '
+                            'if [ "$hard" -ge 512 ]; then lim=512; else lim="$hard"; fi ;; esac; '
+                            'ulimit -S -s "$lim" && exec "$1"'
+                        ),
+                        "_",
+                        str(bin_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
             else:
                 r_run = run([str(bin_path)])
             assert r_run.returncode == 0 and r_run.stdout.strip() == expected, (
@@ -4505,11 +4554,11 @@ def test_stage1b_builtin_verify_collision(sidra: str, z3_bin: str) -> None:
             newline="\n",
         )
         sidra_abs = str(Path(sidra).resolve())
-        r_mod = subprocess.run([sidra_abs, "verify", "--json", "--solver", z3_bin, "std.actor"], cwd=td, capture_output=True, text=True)
+        r_mod = run([sidra_abs, "verify", "--json", "--solver", z3_bin, "std.actor"], cwd=td)
         assert r_mod.returncode == 0, f"verify std.actor failed: {r_mod.stdout}\n{r_mod.stderr}"
         p_mod = json.loads(r_mod.stdout)
         assert p_mod["file"] == "<builtin>/std.actor", f"expected <builtin>/std.actor, got {p_mod}"
-        r_rel = subprocess.run([sidra_abs, "verify", "--json", "--solver", z3_bin, "./std.actor"], cwd=td, capture_output=True, text=True)
+        r_rel = run([sidra_abs, "verify", "--json", "--solver", z3_bin, "./std.actor"], cwd=td)
         assert r_rel.returncode == 0, f"verify ./std.actor failed: {r_rel.stdout}\n{r_rel.stderr}"
         p_rel = json.loads(r_rel.stdout)
         assert p_rel["file"] == "./std.actor" and p_rel["functions"] == 1 and p_rel["proved"] >= 1, f"unexpected ./std.actor result: {p_rel}"
@@ -4525,7 +4574,7 @@ def test_stage1b_builtin_verify_collision(sidra: str, z3_bin: str) -> None:
                 encoding="utf-8",
                 newline="\n",
             )
-            r_bdir = subprocess.run([sidra_abs, "verify", "--json", "--solver", z3_bin, "<builtin>/local_ok.sdr"], cwd=td, capture_output=True, text=True)
+            r_bdir = run([sidra_abs, "verify", "--json", "--solver", z3_bin, "<builtin>/local_ok.sdr"], cwd=td)
             assert r_bdir.returncode == 0, f"verify <builtin>/local_ok.sdr failed: {r_bdir.stdout}\n{r_bdir.stderr}"
             p_bdir = json.loads(r_bdir.stdout)
             assert p_bdir["functions"] == 1 and p_bdir["proved"] >= 1, f"expected disk <builtin>/local_ok.sdr to be verified, got {p_bdir}"
@@ -4538,10 +4587,9 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
     sidra_abs = str(Path(sidra).resolve())
 
     # 1. Verify live freestanding runtime modules (`runtime.sdr` & `sys_fs.sdr`)
-    r_rt = subprocess.run(
+    r_rt = run(
         [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
          "--json", "--solver", z3_bin, str(repo_root / "runtime" / "src" / "runtime.sdr")],
-        capture_output=True, text=True,
     )
     assert r_rt.returncode == 0, f"freestanding runtime.sdr verify failed:\n{r_rt.stdout}\n{r_rt.stderr}"
     p_rt = json.loads(r_rt.stdout)
@@ -4549,10 +4597,9 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
         f"unexpected freestanding runtime.sdr verify summary: {p_rt}"
     )
 
-    r_fs = subprocess.run(
+    r_fs = run(
         [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
          "--json", "--solver", z3_bin, str(repo_root / "runtime" / "src" / "sys_fs.sdr")],
-        capture_output=True, text=True,
     )
     assert r_fs.returncode == 0, f"freestanding sys_fs.sdr verify failed:\n{r_fs.stdout}\n{r_fs.stderr}"
     p_fs = json.loads(r_fs.stdout)
@@ -4585,9 +4632,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_ok = subprocess.run(
+        r_ok = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(ok_f)],
-            capture_output=True, text=True,
         )
         assert r_ok.returncode == 0, f"fs_ok verify failed:\n{r_ok.stdout}\n{r_ok.stderr}"
         p_ok = json.loads(r_ok.stdout)
@@ -4602,9 +4648,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_bdiv = subprocess.run(
+        r_bdiv = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_div)],
-            capture_output=True, text=True,
         )
         assert r_bdiv.returncode != 0, f"expected unguarded __rtUDiv to fail div_by_zero:\n{r_bdiv.stdout}\n{r_bdiv.stderr}"
 
@@ -4615,9 +4660,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_brem = subprocess.run(
+        r_brem = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_rem)],
-            capture_output=True, text=True,
         )
         assert r_brem.returncode != 0, f"expected unguarded __rtURem to fail div_by_zero:\n{r_brem.stdout}\n{r_brem.stderr}"
 
@@ -4632,9 +4676,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_bhdiv = subprocess.run(
+        r_bhdiv = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_helper_div)],
-            capture_output=True, text=True,
         )
         assert r_bhdiv.returncode != 0, f"expected unverified __rtUDiv helper not to prove r == -1:\n{r_bhdiv.stdout}\n{r_bhdiv.stderr}"
 
@@ -4647,9 +4690,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_bhrem = subprocess.run(
+        r_bhrem = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_helper_rem)],
-            capture_output=True, text=True,
         )
         assert r_bhrem.returncode != 0, f"expected unverified __rtURem helper not to prove r == x:\n{r_bhrem.stdout}\n{r_bhrem.stderr}"
 
@@ -4665,9 +4707,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_breq = subprocess.run(
+        r_breq = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_req_div)],
-            capture_output=True, text=True,
         )
         assert r_breq.returncode != 0, f"expected callee requires __rtUDiv(x, 0) == -1 to be rejected:\n{r_breq.stdout}\n{r_breq.stderr}"
         p_breq = json.loads(r_breq.stdout)
@@ -4682,9 +4723,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_breq_rem = subprocess.run(
+        r_breq_rem = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_req_rem)],
-            capture_output=True, text=True,
         )
         assert r_breq_rem.returncode != 0, f"expected callee requires __rtURem(x, 0) == x to be rejected:\n{r_breq_rem.stdout}\n{r_breq_rem.stderr}"
         p_breq_rem = json.loads(r_breq_rem.stdout)
@@ -4700,9 +4740,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_brefl = subprocess.run(
+        r_brefl = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_req_refl)],
-            capture_output=True, text=True,
         )
         assert r_brefl.returncode != 0, f"expected reflexive requires __rtUDiv(x, 0) to fail div_by_zero:\n{r_brefl.stdout}\n{r_brefl.stderr}"
 
@@ -4718,9 +4757,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_bens = subprocess.run(
+        r_bens = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_ens_div)],
-            capture_output=True, text=True,
         )
         assert r_bens.returncode != 0, f"expected unverified callee ensures __rtUDiv(x, 0) not to prove r == -1:\n{r_bens.stdout}\n{r_bens.stderr}"
 
@@ -4736,9 +4774,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_bass = subprocess.run(
+        r_bass = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_assume_div)],
-            capture_output=True, text=True,
         )
         assert r_bass.returncode != 0, f"expected assume(__rtUDiv(x, 0) == 1) to fail div_by_zero:\n{r_bass.stdout}\n{r_bass.stderr}"
         p_bass = json.loads(r_bass.stdout)
@@ -4756,9 +4793,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_oass = subprocess.run(
+        r_oass = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(ok_assume_div)],
-            capture_output=True, text=True,
         )
         assert r_oass.returncode == 0, f"expected guarded assume(__rtUDiv) to succeed:\n{r_oass.stdout}\n{r_oass.stderr}"
         p_oass = json.loads(r_oass.stdout)
@@ -4809,9 +4845,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_bcmp = subprocess.run(
+        r_bcmp = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_cmp)],
-            capture_output=True, text=True,
         )
         assert r_bcmp.returncode != 0, f"expected __rtULt(-1, 0) ensures r -> r to be refuted:\n{r_bcmp.stdout}\n{r_bcmp.stderr}"
 
@@ -4824,9 +4859,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_bu16 = subprocess.run(
+        r_bu16 = run(
             [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_u16)],
-            capture_output=True, text=True,
         )
         assert r_bu16.returncode != 0, f"expected UInt16 unguarded round-trip to be refuted:\n{r_bu16.stdout}\n{r_bu16.stderr}"
 
@@ -4841,9 +4875,8 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
             encoding="utf-8",
             newline="\n",
         )
-        r_nonfs = subprocess.run(
+        r_nonfs = run(
             [sidra_abs, "verify", "--no-project", "--json", "--solver", z3_bin, str(non_fs)],
-            capture_output=True, text=True,
         )
         assert r_nonfs.returncode == 0, f"non-freestanding UInt16 ADT verify failed:\n{r_nonfs.stdout}\n{r_nonfs.stderr}"
 
@@ -4875,9 +4908,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_bad = subprocess.run(
+        r_bad = run(
             [sidra, "verify", "--no-project", "--solver", z3_bin, str(bad_brk)],
-            capture_output=True, text=True,
         )
         assert r_bad.returncode != 0 and "invariant" in (r_bad.stdout + r_bad.stderr), (
             f"expected break violating invariant to be rejected:\n{r_bad.stdout}\n{r_bad.stderr}"
@@ -4900,9 +4932,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_ok = subprocess.run(
+        r_ok = run(
             [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(ok_brk)],
-            capture_output=True, text=True,
         )
         assert r_ok.returncode == 0, f"validBreak verify failed:\n{r_ok.stdout}\n{r_ok.stderr}"
 
@@ -4922,9 +4953,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_vc = subprocess.run(
+        r_vc = run(
             [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(vc_cond)],
-            capture_output=True, text=True,
         )
         assert r_vc.returncode == 0, f"verifiedcond verify failed:\n{r_vc.stdout}\n{r_vc.stderr}"
 
@@ -4942,9 +4972,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_gate = subprocess.run(
+        r_gate = run(
             [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(gate_bad)],
-            capture_output=True, text=True,
         )
         assert r_gate.returncode != 0 and "decreases" in (r_gate.stdout + r_gate.stderr), (
             f"r3_gate must fail decreases check (2 -> 3), got:\n{r_gate.stdout}\n{r_gate.stderr}"
@@ -4963,9 +4992,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_gz = subprocess.run(
+        r_gz = run(
             [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(gate_zero)],
-            capture_output=True, text=True,
         )
         assert r_gz.returncode == 0, f"r3_gatezero verify failed:\n{r_gz.stdout}\n{r_gz.stderr}"
 
@@ -4981,9 +5009,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_ce = subprocess.run(
+        r_ce = run(
             [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(cont_exit)],
-            capture_output=True, text=True,
         )
         assert r_ce.returncode == 0, f"r3_contexit verify failed:\n{r_ce.stdout}\n{r_ce.stderr}"
 
@@ -5006,9 +5033,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 encoding="utf-8",
                 newline="\n",
             )
-            r_ih = subprocess.run(
+            r_ih = run(
                 [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(ih_p)],
-                capture_output=True, text=True,
             )
             assert r_ih.returncode != 0 and "invariant" in (r_ih.stdout + r_ih.stderr), (
                 f"{tag} must fail invariant check, got:\n{r_ih.stdout}\n{r_ih.stderr}"
@@ -5028,9 +5054,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_ih_ok = subprocess.run(
+        r_ih_ok = run(
             [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(ih_ok)],
-            capture_output=True, text=True,
         )
         assert r_ih_ok.returncode == 0, f"r3_invhead_ok verify failed:\n{r_ih_ok.stdout}\n{r_ih_ok.stderr}"
 
@@ -5057,9 +5082,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 encoding="utf-8",
                 newline="\n",
             )
-            r_mp = subprocess.run(
+            r_mp = run(
                 [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(mp)],
-                capture_output=True, text=True,
             )
             assert r_mp.returncode != 0 and "invariant" in (r_mp.stdout + r_mp.stderr), (
                 f"{tag} must reject invariant violation (out <- 90), got:\n{r_mp.stdout}\n{r_mp.stderr}"
@@ -5084,9 +5108,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 encoding="utf-8",
                 newline="\n",
             )
-            r_nf = subprocess.run(
+            r_nf = run(
                 [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(nf)],
-                capture_output=True, text=True,
             )
             assert r_nf.returncode == 0, f"{tag} verify failed:\n{r_nf.stdout}\n{r_nf.stderr}"
 
@@ -5112,9 +5135,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 encoding="utf-8",
                 newline="\n",
             )
-            r_fp = subprocess.run(
+            r_fp = run(
                 [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(fp)],
-                capture_output=True, text=True,
             )
             assert r_fp.returncode == 0, f"{tag} verify failed:\n{r_fp.stdout}\n{r_fp.stderr}"
 
@@ -5133,9 +5155,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_fw = subprocess.run(
+        r_fw = run(
             [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(fw)],
-            capture_output=True, text=True,
         )
         assert r_fw.returncode != 0, f"r6_framewrite unexpectedly passed verify:\n{r_fw.stdout}\n{r_fw.stderr}"
     print("PASS [ergonomics_break_invariant_soundness]: break/cond-break/continue invariant & decreases soundness verified")

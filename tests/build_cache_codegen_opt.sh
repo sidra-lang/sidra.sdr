@@ -3,7 +3,9 @@ set -eu
 
 SIDRA_TEST_PREFIX="sidra_bcc_opt"
 . "$(dirname "$0")/lib_test.sh"
+_lt_parse_part_args 3 "$@"
 
+if _lt_want_part 1; then
 # ==============================================================================
 # 1. Multi-module + upstream dep project for cache & codegen tests
 # ==============================================================================
@@ -586,7 +588,9 @@ REN_JS_HIT="$(cd "$REN_DIR" && SIDRA_CACHE_DIR="$REN_CACHE" SIDRA_CACHE_STATS=1 
 case "$REN_JS_HIT" in *"project_hit=1 target=js"*) ;; *) echo "FAIL [rename_js_0edit]: $REN_JS_HIT" >&2; exit 1 ;; esac
 REN_WGC_HIT="$(cd "$REN_DIR" && SIDRA_CACHE_DIR="$REN_CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA" build --target wasm-gc -o "$REN_WASM" 2>&1)"
 case "$REN_WGC_HIT" in *"project_hit=1 target=wasm-gc"*) ;; *) echo "FAIL [rename_wgc_0edit]: $REN_WGC_HIT" >&2; exit 1 ;; esac
+fi
 
+if _lt_want_part 2; then
 # ==============================================================================
 # 6. Astra R1 P2-4: Web Primary & Companion Artifact Byte-Level Content Verification
 #    (equal-size + preserved-mtime replacement, companion cross-overwrite, --no-dts toggle)
@@ -900,7 +904,9 @@ for tgt in ["native", "js", "wasm-gc"]:
         ps_rest = subprocess.run(cmd_s, cwd=app_side, env=env_s, text=True, capture_output=True)
         assert ps_rest.returncode == 0, f"[side/{tgt}/j={jobs}] restore side SubGate Int failed:\n{ps_rest.stderr}"
 PYEOF
+fi
 
+if _lt_want_part 3; then
 # ==============================================================================
 # 8. Astra R3 P1: Solver-Recorded Query Dependencies (`#sdrbuild-v3`) for
 #    Implicit & Explicit HKT Queries (`Pick (?f Int)`), Cross-Pkg, Stdlib-HKT,
@@ -1394,5 +1400,10 @@ for tgt in ["native", "js", "wasm-gc"]:
         assert "No instance of 'SubGate' for (up.lib.UpToken)" in first_err(p_sub_w.stderr)
         assert first_err(p_sub_w.stderr) == first_err(p_sub_c.stderr)
 PYEOF
+fi
 
-echo "PASS [build_cache_codegen_opt]: dev_cgu_cache (test & -g), wasm-gc/js caching & artifact verification, pkgName rename, unique-instance & transitive-prereq & solver-query HKT & deferred-origin bpkg invalidation, canonical callback trampolines, scoped cguPreCache, and multi-CGU safepoints/availExt/inbounds/lifetime/TLAB/x86-64 features verified"
+if [ "$SIDRA_TEST_PART" = "all" ]; then
+    echo "PASS [build_cache_codegen_opt]: dev_cgu_cache (test & -g), wasm-gc/js caching & artifact verification, pkgName rename, unique-instance & transitive-prereq & solver-query HKT & deferred-origin bpkg invalidation, canonical callback trampolines, scoped cguPreCache, and multi-CGU safepoints/availExt/inbounds/lifetime/TLAB/x86-64 features verified"
+else
+    echo "PASS [build_cache_codegen_opt part $SIDRA_TEST_PART/3]: shard passed!"
+fi

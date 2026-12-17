@@ -145,7 +145,7 @@ EOF
 
 "$ABS_SIDRA_BIN" -O2 -c -e -o "$TMP_DIR/p79_bce_pos_o2.ll" "$TMP_DIR/p79_bce_pos.sdr" 2>"$TMP_DIR/bce_nostats.err"
 verify_ir "$TMP_DIR/p79_bce_pos_o2.ll"
-SIDRA_BCE_STATS=1 "$ABS_SIDRA_BIN" -O2 -e -o /dev/null "$TMP_DIR/p79_bce_pos.sdr" 2>"$TMP_DIR/bce_stats.err"
+SIDRA_BCE_STATS=1 "$ABS_SIDRA_BIN" -O2 -e -o "$TMP_DIR/p79_bce_pos_exe_o2.ll" "$TMP_DIR/p79_bce_pos.sdr" 2>"$TMP_DIR/bce_stats.err"
 
 "$PYTHON" - "$TMP_DIR/p79_bce_pos_o2.ll" "$TMP_DIR/bce_stats.err" << 'PYEOF'
 import re, sys
@@ -205,7 +205,7 @@ echo "PASS [p79_bce_pos_ir_zero_oob]: all positive kernels + stdlib traversals h
 PASS=$((PASS + 1))
 
 "$ABS_SIDRA_BIN" -O0 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p79_bce_pos_o0$EXE_EXT" "$TMP_DIR/p79_bce_pos.sdr"
-"$ABS_SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p79_bce_pos_o2$EXE_EXT" "$TMP_DIR/p79_bce_pos.sdr"
+link_ir -O2 "$TMP_DIR/p79_bce_pos_exe_o2.ll" "$TMP_DIR/p79_bce_pos_o2$EXE_EXT"
 OUT_BCE_O0="$("$TMP_DIR/p79_bce_pos_o0$EXE_EXT")"
 OUT_BCE_O2="$("$TMP_DIR/p79_bce_pos_o2$EXE_EXT")"
 assert_eq "p79_bce_pos_o0_vs_o2" "$OUT_BCE_O0" "$OUT_BCE_O2"
@@ -220,7 +220,7 @@ fi
 # Debug (`-g`) + Freestanding (`--freestanding`) BCE compatibility
 "$ABS_SIDRA_BIN" -O2 -g -e -o "$TMP_DIR/p79_bce_dbg.ll" "$TMP_DIR/p79_bce_pos.sdr"
 verify_ir "$TMP_DIR/p79_bce_dbg.ll"
-"$ABS_SIDRA_BIN" -O2 -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p79_bce_dbg$EXE_EXT" "$TMP_DIR/p79_bce_pos.sdr"
+link_ir "-O2 -g" "$TMP_DIR/p79_bce_dbg.ll" "$TMP_DIR/p79_bce_dbg$EXE_EXT"
 assert_eq "p79_bce_debug_exec" "$OUT_BCE_O2" "$("$TMP_DIR/p79_bce_dbg$EXE_EXT")"
 
 cat > "$TMP_DIR/p79_fs.sdr" << 'EOF'

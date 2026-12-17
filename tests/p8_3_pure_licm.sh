@@ -136,9 +136,9 @@ EOF
 
 EXP_GUARD="then/else check"
 "$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O0 -o "$TMP_DIR/guard_o0$EXE_EXT" "$TMP_DIR/p83_guardrails.sdr"
-"$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/guard_o2$EXE_EXT" "$TMP_DIR/p83_guardrails.sdr"
 "$ABS_SIDRA_BIN" -e -O2 -o "$TMP_DIR/guard_o2.ll" "$TMP_DIR/p83_guardrails.sdr"
 verify_ir "$TMP_DIR/guard_o2.ll"
+link_ir -O2 "$TMP_DIR/guard_o2.ll" "$TMP_DIR/guard_o2$EXE_EXT"
 
 OUT_O0="$("$TMP_DIR/guard_o0$EXE_EXT")"
 OUT_O2="$("$TMP_DIR/guard_o2$EXE_EXT")"
@@ -272,7 +272,7 @@ for callee in ["strHash", "strStartsWith", "strContains", "pureRecursiveLookup"]
 print(f"Verified LICM & CSE IR: licm_hoisted={licm_n}, cse_eliminated={cse_n}")
 PYEOF
 
-"$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p83_positive$EXE_EXT" "$TMP_DIR/p83_positive.sdr"
+link_ir -O2 "$TMP_DIR/p83_positive.ll" "$TMP_DIR/p83_positive$EXE_EXT"
 EXP_POS="$("$TMP_DIR/p83_positive$EXE_EXT")"
 "$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O0 -o "$TMP_DIR/p83_positive_o0$EXE_EXT" "$TMP_DIR/p83_positive.sdr"
 assert_eq "p83_positive_o2_vs_o0" "$("$TMP_DIR/p83_positive_o0$EXE_EXT")" "$EXP_POS"
@@ -314,7 +314,7 @@ if command -v z3 >/dev/null 2>&1; then
     assert_eq "p83_verified_opt" "v:26" "$("$TMP_DIR/p83_vopt$EXE_EXT")"
 fi
 
-"$ABS_SIDRA_BIN" --dump-core "$TMP_DIR/p83_positive.sdrcore" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p83_pos_core$EXE_EXT" "$TMP_DIR/p83_positive.sdr"
+"$ABS_SIDRA_BIN" -e --dump-core "$TMP_DIR/p83_positive.sdrcore" -O2 -o "$TMP_DIR/p83_pos_core.ll" "$TMP_DIR/p83_positive.sdr"
 if [ -x "./formal/.lake/build/bin/sidra-check" ]; then
     if [ -f "$TMP_DIR/p83_vopt.sdrcore" ]; then
         ./formal/.lake/build/bin/sidra-check "$TMP_DIR/p83_vopt.sdrcore"
@@ -349,7 +349,7 @@ EOF
 
 "$ABS_SIDRA_BIN" -e -O2 -o "$TMP_DIR/p83_trap_order.ll" "$TMP_DIR/p83_trap_order.sdr"
 verify_ir "$TMP_DIR/p83_trap_order.ll"
-"$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p83_trap_order$EXE_EXT" "$TMP_DIR/p83_trap_order.sdr"
+link_ir -O2 "$TMP_DIR/p83_trap_order.ll" "$TMP_DIR/p83_trap_order$EXE_EXT"
 
 set +e
 TRAP_NAT_ERR="$("$TMP_DIR/p83_trap_order$EXE_EXT" 2>&1)"

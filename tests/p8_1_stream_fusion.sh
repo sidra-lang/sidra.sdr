@@ -545,7 +545,7 @@ for fn_name in ["testMapKeysForEach", "testMapKeysPushOut", "testPureMapEffectFo
 print(f"PASS [p8_1_ir_fusion_verified]: {m.group(1)}")
 PYEOF
 
-"$ABS_SIDRA_BIN" -O2 --dump-core "$TMP_DIR/fusion_ok.sdrcore" -o "$TMP_DIR/fusion_ok$EXE_EXT" "$TMP_DIR/fusion_ok.sdr"
+link_ir -O2 "$TMP_DIR/fusion_ok.ll" "$TMP_DIR/fusion_ok$EXE_EXT"
 FOK_OUT="$("$TMP_DIR/fusion_ok$EXE_EXT")"
 FOK_EXP="60
 2
@@ -568,10 +568,11 @@ if [ "$FOK_OUT" != "$FOK_EXP" ]; then
 fi
 echo "PASS [p8_1_fusion_ok_native]: all fused pipeline results match"
 
+"$ABS_SIDRA_BIN" -O2 -e --dump-core "$TMP_DIR/fusion_ok.sdrcore" -o "$TMP_DIR/fusion_ok_core.ll" "$TMP_DIR/fusion_ok.sdr"
 if [ -x "./formal/.lake/build/bin/sidra-check" ]; then
     ./formal/.lake/build/bin/sidra-check "$TMP_DIR/fusion_ok.sdrcore"
     ./formal/.lake/build/bin/sidra-check "$TMP_DIR/adversarial.sdrcore" 2>/dev/null || {
-        "$ABS_SIDRA_BIN" -O2 --dump-core "$TMP_DIR/adversarial.sdrcore" -o "$TMP_DIR/adversarial_chk$EXE_EXT" "$TMP_DIR/adversarial.sdr"
+        "$ABS_SIDRA_BIN" -O2 -e --dump-core "$TMP_DIR/adversarial.sdrcore" -o "$TMP_DIR/adversarial_chk.ll" "$TMP_DIR/adversarial.sdr"
         ./formal/.lake/build/bin/sidra-check "$TMP_DIR/adversarial.sdrcore"
     }
     echo "PASS [p8_1_lean4_core_check]: Lean 4 sidra-check verified fused & adversarial Core IR"

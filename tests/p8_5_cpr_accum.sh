@@ -614,7 +614,7 @@ assert "switch " not in bench_ir, f"unexpected ADT tag switch inside benchCprZer
 print(f"PASS [p8_5_ir_verified]: {m.group(1)}")
 PYEOF
 
-"$ABS_SIDRA_BIN" -O2 --no-cache --dump-core "$TMP_DIR/cpr_accum_ok.sdrcore" -o "$TMP_DIR/cpr_accum_ok$EXE_EXT" "$TMP_DIR/cpr_accum_ok.sdr"
+link_ir -O2 "$TMP_DIR/cpr_accum_ok.ll" "$TMP_DIR/cpr_accum_ok$EXE_EXT"
 OK_OUT="$("$TMP_DIR/cpr_accum_ok$EXE_EXT")"
 OK_EXP="deep=19999900000:200000:1:1
 ops=20:210:3:7:0
@@ -623,6 +623,7 @@ cpr=8751024872"
 assert_eq "p8_5_ok_native" "$OK_EXP" "$OK_OUT"
 echo "PASS [p8_5_ok_native]: 200k deep-list stack safety, wrapping widths & zero-alloc CPR verified"
 
+"$ABS_SIDRA_BIN" -O2 --no-cache -e --dump-core "$TMP_DIR/cpr_accum_ok.sdrcore" -o "$TMP_DIR/cpr_accum_ok_core.ll" "$TMP_DIR/cpr_accum_ok.sdr"
 if [ -x "./formal/.lake/build/bin/sidra-check" ]; then
     ./formal/.lake/build/bin/sidra-check "$TMP_DIR/adversarial.sdrcore"
     ./formal/.lake/build/bin/sidra-check "$TMP_DIR/cpr_accum_ok.sdrcore"

@@ -189,7 +189,15 @@ def main():
     run_tests_path = os.path.join(repo_root, "tests", "run_tests.sh")
     setup_lines, sections = parse_run_tests(run_tests_path)
 
-    default_jobs = min(max(os.cpu_count() or 4, 2), 8)
+    cpu_cnt = os.cpu_count() or 4
+    if os.name == "nt":
+        default_jobs = min(max(cpu_cnt, 2), 6)
+    elif cpu_cnt > 8:
+        # Leave 1 core of scheduling headroom on high-core hosts so timing-sensitive
+        # regression guards and Z3 queries don't starve under full parallel load.
+        default_jobs = min(cpu_cnt - 1, 10)
+    else:
+        default_jobs = min(max(cpu_cnt, 2), 8)
     jobs = int(os.environ.get("SIDRA_TEST_JOBS") or default_jobs)
     jobs = max(1, jobs)
 
@@ -200,12 +208,9 @@ def main():
         print(f"Running {len(sections)} test sections across {jobs} parallel workers...")
         sys.stdout.flush()
 
-        # Run CPU-sensitive SMT/Z3 verifier section exclusively after parallel pool
-        # so Z3 solver timeouts don't contend with concurrent clang/sidra builds.
         skip_verify = os.environ.get("SIDRA_SKIP_VERIFY") == "1"
         filter_pat = (os.environ.get("SIDRA_TEST_FILTER") or "").strip().lower()
         parallel_sections = []
-        serial_sections = []
         matched_count = 0
         skipped_count = 0
         for idx, (title, body) in enumerate(sections):
@@ -213,14 +218,12 @@ def main():
                 continue
             matched_count += 1
             if any("test_verify.py" in line for line in body):
-                if not skip_verify:
-                    serial_sections.append((idx, title, body))
-                else:
+                if skip_verify:
                     skipped_count += 1
-            else:
-                parallel_sections.append((idx, title, body))
+                    continue
+            parallel_sections.append((idx, title, body))
 
-        if filter_pat and not parallel_sections and not serial_sections:
+        if filter_pat and not parallel_sections:
             if matched_count == 0:
                 sys.stderr.write(f"FAIL [SIDRA_TEST_FILTER]: pattern '{filter_pat}' matched 0 test sections.\n")
             else:
@@ -231,9 +234,9 @@ def main():
             sys.exit(1)
 
         # Longest Processing Time first to minimize tail latency.
-        # Weight sections by both inline line count and any referenced external
-        # tests/*.{sh,py,sdr} suite sizes so heavy external wrappers start first
-        # instead of stalling at the tail on 4-8 core runners.
+        # Schedule `test_verify.py` first so it overlaps from t=0 with all other
+        # suites, and weight external tests/*.{sh,py,sdr} suites so heavy shards
+        # never stall at the tail.
         ext_test_re = re.compile(r"\b(tests/[A-Za-z0-9_.-]+\.(?:sh|py|sdr))\b")
         file_lines_cache = {}
 
@@ -246,6 +249,9 @@ def main():
                 except OSError:
                     file_lines_cache[rel_path] = 0
             return file_lines_cache[rel_path]
+
+        def _is_verify_section(body) -> bool:
+            return any("test_verify.py" in line for line in body)
 
         def _est_weight(item):
             title = item[1].lower()
@@ -275,12 +281,17 @@ def main():
                     "wasm-gc",
                     "incremental multi-cgu",
                     "static documentation",
+                    "record update",
+                    "p4.3",
                 )
             ):
                 w += 4000
             return w
 
-        parallel_sections.sort(key=_est_weight, reverse=True)
+        parallel_sections.sort(
+            key=lambda item: (_is_verify_section(item[2]), _est_weight(item)),
+            reverse=True,
+        )
 
         shard_spec = (os.environ.get("SIDRA_TEST_SHARD") or "").strip()
         if shard_spec:
@@ -298,7 +309,8 @@ def main():
                 )
                 sys.exit(1)
             if shard_total > 1:
-                # Greedy LPT bin-packing across shards using the same section weights.
+                # Greedy LPT bin-packing across shards using realistic section weights.
+                # Verify (`# 47`) is still sorted first within whichever shard owns it.
                 bucket_loads = [0] * shard_total
                 buckets = [[] for _ in range(shard_total)]
                 for item in parallel_sections:
@@ -306,13 +318,8 @@ def main():
                     buckets[b].append(item)
                     bucket_loads[b] += _est_weight(item)
                 parallel_sections = buckets[shard_idx - 1]
-                # Keep serial sections on shard 1 only so nothing runs twice.
-                if shard_idx != 1:
-                    serial_sections = []
                 print(
-                    f"Shard {shard_idx}/{shard_total}: selected {len(parallel_sections)} parallel"
-                    + (f" + {len(serial_sections)} serial" if serial_sections else "")
-                    + " test section(s)."
+                    f"Shard {shard_idx}/{shard_total}: selected {len(parallel_sections)} test section(s)."
                 )
                 sys.stdout.flush()
 
@@ -321,9 +328,52 @@ def main():
         failures = []
         timings = []
 
+        def _verify_tokens() -> int:
+            if len(parallel_sections) <= 1 or jobs <= 1:
+                return 1
+            if base_env.get("SIDRA_VERIFY_JOBS"):
+                return max(1, min(int(base_env["SIDRA_VERIFY_JOBS"]), jobs))
+            # Reserve 2 tokens on 4-core runners, 3 tokens on >=8-core hosts so
+            # `# 47` overlaps from t=0 without oversubscribing host cores.
+            return max(1, min(3, jobs // 2))
+
+        def _env_for_section(body, cost):
+            if _is_verify_section(body) and len(parallel_sections) > 1:
+                sec_env = base_env.copy()
+                sec_env["SIDRA_VERIFY_CONCURRENT"] = "1"
+                if not sec_env.get("SIDRA_VERIFY_JOBS"):
+                    sec_env["SIDRA_VERIFY_JOBS"] = str(cost)
+                return sec_env
+            return base_env
+
+        # Weighted CPU-token gate: `# 47` reserves `verify_tokens` slots while
+        # running its internal Z3/compiler pool, then returns all tokens immediately
+        # upon completion so remaining sections use the full `jobs` worker pool.
+        token_cv = threading.Condition()
+        avail_tokens = [jobs]
+
+        def _run_with_tokens(idx, title, body, cost):
+            with token_cv:
+                while avail_tokens[0] < cost:
+                    token_cv.wait()
+                avail_tokens[0] -= cost
+            try:
+                return run_section(idx, title, body, work_dir, _env_for_section(body, cost))
+            finally:
+                with token_cv:
+                    avail_tokens[0] += cost
+                    token_cv.notify_all()
+
+        verify_cost = _verify_tokens()
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
             futs = [
-                pool.submit(run_section, idx, title, body, work_dir, base_env)
+                pool.submit(
+                    _run_with_tokens,
+                    idx,
+                    title,
+                    body,
+                    verify_cost if _is_verify_section(body) else 1,
+                )
                 for idx, title, body in parallel_sections
             ]
             for fut in concurrent.futures.as_completed(futs):
@@ -340,22 +390,6 @@ def main():
                         failures.append((title, rc))
                     sys.stdout.flush()
                     sys.stderr.flush()
-
-        for idx, title, body in serial_sections:
-            _, title, rc, dt, pass_count, stdout, stderr = run_section(
-                idx, title, body, work_dir, base_env
-            )
-            total_pass += pass_count
-            timings.append((dt, title))
-            if stdout:
-                print(stdout)
-            if rc != 0:
-                if stderr:
-                    sys.stderr.write(stderr)
-                sys.stderr.write(f"SECTION FAILED ({dt:.1f}s): {title}\n")
-                failures.append((title, rc))
-            sys.stdout.flush()
-            sys.stderr.flush()
 
         elapsed = time.monotonic() - t_start
         if os.environ.get("SIDRA_TEST_TIMING") == "1" and timings:

@@ -644,17 +644,34 @@ CEOF
 then
     ASAN_CC_FLAGS="$HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-address-use-after-return=never -fno-sanitize-recover=all"
     ASAN_RT_CFLAGS="$ASAN_CC_FLAGS -Iruntime/include"
-    "$ABS_SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$TMP_DIR/p86_rt_runtime.ll"
-    "$ABS_SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/conc.sdr -o "$TMP_DIR/p86_rt_conc.ll"
-    "$ABS_SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/gc_verify.sdr -o "$TMP_DIR/p86_rt_gc_verify.ll"
-    "$ABS_SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/sys_fs.sdr -o "$TMP_DIR/p86_rt_sys_fs.ll"
-    for rmod in runtime conc gc_verify sys_fs; do
-        sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/p86_rt_${rmod}.ll" > "$TMP_DIR/p86_rt_${rmod}_asan.ll"
-        "$CC" $ASAN_CC_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/p86_rt_${rmod}_asan.ll" -o "$TMP_DIR/p86_asan_${rmod}.o"
-    done
-    for rsrc in runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c; do
-        "$CC" $ASAN_RT_CFLAGS -c "$rsrc" -o "$TMP_DIR/p86_asan_$(basename "$rsrc" .c).o"
-    done
+    # Emit freestanding runtime IR and compile ASan objects in bounded 2-way batches
+    # so we cut serial tail without oversubscribing concurrent test pool workers.
+    _p86_build_rt_mod() {
+        _rmod="$1"
+        "$ABS_SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e "runtime/src/${_rmod}.sdr" -o "$TMP_DIR/p86_rt_${_rmod}.ll"
+        sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/p86_rt_${_rmod}.ll" > "$TMP_DIR/p86_rt_${_rmod}_asan.ll"
+        "$CC" $ASAN_CC_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/p86_rt_${_rmod}_asan.ll" -o "$TMP_DIR/p86_asan_${_rmod}.o"
+    }
+    _p86_wait_pair() {
+        set +e
+        wait "$1"; _rc1=$?
+        wait "$2"; _rc2=$?
+        set -e
+        [ "$_rc1" -eq 0 ] && [ "$_rc2" -eq 0 ]
+    }
+    _p86_build_rt_mod runtime & _p1=$!
+    _p86_build_rt_mod conc & _p2=$!
+    _p86_wait_pair "$_p1" "$_p2"
+    _p86_build_rt_mod gc_verify & _p1=$!
+    _p86_build_rt_mod sys_fs & _p2=$!
+    _p86_wait_pair "$_p1" "$_p2"
+    "$CC" $ASAN_RT_CFLAGS -c runtime/sdr_pal.c -o "$TMP_DIR/p86_asan_sdr_pal.o" & _p1=$!
+    "$CC" $ASAN_RT_CFLAGS -c runtime/sdr_os_fs.c -o "$TMP_DIR/p86_asan_sdr_os_fs.o" & _p2=$!
+    _p86_wait_pair "$_p1" "$_p2"
+    "$CC" $ASAN_RT_CFLAGS -c runtime/sdr_os_net.c -o "$TMP_DIR/p86_asan_sdr_os_net.o" & _p1=$!
+    "$CC" $ASAN_RT_CFLAGS -c runtime/sdr_os_poll.c -o "$TMP_DIR/p86_asan_sdr_os_poll.o" & _p2=$!
+    _p86_wait_pair "$_p1" "$_p2"
+    "$CC" $ASAN_RT_CFLAGS -c runtime/sdr_os_proc.c -o "$TMP_DIR/p86_asan_sdr_os_proc.o"
     ar rcs "$TMP_DIR/p86_libsidra_rt_asan.a" "$TMP_DIR"/p86_asan_*.o
 
     "$PYTHON" - "$TMP_DIR/tiny_rodata.ll.deref.ll" "$TMP_DIR/tiny_rodata_asan.ll" << 'PYEOF'

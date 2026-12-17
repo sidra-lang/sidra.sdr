@@ -33,7 +33,7 @@ HOST_CC_LIBS=""
 HOST_CC_PTHREAD="-pthread"
 if [ "${OS:-}" = "Windows_NT" ] || case "$UNAME_S" in MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
     IS_WIN=1
-    HOST_CC_LIBS="-lws2_32 -lbcrypt -Wl,/STACK:16777216"
+    HOST_CC_LIBS="-lws2_32 -lbcrypt -ladvapi32 -Wl,/STACK:16777216"
     HOST_CC_PTHREAD=""
     EXE_EXT="${EXE_EXT:-.exe}"
 elif [ "$UNAME_S" = "Darwin" ]; then
@@ -62,6 +62,51 @@ SIDRA_BIN="$ABS_SIDRA_BIN"
 trap 'if [ -n "${SIDRA_TEST_CLEANUP:-}" ]; then eval "$SIDRA_TEST_CLEANUP"; fi; rm -rf "$TMP_DIR"' EXIT
 
 PASS=0
+
+# Optional shard selector for multi-part test suites (`--part N` or `--part=N`,
+# or env `SIDRA_TEST_PART=N`). Defaults to `all` when omitted so standalone
+# invocations run every part.
+SIDRA_TEST_PART="${SIDRA_TEST_PART:-all}"
+_lt_parse_part_args() {
+    _lt_max_part="$1"
+    shift
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --part)
+                if [ "$#" -lt 2 ]; then
+                    echo "FAIL [lib_test]: --part requires an argument (1..$_lt_max_part or all)" >&2
+                    exit 2
+                fi
+                SIDRA_TEST_PART="$2"
+                shift 2
+                ;;
+            --part=*)
+                SIDRA_TEST_PART="${1#--part=}"
+                shift
+                ;;
+            *)
+                echo "FAIL [lib_test]: unknown argument '$1'" >&2
+                exit 2
+                ;;
+        esac
+    done
+    if [ "$SIDRA_TEST_PART" != "all" ]; then
+        case "$SIDRA_TEST_PART" in
+            ''|*[!0-9]*)
+                echo "FAIL [lib_test]: invalid --part '$SIDRA_TEST_PART' (expected 1..$_lt_max_part or all)" >&2
+                exit 2
+                ;;
+        esac
+        if [ "$SIDRA_TEST_PART" -lt 1 ] || [ "$SIDRA_TEST_PART" -gt "$_lt_max_part" ]; then
+            echo "FAIL [lib_test]: --part '$SIDRA_TEST_PART' out of range (1..$_lt_max_part)" >&2
+            exit 2
+        fi
+    fi
+}
+
+_lt_want_part() {
+    [ "$SIDRA_TEST_PART" = "all" ] || [ "$SIDRA_TEST_PART" = "$1" ]
+}
 
 _lt_strip_crlf() {
     _lt_cr="$(printf '\rx')"

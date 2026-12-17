@@ -12,6 +12,7 @@ set -eu
 ORIG_SIDRA_HOME="${SIDRA_HOME:-$HOME/.sidra}"
 SIDRA_TEST_PREFIX="sidra_erg_infer_diag"
 . "$(dirname "$0")/lib_test.sh"
+_lt_parse_part_args 5 "$@"
 
 export SIDRA_NO_COLOR=1
 export SIDRA_HOME="$TMP_DIR/sidra_home"
@@ -42,6 +43,29 @@ assert_diag() {
     echo "PASS [$label]: diagnostic snapshot matched"
 }
 
+assert_fmt_invariant() {
+    local name="$1"
+    local file="$2"
+    local expected="$3"
+    "$ABS_SIDRA" check --no-project --no-cache "$file" >/dev/null
+    "$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" -O2 "$file" -o "$TMP_DIR/${name}_orig$EXE_EXT"
+    local orig_out
+    orig_out="$("$TMP_DIR/${name}_orig$EXE_EXT")"
+    cp "$file" "$TMP_DIR/${name}_fmt.sdr"
+    "$ABS_SIDRA" fmt --write "$TMP_DIR/${name}_fmt.sdr"
+    "$ABS_SIDRA" fmt --check "$TMP_DIR/${name}_fmt.sdr"
+    "$ABS_SIDRA" check --no-project --no-cache "$TMP_DIR/${name}_fmt.sdr" >/dev/null
+    "$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" -O2 "$TMP_DIR/${name}_fmt.sdr" -o "$TMP_DIR/${name}_fmt$EXE_EXT"
+    local fmt_out
+    fmt_out="$("$TMP_DIR/${name}_fmt$EXE_EXT")"
+    if [ "$orig_out" != "$expected" ] || [ "$fmt_out" != "$expected" ]; then
+        echo "FAIL [$name]: expected '$expected', got orig='$orig_out' fmt='$fmt_out'" >&2
+        exit 1
+    fi
+    echo "PASS [$name]: $orig_out -> $fmt_out (fmt semantically invariant)"
+}
+
+if _lt_want_part 1; then
 # =========================================================================
 # 1. Bidirectional Type Inference & Deferred `.field` Solving
 # =========================================================================
@@ -1307,33 +1331,13 @@ assert_eq "if_while_struct_shorthand_unary" "1|1|1|1|7:0|ok" "$("$TMP_DIR/if_whi
 diff -u "$TMP_DIR/if_while_struct_shorthand_unary_fmt1.sdr" "$TMP_DIR/if_while_struct_shorthand_unary_fmt2.sdr"
 "$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/if_while_struct_shorthand_unary_fmt1.sdr" -o "$TMP_DIR/if_while_struct_shorthand_unary_fmt$EXE_EXT"
 assert_eq "if_while_struct_shorthand_unary_fmt" "1|1|1|1|7:0|ok" "$("$TMP_DIR/if_while_struct_shorthand_unary_fmt$EXE_EXT")"
+fi
 
+if _lt_want_part 2; then
 # =========================================================================
 # 12. Round 6 Regression Guards (Whitespace-Independent `fmt` Semantic
 #     Invariance & Outer Infix After `for`/`if`/`while` `{ tick }` Blocks)
 # =========================================================================
-
-assert_fmt_invariant() {
-    local name="$1"
-    local file="$2"
-    local expected="$3"
-    "$ABS_SIDRA" check --no-project --no-cache "$file" >/dev/null
-    "$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" -O2 "$file" -o "$TMP_DIR/${name}_orig$EXE_EXT"
-    local orig_out
-    orig_out="$("$TMP_DIR/${name}_orig$EXE_EXT")"
-    cp "$file" "$TMP_DIR/${name}_fmt.sdr"
-    "$ABS_SIDRA" fmt --write "$TMP_DIR/${name}_fmt.sdr"
-    "$ABS_SIDRA" fmt --check "$TMP_DIR/${name}_fmt.sdr"
-    "$ABS_SIDRA" check --no-project --no-cache "$TMP_DIR/${name}_fmt.sdr" >/dev/null
-    "$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" -O2 "$TMP_DIR/${name}_fmt.sdr" -o "$TMP_DIR/${name}_fmt$EXE_EXT"
-    local fmt_out
-    fmt_out="$("$TMP_DIR/${name}_fmt$EXE_EXT")"
-    if [ "$orig_out" != "$expected" ] || [ "$fmt_out" != "$expected" ]; then
-        echo "FAIL [$name]: expected '$expected', got orig='$orig_out' fmt='$fmt_out'" >&2
-        exit 1
-    fi
-    echo "PASS [$name]: $orig_out -> $fmt_out (fmt semantically invariant)"
-}
 
 cat > "$TMP_DIR/r6_flip_cross.sdr" << 'EOF'
 data Box { value: Bool }
@@ -1534,7 +1538,9 @@ def main(): Void = {
 }
 EOF
 assert_fmt_invariant "r7_extended_edges" "$TMP_DIR/r7_extended_edges.sdr" "7|8|9|7|1|1|1|1"
+fi
 
+if _lt_want_part 3; then
 # =========================================================================
 # 14. Round 8 Regression Guards (Single-Pass Nested `ExAmbigCond` O(N),
 #     `?` Desugaring in `ExAmbigCond`/`ApfTry`, Forward Operator/Predicate
@@ -2629,7 +2635,9 @@ def test(value: Void, tick: Int): Void =
 def main(): Void = test((), 1)
 EOF
 assert_diag "r13_nested_loop_lam_cont" "$TMP_DIR/r13_nested_loop_lam_cont.sdr" "Control-flow error" "continue"
+fi
 
+if _lt_want_part 4; then
 # ==============================================================================
 # 20. Round 14 regressions:
 #     20a. P1-1: Real-env spine hoisting for destructured params (Bool, generic, nested, shadow, curried, let, B-wins)
@@ -3617,7 +3625,9 @@ if not mc or int(mc.group(1)) != 14:
     sys.exit(1)
 print(f"PASS [r16_p1_3_multimodule]: {out} (alias14 calls={mc.group(1)})")
 PYEOF
+fi
 
+if _lt_want_part 5; then
 # =====================================================================
 # 23. Round 17 regressions (P1-1 derived poly-slot provenance across
 #     tuple/record/Option/alias/cell/field projection + no $ambig_sh$
@@ -4742,5 +4752,10 @@ for mode in [
     summary.append(f"{mode}={c4}/{c14}({dt14:.3f}s)")
 print("PASS [r21_p1_2_poly_callee]: " + ", ".join(summary))
 PYEOF
+fi
 
-echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
+if [ "$SIDRA_TEST_PART" = "all" ]; then
+    echo "PASS [ergonomics_infer_diag]: all bidirectional inference, syntax, CLI, mono-depth & diagnostic snapshot tests passed!"
+else
+    echo "PASS [ergonomics_infer_diag part $SIDRA_TEST_PART/5]: shard passed!"
+fi
